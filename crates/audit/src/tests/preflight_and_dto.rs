@@ -1210,6 +1210,7 @@ fn run_audit_polish_chain_diags(
         linker_eval: &linker_eval,
         crop_abstention_reason: None,
         is_cropped_slice: false,
+        one_d_ctx: crate::diagnostics::OneDDiagnosticsContext::default(),
     })
 }
 

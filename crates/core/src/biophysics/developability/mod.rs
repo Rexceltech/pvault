@@ -605,7 +605,8 @@ pub fn evaluate_cleavage_and_mature_profile_with_options(
         mature_comp.without_titratable_cys(options.non_titratable_cys_masked);
     let neo_n = mature_slice.first().map_or('-', |r| r.to_char());
     let was_n_cleaved = bounds.cleavage_pos_1based.is_some();
-    let nt_pyroglutamate_risk = was_n_cleaved && matches!(neo_n, 'Q' | 'E');
+    let nt_pyroglutamate_risk = (was_n_cleaved && matches!(neo_n, 'Q' | 'E'))
+        || (!was_n_cleaved && polypeptide.termini().has_intact_n_term() && neo_n == 'Q');
 
     CleavageMatureProfileDto {
         detected_tags: bounds.detected_tags,

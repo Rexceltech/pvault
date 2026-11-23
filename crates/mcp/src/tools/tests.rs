@@ -502,15 +502,14 @@ fn test_wave2_mcp_evaluate_construct_tm_offending_span_and_intent_parity() -> an
                 s0 > crop_end,
                 "TM offending span [{s0}, {s1}] must lie downstream of retained soluble core end {crop_end}"
             );
+            let expected_action_start = if intent == "secreted" {
+                1
+            } else {
+                rec_span["start"].as_u64().expect("recommended_span.start")
+            };
             assert_eq!(
                 tm_diag["action_payload"].as_str(),
-                Some(
-                    format!(
-                        "{}:{crop_end}",
-                        rec_span["start"].as_u64().expect("recommended_span.start")
-                    )
-                    .as_str()
-                )
+                Some(format!("{expected_action_start}:{crop_end}").as_str())
             );
         }
         if intent == "secreted" || intent == "membrane" {

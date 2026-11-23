@@ -17,16 +17,17 @@ pub(super) use surface_and_evolution::{
 
 use super::chain_eval::{
     ChainAuditExecutionMode, ChainBiologyClass, CladeEvalOutcome, ComplexStoichiometryKind,
-    CropDecision, DomainCompleteness, LinkerEvalOutcome, RescueTrackOutcome,
-    StructuredLiabilityMotif, SurfaceCysEval,
+    DomainCompleteness, LinkerEvalOutcome, RescueTrackOutcome, StructuredLiabilityMotif,
+    SurfaceCysEval,
 };
 use super::dto::{ChainViabilityDto, ConstructDiagnosticItemDto};
 use super::surface_and_rescue::{ProssRescueAbstention, SerpRescueAbstention};
+use complex_buffer::ComplexBufferOutcome;
 use one_d_and_topology::{
     append_chain_buffer_and_chemical_diagnostics, append_chain_cleavage_tag_diagnostics,
     append_chain_disorder_and_gravy_diagnostics, append_chain_linker_diagnostics,
     append_chain_nterm_and_cap_diagnostics, append_chain_selenocysteine_diagnostic,
-    append_chain_signal_and_tm_diagnostics,
+    append_chain_signal_and_tm_diagnostics, resolve_active_idr_window,
 };
 use pvault_core::biophysics::{
     ConstructCompartmentIntent, ConstructDiagnosticCategory, ConstructDiagnosticSeverity,
@@ -37,6 +38,25 @@ use surface_and_evolution::{
     EvolutionaryDiagnosticsCtx, append_chain_evolutionary_diagnostics,
     append_chain_surface_and_cys_diagnostics,
 };
+
+/// Cohesive stack-`Copy` 1D biophysical & complex-buffer context passed from `chain_eval` into
+/// `diagnostics::one_d_and_topology` (`INV-W4B-CROP-INTENT-1`, `INV-W4B-HOMOMER-BUFFER-4`,
+/// `INV-W4B-SEG-GATE-5`).
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub(crate) struct OneDDiagnosticsContext {
+    /// Post-SP mature sequence GRAVY evaluated strictly for `Secreted` intent so cleaved
+    /// hydrophobic signal peptides never trigger false `POSITIVE_GRAVY_HYDROPHOBIC`.
+    pub(crate) mature_post_sp_gravy: Option<f32>,
+    /// Wootton–Federhen (1993) 20-AA Shannon entropy (bits) when `Protein-Sol` abstained via
+    /// the low-complexity applicability gate (`H < 0.50 bits`).
+    pub(crate) protein_sol_low_complexity_entropy: Option<f32>,
+    /// Full-length expressed 1-based span of the longest contiguous poly-glutamine tract
+    /// (`>= 36 aa`, Perutz et al. 1994) inside mature cargo.
+    pub(crate) poly_gln_amyloid_span: Option<ConstructSpan1>,
+    /// Optional pre-resolved [`ComplexBufferOutcome`] for typed `ISOELECTRIC_CRASH_PH74`
+    /// cross-referencing.
+    pub(crate) complex_buffer_outcome: Option<ComplexBufferOutcome>,
+}
 
 pub(super) struct ChainDiagnosticsInput<'a> {
     pub(super) chain: &'a ChainViabilityDto,
@@ -60,14 +80,20 @@ pub(super) struct ChainDiagnosticsInput<'a> {
     pub(super) domain_completeness: DomainCompleteness,
     pub(super) linker_eval: &'a LinkerEvalOutcome,
     pub(super) crop_abstention_reason: Option<&'a str>,
+    pub(super) one_d_ctx: OneDDiagnosticsContext,
     pub(super) is_cropped_slice: bool,
 }
 
 pub(super) fn build_single_chain_diagnostics(
     input: &ChainDiagnosticsInput<'_>,
 ) -> Vec<ConstructDiagnosticItemDto> {
-    let crop_decision =
-        CropDecision::from_crop_dto(&input.chain.soluble_core_crop, input.crop_abstention_reason);
+    let active_bio_window = resolve_active_idr_window(input.chain, input.is_cropped_slice);
+    let crop_decision = crate::crop_3d::resolve_intent_crop_decision(
+        &input.chain.soluble_core_crop,
+        input.intent,
+        input.crop_abstention_reason,
+        active_bio_window,
+    );
     let mut out = Vec::new();
     append_chain_selenocysteine_diagnostic(input.chain, input.selenocysteine_positions, &mut out);
     append_chain_cleavage_tag_diagnostics(input.chain, input.liability_motifs, &mut out);
@@ -84,6 +110,7 @@ pub(super) fn build_single_chain_diagnostics(
         input.chain,
         input.intent,
         input.biology,
+        &crop_decision,
         input.quaternary_interface_mask,
         &mut out,
     );
@@ -91,6 +118,7 @@ pub(super) fn build_single_chain_diagnostics(
         input.chain,
         input.intent,
         &crop_decision,
+        input.one_d_ctx,
         input.is_cropped_slice,
         &mut out,
     );
@@ -99,6 +127,7 @@ pub(super) fn build_single_chain_diagnostics(
         input.intent,
         input.raw_membrane_n_term_topology,
         input.stoichiometry,
+        input.one_d_ctx,
         input.nglyc_spans,
         &mut out,
     );

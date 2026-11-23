@@ -71,6 +71,7 @@ fn d3_1_interchain_disulfide_cytosolic_warning_compartment_and_homomer_memo_guar
         linker_eval: &linker_eval,
         crop_abstention_reason: None,
         is_cropped_slice: false,
+        one_d_ctx: crate::diagnostics::OneDDiagnosticsContext::default(),
     });
     let ss_diag = diags
         .iter()

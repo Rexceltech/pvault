@@ -2,7 +2,7 @@
 
 use super::biology::ChainBiologyClass;
 use super::frames::{ExpressedPolypeptide, MatureCargoView};
-use super::motifs::StructuredLiabilityMotif;
+use super::motifs::{StructuredLiabilityMotif, is_position_lumenal_extracellular};
 use super::outcomes::{
     CladeEvalOutcome, DomainCompleteness, LinkerEvalOutcome, RescueReportMeta, RescueTrackOutcome,
     SurfaceCysEval, materialize_construct_rescue_dto,
@@ -12,8 +12,8 @@ use super::{
     ComplexStoichiometryKind, PrecomputedChainSpine,
 };
 use crate::diagnostics::{
-    ChainDiagnosticsInput, ChainTwoSliceDiagnostics, OrthologComplexContext,
-    build_single_chain_diagnostics,
+    ChainDiagnosticsInput, ChainTwoSliceDiagnostics, OneDDiagnosticsContext,
+    OrthologComplexContext, build_single_chain_diagnostics,
 };
 use crate::dto::{
     ChainSurfaceAuditDto, ChainViabilityDto, ConstructAuditQuery, ConstructDiagnosticItemDto,
@@ -32,11 +32,12 @@ use pvault_core::biophysics::{
     CleavageMatureProfileDto, ConstructCompartmentIntent, ConstructDiagnosticSeverity,
     ConstructPreFlightStatus, DsspTerminalCutEvidence, DsspTerminusCut, ExtremeCTagPolicy,
     FusionTagTerminus, IsoelectricBufferAuditDto, MIN_MATURE_CORE_LEN, MembraneNTermTopology,
-    PROTEIN_SOL_MIN_RESIDUES, SignalPeptideProvenance, SolubleCoreCropDto,
+    ProteinSolEvalOutcome, SignalPeptideProvenance, SolubleCoreCropDto,
     TerminalBoundaryCapAuditDto, TopologySpanDto, TopologySpanKind,
     evaluate_cleavage_and_mature_profile_with_options,
     evaluate_isoelectric_buffer_audit_with_masked_cys, evaluate_n_degron_audit,
-    evaluate_target_core_boundary_caps_with_reference_and_sp_clamp, protein_sol_scaled_solubility,
+    evaluate_protein_sol_with_seg_gate,
+    evaluate_target_core_boundary_caps_with_reference_and_sp_clamp, find_longest_poly_gln_tract,
 };
 use pvault_core::epistasis::HoistedClusterEpistasisTable;
 use pvault_core::types::{
@@ -205,7 +206,11 @@ fn apply_builtin_c_term_fusion_to_cleavage_profile(
     cp.mature_charge_ph74 = round_2dp(mature_titratable.net_charge_at_ph_f64(7.40) as f32);
     cp.mature_a280_molar = compute_molar_extinction_280(&mature_comp, intent);
     cp.neo_n_terminus = mature_slice.first().map_or('-', |r| r.to_char());
-    cp.nt_pyroglutamate_risk = cp.cleavage_pos.is_some() && matches!(cp.neo_n_terminus, 'Q' | 'E');
+    cp.nt_pyroglutamate_risk = (cp.cleavage_pos.is_some()
+        && matches!(cp.neo_n_terminus, 'Q' | 'E'))
+        || (cp.cleavage_pos.is_none()
+            && slice_poly.termini().has_intact_n_term()
+            && cp.neo_n_terminus == 'Q');
     cp.mature_n_degron = evaluate_n_degron_audit(mature_slice);
 }
 
@@ -232,23 +237,59 @@ struct ChainEvoFinalizeMeta<'a> {
     biology: ChainBiologyClass,
 }
 
-/// Computes the Hebditch et al. (2017) `Protein-Sol` cytosolic *E. coli* solubility score
+/// Evaluates the Hebditch et al. (2017) `Protein-Sol` cytosolic *E. coli* solubility score
 /// (`0.0..=1.0`, rounded to 3 decimal places) strictly under `ConstructCompartmentIntent::Cytosolic`
-/// when the mature polypeptide slice has `>= PROTEIN_SOL_MIN_RESIDUES` (`20`) residues (`INV-6`).
+/// with canonical-length (`>= 20 aa`) and Wootton–Federhen (1993) SEG Shannon entropy
+/// (`H >= 0.50 bits`) applicability gating (`INV-6`, `INV-W4B-SEG-GATE-5`).
+///
+/// Returns `(protein_sol_score, low_complexity_entropy_bits_opt)`.
 #[inline]
-fn compute_cytosolic_protein_sol_for_mature_slice(
+fn evaluate_cytosolic_protein_sol_for_mature_slice(
     mature: Option<MatureCargoView<'_>>,
     intent: ConstructCompartmentIntent,
-) -> Option<f32> {
+) -> (Option<f32>, Option<f32>) {
     if intent != ConstructCompartmentIntent::Cytosolic {
-        return None;
+        return (None, None);
     }
-    let slice = mature?.residues();
-    if slice.len() < PROTEIN_SOL_MIN_RESIDUES {
-        return None;
+    let Some(view) = mature else {
+        return (None, None);
+    };
+    match evaluate_protein_sol_with_seg_gate(view.residues()) {
+        ProteinSolEvalOutcome::Scored(score) => (Some(score), None),
+        ProteinSolEvalOutcome::SkippedTooShort { .. } => (None, None),
+        ProteinSolEvalOutcome::SkippedLowComplexity {
+            shannon_entropy_bits,
+        } => (None, Some(shannon_entropy_bits)),
     }
-    let raw = protein_sol_scaled_solubility(slice);
-    Some((raw * 1000.0).round() / 1000.0)
+}
+
+fn build_one_d_diagnostics_context(
+    mature_view: Option<MatureCargoView<'_>>,
+    signal_peptide: super::biology::ResolvedSignalPeptide,
+    intent: ConstructCompartmentIntent,
+    protein_sol_low_complexity_entropy: Option<f32>,
+) -> OneDDiagnosticsContext {
+    let mature_post_sp_gravy = if intent == ConstructCompartmentIntent::Secreted {
+        mature_view.and_then(|view| {
+            let post_sp = view.post_sp_residues(signal_peptide);
+            (!post_sp.is_empty()).then(|| {
+                BiophysicsSummaryDto::from_polypeptide(PolypeptideSlice::cropped(post_sp)).gravy
+            })
+        })
+    } else {
+        None
+    };
+    let poly_gln_amyloid_span = mature_view.and_then(|view| {
+        let local_span = find_longest_poly_gln_tract(view.residues())?;
+        let offset = view.expressed_span().start_1based().saturating_sub(1);
+        local_span.checked_shift(offset)
+    });
+    OneDDiagnosticsContext {
+        mature_post_sp_gravy,
+        protein_sol_low_complexity_entropy,
+        poly_gln_amyloid_span,
+        complex_buffer_outcome: None,
+    }
 }
 
 /// Minimum aligned residue pairs (`30`) and `>= 40%` 1D identity required before trusting a
@@ -851,8 +892,8 @@ pub(super) fn assemble_and_finalize_chain_viability(
     );
     let mature_view =
         MatureCargoView::from_cleavage_profile(expressed_poly, &parts.cleavage_profile);
-    let protein_sol_score =
-        compute_cytosolic_protein_sol_for_mature_slice(mature_view, input.query.intent);
+    let (protein_sol_score, raw_low_complexity_entropy) =
+        evaluate_cytosolic_protein_sol_for_mature_slice(mature_view, input.query.intent);
     let mut dto = build_initial_chain_viability_dto(
         &mut parts,
         boundary_cap_audit,
@@ -890,7 +931,7 @@ pub(super) fn assemble_and_finalize_chain_viability(
     let diags = attach_variants_and_finalize_diagnostics(
         &mut dto,
         expressed_poly,
-        input.query,
+        query_with_entropy(input.query, raw_low_complexity_entropy),
         &finalize_meta,
         dssp_boundary_ctx.as_mut(),
         (
@@ -900,6 +941,23 @@ pub(super) fn assemble_and_finalize_chain_viability(
         ),
     );
     (dto, diags)
+}
+
+#[derive(Copy, Clone)]
+struct FinalizeQueryCtx<'a> {
+    query: &'a ConstructAuditQuery<'a>,
+    raw_low_complexity_entropy: Option<f32>,
+}
+
+#[inline]
+const fn query_with_entropy<'a>(
+    query: &'a ConstructAuditQuery<'a>,
+    raw_low_complexity_entropy: Option<f32>,
+) -> FinalizeQueryCtx<'a> {
+    FinalizeQueryCtx {
+        query,
+        raw_low_complexity_entropy,
+    }
 }
 
 #[cfg(test)]
@@ -1217,7 +1275,7 @@ fn merge_raw_tail_cysteines_and_snapshot_core(
 fn attach_variants_and_finalize_diagnostics(
     chain_dto: &mut ChainViabilityDto,
     expressed_poly: ExpressedPolypeptide<'_>,
-    query: &ConstructAuditQuery<'_>,
+    query_ctx: FinalizeQueryCtx<'_>,
     evo_meta: &ChainEvoFinalizeMeta<'_>,
     dssp_boundary_ctx: Option<&mut DsspChainBoundaryCtx<'_>>,
     (nglyc_spans, quaternary_interface_mask, raw_membrane_n_term_topology): (
@@ -1226,6 +1284,7 @@ fn attach_variants_and_finalize_diagnostics(
         MembraneNTermTopology,
     ),
 ) -> ChainTwoSliceDiagnostics {
+    let query = query_ctx.query;
     let raw_residues = expressed_poly.residues();
     let cropped_core_surface = merge_raw_tail_cysteines_and_snapshot_core(
         &mut chain_dto.surface_audit,
@@ -1237,6 +1296,7 @@ fn attach_variants_and_finalize_diagnostics(
             header: &chain_dto.header,
             raw_residues,
             raw_termini: expressed_poly.termini(),
+            intent: query.intent,
             soluble_core_crop: &chain_dto.soluble_core_crop,
             surface_audit: chain_dto.surface_audit.as_ref(),
             construct_rescue: chain_dto.construct_rescue.as_ref(),
@@ -1252,7 +1312,7 @@ fn attach_variants_and_finalize_diagnostics(
     let raw_diags = build_mature_raw_chain_diagnostics(
         chain_dto,
         expressed_poly,
-        query,
+        query_ctx,
         evo_meta,
         nglyc_spans,
         quaternary_interface_mask,
@@ -1309,19 +1369,86 @@ pub(crate) fn count_post_sp_mature_cysteines(
     u16::try_from(slice.iter().filter(|&&r| r == Residue::C).count()).unwrap_or(u16::MAX)
 }
 
+/// Counts mature post-SP oxidizing-compartment cysteines strictly on extracellular/lumenal
+/// segments when a `Secreted` chain has oriented transmembrane helix span(s)
+/// (`INV-W4B-SECRETED-SIDEDNESS-3`).
+///
+/// Always evaluates full-length expressed 1-based positions (`MatureCargoView::expressed_span()`)
+/// against full-length `full_topology_spans` paired with `raw_membrane_n_term_topology` so
+/// `CroppedCore` slices never invert lumenal vs. cytoplasmic parity when N-terminal TM helices
+/// are excised.
+pub(crate) fn count_secreted_lumenal_cysteines(
+    mature_view: Option<MatureCargoView<'_>>,
+    signal_peptide: super::biology::ResolvedSignalPeptide,
+    full_topology_spans: &[TopologySpanDto],
+    intent: ConstructCompartmentIntent,
+    raw_membrane_n_term_topology: MembraneNTermTopology,
+) -> u16 {
+    let Some(view) = mature_view else {
+        return 0;
+    };
+    if intent != ConstructCompartmentIntent::Secreted
+        || raw_membrane_n_term_topology == MembraneNTermTopology::Indeterminate
+    {
+        return count_post_sp_mature_cysteines(Some(view), signal_peptide);
+    }
+    let mut tm_spans: Vec<(u16, u16)> = full_topology_spans
+        .iter()
+        .filter(|sp| sp.kind == TopologySpanKind::TransmembraneHelix)
+        .map(|sp| (sp.span.start_1based(), sp.span.end_1based()))
+        .collect();
+    if tm_spans.is_empty() {
+        return count_post_sp_mature_cysteines(Some(view), signal_peptide);
+    }
+    tm_spans.sort_unstable();
+    let sp_end1 = signal_peptide
+        .cleavage_pos()
+        .map_or(0u16, ConstructPos1::get);
+    let view_start1 = view.expressed_span().start_1based();
+    let count = view
+        .residues()
+        .iter()
+        .enumerate()
+        .filter(|&(rel_idx, &res)| {
+            if res != Residue::C {
+                return false;
+            }
+            let Ok(offset) = u16::try_from(rel_idx) else {
+                return false;
+            };
+            let pos1 = view_start1.saturating_add(offset);
+            pos1 > sp_end1
+                && is_position_lumenal_extracellular(pos1, &tm_spans, raw_membrane_n_term_topology)
+        })
+        .count();
+    u16::try_from(count).unwrap_or(u16::MAX)
+}
+
 fn build_mature_raw_chain_diagnostics(
     chain_dto: &ChainViabilityDto,
     expressed_poly: ExpressedPolypeptide<'_>,
-    query: &ConstructAuditQuery<'_>,
+    query_ctx: FinalizeQueryCtx<'_>,
     evo_meta: &ChainEvoFinalizeMeta<'_>,
     nglyc_spans: &[ConstructSpan1],
     quaternary_interface_mask: &[bool],
     raw_membrane_n_term_topology: MembraneNTermTopology,
 ) -> Vec<ConstructDiagnosticItemDto> {
+    let query = query_ctx.query;
     let mature_view =
         MatureCargoView::from_cleavage_profile(expressed_poly, &chain_dto.cleavage_profile);
-    let post_sp_cys_count =
-        count_post_sp_mature_cysteines(mature_view, evo_meta.biology.signal_peptide);
+    let post_sp_cys_count = count_secreted_lumenal_cysteines(
+        mature_view,
+        evo_meta.biology.signal_peptide,
+        &chain_dto.soluble_core_crop.topology_spans,
+        query.intent,
+        raw_membrane_n_term_topology,
+    );
+    let one_d_ctx = build_one_d_diagnostics_context(
+        mature_view,
+        evo_meta.biology.signal_peptide,
+        query.intent,
+        query_ctx.raw_low_complexity_entropy,
+    );
     let selenocysteine_positions = collect_selenocysteine_positions(expressed_poly.residues(), 0);
     let surface_cys_eval = SurfaceCysEval::from_surface_audit(
         chain_dto.surface_audit.as_ref(),
@@ -1350,6 +1477,7 @@ fn build_mature_raw_chain_diagnostics(
         domain_completeness: evo_meta.domain_completeness,
         linker_eval: evo_meta.linker_eval,
         crop_abstention_reason: evo_meta.crop_abstention_reason,
+        one_d_ctx,
         is_cropped_slice: false,
     })
 }
@@ -1393,6 +1521,21 @@ fn evaluate_cropped_cleavage_and_dssp_cap(
     (cropped_cp, cropped_cap)
 }
 
+fn filter_nglyc_spans_to_mature(
+    nglyc_spans: &[ConstructSpan1],
+    mature_span: Option<ConstructSpan1>,
+) -> Vec<ConstructSpan1> {
+    nglyc_spans
+        .iter()
+        .copied()
+        .filter(|sp| {
+            mature_span.is_some_and(|ms| {
+                sp.start_1based() >= ms.start_1based() && sp.end_1based() <= ms.end_1based()
+            })
+        })
+        .collect()
+}
+
 #[expect(
     clippy::cast_possible_truncation,
     reason = "crop_s0 <= raw_residues.len() <= MAX_AUDIT_RESIDUES (16,384 <= u16::MAX)"
@@ -1410,20 +1553,18 @@ fn build_cropped_core_chain_diagnostics(
     let raw_residues = expressed_poly.residues();
     let crop = &chain_dto.soluble_core_crop;
     let cropped_buf = chain_dto.cropped_buffer_audit?;
-    if !crop.crop_applied {
-        return None;
-    }
-    let rec_span = crop.recommended_span?;
+    let rec_span = crop
+        .crop_applied
+        .then_some(crop.recommended_span)
+        .flatten()?;
     let crop_s0 = usize::from(rec_span.start_1based() - 1).min(raw_residues.len());
     let crop_e0 = usize::from(rec_span.end_1based())
         .min(raw_residues.len())
         .max(crop_s0);
-    if crop_e0 <= crop_s0 {
-        return None;
-    }
-    let cropped_poly = raw_slice.subslice(crop_s0..crop_e0)?;
+    let cropped_poly = (crop_e0 > crop_s0)
+        .then(|| raw_slice.subslice(crop_s0..crop_e0))
+        .flatten()?;
     let cropped_slice = cropped_poly.residues();
-    let crop_offset = crop_s0 as u16;
     let cropped_bio = BiophysicsSummaryDto::from_polypeptide_with_sp_override(
         cropped_poly,
         evo_meta.cleavage_opts.sp_override,
@@ -1437,22 +1578,12 @@ fn build_cropped_core_chain_diagnostics(
         cropped_buf.non_titratable_cys_masked,
         dssp_boundary_ctx,
     );
-
-    let cropped_core_bounds = cropped_cp.target_core_span;
-    let cropped_nglyc: Vec<ConstructSpan1> = nglyc_spans
-        .iter()
-        .copied()
-        .filter(|sp| {
-            cropped_cp.mature_span.is_some_and(|ms| {
-                sp.start_1based() >= ms.start_1based() && sp.end_1based() <= ms.end_1based()
-            })
-        })
-        .collect();
+    let cropped_nglyc = filter_nglyc_spans_to_mature(nglyc_spans, cropped_cp.mature_span);
     let cropped_motifs =
-        filter_liability_motifs_to_bounds(evo_meta.liability_motifs, cropped_core_bounds);
+        filter_liability_motifs_to_bounds(evo_meta.liability_motifs, cropped_cp.target_core_span);
     let cropped_mature_view = MatureCargoView::from_cleavage_profile(expressed_poly, &cropped_cp);
-    let cropped_protein_sol =
-        compute_cytosolic_protein_sol_for_mature_slice(cropped_mature_view, query.intent);
+    let (cropped_protein_sol, cropped_low_complexity_entropy) =
+        evaluate_cytosolic_protein_sol_for_mature_slice(cropped_mature_view, query.intent);
     let cropped_view = build_cropped_chain_viability_view(
         chain_dto,
         CroppedChainViewArgs {
@@ -1469,9 +1600,20 @@ fn build_cropped_core_chain_diagnostics(
     let cropped_biology = evo_meta
         .biology
         .for_cropped_slice(cropped_view.tm_helices, rec_span);
-    let post_sp_cys =
-        count_post_sp_mature_cysteines(cropped_mature_view, cropped_biology.signal_peptide);
-    let cropped_sec_positions = collect_selenocysteine_positions(cropped_slice, crop_offset);
+    let post_sp_cys = count_secreted_lumenal_cysteines(
+        cropped_mature_view,
+        cropped_biology.signal_peptide,
+        &chain_dto.soluble_core_crop.topology_spans,
+        query.intent,
+        raw_membrane_n_term_topology,
+    );
+    let cropped_one_d_ctx = build_one_d_diagnostics_context(
+        cropped_mature_view,
+        cropped_biology.signal_peptide,
+        query.intent,
+        cropped_low_complexity_entropy,
+    );
+    let cropped_sec_positions = collect_selenocysteine_positions(cropped_slice, crop_s0 as u16);
     let cropped_clade_outcome = evo_meta.clade_outcome.for_cropped_span(rec_span);
     let cropped_surface_cys_eval = SurfaceCysEval::from_surface_audit(
         cropped_view.surface_audit.as_ref(),
@@ -1482,7 +1624,6 @@ fn build_cropped_core_chain_diagnostics(
         &cropped_view.domains,
         cropped_view.inter_domain_linkers.clone(),
     );
-
     Some(build_single_chain_diagnostics(&ChainDiagnosticsInput {
         chain: &cropped_view,
         vault_name: query.vault_name,
@@ -1504,6 +1645,7 @@ fn build_cropped_core_chain_diagnostics(
         domain_completeness: evo_meta.domain_completeness,
         linker_eval: &cropped_linker_eval,
         crop_abstention_reason: None,
+        one_d_ctx: cropped_one_d_ctx,
         is_cropped_slice: true,
     }))
 }

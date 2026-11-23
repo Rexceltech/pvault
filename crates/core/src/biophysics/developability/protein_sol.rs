@@ -23,6 +23,63 @@ pub const PROTEIN_SOL_LOW_THRESHOLD: f32 = 0.35;
 /// Minimum mature polypeptide length (`20 aa`) required to report `protein_sol_score`.
 pub const PROTEIN_SOL_MIN_RESIDUES: usize = 20;
 
+/// Minimum Wootton & Federhen (1993) 20-AA Shannon sequence entropy (`0.50 bits`) required for
+/// globular-proteome empirical predictors (`Protein-Sol`, Hebditch et al. 2017; 1D PROSITE
+/// cofactor regexes) to remain within their training applicability domain (`INV-W4B-SEG-GATE-5`).
+///
+/// Pure homopolymers (`H = 0.00 bits`, e.g. `A*200`, `C*80`, `Q*200`) and `>= 90%` single-residue
+/// tracts (`H < 0.50 bits`) fall far outside the globular *E. coli* `eSol` distribution
+/// (mean `H ≈ 4.00–4.11 bits`) and must abstain (`SKIPPED`).
+pub const SEG_APPLICABILITY_MIN_ENTROPY_BITS: f32 = 0.50;
+
+/// Closed applicability-domain outcome for Hebditch et al. (2017) `Protein-Sol` cytosolic
+/// *E. coli* expression solubility evaluation (`INV-W4B-SEG-GATE-5`).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum ProteinSolEvalOutcome {
+    /// Sequence satisfied both canonical length (`>= 20 aa`) and Wootton–Federhen SEG entropy
+    /// (`H >= 0.50 bits`) applicability criteria; carries scaled solubility in `[0.0, 1.0]`.
+    Scored(f32),
+    /// Canonical residue count is below [`PROTEIN_SOL_MIN_RESIDUES`] (`20 aa`), including empty or
+    /// ambiguity-dominated (`X*40`) inputs.
+    SkippedTooShort { canonical_len: u16 },
+    /// 20-AA Shannon sequence entropy is below [`SEG_APPLICABILITY_MIN_ENTROPY_BITS`] (`0.50 bits`),
+    /// placing the sequence outside the globular *E. coli* `eSol` training domain.
+    SkippedLowComplexity { shannon_entropy_bits: f32 },
+}
+
+/// Returns `true` iff `residues` contains at least one canonical amino acid and its 20-AA
+/// Wootton & Federhen (1993) Shannon sequence entropy is strictly below
+/// [`SEG_APPLICABILITY_MIN_ENTROPY_BITS`] (`0.50 bits`), identifying extreme homopolymers and
+/// `>= 90%` single-residue low-complexity tracts (`INV-W4B-SEG-GATE-5`).
+#[inline]
+#[must_use]
+pub fn is_extreme_low_complexity_homopolymer(residues: &[Residue]) -> bool {
+    let comp = AaComposition::from_residues(residues);
+    comp.canonical_len() > 0 && comp.shannon_entropy_bits() < SEG_APPLICABILITY_MIN_ENTROPY_BITS
+}
+
+/// Evaluates Hebditch et al. (2017) `Protein-Sol` scaled solubility with canonical-length and
+/// Wootton & Federhen (1993) SEG Shannon entropy applicability-domain gating (`INV-W4B-SEG-GATE-5`).
+#[must_use]
+pub fn evaluate_protein_sol_with_seg_gate(residues: &[Residue]) -> ProteinSolEvalOutcome {
+    let comp = AaComposition::from_residues(residues);
+    let canon_u32 = comp.canonical_len();
+    let canon_usize = usize::try_from(canon_u32).unwrap_or(usize::MAX);
+    if canon_usize < PROTEIN_SOL_MIN_RESIDUES {
+        return ProteinSolEvalOutcome::SkippedTooShort {
+            canonical_len: u16::try_from(canon_u32).unwrap_or(u16::MAX),
+        };
+    }
+    let entropy = comp.shannon_entropy_bits();
+    if !entropy.is_finite() || entropy < SEG_APPLICABILITY_MIN_ENTROPY_BITS {
+        return ProteinSolEvalOutcome::SkippedLowComplexity {
+            shannon_entropy_bits: if entropy.is_finite() { entropy } else { 0.0 },
+        };
+    }
+    let raw = comp.protein_sol_scaled_solubility();
+    ProteinSolEvalOutcome::Scored((raw * 1000.0).round() / 1000.0)
+}
+
 /// Exact published Hebditch et al. (2017) `(low_avg, top_avg, |zscore_diff|)` parameters for the
 /// 10 active features (`use_for_prob == 'y'` in `seq_reference_data.txt`).
 const PROTEIN_SOL_ACTIVE_PARAMS: [(f64, f64, f64); 10] = [

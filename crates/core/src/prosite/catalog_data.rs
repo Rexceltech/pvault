@@ -6,7 +6,7 @@
 use super::catalog::{CuratedMotifEntry, MotifCategory, PrositeCatalogEntry};
 
 /// `91` curated biological, construct-engineering, cleavage, trafficking, `SLiM`, and 3Di motifs.
-pub static CURATED_MOTIFS: [CuratedMotifEntry; 91] = [
+pub static CURATED_MOTIFS: [CuratedMotifEntry; 90] = [
     CuratedMotifEntry {
         id: "walker_a",
         category: MotifCategory::Catalytic,
@@ -454,14 +454,6 @@ pub static CURATED_MOTIFS: [CuratedMotifEntry; 91] = [
         pattern: "D-D-D-D-K",
         prosite_accession: None,
         description: "Enteropeptidase DDDDK^ scarless cleavage site (shared with C-term of FLAG)",
-    },
-    CuratedMotifEntry {
-        id: "sumo_ulp1_gg",
-        category: MotifCategory::ProteaseCleavage,
-        name: "SUMO Ulp1/SENP Diglycine Motif",
-        pattern: "[LV]-x-G-G",
-        prosite_accession: None,
-        description: "C-terminal L/V-x-G-G junction recognized by SUMO proteases Ulp1 and SENP",
     },
     CuratedMotifEntry {
         id: "sortase_lpxtg",

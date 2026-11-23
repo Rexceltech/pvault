@@ -4,6 +4,7 @@
 //! stoichiometry-aware buffer remediation and cross-referenced `AuditDiagnosticCode` emission.
 
 use super::AuditDiagnosticCode;
+pub(crate) use super::one_d_and_topology::reconcile_chain_isoelectric_cross_refs;
 use crate::chain_eval::ComplexStoichiometryKind;
 use crate::dto::{ChainViabilityDto, ConstructDiagnosticItemDto};
 use pvault_core::biophysics::{
@@ -47,7 +48,7 @@ impl ComplexBufferOutcome {
 pub(crate) fn build_complex_colysis_ph_diagnostic_with_outcome(
     chains_len: usize,
     subunits: &[ComplexSubunitTitrationInput],
-    _stoichiometry: ComplexStoichiometryKind,
+    stoichiometry: ComplexStoichiometryKind,
 ) -> (ComplexBufferOutcome, ConstructDiagnosticItemDto) {
     match evaluate_complex_colysis_ph_window(subunits) {
         ComplexPhWindowEvaluation::AllSafeAtPh74 => {
@@ -115,19 +116,31 @@ pub(crate) fn build_complex_colysis_ph_diagnostic_with_outcome(
                 return (outcome, diag);
             }
             let outcome = ComplexBufferOutcome::NoJointSafeWindow;
+            let (message, remediation) = match stoichiometry {
+                ComplexStoichiometryKind::Homomer | ComplexStoichiometryKind::Monomer => (
+                    format!(
+                        "No contiguous >= 0.40 pH co-lysis window in pH 6.00..=8.50 keeps all {chains_len} identical homo-oligomer subunits outside their isoelectric precipitation zone ({}/{chains_len} subunit(s) crash at pH 7.40; min simultaneous crashes = {min_crashed_subunits}).",
+                        crashed_ph74_chains.len(),
+                    ),
+                    "All homo-oligomer copies share identical titration curves with no >= 0.40 pH safe window in pH 6.00..=8.50; purify as a single species using high ionic strength (300-500 mM NaCl + 5-10% glycerol or 50-200 mM L-Arg/L-Glu osmolytes), shift buffer pH outside 6.0-8.5 if stability permits (e.g., acetate pH 5.0-5.5 or CHES/CAPS pH 9.0), or fuse a charged solubility tag (His6-SUMO / His6-MBP) to shift the monomer pI."
+                        .to_owned(),
+                ),
+                ComplexStoichiometryKind::Heteromer => (
+                    format!(
+                        "No contiguous >= 0.40 pH co-lysis window in pH 6.00..=8.50 keeps all {chains_len} subunits outside their isoelectric precipitation zones ({}/{chains_len} subunit(s) crash at pH 7.40; min simultaneous crashes = {min_crashed_subunits}).",
+                        crashed_ph74_chains.len(),
+                    ),
+                    "Lyse and IMAC-purify acidic and basic sub-complexes separately in non-chelating Good's alkanesulfonate buffers (MES/MOPS vs. HEPES/EPPS), then reconstitute at high ionic strength (300-500 mM NaCl + 5-10% glycerol)."
+                        .to_owned(),
+                ),
+            };
             let diag = ConstructDiagnosticItemDto::for_complex_code(
                 ConstructDiagnosticSeverity::Warning,
                 ConstructDiagnosticCategory::BufferAndIsoelectric,
                 outcome.code(),
-                format!(
-                    "No contiguous >= 0.40 pH co-lysis window in pH 6.00..=8.50 keeps all {chains_len} subunits outside their isoelectric precipitation zones ({}/{chains_len} subunit(s) crash at pH 7.40; min simultaneous crashes = {min_crashed_subunits}).",
-                    crashed_ph74_chains.len(),
-                ),
+                message,
             )
-            .with_remediation(
-                "Lyse and IMAC-purify acidic and basic sub-complexes separately in non-chelating Good's alkanesulfonate buffers (MES/MOPS vs. HEPES/EPPS), then reconstitute at high ionic strength (300-500 mM NaCl + 5-10% glycerol)."
-                    .to_owned(),
-            );
+            .with_remediation(remediation);
             (outcome, diag)
         }
     }
@@ -135,6 +148,7 @@ pub(crate) fn build_complex_colysis_ph_diagnostic_with_outcome(
 
 /// Convenience wrapper returning only the formatted [`ConstructDiagnosticItemDto`].
 #[must_use]
+#[cfg(test)]
 pub(crate) fn build_complex_colysis_ph_diagnostic(
     chains_len: usize,
     subunits: &[ComplexSubunitTitrationInput],
@@ -162,7 +176,12 @@ pub(crate) fn evaluate_complex_colysis_ph_diagnostics(
             )
         })
         .collect();
-    let raw_diag = build_complex_colysis_ph_diagnostic(chains.len(), &raw_subunits, stoichiometry);
+    let (raw_outcome, raw_diag) = build_complex_colysis_ph_diagnostic_with_outcome(
+        chains.len(),
+        &raw_subunits,
+        stoichiometry,
+    );
+    reconcile_chain_isoelectric_cross_refs(diagnostics, raw_outcome);
 
     let any_cropped = chains.iter().any(|c| c.cropped_buffer_audit.is_some());
     if !any_cropped {
@@ -179,8 +198,12 @@ pub(crate) fn evaluate_complex_colysis_ph_diagnostics(
             )
         })
         .collect();
-    let cropped_diag =
-        build_complex_colysis_ph_diagnostic(chains.len(), &cropped_subunits, stoichiometry);
+    let (cropped_outcome, cropped_diag) = build_complex_colysis_ph_diagnostic_with_outcome(
+        chains.len(),
+        &cropped_subunits,
+        stoichiometry,
+    );
+    reconcile_chain_isoelectric_cross_refs(post_crop_diagnostics, cropped_outcome);
 
     let same_pass_or_skipped = matches!(
         cropped_diag.severity,

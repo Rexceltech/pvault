@@ -14,6 +14,7 @@
 //!    `P1'`/`P2'`, and hydrophobic/reactive-Cys C-terminal plugs, recording excised terminal
 //!    signaling motifs in `SolubleCoreCropDto::removed_functional_motifs`.
 
+use super::chain_eval::outcomes::{CropAbstentionReason, CropDecision, CropReason};
 use super::chain_eval::{ChainTopologyClass, PrecomputedChainSpine};
 use super::linkers_orthologs::LabeledDomainSpan;
 use super::projection::AtomConstructProjection;
@@ -41,7 +42,142 @@ const MIN_LOOP_CUSHION_AA: u16 = 4;
 const MAX_LOOP_CUSHION_AA: u16 = 8;
 const MICRO_SNAP_RADIUS_AA: u16 = 3;
 const MAX_UNMODELED_OVERHANG_AA: usize = 10;
+const TERMINAL_IDR_BOUNDARY_MARGIN_AA: u16 = 10;
 const MIN_MSA_ANCHOR_NEFF: f32 = 30.0;
+
+#[inline]
+fn has_native_sp_at_pos1(crop: &SolubleCoreCropDto, span: ConstructSpan1) -> bool {
+    let Some(sp_end) = crop.signal_peptide_cleavage_pos else {
+        return false;
+    };
+    let sp_starts_at_1 = crop
+        .topology_spans
+        .iter()
+        .find(|s| s.kind == TopologySpanKind::SignalPeptide)
+        .is_none_or(|s| s.span.start_1based() == 1);
+    sp_starts_at_1 && span.start_1based() == sp_end.get().saturating_add(1)
+}
+
+fn longest_terminal_idr_span(
+    crop: &SolubleCoreCropDto,
+    active_bio_window: Option<ConstructSpan1>,
+) -> Option<ConstructSpan1> {
+    let fallback_win = crop.recommended_span.and_then(|rec| {
+        let mut s = rec.start_1based();
+        let e = rec.end_1based();
+        if let Some(sp) = crop.signal_peptide_cleavage_pos {
+            let post_sp = sp.get().saturating_add(1);
+            if post_sp > s && post_sp <= e {
+                s = post_sp;
+            }
+        }
+        ConstructSpan1::from_raw_1based(s, e)
+    });
+    let win = active_bio_window.or(fallback_win)?;
+    crop.contiguous_idr_union_spans()
+        .into_iter()
+        .filter(|idr| {
+            idr.start_1based()
+                <= win
+                    .start_1based()
+                    .saturating_add(TERMINAL_IDR_BOUNDARY_MARGIN_AA)
+                || idr
+                    .end_1based()
+                    .saturating_add(TERMINAL_IDR_BOUNDARY_MARGIN_AA)
+                    >= win.end_1based()
+        })
+        .max_by_key(|s| (s.len(), core::cmp::Reverse(s.start())))
+}
+
+/// Single-source-of-truth intent-aware [`CropDecision`] resolver shared by `crop_3d`,
+/// `diagnostics/`, and `variants.rs` (`INV-W4B-CROP-INTENT-1`).
+///
+/// - Under `Secreted` or `Membrane` intent, a native residue-1 `SignalPeptideOnly` trim resolves
+///   to [`CropDecision::NotNeeded`] so required secretory/membrane leaders are never stripped.
+/// - Under `Secreted` or `Membrane` intent with a native residue-1 SP plus C-terminal TM/IDR
+///   truncation, sets `preserve_native_sp_in_variant = true` so cloneable variants retain `1..=end`.
+/// - Under `Membrane` intent, allows `emit_variant = true` even when `crop` retains intact TM
+///   helices (e.g., disordered terminal tail crops on 7-TM GPCRs like `ADRB2`).
+/// - Under `Abstained`, attaches strictly the longest terminal IDR span relative to
+///   `active_bio_window` (never an internal linker span).
+#[must_use]
+pub(crate) fn resolve_intent_crop_decision(
+    crop: &SolubleCoreCropDto,
+    intent: ConstructCompartmentIntent,
+    abstention_reason: Option<&str>,
+    active_bio_window: Option<ConstructSpan1>,
+) -> CropDecision {
+    if let Some(reason) = abstention_reason {
+        let terminal_span = longest_terminal_idr_span(crop, active_bio_window);
+        return CropDecision::abstained(CropAbstentionReason::new(reason, terminal_span));
+    }
+    match CropDecision::from_crop_dto(crop, None) {
+        CropDecision::Recommended { span, reason, .. } => {
+            let native_sp = has_native_sp_at_pos1(crop, span);
+            let preserves_leader_intent = matches!(
+                intent,
+                ConstructCompartmentIntent::Secreted | ConstructCompartmentIntent::Membrane
+            );
+            if preserves_leader_intent && reason == CropReason::SignalPeptideOnly && native_sp {
+                return CropDecision::NotNeeded;
+            }
+            let emit_variant = intent == ConstructCompartmentIntent::Membrane
+                || !crop.contains_transmembrane_helix();
+            CropDecision::Recommended {
+                span,
+                reason,
+                preserve_native_sp_in_variant: preserves_leader_intent && native_sp,
+                emit_variant,
+            }
+        }
+        other => other,
+    }
+}
+
+/// Returns the cloneable 1-based variant/action span for a [`CropDecision::Recommended`]:
+/// `1..=span.end_1based()` when `preserve_native_sp_in_variant` is `true`, otherwise `span`.
+#[inline]
+#[must_use]
+pub(crate) fn crop_decision_variant_span(decision: &CropDecision) -> Option<ConstructSpan1> {
+    match *decision {
+        CropDecision::Recommended {
+            span,
+            preserve_native_sp_in_variant,
+            emit_variant: true,
+            ..
+        } => {
+            if preserve_native_sp_in_variant {
+                ConstructSpan1::from_raw_1based(1, span.end_1based())
+            } else {
+                Some(span)
+            }
+        }
+        CropDecision::NotNeeded
+        | CropDecision::Abstained { .. }
+        | CropDecision::Recommended {
+            emit_variant: false,
+            ..
+        } => None,
+    }
+}
+
+#[inline]
+fn has_effective_crop(crop: &SolubleCoreCropDto, intent: ConstructCompartmentIntent) -> bool {
+    matches!(
+        resolve_intent_crop_decision(crop, intent, None, None),
+        CropDecision::Recommended { .. }
+    )
+}
+
+fn reset_sp_only_non_crop_for_secretory_intent(crop: &mut SolubleCoreCropDto, seq_len_u16: u16) {
+    crop.crop_applied = false;
+    crop.recommended_span = ConstructSpan1::from_raw_1based(1, seq_len_u16);
+    crop.trimmed_n_term_residues = 0;
+    crop.trimmed_c_term_residues = 0;
+    crop.rationale
+        .retain(|r| !r.starts_with("Trimmed N-terminal secretory signal peptide"));
+    crop.removed_functional_motifs.clear();
+}
 const MSA_ISLAND_WINDOW: usize = 5;
 const MIN_MSA_ISLAND_OCCUPANCY: f32 = 0.70;
 const MAX_MSA_ISLAND_ENTROPY_BITS: f32 = 1.20;
@@ -828,9 +964,11 @@ pub(super) fn resolve_4layer_3d_soluble_core_crop(
         if let (Some(track), Some(prep)) = (track_opt, prepared.as_ref()) {
             evaluate_4layer_3d_crop_with_template(input, &mut crop, track, &prep.disorder_ctx, &win)
         } else {
-            (!crop.crop_applied && win.has_1d_terminal_idr()).then_some(Cow::Borrowed(
-                "No linked .p3d 3D structure resolved; terminal IDR auto-cropping abstained to avoid excising unmodeled folded accessory domains.",
-            ))
+            (!has_effective_crop(&crop, input.intent) && win.has_1d_terminal_idr()).then_some(
+                Cow::Borrowed(
+                    "No linked .p3d 3D structure resolved; terminal IDR auto-cropping abstained to avoid excising unmodeled folded accessory domains.",
+                ),
+            )
         }
     } else {
         None
@@ -865,6 +1003,10 @@ pub(super) fn resolve_4layer_3d_soluble_core_crop(
         abstention_reason = Some(Cow::Borrowed(
             "Multi-pass transmembrane residual fragment failed soluble-core hydropathy/folding criteria (GRAVY < 0.0, max 19-aa hydropathy < 1.6, >= 40 aa folded); soluble-core cropping abstained — switch to Membrane intent.",
         ));
+    }
+
+    if crop.crop_applied && !has_effective_crop(&crop, input.intent) {
+        reset_sp_only_non_crop_for_secretory_intent(&mut crop, seq_len_u16);
     }
 
     filter_compartment_implausible_removed_motifs(
@@ -944,8 +1086,9 @@ fn evaluate_4layer_3d_crop_with_template(
     let p3d_ctx = track.disorder_p3d;
     let proj = track.disorder_proj;
     let quality = p3d_ctx.quality_track();
+    let effective_crop = has_effective_crop(crop, input.intent);
     if matches!(quality, PerResidue3dQuality::Unannotated) {
-        return (!crop.crop_applied && win.has_1d_terminal_idr()).then_some(Cow::Borrowed(
+        return (!effective_crop && win.has_1d_terminal_idr()).then_some(Cow::Borrowed(
             "Linked .p3d structure lacks per-residue pLDDT/B-factor mobility annotations; terminal IDR auto-cropping abstained.",
         ));
     }
@@ -957,13 +1100,17 @@ fn evaluate_4layer_3d_crop_with_template(
         win.bio_s0,
         win.bio_e0,
     ) else {
-        return (!crop.crop_applied && win.has_1d_terminal_idr()).then_some(Cow::Borrowed(
+        return (!effective_crop && win.has_1d_terminal_idr()).then_some(Cow::Borrowed(
             "3D model lacks a >= 30 aa structured folded core; terminal IDR auto-cropping abstained.",
         ));
     };
 
-    if has_unmodeled_candidate_overhang(proj, win, first_anchor0, last_anchor0) {
-        return (!crop.crop_applied).then_some(Cow::Borrowed(
+    let (unmodeled_n, unmodeled_c) =
+        detect_unmodeled_candidate_overhangs(proj, win, first_anchor0, last_anchor0);
+    if unmodeled_n || unmodeled_c {
+        let has_matching_terminal_idr =
+            (unmodeled_n && win.has_1d_nterm_idr) || (unmodeled_c && win.has_1d_cterm_idr);
+        return (!effective_crop && has_matching_terminal_idr).then_some(Cow::Borrowed(
             "Candidate terminal overhang contains >= 10 unmodeled residues in the 3D template; auto-cropping abstained to avoid excising unmodeled folded accessory domains.",
         ));
     }
@@ -986,7 +1133,7 @@ fn evaluate_4layer_3d_crop_with_template(
     );
 
     if n_trim.is_none() && c_trim.is_none() {
-        return (!crop.crop_applied && win.has_1d_terminal_idr())
+        return (!effective_crop && win.has_1d_terminal_idr())
             .then(|| resolve_no_trim_abstention_reason(win, &masks, first_anchor0, last_anchor0));
     }
 
@@ -1525,32 +1672,26 @@ fn find_anchored_core_bounds_with_mask(
     (last0 + 1 - first0 >= MIN_FOLDED_CORE_AA).then_some((first0, last0))
 }
 
-fn has_unmodeled_candidate_overhang(
+fn detect_unmodeled_candidate_overhangs(
     proj: &AtomConstructProjection,
     win: &BioTargetWindow,
     first_anchor0: usize,
     last_anchor0: usize,
-) -> bool {
+) -> (bool, bool) {
     let min_trim = usize::from(MIN_TRIM_PER_TERMINUS_AA);
-    if first_anchor0.saturating_sub(win.bio_s0) >= min_trim {
-        let unmodeled_n = proj.construct_to_atom[win.bio_s0..first_anchor0]
+    let unmodeled_n = first_anchor0.saturating_sub(win.bio_s0) >= min_trim
+        && proj.construct_to_atom[win.bio_s0..first_anchor0]
             .iter()
             .filter(|a| a.is_none())
-            .count();
-        if unmodeled_n >= MAX_UNMODELED_OVERHANG_AA {
-            return true;
-        }
-    }
-    if win.bio_e0.saturating_sub(last_anchor0 + 1) >= min_trim {
-        let unmodeled_c = proj.construct_to_atom[(last_anchor0 + 1)..win.bio_e0]
+            .count()
+            >= MAX_UNMODELED_OVERHANG_AA;
+    let unmodeled_c = win.bio_e0.saturating_sub(last_anchor0 + 1) >= min_trim
+        && proj.construct_to_atom[(last_anchor0 + 1)..win.bio_e0]
             .iter()
             .filter(|a| a.is_none())
-            .count();
-        if unmodeled_c >= MAX_UNMODELED_OVERHANG_AA {
-            return true;
-        }
-    }
-    false
+            .count()
+            >= MAX_UNMODELED_OVERHANG_AA;
+    (unmodeled_n, unmodeled_c)
 }
 
 fn is_overhang_predominantly_mobile(

@@ -77,6 +77,7 @@ fn run_diag_input(
         linker_eval: &linker_eval,
         crop_abstention_reason: None,
         is_cropped_slice: false,
+        one_d_ctx: crate::diagnostics::OneDDiagnosticsContext::default(),
     })
 }
 
@@ -242,6 +243,7 @@ fn wave3b_dssp_severed_fold_emits_warning_with_outward_extension_remediation_and
         linker_eval: &linker_eval,
         crop_abstention_reason: None,
         is_cropped_slice: true,
+        one_d_ctx: crate::diagnostics::OneDDiagnosticsContext::default(),
     });
     assert!(
         !cropped_diags

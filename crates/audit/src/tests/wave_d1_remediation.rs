@@ -499,6 +499,7 @@ fn d1_8_auto_cropped_core_with_cap_defect_omits_self_contradictory_warning_and_f
         linker_eval: &linker_eval,
         crop_abstention_reason: None,
         is_cropped_slice: true,
+        one_d_ctx: crate::diagnostics::OneDDiagnosticsContext::default(),
     });
     assert!(
         !cropped_diags

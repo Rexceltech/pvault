@@ -92,6 +92,7 @@ fn default_diagnostics_input<'a>(
         linker_eval: &LinkerEvalOutcome::Unannotated,
         crop_abstention_reason: None,
         is_cropped_slice: false,
+        one_d_ctx: crate::diagnostics::OneDDiagnosticsContext::default(),
     }
 }
 

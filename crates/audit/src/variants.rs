@@ -1,11 +1,14 @@
 //! `RM-116` Synthesized Construct Variant Panel Compiler
 //! (`pvault_query::service::audit::variants`).
 
+use super::crop_3d::{crop_decision_variant_span, resolve_intent_crop_decision};
 #[cfg(test)]
 use super::dto::ChainViabilityDto;
 use super::dto::{ChainSurfaceAuditDto, SynthesizedConstructVariantDto};
-use pvault_core::biophysics::{AaComposition, BiophysicsSummaryDto, SolubleCoreCropDto};
-use pvault_core::types::{CentroidCol0, ConstructPos1, ConstructSpan1, Residue};
+use pvault_core::biophysics::{
+    AaComposition, BiophysicsSummaryDto, ConstructCompartmentIntent, SolubleCoreCropDto,
+};
+use pvault_core::types::{CentroidCol0, ConstructPos1, ConstructSpan1, Residue, SequenceTermini};
 use pvault_query::reader::CladeConservationProfile;
 use pvault_query::service::ConstructRescueReportDto;
 
@@ -28,7 +31,8 @@ pub(super) fn synthesize_chain_variant_panel(
 pub struct VariantSynthesisContext<'a> {
     pub header: &'a str,
     pub raw_residues: &'a [Residue],
-    pub raw_termini: pvault_core::types::SequenceTermini,
+    pub raw_termini: SequenceTermini,
+    pub intent: ConstructCompartmentIntent,
     pub soluble_core_crop: &'a SolubleCoreCropDto,
     pub surface_audit: Option<&'a ChainSurfaceAuditDto>,
     pub construct_rescue: Option<&'a ConstructRescueReportDto>,
@@ -50,13 +54,83 @@ pub struct VariantSynthesisContext<'a> {
     pub cropped_non_titratable_cys_masked: u16,
 }
 
+/// Resolved variant composition frame derived once from [`crate::chain_eval::CropDecision`]
+/// (`INV-W4B-VARIANT-COMPOSE-2`).
+///
+/// - `span` is the cloneable variant sequence span (`1..=rec_end` when `preserves_native_sp` is
+///   `true`, otherwise `rec_span` or `full_span`).
+/// - `mature_biophys_span` is the mature biological core span strictly excluding any retained
+///   native N-terminal signal peptide (`1..=sp_end`), governing candidate mutation filtering and
+///   cropped-core Bjellqvist colloidal stability re-verification.
+#[derive(Copy, Clone, Debug)]
+struct VariantBaseSpan {
+    span: ConstructSpan1,
+    mature_biophys_span: ConstructSpan1,
+    is_cropped: bool,
+    preserves_native_sp: bool,
+    termini: SequenceTermini,
+    non_titratable_cys_masked: u16,
+}
+
+impl VariantBaseSpan {
+    fn resolve(
+        ctx: &VariantSynthesisContext<'_>,
+        full_span: ConstructSpan1,
+        full_poly: pvault_core::types::PolypeptideSlice<'_>,
+    ) -> Self {
+        let decision = resolve_intent_crop_decision(ctx.soluble_core_crop, ctx.intent, None, None);
+        let raw_len = ctx.raw_residues.len();
+        if let Some(variant_span) = crop_decision_variant_span(&decision)
+            && let crate::chain_eval::CropDecision::Recommended {
+                span: mature_span,
+                preserve_native_sp_in_variant,
+                ..
+            } = decision
+        {
+            let is_trimmed =
+                variant_span.start_1based() > 1 || usize::from(variant_span.end_1based()) < raw_len;
+            let s0 = usize::from(variant_span.start_1based() - 1).min(raw_len);
+            let e0 = usize::from(variant_span.end_1based()).min(raw_len).max(s0);
+            if is_trimmed
+                && e0 > s0
+                && let Some(sub) = full_poly.subslice(s0..e0)
+            {
+                return Self {
+                    span: variant_span,
+                    mature_biophys_span: mature_span,
+                    is_cropped: true,
+                    preserves_native_sp: preserve_native_sp_in_variant,
+                    termini: sub.termini(),
+                    non_titratable_cys_masked: ctx.cropped_non_titratable_cys_masked,
+                };
+            }
+        }
+        Self {
+            span: full_span,
+            mature_biophys_span: full_span,
+            is_cropped: false,
+            preserves_native_sp: false,
+            termini: ctx.raw_termini,
+            non_titratable_cys_masked: ctx.raw_non_titratable_cys_masked,
+        }
+    }
+
+    #[inline]
+    fn slice_range_0based(span: ConstructSpan1, raw_len: usize) -> (usize, usize) {
+        let s0 = usize::from(span.start_1based() - 1).min(raw_len);
+        let e0 = usize::from(span.end_1based()).min(raw_len).max(s0);
+        (s0, e0)
+    }
+}
+
 fn collect_gated_cys_scrub_candidates(
     ctx: &VariantSynthesisContext<'_>,
     surf: &ChainSurfaceAuditDto,
+    allowed_span: ConstructSpan1,
 ) -> Vec<ConstructPos1> {
     let mut ranked: Vec<(u8, f32, ConstructPos1)> = Vec::new();
     for cys in &surf.exposed_free_cysteines {
-        if cys.hse_up > 6 {
+        if cys.hse_up > 6 || !allowed_span.contains(cys.residue_1based) {
             continue;
         }
         let idx0 = cys.residue_1based.to_0based().as_usize();
@@ -118,7 +192,8 @@ pub fn synthesize_variant_panel_from_components(
     synthesize_variant_panel_with_context(&VariantSynthesisContext {
         header,
         raw_residues,
-        raw_termini: pvault_core::types::SequenceTermini::BOTH_INTACT,
+        raw_termini: SequenceTermini::BOTH_INTACT,
+        intent: ConstructCompartmentIntent::Cytosolic,
         soluble_core_crop,
         surface_audit,
         construct_rescue,
@@ -134,7 +209,9 @@ pub fn synthesize_variant_panel_from_components(
 
 /// Synthesizes up to 5 actionable construct variants (`wt_cropped_core`, `cys_scrubbed`,
 /// `pross_conservative`, `pross_aggressive`, `serp_crystallography`) enforcing clade conservation,
-/// 3D metal coordination, and quaternary interface mutability gates (`INV-WAVE3-MUTABILITY-GATE-2`).
+/// 3D metal coordination, quaternary interface mutability gates (`INV-WAVE3-MUTABILITY-GATE-2`),
+/// intent-safe [`crate::chain_eval::CropDecision`] boundaries, and cropped-core rescue composition
+/// (`INV-W4B-VARIANT-COMPOSE-2`).
 #[must_use]
 pub fn synthesize_variant_panel_with_context(
     ctx: &VariantSynthesisContext<'_>,
@@ -150,30 +227,23 @@ pub fn synthesize_variant_panel_with_context(
     let Some(full_span) = ConstructSpan1::from_raw_1based(1, full_end) else {
         return Vec::new();
     };
-    let wt_exposed_cys = ctx
-        .surface_audit
-        .map_or(0usize, |s| s.exposed_free_cysteines.len());
+    let base = VariantBaseSpan::resolve(ctx, full_span, full_poly);
     let mut panel = Vec::with_capacity(5);
 
-    append_cropped_core_variant(ctx, wt_gravy, &mut panel);
+    append_cropped_core_variant(ctx, base, wt_gravy, &mut panel);
     if !ctx.include_mutagenic_rescue {
         return panel;
     }
-    append_cys_scrubbed_variant(ctx, wt_gravy, full_span, &mut panel);
+    append_cys_scrubbed_variant(ctx, base, wt_gravy, &mut panel);
 
     if let Some(rescue) = ctx.construct_rescue {
         append_pross_and_serp_variants(
             &ProssSerpVariantCtx {
                 header: ctx.header,
                 raw_residues,
-                raw_termini: ctx.raw_termini,
                 wt_gravy,
-                soluble_core_crop: ctx.soluble_core_crop,
                 surface_audit: ctx.surface_audit,
-                full_span,
-                wt_exposed_cys,
-                raw_non_titratable_cys_masked: ctx.raw_non_titratable_cys_masked,
-                cropped_non_titratable_cys_masked: ctx.cropped_non_titratable_cys_masked,
+                base,
             },
             rescue,
             &mut panel,
@@ -185,63 +255,80 @@ pub fn synthesize_variant_panel_with_context(
 
 fn append_cropped_core_variant(
     ctx: &VariantSynthesisContext<'_>,
+    base: VariantBaseSpan,
     wt_gravy: f32,
     panel: &mut Vec<SynthesizedConstructVariantDto>,
 ) {
-    let soluble_core_crop = ctx.soluble_core_crop;
-    let raw_residues = ctx.raw_residues;
-    let Some(crop_span) = soluble_core_crop.recommended_span else {
-        return;
-    };
-    if !soluble_core_crop.crop_applied
-        || soluble_core_crop.contains_transmembrane_helix()
-        || (crop_span.start_1based() == 1
-            && usize::from(crop_span.end_1based()) >= raw_residues.len())
-    {
+    if !base.is_cropped {
         return;
     }
-    let start0 = usize::from(crop_span.start_1based() - 1).min(raw_residues.len());
-    let end0 = usize::from(crop_span.end_1based())
-        .min(raw_residues.len())
-        .max(start0);
+    let raw_residues = ctx.raw_residues;
+    let (start0, end0) = VariantBaseSpan::slice_range_0based(base.span, raw_residues.len());
     if end0 <= start0 {
         return;
     }
-    let Some(variant_slice) =
-        pvault_core::types::PolypeptideSlice::with_termini(raw_residues, ctx.raw_termini)
-            .subslice(start0..end0)
-    else {
-        return;
-    };
+    let variant_slice = pvault_core::types::PolypeptideSlice::with_termini(
+        &raw_residues[start0..end0],
+        base.termini,
+    );
     let rem_cys = ctx.surface_audit.map_or(0usize, |s| {
         s.exposed_free_cysteines
             .iter()
-            .filter(|c| crop_span.contains(c.residue_1based))
+            .filter(|c| base.mature_biophys_span.contains(c.residue_1based))
             .count()
     });
+    let rationale = if base.preserves_native_sp {
+        let sp_end = ctx
+            .soluble_core_crop
+            .signal_peptide_cleavage_pos
+            .map_or(0, ConstructPos1::get);
+        format!(
+            "Retains native N-terminal signal peptide (1..={sp_end}) for translocation while truncating C-terminal TM/disordered overhang to cloneable span {}..={} (mature core {}..={}).",
+            base.span.start_1based(),
+            base.span.end_1based(),
+            base.mature_biophys_span.start_1based(),
+            base.mature_biophys_span.end_1based(),
+        )
+    } else if ctx.intent == ConstructCompartmentIntent::Membrane
+        && ctx.soluble_core_crop.contains_transmembrane_helix()
+    {
+        format!(
+            "Truncates disordered terminal tail(s) to structured membrane core {}..={} while keeping transmembrane helices intact.",
+            base.span.start_1based(),
+            base.span.end_1based()
+        )
+    } else {
+        format!(
+            "Truncates terminal signal/TM/disordered overhangs to soluble core {}..={}.",
+            base.span.start_1based(),
+            base.span.end_1based()
+        )
+    };
     panel.push(build_synthesized_variant_entry(VariantEntrySpec {
         header: ctx.header,
         wt_gravy,
         variant_id: "wt_cropped_core",
-        label: "Soluble Core Crop",
-        rationale: format!(
-            "Truncates terminal signal/TM/disordered overhangs to soluble core {}..={}.",
-            crop_span.start_1based(),
-            crop_span.end_1based()
-        ),
-        crop_span,
+        label: if ctx.intent == ConstructCompartmentIntent::Membrane
+            && ctx.soluble_core_crop.contains_transmembrane_helix()
+        {
+            "Membrane Core Crop"
+        } else {
+            "Soluble Core Crop"
+        },
+        rationale,
+        crop_span: base.span,
         mutations_applied: Vec::new(),
         predicted_delta_sap_8a: 0.0,
         remaining_exposed_free_cys: rem_cys,
-        non_titratable_cys_masked: ctx.cropped_non_titratable_cys_masked,
+        non_titratable_cys_masked: base.non_titratable_cys_masked,
         variant_slice,
     }));
 }
 
 fn append_cys_scrubbed_variant(
     ctx: &VariantSynthesisContext<'_>,
+    base: VariantBaseSpan,
     wt_gravy: f32,
-    full_span: ConstructSpan1,
     panel: &mut Vec<SynthesizedConstructVariantDto>,
 ) {
     let Some(surf) = ctx.surface_audit else {
@@ -250,58 +337,61 @@ fn append_cys_scrubbed_variant(
     if surf.exposed_free_cysteines.is_empty() {
         return;
     }
-    let chosen_positions = collect_gated_cys_scrub_candidates(ctx, surf);
+    let chosen_positions = collect_gated_cys_scrub_candidates(ctx, surf, base.mature_biophys_span);
     if chosen_positions.is_empty() {
         return;
     }
-    let mut mutated = ctx.raw_residues.to_vec();
+    let (s0, e0) = VariantBaseSpan::slice_range_0based(base.span, ctx.raw_residues.len());
+    let mut mutated = ctx.raw_residues[s0..e0].to_vec();
+    let span_start1 = base.span.start_1based();
     let mut mut_labels = Vec::with_capacity(chosen_positions.len());
     for pos in chosen_positions {
-        let idx0 = pos.to_0based().as_usize();
-        if idx0 < mutated.len() && mutated[idx0] == Residue::C {
-            mutated[idx0] = Residue::S;
-            mut_labels.push(format!("C{}S", pos.get()));
+        let Some(local_pos1) = pos.get().checked_sub(span_start1).map(|d| d + 1) else {
+            continue;
+        };
+        let local_idx0 = usize::from(local_pos1 - 1);
+        if local_idx0 < mutated.len() && mutated[local_idx0] == Residue::C {
+            mutated[local_idx0] = Residue::S;
+            mut_labels.push(format!("C{local_pos1}S"));
         }
     }
     if mut_labels.is_empty() {
         return;
     }
-    let rem_exposed = surf
-        .exposed_free_cysteines
-        .len()
-        .saturating_sub(mut_labels.len());
+    let rem_exposed = count_remaining_exposed_cys_in_span(ctx.surface_audit, base.span, &mutated);
+    let span_suffix = if base.is_cropped {
+        format!(
+            " Composed onto recommended core boundaries {}..={}.",
+            base.span.start_1based(),
+            base.span.end_1based()
+        )
+    } else {
+        String::new()
+    };
     panel.push(build_synthesized_variant_entry(VariantEntrySpec {
         header: ctx.header,
         wt_gravy,
         variant_id: "cys_scrubbed",
         label: "Free-Cys Scrubbed",
         rationale: format!(
-            "Replaces {} hyper-exposed unconserved unpaired Cys (HSE-up <= 6, Cys freq < 50%, cap 4) with isosteric Ser while preserving conserved/interface/metal/disulfide Cys.",
+            "Replaces {} hyper-exposed unconserved unpaired Cys (HSE-up <= 6, Cys freq < 50%, cap 4) with isosteric Ser while preserving conserved/interface/metal/disulfide Cys.{span_suffix}",
             mut_labels.len()
         ),
-        crop_span: full_span,
+        crop_span: base.span,
         mutations_applied: mut_labels,
         predicted_delta_sap_8a: 0.0,
         remaining_exposed_free_cys: rem_exposed,
-        non_titratable_cys_masked: ctx.raw_non_titratable_cys_masked,
-        variant_slice: pvault_core::types::PolypeptideSlice::with_termini(
-            &mutated,
-            ctx.raw_termini,
-        ),
+        non_titratable_cys_masked: base.non_titratable_cys_masked,
+        variant_slice: pvault_core::types::PolypeptideSlice::with_termini(&mutated, base.termini),
     }));
 }
 
 struct ProssSerpVariantCtx<'a> {
     header: &'a str,
     raw_residues: &'a [Residue],
-    raw_termini: pvault_core::types::SequenceTermini,
     wt_gravy: f32,
-    soluble_core_crop: &'a SolubleCoreCropDto,
     surface_audit: Option<&'a ChainSurfaceAuditDto>,
-    full_span: ConstructSpan1,
-    wt_exposed_cys: usize,
-    raw_non_titratable_cys_masked: u16,
-    cropped_non_titratable_cys_masked: u16,
+    base: VariantBaseSpan,
 }
 
 fn count_remaining_exposed_cys_in_span(
@@ -331,8 +421,8 @@ fn append_pross_and_serp_variants(
     if !rescue.pross_rescue_mutations.is_empty() {
         append_pross_variants(ctx, &rescue.pross_rescue_mutations, panel);
     }
-    if let Some(patch) = rescue.serp_patches.first() {
-        append_serp_variant(ctx, patch, panel);
+    if !rescue.serp_patches.is_empty() {
+        append_serp_variant(ctx, &rescue.serp_patches, panel);
     }
 }
 
@@ -341,86 +431,80 @@ fn append_pross_variants(
     pross_mutations: &[pvault_3d::ProssRescueMutationDto],
     panel: &mut Vec<SynthesizedConstructVariantDto>,
 ) {
-    let cons_slice = &pross_mutations[..pross_mutations.len().min(3)];
+    let base = ctx.base;
+    let in_core: Vec<pvault_3d::ProssRescueMutationDto> = pross_mutations
+        .iter()
+        .filter(|m| base.mature_biophys_span.contains(m.position_1based))
+        .copied()
+        .collect();
+    if in_core.is_empty() {
+        return;
+    }
+    let (mat_s0, mat_e0) =
+        VariantBaseSpan::slice_range_0based(base.mature_biophys_span, ctx.raw_residues.len());
+    let cons_filtered;
+    let cons_slice: &[pvault_3d::ProssRescueMutationDto] = if base.is_cropped {
+        cons_filtered = crate::surface_and_rescue::filter_pross_proposals_colloidal_safe(
+            &ctx.raw_residues[mat_s0..mat_e0],
+            base.non_titratable_cys_masked,
+            &in_core,
+            3,
+        );
+        &cons_filtered
+    } else {
+        &in_core[..in_core.len().min(3)]
+    };
     let (cons_seq, cons_muts, cons_dsap) =
-        apply_pross_mutations_in_span(ctx.raw_residues, cons_slice, ctx.full_span);
+        apply_pross_mutations_in_span(ctx.raw_residues, cons_slice, base.span);
     if !cons_muts.is_empty() {
+        let cons_rationale = if base.is_cropped {
+            "Applies up to 3 highest-confidence surface solubilizing mutations reducing SAP-8Å combined with recommended core boundaries."
+        } else {
+            "Applies up to 3 highest-confidence surface solubilizing mutations reducing SAP-8Å."
+        };
         panel.push(build_synthesized_variant_entry(VariantEntrySpec {
             header: ctx.header,
             wt_gravy: ctx.wt_gravy,
             variant_id: "pross_conservative",
             label: "PROSS Conservative (Top 3)",
-            rationale:
-                "Applies up to 3 highest-confidence surface solubilizing mutations reducing SAP-8Å."
-                    .to_owned(),
-            crop_span: ctx.full_span,
-            mutations_applied: cons_muts,
+            rationale: cons_rationale.to_owned(),
+            crop_span: base.span,
+            mutations_applied: cons_muts.clone(),
             predicted_delta_sap_8a: cons_dsap,
             remaining_exposed_free_cys: count_remaining_exposed_cys_in_span(
                 ctx.surface_audit,
-                ctx.full_span,
+                base.span,
                 &cons_seq,
             ),
-            non_titratable_cys_masked: ctx.raw_non_titratable_cys_masked,
+            non_titratable_cys_masked: base.non_titratable_cys_masked,
             variant_slice: pvault_core::types::PolypeptideSlice::with_termini(
                 &cons_seq,
-                ctx.raw_termini,
+                base.termini,
             ),
         }));
     }
 
-    if pross_mutations.len() >= 4 {
-        let mut span = ctx.full_span;
-        let mut agg_termini = ctx.raw_termini;
-        let mut used_crop_span = false;
-        let crop = ctx.soluble_core_crop;
-        if crop.crop_applied
-            && let Some(rec_span) = crop.recommended_span
-        {
-            let s0 = usize::from(rec_span.start_1based() - 1).min(ctx.raw_residues.len());
-            let e0 = usize::from(rec_span.end_1based())
-                .min(ctx.raw_residues.len())
-                .max(s0);
-            if e0 > s0 {
-                span = rec_span;
-                used_crop_span = true;
-                agg_termini = pvault_core::types::PolypeptideSlice::with_termini(
-                    ctx.raw_residues,
-                    ctx.raw_termini,
-                )
-                .subslice(s0..e0)
-                .map_or(agg_termini, |s| s.termini());
-            }
-        }
-        // INV-D2-PROSS-COLLOIDAL-GUARD-6: when `pross_aggressive` uses a cropped span, re-verify
-        // cumulative Bjellqvist colloidal charge/pI safety directly on the cropped wild-type slice
-        // with `cropped_non_titratable_cys_masked` so removing a charged tail never introduces a
-        // cropped-slice precipitation regression.
-        let filtered_cropped_agg;
-        let agg_slice: &[pvault_3d::ProssRescueMutationDto] = if used_crop_span {
-            let s0 = usize::from(span.start_1based() - 1).min(ctx.raw_residues.len());
-            let e0 = usize::from(span.end_1based())
-                .min(ctx.raw_residues.len())
-                .max(s0);
-            let in_span: Vec<pvault_3d::ProssRescueMutationDto> = pross_mutations
-                .iter()
-                .filter(|m| span.contains(m.position_1based))
-                .copied()
-                .collect();
-            filtered_cropped_agg = crate::surface_and_rescue::filter_pross_proposals_colloidal_safe(
-                &ctx.raw_residues[s0..e0],
-                ctx.cropped_non_titratable_cys_masked,
-                &in_span,
+    if in_core.len() >= 4 {
+        let agg_filtered;
+        let agg_slice: &[pvault_3d::ProssRescueMutationDto] = if base.is_cropped {
+            agg_filtered = crate::surface_and_rescue::filter_pross_proposals_colloidal_safe(
+                &ctx.raw_residues[mat_s0..mat_e0],
+                base.non_titratable_cys_masked,
+                &in_core,
                 8,
             );
-            &filtered_cropped_agg
+            &agg_filtered
         } else {
-            &pross_mutations[..pross_mutations.len().min(8)]
+            &in_core[..in_core.len().min(8)]
         };
         let (agg_seq, agg_muts, agg_dsap) =
-            apply_pross_mutations_in_span(ctx.raw_residues, agg_slice, span);
-        if !agg_muts.is_empty() {
-            let rem_cys = count_remaining_exposed_cys_in_span(ctx.surface_audit, span, &agg_seq);
+            apply_pross_mutations_in_span(ctx.raw_residues, agg_slice, base.span);
+        // INV-W4B-VARIANT-COMPOSE-2 / INV-5.1: omit `pross_aggressive` if post-crop /
+        // colloidal-guard filtering collapses it to the exact same mutation set as
+        // `pross_conservative`.
+        if !agg_muts.is_empty() && agg_muts != cons_muts {
+            let rem_cys =
+                count_remaining_exposed_cys_in_span(ctx.surface_audit, base.span, &agg_seq);
             panel.push(build_synthesized_variant_entry(VariantEntrySpec {
                 header: ctx.header,
                 wt_gravy: ctx.wt_gravy,
@@ -429,45 +513,99 @@ fn append_pross_variants(
                 rationale:
                     "Applies up to 8 evolutionarily tolerated surface solubilizing mutations combined with soluble core boundaries."
                         .to_owned(),
-                crop_span: span,
+                crop_span: base.span,
                 mutations_applied: agg_muts,
                 predicted_delta_sap_8a: agg_dsap,
                 remaining_exposed_free_cys: rem_cys,
-                non_titratable_cys_masked: if used_crop_span {
-                    ctx.cropped_non_titratable_cys_masked
-                } else {
-                    ctx.raw_non_titratable_cys_masked
-                },
+                non_titratable_cys_masked: base.non_titratable_cys_masked,
                 variant_slice: pvault_core::types::PolypeptideSlice::with_termini(
                     &agg_seq,
-                    agg_termini,
+                    base.termini,
                 ),
             }));
         }
     }
 }
 
+fn parse_serp_sub_token(token: &str) -> Option<(Residue, ConstructPos1, Residue)> {
+    let tok = token.trim();
+    if tok.len() < 3 {
+        return None;
+    }
+    let wt_res = Residue::from_ascii(*tok.as_bytes().first()?)?;
+    let tgt_res = Residue::from_ascii(*tok.as_bytes().last()?)?;
+    let pos1 = tok[1..tok.len() - 1].parse::<u16>().ok()?;
+    let cpos = ConstructPos1::new(pos1)?;
+    (tgt_res != wt_res).then_some((wt_res, cpos, tgt_res))
+}
+
+fn is_serp_patch_within_span(
+    patch: &pvault_3d::SerpPatchDto,
+    allowed_span: ConstructSpan1,
+) -> bool {
+    let mut parsed_any = false;
+    for token in &patch.suggested_substitutions {
+        let Some((_, pos, _)) = parse_serp_sub_token(token) else {
+            return false;
+        };
+        if !allowed_span.contains(pos) {
+            return false;
+        }
+        parsed_any = true;
+    }
+    parsed_any
+}
+
 fn append_serp_variant(
     ctx: &ProssSerpVariantCtx<'_>,
-    patch: &pvault_3d::SerpPatchDto,
+    patches: &[pvault_3d::SerpPatchDto],
     panel: &mut Vec<SynthesizedConstructVariantDto>,
 ) {
-    let mut serp_seq = ctx.raw_residues.to_vec();
-    let mut serp_muts = Vec::new();
-    for token in &patch.suggested_substitutions {
-        let tok = token.trim();
-        if tok.len() >= 3
-            && let (Some(wt_b), Some(tgt_b)) = (tok.bytes().next(), tok.bytes().last())
-            && let Ok(pos1) = tok[1..tok.len() - 1].parse::<u16>()
-            && let Some(idx0) = pos1.checked_sub(1).map(usize::from)
-            && let (Some(wt_res), Some(tgt_res)) =
-                (Residue::from_ascii(wt_b), Residue::from_ascii(tgt_b))
-            && idx0 < serp_seq.len()
-            && serp_seq[idx0] == wt_res
-            && tgt_res != wt_res
-        {
-            serp_seq[idx0] = tgt_res;
-            serp_muts.push(format!("{}{pos1}{}", wt_res.to_char(), tgt_res.to_char()));
+    let base = ctx.base;
+    let in_core_patches: Vec<pvault_3d::SerpPatchDto> = patches
+        .iter()
+        .filter(|p| is_serp_patch_within_span(p, base.mature_biophys_span))
+        .cloned()
+        .collect();
+    if in_core_patches.is_empty() {
+        return;
+    }
+    let chosen_patch = if base.is_cropped {
+        let (mat_s0, mat_e0) =
+            VariantBaseSpan::slice_range_0based(base.mature_biophys_span, ctx.raw_residues.len());
+        let (safe_patches, _) = crate::surface_and_rescue::filter_serp_patches_colloidal_safe(
+            &ctx.raw_residues[mat_s0..mat_e0],
+            base.non_titratable_cys_masked,
+            &in_core_patches,
+            1,
+        );
+        let Some(first_safe) = safe_patches.into_iter().next() else {
+            return;
+        };
+        first_safe
+    } else {
+        in_core_patches[0].clone()
+    };
+
+    let (s0, e0) = VariantBaseSpan::slice_range_0based(base.span, ctx.raw_residues.len());
+    let span_start1 = base.span.start_1based();
+    let mut serp_seq = ctx.raw_residues[s0..e0].to_vec();
+    let mut serp_muts = Vec::with_capacity(chosen_patch.suggested_substitutions.len());
+    for token in &chosen_patch.suggested_substitutions {
+        let Some((wt_res, pos1, tgt_res)) = parse_serp_sub_token(token) else {
+            continue;
+        };
+        let Some(local_pos1) = pos1.get().checked_sub(span_start1).map(|d| d + 1) else {
+            continue;
+        };
+        let local_idx0 = usize::from(local_pos1 - 1);
+        if local_idx0 < serp_seq.len() && serp_seq[local_idx0] == wt_res {
+            serp_seq[local_idx0] = tgt_res;
+            serp_muts.push(format!(
+                "{}{local_pos1}{}",
+                wt_res.to_char(),
+                tgt_res.to_char()
+            ));
         }
     }
     if !serp_muts.is_empty() {
@@ -478,22 +616,22 @@ fn append_serp_variant(
             label: "SERp Crystallography Patch",
             rationale: format!(
                 "Reduces surface conformational entropy across loop {}..={} ({}) to promote crystal lattice contacts.",
-                patch.span.start_1based(),
-                patch.span.end_1based(),
-                patch.motif
+                chosen_patch.span.start_1based(),
+                chosen_patch.span.end_1based(),
+                chosen_patch.motif
             ),
-            crop_span: ctx.full_span,
+            crop_span: base.span,
             mutations_applied: serp_muts,
             predicted_delta_sap_8a: 0.0,
-            remaining_exposed_free_cys: if ctx.surface_audit.is_some() {
-                count_remaining_exposed_cys_in_span(ctx.surface_audit, ctx.full_span, &serp_seq)
-            } else {
-                ctx.wt_exposed_cys
-            },
-            non_titratable_cys_masked: ctx.raw_non_titratable_cys_masked,
+            remaining_exposed_free_cys: count_remaining_exposed_cys_in_span(
+                ctx.surface_audit,
+                base.span,
+                &serp_seq,
+            ),
+            non_titratable_cys_masked: base.non_titratable_cys_masked,
             variant_slice: pvault_core::types::PolypeptideSlice::with_termini(
                 &serp_seq,
-                ctx.raw_termini,
+                base.termini,
             ),
         }));
     }
