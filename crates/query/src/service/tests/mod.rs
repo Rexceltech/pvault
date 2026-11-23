@@ -430,7 +430,7 @@ fn test_p3d_structure_vault_roundtrip_and_cross_table_join() -> anyhow::Result<(
         None,
         crate::reader::TreeAlgorithm::NeighborJoining,
         crate::reader::TreeLeafLimit::DEFAULT_96,
-        crate::reader::AsrSubstitutionModel::Blosum62Empirical,
+        crate::reader::AsrSubstitutionModel::LgEmpirical,
     )?;
     assert_eq!(asr.ancestral_fasta_sequence.len(), 20);
 

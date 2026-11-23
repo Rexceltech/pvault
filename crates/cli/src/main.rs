@@ -690,8 +690,8 @@ pub(crate) struct AsrArgs {
     /// Optional internal or leaf `TreeNodeId` (defaults to the root node)
     #[arg(long)]
     pub(crate) node: Option<u16>,
-    /// Substitution rate model (`blosum62` or `jukes-cantor`)
-    #[arg(long, default_value = "blosum62")]
+    /// Substitution rate model (`lg`, `wag`, or `jukes-cantor`)
+    #[arg(long, default_value = "lg")]
     pub(crate) model: String,
     /// Phylogenetic tree algorithm (`nj` or `upgma`)
     #[arg(long, default_value = "nj")]
