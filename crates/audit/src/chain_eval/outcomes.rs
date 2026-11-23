@@ -133,24 +133,49 @@ impl CropDecision {
 fn classify_crop_reason(crop: &SolubleCoreCropDto, rec_span: ConstructSpan1) -> CropReason {
     let rs = rec_span.start_1based();
     let re = rec_span.end_1based();
-    let mut trims_sp = crop
+    let mut excised_sp_end = crop
         .signal_peptide_cleavage_pos
-        .is_some_and(|sp| sp.get() < rs);
-    let mut trims_tm = false;
-    let mut trims_idr = false;
+        .filter(|sp| sp.get() < rs)
+        .map_or(0, pvault_core::types::ConstructPos1::get);
+    let mut trims_n_tm = false;
+    let mut trims_c_tm = false;
     for ts in &crop.topology_spans {
-        let excised = ts.span.end_1based() < rs || ts.span.start_1based() > re;
-        if !excised {
-            continue;
-        }
         match ts.kind {
-            TopologySpanKind::SignalPeptide => trims_sp = true,
-            TopologySpanKind::TransmembraneHelix => trims_tm = true,
-            TopologySpanKind::LowComplexityIdr => trims_idr = true,
-            TopologySpanKind::CoiledCoil => {}
+            TopologySpanKind::SignalPeptide if ts.span.end_1based() < rs => {
+                excised_sp_end = excised_sp_end.max(ts.span.end_1based());
+            }
+            TopologySpanKind::TransmembraneHelix => {
+                if ts.span.end_1based() < rs {
+                    trims_n_tm = true;
+                }
+                if ts.span.start_1based() > re {
+                    trims_c_tm = true;
+                }
+            }
+            TopologySpanKind::SignalPeptide
+            | TopologySpanKind::LowComplexityIdr
+            | TopologySpanKind::CoiledCoil => {}
         }
     }
-    match (trims_sp, trims_tm, trims_idr) {
+    let trims_sp = excised_sp_end > 0;
+    let trims_tm = trims_n_tm || trims_c_tm;
+    let mut trims_idr = false;
+    for ts in &crop.topology_spans {
+        if ts.kind == TopologySpanKind::LowComplexityIdr
+            && (ts.span.end_1based() > re
+                || (ts.span.start_1based() < rs && rs > excised_sp_end.saturating_add(1)))
+        {
+            trims_idr = true;
+        }
+    }
+    let trims_extra_n = if trims_sp {
+        rs > excised_sp_end.saturating_add(1) && !trims_n_tm
+    } else {
+        (crop.trimmed_n_term_residues > 0 || rs > 1) && !trims_n_tm
+    };
+    let trims_extra_c = crop.trimmed_c_term_residues > 0 && !trims_c_tm;
+    let trims_overhang = trims_idr || trims_extra_n || trims_extra_c;
+    match (trims_sp, trims_tm, trims_overhang) {
         (true, false, false) => CropReason::SignalPeptideOnly,
         (false, true, false) => CropReason::TransmembraneAnchor,
         (false, false, _) => CropReason::DisorderedOverhang,

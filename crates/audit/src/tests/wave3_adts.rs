@@ -295,6 +295,76 @@ fn wave3_crop_decision_and_reason_classification() {
 }
 
 #[test]
+fn wave3_crop_reason_rejects_sp_only_and_tm_only_when_overhangs_coexist() {
+    let assert_mixed = |crop: &SolubleCoreCropDto, start: u16, end: u16| {
+        assert_eq!(
+            CropDecision::from_crop_dto(crop, None),
+            CropDecision::Recommended {
+                span: cspan(start, end),
+                reason: CropReason::MixedOverhang,
+                preserve_native_sp_in_variant: false,
+                emit_variant: true,
+            }
+        );
+    };
+
+    // 1. SP (1..=20) + unannotated 3D C-terminal overhang -> MixedOverhang (not SignalPeptideOnly)
+    let mut sp_plus_c_tail = empty_crop_dto();
+    sp_plus_c_tail.crop_applied = true;
+    sp_plus_c_tail.recommended_span = Some(cspan(21, 180));
+    sp_plus_c_tail.signal_peptide_cleavage_pos = Some(cpos(20));
+    sp_plus_c_tail.trimmed_n_term_residues = 20;
+    sp_plus_c_tail.trimmed_c_term_residues = 40;
+    assert_mixed(&sp_plus_c_tail, 21, 180);
+
+    // 2. SP (1..=20) + loop-cushioned mature N-terminal IDR (15..=50 overlapping rs=45) -> MixedOverhang
+    let mut sp_plus_cushioned_idr = empty_crop_dto();
+    sp_plus_cushioned_idr.crop_applied = true;
+    sp_plus_cushioned_idr.recommended_span = Some(cspan(45, 200));
+    sp_plus_cushioned_idr.signal_peptide_cleavage_pos = Some(cpos(20));
+    sp_plus_cushioned_idr.trimmed_n_term_residues = 44;
+    sp_plus_cushioned_idr.topology_spans = vec![make_topology_span(
+        TopologySpanKind::LowComplexityIdr,
+        15,
+        50,
+    )];
+    assert_mixed(&sp_plus_cushioned_idr, 45, 200);
+
+    // 3. C-term TM (185..=205) + loop-cushioned N-terminal IDR (1..=50 overlapping rs=45) -> MixedOverhang
+    let mut tm_plus_cushioned_idr = empty_crop_dto();
+    tm_plus_cushioned_idr.crop_applied = true;
+    tm_plus_cushioned_idr.recommended_span = Some(cspan(45, 180));
+    tm_plus_cushioned_idr.trimmed_n_term_residues = 44;
+    tm_plus_cushioned_idr.trimmed_c_term_residues = 25;
+    tm_plus_cushioned_idr.topology_spans = vec![
+        make_topology_span(TopologySpanKind::LowComplexityIdr, 1, 50),
+        make_topology_span(TopologySpanKind::TransmembraneHelix, 185, 205),
+    ];
+    assert_mixed(&tm_plus_cushioned_idr, 45, 180);
+
+    // 4. SP (1..=20) + mature N-terminal unannotated 3D overhang (rs=35 > 21) -> MixedOverhang
+    let mut sp_plus_unannotated_n = empty_crop_dto();
+    sp_plus_unannotated_n.crop_applied = true;
+    sp_plus_unannotated_n.recommended_span = Some(cspan(35, 200));
+    sp_plus_unannotated_n.signal_peptide_cleavage_pos = Some(cpos(20));
+    sp_plus_unannotated_n.trimmed_n_term_residues = 34;
+    assert_mixed(&sp_plus_unannotated_n, 35, 200);
+
+    // 5. C-term TM (185..=205) + unannotated N-terminal overhang (trimmed_n=34) -> MixedOverhang
+    let mut tm_plus_unannotated_n = empty_crop_dto();
+    tm_plus_unannotated_n.crop_applied = true;
+    tm_plus_unannotated_n.recommended_span = Some(cspan(35, 180));
+    tm_plus_unannotated_n.trimmed_n_term_residues = 34;
+    tm_plus_unannotated_n.trimmed_c_term_residues = 25;
+    tm_plus_unannotated_n.topology_spans = vec![make_topology_span(
+        TopologySpanKind::TransmembraneHelix,
+        185,
+        205,
+    )];
+    assert_mixed(&tm_plus_unannotated_n, 35, 180);
+}
+
+#[test]
 fn wave3_fitness_verdict_domain_completeness_and_deep_clade_evidence() {
     assert_eq!(core::mem::size_of::<FitnessVerdict>(), 1);
     assert_eq!(core::mem::size_of::<Option<FitnessVerdict>>(), 1);
