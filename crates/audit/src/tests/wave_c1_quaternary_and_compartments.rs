@@ -146,11 +146,19 @@ fn test_biophysical_compartment_fallback_and_cxxc_exclusion() {
         ChainConflictCompartment::PureIntracellular
     );
 
-    // 4. Plain cytosolic chain -> PureIntracellular
-    let cyto_chain = make_synthetic_chain_dto(4, Vec::new(), false, 0, Vec::new());
+    // 4. Plain cytosolic chain WITH verified 3D surface (0 disulfides) -> PureIntracellular
+    let mut cyto_chain = make_synthetic_chain_dto(4, Vec::new(), false, 0, Vec::new());
+    cyto_chain.surface_audit = Some(ChainSurfaceAuditDto::default());
     assert_eq!(
         classify_chain_conflict_compartment(&cyto_chain),
         ChainConflictCompartment::PureIntracellular
+    );
+    // 4b. Chain WITHOUT 3D structure (surface_audit == None) & no compartment hints/SP -> Abstain
+    // (cannot verify 0 disulfides without a 3D structure; `INV-S3B-MULTIMER-DISULFIDE-ABSTENTION-6`).
+    let no_3d_chain = make_synthetic_chain_dto(40, Vec::new(), false, 0, Vec::new());
+    assert_eq!(
+        classify_chain_conflict_compartment(&no_3d_chain),
+        ChainConflictCompartment::Abstain
     );
 
     // 5. Single non-CXXC disulfide -> Abstain

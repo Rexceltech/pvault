@@ -346,54 +346,42 @@ pub(crate) fn classify_chain_conflict_compartment(
     chain: &ChainViabilityDto,
 ) -> ChainConflictCompartment {
     if !chain.compartment_hints.is_empty() {
-        let mut has_intra = false;
-        let mut has_mem = false;
-        let mut has_extra = false;
-        for loc in &chain.compartment_hints {
-            let l = loc.to_ascii_lowercase();
-            if l.contains("secreted") || l.contains("extracellular") || l.contains("periplasm") {
-                has_extra = true;
+        return match crate::linkers_orthologs::CompartmentHintClass::classify(
+            &chain.compartment_hints,
+        ) {
+            crate::linkers_orthologs::CompartmentHintClass::PureExtracellular => {
+                ChainConflictCompartment::PureExtracellular
             }
-            if l.contains("membrane")
-                || l.contains("endoplasmic_reticulum")
-                || l.contains("endoplasmic reticulum")
-                || l.contains("golgi")
-                || l.contains("vacuole")
-                || l.contains("lysosome")
-                || l.contains("endosome")
-            {
-                has_mem = true;
+            crate::linkers_orthologs::CompartmentHintClass::PureCytoplasmic
+            | crate::linkers_orthologs::CompartmentHintClass::PureIntracellularOrganelle => {
+                ChainConflictCompartment::PureIntracellular
             }
-            if l.contains("cytoplasm")
-                || l.contains("cytosol")
-                || l.contains("nucleus")
-                || l.contains("mitochondri")
-                || l.contains("chloroplast")
-                || l.contains("peroxisome")
-                || l.contains("intracellular")
-            {
-                has_intra = true;
+            crate::linkers_orthologs::CompartmentHintClass::Empty
+            | crate::linkers_orthologs::CompartmentHintClass::MembraneOrSecretoryOrganelle
+            | crate::linkers_orthologs::CompartmentHintClass::MixedOrUnknown => {
+                ChainConflictCompartment::Abstain
             }
-        }
-        return match (has_extra, has_mem, has_intra) {
-            (true, false, false) => ChainConflictCompartment::PureExtracellular,
-            (false, false, true) => ChainConflictCompartment::PureIntracellular,
-            _ => ChainConflictCompartment::Abstain,
         };
     }
 
     if chain.tm_helices > 0 {
         return ChainConflictCompartment::Abstain;
     }
-    let non_cxxc_disulfides = chain.surface_audit.as_ref().map_or(0usize, |surf| {
-        surf.disulfide_pairs
-            .iter()
-            .filter(|pair| pair.res_j_1based.get().abs_diff(pair.res_i_1based.get()) >= 4)
-            .count()
-    });
-    let interchain_disulfides = chain.surface_audit.as_ref().map_or(0usize, |surf| {
-        usize::from(surf.interchain_disulfide_cysteines_count)
-    });
+    let Some(surf) = chain.surface_audit.as_ref() else {
+        // Without a 3D structure to verify disulfides, 0 observed 3D disulfides is missing data
+        // rather than proof of an intracellular disulfide-free fold (`INV-S3B-DOMAK-FURIN-LINKER-MULTIMER-4`).
+        return if chain.has_signal_peptide {
+            ChainConflictCompartment::PureExtracellular
+        } else {
+            ChainConflictCompartment::Abstain
+        };
+    };
+    let non_cxxc_disulfides = surf
+        .disulfide_pairs
+        .iter()
+        .filter(|pair| pair.res_j_1based.get().abs_diff(pair.res_i_1based.get()) >= 4)
+        .count();
+    let interchain_disulfides = usize::from(surf.interchain_disulfide_cysteines_count);
     let total_oxidizing_disulfides = non_cxxc_disulfides.saturating_add(interchain_disulfides);
     if chain.has_signal_peptide || total_oxidizing_disulfides >= 2 {
         ChainConflictCompartment::PureExtracellular

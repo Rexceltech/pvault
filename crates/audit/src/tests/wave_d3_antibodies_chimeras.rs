@@ -108,6 +108,7 @@ fn d3_1_asymmetric_homomer_interchain_disulfide_memo_guard() {
         interchain_disulfide_mask: vec![false; seq_len],
         cofactor_pocket_mask: vec![false; seq_len],
         verified_3d_cofactors: Vec::new(),
+        has_shared_3d_co_complex: false,
     };
     let mut spine_b = PrecomputedChainSpine {
         matched_motifs: Vec::new(),
@@ -118,6 +119,7 @@ fn d3_1_asymmetric_homomer_interchain_disulfide_memo_guard() {
         interchain_disulfide_mask: vec![false; seq_len],
         cofactor_pocket_mask: vec![false; seq_len],
         verified_3d_cofactors: Vec::new(),
+        has_shared_3d_co_complex: false,
     };
     assert!(spines_share_3d_eval_state(&spine_a, &spine_b));
     spine_b.interchain_disulfide_mask[10] = true;
@@ -166,7 +168,6 @@ fn d3_4_domain2_offset_protection_and_composite_info_diagnostic() {
         construct_topology_exclude_mask: Some(&full_topo),
         atom_topology_exclude_mask: None,
         metal_coordinated_construct_positions: Some(&metal_pos),
-        intent: ConstructCompartmentIntent::Cytosolic,
     });
     assert_eq!(priors[0].construct_pos, Some(cpos(101)));
     assert_eq!(priors[5].construct_pos, Some(cpos(106)));

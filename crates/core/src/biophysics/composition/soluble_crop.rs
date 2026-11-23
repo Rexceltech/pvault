@@ -337,6 +337,9 @@ pub enum CoreAnchorKind {
     MetalCluster = 2,
     /// Verified 3D structural disulfide bridge (`[max(1, i - 2), min(L, j + 2)]`).
     DisulfideBridge = 3,
+    /// 3D-confirmed folded globular core span protected from false 1D IDR overlap without
+    /// fabricating a metal-coordination rationale (`INV-S3B-COMPARTMENT-TOPOLOGY-3`).
+    Folded3dCore = 4,
 }
 
 const _: () = assert!(core::mem::size_of::<CoreAnchorKind>() == 1);
@@ -391,6 +394,14 @@ impl ProtectedCoreAnchor {
         Self::expanded(CoreAnchorKind::MetalCluster, start_pos, end_pos, 6, seq_len)
     }
 
+    /// Marks a 3D-confirmed folded globular core span `[start_pos, end_pos]` with a `0-aa` cap so
+    /// raw 1D IDR propensity cannot veto a 3D-verified folded intracellular domain.
+    #[inline]
+    #[must_use]
+    pub const fn folded_3d_core(start_pos: u16, end_pos: u16, seq_len: u16) -> Self {
+        Self::expanded(CoreAnchorKind::Folded3dCore, start_pos, end_pos, 0, seq_len)
+    }
+
     /// Expands a 3D structural disulfide bridge `[res_i, res_j]` by a `±2 aa` structural cap.
     #[inline]
     #[must_use]
@@ -425,14 +436,27 @@ enum TmCropPolicy {
 
 const _: () = assert!(core::mem::size_of::<Option<TmCropPolicy>>() == 1);
 
-/// Minimum residue clearance (`>= 12 aa`) required between an N-glycosylation sequon `Asn`
-/// position and any predicted transmembrane helix boundary for oligosaccharyltransferase (OST)
-/// accessibility (Nilsson & von Heijne 1993, *J. Biol. Chem.* 268:5798;
-/// `INV-D2-MEMBRANE-NGLYC-CLEARANCE-8`).
-pub const NILSSON_TM_CLEARANCE_AA: u16 = 12;
+/// Minimum residue clearance (`>= 14 aa`) required between an N-glycosylation sequon `Asn`
+/// positioned **N-terminal (upstream)** to a following transmembrane helix (`pos < tm_s`, where
+/// `Thr/Ser` at `pos + 2` lies 2 residues closer to the bilayer) for ER oligosaccharyltransferase
+/// (OST) accessibility (Nilsson & von Heijne 1993, *J. Biol. Chem.* 268:5798; Popov et al. 1997,
+/// *J. Biol. Chem.* 272:18325; `INV-S3B-COMPARTMENT-TOPOLOGY-3`).
+pub const NILSSON_TM_N_FLANK_CLEARANCE_AA: u16 = 14;
 
-/// Returns `true` if `pos_1based` falls inside or within [`NILSSON_TM_CLEARANCE_AA`] (`< 12 aa`)
-/// of any [`TopologySpanKind::TransmembraneHelix`] boundary in `topology_spans`.
+/// Minimum residue clearance (`>= 12 aa`) required between an N-glycosylation sequon `Asn`
+/// positioned **C-terminal (downstream)** to a preceding transmembrane helix (`pos > tm_e`) for
+/// ER oligosaccharyltransferase (OST) accessibility (Nilsson & von Heijne 1993, *J. Biol. Chem.*
+/// 268:5798; Popov et al. 1997, *J. Biol. Chem.* 272:18325).
+pub const NILSSON_TM_C_FLANK_CLEARANCE_AA: u16 = 12;
+
+/// Minimum C-flank / lower-bound ER-membrane OST clearance (`12 aa`) retained as an alias for
+/// [`NILSSON_TM_C_FLANK_CLEARANCE_AA`].
+pub const NILSSON_TM_CLEARANCE_AA: u16 = NILSSON_TM_C_FLANK_CLEARANCE_AA;
+
+/// Returns `true` if `pos_1based` falls inside a [`TopologySpanKind::TransmembraneHelix`] span or
+/// violates Nilsson & von Heijne (1993) / Popov et al. (1997) asymmetric ER-membrane OST clearance
+/// (`< 14 aa` upstream/N-terminal of a following TM helix, or `< 12 aa` downstream/C-terminal of a
+/// preceding TM helix).
 #[inline]
 #[must_use]
 pub fn is_within_tm_clearance_1based(pos_1based: u16, topology_spans: &[TopologySpanDto]) -> bool {
@@ -442,12 +466,13 @@ pub fn is_within_tm_clearance_1based(pos_1based: u16, topology_spans: &[Topology
         }
         let tm_s = sp.span.start_1based();
         let tm_e = sp.span.end_1based();
-        let dist = if pos_1based < tm_s {
-            tm_s - pos_1based
+        if pos_1based < tm_s {
+            tm_s.saturating_sub(pos_1based) < NILSSON_TM_N_FLANK_CLEARANCE_AA
+        } else if pos_1based > tm_e {
+            pos_1based.saturating_sub(tm_e) < NILSSON_TM_C_FLANK_CLEARANCE_AA
         } else {
-            pos_1based.saturating_sub(tm_e)
-        };
-        dist < NILSSON_TM_CLEARANCE_AA
+            true
+        }
     })
 }
 
@@ -485,7 +510,12 @@ fn collect_construct_topology_spans_and_anchors(
     );
     let metal_exclusions: Vec<ResidueSpan1Based> = soluble_anchors
         .iter()
-        .filter(|a| a.kind == CoreAnchorKind::MetalCluster)
+        .filter(|a| {
+            matches!(
+                a.kind,
+                CoreAnchorKind::MetalCluster | CoreAnchorKind::Folded3dCore
+            )
+        })
         .map(|a| ResidueSpan1Based::new(a.start_pos, a.end_pos))
         .collect();
 
@@ -519,6 +549,7 @@ struct CoreCropWindowState<'a> {
     seg_bounds: ResidueSpan1Based,
     crop_bounds: ResidueSpan1Based,
     preserve_tm_helices: bool,
+    has_curated_sp: bool,
     rationale: Vec<String>,
 }
 
@@ -532,6 +563,7 @@ impl<'a> CoreCropWindowState<'a> {
         soluble_anchors: &'a [ProtectedCoreAnchor],
         initial_bounds: ResidueSpan1Based,
         preserve_tm_helices: bool,
+        has_curated_sp: bool,
     ) -> Self {
         Self {
             topology_spans,
@@ -539,6 +571,7 @@ impl<'a> CoreCropWindowState<'a> {
             seg_bounds: initial_bounds,
             crop_bounds: initial_bounds,
             preserve_tm_helices,
+            has_curated_sp,
             rationale: Vec::new(),
         }
     }
@@ -710,14 +743,32 @@ impl<'a> CoreCropWindowState<'a> {
         }
     }
 
-    fn apply_terminal_core_trims(&mut self) {
+    fn is_type1_single_pass(&self) -> bool {
+        let mut tm_count = 0usize;
+        let mut has_sp = self.has_curated_sp;
+        for s in self.topology_spans {
+            match s.kind {
+                TopologySpanKind::TransmembraneHelix => tm_count += 1,
+                TopologySpanKind::SignalPeptide => has_sp = true,
+                TopologySpanKind::CoiledCoil | TopologySpanKind::LowComplexityIdr => {}
+            }
+        }
+        tm_count == 1 && has_sp
+    }
+
+    fn apply_terminal_core_trims(&mut self, tm_policy: TmCropPolicy) {
         // Universal 1D IDR Abstention: cleave strictly high-confidence SignalPeptide and
         // soluble-intent TransmembraneHelix spans in 1D; under Membrane intent, Hessa TM helices
         // are unconditionally preserved. IDR tail cropping requires 3D/MSA corroboration.
         self.seg_bounds = self.crop_bounds;
         if !self.preserve_tm_helices {
-            self.trim_n_terminal_overhangs();
-            self.trim_c_terminal_overhangs();
+            let is_type1 = self.is_type1_single_pass();
+            if !(is_type1 && tm_policy == TmCropPolicy::ExciseTmSecretedEctodomain) {
+                self.trim_n_terminal_overhangs();
+            }
+            if !(is_type1 && tm_policy == TmCropPolicy::ExciseTmCytosolicIntracellular) {
+                self.trim_c_terminal_overhangs();
+            }
         }
         self.preserve_core_anchor_boundaries();
     }
@@ -750,8 +801,14 @@ impl<'a> CoreCropWindowState<'a> {
         if seg.len() < Self::MIN_PARTITIONED_ECTODOMAIN_LEN {
             return None;
         }
-        let mut sub_state = Self::new(self.topology_spans, self.soluble_anchors, seg, false);
-        sub_state.apply_terminal_core_trims();
+        let mut sub_state = Self::new(
+            self.topology_spans,
+            self.soluble_anchors,
+            seg,
+            false,
+            self.has_curated_sp,
+        );
+        sub_state.apply_terminal_core_trims(TmCropPolicy::ExciseTmForSolubleCore);
         let trimmed_len = sub_state.crop_bounds.len();
         if trimmed_len < Self::MIN_PARTITIONED_ECTODOMAIN_LEN {
             return None;
@@ -779,6 +836,28 @@ impl<'a> CoreCropWindowState<'a> {
     ///
     /// Returns `true` when unpartitionable multi-pass/short TM topology resets `self.crop_bounds`
     /// to `fallback_bounds` (lacking any $\ge 40\text{ aa}$ soluble domain).
+    fn select_type1_intent_segment(
+        &self,
+        segments: &[ResidueSpan1Based],
+        tm1_start: u16,
+        tm1_end: u16,
+        tm_policy: TmCropPolicy,
+    ) -> Option<(ResidueSpan1Based, Vec<String>, &'static str)> {
+        let (cand, label) = match tm_policy {
+            TmCropPolicy::ExciseTmSecretedEctodomain => (
+                segments.iter().copied().find(|seg| seg.end_pos < tm1_start),
+                "secreted ectodomain",
+            ),
+            TmCropPolicy::ExciseTmCytosolicIntracellular => (
+                segments.iter().copied().find(|seg| seg.start_pos > tm1_end),
+                "cytosolic intracellular domain",
+            ),
+            _ => return None,
+        };
+        let ((ordered_len, _), bounds, rat) = self.evaluate_partition_segment(cand?)?;
+        (ordered_len >= Self::MIN_PARTITIONED_ECTODOMAIN_LEN).then_some((bounds, rat, label))
+    }
+
     fn partition_around_internal_tm_spans(
         &mut self,
         fallback_bounds: ResidueSpan1Based,
@@ -811,50 +890,37 @@ impl<'a> CoreCropWindowState<'a> {
         }
 
         let is_type1 = internal_tms.len() == 1
-            && self
-                .topology_spans
-                .iter()
-                .any(|s| s.kind == TopologySpanKind::SignalPeptide);
-        let first_tm = internal_tms[0];
-        let tm1_start = first_tm.span.start_1based();
-        let tm1_end = first_tm.span.end_1based();
+            && (self.has_curated_sp
+                || self
+                    .topology_spans
+                    .iter()
+                    .any(|s| s.kind == TopologySpanKind::SignalPeptide));
+        let tm1_start = internal_tms[0].span.start_1based();
+        let tm1_end = internal_tms[0].span.end_1based();
 
-        let intent_preferred = if is_type1 {
-            match tm_policy {
-                TmCropPolicy::ExciseTmSecretedEctodomain => segments
-                    .iter()
-                    .copied()
-                    .find(|seg| seg.end_pos < tm1_start)
-                    .and_then(|seg| self.evaluate_partition_segment(seg))
-                    .filter(|((ordered_len, _), _, _)| {
-                        *ordered_len >= Self::MIN_PARTITIONED_ECTODOMAIN_LEN
-                    })
-                    .map(|(_, bounds, rat)| (bounds, rat, "secreted ectodomain")),
-                TmCropPolicy::ExciseTmCytosolicIntracellular => segments
-                    .iter()
-                    .copied()
-                    .find(|seg| seg.start_pos > tm1_end)
-                    .and_then(|seg| self.evaluate_partition_segment(seg))
-                    .filter(|((ordered_len, _), _, _)| {
-                        *ordered_len >= Self::MIN_PARTITIONED_ECTODOMAIN_LEN
-                    })
-                    .map(|(_, bounds, rat)| (bounds, rat, "cytosolic intracellular domain")),
-                _ => None,
+        if is_type1 {
+            if let Some((pref_bounds, seg_rat, domain_label)) =
+                self.select_type1_intent_segment(&segments, tm1_start, tm1_end, tm_policy)
+            {
+                self.rationale
+                    .retain(|r| !r.starts_with("Retained intact "));
+                self.rationale.push(format!(
+                    "Partitioned around Type I single-pass transmembrane helix (aa {tm1_start}..{tm1_end}) to isolate {domain_label} (aa {}..{})",
+                    pref_bounds.start_pos, pref_bounds.end_pos
+                ));
+                self.rationale.extend(seg_rat);
+                self.crop_bounds = pref_bounds;
+                return false;
             }
-        } else {
-            None
-        };
-
-        if let Some((pref_bounds, seg_rat, domain_label)) = intent_preferred {
-            self.rationale
-                .retain(|r| !r.starts_with("Retained intact "));
-            self.rationale.push(format!(
-                "Partitioned around Type I single-pass transmembrane helix (aa {tm1_start}..{tm1_end}) to isolate {domain_label} (aa {}..{})",
-                pref_bounds.start_pos, pref_bounds.end_pos
-            ));
-            self.rationale.extend(seg_rat);
-            self.crop_bounds = pref_bounds;
-            return false;
+            if tm_policy == TmCropPolicy::ExciseTmCytosolicIntracellular {
+                self.crop_bounds = fallback_bounds;
+                self.rationale.clear();
+                self.rationale.push(
+                    "Type I single-pass transmembrane protein lacks a contiguous >= 40 aa folded intracellular cytosolic core; cytosolic cropping abstained (use Secreted intent for the ectodomain or Membrane intent)"
+                        .to_owned(),
+                );
+                return true;
+            }
         }
 
         let mut best_seg: Option<((u16, u16), ResidueSpan1Based, Vec<String>)> = None;
@@ -1046,7 +1112,12 @@ fn evaluate_cassette_core_topology(
         filter_soluble_core_anchors(params.explicit_anchors, &spans, sp_end, core_bounds);
     let metal_exclusions: Vec<ResidueSpan1Based> = soluble_anchors
         .iter()
-        .filter(|a| a.kind == CoreAnchorKind::MetalCluster)
+        .filter(|a| {
+            matches!(
+                a.kind,
+                CoreAnchorKind::MetalCluster | CoreAnchorKind::Folded3dCore
+            )
+        })
         .map(|a| {
             ResidueSpan1Based::new(
                 a.start_pos.saturating_sub(core_offset_u16),
@@ -1143,11 +1214,19 @@ fn compute_cassette_aware_core_crop(params: &CassetteCropParams<'_>) -> SolubleC
     let eval = evaluate_cassette_core_topology(core_slice, params);
 
     let preserve_tm = params.tm_policy == TmCropPolicy::PreserveTmHelices;
+    let has_curated_sp = matches!(
+        params.sp_override,
+        SignalPeptideOverride::Curated {
+            has_signal_peptide: true,
+            ..
+        }
+    );
     let mut state = CoreCropWindowState::new(
         &eval.topology_spans,
         &eval.soluble_anchors,
         core_bounds,
         preserve_tm,
+        has_curated_sp,
     );
     if let Some(sp) = eval.sp_span
         && sp.end_pos >= core_bounds.start_pos
@@ -1174,7 +1253,7 @@ fn compute_cassette_aware_core_crop(params: &CassetteCropParams<'_>) -> SolubleC
         }
     }
 
-    state.apply_terminal_core_trims();
+    state.apply_terminal_core_trims(params.tm_policy);
     let unpartitionable_tm_fallback = if preserve_tm {
         false
     } else {
@@ -1353,11 +1432,19 @@ fn compute_soluble_core_crop_impl(
     );
 
     let preserve_tm = tm_policy == TmCropPolicy::PreserveTmHelices;
+    let has_curated_sp = matches!(
+        sp_override,
+        SignalPeptideOverride::Curated {
+            has_signal_peptide: true,
+            ..
+        }
+    );
     let mut state = CoreCropWindowState::new(
         &topology_spans,
         &soluble_anchors,
         ResidueSpan1Based::new(1, seq_len),
         preserve_tm,
+        has_curated_sp,
     );
 
     if sp_end > 0 {
@@ -1372,7 +1459,7 @@ fn compute_soluble_core_crop_impl(
         }
     }
 
-    state.apply_terminal_core_trims();
+    state.apply_terminal_core_trims(tm_policy);
     if !preserve_tm {
         let _ =
             state.partition_around_internal_tm_spans(ResidueSpan1Based::new(1, seq_len), tm_policy);
@@ -1500,6 +1587,18 @@ pub fn predict_membrane_n_term_topology(
         return MembraneNTermTopology::Indeterminate;
     }
     tms.sort_unstable();
+
+    // Type-IV tail-anchored (TA) membrane proteins (Kutay et al. 1993, *Trends Cell Biol.*
+    // 3:399-404; Borgese et al. 2007): lack an N-terminal signal peptide, carry a single TM
+    // helix terminating within <= 30 aa of the C-terminus, and expose a larger N-terminal
+    // cytosolic domain (`N_in / C_out`).
+    if tms.len() == 1 {
+        let n_flank_len = tms[0].0;
+        let c_tail_len = n.saturating_sub(tms[0].1);
+        if c_tail_len <= 30 && n_flank_len > c_tail_len && n_flank_len >= 30 {
+            return MembraneNTermTopology::CytosolicInside;
+        }
+    }
 
     let mut n_side_kr = count_basic_kr(&residues[tms[0].0.saturating_sub(15)..tms[0].0]);
     let mut opp_side_kr = 0usize;

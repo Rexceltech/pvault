@@ -171,20 +171,30 @@ fn classify_synthetic_linker_subsequence(slice: &[Residue]) -> Option<&'static s
     None
 }
 
-/// Checks an engineered synthetic linker for secretory Furin/PCSK cleavage (`R-x-[RK]-R-{P}`,
-/// Duckert et al. 2004 `P1' != P` exclusion) strictly under `ConstructCompartmentIntent::Secreted`.
+/// Checks an engineered synthetic linker slice `residues[start_0..end_0_excl]` for secretory
+/// Furin/PCSK cleavage (`R-x-[RK]-R-{P}`, Duckert et al. 2004 `P1' != P` exclusion) strictly
+/// under `ConstructCompartmentIntent::Secreted`.
+///
+/// Scans `0..slice_len.saturating_sub(3)` and resolves `P1'` from `residues.get(start_0 + i + 4)`
+/// so junction-terminal `R-x-[RK]-R` sites whose `P1'` is the first residue of the downstream
+/// domain are detected while C-terminal truncation (`None`) and `P1' == Pro` remain excluded.
 fn detect_linker_protease_liability(
-    slice: &[Residue],
+    residues: &[Residue],
+    start_0: usize,
+    end_0_excl: usize,
     intent: ConstructCompartmentIntent,
 ) -> Option<String> {
     if intent != ConstructCompartmentIntent::Secreted {
         return None;
     }
-    for i in 0..slice.len().saturating_sub(4) {
+    let slice = residues.get(start_0..end_0_excl)?;
+    for i in 0..slice.len().saturating_sub(3) {
         if slice[i] == Residue::R
             && matches!(slice[i + 2], Residue::K | Residue::R)
             && slice[i + 3] == Residue::R
-            && slice[i + 4] != Residue::P
+            && residues
+                .get(start_0 + i + 4)
+                .is_some_and(|&p1_prime| p1_prime != Residue::P)
         {
             return Some("Furin/PCSK endoprotease cleavage site (R-x-[RK]-R-{P})".to_owned());
         }
@@ -192,9 +202,10 @@ fn detect_linker_protease_liability(
     None
 }
 
-/// Maximum physically extended trans-peptide contour reach per residue (`3.50 Å/aa`) used to
-/// detect taut/over-stretched synthetic fusion linkers (`d_ee / L >= 3.50 Å/aa`).
-const MAX_EXTENDED_CONTOUR_A_PER_AA: f32 = 3.50;
+/// Physical trans-peptide virtual $C_\alpha\text{–}C_\alpha$ step length (`3.80 Å`, Engh & Huber
+/// 1991; Zhou 2001). An $L$-residue linker spanning flanking domain anchors `start_0 - 1` and
+/// `end_0_excl` crosses exactly `L + 1` peptide bonds (`max_extended_contour = 3.80 * (L + 1)`).
+const TRANS_PEPTIDE_CA_STEP_A: f32 = 3.80;
 
 #[expect(
     clippy::cast_precision_loss,
@@ -228,9 +239,9 @@ fn build_linker_audit_entry_resolved_anchors(
         // and are exempt from engineered-linker geometric strain and protease liability warnings.
         LinkerOrigin::NaturalInterdomain => (None, false),
         LinkerOrigin::EngineeredSynthetic => {
-            let max_extended_contour = MAX_EXTENDED_CONTOUR_A_PER_AA * (slice.len() as f32);
+            let max_extended_contour = TRANS_PEPTIDE_CA_STEP_A * ((slice.len() + 1) as f32);
             (
-                detect_linker_protease_liability(slice, intent),
+                detect_linker_protease_liability(residues, spec.start_0, spec.end_0_excl, intent),
                 raw_dist_a.is_some_and(|dist| dist >= max_extended_contour),
             )
         }

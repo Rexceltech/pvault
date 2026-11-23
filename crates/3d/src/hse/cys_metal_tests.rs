@@ -687,3 +687,108 @@ fn d3_1_interchain_disulfide_exclude_mask_mutated_partner_and_audit() {
         "Adjacent Zn ligand His (1-based pos 13) must remain protected in metal_coordinated_residues: {metal_pos_1based:?}"
     );
 }
+
+#[test]
+fn test_s3b_apo_trilateration_mode_and_metallothionein_3d_thiolate_cage() {
+    use pvault_core::types::CofactorCode;
+
+    let hem = CofactorCode::from_ascii_trimmed("HEM").expect("HEM");
+    let nag = CofactorCode::from_ascii_trimmed("NAG").expect("NAG");
+    let nad = CofactorCode::from_ascii_trimmed("NAD").expect("NAD");
+    assert_eq!(
+        ApoMetalTrilaterationMode::from_experimental_and_cofactors(true, &[hem]),
+        ApoMetalTrilaterationMode::DisabledExperimentalHolo
+    );
+    assert_eq!(
+        ApoMetalTrilaterationMode::from_experimental_and_cofactors(false, &[hem]),
+        ApoMetalTrilaterationMode::Enabled
+    );
+    assert_eq!(
+        ApoMetalTrilaterationMode::from_experimental_and_cofactors(true, &[nag, nad]),
+        ApoMetalTrilaterationMode::Enabled
+    );
+
+    // 1. DisabledExperimentalHolo suppresses apo tetrahedral Zn2+ trilateration (e.g., P450cam 2CPP)
+    //    while preserving Step 2b Cbeta-fallback disulfides.
+    let (seq, atoms, frame, _cys_idxs) = build_tetrahedral_c4_zn_fixture();
+    let (_, sum_disabled) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&seq),
+        chi_frame: Some(&frame),
+        apo_metal_trilateration_mode: ApoMetalTrilaterationMode::DisabledExperimentalHolo,
+        ..HseSapInput::new(&atoms)
+    });
+    assert_eq!(
+        sum_disabled.metal_coordinated_cysteines_count, 0,
+        "DisabledExperimentalHolo must suppress speculative apo Zn2+ trilateration"
+    );
+
+    // 2. Human MT2A compact 3D thiolate cage (20 Cys): all 20 classified as MetalCoordinated,
+    //    zero ExposedFreeThiol; extended filament decoy with distant Cys remains unmasked.
+    let mt2a: Vec<Residue> = "MDPNCSCAAGDSCTCAGSCKCKECKCTSCKKSCCSCCPVGCAKCAQGCICKGASDKCSCCA"
+        .bytes()
+        .filter_map(Residue::from_ascii)
+        .collect();
+    // Place the 20 cysteines on two stacked 10-gon rings (r = 9.0 A, dz = 6.0 A) so every pairwise
+    // d_CB >= 5.56 A (> 4.65 A disulfide cutoff) while all 20 thiolates form a compact <= 6.0 A cluster.
+    let mut cys_slot = 0usize;
+    let compact_atoms: Vec<BackboneResidueAtoms> = (0..mt2a.len())
+        .map(|i| {
+            let (ca, cb) = if mt2a[i] == Residue::C {
+                let ring = cys_slot / 10;
+                let k = cys_slot % 10;
+                cys_slot += 1;
+                #[expect(clippy::cast_precision_loss, reason = "k < 10, ring < 2")]
+                let angle = (k as f32) * (core::f32::consts::TAU / 10.0);
+                #[expect(clippy::cast_precision_loss, reason = "ring < 2")]
+                let z = (ring as f32) * 6.0;
+                (
+                    [10.5 * angle.cos(), 10.5 * angle.sin(), z],
+                    [9.0 * angle.cos(), 9.0 * angle.sin(), z],
+                )
+            } else {
+                #[expect(clippy::cast_precision_loss, reason = "MT2A len = 61")]
+                let x = 40.0 + (i as f32) * 3.8;
+                ([x, 0.0, 0.0], [x, 1.5, 0.0])
+            };
+            BackboneResidueAtoms {
+                n: [ca[0] - 0.8, ca[1], ca[2]],
+                ca,
+                c: [ca[0] + 0.8, ca[1], ca[2]],
+                o: [ca[0] + 1.2, ca[1] + 0.8, ca[2]],
+                cb,
+            }
+        })
+        .collect();
+    let (_, mt_compact) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&mt2a),
+        ..HseSapInput::new(&compact_atoms)
+    });
+    assert_eq!(
+        mt_compact.metal_coordinated_cysteines_count, 20,
+        "Compact 3D MT2A cage must classify all 20 thiolates as MetalCoordinated"
+    );
+    assert_eq!(mt_compact.exposed_free_cysteines_total_count, 0);
+
+    // Extended filament (20 A spacing between residues): Step 3c 3D compact cluster gate rejects it!
+    let extended_atoms: Vec<BackboneResidueAtoms> = (0..mt2a.len())
+        .map(|i| {
+            #[expect(clippy::cast_precision_loss, reason = "MT2A len = 61")]
+            let x = (i as f32) * 20.0;
+            BackboneResidueAtoms {
+                n: [x - 1.0, 0.0, 0.0],
+                ca: [x, 0.0, 0.0],
+                c: [x + 1.0, 0.0, 0.0],
+                o: [x + 1.5, 1.0, 0.0],
+                cb: [x, 1.5, 0.0],
+            }
+        })
+        .collect();
+    let (_, mt_ext) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&mt2a),
+        ..HseSapInput::new(&extended_atoms)
+    });
+    assert_eq!(
+        mt_ext.metal_coordinated_cysteines_count, 0,
+        "Extended non-compact Cys-rich filament must NOT be promoted by Step 3c"
+    );
+}

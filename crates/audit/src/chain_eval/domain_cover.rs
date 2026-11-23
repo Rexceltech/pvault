@@ -6,7 +6,7 @@ use super::outcomes::{
     CladeAlignmentStats, CladeEvalOutcome, DeepCladeEvidence, FitnessEvalOutcome,
 };
 use crate::dto::{ConstructAuditQuery, ConstructColumnViolationDto, ConstructDefectKind};
-use crate::surface_and_rescue::PROSS_MIN_NEFF;
+use crate::surface_and_rescue::CLADE_MIN_NEFF;
 use pvault_core::biophysics::{
     CleavageEvalOptions, ConstructCompartmentIntent,
     evaluate_cleavage_and_mature_profile_with_options,
@@ -159,7 +159,7 @@ fn has_parent_relative_radical_buried_core_mutation(inp: &RadicalBuriedCoreCheck
         return false;
     };
     if !inp.clade_profile.neff.is_finite()
-        || inp.clade_profile.neff < PROSS_MIN_NEFF
+        || inp.clade_profile.neff < CLADE_MIN_NEFF
         || inp.mature_residues.is_empty()
         || inp.mature_residues == inp.parent_residues
     {

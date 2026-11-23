@@ -613,7 +613,6 @@ fn wave2_partial_p3d_chain_local_span_full_construct_rescue_parity() {
             .surface_audit
             .as_ref()
             .map(|s| s.metal_coordinated_residues.as_slice()),
-        intent: ConstructCompartmentIntent::Cytosolic,
     });
     for (atom_idx, prior) in priors_full.iter().enumerate() {
         assert_eq!(
@@ -683,7 +682,6 @@ fn wave2_partial_p3d_chain_local_span_cropped_construct_rescue_parity() {
             .surface_audit
             .as_ref()
             .map(|s| s.metal_coordinated_residues.as_slice()),
-        intent: ConstructCompartmentIntent::Cytosolic,
     });
     for (atom_idx, prior) in priors_crop.iter().enumerate().take(391).skip(2) {
         assert_eq!(

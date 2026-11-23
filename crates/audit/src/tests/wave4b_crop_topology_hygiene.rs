@@ -113,6 +113,7 @@ fn make_spine(
         interchain_disulfide_mask: vec![false; len],
         cofactor_pocket_mask: vec![false; len],
         verified_3d_cofactors: Vec::new(),
+        has_shared_3d_co_complex: false,
     }
 }
 
@@ -396,6 +397,7 @@ fn wave4b_1_secreted_sp_plus_uncroppable_c_tail_emits_crop_skipped() {
         raw_membrane_n_term_topology: MembraneNTermTopology::LumenalOrPeriplasmicOutside,
         has_signal_peptide: true,
         base_crop,
+        pre_abstention_reason: None,
         spine: &spine,
         clade_profile: None,
         aligned_query_cols: None,
@@ -458,6 +460,7 @@ fn wave4b_1_internal_linker_idr_never_triggers_terminal_overhang_abstention() {
         raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
         has_signal_peptide: false,
         base_crop: int_crop.clone(),
+        pre_abstention_reason: None,
         spine: &int_spine,
         clade_profile: None,
         aligned_query_cols: None,

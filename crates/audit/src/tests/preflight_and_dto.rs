@@ -1265,7 +1265,7 @@ fn audit_polish_6_clade_conservation_fail_closed() {
 #[test]
 fn audit_polish_6_pross_single_source_abstention() {
     use crate::chain_eval::{CladeEvalOutcome, FitnessEvalOutcome};
-    use crate::surface_and_rescue::{PROSS_MIN_NEFF, ProssRescueAbstention};
+    use crate::surface_and_rescue::{MIN_PROSS_MSA_NEFF, ProssRescueAbstention};
     use pvault_storage::backend::LocalMmapStorage;
 
     let fx = build_partial_domain_rescue_fixture();
@@ -1300,13 +1300,13 @@ fn audit_polish_6_pross_single_source_abstention() {
         );
     assert!(
         shallow_rescue.pross_rescue_mutations.is_empty(),
-        "Shallow clade (Neff=4.96 < {PROSS_MIN_NEFF}) must suppress PROSS mutations"
+        "Shallow clade (Neff=4.96 < {MIN_PROSS_MSA_NEFF}) must suppress PROSS mutations"
     );
     assert_eq!(
         shallow_abst,
         Some(ProssRescueAbstention::ShallowClade {
             clade_neff: 4.96,
-            sampled_rows: 16,
+            sampled_rows: fx.full_hoisted.sampled_rows,
         })
     );
     let mut ch_rounded = make_minimal_chain_dto(&fx.dag1);

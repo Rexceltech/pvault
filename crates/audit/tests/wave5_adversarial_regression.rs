@@ -785,8 +785,20 @@ fn wave5_crosslane_resolved_template_catalog_novelty_and_coverage_pct() {
 #[test]
 fn wave5_crosslane_12chain_homomer_buffer_and_compartment_conflict() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let sto = build_deep_stockholm_cluster("UBQ_FAM", "P0CG48", UBQ_MONOMER_76, &[]);
-    let svc = build_synthetic_service(dir.path(), &sto, Vec::new());
+    let sto = format!(
+        "{}{}",
+        build_deep_stockholm_cluster("UBQ_FAM", "P0CG48", UBQ_MONOMER_76, &[]),
+        build_deep_stockholm_cluster("GFP_FAM", "P42212", CANONICAL_GFP, &[]),
+    );
+    let gfp_p3d = make_experimental_chain(
+        "1GFL_A",
+        Some("P42212"),
+        CANONICAL_GFP,
+        [0.0, 0.0, 0.0],
+        Vec::new(),
+        Vec::new(),
+    );
+    let svc = build_synthetic_service(dir.path(), &sto, vec![gfp_p3d]);
 
     // 1. 12-copy flat-titration homomer -> COMPLEX_BUFFER_PH_CONFLICT with homomer-safe remediation
     let mut homomer_fasta = String::new();

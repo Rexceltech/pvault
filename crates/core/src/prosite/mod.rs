@@ -27,6 +27,7 @@ pub mod ast;
 pub mod catalog;
 pub mod catalog_data;
 pub mod evaluator;
+pub mod metal_motifs;
 pub mod parser;
 pub mod shift_or;
 
@@ -44,6 +45,7 @@ pub use self::catalog::{
 };
 pub use self::catalog_data::{CURATED_MOTIFS, PROSITE_BY_ID_INDEX, PROSITE_MOTIFS};
 pub use self::evaluator::*;
+pub use self::metal_motifs::{DenseCysThiolateCageWindow, detect_dense_cys_thiolate_cages};
 /// Canonical alias for a compiled PROSITE / ELM / 3Di motif automaton (`INV-POLYPEPTIDE-SLICE-TOTALITY-1`).
 pub type CompiledPrositePattern = PrositePattern;
 use self::parser::{

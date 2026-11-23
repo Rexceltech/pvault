@@ -681,7 +681,19 @@ fn project_domak_cuts_to_construct_domains(
         }
         let conn_len = right_start_1b - left_end_1b - 1;
         if conn_len > MAX_LINKER_CONNECTOR_AA {
-            continue;
+            // Allow > 60 aa non-core coil/IDR inter-domain connectors strictly when both sides
+            // possess real DSSP/coordination core anchors and the actual trimmed globules
+            // excluding the long connector each meet `MIN_DOMAK_GLOBULE_ATOMS`
+            // (`INV-S3B-DOMAK-FURIN-LINKER-MULTIMER-4`).
+            let left_trimmed_atoms = (left_m - seg_lo) + 1;
+            let right_trimmed_atoms = seg_hi - right_m;
+            if !(is_core_anchor[left_m]
+                && is_core_anchor[right_m]
+                && left_trimmed_atoms >= MIN_DOMAK_GLOBULE_ATOMS
+                && right_trimmed_atoms >= MIN_DOMAK_GLOBULE_ATOMS)
+            {
+                continue;
+            }
         }
         if conn_len < MIN_LINKER_CONNECTOR_AA {
             let deficit = MIN_LINKER_CONNECTOR_AA - conn_len;

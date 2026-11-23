@@ -652,6 +652,7 @@ fn eval_composite_with_poisoned_spine(
         interchain_disulfide_mask: vec![false; seq.len()],
         cofactor_pocket_mask: poisoned_mask,
         verified_3d_cofactors: vec![stu],
+        has_shared_3d_co_complex: false,
     };
     let mut q = ConstructAuditQuery::new("");
     q.include_rescue = true;

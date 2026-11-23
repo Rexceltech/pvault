@@ -63,6 +63,13 @@ const fn is_chelating_holo_residue(r: Residue) -> bool {
     matches!(r, Residue::C | Residue::H | Residue::D | Residue::E)
 }
 
+/// Canonical axial protein ligands coordinating heme/porphyrin iron (`His`, `Cys` [P450/NOS],
+/// `Tyr` [catalase], and `Met` [cytochrome *c* `Met80`]; Bowman & Bren 2008; Poulos 2014).
+#[inline]
+const fn is_heme_axial_holo_residue(r: Residue) -> bool {
+    matches!(r, Residue::C | Residue::H | Residue::Y | Residue::M)
+}
+
 #[inline]
 fn sidechains_mutually_converge(atoms: &[BackboneResidueAtoms], lo: usize, hi: usize) -> bool {
     let d_ca = sub(atoms[hi].ca, atoms[lo].ca);
@@ -383,11 +390,23 @@ pub fn build_holo_cofactor_metal_masks(
     if len == 0 {
         return HoloCofactorMetalMasks::default();
     }
+    // Gate heme/porphyrin axial `{His, Cys, Tyr, Met}` ligation and `min_k_template = 1` on
+    // `has_porphyrin && !has_non_porphyrin_metal` so dual-cofactor heme enzymes (e.g., catalase
+    // `HEM + NDP`) recognize single axial `Tyr` ligation while non-porphyrin transition metals
+    // remain strictly restricted to `{Cys, His, Asp, Glu}` (`INV-S3B-COFACTOR-STEREOCHEM-2`).
+    let porphyrin_only_metal_class = has_porphyrin && !has_non_porphyrin_metal;
+    let accepts_donor = |r: Residue| -> bool {
+        if porphyrin_only_metal_class {
+            is_heme_axial_holo_residue(r)
+        } else {
+            is_chelating_holo_residue(r)
+        }
+    };
     let mut candidates: Vec<usize> = input
         .raw_cofactor_contacts_0based
         .iter()
         .map(|&p| usize::from(p))
-        .filter(|&a| a < len && is_chelating_holo_residue(input.template_residues[a]))
+        .filter(|&a| a < len && accepts_donor(input.template_residues[a]))
         .collect();
     candidates.sort_unstable();
     candidates.dedup();
@@ -395,12 +414,7 @@ pub fn build_holo_cofactor_metal_masks(
         return HoloCofactorMetalMasks::default();
     }
 
-    let pure_porphyrin_only = has_porphyrin
-        && input
-            .bound_cofactors
-            .iter()
-            .all(CofactorCode::is_porphyrin_heme);
-    let min_k_template = if pure_porphyrin_only { 1 } else { 2 };
+    let min_k_template = if porphyrin_only_metal_class { 1 } else { 2 };
     let has_organic_ligand = input
         .bound_cofactors
         .iter()
@@ -435,7 +449,7 @@ pub fn build_holo_cofactor_metal_masks(
                 .filter(|&a| {
                     a < construct_seq.len()
                         && !is_mask_set(input.unmapped_atom_exclude_mask, a)
-                        && is_chelating_holo_residue(construct_seq[a])
+                        && accepts_donor(construct_seq[a])
                 })
                 .collect();
             if intact.len() >= k_template.min(3) {
@@ -666,6 +680,54 @@ mod tests {
         assert_eq!(
             fe_masks.verified_atom_indices,
             vec![5, 8, 11, 15, 40, 43, 46, 50]
+        );
+    }
+
+    #[test]
+    fn test_s3b_heme_axial_tyr_catalase_and_met_cytochrome_c_ligation() {
+        // 1. Catalase (HEM + NDP): single axial Tyr (no His/Cys needed) must be accepted.
+        let mut cat_seq = vec![Residue::A; 40];
+        cat_seq[12] = Residue::Y;
+        let mut cat_atoms = vec![make_atom([200.0, 0.0, 0.0], [200.0, 1.5, 0.0]); 40];
+        cat_atoms[12] = make_atom([0.0, 0.0, 0.0], [0.0, 1.5, 0.0]);
+        let hem = CofactorCode::from_ascii_trimmed("HEM").expect("HEM");
+        let ndp = CofactorCode::from_ascii_trimmed("NDP").expect("NDP");
+        let cat_masks = build_holo_cofactor_metal_masks(&HoloCofactorMetalMaskInput {
+            atoms: &cat_atoms,
+            template_residues: &cat_seq,
+            construct_atom_residues: None,
+            unmapped_atom_exclude_mask: None,
+            polymer_gap_runs: &[],
+            bound_cofactors: &[hem, ndp],
+            raw_cofactor_contacts_0based: &[12],
+        });
+        assert_eq!(
+            cat_masks.verified_atom_indices,
+            vec![12],
+            "Catalase HEM+NDP single axial Tyr must be recognized as holo heme ligand"
+        );
+
+        // 2. Cytochrome c (HEC): axial His18 + Met80 must both be recognized.
+        let mut cyt_seq = vec![Residue::A; 90];
+        cyt_seq[17] = Residue::H;
+        cyt_seq[79] = Residue::M;
+        let mut cyt_atoms = vec![make_atom([200.0, 0.0, 0.0], [200.0, 1.5, 0.0]); 90];
+        cyt_atoms[17] = make_atom([0.0, 0.0, 0.0], [0.0, 1.5, 0.0]);
+        cyt_atoms[79] = make_atom([4.2, 0.0, 0.0], [4.2, 1.5, 0.0]);
+        let hec = CofactorCode::from_ascii_trimmed("HEC").expect("HEC");
+        let cyt_masks = build_holo_cofactor_metal_masks(&HoloCofactorMetalMaskInput {
+            atoms: &cyt_atoms,
+            template_residues: &cyt_seq,
+            construct_atom_residues: None,
+            unmapped_atom_exclude_mask: None,
+            polymer_gap_runs: &[],
+            bound_cofactors: &[hec],
+            raw_cofactor_contacts_0based: &[17, 79],
+        });
+        assert_eq!(
+            cyt_masks.verified_atom_indices,
+            vec![17, 79],
+            "Cytochrome c HEC His+Met axial ligands must both be recognized"
         );
     }
 }

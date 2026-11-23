@@ -539,7 +539,6 @@ fn pr3_cofactor_pocket_mask_protects_pross_without_inflating_interface_count_and
         construct_topology_exclude_mask: None,
         atom_topology_exclude_mask: None,
         metal_coordinated_construct_positions: None,
-        intent: ConstructCompartmentIntent::Cytosolic,
     });
     assert!(
         priors[5].is_protected_site && !priors[4].is_protected_site,

@@ -115,6 +115,7 @@ fn build_empty_spine(poly: PolypeptideSlice<'_>) -> PrecomputedChainSpine {
         interchain_disulfide_mask: vec![false; len],
         cofactor_pocket_mask: vec![false; len],
         verified_3d_cofactors: Vec::new(),
+        has_shared_3d_co_complex: false,
     }
 }
 
@@ -272,6 +273,7 @@ fn w1b_req1_omp_beta_barrel_cytosolic_warning_and_crop_block() {
         raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
         has_signal_peptide: true,
         base_crop,
+        pre_abstention_reason: None,
         spine: &spine,
         clade_profile: None,
         aligned_query_cols: None,
@@ -334,6 +336,7 @@ fn w1b_req1_multipass_tm_residual_fragment_gate_and_membrane_intent_hygiene() {
         raw_membrane_n_term_topology: MembraneNTermTopology::LumenalOrPeriplasmicOutside,
         has_signal_peptide: false,
         base_crop: base_crop.clone(),
+        pre_abstention_reason: None,
         spine: &spine,
         clade_profile: None,
         aligned_query_cols: None,

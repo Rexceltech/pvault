@@ -139,8 +139,8 @@ pub struct ChainSurfaceAuditDto {
 ///
 /// Niche-optimized (`size_of::<Option<CofactorProvenance>>() == 1`):
 /// - `Motif1d`: sequence motif or `UniProt` text hint lacking 3D corroboration (`verified_3d == false`).
-/// - `Geometry3d`: 3D-geometry-corroborated metal coordination (e.g., Cys/His metal-shell geometry or `H-X3-H` 3D verification; `verified_3d == true`).
-/// - `PdbHolo`: validated `PV3DCOF1` holo ligand bound in an experimental 3D structure (`verified_3d == true`).
+/// - `Geometry3d`: 3D-geometry-inferred apo metal coordination lacking a crystallographic ligand (`verified_3d == false`).
+/// - `PdbHolo`: validated `PV3DCOF1` holo ligand observed in an experimental 3D structure (`verified_3d == true`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum CofactorProvenance {
@@ -156,12 +156,13 @@ const _: () = assert!(core::mem::size_of::<CofactorProvenance>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<CofactorProvenance>>() == 1);
 
 impl CofactorProvenance {
-    /// Returns `true` when this cofactor annotation has 3D structural corroboration
-    /// (`Geometry3d` or `PdbHolo`).
+    /// Returns `true` strictly when this cofactor is directly observed in an experimental holo
+    /// structure (`PdbHolo`), reserving `verified_3d == true` for crystallographic `HETATM`
+    /// ligands (`INV-S3B-COFACTOR-STEREOCHEM-2`).
     #[inline]
     #[must_use]
     pub const fn is_verified_3d(self) -> bool {
-        !matches!(self, Self::Motif1d)
+        matches!(self, Self::PdbHolo)
     }
 
     /// Returns the canonical lowercase `snake_case` wire string for this provenance tier.

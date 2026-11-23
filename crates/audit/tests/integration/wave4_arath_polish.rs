@@ -457,9 +457,9 @@ fn assert_flz1_and_flz13_apo_metal_audit(rep: &pvault_audit::ConstructAuditRepor
         flz1.cofactors.iter().any(|c| {
             c.label.contains("GATA")
                 && c.provenance == pvault_audit::CofactorProvenance::Geometry3d
-                && c.verified_3d
+                && !c.verified_3d
         }),
-        "FLZ1 3D-corroborated C4 ZnF must carry Geometry3d provenance (verified_3d: true), got {:?}",
+        "FLZ1 3D-corroborated C4 ZnF must carry Geometry3d provenance (verified_3d: false), got {:?}",
         flz1.cofactors
     );
     assert!(
@@ -848,11 +848,9 @@ fn wave4_active_site_and_lipase_triad_errors() {
     );
 }
 
-#[test]
-fn wave4_dag1_human_crop_and_internal_mucin_idr_remediation_coherence() {
-    let dir = tempfile::tempdir().unwrap();
-    let vault_path = dir.path().join("dag1.pvault");
-    let p3d_path = dir.path().join("structures.p3d");
+fn build_dag1_human_test_service(dir: &std::path::Path) -> VaultService<LocalMmapStorage> {
+    let vault_path = dir.join("dag1.pvault");
+    let p3d_path = dir.join("structures.p3d");
 
     let sto = format!(
         "# STOCKHOLM 1.0\n#=GF ID DAG1_Fam\n#=GF AC PF01083.1\n#=GS Q14118/1-895 DE DAG1 TaxID=9606\nQ14118/1-895 {DAG1_HUMAN_SEQ}\n//\n"
@@ -907,12 +905,39 @@ fn wave4_dag1_human_crop_and_internal_mucin_idr_remediation_coherence() {
     let p3d_reader = Arc::new(
         StructureVaultReader::open(LocalP3dMmapStorage::open(&p3d_path).unwrap()).unwrap(),
     );
-    let svc = VaultService::new(reader).with_structure_vault(p3d_reader);
+    VaultService::new(reader).with_structure_vault(p3d_reader)
+}
+
+#[test]
+fn wave4_dag1_human_crop_and_internal_mucin_idr_remediation_coherence() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = build_dag1_human_test_service(dir.path());
 
     let dag1_fasta = format!(">sp|Q14118|DAG1_HUMAN\n{DAG1_HUMAN_SEQ}\n");
+    // Under Cytosolic intent, Type-I DAG1_HUMAN has a disordered cytosolic tail (779..=895)
+    // and must abstain cleanly rather than leaking the extracellular ectodomain (28..=753).
+    let mut q_cyto = ConstructAuditQuery::new(&dag1_fasta);
+    q_cyto.cluster_selector = Some(ClusterSelector::ById(ClusterId::new(0).unwrap()));
+    let rep_cyto = svc.audit_construct(&q_cyto).expect("audit DAG1_HUMAN cyto");
+    assert!(
+        !rep_cyto.chains[0].soluble_core_crop.crop_applied,
+        "Cytosolic intent on Type-I DAG1_HUMAN with disordered tail must not leak ectodomain: {:?}",
+        rep_cyto.chains[0].soluble_core_crop
+    );
+    assert!(
+        rep_cyto
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "SOLUBLE_CORE_CROP_SKIPPED"),
+        "Cytosolic Type-I abstention must emit SOLUBLE_CORE_CROP_SKIPPED: {:?}",
+        rep_cyto.diagnostics
+    );
+
+    // Under Secreted intent, DAG1_HUMAN retains the 28..=753 soluble ectodomain crop.
     let mut q = ConstructAuditQuery::new(&dag1_fasta);
+    q.intent = pvault_core::biophysics::ConstructCompartmentIntent::Secreted;
     q.cluster_selector = Some(ClusterSelector::ById(ClusterId::new(0).unwrap()));
-    let rep = svc.audit_construct(&q).expect("audit DAG1_HUMAN");
+    let rep = svc.audit_construct(&q).expect("audit DAG1_HUMAN secreted");
 
     let ch = &rep.chains[0];
     assert_eq!(

@@ -3,7 +3,9 @@
 
 use crate::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms};
 use core::num::NonZeroU16;
-use pvault_core::types::{Construct, ModelAtomPos1, PolymerGapRun, Pos1, Residue, Span1};
+use pvault_core::types::{
+    CofactorCode, Construct, ModelAtomPos1, PolymerGapRun, Pos1, Residue, Span1,
+};
 use serde::{Deserialize, Serialize};
 
 /// Maximum number of surface hotspots emitted in `SpatialConservationSummaryDto` (`INV-5.1`).
@@ -431,6 +433,53 @@ impl MsaMetalLigandConservation<'_> {
     }
 }
 
+/// Controls whether geometry-only apo metal-shell trilateration and polynuclear thiolate-cluster
+/// inference (`cys_metal.rs` Steps 3a–3d) are permitted on a 3D template
+/// (`INV-S3B-COFACTOR-STEREOCHEM-2`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ApoMetalTrilaterationMode {
+    /// Active on predicted structures (AFDB/ESMFold) and experimental apo structures lacking
+    /// observed non-glycan biological `PV3DCOF1` ligands.
+    #[default]
+    Enabled = 1,
+    /// Active on experimental structures carrying observed non-glycan biological `PV3DCOF1`
+    /// ligands (e.g., P450cam `2CPP` with `HEM` and zero crystallographic `ZN`). Suppresses
+    /// speculative Steps 3a–3d while preserving Step 1a/1b holo masks and Step 2a/2b disulfides.
+    DisabledExperimentalHolo = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<ApoMetalTrilaterationMode>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<ApoMetalTrilaterationMode>>() == 1);
+
+impl ApoMetalTrilaterationMode {
+    /// Derives the canonical trilateration policy from experimental provenance and `PV3DCOF1`
+    /// `bound_cofactors`.
+    ///
+    /// Disables speculative apo metal-shell trilateration (`Steps 3a–3b`) strictly on experimental
+    /// structures carrying an observed `ProstheticMetalOrRedox` holo cofactor (`HEM`, `HEC`, `FES`,
+    /// `SF4`, `ZN`, `FE`, `CU`, `MN`, `CO`, `NI`, `MO`, etc., e.g. P450cam `2CPP`), while keeping
+    /// apo-metal experimental crystals (including glycosylated or nucleotide-only crystals lacking
+    /// observed prosthetic/metal ligands) and predicted AFDB structures eligible.
+    #[inline]
+    #[must_use]
+    pub fn from_experimental_and_cofactors(
+        is_experimental: bool,
+        bound_cofactors: &[CofactorCode],
+    ) -> Self {
+        let has_prosthetic_holo = is_experimental
+            && bound_cofactors.iter().any(|c| {
+                c.classify_cofactor()
+                    == Some(pvault_core::types::CofactorClass::ProstheticMetalOrRedox)
+            });
+        if has_prosthetic_holo {
+            Self::DisabledExperimentalHolo
+        } else {
+            Self::Enabled
+        }
+    }
+}
+
 /// Cohesive borrowed input descriptor for [`super::compute_spatial_conservation_hse_sap_with_input`] (`RM-116`,
 /// `INV-3D-COMPARTMENT-AND-DOMAIN-DIPOLE-1`, `INV-P3D-PER-RESIDUE-CONFIDENCE`, `INV-GEOM-COORD-PROJECTION-1`).
 ///
@@ -458,6 +507,8 @@ pub struct HseSapInput<'a> {
     /// Optional per-atom mask (`0..atoms.len()`) of cysteines verified to form a covalent
     /// inter-chain disulfide bond on an experimental co-complex (`INV-D3-INTERCHAIN-DISULFIDE-1`).
     pub interchain_disulfide_mask: Option<&'a [bool]>,
+    /// Policy gating geometry-only apo metal-shell trilateration (`INV-S3B-COFACTOR-STEREOCHEM-2`).
+    pub apo_metal_trilateration_mode: ApoMetalTrilaterationMode,
 }
 
 impl<'a> HseSapInput<'a> {
@@ -480,6 +531,7 @@ impl<'a> HseSapInput<'a> {
             native_residues: None,
             msa_metal_ligand_conservation: None,
             interchain_disulfide_mask: None,
+            apo_metal_trilateration_mode: ApoMetalTrilaterationMode::Enabled,
         }
     }
 

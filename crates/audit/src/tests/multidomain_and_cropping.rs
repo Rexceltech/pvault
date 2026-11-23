@@ -1390,6 +1390,7 @@ fn edge_case_2a_crop_abstention_reasons_msa_motif_moderate_plddt_and_min_trim() 
             interchain_disulfide_mask: vec![false; full_seq.len()],
             cofactor_pocket_mask: vec![false; full_seq.len()],
             verified_3d_cofactors: Vec::new(),
+            has_shared_3d_co_complex: false,
         }
     };
 
@@ -1415,6 +1416,7 @@ fn edge_case_2a_crop_abstention_reasons_msa_motif_moderate_plddt_and_min_trim() 
                 pvault_core::biophysics::MembraneNTermTopology::Indeterminate,
             has_signal_peptide: false,
             base_crop: crop_in,
+            pre_abstention_reason: None,
             spine,
             clade_profile,
             aligned_query_cols,

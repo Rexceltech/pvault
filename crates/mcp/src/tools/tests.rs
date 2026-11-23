@@ -495,21 +495,27 @@ fn test_wave2_mcp_evaluate_construct_tm_offending_span_and_intent_parity() -> an
                 s0 >= 130 && s1 <= 170 && s0 <= s1,
                 "TM_HELIX_SOLUBLE_MISMATCH span must identify offending TM helix, got {span}"
             );
-            let rec_span = &payload["chains"][0]["soluble_core_crop"]["recommended_span"];
-            let crop_end = rec_span["end"].as_u64().expect("recommended_span.end");
-            assert!(
-                s0 > crop_end,
-                "TM offending span [{s0}, {s1}] must lie downstream of retained soluble core end {crop_end}"
-            );
-            let expected_action_start = if intent == "secreted" {
-                1
+            let crop_obj = &payload["chains"][0]["soluble_core_crop"];
+            let crop_end = crop_obj["recommended_span"]["end"].as_u64().expect("end");
+            if intent == "secreted" {
+                assert!(s0 > crop_end, "TM span [{s0}, {s1}] must follow {crop_end}");
+                assert_eq!(
+                    tm_diag["action_payload"].as_str(),
+                    Some(format!("1:{crop_end}").as_str())
+                );
             } else {
-                rec_span["start"].as_u64().expect("recommended_span.start")
-            };
-            assert_eq!(
-                tm_diag["action_payload"].as_str(),
-                Some(format!("{expected_action_start}:{crop_end}").as_str())
-            );
+                // Short-tail Type-I receptor abstains under Cytosolic intent rather than leaking ectodomain.
+                assert_eq!(
+                    crop_obj["crop_applied"].as_bool(),
+                    Some(false),
+                    "{crop_obj}"
+                );
+                assert!(
+                    diags
+                        .iter()
+                        .any(|d| d["code"].as_str() == Some("SOLUBLE_CORE_CROP_SKIPPED"))
+                );
+            }
         }
         if intent == "secreted" || intent == "membrane" {
             let out_path = tmp.path().join(format!("wave2_{intent}.json"));

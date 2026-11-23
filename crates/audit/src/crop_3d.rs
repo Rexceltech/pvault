@@ -420,6 +420,7 @@ pub(super) struct FourLayerCropInput<'a> {
     pub(super) raw_membrane_n_term_topology: MembraneNTermTopology,
     pub(super) has_signal_peptide: bool,
     pub(super) base_crop: SolubleCoreCropDto,
+    pub(super) pre_abstention_reason: Option<crate::chain_eval::SolubleCropAbstentionReason>,
     pub(super) spine: &'a PrecomputedChainSpine,
     pub(super) clade_profile: Option<&'a CladeConservationProfile>,
     pub(super) aligned_query_cols: Option<&'a [Option<CentroidCol0>]>,
@@ -950,7 +951,9 @@ pub(super) fn resolve_4layer_3d_soluble_core_crop(
         };
     }
 
-    let mut abstention_reason = if (input.intent != ConstructCompartmentIntent::Membrane
+    let mut abstention_reason = if let Some(pre_reason) = input.pre_abstention_reason {
+        Some(Cow::Borrowed(pre_reason.as_message()))
+    } else if (input.intent != ConstructCompartmentIntent::Membrane
         && crop.contains_transmembrane_helix())
         || residues.len() < 45
     {
@@ -1024,34 +1027,41 @@ pub(super) fn resolve_4layer_3d_soluble_core_crop(
     }
 }
 
-/// Evaluates whether a Type-I single-pass receptor's post-TM1 intracellular segment
-/// `[intra_start_1based..=seq_len]` contains a 3D-structured folded core (`>= 40 aa`,
-/// `INV-D2-TYPE1-CROP-ORIENTATION-9`).
-///
-/// Returns:
-/// - `Some(true)` when annotated 3D quality (`PredictedPlddt` / `ExperimentalHalfBFactor`) covers
-///   `>= 50%` of the intracellular segment and `>= 40 aa` are 3D-structured (e.g., EGFR kinase).
-/// - `Some(false)` when annotated 3D quality covers `>= 50%` and `< 40 aa` are 3D-structured
-///   (e.g., `DAG1_HUMAN` `775..=895` at `pLDDT = 35`), signaling fallback to the largest soluble core.
-/// - `None` when annotated 3D coverage over the intracellular segment is absent or `< 50%`
-///   (delegating to the 1D `>= 40 aa` non-IDR floor).
-pub(super) fn has_folded_3d_intracellular_core(
+/// Closed 3-state outcome classifying a Type-I single-pass receptor's post-TM1 intracellular
+/// region (`[intra_start_1based..=seq_len]`) from quality-annotated 3D coverage
+/// (`INV-D2-TYPE1-CROP-ORIENTATION-9`, `INV-S3B-COMPARTMENT-TOPOLOGY-3`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum Type1Intracellular3dFold {
+    /// Quality-annotated 3D coverage (`>= 50%`) confirms a `>= 40 aa` folded intracellular core
+    /// spanning `ConstructSpan1` (1-based inclusive `[first_structured..=last_structured]`).
+    FoldedCore(ConstructSpan1),
+    /// Quality-annotated 3D coverage (`>= 50%`) or short tail length (`< 40 aa`) confirms no
+    /// folded intracellular core exists (e.g., `DAG1_HUMAN` disordered tail).
+    DisorderedOrShortTail,
+    /// Annotated 3D quality track is absent or covers `< 50%` of the intracellular segment.
+    Insufficient3dCoverage,
+}
+
+/// Evaluates a Type-I single-pass receptor's post-TM1 intracellular segment
+/// `[intra_start_1based..=seq_len]` and returns its [`Type1Intracellular3dFold`] classification
+/// plus the 3D-structured folded core span when present.
+pub(super) fn resolve_folded_3d_intracellular_core_span(
     track: DisorderTemplateTrack<'_>,
     seq_len: usize,
     intra_start_1based: u16,
     anchors: &[ProtectedCoreAnchor],
-) -> Option<bool> {
+) -> Type1Intracellular3dFold {
     const MIN_FOLDED_INTRACELLULAR_AA: usize = 40;
     let p3d_ctx = track.disorder_p3d;
     let proj = track.disorder_proj;
     let quality = p3d_ctx.quality_track();
     if matches!(quality, PerResidue3dQuality::Unannotated) {
-        return None;
+        return Type1Intracellular3dFold::Insufficient3dCoverage;
     }
     let intra_s0 = usize::from(intra_start_1based.saturating_sub(1)).min(seq_len);
     let intra_len = seq_len.saturating_sub(intra_s0);
     if intra_len < MIN_FOLDED_INTRACELLULAR_AA {
-        return Some(false);
+        return Type1Intracellular3dFold::DisorderedOrShortTail;
     }
     let mapped_annotated = (intra_s0..seq_len)
         .filter(|&q0| {
@@ -1063,16 +1073,33 @@ pub(super) fn has_folded_3d_intracellular_core(
         })
         .count();
     if mapped_annotated.saturating_mul(2) < intra_len {
-        return None;
+        return Type1Intracellular3dFold::Insufficient3dCoverage;
     }
     let disorder_ctx = Prepared3dDisorderContext::build_reconciled(track);
     let is_3d_structured =
         build_3d_structured_mask_with_ctx(seq_len, track, &disorder_ctx, anchors, None);
-    let structured_count = is_3d_structured[intra_s0..seq_len]
-        .iter()
-        .filter(|&&s| s)
-        .count();
-    Some(structured_count >= MIN_FOLDED_INTRACELLULAR_AA)
+    let mut structured_count = 0usize;
+    let mut first_s0: Option<usize> = None;
+    let mut last_s0: usize = intra_s0;
+    for (rel, &is_struct) in is_3d_structured[intra_s0..seq_len].iter().enumerate() {
+        if is_struct {
+            let pos0 = intra_s0 + rel;
+            if first_s0.is_none() {
+                first_s0 = Some(pos0);
+            }
+            last_s0 = pos0;
+            structured_count += 1;
+        }
+    }
+    if structured_count >= MIN_FOLDED_INTRACELLULAR_AA
+        && let Some(lo0) = first_s0
+        && let (Ok(s1), Ok(e1)) = (u16::try_from(lo0 + 1), u16::try_from(last_s0 + 1))
+        && let Some(span) = ConstructSpan1::from_raw_1based(s1, e1)
+    {
+        Type1Intracellular3dFold::FoldedCore(span)
+    } else {
+        Type1Intracellular3dFold::DisorderedOrShortTail
+    }
 }
 
 fn evaluate_4layer_3d_crop_with_template(

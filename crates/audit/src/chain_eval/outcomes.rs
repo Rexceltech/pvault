@@ -17,7 +17,7 @@ use crate::dto::{
     ConstructDomainSpanDto,
 };
 use crate::multimer_novelty::is_o2_labile_fes_hint;
-use crate::surface_and_rescue::PROSS_MIN_NEFF;
+use crate::surface_and_rescue::{CLADE_MIN_NEFF, MIN_PROSS_MSA_NEFF};
 use pvault_core::biophysics::{
     ConstructCompartmentIntent, InterDomainLinkerAuditDto, NDegronAuditDto, SolubleCoreCropDto,
     TopologySpanKind,
@@ -256,8 +256,9 @@ pub(crate) enum DomainCompleteness {
 const _: () = assert!(core::mem::size_of::<DomainCompleteness>() <= 8);
 
 /// Proof token attesting that clade evolutionary depth meets the uniform floor
-/// (`neff.is_finite() && neff >= PROSS_MIN_NEFF (5.0) && sampled_rows >= 5`) required before
-/// trusting evolutionary rescue / coupling signals (`INV-W3-1`, `INV-W4A-7`).
+/// (`neff.is_finite() && neff >= CLADE_MIN_NEFF (5.0) && sampled_rows >= 5`) required before
+/// trusting evolutionary conservation, twilight-zone matching, and `SERp` signals (`INV-W3-1`,
+/// `INV-W4A-7`).
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) struct DeepCladeEvidence {
     neff: f32,
@@ -267,7 +268,7 @@ pub(crate) struct DeepCladeEvidence {
 const _: () = assert!(core::mem::size_of::<DeepCladeEvidence>() <= 16);
 
 impl DeepCladeEvidence {
-    /// Minimum sampled homolog rows required alongside `PROSS_MIN_NEFF` (`5.0`).
+    /// Minimum sampled homolog rows required alongside `CLADE_MIN_NEFF` (`5.0`).
     pub(crate) const MIN_SAMPLED_ROWS: usize = 5;
 
     /// Constructs a [`Self`] proof token strictly when `neff.is_finite() && neff >= 5.0` and
@@ -275,7 +276,7 @@ impl DeepCladeEvidence {
     #[inline]
     #[must_use]
     pub(crate) fn try_new(neff: f32, sampled_rows: usize) -> Option<Self> {
-        if neff.is_finite() && neff >= PROSS_MIN_NEFF && sampled_rows >= Self::MIN_SAMPLED_ROWS {
+        if neff.is_finite() && neff >= CLADE_MIN_NEFF && sampled_rows >= Self::MIN_SAMPLED_ROWS {
             Some(Self { neff, sampled_rows })
         } else {
             None
@@ -294,6 +295,56 @@ impl DeepCladeEvidence {
     #[must_use]
     pub(crate) const fn sampled_rows(self) -> usize {
         self.sampled_rows
+    }
+}
+
+/// Proof token attesting that clade evolutionary depth meets Goldenzweig et al. (2016)
+/// *Mol. Cell* 63:337–346 PROSS depth (`neff >= MIN_PROSS_MSA_NEFF (20.0) && sampled_rows >= 5`)
+/// without synthetic 3Di pseudocount blending (`INV-S3B-PROSS-DEPTH-AND-REBASE-1`).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub(crate) struct ProssDeepCladeEvidence {
+    neff: f32,
+    sampled_rows: usize,
+}
+
+const _: () = assert!(core::mem::size_of::<ProssDeepCladeEvidence>() <= 16);
+
+impl ProssDeepCladeEvidence {
+    #[inline]
+    #[must_use]
+    pub(crate) fn try_new(neff: f32, sampled_rows: usize) -> Option<Self> {
+        if neff.is_finite()
+            && neff >= MIN_PROSS_MSA_NEFF
+            && sampled_rows >= DeepCladeEvidence::MIN_SAMPLED_ROWS
+        {
+            Some(Self { neff, sampled_rows })
+        } else {
+            None
+        }
+    }
+}
+
+/// Closed 1-byte abstention reason for pre-4-layer soluble core cropping (`INV-S3B-COMPARTMENT-TOPOLOGY-3`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum SolubleCropAbstentionReason {
+    /// Type-I (`SP + 1 TM`) receptor audited under `Cytosolic` intent whose post-TM1 intracellular
+    /// segment lacks a folded `>= 40 aa` core; abstains instead of leaking the extracellular ectodomain.
+    NoFoldedCytosolicCore = 1,
+}
+
+const _: () = assert!(core::mem::size_of::<SolubleCropAbstentionReason>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<SolubleCropAbstentionReason>>() == 1);
+
+impl SolubleCropAbstentionReason {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn as_message(self) -> &'static str {
+        match self {
+            Self::NoFoldedCytosolicCore => {
+                "Type I single-pass transmembrane receptor lacks a folded >= 40 aa intracellular cytosolic core; soluble-core cropping abstained to avoid proposing the extracellular ectodomain under Cytosolic intent (switch to Secreted intent for the ectodomain or Membrane intent)."
+            }
+        }
     }
 }
 
@@ -681,8 +732,42 @@ pub(crate) fn materialize_construct_rescue_dto(
     })
 }
 
+/// Closed 1-byte inter-chain 3D disulfide evaluation coverage state (`INV-S3B-DOMAK-FURIN-LINKER-MULTIMER-4`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum InterchainDisulfideCoverage {
+    /// Monomer query or cysteine-free chain (`cys_count == 0`) where inter-chain disulfides cannot occur.
+    #[default]
+    MonomerNotApplicable = 1,
+    /// Multimer chain mapped into at least one shared multi-chain 3D biological assembly with a partner chain.
+    CoComplexEvaluated = 2,
+    /// Cysteine-bearing multimer chain (`cys_count > 0`) whose partner chains lack a shared 3D co-complex template.
+    MultimerNoCoComplexTemplate = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<InterchainDisulfideCoverage>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<InterchainDisulfideCoverage>>() == 1);
+
+impl InterchainDisulfideCoverage {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn resolve(
+        stoichiometry: super::ComplexStoichiometryKind,
+        slice_cys_count: u16,
+        has_shared_3d_co_complex: bool,
+    ) -> Self {
+        if !stoichiometry.is_multimer() || slice_cys_count == 0 {
+            Self::MonomerNotApplicable
+        } else if has_shared_3d_co_complex {
+            Self::CoComplexEvaluated
+        } else {
+            Self::MultimerNoCoComplexTemplate
+        }
+    }
+}
+
 /// Single-authority 3D surface & cysteine redox evaluation outcome (`INV-W0-4`,
-/// `INV-D2-DISULFIDE-METAL-PRECEDENCE-1`).
+/// `INV-D2-DISULFIDE-METAL-PRECEDENCE-1`, `INV-S3B-DOMAK-FURIN-LINKER-MULTIMER-4`).
 ///
 /// Separates actionable exposed free cysteines from membrane/intent-suppressed exposed free
 /// cysteines and precomputes cytosolic disulfide actionability outside `diagnostics/`.
@@ -699,6 +784,7 @@ pub(crate) enum SurfaceCysEval {
         metal_coordinated_cys_count: u16,
         buried_free_cys_count: u16,
         disulfide_in_cytosolic_actionable: bool,
+        interchain_disulfide_coverage: InterchainDisulfideCoverage,
     },
 }
 
@@ -741,12 +827,13 @@ fn has_soft_thiolate_metal_cage(
 
 impl SurfaceCysEval {
     /// Derives [`Self`] in expressed coordinates from the active `surface_audit`, compartment
-    /// `intent`, and resolved `cofactors`.
+    /// `intent`, resolved `cofactors`, and multimer [`InterchainDisulfideCoverage`].
     #[must_use]
-    pub(crate) fn from_surface_audit(
+    pub(crate) fn from_surface_audit_with_coverage(
         surf: Option<&ChainSurfaceAuditDto>,
         intent: ConstructCompartmentIntent,
         cofactors: &[CofactorAnnotationDto],
+        interchain_disulfide_coverage: InterchainDisulfideCoverage,
     ) -> Self {
         let Some(s) = surf else {
             return Self::Skipped;
@@ -782,7 +869,23 @@ impl SurfaceCysEval {
             metal_coordinated_cys_count: s.metal_coordinated_cysteines_count,
             buried_free_cys_count: s.buried_free_cysteines_count,
             disulfide_in_cytosolic_actionable,
+            interchain_disulfide_coverage,
         }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn from_surface_audit(
+        surf: Option<&ChainSurfaceAuditDto>,
+        intent: ConstructCompartmentIntent,
+        cofactors: &[CofactorAnnotationDto],
+    ) -> Self {
+        Self::from_surface_audit_with_coverage(
+            surf,
+            intent,
+            cofactors,
+            InterchainDisulfideCoverage::MonomerNotApplicable,
+        )
     }
 }
 
