@@ -11,8 +11,8 @@ use super::orphan_headers::{
 use super::quartet_types::{
     CompactIdIndex, CorpusSeqSpan, FfindexSpanDirectory, KeyedRecordStream, MAX_QUARTET_SEQ_LEN,
     MemberSeqId, PackedFfindexSpan, QuartetCorpusLimits, SpanSlot, SpoolPrecomputedBiophys,
-    decode_unified_spool_record, decode_unified_spool_record_full,
-    decode_unified_spool_record_window, map_readonly_optional, trim_ffindex_record_bytes,
+    decode_unified_spool_record_full, decode_unified_spool_record_window, map_readonly_optional,
+    trim_ffindex_record_bytes,
 };
 use super::{
     BorrowedHeaderView, has_ext_ci, parse_fasta_header_view,
@@ -619,11 +619,31 @@ impl BatchRecordSource<'_> {
                 }
                 Ok(Some(seq_out.as_slice()))
             }
-            Self::BucketArena { arena, .. } => {
+            Self::BucketArena {
+                arena,
+                orphan_headers,
+                ..
+            } => {
                 let Some(raw) = arena.get_raw_record(mid) else {
                     return Ok(None);
                 };
-                let _ = decode_unified_spool_record(raw, seq_out)?;
+                let decoded = decode_unified_spool_record_full(raw, seq_out)?;
+                if decoded.header.is_none()
+                    && seq_out.contains(&Residue::X)
+                    && pvault_storage::metadata::global_uniprot_reference()
+                        .is_some_and(|rt| rt.has_special_residues())
+                {
+                    let mut hdr_scratch = Vec::new();
+                    if let Some(orphan) =
+                        orphan_headers.resolve_borrowed(decoded.orig_mid, &mut hdr_scratch)?
+                    {
+                        restore_special_residues_from_global_ref(
+                            orphan.accession,
+                            orphan.description,
+                            seq_out,
+                        );
+                    }
+                }
                 Ok(Some(seq_out.as_slice()))
             }
         }
@@ -870,6 +890,9 @@ impl BatchRecordSource<'_> {
                 && pvault_storage::metadata::global_uniprot_reference()
                     .is_some_and(|rt| rt.has_special_residues())
             {
+                if t_s > t_e {
+                    return Ok(None);
+                }
                 let decoded = decode_unified_spool_record_full(raw, seq_out)?;
                 if t_e >= seq_out.len() {
                     return Ok(None);

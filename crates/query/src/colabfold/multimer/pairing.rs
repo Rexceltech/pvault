@@ -1113,9 +1113,21 @@ fn serials_are_operon_proximal(serials: &[AccessionSerial], max_rank_delta: u32)
 }
 
 #[inline]
+fn tuple_has_distinct_seq_ids(tuple: &[ChainTaxCandidate]) -> bool {
+    for i in 0..tuple.len() {
+        for j in (i + 1)..tuple.len() {
+            if tuple[i].seq_id == tuple[j].seq_id {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[inline]
 pub(super) fn is_tuple_operon_proximal(tuple: &[ChainTaxCandidate], max_rank_delta: u32) -> bool {
     let n = tuple.len();
-    if !(2..=MAX_PAIRING_CHAINS).contains(&n) {
+    if !(2..=MAX_PAIRING_CHAINS).contains(&n) || !tuple_has_distinct_seq_ids(tuple) {
         return false;
     }
     let mut serials = [AccessionSerial {
@@ -1141,7 +1153,7 @@ fn is_tuple_operon_proximal_for_strategy(
         return is_tuple_operon_proximal(tuple, max_delta);
     }
     let n = tuple.len();
-    if !(2..=MAX_PAIRING_CHAINS).contains(&n) {
+    if !(2..=MAX_PAIRING_CHAINS).contains(&n) || !tuple_has_distinct_seq_ids(tuple) {
         return false;
     }
     let mut serials = [AccessionSerial {

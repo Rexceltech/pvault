@@ -495,6 +495,9 @@ fn test_operon_bridged_component_rejection_and_cross_namespace_guard() {
         },
     ];
     assert!(!is_tuple_operon_proximal(&mixed_ns, 20));
+    // Duplicate SeqId tuple must NEVER be classified as operon-proximal
+    let dup_cand = make_operon_cand(77, cid, 95, 100);
+    assert!(!is_tuple_operon_proximal(&[dup_cand, dup_cand], 20));
     let _ = AccessionSerial::new(AccessionSerialNamespace::UniProt6Opq, 100);
 }
 
