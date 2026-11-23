@@ -535,33 +535,45 @@ fn snap_terminal_cap_indices(
     (snapped_s, snapped_e)
 }
 
-/// Rebases a full-construct [`super::super::SignalPeptideOverride`] into `core_slice` coordinates
-/// (`core_s0 > 0`), disabling SP re-detection whenever an upstream signal peptide has already been
-/// cleaved so curated `cleavage_end: None` hydration never hallucinates a phantom second SP
-/// (`INV-W1A-SP-SNAP-BOUNDARY-3`).
+/// Rebases a full-construct [`super::super::SignalPeptideOverride`] and [`super::PredictedSpClampPolicy`]
+/// into `core_slice` coordinates (`core_s0 > 0`), disabling SP re-detection whenever an upstream
+/// signal peptide has already been cleaved (`INV-W1A-SP-SNAP-BOUNDARY-3`, `INV-W1B-SP-CLAMP-1`).
 #[expect(
     clippy::cast_possible_truncation,
     reason = "core_s0 is bounded by seq_len <= u16::MAX"
 )]
-fn rebase_sp_override_for_core(
+fn rebase_sp_override_and_clamp_for_core(
     polypeptide: crate::types::PolypeptideSlice<'_>,
     cleavage: &CleavageMatureProfileDto,
     sp_override: super::super::SignalPeptideOverride,
+    sp_clamp: super::PredictedSpClampPolicy,
     core_s0: usize,
-) -> super::super::SignalPeptideOverride {
+) -> (
+    super::super::SignalPeptideOverride,
+    super::PredictedSpClampPolicy,
+) {
     if core_s0 == 0 {
-        return sp_override;
+        return (sp_override, sp_clamp);
     }
     let stripped_upstream_sp = cleavage
         .detected_tags
         .iter()
         .any(|t| t.starts_with("Signal peptide"));
-    let outer_sp_end =
+    let raw_outer_sp =
         super::super::resolve_signal_peptide_residues(polypeptide, sp_override).cleavage_end;
-    if stripped_upstream_sp || (outer_sp_end > 0 && usize::from(outer_sp_end) <= core_s0) {
-        return super::super::SignalPeptideOverride::curated_flag(false);
+    let outer_sp_end = sp_clamp
+        .apply_to_cleavage_end(sp_override, raw_outer_sp)
+        .unwrap_or(0);
+    let sp_already_stripped =
+        stripped_upstream_sp || (outer_sp_end > 0 && usize::from(outer_sp_end) <= core_s0);
+    if sp_already_stripped {
+        return (
+            super::super::SignalPeptideOverride::curated_flag(false),
+            super::PredictedSpClampPolicy::Retracted,
+        );
     }
-    match sp_override {
+    let rebased_clamp = sp_clamp.rebase_for_core_start(core_s0, false);
+    let rebased_override = match sp_override {
         super::super::SignalPeptideOverride::Curated {
             has_signal_peptide: true,
             cleavage_end: Some(pos),
@@ -585,7 +597,8 @@ fn rebase_sp_override_for_core(
             }
         }
         other => other,
-    }
+    };
+    (rebased_override, rebased_clamp)
 }
 
 /// Audits whether the construct's N/C-terminal boundaries (`start_1based..=end_1based`) slice into a
@@ -608,15 +621,34 @@ pub fn evaluate_terminal_boundary_caps(
 /// Audits terminal boundary caps honoring an explicit [`super::super::SignalPeptideOverride`]
 /// (`INV-SP-CURATED-HYDRATION-PARITY`).
 #[must_use]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "Sequence indices are bounded by u16::MAX"
-)]
 pub fn evaluate_terminal_boundary_caps_with_sp(
     polypeptide: crate::types::PolypeptideSlice<'_>,
     start_1based: u16,
     end_1based: u16,
     sp_override: super::super::SignalPeptideOverride,
+) -> TerminalBoundaryCapAuditDto {
+    evaluate_terminal_boundary_caps_with_sp_and_clamp(
+        polypeptide,
+        start_1based,
+        end_1based,
+        sp_override,
+        super::PredictedSpClampPolicy::Unclamped,
+    )
+}
+
+/// Audits terminal boundary caps honoring both [`super::super::SignalPeptideOverride`] and
+/// [`super::PredictedSpClampPolicy`] (`INV-SP-CURATED-HYDRATION-PARITY`, `INV-W1B-SP-CLAMP-1`).
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Sequence indices are bounded by u16::MAX"
+)]
+pub fn evaluate_terminal_boundary_caps_with_sp_and_clamp(
+    polypeptide: crate::types::PolypeptideSlice<'_>,
+    start_1based: u16,
+    end_1based: u16,
+    sp_override: super::super::SignalPeptideOverride,
+    sp_clamp: super::PredictedSpClampPolicy,
 ) -> TerminalBoundaryCapAuditDto {
     let residues = polypeptide.residues();
     let seq_len = residues.len().min(usize::from(u16::MAX));
@@ -632,7 +664,9 @@ pub fn evaluate_terminal_boundary_caps_with_sp(
         .then(|| {
             polypeptide.subslice(0..seq_len).and_then(|sub| {
                 let resolved = super::super::resolve_signal_peptide_residues(sub, sp_override);
-                (resolved.cleavage_end > 0).then_some(usize::from(resolved.cleavage_end))
+                sp_clamp
+                    .apply_to_cleavage_end(sp_override, resolved.cleavage_end)
+                    .map(usize::from)
             })
         })
         .flatten()
@@ -738,14 +772,31 @@ pub fn evaluate_target_core_boundary_caps(
 /// Evaluates N/C-terminal boundary caps with explicit [`SignalPeptideOverride`] provenance
 /// (`INV-SP-CURATED-HYDRATION-PARITY`).
 #[must_use]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "Sequence indices and lengths are explicitly clamped to <= u16::MAX"
-)]
 pub fn evaluate_target_core_boundary_caps_with_sp(
     polypeptide: crate::types::PolypeptideSlice<'_>,
     cleavage: &CleavageMatureProfileDto,
     sp_override: super::super::SignalPeptideOverride,
+) -> TerminalBoundaryCapAuditDto {
+    evaluate_target_core_boundary_caps_with_sp_and_clamp(
+        polypeptide,
+        cleavage,
+        sp_override,
+        super::PredictedSpClampPolicy::Unclamped,
+    )
+}
+
+/// Evaluates N/C-terminal boundary caps honoring both [`SignalPeptideOverride`] and
+/// [`super::PredictedSpClampPolicy`] (`INV-SP-CURATED-HYDRATION-PARITY`, `INV-W1B-SP-CLAMP-1`).
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Sequence indices and lengths are explicitly clamped to <= u16::MAX"
+)]
+pub fn evaluate_target_core_boundary_caps_with_sp_and_clamp(
+    polypeptide: crate::types::PolypeptideSlice<'_>,
+    cleavage: &CleavageMatureProfileDto,
+    sp_override: super::super::SignalPeptideOverride,
+    sp_clamp: super::PredictedSpClampPolicy,
 ) -> TerminalBoundaryCapAuditDto {
     let residues = polypeptide.residues();
     let seq_len = residues.len().min(usize::from(u16::MAX));
@@ -754,11 +805,12 @@ pub fn evaluate_target_core_boundary_caps_with_sp(
     }
     let full_end_1based = seq_len as u16;
     if cleavage.detected_tags.is_empty() && cleavage.protease_site.is_none() {
-        return evaluate_terminal_boundary_caps_with_sp(
+        return evaluate_terminal_boundary_caps_with_sp_and_clamp(
             polypeptide,
             1,
             full_end_1based,
             sp_override,
+            sp_clamp,
         );
     }
 
@@ -769,11 +821,12 @@ pub fn evaluate_target_core_boundary_caps_with_sp(
     let core_e0 = usize::from(core_e1).min(seq_len).max(core_s0);
     let core_slice = &residues[core_s0..core_e0];
     if core_slice.len() < MIN_MATURE_CORE_LEN {
-        return evaluate_terminal_boundary_caps_with_sp(
+        return evaluate_terminal_boundary_caps_with_sp_and_clamp(
             polypeptide,
             1,
             full_end_1based,
             sp_override,
+            sp_clamp,
         );
     }
 
@@ -782,12 +835,19 @@ pub fn evaluate_target_core_boundary_caps_with_sp(
         polypeptide.termini().has_intact_n_term(),
         core_e0 == seq_len && polypeptide.termini().has_intact_c_term(),
     );
-    let core_sp_override = rebase_sp_override_for_core(polypeptide, cleavage, sp_override, core_s0);
-    let mut cap = evaluate_terminal_boundary_caps_with_sp(
+    let (core_sp_override, core_sp_clamp) = rebase_sp_override_and_clamp_for_core(
+        polypeptide,
+        cleavage,
+        sp_override,
+        sp_clamp,
+        core_s0,
+    );
+    let mut cap = evaluate_terminal_boundary_caps_with_sp_and_clamp(
         crate::types::PolypeptideSlice::with_termini(core_slice, core_termini),
         1,
         core_len_u16,
         core_sp_override,
+        core_sp_clamp,
     );
     let n_def = matches!(
         cap.defect_locus,
@@ -882,17 +942,41 @@ pub fn evaluate_target_core_boundary_caps_with_reference(
 /// Evaluates N/C-terminal boundary caps with optional homologous biological reference context and
 /// explicit [`SignalPeptideOverride`] provenance (`INV-SP-CURATED-HYDRATION-PARITY`).
 #[must_use]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "Sequence indices and lengths are explicitly clamped to <= u16::MAX"
-)]
 pub fn evaluate_target_core_boundary_caps_with_reference_and_sp(
     polypeptide: crate::types::PolypeptideSlice<'_>,
     cleavage: &CleavageMatureProfileDto,
     reference_residues: Option<&[Residue]>,
     sp_override: super::super::SignalPeptideOverride,
 ) -> TerminalBoundaryCapAuditDto {
-    let mut cap = evaluate_target_core_boundary_caps_with_sp(polypeptide, cleavage, sp_override);
+    evaluate_target_core_boundary_caps_with_reference_and_sp_clamp(
+        polypeptide,
+        cleavage,
+        reference_residues,
+        sp_override,
+        super::PredictedSpClampPolicy::Unclamped,
+    )
+}
+
+/// Evaluates N/C-terminal boundary caps with optional homologous biological reference context,
+/// explicit [`SignalPeptideOverride`], and [`super::PredictedSpClampPolicy`] (`INV-W1B-SP-CLAMP-1`).
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Sequence indices and lengths are explicitly clamped to <= u16::MAX"
+)]
+pub fn evaluate_target_core_boundary_caps_with_reference_and_sp_clamp(
+    polypeptide: crate::types::PolypeptideSlice<'_>,
+    cleavage: &CleavageMatureProfileDto,
+    reference_residues: Option<&[Residue]>,
+    sp_override: super::super::SignalPeptideOverride,
+    sp_clamp: super::PredictedSpClampPolicy,
+) -> TerminalBoundaryCapAuditDto {
+    let mut cap = evaluate_target_core_boundary_caps_with_sp_and_clamp(
+        polypeptide,
+        cleavage,
+        sp_override,
+        sp_clamp,
+    );
     let residues = polypeptide.residues();
     let seq_len = residues.len().min(usize::from(u16::MAX));
     let Some(ref_seq) = reference_residues.filter(|r| r.len() >= MIN_MATURE_CORE_LEN) else {

@@ -347,6 +347,7 @@ fn wave1_pdb_novelty_coverage_gate_and_cofactor_helix_filter() {
             verified_3d_cofactors: &[],
             pdom_sea_spans: &[full_span.expect("valid span")],
             pdom_cofactors: &[],
+            has_cytochrome_c_pdom: false,
             raw_membrane_n_term_topology:
                 pvault_core::biophysics::MembraneNTermTopology::Indeterminate,
         },
@@ -1149,14 +1150,43 @@ fn test_protein_sol_cytosolic_intent_gating_short_skip_and_two_slice_reconciliat
 fn run_audit_polish_chain_diags(
     chain: &ChainViabilityDto,
     include_rescue: bool,
-    status: crate::chain_eval::CladeConservationStatus,
+    clade_outcome: &crate::chain_eval::CladeEvalOutcome,
     pross_abstention: Option<crate::surface_and_rescue::ProssRescueAbstention>,
 ) -> Vec<ConstructDiagnosticItemDto> {
-    use crate::chain_eval::ChainAuditExecutionMode;
+    use crate::chain_eval::{
+        ChainAuditExecutionMode, LinkerEvalOutcome, RescueTrackOutcome, SurfaceCysEval,
+    };
     use crate::diagnostics::{
         ChainDiagnosticsInput, OrthologComplexContext, build_single_chain_diagnostics,
     };
+    use crate::surface_and_rescue::{ProssRescueAbstention, SerpRescueAbstention};
     use pvault_core::biophysics::MembraneNTermTopology;
+
+    let pross_outcome = if !include_rescue {
+        RescueTrackOutcome::NotRequested
+    } else if let Some(abs) = pross_abstention {
+        RescueTrackOutcome::Skipped(abs)
+    } else if chain.surface_audit.is_none() {
+        RescueTrackOutcome::Skipped(ProssRescueAbstention::NoLinked3d)
+    } else {
+        RescueTrackOutcome::NoneNeeded
+    };
+    let serp_outcome = if !include_rescue {
+        RescueTrackOutcome::NotRequested
+    } else if chain.surface_audit.is_none() {
+        RescueTrackOutcome::Skipped(SerpRescueAbstention::NoLinked3d)
+    } else {
+        RescueTrackOutcome::NoneNeeded
+    };
+    let surface_cys_eval = SurfaceCysEval::from_surface_audit(
+        chain.surface_audit.as_ref(),
+        ConstructCompartmentIntent::Cytosolic,
+        &chain.cofactors,
+    );
+    let linker_eval = LinkerEvalOutcome::from_domains_and_linkers(
+        &chain.domains,
+        chain.inter_domain_linkers.clone(),
+    );
 
     build_single_chain_diagnostics(&ChainDiagnosticsInput {
         chain,
@@ -1164,22 +1194,19 @@ fn run_audit_polish_chain_diags(
         execution_mode: ChainAuditExecutionMode::FullProtein,
         intent: ConstructCompartmentIntent::Cytosolic,
         is_multimer: false,
-        include_rescue,
         ortholog_ctx: OrthologComplexContext::MonomerOrHomomer,
+        biology: derive_test_biology_class(chain),
         liability_motifs: &[],
         nglyc_spans: &[],
         selenocysteine_positions: &[],
         raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
-        cytoplasmic_nterm_alignment:
-            crate::diagnostics::CytoplasmicNTermAlignment::UnverifiedOrExogenous,
         quaternary_interface_mask: &[],
         post_sp_cys_count: chain.cys_count,
-        clade_conservation_status: status,
-        pross_abstention,
-        serp_abstention: None,
-        fitness_abstained_pct_id: None,
-        fitness_abstained_centroid: None,
-        fitness_abstained_shallow_neff: None,
+        clade_outcome,
+        pross_outcome: &pross_outcome,
+        serp_outcome: &serp_outcome,
+        surface_cys_eval: &surface_cys_eval,
+        linker_eval: &linker_eval,
         crop_abstention_reason: None,
         is_cropped_slice: false,
     })
@@ -1187,7 +1214,7 @@ fn run_audit_polish_chain_diags(
 
 #[test]
 fn audit_polish_6_clade_conservation_fail_closed() {
-    use crate::chain_eval::CladeConservationStatus;
+    use crate::chain_eval::CladeEvalOutcome;
 
     let seq_str = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRQ";
     let seq: Vec<Residue> = seq_str
@@ -1201,21 +1228,22 @@ fn audit_polish_6_clade_conservation_fail_closed() {
     for (label, status) in [
         (
             "unaligned_0pct",
-            CladeConservationStatus::UnalignedMismatch {
+            CladeEvalOutcome::UnalignedMismatch {
                 aligned_pct_id: 0.0,
                 aligned_cols: 0,
             },
         ),
         (
             "singleton",
-            CladeConservationStatus::SingletonOrShallow {
-                homolog_count: 1,
-                neff: 1.0,
+            CladeEvalOutcome::ShallowClade {
+                cluster_homologs: 1,
+                aligned_homologs: 1,
+                aligned_neff: 1.0,
             },
         ),
-        ("fail_closed_default", CladeConservationStatus::default()),
+        ("fail_closed_default", CladeEvalOutcome::default()),
     ] {
-        let diags = run_audit_polish_chain_diags(&ch, false, status, None);
+        let diags = run_audit_polish_chain_diags(&ch, false, &status, None);
         assert!(
             diags.iter().any(|d| {
                 d.code == "CLADE_CONSERVATION_SKIPPED"
@@ -1232,7 +1260,7 @@ fn audit_polish_6_clade_conservation_fail_closed() {
 
 #[test]
 fn audit_polish_6_pross_single_source_abstention() {
-    use crate::chain_eval::CladeConservationStatus;
+    use crate::chain_eval::{CladeEvalOutcome, FitnessEvalOutcome};
     use crate::surface_and_rescue::{PROSS_MIN_NEFF, ProssRescueAbstention};
     use pvault_storage::backend::LocalMmapStorage;
 
@@ -1261,6 +1289,7 @@ fn audit_polish_6_pross_single_source_abstention() {
                 metal_coordinated_construct_positions: None,
                 intent: ConstructCompartmentIntent::Cytosolic,
                 fold_authority: None,
+                antibody_ig_v: false,
                 raw_non_titratable_cys_masked: surf_full.raw_non_titratable_cys_masked,
             },
             (8, 4),
@@ -1282,9 +1311,12 @@ fn audit_polish_6_pross_single_source_abstention() {
     let pross_skip_diags = run_audit_polish_chain_diags(
         &ch_rounded,
         true,
-        CladeConservationStatus::Evaluated {
-            homolog_count: 16,
-            neff: 4.96,
+        &CladeEvalOutcome::Evaluated {
+            cluster_homologs: 16,
+            aligned_homologs: 16,
+            aligned_neff: 4.96,
+            violations: Vec::new(),
+            fitness: FitnessEvalOutcome::NotApplicable,
         },
         shallow_abst,
     );

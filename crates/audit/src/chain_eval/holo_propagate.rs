@@ -13,7 +13,9 @@
 //!   `quaternary_interface_mask`.
 
 use crate::projection::AtomConstructProjection;
-use pvault_core::types::{CofactorClass, CofactorCode, P3dChainId, Residue};
+use pvault_core::types::{
+    CofactorClass, CofactorCode, P3dChainId, Residue, SeqId, StructureSource,
+};
 use pvault_query::service::discovery::PrecomputedCluster3d;
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::P3dStructuralSearchHitDto;
@@ -25,6 +27,15 @@ pub(crate) const HOLO_PROPAGATION_MIN_PCT_ID: u8 = 85;
 /// Maximum number of `>= 85%`-id experimental PDB hits scanned per chain when searching for a
 /// biological holo structure.
 pub(crate) const MAX_HOLO_PROPAGATION_SCAN_HITS: usize = 8;
+
+/// Minimum number of distinct domain-covering experimental PDB entries required before activating
+/// the cross-PDB experimental holo consensus gate (`INV-W2B-HOLO-CONSENSUS-1`).
+pub(crate) const HOLO_CONSENSUS_MIN_EXP_ENTRIES: usize = 10;
+
+/// Minimum cross-PDB experimental entry occupancy (`%`, lossless integer threshold) required to
+/// retain consensus-gated reversible substrates and porphyrin hemes once
+/// `total_distinct_exp_entries >= HOLO_CONSENSUS_MIN_EXP_ENTRIES` (`INV-W2B-HOLO-CONSENSUS-1`).
+pub(crate) const HOLO_CONSENSUS_MIN_OCCUPANCY_PCT: usize = 10;
 
 /// Validated 3D biological cofactors and construct-frame pocket protection masks for a chain.
 #[derive(Clone, Debug, Default)]
@@ -413,10 +424,17 @@ fn evaluate_cofactors_against_clusters(
     }
 }
 
+#[derive(Copy, Clone, Default)]
+struct HoloValidationFilter<'a> {
+    allowed_codes: Option<&'a [CofactorCode]>,
+    consensus: Option<&'a SpanHoloConsensus>,
+}
+
 /// Evaluates a single candidate holo `.p3d` chain against `construct_residues`, applying
 /// 3D spatial contact clustering ($d_{C_\beta} \le 10.5\text{ \AA}$), Pearson HSAB & Harding
 /// coordination-sphere geometry, template `SG-SG` disulfide exclusion, and the query-side
 /// pseudoenzyme conservation guard (`INV-5`, `INV-D2-PDB-HOLO-COORDINATION-4`).
+#[cfg(test)]
 pub(crate) fn validate_holo_chain_cofactors(
     holo_ctx: &PrecomputedCluster3d,
     construct_residues: &[Residue],
@@ -426,7 +444,7 @@ pub(crate) fn validate_holo_chain_cofactors(
         holo_ctx,
         construct_residues,
         is_propagated_template,
-        None,
+        HoloValidationFilter::default(),
     )
 }
 
@@ -434,7 +452,7 @@ fn validate_holo_chain_cofactors_filtered(
     holo_ctx: &PrecomputedCluster3d,
     construct_residues: &[Residue],
     is_propagated_template: bool,
-    allowed_codes: Option<&[CofactorCode]>,
+    filter: HoloValidationFilter<'_>,
 ) -> ValidatedHoloCofactorResult {
     let mut out = ValidatedHoloCofactorResult {
         verified_cofactors: Vec::new(),
@@ -449,7 +467,8 @@ fn validate_holo_chain_cofactors_filtered(
         .filter(|c| {
             c.classify_cofactor().is_some()
                 && !c.is_covalent_glycan_monosaccharide()
-                && allowed_codes.is_none_or(|allowed| {
+                && filter.consensus.is_none_or(|cons| cons.admits_code(*c))
+                && filter.allowed_codes.is_none_or(|allowed| {
                     allowed.contains(c)
                         || (is_propagated_template
                             && is_organic_non_heme_cofactor(*c)
@@ -638,13 +657,486 @@ fn collect_propagated_metal_cys_indices(
     indices
 }
 
-fn has_candidate_propagatable_cofactor(
+/// Zero-copy canonical `UniProt` domain span `(span_start, span_len)` used for asymmetric
+/// queried-span consensus denominator scoping (`INV-W2B-HOLO-CONSENSUS-1`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CanonicalDomainSpan {
+    pub(crate) start: u16,
+    pub(crate) len: u16,
+}
+
+impl CanonicalDomainSpan {
+    #[inline]
+    pub(crate) fn from_precomputed(ctx: &PrecomputedCluster3d) -> Self {
+        if let Some(span) = ctx.resolved_3d.span {
+            Self {
+                start: span.start().get(),
+                len: span.len_u16(),
+            }
+        } else {
+            Self {
+                start: 0,
+                len: u16::try_from(ctx.atoms0.len()).unwrap_or(u16::MAX),
+            }
+        }
+    }
+
+    #[inline]
+    fn from_p3d_chain(
+        p3d_view: &pvault_storage::p3d::P3dPinnedIndexView<'_>,
+        cid: P3dChainId,
+    ) -> Self {
+        p3d_view
+            .chain_entry(cid)
+            .map_or(Self { start: 0, len: 0 }, |e| Self {
+                start: e.span_start,
+                len: e.span_len,
+            })
+    }
+
+    /// Asymmetric queried-span coverage predicate (`INV-W2B-HOLO-CONSENSUS-1`): returns `true`
+    /// iff `self` covers `>= 50%` of `query.len` with zero `start == 0` short-circuits, keeping
+    /// full-length structures in isolated-domain denominators while excluding short epitope
+    /// peptides and isolated non-catalytic domains from diluting full-length templates.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn covers_queried_span(self, query: Self) -> bool {
+        if self.len == 0 || query.len == 0 {
+            return false;
+        }
+        let q_start = query.start as usize;
+        let q_end = q_start.saturating_add(query.len as usize);
+        let c_start = self.start as usize;
+        let c_end = c_start.saturating_add(self.len as usize);
+        let lo = if q_start >= c_start { q_start } else { c_start };
+        let hi = if q_end <= c_end { q_end } else { c_end };
+        let overlap = hi.saturating_sub(lo);
+        overlap.saturating_mul(100) >= (query.len as usize).saturating_mul(50)
+    }
+}
+
+/// Closed distinct experimental PDB entry key prioritizing 4-character PDB stems over `PV3DASM2`
+/// entry ordinals so monomeric crystals (`assembly_entry_id == None`) and `!in_assembly1` ASU
+/// decoys never double-count or collapse (`INV-W2B-HOLO-CONSENSUS-1`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ExperimentalEntryKey {
+    Pdb4([u8; 4]),
+    AssemblyEntry(u32),
+    Chain(u32),
+}
+
+/// Closed chemical-species key for consensus-gated cofactors (porphyrin hemes and non-glycan
+/// `ReversibleCatalyticSubstrate` ligands; `INV-W2B-HOLO-CONSENSUS-1`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ConsensusCofactorKey {
+    Group(CanonicalCofactorGroup),
+    ExactCode(CofactorCode),
+}
+
+impl ConsensusCofactorKey {
+    #[inline]
+    pub(crate) fn from_code(code: CofactorCode) -> Option<Self> {
+        if code.is_porphyrin_heme() {
+            return Some(Self::Group(CanonicalCofactorGroup::Heme));
+        }
+        if !code.is_covalent_glycan_monosaccharide()
+            && code.classify_cofactor() == Some(CofactorClass::ReversibleCatalyticSubstrate)
+        {
+            return Some(canonical_group_from_ccd(code).map_or(Self::ExactCode(code), Self::Group));
+        }
+        None
+    }
+}
+
+/// Exact lossless integer occupancy floor predicate (`INV-W2B-HOLO-CONSENSUS-1`):
+/// `ligand_entries / total_entries >= HOLO_CONSENSUS_MIN_OCCUPANCY_PCT / 100`.
+#[inline]
+#[must_use]
+const fn consensus_occupancy_meets_floor(total_entries: usize, ligand_entries: usize) -> bool {
+    total_entries < HOLO_CONSENSUS_MIN_EXP_ENTRIES
+        || ligand_entries.saturating_mul(100)
+            >= total_entries.saturating_mul(HOLO_CONSENSUS_MIN_OCCUPANCY_PCT)
+}
+
+/// Domain-scoped cross-PDB experimental occupancy gate for a queried [`CanonicalDomainSpan`]
+/// (`INV-W2B-HOLO-CONSENSUS-1`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SpanHoloConsensus {
+    Inactive,
+    /// Full count table for direct threshold & monotonicity unit testing.
+    #[cfg(test)]
+    Active {
+        total_distinct_exp_entries: usize,
+        group_entry_counts: Vec<(ConsensusCofactorKey, usize)>,
+    },
+    /// Lazy per-key exact admission decisions computed via monotone early exit
+    /// (`matched_entries >= ceil(total * 10 / 100)` iff `matched_entries * 100 >= total * 10`).
+    KeyDecisions(Vec<(ConsensusCofactorKey, bool)>),
+}
+
+impl SpanHoloConsensus {
+    /// Returns `true` iff `code` is ungated, consensus is inactive (`< 10` covering experimental
+    /// PDB entries), or `code`'s chemical-species occupancy meets the exact lossless `>= 10%`
+    /// threshold (`ligand_entries * 100 >= total_entries * 10`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn admits_code(&self, code: CofactorCode) -> bool {
+        let Some(key) = ConsensusCofactorKey::from_code(code) else {
+            return true;
+        };
+        match self {
+            Self::Inactive => true,
+            #[cfg(test)]
+            Self::Active {
+                total_distinct_exp_entries,
+                group_entry_counts,
+            } => {
+                let ligand_entries = group_entry_counts
+                    .binary_search_by_key(&key, |&(k, _)| k)
+                    .map_or(0, |idx| group_entry_counts[idx].1);
+                consensus_occupancy_meets_floor(*total_distinct_exp_entries, ligand_entries)
+            }
+            Self::KeyDecisions(decisions) => decisions
+                .binary_search_by_key(&key, |&(k, _)| k)
+                .is_ok_and(|idx| decisions[idx].1),
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+struct ExpChainConsensusRecord {
+    cid: P3dChainId,
+    entry_key: ExperimentalEntryKey,
+    span: CanonicalDomainSpan,
+}
+
+fn normalize_canonical_acc_probe(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_range = trimmed.split('/').next().unwrap_or(trimmed).trim();
+    if without_range.is_empty() {
+        return None;
+    }
+    if let Some(rest) = without_range
+        .strip_prefix("AF-")
+        .or_else(|| without_range.strip_prefix("af-"))
+    {
+        let core = rest.split('-').next().unwrap_or(rest).trim();
+        if !core.is_empty() {
+            return Some(core);
+        }
+    }
+    if let Some(rest) = without_range
+        .strip_prefix("sp|")
+        .or_else(|| without_range.strip_prefix("tr|"))
+        .or_else(|| without_range.strip_prefix("SP|"))
+        .or_else(|| without_range.strip_prefix("TR|"))
+    {
+        let core = rest.split('|').next().unwrap_or(rest).trim();
+        if !core.is_empty() {
+            return Some(core);
+        }
+    }
+    Some(without_range)
+}
+
+fn collect_canonical_accession_probes(
+    primary_3d: Option<&PrecomputedCluster3d>,
+    afdb_disorder_3d: Option<&PrecomputedCluster3d>,
+) -> Vec<String> {
+    let is_primary_exp = primary_3d.is_some_and(|p3d_ctx| {
+        p3d_ctx
+            .resolved_3d
+            .structure_source
+            .is_some_and(StructureSource::is_experimental)
+    });
+    let raw_probes = [
+        primary_3d.and_then(|p| p.resolved_3d.secondary_accession.as_deref()),
+        (!is_primary_exp)
+            .then(|| primary_3d.and_then(|p| p.resolved_3d.primary_accession.as_deref()))
+            .flatten(),
+        afdb_disorder_3d.and_then(|p| p.resolved_3d.secondary_accession.as_deref()),
+        afdb_disorder_3d.and_then(|p| p.resolved_3d.primary_accession.as_deref()),
+    ];
+    let mut probes = Vec::with_capacity(4);
+    for raw in raw_probes.into_iter().flatten() {
+        if let Some(norm) = normalize_canonical_acc_probe(raw)
+            && !probes.iter().any(|p: &String| p.eq_ignore_ascii_case(norm))
+        {
+            probes.push(norm.to_owned());
+        }
+    }
+    probes
+}
+
+fn pdb4_from_acc_str(acc: &str) -> Option<[u8; 4]> {
+    let stem = acc.split('_').next().unwrap_or(acc);
+    let bytes = stem.as_bytes();
+    if bytes.len() == 4 && bytes.iter().all(u8::is_ascii_alphanumeric) {
+        Some([
+            bytes[0].to_ascii_uppercase(),
+            bytes[1].to_ascii_uppercase(),
+            bytes[2].to_ascii_uppercase(),
+            bytes[3].to_ascii_uppercase(),
+        ])
+    } else {
+        None
+    }
+}
+
+fn experimental_entry_key_for_cid(
+    p3d: &pvault_storage::p3d::StructureVaultReader,
+    p3d_view: &pvault_storage::p3d::P3dPinnedIndexView<'_>,
+    cid: P3dChainId,
+    prefer_assembly_fastpath: bool,
+) -> ExperimentalEntryKey {
+    if prefer_assembly_fastpath
+        && p3d_view
+            .chain_assembly_meta(cid)
+            .is_some_and(|m| m.has_assembly1_meta() && m.in_assembly1())
+        && let Some(eid) = p3d_view.assembly_entry_id(cid)
+    {
+        return ExperimentalEntryKey::AssemblyEntry(eid);
+    }
+    if let Some(sid) = SeqId::new(cid.get())
+        && let Ok(acc) = p3d.metadata().get_accession(sid)
+        && let Some(pdb4) = pdb4_from_acc_str(&acc)
+    {
+        return ExperimentalEntryKey::Pdb4(pdb4);
+    }
+    if let Some(eid) = p3d_view.assembly_entry_id(cid) {
+        return ExperimentalEntryKey::AssemblyEntry(eid);
+    }
+    ExperimentalEntryKey::Chain(cid.get())
+}
+
+/// Lazy zero-`.p3d.pack` per-accession experimental holo consensus cache keyed by
+/// [`CanonicalDomainSpan`] and [`ConsensusCofactorKey`] (`INV-W2B-HOLO-CONSENSUS-1`).
+pub(crate) struct AccessionHoloConsensusCache {
+    probes: Vec<String>,
+    records: Option<Vec<ExpChainConsensusRecord>>,
+    span_totals: Vec<(CanonicalDomainSpan, usize)>,
+    decision_cache: Vec<(CanonicalDomainSpan, ConsensusCofactorKey, bool)>,
+}
+
+impl AccessionHoloConsensusCache {
+    pub(crate) fn new(
+        primary_3d: Option<&PrecomputedCluster3d>,
+        afdb_disorder_3d: Option<&PrecomputedCluster3d>,
+    ) -> Self {
+        Self {
+            probes: collect_canonical_accession_probes(primary_3d, afdb_disorder_3d),
+            records: None,
+            span_totals: Vec::new(),
+            decision_cache: Vec::new(),
+        }
+    }
+
+    fn matches_probe(&self, acc: Option<&str>) -> bool {
+        let Some(raw) = acc.and_then(normalize_canonical_acc_probe) else {
+            return false;
+        };
+        self.probes.iter().any(|p| p.eq_ignore_ascii_case(raw))
+    }
+
+    fn ensure_records(&mut self, p3d: &pvault_storage::p3d::StructureVaultReader) {
+        if self.records.is_some() {
+            return;
+        }
+        let p3d_view = p3d.index_view();
+        let soa = p3d_view.soa_3d();
+        let mut cids = Vec::new();
+        for probe in &self.probes {
+            for cid in p3d.resolve_join(pvault_storage::p3d::CrossTableJoinKey::ByAccession(probe))
+            {
+                if soa
+                    .source(cid.get() as usize)
+                    .is_some_and(StructureSource::is_experimental)
+                {
+                    cids.push(cid);
+                }
+            }
+        }
+        cids.sort_unstable();
+        cids.dedup();
+        // Fast path: when no experimental chain is an excluded `!in_assembly1` ASU decoy lacking
+        // a `PV3DASM2` entry ordinal, `AssemblyEntry(eid)` and monomeric `Pdb4` keys belong to
+        // strictly disjoint PDB entries, avoiding per-chain `MetadataArena` accession decoding.
+        let has_excluded_non_asm1 = cids.iter().any(|&cid| {
+            p3d_view.assembly_entry_id(cid).is_none()
+                && p3d_view
+                    .chain_assembly_meta(cid)
+                    .is_some_and(|m| m.has_assembly1_meta() && !m.in_assembly1())
+        });
+        let prefer_assembly_fastpath = !has_excluded_non_asm1;
+        let mut records = Vec::with_capacity(cids.len());
+        for cid in cids {
+            let span = CanonicalDomainSpan::from_p3d_chain(&p3d_view, cid);
+            if span.len == 0 {
+                continue;
+            }
+            let entry_key =
+                experimental_entry_key_for_cid(p3d, &p3d_view, cid, prefer_assembly_fastpath);
+            records.push(ExpChainConsensusRecord {
+                cid,
+                entry_key,
+                span,
+            });
+        }
+        records.sort_unstable_by_key(|r| (r.entry_key, r.cid));
+        self.records = Some(records);
+    }
+
+    fn distinct_entry_count_for_span(
+        &mut self,
+        p3d: &pvault_storage::p3d::StructureVaultReader,
+        query_span: CanonicalDomainSpan,
+    ) -> usize {
+        if let Some(&(_, total)) = self.span_totals.iter().find(|&&(sp, _)| sp == query_span) {
+            return total;
+        }
+        self.ensure_records(p3d);
+        let mut total = 0usize;
+        let mut prev_entry: Option<ExperimentalEntryKey> = None;
+        if let Some(recs) = self.records.as_deref() {
+            for rec in recs {
+                if !rec.span.covers_queried_span(query_span) {
+                    continue;
+                }
+                if prev_entry != Some(rec.entry_key) {
+                    total += 1;
+                    prev_entry = Some(rec.entry_key);
+                }
+            }
+        }
+        self.span_totals.push((query_span, total));
+        total
+    }
+
+    fn admits_key_for_span(
+        &mut self,
+        p3d: &pvault_storage::p3d::StructureVaultReader,
+        query_span: CanonicalDomainSpan,
+        target_key: ConsensusCofactorKey,
+    ) -> bool {
+        if let Some(&(_, _, admitted)) = self
+            .decision_cache
+            .iter()
+            .find(|&&(sp, k, _)| sp == query_span && k == target_key)
+        {
+            return admitted;
+        }
+        let total = self.distinct_entry_count_for_span(p3d, query_span);
+        if total < HOLO_CONSENSUS_MIN_EXP_ENTRIES {
+            self.decision_cache.push((query_span, target_key, true));
+            return true;
+        }
+        let required_entries = total
+            .saturating_mul(HOLO_CONSENSUS_MIN_OCCUPANCY_PCT)
+            .div_ceil(100);
+        let soa = p3d.index_view().soa_3d();
+        let mut matched_entries = 0usize;
+        let mut last_matched_entry: Option<ExperimentalEntryKey> = None;
+        if let Some(recs) = self.records.as_deref() {
+            for rec in recs {
+                if !rec.span.covers_queried_span(query_span)
+                    || last_matched_entry == Some(rec.entry_key)
+                {
+                    continue;
+                }
+                if soa
+                    .chain_cofactors(rec.cid.get() as usize)
+                    .into_iter()
+                    .any(|code| ConsensusCofactorKey::from_code(code) == Some(target_key))
+                {
+                    matched_entries += 1;
+                    last_matched_entry = Some(rec.entry_key);
+                    if matched_entries >= required_entries {
+                        break;
+                    }
+                }
+            }
+        }
+        let admitted = consensus_occupancy_meets_floor(total, matched_entries);
+        self.decision_cache.push((query_span, target_key, admitted));
+        admitted
+    }
+
+    pub(crate) fn build_span_consensus_for_codes(
+        &mut self,
+        p3d: &pvault_storage::p3d::StructureVaultReader,
+        query_span: CanonicalDomainSpan,
+        codes: &[CofactorCode],
+    ) -> SpanHoloConsensus {
+        let mut gated_keys: Vec<ConsensusCofactorKey> = codes
+            .iter()
+            .filter_map(|&c| ConsensusCofactorKey::from_code(c))
+            .collect();
+        if gated_keys.is_empty() {
+            return SpanHoloConsensus::Inactive;
+        }
+        gated_keys.sort_unstable();
+        gated_keys.dedup();
+        if self.distinct_entry_count_for_span(p3d, query_span) < HOLO_CONSENSUS_MIN_EXP_ENTRIES {
+            return SpanHoloConsensus::Inactive;
+        }
+        let mut decisions = Vec::with_capacity(gated_keys.len());
+        for key in gated_keys {
+            let admitted = self.admits_key_for_span(p3d, query_span, key);
+            decisions.push((key, admitted));
+        }
+        SpanHoloConsensus::KeyDecisions(decisions)
+    }
+
+    fn consensus_for_bound_cofactors(
+        &mut self,
+        p3d: &pvault_storage::p3d::StructureVaultReader,
+        query_span: CanonicalDomainSpan,
+        bound_cofactors: &[CofactorCode],
+    ) -> Option<SpanHoloConsensus> {
+        has_any_consensus_gated_cofactor(bound_cofactors)
+            .then(|| self.build_span_consensus_for_codes(p3d, query_span, bound_cofactors))
+    }
+}
+
+#[inline]
+fn has_any_consensus_gated_cofactor(cofactors: &[CofactorCode]) -> bool {
+    cofactors
+        .iter()
+        .any(|&c| ConsensusCofactorKey::from_code(c).is_some())
+}
+
+fn has_candidate_propagatable_cofactor_with_consensus(
     p3d: &pvault_storage::p3d::StructureVaultReader,
     cid: P3dChainId,
+    query_span: CanonicalDomainSpan,
+    consensus_cache: &mut AccessionHoloConsensusCache,
 ) -> bool {
-    p3d.chain_cofactors(cid)
+    let cofs = p3d.chain_cofactors(cid);
+    // Fast path: any non-gated propagatable cofactor (e.g., ZN, SF4, FAD, PLP, MG, MN, CA, GDP)
+    // passes in O(1) without materializing the cross-PDB consensus cache.
+    if cofs.iter().any(|&c| {
+        !c.is_covalent_glycan_monosaccharide()
+            && is_propagatable_cofactor_class(c)
+            && ConsensusCofactorKey::from_code(c).is_none()
+    }) {
+        return true;
+    }
+    let mut gated_keys: Vec<ConsensusCofactorKey> = cofs
+        .iter()
+        .filter(|&&c| !c.is_covalent_glycan_monosaccharide() && is_propagatable_cofactor_class(c))
+        .filter_map(|&c| ConsensusCofactorKey::from_code(c))
+        .collect();
+    if gated_keys.is_empty() {
+        return false;
+    }
+    gated_keys.sort_unstable();
+    gated_keys.dedup();
+    gated_keys
         .into_iter()
-        .any(|c| !c.is_covalent_glycan_monosaccharide() && is_propagatable_cofactor_class(c))
+        .any(|key| consensus_cache.admits_key_for_span(p3d, query_span, key))
 }
 
 fn projection_meets_holo_identity_floor(
@@ -673,46 +1165,39 @@ fn projection_meets_holo_identity_floor(
 
 fn collect_sibling_experimental_holo_cids(
     p3d: &pvault_storage::p3d::StructureVaultReader,
-    primary_3d: Option<&PrecomputedCluster3d>,
-    afdb_disorder_3d: Option<&PrecomputedCluster3d>,
+    consensus_cache: &mut AccessionHoloConsensusCache,
     construct_len: usize,
 ) -> Vec<P3dChainId> {
-    if primary_3d.is_none() && afdb_disorder_3d.is_none() {
+    if consensus_cache.probes.is_empty() {
         return Vec::new();
     }
     let seq_len_u16 = u16::try_from(construct_len).unwrap_or(u16::MAX);
     let p3d_view = p3d.index_view();
-    let is_primary_exp = primary_3d.is_some_and(|p3d_ctx| {
-        p3d_ctx
-            .resolved_3d
-            .structure_source
-            .is_some_and(pvault_core::types::StructureSource::is_experimental)
-    });
-    let probes = [
-        primary_3d.and_then(|p| p.resolved_3d.secondary_accession.as_deref()),
-        (!is_primary_exp)
-            .then(|| primary_3d.and_then(|p| p.resolved_3d.primary_accession.as_deref()))
-            .flatten(),
-        afdb_disorder_3d.and_then(|p| p.resolved_3d.secondary_accession.as_deref()),
-        afdb_disorder_3d.and_then(|p| p.resolved_3d.primary_accession.as_deref()),
-    ];
-    let mut cids = Vec::new();
-    for raw_acc in probes.into_iter().flatten() {
-        let trimmed = raw_acc.trim();
-        if trimmed.is_empty() {
-            continue;
+    let soa = p3d_view.soa_3d();
+    let mut exp_cids: Vec<P3dChainId> = if let Some(recs) = consensus_cache.records.as_deref() {
+        recs.iter().map(|r| r.cid).collect()
+    } else {
+        let mut raw = Vec::new();
+        for probe in &consensus_cache.probes {
+            for cid in p3d.resolve_join(pvault_storage::p3d::CrossTableJoinKey::ByAccession(probe))
+            {
+                if soa
+                    .source(cid.get() as usize)
+                    .is_some_and(StructureSource::is_experimental)
+                {
+                    raw.push(cid);
+                }
+            }
         }
-        for cid in p3d.resolve_matching_chain_ids_for_accession(trimmed, seq_len_u16) {
-            if cids.contains(&cid) {
-                continue;
-            }
-            let is_exp = p3d_view
-                .soa_3d()
-                .source(cid.get() as usize)
-                .is_some_and(pvault_core::types::StructureSource::is_experimental);
-            if is_exp && has_candidate_propagatable_cofactor(p3d, cid) {
-                cids.push(cid);
-            }
+        raw
+    };
+    exp_cids.sort_unstable();
+    exp_cids.dedup();
+    let mut cids = Vec::new();
+    for cid in exp_cids {
+        let cid_span = CanonicalDomainSpan::from_p3d_chain(&p3d_view, cid);
+        if has_candidate_propagatable_cofactor_with_consensus(p3d, cid, cid_span, consensus_cache) {
+            cids.push(cid);
         }
     }
     if cids.len() > 1 {
@@ -749,27 +1234,41 @@ fn is_monoatomic_metal_only(cofactors: &[CofactorCode]) -> bool {
 
 fn pdb4_stem_of(holo_ctx: &PrecomputedCluster3d) -> Option<[u8; 4]> {
     let acc = holo_ctx.resolved_3d.primary_accession.as_deref()?;
-    let stem = acc.split('_').next().unwrap_or(acc);
-    let bytes = stem.as_bytes();
-    if bytes.len() == 4 && bytes.iter().all(u8::is_ascii_alphanumeric) {
-        Some([
-            bytes[0].to_ascii_uppercase(),
-            bytes[1].to_ascii_uppercase(),
-            bytes[2].to_ascii_uppercase(),
-            bytes[3].to_ascii_uppercase(),
-        ])
-    } else {
-        None
-    }
+    pdb4_from_acc_str(acc)
 }
 
+#[cfg(test)]
 pub(crate) fn accept_propagated_holo_candidate(
     holo_ctx: &PrecomputedCluster3d,
     construct_residues: &[Residue],
     is_primary_apo_exp: bool,
     seen_metal_pdb4s: &mut Vec<(CofactorCode, [u8; 4])>,
 ) -> Option<ValidatedHoloCofactorResult> {
-    let propagated = validate_holo_chain_cofactors(holo_ctx, construct_residues, true);
+    accept_propagated_holo_candidate_with_consensus(
+        holo_ctx,
+        construct_residues,
+        is_primary_apo_exp,
+        None,
+        seen_metal_pdb4s,
+    )
+}
+
+fn accept_propagated_holo_candidate_with_consensus(
+    holo_ctx: &PrecomputedCluster3d,
+    construct_residues: &[Residue],
+    is_primary_apo_exp: bool,
+    consensus: Option<&SpanHoloConsensus>,
+    seen_metal_pdb4s: &mut Vec<(CofactorCode, [u8; 4])>,
+) -> Option<ValidatedHoloCofactorResult> {
+    let propagated = validate_holo_chain_cofactors_filtered(
+        holo_ctx,
+        construct_residues,
+        true,
+        HoloValidationFilter {
+            allowed_codes: None,
+            consensus,
+        },
+    );
     if propagated.verified_cofactors.is_empty() {
         return None;
     }
@@ -796,7 +1295,10 @@ pub(crate) fn accept_propagated_holo_candidate(
             holo_ctx,
             construct_residues,
             true,
-            Some(&replicated),
+            HoloValidationFilter {
+                allowed_codes: Some(&replicated),
+                consensus,
+            },
         );
         return (!filtered.verified_cofactors.is_empty()).then_some(filtered);
     }
@@ -824,18 +1326,134 @@ fn merge_direct_inhibitor_cofactors(
     prop
 }
 
+struct HomologHoloScanCtx<'a> {
+    p3d: &'a pvault_storage::p3d::StructureVaultReader,
+    construct_residues: &'a [Residue],
+    primary_span: Option<CanonicalDomainSpan>,
+    is_primary_apo_exp: bool,
+    sibling_cids: &'a [P3dChainId],
+    chain_p3d_hits: &'a [P3dStructuralSearchHitDto],
+}
+
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
+    fn scan_homolog_hits_for_propagated_holo(
+        self,
+        ctx: &HomologHoloScanCtx<'_>,
+        consensus_cache: &mut AccessionHoloConsensusCache,
+        seen_metal_pdb4s: &mut Vec<(CofactorCode, [u8; 4])>,
+    ) -> Option<ValidatedHoloCofactorResult> {
+        let p3d_view = ctx.p3d.index_view();
+        let mut scanned = 0usize;
+        for hit in ctx.chain_p3d_hits {
+            if scanned >= MAX_HOLO_PROPAGATION_SCAN_HITS {
+                break;
+            }
+            if hit.pct_id_1d < HOLO_PROPAGATION_MIN_PCT_ID {
+                continue;
+            }
+            let Some(cid) = P3dChainId::new(hit.chain_id) else {
+                continue;
+            };
+            if ctx.sibling_cids.contains(&cid) {
+                continue;
+            }
+            let is_exp = p3d_view
+                .soa_3d()
+                .source(cid.get() as usize)
+                .is_some_and(StructureSource::is_experimental);
+            if !is_exp {
+                continue;
+            }
+            let cid_span = CanonicalDomainSpan::from_p3d_chain(&p3d_view, cid);
+            let same_acc = consensus_cache.matches_probe(ctx.p3d.secondary_accession(cid));
+            let query_span = if same_acc {
+                cid_span
+            } else {
+                ctx.primary_span.unwrap_or(cid_span)
+            };
+            if !has_candidate_propagatable_cofactor_with_consensus(
+                ctx.p3d,
+                cid,
+                query_span,
+                consensus_cache,
+            ) {
+                continue;
+            }
+            scanned += 1;
+            let Some(holo_ctx) = self.load_p3d_chain_as_precomputed(cid) else {
+                continue;
+            };
+            if holo_ctx.resolved_3d.bound_cofactors.is_empty() {
+                continue;
+            }
+            let cons_opt = consensus_cache.consensus_for_bound_cofactors(
+                ctx.p3d,
+                query_span,
+                &holo_ctx.resolved_3d.bound_cofactors,
+            );
+            if let Some(res) = accept_propagated_holo_candidate_with_consensus(
+                &holo_ctx,
+                ctx.construct_residues,
+                ctx.is_primary_apo_exp,
+                cons_opt.as_ref(),
+                seen_metal_pdb4s,
+            ) {
+                return Some(res);
+            }
+        }
+        None
+    }
+
+    fn scan_sibling_cids_for_propagated_holo(
+        self,
+        p3d: &pvault_storage::p3d::StructureVaultReader,
+        sibling_cids: &[P3dChainId],
+        construct_residues: &[Residue],
+        is_primary_apo_exp: bool,
+        consensus_cache: &mut AccessionHoloConsensusCache,
+        seen_metal_pdb4s: &mut Vec<(CofactorCode, [u8; 4])>,
+    ) -> Option<ValidatedHoloCofactorResult> {
+        for &cid in sibling_cids {
+            let Some(holo_ctx) = self.load_p3d_chain_as_precomputed(cid) else {
+                continue;
+            };
+            if holo_ctx.resolved_3d.bound_cofactors.is_empty()
+                || !projection_meets_holo_identity_floor(&holo_ctx, construct_residues)
+            {
+                continue;
+            }
+            let cons_opt = consensus_cache.consensus_for_bound_cofactors(
+                p3d,
+                CanonicalDomainSpan::from_precomputed(&holo_ctx),
+                &holo_ctx.resolved_3d.bound_cofactors,
+            );
+            if let Some(res) = accept_propagated_holo_candidate_with_consensus(
+                &holo_ctx,
+                construct_residues,
+                is_primary_apo_exp,
+                cons_opt.as_ref(),
+                seen_metal_pdb4s,
+            ) {
+                return Some(res);
+            }
+        }
+        None
+    }
+
     /// Resolves validated 3D biological cofactors and `cofactor_pocket_mask` for a chain.
     ///
+    /// - Applies the lazy domain-scoped cross-PDB experimental holo consensus gate
+    ///   (`INV-W2B-HOLO-CONSENSUS-1`: `>= 10` covering experimental PDBs, `< 10%` chemical-group
+    ///   occupancy demotes rare crystallization-additive `ReversibleCatalyticSubstrate` ligands
+    ///   and plasma-carrier porphyrin hemes) across direct `primary_3d` validation, $O(1)$ `SoA`
+    ///   sibling/hit prefiltering, and propagated validation.
     /// - If `primary_3d` already carries biological `PV3DCOF1` ligands, validates them directly
     ///   through the 3D-clustered runtime metal-artifact & pocket guards.
-    /// - Otherwise, first checks up to [`MAX_HOLO_PROPAGATION_SCAN_HITS`] (`8`) priority-ranked
+    /// - Otherwise, checks up to [`MAX_HOLO_PROPAGATION_SCAN_HITS`] (`8`) priority-ranked
     ///   sibling experimental holo PDB chains sharing `primary_3d`'s canonical `UniProt` accession
-    ///   (`>= 85%` projected construct identity, $O(1)$ `SoA` prefiltered for non-glycan biological
-    ///   cofactors so apo/glycan-only siblings incur zero `.p3d.pack` I/O). When `primary_3d` is
-    ///   already an apo experimental PDB, monoatomic metal-only sibling hits require cross-PDB
-    ///   replication (`>= 2` distinct PDB entries) so single-crystal salt soaks cannot override an
-    ///   apo experimental structure. Falls back to `>= 85%`-identity experimental `chain_p3d_hits`.
+    ///   (`>= 85%` projected construct identity, $O(1)$ `SoA` prefiltered before truncation so
+    ///   consensus-rejected siblings never starve genuine non-gated holo structures or incur
+    ///   `.p3d.pack` I/O), falling back to `>= 85%`-identity experimental `chain_p3d_hits`.
     pub(crate) fn resolve_validated_chain_holo_cofactors(
         self,
         construct_residues: &[Residue],
@@ -843,11 +1461,28 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         afdb_disorder_3d: Option<&PrecomputedCluster3d>,
         chain_p3d_hits: &[P3dStructuralSearchHitDto],
     ) -> ValidatedHoloCofactorResult {
+        let mut consensus_cache = AccessionHoloConsensusCache::new(primary_3d, afdb_disorder_3d);
+        let p3d_opt = self.structure_vault().map(std::sync::Arc::as_ref);
         let mut inhibitor_only_direct: Option<ValidatedHoloCofactorResult> = None;
         if let Some(p3d_ctx) = primary_3d
             && !p3d_ctx.resolved_3d.bound_cofactors.is_empty()
         {
-            let direct = validate_holo_chain_cofactors(p3d_ctx, construct_residues, false);
+            let direct_cons = p3d_opt.and_then(|p3d| {
+                consensus_cache.consensus_for_bound_cofactors(
+                    p3d,
+                    CanonicalDomainSpan::from_precomputed(p3d_ctx),
+                    &p3d_ctx.resolved_3d.bound_cofactors,
+                )
+            });
+            let direct = validate_holo_chain_cofactors_filtered(
+                p3d_ctx,
+                construct_residues,
+                false,
+                HoloValidationFilter {
+                    allowed_codes: None,
+                    consensus: direct_cons.as_ref(),
+                },
+            );
             if !direct.verified_cofactors.is_empty() {
                 let has_bio_cofactor = direct.verified_cofactors.iter().any(|c| {
                     c.classify_cofactor()
@@ -860,7 +1495,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             }
         }
 
-        let Some(p3d) = self.structure_vault() else {
+        let Some(p3d) = p3d_opt else {
             return inhibitor_only_direct.unwrap_or_else(|| ValidatedHoloCofactorResult {
                 cofactor_pocket_mask: vec![false; construct_residues.len()],
                 ..ValidatedHoloCofactorResult::default()
@@ -870,71 +1505,39 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             p3d_ctx
                 .resolved_3d
                 .structure_source
-                .is_some_and(pvault_core::types::StructureSource::is_experimental)
+                .is_some_and(StructureSource::is_experimental)
         });
         let sibling_cids = collect_sibling_experimental_holo_cids(
             p3d,
-            primary_3d,
-            afdb_disorder_3d,
+            &mut consensus_cache,
             construct_residues.len(),
         );
         let mut seen_metal_pdb4s: Vec<(CofactorCode, [u8; 4])> = Vec::new();
-        for &cid in &sibling_cids {
-            let Some(holo_ctx) = self.load_p3d_chain_as_precomputed(cid) else {
-                continue;
-            };
-            if holo_ctx.resolved_3d.bound_cofactors.is_empty()
-                || !projection_meets_holo_identity_floor(&holo_ctx, construct_residues)
-            {
-                continue;
-            }
-            if let Some(res) = accept_propagated_holo_candidate(
-                &holo_ctx,
-                construct_residues,
-                is_primary_apo_exp,
-                &mut seen_metal_pdb4s,
-            ) {
-                return merge_direct_inhibitor_cofactors(res, inhibitor_only_direct.as_ref());
-            }
+        if let Some(res) = self.scan_sibling_cids_for_propagated_holo(
+            p3d,
+            &sibling_cids,
+            construct_residues,
+            is_primary_apo_exp,
+            &mut consensus_cache,
+            &mut seen_metal_pdb4s,
+        ) {
+            return merge_direct_inhibitor_cofactors(res, inhibitor_only_direct.as_ref());
         }
 
-        let p3d_view = p3d.index_view();
-        let mut scanned = 0usize;
-        for hit in chain_p3d_hits {
-            if scanned >= MAX_HOLO_PROPAGATION_SCAN_HITS {
-                break;
-            }
-            if hit.pct_id_1d < HOLO_PROPAGATION_MIN_PCT_ID {
-                continue;
-            }
-            let Some(cid) = P3dChainId::new(hit.chain_id) else {
-                continue;
-            };
-            if sibling_cids.contains(&cid) {
-                continue;
-            }
-            let is_exp = p3d_view
-                .soa_3d()
-                .source(cid.get() as usize)
-                .is_some_and(pvault_core::types::StructureSource::is_experimental);
-            if !is_exp || !has_candidate_propagatable_cofactor(p3d, cid) {
-                continue;
-            }
-            scanned += 1;
-            let Some(holo_ctx) = self.load_p3d_chain_as_precomputed(cid) else {
-                continue;
-            };
-            if holo_ctx.resolved_3d.bound_cofactors.is_empty() {
-                continue;
-            }
-            if let Some(res) = accept_propagated_holo_candidate(
-                &holo_ctx,
-                construct_residues,
-                is_primary_apo_exp,
-                &mut seen_metal_pdb4s,
-            ) {
-                return merge_direct_inhibitor_cofactors(res, inhibitor_only_direct.as_ref());
-            }
+        let homolog_ctx = HomologHoloScanCtx {
+            p3d,
+            construct_residues,
+            primary_span: primary_3d.map(CanonicalDomainSpan::from_precomputed),
+            is_primary_apo_exp,
+            sibling_cids: &sibling_cids,
+            chain_p3d_hits,
+        };
+        if let Some(res) = self.scan_homolog_hits_for_propagated_holo(
+            &homolog_ctx,
+            &mut consensus_cache,
+            &mut seen_metal_pdb4s,
+        ) {
+            return merge_direct_inhibitor_cofactors(res, inhibitor_only_direct.as_ref());
         }
 
         inhibitor_only_direct.unwrap_or_else(|| ValidatedHoloCofactorResult {
@@ -942,6 +1545,212 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             ..ValidatedHoloCofactorResult::default()
         })
     }
+}
+
+/// Closed 1-byte canonical chemical-species group for permutation-invariant cofactor deduplication
+/// (`INV-W1B-COFACTOR-MOTIF-7`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum CanonicalCofactorGroup {
+    Heme = 1,
+    Zinc = 2,
+    Iron = 3,
+    Copper = 4,
+    Magnesium = 5,
+    Manganese = 6,
+    Calcium = 7,
+    Cobalt = 8,
+    IronSulfur = 9,
+    Flavin = 10,
+    Plp = 11,
+    Thiamine = 12,
+    Biotin = 13,
+    Cobalamin = 14,
+    GuanineNucleotide = 15,
+    AdenineNucleotide = 16,
+    Nad = 17,
+    Sam = 18,
+    Coa = 19,
+}
+
+const _: () = assert!(core::mem::size_of::<CanonicalCofactorGroup>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<CanonicalCofactorGroup>>() == 1);
+
+fn canonical_group_from_ccd(code: CofactorCode) -> Option<CanonicalCofactorGroup> {
+    if code.is_porphyrin_heme() {
+        return Some(CanonicalCofactorGroup::Heme);
+    }
+    if code.is_polynuclear_fe_s_cluster() {
+        return Some(CanonicalCofactorGroup::IronSulfur);
+    }
+    match code.as_str() {
+        "ZN" => Some(CanonicalCofactorGroup::Zinc),
+        "FE" | "FE2" => Some(CanonicalCofactorGroup::Iron),
+        "CU" | "CU1" | "CU3" => Some(CanonicalCofactorGroup::Copper),
+        "MG" => Some(CanonicalCofactorGroup::Magnesium),
+        "MN" | "MN3" => Some(CanonicalCofactorGroup::Manganese),
+        "CA" => Some(CanonicalCofactorGroup::Calcium),
+        "CO" | "CO3" => Some(CanonicalCofactorGroup::Cobalt),
+        "FAD" | "FMN" => Some(CanonicalCofactorGroup::Flavin),
+        "PLP" | "PMP" => Some(CanonicalCofactorGroup::Plp),
+        "TPP" | "TDP" => Some(CanonicalCofactorGroup::Thiamine),
+        "BTN" => Some(CanonicalCofactorGroup::Biotin),
+        "B12" | "CNC" | "COB" => Some(CanonicalCofactorGroup::Cobalamin),
+        "GDP" | "GTP" | "GNP" | "GSP" | "GCP" => Some(CanonicalCofactorGroup::GuanineNucleotide),
+        "ATP" | "ADP" | "AMP" | "ANP" | "ACP" | "AGS" | "APC" => {
+            Some(CanonicalCofactorGroup::AdenineNucleotide)
+        }
+        "NAD" | "NAI" | "NAP" | "NDP" => Some(CanonicalCofactorGroup::Nad),
+        "SAM" | "SAH" => Some(CanonicalCofactorGroup::Sam),
+        "COA" | "ACO" => Some(CanonicalCofactorGroup::Coa),
+        _ => None,
+    }
+}
+
+/// Maps unambiguous single-species cofactor CCD codes and text hints to a canonical chemical group
+/// (`INV-W1B-COFACTOR-MOTIF-7`). Returns `None` for multi-metal heteronuclear labels (e.g.
+/// `"Cu2+ / Zn2+"`, `"GDP / GTP / Mg2+"`) and novel small-molecule inhibitors so distinct species
+/// are never collapsed.
+#[must_use]
+pub(crate) fn canonical_cofactor_chemical_group(
+    label: &str,
+    class: CofactorClass,
+) -> Option<CanonicalCofactorGroup> {
+    let trimmed = label.trim();
+    if let Some(code) = CofactorCode::from_ascii_trimmed(trimmed)
+        && let Some(group) = canonical_group_from_ccd(code)
+    {
+        return Some(group);
+    }
+    if class == CofactorClass::SmallMoleculeLigandOrInhibitor {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains('/') {
+        if lower == "zn2+ / structural metal" {
+            return Some(CanonicalCofactorGroup::Zinc);
+        }
+        if lower.contains("gtp") && lower.contains("gdp") && !lower.contains("mg") {
+            return Some(CanonicalCofactorGroup::GuanineNucleotide);
+        }
+        return None;
+    }
+    if lower.contains("mo-3fe-4s") || lower.contains("femo") {
+        return None;
+    }
+    if lower.contains("fe-s")
+        || lower.contains("4fe-4s")
+        || lower.contains("2fe-2s")
+        || lower.contains("3fe-4s")
+        || lower.contains("iron-sulfur")
+        || lower.contains("iron sulfur")
+        || lower.contains("rieske")
+        || lower.contains("radical sam")
+    {
+        Some(CanonicalCofactorGroup::IronSulfur)
+    } else if lower.contains("heme")
+        || lower.contains("haem")
+        || lower.contains("porphyrin")
+        || lower.contains("siroheme")
+        || lower.contains("cytochrome c")
+        || lower.contains("cytochrome p450")
+    {
+        Some(CanonicalCofactorGroup::Heme)
+    } else if lower.contains("zn2+") || lower.contains("zinc") {
+        Some(CanonicalCofactorGroup::Zinc)
+    } else if lower.contains("fe2+") || lower.contains("fe3+") || lower.contains("iron") {
+        Some(CanonicalCofactorGroup::Iron)
+    } else if lower.contains("cu2+") || lower.contains("cu+") || lower.contains("copper") {
+        Some(CanonicalCofactorGroup::Copper)
+    } else if lower.contains("mg2+") || lower.contains("magnesium") {
+        Some(CanonicalCofactorGroup::Magnesium)
+    } else if lower.contains("mn2+") || lower.contains("manganese") {
+        Some(CanonicalCofactorGroup::Manganese)
+    } else if lower.contains("ca2+") || lower.contains("calcium") {
+        Some(CanonicalCofactorGroup::Calcium)
+    } else if lower.contains("co2+") || lower.contains("cobalt") {
+        Some(CanonicalCofactorGroup::Cobalt)
+    } else if lower.contains("flavin") || lower == "fad" || lower == "fmn" {
+        Some(CanonicalCofactorGroup::Flavin)
+    } else if lower.contains("plp") || lower.contains("pyridoxal") {
+        Some(CanonicalCofactorGroup::Plp)
+    } else if lower.contains("thiamine") || lower.contains("tpp") {
+        Some(CanonicalCofactorGroup::Thiamine)
+    } else if lower.contains("biotin") {
+        Some(CanonicalCofactorGroup::Biotin)
+    } else if lower.contains("cobalamin") || lower.contains("b12") {
+        Some(CanonicalCofactorGroup::Cobalamin)
+    } else if lower.contains("nad(p)") || lower.contains("nadp") || lower.contains("nadh") {
+        Some(CanonicalCofactorGroup::Nad)
+    } else if lower.contains("s-adenosyl") {
+        Some(CanonicalCofactorGroup::Sam)
+    } else if lower.contains("coenzyme a") {
+        Some(CanonicalCofactorGroup::Coa)
+    } else {
+        None
+    }
+}
+
+/// Permutation-invariant, `PdbHolo`-preserving canonical cofactor upsert (`INV-W1B-COFACTOR-MOTIF-7`):
+/// - Exact `(label, cofactor_class)` duplicates merge by taking the higher provenance (and evicting
+///   strictly lower-provenance peers in the same `CanonicalCofactorGroup`).
+/// - Higher provenance (`PdbHolo > Geometry3d > Motif1d`) removes/supersedes all lower-provenance
+///   entries in the same `CanonicalCofactorGroup` regardless of insertion order (`Heme (b-type)` +
+///   `HEM` -> `HEM [PdbHolo]`; `Zn2+` + `ZN` -> `ZN [PdbHolo]`).
+/// - Distinct `PdbHolo` CCD codes within the same group (e.g., co-bound `HEM`+`HEC`, `FAD`+`FMN`,
+///   `SF4`+`FES`) are all preserved (merging strictly on exact `(label, cofactor_class)`).
+/// - Equal-provenance non-`PdbHolo` entries (`Motif1d` vs `Motif1d`, `Geometry3d` vs `Geometry3d`)
+///   sharing the same `Some(CanonicalCofactorGroup)` resolve via deterministic total order
+///   `(label.len(), label.as_str())`.
+pub(crate) fn upsert_cofactor_annotation_canonical(
+    cofactors: &mut Vec<crate::dto::CofactorAnnotationDto>,
+    ann: crate::dto::CofactorAnnotationDto,
+) {
+    let group_opt = canonical_cofactor_chemical_group(&ann.label, ann.cofactor_class);
+    if let Some(existing) = cofactors
+        .iter_mut()
+        .find(|e| e.label == ann.label && e.cofactor_class == ann.cofactor_class)
+    {
+        if ann.provenance > existing.provenance {
+            let upgraded = ann.provenance;
+            existing.provenance = upgraded;
+            existing.verified_3d = upgraded.is_verified_3d();
+            if let Some(group) = group_opt {
+                cofactors.retain(|e| {
+                    !(e.provenance < upgraded
+                        && canonical_cofactor_chemical_group(&e.label, e.cofactor_class)
+                            == Some(group))
+                });
+            }
+        }
+        return;
+    }
+    let Some(group) = group_opt else {
+        cofactors.push(ann);
+        return;
+    };
+    if cofactors.iter().any(|e| {
+        e.provenance > ann.provenance
+            && canonical_cofactor_chemical_group(&e.label, e.cofactor_class) == Some(group)
+    }) {
+        return;
+    }
+    cofactors.retain(|e| {
+        !(e.provenance < ann.provenance
+            && canonical_cofactor_chemical_group(&e.label, e.cofactor_class) == Some(group))
+    });
+    if ann.provenance != crate::dto::CofactorProvenance::PdbHolo
+        && let Some(existing) = cofactors.iter_mut().find(|e| {
+            e.provenance == ann.provenance
+                && canonical_cofactor_chemical_group(&e.label, e.cofactor_class) == Some(group)
+        })
+    {
+        if (ann.label.len(), ann.label.as_str()) < (existing.label.len(), existing.label.as_str()) {
+            *existing = ann;
+        }
+        return;
+    }
+    cofactors.push(ann);
 }
 
 /// Maps a validated [`CofactorCode`] into a [`crate::dto::CofactorAnnotationDto`]

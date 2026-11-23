@@ -10,7 +10,6 @@ use super::{
     step_trace_row_uniform_gaps, traceback_affine_dp,
 };
 use crate::blosum::{BLOSUM62_BG_PROBS, BLOSUM62_SCORES};
-use crate::delta::{compute_alignment_stats, extract_delta};
 use crate::search::stats::{
     CompositionBiasMode, ScoringMode, compute_local_composition_bias,
     rescale_score_to_blosum62_half_bits,
@@ -891,7 +890,7 @@ pub fn align_pssm_to_centroid_with_score_floor(
         scratch,
     );
     if let Some(bins) = opts.centroid_entropy_bins {
-        aln.core_pct_id = aln.compute_core_pct_id(bins);
+        aln.core_pct_id = aln.compute_core_pct_id(query, bins);
     }
     (aln.pct_id >= opts.min_pct_id && aln.score >= effective_min_score).then_some(aln)
 }
@@ -1132,25 +1131,7 @@ fn align_pssm_with_trace_into_scratch_with_options(
 
     let score = h_row[centroid_len].max(0);
     let cols = traceback_affine_dp(query, centroid, trace, stride);
-    let delta = extract_delta(cols);
-    let (pct_id_aligned, cov_query, cov_target) =
-        compute_alignment_stats(query.len(), centroid.len(), &delta);
-    let alignment = super::LocalCigarAlignment::from_sequence_delta(&delta);
-
-    let mut aln = CentroidAlignment {
-        score,
-        pct_id: pct_id_aligned,
-        pct_id_aligned,
-        core_pct_id: pct_id_aligned,
-        cov_query,
-        cov_target,
-        alignment,
-        query_to_centroid: delta,
-    };
-    if let Some(bins) = entropy_bins {
-        aln.core_pct_id = aln.compute_core_pct_id(bins);
-    }
-    aln
+    super::finalize_centroid_alignment_from_cols(score, query, centroid, cols, entropy_bins)
 }
 
 #[inline]
@@ -1566,5 +1547,40 @@ mod tests {
         assert!((solve_ungapped_karlin_lambda(&[]) - 0.3466).abs() < 1e-12);
         let all_neg = vec![[-4i8; Residue::COUNT]; 8];
         assert!((solve_ungapped_karlin_lambda(&all_neg) - 0.3466).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_pssm_residue_x_never_scores_positive_identity_or_core_pct_id() {
+        use super::{CompositionBiasMode, EntropyBin, ScoringMode};
+
+        let poly_x = vec![Residue::X; 30];
+        let conserved = vec![EntropyBin::Conserved; 30];
+        let pssm = QueryPssmProfile::from_query_blosum62_prior(&poly_x);
+        let mut scratch = AlignerScratch::new();
+        let aln = align_pssm_to_centroid_with_score_floor(
+            &poly_x,
+            &pssm,
+            &poly_x,
+            PssmAlignmentOptions {
+                min_pct_id: 0,
+                comp_bias: CompositionBiasMode::Disabled,
+                scoring_mode: ScoringMode::EntropyWeightedCore,
+                centroid_entropy_bins: Some(&conserved),
+            },
+            i32::MIN,
+            None,
+            &mut scratch,
+        )
+        .expect("pssm alignment with min_pct_id=0");
+        assert_eq!(aln.score, 0);
+        assert_eq!(aln.pct_id, 0);
+        assert_eq!(aln.pct_id_aligned, 0);
+        assert_eq!(aln.core_pct_id, 0);
+        if let Some(ref lca) = aln.alignment {
+            assert_eq!(lca.matches_1d, 0);
+        }
+        let decoded = crate::delta::decode_sequence(&poly_x, &aln.query_to_centroid)
+            .expect("lossless delta decode");
+        assert_eq!(decoded, poly_x);
     }
 }

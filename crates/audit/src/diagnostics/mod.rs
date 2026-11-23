@@ -8,10 +8,13 @@ mod one_d_and_topology;
 mod surface_and_evolution;
 
 pub(crate) use surface_and_evolution::OrthologComplexContext;
-pub(super) use surface_and_evolution::append_novelty_diagnostics;
+pub(super) use surface_and_evolution::{
+    append_novelty_diagnostics, collapse_uniform_opt_out_skipped_diagnostics,
+};
 
 use super::chain_eval::{
-    ChainAuditExecutionMode, CladeConservationStatus, StructuredLiabilityMotif,
+    ChainAuditExecutionMode, ChainBiologyClass, CladeEvalOutcome, LinkerEvalOutcome,
+    RescueTrackOutcome, StructuredLiabilityMotif, SurfaceCysEval,
 };
 use super::dto::{ChainViabilityDto, ConstructDiagnosticItemDto};
 use super::surface_and_rescue::{ProssRescueAbstention, SerpRescueAbstention};
@@ -31,43 +34,26 @@ use surface_and_evolution::{
     append_chain_surface_and_cys_diagnostics,
 };
 
-/// Closed 1-byte niche verification state for the GPX1 predicted-SP cytosolic guard (`INV-1B-5`).
-///
-/// Defaults to [`Self::UnverifiedOrExogenous`] (fail-closed) so `SIGNAL_PEPTIDE_IN_CYTOSOLIC` is
-/// never suppressed unless native N-terminal (`1..=30`) alignment to a matched cytoplasmic homolog
-/// is explicitly verified.
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) enum CytoplasmicNTermAlignment {
-    #[default]
-    UnverifiedOrExogenous = 0,
-    NativeHomologAligned = 1,
-}
-
-const _: () = assert!(core::mem::size_of::<CytoplasmicNTermAlignment>() == 1);
-const _: () = assert!(core::mem::size_of::<Option<CytoplasmicNTermAlignment>>() == 1);
-
 pub(super) struct ChainDiagnosticsInput<'a> {
     pub(super) chain: &'a ChainViabilityDto,
     pub(super) vault_name: Option<&'a str>,
     pub(super) execution_mode: ChainAuditExecutionMode,
     pub(super) intent: ConstructCompartmentIntent,
     pub(super) is_multimer: bool,
-    pub(super) include_rescue: bool,
     pub(super) ortholog_ctx: OrthologComplexContext,
+    pub(super) biology: ChainBiologyClass,
     pub(super) liability_motifs: &'a [StructuredLiabilityMotif],
     pub(super) nglyc_spans: &'a [ConstructSpan1],
     pub(super) selenocysteine_positions: &'a [ConstructPos1],
     pub(super) raw_membrane_n_term_topology: MembraneNTermTopology,
-    pub(super) cytoplasmic_nterm_alignment: CytoplasmicNTermAlignment,
     pub(super) quaternary_interface_mask: &'a [bool],
     pub(super) post_sp_cys_count: u16,
-    pub(super) clade_conservation_status: CladeConservationStatus,
-    pub(super) pross_abstention: Option<ProssRescueAbstention>,
-    pub(super) serp_abstention: Option<SerpRescueAbstention>,
-    pub(super) fitness_abstained_pct_id: Option<f32>,
-    pub(super) fitness_abstained_centroid: Option<&'a str>,
-    pub(super) fitness_abstained_shallow_neff: Option<f32>,
+    pub(super) clade_outcome: &'a CladeEvalOutcome,
+    pub(super) pross_outcome:
+        &'a RescueTrackOutcome<pvault_3d::ProssRescueMutationDto, ProssRescueAbstention>,
+    pub(super) serp_outcome: &'a RescueTrackOutcome<pvault_3d::SerpPatchDto, SerpRescueAbstention>,
+    pub(super) surface_cys_eval: &'a SurfaceCysEval,
+    pub(super) linker_eval: &'a LinkerEvalOutcome,
     pub(super) crop_abstention_reason: Option<&'a str>,
     pub(super) is_cropped_slice: bool,
 }
@@ -81,15 +67,16 @@ pub(super) fn build_single_chain_diagnostics(
     append_chain_nterm_and_cap_diagnostics(
         input.chain,
         input.intent,
+        input.biology,
         input.raw_membrane_n_term_topology,
         input.is_cropped_slice,
         &mut out,
     );
-    append_chain_linker_diagnostics(input.chain, &mut out);
+    append_chain_linker_diagnostics(input.chain, input.linker_eval, &mut out);
     append_chain_signal_and_tm_diagnostics(
         input.chain,
         input.intent,
-        input.cytoplasmic_nterm_alignment,
+        input.biology,
         input.quaternary_interface_mask,
         &mut out,
     );
@@ -110,6 +97,7 @@ pub(super) fn build_single_chain_diagnostics(
     );
     append_chain_surface_and_cys_diagnostics(
         input.chain,
+        input.surface_cys_eval,
         input.intent,
         input.post_sp_cys_count,
         &mut out,
@@ -119,14 +107,11 @@ pub(super) fn build_single_chain_diagnostics(
         &EvolutionaryDiagnosticsCtx {
             vault_name: input.vault_name,
             execution_mode: input.execution_mode,
-            include_rescue: input.include_rescue,
             ortholog_ctx: input.ortholog_ctx,
-            clade_conservation_status: input.clade_conservation_status,
-            pross_abstention: input.pross_abstention,
-            serp_abstention: input.serp_abstention,
-            fitness_abstained_pct_id: input.fitness_abstained_pct_id,
-            fitness_abstained_centroid: input.fitness_abstained_centroid,
-            fitness_abstained_shallow_neff: input.fitness_abstained_shallow_neff,
+            biology: input.biology,
+            clade_outcome: input.clade_outcome,
+            pross_outcome: input.pross_outcome,
+            serp_outcome: input.serp_outcome,
         },
         &mut out,
     );

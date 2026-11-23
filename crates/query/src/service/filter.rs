@@ -1365,6 +1365,7 @@ pub fn materialize_structure_chain_dto_with_hydration(
     let cofactors: Vec<String> = soa
         .chain_cofactors(c_idx)
         .into_iter()
+        .filter(|c| !c.is_non_biological_hetatm())
         .map(|c| c.as_str().to_owned())
         .collect();
     let conf_count = soa.conf_count(c_idx);

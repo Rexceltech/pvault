@@ -58,22 +58,27 @@ pub(crate) const PROSS_MIN_NEFF: f32 = 5.0;
 
 /// Single-source-of-truth abstention state recorded by the 3D PROSS rescue evaluator so
 /// `PROSS_RESCUE_SKIPPED` diagnostics match actual mutation gating across multi-cluster sums,
-/// multidomain chains, rounding boundaries, colloidal charge filtering, and standalone orphan
-/// fallback (`INV-SCI-EXTERNAL-ORACLE-1`, `INV-D2-PROSS-COLLOIDAL-GUARD-6`).
+/// multidomain chains, rounding boundaries, colloidal charge filtering, immunoglobulin variable
+/// domains, and standalone orphan fallback (`INV-SCI-EXTERNAL-ORACLE-1`,
+/// `INV-D2-PROSS-COLLOIDAL-GUARD-6`, `INV-W1B-IGV-PROSS-5`).
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) enum ProssRescueAbstention {
+    NoLinked3d,
     ShallowClade { clade_neff: f32, sampled_rows: u16 },
     OrphanNoCluster,
     ColloidalChargeBlocked,
+    AntibodyIgV,
 }
 
 /// Single-source-of-truth abstention state recorded by the 3D `SERp` crystallization patch evaluator
-/// (`INV-D2-SERP-APPLICABILITY-5`, Goldschmidt et al. 2007).
+/// (`INV-D2-SERP-APPLICABILITY-5`, `INV-W1B-COLLOIDAL-SHARED-6`, Goldschmidt et al. 2007).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SerpRescueAbstention {
     NonGlobularFold = 1,
     MembraneIntent = 2,
+    NoLinked3d = 3,
+    ColloidalChargeBlocked = 4,
 }
 
 const _: () = assert!(core::mem::size_of::<Option<SerpRescueAbstention>>() == 1);
@@ -91,6 +96,7 @@ pub(crate) struct RescueEval3dContext<'a> {
     pub(crate) intent: ConstructCompartmentIntent,
     pub(crate) fold_authority: Option<crate::crop_3d::GlobularFoldAuthority>,
     pub(crate) raw_non_titratable_cys_masked: u16,
+    pub(crate) antibody_ig_v: bool,
 }
 
 /// Cohesive borrowed MSA clade-conservation context projected onto 3D atom space for gating
@@ -176,24 +182,6 @@ pub(crate) struct Chain3dSurfaceAndContacts {
 
 /// Maximum cross-knuckle $d^2(\mathbf{C}_\beta, \mathbf{C}_\beta)$ (`11.50^2 = 132.25 Å^2`) for Stage-2
 /// 3D corroboration of apo-relaxed multi-knuckle `{Cys, His}` metal clusters (`INV-WAVE4-APO-METAL-CYS-MASK-2`).
-/// Minimum mapped construct residues (`30 aa`) and `>= 50%` coverage required for 3D surface audit
-/// (`INV-AUDIT-HEADER-3D-HOMOLOGY-1`).
-const MIN_SURFACE_3D_MAPPED_RESIDUES: usize = 30;
-
-fn has_sufficient_surface_3d_coverage(
-    proj: &AtomConstructProjection,
-    construct_len: usize,
-) -> bool {
-    let mapped_residues = proj
-        .construct_to_atom
-        .iter()
-        .filter(|opt| opt.is_some())
-        .count();
-    construct_len > 0
-        && mapped_residues >= MIN_SURFACE_3D_MAPPED_RESIDUES
-        && mapped_residues.saturating_mul(2) >= construct_len
-}
-
 const APO_METAL_CROSS_KNUCKLE_MAX_CB_SQ: f32 = 11.50 * 11.50;
 /// Maximum pairwise $d^2(\mathbf{C}_\beta, \mathbf{C}_\beta)$ (`22.0^2 = 484.0 Å^2`) across a 4-ligand
 /// mononuclear/cubane tetrad or cross-braced RING finger (`ring_finger_c3hc4`), rejecting unfolded linear rods.
@@ -711,7 +699,7 @@ pub(super) fn is_single_internal_tm_buried_in_globular_3d(
     (total_neighbors as f32) / (mapped_atoms.len() as f32) >= 14.0
 }
 
-fn build_spine_crop_with_3d_tm_guard(
+pub(crate) fn build_spine_crop_with_3d_tm_guard(
     construct_slice: PolypeptideSlice<'_>,
     anchors: &[ProtectedCoreAnchor],
     atoms_and_gaps: (
@@ -1484,6 +1472,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                                 )
                             }),
                             raw_non_titratable_cys_masked: surf_ctx.raw_non_titratable_cys_masked,
+                            antibody_ig_v:
+                                crate::linkers_orthologs::has_imgt_v_domain_framework_triad(
+                                    req.construct_residues,
+                                ),
                         },
                         (max_mutations, max_patches),
                     )
@@ -1552,7 +1544,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let (max_mutations, max_patches) = caps;
         let n_degron_audit = evaluate_n_degron_audit(construct_residues);
         let Some(p3d_ctx) = ctx_3d.precomputed_3d else {
-            return (no_3d_rescue_report(n_degron_audit), None, None);
+            return (
+                no_3d_rescue_report(n_degron_audit),
+                Some(ProssRescueAbstention::NoLinked3d),
+                Some(SerpRescueAbstention::NoLinked3d),
+            );
         };
         let active_3d_residues = p3d_ctx.active_3d_residues();
         let atoms0 = &p3d_ctx.atoms0;
@@ -1614,6 +1610,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 priors: &priors,
                 quality_track: p3d_ctx.quality_track(),
                 gap_runs: &p3d_ctx.resolved_3d.ensemble.state0.gap_runs,
+                construct_residues,
+                raw_non_titratable_cys_masked: masked_cys,
                 intent: ctx_3d.intent,
                 fold_authority: ctx_3d.fold_authority,
                 max_patches,
@@ -1626,7 +1624,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 sampled_rows: hoisted.sampled_rows,
                 construct_residues,
                 raw_non_titratable_cys_masked: masked_cys,
-                serp_abstained: serp_abstention.is_some(),
+                antibody_ig_v: ctx_3d.antibody_ig_v,
+                serp_abstention,
                 max_mutations,
             });
 
@@ -1719,7 +1718,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             .projection
             .clone()
             .unwrap_or_else(|| AtomConstructProjection::build(p3d_ctx, construct_residues));
-        if !has_sufficient_surface_3d_coverage(&proj, construct_residues.len()) {
+        if !proj.has_sufficient_surface_3d_coverage(p3d_ctx, construct_residues) {
             return Chain3dSurfaceAndContacts::default();
         }
         let (construct_topo_mask, construct_dipole_mask) = active_crop
@@ -2143,27 +2142,78 @@ fn evaluate_bjellqvist_ph74_state(
     (crashes, pi, z74)
 }
 
+/// Shared stack-allocated Bjellqvist (1993) pH 7.40 colloidal charge guard applied cumulatively
+/// across both `PROSS` point mutations and `SERp` crystallization patches (`Derewenda 2004`,
+/// `Goldschmidt 2007`, `Trevino 2007`; `INV-D2-PROSS-COLLOIDAL-GUARD-6`, `INV-W1B-COLLOIDAL-SHARED-6`).
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct ColloidalChargeGuard {
+    cur_comp: pvault_core::biophysics::AaComposition,
+    masked_cys: u16,
+    wt_crashes: bool,
+    wt_abs_z: f32,
+    wt_pi_dist: f32,
+}
+
+impl ColloidalChargeGuard {
+    /// Initializes a guard from wild-type `wt_slice` and verified `masked_cys` count, returning
+    /// `None` on empty slices.
+    #[must_use]
+    pub(crate) fn new(wt_slice: &[Residue], masked_cys: u16) -> Option<Self> {
+        if wt_slice.is_empty() {
+            return None;
+        }
+        let cur_comp = pvault_core::biophysics::AaComposition::from_residues(wt_slice);
+        let (wt_crashes, wt_pi, wt_z74) = evaluate_bjellqvist_ph74_state(cur_comp, masked_cys);
+        Some(Self {
+            cur_comp,
+            masked_cys,
+            wt_crashes,
+            wt_abs_z: wt_z74.abs(),
+            wt_pi_dist: (wt_pi - 7.40).abs(),
+        })
+    }
+
+    /// Atomically evaluates the combined effect of `subs` on a stack copy of `cur_comp`,
+    /// committing and returning `true` iff the candidate state neither pushes a pH 7.40-safe
+    /// wild-type into the precipitation zone nor reduces `|Z(7.40)|` or `|pI - 7.40|` by `> 0.01`
+    /// when wild-type already lies in the precipitation zone. Fails closed on empty `subs`.
+    pub(crate) fn try_accept_substitutions(&mut self, subs: &[(Residue, Residue)]) -> bool {
+        if subs.is_empty() {
+            return false;
+        }
+        let next_comp = subs
+            .iter()
+            .fold(self.cur_comp, |c, &(wt, tgt)| c.with_substitution(wt, tgt));
+        let (cand_crashes, cand_pi, cand_z74) =
+            evaluate_bjellqvist_ph74_state(next_comp, self.masked_cys);
+        let regresses = cand_crashes
+            && (!self.wt_crashes
+                || cand_z74.abs() + 0.01 < self.wt_abs_z
+                || (cand_pi - 7.40).abs() + 0.01 < self.wt_pi_dist);
+        if regresses {
+            false
+        } else {
+            self.cur_comp = next_comp;
+            true
+        }
+    }
+}
+
 /// Cumulatively filters ranked `PROSS` mutation candidates against Bjellqvist (1993) colloidal
 /// pH 7.40 precipitation/net-charge safety (`INV-D2-PROSS-COLLOIDAL-GUARD-6`,
-/// `INV-PI-BINARY-CYS-MASK-1`) in $O(1)$ per candidate via stack `AaComposition` updates.
-///
-/// Guarantees every accepted prefix `accepted[..k]` neither pushes an initially safe construct
-/// into the pH 7.40 precipitation zone (`|7.40 - pI| <= 0.50 || |Z(7.40)| < 1.50`) nor reduces
-/// `|Z(7.40)|` or `|pI - 7.40|` when wild-type already lies in the precipitation zone.
+/// `INV-W1B-COLLOIDAL-SHARED-6`, `INV-PI-BINARY-CYS-MASK-1`) in $O(1)$ per candidate.
 pub(crate) fn filter_pross_proposals_colloidal_safe(
     wt_slice: &[Residue],
     masked_cys: u16,
     ranked_proposals: &[pvault_3d::ProssRescueMutationDto],
     max_mutations: usize,
 ) -> Vec<pvault_3d::ProssRescueMutationDto> {
-    if wt_slice.is_empty() || ranked_proposals.is_empty() || max_mutations == 0 {
+    if ranked_proposals.is_empty() || max_mutations == 0 {
         return Vec::new();
     }
-    let mut cur_comp = pvault_core::biophysics::AaComposition::from_residues(wt_slice);
-    let (wt_crashes, wt_pi, wt_z74) = evaluate_bjellqvist_ph74_state(cur_comp, masked_cys);
-    let wt_abs_z = wt_z74.abs();
-    let wt_pi_dist = (wt_pi - 7.40).abs();
-
+    let Some(mut guard) = ColloidalChargeGuard::new(wt_slice, masked_cys) else {
+        return Vec::new();
+    };
     let mut accepted = Vec::with_capacity(max_mutations.min(ranked_proposals.len()));
     for prop in ranked_proposals {
         if accepted.len() >= max_mutations {
@@ -2176,19 +2226,63 @@ pub(crate) fn filter_pross_proposals_colloidal_safe(
         else {
             continue;
         };
-        let next_comp = cur_comp.with_substitution(wt_res, tgt_res);
-        let (cand_crashes, cand_pi, cand_z74) =
-            evaluate_bjellqvist_ph74_state(next_comp, masked_cys);
-        let regresses = cand_crashes
-            && (!wt_crashes
-                || cand_z74.abs() + 0.01 < wt_abs_z
-                || (cand_pi - 7.40).abs() + 0.01 < wt_pi_dist);
-        if !regresses {
-            cur_comp = next_comp;
+        if guard.try_accept_substitutions(&[(wt_res, tgt_res)]) {
             accepted.push(*prop);
         }
     }
     accepted
+}
+
+fn parse_serp_patch_substitutions(
+    patch: &pvault_3d::SerpPatchDto,
+) -> Option<([(Residue, Residue); 8], usize)> {
+    let mut subs = [(Residue::A, Residue::A); 8];
+    let mut count = 0usize;
+    for raw in &patch.suggested_substitutions {
+        let bytes = raw.as_bytes();
+        if bytes.len() < 3 || count >= subs.len() {
+            return None;
+        }
+        if !bytes[1..bytes.len() - 1].iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        let wt_res = Residue::from_ascii(bytes[0])?;
+        let tgt_res = Residue::from_ascii(bytes[bytes.len() - 1])?;
+        subs[count] = (wt_res, tgt_res);
+        count += 1;
+    }
+    (count > 0).then_some((subs, count))
+}
+
+/// Cumulatively filters ranked `SERp` crystallization patches through the shared
+/// [`ColloidalChargeGuard`] (`INV-W1B-COLLOIDAL-SHARED-6`), returning `(accepted, all_blocked)`
+/// where `all_blocked == true` iff `ranked_patches` was non-empty and every candidate patch was
+/// rejected for violating pH 7.40 colloidal stability.
+pub(crate) fn filter_serp_patches_colloidal_safe(
+    wt_slice: &[Residue],
+    masked_cys: u16,
+    ranked_patches: &[pvault_3d::SerpPatchDto],
+    max_patches: usize,
+) -> (Vec<pvault_3d::SerpPatchDto>, bool) {
+    if ranked_patches.is_empty() || max_patches == 0 {
+        return (Vec::new(), false);
+    }
+    let Some(mut guard) = ColloidalChargeGuard::new(wt_slice, masked_cys) else {
+        return (Vec::new(), false);
+    };
+    let mut accepted = Vec::with_capacity(max_patches.min(ranked_patches.len()));
+    for patch in ranked_patches {
+        if accepted.len() >= max_patches {
+            break;
+        }
+        if let Some((subs, n)) = parse_serp_patch_substitutions(patch)
+            && guard.try_accept_substitutions(&subs[..n])
+        {
+            accepted.push(patch.clone());
+        }
+    }
+    let all_blocked = accepted.is_empty();
+    (accepted, all_blocked)
 }
 
 struct SerpGuardEvalInput<'a> {
@@ -2197,6 +2291,8 @@ struct SerpGuardEvalInput<'a> {
     priors: &'a [pvault_3d::ResidueEvolutionaryPrior],
     quality_track: pvault_3d::PerResidue3dQuality<'a>,
     gap_runs: &'a [pvault_3d::PolymerGapRun],
+    construct_residues: &'a [Residue],
+    raw_non_titratable_cys_masked: u16,
     intent: ConstructCompartmentIntent,
     fold_authority: Option<crate::crop_3d::GlobularFoldAuthority>,
     max_patches: usize,
@@ -2211,15 +2307,27 @@ fn evaluate_serp_with_applicability_guard(
     if inp.fold_authority == Some(crate::crop_3d::GlobularFoldAuthority::NonGlobularExtended) {
         return (Vec::new(), Some(SerpRescueAbstention::NonGlobularFold));
     }
-    let mut serp_patches = pvault_3d::detect_serp_crystallization_patches_with_gaps(
+    let raw_patches = pvault_3d::detect_serp_crystallization_patches_with_gaps(
         inp.atoms0,
         inp.hse_sap_slice,
         inp.priors,
         inp.quality_track,
         inp.gap_runs,
     );
-    serp_patches.truncate(inp.max_patches);
-    (serp_patches, None)
+    let (filtered, all_blocked) = filter_serp_patches_colloidal_safe(
+        inp.construct_residues,
+        inp.raw_non_titratable_cys_masked,
+        &raw_patches,
+        inp.max_patches,
+    );
+    if all_blocked {
+        (
+            Vec::new(),
+            Some(SerpRescueAbstention::ColloidalChargeBlocked),
+        )
+    } else {
+        (filtered, None)
+    }
 }
 
 struct ProssDepthGateInput<'a> {
@@ -2229,8 +2337,23 @@ struct ProssDepthGateInput<'a> {
     sampled_rows: u16,
     construct_residues: &'a [Residue],
     raw_non_titratable_cys_masked: u16,
-    serp_abstained: bool,
+    antibody_ig_v: bool,
+    serp_abstention: Option<SerpRescueAbstention>,
     max_mutations: usize,
+}
+
+fn format_serp_companion_clause(serp_abstention: Option<SerpRescueAbstention>) -> &'static str {
+    match serp_abstention {
+        None => "; 3D SERp patch screening preserved",
+        Some(SerpRescueAbstention::ColloidalChargeBlocked) => {
+            "; 3D SERp patches also skipped to preserve pH 7.40 colloidal stability"
+        }
+        Some(
+            SerpRescueAbstention::NonGlobularFold
+            | SerpRescueAbstention::MembraneIntent
+            | SerpRescueAbstention::NoLinked3d,
+        ) => "",
+    }
 }
 
 fn evaluate_pross_with_depth_gate(
@@ -2240,15 +2363,24 @@ fn evaluate_pross_with_depth_gate(
     Option<ProssRescueAbstention>,
     Option<String>,
 ) {
-    let serp_note = if inp.serp_abstained {
-        ""
-    } else {
-        "; 3D SERp patch screening preserved"
-    };
+    let serp_note = format_serp_companion_clause(inp.serp_abstention);
+    if inp.antibody_ig_v {
+        let note = format!(
+            "Immunoglobulin variable domain detected (Goldenzweig et al., 2016): somatic hypermutation inflates CDR entropy, so unconstrained MSA-entropy PROSS mutagenesis is skipped to protect antigen-binding loops{serp_note}."
+        );
+        return (
+            Vec::new(),
+            Some(ProssRescueAbstention::AntibodyIgV),
+            Some(note),
+        );
+    }
     if inp.clade_neff >= PROSS_MIN_NEFF && inp.sampled_rows >= 2 {
         let ranked = pvault_3d::propose_pross_surface_rescue_ranked(inp.hse_sap_slice, inp.priors);
         if ranked.is_empty() {
-            return (Vec::new(), None, None);
+            let note = format!(
+                "3D PROSS surface solubilization completed with 0 qualifying hydrophobic surface mutations (solvent-exposed surface is already hydrophilic, evolutionarily conserved, or protected by interface/cofactor masks){serp_note}."
+            );
+            return (Vec::new(), None, Some(note));
         }
         let filtered = filter_pross_proposals_colloidal_safe(
             inp.construct_residues,
@@ -2267,7 +2399,12 @@ fn evaluate_pross_with_depth_gate(
                 Some(note),
             )
         } else {
-            (filtered, None, None)
+            let note = (inp.serp_abstention == Some(SerpRescueAbstention::ColloidalChargeBlocked))
+                .then(|| {
+                    "All candidate 3D SERp crystallization patches moved the construct into the Bjellqvist pH 7.40 isoelectric precipitation zone; SERp skipped to preserve colloidal stability."
+                        .to_owned()
+                });
+            (filtered, None, note)
         }
     } else {
         let note = format!(
@@ -2285,6 +2422,17 @@ fn evaluate_pross_with_depth_gate(
     }
 }
 
+pub(super) struct StandaloneRescueInput<'a> {
+    pub(super) construct_residues: &'a [Residue],
+    pub(super) intent: ConstructCompartmentIntent,
+    pub(super) fold_authority: Option<crate::crop_3d::GlobularFoldAuthority>,
+    pub(super) antibody_ig_v: bool,
+    pub(super) precomputed_3d: Option<&'a PrecomputedCluster3d>,
+    pub(super) surf_ctx: &'a Chain3dSurfaceAndContacts,
+    pub(super) quaternary_interface_mask: &'a [bool],
+    pub(super) cofactor_pocket_mask: &'a [bool],
+}
+
 #[cfg(test)]
 pub(super) fn evaluate_standalone_3d_rescue_without_cluster(
     construct_residues: &[Residue],
@@ -2294,35 +2442,31 @@ pub(super) fn evaluate_standalone_3d_rescue_without_cluster(
     quaternary_interface_mask: &[bool],
     cofactor_pocket_mask: &[bool],
 ) -> ConstructRescueReportDto {
-    evaluate_standalone_3d_rescue_without_cluster_with_abstention(
+    evaluate_standalone_3d_rescue_without_cluster_with_abstention(&StandaloneRescueInput {
         construct_residues,
         intent,
-        None,
+        fold_authority: None,
+        antibody_ig_v: false,
         precomputed_3d,
         surf_ctx,
         quaternary_interface_mask,
         cofactor_pocket_mask,
-    )
+    })
     .0
 }
 
 pub(super) fn evaluate_standalone_3d_rescue_without_cluster_with_abstention(
-    construct_residues: &[Residue],
-    intent: ConstructCompartmentIntent,
-    fold_authority: Option<crate::crop_3d::GlobularFoldAuthority>,
-    precomputed_3d: Option<&PrecomputedCluster3d>,
-    surf_ctx: &Chain3dSurfaceAndContacts,
-    quaternary_interface_mask: &[bool],
-    cofactor_pocket_mask: &[bool],
+    inp: &StandaloneRescueInput<'_>,
 ) -> (
     ConstructRescueReportDto,
     Option<ProssRescueAbstention>,
     Option<SerpRescueAbstention>,
 ) {
-    let n_degron_audit = evaluate_n_degron_audit(construct_residues);
-    let (Some(p3d_ctx), Some(hse_sap_slice)) =
-        (precomputed_3d, surf_ctx.cached_active_hse.as_deref())
-    else {
+    let n_degron_audit = evaluate_n_degron_audit(inp.construct_residues);
+    let (Some(p3d_ctx), Some(hse_sap_slice)) = (
+        inp.precomputed_3d,
+        inp.surf_ctx.cached_active_hse.as_deref(),
+    ) else {
         return (
             ConstructRescueReportDto {
                 n_degron_audit,
@@ -2333,35 +2477,33 @@ pub(super) fn evaluate_standalone_3d_rescue_without_cluster_with_abstention(
                         .to_owned(),
                 ),
             },
-            None,
-            None,
+            Some(ProssRescueAbstention::NoLinked3d),
+            Some(SerpRescueAbstention::NoLinked3d),
         );
     };
     let active_3d_residues = p3d_ctx.active_3d_residues();
     let atoms0 = &p3d_ctx.atoms0;
     let (single_clade, single_hoisted) =
-        build_single_sequence_clade_and_hoisted(construct_residues);
+        build_single_sequence_clade_and_hoisted(inp.construct_residues);
     let priors = build_atom_evolutionary_priors_with_input(&AtomEvolutionaryPriorInput {
         active_3d_residues: &active_3d_residues[..atoms0.len().min(active_3d_residues.len())],
-        construct_residues,
+        construct_residues: inp.construct_residues,
         construct_offset0: 0,
         clade_profile: &single_clade,
         hoisted: &single_hoisted,
         resolved_3d: &p3d_ctx.resolved_3d,
-        projection: surf_ctx.projection.as_ref(),
-        quaternary_interface_mask: Some(quaternary_interface_mask),
-        cofactor_pocket_mask: Some(cofactor_pocket_mask),
-        construct_topology_exclude_mask: Some(&surf_ctx.construct_topo_mask),
-        atom_topology_exclude_mask: Some(&surf_ctx.atom_topo_mask),
-        metal_coordinated_construct_positions: surf_ctx
+        projection: inp.surf_ctx.projection.as_ref(),
+        quaternary_interface_mask: Some(inp.quaternary_interface_mask),
+        cofactor_pocket_mask: Some(inp.cofactor_pocket_mask),
+        construct_topology_exclude_mask: Some(&inp.surf_ctx.construct_topo_mask),
+        atom_topology_exclude_mask: Some(&inp.surf_ctx.atom_topo_mask),
+        metal_coordinated_construct_positions: inp
+            .surf_ctx
             .surface_audit
             .as_ref()
             .map(|s| s.metal_coordinated_residues.as_slice()),
-        intent,
+        intent: inp.intent,
     });
-    // Goldenzweig et al. (2016) PROSS requires multi-sequence homologous depth (`Neff >= PROSS_MIN_NEFF`);
-    // suppress single-sequence Dirichlet pseudocount mutations on orphan targets while applying
-    // Goldschmidt (2007) SERp applicability-domain guards (`INV-D2-SERP-APPLICABILITY-5`).
     let (serp_patches, serp_abstention) =
         evaluate_serp_with_applicability_guard(&SerpGuardEvalInput {
             atoms0,
@@ -2369,25 +2511,39 @@ pub(super) fn evaluate_standalone_3d_rescue_without_cluster_with_abstention(
             priors: &priors,
             quality_track: p3d_ctx.quality_track(),
             gap_runs: &p3d_ctx.resolved_3d.ensemble.state0.gap_runs,
-            intent,
-            fold_authority,
+            construct_residues: inp.construct_residues,
+            raw_non_titratable_cys_masked: inp.surf_ctx.raw_non_titratable_cys_masked,
+            intent: inp.intent,
+            fold_authority: inp.fold_authority,
             max_patches: 4,
         });
-    let rescue_note = if intent == ConstructCompartmentIntent::Membrane {
-        "De novo / orphan membrane target (Neff = 1.0): 3D PROSS and SERp rescue suppressed under Membrane intent."
-    } else if serp_abstention == Some(SerpRescueAbstention::NonGlobularFold) {
-        "De novo / orphan non-globular target (Neff = 1.0 < 5.0): 3D PROSS and SERp rescue skipped (non-globular fold authority)."
+    let pross_abstention = if inp.antibody_ig_v {
+        ProssRescueAbstention::AntibodyIgV
     } else {
-        "De novo / orphan target (Neff = 1.0 < 5.0): 3D PROSS surface solubilization skipped (requires homologous MSA depth; retry against 'uniref30_2601'); 3D SERp crystallization patch screening preserved."
+        ProssRescueAbstention::OrphanNoCluster
+    };
+    let serp_clause = format_serp_companion_clause(serp_abstention);
+    let rescue_note = if inp.antibody_ig_v {
+        format!(
+            "Immunoglobulin variable domain detected (Goldenzweig et al., 2016): unconstrained PROSS mutagenesis skipped to protect CDR antigen-binding loops{serp_clause}."
+        )
+    } else if inp.intent == ConstructCompartmentIntent::Membrane {
+        "De novo / orphan membrane target (Neff = 1.0): 3D PROSS and SERp rescue suppressed under Membrane intent.".to_owned()
+    } else if serp_abstention == Some(SerpRescueAbstention::NonGlobularFold) {
+        "De novo / orphan non-globular target (Neff = 1.0 < 5.0): 3D PROSS and SERp rescue skipped (non-globular fold authority).".to_owned()
+    } else {
+        format!(
+            "De novo / orphan target (Neff = 1.0 < 5.0): 3D PROSS surface solubilization skipped (requires homologous MSA depth; retry against 'uniref30_2601'){serp_clause}."
+        )
     };
     (
         ConstructRescueReportDto {
             n_degron_audit,
             pross_rescue_mutations: Vec::new(),
             serp_patches,
-            rescue_note: Some(rescue_note.to_owned()),
+            rescue_note: Some(rescue_note),
         },
-        Some(ProssRescueAbstention::OrphanNoCluster),
+        Some(pross_abstention),
         serp_abstention,
     )
 }

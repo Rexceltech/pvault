@@ -3,7 +3,9 @@
 
 use pvault_3d::nerf::{BackboneResidueAtoms, dot, sub};
 use pvault_core::search::align_dp::{AlignerScratch, align_pass1_stats};
-use pvault_core::types::{P3dChainId, RawAssemblyOp, Residue};
+use pvault_core::types::{
+    ASM_OP_ASU_IDENTICAL, ASM_OP_BIOMT_ASSEMBLY1, P3dChainId, RawAssemblyOp, Residue,
+};
 use pvault_query::colabfold::ParsedFastaChain;
 use pvault_storage::p3d::{LocalP3dMmapStorage, StructureVaultReader};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -33,6 +35,27 @@ impl ResolvedAssemblyChain {
         Self {
             source_cid,
             se3_op: Some(op),
+        }
+    }
+
+    /// Returns `true` iff this resolved chain represents direct ASU coordinates rather than a
+    /// crystallographic `BIOMT` symmetry mate (`INV-W2B-BIOMT-STOICH-RANK-2`).
+    ///
+    /// Stored ASU chains (`se3_op.is_none()`) and Kabsch-deduplicated ASU copies
+    /// (`ASM_OP_ASU_IDENTICAL` without a crystallographic symmetry-mate `'#'` suffix in
+    /// `mate_chain_label` when flagged `ASM_OP_BIOMT_ASSEMBLY1`) count as direct ASU coordinates;
+    /// crystallographic symmetry mates (including composed `T_bio ∘ T_kabsch` mates such as
+    /// `B#2`) return `false`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_direct_asu_chain(self) -> bool {
+        match self.se3_op {
+            None => true,
+            Some(op) => {
+                (op.flags & ASM_OP_ASU_IDENTICAL) != 0
+                    && ((op.flags & ASM_OP_BIOMT_ASSEMBLY1) == 0
+                        || !op.mate_chain_label_str().contains('#'))
+            }
         }
     }
 }

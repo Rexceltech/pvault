@@ -51,17 +51,19 @@ pub use variants::{
 
 use chain_eval::{
     AssemblyInterfaceMaskInput, BatchDmsResidues, ChainAuditExecutionMode,
-    ComplexStoichiometryKind, SingleChainAuditInput, build_nucleotide_short_circuit_chain_dto,
+    ComplexStoichiometryKind, SingleChainAuditInput, build_short_circuit_chain_dto,
 };
 use diagnostics::{
-    ChainTwoSliceDiagnostics, append_novelty_diagnostics, dedup_post_crop_against_raw,
+    ChainTwoSliceDiagnostics, append_novelty_diagnostics,
+    collapse_uniform_opt_out_skipped_diagnostics, dedup_post_crop_against_raw,
     select_canonical_post_crop_anchor,
 };
 use fasta_input::{finalize_empty_audit_report, recompute_report_counts_and_sort};
 use multimer_novelty::MultimerPairingContext;
 use pvault_core::biophysics::{
     BuiltInFusionTagHit, ConstructDiagnosticCategory, ConstructDiagnosticSeverity,
-    ConstructPreFlightStatus, SignalPeptideOverride, detect_builtin_fusion_tag,
+    ConstructPreFlightStatus, FusionTagTerminus, ProteaseCutHit, SignalPeptideOverride,
+    detect_builtin_fusion_tag, peel_chained_n_terminal_protease,
 };
 use pvault_core::search::HomologSearchPassMode;
 use pvault_core::types::{ClusterId, ConstructSpan1, Residue, SeqId, TaxId};
@@ -341,6 +343,184 @@ pub(crate) struct ExactMemberAnchor {
     pub(crate) match_frame: ExactMemberMatchFrame,
 }
 
+/// Cohesive Pass-1 domain-cover indices and complementary uncovered 0-based `[s0, e0)` segments
+/// produced when Pass-2 multi-domain enrichment is warranted (`INV-W2A-COVER-INTERVALS-1`).
+pub(crate) struct Pass1CoverUncoveredPlan {
+    pub(crate) cover_indices: Vec<usize>,
+    pub(crate) uncovered_segments: Vec<(usize, usize)>,
+}
+
+/// Maximum surviving Pass-2 cluster hits retained per uncovered domain segment
+/// (`INV-W2A-PASS2-BOUNDED-2`).
+const PASS2_MAX_HITS_PER_SEGMENT: usize = 8;
+/// Minimum alignment length and query-span width (`30 aa`, matching `MIN_COMPOSITE_DOMAIN_LEN`)
+/// required to admit a Pass-2 domain hit.
+const PASS2_MIN_DOMAIN_ALN_LEN: u32 = 30;
+/// Minimum aligned sequence identity (`25%`) required to admit a Pass-2 domain hit.
+const PASS2_MIN_DOMAIN_PCT_ID: u8 = 25;
+/// Minimum calibrated Karlin-Altschul bit-score (`30.0 bits`) required to admit a Pass-2 domain hit.
+const PASS2_MIN_DOMAIN_BIT_SCORE: f32 = 30.0;
+/// Maximum full-construct Karlin-Altschul E-value (`1e-3`, matching `MULTIDOMAIN_UNIT_MAX_E_VALUE`)
+/// required to admit a Pass-2 domain hit.
+const PASS2_MAX_DOMAIN_E_VALUE: f64 = 1.0e-3;
+/// Minimum target centroid coverage (`50%`) for a globular domain hit unless the aligned span
+/// itself covers at least `PASS2_MIN_DOMAIN_CROP_ALIGNED_COLS` (`45 aa`).
+const PASS2_MIN_DOMAIN_TARGET_COV: u8 = 50;
+const PASS2_MIN_DOMAIN_CROP_ALIGNED_COLS: usize = 45;
+
+/// Query-length-only Karlin-Altschul $E$-value rescaling from an already-calibrated `bit_score`
+/// $S'$ (`Karlin & Altschul 1990`; `Altschul et al. 1997`), preserving `1D-12`
+/// $\lambda_{\text{PSSM}}/\lambda_{\text{B62}}$ calibration for Pass-2/Pass-3 PSSM hits while
+/// adjusting the edge-corrected search space $m_{\text{eff}}(m_{\text{full}}, n)\cdot
+/// N_{\text{db,eff}}(m_{\text{full}}, n)$ to full construct length.
+#[must_use]
+pub(crate) fn rescale_pass2_e_value_for_full_query_len(
+    bit_score: f32,
+    full_query_len: u16,
+    target_len: u16,
+    db_total_residues: u64,
+    db_num_seqs: u64,
+) -> f64 {
+    if !bit_score.is_finite() || bit_score < 0.0 {
+        return f64::INFINITY;
+    }
+    let params = pvault_core::search::KarlinAltschulParams::BLOSUM62_GAPPED;
+    let m = f64::from(full_query_len.max(1));
+    let n = f64::from(target_len.max(1));
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "db_total_residues and db_num_seqs are continuous Karlin-Altschul search space sizes matching pvault_core::search::stats"
+    )]
+    let (n_db, n_seqs_raw) = (
+        (db_total_residues as f64).max(n),
+        if db_num_seqs == 0 {
+            (db_total_residues as f64).max(n) / n.max(1.0)
+        } else {
+            db_num_seqs as f64
+        },
+    );
+    let max_edge = (m - 1.0).min(n - 1.0).max(0.0);
+    let edge_l = ((params.k * m * n).ln() / params.h).clamp(0.0, max_edge);
+    let m_eff = (m - edge_l).max(1.0);
+    let n_seqs = n_seqs_raw.min(n_db / n.max(1.0)).max(1.0);
+    let n_db_eff = (n_db - n_seqs * edge_l).max(1.0);
+    (m_eff * n_db_eff * (-f64::from(bit_score)).exp2()).clamp(0.0, 1.0e300)
+}
+
+/// Rebases a Pass-2 sub-segment hit into full cargo-frame coordinates, rescales strictly
+/// query-length-dependent Karlin-Altschul `e_value` + `cov_query` / `pct_id_to_query`, and
+/// enforces the non-trivial globular domain admission gate (`INV-W2A-PASS2-BOUNDED-2`).
+pub(crate) fn rebase_and_gate_pass2_hit(
+    mut sh: pvault_query::reader::TransitiveClusterHit,
+    seg_s0: usize,
+    full_len: usize,
+    db_space: (u64, u64),
+) -> Option<pvault_query::reader::TransitiveClusterHit> {
+    if full_len == 0
+        || sh.aln_len < PASS2_MIN_DOMAIN_ALN_LEN
+        || sh.query_span.len() < PASS2_MIN_DOMAIN_ALN_LEN as usize
+        || sh.pct_id_aligned < PASS2_MIN_DOMAIN_PCT_ID
+        || !sh.bit_score.is_finite()
+        || sh.bit_score < PASS2_MIN_DOMAIN_BIT_SCORE
+    {
+        return None;
+    }
+    let aligned_cols = usize::from(sh.matches_1d).saturating_add(usize::from(sh.mismatches_1d));
+    if sh.cov_target < PASS2_MIN_DOMAIN_TARGET_COV
+        && aligned_cols < PASS2_MIN_DOMAIN_CROP_ALIGNED_COLS
+    {
+        return None;
+    }
+    let off_u16 = u16::try_from(seg_s0).ok()?;
+    let new_s1 = sh.query_span.start_1based().checked_add(off_u16)?;
+    let new_e1 = sh.query_span.end_1based().checked_add(off_u16)?;
+    if usize::from(new_e1) > full_len {
+        return None;
+    }
+    let rebased_span = ConstructSpan1::from_raw_1based(new_s1, new_e1)?;
+    let new_delta_start = sh.query_to_centroid.start_pos.checked_add(off_u16)?;
+    let full_len_u16 = u16::try_from(full_len).unwrap_or(u16::MAX);
+    let e_value_full = rescale_pass2_e_value_for_full_query_len(
+        sh.bit_score,
+        full_len_u16,
+        sh.centroid_len,
+        db_space.0,
+        db_space.1,
+    );
+    if !e_value_full.is_finite() || e_value_full > PASS2_MAX_DOMAIN_E_VALUE {
+        return None;
+    }
+    sh.query_span = rebased_span;
+    sh.query_to_centroid.start_pos = new_delta_start;
+    sh.e_value = e_value_full;
+    sh.cov_query = u8::try_from(((aligned_cols * 100) / full_len).min(100)).unwrap_or(100);
+    sh.pct_id_to_query =
+        u8::try_from(((usize::from(sh.pct_id_aligned) * usize::from(sh.cov_query)) / 100).min(100))
+            .unwrap_or(sh.pct_id_aligned);
+    Some(sh)
+}
+
+fn overlaps_pass1_cover_or_accepted(
+    cand: &pvault_query::reader::TransitiveClusterHit,
+    pass1_cover_spans: &[(ClusterId, ConstructSpan1)],
+    accepted_pass2: &[pvault_query::reader::TransitiveClusterHit],
+) -> bool {
+    let cand_span = cand.query_span;
+    if pass1_cover_spans
+        .iter()
+        .any(|&(_, cov_span)| pvault_query::reader::search::spans1_overlap(cov_span, cand_span, 10))
+    {
+        return true;
+    }
+    accepted_pass2.iter().any(|eh| {
+        eh.cluster_id == cand.cluster_id
+            && pvault_query::reader::search::spans1_overlap(eh.query_span, cand_span, 10)
+    })
+}
+
+/// Merges accepted Pass-2 hits immediately behind Pass-1 cover leaders (preserving `matched[0]`
+/// unconditionally at index `0`) and evicts any rejected non-cover Pass-1 entry superseded by an
+/// accepted Pass-2 `(cluster_id, overlapping query_span)` hit (`INV-W2A-PASS2-BOUNDED-2`).
+pub(crate) fn merge_pass2_domain_hits(
+    matched: &mut Vec<pvault_query::reader::TransitiveClusterHit>,
+    cover_indices: &[usize],
+    accepted_pass2: Vec<pvault_query::reader::TransitiveClusterHit>,
+) {
+    if accepted_pass2.is_empty() || matched.is_empty() {
+        return;
+    }
+    let old = std::mem::take(matched);
+    let mut is_cover = vec![false; old.len()];
+    for &idx in cover_indices {
+        if let Some(slot) = is_cover.get_mut(idx) {
+            *slot = true;
+        }
+    }
+    let pass2_keys: Vec<(ClusterId, ConstructSpan1)> = accepted_pass2
+        .iter()
+        .map(|h| (h.cluster_id, h.query_span))
+        .collect();
+    let mut cover_leaders = Vec::with_capacity(cover_indices.len());
+    let mut remaining_pass1 = Vec::with_capacity(old.len().saturating_sub(cover_indices.len()));
+    for (idx, hit) in old.into_iter().enumerate() {
+        if is_cover[idx] {
+            cover_leaders.push(hit);
+        } else {
+            let superseded = pass2_keys.iter().any(|&(cid, sp)| {
+                cid == hit.cluster_id
+                    && pvault_query::reader::search::spans1_overlap(sp, hit.query_span, 10)
+            });
+            if !superseded {
+                remaining_pass1.push(hit);
+            }
+        }
+    }
+    matched.reserve(cover_leaders.len() + accepted_pass2.len() + remaining_pass1.len());
+    matched.extend(cover_leaders);
+    matched.extend(accepted_pass2);
+    matched.extend(remaining_pass1);
+}
+
 struct ChainAuditSearchOutcome {
     clusters: ChainClusterHitCsr,
     exact_member_anchors: Vec<Option<ExactMemberAnchor>>,
@@ -380,6 +560,7 @@ impl PreSearchBifurcationSet {
                     chain.as_polypeptide_slice(),
                     SignalPeptideOverride::Predicted,
                 )
+                .map(|hit| peel_builtin_n_fusion_hit(&chain.residues, hit))
             } else {
                 None
             };
@@ -410,6 +591,41 @@ impl PreSearchBifurcationSet {
     }
 }
 
+/// Iteratively peels any immediately downstream canonical N-terminal protease (e.g., `TEV`
+/// following `SUMO` `Ulp1` in `His6-SUMO-TEV-GFP`) ahead of cargo slicing so both homolog search
+/// and cleavage/N-degron diagnostics observe the innermost cleaved N-terminus
+/// (`INV-W1A-ITERATIVE-N-PEEL-3`).
+fn peel_builtin_n_fusion_hit(
+    residues: &[Residue],
+    mut hit: BuiltInFusionTagHit,
+) -> BuiltInFusionTagHit {
+    if hit.terminus != FusionTagTerminus::NTerm {
+        return hit;
+    }
+    let cargo_e0 = usize::from(hit.cargo_span_1based.end_1based()).min(residues.len());
+    let peeled = peel_chained_n_terminal_protease(
+        residues,
+        ProteaseCutHit {
+            label: hit.protease_label,
+            motif_start: hit.scissile_cut_0based,
+            scissile_cut: hit.scissile_cut_0based,
+            motif_recognition_end: hit.motif_recognition_end_0based,
+        },
+        cargo_e0,
+    );
+    if peeled.motif_recognition_end > hit.motif_recognition_end_0based
+        && let Ok(new_s1) = u16::try_from(peeled.motif_recognition_end.saturating_add(1))
+        && let Ok(new_e1) = u16::try_from(cargo_e0)
+        && let Some(new_span) = ConstructSpan1::from_raw_1based(new_s1, new_e1)
+    {
+        hit.protease_label = peeled.label;
+        hit.scissile_cut_0based = peeled.scissile_cut;
+        hit.motif_recognition_end_0based = peeled.motif_recognition_end;
+        hit.cargo_span_1based = new_span;
+    }
+    hit
+}
+
 #[derive(Copy, Clone)]
 pub(crate) struct AuditCoreInput<'a> {
     pub(crate) parsed_chains: &'a [ParsedFastaChain],
@@ -427,17 +643,37 @@ pub(crate) struct AuditCoreInput<'a> {
     pub(crate) seeded_unique_member_sid: Option<SeqId>,
 }
 
+/// Maximum batch candidates sampled for modal-cluster cold batch seeding (`INV-W1A-MODAL-BATCH-SEED-5`).
+const MAX_MODAL_BATCH_SEED_SAMPLES: usize = 16;
+
+/// Parsed labeled batch construct candidate retained for modal-cluster cold batch seeding.
+struct ParsedBatchCandidate {
+    label: String,
+    residues: Vec<Residue>,
+}
+
+/// Deterministic per-cluster vote tally during modal-cluster cold batch seeding.
+#[derive(Copy, Clone, Debug)]
+struct ModalClusterVote {
+    vote_count: usize,
+    best_cluster_score: i32,
+    best_cluster_pct_id: u8,
+    best_rep_pct_id: u8,
+    best_rep_score: i32,
+    best_cand_idx: usize,
+}
+
 #[derive(Copy, Clone)]
 struct EmptyChainSeedSpec<'a> {
     query: &'a ConstructAuditQuery<'a>,
     raw_is_empty: bool,
-    first_batch_seed: Option<&'a [Residue]>,
+    sampled_batch_candidates: &'a [ParsedBatchCandidate],
 }
 
 fn validate_batch_and_dms_request(
     query: &ConstructAuditQuery<'_>,
-) -> anyhow::Result<Option<Vec<Residue>>> {
-    let mut first_batch_seed: Option<Vec<Residue>> = None;
+) -> anyhow::Result<Vec<ParsedBatchCandidate>> {
+    let mut sampled_candidates: Vec<ParsedBatchCandidate> = Vec::new();
     if let Some(seqs) = query.batch_construct_seqs {
         if seqs.is_empty() {
             anyhow::bail!("construct_seqs cannot be empty");
@@ -448,10 +684,26 @@ fn validate_batch_and_dms_request(
                 seqs.len()
             );
         }
+        let n = seqs.len();
+        let sample_count = n.min(MAX_MODAL_BATCH_SEED_SAMPLES);
+        let mut next_sample_slot = 0usize;
+        let mut next_sample_idx = 0usize;
+        sampled_candidates.reserve(sample_count);
         for (idx, raw) in seqs.iter().enumerate() {
-            let (_, res) = parse_labeled_construct_sequence(raw.as_ref(), idx)?;
-            if idx == 0 {
-                first_batch_seed = Some(res);
+            let (label, res) = parse_labeled_construct_sequence(raw.as_ref(), idx)?;
+            if next_sample_slot < sample_count && idx == next_sample_idx {
+                sampled_candidates.push(ParsedBatchCandidate {
+                    label,
+                    residues: res,
+                });
+                next_sample_slot += 1;
+                if next_sample_slot < sample_count {
+                    next_sample_idx = if n <= MAX_MODAL_BATCH_SEED_SAMPLES {
+                        next_sample_slot
+                    } else {
+                        (next_sample_slot * (n - 1)) / (sample_count - 1)
+                    };
+                }
             }
         }
     }
@@ -463,7 +715,7 @@ fn validate_batch_and_dms_request(
             );
         }
     }
-    Ok(first_batch_seed)
+    Ok(sampled_candidates)
 }
 
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
@@ -473,7 +725,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         self,
         query: &ConstructAuditQuery<'_>,
     ) -> anyhow::Result<ConstructAuditReportDto> {
-        let first_batch_seed = validate_batch_and_dms_request(query)?;
+        let sampled_batch_candidates = validate_batch_and_dms_request(query)?;
         let raw_is_empty = query.fasta_or_seq.trim().is_empty();
         let mut parsed = parse_audit_chains_tolerant(query.fasta_or_seq);
         let mut explicit_cid = match query.cluster_selector {
@@ -486,7 +738,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             EmptyChainSeedSpec {
                 query,
                 raw_is_empty,
-                first_batch_seed: first_batch_seed.as_deref(),
+                sampled_batch_candidates: &sampled_batch_candidates,
             },
             &mut explicit_cid,
             &mut seeded_unique_member_sid,
@@ -569,12 +821,21 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     ) -> Vec<ChainAuditExecutionMode> {
         let mut modes = vec![ChainAuditExecutionMode::FullProtein; parsed.chains.len()];
         for diag in &parsed.diagnostics {
-            if diag.code == "NUCLEOTIDE_LIKE_SEQUENCE"
+            let short_circuit_mode = match diag.code.as_str() {
+                "NUCLEOTIDE_LIKE_SEQUENCE" => {
+                    Some(ChainAuditExecutionMode::NucleotideLikeShortCircuit)
+                }
+                "AMBIGUOUS_RESIDUE_SEQUENCE" => {
+                    Some(ChainAuditExecutionMode::AmbiguousSequenceShortCircuit)
+                }
+                _ => None,
+            };
+            if let Some(sc_mode) = short_circuit_mode
                 && let Some(cid_1based) = diag.chain_id
                 && let Some(idx) = usize::try_from(cid_1based.saturating_sub(1)).ok()
                 && let Some(slot) = modes.get_mut(idx)
             {
-                *slot = ChainAuditExecutionMode::NucleotideLikeShortCircuit;
+                *slot = sc_mode;
             }
         }
         let view = self.reader().index_view();
@@ -595,6 +856,71 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             }
         }
         modes
+    }
+
+    fn select_modal_batch_cluster_and_seed(
+        self,
+        sampled: &[ParsedBatchCandidate],
+        query: &ConstructAuditQuery<'_>,
+    ) -> Option<(ClusterId, usize)> {
+        let tally_with_mode = |pass_mode: HomologSearchPassMode| {
+            let mut votes: std::collections::BTreeMap<ClusterId, ModalClusterVote> =
+                std::collections::BTreeMap::new();
+            for (cand_idx, cand) in sampled.iter().enumerate() {
+                let hits = self.reader().search_audit_homologous_clusters(
+                    &cand.residues,
+                    None,
+                    pass_mode,
+                    query.candidate_seqs,
+                );
+                let Some(top) = hits.first() else {
+                    continue;
+                };
+                votes
+                    .entry(top.cluster_id)
+                    .and_modify(|v| {
+                        v.vote_count += 1;
+                        if (top.alignment_score, top.pct_id_aligned)
+                            > (v.best_cluster_score, v.best_cluster_pct_id)
+                        {
+                            v.best_cluster_score = top.alignment_score;
+                            v.best_cluster_pct_id = top.pct_id_aligned;
+                        }
+                        if (top.pct_id_aligned, top.alignment_score)
+                            > (v.best_rep_pct_id, v.best_rep_score)
+                        {
+                            v.best_rep_pct_id = top.pct_id_aligned;
+                            v.best_rep_score = top.alignment_score;
+                            v.best_cand_idx = cand_idx;
+                        }
+                    })
+                    .or_insert(ModalClusterVote {
+                        vote_count: 1,
+                        best_cluster_score: top.alignment_score,
+                        best_cluster_pct_id: top.pct_id_aligned,
+                        best_rep_pct_id: top.pct_id_aligned,
+                        best_rep_score: top.alignment_score,
+                        best_cand_idx: cand_idx,
+                    });
+            }
+            votes
+                .into_iter()
+                .max_by_key(|&(cid, v)| {
+                    (
+                        v.vote_count,
+                        v.best_cluster_score,
+                        v.best_cluster_pct_id,
+                        core::cmp::Reverse(cid),
+                    )
+                })
+                .map(|(cid, v)| (cid, v.best_cand_idx))
+        };
+
+        tally_with_mode(HomologSearchPassMode::SinglePassFast).or_else(|| {
+            (query.pass_mode != HomologSearchPassMode::SinglePassFast)
+                .then(|| tally_with_mode(query.pass_mode))
+                .flatten()
+        })
     }
 
     fn seed_or_bail_on_empty_chains(
@@ -621,24 +947,28 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             )));
         }
 
-        if explicit_cid.is_none()
-            && let Some(seed_res) = spec.first_batch_seed
-        {
-            let hits = self.reader().search_audit_homologous_clusters(
-                seed_res,
-                None,
-                query.pass_mode,
-                query.candidate_seqs,
-            );
-            let Some(top) = hits.first() else {
+        if explicit_cid.is_none() && !spec.sampled_batch_candidates.is_empty() {
+            let Some((modal_cid, rep_idx)) =
+                self.select_modal_batch_cluster_and_seed(spec.sampled_batch_candidates, query)
+            else {
                 anyhow::bail!(
-                    "No homologous cluster found for batch construct_seqs[0] in the active vault/filter"
+                    "No homologous cluster found for any sampled construct_seqs candidate in the active vault/filter"
                 );
             };
-            *explicit_cid = Some(top.cluster_id);
+            let rep = &spec.sampled_batch_candidates[rep_idx];
+            *explicit_cid = Some(modal_cid);
+            parsed.diagnostics.clear();
+            parsed.chains.push(ParsedFastaChain {
+                chain_id: 0,
+                header: rep.label.clone(),
+                raw_header: rep.label.clone(),
+                residues: rep.residues.clone(),
+                termini: pvault_core::types::SequenceTermini::BOTH_INTACT,
+            });
+            return Ok(None);
         }
 
-        if spec.first_batch_seed.is_none()
+        if spec.sampled_batch_candidates.is_empty()
             && let Some(cand_bm) = query.candidate_seqs
             && let Some(done) = self.try_seed_from_candidate_bitmap(
                 cand_bm,
@@ -1280,8 +1610,73 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 matched.insert(0, exact_hit);
             }
         }
+        if search_forced_cid.is_none() {
+            self.enrich_uncovered_domain_segments_pass2(
+                residues,
+                pass_mode,
+                candidate_seqs,
+                &mut matched,
+            );
+        }
         matched.truncate(512);
         (matched, exact_anchor)
+    }
+
+    /// Bounded Pass-2 sub-segment cluster search over uncovered `>= 45 aa` domain gaps left by
+    /// Pass-1 non-overlapping cover (`INV-W2A-COVER-INTERVALS-1`, `INV-W2A-PASS2-BOUNDED-2`).
+    fn enrich_uncovered_domain_segments_pass2(
+        self,
+        residues: &[Residue],
+        pass_mode: HomologSearchPassMode,
+        candidate_seqs: Option<&RoaringBitmap>,
+        matched: &mut Vec<pvault_query::reader::TransitiveClusterHit>,
+    ) {
+        let Some(Pass1CoverUncoveredPlan {
+            cover_indices,
+            uncovered_segments: uncovered,
+        }) = Self::pass1_cover_indices_and_uncovered_segments(matched, residues.len())
+        else {
+            return;
+        };
+        let view = self.reader().index_view();
+        let db_num_seqs = (view.num_clusters() as u64).max(1);
+        let actual_residues = (view.centroid_arena().len() as u64).saturating_mul(8) / 5;
+        let db_space = (actual_residues.max(db_num_seqs), db_num_seqs);
+
+        let pass1_cover_spans: Vec<(ClusterId, ConstructSpan1)> = cover_indices
+            .iter()
+            .map(|&idx| (matched[idx].cluster_id, matched[idx].query_span))
+            .collect();
+        let mut accepted_pass2: Vec<pvault_query::reader::TransitiveClusterHit> = Vec::new();
+        for (seg_s0, seg_e0) in uncovered {
+            let Some(seg) = residues.get(seg_s0..seg_e0) else {
+                continue;
+            };
+            let seg_hits = self.reader().search_audit_homologous_clusters(
+                seg,
+                None,
+                pass_mode,
+                candidate_seqs,
+            );
+            let mut seg_kept = 0usize;
+            for sh in seg_hits {
+                if seg_kept >= PASS2_MAX_HITS_PER_SEGMENT {
+                    break;
+                }
+                let Some(rebased) = rebase_and_gate_pass2_hit(sh, seg_s0, residues.len(), db_space)
+                else {
+                    continue;
+                };
+                if overlaps_pass1_cover_or_accepted(&rebased, &pass1_cover_spans, &accepted_pass2) {
+                    continue;
+                }
+                accepted_pass2.push(rebased);
+                seg_kept += 1;
+            }
+        }
+        if !accepted_pass2.is_empty() {
+            merge_pass2_domain_hits(matched, &cover_indices, accepted_pass2);
+        }
     }
 
     fn search_audit_chain_clusters(
@@ -1626,6 +2021,13 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         )?;
         diagnostics.extend(batch_dms.skipped_diagnostics);
 
+        collapse_uniform_opt_out_skipped_diagnostics(
+            &chains,
+            input.query.intent,
+            input.query.include_rescue,
+            &mut diagnostics,
+        );
+
         let mut report = ConstructAuditReportDto {
             vault: input.query.vault_name.map(str::to_owned),
             status: ConstructPreFlightStatus::Pass,
@@ -1670,8 +2072,8 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             .zip(eval_ctx.chain_spines.iter())
         {
             let ctx = build_chain_equiv_context(input, eval_ctx.partition, idx);
-            if ctx.execution_mode == ChainAuditExecutionMode::NucleotideLikeShortCircuit {
-                state.push_nucleotide_short_circuit(idx, chain, ctx, chains);
+            if ctx.execution_mode.is_short_circuit() {
+                state.push_short_circuit_chain(idx, chain, ctx, chains);
                 continue;
             }
             if state.try_reuse_memoized_chain(
@@ -1739,14 +2141,14 @@ impl ChainEvalLoopState {
             .then_some(ctx.rep_idx)
     }
 
-    fn push_nucleotide_short_circuit(
+    fn push_short_circuit_chain(
         &mut self,
         idx: usize,
         chain: &ParsedFastaChain,
         ctx: ChainEquivContext,
         chains: &mut Vec<ChainViabilityDto>,
     ) {
-        let mut dto = build_nucleotide_short_circuit_chain_dto(idx, chain);
+        let mut dto = build_short_circuit_chain_dto(idx, chain, ctx.execution_mode);
         if let Some(rep_idx) = self.canonical_rep_idx(idx, ctx) {
             dto.identical_to_chain_id = Some(chains[rep_idx].chain_id);
         }

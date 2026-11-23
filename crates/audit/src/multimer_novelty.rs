@@ -13,10 +13,11 @@ use pvault_3d::nerf::BackboneResidueAtoms;
 use pvault_core::biophysics::{
     ComplexPhWindowEvaluation, ComplexSubunitTitrationInput, ConstructDiagnosticCategory,
     ConstructDiagnosticSeverity, evaluate_complex_colysis_ph_window,
+    evaluate_complex_narrow_colysis_ph_window,
 };
 use pvault_core::types::{
-    ASM_OP_ASU_IDENTICAL, ASM_OP_BIOMT_ASSEMBLY1, P3dChainId, RawAssemblyOp, RawChainAssemblyMeta,
-    Residue, SeqHash64, SeqId, StructureSource,
+    ASM_OP_ASU_IDENTICAL, ASM_OP_BIOMT_ASSEMBLY1, MAX_ASSEMBLY1_OPS_PER_ENTRY, P3dChainId,
+    RawAssemblyOp, RawChainAssemblyMeta, Residue, SeqHash64, SeqId, StructureSource,
 };
 use pvault_query::colabfold::{MultimerPairingSummary, ParsedFastaChain, SynthesizedPairedMsa};
 use pvault_query::reader::{StructureVaultSearchExt, VaultSearchExt};
@@ -603,7 +604,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         (p.slab.len(), operon_cnt)
     }
 
-    fn emit_classified_cofactor_diagnostics(
+    pub(crate) fn emit_classified_cofactor_diagnostics(
         all_annotations: &[CofactorAnnotationDto],
         diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
     ) {
@@ -625,54 +626,51 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 ),
             );
         }
-        if !buckets.prosthetic.labels.is_empty() {
-            let prefix = if buckets.prosthetic.verified_3d {
-                "Structurally coordinated prosthetic metal / redox cofactor(s) verified"
-            } else {
-                "Prosthetic metal / redox cofactor candidate(s) detected"
-            };
+        if !buckets.prosthetic.is_empty() {
+            let message = buckets.prosthetic.format_message(
+                "Structurally coordinated prosthetic metal / redox cofactor(s) verified",
+                "Prosthetic metal / redox cofactor candidate(s) detected (1D motif/Pfam, unverified in 3D)",
+            );
             diagnostics.push(
                 ConstructDiagnosticItemDto::for_complex(
                     ConstructDiagnosticSeverity::Info,
                     ConstructDiagnosticCategory::ChemicalLiability,
                     "COFACTOR_SUPPLEMENTATION_HINT",
-                    format!("{prefix}: {}.", buckets.prosthetic.labels.join(", ")),
+                    message,
                 )
                 .with_remediation(
                     "Supplement expression media and lysis/purification buffers with the required prosthetic metal ions or tight redox cofactors (omit EDTA for metalloproteins).",
                 ),
             );
         }
-        if !buckets.folding.labels.is_empty() {
-            let prefix = if buckets.folding.verified_3d {
-                "3D-verified folding-essential ligand(s)"
-            } else {
-                "Folding-essential ligand candidate(s)"
-            };
+        if !buckets.folding.is_empty() {
+            let message = buckets.folding.format_message(
+                "3D-verified folding-essential ligand(s) detected",
+                "Folding-essential ligand candidate(s) detected (1D motif/Pfam, unverified in 3D)",
+            );
             diagnostics.push(
                 ConstructDiagnosticItemDto::for_complex(
                     ConstructDiagnosticSeverity::Info,
                     ConstructDiagnosticCategory::ChemicalLiability,
                     "COFACTOR_BUFFER_STABILITY_HINT",
-                    format!("{prefix} detected: {}.", buckets.folding.labels.join(", ")),
+                    message,
                 )
                 .with_remediation(
                     "Include required fold-stabilizing divalent cations (e.g., 1-5 mM Mg2+/Mn2+/Ca2+, omitting EDTA) or tight nucleotide stabilizers (e.g., GDP/GTP) in lysis and purification buffers.",
                 ),
             );
         }
-        if !buckets.substrate.labels.is_empty() {
-            let prefix = if buckets.substrate.verified_3d {
-                "3D-observed reversible catalytic substrate / co-substrate(s)"
-            } else {
-                "Reversible catalytic substrate / co-substrate motif(s)"
-            };
+        if !buckets.substrate.is_empty() {
+            let message = buckets.substrate.format_message(
+                "3D-observed reversible catalytic substrate / co-substrate(s)",
+                "Reversible catalytic substrate / co-substrate motif(s) (unverified in 3D)",
+            );
             diagnostics.push(
                 ConstructDiagnosticItemDto::for_complex(
                     ConstructDiagnosticSeverity::Info,
                     ConstructDiagnosticCategory::ChemicalLiability,
                     "COFACTOR_SUBSTRATE_NOTE",
-                    format!("{prefix}: {}.", buckets.substrate.labels.join(", ")),
+                    message,
                 )
                 .with_remediation(
                     "Assay and co-crystallization reference only; reversible catalytic substrates do NOT require expression-media supplementation.",
@@ -680,14 +678,23 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             );
         }
         if buckets.has_only_small_molecule_ligands() {
-            let joined = buckets.small_molecule.labels.join(", ");
-            let message = if buckets.small_molecule.verified_3d {
+            let message = if !buckets.small_molecule.verified_labels.is_empty()
+                && buckets.small_molecule.candidate_labels.is_empty()
+            {
                 format!(
-                    "3D-observed non-cofactor small-molecule ligand / inhibitor(s) bound in template pocket: {joined}. Pocket residues are protected from surface mutagenesis."
+                    "3D-observed non-cofactor small-molecule ligand / inhibitor(s) bound in template pocket: {}. Pocket residues are protected from surface mutagenesis.",
+                    buckets.small_molecule.verified_labels.join(", ")
+                )
+            } else if buckets.small_molecule.verified_labels.is_empty() {
+                format!(
+                    "Sequence/annotation small-molecule ligand or enzyme hint(s) without 3D holo verification: {}.",
+                    buckets.small_molecule.candidate_labels.join(", ")
                 )
             } else {
                 format!(
-                    "Sequence/annotation small-molecule ligand or enzyme hint(s) without 3D holo verification: {joined}."
+                    "3D-observed non-cofactor small-molecule ligand / inhibitor(s) bound in template pocket: {} (pocket residues protected from surface mutagenesis); additional unverified 1D annotation hint(s): {}.",
+                    buckets.small_molecule.verified_labels.join(", "),
+                    buckets.small_molecule.candidate_labels.join(", ")
                 )
             };
             diagnostics.push(
@@ -711,15 +718,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let mut all_annotations: Vec<CofactorAnnotationDto> = Vec::new();
         for c in chains {
             for ann in &c.cofactors {
-                if let Some(existing) = all_annotations
-                    .iter_mut()
-                    .find(|e| e.label == ann.label && e.cofactor_class == ann.cofactor_class)
-                {
-                    existing.provenance = existing.provenance.max(ann.provenance);
-                    existing.verified_3d = existing.provenance.is_verified_3d();
-                } else {
-                    all_annotations.push(ann.clone());
-                }
+                super::chain_eval::holo_propagate::upsert_cofactor_annotation_canonical(
+                    &mut all_annotations,
+                    ann.clone(),
+                );
             }
         }
         if all_annotations.is_empty() {
@@ -735,7 +737,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         all_annotations
     }
 
-    fn build_complex_colysis_ph_diagnostic(
+    pub(crate) fn build_complex_colysis_ph_diagnostic(
         chains_len: usize,
         subunits: &[ComplexSubunitTitrationInput],
     ) -> ConstructDiagnosticItemDto {
@@ -770,14 +772,38 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             ComplexPhWindowEvaluation::NoJointSafeWindow {
                 crashed_ph74_chains,
                 min_crashed_subunits,
-            } => (
-                format!(
-                    "No contiguous >= 0.40 pH co-lysis window in pH 6.00..=8.50 keeps all {chains_len} subunits outside their isoelectric precipitation zones ({}/{chains_len} subunit(s) crash at pH 7.40; min simultaneous crashes = {min_crashed_subunits}).",
-                    crashed_ph74_chains.len(),
-                ),
-                "Lyse and IMAC-purify acidic and basic sub-complexes separately in non-chelating Good's alkanesulfonate buffers (MES/MOPS vs. HEPES/EPPS), then reconstitute at high ionic strength (300-500 mM NaCl + 5-10% glycerol)."
-                    .to_owned(),
-            ),
+            } => {
+                if min_crashed_subunits == 0
+                    && let Some(narrow) = evaluate_complex_narrow_colysis_ph_window(subunits)
+                {
+                    return ConstructDiagnosticItemDto::for_complex(
+                        ConstructDiagnosticSeverity::Info,
+                        ConstructDiagnosticCategory::BufferAndIsoelectric,
+                        "COMPLEX_BUFFER_PH_NARROW_WINDOW",
+                        format!(
+                            "{}/{chains_len} complex subunit(s) fall inside the pH 7.40 isoelectric precipitation zone, but a working narrow crash-free co-lysis window exists at pH {:.2}..{:.2} (optimal pH {:.2}, {}, min subunit |Z| = {:.2}; 0 simultaneous crashes).",
+                            crashed_ph74_chains.len(),
+                            narrow.ph_min,
+                            narrow.ph_max,
+                            narrow.optimal_ph,
+                            narrow.recommended_buffer,
+                            narrow.min_abs_charge,
+                        ),
+                    )
+                    .with_remediation(format!(
+                        "Co-lyse and purify complex at pH {:.2} using {} (narrow safe window pH {:.2}..{:.2}; maintain tight ±0.10 pH control) with >= 150-300 mM NaCl.",
+                        narrow.optimal_ph, narrow.recommended_buffer, narrow.ph_min, narrow.ph_max,
+                    ));
+                }
+                (
+                    format!(
+                        "No contiguous >= 0.40 pH co-lysis window in pH 6.00..=8.50 keeps all {chains_len} subunits outside their isoelectric precipitation zones ({}/{chains_len} subunit(s) crash at pH 7.40; min simultaneous crashes = {min_crashed_subunits}).",
+                        crashed_ph74_chains.len(),
+                    ),
+                    "Lyse and IMAC-purify acidic and basic sub-complexes separately in non-chelating Good's alkanesulfonate buffers (MES/MOPS vs. HEPES/EPPS), then reconstitute at high ionic strength (300-500 mM NaCl + 5-10% glycerol)."
+                        .to_owned(),
+                )
+            }
         };
         ConstructDiagnosticItemDto::for_complex(
             ConstructDiagnosticSeverity::Warning,
@@ -1134,15 +1160,39 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
 
 #[derive(Default)]
 struct CofactorClassBucket<'a> {
-    labels: Vec<&'a str>,
-    verified_3d: bool,
+    verified_labels: Vec<&'a str>,
+    candidate_labels: Vec<&'a str>,
 }
 
 impl<'a> CofactorClassBucket<'a> {
     #[inline]
     fn push(&mut self, label: &'a str, verified_3d: bool) {
-        self.labels.push(label);
-        self.verified_3d |= verified_3d;
+        if verified_3d {
+            self.verified_labels.push(label);
+        } else {
+            self.candidate_labels.push(label);
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.verified_labels.is_empty() && self.candidate_labels.is_empty()
+    }
+
+    fn format_message(&self, verified_prefix: &str, candidate_prefix: &str) -> String {
+        match (
+            self.verified_labels.is_empty(),
+            self.candidate_labels.is_empty(),
+        ) {
+            (false, true) => format!("{verified_prefix}: {}.", self.verified_labels.join(", ")),
+            (true, false) => format!("{candidate_prefix}: {}.", self.candidate_labels.join(", ")),
+            (false, false) => format!(
+                "{verified_prefix}: {}; additional unverified 1D candidate(s): {}.",
+                self.verified_labels.join(", "),
+                self.candidate_labels.join(", ")
+            ),
+            (true, true) => String::new(),
+        }
     }
 }
 
@@ -1159,10 +1209,10 @@ impl ClassifiedCofactorBuckets<'_> {
     #[inline]
     fn has_only_small_molecule_ligands(&self) -> bool {
         self.fes_labels.is_empty()
-            && self.prosthetic.labels.is_empty()
-            && self.folding.labels.is_empty()
-            && self.substrate.labels.is_empty()
-            && !self.small_molecule.labels.is_empty()
+            && self.prosthetic.is_empty()
+            && self.folding.is_empty()
+            && self.substrate.is_empty()
+            && !self.small_molecule.is_empty()
     }
 }
 
@@ -2143,6 +2193,70 @@ fn collect_entity_stored_seeds(
         .collect()
 }
 
+#[inline]
+const fn canonical_f32_bits(v: f32) -> u32 {
+    if v == 0.0 { 0 } else { v.to_bits() }
+}
+
+/// Bitwise $SE(3)$ operator identity key (`-0.0` canonicalized to `+0.0`) preventing both
+/// 4-byte `mate_chain_label` truncation collisions (`AAA#2`/`AAA#3`) and duplicate-op ghost
+/// chains prior to materialization (`INV-W2B-BIOMT-STOICH-RANK-2`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct CanonicalSe3OpKey {
+    source_chain_id: u32,
+    rot_bits: [u32; 9],
+    trans_bits: [u32; 3],
+}
+
+impl CanonicalSe3OpKey {
+    #[inline]
+    const fn from_op(op: &RawAssemblyOp) -> Self {
+        Self {
+            source_chain_id: op.source_chain_id,
+            rot_bits: [
+                canonical_f32_bits(op.rot_3x3[0]),
+                canonical_f32_bits(op.rot_3x3[1]),
+                canonical_f32_bits(op.rot_3x3[2]),
+                canonical_f32_bits(op.rot_3x3[3]),
+                canonical_f32_bits(op.rot_3x3[4]),
+                canonical_f32_bits(op.rot_3x3[5]),
+                canonical_f32_bits(op.rot_3x3[6]),
+                canonical_f32_bits(op.rot_3x3[7]),
+                canonical_f32_bits(op.rot_3x3[8]),
+            ],
+            trans_bits: [
+                canonical_f32_bits(op.trans[0]),
+                canonical_f32_bits(op.trans[1]),
+                canonical_f32_bits(op.trans[2]),
+            ],
+        }
+    }
+}
+
+#[inline]
+fn is_valid_biomt_assembly1_op(op: &RawAssemblyOp) -> bool {
+    (op.flags & ASM_OP_BIOMT_ASSEMBLY1) != 0 && op.is_valid_proper_se3()
+}
+
+fn stem_has_valid_biomt_assembly1_ops(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    merged: &[StemPolymerEntity],
+) -> bool {
+    merged.iter().any(|ent| {
+        ent.pdb_chains.values().any(|rec| {
+            rec.resolved.is_some_and(|rc| {
+                rc.se3_op.is_none()
+                    && p3d.assembly_entry_id(rc.source_cid).is_some_and(|eid| {
+                        p3d.assembly_ops_for_entry(eid)
+                            .iter()
+                            .take(MAX_ASSEMBLY1_OPS_PER_ENTRY)
+                            .any(is_valid_biomt_assembly1_op)
+                    })
+            })
+        })
+    })
+}
+
 fn bucket_entry_assembly1_ops_by_entity(
     p3d: &StructureVaultReader<LocalP3dMmapStorage>,
     entry_id: u32,
@@ -2150,9 +2264,12 @@ fn bucket_entry_assembly1_ops_by_entity(
     entity_cids: &[BTreeSet<P3dChainId>],
     match_ctx: &mut SiblingMatchContext,
 ) -> Vec<Vec<AdmittedAssemblyOp>> {
+    let ops = p3d.assembly_ops_for_entry(entry_id);
+    let capped_len = ops.len().min(MAX_ASSEMBLY1_OPS_PER_ENTRY);
     let mut buckets: Vec<Vec<AdmittedAssemblyOp>> = vec![Vec::new(); all_seeds.len()];
-    for (op_idx, op) in p3d.assembly_ops_for_entry(entry_id).iter().enumerate() {
-        if (op.flags & ASM_OP_BIOMT_ASSEMBLY1) == 0 || !op.is_valid_proper_se3() {
+    let mut seen_keys: Vec<(usize, CanonicalSe3OpKey)> = Vec::with_capacity(capped_len);
+    for (op_idx, op) in ops.iter().take(MAX_ASSEMBLY1_OPS_PER_ENTRY).enumerate() {
+        if !is_valid_biomt_assembly1_op(op) {
             continue;
         }
         let Some(op_src_cid) = P3dChainId::new(op.source_chain_id) else {
@@ -2169,6 +2286,11 @@ fn bucket_entry_assembly1_ops_by_entity(
                 })
             });
         if let Some(target_ent) = matched_ent {
+            let dedup_key = (target_ent, CanonicalSe3OpKey::from_op(op));
+            if seen_keys.contains(&dedup_key) {
+                continue;
+            }
+            seen_keys.push(dedup_key);
             buckets[target_ent].push(AdmittedAssemblyOp {
                 op_idx,
                 source_cid: op_src_cid,
@@ -2199,7 +2321,8 @@ fn rebuild_stem_entities_in_single_assembly1_frame(
             let eid = p3d.assembly_entry_id(*cid)?;
             p3d.assembly_ops_for_entry(eid)
                 .iter()
-                .any(|op| (op.flags & ASM_OP_BIOMT_ASSEMBLY1) != 0 && op.is_valid_proper_se3())
+                .take(MAX_ASSEMBLY1_OPS_PER_ENTRY)
+                .any(is_valid_biomt_assembly1_op)
                 .then_some(eid)
         })
     });
@@ -2372,7 +2495,7 @@ fn canonicalize_and_optionally_expand_stem_entities(
         || merged.len() >= 2
         || merged.first().is_some_and(|e| e.class_best.len() >= 2);
     if should_expand_ops {
-        if stem_has_assembly1_meta {
+        if stem_has_assembly1_meta || stem_has_valid_biomt_assembly1_ops(p3d, &merged) {
             rebuild_stem_entities_in_single_assembly1_frame(p3d, pdb_id, &mut merged, match_ctx);
         } else {
             for ent in &mut merged {
@@ -2503,6 +2626,69 @@ struct BipartiteAssembliesOutcome {
     paralog_competition_diagnostics: Vec<ConstructDiagnosticItemDto>,
 }
 
+struct RankedSharedAssembly {
+    dto: SharedPdbAssemblyDto,
+    min_id: u8,
+    min_cov: u8,
+    direct_asu_mapped_chains: usize,
+}
+
+fn record_resolved_mappings_and_count_direct_asu(
+    pdb_id: &str,
+    entities: &[StemPolymerEntity],
+    mappings: &[PdbSubunitMappingDto],
+    resolved_chains: &mut BTreeMap<(String, String), ResolvedAssemblyChain>,
+) -> usize {
+    let mut direct_asu_mapped_chains = 0usize;
+    for mapping in mappings {
+        let resolved_opt = entities.iter().find_map(|ent| {
+            ent.pdb_chains
+                .get(&mapping.pdb_chain)
+                .and_then(|r| r.resolved)
+        });
+        if let Some(rc) = resolved_opt {
+            resolved_chains.insert((pdb_id.to_owned(), mapping.pdb_chain.clone()), rc);
+            if rc.is_direct_asu_chain() {
+                direct_asu_mapped_chains += 1;
+            }
+        } else {
+            direct_asu_mapped_chains += 1;
+        }
+    }
+    direct_asu_mapped_chains
+}
+
+fn build_ranked_shared_assembly(
+    pdb_id: String,
+    entities: &[StemPolymerEntity],
+    mappings: Vec<PdbSubunitMappingDto>,
+    resolved_chains: &mut BTreeMap<(String, String), ResolvedAssemblyChain>,
+) -> RankedSharedAssembly {
+    let direct_asu_mapped_chains = record_resolved_mappings_and_count_direct_asu(
+        &pdb_id,
+        entities,
+        &mappings,
+        resolved_chains,
+    );
+    let min_id = mappings.iter().map(|m| m.pct_id_1d).min().unwrap_or(0);
+    let min_cov = mappings.iter().map(|m| m.cov_query).min().unwrap_or(0);
+    let max_pct_id_1d = mappings.iter().map(|m| m.pct_id_1d).max().unwrap_or(0);
+    let max_cov_query = mappings.iter().map(|m| m.cov_query).max().unwrap_or(0);
+    let max_tm_score = mappings.iter().map(|m| m.tm_score).fold(0.0_f32, f32::max);
+    RankedSharedAssembly {
+        dto: SharedPdbAssemblyDto {
+            pdb_id,
+            subunit_mappings: mappings,
+            max_pct_id_1d,
+            max_cov_query,
+            max_tm_score,
+        },
+        min_id,
+        min_cov,
+        direct_asu_mapped_chains,
+    }
+}
+
 fn collect_bipartite_shared_pdb_assemblies(
     parsed_chains: &[ParsedFastaChain],
     per_chain_hits: &pvault_query::service::colabfold::ChainStructuralHitCsr,
@@ -2521,7 +2707,7 @@ fn collect_bipartite_shared_pdb_assemblies(
 
     let mut match_ctx = SiblingMatchContext::default();
     let mut atoms_cache: BTreeMap<P3dChainId, Option<Vec<BackboneResidueAtoms>>> = BTreeMap::new();
-    let mut shared = Vec::new();
+    let mut ranked_shared: Vec<RankedSharedAssembly> = Vec::new();
     let mut resolved_chains: BTreeMap<(String, String), ResolvedAssemblyChain> = BTreeMap::new();
     let mut paralog_witnesses: BTreeMap<(usize, usize), ParalogWitness> = BTreeMap::new();
     let mut coassembled_distinct_pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
@@ -2572,31 +2758,18 @@ fn collect_bipartite_shared_pdb_assemblies(
             &mut paralog_witnesses,
         );
         if is_multichain {
-            for ent in &entities {
-                for (pdb_chain, rec) in &ent.pdb_chains {
-                    if let Some(rc) = rec.resolved
-                        && mappings.iter().any(|m| m.pdb_chain == *pdb_chain)
-                    {
-                        resolved_chains.insert((pdb_id.clone(), pdb_chain.clone()), rc);
-                    }
-                }
-            }
-            let max_pct_id_1d = mappings.iter().map(|m| m.pct_id_1d).max().unwrap_or(0);
-            let max_cov_query = mappings.iter().map(|m| m.cov_query).max().unwrap_or(0);
-            let max_tm_score = mappings.iter().map(|m| m.tm_score).fold(0.0_f32, f32::max);
-            shared.push(SharedPdbAssemblyDto {
+            ranked_shared.push(build_ranked_shared_assembly(
                 pdb_id,
-                subunit_mappings: mappings,
-                max_pct_id_1d,
-                max_cov_query,
-                max_tm_score,
-            });
+                &entities,
+                mappings,
+                &mut resolved_chains,
+            ));
         }
     }
 
     paralog_witnesses.retain(|pair, _| !coassembled_distinct_pairs.contains(pair));
 
-    sort_and_truncate_shared_assemblies(&mut shared);
+    let shared = sort_and_truncate_shared_assemblies(ranked_shared);
     let kept_stems: BTreeSet<&str> = shared.iter().map(|a| a.pdb_id.as_str()).collect();
     resolved_chains.retain(|(pdb_id, _), _| kept_stems.contains(pdb_id.as_str()));
 
@@ -2613,33 +2786,24 @@ fn collect_bipartite_shared_pdb_assemblies(
     }
 }
 
-fn sort_and_truncate_shared_assemblies(shared: &mut Vec<SharedPdbAssemblyDto>) {
-    let min_id = |asm: &SharedPdbAssemblyDto| {
-        asm.subunit_mappings
-            .iter()
-            .map(|m| m.pct_id_1d)
-            .min()
-            .unwrap_or(0)
-    };
-    let min_cov = |asm: &SharedPdbAssemblyDto| {
-        asm.subunit_mappings
-            .iter()
-            .map(|m| m.cov_query)
-            .min()
-            .unwrap_or(0)
-    };
-    shared.sort_by(|a, b| {
-        b.subunit_mappings
+fn sort_and_truncate_shared_assemblies(
+    mut ranked: Vec<RankedSharedAssembly>,
+) -> Vec<SharedPdbAssemblyDto> {
+    ranked.sort_by(|a, b| {
+        b.dto
+            .subunit_mappings
             .len()
-            .cmp(&a.subunit_mappings.len())
-            .then_with(|| min_id(b).cmp(&min_id(a)))
-            .then_with(|| min_cov(b).cmp(&min_cov(a)))
-            .then_with(|| b.max_pct_id_1d.cmp(&a.max_pct_id_1d))
-            .then_with(|| b.max_cov_query.cmp(&a.max_cov_query))
-            .then_with(|| b.max_tm_score.total_cmp(&a.max_tm_score))
-            .then_with(|| a.pdb_id.cmp(&b.pdb_id))
+            .cmp(&a.dto.subunit_mappings.len())
+            .then_with(|| b.min_id.cmp(&a.min_id))
+            .then_with(|| b.min_cov.cmp(&a.min_cov))
+            .then_with(|| b.direct_asu_mapped_chains.cmp(&a.direct_asu_mapped_chains))
+            .then_with(|| b.dto.max_pct_id_1d.cmp(&a.dto.max_pct_id_1d))
+            .then_with(|| b.dto.max_cov_query.cmp(&a.dto.max_cov_query))
+            .then_with(|| b.dto.max_tm_score.total_cmp(&a.dto.max_tm_score))
+            .then_with(|| a.dto.pdb_id.cmp(&b.dto.pdb_id))
     });
-    shared.truncate(8);
+    ranked.truncate(8);
+    ranked.into_iter().map(|r| r.dto).collect()
 }
 
 fn compute_class_entity_weight(

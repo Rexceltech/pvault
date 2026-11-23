@@ -749,7 +749,7 @@ impl<'a> CofactorSubArenaView<'a> {
     }
 
     /// Builds a compact bitset over `cofactor_codes` where bit `i` is `1` iff
-    /// `!self.cofactor_codes[i].is_crystallographic_solvent_or_buffer()`.
+    /// `!self.cofactor_codes[i].is_non_biological_hetatm()`.
     fn biological_code_bitmask(&self) -> Vec<u64> {
         let n = self.cofactor_codes.len();
         if !self.present || n == 0 {
@@ -757,7 +757,7 @@ impl<'a> CofactorSubArenaView<'a> {
         }
         let mut words = vec![0u64; n.div_ceil(64)];
         for (i, &code) in self.cofactor_codes.iter().enumerate() {
-            if !code.is_crystallographic_solvent_or_buffer() {
+            if !code.is_non_biological_hetatm() {
                 words[i >> 6] |= 1u64 << (i & 63);
             }
         }
@@ -765,7 +765,7 @@ impl<'a> CofactorSubArenaView<'a> {
     }
 
     /// Invokes `f(chain_id)` for every sorted `P3dChainId` (`u32`) in `PV3DCOF1` that binds
-    /// at least one non-artifact biological cofactor (`!c.is_crystallographic_solvent_or_buffer()`).
+    /// at least one non-artifact biological cofactor (`!c.is_non_biological_hetatm()`).
     pub fn for_each_biological_contact_chain_id(&self, mut f: impl FnMut(u32)) {
         if !self.present || self.contact_chain_ids.is_empty() {
             return;

@@ -293,12 +293,7 @@ impl<'a> OnDemandEntryMatcher<'a> {
             Self::Cofactor {
                 cofactors,
                 wildcard_any,
-            } => {
-                !wildcard_any
-                    && !cofactors
-                        .iter()
-                        .any(|c| !c.is_crystallographic_solvent_or_buffer())
-            }
+            } => !wildcard_any && !cofactors.iter().any(|c| !c.is_non_biological_hetatm()),
             Self::SliceSummary(lut) => lut.is_always_false(),
         }
     }
@@ -670,7 +665,7 @@ impl<'a> P3dPredicateSplit<'a> {
             let bio_codes: Vec<CofactorCode> = cofactors
                 .iter()
                 .copied()
-                .filter(|c| !c.is_crystallographic_solvent_or_buffer())
+                .filter(|c| !c.is_non_biological_hetatm())
                 .collect();
             if bio_codes.is_empty() {
                 CardinalityEstimate::exact(0)
@@ -1085,7 +1080,7 @@ impl ChainPassBitset {
             }
             let mut union_bm = roaring::RoaringBitmap::new();
             for &want in cofs {
-                if want.is_crystallographic_solvent_or_buffer() {
+                if want.is_non_biological_hetatm() {
                     continue;
                 }
                 if let Some(sub_bm) = p3d.cofactor_bitmap(want) {
@@ -1498,13 +1493,11 @@ fn matches_chain_cofactors(
 ) -> bool {
     let chain_cofs = soa.chain_cofactors(c_idx);
     let matched = if wildcard_any {
-        chain_cofs
-            .iter()
-            .any(|c| !c.is_crystallographic_solvent_or_buffer())
+        chain_cofs.iter().any(|c| !c.is_non_biological_hetatm())
     } else {
         cofactors
             .iter()
-            .any(|want| !want.is_crystallographic_solvent_or_buffer() && chain_cofs.contains(want))
+            .any(|want| !want.is_non_biological_hetatm() && chain_cofs.contains(want))
     };
     polarity.apply(matched)
 }

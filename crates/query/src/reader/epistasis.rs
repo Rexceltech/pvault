@@ -824,6 +824,13 @@ fn select_top_apc_couplings_from_mi_matrix(
             };
             let mi_apc_bits = ((raw_mi - apc).max(0.0)) as f32;
             let raw_mi_bits = raw_mi as f32;
+            if !(mi_apc_bits.is_finite()
+                && raw_mi_bits.is_finite()
+                && mi_apc_bits > 0.0
+                && raw_mi_bits > 0.0)
+            {
+                continue;
+            }
             let score_rank =
                 (u64::from(!mi_apc_bits.to_bits()) << 32) | u64::from(!raw_mi_bits.to_bits());
             let ab_packed = ((a as u32) << 16) | (b as u32);
@@ -919,11 +926,64 @@ mod tests {
         let cid0 = ClusterId::new(0).ok_or_else(|| anyhow::anyhow!("cid0"))?;
         let report = reader.compute_column_epistasis(cid0, None, 10, 50)?;
         assert_eq!(report.evaluated_seqs, 20);
-        for coupling in &report.top_couplings {
-            assert!(coupling.raw_mi_bits.abs() < f32::EPSILON);
-            assert!(coupling.mi_apc_bits.abs() < f32::EPSILON);
-        }
+        assert!(
+            report.top_couplings.is_empty(),
+            "Zero-MI truncated invariant columns must emit empty top_couplings, got {:?}",
+            report.top_couplings
+        );
         Ok(())
+    }
+
+    #[test]
+    fn wave1c_epistasis_top_couplings_filter_excludes_zero_signal_and_keeps_positive_pairs() {
+        // 1. Uniform 2-sequence cluster yields zero MI / zero APC -> empty top_couplings.
+        let rows_zero = 2usize;
+        let m = 4usize;
+        let zero_mat = vec![Residue::A.as_u8(); rows_zero * m];
+        let ranked_cols = [0usize, 1, 2, 3];
+        let zero_couplings = select_top_apc_couplings(&zero_mat, rows_zero, &ranked_cols, 8);
+        assert!(
+            zero_couplings.is_empty(),
+            "2-sequence zero-MI cluster must emit 0 top_couplings, got {zero_couplings:?}"
+        );
+
+        // 2. Genuinely coupled synthetic alignment (cols 0&1 co-vary strictly, cols 2&3 independent):
+        //    emits only strictly positive finite mi_apc_bits > 0.0 && raw_mi_bits > 0.0.
+        let mut coupled_mat = Vec::new();
+        for r in 0..40usize {
+            let pair_aa = if r < 20 {
+                Residue::A.as_u8()
+            } else {
+                Residue::C.as_u8()
+            };
+            let indep_a = if r % 2 == 0 {
+                Residue::D.as_u8()
+            } else {
+                Residue::E.as_u8()
+            };
+            let indep_b = if (r / 2) % 2 == 0 {
+                Residue::F.as_u8()
+            } else {
+                Residue::G.as_u8()
+            };
+            coupled_mat.extend_from_slice(&[pair_aa, pair_aa, indep_a, indep_b]);
+        }
+        let pos_couplings = select_top_apc_couplings(&coupled_mat, 40, &ranked_cols, 8);
+        assert!(
+            !pos_couplings.is_empty(),
+            "Genuinely co-varying synthetic pair must still emit positive top_couplings"
+        );
+        assert_eq!(
+            (pos_couplings[0].col_i.get(), pos_couplings[0].col_j.get()),
+            (0, 1)
+        );
+        assert!(
+            pos_couplings.iter().all(|c| c.mi_apc_bits.is_finite()
+                && c.raw_mi_bits.is_finite()
+                && c.mi_apc_bits > 0.0
+                && c.raw_mi_bits > 0.0),
+            "Every emitted coupling must satisfy mi_apc_bits > 0 && raw_mi_bits > 0: {pos_couplings:?}"
+        );
     }
 
     #[test]

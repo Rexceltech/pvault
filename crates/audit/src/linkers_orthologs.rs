@@ -515,6 +515,7 @@ pub(super) struct PreDomakPdomResult {
     pub(super) cofactors: Vec<&'static pvault_core::types::PfamObligateCofactor>,
     pub(super) has_outer_membrane_beta_barrel: bool,
     pub(super) has_ig_domain: bool,
+    pub(super) has_cytochrome_c_domain: bool,
 }
 
 pub(super) struct ChainDomainsAndLinkers {
@@ -523,6 +524,7 @@ pub(super) struct ChainDomainsAndLinkers {
     pub(super) pdom_cofactors: Vec<&'static pvault_core::types::PfamObligateCofactor>,
     pub(super) pdom_has_outer_membrane_beta_barrel: bool,
     pub(super) pdom_has_ig_domain: bool,
+    pub(super) pdom_has_cytochrome_c_domain: bool,
     pub(super) template_mutations: Vec<ConstructTemplateMutationDto>,
     pub(super) inter_domain_linkers: Vec<InterDomainLinkerAuditDto>,
 }
@@ -893,8 +895,61 @@ fn matches_imgt_fr2_trp41(residues: &[Residue], w: usize) -> bool {
     light_fr2 || heavy_or_igkv2_fr2
 }
 
-/// Authoritative external-evidence Ig-V / Ig-C1 ortholog-swap veto (`INV-1B-2`,
-/// `INV-SCI-EXTERNAL-ORACLE-1`): returns `true` strictly on `.pdom` (`PF07686`/`PF07654`/`PF00047`
+#[inline]
+fn contains_ascii_token(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let nlen = needle.len();
+    if nlen == 0 || nlen > bytes.len() {
+        return false;
+    }
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let pos = start + rel;
+        let end = pos + nlen;
+        let prev_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+        let next_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if prev_ok && next_ok {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
+}
+
+/// Returns `true` iff `text` (chain header, family name, or matched annotation) carries an
+/// unambiguous engineered-antibody or immunoglobulin variable-domain cue while explicitly
+/// rejecting bare `"fab"`, bare `"immunoglobulin"`, bare `"antibody"`, `"binding protein"` /
+/// `"receptor"` descriptions, and embedded base-36 accession substrings like `Q9VHH3`
+/// (preserving `FabI`, Protein A/G, Fc receptors, and *Drosophila* `Q9VHH*` under `INV-1B-2`,
+/// `INV-W1B-IGV-PROSS-5`).
+#[must_use]
+pub(crate) fn has_unambiguous_ig_v_annotation_cue(text: &str) -> bool {
+    const TOKEN_CUES: [&str; 2] = ["scfv", "vhh"];
+    const PHRASE_CUES: [&str; 11] = [
+        "single-chain fv",
+        "nanobody",
+        "heavy chain variable",
+        "light chain variable",
+        "immunoglobulin heavy",
+        "immunoglobulin light",
+        "immunoglobulin kappa",
+        "immunoglobulin lambda",
+        "ig heavy chain v",
+        "ig kappa chain v",
+        "ig lambda chain v",
+    ];
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("binding protein") || lower.contains("receptor") {
+        return false;
+    }
+    TOKEN_CUES
+        .iter()
+        .any(|cue| contains_ascii_token(&lower, cue))
+        || PHRASE_CUES.iter().any(|cue| lower.contains(cue))
+}
+
+/// Authoritative external-evidence Ig-V / Ig-C1 detector (`INV-1B-2`, `INV-W1B-IGV-PROSS-5`,
+/// `INV-SCI-EXTERNAL-ORACLE-1`): returns `true` on `.pdom` (`PF07686`/`PF07654`/`PF00047`
 /// preserved pre-DOMAK), PROSITE `PS00290` (`IG_MHC`), or Lefranc (2003) IMGT V-domain triad.
 #[must_use]
 pub(crate) fn is_authoritative_ig_domain_chain(
@@ -912,6 +967,23 @@ pub(crate) fn is_authoritative_ig_domain_chain(
                     .is_some_and(|s| s.eq_ignore_ascii_case("PS00290"))
         })
         || has_imgt_v_domain_framework_triad(residues)
+}
+
+/// Multi-signal Ig-V / scFv / VHH detector combining [`is_authoritative_ig_domain_chain`] with
+/// unambiguous variable-domain/engineered-antibody metadata cues (`INV-W1B-IGV-PROSS-5`).
+#[must_use]
+pub(crate) fn is_authoritative_ig_domain_chain_with_cues(
+    pdom_has_ig_domain: bool,
+    domains: &[ConstructDomainSpanDto],
+    matched_motifs: &[MatchedCatalogMotifDto],
+    residues: &[Residue],
+    annotation_cues: &[Option<&str>],
+) -> bool {
+    is_authoritative_ig_domain_chain(pdom_has_ig_domain, domains, matched_motifs, residues)
+        || annotation_cues
+            .iter()
+            .flatten()
+            .any(|cue| has_unambiguous_ig_v_annotation_cue(cue))
 }
 
 /// Returns `true` iff `hints` confirms a cytosolic/cytoplasmic compartment with zero secretory,
@@ -996,17 +1068,19 @@ struct PreDomakPdomAnnotations {
     cofactors: Vec<&'static pvault_core::types::PfamObligateCofactor>,
     has_outer_membrane_beta_barrel: bool,
     has_ig_domain: bool,
+    has_cytochrome_c_domain: bool,
 }
 
 /// Preserves pre-DOMAK `.pdom` Pfam annotations (`PF01390` SEA spans, obligate prosthetic
-/// cofactor families, outer-membrane β-barrel families, and Ig-V/C1 families) before DOMAK 3D
-/// segmentation (`INV-D1-COFACTOR-SEA-5`, `INV-D2-PFAM-PDOM-COFACTOR-2`,
-/// `INV-D2-OUTER-MEMBRANE-BETA-BARREL-10`, `INV-1B-2`).
+/// cofactor families, outer-membrane β-barrel families, Ig-V/C1 families, and c-type cytochrome
+/// families) before DOMAK 3D segmentation (`INV-D1-COFACTOR-SEA-5`, `INV-D2-PFAM-PDOM-COFACTOR-2`,
+/// `INV-D2-OUTER-MEMBRANE-BETA-BARREL-10`, `INV-1B-2`, `INV-W1B-COFACTOR-MOTIF-7`).
 fn extract_pre_domak_pdom_annotations(pdom_spans: &[LabeledDomainSpan]) -> PreDomakPdomAnnotations {
     let mut sea_spans = Vec::new();
     let mut cofactors: Vec<&'static pvault_core::types::PfamObligateCofactor> = Vec::new();
     let mut has_outer_membrane_beta_barrel = false;
     let mut has_ig_domain = false;
+    let mut has_cytochrome_c_domain = false;
     for item in pdom_spans {
         let Some(fname) = item.family_name.as_deref() else {
             continue;
@@ -1028,12 +1102,16 @@ fn extract_pre_domak_pdom_annotations(pdom_spans: &[LabeledDomainSpan]) -> PreDo
         if is_ig_pfam_family_name(fname) {
             has_ig_domain = true;
         }
+        if pvault_core::types::is_pfam_cytochrome_c_family(fname) {
+            has_cytochrome_c_domain = true;
+        }
     }
     PreDomakPdomAnnotations {
         sea_spans,
         cofactors,
         has_outer_membrane_beta_barrel,
         has_ig_domain,
+        has_cytochrome_c_domain,
     }
 }
 
@@ -1904,6 +1982,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             cofactors: ann.cofactors,
             has_outer_membrane_beta_barrel: ann.has_outer_membrane_beta_barrel,
             has_ig_domain: ann.has_ig_domain,
+            has_cytochrome_c_domain: ann.has_cytochrome_c_domain,
         }
     }
 
@@ -1924,6 +2003,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             cofactors: pdom_cofactors,
             has_outer_membrane_beta_barrel: pdom_has_outer_membrane_beta_barrel,
             has_ig_domain: pdom_has_ig_domain,
+            has_cytochrome_c_domain: pdom_has_cytochrome_c_domain,
         } = pre_domak;
         let mut domain_source = (!pdom_spans.is_empty()).then_some(ConstructDomainSource::PfamPdom);
         let mut raw_labeled = pdom_spans;
@@ -1981,6 +2061,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             pdom_cofactors,
             pdom_has_outer_membrane_beta_barrel,
             pdom_has_ig_domain,
+            pdom_has_cytochrome_c_domain,
             template_mutations,
             inter_domain_linkers: linkers,
         }
@@ -2576,21 +2657,28 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     fn prescan_cluster_backup_orthologs(
         self,
         cluster_id: ClusterId,
-        q_len: u32,
+        q_mature_len: u32,
         paired_tax_ids: &[TaxId],
     ) -> Vec<BackupOrthologPrescanEntry> {
+        const MAX_SIGNAL_PEPTIDE_HEADROOM_AA: u64 = 48;
         let view = self.reader().index_view();
         let meta = self.reader().metadata();
         let range = view.cluster_seq_id_range(cluster_id);
-        if range.is_empty() {
+        if range.is_empty() || q_mature_len == 0 {
             return Vec::new();
         }
+        let q_mat_u64 = u64::from(q_mature_len);
+        let min_raw_x100 = q_mat_u64 * 85;
+        let max_raw_x100 = q_mat_u64 * 115 + MAX_SIGNAL_PEPTIDE_HEADROOM_AA * 100;
         let first_raw_sid = range.start;
         let mut prescan = Vec::with_capacity(96);
         for raw_sid in range.take(96) {
             let Some(sid) = SeqId::new(raw_sid) else {
                 continue;
             };
+            if is_excluded_ortholog_taxonomy(meta, sid) {
+                continue;
+            }
             let termini = self.reader().seq_termini_at(sid);
             if !termini.is_both_intact() {
                 continue;
@@ -2598,8 +2686,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             let Some(entry) = view.seq_entry(sid) else {
                 continue;
             };
-            let cand_len = u32::from(entry.seq_len);
-            if cand_len * 100 < q_len * 85 || cand_len * 100 > q_len * 115 {
+            let cand_len_x100 = u64::from(entry.seq_len) * 100;
+            if cand_len_x100 < min_raw_x100 || cand_len_x100 > max_raw_x100 {
                 continue;
             }
             let (pct_id_to_centroid, cov_to_centroid) = if raw_sid == first_raw_sid {
@@ -2640,9 +2728,15 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         {
             return BackupOrthologCollection::default();
         }
-        let q_len = u32::try_from(query_residues.len()).unwrap_or(u32::MAX);
-        let prescan =
-            self.prescan_cluster_backup_orthologs(top_hit.cluster_id, q_len, ctx.paired_tax_ids);
+        let q_mature_len = ctx.q_mature_len;
+        if q_mature_len == 0 {
+            return BackupOrthologCollection::default();
+        }
+        let prescan = self.prescan_cluster_backup_orthologs(
+            top_hit.cluster_id,
+            q_mature_len,
+            ctx.paired_tax_ids,
+        );
         if prescan.is_empty() {
             return BackupOrthologCollection::default();
         }
@@ -2667,13 +2761,20 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             if seq_scratch == query_residues {
                 continue;
             }
-            let actual_len = u32::try_from(seq_scratch.len()).unwrap_or(u32::MAX);
-            if actual_len * 100 < q_len * 85 || actual_len * 100 > q_len * 115 {
+            let cand_poly =
+                pvault_core::types::PolypeptideSlice::with_termini(&seq_scratch, cand.termini);
+            let cand_sp_len = pvault_core::biophysics::resolve_signal_peptide_residues(
+                cand_poly,
+                pvault_core::biophysics::SignalPeptideOverride::Predicted,
+            )
+            .cleavage_end;
+            let cand_mature_len = u32::try_from(seq_scratch.len())
+                .unwrap_or(u32::MAX)
+                .saturating_sub(u32::from(cand_sp_len));
+            if !is_within_ortholog_mature_length_window(cand_mature_len, q_mature_len) {
                 continue;
             }
-            let bio = BiophysicsSummaryDto::from_polypeptide(
-                pvault_core::types::PolypeptideSlice::with_termini(&seq_scratch, cand.termini),
-            );
+            let bio = BiophysicsSummaryDto::from_polypeptide(cand_poly);
             if is_non_improving_backup_ortholog(ctx.q_bio, &bio) {
                 continue;
             }
@@ -2688,7 +2789,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 pct_id_to_centroid: cand.pct_id_to_centroid,
                 pct_id_to_query,
                 in_paired_species: cand.in_paired_species,
-                len_diff: actual_len.abs_diff(q_len),
+                len_diff: cand_mature_len.abs_diff(q_mature_len),
                 bio,
                 sequence,
             });
@@ -2791,9 +2892,63 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     }
 }
 
+/// NCBI `TaxID` for `"synthetic construct"` excluded from backup ortholog recommendations
+/// (`INV-W1B-BUFFER-ORTHOLOG-8`).
+pub(crate) const TAX_ID_SYNTHETIC_CONSTRUCT: u32 = 32630;
+/// NCBI `TaxID` for `"unidentified"` excluded from backup ortholog recommendations
+/// (`INV-W1B-BUFFER-ORTHOLOG-8`).
+pub(crate) const TAX_ID_UNIDENTIFIED: u32 = 32644;
+
+#[inline]
+#[must_use]
+pub(crate) const fn is_excluded_ortholog_tax_id(tax_id: u32) -> bool {
+    matches!(tax_id, TAX_ID_SYNTHETIC_CONSTRUCT | TAX_ID_UNIDENTIFIED)
+}
+
+#[inline]
+#[must_use]
+pub(crate) const fn is_within_ortholog_mature_length_window(
+    cand_mature_len: u32,
+    query_mature_len: u32,
+) -> bool {
+    if query_mature_len == 0 {
+        return false;
+    }
+    let c100 = (cand_mature_len as u64) * 100;
+    let q = query_mature_len as u64;
+    c100 >= q * 85 && c100 <= q * 115
+}
+
+fn is_excluded_ortholog_taxonomy(
+    meta: &pvault_storage::metadata::MetadataIndex,
+    sid: SeqId,
+) -> bool {
+    if let Some(tid) = meta.seq_tax_id(sid)
+        && is_excluded_ortholog_tax_id(tid.get())
+    {
+        return true;
+    }
+    if let Some(stid) = meta.species_tax_id_for_seq(sid)
+        && is_excluded_ortholog_tax_id(stid.get())
+    {
+        return true;
+    }
+    if meta.seq_tax_id(sid).is_none()
+        && let Ok((_, desc)) = meta.get_header(sid)
+        && let Some(os) = extract_bracket_tag(&desc, "OS=")
+    {
+        let lower = os.to_ascii_lowercase();
+        if lower.contains("synthetic construct") || lower == "unidentified" {
+            return true;
+        }
+    }
+    false
+}
+
 #[derive(Copy, Clone)]
 pub(super) struct BackupOrthologQueryCtx<'a> {
     pub(super) q_bio: &'a BiophysicsSummaryDto,
+    pub(super) q_mature_len: u32,
     pub(super) paired_tax_ids: &'a [TaxId],
 }
 

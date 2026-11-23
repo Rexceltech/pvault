@@ -96,6 +96,27 @@ pub(super) fn build_test_chain_diagnostics(
     )
 }
 
+pub(super) fn derive_test_biology_class(
+    chain: &ChainViabilityDto,
+) -> crate::chain_eval::ChainBiologyClass {
+    crate::chain_eval::ChainBiologyClass {
+        topology: crate::chain_eval::ChainTopologyClass::classify(
+            chain.tm_helices,
+            false,
+            &chain.compartment_hints,
+        ),
+        signal_peptide: crate::chain_eval::ResolvedSignalPeptide::from_raw_flags(
+            chain.has_signal_peptide,
+            chain.signal_peptide_cleavage_pos,
+            chain.signal_peptide_provenance,
+        ),
+        antibody_ig_v: chain
+            .domains
+            .iter()
+            .any(|d| crate::linkers_orthologs::is_ig_pfam_family_name(&d.label)),
+    }
+}
+
 pub(super) fn build_test_chain_diagnostics_with_motifs(
     chain: &ChainViabilityDto,
     intent: ConstructCompartmentIntent,
@@ -104,41 +125,81 @@ pub(super) fn build_test_chain_diagnostics_with_motifs(
     nglyc_spans: &[ConstructSpan1],
     quaternary_interface_mask: &[bool],
 ) -> Vec<ConstructDiagnosticItemDto> {
-    let clade_conservation_status = if chain.homolog_count >= 2 && chain.neff > 1.5 {
-        crate::chain_eval::CladeConservationStatus::Evaluated {
-            homolog_count: chain.homolog_count,
-            neff: chain.neff,
+    let clade_outcome = if chain.homolog_count >= 2 && chain.neff > 1.5 {
+        crate::chain_eval::CladeEvalOutcome::Evaluated {
+            cluster_homologs: chain.homolog_count,
+            aligned_homologs: chain.homolog_count,
+            aligned_neff: chain.neff,
+            violations: chain.violations.clone(),
+            fitness: chain.construct_fitness.clone().map_or(
+                crate::chain_eval::FitnessEvalOutcome::NotApplicable,
+                crate::chain_eval::FitnessEvalOutcome::Scored,
+            ),
         }
     } else if chain.homolog_count > 0 {
-        crate::chain_eval::CladeConservationStatus::SingletonOrShallow {
-            homolog_count: chain.homolog_count,
-            neff: chain.neff,
+        crate::chain_eval::CladeEvalOutcome::ShallowClade {
+            cluster_homologs: chain.homolog_count,
+            aligned_homologs: chain.homolog_count,
+            aligned_neff: chain.neff,
         }
     } else {
-        crate::chain_eval::CladeConservationStatus::NoCluster
+        crate::chain_eval::CladeEvalOutcome::NoCluster
     };
+    let (pross_outcome, serp_outcome) = if !include_rescue {
+        (
+            crate::chain_eval::RescueTrackOutcome::NotRequested,
+            crate::chain_eval::RescueTrackOutcome::NotRequested,
+        )
+    } else if chain.surface_audit.is_none() {
+        (
+            crate::chain_eval::RescueTrackOutcome::Skipped(
+                crate::surface_and_rescue::ProssRescueAbstention::NoLinked3d,
+            ),
+            crate::chain_eval::RescueTrackOutcome::Skipped(
+                crate::surface_and_rescue::SerpRescueAbstention::NoLinked3d,
+            ),
+        )
+    } else if let Some(ref rescue) = chain.construct_rescue {
+        (
+            crate::chain_eval::RescueTrackOutcome::from_proposals(
+                rescue.pross_rescue_mutations.clone(),
+            ),
+            crate::chain_eval::RescueTrackOutcome::from_proposals(rescue.serp_patches.clone()),
+        )
+    } else {
+        (
+            crate::chain_eval::RescueTrackOutcome::NoneNeeded,
+            crate::chain_eval::RescueTrackOutcome::NoneNeeded,
+        )
+    };
+    let surface_cys_eval = crate::chain_eval::SurfaceCysEval::from_surface_audit(
+        chain.surface_audit.as_ref(),
+        intent,
+        &chain.cofactors,
+    );
+    let linker_eval = crate::chain_eval::LinkerEvalOutcome::from_domains_and_linkers(
+        &chain.domains,
+        chain.inter_domain_linkers.clone(),
+    );
     build_single_chain_diagnostics(&ChainDiagnosticsInput {
         chain,
         vault_name: None,
         execution_mode: crate::chain_eval::ChainAuditExecutionMode::FullProtein,
         intent,
         is_multimer: false,
-        include_rescue,
         ortholog_ctx: crate::diagnostics::OrthologComplexContext::MonomerOrHomomer,
+        biology: derive_test_biology_class(chain),
         liability_motifs,
         nglyc_spans,
         selenocysteine_positions: &[],
         raw_membrane_n_term_topology: pvault_core::biophysics::MembraneNTermTopology::Indeterminate,
-        cytoplasmic_nterm_alignment:
-            crate::diagnostics::CytoplasmicNTermAlignment::UnverifiedOrExogenous,
         quaternary_interface_mask,
         post_sp_cys_count: chain.cys_count,
-        clade_conservation_status,
-        pross_abstention: None,
-        serp_abstention: None,
-        fitness_abstained_pct_id: None,
-        fitness_abstained_centroid: None,
-        fitness_abstained_shallow_neff: None,
+        clade_outcome: &clade_outcome,
+        pross_outcome: &pross_outcome,
+        serp_outcome: &serp_outcome,
+        surface_cys_eval: &surface_cys_eval,
+        linker_eval: &linker_eval,
         crop_abstention_reason: None,
         is_cropped_slice: false,
     })
@@ -547,6 +608,7 @@ pub(super) fn scan_and_partition_chain_motifs(
         verified_3d_cofactors: &[],
         pdom_sea_spans: &[],
         pdom_cofactors: &[],
+        has_cytochrome_c_pdom: false,
         raw_membrane_n_term_topology: pvault_core::biophysics::MembraneNTermTopology::Indeterminate,
     };
     let mut out = super::super::chain_eval::partition_chain_motifs(&matched_motifs, &ctx);

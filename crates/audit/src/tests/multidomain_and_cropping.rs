@@ -1163,30 +1163,39 @@ fn run_idr_diags(
     is_cropped: bool,
 ) -> Vec<ConstructDiagnosticItemDto> {
     use super::super::diagnostics::{ChainDiagnosticsInput, build_single_chain_diagnostics};
+    let clade_outcome = crate::chain_eval::CladeEvalOutcome::NoCluster;
+    let pross_off = crate::chain_eval::RescueTrackOutcome::NotRequested;
+    let serp_off = crate::chain_eval::RescueTrackOutcome::NotRequested;
+    let surface_cys_eval = crate::chain_eval::SurfaceCysEval::from_surface_audit(
+        ch.surface_audit.as_ref(),
+        intent,
+        &ch.cofactors,
+    );
+    let linker_eval = crate::chain_eval::LinkerEvalOutcome::from_domains_and_linkers(
+        &ch.domains,
+        ch.inter_domain_linkers.clone(),
+    );
     build_single_chain_diagnostics(&ChainDiagnosticsInput {
         chain: ch,
         vault_name: None,
         execution_mode: crate::chain_eval::ChainAuditExecutionMode::FullProtein,
         intent,
         is_multimer: false,
-        include_rescue: false,
         ortholog_ctx: crate::diagnostics::OrthologComplexContext::MonomerOrHomomer,
+        biology: super::fixtures::derive_test_biology_class(ch),
         liability_motifs: &[],
         nglyc_spans: &[],
         quaternary_interface_mask: &[],
         post_sp_cys_count: 0,
-        clade_conservation_status: crate::chain_eval::CladeConservationStatus::NoCluster,
-        pross_abstention: None,
-        serp_abstention: None,
-        fitness_abstained_pct_id: None,
-        fitness_abstained_centroid: None,
-        fitness_abstained_shallow_neff: None,
+        clade_outcome: &clade_outcome,
+        pross_outcome: &pross_off,
+        serp_outcome: &serp_off,
+        surface_cys_eval: &surface_cys_eval,
+        linker_eval: &linker_eval,
         crop_abstention_reason: abstention,
         is_cropped_slice: is_cropped,
         raw_membrane_n_term_topology:
             pvault_core::biophysics::MembraneNTermTopology::CytosolicInside,
-        cytoplasmic_nterm_alignment:
-            crate::diagnostics::CytoplasmicNTermAlignment::UnverifiedOrExogenous,
         selenocysteine_positions: &[],
     })
 }
@@ -1383,15 +1392,22 @@ fn edge_case_2a_crop_abstention_reasons_msa_motif_moderate_plddt_and_min_trim() 
     let aligned: Vec<Option<CentroidCol0>> = (0..120)
         .map(|i| CentroidCol0::new(u16::try_from(i).expect("u16")))
         .collect();
-    let out_msa = resolve_4layer_3d_soluble_core_crop(&FourLayerCropInput {
-        construct_slice: poly,
-        intent: ConstructCompartmentIntent::Cytosolic,
-        base_crop: base_crop.clone(),
-        spine: &spine_msa,
-        clade_profile: Some(&clade),
-        aligned_query_cols: Some(&aligned),
-        cleavage_opts: pvault_core::biophysics::CleavageEvalOptions::default(),
-    });
+    let run_crop = |crop_in, spine, clade_profile, aligned_query_cols| {
+        resolve_4layer_3d_soluble_core_crop(&FourLayerCropInput {
+            construct_slice: poly,
+            intent: ConstructCompartmentIntent::Cytosolic,
+            topology_class: crate::chain_eval::biology::ChainTopologyClass::Globular,
+            raw_membrane_n_term_topology:
+                pvault_core::biophysics::MembraneNTermTopology::Indeterminate,
+            has_signal_peptide: false,
+            base_crop: crop_in,
+            spine,
+            clade_profile,
+            aligned_query_cols,
+            cleavage_opts: pvault_core::biophysics::CleavageEvalOptions::default(),
+        })
+    };
+    let out_msa = run_crop(base_crop.clone(), &spine_msa, Some(&clade), Some(&aligned));
     assert!(!out_msa.crop.crop_applied);
     let msa_msg = out_msa.abstention_reason.expect("MSA abstention reason");
     assert!(
@@ -1404,15 +1420,7 @@ fn edge_case_2a_crop_abstention_reasons_msa_motif_moderate_plddt_and_min_trim() 
     let mut q_mod = vec![58u8; 120];
     q_mod[40..120].fill(88);
     let spine_mod = make_spine(q_mod);
-    let out_mod = resolve_4layer_3d_soluble_core_crop(&FourLayerCropInput {
-        construct_slice: poly,
-        intent: ConstructCompartmentIntent::Cytosolic,
-        base_crop: base_crop.clone(),
-        spine: &spine_mod,
-        clade_profile: None,
-        aligned_query_cols: None,
-        cleavage_opts: pvault_core::biophysics::CleavageEvalOptions::default(),
-    });
+    let out_mod = run_crop(base_crop.clone(), &spine_mod, None, None);
     assert!(!out_mod.crop.crop_applied);
     let mod_msg = out_mod
         .abstention_reason
@@ -1428,15 +1436,7 @@ fn edge_case_2a_crop_abstention_reasons_msa_motif_moderate_plddt_and_min_trim() 
     q_short[40..120].fill(88);
     let mut spine_short = make_spine(q_short);
     spine_short.quaternary_interface_mask[10] = true;
-    let out_short = resolve_4layer_3d_soluble_core_crop(&FourLayerCropInput {
-        construct_slice: poly,
-        intent: ConstructCompartmentIntent::Cytosolic,
-        base_crop,
-        spine: &spine_short,
-        clade_profile: None,
-        aligned_query_cols: None,
-        cleavage_opts: pvault_core::biophysics::CleavageEvalOptions::default(),
-    });
+    let out_short = run_crop(base_crop, &spine_short, None, None);
     assert!(!out_short.crop.crop_applied);
     let short_msg = out_short
         .abstention_reason

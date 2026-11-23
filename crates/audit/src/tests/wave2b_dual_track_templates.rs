@@ -645,6 +645,9 @@ fn dual_track_reconciled_fold_authority_prevents_split_brain() {
     let out = resolve_4layer_3d_soluble_core_crop(&FourLayerCropInput {
         construct_slice: poly,
         intent: ConstructCompartmentIntent::Cytosolic,
+        topology_class: crate::chain_eval::biology::ChainTopologyClass::Globular,
+        raw_membrane_n_term_topology: pvault_core::biophysics::MembraneNTermTopology::Indeterminate,
+        has_signal_peptide: false,
         base_crop: compute_soluble_core_crop(poly),
         spine: &spine,
         clade_profile: None,

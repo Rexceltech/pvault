@@ -37,28 +37,37 @@ fn d3_1_interchain_disulfide_cytosolic_warning_compartment_and_homomer_memo_guar
     });
 
     // 1. Inter-chain-only disulfide under Cytosolic intent emits DISULFIDE_IN_CYTOSOLIC
+    let surface_cys_eval = crate::chain_eval::SurfaceCysEval::from_surface_audit(
+        chain.surface_audit.as_ref(),
+        ConstructCompartmentIntent::Cytosolic,
+        &chain.cofactors,
+    );
+    let linker_eval = crate::chain_eval::LinkerEvalOutcome::from_domains_and_linkers(
+        &chain.domains,
+        chain.inter_domain_linkers.clone(),
+    );
+    let clade_outcome = crate::chain_eval::CladeEvalOutcome::NoCluster;
+    let pross_off = crate::chain_eval::RescueTrackOutcome::NotRequested;
+    let serp_off = crate::chain_eval::RescueTrackOutcome::NotRequested;
     let diags = build_single_chain_diagnostics(&ChainDiagnosticsInput {
         chain: &chain,
         vault_name: None,
         execution_mode: crate::chain_eval::ChainAuditExecutionMode::FullProtein,
         intent: ConstructCompartmentIntent::Cytosolic,
         is_multimer: true,
-        include_rescue: false,
         ortholog_ctx: OrthologComplexContext::MonomerOrHomomer,
+        biology: derive_test_biology_class(&chain),
         liability_motifs: &[],
         nglyc_spans: &[],
         selenocysteine_positions: &[],
         raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
-        cytoplasmic_nterm_alignment:
-            crate::diagnostics::CytoplasmicNTermAlignment::UnverifiedOrExogenous,
         quaternary_interface_mask: &[],
         post_sp_cys_count: chain.cys_count,
-        clade_conservation_status: crate::chain_eval::CladeConservationStatus::NoCluster,
-        pross_abstention: None,
-        serp_abstention: None,
-        fitness_abstained_pct_id: None,
-        fitness_abstained_centroid: None,
-        fitness_abstained_shallow_neff: None,
+        clade_outcome: &clade_outcome,
+        pross_outcome: &pross_off,
+        serp_outcome: &serp_off,
+        surface_cys_eval: &surface_cys_eval,
+        linker_eval: &linker_eval,
         crop_abstention_reason: None,
         is_cropped_slice: false,
     });
