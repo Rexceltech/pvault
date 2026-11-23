@@ -77,14 +77,15 @@ fn longest_terminal_idr_span(
     crop.contiguous_idr_union_spans()
         .into_iter()
         .filter(|idr| {
-            idr.start_1based()
-                <= win
-                    .start_1based()
-                    .saturating_add(TERMINAL_IDR_BOUNDARY_MARGIN_AA)
-                || idr
-                    .end_1based()
-                    .saturating_add(TERMINAL_IDR_BOUNDARY_MARGIN_AA)
-                    >= win.end_1based()
+            if idr.end_1based() < win.start_1based() || idr.start_1based() > win.end_1based() {
+                return false;
+            }
+            let s = idr.start_1based().max(win.start_1based());
+            let e = idr.end_1based().min(win.end_1based());
+            s <= win
+                .start_1based()
+                .saturating_add(TERMINAL_IDR_BOUNDARY_MARGIN_AA)
+                || e.saturating_add(TERMINAL_IDR_BOUNDARY_MARGIN_AA) >= win.end_1based()
         })
         .max_by_key(|s| (s.len(), core::cmp::Reverse(s.start())))
 }

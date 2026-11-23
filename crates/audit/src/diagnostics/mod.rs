@@ -47,9 +47,10 @@ pub(crate) struct OneDDiagnosticsContext {
     /// Post-SP mature sequence GRAVY evaluated strictly for `Secreted` intent so cleaved
     /// hydrophobic signal peptides never trigger false `POSITIVE_GRAVY_HYDROPHOBIC`.
     pub(crate) mature_post_sp_gravy: Option<f32>,
-    /// Wootton–Federhen (1993) 20-AA Shannon entropy (bits) when `Protein-Sol` abstained via
-    /// the low-complexity applicability gate (`H < 0.50 bits`).
-    pub(crate) protein_sol_low_complexity_entropy: Option<f32>,
+    /// Closed applicability-domain outcome from Hebditch et al. (2017) `Protein-Sol` +
+    /// Wootton–Federhen (1993) SEG entropy gate (`INV-W4B-SEG-GATE-5`), preserving exact
+    /// `canonical_len` (`SkippedTooShort`) and `shannon_entropy_bits` (`SkippedLowComplexity`).
+    pub(crate) protein_sol_outcome: Option<pvault_core::biophysics::ProteinSolEvalOutcome>,
     /// Full-length expressed 1-based span of the longest contiguous poly-glutamine tract
     /// (`>= 36 aa`, Perutz et al. 1994) inside mature cargo.
     pub(crate) poly_gln_amyloid_span: Option<ConstructSpan1>,

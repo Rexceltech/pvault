@@ -1158,3 +1158,126 @@ fn wave4b_5_sumo_ulp1_retired_seg_gate_homopolymers_and_poly_gln_rebased_warning
         "POLY_GLN_AMYLOID_RISK span must be expressed-frame 18..=57 (not mature-local 2..=41)"
     );
 }
+
+#[test]
+fn wave4b_r1_long_idr_secreted_crop_preserves_native_sp() {
+    // Secreted chain with native pos-1 SP (1..=24) + 3D-confirmed >= 50 aa C-terminal IDR
+    // trimmed by cropping (recommended_span = 25..=120): LONG_DISORDERED_SEGMENT MUST route
+    // through CropDecision + crop_decision_variant_span and emit action_payload == "1:120"
+    // (preserving native SP, NEVER "25:120").
+    let seq = parse_res(&format!(
+        "MALWMRLLPLLALLALWGPDPAAA{}{}",
+        "VKLSDGEWQLVLNVWGKVEADIPGHGQEVLIRLFKGHPETLEKFDKFKHLKSEDEMKASEDLKKHGATVLTALGGILKKVKLSDGEWQLVLNVWGK",
+        "GSQEPSSGQQPESSGQEPSSGQQPESSGQEPSSGQQPESSGQEPSSGQQPGSQEP"
+    ));
+    let mut chain = make_minimal_chain_dto(&seq);
+    chain.longest_idr = 55;
+    chain.soluble_core_crop.crop_applied = true;
+    chain.soluble_core_crop.recommended_span = Some(cspan(25, 120));
+    chain.soluble_core_crop.signal_peptide_cleavage_pos = Some(cpos(24));
+    chain.soluble_core_crop.trimmed_n_term_residues = 24;
+    chain.soluble_core_crop.trimmed_c_term_residues = 55;
+    chain.soluble_core_crop.topology_spans = vec![
+        topo_span(TopologySpanKind::SignalPeptide, 1, 24, 2.4),
+        TopologySpanDto {
+            kind: TopologySpanKind::LowComplexityIdr,
+            span: cspan(121, 175),
+            peak_score: 0.95,
+            provenance: Some(DisorderSpanProvenance::Confirmed3d),
+            oligomer_state: None,
+            heptad_stutters: None,
+        },
+    ];
+    let clade = CladeEvalOutcome::NoCluster;
+    let pross = RescueTrackOutcome::NotRequested;
+    let serp = RescueTrackOutcome::NotRequested;
+    let surface_cys = SurfaceCysEval::Skipped;
+    let linkers = LinkerEvalOutcome::Unannotated;
+    let diags = build_single_chain_diagnostics(&ChainDiagnosticsInput {
+        chain: &chain,
+        vault_name: None,
+        execution_mode: ChainAuditExecutionMode::FullProtein,
+        intent: ConstructCompartmentIntent::Secreted,
+        stoichiometry: ComplexStoichiometryKind::Monomer,
+        ortholog_ctx: OrthologComplexContext::MonomerOrHomomer,
+        biology: derive_test_biology_class(&chain),
+        liability_motifs: &[],
+        nglyc_spans: &[],
+        selenocysteine_positions: &[],
+        raw_membrane_n_term_topology: MembraneNTermTopology::LumenalOrPeriplasmicOutside,
+        quaternary_interface_mask: &[],
+        post_sp_cys_count: 0,
+        clade_outcome: &clade,
+        pross_outcome: &pross,
+        serp_outcome: &serp,
+        surface_cys_eval: &surface_cys,
+        domain_completeness: DomainCompleteness::NotApplicable,
+        linker_eval: &linkers,
+        crop_abstention_reason: None,
+        one_d_ctx: OneDDiagnosticsContext::default(),
+        is_cropped_slice: false,
+    });
+    let idr_diag = diags
+        .iter()
+        .find(|d| d.code == "LONG_DISORDERED_SEGMENT")
+        .expect("LONG_DISORDERED_SEGMENT diagnostic");
+    assert_eq!(
+        idr_diag.action_payload.as_deref(),
+        Some("1:120"),
+        "Secreted LONG_DISORDERED_SEGMENT CropCore payload must preserve native SP (1:120): {idr_diag:?}"
+    );
+    assert!(
+        idr_diag
+            .remediation
+            .as_deref()
+            .is_some_and(|r| r.contains("preserving native signal peptide")),
+        "Remediation must state native SP preservation: {idr_diag:?}"
+    );
+}
+
+#[test]
+fn wave4b_r1_tag_internal_idr_and_x40_canonical_length() {
+    // 1. IDR completely inside a cleaved N-terminal fusion tag (1..=20) with active_bio_window
+    //    396..=550 must NOT populate CropDecision::Abstained.span.
+    let mut tagged_crop = empty_crop_dto();
+    tagged_crop.recommended_span = Some(cspan(1, 550));
+    tagged_crop.topology_spans = vec![topo_span(TopologySpanKind::LowComplexityIdr, 1, 20, 0.9)];
+    match resolve_intent_crop_decision(
+        &tagged_crop,
+        ConstructCompartmentIntent::Cytosolic,
+        Some("abstention"),
+        Some(cspan(396, 550)),
+    ) {
+        CropDecision::Abstained { span, .. } => {
+            assert_eq!(
+                span, None,
+                "Tag-internal IDR completely outside active_bio_window must not attach to Abstained.span"
+            );
+        }
+        other => panic!("expected Abstained with span=None, got {other:?}"),
+    }
+
+    // 2. Partially ambiguous 21-aa construct (16 canonical + 5 X -> mature_len = 21, canonical_len = 16)
+    //    passes preflight (>= 15 canonical) and MUST report exact canonical length (16 aa) —
+    //    NEVER the contradictory "(21 aa) is below the Protein-Sol minimum (20 aa)".
+    let (_tmp, svc, _) = build_polymorphic_audit_test_service();
+    let ambig_21 = ">AMBIG_16CANON_5X\nMKTAYIAKQRQISFVKXXXXX\n";
+    let ambig_rep = svc
+        .audit_construct(&ConstructAuditQuery::new(ambig_21))
+        .expect("16-canon+5X audit");
+    let skip_diag = ambig_rep
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "CYTOSOLIC_EXPRESSION_SOLUBILITY_SKIPPED")
+        .expect("16-canon+5X must emit CYTOSOLIC_EXPRESSION_SOLUBILITY_SKIPPED");
+    assert!(
+        skip_diag.message.contains("(16 aa)"),
+        "Protein-Sol skip message must report exact canonical length 16 aa (never 21 aa): {}",
+        skip_diag.message
+    );
+    assert!(
+        !skip_diag.message.contains("(21 aa)"),
+        "Protein-Sol skip message must never say 21 aa < 20 aa: {}",
+        skip_diag.message
+    );
+}

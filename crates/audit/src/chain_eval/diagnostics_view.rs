@@ -242,32 +242,32 @@ struct ChainEvoFinalizeMeta<'a> {
 /// with canonical-length (`>= 20 aa`) and Wootton–Federhen (1993) SEG Shannon entropy
 /// (`H >= 0.50 bits`) applicability gating (`INV-6`, `INV-W4B-SEG-GATE-5`).
 ///
-/// Returns `(protein_sol_score, low_complexity_entropy_bits_opt)`.
+/// Returns `(protein_sol_score, protein_sol_eval_outcome_opt)`.
 #[inline]
 fn evaluate_cytosolic_protein_sol_for_mature_slice(
     mature: Option<MatureCargoView<'_>>,
     intent: ConstructCompartmentIntent,
-) -> (Option<f32>, Option<f32>) {
+) -> (Option<f32>, Option<ProteinSolEvalOutcome>) {
     if intent != ConstructCompartmentIntent::Cytosolic {
         return (None, None);
     }
     let Some(view) = mature else {
         return (None, None);
     };
-    match evaluate_protein_sol_with_seg_gate(view.residues()) {
-        ProteinSolEvalOutcome::Scored(score) => (Some(score), None),
-        ProteinSolEvalOutcome::SkippedTooShort { .. } => (None, None),
-        ProteinSolEvalOutcome::SkippedLowComplexity {
-            shannon_entropy_bits,
-        } => (None, Some(shannon_entropy_bits)),
-    }
+    let outcome = evaluate_protein_sol_with_seg_gate(view.residues());
+    let score = match outcome {
+        ProteinSolEvalOutcome::Scored(score) => Some(score),
+        ProteinSolEvalOutcome::SkippedTooShort { .. }
+        | ProteinSolEvalOutcome::SkippedLowComplexity { .. } => None,
+    };
+    (score, Some(outcome))
 }
 
 fn build_one_d_diagnostics_context(
     mature_view: Option<MatureCargoView<'_>>,
     signal_peptide: super::biology::ResolvedSignalPeptide,
     intent: ConstructCompartmentIntent,
-    protein_sol_low_complexity_entropy: Option<f32>,
+    protein_sol_outcome: Option<ProteinSolEvalOutcome>,
 ) -> OneDDiagnosticsContext {
     let mature_post_sp_gravy = if intent == ConstructCompartmentIntent::Secreted {
         mature_view.and_then(|view| {
@@ -286,7 +286,7 @@ fn build_one_d_diagnostics_context(
     });
     OneDDiagnosticsContext {
         mature_post_sp_gravy,
-        protein_sol_low_complexity_entropy,
+        protein_sol_outcome,
         poly_gln_amyloid_span,
         complex_buffer_outcome: None,
     }
@@ -892,7 +892,7 @@ pub(super) fn assemble_and_finalize_chain_viability(
     );
     let mature_view =
         MatureCargoView::from_cleavage_profile(expressed_poly, &parts.cleavage_profile);
-    let (protein_sol_score, raw_low_complexity_entropy) =
+    let (protein_sol_score, raw_protein_sol_outcome) =
         evaluate_cytosolic_protein_sol_for_mature_slice(mature_view, input.query.intent);
     let mut dto = build_initial_chain_viability_dto(
         &mut parts,
@@ -931,7 +931,7 @@ pub(super) fn assemble_and_finalize_chain_viability(
     let diags = attach_variants_and_finalize_diagnostics(
         &mut dto,
         expressed_poly,
-        query_with_entropy(input.query, raw_low_complexity_entropy),
+        query_with_protein_sol(input.query, raw_protein_sol_outcome),
         &finalize_meta,
         dssp_boundary_ctx.as_mut(),
         (
@@ -946,17 +946,17 @@ pub(super) fn assemble_and_finalize_chain_viability(
 #[derive(Copy, Clone)]
 struct FinalizeQueryCtx<'a> {
     query: &'a ConstructAuditQuery<'a>,
-    raw_low_complexity_entropy: Option<f32>,
+    raw_protein_sol_outcome: Option<ProteinSolEvalOutcome>,
 }
 
 #[inline]
-const fn query_with_entropy<'a>(
+const fn query_with_protein_sol<'a>(
     query: &'a ConstructAuditQuery<'a>,
-    raw_low_complexity_entropy: Option<f32>,
+    raw_protein_sol_outcome: Option<ProteinSolEvalOutcome>,
 ) -> FinalizeQueryCtx<'a> {
     FinalizeQueryCtx {
         query,
-        raw_low_complexity_entropy,
+        raw_protein_sol_outcome,
     }
 }
 
@@ -1447,7 +1447,7 @@ fn build_mature_raw_chain_diagnostics(
         mature_view,
         evo_meta.biology.signal_peptide,
         query.intent,
-        query_ctx.raw_low_complexity_entropy,
+        query_ctx.raw_protein_sol_outcome,
     );
     let selenocysteine_positions = collect_selenocysteine_positions(expressed_poly.residues(), 0);
     let surface_cys_eval = SurfaceCysEval::from_surface_audit(
@@ -1582,7 +1582,7 @@ fn build_cropped_core_chain_diagnostics(
     let cropped_motifs =
         filter_liability_motifs_to_bounds(evo_meta.liability_motifs, cropped_cp.target_core_span);
     let cropped_mature_view = MatureCargoView::from_cleavage_profile(expressed_poly, &cropped_cp);
-    let (cropped_protein_sol, cropped_low_complexity_entropy) =
+    let (cropped_protein_sol, cropped_protein_sol_outcome) =
         evaluate_cytosolic_protein_sol_for_mature_slice(cropped_mature_view, query.intent);
     let cropped_view = build_cropped_chain_viability_view(
         chain_dto,
@@ -1611,7 +1611,7 @@ fn build_cropped_core_chain_diagnostics(
         cropped_mature_view,
         cropped_biology.signal_peptide,
         query.intent,
-        cropped_low_complexity_entropy,
+        cropped_protein_sol_outcome,
     );
     let cropped_sec_positions = collect_selenocysteine_positions(cropped_slice, crop_s0 as u16);
     let cropped_clade_outcome = evo_meta.clade_outcome.for_cropped_span(rec_span);

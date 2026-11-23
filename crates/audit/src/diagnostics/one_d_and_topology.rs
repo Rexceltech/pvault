@@ -1055,25 +1055,33 @@ pub(super) fn resolve_active_idr_window(
 
 #[inline]
 fn is_idr_adjacent_to_window_terminus(idr: ConstructSpan1, active_win: ConstructSpan1) -> bool {
-    idr.start_1based()
-        <= active_win
-            .start_1based()
-            .saturating_add(TERMINAL_IDR_BOUNDARY_MARGIN_AA)
-        || idr
-            .end_1based()
-            .saturating_add(TERMINAL_IDR_BOUNDARY_MARGIN_AA)
-            >= active_win.end_1based()
+    if idr.end_1based() < active_win.start_1based() || idr.start_1based() > active_win.end_1based()
+    {
+        return false;
+    }
+    let s = idr.start_1based().max(active_win.start_1based());
+    let e = idr.end_1based().min(active_win.end_1based());
+    s <= active_win
+        .start_1based()
+        .saturating_add(TERMINAL_IDR_BOUNDARY_MARGIN_AA)
+        || e.saturating_add(TERMINAL_IDR_BOUNDARY_MARGIN_AA) >= active_win.end_1based()
 }
 
 fn classify_idr_locus(
     chain: &ChainViabilityDto,
     idr_span: Option<ConstructSpan1>,
+    crop_decision: &CropDecision,
     is_cropped_slice: bool,
 ) -> IdrLocusKind {
     let crop = &chain.soluble_core_crop;
     let active_win = resolve_active_idr_window(chain, is_cropped_slice);
-    if crop.crop_applied || is_cropped_slice {
-        if let (Some(idr), Some(rec)) = (idr_span, crop.recommended_span)
+    let recommended_span = match *crop_decision {
+        CropDecision::Recommended { span, .. } => Some(span),
+        CropDecision::NotNeeded | CropDecision::Abstained { .. } => None,
+    };
+    if recommended_span.is_some() || is_cropped_slice {
+        let effective_rec = recommended_span.or(crop.recommended_span);
+        if let (Some(idr), Some(rec)) = (idr_span, effective_rec)
             && idr.start_1based() >= rec.start_1based()
             && idr.end_1based() <= rec.end_1based()
         {
@@ -1099,17 +1107,45 @@ fn classify_idr_locus(
 fn format_long_idr_remediation_and_action(
     chain: &ChainViabilityDto,
     idr_span: Option<ConstructSpan1>,
-    crop_abstention_reason: Option<&str>,
+    crop_decision: &CropDecision,
     is_cropped_slice: bool,
 ) -> (String, Option<String>, Option<String>) {
     let crop = &chain.soluble_core_crop;
     let (cs, ce) = span_bounds_or_zero(crop.recommended_span);
-    match classify_idr_locus(chain, idr_span, is_cropped_slice) {
-        IdrLocusKind::ExcisedTerminal => (
-            format!("Crop disordered terminal tail(s) to structured core ({cs}..={ce})."),
-            Some(DiagnosticActionKind::CropCore.into()),
-            Some(format!("{cs}:{ce}")),
-        ),
+    match classify_idr_locus(chain, idr_span, crop_decision, is_cropped_slice) {
+        IdrLocusKind::ExcisedTerminal => {
+            if let Some(action_span) = crop_decision_variant_span(crop_decision) {
+                let (act_s, act_e) = (action_span.start_1based(), action_span.end_1based());
+                let preserve_sp = matches!(
+                    crop_decision,
+                    CropDecision::Recommended {
+                        preserve_native_sp_in_variant: true,
+                        ..
+                    }
+                );
+                let msg = if preserve_sp {
+                    format!(
+                        "Crop disordered terminal tail(s) to cloneable secreted core ({act_s}..={act_e}, preserving native signal peptide; mature core {cs}..={ce})."
+                    )
+                } else {
+                    format!(
+                        "Crop disordered terminal tail(s) to structured core ({act_s}..={act_e})."
+                    )
+                };
+                (
+                    msg,
+                    Some(DiagnosticActionKind::CropCore.into()),
+                    Some(format!("{act_s}:{act_e}")),
+                )
+            } else {
+                (
+                    "Terminal low-complexity/disordered tail was not auto-cropped into a cloneable variant; inspect 3D confidence and compartment topology before manual truncation."
+                        .to_owned(),
+                    None,
+                    None,
+                )
+            }
+        }
         IdrLocusKind::RetainedInternalWithinCrop => {
             let span_lbl = idr_span.map_or_else(
                 || "internal linker".to_owned(),
@@ -1141,7 +1177,7 @@ fn format_long_idr_remediation_and_action(
                 || "terminal tail".to_owned(),
                 |s| format!("aa {}..={}", s.start_1based(), s.end_1based()),
             );
-            let msg = if crop_abstention_reason.is_some() {
+            let msg = if crop_decision.abstention_reason().is_some() {
                 format!(
                     "Terminal low-complexity/disordered tail ({span_lbl}) was retained because automated soluble-core cropping abstained (see SOLUBLE_CORE_CROP_SKIPPED); inspect 3D confidence and conserved motifs before manual terminal truncation."
                 )
@@ -1182,7 +1218,7 @@ fn resolve_long_idr_span_and_provenance(
 
 fn build_long_disordered_segment_diagnostic(
     chain: &ChainViabilityDto,
-    crop_abstention_reason: Option<&str>,
+    crop_decision: &CropDecision,
     is_cropped_slice: bool,
 ) -> ConstructDiagnosticItemDto {
     let crop = &chain.soluble_core_crop;
@@ -1195,7 +1231,7 @@ fn build_long_disordered_segment_diagnostic(
             let (rem, ak, ap) = format_long_idr_remediation_and_action(
                 chain,
                 idr_span,
-                crop_abstention_reason,
+                crop_decision,
                 is_cropped_slice,
             );
             let span_len = idr_span.map_or(chain.longest_idr, |s| s.len_u16());
@@ -1379,7 +1415,7 @@ pub(super) fn append_chain_disorder_and_gravy_diagnostics(
     if chain.longest_idr >= 50 {
         out.push(build_long_disordered_segment_diagnostic(
             chain,
-            crop_decision.abstention_reason(),
+            crop_decision,
             is_cropped_slice,
         ));
     }
@@ -1554,12 +1590,7 @@ pub(super) fn append_chain_buffer_and_chemical_diagnostics(
         }
     }
 
-    append_cytosolic_protein_sol_diagnostics(
-        chain,
-        intent,
-        one_d_ctx.protein_sol_low_complexity_entropy,
-        out,
-    );
+    append_cytosolic_protein_sol_diagnostics(chain, intent, one_d_ctx.protein_sol_outcome, out);
     append_poly_gln_amyloid_diagnostic(chain, one_d_ctx.poly_gln_amyloid_span, out);
     append_secreted_nglyc_diagnostics(
         chain,
@@ -1602,12 +1633,12 @@ fn append_poly_gln_amyloid_diagnostic(
 fn append_cytosolic_protein_sol_diagnostics(
     chain: &ChainViabilityDto,
     intent: ConstructCompartmentIntent,
-    low_complexity_entropy_bits: Option<f32>,
+    protein_sol_outcome: Option<pvault_core::biophysics::ProteinSolEvalOutcome>,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
     use pvault_core::biophysics::{
         PROTEIN_SOL_LOW_THRESHOLD, PROTEIN_SOL_MIN_RESIDUES, PROTEIN_SOL_POP_AVG_SCALED,
-        SEG_APPLICABILITY_MIN_ENTROPY_BITS,
+        ProteinSolEvalOutcome, SEG_APPLICABILITY_MIN_ENTROPY_BITS,
     };
 
     let cat = ConstructDiagnosticCategory::BufferAndIsoelectric;
@@ -1626,15 +1657,19 @@ fn append_cytosolic_protein_sol_diagnostics(
         return;
     }
     let Some(score) = chain.protein_sol_score else {
-        let msg = if let Some(entropy_bits) = low_complexity_entropy_bits {
-            format!(
-                "Extreme low-complexity/homopolymer composition (Wootton–Federhen 20-AA Shannon entropy H = {entropy_bits:.2} bits < {SEG_APPLICABILITY_MIN_ENTROPY_BITS:.2} bits applicability floor); E. coli globular Protein-Sol (Hebditch et al., 2017) solubility prediction skipped."
-            )
-        } else {
-            format!(
-                "Mature polypeptide canonical length ({} aa) is below the Protein-Sol minimum ({PROTEIN_SOL_MIN_RESIDUES} aa); cytosolic expression solubility prediction skipped.",
+        let msg = match protein_sol_outcome {
+            Some(ProteinSolEvalOutcome::SkippedLowComplexity {
+                shannon_entropy_bits,
+            }) => format!(
+                "Extreme low-complexity/homopolymer composition (Wootton–Federhen 20-AA Shannon entropy H = {shannon_entropy_bits:.2} bits < {SEG_APPLICABILITY_MIN_ENTROPY_BITS:.2} bits applicability floor); E. coli globular Protein-Sol (Hebditch et al., 2017) solubility prediction skipped."
+            ),
+            Some(ProteinSolEvalOutcome::SkippedTooShort { canonical_len }) => format!(
+                "Mature polypeptide canonical length ({canonical_len} aa) is below the Protein-Sol minimum ({PROTEIN_SOL_MIN_RESIDUES} aa); cytosolic expression solubility prediction skipped."
+            ),
+            None | Some(ProteinSolEvalOutcome::Scored(_)) => format!(
+                "Mature polypeptide length ({} aa) is below the Protein-Sol minimum ({PROTEIN_SOL_MIN_RESIDUES} aa); cytosolic expression solubility prediction skipped.",
                 chain.cleavage_profile.mature_len
-            )
+            ),
         };
         out.push(ConstructDiagnosticItemDto::for_chain_code(
             chain,
