@@ -1932,10 +1932,13 @@ fn has_already_solved_exact_shared_stem_in_hits(
     classes: &[Vec<usize>],
     per_chain_hits: &ChainStructuralHitCsr,
 ) -> bool {
-    if classes.is_empty() {
+    // Pure homomers (`classes.len() < 2`) must never short-circuit on a single-chain monomeric hit
+    // so `ResolvedTemplateCatalog` can still surface solved homooligomers (`INV-W4C-TEMPLATE-CATALOG-3`).
+    if classes.len() < 2 {
         return false;
     }
     let mut shared: Option<BTreeSet<[u8; 4]>> = None;
+    let mut stem_distinct_cids: BTreeMap<[u8; 4], BTreeSet<u32>> = BTreeMap::new();
     for c_indices in classes {
         let mut cls_solved: BTreeSet<[u8; 4]> = BTreeSet::new();
         for hit in per_chain_hits.hits_for_chain(c_indices[0]) {
@@ -1945,6 +1948,10 @@ fn has_already_solved_exact_shared_stem_in_hits(
                     parse_experimental_pdb_id_4(hit_raw_accession_source(hit), hit.chain_id)
             {
                 cls_solved.insert(pdb_id);
+                stem_distinct_cids
+                    .entry(pdb_id)
+                    .or_default()
+                    .insert(hit.chain_id);
             }
         }
         shared = Some(match shared {
@@ -1955,7 +1962,13 @@ fn has_already_solved_exact_shared_stem_in_hits(
             return false;
         }
     }
-    shared.is_some_and(|s| !s.is_empty())
+    shared.is_some_and(|stems| {
+        stems.iter().any(|pdb_id| {
+            stem_distinct_cids
+                .get(pdb_id)
+                .is_some_and(|cids| cids.len() >= classes.len())
+        })
+    })
 }
 
 fn select_permutation_invariant_catalog_stems(

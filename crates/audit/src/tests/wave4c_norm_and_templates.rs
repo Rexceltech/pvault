@@ -1323,3 +1323,159 @@ fn wave4c_r1_afdb_primary_monomer_with_homolog_hit_promotes_catalog_pdb() {
         Some("2SRC")
     );
 }
+
+fn build_2dim_monomer_collision_fixture(dir: &std::path::Path) -> VaultService<LocalMmapStorage> {
+    let mut paralog_bytes = SRC_LIKE_120.as_bytes().to_vec();
+    for (idx, b) in paralog_bytes.iter_mut().enumerate() {
+        if idx % 4 == 0 {
+            *b = if *b == b'L' { b'V' } else { b'L' };
+        }
+    }
+    let paralog_75 = String::from_utf8(paralog_bytes).expect("ascii");
+    let sto = format!(
+        "{}{}",
+        build_deep_stockholm_cluster("SRC_WT", "SRC_WT", SRC_LIKE_120, &[]),
+        build_deep_stockholm_cluster("SRC_PAR", "SRC_PAR", &paralog_75, &[]),
+    );
+    let p3d_chains = vec![
+        make_experimental_p3d_chain(
+            "1MON_A",
+            Some("1MON_A"),
+            SRC_LIKE_120,
+            1.2,
+            [0.0; 3],
+            Vec::new(),
+            Vec::new(),
+        ),
+        make_experimental_p3d_chain(
+            "2DIM_A",
+            Some("SRC_WT"),
+            SRC_LIKE_120,
+            1.6,
+            [0.0; 3],
+            Vec::new(),
+            Vec::new(),
+        ),
+        make_experimental_p3d_chain(
+            "2DIM_B",
+            Some("SRC_WT"),
+            SRC_LIKE_120,
+            1.6,
+            [0.0, 5.0, 0.0],
+            Vec::new(),
+            Vec::new(),
+        ),
+        make_experimental_p3d_chain(
+            "3HET_A",
+            Some("SRC_WT"),
+            SRC_LIKE_120,
+            1.6,
+            [0.0; 3],
+            Vec::new(),
+            Vec::new(),
+        ),
+        make_experimental_p3d_chain(
+            "3HET_B",
+            Some("SRC_PAR"),
+            &paralog_75,
+            1.6,
+            [0.0, 5.0, 0.0],
+            Vec::new(),
+            Vec::new(),
+        ),
+    ];
+    build_service_with_sto_and_p3d(dir, &sto, p3d_chains)
+}
+
+#[test]
+fn wave4c_r2_homodimer_and_close_paralog_monomer_hit_still_discover_dimers() {
+    let tmp = tempfile::tempdir().expect("tempdir r2-2dim");
+    let svc = build_2dim_monomer_collision_fixture(tmp.path());
+    let cid_1mon = svc
+        .structure_vault()
+        .expect("p3d")
+        .resolve_primary_chain_id_for_selector("1MON_A")
+        .expect("1MON_A")
+        .get();
+    let mut paralog_bytes = SRC_LIKE_120.as_bytes().to_vec();
+    for (idx, b) in paralog_bytes.iter_mut().enumerate() {
+        if idx % 4 == 0 {
+            *b = if *b == b'L' { b'V' } else { b'L' };
+        }
+    }
+    let paralog_75 = String::from_utf8(paralog_bytes).expect("ascii");
+    let cases = [
+        (
+            "homodimer",
+            format!(">WT_1\n{SRC_LIKE_120}\n>WT_2\n{SRC_LIKE_120}\n"),
+            100u8,
+            "2DIM",
+        ),
+        (
+            "single_chain_collision_heterodimer",
+            format!(">WT\n{SRC_LIKE_120}\n>PAR\n{paralog_75}\n"),
+            96u8,
+            "3HET",
+        ),
+    ];
+    for (case_name, fasta, second_pct_id, expected_pdb) in cases {
+        let parsed = parse_audit_chains_tolerant(&fasta);
+        let q = ConstructAuditQuery::new(&fasta);
+        let search = crate::AuditSvc(&svc)
+            .search_audit_chain_clusters(&parsed.chains, &[], None, None, q.pass_mode, None)
+            .expect("search");
+        let mut mono_only_hits = ChainStructuralHitCsr::with_chain_capacity(2);
+        mono_only_hits.push_chain_hits(vec![mk_homolog_hit(
+            cid_1mon, "1MON_A", 100, 100, 118, 0.99,
+        )]);
+        mono_only_hits.push_chain_hits(vec![mk_homolog_hit(
+            cid_1mon,
+            "1MON_A",
+            second_pct_id,
+            100,
+            118,
+            0.99,
+        )]);
+        let modes = [
+            crate::chain_eval::ChainAuditExecutionMode::FullProtein,
+            crate::chain_eval::ChainAuditExecutionMode::FullProtein,
+        ];
+        let rep = crate::AuditSvc(&svc)
+            .build_construct_audit_report_core(crate::AuditCoreInput {
+                parsed_chains: &parsed.chains,
+                eval_chains: &parsed.chains,
+                cargo_chains: &parsed.chains,
+                cargo_offsets_in_eval: &[0, 0],
+                cassette_strip_kinds: &[
+                    crate::chain_eval::frames::CassetteStripKind::None,
+                    crate::chain_eval::frames::CassetteStripKind::None,
+                ],
+                builtin_fusions: &[None, None],
+                chain_modes: &modes,
+                primary_clusters: &search.clusters,
+                exact_member_anchors: &search.exact_member_anchors,
+                primary_bundles: &[],
+                per_chain_hits: &mono_only_hits,
+                paired_msa: None,
+                precomputed_paired: None,
+                query: &q,
+                explicit_cid: None,
+                seeded_unique_member_sid: None,
+            })
+            .expect("core report");
+        assert_eq!(
+            rep.novelty_status,
+            ConstructNoveltyStatus::AlreadySolved,
+            "{case_name} must discover {expected_pdb} as AlreadySolved instead of short-circuiting on 1MON_A"
+        );
+        let top_asm = rep
+            .shared_pdb_assemblies
+            .first()
+            .expect("shared dimer assembly");
+        assert_eq!(
+            top_asm.pdb_id, expected_pdb,
+            "{case_name} must rank {expected_pdb} #1"
+        );
+        assert_eq!(top_asm.subunit_mappings.len(), 2);
+    }
+}
