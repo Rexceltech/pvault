@@ -619,7 +619,7 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
             });
         });
 
-        c.bench_function("asr_reconstruct_root_blosum62", |b| {
+        c.bench_function("asr_reconstruct_root_lg", |b| {
             common::ensure_rayon_pool();
             let fx = seed_multi_thread_phylo_fixture();
             b.iter(|| {
@@ -627,14 +627,14 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
                     .phylo_tree
                     .reconstruct_ancestral_node(
                         black_box(fx.root_nid),
-                        black_box(AsrSubstitutionModel::Blosum62Empirical),
+                        black_box(AsrSubstitutionModel::LgEmpirical),
                     )
                     .expect("reconstruct_ancestral_node root");
                 black_box(asr.mean_posterior_prob)
             });
         });
 
-        c.bench_function("asr_reconstruct_descendant_blosum62", |b| {
+        c.bench_function("asr_reconstruct_descendant_lg", |b| {
             common::ensure_rayon_pool();
             let fx = seed_multi_thread_phylo_fixture();
             b.iter(|| {
@@ -642,7 +642,7 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
                     .phylo_tree
                     .reconstruct_ancestral_node(
                         black_box(fx.desc_nid),
-                        black_box(AsrSubstitutionModel::Blosum62Empirical),
+                        black_box(AsrSubstitutionModel::LgEmpirical),
                     )
                     .expect("reconstruct_ancestral_node descendant");
                 black_box(asr.mean_posterior_prob)

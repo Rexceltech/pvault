@@ -33,7 +33,7 @@ fn test_cli_subcommands_and_output_format_niche() {
         "--cluster-id",
         "0",
         "--model",
-        "blosum62",
+        "lg",
     ])
     .unwrap();
     assert!(matches!(cli_asr.command, Commands::Asr(_)));

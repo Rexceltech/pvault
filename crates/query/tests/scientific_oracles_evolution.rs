@@ -16,7 +16,7 @@ use pvault_core::simd::a3m_match_identity_pct;
 use pvault_core::types::{CentroidCol0, ClusterId, Percentage, Residue, SeqId, TopologyMode};
 use pvault_query::colabfold::{extract_accession_numeric_id, resolve_operon_numeric_id};
 use pvault_query::reader::tree::asr::{
-    AsrSubstitutionModel, asr_rate_matrix_and_stationary_probs, build_asr_gamma4_transition_matrix,
+    AsrSubstitutionModel, GAMMA4_ALPHA1_RATES, asr_rate_matrix_and_stationary_probs,
     build_asr_transition_matrix,
 };
 use pvault_query::reader::tree::nj_upgma::{
@@ -390,7 +390,6 @@ fn test_asr1_asr2_lg_wag_rate_matrices_and_gamma4() {
     for model in [
         AsrSubstitutionModel::LgEmpirical,
         AsrSubstitutionModel::WagEmpirical,
-        AsrSubstitutionModel::Blosum62Empirical,
         AsrSubstitutionModel::UniformJukesCantor,
     ] {
         let (q, pi) = asr_rate_matrix_and_stationary_probs(model);
@@ -420,14 +419,13 @@ fn test_asr1_asr2_lg_wag_rate_matrices_and_gamma4() {
         );
 
         for t in [0.05f32, 0.50, 1.50] {
-            let p_single = build_asr_transition_matrix(model, t);
-            let p_gamma4 = build_asr_gamma4_transition_matrix(model, t);
-            for mat in [&p_single, &p_gamma4] {
+            for &rate in &GAMMA4_ALPHA1_RATES {
+                let mat = build_asr_transition_matrix(model, t * rate);
                 for (a, row) in mat.iter().enumerate() {
                     let s: f32 = row.iter().sum();
                     assert!(
                         (s - 1.0).abs() < 1e-5,
-                        "{model:?} transition row {a} sum {s} != 1.0 at t={t}"
+                        "{model:?} transition row {a} sum {s} != 1.0 at t={t}, rate={rate}"
                     );
                     for (b, &p_ab) in row.iter().enumerate() {
                         assert!(p_ab >= 0.0);
@@ -827,94 +825,418 @@ fn build_3taxon_asr_test_tree() -> PhylogeneticTree {
 
 #[test]
 fn test_f64_felsenstein_marginal_asr_reference_oracle() {
-    // Independent double-precision (f64) Felsenstein upward-downward marginal ASR reference
-    // on a 3-taxon tree: Root(4) -> L0 (t0 = 0.20) and Internal(3, t3 = 0.15) -> (L1: t1 = 0.10, L2: t2 = 0.12)
+    // Independent double-precision (f64) Yang (1994, 1995) site-level discrete Gamma_4
+    // Felsenstein upward-downward marginal ASR reference on a 3-taxon tree:
+    // Root(4) -> L0 (t0 = 0.20) and Internal(3, t3 = 0.15) -> (L1: t1 = 0.10, L2: t2 = 0.12)
     // Column 0: L0 = W, L1 = W, L2 = F; Column 1: L0 = I, L1 = V, L2 = L.
     let tree = build_3taxon_asr_test_tree();
 
-    let model = AsrSubstitutionModel::LgEmpirical;
-    let (_, pi) = asr_rate_matrix_and_stationary_probs(model);
-    let p_t0 = build_asr_gamma4_transition_matrix(model, 0.20);
-    let p_t1 = build_asr_gamma4_transition_matrix(model, 0.10);
-    let p_t2 = build_asr_gamma4_transition_matrix(model, 0.12);
-    let p_t3 = build_asr_gamma4_transition_matrix(model, 0.15);
+    for model in [
+        AsrSubstitutionModel::LgEmpirical,
+        AsrSubstitutionModel::WagEmpirical,
+    ] {
+        let (_, pi) = asr_rate_matrix_and_stationary_probs(model);
+        let root_asr = tree
+            .reconstruct_ancestral_node(TreeNodeId::new(4).unwrap(), model)
+            .unwrap();
+        let int_asr = tree
+            .reconstruct_ancestral_node(TreeNodeId::new(3).unwrap(), model)
+            .unwrap();
+        let leaf_asr = tree
+            .reconstruct_ancestral_node(TreeNodeId::new(1).unwrap(), model)
+            .unwrap();
 
-    let root_asr = tree
-        .reconstruct_ancestral_node(TreeNodeId::new(4).unwrap(), model)
-        .unwrap();
-    let int_asr = tree
-        .reconstruct_ancestral_node(TreeNodeId::new(3).unwrap(), model)
-        .unwrap();
+        for (col_idx, (l0_res, l1_res, l2_res)) in [
+            (
+                Residue::W.as_usize(),
+                Residue::W.as_usize(),
+                Residue::F.as_usize(),
+            ),
+            (
+                Residue::I.as_usize(),
+                Residue::V.as_usize(),
+                Residue::L.as_usize(),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let leaf_reg = |p: f32| f64::from(p) + 1e-6 * (1.0 - f64::from(p));
+            let mut post_root = [0.0f64; 20];
+            let mut post_n3 = [0.0f64; 20];
+            let mut post_l1 = [0.0f64; 20];
 
-    for (col_idx, (l0_res, l1_res, l2_res)) in [
-        (
-            Residue::W.as_usize(),
-            Residue::W.as_usize(),
-            Residue::F.as_usize(),
-        ),
-        (
-            Residue::I.as_usize(),
-            Residue::V.as_usize(),
-            Residue::L.as_usize(),
-        ),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let leaf_reg = |p: f32| f64::from(p) + 1e-6 * (1.0 - f64::from(p));
-        let mut l_node3 = [0.0f64; 20];
-        for a in 0..20 {
-            l_node3[a] = leaf_reg(p_t1[a][l1_res]) * leaf_reg(p_t2[a][l2_res]);
+            // True site-level Yang (1994) Gamma_4: integrate joint likelihoods across rate categories k = 0..4
+            for &rate in &GAMMA4_ALPHA1_RATES {
+                let p_t0 = build_asr_transition_matrix(model, 0.20 * rate);
+                let p_t1 = build_asr_transition_matrix(model, 0.10 * rate);
+                let p_t2 = build_asr_transition_matrix(model, 0.12 * rate);
+                let p_t3 = build_asr_transition_matrix(model, 0.15 * rate);
+
+                let mut l_node3 = [0.0f64; 20];
+                for a in 0..20 {
+                    l_node3[a] = leaf_reg(p_t1[a][l1_res]) * leaf_reg(p_t2[a][l2_res]);
+                }
+                for r in 0..20 {
+                    let sum_n3: f64 = (0..20).map(|a| f64::from(p_t3[r][a]) * l_node3[a]).sum();
+                    post_root[r] += 0.25 * pi[r] * leaf_reg(p_t0[r][l0_res]) * sum_n3;
+                }
+                let mut u_n3 = [0.0f64; 20];
+                for a in 0..20 {
+                    u_n3[a] = (0..20)
+                        .map(|r| pi[r] * leaf_reg(p_t0[r][l0_res]) * f64::from(p_t3[r][a]))
+                        .sum();
+                    post_n3[a] += 0.25 * u_n3[a] * l_node3[a];
+                }
+                for b in 0..20 {
+                    let u_l1: f64 = (0..20)
+                        .map(|a| u_n3[a] * leaf_reg(p_t2[a][l2_res]) * f64::from(p_t1[a][b]))
+                        .sum();
+                    let l_leaf = if b == l1_res { 1.0 } else { 1e-6 };
+                    post_l1[b] += 0.25 * u_l1 * l_leaf;
+                }
+            }
+
+            // Exact site likelihood invariant: sum_a P(X_v = a, D_c) must match across root, internal, and leaf
+            let sum_root: f64 = post_root.iter().sum();
+            let sum_n3: f64 = post_n3.iter().sum();
+            let sum_l1: f64 = post_l1.iter().sum();
+            assert!((sum_root - sum_n3).abs() / sum_root < 1e-5);
+            assert!((sum_root - sum_l1).abs() / sum_root < 1e-5);
+
+            for (label, asr_call, raw_post) in [
+                ("root", &root_asr.columns[col_idx], &post_root),
+                ("internal_n3", &int_asr.columns[col_idx], &post_n3),
+                ("leaf_l1", &leaf_asr.columns[col_idx], &post_l1),
+            ] {
+                let norm: f64 = raw_post.iter().sum();
+                let (exp_idx, exp_val) = raw_post
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &v)| (i, v / norm))
+                    .max_by(|a, b| a.1.total_cmp(&b.1))
+                    .unwrap();
+                assert_eq!(
+                    asr_call.residue,
+                    Residue::from_u8(u8::try_from(exp_idx).unwrap()),
+                    "{model:?} {label} col {col_idx} residue mismatch"
+                );
+                assert!(
+                    (f64::from(asr_call.posterior_prob) - exp_val).abs() < 1e-4,
+                    "{model:?} {label} col {col_idx} posterior diverged: {} vs {exp_val}",
+                    asr_call.posterior_prob
+                );
+            }
         }
-        let mut post_root = [0.0f64; 20];
-        for r in 0..20 {
-            let sum_n3: f64 = (0..20).map(|a| f64::from(p_t3[r][a]) * l_node3[a]).sum();
-            post_root[r] = pi[r] * leaf_reg(p_t0[r][l0_res]) * sum_n3;
+    }
+}
+
+#[test]
+fn test_p0_2_felsenstein_pulley_principle_rerooting_and_subdivision_under_gamma4() {
+    // Unrooted 4-leaf tree: (L0:0.15, L1:0.20) -- A --[0.30]-- B -- (L2:0.25, L3:0.10)
+    // Leaves: col0 = (W, Y, F, F), col1 = (I, V, L, M), col2 = (A, A, A, A)
+    // Placing the root on the internal edge A-B at (0.05, 0.25) vs (0.25, 0.05) vs on L0's edge
+    // at (0.04, 0.11) MUST yield identical site-level Gamma_4 posteriors at nodes A and B (< 1e-4).
+    let slab = vec![
+        Residue::W.as_u8(),
+        Residue::I.as_u8(),
+        Residue::A.as_u8(), // L0
+        Residue::Y.as_u8(),
+        Residue::V.as_u8(),
+        Residue::A.as_u8(), // L1
+        Residue::F.as_u8(),
+        Residue::L.as_u8(),
+        Residue::A.as_u8(), // L2
+        Residue::F.as_u8(),
+        Residue::M.as_u8(),
+        Residue::A.as_u8(), // L3
+    ];
+    let make_tree = |nodes: Vec<TreeNode>, root_id: u16| PhylogeneticTree {
+        cluster_id: ClusterId::new(0).unwrap(),
+        algorithm: TreeAlgorithm::NeighborJoining,
+        metric: EvolutionaryDistanceMetric::KimuraProtein,
+        total_active_seqs: 4,
+        sampled_leaf_count: 4,
+        centroid_len: 3,
+        root: TreeNodeId::new(root_id),
+        nodes,
+        postorder_leaves: (0..4).map(|i| TreeNodeId::new(i).unwrap()).collect(),
+        leaf_member_offsets: vec![0, 1, 2, 3, 4],
+        leaf_member_seq_ids: vec![0, 1, 2, 3],
+        newick: String::new(),
+        leaf_projection_slab: slab.clone(),
+        centroid_residues: vec![Residue::W, Residue::I, Residue::A],
+    };
+
+    // Rooting 1: Root(6) splits A(4)-B(5) into (0.05, 0.25)
+    let tree_r1 = make_tree(
+        vec![
+            make_test_leaf_node(0, 4, 0.15, 0.20, "L0"),
+            make_test_leaf_node(1, 4, 0.20, 0.25, "L1"),
+            make_test_leaf_node(2, 5, 0.25, 0.50, "L2"),
+            make_test_leaf_node(3, 5, 0.10, 0.35, "L3"),
+            make_test_internal_node(4, Some(6), 0, 1, 0.05), // Node A
+            make_test_internal_node(5, Some(6), 2, 3, 0.25), // Node B
+            make_test_internal_node(6, None, 4, 5, 0.0),     // Root
+        ],
+        6,
+    );
+
+    // Rooting 2: Root(6) splits A(4)-B(5) into (0.25, 0.05)
+    let tree_r2 = make_tree(
+        vec![
+            make_test_leaf_node(0, 4, 0.15, 0.40, "L0"),
+            make_test_leaf_node(1, 4, 0.20, 0.45, "L1"),
+            make_test_leaf_node(2, 5, 0.25, 0.30, "L2"),
+            make_test_leaf_node(3, 5, 0.10, 0.15, "L3"),
+            make_test_internal_node(4, Some(6), 0, 1, 0.25), // Node A
+            make_test_internal_node(5, Some(6), 2, 3, 0.05), // Node B
+            make_test_internal_node(6, None, 4, 5, 0.0),     // Root
+        ],
+        6,
+    );
+
+    // Rooting 3: Root(6) placed on leaf L0's edge (0.04 to L0, 0.11 to A(4); A(4) -> L1(0.20), B(5, 0.30))
+    let tree_r3 = make_tree(
+        vec![
+            make_test_leaf_node(0, 6, 0.04, 0.04, "L0"),
+            make_test_leaf_node(1, 4, 0.20, 0.31, "L1"),
+            make_test_leaf_node(2, 5, 0.25, 0.66, "L2"),
+            make_test_leaf_node(3, 5, 0.10, 0.51, "L3"),
+            make_test_internal_node(4, Some(6), 1, 5, 0.11), // Node A
+            make_test_internal_node(5, Some(4), 2, 3, 0.30), // Node B
+            make_test_internal_node(6, None, 0, 4, 0.0),     // Root on L0 branch
+        ],
+        6,
+    );
+
+    for model in [
+        AsrSubstitutionModel::LgEmpirical,
+        AsrSubstitutionModel::WagEmpirical,
+    ] {
+        for node_idx in [4_u16, 5_u16] {
+            let nid = TreeNodeId::new(node_idx).unwrap();
+            let a1 = tree_r1.reconstruct_ancestral_node(nid, model).unwrap();
+            let a2 = tree_r2.reconstruct_ancestral_node(nid, model).unwrap();
+            let a3 = tree_r3.reconstruct_ancestral_node(nid, model).unwrap();
+            for col in 0..3 {
+                assert_eq!(a1.columns[col].residue, a2.columns[col].residue);
+                assert_eq!(a1.columns[col].residue, a3.columns[col].residue);
+                assert!(
+                    (a1.columns[col].posterior_prob - a2.columns[col].posterior_prob).abs() < 1e-4,
+                    "Pulley Principle violated (r1 vs r2) for {model:?} node {node_idx} col {col}: {} vs {}",
+                    a1.columns[col].posterior_prob,
+                    a2.columns[col].posterior_prob
+                );
+                assert!(
+                    (a1.columns[col].posterior_prob - a3.columns[col].posterior_prob).abs() < 1e-4,
+                    "Pulley Principle violated (r1 vs r3) for {model:?} node {node_idx} col {col}: {} vs {}",
+                    a1.columns[col].posterior_prob,
+                    a3.columns[col].posterior_prob
+                );
+            }
         }
-        let root_norm: f64 = post_root.iter().sum();
-        for v in &mut post_root {
-            *v /= root_norm;
-        }
-        let (expected_root_idx, &expected_root_prob) = post_root
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
+    }
+}
+
+#[test]
+fn test_p0_2_gamma4_site_rate_posteriors_conserved_vs_rapidly_evolving() {
+    // 4-leaf tree with moderate-long branches (0.40 each):
+    // col 0 (conserved): W, W, W, W -> posterior weight MUST favor slow rate r_1 > r_4
+    // col 1 (rapidly evolving / divergent): A, W, D, K -> posterior weight MUST favor fast rate r_4 > r_1
+    let nodes = vec![
+        make_test_leaf_node(0, 4, 0.40, 0.80, "L0"),
+        make_test_leaf_node(1, 4, 0.40, 0.80, "L1"),
+        make_test_leaf_node(2, 5, 0.40, 0.80, "L2"),
+        make_test_leaf_node(3, 5, 0.40, 0.80, "L3"),
+        make_test_internal_node(4, Some(6), 0, 1, 0.40),
+        make_test_internal_node(5, Some(6), 2, 3, 0.40),
+        make_test_internal_node(6, None, 4, 5, 0.0),
+    ];
+    let slab = vec![
+        Residue::W.as_u8(),
+        Residue::A.as_u8(),
+        Residue::W.as_u8(),
+        Residue::W.as_u8(),
+        Residue::W.as_u8(),
+        Residue::D.as_u8(),
+        Residue::W.as_u8(),
+        Residue::K.as_u8(),
+    ];
+    let tree = PhylogeneticTree {
+        cluster_id: ClusterId::new(0).unwrap(),
+        algorithm: TreeAlgorithm::NeighborJoining,
+        metric: EvolutionaryDistanceMetric::KimuraProtein,
+        total_active_seqs: 4,
+        sampled_leaf_count: 4,
+        centroid_len: 2,
+        root: TreeNodeId::new(6),
+        nodes,
+        postorder_leaves: (0..4).map(|i| TreeNodeId::new(i).unwrap()).collect(),
+        leaf_member_offsets: vec![0, 1, 2, 3, 4],
+        leaf_member_seq_ids: vec![0, 1, 2, 3],
+        newick: String::new(),
+        leaf_projection_slab: slab,
+        centroid_residues: vec![Residue::W, Residue::A],
+    };
+
+    let w_conserved = tree
+        .site_gamma4_category_posteriors(
+            CentroidCol0::new(0).unwrap(),
+            AsrSubstitutionModel::LgEmpirical,
+        )
+        .unwrap();
+    let w_divergent = tree
+        .site_gamma4_category_posteriors(
+            CentroidCol0::new(1).unwrap(),
+            AsrSubstitutionModel::LgEmpirical,
+        )
+        .unwrap();
+    assert!((w_conserved.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+    assert!((w_divergent.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+    assert!(
+        w_conserved[0] > w_conserved[3],
+        "Conserved W column must assign higher weight to slow rate r_1 than r_4: {w_conserved:?}"
+    );
+    assert!(
+        w_divergent[3] > w_divergent[0],
+        "Divergent A/W/D/K column must assign higher weight to fast rate r_4 than r_1: {w_divergent:?}"
+    );
+}
+
+#[test]
+fn test_p0_5_ambiguous_non_canonical_leaves_do_not_bias_toward_tyrosine() {
+    // 3-taxon tree: L0 = A (branch 0.25), Internal(3) -> L1 = X (branch 0.01), L2 = U (branch 0.01).
+    // Previously `res.as_u8().min(19)` mapped X/U/B/Z/J/O to Residue::Y (19), causing two close
+    // ambiguous leaves to overwhelm L0=A and reconstruct Y with >0.99 posterior!
+    // After P0-5, X/U/B/Z/J/O map to AsrLeafColumnState::Uniform, so L0=A must be reconstructed cleanly.
+    for (ambig_a, ambig_b) in [
+        (Residue::X, Residue::U),
+        (Residue::B, Residue::Z),
+        (Residue::J, Residue::O),
+    ] {
+        let nodes = vec![
+            make_test_leaf_node(0, 4, 0.25, 0.25, "L0"),
+            make_test_leaf_node(1, 3, 0.01, 0.02, "L1"),
+            make_test_leaf_node(2, 3, 0.01, 0.02, "L2"),
+            make_test_internal_node(3, Some(4), 1, 2, 0.01),
+            make_test_internal_node(4, None, 0, 3, 0.0),
+        ];
+        let slab = vec![Residue::A.as_u8(), ambig_a.as_u8(), ambig_b.as_u8()];
+        let tree = PhylogeneticTree {
+            cluster_id: ClusterId::new(0).unwrap(),
+            algorithm: TreeAlgorithm::NeighborJoining,
+            metric: EvolutionaryDistanceMetric::KimuraProtein,
+            total_active_seqs: 3,
+            sampled_leaf_count: 3,
+            centroid_len: 1,
+            root: TreeNodeId::new(4),
+            nodes,
+            postorder_leaves: (0..3).map(|i| TreeNodeId::new(i).unwrap()).collect(),
+            leaf_member_offsets: vec![0, 1, 2, 3],
+            leaf_member_seq_ids: vec![0, 1, 2],
+            newick: String::new(),
+            leaf_projection_slab: slab,
+            centroid_residues: vec![Residue::A],
+        };
+        let asr_n3 = tree
+            .reconstruct_ancestral_node(
+                TreeNodeId::new(3).unwrap(),
+                AsrSubstitutionModel::LgEmpirical,
+            )
             .unwrap();
         assert_eq!(
-            root_asr.columns[col_idx].residue,
-            Residue::from_u8(u8::try_from(expected_root_idx).unwrap())
+            asr_n3.columns[0].residue,
+            Some(Residue::A),
+            "Ambiguous leaves ({ambig_a:?}, {ambig_b:?}) must NOT bias internal node toward Y (got {:?})",
+            asr_n3.columns[0].residue
         );
-        assert!(
-            (f64::from(root_asr.columns[col_idx].posterior_prob) - expected_root_prob).abs() < 1e-5,
-            "Root ASR posterior diverged from f64 reference at col {col_idx}: {} vs {expected_root_prob}",
-            root_asr.columns[col_idx].posterior_prob
-        );
+        assert!(asr_n3.columns[0].posterior_prob > 0.70);
+    }
+}
 
-        // Downward message from root to internal node 3
-        let mut post_n3 = [0.0f64; 20];
-        for a in 0..20 {
-            let msg_from_root: f64 = (0..20)
-                .map(|r| pi[r] * leaf_reg(p_t0[r][l0_res]) * f64::from(p_t3[r][a]))
-                .sum();
-            post_n3[a] = msg_from_root * l_node3[a];
+#[test]
+fn test_p0_3_bionj_16_leaf_caterpillar_and_balanced_permutation_invariance() {
+    // Verify exact additive branch recovery and permutation invariance on both 16-leaf caterpillar
+    // and 16-leaf balanced trees after fixing Gascuel (1997, Eq. 10) variance update.
+    let build_dist_16 = |edges: &[(usize, usize, f32)]| -> [[f32; 16]; 16] {
+        let n_graph = edges.iter().map(|&(u, v, _)| u.max(v) + 1).max().unwrap();
+        let mut adj = vec![Vec::new(); n_graph];
+        for &(u, v, w) in edges {
+            adj[u].push((v, w));
+            adj[v].push((u, w));
         }
-        let n3_norm: f64 = post_n3.iter().sum();
-        for v in &mut post_n3 {
-            *v /= n3_norm;
+        let mut mat = [[0.0_f32; 16]; 16];
+        for (src, row) in mat.iter_mut().enumerate() {
+            let mut dist = vec![-1.0_f32; n_graph];
+            dist[src] = 0.0;
+            let mut stack = vec![src];
+            while let Some(u) = stack.pop() {
+                for &(v, w) in &adj[u] {
+                    if dist[v] < 0.0 {
+                        dist[v] = dist[u] + w;
+                        stack.push(v);
+                    }
+                }
+            }
+            row.copy_from_slice(&dist[..16]);
         }
-        let (expected_n3_idx, &expected_n3_prob) = post_n3
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .unwrap();
-        assert_eq!(
-            int_asr.columns[col_idx].residue,
-            Residue::from_u8(u8::try_from(expected_n3_idx).unwrap())
-        );
-        assert!(
-            (f64::from(int_asr.columns[col_idx].posterior_prob) - expected_n3_prob).abs() < 1e-5,
-            "Internal node 3 ASR posterior diverged from f64 reference at col {col_idx}: {} vs {expected_n3_prob}",
-            int_asr.columns[col_idx].posterior_prob
-        );
+        mat
+    };
+
+    let names = [
+        "T00", "T01", "T02", "T03", "T04", "T05", "T06", "T07", "T08", "T09", "T10", "T11", "T12",
+        "T13", "T14", "T15",
+    ];
+    let mut cat_edges = vec![(0, 16, 0.1_f32), (1, 16, 0.1_f32)];
+    for i in 2..15 {
+        cat_edges.push((16 + i - 2, 16 + i - 1, 0.1_f32));
+        cat_edges.push((i, 16 + i - 1, 0.1_f32));
+    }
+    cat_edges.push((15, 29, 0.1_f32));
+    let cat_mat = build_dist_16(&cat_edges);
+
+    let mut bal_edges = Vec::new();
+    for i in 0..8 {
+        bal_edges.push((2 * i, 16 + i, 0.1_f32));
+        bal_edges.push((2 * i + 1, 16 + i, 0.1_f32));
+    }
+    for i in 0..4 {
+        bal_edges.push((16 + 2 * i, 24 + i, 0.1_f32));
+        bal_edges.push((16 + 2 * i + 1, 24 + i, 0.1_f32));
+    }
+    for i in 0..2 {
+        bal_edges.push((24 + 2 * i, 28 + i, 0.1_f32));
+        bal_edges.push((24 + 2 * i + 1, 28 + i, 0.1_f32));
+    }
+    bal_edges.push((28, 29, 0.1_f32));
+    let bal_mat = build_dist_16(&bal_edges);
+
+    let orders: [[usize; 16]; 3] = [
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+        [15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0],
+        [7, 0, 15, 3, 11, 8, 2, 14, 5, 12, 1, 9, 6, 13, 4, 10],
+    ];
+    for (label, mat, expected_total_len) in [
+        ("caterpillar_16", &cat_mat, 2.90_f32),
+        ("balanced_16", &bal_mat, 2.90_f32),
+    ] {
+        let mut ref_nwk: Option<String> = None;
+        for order in &orders {
+            let (mut nodes, mut slab) = build_permuted_distance_tree_inputs(&names, mat, order);
+            let root = assemble_neighbor_joining(&mut nodes, &mut slab, 16, 31);
+            ladderize_and_populate_distances(root, &mut nodes);
+            let total_len: f32 = nodes.iter().map(|n| n.branch_length).sum();
+            assert!(
+                (total_len - expected_total_len).abs() < 1e-4,
+                "{label} total branch length drifted: {total_len} vs {expected_total_len}"
+            );
+            let nwk = format_canonical_newick(root, &nodes);
+            if let Some(ref expected) = ref_nwk {
+                assert_eq!(&nwk, expected, "{label} permutation invariance broken");
+            } else {
+                ref_nwk = Some(nwk);
+            }
+        }
     }
 }

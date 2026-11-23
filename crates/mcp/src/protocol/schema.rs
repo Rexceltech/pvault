@@ -117,7 +117,7 @@ fn schema_inspect_cluster() -> Value {
                 },
                 "asr_model": {
                     "type": "string",
-                    "enum": ["blosum62", "jukes-cantor"],
+                    "enum": ["lg", "wag", "jukes-cantor"],
                     "description": "ASR."
                 },
                 "sdp_rules": { "type": "string", "description": "SDP e.g. '42=C,88=H'." },

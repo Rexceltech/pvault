@@ -159,7 +159,7 @@ pvault asr \
   --vault pfam_seed.pvault \
   --family PF00001 \
   --algorithm nj \
-  --model blosum62 \
+  --model lg \
   --node 0 \
   --json
 
