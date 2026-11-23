@@ -46,6 +46,7 @@ impl LddtInclusionRadius {
     serde::Serialize,
     serde::Deserialize,
 )]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum FoldSimilarityClass {
     /// $\text{TM} < 0.17$: indistinguishable from random unrelated chains.

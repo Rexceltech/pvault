@@ -2,6 +2,8 @@
 
 mod params;
 mod schema;
+#[cfg(feature = "schema")]
+pub mod schema_gen;
 #[cfg(test)]
 mod tests;
 

@@ -99,6 +99,7 @@ pub const SEG20_LOW_COMPLEXITY_SUM_Q10: i32 = 43_457;
 /// annotations from de novo von Heijne (1986) PSSM predictions (`size_of::<Option<_>>() == 1`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum SignalPeptideProvenance {
     Curated = 1,

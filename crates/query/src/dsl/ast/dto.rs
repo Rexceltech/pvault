@@ -89,6 +89,7 @@ const _: () = assert!(core::mem::size_of::<Option<FilterDescriptionPolicy>>() ==
 /// (`INV-DSL-FLOAT-PRECISION-1`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum FilterFloatPrecision {
     /// Evaluate and sort continuous-float columns uniformly on stored RAM quantized bins + `PVOVF1`
@@ -376,6 +377,7 @@ impl FilterPageRequest {
 /// so wire JSON emits top-level `"has_intact_n_term"` and `"has_intact_c_term"` booleans while
 /// modeling terminus intactness as a cohesive 2-bit domain carrier.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct TerminiFlagsDto {
     #[serde(default)]
     pub has_intact_n_term: bool,
@@ -402,6 +404,7 @@ impl From<TerminiFlagsDto> for pvault_core::types::SequenceTermini {
 
 /// Paginated sequence record materialized via `RoaringBitmap::select(rank)` with 1D biophysical metrics.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct FilteredSeqRecordDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault: Option<String>,
@@ -446,6 +449,7 @@ impl FilteredSeqRecordDto {
 
 /// Paginated cluster record materialized for `WHERE` filter queries with $\ge 1$ matching member sequence (`INV-WHERE-CLUSTER-PROJECTION-2`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct FilteredClusterRecordDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault: Option<String>,
@@ -519,6 +523,7 @@ impl MetadataFilterSpec {
 
 /// Taxon frequency entry used in metadata filter and cluster inspection summaries.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct TaxonCountDto {
     pub tax_id: u32,
     pub taxon_label: String,

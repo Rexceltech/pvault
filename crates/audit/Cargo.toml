@@ -13,6 +13,9 @@ workspace = true
 [lib]
 bench = false
 
+[features]
+schema = ["dep:schemars", "pvault-core/schema", "pvault-3d/schema", "pvault-storage/schema", "pvault-query/schema"]
+
 [[bench]]
 name = "audit_bench"
 harness = false
@@ -26,6 +29,7 @@ anyhow.workspace = true
 rayon.workspace = true
 roaring.workspace = true
 serde.workspace = true
+schemars = { workspace = true, optional = true }
 
 [dev-dependencies]
 criterion.workspace = true

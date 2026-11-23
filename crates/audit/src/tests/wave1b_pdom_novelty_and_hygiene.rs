@@ -1242,7 +1242,6 @@ fn wave1b_req5_unmodeled_cys_handshake_parity_and_rescue_none_needed() {
     let mut ch_resc = make_minimal_chain_dto(&base_seq);
     ch_resc.surface_audit = Some(ChainSurfaceAuditDto::default());
     ch_resc.construct_rescue = Some(ConstructRescueReportDto {
-        n_degron_audit: ch_resc.cleavage_profile.mature_n_degron.clone(),
         pross_rescue_mutations: Vec::new(),
         serp_patches: Vec::new(),
         rescue_note: None,

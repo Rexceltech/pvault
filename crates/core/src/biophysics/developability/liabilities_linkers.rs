@@ -45,6 +45,7 @@ pub fn find_longest_poly_gln_tract(residues: &[Residue]) -> Option<ConstructSpan
 
 /// Multi-domain fusion linker geometry, protease susceptibility, and 3D Euclidean strain audit (`RM-116`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct InterDomainLinkerAuditDto {
     pub span: ConstructSpan1,
     pub sequence: String,

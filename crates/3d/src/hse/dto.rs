@@ -605,6 +605,7 @@ pub struct SerpPatchDto<S = Construct> {
 /// via Global Moran's $I_{8\text{\AA}}$ (`INV-HOTSPOT-QUADRANT-ADT`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum SpatialConservationTier {
     /// Strong 3D spatial clustering ($I_{8\text{\AA}} \ge +0.35$): localized active-site pocket or core.
@@ -670,6 +671,11 @@ pub struct ResidueSpatialHotspot {
 
 /// Aggregate residue counts across the four `HotspotQuadrant` categories.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(
+    feature = "schema",
+    derive(schemars::JsonSchema),
+    schemars(rename = "HotspotQuadrantCountsDto")
+)]
 pub struct HotspotQuadrantCounts {
     pub surface_hotspot: u16,
     pub buried_core: u16,

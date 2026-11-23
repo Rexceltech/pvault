@@ -18,6 +18,7 @@ use std::sync::LazyLock;
 /// Closed biological/engineering category for [`CuratedMotifEntry`] and [`NamedMotifDto`] (`INV-DOMAIN-ADT-NICHE-0`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum MotifCategory {
     Catalytic = 1,
@@ -106,6 +107,7 @@ impl MotifCategory {
 /// Source tier within the embedded Named Motif Catalog (`INV-DOMAIN-ADT-NICHE-0`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum MotifCatalogSource {
     Curated = 1,

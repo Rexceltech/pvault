@@ -578,7 +578,6 @@ fn canary_p2_4_cropped_variant_mutations_strictly_full_expressed_1based() {
         ..ChainSurfaceAuditDto::default()
     };
     let rescue = pvault_query::service::ConstructRescueReportDto {
-        n_degron_audit: pvault_core::biophysics::evaluate_n_degron_audit(&raw),
         pross_rescue_mutations: vec![pvault_3d::ProssRescueMutationDto {
             position_1based: cpos(31),
             wt_aa: 'F',

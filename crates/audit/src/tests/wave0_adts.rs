@@ -16,9 +16,7 @@ use pvault_core::biophysics::{
     MembraneNTermTopology, SignalPeptideProvenance, compute_soluble_core_crop,
     evaluate_cleavage_and_mature_profile,
 };
-use pvault_core::types::{
-    CentroidCol0, CentroidCol1, EntropyBin, PolypeptideSlice, Residue, TopologyMode,
-};
+use pvault_core::types::{CentroidCol1, EntropyBin, PolypeptideSlice, Residue, TopologyMode};
 use pvault_query::reader::{VaultReader, ViolationSeverityTier};
 use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::writer::{IngestCluster, IngestMember, VaultWriter};
@@ -360,7 +358,6 @@ fn wave0_biology_topology_and_antibody_ig_v_single_authority() {
 #[test]
 fn wave0_outcomes_clade_unaligned_mismatch_never_carries_violations() {
     let fake_violation = ConstructColumnViolationDto {
-        centroid_col: CentroidCol0::new(11).expect("11"),
         centroid_col_1based: CentroidCol1::new(12).expect("12"),
         query_pos_1based: Some(cpos(12)),
         conserved_residue: "H".to_owned(),
@@ -430,7 +427,6 @@ fn wave0_outcomes_clade_unaligned_mismatch_never_carries_violations() {
 #[test]
 fn wave0_outcomes_cropped_low_diversity_preserves_reconciled_cluster_homologs() {
     let fake_violation = ConstructColumnViolationDto {
-        centroid_col: CentroidCol0::new(11).expect("11"),
         centroid_col_1based: CentroidCol1::new(12).expect("12"),
         query_pos_1based: Some(cpos(12)),
         conserved_residue: "H".to_owned(),

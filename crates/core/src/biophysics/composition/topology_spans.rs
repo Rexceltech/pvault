@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 /// (`size_of::<Option<TopologySpanKind>>() == 1`, `INV-DOMAIN-ADT-NICHE-0`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum TopologySpanKind {
     TransmembraneHelix = 1,
@@ -31,6 +32,7 @@ const _: () = assert!(core::mem::size_of::<Option<TopologySpanKind>>() == 1);
 /// `INV-CC-HARBURY-OLIGOMER-STUTTER-2`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum CoiledCoilOligomerState {
     ParallelDimer = 1,
@@ -62,6 +64,7 @@ pub const IDR_UNION_GAP_BRIDGE_RESIDUES: u16 = 3;
 /// (`size_of::<Option<DisorderSpanProvenance>>() == 1`, `INV-DOMAIN-ADT-NICHE-0`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum DisorderSpanProvenance {
     /// Verified disordered by 3D evidence (AFDB `pLDDT < 50` + zero LR contacts, or experimental
     /// PDB proportional `PV3DGAP1` internal missing density / `SEQRES` terminal overhang / extreme B-factor loop).
@@ -89,6 +92,7 @@ impl DisorderSpanProvenance {
 /// 1-based closed residue interval `span` (`ConstructSpan1`) merged across adjacent or overlapping
 /// windows of the same [`TopologySpanKind`] (and same [`DisorderSpanProvenance`] for IDRs).
 #[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct TopologySpanDto {
     pub kind: TopologySpanKind,
     pub span: ConstructSpan1,

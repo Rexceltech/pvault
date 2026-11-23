@@ -901,7 +901,6 @@ fn wave4a_req3_twilight_zone_and_shallow_mi_apc_gate() {
     // MUST also degrade to ShallowClade(TwilightZoneShallowClade).
     let fake_viol = ConstructColumnViolationDto {
         query_pos_1based: Some(super::fixtures::cpos(5)),
-        centroid_col: CentroidCol0::new(4).unwrap(),
         centroid_col_1based: pvault_core::types::CentroidCol1::new(5).unwrap(),
         conserved_residue: "W".to_owned(),
         actual_residue: Some("P".to_owned()),

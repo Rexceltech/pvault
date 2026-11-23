@@ -673,6 +673,7 @@ pub const fn quantize_resolution_bin(res_hundredths: u16) -> u8 {
 /// Compact 16-bin distribution summary and quantile triad (`p5`, `p50`, `p95`) for UI filter slider
 /// sparklines (`INV-HIST-SPARKLINE-MCP-BOUND-5`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ColumnDistributionSummaryDto {
     pub column_name: String,
     pub sample_count: u16,

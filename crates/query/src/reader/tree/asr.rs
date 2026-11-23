@@ -11,6 +11,7 @@ use std::sync::LazyLock;
 /// Closed substitution rate model for Ancestral Sequence Reconstruction (`Option<AsrSubstitutionModel>` is 1 byte).
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum AsrSubstitutionModel {
     /// Le & Gascuel (2008) empirical maximum-likelihood amino acid replacement matrix (`LG`).
     #[default]
@@ -90,6 +91,7 @@ impl core::str::FromStr for AsrSubstitutionModel {
 /// Closed posterior confidence classification for an ancestral column call (`Option<AncestralAmbiguity>` is 1 byte).
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum AncestralAmbiguity {
     /// Posterior probability $P \ge 0.80$.
     #[default]
@@ -128,6 +130,7 @@ const _: () = {
 
 /// Marginal empirical Bayesian reconstruction at a single centroid column.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct AncestralColumnCall {
     pub col: CentroidCol0,
     /// `None` when Fitch indel parsimony determines the ancestor is deleted at this centroid column.
@@ -140,6 +143,11 @@ pub struct AncestralColumnCall {
 
 /// Complete Ancestral Sequence Reconstruction (`ASR`) at an internal or leaf `TreeNodeId`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(
+    feature = "schema",
+    derive(schemars::JsonSchema),
+    schemars(rename = "AncestorReconstructionDto")
+)]
 pub struct AncestralNodeReconstruction {
     pub node_id: TreeNodeId,
     pub model: AsrSubstitutionModel,

@@ -18,7 +18,9 @@ use pvault_query::reader::{
     ColumnEpistasisReport, ConstructBatchRankEntry, ConstructFitnessSummary, EpistasisGatingMode,
     WindowedDmsReport,
 };
-use pvault_query::service::{ConstructRescueReportDto, ProssRescueMutationDto, SerpPatchDto};
+use pvault_query::service::ConstructRescueReportDto;
+#[cfg(test)]
+use pvault_query::service::ProssRescueMutationDto;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -162,43 +164,6 @@ impl From<NDegronAuditDto> for McpNDegronAuditWire {
             eukaryotic_post_sumo_flush: d.eukaryotic_post_sumo_flush,
             tev_3c_gly_ser_scar_rescues: d.tev_3c_gly_ser_scar_rescues,
             recommendation: (!d.recommendation.is_empty()).then_some(d.recommendation),
-        }
-    }
-}
-
-/// Typed wire mirror of [`ConstructRescueReportDto`] omitting duplicate `n_degron_audit`
-/// (canonical N-degron audit lives in `cleavage_profile.mature_n_degron`, `INV-MCP-WIRE-PRIORITY-7`).
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub(super) struct McpConstructRescueWire {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(super) pross_rescue_mutations: Vec<ProssRescueMutationDto>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(super) serp_patches: Vec<SerpPatchDto>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) rescue_note: Option<String>,
-}
-
-impl McpConstructRescueWire {
-    /// Returns `true` iff all wire-serialized rescue fields are empty so `"construct_rescue": {}`
-    /// can never appear on the MCP wire (`INV-W5A-MCP-WIRE-3`).
-    #[inline]
-    #[must_use]
-    pub(super) fn is_empty(&self) -> bool {
-        self.pross_rescue_mutations.is_empty()
-            && self.serp_patches.is_empty()
-            && self
-                .rescue_note
-                .as_deref()
-                .is_none_or(|s| s.trim().is_empty())
-    }
-}
-
-impl From<ConstructRescueReportDto> for McpConstructRescueWire {
-    fn from(r: ConstructRescueReportDto) -> Self {
-        Self {
-            pross_rescue_mutations: r.pross_rescue_mutations,
-            serp_patches: r.serp_patches,
-            rescue_note: r.rescue_note.filter(|s| !s.trim().is_empty()),
         }
     }
 }
@@ -471,7 +436,7 @@ pub(super) struct McpChainViabilityWire {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) surface_audit: Option<ChainSurfaceAuditDto>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) construct_rescue: Option<McpConstructRescueWire>,
+    pub(super) construct_rescue: Option<ConstructRescueReportDto>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) epistasis_gating_mode: Option<EpistasisGatingMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -532,8 +497,7 @@ impl From<ChainViabilityDto> for McpChainViabilityWire {
             surface_audit: c.surface_audit,
             construct_rescue: c
                 .construct_rescue
-                .map(McpConstructRescueWire::from)
-                .filter(|r| !r.is_empty()),
+                .and_then(|mut r| (!r.normalize_and_is_wire_empty()).then_some(r)),
             epistasis_gating_mode: c.epistasis_gating_mode,
             epistasis: c.epistasis,
         }
@@ -1225,7 +1189,7 @@ fn compact_chain_stage1b(ch: &mut McpChainViabilityWire, is_single_chain: bool) 
     if ch
         .construct_rescue
         .as_ref()
-        .is_some_and(McpConstructRescueWire::is_empty)
+        .is_some_and(ConstructRescueReportDto::is_wire_empty)
     {
         ch.construct_rescue = None;
     }
@@ -2099,7 +2063,7 @@ mod tests {
     }
 
     #[test]
-    fn provenance_enum_serde_wire_strings_match_ts_contracts_and_as_str() {
+    fn provenance_enum_serde_wire_strings_match_as_str() {
         use pvault_audit::CofactorProvenance;
         use pvault_core::biophysics::DisorderSpanProvenance;
         use pvault_core::types::CofactorClass;
@@ -2182,7 +2146,6 @@ mod tests {
 
         let mut report = make_stage2_test_report();
         report.chains[0].construct_rescue = Some(ConstructRescueReportDto {
-            n_degron_audit: report.chains[0].cleavage_profile.mature_n_degron.clone(),
             pross_rescue_mutations: Vec::new(),
             serp_patches: Vec::new(),
             rescue_note: Some("Rescue note".to_owned()),
@@ -2377,10 +2340,6 @@ mod tests {
 
         let mut base_report = make_stage2_test_report();
         base_report.chains[0].construct_rescue = Some(ConstructRescueReportDto {
-            n_degron_audit: base_report.chains[0]
-                .cleavage_profile
-                .mature_n_degron
-                .clone(),
             pross_rescue_mutations: (1..=4u16)
                 .map(|i| ProssRescueMutationDto {
                     position_1based: ConstructPos1::new(i * 10).unwrap(),
@@ -2700,7 +2659,6 @@ mod tests {
             surf.template_source = Some(pvault_core::types::StructureSource::WwPdb);
         }
         report.chains[0].construct_rescue = Some(ConstructRescueReportDto {
-            n_degron_audit: report.chains[0].cleavage_profile.mature_n_degron.clone(),
             pross_rescue_mutations: (1..=8u16)
                 .map(|i| ProssRescueMutationDto {
                     position_1based: ConstructPos1::new(i * 5).unwrap(),
@@ -3227,7 +3185,6 @@ mod tests {
         // Stage 0: empty construct_rescue (no mutations, no SERp patches, no/blank rescue_note)
         for note in [None, Some(String::new()), Some("   ".to_owned())] {
             rep.chains[0].construct_rescue = Some(ConstructRescueReportDto {
-                n_degron_audit: rep.chains[0].cleavage_profile.mature_n_degron.clone(),
                 pross_rescue_mutations: Vec::new(),
                 serp_patches: Vec::new(),
                 rescue_note: note,
@@ -3244,7 +3201,6 @@ mod tests {
 
         // Stage 1b: note-only construct_rescue becomes empty when Stage 1b clears rescue_note -> omitted!
         rep.chains[0].construct_rescue = Some(ConstructRescueReportDto {
-            n_degron_audit: rep.chains[0].cleavage_profile.mature_n_degron.clone(),
             pross_rescue_mutations: Vec::new(),
             serp_patches: Vec::new(),
             rescue_note: Some("No PROSS mutations needed".to_owned()),

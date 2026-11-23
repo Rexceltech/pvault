@@ -559,7 +559,6 @@ impl<S: VaultStorage> VaultService<S> {
             .columns
             .iter()
             .map(|c| {
-                let col_idx = c.col_idx.as_usize();
                 let non_gap: u32 = c.top_residues.iter().map(|r| r.count).sum();
                 let conservation = if non_gap > 0 {
                     (c.top_residues[0].count as f32) / denom
@@ -567,8 +566,7 @@ impl<S: VaultStorage> VaultService<S> {
                     0.0
                 };
                 ConservedColumnDto {
-                    col: col_idx,
-                    col_1based: c.col_idx.to_1based().get(),
+                    col_1based: c.col_idx.to_1based(),
                     dominant_residue: char::from(c.dominant_residue.to_ascii_upper()).to_string(),
                     conservation: (conservation * 1000.0).round() / 1000.0,
                     occupancy: (c.occupancy * 1000.0).round() / 1000.0,
@@ -582,7 +580,7 @@ impl<S: VaultStorage> VaultService<S> {
                 .total_cmp(&a.conservation)
                 .then_with(|| b.occupancy.total_cmp(&a.occupancy))
                 .then_with(|| a.shannon_entropy_bits.total_cmp(&b.shannon_entropy_bits))
-                .then_with(|| a.col.cmp(&b.col))
+                .then_with(|| a.col_1based.cmp(&b.col_1based))
         });
         col_dtos.truncate(top_k_cols.clamp(1, 64));
         col_dtos

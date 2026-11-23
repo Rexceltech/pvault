@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 /// small-molecule ligands/inhibitors so construct audits emit biochemically accurate wet-lab guidance.
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum CofactorClass {
     /// Tightly bound prosthetic metals, Fe-S clusters, heme/porphyrins, and redox/covalent organic

@@ -421,3 +421,21 @@ impl<'de> Deserialize<'de> for AuditDiagnosticCode {
         deserializer.deserialize_str(CodeVisitor)
     }
 }
+
+#[cfg(feature = "schema")]
+impl schemars::JsonSchema for AuditDiagnosticCode {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("AuditDiagnosticCode")
+    }
+
+    fn schema_id() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("pvault_audit::AuditDiagnosticCode")
+    }
+
+    fn json_schema(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "string",
+            "enum": Self::WIRE_NAMES.as_slice()
+        })
+    }
+}

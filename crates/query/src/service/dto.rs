@@ -100,6 +100,7 @@ pub enum InspectSelector<'a> {
 
 /// Section breakdown entry inside [`VaultOverviewDto`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct VaultSectionDto {
     pub index: usize,
     pub name: String,
@@ -112,6 +113,7 @@ pub struct VaultSectionDto {
 
 /// Vault-wide binary layout and compression summary returned by `VaultService::vault_overview`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct VaultOverviewDto {
     #[serde(default)]
     pub entity_kind: VaultEntityKind,
@@ -140,11 +142,10 @@ pub struct VaultOverviewDto {
 
 /// Per-column conservation and Shannon entropy summary computed without materializing `.a3m` strings.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ConservedColumnDto {
-    /// 0-based centroid column index (backward-compatible with MCP `pvault_inspect_cluster`).
-    pub col: usize,
-    /// 1-based centroid column coordinate.
-    pub col_1based: u16,
+    /// 1-based centroid column coordinate (`INV-SCHEMA-CANONICAL-DTO-7`).
+    pub col_1based: CentroidCol1,
     /// Dominant canonical amino acid character at this column.
     pub dominant_residue: String,
     /// Fraction of non-gap residues matching the dominant residue (`0.0..=1.0`).
@@ -157,6 +158,7 @@ pub struct ConservedColumnDto {
 
 /// Cluster inspection report returned by `VaultService::inspect_cluster`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ClusterInspectionDto {
     pub cluster_id: u32,
     #[serde(default)]
@@ -347,6 +349,7 @@ impl LookupEnrichment {
 
 /// Serializable DTO for a looked-up sequence record (`GET /api/v1/lookup`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SequenceLookupRecordDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault: Option<String>,
@@ -590,16 +593,46 @@ impl HomologSortOrder {
     }
 }
 
-/// Unified wet-lab construct rescue and expression advisor report (`E16` PROSS/SolubleMPNN
-/// surface solubilization, `E18` `SERp` crystallization patch advisor, and `E19` multi-branch
-/// N-Degron & `MAP` half-life audit).
-#[derive(Clone, Debug, PartialEq, Serialize)]
+/// Unified wet-lab 3D construct rescue advisor report (`E16` PROSS/SolubleMPNN
+/// surface solubilization and `E18` `SERp` crystallization patch advisor).
+/// Canonical N-Degron & `MAP` auditing lives on `CleavageMatureProfileDto::mature_n_degron`
+/// (and top-level `ClusterEpistasisSuiteResponse::n_degron_audit` for cluster epistasis).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ConstructRescueReportDto {
-    pub n_degron_audit: NDegronAuditDto,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pross_rescue_mutations: Vec<ProssRescueMutationDto>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub serp_patches: Vec<SerpPatchDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rescue_note: Option<String>,
+}
+
+impl ConstructRescueReportDto {
+    /// Returns `true` iff all wire-serialized rescue fields are empty so `"construct_rescue": {}`
+    /// can never appear on the MCP wire (`INV-W5A-MCP-WIRE-3`).
+    #[inline]
+    #[must_use]
+    pub fn is_wire_empty(&self) -> bool {
+        self.pross_rescue_mutations.is_empty()
+            && self.serp_patches.is_empty()
+            && self
+                .rescue_note
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+    }
+
+    /// Normalizes blank/whitespace-only `rescue_note` to `None` and returns whether all wire
+    /// rescue fields are now empty (`INV-W5A-MCP-WIRE-3`).
+    #[inline]
+    pub fn normalize_and_is_wire_empty(&mut self) -> bool {
+        if self
+            .rescue_note
+            .as_deref()
+            .is_some_and(|s| s.trim().is_empty())
+        {
+            self.rescue_note = None;
+        }
+        self.is_wire_empty()
+    }
 }

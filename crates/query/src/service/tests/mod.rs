@@ -473,18 +473,18 @@ fn test_inspect_cluster_ranks_high_occupancy_conserved_columns_above_gapped_colu
     // Every 100%-occupied, 100%-conserved column (cols 1, 4..=12) comes first,
     // followed by col 3 (conservation = 0.667, occupancy = 1.0),
     // and the gapped col 2 (conservation = 0.333, occupancy = 0.333, H = 0.000) ranks LAST!
-    assert_eq!(inspect.most_conserved_columns[0].col_1based, 1);
+    assert_eq!(inspect.most_conserved_columns[0].col_1based.get(), 1);
     assert_eq!(inspect.most_conserved_columns[0].dominant_residue, "W");
     assert!((inspect.most_conserved_columns[0].conservation - 1.0).abs() < 1e-3);
     assert!((inspect.most_conserved_columns[0].occupancy - 1.0).abs() < 1e-3);
 
     let last = inspect.most_conserved_columns.last().unwrap();
-    assert_eq!(last.col_1based, 2);
+    assert_eq!(last.col_1based.get(), 2);
     assert!((last.conservation - 0.333).abs() < 1e-2);
     assert!((last.occupancy - 0.333).abs() < 1e-2);
 
     let second_last = &inspect.most_conserved_columns[inspect.most_conserved_columns.len() - 2];
-    assert_eq!(second_last.col_1based, 3);
+    assert_eq!(second_last.col_1based.get(), 3);
     assert!((second_last.conservation - 0.667).abs() < 1e-2);
     assert!((second_last.occupancy - 1.0).abs() < 1e-3);
 

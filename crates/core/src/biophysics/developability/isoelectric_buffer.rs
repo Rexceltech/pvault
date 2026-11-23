@@ -109,6 +109,7 @@ const fn is_zero_u16(val: &u16) -> bool {
 /// (`pH 5.50..=9.50`, excluding verified non-titratable disulfide/metal-coordinated cysteines),
 /// and 1D N-to-C charge dipole asymmetry (`INV-WAVE5-COMPLEX-PH-WINDOW-1`, `INV-PI-BINARY-CYS-MASK-1`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct IsoelectricBufferAuditDto {
     pub in_precipitation_zone: bool,
     pub active_pi: f32,
@@ -117,6 +118,7 @@ pub struct IsoelectricBufferAuditDto {
     pub net_charge_ph74: f32,
     pub charge_mes_ph60: f32,
     pub charge_epps_ph85: f32,
+    #[serde(default)]
     pub n_to_c_charge_dipole_1d: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recommended_acidic_buffer: Option<&'static str>,
@@ -126,6 +128,7 @@ pub struct IsoelectricBufferAuditDto {
     pub recommended_basic_buffer: Option<&'static str>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recommended_basic_charge: Option<f32>,
+    #[serde(default)]
     pub charge_curve_ph55_95: [f32; 17],
 }
 

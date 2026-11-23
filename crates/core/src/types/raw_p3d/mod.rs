@@ -292,6 +292,7 @@ pub const ASM_OP_ALL_KNOWN: u8 =
     bytemuck::Pod,
     bytemuck::Zeroable,
 )]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PolymerGapRun {
     /// 0-based `ModelAtomIdx0` (`1..num_res`) immediately following the gap/break.
     pub atom_idx: u16,

@@ -36,6 +36,7 @@ use super::optimizer::{OptimizerConfig, optimize_filter_expr_with_config};
 /// Closed top-level execution strategy selected for a `WHERE` expression (`Option<T>` is 1 byte).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ExplainTopLevelStrategy {
     Empty = 1,
@@ -56,6 +57,7 @@ const _: () = assert!(core::mem::size_of::<Option<ExplainTopLevelStrategy>>() ==
 /// Cross-vault `.p3d` schedule selected by `FusedAndPlan` (`Option<T>` is 1 byte).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ExplainP3dSchedule {
     None = 1,
@@ -69,6 +71,7 @@ const _: () = assert!(core::mem::size_of::<Option<ExplainP3dSchedule>>() == 1);
 /// Cluster member role filter (`Option<T>` is 1 byte).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ExplainRoleFilter {
     CentroidOnly = 1,
@@ -81,6 +84,7 @@ const _: () = assert!(core::mem::size_of::<Option<ExplainRoleFilter>>() == 1);
 /// Pre-fused cluster bounds classification (`Option<T>` is 1 byte).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ExplainClusterBoundsStatus {
     ExactOnly = 1,
@@ -93,6 +97,7 @@ const _: () = assert!(core::mem::size_of::<Option<ExplainClusterBoundsStatus>>()
 /// Tier-0 sub-cost classification (`Option<T>` is 1 byte).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ExplainTier0SubCost {
     PrecomputedBitmapOrId = 1,
@@ -121,6 +126,7 @@ impl From<Tier0SubCost> for ExplainTier0SubCost {
 
 /// Explain summary for a compiled 1D biophysical predicate ordered by `ColumnCdf256`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ExplainBiophysPredDto {
     pub metric: String,
     pub est_survival_permille: u16,
@@ -130,6 +136,7 @@ pub struct ExplainBiophysPredDto {
 
 /// Explain summary for a Tier-0 predicate/expression.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ExplainTier0ExprDto {
     pub expr: String,
     pub sub_cost: ExplainTier0SubCost,
@@ -139,6 +146,7 @@ pub struct ExplainTier0ExprDto {
 
 /// Pass-by-pass breakdown for a `FusedAndPlan`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ExplainPassesDto {
     pub pass0_tier0: Vec<ExplainTier0ExprDto>,
     pub pass1_cluster: Vec<String>,
@@ -153,6 +161,7 @@ pub struct ExplainPassesDto {
 /// Pass 1 / Pass 2 execution mode selected by `FusedAndPlan` (`Option<T>` is 1 byte).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ExplainPass12Mode {
     Standard = 1,
@@ -165,6 +174,7 @@ const _: () = assert!(core::mem::size_of::<Option<ExplainPass12Mode>>() == 1);
 
 /// Detailed physical execution plan for a `FusedAndPipeline` query.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ExplainFusedAndDto {
     pub is_contradictory: bool,
     pub p3d_schedule: ExplainP3dSchedule,
@@ -186,6 +196,7 @@ pub struct ExplainFusedAndDto {
 
 /// Explain summary for a single branch inside a top-level `OR` disjunction.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ExplainOrBranchDto {
     pub expr: String,
     pub max_cost_tier: String,
@@ -195,6 +206,7 @@ pub struct ExplainOrBranchDto {
 
 /// Explain summary for the `ORDER BY` / Top-$K$ sort plan.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ExplainSortPlanDto {
     pub sort_chain: String,
     pub uses_stratified_hist256: bool,
@@ -205,6 +217,7 @@ pub struct ExplainSortPlanDto {
 
 /// Complete `EXPLAIN` plan returned across CLI, MCP, Python SDK, and REST.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct QueryExplainPlanDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vault: Option<String>,

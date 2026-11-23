@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 /// Pairwise epistasis noise-suppression mode (`1 byte`, non-zero niche, `INV-EPISTASIS-1024-CONTACT-APC-1`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum EpistasisGatingMode {
     /// 3D structure available: pairwise $J_{ij}$ restricted to spatial contacts ($d(C_{\alpha,i}, C_{\alpha,j}) \le 12.0\text{ \AA}$, $|i - j| \ge 3$).

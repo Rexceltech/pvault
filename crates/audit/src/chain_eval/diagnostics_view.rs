@@ -1362,7 +1362,6 @@ pub(super) fn finalize_chain_evo_3d_surface_and_rescue<S: VaultStorage>(
         query,
         spine,
     } = inp;
-    let residues = construct_slice.residues();
     let effective_3d = surf_ctx
         .surface_audit
         .is_some()
@@ -1400,7 +1399,6 @@ pub(super) fn finalize_chain_evo_3d_surface_and_rescue<S: VaultStorage>(
         } else {
             evaluate_standalone_3d_rescue_without_cluster_with_abstention(
                 &crate::surface_and_rescue::StandaloneRescueInput {
-                    construct_residues: residues,
                     intent: query.intent,
                     fold_authority,
                     antibody_ig_v,
@@ -1415,7 +1413,6 @@ pub(super) fn finalize_chain_evo_3d_surface_and_rescue<S: VaultStorage>(
             RescueTrackOutcome::from_optional_abstention(rep.pross_rescue_mutations, pross_abs),
             RescueTrackOutcome::from_optional_abstention(rep.serp_patches, serp_abs),
             Some(RescueReportMeta {
-                n_degron_audit: rep.n_degron_audit,
                 rescue_note: rep.rescue_note,
             }),
         )

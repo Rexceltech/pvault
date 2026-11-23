@@ -13,6 +13,9 @@ workspace = true
 [lib]
 bench = false
 
+[features]
+schema = ["dep:schemars", "pvault-core/schema", "pvault-3d/schema", "pvault-storage/schema"]
+
 [[bench]]
 name = "uniref30_bench"
 harness = false
@@ -50,6 +53,7 @@ roaring.workspace = true
 anyhow.workspace = true
 rayon.workspace = true
 serde.workspace = true
+schemars = { workspace = true, optional = true }
 flate2.workspace = true
 
 [dev-dependencies]

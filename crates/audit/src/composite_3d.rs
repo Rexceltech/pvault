@@ -24,7 +24,7 @@ use crate::surface_and_rescue::{
 };
 use pvault_core::biophysics::{
     CleavageEvalOptions, ConstructCompartmentIntent, SignalPeptideOverride, SolubleCoreCropDto,
-    evaluate_cleavage_and_mature_profile_with_options, evaluate_n_degron_audit,
+    evaluate_cleavage_and_mature_profile_with_options,
 };
 use pvault_core::types::{
     CofactorCode, Construct, ConstructPos1, ConstructSpan1, FrameMask, FrameMaskRef, ModelAtom,
@@ -801,7 +801,6 @@ fn evaluate_composite_multidomain_rescue(
     Option<ProssRescueAbstention>,
     Option<SerpRescueAbstention>,
 ) {
-    let n_degron_audit = evaluate_n_degron_audit(inp.construct_residues);
     let mut acc = CompositeDomainRescueAccumulator::default();
     for dom in inp.evaluated_domains {
         accumulate_single_domain_rescue_tracks(dom, inp, &mut acc);
@@ -820,7 +819,6 @@ fn evaluate_composite_multidomain_rescue(
 
     (
         ConstructRescueReportDto {
-            n_degron_audit,
             pross_rescue_mutations,
             serp_patches,
             rescue_note,
@@ -1386,7 +1384,6 @@ fn evaluate_composite_rescue_tracks(
         RescueTrackOutcome::from_optional_abstention(rep.pross_rescue_mutations, p_abs),
         RescueTrackOutcome::from_optional_abstention(rep.serp_patches, s_abs),
         Some(RescueReportMeta {
-            n_degron_audit: rep.n_degron_audit,
             rescue_note: rep.rescue_note,
         }),
     )

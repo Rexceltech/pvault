@@ -271,9 +271,10 @@ fn test_mcp_pvdom22_titin_140_domain_csr_pivot_cross_tier_mnemonic_and_canonical
             )?;
             assert_eq!(res["domain_count"].as_u64(), Some(6));
             let dom0 = &res["domains"][0];
-            let r_start = dom0["residue_span"]["start"].as_u64().expect("r_start");
+            assert!(dom0.get("residue_span").is_none());
             let c_start = dom0["canonical_span"]["start"].as_u64().expect("c_start");
-            assert_eq!(c_start, r_start + 1);
+            let c_end = dom0["canonical_span"]["end"].as_u64().expect("c_end");
+            assert!(c_start >= 1 && c_end >= c_start);
         }
     }
 

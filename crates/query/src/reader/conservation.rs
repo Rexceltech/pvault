@@ -315,6 +315,7 @@ pub fn compute_ekeberg_neff_and_per_sqrt_len(
     serde::Serialize,
     serde::Deserialize,
 )]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum FoldabilityTier {
     /// $\text{Neff} < 16$: shallow homologous depth; single-sequence or template priors recommended.

@@ -82,6 +82,7 @@ impl ResidueContactQuery {
 
 /// Local `NeRF` segment distance measurement for a single `1-based` canonical residue pair (`r1, r2`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ResidueContactMeasurementDto {
     pub r1: CanonicalPos1,
     pub r2: CanonicalPos1,
@@ -93,6 +94,7 @@ pub struct ResidueContactMeasurementDto {
 
 /// Conformational hinge comparison between State 0 and State 1 ($O(1)$ scalars only).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ConformationComparisonDto {
     pub compared_states: [usize; 2],
     pub active_hinge_residues: usize,
@@ -286,6 +288,60 @@ impl Serialize for Geometry3dReportDto {
             polymer_gap_runs: &self.polymer_gap_runs,
         }
         .serialize(serializer)
+    }
+}
+
+#[cfg(feature = "schema")]
+impl schemars::JsonSchema for Geometry3dReportDto {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("Geometry3dReportDto")
+    }
+
+    fn schema_id() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("pvault_storage::p3d::Geometry3dReportDto")
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        // Mirrors `Geometry3dReportWire` exactly (custom `Serialize` skips empty vecs & None options).
+        let span1 = generator.subschema_for::<Option<CanonicalSpan1>>();
+        let pair_item = generator.subschema_for::<ResidueContactMeasurementDto>();
+        let conf_cmp = generator.subschema_for::<Option<ConformationComparisonDto>>();
+        let spatial = generator.subschema_for::<Option<SpatialConservationSummaryDto<Canonical>>>();
+        let pos1 = generator.subschema_for::<CanonicalPos1>();
+        let const_match =
+            generator.subschema_for::<pvault_3d::ConstellationConstraintMatchDto<Canonical>>();
+        let gap_run = generator.subschema_for::<PolymerGapRun>();
+        schemars::json_schema!({
+            "type": "object",
+            "required": [
+                "seq_id",
+                "accession",
+                "seq_len",
+                "anchor_stride",
+                "pair_distances",
+                "state3di_prefix_32"
+            ],
+            "properties": {
+                "seq_id": { "type": "integer", "minimum": 0 },
+                "accession": { "type": "string" },
+                "seq_len": { "type": "integer", "minimum": 0 },
+                "canonical_span": span1,
+                "anchor_stride": { "type": "integer", "minimum": 0 },
+                "pair_distances": { "type": "array", "items": pair_item },
+                "state3di_prefix_32": { "type": "string" },
+                "conformation_comparison": conf_cmp,
+                "spatial_conservation": spatial,
+                "bound_cofactors": { "type": "array", "items": { "type": "string" } },
+                "cofactor_contact_positions": { "type": "array", "items": pos1 },
+                "constellation_matched": { "type": ["boolean", "null"] },
+                "constellation_matches": { "type": "array", "items": const_match },
+                "constellation_alternatives": {
+                    "type": "array",
+                    "items": { "type": "array", "items": const_match }
+                },
+                "polymer_gap_runs": { "type": "array", "items": gap_run }
+            }
+        })
     }
 }
 
@@ -810,6 +866,11 @@ pub struct ChainPriorityRankKey {
 
 /// Serializable search hit returned by [`super::StructureVaultReader::search_chains`].
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(
+    feature = "schema",
+    derive(schemars::JsonSchema),
+    schemars(rename = "LinkedP3dChainDto")
+)]
 pub struct P3dChainSearchHitDto {
     pub chain_id: u32,
     pub accession: String,
@@ -848,6 +909,7 @@ pub enum P3dStructuralQueryInput<'a> {
 
 /// Serializable structural homolog search hit returned by [`super::StructureVaultReader::search_3di_homologs`].
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct P3dStructuralSearchHitDto {
     pub chain_id: u32,
     pub accession: String,

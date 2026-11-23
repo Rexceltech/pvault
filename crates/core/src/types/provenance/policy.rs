@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 /// so `size_of::<Option<LicenseKind>>() == 1`.
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum LicenseKind {
     /// Public Domain Dedication (`CC0-1.0`, e.g. wwPDB, Pfam-A / `InterPro`).
     Cc0PublicDomain = 1,
@@ -245,6 +246,11 @@ impl<'a> LicensePolicy<'a> {
 
 /// Owned counterpart of [`LicensePolicy`] for builders, CLI configuration, and JSON serialization.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(
+    feature = "schema",
+    derive(schemars::JsonSchema),
+    schemars(rename = "LicensePolicyDto")
+)]
 #[serde(tag = "policy_kind", rename_all = "snake_case")]
 pub enum OwnedLicensePolicy {
     PublicDomainCc0 {
@@ -325,6 +331,7 @@ impl OwnedLicensePolicy {
 /// Distinguishes 2-file paired ingestion formats (`Fasta + cluster.tsv` vs `MMseqs2 .ffdata + .ffindex`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum PairedInputKind {
     FastaAndClusterTsv = 1,
     FfdataAndFfindex = 2,
@@ -340,6 +347,7 @@ pub struct InputArtifact<'a> {
 
 /// Owned counterpart of [`InputArtifact`] for builders and serialization.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct OwnedInputArtifact {
     pub file_name: String,
     pub byte_len: NonZeroU64,
@@ -397,6 +405,7 @@ pub enum InputLineageTopology<'a> {
 
 /// Owned counterpart of [`InputLineageTopology`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "topology_kind", rename_all = "snake_case")]
 pub enum OwnedInputLineageTopology {
     SingleStream(OwnedInputArtifact),
@@ -560,6 +569,7 @@ impl OwnedInputLineageTopology {
 /// Canonical upstream dataset presets with pre-populated URLs, licenses, and academic citations.
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ProvenancePreset {
     PfamA = 1,
@@ -779,6 +789,7 @@ impl ProvenancePreset {
 
 /// Identifies that a vault's provenance was read from an embedded Section 0 `RawProvenanceBlock`.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ProvenanceOrigin {
     /// Verified `RawProvenanceBlock` (`magic == *b"PVPROV01"`) embedded in Section 0 at ingest.
@@ -807,6 +818,7 @@ impl ProvenanceOrigin {
 
 /// Constituent 3D structural dataset provenance summary aggregated from `.p3d` Section 4 (`SoaStructure3dArena`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct StructureSourceSummaryDto {
     pub source_id: String,
     pub source_name: String,
@@ -844,6 +856,11 @@ impl StructureSourceSummaryDto {
 
 /// Complete owned dataset provenance descriptor for `.pvault` and `.p3d` containers.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(
+    feature = "schema",
+    derive(schemars::JsonSchema),
+    schemars(rename = "DatasetProvenanceDto")
+)]
 pub struct DatasetProvenance {
     pub origin: ProvenanceOrigin,
     pub preset: ProvenancePreset,

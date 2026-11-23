@@ -13,6 +13,9 @@ workspace = true
 [lib]
 bench = false
 
+[features]
+schema = ["dep:schemars", "pvault-core/schema", "pvault-storage/schema", "pvault-query/schema", "pvault-audit/schema"]
+
 [[bin]]
 name = "pvault-mcp"
 path = "src/main.rs"
@@ -27,6 +30,7 @@ roaring.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+schemars = { workspace = true, optional = true }
 
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 tikv-jemallocator.workspace = true

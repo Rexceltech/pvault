@@ -1435,11 +1435,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         ChainTwoSliceDiagnostics,
         Option<HoistedEpistasisTuple>,
     ) {
-        if assembly.frame.is_bifurcated()
-            && let Some(meta) = assembly.evo_crop.evo_3d.rescue_meta.as_mut()
-        {
-            meta.n_degron_audit = assembly.buf_state.cleavage_profile.mature_n_degron.clone();
-        }
         let centroid_residues = assembly
             .evo_crop
             .hoisted_tuple

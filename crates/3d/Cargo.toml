@@ -13,12 +13,16 @@ workspace = true
 [lib]
 bench = false
 
+[features]
+schema = ["dep:schemars", "pvault-core/schema"]
+
 [dependencies]
 pvault-core.workspace = true
 pvault-codec.workspace = true
 bytemuck.workspace = true
 anyhow.workspace = true
 serde.workspace = true
+schemars = { workspace = true, optional = true }
 
 [dev-dependencies]
 proptest.workspace = true

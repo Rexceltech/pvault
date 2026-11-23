@@ -2,7 +2,7 @@
 
 use super::{open_vault_group, open_vault_service};
 use crate::{AsrArgs, CliLookupFormat, LookupArgs, MsaArgs};
-use pvault_core::types::{CanonicalSpan0, CentroidCol, QueryCol, Residue, SeqId, Span0};
+use pvault_core::types::{CentroidCol, QueryCol, Residue, SeqId, Span0};
 use pvault_query::reader::{
     AsrSubstitutionModel, ClusterFacetFilter, ColumnConstraint, LookupQuery, MsaExportQuery,
     MsaProjectionMode, MsaSubsamplingMode, TreeAlgorithm, TreeLeafLimit, TreeNodeId,
@@ -47,8 +47,8 @@ fn run_lookup_domain_architecture(
                     out,
                     "{}\t{}-{}\t{}\t{}\tcluster_id={}\tseq_id={}{vault_suffix}",
                     b.accession,
-                    b.residue_span.map_or(1, CanonicalSpan0::start_1based),
-                    b.residue_span.map_or(b.seq_len, CanonicalSpan0::end_1based),
+                    b.canonical_span.map_or(1, |s| s.start().get()),
+                    b.canonical_span.map_or(b.seq_len, |s| s.end().get()),
                     b.family_id.get(),
                     b.family_name,
                     b.cluster_id.get(),

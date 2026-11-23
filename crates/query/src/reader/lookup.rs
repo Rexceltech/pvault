@@ -13,9 +13,9 @@ use pvault_core::packed::{pack_residues_5bit, packed_5bit_byte_len};
 use pvault_core::search::extract_open_syncmers_residues;
 use pvault_core::types::{
     AlignedCoreSpan, CLUSTER_TERMINI_ZONE_ANY_N_FALSE, CLUSTER_TERMINI_ZONE_ANY_N_TRUE,
-    CanonicalSpan0, CanonicalSpan1, CentroidCol0, CentroidCol1, ClusterBiophysZone, ClusterId,
-    ClusterMemberRole, FamilyId, Percentage, PolypeptideSlice, RawSeqBiophys, RawSyncmerShardMeta,
-    Residue, SYNCMER_SHARD_CLUSTERS, SeqId, SubRank, TaxId,
+    CanonicalSpan1, CentroidCol0, CentroidCol1, ClusterBiophysZone, ClusterId, ClusterMemberRole,
+    FamilyId, Percentage, PolypeptideSlice, RawSeqBiophys, RawSyncmerShardMeta, Residue,
+    SYNCMER_SHARD_CLUSTERS, SeqId, SubRank, TaxId,
 };
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::format::PinnedIndexView;
@@ -199,6 +199,11 @@ impl ColumnConstraint {
 
 /// Single domain brick within a stitched multi-domain protein architecture.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(
+    feature = "schema",
+    derive(schemars::JsonSchema),
+    schemars(rename = "DomainBrickDto")
+)]
 pub struct DomainBrick {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault: Option<String>,
@@ -207,7 +212,6 @@ pub struct DomainBrick {
     pub family_id: FamilyId,
     pub family_name: String,
     pub accession: String,
-    pub residue_span: Option<CanonicalSpan0>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub canonical_span: Option<CanonicalSpan1>,
     pub seq_len: u16,
@@ -215,6 +219,7 @@ pub struct DomainBrick {
 
 /// Ordered N-to-C domain architecture for a protein stem across the vault.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ProteinDomainArchitecture {
     pub uniprot_stem: String,
     pub organism: Option<String>,
@@ -1796,7 +1801,6 @@ fn build_csr_domain_architecture<S: VaultStorage>(
         let canonical_span = locus
             .canon_span_1based
             .or_else(|| parse_accession_residue_span(&accession).map(CanonicalSpan1::from));
-        let residue_span = canonical_span.and_then(CanonicalSpan1::try_to_span0);
         let (family_id, family_name) = resolve_brick_family(
             reader,
             dom,
@@ -1811,7 +1815,6 @@ fn build_csr_domain_architecture<S: VaultStorage>(
             family_id,
             family_name,
             accession,
-            residue_span,
             canonical_span,
             seq_len: entry.seq_len,
         });
@@ -1862,7 +1865,6 @@ fn build_fallback_stem_domain_architecture<S: VaultStorage>(
                     .then(|| CanonicalSpan1::from_raw_1based(1, entry.seq_len))
                     .flatten()
             });
-        let residue_span = canonical_span.and_then(CanonicalSpan1::try_to_span0);
         let (family_id, family_name) = resolve_brick_family(reader, dom, seq_id, cluster_id, None);
         bricks.push(DomainBrick {
             vault: None,
@@ -1871,7 +1873,6 @@ fn build_fallback_stem_domain_architecture<S: VaultStorage>(
             family_id,
             family_name,
             accession,
-            residue_span,
             canonical_span,
             seq_len: entry.seq_len,
         });
@@ -1889,10 +1890,10 @@ fn build_fallback_stem_domain_architecture<S: VaultStorage>(
 
 fn sort_domain_bricks_n_to_c(bricks: &mut [DomainBrick]) {
     bricks.sort_unstable_by_key(|b| {
-        let is_unranged = b.residue_span.is_none();
+        let is_unranged = b.canonical_span.is_none();
         let (s, e) = b
-            .residue_span
-            .map_or((0, b.seq_len), |sp| (sp.start().get(), sp.end_exclusive()));
+            .canonical_span
+            .map_or((0, b.seq_len), |sp| (sp.start().get(), sp.end().get()));
         (is_unranged, s, e, b.family_id.get(), b.seq_id.get())
     });
 }

@@ -45,6 +45,11 @@ pub const DEFAULT_TREE_LEAVES: u16 = 128;
 /// Closed distance-based phylogenetic tree reconstruction algorithm (`Option<TreeAlgorithm>` is 1 byte).
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(
+    feature = "schema",
+    derive(schemars::JsonSchema),
+    schemars(rename = "TreeAlgorithmDto")
+)]
 pub enum TreeAlgorithm {
     /// Canonical Saitou & Nei (1987) Neighbor-Joining (`O(M^3)` variable evolutionary rate).
     #[default]
@@ -84,6 +89,11 @@ impl TreeAlgorithm {
 /// Closed pairwise evolutionary distance metric (`Option<EvolutionaryDistanceMetric>` is 1 byte).
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(
+    feature = "schema",
+    derive(schemars::JsonSchema),
+    schemars(rename = "EvolutionaryDistanceMetricDto")
+)]
 pub enum EvolutionaryDistanceMetric {
     /// Kimura (1983) empirical protein distance: $d = -\ln(1 - p - 0.2 p^2)$.
     #[default]
@@ -210,6 +220,29 @@ impl TreeNodeId {
 impl Serialize for TreeNodeId {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_u16(self.get())
+    }
+}
+
+#[cfg(feature = "schema")]
+impl schemars::JsonSchema for TreeNodeId {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("TreeNodeId")
+    }
+
+    fn schema_id() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("pvault_query::reader::TreeNodeId")
+    }
+
+    fn json_schema(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 65_534
+        })
     }
 }
 

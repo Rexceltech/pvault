@@ -64,6 +64,7 @@ enum DeletionFrameScope {
 /// Zero-shot mutational effect classification (`1 byte`, non-zero niche).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum MutationalEffectClass {
     /// $\Delta E < -1.0$: evolutionary constraint violation / predicted destabilizing.
@@ -92,6 +93,11 @@ impl MutationalEffectClass {
 
 /// Cohesive zero-shot epistatic construct fitness summary with explicit parent-reference provenance (`INV-AUDIT-CLADE-VS-PARENT-FITNESS-1`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(
+    feature = "schema",
+    derive(schemars::JsonSchema),
+    schemars(rename = "ConstructFitnessDto")
+)]
 pub struct ConstructFitnessSummary {
     pub mutated_positions: u16,
     pub delta_e_indep: f32,
@@ -122,6 +128,7 @@ impl Default for ConstructFitnessSummary {
 /// Two-mode batch construct ranking regime (`INV-W3A-3`, `1 byte`, non-zero niche).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum BatchRankingMode {
     /// Mode 1: Anchored relative to a clade-valid parent (`ContextualParent`,
@@ -179,6 +186,7 @@ pub struct BatchEvalOptions<'a> {
 
 /// Ranked candidate construct entry in a hoisted batch leaderboard (`RM-43`, `INV-W3A-3`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ConstructBatchRankEntry {
     pub rank: u16,
     pub construct_idx: u16,
@@ -199,6 +207,7 @@ pub struct ConstructBatchRankEntry {
 /// Coordinate frame of a [`WindowedDmsReport`] (`INV-DMS-FRAME-PARITY-1`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum DmsCoordinateFrame {
     /// Construct-native `1-based` coordinates (`1..=L_construct`, emitted when `base_residues` is supplied).
@@ -262,6 +271,7 @@ impl DmsWindowTarget {
 
 /// Ranked single-point substitution entry in a windowed in-silico DMS scan (`RM-43`, `INV-DMS-FRAME-PARITY-1`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DmsSingleMutantEntry {
     pub rank: u16,
     /// `1-based` cluster centroid column (`1..=M`).
@@ -280,6 +290,7 @@ pub struct DmsSingleMutantEntry {
 
 /// Ranked epistatically coupled double-mutant entry in a windowed in-silico DMS scan (`RM-43`, `INV-DMS-FRAME-PARITY-1`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DmsDoubleMutantEntry {
     pub rank: u16,
     /// `1-based` cluster centroid column `i` (`1..=M`).
@@ -305,6 +316,7 @@ pub struct DmsDoubleMutantEntry {
 
 /// Windowed in-silico saturation mutagenesis report (`RM-43`, `INV-DMS-FRAME-PARITY-1`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct WindowedDmsReport {
     #[serde(flatten)]
     pub target: DmsWindowTarget,
@@ -399,6 +411,11 @@ impl EpistasisColIndex {
 /// Coordinates are interpreted according to [`ColumnEpistasisReport::coordinate_frame`]:
 /// `0-based` [`CentroidCol0`] in `Centroid` frame, or `1-based` [`ConstructPos1`] in `Construct` frame.
 #[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(
+    feature = "schema",
+    derive(schemars::JsonSchema),
+    schemars(rename = "EpistasisCouplingDto")
+)]
 pub struct ColumnEpistasisCoupling {
     /// Coordinate `i` (`0-based` centroid column in `Centroid` frame, `1-based` construct residue in `Construct` frame).
     pub col_i: EpistasisColIndex,
@@ -446,6 +463,7 @@ impl ColumnEpistasisCoupling {
 /// Coordinate frame for residue column indices carried in [`ColumnEpistasisReport::top_couplings`].
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum EpistasisCoordinateFrame {
     /// `0-based` cluster centroid column coordinates (`CentroidCol0`, `0..M`).
@@ -460,6 +478,11 @@ const _: () = assert!(core::mem::size_of::<Option<EpistasisCoordinateFrame>>() =
 
 /// Co-evolutionary epistasis report ($MI_{ij}^{\text{APC}}$) for a cluster or clade.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(
+    feature = "schema",
+    derive(schemars::JsonSchema),
+    schemars(rename = "EpistasisReportDto")
+)]
 pub struct ColumnEpistasisReport {
     pub cluster_id: ClusterId,
     pub evaluated_seqs: u32,

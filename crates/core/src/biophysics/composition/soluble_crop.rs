@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 
 /// High-specificity terminal trafficking, lipidation, or nuclear sorting motif excised by auto-cropping.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RemovedFunctionalMotifDto {
     pub motif_id: String,
     pub name: String,
@@ -29,6 +30,7 @@ pub struct RemovedFunctionalMotifDto {
 
 /// Deterministic 1-click soluble folded-core crop recommendation and construct topology span audit.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SolubleCoreCropDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recommended_span: Option<ConstructSpan1>,

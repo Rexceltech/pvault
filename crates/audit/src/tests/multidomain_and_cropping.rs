@@ -478,7 +478,6 @@ fn wave1_high4_cropped_pross_variant_rebase_and_wt_guard() {
         shannon_entropy_bits: 1.6,
     };
     let rescue = pvault_query::service::ConstructRescueReportDto {
-        n_degron_audit: pvault_core::biophysics::evaluate_n_degron_audit(&raw_residues),
         pross_rescue_mutations: vec![
             mk_mut(1, 'G', 'S', -0.5),
             mk_mut(5, 'G', 'D', -0.4),

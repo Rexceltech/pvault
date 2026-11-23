@@ -86,6 +86,7 @@ pub struct DsspTerminalCutEvidence {
 
 /// N/C-terminal boundary secondary-structure cap & hydrophobic overhang check.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct TerminalBoundaryCapAuditDto {
     pub cuts_structured_element: bool,
     pub hydrophobic_overhang: bool,

@@ -16,6 +16,7 @@ pub const MIN_MATURE_CORE_LEN: usize = 12;
 /// `INV-AUDIT-5TIER-SEVERITY-1`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ConstructDiagnosticSeverity {
     /// Applicable wet-lab, structural, or evolutionary check that was bypassed because its precondition was not met (`"skipped"`).
@@ -51,6 +52,7 @@ impl ConstructDiagnosticSeverity {
 #[derive(
     Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ConstructPreFlightStatus {
     /// Zero errors and zero warnings (`"pass"`).
@@ -91,6 +93,7 @@ impl ConstructPreFlightStatus {
 /// Closed 3-variant expression compartment / design intent (`Option<ConstructCompartmentIntent>` is 1 byte).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ConstructCompartmentIntent {
     /// Reducing cytoplasm (e.g., *E. coli* BL21, cytosolic soluble expression).
@@ -141,6 +144,7 @@ impl ConstructCompartmentIntent {
 /// Closed 9-variant category for construct audit diagnostic rows (`Option<ConstructDiagnosticCategory>` is 1 byte).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ConstructDiagnosticCategory {
     InputValidation = 1,
@@ -176,6 +180,7 @@ impl ConstructDiagnosticCategory {
 
 /// Pre-cleavage (tagged/expressed) vs. post-cleavage (mature) biophysical and N-degron dual audit.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CleavageMatureProfileDto {
     pub detected_tags: Vec<DetectedTerminalTagDto>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -202,6 +207,7 @@ pub struct CleavageMatureProfileDto {
     pub mature_a280_molar: u32,
     pub neo_n_terminus: char,
     pub nt_pyroglutamate_risk: bool,
+    #[serde(default)]
     pub mature_n_degron: NDegronAuditDto,
 }
 

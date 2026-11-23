@@ -509,6 +509,7 @@ const _: () = assert!(core::mem::size_of::<Option<BiophysicsMetric>>() == 1);
 
 /// Serializable summary of 19 1D biophysical and construct topology metrics for a sequence record.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BiophysicsSummaryDto {
     pub pi: f32,
     pub net_charge_ph74: f32,

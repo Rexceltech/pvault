@@ -16,8 +16,8 @@ use pvault_core::types::{
     PolypeptideSlice, Residue,
 };
 use pvault_query::reader::{CladeConservationProfile, HoistedClusterEpistasisTable};
+use pvault_query::service::ConstructRescueReportDto;
 use pvault_query::service::discovery::PrecomputedCluster3d;
-use pvault_query::service::{ConstructRescueReportDto, evaluate_n_degron_audit};
 use pvault_storage::backend::VaultStorage;
 
 /// Request descriptor for [`VaultService::evaluate_construct_rescue_report_for_intent`].
@@ -1410,14 +1410,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             )),
         })
         .construct_rescue
-        .unwrap_or_else(|| ConstructRescueReportDto {
-            n_degron_audit: evaluate_n_degron_audit(spec.construct_residues),
-            pross_rescue_mutations: Vec::new(),
-            serp_patches: Vec::new(),
-            rescue_note: Some(
-                "No linked .p3d 3D structure for cluster; 3D PROSS/SERp rescue omitted.".to_owned(),
-            ),
-        })
+        .unwrap_or_else(no_3d_rescue_report)
     }
 
     fn resolve_cluster_construct_slice(
@@ -1585,10 +1578,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     ) {
         let construct_residues = construct_slice.residues();
         let (max_mutations, max_patches) = caps;
-        let n_degron_audit = evaluate_n_degron_audit(construct_residues);
         let Some(p3d_ctx) = ctx_3d.precomputed_3d else {
             return (
-                no_3d_rescue_report(n_degron_audit),
+                no_3d_rescue_report(),
                 Some(ProssRescueAbstention::NoLinked3d),
                 Some(SerpRescueAbstention::NoLinked3d),
             );
@@ -1677,7 +1669,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
 
         (
             ConstructRescueReportDto {
-                n_degron_audit,
                 pross_rescue_mutations,
                 serp_patches,
                 rescue_note,
@@ -2194,11 +2185,8 @@ pub(crate) fn build_single_sequence_clade_and_hoisted(
     (single_clade, single_hoisted)
 }
 
-fn no_3d_rescue_report(
-    n_degron_audit: pvault_core::biophysics::NDegronAuditDto,
-) -> ConstructRescueReportDto {
+fn no_3d_rescue_report() -> ConstructRescueReportDto {
     ConstructRescueReportDto {
-        n_degron_audit,
         pross_rescue_mutations: Vec::new(),
         serp_patches: Vec::new(),
         rescue_note: Some(
@@ -2531,7 +2519,6 @@ fn evaluate_pross_with_depth_gate(
 }
 
 pub(super) struct StandaloneRescueInput<'a> {
-    pub(super) construct_residues: &'a [Residue],
     pub(super) intent: ConstructCompartmentIntent,
     pub(super) fold_authority: Option<crate::crop_3d::GlobularFoldAuthority>,
     pub(super) antibody_ig_v: bool,
@@ -2543,7 +2530,7 @@ pub(super) struct StandaloneRescueInput<'a> {
 
 #[cfg(test)]
 pub(super) fn evaluate_standalone_3d_rescue_without_cluster(
-    construct_residues: &[Residue],
+    _construct_residues: &[Residue],
     intent: ConstructCompartmentIntent,
     precomputed_3d: Option<&PrecomputedCluster3d>,
     surf_ctx: &Chain3dSurfaceAndContacts,
@@ -2551,7 +2538,6 @@ pub(super) fn evaluate_standalone_3d_rescue_without_cluster(
     cofactor_pocket_mask: &[bool],
 ) -> ConstructRescueReportDto {
     evaluate_standalone_3d_rescue_without_cluster_with_abstention(&StandaloneRescueInput {
-        construct_residues,
         intent,
         fold_authority: None,
         antibody_ig_v: false,
@@ -2570,7 +2556,6 @@ pub(super) fn evaluate_standalone_3d_rescue_without_cluster_with_abstention(
     Option<ProssRescueAbstention>,
     Option<SerpRescueAbstention>,
 ) {
-    let n_degron_audit = evaluate_n_degron_audit(inp.construct_residues);
     // Orphan constructs without a matched homologous cluster abstain from SERp under `INV-W4A-7`,
     // so quaternary/cofactor rescue masks are retained on `StandaloneRescueInput` for caller
     // parity without invoking orphan SERp mutagenesis.
@@ -2581,7 +2566,6 @@ pub(super) fn evaluate_standalone_3d_rescue_without_cluster_with_abstention(
     ) else {
         return (
             ConstructRescueReportDto {
-                n_degron_audit,
                 pross_rescue_mutations: Vec::new(),
                 serp_patches: Vec::new(),
                 rescue_note: Some(
@@ -2626,7 +2610,6 @@ pub(super) fn evaluate_standalone_3d_rescue_without_cluster_with_abstention(
     };
     (
         ConstructRescueReportDto {
-            n_degron_audit,
             pross_rescue_mutations: Vec::new(),
             serp_patches,
             rescue_note: Some(rescue_note),
@@ -2642,14 +2625,7 @@ fn build_no_3d_cluster_construct_audit(
 ) -> PreparedCluster3dConstructAudit {
     let soluble_core_crop =
         PrecomputedChainSpineCore::build(construct_slice, None).soluble_core_crop;
-    let construct_rescue = req.rescue_spec.map(|_| ConstructRescueReportDto {
-        n_degron_audit: evaluate_n_degron_audit(req.construct_residues),
-        pross_rescue_mutations: Vec::new(),
-        serp_patches: Vec::new(),
-        rescue_note: Some(
-            "No linked .p3d 3D structure for cluster; 3D PROSS/SERp rescue omitted.".to_owned(),
-        ),
-    });
+    let construct_rescue = req.rescue_spec.map(|_| no_3d_rescue_report());
     PreparedCluster3dConstructAudit {
         bound_cofactors: Vec::new(),
         cofactor_contact_positions: Vec::new(),

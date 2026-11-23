@@ -13,6 +13,9 @@ workspace = true
 [lib]
 bench = false
 
+[features]
+schema = ["dep:schemars"]
+
 [dependencies]
 bytemuck.workspace = true
 crc32c.workspace = true
@@ -20,6 +23,7 @@ nonmax.workspace = true
 anyhow.workspace = true
 bytes.workspace = true
 serde.workspace = true
+schemars = { workspace = true, optional = true }
 
 [dev-dependencies]
 proptest.workspace = true

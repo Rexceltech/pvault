@@ -10,6 +10,8 @@ pub mod packed;
 pub mod predicates;
 pub mod prosite;
 pub mod roaring_view;
+#[cfg(feature = "schema")]
+mod schema_impls;
 pub mod search;
 pub mod sha256;
 pub mod simd;

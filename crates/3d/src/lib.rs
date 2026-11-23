@@ -17,6 +17,8 @@ pub mod projection;
 #[cfg(test)]
 mod proptest_se3;
 pub mod ribbon;
+#[cfg(feature = "schema")]
+mod schema_impls;
 pub mod sidechain;
 pub mod state3di;
 pub mod state3di_weights;

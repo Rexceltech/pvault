@@ -146,6 +146,7 @@ pub const PVAULT30_LEGACY_MAGIC: [u8; 8] = *b"PVAULT30";
 #[derive(
     Copy, Clone, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
 )]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum VaultEntityKind {
     /// Full-length gene-product or cluster sequence (`sprot`, `uniref30`, `colabfold_envdb`, FASTA).

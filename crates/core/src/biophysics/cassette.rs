@@ -202,6 +202,7 @@ const WELQUT_CORE: [Residue; 4] = [Residue::W, Residue::E, Residue::L, Residue::
 /// (`size_of::<Option<TagTerminus>>() == 1`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum TagTerminus {
     NTerm = 1,
@@ -235,6 +236,7 @@ impl TagTerminus {
 /// large solubility/purification fusion partners (`size_of::<Option<TerminalTagKind>>() == 1`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum TerminalTagKind {
     HisTag = 1,
@@ -321,6 +323,7 @@ impl TerminalTagKind {
 /// Structured terminal affinity/fusion/signal-peptide tag span in expressed-construct 1-based
 /// coordinates (`INV-SEAM-1`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DetectedTerminalTagDto {
     pub kind: TerminalTagKind,
     pub terminus: TagTerminus,
@@ -349,6 +352,7 @@ impl DetectedTerminalTagDto {
 
 /// Structured sterically blocked site-specific protease motif (`P1' == Pro`, `INV-SEAM-4`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BlockedProteaseSiteDto {
     pub label: String,
     pub terminus: TagTerminus,

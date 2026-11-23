@@ -19,8 +19,7 @@ use crate::dto::{
 use crate::multimer::is_o2_labile_fes_hint;
 use crate::surface_and_rescue::{CLADE_MIN_NEFF, MIN_PROSS_MSA_NEFF};
 use pvault_core::biophysics::{
-    ConstructCompartmentIntent, InterDomainLinkerAuditDto, NDegronAuditDto, SolubleCoreCropDto,
-    TopologySpanKind,
+    ConstructCompartmentIntent, InterDomainLinkerAuditDto, SolubleCoreCropDto, TopologySpanKind,
 };
 use pvault_core::epistasis::ConstructFitnessSummary;
 use pvault_core::types::{CofactorClass, ConstructSpan1};
@@ -826,7 +825,6 @@ impl<T, R> RescueTrackOutcome<T, R> {
 /// `ConstructRescueReportDto` is materialized from a single source of truth.
 #[derive(Clone, Debug)]
 pub(crate) struct RescueReportMeta {
-    pub(crate) n_degron_audit: NDegronAuditDto,
     pub(crate) rescue_note: Option<String>,
 }
 
@@ -846,7 +844,6 @@ pub(crate) fn materialize_construct_rescue_dto(
 ) -> Option<ConstructRescueReportDto> {
     let meta = meta?;
     Some(ConstructRescueReportDto {
-        n_degron_audit: meta.n_degron_audit.clone(),
         pross_rescue_mutations: pross_outcome.proposals().to_vec(),
         serp_patches: serp_outcome.proposals().to_vec(),
         rescue_note: meta.rescue_note.clone(),

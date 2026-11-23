@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 /// Co-translational Methionine Aminopeptidase (`MAP`) excision outcome for initiator `Met1`
 /// as a function of the penultimate (`P1'`) side-chain radius of gyration (Hirel et al., 1989).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum MapExcisionOutcome {
     /// Penultimate side chain has small radius of gyration (`Rg <= 1.29 A`: `G, A, S, C, P`);
@@ -32,6 +33,7 @@ pub enum MapExcisionOutcome {
 
 /// Proteolytic half-life stability tier under the N-degron pathway.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum NDegronStabilityTier {
     /// Stabilizing N-terminal residue ($t_{1/2} > 10\text{ h}$ in *E. coli*; $> 20\text{ h}$ in yeast/mammalian).
@@ -83,6 +85,7 @@ impl NDegronStabilityTier {
 
 /// Specific molecular recognition branch of the N-degron pathway.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum NDegronPathway {
     /// Non-degron stabilizing N-terminus.
@@ -113,6 +116,7 @@ pub enum NDegronPathway {
 
 /// Host-specific N-terminal stability classification (`tier`, `pathway`, and estimated half-life).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct HostNDegronOutcomeDto {
     pub exposed_n_terminus: char,
     pub tier: NDegronStabilityTier,
@@ -134,6 +138,7 @@ impl Default for HostNDegronOutcomeDto {
 
 /// Complete side-by-side 1D N-Degron & `MAP` excision audit (`E19`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct NDegronAuditDto {
     /// First residue of the evaluated construct (`'M'` if initiator methionine is present).
     pub first_residue: char,

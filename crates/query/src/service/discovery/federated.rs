@@ -257,8 +257,8 @@ pub fn federated_resolve_domain_architecture<S: VaultStorage, N: AsRef<str> + Sy
         }
         for brick in arch.bricks {
             let span_key = brick
-                .residue_span
-                .map(|sp| (sp.start().get(), sp.len_u16()));
+                .canonical_span
+                .map(|sp| (sp.start().get(), sp.end().get()));
             if dedup_mode == FederatedDedupMode::DeduplicateByAccessionAndLength
                 && !seen.insert((brick.family_name.clone(), span_key))
             {
@@ -269,14 +269,14 @@ pub fn federated_resolve_domain_architecture<S: VaultStorage, N: AsRef<str> + Sy
     }
 
     bricks.sort_unstable_by(|a, b| {
-        let ua = a.residue_span.is_none();
-        let ub = b.residue_span.is_none();
+        let ua = a.canonical_span.is_none();
+        let ub = b.canonical_span.is_none();
         let (sa, ea) = a
-            .residue_span
-            .map_or((0, a.seq_len), |sp| (sp.start().get(), sp.end_exclusive()));
+            .canonical_span
+            .map_or((0, a.seq_len), |sp| (sp.start().get(), sp.end().get()));
         let (sb, eb) = b
-            .residue_span
-            .map_or((0, b.seq_len), |sp| (sp.start().get(), sp.end_exclusive()));
+            .canonical_span
+            .map_or((0, b.seq_len), |sp| (sp.start().get(), sp.end().get()));
         (ua, sa, ea)
             .cmp(&(ub, sb, eb))
             .then_with(|| a.vault.cmp(&b.vault))

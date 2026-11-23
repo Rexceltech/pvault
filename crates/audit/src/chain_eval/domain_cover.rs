@@ -1806,7 +1806,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     ),
                 };
                 ConstructColumnViolationDto {
-                    centroid_col: v.centroid_col,
                     centroid_col_1based: v.centroid_col.to_1based(),
                     conserved_residue: char::from(v.conserved_residue.to_ascii_upper()).to_string(),
                     shannon_entropy_bits: v.shannon_entropy_bits,
@@ -1957,7 +1956,6 @@ mod wave3b_buried_core_tests {
     #[test]
     fn wave3b_ultraconserved_internal_deletion_promotes_effect_class_in_both_modes() {
         let viol = ConstructColumnViolationDto {
-            centroid_col: CentroidCol0::new(10).expect("col"),
             centroid_col_1based: CentroidCol1::new(11).expect("col1"),
             conserved_residue: "V".to_owned(),
             shannon_entropy_bits: 1.1,

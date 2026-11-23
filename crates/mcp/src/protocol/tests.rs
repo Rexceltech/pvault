@@ -119,3 +119,24 @@ fn test_explain_schema_and_param_deserialization_parity() {
         }
     }
 }
+
+#[cfg(feature = "schema")]
+#[test]
+fn test_mcp_generated_tools_schema_has_zero_drift() {
+    let rendered =
+        schema_gen::render_mcp_tools_schema_json().expect("compile MCP tools/list schema");
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("src/protocol/generated_tools_schema.json");
+    if std::env::var_os("PVAULT_UPDATE_SCHEMAS").is_some() {
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, &rendered).expect("write temp generated_tools_schema.json");
+        std::fs::rename(&tmp, &path).expect("atomic rename generated_tools_schema.json");
+    }
+    let committed = std::fs::read_to_string(&path).expect(
+        "generated_tools_schema.json must exist (run PVAULT_UPDATE_SCHEMAS=1 cargo test -p pvault-mcp --features schema)",
+    );
+    assert_eq!(
+        committed, rendered,
+        "generated_tools_schema.json drifted from *Params structs; regenerate with PVAULT_UPDATE_SCHEMAS=1 cargo test -p pvault-mcp --features schema"
+    );
+}

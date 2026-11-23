@@ -49,7 +49,7 @@ use crate::{
 use pvault_3d::{ExposedFreeCysDto, ProssRescueMutationDto, SerpPatchDto};
 use pvault_core::biophysics::{
     CleavageEvalOptions, ConstructCompartmentIntent, ConstructDiagnosticCategory,
-    ConstructDiagnosticSeverity, DisorderSpanProvenance, MembraneNTermTopology, NDegronAuditDto,
+    ConstructDiagnosticSeverity, DisorderSpanProvenance, MembraneNTermTopology,
     SignalPeptideOverride, SolubleCoreCropDto, TopologySpanDto, TopologySpanKind,
     compute_soluble_core_crop, evaluate_isoelectric_buffer_audit,
 };
@@ -147,7 +147,6 @@ fn make_rescue_report(
     serp: Vec<SerpPatchDto>,
 ) -> ConstructRescueReportDto {
     ConstructRescueReportDto {
-        n_degron_audit: NDegronAuditDto::default(),
         pross_rescue_mutations: pross,
         serp_patches: serp,
         rescue_note: None,

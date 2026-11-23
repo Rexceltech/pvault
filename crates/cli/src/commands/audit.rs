@@ -558,7 +558,7 @@ fn append_audit_chain_text(out: &mut String, ch: &ChainViabilityDto, multi_chain
         append_surface_audit_provenance_text(out, surf);
     }
     if let Some(ref rescue) = ch.construct_rescue {
-        append_construct_rescue_text(out, rescue);
+        append_construct_rescue_text(out, rescue, &ch.cleavage_profile.mature_n_degron);
     }
 }
 
@@ -837,10 +837,10 @@ fn append_dms_window_text(
 fn append_construct_rescue_text(
     out: &mut String,
     rescue: &pvault_query::service::ConstructRescueReportDto,
+    nd: &pvault_core::biophysics::NDegronAuditDto,
 ) {
     use std::fmt::Write as _;
 
-    let nd = &rescue.n_degron_audit;
     let _ = writeln!(
         out,
         "  Wet-Lab Construct Rescue (E16/E18/E19): N-term={}{}, MAP={} ({}%), recommendation={}",
