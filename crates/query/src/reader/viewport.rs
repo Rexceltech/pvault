@@ -996,8 +996,6 @@ fn classify_violation_severity(
                         Some(ViolationSeverityTier::UltraconservedError)
                     } else if impossible_site && s <= 0 {
                         Some(ViolationSeverityTier::ConservativeWarning)
-                    } else if impossible_site {
-                        Some(ViolationSeverityTier::CladeDivergenceInfo)
                     } else if ctx.is_exact_vault_member && s > 0 {
                         None
                     } else {
@@ -1317,12 +1315,14 @@ fn collect_construct_violations_with_3d_core(
         }
         let is_functional_site =
             in_cofactor || centroid_functional_mask.get(c).copied().unwrap_or(false);
+        let conserved_functional_site =
+            is_functional_site && passes_functional_site_conservation_floor(col_stat);
         let conserved_cofactor = in_cofactor && passes_functional_site_conservation_floor(col_stat);
         let col_impossible =
             is_anchored_impossible_site(c, col_stat, prof.neff, query_at_centroid_col, envelope);
         let is_unanchored_nonconservative_or_functional_impossible = col_impossible
             && !spec.has_explicit_reference_parent
-            && (is_functional_site
+            && (conserved_functional_site
                 || query_at_centroid_col[c].is_none_or(|(_, actual)| {
                     BLOSUM62_SCORES[actual.as_usize()][col_stat.dominant_residue.as_usize()] <= 0
                 }));
@@ -1717,13 +1717,118 @@ mod wave5_occupancy_tests {
             anchor_mode: ReferenceAnchorMode::from_flags(true, impossible),
             ..base_ctx
         };
-        let auto_tier = classify_violation_severity(defect, dom, stat, auto_ctx)
-            .expect("auto tier must emit violation");
-        let explicit_tier = classify_violation_severity(defect, dom, stat, explicit_ctx)
-            .expect("explicit parent tier must never drop violation");
+        let auto_tier = classify_violation_severity(defect, dom, stat, auto_ctx);
+        let explicit_tier = classify_violation_severity(defect, dom, stat, explicit_ctx);
+        match (explicit_tier, auto_tier) {
+            (Some(e), Some(a)) => assert!(
+                e <= a,
+                "ExplicitParent ({e:?}) must be at least as strict as AutoMatchedClade ({a:?})"
+            ),
+            (Some(_) | None, None) => {}
+            (None, Some(a)) => {
+                panic!("ExplicitParent must never drop AutoMatchedClade violation ({a:?})")
+            }
+        }
+    }
+
+    #[test]
+    fn p1_2_unanchored_exact_member_conservative_impossible_site_returns_none_and_no_lockstep() {
+        let col7 = CentroidCol0::new(7).expect("col7");
+        let mut counts_v95_i5 = [0u32; Residue::COUNT];
+        counts_v95_i5[Residue::V.as_usize()] = 95;
+        counts_v95_i5[Residue::I.as_usize()] = 5;
+        let stat_vm = ColumnConservationStats::from_counts(col7, &counts_v95_i5, 100, Residue::V);
         assert!(
-            explicit_tier <= auto_tier,
-            "ExplicitParent ({explicit_tier:?}) must be at least as strict as AutoMatchedClade ({auto_tier:?})"
+            super::super::conservation::is_single_query_evolutionary_impossibility(
+                &stat_vm,
+                120.0,
+                Residue::M
+            ),
+            "M (0% clade freq, BLOSUM62(M,V)=+1) triggers impossible_site at Neff=120"
+        );
+        let sub_m = ConstructDefect::Substituted {
+            query_pos: QueryCol0::new(7).expect("q7"),
+            actual: Residue::M,
+        };
+        let exact_auto = ViolationSeverityContext {
+            neff: 120.0,
+            anchor_mode: ReferenceAnchorMode::from_flags(false, true),
+            is_functional_site: false,
+            is_exact_vault_member: true,
+            in_multi_col_internal_deletion: false,
+        };
+        assert_eq!(
+            classify_violation_severity(sub_m, Residue::V, &stat_vm, exact_auto),
+            None,
+            "P1-2: exact WT member with conservative BLOSUM62>0 at non-functional impossible_site must suppress violation"
+        );
+        let non_exact_auto = ViolationSeverityContext {
+            is_exact_vault_member: false,
+            ..exact_auto
+        };
+        assert_eq!(
+            classify_violation_severity(sub_m, Residue::V, &stat_vm, non_exact_auto),
+            Some(ViolationSeverityTier::CladeDivergenceInfo),
+            "P1-2: non-exact unanchored conservative BLOSUM62>0 substitution must emit CladeDivergenceInfo"
+        );
+
+        let mut counts_noisy = [0u32; Residue::COUNT];
+        counts_noisy[Residue::V.as_usize()] = 55;
+        counts_noisy[Residue::I.as_usize()] = 20;
+        counts_noisy[Residue::L.as_usize()] = 15;
+        counts_noisy[Residue::A.as_usize()] = 10;
+        let stat_noisy = ColumnConservationStats::from_counts(col7, &counts_noisy, 100, Residue::V);
+        assert!(
+            !passes_functional_site_conservation_floor(&stat_noisy),
+            "H > 1.20 bits fails functional-site conservation floor"
+        );
+        let mut centroid = vec![Residue::A; 16];
+        centroid[7] = Residue::V;
+        let mut query = centroid.clone();
+        query[7] = Residue::M;
+        let cols: Vec<ColumnConservationStats> = (0..16u16)
+            .map(|i| {
+                let c = CentroidCol0::new(i).expect("c");
+                if i == 7 {
+                    stat_noisy.clone()
+                } else {
+                    let mut cnt = [0u32; Residue::COUNT];
+                    cnt[Residue::A.as_usize()] = 100;
+                    ColumnConservationStats::from_counts(c, &cnt, 100, Residue::A)
+                }
+            })
+            .collect();
+        let prof = CladeConservationProfile {
+            cluster_id: ClusterId::new(1).expect("cid"),
+            total_cluster_seqs: 120,
+            matched_seq_count: 120,
+            neff: 120.0,
+            neff_per_sqrt_len: 120.0 / 16.0_f32.sqrt(),
+            foldability_tier: crate::reader::FoldabilityTier::AlphaFold3Ready,
+            centroid_residues: centroid.clone(),
+            columns: cols,
+        };
+        let query_at_col: Vec<Option<(QueryCol0, Residue)>> = query
+            .iter()
+            .enumerate()
+            .map(|(i, &r)| Some((QueryCol0::try_from_usize(i).expect("q"), r)))
+            .collect();
+        let envelope = AlignedDomainEnvelope::compute(&centroid, &query_at_col);
+        let (_violations, has_unanchored_impossible_site) = collect_construct_violations(
+            &query_at_col,
+            &envelope,
+            &ConstructViolationEvalSpec {
+                query: &query,
+                centroid: &centroid,
+                clade_profile: Some(&prof),
+                contact_positions: &[col7],
+                is_exact_vault_member: true,
+                has_explicit_reference_parent: false,
+            },
+        );
+        assert!(
+            !has_unanchored_impossible_site,
+            "P1-2 lockstep: non-conserved functional-site mask with BLOSUM62>0 must not set has_unanchored_impossible_site"
         );
     }
 

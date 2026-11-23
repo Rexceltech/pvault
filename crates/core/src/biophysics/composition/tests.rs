@@ -452,10 +452,10 @@ fn test_soluble_crop_ignoring_refuted_tm_preserves_cterm_metal_anchor_and_trims_
         "Refuted TM 1D crop must retain C-terminal metal anchor (..={anchor_end}) and abstain on 1D IDR tail without 3D coordinates (len={seq_len}): {ignoring_tm:?}"
     );
     assert!(
-        rationale
+        !rationale
             .iter()
             .any(|r| r.contains("metal-coordination core")),
-        "Expected canonical metal-anchor rationale: {rationale:?}"
+        "INV-P2-2-METAL-ANCHOR-TRUTHFULNESS: uncropped construct (!crop_applied) must NOT emit stale metal-anchor rationale: {rationale:?}"
     );
     assert!(
         !rationale

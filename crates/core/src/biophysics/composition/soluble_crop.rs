@@ -1274,9 +1274,27 @@ fn compute_cassette_aware_core_crop(params: &CassetteCropParams<'_>) -> SolubleC
 
     let CoreCropWindowState {
         crop_bounds,
-        mut rationale,
+        rationale,
         ..
     } = state;
+    finalize_soluble_core_crop_dto(
+        crop_bounds,
+        rationale,
+        params.slice,
+        eval.sp_cleave,
+        eval.topology_spans,
+        seq_len,
+    )
+}
+
+fn finalize_soluble_core_crop_dto(
+    crop_bounds: ResidueSpan1Based,
+    mut rationale: Vec<String>,
+    slice: crate::types::PolypeptideSlice<'_>,
+    sp_cleave: Option<u16>,
+    topology_spans: Vec<TopologySpanDto>,
+    seq_len: u16,
+) -> SolubleCoreCropDto {
     let start_pos = crop_bounds.start_pos;
     let end_pos = crop_bounds.end_pos;
     let trimmed_n = start_pos.saturating_sub(1);
@@ -1291,12 +1309,12 @@ fn compute_cassette_aware_core_crop(params: &CassetteCropParams<'_>) -> SolubleC
         crop_applied,
         trimmed_n_term_residues: trimmed_n,
         trimmed_c_term_residues: trimmed_c,
-        signal_peptide_cleavage_pos: eval.sp_cleave.and_then(ConstructPos1::new),
-        topology_spans: eval.topology_spans,
+        signal_peptide_cleavage_pos: sp_cleave.and_then(ConstructPos1::new),
+        topology_spans,
         rationale,
         removed_functional_motifs: Vec::new(),
     };
-    dto.populate_removed_functional_motifs(params.slice);
+    dto.populate_removed_functional_motifs(slice);
     dto
 }
 
@@ -1484,24 +1502,14 @@ fn compute_soluble_core_crop_impl(
         rationale,
         ..
     } = state;
-    let start_pos = crop_bounds.start_pos;
-    let end_pos = crop_bounds.end_pos;
-    let trimmed_n = start_pos.saturating_sub(1);
-    let trimmed_c = seq_len.saturating_sub(end_pos);
-    let crop_applied = trimmed_n > 0 || trimmed_c > 0;
-
-    let mut dto = SolubleCoreCropDto {
-        recommended_span: crop_bounds.to_span1(),
-        crop_applied,
-        trimmed_n_term_residues: trimmed_n,
-        trimmed_c_term_residues: trimmed_c,
-        signal_peptide_cleavage_pos: sp_cleave.and_then(ConstructPos1::new),
-        topology_spans,
+    finalize_soluble_core_crop_dto(
+        crop_bounds,
         rationale,
-        removed_functional_motifs: Vec::new(),
-    };
-    dto.populate_removed_functional_motifs(slice);
-    dto
+        slice,
+        sp_cleave,
+        topology_spans,
+        seq_len,
+    )
 }
 
 /// Computes the deterministic 1-click soluble folded-core crop (`recommended_span`),

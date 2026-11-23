@@ -1259,24 +1259,31 @@ fn canary_p1_6_p2_2_p2_6_p2_7_m_dna_putative_pocket_synthetic_linker_and_ultra_s
         "P1-6: M-prefixed DNA must emit NUCLEOTIDE_LIKE_SEQUENCE Error"
     );
 
-    // 2. P2-2: Putative apo pocket anchor on uncropped construct must NOT claim verified metal core.
+    // 2. P2-2: Both PutativePocketAnchor AND MetalCluster on an untagged, uncropped construct
+    //    (`crop_applied == false`) must NOT emit "Retained intact structural metal-coordination core".
     let raw_gfp = parse_canary_res(EGFP_CORE);
     let seq_len_u16 = u16::try_from(raw_gfp.len()).expect("len");
-    let anchor = ProtectedCoreAnchor::putative_pocket(10, 40, seq_len_u16);
-    let crop = compute_soluble_core_crop_with_anchors(
-        pvault_core::types::PolypeptideSlice::full_length(&raw_gfp),
-        &[anchor],
-    );
-    assert!(!crop.crop_applied);
-    assert!(
-        !crop
-            .rationale
-            .iter()
-            .any(|r| r.contains("structural metal-coordination core")),
-        "P2-2: uncropped putative pocket must NOT emit verified metal-coordination rationale: {:?}",
-        crop.rationale
-    );
-    assert_eq!(anchor.kind, CoreAnchorKind::PutativePocketAnchor);
+    let putative_anchor = ProtectedCoreAnchor::putative_pocket(10, 40, seq_len_u16);
+    assert_eq!(putative_anchor.kind, CoreAnchorKind::PutativePocketAnchor);
+    for anchor in [
+        putative_anchor,
+        ProtectedCoreAnchor::metal_cluster(10, 40, seq_len_u16),
+    ] {
+        let crop = compute_soluble_core_crop_with_anchors(
+            pvault_core::types::PolypeptideSlice::full_length(&raw_gfp),
+            &[anchor],
+        );
+        assert!(!crop.crop_applied);
+        assert!(
+            !crop
+                .rationale
+                .iter()
+                .any(|r| r.contains("structural metal-coordination core")),
+            "P2-2: uncropped {:?} anchor must NOT emit verified metal-coordination rationale: {:?}",
+            anchor.kind,
+            crop.rationale
+        );
+    }
 
     // 3. P2-6: Pure synthetic linker M(GGGGS)x20 with 0 domains must emit INTER_DOMAIN_LINKER_SKIPPED
     //    and NEVER INTER_DOMAIN_LINKER_LIABILITY.
