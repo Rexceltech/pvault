@@ -69,6 +69,29 @@ fn test_explain_schema_and_param_deserialization_parity() {
     let tools = payload["tools"].as_array().expect("tools array");
     for tool in tools {
         let name = tool["name"].as_str().expect("tool name");
+        let annotations = tool["annotations"]
+            .as_object()
+            .expect("each MCP tool must declare read-only annotations");
+        assert_eq!(
+            annotations.get("readOnlyHint").and_then(Value::as_bool),
+            Some(true),
+            "{name} must declare readOnlyHint=true"
+        );
+        assert_eq!(
+            annotations.get("destructiveHint").and_then(Value::as_bool),
+            Some(false),
+            "{name} must declare destructiveHint=false"
+        );
+        assert_eq!(
+            annotations.get("idempotentHint").and_then(Value::as_bool),
+            Some(true),
+            "{name} must declare idempotentHint=true"
+        );
+        assert_eq!(
+            annotations.get("openWorldHint").and_then(Value::as_bool),
+            Some(false),
+            "{name} must declare openWorldHint=false"
+        );
         let props = tool["inputSchema"]["properties"]
             .as_object()
             .expect("properties object");

@@ -9,8 +9,8 @@ fn schema_vault_overview() -> Value {
         "inputSchema": {
             "type": "object",
             "properties": {
-                "vault": { "type": "string", "description": "Vault name." },
-                "include": { "type": "array", "description": "'sections', 'provenance'." }
+                "vault": { "type": "string", "description": "Vault." },
+                "include": { "type": "array", "description": "'sections','provenance'." }
             }
         }
     })
@@ -19,7 +19,7 @@ fn schema_vault_overview() -> Value {
 fn schema_lookup_accession() -> Value {
     json!({
         "name": "pvault_lookup_accession",
-        "description": "Lookup records (sequence, termini, aligned_span) by accession, stem, prefix, seq_id, seq_hash, or domain_architecture.",
+        "description": "Lookup records (seq, termini, aligned_span) by accession, stem, prefix, seq_id, seq_hash, or domain_architecture.",
         "inputSchema": {
             "type": "object",
             "required": ["query"],
@@ -29,11 +29,11 @@ fn schema_lookup_accession() -> Value {
                 "mode": {
                     "type": "string",
                     "enum": ["exact", "prefix", "stem", "seq_id", "seq_hash", "domain_architecture"],
-                    "description": "Lookup mode (default 'exact')."
+                    "description": "Mode (default 'exact')."
                 },
-                "limit": { "type": "integer", "description": "Max matches (default 5)." },
-                "include": { "type": "array", "description": "'cluster_delta', 'biophysics', 'motifs'." },
-                "output_path": { "type": "string", "description": "Export (.tsv, .jsonl, .fasta)." }
+                "limit": { "type": "integer", "description": "Max (default 5)." },
+                "include": { "type": "array", "description": "'cluster_delta','biophysics','motifs'." },
+                "output_path": { "type": "string", "description": "Export .tsv/.jsonl/.fasta." }
             }
         }
     })
@@ -48,9 +48,9 @@ fn schema_query() -> Value {
             "required": ["query"],
             "properties": {
                 "query": { "type": "string", "description": "FROM <vault|v1 UNION v2|structures> [WHERE ...] [GROUP BY cluster] [ORDER BY ...] [LIMIT ...] [OFFSET ...] [PRECISION QUANTIZED|EXACT] [SELECT ...]." },
-                "explain": { "type": "boolean", "description": "Zero-scan plan only (omits rows and handle_id)." },
-                "histograms": { "type": "boolean", "description": "Include length/tax/superkingdom histograms (default false)." },
-                "output_path": { "type": "string", "description": "Summary-free export (.tsv, .jsonl, .fasta; <=5000 rows)." }
+                "explain": { "type": "boolean", "description": "Plan only (omits rows and handle_id)." },
+                "histograms": { "type": "boolean", "description": "Include histograms (default false)." },
+                "output_path": { "type": "string", "description": "Export .tsv/.jsonl/.fasta (<=5000)." }
             }
         }
     })
@@ -65,33 +65,33 @@ fn schema_search_homologs() -> Value {
             "required": ["query"],
             "properties": {
                 "vault": { "type": "string", "description": "Vault, group, 'all', or 'v1,v2'." },
-                "query": { "type": "string", "description": "1D seq, 3Di accession/seq, or inline .pdb/.cif." },
+                "query": { "type": "string", "description": "1D seq, 3Di acc/seq, or .pdb/.cif." },
                 "mode": {
                     "type": "string",
                     "enum": ["homolog_align", "structural_3di"],
-                    "description": "Search mode."
+                    "description": "Mode."
                 },
-                "where": { "type": "string", "description": "WHERE filter or @h_xxxx (plddt/b_factor for 3Di)." },
-                "min_pct_id": { "type": "integer", "description": "Min 1D % id (default 20 in 1D, 0 in 3Di)." },
-                "min_pct_id_3di": { "type": "integer", "description": "Min 3Di % id." },
-                "min_cov": { "type": "integer", "description": "Min % coverage." },
+                "where": { "type": "string", "description": "WHERE or @h_xxxx." },
+                "min_pct_id": { "type": "integer", "description": "Min 1D %id." },
+                "min_pct_id_3di": { "type": "integer", "description": "Min 3Di %id." },
+                "min_cov": { "type": "integer", "description": "Min %cov." },
                 "max_e_value": { "type": "number", "description": "Max E-value." },
-                "dedup_by_protein": { "type": "boolean", "description": "Collapse chains per protein (3Di)." },
+                "dedup_by_protein": { "type": "boolean", "description": "Dedup chains (3Di)." },
                 "comp_bias": {
                     "type": "string",
                     "enum": ["local_sliding_window", "none"],
-                    "description": "Bias mode."
+                    "description": "Bias."
                 },
                 "scoring_mode": {
                     "type": "string",
                     "enum": ["blosum62", "entropy_weighted"],
-                    "description": "1D matrix."
+                    "description": "Matrix."
                 },
-                "two_pass": { "type": "boolean", "description": "Two-pass search." },
-                "limit": { "type": "integer", "description": "Max hits (1..=32)." },
-                "sort": { "type": "string", "description": "1D: score_desc, pct_id_desc, cov_desc, members_desc; 3Di: structural_score_desc, tm_score_desc, lddt_desc, bit_score_desc, evalue_asc." },
-                "include": { "type": "array", "description": "'sequence', 'description'." },
-                "output_path": { "type": "string", "description": "Export (.tsv, .jsonl, .fasta)." }
+                "two_pass": { "type": "boolean", "description": "Two-pass." },
+                "limit": { "type": "integer", "description": "Max (1..=32)." },
+                "sort": { "type": "string", "description": "1D: score|pct_id|cov|members_desc; 3Di: structural_score|tm_score|lddt|bit_score_desc|evalue_asc." },
+                "include": { "type": "array", "description": "'sequence','description'." },
+                "output_path": { "type": "string", "description": "Export .tsv/.jsonl/.fasta." }
             }
         }
     })
@@ -100,29 +100,29 @@ fn schema_search_homologs() -> Value {
 fn schema_inspect_cluster() -> Value {
     json!({
         "name": "pvault_inspect_cluster",
-        "description": "Cluster conservation, Neff, foldability, 3D hotspots, optional subclade slicing & ASR.",
+        "description": "Cluster conservation, Neff, foldability, 3D hotspots, subclade slicing & ASR.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "vault": { "type": "string", "description": "Vault name." },
+                "vault": { "type": "string", "description": "Vault." },
                 "cluster_id": { "type": "integer", "description": "cluster_id." },
-                "family_name": { "type": "string", "description": "Family name." },
+                "family_name": { "type": "string", "description": "Family." },
                 "where": { "type": "string", "description": "WHERE or @h_xxxx." },
-                "slice_subclade": { "type": "boolean", "description": "Tree + ASR + subclade handle." },
-                "node_id": { "type": "integer", "description": "Tree node_id (default root)." },
+                "slice_subclade": { "type": "boolean", "description": "Tree+ASR+handle." },
+                "node_id": { "type": "integer", "description": "Tree node_id." },
                 "algorithm": {
                     "type": "string",
                     "enum": ["nj", "upgma"],
-                    "description": "Tree algorithm."
+                    "description": "Tree algo."
                 },
                 "asr_model": {
                     "type": "string",
                     "enum": ["blosum62", "jukes-cantor"],
-                    "description": "ASR model."
+                    "description": "ASR."
                 },
-                "sdp_rules": { "type": "string", "description": "SDP rules (e.g. '42=C,88=H')." },
-                "max_leaves": { "type": "integer", "description": "Max leaves (default 64)." },
-                "output_path": { "type": "string", "description": "Export (.json, .nwk, .fasta)." }
+                "sdp_rules": { "type": "string", "description": "SDP e.g. '42=C,88=H'." },
+                "max_leaves": { "type": "integer", "description": "Max leaves (64)." },
+                "output_path": { "type": "string", "description": "Export .json/.nwk/.fasta." }
             }
         }
     })
@@ -131,18 +131,18 @@ fn schema_inspect_cluster() -> Value {
 fn schema_measure_3d_geometry() -> Value {
     json!({
         "name": "pvault_measure_3d_geometry",
-        "description": "Single-structure 3D Ca/Cb distances, lDDT/TM-score, constellation check, or PDB export.",
+        "description": "3D Ca/Cb distances, lDDT/TM-score, constellation check, or PDB export.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "vault": { "type": "string", "description": "Vault name." },
-                "seq_id": { "type": "integer", "description": "seq_id (seq_id or accession required)." },
-                "accession": { "type": "string", "description": "Accession (seq_id or accession required)." },
-                "residue_pairs": { "type": "array", "description": "<=16 1-based [r1,r2] pairs." },
-                "constellation": { "type": "string", "description": "Constellation (Cβ–Cβ Å, ':ca' for Cα)." },
-                "export_pdb": { "type": "boolean", "description": "Export backbone PDB." },
-                "output_pdb_path": { "type": "string", "description": "Local PDB path." },
-                "state_idx": { "type": "integer", "description": "0-based state index." }
+                "vault": { "type": "string", "description": "Vault." },
+                "seq_id": { "type": "integer", "description": "seq_id (or accession)." },
+                "accession": { "type": "string", "description": "Accession (or seq_id)." },
+                "residue_pairs": { "type": "array", "description": "<=16 [r1,r2] pairs." },
+                "constellation": { "type": "string", "description": "Constellation (Cβ–Cβ Å, ':ca')." },
+                "export_pdb": { "type": "boolean", "description": "Export PDB." },
+                "output_pdb_path": { "type": "string", "description": "PDB path." },
+                "state_idx": { "type": "integer", "description": "0-based state." }
             }
         }
     })
@@ -155,31 +155,31 @@ fn schema_materialize_msa() -> Value {
         "inputSchema": {
             "type": "object",
             "properties": {
-                "vault": { "type": "string", "description": "Vault or group." },
+                "vault": { "type": "string", "description": "Vault/group." },
                 "handle_id_or_cluster_id": { "type": "string", "description": "Handle, cluster_id, or family." },
-                "fasta_query": { "type": "string", "description": "FASTA for ColabFold bundle." },
-                "output_path": { "type": "string", "description": "Output (.a3m or .tar.gz)." },
-                "max_sequences": { "type": "integer", "description": "Max seqs (1000 or 10000)." },
-                "where": { "type": "string", "description": "WHERE filter (pct_id/cov to cluster centroid)." },
-                "col_start": { "type": "integer", "description": "0-based start col." },
+                "fasta_query": { "type": "string", "description": "FASTA for bundle." },
+                "output_path": { "type": "string", "description": "Path (.a3m/.tar.gz)." },
+                "max_sequences": { "type": "integer", "description": "Max seqs." },
+                "where": { "type": "string", "description": "WHERE (pct_id/cov to cluster centroid)." },
+                "col_start": { "type": "integer", "description": "0-based col." },
                 "col_count": { "type": "integer", "description": "Col count." },
-                "query_seq": { "type": "string", "description": "Query seq for projected MSA." },
+                "query_seq": { "type": "string", "description": "Projected query." },
                 "header_format": {
                     "type": "string",
                     "enum": ["seq_id", "accession"],
-                    "description": "Header format."
+                    "description": "Header."
                 },
-                "subsampling": { "type": "string", "description": "'top_identity', 'hhfilter', 'afcluster'." },
-                "sdp_rules": { "type": "string", "description": "SDP rules (e.g. '42=C,88=H')." },
+                "subsampling": { "type": "string", "description": "'top_identity'|'hhfilter'|'afcluster'." },
+                "sdp_rules": { "type": "string", "description": "SDP e.g. '42=C,88=H'." },
                 "mode": {
                     "type": "string",
                     "enum": ["all", "unpaired", "paired"],
-                    "description": "ColabFold mode."
+                    "description": "MSA mode."
                 },
                 "pairing_strategy": {
                     "type": "string",
                     "enum": ["greedy", "best", "operon"],
-                    "description": "Paralog pairing."
+                    "description": "Pairing."
                 }
             }
         }
@@ -193,13 +193,13 @@ fn schema_evaluate_construct() -> Value {
         "inputSchema": {
             "type": "object",
             "properties": {
-                "vault": { "type": "string", "description": "Vault name." },
-                "cluster_id": { "type": "integer", "description": "Numeric cluster_id." },
-                "family_name": { "type": "string", "description": "Family name." },
-                "construct_seq": { "type": "string", "description": "Sequence or inline FASTA." },
+                "vault": { "type": "string", "description": "Vault." },
+                "cluster_id": { "type": "integer", "description": "cluster_id." },
+                "family_name": { "type": "string", "description": "Family." },
+                "construct_seq": { "type": "string", "description": "Seq/FASTA." },
                 "fasta_query": { "type": "string", "description": "Monomer/multimer FASTA." },
-                "pairing_strategy": { "type": "string", "enum": ["greedy", "best", "operon"], "description": "Multimer pairing." },
-                "construct_seqs": { "type": "array", "description": "<=128 batch constructs." },
+                "pairing_strategy": { "type": "string", "enum": ["greedy", "best", "operon"], "description": "Pairing." },
+                "construct_seqs": { "type": "array", "description": "<=128 batch seqs." },
                 "scan_mutagenesis_span": {
                     "oneOf": [
                         {
@@ -214,18 +214,33 @@ fn schema_evaluate_construct() -> Value {
                             "maxItems": 2
                         }
                     ],
-                    "description": "1-based {start,end} or [start,end] DMS span (<=64)."
+                    "description": "1-based {start,end} or [start,end] (<=64)."
                 },
-                "output_path": { "type": "string", "description": "Full report JSON path." },
-                "where": { "type": "string", "description": "WHERE filter or @h_xxxx." },
-                "include_epistasis": { "type": "boolean", "description": "Include MI_APC couplings." },
-                "include_rescue": { "type": "boolean", "description": "Include PROSS/SERp rescue." },
-                "intent": { "type": "string", "enum": ["cytosolic", "secreted", "membrane"], "description": "Compartment intent." },
-                "max_active_cols": { "type": "integer", "description": "Active cols (2..=64)." },
-                "top_k": { "type": "integer", "description": "Top pairs/mutants (1..=64)." }
+                "output_path": { "type": "string", "description": "Report JSON path." },
+                "where": { "type": "string", "description": "WHERE or @h_xxxx." },
+                "include_epistasis": { "type": "boolean", "description": "MI_APC couplings." },
+                "include_rescue": { "type": "boolean", "description": "PROSS/SERp rescue." },
+                "intent": { "type": "string", "enum": ["cytosolic", "secreted", "membrane"], "description": "Compartment." },
+                "max_active_cols": { "type": "integer", "description": "Cols (2..=64)." },
+                "top_k": { "type": "integer", "description": "Top-k (1..=64)." }
             }
         }
     })
+}
+
+fn with_read_only_annotations(mut tool: Value) -> Value {
+    if let Some(obj) = tool.as_object_mut() {
+        obj.insert(
+            "annotations".to_owned(),
+            json!({
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            }),
+        );
+    }
+    tool
 }
 
 /// Returns the static MCP `tools/list` schema payload for all 8 `pvault_*` tools (`< 8,192 B`).
@@ -233,14 +248,14 @@ fn schema_evaluate_construct() -> Value {
 pub fn list_tools_payload() -> Value {
     json!({
         "tools": [
-            schema_vault_overview(),
-            schema_lookup_accession(),
-            schema_query(),
-            schema_search_homologs(),
-            schema_inspect_cluster(),
-            schema_measure_3d_geometry(),
-            schema_materialize_msa(),
-            schema_evaluate_construct(),
+            with_read_only_annotations(schema_vault_overview()),
+            with_read_only_annotations(schema_lookup_accession()),
+            with_read_only_annotations(schema_query()),
+            with_read_only_annotations(schema_search_homologs()),
+            with_read_only_annotations(schema_inspect_cluster()),
+            with_read_only_annotations(schema_measure_3d_geometry()),
+            with_read_only_annotations(schema_materialize_msa()),
+            with_read_only_annotations(schema_evaluate_construct()),
         ]
     })
 }
