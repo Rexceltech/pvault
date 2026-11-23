@@ -1337,10 +1337,16 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         {
             vec![prim]
         } else if spec.is_monomer
-            && spec
-                .structural_hits
-                .iter()
-                .any(|h| h.pct_id_1d >= 85 && h.cov_query >= 80)
+            && self.structure_vault().is_some_and(|p3d| {
+                let packed_table = p3d.packed_residue_table();
+                spec.structural_hits.iter().any(|h| {
+                    crate::multimer_novelty::is_solved_experimental_hit(
+                        p3d,
+                        packed_table.as_ref(),
+                        h,
+                    )
+                })
+            })
         {
             Vec::new()
         } else if !spec.is_monomer && spec.multimer_has_shared_exact {
@@ -1372,12 +1378,16 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     ) -> ResolvedTemplateCatalog {
         let n = input.cargo_chains.len();
         let mut entries: Vec<Option<ResolvedChainTemplateEntry>> = Vec::with_capacity(n);
-        if self.structure_vault().is_none() || n == 0 {
+        let Some(p3d) = self.structure_vault() else {
             entries.resize_with(n, || None);
+            return ResolvedTemplateCatalog { entries };
+        };
+        if n == 0 {
             return ResolvedTemplateCatalog { entries };
         }
         let multimer_has_shared_exact = n > 1
             && crate::multimer_novelty::multimer_hits_already_have_exact_shared_stem(
+                p3d,
                 input.cargo_chains,
                 input.chain_modes,
                 input.per_chain_hits,

@@ -1780,8 +1780,28 @@ fn monomer_novelty_hit_rank_key(
     )
 }
 
-fn is_solved_experimental_hit(hit: &P3dStructuralSearchHitDto) -> bool {
-    passes_monomer_pdb_novelty_floor(hit) && hit.pct_id_1d >= 85 && hit.cov_query >= 80
+/// Returns `true` iff `hit` is a valid, clean (experimental, non-unmodeled, non-low-complexity)
+/// wwPDB chain meeting the monomer `AlreadySolved` identity and coverage bar
+/// (`INV-W4C-TEMPLATE-CATALOG-3`, `INV-W1A-X-GUARD-3LAYER-2`, `INV-W4C-POLYALA-ENTROPY-4`).
+pub(crate) fn is_solved_experimental_hit(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    packed_table: Option<&pvault_storage::p3d::P3dPackedResidueTable<'_>>,
+    hit: &P3dStructuralSearchHitDto,
+) -> bool {
+    if !passes_monomer_pdb_novelty_floor(hit) || hit.pct_id_1d < 85 || hit.cov_query < 80 {
+        return false;
+    }
+    if parse_experimental_pdb_id_4(hit_raw_accession_source(hit), hit.chain_id).is_none() {
+        return false;
+    }
+    let Some(cid) = P3dChainId::new(hit.chain_id) else {
+        return false;
+    };
+    p3d.index_view()
+        .soa_3d()
+        .source(cid.get() as usize)
+        .is_some_and(StructureSource::is_experimental)
+        && !is_unmodeled_or_low_complexity_p3d_chain_with_table(packed_table, cid)
 }
 
 fn union_monomer_catalog_hits(
@@ -1797,7 +1817,10 @@ fn union_monomer_catalog_hits(
     }
     let existing = per_chain_hits.hits_for_chain(chain_idx);
     let existing_ids: BTreeSet<u32> = existing.iter().map(|h| h.chain_id).collect();
-    let existing_has_solved = existing.iter().any(is_solved_experimental_hit);
+    let packed_table = p3d.packed_residue_table();
+    let existing_has_solved = existing
+        .iter()
+        .any(|h| is_solved_experimental_hit(p3d, packed_table.as_ref(), h));
     let primary_missing = entry
         .primary_exp_cid
         .filter(|prim| !existing_ids.contains(&prim.get()));
@@ -1817,8 +1840,10 @@ fn union_monomer_catalog_hits(
             .collect();
         evaluated.extend(prim_hits);
     }
-    let has_solved_after_primary =
-        existing_has_solved || evaluated.iter().any(is_solved_experimental_hit);
+    let has_solved_after_primary = existing_has_solved
+        || evaluated
+            .iter()
+            .any(|h| is_solved_experimental_hit(p3d, packed_table.as_ref(), h));
     if !has_solved_after_primary && entry.primary_exp_cid.is_none() {
         let secondary_cids: Vec<P3dChainId> = entry
             .experimental_cids
@@ -1891,9 +1916,11 @@ fn stem_for_p3d_chain_id(
 }
 
 /// Returns `true` iff `per_chain_hits` already contains a shared exact (`>= 95% id`, `>= 90% cov`)
-/// experimental wwPDB stem covering every valid `FullProtein` cargo equivalence class
-/// (`INV-W4C-TEMPLATE-CATALOG-3`).
+/// clean (experimental, non-unmodeled, non-low-complexity) wwPDB stem covering every valid
+/// `FullProtein` cargo equivalence class (`INV-W4C-TEMPLATE-CATALOG-3`,
+/// `INV-W1A-X-GUARD-3LAYER-2`, `INV-W4C-POLYALA-ENTROPY-4`).
 pub(crate) fn multimer_hits_already_have_exact_shared_stem(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
     cargo_chains: &[ParsedFastaChain],
     chain_modes: &[super::chain_eval::ChainAuditExecutionMode],
     per_chain_hits: &ChainStructuralHitCsr,
@@ -1925,10 +1952,11 @@ pub(crate) fn multimer_hits_already_have_exact_shared_stem(
                 .collect()
         })
         .collect();
-    has_already_solved_exact_shared_stem_in_hits(&classes, per_chain_hits)
+    has_already_solved_exact_shared_stem_in_hits(p3d, &classes, per_chain_hits)
 }
 
 fn has_already_solved_exact_shared_stem_in_hits(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
     classes: &[Vec<usize>],
     per_chain_hits: &ChainStructuralHitCsr,
 ) -> bool {
@@ -1937,6 +1965,8 @@ fn has_already_solved_exact_shared_stem_in_hits(
     if classes.len() < 2 {
         return false;
     }
+    let soa = p3d.index_view().soa_3d();
+    let packed_table = p3d.packed_residue_table();
     let mut shared: Option<BTreeSet<[u8; 4]>> = None;
     let mut stem_distinct_cids: BTreeMap<[u8; 4], BTreeSet<u32>> = BTreeMap::new();
     for c_indices in classes {
@@ -1946,6 +1976,11 @@ fn has_already_solved_exact_shared_stem_in_hits(
                 && hit.cov_query >= 90
                 && let Some(pdb_id) =
                     parse_experimental_pdb_id_4(hit_raw_accession_source(hit), hit.chain_id)
+                && let Some(cid) = P3dChainId::new(hit.chain_id)
+                && soa
+                    .source(cid.get() as usize)
+                    .is_some_and(StructureSource::is_experimental)
+                && !is_unmodeled_or_low_complexity_p3d_chain_with_table(packed_table.as_ref(), cid)
             {
                 cls_solved.insert(pdb_id);
                 stem_distinct_cids
@@ -2100,7 +2135,8 @@ fn union_multimer_catalog_hits(
                 .collect()
         })
         .collect();
-    if classes.is_empty() || has_already_solved_exact_shared_stem_in_hits(&classes, per_chain_hits)
+    if classes.is_empty()
+        || has_already_solved_exact_shared_stem_in_hits(p3d, &classes, per_chain_hits)
     {
         return None;
     }

@@ -1479,3 +1479,210 @@ fn wave4c_r2_homodimer_and_close_paralog_monomer_hit_still_discover_dimers() {
         assert_eq!(top_asm.subunit_mappings.len(), 2);
     }
 }
+
+fn run_core_audit_with_hits(
+    svc: &VaultService<LocalMmapStorage>,
+    fasta: &str,
+    per_chain_hits: &ChainStructuralHitCsr,
+) -> crate::dto::ConstructAuditReportDto {
+    let parsed = parse_audit_chains_tolerant(fasta);
+    let q = ConstructAuditQuery::new(fasta);
+    let search = crate::AuditSvc(svc)
+        .search_audit_chain_clusters(&parsed.chains, &[], None, None, q.pass_mode, None)
+        .expect("search");
+    let n = parsed.chains.len();
+    let offsets = vec![0u16; n];
+    let strips = vec![crate::chain_eval::frames::CassetteStripKind::None; n];
+    let fusions = vec![None; n];
+    let modes = vec![crate::chain_eval::ChainAuditExecutionMode::FullProtein; n];
+    crate::AuditSvc(svc)
+        .build_construct_audit_report_core(crate::AuditCoreInput {
+            parsed_chains: &parsed.chains,
+            eval_chains: &parsed.chains,
+            cargo_chains: &parsed.chains,
+            cargo_offsets_in_eval: &offsets,
+            cassette_strip_kinds: &strips,
+            builtin_fusions: &fusions,
+            chain_modes: &modes,
+            primary_clusters: &search.clusters,
+            exact_member_anchors: &search.exact_member_anchors,
+            primary_bundles: &[],
+            per_chain_hits,
+            paired_msa: None,
+            precomputed_paired: None,
+            query: &q,
+            explicit_cid: None,
+            seeded_unique_member_sid: None,
+        })
+        .expect("core report")
+}
+
+#[test]
+fn wave4c_r3_afdb_and_unmodeled_cryoem_hits_never_short_circuit_monomer_catalog_pdb() {
+    let tmp = tempfile::tempdir().expect("tempdir r3-mono");
+    let sto = build_deep_stockholm_cluster("SRC_AFDB", "SRC_HUMAN", SRC_LIKE_120, &[]);
+    let mut afdb_chain = make_experimental_p3d_chain(
+        "AF-P12931-F1",
+        Some("SRC_HUMAN"),
+        SRC_LIKE_120,
+        1.5,
+        [0.0; 3],
+        Vec::new(),
+        Vec::new(),
+    );
+    afdb_chain.source = StructureSource::AfdbSwissProt;
+    afdb_chain.resolution = None;
+    afdb_chain.col0_quality_q = 95;
+    afdb_chain.col1_worst_quality_q = 95;
+    let x_tailed_src = format!("{SRC_LIKE_120}{}", "X".repeat(40));
+    let p3d_chains = vec![
+        afdb_chain,
+        make_experimental_p3d_chain(
+            "9BAD_A",
+            Some("9BAD_A"),
+            &x_tailed_src,
+            3.6,
+            [0.0; 3],
+            Vec::new(),
+            Vec::new(),
+        ),
+        make_experimental_p3d_chain(
+            "2SRC_A",
+            Some("SRC_HUMAN"),
+            SRC_LIKE_120,
+            1.5,
+            [0.0; 3],
+            Vec::new(),
+            Vec::new(),
+        ),
+    ];
+    let svc = build_service_with_sto_and_p3d(tmp.path(), &sto, p3d_chains);
+    let p3d = svc.structure_vault().expect("p3d");
+    let cid_afdb = p3d
+        .resolve_primary_chain_id_for_selector("AF-P12931-F1")
+        .expect("AF-P12931-F1")
+        .get();
+    let cid_9bad = p3d
+        .resolve_primary_chain_id_for_selector("9BAD_A")
+        .expect("9BAD_A")
+        .get();
+    let fasta = format!(">AF-P12931-F1\n{SRC_LIKE_120}\n");
+    let polluted_hit_sets = [
+        (
+            "afdb_only",
+            vec![mk_homolog_hit(
+                cid_afdb,
+                "AF-P12931-F1",
+                100,
+                100,
+                120,
+                0.99,
+            )],
+        ),
+        (
+            "unmodeled_25pct_x_only",
+            vec![mk_homolog_hit(cid_9bad, "9BAD_A", 100, 100, 120, 0.99)],
+        ),
+        (
+            "both_afdb_and_unmodeled_x",
+            vec![
+                mk_homolog_hit(cid_afdb, "AF-P12931-F1", 100, 100, 120, 0.99),
+                mk_homolog_hit(cid_9bad, "9BAD_A", 100, 100, 120, 0.99),
+            ],
+        ),
+    ];
+    for (case_name, hits) in polluted_hit_sets {
+        let mut per_chain_hits = ChainStructuralHitCsr::with_chain_capacity(1);
+        per_chain_hits.push_chain_hits(hits);
+        let rep = run_core_audit_with_hits(&svc, &fasta, &per_chain_hits);
+        assert_eq!(
+            rep.novelty_status,
+            ConstructNoveltyStatus::AlreadySolved,
+            "{case_name}: AFDB / >20% X hit must never suppress 2SRC promotion"
+        );
+        assert_eq!(
+            rep.shared_pdb_assemblies.first().map(|a| a.pdb_id.as_str()),
+            Some("2SRC"),
+            "{case_name}: clean experimental 2SRC must rank #1"
+        );
+    }
+}
+
+#[test]
+fn wave4c_r3_unmodeled_cryoem_dimer_never_short_circuits_clean_heterodimer_catalog() {
+    let tmp = tempfile::tempdir().expect("tempdir r3-hetero");
+    let mut paralog_bytes = SRC_LIKE_120.as_bytes().to_vec();
+    for (idx, b) in paralog_bytes.iter_mut().enumerate() {
+        if idx % 4 == 0 {
+            *b = if *b == b'L' { b'V' } else { b'L' };
+        }
+    }
+    let paralog_75 = String::from_utf8(paralog_bytes).expect("ascii");
+    let x_tail = "X".repeat(40);
+    let sto = format!(
+        "{}{}",
+        build_deep_stockholm_cluster("SRC_WT", "SRC_WT", SRC_LIKE_120, &[]),
+        build_deep_stockholm_cluster("SRC_PAR", "SRC_PAR", &paralog_75, &[]),
+    );
+    let p3d_chains = vec![
+        make_experimental_p3d_chain(
+            "9BAD_A",
+            Some("9BAD_A"),
+            &format!("{SRC_LIKE_120}{x_tail}"),
+            3.6,
+            [0.0; 3],
+            Vec::new(),
+            Vec::new(),
+        ),
+        make_experimental_p3d_chain(
+            "9BAD_B",
+            Some("9BAD_B"),
+            &format!("{paralog_75}{x_tail}"),
+            3.6,
+            [0.0, 5.0, 0.0],
+            Vec::new(),
+            Vec::new(),
+        ),
+        make_experimental_p3d_chain(
+            "3HET_A",
+            Some("SRC_WT"),
+            SRC_LIKE_120,
+            1.6,
+            [0.0; 3],
+            Vec::new(),
+            Vec::new(),
+        ),
+        make_experimental_p3d_chain(
+            "3HET_B",
+            Some("SRC_PAR"),
+            &paralog_75,
+            1.6,
+            [0.0, 5.0, 0.0],
+            Vec::new(),
+            Vec::new(),
+        ),
+    ];
+    let svc = build_service_with_sto_and_p3d(tmp.path(), &sto, p3d_chains);
+    let p3d = svc.structure_vault().expect("p3d");
+    let cid_bad_a = p3d
+        .resolve_primary_chain_id_for_selector("9BAD_A")
+        .expect("9BAD_A")
+        .get();
+    let cid_bad_b = p3d
+        .resolve_primary_chain_id_for_selector("9BAD_B")
+        .expect("9BAD_B")
+        .get();
+    let fasta = format!(">WT\n{SRC_LIKE_120}\n>PAR\n{paralog_75}\n");
+    let mut bad_only_hits = ChainStructuralHitCsr::with_chain_capacity(2);
+    bad_only_hits.push_chain_hits(vec![mk_homolog_hit(
+        cid_bad_a, "9BAD_A", 100, 100, 120, 0.99,
+    )]);
+    bad_only_hits.push_chain_hits(vec![mk_homolog_hit(
+        cid_bad_b, "9BAD_B", 100, 100, 120, 0.99,
+    )]);
+    let rep = run_core_audit_with_hits(&svc, &fasta, &bad_only_hits);
+    assert_eq!(rep.novelty_status, ConstructNoveltyStatus::AlreadySolved);
+    let top_asm = rep.shared_pdb_assemblies.first().expect("clean 3HET");
+    assert_eq!(top_asm.pdb_id, "3HET");
+    assert_eq!(top_asm.subunit_mappings.len(), 2);
+}
