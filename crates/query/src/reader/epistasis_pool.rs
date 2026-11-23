@@ -20,7 +20,7 @@ use pvault_codec::delta_codec::{
     CENTROID_GAP_BYTE, DeltaDecodeContext, decode_record_to_centroid_columns_with_lut_into,
 };
 use pvault_core::blosum::blosum62_dirichlet_column_delta_e;
-use pvault_core::search::{EValueThreshold, HomologSearchPassMode};
+use pvault_core::search::{CompositionBiasMode, EValueThreshold, HomologSearchPassMode};
 use pvault_core::types::{
     CentroidCol, CentroidCol0, ClusterId, ClusterMemberRole, Construct, ConstructPos0, DeltaOp,
     FrameProjection, LogoResidueCount, Residue, SeqId, SequenceDelta, VaultEntityKind,
@@ -42,9 +42,14 @@ pub const POOLED_EPISTASIS_MAX_SEQS_PER_CLUSTER: usize = 32;
 /// Minimum centroid sequence identity (`%`) for a secondary cluster to join a pooled MSA.
 pub const POOLED_EPISTASIS_MIN_CENTROID_PCT_ID: u8 = 25;
 
-/// Minimum alignment coverage (`%`) required for pooled clusters (`cov_query` on full-length
-/// vaults, `cov_target` on `DomainSlice` vaults like `pfam_a`).
+/// Minimum alignment coverage (`%`) required for pooled clusters (`cov_query` or `cov_target`
+/// under canonical `MMseqs2` / `ColabFold` `cov_mode = 1`, Steinegger & Söding 2017 / Mirdita et al. 2022).
 pub const POOLED_EPISTASIS_MIN_COVERAGE_PCT: u8 = 50;
+
+/// Canonical `MMseqs2` default Karlin-Altschul E-value gate (`-e 1e-3`, Steinegger & Söding 2017)
+/// required when admitting a target-covering (`cov_mode = 1`: `cov_target >= 50%`) single-domain
+/// homolog against a longer multi-domain `FullLengthProtein` query (`INV-POOL-COMPBIAS-COVM1-1`).
+pub const POOLED_EPISTASIS_TARGET_COV_MAX_EVALUE: f64 = 1e-3;
 
 /// Minimum aligned columns required for a `DomainSlice` cluster hit to contribute to a pooled MSA.
 pub const POOLED_EPISTASIS_MIN_DOMAIN_ALIGNED_COLS: usize = 30;
@@ -262,29 +267,59 @@ fn aligned_pairs_from_frame_projection(
     pairs
 }
 
+/// Canonical `MMseqs2` / `ColabFold` coverage policy for multi-cluster epistasis pooling
+/// (`INV-POOL-COMPBIAS-COVM1-1`, Steinegger & Söding 2017; Mirdita et al. 2022).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum PoolingCoveragePolicy {
+    /// Domain-slice vault (`pfam_a`): target coverage `>= 50%` over at least `min(30, anchor_len)` columns.
+    DomainSliceTarget,
+    /// Full-length protein vault (`sprot`, `uniref30`, `envdb`): query coverage `>= 50%` (`cov_mode = 2`)
+    /// OR target coverage `>= 50%` (`cov_mode = 1`) at canonical `MMseqs2` Karlin-Altschul `e_value <= 1e-3`.
+    FullLengthOrTargetDomain,
+}
+
+impl PoolingCoveragePolicy {
+    #[inline]
+    const fn for_entity_kind(entity_kind: VaultEntityKind) -> Self {
+        match entity_kind {
+            VaultEntityKind::DomainSlice => Self::DomainSliceTarget,
+            VaultEntityKind::FullLengthProtein => Self::FullLengthOrTargetDomain,
+        }
+    }
+
+    #[inline]
+    fn admits_hit(self, hit: &TransitiveClusterHit, anchor_len: usize) -> bool {
+        if hit.pct_id_to_query < POOLED_EPISTASIS_MIN_CENTROID_PCT_ID
+            && hit.pct_id_aligned < POOLED_EPISTASIS_MIN_CENTROID_PCT_ID
+        {
+            return false;
+        }
+        match self {
+            Self::DomainSliceTarget => {
+                let min_cols = POOLED_EPISTASIS_MIN_DOMAIN_ALIGNED_COLS.min(anchor_len);
+                let aligned_q_cols = usize::from(
+                    hit.query_span
+                        .end_1based()
+                        .saturating_sub(hit.query_span.start_1based())
+                        .saturating_add(1),
+                );
+                hit.cov_target >= POOLED_EPISTASIS_MIN_COVERAGE_PCT && aligned_q_cols >= min_cols
+            }
+            Self::FullLengthOrTargetDomain => {
+                hit.cov_query >= POOLED_EPISTASIS_MIN_COVERAGE_PCT
+                    || (hit.cov_target >= POOLED_EPISTASIS_MIN_COVERAGE_PCT
+                        && hit.e_value <= POOLED_EPISTASIS_TARGET_COV_MAX_EVALUE)
+            }
+        }
+    }
+}
+
 fn hit_passes_pooling_coverage(
     hit: &TransitiveClusterHit,
     entity_kind: VaultEntityKind,
     anchor_len: usize,
 ) -> bool {
-    if hit.pct_id_to_query < POOLED_EPISTASIS_MIN_CENTROID_PCT_ID
-        && hit.pct_id_aligned < POOLED_EPISTASIS_MIN_CENTROID_PCT_ID
-    {
-        return false;
-    }
-    match entity_kind {
-        VaultEntityKind::DomainSlice => {
-            let min_cols = POOLED_EPISTASIS_MIN_DOMAIN_ALIGNED_COLS.min(anchor_len);
-            let aligned_q_cols = usize::from(
-                hit.query_span
-                    .end_1based()
-                    .saturating_sub(hit.query_span.start_1based())
-                    .saturating_add(1),
-            );
-            hit.cov_target >= POOLED_EPISTASIS_MIN_COVERAGE_PCT && aligned_q_cols >= min_cols
-        }
-        VaultEntityKind::FullLengthProtein => hit.cov_query >= POOLED_EPISTASIS_MIN_COVERAGE_PCT,
-    }
+    PoolingCoveragePolicy::for_entity_kind(entity_kind).admits_hit(hit, anchor_len)
 }
 
 fn sample_cluster_ids_capped(
@@ -329,6 +364,7 @@ fn collect_pooled_cluster_plans<S: VaultStorage>(
         min_pct_id: params.min_centroid_pct_id,
         min_cov: 0,
         max_e_value: EValueThreshold::new(1e-2),
+        comp_bias: CompositionBiasMode::LocalSlidingWindow20,
         pass_mode: HomologSearchPassMode::TwoPassAdaptive,
         candidate_seqs: params.filtered_seqs,
         ..HomologSearchParams::default()
@@ -384,7 +420,7 @@ struct FlatMsaBuilder {
     l_cols: usize,
     per_cluster_cap: usize,
     max_total_rows: usize,
-    min_row_non_gap: usize,
+    entity_kind: VaultEntityKind,
     flat_msa: Vec<u8>,
     n_rows: usize,
 }
@@ -393,17 +429,23 @@ impl FlatMsaBuilder {
     fn new(l_cols: usize, per_cluster_cap: usize, entity_kind: VaultEntityKind) -> Self {
         let max_total_rows = (POOLED_EPISTASIS_MATRIX_BUDGET_BYTES / l_cols.max(1))
             .clamp(128, MAX_EPISTASIS_SAMPLED_ROWS);
-        let min_row_non_gap = match entity_kind {
-            VaultEntityKind::DomainSlice => 15.min(l_cols),
-            VaultEntityKind::FullLengthProtein => (l_cols / 4).max(1),
-        };
         Self {
             l_cols,
             per_cluster_cap,
             max_total_rows,
-            min_row_non_gap,
+            entity_kind,
             flat_msa: Vec::with_capacity(max_total_rows.min(256) * l_cols),
             n_rows: 0,
+        }
+    }
+
+    #[inline]
+    fn min_row_non_gap_for_plan(&self, aligned_cols: usize) -> usize {
+        match self.entity_kind {
+            VaultEntityKind::DomainSlice => 15.min(self.l_cols),
+            VaultEntityKind::FullLengthProtein => {
+                (self.l_cols / 4).min(aligned_cols.div_ceil(2)).max(1)
+            }
         }
     }
 
@@ -524,7 +566,8 @@ impl FlatMsaBuilder {
                     }
                 }
             }
-            if non_gap_mapped >= self.min_row_non_gap {
+            let min_row_non_gap = self.min_row_non_gap_for_plan(plan.aligned_pairs.len());
+            if non_gap_mapped >= min_row_non_gap {
                 self.flat_msa.extend_from_slice(&scratch_row);
                 self.n_rows += 1;
                 added += 1;
@@ -933,5 +976,138 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    #[test]
+    fn test_pooled_epistasis_rejects_low_complexity_repeats_and_admits_single_domain_homolog()
+    -> anyhow::Result<()> {
+        // 448-aa multi-domain SPG1-like query: 196-aa poly-Ala low-complexity flank + 56-aa GB1 domain + 196-aa flank.
+        let flank: String = "A".repeat(196);
+        let gb1 = "MTYKLILNGKTLKGETTTEAVDAATAEKVFKQYANDNGVDGEWTYDDATKTFTVTE";
+        let full_query = format!("{flank}{gb1}{flank}");
+        assert_eq!((flank.len(), gb1.len(), full_query.len()), (196, 56, 448));
+
+        // Low-complexity 75%-Ala/25%-Asp decoy: +2.5/col under Disabled (spurious hit), -0.5/col under LocalSlidingWindow20 (rejected).
+        let repeat_decoy: String = "AAAD".repeat(70);
+        let mut gb1_h1 = gb1.as_bytes().to_vec();
+        gb1_h1[5] = b'V';
+        gb1_h1[20] = b'I';
+        gb1_h1[40] = b'F';
+        let mut gb1_h2 = gb1.as_bytes().to_vec();
+        gb1_h2[6] = b'V';
+        gb1_h2[21] = b'L';
+        gb1_h2[41] = b'Y';
+
+        let sto = format!(
+            "# STOCKHOLM 1.0\n#=GF ID Spg1Primary\n#=GF AC PF90001.1\n\
+             SPG1_STRSG {full_query}\n//\n\
+             # STOCKHOLM 1.0\n#=GF ID LowCompDecoy\n#=GF AC PF90002.1\n\
+             DECOY_0 {repeat_decoy}\nDECOY_1 {repeat_decoy}\n//\n\
+             # STOCKHOLM 1.0\n#=GF ID Gb1Domain\n#=GF AC PF90003.1\n\
+             GB1_0 {gb1}\nGB1_1 {}\nGB1_2 {}\n//\n",
+            std::str::from_utf8(&gb1_h1)?,
+            std::str::from_utf8(&gb1_h2)?
+        );
+
+        let mut writer = VaultWriter::new(TopologyMode::Monolithic)
+            .with_entity_kind(VaultEntityKind::FullLengthProtein);
+        parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+        let tmp = tempfile::tempdir()?;
+        let vault_path = tmp.path().join("spg1_domain_pooling.pvault");
+        writer.finish(&vault_path)?;
+
+        let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
+        let anchor = residues_from_str(&full_query);
+        let by_fam =
+            |ac| reader.resolve_cluster(pvault_storage::reader::ClusterSelector::ByFamily(ac));
+        let (primary_cid, decoy_cid, gb1_cid) = (
+            by_fam("PF90001.1")?,
+            by_fam("PF90002.1")?,
+            by_fam("PF90003.1")?,
+        );
+
+        // Control check: legacy CompositionBiasMode::Disabled produces a spurious hit on the low-complexity decoy.
+        let disabled_hits = reader.search_homologous_clusters_with_params(
+            &anchor,
+            &HomologSearchParams {
+                min_pct_id: POOLED_EPISTASIS_MIN_CENTROID_PCT_ID,
+                min_cov: 0,
+                max_e_value: EValueThreshold::new(1e-2),
+                comp_bias: CompositionBiasMode::Disabled,
+                pass_mode: HomologSearchPassMode::TwoPassAdaptive,
+                ..HomologSearchParams::default()
+            },
+        );
+        assert!(disabled_hits.iter().any(|h| h.cluster_id == decoy_cid));
+
+        let params = PooledEpistasisParams {
+            primary_cluster_id: Some(primary_cid),
+            ..PooledEpistasisParams::default()
+        };
+        let planned_cids: Vec<ClusterId> = collect_pooled_cluster_plans(&reader, &anchor, &params)
+            .into_iter()
+            .map(|p| p.cluster_id)
+            .collect();
+        assert!(!planned_cids.contains(&decoy_cid));
+        assert!(planned_cids.contains(&gb1_cid));
+
+        let res =
+            build_pooled_epistasis_table(&reader, &anchor, &params)?.expect("pooled SPG1 result");
+        assert_eq!(res.pooled_cluster_count, 2);
+        assert!(res.clade_profile.columns[196].non_gap_count >= 4);
+        assert_eq!(res.clade_profile.columns[0].non_gap_count, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn test_pooling_coverage_policy_enforces_cov_mode1_evalue_and_nan_fail_closed() {
+        let dummy_cid = ClusterId::new(0).unwrap();
+        let dummy_span = pvault_core::types::ConstructSpan1::from_raw_1based(1, 56).unwrap();
+        let dummy_cspan = pvault_core::types::CentroidColSpan1::from_raw_1based(1, 56).unwrap();
+        let make_hit = |cov_q: u8, cov_t: u8, e_val: f64| TransitiveClusterHit {
+            cluster_id: dummy_cid,
+            centroid_seq_id: SeqId::new(0).unwrap(),
+            alignment_score: 100,
+            bit_score: 40.0,
+            e_value: e_val,
+            pct_id_to_query: 12,
+            pct_id_aligned: 90,
+            core_pct_id: 90,
+            cov_query: cov_q,
+            cov_target: cov_t,
+            query_span: dummy_span,
+            centroid_span: dummy_cspan,
+            centroid_len: 56,
+            member_count: 3,
+            aln_len: 56,
+            matches_1d: 50,
+            mismatches_1d: 6,
+            gap_opens: 0,
+            cigar: String::new(),
+            query_to_centroid: SequenceDelta {
+                start_pos: 0,
+                ops: Vec::new(),
+            },
+        };
+        assert!(hit_passes_pooling_coverage(
+            &make_hit(12, 100, 1e-10),
+            VaultEntityKind::FullLengthProtein,
+            448
+        ));
+        assert!(!hit_passes_pooling_coverage(
+            &make_hit(12, 100, 5e-3),
+            VaultEntityKind::FullLengthProtein,
+            448
+        ));
+        assert!(!hit_passes_pooling_coverage(
+            &make_hit(12, 100, f64::NAN),
+            VaultEntityKind::FullLengthProtein,
+            448
+        ));
+        assert!(!hit_passes_pooling_coverage(
+            &make_hit(12, 49, 1e-10),
+            VaultEntityKind::FullLengthProtein,
+            448
+        ));
     }
 }

@@ -76,7 +76,7 @@ impl FlatFastaCorpus {
                         &header_arena,
                         &headers,
                         &mut seq_offsets,
-                        &res_arena,
+                        &mut res_arena,
                     )?;
                 }
                 let hdr_str = simdutf8::basic::from_utf8(trimmed)
@@ -108,7 +108,7 @@ impl FlatFastaCorpus {
         }
 
         if in_seq {
-            Self::finalize_fasta_seq(&header_arena, &headers, &mut seq_offsets, &res_arena)?;
+            Self::finalize_fasta_seq(&header_arena, &headers, &mut seq_offsets, &mut res_arena)?;
         }
 
         let (alias_table, alias_mask) = Self::build_alias_table(&header_arena, &alias_spans);
@@ -139,7 +139,7 @@ impl FlatFastaCorpus {
         header_arena: &[u8],
         headers: &[FlatHeaderSpan],
         seq_offsets: &mut Vec<u64>,
-        res_arena: &[Residue],
+        res_arena: &mut [Residue],
     ) -> anyhow::Result<()> {
         #[expect(
             clippy::cast_possible_truncation,
@@ -155,6 +155,17 @@ impl FlatFastaCorpus {
             let acc = Self::last_acc_str(header_arena, headers);
             anyhow::anyhow!("FASTA sequence '{acc}' length {cur_len} exceeds u16::MAX")
         })?;
+        let last_hdr = headers[headers.len() - 1];
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "in-memory header_arena offset came from Vec<u8>::len() (usize)"
+        )]
+        let acc_s = last_hdr.acc_start as usize;
+        let acc_e = acc_s + usize::from(last_hdr.acc_len);
+        let desc_e = acc_e + usize::from(last_hdr.desc_len);
+        let acc = simdutf8::basic::from_utf8(&header_arena[acc_s..acc_e]).unwrap_or("");
+        let desc = simdutf8::basic::from_utf8(&header_arena[acc_e..desc_e]).unwrap_or("");
+        super::restore_special_residues_from_global_ref(acc, desc, &mut res_arena[prev_start..]);
         seq_offsets.push(res_arena.len() as u64);
         Ok(())
     }

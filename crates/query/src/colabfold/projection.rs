@@ -844,10 +844,11 @@ where
         for &b in seq_at(row_idx) {
             if !b.is_ascii_lowercase() {
                 let up = b.to_ascii_uppercase();
-                if up != b'-' {
+                let norm = if up == b'.' { b'-' } else { up };
+                if norm != b'-' {
                     non_gap = non_gap.saturating_add(1);
                 }
-                ref_slab.push(up);
+                ref_slab.push(norm);
                 written += 1;
                 if written == query_len {
                     break;
@@ -880,19 +881,17 @@ where
 
         for &rep_slot in &tier1_rep_slots {
             let rep_non_gap = usize::from(non_gap_counts[rep_slot]);
-            if cand_non_gap.min(rep_non_gap) < min_shared_cols {
+            let denom = cand_non_gap.min(rep_non_gap);
+            if denom < min_shared_cols {
                 continue;
             }
             let rep_cols = &ref_slab[rep_slot * query_len..(rep_slot + 1) * query_len];
-            let (shared_non_gap, matches) =
+            let (_shared_non_gap, matches) =
                 pvault_core::simd::count_shared_non_gap_and_matches(cand_cols, rep_cols);
-            if shared_non_gap < min_shared_cols {
-                continue;
-            }
-            if matches * 10 >= shared_non_gap * 9 {
+            if matches * 10 >= denom * 9 {
                 tier = DiversityFrontLoadTier::Tier3Duplicate;
                 break;
-            } else if matches * 5 >= shared_non_gap * 4 {
+            } else if matches * 5 >= denom * 4 {
                 tier = DiversityFrontLoadTier::Tier2Moderate;
             }
         }

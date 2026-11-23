@@ -1314,6 +1314,27 @@ impl CompactIdIndex {
         }
     }
 
+    pub(crate) fn for_each_entry(&self, mut f: impl FnMut(MemberSeqId, usize)) {
+        match self {
+            Self::Dense { slots, .. } => {
+                for (idx, &slot_opt) in slots.iter().enumerate() {
+                    if let Some(slot) = slot_opt
+                        && let Ok(mid_u32) = u32::try_from(idx)
+                    {
+                        f(MemberSeqId(mid_u32), slot.into_index());
+                    }
+                }
+            }
+            Self::Sparse { table, .. } => {
+                for &(mid, slot_opt) in table {
+                    if let Some(slot) = slot_opt {
+                        f(mid, slot.into_index());
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn sorted_entries(&self) -> Vec<(u32, usize)> {
         match self {
             Self::Dense { slots, count } => {
@@ -1636,16 +1657,6 @@ fn parse_unified_spool_record_meta(
         },
         packed_slice,
     ))
-}
-
-/// Decodes a `UnifiedSpoolRecord` slice into `seq_out` and returns the inline [`BorrowedHeaderView`]
-/// (including pre-decomposed `pre_meta: Some(...)`) if `acc_len > 0`.
-#[inline]
-pub(crate) fn decode_unified_spool_record<'a>(
-    raw: &'a [u8],
-    seq_out: &mut Vec<Residue>,
-) -> anyhow::Result<Option<BorrowedHeaderView<'a>>> {
-    Ok(decode_unified_spool_record_full(raw, seq_out)?.header)
 }
 
 /// Decodes a full `UnifiedSpoolRecord` slice into `seq_out` along with its [`DecodedUnifiedSpoolRecord`]
