@@ -199,7 +199,7 @@ fn schema_evaluate_construct() -> Value {
                 "construct_seq": { "type": "string", "description": "Seq/FASTA." },
                 "fasta_query": { "type": "string", "description": "Monomer/multimer FASTA." },
                 "pairing_strategy": { "type": "string", "enum": ["greedy", "best", "operon"], "description": "Pairing." },
-                "construct_seqs": { "type": "array", "description": "<=128 batch seqs." },
+                "construct_seqs": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 128, "description": "1..=128 batch seqs." },
                 "scan_mutagenesis_span": {
                     "oneOf": [
                         {

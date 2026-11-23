@@ -579,6 +579,31 @@ impl EvaluateConstructParams {
         Ok(raw)
     }
 
+    /// Validates `construct_seqs` immediately before target resolution (`INV-W5A-MCP-INPUT-2`),
+    /// rejecting explicit empty arrays (`[]`), oversized batches (`> 128`), or blank entries.
+    pub fn validate_construct_seqs(&self) -> anyhow::Result<Option<&[String]>> {
+        const MAX_BATCH_CONSTRUCT_SEQS: usize = 128;
+        let Some(seqs) = self.construct_seqs.as_deref() else {
+            return Ok(None);
+        };
+        anyhow::ensure!(
+            !seqs.is_empty(),
+            "construct_seqs must contain at least 1 sequence (got 0)"
+        );
+        anyhow::ensure!(
+            seqs.len() <= MAX_BATCH_CONSTRUCT_SEQS,
+            "construct_seqs must contain 1..={MAX_BATCH_CONSTRUCT_SEQS} sequences (got {})",
+            seqs.len()
+        );
+        for (idx, item) in seqs.iter().enumerate() {
+            anyhow::ensure!(
+                !item.trim().is_empty(),
+                "construct_seqs[{idx}] must not be empty"
+            );
+        }
+        Ok(Some(seqs))
+    }
+
     /// Validates `max_active_cols` (`2..=64`, default `48`).
     pub fn resolve_max_active_cols(&self) -> anyhow::Result<usize> {
         match self.max_active_cols {

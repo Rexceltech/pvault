@@ -228,6 +228,26 @@ fn format_zero_paired_species_prose(
     (message, remediation)
 }
 
+fn format_multimer_compartment_conflict_message(chains: &[ChainViabilityDto]) -> Option<String> {
+    let mut intra_ids = Vec::new();
+    let mut extra_ids = Vec::new();
+    for chain in chains {
+        match classify_chain_conflict_compartment(chain) {
+            ChainConflictCompartment::PureIntracellular => intra_ids.push(chain.chain_id),
+            ChainConflictCompartment::PureExtracellular => extra_ids.push(chain.chain_id),
+            ChainConflictCompartment::Abstain => {}
+        }
+    }
+    if intra_ids.is_empty() || extra_ids.is_empty() {
+        return None;
+    }
+    let intra_label = super::diagnostics::complex_buffer::format_offending_chain_ids(&intra_ids);
+    let extra_label = super::diagnostics::complex_buffer::format_offending_chain_ids(&extra_ids);
+    Some(format!(
+        "Compartment mismatch across chains (intracellular: {intra_label} vs. secreted/extracellular: {extra_label}); verify biological co-localization."
+    ))
+}
+
 fn emit_multimer_pairing_and_compartment_outcome(
     chains: &[ChainViabilityDto],
     summary: MultimerPairingSummary,
@@ -236,8 +256,7 @@ fn emit_multimer_pairing_and_compartment_outcome(
 ) -> ComplexPairingEvaluation {
     let paired_species_count = summary.paired_species_count;
     let operon_pair_count = summary.operon_pair_count;
-    if has_multimer_compartment_conflict(chains) {
-        let msg = "Compartment mismatch across chains (intracellular cytoplasm/nucleus vs. secreted/extracellular); verify biological co-localization.".to_owned();
+    if let Some(msg) = format_multimer_compartment_conflict_message(chains) {
         diagnostics.push(
             ConstructDiagnosticItemDto::for_complex(
                 ConstructDiagnosticSeverity::Error,
@@ -386,6 +405,7 @@ pub(crate) fn classify_chain_conflict_compartment(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn has_multimer_compartment_conflict(chains: &[ChainViabilityDto]) -> bool {
     let mut has_intracellular = false;
     let mut has_extracellular = false;

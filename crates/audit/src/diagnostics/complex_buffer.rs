@@ -42,6 +42,115 @@ impl ComplexBufferOutcome {
     }
 }
 
+const MAX_INLINE_OFFENDING_CHAIN_IDS: usize = 8;
+
+/// Formats offending 1-based chain IDs in deterministic ascending order (deduplicated and capped
+/// at `8` inline IDs with a `(+N more)` suffix) so complex-level diagnostics self-attribute even
+/// when MCP compacts `chains[]` (`INV-W5A-SELF-ATTRIB-1`).
+#[must_use]
+pub(crate) fn format_offending_chain_ids(raw_ids: &[u32]) -> String {
+    use std::fmt::Write as _;
+
+    let mut ids: Vec<u32> = raw_ids.iter().copied().filter(|&id| id > 0).collect();
+    if ids.is_empty() {
+        return String::new();
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    let shown = ids.len().min(MAX_INLINE_OFFENDING_CHAIN_IDS);
+    let mut out = String::with_capacity(8 + shown * 5 + 12);
+    out.push_str(if ids.len() == 1 { "chain " } else { "chains " });
+    for (idx, id) in ids.iter().take(shown).enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "#{id}");
+    }
+    if ids.len() > shown {
+        let _ = write!(out, " (+{} more)", ids.len() - shown);
+    }
+    out
+}
+
+fn format_crashed_subunit_ids(crashed_ph74_chains: &[usize]) -> String {
+    let ids: Vec<u32> = crashed_ph74_chains
+        .iter()
+        .filter_map(|&id| u32::try_from(id).ok())
+        .collect();
+    format_offending_chain_ids(&ids)
+}
+
+fn build_no_joint_safe_window_diagnostic(
+    chains_len: usize,
+    subunits: &[ComplexSubunitTitrationInput],
+    stoichiometry: ComplexStoichiometryKind,
+    crashed_ph74_chains: &[usize],
+    min_crashed_subunits: usize,
+) -> (ComplexBufferOutcome, ConstructDiagnosticItemDto) {
+    let crashed_ids = format_crashed_subunit_ids(crashed_ph74_chains);
+    if min_crashed_subunits == 0
+        && let Some(narrow) = evaluate_complex_narrow_colysis_ph_window(subunits)
+    {
+        let outcome = ComplexBufferOutcome::NarrowWindow;
+        let id_clause = if crashed_ids.is_empty() {
+            String::new()
+        } else {
+            format!(" ({crashed_ids})")
+        };
+        let diag = ConstructDiagnosticItemDto::for_complex_code(
+            ConstructDiagnosticSeverity::Info,
+            ConstructDiagnosticCategory::BufferAndIsoelectric,
+            outcome.code(),
+            format!(
+                "{}/{chains_len} complex subunit(s){id_clause} fall inside the pH 7.40 isoelectric precipitation zone, but a working narrow crash-free co-lysis window exists at pH {:.2}..{:.2} (optimal pH {:.2}, {}, min subunit |Z| = {:.2}; 0 simultaneous crashes).",
+                crashed_ph74_chains.len(),
+                narrow.ph_min,
+                narrow.ph_max,
+                narrow.optimal_ph,
+                narrow.recommended_buffer,
+                narrow.min_abs_charge,
+            ),
+        )
+        .with_remediation(format!(
+            "Co-lyse and purify complex at pH {:.2} using {} (narrow safe window pH {:.2}..{:.2}; maintain tight ±0.10 pH control) with >= 150-300 mM NaCl.",
+            narrow.optimal_ph, narrow.recommended_buffer, narrow.ph_min, narrow.ph_max,
+        ));
+        return (outcome, diag);
+    }
+    let outcome = ComplexBufferOutcome::NoJointSafeWindow;
+    let crashed_suffix = if crashed_ids.is_empty() {
+        String::new()
+    } else {
+        format!(": {crashed_ids}")
+    };
+    let (message, remediation) = match stoichiometry {
+        ComplexStoichiometryKind::Homomer | ComplexStoichiometryKind::Monomer => (
+            format!(
+                "No contiguous >= 0.40 pH co-lysis window in pH 6.00..=8.50 ({}/{chains_len} identical homo-oligomer subunit(s) crash at pH 7.40{crashed_suffix}; min simultaneous crashes = {min_crashed_subunits}).",
+                crashed_ph74_chains.len(),
+            ),
+            "All homo-oligomer copies share identical titration curves with no >= 0.40 pH safe window in pH 6.00..=8.50; purify as a single species using high ionic strength (300-500 mM NaCl + 5-10% glycerol or 50-200 mM L-Arg/L-Glu osmolytes), shift buffer pH outside 6.0-8.5 if stability permits (e.g., acetate pH 5.0-5.5 or CHES/CAPS pH 9.0), or fuse a charged solubility tag (His6-SUMO / His6-MBP) to shift the monomer pI."
+                .to_owned(),
+        ),
+        ComplexStoichiometryKind::Heteromer => (
+            format!(
+                "No contiguous >= 0.40 pH co-lysis window in pH 6.00..=8.50 ({}/{chains_len} subunit(s) crash at pH 7.40{crashed_suffix}; min simultaneous crashes = {min_crashed_subunits}).",
+                crashed_ph74_chains.len(),
+            ),
+            "Lyse and IMAC-purify acidic and basic sub-complexes separately in non-chelating Good's alkanesulfonate buffers (MES/MOPS vs. HEPES/EPPS), then reconstitute at high ionic strength (300-500 mM NaCl + 5-10% glycerol)."
+                .to_owned(),
+        ),
+    };
+    let diag = ConstructDiagnosticItemDto::for_complex_code(
+        ConstructDiagnosticSeverity::Warning,
+        ConstructDiagnosticCategory::BufferAndIsoelectric,
+        outcome.code(),
+        message,
+    )
+    .with_remediation(remediation);
+    (outcome, diag)
+}
+
 /// Evaluates the joint co-lysis pH window for a multi-subunit complex and returns the structured
 /// diagnostic row alongside its closed [`ComplexBufferOutcome`].
 #[must_use]
@@ -73,12 +182,18 @@ pub(crate) fn build_complex_colysis_ph_diagnostic_with_outcome(
             crashed_ph74_chains,
         } => {
             let outcome = ComplexBufferOutcome::JointSafeWindow;
+            let crashed_ids = format_crashed_subunit_ids(&crashed_ph74_chains);
+            let id_clause = if crashed_ids.is_empty() {
+                String::new()
+            } else {
+                format!(" ({crashed_ids})")
+            };
             let diag = ConstructDiagnosticItemDto::for_complex_code(
                 ConstructDiagnosticSeverity::Warning,
                 ConstructDiagnosticCategory::BufferAndIsoelectric,
                 outcome.code(),
                 format!(
-                    "{}/{chains_len} complex subunit(s) fall inside the pH 7.40 isoelectric precipitation zone (|pH - pI| <= 0.50 or |Z| < 1.50); joint complex-safe co-lysis window identified at pH {ph_min:.2}..{ph_max:.2} (optimal pH {optimal_ph:.2}, {recommended_buffer}, min subunit |Z| = {min_abs_charge:.2}).",
+                    "{}/{chains_len} complex subunit(s){id_clause} fall inside the pH 7.40 isoelectric precipitation zone (|pH - pI| <= 0.50 or |Z| < 1.50); joint complex-safe co-lysis window identified at pH {ph_min:.2}..{ph_max:.2} (optimal pH {optimal_ph:.2}, {recommended_buffer}, min subunit |Z| = {min_abs_charge:.2}).",
                     crashed_ph74_chains.len(),
                 ),
             )
@@ -90,59 +205,13 @@ pub(crate) fn build_complex_colysis_ph_diagnostic_with_outcome(
         ComplexPhWindowEvaluation::NoJointSafeWindow {
             crashed_ph74_chains,
             min_crashed_subunits,
-        } => {
-            if min_crashed_subunits == 0
-                && let Some(narrow) = evaluate_complex_narrow_colysis_ph_window(subunits)
-            {
-                let outcome = ComplexBufferOutcome::NarrowWindow;
-                let diag = ConstructDiagnosticItemDto::for_complex_code(
-                    ConstructDiagnosticSeverity::Info,
-                    ConstructDiagnosticCategory::BufferAndIsoelectric,
-                    outcome.code(),
-                    format!(
-                        "{}/{chains_len} complex subunit(s) fall inside the pH 7.40 isoelectric precipitation zone, but a working narrow crash-free co-lysis window exists at pH {:.2}..{:.2} (optimal pH {:.2}, {}, min subunit |Z| = {:.2}; 0 simultaneous crashes).",
-                        crashed_ph74_chains.len(),
-                        narrow.ph_min,
-                        narrow.ph_max,
-                        narrow.optimal_ph,
-                        narrow.recommended_buffer,
-                        narrow.min_abs_charge,
-                    ),
-                )
-                .with_remediation(format!(
-                    "Co-lyse and purify complex at pH {:.2} using {} (narrow safe window pH {:.2}..{:.2}; maintain tight ±0.10 pH control) with >= 150-300 mM NaCl.",
-                    narrow.optimal_ph, narrow.recommended_buffer, narrow.ph_min, narrow.ph_max,
-                ));
-                return (outcome, diag);
-            }
-            let outcome = ComplexBufferOutcome::NoJointSafeWindow;
-            let (message, remediation) = match stoichiometry {
-                ComplexStoichiometryKind::Homomer | ComplexStoichiometryKind::Monomer => (
-                    format!(
-                        "No contiguous >= 0.40 pH co-lysis window in pH 6.00..=8.50 keeps all {chains_len} identical homo-oligomer subunits outside their isoelectric precipitation zone ({}/{chains_len} subunit(s) crash at pH 7.40; min simultaneous crashes = {min_crashed_subunits}).",
-                        crashed_ph74_chains.len(),
-                    ),
-                    "All homo-oligomer copies share identical titration curves with no >= 0.40 pH safe window in pH 6.00..=8.50; purify as a single species using high ionic strength (300-500 mM NaCl + 5-10% glycerol or 50-200 mM L-Arg/L-Glu osmolytes), shift buffer pH outside 6.0-8.5 if stability permits (e.g., acetate pH 5.0-5.5 or CHES/CAPS pH 9.0), or fuse a charged solubility tag (His6-SUMO / His6-MBP) to shift the monomer pI."
-                        .to_owned(),
-                ),
-                ComplexStoichiometryKind::Heteromer => (
-                    format!(
-                        "No contiguous >= 0.40 pH co-lysis window in pH 6.00..=8.50 keeps all {chains_len} subunits outside their isoelectric precipitation zones ({}/{chains_len} subunit(s) crash at pH 7.40; min simultaneous crashes = {min_crashed_subunits}).",
-                        crashed_ph74_chains.len(),
-                    ),
-                    "Lyse and IMAC-purify acidic and basic sub-complexes separately in non-chelating Good's alkanesulfonate buffers (MES/MOPS vs. HEPES/EPPS), then reconstitute at high ionic strength (300-500 mM NaCl + 5-10% glycerol)."
-                        .to_owned(),
-                ),
-            };
-            let diag = ConstructDiagnosticItemDto::for_complex_code(
-                ConstructDiagnosticSeverity::Warning,
-                ConstructDiagnosticCategory::BufferAndIsoelectric,
-                outcome.code(),
-                message,
-            )
-            .with_remediation(remediation);
-            (outcome, diag)
-        }
+        } => build_no_joint_safe_window_diagnostic(
+            chains_len,
+            subunits,
+            stoichiometry,
+            &crashed_ph74_chains,
+            min_crashed_subunits,
+        ),
     }
 }
 

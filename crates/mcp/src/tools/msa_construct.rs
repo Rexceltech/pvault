@@ -374,6 +374,7 @@ impl<S: VaultStorage> McpServer<S> {
         req_id: &Value,
     ) -> anyhow::Result<Value> {
         let params: EvaluateConstructParams = serde_json::from_value(args.clone())?;
+        let validated_batch_seqs = params.validate_construct_seqs()?;
         let fasta_or_seq = params.resolve_fasta_or_seq()?;
         let max_active_cols = params.resolve_max_active_cols()?;
         let inline_top_k = params.resolve_top_k()?;
@@ -383,10 +384,7 @@ impl<S: VaultStorage> McpServer<S> {
         } else {
             parse_audit_chains_tolerant(fasta_or_seq).chains.len()
         };
-        let has_batch = params
-            .construct_seqs
-            .as_ref()
-            .is_some_and(|v| !v.is_empty());
+        let has_batch = validated_batch_seqs.is_some();
         let has_dms = params.scan_mutagenesis_span.is_some();
 
         let target = self.resolve_evaluate_construct_target(&EvaluateTargetSpec {
@@ -416,7 +414,7 @@ impl<S: VaultStorage> McpServer<S> {
             dms_top_k,
             include_epistasis,
             include_rescue: params.include_rescue,
-            batch_construct_seqs: params.construct_seqs.as_deref(),
+            batch_construct_seqs: validated_batch_seqs,
             dms_span: params
                 .scan_mutagenesis_span
                 .map(pvault_core::types::MutagenesisSpanInput::span),

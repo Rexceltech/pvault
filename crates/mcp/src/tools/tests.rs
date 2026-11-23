@@ -1706,3 +1706,56 @@ fn test_mcp_wave3a_multi_vault_orphan_graceful_degradation() -> anyhow::Result<(
     assert!(frame.len() < crate::compaction::MAX_MCP_RESPONSE_BYTES);
     Ok(())
 }
+
+#[test]
+fn wave5a_empty_and_invalid_construct_seqs_rejected_before_target_resolution() -> anyhow::Result<()>
+{
+    use crate::McpServer;
+    use pvault_test_utils::create_small_test_vault;
+    use serde_json::json;
+
+    let (_tmp, reader) = create_small_test_vault("test_mcp_wave5a_empty_construct_seqs")?;
+    let mut mcp = McpServer::with_shared(reader);
+
+    // 1. Empty construct_seqs: [] rejected alone AND alongside cluster_id / family_name / construct_seq
+    for bad_args in [
+        json!({ "construct_seqs": [] }),
+        json!({ "cluster_id": 0, "construct_seqs": [] }),
+        json!({ "family_name": "NONEXISTENT_FAM", "construct_seqs": [] }),
+        json!({ "construct_seq": "ACDEFGHIKLMNPQRSTVWY", "construct_seqs": [] }),
+    ] {
+        let err = mcp
+            .call_tool("pvault_evaluate_construct", &bad_args)
+            .expect_err("empty construct_seqs must be rejected immediately");
+        assert!(
+            err.to_string()
+                .contains("construct_seqs must contain at least 1 sequence"),
+            "Unexpected error for {bad_args}: {err}"
+        );
+    }
+
+    // 2. Blank entry and > 128 batch size rejected before target resolution
+    let blank_err = mcp
+        .call_tool(
+            "pvault_evaluate_construct",
+            &json!({ "cluster_id": 0, "construct_seqs": ["ACDEFGHIKL", "   "] }),
+        )
+        .expect_err("blank construct_seqs item must be rejected");
+    assert!(
+        blank_err.to_string().contains("construct_seqs[1]"),
+        "Unexpected blank-entry error: {blank_err}"
+    );
+
+    let too_many: Vec<String> = (0..129).map(|i| format!("c{i}:ACDEFGHIKL")).collect();
+    let cap_err = mcp
+        .call_tool(
+            "pvault_evaluate_construct",
+            &json!({ "cluster_id": 0, "construct_seqs": too_many }),
+        )
+        .expect_err(">128 construct_seqs must be rejected");
+    assert!(
+        cap_err.to_string().contains("1..=128"),
+        "Unexpected >128 error: {cap_err}"
+    );
+    Ok(())
+}

@@ -354,5 +354,135 @@ fn test_p3djoin_v10_rescues_truncated_heteromer_and_identifies_cluster_compartme
         report.compartment_conflict,
         "Expected cluster-consensus compartment conflict (intracellular vs secreted) to fire!"
     );
+    let conflict_diag = report
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "MULTIMER_COMPARTMENT_CONFLICT")
+        .expect("MULTIMER_COMPARTMENT_CONFLICT diagnostic");
+    assert!(
+        conflict_diag.message.contains("intracellular: chain #1"),
+        "Expected intracellular chain #1 in prose: {}",
+        conflict_diag.message
+    );
+    assert!(
+        conflict_diag
+            .message
+            .contains("secreted/extracellular: chain #2"),
+        "Expected secreted chain #2 in prose: {}",
+        conflict_diag.message
+    );
     Ok(())
+}
+
+#[test]
+fn wave5a_self_attributing_complex_diagnostics_embed_sorted_capped_chain_ids() {
+    use super::super::chain_eval::ComplexStoichiometryKind;
+    use super::super::diagnostics::complex_buffer::{
+        build_complex_colysis_ph_diagnostic, format_offending_chain_ids,
+    };
+    use pvault_core::biophysics::{
+        ComplexSubunitTitrationInput, IsoelectricBufferAuditDto, evaluate_isoelectric_buffer_audit,
+    };
+
+    // 1. Canonical offending chain-ID formatter: ascending, deduplicated, capped at 8 + (+N more)
+    assert_eq!(format_offending_chain_ids(&[]), "");
+    assert_eq!(format_offending_chain_ids(&[0]), "");
+    assert_eq!(format_offending_chain_ids(&[3]), "chain #3");
+    assert_eq!(
+        format_offending_chain_ids(&[5, 2, 5, 1]),
+        "chains #1, #2, #5"
+    );
+    assert_eq!(
+        format_offending_chain_ids(&[12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1]),
+        "chains #1, #2, #3, #4, #5, #6, #7, #8 (+4 more)"
+    );
+
+    // 2. Complex buffer pH conflict (JointSafeWindow): 12 subunits crashing at pH 7.40
+    let neutral_seq: Vec<Residue> = "MAAAAKAAADAAAHAAAKAAADAAAHAAAA"
+        .bytes()
+        .filter_map(Residue::from_ascii)
+        .collect();
+    let neutral_buf = evaluate_isoelectric_buffer_audit(&neutral_seq);
+    assert!(
+        neutral_buf.in_precipitation_zone,
+        "Synthetic neutral subunit must crash at pH 7.40"
+    );
+    let twelve_subunits: Vec<ComplexSubunitTitrationInput> = (1..=12usize)
+        .map(|cid| ComplexSubunitTitrationInput::from_buffer_audit(cid, neutral_buf))
+        .collect();
+    let diag_12 = build_complex_colysis_ph_diagnostic(
+        12,
+        &twelve_subunits,
+        ComplexStoichiometryKind::Heteromer,
+    );
+    assert_eq!(diag_12.code, "COMPLEX_BUFFER_PH_CONFLICT");
+    assert!(
+        diag_12
+            .message
+            .contains("chains #1, #2, #3, #4, #5, #6, #7, #8 (+4 more)"),
+        "Expected capped offending chain IDs in COMPLEX_BUFFER_PH_CONFLICT: {}",
+        diag_12.message
+    );
+
+    // 3. Narrow co-lysis window (`COMPLEX_BUFFER_PH_NARROW_WINDOW`) embeds crashing chain IDs
+    let mk_synthetic_buf = |pi: f32, curve: [f32; 17]| IsoelectricBufferAuditDto {
+        in_precipitation_zone: (7.4 - pi).abs() <= 0.50 || curve[8].abs() < 1.5,
+        active_pi: pi,
+        non_titratable_cys_masked: 0,
+        net_charge_ph74: curve[8],
+        charge_mes_ph60: curve[2],
+        charge_epps_ph85: curve[12],
+        n_to_c_charge_dipole_1d: 0.0,
+        recommended_acidic_buffer: None,
+        recommended_acidic_charge: None,
+        recommended_basic_buffer: None,
+        recommended_basic_charge: None,
+        charge_curve_ph55_95: curve,
+    };
+    // Subunit #2 crashes on pH 6.00..=7.70 (safe >= 7.75); Subunit #5 crashes on pH >= 8.05
+    // -> exact 6-point (0.25 pH: 7.75..=8.00) narrow safe window (`>= 5` and `< 9` grid points).
+    let mut curve_a = [-4.0f32; 17];
+    curve_a[0..=8].fill(0.5);
+    let mut curve_b = [4.0f32; 17];
+    curve_b[11..=16].fill(0.5);
+    let narrow_subunits = vec![
+        ComplexSubunitTitrationInput::from_buffer_audit(2, mk_synthetic_buf(7.20, curve_a)),
+        ComplexSubunitTitrationInput::from_buffer_audit(5, mk_synthetic_buf(8.55, curve_b)),
+    ];
+    let narrow_diag = build_complex_colysis_ph_diagnostic(
+        2,
+        &narrow_subunits,
+        ComplexStoichiometryKind::Heteromer,
+    );
+    assert_eq!(narrow_diag.code, "COMPLEX_BUFFER_PH_NARROW_WINDOW");
+    assert!(
+        narrow_diag.message.contains("chain #2"),
+        "Expected offending chain #2 in COMPLEX_BUFFER_PH_NARROW_WINDOW: {}",
+        narrow_diag.message
+    );
+
+    // 4. NoJointSafeWindow embeds offending chain IDs immediately after the preserved >= 0.40 prefix
+    let flat_crash = mk_synthetic_buf(7.40, [0.25f32; 17]);
+    let no_win_subunits = vec![
+        ComplexSubunitTitrationInput::from_buffer_audit(3, flat_crash),
+        ComplexSubunitTitrationInput::from_buffer_audit(7, flat_crash),
+    ];
+    let no_win_diag = build_complex_colysis_ph_diagnostic(
+        2,
+        &no_win_subunits,
+        ComplexStoichiometryKind::Heteromer,
+    );
+    assert_eq!(no_win_diag.code, "COMPLEX_BUFFER_PH_CONFLICT");
+    assert!(
+        no_win_diag
+            .message
+            .starts_with("No contiguous >= 0.40 pH co-lysis window in pH 6.00..=8.50"),
+        "Expected canonical prefix: {}",
+        no_win_diag.message
+    );
+    assert!(
+        no_win_diag.message.contains("chains #3, #7"),
+        "Expected offending chains #3, #7 in NoJointSafeWindow: {}",
+        no_win_diag.message
+    );
 }

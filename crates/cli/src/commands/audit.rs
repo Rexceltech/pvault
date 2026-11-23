@@ -236,6 +236,13 @@ fn print_audit_construct_text(
     );
 }
 
+fn epistasis_frame_label(frame: pvault_core::epistasis::EpistasisCoordinateFrame) -> &'static str {
+    match frame {
+        pvault_core::epistasis::EpistasisCoordinateFrame::Centroid => "centroid",
+        pvault_core::epistasis::EpistasisCoordinateFrame::Construct => "construct",
+    }
+}
+
 fn mutational_effect_label(class: pvault_core::epistasis::MutationalEffectClass) -> &'static str {
     use pvault_core::epistasis::MutationalEffectClass;
     match class {
@@ -521,8 +528,9 @@ fn append_audit_chain_text(out: &mut String, ch: &ChainViabilityDto, multi_chain
     if let Some(ref ep) = ch.epistasis {
         let _ = writeln!(
             out,
-            "  Cluster Epistasis: cluster_id={} evaluated_seqs={} active_cols={} top_couplings={}",
+            "  Cluster Epistasis: cluster_id={} frame={} evaluated_seqs={} active_cols={} top_couplings={}",
             ep.cluster_id.get(),
+            epistasis_frame_label(ep.coordinate_frame),
             ep.evaluated_seqs,
             ep.active_columns,
             ep.top_couplings.len(),
@@ -559,15 +567,21 @@ fn append_surface_audit_provenance_text(
 ) {
     use std::fmt::Write as _;
 
+    let cov_suffix = surf
+        .template_coverage_pct
+        .map_or_else(String::new, |cov| format!(" ({cov}% cov)"));
     match (&surf.template_accession, &surf.template_source) {
         (Some(acc), Some(src)) => {
-            let _ = writeln!(out, "  3D Surface Template: {acc} [{src}]");
+            let _ = writeln!(out, "  3D Surface Template: {acc} [{src}]{cov_suffix}");
         }
         (Some(acc), None) => {
-            let _ = writeln!(out, "  3D Surface Template: {acc}");
+            let _ = writeln!(out, "  3D Surface Template: {acc}{cov_suffix}");
         }
         (None, Some(src)) => {
-            let _ = writeln!(out, "  3D Surface Template: [{src}]");
+            let _ = writeln!(out, "  3D Surface Template: [{src}]{cov_suffix}");
+        }
+        (None, None) if !cov_suffix.is_empty() => {
+            let _ = writeln!(out, "  3D Surface Template:{cov_suffix}");
         }
         (None, None) => {}
     }
@@ -921,5 +935,152 @@ mod tests {
             },
         );
         assert!(surf_out.contains("3D Surface Template: AF-P07203-F1 [afdb_swissprot]"));
+
+        let mut surf_cov_out = String::new();
+        append_surface_audit_provenance_text(
+            &mut surf_cov_out,
+            &ChainSurfaceAuditDto {
+                template_accession: Some("1N8Z_A".to_owned()),
+                template_source: Some("pdb100".to_owned()),
+                template_coverage_pct: Some(84),
+                ..ChainSurfaceAuditDto::default()
+            },
+        );
+        assert!(
+            surf_cov_out.contains("3D Surface Template: 1N8Z_A [pdb100] (84% cov)"),
+            "Expected template_coverage_pct in CLI output: {surf_cov_out}"
+        );
+    }
+
+    fn make_wave5a_test_chain() -> pvault_audit::ChainViabilityDto {
+        use pvault_core::biophysics::{
+            ConstructCompartmentIntent, compute_soluble_core_crop,
+            evaluate_cleavage_and_mature_profile, evaluate_isoelectric_buffer_audit,
+            evaluate_terminal_boundary_caps,
+        };
+        use pvault_core::epistasis::EpistasisCoordinateFrame;
+        use pvault_core::types::PolypeptideSlice;
+        use pvault_query::reader::ColumnEpistasisReport;
+
+        let empty_poly = PolypeptideSlice::full_length(&[]);
+        pvault_audit::ChainViabilityDto {
+            chain_id: 1,
+            identical_to_chain_id: None,
+            header: "Q9WAVE4".to_owned(),
+            seq_len: 100,
+            matched_accession: None,
+            matched_seq_id: None,
+            cluster_id: Some(3),
+            family_name: None,
+            neff: 32.0,
+            homolog_count: 64,
+            has_signal_peptide: false,
+            signal_peptide_provenance: None,
+            signal_peptide_cleavage_pos: None,
+            tm_helices: 0,
+            coiled_coils: 0,
+            longest_idr: 0,
+            max_hydro_19: 0.0,
+            gravy: -0.2,
+            cys_count: 0,
+            aliphatic_index: 80.0,
+            net_charge_ph74: -3.0,
+            protein_sol_score: None,
+            status: ConstructPreFlightStatus::Warning,
+            liability_motifs: Vec::new(),
+            compartment_hints: Vec::new(),
+            cofactors: Vec::new(),
+            backup_orthologs: Vec::new(),
+            cleavage_profile: evaluate_cleavage_and_mature_profile(
+                empty_poly,
+                ConstructCompartmentIntent::Cytosolic,
+            ),
+            buffer_audit: evaluate_isoelectric_buffer_audit(&[]),
+            cropped_buffer_audit: None,
+            boundary_cap_audit: evaluate_terminal_boundary_caps(empty_poly, 0, 0),
+            soluble_core_crop: compute_soluble_core_crop(empty_poly),
+            domains: Vec::new(),
+            template_mutations: Vec::new(),
+            putative_nglyc_positions: Vec::new(),
+            inter_domain_linkers: Vec::new(),
+            recommended_variants: Vec::new(),
+            violations: Vec::new(),
+            construct_fitness: None,
+            surface_audit: Some(ChainSurfaceAuditDto {
+                template_accession: Some("2SRC_A".to_owned()),
+                template_source: Some("pdb_xray".to_owned()),
+                template_coverage_pct: Some(72),
+                ..ChainSurfaceAuditDto::default()
+            }),
+            construct_rescue: None,
+            epistasis_gating_mode: None,
+            epistasis: Some(ColumnEpistasisReport {
+                cluster_id: ClusterId::new(3).expect("cid"),
+                evaluated_seqs: 64,
+                active_columns: 24,
+                coordinate_frame: EpistasisCoordinateFrame::Construct,
+                top_couplings: Vec::new(),
+            }),
+        }
+    }
+
+    #[test]
+    fn format_audit_text_renders_epistasis_coordinate_frame_and_wave4_codes() {
+        let args = make_minimal_audit_args();
+        let chain = make_wave5a_test_chain();
+
+        let report = ConstructAuditReportDto {
+            status: ConstructPreFlightStatus::Warning,
+            warning_count: 4,
+            diagnostics: vec![
+                ConstructDiagnosticItemDto::for_complex(
+                    ConstructDiagnosticSeverity::Warning,
+                    ConstructDiagnosticCategory::EvolutionaryEpistasis,
+                    "EVOLUTIONARY_FITNESS_DESTABILIZING",
+                    "Severely destabilizing ΔE.".to_owned(),
+                ),
+                ConstructDiagnosticItemDto::for_complex(
+                    ConstructDiagnosticSeverity::Warning,
+                    ConstructDiagnosticCategory::EvolutionaryEpistasis,
+                    "TRUNCATED_GLOBULAR_DOMAIN",
+                    "Missing core domain.".to_owned(),
+                ),
+                ConstructDiagnosticItemDto::for_complex(
+                    ConstructDiagnosticSeverity::Warning,
+                    ConstructDiagnosticCategory::ChemicalLiability,
+                    "POLY_GLN_AMYLOID_RISK",
+                    "Poly-Q tract >= 36 Q.".to_owned(),
+                ),
+                ConstructDiagnosticItemDto::for_complex(
+                    ConstructDiagnosticSeverity::Warning,
+                    ConstructDiagnosticCategory::EvolutionaryEpistasis,
+                    "BATCH_HETEROGENEOUS_FAMILIES_WARN",
+                    "Batch contains unrelated families.".to_owned(),
+                ),
+            ],
+            chains: vec![chain],
+            ..ConstructAuditReportDto::default()
+        };
+
+        let text = format_audit_construct_text(&args, Some(3), &report);
+        assert!(
+            text.contains("Cluster Epistasis: cluster_id=3 frame=construct"),
+            "Expected epistasis frame=construct in CLI output: {text}"
+        );
+        assert!(
+            text.contains("3D Surface Template: 2SRC_A [pdb_xray] (72% cov)"),
+            "Expected template_coverage_pct in CLI output: {text}"
+        );
+        for code in [
+            "EVOLUTIONARY_FITNESS_DESTABILIZING",
+            "TRUNCATED_GLOBULAR_DOMAIN",
+            "POLY_GLN_AMYLOID_RISK",
+            "BATCH_HETEROGENEOUS_FAMILIES_WARN",
+        ] {
+            assert!(
+                text.contains(code),
+                "Expected Wave 4 diagnostic code {code} in CLI output: {text}"
+            );
+        }
     }
 }
