@@ -267,6 +267,14 @@ struct ResidueLddtAccumulator {
     total_checks: u32,
 }
 
+/// Complete pair-weighted lDDT counts across aligned-aligned, aligned-unaligned, and
+/// unaligned-unaligned reference $C_\alpha$ pairs (`Mariani et al., 2013`, `INV-S1B-4`).
+struct AccumulatedLddtCounts {
+    accumulators: Vec<ResidueLddtAccumulator>,
+    total_au_checks: u64,
+    total_uu_ordered_checks: u64,
+}
+
 #[inline]
 fn accumulate_ca_lddt_span(
     ca_q_i: [f32; 3],
@@ -279,7 +287,7 @@ fn accumulate_ca_lddt_span(
 ) {
     for ((&ca_q_j, &ca_t_j), acc_j) in q_slice.iter().zip(t_slice).zip(acc_tail) {
         let d_q_sq = dist_sq(ca_q_i, ca_q_j);
-        if d_q_sq <= r0_sq {
+        if d_q_sq < r0_sq {
             acc_i.total_checks += 4;
             acc_j.total_checks += 4;
 
@@ -323,14 +331,14 @@ fn count_unaligned_within_r0(
             let u_start = b * CA_BLOCK_LEN;
             let u_end = ((b + 1) * CA_BLOCK_LEN).min(n_unali);
             for &ca_u in &unaligned_ca_q[u_start..u_end] {
-                if dist_sq(ca_q_i, ca_u) <= r0_sq {
+                if dist_sq(ca_q_i, ca_u) < r0_sq {
                     checks += 4;
                 }
             }
         }
     } else {
         for &ca_u in unaligned_ca_q {
-            if dist_sq(ca_q_i, ca_u) <= r0_sq {
+            if dist_sq(ca_q_i, ca_u) < r0_sq {
                 checks += 4;
             }
         }
@@ -338,18 +346,59 @@ fn count_unaligned_within_r0(
     checks
 }
 
+/// Counts ordered reference checks (`8` per unordered pair `{u1, u2}`) among unaligned query
+/// residues satisfying `dist_sq(ca_u1, ca_u2) < r0_sq` (`INV-S1B-4`, `INV-3D-BLOCK-AABB-LEX-ORDER-1`).
+fn count_unaligned_internal_pairs_within_r0(
+    unaligned_ca_q: &[[f32; 3]],
+    unaligned_blocks: Option<&[CaBlockAabb]>,
+    r0_sq: f32,
+) -> u64 {
+    let n_unali = unaligned_ca_q.len();
+    if n_unali < 2 {
+        return 0;
+    }
+    let mut ordered_checks = 0u64;
+    if let Some(blocks) = unaligned_blocks {
+        for (i, &ca_i) in unaligned_ca_q.iter().enumerate() {
+            let start_blk = (i + 1) / CA_BLOCK_LEN;
+            for (b, blk) in blocks.iter().enumerate().skip(start_blk) {
+                if blk.min_dist_sq_to_point(ca_i) > r0_sq {
+                    continue;
+                }
+                let u_start = (b * CA_BLOCK_LEN).max(i + 1);
+                let u_end = ((b + 1) * CA_BLOCK_LEN).min(n_unali);
+                for &ca_j in &unaligned_ca_q[u_start..u_end] {
+                    if dist_sq(ca_i, ca_j) < r0_sq {
+                        ordered_checks += 8;
+                    }
+                }
+            }
+        }
+    } else {
+        for (i, &ca_i) in unaligned_ca_q.iter().enumerate() {
+            for &ca_j in &unaligned_ca_q[(i + 1)..n_unali] {
+                if dist_sq(ca_i, ca_j) < r0_sq {
+                    ordered_checks += 8;
+                }
+            }
+        }
+    }
+    ordered_checks
+}
+
 fn accumulate_ca_lddt_pairs(
     aligned_ca_q: &[[f32; 3]],
     aligned_ca_t: &[[f32; 3]],
     unaligned_ca_q: &[[f32; 3]],
     radius: LddtInclusionRadius,
-) -> Vec<ResidueLddtAccumulator> {
+) -> AccumulatedLddtCounts {
     let r0 = radius.get();
     let r0_sq = r0 * r0;
     let max_d_b = r0 + 4.0;
     let max_d_b_sq = max_d_b * max_d_b;
     let n_aligned = aligned_ca_q.len();
     let mut accumulators = vec![ResidueLddtAccumulator::default(); n_aligned];
+    let mut total_au_checks = 0u64;
     let unaligned_blocks =
         (unaligned_ca_q.len() >= 32).then(|| CaBlockAabb::from_ca_slice(unaligned_ca_q));
 
@@ -368,57 +417,106 @@ fn accumulate_ca_lddt_pairs(
                 acc_tail,
                 (r0_sq, max_d_b_sq),
             );
-            acc_i.total_checks += count_unaligned_within_r0(
+            let au = count_unaligned_within_r0(
                 ca_q_i,
                 unaligned_ca_q,
                 unaligned_blocks.as_deref(),
                 r0_sq,
             );
+            acc_i.total_checks += au;
+            total_au_checks += u64::from(au);
         }
-        return accumulators;
-    }
-
-    let aligned_blocks = CaBlockAabb::from_ca_slice(aligned_ca_q);
-    for a_idx in 0..n_aligned {
-        let ca_q_i = aligned_ca_q[a_idx];
-        let ca_t_i = aligned_ca_t[a_idx];
-        let (acc_head, acc_tail) = accumulators.split_at_mut(a_idx + 1);
-        let acc_i = &mut acc_head[a_idx];
-        let start_blk = (a_idx + 1) / CA_BLOCK_LEN;
-        for (b, blk) in aligned_blocks.iter().enumerate().skip(start_blk) {
-            if blk.min_dist_sq_to_point(ca_q_i) > r0_sq {
-                continue;
+    } else {
+        let aligned_blocks = CaBlockAabb::from_ca_slice(aligned_ca_q);
+        for a_idx in 0..n_aligned {
+            let ca_q_i = aligned_ca_q[a_idx];
+            let ca_t_i = aligned_ca_t[a_idx];
+            let (acc_head, acc_tail) = accumulators.split_at_mut(a_idx + 1);
+            let acc_i = &mut acc_head[a_idx];
+            let start_blk = (a_idx + 1) / CA_BLOCK_LEN;
+            for (b, blk) in aligned_blocks.iter().enumerate().skip(start_blk) {
+                if blk.min_dist_sq_to_point(ca_q_i) > r0_sq {
+                    continue;
+                }
+                let b_start = (b * CA_BLOCK_LEN).max(a_idx + 1);
+                let b_end = ((b + 1) * CA_BLOCK_LEN).min(n_aligned);
+                let rel_start = b_start - (a_idx + 1);
+                let rel_end = b_end - (a_idx + 1);
+                accumulate_ca_lddt_span(
+                    ca_q_i,
+                    ca_t_i,
+                    acc_i,
+                    &aligned_ca_q[b_start..b_end],
+                    &aligned_ca_t[b_start..b_end],
+                    &mut acc_tail[rel_start..rel_end],
+                    (r0_sq, max_d_b_sq),
+                );
             }
-            let b_start = (b * CA_BLOCK_LEN).max(a_idx + 1);
-            let b_end = ((b + 1) * CA_BLOCK_LEN).min(n_aligned);
-            let rel_start = b_start - (a_idx + 1);
-            let rel_end = b_end - (a_idx + 1);
-            accumulate_ca_lddt_span(
+            let au = count_unaligned_within_r0(
                 ca_q_i,
-                ca_t_i,
-                acc_i,
-                &aligned_ca_q[b_start..b_end],
-                &aligned_ca_t[b_start..b_end],
-                &mut acc_tail[rel_start..rel_end],
-                (r0_sq, max_d_b_sq),
+                unaligned_ca_q,
+                unaligned_blocks.as_deref(),
+                r0_sq,
             );
+            acc_i.total_checks += au;
+            total_au_checks += u64::from(au);
         }
-        acc_i.total_checks +=
-            count_unaligned_within_r0(ca_q_i, unaligned_ca_q, unaligned_blocks.as_deref(), r0_sq);
     }
 
-    accumulators
+    let total_uu_ordered_checks = count_unaligned_internal_pairs_within_r0(
+        unaligned_ca_q,
+        unaligned_blocks.as_deref(),
+        r0_sq,
+    );
+    AccumulatedLddtCounts {
+        accumulators,
+        total_au_checks,
+        total_uu_ordered_checks,
+    }
 }
 
-/// Computes the superposition-free $C_\alpha$ Local Distance Difference Test (lDDT, Mariani et al. 2013)
-/// across thresholds $\{0.5, 1.0, 2.0, 4.0\}$ Å within inclusion radius `radius`, normalized across
-/// the full reference chain `a` (`l_ref = a.len()`). Any trailing unaligned reference residues
-/// (`b.len()..a.len()`) are treated as non-conserved (`0.0` preserved checks).
-#[must_use]
+#[inline]
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_precision_loss,
-    reason = "lDDT ratios are in [0.0, 1.0] and residue counts fit in f32/f64"
+    reason = "lDDT ratios are clamped to [0.0, 1.0]; u64 pair check sums convert cleanly to f64"
+)]
+fn finalize_pair_weighted_lddt(
+    total_preserved: u64,
+    total_aligned_checks: u64,
+    counts: &AccumulatedLddtCounts,
+    min_res: f32,
+    any_scored: bool,
+    per_residue_lddt: Vec<f32>,
+) -> LddtReport {
+    let total_ref_checks = total_aligned_checks
+        .saturating_add(counts.total_au_checks)
+        .saturating_add(counts.total_uu_ordered_checks);
+    let global_lddt = if total_ref_checks == 0 {
+        0.0
+    } else {
+        ((total_preserved as f64) / (total_ref_checks as f64)).clamp(0.0, 1.0) as f32
+    };
+    LddtReport {
+        global_lddt,
+        min_residue_lddt: if any_scored { min_res } else { 0.0 },
+        per_residue_lddt,
+    }
+}
+
+/// Computes the canonical pair-weighted superposition-free $C_\alpha$ Local Distance Difference
+/// Test (`lDDT`, Mariani et al., *Bioinformatics* 2013) across thresholds $\{0.5, 1.0, 2.0, 4.0\}$ Å
+/// within strict inclusion radius `d_ref < radius`, over all reference residue pairs $(i, j)$
+/// ($i \neq j$) in `a` (`l_ref = a.len()`).
+///
+/// Global lDDT is `total_preserved_checks / total_ref_checks` (`0.0` when `total_ref_checks == 0`;
+/// zero synthetic `1.0` injection). Any trailing unaligned reference residues (`b.len()..a.len()`)
+/// contribute `0` preserved checks and `0.0` per-residue lDDT while all their reference pairs
+/// remain in `total_ref_checks` (`INV-S1B-4`).
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Per-residue lDDT ratio is clamped to [0.0, 1.0] before f32 cast"
 )]
 pub fn compute_ca_lddt(
     a: &[BackboneResidueAtoms],
@@ -429,103 +527,121 @@ pub fn compute_ca_lddt(
     let n_ali = l_ref.min(b.len());
     if l_ref == 0 {
         return LddtReport {
-            global_lddt: 1.0,
-            min_residue_lddt: 1.0,
+            global_lddt: 0.0,
+            min_residue_lddt: 0.0,
             per_residue_lddt: Vec::new(),
         };
     }
     if l_ref == 1 {
-        let score = if n_ali == 1 { 1.0 } else { 0.0 };
         return LddtReport {
-            global_lddt: score,
-            min_residue_lddt: score,
-            per_residue_lddt: vec![score],
+            global_lddt: 0.0,
+            min_residue_lddt: 0.0,
+            per_residue_lddt: vec![0.0],
         };
     }
 
     let ca_a: Vec<[f32; 3]> = a.iter().map(|r| r.ca).collect();
     let ca_b: Vec<[f32; 3]> = b.iter().take(n_ali).map(|r| r.ca).collect();
-    let accumulators = accumulate_ca_lddt_pairs(&ca_a[..n_ali], &ca_b, &ca_a[n_ali..l_ref], radius);
+    let counts = accumulate_ca_lddt_pairs(&ca_a[..n_ali], &ca_b, &ca_a[n_ali..l_ref], radius);
 
     let mut per_residue_lddt = Vec::with_capacity(l_ref);
-    let mut sum_lddt = 0.0f64;
+    let mut total_preserved = 0u64;
+    let mut total_aligned_checks = 0u64;
     let mut min_res = 1.0f32;
+    let mut any_scored = false;
 
-    for acc in accumulators {
+    for &acc in &counts.accumulators {
+        total_preserved += u64::from(acc.preserved);
+        total_aligned_checks += u64::from(acc.total_checks);
         let res_score = if acc.total_checks == 0 {
-            1.0f32
+            0.0f32
         } else {
-            (f64::from(acc.preserved) / f64::from(acc.total_checks)).clamp(0.0, 1.0) as f32
+            let s = (f64::from(acc.preserved) / f64::from(acc.total_checks)).clamp(0.0, 1.0) as f32;
+            if s < min_res {
+                min_res = s;
+            }
+            any_scored = true;
+            s
         };
-        if res_score < min_res {
-            min_res = res_score;
-        }
-        sum_lddt += f64::from(res_score);
         per_residue_lddt.push(res_score);
     }
 
     if n_ali < l_ref {
         min_res = 0.0;
+        any_scored = true;
         per_residue_lddt.resize(l_ref, 0.0);
     }
 
-    let global_lddt = (sum_lddt / (l_ref as f64)).clamp(0.0, 1.0) as f32;
-    LddtReport {
-        global_lddt,
-        min_residue_lddt: min_res,
+    finalize_pair_weighted_lddt(
+        total_preserved,
+        total_aligned_checks,
+        &counts,
+        min_res,
+        any_scored,
         per_residue_lddt,
-    }
+    )
 }
 
 #[inline]
 #[expect(
     clippy::cast_possible_truncation,
-    clippy::cast_precision_loss,
-    reason = "lDDT ratios are in [0.0, 1.0] and residue counts fit in f32/f64"
+    reason = "Per-residue lDDT ratio is clamped to [0.0, 1.0] before f32 cast"
 )]
 fn finalize_lddt_report(
     l_ref: usize,
     query_to_target: &[u32],
-    accumulators: &[ResidueLddtAccumulator],
+    counts: &AccumulatedLddtCounts,
 ) -> LddtReport {
     let mut per_residue_lddt = Vec::with_capacity(l_ref);
-    let mut sum_lddt = 0.0f64;
+    let mut total_preserved = 0u64;
+    let mut total_aligned_checks = 0u64;
     let mut min_res = 1.0f32;
+    let mut any_scored = false;
     let mut a_pos = 0usize;
 
     for &t_mapped in query_to_target {
         let res_score = if t_mapped == u32::MAX {
+            min_res = 0.0;
+            any_scored = true;
             0.0f32
         } else {
-            let acc = accumulators[a_pos];
+            let acc = counts.accumulators[a_pos];
             a_pos += 1;
+            total_preserved += u64::from(acc.preserved);
+            total_aligned_checks += u64::from(acc.total_checks);
             if acc.total_checks == 0 {
-                1.0f32
+                0.0f32
             } else {
-                (f64::from(acc.preserved) / f64::from(acc.total_checks)).clamp(0.0, 1.0) as f32
+                let s =
+                    (f64::from(acc.preserved) / f64::from(acc.total_checks)).clamp(0.0, 1.0) as f32;
+                if s < min_res {
+                    min_res = s;
+                }
+                any_scored = true;
+                s
             }
         };
-        if res_score < min_res {
-            min_res = res_score;
-        }
-        sum_lddt += f64::from(res_score);
         per_residue_lddt.push(res_score);
     }
 
-    let global_lddt = (sum_lddt / (l_ref as f64)).clamp(0.0, 1.0) as f32;
-    LddtReport {
-        global_lddt,
-        min_residue_lddt: min_res,
+    finalize_pair_weighted_lddt(
+        total_preserved,
+        total_aligned_checks,
+        counts,
+        min_res,
+        any_scored,
         per_residue_lddt,
-    }
+    )
 }
 
-/// Computes the full-chain reference normalized $C_\alpha$ lDDT (`Mariani et al., 2013`) over an
-/// arbitrary gapped sequence/structural alignment `aligned_pairs: &[(u16, u16)]` (`(query_idx, target_idx)`).
+/// Computes the canonical pair-weighted full-chain reference normalized $C_\alpha$ lDDT
+/// (`Mariani et al., 2013`, `INV-S1B-4`) over an arbitrary gapped sequence/structural alignment
+/// `aligned_pairs: &[(u16, u16)]` (`(query_idx, target_idx)`).
 ///
-/// Every intra-molecular reference pair $(i, j)$ in `full_query` within `radius` (`15.0 Å` default)
-/// is counted in the denominator (`total_checks += 4`), while unaligned query residues and unaligned
-/// spatial partner residues contribute `0` preserved thresholds (`INV-LDDT-FULL-QUERY-DENOMINATOR`).
+/// Every ordered intra-molecular reference pair $(i, j)$ ($i \neq j$) in `full_query` with strict
+/// `d_ref < radius` (`15.0 Å` default) enters the global denominator (`total_ref_checks`), while
+/// unaligned query residues and unaligned spatial partner residues contribute `0` preserved
+/// thresholds (`INV-LDDT-FULL-QUERY-DENOMINATOR`).
 #[must_use]
 pub fn compute_ca_lddt_normalized(
     full_query: &[BackboneResidueAtoms],
@@ -537,8 +653,8 @@ pub fn compute_ca_lddt_normalized(
     let l_tgt = full_target.len();
     if l_ref == 0 {
         return LddtReport {
-            global_lddt: 1.0,
-            min_residue_lddt: 1.0,
+            global_lddt: 0.0,
+            min_residue_lddt: 0.0,
             per_residue_lddt: Vec::new(),
         };
     }
@@ -553,15 +669,10 @@ pub fn compute_ca_lddt_normalized(
     }
 
     if l_ref == 1 {
-        let score = if query_to_target[0] == u32::MAX {
-            0.0
-        } else {
-            1.0
-        };
         return LddtReport {
-            global_lddt: score,
-            min_residue_lddt: score,
-            per_residue_lddt: vec![score],
+            global_lddt: 0.0,
+            min_residue_lddt: 0.0,
+            per_residue_lddt: vec![0.0],
         };
     }
 
@@ -578,9 +689,8 @@ pub fn compute_ca_lddt_normalized(
         }
     }
 
-    let accumulators =
-        accumulate_ca_lddt_pairs(&aligned_ca_q, &aligned_ca_t, &unaligned_ca_q, radius);
-    finalize_lddt_report(l_ref, &query_to_target, &accumulators)
+    let counts = accumulate_ca_lddt_pairs(&aligned_ca_q, &aligned_ca_t, &unaligned_ca_q, radius);
+    finalize_lddt_report(l_ref, &query_to_target, &counts)
 }
 
 #[expect(
@@ -1367,6 +1477,7 @@ mod tests {
                 accumulate_ca_lddt_pairs(&aligned_ca_q, &aligned_ca_t, &unaligned_ca_q, radius);
             let n_ali = aligned_ca_q.len();
             let mut acc_ref = vec![ResidueLddtAccumulator::default(); n_ali];
+            let mut ref_au = 0u64;
             for a_idx in 0..n_ali {
                 let ca_q_i = aligned_ca_q[a_idx];
                 let ca_t_i = aligned_ca_t[a_idx];
@@ -1380,15 +1491,118 @@ mod tests {
                     tail,
                     (r0_sq, max_d_b_sq),
                 );
-                head[a_idx].total_checks +=
-                    count_unaligned_within_r0(ca_q_i, &unaligned_ca_q, None, r0_sq);
+                let au = count_unaligned_within_r0(ca_q_i, &unaligned_ca_q, None, r0_sq);
+                head[a_idx].total_checks += au;
+                ref_au += u64::from(au);
             }
-            for i in 0..n_ali {
-                assert_eq!(acc_pruned[i].preserved, acc_ref[i].preserved);
-                assert_eq!(acc_pruned[i].total_checks, acc_ref[i].total_checks);
+            let ref_uu = count_unaligned_internal_pairs_within_r0(&unaligned_ca_q, None, r0_sq);
+            for (pruned, exact) in acc_pruned.accumulators.iter().zip(acc_ref.iter()) {
+                assert_eq!(pruned.preserved, exact.preserved);
+                assert_eq!(pruned.total_checks, exact.total_checks);
             }
+            assert_eq!(acc_pruned.total_au_checks, ref_au);
+            assert_eq!(acc_pruned.total_uu_ordered_checks, ref_uu);
             assert!(rep.global_lddt.is_finite());
         }
+    }
+
+    #[test]
+    fn test_pair_weighted_mariani_global_lddt_core_vs_tail_and_strict_boundary() {
+        let mk = |ca: [f32; 3]| BackboneResidueAtoms {
+            n: [ca[0] - 1.0, ca[1], ca[2]],
+            ca,
+            c: [ca[0] + 1.0, ca[1], ca[2]],
+            o: [ca[0] + 1.0, ca[1] + 1.0, ca[2]],
+            cb: [ca[0], ca[1] - 1.0, ca[2]],
+        };
+
+        // Analytical Mariani et al. (2013) pair-weighted vs unweighted-mean discriminator:
+        // - 60-aa core on a circle of radius R = 10.35 Å: every core residue has exactly 30
+        //   neighbors within R0 = 15.0 Å (chord(15) = 14.64 Å < 15.0 < chord(16) = 15.38 Å)
+        //   and identical target coords -> per-residue lDDT = 1.00.
+        // - 40-aa tail 200 Å away on a zig-zag circle (R = 28.0 Å, z_k = (-1)^k * 3.3 Å):
+        //   every tail residue has exactly 6 neighbors within 15.0 Å (d(1) = 7.93 Å,
+        //   d(2) = 8.76 Å, d(3) = 14.64 Å < 15.0 < d(4) = 17.31 Å). Scaling target tail
+        //   coords by 1.26x shifts every tail pair distance by 2.06..3.81 Å (in [2.0, 4.0) ->
+        //   exact 1/4 = 0.25 per-residue lDDT).
+        let mut ref_atoms = Vec::with_capacity(100);
+        let mut mod_atoms = Vec::with_capacity(100);
+        let r_core = 10.35_f32;
+        for k in 0..60usize {
+            #[expect(clippy::cast_precision_loss, reason = "k < 60 exact in f32")]
+            let theta = 2.0 * PI * (k as f32) / 60.0;
+            let pt = [r_core * theta.cos(), r_core * theta.sin(), 0.0];
+            ref_atoms.push(mk(pt));
+            mod_atoms.push(mk(pt));
+        }
+        let r_tail = 28.0_f32;
+        for k in 0..40usize {
+            #[expect(clippy::cast_precision_loss, reason = "k < 40 exact in f32")]
+            let theta = 2.0 * PI * (k as f32) / 40.0;
+            let z = if k % 2 == 0 { 3.3_f32 } else { -3.3_f32 };
+            let x = r_tail * theta.cos();
+            let y = r_tail * theta.sin();
+            ref_atoms.push(mk([200.0 + x, y, z]));
+            mod_atoms.push(mk([200.0 + 1.26 * x, 1.26 * y, 1.26 * z]));
+        }
+
+        let rep = compute_ca_lddt(&ref_atoms, &mod_atoms, LddtInclusionRadius::default());
+        // Verify exact per-residue scores: 60 core residues at 1.00, 40 tail residues at 0.25
+        for (i, &s) in rep.per_residue_lddt.iter().enumerate().take(60) {
+            assert!((s - 1.0).abs() < 1e-6, "core residue {i} lDDT = {s}");
+        }
+        for (i, &s) in rep.per_residue_lddt.iter().enumerate().skip(60) {
+            assert!((s - 0.25).abs() < 1e-6, "tail residue {i} lDDT = {s}");
+        }
+        // Unweighted mean would be (60*1.0 + 40*0.25)/100 = 0.700;
+        // Canonical Mariani et al. (2013) pair-weighted global lDDT = (60*30*1.0 + 40*6*0.25)/(60*30 + 40*6) = 1860/2040 = 0.911765!
+        let expected = 1860.0_f32 / 2040.0_f32;
+        assert!(
+            (rep.global_lddt - expected).abs() < 1e-5,
+            "Expected pair-weighted global lDDT = {expected:.6} (~0.912, NOT 0.700), got {:.6}",
+            rep.global_lddt
+        );
+        assert!((rep.min_residue_lddt - 0.25).abs() < 1e-6);
+
+        // Strict `< r0_sq` boundary & zero synthetic `1.0` when `total_checks == 0`:
+        // Two residues separated by EXACTLY 15.0 Å have 0 reference pairs under strict `d < 15.0`.
+        let exact_r0 = [mk([0.0, 0.0, 0.0]), mk([15.0, 0.0, 0.0])];
+        let rep_boundary = compute_ca_lddt(&exact_r0, &exact_r0, LddtInclusionRadius::default());
+        assert_eq!(rep_boundary.global_lddt, 0.0);
+        assert_eq!(rep_boundary.min_residue_lddt, 0.0);
+        assert_eq!(rep_boundary.per_residue_lddt, vec![0.0, 0.0]);
+
+        // Isolated outlier residue (total_checks == 0) must NOT inject synthetic 1.0 into global lDDT:
+        let with_outlier_ref = [
+            mk([0.0, 0.0, 0.0]),
+            mk([5.0, 0.0, 0.0]),
+            mk([500.0, 0.0, 0.0]),
+        ];
+        let mut with_outlier_mod = [
+            mk([0.0, 0.0, 0.0]),
+            mk([20.0, 0.0, 0.0]),
+            mk([500.0, 0.0, 0.0]),
+        ];
+        let rep_out = compute_ca_lddt(
+            &with_outlier_ref,
+            &with_outlier_mod,
+            LddtInclusionRadius::default(),
+        );
+        assert_eq!(
+            rep_out.global_lddt, 0.0,
+            "Isolated zero-neighbor residue must not inject synthetic 1.0 into global lDDT"
+        );
+        // When the scored pair is perfectly preserved, isolated outlier contributes 0/0 to global
+        // and does not corrupt min_residue_lddt of scored residues.
+        with_outlier_mod[1] = with_outlier_ref[1];
+        let rep_out_ok = compute_ca_lddt(
+            &with_outlier_ref,
+            &with_outlier_mod,
+            LddtInclusionRadius::default(),
+        );
+        assert!((rep_out_ok.global_lddt - 1.0).abs() < 1e-6);
+        assert!((rep_out_ok.min_residue_lddt - 1.0).abs() < 1e-6);
+        assert_eq!(rep_out_ok.per_residue_lddt[2], 0.0);
     }
 
     #[test]

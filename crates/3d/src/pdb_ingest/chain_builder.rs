@@ -6,7 +6,7 @@ use super::accumulator::{
     ResidueAtomAccumulator, ResidueAtomHeader, SeqIdOrigin,
 };
 use super::assembly::{ChainAssemblyInputSnapshot, resolve_entry_assembly1_info};
-use super::entity_meta::{ChainRefAlignment, ExtractedStructureMeta};
+use super::entity_meta::{ChainRefSequenceMapping, ExtractedStructureMeta};
 use super::{ParsedConformationModel, ParsedStructureChain};
 use crate::math::dist_sq;
 use crate::nerf::{BackboneResidueAtoms, PEPTIDE_BREAK_C_N_DIST_SQ_MAX, PolymerGapRun};
@@ -18,9 +18,16 @@ use std::collections::{HashMap, HashSet};
 /// Squared heavy-atom coordination sphere cutoff (`2.8 Å * 2.8 Å = 7.84 Å²`, Harding 2004/2006)
 /// for entry-wide Model-1 metal ion valence validation (`INV-COFACTOR-VALENCE-28A`).
 const METAL_COORD_DIST_SQ_ANGSTROM: f32 = 7.84_f32;
-/// Coarse CA-to-metal prefilter radius squared (`10.0 Å * 10.0 Å = 100.0 Å²`) strictly exceeding
-/// `max_sidechain_reach (~6.5 Å) + 2.8 Å = 9.3 Å`.
-const METAL_COORD_CA_COARSE_SQ: f32 = 100.0_f32;
+/// Coarse CA-to-metal prefilter radius squared (`10.5 Å * 10.5 Å = 110.25 Å²`, `INV-S1B-6`)
+/// strictly bounding Engh & Huber (1991) max sidechain reach (`Arg NH2 7.31 Å`, `Tyr OH 6.43 Å`,
+/// `Lys NZ 6.35 Å`) + `2.80 Å` coordination cutoff (`10.11 Å < 10.5 Å`).
+const METAL_COORD_CA_COARSE_SQ: f32 = 10.5_f32 * 10.5_f32;
+/// Chain $C_\alpha$ AABB padding (`12.0 Å`, `INV-S1B-6`) strictly bounding Engh & Huber (1991)
+/// extended `Arg NH2` reach (`7.31 Å`) + `4.50 Å` cofactor contact cutoff (`11.81 Å < 12.0 Å`).
+const COFACTOR_AABB_MARGIN_A: f32 = 12.0_f32;
+/// Per-residue coarse $C_\alpha$-to-cofactor rejection radius squared (`12.0 Å * 12.0 Å = 144.0 Å²`,
+/// `INV-S1B-6`) matching [`COFACTOR_AABB_MARGIN_A`].
+const COFACTOR_CA_COARSE_SQ: f32 = COFACTOR_AABB_MARGIN_A * COFACTOR_AABB_MARGIN_A;
 
 #[derive(Default)]
 pub(super) struct ChainModelBuilder {
@@ -240,7 +247,7 @@ fn compute_chain_cofactor_contacts(
         return (Vec::new(), Vec::new());
     }
 
-    // Compute chain 3D bounding box expanded by 4.5 Å + 3.0 Å sidechain reach (= 7.5 Å around CA).
+    // Expand chain CA AABB by 12.0 Å (Engh & Huber extended Arg NH2 7.31 Å + 4.50 Å contact cutoff).
     let mut min_xyz = [f32::INFINITY; 3];
     let mut max_xyz = [f32::NEG_INFINITY; 3];
     for bb in atoms {
@@ -253,7 +260,7 @@ fn compute_chain_cofactor_contacts(
             }
         }
     }
-    let margin = 8.5_f32;
+    let margin = COFACTOR_AABB_MARGIN_A;
     let nearby_het: Vec<HetatmHeavyAtom> = hetatm_atoms
         .iter()
         .copied()
@@ -283,8 +290,8 @@ fn compute_chain_cofactor_contacts(
 
         let mut res_in_contact = false;
         for het in &nearby_het {
-            // Fast 9.5 Å CA coarse rejection before testing up to 9 residue heavy atoms
-            if dist_sq(bb.ca, het.xyz) > 90.25_f32 {
+            // Fast 12.0 Å CA coarse rejection before testing up to 11 residue heavy atoms (`INV-S1B-6`)
+            if dist_sq(bb.ca, het.xyz) > COFACTOR_CA_COARSE_SQ {
                 continue;
             }
             let hit = bb_coords
@@ -326,11 +333,12 @@ fn extract_polymer_gap_runs(
             dist_sq(atoms[pos - 1].c, atoms[pos].n) > PEPTIDE_BREAK_C_N_DIST_SQ_MAX;
         let missing_polymer: u16 = if prev.seq_origin == curr.seq_origin {
             let raw_delta = i64::from(curr.res_seq) - i64::from(prev.res_seq);
-            let zero_skipping_author_tag = curr.seq_origin == SeqIdOrigin::AuthorResSeq
-                && prev.res_seq == -1
-                && curr.res_seq == 1
-                && !physical_break;
-            if raw_delta > 1 && !zero_skipping_author_tag {
+            // For AuthorResSeq (e.g., Kabat/Chothia antibody numbering or His-tag -1 -> 1 skips),
+            // an intact covalent peptide bond (dist(C_{r-1}, N_r) <= 2.5 Å) proves zero missing
+            // polymer residues regardless of author numbering jumps (`INV-S1B-7`).
+            let intact_author_numbering_skip =
+                curr.seq_origin == SeqIdOrigin::AuthorResSeq && !physical_break;
+            if raw_delta > 1 && !intact_author_numbering_skip {
                 let missing = (raw_delta - 1).min(i64::from(u16::MAX));
                 #[expect(
                     clippy::cast_possible_truncation,
@@ -391,7 +399,7 @@ impl ChainModelBuilder {
         &mut self.accumulators[new_idx]
     }
 
-    /// Returns `true` iff `record_atom_with_alt` will actually consume `b_factor` for `(hdr, slot)`.
+    /// Returns `true` iff `record_atom_with_alt_occ_res` will actually consume `b_factor` for `(hdr, slot)`.
     #[inline]
     pub(super) fn needs_b_factor(&self, hdr: ResidueAtomHeader, slot: BackboneAtomSlot) -> bool {
         if slot != BackboneAtomSlot::Ca {
@@ -400,10 +408,10 @@ impl ChainModelBuilder {
         if let Some(last) = self.accumulators.last()
             && last.key() == hdr.key
         {
-            return last.will_accept_backbone_slot(hdr.alt_loc, slot);
+            return last.will_accept_backbone_slot(hdr.alt_loc, hdr.occ_q, slot);
         }
         if let Some(&idx) = self.index_by_key.get(&hdr.key) {
-            return self.accumulators[idx].will_accept_backbone_slot(hdr.alt_loc, slot);
+            return self.accumulators[idx].will_accept_backbone_slot(hdr.alt_loc, hdr.occ_q, slot);
         }
         true
     }
@@ -417,7 +425,14 @@ impl ChainModelBuilder {
         b_factor: f32,
     ) {
         self.resolve_or_insert_accumulator_mut(hdr.key, hdr.residue)
-            .record_atom_with_alt(hdr.alt_loc, slot, xyz, b_factor);
+            .record_atom_with_alt_occ_res(
+                hdr.alt_loc,
+                hdr.occ_q,
+                Some(hdr.residue),
+                slot,
+                xyz,
+                b_factor,
+            );
     }
 
     #[inline]
@@ -428,7 +443,7 @@ impl ChainModelBuilder {
         xyz: [f32; 3],
     ) {
         self.resolve_or_insert_accumulator_mut(hdr.key, hdr.residue)
-            .record_chi_atom_with_alt(hdr.alt_loc, slot, xyz);
+            .record_chi_atom_with_alt_occ_res(hdr.alt_loc, hdr.occ_q, Some(hdr.residue), slot, xyz);
     }
 
     #[inline]
@@ -439,13 +454,19 @@ impl ChainModelBuilder {
         is_sulfur: bool,
     ) {
         self.resolve_or_insert_accumulator_mut(hdr.key, hdr.residue)
-            .record_sidechain_atom_with_alt_and_sulfur(hdr.alt_loc, xyz, is_sulfur);
+            .record_sidechain_atom_with_alt_occ_res(
+                hdr.alt_loc,
+                hdr.occ_q,
+                Some(hdr.residue),
+                xyz,
+                is_sulfur,
+            );
     }
 
     pub(super) fn finalize_model(
         self,
         global_plddt_override: Option<f32>,
-        ref_align: ChainRefAlignment,
+        ref_mapping: &ChainRefSequenceMapping,
         hetatm_atoms: &[HetatmHeavyAtom],
     ) -> Option<FinalizedChainModel> {
         let valid_indices: Vec<usize> = self
@@ -495,7 +516,7 @@ impl ChainModelBuilder {
         let first_res_seq = first_acc.res_seq;
         let seq_origin = first_acc.seq_origin;
         let (span_start_1based, has_explicit_db_align) =
-            ref_align.resolve_span_start_1based(first_res_seq, seq_origin);
+            ref_mapping.resolve_span_start_1based(first_res_seq, seq_origin);
 
         Some(FinalizedChainModel {
             chain_label: self.chain_label,
@@ -572,9 +593,9 @@ pub(super) fn group_builders_into_chains(
     let validated_hetatm = filter_validated_hetatm_atoms(&builders, hetatm_atoms);
     let mut models_by_chain: Vec<ChainModelsAccum> = Vec::new();
     for builder in builders {
-        let chain_ref_align = meta.resolve_chain_ref_align(&builder.chain_label);
+        let chain_ref_mapping = meta.resolve_chain_ref_mapping(&builder.chain_label);
         let Some(fin) =
-            builder.finalize_model(meta.global_plddt, chain_ref_align, &validated_hetatm)
+            builder.finalize_model(meta.global_plddt, &chain_ref_mapping, &validated_hetatm)
         else {
             continue;
         };

@@ -1812,3 +1812,399 @@ END
         "PDB ingest must exclude NH2/ACE/NME/FOR terminal caps while preserving HEM"
     );
 }
+
+#[test]
+fn test_cofactor_prefilter_captures_extended_arg_nh2_and_tyr_oh_metal() {
+    // Extended Arg NH2 at d(CA, HEM) = 11.5 Å and d(NH2, HEM) = 3.2 Å (previously dropped by 8.5/9.5 Å prefilter)
+    let pdb_arg = "\
+HEADER    COFACTOR REACH                          01-JAN-26   1ARG
+ATOM      1  N   ARG A   1       0.000   0.000   0.000  1.00 20.00           N
+ATOM      2  CA  ARG A   1       1.458   0.000   0.000  1.00 20.00           C
+ATOM      3  C   ARG A   1       2.009   1.420   0.000  1.00 20.00           C
+ATOM      4  NH2 ARG A   1       9.758   0.000   0.000  1.00 20.00           N
+ATOM      5  N   ALA A   2       3.330   1.540   0.000  1.00 20.00           N
+ATOM      6  CA  ALA A   2       3.980   2.840   0.000  1.00 20.00           C
+ATOM      7  C   ALA A   2       5.490   2.710   0.000  1.00 20.00           C
+TER
+HETATM    8  FE  HEM A 201      12.958   0.000   0.000  1.00 25.00          FE
+END
+";
+    let chains = parse_pdb_bytes(pdb_arg.as_bytes(), Some("1arg.pdb")).expect("parse 1arg");
+    assert_eq!(chains.len(), 1);
+    assert_eq!(
+        chains[0].bound_cofactors,
+        vec![CofactorCode::from_ascii_trimmed("HEM").expect("HEM")]
+    );
+    assert_eq!(chains[0].cofactor_contact_positions, vec![0]);
+
+    // Extended Tyr OH at d(CA, ZN) = 10.1 Å and d(OH, ZN) = 2.4 Å + 2 other protein ligands
+    let pdb_zn = "\
+HEADER    METAL REACH                             01-JAN-26   1ZNR
+ATOM      1  N   TYR A   1       0.000   0.000   0.000  1.00 20.00           N
+ATOM      2  CA  TYR A   1       1.000   0.000   0.000  1.00 20.00           C
+ATOM      3  C   TYR A   1       1.500   1.400   0.000  1.00 20.00           C
+ATOM      4  OH  TYR A   1       8.700   0.000   0.000  1.00 20.00           O
+ATOM      5  N   HIS A   2       8.000   3.000   0.000  1.00 20.00           N
+ATOM      6  CA  HIS A   2       9.000   3.000   0.000  1.00 20.00           C
+ATOM      7  C   HIS A   2      10.000   4.000   0.000  1.00 20.00           C
+ATOM      8  NE2 HIS A   2      11.100   2.100   0.000  1.00 20.00           N
+ATOM      9  N   CYS A   3      12.000  -3.000   0.000  1.00 20.00           N
+ATOM     10  CA  CYS A   3      12.000  -2.000   0.000  1.00 20.00           C
+ATOM     11  C   CYS A   3      13.000  -2.000   0.000  1.00 20.00           C
+ATOM     12  SG  CYS A   3      11.100  -2.200   0.000  1.00 20.00           S
+TER
+HETATM   13 ZN    ZN A 301      11.100   0.000   0.000  1.00 25.00          ZN
+END
+";
+    let zn_chains = parse_pdb_bytes(pdb_zn.as_bytes(), Some("1znr.pdb")).expect("parse 1znr");
+    assert_eq!(zn_chains.len(), 1);
+    assert_eq!(
+        zn_chains[0].bound_cofactors,
+        vec![CofactorCode::from_ascii_trimmed("ZN").expect("ZN")],
+        "Tyr OH at d(CA, ZN) = 10.1 Å must count as 3rd ZN coordination donor"
+    );
+}
+
+fn minimal_af_cif_with_qa_header(entry_id: &str, qa_header: &str) -> String {
+    format!(
+        "data_{entry_id}\n{qa_header}\n\
+loop_\n\
+_atom_site.group_PDB\n\
+_atom_site.label_atom_id\n\
+_atom_site.label_comp_id\n\
+_atom_site.auth_asym_id\n\
+_atom_site.label_seq_id\n\
+_atom_site.Cartn_x\n\
+_atom_site.Cartn_y\n\
+_atom_site.Cartn_z\n\
+_atom_site.B_iso_or_equiv\n\
+ATOM N ALA A 1 0.0 0.0 0.0 0.0\n\
+ATOM CA ALA A 1 1.458 0.0 0.0 0.0\n\
+ATOM C ALA A 1 2.009 1.420 0.0 0.0\n\
+ATOM N GLY A 2 3.330 1.540 0.0 0.0\n\
+ATOM CA GLY A 2 3.980 2.840 0.0 0.0\n\
+ATOM C GLY A 2 5.490 2.710 0.0 0.0\n"
+    )
+}
+
+#[test]
+fn test_fractional_plddt_and_ma_qa_metric_filtering_single_source() {
+    // 1. ESMFold / Boltz fractional [0.0, 1.0] per-residue pLDDT scales cleanly to 0..=100
+    let q_frac = quantize_chain_quality(&[0.85, 0.92, 0.78], None, false);
+    assert_eq!(q_frac.quality_q, vec![85, 92, 78]);
+    assert_eq!(q_frac.col0_mean_q, 85);
+    assert_eq!(q_frac.col1_worst_q, 78);
+
+    // Experimental chain with B <= 1.0 must NOT rescale by 100
+    let q_exp = quantize_chain_quality(&[0.5, 1.0], None, true);
+    assert_eq!(q_exp.quality_q, vec![1, 2]);
+
+    // 2. ModelCIF `_ma_qa_metric_global` BEFORE `_ma_qa_metric`: ignores pTM (metric 1) and
+    //    QMEANDisCo (metric 2), selects pLDDT (metric 3) and scales [0, 1] -> [0, 100] once.
+    let cif_multi_qa = minimal_af_cif_with_qa_header(
+        "AF-P12345-F1",
+        "loop_\n_ma_qa_metric_global.metric_id\n_ma_qa_metric_global.model_id\n_ma_qa_metric_global.metric_value\n\
+1 1 0.77\n2 1 0.65\n3 1 0.89\n#\n\
+loop_\n_ma_qa_metric.id\n_ma_qa_metric.name\n_ma_qa_metric.type\n\
+1 pTM pTM\n2 QMEANDisCo QMEANDisCo\n3 pLDDT pLDDT\n#",
+    );
+    let chains =
+        parse_mmcif_bytes(cif_multi_qa.as_bytes(), Some("AF-P12345-F1.cif")).expect("parse");
+    assert_eq!(chains.len(), 1);
+    let gp = chains[0].models[0]
+        .global_plddt_override
+        .expect("pLDDT metric must be selected");
+    assert!((gp - 89.0).abs() < 1e-4, "expected 89.0, got {gp}");
+    let q = chains[0].models[0].quantize_quality(chains[0].source);
+    assert_eq!(q.col0_mean_q, 89);
+
+    // 3. Monotonicity check: fractional global pLDDT = 0.01 scales ONCE to 1.0 (NOT double-scaled to 100.0)
+    let cif_low = minimal_af_cif_with_qa_header(
+        "AF-P99999-F1",
+        "_ma_qa_metric.id 1\n_ma_qa_metric.name pLDDT\n\
+_ma_qa_metric_global.metric_id 1\n_ma_qa_metric_global.metric_value 0.01",
+    );
+    let low_chains =
+        parse_mmcif_bytes(cif_low.as_bytes(), Some("AF-P99999-F1.cif")).expect("parse low");
+    let low_q = low_chains[0].models[0].quantize_quality(low_chains[0].source);
+    assert_eq!(
+        low_q.col0_mean_q, 1,
+        "0.01 fractional global pLDDT must scale once to 1, never double-scale to 100"
+    );
+
+    // 4. File with ONLY pTM (no pLDDT metric in `_ma_qa_metric`) must leave global_plddt = None
+    let cif_ptm_only = minimal_af_cif_with_qa_header(
+        "AF-P88888-F1",
+        "_ma_qa_metric.id 1\n_ma_qa_metric.name pTM\n\
+_ma_qa_metric_global.metric_id 1\n_ma_qa_metric_global.metric_value 0.82",
+    );
+    let ptm_chains =
+        parse_mmcif_bytes(cif_ptm_only.as_bytes(), Some("AF-P88888-F1.cif")).expect("parse ptm");
+    assert!(
+        ptm_chains[0].models[0].global_plddt_override.is_none(),
+        "pTM-only _ma_qa_metric_global must not populate global_plddt"
+    );
+}
+
+#[test]
+fn test_pdb_ter_free_aa_hetatm_dbref12_remark350_and_author_intact_peptide_guard() {
+    let pdb = "\
+HEADER    ANTIBODY DIMER                          01-JAN-26   1TST
+REMARK 350 BIOMOLECULE: 1
+REMARK 350 APPLY THE FOLLOWING TO CHAINS: A
+REMARK 350   BIOMT1   1  1.000000  0.000000  0.000000        0.00000
+REMARK 350   BIOMT2   1  0.000000  1.000000  0.000000        0.00000
+REMARK 350   BIOMT3   1  0.000000  0.000000  1.000000        0.00000
+REMARK 350   BIOMT1   2 -1.000000  0.000000  0.000000       20.00000
+REMARK 350   BIOMT2   2  0.000000 -1.000000  0.000000        0.00000
+REMARK 350   BIOMT3   2  0.000000  0.000000  1.000000        0.00000
+DBREF1 1TST A  100  106  UNP                   TEST_HUMAN
+DBREF2 1TST A     A0A024RBG1                        50          56
+ATOM      1  N   ALA A 100      10.000  10.000  10.000  1.00 20.00           N
+ATOM      2  CA  ALA A 100      11.458  10.000  10.000  1.00 20.00           C
+ATOM      3  C   ALA A 100      12.009  11.420  10.000  1.00 20.00           C
+HETATM    4  N   MSE A 105      13.330  11.540  10.000  1.00 20.00           N
+HETATM    5  CA  MSE A 105      13.980  12.840  10.000  1.00 20.00           C
+HETATM    6  C   MSE A 105      15.490  12.710  10.000  1.00 20.00           C
+ATOM      7  N   VAL A 115      35.000  12.710  10.000  1.00 20.00           N
+ATOM      8  CA  VAL A 115      36.458  12.710  10.000  1.00 20.00           C
+ATOM      9  C   VAL A 115      37.009  14.130  10.000  1.00 20.00           C
+TER      10      VAL A 115
+HETATM   11  N   GLY A 501      14.000  14.000  14.000  1.00 30.00           N
+HETATM   12  CA  GLY A 501      15.400  14.000  14.000  1.00 30.00           C
+HETATM   13  C   GLY A 501      16.000  15.400  14.000  1.00 30.00           C
+END
+";
+    let chains = parse_pdb_bytes(pdb.as_bytes(), Some("1tst.pdb")).expect("parse 1tst");
+    assert_eq!(chains.len(), 1);
+    let ch = &chains[0];
+    // DBREF1/DBREF2 resolved long accession + span_start_1based = 50
+    assert_eq!(ch.secondary_entry_code.as_deref(), Some("A0A024RBG1"));
+    assert_eq!(ch.models[0].span_start_1based, 50);
+    assert!(ch.models[0].has_explicit_db_align);
+    // Pre-TER MSE stays in polymer; post-TER free GLY ligand is NOT appended to polymer chain!
+    assert_eq!(
+        ch.models[0].residues,
+        vec![Residue::A, Residue::M, Residue::V]
+    );
+    // AuthorResSeq intact peptide bond (100 -> 105 with d(C, N) = 1.33 Å) produces NO gap run;
+    // physically broken 105 -> 115 (d(C, N) = 19.5 Å) DOES emit a gap run (missing = 9).
+    assert_eq!(
+        ch.models[0].gap_runs,
+        vec![PolymerGapRun {
+            atom_idx: 2,
+            missing_residues: 9
+        }]
+    );
+    // REMARK 350 BIOMOLECULE 1 dimer resolved into assembly1
+    assert!(ch.assembly1.has_assembly1_meta);
+    assert!(ch.assembly1.in_assembly1);
+    assert_eq!(ch.assembly1.assembly1_homomer_copies, 2);
+    assert_eq!(ch.assembly1.assembly1_total_chains, 2);
+}
+
+#[test]
+fn test_altloc_microheterogeneity_occupancy_total_order_and_permutations() {
+    // 1. All 6 permutations of {A@0.30 (ALA, B=42), B@0.00 (SER, B=30), C@0.70 (VAL, B=18)}
+    //    must converge identically to C (VAL, B=18.0) in both .pdb and .cif!
+    let confs = [
+        ('A', "ALA", "0.30", "42.00"),
+        ('B', "SER", "0.00", "30.00"),
+        ('C', "VAL", "0.70", "18.00"),
+    ];
+    let perms = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    for p in perms {
+        let mut pdb =
+            String::from("HEADER    ALT TEST                                01-JAN-26   1ALT\n");
+        let mut cif = String::from(
+            "data_1ALT\nloop_\n_atom_site.group_PDB\n_atom_site.label_atom_id\n_atom_site.label_alt_id\n_atom_site.label_comp_id\n_atom_site.auth_asym_id\n_atom_site.label_seq_id\n_atom_site.Cartn_x\n_atom_site.Cartn_y\n_atom_site.Cartn_z\n_atom_site.occupancy\n_atom_site.B_iso_or_equiv\n",
+        );
+        for &ci in &p {
+            use std::fmt::Write as _;
+            let (alt, res3, occ, bf) = confs[ci];
+            let _ = write!(
+                pdb,
+                "ATOM      1  N  {alt}{res3} A   1      10.000  10.000  10.000  {occ} {bf}           N\n\
+                 ATOM      2  CA {alt}{res3} A   1      11.458  10.000  10.000  {occ} {bf}           C\n\
+                 ATOM      3  C  {alt}{res3} A   1      12.009  11.420  10.000  {occ} {bf}           C\n"
+            );
+            let _ = write!(
+                cif,
+                "ATOM N {alt} {res3} A 1 10.000 10.000 10.000 {occ} {bf}\n\
+                 ATOM CA {alt} {res3} A 1 11.458 10.000 10.000 {occ} {bf}\n\
+                 ATOM C {alt} {res3} A 1 12.009 11.420 10.000 {occ} {bf}\n"
+            );
+        }
+        pdb.push_str(
+            "ATOM      4  N   GLY A   2      13.330  11.540  10.000  1.00 20.00           N\n\
+             ATOM      5  CA  GLY A   2      13.980  12.840  10.000  1.00 20.00           C\n\
+             ATOM      6  C   GLY A   2      15.490  12.710  10.000  1.00 20.00           C\nEND\n",
+        );
+        cif.push_str(
+            "ATOM N . GLY A 2 13.330 11.540 10.000 1.00 20.00\n\
+             ATOM CA . GLY A 2 13.980 12.840 10.000 1.00 20.00\n\
+             ATOM C . GLY A 2 15.490 12.710 10.000 1.00 20.00\n",
+        );
+        let pdb_c = parse_pdb_bytes(pdb.as_bytes(), Some("1alt.pdb")).expect("pdb");
+        let cif_c = parse_mmcif_bytes(cif.as_bytes(), Some("1alt.cif")).expect("cif");
+        assert_eq!(pdb_c[0].models[0].residues, vec![Residue::V, Residue::G]);
+        assert_eq!(cif_c[0].models[0].residues, vec![Residue::V, Residue::G]);
+        assert!((pdb_c[0].models[0].raw_b_factors[0] - 18.0).abs() < 1e-4);
+        assert!((cif_c[0].models[0].raw_b_factors[0] - 18.0).abs() < 1e-4);
+    }
+
+    // 2. Microheterogeneity B (SER, 0.50) seen before A (ALA, 0.50) upgrades residue to ALA;
+    //    equal-occupancy C (VAL, 0.50) seen before B (SER, 0.50) picks B (SER);
+    //    zero-occupancy ghost A (ALA, 0.00) loses to full-occupancy B (LEU, 1.00).
+    let cif_ties = b"\
+data_1TIE
+loop_
+_atom_site.group_PDB
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.auth_asym_id
+_atom_site.label_seq_id
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.occupancy
+_atom_site.B_iso_or_equiv
+ATOM N B SER A 1 0.0 0.0 0.0 0.50 25.0
+ATOM CA B SER A 1 1.458 0.0 0.0 0.50 25.0
+ATOM C B SER A 1 2.009 1.420 0.0 0.50 25.0
+ATOM N A ALA A 1 0.0 0.0 0.0 0.50 15.0
+ATOM CA A ALA A 1 1.458 0.0 0.0 0.50 15.0
+ATOM C A ALA A 1 2.009 1.420 0.0 0.50 15.0
+ATOM N C VAL A 2 3.330 1.540 0.0 0.50 28.0
+ATOM CA C VAL A 2 3.980 2.840 0.0 0.50 28.0
+ATOM C C VAL A 2 5.490 2.710 0.0 0.50 28.0
+ATOM N B SER A 2 3.330 1.540 0.0 0.50 19.0
+ATOM CA B SER A 2 3.980 2.840 0.0 0.50 19.0
+ATOM C B SER A 2 5.490 2.710 0.0 0.50 19.0
+ATOM N A ALA A 3 6.800 2.800 0.0 0.00 99.0
+ATOM CA A ALA A 3 7.500 4.000 0.0 0.00 99.0
+ATOM C A ALA A 3 9.000 4.000 0.0 0.00 99.0
+ATOM N B LEU A 3 6.800 2.800 0.0 1.00 12.0
+ATOM CA B LEU A 3 7.500 4.000 0.0 1.00 12.0
+ATOM C B LEU A 3 9.000 4.000 0.0 1.00 12.0
+";
+    let ties = parse_mmcif_bytes(cif_ties, Some("1tie.cif")).expect("parse 1tie");
+    assert_eq!(
+        ties[0].models[0].residues,
+        vec![Residue::A, Residue::S, Residue::L]
+    );
+    assert!((ties[0].models[0].raw_b_factors[0] - 15.0).abs() < 1e-4);
+    assert!((ties[0].models[0].raw_b_factors[1] - 19.0).abs() < 1e-4);
+    assert!((ties[0].models[0].raw_b_factors[2] - 12.0).abs() < 1e-4);
+}
+
+#[test]
+fn test_chimeric_multi_segment_struct_ref_seq_unanchoring_and_collinear_permutation() {
+    // 1. Single-entity 2RH1_A-style GPCR-T4L fusion chimera (P07550 + P00720 + P07550):
+    //    must classify as ChimericMultiRef -> span_start_1based == 0, has_explicit_db_align == true
+    //    (must NOT fall back to entry-level meta.ref_align = 29!).
+    let cif_chimera = b"\
+data_2RH1
+_entry.id 2RH1
+loop_
+_struct_ref.id
+_struct_ref.entity_id
+_struct_ref.db_name
+_struct_ref.db_code
+_struct_ref.pdbx_db_accession
+1 1 UNP ADRB2_HUMAN P07550
+2 1 UNP ENLYS_BPT4 P00720
+#
+loop_
+_struct_ref_seq.ref_id
+_struct_ref_seq.pdbx_strand_id
+_struct_ref_seq.seq_align_beg
+_struct_ref_seq.seq_align_end
+_struct_ref_seq.seq_db_align_begin
+_struct_ref_seq.seq_db_align_end
+_struct_ref_seq.pdbx_db_accession
+1 A 1 200 29 228 P07550
+2 A 201 361 2 162 P00720
+1 A 362 473 263 374 P07550
+#
+loop_
+_atom_site.group_PDB
+_atom_site.label_atom_id
+_atom_site.label_comp_id
+_atom_site.auth_asym_id
+_atom_site.label_seq_id
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+ATOM N ALA A 1 0.0 0.0 0.0
+ATOM CA ALA A 1 1.458 0.0 0.0
+ATOM C ALA A 1 2.009 1.420 0.0
+ATOM N GLY A 2 3.330 1.540 0.0
+ATOM CA GLY A 2 3.980 2.840 0.0
+ATOM C GLY A 2 5.490 2.710 0.0
+";
+    let chim = parse_mmcif_bytes(cif_chimera, Some("2rh1.cif")).expect("parse 2rh1");
+    assert_eq!(chim.len(), 1);
+    assert_eq!(
+        chim[0].models[0].span_start_1based, 0,
+        "Chimeric ADRB2-T4L chain must be explicitly unanchored (span_start_1based == 0)"
+    );
+    assert!(
+        chim[0].models[0].has_explicit_db_align,
+        "Chimeric chain must set has_explicit_db_align = true so SIFTS does not overwrite with 29"
+    );
+
+    // 2. Out-of-order collinear single-UniProt segments + non-UniProt PDB cloning tag:
+    //    must remain SingleMonotonicRef with span_start_1based == 29!
+    let cif_collinear = b"\
+data_1COL
+_entry.id 1COL
+loop_
+_struct_ref.id
+_struct_ref.entity_id
+_struct_ref.db_name
+_struct_ref.db_code
+_struct_ref.pdbx_db_accession
+1 1 UNP ADRB2_HUMAN P07550
+2 1 PDB 1COL 1COL
+#
+loop_
+_struct_ref_seq.ref_id
+_struct_ref_seq.pdbx_strand_id
+_struct_ref_seq.seq_align_beg
+_struct_ref_seq.seq_align_end
+_struct_ref_seq.seq_db_align_begin
+_struct_ref_seq.seq_db_align_end
+_struct_ref_seq.pdbx_db_accession
+2 A 1 5 1 5 1COL
+1 A 56 105 79 128 P07550
+1 A 6 55 29 78 P07550
+#
+loop_
+_atom_site.group_PDB
+_atom_site.label_atom_id
+_atom_site.label_comp_id
+_atom_site.auth_asym_id
+_atom_site.label_seq_id
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+ATOM N ALA A 6 0.0 0.0 0.0
+ATOM CA ALA A 6 1.458 0.0 0.0
+ATOM C ALA A 6 2.009 1.420 0.0
+ATOM N GLY A 7 3.330 1.540 0.0
+ATOM CA GLY A 7 3.980 2.840 0.0
+ATOM C GLY A 7 5.490 2.710 0.0
+";
+    let col = parse_mmcif_bytes(cif_collinear, Some("1col.cif")).expect("parse 1col");
+    assert_eq!(col[0].models[0].span_start_1based, 29);
+    assert!(col[0].models[0].has_explicit_db_align);
+}

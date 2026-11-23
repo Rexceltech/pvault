@@ -269,6 +269,33 @@ fn safe_frame_chi_slice(
     (end <= frame.chi_slab.len()).then(|| &frame.chi_slab[start..end])
 }
 
+/// Extracts per-residue sidechain $\chi$ angles in radians from `frame.chi_angles(idx)`,
+/// mapping any `DEFAULT_UNMODELED_CHI_Q` (`QuantizedAngle(10_922)`) sentinel to `f32::NAN` so
+/// [`reconstruct_residue_heavy_atoms`] falls back per-angle to Dunbrack (2011) modal rotamers
+/// (`INV-S1B-2`). Returns `None` when no modeled non-sentinel dihedral exists.
+#[inline]
+pub(crate) fn extract_modeled_chi_radians_into<'a>(
+    frame: &AnchoredTorsionFrame,
+    idx: usize,
+    buf: &'a mut [f32; 4],
+) -> Option<&'a [f32]> {
+    let q_slice = frame.chi_angles(idx);
+    if q_slice.is_empty() {
+        return None;
+    }
+    let cnt = q_slice.len().min(4);
+    let mut any_modeled = false;
+    for (dst, &q) in buf.iter_mut().zip(q_slice.iter().take(cnt)) {
+        if q == DEFAULT_UNMODELED_CHI_Q {
+            *dst = f32::NAN;
+        } else {
+            *dst = q.to_radians();
+            any_modeled = true;
+        }
+    }
+    any_modeled.then_some(&buf[..cnt])
+}
+
 /// Safely reconstructs Cysteine $S_\gamma$ from `AnchoredTorsionFrame::chi_slab` at `idx`,
 /// returning `None` on length mismatch, out-of-bounds/overflowing offsets, or unmodeled sentinel.
 #[inline]
@@ -749,7 +776,11 @@ pub fn reconstruct_residue_heavy_atoms(
     let modal = dunbrack_modal_chis(res);
     let mut chis = modal;
     if let Some(src) = chis_opt {
-        let need = ChiMask::for_residue(res).count();
+        let need = if res == Residue::U {
+            1
+        } else {
+            ChiMask::for_residue(res).count()
+        };
         if src.len() >= need {
             for (dst, &val) in chis.iter_mut().zip(src.iter().take(need)) {
                 if val.is_finite() {
@@ -1179,7 +1210,8 @@ pub fn reconstruct_chain_heavy_atoms_with_native(
         return ReconstructedChainAtoms::default();
     }
 
-    let valid_chi_frame = chi_frame.filter(|f| f.torsions.len() == backbone.len());
+    let valid_chi_frame =
+        chi_frame.filter(|f| frame_has_authentic_sidechain_chis(f, backbone.len()));
     let mut atoms = Vec::with_capacity(n_res * 8);
     let mut res_atom_offsets = Vec::with_capacity(n_res + 1);
     let mut bonds = Vec::with_capacity(n_res * 9);
@@ -1193,18 +1225,8 @@ pub fn reconstruct_chain_heavy_atoms_with_native(
             native_seq.is_none_or(|ns| ns.get(idx).copied() == Some(active_seq[idx]));
 
         let chis_slice = if is_native_residue {
-            valid_chi_frame.and_then(|frame| {
-                let q_slice = frame.chi_angles(idx);
-                if q_slice.is_empty() {
-                    None
-                } else {
-                    let cnt = q_slice.len().min(4);
-                    for (dst, q) in chi_buf.iter_mut().zip(q_slice.iter().take(cnt)) {
-                        *dst = q.to_radians();
-                    }
-                    Some(&chi_buf[..cnt])
-                }
-            })
+            valid_chi_frame
+                .and_then(|frame| extract_modeled_chi_radians_into(frame, idx, &mut chi_buf))
         } else {
             None
         };
@@ -1689,5 +1711,78 @@ mod tests {
         // Overflowing chi_offset must safely return None
         frame.chi_offsets[0] = u32::MAX;
         assert!(try_reconstruct_cys_sg_from_frame(&bb[0], &frame, 2, 0).is_none());
+    }
+
+    #[test]
+    fn test_unmodeled_chi_sentinel_fallback_and_single_chi_sec() {
+        let seq = [Residue::K, Residue::U];
+        let angles = [(-1.05, -0.78, core::f32::consts::PI); 2];
+        let bb = synthesize_ideal_backbone(&seq, &angles);
+
+        // 1. Frame with all-sentinel DEFAULT_UNMODELED_CHI_Q (+60 deg) must fall back to Dunbrack modal
+        //    rotamers instead of clashing all-g+ (+60, +60, +60, +60).
+        let unmodeled_frame = AnchoredTorsionFrame::from_cartesian(&seq, &bb, None).expect("frame");
+        let chain_from_unmodeled = reconstruct_chain_heavy_atoms(&seq, &bb, Some(&unmodeled_frame));
+        let chain_no_frame = reconstruct_chain_heavy_atoms(&seq, &bb, None);
+        assert_eq!(chain_from_unmodeled.atoms.len(), chain_no_frame.atoms.len());
+        for (a, b) in chain_from_unmodeled
+            .atoms
+            .iter()
+            .zip(chain_no_frame.atoms.iter())
+        {
+            assert!(
+                dist(a.pos, b.pos) < 1e-5,
+                "All-sentinel frame must match Dunbrack modal fallback for {} ({:?} vs {:?})",
+                a.pdb_label,
+                a.pos,
+                b.pos
+            );
+        }
+
+        // 2. Partial sentinel: Lys with authentic chi1 (-65 deg) and sentinel chi2..chi4 (+60 deg)
+        //    preserves chi1 while falling back to Dunbrack modal chi2..chi4 (180 deg).
+        let chi1_k = -65.0 * DEG_TO_RAD;
+        let partial_frame = AnchoredTorsionFrame::from_cartesian(
+            &seq,
+            &bb,
+            Some(&[
+                [
+                    chi1_k,
+                    core::f32::consts::FRAC_PI_3,
+                    core::f32::consts::FRAC_PI_3,
+                    core::f32::consts::FRAC_PI_3,
+                ],
+                [
+                    -1.15,
+                    core::f32::consts::FRAC_PI_3,
+                    core::f32::consts::FRAC_PI_3,
+                    core::f32::consts::FRAC_PI_3,
+                ],
+            ]),
+        )
+        .expect("partial frame");
+        let mut buf = [0.0_f32; 4];
+        let extracted_k = extract_modeled_chi_radians_into(&partial_frame, 0, &mut buf)
+            .expect("modeled chi1 on Lys");
+        assert!(extracted_k[0].is_finite());
+        assert!(extracted_k[1].is_nan());
+        assert!(extracted_k[2].is_nan());
+        assert!(extracted_k[3].is_nan());
+
+        // 3. Single-element chis_opt for SEC (`Residue::U`) must apply authentic chi1 directly.
+        let sec_chi1 = -1.25_f32;
+        let sec_1chi = reconstruct_residue_heavy_atoms(Residue::U, 1, &bb[1], Some(&[sec_chi1]));
+        let sec_modal = reconstruct_residue_heavy_atoms(Residue::U, 1, &bb[1], None);
+        let se_1chi = find_atom_pos(&sec_1chi, "SE");
+        let se_modal = find_atom_pos(&sec_modal, "SE");
+        let measured_chi1 = crate::nerf::dihedral_angle(bb[1].n, bb[1].ca, bb[1].cb, se_1chi);
+        assert!(
+            (measured_chi1 - sec_chi1).abs() < 1e-3,
+            "1-chi SEC must honor supplied chi1: expected {sec_chi1}, got {measured_chi1}"
+        );
+        assert!(
+            dist(se_1chi, se_modal) > 0.2,
+            "1-chi SEC should differ from modal -60 deg when chi1=-1.25 rad"
+        );
     }
 }

@@ -86,13 +86,27 @@ pub fn quantize_chain_quality(
         };
     }
 
+    // Detect ESMFold / Boltz fractional [0.0, 1.0] per-residue pLDDT scale strictly once here
+    // (`INV-S1B-7`); `global_plddt_override` is already canonically normalized to [0.0, 100.0]
+    // during metadata extraction and is never double-scaled.
+    let fractional_scale = if any_pos
+        && raw_b_factors
+            .iter()
+            .filter(|b| b.is_finite() && **b > 0.0)
+            .all(|&b| b <= 1.0)
+    {
+        100.0_f32
+    } else {
+        1.0_f32
+    };
+
     let mut quality_q = Vec::with_capacity(raw_b_factors.len());
     let mut sum_eff = 0.0_f64;
     let mut min_q = 100u8;
     for &b in raw_b_factors {
         let eff = if any_pos {
             if b.is_finite() {
-                b.clamp(0.0, 100.0)
+                (b * fractional_scale).clamp(0.0, 100.0)
             } else {
                 0.0
             }

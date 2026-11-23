@@ -292,6 +292,7 @@ pub fn evaluate_3d_geometry_report_rebased(
     let (_, spatial_summary) =
         pvault_3d::compute_spatial_conservation_hse_sap_in::<Canonical>(&HseSapInput {
             residues: Some(input.seq_residues),
+            chi_frame: Some(&input.ensemble.state0),
             col_entropies: input.col_entropies,
             motif_metal_ligand_mask: holo_masks.metal_mask_slice(),
             motif_binuclear_ligand_mask: holo_masks.binuclear_mask_slice(),
@@ -671,6 +672,114 @@ mod tests {
                 .map(CanonicalPos1::get)
                 .collect::<Vec<_>>(),
             vec![695, 707]
+        );
+        Ok(())
+    }
+
+    fn find_cxxc_rotamer_pair(
+        a: &pvault_3d::nerf::BackboneResidueAtoms,
+        b: &pvault_3d::nerf::BackboneResidueAtoms,
+        target_sg_dist: f32,
+    ) -> (f32, f32, f32) {
+        use pvault_3d::nerf::dist_sq;
+        use pvault_3d::sidechain::reconstruct_cys_sg;
+        for s1 in -18..=18 {
+            for s2 in -18..=18 {
+                let c1 = (s1 as f32) * 10.0 * core::f32::consts::PI / 180.0;
+                let c2 = (s2 as f32) * 10.0 * core::f32::consts::PI / 180.0;
+                if let (Some(sg1), Some(sg2)) =
+                    (reconstruct_cys_sg(a, c1), reconstruct_cys_sg(b, c2))
+                {
+                    let d_sg = dist_sq(sg1, sg2).sqrt();
+                    if (d_sg - target_sg_dist).abs() < 0.12 {
+                        return (c1, c2, d_sg);
+                    }
+                }
+            }
+        }
+        panic!("no CXXC rotamer pair found near SG-SG = {target_sg_dist} Å");
+    }
+
+    #[test]
+    fn test_geometry_report_wires_chi_frame_rejecting_reduced_cxxc_false_disulfide()
+    -> anyhow::Result<()> {
+        use pvault_3d::nerf::dist_sq;
+
+        // 10-residue continuous CXXC active-site turn (Cys at indices 2 and 5, sep = 3):
+        // places CB2 and CB5 at ~4.09 Å (<= 4.20 Å, CA2-CA5 ~5.80 Å <= 6.50 Å) so
+        // Cβ-fallback without chi_frame falsely calls a disulfide, reproducing reduced
+        // 1ERT_A Cys32-Cys35.
+        let deg = core::f32::consts::PI / 180.0;
+        let pi = core::f32::consts::PI;
+        let mut seq = vec![Residue::A; 10];
+        seq[2] = Residue::C;
+        seq[5] = Residue::C;
+        let mut torsions = [(-60.0 * deg, -45.0 * deg, pi); 10];
+        torsions[2] = (-60.0 * deg, -30.0 * deg, pi);
+        torsions[3] = (60.0 * deg, 0.0, pi);
+        torsions[4] = (-120.0 * deg, -30.0 * deg, pi);
+        torsions[5] = (-60.0 * deg, -45.0 * deg, pi);
+        let ideal = synthesize_ideal_backbone(&seq, &torsions);
+        let base_frame = AnchoredTorsionFrame::from_cartesian(&seq, &ideal, None)?;
+        let recon = base_frame.reconstruct_full(&seq)?;
+        let cb_dist = dist_sq(recon[2].cb, recon[5].cb).sqrt();
+        assert!(
+            cb_dist <= 4.20,
+            "3_10-turn CXXC must place CB2-CB5 <= 4.20 Å to exercise Cβ-fallback, got {cb_dist:.3}"
+        );
+
+        // Confirm that without chi_frame, Cβ-fallback would falsely call a disulfide:
+        let (_, no_chi_summary) =
+            pvault_3d::compute_spatial_conservation_hse_sap_in::<Canonical>(&HseSapInput {
+                residues: Some(&seq),
+                ..HseSapInput::new(&recon)
+            });
+        assert_eq!(
+            no_chi_summary.disulfide_pairs_total_count, 1,
+            "Without chi_frame, CB-CB = {cb_dist:.2} Å must trigger Cβ-fallback false disulfide"
+        );
+
+        let (red_c1, red_c2, red_sg) = find_cxxc_rotamer_pair(&recon[2], &recon[5], 3.92);
+        let (ox_c1, ox_c2, ox_sg) = find_cxxc_rotamer_pair(&recon[2], &recon[5], 2.04);
+        assert!(red_sg > 3.7 && red_sg < 4.1, "reduced SG-SG = {red_sg}");
+        assert!(ox_sg > 1.85 && ox_sg < 2.25, "oxidized SG-SG = {ox_sg}");
+
+        let eval_with_chis = |acc: &str, c1: f32, c2: f32| -> anyhow::Result<u16> {
+            let mut chis = vec![[0.0_f32; 4]; seq.len()];
+            chis[2][0] = c1;
+            chis[5][0] = c2;
+            let state0 = AnchoredTorsionFrame::from_cartesian(&seq, &recon, Some(&chis))?;
+            let ens = StoredEnsemble3D {
+                state0,
+                variant_deltas: Vec::new(),
+            };
+            let rep = evaluate_3d_geometry_report_rebased(GeometryReportEvalInput {
+                seq_id: 1,
+                accession: acc.to_owned(),
+                origin_0based: 29,
+                seq_residues: &seq,
+                ensemble: &ens,
+                precomputed_3di: None,
+                contact_pairs: &[],
+                col_entropies: None,
+                bound_cofactors: &[],
+                raw_cofactor_contacts_0based: &[],
+            })?;
+            Ok(rep
+                .spatial_conservation
+                .expect("spatial summary")
+                .disulfide_pairs_total_count)
+        };
+
+        assert_eq!(
+            eval_with_chis("1ERT_A", red_c1, red_c2)?,
+            0,
+            "Reduced CXXC (CB={cb_dist:.2} Å, SG={red_sg:.2} Å) must NOT be called a disulfide"
+        );
+        assert_eq!(
+            eval_with_chis("1ERU_A", ox_c1, ox_c2)?,
+            1,
+            "Oxidized CXXC (SG={ox_sg:.2} Å) must be detected as a covalent disulfide"
         );
         Ok(())
     }

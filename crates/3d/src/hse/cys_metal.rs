@@ -515,11 +515,11 @@ struct PipelineOutcome {
     clique_spans_1based: Vec<[u16; 2]>,
 }
 
-/// Unified Step 1 -> Step 1b (verified inter-chain disulfides) -> Step 2a (`SG`-verified disulfides)
-/// -> Step 3a (4-ligand metal cliques) -> Step 2b ($C_\beta$-fallback disulfides) -> Step 3b
-/// (3-ligand metal cliques) pipeline shared by both [`audit_3d_cysteines`] and
+/// Unified Step 1a (verified inter-chain disulfides) -> Step 1b (holo/motif metal ligands) ->
+/// Step 2a (`SG`-verified disulfides) -> Step 3a (4-ligand metal cliques) -> Step 2b ($C_\beta$-fallback
+/// disulfides) -> Step 3b (3-ligand metal cliques) pipeline shared by both [`audit_3d_cysteines`] and
 /// [`detect_3d_metal_and_disulfide_anchor_spans_with_input`] (`INV-A2-1`..`INV-A2-4`,
-/// `INV-D3-INTERCHAIN-DISULFIDE-1`).
+/// `INV-D3-INTERCHAIN-DISULFIDE-1`, `INV-S1B-3`).
 fn run_disulfide_and_metal_pipeline(
     input: &HseSapInput<'_>,
     frames: Option<&[ResidueHseFrame]>,
@@ -529,7 +529,23 @@ fn run_disulfide_and_metal_pipeline(
     per_residue_state: &mut [Option<CysRedoxState>],
     max_reported_disulfides: usize,
 ) -> PipelineOutcome {
-    // Step 1: Reserve verified holo/motif metal ligands FIRST (`INV-A2-1`), populating both Cys and His.
+    // Step 1a: Reserve verified inter-chain covalent SG-SG disulfides FIRST (`INV-S1B-3`)
+    // so proximity-based holo-metal masks (e.g. hexameric Zn-insulin near Cys B7) never hijack a
+    // verified inter-chain disulfide partner into `MetalCoordinated`.
+    let mut interchain_disulfide_cysteines_count = 0u16;
+    if let Some(ic_mask) = input.interchain_disulfide_mask {
+        for entry in cys_entries {
+            let idx = entry.atom_idx;
+            if per_residue_state[idx].is_none() && ic_mask.get(idx).copied().unwrap_or(false) {
+                per_residue_state[idx] = Some(CysRedoxState::DisulfideBridged);
+                interchain_disulfide_cysteines_count =
+                    interchain_disulfide_cysteines_count.saturating_add(1);
+            }
+        }
+    }
+
+    // Step 1b: Reserve remaining verified holo/motif metal ligands (`INV-A2-1`), populating both
+    // unassigned Cys and His while skipping any Cys already claimed in Step 1a.
     let mut metal_cys_count = 0u16;
     let mut metal_coordinated_atoms = Vec::new();
     apply_motif_metal_ligand_mask(
@@ -548,20 +564,6 @@ fn run_disulfide_and_metal_pipeline(
             metal_coordinated_atoms,
             clique_spans_1based: Vec::new(),
         };
-    }
-
-    // Step 1b: Reserve verified inter-chain covalent disulfides strictly after Step-1 holo-metal
-    // precedence (`INV-D2-DISULFIDE-METAL-PRECEDENCE-1`, `INV-D3-INTERCHAIN-DISULFIDE-1`).
-    let mut interchain_disulfide_cysteines_count = 0u16;
-    if let Some(ic_mask) = input.interchain_disulfide_mask {
-        for entry in cys_entries {
-            let idx = entry.atom_idx;
-            if per_residue_state[idx].is_none() && ic_mask.get(idx).copied().unwrap_or(false) {
-                per_residue_state[idx] = Some(CysRedoxState::DisulfideBridged);
-                interchain_disulfide_cysteines_count =
-                    interchain_disulfide_cysteines_count.saturating_add(1);
-            }
-        }
     }
 
     let mut disulfide_pairs = Vec::new();
