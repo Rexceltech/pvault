@@ -938,7 +938,6 @@ fn make_test_ultra_violation(
     in_cofactor: bool,
 ) -> ConstructColumnViolationDto {
     ConstructColumnViolationDto {
-        centroid_col: pvault_core::types::CentroidCol0::new(pos1 - 1).expect("col0"),
         centroid_col_1based: pvault_core::types::CentroidCol1::new(pos1).expect("col1"),
         conserved_residue: conserved.to_owned(),
         shannon_entropy_bits: h,
