@@ -30,7 +30,7 @@ use pvault_core::types::{
 use pvault_query::colabfold::ParsedFastaChain;
 use pvault_query::service::colabfold::{ChainClusterHitCsr, ChainStructuralHitCsr};
 use pvault_query::service::discovery::PrecomputedCluster3d;
-use pvault_storage::p3d::{LocalP3dMmapStorage, StructureVaultReader};
+use pvault_storage::p3d::{LocalP3dMmapStorage, P3dPackedResidueTable, StructureVaultReader};
 use std::borrow::Cow;
 use std::ops::Range;
 
@@ -90,6 +90,27 @@ pub(crate) fn is_low_complexity_sequence(residues: &[Residue]) -> bool {
         || shannon_sequence_entropy_bits(residues) < LOW_COMPLEXITY_SHANNON_ENTROPY_MIN_BITS
 }
 
+/// Returns `true` iff `counts` (total length `n > 0`) violates either the `> 20%` `Residue::X`
+/// unmodeled-sidechain guard (`INV-W1A-X-GUARD-3LAYER-2`) or the Wootton & Federhen (1993)
+/// low-complexity guard $H(\mathbf{p}) < 0.5$ bits (`INV-W4C-POLYALA-ENTROPY-4`).
+///
+/// Exact Schur-concavity fast path: for any discrete distribution with maximum symbol probability
+/// `p_max <= 0.88`, binary entropy satisfies `H(p) >= H2(p_max) >= H2(0.88) ~= 0.52936 > 0.5` bits
+/// unconditionally, avoiding all `f64::log2` evaluations on normal proteins with zero approximation.
+#[inline]
+#[must_use]
+fn counts_are_unmodeled_or_low_complexity(counts: &[u32; Residue::COUNT], n: usize) -> bool {
+    let x_count = counts[Residue::X.as_usize()] as usize;
+    if x_count.saturating_mul(5) > n {
+        return true;
+    }
+    let max_count = counts.iter().copied().max().unwrap_or(0) as usize;
+    if max_count.saturating_mul(100) <= n.saturating_mul(88) {
+        return false;
+    }
+    shannon_entropy_bits_from_counts(counts, n) < LOW_COMPLEXITY_SHANNON_ENTROPY_MIN_BITS
+}
+
 /// Combined unmodeled-sidechain (`> 20%` `Residue::X`, `INV-W1A-X-GUARD-3LAYER-2`) and
 /// Wootton & Federhen (1993) low-complexity poly-`ALA` trace (`H < 0.5` bits,
 /// `INV-W4C-POLYALA-ENTROPY-4`) predicate over a residue slice in a single $O(N)$ pass.
@@ -106,9 +127,7 @@ pub(crate) fn is_unmodeled_or_low_complexity_residues(residues: &[Residue]) -> b
             *slot = slot.saturating_add(1);
         }
     }
-    let x_count = counts[Residue::X.as_usize()] as usize;
-    x_count.saturating_mul(5) > n
-        || shannon_entropy_bits_from_counts(&counts, n) < LOW_COMPLEXITY_SHANNON_ENTROPY_MIN_BITS
+    counts_are_unmodeled_or_low_complexity(&counts, n)
 }
 
 /// Rejects unmodeled poly-`UNK` (`> 20%` `Residue::X`, `INV-W1A-X-GUARD-3LAYER-2`) and
@@ -122,20 +141,19 @@ pub(crate) fn is_unmodeled_or_low_complexity_p3d_template(p3d_ctx: &PrecomputedC
     is_unmodeled_or_low_complexity_residues(&active[..n])
 }
 
-/// Zero-allocation pre-NeRF `.p3d` packed-sequence check returning `true` when `cid` has
-/// `> 20%` `Residue::X` (`INV-W1A-X-GUARD-3LAYER-2`) OR Wootton & Federhen (1993) Shannon
-/// entropy `< 0.5` bits (`INV-W4C-POLYALA-ENTROPY-4`). Returns `false` if packed residues are
-/// unavailable (deferring to [`is_unmodeled_or_low_complexity_p3d_template`] post-load).
+/// Zero-allocation pre-NeRF `.p3d` packed-sequence check using a pre-hoisted
+/// [`P3dPackedResidueTable`] to avoid repeated section-header validation inside hot loops
+/// (`INV-W1A-X-GUARD-3LAYER-2`, `INV-W4C-POLYALA-ENTROPY-4`).
 #[inline]
 #[must_use]
-pub(crate) fn is_unmodeled_or_low_complexity_p3d_chain_packed(
-    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+pub(crate) fn is_unmodeled_or_low_complexity_p3d_chain_with_table(
+    packed_table: Option<&P3dPackedResidueTable<'_>>,
     cid: P3dChainId,
 ) -> bool {
-    if !p3d.has_packed_residues() {
+    let Some(table) = packed_table else {
         return false;
-    }
-    let Ok((packed, len)) = p3d.chain_residues_packed(cid) else {
+    };
+    let Ok((packed, len)) = table.chain_residues_packed(cid) else {
         return false;
     };
     let n = usize::from(len);
@@ -150,9 +168,21 @@ pub(crate) fn is_unmodeled_or_low_complexity_p3d_chain_packed(
         }
         core::ops::ControlFlow::<()>::Continue(())
     });
-    let x_count = counts[Residue::X.as_usize()] as usize;
-    x_count.saturating_mul(5) > n
-        || shannon_entropy_bits_from_counts(&counts, n) < LOW_COMPLEXITY_SHANNON_ENTROPY_MIN_BITS
+    counts_are_unmodeled_or_low_complexity(&counts, n)
+}
+
+/// Zero-allocation pre-NeRF `.p3d` packed-sequence check returning `true` when `cid` has
+/// `> 20%` `Residue::X` (`INV-W1A-X-GUARD-3LAYER-2`) OR Wootton & Federhen (1993) Shannon
+/// entropy `< 0.5` bits (`INV-W4C-POLYALA-ENTROPY-4`). Returns `false` if packed residues are
+/// unavailable (deferring to [`is_unmodeled_or_low_complexity_p3d_template`] post-load).
+#[inline]
+#[must_use]
+pub(crate) fn is_unmodeled_or_low_complexity_p3d_chain_packed(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    cid: P3dChainId,
+) -> bool {
+    let table = p3d.packed_residue_table();
+    is_unmodeled_or_low_complexity_p3d_chain_with_table(table.as_ref(), cid)
 }
 
 /// Closed 1-byte classification of small terminal cassette stripping between `eval_chain` and

@@ -75,6 +75,17 @@ struct ChainCuratedSpResolution {
     eval_curated_stored_tm: Option<u8>,
 }
 
+/// Cohesive parameter bundle for [`AuditSvc::build_fresh_catalog_entry`].
+struct FreshCatalogEntrySpec<'a> {
+    cargo_chain: &'a ParsedFastaChain,
+    sp_res: ChainCuratedSpResolution,
+    target_cid: Option<ClusterId>,
+    exact_anchor: Option<ExactMemberAnchor>,
+    structural_hits: &'a [P3dStructuralSearchHitDto],
+    is_monomer: bool,
+    multimer_has_shared_exact: bool,
+}
+
 /// Deterministic quality rank key for experimental `.p3d` chains inside [`ResolvedTemplateCatalog`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct CatalogExpChainRank {
@@ -1254,31 +1265,38 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         self,
         reuse_cache: &mut crate::CrossHeaderReuseCache,
         cargo_chains: &[ParsedFastaChain],
-        target_cids: &[Option<ClusterId>],
-        cargo_sp_overrides: &[SignalPeptideOverride],
+        entries: &[Option<ResolvedChainTemplateEntry>],
+        keys: &[(Option<ClusterId>, SignalPeptideOverride)],
         rep_idx: usize,
         idx: usize,
     ) -> (Option<usize>, bool) {
         if rep_idx >= idx {
             return (None, false);
         }
-        let target_cid = target_cids[idx];
-        let cargo_sp = cargo_sp_overrides[idx];
-        let rep_same_key =
-            target_cids[rep_idx] == target_cid && cargo_sp_overrides[rep_idx] == cargo_sp;
+        let key = keys[idx];
+        let rep_same_key = keys[rep_idx] == key;
         let both_unpinned = HeaderTemplatePin::classify(&cargo_chains[idx].header).0
             == HeaderTemplatePin::Unpinned
             && HeaderTemplatePin::classify(&cargo_chains[rep_idx].header).0
                 == HeaderTemplatePin::Unpinned;
-        if rep_same_key
-            && (cargo_chains[idx].header == cargo_chains[rep_idx].header || both_unpinned)
+        let exact_seq_hash_resolved = rep_same_key
+            && both_unpinned
+            && entries
+                .get(rep_idx)
+                .and_then(Option::as_ref)
+                .is_some_and(|e| e.dual_track.primary_3d.is_some())
+            && self.structure_vault().is_some_and(|p3d| {
+                p3d.contains_join(CrossTableJoinKey::BySeqHash(SeqHash64::compute(
+                    &cargo_chains[idx].residues,
+                )))
+            });
+        if (rep_same_key && cargo_chains[idx].header == cargo_chains[rep_idx].header)
+            || exact_seq_hash_resolved
         {
             return (Some(rep_idx), false);
         }
         match reuse_cache.check_unpinned_reuse(self, cargo_chains, rep_idx, idx) {
-            crate::CrossHeaderReuseState::ReuseUnpinned(donor)
-                if target_cids[donor] == target_cid && cargo_sp_overrides[donor] == cargo_sp =>
-            {
+            crate::CrossHeaderReuseState::ReuseUnpinned(donor) if keys[donor] == key => {
                 (Some(donor), false)
             }
             crate::CrossHeaderReuseState::FreshUnpinned => (None, true),
@@ -1289,21 +1307,16 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
 
     fn build_fresh_catalog_entry(
         self,
-        cargo_chain: &ParsedFastaChain,
-        sp_res: ChainCuratedSpResolution,
-        target_cid: Option<ClusterId>,
-        exact_anchor: Option<ExactMemberAnchor>,
-        structural_hits: &[P3dStructuralSearchHitDto],
-        is_monomer: bool,
+        spec: &FreshCatalogEntrySpec<'_>,
     ) -> ResolvedChainTemplateEntry {
         let dual_track =
             self.resolve_primary_and_disorder_3d_templates(&DualTrackTemplateResolveSpec {
-                header: &cargo_chain.header,
-                construct_slice: cargo_chain.as_polypeptide_slice(),
-                sp_override: sp_res.cargo_sp_override,
-                target_cid,
-                exact_member_anchor: exact_anchor,
-                structural_hits,
+                header: &spec.cargo_chain.header,
+                construct_slice: spec.cargo_chain.as_polypeptide_slice(),
+                sp_override: spec.sp_res.cargo_sp_override,
+                target_cid: spec.target_cid,
+                exact_member_anchor: spec.exact_anchor,
+                structural_hits: spec.structural_hits,
             });
         let primary_exp_cid = dual_track
             .primary_3d
@@ -1314,21 +1327,29 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     .is_some_and(StructureSource::is_experimental)
             })
             .map(precomputed_chain_id);
-        let has_exact_exp_hit = structural_hits
-            .iter()
-            .any(|h| h.pct_id_1d >= 95 && h.cov_query >= 90);
         let experimental_cids = if let Some(prim) = primary_exp_cid
-            && (is_monomer
-                || (has_exact_exp_hit && structural_hits.iter().any(|h| h.chain_id == prim.get())))
+            && (spec.is_monomer
+                || (spec.multimer_has_shared_exact
+                    && spec
+                        .structural_hits
+                        .iter()
+                        .any(|h| h.chain_id == prim.get())))
         {
             vec![prim]
-        } else if is_monomer && !structural_hits.is_empty() {
+        } else if spec.is_monomer
+            && spec
+                .structural_hits
+                .iter()
+                .any(|h| h.pct_id_1d >= 85 && h.cov_query >= 80)
+        {
             Vec::new()
+        } else if !spec.is_monomer && spec.multimer_has_shared_exact {
+            primary_exp_cid.into_iter().collect()
         } else {
             self.collect_catalog_experimental_cids(
-                &cargo_chain.residues,
-                target_cid,
-                exact_anchor,
+                &spec.cargo_chain.residues,
+                spec.target_cid,
+                spec.exact_anchor,
                 primary_exp_cid,
             )
         };
@@ -1336,8 +1357,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             dual_track,
             primary_exp_cid,
             experimental_cids,
-            eval_sp_override: sp_res.eval_sp_override,
-            eval_curated_stored_tm: sp_res.eval_curated_stored_tm,
+            eval_sp_override: spec.sp_res.eval_sp_override,
+            eval_curated_stored_tm: spec.sp_res.eval_curated_stored_tm,
         }
     }
 
@@ -1355,9 +1376,14 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             entries.resize_with(n, || None);
             return ResolvedTemplateCatalog { entries };
         }
+        let multimer_has_shared_exact = n > 1
+            && crate::multimer_novelty::multimer_hits_already_have_exact_shared_stem(
+                input.cargo_chains,
+                input.chain_modes,
+                input.per_chain_hits,
+            );
         let cargo_partition = SubunitEquivalencePartition::from_parsed_chains(input.cargo_chains);
-        let mut target_cids: Vec<Option<ClusterId>> = Vec::with_capacity(n);
-        let mut cargo_sp_overrides: Vec<SignalPeptideOverride> = Vec::with_capacity(n);
+        let mut chain_keys: Vec<(Option<ClusterId>, SignalPeptideOverride)> = Vec::with_capacity(n);
         let mut reuse_cache = crate::CrossHeaderReuseCache::new(n);
 
         for (idx, cargo_chain) in input.cargo_chains.iter().enumerate() {
@@ -1367,8 +1393,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 .copied()
                 .unwrap_or(ChainAuditExecutionMode::FullProtein);
             if mode != ChainAuditExecutionMode::FullProtein {
-                target_cids.push(None);
-                cargo_sp_overrides.push(SignalPeptideOverride::Predicted);
+                chain_keys.push((None, SignalPeptideOverride::Predicted));
                 entries.push(None);
                 continue;
             }
@@ -1380,8 +1405,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     .first()
                     .map(|h| h.cluster_id)
             });
-            target_cids.push(target_cid);
-
             let strip_kind = input
                 .cassette_strip_kinds
                 .get(idx)
@@ -1394,14 +1417,14 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 exact_anchor,
                 strip_kind,
             );
-            cargo_sp_overrides.push(sp_res.cargo_sp_override);
+            chain_keys.push((target_cid, sp_res.cargo_sp_override));
 
             let rep_idx = cargo_partition.chain_to_rep_idx[idx];
             let (reuse_donor, record_unpinned) = self.resolve_catalog_reuse_decision(
                 &mut reuse_cache,
                 input.cargo_chains,
-                &target_cids,
-                &cargo_sp_overrides,
+                &entries,
+                &chain_keys,
                 rep_idx,
                 idx,
             );
@@ -1418,12 +1441,15 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 continue;
             }
             entries.push(Some(self.build_fresh_catalog_entry(
-                cargo_chain,
-                sp_res,
-                target_cid,
-                exact_anchor,
-                input.per_chain_hits.hits_for_chain(idx),
-                n == 1,
+                &FreshCatalogEntrySpec {
+                    cargo_chain,
+                    sp_res,
+                    target_cid,
+                    exact_anchor,
+                    structural_hits: input.per_chain_hits.hits_for_chain(idx),
+                    is_monomer: n == 1,
+                    multimer_has_shared_exact,
+                },
             )));
             if record_unpinned {
                 reuse_cache.record_unpinned_donor(rep_idx, idx);
