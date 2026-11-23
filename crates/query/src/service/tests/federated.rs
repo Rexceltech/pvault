@@ -403,7 +403,8 @@ fn test_all_8_filter_cluster_sort_orders_bitwise_parity_with_oracle() -> anyhow:
         }
     }
 
-    // Federated two-vault merge parity + MAX_SORT_WINDOW guard for ClusterIdDesc & MembersAsc.
+    // Federated two-vault ordinal parity for `ClusterIdDesc` (unbounded, reverse-vault order
+    // matching `seq_id_desc`) + ranked merge parity & MAX_SORT_WINDOW guard for `MembersAsc`.
     let services = vec![("vault_a", service.clone()), ("vault_b", service.clone())];
     let spec = MetadataFilterSpec::new(FilterExpr::parse("tax_id = 9606")?);
     let (_, fed_base) = federated_filter_clusters_with_summary(
@@ -411,31 +412,64 @@ fn test_all_8_filter_cluster_sort_orders_bitwise_parity_with_oracle() -> anyhow:
         &spec,
         FederatedClusterFilterPageRequest::new(0, 100, FilterClusterSortOrder::ClusterIdAsc),
     )?;
-    for csort in [
-        FilterClusterSortOrder::ClusterIdDesc,
-        FilterClusterSortOrder::MembersAsc,
-    ] {
-        assert!(validate_cluster_sort_window(MAX_SORT_WINDOW, 1, csort).is_err());
-        let mut expected = fed_base.clone();
-        expected.sort_by(|a, b| csort.compare_records(a, b));
-        let (_, actual) = federated_filter_clusters_with_summary(
-            &services,
-            &spec,
-            FederatedClusterFilterPageRequest::new(1, 5, csort),
-        )?;
-        let actual_keys: Vec<(Option<&str>, u32, u32)> = actual
-            .iter()
-            .map(|r| (r.vault.as_deref(), r.cluster_id, r.member_count))
-            .collect();
-        let expected_keys: Vec<(Option<&str>, u32, u32)> = expected[1..6]
-            .iter()
-            .map(|r| (r.vault.as_deref(), r.cluster_id, r.member_count))
-            .collect();
-        assert_eq!(
-            actual_keys, expected_keys,
-            "Federated cluster sort parity mismatch for csort={csort:?}"
-        );
-    }
+    assert!(
+        validate_cluster_sort_window(MAX_SORT_WINDOW, 1, FilterClusterSortOrder::ClusterIdDesc)
+            .is_ok(),
+        "ClusterIdDesc is an unbounded ordinal sort and must allow deep pagination past MAX_SORT_WINDOW"
+    );
+    let expected_desc: Vec<(Option<&str>, u32, u32)> = fed_base
+        .iter()
+        .rev()
+        .map(|r| (r.vault.as_deref(), r.cluster_id, r.member_count))
+        .collect();
+    let (_, actual_desc) = federated_filter_clusters_with_summary(
+        &services,
+        &spec,
+        FederatedClusterFilterPageRequest::new(1, 5, FilterClusterSortOrder::ClusterIdDesc),
+    )?;
+    let actual_desc_keys: Vec<(Option<&str>, u32, u32)> = actual_desc
+        .iter()
+        .map(|r| (r.vault.as_deref(), r.cluster_id, r.member_count))
+        .collect();
+    assert_eq!(
+        actual_desc_keys,
+        expected_desc[1..6],
+        "Federated ClusterIdDesc must preserve reverse-vault ordinal order without interleaving"
+    );
+    let summary_free_desc = federated_materialize_filtered_cluster_page(
+        &services,
+        &spec,
+        FederatedClusterFilterPageRequest::new(1, 5, FilterClusterSortOrder::ClusterIdDesc),
+    )?;
+    let sf_desc_keys: Vec<(Option<&str>, u32, u32)> = summary_free_desc
+        .iter()
+        .map(|r| (r.vault.as_deref(), r.cluster_id, r.member_count))
+        .collect();
+    assert_eq!(sf_desc_keys, expected_desc[1..6]);
+
+    assert!(
+        validate_cluster_sort_window(MAX_SORT_WINDOW, 1, FilterClusterSortOrder::MembersAsc)
+            .is_err()
+    );
+    let mut expected_members = fed_base.clone();
+    expected_members.sort_by(|a, b| FilterClusterSortOrder::MembersAsc.compare_records(a, b));
+    let (_, actual_members) = federated_filter_clusters_with_summary(
+        &services,
+        &spec,
+        FederatedClusterFilterPageRequest::new(1, 5, FilterClusterSortOrder::MembersAsc),
+    )?;
+    let actual_members_keys: Vec<(Option<&str>, u32, u32)> = actual_members
+        .iter()
+        .map(|r| (r.vault.as_deref(), r.cluster_id, r.member_count))
+        .collect();
+    let expected_members_keys: Vec<(Option<&str>, u32, u32)> = expected_members[1..6]
+        .iter()
+        .map(|r| (r.vault.as_deref(), r.cluster_id, r.member_count))
+        .collect();
+    assert_eq!(
+        actual_members_keys, expected_members_keys,
+        "Federated cluster sort parity mismatch for MembersAsc"
+    );
 
     Ok(())
 }
@@ -1497,5 +1531,80 @@ fn test_dsl_audit_l3_library_hazards() -> anyhow::Result<()> {
     assert_eq!(dup_resolved.targets.len(), 1);
     assert_eq!(dup_resolved.target_label, "unann");
 
+    Ok(())
+}
+
+#[test]
+fn test_wave3_federated_explain_order_invariance_and_heterogeneous_strategy() -> anyhow::Result<()>
+{
+    use crate::dsl::{ExplainTopLevelStrategy, MetadataFilterSpec};
+    use crate::service::discovery::federated_explain_filter_metadata;
+
+    let tmp = tempfile::tempdir()?;
+    let (unann_svc, pfam_svc) = build_h4_l3_test_vaults(tmp.path())?;
+    let order_ab = vec![("unann", unann_svc.clone()), ("pfam", pfam_svc.clone())];
+    let order_ba = vec![("pfam", pfam_svc), ("unann", unann_svc)];
+
+    // 1. Heterogeneous K3 arch queries must produce identical top-level EXPLAIN DTO regardless
+    //    of vault declaration order, with `top_level_strategy == FederatedHeterogeneous`.
+    for (raw_q, expected_opt) in [
+        ("arch = 'PF00069'", "arch = 'PF00069'"),
+        (
+            "arch = 'PF00069' OR tax_id = 9606",
+            "arch = 'PF00069' OR tax_id = 9606",
+        ),
+    ] {
+        let spec = MetadataFilterSpec::parse_where(Some(raw_q))?;
+        let plan_ab = federated_explain_filter_metadata(&order_ab, Some("u"), &spec, Some(raw_q))?;
+        let plan_ba = federated_explain_filter_metadata(&order_ba, Some("u"), &spec, Some(raw_q))?;
+        assert_eq!(
+            plan_ab.top_level_strategy,
+            ExplainTopLevelStrategy::FederatedHeterogeneous,
+            "expected FederatedHeterogeneous for `{raw_q}`"
+        );
+        assert_eq!(plan_ab.top_level_strategy, plan_ba.top_level_strategy);
+        assert_eq!(plan_ab.raw_where, plan_ba.raw_where);
+        assert_eq!(plan_ab.optimized_where, expected_opt);
+        assert_eq!(plan_ab.optimized_where, plan_ba.optimized_where);
+        assert!(!plan_ab.short_circuited_empty);
+        assert_eq!(plan_ab.short_circuited_empty, plan_ba.short_circuited_empty);
+        assert_eq!(plan_ab.applied_rewrites, plan_ba.applied_rewrites);
+        assert_eq!(plan_ab.inferred_len_bounds, plan_ba.inferred_len_bounds);
+        assert_eq!(plan_ab.num_seqs, plan_ba.num_seqs);
+        assert_eq!(plan_ab.num_clusters, plan_ba.num_clusters);
+        assert_eq!(plan_ab.sort_plan, plan_ba.sort_plan);
+        assert_eq!(plan_ab.federated_vaults.len(), 2);
+        assert_eq!(plan_ba.federated_vaults.len(), 2);
+    }
+
+    // 2. Also verify `raw_where = None` derives top-level `raw_where` from `spec.expr` without
+    //    inheriting Vault #0's K3-rewritten expression.
+    let spec_none = MetadataFilterSpec::parse_where(Some("arch = 'PF00069' OR tax_id = 9606"))?;
+    let plan_none_ab = federated_explain_filter_metadata(&order_ab, Some("u"), &spec_none, None)?;
+    let plan_none_ba = federated_explain_filter_metadata(&order_ba, Some("u"), &spec_none, None)?;
+    assert_eq!(plan_none_ab.raw_where, "arch = 'PF00069' OR tax_id = 9606");
+    assert_eq!(plan_none_ab.raw_where, plan_none_ba.raw_where);
+    assert_eq!(plan_none_ab.optimized_where, plan_none_ba.optimized_where);
+
+    // 3. Homogeneous query preserves shared `FusedAndPipeline` strategy (not FederatedHeterogeneous)
+    let homo_spec = MetadataFilterSpec::parse_where(Some("len >= 5 AND gravy < 5.0"))?;
+    let homo_ab = federated_explain_filter_metadata(
+        &order_ab,
+        Some("u"),
+        &homo_spec,
+        Some("len >= 5 AND gravy < 5.0"),
+    )?;
+    let homo_ba = federated_explain_filter_metadata(
+        &order_ba,
+        Some("u"),
+        &homo_spec,
+        Some("len >= 5 AND gravy < 5.0"),
+    )?;
+    assert_eq!(
+        homo_ab.top_level_strategy,
+        ExplainTopLevelStrategy::FusedAndPipeline
+    );
+    assert_eq!(homo_ab.top_level_strategy, homo_ba.top_level_strategy);
+    assert_eq!(homo_ab.optimized_where, homo_ba.optimized_where);
     Ok(())
 }

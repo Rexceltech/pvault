@@ -1042,31 +1042,40 @@ fn test_abs_decimal_endpoint_domain_clamping_and_tautologies() {
         );
     }
 
-    // Single-rounded nearest-f32 decimal endpoints (`INV-DSL-F32-EXACT-ORDER-4`):
-    // non-dyadic decimals like 0.1/0.2/0.3/1.8/5.9/6.3 round cleanly to their nearest f32
-    // without inward ULP shrinking or false Empty collapse.
+    // Exact `f64`/Knuth `TwoSum` directed-rounding endpoints (`INV-DSL-F32-EXACT-ORDER-4`):
+    // `|f64::from(x) - c| <op> d` holds in exact real arithmetic across all finite `f32` values.
     for (abs_q, expected_q) in [
-        ("ABS(fcr - 0.1) <= 0.2", "fcr BETWEEN 0.0 AND 0.3"),
-        ("ABS(gravy - 0.1) <= 0.2", "gravy BETWEEN -0.1 AND 0.3"),
-        ("ABS(resolution - 1.8) = 0.0", "resolution = 1.8"),
+        ("ABS(fcr - 0.1) <= 0.2", "fcr BETWEEN 0.0 AND 0.29999998"),
         (
-            "ABS(resolution - 1.5) = 0.3",
-            "resolution = 1.2 OR resolution = 1.8",
+            "ABS(gravy - 0.1) <= 0.2",
+            "gravy BETWEEN -0.099999994 AND 0.29999998",
         ),
-        ("ABS(pi - 6.3) <= 0.0", "pi = 6.3"),
-        ("ABS(pi - 6.1) = 0.2", "pi = 5.9 OR pi = 6.3"),
-        ("ABS(pi - 6.1) != 0.2", "NOT (pi = 5.9 OR pi = 6.3)"),
-        ("ABS(fcr - 0.3) = 0.0", "fcr = 0.3"),
+        ("ABS(resolution - 1.8) = 0.0", "FALSE"),
+        ("ABS(resolution - 1.5) = 0.3", "FALSE"),
+        ("ABS(pi - 6.3) <= 0.0", "FALSE"),
+        ("ABS(pi - 6.1) = 0.2", "FALSE"),
+        ("ABS(pi - 6.1) != 0.2", "ALL"),
+        ("ABS(fcr - 0.3) = 0.0", "FALSE"),
+        ("ABS(fcr - 0.5) = 0.0", "fcr = 0.5"),
         (
             "ABS(resolution - 2.0) <= 0.1",
-            "resolution BETWEEN 1.9 AND 2.1",
+            "resolution BETWEEN 1.9000001 AND 2.1",
         ),
-        ("ABS(fcr - 0.3) <= 0.1", "fcr BETWEEN 0.2 AND 0.4"),
+        ("ABS(fcr - 0.3) <= 0.1", "fcr BETWEEN 0.2 AND 0.39999998"),
+        ("ABS(gravy - 1.00000002) <= 1e-9", "FALSE"),
+        ("ABS(gravy - 1.00000002) > 1e-9", "ALL"),
+        ("ABS(gravy - 1.00000005) <= 1e-8", "FALSE"),
+        (
+            "ABS(gravy - 1.0) < 7e-8",
+            "gravy BETWEEN 0.99999994 AND 1.0",
+        ),
+        ("ABS(gravy - 1.0) = 7e-8", "FALSE"),
+        ("ABS(gravy - 1.00000002) = 0", "FALSE"),
     ] {
         assert_eq!(
             optimize_filter_expr(&FilterExpr::parse(abs_q).unwrap()).expr,
             optimize_filter_expr(&FilterExpr::parse(expected_q).unwrap()).expr,
-            "nearest-f32 ABS lowering mismatch for `{abs_q}`"
+            "exact real-lattice ABS lowering mismatch for `{abs_q}`"
         );
     }
 
@@ -1157,8 +1166,43 @@ fn build_abs_probe_samples(c64: f64, d64: f64) -> Vec<f32> {
     samples
 }
 
-/// Verifies universal 6-operator trichotomy, complement duality, monotonicity, and sub-ULP center
-/// preservation for `ABS(field - c64) <op> d64` (`INV-DSL-F32-EXACT-ORDER-4`).
+/// Independent exact real-arithmetic oracle for `|f64::from(x) - c64| <op> d64` using Knuth
+/// `TwoSum` directly on `(f64::from(x), -c64)` (never calling `abs.rs` lattice helpers).
+fn exact_real_abs_cmp(val: f32, c64: f64, d64: f64, op: pvault_core::predicates::CompOp) -> bool {
+    use pvault_core::predicates::CompOp;
+
+    let lhs = f64::from(val);
+    let rhs = -c64;
+    let mut sum = lhs + rhs;
+    let delta = sum - lhs;
+    let mut err = (lhs - (sum - delta)) + (rhs - delta);
+    if sum < 0.0 || (sum == 0.0 && err < 0.0) {
+        sum = -sum;
+        err = -err;
+    }
+    let ord = if sum < d64 {
+        core::cmp::Ordering::Less
+    } else if sum > d64 {
+        core::cmp::Ordering::Greater
+    } else if err < 0.0 {
+        core::cmp::Ordering::Less
+    } else if err > 0.0 {
+        core::cmp::Ordering::Greater
+    } else {
+        core::cmp::Ordering::Equal
+    };
+    match op {
+        CompOp::Lt => ord.is_lt(),
+        CompOp::Le => ord.is_le(),
+        CompOp::Gt => ord.is_gt(),
+        CompOp::Ge => ord.is_ge(),
+        CompOp::Eq => ord.is_eq(),
+        CompOp::Ne => ord.is_ne(),
+    }
+}
+
+/// Verifies exact real-arithmetic oracle parity, universal 6-operator trichotomy, complement
+/// duality, and monotonicity for `ABS(field - c64) <op> d64` (`INV-DSL-F32-EXACT-ORDER-4`).
 fn assert_abs_duality_for_pair(field: crate::dsl::ast::CanonicalFilterField, c64: f64, d64: f64) {
     use pvault_core::predicates::CompOp;
 
@@ -1186,15 +1230,6 @@ fn assert_abs_duality_for_pair(field: crate::dsl::ast::CanonicalFilterField, c64
         lower_op(CompOp::Ne),
     );
 
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "c32 checked only when |c64| <= f64::from(f32::MAX)"
-    )]
-    let finite_c32 = (c64.is_finite() && c64.abs() <= f64::from(f32::MAX)).then(|| {
-        let v = c64 as f32;
-        if v == 0.0 { 0.0 } else { v }
-    });
-
     for &x in &samples {
         if !domain.contains(x) {
             continue;
@@ -1210,6 +1245,37 @@ fn assert_abs_duality_for_pair(field: crate::dsl::ast::CanonicalFilterField, c64
         let ge = eval_float_expr_oracle(&ge_expr, x);
         let eq = eval_float_expr_oracle(&eq_expr, x);
         let ne = eval_float_expr_oracle(&ne_expr, x);
+
+        assert_eq!(
+            lt,
+            exact_real_abs_cmp(x, c64, d64, CompOp::Lt),
+            "exact real oracle mismatch (<) for {field:?} c={c64:?} d={d64:?} x={x:?} (expr={lt_expr:?})"
+        );
+        assert_eq!(
+            le,
+            exact_real_abs_cmp(x, c64, d64, CompOp::Le),
+            "exact real oracle mismatch (<=) for {field:?} c={c64:?} d={d64:?} x={x:?} (expr={le_expr:?})"
+        );
+        assert_eq!(
+            gt,
+            exact_real_abs_cmp(x, c64, d64, CompOp::Gt),
+            "exact real oracle mismatch (>) for {field:?} c={c64:?} d={d64:?} x={x:?} (expr={gt_expr:?})"
+        );
+        assert_eq!(
+            ge,
+            exact_real_abs_cmp(x, c64, d64, CompOp::Ge),
+            "exact real oracle mismatch (>=) for {field:?} c={c64:?} d={d64:?} x={x:?} (expr={ge_expr:?})"
+        );
+        assert_eq!(
+            eq,
+            exact_real_abs_cmp(x, c64, d64, CompOp::Eq),
+            "exact real oracle mismatch (=) for {field:?} c={c64:?} d={d64:?} x={x:?} (expr={eq_expr:?})"
+        );
+        assert_eq!(
+            ne,
+            exact_real_abs_cmp(x, c64, d64, CompOp::Ne),
+            "exact real oracle mismatch (!=) for {field:?} c={c64:?} d={d64:?} x={x:?} (expr={ne_expr:?})"
+        );
 
         assert_eq!(
             lt || eq,
@@ -1232,31 +1298,6 @@ fn assert_abs_duality_for_pair(field: crate::dsl::ast::CanonicalFilterField, c64
             eq, ne,
             "complement NOT(=) != != for {field:?} c={c64:?} d={d64:?} x={x:?}"
         );
-        if lt {
-            assert!(le);
-        }
-        if gt {
-            assert!(ge);
-        }
-        let x_norm = if x == 0.0 { 0.0 } else { x };
-        if let Some(c32) = finite_c32
-            && x_norm.total_cmp(&c32).is_eq()
-            && d64 > 0.0
-        {
-            assert!(
-                lt && le && !eq && !gt && !ge,
-                "center c32={c32:?} must satisfy < and <= (and never =, >, >=) when d={d64:?} > 0 ({field:?})"
-            );
-        }
-        if let Some(c32) = finite_c32
-            && x_norm.total_cmp(&c32).is_eq()
-            && d64 == 0.0
-        {
-            assert!(
-                !lt && le && eq && !ne && !gt && ge,
-                "center c32={c32:?} must satisfy =, <=, >= (and never <, >, !=) when d == 0 ({field:?})"
-            );
-        }
     }
 }
 
@@ -1399,11 +1440,11 @@ fn test_wave2_h2_abs_sub_ulp_bug_regressions_and_asymmetric_collapse() {
 }
 
 #[test]
-fn test_abs_asymmetric_power_of_two_ulp_collapse_and_nearest_plddt_endpoints() {
-    // Asymmetric power-of-2 ULP collapse (`2.0 ± 1e-7`, `1.0 ± 4e-8`, `-1.0 ± 4e-8`):
-    // `2.0 - 1e-7 -> 2.0.next_down()`, `2.0 + 1e-7 -> 2.0` (`RightOnly`).
-    // Half-open `(2.0.next_down()..2.0]` folds cleanly to `resolution = 2.0`,
-    // `=` emits only `{2.0.next_down()}`, and `>=` excludes `2.0` while including `2.0.next_down()`.
+fn test_abs_asymmetric_power_of_two_ulp_exact_lattice_and_plddt_endpoints() {
+    // Exact real-arithmetic lattice lowering at power-of-2 ULP boundaries (`2.0 ± 1e-7`,
+    // `1.0 ± 4e-8`, `-1.0 ± 4e-8`):
+    // `ulp(2.0.next_down()) = 1.1920929e-7 > 1e-7`, so ONLY `2.0` lies within `1e-7` of `2.0`,
+    // and neither `2.0 - 1e-7` nor `2.0 + 1e-7` is representable as `f32` (`=` lowers to `Empty`).
     let exact_cfg =
         crate::dsl::OptimizerConfig::for_vault(false, crate::dsl::ast::FilterFloatPrecision::Exact);
     let opt_exact = |q: &str| {
@@ -1415,35 +1456,21 @@ fn test_abs_asymmetric_power_of_two_ulp_collapse_and_nearest_plddt_endpoints() {
     );
     assert_eq!(
         optimize_filter_expr(&FilterExpr::parse("ABS(resolution - 2.0) = 0.0000001").unwrap()).expr,
-        FilterExpr::Pred(FieldPredicate::Structure3d {
-            metric: Structure3dMetric::Resolution,
-            pred: NumericPredicate::compare(CompOp::Eq, 2.0_f32.next_down()),
-        })
+        FilterExpr::Empty
     );
     assert_eq!(
         opt_exact("ABS(gravy - 1.0) < 4e-8"),
         opt_exact("gravy = 1.0")
     );
-    assert_eq!(
-        opt_exact("ABS(gravy - 1.0) = 4e-8"),
-        FilterExpr::Pred(FieldPredicate::Biophysics1d {
-            metric: BiophysicsMetric::Gravy,
-            pred: NumericPredicate::compare(CompOp::Eq, 1.0_f32.next_down()),
-        })
-    );
+    assert_eq!(opt_exact("ABS(gravy - 1.0) = 4e-8"), FilterExpr::Empty);
     assert_eq!(
         opt_exact("ABS(gravy + 1.0) < 4e-8"),
         opt_exact("gravy = -1.0")
     );
-    assert_eq!(
-        opt_exact("ABS(gravy + 1.0) = 4e-8"),
-        FilterExpr::Pred(FieldPredicate::Biophysics1d {
-            metric: BiophysicsMetric::Gravy,
-            pred: NumericPredicate::compare(CompOp::Eq, (-1.0_f32).next_up()),
-        })
-    );
+    assert_eq!(opt_exact("ABS(gravy + 1.0) = 4e-8"), FilterExpr::Empty);
 
-    // Nearest-f32 rounding at pLDDT 80 ± 10: `89.9999999` and `90.0000001` both round to `90.0_f32`.
+    // Exact directed-rounding at pLDDT 80 ± 10:
+    // `|90.0 - 80| = 10.0 > 9.9999999` (excluded) and `|90.0 - 80| = 10.0 < 10.0000001` (included).
     let FilterExpr::Pred(FieldPredicate::Structure3d {
         metric: Structure3dMetric::Plddt,
         pred: plddt_le_pred,
@@ -1451,8 +1478,10 @@ fn test_abs_asymmetric_power_of_two_ulp_collapse_and_nearest_plddt_endpoints() {
     else {
         panic!("expected lowered plddt interval for ABS(plddt - 80) <= 9.9999999");
     };
-    assert!(plddt_le_pred.matches_f32(90.0));
-    assert!(plddt_le_pred.matches_f32(70.0));
+    assert!(!plddt_le_pred.matches_f32(90.0));
+    assert!(!plddt_le_pred.matches_f32(70.0));
+    assert!(plddt_le_pred.matches_f32(90.0_f32.next_down()));
+    assert!(plddt_le_pred.matches_f32(70.0_f32.next_up()));
     assert!(plddt_le_pred.matches_f32(89.0));
 
     let FilterExpr::Pred(FieldPredicate::Structure3d {
@@ -1462,8 +1491,10 @@ fn test_abs_asymmetric_power_of_two_ulp_collapse_and_nearest_plddt_endpoints() {
     else {
         panic!("expected lowered plddt interval for ABS(plddt - 80) < 10.0000001");
     };
-    assert!(!plddt_lt_pred.matches_f32(90.0));
-    assert!(!plddt_lt_pred.matches_f32(70.0));
+    assert!(plddt_lt_pred.matches_f32(90.0));
+    assert!(plddt_lt_pred.matches_f32(70.0));
+    assert!(!plddt_lt_pred.matches_f32(90.0_f32.next_up()));
+    assert!(!plddt_lt_pred.matches_f32(70.0_f32.next_down()));
     assert!(plddt_lt_pred.matches_f32(89.0));
     assert_eq!(
         optimize_filter_expr(&FilterExpr::parse("ABS(plddt - 80) != 0.0000001").unwrap()).expr,
@@ -1958,26 +1989,40 @@ fn test_family_in_mixed_list_and_scientific_literal_lookahead() {
         "expected FamilyId for pure u32 list, got {pure_ids:?}"
     );
 
-    // Non-unsigned-integer numeric tokens (`1e23`, float, negative) and quoted strings route to `FamilyName`
+    // Quoted strings and symbolic identifiers route to `FamilyName`
     for q in [
-        "family = 1e23",
-        "family != 1e23",
-        "family = 1.5",
-        "family = -1",
+        "family = '1e23'",
+        "family != '1e23'",
+        "family = '1.5'",
+        "family = '-1'",
+        "family = '-5'",
         "family = '999999999999'",
         "family IN ('999999999999')",
-        "family IN (1, 1e23)",
+        "family IN ('PF00069', 'PF00018')",
         "family = PF00069",
     ] {
         let parsed = FilterExpr::parse(q).unwrap_or_else(|e| panic!("`{q}` should parse: {e}"));
         assert!(
             matches!(parsed, FilterExpr::Pred(FieldPredicate::FamilyName(_))),
-            "expected FamilyName fallback for `{q}`, got {parsed:?}"
+            "expected FamilyName routing for `{q}`, got {parsed:?}"
         );
     }
 
-    // Unquoted overflowing unsigned integers route to `FamilyId` and fail with `Invalid unsigned integer`
-    for bad_overflow in [
+    // All unquoted numeric tokens (`-5`, `1.5`, `+5`, `1e23`, u32 overflow) route to `FamilyId`
+    // and fail consistently with `Invalid unsigned integer`
+    for bad_numeric in [
+        "family = -5",
+        "family != -5",
+        "family = 1.5",
+        "family != 1.5",
+        "family = +5",
+        "family = 1e23",
+        "family != 1e23",
+        "family IN (-1, 2)",
+        "family NOT IN (-1, 2)",
+        "family IN (1.5, 2)",
+        "family IN (1, 1e23)",
+        "family = 4294967296",
         "family = 999999999999",
         "family != 999999999999",
         "family >= 999999999999",
@@ -1985,12 +2030,12 @@ fn test_family_in_mixed_list_and_scientific_literal_lookahead() {
         "family IN (999999999999)",
         "family IN (1, 999999999999)",
     ] {
-        let err = FilterExpr::parse(bad_overflow)
-            .expect_err(&format!("`{bad_overflow}` must reject u32 overflow"))
+        let err = FilterExpr::parse(bad_numeric)
+            .expect_err(&format!("`{bad_numeric}` must reject invalid u32"))
             .to_string();
         assert!(
             err.contains("Invalid unsigned integer"),
-            "expected `Invalid unsigned integer` for `{bad_overflow}`, got: {err}"
+            "expected `Invalid unsigned integer` for `{bad_numeric}`, got: {err}"
         );
     }
     assert!(FilterExpr::parse("family IN ()").is_err());
@@ -2572,4 +2617,229 @@ fn test_dsl_spot_fixes_non_negative_biophysical_fields_reject_negative_and_plus(
     let hi_over = crate::dsl::ast::FloatDomainSpec::UnitFraction
         .intersect_hi(crate::dsl::ast::RangeBound::included(2.0));
     assert_eq!(hi_over, crate::dsl::ast::RangeBound::included(1.0));
+}
+
+#[test]
+fn test_wave3_abs_overflow_plus_sign_and_reserved_keywords() {
+    // 1. Unconditional ABS f32 overflow check regardless of tol sign (Requirement 2)
+    for bad in [
+        "ABS(gravy - 1e100) >= -1.0",
+        "ABS(gravy - 1e100) < -1.0",
+        "ABS(gravy - 1e100) != -1.0",
+        "ABS(gravy - 1.0) >= -1e100",
+        "ABS(len - 1e100) >= -1",
+        "ABS(len - 10) >= -1e100",
+    ] {
+        let err = FilterExpr::parse(bad)
+            .expect_err(&format!("`{bad}` must reject f32 overflow"))
+            .to_string();
+        assert!(
+            err.contains("Numeric overflow"),
+            "expected Numeric overflow for `{bad}`, got: {err}"
+        );
+    }
+
+    // 2. Leading '+' rejected across all 5 non-Unbounded FloatDomainSpec arms (Requirement 4a)
+    for bad in [
+        "pi = +7.0",
+        "mw >= +1000.0",
+        "resolution <= +2.5",
+        "resolution IN (+1.0..+2.5)",
+        "fcr = +0.5",
+        "plddt >= +80.0",
+        "cys_pct <= +5.0",
+        "b_factor <= +25.0",
+        "max_b_factor BETWEEN +1.0 AND +50.0",
+    ] {
+        let err = FilterExpr::parse(bad)
+            .expect_err(&format!("`{bad}` must reject leading '+'"))
+            .to_string();
+        assert!(
+            err.contains("leading '+'"),
+            "expected leading '+' error for `{bad}`, got: {err}"
+        );
+    }
+    for good in [
+        "gravy = +0.5",
+        "charge >= +2.0",
+        "max_hydro_19 <= +1.6",
+        "n_term_gravy(20) >= +0.5",
+        "c_term_charge(16) <= +3.0",
+    ] {
+        FilterExpr::parse(good).unwrap_or_else(|e| panic!("Unbounded `{good}` must parse: {e}"));
+    }
+
+    // 3. Unquoted reserved DSL keywords rejected across string, LIKE, and motif extractors (Requirement 4c)
+    for bad in [
+        "gene = AND",
+        "gene = OR",
+        "gene = NOT",
+        "gene = WHERE",
+        "gene = limit",
+        "gene = OFFSET",
+        "gene = ORDER",
+        "gene = GROUP",
+        "gene = SELECT",
+        "gene = PRECISION",
+        "gene = UNION",
+        "gene = BY",
+        "gene = AS",
+        "gene = FROM",
+        "gene = IN",
+        "gene = BETWEEN",
+        "gene = LIKE",
+        "gene = ILIKE",
+        "gene = CONTAINS",
+        "gene = STARTS_WITH",
+        "gene = ENDS_WITH",
+        "description ~= OR",
+        "species IN (AND, HUMAN)",
+        "gene LIKE NOT",
+        "motif = AND",
+        "motif = LIMIT",
+        "motif_3di = SELECT",
+    ] {
+        let err = FilterExpr::parse(bad)
+            .expect_err(&format!("unquoted keyword `{bad}` must be rejected"))
+            .to_string();
+        assert!(
+            err.contains("Unquoted DSL keyword"),
+            "expected Unquoted DSL keyword error for `{bad}`, got: {err}"
+        );
+    }
+    for good in [
+        "gene = 'AND'",
+        "gene = \"LIMIT\"",
+        "gene = 'limit'",
+        "description ~= 'OR'",
+        "species IN ('AND', 'HUMAN')",
+        "gene LIKE 'NOT'",
+        "motif = 'AND'",
+        "motif = 'LIMIT'",
+    ] {
+        FilterExpr::parse(good)
+            .unwrap_or_else(|e| panic!("quoted keyword `{good}` must parse cleanly: {e}"));
+    }
+}
+
+fn assert_like_roundtrip_case(
+    raw_q: &str,
+    expected_pred: &crate::dsl::ast::StringMatchPredicate,
+    expected_fmt: &str,
+) {
+    use crate::dsl::ast::FieldPredicate;
+    use crate::dsl::explain::format_filter_expr;
+
+    let parsed =
+        FilterExpr::parse(raw_q).unwrap_or_else(|e| panic!("failed to parse `{raw_q}`: {e}"));
+    let actual_pred = match &parsed {
+        FilterExpr::Pred(FieldPredicate::Description(p) | FieldPredicate::Gene(p)) => p,
+        other => panic!("unexpected AST for `{raw_q}`: {other:?}"),
+    };
+    assert_eq!(actual_pred, expected_pred, "AST mismatch for `{raw_q}`");
+    let rendered = format_filter_expr(&parsed);
+    assert_eq!(
+        rendered, expected_fmt,
+        "EXPLAIN format mismatch for `{raw_q}`"
+    );
+    let reparsed = FilterExpr::parse(&rendered)
+        .unwrap_or_else(|e| panic!("EXPLAIN `{rendered}` failed re-parse: {e}"));
+    assert_eq!(
+        reparsed, parsed,
+        "EXPLAIN round-trip mismatch for `{raw_q}` -> `{rendered}`"
+    );
+}
+
+#[test]
+fn test_wave3_like_backslash_escapes_and_abs_exact_lattice() {
+    use crate::dsl::ast::{PredicatePolarity as Pol, StringMatchPredicate as Smp};
+
+    let exact = |s: &str, p: Pol| Smp::Exact {
+        pattern: s.to_owned(),
+        polarity: p,
+    };
+    let contains = |s: &str, p: Pol| Smp::Contains {
+        needle: s.to_owned(),
+        polarity: p,
+    };
+    let prefix = |s: &str, p: Pol| Smp::Prefix {
+        prefix: s.to_owned(),
+        polarity: p,
+    };
+    let pos = Pol::Positive;
+    let neg = Pol::Negated;
+
+    for (raw_q, expected_pred, expected_fmt) in [
+        (
+            "description LIKE '50\\%'",
+            exact("50%", pos),
+            "description LIKE '50\\%'",
+        ),
+        (
+            "description LIKE '%50\\%%'",
+            contains("50%", pos),
+            "description ~= '50%'",
+        ),
+        (
+            "description NOT LIKE '%50\\%%'",
+            contains("50%", neg),
+            "description !~= '50%'",
+        ),
+        (
+            "description LIKE '%a\\*b%'",
+            contains("a*b", pos),
+            "description ~= 'a*b'",
+        ),
+        (
+            "description LIKE '50\\\\%'",
+            prefix("50\\", pos),
+            "description ^= '50\\\\'",
+        ),
+        (
+            "description LIKE '50\\\\\\%'",
+            exact("50\\%", pos),
+            "description LIKE '50\\\\\\%'",
+        ),
+        (
+            "description LIKE 'a\\\\b%'",
+            prefix("a\\b", pos),
+            "description ^= 'a\\\\b'",
+        ),
+        (
+            "description LIKE 'a\\xb%'",
+            prefix("a\\xb", pos),
+            "description ^= 'a\\\\xb'",
+        ),
+        ("gene LIKE 'TP_3'", exact("TP_3", pos), "gene = 'TP_3'"),
+        ("gene LIKE '\\%'", exact("%", pos), "gene LIKE '\\%'"),
+        (
+            "gene NOT LIKE '50\\%'",
+            exact("50%", neg),
+            "gene NOT LIKE '50\\%'",
+        ),
+    ] {
+        assert_like_roundtrip_case(raw_q, &expected_pred, expected_fmt);
+    }
+
+    for bad_like in [
+        "description LIKE 'a%b%c'",
+        "description LIKE 'a\\\\%b'",
+        "description LIKE 'a\\\\*b'",
+    ] {
+        let err = FilterExpr::parse(bad_like)
+            .expect_err(&format!("mid-string wildcard `{bad_like}` must fail"))
+            .to_string();
+        assert!(err.contains("Internal mid-string wildcard"), "got: {err}");
+    }
+
+    for (c64, d64) in [
+        (1.000_000_02_f64, 1e-9_f64),
+        (1.000_000_05_f64, 1e-8_f64),
+        (1.0_f64, 7e-8_f64),
+        (1.000_000_02_f64, 0.0_f64),
+        (0.1_f64, 0.2_f64),
+        (0.0_f64, 1e-46_f64),
+    ] {
+        assert_abs_duality_for_pair(crate::dsl::ast::CanonicalFilterField::Gravy, c64, d64);
+    }
 }

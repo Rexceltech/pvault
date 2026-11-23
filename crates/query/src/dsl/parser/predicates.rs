@@ -34,7 +34,7 @@ fn is_valid_bare_bool_follow_keyword(kw: &str) -> bool {
 fn token_scalar_str<'a>(tok: &'a Token<'a>) -> Option<&'a str> {
     match tok {
         Token::Number(s) | Token::Ident(s) => Some(s),
-        Token::Quoted(s) => Some(s.as_ref()),
+        Token::Quoted(q) => Some(q.as_str()),
         _ => None,
     }
 }
@@ -45,13 +45,42 @@ fn is_strict_unsigned_digits(raw: &str) -> bool {
 }
 
 #[inline]
-fn is_unsigned_or_plus_digits_token(tok: &Token<'_>) -> bool {
-    matches!(
-        tok,
-        Token::Number(s)
-            if is_strict_unsigned_digits(s)
-                || s.strip_prefix('+').is_some_and(is_strict_unsigned_digits)
-    )
+fn is_reserved_dsl_keyword(raw: &str) -> bool {
+    raw.eq_ignore_ascii_case("AND")
+        || raw.eq_ignore_ascii_case("OR")
+        || raw.eq_ignore_ascii_case("NOT")
+        || raw.eq_ignore_ascii_case("WHERE")
+        || raw.eq_ignore_ascii_case("LIMIT")
+        || raw.eq_ignore_ascii_case("OFFSET")
+        || raw.eq_ignore_ascii_case("ORDER")
+        || raw.eq_ignore_ascii_case("GROUP")
+        || raw.eq_ignore_ascii_case("SELECT")
+        || raw.eq_ignore_ascii_case("PRECISION")
+        || raw.eq_ignore_ascii_case("UNION")
+        || raw.eq_ignore_ascii_case("BY")
+        || raw.eq_ignore_ascii_case("AS")
+        || raw.eq_ignore_ascii_case("FROM")
+        || raw.eq_ignore_ascii_case("IN")
+        || raw.eq_ignore_ascii_case("BETWEEN")
+        || raw.eq_ignore_ascii_case("LIKE")
+        || raw.eq_ignore_ascii_case("ILIKE")
+        || raw.eq_ignore_ascii_case("CONTAINS")
+        || raw.eq_ignore_ascii_case("STARTS_WITH")
+        || raw.eq_ignore_ascii_case("ENDS_WITH")
+}
+
+#[inline]
+fn reject_unquoted_reserved_keyword(
+    field_name: &str,
+    raw: &str,
+    offset: usize,
+) -> anyhow::Result<()> {
+    if is_reserved_dsl_keyword(raw) {
+        anyhow::bail!(
+            "Unquoted DSL keyword '{raw}' cannot be used as a bare string value for field '{field_name}' at byte offset {offset}; quote it explicitly (e.g. {field_name} = '{raw}') if a literal match was intended"
+        );
+    }
+    Ok(())
 }
 
 impl<'a> Parser<'a> {
@@ -70,10 +99,6 @@ impl<'a> Parser<'a> {
                 self.tokens.get(look + 1).map(|t| &t.tok),
                 Some(Token::DotDot | Token::DotDotEq)
             ),
-            Some(Token::Op(CompOp::Eq | CompOp::Ne)) => self
-                .tokens
-                .get(look + 1)
-                .is_some_and(|t| is_unsigned_or_plus_digits_token(&t.tok)),
             Some(Token::Op(_)) => matches!(
                 self.tokens.get(look + 1).map(|t| &t.tok),
                 Some(Token::Number(_))
@@ -93,7 +118,7 @@ impl<'a> Parser<'a> {
                             self.tokens.get(look + 3).map(|t| &t.tok),
                             Some(Token::DotDot | Token::DotDotEq)
                         );
-                        is_num_interval || self.in_list_all_unsigned_or_plus_digits(look + 2)
+                        is_num_interval || self.in_list_all_number_tokens(look + 2)
                     }
                     _ => false,
                 }
@@ -102,13 +127,13 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn in_list_all_unsigned_or_plus_digits(&self, start: usize) -> bool {
+    fn in_list_all_number_tokens(&self, start: usize) -> bool {
         let mut pos = start;
         loop {
             let Some(item) = self.tokens.get(pos) else {
                 return false;
             };
-            if !is_unsigned_or_plus_digits_token(&item.tok) {
+            if !matches!(item.tok, Token::Number(_)) {
                 return false;
             }
             pos += 1;
@@ -139,7 +164,7 @@ impl<'a> Parser<'a> {
                 })?;
                 let raw_bool = match &val_sp.tok {
                     Token::Ident(s) => parse_bool_literal(s, field_name, val_sp.offset)?,
-                    Token::Quoted(s) => parse_bool_literal(s.as_ref(), field_name, val_sp.offset)?,
+                    Token::Quoted(q) => parse_bool_literal(q.as_str(), field_name, val_sp.offset)?,
                     Token::Number("1") => true,
                     Token::Number("0") => false,
                     _ => anyhow::bail!(
@@ -767,8 +792,10 @@ impl<'a> Parser<'a> {
             })));
         }
         if self.consume_ident_eq("LIKE").is_some() || self.consume_ident_eq("ILIKE").is_some() {
-            let raw_pat = self.next_string_arg("LIKE", field_name)?;
-            let sp = classify_like_pattern(field_name, &raw_pat, polarity)?;
+            let val_sp = self.next().ok_or_else(|| {
+                anyhow::anyhow!("Expected string value after 'LIKE' for '{field_name}'")
+            })?;
+            let sp = parse_like_pattern_token(field_name, val_sp, polarity)?;
             return Ok(FilterExpr::Pred(wrap(sp)));
         }
         if matches!(polarity, PredicatePolarity::Negated) {
@@ -1418,8 +1445,8 @@ impl<'a> Parser<'a> {
         field_name: &str,
     ) -> anyhow::Result<String> {
         match &val_sp.tok {
-            Token::Quoted(s) => {
-                let trimmed = s.trim();
+            Token::Quoted(q) => {
+                let trimmed = q.as_str().trim();
                 if trimmed.is_empty() {
                     anyhow::bail!(
                         "Empty motif pattern for field '{field_name}' at byte offset {}",
@@ -1436,6 +1463,7 @@ impl<'a> Parser<'a> {
                         val_sp.offset
                     );
                 }
+                reject_unquoted_reserved_keyword(field_name, trimmed, val_sp.offset)?;
                 Ok(trimmed.to_owned())
             }
             Token::Handle(h) => {
@@ -1662,9 +1690,11 @@ impl<'a> Parser<'a> {
             );
         };
         let tol = parse_f64(field_raw, tol_str, tol_sp.offset)?;
-        let bounds_overflow = tol >= 0.0
-            && (crate::dsl::optimizer::abs::abs_sum_overflows_f32(target, -tol)
-                || crate::dsl::optimizer::abs::abs_sum_overflows_f32(target, tol));
+        let bounds_overflow = crate::dsl::optimizer::abs::abs_value_overflows_f32(target)
+            || crate::dsl::optimizer::abs::abs_value_overflows_f32(tol)
+            || (tol >= 0.0
+                && (crate::dsl::optimizer::abs::abs_sum_overflows_f32(target, -tol)
+                    || crate::dsl::optimizer::abs::abs_sum_overflows_f32(target, tol)));
         if bounds_overflow {
             anyhow::bail!(
                 "Numeric overflow in 'ABS({field_raw} - {target}) {} {tol}' at byte offset {} (bounds exceed finite f32 range)",
@@ -1887,16 +1917,27 @@ fn extract_string_token(field_name: &str, sp: &SpannedToken<'_>) -> anyhow::Resu
         );
     }
     match &sp.tok {
-        Token::Quoted(s) => {
-            if s.is_empty() {
+        Token::Quoted(q) => {
+            if q.as_str().is_empty() {
                 anyhow::bail!(
                     "Empty string literal for field '{field_name}' at byte offset {}",
                     sp.offset
                 );
             }
-            Ok(s.as_ref().to_owned())
+            Ok(q.as_str().to_owned())
         }
-        Token::Ident(s) | Token::Number(s) => {
+        Token::Ident(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                anyhow::bail!(
+                    "Empty string literal for field '{field_name}' at byte offset {}",
+                    sp.offset
+                );
+            }
+            reject_unquoted_reserved_keyword(field_name, trimmed, sp.offset)?;
+            Ok(trimmed.to_owned())
+        }
+        Token::Number(s) => {
             let trimmed = s.trim();
             if trimmed.is_empty() {
                 anyhow::bail!(
@@ -1912,6 +1953,129 @@ fn extract_string_token(field_name: &str, sp: &SpannedToken<'_>) -> anyhow::Resu
             sp.tok
         ),
     }
+}
+
+fn parse_like_pattern_token(
+    field_name: &str,
+    sp: &SpannedToken<'_>,
+    polarity: PredicatePolarity,
+) -> anyhow::Result<StringMatchPredicate> {
+    if matches!(sp.tok, Token::LParen) {
+        anyhow::bail!(
+            "Parenthesized tuple shorthand `= (...)` / `!= (...)` is not supported for field '{field_name}' at byte offset {}; use `IN (...)` or `NOT IN (...)`",
+            sp.offset
+        );
+    }
+    match &sp.tok {
+        Token::Quoted(q) => {
+            if q.as_str().is_empty() {
+                anyhow::bail!(
+                    "Empty string literal for field '{field_name}' at byte offset {}",
+                    sp.offset
+                );
+            }
+            classify_like_pattern_escaped(field_name, q.raw_inner, Some(q.quote), polarity)
+        }
+        Token::Ident(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                anyhow::bail!(
+                    "Empty string literal for field '{field_name}' at byte offset {}",
+                    sp.offset
+                );
+            }
+            reject_unquoted_reserved_keyword(field_name, trimmed, sp.offset)?;
+            classify_like_pattern_escaped(field_name, trimmed, None, polarity)
+        }
+        Token::Number(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                anyhow::bail!(
+                    "Empty string literal for field '{field_name}' at byte offset {}",
+                    sp.offset
+                );
+            }
+            classify_like_pattern_escaped(field_name, trimmed, None, polarity)
+        }
+        _ => anyhow::bail!(
+            "Expected string or identifier value for field '{field_name}' at byte offset {}, found {:?}",
+            sp.offset,
+            sp.tok
+        ),
+    }
+}
+
+fn classify_like_pattern_escaped(
+    field_name: &str,
+    raw_pat: &str,
+    quote: Option<u8>,
+    polarity: PredicatePolarity,
+) -> anyhow::Result<StringMatchPredicate> {
+    let mut starts_wild = false;
+    let mut pending_wild = false;
+    let mut core = String::with_capacity(raw_pat.len());
+    let mut chars = raw_pat.chars().peekable();
+    let quote_char = quote.map(char::from);
+
+    while let Some(ch) = chars.next() {
+        let maybe_lit = if Some(ch) == quote_char && chars.peek() == Some(&ch) {
+            let _ = chars.next();
+            Some(ch)
+        } else if ch == '\\' {
+            match chars.peek().copied() {
+                Some(next @ ('%' | '*' | '\\')) => {
+                    let _ = chars.next();
+                    Some(next)
+                }
+                Some(next) if Some(next) == quote_char => {
+                    let _ = chars.next();
+                    Some(next)
+                }
+                _ => Some('\\'),
+            }
+        } else if matches!(ch, '%' | '*') {
+            None
+        } else {
+            Some(ch)
+        };
+
+        if let Some(lit) = maybe_lit {
+            if pending_wild {
+                anyhow::bail!(
+                    "Internal mid-string wildcard in '{raw_pat}' for field '{field_name}' is not supported; use leading/trailing '%' wildcards or combine predicates with AND"
+                );
+            }
+            core.push(lit);
+        } else if core.is_empty() {
+            starts_wild = true;
+        } else {
+            pending_wild = true;
+        }
+    }
+
+    if core.is_empty() {
+        return Ok(StringMatchPredicate::AnyNonEmpty { polarity });
+    }
+    let ends_wild = pending_wild;
+    let pred = match (starts_wild, ends_wild) {
+        (true, true) => StringMatchPredicate::Contains {
+            needle: core,
+            polarity,
+        },
+        (true, false) => StringMatchPredicate::Suffix {
+            suffix: core,
+            polarity,
+        },
+        (false, true) => StringMatchPredicate::Prefix {
+            prefix: core,
+            polarity,
+        },
+        (false, false) => StringMatchPredicate::Exact {
+            pattern: core,
+            polarity,
+        },
+    };
+    Ok(pred)
 }
 
 fn classify_like_pattern(
@@ -2241,17 +2405,21 @@ pub(super) fn parse_field_f32(
     raw: &str,
     offset: usize,
 ) -> anyhow::Result<f32> {
+    if !matches!(
+        domain,
+        FloatDomainSpec::NotFloat | FloatDomainSpec::Unbounded
+    ) && raw.starts_with('+')
+    {
+        anyhow::bail!(
+            "Invalid unsigned value '{raw}' for field '{field}' at byte offset {offset} (leading '+' is not allowed)"
+        );
+    }
     match domain {
         FloatDomainSpec::NotFloat => anyhow::bail!(
             "Internal parser domain error: field '{field}' at byte offset {offset} does not accept floating-point literals"
         ),
         FloatDomainSpec::Unbounded => parse_f32(field, raw, offset),
         FloatDomainSpec::NonNegative => {
-            if raw.starts_with('+') {
-                anyhow::bail!(
-                    "Invalid non-negative value '{raw}' for field '{field}' at byte offset {offset} (leading '+' is not allowed)"
-                );
-            }
             let v = parse_f32(field, raw, offset)?;
             if !domain.contains(v) {
                 anyhow::bail!(

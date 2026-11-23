@@ -48,6 +48,7 @@ pub enum ExplainTopLevelStrategy {
     ClustersOf = 8,
     P3dJoinIndexFastPath = 9,
     P3dChainUniverse = 10,
+    FederatedHeterogeneous = 11,
 }
 
 const _: () = assert!(core::mem::size_of::<Option<ExplainTopLevelStrategy>>() == 1);
@@ -1541,15 +1542,42 @@ fn format_structure3d_pred(
     }
 }
 
+fn format_dsl_like_literal(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 6);
+    out.push('\'');
+    for ch in raw.chars() {
+        match ch {
+            '\'' => out.push_str("''"),
+            '\\' => out.push_str("\\\\"),
+            '%' => out.push_str("\\%"),
+            '*' => out.push_str("\\*"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('\'');
+    out
+}
+
 fn format_string_pred(field: &str, sp: &StringMatchPredicate) -> String {
     match sp {
         StringMatchPredicate::Exact { pattern, polarity } => {
-            let op = if matches!(polarity, PredicatePolarity::Negated) {
-                "!="
+            let needs_like_escape =
+                pattern.contains('%') || (field != "ec" && pattern.contains('*'));
+            if needs_like_escape {
+                let op = if matches!(polarity, PredicatePolarity::Negated) {
+                    "NOT LIKE"
+                } else {
+                    "LIKE"
+                };
+                format!("{field} {op} {}", format_dsl_like_literal(pattern))
             } else {
-                "="
-            };
-            format!("{field} {op} {}", format_dsl_single_quoted(pattern))
+                let op = if matches!(polarity, PredicatePolarity::Negated) {
+                    "!="
+                } else {
+                    "="
+                };
+                format!("{field} {op} {}", format_dsl_single_quoted(pattern))
+            }
         }
         StringMatchPredicate::Prefix { prefix, polarity } => {
             let op = if matches!(polarity, PredicatePolarity::Negated) {
