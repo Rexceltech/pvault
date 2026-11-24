@@ -147,7 +147,7 @@ fn canary_p0_5_misordered_tags_and_fusions_before_signal_peptide_vs_valid_sp_bef
                 .any(|d| d.code == AuditDiagnosticCode::CleavableTagDetected),
             "{label} must NOT emit contradictory CLEAVABLE_TAG_DETECTED"
         );
-        let cp = &rep.chains[0].cleavage_profile;
+        let cp = rep.chains[0].cp();
         assert!(
             cp.detected_tags
                 .iter()
@@ -198,7 +198,7 @@ fn canary_p1_4_blocked_protease_cleavage_site_p1_prime_pro_and_negative_controls
     let rep_blocked = svc
         .audit_construct(&ConstructAuditQuery::new(&blocked_fasta))
         .expect("audit blocked tev");
-    let cp = &rep_blocked.chains[0].cleavage_profile;
+    let cp = rep_blocked.chains[0].cp();
     assert!(
         cp.protease_site.is_none(),
         "Blocked ENLYFQ|P must NOT produce cleavable protease_site"
@@ -241,13 +241,8 @@ fn canary_p1_4_blocked_protease_cleavage_site_p1_prime_pro_and_negative_controls
     let rep_clear = svc
         .audit_construct(&ConstructAuditQuery::new(&cleavable_fasta))
         .expect("audit cleavable tev");
-    assert!(rep_clear.chains[0].cleavage_profile.protease_site.is_some());
-    assert!(
-        rep_clear.chains[0]
-            .cleavage_profile
-            .blocked_protease_sites
-            .is_empty()
-    );
+    assert!(rep_clear.chains[0].cp().protease_site.is_some());
+    assert!(rep_clear.chains[0].cp().blocked_protease_sites.is_empty());
     assert!(
         !rep_clear
             .diagnostics
@@ -268,7 +263,7 @@ fn canary_p1_4_blocked_protease_cleavage_site_p1_prime_pro_and_negative_controls
         .expect("audit internal motif control");
     assert!(
         rep_internal.chains[0]
-            .cleavage_profile
+            .cp()
             .blocked_protease_sites
             .is_empty(),
         "Internal core IEGRP/ENLYFQP must never false-fire as terminal blocked protease site"
@@ -290,7 +285,7 @@ fn canary_p2_8_flag_tag_atomic_span_excludes_enterokinase_and_preserves_target_n
     let rep = svc
         .audit_construct(&ConstructAuditQuery::new(&flag_fasta))
         .expect("audit FLAG-GFP");
-    let cp = &rep.chains[0].cleavage_profile;
+    let cp = rep.chains[0].cp();
     assert!(
         cp.detected_tags.iter().any(|t| {
             t.kind == TerminalTagKind::Flag
@@ -322,15 +317,12 @@ fn canary_p2_8_flag_tag_atomic_span_excludes_enterokinase_and_preserves_target_n
         .audit_construct(&ConstructAuditQuery::new(&ek_blocked_fasta))
         .expect("audit EK blocked");
     assert_eq!(
-        rep_ek.chains[0]
-            .cleavage_profile
-            .blocked_protease_sites
-            .len(),
+        rep_ek.chains[0].cp().blocked_protease_sites.len(),
         1,
         "Standalone MDDDDK|P must emit blocked Enterokinase site"
     );
     assert_eq!(
-        rep_ek.chains[0].cleavage_profile.blocked_protease_sites[0].motif_span,
+        rep_ek.chains[0].cp().blocked_protease_sites[0].motif_span,
         cspan(2, 6),
         "Enterokinase core DDDDK must span 2..=6 (P1' Pro is pos 7)"
     );
@@ -405,6 +397,7 @@ fn canary_p1_5_missing_signal_peptide_in_secreted_info_and_cropped_sp_suppressio
             linker_eval: &linkers,
             crop_decision: &CropDecision::NotNeeded,
             raw_has_native_leading_sp: true,
+            suite_flags: crate::diagnostics::AuditSuiteRequestFlags::default(),
             is_cropped_slice: true,
             one_d_ctx: crate::diagnostics::OneDDiagnosticsContext::default(),
         },
@@ -927,6 +920,7 @@ fn build_clade_only_diagnostics(
         linker_eval: &crate::chain_eval::LinkerEvalOutcome::Unannotated,
         crop_decision: &CropDecision::NotNeeded,
         raw_has_native_leading_sp: false,
+        suite_flags: crate::diagnostics::AuditSuiteRequestFlags::default(),
         is_cropped_slice: false,
         one_d_ctx: crate::diagnostics::OneDDiagnosticsContext::default(),
     })
@@ -974,6 +968,8 @@ fn canary_p0_2_and_p2_1_entropy_sort_and_reference_anchor_prose() {
         aligned_homologs: 20,
         aligned_neff: 12.0,
         aligned_pct_id: 95.0,
+        aligned_span: None,
+        unaudited_segments: Vec::new(),
     };
     let diags = build_clade_only_diagnostics(&chain, &clade);
     let ultra = diags
@@ -1027,6 +1023,8 @@ fn canary_p0_2_and_p2_1_entropy_sort_and_reference_anchor_prose() {
         aligned_homologs: 20,
         aligned_neff: 12.0,
         aligned_pct_id: 98.0,
+        aligned_span: None,
+        unaudited_segments: Vec::new(),
     };
     let unanchored_diags = build_clade_only_diagnostics(&chain, &unanchored_clade);
     let unanch_fit = unanchored_diags

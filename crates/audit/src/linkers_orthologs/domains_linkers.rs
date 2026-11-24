@@ -2704,7 +2704,23 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             extract_chain_header_annotations(chain, &mut compartment_hints, cofactor_hints);
         }
 
-        if let Some(hit) = top_hit {
+        // P1-6: Minimum alignment acceptance gate before committing unanchored vault cluster/family
+        // annotations, preventing 3-col 10%-id bogus matches (e.g., `ACDEFGHIKLMNPQRSTVWY * 2`)
+        // from stamping a `cluster_id` / `matched_accession`.
+        let top_hit_accepted = top_hit.filter(|hit| {
+            let is_anchored = forced_cid.is_some()
+                || exact_member_sid.is_some()
+                || seeded_unique_member_sid.is_some();
+            if is_anchored {
+                return true;
+            }
+            let aligned_cols = usize::from(hit.query_span.len_u16());
+            let q_len = chain.residues.len().max(1);
+            let cov_pct = aligned_cols.saturating_mul(100) / q_len;
+            aligned_cols >= 15 && hit.pct_id_to_query >= 20 && cov_pct >= 20
+        });
+
+        if let Some(hit) = top_hit_accepted {
             let index_view = self.reader().index_view();
             let member_sid = seeded_unique_member_sid
                 .filter(|&sid| index_view.cluster_id_for_seq(sid) == Some(hit.cluster_id))
@@ -2782,28 +2798,25 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     ) -> (usize, f32) {
         if let Some(b) = bundle_opt {
             let count = b.member_slab.len();
+            if let Some(n) = primary_clade_neff.filter(|v| v.is_finite()) {
+                let raw = n.max(1.0);
+                return (count, (raw * 10.0).round() / 10.0);
+            }
             if b.matched_clusters.is_empty() {
                 return (count, 1.0);
             }
-            let mut unique_clusters = RoaringBitmap::new();
-            let mut sum_neff = 0.0f32;
-            for hit in b.matched_clusters.iter().take(32) {
-                if !unique_clusters.insert(hit.cluster_id.get()) {
-                    continue;
-                }
-                let cid_neff = if Some(hit.cluster_id) == primary_cid
-                    && let Some(n) = primary_clade_neff
-                {
-                    n
-                } else {
+            let best_neff = b
+                .matched_clusters
+                .first()
+                .and_then(|hit| {
                     self.reader()
                         .compute_filtered_column_profile(hit.cluster_id, candidate_seqs)
-                        .map_or(1.0, |c| c.neff)
-                };
-                sum_neff += cid_neff;
-            }
-            let raw = sum_neff.max(1.0);
-            return (count, (raw * 10.0).round() / 10.0);
+                        .ok()
+                        .map(|c| c.neff)
+                })
+                .unwrap_or(1.0)
+                .max(1.0);
+            return (count, (best_neff * 10.0).round() / 10.0);
         }
         if cluster_hits.is_empty() {
             if let Some(cid) = primary_cid {
@@ -2834,24 +2847,20 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             .sum::<usize>()
             .max(primary_clade_total_seqs.unwrap_or(0))
             .min(MAX_COLABFOLD_MSA_ROWS as usize);
-        let mut unique_neff_clusters = RoaringBitmap::new();
-        let mut sum_neff = 0.0f32;
-        for hit in cluster_hits.iter().take(32) {
-            if !unique_neff_clusters.insert(hit.cluster_id.get()) {
-                continue;
-            }
-            let cid_neff = if Some(hit.cluster_id) == primary_cid
-                && let Some(n) = primary_clade_neff
-            {
-                n
-            } else {
-                self.reader()
-                    .compute_filtered_column_profile(hit.cluster_id, candidate_seqs)
-                    .map_or(1.0, |c| c.neff)
-            };
-            sum_neff += cid_neff;
+        if let Some(n) = primary_clade_neff.filter(|v| v.is_finite()) {
+            let raw = n.clamp(1.0, (total_members as f32).max(1.0));
+            return (total_members, (raw * 10.0).round() / 10.0);
         }
-        let raw = sum_neff.clamp(1.0, (total_members as f32).max(1.0));
+        let best_neff = primary_cid
+            .or_else(|| cluster_hits.first().map(|h| h.cluster_id))
+            .and_then(|cid| {
+                self.reader()
+                    .compute_filtered_column_profile(cid, candidate_seqs)
+                    .ok()
+                    .map(|c| c.neff)
+            })
+            .unwrap_or(1.0);
+        let raw = best_neff.clamp(1.0, (total_members as f32).max(1.0));
         (total_members, (raw * 10.0).round() / 10.0)
     }
 }

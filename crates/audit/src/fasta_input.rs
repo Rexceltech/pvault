@@ -677,7 +677,7 @@ fn chain_own_raw_status(
     let mut c_err = 0usize;
     let mut c_warn = 0usize;
     for d in diagnostics {
-        if d.chain_id == Some(chain_id) {
+        if d.affects_chain(chain_id) {
             match d.severity {
                 ConstructDiagnosticSeverity::Error => c_err += 1,
                 ConstructDiagnosticSeverity::Warning => c_warn += 1,

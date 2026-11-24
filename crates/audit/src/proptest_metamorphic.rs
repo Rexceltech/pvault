@@ -193,7 +193,7 @@ proptest! {
             coherence_violations
         );
         prop_assert_eq!(rep.chains.len(), 1);
-        let cp = &rep.chains[0].cleavage_profile;
+        let cp = rep.chains[0].cleavage_profile.as_ref().expect("cp");
         prop_assert!(
             cp.protease_site.is_some(),
             "expected protease site detection for {}",
@@ -225,7 +225,7 @@ proptest! {
             .service
             .audit_construct(&ConstructAuditQuery::new(&mature_fasta))
             .expect("mature construct audit");
-        let cp_mature = &rep_mature.chains[0].cleavage_profile;
+        let cp_mature = rep_mature.chains[0].cleavage_profile.as_ref().expect("cp");
         prop_assert!((cp.mature_mw_da - cp_mature.mature_mw_da).abs() < 1e-2);
         prop_assert!((cp.mature_pi - cp_mature.mature_pi).abs() < 1e-3);
         prop_assert!((cp.mature_charge_ph74 - cp_mature.mature_charge_ph74).abs() < 1e-3);
@@ -265,7 +265,7 @@ proptest! {
         prop_assert_ne!(rep.status, ConstructPreFlightStatus::Error);
         let ch = &rep.chains[0];
         let core_span = ch
-            .cleavage_profile
+            .cleavage_profile.as_ref().expect("cp")
             .target_core_span
             .expect("target_core_span");
         let core_start = core_span.start_1based();

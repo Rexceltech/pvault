@@ -415,7 +415,7 @@ impl ReferenceAnchor {
                     if is_same_as_centroid {
                         format!("cluster centroid '{m}'")
                     } else {
-                        format!("matched cluster member '{m}'")
+                        format!("cluster member '{m}'")
                     }
                 } else {
                     format_acc_label("cluster centroid", centroid_acc.as_deref())
@@ -548,6 +548,11 @@ pub(crate) enum CladeEvalOutcome {
         aligned_homologs: usize,
         aligned_neff: f32,
         aligned_pct_id: f32,
+        /// Honest expressed/eval-frame 1-based span actually aligned to the clade MSA (`P0-4`).
+        aligned_span: Option<ConstructSpan1>,
+        /// Uncovered non-tag globular flanks (`>= 45 aa`) that remained unaligned after bounded
+        /// iterative search (`P0-4`), emitted as `Info: UNAUDITED_UNALIGNED_SEGMENT`.
+        unaudited_segments: Vec<ConstructSpan1>,
         violations: Vec<ConstructColumnViolationDto>,
         fitness: FitnessEvalOutcome,
     },
@@ -657,6 +662,8 @@ impl CladeEvalOutcome {
                 aligned_homologs: stats.aligned_homologs,
                 aligned_neff: stats.aligned_neff,
                 aligned_pct_id: stats.aligned_pct_id,
+                aligned_span: None,
+                unaudited_segments: Vec::new(),
                 violations,
                 fitness: effective_fitness,
             }
@@ -736,6 +743,8 @@ impl CladeEvalOutcome {
                 aligned_homologs,
                 aligned_neff,
                 aligned_pct_id,
+                aligned_span,
+                unaudited_segments,
                 violations,
                 fitness,
             } => {
@@ -746,6 +755,20 @@ impl CladeEvalOutcome {
                             .is_none_or(|p| p.get() >= cs && p.get() <= ce)
                     })
                     .cloned()
+                    .collect();
+                let cropped_aligned_span = aligned_span.and_then(|sp| {
+                    let s = sp.start_1based().max(cs);
+                    let e = sp.end_1based().min(ce);
+                    ConstructSpan1::from_raw_1based(s, e)
+                });
+                let cropped_unaudited: Vec<_> = unaudited_segments
+                    .iter()
+                    .filter_map(|&sp| {
+                        let s = sp.start_1based().max(cs);
+                        let e = sp.end_1based().min(ce);
+                        let clipped = ConstructSpan1::from_raw_1based(s, e)?;
+                        (usize::from(clipped.len_u16()) >= 45).then_some(clipped)
+                    })
                     .collect();
                 if cropped_violations.is_empty()
                     && let Some(reason) = Self::classify_zero_violation_shallow_reason(
@@ -771,6 +794,8 @@ impl CladeEvalOutcome {
                         aligned_homologs: *aligned_homologs,
                         aligned_neff: *aligned_neff,
                         aligned_pct_id: *aligned_pct_id,
+                        aligned_span: cropped_aligned_span,
+                        unaudited_segments: cropped_unaudited,
                         violations: cropped_violations,
                         fitness: fitness.clone(),
                     }
@@ -1153,6 +1178,12 @@ pub enum TagCassetteOutcome {
     RetainedSyntheticTag {
         synthetic_tags: Vec<DetectedTerminalTagDto>,
     },
+    /// Bare tag-only expression cassette (e.g., 20-aa pET28a `MGSSHHHHHHSSGLVPRGSH`) carrying a
+    /// recognizable protease motif with `< MIN_MATURE_CORE_LEN` downstream cargo (`P1-9`).
+    BareTagCassette {
+        synthetic_tags: Vec<DetectedTerminalTagDto>,
+        protease_site: String,
+    },
     /// At least one terminal synthetic protease recognition site is sterically blocked (e.g., `P1' == Pro`);
     /// fails closed with precedence over cleavable/retained states so broken cleavage is never masked.
     BlockedCleavageTag {
@@ -1187,6 +1218,16 @@ impl TagCassetteOutcome {
             Self::CleavableSyntheticTag {
                 synthetic_tags,
                 protease_site: ps.to_owned(),
+            }
+        } else if let Some(bare_ps) = profile
+            .bare_cassette_protease_site
+            .as_deref()
+            .map(str::trim)
+            .filter(|ps| !ps.is_empty())
+        {
+            Self::BareTagCassette {
+                synthetic_tags,
+                protease_site: bare_ps.to_owned(),
             }
         } else if !synthetic_tags.is_empty() {
             Self::RetainedSyntheticTag { synthetic_tags }

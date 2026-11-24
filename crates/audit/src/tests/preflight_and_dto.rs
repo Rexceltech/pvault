@@ -83,18 +83,18 @@ fn build_skipped_diagnostics_test_chain(residues: &[Residue]) -> ChainViabilityD
         compartment_hints: Vec::new(),
         cofactors: Vec::new(),
         backup_orthologs: Vec::new(),
-        cleavage_profile: evaluate_cleavage_and_mature_profile(
+        cleavage_profile: Some(evaluate_cleavage_and_mature_profile(
             poly,
             ConstructCompartmentIntent::Cytosolic,
-        ),
-        buffer_audit: evaluate_isoelectric_buffer_audit(residues),
+        )),
+        buffer_audit: Some(evaluate_isoelectric_buffer_audit(residues)),
         cropped_buffer_audit: None,
-        boundary_cap_audit: evaluate_terminal_boundary_caps(
+        boundary_cap_audit: Some(evaluate_terminal_boundary_caps(
             poly,
             1,
             u16::try_from(residues.len()).unwrap_or(1),
-        ),
-        soluble_core_crop: compute_soluble_core_crop(poly),
+        )),
+        soluble_core_crop: Some(compute_soluble_core_crop(poly)),
         domains: Vec::new(),
         template_mutations: Vec::new(),
         putative_nglyc_positions: Vec::new(),
@@ -1046,12 +1046,9 @@ fn test_short_peptide_skips_homology_on_large_unfiltered_vault_preserving_1d_and
     )))?;
     assert_eq!(mix.chains.len(), 2);
     assert!(mix.chains[0].cluster_id.is_none());
-    assert_eq!(mix.chains[0].cleavage_profile.expressed_len, 10);
-    assert_eq!(
-        mix.chains[0].cleavage_profile.mature_n_degron.first_residue,
-        'M'
-    );
-    assert!(mix.chains[0].buffer_audit.active_pi > 0.0);
+    assert_eq!(mix.chains[0].cp().expressed_len, 10);
+    assert_eq!(mix.chains[0].cp().mature_n_degron.first_residue, 'M');
+    assert!(mix.chains[0].buf().active_pi > 0.0);
     assert!(
         mix.diagnostics.iter().any(|d| {
             d.chain_id == Some(1)
@@ -1234,6 +1231,7 @@ fn run_audit_polish_chain_diags(
         linker_eval: &linker_eval,
         crop_decision: &crate::CropDecision::NotNeeded,
         raw_has_native_leading_sp: false,
+        suite_flags: crate::diagnostics::AuditSuiteRequestFlags::default(),
         is_cropped_slice: false,
         one_d_ctx: crate::diagnostics::OneDDiagnosticsContext::default(),
     })
@@ -1322,6 +1320,7 @@ fn audit_polish_6_pross_single_source_abstention() {
                 fold_authority: None,
                 antibody_ig_v: false,
                 topology_class: crate::chain_eval::ChainTopologyClass::Globular,
+                active_vault_name: None,
                 raw_non_titratable_cys_masked: surf_full.raw_non_titratable_cys_masked,
             },
             (8, 4),
@@ -1350,6 +1349,8 @@ fn audit_polish_6_pross_single_source_abstention() {
             aligned_pct_id: 95.0,
             violations: Vec::new(),
             fitness: FitnessEvalOutcome::NotApplicable,
+            aligned_span: None,
+            unaudited_segments: Vec::new(),
         },
         shallow_abst,
     );
@@ -1453,15 +1454,16 @@ fn audit_polish_6_protease_n_degron_remediation() {
         .map(|b| Residue::from_ascii(b).expect("aa"))
         .collect();
     let mut tev_ch = make_minimal_chain_dto(&tev_f_res);
-    tev_ch.cleavage_profile =
+    tev_ch.cleavage_profile = Some(
         pvault_core::biophysics::evaluate_cleavage_and_mature_profile_with_sp_and_masked_cys(
             pvault_core::types::PolypeptideSlice::full_length(&tev_f_res),
             ConstructCompartmentIntent::Cytosolic,
             pvault_core::biophysics::SignalPeptideOverride::Predicted,
             0,
-        );
-    assert!(tev_ch.cleavage_profile.cleavage_pos.is_some());
-    assert!(tev_ch.cleavage_profile.protease_site.is_some());
+        ),
+    );
+    assert!(tev_ch.cp().cleavage_pos.is_some());
+    assert!(tev_ch.cp().protease_site.is_some());
     let tev_diags = build_test_chain_diagnostics(
         &tev_ch,
         ConstructCompartmentIntent::Cytosolic,

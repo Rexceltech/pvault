@@ -49,6 +49,16 @@ const MIN_DOMAIN_NATIVE_INTRA_CONTACTS: u32 = 25;
 const MIN_BROKEN_NATIVE_CONTACTS: u32 = 15;
 const MIN_BROKEN_RETAINED_CONTACT_FRAC: f64 = 0.20;
 const MIN_BROKEN_INTRA_CONTACT_FRAC: f64 = 0.12;
+// Secondary-structure core-element severance gate (`P0-3b`): catches deep single-globule chops
+// (e.g., T4L 1..125 excising two C-terminal alpha-helices, SV = 3.94 << 50.0, 34 broken contacts)
+// strictly when SV < 15.0 (well inside a single autonomous domain) and >= 20 excised DSSP
+// Helix/Sheet residues span >= 2 contiguous SS elements (>= 4 aa each).
+const SS_CORE_SEVERANCE_MAX_SPLIT_SCORE: f64 = 15.0;
+const SS_CORE_SEVERANCE_MIN_BROKEN_CONTACTS: u32 = 20;
+const SS_CORE_SEVERANCE_MIN_BROKEN_RET_FRAC: f64 = 0.14;
+const SS_CORE_SEVERANCE_MIN_MISSING_SS_RESIDUES: usize = 20;
+const SS_CORE_SEVERANCE_MIN_ELEMENT_LEN: usize = 4;
+const SS_CORE_SEVERANCE_MIN_ELEMENTS: usize = 2;
 
 #[derive(Copy, Clone)]
 struct MappedGlobularAtom {
@@ -267,9 +277,14 @@ fn evaluate_single_template_domain_truncation(
     let retained_denom = f64::from(intra_rr.saturating_add(broken_rm).max(1));
     let broken_ret_frac = f64::from(broken_rm) / retained_denom;
     let broken_intra_frac = f64::from(broken_rm) / f64::from(native_intra.max(1));
-    if broken_ret_frac < MIN_BROKEN_RETAINED_CONTACT_FRAC
-        || broken_intra_frac < MIN_BROKEN_INTRA_CONTACT_FRAC
-    {
+    let passes_primary_contact_gate = broken_ret_frac >= MIN_BROKEN_RETAINED_CONTACT_FRAC
+        && broken_intra_frac >= MIN_BROKEN_INTRA_CONTACT_FRAC;
+    let passes_ss_core_severance = split_value < SS_CORE_SEVERANCE_MAX_SPLIT_SCORE
+        && broken_rm >= SS_CORE_SEVERANCE_MIN_BROKEN_CONTACTS
+        && broken_ret_frac >= SS_CORE_SEVERANCE_MIN_BROKEN_RET_FRAC
+        && broken_intra_frac >= MIN_BROKEN_INTRA_CONTACT_FRAC
+        && excised_domain_severs_multiple_ss_elements(&dom_atoms[dom_lo..dom_hi]);
+    if !passes_primary_contact_gate && !passes_ss_core_severance {
         return None;
     }
     Some(DomainCompleteness::TruncatedFold {
@@ -277,6 +292,44 @@ fn evaluate_single_template_domain_truncation(
         native_intra_contacts: u16::try_from(native_intra).unwrap_or(u16::MAX),
         aligned_domain_cov_pct: cov_pct,
     })
+}
+
+/// Returns `true` iff the excised (`!retained`) portion of a single DOMAK domain removes at least
+/// `SS_CORE_SEVERANCE_MIN_MISSING_SS_RESIDUES` (`20 aa`) of DSSP Helix/Sheet residues spanning at
+/// least `SS_CORE_SEVERANCE_MIN_ELEMENTS` (`2`) distinct contiguous secondary-structure elements
+/// (`>= 4 aa` each, `P0-3b`).
+fn excised_domain_severs_multiple_ss_elements(domain_atoms: &[TemplateGlobularAtom]) -> bool {
+    let mut missing_ss_residues = 0usize;
+    let mut missing_ss_elements = 0usize;
+    let mut run_ss: Option<SecondaryStructure> = None;
+    let mut run_len = 0usize;
+    for atom in domain_atoms {
+        let is_ss = matches!(
+            atom.ss,
+            SecondaryStructure::Helix | SecondaryStructure::Sheet
+        );
+        let cur_ss = (!atom.retained && is_ss).then_some(atom.ss);
+        if cur_ss.is_some() {
+            missing_ss_residues += 1;
+        }
+        match (run_ss, cur_ss) {
+            (Some(prev), Some(cur)) if prev == cur => {
+                run_len += 1;
+            }
+            (_, cur) => {
+                if run_len >= SS_CORE_SEVERANCE_MIN_ELEMENT_LEN {
+                    missing_ss_elements += 1;
+                }
+                run_ss = cur;
+                run_len = usize::from(cur.is_some());
+            }
+        }
+    }
+    if run_len >= SS_CORE_SEVERANCE_MIN_ELEMENT_LEN {
+        missing_ss_elements += 1;
+    }
+    missing_ss_residues >= SS_CORE_SEVERANCE_MIN_MISSING_SS_RESIDUES
+        && missing_ss_elements >= SS_CORE_SEVERANCE_MIN_ELEMENTS
 }
 
 /// Evaluates 3D DOMAK intra-domain $C_\alpha \le 8.0\text{ \AA}$ contact completeness

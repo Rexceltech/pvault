@@ -254,12 +254,12 @@ fn assert_native_syua_epea_preserved(svc: &VaultService<LocalMmapStorage>) {
             .expect("audit syua");
         let ch = &rep.chains[0];
         assert!(
-            !ch.cleavage_profile
+            !ch.cp()
                 .detected_tags
                 .iter()
                 .any(|t| t.display_string().contains("C-tag")),
             "native {name} must suppress false C-tag detection (got {:?})",
-            ch.cleavage_profile.detected_tags
+            ch.cp().detected_tags
         );
     }
 }
@@ -360,12 +360,12 @@ fn wave4c_req1_gfp_six_variant_cargo_invariance_and_native_epea_guard() {
         );
         if *name == "GFP_EPEA" {
             assert!(
-                ch.cleavage_profile
+                ch.cp()
                     .detected_tags
                     .iter()
                     .any(|t| t.display_string().contains("C-tag")),
                 "engineered GFP_EPEA must retain C-tag detection in cleavage_profile (got {:?})",
-                ch.cleavage_profile.detected_tags
+                ch.cp().detected_tags
             );
         }
     }

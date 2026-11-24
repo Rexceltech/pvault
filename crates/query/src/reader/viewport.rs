@@ -1089,23 +1089,248 @@ const MIN_3D_BURIED_CORE_DEL_COLS: usize = 2;
 /// Minimum evolutionary clade occupancy (`>= 0.85`) proving natural homologs do not delete the
 /// buried core element (`INV-W3B-BURIED-CORE-DELETION-3`).
 const MIN_3D_BURIED_CORE_DEL_OCCUPANCY: f32 = 0.85;
+/// Maximum raw and Dirichlet-smoothed column Shannon entropy (`1.50 bits`) permitted unconditionally
+/// for 3D buried-core deletion escalation (`P0-1`).
+const MAX_3D_CORE_DEL_ENTROPY_BITS: f32 = 1.50;
+/// Extended raw Shannon entropy ceiling (`2.00 bits = log2(4)`) permitted ONLY for chemically
+/// conserved buried hydrophobic core columns (`>= 85%` `{I, L, V, M, F, W, Y, A}`, e.g. aliphatic
+/// `V/I/L/M` core exchange in `INV-W3B-BURIED-CORE-DELETION-3`), never hypervariable columns.
+const MAX_3D_HYDROPHOBIC_CORE_DEL_ENTROPY_BITS: f32 = 2.00;
+/// Minimum hydrophobic-core residue fraction (`>= 85%` across `{I, L, V, M, F, W, Y, A}`) required
+/// to qualify for the `1.50 < H_raw <= 2.00` conservative hydrophobic-core exchange band.
+const MIN_3D_HYDROPHOBIC_CORE_FRAC: f32 = 0.85;
 /// Minimum clade effective depth (`Neff > 1.5`, non-singleton) required before evolutionary
-/// non-gappability can corroborate a 3D buried core deletion.
-const MIN_3D_BURIED_CORE_DEL_NEFF: f32 = 1.5;
+/// non-gappability or 1D conservation can escalate an internal deletion (`P0-1`, `P0-2`).
+const MIN_CLADE_DEL_NEFF: f32 = 1.5;
+/// Minimum clade effective depth (`Neff >= 5.0`) required for explicit-reference-parent severe
+/// substitution warning admission in the `0.25 < H_smooth <= 1.20` regime (`P0-7`).
+const MIN_EXPLICIT_PARENT_SUB_NEFF: f32 = 5.0;
+/// Maximum Dirichlet-smoothed entropy (`1.20 bits`) for explicit-parent severe substitution
+/// warning admission (`P0-7`).
+const MAX_EXPLICIT_PARENT_SUB_ENTROPY_BITS: f32 = 1.20;
+/// Maximum observed clade allele frequency (`< 0.01`, matching `RADICAL_BURIED_CORE_MAX_AA_FREQ`)
+/// for explicit-parent severe substitution warning admission (`P0-7`).
+const MAX_EXPLICIT_PARENT_SUB_AA_FREQ: f32 = 0.01;
+/// Severe evolutionary log-odds threshold (`<= -4.0 bits`) for explicit-parent substitution
+/// warning admission (`P0-7`).
+const MAX_EXPLICIT_PARENT_SUB_DELTA_BITS: f32 = -4.0;
+/// Minimum contiguous homopolymer length (`8 aa`) for Wootton & Federhen (1993) low-complexity
+/// deletion exemption (`P0-2`).
+const MIN_HOMOPOLYMER_TRACT_LEN: usize = 8;
+/// Canonical Wootton & Federhen (1993) SEG context window width (`12 aa`) guarding short `3..=7 aa`
+/// deletions so genuine buried hydrophobic helix deletions (`LLL`, `LLLA`) are never exempted.
+const SEG_LOW_COMPLEXITY_WINDOW_LEN: usize = 12;
 
-#[inline]
-fn passes_3d_core_del_clade_gate(col_stat: &ColumnConservationStats) -> bool {
-    col_stat.non_gap_count >= MIN_VIOLATION_NON_GAP_COUNT
-        && col_stat.occupancy >= MIN_3D_BURIED_CORE_DEL_OCCUPANCY
+/// Single-source-of-truth conservation & low-complexity gate governing `ULTRACONSERVED_VIOLATION`
+/// and `CONSERVED_COLUMN_VIOLATION` admission across 1D multi-column deletions, 3D buried-core
+/// deletions, and explicit-reference-parent substitutions (`P0-1`, `P0-2`, `P0-7`).
+#[derive(Copy, Clone, Debug)]
+struct ConservationGate {
+    neff: f32,
+}
+
+impl ConservationGate {
+    #[inline]
+    const fn new(neff: f32) -> Self {
+        Self { neff }
+    }
+
+    #[inline]
+    fn has_non_singleton_depth(self) -> bool {
+        self.neff.is_finite() && self.neff > MIN_CLADE_DEL_NEFF
+    }
+
+    #[inline]
+    fn passes_1d_core_del_col(self, col_stat: &ColumnConservationStats) -> bool {
+        self.has_non_singleton_depth()
+            && col_stat.occupancy >= 0.70
+            && passes_smoothed_clade_conservation_gate(col_stat)
+    }
+
+    #[inline]
+    fn passes_3d_core_del_col(self, col_stat: &ColumnConservationStats) -> bool {
+        if !self.has_non_singleton_depth()
+            || col_stat.non_gap_count < MIN_VIOLATION_NON_GAP_COUNT
+            || !col_stat.occupancy.is_finite()
+            || col_stat.occupancy < MIN_3D_BURIED_CORE_DEL_OCCUPANCY
+            || !col_stat.shannon_entropy_bits.is_finite()
+            || !col_stat.smoothed_entropy_bits.is_finite()
+        {
+            return false;
+        }
+        if col_stat.shannon_entropy_bits <= MAX_3D_CORE_DEL_ENTROPY_BITS
+            && col_stat.smoothed_entropy_bits <= MAX_3D_CORE_DEL_ENTROPY_BITS
+        {
+            return true;
+        }
+        if col_stat.shannon_entropy_bits <= MAX_3D_HYDROPHOBIC_CORE_DEL_ENTROPY_BITS {
+            const HYDRO_CORE: [Residue; 8] = [
+                Residue::A,
+                Residue::F,
+                Residue::I,
+                Residue::L,
+                Residue::M,
+                Residue::V,
+                Residue::W,
+                Residue::Y,
+            ];
+            let hydro_frac: f32 = HYDRO_CORE
+                .iter()
+                .map(|r| col_stat.aa_frequencies[r.as_usize()])
+                .sum();
+            return hydro_frac.is_finite() && hydro_frac >= MIN_3D_HYDROPHOBIC_CORE_FRAC;
+        }
+        false
+    }
+
+    /// Evaluates whether an explicit-reference-parent point substitution in the moderate-entropy
+    /// regime (`0.25 < H_smooth <= 1.20`) qualifies for `ConservativeWarning` admission (`P0-7`).
+    fn passes_explicit_parent_severe_sub_warning(
+        self,
+        col_stat: &ColumnConservationStats,
+        actual: Residue,
+    ) -> bool {
+        if !self.neff.is_finite()
+            || self.neff < MIN_EXPLICIT_PARENT_SUB_NEFF
+            || col_stat.non_gap_count < MIN_VIOLATION_NON_GAP_COUNT
+            || !col_stat.occupancy.is_finite()
+            || col_stat.occupancy < 0.70
+            || !col_stat.smoothed_entropy_bits.is_finite()
+            || col_stat.smoothed_entropy_bits > MAX_EXPLICIT_PARENT_SUB_ENTROPY_BITS
+            || actual == col_stat.dominant_residue
+        {
+            return false;
+        }
+        let actual_idx = actual.as_usize();
+        let dom_idx = col_stat.dominant_residue.as_usize();
+        if actual_idx >= 20 || dom_idx >= 20 {
+            return false;
+        }
+        if col_stat.aa_frequencies[actual_idx] >= MAX_EXPLICIT_PARENT_SUB_AA_FREQ {
+            return false;
+        }
+        if BLOSUM62_SCORES[actual_idx][dom_idx] > 0 {
+            return false;
+        }
+        let m_eff = (self.neff * col_stat.occupancy).max(1.0);
+        let delta_bits = pvault_core::blosum::blosum62_dirichlet_column_delta_e(
+            &col_stat.aa_frequencies,
+            m_eff,
+            col_stat.dominant_residue,
+        )[actual_idx];
+        delta_bits.is_finite() && delta_bits <= MAX_EXPLICIT_PARENT_SUB_DELTA_BITS
+    }
+
+    /// Returns `true` iff the centroid deletion run `run_start..run_end` lies within a
+    /// low-complexity homopolymer tract (Wootton & Federhen 1993 SEG-window guarded):
+    /// 1. Majority of deleted columns lie inside a contiguous `>= 8 aa` single-residue run, OR
+    /// 2. The deleted run itself has `len >= 8` with `>= 75%` single-residue dominance or
+    ///    composition Shannon entropy `< 0.5 bits`, OR
+    /// 3. The enclosing `>= 12 aa` centroid window (`W = 12` SEG window) has `>= 75%`
+    ///    single-residue dominance or composition Shannon entropy `< 0.5 bits`.
+    fn is_low_complexity_homopolymer_deletion(
+        centroid: &[Residue],
+        run_start: usize,
+        run_end: usize,
+    ) -> bool {
+        let len = centroid.len();
+        if run_start >= run_end || run_end > len {
+            return false;
+        }
+        let run_len = run_end - run_start;
+        // Condition (a): majority of deleted columns sit inside a >= 8 aa contiguous homopolymer run.
+        let mut in_homopolymer = 0usize;
+        let mut idx = run_start;
+        while idx < run_end {
+            let aa = centroid[idx];
+            let mut left = idx;
+            while left > 0 && centroid[left - 1] == aa {
+                left -= 1;
+            }
+            let mut right = idx + 1;
+            while right < len && centroid[right] == aa {
+                right += 1;
+            }
+            let overlap_end = right.min(run_end);
+            if right - left >= MIN_HOMOPOLYMER_TRACT_LEN {
+                in_homopolymer += overlap_end - idx;
+            }
+            idx = overlap_end;
+        }
+        if in_homopolymer * 2 > run_len {
+            return true;
+        }
+        // Condition (b): deleted span itself >= 8 aa with >= 75% dominance or H < 0.5 bits.
+        if run_len >= MIN_HOMOPOLYMER_TRACT_LEN
+            && is_low_complexity_slice(&centroid[run_start..run_end])
+        {
+            return true;
+        }
+        // Condition (c): enclosing W = 12 SEG centroid window has >= 75% dominance or H < 0.5 bits.
+        if len >= SEG_LOW_COMPLEXITY_WINDOW_LEN {
+            let needed = SEG_LOW_COMPLEXITY_WINDOW_LEN.saturating_sub(run_len);
+            let pad_left = needed / 2;
+            let pad_right = needed - pad_left;
+            let mut win_start = run_start.saturating_sub(pad_left);
+            let mut win_end = (run_end + pad_right).min(len);
+            if win_end - win_start < SEG_LOW_COMPLEXITY_WINDOW_LEN {
+                if win_start == 0 {
+                    win_end = SEG_LOW_COMPLEXITY_WINDOW_LEN.min(len);
+                } else {
+                    win_start = win_end.saturating_sub(SEG_LOW_COMPLEXITY_WINDOW_LEN);
+                }
+            }
+            if win_end - win_start >= SEG_LOW_COMPLEXITY_WINDOW_LEN
+                && is_low_complexity_slice(&centroid[win_start..win_end])
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Low-complexity window lengths <= 16_384 fit losslessly in f32 mantissa"
+)]
+fn is_low_complexity_slice(slice: &[Residue]) -> bool {
+    let n = slice.len();
+    if n == 0 {
+        return false;
+    }
+    let mut counts = [0u32; 26];
+    let mut max_count = 0u32;
+    for &r in slice {
+        let idx = r.as_usize().min(25);
+        counts[idx] += 1;
+        if counts[idx] > max_count {
+            max_count = counts[idx];
+        }
+    }
+    if usize::try_from(max_count).unwrap_or(0) * 4 >= n * 3 {
+        return true;
+    }
+    let n_f = n as f32;
+    let mut entropy = 0.0f32;
+    for &c in &counts {
+        if c > 0 {
+            let p = (c as f32) / n_f;
+            entropy -= p * p.log2();
+        }
+    }
+    entropy < 0.50
 }
 
 fn has_candidate_3d_buried_deletion_run(
+    centroid: &[Residue],
     c_len: usize,
     prof: &CladeConservationProfile,
     query_at_centroid_col: &[Option<(QueryCol0, Residue)>],
     envelope: &AlignedDomainEnvelope,
 ) -> bool {
-    if prof.neff <= MIN_3D_BURIED_CORE_DEL_NEFF {
+    let gate = ConservationGate::new(prof.neff);
+    if !gate.has_non_singleton_depth() {
         return false;
     }
     let Some((first_c, last_c)) = envelope.anchored_centroid_span else {
@@ -1127,13 +1352,16 @@ fn has_candidate_3d_buried_deletion_run(
         if col - run_start < MIN_3D_BURIED_CORE_DEL_RUN_LEN {
             continue;
         }
+        if ConservationGate::is_low_complexity_homopolymer_deletion(centroid, run_start, col) {
+            continue;
+        }
         let non_gapped_count = (run_start..col)
             .filter(|&c| {
                 c < c_len
                     && prof
                         .columns
                         .get(c)
-                        .is_some_and(passes_3d_core_del_clade_gate)
+                        .is_some_and(|st| gate.passes_3d_core_del_col(st))
             })
             .count();
         if non_gapped_count >= MIN_3D_BURIED_CORE_DEL_COLS {
@@ -1151,6 +1379,7 @@ fn build_multi_col_internal_deletion_mask(
     envelope: &AlignedDomainEnvelope,
 ) -> Vec<bool> {
     build_multi_col_internal_deletion_mask_with_3d(
+        &prof.centroid_residues,
         c_len,
         prof,
         query_at_centroid_col,
@@ -1160,6 +1389,7 @@ fn build_multi_col_internal_deletion_mask(
 }
 
 fn build_multi_col_internal_deletion_mask_with_3d(
+    centroid: &[Residue],
     c_len: usize,
     prof: &CladeConservationProfile,
     query_at_centroid_col: &[Option<(QueryCol0, Residue)>],
@@ -1167,6 +1397,10 @@ fn build_multi_col_internal_deletion_mask_with_3d(
     core_states: Option<&[Centroid3dCoreState]>,
 ) -> Vec<bool> {
     let mut mask = vec![false; c_len];
+    let gate = ConservationGate::new(prof.neff);
+    if !gate.has_non_singleton_depth() {
+        return mask;
+    }
     let Some((first_c, last_c)) = envelope.anchored_centroid_span else {
         return mask;
     };
@@ -1174,15 +1408,14 @@ fn build_multi_col_internal_deletion_mask_with_3d(
         return mask;
     }
     // INV-D2-GLOCAL-HMM-AND-CORE-DEL-7 & INV-W3B-BURIED-CORE-DELETION-3: within each unbroken
-    // internal deletion run strictly inside `(first_c + 1)..last_c`, escalate either:
-    // (1) `>= 3` conserved core columns (`occupancy >= 0.70 && passes_smoothed_clade_conservation_gate`), or
-    // (2) when the run has `>= 3` residues and `core_states` is active (`neff > 1.5`, non-exempt),
-    //     either `>= 2` buried structured non-gapped core columns (`StructuredBuried`), OR an entire
-    //     deleted structured element segment (`>= 3` non-gapped `Structured*` columns) anchored to
-    //     at least `1` buried hydrophobic core residue (`StructuredBuried`), capturing amphipathic
-    //     α-helix turn deletions even under repeat-induced SW gap shifts.
-    let active_core =
-        core_states.filter(|s| !s.is_empty() && prof.neff > MIN_3D_BURIED_CORE_DEL_NEFF);
+    // non-low-complexity internal deletion run strictly inside `(first_c + 1)..last_c` with
+    // `prof.neff > 1.5`, escalate either:
+    // (1) `>= 3` conserved core columns (`ConservationGate::passes_1d_core_del_col`), or
+    // (2) when the run has `>= 3` residues and `core_states` is active, either `>= 2` buried
+    //     structured non-gapped core columns (`StructuredBuried` passing `passes_3d_core_del_col`
+    //     including `H <= 1.50 bits`), OR an entire deleted structured element segment (`>= 3`
+    //     non-gapped `Structured*` columns) anchored to at least `1` buried hydrophobic core residue.
+    let active_core = core_states.filter(|s| !s.is_empty());
     let mut col = first_c + 1;
     while col < last_c {
         if query_at_centroid_col[col].is_some() {
@@ -1194,18 +1427,23 @@ fn build_multi_col_internal_deletion_mask_with_3d(
             col += 1;
         }
         let run_len = col - run_start;
+        if ConservationGate::is_low_complexity_homopolymer_deletion(centroid, run_start, col) {
+            continue;
+        }
         let conserved_count = (run_start..col)
             .filter(|&c| {
-                prof.columns.get(c).is_some_and(|st| {
-                    st.occupancy >= 0.70 && passes_smoothed_clade_conservation_gate(st)
-                })
+                prof.columns
+                    .get(c)
+                    .is_some_and(|st| gate.passes_1d_core_del_col(st))
             })
             .count();
         if conserved_count >= 3 {
             for (c, slot) in mask.iter_mut().enumerate().take(col).skip(run_start) {
-                if prof.columns.get(c).is_some_and(|st| {
-                    st.occupancy >= 0.70 && passes_smoothed_clade_conservation_gate(st)
-                }) {
+                if prof
+                    .columns
+                    .get(c)
+                    .is_some_and(|st| gate.passes_1d_core_del_col(st))
+                {
                     *slot = true;
                 }
             }
@@ -1219,7 +1457,7 @@ fn build_multi_col_internal_deletion_mask_with_3d(
                 if !prof
                     .columns
                     .get(c)
-                    .is_some_and(passes_3d_core_del_clade_gate)
+                    .is_some_and(|st| gate.passes_3d_core_del_col(st))
                 {
                     continue;
                 }
@@ -1242,7 +1480,7 @@ fn build_multi_col_internal_deletion_mask_with_3d(
                         && prof
                             .columns
                             .get(c)
-                            .is_some_and(passes_3d_core_del_clade_gate)
+                            .is_some_and(|st| gate.passes_3d_core_del_col(st))
                     {
                         *slot = true;
                     }
@@ -1289,11 +1527,19 @@ fn collect_construct_violations_with_3d_core(
     let c_len = spec.centroid.len().min(query_at_centroid_col.len());
     let mut centroid_functional_mask = vec![false; spec.centroid.len()];
     mark_catalytic_and_cofactor_conserved_residues(spec.centroid, &mut centroid_functional_mask);
+    let gate = ConservationGate::new(prof.neff);
     let allow_3d_core = !spec.is_exact_vault_member || spec.has_explicit_reference_parent;
     let lazy_buried_core = (allow_3d_core
-        && has_candidate_3d_buried_deletion_run(c_len, prof, query_at_centroid_col, envelope))
+        && has_candidate_3d_buried_deletion_run(
+            spec.centroid,
+            c_len,
+            prof,
+            query_at_centroid_col,
+            envelope,
+        ))
     .then(buried_core_provider);
     let internal_del_mask = build_multi_col_internal_deletion_mask_with_3d(
+        spec.centroid,
         c_len,
         prof,
         query_at_centroid_col,
@@ -1301,71 +1547,23 @@ fn collect_construct_violations_with_3d_core(
         lazy_buried_core.as_deref(),
     );
     let mut has_unanchored_impossible_site = false;
-
+    let col_ctx = ColumnViolationEvalCtx {
+        c_len,
+        prof,
+        gate,
+        query_at_centroid_col,
+        envelope,
+        centroid_functional_mask: &centroid_functional_mask,
+        internal_del_mask: &internal_del_mask,
+        spec,
+    };
     for col_stat in &prof.columns {
-        let c = col_stat.col_idx.as_usize();
-        if c >= c_len {
-            continue;
-        }
-        let in_cofactor = spec.contact_positions.contains(&col_stat.col_idx);
-        let col_coherent = query_at_centroid_col[c].is_none()
-            || has_local_register_coherence(c, c_len, spec.centroid, prof, query_at_centroid_col);
-        if !col_coherent {
-            continue;
-        }
-        let is_functional_site =
-            in_cofactor || centroid_functional_mask.get(c).copied().unwrap_or(false);
-        let conserved_functional_site =
-            is_functional_site && passes_functional_site_conservation_floor(col_stat);
-        let conserved_cofactor = in_cofactor && passes_functional_site_conservation_floor(col_stat);
-        let col_impossible =
-            is_anchored_impossible_site(c, col_stat, prof.neff, query_at_centroid_col, envelope);
-        let is_unanchored_nonconservative_or_functional_impossible = col_impossible
-            && !spec.has_explicit_reference_parent
-            && (conserved_functional_site
-                || query_at_centroid_col[c].is_none_or(|(_, actual)| {
-                    BLOSUM62_SCORES[actual.as_usize()][col_stat.dominant_residue.as_usize()] <= 0
-                }));
-        if is_unanchored_nonconservative_or_functional_impossible {
-            has_unanchored_impossible_site = true;
-        }
-        if !passes_smoothed_clade_conservation_gate(col_stat)
-            && !conserved_cofactor
-            && !col_impossible
-            && !internal_del_mask[c]
-        {
-            continue;
-        }
-        if let Some(defect) = classify_column_defect(
-            c,
-            c_len,
-            col_stat.dominant_residue,
-            query_at_centroid_col,
-            envelope,
-            spec,
-        ) && let Some(severity_tier) = classify_violation_severity(
-            defect,
-            col_stat.dominant_residue,
+        if let Some(viol) = evaluate_single_clade_column_violation(
             col_stat,
-            ViolationSeverityContext {
-                neff: prof.neff,
-                anchor_mode: ReferenceAnchorMode::from_flags(
-                    spec.has_explicit_reference_parent,
-                    col_impossible,
-                ),
-                is_functional_site,
-                is_exact_vault_member: spec.is_exact_vault_member,
-                in_multi_col_internal_deletion: internal_del_mask[c],
-            },
+            &col_ctx,
+            &mut has_unanchored_impossible_site,
         ) {
-            violations.push(ConstructViolation {
-                centroid_col: col_stat.col_idx,
-                conserved_residue: col_stat.dominant_residue,
-                defect,
-                shannon_entropy_bits: col_stat.smoothed_entropy_bits,
-                clade_occupancy: col_stat.occupancy,
-                severity_tier,
-            });
+            violations.push(viol);
         }
     }
 
@@ -1381,6 +1579,115 @@ fn collect_construct_violations_with_3d_core(
 
     sort_viewport_violations_by_priority(&mut violations, spec.contact_positions);
     (violations, has_unanchored_impossible_site)
+}
+
+struct ColumnViolationEvalCtx<'a> {
+    c_len: usize,
+    prof: &'a CladeConservationProfile,
+    gate: ConservationGate,
+    query_at_centroid_col: &'a [Option<(QueryCol0, Residue)>],
+    envelope: &'a AlignedDomainEnvelope,
+    centroid_functional_mask: &'a [bool],
+    internal_del_mask: &'a [bool],
+    spec: &'a ConstructViolationEvalSpec<'a>,
+}
+
+fn evaluate_single_clade_column_violation(
+    col_stat: &ColumnConservationStats,
+    ctx: &ColumnViolationEvalCtx<'_>,
+    has_unanchored_impossible_site: &mut bool,
+) -> Option<ConstructViolation> {
+    let c = col_stat.col_idx.as_usize();
+    if c >= ctx.c_len {
+        return None;
+    }
+    let in_cofactor = ctx.spec.contact_positions.contains(&col_stat.col_idx);
+    let col_coherent = ctx.query_at_centroid_col[c].is_none()
+        || has_local_register_coherence(
+            c,
+            ctx.c_len,
+            ctx.spec.centroid,
+            ctx.prof,
+            ctx.query_at_centroid_col,
+        );
+    if !col_coherent {
+        return None;
+    }
+    let is_functional_site = in_cofactor
+        || ctx
+            .centroid_functional_mask
+            .get(c)
+            .copied()
+            .unwrap_or(false);
+    let conserved_functional_site =
+        is_functional_site && passes_functional_site_conservation_floor(col_stat);
+    let conserved_cofactor = in_cofactor && passes_functional_site_conservation_floor(col_stat);
+    let col_impossible = is_anchored_impossible_site(
+        c,
+        col_stat,
+        ctx.prof.neff,
+        ctx.query_at_centroid_col,
+        ctx.envelope,
+    );
+    let explicit_parent_severe_sub = ctx.spec.has_explicit_reference_parent
+        && ctx
+            .envelope
+            .anchored_col_mask
+            .get(c)
+            .copied()
+            .unwrap_or(false)
+        && ctx.query_at_centroid_col[c].is_some_and(|(_, actual)| {
+            ctx.gate
+                .passes_explicit_parent_severe_sub_warning(col_stat, actual)
+        });
+    let is_unanchored_nonconservative_or_functional_impossible = col_impossible
+        && !ctx.spec.has_explicit_reference_parent
+        && (conserved_functional_site
+            || ctx.query_at_centroid_col[c].is_none_or(|(_, actual)| {
+                BLOSUM62_SCORES[actual.as_usize()][col_stat.dominant_residue.as_usize()] <= 0
+            }));
+    if is_unanchored_nonconservative_or_functional_impossible {
+        *has_unanchored_impossible_site = true;
+    }
+    if !passes_smoothed_clade_conservation_gate(col_stat)
+        && !conserved_cofactor
+        && !col_impossible
+        && !explicit_parent_severe_sub
+        && !ctx.internal_del_mask[c]
+    {
+        return None;
+    }
+    let defect = classify_column_defect(
+        c,
+        ctx.c_len,
+        col_stat.dominant_residue,
+        ctx.query_at_centroid_col,
+        ctx.envelope,
+        ctx.spec,
+    )?;
+    let severity_tier = classify_violation_severity(
+        defect,
+        col_stat.dominant_residue,
+        col_stat,
+        ViolationSeverityContext {
+            neff: ctx.prof.neff,
+            anchor_mode: ReferenceAnchorMode::from_flags(
+                ctx.spec.has_explicit_reference_parent,
+                col_impossible,
+            ),
+            is_functional_site,
+            is_exact_vault_member: ctx.spec.is_exact_vault_member,
+            in_multi_col_internal_deletion: ctx.internal_del_mask[c],
+        },
+    )?;
+    Some(ConstructViolation {
+        centroid_col: col_stat.col_idx,
+        conserved_residue: col_stat.dominant_residue,
+        defect,
+        shannon_entropy_bits: col_stat.smoothed_entropy_bits,
+        clade_occupancy: col_stat.occupancy,
+        severity_tier,
+    })
 }
 
 fn sort_viewport_violations_by_priority(
@@ -1631,29 +1938,29 @@ mod wave5_occupancy_tests {
 
     #[test]
     fn test_wave_d2_interleaved_internal_deletion_run_escalates_conserved_core_columns() {
-        // 20-column centroid; unbroken internal deletion across columns 5..=12 where 3 conserved
-        // columns (5, 7, 10) are interleaved with non-conserved columns inside one deletion run.
+        // 20-column globular centroid; unbroken internal deletion across columns 5..=12 where 3
+        // conserved columns (5, 7, 10) are interleaved with non-conserved columns inside one run.
+        let centroid_seq: Vec<Residue> = b"MKTAYIAKQRQISFVKSHFS"
+            .iter()
+            .filter_map(|&b| Residue::from_ascii(b))
+            .collect();
         let mut cols = Vec::with_capacity(20);
-        let mut counts_conserved = [0u32; Residue::COUNT];
-        counts_conserved[0] = 100;
         let mut counts_variable = [0u32; Residue::COUNT];
         for slot in counts_variable.iter_mut().take(20) {
             *slot = 5;
         }
-        for c in 0..20u16 {
+        for (c_usize, &dom) in centroid_seq.iter().enumerate() {
+            let c = u16::try_from(c_usize).expect("c");
             let col0 = CentroidCol0::new(c).expect("col0");
             let is_cons = matches!(c, 5 | 7 | 10);
+            let mut counts_conserved = [0u32; Residue::COUNT];
+            counts_conserved[dom.as_usize()] = 100;
             let cnt = if is_cons {
                 &counts_conserved
             } else {
                 &counts_variable
             };
-            cols.push(ColumnConservationStats::from_counts(
-                col0,
-                cnt,
-                100,
-                Residue::A,
-            ));
+            cols.push(ColumnConservationStats::from_counts(col0, cnt, 100, dom));
         }
         let prof = CladeConservationProfile {
             cluster_id: ClusterId::new(1).expect("cid"),
@@ -1662,11 +1969,13 @@ mod wave5_occupancy_tests {
             neff: 80.0,
             neff_per_sqrt_len: 80.0 / 20.0_f32.sqrt(),
             foldability_tier: crate::reader::FoldabilityTier::AlphaFold3Ready,
-            centroid_residues: vec![Residue::A; 20],
+            centroid_residues: centroid_seq.clone(),
             columns: cols,
         };
-        let mut query_at_col: Vec<Option<(QueryCol0, Residue)>> = (0..20u16)
-            .map(|c| Some((QueryCol0::new(c).expect("q"), Residue::A)))
+        let mut query_at_col: Vec<Option<(QueryCol0, Residue)>> = centroid_seq
+            .iter()
+            .enumerate()
+            .map(|(c, &r)| Some((QueryCol0::try_from_usize(c).expect("q"), r)))
             .collect();
         for slot in &mut query_at_col[5..=12] {
             *slot = None;
@@ -2464,5 +2773,159 @@ mod wave5_occupancy_tests {
             viols_tiny.is_empty(),
             "2-seq shallow cluster cofactor contact must emit 0 violations (never bypass ShallowClade): {viols_tiny:?}"
         );
+    }
+
+    fn build_pass1_test_profile(
+        centroid: &[Residue],
+        neff: f32,
+        col_counts: &[[u32; Residue::COUNT]],
+    ) -> CladeConservationProfile {
+        let columns: Vec<ColumnConservationStats> = centroid
+            .iter()
+            .enumerate()
+            .map(|(c, &dom)| {
+                let col0 = CentroidCol0::try_from_usize(c).expect("col0");
+                let total: u32 = col_counts[c].iter().sum();
+                ColumnConservationStats::from_counts(col0, &col_counts[c], total, dom)
+            })
+            .collect();
+        CladeConservationProfile {
+            cluster_id: ClusterId::new(1).expect("cid"),
+            total_cluster_seqs: 100,
+            matched_seq_count: 100,
+            neff,
+            neff_per_sqrt_len: neff / (centroid.len() as f32).sqrt(),
+            foldability_tier: crate::reader::FoldabilityTier::from_neff(neff),
+            centroid_residues: centroid.to_vec(),
+            columns,
+        }
+    }
+
+    #[test]
+    fn pass1_conservation_gate_neff_and_seg_window_homopolymer_guards() {
+        let globular_24: Vec<Residue> = b"ACDEFGHIKVIKLLLDGFMNPQRS"
+            .iter()
+            .map(|&b| Residue::from_ascii(b).expect("aa"))
+            .collect();
+        let mut conserved_counts = vec![[0u32; Residue::COUNT]; globular_24.len()];
+        for (c, &r) in globular_24.iter().enumerate() {
+            conserved_counts[c][r.as_usize()] = 100;
+        }
+        let mut q_del_lll: Vec<Option<(QueryCol0, Residue)>> =
+            Vec::with_capacity(globular_24.len());
+        let mut q_idx = 0usize;
+        for (c, &r) in globular_24.iter().enumerate() {
+            if (12..15).contains(&c) {
+                q_del_lll.push(None);
+            } else {
+                q_del_lll.push(Some((QueryCol0::try_from_usize(q_idx).expect("q"), r)));
+                q_idx += 1;
+            }
+        }
+        let env_lll = AlignedDomainEnvelope::compute(&globular_24, &q_del_lll);
+        let prof_shallow = build_pass1_test_profile(&globular_24, 1.0, &conserved_counts);
+        let mask_shallow = build_multi_col_internal_deletion_mask_with_3d(
+            &globular_24,
+            globular_24.len(),
+            &prof_shallow,
+            &q_del_lll,
+            &env_lll,
+            None,
+        );
+        assert!(mask_shallow.iter().all(|&b| !b));
+
+        let prof_deep = build_pass1_test_profile(&globular_24, 25.0, &conserved_counts);
+        let mask_lll_deep = build_multi_col_internal_deletion_mask_with_3d(
+            &globular_24,
+            globular_24.len(),
+            &prof_deep,
+            &q_del_lll,
+            &env_lll,
+            None,
+        );
+        assert!(mask_lll_deep[12] && mask_lll_deep[13] && mask_lll_deep[14]);
+
+        let poly_q_44 = vec![Residue::Q; 44];
+        let mut poly_q_counts = vec![[0u32; Residue::COUNT]; 44];
+        for slot in &mut poly_q_counts {
+            slot[Residue::Q.as_usize()] = 100;
+        }
+        let mut q_del_polyq: Vec<Option<(QueryCol0, Residue)>> = Vec::with_capacity(44);
+        let mut pq_i = 0usize;
+        for c in 0..44 {
+            if (20..23).contains(&c) {
+                q_del_polyq.push(None);
+            } else {
+                q_del_polyq.push(Some((
+                    QueryCol0::try_from_usize(pq_i).expect("q"),
+                    Residue::Q,
+                )));
+                pq_i += 1;
+            }
+        }
+        let env_polyq = AlignedDomainEnvelope::compute(&poly_q_44, &q_del_polyq);
+        let prof_polyq = build_pass1_test_profile(&poly_q_44, 25.0, &poly_q_counts);
+        let mask_polyq = build_multi_col_internal_deletion_mask_with_3d(
+            &poly_q_44,
+            44,
+            &prof_polyq,
+            &q_del_polyq,
+            &env_polyq,
+            None,
+        );
+        assert!(mask_polyq.iter().all(|&b| !b));
+    }
+
+    #[test]
+    fn pass1_conservation_gate_3d_buried_core_hypervariable_entropy_ceiling() {
+        let globular_24: Vec<Residue> = b"ACDEFGHIKVIKLLLDGFMNPQRS"
+            .iter()
+            .map(|&b| Residue::from_ascii(b).expect("aa"))
+            .collect();
+        let mut hypervar_counts = vec![[0u32; Residue::COUNT]; globular_24.len()];
+        for (c, &r) in globular_24.iter().enumerate() {
+            hypervar_counts[c][r.as_usize()] = 100;
+        }
+        for slot in hypervar_counts.iter_mut().take(15).skip(12) {
+            *slot = [0u32; Residue::COUNT];
+            for r in [
+                Residue::A,
+                Residue::C,
+                Residue::D,
+                Residue::E,
+                Residue::F,
+                Residue::G,
+                Residue::H,
+                Residue::I,
+                Residue::K,
+                Residue::L,
+            ] {
+                slot[r.as_usize()] = 10;
+            }
+        }
+        let mut q_del_lll: Vec<Option<(QueryCol0, Residue)>> =
+            Vec::with_capacity(globular_24.len());
+        let mut q_idx = 0usize;
+        for (c, &r) in globular_24.iter().enumerate() {
+            if (12..15).contains(&c) {
+                q_del_lll.push(None);
+            } else {
+                q_del_lll.push(Some((QueryCol0::try_from_usize(q_idx).expect("q"), r)));
+                q_idx += 1;
+            }
+        }
+        let env_lll = AlignedDomainEnvelope::compute(&globular_24, &q_del_lll);
+        let prof_hypervar = build_pass1_test_profile(&globular_24, 25.0, &hypervar_counts);
+        assert!(prof_hypervar.columns[12].shannon_entropy_bits > 3.0);
+        let buried_states = vec![Centroid3dCoreState::StructuredBuried; globular_24.len()];
+        let mask_3d_hypervar = build_multi_col_internal_deletion_mask_with_3d(
+            &globular_24,
+            globular_24.len(),
+            &prof_hypervar,
+            &q_del_lll,
+            &env_lll,
+            Some(&buried_states),
+        );
+        assert!(mask_3d_hypervar.iter().all(|&b| !b));
     }
 }

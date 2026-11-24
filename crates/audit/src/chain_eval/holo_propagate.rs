@@ -41,10 +41,44 @@ pub(crate) const HOLO_CONSENSUS_MIN_EXP_ENTRIES: usize = 10;
 /// `total_distinct_exp_entries >= HOLO_CONSENSUS_MIN_EXP_ENTRIES` (`INV-W2B-HOLO-CONSENSUS-1`).
 pub(crate) const HOLO_CONSENSUS_MIN_OCCUPANCY_PCT: usize = 10;
 
+/// Validated 3D biological cofactor entry pairing the canonical PDB ligand code with its optional
+/// expressed/construct-frame 1-based coordinating pocket span (`P1-5`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct VerifiedHoloCofactor {
+    pub(crate) code: CofactorCode,
+    pub(crate) binding_span: Option<pvault_core::types::ConstructSpan1>,
+}
+
+impl VerifiedHoloCofactor {
+    #[inline]
+    #[must_use]
+    pub(crate) fn shift_by(self, offset0: usize, max_len: usize) -> Self {
+        let binding_span = self.binding_span.and_then(|sp| {
+            let s1 = usize::from(sp.start_1based())
+                .saturating_add(offset0)
+                .min(max_len);
+            let e1 = usize::from(sp.end_1based())
+                .saturating_add(offset0)
+                .min(max_len);
+            pvault_core::types::ConstructSpan1::from_raw_1based(
+                u16::try_from(s1).unwrap_or(u16::MAX),
+                u16::try_from(e1).unwrap_or(u16::MAX),
+            )
+        });
+        Self {
+            code: self.code,
+            binding_span,
+        }
+    }
+}
+
 /// Validated 3D biological cofactors and construct-frame pocket protection masks for a chain.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ValidatedHoloCofactorResult {
     pub(crate) verified_cofactors: Vec<CofactorCode>,
+    /// Per-pocket localized validated cofactors (`P1-5`), preserving separate entries when the same
+    /// ligand binds non-overlapping spatial pockets on a multi-domain chain.
+    pub(crate) verified_cofactor_spans: Vec<VerifiedHoloCofactor>,
     pub(crate) cofactor_pocket_mask: Vec<bool>,
     /// Construct-frame 0-based `Cys` positions coordinated by a validated `ProstheticMetalOrRedox`
     /// transition metal or Fe-S cluster (used for metal-Cys masking when propagated onto apo AFDB).
@@ -171,6 +205,7 @@ struct ClusterResidueProfile {
     exact_query_matches: usize,
     has_pocket_gtpase_motif: bool,
     has_unpaired_template_cys: bool,
+    binding_span: Option<pvault_core::types::ConstructSpan1>,
 }
 
 /// Checks whether a canonical `GTPase` pocket motif overlaps within `±3` query residues of any
@@ -418,7 +453,20 @@ fn evaluate_cluster_profile(
     }
     prof.has_pocket_gtpase_motif =
         cluster_has_pocket_localized_gtpase_motif(inp.construct_residues, &mapped_query_indices);
+    prof.binding_span = compute_mapped_query_binding_span(&mapped_query_indices);
     prof
+}
+
+#[inline]
+fn compute_mapped_query_binding_span(
+    mapped_query_indices: &[usize],
+) -> Option<pvault_core::types::ConstructSpan1> {
+    let min_q0 = *mapped_query_indices.iter().min()?;
+    let max_q0 = *mapped_query_indices.iter().max()?;
+    pvault_core::types::ConstructSpan1::from_raw_1based(
+        u16::try_from(min_q0.saturating_add(1)).unwrap_or(u16::MAX),
+        u16::try_from(max_q0.saturating_add(1)).unwrap_or(u16::MAX),
+    )
 }
 
 impl ClusterResidueProfile {
@@ -474,8 +522,49 @@ fn is_nucleoside_or_coenzyme_for_cation_support(code: CofactorCode) -> bool {
 
 struct EvaluatedClusterFlags {
     verified_cofactors: Vec<CofactorCode>,
+    verified_cofactor_spans: Vec<VerifiedHoloCofactor>,
     validated_cluster_flags: Vec<bool>,
     validated_metal_cluster_flags: Vec<bool>,
+}
+
+/// Maximum sequence-separation gap (`30 aa`) within a single `.p3d` template chain for merging
+/// sub-pocket spatial contact clusters of the same cofactor code (`P1-5`), preventing duplicate
+/// rows for one binding site (`81..118` + `125..128` -> `81..128`) while preserving distinct
+/// domain-level pockets on multi-domain chains.
+const SAME_TEMPLATE_COFACTOR_SPAN_MERGE_GAP: u16 = 30;
+
+fn push_verified_cofactor_span(
+    dst: &mut Vec<VerifiedHoloCofactor>,
+    code: CofactorCode,
+    span: Option<pvault_core::types::ConstructSpan1>,
+) {
+    if let Some(new_sp) = span {
+        for existing in dst.iter_mut() {
+            if existing.code != code {
+                continue;
+            }
+            if let Some(ex_sp) = existing.binding_span {
+                let lo = ex_sp.start_1based().min(new_sp.start_1based());
+                let hi = ex_sp.end_1based().max(new_sp.end_1based());
+                let gap = new_sp
+                    .start_1based()
+                    .saturating_sub(ex_sp.end_1based())
+                    .max(ex_sp.start_1based().saturating_sub(new_sp.end_1based()));
+                if gap <= SAME_TEMPLATE_COFACTOR_SPAN_MERGE_GAP {
+                    existing.binding_span =
+                        pvault_core::types::ConstructSpan1::from_raw_1based(lo, hi);
+                    return;
+                }
+            }
+        }
+    }
+    let entry = VerifiedHoloCofactor {
+        code,
+        binding_span: span,
+    };
+    if !dst.contains(&entry) {
+        dst.push(entry);
+    }
 }
 
 fn evaluate_cofactors_against_clusters(
@@ -485,6 +574,7 @@ fn evaluate_cofactors_against_clusters(
     gsh_guard: GshRedoxGuard,
 ) -> EvaluatedClusterFlags {
     let mut verified_cofactors = Vec::new();
+    let mut verified_cofactor_spans = Vec::new();
     let mut validated_cluster_flags = vec![false; profiles.len()];
     let mut validated_metal_cluster_flags = vec![false; profiles.len()];
     // INV-D2-PDB-HOLO-COORDINATION-4: track validated non-glycan organic ligands PER spatial
@@ -515,6 +605,11 @@ fn evaluate_cofactors_against_clusters(
                 if emit_code {
                     validated_cluster_flags[idx] = true;
                     matched_any = true;
+                    push_verified_cofactor_span(
+                        &mut verified_cofactor_spans,
+                        code,
+                        prof.binding_span,
+                    );
                 }
             }
         }
@@ -551,6 +646,11 @@ fn evaluate_cofactors_against_clusters(
                         validated_metal_cluster_flags[idx] = true;
                     }
                     matched_any = true;
+                    push_verified_cofactor_span(
+                        &mut verified_cofactor_spans,
+                        code,
+                        prof.binding_span,
+                    );
                 }
             }
             if matched_any && !verified_cofactors.contains(&code) {
@@ -562,6 +662,11 @@ fn evaluate_cofactors_against_clusters(
                 if prof.passes_heme() {
                     validated_cluster_flags[idx] = true;
                     matched_any = true;
+                    push_verified_cofactor_span(
+                        &mut verified_cofactor_spans,
+                        code,
+                        prof.binding_span,
+                    );
                 }
             }
             if matched_any && !verified_cofactors.contains(&code) {
@@ -572,6 +677,7 @@ fn evaluate_cofactors_against_clusters(
 
     EvaluatedClusterFlags {
         verified_cofactors,
+        verified_cofactor_spans,
         validated_cluster_flags,
         validated_metal_cluster_flags,
     }
@@ -678,6 +784,7 @@ fn validate_holo_chain_cofactors_filtered(
 ) -> ValidatedHoloCofactorResult {
     let mut out = ValidatedHoloCofactorResult {
         verified_cofactors: Vec::new(),
+        verified_cofactor_spans: Vec::new(),
         cofactor_pocket_mask: vec![false; construct_residues.len()],
         propagated_metal_cys_construct_indices: Vec::new(),
     };
@@ -703,6 +810,7 @@ fn validate_holo_chain_cofactors_filtered(
             for code in bio_cofactors {
                 if is_organic_non_heme_cofactor(code) && !out.verified_cofactors.contains(&code) {
                     out.verified_cofactors.push(code);
+                    push_verified_cofactor_span(&mut out.verified_cofactor_spans, code, None);
                 }
             }
         }
@@ -749,6 +857,7 @@ fn validate_holo_chain_cofactors_filtered(
         &mut out.cofactor_pocket_mask,
     );
     out.verified_cofactors = eval.verified_cofactors;
+    out.verified_cofactor_spans = eval.verified_cofactor_spans;
 
     // INV-D2-DISULFIDE-METAL-PRECEDENCE-1 + INV-3D-HOLO-COFACTOR-METAL-MASK-5:
     // On propagated templates (`is_propagated_template == true`), derive metal-coordinated `Cys`
@@ -1773,6 +1882,11 @@ fn merge_direct_inhibitor_cofactors(
                 prop.verified_cofactors.push(code);
             }
         }
+        for &entry in &direct.verified_cofactor_spans {
+            if !prop.verified_cofactor_spans.contains(&entry) {
+                prop.verified_cofactor_spans.push(entry);
+            }
+        }
         for (dst, &src) in prop
             .cofactor_pocket_mask
             .iter_mut()
@@ -2260,6 +2374,29 @@ fn merge_chain_ids_sorted(dst: &mut Vec<u32>, src: &[u32]) {
     dst.dedup();
 }
 
+#[inline]
+fn cofactor_binding_spans_overlap(
+    a: pvault_core::types::ConstructSpan1,
+    b: pvault_core::types::ConstructSpan1,
+) -> bool {
+    a.start_1based() <= b.end_1based() && b.start_1based() <= a.end_1based()
+}
+
+#[inline]
+fn merge_overlapping_binding_spans(
+    a: Option<pvault_core::types::ConstructSpan1>,
+    b: Option<pvault_core::types::ConstructSpan1>,
+) -> Option<pvault_core::types::ConstructSpan1> {
+    match (a, b) {
+        (Some(sa), Some(sb)) => pvault_core::types::ConstructSpan1::from_raw_1based(
+            sa.start_1based().min(sb.start_1based()),
+            sa.end_1based().max(sb.end_1based()),
+        ),
+        (Some(s), None) | (None, Some(s)) => Some(s),
+        (None, None) => None,
+    }
+}
+
 pub(crate) fn upsert_cofactor_annotation_canonical(
     cofactors: &mut Vec<crate::dto::CofactorAnnotationDto>,
     mut ann: crate::dto::CofactorAnnotationDto,
@@ -2268,15 +2405,29 @@ pub(crate) fn upsert_cofactor_annotation_canonical(
     ann.chain_ids.sort_unstable();
     ann.chain_ids.dedup();
     let group_opt = canonical_cofactor_chemical_group(&ann.label, ann.cofactor_class);
-    if let Some(existing_idx) = cofactors
-        .iter()
-        .position(|e| e.label == ann.label && e.cofactor_class == ann.cofactor_class)
-    {
+    // P1-5: When two `PdbHolo`/`Geometry3d` annotations on a single chain bind the same ligand
+    // in disjoint pockets (`binding_span` non-overlapping), keep separate per-pocket entries so
+    // domain cropping drops excised pockets accurately; otherwise merge/upgrade into the match.
+    let existing_idx_opt = cofactors.iter().position(|e| {
+        if e.label != ann.label || e.cofactor_class != ann.cofactor_class {
+            return false;
+        }
+        match (e.binding_span, ann.binding_span) {
+            (Some(sa), Some(sb)) if e.provenance == ann.provenance => {
+                cofactor_binding_spans_overlap(sa, sb)
+            }
+            _ => true,
+        }
+    });
+    if let Some(existing_idx) = existing_idx_opt {
         merge_chain_ids_sorted(&mut cofactors[existing_idx].chain_ids, &ann.chain_ids);
         if ann.provenance > cofactors[existing_idx].provenance {
             let upgraded = ann.provenance;
             cofactors[existing_idx].provenance = upgraded;
             cofactors[existing_idx].verified_3d = upgraded.is_verified_3d();
+            if ann.binding_span.is_some() {
+                cofactors[existing_idx].binding_span = ann.binding_span;
+            }
             if let Some(group) = group_opt {
                 let mut absorbed_ids = Vec::new();
                 for e in cofactors.iter() {
@@ -2294,6 +2445,11 @@ pub(crate) fn upsert_cofactor_annotation_canonical(
                             == Some(group))
                 });
             }
+        } else if ann.provenance == cofactors[existing_idx].provenance {
+            cofactors[existing_idx].binding_span = merge_overlapping_binding_spans(
+                cofactors[existing_idx].binding_span,
+                ann.binding_span,
+            );
         }
         return;
     }
@@ -2334,9 +2490,13 @@ pub(crate) fn upsert_cofactor_annotation_canonical(
     {
         if (ann.label.len(), ann.label.as_str()) < (existing.label.len(), existing.label.as_str()) {
             merge_chain_ids_sorted(&mut ann.chain_ids, &existing.chain_ids);
+            ann.binding_span =
+                merge_overlapping_binding_spans(ann.binding_span, existing.binding_span);
             *existing = ann;
         } else {
             merge_chain_ids_sorted(&mut existing.chain_ids, &ann.chain_ids);
+            existing.binding_span =
+                merge_overlapping_binding_spans(existing.binding_span, ann.binding_span);
         }
         return;
     }
@@ -2350,13 +2510,27 @@ pub(crate) fn upsert_cofactor_annotation_canonical(
 pub(crate) fn annotation_from_verified_3d_code(
     code: CofactorCode,
 ) -> Option<crate::dto::CofactorAnnotationDto> {
-    let cofactor_class = code.classify_cofactor()?;
+    annotation_from_verified_3d_entry(VerifiedHoloCofactor {
+        code,
+        binding_span: None,
+    })
+}
+
+/// Maps a localized [`VerifiedHoloCofactor`] into a [`crate::dto::CofactorAnnotationDto`]
+/// preserving its 3D coordinating pocket `binding_span` (`P1-5`).
+#[inline]
+#[must_use]
+pub(crate) fn annotation_from_verified_3d_entry(
+    entry: VerifiedHoloCofactor,
+) -> Option<crate::dto::CofactorAnnotationDto> {
+    let cofactor_class = entry.code.classify_cofactor()?;
     let provenance = crate::dto::CofactorProvenance::PdbHolo;
     Some(crate::dto::CofactorAnnotationDto {
-        label: code.as_str().to_owned(),
+        label: entry.code.as_str().to_owned(),
         cofactor_class,
         provenance,
         verified_3d: provenance.is_verified_3d(),
+        binding_span: entry.binding_span,
         chain_ids: Vec::new(),
     })
 }
@@ -2375,6 +2549,7 @@ pub(crate) fn annotation_from_cofactor_hint(
         cofactor_class,
         provenance,
         verified_3d: provenance.is_verified_3d(),
+        binding_span: None,
         chain_ids: Vec::new(),
     }
 }

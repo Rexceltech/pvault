@@ -18,7 +18,11 @@ pub(super) use self::diagnostics_view::{
 };
 #[cfg(test)]
 pub(super) use self::domain_cover::MultiDomainFitnessAccumulator;
-pub(crate) use self::domain_cover::{CachedDomainEvoEntry, compute_domain_cover_windows};
+#[cfg(test)]
+pub(crate) use self::domain_cover::ReferenceAccessionTier;
+pub(crate) use self::domain_cover::{
+    CachedDomainEvoEntry, compute_domain_cover_windows, is_flank_idr_or_sp_tm_overhang,
+};
 pub(crate) use self::frames::ExpressedPolypeptide;
 #[cfg(test)]
 pub(crate) use self::frames::MatureCargoView;
@@ -105,6 +109,7 @@ pub(super) struct ChainEvolutionaryAnd3dExtras {
     pub(super) aligned_query_cols: Option<Vec<Option<CentroidCol0>>>,
     pub(super) domain_evo_cache: Vec<CachedDomainEvoEntry>,
     pub(super) extra_verified_3d_cofactors: Vec<CofactorCode>,
+    pub(super) extra_verified_3d_cofactor_spans: Vec<holo_propagate::VerifiedHoloCofactor>,
     pub(super) extra_cofactor_pocket_mask: Option<FrameMask<Construct>>,
 }
 
@@ -156,21 +161,6 @@ impl ChainAuditExecutionMode {
             Self::AmbiguousSequenceShortCircuit => 4,
         }
     }
-
-    #[inline]
-    pub(crate) const fn short_circuit_n_degron_reason(self) -> &'static str {
-        match self {
-            Self::AmbiguousSequenceShortCircuit => {
-                "Skipped: sequence contains excessive ambiguous residues (X/B/Z/J/O)."
-            }
-            Self::TooShortPeptideShortCircuit => {
-                "Skipped: ultra-short peptide (< 10 aa) is below the minimum polypeptide length for globular protein auditing."
-            }
-            Self::NucleotideLikeShortCircuit | Self::FullProtein | Self::ShortPeptide1dOnly => {
-                "Skipped: sequence appears to be untranslated nucleotides."
-            }
-        }
-    }
 }
 
 pub(crate) struct PrecomputedChainSpine {
@@ -182,6 +172,7 @@ pub(crate) struct PrecomputedChainSpine {
     pub(super) interchain_disulfide_mask: FrameMask<Construct>,
     pub(super) cofactor_pocket_mask: FrameMask<Construct>,
     pub(super) verified_3d_cofactors: Vec<CofactorCode>,
+    pub(super) verified_3d_cofactor_spans: Vec<holo_propagate::VerifiedHoloCofactor>,
     pub(super) has_shared_3d_co_complex: bool,
 }
 
@@ -196,6 +187,7 @@ impl PrecomputedChainSpine {
             interchain_disulfide_mask: FrameMask::falses(seq_len),
             cofactor_pocket_mask: FrameMask::falses(seq_len),
             verified_3d_cofactors: Vec::new(),
+            verified_3d_cofactor_spans: Vec::new(),
             has_shared_3d_co_complex: false,
         }
     }
@@ -246,22 +238,17 @@ pub(crate) struct SingleChainAuditInput<'a> {
     pub(super) is_multi_copy_expressed_class: bool,
 }
 
-/// Builds a consistent short-circuit [`ChainViabilityDto`] for a `NUCLEOTIDE_LIKE_SEQUENCE` or
-/// `AMBIGUOUS_RESIDUE_SEQUENCE` chain with zero `\u0000` NUL bytes, non-misleading N-degron
-/// recommendation, and aligned `expressed_pi == mature_pi == active_pi == 0.0`
-/// (`INV-W2A-NUCLEOTIDE-SHORT-CIRCUIT-5`, `INV-W1A-X-GUARD-3LAYER-2`).
+/// Builds a consistent short-circuit [`ChainViabilityDto`] for a `TOO_SHORT_PEPTIDE`,
+/// `NUCLEOTIDE_LIKE_SEQUENCE`, or `AMBIGUOUS_RESIDUE_SEQUENCE` chain with `None` for all four
+/// biophysical sub-audits (`cleavage_profile`, `buffer_audit`, `boundary_cap_audit`,
+/// `soluble_core_crop`), eliminating synthetic `active_pi = 7.0` / `IsoelectricCrash` /
+/// `NDegronStabilityTier::Stable` artifacts (`INV-W2A-NUCLEOTIDE-SHORT-CIRCUIT-5`,
+/// `INV-W1A-X-GUARD-3LAYER-2`, `P1-9`).
 pub(crate) fn build_short_circuit_chain_dto(
     idx: usize,
     chain: &ParsedFastaChain,
     mode: ChainAuditExecutionMode,
 ) -> ChainViabilityDto {
-    let empty_poly = PolypeptideSlice::full_length(&[]);
-    let mut cleavage_profile = pvault_core::biophysics::evaluate_cleavage_and_mature_profile(
-        empty_poly,
-        ConstructCompartmentIntent::Cytosolic,
-    );
-    mode.short_circuit_n_degron_reason()
-        .clone_into(&mut cleavage_profile.mature_n_degron.recommendation);
     ChainViabilityDto {
         chain_id: u32::try_from(idx + 1).unwrap_or(1),
         identical_to_chain_id: None,
@@ -294,13 +281,11 @@ pub(crate) fn build_short_circuit_chain_dto(
         compartment_hints: Vec::new(),
         cofactors: Vec::new(),
         backup_orthologs: Vec::new(),
-        cleavage_profile,
-        buffer_audit: IsoelectricBufferAuditDto::default(),
+        cleavage_profile: None,
+        buffer_audit: None,
         cropped_buffer_audit: None,
-        boundary_cap_audit: pvault_core::biophysics::evaluate_terminal_boundary_caps(
-            empty_poly, 0, 0,
-        ),
-        soluble_core_crop: pvault_core::biophysics::compute_soluble_core_crop(empty_poly),
+        boundary_cap_audit: None,
+        soluble_core_crop: None,
         domains: Vec::new(),
         template_mutations: Vec::new(),
         putative_nglyc_positions: Vec::new(),
@@ -539,6 +524,7 @@ fn apply_composite_domain_3d_outcome(
     evo_3d.raw_tail_exposed_free_cysteines = composite.raw_tail_exposed_free_cysteines;
     evo_3d.raw_tail_buried_free_cysteines_count = composite.raw_tail_buried_free_cysteines_count;
     evo_3d.extra_verified_3d_cofactors = composite.verified_3d_cofactors;
+    evo_3d.extra_verified_3d_cofactor_spans = composite.verified_3d_cofactor_spans;
     evo_3d.extra_cofactor_pocket_mask = Some(composite.cofactor_pocket_mask);
     evo_3d.pross_outcome = composite.pross_outcome;
     evo_3d.serp_outcome = composite.serp_outcome;
@@ -883,20 +869,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let expressed_poly = ExpressedPolypeptide::from_parsed_chain(input.expressed_chain);
         let frame = CargoToExpressedFrame::from_fusion(input.builtin_fusion, expressed_poly.len());
         let spine = input.spine;
-        let raw_expressed_sp_override = if frame.is_shifted() {
-            SignalPeptideOverride::Predicted
-        } else {
-            spine.core.sp_override
-        };
-        let expressed_sp_ctx = frame.is_shifted().then(|| {
-            extract_expressed_sp_context(
-                expressed_poly.as_slice(),
-                raw_expressed_sp_override,
-                &chain.residues,
-                spine.core.sp_override,
-                frame,
-            )
-        });
+        let (raw_expressed_sp_override, expressed_sp_ctx) =
+            resolve_expressed_sp_override_and_ctx(expressed_poly, chain, spine, frame);
         let (domain_cover, annotations, raw_cofactor_hints) =
             self.resolve_chain_cover_and_annotations(input);
         let target_cid = input
@@ -957,6 +931,15 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             cargo_cleavage_opts,
             evo_crop_ctx,
         );
+        let mut annotations = annotations;
+        clear_unanchored_unaligned_annotations(
+            input,
+            &evo_crop.evo_3d.clade_outcome,
+            &mut annotations,
+        );
+        let target_cid = input
+            .forced_cid
+            .or_else(|| annotations.cluster_id.and_then(ClusterId::new));
         self.finalize_single_chain_after_evo_crop(
             input,
             target_cid,
@@ -974,7 +957,53 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             },
         )
     }
+}
 
+/// Resolves expressed-frame SP override and optional fusion-shifted SP context (`INV-SEAM-1`).
+fn resolve_expressed_sp_override_and_ctx(
+    expressed_poly: ExpressedPolypeptide<'_>,
+    chain: &ParsedFastaChain,
+    spine: &PrecomputedChainSpine,
+    frame: CargoToExpressedFrame,
+) -> (SignalPeptideOverride, Option<ExpressedSpContext>) {
+    let raw_expressed_sp_override = if frame.is_shifted() {
+        SignalPeptideOverride::Predicted
+    } else {
+        spine.core.sp_override
+    };
+    let expressed_sp_ctx = frame.is_shifted().then(|| {
+        extract_expressed_sp_context(
+            expressed_poly.as_slice(),
+            raw_expressed_sp_override,
+            &chain.residues,
+            spine.core.sp_override,
+            frame,
+        )
+    });
+    (raw_expressed_sp_override, expressed_sp_ctx)
+}
+
+/// Clears unanchored cluster/accession annotations when clade alignment rejected the candidate as
+/// an unaligned mismatch (`P1-6`).
+fn clear_unanchored_unaligned_annotations(
+    input: &SingleChainAuditInput<'_>,
+    clade_outcome: &CladeEvalOutcome,
+    annotations: &mut ChainVaultAnnotations,
+) {
+    let is_explicitly_anchored = input.forced_cid.is_some()
+        || input.exact_member_anchor.is_some()
+        || input.seeded_unique_member_sid.is_some();
+    if !is_explicitly_anchored
+        && matches!(clade_outcome, CladeEvalOutcome::UnalignedMismatch { .. })
+    {
+        annotations.cluster_id = None;
+        annotations.family_name = None;
+        annotations.matched_seq_id = None;
+        annotations.matched_accession = None;
+    }
+}
+
+impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     fn resolve_upstream_signal_peptide_and_bio(
         self,
         input: &SingleChainAuditInput<'_>,
@@ -1940,7 +1969,10 @@ fn validate_optional_batch_and_dms_inputs(
             );
         }
         for (idx, raw) in seqs.iter().enumerate() {
-            let _ = pvault_core::epistasis::parse_labeled_construct_sequence(raw.as_ref(), idx)?;
+            let _ = pvault_core::epistasis::parse_labeled_construct_sequence_tolerant(
+                raw.as_ref(),
+                idx,
+            )?;
         }
     }
     if let Some(span) = query.dms_span {

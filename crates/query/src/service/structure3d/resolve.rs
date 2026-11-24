@@ -201,6 +201,64 @@ fn ratio_pct_u8(num: u32, den: u32) -> u8 {
     u8::try_from(((num.saturating_mul(100)) / den).min(100)).unwrap_or(100)
 }
 
+/// Provable upper bound on target coverage percentage (`min(construct_len, span_len) * 100 / span_len`)
+/// for branch-and-bound `TemplateRankKey` lower-bound keys (`lb_key <= exact_key`, `P0-3a`).
+#[inline]
+#[must_use]
+pub fn optimistic_target_cov_pct(span_len: u32, construct_len: u32) -> u8 {
+    if span_len == 0 {
+        return 0;
+    }
+    ratio_pct_u8(construct_len.min(span_len), span_len)
+}
+
+/// Coarse target-coverage completeness tier preventing crystallization-fusion host chains
+/// (e.g., 400-aa GPCR-T4L `4WTV_A`, `cov_target = 42%`) from outranking standalone experimental
+/// structures (`3FI5_A`, `cov_target = 100%`) (`P0-3a`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TargetCompletenessTier {
+    /// Target chain is predominantly covered by the query (`cov_target >= 70%`).
+    StandaloneMatch = 0,
+    /// Query covers `< 70%` of a larger fusion host or multi-domain target chain.
+    PartialOrFusionHost = 1,
+}
+
+impl TargetCompletenessTier {
+    #[inline]
+    #[must_use]
+    pub const fn from_pct(cov_target_pct: u8) -> Self {
+        if cov_target_pct >= 70 {
+            Self::StandaloneMatch
+        } else {
+            Self::PartialOrFusionHost
+        }
+    }
+}
+
+/// Bidirectional completeness tier preferring full-length experimental templates (`min(cov_q, cov_t) >= 80%`,
+/// e.g., exact WT NMR `1XQ8_A` at `100%/100%` or high-res crystal `1HZN_A` at `84%/100%`) over
+/// partial-coverage fragments/fibrils (`9IC7_n` at `70%`) strictly within the same
+/// experimental/predicted class (`P1-4`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BidirectionalCompleteTier {
+    FullBidirectional = 0,
+    PartialCoverage = 1,
+}
+
+impl BidirectionalCompleteTier {
+    #[inline]
+    #[must_use]
+    pub const fn from_min_pct(min_bidir_cov_pct: u8) -> Self {
+        if min_bidir_cov_pct >= 80 {
+            Self::FullBidirectional
+        } else {
+            Self::PartialCoverage
+        }
+    }
+}
+
 #[inline]
 fn is_nucleoside_cation_support_ligand(code: CofactorCode) -> bool {
     matches!(
@@ -271,13 +329,23 @@ fn classify_experimental_holo_priority(is_exp: bool, codes: &[CofactorCode]) -> 
 
 /// Deterministic, dimensionally homogeneous lexicographic priority key for 3D structural template
 /// selection across `.p3d` join resolution, construct audits, and Stage-5 structural fallback
-/// (`INV-3D-TEMPLATE-TIER-RANK-1`).
+/// (`INV-3D-TEMPLATE-TIER-RANK-1`, `P0-3a`, `P1-4`).
 ///
-/// Lower keys compare better.
+/// Lower keys compare better. `is_predicted` precedes `target_completeness_tier` and
+/// `bidirectional_complete_tier` so experimental structures (including multi-domain PDBs matching
+/// isolated single-domain constructs or 78% NMR `2KQP`) strictly outrank predicted AFDB models,
+/// while standalone experimental templates (`3FI5_A`) beat crystallization fusions (`4WTV_A`) and
+/// full-length experimental templates (`1XQ8_A`) beat partial-coverage fibrils (`9IC7_n`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TemplateRankKey {
     pub identity_tier: TemplateIdentityTier,
     pub coverage_tier: TemplateCoverageTier,
+    /// `false` (`0`) for experimental PDB/EM/NMR structures; `true` (`1`) for predicted models (`INV-3D-TEMPLATE-TIER-RANK-1`).
+    pub is_predicted: bool,
+    /// Standalone match (`cov_target >= 70%`) ahead of larger fusion/multi-domain hosts (`P0-3a`).
+    pub target_completeness_tier: TargetCompletenessTier,
+    /// Full bidirectional match (`min(eff_cov, cov_target) >= 85%`) ahead of partial fragments (`P1-4`).
+    pub bidirectional_complete_tier: BidirectionalCompleteTier,
     pub accuracy_tier: StructuralAccuracyTier,
     /// `false` (`0`) for experimental holo structures carrying non-salt physiological cofactors
     /// (heme, Fe-S, organic coenzymes/cosubstrates, or nucleotide-chelated catalytic cations);
@@ -291,6 +359,8 @@ pub struct TemplateRankKey {
     pub not_any_bio_holo: bool,
     /// Dataset priority (`WwPdb (0) < AfdbSwissProt (1) < ...`).
     pub source_rank: u8,
+    /// Higher bidirectional `min(eff_cov, cov_target)` preferred within equal tier & resolution.
+    pub neg_min_bidir_cov_pct: core::cmp::Reverse<u8>,
     /// Higher effective coverage preferred within equal tier & resolution.
     pub neg_cov_pct: core::cmp::Reverse<u8>,
     /// Higher exact 1D identity preferred within equal tier, resolution & coverage.
@@ -314,6 +384,7 @@ impl TemplateRankKey {
         p3d_view: &P3dPinnedIndexView<'_>,
         pct_id_1d: u8,
         effective_cov_pct: u8,
+        cov_target_pct: u8,
     ) -> Self {
         let c_idx = cid.get() as usize;
         let soa = p3d_view.soa_3d();
@@ -342,14 +413,20 @@ impl TemplateRankKey {
         };
         let clamped_id = pct_id_1d.min(100);
         let clamped_cov = effective_cov_pct.min(100);
+        let clamped_target = cov_target_pct.min(100);
+        let min_bidir = clamped_cov.min(clamped_target);
         Self {
             identity_tier: TemplateIdentityTier::from_pct_id(clamped_id),
             coverage_tier: TemplateCoverageTier::from_pct(clamped_cov),
+            is_predicted: !is_exp,
+            target_completeness_tier: TargetCompletenessTier::from_pct(clamped_target),
+            bidirectional_complete_tier: BidirectionalCompleteTier::from_min_pct(min_bidir),
             accuracy_tier,
             not_physiological_organic_holo,
             resolution_hundredths_key,
             not_any_bio_holo,
             source_rank: src.priority_rank(),
+            neg_min_bidir_cov_pct: core::cmp::Reverse(min_bidir),
             neg_cov_pct: core::cmp::Reverse(clamped_cov),
             neg_pct_id_1d: core::cmp::Reverse(clamped_id),
             secondary_quality_key,
@@ -370,8 +447,9 @@ impl TemplateRankKey {
     }
 
     /// Target-accession-aware sibling of [`Self::from_p3d_join_entry`]: when `target` is `Some`
-    /// and the chain carries `PV3DREF1` segments, scores coverage by `effective_target_atom_len`
-    /// (sum of all segments for the target accession, excluding foreign fused partners).
+    /// and the chain carries `PV3DREF1` segments, scores query coverage by `effective_target_atom_len`
+    /// and target completeness against full `chain_entry.span_len` so standalone templates beat
+    /// larger crystallization-fusion hosts (`P0-3a`).
     #[inline]
     #[must_use]
     pub fn from_p3d_join_entry_with_target(
@@ -395,7 +473,11 @@ impl TemplateRankKey {
             Some(tl) => ratio_pct_u8(u32::from(eff_len), u32::from(tl)),
             None => 100,
         };
-        Self::from_p3d_chain_in_view(entry.chain_id, p3d_view, pct_id_1d, cov_pct)
+        let chain_span_len = p3d_view
+            .chain_entry(entry.chain_id)
+            .map_or(u32::from(entry.chain_atom_len), |c| u32::from(c.span_len));
+        let cov_target_pct = ratio_pct_u8(u32::from(eff_len), chain_span_len);
+        Self::from_p3d_chain_in_view(entry.chain_id, p3d_view, pct_id_1d, cov_pct, cov_target_pct)
     }
 
     /// Constructs a `TemplateRankKey` for a Stage-5 [`P3dStructuralSearchHitDto`], consulting
@@ -406,14 +488,18 @@ impl TemplateRankKey {
         hit: &P3dStructuralSearchHitDto,
         p3d_view: Option<&P3dPinnedIndexView<'_>>,
         effective_cov_pct: u8,
+        cov_target_pct: u8,
     ) -> Self {
         let view_cid = p3d_view
             .and_then(|v| P3dChainId::new(hit.chain_id).filter(|&c| v.chain_entry(c).is_some()));
         let clamped_id = hit.pct_id_1d.min(100);
         let clamped_cov = effective_cov_pct.min(100);
+        let clamped_target = cov_target_pct.min(100);
+        let min_bidir = clamped_cov.min(clamped_target);
         let neg_tm_milli = quantize_neg_tm_milli(hit.tm_score);
         if let (Some(v), Some(cid)) = (p3d_view, view_cid) {
-            let mut key = Self::from_p3d_chain_in_view(cid, v, clamped_id, clamped_cov);
+            let mut key =
+                Self::from_p3d_chain_in_view(cid, v, clamped_id, clamped_cov, clamped_target);
             key.neg_tm_milli = neg_tm_milli;
             return key;
         }
@@ -440,11 +526,15 @@ impl TemplateRankKey {
         Self {
             identity_tier: TemplateIdentityTier::from_pct_id(clamped_id),
             coverage_tier: TemplateCoverageTier::from_pct(clamped_cov),
+            is_predicted: !is_exp,
+            target_completeness_tier: TargetCompletenessTier::from_pct(clamped_target),
+            bidirectional_complete_tier: BidirectionalCompleteTier::from_min_pct(min_bidir),
             accuracy_tier,
             not_physiological_organic_holo: true,
             resolution_hundredths_key,
             not_any_bio_holo: true,
             source_rank,
+            neg_min_bidir_cov_pct: core::cmp::Reverse(min_bidir),
             neg_cov_pct: core::cmp::Reverse(clamped_cov),
             neg_pct_id_1d: core::cmp::Reverse(clamped_id),
             secondary_quality_key,
@@ -454,13 +544,14 @@ impl TemplateRankKey {
     }
 
     /// Constructs a `TemplateRankKey` from an already-loaded [`PrecomputedCluster3d`] and its
-    /// projected construct `(pct_id_1d, effective_cov_pct)`.
+    /// projected construct `(pct_id_1d, effective_cov_pct, cov_target_pct)`.
     #[inline]
     #[must_use]
     pub fn from_precomputed_3d(
         p3d_ctx: &PrecomputedCluster3d,
         pct_id_1d: u8,
         effective_cov_pct: u8,
+        cov_target_pct: u8,
     ) -> Self {
         let src = p3d_ctx
             .resolved_3d
@@ -490,14 +581,20 @@ impl TemplateRankKey {
         let chain_id = chain_id.get();
         let clamped_id = pct_id_1d.min(100);
         let clamped_cov = effective_cov_pct.min(100);
+        let clamped_target = cov_target_pct.min(100);
+        let min_bidir = clamped_cov.min(clamped_target);
         Self {
             identity_tier: TemplateIdentityTier::from_pct_id(clamped_id),
             coverage_tier: TemplateCoverageTier::from_pct(clamped_cov),
+            is_predicted: !is_exp,
+            target_completeness_tier: TargetCompletenessTier::from_pct(clamped_target),
+            bidirectional_complete_tier: BidirectionalCompleteTier::from_min_pct(min_bidir),
             accuracy_tier,
             not_physiological_organic_holo,
             resolution_hundredths_key,
             not_any_bio_holo,
             source_rank: src.priority_rank(),
+            neg_min_bidir_cov_pct: core::cmp::Reverse(min_bidir),
             neg_cov_pct: core::cmp::Reverse(clamped_cov),
             neg_pct_id_1d: core::cmp::Reverse(clamped_id),
             secondary_quality_key,

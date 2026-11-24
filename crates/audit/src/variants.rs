@@ -22,10 +22,13 @@ pub(super) fn synthesize_chain_variant_panel(
     raw_residues: &[Residue],
     chain: &ChainViabilityDto,
 ) -> Vec<SynthesizedConstructVariantDto> {
+    let Some(crop) = chain.soluble_core_crop.as_ref() else {
+        return Vec::new();
+    };
     synthesize_variant_panel_from_components(
         &chain.header,
         raw_residues,
-        &chain.soluble_core_crop,
+        crop,
         chain.surface_audit.as_ref(),
         chain.construct_rescue.as_ref(),
     )
@@ -186,87 +189,38 @@ fn classify_masked_slice_buffer_zone(
 #[derive(Copy, Clone, Debug)]
 struct VariantColloidalGate {
     base: VariantBaseSpan,
-    enforce_base_non_crash: bool,
     enforce_mature_non_crash: bool,
 }
 
 impl VariantColloidalGate {
     fn resolve(ctx: &VariantSynthesisContext<'_>, base: VariantBaseSpan) -> Self {
-        let (base_s0, base_e0) =
-            VariantBaseSpan::slice_range_0based(base.span, ctx.raw_residues.len());
-        let base_verdict = classify_masked_slice_buffer_zone(
-            &ctx.raw_residues[base_s0..base_e0],
+        let (mat_s0, mat_e0) =
+            VariantBaseSpan::slice_range_0based(base.mature_biophys_span, ctx.raw_residues.len());
+        let mature_verdict = classify_masked_slice_buffer_zone(
+            &ctx.raw_residues[mat_s0..mat_e0],
             base.non_titratable_cys_masked,
         );
-        let enforce_base_non_crash = if base.is_cropped {
-            base_verdict != BufferZoneVerdict::IsoelectricCrash
+        let enforce_mature_non_crash = if base.is_cropped {
+            mature_verdict != BufferZoneVerdict::IsoelectricCrash
         } else {
-            base_verdict != BufferZoneVerdict::IsoelectricCrash
+            mature_verdict != BufferZoneVerdict::IsoelectricCrash
                 || ctx
                     .authoritative_baseline_verdict
                     .is_some_and(|v| v != BufferZoneVerdict::IsoelectricCrash)
         };
-        let enforce_mature_non_crash = if base.mature_biophys_span == base.span {
-            false
-        } else {
-            let (mat_s0, mat_e0) = VariantBaseSpan::slice_range_0based(
-                base.mature_biophys_span,
-                ctx.raw_residues.len(),
-            );
-            mat_e0 > mat_s0
-                && classify_masked_slice_buffer_zone(
-                    &ctx.raw_residues[mat_s0..mat_e0],
-                    base.non_titratable_cys_masked,
-                ) != BufferZoneVerdict::IsoelectricCrash
-        };
         Self {
             base,
-            enforce_base_non_crash,
             enforce_mature_non_crash,
         }
     }
 
     /// Returns `true` iff `entry` does not induce a pH 7.40 `BufferZoneVerdict::IsoelectricCrash`
-    /// on either the synthesized `base.span` frame (matching `coherence.rs` Rule 5) or a distinct
-    /// cleaved mature biological core frame (`base.mature_biophys_span`).
-    fn accepts_mutagenic_variant(
-        &self,
-        entry: &SynthesizedConstructVariantDto,
-        variant_residues: &[Residue],
-    ) -> bool {
-        if self.enforce_base_non_crash
+    /// on the mature biological core frame (`base.mature_biophys_span`, matching `coherence.rs`
+    /// Rule 5 and Oracle #20 lockstep).
+    fn accepts_mutagenic_variant(&self, entry: &SynthesizedConstructVariantDto) -> bool {
+        !(self.enforce_mature_non_crash
             && classify_buffer_zone_ph74(entry.isoelectric_point, entry.net_charge_ph74)
-                == BufferZoneVerdict::IsoelectricCrash
-        {
-            return false;
-        }
-        if self.enforce_mature_non_crash {
-            let rel_s0 = usize::from(
-                self.base
-                    .mature_biophys_span
-                    .start_1based()
-                    .saturating_sub(self.base.span.start_1based()),
-            )
-            .min(variant_residues.len());
-            let rel_e0 = usize::from(
-                self.base
-                    .mature_biophys_span
-                    .end_1based()
-                    .saturating_sub(self.base.span.start_1based())
-                    .saturating_add(1),
-            )
-            .min(variant_residues.len())
-            .max(rel_s0);
-            if rel_e0 > rel_s0
-                && classify_masked_slice_buffer_zone(
-                    &variant_residues[rel_s0..rel_e0],
-                    self.base.non_titratable_cys_masked,
-                ) == BufferZoneVerdict::IsoelectricCrash
-            {
-                return false;
-            }
-        }
-        true
+                == BufferZoneVerdict::IsoelectricCrash)
     }
 }
 
@@ -375,11 +329,20 @@ pub fn synthesize_variant_panel_with_context(
     }
     let full_poly =
         pvault_core::types::PolypeptideSlice::with_termini(raw_residues, ctx.raw_termini);
-    let wt_gravy = BiophysicsSummaryDto::from_polypeptide(full_poly).gravy;
     let full_end = u16::try_from(raw_residues.len()).unwrap_or(u16::MAX).max(1);
     let Some(full_span) = ConstructSpan1::from_raw_1based(1, full_end) else {
         return Vec::new();
     };
+    let wt_mature_span = ctx
+        .cleaved_mature_span
+        .and_then(|ms| intersect_construct_spans(full_span, ms))
+        .unwrap_or(full_span);
+    let (wt_s0, wt_e0) = VariantBaseSpan::slice_range_0based(wt_mature_span, raw_residues.len());
+    let wt_mature_poly = (wt_e0 > wt_s0)
+        .then(|| full_poly.subslice(wt_s0..wt_e0))
+        .flatten()
+        .unwrap_or(full_poly);
+    let wt_gravy = BiophysicsSummaryDto::from_polypeptide(wt_mature_poly).gravy;
     let base = VariantBaseSpan::resolve(ctx, full_span, full_poly);
     let colloidal_gate = VariantColloidalGate::resolve(ctx, base);
     let mut panel = Vec::with_capacity(5);
@@ -472,6 +435,7 @@ fn append_cropped_core_variant(
         },
         rationale,
         crop_span: base.span,
+        mature_biophys_span: base.mature_biophys_span,
         mutations_applied: Vec::new(),
         predicted_delta_sap_8a: 0.0,
         remaining_exposed_free_cys: rem_cys,
@@ -517,7 +481,12 @@ fn append_cys_scrubbed_variant(
     if muts.is_empty() {
         return;
     }
-    let rem_exposed = count_remaining_exposed_cys_in_span(ctx.surface_audit, base.span, &mutated);
+    let rem_exposed = count_remaining_exposed_cys_in_span(
+        ctx.surface_audit,
+        base.span,
+        base.mature_biophys_span,
+        &mutated,
+    );
     let span_suffix = if base.is_cropped {
         format!(
             " Composed onto recommended core boundaries {}..={}.",
@@ -537,13 +506,14 @@ fn append_cys_scrubbed_variant(
             muts.len()
         ),
         crop_span: base.span,
+        mature_biophys_span: base.mature_biophys_span,
         mutations_applied: muts,
         predicted_delta_sap_8a: 0.0,
         remaining_exposed_free_cys: rem_exposed,
         non_titratable_cys_masked: base.non_titratable_cys_masked,
         variant_slice: pvault_core::types::PolypeptideSlice::with_termini(&mutated, base.termini),
     });
-    if colloidal_gate.accepts_mutagenic_variant(&entry, &mutated) {
+    if colloidal_gate.accepts_mutagenic_variant(&entry) {
         panel.push(entry);
     }
 }
@@ -559,15 +529,17 @@ struct ProssSerpVariantCtx<'a> {
 
 fn count_remaining_exposed_cys_in_span(
     surface_audit: Option<&ChainSurfaceAuditDto>,
-    span: ConstructSpan1,
+    variant_span: ConstructSpan1,
+    mature_span: ConstructSpan1,
     variant_seq: &[Residue],
 ) -> usize {
-    let s1 = span.start_1based();
+    let s1 = variant_span.start_1based();
     surface_audit.map_or(0usize, |s| {
         s.exposed_free_cysteines
             .iter()
             .filter(|c| {
-                span.contains(c.residue_1based)
+                mature_span.contains(c.residue_1based)
+                    && variant_span.contains(c.residue_1based)
                     && variant_seq
                         .get(usize::from(c.residue_1based.get() - s1))
                         .is_some_and(|&r| r == Residue::C)
@@ -610,18 +582,20 @@ fn build_gated_pross_variant(
         label,
         rationale: rationale.to_owned(),
         crop_span: base.span,
+        mature_biophys_span: base.mature_biophys_span,
         mutations_applied: muts.clone(),
         predicted_delta_sap_8a: dsap,
         remaining_exposed_free_cys: count_remaining_exposed_cys_in_span(
             ctx.surface_audit,
             base.span,
+            base.mature_biophys_span,
             &seq,
         ),
         non_titratable_cys_masked: base.non_titratable_cys_masked,
         variant_slice: pvault_core::types::PolypeptideSlice::with_termini(&seq, base.termini),
     });
     ctx.colloidal_gate
-        .accepts_mutagenic_variant(&entry, &seq)
+        .accepts_mutagenic_variant(&entry)
         .then_some((entry, muts))
 }
 
@@ -639,16 +613,12 @@ fn append_pross_variants(
     if in_core.is_empty() {
         return;
     }
-    let (base_s0, base_e0) = VariantBaseSpan::slice_range_0based(base.span, ctx.raw_residues.len());
-    let base_slice = &ctx.raw_residues[base_s0..base_e0];
-    let secondary_mature = (base.mature_biophys_span != base.span).then(|| {
-        let (mat_s0, mat_e0) =
-            VariantBaseSpan::slice_range_0based(base.mature_biophys_span, ctx.raw_residues.len());
-        &ctx.raw_residues[mat_s0..mat_e0]
-    });
+    let (mat_s0, mat_e0) =
+        VariantBaseSpan::slice_range_0based(base.mature_biophys_span, ctx.raw_residues.len());
+    let mature_slice = &ctx.raw_residues[mat_s0..mat_e0];
     let cons_filtered = crate::surface_and_rescue::filter_pross_proposals_colloidal_safe_dual(
-        base_slice,
-        secondary_mature,
+        mature_slice,
+        None,
         base.non_titratable_cys_masked,
         &in_core,
         3,
@@ -673,8 +643,8 @@ fn append_pross_variants(
 
     if in_core.len() >= 4 {
         let agg_filtered = crate::surface_and_rescue::filter_pross_proposals_colloidal_safe_dual(
-            base_slice,
-            secondary_mature,
+            mature_slice,
+            None,
             base.non_titratable_cys_masked,
             &in_core,
             8,
@@ -739,15 +709,12 @@ fn append_serp_variant(
         return;
     }
     let (s0, e0) = VariantBaseSpan::slice_range_0based(base.span, ctx.raw_residues.len());
-    let base_slice = &ctx.raw_residues[s0..e0];
-    let secondary_mature = (base.mature_biophys_span != base.span).then(|| {
-        let (mat_s0, mat_e0) =
-            VariantBaseSpan::slice_range_0based(base.mature_biophys_span, ctx.raw_residues.len());
-        &ctx.raw_residues[mat_s0..mat_e0]
-    });
+    let (mat_s0, mat_e0) =
+        VariantBaseSpan::slice_range_0based(base.mature_biophys_span, ctx.raw_residues.len());
+    let mature_slice = &ctx.raw_residues[mat_s0..mat_e0];
     let (safe_patches, _) = crate::surface_and_rescue::filter_serp_patches_colloidal_safe_dual(
-        base_slice,
-        secondary_mature,
+        mature_slice,
+        None,
         base.non_titratable_cys_masked,
         &in_core_patches,
         1,
@@ -788,11 +755,13 @@ fn append_serp_variant(
                 chosen_patch.motif
             ),
             crop_span: base.span,
+            mature_biophys_span: base.mature_biophys_span,
             mutations_applied: serp_muts,
             predicted_delta_sap_8a: 0.0,
             remaining_exposed_free_cys: count_remaining_exposed_cys_in_span(
                 ctx.surface_audit,
                 base.span,
+                base.mature_biophys_span,
                 &serp_seq,
             ),
             non_titratable_cys_masked: base.non_titratable_cys_masked,
@@ -801,10 +770,7 @@ fn append_serp_variant(
                 base.termini,
             ),
         });
-        if ctx
-            .colloidal_gate
-            .accepts_mutagenic_variant(&entry, &serp_seq)
-        {
+        if ctx.colloidal_gate.accepts_mutagenic_variant(&entry) {
             panel.push(entry);
         }
     }
@@ -861,6 +827,7 @@ struct VariantEntrySpec<'a> {
     label: &'a str,
     rationale: String,
     crop_span: ConstructSpan1,
+    mature_biophys_span: ConstructSpan1,
     mutations_applied: Vec<VariantMutationDto>,
     predicted_delta_sap_8a: f32,
     remaining_exposed_free_cys: usize,
@@ -869,11 +836,27 @@ struct VariantEntrySpec<'a> {
 }
 
 fn build_synthesized_variant_entry(spec: VariantEntrySpec<'_>) -> SynthesizedConstructVariantDto {
-    let bio = BiophysicsSummaryDto::from_polypeptide(spec.variant_slice);
-    let (isoelectric_point, net_charge_ph74) = masked_pi_and_net_charge_ph74(
-        spec.variant_slice.residues(),
-        spec.non_titratable_cys_masked,
-    );
+    let rel_s0 = usize::from(
+        spec.mature_biophys_span
+            .start_1based()
+            .saturating_sub(spec.crop_span.start_1based()),
+    )
+    .min(spec.variant_slice.len());
+    let rel_e0 = usize::from(
+        spec.mature_biophys_span
+            .end_1based()
+            .saturating_sub(spec.crop_span.start_1based())
+            .saturating_add(1),
+    )
+    .min(spec.variant_slice.len())
+    .max(rel_s0);
+    let mature_poly = (rel_e0 > rel_s0)
+        .then(|| spec.variant_slice.subslice(rel_s0..rel_e0))
+        .flatten()
+        .unwrap_or(spec.variant_slice);
+    let bio = BiophysicsSummaryDto::from_polypeptide(mature_poly);
+    let (isoelectric_point, net_charge_ph74) =
+        masked_pi_and_net_charge_ph74(mature_poly.residues(), spec.non_titratable_cys_masked);
     let sequence: String = spec
         .variant_slice
         .residues()
@@ -899,11 +882,14 @@ fn build_synthesized_variant_entry(spec: VariantEntrySpec<'_>) -> SynthesizedCon
         spec.crop_span.start_1based(),
         spec.crop_span.end_1based(),
     );
+    let mature_span =
+        (spec.mature_biophys_span != spec.crop_span).then_some(spec.mature_biophys_span);
     SynthesizedConstructVariantDto {
         variant_id: spec.variant_id.to_owned(),
         label: spec.label.to_owned(),
         rationale: spec.rationale,
         crop_span: spec.crop_span,
+        mature_span,
         mutations_applied: spec.mutations_applied,
         mutation_count,
         predicted_delta_sap_8a: spec.predicted_delta_sap_8a,

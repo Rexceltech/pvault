@@ -1,8 +1,8 @@
 //! Sequence Motif Scanning, 3D Structural Refutation, and Contextual Liability Partitioning.
 
 use super::holo_propagate::{
-    annotation_from_cofactor_hint, annotation_from_verified_3d_code,
-    upsert_cofactor_annotation_canonical,
+    VerifiedHoloCofactor, annotation_from_cofactor_hint, annotation_from_verified_3d_code,
+    annotation_from_verified_3d_entry, upsert_cofactor_annotation_canonical,
 };
 use super::{ChainEvolutionaryAnd3dExtras, PrecomputedChainSpine, SingleChainAuditInput};
 use crate::dto::{ChainSurfaceAuditDto, CofactorAnnotationDto, CofactorProvenance};
@@ -373,6 +373,7 @@ fn merge_extra_cofactors(
 struct SpineMotifPartitionSpec<'a> {
     spine: &'a PrecomputedChainSpine,
     verified_3d_cofactors: &'a [CofactorCode],
+    verified_3d_cofactor_spans: &'a [VerifiedHoloCofactor],
     construct_slice: PolypeptideSlice<'a>,
     intent: ConstructCompartmentIntent,
     has_signal_peptide: bool,
@@ -453,9 +454,17 @@ fn partition_spine_chain_motifs(spec: &SpineMotifPartitionSpec<'_>) -> Partition
         has_cytochrome_c_pdom: spec.has_cytochrome_c_pdom,
     };
     let mut out = partition_chain_motifs(&spec.spine.matched_motifs, &ctx);
-    for &cf in spec.verified_3d_cofactors {
-        if let Some(ann) = annotation_from_verified_3d_code(cf) {
-            upsert_cofactor_annotation(&mut out.cofactors, ann);
+    if spec.verified_3d_cofactor_spans.is_empty() {
+        for &cf in spec.verified_3d_cofactors {
+            if let Some(ann) = annotation_from_verified_3d_code(cf) {
+                upsert_cofactor_annotation(&mut out.cofactors, ann);
+            }
+        }
+    } else {
+        for &entry in spec.verified_3d_cofactor_spans {
+            if let Some(ann) = annotation_from_verified_3d_entry(entry) {
+                upsert_cofactor_annotation(&mut out.cofactors, ann);
+            }
         }
     }
     out
@@ -519,14 +528,22 @@ pub(super) fn partition_and_merge_chain_motifs(
     disulfide_bonded_residues.sort_unstable();
     disulfide_bonded_residues.dedup();
     disulfide_bonded_residues.shrink_to_fit();
-    let verified_3d_cofactors = if evo_3d.extra_verified_3d_cofactors.is_empty() {
-        input.spine.verified_3d_cofactors.as_slice()
-    } else {
-        evo_3d.extra_verified_3d_cofactors.as_slice()
-    };
+    let (verified_3d_cofactors, verified_3d_cofactor_spans) =
+        if evo_3d.extra_verified_3d_cofactors.is_empty() {
+            (
+                input.spine.verified_3d_cofactors.as_slice(),
+                input.spine.verified_3d_cofactor_spans.as_slice(),
+            )
+        } else {
+            (
+                evo_3d.extra_verified_3d_cofactors.as_slice(),
+                evo_3d.extra_verified_3d_cofactor_spans.as_slice(),
+            )
+        };
     let mut motifs = partition_spine_chain_motifs(&SpineMotifPartitionSpec {
         spine: input.spine,
         verified_3d_cofactors,
+        verified_3d_cofactor_spans,
         construct_slice: input.chain.as_polypeptide_slice(),
         intent: input.query.intent,
         has_signal_peptide: bio.has_signal_peptide,
@@ -1021,6 +1038,7 @@ pub(crate) fn partition_chain_motifs(
                 provenance: CofactorProvenance::Motif1d,
                 verified_3d: false,
                 chain_ids: Vec::new(),
+                binding_span: None,
             },
         );
     }

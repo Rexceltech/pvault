@@ -254,26 +254,20 @@ fn wave2a_his6_mbp_tev_gfp_bifurcates_without_pdom_and_translates_all_coords() {
 
     assert_eq!(ch.seq_len, expressed_str.len());
     assert!(
-        ch.cleavage_profile
+        ch.cp()
             .detected_tags
             .iter()
             .any(|t| t.display_string() == "N-term His-tag")
             && ch
-                .cleavage_profile
+                .cp()
                 .detected_tags
                 .iter()
                 .any(|t| t.display_string() == "N-term MBP"),
         "Must detect N-term His-tag + N-term MBP without .pdom: {:?}",
-        ch.cleavage_profile.detected_tags
+        ch.cp().detected_tags
     );
-    assert_eq!(
-        ch.cleavage_profile.protease_site.as_deref(),
-        Some("TEV (ENLYFQ↓X)")
-    );
-    assert!(
-        ch.cleavage_profile.expressed_mw_da > 65_000.0
-            && ch.cleavage_profile.mature_mw_da < 30_000.0
-    );
+    assert_eq!(ch.cp().protease_site.as_deref(), Some("TEV (ENLYFQ↓X)"));
+    assert!(ch.cp().expressed_mw_da > 65_000.0 && ch.cp().mature_mw_da < 30_000.0);
     assert_eq!(ch.matched_accession.as_deref(), Some("P42212"));
     assert_eq!(ch.family_name.as_deref(), Some("GFP_Family"));
     assert!(
@@ -338,18 +332,18 @@ fn wave2a_his6_sumo_ulp1_and_c_term_target_tev_mbp_bifurcate_cleanly() {
     assert_eq!(sumo_ch.matched_accession.as_deref(), Some("P00720"));
     assert!(
         sumo_ch
-            .cleavage_profile
+            .cp()
             .detected_tags
             .iter()
             .any(|t| t.display_string() == "N-term His-tag")
             && sumo_ch
-                .cleavage_profile
+                .cp()
                 .detected_tags
                 .iter()
                 .any(|t| t.display_string() == "N-term SUMO")
     );
     assert_eq!(
-        sumo_ch.cleavage_profile.protease_site.as_deref(),
+        sumo_ch.cp().protease_site.as_deref(),
         Some("Ulp1 (SUMO GG↓X)")
     );
     let expected_sumo_viol = sumo_offset0 + 26;
@@ -368,7 +362,7 @@ fn wave2a_his6_sumo_ulp1_and_c_term_target_tev_mbp_bifurcate_cleanly() {
         .audit_construct(&ConstructAuditQuery::new(&cterm_expressed))
         .expect("audit Target-TEV-MBP");
     let cterm_ch = &cterm_rep.chains[0];
-    let cp = &cterm_ch.cleavage_profile;
+    let cp = cterm_ch.cp();
     assert_eq!(cterm_ch.matched_accession.as_deref(), Some("P00720"));
     assert!(
         cp.detected_tags
@@ -408,7 +402,7 @@ fn wave2a_his6_sumo_ulp1_and_c_term_target_tev_mbp_bifurcate_cleanly() {
         .collect();
     let expected_buf = evaluate_isoelectric_buffer_audit(&mature_res);
     assert_eq!(cp.mature_pi, expected_buf.active_pi);
-    assert_eq!(cterm_ch.buffer_audit.active_pi, cp.mature_pi);
+    assert_eq!(cterm_ch.buf().active_pi, cp.mature_pi);
     // Verify cargo_offset0 == 0 preserves cargo pos 26 unshifted
     assert!(
         cterm_ch
@@ -440,7 +434,7 @@ fn wave2a_non_fusion_controls_are_never_falsely_stripped() {
     );
     assert!(
         !mbp_rep.chains[0]
-            .cleavage_profile
+            .cp()
             .detected_tags
             .iter()
             .any(|t| t.display_string().contains("MBP")),
@@ -454,7 +448,7 @@ fn wave2a_non_fusion_controls_are_never_falsely_stripped() {
         .expect("audit uncleaved MBP-GFP");
     assert!(
         !unc_rep.chains[0]
-            .cleavage_profile
+            .cp()
             .detected_tags
             .iter()
             .any(|t| t.display_string().contains("MBP")),
@@ -471,7 +465,7 @@ fn wave2a_non_fusion_controls_are_never_falsely_stripped() {
         Some("P42212"),
         "eGFP-TEV-T4L must NOT strip fluorescent reporter eGFP"
     );
-    assert!(gfp_rep.chains[0].cleavage_profile.protease_site.is_none());
+    assert!(gfp_rep.chains[0].cp().protease_site.is_none());
 }
 
 #[test]
@@ -573,13 +567,17 @@ fn wave2a_nucleotide_like_short_circuit_has_clean_defaults_and_zero_nul_bytes() 
     let ch = &report.chains[0];
     assert_eq!(ch.seq_len, 62);
     assert_eq!(ch.status, ConstructPreFlightStatus::Error);
-    assert_eq!(
-        ch.cleavage_profile.mature_n_degron.recommendation,
-        "Skipped: sequence appears to be untranslated nucleotides."
+    assert!(
+        ch.cleavage_profile.is_none()
+            && ch.buffer_audit.is_none()
+            && ch.boundary_cap_audit.is_none()
+            && ch.soluble_core_crop.is_none(),
+        "Short-circuit nucleotide chain must omit biophysical sub-audits (P1-9, no fake pI = 0.0/7.0): cp={:?}, buf={:?}, cap={:?}, crop={:?}",
+        ch.cleavage_profile,
+        ch.buffer_audit,
+        ch.boundary_cap_audit,
+        ch.soluble_core_crop
     );
-    assert!(ch.cleavage_profile.expressed_pi.abs() < f32::EPSILON);
-    assert!(ch.cleavage_profile.mature_pi.abs() < f32::EPSILON);
-    assert!(ch.buffer_audit.active_pi.abs() < f32::EPSILON);
     assert!(
         report
             .diagnostics
@@ -588,19 +586,6 @@ fn wave2a_nucleotide_like_short_circuit_has_clean_defaults_and_zero_nul_bytes() 
                 && d.severity == ConstructDiagnosticSeverity::Error)
     );
 
-    let nd = &ch.cleavage_profile.mature_n_degron;
-    for ch_val in [
-        ch.cleavage_profile.neo_n_terminus,
-        nd.first_residue,
-        nd.penultimate_residue,
-        nd.ecoli_direct.exposed_n_terminus,
-        nd.eukaryotic_direct.exposed_n_terminus,
-        nd.ecoli_post_sumo_flush.exposed_n_terminus,
-        nd.eukaryotic_post_sumo_flush.exposed_n_terminus,
-    ] {
-        assert_ne!(ch_val, '\0', "Short-circuit char fields must never be NUL");
-        assert_eq!(ch_val, '-');
-    }
     let debug_repr = format!("{report:?}");
     assert!(
         !debug_repr.contains("\\u{0}") && !debug_repr.contains('\0'),
@@ -631,7 +616,7 @@ fn wave2a_short_cargo_c_term_fusions_recover_cleavage_from_n_cassette_collision(
         .audit_construct(&ConstructAuditQuery::new(&short_plain))
         .expect("audit Target(40)-TEV-MBP");
     let ch1 = &rep1.chains[0];
-    let cp1 = &ch1.cleavage_profile;
+    let cp1 = ch1.cp();
     assert_eq!(ch1.matched_accession.as_deref(), Some("MINI_01"));
     assert!(
         cp1.detected_tags
@@ -653,7 +638,7 @@ fn wave2a_short_cargo_c_term_fusions_recover_cleavage_from_n_cassette_collision(
         Some((1, 40))
     );
     assert!(cp1.mature_mw_da < 10_000.0 && cp1.expressed_mw_da > 45_000.0);
-    assert_eq!(ch1.buffer_audit.active_pi, cp1.mature_pi);
+    assert_eq!(ch1.buf().active_pi, cp1.mature_pi);
 
     // 2. His6(10)-Target(35 aa)-TEV-MBP (TEV ends at pos 52 <= 64)
     let short_his = format!("MGSSHHHHHH{cargo_35}ENLYFQG{CANONICAL_MBP}");
@@ -661,7 +646,7 @@ fn wave2a_short_cargo_c_term_fusions_recover_cleavage_from_n_cassette_collision(
         .audit_construct(&ConstructAuditQuery::new(&short_his))
         .expect("audit His6-Target(35)-TEV-MBP");
     let ch2 = &rep2.chains[0];
-    let cp2 = &ch2.cleavage_profile;
+    let cp2 = ch2.cp();
     assert!(
         cp2.detected_tags
             .iter()
@@ -681,7 +666,7 @@ fn wave2a_short_cargo_c_term_fusions_recover_cleavage_from_n_cassette_collision(
         Some((1, 51))
     );
     assert!(cp2.mature_mw_da < 10_000.0);
-    assert_eq!(ch2.buffer_audit.active_pi, cp2.mature_pi);
+    assert_eq!(ch2.buf().active_pi, cp2.mature_pi);
 
     // 3. His6-3C-Target(35 aa)-TEV-MBP (genuine upstream HRV-3C + C-junction TEV both <= 64!)
     let short_dual = format!("MGSSHHHHHHLEVLFQGP{cargo_35}ENLYFQG{CANONICAL_MBP}");
@@ -689,7 +674,7 @@ fn wave2a_short_cargo_c_term_fusions_recover_cleavage_from_n_cassette_collision(
         .audit_construct(&ConstructAuditQuery::new(&short_dual))
         .expect("audit His6-3C-Target(35)-TEV-MBP");
     let ch3 = &rep3.chains[0];
-    let cp3 = &ch3.cleavage_profile;
+    let cp3 = ch3.cp();
     assert_eq!(cp3.cleavage_pos.map(ConstructPos1::get), Some(16));
     assert_eq!(cp3.c_cleavage_pos.map(ConstructPos1::get), Some(59));
     assert_eq!(
@@ -706,5 +691,5 @@ fn wave2a_short_cargo_c_term_fusions_recover_cleavage_from_n_cassette_collision(
         Some((17, 59))
     );
     assert!(cp3.mature_mw_da < 10_000.0);
-    assert_eq!(ch3.buffer_audit.active_pi, cp3.mature_pi);
+    assert_eq!(ch3.buf().active_pi, cp3.mature_pi);
 }

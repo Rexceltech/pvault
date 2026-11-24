@@ -287,6 +287,11 @@ pub struct CofactorAnnotationDto {
     pub cofactor_class: CofactorClass,
     pub provenance: CofactorProvenance,
     pub verified_3d: bool,
+    /// Expressed-construct 1-based residue span of the coordinating pocket when localized in 3D
+    /// (`PdbHolo` / `Geometry3d`) on per-chain [`ChainViabilityDto::cofactors`]; strictly omitted
+    /// (`None`) on complex-level [`ConstructAuditReportDto::cofactors`] (`P1-5`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding_span: Option<ConstructSpan1>,
     /// Sorted ascending, deduplicated 1-based chain IDs carrying this cofactor on complex-level
     /// [`ConstructAuditReportDto::cofactors`]; omitted (`0 B`) on per-chain [`ChainViabilityDto::cofactors`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -340,6 +345,11 @@ pub struct SynthesizedConstructVariantDto {
     pub label: String,
     pub rationale: String,
     pub crop_span: ConstructSpan1,
+    /// Cleaved mature biophysical evaluation span when distinct from `crop_span` (e.g., when a
+    /// retained native secretory signal peptide or cleavable tag is present on the cloneable
+    /// construct); omitted when equal to `crop_span` (`P1-3`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mature_span: Option<ConstructSpan1>,
     pub mutations_applied: Vec<VariantMutationDto>,
     pub mutation_count: u16,
     pub predicted_delta_sap_8a: f32,
@@ -351,6 +361,44 @@ pub struct SynthesizedConstructVariantDto {
     pub remaining_exposed_free_cys: u8,
     pub sequence: String,
     pub fasta_snippet: String,
+}
+
+impl ChainViabilityDto {
+    /// Returns the raw expressed-frame cleavage profile in unit tests (panics on rejected chains).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn cp(&self) -> &CleavageMatureProfileDto {
+        self.cleavage_profile
+            .as_ref()
+            .expect("cleavage_profile present on valid chain")
+    }
+
+    /// Returns the raw buffer audit in unit tests (panics on rejected chains).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn buf(&self) -> &IsoelectricBufferAuditDto {
+        self.buffer_audit
+            .as_ref()
+            .expect("buffer_audit present on valid chain")
+    }
+
+    /// Returns the terminal boundary-cap audit in unit tests (panics on rejected chains).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn cap(&self) -> &TerminalBoundaryCapAuditDto {
+        self.boundary_cap_audit
+            .as_ref()
+            .expect("boundary_cap_audit present on valid chain")
+    }
+
+    /// Returns the soluble-core crop report in unit tests (panics on rejected chains).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn crop(&self) -> &SolubleCoreCropDto {
+        self.soluble_core_crop
+            .as_ref()
+            .expect("soluble_core_crop present on valid chain")
+    }
 }
 
 /// Experimental PDB quaternary/monomeric novelty tier (`INV-AUDIT-PARITY-3`).
@@ -546,12 +594,20 @@ pub struct ChainViabilityDto {
     pub cofactors: Vec<CofactorAnnotationDto>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub backup_orthologs: Vec<OrthologBackupDto>,
-    pub cleavage_profile: CleavageMatureProfileDto,
-    pub buffer_audit: IsoelectricBufferAuditDto,
+    /// Pre-/post-cleavage biophysical profile; omitted (`None`) on short-circuit rejected chains (`P1-9`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleavage_profile: Option<CleavageMatureProfileDto>,
+    /// Isoelectric precipitation / pH 7.40 solubility buffer audit; omitted (`None`) on short-circuit rejected chains (`P1-9`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buffer_audit: Option<IsoelectricBufferAuditDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cropped_buffer_audit: Option<IsoelectricBufferAuditDto>,
-    pub boundary_cap_audit: TerminalBoundaryCapAuditDto,
-    pub soluble_core_crop: SolubleCoreCropDto,
+    /// N/C-terminal boundary-cap audit; omitted (`None`) on short-circuit rejected chains (`P1-9`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boundary_cap_audit: Option<TerminalBoundaryCapAuditDto>,
+    /// Soluble-core cropping recommendation; omitted (`None`) on short-circuit rejected chains (`P1-9`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soluble_core_crop: Option<SolubleCoreCropDto>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub domains: Vec<ConstructDomainSpanDto>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -628,6 +684,14 @@ pub struct ConstructDiagnosticItemDto {
 }
 
 impl ConstructDiagnosticItemDto {
+    /// Returns `true` iff this diagnostic applies to 1-based `chain_id` either directly via
+    /// `self.chain_id` or as a multi-chain complex diagnostic via `self.chain_ids` (`P1-1`).
+    #[inline]
+    #[must_use]
+    pub fn affects_chain(&self, chain_id: u32) -> bool {
+        self.chain_id == Some(chain_id) || self.chain_ids.contains(&chain_id)
+    }
+
     /// Constructs a chain-scoped diagnostic row.
     #[inline]
     #[must_use]

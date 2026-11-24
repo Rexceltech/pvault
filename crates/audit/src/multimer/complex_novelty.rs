@@ -354,6 +354,7 @@ pub(super) struct HitAlignmentSummary {
     pub(super) pct_id_1d: u8,
     pub(super) cov_query: u8,
     pub(super) tm_score: f32,
+    pub(super) target_span: pvault_core::types::ModelAtomSpan1,
 }
 
 impl HitAlignmentSummary {
@@ -363,6 +364,30 @@ impl HitAlignmentSummary {
 
     fn is_strong_paralog_match(&self) -> bool {
         self.tm_score >= 0.60 || (self.pct_id_1d >= 35 && self.cov_query >= 50)
+    }
+
+    /// Returns `true` iff two query chains map to overlapping residue intervals (`>= 30%` of the
+    /// shorter mapped alignment interval) on the same PDB polymer chain (`P0-6`), preventing
+    /// disjoint crystallization-fusion partners (e.g., `ADRB2` + `T4L` on `4WTV_A`/`2RH1_A`) from
+    /// firing false `PARALOGOUS_SUBUNIT_COMPETITION`.
+    fn has_paralog_template_interval_overlap(&self, other: &Self) -> bool {
+        let s_a = usize::from(self.target_span.start_1based());
+        let e_a = usize::from(self.target_span.end_1based());
+        let s_b = usize::from(other.target_span.start_1based());
+        let e_b = usize::from(other.target_span.end_1based());
+        if e_a < s_a || e_b < s_b {
+            return false;
+        }
+        let len_a = e_a - s_a + 1;
+        let len_b = e_b - s_b + 1;
+        let shorter = len_a.min(len_b);
+        if shorter == 0 {
+            return false;
+        }
+        let ov_s = s_a.max(s_b);
+        let ov_e = e_a.min(e_b);
+        let ov_len = if ov_e >= ov_s { ov_e - ov_s + 1 } else { 0 };
+        ov_len.saturating_mul(10) >= shorter.saturating_mul(3)
     }
 }
 
@@ -1093,6 +1118,7 @@ fn ingest_hits_by_stem(
                 pct_id_1d: hit.pct_id_1d,
                 cov_query: hit.cov_query,
                 tm_score: hit.tm_score,
+                target_span: hit.target_span,
             };
             let mut cls_slot = ent.class_best.remove(&u);
             upsert_best_hit(&mut cls_slot, summary.clone());
@@ -1303,9 +1329,11 @@ fn collect_bipartite_shared_pdb_assemblies(
         }
         record_paralog_competition_witnesses(
             &pdb_id,
+            &classes,
             &entities,
             &assignment,
             is_multichain,
+            p3d_opt,
             &mut paralog_witnesses,
         );
         if is_multichain {
@@ -1569,11 +1597,54 @@ fn record_coassembled_distinct_pairs(
     }
 }
 
+/// Verifies exact residue-level overlap (`>= 30%` of the shorter mapped set) on a shared `.p3d`
+/// polymer chain when two query classes pass the O(1) bounding-box interval check (`P0-6`),
+/// preventing inserted crystallization-fusion chimeras (e.g., T4L inserted inside ADRB2 ICL3 in
+/// `2RH1_A`/`4WTV_A`, where ADRB2's bounding box encloses T4L with 0 shared template residues)
+/// from firing false `PARALOGOUS_SUBUNIT_COMPETITION`.
+fn has_exact_paralog_template_residue_overlap(
+    seq_u: &[Residue],
+    seq_v: &[Residue],
+    template_residues: &[Residue],
+) -> bool {
+    if seq_u.is_empty() || seq_v.is_empty() || template_residues.is_empty() {
+        return false;
+    }
+    let proj_u = pvault_core::types::FrameProjection::<
+        pvault_core::types::Construct,
+        pvault_core::types::ModelAtom,
+    >::build(seq_u, template_residues);
+    let proj_v = pvault_core::types::FrameProjection::<
+        pvault_core::types::Construct,
+        pvault_core::types::ModelAtom,
+    >::build(seq_v, template_residues);
+    let mut mapped_u = 0usize;
+    let mut mapped_v = 0usize;
+    let mut shared = 0usize;
+    for t_idx in 0..template_residues.len() {
+        let has_u = proj_u.project_back_raw_0based(t_idx).is_some();
+        let has_v = proj_v.project_back_raw_0based(t_idx).is_some();
+        if has_u {
+            mapped_u += 1;
+        }
+        if has_v {
+            mapped_v += 1;
+        }
+        if has_u && has_v {
+            shared += 1;
+        }
+    }
+    let shorter = mapped_u.min(mapped_v);
+    shorter > 0 && shared.saturating_mul(10) >= shorter.saturating_mul(3)
+}
+
 fn record_paralog_competition_witnesses(
     pdb_id: &str,
+    classes: &[QueryEquivalenceClass],
     entities: &[StemPolymerEntity],
     assignment: &[(usize, usize)],
     is_multichain_assembly: bool,
+    p3d_opt: Option<&StructureVaultReader<LocalP3dMmapStorage>>,
     witnesses: &mut BTreeMap<(usize, usize), ParalogWitness>,
 ) {
     for &(u, e) in assignment {
@@ -1586,8 +1657,12 @@ fn record_paralog_competition_witnesses(
         if !edge_u.is_strong_paralog_match() {
             continue;
         }
+        let mut unpacked_template: Option<Option<Vec<Residue>>> = None;
         for (&v, edge_v) in &ent.class_best {
-            if v == u || !edge_v.is_strong_paralog_match() {
+            if v == u
+                || !edge_v.is_strong_paralog_match()
+                || !edge_u.has_paralog_template_interval_overlap(edge_v)
+            {
                 continue;
             }
             // INV-D1-PARALOG-BIPARTITE-3: if paralogous class `v` is already assigned to its
@@ -1598,6 +1673,26 @@ fn record_paralog_competition_witnesses(
                 .any(|&(c, ent_idx)| c == v && ent_idx != e)
             {
                 continue;
+            }
+            // P0-6: verify exact template-residue overlap when `.p3d` template sequence is
+            // available so chimeric insertion fusions (`ADRB2-T4L` in `2RH1_A`/`4WTV_A`) never
+            // collide on bounding-box enclosure.
+            if let Some(p3d) = p3d_opt {
+                let tmpl_opt = unpacked_template.get_or_insert_with(|| {
+                    ent.canonical_seed()
+                        .1
+                        .and_then(|cid| p3d.unpack_chain_residues(cid).ok())
+                });
+                if let (Some(tmpl), Some(cls_u), Some(cls_v)) =
+                    (tmpl_opt.as_deref(), classes.get(u), classes.get(v))
+                    && !has_exact_paralog_template_residue_overlap(
+                        &cls_u.canonical_key.1,
+                        &cls_v.canonical_key.1,
+                        tmpl,
+                    )
+                {
+                    continue;
+                }
             }
             let pair = if u < v { (u, v) } else { (v, u) };
             let cand = ParalogWitness {

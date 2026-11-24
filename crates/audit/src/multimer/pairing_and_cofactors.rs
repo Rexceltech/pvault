@@ -596,6 +596,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         for c in chains {
             for ann in &c.cofactors {
                 let mut attributed = ann.clone();
+                // P1-5: Clear chain-local `binding_span` strictly BEFORE canonical upsert so
+                // complex-level `report.cofactors` never leaks cross-chain coordinates or emits
+                // duplicate rows when two chains bind the same cofactor at disjoint spans.
+                attributed.binding_span = None;
                 attributed.chain_ids = vec![c.chain_id];
                 crate::chain_eval::holo_propagate::upsert_cofactor_annotation_canonical(
                     &mut all_annotations,

@@ -210,6 +210,8 @@ fn wave5_public_otsa_and_neoga_nif_abdenq_golden_guardrails() {
     assert!(
         rep_nif.chains[5]
             .soluble_core_crop
+            .as_ref()
+            .expect("crop")
             .recommended_span
             .is_some_and(|s| s.end_1based() >= 165),
         "NifQ C-terminal Cys cluster must remain protected: {:?}",

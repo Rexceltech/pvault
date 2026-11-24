@@ -450,11 +450,11 @@ fn d1_8_auto_cropped_core_with_cap_defect_omits_self_contradictory_warning_and_f
         compartment_hints: Vec::new(),
         cofactors: Vec::new(),
         backup_orthologs: Vec::new(),
-        cleavage_profile: CleavageMatureProfileDto::default(),
-        buffer_audit: IsoelectricBufferAuditDto::default(),
+        cleavage_profile: Some(CleavageMatureProfileDto::default()),
+        buffer_audit: Some(IsoelectricBufferAuditDto::default()),
         cropped_buffer_audit: None,
-        boundary_cap_audit: cap,
-        soluble_core_crop: SolubleCoreCropDto {
+        boundary_cap_audit: Some(cap),
+        soluble_core_crop: Some(SolubleCoreCropDto {
             recommended_span: Some(cspan(25, 110)),
             crop_applied: false,
             trimmed_n_term_residues: 0,
@@ -463,7 +463,7 @@ fn d1_8_auto_cropped_core_with_cap_defect_omits_self_contradictory_warning_and_f
             topology_spans: Vec::new(),
             rationale: Vec::new(),
             removed_functional_motifs: Vec::new(),
-        },
+        }),
         domains: Vec::new(),
         template_mutations: Vec::new(),
         putative_nglyc_positions: Vec::new(),
@@ -477,11 +477,6 @@ fn d1_8_auto_cropped_core_with_cap_defect_omits_self_contradictory_warning_and_f
         epistasis: None,
     };
 
-    let clade_outcome = super::super::chain_eval::CladeEvalOutcome::NoCluster;
-    let pross_off = super::super::chain_eval::RescueTrackOutcome::NotRequested;
-    let serp_off = super::super::chain_eval::RescueTrackOutcome::NotRequested;
-    let surface_cys_eval = super::super::chain_eval::SurfaceCysEval::Skipped;
-    let linker_eval = super::super::chain_eval::LinkerEvalOutcome::Unannotated;
     let cropped_diags = build_single_chain_diagnostics(&ChainDiagnosticsInput {
         chain: &chain,
         vault_name: None,
@@ -496,23 +491,24 @@ fn d1_8_auto_cropped_core_with_cap_defect_omits_self_contradictory_warning_and_f
         raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
         quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
         post_sp_cys_count: 6,
-        clade_outcome: &clade_outcome,
-        pross_outcome: &pross_off,
-        serp_outcome: &serp_off,
-        surface_cys_eval: &surface_cys_eval,
+        clade_outcome: &super::super::chain_eval::CladeEvalOutcome::NoCluster,
+        pross_outcome: &super::super::chain_eval::RescueTrackOutcome::NotRequested,
+        serp_outcome: &super::super::chain_eval::RescueTrackOutcome::NotRequested,
+        surface_cys_eval: &super::super::chain_eval::SurfaceCysEval::Skipped,
         domain_completeness: crate::chain_eval::DomainCompleteness::NotApplicable,
-        linker_eval: &linker_eval,
+        linker_eval: &super::super::chain_eval::LinkerEvalOutcome::Unannotated,
         crop_decision: &crate::CropDecision::NotNeeded,
         raw_has_native_leading_sp: false,
+        suite_flags: crate::diagnostics::AuditSuiteRequestFlags::default(),
         is_cropped_slice: true,
         one_d_ctx: crate::diagnostics::OneDDiagnosticsContext::default(),
     });
     assert!(
-        !cropped_diags
-            .iter()
-            .any(|d| d.code.as_str() == "TERMINAL_BOUNDARY_CAP"
-                || d.code.as_str() == "TERMINAL_BOUNDARY_CAP_PASS"),
-        "Auto-cropped slice with cap defect must omit TERMINAL_BOUNDARY_CAP and NEVER emit false TERMINAL_BOUNDARY_CAP_PASS: {:?}",
+        !cropped_diags.iter().any(|d| matches!(
+            d.code.as_str(),
+            "TERMINAL_BOUNDARY_CAP" | "TERMINAL_BOUNDARY_CAP_PASS"
+        )),
+        "Auto-cropped slice with cap defect must omit TERMINAL_BOUNDARY_CAP / PASS: {:?}",
         cropped_diags
             .iter()
             .map(|d| d.code.as_str())

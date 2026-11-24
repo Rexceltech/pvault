@@ -94,14 +94,14 @@ fn build_test_dag1_chain_dto_with_motifs(
         compartment_hints: Vec::new(),
         cofactors: Vec::new(),
         backup_orthologs: Vec::new(),
-        cleavage_profile: evaluate_cleavage_and_mature_profile(
+        cleavage_profile: Some(evaluate_cleavage_and_mature_profile(
             poly,
             ConstructCompartmentIntent::Cytosolic,
-        ),
-        buffer_audit: evaluate_isoelectric_buffer_audit(dag1),
+        )),
+        buffer_audit: Some(evaluate_isoelectric_buffer_audit(dag1)),
         cropped_buffer_audit: None,
-        boundary_cap_audit: evaluate_terminal_boundary_caps(poly, 1, 895),
-        soluble_core_crop,
+        boundary_cap_audit: Some(evaluate_terminal_boundary_caps(poly, 1, 895)),
+        soluble_core_crop: Some(soluble_core_crop),
         domains: Vec::new(),
         template_mutations: Vec::new(),
         putative_nglyc_positions: Vec::new(),
@@ -215,7 +215,7 @@ fn wave1_dag1_human_diagnostics_and_cropped_variant() {
             .iter()
             .any(|d| d.code.as_str() == "ISOELECTRIC_3D_SHIFT_CRASH")
     );
-    assert!(dag1_dto.buffer_audit.active_pi > 8.0);
+    assert!(dag1_dto.buf().active_pi > 8.0);
     assert!(
         diags
             .iter()
@@ -348,10 +348,10 @@ fn wave2_dag1_human_unified_snap_and_offending_diagnostic_spans() {
     let (cleavage, buffer, cap, crop) =
         evaluate_mature_buffer_and_boundary_caps(&dag1, ConstructCompartmentIntent::Cytosolic, 0);
     let mut dag1_dto = build_test_dag1_chain_dto(&dag1);
-    dag1_dto.cleavage_profile = cleavage;
-    dag1_dto.buffer_audit = buffer;
-    dag1_dto.boundary_cap_audit = cap;
-    dag1_dto.soluble_core_crop = crop;
+    dag1_dto.cleavage_profile = Some(cleavage);
+    dag1_dto.buffer_audit = Some(buffer);
+    dag1_dto.boundary_cap_audit = Some(cap);
+    dag1_dto.soluble_core_crop = Some(crop);
     dag1_dto.recommended_variants = synthesize_chain_variant_panel(&dag1, &dag1_dto);
 
     let diags = build_test_chain_diagnostics(
@@ -578,12 +578,20 @@ fn wave2_oligomer_interface_wording_and_offending_span_cases() {
     dag1.splice(820..884, gcn4_tail);
     let dag1_poly = pvault_core::types::PolypeptideSlice::full_length(&dag1);
     dto_3d_contact.coiled_coils = BiophysicsSummaryDto::from_polypeptide(dag1_poly).coiled_coils;
-    dto_3d_contact.soluble_core_crop = compute_soluble_core_crop(dag1_poly);
-    dto_3d_contact.soluble_core_crop.recommended_span = Some(cspan(30, 718));
-    dto_3d_contact.soluble_core_crop.crop_applied = true;
-    let mut gcn4_mask = vec![false; dag1.len()];
+    dto_3d_contact.soluble_core_crop = Some(compute_soluble_core_crop(dag1_poly));
     dto_3d_contact
         .soluble_core_crop
+        .as_mut()
+        .expect("crop")
+        .recommended_span = Some(cspan(30, 718));
+    dto_3d_contact
+        .soluble_core_crop
+        .as_mut()
+        .expect("crop")
+        .crop_applied = true;
+    let mut gcn4_mask = vec![false; dag1.len()];
+    dto_3d_contact
+        .crop()
         .mark_canonical_coiled_coil_heptad_mask(&dag1, &mut gcn4_mask);
     let diags_cc = build_test_chain_diagnostics(
         &dto_3d_contact,
@@ -776,46 +784,40 @@ fn rm120_experimental_crystal_serp_mobility_parity_between_audit_and_overview() 
     );
     assert!(orphan_audit.serp_patches.is_empty());
 
+    let base_ctx = |cached: bool| RescueEval3dContext {
+        precomputed_3d: Some(&fx.partial_p3d),
+        cached_active_hse: cached
+            .then_some(surf_cached.cached_active_hse.as_deref())
+            .flatten(),
+        projection: cached.then_some(surf_cached.projection.as_ref()).flatten(),
+        quaternary_interface_mask: None,
+        cofactor_pocket_mask: None,
+        construct_topology_exclude_mask: cached.then_some(surf_cached.construct_topo_mask.as_ref()),
+        atom_topology_exclude_mask: cached.then_some(surf_cached.atom_topo_mask.as_ref()),
+        metal_coordinated_construct_positions: None,
+        intent: ConstructCompartmentIntent::Cytosolic,
+        fold_authority: None,
+        antibody_ig_v: false,
+        topology_class: crate::chain_eval::ChainTopologyClass::Globular,
+        active_vault_name: None,
+        raw_non_titratable_cys_masked: if cached {
+            surf_cached.raw_non_titratable_cys_masked
+        } else {
+            0
+        },
+    };
     let via_cached = crate::AuditSvc::<pvault_storage::backend::LocalMmapStorage>::evaluate_construct_rescue_report_with_3d(
         dag1_slice,
         &fx.full_clade,
         &fx.full_hoisted,
-        &RescueEval3dContext {
-            precomputed_3d: Some(&fx.partial_p3d),
-            cached_active_hse: surf_cached.cached_active_hse.as_deref(),
-            projection: surf_cached.projection.as_ref(),
-            quaternary_interface_mask: None,
-            cofactor_pocket_mask: None,
-            construct_topology_exclude_mask: Some(surf_cached.construct_topo_mask.as_ref()),
-            atom_topology_exclude_mask: Some(surf_cached.atom_topo_mask.as_ref()),
-            metal_coordinated_construct_positions: None,
-            intent: ConstructCompartmentIntent::Cytosolic,
-            fold_authority: None,
-            antibody_ig_v: false,
-            topology_class: crate::chain_eval::ChainTopologyClass::Globular,
-            raw_non_titratable_cys_masked: surf_cached.raw_non_titratable_cys_masked,
-        },
+        &base_ctx(true),
         (8, 8),
     );
     let via_uncached = crate::AuditSvc::<pvault_storage::backend::LocalMmapStorage>::evaluate_construct_rescue_report_with_3d(
         dag1_slice,
         &fx.full_clade,
         &fx.full_hoisted,
-        &RescueEval3dContext {
-            precomputed_3d: Some(&fx.partial_p3d),
-            cached_active_hse: None,
-            projection: None,
-            quaternary_interface_mask: None,
-            cofactor_pocket_mask: None,
-            construct_topology_exclude_mask: None,
-            atom_topology_exclude_mask: None,
-            metal_coordinated_construct_positions: None,
-            intent: ConstructCompartmentIntent::Cytosolic,
-            fold_authority: None,
-            antibody_ig_v: false,
-            topology_class: crate::chain_eval::ChainTopologyClass::Globular,
-            raw_non_titratable_cys_masked: 0,
-        },
+        &base_ctx(false),
         (8, 8),
     );
     assert!(!via_cached.serp_patches.is_empty());
@@ -1124,7 +1126,7 @@ fn test_domain_slice_centroid_audit_suppresses_false_signal_peptide_and_n_anchor
     let c0 = &rep_dom0.chains[0];
     assert!(!c0.has_signal_peptide);
     assert_eq!(c0.signal_peptide_cleavage_pos, None);
-    assert_eq!(c0.soluble_core_crop.signal_peptide_cleavage_pos, None);
+    assert_eq!(c0.crop().signal_peptide_cleavage_pos, None);
     assert!(
         !rep_dom0.diagnostics.iter().any(|d| {
             d.code.as_str() == "SIGNAL_PEPTIDE_IN_CYTOSOLIC"

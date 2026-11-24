@@ -145,7 +145,7 @@ fn pr3_caid2_kras_rigid_core_clears_while_afdb_disordered_tail_warns_and_1d_stay
         .audit_construct(&ConstructAuditQuery::new(&format!(">KRAS\n{kras_tailed}")))
         .expect("3D KRAS audit");
     assert!(
-        rep_3d.chains[0].soluble_core_crop.trimmed_c_term_residues >= 40,
+        rep_3d.chains[0].crop().trimmed_c_term_residues >= 40,
         "AFDB-confirmed 55-aa low-pLDDT tail must auto-crop C-term: {:?}",
         rep_3d.chains[0].soluble_core_crop
     );
@@ -168,7 +168,8 @@ fn pr3_caid2_kras_rigid_core_clears_while_afdb_disordered_tail_warns_and_1d_stay
         .audit_construct(&ConstructAuditQuery::new(&format!(">KRAS\n{kras_tailed}")))
         .expect("1D KRAS audit");
     assert_eq!(
-        rep_1d.chains[0].soluble_core_crop.trimmed_c_term_residues, 0,
+        rep_1d.chains[0].crop().trimmed_c_term_residues,
+        0,
         "1D KRAS must never auto-crop C-terminal IDR without 3D: {:?}",
         rep_1d.chains[0].soluble_core_crop
     );
@@ -290,7 +291,7 @@ fn pr3_caid2_experimental_pdb_proportional_gap_vs_engineered_insertion_and_trunc
     let rep_c = svc_c
         .audit_construct(&ConstructAuditQuery::new(&format!(">Q\n{trunc_query}")))
         .expect("audit C");
-    assert!(!rep_c.chains[0].soluble_core_crop.crop_applied);
+    assert!(!rep_c.chains[0].crop().crop_applied);
     assert!(
         rep_c
             .diagnostics
@@ -578,6 +579,7 @@ fn pr3_cofactor_pocket_mask_protects_pross_without_inflating_interface_count_and
             verified_3d: true,
 
             chain_ids: Vec::new(),
+            binding_span: None,
         },
         CofactorAnnotationDto {
             label: "UPG".to_owned(),
@@ -586,6 +588,7 @@ fn pr3_cofactor_pocket_mask_protects_pross_without_inflating_interface_count_and
             verified_3d: true,
 
             chain_ids: Vec::new(),
+            binding_span: None,
         },
     ];
     let mut out_diags = Vec::new();
@@ -906,7 +909,7 @@ fn pr4_curated_swissprot_sp_override_keeps_chain_dto_crop_buffer_and_caps_consis
         Some(SignalPeptideProvenance::Curated)
     );
     assert!(
-        ch_a.soluble_core_crop
+        ch_a.crop()
             .topology_spans
             .iter()
             .any(|s| s.kind == TopologySpanKind::SignalPeptide),
@@ -920,9 +923,9 @@ fn pr4_curated_swissprot_sp_override_keeps_chain_dto_crop_buffer_and_caps_consis
         "Curated positive SP in cytosolic intent must emit SIGNAL_PEPTIDE_IN_CYTOSOLIC"
     );
     if ch_a.signal_peptide_cleavage_pos.is_some() {
-        assert!(ch_a.boundary_cap_audit.hydrophobic_overhang);
+        assert!(ch_a.cap().hydrophobic_overhang);
         assert!(
-            ch_a.boundary_cap_audit
+            ch_a.cap()
                 .boundary_note
                 .as_deref()
                 .is_some_and(|n| n.contains("signal peptide"))
@@ -940,16 +943,16 @@ fn pr4_curated_swissprot_sp_override_keeps_chain_dto_crop_buffer_and_caps_consis
         Some(SignalPeptideProvenance::Curated)
     );
     assert_eq!(ch_b.signal_peptide_cleavage_pos, None);
-    assert!(!ch_b.boundary_cap_audit.hydrophobic_overhang);
+    assert!(!ch_b.cap().hydrophobic_overhang);
     assert!(
-        ch_b.boundary_cap_audit
+        ch_b.cap()
             .boundary_note
             .as_deref()
             .is_none_or(|n| !n.contains("signal peptide"))
     );
     assert!(
         !ch_b
-            .soluble_core_crop
+            .crop()
             .topology_spans
             .iter()
             .any(|s| s.kind == TopologySpanKind::SignalPeptide)
@@ -1025,7 +1028,7 @@ fn req1_mixed_union_ge50_with_lt50_confirmed_3d_emits_info_never_pass_or_warning
         let longest_idr = crop.max_idr_span_len();
         let mut ch = super::fixtures::make_minimal_chain_dto(&seq);
         ch.longest_idr = longest_idr;
-        ch.soluble_core_crop = crop;
+        ch.soluble_core_crop = Some(crop);
         ch
     };
     let mk_idr = |s: u16, e: u16, prov: DisorderSpanProvenance| TopologySpanDto {
@@ -1130,9 +1133,15 @@ fn req2_terminal_15aa_ssot_afdb_and_pdb_seqres_and_soluble_core_crop_available()
 
     // 3. SOLUBLE_CORE_CROP_AVAILABLE emitted as Info + RawOnly when crop_applied without prior crop_core
     let mut ch = super::fixtures::make_minimal_chain_dto(&seq);
-    ch.soluble_core_crop.crop_applied = true;
-    ch.soluble_core_crop.recommended_span = ConstructSpan1::from_raw_1based(1, 82);
-    ch.soluble_core_crop.trimmed_c_term_residues = 18;
+    ch.soluble_core_crop.as_mut().expect("crop").crop_applied = true;
+    ch.soluble_core_crop
+        .as_mut()
+        .expect("crop")
+        .recommended_span = ConstructSpan1::from_raw_1based(1, 82);
+    ch.soluble_core_crop
+        .as_mut()
+        .expect("crop")
+        .trimmed_c_term_residues = 18;
     let raw_diags = super::fixtures::build_test_chain_diagnostics(
         &ch,
         ConstructCompartmentIntent::Cytosolic,
@@ -1163,6 +1172,7 @@ fn req3_small_molecule_ligand_routing_pocket_protection_and_non_leaky_provenance
             verified_3d: true,
 
             chain_ids: Vec::new(),
+            binding_span: None,
         },
         CofactorAnnotationDto {
             label: "VDO".to_owned(),
@@ -1171,6 +1181,7 @@ fn req3_small_molecule_ligand_routing_pocket_protection_and_non_leaky_provenance
             verified_3d: true,
 
             chain_ids: Vec::new(),
+            binding_span: None,
         },
     ];
     let mut otsa_diags = Vec::new();
@@ -1205,6 +1216,7 @@ fn req3_small_molecule_ligand_routing_pocket_protection_and_non_leaky_provenance
         verified_3d: true,
 
         chain_ids: Vec::new(),
+        binding_span: None,
     }];
     let mut inh_diags = Vec::new();
     let _ =
@@ -1231,6 +1243,7 @@ fn req3_small_molecule_ligand_routing_pocket_protection_and_non_leaky_provenance
         verified_3d: false,
 
         chain_ids: Vec::new(),
+        binding_span: None,
     }];
     let mut ch_holo_sub = super::fixtures::make_minimal_chain_dto(&seq);
     ch_holo_sub.cofactors = vec![CofactorAnnotationDto {
@@ -1240,6 +1253,7 @@ fn req3_small_molecule_ligand_routing_pocket_protection_and_non_leaky_provenance
         verified_3d: true,
 
         chain_ids: Vec::new(),
+        binding_span: None,
     }];
     let mut leak_diags = Vec::new();
     let _ = crate::AuditSvc::<LocalMmapStorage>::collect_complex_cofactors(
@@ -1270,6 +1284,7 @@ fn req3_small_molecule_motif1d_never_claims_3d_pocket_protection() {
         verified_3d: false,
 
         chain_ids: Vec::new(),
+        binding_span: None,
     }];
     let mut ec_diags = Vec::new();
     let _ = crate::AuditSvc::<LocalMmapStorage>::collect_complex_cofactors(&[ch_ec], &mut ec_diags);
@@ -1513,6 +1528,7 @@ fn eb_pfam_active_ccd_parity() {
             provenance: CofactorProvenance::Motif1d,
             verified_3d: false,
             chain_ids: Vec::new(),
+            binding_span: None,
         }];
         let holo = annotation_from_verified_3d_code(code).expect("holo ann");
         upsert_cofactor_annotation_canonical(&mut cofs, holo);

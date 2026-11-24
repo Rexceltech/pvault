@@ -49,6 +49,48 @@ pub fn extract_construct_residues_clean(raw: &str) -> Vec<Residue> {
         .collect()
 }
 
+/// Tolerant sibling of [`parse_labeled_construct_sequence`] for batch evaluation (`P1-8`):
+/// preserves empty or zero-residue entries as `Ok((label, Vec::new()))` so an empty record in a
+/// multi-construct batch emits a ranked `EMPTY_SEQUENCE` outlier and diagnostic rather than
+/// aborting the entire batch, while still enforcing `<= MAX_CONSTRUCT_SEQ_LEN`.
+pub fn parse_labeled_construct_sequence_tolerant(
+    raw: &str,
+    default_idx: usize,
+) -> anyhow::Result<(String, Vec<Residue>)> {
+    let normalized = unescape_literal_whitespace(raw);
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return Ok((format!("construct_{default_idx}"), Vec::new()));
+    }
+    let label = if let Some(rest) = trimmed.strip_prefix('>') {
+        let hdr = rest.split_once('\n').map_or(rest, |(h, _)| h);
+        let lbl = hdr.split_whitespace().next().unwrap_or("").trim();
+        if lbl.is_empty() {
+            format!("construct_{default_idx}")
+        } else {
+            lbl.to_string()
+        }
+    } else if let Some((prefix, _)) = trimmed.split_once(':') {
+        let lbl = prefix.trim();
+        if lbl.is_empty() {
+            format!("construct_{default_idx}")
+        } else {
+            lbl.to_string()
+        }
+    } else {
+        format!("construct_{default_idx}")
+    };
+
+    let residues = extract_construct_residues_clean(trimmed);
+    if residues.len() > MAX_CONSTRUCT_SEQ_LEN {
+        anyhow::bail!(
+            "Candidate construct '{label}' length {} exceeds maximum allowed ({MAX_CONSTRUCT_SEQ_LEN})",
+            residues.len()
+        );
+    }
+    Ok((label, residues))
+}
+
 /// Parses a single candidate construct string, supporting optional `"label:SEQUENCE"` or
 /// inline FASTA `">label\nSEQUENCE"` headers, and validates length bounds (`1..=MAX_CONSTRUCT_SEQ_LEN`).
 pub fn parse_labeled_construct_sequence(

@@ -592,6 +592,8 @@ pub(super) struct EvolutionaryDiagnosticsCtx<'a> {
     pub(super) pross_outcome:
         &'a RescueTrackOutcome<pvault_3d::ProssRescueMutationDto, ProssRescueAbstention>,
     pub(super) serp_outcome: &'a RescueTrackOutcome<pvault_3d::SerpPatchDto, SerpRescueAbstention>,
+    pub(super) has_batch_construct_seqs: bool,
+    pub(super) has_dms_span: bool,
 }
 
 fn cmp_violation_priority(
@@ -767,7 +769,9 @@ fn append_evaluated_clade_diagnostics(
     chain: &ChainViabilityDto,
     violations: &[ConstructColumnViolationDto],
     fitness: &FitnessEvalOutcome,
-    domain_completeness: DomainCompleteness,
+    aligned_span: Option<ConstructSpan1>,
+    unaudited_segments: &[ConstructSpan1],
+    ctx: &EvolutionaryDiagnosticsCtx<'_>,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
     let cat = ConstructDiagnosticCategory::EvolutionaryEpistasis;
@@ -779,7 +783,7 @@ fn append_evaluated_clade_diagnostics(
         }
     );
     let fold_truncated = matches!(
-        domain_completeness,
+        ctx.domain_completeness,
         DomainCompleteness::TruncatedFold { .. }
     );
     if violations.is_empty() && !fitness_destabilizing && !fold_truncated {
@@ -796,7 +800,7 @@ fn append_evaluated_clade_diagnostics(
         out.push(make_chain_pass_diagnostic(
             chain,
             cat,
-            None,
+            aligned_span,
             AuditDiagnosticCode::CladeConservationPass,
             format!(
                 "0 conserved clade or cofactor-contact column violations across {} homologs (Neff = {:.1}{delta_str}).",
@@ -806,7 +810,33 @@ fn append_evaluated_clade_diagnostics(
     } else if !violations.is_empty() {
         append_clade_violations_diagnostic(chain, violations, out);
     }
-    append_fitness_outcome_diagnostic(chain, fitness, out);
+    for &seg in unaudited_segments {
+        out.push(
+            ConstructDiagnosticItemDto::for_chain(
+                chain,
+                ConstructDiagnosticSeverity::Info,
+                cat,
+                Some(seg),
+                AuditDiagnosticCode::UnauditedUnalignedSegment,
+                format!(
+                    "Unaligned non-tag segment aa {}..={} ({} aa) was not covered by any homologous clade alignment in the active vault and was not audited for evolutionary conservation.",
+                    seg.start_1based(),
+                    seg.end_1based(),
+                    seg.len_u16(),
+                ),
+            )
+            .with_remediation(
+                "Audit this segment against a deeper vault (e.g., uniref30_2601) or submit it as an isolated construct if it represents a distinct globular domain.",
+            ),
+        );
+    }
+    append_fitness_outcome_diagnostic(
+        chain,
+        fitness,
+        ctx.has_batch_construct_seqs,
+        ctx.has_dms_span,
+        out,
+    );
 }
 
 pub(super) fn append_chain_evolutionary_diagnostics(
@@ -819,13 +849,17 @@ pub(super) fn append_chain_evolutionary_diagnostics(
         CladeEvalOutcome::Evaluated {
             violations,
             fitness,
+            aligned_span,
+            unaudited_segments,
             ..
         } => {
             append_evaluated_clade_diagnostics(
                 chain,
                 violations,
                 fitness,
-                ctx.domain_completeness,
+                *aligned_span,
+                unaudited_segments,
+                ctx,
                 out,
             );
         }
@@ -969,6 +1003,8 @@ fn append_destabilizing_fitness_warning(
 fn append_fitness_outcome_diagnostic(
     chain: &ChainViabilityDto,
     fitness: &FitnessEvalOutcome,
+    has_batch_construct_seqs: bool,
+    has_dms_span: bool,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
     let cat = ConstructDiagnosticCategory::EvolutionaryEpistasis;
@@ -1029,6 +1065,24 @@ fn append_fitness_outcome_diagnostic(
             reference,
         } => {
             let ref_label = reference.format_score_reference_label();
+            let relation = if *aligned_pct_id >= 99.95 {
+                format!("aligns to auto-matched {ref_label} (100.0% aligned identity)")
+            } else {
+                format!("differs from auto-matched {ref_label} ({aligned_pct_id:.1}% identity)")
+            };
+            let mut hint_opts: Vec<&'static str> = vec!["--cluster-id", "--family"];
+            if !has_batch_construct_seqs {
+                hint_opts.push("construct_seqs");
+            }
+            if !has_dms_span {
+                hint_opts.push("scan_mutagenesis_span");
+            }
+            let hint_list = if hint_opts.len() == 2 {
+                format!("{} or {}", hint_opts[0], hint_opts[1])
+            } else {
+                let last = hint_opts.pop().unwrap_or("--family");
+                format!("{}, or {last}", hint_opts.join(", "))
+            };
             out.push(ConstructDiagnosticItemDto::for_chain(
                 chain,
                 ConstructDiagnosticSeverity::Skipped,
@@ -1036,7 +1090,7 @@ fn append_fitness_outcome_diagnostic(
                 None,
                 AuditDiagnosticCode::EpistasisFitnessSkipped,
                 format!(
-                    "Mutational ΔE fitness scoring abstained: unanchored query differs from auto-matched {ref_label} ({aligned_pct_id:.1}% identity) without confirmed active-site or buried-core defect; raw ortholog-to-centroid ΔE is omitted unless an explicit reference cluster/parent is supplied (use --cluster-id, --family, construct_seqs, or scan_mutagenesis_span)."
+                    "Mutational ΔE fitness scoring abstained: unanchored query {relation} without confirmed active-site or buried-core defect; raw ortholog-to-centroid ΔE is omitted unless an explicit reference cluster/parent is supplied (use {hint_list})."
                 ),
             ));
         }
@@ -1084,6 +1138,12 @@ fn format_pross_skip_message(
         )),
         RescueTrackOutcome::Skipped(ProssRescueAbstention::OuterMembraneBetaBarrel) => Some(format!(
             "3D PROSS surface solubilization skipped: outer-membrane β-barrel detected — lipid-facing transmembrane β-strands require hydrophobic membrane-contact surfaces unsuitable for soluble cytosolic PROSS surface solubilization (Goldenzweig et al., 2016){serp_suffix}."
+        )),
+        RescueTrackOutcome::Skipped(ProssRescueAbstention::MembraneIntent) => Some(format!(
+            "3D PROSS surface solubilization skipped under Membrane expression intent (Goldenzweig et al., 2016 PROSS targets soluble aqueous globular surfaces rather than detergent/lipid-embedded membrane proteins){serp_suffix}."
+        )),
+        RescueTrackOutcome::Skipped(ProssRescueAbstention::NonGlobularFold) => Some(format!(
+            "3D PROSS surface solubilization skipped: 3D fold authority classified this chain as non-globular / intrinsically disordered (Goldenzweig et al., 2016 requires a compact folded globular domain){serp_suffix}."
         )),
         RescueTrackOutcome::NoneNeeded | RescueTrackOutcome::Proposed(_) => None,
     }

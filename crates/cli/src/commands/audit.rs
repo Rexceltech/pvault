@@ -488,16 +488,19 @@ fn append_audit_chain_text(out: &mut String, ch: &ChainViabilityDto, multi_chain
             );
         }
     }
-    append_chain_buffer_audit_text(out, "Buffer & Isoelectric", &ch.buffer_audit);
+    if let Some(ref buf) = ch.buffer_audit {
+        append_chain_buffer_audit_text(out, "Buffer & Isoelectric", buf);
+    }
     if let Some(psol) = ch.protein_sol_score {
         let _ = writeln!(out, "  Protein-Sol (E. coli): {psol:.3} (pop avg 0.45)");
     }
     if let Some(ref cropped_buf) = ch.cropped_buffer_audit {
         append_chain_buffer_audit_text(out, "Cropped Core Buffer", cropped_buf);
     }
-    if !ch.soluble_core_crop.removed_functional_motifs.is_empty() {
-        let motifs_str = ch
-            .soluble_core_crop
+    if let Some(ref crop) = ch.soluble_core_crop
+        && !crop.removed_functional_motifs.is_empty()
+    {
+        let motifs_str = crop
             .removed_functional_motifs
             .iter()
             .map(|m| {
@@ -538,7 +541,9 @@ fn append_audit_chain_text(out: &mut String, ch: &ChainViabilityDto, multi_chain
             ep.top_couplings.len(),
         );
     }
-    append_cleavage_profile_text(out, &ch.cleavage_profile);
+    if let Some(ref cp) = ch.cleavage_profile {
+        append_cleavage_profile_text(out, cp);
+    }
     let sp_prov = ch.signal_peptide_provenance.map_or(
         "predicted",
         pvault_core::biophysics::SignalPeptideProvenance::as_str,
@@ -558,8 +563,8 @@ fn append_audit_chain_text(out: &mut String, ch: &ChainViabilityDto, multi_chain
     if let Some(ref surf) = ch.surface_audit {
         append_surface_audit_provenance_text(out, surf);
     }
-    if let Some(ref rescue) = ch.construct_rescue {
-        append_construct_rescue_text(out, rescue, &ch.cleavage_profile.mature_n_degron);
+    if let (Some(rescue), Some(cp)) = (ch.construct_rescue.as_ref(), ch.cleavage_profile.as_ref()) {
+        append_construct_rescue_text(out, rescue, &cp.mature_n_degron);
     }
 }
 
@@ -1027,14 +1032,14 @@ mod tests {
             compartment_hints: Vec::new(),
             cofactors: Vec::new(),
             backup_orthologs: Vec::new(),
-            cleavage_profile: evaluate_cleavage_and_mature_profile(
+            cleavage_profile: Some(evaluate_cleavage_and_mature_profile(
                 empty_poly,
                 ConstructCompartmentIntent::Cytosolic,
-            ),
-            buffer_audit: evaluate_isoelectric_buffer_audit(&[]),
+            )),
+            buffer_audit: Some(evaluate_isoelectric_buffer_audit(&[])),
             cropped_buffer_audit: None,
-            boundary_cap_audit: evaluate_terminal_boundary_caps(empty_poly, 0, 0),
-            soluble_core_crop: compute_soluble_core_crop(empty_poly),
+            boundary_cap_audit: Some(evaluate_terminal_boundary_caps(empty_poly, 0, 0)),
+            soluble_core_crop: Some(compute_soluble_core_crop(empty_poly)),
             domains: Vec::new(),
             template_mutations: Vec::new(),
             putative_nglyc_positions: Vec::new(),

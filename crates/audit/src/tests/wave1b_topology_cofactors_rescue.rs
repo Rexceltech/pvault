@@ -54,12 +54,12 @@ fn minimal_chain_dto(seq_len: u16) -> ChainViabilityDto {
     dto.gravy = -0.35;
     dto.net_charge_ph74 = -4.0;
     dto.protein_sol_score = Some(0.68);
-    dto.buffer_audit = IsoelectricBufferAuditDto {
+    dto.buffer_audit = Some(IsoelectricBufferAuditDto {
         in_precipitation_zone: false,
         active_pi: 5.5,
         net_charge_ph74: -4.0,
         ..IsoelectricBufferAuditDto::default()
-    };
+    });
     dto
 }
 
@@ -92,6 +92,7 @@ fn default_diagnostics_input<'a>(
         linker_eval: &LinkerEvalOutcome::Unannotated,
         crop_decision: &crate::CropDecision::NotNeeded,
         raw_has_native_leading_sp: false,
+        suite_flags: crate::diagnostics::AuditSuiteRequestFlags::default(),
         is_cropped_slice: false,
         one_d_ctx: crate::diagnostics::OneDDiagnosticsContext::default(),
     }
@@ -116,6 +117,7 @@ fn build_empty_spine(poly: PolypeptideSlice<'_>) -> PrecomputedChainSpine {
         interchain_disulfide_mask: pvault_core::types::FrameMask::falses(len),
         cofactor_pocket_mask: pvault_core::types::FrameMask::falses(len),
         verified_3d_cofactors: Vec::new(),
+        verified_3d_cofactor_spans: Vec::new(),
         has_shared_3d_co_complex: false,
     }
 }
@@ -371,7 +373,7 @@ fn w1b_req1_membrane_intent_skips_globular_pass_and_n_out_myristoylation() {
     mem_chain.gravy = 0.48;
     mem_chain.longest_idr = 10;
     base_crop.removed_functional_motifs = vec![myrist_motif.clone()];
-    mem_chain.soluble_core_crop = base_crop;
+    mem_chain.soluble_core_crop = Some(base_crop);
 
     let pross = RescueTrackOutcome::NotRequested;
     let serp = RescueTrackOutcome::NotRequested;
@@ -401,19 +403,19 @@ fn w1b_req1_membrane_intent_skips_globular_pass_and_n_out_myristoylation() {
     // Confirm compartment plausibility helper explicitly distinguishes N_out vs N_in
     assert!(!is_removed_functional_motif_compartment_plausible(
         &myrist_motif,
-        &mem_chain.soluble_core_crop.topology_spans,
+        &mem_chain.crop().topology_spans,
         ConstructCompartmentIntent::Membrane,
         MembraneNTermTopology::LumenalOrPeriplasmicOutside,
         false,
     ));
     assert!(is_removed_functional_motif_compartment_plausible(
         &myrist_motif,
-        &mem_chain.soluble_core_crop.topology_spans,
+        &mem_chain.crop().topology_spans,
         ConstructCompartmentIntent::Membrane,
         MembraneNTermTopology::CytosolicInside,
         false,
     ));
-    let mut motif_crop = mem_chain.soluble_core_crop.clone();
+    let mut motif_crop = mem_chain.crop().clone();
     filter_compartment_implausible_removed_motifs(
         &mut motif_crop,
         ConstructCompartmentIntent::Membrane,
@@ -693,6 +695,7 @@ fn w1b_req3_canonical_cofactor_dedup_verified_wording_and_crm1_nes_gating() {
         verified_3d: false,
 
         chain_ids: Vec::new(),
+        binding_span: None,
     };
     let pdb_hem = CofactorAnnotationDto {
         label: "HEM".to_owned(),
@@ -701,6 +704,7 @@ fn w1b_req3_canonical_cofactor_dedup_verified_wording_and_crm1_nes_gating() {
         verified_3d: true,
 
         chain_ids: Vec::new(),
+        binding_span: None,
     };
     let pdb_hec = CofactorAnnotationDto {
         label: "HEC".to_owned(),
@@ -709,6 +713,7 @@ fn w1b_req3_canonical_cofactor_dedup_verified_wording_and_crm1_nes_gating() {
         verified_3d: true,
 
         chain_ids: Vec::new(),
+        binding_span: None,
     };
     let mut order_a = Vec::new();
     upsert_cofactor_annotation_canonical(&mut order_a, motif_heme.clone());
@@ -733,6 +738,7 @@ fn w1b_req3_canonical_cofactor_dedup_verified_wording_and_crm1_nes_gating() {
         verified_3d: false,
 
         chain_ids: Vec::new(),
+        binding_span: None,
     };
     let zn_m2 = CofactorAnnotationDto {
         label: "Zn2+".to_owned(),
@@ -741,6 +747,7 @@ fn w1b_req3_canonical_cofactor_dedup_verified_wording_and_crm1_nes_gating() {
         verified_3d: false,
 
         chain_ids: Vec::new(),
+        binding_span: None,
     };
     let zn_g3d = CofactorAnnotationDto {
         label: "Zn2+ / structural metal".to_owned(),
@@ -749,6 +756,7 @@ fn w1b_req3_canonical_cofactor_dedup_verified_wording_and_crm1_nes_gating() {
         verified_3d: true,
 
         chain_ids: Vec::new(),
+        binding_span: None,
     };
     let mut zn_fwd = Vec::new();
     for a in [zn_m1.clone(), zn_m2.clone(), zn_g3d.clone()] {
@@ -774,6 +782,7 @@ fn w1b_req3_rule3_equal_provenance_dedup_and_heteronuclear_mofes() {
         verified_3d: false,
 
         chain_ids: Vec::new(),
+        binding_span: None,
     };
     let heme_long = CofactorAnnotationDto {
         label: "Cytochrome c Heme-Binding CxxCH".to_owned(),
@@ -782,6 +791,7 @@ fn w1b_req3_rule3_equal_provenance_dedup_and_heteronuclear_mofes() {
         verified_3d: false,
 
         chain_ids: Vec::new(),
+        binding_span: None,
     };
     let mut h_fwd = Vec::new();
     upsert_cofactor_annotation_canonical(&mut h_fwd, heme_short.clone());
@@ -799,6 +809,7 @@ fn w1b_req3_rule3_equal_provenance_dedup_and_heteronuclear_mofes() {
         verified_3d: false,
 
         chain_ids: Vec::new(),
+        binding_span: None,
     };
     let nifq_mo_fes = CofactorAnnotationDto {
         label: "NifQ [Mo-3Fe-4S] Cofactor Cluster".to_owned(),
@@ -807,6 +818,7 @@ fn w1b_req3_rule3_equal_provenance_dedup_and_heteronuclear_mofes() {
         verified_3d: false,
 
         chain_ids: Vec::new(),
+        binding_span: None,
     };
     let mut mofes_fwd = Vec::new();
     upsert_cofactor_annotation_canonical(&mut mofes_fwd, fes_rad_sam.clone());
@@ -829,6 +841,7 @@ fn w1b_req3_unverified_1d_cofactor_wording() {
         verified_3d: false,
 
         chain_ids: Vec::new(),
+        binding_span: None,
     };
 
     // 4. Unverified 1D cofactor bucket MUST NOT claim "verified"
@@ -927,12 +940,12 @@ fn w1b_req4_dlvo_buffer_calibration_narrow_colysis_window_and_ortholog_hygiene()
     let mut ubq_chain = minimal_chain_dto(76);
     ubq_chain.gravy = -0.49;
     ubq_chain.protein_sol_score = Some(0.66);
-    ubq_chain.buffer_audit = IsoelectricBufferAuditDto {
+    ubq_chain.buffer_audit = Some(IsoelectricBufferAuditDto {
         in_precipitation_zone: true,
         active_pi: 6.56,
         net_charge_ph74: -0.95,
         ..IsoelectricBufferAuditDto::default()
-    };
+    });
     let pross = RescueTrackOutcome::NotRequested;
     let serp = RescueTrackOutcome::NotRequested;
     let diags_ubq = build_single_chain_diagnostics(&default_diagnostics_input(

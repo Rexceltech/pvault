@@ -652,6 +652,7 @@ fn eval_composite_with_poisoned_spine(
         interchain_disulfide_mask: pvault_core::types::FrameMask::falses(seq.len()),
         cofactor_pocket_mask: pvault_core::types::FrameMask::from_vec(poisoned_mask),
         verified_3d_cofactors: vec![stu],
+        verified_3d_cofactor_spans: Vec::new(),
         has_shared_3d_co_complex: false,
     };
     let mut q = ConstructAuditQuery::new("");

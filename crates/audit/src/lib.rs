@@ -83,6 +83,7 @@ use pvault_core::epistasis::{
     BatchRankingMode, ColumnIndelProfile, ConstructBatchRankEntry, HMM_PRIOR_II, HMM_PRIOR_IM,
     HMM_PRIOR_MI, HMM_TRANS_DIRICHLET_BETA, MIN_BATCH_PARENT_CLADE_BRIDGE_PCT,
     NON_GAP_BITMASK_SLOT, SAMPLED_ROW_BITMASK_WORDS, SampledRowBitmask,
+    parse_labeled_construct_sequence_tolerant,
 };
 use pvault_core::search::HomologSearchPassMode;
 use pvault_core::types::{
@@ -99,7 +100,6 @@ use pvault_query::colabfold::{
 use pvault_query::reader::{
     CladeConservationProfile, HoistedClusterEpistasisTable, MAX_CONSTRUCT_BATCH_SIZE,
     MAX_DMS_WINDOW_COLS, MsaSubsamplingMode, VaultLookupExt, VaultSearchExt,
-    parse_labeled_construct_sequence,
 };
 use pvault_query::service::colabfold::{
     ChainClusterHitCsr, ChainStructuralHitCsr, ColabFoldArchiveBundle, ColabFoldAuditContext,
@@ -569,6 +569,7 @@ pub(crate) struct AuditCoreRequest<'a> {
 const MAX_MODAL_BATCH_SEED_SAMPLES: usize = 16;
 
 /// Parsed labeled batch construct candidate retained for modal-cluster cold batch seeding.
+#[derive(Clone)]
 struct ParsedBatchCandidate {
     label: String,
     residues: Vec<Residue>,
@@ -592,10 +593,16 @@ struct EmptyChainSeedSpec<'a> {
     sampled_batch_candidates: &'a [ParsedBatchCandidate],
 }
 
+struct BatchValidationResult {
+    sampled_candidates: Vec<ParsedBatchCandidate>,
+    empty_entry_diagnostics: Vec<ConstructDiagnosticItemDto>,
+}
+
 fn validate_batch_and_dms_request(
     query: &ConstructAuditQuery<'_>,
-) -> anyhow::Result<Vec<ParsedBatchCandidate>> {
+) -> anyhow::Result<BatchValidationResult> {
     let mut sampled_candidates: Vec<ParsedBatchCandidate> = Vec::new();
+    let mut empty_entry_diagnostics: Vec<ConstructDiagnosticItemDto> = Vec::new();
     if let Some(seqs) = query.batch_construct_seqs {
         if seqs.is_empty() {
             anyhow::bail!("construct_seqs cannot be empty");
@@ -606,27 +613,40 @@ fn validate_batch_and_dms_request(
                 seqs.len()
             );
         }
-        let n = seqs.len();
-        let sample_count = n.min(MAX_MODAL_BATCH_SEED_SAMPLES);
-        let mut next_sample_slot = 0usize;
-        let mut next_sample_idx = 0usize;
-        sampled_candidates.reserve(sample_count);
+        let mut non_empty_parsed: Vec<ParsedBatchCandidate> = Vec::new();
         for (idx, raw) in seqs.iter().enumerate() {
-            let (label, res) = parse_labeled_construct_sequence(raw.as_ref(), idx)?;
-            if next_sample_slot < sample_count && idx == next_sample_idx {
-                sampled_candidates.push(ParsedBatchCandidate {
+            let (label, res) = parse_labeled_construct_sequence_tolerant(raw.as_ref(), idx)?;
+            if res.is_empty() {
+                empty_entry_diagnostics.push(
+                    ConstructDiagnosticItemDto::for_complex(
+                        ConstructDiagnosticSeverity::Warning,
+                        ConstructDiagnosticCategory::InputValidation,
+                        AuditDiagnosticCode::EmptySequence,
+                        format!(
+                            "Batch entry '{label}' (index {idx}) contains 0 valid amino-acid residues and was ranked as an EMPTY_SEQUENCE outlier.",
+                        ),
+                    )
+                    .with_remediation(
+                        "Remove empty FASTA records or supply a valid amino-acid sequence for this batch entry.",
+                    ),
+                );
+            } else {
+                non_empty_parsed.push(ParsedBatchCandidate {
                     label,
                     residues: res,
                 });
-                next_sample_slot += 1;
-                if next_sample_slot < sample_count {
-                    next_sample_idx = if n <= MAX_MODAL_BATCH_SEED_SAMPLES {
-                        next_sample_slot
-                    } else {
-                        (next_sample_slot * (n - 1)) / (sample_count - 1)
-                    };
-                }
             }
+        }
+        let n = non_empty_parsed.len();
+        let sample_count = n.min(MAX_MODAL_BATCH_SEED_SAMPLES);
+        sampled_candidates.reserve(sample_count);
+        for slot in 0..sample_count {
+            let pick = if n <= MAX_MODAL_BATCH_SEED_SAMPLES {
+                slot
+            } else {
+                (slot * (n - 1)) / (sample_count - 1)
+            };
+            sampled_candidates.push(non_empty_parsed[pick].clone());
         }
     }
     if let Some(span) = query.dms_span {
@@ -637,7 +657,10 @@ fn validate_batch_and_dms_request(
             );
         }
     }
-    Ok(sampled_candidates)
+    Ok(BatchValidationResult {
+        sampled_candidates,
+        empty_entry_diagnostics,
+    })
 }
 
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
@@ -647,9 +670,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         self,
         query: &ConstructAuditQuery<'_>,
     ) -> anyhow::Result<ConstructAuditReportDto> {
-        let sampled_batch_candidates = validate_batch_and_dms_request(query)?;
+        let BatchValidationResult {
+            sampled_candidates: sampled_batch_candidates,
+            empty_entry_diagnostics,
+        } = validate_batch_and_dms_request(query)?;
         let raw_is_empty = query.fasta_or_seq.trim().is_empty();
         let mut parsed = parse_audit_chains_tolerant(query.fasta_or_seq);
+        parsed.diagnostics.extend(empty_entry_diagnostics);
         let mut explicit_cid = match query.cluster_selector {
             Some(sel) => Some(self.reader().resolve_cluster(sel)?),
             None => None,
@@ -911,8 +938,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             outer_sp,
             ExtremeCTagPolicy::Detect,
         );
-        let n_s0 = scan_with_epea.n_synthetic_end.min(eval_len);
-        let c_e0_with_epea = scan_with_epea.c_synthetic_start.min(eval_len).max(n_s0);
+        // P0-1: Strip BOTH cleavable and sterically blocked (`P1' == Pro`) terminal affinity/protease
+        // cassettes on `search_cargo` while leaving `expressed_chain`, `mature_span`, and
+        // `BLOCKED_PROTEASE_CLEAVAGE_SITE` untouched.
+        let search_bounds = scan_with_epea.search_cargo_bounds(&eval_chain.residues);
+        let n_s0 = search_bounds.start.min(eval_len);
+        let c_e0_with_epea = search_bounds.end.min(eval_len).max(n_s0);
         let c_e0 = if has_terminal_epea
             && matches!(
                 scan_with_epea.c_protease,
@@ -923,7 +954,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 outer_sp,
                 ExtremeCTagPolicy::SuppressExactWildType,
             );
-            let c_e0_no_epea = scan_no_epea.c_synthetic_start.min(eval_len).max(n_s0);
+            let c_e0_no_epea = scan_no_epea
+                .search_cargo_bounds(&eval_chain.residues)
+                .end
+                .min(eval_len)
+                .max(n_s0);
             if c_e0_with_epea < c_e0_no_epea
                 && self.is_native_conserved_cterm_epea_pre_search(
                     &eval_chain.residues[n_s0..c_e0_no_epea],
@@ -940,15 +975,22 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         };
         let can_strip =
             (n_s0 > 0 || c_e0 < eval_len) && c_e0.saturating_sub(n_s0) >= MIN_MATURE_CORE_LEN;
-        let (cargo_residues, cargo_offset_in_eval, cassette_strip_kind) = if can_strip {
-            (
-                eval_chain.residues[n_s0..c_e0].to_vec(),
-                u16::try_from(n_s0).unwrap_or(u16::MAX),
-                CassetteStripKind::from_flags(n_s0 > 0, c_e0 < eval_len),
-            )
-        } else {
-            (eval_chain.residues.clone(), 0, CassetteStripKind::None)
-        };
+        let (cargo_residues, cargo_offset_in_eval, cassette_strip_kind, blocked_n_p1_prime_scar) =
+            if can_strip {
+                (
+                    eval_chain.residues[n_s0..c_e0].to_vec(),
+                    u16::try_from(n_s0).unwrap_or(u16::MAX),
+                    CassetteStripKind::from_flags(n_s0 > 0, c_e0 < eval_len),
+                    search_bounds.blocked_n_p1_prime_scar,
+                )
+            } else {
+                (
+                    eval_chain.residues.clone(),
+                    0,
+                    CassetteStripKind::None,
+                    false,
+                )
+            };
         let cargo_chain = ParsedFastaChain {
             chain_id: chain.chain_id,
             header: chain.header.clone(),
@@ -962,6 +1004,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             cargo_chain,
             cargo_offset_in_eval,
             cassette_strip_kind,
+            blocked_n_p1_prime_scar,
             builtin_fusion,
             execution_mode: mode,
         })
@@ -1552,8 +1595,9 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
 
     fn build_exact_probe_variants(
         residues: &[Residue],
+        blocked_n_p1_prime_scar: bool,
     ) -> Vec<(ExactMemberMatchFrame, Vec<Residue>)> {
-        let mut variants: Vec<(ExactMemberMatchFrame, Vec<Residue>)> = Vec::with_capacity(4);
+        let mut variants: Vec<(ExactMemberMatchFrame, Vec<Residue>)> = Vec::with_capacity(6);
         variants.push((ExactMemberMatchFrame::FullLengthVerbatim, residues.to_vec()));
         if residues.contains(&Residue::U) {
             let ux: Vec<Residue> = residues
@@ -1562,9 +1606,32 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 .collect();
             variants.push((ExactMemberMatchFrame::FullLengthVerbatim, ux));
         }
+        // P0-1: When `search_cargo_bounds()` stripped a blocked N-terminal protease motif (e.g.,
+        // `MGSSHHHHHHENLYFQ`) leaving a single `P1' == Pro` scar immediately before initiator `M`,
+        // probe skipping that leading `P` scar so exact-member lookup resolves WT cargo (e.g.,
+        // `P0A910` OmpA) directly onto its canonical cluster without misclassifying native `PM...`.
+        if blocked_n_p1_prime_scar
+            && residues.len() > MIN_MATURE_CORE_LEN
+            && residues[0] == Residue::P
+            && residues[1] == Residue::M
+        {
+            let scar_stripped = &residues[1..];
+            variants.push((
+                ExactMemberMatchFrame::NTermCassetteShifted,
+                scar_stripped.to_vec(),
+            ));
+            if scar_stripped.contains(&Residue::U) {
+                let ux: Vec<Residue> = scar_stripped
+                    .iter()
+                    .map(|&r| if r == Residue::U { Residue::X } else { r })
+                    .collect();
+                variants.push((ExactMemberMatchFrame::NTermCassetteShifted, ux));
+            }
+        }
         let cassette = pvault_core::biophysics::scan_terminal_engineering_cassettes(residues, None);
-        let core_s0 = cassette.n_synthetic_end.min(residues.len());
-        let core_e0 = cassette.c_synthetic_start.min(residues.len()).max(core_s0);
+        let bounds = cassette.search_cargo_bounds(residues);
+        let core_s0 = bounds.start.min(residues.len());
+        let core_e0 = bounds.end.min(residues.len()).max(core_s0);
         if (core_s0 > 0 || core_e0 < residues.len())
             && (core_e0 - core_s0) >= pvault_core::biophysics::MIN_MATURE_CORE_LEN
         {
@@ -1581,6 +1648,16 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                     .map(|&r| if r == Residue::U { Residue::X } else { r })
                     .collect();
                 variants.push((frame, core_ux));
+            }
+            if bounds.blocked_n_p1_prime_scar
+                && core_slice.len() > MIN_MATURE_CORE_LEN
+                && core_slice[0] == Residue::P
+                && core_slice[1] == Residue::M
+            {
+                variants.push((
+                    ExactMemberMatchFrame::NTermCassetteShifted,
+                    core_slice[1..].to_vec(),
+                ));
             }
         }
         variants
@@ -1654,6 +1731,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
     fn search_single_audit_chain_clusters(
         self,
         residues: &[Residue],
+        blocked_n_p1_prime_scar: bool,
         search_forced_cid: Option<ClusterId>,
         mut promote_primary_cid: Option<ClusterId>,
         pass_mode: HomologSearchPassMode,
@@ -1662,7 +1740,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         Vec<pvault_query::reader::TransitiveClusterHit>,
         Option<ExactMemberAnchor>,
     ) {
-        let probe_variants = Self::build_exact_probe_variants(residues);
+        let probe_variants = Self::build_exact_probe_variants(residues, blocked_n_p1_prime_scar);
         let mut exact_anchor: Option<ExactMemberAnchor> = None;
         if let Some((exact_cid, anchor)) =
             self.probe_exact_member_stage1(&probe_variants, candidate_seqs)
@@ -1715,8 +1793,10 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         (matched, exact_anchor)
     }
 
-    /// Bounded Pass-2 sub-segment cluster search over uncovered `>= 45 aa` domain gaps left by
-    /// Pass-1 non-overlapping cover (`INV-W2A-COVER-INTERVALS-1`, `INV-W2A-PASS2-BOUNDED-2`).
+    /// Bounded iterative Pass-2 sub-segment cluster search over uncovered `>= 45 aa` globular
+    /// flanks left by Pass-1 non-overlapping cover (`INV-W2A-COVER-INTERVALS-1`,
+    /// `INV-W2A-PASS2-BOUNDED-2`, `P0-4`): hard-capped at `<= 3` secondary flanks per chain,
+    /// tracking visited flanks monotonically and skipping 1D low-complexity/IDR or SP/TM overhangs.
     fn enrich_uncovered_domain_segments_pass2(
         self,
         residues: &[Residue],
@@ -1724,13 +1804,23 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         candidate_seqs: Option<&RoaringBitmap>,
         matched: &mut Vec<pvault_query::reader::TransitiveClusterHit>,
     ) {
+        const MAX_ITERATIVE_SECONDARY_FLANKS: usize = 3;
         let Some(Pass1CoverUncoveredPlan {
             cover_indices,
-            uncovered_segments: uncovered,
+            uncovered_segments: initial_uncovered,
         }) = Self::pass1_cover_indices_and_uncovered_segments(matched, residues.len())
         else {
             return;
         };
+        let topo_spans = pvault_core::biophysics::compute_soluble_core_crop(
+            pvault_core::types::PolypeptideSlice::full_length(residues),
+        )
+        .topology_spans;
+        if initial_uncovered.iter().all(|&(s0, e0)| {
+            chain_eval::is_flank_idr_or_sp_tm_overhang(residues, s0, e0, &topo_spans)
+        }) {
+            return;
+        }
         let view = self.reader().index_view();
         let db_num_seqs = (view.num_clusters() as u64).max(1);
         let actual_residues = (view.centroid_arena().len() as u64).saturating_mul(8) / 5;
@@ -1741,7 +1831,32 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             .map(|&idx| (matched[idx].cluster_id, matched[idx].query_span))
             .collect();
         let mut accepted_pass2: Vec<pvault_query::reader::TransitiveClusterHit> = Vec::new();
-        for (seg_s0, seg_e0) in uncovered {
+        let mut visited_flanks: Vec<(usize, usize)> =
+            Vec::with_capacity(MAX_ITERATIVE_SECONDARY_FLANKS);
+        let mut flanks_searched = 0usize;
+
+        while flanks_searched < MAX_ITERATIVE_SECONDARY_FLANKS {
+            let current_uncovered = if flanks_searched == 0 {
+                initial_uncovered.clone()
+            } else {
+                let mut cover_refs: Vec<&pvault_query::reader::TransitiveClusterHit> =
+                    cover_indices.iter().map(|&idx| &matched[idx]).collect();
+                cover_refs.extend(accepted_pass2.iter());
+                Self::find_uncovered_domain_segments_from_cover(
+                    &cover_refs,
+                    residues.len(),
+                    45,
+                    MAX_ITERATIVE_SECONDARY_FLANKS,
+                )
+            };
+            let Some((seg_s0, seg_e0)) = current_uncovered.into_iter().find(|&(s0, e0)| {
+                !visited_flanks.contains(&(s0, e0))
+                    && !chain_eval::is_flank_idr_or_sp_tm_overhang(residues, s0, e0, &topo_spans)
+            }) else {
+                break;
+            };
+            visited_flanks.push((seg_s0, seg_e0));
+            flanks_searched += 1;
             let Some(seg) = residues.get(seg_s0..seg_e0) else {
                 continue;
             };
@@ -1824,8 +1939,14 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                     seeded_unique_member_sid,
                 )
             };
+            // INV-SEAM-5: preserve multi-copy permutation invariance by only enabling blocked
+            // P1'==Pro scar probing when ALL active copies in the equivalence class carry that scar.
+            let all_blocked_scar = active_members
+                .iter()
+                .all(|&m| prepared[m].blocked_n_p1_prime_scar);
             let (raw_hits, raw_anchor) = self.search_single_audit_chain_clusters(
                 &cargo_chains[rep_idx].residues,
+                all_blocked_scar,
                 search_forced_cid,
                 promote_primary_cid,
                 pass_mode,
@@ -1867,7 +1988,8 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
     ) -> (Option<ClusterId>, Option<ClusterId>) {
         let is_unanchored_unique_seed =
             idx == 0 && is_monomer && explicit_cid.is_none() && seeded_unique_member_sid.is_some();
-        let mut header_cid = (idx == 0 && is_monomer).then_some(explicit_cid).flatten();
+        let explicit_forced_cid = (idx == 0 && is_monomer).then_some(explicit_cid).flatten();
+        let mut header_cid = explicit_forced_cid;
         if header_cid.is_none()
             && !is_unanchored_unique_seed
             && let Some(sid) =
@@ -1876,11 +1998,14 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         {
             header_cid = self.reader().index_view().cluster_id_for_seq(sid);
         }
-        let search_forced_cid = if is_monomer { header_cid } else { None };
+        // P0-4: Only suppress Pass-2 uncovered-flank search on an explicit user `cluster_selector`,
+        // never when a single-domain FASTA header happened to match one domain of a chimera
+        // (`GFP-(GGGGS)3-T4L`). Promote `header_cid` via `promote_primary_cid` instead.
+        let search_forced_cid = explicit_forced_cid;
         let promote_primary_cid = if is_unanchored_unique_seed {
             seeded_unique_member_sid
                 .and_then(|sid| self.reader().index_view().cluster_id_for_seq(sid))
-        } else if !is_monomer {
+        } else if explicit_forced_cid.is_none() {
             header_cid
         } else {
             None
@@ -1942,6 +2067,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
 
             let (matched, exact_anchor) = self.search_single_audit_chain_clusters(
                 &chain.residues,
+                false,
                 search_key.0,
                 search_key.1,
                 pass_mode,
@@ -2093,6 +2219,27 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             out.diagnostics,
         );
         let cofactors = Self::collect_complex_cofactors(valid_dtos, out.diagnostics);
+        // P0-3b: Downgrade monomer `AlreadySolved` -> `HomologComplexKnown` whenever DOMAK 3D
+        // detected a truncated globular fold (`TRUNCATED_GLOBULAR_DOMAIN`), rewriting
+        // `novelty_note` and clearing monomer assembly diagnostics so PDB novelty never claims a
+        // chopped fragment is already solved as an intact fold.
+        if ctx.valid_subset.stoichiometry == ComplexStoichiometryKind::Monomer
+            && novelty_eval.novelty_status == ConstructNoveltyStatus::AlreadySolved
+            && out
+                .diagnostics
+                .iter()
+                .any(|d| d.code == AuditDiagnosticCode::TruncatedGlobularDomain)
+        {
+            novelty_eval.novelty_status = ConstructNoveltyStatus::HomologComplexKnown;
+            novelty_eval.monomer_assembly_diagnostics.clear();
+            let tpl_label = novelty_eval.shared_pdb_assemblies.first().map_or_else(
+                || "experimental PDB template".to_owned(),
+                |a| format!("PDB {}", a.pdb_id),
+            );
+            novelty_eval.novelty_note = format!(
+                "Truncated globular construct aligns to full-length {tpl_label}, which covers the intact reference fold rather than this severed fragment."
+            );
+        }
         out.diagnostics
             .append(&mut novelty_eval.paralog_competition_diagnostics);
         out.diagnostics
@@ -2986,10 +3133,17 @@ fn resolve_authoritative_batch_parent(
             return Some(proj);
         }
     }
-    let first_raw = batch_seqs.first()?;
-    let (_, first_res) = parse_labeled_construct_sequence(first_raw, 0).ok()?;
-    let proj = project_batch_seq_onto_centroid(h_table, &first_res);
-    (proj.aligned_positions > 0).then_some(proj)
+    for (idx, raw) in batch_seqs.iter().enumerate() {
+        let Ok((_, first_res)) = parse_labeled_construct_sequence_tolerant(raw, idx) else {
+            continue;
+        };
+        if first_res.is_empty() {
+            continue;
+        }
+        let proj = project_batch_seq_onto_centroid(h_table, &first_res);
+        return (proj.aligned_positions > 0).then_some(proj);
+    }
+    None
 }
 
 /// Constructs a tag-masked [`chain_eval::DmsConstructFrame`] in expressed 1-based coordinates by
@@ -3018,7 +3172,7 @@ fn build_dms_construct_frame<'a>(
     let mut e0 = s0
         .saturating_add(prepared.cargo_chain.residues.len())
         .min(expressed_len);
-    if let Some(cp) = primary_chain.map(|c| &c.cleavage_profile)
+    if let Some(cp) = primary_chain.and_then(|c| c.cleavage_profile.as_ref())
         && (cp.cleavage_pos.is_some() || cp.c_cleavage_pos.is_some())
         && let Some(mature_span) = cp.mature_span
     {
@@ -3074,9 +3228,12 @@ fn reanchor_parent_anchored_top_defects(
         let Some(raw_seq) = batch_seqs.get(idx) else {
             continue;
         };
-        let Ok((_, cand_res)) = parse_labeled_construct_sequence(raw_seq, idx) else {
+        let Ok((_, cand_res)) = parse_labeled_construct_sequence_tolerant(raw_seq, idx) else {
             continue;
         };
+        if cand_res.is_empty() {
+            continue;
+        }
         let cand = project_batch_seq_onto_centroid(h_table, &cand_res);
         entry.top_defect = compute_parent_relative_top_defect(h_table, &parent, &cand);
     }

@@ -111,7 +111,10 @@ fn check_retained_affinity_tag_only_signal_peptide(
         let Some(chain) = find_chain(report, cid) else {
             continue;
         };
-        let tags = &chain.cleavage_profile.detected_tags;
+        let Some(cp) = chain.cleavage_profile.as_ref() else {
+            continue;
+        };
+        let tags = &cp.detected_tags;
         if !tags.is_empty()
             && tags
                 .iter()
@@ -379,8 +382,8 @@ fn check_uncaught_internal_tag_protease(
         };
         let cleavage_text = chain
             .cleavage_profile
-            .protease_site
-            .as_deref()
+            .as_ref()
+            .and_then(|cp| cp.protease_site.as_deref())
             .unwrap_or(diag.message.as_str());
         for protease in CleavageTagProtease::ALL {
             if !protease.mentioned_in_cleavage_text(cleavage_text) {
@@ -413,17 +416,23 @@ fn check_uncaught_internal_tag_protease(
     }
 }
 
-fn chain_baseline_buffer_verdict(chain: &ChainViabilityDto) -> BufferZoneVerdict {
+fn chain_baseline_buffer_verdict(chain: &ChainViabilityDto) -> Option<BufferZoneVerdict> {
     if let Some(wt) = chain
         .recommended_variants
         .iter()
         .find(|v| v.variant_id == "wt_cropped_core")
     {
-        classify_buffer_zone_ph74(wt.isoelectric_point, wt.net_charge_ph74)
+        Some(classify_buffer_zone_ph74(
+            wt.isoelectric_point,
+            wt.net_charge_ph74,
+        ))
     } else if let Some(ref cropped) = chain.cropped_buffer_audit {
-        cropped.buffer_zone_verdict()
+        Some(cropped.buffer_zone_verdict())
     } else {
-        chain.buffer_audit.buffer_zone_verdict()
+        chain
+            .buffer_audit
+            .as_ref()
+            .map(pvault_core::biophysics::IsoelectricBufferAuditDto::buffer_zone_verdict)
     }
 }
 
@@ -437,7 +446,9 @@ fn check_synthesized_variant_induces_isoelectric_crash(
         if chain.recommended_variants.is_empty() {
             continue;
         }
-        let baseline = chain_baseline_buffer_verdict(chain);
+        let Some(baseline) = chain_baseline_buffer_verdict(chain) else {
+            continue;
+        };
         if baseline == BufferZoneVerdict::IsoelectricCrash {
             continue;
         }
@@ -541,7 +552,9 @@ fn check_dms_scored_inside_stripped_tag(
     let Some(chain) = report.chains.first() else {
         return;
     };
-    let cp = &chain.cleavage_profile;
+    let Some(cp) = chain.cleavage_profile.as_ref() else {
+        return;
+    };
     if cp.cleavage_pos.is_none() && cp.c_cleavage_pos.is_none() {
         return;
     }
@@ -642,16 +655,18 @@ mod tests {
             compartment_hints: Vec::new(),
             cofactors: Vec::new(),
             backup_orthologs: Vec::new(),
-            cleavage_profile: CleavageMatureProfileDto::default(),
-            buffer_audit: IsoelectricBufferAuditDto {
+            cleavage_profile: Some(CleavageMatureProfileDto::default()),
+            buffer_audit: Some(IsoelectricBufferAuditDto {
                 in_precipitation_zone: false,
                 active_pi: 5.5,
                 net_charge_ph74: -4.0,
                 ..IsoelectricBufferAuditDto::default()
-            },
+            }),
             cropped_buffer_audit: None,
-            boundary_cap_audit: TerminalBoundaryCapAuditDto::default(),
-            soluble_core_crop: compute_soluble_core_crop(PolypeptideSlice::full_length(&[])),
+            boundary_cap_audit: Some(TerminalBoundaryCapAuditDto::default()),
+            soluble_core_crop: Some(compute_soluble_core_crop(
+                PolypeptideSlice::full_length(&[]),
+            )),
             domains: Vec::new(),
             template_mutations: Vec::new(),
             putative_nglyc_positions: Vec::new(),
@@ -676,6 +691,7 @@ mod tests {
             label: variant_id.to_owned(),
             rationale: String::new(),
             crop_span: span(1, 120),
+            mature_span: None,
             mutations_applied: Vec::new(),
             mutation_count: 0,
             predicted_delta_sap_8a: 0.0,
@@ -703,7 +719,7 @@ mod tests {
         assert!(check_report_coherence(&ConstructAuditReportDto::default()).is_empty());
 
         let mut chain = minimal_chain(1);
-        chain.cleavage_profile.detected_tags = vec![DetectedTerminalTagDto {
+        chain.cleavage_profile.as_mut().expect("cp").detected_tags = vec![DetectedTerminalTagDto {
             kind: TerminalTagKind::HisTag,
             terminus: TagTerminus::NTerm,
             span: span(1, 8),
@@ -746,7 +762,7 @@ mod tests {
     #[test]
     fn rule1_retained_affinity_tag_only_signal_peptide() {
         let mut chain = minimal_chain(1);
-        chain.cleavage_profile.detected_tags = vec![DetectedTerminalTagDto {
+        chain.cleavage_profile.as_mut().expect("cp").detected_tags = vec![DetectedTerminalTagDto {
             kind: TerminalTagKind::SignalPeptide,
             terminus: TagTerminus::NTerm,
             span: span(1, 20),
@@ -957,7 +973,8 @@ mod tests {
     #[test]
     fn rule4_uncaught_internal_tag_protease_ignores_unrelated_endogenous_furin() {
         let mut chain = minimal_chain(1);
-        chain.cleavage_profile.protease_site = Some("TEV (ENLYFQ↓X)".to_owned());
+        chain.cleavage_profile.as_mut().expect("cp").protease_site =
+            Some("TEV (ENLYFQ↓X)".to_owned());
         chain.liability_motifs = vec![
             "@tev_protease (TEV Protease Cleavage Site [62..=68])".to_owned(),
             "@furin_dibasic (Furin Dibasic Cleavage Site [88..=91])".to_owned(),
@@ -1002,7 +1019,7 @@ mod tests {
             ("Thrombin (LVPR↓GS)", "@thrombin_site (Thrombin [50..=55])"),
         ] {
             let mut ch = minimal_chain(1);
-            ch.cleavage_profile.protease_site = Some(prot_site.to_owned());
+            ch.cleavage_profile.as_mut().expect("cp").protease_site = Some(prot_site.to_owned());
             ch.liability_motifs = vec![motif.to_owned()];
             let mut r = single_chain_report(ch.clone());
             r.diagnostics.push(ConstructDiagnosticItemDto::for_chain(
@@ -1053,12 +1070,12 @@ mod tests {
 
         // Negative: baseline is already IsoelectricCrash -> variant in crash zone is not newly induced
         let mut chain_already = minimal_chain(1);
-        chain_already.buffer_audit = IsoelectricBufferAuditDto {
+        chain_already.buffer_audit = Some(IsoelectricBufferAuditDto {
             in_precipitation_zone: true,
             active_pi: 7.35,
             net_charge_ph74: -0.2,
             ..IsoelectricBufferAuditDto::default()
-        };
+        });
         chain_already.recommended_variants = vec![make_variant("cys_scrubbed", 7.35, -0.2)];
         assert!(check_report_coherence(&single_chain_report(chain_already)).is_empty());
     }
@@ -1117,8 +1134,9 @@ mod tests {
     #[test]
     fn rule8_dms_scored_inside_stripped_tag_covers_singles_and_doubles() {
         let mut chain = minimal_chain(1);
-        chain.cleavage_profile.cleavage_pos = Some(pos(14));
-        chain.cleavage_profile.mature_span = Some(span(15, 120));
+        let cp = chain.cleavage_profile.as_mut().expect("cp");
+        cp.cleavage_pos = Some(pos(14));
+        cp.mature_span = Some(span(15, 120));
         let mut rep = single_chain_report(chain);
         rep.dms_window = Some(WindowedDmsReport {
             target: DmsWindowTarget::Construct { span: span(1, 25) },

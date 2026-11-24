@@ -7,6 +7,7 @@ mod homomer_phase_a;
 mod motifs_metals_and_rescue;
 mod multidomain_and_cropping;
 mod ortholog_ranking_and_polish;
+mod pass1_engine_ssot;
 mod pr3_retirement_and_cofactors;
 mod preflight_and_dto;
 mod wave0_adts;
