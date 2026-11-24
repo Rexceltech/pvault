@@ -386,15 +386,15 @@ pub struct MpnnWeightsView<'a> {
     model_kind: MpnnModelKind,
     config: MpnnConfig,
     attribution: &'a str,
-    pub pos_linear: LinearWeights<'a>,
-    pub edge_embedding: LinearWeights<'a>,
-    pub norm_edges: LayerNormWeights<'a>,
-    pub w_e: LinearWeights<'a>,
+    pub(crate) pos_linear: LinearWeights<'a>,
+    pub(crate) edge_embedding: LinearWeights<'a>,
+    pub(crate) norm_edges: LayerNormWeights<'a>,
+    pub(crate) w_e: LinearWeights<'a>,
     /// Token embedding table `[vocab_size, hidden_dim]` row-major.
-    pub w_s: &'a [f32],
-    pub enc_layers: Vec<EncLayerWeights<'a>>,
-    pub dec_layers: Vec<DecLayerWeights<'a>>,
-    pub w_out: LinearWeights<'a>,
+    pub(crate) w_s: &'a [f32],
+    pub(crate) enc_layers: Vec<EncLayerWeights<'a>>,
+    pub(crate) dec_layers: Vec<DecLayerWeights<'a>>,
+    pub(crate) w_out: LinearWeights<'a>,
 }
 
 #[inline]
@@ -735,6 +735,62 @@ impl<'a> MpnnWeightsView<'a> {
     pub const fn attribution(&self) -> &'a str {
         self.attribution
     }
+
+    /// Returns the validated `PositionalEncodings.linear` zero-copy weights.
+    #[inline]
+    #[must_use]
+    pub const fn pos_linear(&self) -> LinearWeights<'a> {
+        self.pos_linear
+    }
+
+    /// Returns the validated `features.edge_embedding` zero-copy weights.
+    #[inline]
+    #[must_use]
+    pub const fn edge_embedding(&self) -> LinearWeights<'a> {
+        self.edge_embedding
+    }
+
+    /// Returns the validated `features.norm_edges` zero-copy weights.
+    #[inline]
+    #[must_use]
+    pub const fn norm_edges(&self) -> LayerNormWeights<'a> {
+        self.norm_edges
+    }
+
+    /// Returns the validated `W_e` zero-copy weights.
+    #[inline]
+    #[must_use]
+    pub const fn w_e(&self) -> LinearWeights<'a> {
+        self.w_e
+    }
+
+    /// Returns the validated `W_s` token embedding table (`[vocab_size, hidden_dim]`).
+    #[inline]
+    #[must_use]
+    pub const fn w_s(&self) -> &'a [f32] {
+        self.w_s
+    }
+
+    /// Returns the validated encoder layer zero-copy views.
+    #[inline]
+    #[must_use]
+    pub fn enc_layers(&self) -> &[EncLayerWeights<'a>] {
+        &self.enc_layers
+    }
+
+    /// Returns the validated decoder layer zero-copy views.
+    #[inline]
+    #[must_use]
+    pub fn dec_layers(&self) -> &[DecLayerWeights<'a>] {
+        &self.dec_layers
+    }
+
+    /// Returns the validated `W_out` output projection zero-copy weights.
+    #[inline]
+    #[must_use]
+    pub const fn w_out(&self) -> LinearWeights<'a> {
+        self.w_out
+    }
 }
 
 /// Returns the canonical ordered element counts for every tensor in a `PVMPNN01` backbone model.
@@ -946,8 +1002,8 @@ mod tests {
         assert_eq!(view.model_kind(), MpnnModelKind::ProteinMpnn);
         assert_eq!(view.config(), tiny_config());
         assert_eq!(view.attribution(), "MIT License (synthetic test fixture)");
-        assert_eq!(view.enc_layers.len(), 1);
-        assert_eq!(view.dec_layers.len(), 1);
+        assert_eq!(view.enc_layers().len(), 1);
+        assert_eq!(view.dec_layers().len(), 1);
 
         // Single-bit flip in k_neighbors (byte 18) must fail header_crc32c!
         let mut flip_k = buf.clone();

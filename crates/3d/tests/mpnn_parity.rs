@@ -624,4 +624,44 @@ fn fail_closed_pvmpnn01_format_and_non_canonical_residues() {
     .expect("non-canonical");
     assert!(nc_out.wt_tokens.iter().all(|&t| t == 20));
     assert!(nc_out.ddg_log_odds.iter().flatten().all(|v| v.is_finite()));
+
+    // Cross-k_neighbors encoded backbone mismatch (k=6 encoded vs k=4 weights, same hidden_dim=8)
+    // must fail closed rather than silently evaluating against the wrong k-NN graph.
+    let cases = parse_golden_cases();
+    let c1 = &cases[1]; // L = 12
+    let bb12 = MpnnBackboneInput::single_chain(&c1.atoms);
+    let enc_k6 = encode_backbone_with_scratch(&weights, &bb12, &mut scratch).expect("encode k=6");
+    assert_eq!(enc_k6.len(), 12);
+    assert_eq!(enc_k6.k_eff(), 6);
+    assert_eq!(enc_k6.hidden_dim(), 8);
+    let cfg_k4 = MpnnConfig {
+        hidden_dim: 8,
+        pos_emb_dim: 4,
+        num_enc_layers: 1,
+        num_dec_layers: 1,
+        k_neighbors: 4,
+        num_rbf: 2,
+        max_rel_pos: 4,
+        vocab_size: MPNN_VOCAB_SIZE,
+    };
+    let lens_k4 = pvault_3d::mpnn::format::canonical_tensor_lengths(cfg_k4);
+    let zeros_k4: Vec<Vec<f32>> = lens_k4.iter().map(|&n| vec![0.0_f32; n]).collect();
+    let refs_k4: Vec<&[f32]> = zeros_k4.iter().map(Vec::as_slice).collect();
+    let buf_k4 = serialize_mpnn_weights(
+        cfg_k4,
+        MpnnModelKind::ProteinMpnn,
+        &refs_k4,
+        "MIT License (k=4 mismatch test)",
+    )
+    .expect("serialize k=4");
+    let w_k4 = buf_k4.as_view().expect("view k=4");
+    assert_eq!(
+        score_single_mutants_tied_ddg_from_encoded(&w_k4, &enc_k6, &c1.residues, &mut scratch)
+            .unwrap_err(),
+        MpnnInputError::LengthMismatch {
+            field: "k_eff",
+            expected: 4,
+            actual: 6,
+        }
+    );
 }

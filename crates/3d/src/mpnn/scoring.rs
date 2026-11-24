@@ -29,12 +29,63 @@ use pvault_core::types::Residue;
 /// Reusable encoded backbone representation produced by the `ProteinMPNN` encoder.
 #[derive(Clone, Debug)]
 pub struct MpnnEncodedBackbone {
-    pub len: usize,
-    pub k_eff: usize,
-    pub hidden_dim: usize,
-    pub edge_idx: Vec<u32>,
-    pub h_v_enc: Vec<f32>,
-    pub h_e: Vec<f32>,
+    pub(crate) len: usize,
+    pub(crate) k_eff: usize,
+    pub(crate) hidden_dim: usize,
+    pub(crate) edge_idx: Vec<u32>,
+    pub(crate) h_v_enc: Vec<f32>,
+    pub(crate) h_e: Vec<f32>,
+}
+
+impl MpnnEncodedBackbone {
+    /// Number of encoded backbone residues (`L >= 1`).
+    #[inline]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Returns `true` iff `self.len() == 0`.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Effective neighbor count per residue (`min(k_neighbors, L)`).
+    #[inline]
+    #[must_use]
+    pub const fn k_eff(&self) -> usize {
+        self.k_eff
+    }
+
+    /// Hidden representation width (`D`).
+    #[inline]
+    #[must_use]
+    pub const fn hidden_dim(&self) -> usize {
+        self.hidden_dim
+    }
+
+    /// Flat `[L * k_eff]` $k$-NN neighbor indices (`0..L`).
+    #[inline]
+    #[must_use]
+    pub fn edge_idx(&self) -> &[u32] {
+        &self.edge_idx
+    }
+
+    /// Flat `[L * D]` final encoder node representations.
+    #[inline]
+    #[must_use]
+    pub fn h_v_enc(&self) -> &[f32] {
+        &self.h_v_enc
+    }
+
+    /// Flat `[L * k_eff * D]` final encoder edge representations.
+    #[inline]
+    #[must_use]
+    pub fn h_e(&self) -> &[f32] {
+        &self.h_e
+    }
 }
 
 /// Output of [`unconditional_probs`] / [`unconditional_probs_from_encoded`].
@@ -132,11 +183,19 @@ fn check_encoded_compat(
     if encoded.len == 0 {
         return Err(MpnnInputError::EmptyBackbone);
     }
-    let expected_dim = weights.config().hidden_dim;
-    if encoded.hidden_dim != expected_dim {
+    let cfg = weights.config();
+    if encoded.hidden_dim != cfg.hidden_dim {
         return Err(MpnnInputError::WeightsMismatch {
-            expected_dim,
+            expected_dim: cfg.hidden_dim,
             actual_dim: encoded.hidden_dim,
+        });
+    }
+    let expected_k_eff = cfg.k_neighbors.min(encoded.len);
+    if encoded.k_eff != expected_k_eff {
+        return Err(MpnnInputError::LengthMismatch {
+            field: "k_eff",
+            expected: expected_k_eff,
+            actual: encoded.k_eff,
         });
     }
     if let Some(seq) = residues
