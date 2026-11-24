@@ -37,18 +37,22 @@ pub const SP_SCAN_WINDOW: usize = 48;
 /// extending past `c + 3` (`<= 52`) without over-reading short `35..64` aa packed sequences.
 pub const SP_UNPACK_WINDOW: usize = 64;
 
-/// Canonical 28-residue (`4 × 7` heptad) primary sliding window width for Lupas `COILS` (`MTIDK`) coiled-coil detection.
+/// Canonical 28-residue (`4 × 7` heptad) reference window width for Lupas `COILS` (`MTIDK`) constants.
 pub const COILED_COIL_WINDOW: usize = 28;
-/// Canonical 21-residue (`3 × 7` heptad) secondary sliding window width for short 3-heptad coiled coils (Lupas 1996).
+/// Canonical 21-residue (`3 × 7` heptad) reference window width for legacy Lupas (1996) constants.
 pub const COILED_COIL_SHORT_WINDOW: usize = 21;
-/// Exact minimum residue stride (`22` aa) between consecutive non-overlapping coiled-coil hits
-/// (`win_start > last_end_pos + 1` with minimum window length `COILED_COIL_SHORT_WINDOW = 21`).
-pub const COILED_COIL_MIN_REPEAT_STEP: usize = COILED_COIL_SHORT_WINDOW + 1;
+/// Exact minimum residue stride (`15` aa) between consecutive non-overlapping `MARCOIL` coiled-coil
+/// segments (`COILED_COIL_MIN_SPAN_LEN = 14` plus at least `1` non-coiled-coil separator residue).
+pub const COILED_COIL_MIN_REPEAT_STEP: usize =
+    super::super::coiled_coil_hmm::COILED_COIL_MIN_SPAN_LEN + 1;
 
 /// Exact tight lower bound on sequence length (`u16`) required for [`count_coiled_coils_28`] /
-/// [`count_coiled_coils_28_packed`] to report at least `count` non-overlapping coiled-coil segments:
-/// `0` for `count == 0`, and `21 + (count - 1) * 22 = 22 * count - 1` for `count >= 1`
-/// (`21` for `1`, `43` for `2`, `65` for `3`, max `5609` for `255`).
+/// [`count_coiled_coils_28_packed`] to report at least `count` non-overlapping coiled-coil segments
+/// (`INV-CC-MARCOIL-SOUND-LEN-5`): `0` for `count == 0`, and `14 + (count - 1) * 15 = 15 * count - 1`
+/// for `count >= 1` (`14` for `1`, `29` for `2`, `44` for `3`, max `3824` for `255`).
+///
+/// Simultaneously a provably sound lower bound for legacy on-disk Lupas Section 6 `.pvault` files
+/// (`15 * count - 1 <= 22 * count - 1` for all `count >= 1`).
 #[inline]
 #[must_use]
 pub const fn min_seq_len_for_coiled_coils(count: u8) -> u16 {
@@ -57,15 +61,15 @@ pub const fn min_seq_len_for_coiled_coils(count: u8) -> u16 {
     } else {
         #[expect(
             clippy::cast_possible_truncation,
-            reason = "COILED_COIL_SHORT_WINDOW (21) and COILED_COIL_MIN_REPEAT_STEP (22) fit in u16; max result 21 + 254 * 22 = 5609 <= u16::MAX"
+            reason = "COILED_COIL_MIN_SPAN_LEN (14) and COILED_COIL_MIN_REPEAT_STEP (15) fit in u16; max result 14 + 254 * 15 = 3824 <= u16::MAX"
         )]
-        let short_w = COILED_COIL_SHORT_WINDOW as u16;
+        let min_span = super::super::coiled_coil_hmm::COILED_COIL_MIN_SPAN_LEN as u16;
         #[expect(
             clippy::cast_possible_truncation,
-            reason = "COILED_COIL_MIN_REPEAT_STEP (22) fits in u16"
+            reason = "COILED_COIL_MIN_REPEAT_STEP (15) fits in u16"
         )]
         let step = COILED_COIL_MIN_REPEAT_STEP as u16;
-        short_w.saturating_add(((count - 1) as u16).saturating_mul(step))
+        min_span.saturating_add(((count - 1) as u16).saturating_mul(step))
     }
 }
 
@@ -1414,310 +1418,31 @@ pub const LUPAS_MTIDK_UNWEIGHTED_Q8_32: [[i16; 8]; 32] = [
     [-177, -177, -177, -177, -177, -177, -177, 0],       // 31
 ];
 
-const fn build_phase_lut_i16(base_table: &[[i16; 8]; 32]) -> [[[i16; 8]; 7]; 32] {
-    let mut table = [[[0i16; 8]; 7]; 32];
-    let mut c = 0usize;
-    while c < 32 {
-        let base = base_table[c];
-        let mut r = 0usize;
-        while r < 7 {
-            let mut f = 0usize;
-            while f < 7 {
-                let reg = if r + f >= 7 { r + f - 7 } else { r + f };
-                table[c][r][f] = base[reg];
-                f += 1;
-            }
-            r += 1;
-        }
-        c += 1;
-    }
-    table
-}
-
-/// Pre-rotated 7-phase lookup table `LUPAS_MTIDK_WEIGHTED_PHASE_LUT[code][pos_mod7][phase]` (`3,584 bytes`),
-/// exploiting $28 \equiv 0 \pmod 7$ so both entering (`i`) and leaving (`i - 28`) residues share
-/// `pos_mod7 = i % 7` and update all 7 heptad phases with zero runtime modulo arithmetic.
-pub(super) const LUPAS_MTIDK_WEIGHTED_PHASE_LUT: [[[i16; 8]; 7]; 32] =
-    build_phase_lut_i16(&LUPAS_MTIDK_WEIGHTED_Q8_32);
-
-/// Pre-rotated 7-phase lookup table `LUPAS_MTIDK_UNWEIGHTED_PHASE_LUT[code][pos_mod7][phase]` (`3,584 bytes`).
-pub(super) const LUPAS_MTIDK_UNWEIGHTED_PHASE_LUT: [[[i16; 8]; 7]; 32] =
-    build_phase_lut_i16(&LUPAS_MTIDK_UNWEIGHTED_Q8_32);
-
-/// 5-bit residue code bitmask for canonical hydrophobic coiled-coil core residues `{F, I, L, M, V, Y}`.
-pub(super) const CC_CORE_HYDRO_MASK: u32 =
-    (1 << 4) | (1 << 7) | (1 << 9) | (1 << 10) | (1 << 17) | (1 << 19);
-
-#[inline]
-pub(super) const fn is_cc_core_hydro_code(code: u8) -> u8 {
-    let idx = code & 0x1F;
-    if idx < 20 && ((CC_CORE_HYDRO_MASK >> idx) & 1) != 0 {
-        1
-    } else {
-        0
-    }
-}
-
-/// Pre-rotated 7-phase lookup table `CC_AD_PHASE_MASK[pos_mod7]` (`[u8; 7]`) where entry `phase`
-/// is `1` iff `(pos_mod7 + phase) % 7` is an `a` (`0`) or `d` (`3`) core heptad position.
-pub(super) const CC_AD_PHASE_MASK: [[u8; 7]; 7] = {
-    let mut lut = [[0u8; 7]; 7];
-    let mut r = 0usize;
-    while r < 7 {
-        let mut phase = 0usize;
-        while phase < 7 {
-            let reg = (r + phase) % 7;
-            if reg == 0 || reg == 3 {
-                lut[r][phase] = 1;
-            }
-            phase += 1;
-        }
-        r += 1;
-    }
-    lut
-};
-
-/// Shared dual-window (`28 aa` at $P \ge 0.50$ and `21 aa` at $P \ge 0.90$) Lupas (1996) `MTIDK`
-/// sliding-window accumulator in $O(L)$ with zero heap allocations and zero inner-loop division.
-#[derive(Copy, Clone)]
-pub(in crate::biophysics) struct CoiledCoilDualWindowStepper {
-    ring: [u8; COILED_COIL_WINDOW],
-    ring_pos: usize,
-    pos_mod7: usize,
-    seen: usize,
-    pro_28: u8,
-    pro_21: u8,
-    w28: [i32; 7],
-    u28: [i32; 7],
-    h28: [u8; 7],
-    w21: [i32; 7],
-    u21: [i32; 7],
-    h21: [u8; 7],
-}
-
-/// Winning coiled-coil window activation at the current residue position.
-#[derive(Copy, Clone, Debug)]
-pub(in crate::biophysics) struct ActiveCoiledCoilWindow {
-    /// Window length (`28` or `21`).
-    pub(in crate::biophysics) win_len: usize,
-    /// Global phase `0..7` such that position `i` has register `(i + phase) % 7`.
-    pub(in crate::biophysics) phase: usize,
-    /// Raw weighted Q8 sum for the winning window (`w28` or `w21`).
-    pub(in crate::biophysics) weighted_q8: i32,
-    /// Length-normalized Q8 score (`w28 * 3 / 4` vs `w21`, both over `30` weighted slots) for comparing `w28` vs `w21`.
-    pub(in crate::biophysics) norm_q8: i32,
-}
-
-impl CoiledCoilDualWindowStepper {
-    #[inline]
-    pub(in crate::biophysics) const fn new() -> Self {
-        Self {
-            ring: [0u8; COILED_COIL_WINDOW],
-            ring_pos: 0,
-            pos_mod7: 0,
-            seen: 0,
-            pro_28: 0,
-            pro_21: 0,
-            w28: [0i32; 7],
-            u28: [0i32; 7],
-            h28: [0u8; 7],
-            w21: [0i32; 7],
-            u21: [0i32; 7],
-            h21: [0u8; 7],
-        }
-    }
-
-    #[inline]
-    pub(in crate::biophysics) fn weighted_28_at_phase(&self, phase: usize) -> i32 {
-        self.w28[phase]
-    }
-
-    #[inline]
-    pub(in crate::biophysics) fn step(&mut self, code: u8) -> Option<ActiveCoiledCoilWindow> {
-        let in_code = code & 0x1F;
-        let in_idx = usize::from(in_code);
-        let r = self.pos_mod7;
-        let w_in = &LUPAS_MTIDK_WEIGHTED_PHASE_LUT[in_idx][r];
-        let u_in = &LUPAS_MTIDK_UNWEIGHTED_PHASE_LUT[in_idx][r];
-        let h_in = is_cc_core_hydro_code(in_code);
-        let ad_mask = &CC_AD_PHASE_MASK[r];
-
-        if self.seen >= COILED_COIL_WINDOW {
-            let out28 = self.ring[self.ring_pos];
-            let out28_idx = usize::from(out28);
-            let w_out28 = &LUPAS_MTIDK_WEIGHTED_PHASE_LUT[out28_idx][r];
-            let u_out28 = &LUPAS_MTIDK_UNWEIGHTED_PHASE_LUT[out28_idx][r];
-            let h_out28 = is_cc_core_hydro_code(out28);
-            self.pro_28 = self.pro_28 + u8::from(in_code == 12) - u8::from(out28 == 12);
-            for p in 0..7 {
-                self.w28[p] += i32::from(w_in[p]) - i32::from(w_out28[p]);
-                self.u28[p] += i32::from(u_in[p]) - i32::from(u_out28[p]);
-                if ad_mask[p] != 0 {
-                    self.h28[p] = self.h28[p] + h_in - h_out28;
-                }
-            }
-        } else {
-            self.pro_28 += u8::from(in_code == 12);
-            for p in 0..7 {
-                self.w28[p] += i32::from(w_in[p]);
-                self.u28[p] += i32::from(u_in[p]);
-                if ad_mask[p] != 0 {
-                    self.h28[p] += h_in;
-                }
-            }
-        }
-
-        if self.seen >= COILED_COIL_SHORT_WINDOW {
-            let pos21 = if self.ring_pos + 7 >= COILED_COIL_WINDOW {
-                self.ring_pos + 7 - COILED_COIL_WINDOW
-            } else {
-                self.ring_pos + 7
-            };
-            let out21 = self.ring[pos21];
-            let out21_idx = usize::from(out21);
-            let w_out21 = &LUPAS_MTIDK_WEIGHTED_PHASE_LUT[out21_idx][r];
-            let u_out21 = &LUPAS_MTIDK_UNWEIGHTED_PHASE_LUT[out21_idx][r];
-            let h_out21 = is_cc_core_hydro_code(out21);
-            self.pro_21 = self.pro_21 + u8::from(in_code == 12) - u8::from(out21 == 12);
-            for p in 0..7 {
-                self.w21[p] += i32::from(w_in[p]) - i32::from(w_out21[p]);
-                self.u21[p] += i32::from(u_in[p]) - i32::from(u_out21[p]);
-                if ad_mask[p] != 0 {
-                    self.h21[p] = self.h21[p] + h_in - h_out21;
-                }
-            }
-        } else {
-            self.pro_21 += u8::from(in_code == 12);
-            for p in 0..7 {
-                self.w21[p] += i32::from(w_in[p]);
-                self.u21[p] += i32::from(u_in[p]);
-                if ad_mask[p] != 0 {
-                    self.h21[p] += h_in;
-                }
-            }
-        }
-
-        self.ring[self.ring_pos] = in_code;
-        self.ring_pos += 1;
-        if self.ring_pos == COILED_COIL_WINDOW {
-            self.ring_pos = 0;
-        }
-        self.pos_mod7 = if r == 6 { 0 } else { r + 1 };
-        self.seen += 1;
-
-        self.active_window()
-    }
-
-    #[inline]
-    fn active_window(&self) -> Option<ActiveCoiledCoilWindow> {
-        let mut best: Option<ActiveCoiledCoilWindow> = None;
-        if self.seen >= COILED_COIL_WINDOW && self.pro_28 == 0 {
-            for p in 0..7 {
-                let w = self.w28[p];
-                let u = self.u28[p];
-                if w >= COILED_COIL_28_WEIGHTED_Q8_THRESHOLD
-                    && u >= COILED_COIL_28_UNWEIGHTED_Q8_THRESHOLD
-                    && w > u
-                    && self.h28[p] >= 3
-                {
-                    let norm_q8 = (w * 3) / 4;
-                    if best.is_none_or(|b| norm_q8 > b.norm_q8) {
-                        best = Some(ActiveCoiledCoilWindow {
-                            win_len: COILED_COIL_WINDOW,
-                            phase: p,
-                            weighted_q8: w,
-                            norm_q8,
-                        });
-                    }
-                }
-            }
-        }
-        if self.seen >= COILED_COIL_SHORT_WINDOW && self.pro_21 == 0 {
-            for p in 0..7 {
-                let w = self.w21[p];
-                let u = self.u21[p];
-                if w >= COILED_COIL_21_WEIGHTED_Q8_THRESHOLD
-                    && u >= COILED_COIL_21_UNWEIGHTED_Q8_THRESHOLD
-                    && w > u
-                    && self.h21[p] >= 3
-                    && best.is_none_or(|b| w > b.norm_q8)
-                {
-                    best = Some(ActiveCoiledCoilWindow {
-                        win_len: COILED_COIL_SHORT_WINDOW,
-                        phase: p,
-                        weighted_q8: w,
-                        norm_q8: w,
-                    });
-                }
-            }
-        }
-        best
-    }
-}
-
-#[derive(Copy, Clone)]
-struct CoiledCoilRingState {
-    stepper: CoiledCoilDualWindowStepper,
-    seq_pos: usize,
-    last_end_pos: usize,
-    count: u8,
-}
-
-impl CoiledCoilRingState {
-    #[inline]
-    const fn new() -> Self {
-        Self {
-            stepper: CoiledCoilDualWindowStepper::new(),
-            seq_pos: 0,
-            last_end_pos: 0,
-            count: 0,
-        }
-    }
-
-    #[inline]
-    fn step(&mut self, code: u8) {
-        if let Some(active) = self.stepper.step(code) {
-            let win_end = self.seq_pos + 1;
-            let win_start = win_end + 1 - active.win_len;
-            if self.last_end_pos == 0 || win_start > self.last_end_pos + 1 {
-                self.count = self.count.saturating_add(1);
-            }
-            self.last_end_pos = win_end;
-        }
-        self.seq_pos += 1;
-    }
-}
-
-/// Counts greedy non-overlapping Lupas (1996) `MTIDK` dual-window (`28 aa` $P \ge 0.50$ and
-/// `21 aa` $P \ge 0.90$) coiled-coil segments across `residues` in $O(L)$ with zero heap
-/// allocations and zero floating-point ops (`INV-TOPOLOGY-INTEGER-LUT-KERNELS-4`).
+/// Counts non-overlapping Delorenzi & Speed (2002) `MARCOIL` 64-state windowless HMM coiled-coil
+/// segments across `residues` in $O(L)$ with zero-FN partition-function pre-gating
+/// (`INV-CC-MARCOIL-HMM-1`, `INV-CC-MARCOIL-PARITY-4`).
 #[inline]
 #[must_use]
 pub fn count_coiled_coils_28(residues: &[Residue]) -> u8 {
-    if residues.len() < COILED_COIL_SHORT_WINDOW {
-        return 0;
-    }
-    let mut state = CoiledCoilRingState::new();
-    for &r in residues {
-        state.step(r.as_u8());
-    }
-    state.count
+    super::super::coiled_coil_hmm::count_coiled_coil_segments_residues(residues)
 }
 
-/// Counts greedy non-overlapping Lupas (1996) `MTIDK` dual-window (`28 aa` $P \ge 0.50$ and
-/// `21 aa` $P \ge 0.90$) coiled-coil segments directly from a 5-bit packed `.pvpack` sequence
-/// slice in $O(L)$ with zero heap allocations.
+/// Counts non-overlapping Delorenzi & Speed (2002) `MARCOIL` 64-state windowless HMM coiled-coil
+/// segments directly from a 5-bit packed `.pvpack` sequence slice in $O(L)$ with 100% bit-exact
+/// parity against [`count_coiled_coils_28`] (`INV-CC-MARCOIL-PARITY-4`).
 #[inline]
 #[must_use]
 pub fn count_coiled_coils_28_packed(packed_seq: &[u8], seq_len: usize) -> u8 {
-    if seq_len < COILED_COIL_SHORT_WINDOW || packed_seq.len() < packed_5bit_byte_len(seq_len) {
+    if seq_len < super::super::coiled_coil_hmm::COILED_COIL_MIN_SPAN_LEN
+        || packed_seq.len() < packed_5bit_byte_len(seq_len)
+    {
         return 0;
     }
-    let mut state = CoiledCoilRingState::new();
-    visit_packed_5bit_codes(packed_seq, seq_len, |_, code| {
-        state.step(code);
-    });
-    state.count
+    with_unpacked_5bit_codes(
+        packed_seq,
+        seq_len,
+        super::super::coiled_coil_hmm::count_coiled_coil_segments_codes,
+    )
 }
 
 /// Minimum number of canonical residues (`>= 50%` of the 20-aa `SEG` window) required for
@@ -2024,7 +1749,7 @@ pub(in crate::biophysics) fn eval_construct_topology_residues_with_sp_and_tm_hin
     tm_gate: HessaTmGate,
 ) -> ConstructTopologyMetrics {
     let residues = slice.residues();
-    if residues.len() < HESSA_TM_MIN_LEN {
+    if residues.len() < super::super::coiled_coil_hmm::COILED_COIL_MIN_SPAN_LEN {
         return ConstructTopologyMetrics::default();
     }
     let sp = resolve_signal_peptide_residues(slice, sp_override);
@@ -2071,7 +1796,9 @@ pub fn eval_construct_topology_packed_with_sp(
     termini: SequenceTermini,
     sp_override: SignalPeptideOverride,
 ) -> ConstructTopologyMetrics {
-    if seq_len < HESSA_TM_MIN_LEN || packed_seq.len() < packed_5bit_byte_len(seq_len) {
+    if seq_len < super::super::coiled_coil_hmm::COILED_COIL_MIN_SPAN_LEN
+        || packed_seq.len() < packed_5bit_byte_len(seq_len)
+    {
         return ConstructTopologyMetrics::default();
     }
     with_unpacked_5bit_codes(packed_seq, seq_len, |codes| {
@@ -2083,19 +1810,16 @@ pub fn eval_construct_topology_packed_with_sp(
         );
         let sp_end = usize::from(sp.cleavage_end).min(seq_len);
         let tm_helices = count_tm_helices_from_codes(&codes[sp_end..]);
-        let mut cc_state = CoiledCoilRingState::new();
+        let coiled_coils = super::super::coiled_coil_hmm::count_coiled_coil_segments_codes(codes);
         let mut idr_state = SegIdrRingState::new();
-        for (pos, &code) in codes.iter().enumerate() {
-            if pos >= sp_end {
-                idr_state.step(code);
-            }
-            cc_state.step(code);
+        for &code in &codes[sp_end..] {
+            idr_state.step(code);
         }
         ConstructTopologyMetrics {
             has_signal_peptide: sp.has_signal_peptide,
             signal_peptide_end: sp.cleavage_end,
             tm_helices,
-            coiled_coils: cc_state.count,
+            coiled_coils,
             longest_idr: idr_state.max_idr_len,
         }
     })

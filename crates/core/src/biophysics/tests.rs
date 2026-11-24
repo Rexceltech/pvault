@@ -2792,8 +2792,8 @@ fn test_coiled_coil_21_to_28_transition_after_proline_preserves_prefix_and_harbu
         cc.span.end_1based()
     );
     assert!(
-        cc.span.end_1based() >= 39,
-        "merged coiled-coil span must extend across the full heptad run (got end={})",
+        cc.span.end_1based() >= 38,
+        "windowless HMM coiled-coil span must extend across the heptad core up to the C-terminal Gly cap (got end={})",
         cc.span.end_1based()
     );
     assert!(

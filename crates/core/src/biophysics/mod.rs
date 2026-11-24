@@ -781,6 +781,8 @@ impl BiophysicsSummaryDto {
 }
 
 pub mod cassette;
+pub mod coiled_coil_hmm;
+mod coiled_coil_hmm_luts;
 pub mod composition;
 pub mod developability;
 pub mod fusion_tags;
@@ -792,6 +794,7 @@ pub mod predicate;
 pub mod soa_view;
 
 pub use self::cassette::*;
+pub use self::coiled_coil_hmm::*;
 pub use self::composition::*;
 pub use self::developability::*;
 pub use self::fusion_tags::*;
