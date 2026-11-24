@@ -8,8 +8,8 @@
 
 use crate::nerf::{
     AnchoredTorsionFrame, BOND_ANGLE_N_C_CA_CB, BOND_LEN_CA_CB_PRO, BackboneResidueAtoms, ChiMask,
-    DIHEDRAL_N_C_CA_CB_PRO, NerfBondGeometry, QuantizedAngle, cross, dist, dist_sq, dot,
-    nerf_place_atom_precomputed, nerf_place_atom_with_sincos, sub,
+    ChiModelState, DIHEDRAL_N_C_CA_CB_PRO, NerfBondGeometry, QuantizedAngle, cross, dist, dist_sq,
+    dot, nerf_place_atom_precomputed, nerf_place_atom_with_sincos, sub,
 };
 use core::f32::consts::PI;
 use pvault_core::types::Residue;
@@ -19,9 +19,12 @@ pub const MAX_RESIDUE_HEAVY_ATOMS: usize = 14;
 /// Maximum intra-residue covalent bonds (`Trp` = 4 backbone + 11 sidechain/ring = 15).
 pub const MAX_RESIDUE_BONDS: usize = 15;
 
-/// Quantized unmodeled-sidechain sentinel (`+pi/3 = +60.0 deg`, `QuantizedAngle(10_922)`) written by
-/// `pdb_ingest` / `AnchoredTorsionFrame::from_cartesian_with_gaps_and_anchors` when sidechain heavy
-/// atoms are absent in the source model.
+/// Legacy quantized unmodeled-sidechain sentinel (`+pi/3 = +60.0 deg`, `QuantizedAngle(10_922)`)
+/// written by pre-`INV-LANE1-CHI-MASK-1` `.p3d` v3 frames lacking flag `0x0004`.
+///
+/// Retained strictly for load-time legacy translation in `AnchoredTorsionFrame::from_bytes` and
+/// `ConformationDelta::decode_rans_with_lut`; new frames encode unmodeled sidechain dihedrals
+/// out-of-band via [`QuantizedAngle::UNMODELED`] (`i16::MIN`).
 pub const DEFAULT_UNMODELED_CHI_Q: QuantizedAngle = QuantizedAngle(10_922);
 
 const DEG_TO_RAD: f32 = PI / 180.0;
@@ -237,8 +240,9 @@ pub fn reconstruct_his_nd1_ne2(
     })
 }
 
-/// Returns `true` when `frame` matches `expected_len` and contains at least one non-sentinel
-/// sidechain dihedral angle in `chi_slab` (distinguishing all-atom models from backbone-only traces).
+/// Returns `true` when `frame` matches `expected_len` and contains at least one authentically
+/// modeled sidechain dihedral angle in `chi_slab` (`q != QuantizedAngle::UNMODELED`, distinguishing
+/// all-atom models from backbone-only traces without colliding with `+60.000 deg` rotamers).
 #[inline]
 #[must_use]
 pub fn frame_has_authentic_sidechain_chis(
@@ -248,7 +252,7 @@ pub fn frame_has_authentic_sidechain_chis(
     frame.torsions.len() == expected_len
         && frame.chi_offsets.len() == expected_len
         && !frame.chi_slab.is_empty()
-        && frame.chi_slab.iter().any(|&q| q != DEFAULT_UNMODELED_CHI_Q)
+        && frame.chi_slab.iter().any(|q| q.is_modeled())
 }
 
 #[inline]
@@ -269,10 +273,11 @@ fn safe_frame_chi_slice(
     (end <= frame.chi_slab.len()).then(|| &frame.chi_slab[start..end])
 }
 
-/// Extracts per-residue sidechain $\chi$ angles in radians from `frame.chi_angles(idx)`,
-/// mapping any `DEFAULT_UNMODELED_CHI_Q` (`QuantizedAngle(10_922)`) sentinel to `f32::NAN` so
-/// [`reconstruct_residue_heavy_atoms`] falls back per-angle to Dunbrack (2011) modal rotamers
-/// (`INV-S1B-2`). Returns `None` when no modeled non-sentinel dihedral exists.
+/// Extracts per-residue sidechain $\chi$ angles in radians from `frame.chi_angles(idx)` via
+/// [`ChiModelState`], mapping [`ChiModelState::Unmodeled`] (`QuantizedAngle::UNMODELED`) to
+/// `f32::NAN` so [`reconstruct_residue_heavy_atoms`] falls back per-angle to Dunbrack (2011)
+/// modal rotamers (`INV-S1B-2`, `INV-LANE1-CHI-MASK-1`). Returns `None` when no modeled dihedral
+/// exists at `idx`.
 #[inline]
 pub(crate) fn extract_modeled_chi_radians_into<'a>(
     frame: &AnchoredTorsionFrame,
@@ -286,18 +291,21 @@ pub(crate) fn extract_modeled_chi_radians_into<'a>(
     let cnt = q_slice.len().min(4);
     let mut any_modeled = false;
     for (dst, &q) in buf.iter_mut().zip(q_slice.iter().take(cnt)) {
-        if q == DEFAULT_UNMODELED_CHI_Q {
-            *dst = f32::NAN;
-        } else {
-            *dst = q.to_radians();
-            any_modeled = true;
+        match q.to_chi_model_state() {
+            ChiModelState::Modeled(rad) => {
+                *dst = rad;
+                any_modeled = true;
+            }
+            ChiModelState::Unmodeled => {
+                *dst = f32::NAN;
+            }
         }
     }
     any_modeled.then_some(&buf[..cnt])
 }
 
 /// Safely reconstructs Cysteine $S_\gamma$ from `AnchoredTorsionFrame::chi_slab` at `idx`,
-/// returning `None` on length mismatch, out-of-bounds/overflowing offsets, or unmodeled sentinel.
+/// returning `None` on length mismatch, out-of-bounds/overflowing offsets, or unmodeled `chi_1`.
 #[inline]
 #[must_use]
 pub fn try_reconstruct_cys_sg_from_frame(
@@ -307,16 +315,16 @@ pub fn try_reconstruct_cys_sg_from_frame(
     idx: usize,
 ) -> Option<[f32; 3]> {
     let chis = safe_frame_chi_slice(frame, expected_len, idx)?;
-    let &q0 = chis.first()?;
-    if q0 == DEFAULT_UNMODELED_CHI_Q {
+    let ChiModelState::Modeled(chi1_rad) = chis.first()?.to_chi_model_state() else {
         return None;
-    }
-    reconstruct_cys_sg(bb, q0.to_radians())
+    };
+    reconstruct_cys_sg(bb, chi1_rad)
 }
 
 /// Safely reconstructs Histidine `ND1`/`NE2` + lone-pair vectors from `AnchoredTorsionFrame::chi_slab`
 /// at `idx`, returning `None` on length mismatch, out-of-bounds offsets, or if *either* `chi_1` or
-/// `chi_2` equals `DEFAULT_UNMODELED_CHI_Q` (catching `CG`-only truncated His sidechains).
+/// `chi_2` is [`ChiModelState::Unmodeled`] (catching `CG`-only truncated His sidechains while
+/// faithfully reconstructing real `+60.000 deg` `gauche+` rotamers).
 #[inline]
 #[must_use]
 pub fn try_reconstruct_his_nd1_ne2_from_frame(
@@ -326,10 +334,15 @@ pub fn try_reconstruct_his_nd1_ne2_from_frame(
     idx: usize,
 ) -> Option<HisDonorAtoms> {
     let chis = safe_frame_chi_slice(frame, expected_len, idx)?;
-    if chis.len() < 2 || chis[0] == DEFAULT_UNMODELED_CHI_Q || chis[1] == DEFAULT_UNMODELED_CHI_Q {
+    if chis.len() < 2 {
         return None;
     }
-    reconstruct_his_nd1_ne2(bb, chis[0].to_radians(), chis[1].to_radians())
+    let (ChiModelState::Modeled(chi1_rad), ChiModelState::Modeled(chi2_rad)) =
+        (chis[0].to_chi_model_state(), chis[1].to_chi_model_state())
+    else {
+        return None;
+    };
+    reconstruct_his_nd1_ne2(bb, chi1_rad, chi2_rad)
 }
 
 /// Closed chemical element discriminator for protein heavy atoms (`size_of == 1`).
@@ -1688,21 +1701,29 @@ mod tests {
         assert!(reconstruct_cys_sg(&collinear, chi1_cys).is_none());
         assert!(reconstruct_his_nd1_ne2(&collinear, chi1_his, chi2_his).is_none());
 
-        // Frame sentinel checks: CG-only truncated His (`q0 != sentinel && q1 == sentinel`) must return None
+        // Frame unmodeled checks: CG-only truncated His (`chi2 == NaN -> UNMODELED`) must return None,
+        // while authentic `+60.000 deg` (`FRAC_PI_3`) Cys/His rotamers must reconstruct faithfully.
         let mut frame = AnchoredTorsionFrame::from_cartesian(
             &seq,
             &bb,
             Some(&[
-                [chi1_cys, 0.0, 0.0, 0.0],
-                [chi1_his, core::f32::consts::FRAC_PI_3, 0.0, 0.0],
+                [core::f32::consts::FRAC_PI_3, f32::NAN, f32::NAN, f32::NAN],
+                [chi1_his, f32::NAN, f32::NAN, f32::NAN],
             ]),
         )
         .expect("frame");
         assert!(frame_has_authentic_sidechain_chis(&frame, 2));
-        assert!(try_reconstruct_cys_sg_from_frame(&bb[0], &frame, 2, 0).is_some());
+        let sg_60 = try_reconstruct_cys_sg_from_frame(&bb[0], &frame, 2, 0)
+            .expect("authentic +60.000 deg Cys chi1 must not collide with UNMODELED");
+        assert!(
+            dist(
+                sg_60,
+                reconstruct_cys_sg(&bb[0], core::f32::consts::FRAC_PI_3).expect("ref sg +60")
+            ) < 1e-3
+        );
         assert!(
             try_reconstruct_his_nd1_ne2_from_frame(&bb[1], &frame, 2, 1).is_none(),
-            "CG-only truncated His (chi2 == DEFAULT_UNMODELED_CHI_Q) must fall back to None"
+            "CG-only truncated His (chi2 == UNMODELED) must fall back to None"
         );
         // Overflowing chi_offset must safely return None
         frame.chi_offsets[0] = u32::MAX;
@@ -1715,9 +1736,9 @@ mod tests {
         let angles = [(-1.05, -0.78, core::f32::consts::PI); 2];
         let bb = synthesize_ideal_backbone(&seq, &angles);
 
-        // 1. Frame with all-sentinel DEFAULT_UNMODELED_CHI_Q (+60 deg) must fall back to Dunbrack modal
-        //    rotamers instead of clashing all-g+ (+60, +60, +60, +60).
+        // 1. Frame with all-UNMODELED chi_slab must fall back to Dunbrack modal rotamers.
         let unmodeled_frame = AnchoredTorsionFrame::from_cartesian(&seq, &bb, None).expect("frame");
+        assert!(unmodeled_frame.chi_slab.iter().all(|q| q.is_unmodeled()));
         let chain_from_unmodeled = reconstruct_chain_heavy_atoms(&seq, &bb, Some(&unmodeled_frame));
         let chain_no_frame = reconstruct_chain_heavy_atoms(&seq, &bb, None);
         assert_eq!(chain_from_unmodeled.atoms.len(), chain_no_frame.atoms.len());
@@ -1728,32 +1749,22 @@ mod tests {
         {
             assert!(
                 dist(a.pos, b.pos) < 1e-5,
-                "All-sentinel frame must match Dunbrack modal fallback for {} ({:?} vs {:?})",
+                "All-UNMODELED frame must match Dunbrack modal fallback for {} ({:?} vs {:?})",
                 a.pdb_label,
                 a.pos,
                 b.pos
             );
         }
 
-        // 2. Partial sentinel: Lys with authentic chi1 (-65 deg) and sentinel chi2..chi4 (+60 deg)
+        // 2. Partial modeling: Lys with authentic chi1 (-65 deg) and unmodeled (NaN) chi2..chi4
         //    preserves chi1 while falling back to Dunbrack modal chi2..chi4 (180 deg).
         let chi1_k = -65.0 * DEG_TO_RAD;
         let partial_frame = AnchoredTorsionFrame::from_cartesian(
             &seq,
             &bb,
             Some(&[
-                [
-                    chi1_k,
-                    core::f32::consts::FRAC_PI_3,
-                    core::f32::consts::FRAC_PI_3,
-                    core::f32::consts::FRAC_PI_3,
-                ],
-                [
-                    -1.15,
-                    core::f32::consts::FRAC_PI_3,
-                    core::f32::consts::FRAC_PI_3,
-                    core::f32::consts::FRAC_PI_3,
-                ],
+                [chi1_k, f32::NAN, f32::NAN, f32::NAN],
+                [-1.15, f32::NAN, f32::NAN, f32::NAN],
             ]),
         )
         .expect("partial frame");

@@ -6,11 +6,52 @@ use super::dto::{
     CysRedoxState, HseSapInput, PerResidue3dQuality, SURFACE_LIABILITY_HSE_UP_MAX,
     compute_experimental_bfactor_z_scores,
 };
-use super::exposure::{ResidueHseFrame, accumulate_hse_and_coord_8a_unmapped, build_hse_frames};
+use super::exposure::{
+    ResidueHseFrame, accumulate_hse_and_coord_8a_unmapped, build_hse_frames,
+    is_peptide_window_contiguous,
+};
 use super::is_mask_set;
 use crate::nerf::{BackboneResidueAtoms, dot, sub};
 use crate::state3di::{CA_BLOCK_LEN, CA_BLOCK_MIN_CHAIN_LEN, CaBlockAabb};
 use pvault_core::BLACK_MOULD_SHIFTED_HYDROPHOBICITY;
+
+/// Maximum bilateral contiguous stem walk (`<= 10` peptide-bonded residues in each direction,
+/// covering canonical $\beta$-hairpins and antibody CDR-H3 loops up to ~19 residues) verifying
+/// that a protruding loop/hairpin/CDR tip (`5 <= coord_10a < 10`) is anchored on BOTH N- and
+/// C-terminal stems into a `GlobularPacked` (`coord_10a >= 10`) fold (`INV-LANE1-PROSS-SAP-4`).
+const LOOP_TIP_BILATERAL_STEM_WINDOW: usize = 10;
+/// Minimum `coord_10a` (`up + down`) required for a protruding loop tip to be considered
+/// structured enough for `SapGlobularStatus::AnchoredLoopTip`.
+const LOOP_TIP_MIN_COORD_10A: u8 = 5;
+/// Exact conservative Euclidean triangle-inequality AABB padding (`11.2 Å >= 8.0 + 2 * 1.54 Å`,
+/// Engh & Huber 1991 max `R(CA-CB) = 1.54 Å` + crystal dispersion margin) ensuring no opposing
+/// inter-chain pair with `d_cb <= 8.0 Å` is falsely pruned (`INV-LANE1-PROSS-SAP-4`).
+const INTERCHAIN_CA_AABB_PAD_A: f32 = 11.2;
+
+/// Closed 1-byte globular anchoring classification governing `SAP-8Å` eligibility
+/// (`INV-LANE1-PROSS-SAP-4`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum SapGlobularStatus {
+    /// Excluded by dipole/topology/interface mask, quality floor, or unanchored terminal tail/stub.
+    Excluded = 0,
+    /// Standard globular fold packing (`coord_10a >= 10`).
+    GlobularPacked = 1,
+    /// Protruding structured loop/hairpin/CDR tip (`5 <= coord_10a < 10`) continuously anchored on
+    /// BOTH N- and C-terminal peptide stems into a `GlobularPacked` core (`<= 10` residues/side).
+    AnchoredLoopTip = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<SapGlobularStatus>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<SapGlobularStatus>>() == 1);
+
+impl SapGlobularStatus {
+    #[inline]
+    #[must_use]
+    pub const fn is_eligible(self) -> bool {
+        !matches!(self, Self::Excluded)
+    }
+}
 
 pub(super) struct SapSurfaceOutcome {
     pub(super) sap_scores: Vec<f32>,
@@ -86,6 +127,89 @@ fn clear_masked_sap_scores(
     }
 }
 
+fn is_bilaterally_stem_anchored(
+    input: &HseSapInput<'_>,
+    globular_packed: &[bool],
+    idx: usize,
+) -> bool {
+    let len = globular_packed.len();
+    let mut n_anchored = false;
+    let n_min = idx.saturating_sub(LOOP_TIP_BILATERAL_STEM_WINDOW);
+    let mut k = idx;
+    while k > n_min {
+        if !is_peptide_window_contiguous(input.atoms, k - 1, k, input.polymer_gap_runs) {
+            break;
+        }
+        k -= 1;
+        if globular_packed[k] {
+            n_anchored = true;
+            break;
+        }
+    }
+    if !n_anchored {
+        return false;
+    }
+    let c_max = (idx + LOOP_TIP_BILATERAL_STEM_WINDOW).min(len.saturating_sub(1));
+    let mut k = idx;
+    while k < c_max {
+        if !is_peptide_window_contiguous(input.atoms, k, k + 1, input.polymer_gap_runs) {
+            break;
+        }
+        k += 1;
+        if globular_packed[k] {
+            return true;
+        }
+    }
+    false
+}
+
+fn classify_sap_globular_statuses(
+    input: &HseSapInput<'_>,
+    frames: &[ResidueHseFrame],
+    exp_z_scores: Option<&[f32]>,
+    len: usize,
+) -> Vec<SapGlobularStatus> {
+    let mut statuses = vec![SapGlobularStatus::Excluded; len];
+    let mut globular_packed = vec![false; len];
+    let mut candidate_tips = Vec::new();
+    let mut any_packed = false;
+
+    for i in 0..len {
+        let is_included = input.includes_atom(i);
+        let is_topo_excluded = !is_included || is_mask_set(input.topology_exclude_mask, i);
+        let is_interface = is_mask_set(input.quaternary_interface_mask, i);
+        let is_dipole_excluded = is_topo_excluded || is_mask_set(input.dipole_exclude_mask, i);
+        if is_dipole_excluded
+            || is_interface
+            || !input
+                .quality_track
+                .is_globular_structured_at(exp_z_scores, i)
+        {
+            continue;
+        }
+        let coord_10a = frames[i].up.saturating_add(frames[i].down);
+        if coord_10a >= 10 {
+            statuses[i] = SapGlobularStatus::GlobularPacked;
+            globular_packed[i] = true;
+            any_packed = true;
+        } else if coord_10a >= LOOP_TIP_MIN_COORD_10A {
+            candidate_tips.push(i);
+        }
+    }
+
+    if !any_packed || candidate_tips.is_empty() {
+        return statuses;
+    }
+
+    for &i in &candidate_tips {
+        if is_bilaterally_stem_anchored(input, &globular_packed, i) {
+            statuses[i] = SapGlobularStatus::AnchoredLoopTip;
+        }
+    }
+
+    statuses
+}
+
 /// Fast SAP-8Å-only hot-path kernel invoked by `compute_spatial_conservation_hse_sap_in`,
 /// `compute_workbench_spatial_profile`, and `compute_surface_sap_profile`.
 pub(super) fn compute_sap_surface_only(
@@ -125,18 +249,10 @@ pub(super) fn compute_sap_surface_only(
         PerResidue3dQuality::Unannotated | PerResidue3dQuality::PredictedPlddt(_) => None,
     };
 
+    let statuses = classify_sap_globular_statuses(input, frames, exp_z_scores.as_deref(), len);
     for i in 0..len {
-        let is_included = input.includes_atom(i);
-        let is_topo_excluded = !is_included || is_mask_set(input.topology_exclude_mask, i);
-        let is_interface = is_mask_set(input.quaternary_interface_mask, i);
         let is_metal_cys = has_metal_cys && cys_states[i] == Some(CysRedoxState::MetalCoordinated);
-        let is_dipole_excluded = is_topo_excluded || is_mask_set(input.dipole_exclude_mask, i);
-        let sap_globular = !is_dipole_excluded
-            && !is_interface
-            && frames[i].up.saturating_add(frames[i].down) >= 10
-            && input
-                .quality_track
-                .is_globular_structured_at(exp_z_scores.as_deref(), i);
+        let sap_globular = statuses[i].is_eligible();
         sap_globular_flags[i] = sap_globular;
         if sap_globular {
             if frames[i].up <= SURFACE_LIABILITY_HSE_UP_MAX {
@@ -242,7 +358,9 @@ pub fn mark_interchain_3d_interface_pair(
         }
     }
     for k in 0..3 {
-        if max_a[k] + 10.0 < min_b[k] || max_b[k] + 10.0 < min_a[k] {
+        if max_a[k] + INTERCHAIN_CA_AABB_PAD_A < min_b[k]
+            || max_b[k] + INTERCHAIN_CA_AABB_PAD_A < min_a[k]
+        {
             return;
         }
     }

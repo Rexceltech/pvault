@@ -9,7 +9,7 @@
 //!   rANS discipline.
 
 use crate::nerf::{
-    AnchoredTorsionFrame, PolymerGapRun, QuantizedResidueTorsion, RigidAnchor,
+    AnchoredTorsionFrame, PolymerGapRun, QuantizedAngle, QuantizedResidueTorsion, RigidAnchor,
     validate_anchor_and_gap_schedule,
 };
 use bytemuck::Zeroable;
@@ -20,7 +20,9 @@ use pvault_codec::rans::{RansDecoder, RansEncoder};
 use pvault_codec::tables::{FrozenStaticCdfTables, StaticDecodeLutTables};
 
 const DELTA_MASK_FLAG_HAS_VARIANT_BREAKS: u16 = 0x8000;
-const DELTA_MASK_FLAG_RESERVED: u16 = 0x4000;
+/// Flag bit 14: delta was encoded against out-of-band [`QuantizedAngle::UNMODELED`] (`i16::MIN`)
+/// rather than legacy `DEFAULT_UNMODELED_CHI_Q` (`10_922`, `INV-LANE1-CHI-MASK-1`).
+const DELTA_MASK_FLAG_OUT_OF_BAND_CHI: u16 = 0x4000;
 const DELTA_MASK_RAW_LEN_MASK: u16 = 0x3FFF;
 
 /// ZigZag-folds a signed 16-bit circular angular delta `d in -32768..=32767` into `u16` (`0..=65535`).
@@ -110,10 +112,11 @@ impl ConformationDelta {
             let changed_bb = d_phi.unsigned_abs() > tolerance_quant
                 || d_psi.unsigned_abs() > tolerance_quant
                 || d_omega.unsigned_abs() > tolerance_quant;
-            let changed_chi = ref_chis
-                .iter()
-                .zip(var_chis.iter())
-                .any(|(&rc, &vc)| rc.wrapping_delta_to(vc).unsigned_abs() > tolerance_quant);
+            let changed_chi = ref_chis.iter().zip(var_chis.iter()).any(|(&rc, &vc)| {
+                rc.is_unmodeled() != vc.is_unmodeled()
+                    || (!rc.is_unmodeled()
+                        && rc.wrapping_delta_to(vc).unsigned_abs() > tolerance_quant)
+            });
 
             if changed_bb || changed_chi {
                 active_residue_mask[r >> 3] |= 1u8 << (r & 7);
@@ -290,11 +293,10 @@ impl ConformationDelta {
             self.variant_anchors.len() as u16,
             self.active_residue_mask.len() as u16,
         );
-        let mask_len_and_flags = if has_var_breaks {
-            raw_mask_len | DELTA_MASK_FLAG_HAS_VARIANT_BREAKS
-        } else {
-            raw_mask_len
-        };
+        let mut mask_len_and_flags = raw_mask_len | DELTA_MASK_FLAG_OUT_OF_BAND_CHI;
+        if has_var_breaks {
+            mask_len_and_flags |= DELTA_MASK_FLAG_HAS_VARIANT_BREAKS;
+        }
         out.extend_from_slice(&num_anchors.to_le_bytes());
         out.extend_from_slice(&mask_len_and_flags.to_le_bytes());
         out.extend_from_slice(anchor_bytes);
@@ -386,9 +388,6 @@ impl ConformationDelta {
         }
         let num_anchors = u16::from_le_bytes([record[0], record[1]]) as usize;
         let mask_word = u16::from_le_bytes([record[2], record[3]]);
-        if (mask_word & DELTA_MASK_FLAG_RESERVED) != 0 {
-            anyhow::bail!("ConformationDelta reserved mask flag bit 0x4000 set");
-        }
         let mask_len = usize::from(mask_word & DELTA_MASK_RAW_LEN_MASK);
         let anchor_byte_len = num_anchors * core::mem::size_of::<RigidAnchor>();
         let mask_end = 4 + anchor_byte_len + mask_len;
@@ -404,6 +403,7 @@ struct ParsedDeltaPrefix {
     variant_anchor_residues: Option<Vec<u16>>,
     variant_gap_runs: Option<Vec<PolymerGapRun>>,
     active_residue_mask: Vec<u8>,
+    has_out_of_band_chi: bool,
     header_end: usize,
 }
 
@@ -417,10 +417,8 @@ impl ConformationDelta {
         }
         let num_anchors = u16::from_le_bytes([record[0], record[1]]) as usize;
         let mask_word = u16::from_le_bytes([record[2], record[3]]);
-        if (mask_word & DELTA_MASK_FLAG_RESERVED) != 0 {
-            anyhow::bail!("ConformationDelta reserved mask flag bit 0x4000 set");
-        }
         let has_var_breaks = (mask_word & DELTA_MASK_FLAG_HAS_VARIANT_BREAKS) != 0;
+        let has_out_of_band_chi = (mask_word & DELTA_MASK_FLAG_OUT_OF_BAND_CHI) != 0;
         let mask_len = usize::from(mask_word & DELTA_MASK_RAW_LEN_MASK);
         if mask_len != ref_frame.len().div_ceil(8) {
             anyhow::bail!(
@@ -452,6 +450,7 @@ impl ConformationDelta {
                 variant_anchor_residues: None,
                 variant_gap_runs: None,
                 active_residue_mask,
+                has_out_of_band_chi,
                 header_end: mask_end,
             });
         }
@@ -480,6 +479,7 @@ impl ConformationDelta {
             variant_anchor_residues: Some(ar),
             variant_gap_runs: Some(gr),
             active_residue_mask,
+            has_out_of_band_chi,
             header_end,
         })
     }
@@ -497,6 +497,7 @@ impl ConformationDelta {
             variant_anchor_residues,
             variant_gap_runs,
             active_residue_mask,
+            has_out_of_band_chi,
             header_end,
         } = Self::parse_prefix_and_optional_breaks(ref_frame, record)?;
 
@@ -521,6 +522,7 @@ impl ConformationDelta {
 
         let mut folded_backbone_deltas = Vec::with_capacity(active_count);
         let mut folded_chi_deltas = Vec::new();
+        let legacy_sentinel = crate::sidechain::DEFAULT_UNMODELED_CHI_Q;
 
         for r in 0..ref_frame.len() {
             if (active_residue_mask[r >> 3] & (1u8 << (r & 7))) != 0 {
@@ -545,8 +547,8 @@ impl ConformationDelta {
                 }
                 folded_backbone_deltas.push(bb);
 
-                let chi_count = ref_frame.torsions[r].chi_mask().count();
-                for _ in 0..chi_count {
+                let ref_chis = ref_frame.chi_angles(r);
+                for &ref_chi in ref_chis {
                     let sym = dec.get_with_lut(model, lut)?;
                     let val = if sym == 63 {
                         let excess = read_varint_u16_from_tail(rans_slice, &mut varint_tail)?;
@@ -559,7 +561,29 @@ impl ConformationDelta {
                         let sym_u16 = sym as u16;
                         sym_u16
                     };
-                    folded_chi_deltas.push(FoldedAngleDelta(val));
+                    let folded = if has_out_of_band_chi {
+                        FoldedAngleDelta(val)
+                    } else {
+                        // Legacy `.p3d` delta lacking bit 0x4000 was encoded against legacy
+                        // `10_922` State-0 sentinels. Reconstruct the legacy target value and
+                        // canonicalize into the out-of-band `UNMODELED` frame so all 4
+                        // modeled/unmodeled transitions decode without a 120 deg shift or
+                        // phantom `+60 deg` fabrication (`INV-LANE1-CHI-MASK-1`).
+                        let ref_raw = if ref_chi.is_unmodeled() {
+                            legacy_sentinel
+                        } else {
+                            ref_chi
+                        };
+                        let var_raw =
+                            ref_raw.apply_signed_delta(FoldedAngleDelta(val).to_signed_delta());
+                        let var_canon = if var_raw == legacy_sentinel {
+                            QuantizedAngle::UNMODELED
+                        } else {
+                            var_raw
+                        };
+                        FoldedAngleDelta::from_signed_delta(ref_chi.wrapping_delta_to(var_canon))
+                    };
+                    folded_chi_deltas.push(folded);
                 }
             }
         }

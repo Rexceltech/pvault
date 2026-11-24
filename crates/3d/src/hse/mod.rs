@@ -26,7 +26,8 @@ mod workbench_profile;
 
 pub use self::cmm::{
     ALKALINE_EARTH_MIN_CA_NEIGHBORS_10A, ClusterOrganicSupport, CompactShellFlags, MetalClass,
-    MetalCoordinationVerdict, MetalShellGeometrySummary, evaluate_holo_metal_coordination,
+    MetalCoordinationVerdict, MetalShellGeometrySummary, count_convergent_backbone_carbonyl_donors,
+    evaluate_holo_metal_coordination,
 };
 pub use self::contacts::compute_long_range_ca_contact_mask;
 pub use self::coord_mode::HseCoordinateMode;
@@ -50,30 +51,33 @@ pub use self::dto::{
     SpatialConservationTier, compute_experimental_bfactor_z_scores,
 };
 pub use self::exposure::{
-    compute_outward_sidechain_unit_vector, compute_spatial_conservation_and_hse,
-    compute_spatial_conservation_hse_and_sap, compute_spatial_conservation_hse_sap_in,
-    compute_spatial_conservation_hse_sap_with_input, find_3d_third_metal_ligand_near_hx3h,
-    find_3d_third_metal_ligand_near_hx3h_masked, find_3d_third_metal_ligand_near_hx3h_with_gaps,
-    has_3d_third_metal_ligand_near_hx3h, is_alpha_helical_i_i4_segment,
-    is_alpha_helical_i_i4_segment_with_gaps, is_helical_or_sheet_core,
-    is_helical_or_sheet_core_with_gaps, is_residue_in_alpha_helix_3d,
+    DsspResidueContext, compute_outward_sidechain_unit_vector,
+    compute_spatial_conservation_and_hse, compute_spatial_conservation_hse_and_sap,
+    compute_spatial_conservation_hse_sap_in, compute_spatial_conservation_hse_sap_with_input,
+    find_3d_third_metal_ligand_near_hx3h, find_3d_third_metal_ligand_near_hx3h_masked,
+    find_3d_third_metal_ligand_near_hx3h_with_gaps, has_3d_third_metal_ligand_near_hx3h,
+    is_alpha_helical_i_i4_segment, is_alpha_helical_i_i4_segment_with_gaps,
+    is_helical_or_sheet_core, is_helical_or_sheet_core_with_gaps,
+    is_helical_or_sheet_core_with_residues_and_gaps, is_residue_in_alpha_helix_3d,
     is_residue_in_alpha_helix_3d_with_gaps,
 };
 pub use self::holo_metal::{
     HoloCofactorMetalMaskInput, HoloCofactorMetalMasks, MAX_METAL_KNUCKLE_ANCHOR_SPAN_AA,
-    build_holo_cofactor_metal_masks, partition_cofactor_contact_clusters,
+    MetalLigandClass, build_holo_cofactor_metal_masks, partition_cofactor_contact_clusters,
     partition_metal_positions_into_knuckle_spans,
 };
 pub use self::interchain_disulfide::{
     InterchainDisulfideChainInput, mark_interchain_3d_disulfide_pair,
 };
 pub use self::rescue::{
-    detect_serp_crystallization_patches, detect_serp_crystallization_patches_scored,
-    detect_serp_crystallization_patches_with_gaps, propose_pross_surface_rescue,
-    propose_pross_surface_rescue_ranked,
+    ProssBackboneFilter, detect_serp_crystallization_patches,
+    detect_serp_crystallization_patches_scored, detect_serp_crystallization_patches_with_gaps,
+    is_positive_phi_glycine, propose_pross_surface_rescue, propose_pross_surface_rescue_ranked,
+    propose_pross_surface_rescue_ranked_with_filter, propose_pross_surface_rescue_with_filter,
 };
 pub use self::sap_electrostatics::{
-    SurfaceSapProfile, compute_surface_sap_profile, mark_interchain_3d_interface_pair,
+    SapGlobularStatus, SurfaceSapProfile, compute_surface_sap_profile,
+    mark_interchain_3d_interface_pair,
 };
 pub use self::workbench_profile::{
     WorkbenchHotspotItemDto, WorkbenchSpatialProfileInput, WorkbenchSpatialProfileReport,

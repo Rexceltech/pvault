@@ -13,6 +13,7 @@
 //!   domain cardinality (anchored and rare catalytic residues first) using early-pruned backtracking
 //!   over squared $C_\beta$ (or $C_\alpha$) distances.
 
+use crate::math::{cross, dot, sub};
 use crate::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms, dist_sq};
 use core::num::NonZeroU16;
 use pvault_core::types::{
@@ -22,6 +23,104 @@ use pvault_core::types::{
     translate_canonical_pos_1based_with_segments,
 };
 use serde::{Deserialize, Serialize};
+
+/// Default minimum absolute dimensionless sine of elevation (`0.05` rad ~ `2.87 deg`) required to
+/// classify a 4-node constellation tetrad as non-coplanar for $SO(3)$ chirality verification
+/// (`INV-LANE1-CONSTELLATION-SO3-6`).
+pub const DEFAULT_CHIRAL_MIN_ABS_SIN_ELEVATION: f32 = 0.05;
+
+/// Closed 1-byte $SO(3)$ chirality constraint discriminator for `>= 4`-node 3D constellations
+/// (`INV-LANE1-CONSTELLATION-SO3-6`).
+///
+/// Distinguishes proper rigid superpositions ($SE(3) = \mathbb{R}^3 \rtimes SO(3)$, $\det(R) = +1$)
+/// from mirror-image enantiomers ($O(3) \setminus SO(3)$, $\det(R) = -1$) via the signed scalar
+/// triple product `((p1 - p0) x (p2 - p0)) . (p3 - p0)`.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ConstellationChirality {
+    /// Distance-only specification without an explicit 3D reference orientation (pure $E(3)$).
+    #[default]
+    Unconstrained = 0,
+    /// Positive right-handed scalar triple product `((p1 - p0) x (p2 - p0)) . (p3 - p0) > 0`.
+    RightHanded = 1,
+    /// Negative left-handed scalar triple product `((p1 - p0) x (p2 - p0)) . (p3 - p0) < 0`.
+    LeftHanded = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<ConstellationChirality>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<ConstellationChirality>>() == 1);
+
+/// Stack-allocated 4-node proper $SO(3)$ handedness constraint (`INV-LANE1-CONSTELLATION-SO3-6`).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct ChiralTetradConstraint {
+    /// Four distinct node indices (`0..num_nodes`) defining the oriented tetrahedron `(p0, p1, p2, p3)`.
+    pub nodes: [u8; 4],
+    /// Atom anchor (`Ca` or `Cb`) evaluated at all 4 nodes.
+    pub atom_anchor: ResidueAtomAnchor,
+    /// Required $SO(3)$ handedness (`RightHanded` or `LeftHanded`; `Unconstrained` disables gating).
+    pub chirality: ConstellationChirality,
+    /// Minimum absolute dimensionless elevation sine `|((p1-p0) x (p2-p0)) . (p3-p0)| / (|(p1-p0) x (p2-p0)| * |p3-p0|)`.
+    pub min_abs_sin_elevation: f32,
+}
+
+impl ChiralTetradConstraint {
+    #[inline]
+    #[must_use]
+    fn signed_sin_elevation(p0: [f32; 3], p1: [f32; 3], p2: [f32; 3], p3: [f32; 3]) -> Option<f32> {
+        let v1 = sub(p1, p0);
+        let v2 = sub(p2, p0);
+        let v3 = sub(p3, p0);
+        let normal = cross(v1, v2);
+        let normal_sq = dot(normal, normal);
+        let v3_sq = dot(v3, v3);
+        if !normal_sq.is_finite() || !v3_sq.is_finite() || normal_sq <= 1e-8 || v3_sq <= 1e-8 {
+            return None;
+        }
+        let sin_elev = dot(normal, v3) / (normal_sq * v3_sq).sqrt();
+        sin_elev.is_finite().then_some(sin_elev)
+    }
+
+    #[inline]
+    #[must_use]
+    fn accepts_assignment(
+        self,
+        assigned_cand_idx: &[usize; MAX_CONSTELLATION_NODES],
+        cand_ca_cb: &[[[f32; 3]; 2]],
+    ) -> bool {
+        if self.chirality == ConstellationChirality::Unconstrained {
+            return true;
+        }
+        let slot = usize::from(self.atom_anchor == ResidueAtomAnchor::Cb);
+        let p0 = cand_ca_cb[assigned_cand_idx[usize::from(self.nodes[0])]][slot];
+        let p1 = cand_ca_cb[assigned_cand_idx[usize::from(self.nodes[1])]][slot];
+        let p2 = cand_ca_cb[assigned_cand_idx[usize::from(self.nodes[2])]][slot];
+        let p3 = cand_ca_cb[assigned_cand_idx[usize::from(self.nodes[3])]][slot];
+        let Some(sin_elev) = Self::signed_sin_elevation(p0, p1, p2, p3) else {
+            return false;
+        };
+        let min_sin = self.min_abs_sin_elevation.max(0.0);
+        match self.chirality {
+            ConstellationChirality::Unconstrained => true,
+            ConstellationChirality::RightHanded => sin_elev >= min_sin,
+            ConstellationChirality::LeftHanded => sin_elev <= -min_sin,
+        }
+    }
+}
+
+/// Closed 1-byte ranking objective selector for multi-match constellation search
+/// (`INV-LANE1-CONSTELLATION-SO3-6`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ConstellationRankMode {
+    /// Pure geometric fit: mean squared normalized distance residual $\tilde{G} \in [0, 1]$.
+    GeometryOnly = 1,
+    /// Dimensionless joint conservation + geometry score $\tilde{H} + \tilde{G} \in [0, 2]$,
+    /// eliminating continuous-`f32` lexicographical shadowing of geometric fit by tiny entropy noise.
+    JointConservationAndGeometry = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<ConstellationRankMode>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<ConstellationRankMode>>() == 1);
 
 /// Maximum number of pairwise distance constraints permitted in a single [`ConstellationSpec`] (`6`).
 pub const MAX_CONSTELLATION_CONSTRAINTS: usize = 6;
@@ -243,6 +342,8 @@ pub struct ConstellationSpec {
     total_required_aa: u8,
     /// True if every node in `nodes_buf[..num_nodes]` has an explicit `pos_1based` anchor.
     all_nodes_anchored: bool,
+    /// Optional 4-node proper $SO(3)$ chirality constraint rejecting mirror-image enantiomers.
+    chiral_tetrad: Option<ChiralTetradConstraint>,
 }
 
 const DUMMY_NODE: ConstellationNodeSpec = ConstellationNodeSpec {
@@ -465,7 +566,104 @@ impl ConstellationSpec {
             required_aa_counts,
             total_required_aa,
             all_nodes_anchored,
+            chiral_tetrad: None,
         })
+    }
+
+    /// Attaches an explicit 4-node proper $SO(3)$ chirality constraint rejecting mirror-image
+    /// ($O(3) \setminus SO(3)$) enantiomers (`INV-LANE1-CONSTELLATION-SO3-6`).
+    pub fn with_chiral_tetrad(
+        mut self,
+        nodes: [u8; 4],
+        atom_anchor: ResidueAtomAnchor,
+        chirality: ConstellationChirality,
+    ) -> anyhow::Result<Self> {
+        let n = self.num_nodes;
+        if n < 4 {
+            anyhow::bail!("Chiral tetrad requires >= 4 constellation nodes (spec has {n} nodes)");
+        }
+        for (i, &ni) in nodes.iter().enumerate() {
+            if ni >= n {
+                anyhow::bail!("Chiral tetrad node index {ni} out of range 0..{n}");
+            }
+            if nodes[..i].contains(&ni) {
+                anyhow::bail!("Chiral tetrad contains duplicate node index {ni}");
+            }
+        }
+        self.chiral_tetrad = (chirality != ConstellationChirality::Unconstrained).then_some(
+            ChiralTetradConstraint {
+                nodes,
+                atom_anchor,
+                chirality,
+                min_abs_sin_elevation: DEFAULT_CHIRAL_MIN_ABS_SIN_ELEVATION,
+            },
+        );
+        Ok(self)
+    }
+
+    /// Automatically extracts the maximally non-coplanar 4-node $SO(3)$ chirality constraint from
+    /// reference 3D coordinates `node_coords` (one `[f32; 3]` per node in `self.nodes()`).
+    ///
+    /// Leaves chirality [`ConstellationChirality::Unconstrained`] when `self.nodes().len() < 4`
+    /// or all 4-node subsets are coplanar (`|sin_elev| < DEFAULT_CHIRAL_MIN_ABS_SIN_ELEVATION`).
+    pub fn with_reference_chirality_from_coords(
+        mut self,
+        node_coords: &[[f32; 3]],
+        atom_anchor: ResidueAtomAnchor,
+    ) -> anyhow::Result<Self> {
+        let n = self.nodes().len();
+        if node_coords.len() != n {
+            anyhow::bail!(
+                "Reference coordinate count {} != constellation node count {n}",
+                node_coords.len()
+            );
+        }
+        if n < 4 {
+            self.chiral_tetrad = None;
+            return Ok(self);
+        }
+        let mut best: Option<([u8; 4], f32)> = None;
+        for a in 0..n {
+            for b in (a + 1)..n {
+                for c in (b + 1)..n {
+                    for d in (c + 1)..n {
+                        if let Some(sin_elev) = ChiralTetradConstraint::signed_sin_elevation(
+                            node_coords[a],
+                            node_coords[b],
+                            node_coords[c],
+                            node_coords[d],
+                        ) && sin_elev.abs() >= DEFAULT_CHIRAL_MIN_ABS_SIN_ELEVATION
+                            && best.is_none_or(|(_, best_s)| sin_elev.abs() > best_s.abs())
+                        {
+                            #[expect(
+                                clippy::cast_possible_truncation,
+                                reason = "node indices a,b,c,d < n <= MAX_CONSTELLATION_NODES (12) fit in u8"
+                            )]
+                            let tuple = [a as u8, b as u8, c as u8, d as u8];
+                            best = Some((tuple, sin_elev));
+                        }
+                    }
+                }
+            }
+        }
+        self.chiral_tetrad = best.map(|(nodes, sin_elev)| ChiralTetradConstraint {
+            nodes,
+            atom_anchor,
+            chirality: if sin_elev > 0.0 {
+                ConstellationChirality::RightHanded
+            } else {
+                ConstellationChirality::LeftHanded
+            },
+            min_abs_sin_elevation: DEFAULT_CHIRAL_MIN_ABS_SIN_ELEVATION,
+        });
+        Ok(self)
+    }
+
+    /// Returns the active [`ChiralTetradConstraint`], if any.
+    #[inline]
+    #[must_use]
+    pub const fn chiral_tetrad(&self) -> Option<ChiralTetradConstraint> {
+        self.chiral_tetrad
     }
 
     /// Returns the slice of active [`DistanceConstraintSpec`]s (`1..=6`).
@@ -1123,6 +1321,7 @@ impl ConstellationSpec {
             cand_ca_cb,
             depth_edge_offsets: &depth_edge_offsets,
             depth_edges: &depth_edges[..edge_count],
+            chiral_tetrad: self.chiral_tetrad,
         };
         if ctx.search(0, &mut assigned_pos, &mut assigned_cand_idx) {
             Some((assigned_pos, assigned_cand_idx))
@@ -1210,6 +1409,7 @@ impl ConstellationSpec {
             cand_ca_cb,
             depth_edge_offsets: &plan.depth_edge_offsets,
             depth_edges: &plan.depth_edges[..plan.edge_count],
+            chiral_tetrad: self.chiral_tetrad,
         };
         let mut state = RankedSearchState {
             spec: self,
@@ -1231,6 +1431,11 @@ impl ConstellationSpec {
         col_entropies: Option<&[f32]>,
     ) -> RankedAssignment {
         let n_nodes = self.nodes().len();
+        let rank_mode = if col_entropies.is_some() {
+            ConstellationRankMode::JointConservationAndGeometry
+        } else {
+            ConstellationRankMode::GeometryOnly
+        };
         let mean_entropy = col_entropies.map_or(0.0f32, |ent| {
             if n_nodes == 0 {
                 return MAX_SHANNON_ENTROPY_BITS;
@@ -1257,11 +1462,24 @@ impl ConstellationSpec {
             geom_residual += norm * norm;
         }
 
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "constraint count <= MAX_CONSTELLATION_CONSTRAINTS (6) fits in f32"
+        )]
+        let mean_geom_norm = geom_residual / (self.constraints().len().max(1) as f32);
+        let joint_score = match rank_mode {
+            ConstellationRankMode::GeometryOnly => mean_geom_norm,
+            ConstellationRankMode::JointConservationAndGeometry => {
+                (mean_entropy / MAX_SHANNON_ENTROPY_BITS).clamp(0.0, 1.0) + mean_geom_norm
+            }
+        };
+
         let mut sorted_pos_key = [u16::MAX; MAX_CONSTELLATION_NODES];
         sorted_pos_key[..n_nodes].copy_from_slice(&assigned_pos[..n_nodes]);
         sorted_pos_key[..n_nodes].sort_unstable();
 
         RankedAssignment {
+            joint_score,
             mean_entropy,
             geom_residual,
             sorted_pos_key,
@@ -1296,6 +1514,7 @@ struct BacktrackPlan {
 
 #[derive(Copy, Clone)]
 struct RankedAssignment {
+    joint_score: f32,
     mean_entropy: f32,
     geom_residual: f32,
     sorted_pos_key: [u16; MAX_CONSTELLATION_NODES],
@@ -1306,6 +1525,7 @@ struct RankedAssignment {
 impl Default for RankedAssignment {
     fn default() -> Self {
         Self {
+            joint_score: f32::INFINITY,
             mean_entropy: f32::INFINITY,
             geom_residual: f32::INFINITY,
             sorted_pos_key: [u16::MAX; MAX_CONSTELLATION_NODES],
@@ -1318,9 +1538,10 @@ impl Default for RankedAssignment {
 impl RankedAssignment {
     #[inline]
     fn cmp_rank(&self, other: &Self) -> core::cmp::Ordering {
-        self.mean_entropy
-            .total_cmp(&other.mean_entropy)
+        self.joint_score
+            .total_cmp(&other.joint_score)
             .then_with(|| self.geom_residual.total_cmp(&other.geom_residual))
+            .then_with(|| self.mean_entropy.total_cmp(&other.mean_entropy))
             .then_with(|| self.sorted_pos_key.cmp(&other.sorted_pos_key))
     }
 }
@@ -1562,6 +1783,7 @@ struct BacktrackCtx<'a> {
     cand_ca_cb: &'a [[[f32; 3]; 2]],
     depth_edge_offsets: &'a [u8; MAX_CONSTELLATION_NODES + 1],
     depth_edges: &'a [DepthIncidentEdge],
+    chiral_tetrad: Option<ChiralTetradConstraint>,
 }
 
 impl BacktrackCtx<'_> {
@@ -1572,7 +1794,9 @@ impl BacktrackCtx<'_> {
         assigned_cand_idx: &mut [usize; MAX_CONSTELLATION_NODES],
     ) -> bool {
         if depth == self.node_order.len() {
-            return true;
+            return self
+                .chiral_tetrad
+                .is_none_or(|c| c.accepts_assignment(assigned_cand_idx, self.cand_ca_cb));
         }
         let v = usize::from(self.node_order[depth]);
         let cand_start = self.cand_offsets[v];
@@ -1628,6 +1852,12 @@ impl BacktrackCtx<'_> {
         state.remaining_visits -= 1;
 
         if depth == self.node_order.len() {
+            if !self
+                .chiral_tetrad
+                .is_none_or(|c| c.accepts_assignment(&state.assigned_cand_idx, self.cand_ca_cb))
+            {
+                return;
+            }
             let scored = state.spec.score_ranked_assignment(
                 &state.assigned_pos,
                 &state.assigned_cand_idx,

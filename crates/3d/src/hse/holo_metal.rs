@@ -366,9 +366,105 @@ fn select_verified_holo_subcores(
     vec![comp]
 }
 
+/// Closed 1-byte metal coordination chemistry partition evaluated independently per active
+/// cofactor class so dual-cofactor proteins (`HEM + CU`, `HEM + ZN`, `HEM + SF4`) retain both
+/// porphyrin axial ligands and non-porphyrin transition-metal/Fe-S ligands (`INV-LANE1-METAL-COFACTOR-5`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum MetalLigandClass {
+    /// Porphyrin/heme axial iron ligation (`{Cys, His, Tyr, Met}`, `min_k_template = 1`;
+    /// Bowman & Bren 2008; Poulos 2014).
+    PorphyrinHeme = 1,
+    /// Non-porphyrin transition metals and Fe-S metalloclusters (`{Cys, His, Asp, Glu}`,
+    /// `min_k_template = 2`, mixed-cofactor shell gating when organic ligands co-occur; Harding 2004).
+    NonPorphyrinTransitionOrCluster = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<MetalLigandClass>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<MetalLigandClass>>() == 1);
+
+impl MetalLigandClass {
+    #[inline]
+    #[must_use]
+    pub const fn accepts_donor(self, r: Residue) -> bool {
+        match self {
+            Self::PorphyrinHeme => is_heme_axial_holo_residue(r),
+            Self::NonPorphyrinTransitionOrCluster => is_chelating_holo_residue(r),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    const fn min_template_ligands(self) -> usize {
+        match self {
+            Self::PorphyrinHeme => 1,
+            Self::NonPorphyrinTransitionOrCluster => 2,
+        }
+    }
+}
+
+struct HoloClassEvalContext<'a> {
+    input: &'a HoloCofactorMetalMaskInput<'a>,
+    canon_gaps: &'a [PolymerGapRun],
+    construct_seq: &'a [Residue],
+    len: usize,
+    has_organic_ligand: bool,
+    has_fe_s: bool,
+}
+
+fn evaluate_metal_ligand_class(
+    ctx: &HoloClassEvalContext<'_>,
+    ligand_class: MetalLigandClass,
+    out_verified: &mut Vec<usize>,
+) {
+    let mut candidates: Vec<usize> = ctx
+        .input
+        .raw_cofactor_contacts_0based
+        .iter()
+        .map(|&p| usize::from(p))
+        .filter(|&a| a < ctx.len && ligand_class.accepts_donor(ctx.input.template_residues[a]))
+        .collect();
+    candidates.sort_unstable();
+    candidates.dedup();
+    if candidates.is_empty() {
+        return;
+    }
+
+    let min_k_template = ligand_class.min_template_ligands();
+    let is_non_porphyrin = ligand_class == MetalLigandClass::NonPorphyrinTransitionOrCluster;
+    let requires_mixed_shell_gate = is_non_porphyrin && ctx.has_organic_ligand;
+
+    for comp in partition_holo_contact_components(ctx.input.atoms, &candidates) {
+        if comp.len() < min_k_template {
+            continue;
+        }
+        for sub in select_verified_holo_subcores(
+            ctx.input,
+            ctx.canon_gaps,
+            comp,
+            requires_mixed_shell_gate,
+            is_non_porphyrin,
+            ctx.has_fe_s && is_non_porphyrin,
+        ) {
+            let k_template = sub.len();
+            let intact: Vec<usize> = sub
+                .into_iter()
+                .filter(|&a| {
+                    a < ctx.construct_seq.len()
+                        && !is_mask_set(ctx.input.unmapped_atom_exclude_mask, a)
+                        && ligand_class.accepts_donor(ctx.construct_seq[a])
+                })
+                .collect();
+            if intact.len() >= k_template.min(3) {
+                out_verified.extend(intact);
+            }
+        }
+    }
+}
+
 /// Shared chelation-verified crystallographic metal-cofactor mask builder wired across
 /// `evaluate_3d_geometry_report_rebased`, `PrecomputedChainSpineCore::build`, and
-/// `VaultService::inspect_cluster` (`INV-3D-HOLO-COFACTOR-METAL-MASK-5`).
+/// `VaultService::inspect_cluster` (`INV-3D-HOLO-COFACTOR-METAL-MASK-5`, `INV-LANE1-METAL-COFACTOR-5`).
 #[must_use]
 pub fn build_holo_cofactor_metal_masks(
     input: &HoloCofactorMetalMaskInput<'_>,
@@ -390,36 +486,11 @@ pub fn build_holo_cofactor_metal_masks(
     if len == 0 {
         return HoloCofactorMetalMasks::default();
     }
-    // Gate heme/porphyrin axial `{His, Cys, Tyr, Met}` ligation and `min_k_template = 1` on
-    // `has_porphyrin && !has_non_porphyrin_metal` so dual-cofactor heme enzymes (e.g., catalase
-    // `HEM + NDP`) recognize single axial `Tyr` ligation while non-porphyrin transition metals
-    // remain strictly restricted to `{Cys, His, Asp, Glu}` (`INV-S3B-COFACTOR-STEREOCHEM-2`).
-    let porphyrin_only_metal_class = has_porphyrin && !has_non_porphyrin_metal;
-    let accepts_donor = |r: Residue| -> bool {
-        if porphyrin_only_metal_class {
-            is_heme_axial_holo_residue(r)
-        } else {
-            is_chelating_holo_residue(r)
-        }
-    };
-    let mut candidates: Vec<usize> = input
-        .raw_cofactor_contacts_0based
-        .iter()
-        .map(|&p| usize::from(p))
-        .filter(|&a| a < len && accepts_donor(input.template_residues[a]))
-        .collect();
-    candidates.sort_unstable();
-    candidates.dedup();
-    if candidates.is_empty() {
-        return HoloCofactorMetalMasks::default();
-    }
 
-    let min_k_template = if porphyrin_only_metal_class { 1 } else { 2 };
     let has_organic_ligand = input
         .bound_cofactors
         .iter()
         .any(|c| !c.is_coordinating_metal_or_cluster());
-    let requires_mixed_shell_gate = has_non_porphyrin_metal && has_organic_ligand;
     let has_fe_s = input
         .bound_cofactors
         .iter()
@@ -429,33 +500,29 @@ pub fn build_holo_cofactor_metal_masks(
     let construct_seq = input
         .construct_atom_residues
         .unwrap_or(input.template_residues);
+    let ctx = HoloClassEvalContext {
+        input,
+        canon_gaps: canon_gaps.as_ref(),
+        construct_seq,
+        len,
+        has_organic_ligand,
+        has_fe_s,
+    };
 
     let mut verified_atom_indices = Vec::new();
-    for comp in partition_holo_contact_components(input.atoms, &candidates) {
-        if comp.len() < min_k_template {
-            continue;
-        }
-        for sub in select_verified_holo_subcores(
-            input,
-            canon_gaps.as_ref(),
-            comp,
-            requires_mixed_shell_gate,
-            has_non_porphyrin_metal,
-            has_fe_s,
-        ) {
-            let k_template = sub.len();
-            let intact: Vec<usize> = sub
-                .into_iter()
-                .filter(|&a| {
-                    a < construct_seq.len()
-                        && !is_mask_set(input.unmapped_atom_exclude_mask, a)
-                        && accepts_donor(construct_seq[a])
-                })
-                .collect();
-            if intact.len() >= k_template.min(3) {
-                verified_atom_indices.extend(intact);
-            }
-        }
+    if has_porphyrin {
+        evaluate_metal_ligand_class(
+            &ctx,
+            MetalLigandClass::PorphyrinHeme,
+            &mut verified_atom_indices,
+        );
+    }
+    if has_non_porphyrin_metal {
+        evaluate_metal_ligand_class(
+            &ctx,
+            MetalLigandClass::NonPorphyrinTransitionOrCluster,
+            &mut verified_atom_indices,
+        );
     }
     if verified_atom_indices.is_empty() {
         return HoloCofactorMetalMasks::default();
@@ -476,6 +543,14 @@ pub fn build_holo_cofactor_metal_masks(
     }
 }
 
+#[inline]
+const fn is_propagatable_metal_donor_residue(r: Residue) -> bool {
+    matches!(
+        r,
+        Residue::C | Residue::H | Residue::D | Residue::E | Residue::Y | Residue::M
+    )
+}
+
 pub(super) fn apply_motif_metal_ligand_mask(
     input: &HseSapInput<'_>,
     seq: &[Residue],
@@ -493,7 +568,7 @@ pub(super) fn apply_motif_metal_ligand_mask(
         if !mask[i]
             || !input.includes_atom(i)
             || is_mask_set(input.topology_exclude_mask, i)
-            || !matches!(seq[i], Residue::C | Residue::H)
+            || !is_propagatable_metal_donor_residue(seq[i])
             || per_residue_state[i].is_some()
         {
             continue;

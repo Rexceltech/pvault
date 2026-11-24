@@ -333,7 +333,7 @@ fn test_holo_his_cannot_double_dip_and_mutated_native_residues_falls_back() {
             o: [ca[0] + 1.2, ca[1] + 1.7, ca[2]],
             cb,
         };
-        chis[idx] = [-1.1, core::f32::consts::FRAC_PI_3, 0.0, 0.0];
+        chis[idx] = [-1.1, f32::NAN, f32::NAN, f32::NAN];
     }
     let frame = build_frame_with_chis(&seq, &atoms, &chis);
     assert!(try_reconstruct_his_nd1_ne2_from_frame(&atoms[18], &frame, seq.len(), 18).is_none());
@@ -963,6 +963,8 @@ fn cmm_evaluate_holo_metal_coordination_monotonicity() {
         query_alkaline_donors: d,
         template_acidic_de_donors: d.min(2),
         query_acidic_de_donors: d.min(2),
+        template_backbone_carbonyl_donors: 0,
+        query_backbone_carbonyl_donors: 0,
         compact_shells: CompactShellFlags::EMPTY
             .with_transition(d >= 3)
             .with_manganese(d >= 3)

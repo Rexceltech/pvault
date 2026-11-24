@@ -12,9 +12,88 @@ use super::dto::{
 };
 use super::exposure::is_peptide_window_contiguous;
 use crate::dssp::compute_dssp_secondary_structure_with_gaps;
-use crate::nerf::BackboneResidueAtoms;
+use crate::math::{cross, dist_sq, dot, sub};
+use crate::nerf::{BackboneResidueAtoms, PEPTIDE_BREAK_C_N_DIST_SQ_MAX, dihedral_angle};
 use pvault_core::BLACK_MOULD_SHIFTED_HYDROPHOBICITY;
-use pvault_core::types::{PolymerGapRun, Residue, canonicalize_polymer_gap_runs};
+use pvault_core::types::{
+    PolymerGapRun, Residue, canonicalize_polymer_gap_runs, has_gap_run_at_slice,
+};
+
+/// Closed domain filter enabling Goldenzweig et al. (2016) `PROSS` backbone-strain protection
+/// (protecting positive-$\phi$ Glycine residues whose left-handed backbone conformation is
+/// sterically forbidden to $C_\beta$-bearing L-amino acids; `INV-LANE1-PROSS-SAP-4`).
+#[derive(Copy, Clone, Debug, Default)]
+pub enum ProssBackboneFilter<'a> {
+    /// Legacy callers without backbone coordinates; positive-$\phi$ Glycine check is skipped.
+    #[default]
+    Unconstrained,
+    /// Backbone coordinates and polymer gap descriptors for exact `phi_i = dihedral(C[i-1], N[i], CA[i], C[i])` evaluation.
+    BackboneAtoms {
+        atoms: &'a [BackboneResidueAtoms],
+        gap_runs: &'a [PolymerGapRun],
+    },
+}
+
+#[inline]
+const fn is_finite_xyz(p: [f32; 3]) -> bool {
+    p[0].is_finite() && p[1].is_finite() && p[2].is_finite()
+}
+
+#[inline]
+fn is_positive_phi_glycine_canonical(
+    atoms: &[BackboneResidueAtoms],
+    idx: usize,
+    residue: Residue,
+    canon_gaps: &[PolymerGapRun],
+) -> bool {
+    if residue != Residue::G || idx == 0 || idx >= atoms.len() {
+        return false;
+    }
+    if has_gap_run_at_slice(canon_gaps, idx) {
+        return false;
+    }
+    let prev = &atoms[idx - 1];
+    let curr = &atoms[idx];
+    if !is_finite_xyz(prev.c)
+        || !is_finite_xyz(curr.n)
+        || !is_finite_xyz(curr.ca)
+        || !is_finite_xyz(curr.c)
+    {
+        return false;
+    }
+    if dist_sq(prev.c, curr.n) > PEPTIDE_BREAK_C_N_DIST_SQ_MAX {
+        return false;
+    }
+    let b1 = sub(curr.ca, curr.n);
+    let b0 = sub(prev.c, curr.n);
+    let b2 = sub(curr.c, curr.ca);
+    let n1 = cross(b0, b1);
+    let n2 = cross(b1, b2);
+    if dot(n1, n1) <= 1e-6 || dot(n2, n2) <= 1e-6 {
+        return false;
+    }
+    let phi = dihedral_angle(prev.c, curr.n, curr.ca, curr.c);
+    phi.is_finite() && phi > 0.0
+}
+
+/// Returns `true` iff `residue == Residue::G` at 0-based `idx` occupies a positive-$\phi$
+/// left-handed Ramachandran conformation (`phi_i = dihedral(C[i-1], N[i], CA[i], C[i]) > 0`)
+/// on a peptide-contiguous finite backbone triad (`Goldenzweig et al. 2016`; `INV-LANE1-PROSS-SAP-4`).
+///
+/// Canonicalizes `gap_runs` at the public boundary (zero-allocation when already canonical) and
+/// fails closed (`false`) at chain termini (`idx == 0`), across `PolymerGapRun` or physical peptide
+/// breaks, or on non-finite/collinear coordinates.
+#[inline]
+#[must_use]
+pub fn is_positive_phi_glycine(
+    atoms: &[BackboneResidueAtoms],
+    idx: usize,
+    residue: Residue,
+    gap_runs: &[PolymerGapRun],
+) -> bool {
+    let canon_gaps = canonicalize_polymer_gap_runs(gap_runs, atoms.len());
+    is_positive_phi_glycine_canonical(atoms, idx, residue, canon_gaps.as_ref())
+}
 
 /// Candidate polar/charged solubilizing target amino acids (`D, E, K, R, N, Q, S, T, H`) for
 /// `E16` PROSS surface aggregation patch rescue.
@@ -40,14 +119,21 @@ const fn is_surface_hydrophobic_wt(res: Residue) -> bool {
 
 /// Proposes all ranked evolutionarily tolerated surface-solubilizing point mutations (`E16`,
 /// Goldenzweig et al. 2016 PROSS) without applying the [`MAX_REPORTED_PROSS_MUTATIONS`] cap,
-/// enabling downstream cumulative Bjellqvist colloidal charge/`pI` filtering
-/// (`INV-D2-PROSS-COLLOIDAL-GUARD-6`) to evaluate the complete ranked pool before truncation.
+/// enforcing [`ProssBackboneFilter`] (positive-$\phi$ Glycine backbone-strain protection) when
+/// backbone coordinates are provided (`INV-LANE1-PROSS-SAP-4`).
 #[must_use]
-pub fn propose_pross_surface_rescue_ranked(
+pub fn propose_pross_surface_rescue_ranked_with_filter(
     hotspots: &[ResidueSpatialHotspot],
     priors: &[ResidueEvolutionaryPrior],
+    backbone_filter: ProssBackboneFilter<'_>,
 ) -> Vec<ProssRescueMutationDto> {
     let n = hotspots.len().min(priors.len());
+    let canon_gaps = match backbone_filter {
+        ProssBackboneFilter::Unconstrained => None,
+        ProssBackboneFilter::BackboneAtoms { atoms, gap_runs } => {
+            Some(canonicalize_polymer_gap_runs(gap_runs, atoms.len()))
+        }
+    };
     let mut proposals = Vec::new();
 
     for i in 0..n {
@@ -56,10 +142,22 @@ pub fn propose_pross_surface_rescue_ranked(
         let Some(construct_pos) = prior.construct_pos else {
             continue;
         };
+        let is_pos_phi_gly = match (backbone_filter, canon_gaps.as_deref()) {
+            (ProssBackboneFilter::BackboneAtoms { atoms, .. }, Some(gaps)) => {
+                is_positive_phi_glycine_canonical(
+                    atoms,
+                    usize::from(spot.residue_idx),
+                    prior.wt_residue,
+                    gaps,
+                )
+            }
+            _ => false,
+        };
         let qualifies_sap = spot.sap_8a >= SAP_8A_PATCH_THRESHOLD
             || (is_surface_hydrophobic_wt(prior.wt_residue) && spot.sap_8a >= 0.45);
         if !prior.has_msa_coverage
             || prior.is_protected_site
+            || is_pos_phi_gly
             || prior.occupancy < 0.75
             || spot.hse_up > SURFACE_LIABILITY_HSE_UP_MAX
             || !qualifies_sap
@@ -132,6 +230,37 @@ pub fn propose_pross_surface_rescue_ranked(
     proposals
 }
 
+/// Proposes all ranked evolutionarily tolerated surface-solubilizing point mutations (`E16`,
+/// Goldenzweig et al. 2016 PROSS) without applying the [`MAX_REPORTED_PROSS_MUTATIONS`] cap,
+/// enabling downstream cumulative Bjellqvist colloidal charge/`pI` filtering
+/// (`INV-D2-PROSS-COLLOIDAL-GUARD-6`) to evaluate the complete ranked pool before truncation.
+#[must_use]
+pub fn propose_pross_surface_rescue_ranked(
+    hotspots: &[ResidueSpatialHotspot],
+    priors: &[ResidueEvolutionaryPrior],
+) -> Vec<ProssRescueMutationDto> {
+    propose_pross_surface_rescue_ranked_with_filter(
+        hotspots,
+        priors,
+        ProssBackboneFilter::Unconstrained,
+    )
+}
+
+/// Proposes evolutionarily tolerated surface-solubilizing point mutations (`E16`, Goldenzweig et al.
+/// 2016 PROSS) with explicit [`ProssBackboneFilter`] protection, truncated to
+/// [`MAX_REPORTED_PROSS_MUTATIONS`] (`6`).
+#[must_use]
+pub fn propose_pross_surface_rescue_with_filter(
+    hotspots: &[ResidueSpatialHotspot],
+    priors: &[ResidueEvolutionaryPrior],
+    backbone_filter: ProssBackboneFilter<'_>,
+) -> Vec<ProssRescueMutationDto> {
+    let mut proposals =
+        propose_pross_surface_rescue_ranked_with_filter(hotspots, priors, backbone_filter);
+    proposals.truncate(MAX_REPORTED_PROSS_MUTATIONS);
+    proposals
+}
+
 /// Proposes evolutionarily tolerated surface-solubilizing point mutations (`E16`, Goldenzweig et al.
 /// 2016 PROSS) at solvent-exposed hydrophobic aggregation patches (`SAP-8Å >= 1.25`, `HSE-up <= 12`),
 /// truncated to [`MAX_REPORTED_PROSS_MUTATIONS`] (`6`).
@@ -140,9 +269,7 @@ pub fn propose_pross_surface_rescue(
     hotspots: &[ResidueSpatialHotspot],
     priors: &[ResidueEvolutionaryPrior],
 ) -> Vec<ProssRescueMutationDto> {
-    let mut proposals = propose_pross_surface_rescue_ranked(hotspots, priors);
-    proposals.truncate(MAX_REPORTED_PROSS_MUTATIONS);
-    proposals
+    propose_pross_surface_rescue_with_filter(hotspots, priors, ProssBackboneFilter::Unconstrained)
 }
 
 #[inline]

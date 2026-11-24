@@ -161,6 +161,10 @@ impl<'a> WorkbenchSpatialProfileInput<'a> {
     }
 }
 
+/// Minimum dimensionless outward-hemisphere cone cosine (`cos(theta) > 0.15`, ~`81.4 deg`).
+const OUTWARD_CONE_MIN_COS: f32 = 0.15;
+const OUTWARD_CONE_MIN_COS_SQ: f32 = OUTWARD_CONE_MIN_COS * OUTWARD_CONE_MIN_COS;
+
 struct WorkbenchPoolState {
     raw_kd: Vec<f32>,
     raw_dms: Vec<f32>,
@@ -247,12 +251,14 @@ impl WorkbenchPoolState {
         self.kd_weighted_sum[j] += w * kd_i;
         self.kd_weight_sum[j] += w;
 
-        if dot_i > 0.15 {
+        // Dimensionless outward hemisphere cone cutoff: cos(theta) = dot / d_ij > 0.15 (~81.4 deg),
+        // evaluated branchlessly via squared cosine (`dot > 0 && dot^2 > 0.15^2 * d_sq`) with zero `sqrt`.
+        if dot_i > 0.0 && (dot_i * dot_i) > OUTWARD_CONE_MIN_COS_SQ * d_sq {
             let w_sap = f64::from((-d_sq / 20.0).exp());
             self.outward_kd_sum[i] += w_sap * kd_j;
             self.outward_weight_sum[i] += w_sap;
         }
-        if dot_j > 0.15 {
+        if dot_j > 0.0 && (dot_j * dot_j) > OUTWARD_CONE_MIN_COS_SQ * d_sq {
             let w_sap = f64::from((-d_sq / 20.0).exp());
             self.outward_kd_sum[j] += w_sap * kd_i;
             self.outward_weight_sum[j] += w_sap;

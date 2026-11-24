@@ -10,13 +10,33 @@
 use crate::math::{cross, dot, normalize, orthogonal_unit_axis, sub};
 use crate::metrics::UnitQuaternion;
 use crate::nerf::{
-    ANCHOR_STRIDE, AnchoredTorsionFrame, BOND_ANGLE_N_CA_C, BOND_LEN_CA_C, BOND_LEN_N_CA,
-    BackboneResidueAtoms, PolymerGapRun, QuantizedAngle, QuantizedBondAngleResiduals,
-    QuantizedResidueTorsion, RigidAnchor, canonicalize_polymer_gap_runs,
-    classify_secondary_structure, quantize_rama_basin, synthesize_ideal_backbone,
+    ANCHOR_STRIDE, AnchoredTorsionFrame, BOND_ANGLE_C_N_CA, BOND_ANGLE_CA_C_N, BOND_ANGLE_CA_C_O,
+    BOND_ANGLE_N_C_CA_CB, BOND_ANGLE_N_CA_C, BOND_LEN_C_N, BOND_LEN_C_O, BOND_LEN_CA_C,
+    BOND_LEN_CA_CB, BOND_LEN_CA_CB_PRO, BOND_LEN_N_CA, BackboneResidueAtoms, DIHEDRAL_N_C_CA_CB,
+    DIHEDRAL_N_C_CA_CB_PRO, NerfBondGeometry, PolymerGapRun, QuantizedAngle,
+    QuantizedBondAngleResiduals, QuantizedResidueTorsion, RigidAnchor,
+    canonicalize_polymer_gap_runs, classify_secondary_structure, dihedral_angle, dist,
+    interior_bond_angle, nerf_place_atom_precomputed, nerf_place_atom_with_sincos,
+    place_carbonyl_o_from_next_n, quantize_bond_angle_residual, quantize_rama_basin,
+    synthesize_ideal_backbone, wrap_angle_pi,
 };
-use pvault_core::types::Residue;
+use pvault_core::types::{Residue, has_gap_run_at_slice};
 use serde::{Deserialize, Serialize};
+
+/// Closed 1-byte conformational morph seam policy governing interior 25-residue anchor boundaries
+/// within continuous polymer segments (`INV-LANE1-MORPH-KINEMATICS-3`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MorphSeamPolicy {
+    /// Propagates continuous `NeRF` forward kinematics across all interior peptide-contiguous
+    /// anchor seams using exact endpoint-recovered `SeamInternalCoords`, conserving covalent
+    /// peptide bond lengths (`1.329 ± 0.05 Å`) and $O(1)$ zero-drift $C^0$ endpoint continuity.
+    #[default]
+    ContinuousSegmentKinematics = 1,
+}
+
+const _: () = assert!(core::mem::size_of::<MorphSeamPolicy>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<MorphSeamPolicy>>() == 1);
 
 /// Validated conformational interpolation parameter $\alpha \in [0.0, 1.0]$.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -44,6 +64,10 @@ impl InterpolationAlpha {
 }
 
 /// Interpolates two circular `QuantizedAngle` values along the shortest modular arc on $[-\pi, \pi)$.
+///
+/// Any midpoint landing on the `i16::MIN` (`-32_768`) `±π` branch cut is normalized to `-32_767`
+/// (physically identical within `0.0055 deg`) so modeled angles never collide with the
+/// [`QuantizedAngle::UNMODELED`] out-of-band niche (`INV-LANE1-CHI-MASK-1`).
 #[inline]
 #[must_use]
 pub fn slerp_quantized_angle(
@@ -53,10 +77,18 @@ pub fn slerp_quantized_angle(
 ) -> QuantizedAngle {
     let t = alpha.get();
     if t <= 0.0 {
-        return a;
+        return if a.is_unmodeled() {
+            QuantizedAngle(-32_767)
+        } else {
+            a
+        };
     }
     if t >= 1.0 {
-        return b;
+        return if b.is_unmodeled() {
+            QuantizedAngle(-32_767)
+        } else {
+            b
+        };
     }
     let delta = a.wrapping_delta_to(b);
     #[expect(
@@ -64,7 +96,29 @@ pub fn slerp_quantized_angle(
         reason = "delta is i16 and t is in (0.0, 1.0), so (delta * t).round() is strictly within i16::MIN..=i16::MAX"
     )]
     let step = (f32::from(delta) * t).round() as i16;
-    a.apply_signed_delta(step)
+    let out = a.apply_signed_delta(step);
+    if out.is_unmodeled() {
+        QuantizedAngle(-32_767)
+    } else {
+        out
+    }
+}
+
+/// Interpolates two sidechain $\chi$ [`QuantizedAngle`] values while preserving
+/// [`QuantizedAngle::UNMODELED`] whenever either endpoint is unmodeled and guaranteeing that
+/// two validly modeled trans rotamers straddling `±π` never emit `UNMODELED` (`INV-LANE1-CHI-MASK-1`).
+#[inline]
+#[must_use]
+pub fn slerp_modeled_chi_angle(
+    a: QuantizedAngle,
+    b: QuantizedAngle,
+    alpha: InterpolationAlpha,
+) -> QuantizedAngle {
+    if a.is_unmodeled() || b.is_unmodeled() {
+        QuantizedAngle::UNMODELED
+    } else {
+        slerp_quantized_angle(a, b, alpha)
+    }
 }
 
 #[inline]
@@ -318,19 +372,253 @@ fn merge_sorted_anchor_residues(a: &[u16], b: &[u16]) -> Vec<u16> {
 
 fn resolve_anchor_at_residue(
     frame: &AnchoredTorsionFrame,
-    seq: &[Residue],
     r_u16: u16,
 ) -> anyhow::Result<RigidAnchor> {
     if let Ok(idx) = frame.anchor_residues.binary_search(&r_u16) {
         return Ok(frame.anchors[idx]);
     }
-    let r = usize::from(r_u16);
-    let atom = &frame.reconstruct_segment(seq, r..r + 1)?[0];
-    Ok(RigidAnchor {
-        n: atom.n,
-        ca: atom.ca,
-        c: atom.c,
-    })
+    frame
+        .reconstruct_triad_at(usize::from(r_u16))
+        .ok_or_else(|| anyhow::anyhow!("Unable to resolve anchor triad at residue {r_u16}"))
+}
+
+/// Exact 9-parameter internal coordinate descriptor of a peptide-contiguous interior anchor seam
+/// `(r - 1) -> r` recovered directly from reconstructed endpoint triads (`INV-LANE1-MORPH-KINEMATICS-3`).
+#[derive(Copy, Clone, Debug)]
+struct SeamInternalCoords {
+    len_c_n: f32,
+    len_n_ca: f32,
+    len_ca_c: f32,
+    theta_ca_c_n: f32,
+    theta_c_n_ca: f32,
+    theta_n_ca_c: f32,
+    psi: f32,
+    omega: f32,
+    phi: f32,
+}
+
+#[inline]
+fn sanitize_bond_len(raw: f32, ideal: f32) -> f32 {
+    if raw.is_finite() && (0.5..=3.0).contains(&raw) {
+        raw
+    } else {
+        ideal
+    }
+}
+
+#[inline]
+fn sanitize_bond_angle(raw: f32, ideal: f32) -> f32 {
+    if raw.is_finite() && raw > 0.2 && raw < (core::f32::consts::PI - 0.2) {
+        raw
+    } else {
+        ideal
+    }
+}
+
+#[inline]
+fn slerp_rad(a: f32, b: f32, t: f32) -> f32 {
+    if !a.is_finite() || !b.is_finite() {
+        return if a.is_finite() { a } else { 0.0 };
+    }
+    let delta = wrap_angle_pi(b - a);
+    wrap_angle_pi(delta.mul_add(t, a))
+}
+
+impl SeamInternalCoords {
+    #[inline]
+    fn measure(prev: &RigidAnchor, next: &RigidAnchor) -> Self {
+        let len_c_n = sanitize_bond_len(dist(prev.c, next.n), BOND_LEN_C_N);
+        let len_n_ca = sanitize_bond_len(dist(next.n, next.ca), BOND_LEN_N_CA);
+        let len_ca_c = sanitize_bond_len(dist(next.ca, next.c), BOND_LEN_CA_C);
+        let theta_ca_c_n = sanitize_bond_angle(
+            interior_bond_angle(prev.ca, prev.c, next.n),
+            BOND_ANGLE_CA_C_N,
+        );
+        let theta_c_n_ca = sanitize_bond_angle(
+            interior_bond_angle(prev.c, next.n, next.ca),
+            BOND_ANGLE_C_N_CA,
+        );
+        let theta_n_ca_c = sanitize_bond_angle(
+            interior_bond_angle(next.n, next.ca, next.c),
+            BOND_ANGLE_N_CA_C,
+        );
+        let psi = dihedral_angle(prev.n, prev.ca, prev.c, next.n);
+        let omega = dihedral_angle(prev.ca, prev.c, next.n, next.ca);
+        let phi = dihedral_angle(prev.c, next.n, next.ca, next.c);
+        Self {
+            len_c_n,
+            len_n_ca,
+            len_ca_c,
+            theta_ca_c_n,
+            theta_c_n_ca,
+            theta_n_ca_c,
+            psi: if psi.is_finite() { psi } else { -0.78 },
+            omega: if omega.is_finite() {
+                omega
+            } else {
+                core::f32::consts::PI
+            },
+            phi: if phi.is_finite() { phi } else { -1.05 },
+        }
+    }
+
+    #[inline]
+    fn interpolate(a: Self, b: Self, alpha: InterpolationAlpha) -> Self {
+        let t = alpha.get();
+        Self {
+            len_c_n: (b.len_c_n - a.len_c_n).mul_add(t, a.len_c_n),
+            len_n_ca: (b.len_n_ca - a.len_n_ca).mul_add(t, a.len_n_ca),
+            len_ca_c: (b.len_ca_c - a.len_ca_c).mul_add(t, a.len_ca_c),
+            theta_ca_c_n: (b.theta_ca_c_n - a.theta_ca_c_n).mul_add(t, a.theta_ca_c_n),
+            theta_c_n_ca: (b.theta_c_n_ca - a.theta_c_n_ca).mul_add(t, a.theta_c_n_ca),
+            theta_n_ca_c: (b.theta_n_ca_c - a.theta_n_ca_c).mul_add(t, a.theta_n_ca_c),
+            psi: slerp_rad(a.psi, b.psi, t),
+            omega: slerp_rad(a.omega, b.omega, t),
+            phi: slerp_rad(a.phi, b.phi, t),
+        }
+    }
+
+    #[inline]
+    fn step_nerf(self, [curr_n, curr_ca, curr_c]: [[f32; 3]; 3]) -> ([f32; 3], [f32; 3], [f32; 3]) {
+        let geom_c_n = NerfBondGeometry::from_bond(self.len_c_n, self.theta_ca_c_n);
+        let geom_n_ca = NerfBondGeometry::from_bond(self.len_n_ca, self.theta_c_n_ca);
+        let geom_ca_c = NerfBondGeometry::from_bond(self.len_ca_c, self.theta_n_ca_c);
+        let next_n = nerf_place_atom_precomputed(curr_n, curr_ca, curr_c, geom_c_n, self.psi);
+        let next_ca = nerf_place_atom_precomputed(curr_ca, curr_c, next_n, geom_n_ca, self.omega);
+        let next_c = nerf_place_atom_precomputed(curr_c, next_n, next_ca, geom_ca_c, self.phi);
+        (next_n, next_ca, next_c)
+    }
+}
+
+struct ContinuousMorphInputs<'a> {
+    seq: &'a [Residue],
+    frame_a: &'a AnchoredTorsionFrame,
+    frame_b: &'a AnchoredTorsionFrame,
+    alpha: InterpolationAlpha,
+    _policy: MorphSeamPolicy,
+}
+
+fn measure_endpoint_seam(
+    frame: &AnchoredTorsionFrame,
+    seam_r: usize,
+) -> anyhow::Result<SeamInternalCoords> {
+    let prev = frame
+        .reconstruct_triad_at(seam_r - 1)
+        .ok_or_else(|| anyhow::anyhow!("Missing preceding triad at seam residue {seam_r}"))?;
+    let next = resolve_anchor_at_residue(frame, u16::try_from(seam_r)?)?;
+    Ok(SeamInternalCoords::measure(&prev, &next))
+}
+
+fn morph_continuous_segments(
+    inp: &ContinuousMorphInputs<'_>,
+    morphed: &mut AnchoredTorsionFrame,
+) -> anyhow::Result<Vec<BackboneResidueAtoms>> {
+    let n = inp.seq.len();
+    let geom_c_o = NerfBondGeometry::from_bond(BOND_LEN_C_O, BOND_ANGLE_CA_C_O);
+    let geom_ca_cb = NerfBondGeometry::from_bond(BOND_LEN_CA_CB, BOND_ANGLE_N_C_CA_CB);
+    let geom_ca_cb_pro = NerfBondGeometry::from_bond(BOND_LEN_CA_CB_PRO, BOND_ANGLE_N_C_CA_CB);
+    let (cb_sin, cb_cos) = DIHEDRAL_N_C_CA_CB.sin_cos();
+    let (cb_pro_sin, cb_pro_cos) = DIHEDRAL_N_C_CA_CB_PRO.sin_cos();
+
+    let num_anchors = morphed.anchor_residues.len();
+    let mut atoms: Vec<BackboneResidueAtoms> = Vec::with_capacity(n);
+    let mut prev_triad = [[0.0f32; 3]; 3];
+
+    for a_idx in 0..num_anchors {
+        let block_start = usize::from(morphed.anchor_residues[a_idx]);
+        let block_end = morphed
+            .anchor_residues
+            .get(a_idx + 1)
+            .map_or(n, |&next_r| usize::from(next_r));
+        let is_segment_start =
+            block_start == 0 || has_gap_run_at_slice(&morphed.gap_runs, block_start);
+
+        let (mut curr_n, mut curr_ca, mut curr_c) = if is_segment_start {
+            let r_u16 = morphed.anchor_residues[a_idx];
+            let aa = resolve_anchor_at_residue(inp.frame_a, r_u16)?;
+            let ab = resolve_anchor_at_residue(inp.frame_b, r_u16)?;
+            let start_anchor = interpolate_rigid_anchor_se3(&aa, &ab, inp.alpha);
+            morphed.anchors[a_idx] = start_anchor;
+            (start_anchor.n, start_anchor.ca, start_anchor.c)
+        } else {
+            let seam_a = measure_endpoint_seam(inp.frame_a, block_start)?;
+            let seam_b = measure_endpoint_seam(inp.frame_b, block_start)?;
+            let seam_mid = SeamInternalCoords::interpolate(seam_a, seam_b, inp.alpha);
+            let (nn, nca, nc) = seam_mid.step_nerf(prev_triad);
+            morphed.anchors[a_idx] = RigidAnchor {
+                n: nn,
+                ca: nca,
+                c: nc,
+            };
+            // Sync carbonyl O of preceding seam residue to the exact continuously stepped N_r.
+            if let Some(prev_atom) = atoms.last_mut() {
+                let (sin_psi, cos_psi) = seam_mid.psi.sin_cos();
+                prev_atom.o = place_carbonyl_o_from_next_n(
+                    prev_atom.n,
+                    prev_atom.ca,
+                    prev_atom.c,
+                    nn,
+                    geom_c_o,
+                    sin_psi,
+                    cos_psi,
+                );
+            }
+            // Keep morphed frame torsions & seam bond residuals consistent with the stepped triad.
+            morphed.torsions[block_start - 1].psi = QuantizedAngle::from_radians(seam_mid.psi);
+            morphed.torsions[block_start - 1].omega = QuantizedAngle::from_radians(seam_mid.omega);
+            morphed.torsions[block_start].phi = QuantizedAngle::from_radians(seam_mid.phi);
+            if morphed.bond_residuals.len() == n {
+                morphed.bond_residuals[block_start - 1].d_theta_c =
+                    quantize_bond_angle_residual(seam_mid.theta_ca_c_n - BOND_ANGLE_CA_C_N);
+                morphed.bond_residuals[block_start].d_theta_n =
+                    quantize_bond_angle_residual(seam_mid.theta_c_n_ca - BOND_ANGLE_C_N_CA);
+                morphed.bond_residuals[block_start].d_theta_ca =
+                    quantize_bond_angle_residual(seam_mid.theta_n_ca_c - BOND_ANGLE_N_CA_C);
+            }
+            (nn, nca, nc)
+        };
+
+        for res_idx in block_start..block_end {
+            let t = &morphed.torsions[res_idx];
+            let (sin_psi, cos_psi) = t.psi.to_radians().sin_cos();
+            let o_pos =
+                nerf_place_atom_with_sincos(curr_n, curr_ca, curr_c, geom_c_o, -sin_psi, -cos_psi);
+            let cb_pos = match inp.seq[res_idx] {
+                Residue::G => curr_ca,
+                Residue::P => nerf_place_atom_with_sincos(
+                    curr_n,
+                    curr_c,
+                    curr_ca,
+                    geom_ca_cb_pro,
+                    cb_pro_sin,
+                    cb_pro_cos,
+                ),
+                _ => {
+                    nerf_place_atom_with_sincos(curr_n, curr_c, curr_ca, geom_ca_cb, cb_sin, cb_cos)
+                }
+            };
+            atoms.push(BackboneResidueAtoms {
+                n: curr_n,
+                ca: curr_ca,
+                c: curr_c,
+                o: o_pos,
+                cb: cb_pos,
+            });
+            if res_idx + 1 < block_end {
+                (curr_n, curr_ca, curr_c) = morphed.propagate_next_backbone_step(
+                    res_idx,
+                    [curr_n, curr_ca, curr_c],
+                    sin_psi,
+                    cos_psi,
+                    t.omega.to_radians(),
+                );
+            } else {
+                prev_triad = [curr_n, curr_ca, curr_c];
+            }
+        }
+    }
+
+    Ok(atoms)
 }
 
 fn zero_cross_break_residuals(
@@ -404,11 +692,13 @@ fn interpolate_torsions_and_residuals(
 /// - At exact endpoints (`alpha <= 0.0` or `alpha >= 1.0`), returns exact anchored forward
 ///   kinematics (`AnchoredTorsionFrame::reconstruct_full`) so endpoints are 100% continuous with
 ///   static state views.
-/// - For interior `alpha in (0.0, 1.0)`, interpolates backbone `(phi, psi, omega)`, sidechain
-///   `chi`, and non-ideal `(d_theta_n, d_theta_ca, d_theta_c)` bond-angle residuals per residue,
-///   unifies multi-anchor schedules across chain breaks, interpolates every `RigidAnchor` on $SE(3)$
-///   (`lerp` + `SO(3)` quaternion `slerp`), zeroes cross-break `bond_residuals`, and reconstructs via
-///   `AnchoredTorsionFrame::reconstruct_full` (`INV-MORPH-SE3-BREAK-DISJOINT-2`).
+/// - For interior `alpha in (0.0, 1.0)`, interpolates backbone `(\phi, \psi, \omega)`, sidechain
+///   `\chi` (via `slerp_modeled_chi_angle`), and non-ideal `(d_theta_n, d_theta_ca, d_theta_c)`
+///   bond-angle residuals per residue, unifies multi-anchor schedules across chain breaks,
+///   interpolates only segment-start `RigidAnchor`s on $SE(3)$ (`lerp` + `SO(3)` quaternion `slerp`),
+///   and propagates pure continuous-segment `NeRF` v2 forward kinematics across every interior
+///   25-residue anchor seam (`MorphSeamPolicy::ContinuousSegmentNeRF`, `INV-LANE1-MORPH-KINEMATICS-3`)
+///   so every covalent peptide bond stays tear-free across $\alpha \in [0, 1]$.
 pub fn morph_torsion_frames_to_cartesian(
     seq: &[Residue],
     frame_a: &AnchoredTorsionFrame,
@@ -443,7 +733,7 @@ pub fn morph_torsion_frames_to_cartesian(
 
     let mut chi_slab = Vec::with_capacity(frame_a.chi_slab.len());
     for (&ca, &cb) in frame_a.chi_slab.iter().zip(frame_b.chi_slab.iter()) {
-        chi_slab.push(slerp_quantized_angle(ca, cb, alpha));
+        chi_slab.push(slerp_modeled_chi_angle(ca, cb, alpha));
     }
     let quality_q = interpolate_quality_track(frame_a, frame_b, n, alpha);
 
@@ -456,26 +746,20 @@ pub fn morph_torsion_frames_to_cartesian(
         let canon_gb = canonicalize_polymer_gap_runs(&frame_b.gap_runs, n);
         let gap_runs = merge_sorted_gap_runs(canon_ga.as_ref(), canon_gb.as_ref());
         zero_cross_break_residuals(&mut bond_residuals, &gap_runs);
-        let (anchors, anchor_residues) = if frame_a.anchor_residues == frame_b.anchor_residues {
-            let interp: Vec<RigidAnchor> = frame_a
-                .anchors
-                .iter()
-                .zip(&frame_b.anchors)
-                .map(|(aa, ab)| interpolate_rigid_anchor_se3(aa, ab, alpha))
-                .collect();
-            (interp, frame_a.anchor_residues.clone())
+        let anchor_residues = if frame_a.anchor_residues == frame_b.anchor_residues {
+            frame_a.anchor_residues.clone()
         } else {
-            let merged_ar =
-                merge_sorted_anchor_residues(&frame_a.anchor_residues, &frame_b.anchor_residues);
-            let mut interp = Vec::with_capacity(merged_ar.len());
-            for &r_u16 in &merged_ar {
-                let aa = resolve_anchor_at_residue(frame_a, seq, r_u16)?;
-                let ab = resolve_anchor_at_residue(frame_b, seq, r_u16)?;
-                interp.push(interpolate_rigid_anchor_se3(&aa, &ab, alpha));
-            }
-            (interp, merged_ar)
+            merge_sorted_anchor_residues(&frame_a.anchor_residues, &frame_b.anchor_residues)
         };
-        let morphed = AnchoredTorsionFrame {
+        let anchors = vec![
+            RigidAnchor {
+                n: [0.0; 3],
+                ca: [0.0; 3],
+                c: [0.0; 3],
+            };
+            anchor_residues.len()
+        ];
+        let mut morphed = AnchoredTorsionFrame {
             anchors,
             anchor_residues,
             gap_runs,
@@ -485,7 +769,16 @@ pub fn morph_torsion_frames_to_cartesian(
             bond_residuals,
             quality_q,
         };
-        let atoms = morphed.reconstruct_full(seq)?;
+        let atoms = morph_continuous_segments(
+            &ContinuousMorphInputs {
+                seq,
+                frame_a,
+                frame_b,
+                alpha,
+                _policy: MorphSeamPolicy::ContinuousSegmentKinematics,
+            },
+            &mut morphed,
+        )?;
         return Ok((morphed, atoms));
     }
 

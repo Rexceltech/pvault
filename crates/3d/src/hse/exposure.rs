@@ -704,31 +704,59 @@ pub fn is_residue_in_alpha_helix_3d_with_gaps(
         .any(|h| is_alpha_helical_i_i4_segment_canonical(atoms, h, canon_slice))
 }
 
+/// Closed residue-sequence context for Kabsch–Sander (1983) DSSP secondary-structure evaluation
+/// (`INV-LANE1-DSSP-PROLINE-2`).
+#[derive(Copy, Clone, Debug)]
+pub enum DsspResidueContext<'a> {
+    /// Residue identities are supplied; Proline (`Residue::P`) is physically excluded from
+    /// backbone amide `N-H` H-bond donation (Kabsch & Sander 1983).
+    WithResidues(&'a [Residue]),
+    /// Backbone-only geometry without sequence identities (legacy fallback; cannot exclude Proline).
+    BackboneOnly,
+}
+
+impl<'a> DsspResidueContext<'a> {
+    #[inline]
+    #[must_use]
+    pub const fn as_option(self) -> Option<&'a [Residue]> {
+        match self {
+            Self::WithResidues(res) => Some(res),
+            Self::BackboneOnly => None,
+        }
+    }
+}
+
 /// Returns `true` if residue `idx` belongs to an $\alpha$-helix or paired $\beta$-sheet secondary-structure
 /// core (exact Kabsch & Sander 1983 H-bond DSSP) that must be protected from `SERp` surface-entropy
 /// reduction mutagenesis (`3D-15`, Derewenda 2004/2011).
 ///
-/// For per-chain iteration across all residues, call
-/// [`crate::dssp::compute_dssp_secondary_structure_with_gaps`] once per chain in $O(N)$ expected time.
+/// **Limitation**: Without residue identities, Proline amide `N-H` exclusion cannot be enforced.
+/// Callers that hold `residues` should prefer [`is_helical_or_sheet_core_with_residues_and_gaps`]
+/// (or call [`crate::dssp::compute_dssp_secondary_structure_with_gaps`] once per chain in $O(N)$ expected time).
 #[inline]
 #[must_use]
 pub fn is_helical_or_sheet_core(atoms: &[BackboneResidueAtoms], idx: usize) -> bool {
-    is_helical_or_sheet_core_canonical(atoms, idx, &[])
+    is_helical_or_sheet_core_canonical(atoms, DsspResidueContext::BackboneOnly, idx, &[])
 }
 
 #[inline]
 pub(super) fn is_helical_or_sheet_core_canonical(
     atoms: &[BackboneResidueAtoms],
+    ctx: DsspResidueContext<'_>,
     idx: usize,
     gap_runs: &[PolymerGapRun],
 ) -> bool {
     if idx >= atoms.len() {
         return false;
     }
-    crate::dssp::compute_dssp_secondary_structure_with_gaps(atoms, None, gap_runs).is_core(idx)
+    crate::dssp::compute_dssp_secondary_structure_with_gaps(atoms, ctx.as_option(), gap_runs)
+        .is_core(idx)
 }
 
 /// Polymer-gap-aware variant of [`is_helical_or_sheet_core`] (`INV-POLYMER-SEP-AND-3DI-BREAK-BIJECTION-3`).
+///
+/// **Limitation**: Without residue identities, Proline amide `N-H` exclusion cannot be enforced;
+/// prefer [`is_helical_or_sheet_core_with_residues_and_gaps`] whenever sequence identities are available.
 #[inline]
 #[must_use]
 pub fn is_helical_or_sheet_core_with_gaps(
@@ -737,7 +765,32 @@ pub fn is_helical_or_sheet_core_with_gaps(
     gap_runs: &[PolymerGapRun],
 ) -> bool {
     let canon_gaps = canonicalize_polymer_gap_runs(gap_runs, atoms.len());
-    is_helical_or_sheet_core_canonical(atoms, idx, canon_gaps.as_ref())
+    is_helical_or_sheet_core_canonical(
+        atoms,
+        DsspResidueContext::BackboneOnly,
+        idx,
+        canon_gaps.as_ref(),
+    )
+}
+
+/// Residue- and polymer-gap-aware Kabsch–Sander (1983) DSSP core predicate (`INV-LANE1-DSSP-PROLINE-2`),
+/// passing `Some(residues)` so Proline residues never fabricate physically impossible amide `N-H`
+/// hydrogen-bond donors.
+#[inline]
+#[must_use]
+pub fn is_helical_or_sheet_core_with_residues_and_gaps(
+    atoms: &[BackboneResidueAtoms],
+    residues: &[Residue],
+    idx: usize,
+    gap_runs: &[PolymerGapRun],
+) -> bool {
+    let canon_gaps = canonicalize_polymer_gap_runs(gap_runs, atoms.len());
+    is_helical_or_sheet_core_canonical(
+        atoms,
+        DsspResidueContext::WithResidues(residues),
+        idx,
+        canon_gaps.as_ref(),
+    )
 }
 
 /// Finds the closest 0-based index of a sequence-distant 3rd divalent metal-coordinating residue
