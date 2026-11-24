@@ -25,10 +25,14 @@ use pvault_core::biophysics::{
     BiophysicsSummaryDto, CleavageEvalOptions, ConstructCompartmentIntent, CoreAnchorKind,
     DisorderSpanProvenance, IDR_UNION_GAP_BRIDGE_RESIDUES, MembraneNTermTopology,
     NDegronStabilityTier, ProtectedCoreAnchor, RemovedFunctionalMotifDto, SolubleCoreCropDto,
-    TopologySpanDto, TopologySpanKind, classify_ecoli_exposed_n_terminus,
-    classify_eukaryotic_exposed_n_terminus, evaluate_cleavage_and_mature_profile_with_options,
+    TopologySpanDto, TopologySpanKind, best_hessa_window_dg_kcal_overlapping,
+    classify_ecoli_exposed_n_terminus, classify_eukaryotic_exposed_n_terminus,
+    evaluate_cleavage_and_mature_profile_with_options, evaluate_membrane_n_term_topology_evidence,
 };
-use pvault_core::types::{CentroidCol0, ConstructPos1, ConstructSpan1, PolypeptideSlice, Residue};
+use pvault_core::types::{
+    CentroidCol0, ConstructPos1, ConstructSpan1, PolypeptideSlice, Residue, SecondaryStructure,
+    canonicalize_polymer_gap_runs, has_gap_run_at_slice,
+};
 use pvault_query::reader::CladeConservationProfile;
 use std::borrow::Cow;
 
@@ -160,6 +164,26 @@ pub(crate) fn crop_decision_variant_span(decision: &CropDecision) -> Option<Cons
             ..
         } => None,
     }
+}
+
+/// Single-source-of-truth predicate identifying unpartitionable multi-pass transmembrane chains
+/// audited under `Cytosolic` intent (`INV-W2A-MULTIPASS-HINT-HYGIENE-5`).
+///
+/// Shared across `diagnostics_view.rs` (setting `ChainViabilityDto::protein_sol_score = None`),
+/// `diagnostics/one_d_and_topology.rs` (`CYTOSOLIC_EXPRESSION_SOLUBILITY_SKIPPED` &
+/// `TM_IN_CYTOSOLIC` `switch_intent -> membrane`), and `diagnostics/surface_and_evolution.rs`.
+#[inline]
+#[must_use]
+pub(crate) fn is_unpartitionable_multipass_tm_in_cytosolic(
+    intent: ConstructCompartmentIntent,
+    tm_helices: u8,
+    crop: &SolubleCoreCropDto,
+    crop_decision: &CropDecision,
+) -> bool {
+    intent == ConstructCompartmentIntent::Cytosolic
+        && tm_helices >= 2
+        && (crop_decision_variant_span(crop_decision).is_none()
+            || crop.contains_transmembrane_helix())
 }
 
 #[inline]
@@ -2556,6 +2580,741 @@ pub(crate) fn synthesize_confirmed_3d_idr_spans(
         is_3d_structured: &is_3d_structured,
     });
     apply_confirmed_3d_idr_spans(crop, &confirmed_mask)
+}
+
+/// Borrowed 3D coordinate & projection track for 3D-template transmembrane corroboration
+/// (`INV-W2A-TM-COOP-DSSP-3`, `INV-W2A-TM-BUNDLE-RESCUE-4`).
+#[derive(Copy, Clone)]
+pub(crate) struct Tm3dTemplateTrack<'a> {
+    pub(crate) p3d_ctx: &'a pvault_query::service::discovery::PrecomputedCluster3d,
+    pub(crate) proj: &'a AtomConstructProjection,
+}
+
+/// Output of 3D-template transmembrane helix corroboration (`INV-W2A-TM-COOP-DSSP-3`,
+/// `INV-W2A-TM-BUNDLE-RESCUE-4`).
+#[derive(Clone, Debug)]
+pub(crate) struct Tm3dCorroborationOutcome {
+    pub(crate) tm_spans: Vec<TopologySpanDto>,
+    pub(crate) refuted_cooperative_count: u8,
+    pub(crate) rescued_multipass_count: u8,
+}
+
+impl Tm3dCorroborationOutcome {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn modified(&self) -> bool {
+        self.refuted_cooperative_count > 0 || self.rescued_multipass_count > 0
+    }
+}
+
+const TM_3D_MIN_COOP_HELIX_AA: usize = 12;
+const TM_3D_MIN_COOP_HELIX_PCT: usize = 55;
+const TM_3D_COOP_PACKING_DIST_SQ_A2: f32 = 14.0 * 14.0;
+const TM_3D_BUNDLE_SPECTRAL_MIN_FRAC: f64 = 0.60;
+const TM_3D_RESCUE_MIN_HELIX_AA: usize = 15;
+const TM_3D_RESCUE_MAX_KINK_AA: usize = 2;
+const TM_3D_RESCUE_MIN_AXIS_COS: f64 = 0.70;
+const TM_3D_RESCUE_MIN_AXIAL_SPAN_A: f64 = 16.0;
+const TM_3D_RESCUE_MAX_MIDPOINT_OFFSET_A: f64 = 8.0;
+const TM_3D_RESCUE_CONTACT_DIST_SQ_A2: f32 = 10.0 * 10.0;
+const TM_3D_RESCUE_MIN_CONTACT_RESIDUES: usize = 3;
+const TM_3D_RESCUE_MAX_HESSA_DG_KCAL: f32 = 5.0;
+const TM_3D_SLAB_PAD_A: f64 = 4.0;
+
+struct PreparedTm3dTrack<'a> {
+    atoms0: &'a [pvault_3d::nerf::BackboneResidueAtoms],
+    proj: &'a AtomConstructProjection,
+    canon_gaps: Cow<'a, [pvault_core::types::PolymerGapRun]>,
+    dssp_states: Vec<SecondaryStructure>,
+}
+
+impl<'a> PreparedTm3dTrack<'a> {
+    fn build(track: Tm3dTemplateTrack<'a>) -> Self {
+        let atoms0 = track.p3d_ctx.atoms0.as_slice();
+        let raw_gaps = track
+            .p3d_ctx
+            .resolved_3d
+            .ensemble
+            .state0
+            .gap_runs
+            .as_slice();
+        let canon_gaps = canonicalize_polymer_gap_runs(raw_gaps, atoms0.len());
+        let active_res = track.p3d_ctx.active_3d_residues();
+        let res_opt = (active_res.len() == atoms0.len()).then_some(active_res);
+        let dssp_states = pvault_3d::dssp::compute_dssp_secondary_structure_with_gaps(
+            atoms0,
+            res_opt,
+            canon_gaps.as_ref(),
+        )
+        .states;
+        Self {
+            atoms0,
+            proj: track.proj,
+            canon_gaps,
+            dssp_states,
+        }
+    }
+
+    fn mapped_finite_atom(&self, q0: usize) -> Option<usize> {
+        let a_idx = self.proj.construct_to_atom_usize(q0)?;
+        let atom = self.atoms0.get(a_idx)?;
+        atom.ca.iter().all(|c| c.is_finite()).then_some(a_idx)
+    }
+
+    fn collect_span_atoms(&self, span: ConstructSpan1) -> (usize, Vec<usize>, usize) {
+        let s0 = usize::from(span.start_1based().saturating_sub(1));
+        let e0 = usize::from(span.end_1based());
+        let span_len = e0.saturating_sub(s0);
+        let mut atoms = Vec::with_capacity(span_len);
+        let mut helix_cnt = 0usize;
+        for q0 in s0..e0 {
+            if let Some(a_idx) = self.mapped_finite_atom(q0) {
+                atoms.push(a_idx);
+                if self.dssp_states.get(a_idx).copied() == Some(SecondaryStructure::Helix) {
+                    helix_cnt += 1;
+                }
+            }
+        }
+        (span_len, atoms, helix_cnt)
+    }
+
+    fn has_70pct_coverage(&self, span: ConstructSpan1) -> Option<(Vec<usize>, usize)> {
+        let (span_len, atoms, helix_cnt) = self.collect_span_atoms(span);
+        (span_len > 0 && atoms.len().saturating_mul(10) >= span_len.saturating_mul(7))
+            .then_some((atoms, helix_cnt))
+    }
+
+    fn is_polymer_continuous_step(&self, q_prev: usize, q_next: usize) -> bool {
+        if q_next != q_prev + 1 {
+            return false;
+        }
+        let (Some(a_prev), Some(a_next)) = (
+            self.mapped_finite_atom(q_prev),
+            self.mapped_finite_atom(q_next),
+        ) else {
+            return false;
+        };
+        if a_next != a_prev + 1 {
+            return false;
+        }
+        if has_gap_run_at_slice(self.canon_gaps.as_ref(), a_next) {
+            return false;
+        }
+        let prev = &self.atoms0[a_prev];
+        let next = &self.atoms0[a_next];
+        if !prev.c.iter().all(|v| v.is_finite()) || !next.n.iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        let dx = next.n[0] - prev.c[0];
+        let dy = next.n[1] - prev.c[1];
+        let dz = next.n[2] - prev.c[2];
+        dx * dx + dy * dy + dz * dz <= pvault_3d::nerf::PEPTIDE_BREAK_C_N_DIST_SQ_MAX
+    }
+}
+
+fn spans_have_ca_contact(
+    atoms0: &[pvault_3d::nerf::BackboneResidueAtoms],
+    atoms_a: &[usize],
+    atoms_b: &[usize],
+    max_dist_sq: f32,
+) -> bool {
+    for &ai in atoms_a {
+        let ca_i = atoms0[ai].ca;
+        for &aj in atoms_b {
+            let ca_j = atoms0[aj].ca;
+            let dx = ca_i[0] - ca_j[0];
+            let dy = ca_i[1] - ca_j[1];
+            let dz = ca_i[2] - ca_j[2];
+            if dx * dx + dy * dy + dz * dz <= max_dist_sq {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn compute_helix_centroid_and_axis(
+    atoms0: &[pvault_3d::nerf::BackboneResidueAtoms],
+    atom_indices: &[usize],
+) -> Option<([f64; 3], [f64; 3])> {
+    if atom_indices.len() < 6 {
+        return None;
+    }
+    let cap = atom_indices.len().min(4);
+    let mut sum_all = [0.0f64; 3];
+    for &idx in atom_indices {
+        let ca = atoms0[idx].ca;
+        sum_all[0] += f64::from(ca[0]);
+        sum_all[1] += f64::from(ca[1]);
+        sum_all[2] += f64::from(ca[2]);
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "TM helix atom count <= 64 fits exactly in IEEE-754 f64 mantissa"
+    )]
+    let inv_n = 1.0 / (atom_indices.len() as f64);
+    let centroid = [sum_all[0] * inv_n, sum_all[1] * inv_n, sum_all[2] * inv_n];
+
+    let mut head = [0.0f64; 3];
+    let mut tail = [0.0f64; 3];
+    for &idx in &atom_indices[..cap] {
+        let ca = atoms0[idx].ca;
+        head[0] += f64::from(ca[0]);
+        head[1] += f64::from(ca[1]);
+        head[2] += f64::from(ca[2]);
+    }
+    for &idx in &atom_indices[atom_indices.len() - cap..] {
+        let ca = atoms0[idx].ca;
+        tail[0] += f64::from(ca[0]);
+        tail[1] += f64::from(ca[1]);
+        tail[2] += f64::from(ca[2]);
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "cap <= 4 fits exactly in IEEE-754 f64 mantissa"
+    )]
+    let inv_cap = 1.0 / (cap as f64);
+    let diff = [
+        (tail[0] - head[0]) * inv_cap,
+        (tail[1] - head[1]) * inv_cap,
+        (tail[2] - head[2]) * inv_cap,
+    ];
+    let norm = (diff[0] * diff[0] + diff[1] * diff[1] + diff[2] * diff[2]).sqrt();
+    if !norm.is_finite() || norm < 1e-3 {
+        return None;
+    }
+    Some((centroid, [diff[0] / norm, diff[1] / norm, diff[2] / norm]))
+}
+
+/// Exact deterministic $3 \times 3$ symmetric cyclic Jacobi eigensolver returning
+/// `(lambda_max, unit_eigenvector)` for a positive semi-definite orientation tensor
+/// (`INV-W2A-TM-BUNDLE-RESCUE-4`).
+fn principal_eigenvector_sym3x3(mut mat: [[f64; 3]; 3]) -> Option<(f64, [f64; 3])> {
+    let mut vecs = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    for _ in 0..15 {
+        let mut max_off = 0.0f64;
+        for (row_idx, col_idx) in [(0, 1), (0, 2), (1, 2)] {
+            let off_val = mat[row_idx][col_idx];
+            if off_val.abs() > max_off {
+                max_off = off_val.abs();
+            }
+            if off_val.abs() <= 1e-12 {
+                continue;
+            }
+            let tau = (mat[col_idx][col_idx] - mat[row_idx][row_idx]) / (2.0 * off_val);
+            let tan = if tau >= 0.0 {
+                1.0 / (tau + (1.0 + tau * tau).sqrt())
+            } else {
+                -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+            };
+            let cos = 1.0 / (1.0 + tan * tan).sqrt();
+            let sin = tan * cos;
+            let diag_r = mat[row_idx][row_idx];
+            let diag_c = mat[col_idx][col_idx];
+            mat[row_idx][row_idx] = diag_r - tan * off_val;
+            mat[col_idx][col_idx] = diag_c + tan * off_val;
+            mat[row_idx][col_idx] = 0.0;
+            mat[col_idx][row_idx] = 0.0;
+            let other = 3 - row_idx - col_idx;
+            let mat_or = mat[other][row_idx];
+            let mat_oc = mat[other][col_idx];
+            mat[other][row_idx] = cos * mat_or - sin * mat_oc;
+            mat[row_idx][other] = mat[other][row_idx];
+            mat[other][col_idx] = sin * mat_or + cos * mat_oc;
+            mat[col_idx][other] = mat[other][col_idx];
+            for row in &mut vecs {
+                let vr = row[row_idx];
+                let vc = row[col_idx];
+                row[row_idx] = cos * vr - sin * vc;
+                row[col_idx] = sin * vr + cos * vc;
+            }
+        }
+        if max_off <= 1e-12 {
+            break;
+        }
+    }
+    let mut best_col = 0usize;
+    if mat[1][1] > mat[best_col][best_col] {
+        best_col = 1;
+    }
+    if mat[2][2] > mat[best_col][best_col] {
+        best_col = 2;
+    }
+    let lambda = mat[best_col][best_col];
+    let vec = [vecs[0][best_col], vecs[1][best_col], vecs[2][best_col]];
+    let norm = (vec[0] * vec[0] + vec[1] * vec[1] + vec[2] * vec[2]).sqrt();
+    if !lambda.is_finite() || !norm.is_finite() || norm < 1e-6 {
+        return None;
+    }
+    Some((lambda, [vec[0] / norm, vec[1] / norm, vec[2] / norm]))
+}
+
+fn refute_false_cooperative_tm_spans(
+    initial_tms: &[TopologySpanDto],
+    primary: Option<&PreparedTm3dTrack<'_>>,
+    afdb: Option<&PreparedTm3dTrack<'_>>,
+) -> (Vec<TopologySpanDto>, u8) {
+    let mut alive = vec![true; initial_tms.len()];
+
+    // Gate 1 (DSSP Helicity): primary-first per-span precedence (`INV-W2A-TM-COOP-DSSP-3`).
+    for (idx, tm) in initial_tms.iter().enumerate() {
+        if tm.peak_score >= 0.0 {
+            continue;
+        }
+        let eval_cov = primary
+            .and_then(|t| t.has_70pct_coverage(tm.span))
+            .or_else(|| afdb.and_then(|t| t.has_70pct_coverage(tm.span)));
+        if let Some((atoms, helix_cnt)) = eval_cov
+            && (helix_cnt < TM_3D_MIN_COOP_HELIX_AA
+                || helix_cnt.saturating_mul(100)
+                    < atoms.len().saturating_mul(TM_3D_MIN_COOP_HELIX_PCT))
+        {
+            alive[idx] = false;
+        }
+    }
+
+    // Gate 2 (Same-Frame TM-Bundle Packing Connectivity): primary-first precedence.
+    let reachable_on_frame = |track: &PreparedTm3dTrack<'_>| -> Vec<Option<bool>> {
+        let mut span_atoms: Vec<Option<Vec<usize>>> = vec![None; initial_tms.len()];
+        let mut has_modeled_primary = false;
+        for (idx, tm) in initial_tms.iter().enumerate() {
+            if !alive[idx] {
+                continue;
+            }
+            if let Some((atoms, _)) = track.has_70pct_coverage(tm.span) {
+                if tm.peak_score >= 0.0 {
+                    has_modeled_primary = true;
+                }
+                span_atoms[idx] = Some(atoms);
+            }
+        }
+        if !has_modeled_primary {
+            return vec![None; initial_tms.len()];
+        }
+        let mut visited = vec![false; initial_tms.len()];
+        let mut queue = Vec::new();
+        for (idx, tm) in initial_tms.iter().enumerate() {
+            if alive[idx] && tm.peak_score >= 0.0 && span_atoms[idx].is_some() {
+                visited[idx] = true;
+                queue.push(idx);
+            }
+        }
+        let mut head = 0usize;
+        while head < queue.len() {
+            let cur = queue[head];
+            head += 1;
+            let Some(cur_atoms) = span_atoms[cur].as_deref() else {
+                continue;
+            };
+            for (nxt, nxt_atoms_opt) in span_atoms.iter().enumerate() {
+                if visited[nxt] {
+                    continue;
+                }
+                if let Some(nxt_atoms) = nxt_atoms_opt.as_deref()
+                    && spans_have_ca_contact(
+                        track.atoms0,
+                        cur_atoms,
+                        nxt_atoms,
+                        TM_3D_COOP_PACKING_DIST_SQ_A2,
+                    )
+                {
+                    visited[nxt] = true;
+                    queue.push(nxt);
+                }
+            }
+        }
+        span_atoms
+            .iter()
+            .enumerate()
+            .map(|(i, opt)| opt.as_ref().map(|_| visited[i]))
+            .collect()
+    };
+
+    let prim_reach = primary.map(reachable_on_frame);
+    let afdb_reach = afdb.map(reachable_on_frame);
+    for (idx, tm) in initial_tms.iter().enumerate() {
+        if !alive[idx] || tm.peak_score >= 0.0 {
+            continue;
+        }
+        let verdict = prim_reach
+            .as_ref()
+            .and_then(|r| r[idx])
+            .or_else(|| afdb_reach.as_ref().and_then(|r| r[idx]));
+        if verdict == Some(false) {
+            alive[idx] = false;
+        }
+    }
+
+    let mut kept = Vec::with_capacity(initial_tms.len());
+    let mut refuted = 0u8;
+    for (idx, &tm) in initial_tms.iter().enumerate() {
+        if alive[idx] {
+            kept.push(tm);
+        } else {
+            refuted = refuted.saturating_add(1);
+        }
+    }
+    (kept, refuted)
+}
+
+struct TmBundleSlab {
+    normal: [f64; 3],
+    z_center: f64,
+    z_lo: f64,
+    z_hi: f64,
+    confirmed_atoms: Vec<usize>,
+}
+
+fn compute_tm_bundle_slab(
+    track: &PreparedTm3dTrack<'_>,
+    confirmed_tms: &[TopologySpanDto],
+) -> Option<TmBundleSlab> {
+    let mut tensor = [[0.0f64; 3]; 3];
+    let mut centroids = Vec::new();
+    let mut modeled_spans = Vec::new();
+    let mut confirmed_atoms = Vec::new();
+    for tm in confirmed_tms {
+        let Some((atoms, helix_cnt)) = track.has_70pct_coverage(tm.span) else {
+            continue;
+        };
+        if helix_cnt < TM_3D_MIN_COOP_HELIX_AA {
+            continue;
+        }
+        let Some((centroid, axis)) = compute_helix_centroid_and_axis(track.atoms0, &atoms) else {
+            continue;
+        };
+        for r in 0..3 {
+            for c in 0..3 {
+                tensor[r][c] += axis[r] * axis[c];
+            }
+        }
+        centroids.push(centroid);
+        confirmed_atoms.extend_from_slice(&atoms);
+        modeled_spans.push(atoms);
+    }
+    if modeled_spans.len() < 2 {
+        return None;
+    }
+    let (lambda_1, normal) = principal_eigenvector_sym3x3(tensor)?;
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "modeled_spans.len() <= 64 fits exactly in IEEE-754 f64 mantissa"
+    )]
+    let coherence = lambda_1 / (modeled_spans.len() as f64);
+    if coherence < TM_3D_BUNDLE_SPECTRAL_MIN_FRAC {
+        return None;
+    }
+    let proj_z = |p: [f64; 3]| p[0] * normal[0] + p[1] * normal[1] + p[2] * normal[2];
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "centroids.len() <= 64 fits exactly in IEEE-754 f64 mantissa"
+    )]
+    let z_center = centroids.iter().copied().map(proj_z).sum::<f64>() / (centroids.len() as f64);
+
+    let mut half_spans = Vec::with_capacity(modeled_spans.len());
+    for atoms in &modeled_spans {
+        let mut z_min = f64::INFINITY;
+        let mut z_max = f64::NEG_INFINITY;
+        for &a_idx in atoms {
+            let ca = track.atoms0[a_idx].ca;
+            let z = proj_z([f64::from(ca[0]), f64::from(ca[1]), f64::from(ca[2])]);
+            z_min = z_min.min(z);
+            z_max = z_max.max(z);
+        }
+        if z_max.is_finite() && z_min.is_finite() && z_max > z_min {
+            half_spans.push((z_max - z_min) * 0.5);
+        }
+    }
+    if half_spans.is_empty() {
+        return None;
+    }
+    half_spans.sort_by(f64::total_cmp);
+    let half_slab = half_spans[half_spans.len() / 2].clamp(10.0, 18.0);
+    Some(TmBundleSlab {
+        normal,
+        z_center,
+        z_lo: z_center - half_slab - TM_3D_SLAB_PAD_A,
+        z_hi: z_center + half_slab + TM_3D_SLAB_PAD_A,
+        confirmed_atoms,
+    })
+}
+
+fn collect_slab_helical_runs(
+    track: &PreparedTm3dTrack<'_>,
+    seq_len: usize,
+    occupied_mask: &[bool],
+    slab: &TmBundleSlab,
+) -> Vec<(usize, usize)> {
+    let in_slab_at = |q0: usize| -> Option<(usize, bool)> {
+        if occupied_mask.get(q0).copied().unwrap_or(true) {
+            return None;
+        }
+        let a_idx = track.mapped_finite_atom(q0)?;
+        let ca = track.atoms0[a_idx].ca;
+        let z = f64::from(ca[0]) * slab.normal[0]
+            + f64::from(ca[1]) * slab.normal[1]
+            + f64::from(ca[2]) * slab.normal[2];
+        if z < slab.z_lo || z > slab.z_hi {
+            return None;
+        }
+        let is_helix = track.dssp_states.get(a_idx).copied() == Some(SecondaryStructure::Helix);
+        Some((a_idx, is_helix))
+    };
+
+    let mut runs = Vec::new();
+    let mut q = 0usize;
+    while q < seq_len {
+        if !in_slab_at(q).is_some_and(|(_, h)| h) {
+            q += 1;
+            continue;
+        }
+        let run_start = q;
+        let mut run_end = q + 1;
+        q += 1;
+        while q < seq_len {
+            if in_slab_at(q).is_some_and(|(_, h)| h) && track.is_polymer_continuous_step(q - 1, q) {
+                run_end = q + 1;
+                q += 1;
+                continue;
+            }
+            // Bridge internal `<= 2 aa` proline/glycine helix kinks strictly when every step is
+            // polymer-continuous and remains inside the membrane slab (`INV-W2A-TM-BUNDLE-RESCUE-4`).
+            let mut bridged = None;
+            for k in 1..=TM_3D_RESCUE_MAX_KINK_AA {
+                let target = q + k;
+                if target >= seq_len {
+                    break;
+                }
+                let all_steps_ok = (q..=target).all(|pos| {
+                    in_slab_at(pos).is_some() && track.is_polymer_continuous_step(pos - 1, pos)
+                });
+                if !all_steps_ok {
+                    break;
+                }
+                if in_slab_at(target).is_some_and(|(_, h)| h) {
+                    bridged = Some(target);
+                    break;
+                }
+            }
+            if let Some(target) = bridged {
+                run_end = target + 1;
+                q = target + 1;
+            } else {
+                break;
+            }
+        }
+        runs.push((run_start, run_end));
+    }
+    runs
+}
+
+fn evaluate_rescued_candidate_run(
+    track: &PreparedTm3dTrack<'_>,
+    residues: &[Residue],
+    occupied_mask: &[bool],
+    slab: &TmBundleSlab,
+    run: (usize, usize),
+) -> Option<TopologySpanDto> {
+    let (r_s0, r_e0) = run;
+    let mut atoms = Vec::with_capacity(r_e0 - r_s0);
+    let mut helix_cnt = 0usize;
+    for q0 in r_s0..r_e0 {
+        let a_idx = track.mapped_finite_atom(q0)?;
+        atoms.push(a_idx);
+        if track.dssp_states.get(a_idx).copied() == Some(SecondaryStructure::Helix) {
+            helix_cnt += 1;
+        }
+    }
+    if helix_cnt < TM_3D_RESCUE_MIN_HELIX_AA {
+        return None;
+    }
+    let (centroid, axis) = compute_helix_centroid_and_axis(track.atoms0, &atoms)?;
+    let cos_angle =
+        (axis[0] * slab.normal[0] + axis[1] * slab.normal[1] + axis[2] * slab.normal[2]).abs();
+    if cos_angle < TM_3D_RESCUE_MIN_AXIS_COS {
+        return None;
+    }
+    let proj_z =
+        |p: [f64; 3]| p[0] * slab.normal[0] + p[1] * slab.normal[1] + p[2] * slab.normal[2];
+    if (proj_z(centroid) - slab.z_center).abs() > TM_3D_RESCUE_MAX_MIDPOINT_OFFSET_A {
+        return None;
+    }
+    let mut z_min = f64::INFINITY;
+    let mut z_max = f64::NEG_INFINITY;
+    for &a_idx in &atoms {
+        let ca = track.atoms0[a_idx].ca;
+        let z = proj_z([f64::from(ca[0]), f64::from(ca[1]), f64::from(ca[2])]);
+        z_min = z_min.min(z);
+        z_max = z_max.max(z);
+    }
+    if z_max - z_min < TM_3D_RESCUE_MIN_AXIAL_SPAN_A {
+        return None;
+    }
+    let contact_res = atoms
+        .iter()
+        .filter(|&&ai| {
+            spans_have_ca_contact(
+                track.atoms0,
+                &[ai],
+                &slab.confirmed_atoms,
+                TM_3D_RESCUE_CONTACT_DIST_SQ_A2,
+            )
+        })
+        .count();
+    if contact_res < TM_3D_RESCUE_MIN_CONTACT_RESIDUES {
+        return None;
+    }
+
+    // Maximal unoccupied contiguous interval containing [r_s0..r_e0)
+    let mut allow_s0 = r_s0;
+    while allow_s0 > 0 && !occupied_mask[allow_s0 - 1] {
+        allow_s0 -= 1;
+    }
+    let mut allow_e0 = r_e0;
+    while allow_e0 < residues.len() && !occupied_mask[allow_e0] {
+        allow_e0 += 1;
+    }
+    let cand_span =
+        ConstructSpan1::from_raw_1based(u16::try_from(r_s0 + 1).ok()?, u16::try_from(r_e0).ok()?)?;
+    let allow_span = ConstructSpan1::from_raw_1based(
+        u16::try_from(allow_s0 + 1).ok()?,
+        u16::try_from(allow_e0).ok()?,
+    )?;
+    let (best_span, dg_kcal) = best_hessa_window_dg_kcal_overlapping(
+        residues,
+        cand_span,
+        allow_span,
+        TM_3D_RESCUE_MIN_HELIX_AA,
+    )?;
+    if dg_kcal > TM_3D_RESCUE_MAX_HESSA_DG_KCAL {
+        return None;
+    }
+    let stability_kcal = ((-dg_kcal) * 100.0).round() / 100.0;
+    Some(TopologySpanDto {
+        kind: TopologySpanKind::TransmembraneHelix,
+        span: best_span,
+        peak_score: stability_kcal,
+        provenance: None,
+        oligomer_state: None,
+        heptad_stutters: None,
+    })
+}
+
+fn rescue_multipass_bundle_tm_spans(
+    residues: &[Residue],
+    sp_span: Option<ConstructSpan1>,
+    has_signal_peptide: bool,
+    confirmed_tms: &mut Vec<TopologySpanDto>,
+    primary: Option<&PreparedTm3dTrack<'_>>,
+    afdb: Option<&PreparedTm3dTrack<'_>>,
+) -> u8 {
+    // Deterministic single-frame dual-track precedence (`INV-W2A-TM-BUNDLE-RESCUE-4`)
+    let Some((track, slab)) = primary
+        .and_then(|t| compute_tm_bundle_slab(t, confirmed_tms).map(|s| (t, s)))
+        .or_else(|| afdb.and_then(|t| compute_tm_bundle_slab(t, confirmed_tms).map(|s| (t, s))))
+    else {
+        return 0;
+    };
+
+    let seq_len = residues.len();
+    let mut occupied = vec![false; seq_len];
+    if let Some(sp) = sp_span {
+        let s0 = usize::from(sp.start_1based().saturating_sub(1)).min(seq_len);
+        let e0 = usize::from(sp.end_1based()).min(seq_len);
+        occupied[s0..e0].fill(true);
+    }
+    for tm in confirmed_tms.iter() {
+        let s0 = usize::from(tm.span.start_1based().saturating_sub(1)).min(seq_len);
+        let e0 = usize::from(tm.span.end_1based()).min(seq_len);
+        occupied[s0..e0].fill(true);
+    }
+
+    let runs = collect_slab_helical_runs(track, seq_len, &occupied, &slab);
+    let mut candidates = Vec::new();
+    for run in runs {
+        if let Some(rescued) =
+            evaluate_rescued_candidate_run(track, residues, &occupied, &slab, run)
+            && !candidates
+                .iter()
+                .any(|c: &TopologySpanDto| c.span.overlaps(rescued.span))
+        {
+            candidates.push(rescued);
+        }
+    }
+    if candidates.is_empty() {
+        return 0;
+    }
+
+    // von Heijne (1992) positive-inside SSOT guard (`INV-W2A-TM-BUNDLE-RESCUE-4`)
+    let mut merged = confirmed_tms.clone();
+    merged.extend_from_slice(&candidates);
+    merged.sort_by_key(|s| (s.span.start_1based(), s.span.end_1based()));
+    if !has_signal_peptide && sp_span.is_none() {
+        let before = evaluate_membrane_n_term_topology_evidence(residues, confirmed_tms, false);
+        let after = evaluate_membrane_n_term_topology_evidence(residues, &merged, false);
+        let degraded_to_indeterminate = before.topology != MembraneNTermTopology::Indeterminate
+            && after.topology == MembraneNTermTopology::Indeterminate;
+        let weakened_flip = before.topology != MembraneNTermTopology::Indeterminate
+            && after.topology != before.topology
+            && after.kr_contrast() < before.kr_contrast();
+        if degraded_to_indeterminate || weakened_flip {
+            return 0;
+        }
+    }
+
+    let rescued_n = u8::try_from(candidates.len()).unwrap_or(u8::MAX);
+    *confirmed_tms = merged;
+    rescued_n
+}
+
+/// Corroborates 1D Hessa transmembrane spans against pre-decoded 3D structure coordinates
+/// (`INV-W2A-TM-ZERO-OVERHEAD-2`, `INV-W2A-TM-COOP-DSSP-3`, `INV-W2A-TM-BUNDLE-RESCUE-4`).
+///
+/// Zero DSSP/geometry overhead when 1D Hessa predicts `0` TM spans or when no 3D template exists.
+#[must_use]
+pub(crate) fn corroborate_tm_spans_with_3d(
+    residues: &[Residue],
+    crop: &SolubleCoreCropDto,
+    has_signal_peptide: bool,
+    primary: Option<Tm3dTemplateTrack<'_>>,
+    afdb_fallback: Option<Tm3dTemplateTrack<'_>>,
+) -> Tm3dCorroborationOutcome {
+    let initial_tms: Vec<TopologySpanDto> = crop
+        .topology_spans
+        .iter()
+        .copied()
+        .filter(|s| s.kind == TopologySpanKind::TransmembraneHelix)
+        .collect();
+    if initial_tms.is_empty() || (primary.is_none() && afdb_fallback.is_none()) {
+        return Tm3dCorroborationOutcome {
+            tm_spans: initial_tms,
+            refuted_cooperative_count: 0,
+            rescued_multipass_count: 0,
+        };
+    }
+
+    let prep_primary = primary.map(PreparedTm3dTrack::build);
+    let prep_afdb = afdb_fallback.map(PreparedTm3dTrack::build);
+    let (mut kept, refuted_cooperative_count) =
+        refute_false_cooperative_tm_spans(&initial_tms, prep_primary.as_ref(), prep_afdb.as_ref());
+    let sp_span = crop
+        .topology_spans
+        .iter()
+        .find(|s| s.kind == TopologySpanKind::SignalPeptide)
+        .map(|s| s.span);
+    let rescued_multipass_count = rescue_multipass_bundle_tm_spans(
+        residues,
+        sp_span,
+        has_signal_peptide,
+        &mut kept,
+        prep_primary.as_ref(),
+        prep_afdb.as_ref(),
+    );
+    Tm3dCorroborationOutcome {
+        tm_spans: kept,
+        refuted_cooperative_count,
+        rescued_multipass_count,
+    }
 }
 
 #[cfg(test)]

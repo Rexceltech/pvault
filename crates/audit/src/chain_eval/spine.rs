@@ -24,10 +24,11 @@ use pvault_3d::PerResidue3dQuality;
 use pvault_3d::nerf::BackboneResidueAtoms;
 use pvault_core::biophysics::{
     BiophysicsSummaryDto, CleavageEvalOptions, ConstructCompartmentIntent, SignalPeptideOverride,
-    SolubleCoreCropDto, TopologySpanKind, compute_soluble_core_crop_ignoring_tm_with_sp,
-    compute_soluble_core_crop_with_anchors_sp_and_intent, count_tm_helices_19_with_sp,
-    evaluate_cleavage_and_mature_profile_with_options, resolve_signal_peptide_residues,
-    signal_peptide_cleavage_pos,
+    SolubleCoreCropDto, SolubleCoreCropRequest, TmSpanOverride, TopologySpanDto, TopologySpanKind,
+    compute_soluble_core_crop_ignoring_tm_with_sp,
+    compute_soluble_core_crop_with_anchors_sp_and_intent, compute_soluble_core_crop_with_request,
+    count_tm_helices_19_with_sp, evaluate_cleavage_and_mature_profile_with_options,
+    resolve_signal_peptide_residues, signal_peptide_cleavage_pos,
 };
 use pvault_core::types::{
     ASM_OP_BIOMT_ASSEMBLY1, ClusterId, Construct, FrameMask, FrameMaskRef, ModelAtom, P3dChainId,
@@ -326,13 +327,20 @@ fn apply_type1_intent_oriented_crop(
         }
         ConstructCompartmentIntent::Membrane => return None,
     }
+    let existing_tms: Vec<TopologySpanDto> = crop
+        .topology_spans
+        .iter()
+        .copied()
+        .filter(|s| s.kind == TopologySpanKind::TransmembraneHelix)
+        .collect();
     let anchors_ref = anchors_with_3d_ic.as_deref().unwrap_or(&spine.core.anchors);
-    *crop = compute_soluble_core_crop_with_anchors_sp_and_intent(
-        construct_slice,
-        anchors_ref,
-        effective_sp_override,
+    *crop = compute_soluble_core_crop_with_request(&SolubleCoreCropRequest {
+        slice: construct_slice,
+        explicit_anchors: anchors_ref,
+        sp_override: effective_sp_override,
         intent,
-    );
+        tm_override: TmSpanOverride::Corroborated3d(&existing_tms),
+    });
     if let Some(track) = spine.core.disorder_track(spine.pre_resolved_3d.as_deref()) {
         crate::crop_3d::subtract_3d_modeled_structured_from_idr_spans(
             crop,
@@ -2053,6 +2061,57 @@ fn rebuild_spine_crop_for_effective_sp(
     (crop, spine.core.tm_refuted)
 }
 
+fn corroborate_crop_tm_spans_with_spine_3d(
+    construct_slice: PolypeptideSlice<'_>,
+    intent: ConstructCompartmentIntent,
+    effective_sp_override: SignalPeptideOverride,
+    has_signal_peptide: bool,
+    spine: &PrecomputedChainSpine,
+    crop: &mut SolubleCoreCropDto,
+) -> bool {
+    let primary = spine
+        .pre_resolved_3d
+        .as_deref()
+        .zip(spine.core.projection.as_ref())
+        .map(|(p3d_ctx, proj)| crate::crop_3d::Tm3dTemplateTrack { p3d_ctx, proj });
+    let afdb_fallback =
+        spine
+            .core
+            .afdb_disorder_track
+            .as_ref()
+            .map(|t| crate::crop_3d::Tm3dTemplateTrack {
+                p3d_ctx: t.p3d.as_ref(),
+                proj: &t.projection,
+            });
+    let outcome = crate::crop_3d::corroborate_tm_spans_with_3d(
+        construct_slice.residues(),
+        crop,
+        has_signal_peptide,
+        primary,
+        afdb_fallback,
+    );
+    if !outcome.modified() {
+        return false;
+    }
+    *crop = compute_soluble_core_crop_with_request(&SolubleCoreCropRequest {
+        slice: construct_slice,
+        explicit_anchors: &spine.core.anchors,
+        sp_override: effective_sp_override,
+        intent,
+        tm_override: TmSpanOverride::Corroborated3d(&outcome.tm_spans),
+    });
+    if let Some(track) = spine.core.disorder_track(spine.pre_resolved_3d.as_deref()) {
+        crate::crop_3d::subtract_3d_modeled_structured_from_idr_spans(
+            crop,
+            construct_slice.len(),
+            track,
+            &spine.core.anchors,
+            None,
+        );
+    }
+    true
+}
+
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     pub(super) fn resolve_initial_crop_and_tm_refutation(
         self,
@@ -2068,7 +2127,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         Option<super::SolubleCropAbstentionReason>,
     ) {
         if intent == ConstructCompartmentIntent::Membrane {
-            let crop = compute_soluble_core_crop_with_anchors_sp_and_intent(
+            let mut crop = compute_soluble_core_crop_with_anchors_sp_and_intent(
                 construct_slice,
                 &spine.core.anchors,
                 effective_sp_override,
@@ -2077,7 +2136,16 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             if crop.signal_peptide_cleavage_pos.is_some() {
                 bio.has_signal_peptide = true;
             }
-            if let Some(stored_tm) = spine.core.curated_stored_tm_helices
+            let corroborated_3d = corroborate_crop_tm_spans_with_spine_3d(
+                construct_slice,
+                intent,
+                effective_sp_override,
+                bio.has_signal_peptide,
+                spine,
+                &mut crop,
+            );
+            if !corroborated_3d
+                && let Some(stored_tm) = spine.core.curated_stored_tm_helices
                 && bio.has_signal_peptide
                 && crop.signal_peptide_cleavage_pos.is_none()
             {
@@ -2106,7 +2174,16 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             bio.tm_helices = 0;
             return (crop, true, None);
         }
-        if let Some(stored_tm) = spine.core.curated_stored_tm_helices
+        let corroborated_3d = corroborate_crop_tm_spans_with_spine_3d(
+            construct_slice,
+            intent,
+            effective_sp_override,
+            bio.has_signal_peptide,
+            spine,
+            &mut crop,
+        );
+        if !corroborated_3d
+            && let Some(stored_tm) = spine.core.curated_stored_tm_helices
             && bio.has_signal_peptide
             && crop.signal_peptide_cleavage_pos.is_none()
         {

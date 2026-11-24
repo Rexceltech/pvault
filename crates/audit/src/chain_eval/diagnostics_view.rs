@@ -2,7 +2,9 @@
 
 use super::biology::ChainBiologyClass;
 use super::frames::{ExpressedPolypeptide, MatureCargoView};
-use super::motifs::{StructuredLiabilityMotif, is_position_lumenal_extracellular};
+use super::motifs::{
+    ClassifiedNglycSite, StructuredLiabilityMotif, is_position_lumenal_extracellular,
+};
 use super::outcomes::{
     CladeEvalOutcome, DomainCompleteness, LinkerEvalOutcome, RescueReportMeta, RescueTrackOutcome,
     SurfaceCysEval, materialize_construct_rescue_dto,
@@ -1005,7 +1007,7 @@ fn build_initial_chain_viability_dto(
     boundary_cap_audit: TerminalBoundaryCapAuditDto,
     protein_sol_score: Option<f32>,
     liability_motif_strings: Vec<String>,
-    nglyc_spans: &[ConstructSpan1],
+    nglyc_sites: &[ClassifiedNglycSite],
 ) -> ChainViabilityDto {
     let input = parts.input;
     let chain = input.expressed_chain;
@@ -1045,7 +1047,7 @@ fn build_initial_chain_viability_dto(
         soluble_core_crop: parts.soluble_core_crop.clone(),
         domains: std::mem::take(&mut parts.domains),
         template_mutations: std::mem::take(&mut parts.template_mutations),
-        putative_nglyc_positions: nglyc_spans.iter().map(|s| s.start()).collect(),
+        putative_nglyc_positions: nglyc_sites.iter().map(|s| s.span.start()).collect(),
         inter_domain_linkers: match &parts.linker_eval {
             LinkerEvalOutcome::Audited(linkers) => linkers.clone(),
             _ => Vec::new(),
@@ -1066,7 +1068,7 @@ fn build_initial_chain_viability_dto(
 
 pub(super) fn assemble_and_finalize_chain_viability(
     mut parts: ChainViabilityBuildParts<'_>,
-    nglyc_spans: &[ConstructSpan1],
+    nglyc_sites: &[ClassifiedNglycSite],
     raw_membrane_n_term_topology: MembraneNTermTopology,
 ) -> (ChainViabilityDto, ChainTwoSliceDiagnostics) {
     let input = parts.input;
@@ -1095,7 +1097,7 @@ pub(super) fn assemble_and_finalize_chain_viability(
         boundary_cap_audit,
         protein_sol_score,
         liability_motif_strings,
-        nglyc_spans,
+        nglyc_sites,
     );
     let evo_3d = &parts.evo_3d;
     let cofactor_pocket_mask = evo_3d.extra_cofactor_pocket_mask.as_ref().map_or(
@@ -1132,7 +1134,7 @@ pub(super) fn assemble_and_finalize_chain_viability(
         &finalize_meta,
         dssp_boundary_ctx.as_mut(),
         (
-            nglyc_spans,
+            nglyc_sites,
             parts.quaternary_interface_mask.as_ref(),
             raw_membrane_n_term_topology,
         ),
@@ -1476,8 +1478,8 @@ fn attach_variants_and_finalize_diagnostics(
     query_ctx: FinalizeQueryCtx<'_>,
     evo_meta: &ChainEvoFinalizeMeta<'_>,
     dssp_boundary_ctx: Option<&mut DsspChainBoundaryCtx<'_>>,
-    (nglyc_spans, quaternary_interface_mask, raw_membrane_n_term_topology): (
-        &[ConstructSpan1],
+    (nglyc_sites, quaternary_interface_mask, raw_membrane_n_term_topology): (
+        &[ClassifiedNglycSite],
         &[bool],
         MembraneNTermTopology,
     ),
@@ -1496,6 +1498,16 @@ fn attach_variants_and_finalize_diagnostics(
         evo_meta.crop_abstention_reason,
         raw_active_bio_window,
     );
+    // INV-W2A-MULTIPASS-HINT-HYGIENE-5: lockstep DTO/diagnostic parity when skipping Protein-Sol
+    // on unpartitionable multi-pass TM chains under Cytosolic intent.
+    if crate::crop_3d::is_unpartitionable_multipass_tm_in_cytosolic(
+        query.intent,
+        chain_dto.tm_helices,
+        &chain_dto.soluble_core_crop,
+        &raw_crop_decision,
+    ) {
+        chain_dto.protein_sol_score = None;
+    }
     let raw_has_native_leading_sp = chain_dto.has_signal_peptide
         && chain_dto
             .soluble_core_crop
@@ -1540,7 +1552,7 @@ fn attach_variants_and_finalize_diagnostics(
         query_ctx,
         evo_meta,
         &raw_crop_decision,
-        (nglyc_spans, iface_mask_ref, raw_membrane_n_term_topology),
+        (nglyc_sites, iface_mask_ref, raw_membrane_n_term_topology),
         raw_has_native_leading_sp,
     );
     let full_post_crop = build_cropped_core_chain_diagnostics(
@@ -1551,7 +1563,7 @@ fn attach_variants_and_finalize_diagnostics(
         evo_meta,
         dssp_boundary_ctx,
         (
-            nglyc_spans,
+            nglyc_sites,
             raw_membrane_n_term_topology,
             raw_has_native_leading_sp,
         ),
@@ -1659,8 +1671,8 @@ fn build_mature_raw_chain_diagnostics(
     query_ctx: FinalizeQueryCtx<'_>,
     evo_meta: &ChainEvoFinalizeMeta<'_>,
     raw_crop_decision: &super::CropDecision,
-    (nglyc_spans, quaternary_interface_mask, raw_membrane_n_term_topology): (
-        &[ConstructSpan1],
+    (nglyc_sites, quaternary_interface_mask, raw_membrane_n_term_topology): (
+        &[ClassifiedNglycSite],
         FrameMaskRef<'_, Construct>,
         MembraneNTermTopology,
     ),
@@ -1703,7 +1715,7 @@ fn build_mature_raw_chain_diagnostics(
         ortholog_ctx: evo_meta.ortholog_ctx,
         biology: evo_meta.biology,
         liability_motifs: evo_meta.liability_motifs,
-        nglyc_spans,
+        nglyc_sites,
         selenocysteine_positions: &selenocysteine_positions,
         raw_membrane_n_term_topology,
         quaternary_interface_mask,
@@ -1760,16 +1772,17 @@ fn evaluate_cropped_cleavage_and_dssp_cap(
     (cropped_cp, cropped_cap)
 }
 
-fn filter_nglyc_spans_to_mature(
-    nglyc_spans: &[ConstructSpan1],
+fn filter_nglyc_sites_to_mature(
+    nglyc_sites: &[ClassifiedNglycSite],
     mature_span: Option<ConstructSpan1>,
-) -> Vec<ConstructSpan1> {
-    nglyc_spans
+) -> Vec<ClassifiedNglycSite> {
+    nglyc_sites
         .iter()
         .copied()
-        .filter(|sp| {
+        .filter(|site| {
             mature_span.is_some_and(|ms| {
-                sp.start_1based() >= ms.start_1based() && sp.end_1based() <= ms.end_1based()
+                site.span.start_1based() >= ms.start_1based()
+                    && site.span.end_1based() <= ms.end_1based()
             })
         })
         .collect()
@@ -1793,6 +1806,27 @@ fn resolve_cropped_polypeptide<'a>(
     Some((rec_span, crop_s0, cropped_poly))
 }
 
+fn resolve_cropped_crop_decision_and_apply_protein_sol_gate(
+    cropped_view: &mut ChainViabilityDto,
+    intent: ConstructCompartmentIntent,
+) -> crate::CropDecision {
+    let decision = crate::crop_3d::resolve_intent_crop_decision(
+        &cropped_view.soluble_core_crop,
+        intent,
+        None,
+        resolve_active_idr_window(cropped_view, true),
+    );
+    if crate::crop_3d::is_unpartitionable_multipass_tm_in_cytosolic(
+        intent,
+        cropped_view.tm_helices,
+        &cropped_view.soluble_core_crop,
+        &decision,
+    ) {
+        cropped_view.protein_sol_score = None;
+    }
+    decision
+}
+
 #[expect(
     clippy::cast_possible_truncation,
     reason = "crop_s0 <= raw_residues.len() <= MAX_AUDIT_RESIDUES (16,384 <= u16::MAX)"
@@ -1804,8 +1838,8 @@ fn build_cropped_core_chain_diagnostics(
     query: &ConstructAuditQuery<'_>,
     evo_meta: &ChainEvoFinalizeMeta<'_>,
     dssp_boundary_ctx: Option<&mut DsspChainBoundaryCtx<'_>>,
-    (nglyc_spans, raw_membrane_n_term_topology, raw_has_native_leading_sp): (
-        &[ConstructSpan1],
+    (nglyc_sites, raw_membrane_n_term_topology, raw_has_native_leading_sp): (
+        &[ClassifiedNglycSite],
         MembraneNTermTopology,
         bool,
     ),
@@ -1828,13 +1862,13 @@ fn build_cropped_core_chain_diagnostics(
         cropped_buf.non_titratable_cys_masked,
         dssp_boundary_ctx,
     );
-    let cropped_nglyc = filter_nglyc_spans_to_mature(nglyc_spans, cropped_cp.mature_span);
+    let cropped_nglyc = filter_nglyc_sites_to_mature(nglyc_sites, cropped_cp.mature_span);
     let cropped_motifs =
         filter_liability_motifs_to_bounds(evo_meta.liability_motifs, cropped_cp.target_core_span);
     let cropped_mature_view = MatureCargoView::from_cleavage_profile(expressed_poly, &cropped_cp);
     let (cropped_protein_sol, cropped_protein_sol_outcome) =
         evaluate_cytosolic_protein_sol_for_mature_slice(cropped_mature_view, query.intent);
-    let cropped_view = build_cropped_chain_viability_view(
+    let mut cropped_view = build_cropped_chain_viability_view(
         chain_dto,
         CroppedChainViewArgs {
             len: cropped_slice.len(),
@@ -1879,12 +1913,8 @@ fn build_cropped_core_chain_diagnostics(
         &cropped_view.domains,
         cropped_view.inter_domain_linkers.clone(),
     );
-    let cropped_crop_decision = crate::crop_3d::resolve_intent_crop_decision(
-        &cropped_view.soluble_core_crop,
-        query.intent,
-        None,
-        resolve_active_idr_window(&cropped_view, true),
-    );
+    let cropped_crop_decision =
+        resolve_cropped_crop_decision_and_apply_protein_sol_gate(&mut cropped_view, query.intent);
     Some(build_single_chain_diagnostics(&ChainDiagnosticsInput {
         chain: &cropped_view,
         vault_name: query.vault_name,
@@ -1894,7 +1924,7 @@ fn build_cropped_core_chain_diagnostics(
         ortholog_ctx: evo_meta.ortholog_ctx,
         biology: cropped_biology,
         liability_motifs: &cropped_motifs,
-        nglyc_spans: &cropped_nglyc,
+        nglyc_sites: &cropped_nglyc,
         selenocysteine_positions: &cropped_sec_positions,
         raw_membrane_n_term_topology,
         quaternary_interface_mask: FrameMaskRef::empty(),

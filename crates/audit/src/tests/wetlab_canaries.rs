@@ -391,7 +391,7 @@ fn canary_p1_5_missing_signal_peptide_in_secreted_info_and_cropped_sp_suppressio
             ortholog_ctx: crate::diagnostics::OrthologComplexContext::MonomerOrHomomer,
             biology: derive_test_biology_class(&ecto_chain),
             liability_motifs: &[],
-            nglyc_spans: &[],
+            nglyc_sites: &[],
             selenocysteine_positions: &[],
             raw_membrane_n_term_topology:
                 pvault_core::biophysics::MembraneNTermTopology::LumenalOrPeriplasmicOutside,
@@ -914,7 +914,7 @@ fn build_clade_only_diagnostics(
         ortholog_ctx: crate::diagnostics::OrthologComplexContext::MonomerOrHomomer,
         biology: derive_test_biology_class(chain),
         liability_motifs: &[],
-        nglyc_spans: &[],
+        nglyc_sites: &[],
         selenocysteine_positions: &[],
         raw_membrane_n_term_topology: pvault_core::biophysics::MembraneNTermTopology::Indeterminate,
         quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),

@@ -22,7 +22,7 @@ pub(crate) use self::domain_cover::{CachedDomainEvoEntry, compute_domain_cover_w
 pub(crate) use self::frames::ExpressedPolypeptide;
 #[cfg(test)]
 pub(crate) use self::frames::MatureCargoView;
-pub(super) use self::motifs::StructuredLiabilityMotif;
+pub(super) use self::motifs::{ClassifiedNglycSite, StructuredLiabilityMotif};
 #[cfg(test)]
 pub(super) use self::motifs::{
     ContextualMotifContext, PartitionedChainMotifs, partition_chain_motifs,
@@ -1528,7 +1528,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     .frame
                     .expand_frame_mask(input.spine.cofactor_pocket_mask.as_ref()),
             },
-            &motifs.nglyc_spans,
+            &motifs.nglyc_sites,
             assembly.raw_membrane_n_term_topology,
         );
         (chain_dto, chain_diags, assembly.evo_crop.hoisted_tuple)

@@ -491,7 +491,7 @@ fn d1_8_auto_cropped_core_with_cap_defect_omits_self_contradictory_warning_and_f
         ortholog_ctx: super::super::diagnostics::OrthologComplexContext::MonomerOrHomomer,
         biology: derive_test_biology_class(&chain),
         liability_motifs: &[],
-        nglyc_spans: &[],
+        nglyc_sites: &[],
         selenocysteine_positions: &[],
         raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
         quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),

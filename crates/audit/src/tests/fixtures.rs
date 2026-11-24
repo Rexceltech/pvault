@@ -186,6 +186,13 @@ pub(super) fn build_test_chain_diagnostics_with_motifs(
     );
     let crop_decision =
         crate::crop_3d::resolve_intent_crop_decision(&chain.soluble_core_crop, intent, None, None);
+    let nglyc_sites: Vec<crate::chain_eval::ClassifiedNglycSite> = nglyc_spans
+        .iter()
+        .map(|&span| crate::chain_eval::ClassifiedNglycSite {
+            span,
+            tier: pvault_core::biophysics::NglycOccupancyTier::HighOccupancy,
+        })
+        .collect();
     build_single_chain_diagnostics(&ChainDiagnosticsInput {
         chain,
         vault_name: None,
@@ -195,7 +202,7 @@ pub(super) fn build_test_chain_diagnostics_with_motifs(
         ortholog_ctx: crate::diagnostics::OrthologComplexContext::MonomerOrHomomer,
         biology: derive_test_biology_class(chain),
         liability_motifs,
-        nglyc_spans,
+        nglyc_sites: &nglyc_sites,
         selenocysteine_positions: &[],
         raw_membrane_n_term_topology: pvault_core::biophysics::MembraneNTermTopology::Indeterminate,
         quaternary_interface_mask: pvault_core::types::FrameMaskRef::new(quaternary_interface_mask),

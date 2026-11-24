@@ -887,8 +887,8 @@ impl CargoToExpressedFrame {
                 m.span = Some(new_sp);
             }
         }
-        for sp in &mut motifs.nglyc_spans {
-            *sp = self.shift_span(*sp);
+        for site in &mut motifs.nglyc_sites {
+            site.span = self.shift_span(site.span);
         }
     }
 }

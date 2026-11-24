@@ -264,22 +264,43 @@ impl SolubleCoreCropDto {
     }
 
     /// Marks hydrophobic `a` and `d` coiled-coil heptad core positions strictly within intervals
-    /// validated as [`TopologySpanKind::CoiledCoil`] by the canonical 28-aa Lupas `MTIDK` predictor
-    /// (`INV-OLIGOMER-MASK-CANONICAL-CC-AND-TM-EXEMPT-1`).
+    /// validated as [`TopologySpanKind::CoiledCoil`] by the windowless `MARCOIL-64` MRF-HMM
+    /// (`INV-OLIGOMER-MASK-CANONICAL-CC-AND-TM-EXEMPT-1`, `INV-W2A-CC-MASK-1`).
+    ///
+    /// Decodes the full parent `residues` slice once so `MARCOIL-64` boundary posteriors remain
+    /// 100% consistent across cropped vs. full-length coordinates, then OR-intersects the full
+    /// heptad mask strictly onto each `CoiledCoil` span's `start_idx..end_idx`.
     pub fn mark_canonical_coiled_coil_heptad_mask(&self, residues: &[Residue], mask: &mut [bool]) {
+        const STACK_CAP: usize = 1024;
         let cap = residues.len().min(mask.len());
-        for span in &self.topology_spans {
-            if span.kind != TopologySpanKind::CoiledCoil {
-                continue;
+        if cap == 0
+            || !self
+                .topology_spans
+                .iter()
+                .any(|s| s.kind == TopologySpanKind::CoiledCoil)
+        {
+            return;
+        }
+        let apply_intersection = |full_mask: &[bool], dst: &mut [bool]| {
+            for span in &self.topology_spans {
+                if span.kind != TopologySpanKind::CoiledCoil {
+                    continue;
+                }
+                let start_idx = usize::from(span.span.start_1based().saturating_sub(1)).min(cap);
+                let end_idx = usize::from(span.span.end_1based()).min(cap);
+                for i in start_idx..end_idx {
+                    dst[i] |= full_mask[i];
+                }
             }
-            let start_idx = usize::from(span.span.start_1based().saturating_sub(1)).min(cap);
-            let end_idx = usize::from(span.span.end_1based()).min(cap);
-            if end_idx > start_idx {
-                mark_coiled_coil_heptad_core_mask(
-                    &residues[start_idx..end_idx],
-                    &mut mask[start_idx..end_idx],
-                );
-            }
+        };
+        if residues.len() <= STACK_CAP {
+            let mut full_mask = [false; STACK_CAP];
+            mark_coiled_coil_heptad_core_mask(residues, &mut full_mask[..residues.len()]);
+            apply_intersection(&full_mask[..cap], mask);
+        } else {
+            let mut full_mask = vec![false; residues.len()];
+            mark_coiled_coil_heptad_core_mask(residues, &mut full_mask);
+            apply_intersection(&full_mask[..cap], mask);
         }
     }
 
@@ -453,10 +474,56 @@ enum TmCropPolicy {
     ExciseTmSecretedEctodomain = 2,
     ExciseTmCytosolicIntracellular = 3,
     PreserveTmHelices = 4,
-    SuppressRefutedTm = 5,
 }
 
 const _: () = assert!(core::mem::size_of::<Option<TmCropPolicy>>() == 1);
+
+/// Authoritative transmembrane-span source passed into [`compute_soluble_core_crop_with_request`]
+/// (`INV-W2A-TM-COOP-DSSP-3`).
+///
+/// **Coordinate-Frame Invariant**: All spans supplied via [`Self::Corroborated3d`] MUST be in full
+/// `request.slice` 1-based coordinates (`1..=seq_len`) and are inserted directly without applying
+/// any cassette `+core_offset_u16` shift.
+#[derive(Copy, Clone, Debug, Default)]
+pub enum TmSpanOverride<'a> {
+    /// Detect Hessa et al. (2007) 1D $\alpha$-TM spans directly on the mature chain.
+    #[default]
+    Predicted1d,
+    /// Suppress all 1D predicted TM spans (structurally refuted single buried soluble helix).
+    SuppressAllRefuted,
+    /// Use 3D-corroborated `TransmembraneHelix` spans in full `request.slice` 1-based coordinates.
+    Corroborated3d(&'a [TopologySpanDto]),
+}
+
+/// Cohesive request bundle for [`compute_soluble_core_crop_with_request`].
+#[derive(Copy, Clone, Debug)]
+pub struct SolubleCoreCropRequest<'a> {
+    pub slice: crate::types::PolypeptideSlice<'a>,
+    pub explicit_anchors: &'a [ProtectedCoreAnchor],
+    pub sp_override: SignalPeptideOverride,
+    pub intent: ConstructCompartmentIntent,
+    pub tm_override: TmSpanOverride<'a>,
+}
+
+fn push_corroborated_tm_spans_full_frame(
+    corroborated: &[TopologySpanDto],
+    sp_span: Option<ConstructSpan1>,
+    seq_len_u16: u16,
+    out: &mut Vec<TopologySpanDto>,
+) {
+    for &sp in corroborated {
+        if sp.kind != TopologySpanKind::TransmembraneHelix {
+            continue;
+        }
+        if sp.span.start_1based() < 1 || sp.span.end_1based() > seq_len_u16 {
+            continue;
+        }
+        if sp_span.is_some_and(|s| s.overlaps(sp.span)) {
+            continue;
+        }
+        out.push(sp);
+    }
+}
 
 /// Minimum residue clearance (`>= 14 aa`) required between an N-glycosylation sequon `Asn`
 /// positioned **N-terminal (upstream)** to a following transmembrane helix (`pos < tm_s`, where
@@ -503,11 +570,12 @@ fn collect_construct_topology_spans_and_anchors(
     sp_end: u16,
     seq_len_u16: u16,
     explicit_anchors: &[ProtectedCoreAnchor],
-    tm_policy: TmCropPolicy,
+    tm_override: TmSpanOverride<'_>,
 ) -> (Vec<TopologySpanDto>, Vec<ProtectedCoreAnchor>) {
     let mut spans = Vec::new();
     let seq_len = usize::from(seq_len_u16);
-    if let Some(sp_span) = ConstructSpan1::from_raw_1based(1, sp_end) {
+    let sp_span_opt = ConstructSpan1::from_raw_1based(1, sp_end);
+    if let Some(sp_span) = sp_span_opt {
         spans.push(TopologySpanDto {
             kind: TopologySpanKind::SignalPeptide,
             span: sp_span,
@@ -518,8 +586,19 @@ fn collect_construct_topology_spans_and_anchors(
         });
     }
     let mature_start = usize::from(sp_end).min(seq_len);
-    if tm_policy != TmCropPolicy::SuppressRefutedTm {
-        append_tm_topology_spans(residues, mature_start, seq_len_u16, &mut spans);
+    match tm_override {
+        TmSpanOverride::Predicted1d => {
+            append_tm_topology_spans(residues, mature_start, seq_len_u16, &mut spans);
+        }
+        TmSpanOverride::SuppressAllRefuted => {}
+        TmSpanOverride::Corroborated3d(corroborated) => {
+            push_corroborated_tm_spans_full_frame(
+                corroborated,
+                sp_span_opt,
+                seq_len_u16,
+                &mut spans,
+            );
+        }
     }
     append_coiled_coil_topology_spans(residues, seq_len_u16, &mut spans);
     trim_coiled_coil_terminal_pg_overhangs(residues, &mut spans);
@@ -1089,9 +1168,8 @@ fn evaluate_cassette_core_topology(
     let sp_end = sp_cleave.unwrap_or(0);
 
     let mut spans: Vec<TopologySpanDto> = Vec::new();
-    if let Some(sp) = sp_span
-        && let Some(sp_s1) = sp.to_span1()
-    {
+    let sp_span_1b = sp_span.and_then(ResidueSpan1Based::to_span1);
+    if let (Some(sp), Some(sp_s1)) = (sp_span, sp_span_1b) {
         spans.push(TopologySpanDto {
             kind: TopologySpanKind::SignalPeptide,
             span: sp_s1,
@@ -1103,8 +1181,20 @@ fn evaluate_cassette_core_topology(
     }
 
     let mut core_spans: Vec<TopologySpanDto> = Vec::new();
-    if params.tm_policy != TmCropPolicy::SuppressRefutedTm {
-        append_tm_topology_spans(core_slice, mature_start_rel, core_len_u16, &mut core_spans);
+    match params.tm_override {
+        TmSpanOverride::Predicted1d => {
+            append_tm_topology_spans(core_slice, mature_start_rel, core_len_u16, &mut core_spans);
+        }
+        TmSpanOverride::SuppressAllRefuted => {}
+        TmSpanOverride::Corroborated3d(corroborated) => {
+            let full_seq_len_u16 = params.slice.len() as u16;
+            push_corroborated_tm_spans_full_frame(
+                corroborated,
+                sp_span_1b,
+                full_seq_len_u16,
+                &mut spans,
+            );
+        }
     }
     append_coiled_coil_topology_spans(core_slice, core_len_u16, &mut core_spans);
     trim_coiled_coil_terminal_pg_overhangs(core_slice, &mut core_spans);
@@ -1166,6 +1256,7 @@ struct CassetteCropParams<'a> {
     sp_override: SignalPeptideOverride,
     explicit_anchors: &'a [ProtectedCoreAnchor],
     tm_policy: TmCropPolicy,
+    tm_override: TmSpanOverride<'a>,
 }
 
 impl CassetteCropParams<'_> {
@@ -1348,6 +1439,7 @@ pub fn compute_soluble_core_crop_with_anchors_and_sp(
         explicit_anchors,
         TmCropPolicy::ExciseTmForSolubleCore,
         sp_override,
+        TmSpanOverride::Predicted1d,
     )
 }
 
@@ -1365,12 +1457,33 @@ pub fn compute_soluble_core_crop_with_anchors_sp_and_intent(
     sp_override: SignalPeptideOverride,
     intent: ConstructCompartmentIntent,
 ) -> SolubleCoreCropDto {
-    let tm_policy = match intent {
+    compute_soluble_core_crop_with_request(&SolubleCoreCropRequest {
+        slice,
+        explicit_anchors,
+        sp_override,
+        intent,
+        tm_override: TmSpanOverride::Predicted1d,
+    })
+}
+
+/// Computes the deterministic 1-click core crop honoring compartment intent and an explicit
+/// [`TmSpanOverride`] (`INV-W2A-TM-COOP-DSSP-3`, `INV-W2A-TM-BUNDLE-RESCUE-4`).
+#[must_use]
+pub fn compute_soluble_core_crop_with_request(
+    req: &SolubleCoreCropRequest<'_>,
+) -> SolubleCoreCropDto {
+    let tm_policy = match req.intent {
         ConstructCompartmentIntent::Membrane => TmCropPolicy::PreserveTmHelices,
         ConstructCompartmentIntent::Secreted => TmCropPolicy::ExciseTmSecretedEctodomain,
         ConstructCompartmentIntent::Cytosolic => TmCropPolicy::ExciseTmCytosolicIntracellular,
     };
-    compute_soluble_core_crop_impl(slice, explicit_anchors, tm_policy, sp_override)
+    compute_soluble_core_crop_impl(
+        req.slice,
+        req.explicit_anchors,
+        tm_policy,
+        req.sp_override,
+        req.tm_override,
+    )
 }
 
 /// Re-evaluates the canonical soluble folded-core crop (`recommended_span`),
@@ -1400,8 +1513,9 @@ pub fn compute_soluble_core_crop_ignoring_tm_with_sp(
     compute_soluble_core_crop_impl(
         slice,
         explicit_anchors,
-        TmCropPolicy::SuppressRefutedTm,
+        TmCropPolicy::ExciseTmForSolubleCore,
         sp_override,
+        TmSpanOverride::SuppressAllRefuted,
     )
 }
 
@@ -1414,6 +1528,7 @@ fn compute_soluble_core_crop_impl(
     explicit_anchors: &[ProtectedCoreAnchor],
     tm_policy: TmCropPolicy,
     sp_override: SignalPeptideOverride,
+    tm_override: TmSpanOverride<'_>,
 ) -> SolubleCoreCropDto {
     let seq_len_usize = input_slice.len().min(usize::from(u16::MAX));
     let slice = input_slice
@@ -1452,6 +1567,7 @@ fn compute_soluble_core_crop_impl(
             sp_override,
             explicit_anchors,
             tm_policy,
+            tm_override,
         });
     }
 
@@ -1462,7 +1578,7 @@ fn compute_soluble_core_crop_impl(
         sp_end,
         seq_len,
         explicit_anchors,
-        tm_policy,
+        tm_override,
     );
 
     let preserve_tm = tm_policy == TmCropPolicy::PreserveTmHelices;
@@ -1578,24 +1694,42 @@ fn count_inter_tm_flank_kr(residues: &[Residue], lo: usize, hi: usize) -> usize 
     }
 }
 
-/// Predicts N-terminal membrane orientation via von Heijne's positive-inside rule (1986):
-/// - Any detected N-terminal signal peptide places the mature N-terminus in the ER lumen /
-///   periplasm (`MembraneNTermTopology::LumenalOrPeriplasmicOutside`).
-/// - Otherwise, for chains with `>= 1` `TransmembraneHelix`, sums `K + R` in `15 aa` flanking
-///   windows across alternating even (N-term side) vs odd (opposite side) loops, counting short
-///   inter-TM loops (`<= 30 aa`) exactly once without double-counting.
+/// Single-source-of-truth von Heijne (1986, 1992) positive-inside membrane orientation evidence
+/// (`INV-W2A-TM-BUNDLE-RESCUE-4`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct MembraneTopologyEvidence {
+    pub topology: MembraneNTermTopology,
+    pub n_side_kr: u16,
+    pub opp_side_kr: u16,
+}
+
+impl MembraneTopologyEvidence {
+    /// Absolute positive-inside `K + R` contrast `|opp_side_kr - n_side_kr|`.
+    #[inline]
+    #[must_use]
+    pub const fn kr_contrast(self) -> u16 {
+        self.opp_side_kr.abs_diff(self.n_side_kr)
+    }
+}
+
+/// Evaluates N-terminal membrane orientation and flanking `K + R` counts via von Heijne's
+/// positive-inside rule (1986, 1992).
 #[must_use]
-pub fn predict_membrane_n_term_topology(
+pub fn evaluate_membrane_n_term_topology_evidence(
     residues: &[Residue],
     topology_spans: &[TopologySpanDto],
     has_signal_peptide: bool,
-) -> MembraneNTermTopology {
+) -> MembraneTopologyEvidence {
     if has_signal_peptide
         || topology_spans
             .iter()
             .any(|s| s.kind == TopologySpanKind::SignalPeptide)
     {
-        return MembraneNTermTopology::LumenalOrPeriplasmicOutside;
+        return MembraneTopologyEvidence {
+            topology: MembraneNTermTopology::LumenalOrPeriplasmicOutside,
+            n_side_kr: 0,
+            opp_side_kr: 0,
+        };
     }
     let n = residues.len();
     let mut tms: Vec<(usize, usize)> = topology_spans
@@ -1608,7 +1742,11 @@ pub fn predict_membrane_n_term_topology(
         })
         .collect();
     if tms.is_empty() {
-        return MembraneNTermTopology::Indeterminate;
+        return MembraneTopologyEvidence {
+            topology: MembraneNTermTopology::Indeterminate,
+            n_side_kr: 0,
+            opp_side_kr: 0,
+        };
     }
     tms.sort_unstable();
 
@@ -1620,7 +1758,11 @@ pub fn predict_membrane_n_term_topology(
         let n_flank_len = tms[0].0;
         let c_tail_len = n.saturating_sub(tms[0].1);
         if c_tail_len <= 30 && n_flank_len > c_tail_len && n_flank_len >= 30 {
-            return MembraneNTermTopology::CytosolicInside;
+            return MembraneTopologyEvidence {
+                topology: MembraneNTermTopology::CytosolicInside,
+                n_side_kr: 0,
+                opp_side_kr: 0,
+            };
         }
     }
 
@@ -1644,11 +1786,32 @@ pub fn predict_membrane_n_term_topology(
         opp_side_kr += tail_kr;
     }
 
-    match opp_side_kr.cmp(&n_side_kr) {
+    let topology = match opp_side_kr.cmp(&n_side_kr) {
         core::cmp::Ordering::Greater => MembraneNTermTopology::LumenalOrPeriplasmicOutside,
         core::cmp::Ordering::Less => MembraneNTermTopology::CytosolicInside,
         core::cmp::Ordering::Equal => MembraneNTermTopology::Indeterminate,
+    };
+    MembraneTopologyEvidence {
+        topology,
+        n_side_kr: u16::try_from(n_side_kr).unwrap_or(u16::MAX),
+        opp_side_kr: u16::try_from(opp_side_kr).unwrap_or(u16::MAX),
     }
+}
+
+/// Predicts N-terminal membrane orientation via von Heijne's positive-inside rule (1986):
+/// - Any detected N-terminal signal peptide places the mature N-terminus in the ER lumen /
+///   periplasm (`MembraneNTermTopology::LumenalOrPeriplasmicOutside`).
+/// - Otherwise, for chains with `>= 1` `TransmembraneHelix`, sums `K + R` in `15 aa` flanking
+///   windows across alternating even (N-term side) vs odd (opposite side) loops, counting short
+///   inter-TM loops (`<= 30 aa`) exactly once without double-counting.
+#[must_use]
+pub fn predict_membrane_n_term_topology(
+    residues: &[Residue],
+    topology_spans: &[TopologySpanDto],
+    has_signal_peptide: bool,
+) -> MembraneNTermTopology {
+    evaluate_membrane_n_term_topology_evidence(residues, topology_spans, has_signal_peptide)
+        .topology
 }
 
 #[cfg(test)]
@@ -1680,8 +1843,88 @@ mod tests {
             sp_override: SignalPeptideOverride::Predicted,
             explicit_anchors: &[],
             tm_policy: TmCropPolicy::ExciseTmForSolubleCore,
+            tm_override: TmSpanOverride::Predicted1d,
         });
         assert_eq!(crop.signal_peptide_cleavage_pos, ConstructPos1::new(266));
         assert_eq!(crop.recommended_span.map(|s| s.start_1based()), Some(267));
+    }
+
+    #[test]
+    fn mark_canonical_coiled_coil_heptad_mask_matches_full_length_marcoil_intersection() {
+        // Canonical GCN4-like leucine zipper embedded inside neutral flanks (both <= 1024 and > 1024 spill path)
+        let zipper = "RMKQLEDKVEELLSKNYHLENEVARLKKLVGER";
+        for flank_len in [40usize, 600usize] {
+            let mut seq_str = "A".repeat(flank_len);
+            seq_str.push_str(zipper);
+            seq_str.push_str(&"A".repeat(flank_len));
+            let res: Vec<Residue> = seq_str.bytes().filter_map(Residue::from_ascii).collect();
+            let crop = compute_soluble_core_crop(crate::types::PolypeptideSlice::full_length(&res));
+            assert!(
+                crop.topology_spans
+                    .iter()
+                    .any(|s| s.kind == TopologySpanKind::CoiledCoil),
+                "expected canonical CoiledCoil span for flank_len={flank_len}"
+            );
+
+            let mut expected = vec![false; res.len()];
+            let mut raw_full = vec![false; res.len()];
+            mark_coiled_coil_heptad_core_mask(&res, &mut raw_full);
+            for sp in &crop.topology_spans {
+                if sp.kind == TopologySpanKind::CoiledCoil {
+                    let s0 = usize::from(sp.span.start_1based().saturating_sub(1));
+                    let e0 = usize::from(sp.span.end_1based()).min(res.len());
+                    for (dst, &src) in expected[s0..e0].iter_mut().zip(&raw_full[s0..e0]) {
+                        *dst |= src;
+                    }
+                }
+            }
+            let mut actual = vec![false; res.len()];
+            crop.mark_canonical_coiled_coil_heptad_mask(&res, &mut actual);
+            assert_eq!(
+                actual, expected,
+                "MARCOIL-64 full-length mask intersection must match exactly (flank_len={flank_len})"
+            );
+            assert!(
+                actual.iter().any(|&b| b),
+                "heptad core mask must mark at least one a/d position"
+            );
+        }
+    }
+
+    #[test]
+    fn corroborated_3d_tm_override_uses_full_slice_frame_without_cassette_double_shift() {
+        // N-term His6-TEV tag (19 aa) + 70-aa soluble domain + 21-aa TM (90..=110) + 70-aa cytosolic domain
+        let mut seq_str = String::from("MGSSHHHHHHSSGENLYFQ");
+        seq_str.push_str(&"AETKDGQVNLS".repeat(7)); // 77 aa
+        seq_str.push_str("LLLLLLLLLLLLLLLLLLLLL"); // 21 aa at 97..=117
+        seq_str.push_str(&"AETKDGQVNLS".repeat(7)); // 77 aa
+        let res: Vec<Residue> = seq_str.bytes().filter_map(Residue::from_ascii).collect();
+        let tm_span = ConstructSpan1::from_raw_1based(97, 117).expect("tm span");
+        let corrob = [TopologySpanDto {
+            kind: TopologySpanKind::TransmembraneHelix,
+            span: tm_span,
+            peak_score: 3.5,
+            provenance: None,
+            oligomer_state: None,
+            heptad_stutters: None,
+        }];
+        let crop = compute_soluble_core_crop_with_request(&SolubleCoreCropRequest {
+            slice: crate::types::PolypeptideSlice::full_length(&res),
+            explicit_anchors: &[],
+            sp_override: SignalPeptideOverride::curated_flag(false),
+            intent: ConstructCompartmentIntent::Membrane,
+            tm_override: TmSpanOverride::Corroborated3d(&corrob),
+        });
+        let emitted_tms: Vec<ConstructSpan1> = crop
+            .topology_spans
+            .iter()
+            .filter(|s| s.kind == TopologySpanKind::TransmembraneHelix)
+            .map(|s| s.span)
+            .collect();
+        assert_eq!(
+            emitted_tms,
+            vec![tm_span],
+            "Corroborated3d span must stay in full request.slice 1-based frame without +core_offset shift"
+        );
     }
 }

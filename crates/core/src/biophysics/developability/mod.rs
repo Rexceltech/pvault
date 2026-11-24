@@ -213,11 +213,13 @@ pub struct CleavageMatureProfileDto {
 
 mod isoelectric_buffer;
 mod liabilities_linkers;
+mod nglyc_ost;
 mod protein_sol;
 mod terminal_caps;
 
 pub use self::isoelectric_buffer::*;
 pub use self::liabilities_linkers::*;
+pub use self::nglyc_ost::*;
 pub use self::protein_sol::*;
 pub use self::terminal_caps::*;
 

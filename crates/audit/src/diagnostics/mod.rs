@@ -17,9 +17,9 @@ pub(super) use surface_and_evolution::{
 };
 
 use super::chain_eval::{
-    ChainAuditExecutionMode, ChainBiologyClass, CladeEvalOutcome, ComplexStoichiometryKind,
-    CropDecision, DomainCompleteness, LinkerEvalOutcome, RescueTrackOutcome,
-    StructuredLiabilityMotif, SurfaceCysEval,
+    ChainAuditExecutionMode, ChainBiologyClass, CladeEvalOutcome, ClassifiedNglycSite,
+    ComplexStoichiometryKind, CropDecision, DomainCompleteness, LinkerEvalOutcome,
+    RescueTrackOutcome, StructuredLiabilityMotif, SurfaceCysEval,
 };
 use super::dto::{ChainViabilityDto, ConstructDiagnosticItemDto};
 use super::surface_and_rescue::{ProssRescueAbstention, SerpRescueAbstention};
@@ -70,7 +70,7 @@ pub(super) struct ChainDiagnosticsInput<'a> {
     pub(super) ortholog_ctx: OrthologComplexContext,
     pub(super) biology: ChainBiologyClass,
     pub(super) liability_motifs: &'a [StructuredLiabilityMotif],
-    pub(super) nglyc_spans: &'a [ConstructSpan1],
+    pub(super) nglyc_sites: &'a [ClassifiedNglycSite],
     pub(super) selenocysteine_positions: &'a [ConstructPos1],
     pub(super) raw_membrane_n_term_topology: MembraneNTermTopology,
     pub(super) quaternary_interface_mask: FrameMaskRef<'a, Construct>,
@@ -133,15 +133,7 @@ pub(super) fn build_single_chain_diagnostics(
         input.is_cropped_slice,
         &mut out,
     );
-    append_chain_buffer_and_chemical_diagnostics(
-        input.chain,
-        input.intent,
-        input.raw_membrane_n_term_topology,
-        input.stoichiometry,
-        input.one_d_ctx,
-        input.nglyc_spans,
-        &mut out,
-    );
+    append_chain_buffer_and_chemical_diagnostics(input, &mut out);
     append_chain_surface_and_cys_diagnostics(
         input.chain,
         input.surface_cys_eval,

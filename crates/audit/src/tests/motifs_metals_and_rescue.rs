@@ -198,7 +198,7 @@ fn wave3_contextual_motifs_sea_ploop_nglyc_and_deamidation_warn_code() {
             "KIN10 P-loop GSFG must never trigger @sea_autoproteolysis: {:?}",
             m.liability_motifs
         );
-        assert_eq!(m.nglyc_spans.len(), 2);
+        assert_eq!(m.nglyc_sites.len(), 2);
     }
 
     let flz1_crop =
@@ -211,7 +211,8 @@ fn wave3_contextual_motifs_sea_ploop_nglyc_and_deamidation_warn_code() {
         &flz1_crop.topology_spans,
         None,
     );
-    assert_eq!(flz1_m.nglyc_spans.len(), 3);
+    assert_eq!(flz1_m.nglyc_sites.len(), 3);
+    let flz1_nglyc_spans: Vec<ConstructSpan1> = flz1_m.nglyc_sites.iter().map(|s| s.span).collect();
     let mut flz1_dto = build_test_dag1_chain_dto(&flz1);
     flz1_dto.has_signal_peptide = false;
     flz1_dto.tm_helices = 0;
@@ -220,7 +221,7 @@ fn wave3_contextual_motifs_sea_ploop_nglyc_and_deamidation_warn_code() {
         &flz1_dto,
         ConstructCompartmentIntent::Cytosolic,
         true,
-        &flz1_m.nglyc_spans,
+        &flz1_nglyc_spans,
         &[],
     );
     let nglyc_skip = flz1_diags_cyto
@@ -236,7 +237,7 @@ fn wave3_contextual_motifs_sea_ploop_nglyc_and_deamidation_warn_code() {
         &flz1_dto,
         ConstructCompartmentIntent::Secreted,
         true,
-        &flz1_m.nglyc_spans,
+        &flz1_nglyc_spans,
         &[],
     );
     assert!(
@@ -940,7 +941,7 @@ fn build_test_multimer_cytosolic_diags(
         ortholog_ctx: crate::diagnostics::OrthologComplexContext::MonomerOrHomomer,
         biology: derive_test_biology_class(chain),
         liability_motifs: &[],
-        nglyc_spans: &[],
+        nglyc_sites: &[],
         quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
         post_sp_cys_count: chain.cys_count,
         clade_outcome: &clade_outcome,

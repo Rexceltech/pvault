@@ -96,7 +96,7 @@ fn build_chain_diags_for_test(
         ortholog_ctx: OrthologComplexContext::MonomerOrHomomer,
         biology,
         liability_motifs: &[],
-        nglyc_spans: &[],
+        nglyc_sites: &[],
         selenocysteine_positions: &[],
         raw_membrane_n_term_topology: MembraneNTermTopology::default(),
         quaternary_interface_mask: FrameMaskRef::empty(),

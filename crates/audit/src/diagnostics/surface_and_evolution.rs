@@ -217,6 +217,19 @@ fn append_disulfide_in_cytosolic_diagnostic(
             "{interchain_ss_cys} inter-chain covalent disulfide-bonded cysteine(s) detected in 3D co-complex under reducing Cytosolic intent; inter-chain disulfides will not oxidize in standard E. coli cytoplasm (trxB+/gor+)."
         )
     };
+    // INV-W2A-MULTIPASS-HINT-HYGIENE-5: multi-pass integral membrane proteins cannot be
+    // expressed as soluble secreted proteins; avoid contradictory `switch_intent -> secreted`.
+    let (remediation, switch_target) = if chain.tm_helices >= 2 {
+        (
+            "Switch compartment intent to Membrane (eukaryotic/oxidizing membrane expression in detergent/nanodisc) rather than reducing E. coli cytoplasm.",
+            "membrane",
+        )
+    } else {
+        (
+            "Express in an oxidizing cytoplasm strain (SHuffle / Origami trxB-/gor-) or switch compartment intent to Secreted.",
+            "secreted",
+        )
+    };
     out.push(
         ConstructDiagnosticItemDto::for_chain(
             chain,
@@ -226,10 +239,8 @@ fn append_disulfide_in_cytosolic_diagnostic(
             AuditDiagnosticCode::DisulfideInCytosolic,
             message,
         )
-        .with_remediation(
-            "Express in an oxidizing cytoplasm strain (SHuffle / Origami trxB-/gor-) or switch compartment intent to Secreted.",
-        )
-        .with_action(DiagnosticActionKind::SwitchIntent, "secreted"),
+        .with_remediation(remediation)
+        .with_action(DiagnosticActionKind::SwitchIntent, switch_target),
     );
 }
 

@@ -164,7 +164,7 @@ fn run_wave0_diags(f: &Wave0DiagFixture<'_>) -> Vec<ConstructDiagnosticItemDto> 
         ortholog_ctx: OrthologComplexContext::MonomerOrHomomer,
         biology: f.biology,
         liability_motifs: &[],
-        nglyc_spans: &[],
+        nglyc_sites: &[],
         selenocysteine_positions: &[],
         raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
         quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),

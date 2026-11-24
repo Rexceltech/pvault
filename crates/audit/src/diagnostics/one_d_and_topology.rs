@@ -2,20 +2,22 @@
 //! (`pvault_query::service::audit::diagnostics::one_d_and_topology`).
 
 use super::complex_buffer::ComplexBufferOutcome;
-use super::{AuditDiagnosticCode, OneDDiagnosticsContext, make_chain_pass_diagnostic};
+use super::{
+    AuditDiagnosticCode, ChainDiagnosticsInput, OneDDiagnosticsContext, make_chain_pass_diagnostic,
+};
 use crate::TagCassetteOutcome;
 use crate::chain_eval::{
-    ChainBiologyClass, ComplexStoichiometryKind, CropDecision, LinkerEvalOutcome,
-    StructuredLiabilityMotif,
+    ChainBiologyClass, ClassifiedNglycSite, ComplexStoichiometryKind, CropDecision,
+    LinkerEvalOutcome, StructuredLiabilityMotif,
 };
-use crate::crop_3d::crop_decision_variant_span;
+use crate::crop_3d::{crop_decision_variant_span, is_unpartitionable_multipass_tm_in_cytosolic};
 use crate::dto::{ChainViabilityDto, ConstructDiagnosticItemDto, DiagnosticActionKind};
 use crate::terminal_arch::TerminalArchitecture;
 use pvault_core::biophysics::{
     BufferZoneVerdict, ConstructCompartmentIntent, ConstructDiagnosticCategory,
     ConstructDiagnosticSeverity, DLVO_LOW_CHARGE_HYDROPHILIC_GRAVY_CEILING,
     DLVO_LOW_CHARGE_HYDROPHILIC_SOL_FLOOR, DetectedTerminalTagDto, DisorderSpanProvenance,
-    LinkerClass, MembraneNTermTopology, TopologySpanKind,
+    LinkerClass, MembraneNTermTopology, NglycOccupancyTier, TopologySpanKind,
 };
 use pvault_core::types::{Construct, ConstructPos1, ConstructSpan1, FrameMaskRef};
 
@@ -891,13 +893,21 @@ fn append_chain_tm_diagnostics(
     let cat = ConstructDiagnosticCategory::TopologyAndIntent;
     match (intent, chain.tm_helices) {
         (ConstructCompartmentIntent::Cytosolic, tm) if tm >= 1 => {
-            let rem = if can_crop_tm {
-                format!(
-                    "Crop to soluble ectodomain/cytosolic core ({act_s}..={act_e}) or switch compartment intent to Membrane."
+            let (rem, action_kind, action_payload) = if can_crop_tm {
+                (
+                    format!(
+                        "Crop to soluble ectodomain/cytosolic core ({act_s}..={act_e}) or switch compartment intent to Membrane."
+                    ),
+                    Some(DiagnosticActionKind::CropCore),
+                    crop_payload,
                 )
             } else {
-                "Switch compartment intent to Membrane (detergent/nanodisc) or swap to a soluble backup ortholog."
-                    .to_owned()
+                (
+                    "Switch compartment intent to Membrane (detergent/nanodisc) or swap to a soluble backup ortholog."
+                        .to_owned(),
+                    Some(DiagnosticActionKind::SwitchIntent),
+                    Some("membrane".to_owned()),
+                )
             };
             out.push(
                 ConstructDiagnosticItemDto::for_chain(
@@ -911,10 +921,7 @@ fn append_chain_tm_diagnostics(
                     ),
                 )
                 .with_remediation(rem)
-                .with_opt_action(
-                    can_crop_tm.then_some(DiagnosticActionKind::CropCore),
-                    crop_payload,
-                ),
+                .with_opt_action(action_kind, action_payload),
             );
         }
         (ConstructCompartmentIntent::Secreted, tm) if tm >= 1 => {
@@ -1688,28 +1695,29 @@ fn append_chain_ph74_buffer_diagnostic(
 }
 
 pub(super) fn append_chain_buffer_and_chemical_diagnostics(
-    chain: &ChainViabilityDto,
-    intent: ConstructCompartmentIntent,
-    raw_membrane_n_term_topology: MembraneNTermTopology,
-    stoichiometry: ComplexStoichiometryKind,
-    one_d_ctx: OneDDiagnosticsContext,
-    nglyc_spans: &[ConstructSpan1],
+    input: &ChainDiagnosticsInput<'_>,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
     append_chain_ph74_buffer_diagnostic(
-        chain,
-        stoichiometry,
-        one_d_ctx.complex_buffer_outcome,
+        input.chain,
+        input.stoichiometry,
+        input.one_d_ctx.complex_buffer_outcome,
         out,
     );
 
-    append_cytosolic_protein_sol_diagnostics(chain, intent, one_d_ctx.protein_sol_outcome, out);
-    append_poly_gln_amyloid_diagnostic(chain, one_d_ctx.poly_gln_amyloid_span, out);
+    append_cytosolic_protein_sol_diagnostics(
+        input.chain,
+        input.intent,
+        input.crop_decision,
+        input.one_d_ctx.protein_sol_outcome,
+        out,
+    );
+    append_poly_gln_amyloid_diagnostic(input.chain, input.one_d_ctx.poly_gln_amyloid_span, out);
     append_secreted_nglyc_diagnostics(
-        chain,
-        intent,
-        raw_membrane_n_term_topology,
-        nglyc_spans,
+        input.chain,
+        input.intent,
+        input.raw_membrane_n_term_topology,
+        input.nglyc_sites,
         out,
     );
 }
@@ -1743,55 +1751,81 @@ fn append_poly_gln_amyloid_diagnostic(
     );
 }
 
+fn cytosolic_protein_sol_skip_reason(
+    chain: &ChainViabilityDto,
+    intent: ConstructCompartmentIntent,
+    crop_decision: &CropDecision,
+    protein_sol_outcome: Option<pvault_core::biophysics::ProteinSolEvalOutcome>,
+) -> Option<String> {
+    use pvault_core::biophysics::{
+        PROTEIN_SOL_MIN_RESIDUES, ProteinSolEvalOutcome, SEG_APPLICABILITY_MIN_ENTROPY_BITS,
+    };
+
+    if intent != ConstructCompartmentIntent::Cytosolic {
+        return Some(format!(
+            "Expression intent is '{}' (not Cytosolic); E. coli cell-free Protein-Sol (Hebditch et al., 2017) solubility prediction skipped.",
+            intent.as_str()
+        ));
+    }
+    match protein_sol_outcome {
+        Some(ProteinSolEvalOutcome::SkippedLowComplexity {
+            shannon_entropy_bits,
+        }) => {
+            return Some(format!(
+                "Extreme low-complexity/homopolymer composition (Wootton–Federhen 20-AA Shannon entropy H = {shannon_entropy_bits:.2} bits < {SEG_APPLICABILITY_MIN_ENTROPY_BITS:.2} bits applicability floor); E. coli globular Protein-Sol (Hebditch et al., 2017) solubility prediction skipped."
+            ));
+        }
+        Some(ProteinSolEvalOutcome::SkippedTooShort { canonical_len }) => {
+            return Some(format!(
+                "Mature polypeptide canonical length ({canonical_len} aa) is below the Protein-Sol minimum ({PROTEIN_SOL_MIN_RESIDUES} aa); cytosolic expression solubility prediction skipped."
+            ));
+        }
+        None | Some(ProteinSolEvalOutcome::Scored(_)) => {}
+    }
+    if is_unpartitionable_multipass_tm_in_cytosolic(
+        intent,
+        chain.tm_helices,
+        &chain.soluble_core_crop,
+        crop_decision,
+    ) {
+        return Some(format!(
+            "Multi-pass integral membrane topology ({} α-helical TM spans) is outside the E. coli soluble cytoplasmic applicability domain of Protein-Sol (Hebditch et al., 2017); cytosolic solubility scoring skipped.",
+            chain.tm_helices
+        ));
+    }
+    if chain.protein_sol_score.is_some() {
+        return None;
+    }
+    Some(format!(
+        "Mature polypeptide length ({} aa) is below the Protein-Sol minimum ({PROTEIN_SOL_MIN_RESIDUES} aa); cytosolic expression solubility prediction skipped.",
+        chain.cleavage_profile.mature_len
+    ))
+}
+
 fn append_cytosolic_protein_sol_diagnostics(
     chain: &ChainViabilityDto,
     intent: ConstructCompartmentIntent,
+    crop_decision: &CropDecision,
     protein_sol_outcome: Option<pvault_core::biophysics::ProteinSolEvalOutcome>,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
-    use pvault_core::biophysics::{
-        PROTEIN_SOL_LOW_THRESHOLD, PROTEIN_SOL_MIN_RESIDUES, PROTEIN_SOL_POP_AVG_SCALED,
-        ProteinSolEvalOutcome, SEG_APPLICABILITY_MIN_ENTROPY_BITS,
-    };
+    use pvault_core::biophysics::{PROTEIN_SOL_LOW_THRESHOLD, PROTEIN_SOL_POP_AVG_SCALED};
 
     let cat = ConstructDiagnosticCategory::BufferAndIsoelectric;
-    if intent != ConstructCompartmentIntent::Cytosolic {
+    if let Some(skip_msg) =
+        cytosolic_protein_sol_skip_reason(chain, intent, crop_decision, protein_sol_outcome)
+    {
         out.push(ConstructDiagnosticItemDto::for_chain(
             chain,
             ConstructDiagnosticSeverity::Skipped,
             cat,
             None,
             AuditDiagnosticCode::CytosolicExpressionSolubilitySkipped,
-            format!(
-                "Expression intent is '{}' (not Cytosolic); E. coli cell-free Protein-Sol (Hebditch et al., 2017) solubility prediction skipped.",
-                intent.as_str()
-            ),
+            skip_msg,
         ));
         return;
     }
     let Some(score) = chain.protein_sol_score else {
-        let msg = match protein_sol_outcome {
-            Some(ProteinSolEvalOutcome::SkippedLowComplexity {
-                shannon_entropy_bits,
-            }) => format!(
-                "Extreme low-complexity/homopolymer composition (Wootton–Federhen 20-AA Shannon entropy H = {shannon_entropy_bits:.2} bits < {SEG_APPLICABILITY_MIN_ENTROPY_BITS:.2} bits applicability floor); E. coli globular Protein-Sol (Hebditch et al., 2017) solubility prediction skipped."
-            ),
-            Some(ProteinSolEvalOutcome::SkippedTooShort { canonical_len }) => format!(
-                "Mature polypeptide canonical length ({canonical_len} aa) is below the Protein-Sol minimum ({PROTEIN_SOL_MIN_RESIDUES} aa); cytosolic expression solubility prediction skipped."
-            ),
-            None | Some(ProteinSolEvalOutcome::Scored(_)) => format!(
-                "Mature polypeptide length ({} aa) is below the Protein-Sol minimum ({PROTEIN_SOL_MIN_RESIDUES} aa); cytosolic expression solubility prediction skipped.",
-                chain.cleavage_profile.mature_len
-            ),
-        };
-        out.push(ConstructDiagnosticItemDto::for_chain(
-            chain,
-            ConstructDiagnosticSeverity::Skipped,
-            cat,
-            None,
-            AuditDiagnosticCode::CytosolicExpressionSolubilitySkipped,
-            msg,
-        ));
         return;
     };
 
@@ -1842,7 +1876,7 @@ fn append_cytosolic_protein_sol_diagnostics(
 
 fn append_active_nglyc_outcome(
     chain: &ChainViabilityDto,
-    nglyc_spans: &[ConstructSpan1],
+    nglyc_sites: &[ClassifiedNglycSite],
     tm_gated: bool,
     intent_label: &str,
     remediation: &str,
@@ -1853,7 +1887,21 @@ fn append_active_nglyc_outcome(
     } else {
         "N-linked glycosylation sequon(s) (N-{P}-[ST]-{P})"
     };
-    if let Some(&first_span) = nglyc_spans.first() {
+    if let Some(&first_site) = nglyc_sites.first() {
+        let first_span = first_site.span;
+        let high_cnt = nglyc_sites
+            .iter()
+            .filter(|s| s.tier == NglycOccupancyTier::HighOccupancy)
+            .count();
+        let reduced_cnt = nglyc_sites
+            .iter()
+            .filter(|s| s.tier == NglycOccupancyTier::ReducedOccupancy)
+            .count();
+        let tier_note = if reduced_cnt > 0 {
+            format!(" [{high_cnt} high-occupancy, {reduced_cnt} reduced-occupancy OST tier]")
+        } else {
+            String::new()
+        };
         out.push(
             ConstructDiagnosticItemDto::for_chain(
                 chain,
@@ -1862,8 +1910,8 @@ fn append_active_nglyc_outcome(
                 Some(first_span),
                 AuditDiagnosticCode::SecretedNGlycosylation,
                 format!(
-                    "{} {sequon_desc} active under {intent_label} expression intent (first at {}..={}).",
-                    nglyc_spans.len(),
+                    "{} {sequon_desc} active under {intent_label} expression intent (first at {}..={}){tier_note}.",
+                    nglyc_sites.len(),
                     first_span.start_1based(),
                     first_span.end_1based()
                 ),
@@ -1894,7 +1942,7 @@ fn append_secreted_nglyc_diagnostics(
     chain: &ChainViabilityDto,
     intent: ConstructCompartmentIntent,
     raw_membrane_n_term_topology: MembraneNTermTopology,
-    nglyc_spans: &[ConstructSpan1],
+    nglyc_sites: &[ClassifiedNglycSite],
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
     match intent {
@@ -1910,13 +1958,13 @@ fn append_secreted_nglyc_diagnostics(
                     AuditDiagnosticCode::SecretedNglycSkipped,
                     format!(
                         "Transmembrane N-linked glycosylation orientation is indeterminate under Secreted intent (equal K+R positive-inside counts without signal peptide); abstaining from lumenal vs. cytosolic sequon assignment ({} TM-cleared N-X-[S/T] motif(s)).",
-                        nglyc_spans.len()
+                        nglyc_sites.len()
                     ),
                 ));
             } else {
                 append_active_nglyc_outcome(
                     chain,
-                    nglyc_spans,
+                    nglyc_sites,
                     chain.tm_helices > 0,
                     "Secreted",
                     "Treat with EndoH/PNGaseF or mutate Asn->Gln if glycan heterogeneity impedes crystallization.",
@@ -1934,13 +1982,13 @@ fn append_secreted_nglyc_diagnostics(
                     AuditDiagnosticCode::SecretedNglycSkipped,
                     format!(
                         "Membrane N-linked glycosylation orientation is indeterminate (equal K+R positive-inside counts or 0 TM helices without signal peptide); abstaining from lumenal vs. cytosolic sequon assignment ({} TM-cleared N-X-[S/T] motif(s)).",
-                        nglyc_spans.len()
+                        nglyc_sites.len()
                     ),
                 ));
             } else {
                 append_active_nglyc_outcome(
                     chain,
-                    nglyc_spans,
+                    nglyc_sites,
                     true,
                     "Membrane",
                     "Treat with EndoH/PNGaseF, express in GnTI- (HEK293S) cells, or mutate exposed Asn->Gln if glycan heterogeneity impedes structural characterization.",
@@ -1958,7 +2006,7 @@ fn append_secreted_nglyc_diagnostics(
                 format!(
                     "Expression intent is '{}' (not Secreted/Membrane); eukaryotic ER/Golgi N-linked glycosylation sequon check skipped ({} N-X-[S/T] motif(s) inactive).",
                     intent.as_str(),
-                    nglyc_spans.len()
+                    nglyc_sites.len()
                 ),
             ));
         }

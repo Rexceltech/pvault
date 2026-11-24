@@ -258,7 +258,7 @@ fn wave4b_1_secreted_high_gravy_uses_secretory_remediation_never_cytosolic_sumo(
         ortholog_ctx: OrthologComplexContext::MonomerOrHomomer,
         biology: derive_test_biology_class(&chain),
         liability_motifs: &[],
-        nglyc_spans: &[],
+        nglyc_sites: &[],
         selenocysteine_positions: &[],
         raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
         quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
@@ -923,15 +923,15 @@ fn wave4b_3_secreted_type1_tm_nglyc_and_cys_parity_exclude_cytoplasmic_tail() {
     };
     let partitioned = partition_chain_motifs(&matched, &ctx);
     assert_eq!(
-        partitioned.nglyc_spans.len(),
+        partitioned.nglyc_sites.len(),
         1,
         "Only the lumenal ectodomain N-glyc should fire; cytoplasmic C-tail sequons must be excluded: {:?}",
-        partitioned.nglyc_spans
+        partitioned.nglyc_sites
     );
     assert!(
-        partitioned.nglyc_spans[0].start_1based() < 91,
+        partitioned.nglyc_sites[0].span.start_1based() < 91,
         "Detected N-glyc must lie in ectodomain (< 91), got {:?}",
-        partitioned.nglyc_spans[0]
+        partitioned.nglyc_sites[0]
     );
 
     // End-to-end Secreted audit on this Type I TM chain must suppress ODD_CYSTEINE_COUNT_SECRETED
@@ -1251,7 +1251,7 @@ fn wave4b_r1_long_idr_secreted_crop_preserves_native_sp() {
         ortholog_ctx: OrthologComplexContext::MonomerOrHomomer,
         biology: derive_test_biology_class(&chain),
         liability_motifs: &[],
-        nglyc_spans: &[],
+        nglyc_sites: &[],
         selenocysteine_positions: &[],
         raw_membrane_n_term_topology: MembraneNTermTopology::LumenalOrPeriplasmicOutside,
         quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),

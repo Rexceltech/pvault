@@ -8,12 +8,15 @@ use super::{ChainEvolutionaryAnd3dExtras, PrecomputedChainSpine, SingleChainAudi
 use crate::dto::{ChainSurfaceAuditDto, CofactorAnnotationDto, CofactorProvenance};
 use crate::projection::AtomConstructProjection;
 use pvault_core::biophysics::{
-    BiophysicsSummaryDto, CleavageMatureProfileDto, ConstructCompartmentIntent,
-    MembraneNTermTopology, SolubleCoreCropDto, TopologySpanDto, TopologySpanKind,
+    BiophysicsSummaryDto, CleavageMatureProfileDto, ConstructCompartmentIntent, CoreAnchorKind,
+    MembraneNTermTopology, Nglyc3dLocalFold, Nglyc3dStericEvidence, NglycOccupancyTier,
+    NglycOstSiteInput, SolubleCoreCropDto, TopologySpanDto, TopologySpanKind,
+    classify_nglyc_disulfide_proximity, classify_nglyc_ost_site,
     is_extreme_low_complexity_homopolymer, is_within_tm_clearance_1based,
 };
 use pvault_core::types::{
     CofactorCode, ConstructPos1, ConstructSpan1, PfamObligateCofactor, PolypeptideSlice, Residue,
+    canonicalize_polymer_gap_runs,
 };
 use pvault_query::service::discovery::PrecomputedCluster3d;
 
@@ -199,10 +202,18 @@ impl StructuredLiabilityMotif {
     }
 }
 
+/// Classified canonical `N-{P}-[ST]-{P}` glycosylation site carrying its published ER OST
+/// occupancy tier (`INV-W2A-NGLYC-OST-6`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ClassifiedNglycSite {
+    pub(crate) span: ConstructSpan1,
+    pub(crate) tier: NglycOccupancyTier,
+}
+
 pub(crate) struct PartitionedChainMotifs {
     pub(crate) liability_motifs: Vec<StructuredLiabilityMotif>,
     pub(crate) cofactors: Vec<CofactorAnnotationDto>,
-    pub(crate) nglyc_spans: Vec<ConstructSpan1>,
+    pub(crate) nglyc_sites: Vec<ClassifiedNglycSite>,
 }
 
 pub(crate) struct ContextualMotifContext<'a> {
@@ -470,17 +481,43 @@ pub(super) fn partition_and_merge_chain_motifs(
         .surface_audit
         .as_ref()
         .map_or(&[][..], |s| s.metal_coordinated_residues.as_slice());
-    let mut disulfide_bonded_residues: Vec<ConstructPos1> =
-        evo_3d.surface_audit.as_ref().map_or_else(Vec::new, |s| {
-            let mut v = Vec::with_capacity(s.disulfide_pairs.len() * 2);
-            for p in &s.disulfide_pairs {
-                v.push(p.res_i_1based);
-                v.push(p.res_j_1based);
+    // INV-W2A-NGLYC-OST-6 / INV-1.3: assemble untruncated covalent 3D disulfide-bonded Cys
+    // positions from `spine.core.anchors` (`usize::MAX` cap), `spine.interchain_disulfide_mask`,
+    // and `surface_audit.disulfide_pairs` so >16-disulfide glycoproteins (e.g., EGFR) never
+    // silently drop bridges beyond `MAX_REPORTED_CYS_AUDIT_ENTRIES = 16`.
+    let mut disulfide_bonded_residues: Vec<ConstructPos1> = Vec::new();
+    for anchor in &input.spine.core.anchors {
+        if anchor.kind == CoreAnchorKind::DisulfideBridge {
+            if let Some(p1) = ConstructPos1::new(anchor.core_start_pos()) {
+                disulfide_bonded_residues.push(p1);
             }
-            v.sort_unstable();
-            v.dedup();
-            v
-        });
+            if let Some(p2) = ConstructPos1::new(anchor.core_end_pos()) {
+                disulfide_bonded_residues.push(p2);
+            }
+        }
+    }
+    for (idx, &is_ss) in input
+        .spine
+        .interchain_disulfide_mask
+        .as_bool_slice()
+        .iter()
+        .enumerate()
+    {
+        if is_ss
+            && let Ok(pos1) = u16::try_from(idx.saturating_add(1))
+            && let Some(p) = ConstructPos1::new(pos1)
+        {
+            disulfide_bonded_residues.push(p);
+        }
+    }
+    if let Some(s) = evo_3d.surface_audit.as_ref() {
+        for p in &s.disulfide_pairs {
+            disulfide_bonded_residues.push(p.res_i_1based);
+            disulfide_bonded_residues.push(p.res_j_1based);
+        }
+    }
+    disulfide_bonded_residues.sort_unstable();
+    disulfide_bonded_residues.dedup();
     disulfide_bonded_residues.shrink_to_fit();
     let verified_3d_cofactors = if evo_3d.extra_verified_3d_cofactors.is_empty() {
         input.spine.verified_3d_cofactors.as_slice()
@@ -613,61 +650,156 @@ pub(super) fn is_position_lumenal_extracellular(
     }
 }
 
-fn scan_unconditional_nglyc_spans(
-    residues: &[Residue],
-    topology_spans: &[TopologySpanDto],
-    sp_cleavage_pos: Option<ConstructPos1>,
-    mature_span: Option<ConstructSpan1>,
-    intent: ConstructCompartmentIntent,
-    raw_membrane_n_term_topology: MembraneNTermTopology,
-) -> Vec<ConstructSpan1> {
+/// Evaluates single-residue outward upper-hemisphere $10.0\text{ \AA}$ `HSE-up` (Hamelryck 2005)
+/// directly on `atoms` for one modeled sequon `Asn` (`O(N)`, zero heap allocation).
+fn compute_single_residue_hse_up(
+    atoms: &[pvault_3d::nerf::BackboneResidueAtoms],
+    a_idx: usize,
+) -> Option<u8> {
+    let ca_i = atoms.get(a_idx)?.ca;
+    if !ca_i.iter().all(|c| c.is_finite()) {
+        return None;
+    }
+    let u_i = pvault_3d::hse::compute_outward_sidechain_unit_vector(atoms, a_idx);
+    if !u_i.iter().all(|c| c.is_finite()) {
+        return None;
+    }
+    let mut up = 0u8;
+    for (j, atom_j) in atoms.iter().enumerate() {
+        if j == a_idx {
+            continue;
+        }
+        let ca_j = atom_j.ca;
+        if !ca_j.iter().all(|c| c.is_finite()) {
+            continue;
+        }
+        let dx = ca_j[0] - ca_i[0];
+        let dy = ca_j[1] - ca_i[1];
+        let dz = ca_j[2] - ca_i[2];
+        if dx * dx + dy * dy + dz * dz <= 100.0 && dx * u_i[0] + dy * u_i[1] + dz * u_i[2] >= 0.0 {
+            up = up.saturating_add(1);
+        }
+    }
+    Some(up)
+}
+
+fn resolve_sequon_3d_steric_evidence(
+    ctx: &ContextualMotifContext<'_>,
+    asn_q0: usize,
+    asn_pos_1based: u16,
+    sorted_disulfide_u16: &[u16],
+    canon_gaps: &[pvault_3d::PolymerGapRun],
+) -> Nglyc3dStericEvidence {
+    let Some(atoms) = ctx.atoms0 else {
+        return Nglyc3dStericEvidence::Unmodeled1d;
+    };
+    let seq_len = ctx.construct_slice.residues().len();
+    let a_idx = if let Some(proj) = ctx.projection {
+        proj.construct_to_atom_usize(asn_q0)
+    } else {
+        (atoms.len() == seq_len).then_some(asn_q0)
+    };
+    let Some(a_idx) = a_idx else {
+        return Nglyc3dStericEvidence::Unmodeled1d;
+    };
+    let Some(hse_up) = compute_single_residue_hse_up(atoms, a_idx) else {
+        return Nglyc3dStericEvidence::Unmodeled1d;
+    };
+    let local_fold = if pvault_3d::hse::is_helical_or_sheet_core_with_gaps(atoms, a_idx, canon_gaps)
+    {
+        Nglyc3dLocalFold::SecondaryStructureCore
+    } else {
+        Nglyc3dLocalFold::CoilOrTurn
+    };
+    let disulfide_proximity =
+        classify_nglyc_disulfide_proximity(asn_pos_1based, sorted_disulfide_u16);
+    Nglyc3dStericEvidence::Modeled3d {
+        hse_up,
+        local_fold,
+        disulfide_proximity,
+    }
+}
+
+fn scan_classified_nglyc_sites(ctx: &ContextualMotifContext<'_>) -> Vec<ClassifiedNglycSite> {
+    let residues = ctx.construct_slice.residues();
     let (mature_s0, mature_e0) =
-        resolve_mature_post_sp_slice_bounds(residues.len(), sp_cleavage_pos, mature_span);
-    let mut tm_spans: Vec<(u16, u16)> = topology_spans
-        .iter()
-        .filter(|sp| sp.kind == TopologySpanKind::TransmembraneHelix)
-        .map(|sp| (sp.span.start_1based(), sp.span.end_1based()))
-        .collect();
-    tm_spans.sort_unstable();
+        resolve_mature_post_sp_slice_bounds(residues.len(), ctx.sp_cleavage_pos, ctx.mature_span);
+    let tm_spans = sorted_tm_spans_from_topology(ctx.topology_spans);
     let enforce_lumenal_side = matches!(
-        intent,
+        ctx.intent,
         ConstructCompartmentIntent::Membrane | ConstructCompartmentIntent::Secreted
     ) && !tm_spans.is_empty()
-        && raw_membrane_n_term_topology != MembraneNTermTopology::Indeterminate;
+        && ctx.raw_membrane_n_term_topology != MembraneNTermTopology::Indeterminate;
+    let seq_len_u16 = u16::try_from(residues.len()).unwrap_or(u16::MAX);
+    // INV-W4C-CARGO-NORM-1: compute C-terminal distance relative to tag-stripped cargo boundary.
+    let cargo_c_end_1based = ctx
+        .target_core_bounds
+        .or(ctx.mature_span)
+        .map_or(seq_len_u16, |sp| sp.end_1based());
+    let mut sorted_ss_u16: Vec<u16> = ctx
+        .disulfide_bonded_residues
+        .iter()
+        .map(|p| p.get())
+        .collect();
+    sorted_ss_u16.sort_unstable();
+    sorted_ss_u16.dedup();
+    let canon_gaps = ctx
+        .atoms0
+        .map(|atoms| canonicalize_polymer_gap_runs(ctx.gap_runs, atoms.len()));
+    let canon_gaps_slice = canon_gaps.as_deref().unwrap_or(&[]);
 
-    let mut spans = Vec::new();
+    let mut sites = Vec::new();
     for (rel_i, w) in residues[mature_s0..mature_e0].windows(4).enumerate() {
         if w[0] == Residue::N
             && w[1] != Residue::P
             && matches!(w[2], Residue::S | Residue::T)
             && w[3] != Residue::P
         {
-            let Ok(start_1based) = u16::try_from(mature_s0 + rel_i + 1) else {
+            let asn_q0 = mature_s0 + rel_i;
+            let Ok(start_1based) = u16::try_from(asn_q0 + 1) else {
                 continue;
             };
             let end_1based = start_1based.saturating_add(3);
             let Some(cand_span) = ConstructSpan1::from_raw_1based(start_1based, end_1based) else {
                 continue;
             };
-            let in_sp = topology_spans.iter().any(|sp| {
+            let in_sp = ctx.topology_spans.iter().any(|sp| {
                 sp.kind == TopologySpanKind::SignalPeptide && sp.span.overlaps(cand_span)
             });
-            if in_sp || is_within_tm_clearance_1based(start_1based, topology_spans) {
+            if in_sp || is_within_tm_clearance_1based(start_1based, ctx.topology_spans) {
                 continue;
             }
             if enforce_lumenal_side
                 && !is_position_lumenal_extracellular(
                     start_1based,
                     &tm_spans,
-                    raw_membrane_n_term_topology,
+                    ctx.raw_membrane_n_term_topology,
                 )
             {
                 continue;
             }
-            spans.push(cand_span);
+            let steric_3d = resolve_sequon_3d_steric_evidence(
+                ctx,
+                asn_q0,
+                start_1based,
+                &sorted_ss_u16,
+                canon_gaps_slice,
+            );
+            let tier = classify_nglyc_ost_site(NglycOstSiteInput {
+                x_res: w[1],
+                st_res: w[2],
+                c_term_dist_aa: cargo_c_end_1based.saturating_sub(start_1based),
+                steric_3d,
+            });
+            if tier.is_ost_accessible() {
+                sites.push(ClassifiedNglycSite {
+                    span: cand_span,
+                    tier,
+                });
+            }
         }
     }
-    spans
+    sites
 }
 
 /// Builds sorted 1-based `(start, end)` `TransmembraneHelix` intervals from `topology_spans`.
@@ -861,14 +993,7 @@ pub(crate) fn partition_chain_motifs(
     let residues = ctx.construct_slice.residues();
     let seg_low_complexity_cargo =
         is_extreme_low_complexity_homopolymer(resolve_seg_cargo_slice(ctx));
-    let nglyc_spans = scan_unconditional_nglyc_spans(
-        residues,
-        ctx.topology_spans,
-        ctx.sp_cleavage_pos,
-        ctx.mature_span,
-        ctx.intent,
-        ctx.raw_membrane_n_term_topology,
-    );
+    let nglyc_sites = scan_classified_nglyc_sites(ctx);
     let mut ploop_spans: Vec<[u16; 2]> = Vec::new();
     let mut dssp_states: Option<Vec<pvault_core::types::SecondaryStructure>> = None;
 
@@ -960,7 +1085,7 @@ pub(crate) fn partition_chain_motifs(
     PartitionedChainMotifs {
         liability_motifs,
         cofactors,
-        nglyc_spans,
+        nglyc_sites,
     }
 }
 

@@ -1235,7 +1235,7 @@ fn run_idr_diags(
         ortholog_ctx: crate::diagnostics::OrthologComplexContext::MonomerOrHomomer,
         biology: super::fixtures::derive_test_biology_class(ch),
         liability_motifs: &[],
-        nglyc_spans: &[],
+        nglyc_sites: &[],
         quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
         post_sp_cys_count: 0,
         clade_outcome: &clade_outcome,

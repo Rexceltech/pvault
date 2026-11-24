@@ -287,7 +287,7 @@ fn d2_5_and_d2_6_serp_non_globular_abstention_and_pross_colloidal_charge_filter(
         ortholog_ctx: OrthologComplexContext::MonomerOrHomomer,
         biology: derive_test_biology_class(&chain),
         liability_motifs: &[],
-        nglyc_spans: &[],
+        nglyc_sites: &[],
         selenocysteine_positions: &[],
         raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
         quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
@@ -373,11 +373,12 @@ fn d2_8_membrane_nglyc_lumenal_side_and_nilsson_12aa_clearance() {
         has_cytochrome_c_pdom: false,
     };
     let part = partition_chain_motifs(&[], &ctx_mem);
+    let spans: Vec<ConstructSpan1> = part.nglyc_sites.iter().map(|s| s.span).collect();
     assert_eq!(
-        part.nglyc_spans,
+        spans,
         vec![cspan(40, 43)],
         "Only lumenal >=12-aa-cleared sequon 40..=43 must survive Membrane filtering: {:?}",
-        part.nglyc_spans
+        part.nglyc_sites
     );
 }
 

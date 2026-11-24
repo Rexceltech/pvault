@@ -841,7 +841,7 @@ fn lane1b_req6_multimer_low_net_charge_cross_ref_reconciliation() {
         },
         biology: derive_test_biology_class(&ch_pep),
         liability_motifs: &[],
-        nglyc_spans: &[],
+        nglyc_sites: &[],
         selenocysteine_positions: &[],
         raw_membrane_n_term_topology: pvault_core::biophysics::MembraneNTermTopology::Indeterminate,
         quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),

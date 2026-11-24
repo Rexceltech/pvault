@@ -7,8 +7,9 @@ use super::super::coiled_coil_hmm::{
 use super::super::{KYTE_DOOLITTLE_TENTHS_32, Residue};
 use super::topology::{
     SEG_IDR_WINDOW, SEG20_ENTROPY_DELTA_Q10, SEG20_LOG2_N, SEG20_LOW_COMPLEXITY_THRESHOLD_Q10,
-    SEG20_MIN_CANONICAL_RESIDUES, visit_hessa_tm_spans_residues,
+    SEG20_MIN_CANONICAL_RESIDUES, hessa_segment_dg_kcal, visit_hessa_tm_spans_residues,
 };
+use super::topology_luts::{HESSA_TM_MAX_LEN, HESSA_TM_MIN_LEN};
 use crate::types::ConstructSpan1;
 use serde::{Deserialize, Serialize};
 
@@ -276,6 +277,76 @@ pub(super) fn append_tm_topology_spans(
             });
         }
     });
+}
+
+/// Finds the minimum Hessa et al. (2007) $\Delta G_{\text{app}}$ (`kcal/mol`) `19..=23`-aa
+/// window within `[allowed_start_1based..=allowed_end_1based]` that overlaps the candidate 1-based
+/// interval `[cand_start_1based..=cand_end_1based]` by at least `min_overlap_aa` residues.
+///
+/// Returns `(best_span, best_dg_kcal)` breaking ties deterministically by earliest start then
+/// shortest length, without altering `Section 6` `count_tm_helices_19` parity.
+#[must_use]
+pub fn best_hessa_window_dg_kcal_overlapping(
+    residues: &[Residue],
+    cand_span: ConstructSpan1,
+    allowed_bounds: ConstructSpan1,
+    min_overlap_aa: usize,
+) -> Option<(ConstructSpan1, f32)> {
+    let seq_len = residues.len().min(usize::from(u16::MAX));
+    if seq_len < HESSA_TM_MIN_LEN {
+        return None;
+    }
+    let allow_s0 = usize::from(allowed_bounds.start_1based().saturating_sub(1)).min(seq_len);
+    let allow_e0 = usize::from(allowed_bounds.end_1based()).min(seq_len);
+    if allow_e0.saturating_sub(allow_s0) < HESSA_TM_MIN_LEN {
+        return None;
+    }
+    let cand_s0 = usize::from(cand_span.start_1based().saturating_sub(1)).min(seq_len);
+    let cand_e0 = usize::from(cand_span.end_1based()).min(seq_len);
+    let req_ov = min_overlap_aa.max(1);
+    let scan_s0 = cand_s0
+        .saturating_sub(HESSA_TM_MAX_LEN.saturating_sub(req_ov))
+        .max(allow_s0);
+    let scan_max_s0 = cand_e0
+        .saturating_sub(req_ov)
+        .min(allow_e0.saturating_sub(HESSA_TM_MIN_LEN));
+    if scan_s0 > scan_max_s0 {
+        return None;
+    }
+    let mut best: Option<(ConstructSpan1, f32)> = None;
+    for s0 in scan_s0..=scan_max_s0 {
+        let max_len = HESSA_TM_MAX_LEN.min(allow_e0 - s0);
+        for len in HESSA_TM_MIN_LEN..=max_len {
+            let e0 = s0 + len;
+            let ov_lo = s0.max(cand_s0);
+            let ov_hi = e0.min(cand_e0);
+            if ov_hi.saturating_sub(ov_lo) < req_ov {
+                continue;
+            }
+            let Some(dg_kcal) = hessa_segment_dg_kcal(&residues[s0..e0]) else {
+                continue;
+            };
+            let (Ok(s1), Ok(e1)) = (u16::try_from(s0 + 1), u16::try_from(e0)) else {
+                continue;
+            };
+            let Some(span) = ConstructSpan1::from_raw_1based(s1, e1) else {
+                continue;
+            };
+            let is_better =
+                best.is_none_or(|(best_sp, best_dg)| match dg_kcal.total_cmp(&best_dg) {
+                    core::cmp::Ordering::Less => true,
+                    core::cmp::Ordering::Equal => {
+                        (span.start_1based(), span.len_u16())
+                            < (best_sp.start_1based(), best_sp.len_u16())
+                    }
+                    core::cmp::Ordering::Greater => false,
+                });
+            if is_better {
+                best = Some((span, dg_kcal));
+            }
+        }
+    }
+    best
 }
 
 pub(super) fn append_coiled_coil_topology_spans(
