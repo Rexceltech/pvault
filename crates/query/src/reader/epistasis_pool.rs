@@ -757,6 +757,16 @@ fn finalize_pooled_profile_and_table(
         },
     )
     .with_gemme_from_flat_msa(spec.flat_msa, spec.n_rows);
+    let hoisted = if total_neff >= pvault_core::epistasis::MIN_EPISTASIS_PAIRWISE_NEFF {
+        hoisted.with_potts_from_flat_msa(
+            spec.flat_msa,
+            spec.n_rows,
+            spec.top_k,
+            pvault_core::epistasis::PottsSolverConfig::default(),
+        )
+    } else {
+        hoisted
+    };
 
     (clade_profile, hoisted)
 }

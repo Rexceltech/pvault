@@ -12,15 +12,19 @@
 /// Binary wire magic for [`HoistedClusterEpistasisTable`] (`"PVEP"`, `INV-WIRE-PVEP-SPARSE-1`).
 pub const WIRE_MAGIC_EPISTASIS: [u8; 4] = *b"PVEP";
 
-/// Binary wire format version (`3`) for `PVEP` payloads (`INV-WIRE-PVEP-SPARSE-1`).
-pub const WIRE_VERSION_EPISTASIS: u8 = 3;
+/// Binary wire format version (`4`) for `PVEP` payloads (`INV-WIRE-PVEP-SPARSE-1`).
+pub const WIRE_VERSION_EPISTASIS: u8 = 4;
 
-/// Fixed byte length of the `PVEP` v3 binary wire header (`48 bytes`, naturally 8-byte aligned).
+/// Fixed byte length of the `PVEP` v4 binary wire header (`48 bytes`, naturally 8-byte aligned).
 pub const PVEP_HEADER_BYTES: usize = 48;
 
 /// Header flag bit (`0x01`) indicating presence of the `c_len * 20 * 4 B` `dms_delta_e_epistatic`
-/// section immediately following `dms_delta_e` in a `PVEP` v3 payload.
+/// section immediately following `dms_delta_e` in a `PVEP` v4 payload.
 pub const PVEP_FLAG_HAS_EPISTATIC_DMS: u8 = 0x01;
+
+/// Header flag bit (`0x02`) indicating presence of the `4 B` `potts_pseudocount_lambda` (`f32`)
+/// and `n_potts_cols * 2 B` `potts_active_cols` (`[u16]`) sections in a `PVEP` v4 payload.
+pub const PVEP_FLAG_HAS_POTTS_ACTIVE_COLS: u8 = 0x02;
 
 /// Canonical gap sentinel byte (`20`) used across flat row-major MSA buffers
 /// (`0..20` = canonical `Residue`, `20` = gap or normalized non-canonical residue).
@@ -172,6 +176,7 @@ mod gemme;
 mod indel_hmm;
 mod msa_mi;
 mod parsers;
+mod potts;
 mod pvep_wire;
 
 pub use self::contacts_csr::*;
@@ -184,6 +189,7 @@ pub use self::indel_hmm::{
 };
 pub use self::msa_mi::*;
 pub use self::parsers::*;
+pub use self::potts::*;
 pub use self::pvep_wire::*;
 
 #[cfg(test)]

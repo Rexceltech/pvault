@@ -47,6 +47,9 @@ impl HoistedTableCladeExt for HoistedClusterEpistasisTable {
             max_active_cols,
             top_k,
         );
+        if self.potts_model().is_some() {
+            self.upgrade_epistasis_report_with_potts(top_k);
+        }
     }
 }
 
@@ -390,7 +393,17 @@ fn build_hoisted_epistasis_table_inner<S: VaultStorage>(
     let table = if flat_msa.is_empty() {
         table
     } else {
-        table.with_gemme_from_flat_msa(&flat_msa, sampled_rows)
+        let table = table.with_gemme_from_flat_msa(&flat_msa, sampled_rows);
+        if spec.clade_profile.neff >= MIN_EPISTASIS_PAIRWISE_NEFF {
+            table.with_potts_from_flat_msa(
+                &flat_msa,
+                sampled_rows,
+                spec.top_k,
+                PottsSolverConfig::default(),
+            )
+        } else {
+            table
+        }
     };
     Ok(table)
 }
@@ -1664,6 +1677,89 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_potts_recompute_epistasis_report_preserves_direct_coupling_ranking()
+    -> anyhow::Result<()> {
+        // Build a synthetic Stockholm cluster with >= 160 diverse rows (so Ekeberg Neff >= 64)
+        // containing a 3-node Markov chain A(0) - B(5) - C(10) embedded in 20 columns.
+        let mut sto =
+            String::from("# STOCKHOLM 1.0\n#=GF ID PottsMarkovCluster\n#=GF AC PF90200.1\n");
+        let mut rng: u64 = 0x517C_C1B7_2722_0A95;
+        let alphabet = *b"ACDEFGHIKLMNPQRSTVWY";
+        let mut next_u64 = || {
+            rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = rng;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+        for i in 0..180usize {
+            let mut row = [b'A'; 20];
+            for slot in &mut row {
+                *slot = alphabet[(next_u64() % 20) as usize];
+            }
+            let a_idx = (next_u64() % 4) as usize;
+            let b_idx = if (next_u64() % 100) < 90 {
+                a_idx
+            } else {
+                (a_idx + 1 + (next_u64() % 3) as usize) % 4
+            };
+            let c_idx = if (next_u64() % 100) < 90 {
+                b_idx
+            } else {
+                (b_idx + 1 + (next_u64() % 3) as usize) % 4
+            };
+            row[0] = alphabet[a_idx];
+            row[5] = alphabet[b_idx];
+            row[10] = alphabet[c_idx];
+            let seq = std::str::from_utf8(&row)?;
+            let _ = writeln!(sto, "P{i:03} {seq}");
+        }
+        sto.push_str("//\n");
+
+        let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+        let tmp = tempfile::tempdir()?;
+        let vault_path = tmp.path().join("potts_markov.pvault");
+        writer.finish(&vault_path)?;
+
+        let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
+        let cid = ClusterId::new(0).ok_or_else(|| anyhow::anyhow!("cid0"))?;
+        let clade = reader.compute_filtered_column_profile(cid, None)?;
+        let mut hoisted = reader.build_hoisted_epistasis_table(cid, &clade, None, None)?;
+
+        assert!(
+            hoisted.effective_neff >= 64.0,
+            "Expected Neff >= 64, got {}",
+            hoisted.effective_neff
+        );
+        assert!(
+            hoisted.potts_regime().is_solved(),
+            "Expected solved Potts regime on deep Markov cluster, got {:?}",
+            hoisted.potts_regime()
+        );
+        let initial_top2: Vec<(usize, usize)> = hoisted.epistasis_report.top_couplings[..2]
+            .iter()
+            .map(|p| (p.col_i.as_usize(), p.col_j.as_usize()))
+            .collect();
+        assert!(
+            initial_top2.contains(&(0, 5)) && initial_top2.contains(&(5, 10)),
+            "Initial Potts-upgraded top-2 must be (0,5) and (5,10), got {initial_top2:?}"
+        );
+
+        // Recompute epistasis report (e.g. after 3D contact-map attachment): Potts ranking must be preserved!
+        hoisted.recompute_epistasis_report(&clade, 20, 16);
+        let recomputed_top2: Vec<(usize, usize)> = hoisted.epistasis_report.top_couplings[..2]
+            .iter()
+            .map(|p| (p.col_i.as_usize(), p.col_j.as_usize()))
+            .collect();
+        assert!(
+            recomputed_top2.contains(&(0, 5)) && recomputed_top2.contains(&(5, 10)),
+            "recompute_epistasis_report must preserve Potts top-2 direct contacts, got {recomputed_top2:?}"
+        );
         Ok(())
     }
 }

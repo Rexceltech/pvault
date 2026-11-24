@@ -663,9 +663,9 @@ fn test_pvep_v2_apc_csr_roundtrip_depth_gate_and_fail_closed_validation() {
         0.0
     );
 
-    // 3. Fail-closed validation: version 1/2, negative effective_neff, NaN effective_neff, non-zero reserved
+    // 3. Fail-closed validation: version 2/3, negative effective_neff, NaN effective_neff, invalid potts_regime / n_potts_cols
     let mut bad_ver = wire.clone();
-    bad_ver[4] = 2;
+    bad_ver[4] = 3;
     assert!(HoistedClusterEpistasisTable::decode_wire_bytes(&bad_ver).is_err());
 
     let mut bad_neff_neg = wire.clone();
@@ -676,9 +676,13 @@ fn test_pvep_v2_apc_csr_roundtrip_depth_gate_and_fail_closed_validation() {
     bad_neff_nan[40..44].copy_from_slice(&f32::NAN.to_le_bytes());
     assert!(HoistedClusterEpistasisTable::decode_wire_bytes(&bad_neff_nan).is_err());
 
-    let mut bad_reserved = wire.clone();
-    bad_reserved[46..48].copy_from_slice(&1u16.to_le_bytes());
-    assert!(HoistedClusterEpistasisTable::decode_wire_bytes(&bad_reserved).is_err());
+    let mut bad_potts_regime = wire.clone();
+    bad_potts_regime[46] = 0;
+    assert!(HoistedClusterEpistasisTable::decode_wire_bytes(&bad_potts_regime).is_err());
+
+    let mut bad_n_potts_cols = wire.clone();
+    bad_n_potts_cols[47] = 2;
+    assert!(HoistedClusterEpistasisTable::decode_wire_bytes(&bad_n_potts_cols).is_err());
 
     // 4. Fail-closed CSR validation directly
     let bad_csr_oob = HoistedColumn3dContacts {
@@ -2669,7 +2673,7 @@ fn test_pvep_v3_gemme_roundtrip_bitmask_parity_and_fail_closed() {
     assert!(HoistedClusterEpistasisTable::decode_wire_bytes(&bad_model).is_err());
 
     let mut bad_flags = wire.clone();
-    bad_flags[45] = 0x03;
+    bad_flags[45] = 0x04;
     assert!(HoistedClusterEpistasisTable::decode_wire_bytes(&bad_flags).is_err());
 
     // Finite (total = +3e38, epi = -3e38) whose difference overflows to +Inf must fail closed
@@ -2685,4 +2689,425 @@ fn test_pvep_v3_gemme_roundtrip_bitmask_parity_and_fail_closed() {
     let mut bad_nan = wire.clone();
     bad_nan[epi_off..epi_off + 4].copy_from_slice(&f32::NAN.to_le_bytes());
     assert!(HoistedClusterEpistasisTable::decode_wire_bytes(&bad_nan).is_err());
+}
+
+/// Deterministic helper building a 12-column, `n_rows`-row Markov chain A(0)-B(4)-C(8) MSA
+/// with bitmasks and `HoistedClusterEpistasisTable` for Potts + `PVEP` v4 integration tests.
+fn build_potts_markov_hoisted_table(
+    n_rows: usize,
+    effective_neff: f32,
+    apc_init: ApcMiInitMode,
+) -> (Vec<Residue>, Vec<u8>, HoistedClusterEpistasisTable) {
+    let c_len = 12usize;
+    let mut flat = vec![0u8; n_rows * c_len];
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next_u64 = || {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+    for r in 0..n_rows {
+        let row = &mut flat[r * c_len..(r + 1) * c_len];
+        for slot in row.iter_mut() {
+            *slot = (next_u64() % 4) as u8;
+        }
+        let a_st = (next_u64() % 4) as u8;
+        let b_st = if (next_u64() % 100) < 88 {
+            a_st
+        } else {
+            (a_st + 1 + (next_u64() % 3) as u8) % 4
+        };
+        let c_st = if (next_u64() % 100) < 88 {
+            b_st
+        } else {
+            (b_st + 1 + (next_u64() % 3) as u8) % 4
+        };
+        row[0] = a_st;
+        row[4] = b_st;
+        row[8] = c_st;
+    }
+
+    let centroid = vec![Residue::A; c_len];
+    let mut masks = vec![[SampledRowBitmask::default(); 21]; c_len];
+    for r in 0..n_rows {
+        for c in 0..c_len {
+            let aa = usize::from(flat[r * c_len + c]);
+            if aa < 20 {
+                masks[c][aa].set(r);
+                masks[c][NON_GAP_BITMASK_SLOT].set(r);
+            }
+        }
+    }
+
+    let seed_report = ColumnEpistasisReport {
+        cluster_id: ClusterId::new(1).expect("cid"),
+        evaluated_seqs: u32::try_from(n_rows).expect("rows"),
+        active_columns: u16::try_from(c_len).expect("c_len"),
+        coordinate_frame: EpistasisCoordinateFrame::Centroid,
+        top_couplings: vec![
+            // Seed a known 3D distance on (0, 4) to verify preservation across Potts upgrade
+            ColumnEpistasisCoupling {
+                col_i: EpistasisColIndex::from_centroid_col0(CentroidCol0::ZERO),
+                col_j: EpistasisColIndex::from_centroid_col0(CentroidCol0::new(4).expect("col4")),
+                mi_apc_bits: 0.4,
+                raw_mi_bits: 0.6,
+                distance_angstroms: Some(5.25),
+            },
+        ],
+    };
+
+    let dms = synthetic_dirichlet_for_flat_msa(&centroid, &flat, n_rows, effective_neff);
+    let table = HoistedClusterEpistasisTable::from_input(HoistedEpistasisBuildInput {
+        centroid_residues: centroid.clone(),
+        sampled_rows: u16::try_from(n_rows).expect("rows"),
+        effective_neff,
+        col_residue_masks: masks,
+        dms_delta_e: dms,
+        ultraconserved_flags: vec![false; c_len],
+        dominant_residues: centroid.clone(),
+        epistasis_report: seed_report,
+        apc_init,
+    });
+    (centroid, flat, table)
+}
+
+#[test]
+fn test_potts_hoisted_table_bitmask_parity_and_contact_upgrade_both_apc_modes() {
+    for apc_init in [
+        ApcMiInitMode::ComputeIfDeep,
+        ApcMiInitMode::DeferUntilGatingResolved,
+    ] {
+        let (_centroid, flat, base) = build_potts_markov_hoisted_table(256, 128.0, apc_init);
+        let cfg = PottsSolverConfig::default();
+        let from_flat = base.clone().with_potts_from_flat_msa(&flat, 256, 16, cfg);
+        let from_bm = base.with_potts_from_bitmasks(16, cfg);
+
+        assert!(from_flat.potts_regime().is_solved());
+        assert_eq!(from_flat.potts_regime(), from_bm.potts_regime());
+        assert_eq!(from_flat, from_bm);
+
+        let top_potts = from_flat.top_potts_direct_couplings(3, 2);
+        assert_eq!(top_potts.len(), 2);
+        let potts_pairs: Vec<(usize, usize)> = top_potts
+            .iter()
+            .map(|p| (p.col_i.as_usize(), p.col_j.as_usize()))
+            .collect();
+        assert!(
+            potts_pairs.contains(&(0, 4)) && potts_pairs.contains(&(4, 8)),
+            "apc_init={apc_init:?}: Potts top-2 direct contacts must be (0,4) and (4,8), got {potts_pairs:?}"
+        );
+
+        // Upgraded epistasis_report.top_couplings must rank (0,4) and (4,8) at top,
+        // emit positive MI_APC even under DeferUntilGatingResolved, and preserve 5.25 A on (0,4).
+        let report_pairs = &from_flat.epistasis_report.top_couplings;
+        assert!(report_pairs.len() >= 2);
+        let top2: Vec<(usize, usize)> = report_pairs[..2]
+            .iter()
+            .map(|p| (usize::from(p.col_i.raw()), usize::from(p.col_j.raw())))
+            .collect();
+        assert!(top2.contains(&(0, 4)) && top2.contains(&(4, 8)));
+        for p in &report_pairs[..2] {
+            assert!(
+                p.raw_mi_bits > 0.1 && p.mi_apc_bits > 0.1,
+                "Expected positive MI/APC on upgraded direct contact under {apc_init:?}: {p:?}"
+            );
+        }
+        let pair_04 = report_pairs
+            .iter()
+            .find(|p| p.col_i.raw() == 0 && p.col_j.raw() == 4)
+            .expect("pair (0,4) present");
+        assert_eq!(pair_04.distance_angstroms, Some(5.25));
+    }
+}
+
+#[test]
+fn test_pvep_v4_potts_roundtrip_and_lazy_decode() {
+    // 1. Round-trip for AbstainedLowNeff, ForcePrimalCholesky (even when R < 2/3 D), and DualWoodbury (lambda=0.8)
+    let (_c_low, flat_low, base_low) =
+        build_potts_markov_hoisted_table(80, 32.0, ApcMiInitMode::ComputeIfDeep);
+    let abstained =
+        base_low.with_potts_from_flat_msa(&flat_low, 80, 16, PottsSolverConfig::default());
+    assert_eq!(
+        abstained.potts_regime(),
+        PottsSolverRegime::AbstainedLowNeff
+    );
+    let wire_abstained = abstained.encode_wire_bytes();
+    assert_eq!(wire_abstained[4], WIRE_VERSION_EPISTASIS);
+    assert_eq!(
+        wire_abstained[46],
+        PottsSolverRegime::AbstainedLowNeff as u8
+    );
+    assert_eq!(wire_abstained[47], 0);
+    let dec_abstained = HoistedClusterEpistasisTable::decode_wire_bytes(&wire_abstained)
+        .expect("decode abstained PVEP v4");
+    assert_eq!(dec_abstained, abstained);
+    assert!(dec_abstained.potts_model().is_none());
+
+    // Forced Primal when R (= 81) < 2/3 D (= 160) must round-trip as PrimalCholesky!
+    let (_c_hi, flat_hi, base_hi) =
+        build_potts_markov_hoisted_table(80, 128.0, ApcMiInitMode::ComputeIfDeep);
+    let primal = base_hi.clone().with_potts_from_flat_msa(
+        &flat_hi,
+        80,
+        16,
+        PottsSolverConfig {
+            pseudocount_lambda: 0.5,
+            max_active_cols: MAX_POTTS_ACTIVE_COLS,
+            backend: PottsSolverBackend::ForcePrimalCholesky,
+        },
+    );
+    assert_eq!(primal.potts_regime(), PottsSolverRegime::PrimalCholesky);
+    let wire_primal = primal.encode_wire_bytes();
+    let dec_primal =
+        HoistedClusterEpistasisTable::decode_wire_bytes(&wire_primal).expect("decode primal");
+    assert_eq!(dec_primal.potts_regime(), PottsSolverRegime::PrimalCholesky);
+    assert_eq!(dec_primal, primal);
+    assert!(dec_primal.potts_model().is_some());
+    assert_eq!(dec_primal.potts_regime(), PottsSolverRegime::PrimalCholesky);
+
+    // DualWoodbury with non-default lambda = 0.8 + lazy solve preservation
+    let dual = base_hi.clone().with_potts_from_flat_msa(
+        &flat_hi,
+        80,
+        16,
+        PottsSolverConfig {
+            pseudocount_lambda: 0.8,
+            max_active_cols: MAX_POTTS_ACTIVE_COLS,
+            backend: PottsSolverBackend::ForceDualWoodbury,
+        },
+    );
+    assert_eq!(dual.potts_regime(), PottsSolverRegime::DualWoodbury);
+    let wire_dual = dual.encode_wire_bytes();
+    assert_eq!(
+        wire_dual[45] & PVEP_FLAG_HAS_POTTS_ACTIVE_COLS,
+        PVEP_FLAG_HAS_POTTS_ACTIVE_COLS
+    );
+    let dec_dual =
+        HoistedClusterEpistasisTable::decode_wire_bytes(&wire_dual).expect("decode dual");
+    assert_eq!(dec_dual.potts_regime(), PottsSolverRegime::DualWoodbury);
+    assert_eq!(dec_dual.potts_wire_metadata(), dual.potts_wire_metadata());
+    assert_eq!(dec_dual, dual);
+    assert_eq!(
+        dec_dual
+            .potts_model()
+            .expect("lazy resolved")
+            .pseudocount_lambda(),
+        0.8
+    );
+
+    // 2. with_potts_from_flat_msa n_rows != sampled_rows abstention, with_effective_neff downgrade,
+    //    and encode_wire_bytes self-consistency after post-hoist pub field mutation
+    let mismatched = base_hi.clone().with_potts_from_flat_msa(
+        &flat_hi[..(40 * 12)],
+        40,
+        16,
+        PottsSolverConfig::default(),
+    );
+    assert_eq!(
+        mismatched.potts_regime(),
+        PottsSolverRegime::AbstainedLowNeff
+    );
+
+    let downgraded = dual.clone().with_effective_neff(63.9);
+    assert_eq!(
+        downgraded.potts_regime(),
+        PottsSolverRegime::AbstainedLowNeff
+    );
+    assert!(downgraded.potts_model().is_none());
+
+    let mut mutated_pub = dual.clone();
+    mutated_pub.effective_neff = 10.0;
+    let wire_mut = mutated_pub.encode_wire_bytes();
+    let dec_mut = HoistedClusterEpistasisTable::decode_wire_bytes(&wire_mut)
+        .expect("mutated effective_neff must still encode self-consistently");
+    assert_eq!(dec_mut.potts_regime(), PottsSolverRegime::AbstainedLowNeff);
+
+    let mut mutated_rows = dual;
+    mutated_rows.sampled_rows = 1;
+    let wire_rows = mutated_rows.encode_wire_bytes();
+    let dec_rows = HoistedClusterEpistasisTable::decode_wire_bytes(&wire_rows)
+        .expect("mutated sampled_rows must still encode self-consistently");
+    assert_eq!(dec_rows.potts_regime(), PottsSolverRegime::AbstainedLowNeff);
+}
+
+#[test]
+fn test_pvep_v4_potts_fail_closed_guards() {
+    let (_c_low, flat_low, base_low) =
+        build_potts_markov_hoisted_table(80, 32.0, ApcMiInitMode::ComputeIfDeep);
+    let wire_abstained = base_low
+        .with_potts_from_flat_msa(&flat_low, 80, 16, PottsSolverConfig::default())
+        .encode_wire_bytes();
+
+    let (_c_hi, flat_hi, base_hi) =
+        build_potts_markov_hoisted_table(80, 128.0, ApcMiInitMode::ComputeIfDeep);
+    let dual = base_hi.clone().with_potts_from_flat_msa(
+        &flat_hi,
+        80,
+        16,
+        PottsSolverConfig {
+            pseudocount_lambda: 0.8,
+            max_active_cols: MAX_POTTS_ACTIVE_COLS,
+            backend: PottsSolverBackend::ForceDualWoodbury,
+        },
+    );
+    let wire_dual = dual.encode_wire_bytes();
+
+    // (a) Invalid potts_regime discriminant
+    let mut bad_regime = wire_dual.clone();
+    bad_regime[46] = 99;
+    assert!(HoistedClusterEpistasisTable::decode_wire_bytes(&bad_regime).is_err());
+
+    // Exact section offsets matching PVEP v4 descending alignment layout
+    let c_len = usize::from(u16::from_le_bytes([wire_dual[12], wire_dual[13]]));
+    let words_per_mask = usize::from(u16::from_le_bytes([wire_dual[14], wire_dual[15]]));
+    let nnz_masks =
+        u32::from_le_bytes([wire_dual[16], wire_dual[17], wire_dual[18], wire_dual[19]]) as usize;
+    let n_contacts =
+        u32::from_le_bytes([wire_dual[20], wire_dual[21], wire_dual[22], wire_dual[23]]) as usize;
+    let n_couplings = usize::from(u16::from_le_bytes([wire_dual[24], wire_dual[25]]));
+    let has_epi = (wire_dual[45] & PVEP_FLAG_HAS_EPISTATIC_DMS) != 0;
+    let n_potts = usize::from(wire_dual[47]);
+    let lambda_off = PVEP_HEADER_BYTES
+        + nnz_masks * words_per_mask * 8
+        + c_len * 20 * 4
+        + if has_epi { c_len * 20 * 4 } else { 0 }
+        + c_len * 4
+        + (c_len + 1) * 4
+        + n_couplings * 12;
+    let cols_off = lambda_off + 4 + nnz_masks * 2 + n_contacts * 2 + n_couplings * 4;
+
+    // (b) Sub-floor lambda (< 0.01)
+    let mut bad_lambda = wire_dual.clone();
+    bad_lambda[lambda_off..lambda_off + 4].copy_from_slice(&(0.005f32).to_le_bytes());
+    assert!(HoistedClusterEpistasisTable::decode_wire_bytes(&bad_lambda).is_err());
+
+    // (c) Unsorted potts_active_cols
+    let mut bad_cols_order = wire_dual.clone();
+    bad_cols_order[cols_off..cols_off + 2].copy_from_slice(&5u16.to_le_bytes());
+    bad_cols_order[cols_off + 2..cols_off + 4].copy_from_slice(&2u16.to_le_bytes());
+    assert!(HoistedClusterEpistasisTable::decode_wire_bytes(&bad_cols_order).is_err());
+
+    // (d) Out-of-bounds potts_active_cols (>= c_len = 12)
+    let mut bad_cols_oob = wire_dual.clone();
+    let last_col_off = cols_off + (n_potts - 1) * 2;
+    bad_cols_oob[last_col_off..last_col_off + 2].copy_from_slice(&12u16.to_le_bytes());
+    assert!(HoistedClusterEpistasisTable::decode_wire_bytes(&bad_cols_oob).is_err());
+
+    // (e) Solved potts_regime with effective_neff < 64.0 (header bytes 40..44)
+    let mut bad_neff = wire_dual.clone();
+    bad_neff[40..44].copy_from_slice(&(32.0f32).to_le_bytes());
+    assert!(HoistedClusterEpistasisTable::decode_wire_bytes(&bad_neff).is_err());
+
+    // (f) Overlapping AA bitmasks on the same row bit for an active column (corrupted wire)
+    let mut bad_overlap = wire_dual;
+    let slot0_start = PVEP_HEADER_BYTES;
+    let slot1_start = PVEP_HEADER_BYTES + words_per_mask * 8;
+    let word0 = bad_overlap[slot0_start..slot0_start + 8].to_vec();
+    bad_overlap[slot1_start..slot1_start + 8].copy_from_slice(&word0);
+    assert!(
+        HoistedClusterEpistasisTable::decode_wire_bytes(&bad_overlap).is_err(),
+        "Overlapping AA bitmasks on active column must fail closed at decode_wire_bytes"
+    );
+
+    // (i) fitness_model = PottsDirectCoupling with Abstained regime must fail closed
+    let mut bad_fm = wire_abstained;
+    bad_fm[44] = EpistaticFitnessModel::PottsDirectCoupling as u8;
+    assert!(HoistedClusterEpistasisTable::decode_wire_bytes(&bad_fm).is_err());
+    let _ = (dual, base_hi);
+}
+
+/// Splices a forged `Solved` Potts header (`DualWoodbury`, `lambda=0.5`, `active_cols=[0,4]`)
+/// onto an abstained `PVEP` v4 wire payload to test fail-closed bitmask-support decode rejection.
+fn forge_solved_potts_on_abstained_wire(mut wire: Vec<u8>, c_len: usize) -> Vec<u8> {
+    let nnz = u32::from_le_bytes([wire[16], wire[17], wire[18], wire[19]]) as usize;
+    let words = usize::from(u16::from_le_bytes([wire[14], wire[15]]));
+    let n_contacts = u32::from_le_bytes([wire[20], wire[21], wire[22], wire[23]]) as usize;
+    let n_couplings = usize::from(u16::from_le_bytes([wire[24], wire[25]]));
+    wire[45] |= PVEP_FLAG_HAS_POTTS_ACTIVE_COLS;
+    wire[46] = PottsSolverRegime::DualWoodbury as u8;
+    wire[47] = 2;
+    let lambda_off = PVEP_HEADER_BYTES
+        + nnz * words * 8
+        + c_len * 20 * 4
+        + c_len * 4
+        + (c_len + 1) * 4
+        + n_couplings * 12;
+    let cols_off = lambda_off + nnz * 2 + n_contacts * 2 + n_couplings * 4;
+    let mut forged = Vec::with_capacity(wire.len() + 8);
+    forged.extend_from_slice(&wire[..lambda_off]);
+    forged.extend_from_slice(&0.5f32.to_le_bytes());
+    forged.extend_from_slice(&wire[lambda_off..cols_off]);
+    forged.extend_from_slice(&0u16.to_le_bytes());
+    forged.extend_from_slice(&4u16.to_le_bytes());
+    forged.extend_from_slice(&wire[cols_off..]);
+    forged
+}
+
+#[test]
+fn test_pvep_v4_potts_bitmask_support_fail_closed_guards() {
+    let (_c_hi, flat_hi, base_hi) =
+        build_potts_markov_hoisted_table(80, 128.0, ApcMiInitMode::ComputeIfDeep);
+    let dual = base_hi.clone().with_potts_from_flat_msa(
+        &flat_hi,
+        80,
+        16,
+        PottsSolverConfig {
+            pseudocount_lambda: 0.8,
+            max_active_cols: MAX_POTTS_ACTIVE_COLS,
+            backend: PottsSolverBackend::ForceDualWoodbury,
+        },
+    );
+    let wire_dual = dual.encode_wire_bytes();
+    let c_len = usize::from(u16::from_le_bytes([wire_dual[12], wire_dual[13]]));
+    let words_per_mask = usize::from(u16::from_le_bytes([wire_dual[14], wire_dual[15]]));
+    let nnz_masks =
+        u32::from_le_bytes([wire_dual[16], wire_dual[17], wire_dual[18], wire_dual[19]]) as usize;
+
+    // (g) All active columns monomorphic (< 2 polymorphic active columns)
+    let mut bad_mono = dual;
+    for col_masks in &mut bad_mono.col_residue_masks {
+        for slot in col_masks.iter_mut().take(20).skip(1) {
+            *slot = SampledRowBitmask::default();
+        }
+    }
+    let mono_wire = bad_mono.encode_wire_bytes();
+    let dec_bad_mono =
+        HoistedClusterEpistasisTable::decode_wire_bytes(&mono_wire).expect("self-consistent");
+    assert!(!dec_bad_mono.potts_regime().is_solved());
+
+    let forged_mono = forge_solved_potts_on_abstained_wire(mono_wire, c_len);
+    assert!(
+        HoistedClusterEpistasisTable::decode_wire_bytes(&forged_mono).is_err(),
+        "Monomorphic active columns must fail closed at decode_wire_bytes"
+    );
+
+    // (h) Bits set only at row indices >= sampled_rows (monomorphic on active rows 0..sampled_rows;
+    //     sampled_rows is at header bytes 6..8)
+    let mut bad_tail_bits = wire_dual;
+    bad_tail_bits[6..8].copy_from_slice(&2u16.to_le_bytes());
+    for slot_idx in 0..nnz_masks {
+        let s_off = PVEP_HEADER_BYTES + slot_idx * words_per_mask * 8;
+        let mut w0 =
+            u64::from_le_bytes(bad_tail_bits[s_off..s_off + 8].try_into().expect("8 bytes"));
+        w0 &= !0b11u64;
+        bad_tail_bits[s_off..s_off + 8].copy_from_slice(&w0.to_le_bytes());
+    }
+    assert!(
+        HoistedClusterEpistasisTable::decode_wire_bytes(&bad_tail_bits).is_err(),
+        "Tail bits >= sampled_rows must not fool polymorphism check"
+    );
+
+    // (j) has_potts_cols set when nnz_masks == 0 must fail closed
+    let mut zero_masks_table = base_hi;
+    zero_masks_table
+        .col_residue_masks
+        .fill([SampledRowBitmask::default(); 21]);
+    let forged_zero_nnz =
+        forge_solved_potts_on_abstained_wire(zero_masks_table.encode_wire_bytes(), c_len);
+    assert!(
+        HoistedClusterEpistasisTable::decode_wire_bytes(&forged_zero_nnz).is_err(),
+        "PVEP v4 with has_potts_cols and nnz_masks == 0 must fail closed"
+    );
 }

@@ -3,14 +3,18 @@
 use super::contacts_csr::{EpistasisGatingMode, HoistedColumn3dContacts};
 use super::evaluator::{
     ApcBackgroundState, ColumnEpistasisCoupling, ColumnEpistasisReport, EpistasisCoordinateFrame,
-    HoistedClusterEpistasisTable,
+    HoistedClusterEpistasisTable, PottsTableState,
 };
 use super::indel_hmm::{ColumnInsertionCounts, hoist_column_indel_profiles};
 use super::msa_mi::{SampledRowBitmask, compute_apc_marginals_and_coupled_pairs_from_bitmasks};
+use super::potts::{
+    MAX_POTTS_ACTIVE_COLS, MIN_POTTS_ACTIVE_COLS, MIN_POTTS_PSEUDOCOUNT_LAMBDA, PottsSolverRegime,
+    validate_active_cols_bitmask_support,
+};
 use super::{
     EpistaticFitnessModel, MAX_EPISTASIS_SAMPLED_ROWS, MIN_EPISTASIS_PAIRWISE_NEFF,
-    PVEP_FLAG_HAS_EPISTATIC_DMS, PVEP_HEADER_BYTES, PVEP_INS_COUNTS_SLOT,
-    SAMPLED_ROW_BITMASK_WORDS, WIRE_MAGIC_EPISTASIS, WIRE_VERSION_EPISTASIS,
+    PVEP_FLAG_HAS_EPISTATIC_DMS, PVEP_FLAG_HAS_POTTS_ACTIVE_COLS, PVEP_HEADER_BYTES,
+    PVEP_INS_COUNTS_SLOT, SAMPLED_ROW_BITMASK_WORDS, WIRE_MAGIC_EPISTASIS, WIRE_VERSION_EPISTASIS,
 };
 use crate::types::{CentroidCol0, ClusterId, Residue};
 
@@ -22,7 +26,10 @@ struct PvepEncodeHeaderFields {
     n_contacts: u32,
     mean_apc_mi: f32,
     cutoff_angstroms: f32,
+    fitness_model: EpistaticFitnessModel,
     flags: u8,
+    potts_regime: PottsSolverRegime,
+    n_potts_cols: u8,
 }
 
 struct PvepEncodeSections<'a> {
@@ -30,6 +37,8 @@ struct PvepEncodeSections<'a> {
     sparse_cols: &'a [u16],
     sparse_slots: &'a [u8],
     has_epistatic_dms: bool,
+    potts_lambda: Option<f32>,
+    potts_active_cols: &'a [u16],
     col_apc_marginal: &'a [f32],
     contact_offsets: &'a [u32],
     contact_neighbors: &'a [u16],
@@ -89,55 +98,130 @@ impl HoistedClusterEpistasisTable {
             _ => (&[][..], &[][..], 0.0f32),
         };
         let n_contacts = contact_neighbors.len() as u32;
-        let couplings = &self.epistasis_report.top_couplings;
-        let n_couplings = couplings.len() as u16;
+        let n_couplings = self.epistasis_report.top_couplings.len() as u16;
         let has_epistatic_dms = c_len > 0 && self.dms_delta_e_epistatic.len() == c_len;
-        let flags = if has_epistatic_dms {
-            PVEP_FLAG_HAS_EPISTATIC_DMS
+        let neff_clean = if self.effective_neff.is_finite() && self.effective_neff >= 0.0 {
+            self.effective_neff
         } else {
-            0
+            0.0
         };
-        let epi_bytes = if has_epistatic_dms { c_len * 20 * 4 } else { 0 };
-
-        let total_bytes = PVEP_HEADER_BYTES
-            + sparse_words.len() * 8
-            + c_len * 20 * 4
-            + epi_bytes
-            + c_len * 4
-            + (c_len + 1) * 4
-            + usize::from(n_couplings) * 12
-            + sparse_cols.len() * 2
-            + contact_neighbors.len() * 2
-            + usize::from(n_couplings) * 4
-            + sparse_slots.len()
-            + c_len * 3;
-
-        let mut out = Vec::with_capacity(total_bytes);
-        self.write_pvep_header(
-            &mut out,
-            PvepEncodeHeaderFields {
+        let (potts_regime, potts_active_cols, potts_lambda) = self
+            .resolve_encodable_potts_wire_state(
+                c_len,
                 sampled_rows,
-                words_per_mask: words_per_mask as u16,
+                words_per_mask,
                 nnz_masks,
-                n_contacts,
-                mean_apc_mi,
-                cutoff_angstroms,
-                flags,
-            },
-        );
-        self.write_pvep_aligned_sections(
-            &mut out,
-            &PvepEncodeSections {
-                sparse_words: &sparse_words,
-                sparse_cols: &sparse_cols,
-                sparse_slots: &sparse_slots,
-                has_epistatic_dms,
-                col_apc_marginal,
-                contact_offsets,
-                contact_neighbors,
-            },
-        );
+                neff_clean,
+            );
+        let has_potts_cols = !potts_active_cols.is_empty();
+        let fitness_model =
+            self.resolve_encodable_fitness_model(c_len, has_epistatic_dms, has_potts_cols);
+        let flags = (u8::from(has_epistatic_dms) * PVEP_FLAG_HAS_EPISTATIC_DMS)
+            | (u8::from(has_potts_cols) * PVEP_FLAG_HAS_POTTS_ACTIVE_COLS);
+
+        let hdr = PvepEncodeHeaderFields {
+            sampled_rows,
+            words_per_mask: words_per_mask as u16,
+            nnz_masks,
+            n_contacts,
+            mean_apc_mi,
+            cutoff_angstroms,
+            fitness_model,
+            flags,
+            potts_regime,
+            n_potts_cols: potts_active_cols.len() as u8,
+        };
+        let sections = PvepEncodeSections {
+            sparse_words: &sparse_words,
+            sparse_cols: &sparse_cols,
+            sparse_slots: &sparse_slots,
+            has_epistatic_dms,
+            potts_lambda,
+            potts_active_cols,
+            col_apc_marginal,
+            contact_offsets,
+            contact_neighbors,
+        };
+        let total_bytes = estimate_pvep_encoded_bytes(c_len, usize::from(n_couplings), &sections);
+        let mut out = Vec::with_capacity(total_bytes);
+        self.write_pvep_header(&mut out, hdr);
+        self.write_pvep_aligned_sections(&mut out, &sections);
         out
+    }
+
+    fn resolve_encodable_potts_wire_state(
+        &self,
+        c_len: usize,
+        sampled_rows: u16,
+        words_per_mask: usize,
+        nnz_masks: u32,
+        neff_clean: f32,
+    ) -> (PottsSolverRegime, &[u16], Option<f32>) {
+        if let Some((regime, cols, lambda)) = self.potts_wire_metadata() {
+            let valid_preconditions = regime.is_solved()
+                && c_len >= MIN_POTTS_ACTIVE_COLS
+                && sampled_rows >= 2
+                && words_per_mask >= 1
+                && nnz_masks > 0
+                && neff_clean >= MIN_EPISTASIS_PAIRWISE_NEFF
+                && lambda.is_finite()
+                && (MIN_POTTS_PSEUDOCOUNT_LAMBDA..1.0).contains(&lambda)
+                && (MIN_POTTS_ACTIVE_COLS..=MAX_POTTS_ACTIVE_COLS).contains(&cols.len())
+                && self.col_residue_masks.len() == c_len
+                && validate_active_cols_bitmask_support(
+                    &self.col_residue_masks,
+                    usize::from(sampled_rows),
+                    cols,
+                )
+                .is_ok();
+            if valid_preconditions {
+                return (regime, cols, Some(lambda));
+            }
+            return (PottsSolverRegime::AbstainedLowNeff, &[], None);
+        }
+        let abstained = self.potts_regime();
+        let clean_regime = if abstained.is_solved() {
+            PottsSolverRegime::AbstainedLowNeff
+        } else {
+            abstained
+        };
+        (clean_regime, &[], None)
+    }
+
+    fn resolve_encodable_fitness_model(
+        &self,
+        c_len: usize,
+        has_epistatic_dms: bool,
+        has_potts_cols: bool,
+    ) -> EpistaticFitnessModel {
+        match self.fitness_model {
+            EpistaticFitnessModel::IndependentDirichlet => {
+                EpistaticFitnessModel::IndependentDirichlet
+            }
+            EpistaticFitnessModel::GemmeTraceAndMinDist => {
+                if c_len >= 2 && has_epistatic_dms {
+                    EpistaticFitnessModel::GemmeTraceAndMinDist
+                } else {
+                    EpistaticFitnessModel::IndependentDirichlet
+                }
+            }
+            EpistaticFitnessModel::PottsDirectCoupling => {
+                if c_len >= 2 && !has_epistatic_dms && has_potts_cols {
+                    EpistaticFitnessModel::PottsDirectCoupling
+                } else {
+                    EpistaticFitnessModel::IndependentDirichlet
+                }
+            }
+            EpistaticFitnessModel::GemmePlusPottsEnsemble => {
+                if c_len >= 2 && has_epistatic_dms && has_potts_cols {
+                    EpistaticFitnessModel::GemmePlusPottsEnsemble
+                } else if c_len >= 2 && has_epistatic_dms {
+                    EpistaticFitnessModel::GemmeTraceAndMinDist
+                } else {
+                    EpistaticFitnessModel::IndependentDirichlet
+                }
+            }
+        }
     }
 
     #[expect(
@@ -204,9 +288,10 @@ impl HoistedClusterEpistasisTable {
             0.0
         };
         out.extend_from_slice(&neff_clean.to_le_bytes());
-        out.push(self.fitness_model as u8);
+        out.push(hdr.fitness_model as u8);
         out.push(hdr.flags);
-        out.extend_from_slice(&0u16.to_le_bytes());
+        out.push(hdr.potts_regime as u8);
+        out.push(hdr.n_potts_cols);
         debug_assert_eq!(out.len(), PVEP_HEADER_BYTES);
     }
 
@@ -253,6 +338,9 @@ impl HoistedClusterEpistasisTable {
             out.extend_from_slice(&c.mi_apc_bits.to_le_bytes());
             out.extend_from_slice(&c.distance_angstroms.unwrap_or(f32::NAN).to_le_bytes());
         }
+        if let Some(lambda) = sections.potts_lambda {
+            out.extend_from_slice(&lambda.to_le_bytes());
+        }
         for &col_idx in sections.sparse_cols {
             out.extend_from_slice(&col_idx.to_le_bytes());
         }
@@ -262,6 +350,9 @@ impl HoistedClusterEpistasisTable {
         for c in couplings {
             out.extend_from_slice(&c.col_i.raw().to_le_bytes());
             out.extend_from_slice(&c.col_j.raw().to_le_bytes());
+        }
+        for &col_idx in sections.potts_active_cols {
+            out.extend_from_slice(&col_idx.to_le_bytes());
         }
         out.extend_from_slice(sections.sparse_slots);
         for &r in &self.centroid_residues {
@@ -296,22 +387,19 @@ impl HoistedClusterEpistasisTable {
         } = decode_pvep_f32_and_offsets(bytes, hdr.c_len, hdr.has_epistatic_dms, &mut cursor)?;
         let couplings_f32_start = cursor;
         cursor += hdr.n_couplings * 12;
+        let potts_pseudocount_lambda = decode_pvep_potts_lambda(bytes, &hdr, &mut cursor)?;
         let sparse_cols_start = cursor;
         cursor += hdr.nnz_masks * 2;
 
-        let mut contact_neighbors = Vec::with_capacity(hdr.n_contacts);
-        for _ in 0..hdr.n_contacts {
-            contact_neighbors.push(read_u16_le(bytes, cursor));
-            cursor += 2;
-        }
+        let contact_neighbors = decode_pvep_u16_vec(bytes, hdr.n_contacts, &mut cursor);
         let couplings_cols_start = cursor;
         cursor += hdr.n_couplings * 4;
+        let potts_active_cols = decode_pvep_potts_active_cols(bytes, &hdr, &mut cursor)?;
         let sparse_slots_start = cursor;
         cursor += hdr.nnz_masks;
 
         let (centroid_residues, dominant_residues, ultraconserved_flags) =
             decode_pvep_residue_flags(bytes, hdr.c_len, cursor);
-
         let (col_residue_masks, col_ins_counts) = decode_pvep_sparse_masks(
             bytes,
             &hdr,
@@ -319,36 +407,20 @@ impl HoistedClusterEpistasisTable {
             sparse_cols_start,
             sparse_slots_start,
         )?;
+        let potts_state = build_decoded_potts_state(
+            &hdr,
+            &col_residue_masks,
+            potts_pseudocount_lambda,
+            potts_active_cols,
+        )?;
         let top_couplings = decode_pvep_couplings(
             bytes,
             hdr.n_couplings,
             couplings_f32_start,
             couplings_cols_start,
         )?;
-        let csr_table = HoistedColumn3dContacts {
-            offsets: contact_offsets,
-            neighbors: contact_neighbors,
-            cutoff_angstroms: hdr.cutoff_angstroms,
-        };
-        csr_table.validate(hdr.c_len)?;
-        let (contacts_3d, apc_background) = match hdr.gating_mode {
-            EpistasisGatingMode::Contact3dGated => {
-                (Some(csr_table), ApcBackgroundState::Uncomputed)
-            }
-            EpistasisGatingMode::ApcBackgroundCorrected => {
-                let apc_state = if hdr.effective_neff >= MIN_EPISTASIS_PAIRWISE_NEFF {
-                    ApcBackgroundState::Computed {
-                        col_apc_marginal,
-                        mean_apc_mi: hdr.mean_apc_mi,
-                        apc_coupled_pairs: (hdr.n_contacts > 0).then_some(csr_table),
-                    }
-                } else {
-                    ApcBackgroundState::Uncomputed
-                };
-                (None, apc_state)
-            }
-        };
-
+        let (contacts_3d, apc_background) =
+            decode_pvep_gating_state(&hdr, contact_offsets, contact_neighbors, col_apc_marginal)?;
         let col_indel_profile = hoist_column_indel_profiles(
             &centroid_residues,
             &col_residue_masks,
@@ -381,14 +453,129 @@ impl HoistedClusterEpistasisTable {
             contacts_3d,
             apc_background,
             apc_coupled_mi_bits: super::evaluator::ApcEdgeMiCache(None),
+            potts_state,
         })
     }
+}
+
+fn estimate_pvep_encoded_bytes(
+    c_len: usize,
+    n_couplings: usize,
+    sections: &PvepEncodeSections<'_>,
+) -> usize {
+    let epi_bytes = if sections.has_epistatic_dms {
+        c_len * 20 * 4
+    } else {
+        0
+    };
+    let potts_f32_bytes = if sections.potts_lambda.is_some() {
+        4
+    } else {
+        0
+    };
+    PVEP_HEADER_BYTES
+        + sections.sparse_words.len() * 8
+        + c_len * 20 * 4
+        + epi_bytes
+        + c_len * 4
+        + (c_len + 1) * 4
+        + n_couplings * 12
+        + potts_f32_bytes
+        + sections.sparse_cols.len() * 2
+        + sections.contact_neighbors.len() * 2
+        + n_couplings * 4
+        + sections.potts_active_cols.len() * 2
+        + sections.sparse_slots.len()
+        + c_len * 3
+}
+
+fn decode_pvep_potts_lambda(
+    bytes: &[u8],
+    hdr: &ParsedPvepHeader,
+    cursor: &mut usize,
+) -> anyhow::Result<Option<f32>> {
+    if !hdr.has_potts_cols {
+        return Ok(None);
+    }
+    let lam = read_f32_le(bytes, *cursor);
+    *cursor += 4;
+    if !lam.is_finite() || !(MIN_POTTS_PSEUDOCOUNT_LAMBDA..1.0).contains(&lam) {
+        anyhow::bail!(
+            "PVEP potts_pseudocount_lambda {lam} outside admissible [{MIN_POTTS_PSEUDOCOUNT_LAMBDA}, 1.0)"
+        );
+    }
+    Ok(Some(lam))
+}
+
+fn decode_pvep_u16_vec(bytes: &[u8], count: usize, cursor: &mut usize) -> Vec<u16> {
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        out.push(read_u16_le(bytes, *cursor));
+        *cursor += 2;
+    }
+    out
+}
+
+fn build_decoded_potts_state(
+    hdr: &ParsedPvepHeader,
+    col_residue_masks: &[[SampledRowBitmask; 21]],
+    potts_pseudocount_lambda: Option<f32>,
+    potts_active_cols: Vec<u16>,
+) -> anyhow::Result<PottsTableState> {
+    if let Some(lam) = potts_pseudocount_lambda {
+        validate_active_cols_bitmask_support(
+            col_residue_masks,
+            usize::from(hdr.sampled_rows),
+            &potts_active_cols,
+        )
+        .map_err(|msg| anyhow::anyhow!("PVEP Potts active-column support check failed: {msg}"))?;
+        Ok(PottsTableState::DeferredFromWire {
+            regime: hdr.potts_regime,
+            active_cols: potts_active_cols,
+            pseudocount_lambda: lam,
+            resolved: std::sync::OnceLock::new(),
+        })
+    } else {
+        Ok(PottsTableState::Abstained(hdr.potts_regime))
+    }
+}
+
+fn decode_pvep_gating_state(
+    hdr: &ParsedPvepHeader,
+    contact_offsets: Vec<u32>,
+    contact_neighbors: Vec<u16>,
+    col_apc_marginal: Vec<f32>,
+) -> anyhow::Result<(Option<HoistedColumn3dContacts>, ApcBackgroundState)> {
+    let csr_table = HoistedColumn3dContacts {
+        offsets: contact_offsets,
+        neighbors: contact_neighbors,
+        cutoff_angstroms: hdr.cutoff_angstroms,
+    };
+    csr_table.validate(hdr.c_len)?;
+    Ok(match hdr.gating_mode {
+        EpistasisGatingMode::Contact3dGated => (Some(csr_table), ApcBackgroundState::Uncomputed),
+        EpistasisGatingMode::ApcBackgroundCorrected => {
+            let apc_state = if hdr.effective_neff >= MIN_EPISTASIS_PAIRWISE_NEFF {
+                ApcBackgroundState::Computed {
+                    col_apc_marginal,
+                    mean_apc_mi: hdr.mean_apc_mi,
+                    apc_coupled_pairs: (hdr.n_contacts > 0).then_some(csr_table),
+                }
+            } else {
+                ApcBackgroundState::Uncomputed
+            };
+            (None, apc_state)
+        }
+    })
 }
 
 struct ParsedPvepHeader {
     gating_mode: EpistasisGatingMode,
     fitness_model: EpistaticFitnessModel,
     has_epistatic_dms: bool,
+    has_potts_cols: bool,
+    potts_regime: PottsSolverRegime,
+    n_potts_cols: usize,
     sampled_rows: u16,
     cluster_id: ClusterId,
     c_len: usize,
@@ -403,21 +590,75 @@ struct ParsedPvepHeader {
     effective_neff: f32,
 }
 
-fn validate_pvep_fitness_model_state(
-    fitness_model: EpistaticFitnessModel,
-    has_epistatic_dms: bool,
-    c_len: usize,
-) -> anyhow::Result<()> {
-    if c_len == 0 && has_epistatic_dms {
+fn validate_pvep_state_machine(hdr: &ParsedPvepHeader) -> anyhow::Result<()> {
+    if hdr.c_len == 0 && hdr.has_epistatic_dms {
         anyhow::bail!("PVEP has_epistatic_dms flag cannot be set when c_len == 0");
     }
-    match fitness_model {
-        EpistaticFitnessModel::IndependentDirichlet if has_epistatic_dms => {
+    if hdr.has_potts_cols {
+        if !hdr.potts_regime.is_solved() {
+            anyhow::bail!(
+                "PVEP has_potts_cols requires solved potts_regime (4 or 5), got {:?}",
+                hdr.potts_regime
+            );
+        }
+        if !(MIN_POTTS_ACTIVE_COLS..=MAX_POTTS_ACTIVE_COLS).contains(&hdr.n_potts_cols)
+            || hdr.n_potts_cols > hdr.c_len
+        {
+            anyhow::bail!(
+                "PVEP n_potts_cols {} out of bounds (2..={} and <= c_len={})",
+                hdr.n_potts_cols,
+                MAX_POTTS_ACTIVE_COLS,
+                hdr.c_len
+            );
+        }
+        if hdr.c_len < MIN_POTTS_ACTIVE_COLS
+            || hdr.sampled_rows < 2
+            || hdr.words_per_mask == 0
+            || hdr.nnz_masks == 0
+            || hdr.effective_neff < MIN_EPISTASIS_PAIRWISE_NEFF
+        {
+            anyhow::bail!(
+                "PVEP has_potts_cols requires c_len >= 2, sampled_rows >= 2, words_per_mask >= 1, nnz_masks > 0, effective_neff >= {MIN_EPISTASIS_PAIRWISE_NEFF}"
+            );
+        }
+    } else {
+        if hdr.potts_regime.is_solved() {
+            anyhow::bail!(
+                "PVEP solved potts_regime {:?} requires PVEP_FLAG_HAS_POTTS_ACTIVE_COLS",
+                hdr.potts_regime
+            );
+        }
+        if hdr.n_potts_cols != 0 {
+            anyhow::bail!(
+                "PVEP n_potts_cols must be 0 when PVEP_FLAG_HAS_POTTS_ACTIVE_COLS is unset, got {}",
+                hdr.n_potts_cols
+            );
+        }
+    }
+
+    match hdr.fitness_model {
+        EpistaticFitnessModel::IndependentDirichlet if hdr.has_epistatic_dms => {
             anyhow::bail!("PVEP IndependentDirichlet forbids has_epistatic_dms flag");
         }
-        EpistaticFitnessModel::GemmeTraceAndMinDist if c_len < 2 || !has_epistatic_dms => {
+        EpistaticFitnessModel::GemmeTraceAndMinDist if hdr.c_len < 2 || !hdr.has_epistatic_dms => {
             anyhow::bail!(
-                "PVEP GemmeTraceAndMinDist requires c_len >= 2 and has_epistatic_dms flag (got c_len={c_len}, has_epistatic_dms={has_epistatic_dms})"
+                "PVEP GemmeTraceAndMinDist requires c_len >= 2 and has_epistatic_dms flag (got c_len={}, has_epistatic_dms={})",
+                hdr.c_len,
+                hdr.has_epistatic_dms
+            );
+        }
+        EpistaticFitnessModel::PottsDirectCoupling
+            if hdr.c_len < 2 || hdr.has_epistatic_dms || !hdr.has_potts_cols =>
+        {
+            anyhow::bail!(
+                "PVEP PottsDirectCoupling requires c_len >= 2, !has_epistatic_dms, and has_potts_cols"
+            );
+        }
+        EpistaticFitnessModel::GemmePlusPottsEnsemble
+            if hdr.c_len < 2 || !hdr.has_epistatic_dms || !hdr.has_potts_cols =>
+        {
+            anyhow::bail!(
+                "PVEP GemmePlusPottsEnsemble requires c_len >= 2, has_epistatic_dms, and has_potts_cols"
             );
         }
         EpistaticFitnessModel::IndependentDirichlet
@@ -425,6 +666,36 @@ fn validate_pvep_fitness_model_state(
         | EpistaticFitnessModel::PottsDirectCoupling
         | EpistaticFitnessModel::GemmePlusPottsEnsemble => Ok(()),
     }
+}
+
+fn decode_pvep_potts_active_cols(
+    bytes: &[u8],
+    hdr: &ParsedPvepHeader,
+    cursor: &mut usize,
+) -> anyhow::Result<Vec<u16>> {
+    if !hdr.has_potts_cols {
+        return Ok(Vec::new());
+    }
+    let mut cols = Vec::with_capacity(hdr.n_potts_cols);
+    let mut prev: Option<u16> = None;
+    for _ in 0..hdr.n_potts_cols {
+        let col = read_u16_le(bytes, *cursor);
+        *cursor += 2;
+        if usize::from(col) >= hdr.c_len {
+            anyhow::bail!(
+                "PVEP potts_active_cols entry {col} out of bounds for c_len={}",
+                hdr.c_len
+            );
+        }
+        if prev.is_some_and(|p| col <= p) {
+            anyhow::bail!(
+                "PVEP potts_active_cols must be strictly ascending (saw {col} after {prev:?})"
+            );
+        }
+        prev = Some(col);
+        cols.push(col);
+    }
+    Ok(cols)
 }
 
 fn compute_pvep_expected_bytes(hdr: &ParsedPvepHeader) -> anyhow::Result<usize> {
@@ -438,6 +709,8 @@ fn compute_pvep_expected_bytes(hdr: &ParsedPvepHeader) -> anyhow::Result<usize> 
     } else {
         0
     };
+    let potts_f32_bytes = if hdr.has_potts_cols { 4 } else { 0 };
+    let potts_u16_bytes = hdr.n_potts_cols.checked_mul(2).unwrap_or(0);
     PVEP_HEADER_BYTES
         .checked_add(
             hdr.nnz_masks
@@ -459,6 +732,7 @@ fn compute_pvep_expected_bytes(hdr: &ParsedPvepHeader) -> anyhow::Result<usize> 
                 .checked_mul(12)
                 .and_then(|c| v.checked_add(c))
         })
+        .and_then(|v| v.checked_add(potts_f32_bytes))
         .and_then(|v| hdr.nnz_masks.checked_mul(2).and_then(|c| v.checked_add(c)))
         .and_then(|v| hdr.n_contacts.checked_mul(2).and_then(|c| v.checked_add(c)))
         .and_then(|v| {
@@ -466,6 +740,7 @@ fn compute_pvep_expected_bytes(hdr: &ParsedPvepHeader) -> anyhow::Result<usize> 
                 .checked_mul(4)
                 .and_then(|c| v.checked_add(c))
         })
+        .and_then(|v| v.checked_add(potts_u16_bytes))
         .and_then(|v| v.checked_add(hdr.nnz_masks))
         .and_then(|v| hdr.c_len.checked_mul(3).and_then(|c| v.checked_add(c)))
         .ok_or_else(|| anyhow::anyhow!("PVEP payload section sizes overflow usize"))
@@ -516,20 +791,23 @@ fn parse_pvep_header(bytes: &[u8]) -> anyhow::Result<ParsedPvepHeader> {
     let fitness_model = EpistaticFitnessModel::from_u8(bytes[44])
         .ok_or_else(|| anyhow::anyhow!("Invalid PVEP fitness_model discriminant {}", bytes[44]))?;
     let flags = bytes[45];
-    if flags & !PVEP_FLAG_HAS_EPISTATIC_DMS != 0 {
+    let allowed_flags = PVEP_FLAG_HAS_EPISTATIC_DMS | PVEP_FLAG_HAS_POTTS_ACTIVE_COLS;
+    if flags & !allowed_flags != 0 {
         anyhow::bail!("Unsupported PVEP header flags 0x{flags:02x}");
     }
-    let reserved = read_u16_le(bytes, 46);
-    if reserved != 0 {
-        anyhow::bail!("PVEP reserved header pad must be 0, got {reserved}");
-    }
+    let potts_regime = PottsSolverRegime::from_u8(bytes[46])
+        .ok_or_else(|| anyhow::anyhow!("Invalid PVEP potts_regime discriminant {}", bytes[46]))?;
+    let n_potts_cols = usize::from(bytes[47]);
     let has_epistatic_dms = (flags & PVEP_FLAG_HAS_EPISTATIC_DMS) != 0;
-    validate_pvep_fitness_model_state(fitness_model, has_epistatic_dms, c_len)?;
+    let has_potts_cols = (flags & PVEP_FLAG_HAS_POTTS_ACTIVE_COLS) != 0;
 
     let hdr = ParsedPvepHeader {
         gating_mode,
         fitness_model,
         has_epistatic_dms,
+        has_potts_cols,
+        potts_regime,
+        n_potts_cols,
         sampled_rows,
         cluster_id,
         c_len,
@@ -543,6 +821,7 @@ fn parse_pvep_header(bytes: &[u8]) -> anyhow::Result<ParsedPvepHeader> {
         cutoff_angstroms,
         effective_neff,
     };
+    validate_pvep_state_machine(&hdr)?;
     let expected_bytes = compute_pvep_expected_bytes(&hdr)?;
     if bytes.len() != expected_bytes {
         anyhow::bail!(

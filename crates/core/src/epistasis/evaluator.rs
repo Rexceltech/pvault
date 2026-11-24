@@ -10,15 +10,21 @@ use super::indel_hmm::{
 };
 use super::msa_mi::{
     SampledRowBitmask, column_pair_damped_mi_bits_prehoisted,
-    compute_apc_marginals_and_weighted_coupled_pairs_from_bitmasks, pairwise_epistatic_log2_bits,
+    compute_apc_marginals_and_weighted_coupled_pairs_from_bitmasks,
+    compute_damped_mi_matrix_from_bitmasks, pairwise_epistatic_log2_bits,
 };
 use super::parsers::{format_top_defect, parse_labeled_construct_sequence};
+use super::potts::{
+    MAX_POTTS_ACTIVE_COLS, PottsDirectCouplingModel, PottsDirectCouplingPair, PottsSolveOutcome,
+    PottsSolverBackend, PottsSolverConfig, PottsSolverRegime, solve_potts_from_bitmasks,
+    solve_potts_from_flat_msa,
+};
 use super::{
     DEFAULT_DMS_TOP_K, EPISTASIS_MARGINAL_SUPPORT_KAPPA, EPISTASIS_PMI_CONTINUITY_TAU,
     EpistaticFitnessModel, MAX_CONSTRUCT_BATCH_SIZE, MAX_CONSTRUCT_MUTATED_SITES,
-    MAX_DMS_WINDOW_COLS, MIN_BATCH_CLADE_HOMOLOGY_PCT, MIN_BATCH_PARENT_CLADE_BRIDGE_PCT,
-    MIN_BATCH_PARENT_IDENTITY_PCT, MIN_EPISTASIS_PAIRWISE_NEFF, NON_GAP_BITMASK_SLOT,
-    canonical_aa_index,
+    MAX_DMS_WINDOW_COLS, MAX_EPISTASIS_SAMPLED_ROWS, MIN_BATCH_CLADE_HOMOLOGY_PCT,
+    MIN_BATCH_PARENT_CLADE_BRIDGE_PCT, MIN_BATCH_PARENT_IDENTITY_PCT, MIN_EPISTASIS_PAIRWISE_NEFF,
+    NON_GAP_BITMASK_SLOT, canonical_aa_index,
 };
 use crate::types::{
     CentroidCol, CentroidCol0, CentroidCol1, CentroidColSpan1, ClusterId, Construct, ConstructPos1,
@@ -692,14 +698,67 @@ impl PartialEq for ApcEdgeMiCache {
     }
 }
 
+/// Encapsulated Potts direct-coupling state on [`HoistedClusterEpistasisTable`].
+///
+/// Enforces zero synchronous browser WASM decode stall (`DeferredFromWire`) while upholding
+/// `potts_model().is_some() <=> potts_regime().is_solved()` unconditionally (`INV-POTTS-MFDCA-1..6`).
+#[derive(Debug)]
+pub(super) enum PottsTableState {
+    Abstained(PottsSolverRegime),
+    Solved(Box<PottsDirectCouplingModel>),
+    DeferredFromWire {
+        regime: PottsSolverRegime,
+        active_cols: Vec<u16>,
+        pseudocount_lambda: f32,
+        resolved: std::sync::OnceLock<PottsSolveOutcome>,
+    },
+}
+
+impl Default for PottsTableState {
+    #[inline]
+    fn default() -> Self {
+        Self::Abstained(PottsSolverRegime::AbstainedLowNeff)
+    }
+}
+
+impl Clone for PottsTableState {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Abstained(r) => Self::Abstained(*r),
+            Self::Solved(m) => Self::Solved(m.clone()),
+            Self::DeferredFromWire {
+                regime,
+                active_cols,
+                pseudocount_lambda,
+                resolved,
+            } => {
+                if let Some(outcome) = resolved.get() {
+                    match &outcome.model {
+                        Some(m) => Self::Solved(Box::new(m.clone())),
+                        None => Self::Abstained(outcome.regime),
+                    }
+                } else {
+                    Self::DeferredFromWire {
+                        regime: *regime,
+                        active_cols: active_cols.clone(),
+                        pseudocount_lambda: *pseudocount_lambda,
+                        resolved: std::sync::OnceLock::new(),
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Cache-resident hoisted cluster epistasis and conservation lookup table
 /// (`INV-HOIST-TABLE-CACHE-1` / `INV-EPISTASIS-1024-CONTACT-APC-1`).
 ///
 /// Pre-transposes up to `1,024` sampled MSA rows into a flat `L × 21` array of [`SampledRowBitmask`]
 /// (`2,688 B` per column = `806.4 KiB` for `L = 300`, fitting inside L2 cache) alongside the
 /// per-column Dirichlet log-odds profile (`dms_delta_e`), `RM-19` ultraconserved column flags,
-/// optional 3D $C_\alpha - C_\alpha \le 12.0\text{ \AA}$ contact CSR, and encapsulated APC background state.
-#[derive(Clone, Debug, PartialEq)]
+/// optional 3D $C_\alpha - C_\alpha \le 12.0\text{ \AA}$ contact CSR, encapsulated APC background
+/// state, and optional Potts direct-coupling model (`INV-POTTS-MFDCA-1..6`).
+#[derive(Clone, Debug)]
 pub struct HoistedClusterEpistasisTable {
     pub cluster_id: ClusterId,
     pub centroid_residues: Vec<Residue>,
@@ -725,8 +784,43 @@ pub struct HoistedClusterEpistasisTable {
     /// Encapsulated Dunn et al. (2008) APC background marginals and coupled-pair CSR (`INV-PERF-APC-1`).
     pub(super) apc_background: ApcBackgroundState,
     /// Hoisted per-edge `mi_apc_bits` aligned 1:1 with `apc_coupled_pairs.neighbors` for $O(1)$
-    /// exact descending Phase 2 window-pair ranking (`None` when uncomputed or loaded from `.pvep` v2).
+    /// exact descending Phase 2 window-pair ranking (`None` when uncomputed or loaded from `.pvep`).
     pub(super) apc_coupled_mi_bits: ApcEdgeMiCache,
+    /// Encapsulated clean-room Potts direct-coupling solver state (`INV-POTTS-MFDCA-1..6`).
+    pub(super) potts_state: PottsTableState,
+}
+
+impl PartialEq for HoistedClusterEpistasisTable {
+    fn eq(&self, other: &Self) -> bool {
+        let base_eq = self.cluster_id == other.cluster_id
+            && self.centroid_residues == other.centroid_residues
+            && self.sampled_rows == other.sampled_rows
+            && self.effective_neff == other.effective_neff
+            && self.col_residue_masks == other.col_residue_masks
+            && self.col_ins_counts == other.col_ins_counts
+            && self.col_indel_profile == other.col_indel_profile
+            && self.fitness_model == other.fitness_model
+            && self.dms_delta_e == other.dms_delta_e
+            && self.dms_delta_e_epistatic == other.dms_delta_e_epistatic
+            && self.ultraconserved_flags == other.ultraconserved_flags
+            && self.dominant_residues == other.dominant_residues
+            && self.epistasis_report == other.epistasis_report
+            && self.gating_mode == other.gating_mode
+            && self.contacts_3d == other.contacts_3d
+            && self.apc_background == other.apc_background
+            && self.apc_coupled_mi_bits == other.apc_coupled_mi_bits;
+        if !base_eq {
+            return false;
+        }
+        match (&self.potts_state, &other.potts_state) {
+            (PottsTableState::Abstained(a), PottsTableState::Abstained(b)) => a == b,
+            (PottsTableState::Solved(a), PottsTableState::Solved(b)) => a == b,
+            _ => {
+                self.potts_regime() == other.potts_regime()
+                    && self.potts_model() == other.potts_model()
+            }
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -959,6 +1053,101 @@ struct PreparedDmsWindowContext {
     col_to_construct_pos1: Vec<Option<ConstructPos1>>,
 }
 
+#[derive(Copy, Clone)]
+struct PottsFrobPair {
+    u: usize,
+    v: usize,
+    frob_raw: f32,
+    frob_apc: f32,
+}
+
+fn collect_existing_coupling_distances(
+    couplings: &[ColumnEpistasisCoupling],
+) -> Vec<(u16, u16, f32)> {
+    couplings
+        .iter()
+        .filter_map(|c| {
+            let d = c.distance_angstroms?;
+            let ci = c.col_i.raw();
+            let cj = c.col_j.raw();
+            Some(if ci <= cj { (ci, cj, d) } else { (cj, ci, d) })
+        })
+        .collect()
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    reason = "Potts active column count K <= 64 fits losslessly in f64 and finite MI bits fit in f32"
+)]
+fn build_potts_ranked_couplings(
+    active_cols: &[usize],
+    ranked_frob: &[PottsFrobPair],
+    mi_matrix: &[f64],
+    existing_dists: &[(u16, u16, f32)],
+    effective_cap: usize,
+) -> Vec<ColumnEpistasisCoupling> {
+    let k = active_cols.len();
+    let mut mean_col = vec![0.0f64; k];
+    let mut total_mi = 0.0f64;
+    let denom_col = (k - 1) as f64;
+    for (a, mc) in mean_col.iter_mut().enumerate().take(k) {
+        let sum_a: f64 = (0..k)
+            .filter(|&b| b != a)
+            .map(|b| mi_matrix[a * k + b])
+            .sum();
+        *mc = sum_a / denom_col;
+        total_mi += sum_a;
+    }
+    let mean_all = total_mi / ((k * (k - 1)) as f64);
+
+    let mut scored: Vec<(f32, f32, ColumnEpistasisCoupling)> =
+        Vec::with_capacity(ranked_frob.len());
+    for &pair in ranked_frob {
+        let (Some(ci0), Some(cj0)) = (
+            CentroidCol0::try_from_usize(active_cols[pair.u]),
+            CentroidCol0::try_from_usize(active_cols[pair.v]),
+        ) else {
+            continue;
+        };
+        let raw_mi = mi_matrix[pair.u * k + pair.v].max(0.0);
+        let apc = if mean_all > 1e-12 {
+            (mean_col[pair.u] * mean_col[pair.v]) / mean_all
+        } else {
+            0.0
+        };
+        let (lo, hi) = if ci0.get() <= cj0.get() {
+            (ci0.get(), cj0.get())
+        } else {
+            (cj0.get(), ci0.get())
+        };
+        let distance_angstroms = existing_dists
+            .iter()
+            .find(|&&(a, b, _)| a == lo && b == hi)
+            .map(|&(_, _, d)| d);
+        scored.push((
+            pair.frob_apc,
+            pair.frob_raw,
+            ColumnEpistasisCoupling {
+                col_i: EpistasisColIndex::from_centroid_col0(ci0),
+                col_j: EpistasisColIndex::from_centroid_col0(cj0),
+                raw_mi_bits: raw_mi as f32,
+                mi_apc_bits: (raw_mi - apc).max(0.0) as f32,
+                distance_angstroms,
+            },
+        ));
+    }
+    scored.sort_unstable_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then_with(|| b.1.total_cmp(&a.1))
+            .then_with(|| b.2.mi_apc_bits.total_cmp(&a.2.mi_apc_bits))
+            .then_with(|| a.2.col_i.cmp(&b.2.col_i))
+            .then_with(|| a.2.col_j.cmp(&b.2.col_j))
+    });
+    scored.truncate(effective_cap);
+    scored.into_iter().map(|(_, _, c)| c).collect()
+}
+
 #[inline]
 const fn sanitize_effective_neff(raw: f32) -> f32 {
     if raw.is_finite() && raw >= 0.0 {
@@ -1020,6 +1209,7 @@ impl HoistedClusterEpistasisTable {
             contacts_3d: None,
             apc_background,
             apc_coupled_mi_bits,
+            potts_state: PottsTableState::Abstained(PottsSolverRegime::AbstainedLowNeff),
         }
     }
 
@@ -1028,6 +1218,220 @@ impl HoistedClusterEpistasisTable {
     #[must_use]
     pub const fn fitness_model(&self) -> EpistaticFitnessModel {
         self.fitness_model
+    }
+
+    /// Returns the encapsulated Potts direct-coupling solver regime (`1 byte`, niche-optimized).
+    #[inline]
+    #[must_use]
+    pub fn potts_regime(&self) -> PottsSolverRegime {
+        match &self.potts_state {
+            PottsTableState::Abstained(r) => *r,
+            PottsTableState::Solved(m) => m.regime(),
+            PottsTableState::DeferredFromWire {
+                regime, resolved, ..
+            } => resolved.get().map_or(*regime, |o| o.regime),
+        }
+    }
+
+    /// Returns the solved zero-sum-gauge [`PottsDirectCouplingModel`], lazily reconstructing from
+    /// active-column bitmasks on first access when decoded via `PVEP` v4 (`DeferredFromWire`).
+    #[must_use]
+    pub fn potts_model(&self) -> Option<&PottsDirectCouplingModel> {
+        match &self.potts_state {
+            PottsTableState::Abstained(_) => None,
+            PottsTableState::Solved(m) => Some(m),
+            PottsTableState::DeferredFromWire {
+                regime,
+                active_cols,
+                pseudocount_lambda,
+                resolved,
+            } => {
+                let outcome = resolved.get_or_init(|| {
+                    let backend = match *regime {
+                        PottsSolverRegime::PrimalCholesky => {
+                            PottsSolverBackend::ForcePrimalCholesky
+                        }
+                        PottsSolverRegime::DualWoodbury => PottsSolverBackend::ForceDualWoodbury,
+                        _ => PottsSolverBackend::Auto,
+                    };
+                    solve_potts_from_bitmasks(
+                        &self.col_residue_masks,
+                        usize::from(self.sampled_rows),
+                        self.effective_neff,
+                        Some(active_cols),
+                        PottsSolverConfig {
+                            pseudocount_lambda: *pseudocount_lambda,
+                            max_active_cols: active_cols.len().min(MAX_POTTS_ACTIVE_COLS),
+                            backend,
+                        },
+                    )
+                });
+                outcome.model.as_ref()
+            }
+        }
+    }
+
+    /// Inspects Potts wire metadata for `PVEP` v4 encoding without triggering lazy reconstruction.
+    #[inline]
+    pub(super) fn potts_wire_metadata(&self) -> Option<(PottsSolverRegime, &[u16], f32)> {
+        match &self.potts_state {
+            PottsTableState::Abstained(_) => None,
+            PottsTableState::Solved(m) => {
+                Some((m.regime(), m.active_cols(), m.pseudocount_lambda()))
+            }
+            PottsTableState::DeferredFromWire {
+                regime,
+                active_cols,
+                pseudocount_lambda,
+                resolved,
+            } => {
+                if let Some(outcome) = resolved.get() {
+                    outcome
+                        .model
+                        .as_ref()
+                        .map(|m| (m.regime(), m.active_cols(), m.pseudocount_lambda()))
+                } else {
+                    regime.is_solved().then_some((
+                        *regime,
+                        active_cols.as_slice(),
+                        *pseudocount_lambda,
+                    ))
+                }
+            }
+        }
+    }
+
+    /// Returns the top APC-corrected Frobenius-norm direct-coupling pairs `(col_i, col_j)`
+    /// satisfying `|col_j - col_i| >= min_seq_sep` when Potts solved cleanly (`Vec::new()` otherwise).
+    #[must_use]
+    pub fn top_potts_direct_couplings(
+        &self,
+        min_seq_sep: usize,
+        top_k: usize,
+    ) -> Vec<PottsDirectCouplingPair> {
+        self.potts_model()
+            .map_or_else(Vec::new, |m| m.top_direct_couplings(min_seq_sep, top_k))
+    }
+
+    /// Fits a clean-room CPU Potts (`mfDCA` / `GaussDCA`) direct-coupling model from a flat
+    /// `n_rows × L` MSA matrix aligned with `self.sampled_rows` (`INV-POTTS-MFDCA-1..6`),
+    /// upgrading `epistasis_report.top_couplings` direct-contact ranking when solved.
+    #[must_use]
+    pub fn with_potts_from_flat_msa(
+        mut self,
+        flat_msa: &[u8],
+        n_rows: usize,
+        top_k_budget: usize,
+        cfg: PottsSolverConfig,
+    ) -> Self {
+        if n_rows != usize::from(self.sampled_rows) || n_rows > MAX_EPISTASIS_SAMPLED_ROWS {
+            self.potts_state = PottsTableState::Abstained(PottsSolverRegime::AbstainedLowNeff);
+            return self;
+        }
+        let outcome = solve_potts_from_flat_msa(
+            flat_msa,
+            n_rows,
+            self.centroid_residues.len(),
+            self.effective_neff,
+            cfg,
+        );
+        self.apply_potts_solve_outcome(outcome, top_k_budget);
+        self
+    }
+
+    /// Fits a clean-room CPU Potts (`mfDCA` / `GaussDCA`) direct-coupling model directly from
+    /// hoisted `col_residue_masks` (`<= 64 KiB` active-column unpack, `INV-POTTS-MFDCA-1..6`),
+    /// upgrading `epistasis_report.top_couplings` direct-contact ranking when solved.
+    #[must_use]
+    pub fn with_potts_from_bitmasks(mut self, top_k_budget: usize, cfg: PottsSolverConfig) -> Self {
+        let outcome = solve_potts_from_bitmasks(
+            &self.col_residue_masks,
+            usize::from(self.sampled_rows),
+            self.effective_neff,
+            None,
+            cfg,
+        );
+        self.apply_potts_solve_outcome(outcome, top_k_budget);
+        self
+    }
+
+    fn apply_potts_solve_outcome(&mut self, outcome: PottsSolveOutcome, top_k_budget: usize) {
+        match outcome.model {
+            Some(model) => {
+                self.potts_state = PottsTableState::Solved(Box::new(model));
+                self.upgrade_epistasis_report_with_potts(top_k_budget);
+            }
+            None => {
+                self.potts_state = PottsTableState::Abstained(outcome.regime);
+            }
+        }
+    }
+
+    /// Upgrades `self.epistasis_report.top_couplings` (in `Centroid` frame) to rank active pairs
+    /// strictly by descending Potts $F_{ij}^{\text{APC}}$ while computing exact `raw_mi_bits` and
+    /// `mi_apc_bits` over the $K \le 64$ Potts active columns directly from `col_residue_masks`
+    /// (independent of `ApcBackgroundState`, preserving existing `distance_angstroms` metadata).
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Potts active column count K <= 64 fits cleanly in u16"
+    )]
+    pub fn upgrade_epistasis_report_with_potts(&mut self, top_k_budget: usize) {
+        if self.epistasis_report.coordinate_frame != EpistasisCoordinateFrame::Centroid {
+            return;
+        }
+        let Some((active_cols, ranked_frob)) = self.extract_positive_potts_frob_pairs() else {
+            return;
+        };
+        let k = active_cols.len();
+        if k < 2 || ranked_frob.is_empty() {
+            return;
+        }
+        let mi_matrix =
+            compute_damped_mi_matrix_from_bitmasks(&self.col_residue_masks, &active_cols);
+        let existing_dists =
+            collect_existing_coupling_distances(&self.epistasis_report.top_couplings);
+        let effective_cap = if top_k_budget > 0 {
+            top_k_budget
+        } else {
+            self.epistasis_report.top_couplings.len().max(16)
+        };
+        self.epistasis_report.top_couplings = build_potts_ranked_couplings(
+            &active_cols,
+            &ranked_frob,
+            &mi_matrix,
+            &existing_dists,
+            effective_cap,
+        );
+        self.epistasis_report.active_columns = k as u16;
+    }
+
+    fn extract_positive_potts_frob_pairs(&self) -> Option<(Vec<usize>, Vec<PottsFrobPair>)> {
+        let model = self.potts_model()?;
+        let cols: Vec<usize> = model
+            .active_cols()
+            .iter()
+            .map(|&c| usize::from(c))
+            .collect();
+        let k = cols.len();
+        let mut pairs = Vec::with_capacity((k * k.saturating_sub(1)) / 2);
+        for u in 0..k {
+            for v in (u + 1)..k {
+                if let (Some(fr), Some(fa)) = (
+                    model.frob_raw_for_pair(cols[u], cols[v]),
+                    model.frob_apc_for_pair(cols[u], cols[v]),
+                ) && fa.is_finite()
+                    && fa > 0.0
+                {
+                    pairs.push(PottsFrobPair {
+                        u,
+                        v,
+                        frob_raw: fr,
+                        frob_apc: fa,
+                    });
+                }
+            }
+        }
+        Some((cols, pairs))
     }
 
     /// Returns the per-column global epistatic mutational effect slice (`&[]` under `IndependentDirichlet`).
@@ -1172,10 +1576,23 @@ impl HoistedClusterEpistasisTable {
 
     /// Sets the effective MSA depth (`effective_neff`, clamped to `>= 0.0` when finite, else `0.0`),
     /// recomputing `col_indel_profile` (`INV-EPISTASIS-HMM-INDEL-1`, `INV-S3A-3`) using retained
-    /// empirical `col_ins_counts` and enforcing the bidirectional [`ApcBackgroundState`] bijection (`INV-PERF-APC-1`).
+    /// empirical `col_ins_counts`, enforcing the bidirectional [`ApcBackgroundState`] bijection
+    /// (`INV-PERF-APC-1`), and downgrading any Potts state cleanly when `effective_neff < 64.0`.
     #[must_use]
     pub fn with_effective_neff(mut self, effective_neff: f32) -> Self {
         self.effective_neff = sanitize_effective_neff(effective_neff);
+        if self.effective_neff < MIN_EPISTASIS_PAIRWISE_NEFF {
+            self.potts_state = PottsTableState::Abstained(PottsSolverRegime::AbstainedLowNeff);
+            self.fitness_model = match self.fitness_model {
+                EpistaticFitnessModel::PottsDirectCoupling => {
+                    EpistaticFitnessModel::IndependentDirichlet
+                }
+                EpistaticFitnessModel::GemmePlusPottsEnsemble => {
+                    EpistaticFitnessModel::GemmeTraceAndMinDist
+                }
+                other => other,
+            };
+        }
         self.col_indel_profile = hoist_column_indel_profiles(
             &self.centroid_residues,
             &self.col_residue_masks,
