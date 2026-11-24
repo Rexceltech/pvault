@@ -557,7 +557,7 @@ fn rank_test_hit(spec: TestHitSpec<'_>) -> super::TemplateRankKey {
         lddt: None,
         fold_similarity_class: "same_fold".to_owned(),
     };
-    super::TemplateRankKey::from_structural_hit(&hit, None, spec.cov)
+    super::TemplateRankKey::from_structural_hit(&hit, None, spec.cov, hit.cov_target)
 }
 
 #[test]
@@ -900,12 +900,12 @@ fn template_rank_key_prefers_physiological_organic_holo_and_breaks_same_res_meta
     let bare_mg_18 = make_ctx(5, 1.8, &[b"MG".as_slice()]);
     let inhibitor_20 = make_ctx(6, 2.0, &[b"OAS".as_slice()]);
 
-    let k_apo_18 = super::TemplateRankKey::from_precomputed_3d(&apo_18, 100, 95);
-    let k_akg_20 = super::TemplateRankKey::from_precomputed_3d(&akg_20, 100, 95);
-    let k_adp_mg_21 = super::TemplateRankKey::from_precomputed_3d(&adp_mg_21, 100, 95);
-    let k_bare_mg_20 = super::TemplateRankKey::from_precomputed_3d(&bare_mg_20, 100, 95);
-    let k_bare_mg_18 = super::TemplateRankKey::from_precomputed_3d(&bare_mg_18, 100, 95);
-    let k_inhib_20 = super::TemplateRankKey::from_precomputed_3d(&inhibitor_20, 100, 95);
+    let k_apo_18 = super::TemplateRankKey::from_precomputed_3d(&apo_18, 100, 95, 100);
+    let k_akg_20 = super::TemplateRankKey::from_precomputed_3d(&akg_20, 100, 95, 100);
+    let k_adp_mg_21 = super::TemplateRankKey::from_precomputed_3d(&adp_mg_21, 100, 95, 100);
+    let k_bare_mg_20 = super::TemplateRankKey::from_precomputed_3d(&bare_mg_20, 100, 95, 100);
+    let k_bare_mg_18 = super::TemplateRankKey::from_precomputed_3d(&bare_mg_18, 100, 95, 100);
+    let k_inhib_20 = super::TemplateRankKey::from_precomputed_3d(&inhibitor_20, 100, 95, 100);
 
     assert!(
         k_akg_20 < k_apo_18,
@@ -1427,4 +1427,168 @@ fn wave_s4a_2rh1_chimeric_end_to_end_merge_3d_ranking_constellation_and_linear_i
     assert_eq!(best_merged_standalone.accession, best_join_acc);
 
     assert_joined_chimeric_constellations_and_linear_isolation(&svc_wwpdb, &adrb2_full);
+}
+
+struct Pass1HitSpec<'a> {
+    cid: u32,
+    acc: &'a str,
+    src: StructureSource,
+    res: Option<f32>,
+    pct_id_1d: u8,
+    cov_q: u8,
+    cov_t: u8,
+    span_len: u16,
+    tm: f32,
+}
+
+fn make_pass1_rank_hit(s: &Pass1HitSpec<'_>) -> pvault_storage::p3d::P3dStructuralSearchHitDto {
+    pvault_storage::p3d::P3dStructuralSearchHitDto {
+        chain_id: s.cid,
+        accession: s.acc.to_owned(),
+        secondary_accession: None,
+        description: String::new(),
+        tax_id: None,
+        span_len: s.span_len,
+        mean_plddt: (!s.src.is_experimental()).then_some(95),
+        mean_b_factor: s.src.is_experimental().then_some(20.0),
+        resolution_angstroms: s.res,
+        source: s.src.as_str().to_owned(),
+        license: String::new(),
+        alignment_score: 500,
+        bit_score: 200.0,
+        e_value: 1e-30,
+        pct_id_1d: s.pct_id_1d,
+        pct_id_3di: 90,
+        cov_query: s.cov_q,
+        cov_target: s.cov_t,
+        query_span: pvault_core::types::ConstructSpan1::from_raw_1based(1, 100).expect("span"),
+        target_span: pvault_core::types::ModelAtomSpan1::from_raw_1based(1, s.span_len)
+            .expect("tspan"),
+        aln_len: u32::from(s.span_len),
+        matches_1d: s.span_len,
+        mismatches_1d: 0,
+        gap_opens: 0,
+        cigar: String::new(),
+        tm_score: s.tm,
+        superposed_rmsd_angstroms: Some(1.0),
+        lddt: Some(0.95),
+        fold_similarity_class: "same_fold".to_owned(),
+    }
+}
+
+#[test]
+fn pass1_template_rank_key_bidirectional_completeness_tiers() {
+    use crate::service::structure3d::TemplateRankKey;
+
+    let rank = |s: Pass1HitSpec<'_>| {
+        TemplateRankKey::from_structural_hit(&make_pass1_rank_hit(&s), None, s.cov_q, s.cov_t)
+    };
+    let k_3fi5 = rank(Pass1HitSpec {
+        cid: 1,
+        acc: "3FI5_A",
+        src: StructureSource::WwPdb,
+        res: Some(1.8),
+        pct_id_1d: 100,
+        cov_q: 100,
+        cov_t: 100,
+        span_len: 164,
+        tm: 0.99,
+    });
+    let k_4wtv = rank(Pass1HitSpec {
+        cid: 2,
+        acc: "4WTV_A",
+        src: StructureSource::WwPdb,
+        res: Some(1.5),
+        pct_id_1d: 100,
+        cov_q: 100,
+        cov_t: 42,
+        span_len: 400,
+        tm: 0.99,
+    });
+    assert!(k_3fi5 < k_4wtv);
+
+    let k_exp_multidom = rank(Pass1HitSpec {
+        cid: 3,
+        acc: "1EXP_A",
+        src: StructureSource::WwPdb,
+        res: Some(2.0),
+        pct_id_1d: 100,
+        cov_q: 100,
+        cov_t: 21,
+        span_len: 1200,
+        tm: 0.95,
+    });
+    let k_afdb = rank(Pass1HitSpec {
+        cid: 4,
+        acc: "AF-P99999-F1",
+        src: StructureSource::AfdbSwissProt,
+        res: None,
+        pct_id_1d: 100,
+        cov_q: 100,
+        cov_t: 100,
+        span_len: 250,
+        tm: 0.99,
+    });
+    assert!(k_exp_multidom < k_afdb);
+
+    let k_1xq8 = rank(Pass1HitSpec {
+        cid: 5,
+        acc: "1XQ8_A",
+        src: StructureSource::WwPdb,
+        res: None,
+        pct_id_1d: 100,
+        cov_q: 100,
+        cov_t: 100,
+        span_len: 140,
+        tm: 0.95,
+    });
+    let k_9ic7 = rank(Pass1HitSpec {
+        cid: 6,
+        acc: "9IC7_n",
+        src: StructureSource::WwPdb,
+        res: Some(1.9),
+        pct_id_1d: 95,
+        cov_q: 70,
+        cov_t: 100,
+        span_len: 98,
+        tm: 0.95,
+    });
+    assert!(k_1xq8 < k_9ic7);
+}
+
+#[test]
+fn pass1_template_rank_key_branch_and_bound_lb_soundness() {
+    use crate::service::structure3d::{TemplateRankKey, optimistic_target_cov_pct};
+
+    for &(construct_len, span_len, aligned_pairs, pct_id, tm_score) in &[
+        (164u32, 164u32, 164u32, 100u8, 0.99f32),
+        (171, 164, 158, 96, 0.92),
+        (164, 400, 160, 98, 0.85),
+        (250, 1200, 240, 100, 0.91),
+        (140, 98, 95, 94, 0.77),
+    ] {
+        let opt_cov_q =
+            u8::try_from(((construct_len.min(span_len) * 100) / construct_len).min(100))
+                .expect("pct");
+        let opt_cov_t = optimistic_target_cov_pct(span_len, construct_len);
+        let exact_cov_q =
+            u8::try_from(((aligned_pairs * 100) / construct_len).min(100)).expect("pct");
+        let exact_cov_t = u8::try_from(((aligned_pairs * 100) / span_len).min(100)).expect("pct");
+        let hit = make_pass1_rank_hit(&Pass1HitSpec {
+            cid: 7,
+            acc: "1TST_A",
+            src: StructureSource::WwPdb,
+            res: Some(1.8),
+            pct_id_1d: pct_id,
+            cov_q: exact_cov_q,
+            cov_t: exact_cov_t,
+            span_len: u16::try_from(span_len).expect("u16"),
+            tm: tm_score,
+        });
+        let mut lb_hit = hit.clone();
+        lb_hit.pct_id_1d = 100;
+        let lb_key = TemplateRankKey::from_structural_hit(&lb_hit, None, opt_cov_q, opt_cov_t);
+        let exact_key = TemplateRankKey::from_structural_hit(&hit, None, exact_cov_q, exact_cov_t);
+        assert!(lb_key <= exact_key);
+    }
 }

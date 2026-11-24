@@ -539,7 +539,11 @@ fn wave5_crosslane_intent_safe_crop_and_rescue_composition() {
     sp_q.intent = ConstructCompartmentIntent::Secreted;
     let sp_rep = svc.audit_construct(&sp_q).expect("sp-only secreted audit");
     assert!(
-        !sp_rep.chains[0].soluble_core_crop.crop_applied,
+        !sp_rep.chains[0]
+            .soluble_core_crop
+            .as_ref()
+            .expect("crop")
+            .crop_applied,
         "Secreted SP-only construct must NOT trigger soluble core crop"
     );
 
@@ -552,7 +556,7 @@ fn wave5_crosslane_intent_safe_crop_and_rescue_composition() {
     let t1_rep = svc.audit_construct(&t1_q).expect("type1 secreted audit");
     let ch = &t1_rep.chains[0];
     assert!(
-        ch.soluble_core_crop.crop_applied,
+        ch.soluble_core_crop.as_ref().expect("crop").crop_applied,
         "Type-I receptor should crop TM/tail"
     );
     let wt_crop = ch
@@ -582,13 +586,22 @@ fn wave5_crosslane_intent_safe_crop_and_rescue_composition() {
     mem_q.intent = ConstructCompartmentIntent::Membrane;
     let mem_rep = svc.audit_construct(&mem_q).expect("type1 membrane audit");
     let mem_ch = &mem_rep.chains[0];
-    if mem_ch.soluble_core_crop.crop_applied {
+    if mem_ch
+        .soluble_core_crop
+        .as_ref()
+        .expect("crop")
+        .crop_applied
+    {
         let rec = mem_ch
             .soluble_core_crop
+            .as_ref()
+            .expect("crop")
             .recommended_span
             .expect("recommended span when crop_applied");
         for tm in mem_ch
             .soluble_core_crop
+            .as_ref()
+            .expect("crop")
             .topology_spans
             .iter()
             .filter(|s| s.kind == TopologySpanKind::TransmembraneHelix)

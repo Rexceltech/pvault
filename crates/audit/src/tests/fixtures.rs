@@ -58,13 +58,13 @@ pub(super) fn make_minimal_chain_dto(residues: &[Residue]) -> ChainViabilityDto 
         compartment_hints: Vec::new(),
         cofactors: Vec::new(),
         backup_orthologs: Vec::new(),
-        cleavage_profile,
-        buffer_audit,
+        cleavage_profile: Some(cleavage_profile),
+        buffer_audit: Some(buffer_audit),
         cropped_buffer_audit: None,
-        boundary_cap_audit: pvault_core::biophysics::evaluate_terminal_boundary_caps(
+        boundary_cap_audit: Some(pvault_core::biophysics::evaluate_terminal_boundary_caps(
             poly, 1, len_u16,
-        ),
-        soluble_core_crop,
+        )),
+        soluble_core_crop: Some(soluble_core_crop),
         domains: Vec::new(),
         template_mutations: Vec::new(),
         putative_nglyc_positions: Vec::new(),
@@ -131,6 +131,8 @@ pub(super) fn build_test_chain_diagnostics_with_motifs(
             aligned_homologs: chain.homolog_count,
             aligned_neff: chain.neff,
             aligned_pct_id: 95.0,
+            aligned_span: None,
+            unaudited_segments: Vec::new(),
             violations: chain.violations.clone(),
             fitness: chain.construct_fitness.clone().map_or(
                 crate::chain_eval::FitnessEvalOutcome::NotApplicable,
@@ -185,7 +187,7 @@ pub(super) fn build_test_chain_diagnostics_with_motifs(
         chain.inter_domain_linkers.clone(),
     );
     let crop_decision =
-        crate::crop_3d::resolve_intent_crop_decision(&chain.soluble_core_crop, intent, None, None);
+        crate::crop_3d::resolve_intent_crop_decision(chain.crop(), intent, None, None);
     let nglyc_sites: Vec<crate::chain_eval::ClassifiedNglycSite> = nglyc_spans
         .iter()
         .map(|&span| crate::chain_eval::ClassifiedNglycSite {
@@ -215,6 +217,7 @@ pub(super) fn build_test_chain_diagnostics_with_motifs(
         linker_eval: &linker_eval,
         crop_decision: &crop_decision,
         raw_has_native_leading_sp: chain.has_signal_peptide,
+        suite_flags: crate::diagnostics::AuditSuiteRequestFlags::default(),
         is_cropped_slice: false,
         one_d_ctx: crate::diagnostics::OneDDiagnosticsContext::default(),
     })

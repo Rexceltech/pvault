@@ -243,39 +243,50 @@ pub(crate) fn evaluate_complex_colysis_ph_diagnostics(
     if chains.len() < 2 {
         return;
     }
-    let raw_subunits: Vec<ComplexSubunitTitrationInput> = chains
+    let valid_chains: Vec<&ChainViabilityDto> = chains
         .iter()
-        .map(|dto| {
-            ComplexSubunitTitrationInput::from_buffer_audit(
+        .filter(|dto| dto.buffer_audit.is_some())
+        .collect();
+    if valid_chains.len() < 2 {
+        return;
+    }
+    let raw_subunits: Vec<ComplexSubunitTitrationInput> = valid_chains
+        .iter()
+        .filter_map(|dto| {
+            let buf = dto.buffer_audit?;
+            Some(ComplexSubunitTitrationInput::from_buffer_audit(
                 usize::try_from(dto.chain_id).unwrap_or(0),
-                dto.buffer_audit,
-            )
+                buf,
+            ))
         })
         .collect();
     let (raw_outcome, raw_diag) = build_complex_colysis_ph_diagnostic_with_outcome(
-        chains.len(),
+        valid_chains.len(),
         &raw_subunits,
         stoichiometry,
     );
     reconcile_chain_isoelectric_cross_refs(diagnostics, raw_outcome);
 
-    let any_cropped = chains.iter().any(|c| c.cropped_buffer_audit.is_some());
+    let any_cropped = valid_chains
+        .iter()
+        .any(|c| c.cropped_buffer_audit.is_some());
     if !any_cropped {
         diagnostics.push(raw_diag);
         return;
     }
 
-    let cropped_subunits: Vec<ComplexSubunitTitrationInput> = chains
+    let cropped_subunits: Vec<ComplexSubunitTitrationInput> = valid_chains
         .iter()
-        .map(|dto| {
-            ComplexSubunitTitrationInput::from_buffer_audit(
+        .filter_map(|dto| {
+            let buf = dto.cropped_buffer_audit.or(dto.buffer_audit)?;
+            Some(ComplexSubunitTitrationInput::from_buffer_audit(
                 usize::try_from(dto.chain_id).unwrap_or(0),
-                dto.cropped_buffer_audit.unwrap_or(dto.buffer_audit),
-            )
+                buf,
+            ))
         })
         .collect();
     let (cropped_outcome, cropped_diag) = build_complex_colysis_ph_diagnostic_with_outcome(
-        chains.len(),
+        valid_chains.len(),
         &cropped_subunits,
         stoichiometry,
     );

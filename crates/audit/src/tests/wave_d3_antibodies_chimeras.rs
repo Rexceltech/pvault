@@ -69,6 +69,7 @@ fn d3_1_interchain_disulfide_cytosolic_warning_compartment_and_homomer_memo_guar
         linker_eval: &linker_eval,
         crop_decision: &crate::CropDecision::NotNeeded,
         raw_has_native_leading_sp: false,
+        suite_flags: crate::diagnostics::AuditSuiteRequestFlags::default(),
         is_cropped_slice: false,
         one_d_ctx: crate::diagnostics::OneDDiagnosticsContext::default(),
     });
@@ -379,12 +380,12 @@ fn d3_6_exact_probe_variants_distinguish_verbatim_cterm_and_nterm_frames() {
         .iter()
         .filter_map(|&b| Residue::from_ascii(b))
         .collect();
-    let wt_variants = Svc::build_exact_probe_variants(&wt);
+    let wt_variants = Svc::build_exact_probe_variants(&wt, false);
     assert_eq!(wt_variants[0].0, ExactMemberMatchFrame::FullLengthVerbatim);
 
     let mut his_c = wt.clone();
     his_c.extend(b"HHHHHH".iter().filter_map(|&b| Residue::from_ascii(b)));
-    let c_variants = Svc::build_exact_probe_variants(&his_c);
+    let c_variants = Svc::build_exact_probe_variants(&his_c, false);
     assert!(
         c_variants
             .iter()
@@ -397,7 +398,7 @@ fn d3_6_exact_probe_variants_distinguish_verbatim_cterm_and_nterm_frames() {
         .filter_map(|&b| Residue::from_ascii(b))
         .collect();
     tev_n.extend_from_slice(&wt);
-    let n_variants = Svc::build_exact_probe_variants(&tev_n);
+    let n_variants = Svc::build_exact_probe_variants(&tev_n, false);
     assert!(
         n_variants
             .iter()

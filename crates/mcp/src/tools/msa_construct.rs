@@ -20,7 +20,6 @@ use pvault_query::colabfold::{
 use pvault_query::reader::{
     ClusterFacetFilter, ClusterSelector, ColumnConstraint, MAX_DMS_WINDOW_COLS, MsaExportQuery,
     MsaHeaderFormat, MsaProjectionMode, MsaSubsamplingMode, VaultExportExt,
-    parse_labeled_construct_sequence,
 };
 use pvault_query::service::{AuditRequestSelector, VaultService, parse_audit_request_selector};
 use pvault_storage::backend::VaultStorage;
@@ -598,15 +597,21 @@ impl<S: VaultStorage> McpServer<S> {
 }
 
 fn extract_clean_first_batch_seq(batch: Option<&[String]>) -> anyhow::Result<Option<String>> {
-    let Some(first_raw) = batch.and_then(|v| v.first()) else {
+    let Some(entries) = batch else {
         return Ok(None);
     };
-    let (_, residues) = parse_labeled_construct_sequence(first_raw, 0)?;
-    let s: String = residues
-        .into_iter()
-        .map(|r| char::from(r.to_ascii_upper()))
-        .collect();
-    Ok(Some(s))
+    for (idx, raw) in entries.iter().enumerate() {
+        let (_, residues) =
+            pvault_core::epistasis::parse_labeled_construct_sequence_tolerant(raw.as_str(), idx)?;
+        if !residues.is_empty() {
+            let s: String = residues
+                .into_iter()
+                .map(|r| char::from(r.to_ascii_upper()))
+                .collect();
+            return Ok(Some(s));
+        }
+    }
+    Ok(None)
 }
 
 fn infer_where_explicit_cid<S: VaultStorage>(
@@ -689,4 +694,24 @@ fn infer_mcp_cluster_id(
         });
     }
     None
+}
+
+#[cfg(test)]
+mod pass1_batch_tests {
+    use super::extract_clean_first_batch_seq;
+
+    #[test]
+    fn extract_clean_first_batch_seq_skips_leading_empty_entries() {
+        let batch = vec![
+            ">empty_first\n".to_owned(),
+            ">also_empty\n   \n".to_owned(),
+            ">valid_t4l\nMNIFEMLRIDEGLRLKIYKDTEGYYTIGIG\n".to_owned(),
+        ];
+        let got = extract_clean_first_batch_seq(Some(&batch)).expect("tolerant batch extraction");
+        assert_eq!(got.as_deref(), Some("MNIFEMLRIDEGLRLKIYKDTEGYYTIGIG"));
+
+        let all_empty = vec![">e1\n".to_owned(), String::new()];
+        let none = extract_clean_first_batch_seq(Some(&all_empty)).expect("all empty ok");
+        assert_eq!(none, None);
+    }
 }

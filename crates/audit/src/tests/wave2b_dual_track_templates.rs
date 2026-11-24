@@ -594,12 +594,12 @@ fn dual_track_experimental_pdb_disulfides_with_parallel_afdb_plddt_tail_cropping
         Some("pdb100")
     );
     assert_eq!(surf.disulfide_pairs_total_count, 3);
-    assert!(ch.soluble_core_crop.crop_applied);
-    assert!(ch.soluble_core_crop.trimmed_n_term_residues >= 15);
-    assert!(ch.soluble_core_crop.trimmed_c_term_residues >= 15);
-    let rec = ch.soluble_core_crop.recommended_span.expect("rec span");
+    assert!(ch.crop().crop_applied);
+    assert!(ch.crop().trimmed_n_term_residues >= 15);
+    assert!(ch.crop().trimmed_c_term_residues >= 15);
+    let rec = ch.crop().recommended_span.expect("rec span");
     assert!(rec.start_1based() <= 38 && rec.end_1based() >= 190);
-    assert!(ch.soluble_core_crop.topology_spans.iter().any(|sp| {
+    assert!(ch.crop().topology_spans.iter().any(|sp| {
         sp.kind == TopologySpanKind::LowComplexityIdr
             && sp.provenance == Some(DisorderSpanProvenance::Confirmed3d)
     }));
@@ -648,6 +648,7 @@ fn dual_track_reconciled_fold_authority_prevents_split_brain() {
         interchain_disulfide_mask: pvault_core::types::FrameMask::falses(res.len()),
         cofactor_pocket_mask: pvault_core::types::FrameMask::falses(res.len()),
         verified_3d_cofactors: Vec::new(),
+        verified_3d_cofactor_spans: Vec::new(),
         has_shared_3d_co_complex: false,
     };
     let out = resolve_4layer_3d_soluble_core_crop(&FourLayerCropInput {

@@ -47,6 +47,8 @@ pub(crate) struct CompositeDomain3dOutcome {
     pub(crate) raw_tail_exposed_free_cysteines: Vec<pvault_3d::ExposedFreeCysDto>,
     pub(crate) raw_tail_buried_free_cysteines_count: u16,
     pub(crate) verified_3d_cofactors: Vec<CofactorCode>,
+    pub(crate) verified_3d_cofactor_spans:
+        Vec<crate::chain_eval::holo_propagate::VerifiedHoloCofactor>,
     pub(crate) cofactor_pocket_mask: FrameMask<Construct>,
     pub(crate) pross_outcome:
         RescueTrackOutcome<pvault_3d::ProssRescueMutationDto, ProssRescueAbstention>,
@@ -585,6 +587,56 @@ fn merge_composite_serp_patches(
     (chosen, None)
 }
 
+fn check_composite_pross_abstention(
+    any_pross_qualified: bool,
+    max_shallow_neff: f32,
+    max_shallow_rows: u16,
+    serp_abstention: Option<SerpRescueAbstention>,
+    inp: &CompositeRescueMergeInput<'_>,
+) -> Option<(ProssRescueAbstention, String)> {
+    if inp.topology_class.is_outer_membrane_beta_barrel() {
+        return Some((
+            ProssRescueAbstention::OuterMembraneBetaBarrel,
+            "Outer-membrane β-barrel detected (Goldenzweig et al., 2016): lipid-facing transmembrane β-strands require hydrophobic membrane-contact surfaces unsuitable for soluble cytosolic PROSS surface solubilization."
+                .to_owned(),
+        ));
+    }
+    if inp.intent == ConstructCompartmentIntent::Membrane {
+        return Some((
+            ProssRescueAbstention::MembraneIntent,
+            "Membrane compartment intent active: 3D PROSS soluble-surface solubilization and SERp crystallization patch screening skipped to preserve lipid-facing transmembrane helices."
+                .to_owned(),
+        ));
+    }
+    if serp_abstention == Some(SerpRescueAbstention::NonGlobularFold) {
+        return Some((
+            ProssRescueAbstention::NonGlobularFold,
+            "Non-globular / extended fold authority detected across projected domains: 3D PROSS surface solubilization and SERp crystallization patch screening skipped."
+                .to_owned(),
+        ));
+    }
+    if inp.antibody_ig_v {
+        return Some((
+            ProssRescueAbstention::AntibodyIgV,
+            "Immunoglobulin variable domain detected (Goldenzweig et al., 2016): somatic hypermutation inflates CDR entropy, so unconstrained MSA-entropy PROSS mutagenesis is skipped to protect antigen-binding loops."
+                .to_owned(),
+        ));
+    }
+    if !any_pross_qualified {
+        return Some((
+            ProssRescueAbstention::ShallowClade {
+                clade_neff: max_shallow_neff.max(1.0),
+                sampled_rows: max_shallow_rows,
+            },
+            format!(
+                "Clade evolutionary depth across projected domains is too shallow for PROSS PSSM rescue (max Neff = {:.1} < {MIN_PROSS_MSA_NEFF:.1}); PROSS mutations skipped.",
+                max_shallow_neff.max(1.0)
+            ),
+        ));
+    }
+    None
+}
+
 fn merge_composite_pross_mutations(
     mut all_ranked_pross: Vec<pvault_3d::ProssRescueMutationDto>,
     any_pross_qualified: bool,
@@ -597,38 +649,14 @@ fn merge_composite_pross_mutations(
     Option<ProssRescueAbstention>,
     Option<String>,
 ) {
-    if inp.topology_class.is_outer_membrane_beta_barrel() {
-        return (
-            Vec::new(),
-            Some(ProssRescueAbstention::OuterMembraneBetaBarrel),
-            Some(
-                "Outer-membrane β-barrel detected (Goldenzweig et al., 2016): lipid-facing transmembrane β-strands require hydrophobic membrane-contact surfaces unsuitable for soluble cytosolic PROSS surface solubilization."
-                    .to_owned(),
-            ),
-        );
-    }
-    if inp.antibody_ig_v {
-        return (
-            Vec::new(),
-            Some(ProssRescueAbstention::AntibodyIgV),
-            Some(
-                "Immunoglobulin variable domain detected (Goldenzweig et al., 2016): somatic hypermutation inflates CDR entropy, so unconstrained MSA-entropy PROSS mutagenesis is skipped to protect antigen-binding loops."
-                    .to_owned(),
-            ),
-        );
-    }
-    if !any_pross_qualified {
-        return (
-            Vec::new(),
-            Some(ProssRescueAbstention::ShallowClade {
-                clade_neff: max_shallow_neff.max(1.0),
-                sampled_rows: max_shallow_rows,
-            }),
-            Some(format!(
-                "Clade evolutionary depth across projected domains is too shallow for PROSS PSSM rescue (max Neff = {:.1} < {MIN_PROSS_MSA_NEFF:.1}); PROSS mutations skipped.",
-                max_shallow_neff.max(1.0)
-            )),
-        );
+    if let Some((abs, note)) = check_composite_pross_abstention(
+        any_pross_qualified,
+        max_shallow_neff,
+        max_shallow_rows,
+        serp_abstention,
+        inp,
+    ) {
+        return (Vec::new(), Some(abs), Some(note));
     }
     all_ranked_pross.sort_by(|a, b| {
         a.predicted_delta_sap_8a
@@ -789,7 +817,13 @@ fn accumulate_single_domain_rescue_tracks(
         );
     }
 
-    if !inp.topology_class.is_outer_membrane_beta_barrel() && !inp.antibody_ig_v {
+    if !inp.topology_class.is_outer_membrane_beta_barrel()
+        && !inp.antibody_ig_v
+        && crate::surface_and_rescue::GlobularRescueEligibility::evaluate(
+            inp.intent,
+            Some(dom.fold_authority),
+        ) == crate::surface_and_rescue::GlobularRescueEligibility::Eligible
+    {
         if deep_pross {
             acc.any_pross_qualified = true;
             acc.all_ranked_pross
@@ -855,6 +889,7 @@ struct CompositeWindowEvalShared<'a> {
 
 struct CompositeWindowAccumulators {
     verified_3d_cofactors: Vec<CofactorCode>,
+    verified_3d_cofactor_spans: Vec<crate::chain_eval::holo_propagate::VerifiedHoloCofactor>,
     cofactor_pocket_mask: Vec<bool>,
     surf_acc: CompositeSurfaceAccumulator,
     domain_completeness: DomainCompleteness,
@@ -1029,6 +1064,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         for code in holo.verified_cofactors {
             if !acc.verified_3d_cofactors.contains(&code) {
                 acc.verified_3d_cofactors.push(code);
+            }
+        }
+        let full_len = acc.cofactor_pocket_mask.len();
+        for entry in holo.verified_cofactor_spans {
+            let shifted = entry.shift_by(win_s0, full_len);
+            if !acc.verified_3d_cofactor_spans.contains(&shifted) {
+                acc.verified_3d_cofactor_spans.push(shifted);
             }
         }
         for (local_q, &in_pocket) in holo.cofactor_pocket_mask.iter().enumerate() {
@@ -1334,6 +1376,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         // spine templates never leak into composite outcomes (`INV-W2A-COMPOSITE-3D-DUALTRACK-3`).
         let mut acc = CompositeWindowAccumulators {
             verified_3d_cofactors: Vec::new(),
+            verified_3d_cofactor_spans: Vec::new(),
             cofactor_pocket_mask: vec![false; construct_len],
             surf_acc: CompositeSurfaceAccumulator::default(),
             domain_completeness: DomainCompleteness::NotApplicable,
@@ -1350,6 +1393,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
 
         acc.verified_3d_cofactors.sort_unstable();
         acc.verified_3d_cofactors.dedup();
+        acc.verified_3d_cofactor_spans.sort_unstable();
+        acc.verified_3d_cofactor_spans.dedup();
         let surface_audit = acc.surf_acc.finalize();
         acc.raw_tail_exposed_free_cysteines
             .sort_unstable_by_key(|c| c.residue_1based);
@@ -1372,6 +1417,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             raw_tail_exposed_free_cysteines: acc.raw_tail_exposed_free_cysteines,
             raw_tail_buried_free_cysteines_count: acc.raw_tail_buried_free_cysteines_count,
             verified_3d_cofactors: acc.verified_3d_cofactors,
+            verified_3d_cofactor_spans: acc.verified_3d_cofactor_spans,
             cofactor_pocket_mask: FrameMask::from_vec(acc.cofactor_pocket_mask),
             pross_outcome,
             serp_outcome,

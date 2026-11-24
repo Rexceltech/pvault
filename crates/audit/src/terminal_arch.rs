@@ -65,11 +65,21 @@ impl<'a> TerminalArchitecture<'a> {
         raw_has_native_leading_sp: bool,
     ) -> Self {
         let signal_peptide = resolve_signal_peptide_order_status(chain, resolved_sp);
+        let (detected_tags, blocked_protease_sites) =
+            chain
+                .cleavage_profile
+                .as_ref()
+                .map_or((&[][..], &[][..]), |cp| {
+                    (
+                        cp.detected_tags.as_slice(),
+                        cp.blocked_protease_sites.as_slice(),
+                    )
+                });
         Self {
             intent,
             execution_mode,
-            detected_tags: &chain.cleavage_profile.detected_tags,
-            blocked_protease_sites: &chain.cleavage_profile.blocked_protease_sites,
+            detected_tags,
+            blocked_protease_sites,
             signal_peptide,
             is_cropped_slice,
             raw_has_native_leading_sp,
@@ -223,17 +233,20 @@ fn resolve_signal_peptide_order_status(
         } => {
             let sp_span = chain
                 .soluble_core_crop
-                .topology_spans
-                .iter()
-                .find(|s| s.kind == TopologySpanKind::SignalPeptide)
-                .map(|s| s.span)
-                .or_else(|| {
-                    chain
-                        .cleavage_profile
-                        .detected_tags
+                .as_ref()
+                .and_then(|crop| {
+                    crop.topology_spans
                         .iter()
-                        .find(|t| t.kind == TerminalTagKind::SignalPeptide)
-                        .map(|t| t.span)
+                        .find(|s| s.kind == TopologySpanKind::SignalPeptide)
+                        .map(|s| s.span)
+                })
+                .or_else(|| {
+                    chain.cleavage_profile.as_ref().and_then(|cp| {
+                        cp.detected_tags
+                            .iter()
+                            .find(|t| t.kind == TerminalTagKind::SignalPeptide)
+                            .map(|t| t.span)
+                    })
                 })
                 .unwrap_or_else(|| ConstructSpan1::prefix_to(cleavage_pos));
             if sp_span.start_1based() > 1 {
@@ -363,8 +376,8 @@ fn build_cytosolic_sp_remediation(
     next_start: u16,
     end_pos: u16,
 ) -> String {
-    let crop = &chain.soluble_core_crop;
-    if chain.tm_helices > 0
+    if let Some(crop) = chain.soluble_core_crop.as_ref()
+        && chain.tm_helices > 0
         && crop.crop_applied
         && !crop.contains_transmembrane_helix()
         && let Some(rec) = crop.recommended_span

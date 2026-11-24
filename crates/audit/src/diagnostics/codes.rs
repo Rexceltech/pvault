@@ -120,7 +120,8 @@ pub enum AuditDiagnosticCode {
     TooShortPeptide = 102,
     TruncatedGlobularDomain = 103,
     UltraconservedViolation = 104,
-    WhereFilterEmpty = 105,
+    UnauditedUnalignedSegment = 105,
+    WhereFilterEmpty = 106,
 }
 
 const _: () = assert!(core::mem::size_of::<AuditDiagnosticCode>() == 1);
@@ -129,7 +130,7 @@ const _: () = assert!(core::mem::size_of::<Option<AuditDiagnosticCode>>() == 1);
 impl AuditDiagnosticCode {
     /// Complete ordered table of every [`AuditDiagnosticCode`] variant aligned 1-to-1 with its
     /// `#[repr(u8)]` discriminant and [`Self::WIRE_NAMES`].
-    pub const ALL: [Self; 106] = [
+    pub const ALL: [Self; 107] = [
         Self::AlignmentGapsStripped,
         Self::AmbiguousResidueDetected,
         Self::AmbiguousResidueSequence,
@@ -235,11 +236,12 @@ impl AuditDiagnosticCode {
         Self::TooShortPeptide,
         Self::TruncatedGlobularDomain,
         Self::UltraconservedViolation,
+        Self::UnauditedUnalignedSegment,
         Self::WhereFilterEmpty,
     ];
 
     /// Strictly sorted canonical wire JSON `code` strings indexed by `AuditDiagnosticCode as usize`.
-    pub const WIRE_NAMES: [&'static str; 106] = [
+    pub const WIRE_NAMES: [&'static str; 107] = [
         "ALIGNMENT_GAPS_STRIPPED",
         "AMBIGUOUS_RESIDUE_DETECTED",
         "AMBIGUOUS_RESIDUE_SEQUENCE",
@@ -345,6 +347,7 @@ impl AuditDiagnosticCode {
         "TOO_SHORT_PEPTIDE",
         "TRUNCATED_GLOBULAR_DOMAIN",
         "ULTRACONSERVED_VIOLATION",
+        "UNAUDITED_UNALIGNED_SEGMENT",
         "WHERE_FILTER_EMPTY",
     ];
 

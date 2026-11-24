@@ -13,7 +13,7 @@ use super::msa_mi::{
     compute_apc_marginals_and_weighted_coupled_pairs_from_bitmasks,
     compute_damped_mi_matrix_from_bitmasks, pairwise_epistatic_log2_bits,
 };
-use super::parsers::{format_top_defect, parse_labeled_construct_sequence};
+use super::parsers::{format_top_defect, parse_labeled_construct_sequence_tolerant};
 use super::potts::{
     HoistedPottsWtContext, MAX_POTTS_ACTIVE_COLS, PottsColumnScope, PottsDirectCouplingModel,
     PottsDirectCouplingPair, PottsSolveOutcome, PottsSolverBackend, PottsSolverConfig,
@@ -1022,6 +1022,31 @@ struct EvaluatedBatchParent {
     raw_epistatic: f32,
 }
 
+/// Closed batch outlier tier guaranteeing strict leaderboard ordering (`P1-8`):
+/// `Aligned (0) < UnalignedProtein (1) < NucleotideLike (2) < EmptySequence (3)`.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum BatchOutlierClass {
+    Aligned = 0,
+    UnalignedProtein = 1,
+    NucleotideLike = 2,
+    EmptySequence = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<BatchOutlierClass>() == 1);
+
+impl BatchOutlierClass {
+    #[inline]
+    const fn is_outlier(self) -> bool {
+        !matches!(self, Self::Aligned)
+    }
+
+    #[inline]
+    const fn is_degenerate_zero_score(self) -> bool {
+        matches!(self, Self::NucleotideLike | Self::EmptySequence)
+    }
+}
+
 struct EvaluatedBatchCandidate {
     construct_idx: u16,
     construct_label: String,
@@ -1030,6 +1055,7 @@ struct EvaluatedBatchCandidate {
     raw_indep: f32,
     raw_epistatic: f32,
     ultraconserved_violations: u16,
+    outlier_class: BatchOutlierClass,
     is_unaligned_outlier: bool,
     top_defect: String,
 }
@@ -2099,7 +2125,7 @@ impl HoistedClusterEpistasisTable {
 
         let mut raw_candidates = Vec::with_capacity(construct_seqs.len());
         for (idx, raw_entry) in construct_seqs.iter().enumerate() {
-            let (label, residues) = parse_labeled_construct_sequence(raw_entry, idx)?;
+            let (label, residues) = parse_labeled_construct_sequence_tolerant(raw_entry, idx)?;
             raw_candidates.push(self.evaluate_batch_candidate(
                 idx as u16,
                 label,
@@ -2115,15 +2141,14 @@ impl HoistedClusterEpistasisTable {
             anchor,
             parent_at_col,
         } = resolve_batch_mode_and_anchor(&raw_candidates, effective_policy, parent_ref);
-        let mut entries = build_ranked_batch_entries(
+        let mut ranked = build_ranked_batch_entries(
             raw_candidates,
             ranking_mode,
             anchor,
             parent_at_col.as_deref(),
         );
-        entries.sort_by(|a, b| {
-            a.is_unaligned_outlier
-                .cmp(&b.is_unaligned_outlier)
+        ranked.sort_by(|(ca, a), (cb, b)| {
+            ca.cmp(cb)
                 .then_with(|| b.composite_score.total_cmp(&a.composite_score))
                 .then_with(|| {
                     a.ultraconserved_violations
@@ -2132,6 +2157,8 @@ impl HoistedClusterEpistasisTable {
                 .then_with(|| a.mutated_sites.cmp(&b.mutated_sites))
                 .then_with(|| a.construct_idx.cmp(&b.construct_idx))
         });
+        let mut entries: Vec<ConstructBatchRankEntry> =
+            ranked.into_iter().map(|(_, entry)| entry).collect();
         for (i, entry) in entries.iter_mut().enumerate() {
             entry.rank = (i + 1) as u16;
         }
@@ -2195,8 +2222,34 @@ impl HoistedClusterEpistasisTable {
         min_aligned_cols: u16,
         validated_parent: Option<&EvaluatedBatchParent>,
     ) -> EvaluatedBatchCandidate {
-        let is_nucleotide_like =
-            crate::biophysics::evaluate_nucleotide_like_sequence(residues).is_some();
+        if residues.is_empty() {
+            return EvaluatedBatchCandidate {
+                construct_idx,
+                construct_label,
+                at_col: Vec::new(),
+                mutated_sites: 0,
+                raw_indep: 0.0,
+                raw_epistatic: 0.0,
+                ultraconserved_violations: 0,
+                outlier_class: BatchOutlierClass::EmptySequence,
+                is_unaligned_outlier: true,
+                top_defect: "EMPTY_SEQUENCE".to_string(),
+            };
+        }
+        if crate::biophysics::evaluate_nucleotide_like_sequence(residues).is_some() {
+            return EvaluatedBatchCandidate {
+                construct_idx,
+                construct_label,
+                at_col: Vec::new(),
+                mutated_sites: 0,
+                raw_indep: 0.0,
+                raw_epistatic: 0.0,
+                ultraconserved_violations: 0,
+                outlier_class: BatchOutlierClass::NucleotideLike,
+                is_unaligned_outlier: true,
+                top_defect: "NUCLEOTIDE_LIKE".to_string(),
+            };
+        }
         let (scored_slice, cassette_offset) =
             strip_non_homologous_terminal_cassette(residues, &self.centroid_residues);
         let (scan, at_col) =
@@ -2204,13 +2257,15 @@ impl HoistedClusterEpistasisTable {
         let clade_pct_id = scan.aligned_pct_id();
         let parent_pct_id = validated_parent
             .map(|parent| aligned_column_pairwise_identity_pct(&at_col, &parent.at_col));
-        let is_unaligned_outlier = is_nucleotide_like
-            || scan.aligned_positions < min_aligned_cols
+        let is_unaligned_outlier = scan.aligned_positions < min_aligned_cols
             || (clade_pct_id < MIN_BATCH_CLADE_HOMOLOGY_PCT
                 && parent_pct_id.is_none_or(|p| p < MIN_BATCH_CLADE_HOMOLOGY_PCT));
-        let top_defect = if is_nucleotide_like {
-            "NUCLEOTIDE_LIKE".to_string()
-        } else if is_unaligned_outlier {
+        let outlier_class = if is_unaligned_outlier {
+            BatchOutlierClass::UnalignedProtein
+        } else {
+            BatchOutlierClass::Aligned
+        };
+        let top_defect = if is_unaligned_outlier {
             "UNALIGNED_OUTLIER".to_string()
         } else {
             format_top_defect(&scan.sites, scan.worst_single, scan.worst_indel)
@@ -2223,7 +2278,8 @@ impl HoistedClusterEpistasisTable {
             raw_indep: scan.delta_e_indep,
             raw_epistatic: scan.delta_e_epistatic,
             ultraconserved_violations: scan.ultraconserved_violations,
-            is_unaligned_outlier,
+            outlier_class,
+            is_unaligned_outlier: outlier_class.is_outlier(),
             top_defect,
         }
     }
@@ -3868,7 +3924,10 @@ fn resolve_batch_mode_and_anchor(
             }
         }
         _ => {
-            let anchor0 = candidates.first().filter(|c| !c.is_unaligned_outlier);
+            let anchor0 = candidates
+                .iter()
+                .find(|c| c.outlier_class != BatchOutlierClass::EmptySequence)
+                .filter(|c| !c.is_unaligned_outlier);
             if let Some(first) = anchor0 {
                 let all_near_first =
                     candidates
@@ -3900,27 +3959,30 @@ fn build_ranked_batch_entries(
     ranking_mode: BatchRankingMode,
     anchor: Option<(f32, f32)>,
     parent_at_col: Option<&[Option<Residue>]>,
-) -> Vec<ConstructBatchRankEntry> {
+) -> Vec<(BatchOutlierClass, ConstructBatchRankEntry)> {
     let positive_outlier_anchor = anchor.filter(|&(ai, ae)| ai + ae > 0.0);
     candidates
         .into_iter()
         .map(|cand| {
-            let (delta_log_odds, epistatic_penalty, effect_class) = if cand.is_unaligned_outlier {
-                let (ai, ae) = positive_outlier_anchor.unwrap_or((0.0, 0.0));
-                (cand.raw_indep - ai, cand.raw_epistatic - ae, None)
-            } else {
-                let (ai, ae) = anchor.unwrap_or((0.0, 0.0));
-                let indep = cand.raw_indep - ai;
-                let epi = cand.raw_epistatic - ae;
-                let total = indep + epi;
-                let cls = match ranking_mode {
-                    BatchRankingMode::ParentAnchored => {
-                        Some(MutationalEffectClass::from_delta_e(total))
-                    }
-                    BatchRankingMode::DivergentOrtholog => None,
+            let (delta_log_odds, epistatic_penalty, effect_class) =
+                if cand.outlier_class.is_degenerate_zero_score() {
+                    (0.0, 0.0, None)
+                } else if cand.is_unaligned_outlier {
+                    let (ai, ae) = positive_outlier_anchor.unwrap_or((0.0, 0.0));
+                    (cand.raw_indep - ai, cand.raw_epistatic - ae, None)
+                } else {
+                    let (ai, ae) = anchor.unwrap_or((0.0, 0.0));
+                    let indep = cand.raw_indep - ai;
+                    let epi = cand.raw_epistatic - ae;
+                    let total = indep + epi;
+                    let cls = match ranking_mode {
+                        BatchRankingMode::ParentAnchored => {
+                            Some(MutationalEffectClass::from_delta_e(total))
+                        }
+                        BatchRankingMode::DivergentOrtholog => None,
+                    };
+                    (indep, epi, cls)
                 };
-                (indep, epi, cls)
-            };
             let composite_score = delta_log_odds + epistatic_penalty;
             let mutated_sites = if !cand.is_unaligned_outlier
                 && ranking_mode == BatchRankingMode::ParentAnchored
@@ -3930,20 +3992,23 @@ fn build_ranked_batch_entries(
             } else {
                 cand.mutated_sites
             };
-            ConstructBatchRankEntry {
-                rank: 0,
-                construct_idx: cand.construct_idx,
-                construct_label: cand.construct_label,
-                mutated_sites,
-                composite_score,
-                delta_log_odds,
-                epistatic_penalty,
-                ultraconserved_violations: cand.ultraconserved_violations,
-                effect_class,
-                is_unaligned_outlier: cand.is_unaligned_outlier,
-                ranking_mode,
-                top_defect: cand.top_defect,
-            }
+            (
+                cand.outlier_class,
+                ConstructBatchRankEntry {
+                    rank: 0,
+                    construct_idx: cand.construct_idx,
+                    construct_label: cand.construct_label,
+                    mutated_sites,
+                    composite_score,
+                    delta_log_odds,
+                    epistatic_penalty,
+                    ultraconserved_violations: cand.ultraconserved_violations,
+                    effect_class,
+                    is_unaligned_outlier: cand.is_unaligned_outlier,
+                    ranking_mode,
+                    top_defect: cand.top_defect,
+                },
+            )
         })
         .collect()
 }

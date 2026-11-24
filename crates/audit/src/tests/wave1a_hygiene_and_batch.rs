@@ -198,18 +198,14 @@ fn wave1a_req2_three_layer_x_unk_guard_blocks_poly_unk_and_cofactor_hallucinatio
     );
     let x_ch = &x_rep.chains[0];
     assert_eq!(x_ch.matched_accession, None);
+    assert!(x_ch.surface_audit.is_none());
+    assert!(x_ch.cofactors.is_empty() && x_rep.cofactors.is_empty());
     assert!(
-        x_ch.surface_audit.is_none(),
-        "30x X must never attach a 3D template"
-    );
-    assert!(
-        x_ch.cofactors.is_empty() && x_rep.cofactors.is_empty(),
-        "30x X must never hallucinate CLA cofactors: {:?}",
-        x_ch.cofactors
-    );
-    assert_eq!(
-        x_ch.cleavage_profile.mature_n_degron.recommendation,
-        "Skipped: sequence contains excessive ambiguous residues (X/B/Z/J/O)."
+        x_ch.cleavage_profile.is_none()
+            && x_ch.buffer_audit.is_none()
+            && x_ch.boundary_cap_audit.is_none()
+            && x_ch.soluble_core_crop.is_none(),
+        "Short-circuit ambiguous chain must omit all biophysical sub-audits (P1-9)"
     );
     assert!(!format!("{x_rep:?}").contains('\0'));
 
@@ -290,7 +286,7 @@ fn wave1a_req3_iterative_n_terminal_cleavage_peel_his6_sumo_tev_gfp() {
         .expect("audit His6-SUMO-TEV-GFP");
     assert_eq!(rep.chains.len(), 1);
     let ch = &rep.chains[0];
-    let cp = &ch.cleavage_profile;
+    let cp = ch.cp();
 
     assert_eq!(ch.matched_accession.as_deref(), Some("P42212"));
     assert!(
@@ -384,12 +380,12 @@ fn wave1a_req4_conserved_cterm_ctag_guard_syua_wt_a53t_vs_engineered_gfp_epea() 
         .expect("audit SYUA WT");
     assert!(
         !rep_wt.chains[0]
-            .cleavage_profile
+            .cp()
             .detected_tags
             .iter()
             .any(|t| t.display_string() == "C-term C-tag"),
         "SYUA WT on diverged ortholog centroid must suppress C-term C-tag: {:?}",
-        rep_wt.chains[0].cleavage_profile.detected_tags
+        rep_wt.chains[0].cp().detected_tags
     );
 
     // SYUA A53T mutant against diverged ortholog centroid suppresses C-term C-tag
@@ -398,12 +394,12 @@ fn wave1a_req4_conserved_cterm_ctag_guard_syua_wt_a53t_vs_engineered_gfp_epea() 
         .expect("audit SYUA A53T");
     assert!(
         !rep_a53t.chains[0]
-            .cleavage_profile
+            .cp()
             .detected_tags
             .iter()
             .any(|t| t.display_string() == "C-term C-tag"),
         "SYUA A53T must suppress C-term C-tag: {:?}",
-        rep_a53t.chains[0].cleavage_profile.detected_tags
+        rep_a53t.chains[0].cp().detected_tags
     );
 
     // Engineered GFP-EPEA MUST still detect C-term C-tag despite single contaminant in cluster
@@ -412,12 +408,12 @@ fn wave1a_req4_conserved_cterm_ctag_guard_syua_wt_a53t_vs_engineered_gfp_epea() 
         .expect("audit GFP-EPEA");
     assert!(
         rep_gfp.chains[0]
-            .cleavage_profile
+            .cp()
             .detected_tags
             .iter()
             .any(|t| t.display_string() == "C-term C-tag"),
         "Engineered GFP-EPEA must still detect C-term C-tag: {:?}",
-        rep_gfp.chains[0].cleavage_profile.detected_tags
+        rep_gfp.chains[0].cp().detected_tags
     );
 
     // 3. C-extended centroid (`SYUA + 3-aa tail`) with majority (>= 50%) native EPEA members
@@ -437,12 +433,12 @@ fn wave1a_req4_conserved_cterm_ctag_guard_syua_wt_a53t_vs_engineered_gfp_epea() 
         .expect("audit SYUA A53T against C-extended centroid");
     assert!(
         !rep_ext.chains[0]
-            .cleavage_profile
+            .cp()
             .detected_tags
             .iter()
             .any(|t| t.display_string() == "C-term C-tag"),
         "Majority EPEA cluster members must suppress C-term C-tag even when centroid is C-extended: {:?}",
-        rep_ext.chains[0].cleavage_profile.detected_tags
+        rep_ext.chains[0].cp().detected_tags
     );
 }
 

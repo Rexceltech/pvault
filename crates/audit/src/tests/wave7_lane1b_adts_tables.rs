@@ -80,12 +80,12 @@ fn lane1b_req1_tag_cassette_outcome_separates_signal_peptide_from_affinity_tags(
     ch.has_signal_peptide = true;
     ch.signal_peptide_cleavage_pos = pvault_core::types::ConstructPos1::new(25);
     ch.signal_peptide_provenance = Some(SignalPeptideProvenance::Predicted);
-    ch.cleavage_profile.detected_tags = vec![DetectedTerminalTagDto {
+    ch.cleavage_profile.as_mut().expect("cp").detected_tags = vec![DetectedTerminalTagDto {
         kind: TerminalTagKind::SignalPeptide,
         terminus: TagTerminus::NTerm,
         span: cspan(1, 25),
     }];
-    ch.cleavage_profile.protease_site = None;
+    ch.cleavage_profile.as_mut().expect("cp").protease_site = None;
 
     let diags =
         build_test_chain_diagnostics(&ch, ConstructCompartmentIntent::Cytosolic, false, &[], &[]);
@@ -110,7 +110,8 @@ fn lane1b_req1_tag_cassette_outcome_separates_signal_peptide_from_affinity_tags(
 
     // 2. Pure SignalPeptide + "Signal peptidase I" under Secreted intent -> neither Cleavable nor Retained tag
     let mut sec_sp = ch.clone();
-    sec_sp.cleavage_profile.protease_site = Some("Signal peptidase I".to_owned());
+    sec_sp.cleavage_profile.as_mut().expect("cp").protease_site =
+        Some("Signal peptidase I".to_owned());
     let diags_sec = build_test_chain_diagnostics(
         &sec_sp,
         ConstructCompartmentIntent::Secreted,
@@ -132,6 +133,8 @@ fn lane1b_req1_tag_cassette_outcome_separates_signal_peptide_from_affinity_tags(
     let end_u16 = u16::try_from(gpx4_like.len()).expect("len u16");
     sp_plus_his
         .cleavage_profile
+        .as_mut()
+        .expect("cp")
         .detected_tags
         .push(DetectedTerminalTagDto {
             kind: TerminalTagKind::HisTag,
@@ -249,8 +252,8 @@ fn lane1b_req2_hrv3c_thrombin_and_unlocalized_span_fail_closed() {
     ] {
         let res = parse_residues(&"A".repeat(80));
         let mut ch = make_minimal_chain_dto(&res);
-        ch.cleavage_profile.protease_site = Some(protease_label.to_owned());
-        ch.cleavage_profile.mature_span = Some(cspan(15, 80));
+        ch.cleavage_profile.as_mut().expect("cp").protease_site = Some(protease_label.to_owned());
+        ch.cleavage_profile.as_mut().expect("cp").mature_span = Some(cspan(15, 80));
         // Unlocalized (span == None) with mature_span == Some(...) must fail closed!
         let motif_none = StructuredLiabilityMotif::from_parts(handle, "Protease Site", None);
         ch.liability_motifs = vec![motif_none.display.clone()];
@@ -448,9 +451,10 @@ fn lane1b_req4_single_source_ndegron_prose_eliminates_p1_pro_and_hrv3c_contradic
     //    spacer (`ENLYFQ|GS`), NEVER a 1-aa `G/S/A` spacer (which leaves P2'=Pro GID4 degron).
     let pro_cargo = parse_residues("PDEKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDQLS");
     let mut ch_cpro = make_minimal_chain_dto(&pro_cargo);
-    ch_cpro.cleavage_profile.cleavage_pos = pvault_core::types::ConstructPos1::new(10);
-    ch_cpro.cleavage_profile.protease_site = Some("SUMO/Ulp1".to_owned());
-    assert_eq!(ch_cpro.cleavage_profile.mature_n_degron.first_residue, 'P');
+    ch_cpro.cleavage_profile.as_mut().expect("cp").cleavage_pos =
+        pvault_core::types::ConstructPos1::new(10);
+    ch_cpro.cleavage_profile.as_mut().expect("cp").protease_site = Some("SUMO/Ulp1".to_owned());
+    assert_eq!(ch_cpro.cp().mature_n_degron.first_residue, 'P');
     let diags_cpro = build_test_chain_diagnostics(
         &ch_cpro,
         ConstructCompartmentIntent::Cytosolic,
@@ -478,7 +482,7 @@ fn lane1b_req4_single_source_ndegron_prose_eliminates_p1_pro_and_hrv3c_contradic
     let hrv3c_seq =
         parse_residues("MGSSHHHHHHSSGLEVLFQGPDEKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDQLS");
     let ch_hrv = make_minimal_chain_dto(&hrv3c_seq);
-    assert!(ch_hrv.cleavage_profile.cleavage_pos.is_some());
+    assert!(ch_hrv.cp().cleavage_pos.is_some());
     let diags_hrv = build_test_chain_diagnostics(
         &ch_hrv,
         ConstructCompartmentIntent::Cytosolic,
@@ -702,8 +706,8 @@ fn lane1b_req6_omp_text_and_mkflvllfnq_low_charge_routing() {
     // Short hydrophobic peptide MKFLVLLFNQ (pI ~8.75, Z ~+0.55) -> Warning LOW_NET_CHARGE_PH74
     let pep = parse_residues("MKFLVLLFNQ");
     let ch_pep = make_minimal_chain_dto(&pep);
-    assert!(ch_pep.buffer_audit.active_pi > 7.90);
-    assert!(ch_pep.buffer_audit.net_charge_ph74.abs() < 1.50);
+    assert!(ch_pep.buf().active_pi > 7.90);
+    assert!(ch_pep.buf().net_charge_ph74.abs() < 1.50);
     let diags_pep = build_test_chain_diagnostics(
         &ch_pep,
         ConstructCompartmentIntent::Cytosolic,
@@ -732,13 +736,13 @@ fn lane1b_req6_buffer_zone_verdict_symmetry_boundaries_and_multimer_reconciliati
 
     // 1. Symmetric active_pi == 7.90_f32 (non-empty curve, in_precipitation_zone == false) -> ISOELECTRIC_CRASH_PH74
     let mut ch_790 = make_minimal_chain_dto(&soluble);
-    ch_790.buffer_audit = IsoelectricBufferAuditDto {
+    ch_790.buffer_audit = Some(IsoelectricBufferAuditDto {
         in_precipitation_zone: false,
         active_pi: 7.90_f32,
         net_charge_ph74: 2.50_f32,
         charge_curve_ph55_95: [2.50_f32; 17],
         ..IsoelectricBufferAuditDto::default()
-    };
+    });
     let diags_790 = build_test_chain_diagnostics(
         &ch_790,
         ConstructCompartmentIntent::Cytosolic,
@@ -755,7 +759,7 @@ fn lane1b_req6_buffer_zone_verdict_symmetry_boundaries_and_multimer_reconciliati
 
     // 2. Empty slice (active_pi == 7.0, is_empty_slice == true, in_precip == false) -> PASS
     let mut ch_empty = make_minimal_chain_dto(&soluble);
-    ch_empty.buffer_audit = evaluate_isoelectric_buffer_audit(&[]);
+    ch_empty.buffer_audit = Some(evaluate_isoelectric_buffer_audit(&[]));
     let diags_empty = build_test_chain_diagnostics(
         &ch_empty,
         ConstructCompartmentIntent::Cytosolic,
@@ -771,13 +775,13 @@ fn lane1b_req6_buffer_zone_verdict_symmetry_boundaries_and_multimer_reconciliati
 
     // 3. 2dp rounding boundary (in_precip == true, pI = 6.50, Z = -1.50) -> LOW_NET_CHARGE_PH74 (never PASS)
     let mut ch_round = make_minimal_chain_dto(&soluble);
-    ch_round.buffer_audit = IsoelectricBufferAuditDto {
+    ch_round.buffer_audit = Some(IsoelectricBufferAuditDto {
         in_precipitation_zone: true,
         active_pi: 6.50_f32,
         net_charge_ph74: -1.50_f32,
         charge_curve_ph55_95: [-1.496_f32; 17],
         ..IsoelectricBufferAuditDto::default()
-    };
+    });
     let diags_round = build_test_chain_diagnostics(
         &ch_round,
         ConstructCompartmentIntent::Cytosolic,
@@ -797,12 +801,12 @@ fn lane1b_req6_buffer_zone_verdict_symmetry_boundaries_and_multimer_reconciliati
 
     // 4. NaN active_pi fails closed to Warning ISOELECTRIC_CRASH_PH74
     let mut ch_nan = make_minimal_chain_dto(&soluble);
-    ch_nan.buffer_audit = IsoelectricBufferAuditDto {
+    ch_nan.buffer_audit = Some(IsoelectricBufferAuditDto {
         in_precipitation_zone: false,
         active_pi: f32::NAN,
         net_charge_ph74: 3.0,
         ..IsoelectricBufferAuditDto::default()
-    };
+    });
     let diags_nan = build_test_chain_diagnostics(
         &ch_nan,
         ConstructCompartmentIntent::Cytosolic,
@@ -856,6 +860,7 @@ fn lane1b_req6_multimer_low_net_charge_cross_ref_reconciliation() {
         one_d_ctx: OneDDiagnosticsContext::default(),
         is_cropped_slice: false,
         raw_has_native_leading_sp: false,
+        suite_flags: crate::diagnostics::AuditSuiteRequestFlags::default(),
     });
     reconcile_chain_isoelectric_cross_refs(&mut diags_multi, ComplexBufferOutcome::NarrowWindow);
     let multi_low = diags_multi

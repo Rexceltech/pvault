@@ -45,8 +45,8 @@ fn step1_cropped_inserts_pass_and_synthetic_tag_cassettes_do_not_pollute_liabili
         .audit_construct(&ConstructAuditQuery::new(&retained_tags))
         .expect("retained tags audit");
     let ch_ret = &rep_ret.chains[0];
-    assert_eq!(ch_ret.cleavage_profile.protease_site, None);
-    assert!(ch_ret.cleavage_profile.target_core_span.is_some());
+    assert_eq!(ch_ret.cp().protease_site, None);
+    assert!(ch_ret.cp().target_core_span.is_some());
     assert!(
         ch_ret.inter_domain_linkers.is_empty(),
         "Twin-Strep GGGS spacer must be excluded from inter_domain_linkers: {:?}",
@@ -126,7 +126,7 @@ fn step1_masked_signal_peptide_behind_cytosolic_tag_emits_exact_span_and_misorde
     let rep_mem = svc
         .audit_construct(&q_mem)
         .expect("SP + MultiPassTM + C-His6 Membrane audit");
-    let mem_crop = &rep_mem.chains[0].soluble_core_crop;
+    let mem_crop = rep_mem.chains[0].crop();
     assert!(
         !mem_crop.crop_applied,
         "Membrane SP-only trim must resolve to CropDecision::NotNeeded (crop_applied == false): {mem_crop:?}"
@@ -945,13 +945,10 @@ fn wave6_4layer_cropper_microsnap_and_two_slice_rollup() {
     );
 
     let ch_flz1 = &rep.chains[0];
-    assert!(ch_flz1.soluble_core_crop.crop_applied);
-    assert_eq!(
-        ch_flz1.soluble_core_crop.recommended_span,
-        Some(cspan(66, 135))
-    );
+    assert!(ch_flz1.crop().crop_applied);
+    assert_eq!(ch_flz1.crop().recommended_span, Some(cspan(66, 135)));
     let flz1_crop_buf = ch_flz1.cropped_buffer_audit.expect("cropped_buffer_audit");
-    assert!((flz1_crop_buf.active_pi - ch_flz1.buffer_audit.active_pi).abs() > 0.2);
+    assert!((flz1_crop_buf.active_pi - ch_flz1.buf().active_pi).abs() > 0.2);
     assert!(
         !rep.diagnostics.iter().any(|d| {
             d.chain_id == Some(1)
@@ -967,13 +964,10 @@ fn wave6_4layer_cropper_microsnap_and_two_slice_rollup() {
     }));
 
     let ch_kinb2 = &rep.chains[1];
-    assert_eq!(
-        ch_kinb2.soluble_core_crop.recommended_span,
-        Some(cspan(69, 289))
-    );
+    assert_eq!(ch_kinb2.crop().recommended_span, Some(cspan(69, 289)));
     assert!(
         ch_kinb2
-            .soluble_core_crop
+            .crop()
             .removed_functional_motifs
             .iter()
             .any(|m| m.motif_id == "myristoylation_n_gly" && m.span == cspan(1, 7))
@@ -993,10 +987,7 @@ fn wave6_4layer_cropper_microsnap_and_two_slice_rollup() {
     );
 
     let ch_flz13 = &rep.chains[2];
-    assert_eq!(
-        ch_flz13.soluble_core_crop.recommended_span,
-        Some(cspan(1, 187))
-    );
+    assert_eq!(ch_flz13.crop().recommended_span, Some(cspan(1, 187)));
     assert!(
         !rep.diagnostics
             .iter()
@@ -1067,7 +1058,7 @@ fn wave6_partial_template_abstention_and_complex_ph_pass() {
             ">PARTIAL1\n{partial_seq}"
         )))
         .expect("partial template audit");
-    assert!(!rep_partial.chains[0].soluble_core_crop.crop_applied);
+    assert!(!rep_partial.chains[0].crop().crop_applied);
     assert!(rep_partial.chains[0].cropped_buffer_audit.is_none());
     assert!(rep_partial.diagnostics.iter().any(|d| {
         d.code.as_str() == "SOLUBLE_CORE_CROP_SKIPPED"
@@ -1163,11 +1154,11 @@ fn make_idr_test_chain(
         compartment_hints: Vec::new(),
         cofactors: Vec::new(),
         backup_orthologs: Vec::new(),
-        cleavage_profile: CleavageMatureProfileDto::default(),
-        buffer_audit: IsoelectricBufferAuditDto::default(),
+        cleavage_profile: Some(CleavageMatureProfileDto::default()),
+        buffer_audit: Some(IsoelectricBufferAuditDto::default()),
         cropped_buffer_audit: None,
-        boundary_cap_audit: TerminalBoundaryCapAuditDto::default(),
-        soluble_core_crop: SolubleCoreCropDto {
+        boundary_cap_audit: Some(TerminalBoundaryCapAuditDto::default()),
+        soluble_core_crop: Some(SolubleCoreCropDto {
             recommended_span: Some(cspan(rec_span.0, rec_span.1)),
             crop_applied,
             trimmed_n_term_residues: rec_span.0.saturating_sub(1),
@@ -1185,7 +1176,7 @@ fn make_idr_test_chain(
             }],
             rationale: Vec::new(),
             removed_functional_motifs: Vec::new(),
-        },
+        }),
         domains: Vec::new(),
         template_mutations: Vec::new(),
         putative_nglyc_positions: Vec::new(),
@@ -1220,10 +1211,10 @@ fn run_idr_diags(
         ch.inter_domain_linkers.clone(),
     );
     let crop_decision = abstention.map_or_else(
-        || crate::crop_3d::resolve_intent_crop_decision(&ch.soluble_core_crop, intent, None, None),
+        || crate::crop_3d::resolve_intent_crop_decision(ch.crop(), intent, None, None),
         |reason| crate::CropDecision::Abstained {
             reason: reason.to_owned(),
-            span: ch.soluble_core_crop.recommended_span,
+            span: ch.crop().recommended_span,
         },
     );
     build_single_chain_diagnostics(&ChainDiagnosticsInput {
@@ -1246,6 +1237,7 @@ fn run_idr_diags(
         linker_eval: &linker_eval,
         crop_decision: &crop_decision,
         raw_has_native_leading_sp: false,
+        suite_flags: crate::diagnostics::AuditSuiteRequestFlags::default(),
         is_cropped_slice: is_cropped,
         raw_membrane_n_term_topology:
             pvault_core::biophysics::MembraneNTermTopology::CytosolicInside,
@@ -1308,11 +1300,16 @@ fn edge_case_2a_terminal_idr_prose_guard_uncropped_post_sp_and_membrane() {
 fn edge_case_2a_terminal_idr_prose_guard_cropped_one_sided_and_partially_trimmed() {
     use super::super::diagnostics::dedup_post_crop_against_raw;
 
+    let zero_trims = |ch: &mut ChainViabilityDto| {
+        let crop = ch.soluble_core_crop.as_mut().expect("crop");
+        crop.trimmed_n_term_residues = 0;
+        crop.trimmed_c_term_residues = 0;
+    };
+
     // 1. Cropped chain with cs > 1 (61..=260 on 300 aa) carrying interior IDR (140..=195)
     let raw_cropped_int = make_idr_test_chain(300, (140, 195), true, (61, 260), None);
     let mut slice_cropped_int = make_idr_test_chain(200, (140, 195), false, (61, 260), None);
-    slice_cropped_int.soluble_core_crop.trimmed_n_term_residues = 0;
-    slice_cropped_int.soluble_core_crop.trimmed_c_term_residues = 0;
+    zero_trims(&mut slice_cropped_int);
     let raw_int = run_idr_diags(
         &raw_cropped_int,
         ConstructCompartmentIntent::Cytosolic,
@@ -1349,7 +1346,7 @@ fn edge_case_2a_terminal_idr_prose_guard_cropped_one_sided_and_partially_trimmed
     // 2. One-sided cropped chain (1..=239 on 300 aa) retaining opposite-terminus IDR (4..=67)
     let raw_one_sided = make_idr_test_chain(300, (4, 67), true, (1, 239), None);
     let mut slice_one_sided = make_idr_test_chain(239, (4, 67), false, (1, 239), None);
-    slice_one_sided.soluble_core_crop.trimmed_c_term_residues = 0;
+    zero_trims(&mut slice_one_sided);
     let raw_os = run_idr_diags(
         &raw_one_sided,
         ConstructCompartmentIntent::Cytosolic,
@@ -1383,8 +1380,7 @@ fn edge_case_2a_terminal_idr_prose_guard_cropped_one_sided_and_partially_trimmed
 
     // 3. Partially-trimmed terminal IDR (1..=70 cropped to 16..=200 -> clamped 16..=70 on cropped slice)
     let mut slice_partial = make_idr_test_chain(185, (16, 70), false, (16, 200), None);
-    slice_partial.soluble_core_crop.trimmed_n_term_residues = 0;
-    slice_partial.soluble_core_crop.trimmed_c_term_residues = 0;
+    zero_trims(&mut slice_partial);
     let partial_rem = run_idr_diags(
         &slice_partial,
         ConstructCompartmentIntent::Cytosolic,
@@ -1434,6 +1430,7 @@ fn edge_case_2a_crop_abstention_reasons_msa_motif_moderate_plddt_and_min_trim() 
             interchain_disulfide_mask: pvault_core::types::FrameMask::falses(full_seq.len()),
             cofactor_pocket_mask: pvault_core::types::FrameMask::falses(full_seq.len()),
             verified_3d_cofactors: Vec::new(),
+            verified_3d_cofactor_spans: Vec::new(),
             has_shared_3d_co_complex: false,
         }
     };
@@ -1558,10 +1555,10 @@ fn edge_case_1b_1c_surface_audit_raw_cys_alignment_and_cropped_complex_ph_sweep(
     assert_eq!(rep.chains.len(), 2);
     let ch1 = &rep.chains[0];
     assert!(
-        ch1.soluble_core_crop.crop_applied,
+        ch1.crop().crop_applied,
         "Chain 1 basic disordered tail must crop"
     );
-    assert!(ch1.buffer_audit.in_precipitation_zone);
+    assert!(ch1.buf().in_precipitation_zone);
     assert!(
         !ch1.cropped_buffer_audit
             .expect("cropped buf")

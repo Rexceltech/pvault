@@ -208,6 +208,7 @@ fn run_diags_with_completeness(
         linker_eval: &linker_eval,
         crop_decision: &crate::CropDecision::NotNeeded,
         raw_has_native_leading_sp: false,
+        suite_flags: crate::diagnostics::AuditSuiteRequestFlags::default(),
         one_d_ctx: crate::diagnostics::OneDDiagnosticsContext::default(),
         is_cropped_slice: false,
     })
@@ -453,6 +454,8 @@ fn wave4a_req1_natural_ortholog_drift_omits_negative_delta_e_in_pass() {
         aligned_pct_id: 96.0,
         violations: Vec::new(),
         fitness: FitnessEvalOutcome::scored_from_summary(drift_summary),
+        aligned_span: None,
+        unaudited_segments: Vec::new(),
     };
     let drift_diags = run_diags_with_completeness(
         &ch_drift,
@@ -615,6 +618,8 @@ fn wave4a_req2_domak_3d_bisected_globular_domain_and_controls() {
         aligned_pct_id: 98.0,
         violations: Vec::new(),
         fitness: FitnessEvalOutcome::NotApplicable,
+        aligned_span: None,
+        unaudited_segments: Vec::new(),
     };
     let diags = run_diags_with_completeness(
         &ch_half,
@@ -779,6 +784,7 @@ fn wave4a_req3_uniform_deep_clade_gate_serp_mi_apc_and_twilight_zone() {
                 fold_authority: None,
                 antibody_ig_v: false,
                 topology_class: crate::chain_eval::ChainTopologyClass::Globular,
+                active_vault_name: None,
                 raw_non_titratable_cys_masked: surf.raw_non_titratable_cys_masked,
             },
             (8, 4),

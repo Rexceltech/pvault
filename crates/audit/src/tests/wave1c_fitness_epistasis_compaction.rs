@@ -699,18 +699,22 @@ fn make_minimal_chain_dto(chain_id: u32, header: &str, seq_len: usize) -> ChainV
         compartment_hints: Vec::new(),
         cofactors: Vec::new(),
         backup_orthologs: Vec::new(),
-        cleavage_profile: pvault_core::biophysics::evaluate_cleavage_and_mature_profile(
-            poly,
-            ConstructCompartmentIntent::Cytosolic,
+        cleavage_profile: Some(
+            pvault_core::biophysics::evaluate_cleavage_and_mature_profile(
+                poly,
+                ConstructCompartmentIntent::Cytosolic,
+            ),
         ),
-        buffer_audit: pvault_core::biophysics::evaluate_isoelectric_buffer_audit(&seq),
+        buffer_audit: Some(pvault_core::biophysics::evaluate_isoelectric_buffer_audit(
+            &seq,
+        )),
         cropped_buffer_audit: None,
-        boundary_cap_audit: pvault_core::biophysics::evaluate_terminal_boundary_caps(
+        boundary_cap_audit: Some(pvault_core::biophysics::evaluate_terminal_boundary_caps(
             poly,
             1,
             u16::try_from(seq_len).expect("len"),
-        ),
-        soluble_core_crop: pvault_core::biophysics::compute_soluble_core_crop(poly),
+        )),
+        soluble_core_crop: Some(pvault_core::biophysics::compute_soluble_core_crop(poly)),
         domains: Vec::new(),
         template_mutations: Vec::new(),
         putative_nglyc_positions: Vec::new(),

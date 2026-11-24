@@ -266,6 +266,8 @@ fn d2_5_and_d2_6_serp_non_globular_abstention_and_pross_colloidal_charge_filter(
         aligned_pct_id: 95.0,
         violations: Vec::new(),
         fitness: FitnessEvalOutcome::NotApplicable,
+        aligned_span: None,
+        unaudited_segments: Vec::new(),
     };
     let pross_outcome = RescueTrackOutcome::Skipped(ProssRescueAbstention::ColloidalChargeBlocked);
     let serp_outcome = RescueTrackOutcome::Skipped(SerpRescueAbstention::NonGlobularFold);
@@ -300,6 +302,7 @@ fn d2_5_and_d2_6_serp_non_globular_abstention_and_pross_colloidal_charge_filter(
         linker_eval: &linker_eval,
         crop_decision: &crate::CropDecision::NotNeeded,
         raw_has_native_leading_sp: false,
+        suite_flags: crate::diagnostics::AuditSuiteRequestFlags::default(),
         is_cropped_slice: false,
         one_d_ctx: crate::diagnostics::OneDDiagnosticsContext::default(),
     });
@@ -473,6 +476,7 @@ fn d2_r1_soft_thiolate_cage_rejects_cdp_and_accepts_copper_and_fe2() {
             verified_3d: true,
 
             chain_ids: Vec::new(),
+            binding_span: None,
         }];
         chain.surface_audit = Some(ChainSurfaceAuditDto {
             max_sap_8a: 0.3,

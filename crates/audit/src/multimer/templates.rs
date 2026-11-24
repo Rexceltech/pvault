@@ -446,23 +446,32 @@ fn augment_class_pdb_maps_with_p1d_fallback(
     }
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct MonomerNoveltyHitRankKey {
+    solved_tier: core::cmp::Reverse<bool>,
+    standalone_target: core::cmp::Reverse<bool>,
+    pct_id_1d: core::cmp::Reverse<u8>,
+    min_bidir_cov: core::cmp::Reverse<u8>,
+    cov_query: core::cmp::Reverse<u8>,
+    tm_milli: core::cmp::Reverse<i32>,
+    chain_id: u32,
+}
+
 pub(super) fn monomer_novelty_hit_rank_key(
     hit: &P3dStructuralSearchHitDto,
-) -> (
-    core::cmp::Reverse<bool>,
-    core::cmp::Reverse<u8>,
-    core::cmp::Reverse<u8>,
-    core::cmp::Reverse<i32>,
-    u32,
-) {
+) -> MonomerNoveltyHitRankKey {
     let solved_tier = hit.pct_id_1d >= 85 && hit.cov_query >= 80;
-    (
-        core::cmp::Reverse(solved_tier),
-        core::cmp::Reverse(hit.pct_id_1d),
-        core::cmp::Reverse(hit.cov_query),
-        core::cmp::Reverse(tm_milli_i32(hit.tm_score)),
-        hit.chain_id,
-    )
+    let standalone_target = hit.cov_target >= 70;
+    let min_bidir_cov = hit.cov_query.min(hit.cov_target);
+    MonomerNoveltyHitRankKey {
+        solved_tier: core::cmp::Reverse(solved_tier),
+        standalone_target: core::cmp::Reverse(standalone_target),
+        pct_id_1d: core::cmp::Reverse(hit.pct_id_1d),
+        min_bidir_cov: core::cmp::Reverse(min_bidir_cov),
+        cov_query: core::cmp::Reverse(hit.cov_query),
+        tm_milli: core::cmp::Reverse(tm_milli_i32(hit.tm_score)),
+        chain_id: hit.chain_id,
+    }
 }
 
 /// Returns `true` iff `hit` is a valid, clean (experimental, non-unmodeled, non-low-complexity)

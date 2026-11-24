@@ -113,6 +113,7 @@ fn make_spine(
         interchain_disulfide_mask: pvault_core::types::FrameMask::falses(len),
         cofactor_pocket_mask: pvault_core::types::FrameMask::falses(len),
         verified_3d_cofactors: Vec::new(),
+        verified_3d_cofactor_spans: Vec::new(),
         has_shared_3d_co_complex: false,
     }
 }
@@ -166,17 +167,12 @@ fn wave4b_1_ins_human_secreted_retains_native_sp_and_uses_mature_post_sp_gravy()
 
     // Native SP is required under Secreted intent -> must NOT recommend cropping 25..=110
     assert!(
-        !ch.soluble_core_crop.crop_applied,
+        !ch.crop().crop_applied,
         "INS_HUMAN under Secreted intent must NOT mark SP-only trim as crop_applied: {:?}",
         ch.soluble_core_crop
     );
     assert_eq!(
-        resolve_intent_crop_decision(
-            &ch.soluble_core_crop,
-            ConstructCompartmentIntent::Secreted,
-            None,
-            None,
-        ),
+        resolve_intent_crop_decision(ch.crop(), ConstructCompartmentIntent::Secreted, None, None,),
         CropDecision::NotNeeded
     );
     assert!(
@@ -220,7 +216,7 @@ fn wave4b_1_ins_human_secreted_retains_native_sp_and_uses_mature_post_sp_gravy()
         .expect("LYSC_HUMAN cytosolic audit");
     let lysc_ch = &lysc_rep.chains[0];
     assert!(
-        lysc_ch.soluble_core_crop.crop_applied,
+        lysc_ch.crop().crop_applied,
         "LYSC_HUMAN under Cytosolic intent must continue cropping the N-terminal SP"
     );
     assert!(
@@ -271,6 +267,7 @@ fn wave4b_1_secreted_high_gravy_uses_secretory_remediation_never_cytosolic_sumo(
         linker_eval: &linkers,
         crop_decision: &crate::CropDecision::NotNeeded,
         raw_has_native_leading_sp: false,
+        suite_flags: crate::diagnostics::AuditSuiteRequestFlags::default(),
         one_d_ctx: OneDDiagnosticsContext {
             mature_post_sp_gravy: Some(0.62),
             ..OneDDiagnosticsContext::default()
@@ -973,10 +970,15 @@ fn wave4b_3_secreted_type1_tm_nglyc_and_cys_parity_exclude_cytoplasmic_tail() {
 fn wave4b_4_homomer_buffer_remediation_never_advises_splitting_subcomplexes() {
     let ubq_res = parse_res(UBQ_SEQ);
     let mut flat_chain = make_minimal_chain_dto(&ubq_res);
-    flat_chain.buffer_audit =
-        evaluate_isoelectric_buffer_audit(&parse_res("MGGSSTTAALLGGSSTTAALL"));
-    flat_chain.buffer_audit.active_pi = 7.35;
-    flat_chain.buffer_audit.in_precipitation_zone = true;
+    flat_chain.buffer_audit = Some(evaluate_isoelectric_buffer_audit(&parse_res(
+        "MGGSSTTAALLGGSSTTAALL",
+    )));
+    flat_chain.buffer_audit.as_mut().expect("buf").active_pi = 7.35;
+    flat_chain
+        .buffer_audit
+        .as_mut()
+        .expect("buf")
+        .in_precipitation_zone = true;
     let flat_homomer: Vec<ChainViabilityDto> = (1..=16)
         .map(|cid| {
             let mut c = flat_chain.clone();
@@ -1160,7 +1162,7 @@ fn wave4b_5_sumo_ulp1_retired_seg_gate_homopolymers_and_poly_gln_rebased_warning
         }
         if name == "Q200" {
             assert!(
-                ch.cleavage_profile.nt_pyroglutamate_risk,
+                ch.cp().nt_pyroglutamate_risk,
                 "Q*200 uninitiated ^Q must have nt_pyroglutamate_risk == true"
             );
             assert!(
@@ -1215,12 +1217,32 @@ fn wave4b_r1_long_idr_secreted_crop_preserves_native_sp() {
     ));
     let mut chain = make_minimal_chain_dto(&seq);
     chain.longest_idr = 55;
-    chain.soluble_core_crop.crop_applied = true;
-    chain.soluble_core_crop.recommended_span = Some(cspan(25, 120));
-    chain.soluble_core_crop.signal_peptide_cleavage_pos = Some(cpos(24));
-    chain.soluble_core_crop.trimmed_n_term_residues = 24;
-    chain.soluble_core_crop.trimmed_c_term_residues = 55;
-    chain.soluble_core_crop.topology_spans = vec![
+    chain.soluble_core_crop.as_mut().expect("crop").crop_applied = true;
+    chain
+        .soluble_core_crop
+        .as_mut()
+        .expect("crop")
+        .recommended_span = Some(cspan(25, 120));
+    chain
+        .soluble_core_crop
+        .as_mut()
+        .expect("crop")
+        .signal_peptide_cleavage_pos = Some(cpos(24));
+    chain
+        .soluble_core_crop
+        .as_mut()
+        .expect("crop")
+        .trimmed_n_term_residues = 24;
+    chain
+        .soluble_core_crop
+        .as_mut()
+        .expect("crop")
+        .trimmed_c_term_residues = 55;
+    chain
+        .soluble_core_crop
+        .as_mut()
+        .expect("crop")
+        .topology_spans = vec![
         topo_span(TopologySpanKind::SignalPeptide, 1, 24, 2.4),
         TopologySpanDto {
             kind: TopologySpanKind::LowComplexityIdr,
@@ -1237,7 +1259,7 @@ fn wave4b_r1_long_idr_secreted_crop_preserves_native_sp() {
     let surface_cys = SurfaceCysEval::Skipped;
     let linkers = LinkerEvalOutcome::Unannotated;
     let crop_decision = resolve_intent_crop_decision(
-        &chain.soluble_core_crop,
+        chain.crop(),
         ConstructCompartmentIntent::Secreted,
         None,
         None,
@@ -1264,6 +1286,7 @@ fn wave4b_r1_long_idr_secreted_crop_preserves_native_sp() {
         linker_eval: &linkers,
         crop_decision: &crop_decision,
         raw_has_native_leading_sp: true,
+        suite_flags: crate::diagnostics::AuditSuiteRequestFlags::default(),
         one_d_ctx: OneDDiagnosticsContext::default(),
         is_cropped_slice: false,
     });

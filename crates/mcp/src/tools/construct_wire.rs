@@ -261,6 +261,8 @@ pub(super) struct McpSynthesizedConstructVariantWire {
     pub(super) label: String,
     pub(super) rationale: String,
     pub(super) crop_span: pvault_core::types::ConstructSpan1,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) mature_span: Option<pvault_core::types::ConstructSpan1>,
     pub(super) mutations_applied: Vec<VariantMutationDto>,
     pub(super) mutation_count: u16,
     pub(super) predicted_delta_sap_8a: f32,
@@ -283,6 +285,7 @@ impl From<SynthesizedConstructVariantDto> for McpSynthesizedConstructVariantWire
             label: v.label,
             rationale: v.rationale,
             crop_span: v.crop_span,
+            mature_span: v.mature_span,
             mutations_applied: v.mutations_applied,
             mutation_count: v.mutation_count,
             predicted_delta_sap_8a: v.predicted_delta_sap_8a,
@@ -305,6 +308,8 @@ pub(super) struct McpCleavageProfileWire {
     pub(super) detected_tags: Vec<DetectedTerminalTagDto>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) protease_site: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) bare_cassette_protease_site: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) blocked_protease_sites: Vec<BlockedProteaseSiteDto>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -334,6 +339,7 @@ impl From<CleavageMatureProfileDto> for McpCleavageProfileWire {
         Self {
             detected_tags: p.detected_tags,
             protease_site: p.protease_site,
+            bare_cassette_protease_site: p.bare_cassette_protease_site,
             blocked_protease_sites: p.blocked_protease_sites,
             cleavage_pos: p.cleavage_pos,
             c_cleavage_pos: p.c_cleavage_pos,
@@ -528,11 +534,11 @@ impl From<ChainViabilityDto> for McpChainViabilityWire {
                 .into_iter()
                 .map(McpOrthologBackupWire::from)
                 .collect(),
-            cleavage_profile: Some(McpCleavageProfileWire::from(c.cleavage_profile)),
-            buffer_audit: Some(McpBufferAuditWire::from(c.buffer_audit)),
+            cleavage_profile: c.cleavage_profile.map(McpCleavageProfileWire::from),
+            buffer_audit: c.buffer_audit.map(McpBufferAuditWire::from),
             cropped_buffer_audit: c.cropped_buffer_audit.map(McpBufferAuditWire::from),
-            boundary_cap_audit: Some(c.boundary_cap_audit),
-            soluble_core_crop: Some(c.soluble_core_crop),
+            boundary_cap_audit: c.boundary_cap_audit,
+            soluble_core_crop: c.soluble_core_crop,
             domains: c.domains,
             template_mutations: c.template_mutations,
             putative_nglyc_positions: c.putative_nglyc_positions,
@@ -1845,14 +1851,14 @@ mod tests {
             compartment_hints: Vec::new(),
             cofactors: Vec::new(),
             backup_orthologs: Vec::new(),
-            cleavage_profile: evaluate_cleavage_and_mature_profile(
+            cleavage_profile: Some(evaluate_cleavage_and_mature_profile(
                 poly,
                 ConstructCompartmentIntent::Cytosolic,
-            ),
-            buffer_audit: evaluate_isoelectric_buffer_audit(&seq),
+            )),
+            buffer_audit: Some(evaluate_isoelectric_buffer_audit(&seq)),
             cropped_buffer_audit: Some(evaluate_isoelectric_buffer_audit(&seq[15..])),
-            boundary_cap_audit: evaluate_terminal_boundary_caps(poly, 1, 60),
-            soluble_core_crop: crop,
+            boundary_cap_audit: Some(evaluate_terminal_boundary_caps(poly, 1, 60)),
+            soluble_core_crop: Some(crop),
             domains: Vec::new(),
             template_mutations: Vec::new(),
             putative_nglyc_positions: Vec::new(),
@@ -2338,6 +2344,7 @@ mod tests {
                 label: "Cropped".to_owned(),
                 rationale: "Trim IDR".to_owned(),
                 crop_span: ConstructSpan1::from_raw_1based(1, 60).unwrap(),
+                mature_span: None,
                 mutations_applied: Vec::new(),
                 mutation_count: 0,
                 predicted_delta_sap_8a: 0.0,
@@ -2544,6 +2551,7 @@ mod tests {
                 label: "PROSS Top-3".to_owned(),
                 rationale: "Solubilize exposed hydrophobic patch".to_owned(),
                 crop_span: ConstructSpan1::from_raw_1based(1, 60).unwrap(),
+                mature_span: None,
                 mutations_applied: vec![
                     mk_var_mut(10, Residue::V, Residue::E),
                     mk_var_mut(20, Residue::V, Residue::E),
@@ -2792,6 +2800,7 @@ mod tests {
             label: label.to_owned(),
             rationale: format!("Synthesized variant {id} for solubilization."),
             crop_span: pvault_core::types::ConstructSpan1::from_raw_1based(16, 60).unwrap(),
+            mature_span: None,
             mutations_applied: muts.to_vec(),
             mutation_count: u16::try_from(muts.len()).unwrap(),
             predicted_delta_sap_8a: -1.5,
@@ -3752,6 +3761,7 @@ mod tests {
             provenance: CofactorProvenance::PdbHolo,
             verified_3d: true,
             chain_ids: cids,
+            binding_span: None,
         };
         rep.cofactors = vec![
             mk_cof("Zn2+ (zinc)", vec![1]),
@@ -3928,8 +3938,9 @@ mod tests {
         use pvault_core::biophysics::ConstructDiagnosticCategory as Cat;
 
         let mut report = make_stage2_test_report();
-        report.chains[0].soluble_core_crop.crop_applied = true;
-        report.chains[0].soluble_core_crop.rationale = vec![
+        let crop = report.chains[0].soluble_core_crop.as_mut().expect("crop");
+        crop.crop_applied = true;
+        crop.rationale = vec![
             "Excised N-terminal signal peptide (1..24) and transmembrane anchor (646..668) to isolate soluble ectodomain.".to_owned(),
             "Secondary heuristic note.".to_owned(),
         ];
@@ -4201,9 +4212,9 @@ mod tests {
             ch.putative_nglyc_positions = (1..=11u16)
                 .map(|k| pvault_core::types::ConstructPos1::new(k * 20).expect("pos"))
                 .collect();
-            ch.soluble_core_crop.crop_applied = true;
-            ch.soluble_core_crop.rationale =
-                vec!["Excised hydrophobic N-terminal TM anchor.".to_owned()];
+            let crop = ch.soluble_core_crop.as_mut().expect("crop");
+            crop.crop_applied = true;
+            crop.rationale = vec!["Excised hydrophobic N-terminal TM anchor.".to_owned()];
             rep.chains.push(ch);
         }
         rep.post_crop_diagnostics = vec![ConstructDiagnosticItemDto::for_chain(

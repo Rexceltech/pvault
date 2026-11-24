@@ -50,9 +50,9 @@ const MAX_AUDITED_DOMAIN_HITS: usize = 8;
 /// Wheelan et al. 2000; Finn et al. 2011) eligible for Pass-2 multi-domain cover search
 /// (`INV-W2A-COVER-INTERVALS-1`).
 const MIN_UNCOVERED_DOMAIN_SEGMENT_LEN: usize = 45;
-/// Maximum number of uncovered segments searched during Pass-2 multi-domain cover enrichment
-/// (`INV-W2A-PASS2-BOUNDED-2`).
-const MAX_PASS2_UNCOVERED_SEGMENTS: usize = 2;
+/// Maximum number of uncovered segments searched during Pass-2 bounded iterative multi-domain
+/// cover enrichment (`INV-W2A-PASS2-BOUNDED-2`, `P0-4`).
+const MAX_PASS2_UNCOVERED_SEGMENTS: usize = 3;
 /// Minimum cargo sequence length (`100 aa`) required before Pass-2 multi-domain cover search
 /// can activate (`INV-W2A-PASS2-BOUNDED-2`).
 const MIN_SEQ_LEN_FOR_PASS2_DOMAIN_COVER: usize = 100;
@@ -448,10 +448,139 @@ fn collect_pass1_cover_indices_and_uncovered(
     })
 }
 
+/// Returns `true` iff the uncovered flank `[seg_s0, seg_e0)` is predominantly (`>= 70%`) covered
+/// by 1D low-complexity/IDR, signal-peptide, or transmembrane topology spans or is an extreme
+/// low-complexity homopolymer (`P0-4`), allowing both bounded iterative flank search and
+/// `UNAUDITED_UNALIGNED_SEGMENT` reporting to skip non-globular overhangs with zero overhead on
+/// standard monomers/multimers.
+#[must_use]
+pub(crate) fn is_flank_idr_or_sp_tm_overhang(
+    residues: &[Residue],
+    seg_s0: usize,
+    seg_e0: usize,
+    topology_spans: &[pvault_core::biophysics::TopologySpanDto],
+) -> bool {
+    let seg_len = seg_e0.saturating_sub(seg_s0);
+    if seg_len == 0 || seg_e0 > residues.len() {
+        return true;
+    }
+    if pvault_core::biophysics::is_extreme_low_complexity_homopolymer(&residues[seg_s0..seg_e0]) {
+        return true;
+    }
+    let mut covered = 0usize;
+    for ts in topology_spans {
+        if !matches!(
+            ts.kind,
+            pvault_core::biophysics::TopologySpanKind::LowComplexityIdr
+                | pvault_core::biophysics::TopologySpanKind::SignalPeptide
+                | pvault_core::biophysics::TopologySpanKind::TransmembraneHelix
+        ) {
+            continue;
+        }
+        let ts_s0 = usize::from(ts.span.start_1based().saturating_sub(1));
+        let ts_e0 = usize::from(ts.span.end_1based());
+        let ov_s = seg_s0.max(ts_s0);
+        let ov_e = seg_e0.min(ts_e0);
+        if ov_e > ov_s {
+            covered = covered.saturating_add(ov_e - ov_s);
+        }
+    }
+    covered.saturating_mul(10) >= seg_len.saturating_mul(7)
+}
+
+/// Computes the honest aligned 1-based envelope and any remaining `>= 45 aa` unaudited non-tag
+/// globular flanks from 0-based covered intervals `[s0, e0)` inside `residues` (`P0-4`).
+fn compute_aligned_span_and_unaudited_segments(
+    residues: &[Residue],
+    mature_bounds: Option<(usize, usize)>,
+    covered_intervals: &[(usize, usize)],
+) -> (
+    Option<pvault_core::types::ConstructSpan1>,
+    Vec<pvault_core::types::ConstructSpan1>,
+) {
+    let seq_len = residues.len();
+    if seq_len == 0 || covered_intervals.is_empty() {
+        return (None, Vec::new());
+    }
+    let mut sorted: Vec<(usize, usize)> = covered_intervals
+        .iter()
+        .copied()
+        .filter(|&(s, e)| e > s && s < seq_len)
+        .map(|(s, e)| (s, e.min(seq_len)))
+        .collect();
+    if sorted.is_empty() {
+        return (None, Vec::new());
+    }
+    sorted.sort_unstable();
+    let min_s0 = sorted[0].0;
+    let max_e0 = sorted.iter().map(|&(_, e)| e).max().unwrap_or(min_s0);
+    let aligned_span = pvault_core::types::ConstructSpan1::from_raw_1based(
+        u16::try_from(min_s0.saturating_add(1)).unwrap_or(u16::MAX),
+        u16::try_from(max_e0).unwrap_or(u16::MAX),
+    );
+
+    // Search for uncovered non-tag globular flanks (`>= MIN_UNCOVERED_DOMAIN_SEGMENT_LEN`) within
+    // the non-tag core bounds so affinity tags never emit `UNAUDITED_UNALIGNED_SEGMENT`.
+    let (core_s0, core_e0) = mature_bounds.unwrap_or((0, seq_len));
+    let core_s0 = core_s0.min(seq_len);
+    let core_e0 = core_e0.min(seq_len).max(core_s0);
+    let mut raw_gaps: Vec<(usize, usize)> = Vec::new();
+    let mut cursor = core_s0;
+    for (s0, e0) in sorted {
+        let cs0 = s0.clamp(core_s0, core_e0);
+        let ce0 = e0.clamp(core_s0, core_e0);
+        if cs0 > cursor && cs0 - cursor >= MIN_UNCOVERED_DOMAIN_SEGMENT_LEN {
+            raw_gaps.push((cursor, cs0));
+        }
+        cursor = cursor.max(ce0);
+    }
+    if core_e0 > cursor && core_e0 - cursor >= MIN_UNCOVERED_DOMAIN_SEGMENT_LEN {
+        raw_gaps.push((cursor, core_e0));
+    }
+    if raw_gaps.is_empty() {
+        return (aligned_span, Vec::new());
+    }
+    let topo = pvault_core::biophysics::compute_soluble_core_crop(
+        pvault_core::types::PolypeptideSlice::full_length(residues),
+    )
+    .topology_spans;
+    let unaudited = raw_gaps
+        .into_iter()
+        .filter(|&(gs0, ge0)| !is_flank_idr_or_sp_tm_overhang(residues, gs0, ge0, &topo))
+        .filter_map(|(gs0, ge0)| {
+            pvault_core::types::ConstructSpan1::from_raw_1based(
+                u16::try_from(gs0.saturating_add(1)).unwrap_or(u16::MAX),
+                u16::try_from(ge0).unwrap_or(u16::MAX),
+            )
+        })
+        .collect();
+    (aligned_span, unaudited)
+}
+
+fn aligned_interval_from_cols(
+    cols: Option<&[Option<CentroidCol0>]>,
+    offset0: usize,
+) -> Option<(usize, usize)> {
+    let cols = cols?;
+    let first = cols.iter().position(Option::is_some)?;
+    let last = cols.iter().rposition(Option::is_some)?;
+    Some((offset0 + first, offset0 + last + 1))
+}
+
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     #[cfg(test)]
     #[must_use]
     pub(crate) fn find_uncovered_domain_segments(
+        cover: &[&TransitiveClusterHit],
+        seq_len: usize,
+        min_segment_len: usize,
+        max_segments: usize,
+    ) -> Vec<(usize, usize)> {
+        find_uncovered_domain_segments(cover, seq_len, min_segment_len, max_segments)
+    }
+
+    #[must_use]
+    pub(crate) fn find_uncovered_domain_segments_from_cover(
         cover: &[&TransitiveClusterHit],
         seq_len: usize,
         min_segment_len: usize,
@@ -1138,6 +1267,53 @@ fn resolve_single_chain_fitness_outcome(inp: SingleChainFitnessInput<'_>) -> Fit
     FitnessEvalOutcome::scored_from_summary_with_anchor(fit, pref.anchor)
 }
 
+fn build_multidomain_clade_outcome(
+    is_empty_where: bool,
+    state: &mut MultiDomainEvalState,
+    aligned_pct_id: f32,
+    fitness_outcome: FitnessEvalOutcome,
+    chain_residues: &[Residue],
+    mature_bounds: Option<(usize, usize)>,
+) -> CladeEvalOutcome {
+    let mut clade_outcome = if is_empty_where {
+        CladeEvalOutcome::EmptyWhereFilter
+    } else if !state.any_evaluated {
+        CladeEvalOutcome::NoCluster
+    } else {
+        CladeEvalOutcome::from_alignment(
+            CladeAlignmentStats {
+                aligned_cols: state.total_aligned_cols,
+                aligned_pct_id,
+                cluster_homologs: state.max_domain_cluster_seqs,
+                aligned_homologs: state.max_domain_matched_seqs,
+                aligned_neff: state.max_domain_neff,
+            },
+            std::mem::take(&mut state.merged_violations),
+            fitness_outcome,
+        )
+    };
+    if let CladeEvalOutcome::Evaluated {
+        ref mut aligned_span,
+        ref mut unaudited_segments,
+        ..
+    } = clade_outcome
+    {
+        let covered_intervals: Vec<(usize, usize)> = state
+            .domain_evo_cache
+            .iter()
+            .filter_map(|e| aligned_interval_from_cols(e.aligned_win_cols.as_deref(), e.window.0))
+            .collect();
+        let (span_opt, unaudited) = compute_aligned_span_and_unaudited_segments(
+            chain_residues,
+            mature_bounds,
+            &covered_intervals,
+        );
+        *aligned_span = span_opt;
+        *unaudited_segments = unaudited;
+    }
+    clade_outcome
+}
+
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     fn accumulate_multidomain_window(
         self,
@@ -1295,7 +1471,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             mature_len,
             mature_fitness_aligned_cols: state.mature_fitness_aligned_cols,
             primary_centroid_acc,
-            acc_fitness: state.acc_fitness,
+            acc_fitness: std::mem::take(&mut state.acc_fitness),
             unanchored_guard: FitnessUnanchoredGuard::from_violations(
                 has_explicit_reference_parent,
                 state.any_unanchored_impossible_site,
@@ -1304,23 +1480,14 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         });
         sort_construct_violations_by_priority(&mut state.merged_violations);
         state.merged_violations.truncate(16);
-        let clade_outcome = if is_empty_where {
-            CladeEvalOutcome::EmptyWhereFilter
-        } else if !state.any_evaluated {
-            CladeEvalOutcome::NoCluster
-        } else {
-            CladeEvalOutcome::from_alignment(
-                CladeAlignmentStats {
-                    aligned_cols: state.total_aligned_cols,
-                    aligned_pct_id,
-                    cluster_homologs: state.max_domain_cluster_seqs,
-                    aligned_homologs: state.max_domain_matched_seqs,
-                    aligned_neff: state.max_domain_neff,
-                },
-                state.merged_violations,
-                fitness_outcome,
-            )
-        };
+        let clade_outcome = build_multidomain_clade_outcome(
+            is_empty_where,
+            &mut state,
+            aligned_pct_id,
+            fitness_outcome,
+            &chain.residues,
+            mature_bounds,
+        );
         finalize_multidomain_evo_extras(
             state.any_evaluated,
             clade_outcome,
@@ -1412,7 +1579,7 @@ fn build_single_chain_clade_outcome(
         violations: &violations,
         unanchored_guard: inp.unanchored_guard,
     });
-    CladeEvalOutcome::from_alignment(
+    let mut outcome = CladeEvalOutcome::from_alignment(
         CladeAlignmentStats {
             aligned_cols: aligned_clade_cols,
             aligned_pct_id,
@@ -1424,7 +1591,72 @@ fn build_single_chain_clade_outcome(
         },
         violations,
         fitness_outcome,
-    )
+    );
+    if let CladeEvalOutcome::Evaluated {
+        ref mut aligned_span,
+        ref mut unaudited_segments,
+        ..
+    } = outcome
+        && let Some(interval) = aligned_interval_from_cols(inp.aligned_query_cols, 0)
+    {
+        let (span_opt, unaudited) = compute_aligned_span_and_unaudited_segments(
+            &inp.chain.residues,
+            mature_bounds_0based(inp.mature_view),
+            &[interval],
+        );
+        *aligned_span = span_opt;
+        *unaudited_segments = unaudited;
+    }
+    outcome
+}
+
+/// Closed reference accession provenance tier breaking equal-identity cluster parent ties in
+/// favor of reviewed Swiss-Prot accessions over `TrEMBL` and `UPI` `UniParc` entries (`P0-7`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum ReferenceAccessionTier {
+    ReviewedSwissProt = 0,
+    TrEmbl = 1,
+    UniParcUpi = 2,
+}
+
+impl ReferenceAccessionTier {
+    #[inline]
+    pub(crate) fn classify(accession: Option<&str>) -> Self {
+        let Some(raw) = accession.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Self::UniParcUpi;
+        };
+        let bare = raw
+            .strip_prefix("UniRef100_")
+            .or_else(|| raw.strip_prefix("UniRef90_"))
+            .or_else(|| raw.strip_prefix("UniRef50_"))
+            .unwrap_or(raw);
+        if bare.starts_with("UPI") {
+            return Self::UniParcUpi;
+        }
+        if raw.starts_with("sp|") {
+            return Self::ReviewedSwissProt;
+        }
+        if raw.starts_with("tr|") {
+            return Self::TrEmbl;
+        }
+        // Canonical 6-char Swiss-Prot primary accession pattern (`[OPQ][0-9][A-Z0-9]{3}[0-9]` or
+        // `[A-NR-Z][0-9][A-Z][A-Z0-9]{2}[0-9]`, e.g. `P00720`, `P0A910`, `Q9Y261`) ranks ahead of
+        // 10-char TrEMBL `A0A...` entries.
+        let bytes = bare.as_bytes();
+        let is_6char_sprot = bytes.len() == 6
+            && bytes[0].is_ascii_uppercase()
+            && bytes[1].is_ascii_digit()
+            && bytes[5].is_ascii_digit()
+            && (matches!(bytes[0], b'O' | b'P' | b'Q')
+                || (bytes[2].is_ascii_uppercase()
+                    && bytes[3..5].iter().all(u8::is_ascii_alphanumeric)));
+        if is_6char_sprot {
+            Self::ReviewedSwissProt
+        } else {
+            Self::TrEmbl
+        }
+    }
 }
 
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
@@ -1447,14 +1679,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     ) -> ExactLengthBandScan {
         let reader = self.reader();
         let view = reader.index_view();
+        let meta = reader.metadata();
         let mature_len = mature_residues.len();
-        let mut cluster_cache = None;
-        let mut best: Option<(usize, SeqId, Vec<Residue>)> = None;
-        let mut checked = 0usize;
+        // P0-7: Partition exact-length candidates by `ReferenceAccessionTier` before applying the
+        // `MAX_EXACT_LEN_PARENT_PROBES` decode cap so reviewed Swiss-Prot accessions (e.g.,
+        // `UniRef100_P00720`) are never starved behind 64 `UniParc` (`UPI*`) entries.
+        let mut exact_len_candidates: Vec<(ReferenceAccessionTier, SeqId)> = Vec::new();
         for raw_id in seq_range.skip(1) {
-            if checked >= MAX_EXACT_LEN_PARENT_PROBES {
-                break;
-            }
             let Some(sid) = SeqId::new(raw_id) else {
                 continue;
             };
@@ -1464,7 +1695,19 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             {
                 continue;
             }
-            checked += 1;
+            let tier = ReferenceAccessionTier::classify(meta.get_accession(sid).ok().as_deref());
+            exact_len_candidates.push((tier, sid));
+            if exact_len_candidates.len() >= MAX_EXACT_LEN_PARENT_PROBES * 8 {
+                break;
+            }
+        }
+        exact_len_candidates.sort_unstable();
+        let mut cluster_cache = None;
+        let mut best: Option<(usize, ReferenceAccessionTier, SeqId, Vec<Residue>)> = None;
+        for (tier, sid) in exact_len_candidates
+            .into_iter()
+            .take(MAX_EXACT_LEN_PARENT_PROBES)
+        {
             if reader
                 .decode_sequence_with_cluster_cache(sid, &mut cluster_cache, scratch)
                 .is_err()
@@ -1474,7 +1717,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             }
             if scratch.as_slice() == mature_residues {
                 return ExactLengthBandScan::ExactMatch {
-                    accession: reader.metadata().get_accession(sid).ok(),
+                    accession: meta.get_accession(sid).ok(),
                 };
             }
             let exact = mature_residues
@@ -1483,14 +1726,18 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 .filter(|&(a, b)| a == b)
                 .count();
             if exact.saturating_mul(100) >= mature_len.saturating_mul(90)
-                && best.as_ref().is_none_or(|&(prev_ex, prev_sid, _)| {
-                    exact > prev_ex || (exact == prev_ex && sid < prev_sid)
-                })
+                && best
+                    .as_ref()
+                    .is_none_or(|&(prev_ex, prev_tier, prev_sid, _)| {
+                        exact > prev_ex
+                            || (exact == prev_ex
+                                && (tier < prev_tier || (tier == prev_tier && sid < prev_sid)))
+                    })
             {
-                best = Some((exact, sid, scratch.clone()));
+                best = Some((exact, tier, sid, scratch.clone()));
             }
         }
-        ExactLengthBandScan::BestHighIdentity(best)
+        ExactLengthBandScan::BestHighIdentity(best.map(|(ex, _, sid, seq)| (ex, sid, seq)))
     }
 
     fn scan_fuzzy_length_parent_band(
@@ -1502,11 +1749,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     ) -> ClusterParentMatch {
         let reader = self.reader();
         let view = reader.index_view();
+        let meta = reader.metadata();
         let mature_len = mature_residues.len();
         let centroid_pct = centroid_pair.pct_id();
         let max_len_diff = (mature_len / 20).max(6);
         let mut cluster_cache = None;
-        let mut best_fuzzy: Option<(f32, u16, SeqId, Vec<Residue>)> = None;
+        let mut best_fuzzy: Option<(f32, u16, ReferenceAccessionTier, SeqId, Vec<Residue>)> = None;
         let mut checked = 0usize;
         for raw_id in seq_range.skip(1) {
             if checked >= MAX_FUZZY_LEN_PARENT_PROBES {
@@ -1537,27 +1785,36 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 continue;
             }
             let pct = pair.pct_id();
-            if pct >= MIN_PARENT_FITNESS_IDENTITY_PCT
-                && best_fuzzy
-                    .as_ref()
-                    .is_none_or(|&(prev_pct, prev_indels, prev_sid, _)| {
+            if pct >= MIN_PARENT_FITNESS_IDENTITY_PCT {
+                let tier =
+                    ReferenceAccessionTier::classify(meta.get_accession(sid).ok().as_deref());
+                if best_fuzzy.as_ref().is_none_or(
+                    |&(prev_pct, prev_indels, prev_tier, prev_sid, _)| {
                         pct.total_cmp(&prev_pct)
                             .then_with(|| prev_indels.cmp(&pair.internal_indel_positions))
+                            .then_with(|| prev_tier.cmp(&tier))
                             .then_with(|| prev_sid.cmp(&sid))
                             .is_gt()
-                    })
-            {
-                best_fuzzy = Some((pct, pair.internal_indel_positions, sid, scratch.clone()));
+                    },
+                ) {
+                    best_fuzzy = Some((
+                        pct,
+                        pair.internal_indel_positions,
+                        tier,
+                        sid,
+                        scratch.clone(),
+                    ));
+                }
             }
         }
-        if let Some((best_pct, best_indels, best_sid, best_seq)) = best_fuzzy
+        if let Some((best_pct, best_indels, _, best_sid, best_seq)) = best_fuzzy
             && (centroid_pct < MIN_PARENT_FITNESS_IDENTITY_PCT
                 || best_pct > centroid_pct + 0.05
                 || (best_indels < centroid_pair.internal_indel_positions
                     && best_pct >= centroid_pct - 0.05))
         {
             ClusterParentMatch::HighIdentityMember {
-                accession: reader.metadata().get_accession(best_sid).ok(),
+                accession: meta.get_accession(best_sid).ok(),
                 residues: best_seq,
                 pct_id: best_pct,
             }

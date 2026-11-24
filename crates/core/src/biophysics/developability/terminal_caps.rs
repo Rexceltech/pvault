@@ -117,6 +117,17 @@ impl TerminalBoundaryCapAuditDto {
         self.cuts_structured_element || self.hydrophobic_overhang
     }
 
+    /// Returns `true` when the sole terminal boundary cap defect is an uncleaved N-terminal
+    /// signal peptide leader (with no C-terminal overhang or 3D DSSP mid-element cut), allowing
+    /// `Cytosolic` diagnostics to avoid duplicating `SIGNAL_PEPTIDE_IN_CYTOSOLIC` (`P0-5`).
+    #[inline]
+    #[must_use]
+    pub const fn is_solely_uncleaved_sp_defect(&self) -> bool {
+        matches!(self.note_kind, TerminalCapNoteKind::UncleavedSp)
+            && self.dssp_n_cut.is_none()
+            && self.dssp_c_cut.is_none()
+    }
+
     fn format_dssp_3d_boundary_note(
         &self,
         eval_s: u16,
@@ -843,6 +854,12 @@ pub fn evaluate_target_core_boundary_caps_with_sp_and_clamp(
         sp_clamp,
         core_s0,
     );
+    let is_native_secreted_sp_junction = core_s0 > 0
+        && cleavage.detected_tags.iter().any(|t| {
+            t.kind == super::super::TerminalTagKind::SignalPeptide
+                && t.span.start_1based() == 1
+                && usize::from(t.span.end_1based()) == core_s0
+        });
     let mut cap = evaluate_terminal_boundary_caps_with_sp_and_clamp(
         crate::types::PolypeptideSlice::with_termini(core_slice, core_termini),
         1,
@@ -850,6 +867,13 @@ pub fn evaluate_target_core_boundary_caps_with_sp_and_clamp(
         core_sp_override,
         core_sp_clamp,
     );
+    // P0-5: Under Secreted/Membrane intent with an intact native leading SP (`1..=sp_end`),
+    // the physiological Signal Peptidase I cleavage junction (`core_s0 == sp_end`, e.g., Insulin
+    // mature B-chain `F25-V26`) is never an actionable N-terminal `crop_core` trim and must never
+    // emit a `start > 1` crop action stripping the native SP.
+    if is_native_secreted_sp_junction {
+        apply_native_secreted_sp_junction_guard(&mut cap, core_slice);
+    }
     let n_def = matches!(
         cap.defect_locus,
         TerminalCapDefectLocus::NTerminus | TerminalCapDefectLocus::BothTermini
@@ -879,8 +903,45 @@ pub fn evaluate_target_core_boundary_caps_with_sp_and_clamp(
         cap.retarget_snap_bounds(snapped_s_full, snapped_e_full);
     } else {
         cap.snapped_span = ConstructSpan1::from_raw_1based(snapped_s_full, snapped_e_full);
+        if is_native_secreted_sp_junction {
+            cap.boundary_note = None;
+        }
     }
     cap
+}
+
+/// Clears N-terminal hydrophobic/structured overhang defects on an intact native Signal Peptidase I
+/// cleavage junction (`core_s0 == sp_end`, e.g., Insulin B-chain `F25-V26`), preserving any genuine
+/// C-terminal defect (`P0-5`).
+fn apply_native_secreted_sp_junction_guard(
+    cap: &mut TerminalBoundaryCapAuditDto,
+    core_slice: &[Residue],
+) {
+    let c_def_only = matches!(
+        cap.defect_locus,
+        TerminalCapDefectLocus::CTerminus | TerminalCapDefectLocus::BothTermini
+    );
+    cap.defect_locus = if c_def_only {
+        TerminalCapDefectLocus::CTerminus
+    } else {
+        TerminalCapDefectLocus::None
+    };
+    if c_def_only {
+        let c_hydro = cap.hydrophobic_overhang
+            && core_slice.len() >= 3
+            && is_bulky_hydrophobic(core_slice[core_slice.len() - 1])
+            && is_bulky_hydrophobic(core_slice[core_slice.len() - 2]);
+        cap.hydrophobic_overhang = c_hydro;
+        cap.note_kind = classify_terminal_boundary_note_kind(
+            false,
+            cap.note_kind == TerminalCapNoteKind::CProlineOverhang,
+            true,
+        );
+    } else {
+        cap.hydrophobic_overhang = false;
+        cap.cuts_structured_element = false;
+        cap.note_kind = TerminalCapNoteKind::None;
+    }
 }
 
 fn detect_reference_structured_truncation(

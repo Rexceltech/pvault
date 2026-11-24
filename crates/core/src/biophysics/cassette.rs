@@ -489,6 +489,21 @@ pub struct ProteaseCutHit {
     pub motif_recognition_end: usize,
 }
 
+/// Zero-based homology/3D search cargo slice bounds stripped of both cleavable and sterically
+/// blocked (`P1' == Pro`) terminal affinity/protease cassettes (`P0-1`), leaving the expressed
+/// construct's physical `mature_span` and `BLOCKED_PROTEASE_CLEAVAGE_SITE` untouched.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SearchCargoBounds {
+    /// `0`-based inclusive start index of the search cargo inside full `residues`.
+    pub start: usize,
+    /// `0`-based exclusive end index of the search cargo inside full `residues`.
+    pub end: usize,
+    /// `true` iff `start` immediately follows a stripped blocked N-terminal protease motif whose
+    /// blocking `P1' == Pro` residue sits at `residues[start]`, allowing exact-member lookup to
+    /// safely probe skipping that 1-aa `P` scar before initiator `M` without altering native `PM...`.
+    pub blocked_n_p1_prime_scar: bool,
+}
+
 /// Deterministic N- and C-terminal engineering cassette scan result.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TerminalCassetteScan {
@@ -502,6 +517,55 @@ pub struct TerminalCassetteScan {
     pub n_synthetic_end: usize,
     /// `0`-based exclusive end of the biological target core (`residues.len()` when no synthetic C-cassette is present).
     pub c_synthetic_start: usize,
+    /// Site-specific N-terminal protease detected on a bare tag-only expression cassette whose
+    /// remaining downstream sequence is `< MIN_MATURE_CORE_LEN` (`12 aa`), preserved so diagnostics
+    /// never contradict `@thrombin_site`/`@tev_site` by claiming "no enzymatic cleavage site".
+    pub bare_cassette_protease_site: Option<&'static str>,
+}
+
+impl TerminalCassetteScan {
+    /// Returns homology/3D search cargo bounds (`start..end`) that strip through BOTH `Cleavable`
+    /// and `Blocked` (`P1' == Pro`) N/C protease motifs plus adjacent affinity tags and `{G,S}`
+    /// spacers (`P0-1`), while falling back to `0..residues.len()` if fewer than
+    /// [`MIN_MATURE_CORE_LEN`] residues remain.
+    #[must_use]
+    pub fn search_cargo_bounds(&self, residues: &[Residue]) -> SearchCargoBounds {
+        let seq_len = residues.len();
+        let (n_start, blocked_n_p1_prime_scar) =
+            if let Some((_, motif_span, _)) = self.n_protease.blocked() {
+                let blk_end = usize::from(motif_span.end_1based()).min(seq_len);
+                if blk_end > self.n_synthetic_end {
+                    (blk_end, true)
+                } else {
+                    (self.n_synthetic_end.min(seq_len), false)
+                }
+            } else {
+                (self.n_synthetic_end.min(seq_len), false)
+            };
+        let c_end = if let Some((_, motif_span, _)) = self.c_protease.blocked() {
+            let blk_start = usize::from(motif_span.start_1based())
+                .saturating_sub(1)
+                .min(seq_len);
+            let min_c_start = n_start.saturating_add(MIN_MATURE_CORE_LEN);
+            let trimmed = trim_c_junction_gs_spacer(residues, blk_start, min_c_start);
+            self.c_synthetic_start.min(trimmed).min(seq_len)
+        } else {
+            self.c_synthetic_start.min(seq_len)
+        };
+        if c_end.saturating_sub(n_start) < MIN_MATURE_CORE_LEN {
+            SearchCargoBounds {
+                start: 0,
+                end: seq_len,
+                blocked_n_p1_prime_scar: false,
+            }
+        } else {
+            SearchCargoBounds {
+                start: n_start,
+                end: c_end,
+                blocked_n_p1_prime_scar,
+            }
+        }
+    }
 }
 
 #[derive(Copy, Clone)]
@@ -1082,15 +1146,14 @@ fn detect_innermost_n_protease(
     scan_end: usize,
     anchor_base: usize,
     n_tags: &[CandidateTagSpan],
-) -> ProteaseSiteStatus {
+) -> (ProteaseSiteStatus, Option<&'static str>) {
     let seq_len = residues.len();
     let mut best_cleavable: Option<ProteaseCutHit> = None;
     let mut best_blocked: Option<BlockedProteaseCandidate> = None;
+    let mut best_bare_cassette: Option<&'static str> = None;
     for pos in 0..scan_end {
         if let Some(hit) = match_protease_at(residues, pos, false) {
-            if hit.motif_recognition_end > scan_end
-                || seq_len.saturating_sub(hit.scissile_cut) < MIN_MATURE_CORE_LEN
-            {
+            if hit.motif_recognition_end > scan_end {
                 continue;
             }
             let motif_len = hit.motif_recognition_end - hit.motif_start;
@@ -1099,7 +1162,12 @@ fn detect_innermost_n_protease(
             } else {
                 true
             };
-            if allowed {
+            if !allowed {
+                continue;
+            }
+            if seq_len.saturating_sub(hit.scissile_cut) < MIN_MATURE_CORE_LEN {
+                best_bare_cassette = Some(hit.label);
+            } else {
                 best_cleavable = Some(hit);
             }
             continue;
@@ -1122,11 +1190,11 @@ fn detect_innermost_n_protease(
         }
     }
     if let Some(hit) = best_cleavable {
-        ProteaseSiteStatus::Cleavable(hit)
+        (ProteaseSiteStatus::Cleavable(hit), None)
     } else if let Some(blk) = best_blocked {
-        blk.to_status().unwrap_or(ProteaseSiteStatus::None)
+        (blk.to_status().unwrap_or(ProteaseSiteStatus::None), None)
     } else {
-        ProteaseSiteStatus::None
+        (ProteaseSiteStatus::None, best_bare_cassette)
     }
 }
 
@@ -1189,6 +1257,7 @@ fn detect_innermost_c_protease(
 struct NTerminalCassetteResolution {
     tags: Vec<CandidateTagSpan>,
     protease: ProteaseSiteStatus,
+    bare_cassette_protease_site: Option<&'static str>,
     synthetic_end: usize,
     /// Furthest N-terminal index claimed by detected N-terminal cassette elements even when
     /// `synthetic_end` is clamped to `0` on bare tag-only sequences (`INV-D1-CLI-CASSETTE-8`).
@@ -1203,13 +1272,14 @@ fn resolve_n_terminal_cassette(
     let n_scan_end = seq_len.min(TERMINAL_CASSETTE_SCAN_WINDOW);
     let raw_n_cands = collect_window_tag_candidates(residues, 0, n_scan_end, false);
     let mut n_tags = filter_anchored_n_tags(raw_n_cands, anchor_base);
-    let mut n_protease =
-        match detect_innermost_n_protease(residues, n_scan_end, anchor_base, &n_tags) {
-            ProteaseSiteStatus::Cleavable(np) => ProteaseSiteStatus::Cleavable(
-                peel_chained_n_terminal_protease(residues, np, seq_len),
-            ),
-            other => other,
-        };
+    let (detected_protease, mut bare_cassette_protease_site) =
+        detect_innermost_n_protease(residues, n_scan_end, anchor_base, &n_tags);
+    let mut n_protease = match detected_protease {
+        ProteaseSiteStatus::Cleavable(np) => {
+            ProteaseSiteStatus::Cleavable(peel_chained_n_terminal_protease(residues, np, seq_len))
+        }
+        other => other,
+    };
 
     if let Some(np) = n_protease.cleavable() {
         n_tags.retain(|t| t.end <= np.motif_start || t.start >= np.motif_recognition_end);
@@ -1225,12 +1295,16 @@ fn resolve_n_terminal_cassette(
     };
     let n_claimed_end = n_synthetic_end;
     if seq_len.saturating_sub(n_synthetic_end) < MIN_MATURE_CORE_LEN {
+        if let Some(np) = n_protease.cleavable() {
+            bare_cassette_protease_site = Some(np.label);
+        }
         n_synthetic_end = 0;
         n_protease = ProteaseSiteStatus::None;
     }
     NTerminalCassetteResolution {
         tags: n_tags,
         protease: n_protease,
+        bare_cassette_protease_site,
         synthetic_end: n_synthetic_end,
         claimed_end: n_claimed_end,
     }
@@ -1491,6 +1565,7 @@ pub fn scan_terminal_engineering_cassettes_with_policy(
         c_protease,
         n_synthetic_end: n_res.synthetic_end,
         c_synthetic_start,
+        bare_cassette_protease_site: n_res.bare_cassette_protease_site,
     }
 }
 

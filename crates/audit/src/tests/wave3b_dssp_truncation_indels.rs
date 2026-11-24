@@ -77,6 +77,7 @@ fn run_diag_input(
         linker_eval: &linker_eval,
         crop_decision: &crate::CropDecision::NotNeeded,
         raw_has_native_leading_sp: false,
+        suite_flags: crate::diagnostics::AuditSuiteRequestFlags::default(),
         is_cropped_slice: false,
         one_d_ctx: crate::diagnostics::OneDDiagnosticsContext::default(),
     })
@@ -172,6 +173,8 @@ fn wave3b_dssp_severed_fold_emits_warning_with_outward_extension_remediation_and
     let mut chain = make_minimal_chain_dto(&residues);
     chain
         .boundary_cap_audit
+        .as_mut()
+        .expect("cap")
         .apply_dssp_3d_terminal_cuts(DsspTerminalCutEvidence {
             n_cut: Some(DsspTerminusCut {
                 element: SecondaryStructure::Sheet,
@@ -248,6 +251,7 @@ fn wave3b_dssp_severed_fold_emits_warning_with_outward_extension_remediation_and
         linker_eval: &linker_eval,
         crop_decision: &crate::CropDecision::NotNeeded,
         raw_has_native_leading_sp: false,
+        suite_flags: crate::diagnostics::AuditSuiteRequestFlags::default(),
         is_cropped_slice: true,
         one_d_ctx: crate::diagnostics::OneDDiagnosticsContext::default(),
     });

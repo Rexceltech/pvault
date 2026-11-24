@@ -187,6 +187,10 @@ pub struct CleavageMatureProfileDto {
     pub blocked_protease_sites: Vec<BlockedProteaseSiteDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protease_site: Option<String>,
+    /// Site-specific N-terminal protease detected on a bare tag-only expression cassette whose
+    /// downstream sequence is `< MIN_MATURE_CORE_LEN` (`12 aa`, `P1-9`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bare_cassette_protease_site: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cleavage_pos: Option<ConstructPos1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -486,6 +490,7 @@ struct ResolvedCleavageBounds {
     detected_tags: Vec<DetectedTerminalTagDto>,
     blocked_protease_sites: Vec<BlockedProteaseSiteDto>,
     protease_site: Option<String>,
+    bare_cassette_protease_site: Option<String>,
     cleavage_pos_1based: Option<u16>,
     c_cleavage_pos_1based: Option<u16>,
     mature_start: usize,
@@ -638,6 +643,11 @@ fn resolve_cleavage_and_core_bounds(
     );
 
     let protease_site = format_combined_protease_site(n_prot_label, c_prot_label);
+    let bare_cassette_protease_site = if protease_site.is_none() {
+        cassette.bare_cassette_protease_site.map(str::to_owned)
+    } else {
+        None
+    };
     let mut core_s0 = cassette
         .n_synthetic_end
         .max(mature_start)
@@ -653,6 +663,7 @@ fn resolve_cleavage_and_core_bounds(
         detected_tags,
         blocked_protease_sites,
         protease_site,
+        bare_cassette_protease_site,
         cleavage_pos_1based,
         c_cleavage_pos_1based,
         mature_start,
@@ -729,6 +740,7 @@ pub fn evaluate_cleavage_and_mature_profile_with_options(
         detected_tags: bounds.detected_tags,
         blocked_protease_sites: bounds.blocked_protease_sites,
         protease_site: bounds.protease_site,
+        bare_cassette_protease_site: bounds.bare_cassette_protease_site,
         cleavage_pos: bounds.cleavage_pos_1based.and_then(ConstructPos1::new),
         c_cleavage_pos: bounds.c_cleavage_pos_1based.and_then(ConstructPos1::new),
         mature_span: ConstructSpan1::from_raw_1based(

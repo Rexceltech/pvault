@@ -216,7 +216,7 @@ fn wave3_contextual_motifs_sea_ploop_nglyc_and_deamidation_warn_code() {
     let mut flz1_dto = build_test_dag1_chain_dto(&flz1);
     flz1_dto.has_signal_peptide = false;
     flz1_dto.tm_helices = 0;
-    flz1_dto.soluble_core_crop = flz1_crop;
+    flz1_dto.soluble_core_crop = Some(flz1_crop);
     let flz1_diags_cyto = build_test_chain_diagnostics(
         &flz1_dto,
         ConstructCompartmentIntent::Cytosolic,
@@ -952,6 +952,7 @@ fn build_test_multimer_cytosolic_diags(
         linker_eval: &linker_eval,
         crop_decision: &crate::CropDecision::NotNeeded,
         raw_has_native_leading_sp: false,
+        suite_flags: crate::diagnostics::AuditSuiteRequestFlags::default(),
         is_cropped_slice: false,
         raw_membrane_n_term_topology:
             pvault_core::biophysics::MembraneNTermTopology::CytosolicInside,
@@ -970,9 +971,9 @@ fn wave5_monomer_and_multimer_1d_ph74_crash_parity_and_retired_pi3d_code() {
         .expect("audit 2-chain fixture");
     assert_eq!(rep.chains.len(), 2);
     assert!(
-        rep.chains[0].buffer_audit.in_precipitation_zone,
+        rep.chains[0].buf().in_precipitation_zone,
         "Expected 1D Bjellqvist pI in pH 7.4 crash zone, got pI={}",
-        rep.chains[0].buffer_audit.active_pi
+        rep.chains[0].buf().active_pi
     );
 
     let mono_diags = build_test_chain_diagnostics(

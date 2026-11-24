@@ -111,6 +111,7 @@ fn build_chain_diags_for_test(
         one_d_ctx: OneDDiagnosticsContext::default(),
         is_cropped_slice: false,
         raw_has_native_leading_sp: false,
+        suite_flags: crate::diagnostics::AuditSuiteRequestFlags::default(),
     })
 }
 
@@ -368,12 +369,12 @@ fn lane1a_2a_uncropped_authoritative_baseline_prevents_rule5_split_brain() {
         )),
     });
     let mut chain = make_minimal_chain_dto(&crash_precursor);
-    chain.buffer_audit = IsoelectricBufferAuditDto {
+    chain.buffer_audit = Some(IsoelectricBufferAuditDto {
         in_precipitation_zone: false,
         active_pi: 4.5,
         net_charge_ph74: -6.0,
         ..IsoelectricBufferAuditDto::default()
-    };
+    });
     chain.recommended_variants = panel;
     let rep = ConstructAuditReportDto {
         intent: ConstructCompartmentIntent::Cytosolic,
@@ -767,6 +768,7 @@ fn lane1a_5a_omp_beta_barrel_pross_abstention_and_coherence_rule3() {
                 raw_non_titratable_cys_masked: 0,
                 antibody_ig_v: false,
                 topology_class: ChainTopologyClass::OuterMembraneBetaBarrel,
+                active_vault_name: None,
             },
             (8, 4),
         );

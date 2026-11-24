@@ -177,6 +177,7 @@ fn run_wave0_diags(f: &Wave0DiagFixture<'_>) -> Vec<ConstructDiagnosticItemDto> 
         linker_eval: f.linker_eval,
         crop_decision: &crate::CropDecision::NotNeeded,
         raw_has_native_leading_sp: false,
+        suite_flags: crate::diagnostics::AuditSuiteRequestFlags::default(),
         is_cropped_slice: false,
         one_d_ctx: crate::diagnostics::OneDDiagnosticsContext::default(),
     })
@@ -235,13 +236,10 @@ fn wave0_biology_upstream_suppressed_cytoplasmic_sp_prevents_crop_and_variants()
     let ch_native = &rep_native.chains[0];
     assert!(!ch_native.has_signal_peptide);
     assert_eq!(ch_native.signal_peptide_cleavage_pos, None);
-    assert_eq!(
-        ch_native.soluble_core_crop.signal_peptide_cleavage_pos,
-        None
-    );
+    assert_eq!(ch_native.crop().signal_peptide_cleavage_pos, None);
     assert!(
         ch_native
-            .soluble_core_crop
+            .crop()
             .recommended_span
             .is_none_or(|sp| sp.start_1based() == 1),
         "SuppressedCytoplasmic must NOT crop N-term 1..18: {:?}",
@@ -529,6 +527,8 @@ fn wave0_outcomes_shallow_homolog_reconciliation_and_low_coverage_fitness() {
         aligned_homologs: 40,
         aligned_neff: 25.0,
         aligned_pct_id: 95.0,
+        aligned_span: None,
+        unaudited_segments: Vec::new(),
         violations: Vec::new(),
         fitness: FitnessEvalOutcome::AbstainedLowCoverage {
             aligned_cov_pct: 42.5,

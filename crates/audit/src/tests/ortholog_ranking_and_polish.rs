@@ -430,6 +430,7 @@ fn build_disordered_overhang_crop_fixture(
         interchain_disulfide_mask: pvault_core::types::FrameMask::falses(seq_len),
         cofactor_pocket_mask: pvault_core::types::FrameMask::falses(seq_len),
         verified_3d_cofactors: Vec::new(),
+        verified_3d_cofactor_spans: Vec::new(),
         has_shared_3d_co_complex: false,
     };
     let base_crop = SolubleCoreCropDto {

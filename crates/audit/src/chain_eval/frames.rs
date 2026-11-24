@@ -249,6 +249,10 @@ pub(crate) struct PreparedChain {
     pub(crate) cargo_chain: ParsedFastaChain,
     pub(crate) cargo_offset_in_eval: u16,
     pub(crate) cassette_strip_kind: CassetteStripKind,
+    /// `true` iff `cargo_chain` starts at the `P1' == Pro` blocking residue immediately after a
+    /// stripped blocked N-terminal protease motif (`P0-1`), enabling safe 1-aa `P`-scar probing
+    /// before initiator `M` during exact-member lookup.
+    pub(crate) blocked_n_p1_prime_scar: bool,
     pub(crate) builtin_fusion: Option<BuiltInFusionTagHit>,
     pub(crate) execution_mode: ChainAuditExecutionMode,
 }
@@ -267,6 +271,7 @@ impl PreparedChain {
             cargo_chain: chain,
             cargo_offset_in_eval: 0,
             cassette_strip_kind: CassetteStripKind::None,
+            blocked_n_p1_prime_scar: false,
             builtin_fusion: None,
             execution_mode,
         }
@@ -803,12 +808,22 @@ impl CargoToExpressedFrame {
         }
         if self.offset0 > 0 {
             if let CladeEvalOutcome::Evaluated {
-                ref mut violations, ..
+                ref mut aligned_span,
+                ref mut unaudited_segments,
+                ref mut violations,
+                ..
             } = evo_3d.clade_outcome
             {
+                *aligned_span = aligned_span.map(|sp| self.shift_span(sp));
+                for seg in unaudited_segments {
+                    *seg = self.shift_span(*seg);
+                }
                 for viol in violations {
                     viol.query_pos_1based = viol.query_pos_1based.map(|p| self.shift_pos(p));
                 }
+            }
+            for cof in &mut evo_3d.extra_verified_3d_cofactor_spans {
+                cof.binding_span = cof.binding_span.map(|sp| self.shift_span(sp));
             }
             if let Some(surf) = evo_3d.surface_audit.as_mut() {
                 self.rebase_surface_audit(surf);
@@ -889,6 +904,9 @@ impl CargoToExpressedFrame {
         }
         for site in &mut motifs.nglyc_sites {
             site.span = self.shift_span(site.span);
+        }
+        for cof in &mut motifs.cofactors {
+            cof.binding_span = cof.binding_span.map(|sp| self.shift_span(sp));
         }
     }
 }

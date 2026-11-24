@@ -61,6 +61,13 @@ pub(crate) struct OneDDiagnosticsContext {
     pub(crate) complex_buffer_outcome: Option<ComplexBufferOutcome>,
 }
 
+/// Suite-level optional request flags forwarded into per-chain diagnostic hint gating (`P2`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct AuditSuiteRequestFlags {
+    pub(super) has_batch_construct_seqs: bool,
+    pub(super) has_dms_span: bool,
+}
+
 pub(super) struct ChainDiagnosticsInput<'a> {
     pub(super) chain: &'a ChainViabilityDto,
     pub(super) vault_name: Option<&'a str>,
@@ -86,6 +93,7 @@ pub(super) struct ChainDiagnosticsInput<'a> {
     pub(super) one_d_ctx: OneDDiagnosticsContext,
     pub(super) is_cropped_slice: bool,
     pub(super) raw_has_native_leading_sp: bool,
+    pub(super) suite_flags: AuditSuiteRequestFlags,
 }
 
 pub(super) fn build_single_chain_diagnostics(
@@ -153,6 +161,8 @@ pub(super) fn build_single_chain_diagnostics(
             domain_completeness: input.domain_completeness,
             pross_outcome: input.pross_outcome,
             serp_outcome: input.serp_outcome,
+            has_batch_construct_seqs: input.suite_flags.has_batch_construct_seqs,
+            has_dms_span: input.suite_flags.has_dms_span,
         },
         &mut out,
     );
@@ -237,7 +247,12 @@ pub(super) fn make_chain_pass_diagnostic(
     code: AuditDiagnosticCode,
     message: String,
 ) -> ConstructDiagnosticItemDto {
-    let resolved_span = span.or(chain.cleavage_profile.mature_span);
+    let resolved_span = span.or_else(|| {
+        chain
+            .cleavage_profile
+            .as_ref()
+            .and_then(|cp| cp.mature_span)
+    });
     ConstructDiagnosticItemDto::for_chain(
         chain,
         ConstructDiagnosticSeverity::Pass,

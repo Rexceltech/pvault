@@ -580,7 +580,7 @@ fn w2a_p1_7_multipass_cytosolic_hint_hygiene() {
     );
     let mut dto = make_minimal_chain_dto(&compact_gpcr_seq);
     dto.tm_helices = tm_count(&crop_gpcr);
-    dto.soluble_core_crop = crop_gpcr;
+    dto.soluble_core_crop = Some(crop_gpcr);
     dto.protein_sol_score = None;
     dto.surface_audit = Some(ChainSurfaceAuditDto {
         max_sap_8a: 0.2,

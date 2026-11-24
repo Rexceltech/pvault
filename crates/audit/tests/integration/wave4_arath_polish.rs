@@ -421,37 +421,31 @@ fn build_wave4_arath_6chain_service(dir: &Path) -> VaultService<LocalMmapStorage
 
 fn assert_flz1_and_flz13_apo_metal_audit(rep: &pvault_audit::ConstructAuditReportDto) {
     let flz1 = &rep.chains[4];
+    let (flz1_cp, flz1_buf, flz1_crop) = (
+        flz1.cleavage_profile.as_ref().expect("cp"),
+        flz1.buffer_audit.as_ref().expect("buf"),
+        flz1.soluble_core_crop.as_ref().expect("crop"),
+    );
     // In this uniform high-pLDDT (`quality_q = 100`) synthetic fixture, 1D IDR tail auto-cropping abstains (`1..=177`).
     assert_eq!(
-        flz1.soluble_core_crop
+        flz1_crop
             .recommended_span
             .map(|s| (s.start_1based(), s.end_1based())),
         Some((1, 177)),
-        "Uniform high-pLDDT FLZ1 fixture must abstain from 1D IDR tail cropping, got {:?}",
-        flz1.soluble_core_crop
+        "Uniform high-pLDDT FLZ1 fixture must abstain from 1D IDR tail cropping, got {flz1_crop:?}"
     );
     let flz1_surf = flz1.surface_audit.as_ref().expect("FLZ1 3D surface audit");
     assert_eq!(flz1_surf.metal_coordinated_cysteines_count, 4);
-    assert!(
-        flz1_surf.exposed_free_cysteines.is_empty(),
-        "All 4 ZnF cysteines in FLZ1 must be masked, got {:?}",
-        flz1_surf.exposed_free_cysteines
-    );
-    assert_eq!(flz1.buffer_audit.non_titratable_cys_masked, 4);
+    assert!(flz1_surf.exposed_free_cysteines.is_empty());
+    assert_eq!(flz1_buf.non_titratable_cys_masked, 4);
+    assert_eq!(flz1_cp.mature_pi.to_bits(), flz1_buf.active_pi.to_bits());
     assert_eq!(
-        flz1.cleavage_profile.mature_pi.to_bits(),
-        flz1.buffer_audit.active_pi.to_bits(),
-        "FLZ1 cleavage_profile.mature_pi must equal masked buffer_audit.active_pi"
-    );
-    assert_eq!(
-        flz1.cleavage_profile.mature_charge_ph74.to_bits(),
-        flz1.buffer_audit.net_charge_ph74.to_bits(),
-        "FLZ1 cleavage_profile.mature_charge_ph74 must equal masked buffer_audit.net_charge_ph74"
+        flz1_cp.mature_charge_ph74.to_bits(),
+        flz1_buf.net_charge_ph74.to_bits()
     );
     assert_eq!(
         flz1.net_charge_ph74.to_bits(),
-        flz1.cleavage_profile.expressed_charge_ph74.to_bits(),
-        "FLZ1 ChainViabilityDto.net_charge_ph74 must equal cleavage_profile.expressed_charge_ph74"
+        flz1_cp.expressed_charge_ph74.to_bits()
     );
     assert!(
         flz1.cofactors.iter().any(|c| {
@@ -660,9 +654,11 @@ fn wave4_unmodeled_partial_p3d_template_preserves_unrefuted_znf_anchor_and_cofac
     q.cluster_selector = Some(ClusterSelector::ById(ClusterId::new(0).unwrap()));
     let rep = svc.audit_construct(&q).unwrap();
     let ch = &rep.chains[0];
-    assert!(!ch.soluble_core_crop.crop_applied);
+    assert!(!ch.soluble_core_crop.as_ref().expect("crop").crop_applied);
     assert_eq!(
         ch.soluble_core_crop
+            .as_ref()
+            .expect("crop")
             .recommended_span
             .map(|s| (s.start_1based(), s.end_1based())),
         Some((1, 177)),
@@ -920,7 +916,11 @@ fn wave4_dag1_human_crop_and_internal_mucin_idr_remediation_coherence() {
     q_cyto.cluster_selector = Some(ClusterSelector::ById(ClusterId::new(0).unwrap()));
     let rep_cyto = svc.audit_construct(&q_cyto).expect("audit DAG1_HUMAN cyto");
     assert!(
-        !rep_cyto.chains[0].soluble_core_crop.crop_applied,
+        !rep_cyto.chains[0]
+            .soluble_core_crop
+            .as_ref()
+            .expect("crop")
+            .crop_applied,
         "Cytosolic intent on Type-I DAG1_HUMAN with disordered tail must not leak ectodomain: {:?}",
         rep_cyto.chains[0].soluble_core_crop
     );
@@ -942,6 +942,8 @@ fn wave4_dag1_human_crop_and_internal_mucin_idr_remediation_coherence() {
     let ch = &rep.chains[0];
     assert_eq!(
         ch.soluble_core_crop
+            .as_ref()
+            .expect("crop")
             .recommended_span
             .map(|s| (s.start_1based(), s.end_1based())),
         Some((28, 753)),
@@ -1070,12 +1072,18 @@ fn req6_arath_cropped_only_companion_diagnostics_for_tps11_and_kinb2_core_liabil
         .expect("audit TPS11 + KINB2");
 
     assert!(
-        rep.chains[0].soluble_core_crop.crop_applied,
-        "TPS11 must crop"
+        rep.chains[0]
+            .soluble_core_crop
+            .as_ref()
+            .expect("crop")
+            .crop_applied
     );
     assert!(
-        rep.chains[1].soluble_core_crop.crop_applied,
-        "KINB2 must crop"
+        rep.chains[1]
+            .soluble_core_crop
+            .as_ref()
+            .expect("crop")
+            .crop_applied
     );
     assert!(
         rep.post_crop_diagnostics
@@ -1098,31 +1106,16 @@ fn req6_arath_cropped_only_companion_diagnostics_for_tps11_and_kinb2_core_liabil
         rep.error_count + rep.warning_count + rep.info_count + rep.pass_count + rep.skipped_count,
         rep.diagnostics.len()
     );
-    // Single-template 3D provenance exposed on both chains
-    assert_eq!(
-        rep.chains[0]
-            .surface_audit
-            .as_ref()
-            .and_then(|s| s.template_accession.as_deref()),
-        Some("Q9ZV48/1-862")
-    );
-    assert_eq!(
-        rep.chains[0].surface_audit.as_ref().and_then(|s| s
-            .template_source
-            .map(pvault_core::types::StructureSource::as_str)),
-        Some("afdb_swissprot")
-    );
-    assert_eq!(
-        rep.chains[1]
-            .surface_audit
-            .as_ref()
-            .and_then(|s| s.template_accession.as_deref()),
-        Some("Q9SCY5/1-289")
-    );
-    assert_eq!(
-        rep.chains[1].surface_audit.as_ref().and_then(|s| s
-            .template_source
-            .map(pvault_core::types::StructureSource::as_str)),
-        Some("afdb_swissprot")
-    );
+    for (chain, acc) in [
+        (&rep.chains[0], "Q9ZV48/1-862"),
+        (&rep.chains[1], "Q9SCY5/1-289"),
+    ] {
+        let surf = chain.surface_audit.as_ref().expect("surface_audit");
+        assert_eq!(surf.template_accession.as_deref(), Some(acc));
+        assert_eq!(
+            surf.template_source
+                .map(pvault_core::types::StructureSource::as_str),
+            Some("afdb_swissprot")
+        );
+    }
 }
