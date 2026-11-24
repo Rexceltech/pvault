@@ -1805,6 +1805,12 @@ fn test_p0_4_remote_http_evaluate_construct_auto_mints_download_url_only_when_co
         small_payload.get("download_url").is_none() || small_payload["download_url"].is_null(),
         "Small uncompacted payload must not mint download_url: {small_payload}"
     );
+    assert!(
+        small_payload["chains"][0]["buffer_audit"]
+            .get("charge_curve_ph55_95")
+            .is_none(),
+        "Small remote HTTP MCP inline response must still apply Stage-0 titration curve diet"
+    );
     let small_frame = fit_tool_call_response(json!("small-1"), small_payload)?;
     assert!(small_frame.len() < MAX_MCP_RESPONSE_BYTES);
 
@@ -1852,6 +1858,51 @@ fn test_p0_4_remote_http_evaluate_construct_auto_mints_download_url_only_when_co
         full_json["batch_leaderboard"].as_array().map(Vec::len),
         Some(64),
         "Auto-minted download_url artifact must retain all 64 uncompacted batch candidates"
+    );
+    assert_eq!(
+        full_json["chains"][0]["buffer_audit"]["charge_curve_ph55_95"]
+            .as_array()
+            .map(Vec::len),
+        Some(17),
+        "Auto-minted download_url artifact must preserve full 17-point charge_curve_ph55_95"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_lane1c_mcp_evaluate_construct_selector_conflict_and_strict_intent() -> anyhow::Result<()> {
+    use serde_json::json;
+
+    let (_tmp, mcp) = build_rm43_mcp_test_server()?;
+
+    let err_conflict = mcp
+        .tool_evaluate_construct_for_id(
+            &json!({
+                "cluster_id": 0,
+                "family_name": "PF00001",
+                "construct_seq": "ACDEFGHIKLMNPQRSTVWY",
+            }),
+            &json!("conflict-1"),
+        )
+        .expect_err("MCP must reject conflicting cluster_id + family_name");
+    assert_eq!(
+        err_conflict.to_string(),
+        "Specify either cluster_id or family_name, not both"
+    );
+
+    let err_intent = mcp
+        .tool_evaluate_construct_for_id(
+            &json!({
+                "cluster_id": 0,
+                "construct_seq": "ACDEFGHIKLMNPQRSTVWY",
+                "intent": "extracellular",
+            }),
+            &json!("intent-1"),
+        )
+        .expect_err("MCP must reject unknown/alias intent strings");
+    assert!(
+        err_intent.to_string().contains("Invalid intent"),
+        "unexpected intent error: {err_intent}"
     );
     Ok(())
 }

@@ -404,9 +404,14 @@ fn test_wave6_mcp_evaluate_construct_3d_crop_and_cropped_buffer_audit() -> anyho
         &p3d_path,
     )?)?);
     let mut server_3d = server.with_structure_vault(p3d_reader);
+    let flz1_3d_out = tmp.path().join("flz1_3d_full_export.json");
     let flz1_3d_mcp = server_3d.call_tool(
         "pvault_evaluate_construct",
-        &json!({ "cluster_id": 1, "construct_seq": flz1 }),
+        &json!({
+            "cluster_id": 1,
+            "construct_seq": flz1,
+            "output_path": flz1_3d_out.to_string_lossy(),
+        }),
     )?;
     assert_eq!(
         flz1_3d_mcp["chains"][0]["soluble_core_crop"]["crop_applied"].as_bool(),
@@ -431,11 +436,19 @@ fn test_wave6_mcp_evaluate_construct_3d_crop_and_cropped_buffer_audit() -> anyho
         serde_json::to_vec(&flz1_3d_mcp)?.len() < 16_384,
         "MCP evaluate_construct payload must stay strictly under 16,384 B (INV-5.1)"
     );
+    assert!(
+        flz1_3d_mcp["chains"][0]["cropped_buffer_audit"]
+            .get("charge_curve_ph55_95")
+            .is_none(),
+        "Stage-0 default MCP wire diet must omit charge_curve_ph55_95 on inline wire"
+    );
+    let flz1_3d_full: serde_json::Value = serde_json::from_slice(&std::fs::read(&flz1_3d_out)?)?;
     assert_eq!(
-        flz1_3d_mcp["chains"][0]["cropped_buffer_audit"]["charge_curve_ph55_95"]
+        flz1_3d_full["chains"][0]["cropped_buffer_audit"]["charge_curve_ph55_95"]
             .as_array()
             .map(Vec::len),
-        Some(17)
+        Some(17),
+        "Full output_path JSON export must preserve 17-point charge_curve_ph55_95 intact"
     );
     Ok(())
 }

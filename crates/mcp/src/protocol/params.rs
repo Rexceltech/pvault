@@ -651,10 +651,13 @@ pub struct EvaluateConstructParams {
 }
 
 impl EvaluateConstructParams {
-    /// Resolves the requested compartment expression intent (defaulting to [`pvault_core::biophysics::ConstructCompartmentIntent::Cytosolic`]).
-    #[must_use]
-    pub fn resolve_intent(&self) -> pvault_core::biophysics::ConstructCompartmentIntent {
-        pvault_core::biophysics::ConstructCompartmentIntent::parse_str(self.intent.as_deref())
+    /// Strictly resolves the requested compartment expression intent (defaulting to
+    /// [`pvault_core::biophysics::ConstructCompartmentIntent::Cytosolic`] when omitted/blank,
+    /// and rejecting unknown strings or legacy aliases).
+    pub fn resolve_intent(
+        &self,
+    ) -> anyhow::Result<pvault_core::biophysics::ConstructCompartmentIntent> {
+        pvault_query::service::catalog::parse_strict_compartment_intent(self.intent.as_deref())
     }
 
     /// Resolves the multi-chain paralog pairing strategy (defaulting to greedy best-identity).

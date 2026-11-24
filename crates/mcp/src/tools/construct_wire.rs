@@ -104,14 +104,62 @@ impl McpEvaluateConstructResponse {
             })
     }
 
-    /// Attempts to fit the unmutated response directly within `MAX_MCP_RESPONSE_BYTES` (`< 16,384 B`).
-    /// Used on remote HTTP MCP when `output_path` is omitted and Stage 0 strips nothing so small
-    /// uncompacted responses incur zero extra serialization or artifact sink overhead.
-    pub(super) fn try_fit_uncompacted_for_id(
-        &self,
+    /// Strips the 17-point titration curve arrays (`charge_curve_ph55_95`) on all chains for
+    /// inline MCP wire responses (`INV-LANE1C-WIRE-DIET-3`).
+    pub(super) fn strip_titration_curves(&mut self) {
+        for ch in &mut self.report.chains {
+            if let Some(ref mut buf) = ch.buffer_audit {
+                buf.strip_titration_curves();
+            }
+            if let Some(ref mut cbuf) = ch.cropped_buffer_audit {
+                cbuf.strip_titration_curves();
+            }
+        }
+    }
+
+    /// Attempts to fit the response within `MAX_MCP_RESPONSE_BYTES` (`< 16,384 B`) after applying
+    /// the Stage-0 titration curve diet (`INV-LANE1C-WIRE-DIET-3`).
+    ///
+    /// Used on remote HTTP MCP when `output_path` is omitted and `has_stage0_strippable_payload()`
+    /// is false so small uncompacted responses incur zero artifact sink overhead (`INV-P0-4-REMOTE-MCP-DOWNLOAD-URL`)
+    /// while oversized responses restore the 17-point curves intact before sinking the full export.
+    pub(super) fn try_fit_stage0_diet_for_id(
+        &mut self,
         req_id: &Value,
     ) -> anyhow::Result<Option<Value>> {
-        try_fit_normalized_construct_value(self, req_id, MAX_MCP_RESPONSE_BYTES)
+        struct SavedChainCurves {
+            raw: Option<[f32; 17]>,
+            cropped: Option<[f32; 17]>,
+        }
+
+        let saved_curves: Vec<SavedChainCurves> = self
+            .report
+            .chains
+            .iter()
+            .map(|ch| SavedChainCurves {
+                raw: ch
+                    .buffer_audit
+                    .as_ref()
+                    .and_then(|b| b.charge_curve_ph55_95),
+                cropped: ch
+                    .cropped_buffer_audit
+                    .as_ref()
+                    .and_then(|b| b.charge_curve_ph55_95),
+            })
+            .collect();
+        self.strip_titration_curves();
+        let fitted = try_fit_normalized_construct_value(self, req_id, MAX_MCP_RESPONSE_BYTES)?;
+        if fitted.is_none() {
+            for (ch, saved) in self.report.chains.iter_mut().zip(saved_curves) {
+                if let Some(ref mut buf) = ch.buffer_audit {
+                    buf.charge_curve_ph55_95 = saved.raw;
+                }
+                if let Some(ref mut cbuf) = ch.cropped_buffer_audit {
+                    cbuf.charge_curve_ph55_95 = saved.cropped;
+                }
+            }
+        }
+        Ok(fitted)
     }
 
     pub(super) fn truncate_dms_entries(&mut self, max_singles: usize, max_doubles: usize) {
@@ -425,6 +473,8 @@ pub(super) struct McpChainViabilityWire {
     pub(super) template_mutations: Vec<ConstructTemplateMutationDto>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) putative_nglyc_positions: Vec<pvault_core::types::ConstructPos1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) putative_nglyc_total_count: Option<usize>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) inter_domain_linkers: Vec<InterDomainLinkerAuditDto>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -486,6 +536,7 @@ impl From<ChainViabilityDto> for McpChainViabilityWire {
             domains: c.domains,
             template_mutations: c.template_mutations,
             putative_nglyc_positions: c.putative_nglyc_positions,
+            putative_nglyc_total_count: None,
             inter_domain_linkers: c.inter_domain_linkers,
             recommended_variants: c
                 .recommended_variants
@@ -500,6 +551,23 @@ impl From<ChainViabilityDto> for McpChainViabilityWire {
                 .and_then(|mut r| (!r.normalize_and_is_wire_empty()).then_some(r)),
             epistasis_gating_mode: c.epistasis_gating_mode,
             epistasis: c.epistasis,
+        }
+    }
+}
+
+impl McpChainViabilityWire {
+    /// Truncates `putative_nglyc_positions` to at most `max_len`, recording the original total
+    /// sequon count in `putative_nglyc_total_count` whenever elements are dropped so wire payloads
+    /// never silently contradict diagnostic sequon counts (`INV-LANE1C-LOSSLESS-COMPACT-4`).
+    fn truncate_putative_nglyc_positions(&mut self, max_len: usize) {
+        let orig_len = self
+            .putative_nglyc_total_count
+            .unwrap_or(self.putative_nglyc_positions.len());
+        if self.putative_nglyc_positions.len() > max_len {
+            self.putative_nglyc_positions.truncate(max_len);
+            if orig_len > self.putative_nglyc_positions.len() {
+                self.putative_nglyc_total_count = Some(orig_len);
+            }
         }
     }
 }
@@ -531,9 +599,24 @@ impl From<SharedPdbAssemblyDto> for McpSharedPdbAssemblyWire {
 }
 
 const MAX_POST_CROP_SUMMARY_CODES: usize = 16;
+const MAX_POST_CROP_WARNING_NOTES: usize = 3;
+const MAX_POST_CROP_WARNING_NOTE_CHARS: usize = 110;
+
+fn format_post_crop_warning_note(d: &ConstructDiagnosticItemDto) -> String {
+    let single_line: String = d.message.split_whitespace().collect::<Vec<_>>().join(" ");
+    let first_clause = single_line
+        .split_once(". ")
+        .map_or(single_line.as_str(), |(head, _)| head);
+    let mut note = match d.chain_id {
+        Some(cid) => format!("Chain #{cid} {}: {first_clause}", d.code.as_str()),
+        None => format!("{}: {first_clause}", d.code.as_str()),
+    };
+    truncate_utf8_chars(&mut note, MAX_POST_CROP_WARNING_NOTE_CHARS);
+    note
+}
 
 /// Compact wire summary retained when Stage 1a sheds `post_crop_diagnostics` under `< 16,384 B`
-/// compaction so callers are never silently blinded (`INV-W5A-MCP-WIRE-3`).
+/// compaction so callers are never silently blinded (`INV-W5A-MCP-WIRE-3`, `INV-LANE1C-LOSSLESS-COMPACT-4`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(super) struct McpPostCropSummaryWire {
     pub(super) omitted_count: u16,
@@ -542,6 +625,8 @@ pub(super) struct McpPostCropSummaryWire {
     pub(super) warning_count: u16,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) non_pass_codes: Vec<AuditDiagnosticCode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) warning_notes: Vec<String>,
 }
 
 impl McpPostCropSummaryWire {
@@ -572,6 +657,21 @@ impl McpPostCropSummaryWire {
                 non_pass_codes.push(d.code);
             }
         }
+        let mut warning_notes = Vec::new();
+        let mut seen_note_keys: BTreeSet<(Option<u32>, AuditDiagnosticCode)> = BTreeSet::new();
+        for target_sev in [
+            ConstructDiagnosticSeverity::Error,
+            ConstructDiagnosticSeverity::Warning,
+        ] {
+            for d in diags {
+                if warning_notes.len() >= MAX_POST_CROP_WARNING_NOTES {
+                    break;
+                }
+                if d.severity == target_sev && seen_note_keys.insert((d.chain_id, d.code)) {
+                    warning_notes.push(format_post_crop_warning_note(d));
+                }
+            }
+        }
         let status = if error_count > 0 {
             ConstructPreFlightStatus::Error
         } else if warning_count > 0 {
@@ -585,6 +685,7 @@ impl McpPostCropSummaryWire {
             error_count,
             warning_count,
             non_pass_codes,
+            warning_notes,
         })
     }
 }
@@ -1019,9 +1120,12 @@ fn compact_evaluate_construct_with_limit(
     apply_stage4_last_resort_compaction(resp, req_id, max_bytes, stage0_orig_diag_count)
 }
 
-/// Stage 0 (`preview_truncated = false`): strip raw inline `sequence`/`fasta_snippet` strings and
-/// cap pathological headers on chains and diagnostics.
+/// Stage 0 (`preview_truncated = false`): strip raw inline `sequence`/`fasta_snippet` strings,
+/// strip 17-point titration curve arrays (`charge_curve_ph55_95`, preserved in full `output_path` /
+/// `download_url` exports under `INV-LANE1C-WIRE-DIET-3`), and cap pathological headers on chains
+/// and diagnostics.
 fn apply_stage0_wire_hygiene(resp: &mut McpEvaluateConstructResponse) {
+    resp.strip_titration_curves();
     for ch in &mut resp.report.chains {
         truncate_utf8_chars(&mut ch.header, 80);
         for v in &mut ch.recommended_variants {
@@ -1045,9 +1149,10 @@ fn apply_stage0_wire_hygiene(resp: &mut McpEvaluateConstructResponse) {
 }
 
 /// Stage 1a-i (`INV-W1C-8`): compact non-critical `Skipped` rows into typed `skipped_codes`,
-/// shed `post_crop_diagnostics`, strip 17-point titration curves, and drop empty `epistasis`
-/// shells BEFORE dropping `Pass` rows or stripping `cleavage_profile`, `boundary_cap_audit`,
-/// and `subunit_mappings` — always preserving critical scientific abstentions in `diagnostics`.
+/// shed `post_crop_diagnostics` (retaining `post_crop_summary` + `warning_notes`), and drop empty
+/// `epistasis` shells BEFORE dropping `Pass` rows or stripping `cleavage_profile`,
+/// `boundary_cap_audit`, and `subunit_mappings` — always preserving critical scientific
+/// abstentions in `diagnostics`.
 fn apply_stage1a_compact_non_critical_skipped(
     resp: &mut McpEvaluateConstructResponse,
     stage0_orig_diag_count: usize,
@@ -1063,12 +1168,6 @@ fn apply_stage1a_compact_non_critical_skipped(
     });
     update_diagnostics_truncated_count(report, stage0_orig_diag_count);
     for ch in &mut report.chains {
-        if let Some(ref mut buf) = ch.buffer_audit {
-            buf.strip_titration_curves();
-        }
-        if let Some(ref mut cbuf) = ch.cropped_buffer_audit {
-            cbuf.strip_titration_curves();
-        }
         if let Some(ref ep) = ch.epistasis
             && ep.top_couplings.is_empty()
         {
@@ -1139,15 +1238,19 @@ fn compact_chain_stage1b(ch: &mut McpChainViabilityWire, is_single_chain: bool) 
     ch.domains.truncate(if is_single_chain { 4 } else { 2 });
     ch.template_mutations
         .truncate(if is_single_chain { 4 } else { 2 });
-    ch.putative_nglyc_positions
-        .truncate(if is_single_chain { 8 } else { 4 });
+    ch.truncate_putative_nglyc_positions(if is_single_chain { 8 } else { 4 });
     ch.liability_motifs
         .truncate(if is_single_chain { 4 } else { 2 });
     ch.compartment_hints.truncate(2);
     ch.cofactors.truncate(2);
     if let Some(ref mut crop) = ch.soluble_core_crop {
         crop.topology_spans.clear();
-        crop.rationale.clear();
+        if crop.crop_applied && !crop.rationale.is_empty() {
+            crop.rationale.truncate(1);
+            truncate_utf8_chars(&mut crop.rationale[0], 160);
+        } else {
+            crop.rationale.clear();
+        }
     }
     if is_single_chain {
         if let Some(ref mut cp) = ch.cleavage_profile
@@ -1205,6 +1308,7 @@ fn compact_duplicate_chain_stage1(ch: &mut McpChainViabilityWire) {
     ch.domains.clear();
     ch.template_mutations.clear();
     ch.putative_nglyc_positions.clear();
+    ch.putative_nglyc_total_count = None;
     ch.liability_motifs.clear();
     ch.compartment_hints.clear();
     ch.cofactors.clear();
@@ -1224,6 +1328,49 @@ fn compact_duplicate_chain_stage1(ch: &mut McpChainViabilityWire) {
     }
 }
 
+/// Compacts `report.compartment_summary` without mid-word or mid-sentence slicing
+/// (`INV-LANE1C-LOSSLESS-COMPACT-4`), remaining homomer-aware across the Stage 2a-iii
+/// duplicate-chain collapse boundary.
+fn compact_compartment_summary(resp: &mut McpEvaluateConstructResponse, max_chars: usize) {
+    let report = &mut resp.report;
+    if report.compartment_conflict {
+        if report.compartment_summary.chars().count() > 192
+            && let Some(stripped) = report
+                .compartment_summary
+                .strip_suffix("; verify biological co-localization.")
+        {
+            report.compartment_summary = format!("{stripped}.");
+        }
+        if report.compartment_summary.chars().count() > 192 {
+            "Compartment conflict across chains (see MULTIMER_COMPARTMENT_CONFLICT)."
+                .clone_into(&mut report.compartment_summary);
+        }
+        return;
+    }
+    if report.compartment_summary.chars().count() <= max_chars {
+        return;
+    }
+    let total_chains = resp.chain_count.unwrap_or(report.chains.len());
+    let canonical_chains = report
+        .chains
+        .iter()
+        .filter(|ch| ch.identical_to_chain_id.is_none())
+        .count();
+    let is_homomer = total_chains > 1 && canonical_chains == 1;
+    report.compartment_summary = if total_chains <= 1 {
+        "Monomer (inter-chain pairing N/A).".to_owned()
+    } else if is_homomer {
+        format!("Homo-oligomer ({total_chains} copies; pairing N/A).")
+    } else if report.paired_species_count > 0 {
+        format!(
+            "{} paired species ({} operon pairs).",
+            report.paired_species_count, report.operon_pair_count
+        )
+    } else {
+        format!("0 paired species across {total_chains} chains.")
+    };
+}
+
 /// Stage 2a-i (`INV-W1C-4`, `INV-SCI-EXTERNAL-ORACLE-1`): shed non-critical chain `Skipped`
 /// diagnostics (preserving `CLADE_CONSERVATION_SKIPPED`, `SHORT_PEPTIDE_HOMOLOGY_SKIPPED`, and
 /// complex-level `Skipped`), round-robin trim chain `Info` rows, strip non-Error/Warning
@@ -1236,39 +1383,38 @@ fn apply_stage2a_trim_skipped_and_info(
         resp.output_path = None;
     }
     resp.truncate_dms_entries(3, 2);
-    let report = &mut resp.report;
-    compact_diagnostics_recording_skipped(report, |d| {
-        d.chain_id.is_none()
-            || matches!(
+    {
+        let report = &mut resp.report;
+        compact_diagnostics_recording_skipped(report, |d| {
+            d.chain_id.is_none()
+                || matches!(
+                    d.severity,
+                    ConstructDiagnosticSeverity::Error
+                        | ConstructDiagnosticSeverity::Warning
+                        | ConstructDiagnosticSeverity::Info
+                )
+                || is_critical_skipped_code(d.code)
+        });
+        trim_chain_info_round_robin(report, 4, stage0_orig_diag_count);
+        update_diagnostics_truncated_count(report, stage0_orig_diag_count);
+        for d in &mut report.diagnostics {
+            if !matches!(
                 d.severity,
-                ConstructDiagnosticSeverity::Error
-                    | ConstructDiagnosticSeverity::Warning
-                    | ConstructDiagnosticSeverity::Info
-            )
-            || is_critical_skipped_code(d.code)
-    });
-    trim_chain_info_round_robin(report, 4, stage0_orig_diag_count);
-    update_diagnostics_truncated_count(report, stage0_orig_diag_count);
-    for d in &mut report.diagnostics {
-        if !matches!(
-            d.severity,
-            ConstructDiagnosticSeverity::Error | ConstructDiagnosticSeverity::Warning
-        ) {
-            d.remediation = None;
+                ConstructDiagnosticSeverity::Error | ConstructDiagnosticSeverity::Warning
+            ) {
+                d.remediation = None;
+            }
+            if d.chain_id.is_some() {
+                d.chain_header = None;
+            }
         }
-        if d.chain_id.is_some() {
-            d.chain_header = None;
+        report.cofactors.truncate(2);
+        compact_shared_pdb_assemblies_to_cap(report, 2);
+        if let Some(ref mut lb) = report.batch_leaderboard {
+            lb.truncate(4);
         }
     }
-    truncate_utf8_chars(
-        &mut report.compartment_summary,
-        if report.compartment_conflict { 192 } else { 64 },
-    );
-    report.cofactors.truncate(2);
-    compact_shared_pdb_assemblies_to_cap(report, 2);
-    if let Some(ref mut lb) = report.batch_leaderboard {
-        lb.truncate(4);
-    }
+    compact_compartment_summary(resp, 64);
 }
 
 /// Stage 2a-iii (`INV-W5A-MCP-WIRE-3`): collapse duplicate homomer chains (`identical_to_chain_id`)
@@ -1357,7 +1503,7 @@ fn apply_stage2b_trim_verbose_chain_substructs(resp: &mut McpEvaluateConstructRe
         ch.inter_domain_linkers.clear();
         ch.domains.clear();
         ch.template_mutations.clear();
-        ch.putative_nglyc_positions.clear();
+        ch.truncate_putative_nglyc_positions(0);
         ch.liability_motifs.clear();
         ch.compartment_hints.clear();
         ch.cofactors.clear();
@@ -1387,21 +1533,21 @@ fn apply_stage2b_trim_verbose_chain_substructs(resp: &mut McpEvaluateConstructRe
 /// `recommended_variants`, `construct_rescue`, and `Error`/`Warning` diagnostics.
 fn apply_stage2c_clear_optional_chain_blocks(resp: &mut McpEvaluateConstructResponse) {
     resp.truncate_dms_entries(1, 1);
-    let report = &mut resp.report;
-    report.cofactors.clear();
-    truncate_utf8_chars(
-        &mut report.compartment_summary,
-        if report.compartment_conflict { 192 } else { 48 },
-    );
-    if let Some(ref mut lb) = report.batch_leaderboard {
-        lb.truncate(2);
+    {
+        let report = &mut resp.report;
+        report.cofactors.clear();
+        if let Some(ref mut lb) = report.batch_leaderboard {
+            lb.truncate(2);
+        }
+        for ch in &mut report.chains {
+            ch.buffer_audit = None;
+            ch.construct_fitness = None;
+            ch.surface_audit = None;
+            ch.epistasis = None;
+            ch.putative_nglyc_total_count = None;
+        }
     }
-    for ch in &mut report.chains {
-        ch.buffer_audit = None;
-        ch.construct_fitness = None;
-        ch.surface_audit = None;
-        ch.epistasis = None;
-    }
+    compact_compartment_summary(resp, 48);
 }
 
 /// Stage 2d (`INV-W1C-4`): clear `construct_rescue` and `recommended_variants` together
@@ -1438,6 +1584,15 @@ fn apply_stage3a_tighten_diagnostic_prose(resp: &mut McpEvaluateConstructRespons
         truncate_utf8_chars(&mut d.message, max_msg_chars);
         if let Some(ref mut rem) = d.remediation {
             truncate_utf8_chars(rem, 96);
+        }
+    }
+    for ch in &mut resp.report.chains {
+        if let Some(ref mut crop) = ch.soluble_core_crop
+            && crop.crop_applied
+            && !crop.rationale.is_empty()
+        {
+            crop.rationale.truncate(1);
+            truncate_utf8_chars(&mut crop.rationale[0], 96);
         }
     }
 }
@@ -1623,6 +1778,14 @@ fn apply_stage4_last_resort_compaction(
     if let Some(val) = try_fit_normalized_construct_value(resp, req_id, limit)? {
         return Ok(val);
     }
+    if let Some(ref mut pcs) = resp.report.post_crop_summary
+        && !pcs.warning_notes.is_empty()
+    {
+        pcs.warning_notes.clear();
+        if let Some(val) = try_fit_normalized_construct_value(resp, req_id, limit)? {
+            return Ok(val);
+        }
+    }
     resp.report.post_crop_summary = None;
     to_normalized_construct_value(resp)
 }
@@ -1738,22 +1901,40 @@ mod tests {
 
         let mut resp =
             McpEvaluateConstructResponse::from_report("test".to_owned(), Some(0), report);
-        let stage0_val = compact_evaluate_construct_for_id(&mut resp.clone(), &json!(1)).unwrap();
+        let pre_export_val = serde_json::to_value(&resp).unwrap();
         assert_eq!(
-            stage0_val["chains"][0]["buffer_audit"]["charge_curve_ph55_95"]
+            pre_export_val["chains"][0]["buffer_audit"]["charge_curve_ph55_95"]
                 .as_array()
                 .map(Vec::len),
-            Some(17)
+            Some(17),
+            "Pre-compaction full JSON export must preserve 17-point buffer_audit titration curve"
         );
         assert_eq!(
-            stage0_val["chains"][0]["cropped_buffer_audit"]["charge_curve_ph55_95"]
+            pre_export_val["chains"][0]["cropped_buffer_audit"]["charge_curve_ph55_95"]
                 .as_array()
                 .map(Vec::len),
-            Some(17)
+            Some(17),
+            "Pre-compaction full JSON export must preserve 17-point cropped_buffer_audit titration curve"
+        );
+
+        let stage0_val = compact_evaluate_construct_for_id(&mut resp.clone(), &json!(1)).unwrap();
+        assert!(
+            stage0_val["chains"][0]["buffer_audit"]
+                .get("charge_curve_ph55_95")
+                .is_none(),
+            "Stage 0 default MCP wire diet must strip buffer_audit.charge_curve_ph55_95"
+        );
+        assert!(
+            stage0_val["chains"][0]["cropped_buffer_audit"]
+                .get("charge_curve_ph55_95")
+                .is_none(),
+            "Stage 0 default MCP wire diet must strip cropped_buffer_audit.charge_curve_ph55_95"
         );
         assert!(stage0_val["chains"][0]["buffer_audit"]["charge_epps_ph85"].is_number());
+        assert!(stage0_val["chains"][0]["cropped_buffer_audit"]["charge_epps_ph85"].is_number());
 
         let orig_cnt = resp.report.diagnostics.len();
+        apply_stage0_wire_hygiene(&mut resp);
         apply_stage1a_compact_non_critical_skipped(&mut resp, orig_cnt);
         apply_stage1a_shed_pass_diagnostics(&mut resp, orig_cnt);
         apply_stage1b_compact_assemblies_and_secondary(&mut resp, orig_cnt);
@@ -1762,13 +1943,13 @@ mod tests {
             stage1_val["chains"][0]["buffer_audit"]
                 .get("charge_curve_ph55_95")
                 .is_none(),
-            "Stage 1 must strip bulk buffer titration curves before truncating diagnostics"
+            "Stage 1 must keep bulk buffer titration curves stripped"
         );
         assert!(
             stage1_val["chains"][0]["cropped_buffer_audit"]
                 .get("charge_curve_ph55_95")
                 .is_none(),
-            "Stage 1 must strip cropped buffer titration curves before truncating diagnostics"
+            "Stage 1 must keep cropped buffer titration curves stripped"
         );
         assert!(
             stage1_val["chains"][0].get("epistasis").is_none(),
@@ -2272,6 +2453,7 @@ mod tests {
         );
 
         let orig_cnt = resp.report.diagnostics.len();
+        apply_stage0_wire_hygiene(&mut resp);
         apply_stage1a_compact_non_critical_skipped(&mut resp, orig_cnt);
         apply_stage1a_shed_pass_diagnostics(&mut resp, orig_cnt);
         apply_stage1b_compact_assemblies_and_secondary(&mut resp, orig_cnt);
@@ -3129,11 +3311,13 @@ mod tests {
         let orig_cnt = report.diagnostics.len();
         let mut resp =
             McpEvaluateConstructResponse::from_report("sprot2503".to_owned(), None, report);
+        let mut stage0_probe = resp.clone();
+        apply_stage0_wire_hygiene(&mut stage0_probe);
         let stage0_len = serde_json::to_string(
             &ToolEnvelopeMode::TextContentOnly
                 .wrap_tool_payload(
                     json!(77),
-                    &to_normalized_construct_value(&resp).expect("stage0 val"),
+                    &to_normalized_construct_value(&stage0_probe).expect("stage0 val"),
                 )
                 .expect("wrap"),
         )
@@ -3735,6 +3919,334 @@ mod tests {
             diags.len() <= 16,
             "Stage 4 must have compacted the 30 diagnostics (got {})",
             diags.len()
+        );
+    }
+
+    fn make_wave2a_egfr_crop_report() -> ConstructAuditReportDto {
+        use AuditDiagnosticCode as Code;
+        use ConstructDiagnosticSeverity as Sev;
+        use pvault_core::biophysics::ConstructDiagnosticCategory as Cat;
+
+        let mut report = make_stage2_test_report();
+        report.chains[0].soluble_core_crop.crop_applied = true;
+        report.chains[0].soluble_core_crop.rationale = vec![
+            "Excised N-terminal signal peptide (1..24) and transmembrane anchor (646..668) to isolate soluble ectodomain.".to_owned(),
+            "Secondary heuristic note.".to_owned(),
+        ];
+        report.chains[0].putative_nglyc_positions = (1..=11u16)
+            .map(|i| pvault_core::types::ConstructPos1::new(i * 30).expect("pos"))
+            .collect();
+        report.post_crop_diagnostics = vec![
+            ConstructDiagnosticItemDto::for_chain(
+                &report.chains[0],
+                Sev::Pass,
+                Cat::SurfaceAndDisulfide,
+                None,
+                Code::Surface3dAndCysPass,
+                "Post-crop soluble core span validated.".to_owned(),
+            ),
+            ConstructDiagnosticItemDto::for_chain(
+                &report.chains[0],
+                Sev::Warning,
+                Cat::BufferAndIsoelectric,
+                None,
+                Code::IsoelectricCrashPh74,
+                "Post-crop pI 7.31 falls inside physiological precipitation zone (6.9-7.9). Shift buffer to EPPS pH 8.5.".to_owned(),
+            ),
+            ConstructDiagnosticItemDto::for_chain(
+                &report.chains[0],
+                Sev::Error,
+                Cat::CleavageAndTermini,
+                None,
+                Code::MissingInitiatorMet,
+                "Cropped span starts at Ser66 without initiator Met. Prepend initiator Met or cleave tag.".to_owned(),
+            ),
+        ];
+        report
+    }
+
+    #[test]
+    fn wave2a_egfr_nglyc_total_count_crop_rationale_and_post_crop_warning_notes() {
+        let report = make_wave2a_egfr_crop_report();
+
+        // 1. Untruncated Stage 0: putative_nglyc_total_count omitted, charge_curve_ph55_95 stripped
+        let mut resp =
+            McpEvaluateConstructResponse::from_report("sprot".to_owned(), Some(0), report);
+        let stage0_val = compact_evaluate_construct_for_id(&mut resp.clone(), &json!(201)).unwrap();
+        assert_eq!(
+            stage0_val["chains"][0]["putative_nglyc_positions"]
+                .as_array()
+                .map(Vec::len),
+            Some(11)
+        );
+        assert!(
+            stage0_val["chains"][0]
+                .get("putative_nglyc_total_count")
+                .is_none(),
+            "putative_nglyc_total_count must be omitted when untruncated"
+        );
+        assert!(
+            stage0_val["chains"][0]["buffer_audit"]
+                .get("charge_curve_ph55_95")
+                .is_none(),
+            "Stage 0 must strip charge_curve_ph55_95 by default"
+        );
+
+        // 2. Stage 1a + 1b: post_crop_summary.warning_notes populated (Error before Warning),
+        //    putative_nglyc_positions 11->8 with putative_nglyc_total_count == 11,
+        //    and soluble_core_crop.rationale retained (>= 1 non-empty entry).
+        let orig_cnt = resp.report.diagnostics.len();
+        apply_stage0_wire_hygiene(&mut resp);
+        apply_stage1a_compact_non_critical_skipped(&mut resp, orig_cnt);
+        apply_stage1b_compact_assemblies_and_secondary(&mut resp, orig_cnt);
+        let stage1b_val = serde_json::to_value(&resp).unwrap();
+        assert_eq!(
+            stage1b_val["chains"][0]["putative_nglyc_positions"]
+                .as_array()
+                .map(Vec::len),
+            Some(8)
+        );
+        assert_eq!(
+            stage1b_val["chains"][0]["putative_nglyc_total_count"].as_u64(),
+            Some(11)
+        );
+        let rationale = stage1b_val["chains"][0]["soluble_core_crop"]["rationale"]
+            .as_array()
+            .expect("rationale array");
+        assert_eq!(
+            rationale.len(),
+            1,
+            "crop_applied=true must retain primary rationale"
+        );
+        assert!(
+            rationale[0]
+                .as_str()
+                .unwrap_or_default()
+                .contains("signal peptide")
+        );
+        let notes = stage1b_val["post_crop_summary"]["warning_notes"]
+            .as_array()
+            .expect("warning_notes present when post_crop has Error/Warning");
+        assert_eq!(notes.len(), 2);
+        assert!(
+            notes[0]
+                .as_str()
+                .unwrap_or_default()
+                .contains("MISSING_INITIATOR_MET"),
+            "Error note must sort ahead of Warning note: {notes:?}"
+        );
+        assert!(
+            notes[1]
+                .as_str()
+                .unwrap_or_default()
+                .contains("ISOELECTRIC_CRASH_PH74"),
+            "Warning note must surface ISOELECTRIC_CRASH_PH74 reason: {notes:?}"
+        );
+
+        // 3. Stage 2b clears putative_nglyc_positions while keeping putative_nglyc_total_count == 11
+        apply_stage2b_trim_verbose_chain_substructs(&mut resp);
+        let stage2b_val = serde_json::to_value(&resp).unwrap();
+        assert!(
+            stage2b_val["chains"][0]
+                .get("putative_nglyc_positions")
+                .is_none()
+        );
+        assert_eq!(
+            stage2b_val["chains"][0]["putative_nglyc_total_count"].as_u64(),
+            Some(11)
+        );
+        assert!(
+            stage2b_val["post_crop_summary"]["warning_notes"]
+                .as_array()
+                .is_some_and(|n| n.len() == 2),
+            "post_crop_summary.warning_notes must survive Stages 1-3"
+        );
+    }
+
+    #[test]
+    fn wave2a_untruncated_nglyc_omits_total_count() {
+        let mut small_nglyc_rep = make_stage2_test_report();
+        small_nglyc_rep.chains[0].putative_nglyc_positions = (1..=5u16)
+            .map(|i| pvault_core::types::ConstructPos1::new(i * 10).expect("pos"))
+            .collect();
+        let mut small_resp =
+            McpEvaluateConstructResponse::from_report("sprot".to_owned(), Some(0), small_nglyc_rep);
+        apply_stage1b_compact_assemblies_and_secondary(&mut small_resp, 0);
+        let small_val = serde_json::to_value(&small_resp).unwrap();
+        assert_eq!(
+            small_val["chains"][0]["putative_nglyc_positions"]
+                .as_array()
+                .map(Vec::len),
+            Some(5)
+        );
+        assert!(
+            small_val["chains"][0]
+                .get("putative_nglyc_total_count")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn wave2a_compartment_summary_clause_complete_across_stage2a_homomer_collapse_and_stage2c() {
+        // 1. Monomer
+        let mut mono = make_stage2_test_report();
+        mono.compartment_summary =
+            "Monomer target (inter-chain pairing and compartment cross-check not applicable)."
+                .to_owned();
+        let mut mono_resp =
+            McpEvaluateConstructResponse::from_report("sprot".to_owned(), None, mono);
+        apply_stage2a_trim_skipped_and_info(&mut mono_resp, 0);
+        assert_eq!(
+            mono_resp.report.compartment_summary,
+            "Monomer (inter-chain pairing N/A)."
+        );
+        assert!(!mono_resp.report.compartment_summary.ends_with("..."));
+
+        // 2. Homo-oligomer (6 identical copies): identical structured summary BEFORE (Stage 2a)
+        //    and AFTER (Stage 2a-iii collapse -> Stage 2c) duplicate collapse!
+        let mut homo = make_stage2_test_report();
+        let tpl = homo.chains[0].clone();
+        for copy_id in 2..=6u32 {
+            let mut dup = tpl.clone();
+            dup.chain_id = copy_id;
+            dup.identical_to_chain_id = Some(1);
+            homo.chains.push(dup);
+        }
+        homo.compartment_summary = "Homo-oligomer (6 identical copies; cross-family taxonomic/operon co-evolution pairing not applicable).".to_owned();
+        let mut homo_resp =
+            McpEvaluateConstructResponse::from_report("sprot".to_owned(), None, homo);
+        apply_stage2a_trim_skipped_and_info(&mut homo_resp, 0);
+        assert_eq!(
+            homo_resp.report.compartment_summary,
+            "Homo-oligomer (6 copies; pairing N/A)."
+        );
+        assert!(apply_stage2a_iii_collapse_duplicate_homomer_chains(
+            &mut homo_resp
+        ));
+        assert_eq!(homo_resp.chain_count, Some(6));
+        assert_eq!(homo_resp.report.chains.len(), 1);
+        // Simulate long summary entering Stage 2c AFTER Stage 2a-iii collapse
+        homo_resp.report.compartment_summary = "Homo-oligomer (6 identical copies; single subunit localization: cytoplasm, nucleus, membrane).".to_owned();
+        apply_stage2c_clear_optional_chain_blocks(&mut homo_resp);
+        assert_eq!(
+            homo_resp.report.compartment_summary,
+            "Homo-oligomer (6 copies; pairing N/A)."
+        );
+        assert!(!homo_resp.report.compartment_summary.ends_with("..."));
+
+        // 3. Paired heteromer (2 unique subunits x 2 copies = 4 total chains)
+        let mut paired = make_stage2_test_report();
+        let mut ch2 = paired.chains[0].clone();
+        ch2.chain_id = 2;
+        paired.chains.push(ch2);
+        paired.paired_species_count = 142;
+        paired.operon_pair_count = 12;
+        paired.compartment_summary = "142 species-paired ortholog rows across 2 unique subunit families (4 total chains; 12 operon-proximal pairs, rank delta <= 10).".to_owned();
+        let mut paired_resp =
+            McpEvaluateConstructResponse::from_report("sprot".to_owned(), None, paired);
+        apply_stage2a_trim_skipped_and_info(&mut paired_resp, 0);
+        assert_eq!(
+            paired_resp.report.compartment_summary,
+            "142 paired species (12 operon pairs)."
+        );
+        assert!(!paired_resp.report.compartment_summary.ends_with("..."));
+
+        // 4. Zero-paired heteromer (4 chains)
+        let mut zero_het = make_stage2_test_report();
+        for cid in 2..=4u32 {
+            let mut ch = zero_het.chains[0].clone();
+            ch.chain_id = cid;
+            zero_het.chains.push(ch);
+        }
+        zero_het.compartment_summary = "0 shared species found across 2 unique subunit families (4 total chains) in taxonomic pairing index (sprot2503); unique subunits may not co-evolve.".to_owned();
+        let mut zero_resp =
+            McpEvaluateConstructResponse::from_report("sprot".to_owned(), None, zero_het);
+        apply_stage2a_trim_skipped_and_info(&mut zero_resp, 0);
+        assert_eq!(
+            zero_resp.report.compartment_summary,
+            "0 paired species across 4 chains."
+        );
+        assert!(!zero_resp.report.compartment_summary.ends_with("..."));
+
+        // 5. Compartment conflict drops advisory suffix without mid-word "..." slicing
+        let mut conflict = make_stage2_test_report();
+        conflict.compartment_conflict = true;
+        conflict.compartment_summary = "Compartment mismatch across chains (intracellular: chains #1, #2, #3, #4, #5, #6, #7, #8 (+2 more) vs. secreted/extracellular: chains #11, #12, #13, #14, #15, #16); verify biological co-localization.".to_owned();
+        let mut conf_resp =
+            McpEvaluateConstructResponse::from_report("sprot".to_owned(), None, conflict);
+        apply_stage2a_trim_skipped_and_info(&mut conf_resp, 0);
+        assert!(
+            conf_resp
+                .report
+                .compartment_summary
+                .contains("chains #11, #12, #13, #14, #15, #16"),
+            "Conflict offending chain IDs must be preserved"
+        );
+        assert!(!conf_resp.report.compartment_summary.ends_with("..."));
+    }
+
+    #[test]
+    fn wave2a_16chain_complex_with_post_crop_notes_and_nglyc_fits_16kib_inv_5_1() {
+        use AuditDiagnosticCode as Code;
+        use ConstructDiagnosticSeverity as Sev;
+        use pvault_core::biophysics::ConstructDiagnosticCategory as Cat;
+
+        let mut rep = make_d1_7_rescue_base_report();
+        let tpl = rep.chains[0].clone();
+        rep.chains.clear();
+        for cid in 1..=16u32 {
+            let mut ch = tpl.clone();
+            ch.chain_id = cid;
+            ch.header = format!("COMPLEX16_SUBUNIT_{cid:02}");
+            ch.putative_nglyc_positions = (1..=11u16)
+                .map(|k| pvault_core::types::ConstructPos1::new(k * 20).expect("pos"))
+                .collect();
+            ch.soluble_core_crop.crop_applied = true;
+            ch.soluble_core_crop.rationale =
+                vec!["Excised hydrophobic N-terminal TM anchor.".to_owned()];
+            rep.chains.push(ch);
+        }
+        rep.post_crop_diagnostics = vec![ConstructDiagnosticItemDto::for_chain(
+            &rep.chains[0],
+            Sev::Warning,
+            Cat::BufferAndIsoelectric,
+            None,
+            Code::IsoelectricCrashPh74,
+            "Post-crop pI 7.35 triggers precipitation zone crash at pH 7.4.".to_owned(),
+        )];
+
+        let mut resp = McpEvaluateConstructResponse::from_report("uniref30".to_owned(), None, rep);
+        let val = compact_evaluate_construct_for_id(&mut resp, &json!(1601))
+            .expect("16-chain complex compaction succeeds");
+        let frame = ToolEnvelopeMode::TextContentOnly
+            .wrap_tool_payload(json!(1601), &val)
+            .unwrap();
+        let wire_bytes = serde_json::to_string(&frame).unwrap().len();
+        assert!(
+            wire_bytes < MAX_MCP_RESPONSE_BYTES,
+            "16-chain MCP frame ({wire_bytes} B) must stay strictly < {MAX_MCP_RESPONSE_BYTES} B (INV-5.1)"
+        );
+        assert!(
+            !val["compartment_summary"]
+                .as_str()
+                .unwrap_or_default()
+                .ends_with("...")
+        );
+
+        // Extreme Stage-4 pressure sheds post_crop_summary.warning_notes as last resort
+        let mut stage4_resp = McpEvaluateConstructResponse::from_report(
+            "uniref30".to_owned(),
+            None,
+            make_wave2a_egfr_crop_report(),
+        );
+        let stage4_val = compact_evaluate_construct_with_limit(&mut stage4_resp, &json!(1602), 850)
+            .expect("Stage-4 extreme budget succeeds");
+        assert!(
+            stage4_val
+                .get("post_crop_summary")
+                .and_then(|s| s.get("warning_notes"))
+                .is_none(),
+            "Stage-4 extreme pressure must shed post_crop_summary.warning_notes as last resort"
         );
     }
 }
