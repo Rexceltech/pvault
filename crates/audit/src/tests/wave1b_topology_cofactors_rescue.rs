@@ -956,7 +956,8 @@ fn w1b_req4_dlvo_buffer_calibration_narrow_colysis_window_and_ortholog_hygiene()
         "Ubiquitin-like chain must not emit Warning ISOELECTRIC_CRASH_PH74: {diags_ubq:?}"
     );
 
-    // Poorly soluble low-charge chain (FLZ1-like) stays Warning ISOELECTRIC_CRASH_PH74
+    // Poorly soluble distant-pI low-charge chain (FLZ1-like, pI=6.56 clears pH 7.40 by > 0.50)
+    // stays Warning, routed accurately to LOW_NET_CHARGE_PH74 (not ISOELECTRIC_CRASH_PH74).
     let mut flz1_chain = ubq_chain;
     flz1_chain.protein_sol_score = Some(0.42);
     let diags_flz1 = build_single_chain_diagnostics(&default_diagnostics_input(
@@ -968,10 +969,15 @@ fn w1b_req4_dlvo_buffer_calibration_narrow_colysis_window_and_ortholog_hygiene()
     ));
     assert!(
         diags_flz1.iter().any(|d| {
-            d.code.as_str() == "ISOELECTRIC_CRASH_PH74"
+            d.code.as_str() == "LOW_NET_CHARGE_PH74"
                 && d.severity == ConstructDiagnosticSeverity::Warning
         }),
-        "Poorly soluble low-charge chain must remain Warning ISOELECTRIC_CRASH_PH74: {diags_flz1:?}"
+        "Poorly soluble distant-pI low-charge chain must emit Warning LOW_NET_CHARGE_PH74: {diags_flz1:?}"
+    );
+    assert!(
+        !diags_flz1
+            .iter()
+            .any(|d| d.code.as_str() == "ISOELECTRIC_CRASH_PH74")
     );
 
     // 2. Hemoglobin-like complex emits Info COMPLEX_BUFFER_PH_NARROW_WINDOW

@@ -2,11 +2,18 @@
 
 use super::{ComplexPairingEvaluation, MultimerPairingContext};
 use crate::diagnostics::AuditDiagnosticCode;
-use crate::dto::{ChainViabilityDto, CofactorAnnotationDto, ConstructDiagnosticItemDto};
+use crate::dto::{
+    ChainViabilityDto, CofactorAnnotationDto, ConstructDiagnosticItemDto, SharedPdbAssemblyDto,
+};
 use pvault_core::biophysics::{ConstructDiagnosticCategory, ConstructDiagnosticSeverity};
 use pvault_core::types::SeqId;
 use pvault_query::colabfold::{MultimerPairingSummary, SynthesizedPairedMsa};
 use pvault_storage::backend::VaultStorage;
+
+/// Minimum per-subunit 1D sequence identity (`>= 80%`) required for an experimental PDB
+/// co-complex assembly to bridge conflicting macro-compartments (aligned bit-for-bit with
+/// `coherence.rs` Rule 2).
+const VERIFIED_COCOMPLEX_MIN_PCT_ID: u8 = 80;
 
 fn emit_homomer_coevolution_skipped(
     chains: &[ChainViabilityDto],
@@ -142,9 +149,15 @@ fn format_zero_paired_species_prose(
     (message, remediation)
 }
 
-fn format_multimer_compartment_conflict_message(
+struct CompartmentConflictSummary {
+    intra_label: String,
+    extra_label: String,
+    chain_ids: Vec<u32>,
+}
+
+fn collect_compartment_conflict_summary(
     chains: &[ChainViabilityDto],
-) -> Option<(String, Vec<u32>)> {
+) -> Option<CompartmentConflictSummary> {
     let mut intra_ids = Vec::new();
     let mut extra_ids = Vec::new();
     for chain in chains {
@@ -163,12 +176,100 @@ fn format_multimer_compartment_conflict_message(
     chain_ids.extend(extra_ids);
     chain_ids.sort_unstable();
     chain_ids.dedup();
-    Some((
-        format!(
-            "Compartment mismatch across chains (intracellular: {intra_label} vs. secreted/extracellular: {extra_label}); verify biological co-localization."
-        ),
+    Some(CompartmentConflictSummary {
+        intra_label,
+        extra_label,
         chain_ids,
-    ))
+    })
+}
+
+/// Returns the first experimental PDB co-complex ID bridging at least one `PureIntracellular`
+/// and at least one `PureExtracellular` conflicting subunit with `pct_id_1d >= 80` per subunit,
+/// matching `coherence.rs` Rule 2 with zero heap allocations.
+fn find_verified_bridging_co_complex_pdb_id<'a>(
+    chains: &[ChainViabilityDto],
+    conflict_chain_ids: &[u32],
+    assemblies: &'a [SharedPdbAssemblyDto],
+) -> Option<&'a str> {
+    for asm in assemblies {
+        let mut has_verified_intra = false;
+        let mut has_verified_extra = false;
+        for m in &asm.subunit_mappings {
+            if m.pct_id_1d < VERIFIED_COCOMPLEX_MIN_PCT_ID
+                || conflict_chain_ids.binary_search(&m.query_chain_id).is_err()
+            {
+                continue;
+            }
+            if let Some(chain) = chains.iter().find(|c| c.chain_id == m.query_chain_id) {
+                match classify_chain_conflict_compartment(chain) {
+                    ChainConflictCompartment::PureIntracellular => has_verified_intra = true,
+                    ChainConflictCompartment::PureExtracellular => has_verified_extra = true,
+                    ChainConflictCompartment::Abstain => {}
+                }
+            }
+            if has_verified_intra && has_verified_extra {
+                return Some(asm.pdb_id.as_str());
+            }
+        }
+    }
+    None
+}
+
+fn emit_compartment_conflict_outcome(
+    conflict: CompartmentConflictSummary,
+    verified_pdb: Option<&str>,
+    summary: MultimerPairingSummary,
+    diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
+) -> ComplexPairingEvaluation {
+    let paired_species_count = summary.paired_species_count;
+    let operon_pair_count = summary.operon_pair_count;
+    if let Some(pdb_id) = verified_pdb {
+        let msg = format!(
+            "Compartment mismatch across chains (intracellular: {} vs. secreted/extracellular: {}), but experimental PDB co-complex '{}' (>= {VERIFIED_COCOMPLEX_MIN_PCT_ID}% subunit identity) proves physical complex formation.",
+            conflict.intra_label, conflict.extra_label, pdb_id
+        );
+        diagnostics.push(
+            ConstructDiagnosticItemDto::for_complex(
+                ConstructDiagnosticSeverity::Info,
+                ConstructDiagnosticCategory::MultimerCoEvolution,
+                AuditDiagnosticCode::MultimerCompartmentConflict,
+                msg.clone(),
+            )
+            .with_chain_ids(conflict.chain_ids)
+            .with_remediation(
+                "Experimental PDB co-complex confirms physical binding; strip the secretory signal peptide/leader from the extracellular subunit if co-expressing both chains in a single cytosolic compartment (or purify separately and reconstitute in vitro).",
+            ),
+        );
+        ComplexPairingEvaluation {
+            compartment_conflict: false,
+            compartment_summary: msg,
+            paired_species_count,
+            operon_pair_count,
+        }
+    } else {
+        let msg = format!(
+            "Compartment mismatch across chains (intracellular: {} vs. secreted/extracellular: {}); verify biological co-localization.",
+            conflict.intra_label, conflict.extra_label
+        );
+        diagnostics.push(
+            ConstructDiagnosticItemDto::for_complex(
+                ConstructDiagnosticSeverity::Error,
+                ConstructDiagnosticCategory::MultimerCoEvolution,
+                AuditDiagnosticCode::MultimerCompartmentConflict,
+                msg.clone(),
+            )
+            .with_chain_ids(conflict.chain_ids)
+            .with_remediation(
+                "Verify that all chains co-localize in the same subcellular compartment or crop extracellular chains to interacting cytosolic domains.",
+            ),
+        );
+        ComplexPairingEvaluation {
+            compartment_conflict: true,
+            compartment_summary: msg,
+            paired_species_count,
+            operon_pair_count,
+        }
+    }
 }
 
 fn emit_multimer_pairing_and_compartment_outcome(
@@ -179,25 +280,13 @@ fn emit_multimer_pairing_and_compartment_outcome(
 ) -> ComplexPairingEvaluation {
     let paired_species_count = summary.paired_species_count;
     let operon_pair_count = summary.operon_pair_count;
-    if let Some((msg, chain_ids)) = format_multimer_compartment_conflict_message(chains) {
-        diagnostics.push(
-            ConstructDiagnosticItemDto::for_complex(
-                ConstructDiagnosticSeverity::Error,
-                ConstructDiagnosticCategory::MultimerCoEvolution,
-                AuditDiagnosticCode::MultimerCompartmentConflict,
-                msg.clone(),
-            )
-            .with_chain_ids(chain_ids)
-            .with_remediation(
-                "Verify that all chains co-localize in the same subcellular compartment or crop extracellular chains to interacting cytosolic domains.",
-            ),
+    if let Some(conflict) = collect_compartment_conflict_summary(chains) {
+        let verified_pdb = find_verified_bridging_co_complex_pdb_id(
+            chains,
+            &conflict.chain_ids,
+            ctx.shared_pdb_assemblies,
         );
-        return ComplexPairingEvaluation {
-            compartment_conflict: true,
-            compartment_summary: msg,
-            paired_species_count,
-            operon_pair_count,
-        };
+        return emit_compartment_conflict_outcome(conflict, verified_pdb, summary, diagnostics);
     }
     if paired_species_count == 0 {
         let has_partial_subset = ctx.unique_subunit_count >= 3

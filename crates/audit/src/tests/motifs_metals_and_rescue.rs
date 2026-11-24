@@ -1421,7 +1421,7 @@ fn batch5b_structured_liability_motif_crop_and_protease_span() {
         motifs
             .liability_motifs
             .iter()
-            .any(|m| m.is_endogenous_protease && m.span == Some(cspan(11, 15))),
+            .any(|m| m.is_endogenous_protease() && m.span == Some(cspan(11, 15))),
         "SEA motif span must be carried structurally: {:?}",
         motifs.liability_motifs
     );
