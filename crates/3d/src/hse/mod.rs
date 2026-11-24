@@ -8,6 +8,7 @@
 //! without `sqrt()` calls in the inner neighbor loop (`INV-CONTACT-ENTROPY-WELL-DEFINED`,
 //! `INV-MORANS-I-FINITE-SYMMETRIC`, `INV-HSE-HEMISPHERE-ORTHONORMAL`).
 
+mod cmm;
 mod contacts;
 mod coord_mode;
 mod cys_metal;
@@ -23,6 +24,10 @@ mod tests;
 mod thiolate_cluster;
 mod workbench_profile;
 
+pub use self::cmm::{
+    ALKALINE_EARTH_MIN_CA_NEIGHBORS_10A, ClusterOrganicSupport, CompactShellFlags, MetalClass,
+    MetalCoordinationVerdict, MetalShellGeometrySummary, evaluate_holo_metal_coordination,
+};
 pub use self::contacts::compute_long_range_ca_contact_mask;
 pub use self::coord_mode::HseCoordinateMode;
 pub use self::cys_metal::{

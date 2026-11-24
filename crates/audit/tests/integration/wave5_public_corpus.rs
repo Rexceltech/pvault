@@ -194,8 +194,8 @@ fn wave5_public_otsa_and_neoga_nif_abdenq_golden_guardrails() {
         rep_nif.chains[1]
             .cofactors
             .iter()
-            .any(|h| h.label.contains("Radical SAM")),
-        "INV-D2-PFAM-COFACTOR-2: Pfam PF04055 NifB_Fam must emit Radical SAM 4Fe-4S cofactor: {:?}",
+            .any(|h| h.label.contains("4Fe-4S")),
+        "INV-D2-PFAM-COFACTOR-2: Pfam PF04055 NifB_Fam must emit 4Fe-4S cluster cofactor: {:?}",
         rep_nif.chains[1].cofactors
     );
     assert!(

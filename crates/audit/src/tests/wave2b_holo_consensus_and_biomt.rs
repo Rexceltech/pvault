@@ -312,8 +312,18 @@ fn holo_consensus_monotonicity_span_coverage_and_chemical_group_pooling_unit() {
             CanonicalCofactorGroup::AdenineNucleotide
         ))
     );
-    assert_eq!(ConsensusCofactorKey::from_code(zn), None);
-    assert_eq!(ConsensusCofactorKey::from_code(mg), None);
+    assert_eq!(
+        ConsensusCofactorKey::from_code(zn),
+        Some(ConsensusCofactorKey::Group(CanonicalCofactorGroup::Zinc))
+    );
+    assert_eq!(
+        ConsensusCofactorKey::from_code(mg),
+        Some(ConsensusCofactorKey::Group(
+            CanonicalCofactorGroup::Magnesium
+        ))
+    );
+    let sf4 = CofactorCode::from_ascii_const(b"SF4");
+    assert_eq!(ConsensusCofactorKey::from_code(sf4), None);
     assert_eq!(ConsensusCofactorKey::from_code(sti), None);
 
     let mut keys = vec![
@@ -322,24 +332,26 @@ fn holo_consensus_monotonicity_span_coverage_and_chemical_group_pooling_unit() {
             ConsensusCofactorKey::Group(CanonicalCofactorGroup::AdenineNucleotide),
             10,
         ),
+        (ConsensusCofactorKey::Group(CanonicalCofactorGroup::Zinc), 9),
+        (
+            ConsensusCofactorKey::Group(CanonicalCofactorGroup::Magnesium),
+            10,
+        ),
     ];
     keys.sort_unstable_by_key(|&(k, _)| k);
     let active_100 = SpanHoloConsensus::Active {
         total_distinct_exp_entries: 100,
         group_entry_counts: keys,
     };
-    assert!(!active_100.admits_code(hem), "9/100 (9%) must be rejected");
-    assert!(!active_100.admits_code(hec), "9/100 Heme group rejects HEC");
-    assert!(active_100.admits_code(atp), "10/100 (10%) must be admitted");
+    assert!(!active_100.admits_code(hem) && !active_100.admits_code(hec));
+    assert!(active_100.admits_code(atp) && active_100.admits_code(ags));
+    assert!(!active_100.admits_code(zn) && active_100.admits_code(mg));
+    assert!(active_100.admits_code(sf4) && active_100.admits_code(sti));
     assert!(
-        active_100.admits_code(ags),
-        "10/100 Adenine group admits AGS"
+        SpanHoloConsensus::Inactive.admits_code(hem)
+            && SpanHoloConsensus::Inactive.admits_code(atp)
+            && SpanHoloConsensus::Inactive.admits_code(zn)
     );
-    assert!(
-        active_100.admits_code(zn) && active_100.admits_code(mg) && active_100.admits_code(sti)
-    );
-    assert!(SpanHoloConsensus::Inactive.admits_code(hem));
-    assert!(SpanHoloConsensus::Inactive.admits_code(atp));
 
     let sparse_9 = SpanHoloConsensus::Active {
         total_distinct_exp_entries: HOLO_CONSENSUS_MIN_EXP_ENTRIES - 1,
@@ -362,11 +374,12 @@ fn holo_consensus_monotonicity_span_coverage_and_chemical_group_pooling_unit() {
         len: 585,
     };
     let pre_albu = CanonicalDomainSpan { start: 0, len: 609 };
-    assert!(full.covers_queried_span(catalytic));
-    assert!(!nterm_dom.covers_queried_span(full));
-    assert!(!epitope.covers_queried_span(full));
-    assert!(!nterm_dom.covers_queried_span(catalytic));
-    assert!(mature_albu.covers_queried_span(pre_albu));
+    assert!(full.covers_queried_span(catalytic) && mature_albu.covers_queried_span(pre_albu));
+    assert!(
+        !nterm_dom.covers_queried_span(full)
+            && !epitope.covers_queried_span(full)
+            && !nterm_dom.covers_queried_span(catalytic)
+    );
 }
 
 #[test]
@@ -664,7 +677,9 @@ fn holo_consensus_soa_prefilter_prevents_scan_hit_budget_starvation() {
             2.60,
         ));
     }
-    p3d_chains.push(build_compact_zn_entry("9Z99_A", Some("P99100"), seq, 2.40));
+    let mut sf4_entry = build_compact_zn_entry("9Z99_A", Some("P99100"), seq, 2.40);
+    sf4_entry.chain.bound_cofactors = vec![CofactorCode::from_ascii_const(b"SF4")];
+    p3d_chains.push(sf4_entry);
 
     let svc = build_service_with_entries(tmp.path(), &sto, &[], p3d_chains);
     let rep = svc
@@ -675,8 +690,8 @@ fn holo_consensus_soa_prefilter_prevents_scan_hit_budget_starvation() {
 
     assert!(!rep.cofactors.iter().any(|c| c.label == "HEM"));
     assert!(
-        rep.cofactors.iter().any(|c| c.label == "ZN"),
-        "Pre-truncation O(1) SoA consensus prefilter must prevent 9 rare-HEM siblings from starving #10 ZN sibling: {:?}",
+        rep.cofactors.iter().any(|c| c.label == "SF4"),
+        "Pre-truncation O(1) SoA consensus prefilter must prevent 9 rare-HEM siblings from starving #10 ungated SF4 sibling: {:?}",
         rep.cofactors
     );
 }

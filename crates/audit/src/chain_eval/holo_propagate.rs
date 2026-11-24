@@ -51,6 +51,66 @@ pub(crate) struct ValidatedHoloCofactorResult {
     pub(crate) propagated_metal_cys_construct_indices: Vec<usize>,
 }
 
+/// Closed 1-byte Stage-1 secretory redox compartment context derived strictly in the cargo frame
+/// (`INV-CMM-3`, `INV-W4C-CARGO-NORM-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum SecretoryRedoxContext {
+    /// Reducing intracellular compartment (cytosol / nucleus / matrix) where glutathione (`GSH`) is physiological.
+    #[default]
+    ReducingIntracellular = 1,
+    /// Oxidizing secretory pathway (ER / Golgi / extracellular) where sparse unpaired-Cys `GSH` adducts are refolding artifacts.
+    OxidizingSecretory = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<SecretoryRedoxContext>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<SecretoryRedoxContext>>() == 1);
+
+impl SecretoryRedoxContext {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn from_has_signal_peptide(has_signal_peptide: bool) -> Self {
+        if has_signal_peptide {
+            Self::OxidizingSecretory
+        } else {
+            Self::ReducingIntracellular
+        }
+    }
+}
+
+/// Closed 1-byte cross-PDB experimental `GSH` recurrence classification (`INV-CMM-3`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum GshExperimentalOccupancy {
+    /// Cross-PDB occupancy cannot be verified (`p3d == None`, empty probes, or `0` join-matched
+    /// `GSH` records) OR `GSH` recurs across `>= 3` distinct covering experimental PDB entries
+    /// (conservative pass-through).
+    #[default]
+    UnverifiableOrRecurrent = 1,
+    /// Verified attached `.p3d` index with strictly `1..=2` distinct covering experimental PDB
+    /// entries carrying `GSH`.
+    SparseObserved = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<GshExperimentalOccupancy>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<GshExperimentalOccupancy>>() == 1);
+
+/// Cohesive Stage-1 redox-buffer S-glutathionylation adduct guard (`INV-CMM-3`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct GshRedoxGuard {
+    pub(crate) redox_ctx: SecretoryRedoxContext,
+    pub(crate) occupancy: GshExperimentalOccupancy,
+}
+
+impl GshRedoxGuard {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn should_reject_unpaired_cys_gsh(self) -> bool {
+        matches!(self.redox_ctx, SecretoryRedoxContext::OxidizingSecretory)
+            && matches!(self.occupancy, GshExperimentalOccupancy::SparseObserved)
+    }
+}
+
 #[inline]
 const fn is_transition_metal_donor(res: Residue) -> bool {
     matches!(res, Residue::C | Residue::H | Residue::D | Residue::E)
@@ -87,11 +147,6 @@ const fn is_manganese_strong_donor(res: Residue) -> bool {
     matches!(res, Residue::H | Residue::D | Residue::E)
 }
 
-#[inline]
-fn is_manganese_cation(code: CofactorCode) -> bool {
-    matches!(code.as_str(), "MN" | "MN3")
-}
-
 /// Canonical axial protein ligands coordinating heme/porphyrin iron (`His`, `Cys` [P450/NOS],
 /// `Tyr` [catalase], and `Met` [cytochrome *c* `Met80`]; Bowman & Bren 2008; Poulos 2014).
 #[inline]
@@ -100,30 +155,22 @@ const fn is_heme_axial_ligand(res: Residue) -> bool {
 }
 
 /// Maximum pairwise $C_\beta\text{–}C_\beta$ distance (`10.50 Å`) from a shared donor anchor for a
-/// compact mononuclear/cluster transition-metal coordination shell (`INV-D2-PDB-HOLO-COORDINATION-4`,
-/// Harding 2004).
+/// compact mononuclear/cluster metal coordination shell (`INV-CMM-1`, Harding 2004).
 const COMPACT_METAL_SHELL_CB_MAX_SQ: f32 = 10.50 * 10.50;
+
+/// Squared $C_\alpha\text{–}C_\alpha$ radius (`10.0 Å`) used to measure non-local pocket burial of
+/// conserved alkaline-earth (`MG`/`CA`) donor residues (`INV-CMM-1`, Zheng et al. 2014).
+const ALKALINE_BURIAL_CA_RADIUS_SQ: f32 = 10.0 * 10.0;
 
 #[derive(Default)]
 struct ClusterResidueProfile {
     template_cluster_size: usize,
-    template_transition_donors: usize,
-    query_transition_donors: usize,
-    template_soft_ch_donors: usize,
-    query_soft_ch_donors: usize,
-    has_compact_transition_shell: bool,
-    template_alkaline_donors: usize,
-    query_alkaline_donors: usize,
-    template_acidic_de_donors: usize,
-    query_acidic_de_donors: usize,
-    template_mn_donors: usize,
-    query_mn_donors: usize,
-    template_mn_strong_donors: usize,
-    query_mn_strong_donors: usize,
+    metal_summary: pvault_3d::MetalShellGeometrySummary,
     query_heme_axials: usize,
     mapped_count: usize,
     exact_query_matches: usize,
     has_pocket_gtpase_motif: bool,
+    has_unpaired_template_cys: bool,
 }
 
 /// Checks whether a canonical `GTPase` pocket motif overlaps within `±3` query residues of any
@@ -203,7 +250,8 @@ fn has_compact_3donor_shell(
             let dx = anchor.cb[0] - other.cb[0];
             let dy = anchor.cb[1] - other.cb[1];
             let dz = anchor.cb[2] - other.cb[2];
-            if dx * dx + dy * dy + dz * dz <= COMPACT_METAL_SHELL_CB_MAX_SQ {
+            let sq = dx * dx + dy * dy + dz * dz;
+            if sq.is_finite() && sq <= COMPACT_METAL_SHELL_CB_MAX_SQ {
                 within_shell += 1;
             }
         }
@@ -214,51 +262,114 @@ fn has_compact_3donor_shell(
     false
 }
 
+/// Computes the mean non-local $C_\alpha$ neighbor count within $10.0\text{ \AA}$ (`|i - j| > 1`)
+/// across conserved alkaline-earth (`MG`/`CA`) donor residues (`INV-CMM-1`; Zheng et al. 2014).
+///
+/// Fails closed to `0.0` if `donor_atom_indices` is empty or any anchor coordinate is non-finite.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Mean neighbor count per residue is bounded in [0.0, 65535.0], fitting cleanly in f32"
+)]
+fn compute_alkaline_mean_ca_neighbors_10a(
+    atoms0: &[pvault_3d::nerf::BackboneResidueAtoms],
+    donor_atom_indices: &[usize],
+) -> f32 {
+    if donor_atom_indices.is_empty() || atoms0.is_empty() {
+        return 0.0;
+    }
+    let mut total_neighbors = 0u64;
+    let mut counted_donors = 0u32;
+    for &a_idx in donor_atom_indices {
+        let Some(anchor) = atoms0.get(a_idx) else {
+            continue;
+        };
+        if !anchor.ca.iter().all(|v| v.is_finite()) {
+            return 0.0;
+        }
+        let mut local_neighbors = 0u64;
+        for (other_idx, other) in atoms0.iter().enumerate() {
+            if a_idx.abs_diff(other_idx) <= 1 {
+                continue;
+            }
+            let dx = anchor.ca[0] - other.ca[0];
+            let dy = anchor.ca[1] - other.ca[1];
+            let dz = anchor.ca[2] - other.ca[2];
+            let sq = dx * dx + dy * dy + dz * dz;
+            if sq.is_finite() && sq <= ALKALINE_BURIAL_CA_RADIUS_SQ {
+                local_neighbors += 1;
+            }
+        }
+        total_neighbors += local_neighbors;
+        counted_donors = counted_donors.saturating_add(1);
+    }
+    if counted_donors == 0 {
+        return 0.0;
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "total_neighbors <= 65535 * 65535 < 2^32, fitting losslessly in f64 mantissa"
+    )]
+    let mean = (total_neighbors as f64) / f64::from(counted_donors);
+    mean as f32
+}
+
+struct ClusterProfileInput<'a> {
+    atoms0: &'a [pvault_3d::nerf::BackboneResidueAtoms],
+    template_residues: &'a [Residue],
+    template_sg_disulfide_mask: &'a [bool],
+    construct_residues: &'a [Residue],
+    proj: &'a AtomConstructProjection,
+    compute_alkaline_burial: bool,
+}
+
 fn evaluate_cluster_profile(
     cluster_atoms: &[usize],
-    atoms0: &[pvault_3d::nerf::BackboneResidueAtoms],
-    template_residues: &[Residue],
-    template_sg_disulfide_mask: &[bool],
-    construct_residues: &[Residue],
-    proj: &AtomConstructProjection,
+    inp: &ClusterProfileInput<'_>,
 ) -> ClusterResidueProfile {
     let mut prof = ClusterResidueProfile {
         template_cluster_size: cluster_atoms.len(),
         ..ClusterResidueProfile::default()
     };
     let mut query_transition_atoms: Vec<usize> = Vec::with_capacity(cluster_atoms.len());
+    let mut query_mn_atoms: Vec<usize> = Vec::with_capacity(cluster_atoms.len());
+    let mut query_alkaline_atoms: Vec<usize> = Vec::with_capacity(cluster_atoms.len());
     let mut mapped_query_indices: Vec<usize> = Vec::with_capacity(cluster_atoms.len());
+    let ms = &mut prof.metal_summary;
     for &a_idx in cluster_atoms {
-        let Some(&t_res) = template_residues.get(a_idx) else {
+        let Some(&t_res) = inp.template_residues.get(a_idx) else {
             continue;
         };
         let is_template_disulfide_cys = t_res == Residue::C
-            && template_sg_disulfide_mask
+            && inp
+                .template_sg_disulfide_mask
                 .get(a_idx)
                 .copied()
                 .unwrap_or(false);
+        if t_res == Residue::C && !is_template_disulfide_cys {
+            prof.has_unpaired_template_cys = true;
+        }
         let t_is_trans = is_transition_metal_donor(t_res) && !is_template_disulfide_cys;
         let t_is_soft = is_soft_or_borderline_metal_donor(t_res) && !is_template_disulfide_cys;
         if t_is_trans {
-            prof.template_transition_donors += 1;
+            ms.template_transition_donors = ms.template_transition_donors.saturating_add(1);
         }
         if t_is_soft {
-            prof.template_soft_ch_donors += 1;
+            ms.template_soft_ch_donors = ms.template_soft_ch_donors.saturating_add(1);
         }
         if is_alkaline_earth_donor(t_res) {
-            prof.template_alkaline_donors += 1;
+            ms.template_alkaline_donors = ms.template_alkaline_donors.saturating_add(1);
         }
         if is_acidic_carboxylate_donor(t_res) {
-            prof.template_acidic_de_donors += 1;
+            ms.template_acidic_de_donors = ms.template_acidic_de_donors.saturating_add(1);
         }
         if is_manganese_donor(t_res) {
-            prof.template_mn_donors += 1;
+            ms.template_mn_donors = ms.template_mn_donors.saturating_add(1);
         }
         if is_manganese_strong_donor(t_res) {
-            prof.template_mn_strong_donors += 1;
+            ms.template_mn_strong_donors = ms.template_mn_strong_donors.saturating_add(1);
         }
-        if let Some(q_idx) = proj.atom_to_construct_usize(a_idx)
-            && let Some(&q_res) = construct_residues.get(q_idx)
+        if let Some(q_idx) = inp.proj.atom_to_construct_usize(a_idx)
+            && let Some(&q_res) = inp.construct_residues.get(q_idx)
         {
             prof.mapped_count += 1;
             mapped_query_indices.push(q_idx);
@@ -266,23 +377,25 @@ fn evaluate_cluster_profile(
                 prof.exact_query_matches += 1;
             }
             if t_is_trans && is_transition_metal_donor(q_res) {
-                prof.query_transition_donors += 1;
+                ms.query_transition_donors = ms.query_transition_donors.saturating_add(1);
                 query_transition_atoms.push(a_idx);
             }
             if t_is_soft && is_soft_or_borderline_metal_donor(q_res) {
-                prof.query_soft_ch_donors += 1;
+                ms.query_soft_ch_donors = ms.query_soft_ch_donors.saturating_add(1);
             }
             if is_alkaline_earth_donor(t_res) && is_alkaline_earth_donor(q_res) {
-                prof.query_alkaline_donors += 1;
+                ms.query_alkaline_donors = ms.query_alkaline_donors.saturating_add(1);
+                query_alkaline_atoms.push(a_idx);
             }
             if is_acidic_carboxylate_donor(t_res) && is_acidic_carboxylate_donor(q_res) {
-                prof.query_acidic_de_donors += 1;
+                ms.query_acidic_de_donors = ms.query_acidic_de_donors.saturating_add(1);
             }
             if is_manganese_donor(t_res) && is_manganese_donor(q_res) {
-                prof.query_mn_donors += 1;
+                ms.query_mn_donors = ms.query_mn_donors.saturating_add(1);
+                query_mn_atoms.push(a_idx);
             }
             if is_manganese_strong_donor(t_res) && is_manganese_strong_donor(q_res) {
-                prof.query_mn_strong_donors += 1;
+                ms.query_mn_strong_donors = ms.query_mn_strong_donors.saturating_add(1);
             }
             if is_heme_axial_ligand(t_res)
                 && !is_template_disulfide_cys
@@ -292,9 +405,19 @@ fn evaluate_cluster_profile(
             }
         }
     }
-    prof.has_compact_transition_shell = has_compact_3donor_shell(atoms0, &query_transition_atoms);
+    ms.compact_shells = pvault_3d::CompactShellFlags::EMPTY
+        .with_transition(has_compact_3donor_shell(
+            inp.atoms0,
+            &query_transition_atoms,
+        ))
+        .with_manganese(has_compact_3donor_shell(inp.atoms0, &query_mn_atoms))
+        .with_alkaline_earth(has_compact_3donor_shell(inp.atoms0, &query_alkaline_atoms));
+    if inp.compute_alkaline_burial {
+        ms.alkaline_mean_ca_neighbors_10a =
+            compute_alkaline_mean_ca_neighbors_10a(inp.atoms0, &query_alkaline_atoms);
+    }
     prof.has_pocket_gtpase_motif =
-        cluster_has_pocket_localized_gtpase_motif(construct_residues, &mapped_query_indices);
+        cluster_has_pocket_localized_gtpase_motif(inp.construct_residues, &mapped_query_indices);
     prof
 }
 
@@ -312,27 +435,6 @@ impl ClusterResidueProfile {
     }
 
     #[inline]
-    const fn passes_transition_metal_or_fes(
-        &self,
-        cluster_has_validated_organic: bool,
-        is_propagated_template: bool,
-    ) -> bool {
-        if self.template_transition_donors >= 3 && self.query_transition_donors >= 3 {
-            if !is_propagated_template {
-                return true;
-            }
-            return self.template_soft_ch_donors >= 1
-                && self.query_soft_ch_donors >= 1
-                && self.has_compact_transition_shell;
-        }
-        cluster_has_validated_organic
-            && self.template_transition_donors >= 2
-            && self.query_transition_donors >= 2
-            && self.template_soft_ch_donors >= 1
-            && self.query_soft_ch_donors >= 1
-    }
-
-    #[inline]
     const fn passes_heme(&self) -> bool {
         self.passes_template_pocket_coverage()
             && ((self.query_heme_axials >= 2 && self.mapped_count >= 2)
@@ -340,43 +442,13 @@ impl ClusterResidueProfile {
                     && self.mapped_count >= 3
                     && self.passes_organic_pocket_identity()))
     }
-
-    #[inline]
-    const fn passes_manganese_cation(&self, cluster_has_validated_organic: bool) -> bool {
-        if self.template_mn_donors >= 3
-            && self.query_mn_donors >= 3
-            && self.template_mn_strong_donors >= 1
-            && self.query_mn_strong_donors >= 1
-        {
-            return true;
-        }
-        cluster_has_validated_organic
-            && self.template_mn_strong_donors >= 1
-            && self.query_mn_strong_donors >= 1
-    }
-
-    #[inline]
-    const fn passes_alkaline_earth_cation(&self, cluster_has_validated_organic: bool) -> bool {
-        if self.template_alkaline_donors >= 3
-            && self.query_alkaline_donors >= 3
-            && self.template_acidic_de_donors >= 2
-            && self.query_acidic_de_donors >= 2
-        {
-            return true;
-        }
-        cluster_has_validated_organic
-            && self.template_alkaline_donors >= 1
-            && self.query_alkaline_donors >= 1
-    }
 }
 
 #[inline]
 fn is_organic_non_heme_cofactor(code: CofactorCode) -> bool {
     code.classify_cofactor().is_some()
         && !code.is_covalent_glycan_monosaccharide()
-        && !code.is_structural_transition_metal()
-        && !code.is_polynuclear_fe_s_cluster()
-        && !code.is_catalytic_alkaline_earth_cation()
+        && pvault_3d::MetalClass::from_code(code).is_none()
         && !code.is_porphyrin_heme()
 }
 
@@ -410,6 +482,7 @@ fn evaluate_cofactors_against_clusters(
     bio_cofactors: &[CofactorCode],
     profiles: &[ClusterResidueProfile],
     is_propagated_template: bool,
+    gsh_guard: GshRedoxGuard,
 ) -> EvaluatedClusterFlags {
     let mut verified_cofactors = Vec::new();
     let mut validated_cluster_flags = vec![false; profiles.len()];
@@ -418,11 +491,9 @@ fn evaluate_cofactors_against_clusters(
     // cluster so a distant organic cofactor or covalent glycan cannot rescue buffer `CA`/`MG`.
     let mut cluster_has_validated_organic = vec![false; profiles.len()];
 
-    // Pass 1: Validate non-glycan organic ligands per cluster (`>= 70%` query pocket identity).
-    // On propagated templates (`is_propagated_template == true`), emit strictly obligate
-    // prosthetic/folding-essential cofactors and canonical coenzymes (`NAD`/`SAM`/`CoA`), while
-    // allowing co-bound nucleotide tri/diphosphates (`ATP`/`ADP`/`ANP`) to validate co-localized
-    // catalytic `MG`/`MN` in the same spatial cluster without propagating cryoprotectants or drugs.
+    // Pass 1: Validate non-glycan organic ligands per cluster (`>= 70%` query pocket identity),
+    // applying Stage-1 `GshRedoxGuard` (`INV-CMM-3`) to sparse unpaired-Cys `GSH` adducts on
+    // oxidizing secretory chains.
     for &code in bio_cofactors {
         if !is_organic_non_heme_cofactor(code) {
             continue;
@@ -432,10 +503,13 @@ fn evaluate_cofactors_against_clusters(
         }
         let emit_code = !is_propagated_template || is_propagatable_cofactor_class(code);
         let is_gtp_initiator_guarded = code.as_str() == "GTP";
+        let guard_unpaired_gsh =
+            code.as_str() == "GSH" && gsh_guard.should_reject_unpaired_cys_gsh();
         let mut matched_any = false;
         for (idx, prof) in profiles.iter().enumerate() {
             if prof.passes_organic_pocket_identity()
                 && (!is_gtp_initiator_guarded || prof.has_pocket_gtpase_motif)
+                && (!guard_unpaired_gsh || !prof.has_unpaired_template_cys)
             {
                 cluster_has_validated_organic[idx] = true;
                 if emit_code {
@@ -449,17 +523,33 @@ fn evaluate_cofactors_against_clusters(
         }
     }
 
-    // Pass 2: Validate prosthetic transition metals, Fe-S clusters, and heme/porphyrins.
+    // Pass 2: Validate all non-porphyrin biological metals/clusters strictly via CheckMyMetal
+    // (`INV-CMM-1`) and porphyrin hemes via axial ligation.
     for &code in bio_cofactors {
-        if code.is_structural_transition_metal() || code.is_polynuclear_fe_s_cluster() {
+        if let Some(metal_class) = pvault_3d::MetalClass::from_code(code) {
+            let is_prosthetic_metal = matches!(
+                metal_class,
+                pvault_3d::MetalClass::TransitionThiolateImidazole
+                    | pvault_3d::MetalClass::IronSulfurCluster
+            );
             let mut matched_any = false;
             for (idx, prof) in profiles.iter().enumerate() {
-                if prof.passes_transition_metal_or_fes(
-                    cluster_has_validated_organic[idx],
-                    is_propagated_template,
-                ) {
+                let organic_support = if cluster_has_validated_organic[idx] {
+                    pvault_3d::ClusterOrganicSupport::CoLocalizedValidatedOrganic
+                } else {
+                    pvault_3d::ClusterOrganicSupport::Absent
+                };
+                if pvault_3d::evaluate_holo_metal_coordination(
+                    metal_class,
+                    &prof.metal_summary,
+                    organic_support,
+                )
+                .is_accepted()
+                {
                     validated_cluster_flags[idx] = true;
-                    validated_metal_cluster_flags[idx] = true;
+                    if is_prosthetic_metal {
+                        validated_metal_cluster_flags[idx] = true;
+                    }
                     matched_any = true;
                 }
             }
@@ -480,29 +570,6 @@ fn evaluate_cofactors_against_clusters(
         }
     }
 
-    // Pass 3: Validate `FoldingEssentialLigand` cations (`MG`, `MN`, `MN3`, `CA`).
-    for &code in bio_cofactors {
-        if !code.is_catalytic_alkaline_earth_cation() {
-            continue;
-        }
-        let is_mn = is_manganese_cation(code);
-        let mut matched_any = false;
-        for (idx, prof) in profiles.iter().enumerate() {
-            let passed = if is_mn {
-                prof.passes_manganese_cation(cluster_has_validated_organic[idx])
-            } else {
-                prof.passes_alkaline_earth_cation(cluster_has_validated_organic[idx])
-            };
-            if passed {
-                validated_cluster_flags[idx] = true;
-                matched_any = true;
-            }
-        }
-        if matched_any && !verified_cofactors.contains(&code) {
-            verified_cofactors.push(code);
-        }
-    }
-
     EvaluatedClusterFlags {
         verified_cofactors,
         validated_cluster_flags,
@@ -514,12 +581,13 @@ fn evaluate_cofactors_against_clusters(
 struct HoloValidationFilter<'a> {
     allowed_codes: Option<&'a [CofactorCode]>,
     consensus: Option<&'a SpanHoloConsensus>,
+    gsh_guard: GshRedoxGuard,
 }
 
 /// Evaluates a single candidate holo `.p3d` chain against `construct_residues`, applying
-/// 3D spatial contact clustering ($d_{C_\beta} \le 10.5\text{ \AA}$), Pearson HSAB & Harding
-/// coordination-sphere geometry, template `SG-SG` disulfide exclusion, and the query-side
-/// pseudoenzyme conservation guard (`INV-5`, `INV-D2-PDB-HOLO-COORDINATION-4`).
+/// 3D spatial contact clustering ($d_{C_\beta} \le 10.5\text{ \AA}$), `CheckMyMetal` coordination-sphere
+/// geometry (`INV-CMM-1`), template `SG-SG` disulfide exclusion, and the query-side pseudoenzyme
+/// conservation guard (`INV-5`, `INV-D2-PDB-HOLO-COORDINATION-4`).
 #[cfg(test)]
 pub(crate) fn validate_holo_chain_cofactors(
     holo_ctx: &PrecomputedCluster3d,
@@ -531,6 +599,25 @@ pub(crate) fn validate_holo_chain_cofactors(
         construct_residues,
         is_propagated_template,
         HoloValidationFilter::default(),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn validate_holo_chain_cofactors_with_gsh_guard(
+    holo_ctx: &PrecomputedCluster3d,
+    construct_residues: &[Residue],
+    is_propagated_template: bool,
+    gsh_guard: GshRedoxGuard,
+) -> ValidatedHoloCofactorResult {
+    validate_holo_chain_cofactors_filtered(
+        holo_ctx,
+        construct_residues,
+        is_propagated_template,
+        HoloValidationFilter {
+            allowed_codes: None,
+            consensus: None,
+            gsh_guard,
+        },
     )
 }
 
@@ -555,6 +642,32 @@ fn collect_filtered_bio_cofactors(
                 })
         })
         .collect()
+}
+
+fn partition_and_filter_clusters_for_query(
+    holo_ctx: &PrecomputedCluster3d,
+    proj: &AtomConstructProjection,
+) -> Vec<Vec<usize>> {
+    let atoms0 = &holo_ctx.atoms0;
+    let mut clusters = pvault_3d::partition_cofactor_contact_clusters(
+        atoms0,
+        &holo_ctx.resolved_3d.cofactor_contact_positions,
+    );
+    if !holo_ctx.resolved_3d.ref_segments.is_empty()
+        && let Some(target_acc) = elect_query_aligned_ref_accession(
+            &holo_ctx.resolved_3d.ref_segments,
+            proj,
+            atoms0.len(),
+        )
+    {
+        filter_clusters_to_ref_accession(
+            &mut clusters,
+            &holo_ctx.resolved_3d.ref_segments,
+            &target_acc,
+            atoms0.len(),
+        );
+    }
+    clusters
 }
 
 fn validate_holo_chain_cofactors_filtered(
@@ -584,24 +697,7 @@ fn validate_holo_chain_cofactors_filtered(
         holo_ctx,
         construct_residues,
     );
-    let mut clusters = pvault_3d::partition_cofactor_contact_clusters(
-        atoms0,
-        &holo_ctx.resolved_3d.cofactor_contact_positions,
-    );
-    if !holo_ctx.resolved_3d.ref_segments.is_empty()
-        && let Some(target_acc) = elect_query_aligned_ref_accession(
-            &holo_ctx.resolved_3d.ref_segments,
-            &proj,
-            atoms0.len(),
-        )
-    {
-        filter_clusters_to_ref_accession(
-            &mut clusters,
-            &holo_ctx.resolved_3d.ref_segments,
-            &target_acc,
-            atoms0.len(),
-        );
-    }
+    let clusters = partition_and_filter_clusters_for_query(holo_ctx, &proj);
     if clusters.is_empty() {
         if !is_propagated_template && proj.is_identity {
             for code in bio_cofactors {
@@ -624,21 +720,27 @@ fn validate_holo_chain_cofactors_filtered(
         None,
     );
 
+    let compute_alkaline_burial = bio_cofactors.iter().any(|&c| {
+        pvault_3d::MetalClass::from_code(c) == Some(pvault_3d::MetalClass::AlkalineEarthHard)
+    });
+    let prof_inp = ClusterProfileInput {
+        atoms0,
+        template_residues: template_slice,
+        template_sg_disulfide_mask: &template_sg_disulfide_mask,
+        construct_residues,
+        proj: &proj,
+        compute_alkaline_burial,
+    };
     let profiles: Vec<ClusterResidueProfile> = clusters
         .iter()
-        .map(|cl| {
-            evaluate_cluster_profile(
-                cl,
-                atoms0,
-                template_slice,
-                &template_sg_disulfide_mask,
-                construct_residues,
-                &proj,
-            )
-        })
+        .map(|cl| evaluate_cluster_profile(cl, &prof_inp))
         .collect();
-    let eval =
-        evaluate_cofactors_against_clusters(&bio_cofactors, &profiles, is_propagated_template);
+    let eval = evaluate_cofactors_against_clusters(
+        &bio_cofactors,
+        &profiles,
+        is_propagated_template,
+        filter.gsh_guard,
+    );
     let mut validated_contact_positions_0b = collect_validated_pocket_and_metal_contacts(
         &clusters,
         &eval,
@@ -995,16 +1097,30 @@ pub(crate) enum ConsensusCofactorKey {
 impl ConsensusCofactorKey {
     #[inline]
     pub(crate) fn from_code(code: CofactorCode) -> Option<Self> {
+        let class = code.classify_cofactor()?;
         if code.is_porphyrin_heme() {
             return Some(Self::Group(CanonicalCofactorGroup::Heme));
         }
-        if canonical_group_from_ccd(code) == Some(CanonicalCofactorGroup::GuanineNucleotide) {
-            return Some(Self::Group(CanonicalCofactorGroup::GuanineNucleotide));
+        let group_opt = canonical_group_from_ccd(code);
+        if matches!(
+            group_opt,
+            Some(
+                CanonicalCofactorGroup::GuanineNucleotide
+                    | CanonicalCofactorGroup::Zinc
+                    | CanonicalCofactorGroup::Iron
+                    | CanonicalCofactorGroup::Copper
+                    | CanonicalCofactorGroup::Magnesium
+                    | CanonicalCofactorGroup::Manganese
+                    | CanonicalCofactorGroup::Calcium
+                    | CanonicalCofactorGroup::Cobalt
+            )
+        ) {
+            return group_opt.map(Self::Group);
         }
         if !code.is_covalent_glycan_monosaccharide()
-            && code.classify_cofactor() == Some(CofactorClass::ReversibleCatalyticSubstrate)
+            && class == CofactorClass::ReversibleCatalyticSubstrate
         {
-            return Some(canonical_group_from_ccd(code).map_or(Self::ExactCode(code), Self::Group));
+            return Some(group_opt.map_or(Self::ExactCode(code), Self::Group));
         }
         None
     }
@@ -1361,6 +1477,75 @@ impl AccessionHoloConsensusCache {
         has_any_consensus_gated_cofactor(bound_cofactors)
             .then(|| self.build_span_consensus_for_codes(p3d, query_span, bound_cofactors))
     }
+
+    /// Classifies cross-PDB experimental `GSH` occupancy across domain-covering experimental PDB
+    /// entries in $O(N_{\text{entries}})$ zero-`.p3d.pack` `SoA` scans with early exit at `3`
+    /// distinct entries (`INV-CMM-3`).
+    ///
+    /// Returns [`GshExperimentalOccupancy::SparseObserved`] **iff** `!self.probes.is_empty()` and
+    /// strictly `1..=2` distinct covering experimental PDB entries carry `GSH`; fails safe to
+    /// [`GshExperimentalOccupancy::UnverifiableOrRecurrent`] when `probes.is_empty()`, `0`
+    /// covering entries carry `GSH` (accession join miss / unindexed homolog), or `>= 3` distinct
+    /// entries carry `GSH`.
+    pub(crate) fn classify_gsh_occupancy_for_span(
+        &mut self,
+        p3d: &pvault_storage::p3d::StructureVaultReader,
+        query_span: CanonicalDomainSpan,
+    ) -> GshExperimentalOccupancy {
+        if self.probes.is_empty() {
+            return GshExperimentalOccupancy::UnverifiableOrRecurrent;
+        }
+        self.ensure_records(p3d);
+        let soa = p3d.index_view().soa_3d();
+        let mut gsh_entries = 0usize;
+        let mut last_matched_entry: Option<ExperimentalEntryKey> = None;
+        if let Some(recs) = self.records.as_deref() {
+            for rec in recs {
+                if !rec.span.covers_queried_span(query_span)
+                    || last_matched_entry == Some(rec.entry_key)
+                {
+                    continue;
+                }
+                if soa
+                    .chain_cofactors(rec.cid.get() as usize)
+                    .into_iter()
+                    .any(|code| code.as_str() == "GSH")
+                {
+                    gsh_entries += 1;
+                    last_matched_entry = Some(rec.entry_key);
+                    if gsh_entries >= 3 {
+                        return GshExperimentalOccupancy::UnverifiableOrRecurrent;
+                    }
+                }
+            }
+        }
+        if gsh_entries >= 1 {
+            GshExperimentalOccupancy::SparseObserved
+        } else {
+            GshExperimentalOccupancy::UnverifiableOrRecurrent
+        }
+    }
+
+    fn gsh_guard_for_bound_cofactors(
+        &mut self,
+        p3d_opt: Option<&pvault_storage::p3d::StructureVaultReader>,
+        query_span: CanonicalDomainSpan,
+        bound_cofactors: &[CofactorCode],
+        redox_ctx: SecretoryRedoxContext,
+    ) -> GshRedoxGuard {
+        let occupancy = if redox_ctx == SecretoryRedoxContext::OxidizingSecretory
+            && bound_cofactors.iter().any(|c| c.as_str() == "GSH")
+            && let Some(p3d) = p3d_opt
+        {
+            self.classify_gsh_occupancy_for_span(p3d, query_span)
+        } else {
+            GshExperimentalOccupancy::UnverifiableOrRecurrent
+        };
+        GshRedoxGuard {
+            redox_ctx,
+            occupancy,
+        }
+    }
 }
 
 #[inline]
@@ -1377,7 +1562,7 @@ fn has_candidate_propagatable_cofactor_with_consensus(
     consensus_cache: &mut AccessionHoloConsensusCache,
 ) -> bool {
     let cofs = p3d.chain_cofactors(cid);
-    // Fast path: any non-gated propagatable cofactor (e.g., ZN, SF4, FAD, PLP, MG, MN, CA, GDP)
+    // Fast path: any non-gated propagatable cofactor (e.g., SF4, FAD, FMN, PLP, TPP, BTN, B12)
     // passes in O(1) without materializing the cross-PDB consensus cache.
     if cofs.iter().any(|&c| {
         !c.is_covalent_glycan_monosaccharide()
@@ -1518,6 +1703,7 @@ pub(crate) fn accept_propagated_holo_candidate(
         construct_residues,
         is_primary_apo_exp,
         None,
+        GshRedoxGuard::default(),
         seen_metal_pdb4s,
     )
 }
@@ -1527,6 +1713,7 @@ fn accept_propagated_holo_candidate_with_consensus(
     construct_residues: &[Residue],
     is_primary_apo_exp: bool,
     consensus: Option<&SpanHoloConsensus>,
+    gsh_guard: GshRedoxGuard,
     seen_metal_pdb4s: &mut Vec<(CofactorCode, [u8; 4])>,
 ) -> Option<ValidatedHoloCofactorResult> {
     let propagated = validate_holo_chain_cofactors_filtered(
@@ -1536,6 +1723,7 @@ fn accept_propagated_holo_candidate_with_consensus(
         HoloValidationFilter {
             allowed_codes: None,
             consensus,
+            gsh_guard,
         },
     );
     if propagated.verified_cofactors.is_empty() {
@@ -1567,6 +1755,7 @@ fn accept_propagated_holo_candidate_with_consensus(
             HoloValidationFilter {
                 allowed_codes: Some(&replicated),
                 consensus,
+                gsh_guard,
             },
         );
         return (!filtered.verified_cofactors.is_empty()).then_some(filtered);
@@ -1595,11 +1784,20 @@ fn merge_direct_inhibitor_cofactors(
     prop
 }
 
+struct SiblingHoloScanCtx<'a> {
+    p3d: &'a pvault_storage::p3d::StructureVaultReader,
+    sibling_cids: &'a [P3dChainId],
+    construct_residues: &'a [Residue],
+    is_primary_apo_exp: bool,
+    redox_ctx: SecretoryRedoxContext,
+}
+
 struct HomologHoloScanCtx<'a> {
     p3d: &'a pvault_storage::p3d::StructureVaultReader,
     construct_residues: &'a [Residue],
     primary_span: Option<CanonicalDomainSpan>,
     is_primary_apo_exp: bool,
+    redox_ctx: SecretoryRedoxContext,
     sibling_cids: &'a [P3dChainId],
     chain_p3d_hits: &'a [P3dStructuralSearchHitDto],
 }
@@ -1675,11 +1873,18 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 post_span,
                 &holo_ctx.resolved_3d.bound_cofactors,
             );
+            let gsh_guard = consensus_cache.gsh_guard_for_bound_cofactors(
+                Some(ctx.p3d),
+                post_span,
+                &holo_ctx.resolved_3d.bound_cofactors,
+                ctx.redox_ctx,
+            );
             if let Some(res) = accept_propagated_holo_candidate_with_consensus(
                 &holo_ctx,
                 ctx.construct_residues,
                 ctx.is_primary_apo_exp,
                 cons_opt.as_ref(),
+                gsh_guard,
                 seen_metal_pdb4s,
             ) {
                 return Some(res);
@@ -1690,15 +1895,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
 
     fn scan_sibling_cids_for_propagated_holo(
         self,
-        p3d: &pvault_storage::p3d::StructureVaultReader,
-        sibling_cids: &[P3dChainId],
-        construct_residues: &[Residue],
-        is_primary_apo_exp: bool,
+        ctx: &SiblingHoloScanCtx<'_>,
         consensus_cache: &mut AccessionHoloConsensusCache,
         seen_metal_pdb4s: &mut Vec<(CofactorCode, [u8; 4])>,
     ) -> Option<ValidatedHoloCofactorResult> {
-        for &cid in sibling_cids {
-            if is_unmodeled_or_low_complexity_p3d_chain_packed(p3d, cid) {
+        for &cid in ctx.sibling_cids {
+            if is_unmodeled_or_low_complexity_p3d_chain_packed(ctx.p3d, cid) {
                 continue;
             }
             let Some(holo_ctx) = self.load_p3d_chain_as_precomputed(cid) else {
@@ -1706,20 +1908,29 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             };
             if holo_ctx.resolved_3d.bound_cofactors.is_empty()
                 || is_unmodeled_or_low_complexity_p3d_template(&holo_ctx)
-                || !projection_meets_holo_identity_floor(&holo_ctx, construct_residues)
+                || !projection_meets_holo_identity_floor(&holo_ctx, ctx.construct_residues)
             {
                 continue;
             }
+            let post_span =
+                CanonicalDomainSpan::from_precomputed_for_query(&holo_ctx, ctx.construct_residues);
             let cons_opt = consensus_cache.consensus_for_bound_cofactors(
-                p3d,
-                CanonicalDomainSpan::from_precomputed_for_query(&holo_ctx, construct_residues),
+                ctx.p3d,
+                post_span,
                 &holo_ctx.resolved_3d.bound_cofactors,
+            );
+            let gsh_guard = consensus_cache.gsh_guard_for_bound_cofactors(
+                Some(ctx.p3d),
+                post_span,
+                &holo_ctx.resolved_3d.bound_cofactors,
+                ctx.redox_ctx,
             );
             if let Some(res) = accept_propagated_holo_candidate_with_consensus(
                 &holo_ctx,
-                construct_residues,
-                is_primary_apo_exp,
+                ctx.construct_residues,
+                ctx.is_primary_apo_exp,
                 cons_opt.as_ref(),
+                gsh_guard,
                 seen_metal_pdb4s,
             ) {
                 return Some(res);
@@ -1728,26 +1939,56 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         None
     }
 
+    fn validate_direct_primary_holo_cofactors(
+        p3d_ctx: &PrecomputedCluster3d,
+        construct_residues: &[Residue],
+        p3d_opt: Option<&pvault_storage::p3d::StructureVaultReader>,
+        consensus_cache: &mut AccessionHoloConsensusCache,
+        redox_ctx: SecretoryRedoxContext,
+    ) -> ValidatedHoloCofactorResult {
+        let direct_span =
+            CanonicalDomainSpan::from_precomputed_for_query(p3d_ctx, construct_residues);
+        let direct_cons = p3d_opt.and_then(|p3d| {
+            consensus_cache.consensus_for_bound_cofactors(
+                p3d,
+                direct_span,
+                &p3d_ctx.resolved_3d.bound_cofactors,
+            )
+        });
+        let gsh_guard = consensus_cache.gsh_guard_for_bound_cofactors(
+            p3d_opt,
+            direct_span,
+            &p3d_ctx.resolved_3d.bound_cofactors,
+            redox_ctx,
+        );
+        validate_holo_chain_cofactors_filtered(
+            p3d_ctx,
+            construct_residues,
+            false,
+            HoloValidationFilter {
+                allowed_codes: None,
+                consensus: direct_cons.as_ref(),
+                gsh_guard,
+            },
+        )
+    }
+
     /// Resolves validated 3D biological cofactors and `cofactor_pocket_mask` for a chain.
     ///
     /// - Applies the lazy domain-scoped cross-PDB experimental holo consensus gate
-    ///   (`INV-W2B-HOLO-CONSENSUS-1`: `>= 10` covering experimental PDBs, `< 10%` chemical-group
-    ///   occupancy demotes rare crystallization-additive `ReversibleCatalyticSubstrate` ligands
-    ///   and plasma-carrier porphyrin hemes) across direct `primary_3d` validation, $O(1)$ `SoA`
-    ///   sibling/hit prefiltering, and propagated validation.
-    /// - If `primary_3d` already carries biological `PV3DCOF1` ligands, validates them directly
-    ///   through the 3D-clustered runtime metal-artifact & pocket guards.
-    /// - Otherwise, checks up to [`MAX_HOLO_PROPAGATION_SCAN_HITS`] (`8`) priority-ranked
-    ///   sibling experimental holo PDB chains sharing `primary_3d`'s canonical `UniProt` accession
-    ///   (`>= 85%` projected construct identity, $O(1)$ `SoA` prefiltered before truncation so
-    ///   consensus-rejected siblings never starve genuine non-gated holo structures or incur
-    ///   `.p3d.pack` I/O), falling back to `>= 85%`-identity experimental `chain_p3d_hits`.
+    ///   (`INV-W2B-HOLO-CONSENSUS-1`, `INV-CMM-2`: `>= 10` covering experimental PDBs, `< 10%`
+    ///   chemical-group occupancy demotes rare crystallization-additive `ReversibleCatalyticSubstrate`
+    ///   ligands, monoatomic soak metals, and plasma-carrier porphyrin hemes) across direct
+    ///   `primary_3d` validation, $O(1)$ `SoA` sibling/hit prefiltering, and propagated validation.
+    /// - Applies `CheckMyMetal` coordination geometry (`INV-CMM-1`) and Stage-1 `GshRedoxGuard`
+    ///   (`INV-CMM-3`) across direct and propagated templates.
     pub(crate) fn resolve_validated_chain_holo_cofactors(
         self,
         construct_residues: &[Residue],
         primary_3d: Option<&PrecomputedCluster3d>,
         afdb_disorder_3d: Option<&PrecomputedCluster3d>,
         chain_p3d_hits: &[P3dStructuralSearchHitDto],
+        redox_ctx: SecretoryRedoxContext,
     ) -> ValidatedHoloCofactorResult {
         if is_low_complexity_sequence(construct_residues) {
             return ValidatedHoloCofactorResult {
@@ -1762,21 +2003,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             && !p3d_ctx.resolved_3d.bound_cofactors.is_empty()
             && !is_unmodeled_or_low_complexity_p3d_template(p3d_ctx)
         {
-            let direct_cons = p3d_opt.and_then(|p3d| {
-                consensus_cache.consensus_for_bound_cofactors(
-                    p3d,
-                    CanonicalDomainSpan::from_precomputed_for_query(p3d_ctx, construct_residues),
-                    &p3d_ctx.resolved_3d.bound_cofactors,
-                )
-            });
-            let direct = validate_holo_chain_cofactors_filtered(
+            let direct = Self::validate_direct_primary_holo_cofactors(
                 p3d_ctx,
                 construct_residues,
-                false,
-                HoloValidationFilter {
-                    allowed_codes: None,
-                    consensus: direct_cons.as_ref(),
-                },
+                p3d_opt,
+                &mut consensus_cache,
+                redox_ctx,
             );
             if !direct.verified_cofactors.is_empty() {
                 let has_bio_cofactor = direct.verified_cofactors.iter().any(|c| {
@@ -1808,11 +2040,15 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             construct_residues.len(),
         );
         let mut seen_metal_pdb4s: Vec<(CofactorCode, [u8; 4])> = Vec::new();
-        if let Some(res) = self.scan_sibling_cids_for_propagated_holo(
+        let sibling_ctx = SiblingHoloScanCtx {
             p3d,
-            &sibling_cids,
+            sibling_cids: &sibling_cids,
             construct_residues,
             is_primary_apo_exp,
+            redox_ctx,
+        };
+        if let Some(res) = self.scan_sibling_cids_for_propagated_holo(
+            &sibling_ctx,
             &mut consensus_cache,
             &mut seen_metal_pdb4s,
         ) {
@@ -1825,6 +2061,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             primary_span: primary_3d
                 .map(|p| CanonicalDomainSpan::from_precomputed_for_query(p, construct_residues)),
             is_primary_apo_exp,
+            redox_ctx,
             sibling_cids: &sibling_cids,
             chain_p3d_hits,
         };
@@ -1867,6 +2104,10 @@ pub(crate) enum CanonicalCofactorGroup {
     Nad = 17,
     Sam = 18,
     Coa = 19,
+    Molybdopterin = 20,
+    Pqq = 21,
+    Tetrahydrobiopterin = 22,
+    Phosphopantetheine = 23,
 }
 
 const _: () = assert!(core::mem::size_of::<CanonicalCofactorGroup>() == 1);
@@ -1899,14 +2140,18 @@ fn canonical_group_from_ccd(code: CofactorCode) -> Option<CanonicalCofactorGroup
         "NAD" | "NAI" | "NAP" | "NDP" => Some(CanonicalCofactorGroup::Nad),
         "SAM" | "SAH" => Some(CanonicalCofactorGroup::Sam),
         "COA" | "ACO" => Some(CanonicalCofactorGroup::Coa),
+        "MGD" | "MCD" | "MCN" => Some(CanonicalCofactorGroup::Molybdopterin),
+        "PQQ" => Some(CanonicalCofactorGroup::Pqq),
+        "H4B" | "THB" => Some(CanonicalCofactorGroup::Tetrahydrobiopterin),
+        "PNS" => Some(CanonicalCofactorGroup::Phosphopantetheine),
         _ => None,
     }
 }
 
 /// Maps unambiguous single-species cofactor CCD codes and text hints to a canonical chemical group
 /// (`INV-W1B-COFACTOR-MOTIF-7`). Returns `None` for multi-metal heteronuclear labels (e.g.
-/// `"Cu2+ / Zn2+"`, `"GDP / GTP / Mg2+"`) and novel small-molecule inhibitors so distinct species
-/// are never collapsed.
+/// `"Cu2+ / Zn2+"`, `"Mg2+ / Mn2+"`, `"GDP / GTP / Mg2+"`) and novel small-molecule inhibitors so
+/// distinct species are never collapsed.
 #[must_use]
 pub(crate) fn canonical_cofactor_chemical_group(
     label: &str,
@@ -1976,6 +2221,14 @@ pub(crate) fn canonical_cofactor_chemical_group(
         Some(CanonicalCofactorGroup::Biotin)
     } else if lower.contains("cobalamin") || lower.contains("b12") {
         Some(CanonicalCofactorGroup::Cobalamin)
+    } else if lower.contains("molybdopterin") {
+        Some(CanonicalCofactorGroup::Molybdopterin)
+    } else if lower == "pqq" || lower.contains("pyrroloquinoline") {
+        Some(CanonicalCofactorGroup::Pqq)
+    } else if lower.contains("tetrahydrobiopterin") {
+        Some(CanonicalCofactorGroup::Tetrahydrobiopterin)
+    } else if lower.contains("phosphopantetheine") {
+        Some(CanonicalCofactorGroup::Phosphopantetheine)
     } else if lower.contains("nad(p)") || lower.contains("nadp") || lower.contains("nadh") {
         Some(CanonicalCofactorGroup::Nad)
     } else if lower.contains("s-adenosyl") {

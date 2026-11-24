@@ -799,6 +799,28 @@ struct FreshChainSpineBuildSpec<'a> {
     catalog_entry: Option<&'a ResolvedChainTemplateEntry>,
 }
 
+/// Cohesive cargo- and eval-frame template + signal-peptide resolution bundle returned by
+/// `AuditSvc::resolve_spine_templates_and_sp`.
+struct ResolvedSpineTemplatesAndSp {
+    cargo_sp_override: SignalPeptideOverride,
+    eval_sp_override: SignalPeptideOverride,
+    eval_curated_stored_tm: Option<u8>,
+    primary_3d: Option<std::sync::Arc<PrecomputedCluster3d>>,
+    afdb_disorder_track: Option<AfdbDisorderTrack>,
+}
+
+impl Default for ResolvedSpineTemplatesAndSp {
+    fn default() -> Self {
+        Self {
+            cargo_sp_override: SignalPeptideOverride::Predicted,
+            eval_sp_override: SignalPeptideOverride::Predicted,
+            eval_curated_stored_tm: None,
+            primary_3d: None,
+            afdb_disorder_track: None,
+        }
+    }
+}
+
 /// Unpinned experimental template promotion candidates partitioned into certified
 /// (`.p3djoin` / Stage-5 homology-verified) vs. unverified `ByAccession` fallback lists.
 struct PartitionedExpCandidates {
@@ -1402,6 +1424,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             dual_track,
             primary_exp_cid,
             experimental_cids,
+            cargo_sp_override: spec.sp_res.cargo_sp_override,
             eval_sp_override: spec.sp_res.eval_sp_override,
             eval_curated_stored_tm: spec.sp_res.eval_curated_stored_tm,
         }
@@ -1505,6 +1528,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     dual_track: clone_dual_track(&rep_entry.dual_track),
                     primary_exp_cid: rep_entry.primary_exp_cid,
                     experimental_cids: rep_entry.experimental_cids.clone(),
+                    cargo_sp_override: m_sp_res.cargo_sp_override,
                     eval_sp_override: m_sp_res.eval_sp_override,
                     eval_curated_stored_tm: m_sp_res.eval_curated_stored_tm,
                 });
@@ -1517,22 +1541,18 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     fn resolve_spine_templates_and_sp(
         self,
         spec: &FreshChainSpineBuildSpec<'_>,
-    ) -> (
-        SignalPeptideOverride,
-        Option<u8>,
-        Option<std::sync::Arc<PrecomputedCluster3d>>,
-        Option<AfdbDisorderTrack>,
-    ) {
+    ) -> ResolvedSpineTemplatesAndSp {
         if spec.execution_mode != ChainAuditExecutionMode::FullProtein {
-            return (SignalPeptideOverride::Predicted, None, None, None);
+            return ResolvedSpineTemplatesAndSp::default();
         }
         if let Some(entry) = spec.catalog_entry {
-            return (
-                entry.eval_sp_override,
-                entry.eval_curated_stored_tm,
-                entry.dual_track.primary_3d.clone(),
-                entry.dual_track.afdb_disorder_track.clone(),
-            );
+            return ResolvedSpineTemplatesAndSp {
+                cargo_sp_override: entry.cargo_sp_override,
+                eval_sp_override: entry.eval_sp_override,
+                eval_curated_stored_tm: entry.eval_curated_stored_tm,
+                primary_3d: entry.dual_track.primary_3d.clone(),
+                afdb_disorder_track: entry.dual_track.afdb_disorder_track.clone(),
+            };
         }
         let sp_res = self.resolve_cargo_and_eval_curated_sp_context(
             &spec.cargo_chain.residues,
@@ -1552,39 +1572,52 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             exact_member_anchor: spec.exact_member_anchor,
             structural_hits: spec.structural_hits,
         });
-        (
-            sp_res.eval_sp_override,
-            sp_res.eval_curated_stored_tm,
-            dual.primary_3d,
-            dual.afdb_disorder_track,
-        )
+        ResolvedSpineTemplatesAndSp {
+            cargo_sp_override: sp_res.cargo_sp_override,
+            eval_sp_override: sp_res.eval_sp_override,
+            eval_curated_stored_tm: sp_res.eval_curated_stored_tm,
+            primary_3d: dual.primary_3d,
+            afdb_disorder_track: dual.afdb_disorder_track,
+        }
     }
 
     fn resolve_spine_holo_in_eval_frame(
         self,
         spec: &FreshChainSpineBuildSpec<'_>,
+        cargo_sp_override: SignalPeptideOverride,
         pre_resolved_3d: Option<&PrecomputedCluster3d>,
         afdb_p3d: Option<&PrecomputedCluster3d>,
-        cargo_offset0: usize,
-        eval_len: usize,
-        needs_rebase: bool,
     ) -> (
         FrameMask<Construct>,
         Vec<pvault_core::types::CofactorCode>,
         Vec<usize>,
     ) {
+        let eval_len = spec.eval_chain.residues.len();
         if spec.execution_mode != ChainAuditExecutionMode::FullProtein {
             return (FrameMask::falses(eval_len), Vec::new(), Vec::new());
         }
+        let cargo_offset0 = usize::from(spec.cargo_offset_in_eval);
+        let needs_rebase = cargo_offset0 > 0 || spec.cargo_chain.residues.len() != eval_len;
         let safe_holo_hits = filter_non_poly_unknown_holo_hits(
             self.structure_vault().map(std::sync::Arc::as_ref),
             spec.structural_hits,
         );
+        // INV-CMM-3 + INV-W4C-CARGO-NORM-1: derive Stage-1 secretory redox context strictly in the
+        // cargo frame via boolean `has_signal_peptide` (honoring unlocalized curated SPs and
+        // ensuring N-terminal expression cassettes never perturb GSH redox-adduct gating).
+        let cargo_has_sp = resolve_signal_peptide_residues(
+            spec.cargo_chain.as_polypeptide_slice(),
+            cargo_sp_override,
+        )
+        .has_signal_peptide;
+        let redox_ctx =
+            super::holo_propagate::SecretoryRedoxContext::from_has_signal_peptide(cargo_has_sp);
         let holo = self.resolve_validated_chain_holo_cofactors(
             &spec.cargo_chain.residues,
             pre_resolved_3d,
             afdb_p3d,
             safe_holo_hits.as_ref(),
+            redox_ctx,
         );
         let pocket = if needs_rebase {
             FrameMask::from_vec(expand_bool_mask_at_offset(
@@ -1614,10 +1647,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             return PrecomputedChainSpine::empty_short_circuit(eval_len);
         }
         let cargo_offset0 = usize::from(spec.cargo_offset_in_eval);
-        let (eval_sp_override, eval_curated_stored_tm, pre_resolved_3d, raw_afdb_track) =
-            self.resolve_spine_templates_and_sp(spec);
+        let resolved = self.resolve_spine_templates_and_sp(spec);
         let needs_rebase = cargo_offset0 > 0 || spec.cargo_chain.residues.len() != eval_len;
-        let afdb_disorder_track = raw_afdb_track.map(|mut track| {
+        let afdb_disorder_track = resolved.afdb_disorder_track.map(|mut track| {
             if needs_rebase {
                 track.projection = track
                     .projection
@@ -1628,11 +1660,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let (cofactor_pocket_mask, verified_3d_cofactors, eval_metal_cys_indices) = self
             .resolve_spine_holo_in_eval_frame(
                 spec,
-                pre_resolved_3d.as_deref(),
+                resolved.cargo_sp_override,
+                resolved.primary_3d.as_deref(),
                 afdb_disorder_track.as_ref().map(|t| t.p3d.as_ref()),
-                cargo_offset0,
-                eval_len,
-                needs_rebase,
             );
 
         let chain_slice = chain.as_polypeptide_slice();
@@ -1641,20 +1671,20 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         // `sg_disulfide_cys_mask`, `anchors`, and `soluble_core_crop` execute.
         let core = PrecomputedChainSpineCore::build_with_spec(SpineCoreBuildSpec {
             construct_slice: chain_slice,
-            pre_resolved_3d: pre_resolved_3d.as_deref(),
+            pre_resolved_3d: resolved.primary_3d.as_deref(),
             afdb_disorder_track,
-            sp_override: eval_sp_override,
-            curated_stored_tm_helices: eval_curated_stored_tm,
+            sp_override: resolved.eval_sp_override,
+            curated_stored_tm_helices: resolved.eval_curated_stored_tm,
             propagated_metal_cys_construct_indices: &eval_metal_cys_indices,
         });
         let matched_motifs = scan_sequence_motifs_with_projected_3di(
             chain_slice,
-            pre_resolved_3d.as_deref(),
+            resolved.primary_3d.as_deref(),
             core.projection.as_ref(),
         );
         PrecomputedChainSpine {
             matched_motifs,
-            pre_resolved_3d,
+            pre_resolved_3d: resolved.primary_3d,
             core,
             quaternary_interface_mask: FrameMask::falses(eval_len),
             interchain_3d_mask: FrameMask::falses(0),

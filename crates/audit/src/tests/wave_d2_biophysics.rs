@@ -160,8 +160,8 @@ fn d2_2_and_d2_3_pfam_pdom_cofactor_and_3d_refuted_prosite_exclusivity() {
     assert!(
         out.cofactors
             .iter()
-            .any(|c| c.label.contains("Radical SAM") && c.provenance == CofactorProvenance::Motif1d),
-        "Pfam PF04055 must emit Radical SAM cofactor: {:?}",
+            .any(|c| c.label.contains("4Fe-4S") && c.provenance == CofactorProvenance::Motif1d),
+        "Pfam PF04055 must emit 4Fe-4S cluster cofactor: {:?}",
         out.cofactors
     );
 
@@ -728,6 +728,14 @@ fn d2_r2_replicated_metal_subset_recomputes_pocket_mask_and_metal_cys() {
                     10 => [1.5, 0.0, 0.0],
                     12 => [-1.5, 0.0, 0.0],
                     14 => [0.0, 1.5, 0.0],
+                    // Folded surrounding pocket shell around CA site (|i - j| > 1, within 10 A)
+                    // so INV-CMM-1 pocket burial (mean Cα neighbors >= 5.0) is satisfied.
+                    0 => [4.0, 3.0, 0.0],
+                    1 => [-4.0, 3.0, 0.0],
+                    2 => [4.0, -3.0, 0.0],
+                    3 => [-4.0, -3.0, 0.0],
+                    4 => [0.0, 0.0, 4.5],
+                    5 => [0.0, 0.0, -4.5],
                     25 => [41.5, 0.0, 0.0],
                     27 => [38.5, 0.0, 0.0],
                     29 => [40.0, 1.5, 0.0],
@@ -806,6 +814,14 @@ fn d2_r3_replicated_nucleotide_supported_mg_survives_metal_subset_recompute() {
                     10 => [1.5, 0.0, 0.0],
                     12 => [-1.5, 0.0, 0.0],
                     14 => [0.0, 1.5, 0.0],
+                    // Folded surrounding pocket shell around CA site (|i - j| > 1, within 10 A)
+                    // so INV-CMM-1 pocket burial (mean Cα neighbors >= 5.0) is satisfied.
+                    0 => [4.0, 3.0, 0.0],
+                    1 => [-4.0, 3.0, 0.0],
+                    2 => [4.0, -3.0, 0.0],
+                    3 => [-4.0, -3.0, 0.0],
+                    4 => [0.0, 0.0, 4.5],
+                    5 => [0.0, 0.0, -4.5],
                     25 => [41.5, 0.0, 0.0],
                     27 => [38.5, 0.0, 0.0],
                     29 => [40.0, 1.5, 0.0],
