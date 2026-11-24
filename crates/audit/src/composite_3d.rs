@@ -63,6 +63,7 @@ pub(crate) struct CompositeDomain3dInput<'a> {
     pub(crate) active_crop: &'a SolubleCoreCropDto,
     pub(crate) cleavage_opts: CleavageEvalOptions,
     pub(crate) antibody_ig_v: bool,
+    pub(crate) topology_class: crate::chain_eval::ChainTopologyClass,
 }
 
 enum Domain3dRef<'a> {
@@ -521,6 +522,7 @@ struct CompositeRescueMergeInput<'a> {
     raw_non_titratable_cys_masked: u16,
     intent: ConstructCompartmentIntent,
     antibody_ig_v: bool,
+    topology_class: crate::chain_eval::ChainTopologyClass,
     max_mutations: usize,
     max_patches: usize,
 }
@@ -595,6 +597,16 @@ fn merge_composite_pross_mutations(
     Option<ProssRescueAbstention>,
     Option<String>,
 ) {
+    if inp.topology_class.is_outer_membrane_beta_barrel() {
+        return (
+            Vec::new(),
+            Some(ProssRescueAbstention::OuterMembraneBetaBarrel),
+            Some(
+                "Outer-membrane β-barrel detected (Goldenzweig et al., 2016): lipid-facing transmembrane β-strands require hydrophobic membrane-contact surfaces unsuitable for soluble cytosolic PROSS surface solubilization."
+                    .to_owned(),
+            ),
+        );
+    }
     if inp.antibody_ig_v {
         return (
             Vec::new(),
@@ -777,20 +789,22 @@ fn accumulate_single_domain_rescue_tracks(
         );
     }
 
-    if deep_pross {
-        acc.any_pross_qualified = true;
-        acc.all_ranked_pross
-            .extend(pvault_3d::propose_pross_surface_rescue_ranked(
-                &dom.per_res,
-                &priors,
-            ));
-    } else if has_real_clade {
-        update_max_shallow_depth(
-            &mut acc.max_shallow_pross_neff,
-            &mut acc.max_shallow_pross_rows,
-            clade_profile.neff,
-            hoisted.sampled_rows,
-        );
+    if !inp.topology_class.is_outer_membrane_beta_barrel() && !inp.antibody_ig_v {
+        if deep_pross {
+            acc.any_pross_qualified = true;
+            acc.all_ranked_pross
+                .extend(pvault_3d::propose_pross_surface_rescue_ranked(
+                    &dom.per_res,
+                    &priors,
+                ));
+        } else if has_real_clade {
+            update_max_shallow_depth(
+                &mut acc.max_shallow_pross_neff,
+                &mut acc.max_shallow_pross_rows,
+                clade_profile.neff,
+                hoisted.sampled_rows,
+            );
+        }
     }
 }
 
@@ -1377,6 +1391,7 @@ fn evaluate_composite_rescue_tracks(
         raw_non_titratable_cys_masked,
         intent: inp.query.intent,
         antibody_ig_v: inp.antibody_ig_v,
+        topology_class: inp.topology_class,
         max_mutations: 8,
         max_patches: 4,
     });

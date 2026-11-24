@@ -470,6 +470,13 @@ pub(crate) enum FitnessEvalOutcome {
     AbstainedShallowClade {
         neff: f32,
     },
+    /// Unanchored query matched a high-identity (`>= 90%`) cluster centroid/member without
+    /// confirmed active-site or buried-core destabilizing sabotage; raw ortholog-to-centroid
+    /// `ΔE` is retired to avoid scoring natural ortholog divergence as engineered mutations.
+    AbstainedUnanchoredOrtholog {
+        aligned_pct_id: f32,
+        reference: ReferenceAnchor,
+    },
     #[default]
     NotApplicable,
 }
@@ -509,6 +516,7 @@ impl FitnessEvalOutcome {
             Self::AbstainedLowIdentity { .. }
             | Self::AbstainedLowCoverage { .. }
             | Self::AbstainedShallowClade { .. }
+            | Self::AbstainedUnanchoredOrtholog { .. }
             | Self::NotApplicable => None,
         }
     }
@@ -900,6 +908,11 @@ pub(crate) enum SurfaceCysEval {
         actionable_exposed_free_cys_total_count: u16,
         suppressed_exposed_free_cys_count: u16,
         disulfide_pairs_total_count: u16,
+        /// Structural intra-chain disulfide pairs (`|i - j| != 3`), plus any untruncated overflow
+        /// beyond the 16-entry `disulfide_pairs` DTO counted conservatively as structural.
+        structural_disulfide_pairs_count: u16,
+        /// Redox-active vicinal catalytic `C-x-x-C` disulfide pairs (`|i - j| == 3`).
+        catalytic_cxxc_pairs_count: u16,
         interchain_disulfide_cys_count: u16,
         metal_coordinated_cys_count: u16,
         buried_free_cys_count: u16,
@@ -970,12 +983,26 @@ impl SurfaceCysEval {
         } else {
             (s.exposed_free_cysteines.clone(), total_exposed, 0)
         };
-        let disulfide_pairs_total_count = s
-            .disulfide_pairs_total_count
-            .max(u16::try_from(s.disulfide_pairs.len()).unwrap_or(u16::MAX));
+        let pairs_len_u16 = u16::try_from(s.disulfide_pairs.len()).unwrap_or(u16::MAX);
+        let disulfide_pairs_total_count = s.disulfide_pairs_total_count.max(pairs_len_u16);
+        let mut structural_in_vec = 0u16;
+        let mut catalytic_cxxc_pairs_count = 0u16;
+        for pair in &s.disulfide_pairs {
+            match classify_disulfide_pair(pair.res_i_1based.get(), pair.res_j_1based.get()) {
+                DisulfideClass::Structural => {
+                    structural_in_vec = structural_in_vec.saturating_add(1);
+                }
+                DisulfideClass::CatalyticVicinalCxxC => {
+                    catalytic_cxxc_pairs_count = catalytic_cxxc_pairs_count.saturating_add(1);
+                }
+            }
+        }
+        // Fail closed on DTO truncation (> 16 disulfide pairs): unshown pairs are counted as structural.
+        let unshown_overflow = disulfide_pairs_total_count.saturating_sub(pairs_len_u16);
+        let structural_disulfide_pairs_count = structural_in_vec.saturating_add(unshown_overflow);
         let interchain_disulfide_cys_count = s.interchain_disulfide_cysteines_count;
         let has_fes = cofactors.iter().any(|cf| is_o2_labile_fes_hint(&cf.label));
-        let disulfide_in_cytosolic_actionable = (disulfide_pairs_total_count > 0
+        let disulfide_in_cytosolic_actionable = (structural_disulfide_pairs_count > 0
             || interchain_disulfide_cys_count > 0)
             && intent == ConstructCompartmentIntent::Cytosolic
             && !has_fes
@@ -985,6 +1012,8 @@ impl SurfaceCysEval {
             actionable_exposed_free_cys_total_count,
             suppressed_exposed_free_cys_count,
             disulfide_pairs_total_count,
+            structural_disulfide_pairs_count,
+            catalytic_cxxc_pairs_count,
             interchain_disulfide_cys_count,
             metal_coordinated_cys_count: s.metal_coordinated_cysteines_count,
             buried_free_cys_count: s.buried_free_cysteines_count,

@@ -410,6 +410,8 @@ fn wave3_cys_scrubbed_enforces_conservation_hse6_interface_and_cap4() {
         include_mutagenic_rescue: true,
         raw_non_titratable_cys_masked: 0,
         cropped_non_titratable_cys_masked: 0,
+        authoritative_baseline_verdict: None,
+        cleaved_mature_span: None,
 
         crop_decision: &crate::CropDecision::NotNeeded,
     });
@@ -838,7 +840,8 @@ fn test_wave6_construct_fitness_abstains_below_90pct_centroid_identity() {
         .expect("centroid")
         .residues;
 
-    // 1. Point mutant and His6-TEV tagged point mutant (>= 90% aligned identity) retain construct_fitness
+    // 1. Anchored point mutant and His6-TEV tagged point mutant (>= 90% aligned identity) retain
+    //    construct_fitness, while an unanchored non-destabilizing ortholog retires centroid-delta ΔE.
     let mut point_mut = centroid.clone();
     point_mut[0] = if point_mut[0] == Residue::A {
         Residue::V
@@ -848,20 +851,29 @@ fn test_wave6_construct_fitness_abstains_below_90pct_centroid_identity() {
     let pm_fasta: String = std::iter::once(">pm\n".to_owned())
         .chain(point_mut.iter().map(|r| r.to_char().to_string()))
         .collect();
-    let pm_rep = svc
+    let unanchored_pm_rep = svc
         .audit_construct(&ConstructAuditQuery::new(&pm_fasta))
-        .expect("audit point mutant");
+        .expect("audit unanchored point mutant");
+    assert!(
+        unanchored_pm_rep.chains[0].construct_fitness.is_none(),
+        "Unanchored non-exact benign mutant must abstain from raw centroid-delta ΔE"
+    );
+    let mut pm_q = ConstructAuditQuery::new(&pm_fasta);
+    pm_q.cluster_selector = Some(pvault_query::reader::ClusterSelector::ById(ClusterId::ZERO));
+    let pm_rep = svc.audit_construct(&pm_q).expect("audit point mutant");
     assert!(pm_rep.chains[0].construct_fitness.is_some());
 
     let tagged_fasta: String = std::iter::once(">tagged_pm\nMGSSHHHHHHSSENLYFQG".to_owned())
         .chain(point_mut.iter().map(|r| r.to_char().to_string()))
         .collect();
+    let mut tagged_q = ConstructAuditQuery::new(&tagged_fasta);
+    tagged_q.cluster_selector = Some(pvault_query::reader::ClusterSelector::ById(ClusterId::ZERO));
     let tagged_rep = svc
-        .audit_construct(&ConstructAuditQuery::new(&tagged_fasta))
+        .audit_construct(&tagged_q)
         .expect("audit tagged point mutant");
     assert!(tagged_rep.chains[0].construct_fitness.is_some());
 
-    // 2. Divergent natural homolog (~80% distributed identity across the aligned domain) abstains!
+    // 2. Divergent natural homolog (~80% distributed identity across the aligned domain) abstains even when anchored!
     let mut div_homolog = centroid.clone();
     for (idx, r) in div_homolog.iter_mut().enumerate() {
         if idx % 5 == 2 {
@@ -875,8 +887,10 @@ fn test_wave6_construct_fitness_abstains_below_90pct_centroid_identity() {
     let div_fasta: String = std::iter::once(">ortholog\n".to_owned())
         .chain(div_homolog.iter().map(|r| r.to_char().to_string()))
         .collect();
+    let mut div_q = ConstructAuditQuery::new(&div_fasta);
+    div_q.cluster_selector = Some(pvault_query::reader::ClusterSelector::ById(ClusterId::ZERO));
     let div_rep = svc
-        .audit_construct(&ConstructAuditQuery::new(&div_fasta))
+        .audit_construct(&div_q)
         .expect("audit divergent ortholog");
     assert!(
         div_rep.chains[0].homolog_count > 0,
@@ -1319,6 +1333,8 @@ fn batch5b_orphan_and_singleton_cys_scrub_requires_clade_mutability() {
         include_mutagenic_rescue: true,
         raw_non_titratable_cys_masked: 0,
         cropped_non_titratable_cys_masked: 0,
+        authoritative_baseline_verdict: None,
+        cleaved_mature_span: None,
 
         crop_decision: &crate::CropDecision::NotNeeded,
     });
@@ -1347,6 +1363,8 @@ fn batch5b_orphan_and_singleton_cys_scrub_requires_clade_mutability() {
         include_mutagenic_rescue: true,
         raw_non_titratable_cys_masked: 0,
         cropped_non_titratable_cys_masked: 0,
+        authoritative_baseline_verdict: None,
+        cleaved_mature_span: None,
 
         crop_decision: &crate::CropDecision::NotNeeded,
     });

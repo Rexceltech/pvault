@@ -778,6 +778,7 @@ fn wave4a_req3_uniform_deep_clade_gate_serp_mi_apc_and_twilight_zone() {
                 intent: ConstructCompartmentIntent::Cytosolic,
                 fold_authority: None,
                 antibody_ig_v: false,
+                topology_class: crate::chain_eval::ChainTopologyClass::Globular,
                 raw_non_titratable_cys_masked: surf.raw_non_titratable_cys_masked,
             },
             (8, 4),
@@ -1229,6 +1230,9 @@ fn wave4a_req1_band2_rejects_short_motif_overlap_and_never_downgrades_centroid()
     let fasta = format!(">mut_q\n{query_str}");
     let mut q = ConstructAuditQuery::new(&fasta);
     q.include_epistasis = true;
+    q.cluster_selector = Some(pvault_query::reader::ClusterSelector::ById(
+        ClusterId::new(0).expect("cid0"),
+    ));
     let rep = svc.audit_construct(&q).expect("band2 guard audit");
     let fit = rep.chains[0]
         .construct_fitness

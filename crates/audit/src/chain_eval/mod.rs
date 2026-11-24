@@ -500,12 +500,22 @@ fn extract_expressed_sp_context(
     }
 }
 
+/// Expressed-frame and tag-masked cargo coordinate descriptor for windowed DMS scanning
+/// (`INV-DMS-FRAME-PARITY-1`, `coherence.rs` Rule 8).
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct DmsConstructFrame<'a> {
+    pub(crate) expressed_len: usize,
+    pub(crate) cargo_residues: &'a [Residue],
+    pub(crate) cargo_span_expressed: Option<ConstructSpan1>,
+}
+
 /// Borrowed reference sequences for optional batch ranking (cargo frame) and windowed DMS
-/// scanning (submitted expressed-construct frame, `INV-DMS-FRAME-PARITY-1`).
+/// scanning (tag-masked cargo alignment projected to expressed-construct frame,
+/// `INV-DMS-FRAME-PARITY-1`).
 #[derive(Copy, Clone, Debug, Default)]
 pub(crate) struct BatchDmsResidues<'a> {
     pub(crate) batch_ref: Option<&'a [Residue]>,
-    pub(crate) dms_base: Option<&'a [Residue]>,
+    pub(crate) dms_frame: Option<DmsConstructFrame<'a>>,
 }
 
 struct ChainDomainMotifEvalInput<'a> {
@@ -558,7 +568,7 @@ fn evaluate_single_template_3d_surface_and_rescue<S: VaultStorage>(
     input: &SingleChainAuditInput<'_>,
     active_crop: &SolubleCoreCropDto,
     fold_authority: Option<crate::crop_3d::GlobularFoldAuthority>,
-    antibody_ig_v: bool,
+    crop_3d_ctx: ChainEvoCrop3dContext,
     hoisted: Option<&HoistedClusterEpistasisTable>,
     cleavage_opts: CleavageEvalOptions,
 ) {
@@ -593,7 +603,8 @@ fn evaluate_single_template_3d_surface_and_rescue<S: VaultStorage>(
         SingleTemplateRescueInput {
             surf_ctx,
             fold_authority,
-            antibody_ig_v,
+            antibody_ig_v: crop_3d_ctx.antibody_ig_v,
+            topology_class: crop_3d_ctx.topology_class,
             hoisted_opt: hoisted,
             construct_slice: chain_slice,
             query: input.query,
@@ -1852,6 +1863,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 active_crop: &soluble_core_crop,
                 cleavage_opts,
                 antibody_ig_v: crop_3d_ctx.antibody_ig_v,
+                topology_class: crop_3d_ctx.topology_class,
             },
         ) {
             apply_composite_domain_3d_outcome(&mut evo_3d, composite);
@@ -1861,7 +1873,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 input,
                 &soluble_core_crop,
                 fold_authority,
-                crop_3d_ctx.antibody_ig_v,
+                crop_3d_ctx,
                 hoisted_tuple.as_ref().map(|(_, _, h)| h),
                 cleavage_opts,
             );
@@ -1938,9 +1950,9 @@ fn validate_optional_batch_and_dms_inputs(
                 "scan_mutagenesis_span width {width} exceeds maximum allowed ({MAX_DMS_WINDOW_COLS} positions)"
             );
         }
-        let non_empty_dms_base = residues.dms_base.filter(|r| !r.is_empty());
-        let (frame_len, frame_label) = if let Some(base) = non_empty_dms_base {
-            (base.len(), "construct")
+        let non_empty_dms_frame = residues.dms_frame.filter(|f| f.expressed_len > 0);
+        let (frame_len, frame_label) = if let Some(frame) = non_empty_dms_frame {
+            (frame.expressed_len, "construct")
         } else if let Some(h) = hoisted {
             (h.centroid_residues.len(), "centroid")
         } else if let Some(ch) = primary_chain {
@@ -2079,19 +2091,15 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             }
             _ => None,
         };
-        // INV-DMS-FRAME-PARITY-1 & INV-W1C-6: `scan_windowed_dms` operates in the submitted
-        // expressed-construct coordinate frame (`1..=L_exp`), projecting cargo columns via
-        // `FrameProjection` while safely skipping unaligned fusion-tag overhangs and emitting
-        // explicit diagnostics when 0 columns align or 0 active epistatic pairs exist in span.
+        // INV-DMS-FRAME-PARITY-1 & INV-W1C-6: `evaluate_windowed_dms_in_frame` aligns strictly
+        // the tag-masked mature cargo slice against the centroid while accepting and reporting
+        // coordinates in the submitted expressed-construct frame (`1..=L_exp`), emitting
+        // `DMS_WINDOW_UNALIGNED` when the requested span lies inside a stripped tag.
         let mut skipped_diagnostics = Vec::new();
         let dms_window = match query.dms_span {
             Some(span) => {
-                let dms = h_table.scan_windowed_dms(
-                    residues.dms_base,
-                    span.start_1based(),
-                    span.end_1based(),
-                    dms_top_k,
-                )?;
+                let dms =
+                    evaluate_windowed_dms_in_frame(h_table, residues.dms_frame, span, dms_top_k)?;
                 append_dms_window_abstention_diagnostics(
                     primary_chain,
                     span,
@@ -2109,6 +2117,132 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             skipped_diagnostics,
         })
     }
+}
+
+fn empty_unaligned_dms_report(requested_span: ConstructSpan1) -> WindowedDmsReport {
+    WindowedDmsReport {
+        target: pvault_core::epistasis::DmsWindowTarget::Construct {
+            span: requested_span,
+        },
+        centroid_span: None,
+        window_cols: 0,
+        evaluated_single_mutants: 0,
+        evaluated_double_mutants: 0,
+        mutable_columns_count: 0,
+        locked_columns_count: 0,
+        locked_columns_hex: "0x0000000000000000".to_owned(),
+        top_single_mutants: Vec::new(),
+        top_double_mutants: Vec::new(),
+    }
+}
+
+fn rebase_dms_report_to_expressed_frame(
+    mut dms: WindowedDmsReport,
+    requested_span: ConstructSpan1,
+    intersection_start_1based: u16,
+    cargo_shift: u16,
+) -> WindowedDmsReport {
+    dms.target = pvault_core::epistasis::DmsWindowTarget::Construct {
+        span: requested_span,
+    };
+    let bit_shift =
+        u32::from(intersection_start_1based.saturating_sub(requested_span.start_1based()));
+    if bit_shift > 0 {
+        let local_mask = u64::from_str_radix(
+            dms.locked_columns_hex
+                .trim()
+                .trim_start_matches("0x")
+                .trim_start_matches("0X"),
+            16,
+        )
+        .unwrap_or(0);
+        let shifted_mask = if bit_shift < 64 {
+            local_mask << bit_shift
+        } else {
+            0
+        };
+        dms.locked_columns_hex = format!("0x{shifted_mask:016x}");
+    }
+    if cargo_shift > 0 {
+        for m in &mut dms.top_single_mutants {
+            if let Some(local_pos) = m.construct_pos {
+                let exp_pos = pvault_core::types::ConstructPos1::new(
+                    local_pos.get().saturating_add(cargo_shift),
+                );
+                m.construct_pos = exp_pos;
+                let disp =
+                    exp_pos.map_or(m.centroid_col.get(), pvault_core::types::ConstructPos1::get);
+                m.mutation_code = format!("{}{disp}{}", m.wt_aa, m.mut_aa);
+            }
+        }
+        for dm in &mut dms.top_double_mutants {
+            if let Some(local_i) = dm.construct_pos_i {
+                dm.construct_pos_i = pvault_core::types::ConstructPos1::new(
+                    local_i.get().saturating_add(cargo_shift),
+                );
+            }
+            if let Some(local_j) = dm.construct_pos_j {
+                dm.construct_pos_j = pvault_core::types::ConstructPos1::new(
+                    local_j.get().saturating_add(cargo_shift),
+                );
+            }
+            let disp_i = dm.construct_pos_i.map_or(
+                dm.centroid_col_i.get(),
+                pvault_core::types::ConstructPos1::get,
+            );
+            let disp_j = dm.construct_pos_j.map_or(
+                dm.centroid_col_j.get(),
+                pvault_core::types::ConstructPos1::get,
+            );
+            dm.mutation_code = format!(
+                "{}{disp_i}{}+{}{disp_j}{}",
+                dm.wt_i, dm.mut_i, dm.wt_j, dm.mut_j
+            );
+        }
+    }
+    dms
+}
+
+fn evaluate_windowed_dms_in_frame(
+    h_table: &HoistedClusterEpistasisTable,
+    dms_frame: Option<DmsConstructFrame<'_>>,
+    requested_span: ConstructSpan1,
+    dms_top_k: usize,
+) -> anyhow::Result<WindowedDmsReport> {
+    let Some(frame) = dms_frame.filter(|f| f.expressed_len > 0) else {
+        return h_table.scan_windowed_dms(
+            None,
+            requested_span.start_1based(),
+            requested_span.end_1based(),
+            dms_top_k,
+        );
+    };
+    let Some(cargo_span) = frame.cargo_span_expressed else {
+        return Ok(empty_unaligned_dms_report(requested_span));
+    };
+    if frame.cargo_residues.is_empty() {
+        return Ok(empty_unaligned_dms_report(requested_span));
+    }
+    let inter_start = requested_span.start_1based().max(cargo_span.start_1based());
+    let inter_end = requested_span.end_1based().min(cargo_span.end_1based());
+    if inter_start > inter_end {
+        return Ok(empty_unaligned_dms_report(requested_span));
+    }
+    let cargo_shift = cargo_span.start_1based().saturating_sub(1);
+    let local_start = inter_start.saturating_sub(cargo_shift);
+    let local_end = inter_end.saturating_sub(cargo_shift);
+    let local_dms = h_table.scan_windowed_dms(
+        Some(frame.cargo_residues),
+        local_start,
+        local_end,
+        dms_top_k,
+    )?;
+    Ok(rebase_dms_report_to_expressed_frame(
+        local_dms,
+        requested_span,
+        inter_start,
+        cargo_shift,
+    ))
 }
 
 fn append_dms_window_abstention_diagnostics(

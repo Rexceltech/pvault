@@ -622,6 +622,8 @@ fn canary_p2_4_cropped_variant_mutations_strictly_full_expressed_1based() {
             include_mutagenic_rescue: true,
             raw_non_titratable_cys_masked: 0,
             cropped_non_titratable_cys_masked: 0,
+            authoritative_baseline_verdict: None,
+            cleaved_mature_span: None,
             crop_decision: &crop_decision,
         },
     );

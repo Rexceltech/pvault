@@ -1321,6 +1321,7 @@ fn audit_polish_6_pross_single_source_abstention() {
                 intent: ConstructCompartmentIntent::Cytosolic,
                 fold_authority: None,
                 antibody_ig_v: false,
+                topology_class: crate::chain_eval::ChainTopologyClass::Globular,
                 raw_non_titratable_cys_masked: surf_full.raw_non_titratable_cys_masked,
             },
             (8, 4),
@@ -1385,7 +1386,14 @@ fn audit_polish_6_singleton_dms_and_protease_n_degron_remediation() {
     let outcome = crate::AuditSvc::<LocalMmapStorage>::evaluate_optional_batch_and_dms(
         crate::chain_eval::BatchDmsResidues {
             batch_ref: Some(&seq),
-            dms_base: Some(&seq),
+            dms_frame: Some(crate::chain_eval::DmsConstructFrame {
+                expressed_len: seq.len(),
+                cargo_residues: &seq,
+                cargo_span_expressed: ConstructSpan1::from_raw_1based(
+                    1,
+                    u16::try_from(seq.len()).expect("len"),
+                ),
+            }),
         },
         Some(&singleton_hoisted),
         Some(&singleton_ch),
@@ -1425,7 +1433,7 @@ fn audit_polish_6_singleton_dms_and_protease_n_degron_remediation() {
     let oob_err = crate::AuditSvc::<LocalMmapStorage>::evaluate_optional_batch_and_dms(
         crate::chain_eval::BatchDmsResidues {
             batch_ref: None,
-            dms_base: None,
+            dms_frame: None,
         },
         Some(&singleton_hoisted),
         Some(&singleton_ch),

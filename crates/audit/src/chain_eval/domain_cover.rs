@@ -817,7 +817,16 @@ fn build_multidomain_fitness_outcome(inp: MultiDomainFitnessInput) -> FitnessEva
         summary.reference_accession = inp.primary_centroid_acc;
         summary.reference_pct_id = (inp.aligned_pct_id * 10.0).round() / 10.0;
         apply_fitness_effect_class_lockstep(&mut summary, inp.unanchored_guard, false);
-        FitnessEvalOutcome::scored_from_summary_with_anchor(summary, anchor)
+        if !inp.unanchored_guard.anchoring.is_explicit()
+            && summary.effect_class != Some(MutationalEffectClass::Destabilizing)
+        {
+            FitnessEvalOutcome::AbstainedUnanchoredOrtholog {
+                aligned_pct_id: inp.aligned_pct_id,
+                reference: anchor,
+            }
+        } else {
+            FitnessEvalOutcome::scored_from_summary_with_anchor(summary, anchor)
+        }
     }
 }
 
@@ -1087,6 +1096,15 @@ fn resolve_single_chain_fitness_outcome(inp: SingleChainFitnessInput<'_>) -> Fit
         };
     }
 
+    let has_violation_escalation =
+        has_ultra_err || has_core_del || inp.unanchored_guard.has_unanchored_impossible_site;
+    if !explicit_cluster && !has_violation_escalation && inp.p3d_opt.is_none() {
+        return FitnessEvalOutcome::AbstainedUnanchoredOrtholog {
+            aligned_pct_id: pref.effective_pct_id,
+            reference: pref.anchor,
+        };
+    }
+
     let mut fit = if pref.use_parent_member {
         inp.hoisted
             .evaluate_construct_relative_to_parent_glocal(mature.residues(), pref.parent_residues)
@@ -1096,9 +1114,7 @@ fn resolve_single_chain_fitness_outcome(inp: SingleChainFitnessInput<'_>) -> Fit
     };
     fit.reference_accession = pref.ref_acc;
     let has_radical_core = !explicit_cluster
-        && !inp.unanchored_guard.has_unanchored_impossible_site
-        && !has_core_del
-        && !has_ultra_err
+        && !has_violation_escalation
         && fit.delta_e_total < -1.0
         && has_parent_relative_radical_buried_core_mutation(&RadicalBuriedCoreCheck {
             mature_residues: mature.residues(),
@@ -1113,6 +1129,12 @@ fn resolve_single_chain_fitness_outcome(inp: SingleChainFitnessInput<'_>) -> Fit
         ..inp.unanchored_guard
     };
     apply_fitness_effect_class_lockstep(&mut fit, effective_guard, has_radical_core);
+    if !explicit_cluster && fit.effect_class != Some(MutationalEffectClass::Destabilizing) {
+        return FitnessEvalOutcome::AbstainedUnanchoredOrtholog {
+            aligned_pct_id: pref.effective_pct_id,
+            reference: pref.anchor,
+        };
+    }
     FitnessEvalOutcome::scored_from_summary_with_anchor(fit, pref.anchor)
 }
 

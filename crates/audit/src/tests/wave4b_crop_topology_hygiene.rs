@@ -592,6 +592,8 @@ fn wave4b_2_rescue_variants_compose_onto_recommended_crop_with_remapped_coords_a
         include_mutagenic_rescue: true,
         raw_non_titratable_cys_masked: 0,
         cropped_non_titratable_cys_masked: 0,
+        authoritative_baseline_verdict: None,
+        cleaved_mature_span: None,
         crop_decision: &crop_decision,
     });
 
@@ -669,6 +671,8 @@ fn wave4b_2_pross_aggressive_emits_distinct_panel_when_gt3_mutations_survive_cro
         include_mutagenic_rescue: true,
         raw_non_titratable_cys_masked: 0,
         cropped_non_titratable_cys_masked: 0,
+        authoritative_baseline_verdict: None,
+        cleaved_mature_span: None,
         crop_decision: &crop_decision,
     });
     assert_variant_remapped_slice(
@@ -723,6 +727,8 @@ fn wave4b_2_adrb2_membrane_tail_crop_emits_wt_cropped_core_and_egfr_sp_is_never_
         include_mutagenic_rescue: false,
         raw_non_titratable_cys_masked: 0,
         cropped_non_titratable_cys_masked: 0,
+        authoritative_baseline_verdict: None,
+        cleaved_mature_span: None,
         crop_decision: &crop_mem_decision,
     });
     let wt_crop_mem = panel_mem
@@ -781,6 +787,8 @@ fn wave4b_2_egfr_secreted_ectodomain_crop_preserves_native_sp_and_never_mutates_
         include_mutagenic_rescue: true,
         raw_non_titratable_cys_masked: 0,
         cropped_non_titratable_cys_masked: 0,
+        authoritative_baseline_verdict: None,
+        cleaved_mature_span: None,
         crop_decision: &egfr_crop_decision,
     });
     let egfr_wt = egfr_panel
@@ -855,6 +863,8 @@ fn wave4b_2_cropped_serp_colloidal_guard_blocks_precipitation_inducing_patch() {
         include_mutagenic_rescue: true,
         raw_non_titratable_cys_masked: 0,
         cropped_non_titratable_cys_masked: 0,
+        authoritative_baseline_verdict: None,
+        cleaved_mature_span: None,
         crop_decision: &crop_decision,
     });
     assert!(

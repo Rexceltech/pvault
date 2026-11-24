@@ -668,6 +668,7 @@ fn eval_composite_with_poisoned_spine(
             active_crop: &crop,
             cleavage_opts: CleavageEvalOptions::default(),
             antibody_ig_v: false,
+            topology_class: crate::chain_eval::ChainTopologyClass::Globular,
         })
         .expect("composite 3D outcome")
 }

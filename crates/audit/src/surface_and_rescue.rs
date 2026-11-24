@@ -109,6 +109,7 @@ pub(crate) struct RescueEval3dContext<'a> {
     pub(crate) fold_authority: Option<crate::crop_3d::GlobularFoldAuthority>,
     pub(crate) raw_non_titratable_cys_masked: u16,
     pub(crate) antibody_ig_v: bool,
+    pub(crate) topology_class: crate::chain_eval::ChainTopologyClass,
 }
 
 /// Cohesive borrowed MSA clade-conservation context projected onto 3D atom space for gating
@@ -1518,6 +1519,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                                 crate::linkers_orthologs::has_imgt_v_domain_framework_triad(
                                     req.construct_residues,
                                 ),
+                            topology_class: classify_crop_tm_topology(&soluble_core_crop),
                         },
                         (max_mutations, max_patches),
                     )
@@ -1669,6 +1671,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 construct_residues,
                 raw_non_titratable_cys_masked: masked_cys,
                 antibody_ig_v: ctx_3d.antibody_ig_v,
+                topology_class: ctx_3d.topology_class,
                 serp_abstention,
                 max_mutations,
             });
@@ -2232,6 +2235,7 @@ pub(crate) struct ColloidalChargeGuard {
     cur_comp: pvault_core::biophysics::AaComposition,
     masked_cys: u16,
     wt_crashes: bool,
+    wt_verdict: pvault_core::biophysics::BufferZoneVerdict,
     wt_abs_z: f32,
     wt_pi_dist: f32,
 }
@@ -2246,46 +2250,129 @@ impl ColloidalChargeGuard {
         }
         let cur_comp = pvault_core::biophysics::AaComposition::from_residues(wt_slice);
         let (wt_crashes, wt_pi, wt_z74) = evaluate_bjellqvist_ph74_state(cur_comp, masked_cys);
+        let wt_verdict = pvault_core::biophysics::classify_buffer_zone_ph74(wt_pi, wt_z74);
         Some(Self {
             cur_comp,
             masked_cys,
             wt_crashes,
+            wt_verdict,
             wt_abs_z: wt_z74.abs(),
             wt_pi_dist: (wt_pi - 7.40).abs(),
         })
     }
 
-    /// Atomically evaluates the combined effect of `subs` on a stack copy of `cur_comp`,
-    /// committing and returning `true` iff the candidate state neither pushes a pH 7.40-safe
-    /// wild-type into the precipitation zone nor reduces `|Z(7.40)|` or `|pI - 7.40|` by `> 0.01`
-    /// when wild-type already lies in the precipitation zone. Fails closed on empty `subs`.
-    pub(crate) fn try_accept_substitutions(&mut self, subs: &[(Residue, Residue)]) -> bool {
+    /// Tentatively evaluates the combined effect of `subs` on a stack copy of `cur_comp` without
+    /// mutating state, returning `Some(next_comp)` iff the candidate neither:
+    /// 1. crosses a non-`IsoelectricCrash` baseline (`Safe` or `LowNetChargeOnly`) into
+    ///    `BufferZoneVerdict::IsoelectricCrash` (`|7.40 - pI| <= 0.50` or non-finite), nor
+    /// 2. pushes a pH 7.40-safe wild-type into the precipitation/low-charge zone, nor
+    /// 3. reduces `|Z(7.40)|` or `|pI - 7.40|` by `> 0.01` when wild-type already lies in the zone.
+    #[must_use]
+    pub(crate) fn can_accept_substitutions(
+        &self,
+        subs: &[(Residue, Residue)],
+    ) -> Option<pvault_core::biophysics::AaComposition> {
         if subs.is_empty() {
-            return false;
+            return None;
         }
         let next_comp = subs
             .iter()
             .fold(self.cur_comp, |c, &(wt, tgt)| c.with_substitution(wt, tgt));
         let (cand_crashes, cand_pi, cand_z74) =
             evaluate_bjellqvist_ph74_state(next_comp, self.masked_cys);
-        let regresses = cand_crashes
-            && (!self.wt_crashes
-                || cand_z74.abs() + 0.01 < self.wt_abs_z
-                || (cand_pi - 7.40).abs() + 0.01 < self.wt_pi_dist);
-        if regresses {
-            false
-        } else {
-            self.cur_comp = next_comp;
+        let cand_verdict = pvault_core::biophysics::classify_buffer_zone_ph74(cand_pi, cand_z74);
+        let crosses_into_crash = self.wt_verdict
+            != pvault_core::biophysics::BufferZoneVerdict::IsoelectricCrash
+            && cand_verdict == pvault_core::biophysics::BufferZoneVerdict::IsoelectricCrash;
+        let regresses = crosses_into_crash
+            || (cand_crashes
+                && (!self.wt_crashes
+                    || cand_z74.abs() + 0.01 < self.wt_abs_z
+                    || (cand_pi - 7.40).abs() + 0.01 < self.wt_pi_dist));
+        (!regresses).then_some(next_comp)
+    }
+
+    #[inline]
+    pub(crate) fn commit_composition(&mut self, next_comp: pvault_core::biophysics::AaComposition) {
+        self.cur_comp = next_comp;
+    }
+
+    /// Atomically evaluates and commits `subs` on `cur_comp`.
+    #[cfg(test)]
+    pub(crate) fn try_accept_substitutions(&mut self, subs: &[(Residue, Residue)]) -> bool {
+        if let Some(next_comp) = self.can_accept_substitutions(subs) {
+            self.commit_composition(next_comp);
             true
+        } else {
+            false
         }
     }
 }
 
+#[inline]
+fn classify_crop_tm_topology(crop: &SolubleCoreCropDto) -> crate::chain_eval::ChainTopologyClass {
+    let tm_count = u8::try_from(
+        crop.topology_spans
+            .iter()
+            .filter(|s| s.kind == pvault_core::biophysics::TopologySpanKind::TransmembraneHelix)
+            .count(),
+    )
+    .unwrap_or(u8::MAX);
+    crate::chain_eval::ChainTopologyClass::classify(tm_count, false, &[])
+}
+
+/// Stack-allocated lockstep colloidal charge guard enforcing Bjellqvist pH 7.40 stability
+/// simultaneously across both a primary synthesized sequence frame (`base.span`) and an optional
+/// distinct cleaved mature core frame (`mature_biophys_span`) in $O(1)$ per candidate.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct DualSpanColloidalGuard {
+    primary: ColloidalChargeGuard,
+    secondary: Option<ColloidalChargeGuard>,
+}
+
+impl DualSpanColloidalGuard {
+    #[must_use]
+    pub(crate) fn new(
+        primary_slice: &[Residue],
+        secondary_slice: Option<&[Residue]>,
+        masked_cys: u16,
+    ) -> Option<Self> {
+        let primary = ColloidalChargeGuard::new(primary_slice, masked_cys)?;
+        let secondary = match secondary_slice {
+            Some(sec) => Some(ColloidalChargeGuard::new(sec, masked_cys)?),
+            None => None,
+        };
+        Some(Self { primary, secondary })
+    }
+
+    /// Commits `subs` to all active frame guards if and only if EVERY active guard accepts them.
+    pub(crate) fn try_accept_substitutions(&mut self, subs: &[(Residue, Residue)]) -> bool {
+        let Some(next_primary) = self.primary.can_accept_substitutions(subs) else {
+            return false;
+        };
+        let next_secondary = match self.secondary.as_ref() {
+            Some(sec) => {
+                let Some(next_sec) = sec.can_accept_substitutions(subs) else {
+                    return false;
+                };
+                Some(next_sec)
+            }
+            None => None,
+        };
+        self.primary.commit_composition(next_primary);
+        if let (Some(sec), Some(next_sec)) = (self.secondary.as_mut(), next_secondary) {
+            sec.commit_composition(next_sec);
+        }
+        true
+    }
+}
+
 /// Cumulatively filters ranked `PROSS` mutation candidates against Bjellqvist (1993) colloidal
-/// pH 7.40 precipitation/net-charge safety (`INV-D2-PROSS-COLLOIDAL-GUARD-6`,
-/// `INV-W1B-COLLOIDAL-SHARED-6`, `INV-PI-BINARY-CYS-MASK-1`) in $O(1)$ per candidate.
-pub(crate) fn filter_pross_proposals_colloidal_safe(
-    wt_slice: &[Residue],
+/// pH 7.40 precipitation/net-charge safety across `primary_slice` and optional `secondary_slice`
+/// in lockstep ($O(1)$ per candidate).
+pub(crate) fn filter_pross_proposals_colloidal_safe_dual(
+    primary_slice: &[Residue],
+    secondary_slice: Option<&[Residue]>,
     masked_cys: u16,
     ranked_proposals: &[pvault_3d::ProssRescueMutationDto],
     max_mutations: usize,
@@ -2293,7 +2380,8 @@ pub(crate) fn filter_pross_proposals_colloidal_safe(
     if ranked_proposals.is_empty() || max_mutations == 0 {
         return Vec::new();
     }
-    let Some(mut guard) = ColloidalChargeGuard::new(wt_slice, masked_cys) else {
+    let Some(mut guard) = DualSpanColloidalGuard::new(primary_slice, secondary_slice, masked_cys)
+    else {
         return Vec::new();
     };
     let mut accepted = Vec::with_capacity(max_mutations.min(ranked_proposals.len()));
@@ -2313,6 +2401,24 @@ pub(crate) fn filter_pross_proposals_colloidal_safe(
         }
     }
     accepted
+}
+
+/// Cumulatively filters ranked `PROSS` mutation candidates against Bjellqvist (1993) colloidal
+/// pH 7.40 precipitation/net-charge safety (`INV-D2-PROSS-COLLOIDAL-GUARD-6`,
+/// `INV-W1B-COLLOIDAL-SHARED-6`, `INV-PI-BINARY-CYS-MASK-1`) in $O(1)$ per candidate.
+pub(crate) fn filter_pross_proposals_colloidal_safe(
+    wt_slice: &[Residue],
+    masked_cys: u16,
+    ranked_proposals: &[pvault_3d::ProssRescueMutationDto],
+    max_mutations: usize,
+) -> Vec<pvault_3d::ProssRescueMutationDto> {
+    filter_pross_proposals_colloidal_safe_dual(
+        wt_slice,
+        None,
+        masked_cys,
+        ranked_proposals,
+        max_mutations,
+    )
 }
 
 fn parse_serp_patch_substitutions(
@@ -2336,12 +2442,11 @@ fn parse_serp_patch_substitutions(
     (count > 0).then_some((subs, count))
 }
 
-/// Cumulatively filters ranked `SERp` crystallization patches through the shared
-/// [`ColloidalChargeGuard`] (`INV-W1B-COLLOIDAL-SHARED-6`), returning `(accepted, all_blocked)`
-/// where `all_blocked == true` iff `ranked_patches` was non-empty and every candidate patch was
-/// rejected for violating pH 7.40 colloidal stability.
-pub(crate) fn filter_serp_patches_colloidal_safe(
-    wt_slice: &[Residue],
+/// Cumulatively filters ranked `SERp` crystallization patches through lockstep
+/// [`DualSpanColloidalGuard`] across `primary_slice` and optional `secondary_slice`.
+pub(crate) fn filter_serp_patches_colloidal_safe_dual(
+    primary_slice: &[Residue],
+    secondary_slice: Option<&[Residue]>,
     masked_cys: u16,
     ranked_patches: &[pvault_3d::SerpPatchDto],
     max_patches: usize,
@@ -2349,7 +2454,8 @@ pub(crate) fn filter_serp_patches_colloidal_safe(
     if ranked_patches.is_empty() || max_patches == 0 {
         return (Vec::new(), false);
     }
-    let Some(mut guard) = ColloidalChargeGuard::new(wt_slice, masked_cys) else {
+    let Some(mut guard) = DualSpanColloidalGuard::new(primary_slice, secondary_slice, masked_cys)
+    else {
         return (Vec::new(), false);
     };
     let mut accepted = Vec::with_capacity(max_patches.min(ranked_patches.len()));
@@ -2365,6 +2471,19 @@ pub(crate) fn filter_serp_patches_colloidal_safe(
     }
     let all_blocked = accepted.is_empty();
     (accepted, all_blocked)
+}
+
+/// Cumulatively filters ranked `SERp` crystallization patches through the shared
+/// [`ColloidalChargeGuard`] (`INV-W1B-COLLOIDAL-SHARED-6`), returning `(accepted, all_blocked)`
+/// where `all_blocked == true` iff `ranked_patches` was non-empty and every candidate patch was
+/// rejected for violating pH 7.40 colloidal stability.
+pub(crate) fn filter_serp_patches_colloidal_safe(
+    wt_slice: &[Residue],
+    masked_cys: u16,
+    ranked_patches: &[pvault_3d::SerpPatchDto],
+    max_patches: usize,
+) -> (Vec<pvault_3d::SerpPatchDto>, bool) {
+    filter_serp_patches_colloidal_safe_dual(wt_slice, None, masked_cys, ranked_patches, max_patches)
 }
 
 struct SerpGuardEvalInput<'a> {
@@ -2433,6 +2552,7 @@ struct ProssDepthGateInput<'a> {
     construct_residues: &'a [Residue],
     raw_non_titratable_cys_masked: u16,
     antibody_ig_v: bool,
+    topology_class: crate::chain_eval::ChainTopologyClass,
     serp_abstention: Option<SerpRescueAbstention>,
     max_mutations: usize,
 }
@@ -2461,6 +2581,16 @@ fn evaluate_pross_with_depth_gate(
     Option<String>,
 ) {
     let serp_note = format_serp_companion_clause(inp.serp_abstention);
+    if inp.topology_class.is_outer_membrane_beta_barrel() {
+        let note = format!(
+            "Outer-membrane β-barrel detected (Goldenzweig et al., 2016): lipid-facing transmembrane β-strands require hydrophobic membrane-contact surfaces unsuitable for soluble cytosolic PROSS surface solubilization{serp_note}."
+        );
+        return (
+            Vec::new(),
+            Some(ProssRescueAbstention::OuterMembraneBetaBarrel),
+            Some(note),
+        );
+    }
     if inp.antibody_ig_v {
         let note = format!(
             "Immunoglobulin variable domain detected (Goldenzweig et al., 2016): somatic hypermutation inflates CDR entropy, so unconstrained MSA-entropy PROSS mutagenesis is skipped to protect antigen-binding loops{serp_note}."
@@ -2528,6 +2658,7 @@ pub(super) struct StandaloneRescueInput<'a> {
     pub(super) intent: ConstructCompartmentIntent,
     pub(super) fold_authority: Option<crate::crop_3d::GlobularFoldAuthority>,
     pub(super) antibody_ig_v: bool,
+    pub(super) topology_class: crate::chain_eval::ChainTopologyClass,
     pub(super) precomputed_3d: Option<&'a PrecomputedCluster3d>,
     pub(super) surf_ctx: &'a Chain3dSurfaceAndContacts,
     pub(super) quaternary_interface_mask: &'a [bool],
@@ -2547,6 +2678,7 @@ pub(super) fn evaluate_standalone_3d_rescue_without_cluster(
         intent,
         fold_authority: None,
         antibody_ig_v: false,
+        topology_class: crate::chain_eval::ChainTopologyClass::Globular,
         precomputed_3d,
         surf_ctx,
         quaternary_interface_mask,
@@ -2593,13 +2725,19 @@ pub(super) fn evaluate_standalone_3d_rescue_without_cluster_with_abstention(
         // Goldschmidt et al. (2007) SERp abstains cleanly instead of proposing pseudocount mutations.
         (Vec::new(), Some(SerpRescueAbstention::OrphanNoCluster))
     };
-    let pross_abstention = if inp.antibody_ig_v {
+    let pross_abstention = if inp.topology_class.is_outer_membrane_beta_barrel() {
+        ProssRescueAbstention::OuterMembraneBetaBarrel
+    } else if inp.antibody_ig_v {
         ProssRescueAbstention::AntibodyIgV
     } else {
         ProssRescueAbstention::OrphanNoCluster
     };
     let serp_clause = format_serp_companion_clause(serp_abstention);
-    let rescue_note = if inp.antibody_ig_v {
+    let rescue_note = if inp.topology_class.is_outer_membrane_beta_barrel() {
+        format!(
+            "Outer-membrane β-barrel detected (Goldenzweig et al., 2016): lipid-facing transmembrane β-strands require hydrophobic membrane-contact surfaces unsuitable for soluble cytosolic PROSS surface solubilization{serp_clause}."
+        )
+    } else if inp.antibody_ig_v {
         format!(
             "Immunoglobulin variable domain detected (Goldenzweig et al., 2016): unconstrained PROSS mutagenesis skipped to protect CDR antigen-binding loops{serp_clause}."
         )

@@ -1343,6 +1343,7 @@ pub(super) struct SingleTemplateRescueInput<'a> {
     pub(super) surf_ctx: Chain3dSurfaceAndContacts,
     pub(super) fold_authority: Option<crate::crop_3d::GlobularFoldAuthority>,
     pub(super) antibody_ig_v: bool,
+    pub(super) topology_class: super::ChainTopologyClass,
     pub(super) hoisted_opt: Option<&'a HoistedClusterEpistasisTable>,
     pub(super) construct_slice: PolypeptideSlice<'a>,
     pub(super) query: &'a ConstructAuditQuery<'a>,
@@ -1357,6 +1358,7 @@ pub(super) fn finalize_chain_evo_3d_surface_and_rescue<S: VaultStorage>(
         surf_ctx,
         fold_authority,
         antibody_ig_v,
+        topology_class,
         hoisted_opt,
         construct_slice,
         query,
@@ -1393,6 +1395,7 @@ pub(super) fn finalize_chain_evo_3d_surface_and_rescue<S: VaultStorage>(
                     fold_authority,
                     raw_non_titratable_cys_masked: surf_ctx.raw_non_titratable_cys_masked,
                     antibody_ig_v,
+                    topology_class,
                 },
                 (8, 4),
             )
@@ -1402,6 +1405,7 @@ pub(super) fn finalize_chain_evo_3d_surface_and_rescue<S: VaultStorage>(
                     intent: query.intent,
                     fold_authority,
                     antibody_ig_v,
+                    topology_class,
                     precomputed_3d: effective_3d,
                     surf_ctx: &surf_ctx,
                     quaternary_interface_mask: quaternary_interface_mask.as_bool_slice(),
@@ -1501,6 +1505,14 @@ fn attach_variants_and_finalize_diagnostics(
             .is_none_or(|s| s.span.start_1based() == 1);
     let iface_mask_ref = FrameMaskRef::<Construct>::new(quaternary_interface_mask);
     let pocket_mask_ref = FrameMaskRef::<Construct>::new(evo_meta.cofactor_pocket_mask);
+    let authoritative_baseline_verdict = Some(chain_dto.cropped_buffer_audit.as_ref().map_or_else(
+        || chain_dto.buffer_audit.buffer_zone_verdict(),
+        IsoelectricBufferAuditDto::buffer_zone_verdict,
+    ));
+    let cleaved_mature_span = (chain_dto.cleavage_profile.cleavage_pos.is_some()
+        || chain_dto.cleavage_profile.c_cleavage_pos.is_some())
+    .then_some(chain_dto.cleavage_profile.mature_span)
+    .flatten();
     chain_dto.recommended_variants =
         synthesize_variant_panel_with_context(&VariantSynthesisContext {
             header: &chain_dto.header,
@@ -1518,6 +1530,8 @@ fn attach_variants_and_finalize_diagnostics(
             include_mutagenic_rescue: query.include_rescue,
             raw_non_titratable_cys_masked: evo_meta.raw_non_titratable_cys_masked,
             cropped_non_titratable_cys_masked: evo_meta.cropped_non_titratable_cys_masked,
+            authoritative_baseline_verdict,
+            cleaved_mature_span,
         });
 
     let raw_diags = build_mature_raw_chain_diagnostics(

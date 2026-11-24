@@ -651,7 +651,8 @@ fn pr3_cys_scrubbed_respects_cofactor_pocket_mask_and_short_low_plddt_preserves_
             include_mutagenic_rescue: true,
             raw_non_titratable_cys_masked: 0,
             cropped_non_titratable_cys_masked: 0,
-
+            authoritative_baseline_verdict: None,
+            cleaved_mature_span: None,
             crop_decision: &crate::CropDecision::NotNeeded,
         },
     );
@@ -675,13 +676,9 @@ fn pr3_cys_scrubbed_respects_cofactor_pocket_mask_and_short_low_plddt_preserves_
     let atoms100 = synthesize_compact_globular_backbone(&seq100);
     let mut plddt = vec![90u8; 100];
     // Short 10-aa low-pLDDT run (pos 21..=30, < 20 aa -> NOT emitted as Confirmed3d)
-    for p in &mut plddt[20..30] {
-        *p = 35;
-    }
+    plddt[20..30].fill(35);
     // Separate 25-aa low-pLDDT tail (pos 76..=100, >= 20 aa -> emitted as Confirmed3d)
-    for p in &mut plddt[75..100] {
-        *p = 35;
-    }
+    plddt[75..100].fill(35);
     let mut p3d_ctx = build_synthetic_precomputed_3d(&seq100, atoms100, None);
     p3d_ctx.resolved_3d.ensemble.state0.quality_q = plddt;
     let proj = crate::projection::AtomConstructProjection::build(&p3d_ctx, &seq100);
@@ -1384,6 +1381,8 @@ fn edge_case_4_trimmed_terminal_disulfide_masks_only_cropped_cys_in_wt_cropped_c
             include_mutagenic_rescue: false,
             raw_non_titratable_cys_masked: 6,
             cropped_non_titratable_cys_masked: 4,
+            authoritative_baseline_verdict: None,
+            cleaved_mature_span: None,
             crop_decision: &crop_decision,
         },
     );

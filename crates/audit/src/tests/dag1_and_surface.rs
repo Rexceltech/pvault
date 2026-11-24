@@ -476,6 +476,8 @@ fn wave2_bidirectional_projection_partial_template_and_cys_scrubbed() {
         include_mutagenic_rescue: true,
         raw_non_titratable_cys_masked: 0,
         cropped_non_titratable_cys_masked: 0,
+        authoritative_baseline_verdict: None,
+        cleaved_mature_span: None,
 
         crop_decision: &crate::CropDecision::NotNeeded,
     });
@@ -790,6 +792,7 @@ fn rm120_experimental_crystal_serp_mobility_parity_between_audit_and_overview() 
             intent: ConstructCompartmentIntent::Cytosolic,
             fold_authority: None,
             antibody_ig_v: false,
+            topology_class: crate::chain_eval::ChainTopologyClass::Globular,
             raw_non_titratable_cys_masked: surf_cached.raw_non_titratable_cys_masked,
         },
         (8, 8),
@@ -810,6 +813,7 @@ fn rm120_experimental_crystal_serp_mobility_parity_between_audit_and_overview() 
             intent: ConstructCompartmentIntent::Cytosolic,
             fold_authority: None,
             antibody_ig_v: false,
+            topology_class: crate::chain_eval::ChainTopologyClass::Globular,
             raw_non_titratable_cys_masked: 0,
         },
         (8, 8),

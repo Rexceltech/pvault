@@ -2113,26 +2113,16 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
     ) -> anyhow::Result<chain_eval::BatchAndDmsEvalOutcome> {
         let has_explicit_primary =
             !input.query.fasta_or_seq.trim().is_empty() || input.seeded_unique_member_sid.is_some();
-        let explicit_primary_cargo = has_explicit_primary
-            .then(|| {
-                input
-                    .prepared
-                    .first()
-                    .map(|p| p.cargo_chain.residues.as_slice())
-            })
+        let primary_prepared = has_explicit_primary
+            .then(|| input.prepared.first())
             .flatten();
+        let explicit_primary_cargo = primary_prepared.map(|p| p.cargo_chain.residues.as_slice());
+        let dms_frame = primary_prepared.map(|p| build_dms_construct_frame(p, primary_chain));
         let is_uniref_or_metagenomic = self.is_uniref_or_metagenomic_vault(input.query.vault_name);
         let mut outcome = Self::evaluate_optional_batch_and_dms(
             BatchDmsResidues {
                 batch_ref: explicit_primary_cargo,
-                dms_base: has_explicit_primary
-                    .then(|| {
-                        input
-                            .prepared
-                            .first()
-                            .map(|p| p.expressed_chain.residues.as_slice())
-                    })
-                    .flatten(),
+                dms_frame,
             },
             primary_hoisted,
             primary_chain,
@@ -2999,6 +2989,60 @@ fn resolve_authoritative_batch_parent(
     let (_, first_res) = parse_labeled_construct_sequence(first_raw, 0).ok()?;
     let proj = project_batch_seq_onto_centroid(h_table, &first_res);
     (proj.aligned_positions > 0).then_some(proj)
+}
+
+/// Constructs a tag-masked [`chain_eval::DmsConstructFrame`] in expressed 1-based coordinates by
+/// intersecting `prepared`'s stripped cargo span with `primary_chain.cleavage_profile.mature_span`
+/// whenever N- or C-terminal proteolytic/signal-peptide cleavage occurred (`INV-DMS-FRAME-PARITY-1`,
+/// `coherence.rs` Rule 8).
+fn build_dms_construct_frame<'a>(
+    prepared: &'a PreparedChain,
+    primary_chain: Option<&ChainViabilityDto>,
+) -> chain_eval::DmsConstructFrame<'a> {
+    let expressed = prepared.expressed_chain.residues.as_slice();
+    let expressed_len = expressed.len();
+    if expressed_len == 0 {
+        return chain_eval::DmsConstructFrame {
+            expressed_len: 0,
+            cargo_residues: &[],
+            cargo_span_expressed: None,
+        };
+    }
+    let eval_offset0 = prepared.builtin_fusion.map_or(0usize, |hit| {
+        usize::from(hit.cargo_span_1based.start_1based().saturating_sub(1))
+    });
+    let mut s0 = eval_offset0
+        .saturating_add(usize::from(prepared.cargo_offset_in_eval))
+        .min(expressed_len);
+    let mut e0 = s0
+        .saturating_add(prepared.cargo_chain.residues.len())
+        .min(expressed_len);
+    if let Some(cp) = primary_chain.map(|c| &c.cleavage_profile)
+        && (cp.cleavage_pos.is_some() || cp.c_cleavage_pos.is_some())
+        && let Some(mature_span) = cp.mature_span
+    {
+        let m_s0 = usize::from(mature_span.start_1based().saturating_sub(1)).min(expressed_len);
+        let m_e0 = usize::from(mature_span.end_1based()).min(expressed_len);
+        s0 = s0.max(m_s0);
+        e0 = e0.min(m_e0);
+    }
+    let cargo_span_expressed = (e0 > s0)
+        .then(|| {
+            let start1 = u16::try_from(s0.saturating_add(1)).ok()?;
+            let end1 = u16::try_from(e0).ok()?;
+            pvault_core::types::ConstructSpan1::from_raw_1based(start1, end1)
+        })
+        .flatten();
+    let cargo_residues = if cargo_span_expressed.is_some() {
+        &expressed[s0..e0]
+    } else {
+        &[]
+    };
+    chain_eval::DmsConstructFrame {
+        expressed_len,
+        cargo_residues,
+        cargo_span_expressed,
+    }
 }
 
 /// Re-anchors `top_defect` on every non-outlier [`BatchRankingMode::ParentAnchored`] batch entry

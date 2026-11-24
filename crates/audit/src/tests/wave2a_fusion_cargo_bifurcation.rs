@@ -276,7 +276,10 @@ fn wave2a_his6_mbp_tev_gfp_bifurcates_without_pdom_and_translates_all_coords() {
     );
     assert_eq!(ch.matched_accession.as_deref(), Some("P42212"));
     assert_eq!(ch.family_name.as_deref(), Some("GFP_Family"));
-    assert!(ch.construct_fitness.is_some());
+    assert!(
+        ch.construct_fitness.is_none(),
+        "Unanchored non-exact GFP mutant abstains from raw centroid-delta ΔE unless explicitly anchored"
+    );
 
     let expected_viol_pos = cargo_offset0 + 30;
     assert!(

@@ -70,11 +70,15 @@ fn d1_1_dms_window_and_batch_fasta_never_escalate_unanchored_wt_clade_divergence
         "INV-D1-DMS-PARENT-1: adding batch_construct_seqs must not escalate unanchored WT status"
     );
     assert!(
-        rep_plain.chains[0]
-            .construct_fitness
-            .as_ref()
-            .is_some_and(|f| f.effect_class.is_none()),
-        "INV-D1-DTO-CLEANUP-6: unanchored benign fitness must omit effect_class (None)"
+        rep_plain.chains[0].construct_fitness.is_none(),
+        "Wave 7 Lane 1A: unanchored non-destabilizing ortholog retires raw centroid-delta ΔE (construct_fitness: None)"
+    );
+    assert!(
+        rep_plain
+            .diagnostics
+            .iter()
+            .any(|d| d.code.as_str() == "EPISTASIS_FITNESS_SKIPPED"),
+        "Unanchored non-destabilizing ortholog must emit EPISTASIS_FITNESS_SKIPPED"
     );
 }
 

@@ -701,10 +701,23 @@ fn wave4a_tandem_repeat_interval_isolation_detects_second_repeat_without_double_
         "Interval-anchored repeat evaluation must detect Repeat 2 mutation at construct pos 110: {:?}",
         ch.violations
     );
-    let fit = ch.construct_fitness.as_ref().expect("construct_fitness");
     assert_eq!(
-        fit.mutated_positions, 1,
-        "Repeat 1 (WT, 0 muts) + Repeat 2 (1 mut) must report mutated_positions == 1 without double-counting"
+        ch.violations.len(),
+        1,
+        "Repeat 1 (WT, 0 viols) + Repeat 2 (1 viol at pos 110) must not double-count: {:?}",
+        ch.violations
+    );
+    assert!(
+        ch.construct_fitness.is_none(),
+        "Unanchored tandem repeat without destabilizing sabotage abstains from raw centroid-delta ΔE: {:?}",
+        ch.construct_fitness
+    );
+    assert!(
+        rep.diagnostics
+            .iter()
+            .any(|d| d.code.as_str() == "EPISTASIS_FITNESS_SKIPPED"),
+        "Must emit EPISTASIS_FITNESS_SKIPPED for unanchored multidomain ortholog: {:?}",
+        rep.diagnostics
     );
 }
 
