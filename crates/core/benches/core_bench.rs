@@ -7,7 +7,8 @@
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use pvault_core::biophysics::{
     AaComposition, BiophysicsMetric, CompiledBiophysPredicate, LinearPiPredicate, SoaBiophysView,
-    TerminusKind, eval_terminal_biophysics_packed, max_hydropathy_window_19,
+    TerminusKind, count_coiled_coils_28, count_coiled_coils_28_packed,
+    eval_terminal_biophysics_packed, mark_coiled_coil_heptad_core_mask, max_hydropathy_window_19,
 };
 use pvault_core::delta::compose_delta;
 use pvault_core::epistasis::{DEFAULT_EPISTASIS_CONTACT_CUTOFF_A, HoistedColumn3dContacts};
@@ -475,6 +476,7 @@ fn bench_biophysics(c: &mut Criterion) {
     });
 
     register_raw_seq_biophys_mixed_bench(&mut group);
+    register_coiled_coil_benches(&mut group);
     register_terminal_biophysics_benches(&mut group);
 
     register_zone_benches(&mut group);
@@ -616,6 +618,87 @@ fn register_raw_seq_biophys_mixed_bench(
                 acc = acc.wrapping_add(u64::from(bio.topology_q) + u64::from(bio.pi_q));
             }
             black_box(acc)
+        });
+    });
+}
+
+fn register_coiled_coil_benches(
+    group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
+) {
+    // Human alpha-tropomyosin (TPM1_HUMAN, P09493, 284 aa) — canonical coiled-coil positive.
+    const TPM1_284: &[u8] = concat!(
+        "MDAIKKKMQMLKLDKENALDRAEQAEADKKAAEDRSKQLEDELVSLQKKLKGTEDELDKY",
+        "SEALKDAQEKLELAEKKATDAEADVASLNRRIQLVEEELDRAQERLATALQKLEEAEKAA",
+        "DESERGMKVIESRAQKDEEKMEIQEIQLKEAKHIAEDADRKYEEVARKLVIIESDLERAE",
+        "ERAELSEGKCAELEEELKTVTNNLKSLEAQAEKYSQKEDRYEEEIKVLSDKLKEAETRAE",
+        "FAERSVTKLEKSIDDLEDELYAQKLKYKAISEELDHALNDMTSI"
+    )
+    .as_bytes();
+    // 400-aa deterministic globular negative (sperm whale myoglobin 153 aa + hen egg-white
+    // lysozyme 129 aa + human ubiquitin 76 aa + 42 aa BPTI core = 400 aa, zero coiled coils).
+    const GLOBULAR_400: &[u8] = concat!(
+        "VLSEGEWQLVLHVWAKVEADVAGHGQDILIRLFKSHPETLEKFDRFKHLKTEAEMKASED",
+        "LKKHGVTVLTALGAILKKKGHHEAELKPLAQSHATKHKIPIKYLEFISEAIIHVLHSRHP",
+        "GDFGADAQGAMNKALELFRKDIAAKYKELGYQG",
+        "KVFGRCELAAAMKRHGLDNYRGYSLGNWVCAAKFESNFNTQATNRNTDGSTDYGILQINS",
+        "RWWCNDGRTPGSRNLCNIPCSALLSSDITASVNCAKKIVSDGNGMNAWVAWRNRCKGTDV",
+        "QAWIRGCRL",
+        "MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYN",
+        "IQKESTLHLVLRLRGG",
+        "RPDFCLEPPYTGPCKARIIRYFYNAKAGLCQTFVYGGCRAKR"
+    )
+    .as_bytes();
+
+    let tpm1: Vec<Residue> = TPM1_284
+        .iter()
+        .filter_map(|&b| Residue::from_ascii(b))
+        .collect();
+    let tpm1_packed = pack_residues_5bit(&tpm1);
+    let globular: Vec<Residue> = GLOBULAR_400
+        .iter()
+        .filter_map(|&b| Residue::from_ascii(b))
+        .collect();
+    let globular_packed = pack_residues_5bit(&globular);
+
+    group.throughput(Throughput::Elements(tpm1.len() as u64));
+    group.bench_function("coiled_coil_pos_tpm1_284aa", |b| {
+        b.iter(|| black_box(count_coiled_coils_28(black_box(&tpm1))));
+    });
+    group.bench_function("coiled_coil_pos_tpm1_284aa_packed", |b| {
+        b.iter(|| {
+            black_box(count_coiled_coils_28_packed(
+                black_box(&tpm1_packed),
+                tpm1.len(),
+            ))
+        });
+    });
+    group.bench_function("coiled_coil_heptad_mask_pos_284aa", |b| {
+        let mut mask = vec![false; tpm1.len()];
+        b.iter(|| {
+            mask.fill(false);
+            mark_coiled_coil_heptad_core_mask(black_box(&tpm1), &mut mask);
+            black_box(mask[0])
+        });
+    });
+
+    group.throughput(Throughput::Elements(globular.len() as u64));
+    group.bench_function("coiled_coil_neg_globular_400aa", |b| {
+        b.iter(|| black_box(count_coiled_coils_28(black_box(&globular))));
+    });
+    group.bench_function("coiled_coil_neg_globular_400aa_packed", |b| {
+        b.iter(|| {
+            black_box(count_coiled_coils_28_packed(
+                black_box(&globular_packed),
+                globular.len(),
+            ))
+        });
+    });
+    group.bench_function("coiled_coil_heptad_mask_neg_400aa", |b| {
+        let mut mask = vec![false; globular.len()];
+        b.iter(|| {
+            mask.fill(false);
+            mark_coiled_coil_heptad_core_mask(black_box(&globular), &mut mask);
+            black_box(mask[0])
         });
     });
 }

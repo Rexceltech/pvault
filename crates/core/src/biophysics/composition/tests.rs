@@ -359,25 +359,52 @@ fn test_terminal_charge_terminus_intactness_gating_on_short_truncated_fragments(
 fn test_min_seq_len_for_coiled_coils_exact_tight_bounds() {
     use super::topology::{
         COILED_COIL_MIN_REPEAT_STEP, COILED_COIL_SHORT_WINDOW, count_coiled_coils_28,
-        count_coiled_coils_28_packed, min_seq_len_for_coiled_coils,
+        count_coiled_coils_28_packed, eval_construct_topology_packed_with_termini,
+        eval_construct_topology_residues, min_seq_len_for_coiled_coils,
     };
+    use crate::biophysics::coiled_coil_hmm::COILED_COIL_MIN_SPAN_LEN;
 
+    assert_eq!(COILED_COIL_MIN_SPAN_LEN, 14);
     assert_eq!(COILED_COIL_SHORT_WINDOW, 21);
-    assert_eq!(COILED_COIL_MIN_REPEAT_STEP, 22);
+    assert_eq!(COILED_COIL_MIN_REPEAT_STEP, 15);
     assert_eq!(min_seq_len_for_coiled_coils(0), 0);
-    assert_eq!(min_seq_len_for_coiled_coils(1), 21);
-    assert_eq!(min_seq_len_for_coiled_coils(2), 43);
-    assert_eq!(min_seq_len_for_coiled_coils(3), 65);
-    assert_eq!(min_seq_len_for_coiled_coils(255), 5609);
+    assert_eq!(min_seq_len_for_coiled_coils(1), 14);
+    assert_eq!(min_seq_len_for_coiled_coils(2), 29);
+    assert_eq!(min_seq_len_for_coiled_coils(3), 44);
+    assert_eq!(min_seq_len_for_coiled_coils(255), 3824);
 
-    // 21-aa ideal 3-heptad GCN4-like coiled coil (`L-E-E-L-K-E-K` x 3) must achieve k = 1 at len = 21..=27
+    // 14-aa ideal 2-heptad coiled coil (`L-Q-E-Q-L-Q-Q` x 2) achieves k = 1 at len = 14
+    // and eval_construct_topology_* must match count_coiled_coils_28 across len = 14..=20
+    let cc14 = parse_seq("LQEQLQQLQEQLQQ");
+    assert_eq!(cc14.len(), 14);
+    let cc14_packed = pack_residues_5bit(&cc14);
+    assert_eq!(count_coiled_coils_28(&cc14), 1);
+    assert_eq!(count_coiled_coils_28_packed(&cc14_packed, cc14.len()), 1);
+    let topo14_res = eval_construct_topology_residues(PolypeptideSlice::full_length(&cc14));
+    let topo14_pck = eval_construct_topology_packed_with_termini(
+        &cc14_packed,
+        cc14.len(),
+        SequenceTermini::BOTH_INTACT,
+    );
+    assert_eq!(topo14_res.coiled_coils, 1);
+    assert_eq!(topo14_res, topo14_pck);
+
+    // 29-aa two 14-aa coiled coils separated by a 1-aa proline breaker (`14 + 1 + 14 = 29`)
+    // witnesses exact tightness of min_seq_len_for_coiled_coils(2) = 29
+    let cc29 = parse_seq("LEQLQKELERLQQEPLEQLQKELERLQQE");
+    assert_eq!(cc29.len(), 29);
+    let cc29_packed = pack_residues_5bit(&cc29);
+    assert_eq!(count_coiled_coils_28(&cc29), 2);
+    assert_eq!(count_coiled_coils_28_packed(&cc29_packed, cc29.len()), 2);
+
+    // 21-aa ideal 3-heptad GCN4-like coiled coil (`L-E-E-L-K-E-K` x 3) achieves k = 1
     let cc21 = parse_seq("LEELKEKLEELKEKLEELKEK");
     assert_eq!(cc21.len(), 21);
     let cc21_packed = pack_residues_5bit(&cc21);
     assert_eq!(count_coiled_coils_28(&cc21), 1);
     assert_eq!(count_coiled_coils_28_packed(&cc21_packed, cc21.len()), 1);
 
-    // 43-aa two 21-aa coiled coils separated by a 1-aa proline breaker (`21 + 1 + 21 = 43`) must achieve k = 2
+    // 43-aa two 21-aa coiled coils separated by a 1-aa proline breaker (`21 + 1 + 21 = 43`) achieve k = 2
     let cc43 = parse_seq("LEELKEKLEELKEKLEELKEKPLEELKEKLEELKEKLEELKEK");
     assert_eq!(cc43.len(), 43);
     let cc43_packed = pack_residues_5bit(&cc43);

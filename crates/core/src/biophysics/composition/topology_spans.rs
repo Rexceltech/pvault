@@ -1,12 +1,13 @@
 //! 1-based construct topology span ADTs, Harbury coiled-coil oligomerization / stutter trackers,
 //! and peer-reviewed `SEG20` (Wootton & Federhen 1993) / `TOP-IDP25` (Campen et al. 2008) IDR span scanners.
 
+use super::super::coiled_coil_hmm::{
+    COILED_COIL_MIN_SPAN_LEN, visit_coiled_coil_segments_residues,
+};
 use super::super::{KYTE_DOOLITTLE_TENTHS_32, Residue};
 use super::topology::{
-    ActiveCoiledCoilWindow, COILED_COIL_SHORT_WINDOW, COILED_COIL_STUTTER_HYSTERESIS_Q8,
-    COILED_COIL_WINDOW, CoiledCoilDualWindowStepper, SEG_IDR_WINDOW, SEG20_ENTROPY_DELTA_Q10,
-    SEG20_LOG2_N, SEG20_LOW_COMPLEXITY_THRESHOLD_Q10, SEG20_MIN_CANONICAL_RESIDUES,
-    visit_hessa_tm_spans_residues,
+    SEG_IDR_WINDOW, SEG20_ENTROPY_DELTA_Q10, SEG20_LOG2_N, SEG20_LOW_COMPLEXITY_THRESHOLD_Q10,
+    SEG20_MIN_CANONICAL_RESIDUES, visit_hessa_tm_spans_residues,
 };
 use crate::types::ConstructSpan1;
 use serde::{Deserialize, Serialize};
@@ -242,69 +243,6 @@ fn push_or_merge_topology_span_with_gap(
     }
 }
 
-/// Incremental Harbury (1993) / Woolfson `LOGICOIL` `a` and `d` core residue counter
-/// across merged coiled-coil windows (`INV-CC-HARBURY-OLIGOMER-STUTTER-2`).
-#[derive(Copy, Clone, Default)]
-struct CoiledCoilCoreCounts {
-    iv_at_a: u16,
-    l_at_a: u16,
-    n_at_a: u16,
-    iv_at_d: u16,
-    l_at_d: u16,
-}
-
-impl CoiledCoilCoreCounts {
-    #[inline]
-    fn accumulate_range(
-        &mut self,
-        residues: &[Residue],
-        start_idx: usize,
-        end_idx: usize,
-        phase: usize,
-    ) {
-        let clamped_end = end_idx.min(residues.len());
-        if start_idx >= clamped_end {
-            return;
-        }
-        for (idx, &r) in residues
-            .iter()
-            .enumerate()
-            .take(clamped_end)
-            .skip(start_idx)
-        {
-            let reg = (idx + phase) % 7;
-            let code = r.as_u8() & 0x1F;
-            if reg == 0 {
-                if code == 7 || code == 17 {
-                    self.iv_at_a = self.iv_at_a.saturating_add(1);
-                } else if code == 9 {
-                    self.l_at_a = self.l_at_a.saturating_add(1);
-                } else if code == 11 {
-                    self.n_at_a = self.n_at_a.saturating_add(1);
-                }
-            } else if reg == 3 {
-                if code == 7 || code == 17 {
-                    self.iv_at_d = self.iv_at_d.saturating_add(1);
-                } else if code == 9 {
-                    self.l_at_d = self.l_at_d.saturating_add(1);
-                }
-            }
-        }
-    }
-
-    #[inline]
-    #[must_use]
-    const fn classify(self) -> CoiledCoilOligomerState {
-        if self.l_at_a > self.l_at_d && self.iv_at_d > self.iv_at_a {
-            CoiledCoilOligomerState::Tetramer
-        } else if self.iv_at_a >= 2 && self.iv_at_d >= 2 && self.n_at_a == 0 {
-            CoiledCoilOligomerState::Trimer
-        } else {
-            CoiledCoilOligomerState::ParallelDimer
-        }
-    }
-}
-
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_precision_loss,
@@ -340,130 +278,28 @@ pub(super) fn append_tm_topology_spans(
     });
 }
 
-/// Sliding dual-window (`28 aa` / `21 aa`) heptad ring + Harbury oligomer/stutter tracker for `TopologySpanKind::CoiledCoil`.
-struct CoiledCoilSpanTracker {
-    stepper: CoiledCoilDualWindowStepper,
-    active_phase: usize,
-    core_counts: CoiledCoilCoreCounts,
-}
-
-impl CoiledCoilSpanTracker {
-    const fn new() -> Self {
-        Self {
-            stepper: CoiledCoilDualWindowStepper::new(),
-            active_phase: 0,
-            core_counts: CoiledCoilCoreCounts {
-                iv_at_a: 0,
-                l_at_a: 0,
-                n_at_a: 0,
-                iv_at_d: 0,
-                l_at_d: 0,
-            },
-        }
-    }
-
-    fn emit_active(
-        &mut self,
-        residues: &[Residue],
-        active: ActiveCoiledCoilWindow,
-        window: ResidueSpan1Based,
-        spans: &mut Vec<TopologySpanDto>,
-    ) {
-        let best_phase = active.phase;
-        let denom = if active.win_len == COILED_COIL_WINDOW {
-            40.0_f32
-        } else {
-            30.0_f32
-        };
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "weighted_q8 in [3486, 20_000] is exact in IEEE-754 f32; exp(w / (denom*256)) is normalized Lupas geometric mean"
-        )]
-        let score = (((active.weighted_q8 as f32) / (denom * 256.0)).exp() * 100.0).round() / 100.0;
-        if let Some(last) = spans
-            .iter_mut()
-            .rev()
-            .find(|s| s.kind == TopologySpanKind::CoiledCoil)
-            && window.start_pos <= last.span.end_1based().saturating_add(1)
-        {
-            if active.win_len == COILED_COIL_WINDOW
-                && best_phase != self.active_phase
-                && active.weighted_q8
-                    >= self.stepper.weighted_28_at_phase(self.active_phase)
-                        + COILED_COIL_STUTTER_HYSTERESIS_Q8
-            {
-                last.heptad_stutters = Some(last.heptad_stutters.unwrap_or(0).saturating_add(1));
-                self.active_phase = best_phase;
-            }
-            let old_start = last.span.start_1based();
-            let new_start = old_start.min(window.start_pos);
-            let prev_end_idx = usize::from(last.span.end_1based());
-            let new_end = last.span.end_1based().max(window.end_pos);
-            if let Some(merged) = ConstructSpan1::from_raw_1based(new_start, new_end) {
-                last.span = merged;
-            }
-            if new_start < old_start {
-                self.core_counts.accumulate_range(
-                    residues,
-                    usize::from(new_start.saturating_sub(1)),
-                    usize::from(old_start.saturating_sub(1)),
-                    self.active_phase,
-                );
-            }
-            if usize::from(new_end) > prev_end_idx {
-                self.core_counts.accumulate_range(
-                    residues,
-                    prev_end_idx,
-                    usize::from(new_end),
-                    self.active_phase,
-                );
-            }
-            if score > last.peak_score {
-                last.peak_score = score;
-            }
-            last.oligomer_state = Some(self.core_counts.classify());
-        } else if let Some(span) = window.to_span1() {
-            self.active_phase = best_phase;
-            self.core_counts = CoiledCoilCoreCounts::default();
-            self.core_counts.accumulate_range(
-                residues,
-                usize::from(window.start_pos.saturating_sub(1)),
-                usize::from(window.end_pos),
-                best_phase,
-            );
-            spans.push(TopologySpanDto {
-                kind: TopologySpanKind::CoiledCoil,
-                span,
-                peak_score: score,
-                provenance: None,
-                oligomer_state: Some(self.core_counts.classify()),
-                heptad_stutters: Some(0),
-            });
-        }
-    }
-}
-
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "seq_len_u16: u16 bounds idx + 1 <= u16::MAX across the slice"
-)]
 pub(super) fn append_coiled_coil_topology_spans(
     residues: &[Residue],
     seq_len_u16: u16,
     spans: &mut Vec<TopologySpanDto>,
 ) {
     let seq_len = usize::from(seq_len_u16).min(residues.len());
-    if seq_len < COILED_COIL_SHORT_WINDOW {
+    if seq_len < COILED_COIL_MIN_SPAN_LEN {
         return;
     }
-    let mut tracker = CoiledCoilSpanTracker::new();
-    for (idx, &r) in residues[..seq_len].iter().enumerate() {
-        if let Some(active) = tracker.stepper.step(r.as_u8()) {
-            let window =
-                ResidueSpan1Based::new((idx + 2 - active.win_len) as u16, (idx + 1) as u16);
-            tracker.emit_active(residues, active, window, spans);
+    visit_coiled_coil_segments_residues(&residues[..seq_len], |seg| {
+        if let Some(span) = seg.to_construct_span1(seq_len_u16) {
+            let peak_score = (seg.peak_posterior * 100.0).round() / 100.0;
+            spans.push(TopologySpanDto {
+                kind: TopologySpanKind::CoiledCoil,
+                span,
+                peak_score,
+                provenance: None,
+                oligomer_state: seg.oligomer_state,
+                heptad_stutters: Some(seg.heptad_stutters),
+            });
         }
-    }
+    });
 }
 
 /// Campen et al. (2008) `TOP-IDP` / Uversky charge-hydropathy intrinsic disorder propensity weights
@@ -689,9 +525,9 @@ pub(super) fn trim_coiled_coil_terminal_pg_overhangs(
 ) {
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "COILED_COIL_WINDOW == 28 fits in u16"
+        reason = "COILED_COIL_MIN_SPAN_LEN == 14 fits in u16"
     )]
-    let min_cc_len = COILED_COIL_WINDOW as u16;
+    let min_cc_len = COILED_COIL_MIN_SPAN_LEN as u16;
     for span in spans
         .iter_mut()
         .filter(|s| s.kind == TopologySpanKind::CoiledCoil)
