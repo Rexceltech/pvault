@@ -63,6 +63,64 @@ pub const POTTS_MIN_COL_OCCUPANCY: f32 = 0.50;
 /// Strict SPD Cholesky pivot threshold (`1e-10`).
 const POTTS_CHOLESKY_PIVOT_EPS: f64 = 1e-10;
 
+/// Canonical Hopf et al. (2017) *Nat. Biotechnol.* 35:128 (`EVmutation` / `plmc`) & Ekeberg et al.
+/// (2013) *PRE* 87:012707 `L2` local-field regularization weight (`lambda_h = 0.01`).
+pub const PLMDCA_LAMBDA_H: f64 = 0.01;
+
+/// Canonical Hopf et al. (2017) *Nat. Biotechnol.* 35:128 (`EVmutation` / `plmc`) per-neighbor `L2`
+/// coupling regularization coefficient (`lambda_J = 0.10 * (K - 1)` on `||J||_F^2`, exact equivalent
+/// of `plmc`'s `0.5 * lambda_e * ||J||_F^2` with `lambda_e = 0.2 * (K - 1)`).
+pub const PLMDCA_LAMBDA_J_PER_COL: f64 = 0.10;
+
+/// L-BFGS history window (`m = 5` curvature pairs, Nocedal 1980).
+const PLMDCA_LBFGS_HISTORY: usize = 5;
+
+/// Hard upper bound on per-site L-BFGS iterations guaranteeing bounded CPU latency at `K <= 256`.
+const PLMDCA_MAX_LBFGS_ITERS: usize = 40;
+
+/// Relative gradient L2 convergence tolerance (`||g|| <= 1e-3 * max(1.0, ||g0||)`).
+const PLMDCA_GRAD_TOL: f64 = 1e-3;
+
+/// Maximum global helper threads permitted across concurrent `plmDCA` solves on native targets.
+#[cfg(not(target_arch = "wasm32"))]
+const PLMDCA_MAX_GLOBAL_WORKERS: usize = 16;
+
+/// Closed, niche-optimized Potts direct-coupling statistical estimator kind (`1 byte`, non-zero niche).
+///
+/// Enforces a hard compile-time & runtime separation between contact-only mean-field Gaussian
+/// precision inversion (`ContactMfDca`) and generative $L_2$-regularized pseudolikelihood
+/// (`GenerativePlmDca`) so omitted diagonal Onsager terms in `mfDCA` can never leak into
+/// mutational $\Delta H(\sigma)$ scoring.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PottsEstimatorKind {
+    /// Contact-only Gaussian / mean-field precision inverse (`PrimalCholesky` / `DualWoodbury`,
+    /// Morcos et al. 2011; Baldassi et al. 2014). Valid for $F_{ij}^{\text{APC}}$ contacts and
+    /// pairwise double-mutant cycles $\Delta J$; strictly barred from mutational $\Delta H(\sigma)$.
+    ContactMfDca = 1,
+    /// Generative asymmetric $L_2$-regularized pseudolikelihood Potts model (`AsymmetricPlmDca`,
+    /// Ekeberg et al. 2013 *PRE* 87:012707; Hopf et al. 2017 *Nat. Biotechnol.* 35:128).
+    /// Valid for $F_{ij}^{\text{APC}}$ contacts, generative mutational $\Delta H(\sigma)$, and $\Delta J$.
+    GenerativePlmDca = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<PottsEstimatorKind>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<PottsEstimatorKind>>() == 1);
+
+/// Closed, niche-optimized mutational scoring capability of a solved Potts model (`1 byte`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PottsModelCapability {
+    /// Direct contact prediction ($F_{ij}^{\text{APC}}$) and pairwise $\Delta J$ only;
+    /// single-mutant and full-Hamiltonian $\Delta H(\sigma)$ abstain cleanly (`0.0`).
+    ContactsOnly = 1,
+    /// Full 21-state generative Potts Hamiltonian ($F_{ij}^{\text{APC}}$, $\Delta H(\sigma)$, and $\Delta J$).
+    GenerativeFitnessAndContacts = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<PottsModelCapability>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<PottsModelCapability>>() == 1);
+
 /// Column selection scope for bounded CPU Potts (`mfDCA` / `GaussDCA`) direct-coupling inference.
 ///
 /// Uses validated [`CentroidColSpan1`] so inverted domain intervals are unrepresentable by type.
@@ -156,17 +214,19 @@ pub enum PottsSolverRegime {
     AbstainedTooManyActiveCols = 2,
     /// Abstained: invalid $\lambda \notin [0.01, 1.0)$ or non-positive/non-finite Cholesky pivot.
     AbstainedSingular = 3,
-    /// Solved via direct $D \times D$ ($D = 20 K$) SPD Cholesky factorization $L L^T = \tilde{C}$.
+    /// Solved via direct $D \times D$ ($D = 20 K$) SPD Cholesky factorization $L L^T = \tilde{C}$ (contact-only `mfDCA`).
     PrimalCholesky = 4,
-    /// Solved via mathematically equivalent $R \times R$ ($R = M_{\text{unique}} + 1$) Dual Woodbury identity.
+    /// Solved via mathematically equivalent $R \times R$ ($R = M_{\text{unique}} + 1$) Dual Woodbury identity (contact-only `mfDCA`).
     DualWoodbury = 5,
+    /// Solved via canonical 21-state asymmetric $L_2$-regularized pseudolikelihood (`plmDCA`, Ekeberg 2013; Hopf 2017).
+    AsymmetricPlmDca = 6,
 }
 
 const _: () = assert!(core::mem::size_of::<PottsSolverRegime>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<PottsSolverRegime>>() == 1);
 
 impl PottsSolverRegime {
-    /// Decodes a `PVEP` v4 wire discriminant byte (`1..=5`) fail-closed.
+    /// Decodes a `PVEP` v5 wire discriminant byte (`1..=6`) fail-closed.
     #[inline]
     #[must_use]
     pub const fn from_u8(v: u8) -> Option<Self> {
@@ -176,15 +236,33 @@ impl PottsSolverRegime {
             3 => Some(Self::AbstainedSingular),
             4 => Some(Self::PrimalCholesky),
             5 => Some(Self::DualWoodbury),
+            6 => Some(Self::AsymmetricPlmDca),
             _ => None,
         }
     }
 
-    /// Returns `true` iff this regime represents a solved Potts model (`PrimalCholesky` or `DualWoodbury`).
+    /// Returns `true` iff this regime represents a solved Potts model
+    /// (`PrimalCholesky`, `DualWoodbury`, or `AsymmetricPlmDca`).
     #[inline]
     #[must_use]
     pub const fn is_solved(self) -> bool {
-        matches!(self, Self::PrimalCholesky | Self::DualWoodbury)
+        matches!(
+            self,
+            Self::PrimalCholesky | Self::DualWoodbury | Self::AsymmetricPlmDca
+        )
+    }
+
+    /// Maps a solved regime to its closed [`PottsEstimatorKind`], returning `None` when abstained.
+    #[inline]
+    #[must_use]
+    pub const fn estimator_kind(self) -> Option<PottsEstimatorKind> {
+        match self {
+            Self::PrimalCholesky | Self::DualWoodbury => Some(PottsEstimatorKind::ContactMfDca),
+            Self::AsymmetricPlmDca => Some(PottsEstimatorKind::GenerativePlmDca),
+            Self::AbstainedLowNeff | Self::AbstainedTooManyActiveCols | Self::AbstainedSingular => {
+                None
+            }
+        }
     }
 
     /// Returns the canonical lowercase `snake_case` wire name.
@@ -197,21 +275,24 @@ impl PottsSolverRegime {
             Self::AbstainedSingular => "abstained_singular",
             Self::PrimalCholesky => "primal_cholesky",
             Self::DualWoodbury => "dual_woodbury",
+            Self::AsymmetricPlmDca => "asymmetric_plmdca",
         }
     }
 }
 
-/// Solver linear-algebra backend dispatch policy (`1 byte`, non-zero niche).
+/// Solver estimator & linear-algebra backend dispatch policy (`1 byte`, non-zero niche).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum PottsSolverBackend {
-    /// Selects `DualWoodbury` iff $R < \frac{2}{3} D$, else `PrimalCholesky`.
+    /// Default generative estimator: canonical 21-state asymmetric $L_2$-regularized `plmDCA`.
     #[default]
     Auto = 1,
-    /// Forces primal $D \times D$ Cholesky inversion (differential verification & `PVEP` replay).
+    /// Forces contact-only primal $D \times D$ `mfDCA` Cholesky inversion (`K <= 64`, `ContactsOnly`).
     ForcePrimalCholesky = 2,
-    /// Forces dual $R \times R$ Woodbury inversion (differential verification & `PVEP` replay).
+    /// Forces contact-only dual $R \times R$ `mfDCA` Woodbury inversion (`K <= 256`, `ContactsOnly`).
     ForceDualWoodbury = 3,
+    /// Explicitly forces generative 21-state asymmetric $L_2$-regularized `plmDCA` (`K <= 256`).
+    ForcePlmDca = 4,
 }
 
 const _: () = assert!(core::mem::size_of::<Option<PottsSolverBackend>>() == 1);
@@ -256,6 +337,9 @@ pub struct PottsDirectCouplingPair {
 /// - `FactoredWoodbury`: compacted zero-sum Woodbury basis $\tilde{Y}^T$ (`D_eff * r_stride` `f32`,
 ///   with `r_stride = r_dim.next_multiple_of(8)`), eliminating the `156 MiB` dense $O(K^2 \cdot 400)$
 ///   allocation at `K <= 256` while preserving exact $J_{uv}^{\text{ZS}}(a, b) = \langle \tilde{Y}^T_{u,a}, \tilde{Y}^T_{v,b} \rangle$.
+/// - `CompactUpperCsr`: flat 1D CSR upper-triangle 21-state zero-sum coupling slab for
+///   `AsymmetricPlmDca`, exploiting exact `L2` symmetry of unobserved states per column
+///   (`c_u <= 21`, stride `POTTS_ALPHABET_Q = 21` including gap state `20`) for $O(1)$ lookup.
 #[derive(Clone, Debug, PartialEq)]
 enum PottsCouplingStorage {
     DenseUpper(Vec<f32>),
@@ -267,13 +351,23 @@ enum PottsCouplingStorage {
         /// Flat `n_basis_rows * r_stride` `f32` zero-sum-centered basis (tail padding strictly `0.0`).
         yt_zs: Vec<f32>,
     },
+    CompactUpperCsr {
+        /// Flat `[slot * 21 + state] -> local_class` (`0..col_classes[slot]`, state `20` = gap).
+        state_to_class: Vec<u8>,
+        /// Number of distinct compacted states per active column (`1..=21`, length `K`).
+        col_classes: Vec<u8>,
+        /// Flat 1D CSR prefix offsets (`len = n_pairs + 1`) into `data`.
+        pair_offsets: Vec<u32>,
+        /// Contiguous `f32` upper-triangle coupling blocks (`c_u * c_v` entries per pair `u < v`).
+        data: Vec<f32>,
+    },
 }
 
 /// Compact, flat-1D zero-sum-gauge Potts direct-coupling model (`INV-POTTS-MFDCA-1..5`,
 /// `INV-POTTS-256-FACTORED-1`).
 ///
-/// Stores strictly contiguous 1D slabs (`fields_zs`, `PottsCouplingStorage`, `frob_raw`, `frob_apc`)
-/// with zero jagged `Vec<Vec<T>>` allocations.
+/// Stores strictly contiguous 1D slabs (`fields_zs`, `fields_gap_zs`, `PottsCouplingStorage`,
+/// `frob_raw`, `frob_apc`) with zero jagged `Vec<Vec<T>>` allocations.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PottsDirectCouplingModel {
     regime: PottsSolverRegime,
@@ -281,17 +375,36 @@ pub struct PottsDirectCouplingModel {
     active_cols: Vec<u16>,
     col_to_active: Vec<u16>,
     fields_zs: Vec<[f32; POTTS_NON_GAP_STATES]>,
+    /// 21st-state (gap) zero-sum local field `h_i^ZS21(20)` for `AsymmetricPlmDca` (`len == K`),
+    /// or empty for 20-state `ContactMfDca`.
+    fields_gap_zs: Vec<f32>,
     storage: PottsCouplingStorage,
     frob_raw: Vec<f32>,
     frob_apc: Vec<f32>,
 }
 
+/// Closed per-active-site WT residue state distinguishing genuine alignment deletions (`Gap`,
+/// Potts state `20`) from ambiguous non-canonical codes (`B, Z, J, U, O, X`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum PottsWtSiteState {
+    /// Canonical amino acid `0..20`.
+    Canonical(u8),
+    /// Genuine WT alignment gap (`wt_at_col[col] == None`, Potts state `20`).
+    Gap,
+    /// Ambiguous/non-canonical WT code (`Some(B|Z|J|U|O|X)`) excluded from coupling sums.
+    Ambiguous,
+}
+
 /// Hoisted per-WT Potts Hamiltonian context enabling $O(1)$ single-mutant $\Delta H$ and
-/// $O(d \cdot R)$ multi-mutant $\Delta H$ / $\Delta J$ evaluation (`INV-POTTS-BILINEAR-DELT-J-3`).
+/// $O(d^2)$ / $O(d \cdot R)$ multi-mutant $\Delta H$ / $\Delta J$ evaluation (`INV-POTTS-BILINEAR-DELT-J-3`).
+///
+/// Enforces [`PottsModelCapability`]: contact-only `mfDCA` models construct a `ContactsOnly`
+/// context that strictly abstains (`0.0`) on mutational $\Delta H(\sigma)$.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HoistedPottsWtContext {
-    /// Canonical `0..20` WT amino acid per active Potts slot (`None` if unaligned or non-canonical).
-    wt_aa: Vec<Option<u8>>,
+    capability: PottsModelCapability,
+    /// Per-active-slot WT residue state (`Canonical(0..20)`, `Gap`, or `Ambiguous`).
+    wt_state: Vec<PottsWtSiteState>,
     /// Precomputed single-mutant full-Potts Hamiltonian shifts `Delta H_single(u: wt -> a)` in `nats`.
     single_delta_h_nats: Vec<[f32; POTTS_NON_GAP_STATES]>,
 }
@@ -335,11 +448,45 @@ const fn is_valid_potts_lambda(lambda: f32) -> bool {
 }
 
 impl PottsDirectCouplingModel {
-    /// Returns the solver regime (`PrimalCholesky` or `DualWoodbury`).
+    /// Returns the solver regime (`PrimalCholesky`, `DualWoodbury`, or `AsymmetricPlmDca`).
     #[inline]
     #[must_use]
     pub const fn regime(&self) -> PottsSolverRegime {
         self.regime
+    }
+
+    /// Returns the closed statistical estimator kind (`ContactMfDca` vs `GenerativePlmDca`).
+    #[inline]
+    #[must_use]
+    pub const fn estimator_kind(&self) -> PottsEstimatorKind {
+        match self.regime {
+            PottsSolverRegime::AsymmetricPlmDca => PottsEstimatorKind::GenerativePlmDca,
+            PottsSolverRegime::PrimalCholesky
+            | PottsSolverRegime::DualWoodbury
+            | PottsSolverRegime::AbstainedLowNeff
+            | PottsSolverRegime::AbstainedTooManyActiveCols
+            | PottsSolverRegime::AbstainedSingular => PottsEstimatorKind::ContactMfDca,
+        }
+    }
+
+    /// Returns the closed mutational scoring capability (`ContactsOnly` vs `GenerativeFitnessAndContacts`).
+    #[inline]
+    #[must_use]
+    pub const fn capability(&self) -> PottsModelCapability {
+        match self.estimator_kind() {
+            PottsEstimatorKind::ContactMfDca => PottsModelCapability::ContactsOnly,
+            PottsEstimatorKind::GenerativePlmDca => {
+                PottsModelCapability::GenerativeFitnessAndContacts
+            }
+        }
+    }
+
+    /// Returns the 21st-state (gap) zero-sum local field `h_i^ZS21(20)` in `nats` for active slot `slot`
+    /// (`0.0` for 20-state `ContactMfDca` or out-of-bounds slot).
+    #[inline]
+    #[must_use]
+    pub fn field_gap_zs(&self, slot: usize) -> f32 {
+        self.fields_gap_zs.get(slot).copied().unwrap_or(0.0)
     }
 
     /// Returns the pseudocount shrinkage weight $\lambda \in [0.01, 1.0)$.
@@ -385,6 +532,57 @@ impl PottsDirectCouplingModel {
         self.coupling_entry_by_slot(u, aa_a, v, aa_b)
     }
 
+    /// Returns the symmetric 21-state zero-sum coupling $J_{ab}^{\text{ZS}}(\text{state}_a, \text{state}_b)$
+    /// in `nats` where `0..20` are canonical AAs and `20` is gap (`0.0` if inactive, diagonal,
+    /// out-of-range state `>= 21`, or gap state `20` on 20-state `ContactMfDca`).
+    #[inline]
+    #[must_use]
+    pub fn coupling_entry_21(
+        &self,
+        col_a: usize,
+        state_a: usize,
+        col_b: usize,
+        state_b: usize,
+    ) -> f32 {
+        if col_a == col_b || state_a >= POTTS_ALPHABET_Q || state_b >= POTTS_ALPHABET_Q {
+            return 0.0;
+        }
+        let (Some(u), Some(v)) = (self.active_slot(col_a), self.active_slot(col_b)) else {
+            return 0.0;
+        };
+        self.coupling_entry_21_by_slot(u, state_a, v, state_b)
+    }
+
+    #[inline]
+    fn coupling_entry_21_by_slot(&self, u: usize, state_a: usize, v: usize, state_b: usize) -> f32 {
+        if state_a < POTTS_NON_GAP_STATES && state_b < POTTS_NON_GAP_STATES {
+            return self.coupling_entry_by_slot(u, state_a, v, state_b);
+        }
+        match &self.storage {
+            PottsCouplingStorage::CompactUpperCsr {
+                state_to_class,
+                col_classes,
+                pair_offsets,
+                data,
+            } => {
+                let k = self.active_cols.len();
+                let (lo, hi, s_lo, s_hi) = if u < v {
+                    (u, v, state_a, state_b)
+                } else {
+                    (v, u, state_b, state_a)
+                };
+                let c_lo = usize::from(state_to_class[lo * POTTS_ALPHABET_Q + s_lo]);
+                let c_hi = usize::from(state_to_class[hi * POTTS_ALPHABET_Q + s_hi]);
+                let n_hi = usize::from(col_classes[hi]);
+                let base = pair_offsets[upper_pair_index(lo, hi, k)] as usize;
+                data.get(base + c_lo * n_hi + c_hi).copied().unwrap_or(0.0)
+            }
+            PottsCouplingStorage::DenseUpper(_) | PottsCouplingStorage::FactoredWoodbury { .. } => {
+                0.0
+            }
+        }
+    }
+
     #[inline]
     #[expect(
         clippy::cast_possible_truncation,
@@ -416,6 +614,24 @@ impl PottsDirectCouplingModel {
                 let sb = &yt_zs[row_b * *r_stride..row_b * *r_stride + *r_dim];
                 let val = dot_f32_as_f64(sa, sb) as f32;
                 if val.is_finite() { val } else { 0.0 }
+            }
+            PottsCouplingStorage::CompactUpperCsr {
+                state_to_class,
+                col_classes,
+                pair_offsets,
+                data,
+            } => {
+                let k = self.active_cols.len();
+                let (lo, hi, a_lo, a_hi) = if u < v {
+                    (u, v, aa_a, aa_b)
+                } else {
+                    (v, u, aa_b, aa_a)
+                };
+                let c_lo = usize::from(state_to_class[lo * POTTS_ALPHABET_Q + a_lo]);
+                let c_hi = usize::from(state_to_class[hi * POTTS_ALPHABET_Q + a_hi]);
+                let n_hi = usize::from(col_classes[hi]);
+                let base = pair_offsets[upper_pair_index(lo, hi, k)] as usize;
+                data.get(base + c_lo * n_hi + c_hi).copied().unwrap_or(0.0)
             }
         }
     }
@@ -556,6 +772,14 @@ impl PottsDirectCouplingModel {
                 let delta = acc as f32;
                 if delta.is_finite() { delta } else { 0.0 }
             }
+            PottsCouplingStorage::CompactUpperCsr { .. } => {
+                let j_mm = f64::from(self.coupling_entry_by_slot(u, ma, v, mb));
+                let j_wm = f64::from(self.coupling_entry_by_slot(u, wa, v, mb));
+                let j_mw = f64::from(self.coupling_entry_by_slot(u, ma, v, wb));
+                let j_ww = f64::from(self.coupling_entry_by_slot(u, wa, v, wb));
+                let delta = ((j_mm - j_wm) - (j_mw - j_ww)) as f32;
+                if delta.is_finite() { delta } else { 0.0 }
+            }
         }
     }
 
@@ -615,14 +839,80 @@ impl PottsDirectCouplingModel {
         clippy::cast_possible_truncation,
         reason = "Accumulated pairwise Potts double-mutant cycle energy fits cleanly in f32"
     )]
+    fn multi_mutant_delta_j_factored(
+        &self,
+        active_muts: &[(usize, usize, usize)],
+        r_dim: usize,
+        r_stride: usize,
+        state_to_row: &[u32],
+        yt_zs: &[f32],
+    ) -> f32 {
+        if active_muts.len() == 2 {
+            let (u0, w0, m0) = active_muts[0];
+            let (u1, w1, m1) = active_muts[1];
+            if u0 == u1 || w0 == m0 || w1 == m1 {
+                return 0.0;
+            }
+            return self.double_mutant_cycle_delta_j_slots(u0, w0, m0, u1, w1, m1);
+        }
+        // Exact O(d * R) bilinear identity with zero heap allocation on the hot path
+        // (`r_dim <= 1025`) and exact heap fallback when `r_dim > 1025` (zero truncation):
+        // sum_{p < q} <delta_p, delta_q> = 0.5 * (||sum_p delta_p||^2 - sum_p ||delta_p||^2).
+        let mut stack_buf = [0.0f64; MAX_EPISTASIS_SAMPLED_ROWS + 1];
+        let mut heap_buf = Vec::new();
+        let sum_delta: &mut [f64] = if r_dim <= stack_buf.len() {
+            &mut stack_buf[..r_dim]
+        } else {
+            heap_buf.resize(r_dim, 0.0);
+            &mut heap_buf
+        };
+        let mut sum_norm_sq = 0.0f64;
+        for &(slot, wa, ma) in active_muts {
+            if wa == ma {
+                continue;
+            }
+            let rm = state_to_row[slot * POTTS_NON_GAP_STATES + ma] as usize;
+            let rw = state_to_row[slot * POTTS_NON_GAP_STATES + wa] as usize;
+            if rm == rw {
+                continue;
+            }
+            let m_row = &yt_zs[rm * r_stride..rm * r_stride + r_dim];
+            let w_row = &yt_zs[rw * r_stride..rw * r_stride + r_dim];
+            for ((dst, &m_val), &w_val) in sum_delta.iter_mut().zip(m_row.iter()).zip(w_row.iter())
+            {
+                let d = f64::from(m_val) - f64::from(w_val);
+                *dst += d;
+                sum_norm_sq += d * d;
+            }
+        }
+        let total_norm_sq = dot_f64(sum_delta, sum_delta);
+        let out = (0.5 * (total_norm_sq - sum_norm_sq)) as f32;
+        if out.is_finite() { out } else { 0.0 }
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Accumulated pairwise Potts double-mutant cycle energy fits cleanly in f32"
+    )]
     fn multi_mutant_delta_j_from_slots(&self, active_muts: &[(usize, usize, usize)]) -> f32 {
         let valid_count = active_muts.iter().filter(|&&(.., wa, ma)| wa != ma).count();
         if valid_count < 2 {
             return 0.0;
         }
         match &self.storage {
-            PottsCouplingStorage::DenseUpper(slab) => {
-                let k = self.active_cols.len();
+            PottsCouplingStorage::FactoredWoodbury {
+                r_dim,
+                r_stride,
+                state_to_row,
+                yt_zs,
+            } => self.multi_mutant_delta_j_factored(
+                active_muts,
+                *r_dim,
+                *r_stride,
+                state_to_row,
+                yt_zs,
+            ),
+            PottsCouplingStorage::DenseUpper(_) | PottsCouplingStorage::CompactUpperCsr { .. } => {
                 let mut total = 0.0f64;
                 for (p, &(slot_a, wa, ma)) in active_muts.iter().enumerate() {
                     if wa == ma {
@@ -632,113 +922,58 @@ impl PottsDirectCouplingModel {
                         if wb == mb || slot_a == slot_b {
                             continue;
                         }
-                        let (lo, hi, w_lo, m_lo, w_hi, m_hi) = if slot_a < slot_b {
-                            (slot_a, slot_b, wa, ma, wb, mb)
-                        } else {
-                            (slot_b, slot_a, wb, mb, wa, ma)
-                        };
-                        let base = upper_pair_index(lo, hi, k) * POTTS_BLOCK_LEN;
-                        let block = &slab[base..base + POTTS_BLOCK_LEN];
-                        let j_mm = f64::from(block[m_lo * POTTS_NON_GAP_STATES + m_hi]);
-                        let j_wm = f64::from(block[w_lo * POTTS_NON_GAP_STATES + m_hi]);
-                        let j_mw = f64::from(block[m_lo * POTTS_NON_GAP_STATES + w_hi]);
-                        let j_ww = f64::from(block[w_lo * POTTS_NON_GAP_STATES + w_hi]);
+                        let j_mm = f64::from(self.coupling_entry_by_slot(slot_a, ma, slot_b, mb));
+                        let j_wm = f64::from(self.coupling_entry_by_slot(slot_a, wa, slot_b, mb));
+                        let j_mw = f64::from(self.coupling_entry_by_slot(slot_a, ma, slot_b, wb));
+                        let j_ww = f64::from(self.coupling_entry_by_slot(slot_a, wa, slot_b, wb));
                         total += (j_mm - j_wm) - (j_mw - j_ww);
                     }
                 }
                 let out = total as f32;
                 if out.is_finite() { out } else { 0.0 }
             }
-            PottsCouplingStorage::FactoredWoodbury {
-                r_dim,
-                r_stride,
-                state_to_row,
-                yt_zs,
-            } => {
-                if active_muts.len() == 2 {
-                    let (u0, w0, m0) = active_muts[0];
-                    let (u1, w1, m1) = active_muts[1];
-                    if u0 == u1 || w0 == m0 || w1 == m1 {
-                        return 0.0;
-                    }
-                    return self.double_mutant_cycle_delta_j_slots(u0, w0, m0, u1, w1, m1);
-                }
-                // Exact O(d * R) bilinear identity with zero heap allocation on the hot path
-                // (`r_dim <= 1025`) and exact heap fallback when `r_dim > 1025` (zero truncation):
-                // sum_{p < q} <delta_p, delta_q> = 0.5 * (||sum_p delta_p||^2 - sum_p ||delta_p||^2).
-                let r_len = *r_dim;
-                let mut stack_buf = [0.0f64; MAX_EPISTASIS_SAMPLED_ROWS + 1];
-                let mut heap_buf = Vec::new();
-                let sum_delta: &mut [f64] = if r_len <= stack_buf.len() {
-                    &mut stack_buf[..r_len]
-                } else {
-                    heap_buf.resize(r_len, 0.0);
-                    &mut heap_buf
-                };
-                let mut sum_norm_sq = 0.0f64;
-                for &(slot, wa, ma) in active_muts {
-                    if wa == ma {
-                        continue;
-                    }
-                    let rm = state_to_row[slot * POTTS_NON_GAP_STATES + ma] as usize;
-                    let rw = state_to_row[slot * POTTS_NON_GAP_STATES + wa] as usize;
-                    if rm == rw {
-                        continue;
-                    }
-                    let m_row = &yt_zs[rm * *r_stride..rm * *r_stride + r_len];
-                    let w_row = &yt_zs[rw * *r_stride..rw * *r_stride + r_len];
-                    for ((dst, &m_val), &w_val) in
-                        sum_delta.iter_mut().zip(m_row.iter()).zip(w_row.iter())
-                    {
-                        let d = f64::from(m_val) - f64::from(w_val);
-                        *dst += d;
-                        sum_norm_sq += d * d;
-                    }
-                }
-                let total_norm_sq = dot_f64(sum_delta, sum_delta);
-                let out = (0.5 * (total_norm_sq - sum_norm_sq)) as f32;
-                if out.is_finite() { out } else { 0.0 }
-            }
         }
     }
 
     /// Prepares a hoisted WT Potts Hamiltonian context for `O(1)` single-mutant $\Delta H$ and
-    /// `O(d * R)` multi-mutant $\Delta H$ evaluation (`INV-POTTS-BILINEAR-DELT-J-3`).
+    /// `O(d^2)` / `O(d * R)` multi-mutant $\Delta H$ evaluation (`INV-POTTS-BILINEAR-DELT-J-3`).
+    ///
+    /// Strictly enforces [`PottsModelCapability`]: contact-only `mfDCA` models return a
+    /// `ContactsOnly` context whose mutational $\Delta H$ abstains (`0.0`). For 21-state
+    /// `AsymmetricPlmDca`, genuine WT deletions (`wt_at_col[col] == None`) are mapped to Potts
+    /// gap state `20` in background coupling sums to preserve exact 21-state zero-sum gauge
+    /// invariance, while ambiguous codes (`B, Z, J, U, O, X`) are excluded.
     #[must_use]
     #[expect(
         clippy::cast_possible_truncation,
         reason = "Canonical AA indices < 20 fit in u8"
     )]
     pub fn prepare_wt_context(&self, wt_at_col: &[Option<Residue>]) -> HoistedPottsWtContext {
-        let wt_aa: Vec<Option<u8>> = self
+        let capability = self.capability();
+        let wt_state: Vec<PottsWtSiteState> = self
             .active_cols
             .iter()
-            .map(|&col_u16| {
-                wt_at_col
-                    .get(usize::from(col_u16))
-                    .copied()
-                    .flatten()
-                    .and_then(canonical_aa_index)
-                    .map(|a| a as u8)
-            })
+            .map(
+                |&col_u16| match wt_at_col.get(usize::from(col_u16)).copied().flatten() {
+                    None => PottsWtSiteState::Gap,
+                    Some(res) => match canonical_aa_index(res) {
+                        Some(a) => PottsWtSiteState::Canonical(a as u8),
+                        None => PottsWtSiteState::Ambiguous,
+                    },
+                },
+            )
             .collect();
-        let single_delta_h_nats = match &self.storage {
-            PottsCouplingStorage::DenseUpper(_) => self.build_wt_single_delta_h_dense(&wt_aa),
-            PottsCouplingStorage::FactoredWoodbury {
-                r_dim,
-                r_stride,
-                state_to_row,
-                yt_zs,
-            } => self.build_wt_single_delta_h_factored(
-                &wt_aa,
-                *r_dim,
-                *r_stride,
-                state_to_row,
-                yt_zs,
-            ),
+        let single_delta_h_nats = match capability {
+            PottsModelCapability::ContactsOnly => {
+                vec![[0.0f32; POTTS_NON_GAP_STATES]; self.active_cols.len()]
+            }
+            PottsModelCapability::GenerativeFitnessAndContacts => {
+                self.build_wt_single_delta_h_21(&wt_state)
+            }
         };
         HoistedPottsWtContext {
-            wt_aa,
+            capability,
+            wt_state,
             single_delta_h_nats,
         }
     }
@@ -747,14 +982,14 @@ impl PottsDirectCouplingModel {
         clippy::cast_possible_truncation,
         reason = "Finite single-mutant Potts Hamiltonian shifts fit cleanly in f32"
     )]
-    fn build_wt_single_delta_h_dense(
+    fn build_wt_single_delta_h_21(
         &self,
-        wt_aa: &[Option<u8>],
+        wt_state: &[PottsWtSiteState],
     ) -> Vec<[f32; POTTS_NON_GAP_STATES]> {
         let k = self.active_cols.len();
         let mut out = vec![[0.0f32; POTTS_NON_GAP_STATES]; k];
-        for (u, &wu_opt) in wt_aa.iter().enumerate() {
-            let Some(wu_u8) = wu_opt else {
+        for (u, &su) in wt_state.iter().enumerate() {
+            let PottsWtSiteState::Canonical(wu_u8) = su else {
                 continue;
             };
             let wu = usize::from(wu_u8);
@@ -764,82 +999,21 @@ impl PottsDirectCouplingModel {
                     continue;
                 }
                 let mut dh = f64::from(self.fields_zs[u][a]) - h_wt;
-                for (v, &wv_opt) in wt_aa.iter().enumerate() {
-                    if v != u
-                        && let Some(wv_u8) = wv_opt
-                    {
-                        let wv = usize::from(wv_u8);
-                        dh += f64::from(self.coupling_entry_by_slot(u, a, v, wv))
-                            - f64::from(self.coupling_entry_by_slot(u, wu, v, wv));
+                for (v, &sv) in wt_state.iter().enumerate() {
+                    if v == u {
+                        continue;
                     }
+                    let bg_state = match sv {
+                        PottsWtSiteState::Canonical(wv) => usize::from(wv),
+                        PottsWtSiteState::Gap => POTTS_NON_GAP_STATES,
+                        PottsWtSiteState::Ambiguous => continue,
+                    };
+                    dh += f64::from(self.coupling_entry_21_by_slot(u, a, v, bg_state))
+                        - f64::from(self.coupling_entry_21_by_slot(u, wu, v, bg_state));
                 }
                 let dh_f32 = dh as f32;
                 if dh_f32.is_finite() {
                     *out_slot = dh_f32;
-                }
-            }
-        }
-        out
-    }
-
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "Finite single-mutant Potts Hamiltonian shifts fit cleanly in f32"
-    )]
-    fn build_wt_single_delta_h_factored(
-        &self,
-        wt_aa: &[Option<u8>],
-        r_dim: usize,
-        r_stride: usize,
-        state_to_row: &[u32],
-        yt_zs: &[f32],
-    ) -> Vec<[f32; POTTS_NON_GAP_STATES]> {
-        let k = self.active_cols.len();
-        let mut out = vec![[0.0f32; POTTS_NON_GAP_STATES]; k];
-        let mut s_wt = vec![0.0f64; r_dim];
-        for (u, &wu_opt) in wt_aa.iter().enumerate() {
-            if let Some(wu_u8) = wu_opt {
-                let rw = state_to_row[u * POTTS_NON_GAP_STATES + usize::from(wu_u8)] as usize;
-                let row = &yt_zs[rw * r_stride..rw * r_stride + r_dim];
-                for (dst, &val) in s_wt.iter_mut().zip(row.iter()) {
-                    *dst += f64::from(val);
-                }
-            }
-        }
-        let mut s_minus_u = vec![0.0f64; r_dim];
-        for (u, &wu_opt) in wt_aa.iter().enumerate() {
-            let Some(wu_u8) = wu_opt else {
-                continue;
-            };
-            let wu = usize::from(wu_u8);
-            let rw = state_to_row[u * POTTS_NON_GAP_STATES + wu] as usize;
-            let wt_row = &yt_zs[rw * r_stride..rw * r_stride + r_dim];
-            for ((dst, &sw), &wv) in s_minus_u.iter_mut().zip(s_wt.iter()).zip(wt_row.iter()) {
-                *dst = sw - f64::from(wv);
-            }
-            let dot_wt = dot_f32_f64(wt_row, &s_minus_u);
-            let h_wt = f64::from(self.fields_zs[u][wu]);
-            let mut cached_row: Option<(usize, f64)> = None;
-            for a in 0..POTTS_NON_GAP_STATES {
-                if a == wu {
-                    continue;
-                }
-                let ra = state_to_row[u * POTTS_NON_GAP_STATES + a] as usize;
-                let dot_a = if ra == rw {
-                    dot_wt
-                } else if let Some((prev_r, prev_dot)) = cached_row
-                    && prev_r == ra
-                {
-                    prev_dot
-                } else {
-                    let row_a = &yt_zs[ra * r_stride..ra * r_stride + r_dim];
-                    let d = dot_f32_f64(row_a, &s_minus_u);
-                    cached_row = Some((ra, d));
-                    d
-                };
-                let dh = ((f64::from(self.fields_zs[u][a]) - h_wt) + (dot_a - dot_wt)) as f32;
-                if dh.is_finite() {
-                    out[u][a] = dh;
                 }
             }
         }
@@ -898,8 +1072,15 @@ impl PottsDirectCouplingModel {
 }
 
 impl HoistedPottsWtContext {
+    /// Returns the closed mutational scoring capability of this hoisted WT context.
+    #[inline]
+    #[must_use]
+    pub const fn capability(&self) -> PottsModelCapability {
+        self.capability
+    }
+
     /// Returns the hoisted single-mutant Potts Hamiltonian shift $\Delta H_{\text{single}}(col: w \to m)$
-    /// in `nats` (`0.0` if `col` is inactive, WT is absent/non-canonical, or `mut_aa == wt`).
+    /// in `nats` (`0.0` if `ContactsOnly`, `col` is inactive, WT is gap/non-canonical, or `mut_aa == wt`).
     #[inline]
     #[must_use]
     pub fn single_delta_h_nats(
@@ -908,11 +1089,14 @@ impl HoistedPottsWtContext {
         col_idx: usize,
         mut_aa: Residue,
     ) -> f32 {
+        if self.capability != PottsModelCapability::GenerativeFitnessAndContacts {
+            return 0.0;
+        }
         let (Some(slot), Some(m_idx)) = (model.active_slot(col_idx), canonical_aa_index(mut_aa))
         else {
             return 0.0;
         };
-        let Some(Some(wt_u8)) = self.wt_aa.get(slot).copied() else {
+        let Some(PottsWtSiteState::Canonical(wt_u8)) = self.wt_state.get(slot).copied() else {
             return 0.0;
         };
         if usize::from(wt_u8) == m_idx {
@@ -924,14 +1108,17 @@ impl HoistedPottsWtContext {
 
     /// Evaluates full Potts Hamiltonian shift $\Delta H(\sigma_{\text{mut}}) - H(\sigma_{\text{wt}})$
     /// in `nats` across centroid-column mutations `[(col_idx, wt_aa, mut_aa)]` in $O(1)$ for single
-    /// mutants and $O(d \cdot R)$ for multi-mutants (`INV-POTTS-BILINEAR-DELT-J-3`).
+    /// mutants and $O(d^2)$ for multi-mutants (`INV-POTTS-BILINEAR-DELT-J-3`).
+    /// Strictly abstains (`0.0`) on `ContactsOnly` (`ContactMfDca`) models.
     #[must_use]
     pub fn delta_h_nats_from_col_mutations(
         &self,
         model: &PottsDirectCouplingModel,
         col_mutations: &[(usize, Residue, Residue)],
     ) -> f32 {
-        if col_mutations.is_empty() {
+        if self.capability != PottsModelCapability::GenerativeFitnessAndContacts
+            || col_mutations.is_empty()
+        {
             return 0.0;
         }
         let mut active_muts: [(usize, usize, usize); MAX_POTTS_ACTIVE_COLS] =
@@ -943,7 +1130,7 @@ impl HoistedPottsWtContext {
             else {
                 continue;
             };
-            let Some(Some(wt_u8)) = self.wt_aa.get(slot).copied() else {
+            let Some(PottsWtSiteState::Canonical(wt_u8)) = self.wt_state.get(slot).copied() else {
                 continue;
             };
             let w_idx = usize::from(wt_u8);
@@ -1121,8 +1308,12 @@ pub fn select_potts_active_columns_from_bitmasks(
             }
         }
         if active_states >= 2 {
-            let score = (occ * entropy.clamp(0.0, 2.5)).max(0.0);
-            scored.push((col_idx as u16, score));
+            // Rank by Schneider & Stephens (1990) column information content (`occ * (log2(20) - H)`):
+            // retains high-occupancy conserved & co-evolving structured core sites inside K <= 256
+            // so any excluded columns beyond 256 are low-occupancy hyper-variable loops where
+            // Delta H == 0.0 is biologically neutral (preventing conserved-vs-variable inversion).
+            let info_bits = (occ * (4.321_928_f32 - entropy).max(0.0)).max(0.0);
+            scored.push((col_idx as u16, info_bits));
         }
     }
     if scored.len() > cap {
@@ -1192,8 +1383,8 @@ pub fn select_potts_active_columns_from_flat_msa(
             }
         }
         if active_states >= 2 {
-            let score = (occ * entropy.clamp(0.0, 2.5)).max(0.0);
-            scored.push(((col_lo + rel) as u16, score));
+            let info_bits = (occ * (4.321_928_f32 - entropy).max(0.0)).max(0.0);
+            scored.push(((col_lo + rel) as u16, info_bits));
         }
     }
     if scored.len() > cap {
@@ -1262,13 +1453,15 @@ fn extract_active_cols_from_flat_msa(
     active_msa
 }
 
-/// Canonically sorted, coalesced unique active-column MSA rows with normalized Ekeberg (2013) weights.
+/// Canonically sorted, coalesced unique active-column MSA rows with exact Ekeberg (2013) weights.
 struct WeightedUniqueActiveMsa {
     /// Flat row-major `m_unique * k` normalized bytes (`0..20` AA, `20` gap), sorted lexicographically.
     unique_rows: Vec<u8>,
     /// Number of unique active rows with positive Ekeberg weight ($M_{\text{unique}}$).
     m_unique: usize,
-    /// Normalized Ekeberg weights (`w_u > 0`, summing to `1.0`) for each unique row.
+    /// Unnormalized Ekeberg weights (`w_u = mult_u / m_u > 0`, summing to $M_{\text{eff,active}}$).
+    raw_weights: Vec<f64>,
+    /// Normalized Ekeberg weights (`w_u / M_eff_active`, summing to `1.0`) for `mfDCA` covariance.
     norm_weights: Vec<f64>,
 }
 
@@ -1381,13 +1574,12 @@ fn coalesce_and_weight_active_rows(
         return None;
     }
     let inv_total = 1.0 / total_w;
-    for w in &mut raw_weights {
-        *w *= inv_total;
-    }
+    let norm_weights: Vec<f64> = raw_weights.iter().map(|&w| w * inv_total).collect();
     Some(WeightedUniqueActiveMsa {
         unique_rows,
         m_unique,
-        norm_weights: raw_weights,
+        raw_weights,
+        norm_weights,
     })
 }
 
@@ -1514,29 +1706,6 @@ fn dot_f32_as_f64(a: &[f32], b: &[f32]) -> f64 {
     sum
 }
 
-/// Exact `f64`-accumulated dot product between an `f32` basis row and an `f64` WT accumulator vector.
-#[inline]
-fn dot_f32_f64(a: &[f32], b: &[f64]) -> f64 {
-    debug_assert_eq!(a.len(), b.len());
-    let mut s0 = 0.0f64;
-    let mut s1 = 0.0f64;
-    let mut s2 = 0.0f64;
-    let mut s3 = 0.0f64;
-    let (ca, ra) = a.as_chunks::<4>();
-    let (cb, rb) = b.as_chunks::<4>();
-    for (xa, xb) in ca.iter().zip(cb.iter()) {
-        s0 += f64::from(xa[0]) * xb[0];
-        s1 += f64::from(xa[1]) * xb[1];
-        s2 += f64::from(xa[2]) * xb[2];
-        s3 += f64::from(xa[3]) * xb[3];
-    }
-    let mut sum = (s0 + s1) + (s2 + s3);
-    for (&xa, &xb) in ra.iter().zip(rb.iter()) {
-        sum += f64::from(xa) * xb;
-    }
-    sum
-}
-
 /// Vectorized `f32` dot product over two 8-float-padded basis rows (tail lanes strictly `0.0`).
 #[inline]
 fn dot_f32_padded(a: &[f32], b: &[f32]) -> f32 {
@@ -1648,10 +1817,11 @@ fn project_block_to_zero_sum_20x20(
     (j_zs, frob_sq.sqrt(), row_means, col_means)
 }
 
-/// Raw solution shared between `PrimalCholesky` (dense upper) and `DualWoodbury` (factored basis)
+/// Raw solution shared across `PrimalCholesky`, `DualWoodbury`, and `AsymmetricPlmDca`
 /// prior to Dunn APC and final packing.
 struct RawPottsSolution {
     fields_zs: Vec<[f64; POTTS_NON_GAP_STATES]>,
+    fields_gap_zs: Vec<f64>,
     storage: PottsCouplingStorage,
     frob_raw: Vec<f64>,
 }
@@ -1768,6 +1938,7 @@ fn solve_primal_cholesky(
     }
     Some(RawPottsSolution {
         fields_zs: fields_shifted,
+        fields_gap_zs: Vec::new(),
         storage: PottsCouplingStorage::DenseUpper(couplings_f32),
         frob_raw,
     })
@@ -2351,6 +2522,7 @@ fn solve_dual_woodbury(
 
     Some(RawPottsSolution {
         fields_zs,
+        fields_gap_zs: Vec::new(),
         storage: PottsCouplingStorage::FactoredWoodbury {
             r_dim,
             r_stride,
@@ -2359,6 +2531,1048 @@ fn solve_dual_woodbury(
         },
         frob_raw,
     })
+}
+
+/// Compact 21-state feature & target-class CSR index for exact isometric `L2`-regularized `plmDCA`.
+struct PlmFeatureTable {
+    k: usize,
+    m_unique: usize,
+    total_feats: usize,
+    /// Prefix offsets `col_feat_offsets[col]..col_feat_offsets[col + 1]` into `0..total_feats`.
+    col_feat_offsets: Vec<usize>,
+    /// Flat `[col * 21 + state] -> compacted_class` (`0..col_classes[col]`).
+    state_to_class: Vec<u8>,
+    /// Number of compacted classes per column (`1..=21`, length `K`).
+    col_classes: Vec<u8>,
+    /// Number of observed states per column (`1..=21`, length `K`).
+    col_obs_counts: Vec<u8>,
+    /// Multiplicity per compacted class `[col][class]` (`1` for observed, `unobs_count` for shared unobserved).
+    col_class_mults: Vec<[u8; POTTS_ALPHABET_Q]>,
+    /// Feature-major CSR offsets `feat_row_offsets[f]..feat_row_offsets[f + 1]` into `feat_rows`.
+    feat_row_offsets: Vec<u32>,
+    /// Feature-major CSR row indices (`len == m_unique * k`) enabling register-resident `x_f` / `g_f`.
+    feat_rows: Vec<u32>,
+    /// Column-major `k * m_unique` target classes (`col_targets[site * m_unique + m]`).
+    col_targets: Vec<u8>,
+}
+
+impl PlmFeatureTable {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "K <= 256 implies total_feats <= 5376 < u16::MAX, m_unique * k fits in u32, and classes <= 21 fit in u8"
+    )]
+    fn build(msa: &WeightedUniqueActiveMsa, k: usize) -> Self {
+        let m_unique = msa.m_unique;
+        let mut col_feat_offsets = Vec::with_capacity(k + 1);
+        let mut state_to_class = vec![0u8; k * POTTS_ALPHABET_Q];
+        let mut col_classes = Vec::with_capacity(k);
+        let mut col_obs_counts = Vec::with_capacity(k);
+        let mut col_class_mults = vec![[0u8; POTTS_ALPHABET_Q]; k];
+        let mut state_to_feat = vec![u16::MAX; k * POTTS_ALPHABET_Q];
+        col_feat_offsets.push(0);
+
+        let mut next_feat = 0usize;
+        for col in 0..k {
+            let mut seen = [false; POTTS_ALPHABET_Q];
+            for r in 0..m_unique {
+                let s = usize::from(msa.unique_rows[r * k + col].min(FLAT_MSA_GAP_BYTE));
+                seen[s] = true;
+            }
+            let mut obs_n = 0u8;
+            for (s, &is_obs) in seen.iter().enumerate() {
+                if is_obs {
+                    state_to_class[col * POTTS_ALPHABET_Q + s] = obs_n;
+                    col_class_mults[col][usize::from(obs_n)] = 1;
+                    state_to_feat[col * POTTS_ALPHABET_Q + s] = next_feat as u16;
+                    next_feat += 1;
+                    obs_n += 1;
+                }
+            }
+            let unobs_n = (POTTS_ALPHABET_Q as u8).saturating_sub(obs_n);
+            let n_cls = if unobs_n > 0 {
+                let unobs_cls = obs_n;
+                col_class_mults[col][usize::from(unobs_cls)] = unobs_n;
+                for (s, &is_obs) in seen.iter().enumerate() {
+                    if !is_obs {
+                        state_to_class[col * POTTS_ALPHABET_Q + s] = unobs_cls;
+                    }
+                }
+                obs_n + 1
+            } else {
+                obs_n
+            };
+            col_obs_counts.push(obs_n);
+            col_classes.push(n_cls);
+            col_feat_offsets.push(next_feat);
+        }
+
+        let mut feat_counts = vec![0u32; next_feat];
+        let mut col_targets = vec![0u8; k * m_unique];
+        for r in 0..m_unique {
+            let row = &msa.unique_rows[r * k..(r + 1) * k];
+            for (col, &raw_s) in row.iter().enumerate() {
+                let s = usize::from(raw_s.min(FLAT_MSA_GAP_BYTE));
+                let f = usize::from(state_to_feat[col * POTTS_ALPHABET_Q + s]);
+                feat_counts[f] += 1;
+                col_targets[col * m_unique + r] = state_to_class[col * POTTS_ALPHABET_Q + s];
+            }
+        }
+
+        let mut feat_row_offsets = Vec::with_capacity(next_feat + 1);
+        feat_row_offsets.push(0u32);
+        let mut acc = 0u32;
+        for &cnt in &feat_counts {
+            acc += cnt;
+            feat_row_offsets.push(acc);
+        }
+        let mut write_pos = feat_row_offsets[..next_feat].to_vec();
+        let mut feat_rows = vec![0u32; acc as usize];
+        for r in 0..m_unique {
+            let row = &msa.unique_rows[r * k..(r + 1) * k];
+            for (col, &raw_s) in row.iter().enumerate() {
+                let s = usize::from(raw_s.min(FLAT_MSA_GAP_BYTE));
+                let f = usize::from(state_to_feat[col * POTTS_ALPHABET_Q + s]);
+                let dst = write_pos[f] as usize;
+                feat_rows[dst] = r as u32;
+                write_pos[f] = (dst + 1) as u32;
+            }
+        }
+
+        Self {
+            k,
+            m_unique,
+            total_feats: next_feat,
+            col_feat_offsets,
+            state_to_class,
+            col_classes,
+            col_obs_counts,
+            col_class_mults,
+            feat_row_offsets,
+            feat_rows,
+            col_targets,
+        }
+    }
+}
+
+/// Compact per-site solution returned by isometric L-BFGS for site `i`.
+struct SitePlmSolution {
+    /// Local fields in native `theta` coordinates for each compacted class `0..c_i`.
+    h_cls: [f64; POTTS_ALPHABET_Q],
+    /// Directed couplings `j_flat[feat * c_i + cls]` for all observed features `0..total_feats`.
+    j_flat: Vec<f64>,
+    /// Compacted class count `c_i` (`1..=21`).
+    c_i: usize,
+}
+
+/// Per-site immutable parameters for `plmDCA` objective & gradient evaluation.
+struct PlmSiteEvalCtx<'a> {
+    table: &'a PlmFeatureTable,
+    raw_weights: &'a [f64],
+    site: usize,
+    c_i: usize,
+    f_start: usize,
+    f_end: usize,
+    lambda_h: f64,
+    lambda_j: f64,
+    inv_sqrt_mu: [f64; POTTS_ALPHABET_Q],
+    ln_mu: [f64; POTTS_ALPHABET_Q],
+}
+
+fn plm_csr_forward_range(
+    table: &PlmFeatureTable,
+    x: &[f64],
+    c_i: usize,
+    feat_range: core::ops::Range<usize>,
+    logits_buf: &mut [f64],
+) {
+    let mut xf = [0.0f64; POTTS_ALPHABET_Q];
+    for f in feat_range {
+        let base = (1 + f) * c_i;
+        xf[..c_i].copy_from_slice(&x[base..base + c_i]);
+        let r0 = table.feat_row_offsets[f] as usize;
+        let r1 = table.feat_row_offsets[f + 1] as usize;
+        for &m_u32 in &table.feat_rows[r0..r1] {
+            let row = &mut logits_buf[(m_u32 as usize) * c_i..((m_u32 as usize) + 1) * c_i];
+            for c in 0..c_i {
+                row[c] += xf[c];
+            }
+        }
+    }
+}
+
+fn plm_csr_backward_range(
+    table: &PlmFeatureTable,
+    x: &[f64],
+    res_buf: &[f64],
+    c_i: usize,
+    lambda_j: f64,
+    feat_range: core::ops::Range<usize>,
+    grad: &mut [f64],
+) -> f64 {
+    let two_lj = 2.0 * lambda_j;
+    let mut reg_obj = 0.0f64;
+    let mut acc = [0.0f64; POTTS_ALPHABET_Q];
+    for f in feat_range {
+        acc[..c_i].fill(0.0);
+        let r0 = table.feat_row_offsets[f] as usize;
+        let r1 = table.feat_row_offsets[f + 1] as usize;
+        for &m_u32 in &table.feat_rows[r0..r1] {
+            let row = &res_buf[(m_u32 as usize) * c_i..((m_u32 as usize) + 1) * c_i];
+            for c in 0..c_i {
+                acc[c] += row[c];
+            }
+        }
+        let base = (1 + f) * c_i;
+        let x_slice = &x[base..base + c_i];
+        let g_slice = &mut grad[base..base + c_i];
+        for c in 0..c_i {
+            let xv = x_slice[c];
+            reg_obj += lambda_j * xv * xv;
+            g_slice[c] = acc[c] + two_lj * xv;
+        }
+    }
+    reg_obj
+}
+
+/// Evaluates exact weighted softmax negative log-pseudolikelihood + `L2` regularization and exact
+/// analytical gradient in Euclidean isometric coordinates (`x_c = sqrt(mu_c) * theta_c`),
+/// using feature-major CSR passes so `x_f` and `g_f` remain register-resident.
+fn eval_plm_site_obj_grad(
+    ctx: &PlmSiteEvalCtx<'_>,
+    x: &[f64],
+    grad: &mut [f64],
+    logits_buf: &mut [f64],
+) -> Option<f64> {
+    let c_i = ctx.c_i;
+    let m_unique = ctx.table.m_unique;
+    let x_h = &x[..c_i];
+    for row in logits_buf.chunks_exact_mut(c_i).take(m_unique) {
+        row.copy_from_slice(x_h);
+    }
+
+    plm_csr_forward_range(ctx.table, x, c_i, 0..ctx.f_start, logits_buf);
+    plm_csr_forward_range(
+        ctx.table,
+        x,
+        c_i,
+        ctx.f_end..ctx.table.total_feats,
+        logits_buf,
+    );
+
+    let targets = &ctx.table.col_targets[ctx.site * m_unique..(ctx.site + 1) * m_unique];
+    let mut obj = 0.0f64;
+    let mut g_h = [0.0f64; POTTS_ALPHABET_Q];
+    let mut scaled_s = [0.0f64; POTTS_ALPHABET_Q];
+
+    for m in 0..m_unique {
+        let w_m = ctx.raw_weights[m];
+        let target_c = usize::from(targets[m]);
+        let row = &mut logits_buf[m * c_i..(m + 1) * c_i];
+
+        let mut max_s = f64::NEG_INFINITY;
+        for c in 0..c_i {
+            let z_c = row[c] * ctx.inv_sqrt_mu[c];
+            row[c] = z_c;
+            let s_c = z_c + ctx.ln_mu[c];
+            scaled_s[c] = s_c;
+            if s_c > max_s {
+                max_s = s_c;
+            }
+        }
+        if !max_s.is_finite() {
+            return None;
+        }
+        let mut sum_exp = 0.0f64;
+        for slot in scaled_s.iter_mut().take(c_i) {
+            let e = (*slot - max_s).exp();
+            *slot = e;
+            sum_exp += e;
+        }
+        if !sum_exp.is_finite() || sum_exp <= 0.0 {
+            return None;
+        }
+        let log_z = max_s + sum_exp.ln();
+        let inv_z = 1.0 / sum_exp;
+        obj += w_m * (log_z - row[target_c]);
+
+        for c in 0..c_i {
+            let prob_c = scaled_s[c] * inv_z;
+            let diff = if c == target_c { prob_c - 1.0 } else { prob_c };
+            let r_c = w_m * diff * ctx.inv_sqrt_mu[c];
+            row[c] = r_c;
+            g_h[c] += r_c;
+        }
+    }
+
+    let two_lh = 2.0 * ctx.lambda_h;
+    for c in 0..c_i {
+        let xv = x_h[c];
+        obj += ctx.lambda_h * xv * xv;
+        grad[c] = g_h[c] + two_lh * xv;
+    }
+    grad[(1 + ctx.f_start) * c_i..(1 + ctx.f_end) * c_i].fill(0.0);
+    obj += plm_csr_backward_range(
+        ctx.table,
+        x,
+        logits_buf,
+        c_i,
+        ctx.lambda_j,
+        0..ctx.f_start,
+        grad,
+    );
+    obj += plm_csr_backward_range(
+        ctx.table,
+        x,
+        logits_buf,
+        c_i,
+        ctx.lambda_j,
+        ctx.f_end..ctx.table.total_feats,
+        grad,
+    );
+
+    obj.is_finite().then_some(obj)
+}
+
+/// Nocedal (1980) two-loop recursion computing the L-BFGS quasi-Newton search direction `dir`.
+fn lbfgs_two_loop_direction(
+    grad: &[f64],
+    s_hist: &[Vec<f64>],
+    y_hist: &[Vec<f64>],
+    rho_hist: &[f64],
+    hist_len: usize,
+    hist_head: usize,
+    dir: &mut [f64],
+) {
+    let dim = grad.len();
+    for (d, &g) in dir.iter_mut().zip(grad.iter()) {
+        *d = -g;
+    }
+    if hist_len == 0 {
+        return;
+    }
+
+    let mut alpha_buf = [0.0f64; PLMDCA_LBFGS_HISTORY];
+    for (back, alpha_slot) in alpha_buf.iter_mut().enumerate().take(hist_len) {
+        let slot = (hist_head + PLMDCA_LBFGS_HISTORY - 1 - back) % PLMDCA_LBFGS_HISTORY;
+        let a = rho_hist[slot] * dot_f64(&s_hist[slot], dir);
+        *alpha_slot = a;
+        let y_vec = &y_hist[slot];
+        for i in 0..dim {
+            dir[i] -= a * y_vec[i];
+        }
+    }
+
+    let newest = (hist_head + PLMDCA_LBFGS_HISTORY - 1) % PLMDCA_LBFGS_HISTORY;
+    let yy = dot_f64(&y_hist[newest], &y_hist[newest]);
+    let sy = dot_f64(&s_hist[newest], &y_hist[newest]);
+    if yy > 1e-24 && sy > 0.0 {
+        let gamma = sy / yy;
+        for d in dir.iter_mut() {
+            *d *= gamma;
+        }
+    }
+
+    for fwd in (0..hist_len).rev() {
+        let slot = (hist_head + PLMDCA_LBFGS_HISTORY - 1 - fwd) % PLMDCA_LBFGS_HISTORY;
+        let beta = rho_hist[slot] * dot_f64(&y_hist[slot], dir);
+        let coeff = alpha_buf[fwd] - beta;
+        let s_vec = &s_hist[slot];
+        for i in 0..dim {
+            dir[i] += coeff * s_vec[i];
+        }
+    }
+}
+
+/// Initializes local fields `x[0..c_i]` at the regularized 21-state empirical log-frequencies
+/// (centered to zero sum) to warm-start L-BFGS near the independent-site optimum.
+fn init_plm_site_fields(
+    table: &PlmFeatureTable,
+    raw_weights: &[f64],
+    site: usize,
+    c_i: usize,
+    x: &mut [f64],
+) {
+    let mut cls_w = [0.0f64; POTTS_ALPHABET_Q];
+    let mut total_w = 0.0f64;
+    let targets = &table.col_targets[site * table.m_unique..(site + 1) * table.m_unique];
+    for (&w_m, &tc) in raw_weights.iter().zip(targets.iter()) {
+        cls_w[usize::from(tc)] += w_m;
+        total_w += w_m;
+    }
+    let pseudo = 1e-3 * total_w.max(1.0) / (POTTS_ALPHABET_Q as f64);
+    let mut log_f = [0.0f64; POTTS_ALPHABET_Q];
+    let mut mean_21 = 0.0f64;
+    for c in 0..c_i {
+        let mu = f64::from(table.col_class_mults[site][c]);
+        let per_state_f = (cls_w[c] / mu) + pseudo;
+        let lf = per_state_f.ln();
+        log_f[c] = lf;
+        mean_21 += mu * lf;
+    }
+    mean_21 /= POTTS_ALPHABET_Q as f64;
+    for c in 0..c_i {
+        let mu = f64::from(table.col_class_mults[site][c]);
+        x[c] = (log_f[c] - mean_21) * mu.sqrt();
+    }
+}
+
+/// Bundled current-point state for one Armijo backtracking line-search trial.
+struct PlmLineSearchInput<'a> {
+    x: &'a [f64],
+    dir: &'a [f64],
+    obj: f64,
+    dg: f64,
+    initial_step: f64,
+}
+
+/// Performs one Armijo backtracking line-search trial loop along descent direction `dir`,
+/// writing the accepted `(x_next, g_next)` and returning `Some(next_obj)`.
+fn plm_armijo_line_search(
+    ctx: &PlmSiteEvalCtx<'_>,
+    input: &PlmLineSearchInput<'_>,
+    x_next: &mut [f64],
+    g_next: &mut [f64],
+    logits_buf: &mut [f64],
+) -> Option<f64> {
+    let mut step = input.initial_step;
+    for _trial in 0..12 {
+        for ((dst, &xv), &dv) in x_next.iter_mut().zip(input.x.iter()).zip(input.dir.iter()) {
+            *dst = xv + step * dv;
+        }
+        if let Some(cand_obj) = eval_plm_site_obj_grad(ctx, x_next, g_next, logits_buf)
+            && cand_obj <= input.obj + 1e-4 * step * input.dg
+        {
+            return Some(cand_obj);
+        }
+        step *= 0.5;
+    }
+    None
+}
+
+/// Cohesive L-BFGS curvature ring buffer (`m = PLMDCA_LBFGS_HISTORY`, Nocedal 1980).
+struct LbfgsHistory {
+    s_hist: Vec<Vec<f64>>,
+    y_hist: Vec<Vec<f64>>,
+    rho_hist: [f64; PLMDCA_LBFGS_HISTORY],
+    len: usize,
+    head: usize,
+}
+
+impl LbfgsHistory {
+    fn new(dim: usize) -> Self {
+        Self {
+            s_hist: vec![vec![0.0f64; dim]; PLMDCA_LBFGS_HISTORY],
+            y_hist: vec![vec![0.0f64; dim]; PLMDCA_LBFGS_HISTORY],
+            rho_hist: [0.0f64; PLMDCA_LBFGS_HISTORY],
+            len: 0,
+            head: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    fn compute_direction(&self, grad: &[f64], dir: &mut [f64]) {
+        lbfgs_two_loop_direction(
+            grad,
+            &self.s_hist,
+            &self.y_hist,
+            &self.rho_hist,
+            self.len,
+            self.head,
+            dir,
+        );
+    }
+
+    fn push_pair(&mut self, x: &[f64], x_next: &[f64], grad: &[f64], g_next: &[f64]) {
+        let mut sy = 0.0f64;
+        let mut ss = 0.0f64;
+        let mut yy = 0.0f64;
+        let slot = self.head;
+        let s_vec = &mut self.s_hist[slot];
+        let y_vec = &mut self.y_hist[slot];
+        for i in 0..x.len() {
+            let ds = x_next[i] - x[i];
+            let dy = g_next[i] - grad[i];
+            s_vec[i] = ds;
+            y_vec[i] = dy;
+            sy += ds * dy;
+            ss += ds * ds;
+            yy += dy * dy;
+        }
+        let curv_floor = 1e-12 * ss.sqrt() * yy.sqrt();
+        if sy.is_finite() && sy > curv_floor {
+            self.rho_hist[slot] = 1.0 / sy;
+            self.head = (self.head + 1) % PLMDCA_LBFGS_HISTORY;
+            if self.len < PLMDCA_LBFGS_HISTORY {
+                self.len += 1;
+            }
+        }
+    }
+}
+
+/// Solves one independent site `i` subproblem via deterministic isometric L-BFGS with Armijo
+/// backtracking line search and strict curvature / finiteness guards.
+fn lbfgs_solve_plm_site(
+    table: &PlmFeatureTable,
+    raw_weights: &[f64],
+    site: usize,
+    lambda_h: f64,
+    lambda_j: f64,
+) -> Option<SitePlmSolution> {
+    let c_i = usize::from(table.col_classes[site]);
+    if c_i == 0 || c_i > POTTS_ALPHABET_Q {
+        return None;
+    }
+    let mut inv_sqrt_mu = [0.0f64; POTTS_ALPHABET_Q];
+    let mut ln_mu = [0.0f64; POTTS_ALPHABET_Q];
+    for c in 0..c_i {
+        let mu = f64::from(table.col_class_mults[site][c]);
+        inv_sqrt_mu[c] = 1.0 / mu.sqrt();
+        ln_mu[c] = mu.ln();
+    }
+    let ctx = PlmSiteEvalCtx {
+        table,
+        raw_weights,
+        site,
+        c_i,
+        f_start: table.col_feat_offsets[site],
+        f_end: table.col_feat_offsets[site + 1],
+        lambda_h,
+        lambda_j,
+        inv_sqrt_mu,
+        ln_mu,
+    };
+
+    let dim = (1 + table.total_feats) * c_i;
+    let mut x = vec![0.0f64; dim];
+    init_plm_site_fields(table, raw_weights, site, c_i, &mut x);
+
+    let mut grad = vec![0.0f64; dim];
+    let mut logits_buf = vec![0.0f64; table.m_unique * c_i];
+    let mut obj = eval_plm_site_obj_grad(&ctx, &x, &mut grad, &mut logits_buf)?;
+    let g0_norm = dot_f64(&grad, &grad).sqrt();
+    let tol = PLMDCA_GRAD_TOL * g0_norm.max(1.0);
+    if g0_norm <= tol {
+        return Some(unpack_site_plm_solution(
+            &x,
+            &inv_sqrt_mu,
+            c_i,
+            table.total_feats,
+        ));
+    }
+
+    let mut x_next = vec![0.0f64; dim];
+    let mut g_next = vec![0.0f64; dim];
+    let mut dir = vec![0.0f64; dim];
+    let mut history = LbfgsHistory::new(dim);
+
+    for _iter in 0..PLMDCA_MAX_LBFGS_ITERS {
+        history.compute_direction(&grad, &mut dir);
+        let mut dg = dot_f64(&dir, &grad);
+        if !dg.is_finite() || dg >= 0.0 {
+            history.clear();
+            for (d, &g) in dir.iter_mut().zip(grad.iter()) {
+                *d = -g;
+            }
+            dg = -dot_f64(&grad, &grad);
+            if !dg.is_finite() || dg >= 0.0 {
+                break;
+            }
+        }
+
+        let initial_step = if history.len == 0 {
+            let d_norm = dot_f64(&dir, &dir).sqrt();
+            if d_norm > 1.0 { 1.0 / d_norm } else { 1.0 }
+        } else {
+            1.0
+        };
+        let Some(next_obj) = plm_armijo_line_search(
+            &ctx,
+            &PlmLineSearchInput {
+                x: &x,
+                dir: &dir,
+                obj,
+                dg,
+                initial_step,
+            },
+            &mut x_next,
+            &mut g_next,
+            &mut logits_buf,
+        ) else {
+            break;
+        };
+
+        history.push_pair(&x, &x_next, &grad, &g_next);
+        core::mem::swap(&mut x, &mut x_next);
+        core::mem::swap(&mut grad, &mut g_next);
+        obj = next_obj;
+        let g_norm = dot_f64(&grad, &grad).sqrt();
+        if !g_norm.is_finite() {
+            return None;
+        }
+        if g_norm <= tol {
+            break;
+        }
+    }
+
+    Some(unpack_site_plm_solution(
+        &x,
+        &inv_sqrt_mu,
+        c_i,
+        table.total_feats,
+    ))
+}
+
+fn unpack_site_plm_solution(
+    x: &[f64],
+    inv_sqrt_mu: &[f64; POTTS_ALPHABET_Q],
+    c_i: usize,
+    total_feats: usize,
+) -> SitePlmSolution {
+    let mut h_cls = [0.0f64; POTTS_ALPHABET_Q];
+    for c in 0..c_i {
+        h_cls[c] = x[c] * inv_sqrt_mu[c];
+    }
+    let mut j_flat = vec![0.0f64; total_feats * c_i];
+    for feat in 0..total_feats {
+        let src_base = (1 + feat) * c_i;
+        let dst_base = feat * c_i;
+        for c in 0..c_i {
+            j_flat[dst_base + c] = x[src_base + c] * inv_sqrt_mu[c];
+        }
+    }
+    SitePlmSolution { h_cls, j_flat, c_i }
+}
+
+/// Process-wide global helper-thread counter preventing quadratic OS thread storms under
+/// concurrent server requests or nested `rayon::par_iter()` loops (`INV-3`).
+#[cfg(not(target_arch = "wasm32"))]
+static ACTIVE_PLMDCA_HELPERS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(not(target_arch = "wasm32"))]
+fn max_global_plmdca_helpers() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let env_threads = std::env::var("PVAULT_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .or_else(|| {
+                std::env::var("RAYON_NUM_THREADS")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+            });
+        let total = env_threads
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism().map_or(1, core::num::NonZeroUsize::get)
+            })
+            .clamp(1, PLMDCA_MAX_GLOBAL_WORKERS);
+        total.saturating_sub(1)
+    })
+}
+
+/// Panic-safe RAII permit reserving `granted` process-wide `plmDCA` helper-thread slots.
+#[cfg(not(target_arch = "wasm32"))]
+struct PlmDcaWorkerPermit {
+    granted: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PlmDcaWorkerPermit {
+    fn acquire(desired: usize) -> Self {
+        use std::sync::atomic::Ordering;
+        let cap = max_global_plmdca_helpers();
+        if desired == 0 || cap == 0 {
+            return Self { granted: 0 };
+        }
+        let mut cur = ACTIVE_PLMDCA_HELPERS.load(Ordering::Acquire);
+        loop {
+            let avail = cap.saturating_sub(cur);
+            let take = desired.min(avail);
+            if take == 0 {
+                return Self { granted: 0 };
+            }
+            match ACTIVE_PLMDCA_HELPERS.compare_exchange_weak(
+                cur,
+                cur + take,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Self { granted: take },
+                Err(next) => cur = next,
+            }
+        }
+    }
+
+    fn release_unused(&mut self, count: usize) {
+        use std::sync::atomic::Ordering;
+        let rel = count.min(self.granted);
+        if rel > 0 {
+            self.granted -= rel;
+            ACTIVE_PLMDCA_HELPERS.fetch_sub(rel, Ordering::Release);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for PlmDcaWorkerPermit {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        if self.granted > 0 {
+            ACTIVE_PLMDCA_HELPERS.fetch_sub(self.granted, Ordering::Release);
+        }
+    }
+}
+
+/// Solves all `K` independent `plmDCA` site subproblems deterministically with bounded global
+/// helper-thread concurrency on native targets (and graceful `EAGAIN` inline fallback) or
+/// sequentially on `wasm32`.
+fn solve_plm_sites_bounded_parallel(
+    table: &PlmFeatureTable,
+    raw_weights: &[f64],
+    lambda_h: f64,
+    lambda_j: f64,
+) -> Option<Vec<SitePlmSolution>> {
+    let k = table.k;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let work_units = k.saturating_mul(table.m_unique);
+        let desired_helpers = if k >= 8 && work_units >= 1024 {
+            (k - 1).min(max_global_plmdca_helpers())
+        } else {
+            0
+        };
+        let mut permit = PlmDcaWorkerPermit::acquire(desired_helpers);
+        if permit.granted > 0 {
+            let next_site = AtomicUsize::new(0);
+            let slots: Vec<Mutex<Option<SitePlmSolution>>> =
+                (0..k).map(|_| Mutex::new(None)).collect();
+            let slots_ref = &slots;
+            let next_ref = &next_site;
+
+            std::thread::scope(|scope| {
+                let mut failed_spawns = 0usize;
+                for _ in 0..permit.granted {
+                    let spawned = std::thread::Builder::new()
+                        .name("pvault-plmdca".to_owned())
+                        .spawn_scoped(scope, move || {
+                            loop {
+                                let site = next_ref.fetch_add(1, Ordering::Relaxed);
+                                if site >= k {
+                                    break;
+                                }
+                                let sol = lbfgs_solve_plm_site(
+                                    table,
+                                    raw_weights,
+                                    site,
+                                    lambda_h,
+                                    lambda_j,
+                                );
+                                if let Ok(mut guard) = slots_ref[site].lock() {
+                                    *guard = sol;
+                                }
+                            }
+                        });
+                    if spawned.is_err() {
+                        failed_spawns += 1;
+                    }
+                }
+                if failed_spawns > 0 {
+                    permit.release_unused(failed_spawns);
+                }
+                // Caller thread cooperatively executes remaining sites (and handles 100% inline on EAGAIN).
+                loop {
+                    let site = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if site >= k {
+                        break;
+                    }
+                    let sol = lbfgs_solve_plm_site(table, raw_weights, site, lambda_h, lambda_j);
+                    if let Ok(mut guard) = slots_ref[site].lock() {
+                        *guard = sol;
+                    }
+                }
+            });
+
+            let mut out = Vec::with_capacity(k);
+            for slot in slots {
+                let sol = slot.into_inner().ok().flatten()?;
+                out.push(sol);
+            }
+            return Some(out);
+        }
+    }
+
+    let mut out = Vec::with_capacity(k);
+    for site in 0..k {
+        out.push(lbfgs_solve_plm_site(
+            table,
+            raw_weights,
+            site,
+            lambda_h,
+            lambda_j,
+        )?);
+    }
+    Some(out)
+}
+
+/// Computes the Ekeberg et al. (2013) Sec. III.C 20×20 non-gap re-centered Frobenius norm
+/// directly from a 21-state zero-sum compact coupling block `j_zs21` (`c_u * c_v`).
+fn plm_non_gap_frob_norm_20x20(
+    table: &PlmFeatureTable,
+    u: usize,
+    v: usize,
+    j_zs21: &[f64],
+    c_v: usize,
+) -> f64 {
+    let inv_20 = 1.0 / (POTTS_NON_GAP_STATES as f64);
+    let mut row_means = [0.0f64; POTTS_NON_GAP_STATES];
+    let mut col_means = [0.0f64; POTTS_NON_GAP_STATES];
+    let mut grand = 0.0f64;
+
+    for (a, rm_slot) in row_means.iter_mut().enumerate().take(POTTS_NON_GAP_STATES) {
+        let cu = usize::from(table.state_to_class[u * POTTS_ALPHABET_Q + a]);
+        let row_base = cu * c_v;
+        let mut r_sum = 0.0f64;
+        for (b, cm_slot) in col_means.iter_mut().enumerate().take(POTTS_NON_GAP_STATES) {
+            let cv = usize::from(table.state_to_class[v * POTTS_ALPHABET_Q + b]);
+            let val = j_zs21[row_base + cv];
+            r_sum += val;
+            *cm_slot += val;
+        }
+        *rm_slot = r_sum * inv_20;
+        grand += r_sum;
+    }
+    for cm in &mut col_means {
+        *cm *= inv_20;
+    }
+    let grand_mean = grand * (inv_20 * inv_20);
+
+    let mut frob_sq = 0.0f64;
+    for (a, &rm) in row_means.iter().enumerate().take(POTTS_NON_GAP_STATES) {
+        let cu = usize::from(table.state_to_class[u * POTTS_ALPHABET_Q + a]);
+        let row_base = cu * c_v;
+        for (b, &cm) in col_means.iter().enumerate().take(POTTS_NON_GAP_STATES) {
+            let cv = usize::from(table.state_to_class[v * POTTS_ALPHABET_Q + b]);
+            let centered = j_zs21[row_base + cv] - rm - cm + grand_mean;
+            frob_sq += centered * centered;
+        }
+    }
+    frob_sq.sqrt()
+}
+
+/// Reusable scratch arrays for per-pair 21-state `plmDCA` symmetrization & zero-sum projection.
+struct PlmPairGaugeScratch {
+    j_sym: [f64; POTTS_ALPHABET_Q * POTTS_ALPHABET_Q],
+    j_zs21: [f64; POTTS_ALPHABET_Q * POTTS_ALPHABET_Q],
+    row_means: [f64; POTTS_ALPHABET_Q],
+    col_means: [f64; POTTS_ALPHABET_Q],
+}
+
+impl PlmPairGaugeScratch {
+    fn new() -> Self {
+        Self {
+            j_sym: [0.0f64; POTTS_ALPHABET_Q * POTTS_ALPHABET_Q],
+            j_zs21: [0.0f64; POTTS_ALPHABET_Q * POTTS_ALPHABET_Q],
+            row_means: [0.0f64; POTTS_ALPHABET_Q],
+            col_means: [0.0f64; POTTS_ALPHABET_Q],
+        }
+    }
+}
+
+/// Symmetrizes one upper-triangle pair `(u, v)`, projects onto the exact 21-state zero-sum gauge,
+/// accumulates gauge-consistent shifts into `fields_21`, appends packed `f32` entries to `data`,
+/// and returns its Ekeberg (2013) 20×20 non-gap Frobenius norm.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Finite zero-sum Potts coupling entry fits cleanly in f32"
+)]
+fn project_and_pack_plm_pair(
+    table: &PlmFeatureTable,
+    site_sols: &[SitePlmSolution],
+    u: usize,
+    v: usize,
+    scratch: &mut PlmPairGaugeScratch,
+    fields_21: &mut [[f64; POTTS_ALPHABET_Q]],
+    data: &mut Vec<f32>,
+) -> Option<f64> {
+    let inv_q = 1.0 / (POTTS_ALPHABET_Q as f64);
+    let c_u = usize::from(table.col_classes[u]);
+    let c_v = usize::from(table.col_classes[v]);
+    let obs_u = usize::from(table.col_obs_counts[u]);
+    let obs_v = usize::from(table.col_obs_counts[v]);
+    let feat_base_u = table.col_feat_offsets[u];
+    let feat_base_v = table.col_feat_offsets[v];
+    let sol_u = &site_sols[u];
+    let sol_v = &site_sols[v];
+    let mult_u = &table.col_class_mults[u];
+    let mult_v = &table.col_class_mults[v];
+
+    scratch.row_means[..c_u].fill(0.0);
+    scratch.col_means[..c_v].fill(0.0);
+    let mut grand = 0.0f64;
+
+    for (cu, &mu_u_raw) in mult_u.iter().enumerate().take(c_u) {
+        let mu_u = f64::from(mu_u_raw);
+        let mut r_sum = 0.0f64;
+        for (cv, &mu_v_raw) in mult_v.iter().enumerate().take(c_v) {
+            let mu_v = f64::from(mu_v_raw);
+            let j_uv = if cv < obs_v {
+                sol_u.j_flat[(feat_base_v + cv) * sol_u.c_i + cu]
+            } else {
+                0.0
+            };
+            let j_vu = if cu < obs_u {
+                sol_v.j_flat[(feat_base_u + cu) * sol_v.c_i + cv]
+            } else {
+                0.0
+            };
+            let sym = f64::midpoint(j_uv, j_vu);
+            scratch.j_sym[cu * c_v + cv] = sym;
+            r_sum += mu_v * sym;
+            scratch.col_means[cv] += mu_u * sym;
+        }
+        scratch.row_means[cu] = r_sum * inv_q;
+        grand += mu_u * r_sum;
+    }
+    for cm in &mut scratch.col_means[..c_v] {
+        *cm *= inv_q;
+    }
+    let grand_mean = grand * (inv_q * inv_q);
+
+    for cu in 0..c_u {
+        let rm = scratch.row_means[cu];
+        for cv in 0..c_v {
+            let val = scratch.j_sym[cu * c_v + cv] - rm - scratch.col_means[cv] + grand_mean;
+            scratch.j_zs21[cu * c_v + cv] = val;
+            let val_f32 = val as f32;
+            if !val_f32.is_finite() {
+                return None;
+            }
+            data.push(val_f32);
+        }
+    }
+
+    let (fu, fv) = {
+        let (left, right) = fields_21.split_at_mut(v);
+        (&mut left[u], &mut right[0])
+    };
+    for (a, (h_u, h_v)) in fu
+        .iter_mut()
+        .zip(fv.iter_mut())
+        .enumerate()
+        .take(POTTS_ALPHABET_Q)
+    {
+        let cu = usize::from(table.state_to_class[u * POTTS_ALPHABET_Q + a]);
+        let cv = usize::from(table.state_to_class[v * POTTS_ALPHABET_Q + a]);
+        *h_u += scratch.row_means[cu] - grand_mean;
+        *h_v += scratch.col_means[cv] - grand_mean;
+    }
+
+    Some(plm_non_gap_frob_norm_20x20(
+        table,
+        u,
+        v,
+        &scratch.j_zs21,
+        c_v,
+    ))
+}
+
+/// Symmetrizes asymmetric `plmDCA` site solutions (`J_bar_uv = 0.5 * (J_uv^(u) + J_vu^(v)^T)`),
+/// projects onto the exact 21-state zero-sum gauge (`J_uv^ZS21`, `h_u^ZS21`),
+/// computes Ekeberg (2013) 20x20 non-gap Frobenius contact norms, and packs into flat 1D CSR
+/// [`PottsCouplingStorage::CompactUpperCsr`].
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "CSR offsets <= 32640 * 441 = 14.4M fit cleanly in u32"
+)]
+fn symmetrize_and_gauge_plm_solution(
+    table: &PlmFeatureTable,
+    site_sols: &[SitePlmSolution],
+) -> Option<RawPottsSolution> {
+    let k = table.k;
+    let n_pairs = (k * (k - 1)) / 2;
+    let inv_q = 1.0 / (POTTS_ALPHABET_Q as f64);
+
+    let mut fields_21 = vec![[0.0f64; POTTS_ALPHABET_Q]; k];
+    for (u, col_h) in fields_21.iter_mut().enumerate().take(k) {
+        for (a, slot) in col_h.iter_mut().enumerate().take(POTTS_ALPHABET_Q) {
+            let cu = usize::from(table.state_to_class[u * POTTS_ALPHABET_Q + a]);
+            *slot = site_sols[u].h_cls[cu];
+        }
+    }
+
+    let mut pair_offsets = Vec::with_capacity(n_pairs + 1);
+    pair_offsets.push(0u32);
+    let mut total_entries = 0usize;
+    for u in 0..k {
+        let cu = usize::from(table.col_classes[u]);
+        for v in (u + 1)..k {
+            total_entries += cu * usize::from(table.col_classes[v]);
+            pair_offsets.push(total_entries as u32);
+        }
+    }
+
+    let mut data = Vec::with_capacity(total_entries);
+    let mut frob_raw = Vec::with_capacity(n_pairs);
+    let mut scratch = PlmPairGaugeScratch::new();
+    for u in 0..k {
+        for v in (u + 1)..k {
+            let frob = project_and_pack_plm_pair(
+                table,
+                site_sols,
+                u,
+                v,
+                &mut scratch,
+                &mut fields_21,
+                &mut data,
+            )?;
+            frob_raw.push(frob);
+        }
+    }
+
+    let mut fields_zs = Vec::with_capacity(k);
+    let mut fields_gap_zs = Vec::with_capacity(k);
+    for col_h in &fields_21 {
+        let mean_21 = col_h.iter().copied().sum::<f64>() * inv_q;
+        let mut h20 = [0.0f64; POTTS_NON_GAP_STATES];
+        for (a, slot) in h20.iter_mut().enumerate().take(POTTS_NON_GAP_STATES) {
+            *slot = col_h[a] - mean_21;
+        }
+        fields_zs.push(h20);
+        fields_gap_zs.push(col_h[POTTS_NON_GAP_STATES] - mean_21);
+    }
+
+    Some(RawPottsSolution {
+        fields_zs,
+        fields_gap_zs,
+        storage: PottsCouplingStorage::CompactUpperCsr {
+            state_to_class: table.state_to_class.clone(),
+            col_classes: table.col_classes.clone(),
+            pair_offsets,
+            data,
+        },
+        frob_raw,
+    })
+}
+
+/// Solves a canonical 21-state asymmetric `L2`-regularized pseudolikelihood Potts model
+/// (`plmDCA`, Ekeberg et al. 2013 *PRE* 87:012707; Hopf et al. 2017 *Nat. Biotechnol.* 35:128)
+/// with `lambda_h = 0.01` and `lambda_J = 0.01 * (K - 1)`.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Active column count K <= 256 fits losslessly in f64"
+)]
+fn solve_asymmetric_plmdca(msa: &WeightedUniqueActiveMsa, k: usize) -> Option<RawPottsSolution> {
+    let table = PlmFeatureTable::build(msa, k);
+    let lambda_h = PLMDCA_LAMBDA_H;
+    let lambda_j = PLMDCA_LAMBDA_J_PER_COL * ((k.saturating_sub(1)) as f64);
+    let site_sols = solve_plm_sites_bounded_parallel(&table, &msa.raw_weights, lambda_h, lambda_j)?;
+    symmetrize_and_gauge_plm_solution(&table, &site_sols)
 }
 
 /// Applies Dunn et al. (2008) APC correction to Frobenius norms (with `K == 2` guard) and packs
@@ -2424,6 +3638,15 @@ fn finalize_potts_model(
         fields_zs.push(out_h);
     }
 
+    let mut fields_gap_zs = Vec::with_capacity(raw.fields_gap_zs.len());
+    for &src in &raw.fields_gap_zs {
+        let v = src as f32;
+        if !v.is_finite() {
+            return None;
+        }
+        fields_gap_zs.push(v);
+    }
+
     let mut frob_raw = Vec::with_capacity(n_pairs);
     let mut frob_apc = Vec::with_capacity(n_pairs);
     for (&raw_f, &apc_f) in raw.frob_raw.iter().zip(frob_apc_f64.iter()) {
@@ -2449,6 +3672,7 @@ fn finalize_potts_model(
         active_cols,
         col_to_active,
         fields_zs,
+        fields_gap_zs,
         storage: raw.storage,
         frob_raw,
         frob_apc,
@@ -2487,28 +3711,27 @@ fn solve_potts_on_active_matrix(
         return PottsSolveOutcome::abstained(PottsSolverRegime::AbstainedLowNeff);
     };
 
-    let d = k * POTTS_NON_GAP_STATES;
-    let r_dim = msa.m_unique + 1;
-    let use_dual = match cfg.backend {
-        PottsSolverBackend::Auto => {
-            k > MAX_PRIMAL_CHOLESKY_ACTIVE_COLS || r_dim.saturating_mul(3) < d.saturating_mul(2)
+    let (regime, raw_opt) = match cfg.backend {
+        PottsSolverBackend::Auto | PottsSolverBackend::ForcePlmDca => (
+            PottsSolverRegime::AsymmetricPlmDca,
+            solve_asymmetric_plmdca(&msa, k),
+        ),
+        PottsSolverBackend::ForceDualWoodbury => {
+            let lambda_f64 = f64::from(cfg.pseudocount_lambda);
+            let freqs = accumulate_empirical_freqs(&msa, k, lambda_f64, false);
+            (
+                PottsSolverRegime::DualWoodbury,
+                solve_dual_woodbury(&msa, &freqs, k, lambda_f64),
+            )
         }
-        PottsSolverBackend::ForcePrimalCholesky => false,
-        PottsSolverBackend::ForceDualWoodbury => true,
-    };
-
-    let lambda_f64 = f64::from(cfg.pseudocount_lambda);
-    let freqs = accumulate_empirical_freqs(&msa, k, lambda_f64, !use_dual);
-    let (regime, raw_opt) = if use_dual {
-        (
-            PottsSolverRegime::DualWoodbury,
-            solve_dual_woodbury(&msa, &freqs, k, lambda_f64),
-        )
-    } else {
-        (
-            PottsSolverRegime::PrimalCholesky,
-            solve_primal_cholesky(&freqs, k, lambda_f64),
-        )
+        PottsSolverBackend::ForcePrimalCholesky => {
+            let lambda_f64 = f64::from(cfg.pseudocount_lambda);
+            let freqs = accumulate_empirical_freqs(&msa, k, lambda_f64, true);
+            (
+                PottsSolverRegime::PrimalCholesky,
+                solve_primal_cholesky(&freqs, k, lambda_f64),
+            )
+        }
     };
     let Some(raw) = raw_opt else {
         return PottsSolveOutcome::abstained(PottsSolverRegime::AbstainedSingular);
@@ -2839,6 +4062,10 @@ mod potts_unit_tests {
             .collect();
         let wt_p = mp.prepare_wt_context(&wt_at_col);
         let wt_d = md.prepare_wt_context(&wt_at_col);
+        assert_eq!(mp.estimator_kind(), PottsEstimatorKind::ContactMfDca);
+        assert_eq!(md.estimator_kind(), PottsEstimatorKind::ContactMfDca);
+        assert_eq!(wt_p.capability(), PottsModelCapability::ContactsOnly);
+        assert_eq!(wt_d.capability(), PottsModelCapability::ContactsOnly);
         let mut_list: Vec<(usize, Residue, Residue)> = (0..c_len.min(4))
             .map(|c| {
                 let w = wt_at_col[c].expect("wt");
@@ -2848,15 +4075,9 @@ mod potts_unit_tests {
         for d in 1..=mut_list.len() {
             let slice = &mut_list[..d];
             assert!((mp.multi_mutant_delta_j(slice) - md.multi_mutant_delta_j(slice)).abs() < 1e-5);
-            let dhp = wt_p.delta_h_nats_from_col_mutations(&mp, slice);
-            let dhd = wt_d.delta_h_nats_from_col_mutations(&md, slice);
-            assert!((dhp - dhd).abs() < 1e-5);
-            assert!(
-                (wt_d.delta_h_bits_from_col_mutations(&md, slice)
-                    - dhd * core::f32::consts::LOG2_E)
-                    .abs()
-                    < 1e-5
-            );
+            // Contact-only mfDCA must strictly abstain (0.0) on mutational Delta H
+            assert_eq!(wt_p.delta_h_nats_from_col_mutations(&mp, slice), 0.0);
+            assert_eq!(wt_d.delta_h_nats_from_col_mutations(&md, slice), 0.0);
         }
 
         if c_len <= 8 {
@@ -3194,7 +4415,7 @@ mod potts_unit_tests {
         );
         assert_eq!(selected.len(), 19);
 
-        // 2. Full K = 256 DualWoodbury solve via Auto backend (no dense K^2*400 allocation)
+        // 2. Full K = 256 AsymmetricPlmDca solve via Auto backend (compact 21-state CSR)
         let k256_scope = PottsColumnScope::domain_window_0based(0, 255).expect("k256 window");
         let flat_256 = build_markov_chain_msa(96, 260, 0xCAFE_2560);
         let out_256 = solve_potts_from_flat_msa(
@@ -3207,8 +4428,12 @@ mod potts_unit_tests {
                 ..PottsSolverConfig::default()
             },
         );
-        assert_eq!(out_256.regime, PottsSolverRegime::DualWoodbury);
-        let model_256 = out_256.model.expect("K=256 DualWoodbury model");
+        assert_eq!(out_256.regime, PottsSolverRegime::AsymmetricPlmDca);
+        let model_256 = out_256.model.expect("K=256 AsymmetricPlmDca model");
+        assert_eq!(
+            model_256.estimator_kind(),
+            PottsEstimatorKind::GenerativePlmDca
+        );
         assert_eq!(model_256.active_cols().len(), MAX_POTTS_ACTIVE_COLS);
         let top = model_256.top_direct_couplings(3, 4);
         assert!(!top.is_empty());
@@ -3220,6 +4445,136 @@ mod potts_unit_tests {
             top_pairs.contains(&(0, 4)) && top_pairs.contains(&(4, 8)),
             "K=256 Markov chain direct contacts must rank in top-4, got {top_pairs:?}"
         );
+    }
+
+    #[test]
+    fn test_plmdca_21state_zero_sum_gauge_and_gapped_wt_hamiltonian() {
+        let n_rows = 160usize;
+        let c_len = 6usize;
+        let mut flat = build_markov_chain_msa(n_rows, c_len, 0x7777_8888);
+        // Inject genuine gaps (state 20) into column 2 in 35% of rows (still >= 50% occ)
+        for r in 0..n_rows {
+            if r % 3 == 0 {
+                flat[r * c_len + 2] = FLAT_MSA_GAP_BYTE;
+            }
+        }
+        let outcome =
+            solve_potts_from_flat_msa(&flat, n_rows, c_len, 128.0, PottsSolverConfig::default());
+        assert_eq!(outcome.regime, PottsSolverRegime::AsymmetricPlmDca);
+        let model = outcome.model.expect("plmDCA solved");
+        assert_eq!(model.estimator_kind(), PottsEstimatorKind::GenerativePlmDca);
+        assert_eq!(
+            model.capability(),
+            PottsModelCapability::GenerativeFitnessAndContacts
+        );
+
+        // 1. Exact 21-state zero-sum gauge on fields & couplings and symmetry J_uv(a,b) == J_vu(b,a)
+        for u in 0..c_len {
+            let h21_sum: f32 =
+                model.fields_zs()[u].iter().copied().sum::<f32>() + model.field_gap_zs(u);
+            assert!(
+                h21_sum.abs() < 1e-4,
+                "21-state field zero-sum violated at col {u}: {h21_sum}"
+            );
+            for v in (u + 1)..c_len {
+                for a in 0..POTTS_ALPHABET_Q {
+                    let r_sum: f32 = (0..POTTS_ALPHABET_Q)
+                        .map(|b| model.coupling_entry_21(u, a, v, b))
+                        .sum();
+                    let c_sum: f32 = (0..POTTS_ALPHABET_Q)
+                        .map(|b| model.coupling_entry_21(u, b, v, a))
+                        .sum();
+                    assert!(r_sum.abs() < 1e-4, "21-state row sum violated: {r_sum}");
+                    assert!(c_sum.abs() < 1e-4, "21-state col sum violated: {c_sum}");
+                    for b in 0..POTTS_ALPHABET_Q {
+                        assert_eq!(
+                            model.coupling_entry_21(u, a, v, b),
+                            model.coupling_entry_21(v, b, u, a)
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Exact 21-state Hamiltonian Delta H consistency when WT has a genuine gap (None) at col 2!
+        let mut wt_at_col: Vec<Option<Residue>> = (0..c_len)
+            .map(|c| Some(Residue::ALL[usize::from(flat[c].min(19))]))
+            .collect();
+        wt_at_col[2] = None; // Genuine WT deletion at active Potts column 2 (state 20)
+        let wt_ctx = model.prepare_wt_context(&wt_at_col);
+        assert_eq!(
+            wt_ctx.capability(),
+            PottsModelCapability::GenerativeFitnessAndContacts
+        );
+        // Mutating a gapped WT site abstains cleanly (0.0)
+        assert_eq!(wt_ctx.single_delta_h_nats(&model, 2, Residue::A), 0.0);
+
+        let eval_h21 = |states: &[usize]| -> f64 {
+            let mut h = 0.0f64;
+            for i in 0..c_len {
+                h += if states[i] < POTTS_NON_GAP_STATES {
+                    f64::from(model.fields_zs()[i][states[i]])
+                } else {
+                    f64::from(model.field_gap_zs(i))
+                };
+                for j in (i + 1)..c_len {
+                    h += f64::from(model.coupling_entry_21(i, states[i], j, states[j]));
+                }
+            }
+            h
+        };
+        let wt_states: Vec<usize> = wt_at_col
+            .iter()
+            .map(|o| o.map_or(POTTS_NON_GAP_STATES, Residue::as_usize))
+            .collect();
+        let h_wt = eval_h21(&wt_states);
+        let mut mut_states = wt_states.clone();
+        let m0 = (wt_states[0] + 1) % 20;
+        let m4 = (wt_states[4] + 2) % 20;
+        mut_states[0] = m0;
+        mut_states[4] = m4;
+        let expected_dh = eval_h21(&mut_states) - h_wt;
+        let actual_dh = f64::from(wt_ctx.delta_h_nats_from_col_mutations(
+            &model,
+            &[
+                (0, Residue::ALL[wt_states[0]], Residue::ALL[m0]),
+                (4, Residue::ALL[wt_states[4]], Residue::ALL[m4]),
+            ],
+        ));
+        assert!(
+            (actual_dh - expected_dh).abs() < 1e-4,
+            "21-state gapped-WT Delta H mismatch: actual={actual_dh} vs expected={expected_dh}"
+        );
+    }
+
+    #[test]
+    fn test_plmdca_row_permutation_invariance() {
+        let n_rows = 160usize;
+        let c_len = 6usize;
+        let mut flat = build_markov_chain_msa(n_rows, c_len, 0x7777_8888);
+        for r in 0..n_rows {
+            if r % 3 == 0 {
+                flat[r * c_len + 2] = FLAT_MSA_GAP_BYTE;
+            }
+        }
+        let model =
+            solve_potts_from_flat_msa(&flat, n_rows, c_len, 128.0, PottsSolverConfig::default())
+                .model
+                .expect("plmDCA solved");
+        let mut rev_flat = Vec::with_capacity(flat.len());
+        for r in (0..n_rows).rev() {
+            rev_flat.extend_from_slice(&flat[r * c_len..(r + 1) * c_len]);
+        }
+        let rev_model = solve_potts_from_flat_msa(
+            &rev_flat,
+            n_rows,
+            c_len,
+            128.0,
+            PottsSolverConfig::default(),
+        )
+        .model
+        .expect("rev plmDCA");
+        assert_eq!(rev_model, model);
     }
 
     #[test]
@@ -3272,7 +4627,9 @@ mod potts_unit_tests {
             PottsCouplingStorage::FactoredWoodbury { r_dim, .. } => {
                 assert_eq!(*r_dim, n_rows + 1, "expected all 1100 unique rows + 1");
             }
-            PottsCouplingStorage::DenseUpper(_) => panic!("expected FactoredWoodbury storage"),
+            PottsCouplingStorage::DenseUpper(_) | PottsCouplingStorage::CompactUpperCsr { .. } => {
+                panic!("expected FactoredWoodbury storage")
+            }
         }
 
         let wt_at_col: Vec<Option<Residue>> = (0..c_len)

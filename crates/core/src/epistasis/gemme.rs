@@ -51,6 +51,24 @@ const MAX_SUBTREE_NODES: usize = 2 * MAX_SUBTREE_LEAVES - 1;
 /// Minimum column non-gap occupancy (`20%`) for full un-damped $T_{\text{JET}}$ weight (GEMME 80%-gap rule).
 const GEMME_FULL_OCCUPANCY_FLOOR: f32 = 0.20;
 
+/// Closed, niche-optimized evolutionary distance scope for GEMME $d_{\min}$ epistasis
+/// (`1 byte`, non-zero niche; Laine et al. 2019 *MBE* 36:2604).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum GemmeDistanceScope {
+    /// Evaluate trace-weighted evolutionary distance strictly over mutually aligned non-gap
+    /// active columns (`A(q, s) = {c in active_cols : s_c < 20}`), guarded by a minimum
+    /// aligned-column floor so partial-domain homologs retain true domain divergence while
+    /// tiny fragments cannot yield spurious `d ~ 0`.
+    #[default]
+    AlignedDomainColumns = 1,
+    /// Legacy full-query denominator (counting unaligned flanking gaps as full mismatches).
+    FullQuery = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<GemmeDistanceScope>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<GemmeDistanceScope>>() == 1);
+
 /// Output of clean-room GEMME hoisting (`t_jet` conservation + decomposed & combined bit-scale landscapes).
 #[derive(Clone, Debug, PartialEq)]
 pub struct GemmeEpistasisResult {
@@ -89,7 +107,8 @@ struct PreparedGemmeMsa {
 }
 
 /// Computes clean-room GEMME ($T_{\text{JET}}$ + $\Delta E_{\text{indep}}$ + $\Delta E_{\text{epi}}$)
-/// directly from a row-major `n_rows × L` MSA matrix (`0..20` canonical AA, `>= 20` normalized to gap).
+/// directly from a row-major `n_rows × L` MSA matrix (`0..20` canonical AA, `>= 20` normalized to gap)
+/// using the canonical [`GemmeDistanceScope::AlignedDomainColumns`] distance scope.
 ///
 /// Returns `None` (clean abstention to [`super::EpistaticFitnessModel::IndependentDirichlet`]) when
 /// `INV-GEMME-DEPTH-GATE-1` preconditions are not met or the landscape has zero variance.
@@ -100,6 +119,27 @@ pub fn compute_gemme_epistasis_from_flat_msa(
     n_rows: usize,
     effective_neff: f32,
     base_dms_delta_e: &[[f32; 20]],
+) -> Option<GemmeEpistasisResult> {
+    compute_gemme_epistasis_from_flat_msa_with_scope(
+        centroid_residues,
+        flat_msa,
+        n_rows,
+        effective_neff,
+        base_dms_delta_e,
+        GemmeDistanceScope::AlignedDomainColumns,
+    )
+}
+
+/// Computes clean-room GEMME with an explicit [`GemmeDistanceScope`] controlling whether
+/// evolutionary distance $d(q, s)$ normalizes over mutually aligned domain columns or full query.
+#[must_use]
+pub fn compute_gemme_epistasis_from_flat_msa_with_scope(
+    centroid_residues: &[Residue],
+    flat_msa: &[u8],
+    n_rows: usize,
+    effective_neff: f32,
+    base_dms_delta_e: &[[f32; 20]],
+    distance_scope: GemmeDistanceScope,
 ) -> Option<GemmeEpistasisResult> {
     let c_len = centroid_residues.len();
     if c_len < 2
@@ -125,7 +165,8 @@ pub fn compute_gemme_epistasis_from_flat_msa(
 
     let scaled_indep =
         compute_calibrated_indep_landscape(&msa.q_norm, &t_jet, base_dms_delta_e, &active_cols)?;
-    let (raw_epi, epi_info_coverage) = compute_raw_epistatic_min_dist(&msa, &t_jet, &active_cols);
+    let (raw_epi, epi_info_coverage) =
+        compute_raw_epistatic_min_dist(&msa, &t_jet, &active_cols, distance_scope);
     let qnorm_epi =
         quantile_match_epistatic_to_indep(&msa.q_norm, &scaled_indep, &raw_epi, &active_cols);
 
@@ -732,13 +773,15 @@ const GEMME_SECOND_MIN_OUTLIER_GAP: f32 = 0.05;
 /// sequence-distance epistasis contributes non-zero weight (Laine et al. 2019 50%-gap filter).
 const MIN_GEMME_GLOBAL_COV_ROWS: usize = 4;
 
-/// Computes Laine et al. (2019) Eqs. 3–6 raw global epistatic minimum-evolutionary-distance score
-/// in a single $O(N \cdot L)$ pass over globally aligned (`>= 50%` active-column coverage) homolog
-/// rows, returning `(raw_epi, global_cov_frac)`.
+/// Computes Laine et al. (2019) Eqs. 3–6 raw epistatic minimum-evolutionary-distance score in a
+/// single $O(N \cdot L)$ pass over qualifying homolog rows under `distance_scope`, returning
+/// `(raw_epi, epi_info_coverage)`.
 ///
-/// Trace-weighted evolutionary distance follows Laine et al. (2019) Eq. 3 verbatim across active
-/// columns (`s_j != q_j`) strictly on sequences passing the 50%-gap coverage filter, with the
-/// published 2nd-minimum outlier guard:
+/// Under [`GemmeDistanceScope::AlignedDomainColumns`] (default), trace-weighted evolutionary
+/// distance evaluates strictly over mutually aligned non-gap active columns (`A(q, s)`) with a
+/// minimum aligned-column floor `(active_cols.len() / 5).clamp(15, 30).min(active_cols.len().div_ceil(2))`,
+/// preserving true domain divergence for partial-domain homologs on multi-domain queries while
+/// rejecting tiny fragments.
 /// - Observed `a != q_i`: `E_raw(i, a) = -d_eff(i, a) in [-d_max, 0.0]` (Eq. 5).
 /// - Unobserved `a != q_i`: `E_raw(i, a) = -(d_max + T_JET(i)) < -d_max` (Eq. 6), strictly worse
 ///   than every observed substitution across the protein and ordered by site conservation `T_JET(i)`.
@@ -751,6 +794,7 @@ fn compute_raw_epistatic_min_dist(
     msa: &PreparedGemmeMsa,
     t_jet: &[f32],
     active_cols: &[usize],
+    distance_scope: GemmeDistanceScope,
 ) -> (Vec<[f32; 20]>, f32) {
     let c_len = msa.c_len;
     let mut min_dist_1 = vec![[f32::INFINITY; 20]; c_len];
@@ -766,26 +810,54 @@ fn compute_raw_epistatic_min_dist(
         return (vec![[0.0f32; 20]; c_len], 0.0);
     }
 
-    let min_global_non_gap = active_cols.len().div_ceil(2);
-    let mut n_global_rows = 0usize;
+    let min_aligned_non_gap = match distance_scope {
+        GemmeDistanceScope::AlignedDomainColumns => active_cols
+            .len()
+            .div_ceil(2)
+            .min((active_cols.len() / 4).max(40))
+            .max(1),
+        GemmeDistanceScope::FullQuery => active_cols.len().div_ceil(2),
+    };
+    let mut n_qualifying_rows = 0usize;
+    let mut sum_qualifying_tjet_cov = 0.0f64;
     for r in 0..msa.n_homologs {
         let row = &msa.homolog_msa[r * c_len..(r + 1) * c_len];
         let mut row_non_gap = 0usize;
+        let mut aligned_t_jet = 0.0f64;
         let mut matched_t_jet = 0.0f64;
         for &c in active_cols {
             let s_aa = row[c];
             if s_aa < FLAT_MSA_GAP_BYTE {
+                let tc = f64::from(t_jet[c]);
                 row_non_gap += 1;
+                aligned_t_jet += tc;
                 if s_aa == msa.q_norm[c] {
-                    matched_t_jet += f64::from(t_jet[c]);
+                    matched_t_jet += tc;
                 }
             }
         }
-        if row_non_gap < min_global_non_gap {
+        if row_non_gap < min_aligned_non_gap {
             continue;
         }
-        n_global_rows += 1;
-        let d_s = (1.0 - (matched_t_jet / total_active_t_jet)).clamp(0.0, 1.0) as f32;
+        let d_s_f64 = match distance_scope {
+            GemmeDistanceScope::AlignedDomainColumns => {
+                if !aligned_t_jet.is_finite() || aligned_t_jet <= 1e-6 {
+                    continue;
+                }
+                // Empirical-Bayes missing-span shrinkage (`gamma = 0.25`, neutral background
+                // `d_0 = 0.50`): exact `1 - M/A` on full-length alignments (`A == T`), while
+                // damping high-variance short partial-domain fragments without applying FullQuery's
+                // 100% mismatch penalty to unaligned flanking domains.
+                let missing_t_jet = (total_active_t_jet - aligned_t_jet).max(0.0);
+                let mismatched_t_jet = (aligned_t_jet - matched_t_jet).max(0.0);
+                let prior_w = 0.25 * missing_t_jet;
+                (mismatched_t_jet + prior_w * 0.50) / (aligned_t_jet + prior_w)
+            }
+            GemmeDistanceScope::FullQuery => 1.0 - (matched_t_jet / total_active_t_jet),
+        };
+        n_qualifying_rows += 1;
+        sum_qualifying_tjet_cov += (aligned_t_jet / total_active_t_jet).clamp(0.0, 1.0);
+        let d_s = d_s_f64.clamp(0.0, 1.0) as f32;
         for &c in active_cols {
             let s_aa = usize::from(row[c]);
             if s_aa < 20 {
@@ -799,13 +871,20 @@ fn compute_raw_epistatic_min_dist(
         }
     }
 
-    if n_global_rows < MIN_GEMME_GLOBAL_COV_ROWS {
+    if n_qualifying_rows < MIN_GEMME_GLOBAL_COV_ROWS {
         return (vec![[0.0f32; 20]; c_len], 0.0);
     }
-    let global_cov_frac = ((n_global_rows as f64) / (msa.n_homologs as f64)).clamp(0.0, 1.0);
+    let aligned_cov_frac = match distance_scope {
+        GemmeDistanceScope::AlignedDomainColumns => {
+            (sum_qualifying_tjet_cov / (msa.n_homologs as f64)).clamp(0.0, 1.0)
+        }
+        GemmeDistanceScope::FullQuery => {
+            ((n_qualifying_rows as f64) / (msa.n_homologs as f64)).clamp(0.0, 1.0)
+        }
+    };
     let (raw_epi, observed_landscape_frac) =
         finalize_raw_epistatic_scores(&msa.q_norm, t_jet, active_cols, &min_dist_1, &min_dist_2);
-    let epi_info_coverage = (global_cov_frac * observed_landscape_frac).clamp(0.0, 1.0) as f32;
+    let epi_info_coverage = (aligned_cov_frac * observed_landscape_frac).clamp(0.0, 1.0) as f32;
     (raw_epi, epi_info_coverage)
 }
 

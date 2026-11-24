@@ -273,6 +273,127 @@ pub fn compute_ekeberg_neff(flat_msa: &[u8], n_rows: usize, l_cols: usize) -> f3
     m_eff as f32
 }
 
+/// Result of Ekeberg (2013) 80%-identity sequence reweighting over the strided sampled MSA rows,
+/// returning `(neff, neff_per_sqrt_len, per_col_weighted_aa)` in a single pass with zero extra I/O.
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    reason = "Sampled counts <= 512 and cluster lengths fit cleanly in f32/f64"
+)]
+fn compute_ekeberg_neff_and_weighted_columns(
+    flat_msa: &[u8],
+    n_rows: usize,
+    l_cols: usize,
+    matched_seq_count: u32,
+) -> (f32, f32, Vec<[f32; 20]>) {
+    if matched_seq_count == 0 || l_cols == 0 {
+        return (0.0, 0.0, Vec::new());
+    }
+    if matched_seq_count == 1 || n_rows <= 1 || flat_msa.len() < n_rows.saturating_mul(l_cols) {
+        let clamped_neff = 1.0f32.clamp(1.0, matched_seq_count as f32);
+        let per_sqrt = clamped_neff / (l_cols.max(1) as f32).sqrt();
+        return (clamped_neff, per_sqrt, Vec::new());
+    }
+    let (unique, total_valid_rows) = coalesce_unique_canonical_rows(flat_msa, n_rows, l_cols);
+    if total_valid_rows == 0 {
+        let clamped_neff = 1.0f32.clamp(1.0, matched_seq_count as f32);
+        let per_sqrt = clamped_neff / (l_cols.max(1) as f32).sqrt();
+        return (clamped_neff, per_sqrt, Vec::new());
+    }
+
+    let neighbors = if unique.len() == 1 {
+        vec![unique[0].multiplicity.max(1)]
+    } else {
+        compute_unique_row_neighbor_counts(flat_msa, l_cols, &unique)
+    };
+
+    let mut count_by_m = vec![0u32; total_valid_rows + 1];
+    let mut col_weighted_f64 = vec![[0.0f64; 20]; l_cols];
+    for (row_meta, &m_u) in unique.iter().zip(neighbors.iter()) {
+        let m_idx = usize::try_from(m_u)
+            .unwrap_or(total_valid_rows)
+            .clamp(1, total_valid_rows);
+        count_by_m[m_idx] = count_by_m[m_idx].saturating_add(row_meta.multiplicity);
+        let w_u = f64::from(row_meta.multiplicity) / (m_idx as f64);
+        let row = &flat_msa[row_meta.row_offset..row_meta.row_offset + l_cols];
+        for (c, &b) in row.iter().enumerate() {
+            if b < EKEBERG_CANONICAL_AA_COUNT {
+                col_weighted_f64[c][usize::from(b)] += w_u;
+            }
+        }
+    }
+
+    let mut m_eff = 0.0f64;
+    for (m, &cnt) in count_by_m.iter().enumerate().skip(1) {
+        if cnt > 0 {
+            m_eff += f64::from(cnt) / (m as f64);
+        }
+    }
+    let clamped_neff = (m_eff as f32).clamp(1.0, matched_seq_count as f32);
+    let per_sqrt = clamped_neff / (l_cols.max(1) as f32).sqrt();
+
+    let col_weighted_f32: Vec<[f32; 20]> = col_weighted_f64
+        .into_iter()
+        .map(|row| {
+            let mut out = [0.0f32; 20];
+            for (dst, src) in out.iter_mut().zip(row) {
+                *dst = src as f32;
+            }
+            out
+        })
+        .collect();
+    (clamped_neff, per_sqrt, col_weighted_f32)
+}
+
+/// Applies Ekeberg-reweighted canonical amino acid frequencies to finalized column stats,
+/// keeping `aa_frequencies`, `dominant_residue`, `shannon_entropy_bits`, `smoothed_entropy_bits`,
+/// `info_content_bits`, and `dms_delta_e` mutually self-consistent (`INV-5`).
+fn apply_ekeberg_reweighted_column_stats(
+    columns: &mut [ColumnConservationStats],
+    centroid: &[Residue],
+    col_counts: &[[u32; Residue::COUNT]],
+    weighted_cols: &[[f32; 20]],
+    neff: f32,
+) {
+    let max_entropy_bits = 20.0f32.log2();
+    for (col_idx, (col, &centroid_aa)) in columns.iter_mut().zip(centroid.iter()).enumerate() {
+        let canon_total: u32 = col_counts
+            .get(col_idx)
+            .map_or(0, |cnt| cnt[..20].iter().sum());
+        if let Some(w_aa) = weighted_cols.get(col_idx) {
+            let w_sum: f32 = w_aa.iter().copied().sum();
+            if w_sum.is_finite() && w_sum > 0.0 {
+                let inv_w = 1.0 / w_sum;
+                let mut aa_freqs = [0.0f32; 20];
+                let mut entropy = 0.0f32;
+                for (a, (&wa, dst)) in w_aa.iter().zip(aa_freqs.iter_mut()).enumerate() {
+                    if wa > 0.0 {
+                        let p = wa * inv_w;
+                        *dst = p;
+                        entropy -= p * p.log2();
+                    }
+                    let _ = a;
+                }
+                entropy = entropy.clamp(0.0, max_entropy_bits);
+                col.aa_frequencies = aa_freqs;
+                col.shannon_entropy_bits = entropy;
+                col.smoothed_entropy_bits = compute_dirichlet_smoothed_entropy_bits_from_freqs(
+                    &aa_freqs,
+                    canon_total.max(1),
+                );
+                col.info_content_bits =
+                    (col.occupancy * (max_entropy_bits - entropy).max(0.0)).max(0.0);
+                if let Some(dom) = dominant_canonical_residue_from_freqs(&aa_freqs) {
+                    col.dominant_residue = dom;
+                }
+            }
+        }
+        let m_eff_i = (neff * col.occupancy).max(0.0);
+        col.dms_delta_e =
+            blosum62_dirichlet_column_delta_e(&col.aa_frequencies, m_eff_i, centroid_aa);
+    }
+}
+
 /// Computes `(neff, neff_per_sqrt_len)` from a flat sampled MSA matrix under Ekeberg et al. (2013)
 /// 80%-identity reweighting, clamping non-empty clades to `[1.0, matched_seq_count]` (`INV-S3A-5`).
 #[inline]
@@ -365,6 +486,60 @@ pub use pvault_core::epistasis::{
 /// 20-state [`BLOSUM62_BG_PROBS`] (`INV-WAVE5-CLADE-ENTROPY-1`).
 pub const CLADE_DIRICHLET_ALPHA: f32 = 0.10;
 
+/// Computes Dirichlet-smoothed 20-state Shannon entropy (`alpha = 0.10`, normalized BLOSUM62
+/// background `q_a`) from canonical amino acid frequencies `aa_frequencies` (`sum == 1.0`)
+/// scaled by finite observed count `sample_count`, shared across unpooled `conservation.rs` and
+/// pooled `epistasis_pool.rs` (`INV-WAVE5-CLADE-ENTROPY-1`, `INV-WAVE4-CLADE-LOG-ODDS-TOLERANCE-3`).
+#[inline]
+#[must_use]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Sequence counts in a single cluster fit within f32 mantissa for smoothed entropy"
+)]
+pub(super) fn compute_dirichlet_smoothed_entropy_bits_from_freqs(
+    aa_frequencies: &[f32; 20],
+    sample_count: u32,
+) -> f32 {
+    if sample_count == 0 {
+        return 20.0f32.log2();
+    }
+    let freq_sum: f32 = aa_frequencies.iter().copied().sum();
+    if !freq_sum.is_finite() || freq_sum <= 0.0 {
+        return 20.0f32.log2();
+    }
+    let bg_sum: f32 = BLOSUM62_BG_PROBS[..20].iter().sum();
+    let inv_bg = if bg_sum > 0.0 { 1.0 / bg_sum } else { 0.05 };
+    let n_f = sample_count as f32;
+    let inv_denom = 1.0 / (n_f + CLADE_DIRICHLET_ALPHA);
+    let inv_freq_sum = 1.0 / freq_sum;
+    let mut h_smooth = 0.0f32;
+    for (r_idx, &q_raw) in BLOSUM62_BG_PROBS[..20].iter().enumerate() {
+        let q_a = q_raw * inv_bg;
+        let p_obs = (aa_frequencies[r_idx] * inv_freq_sum).max(0.0);
+        let p_a = (n_f * p_obs + CLADE_DIRICHLET_ALPHA * q_a) * inv_denom;
+        if p_a > 0.0 {
+            h_smooth -= p_a * p_a.log2();
+        }
+    }
+    h_smooth.max(0.0)
+}
+
+/// Deterministic argmax over canonical Ekeberg-reweighted `aa_frequencies` (tie-broken by
+/// ascending canonical `Residue` index `0..20`), returning `None` when `aa_frequencies` is all zero.
+#[inline]
+#[must_use]
+pub(super) fn dominant_canonical_residue_from_freqs(aa_frequencies: &[f32; 20]) -> Option<Residue> {
+    let mut best_idx: Option<usize> = None;
+    let mut best_freq = 0.0f32;
+    for (idx, &f) in aa_frequencies.iter().enumerate() {
+        if f.is_finite() && f > best_freq {
+            best_freq = f;
+            best_idx = Some(idx);
+        }
+    }
+    best_idx.map(|i| Residue::ALL[i])
+}
+
 #[inline]
 #[expect(
     clippy::cast_precision_loss,
@@ -377,18 +552,12 @@ fn compute_dirichlet_smoothed_entropy_bits(
     if canon_total == 0 {
         return 20.0f32.log2();
     }
-    let bg_sum: f32 = BLOSUM62_BG_PROBS[..20].iter().sum();
-    let inv_bg = if bg_sum > 0.0 { 1.0 / bg_sum } else { 0.05 };
-    let inv_denom = 1.0 / ((canon_total as f32) + CLADE_DIRICHLET_ALPHA);
-    let mut h_smooth = 0.0f32;
-    for (r_idx, &q_raw) in BLOSUM62_BG_PROBS[..20].iter().enumerate() {
-        let q_a = q_raw * inv_bg;
-        let p_a = ((counts[r_idx] as f32) + CLADE_DIRICHLET_ALPHA * q_a) * inv_denom;
-        if p_a > 0.0 {
-            h_smooth -= p_a * p_a.log2();
-        }
+    let inv_canon = 1.0 / (canon_total as f32);
+    let mut freqs = [0.0f32; 20];
+    for (dst, &c) in freqs.iter_mut().zip(counts[..20].iter()) {
+        *dst = (c as f32) * inv_canon;
     }
-    h_smooth.max(0.0)
+    compute_dirichlet_smoothed_entropy_bits_from_freqs(&freqs, canon_total)
 }
 
 /// Per-column evolutionary conservation, logo, and zero-shot DMS statistics computed across a filtered clade.
@@ -505,7 +674,10 @@ impl ColumnConservationStats {
         }
     }
 
-    /// Empirical frequency of the dominant residue (`top_residues[0].count / non_gap_count`).
+    /// Frequency of the dominant residue: returns the Ekeberg-reweighted canonical frequency
+    /// `aa_frequencies[dominant_residue]` when canonical frequencies are populated, falling back
+    /// to raw `top_residues[0].count / non_gap_count` only when `aa_frequencies` is all zero
+    /// (e.g., all-`X` ambiguous columns).
     #[inline]
     #[must_use]
     #[expect(
@@ -513,6 +685,13 @@ impl ColumnConservationStats {
         reason = "Sequence counts in a single cluster fit within f32 mantissa"
     )]
     pub fn dominant_frequency(&self) -> f32 {
+        let dom_idx = self.dominant_residue.as_usize();
+        if dom_idx < 20 {
+            let f = self.aa_frequencies[dom_idx];
+            if f.is_finite() && f > 0.0 {
+                return f;
+            }
+        }
         if self.non_gap_count == 0 {
             0.0
         } else {
@@ -646,7 +825,7 @@ impl<S: VaultStorage> VaultConservationExt<S> for VaultReader<S> {
             matched_seq_count,
         );
 
-        let (neff, neff_per_sqrt_len) = compute_ekeberg_neff_and_per_sqrt_len(
+        let (neff, neff_per_sqrt_len, weighted_cols) = compute_ekeberg_neff_and_weighted_columns(
             &sampled_rows_flat,
             sampled_valid_count,
             c_len,
@@ -654,13 +833,16 @@ impl<S: VaultStorage> VaultConservationExt<S> for VaultReader<S> {
         );
         let foldability_tier = FoldabilityTier::from_neff(neff);
 
-        // Finalize per-column DMS landscape with effective column depth `M_eff_i = neff * occupancy_i`
-        // under the unified PSI-BLAST BLOSUM62 conditional Dirichlet posterior (beta = 10.0).
-        for (col, &centroid_aa) in columns.iter_mut().zip(profile.residues.iter()) {
-            let m_eff_i = (neff * col.occupancy).max(0.0);
-            col.dms_delta_e =
-                blosum62_dirichlet_column_delta_e(&col.aa_frequencies, m_eff_i, centroid_aa);
-        }
+        // Apply Ekeberg-reweighted `aa_frequencies`, `dominant_residue`, entropies, and
+        // `dms_delta_e` (`M_eff_i = neff * occupancy_i`) under the unified BLOSUM62 Dirichlet
+        // posterior (beta = 10.0), matching `epistasis_pool.rs` and eliminating paralog-burst bias.
+        apply_ekeberg_reweighted_column_stats(
+            &mut columns,
+            &profile.residues,
+            &col_counts,
+            &weighted_cols,
+            neff,
+        );
 
         Ok(CladeConservationProfile {
             cluster_id,
@@ -1210,5 +1392,63 @@ mod tests {
             100.0,
             Residue::D
         ));
+    }
+
+    #[test]
+    fn test_conservation_ekeberg_reweights_aa_frequencies_dominant_and_dms_against_paralog_burst()
+    -> anyhow::Result<()> {
+        // 100 identical clones carrying 'A' at col 0 + 20 pairwise-diverged (< 80% id) homologs
+        // all carrying 'W' at col 0. Under Ekeberg reweighting:
+        //  - 100 clones share total weight 1.0
+        //  - 20 diverse homologs carry weight 1.0 each (total 20.0)
+        //  - aa_frequencies[W] ~= 20/21 (~0.952), aa_frequencies[A] ~= 1/21 (~0.048)
+        //  - dominant_residue == W and dominant_frequency() ~= 0.952 (no paralog-burst split-brain!)
+        let mut sto = String::from("# STOCKHOLM 1.0\n#=GF ID BurstFam\n#=GF AC PF90099.1\n");
+        let clone_seq = "ACDEFGHIKLMNPQRSTVWYACDEFGHIKL";
+        for i in 0..100 {
+            let _ = writeln!(sto, "CLONE_{i:03} {clone_seq}");
+        }
+        let aas = b"ACDEFGHIKLMNPQRSTVWY";
+        for d in 0..20usize {
+            let mut seq = Vec::with_capacity(30);
+            seq.push(b'W');
+            for col in 1..30 {
+                // Ensure every diverse homolog differs by > 25% from every other sequence
+                let idx = (col * 7 + d * 11 + (d * col) % 5) % 20;
+                seq.push(aas[idx]);
+            }
+            let s = String::from_utf8(seq)?;
+            let _ = writeln!(sto, "DIV_{d:02} {s}");
+        }
+        sto.push_str("//\n");
+
+        let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+        let tmp = tempfile::tempdir()?;
+        let vault_path = tmp.path().join("paralog_burst_freqs.pvault");
+        writer.finish(&vault_path)?;
+
+        let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
+        let cid0 = ClusterId::new(0).ok_or_else(|| anyhow::anyhow!("cid0"))?;
+        let prof = reader.compute_filtered_column_profile(cid0, None)?;
+        let col0 = &prof.columns[0];
+        assert_eq!(col0.dominant_residue, Residue::W);
+        assert!(
+            col0.aa_frequencies[Residue::W.as_usize()] > 0.90,
+            "expected Ekeberg-reweighted freq[W] > 0.90, got {}",
+            col0.aa_frequencies[Residue::W.as_usize()]
+        );
+        assert!(
+            col0.dominant_frequency() > 0.90,
+            "expected dominant_frequency() > 0.90, got {}",
+            col0.dominant_frequency()
+        );
+        assert!(
+            col0.dms_delta_e[Residue::W.as_usize()] > col0.dms_delta_e[Residue::A.as_usize()],
+            "expected dms_delta_e[W] ({}) > dms_delta_e[A] ({})",
+            col0.dms_delta_e[Residue::W.as_usize()],
+            col0.dms_delta_e[Residue::A.as_usize()]
+        );
+        Ok(())
     }
 }

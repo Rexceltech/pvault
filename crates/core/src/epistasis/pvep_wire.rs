@@ -602,7 +602,7 @@ fn validate_pvep_state_machine(hdr: &ParsedPvepHeader) -> anyhow::Result<()> {
     if hdr.has_potts_cols {
         if !hdr.potts_regime.is_solved() {
             anyhow::bail!(
-                "PVEP has_potts_cols requires solved potts_regime (4 or 5), got {:?}",
+                "PVEP has_potts_cols requires solved potts_regime (4, 5, or 6), got {:?}",
                 hdr.potts_regime
             );
         }
