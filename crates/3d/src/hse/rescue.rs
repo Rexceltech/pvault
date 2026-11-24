@@ -39,24 +39,17 @@ const fn is_finite_xyz(p: [f32; 3]) -> bool {
     p[0].is_finite() && p[1].is_finite() && p[2].is_finite()
 }
 
-/// Returns `true` iff `residue == Residue::G` at 0-based `idx` occupies a positive-$\phi$
-/// left-handed Ramachandran conformation (`phi_i = dihedral(C[i-1], N[i], CA[i], C[i]) > 0`)
-/// on a peptide-contiguous finite backbone triad (`Goldenzweig et al. 2016`; `INV-LANE1-PROSS-SAP-4`).
-///
-/// Fails closed (`false`) at chain termini (`idx == 0`), across `PolymerGapRun` or physical peptide
-/// breaks, or on non-finite/collinear coordinates.
 #[inline]
-#[must_use]
-pub fn is_positive_phi_glycine(
+fn is_positive_phi_glycine_canonical(
     atoms: &[BackboneResidueAtoms],
     idx: usize,
     residue: Residue,
-    gap_runs: &[PolymerGapRun],
+    canon_gaps: &[PolymerGapRun],
 ) -> bool {
     if residue != Residue::G || idx == 0 || idx >= atoms.len() {
         return false;
     }
-    if has_gap_run_at_slice(gap_runs, idx) {
+    if has_gap_run_at_slice(canon_gaps, idx) {
         return false;
     }
     let prev = &atoms[idx - 1];
@@ -81,6 +74,25 @@ pub fn is_positive_phi_glycine(
     }
     let phi = dihedral_angle(prev.c, curr.n, curr.ca, curr.c);
     phi.is_finite() && phi > 0.0
+}
+
+/// Returns `true` iff `residue == Residue::G` at 0-based `idx` occupies a positive-$\phi$
+/// left-handed Ramachandran conformation (`phi_i = dihedral(C[i-1], N[i], CA[i], C[i]) > 0`)
+/// on a peptide-contiguous finite backbone triad (`Goldenzweig et al. 2016`; `INV-LANE1-PROSS-SAP-4`).
+///
+/// Canonicalizes `gap_runs` at the public boundary (zero-allocation when already canonical) and
+/// fails closed (`false`) at chain termini (`idx == 0`), across `PolymerGapRun` or physical peptide
+/// breaks, or on non-finite/collinear coordinates.
+#[inline]
+#[must_use]
+pub fn is_positive_phi_glycine(
+    atoms: &[BackboneResidueAtoms],
+    idx: usize,
+    residue: Residue,
+    gap_runs: &[PolymerGapRun],
+) -> bool {
+    let canon_gaps = canonicalize_polymer_gap_runs(gap_runs, atoms.len());
+    is_positive_phi_glycine_canonical(atoms, idx, residue, canon_gaps.as_ref())
 }
 
 /// Candidate polar/charged solubilizing target amino acids (`D, E, K, R, N, Q, S, T, H`) for
@@ -132,7 +144,7 @@ pub fn propose_pross_surface_rescue_ranked_with_filter(
         };
         let is_pos_phi_gly = match (backbone_filter, canon_gaps.as_deref()) {
             (ProssBackboneFilter::BackboneAtoms { atoms, .. }, Some(gaps)) => {
-                is_positive_phi_glycine(
+                is_positive_phi_glycine_canonical(
                     atoms,
                     usize::from(spot.residue_idx),
                     prior.wt_residue,

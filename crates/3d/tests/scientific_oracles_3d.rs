@@ -2270,6 +2270,39 @@ fn oracle_lane1_pross_positive_phi_gly_protection() {
     assert!(is_positive_phi_glycine(&bb, 1, Residue::G, &[]));
     assert!(!is_positive_phi_glycine(&bb, 3, Residue::G, &[]));
     assert!(!is_positive_phi_glycine(&bb, 1, Residue::A, &[]));
+    // Unsorted gap_runs with break at idx=1 and zero-missing-residue proteolytic nicks
+    // (`PolymerGapRun(1, 0)`) must both fail closed (`false`), while out-of-bounds / idx=0
+    // entries are canonicalized away without suppressing protection at idx=1 (`true`).
+    let unsorted_gaps = [
+        pvault_core::types::PolymerGapRun::new(4, 2),
+        pvault_core::types::PolymerGapRun::new(3, 1),
+        pvault_core::types::PolymerGapRun::new(1, 3),
+    ];
+    assert!(
+        !is_positive_phi_glycine(&bb, 1, Residue::G, &unsorted_gaps),
+        "Unsorted gap_runs placing a break at idx=1 must fail closed"
+    );
+    assert!(
+        !is_positive_phi_glycine(
+            &bb,
+            1,
+            Residue::G,
+            &[pvault_core::types::PolymerGapRun::new(1, 0)]
+        ),
+        "Zero-missing-residue proteolytic nick PolymerGapRun(1, 0) at idx=1 must fail closed"
+    );
+    assert!(
+        is_positive_phi_glycine(
+            &bb,
+            1,
+            Residue::G,
+            &[
+                pvault_core::types::PolymerGapRun::new(99, 3),
+                pvault_core::types::PolymerGapRun::new(0, 5),
+            ]
+        ),
+        "Out-of-bounds and idx=0 gap runs must be stripped by canonicalization"
+    );
 
     let mk_spot = |idx: u16| ResidueSpatialHotspot {
         residue_idx: idx,
