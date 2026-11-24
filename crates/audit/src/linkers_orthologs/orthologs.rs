@@ -5,6 +5,11 @@ use crate::dto::OrthologBackupDto;
 use pvault_core::biophysics::BiophysicsSummaryDto;
 use pvault_core::search::align_dp::{AlignerScratch, align_pct_id_pass1};
 use pvault_core::types::{ClusterId, SeqId, SequenceTermini, TaxId};
+use pvault_query::colabfold::{ChainTaxonCladeProfile, CladeProjectionCache};
+#[cfg(test)]
+pub(crate) use pvault_query::colabfold::{
+    TAX_ID_SYNTHETIC_CONSTRUCT, TAX_ID_UNIDENTIFIED, is_scalar_synthetic_or_unidentified_tax_id,
+};
 use pvault_query::reader::search::TransitiveClusterHit;
 use pvault_query::service::colabfold::extract_bracket_tag;
 use pvault_storage::backend::VaultStorage;
@@ -23,6 +28,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         if range.is_empty() || q_mature_len == 0 {
             return Vec::new();
         }
+        let pvtax = meta.taxonomy().map(std::sync::Arc::as_ref);
+        let mut clade_cache = CladeProjectionCache::new(pvtax);
+        let clade_profile = build_cluster_clade_profile(meta, range.clone(), &mut clade_cache);
         let q_mat_u64 = u64::from(q_mature_len);
         let min_raw_x100 = q_mat_u64 * 85;
         let max_raw_x100 = q_mat_u64 * 115 + MAX_SIGNAL_PEPTIDE_HEADROOM_AA * 100;
@@ -32,7 +40,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             let Some(sid) = SeqId::new(raw_sid) else {
                 continue;
             };
-            if is_excluded_ortholog_taxonomy(meta, sid) {
+            if is_excluded_ortholog_taxonomy(meta, sid, &clade_profile, &mut clade_cache) {
                 continue;
             }
             let termini = self.reader().seq_termini_at(sid);
@@ -160,17 +168,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     }
 }
 
-/// NCBI `TaxID` for `"synthetic construct"` excluded from backup ortholog recommendations
-/// (`INV-W1B-BUFFER-ORTHOLOG-8`).
-pub(crate) const TAX_ID_SYNTHETIC_CONSTRUCT: u32 = 32630;
-/// NCBI `TaxID` for `"unidentified"` excluded from backup ortholog recommendations
-/// (`INV-W1B-BUFFER-ORTHOLOG-8`).
-pub(crate) const TAX_ID_UNIDENTIFIED: u32 = 32644;
-
+#[cfg(test)]
 #[inline]
 #[must_use]
 pub(crate) const fn is_excluded_ortholog_tax_id(tax_id: u32) -> bool {
-    matches!(tax_id, TAX_ID_SYNTHETIC_CONSTRUCT | TAX_ID_UNIDENTIFIED)
+    is_scalar_synthetic_or_unidentified_tax_id(tax_id)
 }
 
 #[inline]
@@ -187,21 +189,66 @@ pub(crate) const fn is_within_ortholog_mature_length_window(
     c100 >= q * 85 && c100 <= q * 115
 }
 
+fn build_cluster_clade_profile(
+    meta: &pvault_storage::metadata::MetadataIndex,
+    range: core::ops::Range<u32>,
+    cache: &mut CladeProjectionCache,
+) -> ChainTaxonCladeProfile {
+    let Some(pvtax) = meta.taxonomy().map(std::sync::Arc::as_ref) else {
+        return ChainTaxonCladeProfile::unavailable();
+    };
+    if range.len() < pvault_query::colabfold::MIN_CLADE_PROFILE_SPECIES as usize {
+        return ChainTaxonCladeProfile::from_admitted_sorted_taxa(Some(pvtax), &[], cache);
+    }
+    let mut admitted = Vec::with_capacity(range.len().min(512));
+    let mut last_raw_tid: Option<TaxId> = None;
+    for raw_sid in range {
+        let Some(sid) = SeqId::new(raw_sid) else {
+            continue;
+        };
+        let Some(raw_tid) = meta
+            .species_tax_id_for_seq(sid)
+            .or_else(|| meta.seq_tax_id(sid))
+        else {
+            continue;
+        };
+        if last_raw_tid == Some(raw_tid) {
+            continue;
+        }
+        last_raw_tid = Some(raw_tid);
+        if let Some(admitted_tid) = cache.admit_sub_order_profile_taxon(pvtax, raw_tid) {
+            admitted.push(admitted_tid);
+        }
+    }
+    admitted.sort_unstable();
+    admitted.dedup();
+    ChainTaxonCladeProfile::from_admitted_sorted_taxa(Some(pvtax), &admitted, cache)
+}
+
 fn is_excluded_ortholog_taxonomy(
     meta: &pvault_storage::metadata::MetadataIndex,
     sid: SeqId,
+    clade_profile: &ChainTaxonCladeProfile,
+    clade_cache: &mut CladeProjectionCache,
 ) -> bool {
-    if let Some(tid) = meta.seq_tax_id(sid)
-        && is_excluded_ortholog_tax_id(tid.get())
+    let pvtax = meta.taxonomy().map(std::sync::Arc::as_ref);
+    let raw_tid = meta.seq_tax_id(sid);
+    if let Some(tid) = raw_tid
+        && !clade_profile
+            .classify_with_cache(pvtax, clade_cache, tid)
+            .is_permitted()
     {
         return true;
     }
     if let Some(stid) = meta.species_tax_id_for_seq(sid)
-        && is_excluded_ortholog_tax_id(stid.get())
+        && Some(stid) != raw_tid
+        && !clade_profile
+            .classify_with_cache(pvtax, clade_cache, stid)
+            .is_permitted()
     {
         return true;
     }
-    if meta.seq_tax_id(sid).is_none()
+    if raw_tid.is_none()
         && let Ok((_, desc)) = meta.get_header(sid)
         && let Some(os) = extract_bracket_tag(&desc, "OS=")
     {

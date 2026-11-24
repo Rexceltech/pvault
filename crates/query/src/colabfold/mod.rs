@@ -44,10 +44,15 @@ pub use fasta::{
 };
 pub(crate) use multimer::synthesize_paired_msa_with_precomputed;
 pub use multimer::{
-    MultimerChainTaxInput, MultimerPairingSummary, MultimerPairingWithTaxa, TarArchiveEntry,
+    ChainTaxonCladeProfile, CladeCountEntry, CladeProjectionCache, CrossChainDiscordanceMatrix,
+    MAX_DISCORDANT_OUTLIER_CLADE_SPECIES, MAX_ISOLATED_OUTLIER_CLADE_SPECIES,
+    MIN_CLADE_PROFILE_SPECIES, MajorCladeAnchor, MultimerChainTaxInput, MultimerPairingSummary,
+    MultimerPairingWithTaxa, OUTLIER_CLADE_FRACTION_INV, TAX_ID_OTHER_SEQUENCES_ROOT,
+    TAX_ID_SYNTHETIC_CONSTRUCT, TAX_ID_UNIDENTIFIED, TarArchiveEntry, TaxonCladeSupport,
     build_colabfold_tar_gz, collect_paired_species_summary_and_taxa_from_hits,
     count_paired_species_and_operons_from_hits, extract_accession_numeric_id,
-    resolve_operon_numeric_id,
+    is_scalar_synthetic_or_unidentified_tax_id, is_sub_order_lca_tax_id,
+    is_synthetic_or_vector_tax_id, resolve_operon_numeric_id,
 };
 pub use projection::filter_and_stratify_projected_rows;
 pub(crate) use projection::{

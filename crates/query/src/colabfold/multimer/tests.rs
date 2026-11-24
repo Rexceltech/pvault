@@ -614,3 +614,403 @@ fn test_inter_chain_pmi_zero_floor_rank1_cancellation_and_heterotrimer_0_2_inter
         "Heterotrimer 0<->2 co-evolving pair ({s_match}) must outscore anti-correlated pair ({s_mismatch})"
     );
 }
+
+const CLADE_PURITY_BASE_NODES: &str = "\
+1\t|\t1\t|\tno rank\t|
+131567\t|\t1\t|\tclade\t|
+2\t|\t131567\t|\tdomain\t|
+2157\t|\t131567\t|\tdomain\t|
+2759\t|\t131567\t|\tdomain\t|
+10239\t|\t1\t|\tsuperkingdom\t|
+28384\t|\t1\t|\tno rank\t|
+81077\t|\t28384\t|\tno rank\t|
+32630\t|\t81077\t|\tspecies\t|
+29278\t|\t28384\t|\tspecies\t|
+32644\t|\t1\t|\tspecies\t|
+33208\t|\t2759\t|\tkingdom\t|
+6073\t|\t33208\t|\tphylum\t|
+7711\t|\t33208\t|\tphylum\t|
+6656\t|\t33208\t|\tphylum\t|
+6231\t|\t33208\t|\tphylum\t|
+33090\t|\t2759\t|\tkingdom\t|
+35493\t|\t33090\t|\tphylum\t|
+1224\t|\t2\t|\tphylum\t|
+200783\t|\t2\t|\tphylum\t|
+562\t|\t1224\t|\tspecies\t|
+9606\t|\t7711\t|\tspecies\t|
+10090\t|\t7711\t|\tspecies\t|
+6100\t|\t6073\t|\tspecies\t|
+7227\t|\t6656\t|\tspecies\t|
+6239\t|\t6231\t|\tspecies\t|
+3702\t|\t35493\t|\tspecies\t|
+";
+
+const CLADE_PURITY_BASE_NAMES: &str = "\
+1\t|\troot\t|\t\t|\tscientific name\t|
+131567\t|\tcellular organisms\t|\t\t|\tscientific name\t|
+2\t|\tBacteria\t|\t\t|\tscientific name\t|
+2157\t|\tArchaea\t|\t\t|\tscientific name\t|
+2759\t|\tEukaryota\t|\t\t|\tscientific name\t|
+10239\t|\tViruses\t|\t\t|\tscientific name\t|
+28384\t|\tother sequences\t|\t\t|\tscientific name\t|
+81077\t|\tartificial sequences\t|\t\t|\tscientific name\t|
+32630\t|\tsynthetic construct\t|\t\t|\tscientific name\t|
+29278\t|\tExpression vector pET\t|\t\t|\tscientific name\t|
+32644\t|\tunidentified\t|\t\t|\tscientific name\t|
+33208\t|\tMetazoa\t|\t\t|\tscientific name\t|
+6073\t|\tCnidaria\t|\t\t|\tscientific name\t|
+7711\t|\tChordata\t|\t\t|\tscientific name\t|
+6656\t|\tArthropoda\t|\t\t|\tscientific name\t|
+6231\t|\tNematoda\t|\t\t|\tscientific name\t|
+33090\t|\tViridiplantae\t|\t\t|\tscientific name\t|
+35493\t|\tStreptophyta\t|\t\t|\tscientific name\t|
+1224\t|\tPseudomonadota\t|\t\t|\tscientific name\t|
+200783\t|\tAquificota\t|\t\t|\tscientific name\t|
+562\t|\tEscherichia coli\t|\t\t|\tscientific name\t|
+9606\t|\tHomo sapiens\t|\t\t|\tscientific name\t|
+10090\t|\tMus musculus\t|\t\t|\tscientific name\t|
+6100\t|\tAequorea victoria\t|\t\t|\tscientific name\t|
+7227\t|\tDrosophila melanogaster\t|\t\t|\tscientific name\t|
+6239\t|\tCaenorhabditis elegans\t|\t\t|\tscientific name\t|
+3702\t|\tArabidopsis thaliana\t|\t\t|\tscientific name\t|
+";
+
+fn append_synthetic_tax_batch(
+    nodes: &mut String,
+    names: &mut String,
+    base_tid: u32,
+    count: u32,
+    parent_tid: u32,
+    rank: &str,
+    prefix: &str,
+) {
+    use std::fmt::Write as _;
+    for i in 0..count {
+        let tid = base_tid + i;
+        let _ = writeln!(nodes, "{tid}\t|\t{parent_tid}\t|\t{rank}\t|");
+        let _ = writeln!(names, "{tid}\t|\t{prefix}{i}\t|\t\t|\tscientific name\t|");
+    }
+}
+
+fn build_clade_purity_test_pvtax(
+    dir: &std::path::Path,
+) -> std::sync::Arc<pvault_storage::taxonomy::TaxPvtaxView> {
+    use pvault_storage::taxonomy::{TaxPvtaxBuilder, TaxPvtaxView, TaxonomyInputSource};
+
+    let mut nodes = String::from(CLADE_PURITY_BASE_NODES);
+    let mut names = String::from(CLADE_PURITY_BASE_NAMES);
+    append_synthetic_tax_batch(
+        &mut nodes,
+        &mut names,
+        50_000,
+        500,
+        6073,
+        "species",
+        "Cnidaria sp",
+    );
+    append_synthetic_tax_batch(
+        &mut nodes,
+        &mut names,
+        60_000,
+        500,
+        7711,
+        "species",
+        "Chordata sp",
+    );
+    append_synthetic_tax_batch(
+        &mut nodes,
+        &mut names,
+        70_000,
+        5_100,
+        1224,
+        "species",
+        "Bacteria sp",
+    );
+    append_synthetic_tax_batch(
+        &mut nodes, &mut names, 80_000, 30, 1224, "genus", "BacGenus",
+    );
+    append_synthetic_tax_batch(
+        &mut nodes,
+        &mut names,
+        85_000,
+        20,
+        2759,
+        "species",
+        "Protist sp",
+    );
+    append_synthetic_tax_batch(
+        &mut nodes,
+        &mut names,
+        86_000,
+        20,
+        33208,
+        "species",
+        "Metazoa sp",
+    );
+
+    let taxdump = dir.join("taxdump");
+    std::fs::create_dir_all(&taxdump).expect("mkdir taxdump");
+    std::fs::write(taxdump.join("nodes.dmp"), nodes).expect("nodes.dmp");
+    std::fs::write(taxdump.join("names.dmp"), names).expect("names.dmp");
+    let pvtax_path = dir.join("tax.pvtax");
+    let src = TaxonomyInputSource::detect(&taxdump).expect("detect");
+    TaxPvtaxBuilder::build_to_file(&src, &pvtax_path, "2026_03").expect("build pvtax");
+    std::sync::Arc::new(
+        TaxPvtaxView::open(
+            &pvtax_path,
+            pvault_storage::format::IntegrityPolicy::VerifyAllCrc32c,
+        )
+        .expect("open pvtax"),
+    )
+}
+
+#[test]
+fn test_clade_purity_layer1_boundaries_and_monotonicity() {
+    use super::clade_purity::{
+        ChainTaxonCladeProfile, CladeProjectionCache, TAX_ID_OTHER_SEQUENCES_ROOT,
+        TAX_ID_SYNTHETIC_CONSTRUCT, TAX_ID_UNIDENTIFIED, TaxonCladeSupport,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let pvtax = build_clade_purity_test_pvtax(tmp.path());
+    let mut cache = CladeProjectionCache::new(Some(&pvtax));
+
+    let tid = |v: u32| TaxId::new(v).expect("nz");
+    let mouse = tid(10090);
+    let ecoli = tid(562);
+    let vector_pet = tid(29278);
+
+    // 1. Synthetic/vector exclusion (both with and without pvtax)
+    let unavail = ChainTaxonCladeProfile::unavailable();
+    assert_eq!(
+        unavail.classify_with_cache(None, &mut cache, tid(TAX_ID_SYNTHETIC_CONSTRUCT)),
+        TaxonCladeSupport::SyntheticOrVectorTaxon
+    );
+    assert_eq!(
+        unavail.classify_with_cache(None, &mut cache, tid(TAX_ID_UNIDENTIFIED)),
+        TaxonCladeSupport::SyntheticOrVectorTaxon
+    );
+    assert_eq!(
+        unavail.classify_with_cache(None, &mut cache, tid(TAX_ID_OTHER_SEQUENCES_ROOT)),
+        TaxonCladeSupport::SyntheticOrVectorTaxon
+    );
+    assert_eq!(
+        unavail.classify_with_cache(None, &mut cache, mouse),
+        TaxonCladeSupport::TaxonomyUnavailable
+    );
+    assert!(
+        unavail
+            .classify_with_cache(None, &mut cache, mouse)
+            .is_permitted()
+    );
+    assert_eq!(
+        unavail.classify_with_cache(Some(&pvtax), &mut cache, vector_pet),
+        TaxonCladeSupport::SyntheticOrVectorTaxon
+    );
+
+    // 2. Active N_c = 9 vs N_c = 10 mono-clade singleton threshold (non-vacuous lower bound)
+    let mut cni_9_plus_mouse: Vec<TaxId> = (50_000..50_008).map(tid).collect();
+    cni_9_plus_mouse.push(mouse);
+    cni_9_plus_mouse.sort_unstable();
+    let prof_9 = ChainTaxonCladeProfile::from_admitted_sorted_taxa(
+        Some(&pvtax),
+        &cni_9_plus_mouse,
+        &mut cache,
+    );
+    assert_eq!(
+        prof_9.classify_with_cache(Some(&pvtax), &mut cache, mouse),
+        TaxonCladeSupport::CongruentClade
+    );
+
+    let mut cni_10_plus_mouse: Vec<TaxId> = (50_000..50_009).map(tid).collect();
+    cni_10_plus_mouse.push(mouse);
+    cni_10_plus_mouse.sort_unstable();
+    let prof_10 = ChainTaxonCladeProfile::from_admitted_sorted_taxa(
+        Some(&pvtax),
+        &cni_10_plus_mouse,
+        &mut cache,
+    );
+    assert!(matches!(
+        prof_10.classify_with_cache(Some(&pvtax), &mut cache, mouse),
+        TaxonCladeSupport::IsolatedOutlierTaxon {
+            dominant_clade_tax_id,
+            outlier_clade_fraction,
+        } if dominant_clade_tax_id == tid(6073) && (outlier_clade_fraction - 0.1).abs() < 1e-5
+    ));
+
+    // 3. Small multi-phylum Swiss-Prot cluster (15 Chordata + 1 Drosophila + 1 C. elegans) preserved
+    let mut sprot_17: Vec<TaxId> = (60_000..60_015).map(tid).collect();
+    sprot_17.push(tid(7227));
+    sprot_17.push(tid(6239));
+    sprot_17.sort_unstable();
+    let prof_17 =
+        ChainTaxonCladeProfile::from_admitted_sorted_taxa(Some(&pvtax), &sprot_17, &mut cache);
+    assert_eq!(
+        prof_17.classify_with_cache(Some(&pvtax), &mut cache, tid(7227)),
+        TaxonCladeSupport::CongruentClade
+    );
+    assert_eq!(
+        prof_17.classify_with_cache(Some(&pvtax), &mut cache, tid(6239)),
+        TaxonCladeSupport::CongruentClade
+    );
+
+    // 4. Deep-tail monotonicity across n = 2 -> 3 at N_c >= 101
+    let mut deep_2_bac: Vec<TaxId> = (60_000..60_100).map(tid).collect();
+    deep_2_bac.push(tid(70_000));
+    deep_2_bac.push(ecoli);
+    deep_2_bac.sort_unstable();
+    let prof_deep_2 =
+        ChainTaxonCladeProfile::from_admitted_sorted_taxa(Some(&pvtax), &deep_2_bac, &mut cache);
+    assert!(
+        !prof_deep_2
+            .classify_with_cache(Some(&pvtax), &mut cache, ecoli)
+            .is_permitted()
+    );
+    deep_2_bac.push(tid(70_001));
+    deep_2_bac.sort_unstable();
+    let prof_deep_3 =
+        ChainTaxonCladeProfile::from_admitted_sorted_taxa(Some(&pvtax), &deep_2_bac, &mut cache);
+    assert_eq!(
+        prof_deep_3.classify_with_cache(Some(&pvtax), &mut cache, ecoli),
+        TaxonCladeSupport::CongruentClade
+    );
+}
+
+#[test]
+fn test_clade_purity_directional_subtree_mass_ancestor_congruence_and_lca() {
+    use super::clade_purity::{ChainTaxonCladeProfile, CladeProjectionCache, TaxonCladeSupport};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let pvtax = build_clade_purity_test_pvtax(tmp.path());
+    let mut cache = CladeProjectionCache::new(Some(&pvtax));
+    let tid = |v: u32| TaxId::new(v).expect("nz");
+    let gfp_sp = tid(6100);
+    let ecoli = tid(562);
+
+    let mut mixed_anc: Vec<TaxId> = (60_000..60_096).map(tid).collect();
+    mixed_anc.extend((85_000..85_003).map(tid));
+    mixed_anc.extend((86_000..86_003).map(tid));
+    mixed_anc.push(gfp_sp);
+    mixed_anc.sort_unstable();
+    let prof_anc =
+        ChainTaxonCladeProfile::from_admitted_sorted_taxa(Some(&pvtax), &mixed_anc, &mut cache);
+    assert_eq!(
+        prof_anc.classify_with_cache(Some(&pvtax), &mut cache, tid(33208)),
+        TaxonCladeSupport::CongruentClade,
+        "Ancestral Kingdom Metazoa inside Chordata cluster must be CongruentClade"
+    );
+    assert_eq!(
+        prof_anc.classify_with_cache(Some(&pvtax), &mut cache, tid(2759)),
+        TaxonCladeSupport::CongruentClade,
+        "Ancestral Domain Eukaryota inside Chordata cluster must be CongruentClade"
+    );
+    assert!(
+        !prof_anc
+            .classify_with_cache(Some(&pvtax), &mut cache, gfp_sp)
+            .is_permitted(),
+        "Basal Eukaryota/Metazoa fallback taxa must NOT inflate directional subtree mass of Cnidaria"
+    );
+
+    let chord_60: Vec<TaxId> = (60_000..60_060).map(tid).collect();
+    let bac_lcas_25: Vec<TaxId> = (80_000..80_025).map(tid).collect();
+    let prof_lca = ChainTaxonCladeProfile::from_species_and_lca_taxa(
+        Some(&pvtax),
+        &chord_60,
+        &bac_lcas_25,
+        &mut cache,
+    );
+    assert_eq!(
+        prof_lca.classify_with_cache(Some(&pvtax), &mut cache, ecoli),
+        TaxonCladeSupport::CongruentClade,
+        "25 bacterial Genus LCAs must credit Bacteria clade mass and pass Layer 1"
+    );
+}
+
+#[test]
+fn test_clade_purity_layer2_discordance_and_prokaryotic_database_skew_safety() {
+    use super::clade_purity::{
+        ChainTaxonCladeProfile, CladeProjectionCache, CrossChainDiscordanceMatrix,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let pvtax = build_clade_purity_test_pvtax(tmp.path());
+    let mut cache = CladeProjectionCache::new(Some(&pvtax));
+    let tid = |v: u32| TaxId::new(v).expect("nz");
+    let chord_anchor = cache
+        .resolve_major_clade(&pvtax, tid(10090))
+        .expect("Chordata anchor");
+    let bac_anchor = cache
+        .resolve_major_clade(&pvtax, tid(562))
+        .expect("Bacteria anchor");
+
+    // 1. Multi-host transgenic contamination: GFP (492 Cnidaria + 8 Chordata [1.6%]) vs LYSC (500 Chordata)
+    let mut gfp_taxa: Vec<TaxId> = (50_000..50_492).map(tid).collect();
+    gfp_taxa.extend((60_000..60_008).map(tid));
+    gfp_taxa.sort_unstable();
+    let lysc_taxa: Vec<TaxId> = (60_000..60_500).map(tid).collect();
+    let gfp_prof =
+        ChainTaxonCladeProfile::from_admitted_sorted_taxa(Some(&pvtax), &gfp_taxa, &mut cache);
+    let lysc_prof =
+        ChainTaxonCladeProfile::from_admitted_sorted_taxa(Some(&pvtax), &lysc_taxa, &mut cache);
+    let disc_gfp =
+        CrossChainDiscordanceMatrix::from_profiles(&[gfp_prof.clone(), lysc_prof.clone()]);
+    assert!(disc_gfp.any_discordant());
+    assert_ne!(disc_gfp.partner_mask(0) & (1u16 << 1), 0);
+    assert!(
+        !gfp_prof.classify_anchor_layer2(chord_anchor).is_permitted(),
+        "8 transgenic Chordata species (1.6% <= 16) in Cnidaria GFP must be rejected by Layer 2"
+    );
+    assert!(
+        lysc_prof
+            .classify_anchor_layer2(chord_anchor)
+            .is_permitted()
+    );
+
+    // 2. Multi-host expression-vector contamination: P53 (496 Chordata + 4 Bacteria [0.8%]) vs MBP (500 Bacteria)
+    let mut p53_taxa: Vec<TaxId> = (60_000..60_496).map(tid).collect();
+    p53_taxa.extend((70_000..70_004).map(tid));
+    p53_taxa.sort_unstable();
+    let mbp_taxa: Vec<TaxId> = (70_000..70_500).map(tid).collect();
+    let p53_prof =
+        ChainTaxonCladeProfile::from_admitted_sorted_taxa(Some(&pvtax), &p53_taxa, &mut cache);
+    let mbp_prof =
+        ChainTaxonCladeProfile::from_admitted_sorted_taxa(Some(&pvtax), &mbp_taxa, &mut cache);
+    let disc_p53 = CrossChainDiscordanceMatrix::from_profiles(&[p53_prof.clone(), mbp_prof]);
+    assert!(disc_p53.any_discordant());
+    assert!(
+        !p53_prof.classify_anchor_layer2(bac_anchor).is_permitted(),
+        "4 recombinant Bacteria hosts (0.8% <= 16) in Chordata P53 must be rejected by Layer 2"
+    );
+
+    // 3. Asymmetric prokaryotic-vs-eukaryotic database skew (HSP70 + BAG1):
+    //    Chain A: 5,000 Bacteria + 50 Chordata (0.99% < 2%, YET n = 50 > 16!)
+    //    Chain B: 200 Chordata + 0 Bacteria
+    //    MUST preserve 100% of Chordata pairs!
+    let mut hsp70_taxa: Vec<TaxId> = (70_000..75_000).map(tid).collect();
+    hsp70_taxa.extend((60_000..60_050).map(tid));
+    hsp70_taxa.sort_unstable();
+    let bag1_taxa: Vec<TaxId> = (60_000..60_200).map(tid).collect();
+    let hsp70_prof =
+        ChainTaxonCladeProfile::from_admitted_sorted_taxa(Some(&pvtax), &hsp70_taxa, &mut cache);
+    let bag1_prof =
+        ChainTaxonCladeProfile::from_admitted_sorted_taxa(Some(&pvtax), &bag1_taxa, &mut cache);
+    assert!(
+        hsp70_prof
+            .classify_anchor_layer2(chord_anchor)
+            .is_permitted(),
+        "50 genuine Chordata species inside 5,000-Bacteria HSP70 superfamily must NOT be rejected by Layer 2"
+    );
+    assert!(
+        bag1_prof
+            .classify_anchor_layer2(chord_anchor)
+            .is_permitted()
+    );
+
+    // 4. Concordant universal ribosomal complex (5,000 Bacteria + 100 Chordata on both chains):
+    //    any_discordant == false -> zero overhead fast path!
+    let disc_ribo = CrossChainDiscordanceMatrix::from_profiles(&[hsp70_prof.clone(), hsp70_prof]);
+    assert!(
+        !disc_ribo.any_discordant(),
+        "Concordant universal multi-kingdom complex must report any_discordant == false"
+    );
+}

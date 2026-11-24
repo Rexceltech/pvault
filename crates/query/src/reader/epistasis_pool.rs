@@ -61,8 +61,9 @@ pub const POOLED_EPISTASIS_MATRIX_BUDGET_BYTES: usize = 524_288;
 /// (matching `MAX_COLABFOLD_QUERY_RESIDUES = 4,096`).
 pub const POOLED_EPISTASIS_MAX_QUERY_LEN: usize = 4_096;
 
-/// Canonical gap sentinel stored inside `FlatMsaMatrix` (`0..20` = canonical `Residue`, `20` = gap).
-pub const FLAT_MSA_GAP_BYTE: u8 = 20;
+/// Canonical gap sentinel stored inside `FlatMsaMatrix` (`0..20` = canonical `Residue`, `20` = gap),
+/// canonically owned by `pvault-core::epistasis`.
+pub use pvault_core::epistasis::FLAT_MSA_GAP_BYTE;
 
 /// Parameters controlling direct zero-`.a3m` multi-cluster match-column pooling.
 #[derive(Clone, Debug)]
@@ -754,7 +755,8 @@ fn finalize_pooled_profile_and_table(
             epistasis_report,
             apc_init: spec.apc_init,
         },
-    );
+    )
+    .with_gemme_from_flat_msa(spec.flat_msa, spec.n_rows);
 
     (clade_profile, hoisted)
 }

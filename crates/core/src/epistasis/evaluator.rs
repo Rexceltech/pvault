@@ -1,6 +1,7 @@
 //! Hoisted Cluster Epistasis Evaluation, Construct Batch Ranking, and Windowed In-Silico DMS.
 
 use super::contacts_csr::{EpistasisGatingMode, HoistedColumn3dContacts};
+use super::gemme::{compute_gemme_epistasis_from_bitmasks, compute_gemme_epistasis_from_flat_msa};
 use super::indel_hmm::{
     ColumnIndelProfile, ColumnInsertionCounts, IndelDefectKind, IndelRunSpan,
     ProjectedConstructColumns, ProjectedIndelDefect, construct_pos1_from_offset,
@@ -14,9 +15,10 @@ use super::msa_mi::{
 use super::parsers::{format_top_defect, parse_labeled_construct_sequence};
 use super::{
     DEFAULT_DMS_TOP_K, EPISTASIS_MARGINAL_SUPPORT_KAPPA, EPISTASIS_PMI_CONTINUITY_TAU,
-    MAX_CONSTRUCT_BATCH_SIZE, MAX_CONSTRUCT_MUTATED_SITES, MAX_DMS_WINDOW_COLS,
-    MIN_BATCH_CLADE_HOMOLOGY_PCT, MIN_BATCH_PARENT_CLADE_BRIDGE_PCT, MIN_BATCH_PARENT_IDENTITY_PCT,
-    MIN_EPISTASIS_PAIRWISE_NEFF, NON_GAP_BITMASK_SLOT, canonical_aa_index,
+    EpistaticFitnessModel, MAX_CONSTRUCT_BATCH_SIZE, MAX_CONSTRUCT_MUTATED_SITES,
+    MAX_DMS_WINDOW_COLS, MIN_BATCH_CLADE_HOMOLOGY_PCT, MIN_BATCH_PARENT_CLADE_BRIDGE_PCT,
+    MIN_BATCH_PARENT_IDENTITY_PCT, MIN_EPISTASIS_PAIRWISE_NEFF, NON_GAP_BITMASK_SLOT,
+    canonical_aa_index,
 };
 use crate::types::{
     CentroidCol, CentroidCol0, CentroidCol1, CentroidColSpan1, ClusterId, Construct, ConstructPos1,
@@ -709,7 +711,12 @@ pub struct HoistedClusterEpistasisTable {
     /// Empirical per-column MSA internal insertion counts (`Vec::new()` when all zero, `INV-S3A-3`).
     pub(super) col_ins_counts: Vec<ColumnInsertionCounts>,
     pub(super) col_indel_profile: Vec<ColumnIndelProfile>,
+    /// Encapsulated mutational fitness model provenance (`INV-DOMAIN-ADT-NICHE-0`).
+    pub(super) fitness_model: EpistaticFitnessModel,
+    /// Per-column total mutational effect $\Delta E_{\text{total}}(i, a) = \Delta E_{\text{indep}} + \Delta E_{\text{epi}}$.
     pub dms_delta_e: Vec<[f32; 20]>,
+    /// Per-column global epistatic mutational effect $\Delta E_{\text{epi}}(i, a)$ (`Vec::new()` under `IndependentDirichlet`).
+    pub(super) dms_delta_e_epistatic: Vec<[f32; 20]>,
     pub ultraconserved_flags: Vec<bool>,
     pub dominant_residues: Vec<Residue>,
     pub epistasis_report: ColumnEpistasisReport,
@@ -748,6 +755,7 @@ pub(super) struct MutatedSitesScan {
     pub(super) aligned_positions: u16,
     pub(super) exact_matches: u16,
     pub(super) delta_e_indep: f32,
+    pub(super) delta_e_epistatic: f32,
     pub(super) ultraconserved_violations: u16,
     pub(super) worst_single: Option<ProjectedMutatedSite>,
     pub(super) worst_indel: Option<ProjectedIndelDefect>,
@@ -918,6 +926,7 @@ struct DmsCoupledPairSpec {
 struct EvaluatedBatchParent {
     at_col: Vec<Option<Residue>>,
     raw_indep: f32,
+    raw_epistatic: f32,
 }
 
 struct EvaluatedBatchCandidate {
@@ -926,6 +935,7 @@ struct EvaluatedBatchCandidate {
     at_col: Vec<Option<Residue>>,
     mutated_sites: u16,
     raw_indep: f32,
+    raw_epistatic: f32,
     ultraconserved_violations: u16,
     is_unaligned_outlier: bool,
     top_defect: String,
@@ -1000,7 +1010,9 @@ impl HoistedClusterEpistasisTable {
             col_residue_masks: input.col_residue_masks,
             col_ins_counts,
             col_indel_profile,
+            fitness_model: EpistaticFitnessModel::IndependentDirichlet,
             dms_delta_e: input.dms_delta_e,
+            dms_delta_e_epistatic: Vec::new(),
             ultraconserved_flags: input.ultraconserved_flags,
             dominant_residues: input.dominant_residues,
             epistasis_report: input.epistasis_report,
@@ -1009,6 +1021,79 @@ impl HoistedClusterEpistasisTable {
             apc_background,
             apc_coupled_mi_bits,
         }
+    }
+
+    /// Returns the encapsulated mutational fitness model provenance (`INV-DOMAIN-ADT-NICHE-0`).
+    #[inline]
+    #[must_use]
+    pub const fn fitness_model(&self) -> EpistaticFitnessModel {
+        self.fitness_model
+    }
+
+    /// Returns the per-column global epistatic mutational effect slice (`&[]` under `IndependentDirichlet`).
+    #[inline]
+    #[must_use]
+    pub fn dms_delta_e_epistatic(&self) -> &[[f32; 20]] {
+        &self.dms_delta_e_epistatic
+    }
+
+    /// Atomically upgrades this table to [`EpistaticFitnessModel::GemmeTraceAndMinDist`] using
+    /// a row-major `n_rows × L` flat MSA when `INV-GEMME-DEPTH-GATE-1` preconditions hold;
+    /// otherwise preserves [`EpistaticFitnessModel::IndependentDirichlet`] unchanged.
+    #[must_use]
+    pub fn with_gemme_from_flat_msa(mut self, flat_msa: &[u8], n_rows: usize) -> Self {
+        if let Some(gemme) = compute_gemme_epistasis_from_flat_msa(
+            &self.centroid_residues,
+            flat_msa,
+            n_rows,
+            self.effective_neff,
+            &self.dms_delta_e,
+        ) {
+            self.fitness_model = EpistaticFitnessModel::GemmeTraceAndMinDist;
+            self.dms_delta_e = gemme.dms_delta_e_combined;
+            self.dms_delta_e_epistatic = gemme.dms_delta_e_epistatic;
+        }
+        self
+    }
+
+    /// Atomically upgrades this table to [`EpistaticFitnessModel::GemmeTraceAndMinDist`] by
+    /// unpacking its hoisted `col_residue_masks` when `INV-GEMME-DEPTH-GATE-1` preconditions hold.
+    #[must_use]
+    pub fn with_gemme_from_bitmasks(mut self) -> Self {
+        if let Some(gemme) = compute_gemme_epistasis_from_bitmasks(
+            &self.centroid_residues,
+            &self.col_residue_masks,
+            usize::from(self.sampled_rows),
+            self.effective_neff,
+            &self.dms_delta_e,
+        ) {
+            self.fitness_model = EpistaticFitnessModel::GemmeTraceAndMinDist;
+            self.dms_delta_e = gemme.dms_delta_e_combined;
+            self.dms_delta_e_epistatic = gemme.dms_delta_e_epistatic;
+        }
+        self
+    }
+
+    /// Returns `(site_indep, site_epi)` for substituting `centroid_residues[col_idx] -> aa` in $O(1)$
+    /// satisfying `site_indep + site_epi == site_total` and exact `(0.0, 0.0)` on WT/non-canonical.
+    #[inline]
+    #[must_use]
+    fn site_delta_e_parts(&self, col_idx: usize, aa: Residue) -> (f32, f32) {
+        let Some(&centroid_aa) = self.centroid_residues.get(col_idx) else {
+            return (0.0, 0.0);
+        };
+        if aa == centroid_aa {
+            return (0.0, 0.0);
+        }
+        let Some(idx) = canonical_aa_index(aa) else {
+            return (0.0, 0.0);
+        };
+        let total = self.dms_delta_e.get(col_idx).map_or(0.0, |row| row[idx]);
+        let epi = self
+            .dms_delta_e_epistatic
+            .get(col_idx)
+            .map_or(0.0, |row| row[idx]);
+        (total - epi, epi)
     }
 
     /// Returns the encapsulated [`ApcBackgroundState`].
@@ -1413,13 +1498,15 @@ impl HoistedClusterEpistasisTable {
         let mut_fit = self.evaluate_construct_residues_glocal(construct_residues);
         let parent_fit = self.evaluate_construct_residues_glocal(parent_residues);
         let delta_e_indep = mut_fit.delta_e_indep - parent_fit.delta_e_indep;
+        let delta_e_epistatic = mut_fit.delta_e_epistatic - parent_fit.delta_e_epistatic;
+        let delta_e_total = delta_e_indep + delta_e_epistatic;
         ConstructFitnessSummary {
             mutated_positions: pair_id.total_mutated_positions,
             delta_e_indep,
-            delta_e_epistatic: 0.0,
-            delta_e_total: delta_e_indep,
+            delta_e_epistatic,
+            delta_e_total,
             effect_class: (pair_id.alignment_denominator() > 0)
-                .then(|| MutationalEffectClass::from_delta_e(delta_e_indep)),
+                .then(|| MutationalEffectClass::from_delta_e(delta_e_total)),
             reference_accession: None,
             reference_pct_id,
         }
@@ -1433,7 +1520,10 @@ impl HoistedClusterEpistasisTable {
             ((f32::from(scan.exact_matches) * 100.0 / f32::from(alignment_denom)) * 10.0).round()
                 / 10.0
         };
-        if scan.total_mutated_positions == 0 && scan.delta_e_indep == 0.0 {
+        if scan.total_mutated_positions == 0
+            && scan.delta_e_indep == 0.0
+            && scan.delta_e_epistatic == 0.0
+        {
             return ConstructFitnessSummary {
                 effect_class: (scan.aligned_positions > 0)
                     .then_some(MutationalEffectClass::NearlyNeutral),
@@ -1441,14 +1531,13 @@ impl HoistedClusterEpistasisTable {
                 ..ConstructFitnessSummary::default()
             };
         }
-        // INV-S3A-1: Unregularized additive pairwise PMI is retired from construct fitness ΔE;
-        // `delta_e_epistatic` remains 0.0 until full Potts/mfDCA coupling inference (`E26` / `RM-134`).
+        let delta_e_total = scan.delta_e_indep + scan.delta_e_epistatic;
         ConstructFitnessSummary {
             mutated_positions: scan.total_mutated_positions,
             delta_e_indep: scan.delta_e_indep,
-            delta_e_epistatic: 0.0,
-            delta_e_total: scan.delta_e_indep,
-            effect_class: Some(MutationalEffectClass::from_delta_e(scan.delta_e_indep)),
+            delta_e_epistatic: scan.delta_e_epistatic,
+            delta_e_total,
+            effect_class: Some(MutationalEffectClass::from_delta_e(delta_e_total)),
             reference_accession: None,
             reference_pct_id,
         }
@@ -1499,26 +1588,31 @@ impl HoistedClusterEpistasisTable {
         }
     }
 
-    /// Returns the construct-level additive pairwise epistatic penalty (`0.0` under `INV-S3A-1`,
-    /// where unregularized additive pairwise PMI has been retired from construct fitness $\Delta E$).
+    /// Returns the hoisted global epistatic mutational effect at `(col_idx, cand_aa)`
+    /// (`0.0` under `IndependentDirichlet` or WT/non-canonical identity; GEMME $\Delta E_{\text{epi}}$
+    /// under `GemmeTraceAndMinDist`).
     #[must_use]
     pub fn evaluate_single_mutation_epistasis(
         &self,
         _construct_residues: &[Residue],
         col_idx: usize,
-        _cand_aa: Residue,
+        cand_aa: Residue,
     ) -> f32 {
-        self.centroid_residues.get(col_idx).map_or(0.0, |_| 0.0)
+        self.site_delta_e_parts(col_idx, cand_aa).1
     }
 
-    /// Returns per-column additive pairwise epistatic penalties (`[0.0; 20]` per column under
-    /// `INV-S3A-1`, where unregularized additive pairwise PMI has been retired from construct fitness $\Delta E$).
+    /// Returns per-column global epistatic mutational effects (`[0.0; 20]` per column under
+    /// `IndependentDirichlet`; hoisted GEMME $\Delta E_{\text{epi}}$ table under `GemmeTraceAndMinDist`).
     #[must_use]
     pub fn evaluate_all_column_epistasis_for_construct(
         &self,
         _construct_residues: &[Residue],
     ) -> Vec<[f32; 20]> {
-        vec![[0.0f32; 20]; self.centroid_residues.len()]
+        if self.dms_delta_e_epistatic.len() == self.centroid_residues.len() {
+            self.dms_delta_e_epistatic.clone()
+        } else {
+            vec![[0.0f32; 20]; self.centroid_residues.len()]
+        }
     }
 
     /// Scores a batch of `1..=128` candidate construct sequences against the hoisted table in a single pass
@@ -1608,8 +1702,11 @@ impl HoistedClusterEpistasisTable {
             ));
         }
 
-        let (ranking_mode, anchor, parent_at_col) =
-            resolve_batch_mode_and_anchor(&raw_candidates, effective_policy, parent_ref);
+        let ResolvedBatchAnchor {
+            ranking_mode,
+            anchor,
+            parent_at_col,
+        } = resolve_batch_mode_and_anchor(&raw_candidates, effective_policy, parent_ref);
         let mut entries = build_ranked_batch_entries(
             raw_candidates,
             ranking_mode,
@@ -1674,6 +1771,7 @@ impl HoistedClusterEpistasisTable {
             Some(EvaluatedBatchParent {
                 at_col,
                 raw_indep: scan.delta_e_indep,
+                raw_epistatic: scan.delta_e_epistatic,
             }),
             opts.parent_policy,
             opts.reference_envelope,
@@ -1715,6 +1813,7 @@ impl HoistedClusterEpistasisTable {
             at_col,
             mutated_sites: scan.total_mutated_positions,
             raw_indep: scan.delta_e_indep,
+            raw_epistatic: scan.delta_e_epistatic,
             ultraconserved_violations: scan.ultraconserved_violations,
             is_unaligned_outlier,
             top_defect,
@@ -1881,6 +1980,7 @@ impl HoistedClusterEpistasisTable {
                     aligned_positions: exact_len,
                     exact_matches: exact_len,
                     delta_e_indep: 0.0,
+                    delta_e_epistatic: 0.0,
                     ultraconserved_violations: 0,
                     worst_single: None,
                     worst_indel: None,
@@ -1928,6 +2028,7 @@ impl HoistedClusterEpistasisTable {
                 aligned_positions: exact_len,
                 exact_matches: exact_len,
                 delta_e_indep: 0.0,
+                delta_e_epistatic: 0.0,
                 ultraconserved_violations: 0,
                 worst_single: None,
                 worst_indel: None,
@@ -1964,6 +2065,7 @@ impl HoistedClusterEpistasisTable {
                 .unwrap_or(u16::MAX);
         let mut exact_matches = 0u16;
         let mut delta_e_indep = 0.0f32;
+        let mut delta_e_epistatic = 0.0f32;
         let mut ultraconserved_violations = 0u16;
         let mut worst_single: Option<ProjectedMutatedSite> = None;
 
@@ -1977,9 +2079,10 @@ impl HoistedClusterEpistasisTable {
                 exact_matches = exact_matches.saturating_add(1);
             } else {
                 total_mutated_positions = total_mutated_positions.saturating_add(1);
-                let site_delta =
-                    canonical_aa_index(mut_aa).map_or(0.0, |idx| self.dms_delta_e[col_idx][idx]);
-                delta_e_indep += site_delta;
+                let (site_indep, site_epi) = self.site_delta_e_parts(col_idx, mut_aa);
+                let site_delta = site_indep + site_epi;
+                delta_e_indep += site_indep;
+                delta_e_epistatic += site_epi;
 
                 if self
                     .ultraconserved_flags
@@ -2018,6 +2121,7 @@ impl HoistedClusterEpistasisTable {
             aligned_positions,
             exact_matches,
             delta_e_indep,
+            delta_e_epistatic,
             ultraconserved_violations,
             worst_single,
             worst_indel: None,
@@ -2061,6 +2165,7 @@ impl HoistedClusterEpistasisTable {
         let mut aligned_positions = 0u16;
         let mut exact_matches = 0u16;
         let mut delta_e_indep = 0.0f32;
+        let mut delta_e_epistatic = 0.0f32;
         let mut ultraconserved_violations = 0u16;
         let mut worst_single: Option<ProjectedMutatedSite> = None;
 
@@ -2079,9 +2184,10 @@ impl HoistedClusterEpistasisTable {
                 continue;
             }
             total_mutated_positions = total_mutated_positions.saturating_add(1);
-            let site_delta =
-                canonical_aa_index(mut_aa).map_or(0.0, |idx| self.dms_delta_e[col_idx][idx]);
-            delta_e_indep += site_delta;
+            let (site_indep, site_epi) = self.site_delta_e_parts(col_idx, mut_aa);
+            let site_delta = site_indep + site_epi;
+            delta_e_indep += site_indep;
+            delta_e_epistatic += site_epi;
 
             if self
                 .ultraconserved_flags
@@ -2119,6 +2225,7 @@ impl HoistedClusterEpistasisTable {
             aligned_positions,
             exact_matches,
             delta_e_indep,
+            delta_e_epistatic,
             ultraconserved_violations,
             worst_single,
             worst_indel: None,
@@ -2615,8 +2722,7 @@ impl HoistedClusterEpistasisTable {
         for target in &ctx.targets {
             let col_idx = target.col_idx;
             let ref_aa = target.ref_aa;
-            let ref_delta =
-                canonical_aa_index(ref_aa).map_or(0.0, |idx| self.dms_delta_e[col_idx][idx]);
+            let (ref_indep, ref_epi) = self.site_delta_e_parts(col_idx, ref_aa);
             let ultraconserved = self
                 .ultraconserved_flags
                 .get(col_idx)
@@ -2632,8 +2738,10 @@ impl HoistedClusterEpistasisTable {
                 if cand_aa == ref_aa {
                     continue;
                 }
-                let cand_delta = self.dms_delta_e[col_idx][cand_aa.as_usize()];
-                let delta_log_odds = cand_delta - ref_delta;
+                let (cand_indep, cand_epi) = self.site_delta_e_parts(col_idx, cand_aa);
+                let delta_log_odds = cand_indep - ref_indep;
+                let epistatic_penalty = cand_epi - ref_epi;
+                let composite_score = delta_log_odds + epistatic_penalty;
                 let mut_char = cand_aa.to_char();
                 singles.push(DmsSingleMutantEntry {
                     rank: 0,
@@ -2642,9 +2750,9 @@ impl HoistedClusterEpistasisTable {
                     wt_aa: ref_char,
                     mut_aa: mut_char,
                     mutation_code: format!("{ref_char}{display_pos}{mut_char}"),
-                    composite_score: delta_log_odds,
+                    composite_score,
                     delta_log_odds,
-                    epistatic_penalty: 0.0,
+                    epistatic_penalty,
                     ultraconserved,
                 });
             }
@@ -3088,23 +3196,18 @@ impl HoistedWtEpistasisContext {
             return WtDeltaFitness::default();
         }
 
-        let site_indep = |col: usize, aa: Residue| -> f32 {
-            let centroid_aa = table.centroid_residues[col];
-            if aa == centroid_aa {
-                0.0
-            } else {
-                canonical_aa_index(aa).map_or(0.0, |idx| table.dms_delta_e[col][idx])
-            }
-        };
-
         let mut delta_e_indep = 0.0f32;
+        let mut delta_e_epistatic = 0.0f32;
         for &(col_u, wt_u, mut_u) in &mapped {
-            delta_e_indep += site_indep(col_u, mut_u) - site_indep(col_u, wt_u);
+            let (mut_indep, mut_epi) = table.site_delta_e_parts(col_u, mut_u);
+            let (wt_indep, wt_epi) = table.site_delta_e_parts(col_u, wt_u);
+            delta_e_indep += mut_indep - wt_indep;
+            delta_e_epistatic += mut_epi - wt_epi;
         }
         WtDeltaFitness {
             delta_e_indep,
-            delta_e_epistatic: 0.0,
-            delta_e_total: delta_e_indep,
+            delta_e_epistatic,
+            delta_e_total: delta_e_indep + delta_e_epistatic,
             mapped_mutations,
         }
     }
@@ -3198,21 +3301,31 @@ fn aligned_column_pairwise_identity_pct(a: &[Option<Residue>], b: &[Option<Resid
     pct_id_from_counts(shared_matches, union_cols)
 }
 
-fn aligned_median_anchor(candidates: &[EvaluatedBatchCandidate]) -> Option<f32> {
-    let mut aligned: Vec<(f32, u16)> = candidates
+fn aligned_median_anchor(candidates: &[EvaluatedBatchCandidate]) -> Option<(f32, f32)> {
+    let mut aligned: Vec<(f32, f32, f32, u16)> = candidates
         .iter()
         .filter(|c| !c.is_unaligned_outlier)
-        .map(|c| (c.raw_indep, c.construct_idx))
+        .map(|c| {
+            (
+                c.raw_indep + c.raw_epistatic,
+                c.raw_indep,
+                c.raw_epistatic,
+                c.construct_idx,
+            )
+        })
         .collect();
     if aligned.is_empty() {
         return None;
     }
-    aligned.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    aligned.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.3.cmp(&b.3)));
     let mid = aligned.len() / 2;
     if aligned.len() % 2 == 1 {
-        Some(aligned[mid].0)
+        Some((aligned[mid].1, aligned[mid].2))
     } else {
-        Some(f32::midpoint(aligned[mid - 1].0, aligned[mid].0))
+        Some((
+            f32::midpoint(aligned[mid - 1].1, aligned[mid].1),
+            f32::midpoint(aligned[mid - 1].2, aligned[mid].2),
+        ))
     }
 }
 
@@ -3240,32 +3353,42 @@ fn count_parent_relative_mutated_sites(
     u16::try_from(diffs).unwrap_or(u16::MAX)
 }
 
+struct ResolvedBatchAnchor {
+    ranking_mode: BatchRankingMode,
+    anchor: Option<(f32, f32)>,
+    parent_at_col: Option<Vec<Option<Residue>>>,
+}
+
 fn resolve_batch_mode_and_anchor(
     candidates: &[EvaluatedBatchCandidate],
     policy: BatchParentPolicy<'_>,
     validated_parent: Option<&EvaluatedBatchParent>,
-) -> (BatchRankingMode, Option<f32>, Option<Vec<Option<Residue>>>) {
+) -> ResolvedBatchAnchor {
     let aligned_count = candidates
         .iter()
         .filter(|c| !c.is_unaligned_outlier)
         .count();
     if aligned_count == 0 {
         return match (policy, validated_parent) {
-            (BatchParentPolicy::ForcedVariantParent(_), Some(parent)) => (
-                BatchRankingMode::ParentAnchored,
-                Some(parent.raw_indep),
-                Some(parent.at_col.clone()),
-            ),
-            _ => (BatchRankingMode::DivergentOrtholog, None, None),
+            (BatchParentPolicy::ForcedVariantParent(_), Some(parent)) => ResolvedBatchAnchor {
+                ranking_mode: BatchRankingMode::ParentAnchored,
+                anchor: Some((parent.raw_indep, parent.raw_epistatic)),
+                parent_at_col: Some(parent.at_col.clone()),
+            },
+            _ => ResolvedBatchAnchor {
+                ranking_mode: BatchRankingMode::DivergentOrtholog,
+                anchor: None,
+                parent_at_col: None,
+            },
         };
     }
 
     match (policy, validated_parent) {
-        (BatchParentPolicy::ForcedVariantParent(_), Some(parent)) => (
-            BatchRankingMode::ParentAnchored,
-            Some(parent.raw_indep),
-            Some(parent.at_col.clone()),
-        ),
+        (BatchParentPolicy::ForcedVariantParent(_), Some(parent)) => ResolvedBatchAnchor {
+            ranking_mode: BatchRankingMode::ParentAnchored,
+            anchor: Some((parent.raw_indep, parent.raw_epistatic)),
+            parent_at_col: Some(parent.at_col.clone()),
+        },
         (BatchParentPolicy::ContextualParent(_), Some(parent)) => {
             let all_near_parent = candidates
                 .iter()
@@ -3275,17 +3398,17 @@ fn resolve_batch_mode_and_anchor(
                         >= MIN_BATCH_PARENT_IDENTITY_PCT
                 });
             if all_near_parent {
-                (
-                    BatchRankingMode::ParentAnchored,
-                    Some(parent.raw_indep),
-                    Some(parent.at_col.clone()),
-                )
+                ResolvedBatchAnchor {
+                    ranking_mode: BatchRankingMode::ParentAnchored,
+                    anchor: Some((parent.raw_indep, parent.raw_epistatic)),
+                    parent_at_col: Some(parent.at_col.clone()),
+                }
             } else {
-                (
-                    BatchRankingMode::DivergentOrtholog,
-                    aligned_median_anchor(candidates),
-                    None,
-                )
+                ResolvedBatchAnchor {
+                    ranking_mode: BatchRankingMode::DivergentOrtholog,
+                    anchor: aligned_median_anchor(candidates),
+                    parent_at_col: None,
+                }
             }
         }
         _ => {
@@ -3300,18 +3423,18 @@ fn resolve_batch_mode_and_anchor(
                                 >= MIN_BATCH_PARENT_IDENTITY_PCT
                         });
                 if all_near_first {
-                    return (
-                        BatchRankingMode::ParentAnchored,
-                        Some(first.raw_indep),
-                        Some(first.at_col.clone()),
-                    );
+                    return ResolvedBatchAnchor {
+                        ranking_mode: BatchRankingMode::ParentAnchored,
+                        anchor: Some((first.raw_indep, first.raw_epistatic)),
+                        parent_at_col: Some(first.at_col.clone()),
+                    };
                 }
             }
-            (
-                BatchRankingMode::DivergentOrtholog,
-                aligned_median_anchor(candidates),
-                None,
-            )
+            ResolvedBatchAnchor {
+                ranking_mode: BatchRankingMode::DivergentOrtholog,
+                anchor: aligned_median_anchor(candidates),
+                parent_at_col: None,
+            }
         }
     }
 }
@@ -3319,27 +3442,30 @@ fn resolve_batch_mode_and_anchor(
 fn build_ranked_batch_entries(
     candidates: Vec<EvaluatedBatchCandidate>,
     ranking_mode: BatchRankingMode,
-    anchor: Option<f32>,
+    anchor: Option<(f32, f32)>,
     parent_at_col: Option<&[Option<Residue>]>,
 ) -> Vec<ConstructBatchRankEntry> {
-    let positive_outlier_anchor = anchor.filter(|&ai| ai > 0.0);
+    let positive_outlier_anchor = anchor.filter(|&(ai, ae)| ai + ae > 0.0);
     candidates
         .into_iter()
         .map(|cand| {
-            let (delta_log_odds, effect_class) = if cand.is_unaligned_outlier {
-                let ai = positive_outlier_anchor.unwrap_or(0.0);
-                (cand.raw_indep - ai, None)
+            let (delta_log_odds, epistatic_penalty, effect_class) = if cand.is_unaligned_outlier {
+                let (ai, ae) = positive_outlier_anchor.unwrap_or((0.0, 0.0));
+                (cand.raw_indep - ai, cand.raw_epistatic - ae, None)
             } else {
-                let ai = anchor.unwrap_or(0.0);
+                let (ai, ae) = anchor.unwrap_or((0.0, 0.0));
                 let indep = cand.raw_indep - ai;
+                let epi = cand.raw_epistatic - ae;
+                let total = indep + epi;
                 let cls = match ranking_mode {
                     BatchRankingMode::ParentAnchored => {
-                        Some(MutationalEffectClass::from_delta_e(indep))
+                        Some(MutationalEffectClass::from_delta_e(total))
                     }
                     BatchRankingMode::DivergentOrtholog => None,
                 };
-                (indep, cls)
+                (indep, epi, cls)
             };
+            let composite_score = delta_log_odds + epistatic_penalty;
             let mutated_sites = if !cand.is_unaligned_outlier
                 && ranking_mode == BatchRankingMode::ParentAnchored
                 && let Some(p_cols) = parent_at_col
@@ -3353,9 +3479,9 @@ fn build_ranked_batch_entries(
                 construct_idx: cand.construct_idx,
                 construct_label: cand.construct_label,
                 mutated_sites,
-                composite_score: delta_log_odds,
+                composite_score,
                 delta_log_odds,
-                epistatic_penalty: 0.0,
+                epistatic_penalty,
                 ultraconserved_violations: cand.ultraconserved_violations,
                 effect_class,
                 is_unaligned_outlier: cand.is_unaligned_outlier,

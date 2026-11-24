@@ -26,6 +26,7 @@ mod wave4b_crop_topology_hygiene;
 mod wave4c_norm_and_templates;
 mod wave7_lane1a_frames_variants;
 mod wave7_lane1b_adts_tables;
+mod wave8_clade_purity_p1_9;
 mod wave_c1_quaternary_and_compartments;
 mod wave_d1_remediation;
 mod wave_d2_biophysics;
