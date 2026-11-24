@@ -2829,6 +2829,27 @@ fn test_potts_hoisted_table_bitmask_parity_and_contact_upgrade_both_apc_modes() 
 }
 
 #[test]
+fn test_pvep_v5_asymmetric_plmdca_roundtrip_and_lazy_decode() {
+    let (_c_hi, flat_hi, base_hi) =
+        build_potts_markov_hoisted_table(80, 128.0, ApcMiInitMode::ComputeIfDeep);
+    let plm = base_hi.with_potts_from_flat_msa(&flat_hi, 80, 16, PottsSolverConfig::default());
+    assert_eq!(plm.potts_regime(), PottsSolverRegime::AsymmetricPlmDca);
+    let wire_plm = plm.encode_wire_bytes();
+    assert_eq!(wire_plm[48], PottsSolverRegime::AsymmetricPlmDca as u8);
+    let dec_plm =
+        HoistedClusterEpistasisTable::decode_wire_bytes(&wire_plm).expect("decode plmDCA");
+    assert_eq!(dec_plm.potts_regime(), PottsSolverRegime::AsymmetricPlmDca);
+    assert_eq!(dec_plm, plm);
+    assert_eq!(
+        dec_plm
+            .potts_model()
+            .expect("lazy plmDCA resolved")
+            .estimator_kind(),
+        PottsEstimatorKind::GenerativePlmDca
+    );
+}
+
+#[test]
 fn test_pvep_v4_potts_roundtrip_and_lazy_decode() {
     // 1. Round-trip for AbstainedLowNeff, ForcePrimalCholesky (even when R < 2/3 D), and DualWoodbury (lambda=0.8)
     let (_c_low, flat_low, base_low) =
@@ -2854,9 +2875,10 @@ fn test_pvep_v4_potts_roundtrip_and_lazy_decode() {
     assert_eq!(dec_abstained, abstained);
     assert!(dec_abstained.potts_model().is_none());
 
-    // Forced Primal when R (= 81) < 2/3 D (= 160) must round-trip as PrimalCholesky!
     let (_c_hi, flat_hi, base_hi) =
         build_potts_markov_hoisted_table(80, 128.0, ApcMiInitMode::ComputeIfDeep);
+
+    // Forced Primal when R (= 81) < 2/3 D (= 160) must round-trip as PrimalCholesky!
     let primal = base_hi.clone().with_potts_from_flat_msa(
         &flat_hi,
         80,
@@ -3171,7 +3193,7 @@ fn test_pvep_v5_potts_k256_roundtrip_and_primal_cap_fail_closed() {
             ..PottsSolverConfig::default()
         },
     );
-    assert_eq!(table.potts_regime(), PottsSolverRegime::DualWoodbury);
+    assert_eq!(table.potts_regime(), PottsSolverRegime::AsymmetricPlmDca);
     assert_eq!(
         table.potts_model().expect("solved").active_cols().len(),
         MAX_POTTS_ACTIVE_COLS
@@ -3195,4 +3217,93 @@ fn test_pvep_v5_potts_k256_roundtrip_and_primal_cap_fail_closed() {
     let mut forged_primal = wire;
     forged_primal[48] = PottsSolverRegime::PrimalCholesky as u8;
     assert!(HoistedClusterEpistasisTable::decode_wire_bytes(&forged_primal).is_err());
+}
+
+#[test]
+fn test_gemme_multidomain_aligned_domain_scope_recovers_partial_domain_homologs() {
+    // 200-aa multi-domain query: domain A [0..40], linker/domain B [40..200].
+    // Homologs:
+    //  - 4 full-length diverged homologs covering [0..200] (50% id everywhere, never mutating col 5 to V)
+    //  - 12 single-domain homologs covering strictly domain A [0..40] (95% id on domain A, carrying A->V at col 5!)
+    //  - 4 tiny 5-aa fragment homologs covering [0..5] carrying A->W at col 5 (must be rejected by min_aligned_cols!)
+    let c_len = 200usize;
+    let centroid: Vec<Residue> = (0..c_len).map(|i| Residue::ALL[i % 20]).collect();
+    let q_bytes: Vec<u8> = centroid.iter().map(|r| r.as_u8()).collect();
+
+    let mut flat = Vec::new();
+    flat.extend_from_slice(&q_bytes);
+    // 32 full-length diverged homologs (~50% id everywhere, broad non-WT coverage across all 200 cols
+    // so active_cols.len() == 200 and observed_landscape_frac is high, while never substituting col 5 to V, W, or Y).
+    for r in 0..32usize {
+        let mut row = q_bytes.clone();
+        for col in 0..c_len {
+            if (col + r) % 2 == 0 {
+                row[col] =
+                    (q_bytes[col] + 1 + u8::try_from((r * 7 + col * 3) % 17).expect("r")) % 20;
+            }
+        }
+        // Keep col 5 strictly WT or A so V, W, and Y never appear in full-length rows.
+        row[5] = if r % 4 == 0 {
+            Residue::A.as_u8()
+        } else {
+            q_bytes[5]
+        };
+        flat.extend_from_slice(&row);
+    }
+    // 12 domain-A-only homologs (60 aligned cols >= 50 floor, ~95% id on domain A, carrying V at col 5)
+    for r in 0..12usize {
+        let mut row = vec![FLAT_MSA_GAP_BYTE; c_len];
+        row[..60].copy_from_slice(&q_bytes[..60]);
+        row[5] = Residue::V.as_u8();
+        row[10 + (r % 45)] = (q_bytes[10 + (r % 45)] + 1) % 20;
+        flat.extend_from_slice(&row);
+    }
+    // 4 tiny 6-aa fragments carrying W at col 5 (6 < min_aligned_cols = 30 -> rejected!)
+    for _ in 0..4 {
+        let mut row = vec![FLAT_MSA_GAP_BYTE; c_len];
+        row[..6].copy_from_slice(&q_bytes[..6]);
+        row[5] = Residue::W.as_u8();
+        flat.extend_from_slice(&row);
+    }
+    let n_rows = flat.len() / c_len;
+    let base_dms = synthetic_dirichlet_for_flat_msa(&centroid, &flat, n_rows, 30.0);
+
+    let res_aligned = compute_gemme_epistasis_from_flat_msa_with_scope(
+        &centroid,
+        &flat,
+        n_rows,
+        30.0,
+        &base_dms,
+        GemmeDistanceScope::AlignedDomainColumns,
+    )
+    .expect("aligned GEMME");
+    let res_full = compute_gemme_epistasis_from_flat_msa_with_scope(
+        &centroid,
+        &flat,
+        n_rows,
+        30.0,
+        &base_dms,
+        GemmeDistanceScope::FullQuery,
+    )
+    .expect("full-query GEMME");
+
+    // Under AlignedDomainColumns, V at col 5 (observed in 12 close domain-A homologs) must score
+    // strictly better than fragment-only W (which must match completely unobserved Y bit-for-bit!)
+    // and strictly better than FullQuery (which drops all 12 domain-A homologs because 40 < 100!).
+    let epi_v_aligned = res_aligned.dms_delta_e_epistatic[5][Residue::V.as_usize()];
+    let epi_w_aligned = res_aligned.dms_delta_e_epistatic[5][Residue::W.as_usize()];
+    let epi_y_aligned = res_aligned.dms_delta_e_epistatic[5][Residue::Y.as_usize()];
+    let epi_v_full = res_full.dms_delta_e_epistatic[5][Residue::V.as_usize()];
+    assert!(
+        (epi_w_aligned - epi_y_aligned).abs() < 1e-6,
+        "Tiny 6-aa fragment W ({epi_w_aligned}) must be rejected identically to unobserved Y ({epi_y_aligned})"
+    );
+    assert!(
+        epi_v_aligned > epi_w_aligned + 0.05,
+        "AlignedDomainColumns must reward close domain-A V ({epi_v_aligned}) over fragment-only W ({epi_w_aligned})"
+    );
+    assert!(
+        epi_v_aligned > epi_v_full + 0.05,
+        "AlignedDomainColumns ({epi_v_aligned}) must rescue domain-A V dropped by FullQuery ({epi_v_full})"
+    );
 }

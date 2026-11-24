@@ -6,7 +6,7 @@ use crate::reader::search::VaultSearchExt;
 use crate::reader::{CentroidProfile, ClusterFacetFilter, TransitiveQueryContext, VaultReader};
 use pvault_codec::delta_codec::{
     DeltaDecodeContext, decode_record_to_a3m_sliced_with_lut_into,
-    decode_record_to_a3m_with_lut_into,
+    decode_record_to_a3m_with_lut_into, decode_record_to_centroid_columns_with_lut_into,
 };
 use pvault_core::search::{
     CompositionBiasMode, ScoringMode, SeqAlignmentOptions, align_query_to_centroid,
@@ -654,6 +654,410 @@ impl<S: VaultStorage> VaultExportExt<S> for VaultReader<S> {
     }
 }
 
+/// Canonical Wayment-Steele et al. (2024, *Nature* 625:832) AF-Cluster DBSCAN minimum core
+/// neighborhood size (`min_samples = 3`, inclusive of self).
+pub const AF_CLUSTER_DBSCAN_MIN_SAMPLES: usize = 3;
+
+/// Bounded interactive sequence cap (`1,024`) for exact pairwise Hamming AF-Cluster DBSCAN
+/// (`<= 4 MiB` flat 1D distance slab, `< 10 ms` CPU runtime).
+pub const AF_CLUSTER_MAX_ROWS: usize = 1_024;
+
+/// Cohesive configuration for authentic Wayment-Steele et al. (2024) AF-Cluster DBSCAN.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct AfClusterDbscanConfig {
+    /// Minimum neighborhood size (inclusive of self) for DBSCAN core-point classification (`3`).
+    pub min_samples: usize,
+    /// Requested number of subclades (`k >= 1`).
+    pub num_subclades: NonZeroU8,
+    /// Target clade index to emit (`0..k`, wrapped modulo discovered clades).
+    pub target_clade_idx: u8,
+    /// Bounded interactive sequence cap (`<= 1,024`).
+    pub max_clustered_rows: usize,
+}
+
+impl AfClusterDbscanConfig {
+    #[inline]
+    #[must_use]
+    pub const fn new(num_subclades: NonZeroU8, target_clade_idx: u8) -> Self {
+        Self {
+            min_samples: AF_CLUSTER_DBSCAN_MIN_SAMPLES,
+            num_subclades,
+            target_clade_idx,
+            max_clustered_rows: AF_CLUSTER_MAX_ROWS,
+        }
+    }
+}
+
+/// Closed flat 1D CSR outcome ADT of Wayment-Steele et al. (2024) AF-Cluster DBSCAN clustering
+/// (zero jagged `Vec<Vec<T>>`, exact $N!$-permutation invariance).
+#[derive(Clone, Debug, PartialEq)]
+pub enum AfClusterDbscanResult {
+    /// Discovered `>= 1` dense DBSCAN clades at Wayment-Steele `eps_max`, stored as a flat 1D CSR
+    /// (`clade_offsets.len() == n_clades + 1`, clade `c` slice = `&clade_members[offsets[c]..offsets[c+1]]`),
+    /// ranked deterministically by `(clade_len DESC, min_intrinsic_key ASC)`.
+    Clustered {
+        optimal_eps: f32,
+        clade_offsets: Vec<u32>,
+        clade_members: Vec<u32>,
+        noise_members: Vec<u32>,
+    },
+    /// Degenerate / unclusterable input (`< min_samples` homologs, zero informative columns, or
+    /// all sequences isolated noise across candidate `eps`) falling back deterministically.
+    DegenerateSingleClade { member_indices: Vec<u32> },
+}
+
+impl AfClusterDbscanResult {
+    /// Returns the number of discovered clades (`0` when [`Self::DegenerateSingleClade`]).
+    #[inline]
+    #[must_use]
+    pub fn clade_count(&self) -> usize {
+        match self {
+            Self::Clustered { clade_offsets, .. } => clade_offsets.len().saturating_sub(1),
+            Self::DegenerateSingleClade { .. } => 0,
+        }
+    }
+
+    /// Returns the member indices belonging to ranked clade `clade_idx`, or `None` if out of bounds.
+    #[inline]
+    #[must_use]
+    pub fn clade_slice(&self, clade_idx: usize) -> Option<&[u32]> {
+        match self {
+            Self::Clustered {
+                clade_offsets,
+                clade_members,
+                ..
+            } => {
+                let lo = *clade_offsets.get(clade_idx)? as usize;
+                let hi = *clade_offsets.get(clade_idx + 1)? as usize;
+                clade_members.get(lo..hi)
+            }
+            Self::DegenerateSingleClade { .. } => None,
+        }
+    }
+}
+
+#[inline]
+fn fnv1a_row_hash(row: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in row {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+/// Computes canonical intrinsic ordering `(row_hash, row_bytes)` over `n_rows` flat rows of width
+/// `c_len`, returning `canon_to_orig` (`canon_idx -> orig_idx`).
+fn canonical_row_permutation(flat_msa: &[u8], n_rows: usize, c_len: usize) -> Vec<usize> {
+    let mut keyed: Vec<(u64, usize)> = (0..n_rows)
+        .map(|r| (fnv1a_row_hash(&flat_msa[r * c_len..(r + 1) * c_len]), r))
+        .collect();
+    keyed.sort_unstable_by(|&(ha, a), &(hb, b)| {
+        ha.cmp(&hb).then_with(|| {
+            flat_msa[a * c_len..(a + 1) * c_len].cmp(&flat_msa[b * c_len..(b + 1) * c_len])
+        })
+    });
+    keyed.into_iter().map(|(_, orig)| orig).collect()
+}
+
+/// Computes the flat 1D `n * n` symmetric pairwise non-gap Hamming edit distance slab
+/// in parallel via Rayon + SIMD/SWAR `count_pairwise_mismatches_and_shared`.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Alignment column counts fit cleanly in f32 for normalized Hamming distance ratios"
+)]
+fn compute_pairwise_hamming_slab(canon_msa: &[u8], n: usize, c_len: usize) -> Vec<f32> {
+    let mut dists = vec![0.0f32; n * n];
+    if n < 2 || c_len == 0 {
+        return dists;
+    }
+    let gap = pvault_core::epistasis::FLAT_MSA_GAP_BYTE;
+    dists
+        .par_chunks_mut(n)
+        .enumerate()
+        .for_each(|(i, row_out)| {
+            let ri = &canon_msa[i * c_len..(i + 1) * c_len];
+            for (j, slot) in row_out.iter_mut().enumerate() {
+                if i == j {
+                    *slot = 0.0;
+                    continue;
+                }
+                let rj = &canon_msa[j * c_len..(j + 1) * c_len];
+                let (mismatches, shared) =
+                    pvault_core::simd::count_pairwise_mismatches_and_shared(ri, rj, gap);
+                *slot = if shared == 0 {
+                    1.0
+                } else {
+                    ((mismatches as f32) / (shared as f32)).clamp(0.0, 1.0)
+                };
+            }
+        });
+    dists
+}
+
+/// Builds deduplicated sorted candidate `eps` thresholds spanning positive pairwise distance
+/// quantiles plus Wayment-Steele (2024) canonical edit-distance grid points `[0.05..=0.70]`.
+fn build_dbscan_eps_grid(dists: &[f32], n: usize) -> Vec<f32> {
+    let mut upper = Vec::with_capacity((n * n.saturating_sub(1)) / 2);
+    for i in 0..n {
+        let base = i * n;
+        for &d in &dists[(base + i + 1)..(base + n)] {
+            if d.is_finite() && d > 0.0 {
+                upper.push(d);
+            }
+        }
+    }
+    let mut grid = Vec::with_capacity(42);
+    grid.push(0.0f32);
+    if !upper.is_empty() {
+        upper.sort_unstable_by(f32::total_cmp);
+        let len = upper.len();
+        for q in 1..=25usize {
+            let idx = (q * (len - 1)) / 26;
+            grid.push(upper[idx]);
+        }
+        grid.push(upper[len - 1]);
+    }
+    for step in 1..=14u8 {
+        grid.push(f32::from(step) * 0.05);
+    }
+    grid.sort_unstable_by(f32::total_cmp);
+    let mut deduped: Vec<f32> = Vec::with_capacity(grid.len());
+    for eps in grid {
+        if deduped.last().is_none_or(|&prev| (eps - prev).abs() > 1e-6) {
+            deduped.push(eps);
+        }
+    }
+    deduped
+}
+
+/// Exact deterministic, $N!$-permutation-invariant DBSCAN at radius `eps` over canonical-order
+/// rows `0..n`: core-point connected components are exact & order-independent, and border points
+/// attach to the component of their nearest core neighbor (tie-broken by smallest canonical index).
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Cluster labels <= n <= 1024 fit cleanly in u32"
+)]
+fn dbscan_labels_at_eps(
+    dists: &[f32],
+    n: usize,
+    eps: f32,
+    min_samples: usize,
+) -> (Vec<u32>, usize, usize) {
+    let mut is_core = vec![false; n];
+    for (u, core_slot) in is_core.iter_mut().enumerate().take(n) {
+        let row = &dists[u * n..(u + 1) * n];
+        let mut count = 0usize;
+        for &d in row {
+            if d <= eps {
+                count += 1;
+                if count >= min_samples {
+                    *core_slot = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut labels = vec![u32::MAX; n];
+    let mut queue: Vec<usize> = Vec::with_capacity(n);
+    let mut n_clades = 0usize;
+    for seed in 0..n {
+        if !is_core[seed] || labels[seed] != u32::MAX {
+            continue;
+        }
+        let cid = n_clades as u32;
+        n_clades += 1;
+        labels[seed] = cid;
+        queue.clear();
+        queue.push(seed);
+        let mut head = 0usize;
+        while head < queue.len() {
+            let cur = queue[head];
+            head += 1;
+            let row = &dists[cur * n..(cur + 1) * n];
+            for (nbr, &d) in row.iter().enumerate() {
+                if is_core[nbr] && labels[nbr] == u32::MAX && d <= eps {
+                    labels[nbr] = cid;
+                    queue.push(nbr);
+                }
+            }
+        }
+    }
+
+    if n_clades == 0 {
+        return (labels, 0, 0);
+    }
+
+    // Deterministic border-point assignment: attach each non-core point within `eps` of any core
+    // point to the component of its nearest core neighbor (ties broken by smallest canonical index).
+    for u in 0..n {
+        if is_core[u] {
+            continue;
+        }
+        let row = &dists[u * n..(u + 1) * n];
+        let mut best_dist = f32::INFINITY;
+        let mut best_cid = u32::MAX;
+        for (nbr, &d) in row.iter().enumerate() {
+            if is_core[nbr] && d <= eps && d < best_dist - 1e-7 {
+                best_dist = d;
+                best_cid = labels[nbr];
+            }
+        }
+        labels[u] = best_cid;
+    }
+
+    let clustered_count = labels.iter().filter(|&&l| l != u32::MAX).count();
+    (labels, n_clades, clustered_count)
+}
+
+/// Runs authentic Wayment-Steele et al. (2024, *Nature* 625:832) pairwise-Hamming DBSCAN over
+/// `n_homologs` flat canonical rows (`0..20` AA, `20` gap; anchor/query excluded), scanning `eps`
+/// to maximize discovered clades (`eps_max`) and packing ranked clades into flat 1D CSR
+/// [`AfClusterDbscanResult`].
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Homolog indices and CSR offsets <= 1024 fit cleanly in u32"
+)]
+pub fn run_afcluster_dbscan_on_flat_msa(
+    flat_homolog_msa: &[u8],
+    n_homologs: usize,
+    c_len: usize,
+    min_samples: usize,
+) -> AfClusterDbscanResult {
+    let min_s = min_samples.max(2);
+    if n_homologs < min_s || c_len == 0 || flat_homolog_msa.len() < n_homologs.saturating_mul(c_len)
+    {
+        return AfClusterDbscanResult::DegenerateSingleClade {
+            member_indices: (0..n_homologs).map(|i| i as u32).collect(),
+        };
+    }
+
+    let canon_to_orig = canonical_row_permutation(flat_homolog_msa, n_homologs, c_len);
+    let mut canon_msa = Vec::with_capacity(n_homologs * c_len);
+    for &orig in &canon_to_orig {
+        canon_msa.extend_from_slice(&flat_homolog_msa[orig * c_len..(orig + 1) * c_len]);
+    }
+
+    let dists = compute_pairwise_hamming_slab(&canon_msa, n_homologs, c_len);
+    let eps_grid = build_dbscan_eps_grid(&dists, n_homologs);
+
+    let mut best_labels: Option<Vec<u32>> = None;
+    let mut best_n_clades = 0usize;
+    let mut best_clustered = 0usize;
+    let mut best_eps = 0.0f32;
+
+    for eps in eps_grid {
+        let (labels, n_clades, clustered) = dbscan_labels_at_eps(&dists, n_homologs, eps, min_s);
+        let is_better = n_clades > best_n_clades
+            || (n_clades == best_n_clades && n_clades > 0 && clustered > best_clustered);
+        if is_better {
+            best_n_clades = n_clades;
+            best_clustered = clustered;
+            best_eps = eps;
+            best_labels = Some(labels);
+        }
+    }
+
+    let Some(labels) = best_labels else {
+        return AfClusterDbscanResult::DegenerateSingleClade {
+            member_indices: canon_to_orig.into_iter().map(|i| i as u32).collect(),
+        };
+    };
+
+    // Rank discovered clades strictly by `(clade_size DESC, min_canon_idx ASC)` (permutation-invariant).
+    let mut clade_sizes = vec![0usize; best_n_clades];
+    let mut clade_min_canon = vec![usize::MAX; best_n_clades];
+    let mut noise_members = Vec::new();
+    for (canon_idx, &lbl) in labels.iter().enumerate() {
+        if lbl == u32::MAX {
+            noise_members.push(canon_to_orig[canon_idx] as u32);
+        } else {
+            let cid = lbl as usize;
+            clade_sizes[cid] += 1;
+            if canon_idx < clade_min_canon[cid] {
+                clade_min_canon[cid] = canon_idx;
+            }
+        }
+    }
+    let mut clade_order: Vec<usize> = (0..best_n_clades).collect();
+    clade_order.sort_unstable_by(|&a, &b| {
+        clade_sizes[b]
+            .cmp(&clade_sizes[a])
+            .then_with(|| clade_min_canon[a].cmp(&clade_min_canon[b]))
+    });
+
+    let mut rank_of_cid = vec![0usize; best_n_clades];
+    let mut clade_offsets = Vec::with_capacity(best_n_clades + 1);
+    clade_offsets.push(0u32);
+    let mut running = 0u32;
+    for (rank, &cid) in clade_order.iter().enumerate() {
+        rank_of_cid[cid] = rank;
+        running += clade_sizes[cid] as u32;
+        clade_offsets.push(running);
+    }
+
+    let mut write_cursors = clade_offsets[..best_n_clades].to_vec();
+    let mut clade_members = vec![0u32; running as usize];
+    for (canon_idx, &lbl) in labels.iter().enumerate() {
+        if lbl != u32::MAX {
+            let rank = rank_of_cid[lbl as usize];
+            let pos = write_cursors[rank] as usize;
+            clade_members[pos] = canon_to_orig[canon_idx] as u32;
+            write_cursors[rank] += 1;
+        }
+    }
+
+    AfClusterDbscanResult::Clustered {
+        optimal_eps: best_eps,
+        clade_offsets,
+        clade_members,
+        noise_members,
+    }
+}
+
+fn decode_flat_homologs_for_afcluster<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    cluster_id: ClusterId,
+    meta: &RawClusterMeta,
+    profile: &CentroidProfile,
+    block_bytes: &[u8],
+    homolog_ids: &[u32],
+) -> Vec<u8> {
+    let view = reader.index_view();
+    let tables = &view.header().global_rans_cdfs;
+    let luts = reader.decode_luts();
+    let c_len = profile.residues.len();
+    let gap = pvault_core::epistasis::FLAT_MSA_GAP_BYTE;
+    let mut flat_homologs = vec![gap; homolog_ids.len() * c_len];
+    flat_homologs
+        .par_chunks_mut(c_len)
+        .zip(homolog_ids.par_iter())
+        .for_each(|(row_out, &raw_id)| {
+            if let Some(sid) = SeqId::new(raw_id)
+                && let Some((entry, role)) = view.resolve_cluster_member(cluster_id, meta, sid)
+                && let Some(rec) = role.slice_from_block(block_bytes)
+            {
+                let dctx = DeltaDecodeContext {
+                    tables,
+                    luts,
+                    centroid: &profile.residues,
+                    col_entropy_bins: &profile.entropy_bins,
+                    pct_id_to_centroid: entry.pct_id_to_centroid,
+                };
+                if decode_record_to_centroid_columns_with_lut_into(&dctx, rec, row_out).is_ok() {
+                    for b in row_out.iter_mut() {
+                        if *b >= gap {
+                            *b = gap;
+                        }
+                    }
+                }
+            }
+        });
+    flat_homologs
+}
+
 fn select_subclade_af_cluster_ids<S: VaultStorage>(
     reader: &VaultReader<S>,
     query: &MsaExportQuery<'_>,
@@ -668,61 +1072,86 @@ fn select_subclade_af_cluster_ids<S: VaultStorage>(
     else {
         return candidate_raw_ids;
     };
-    if candidate_raw_ids.len() <= 1 {
+    if candidate_raw_ids.len() <= 1 || num_subclades.get() <= 1 {
+        let mut out = candidate_raw_ids;
+        if let Some(max_r) = query.max_rows {
+            out.truncate(max_r.get() as usize);
+        }
+        return out;
+    }
+
+    let Ok(profile) = reader.unpack_centroid_profile(query.cluster_id) else {
+        return candidate_raw_ids;
+    };
+    let c_len = profile.residues.len();
+    if c_len == 0 {
         return candidate_raw_ids;
     }
+    let block_bytes = if meta.member_count > 1 {
+        let Some(extent) = meta.delta_extent() else {
+            return candidate_raw_ids;
+        };
+        let Ok(bytes) = reader.storage().fetch_extent(extent) else {
+            return candidate_raw_ids;
+        };
+        bytes
+    } else {
+        bytes::Bytes::new()
+    };
 
-    let k = usize::from(num_subclades.get()).max(1);
-    let idx = usize::from(target_clade_idx) % k;
-    let view = reader.index_view();
-    let meta_idx = reader.metadata();
-    let mut tax_cache = pvault_storage::metadata::SeqTaxRankCache::default();
-    let seq_dir = view.seq_dir();
     let mut had_centroid = false;
-
-    let mut keyed: Vec<(u64, u32)> = candidate_raw_ids
-        .iter()
-        .map(|&raw_id| {
-            let pct = if raw_id == meta.first_seq_id {
-                had_centroid = true;
-                100
-            } else {
-                SeqId::new(raw_id)
-                    .and_then(|sid| {
-                        seq_dir.member_delta_attrs(sid, query.cluster_id, meta.first_seq_id)
-                    })
-                    .map_or(100, |(_, pct_id, _)| pct_id)
-            };
-            let tax = SeqId::new(raw_id)
-                .and_then(|sid| meta_idx.seq_tax_id_cached(sid, &mut tax_cache))
-                .map_or(0, pvault_core::types::TaxId::get);
-            let key_hi = (u64::from(!pct) << 32) | u64::from(tax);
-            (key_hi, raw_id)
-        })
-        .collect();
-
-    let total = keyed.len();
-    let chunk_size = total.div_ceil(k).max(1);
-    let start = (idx * chunk_size).min(total.saturating_sub(1));
-    let end = ((idx + 1) * chunk_size).min(total);
-    if end < total {
-        keyed.select_nth_unstable(end);
+    let mut homolog_ids: Vec<u32> = Vec::with_capacity(candidate_raw_ids.len());
+    for raw_id in candidate_raw_ids {
+        if raw_id == meta.first_seq_id {
+            had_centroid = true;
+        } else {
+            homolog_ids.push(raw_id);
+        }
     }
-    let window = &mut keyed[..end];
-    if start > 0 && start < window.len() {
-        window.select_nth_unstable(start);
+    if homolog_ids.is_empty() {
+        return if had_centroid {
+            vec![meta.first_seq_id]
+        } else {
+            Vec::new()
+        };
     }
-    let clade_slice = &mut window[start..];
-    clade_slice.sort_unstable();
 
-    let mut slice: Vec<u32> = clade_slice.iter().map(|&(_, raw_id)| raw_id).collect();
-    if had_centroid && !slice.contains(&meta.first_seq_id) {
-        slice.insert(0, meta.first_seq_id);
+    let flat_homologs = decode_flat_homologs_for_afcluster(
+        reader,
+        query.cluster_id,
+        meta,
+        &profile,
+        &block_bytes,
+        &homolog_ids,
+    );
+    let cfg = AfClusterDbscanConfig::new(num_subclades, target_clade_idx);
+    let dbscan =
+        run_afcluster_dbscan_on_flat_msa(&flat_homologs, homolog_ids.len(), c_len, cfg.min_samples);
+
+    let chosen_homolog_indices: &[u32] = match &dbscan {
+        AfClusterDbscanResult::Clustered { .. } => {
+            let n_clades = dbscan.clade_count().max(1);
+            let pick = usize::from(cfg.target_clade_idx) % n_clades;
+            dbscan.clade_slice(pick).unwrap_or(&[])
+        }
+        AfClusterDbscanResult::DegenerateSingleClade { member_indices } => {
+            member_indices.as_slice()
+        }
+    };
+
+    let mut out = Vec::with_capacity(chosen_homolog_indices.len() + usize::from(had_centroid));
+    if had_centroid {
+        out.push(meta.first_seq_id);
+    }
+    for &h_idx in chosen_homolog_indices {
+        if let Some(&raw_id) = homolog_ids.get(h_idx as usize) {
+            out.push(raw_id);
+        }
     }
     if let Some(max_r) = query.max_rows {
-        slice.truncate(max_r.get() as usize);
+        out.truncate(max_r.get() as usize);
     }
-    slice
+    out
 }
 
 fn select_filtered_member_ids<S: VaultStorage>(
@@ -741,9 +1170,9 @@ fn select_filtered_member_ids<S: VaultStorage>(
         MsaSubsamplingMode::MaxDiversityHhfilter { target_depth, .. } => {
             (usize::from(target_depth.get()) * 8).clamp(base_cap.min(512), 2048)
         }
-        MsaSubsamplingMode::SubCladeAfCluster { num_subclades, .. } => base_cap
-            .saturating_mul(usize::from(num_subclades.get()))
-            .min(4096),
+        // Full-cluster strided pool up to AF_CLUSTER_MAX_ROWS (1,024), independent of small
+        // `query.max_rows`, deferring `max_rows` truncation strictly until post-DBSCAN selection.
+        MsaSubsamplingMode::SubCladeAfCluster { .. } => AF_CLUSTER_MAX_ROWS,
     };
 
     if is_unconstrained {
@@ -754,6 +1183,17 @@ fn select_filtered_member_ids<S: VaultStorage>(
             return Ok(select_coverage_aware_range_ids(
                 reader, cluster_id, meta, 100, cap, &empty_bm,
             ));
+        }
+        if matches!(subsampling, MsaSubsamplingMode::SubCladeAfCluster { .. })
+            && (meta.member_count as usize) > cap
+        {
+            let total = meta.member_count as usize;
+            let mut ids = Vec::with_capacity(cap);
+            for s in 0..cap {
+                let off = u32::try_from((s * total) / cap).unwrap_or(0);
+                ids.push(meta.first_seq_id.saturating_add(off));
+            }
+            return Ok(ids);
         }
         let count = u32::try_from((meta.member_count as usize).min(cap)).unwrap_or(u32::MAX);
         Ok((meta.first_seq_id..meta.first_seq_id.saturating_add(count)).collect())
@@ -774,7 +1214,12 @@ fn select_filtered_member_ids<S: VaultStorage>(
             )?;
         }
         let bm_len = usize::try_from(bm.len()).unwrap_or(usize::MAX);
-        if matches!(subsampling, MsaSubsamplingMode::MaxDiversityHhfilter { .. }) && bm_len > cap {
+        if matches!(
+            subsampling,
+            MsaSubsamplingMode::MaxDiversityHhfilter { .. }
+                | MsaSubsamplingMode::SubCladeAfCluster { .. }
+        ) && bm_len > cap
+        {
             let all_filtered: Vec<u32> = bm.iter().collect();
             return Ok(select_strided_slice_ids(&all_filtered, cap));
         }
@@ -1332,32 +1777,61 @@ where
     else {
         return Vec::new();
     };
-    let ref_cols = &match_cols_flat[..ref_cols_len];
-    let mut keyed: Vec<(u8, usize)> = Vec::with_capacity(num_rows);
-    keyed.push((!100u8, 0usize));
-    for idx in 1..num_rows {
-        let cand_cols = &match_cols_flat[idx * ref_cols_len..(idx + 1) * ref_cols_len];
-        let pct = pvault_core::simd::a3m_match_identity_pct(cand_cols, ref_cols);
-        keyed.push((!pct, idx));
+    if ref_cols_len == 0 {
+        return (0..num_rows).collect();
     }
-    let idx = usize::from(target_clade_idx) % k;
-    let total = keyed.len();
-    let chunk_size = total.div_ceil(k).max(1);
-    let start = (idx * chunk_size).min(total.saturating_sub(1));
-    let end = ((idx + 1) * chunk_size).min(total);
-    if end < total {
-        keyed.select_nth_unstable(end);
-    }
-    let window = &mut keyed[..end];
-    if start > 0 && start < window.len() {
-        window.select_nth_unstable(start);
-    }
-    let clade_slice = &mut window[start..];
-    clade_slice.sort_unstable();
 
-    let mut selected: Vec<usize> = clade_slice.iter().map(|&(_, row_idx)| row_idx).collect();
-    if !selected.contains(&0) {
-        selected.insert(0, 0);
+    let gap = pvault_core::epistasis::FLAT_MSA_GAP_BYTE;
+    let total_homologs = num_rows - 1;
+    let mut all_homolog_flat = vec![gap; total_homologs * ref_cols_len];
+    for r in 0..total_homologs {
+        let src = &match_cols_flat[(r + 1) * ref_cols_len..(r + 2) * ref_cols_len];
+        let dst = &mut all_homolog_flat[r * ref_cols_len..(r + 1) * ref_cols_len];
+        for (out_b, &ascii) in dst.iter_mut().zip(src.iter()) {
+            *out_b = Residue::from_ascii(ascii)
+                .and_then(pvault_core::epistasis::canonical_aa_index)
+                .map_or(gap, |idx| u8::try_from(idx).unwrap_or(gap));
+        }
+    }
+
+    // For large MSAs (> 1,024 rows), canonically sort homologs by intrinsic key before striding
+    // down to `AF_CLUSTER_MAX_ROWS - 1` so clustering stays O(1) RAM and 100% N!-permutation invariant.
+    let cfg = AfClusterDbscanConfig::new(num_subclades, target_clade_idx);
+    let max_h = cfg.max_clustered_rows.saturating_sub(1).max(1);
+    let (sampled_orig_rows, sampled_flat): (Vec<usize>, Vec<u8>) = if total_homologs > max_h {
+        let canon = canonical_row_permutation(&all_homolog_flat, total_homologs, ref_cols_len);
+        let mut orig_rows = Vec::with_capacity(max_h);
+        let mut flat = Vec::with_capacity(max_h * ref_cols_len);
+        for s in 0..max_h {
+            let h = canon[(s * total_homologs) / max_h];
+            orig_rows.push(h + 1);
+            flat.extend_from_slice(&all_homolog_flat[h * ref_cols_len..(h + 1) * ref_cols_len]);
+        }
+        (orig_rows, flat)
+    } else {
+        ((1..num_rows).collect(), all_homolog_flat)
+    };
+
+    let n_h = sampled_orig_rows.len();
+    let dbscan =
+        run_afcluster_dbscan_on_flat_msa(&sampled_flat, n_h, ref_cols_len, cfg.min_samples);
+    let chosen: &[u32] = match &dbscan {
+        AfClusterDbscanResult::Clustered { .. } => {
+            let n_clades = dbscan.clade_count().max(1);
+            let pick = usize::from(cfg.target_clade_idx) % n_clades;
+            dbscan.clade_slice(pick).unwrap_or(&[])
+        }
+        AfClusterDbscanResult::DegenerateSingleClade { member_indices } => {
+            member_indices.as_slice()
+        }
+    };
+
+    let mut selected = Vec::with_capacity(chosen.len() + 1);
+    selected.push(0usize);
+    for &h_idx in chosen {
+        if let Some(&orig_row) = sampled_orig_rows.get(h_idx as usize) {
+            selected.push(orig_row);
+        }
     }
     selected
 }
@@ -1965,8 +2439,79 @@ mod tests {
             let sub_rows = subsample_exported_a3m_rows(base_rows.clone(), mode);
             let sub_slab = subsample_exported_a3m_slab(base_slab.clone(), mode);
             assert_eq!(sub_rows, rows_from_exported_slab(&sub_slab));
-            assert!(sub_rows.len() <= 3);
+            assert!(!sub_rows.is_empty() && sub_rows[0] == base_rows[0]);
         }
+    }
+
+    #[test]
+    fn test_afcluster_dbscan_separates_iso_identity_clades_and_is_permutation_invariant() {
+        // 40-col query: all 'A'
+        // Clade A (8 seqs): 20 'C' + 20 'A' (exact 50% id to query, ~95% intra-clade id)
+        // Clade B (8 seqs): 20 'A' + 20 'D' (exact 50% id to query, ~95% intra-clade id)
+        let query = ExportedA3mRow {
+            seq_id: None,
+            header: "query".to_owned(),
+            a3m_ascii: vec![b'A'; 40],
+        };
+        let mut rows = vec![query.clone()];
+        for i in 0..8usize {
+            let mut sa = vec![b'A'; 40];
+            sa[..20].fill(b'C');
+            sa[i] = b'E';
+            rows.push(ExportedA3mRow {
+                seq_id: None,
+                header: format!("A_{i}"),
+                a3m_ascii: sa,
+            });
+            let mut sb = vec![b'A'; 40];
+            sb[20..].fill(b'D');
+            sb[20 + i] = b'F';
+            rows.push(ExportedA3mRow {
+                seq_id: None,
+                header: format!("B_{i}"),
+                a3m_ascii: sb,
+            });
+        }
+
+        let c0 = subsample_exported_a3m_rows(
+            rows.clone(),
+            MsaSubsamplingMode::SubCladeAfCluster {
+                num_subclades: NonZeroU8::new(2).expect("2"),
+                target_clade_idx: 0,
+            },
+        );
+        let c1 = subsample_exported_a3m_rows(
+            rows.clone(),
+            MsaSubsamplingMode::SubCladeAfCluster {
+                num_subclades: NonZeroU8::new(2).expect("2"),
+                target_clade_idx: 1,
+            },
+        );
+        assert_eq!(c0.len(), 9);
+        assert_eq!(c1.len(), 9);
+        assert_eq!(c0[0].header, "query");
+        assert_eq!(c1[0].header, "query");
+        let c0_is_a = c0[1..].iter().all(|r| r.header.starts_with("A_"));
+        let c0_is_b = c0[1..].iter().all(|r| r.header.starts_with("B_"));
+        let c1_is_a = c1[1..].iter().all(|r| r.header.starts_with("A_"));
+        let c1_is_b = c1[1..].iter().all(|r| r.header.starts_with("B_"));
+        assert!((c0_is_a && c1_is_b) || (c0_is_b && c1_is_a));
+
+        // Exact N!-permutation invariance on reversed homolog order
+        let mut rev_rows = vec![query];
+        rev_rows.extend(rows[1..].iter().rev().cloned());
+        let rev_c0 = subsample_exported_a3m_rows(
+            rev_rows,
+            MsaSubsamplingMode::SubCladeAfCluster {
+                num_subclades: NonZeroU8::new(2).expect("2"),
+                target_clade_idx: 0,
+            },
+        );
+        let mut h_orig: Vec<&str> = c0.iter().map(|r| r.header.as_str()).collect();
+        let mut h_rev: Vec<&str> = rev_c0.iter().map(|r| r.header.as_str()).collect();
+        h_orig.sort_unstable();
+        h_rev.sort_unstable();
+        assert_eq!(h_orig, h_rev);
     }
 
     #[test]

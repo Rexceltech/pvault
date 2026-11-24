@@ -1240,3 +1240,611 @@ fn test_p0_3_bionj_16_leaf_caterpillar_and_balanced_permutation_invariance() {
         }
     }
 }
+
+fn splitmix64_next(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn splitmix64_f64(state: &mut u64) -> f64 {
+    // 53-bit uniform mantissa in [0.0, 1.0)
+    ((splitmix64_next(state) >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+}
+
+fn sample_categorical_20(probs: &[f64; 20], rng: &mut u64) -> usize {
+    let u = splitmix64_f64(rng);
+    let mut acc = 0.0_f64;
+    for (idx, &p) in probs.iter().enumerate() {
+        acc += p.max(0.0);
+        if u <= acc {
+            return idx;
+        }
+    }
+    19
+}
+
+fn average_ranks(values: &[f64]) -> Vec<f64> {
+    let mut order: Vec<usize> = (0..values.len()).collect();
+    order.sort_by(|&a, &b| values[a].total_cmp(&values[b]));
+    let mut ranks = vec![0.0_f64; values.len()];
+    let mut i = 0;
+    while i < order.len() {
+        let mut j = i + 1;
+        while j < order.len() && (values[order[j]] - values[order[i]]).abs() <= 1e-12 {
+            j += 1;
+        }
+        let avg_rank = 0.5 * ((i + j - 1) as f64);
+        for &idx in &order[i..j] {
+            ranks[idx] = avg_rank;
+        }
+        i = j;
+    }
+    ranks
+}
+
+fn spearman_rank_corr(xs: &[f64], ys: &[f64]) -> f64 {
+    assert_eq!(xs.len(), ys.len());
+    let rx = average_ranks(xs);
+    let ry = average_ranks(ys);
+    let n = rx.len() as f64;
+    let mx = rx.iter().sum::<f64>() / n;
+    let my = ry.iter().sum::<f64>() / n;
+    let mut num = 0.0_f64;
+    let mut dx2 = 0.0_f64;
+    let mut dy2 = 0.0_f64;
+    for (&a, &b) in rx.iter().zip(&ry) {
+        let da = a - mx;
+        let db = b - my;
+        num += da * db;
+        dx2 += da * da;
+        dy2 += db * db;
+    }
+    if dx2 <= 0.0 || dy2 <= 0.0 {
+        0.0
+    } else {
+        num / (dx2 * dy2).sqrt()
+    }
+}
+
+fn build_synthetic_k200_potts_msa() -> (Vec<u8>, Vec<Residue>, usize, usize) {
+    const K: usize = 200;
+    const N: usize = 320;
+    let mut rng = 0x504F_5454_5332_3030_u64;
+    let wt: Vec<u8> = (0..K).map(|c| u8::try_from(c % 20).unwrap()).collect();
+    let wt_res: Vec<Residue> = wt.iter().map(|&b| Residue::from_u8(b).unwrap()).collect();
+    let mut flat = vec![0u8; N * K];
+    flat[..K].copy_from_slice(&wt);
+    for r in 1..N {
+        let row = &mut flat[r * K..(r + 1) * K];
+        for c in 0..K {
+            let u = splitmix64_f64(&mut rng);
+            let w = wt[c];
+            row[c] = if c < 40 {
+                // Conserved sites: ~94% WT
+                if u < 0.94 {
+                    w
+                } else {
+                    (w + 1 + ((splitmix64_next(&mut rng) % 3) as u8)) % 20
+                }
+            } else if c < 120 {
+                // Moderately conserved sites: smooth conservation gradient from 82% down to 22% WT
+                let frac = ((c - 40) as f64) / 79.0;
+                let p_wt = 0.82 - 0.60 * frac;
+                if u < p_wt {
+                    w
+                } else {
+                    (w + 1 + ((splitmix64_next(&mut rng) % 5) as u8)) % 20
+                }
+            } else {
+                // Variable sites: uniform across all 20 canonical amino acids (5% each)
+                u8::try_from(splitmix64_next(&mut rng) % 20).unwrap()
+            };
+        }
+        // Embed 5 direct co-evolving pairs in cols 40..50 (charge-swap D/K vs K/D)
+        for p in 0..5 {
+            let c1 = 40 + 2 * p;
+            let c2 = c1 + 1;
+            let flip = splitmix64_f64(&mut rng) < 0.45;
+            row[c1] = if flip {
+                Residue::K.as_u8()
+            } else {
+                Residue::D.as_u8()
+            };
+            row[c2] = if flip {
+                Residue::D.as_u8()
+            } else {
+                Residue::K.as_u8()
+            };
+        }
+    }
+    (flat, wt_res, N, K)
+}
+
+#[test]
+fn test_lane3_dark_oracle_1_potts_k200_conserved_vs_variable_monotonicity() {
+    use pvault_core::epistasis::{
+        PottsEstimatorKind, PottsModelCapability, PottsSolverBackend, PottsSolverConfig,
+        PottsSolverRegime, solve_potts_from_flat_msa,
+    };
+
+    let (flat, wt_res, n_rows, k_cols) = build_synthetic_k200_potts_msa();
+
+    // 1. Default Auto solver MUST select canonical AsymmetricPlmDca and eliminate Plefka inversion.
+    let plm_out =
+        solve_potts_from_flat_msa(&flat, n_rows, k_cols, 200.0, PottsSolverConfig::default());
+    assert_eq!(plm_out.regime, PottsSolverRegime::AsymmetricPlmDca);
+    let model = plm_out
+        .model
+        .expect("plmDCA must solve on K=200, N=320 MSA");
+    assert_eq!(model.estimator_kind(), PottsEstimatorKind::GenerativePlmDca);
+    assert_eq!(
+        model.capability(),
+        PottsModelCapability::GenerativeFitnessAndContacts
+    );
+
+    let wt_opt: Vec<Option<Residue>> = wt_res.iter().copied().map(Some).collect();
+    let wt_ctx = model.prepare_wt_context(&wt_opt);
+    assert_eq!(
+        wt_ctx.capability(),
+        PottsModelCapability::GenerativeFitnessAndContacts
+    );
+
+    // Compute per-site Shannon entropy and mean non-WT single-mutant Delta H.
+    let mut neg_entropy = Vec::with_capacity(k_cols);
+    let mut neg_mean_dh = Vec::with_capacity(k_cols);
+    let mut mean_dh_per_col = Vec::with_capacity(k_cols);
+    for c in 0..k_cols {
+        let mut counts = [0u32; 20];
+        for r in 0..n_rows {
+            counts[usize::from(flat[r * k_cols + c])] += 1;
+        }
+        let mut h_bits = 0.0_f64;
+        for &cnt in &counts {
+            if cnt > 0 {
+                let p = f64::from(cnt) / (n_rows as f64);
+                h_bits -= p * p.log2();
+            }
+        }
+        let w = wt_res[c].as_usize();
+        let mut sum_dh = 0.0_f64;
+        for a in 0..20 {
+            if a != w {
+                sum_dh += f64::from(wt_ctx.single_delta_h_nats(&model, c, Residue::ALL[a]));
+            }
+        }
+        let mean_dh = sum_dh / 19.0;
+        neg_entropy.push(-h_bits);
+        neg_mean_dh.push(-mean_dh);
+        mean_dh_per_col.push(mean_dh);
+    }
+
+    let conserved_mean: f64 = mean_dh_per_col[..40].iter().sum::<f64>() / 40.0;
+    let moderate_mean: f64 = mean_dh_per_col[40..120].iter().sum::<f64>() / 80.0;
+    let variable_mean: f64 = mean_dh_per_col[120..200].iter().sum::<f64>() / 80.0;
+    assert!(
+        conserved_mean < moderate_mean && moderate_mean < variable_mean,
+        "Plefka inversion must be eliminated at K=200: conserved={conserved_mean:.3}, moderate={moderate_mean:.3}, variable={variable_mean:.3}"
+    );
+    assert!(
+        conserved_mean < -1.0 && variable_mean > -2.5,
+        "Expected conserved_mean < -1.0 and variable_mean > -2.5, got conserved={conserved_mean:.3}, variable={variable_mean:.3}"
+    );
+    let rho = spearman_rank_corr(&neg_entropy, &neg_mean_dh);
+    assert!(
+        rho > 0.85,
+        "Expected Spearman(-H_i, -mean_DeltaH_i) > 0.85 at K=200, got {rho:.4}"
+    );
+
+    // 2. Contact-only mfDCA (ForceDualWoodbury) MUST declare ContactsOnly and abstain on Delta H.
+    let mfdca_out = solve_potts_from_flat_msa(
+        &flat,
+        n_rows,
+        k_cols,
+        200.0,
+        PottsSolverConfig {
+            backend: PottsSolverBackend::ForceDualWoodbury,
+            ..PottsSolverConfig::default()
+        },
+    );
+    let mfdca = mfdca_out.model.expect("ForceDualWoodbury model");
+    assert_eq!(mfdca.estimator_kind(), PottsEstimatorKind::ContactMfDca);
+    assert_eq!(mfdca.capability(), PottsModelCapability::ContactsOnly);
+    let mfdca_ctx = mfdca.prepare_wt_context(&wt_opt);
+    assert_eq!(mfdca_ctx.capability(), PottsModelCapability::ContactsOnly);
+    for c in 0..k_cols {
+        for &res in &Residue::ALL {
+            assert_eq!(
+                mfdca_ctx.single_delta_h_nats(&mfdca, c, res),
+                0.0,
+                "ContactMfDca MUST abstain (0.0) on generative mutational Delta H"
+            );
+        }
+    }
+}
+
+fn build_bimodal_iso_identity_afcluster_seqs() -> (String, Vec<(String, String)>) {
+    let alpha = b"ACDEFGHIKLMNPQRSTVWY";
+    let query_bytes: Vec<u8> = (0..60).map(|c| alpha[c % 20]).collect();
+    let query = String::from_utf8(query_bytes.clone()).unwrap();
+    let mut rows = Vec::with_capacity(40);
+    for i in 0..20 {
+        // Clade A: matches query on cols 0..30, distinct motif on 30..60 (exact 50% id to query)
+        let mut a = query_bytes.clone();
+        for c in 30..60 {
+            a[c] = alpha[(c + 5) % 20];
+        }
+        // 1-residue jitter inside non-matching half preserves exact 50% id to query
+        a[30 + i] = alpha[(30 + i + 7) % 20];
+        rows.push((format!("CLADE_A_{i:02}"), String::from_utf8(a).unwrap()));
+
+        // Clade B: distinct motif on 0..30, matches query on 30..60 (exact 50% id to query)
+        let mut b = query_bytes.clone();
+        for c in 0..30 {
+            b[c] = alpha[(c + 11) % 20];
+        }
+        b[i] = alpha[(i + 13) % 20];
+        rows.push((format!("CLADE_B_{i:02}"), String::from_utf8(b).unwrap()));
+    }
+    (query, rows)
+}
+
+fn assert_afcluster_two_clade_purity(
+    h0: &[String],
+    h1: &[String],
+    prefix_a: &str,
+    prefix_b: &str,
+    context: &str,
+) {
+    let c0_is_a = h0.iter().all(|h| h.starts_with(prefix_a));
+    let c0_is_b = h0.iter().all(|h| h.starts_with(prefix_b));
+    let c1_is_a = h1.iter().all(|h| h.starts_with(prefix_a));
+    let c1_is_b = h1.iter().all(|h| h.starts_with(prefix_b));
+    assert!(
+        (c0_is_a && c1_is_b) || (c0_is_b && c1_is_a),
+        "{context}: AF-Cluster DBSCAN must achieve 100% clade purity (c0_a={c0_is_a}, c0_b={c0_is_b}, c1_a={c1_is_a}, c1_b={c1_is_b})"
+    );
+}
+
+#[test]
+fn test_lane3_dark_oracle_2_afcluster_bimodal_iso_identity_two_clade_separation() {
+    use pvault_query::reader::export::{
+        ExportedA3mRow, MsaSubsamplingMode, subsample_exported_a3m_rows,
+    };
+    use std::num::NonZeroU8;
+
+    let (query_seq, clade_rows) = build_bimodal_iso_identity_afcluster_seqs();
+
+    // Verify all 40 homologs have exact 50% identity to query (proving 1D %id slicing fails).
+    for (name, seq) in &clade_rows {
+        let matches = query_seq
+            .bytes()
+            .zip(seq.bytes())
+            .filter(|(a, b)| a == b)
+            .count();
+        assert_eq!(matches, 30, "{name} must have exact 30/60 (50%) identity");
+    }
+
+    let make_exported = |ordered: &[(String, String)]| -> Vec<ExportedA3mRow> {
+        let mut out = Vec::with_capacity(ordered.len() + 1);
+        out.push(ExportedA3mRow {
+            seq_id: None,
+            header: ">QUERY".to_string(),
+            a3m_ascii: query_seq.as_bytes().to_vec(),
+        });
+        for (name, seq) in ordered {
+            out.push(ExportedA3mRow {
+                seq_id: None,
+                header: format!(">{name}"),
+                a3m_ascii: seq.as_bytes().to_vec(),
+            });
+        }
+        out
+    };
+
+    // Part A: Direct subsample_exported_a3m_rows across interleaved & reversed orders.
+    let mut reversed = clade_rows.clone();
+    reversed.reverse();
+    let mode0 = MsaSubsamplingMode::SubCladeAfCluster {
+        num_subclades: NonZeroU8::new(2).unwrap(),
+        target_clade_idx: 0,
+    };
+    let mode1 = MsaSubsamplingMode::SubCladeAfCluster {
+        num_subclades: NonZeroU8::new(2).unwrap(),
+        target_clade_idx: 1,
+    };
+
+    let mut ref_sets: Option<(Vec<String>, Vec<String>)> = None;
+    for ordered in [&clade_rows, &reversed] {
+        let c0 = subsample_exported_a3m_rows(make_exported(ordered), mode0);
+        let c1 = subsample_exported_a3m_rows(make_exported(ordered), mode1);
+        assert_eq!(c0[0].header, ">QUERY");
+        assert_eq!(c1[0].header, ">QUERY");
+
+        let mut h0: Vec<String> = c0[1..].iter().map(|r| r.header.clone()).collect();
+        let mut h1: Vec<String> = c1[1..].iter().map(|r| r.header.clone()).collect();
+        h0.sort();
+        h1.sort();
+        assert_eq!(h0.len(), 20, "clade 0 must recover all 20 clade members");
+        assert_eq!(h1.len(), 20, "clade 1 must recover all 20 clade members");
+        assert_afcluster_two_clade_purity(
+            &h0,
+            &h1,
+            ">CLADE_A_",
+            ">CLADE_B_",
+            "direct subsample_exported_a3m_rows",
+        );
+        if let Some((ref e0, ref e1)) = ref_sets {
+            assert_eq!(&h0, e0, "AF-Cluster clade 0 must be permutation-invariant");
+            assert_eq!(&h1, e1, "AF-Cluster clade 1 must be permutation-invariant");
+        } else {
+            ref_sets = Some((h0, h1));
+        }
+    }
+
+    verify_afcluster_vault_reader_end_to_end(&query_seq, &clade_rows, mode0, mode1);
+}
+
+fn verify_afcluster_vault_reader_end_to_end(
+    query_seq: &str,
+    clade_rows: &[(String, String)],
+    mode0: pvault_query::reader::export::MsaSubsamplingMode,
+    mode1: pvault_query::reader::export::MsaSubsamplingMode,
+) {
+    use pvault_query::reader::export::{
+        MsaExportQuery, MsaHeaderFormat, MsaProjectionMode, VaultExportExt,
+    };
+    use std::fmt::Write as _;
+    use std::num::NonZeroU32;
+
+    let mut sto = String::from("# STOCKHOLM 1.0\n#=GF ID AfClusterBimodal\n#=GF AC PF88002.1\n");
+    let _ = writeln!(sto, "QUERY/1-60 {query_seq}");
+    for (name, seq) in clade_rows {
+        let _ = writeln!(sto, "{name}/1-60 {seq}");
+    }
+    sto.push_str("//\n");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("afcluster_bimodal.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c)).unwrap();
+    writer.finish(&path).unwrap();
+    let reader = VaultReader::open(LocalMmapStorage::open(&path).unwrap()).unwrap();
+    let cid = ClusterId::new(0).unwrap();
+
+    for max_rows in [None, Some(NonZeroU32::new(12).unwrap())] {
+        let q = MsaExportQuery {
+            cluster_id: cid,
+            mode: MsaProjectionMode::CentroidAnchored { cols: None },
+            max_rows,
+            header_format: MsaHeaderFormat::AccessionOnly,
+            ..MsaExportQuery::default()
+        };
+        let e0 = reader.export_cluster_a3m_subsampled(&q, mode0).unwrap();
+        let e1 = reader.export_cluster_a3m_subsampled(&q, mode1).unwrap();
+        assert_eq!(e0[0].header, "QUERY/1-60");
+        assert_eq!(e1[0].header, "QUERY/1-60");
+        let expected_len = max_rows.map_or(21, |m| (m.get() as usize).min(21));
+        assert_eq!(e0.len(), expected_len);
+        assert_eq!(e1.len(), expected_len);
+        let h0: Vec<String> = e0[1..].iter().map(|r| r.header.clone()).collect();
+        let h1: Vec<String> = e1[1..].iter().map(|r| r.header.clone()).collect();
+        assert_afcluster_two_clade_purity(
+            &h0,
+            &h1,
+            "CLADE_A_",
+            "CLADE_B_",
+            "VaultReader::export_cluster_a3m_subsampled",
+        );
+    }
+}
+
+fn canonical_unrooted_splits_8leaf(tree: &PhylogeneticTree) -> Vec<u8> {
+    fn collect_mask(
+        node_id: TreeNodeId,
+        nodes: &[TreeNode],
+        leaf_bits: &[u8],
+        splits: &mut Vec<u8>,
+    ) -> u8 {
+        let idx = node_id.as_usize();
+        let node = &nodes[idx];
+        let mask = match node.kind {
+            TreeNodeKind::Leaf(_) => leaf_bits[idx],
+            TreeNodeKind::Internal { .. } => {
+                let l = node
+                    .left_child
+                    .map_or(0, |c| collect_mask(c, nodes, leaf_bits, splits));
+                let r = node
+                    .right_child
+                    .map_or(0, |c| collect_mask(c, nodes, leaf_bits, splits));
+                l | r
+            }
+        };
+        let pop = mask.count_ones();
+        if (2..=6).contains(&pop) {
+            let canonical = mask.min(!mask);
+            splits.push(canonical);
+        }
+        mask
+    }
+
+    let mut leaf_bit_by_node = vec![0u8; tree.nodes.len()];
+    for (idx, node) in tree.nodes.iter().enumerate() {
+        if let TreeNodeKind::Leaf(ref meta) = node.kind
+            && let Some(suffix) = meta.accession.strip_prefix('L')
+            && let Ok(leaf_num) = suffix.split('/').next().unwrap_or("").parse::<u8>()
+            && leaf_num < 8
+        {
+            leaf_bit_by_node[idx] = 1u8 << leaf_num;
+        }
+    }
+    let mut splits = Vec::new();
+    if let Some(root) = tree.root {
+        let _ = collect_mask(root, &tree.nodes, &leaf_bit_by_node, &mut splits);
+    }
+    splits.sort_unstable();
+    splits.dedup();
+    splits
+}
+
+fn simulate_lg_gamma4_8leaf_msa(l_cols: usize) -> (Vec<usize>, [Vec<usize>; 8]) {
+    let (_q_lg, pi_lg) = asr_rate_matrix_and_stationary_probs(AsrSubstitutionModel::LgEmpirical);
+    let mut rng = 0x4153_525F_4C47_4734_u64;
+    let p_root_mid: [[[f32; 20]; 20]; 4] = core::array::from_fn(|g| {
+        build_asr_transition_matrix(
+            AsrSubstitutionModel::LgEmpirical,
+            GAMMA4_ALPHA1_RATES[g] * 0.16,
+        )
+    });
+    let p_mid_pair: [[[f32; 20]; 20]; 4] = core::array::from_fn(|g| {
+        build_asr_transition_matrix(
+            AsrSubstitutionModel::LgEmpirical,
+            GAMMA4_ALPHA1_RATES[g] * 0.14,
+        )
+    });
+    let p_pair_leaf: [[[f32; 20]; 20]; 4] = core::array::from_fn(|g| {
+        build_asr_transition_matrix(
+            AsrSubstitutionModel::LgEmpirical,
+            GAMMA4_ALPHA1_RATES[g] * 0.12,
+        )
+    });
+
+    let evolve = |parent: usize, mat: &[[f32; 20]; 20], rng: &mut u64| -> usize {
+        let row: [f64; 20] = core::array::from_fn(|j| f64::from(mat[parent][j]));
+        sample_categorical_20(&row, rng)
+    };
+
+    let mut root_states = Vec::with_capacity(l_cols);
+    let mut leaves: [Vec<usize>; 8] = core::array::from_fn(|_| Vec::with_capacity(l_cols));
+    for c in 0..l_cols {
+        let g = c % 4;
+        let r = sample_categorical_20(&pi_lg, &mut rng);
+        root_states.push(r);
+        let m0 = evolve(r, &p_root_mid[g], &mut rng);
+        let m1 = evolve(r, &p_root_mid[g], &mut rng);
+        let p0 = evolve(m0, &p_mid_pair[g], &mut rng);
+        let p1 = evolve(m0, &p_mid_pair[g], &mut rng);
+        let p2 = evolve(m1, &p_mid_pair[g], &mut rng);
+        let p3 = evolve(m1, &p_mid_pair[g], &mut rng);
+        leaves[0].push(evolve(p0, &p_pair_leaf[g], &mut rng));
+        leaves[1].push(evolve(p0, &p_pair_leaf[g], &mut rng));
+        leaves[2].push(evolve(p1, &p_pair_leaf[g], &mut rng));
+        leaves[3].push(evolve(p1, &p_pair_leaf[g], &mut rng));
+        leaves[4].push(evolve(p2, &p_pair_leaf[g], &mut rng));
+        leaves[5].push(evolve(p2, &p_pair_leaf[g], &mut rng));
+        leaves[6].push(evolve(p3, &p_pair_leaf[g], &mut rng));
+        leaves[7].push(evolve(p3, &p_pair_leaf[g], &mut rng));
+    }
+    (root_states, leaves)
+}
+
+#[test]
+fn test_lane3_dark_oracle_3_asr_bionj_lg_gamma4_forward_simulation() {
+    use pvault_query::reader::tree::{
+        ColumnOccupancyThreshold, TreeBuildQuery, TreeLeafLimit, VaultTreeExt,
+    };
+    use std::fmt::Write as _;
+
+    const L: usize = 300;
+    let (true_root, leaves) = simulate_lg_gamma4_8leaf_msa(L);
+
+    let mut sto = String::from("# STOCKHOLM 1.0\n#=GF ID AsrForwardSim\n#=GF AC PF88003.1\n");
+    for (idx, seq_idx) in leaves.iter().enumerate() {
+        let seq_str: String = seq_idx
+            .iter()
+            .map(|&a| {
+                Residue::from_u8(u8::try_from(a).unwrap())
+                    .unwrap()
+                    .to_char()
+            })
+            .collect();
+        let _ = writeln!(sto, "L{idx}/1-{L} {seq_str}");
+    }
+    sto.push_str("//\n");
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("asr_forward_sim.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c)).unwrap();
+    writer.finish(&path).unwrap();
+
+    let reader = VaultReader::open(LocalMmapStorage::open(&path).unwrap()).unwrap();
+    let cid = ClusterId::new(0).unwrap();
+    let mut query = TreeBuildQuery::new(cid);
+    query.algorithm = TreeAlgorithm::NeighborJoining;
+    query.metric = EvolutionaryDistanceMetric::KimuraProtein;
+    query.max_leaves = TreeLeafLimit::new_clamped(16);
+    query.min_col_occupancy = ColumnOccupancyThreshold::new_clamped(0.0);
+
+    let tree = reader.compute_cluster_phylogeny(&query).unwrap();
+    assert_eq!(tree.sampled_leaf_count, 8);
+
+    // 1. Exact bipartition Robinson-Foulds distance RF == 0 on 8-leaf balanced tree.
+    let expected_splits: Vec<u8> = vec![
+        0b0000_0011, // {L0, L1}
+        0b0000_1100, // {L2, L3}
+        0b0000_1111, // {L0, L1, L2, L3} | {L4, L5, L6, L7}
+        0b0011_0000, // {L4, L5}
+        0b1100_0000, // {L6, L7}
+    ]
+    .into_iter()
+    .map(|m: u8| m.min(!m))
+    .collect();
+    let mut expected_sorted = expected_splits;
+    expected_sorted.sort_unstable();
+    let recovered_splits = canonical_unrooted_splits_8leaf(&tree);
+    assert_eq!(
+        recovered_splits, expected_sorted,
+        "BIONJ Kimura tree must recover exact topology (RF == 0)"
+    );
+
+    // 2. Root ASR under LG + Gamma_4: recovery accuracy >= 75%, ECE < 0.10, Brier < 0.35.
+    let root_id = tree.root.expect("rooted 8-leaf BIONJ tree");
+    let asr = tree
+        .reconstruct_ancestral_node(root_id, AsrSubstitutionModel::LgEmpirical)
+        .unwrap();
+    assert_eq!(asr.columns.len(), L);
+
+    let mut correct = 0usize;
+    let mut brier_sum = 0.0_f64;
+    let mut bin_count = [0usize; 10];
+    let mut bin_conf_sum = [0.0_f64; 10];
+    let mut bin_acc_sum = [0.0_f64; 10];
+    for (col_idx, call) in asr.columns.iter().enumerate() {
+        let pred = call.residue.expect("no gaps in simulated MSA").as_usize();
+        let hit = usize::from(pred == true_root[col_idx]);
+        correct += hit;
+        let p = f64::from(call.posterior_prob).clamp(0.0, 1.0);
+        let y = hit as f64;
+        brier_sum += (p - y) * (p - y);
+        let bin = (0..9usize)
+            .find(|&b| p < f64::from(u8::try_from(b + 1).unwrap()) * 0.1)
+            .unwrap_or(9);
+        bin_count[bin] += 1;
+        bin_conf_sum[bin] += p;
+        bin_acc_sum[bin] += y;
+    }
+
+    let accuracy = (correct as f64) / (L as f64);
+    let brier = brier_sum / (L as f64);
+    let mut ece = 0.0_f64;
+    for b in 0..10 {
+        if bin_count[b] > 0 {
+            let nb = bin_count[b] as f64;
+            ece += (nb / (L as f64)) * ((bin_acc_sum[b] / nb) - (bin_conf_sum[b] / nb)).abs();
+        }
+    }
+    assert!(
+        accuracy >= 0.75,
+        "Expected LG+Gamma4 root ASR accuracy >= 0.75, got {accuracy:.4} ({correct}/{L})"
+    );
+    assert!(
+        ece < 0.10,
+        "Expected LG+Gamma4 root ASR ECE < 0.10, got {ece:.4}"
+    );
+    assert!(
+        brier < 0.35,
+        "Expected LG+Gamma4 root ASR Brier < 0.35, got {brier:.4}"
+    );
+}

@@ -596,7 +596,7 @@ impl DeltaOpVisitor for CentroidColAndInsertionVisitor<'_> {
     }
 }
 
-fn decode_record_cols_and_insertions(
+pub(super) fn decode_record_cols_and_insertions(
     ctx: &DeltaDecodeContext<'_>,
     record: &[u8],
     out_cols: &mut [u8],
