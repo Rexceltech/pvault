@@ -25,8 +25,9 @@ pub mod state3di_weights;
 pub mod surface;
 
 pub use crate::constellation::{
-    ConstellationConstraintMatchDto, ConstellationEvalFrame, ConstellationNodeSpec,
-    ConstellationSpec, DistanceConstraintSpec, MAX_3D_CONSTELLATION_CANDIDATES,
+    ChiralTetradConstraint, ConstellationChirality, ConstellationConstraintMatchDto,
+    ConstellationEvalFrame, ConstellationNodeSpec, ConstellationRankMode, ConstellationSpec,
+    DEFAULT_CHIRAL_MIN_ABS_SIN_ELEVATION, DistanceConstraintSpec, MAX_3D_CONSTELLATION_CANDIDATES,
     MAX_CONSTELLATION_CONSTRAINTS, MAX_CONSTELLATION_DIST_ANGSTROM, MAX_CONSTELLATION_NODES,
     MAX_RANKED_CONSTELLATION_TOP_K, ResidueAtomAnchor,
 };
@@ -36,13 +37,14 @@ pub use crate::dssp::{
 };
 pub use crate::hse::{
     ALKALINE_EARTH_MIN_CA_NEIGHBORS_10A, ClusterOrganicSupport, CompactShellFlags, CysRedoxState,
-    DisulfideCysPairDto, ExposedFreeCysDto, HoloCofactorMetalMaskInput, HoloCofactorMetalMasks,
-    HotspotQuadrant, HotspotQuadrantCounts, HotspotResidueDto, HseCoordinateMode, HseSapInput,
-    InterchainDisulfideChainInput, MAX_METAL_KNUCKLE_ANCHOR_SPAN_AA,
-    MAX_REPORTED_CYS_AUDIT_ENTRIES, MAX_REPORTED_HOTSPOTS, MAX_REPORTED_PROSS_MUTATIONS,
-    MAX_REPORTED_SERP_PATCHES, MetalClass, MetalCoordinationVerdict, MetalShellGeometrySummary,
-    PerResidue3dQuality, ProssRescueMutationDto, ResidueEvolutionaryPrior, ResidueSpatialHotspot,
-    SAP_8A_PATCH_THRESHOLD, SURFACE_LIABILITY_HSE_UP_MAX, SerpPatchDto,
+    DisulfideCysPairDto, DsspResidueContext, ExposedFreeCysDto, HoloCofactorMetalMaskInput,
+    HoloCofactorMetalMasks, HotspotQuadrant, HotspotQuadrantCounts, HotspotResidueDto,
+    HseCoordinateMode, HseSapInput, InterchainDisulfideChainInput,
+    MAX_METAL_KNUCKLE_ANCHOR_SPAN_AA, MAX_REPORTED_CYS_AUDIT_ENTRIES, MAX_REPORTED_HOTSPOTS,
+    MAX_REPORTED_PROSS_MUTATIONS, MAX_REPORTED_SERP_PATCHES, MetalClass, MetalCoordinationVerdict,
+    MetalLigandClass, MetalShellGeometrySummary, PerResidue3dQuality, ProssBackboneFilter,
+    ProssRescueMutationDto, ResidueEvolutionaryPrior, ResidueSpatialHotspot,
+    SAP_8A_PATCH_THRESHOLD, SURFACE_LIABILITY_HSE_UP_MAX, SapGlobularStatus, SerpPatchDto,
     SpatialConservationSummaryDto, SpatialConservationTier, SurfaceSapProfile,
     WorkbenchHotspotItemDto, WorkbenchSpatialProfileInput, WorkbenchSpatialProfileReport,
     build_holo_cofactor_metal_masks, compute_experimental_bfactor_z_scores,
@@ -50,26 +52,29 @@ pub use crate::hse::{
     compute_spatial_conservation_and_hse, compute_spatial_conservation_hse_and_sap,
     compute_spatial_conservation_hse_sap_in, compute_spatial_conservation_hse_sap_with_input,
     compute_surface_sap_profile, compute_workbench_spatial_profile, conservation_dms_proxy,
-    detect_3d_metal_and_disulfide_anchor_spans, detect_3d_metal_and_disulfide_anchor_spans_masked,
+    count_convergent_backbone_carbonyl_donors, detect_3d_metal_and_disulfide_anchor_spans,
+    detect_3d_metal_and_disulfide_anchor_spans_masked,
     detect_3d_metal_and_disulfide_anchor_spans_with_gaps, detect_serp_crystallization_patches,
     detect_serp_crystallization_patches_scored, detect_serp_crystallization_patches_with_gaps,
     evaluate_holo_metal_coordination, find_3d_third_metal_ligand_near_hx3h,
     find_3d_third_metal_ligand_near_hx3h_masked, find_3d_third_metal_ligand_near_hx3h_with_gaps,
     has_3d_third_metal_ligand_near_hx3h, is_alpha_helical_i_i4_segment,
     is_alpha_helical_i_i4_segment_with_gaps, is_helical_or_sheet_core,
-    is_helical_or_sheet_core_with_gaps, is_residue_in_alpha_helix_3d,
-    is_residue_in_alpha_helix_3d_with_gaps, mark_interchain_3d_disulfide_pair,
-    mark_interchain_3d_interface_pair, partition_cofactor_contact_clusters,
-    partition_metal_positions_into_knuckle_spans, propose_pross_surface_rescue,
-    propose_pross_surface_rescue_ranked,
+    is_helical_or_sheet_core_with_gaps, is_helical_or_sheet_core_with_residues_and_gaps,
+    is_positive_phi_glycine, is_residue_in_alpha_helix_3d, is_residue_in_alpha_helix_3d_with_gaps,
+    mark_interchain_3d_disulfide_pair, mark_interchain_3d_interface_pair,
+    partition_cofactor_contact_clusters, partition_metal_positions_into_knuckle_spans,
+    propose_pross_surface_rescue, propose_pross_surface_rescue_ranked,
+    propose_pross_surface_rescue_ranked_with_filter, propose_pross_surface_rescue_with_filter,
 };
 pub use crate::metrics::{
     FoldSimilarityClass, KabschTmReport, LddtInclusionRadius, LddtReport, UnitQuaternion,
     compute_ca_lddt, compute_kabsch_tm_score,
 };
+pub use crate::morph::MorphSeamPolicy;
 use crate::morph::{InterpolationAlpha, morph_torsion_frames_to_cartesian};
-pub use crate::nerf::PolymerGapRun;
 use crate::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms, dist};
+pub use crate::nerf::{ChiModelState, PolymerGapRun};
 pub use crate::pdb_ingest::assembly::{
     ParsedChainAssembly1Info, Se3Transform, compute_ca_bounding_sphere, fit_rigid_se3_kabsch,
 };

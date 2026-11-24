@@ -1931,3 +1931,752 @@ fn test_wave_a2_holo_metal_chelation_mixed_shell_and_mutant_oracles() {
         "Ablated C70S/C74S half-site (k_intact=2 < 3) must fail closed"
     );
 }
+
+// =========================================================================
+// Lane 1 First-Principles 3D Physics, Kinematics & Stereochemistry Oracles
+// =========================================================================
+
+fn perturb_and_transform_atoms(
+    atoms: &[BackboneResidueAtoms],
+    rot_z_rad: f32,
+    shift: [f32; 3],
+    nudge: f32,
+) -> Vec<BackboneResidueAtoms> {
+    let (st, ct) = rot_z_rad.sin_cos();
+    let xform = |p: [f32; 3]| -> [f32; 3] {
+        [
+            p[0] * ct - p[1] * st + shift[0],
+            p[0] * st + p[1] * ct + shift[1],
+            p[2] + shift[2],
+        ]
+    };
+    atoms
+        .iter()
+        .enumerate()
+        .map(|(i, a)| {
+            let mut c = xform(a.c);
+            c[2] += ((i as f32) * 0.41).sin() * nudge;
+            BackboneResidueAtoms {
+                n: xform(a.n),
+                ca: xform(a.ca),
+                c,
+                o: xform(a.o),
+                cb: xform(a.cb),
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn oracle_lane1_morph_kinematic_conservation_long_chain_legacy_seams() {
+    use pvault_3d::morph::{InterpolationAlpha, morph_torsion_frames_to_cartesian};
+    use pvault_3d::nerf::{
+        ANCHOR_STRIDE, BOND_LEN_C_N, BOND_LEN_CA_C, BOND_LEN_N_CA, compute_backbone_rmsd, dist,
+    };
+
+    // Long 260-aa perturbed crystal hinge morph spanning 10 interior 25-residue anchor seams,
+    // with explicitly zeroed interior-seam `d_theta_n / d_theta_ca` simulating legacy `.p3d` files.
+    let len = 260usize;
+    let seq: Vec<Residue> = (0..len).map(|i| Residue::ALL[i % 20]).collect();
+    let angles_0: Vec<(f32, f32, f32)> = (0..len)
+        .map(|i| {
+            let (phi_d, psi_d) = if i < 90 {
+                (-57.0, -47.0)
+            } else if i < 140 {
+                (-80.0 + ((i - 90) as f32) * 0.5, 35.0)
+            } else {
+                (-125.0, 125.0)
+            };
+            (phi_d * PI / 180.0, psi_d * PI / 180.0, PI)
+        })
+        .collect();
+    let mut angles_1 = angles_0.clone();
+    for slot in angles_1.iter_mut().take(135).skip(85) {
+        slot.0 += 12.0 * PI / 180.0;
+        slot.1 -= 9.0 * PI / 180.0;
+    }
+
+    let raw_0 = perturb_and_transform_atoms(
+        &synthesize_ideal_backbone(&seq, &angles_0),
+        0.65,
+        [25.0, -18.0, 11.0],
+        0.018,
+    );
+    let raw_1 = perturb_and_transform_atoms(
+        &synthesize_ideal_backbone(&seq, &angles_1),
+        1.25,
+        [32.0, -12.0, 16.0],
+        0.018,
+    );
+    let mut frame_0 = AnchoredTorsionFrame::from_cartesian(&seq, &raw_0, None).unwrap();
+    let mut frame_1 = AnchoredTorsionFrame::from_cartesian(&seq, &raw_1, None).unwrap();
+    for &ar in frame_0.anchor_residues.iter().skip(1) {
+        let r = usize::from(ar);
+        frame_0.bond_residuals[r].d_theta_n = 0;
+        frame_0.bond_residuals[r].d_theta_ca = 0;
+        frame_1.bond_residuals[r].d_theta_n = 0;
+        frame_1.bond_residuals[r].d_theta_ca = 0;
+    }
+
+    for alpha in [0.1f32, 0.25, 0.5, 0.75, 0.9] {
+        let (morphed, atoms) = morph_torsion_frames_to_cartesian(
+            &seq,
+            &frame_0,
+            &frame_1,
+            InterpolationAlpha::new_clamped(alpha),
+        )
+        .unwrap();
+        assert_eq!(atoms.len(), len);
+        for r in 0..len {
+            assert!((dist(atoms[r].n, atoms[r].ca) - BOND_LEN_N_CA).abs() <= 0.05);
+            assert!((dist(atoms[r].ca, atoms[r].c) - BOND_LEN_CA_C).abs() <= 0.05);
+            if r + 1 < len {
+                let d_cn = dist(atoms[r].c, atoms[r + 1].n);
+                assert!(
+                    (d_cn - BOND_LEN_C_N).abs() <= 0.05,
+                    "alpha={alpha} seam={} C_{r}-N_{}={d_cn:.4} A",
+                    (r + 1) % ANCHOR_STRIDE == 0,
+                    r + 1
+                );
+            }
+        }
+        let recon = morphed.reconstruct_full(&seq).unwrap();
+        assert!(compute_backbone_rmsd(&atoms, &recon) < 0.05);
+    }
+
+    // Assert O(1) zero-drift C0 endpoint continuity on 260-aa legacy-seam perturbed chain:
+    // as alpha -> 0+ and alpha -> 1-, RMSD to the exact endpoint must vanish (zero jump).
+    let morph_at = |a: f32| {
+        morph_torsion_frames_to_cartesian(
+            &seq,
+            &frame_0,
+            &frame_1,
+            InterpolationAlpha::new_clamped(a),
+        )
+        .unwrap()
+        .1
+    };
+    let rmsd_0_eps = compute_backbone_rmsd(&morph_at(0.0), &morph_at(1e-5));
+    let rmsd_1_eps = compute_backbone_rmsd(&morph_at(1.0 - 1e-5), &morph_at(1.0));
+    assert!(
+        rmsd_0_eps < 0.02,
+        "C0 start discontinuity at alpha=1e-5: {rmsd_0_eps:.4} A >= 0.02 A"
+    );
+    assert!(
+        rmsd_1_eps < 0.02,
+        "C0 end discontinuity at alpha=1-1e-5: {rmsd_1_eps:.4} A >= 0.02 A"
+    );
+}
+
+#[test]
+fn oracle_lane1_morph_trans_rotamer_branch_cut_safety() {
+    use pvault_3d::morph::{InterpolationAlpha, slerp_modeled_chi_angle};
+    use pvault_3d::nerf::QuantizedAngle;
+
+    // ±pi branch-cut safety: modeled trans rotamers straddling ±180 deg must never emit UNMODELED
+    for (qa, qb) in [
+        (QuantizedAngle(-32_767), QuantizedAngle(32_767)),
+        (QuantizedAngle(-32_700), QuantizedAngle(32_700)),
+    ] {
+        let mid = slerp_modeled_chi_angle(qa, qb, InterpolationAlpha::new_clamped(0.5));
+        assert!(
+            mid.is_modeled(),
+            "Modeled trans rotamers ({qa:?}, {qb:?}) at alpha=0.5 collided with UNMODELED"
+        );
+        assert!(
+            mid.to_radians().abs() > 3.10,
+            "Midpoint of trans rotamers should stay near +/-pi, got {} rad",
+            mid.to_radians()
+        );
+    }
+    assert!(
+        slerp_modeled_chi_angle(
+            QuantizedAngle::UNMODELED,
+            QuantizedAngle(10_922),
+            InterpolationAlpha::new_clamped(0.5)
+        )
+        .is_unmodeled()
+    );
+}
+
+#[test]
+fn oracle_lane1_full_circle_chi_exact_plus60_round_trip() {
+    use pvault_3d::nerf::{ChiModelState, QuantizedAngle};
+    use pvault_3d::sidechain::{
+        frame_has_authentic_sidechain_chis, reconstruct_cys_sg, reconstruct_his_nd1_ne2,
+        try_reconstruct_cys_sg_from_frame, try_reconstruct_his_nd1_ne2_from_frame,
+    };
+
+    // All-+60.000 deg CXXC motif + His(+60, +60) must round-trip losslessly with zero false erasure
+    let seq = [Residue::C, Residue::A, Residue::A, Residue::C, Residue::H];
+    let bb = synthesize_ideal_backbone(&seq, &[(-1.05, -0.78, PI); 5]);
+    let g_plus = core::f32::consts::FRAC_PI_3;
+    let chis = [
+        [g_plus, f32::NAN, f32::NAN, f32::NAN],
+        [f32::NAN; 4],
+        [f32::NAN; 4],
+        [g_plus, f32::NAN, f32::NAN, f32::NAN],
+        [g_plus, g_plus, f32::NAN, f32::NAN],
+    ];
+    let frame = AnchoredTorsionFrame::from_cartesian(&seq, &bb, Some(&chis)).unwrap();
+    let decoded = AnchoredTorsionFrame::from_bytes(&frame.to_bytes()).unwrap();
+    assert!(frame_has_authentic_sidechain_chis(&decoded, seq.len()));
+    assert_eq!(
+        decoded.chi_model_state(0, 0),
+        ChiModelState::Modeled(QuantizedAngle::from_radians(g_plus).to_radians())
+    );
+    let sg0 = try_reconstruct_cys_sg_from_frame(&bb[0], &decoded, seq.len(), 0)
+        .expect("Cys 0 at exact +60.000 deg must reconstruct");
+    let sg3 = try_reconstruct_cys_sg_from_frame(&bb[3], &decoded, seq.len(), 3)
+        .expect("Cys 3 at exact +60.000 deg must reconstruct");
+    assert!(pvault_3d::nerf::dist(sg0, reconstruct_cys_sg(&bb[0], g_plus).unwrap()) < 1e-3);
+    assert!(pvault_3d::nerf::dist(sg3, reconstruct_cys_sg(&bb[3], g_plus).unwrap()) < 1e-3);
+    let his = try_reconstruct_his_nd1_ne2_from_frame(&bb[4], &decoded, seq.len(), 4)
+        .expect("His(+60, +60) must reconstruct");
+    let his_ref = reconstruct_his_nd1_ne2(&bb[4], g_plus, g_plus).unwrap();
+    assert!(pvault_3d::nerf::dist(his.nd1, his_ref.nd1) < 1e-3);
+
+    // Full-circle sweep [-180, +180) on Lys chi1..chi4 (step 30 deg, including +60.000 deg)
+    let k_seq = [Residue::K, Residue::A];
+    let k_bb = synthesize_ideal_backbone(&k_seq, &[(-1.05, -0.78, PI); 2]);
+    for deg in (-180..180).step_by(30) {
+        let rad = (deg as f32) * PI / 180.0;
+        let k_frame = AnchoredTorsionFrame::from_cartesian(
+            &k_seq,
+            &k_bb,
+            Some(&[[rad, rad, rad, rad], [f32::NAN; 4]]),
+        )
+        .unwrap();
+        let rt = AnchoredTorsionFrame::from_bytes(&k_frame.to_bytes()).unwrap();
+        for c_idx in 0..4 {
+            let ChiModelState::Modeled(got_rad) = rt.chi_model_state(0, c_idx) else {
+                panic!("deg={deg} chi{c_idx} unexpectedly decoded as Unmodeled");
+            };
+            let diff = pvault_3d::nerf::wrap_angle_pi(got_rad - rad).abs();
+            assert!(diff < 2e-4, "deg={deg} round-trip error {diff} rad");
+        }
+    }
+}
+
+#[test]
+fn oracle_lane1_legacy_multistate_conformation_delta_translation() {
+    use pvault_3d::conf_delta::ConformationDelta;
+    use pvault_3d::nerf::{ChiModelState, QuantizedAngle};
+    use pvault_3d::sidechain::DEFAULT_UNMODELED_CHI_Q;
+    use pvault_codec::tables::FrozenStaticCdfTables;
+
+    // Legacy `.p3d` State 0 (`flags & 0x0004 == 0`) + legacy `ConformationDelta` (`mask & 0x4000 == 0`)
+    // covering all 4 (State 0, State m) modeled/unmodeled transition states!
+    let l_seq = [Residue::C, Residue::C, Residue::C, Residue::C];
+    let l_bb = synthesize_ideal_backbone(&l_seq, &[(-1.05, -0.78, PI); 4]);
+    let mut legacy_s0 = AnchoredTorsionFrame::from_cartesian(&l_seq, &l_bb, None).unwrap();
+    let q_m1 = QuantizedAngle::from_radians(-1.10);
+    let q_m2 = QuantizedAngle::from_radians(-1.20);
+    let q_m3_a = QuantizedAngle::from_radians(-0.90);
+    let q_m3_b = QuantizedAngle::from_radians(0.45);
+    legacy_s0.chi_slab = vec![
+        DEFAULT_UNMODELED_CHI_Q,
+        DEFAULT_UNMODELED_CHI_Q,
+        q_m2,
+        q_m3_a,
+    ];
+    let mut legacy_s1 = legacy_s0.clone();
+    legacy_s1.chi_slab = vec![
+        DEFAULT_UNMODELED_CHI_Q,
+        q_m1,
+        DEFAULT_UNMODELED_CHI_Q,
+        q_m3_b,
+    ];
+
+    let mut legacy_s0_bytes = legacy_s0.to_bytes();
+    let orig_flags = u16::from_le_bytes([legacy_s0_bytes[12], legacy_s0_bytes[13]]);
+    let stripped_flags = orig_flags & !pvault_3d::nerf::FRAME_V3_FLAG_OUT_OF_BAND_UNMODELED_CHI;
+    legacy_s0_bytes[12..14].copy_from_slice(&stripped_flags.to_le_bytes());
+
+    let tables = FrozenStaticCdfTables::default_biological();
+    let luts = tables.build_decode_luts();
+    let raw_delta = ConformationDelta::extract(&legacy_s0, &legacy_s1, 0).unwrap();
+    let mut legacy_delta_bytes = raw_delta.encode_rans(&tables, &legacy_s0);
+    let orig_mask_word = u16::from_le_bytes([legacy_delta_bytes[2], legacy_delta_bytes[3]]);
+    let stripped_mask_word = orig_mask_word & !0x4000u16;
+    legacy_delta_bytes[2..4].copy_from_slice(&stripped_mask_word.to_le_bytes());
+
+    let dec_s0 = AnchoredTorsionFrame::from_bytes(&legacy_s0_bytes).unwrap();
+    assert_eq!(dec_s0.chi_model_state(0, 0), ChiModelState::Unmodeled);
+    assert_eq!(dec_s0.chi_model_state(1, 0), ChiModelState::Unmodeled);
+    assert!(dec_s0.chi_model_state(2, 0).is_modeled());
+    assert!(dec_s0.chi_model_state(3, 0).is_modeled());
+
+    let dec_delta =
+        ConformationDelta::decode_rans_with_lut(&tables, &luts, &dec_s0, &legacy_delta_bytes)
+            .unwrap();
+    let dec_s1 = dec_delta.apply(&dec_s0).unwrap();
+    assert_eq!(dec_s1.chi_slab[0], QuantizedAngle::UNMODELED);
+    assert_eq!(dec_s1.chi_slab[1], q_m1);
+    assert_eq!(dec_s1.chi_slab[2], QuantizedAngle::UNMODELED);
+    assert_eq!(dec_s1.chi_slab[3], q_m3_b);
+}
+
+#[test]
+fn oracle_lane1_dssp_proline_amide_h_exclusion() {
+    use pvault_3d::hse::{
+        is_helical_or_sheet_core_with_gaps, is_helical_or_sheet_core_with_residues_and_gaps,
+    };
+
+    // 10-residue ideal alpha-helix: pure poly-Ala is helical core at residue 5 (4-turns O(i)->H(i+4)).
+    // Placing Proline at donor positions `5..=9` eliminates all downstream amide N-H donors
+    // (Kabsch & Sander 1983: Pro lacks an amide proton, whereas backbone-only mode fabricates it).
+    let ala_seq = vec![Residue::A; 10];
+    let atoms = synthesize_ideal_backbone(
+        &ala_seq,
+        &[(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); 10],
+    );
+    assert!(
+        is_helical_or_sheet_core_with_residues_and_gaps(&atoms, &ala_seq, 5, &[]),
+        "Pure poly-Ala ideal alpha-helix must assign helical core at interior residue 5"
+    );
+    let mut pro_seq = ala_seq.clone();
+    for slot in &mut pro_seq[5..=9] {
+        *slot = Residue::P;
+    }
+    assert!(
+        is_helical_or_sheet_core_with_gaps(&atoms, 5, &[]),
+        "Control: backbone-only DSSP without residues cannot detect Proline N-H absence"
+    );
+    assert!(
+        !is_helical_or_sheet_core_with_residues_and_gaps(&atoms, &pro_seq, 5, &[]),
+        "Proline lacks backbone amide N-H donor and must not fabricate helical H-bond core"
+    );
+}
+
+#[test]
+fn oracle_lane1_pross_positive_phi_gly_protection() {
+    use pvault_3d::hse::{
+        ProssBackboneFilter, ResidueEvolutionaryPrior, ResidueSpatialHotspot,
+        is_positive_phi_glycine, propose_pross_surface_rescue_ranked_with_filter,
+    };
+    use pvault_core::types::ConstructPos1;
+
+    // PROSS positive-phi Gly protection (`Goldenzweig et al. 2016`)
+    let seq = [Residue::A, Residue::G, Residue::A, Residue::G, Residue::A];
+    let angles = [
+        (-60.0 * PI / 180.0, -45.0 * PI / 180.0, PI),
+        (65.0 * PI / 180.0, 30.0 * PI / 180.0, PI), // positive-phi Gly at idx 1
+        (-60.0 * PI / 180.0, -45.0 * PI / 180.0, PI),
+        (-65.0 * PI / 180.0, -40.0 * PI / 180.0, PI), // negative-phi Gly at idx 3
+        (-60.0 * PI / 180.0, -45.0 * PI / 180.0, PI),
+    ];
+    let bb = synthesize_ideal_backbone(&seq, &angles);
+    assert!(is_positive_phi_glycine(&bb, 1, Residue::G, &[]));
+    assert!(!is_positive_phi_glycine(&bb, 3, Residue::G, &[]));
+    assert!(!is_positive_phi_glycine(&bb, 1, Residue::A, &[]));
+
+    let mk_spot = |idx: u16| ResidueSpatialHotspot {
+        residue_idx: idx,
+        hse_up: 3,
+        hse_down: 9,
+        coord_8a: 6,
+        coord_10a: 12,
+        shannon_entropy_bits: 2.0,
+        contact_entropy_8a: 2.0,
+        quadrant: pvault_3d::hse::HotspotQuadrant::SurfaceMutable,
+        sap_8a: 1.40,
+        cys_redox_state: None,
+    };
+    let mk_prior = |pos1: u16, wt: Residue| ResidueEvolutionaryPrior {
+        construct_pos: ConstructPos1::new(pos1),
+        wt_residue: wt,
+        aa_log2_odds: [1.5; 20],
+        aa_freq_pct: [20; 20],
+        shannon_entropy_bits: 2.0,
+        occupancy: 0.95,
+        is_protected_site: false,
+        has_msa_coverage: true,
+    };
+    let hotspots = [mk_spot(1), mk_spot(3)];
+    let priors = [mk_prior(2, Residue::G), mk_prior(4, Residue::G)];
+    let filtered = propose_pross_surface_rescue_ranked_with_filter(
+        &hotspots,
+        &priors,
+        ProssBackboneFilter::BackboneAtoms {
+            atoms: &bb,
+            gap_runs: &[],
+        },
+    );
+    assert!(
+        filtered.iter().all(|m| m.position_1based.get() != 2),
+        "Positive-phi Gly (pos 2) must be protected by PROSS backbone filter"
+    );
+    assert!(
+        filtered.iter().any(|m| m.position_1based.get() == 4),
+        "Negative-phi Gly (pos 4) in hydrophobic surface patch must remain eligible"
+    );
+}
+
+#[test]
+fn oracle_lane1_sap_anchored_loop_tip_vs_dangling_stub_aabb_and_cosine_cone() {
+    use pvault_3d::hse::{
+        HseSapInput, WorkbenchSpatialProfileInput, compute_surface_sap_profile,
+        compute_workbench_spatial_profile, mark_interchain_3d_interface_pair,
+    };
+
+    let mk_atom = |ca: [f32; 3], cb: [f32; 3]| BackboneResidueAtoms {
+        n: [ca[0] - 1.0, ca[1], ca[2]],
+        ca,
+        c: [ca[0] + 1.0, ca[1], ca[2]],
+        o: [ca[0] + 1.0, ca[1] + 1.0, ca[2]],
+        cb,
+    };
+    let mut loop_seq = Vec::new();
+    let mut loop_atoms = Vec::new();
+    for k in 0..12usize {
+        let ang = (k as f32) * 0.55;
+        let ca = [ang.cos() * 2.5, ang.sin() * 2.5, (k as f32) * 0.5];
+        loop_seq.push(Residue::A);
+        loop_atoms.push(mk_atom(ca, [ca[0], ca[1], ca[2] - 1.5]));
+    }
+    let loop_pts: [[f32; 3]; 5] = [
+        [2.0, 0.0, 8.2],
+        [1.5, 0.0, 11.4],
+        [0.0, 0.0, 13.8],
+        [-1.5, 0.0, 11.4],
+        [-2.0, 0.0, 8.2],
+    ];
+    for (offset, pt) in loop_pts.iter().enumerate() {
+        loop_seq.push(if offset == 2 { Residue::W } else { Residue::L });
+        loop_atoms.push(mk_atom(*pt, [pt[0], pt[1], pt[2] + 1.5]));
+    }
+    for k in 0..12usize {
+        let ang = (k as f32) * 0.55 + 0.3;
+        let ca = [ang.cos() * 2.8, ang.sin() * 2.8, 5.5 - (k as f32) * 0.45];
+        loop_seq.push(Residue::A);
+        loop_atoms.push(mk_atom(ca, [ca[0], ca[1], ca[2] - 1.5]));
+    }
+    for k in 0..10usize {
+        let x = 5.0 + (k as f32) * 3.3;
+        loop_seq.push(Residue::W);
+        loop_atoms.push(mk_atom([x, 0.0, 0.0], [x, 1.5, 0.0]));
+    }
+    for r in 0..(loop_atoms.len() - 1) {
+        if pvault_3d::nerf::dist(loop_atoms[r].ca, loop_atoms[r + 1].ca) <= 4.4 {
+            let mid = [
+                f32::midpoint(loop_atoms[r].ca[0], loop_atoms[r + 1].ca[0]),
+                f32::midpoint(loop_atoms[r].ca[1], loop_atoms[r + 1].ca[1]),
+                f32::midpoint(loop_atoms[r].ca[2], loop_atoms[r + 1].ca[2]),
+            ];
+            loop_atoms[r].c = [mid[0] - 0.5, mid[1], mid[2]];
+            loop_atoms[r + 1].n = [mid[0] + 0.5, mid[1], mid[2]];
+        }
+    }
+    let prof = compute_surface_sap_profile(&HseSapInput {
+        residues: Some(&loop_seq),
+        ..HseSapInput::new(&loop_atoms)
+    });
+    assert!(prof.sap_globular_flags[14] && prof.sap_scores[14] > 0.5);
+    assert!(!prof.sap_globular_flags[34] && prof.sap_scores[34] == 0.0);
+
+    // Inter-chain AABB padding: opposing sidechains with d_ca = 10.6 A and d_cb = 7.6 A <= 8.0 A
+    let chain_a = [mk_atom([0.0, 0.0, 0.0], [1.5, 0.0, 0.0])];
+    let chain_b = [mk_atom([10.6, 0.0, 0.0], [9.1, 0.0, 0.0])];
+    let (mut mask_a, mut mask_b) = ([false], [false]);
+    mark_interchain_3d_interface_pair(&chain_a, &mut mask_a, &chain_b, &mut mask_b);
+    assert!(mask_a[0] && mask_b[0]);
+
+    // Dimensionless outward cosine cone in workbench_profile.rs
+    let cone_seq = [Residue::D, Residue::I];
+    let atoms_outside = [
+        mk_atom([0.0, 0.0, 0.0], [0.0, 1.5, 0.0]),
+        mk_atom(
+            [(49.0f32 - 0.25).sqrt(), 0.5, 0.0],
+            [(49.0f32 - 0.25).sqrt(), 2.0, 0.0],
+        ),
+    ];
+    let rep_out = compute_workbench_spatial_profile(&WorkbenchSpatialProfileInput::new(
+        &atoms_outside,
+        &cone_seq,
+    ));
+    assert!((rep_out.outward_kd_8a[0] - (-3.5)).abs() < 1e-4);
+    let atoms_inside = [
+        mk_atom([0.0, 0.0, 0.0], [0.0, 1.5, 0.0]),
+        mk_atom(
+            [(49.0f32 - 1.96).sqrt(), 1.4, 0.0],
+            [(49.0f32 - 1.96).sqrt(), 2.9, 0.0],
+        ),
+    ];
+    let rep_in = compute_workbench_spatial_profile(&WorkbenchSpatialProfileInput::new(
+        &atoms_inside,
+        &cone_seq,
+    ));
+    assert!(rep_in.outward_kd_8a[0] > -3.0);
+}
+
+#[test]
+fn oracle_lane1_dual_cofactor_hem_metal_ligation_and_donor_propagation() {
+    use pvault_3d::hse::{
+        HoloCofactorMetalMaskInput, HseSapInput, build_holo_cofactor_metal_masks,
+        compute_spatial_conservation_hse_sap_with_input,
+    };
+    use pvault_core::types::CofactorCode;
+
+    let mk = |ca: [f32; 3], cb: [f32; 3], c: [f32; 3], o: [f32; 3]| BackboneResidueAtoms {
+        n: [ca[0] - 1.2, ca[1], ca[2]],
+        ca,
+        c,
+        o,
+        cb,
+    };
+
+    // Dual-cofactor HEM + CU (cytochrome c oxidase / catalase-like axial Tyr/Met + Cu His3)
+    let mut seq = vec![Residue::A; 40];
+    seq[5] = Residue::Y;
+    seq[8] = Residue::M;
+    seq[20] = Residue::H;
+    seq[23] = Residue::H;
+    seq[26] = Residue::D;
+    let mut atoms = vec![
+        mk(
+            [200.0, 0.0, 0.0],
+            [200.0, 1.5, 0.0],
+            [201.0, 0.0, 0.0],
+            [201.0, 1.2, 0.0]
+        );
+        40
+    ];
+    atoms[5] = mk(
+        [0.0, 0.0, 0.0],
+        [0.0, 1.5, 0.0],
+        [1.0, 0.0, 0.0],
+        [1.0, 1.2, 0.0],
+    );
+    atoms[8] = mk(
+        [30.0, 0.0, 0.0],
+        [30.0, 1.5, 0.0],
+        [31.0, 0.0, 0.0],
+        [31.0, 1.2, 0.0],
+    );
+    atoms[20] = mk(
+        [60.0, 0.0, 0.0],
+        [60.0, 1.5, 0.0],
+        [61.0, 0.0, 0.0],
+        [61.0, 1.2, 0.0],
+    );
+    atoms[23] = mk(
+        [63.0, 0.0, 0.0],
+        [63.0, 1.5, 0.0],
+        [64.0, 0.0, 0.0],
+        [64.0, 1.2, 0.0],
+    );
+    atoms[26] = mk(
+        [61.5, 3.0, 0.0],
+        [61.5, 1.8, 0.0],
+        [62.5, 3.0, 0.0],
+        [62.5, 4.2, 0.0],
+    );
+
+    let hem = CofactorCode::from_ascii_trimmed("HEM").unwrap();
+    let cu = CofactorCode::from_ascii_trimmed("CU").unwrap();
+    let masks = build_holo_cofactor_metal_masks(&HoloCofactorMetalMaskInput {
+        atoms: &atoms,
+        template_residues: &seq,
+        construct_atom_residues: None,
+        unmapped_atom_exclude_mask: None,
+        polymer_gap_runs: &[],
+        bound_cofactors: &[hem, cu],
+        raw_cofactor_contacts_0based: &[5, 8, 20, 23, 26],
+    });
+    assert_eq!(masks.verified_atom_indices, vec![5, 8, 20, 23, 26]);
+
+    let (_, summary) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&seq),
+        motif_metal_ligand_mask: masks.metal_mask_slice(),
+        motif_binuclear_ligand_mask: masks.binuclear_mask_slice(),
+        ..HseSapInput::new(&atoms)
+    });
+    let coord_1based: Vec<u16> = summary
+        .metal_coordinated_residues
+        .iter()
+        .map(|p| p.get())
+        .collect();
+    assert_eq!(coord_1based, vec![6, 9, 21, 24, 27]);
+}
+
+#[test]
+fn oracle_lane1_ca_efhand_backbone_carbonyl_cmm_shell() {
+    use pvault_3d::hse::{
+        ClusterOrganicSupport, CompactShellFlags, MetalClass, MetalCoordinationVerdict,
+        MetalShellGeometrySummary, count_convergent_backbone_carbonyl_donors,
+        evaluate_holo_metal_coordination,
+    };
+
+    let mk = |ca: [f32; 3], cb: [f32; 3], c: [f32; 3], o: [f32; 3]| BackboneResidueAtoms {
+        n: [ca[0] - 1.2, ca[1], ca[2]],
+        ca,
+        c,
+        o,
+        cb,
+    };
+
+    let ef_atoms = [
+        mk(
+            [-3.0, 0.0, 0.0],
+            [-1.5, 0.0, 0.0],
+            [-2.5, 1.0, 0.0],
+            [-2.5, 2.2, 0.0],
+        ),
+        mk(
+            [3.0, 0.0, 0.0],
+            [1.5, 0.0, 0.0],
+            [2.5, 1.0, 0.0],
+            [2.5, 2.2, 0.0],
+        ),
+        mk(
+            [0.0, 4.5, 0.0],
+            [0.0, 5.8, 0.0],
+            [0.0, 3.6, 0.0],
+            [0.0, 2.4, 0.0],
+        ),
+        mk(
+            [0.0, -4.5, 0.0],
+            [0.0, -5.8, 0.0],
+            [0.0, -3.6, 0.0],
+            [0.0, -2.4, 0.0],
+        ),
+        mk(
+            [0.0, 0.0, 4.5],
+            [0.0, 0.0, 5.8],
+            [0.0, 0.0, 3.6],
+            [0.0, 0.0, 4.8],
+        ),
+    ];
+    let carb_count = count_convergent_backbone_carbonyl_donors(&ef_atoms, &[2, 3, 4], &[0, 1]);
+    assert_eq!(carb_count, 2);
+    let ef_summary = MetalShellGeometrySummary {
+        template_alkaline_donors: 2,
+        query_alkaline_donors: 2,
+        template_acidic_de_donors: 1,
+        query_acidic_de_donors: 1,
+        template_backbone_carbonyl_donors: carb_count,
+        query_backbone_carbonyl_donors: carb_count,
+        compact_shells: CompactShellFlags::EMPTY.with_alkaline_earth(true),
+        alkaline_mean_ca_neighbors_10a: 7.5,
+        ..MetalShellGeometrySummary::default()
+    };
+    assert_eq!(
+        evaluate_holo_metal_coordination(
+            MetalClass::AlkalineEarthHard,
+            &ef_summary,
+            ClusterOrganicSupport::Absent
+        ),
+        MetalCoordinationVerdict::PhysiologicalShell {
+            donor_count: 4,
+            soft_donor_count: 1,
+        }
+    );
+    let without_carb = MetalShellGeometrySummary {
+        template_backbone_carbonyl_donors: 0,
+        query_backbone_carbonyl_donors: 0,
+        ..ef_summary
+    };
+    assert_eq!(
+        evaluate_holo_metal_coordination(
+            MetalClass::AlkalineEarthHard,
+            &without_carb,
+            ClusterOrganicSupport::Absent
+        ),
+        MetalCoordinationVerdict::RejectedInsufficientDonors
+    );
+}
+
+#[test]
+fn oracle_lane1_constellation_so3_enantiomer_rejection_and_joint_ranking() {
+    use pvault_3d::constellation::{ConstellationSpec, ResidueAtomAnchor};
+
+    let mk = |cb: [f32; 3]| BackboneResidueAtoms {
+        n: [cb[0] - 1.0, cb[1] - 1.5, cb[2]],
+        ca: [cb[0], cb[1] - 1.5, cb[2]],
+        c: [cb[0] + 1.0, cb[1] - 1.5, cb[2]],
+        o: [cb[0] + 1.5, cb[1] - 1.0, cb[2]],
+        cb,
+    };
+
+    // 1. Non-coplanar 4-residue catalytic tetrad (S, H, D, E) and its z -> -z mirror enantiomer
+    let ref_coords = [
+        [0.0f32, 0.0, 0.0],
+        [5.0, 0.0, 0.0],
+        [2.0, 4.5, 0.0],
+        [2.0, 1.5, 4.0],
+    ];
+    let spec = ConstellationSpec::parse(
+        "S-H:4.0..6.0, S-D:4.0..6.0, S-E:4.0..6.0, H-D:4.5..6.5, H-E:4.5..6.5, D-E:4.0..6.0",
+    )
+    .unwrap()
+    .with_reference_chirality_from_coords(&ref_coords, ResidueAtomAnchor::Cb)
+    .unwrap();
+    assert!(spec.chiral_tetrad().is_some());
+
+    let tetrad_seq = [Residue::S, Residue::H, Residue::D, Residue::E];
+    // Proper SO(3) rotation by 90 deg around Z + translation -> MUST MATCH
+    let rotated_atoms: Vec<BackboneResidueAtoms> = ref_coords
+        .iter()
+        .map(|&p| mk([-p[1] + 10.0, p[0] - 5.0, p[2] + 3.0]))
+        .collect();
+    assert!(
+        spec.matches_stage2_atoms(&tetrad_seq, &rotated_atoms, 0),
+        "Proper SO(3)-rotated tetrad must match chiral constellation"
+    );
+    assert_eq!(
+        spec.evaluate_stage2_match_ranked_with_gaps(&tetrad_seq, &rotated_atoms, 0, &[], None, 3)
+            .len(),
+        1
+    );
+
+    // Mirror reflection (z -> -z, det(R) = -1) preserves all pairwise distances but MUST BE REJECTED
+    let mirror_atoms: Vec<BackboneResidueAtoms> = ref_coords
+        .iter()
+        .map(|&p| mk([p[0], p[1], -p[2]]))
+        .collect();
+    assert!(
+        !spec.matches_stage2_atoms(&tetrad_seq, &mirror_atoms, 0),
+        "Mirror-image O(3)\\SO(3) enantiomer must be rejected by chiral constellation"
+    );
+    assert!(
+        spec.evaluate_stage2_match_ranked_with_gaps(&tetrad_seq, &mirror_atoms, 0, &[], None, 3)
+            .is_empty()
+    );
+
+    // 2. Non-shadowing joint H_tilde + G_tilde ranking:
+    //    Candidate A (pos 1..3): mean_entropy = 1.500, exact geometric midpoint (G_tilde = 0.0)
+    //    Candidate B (pos 4..6): mean_entropy = 1.499 (0.001 lower!), boundary mismatch (G_tilde ~ 0.96)
+    let rank_spec = ConstellationSpec::parse("S-H:4.0..8.0, H-D:4.0..8.0").unwrap();
+    let rank_seq = [
+        Residue::S,
+        Residue::H,
+        Residue::D,
+        Residue::S,
+        Residue::H,
+        Residue::D,
+    ];
+    let rank_atoms = [
+        mk([0.0, 0.0, 0.0]),
+        mk([6.0, 0.0, 0.0]),
+        mk([6.0, 6.0, 0.0]),
+        mk([50.0, 0.0, 0.0]),
+        mk([57.96, 0.0, 0.0]),
+        mk([57.96, 7.96, 0.0]),
+    ];
+    let entropies = [1.500f32, 1.500, 1.500, 1.499, 1.499, 1.499];
+    let ranked = rank_spec.evaluate_stage2_match_ranked_with_gaps(
+        &rank_seq,
+        &rank_atoms,
+        0,
+        &[],
+        Some(&entropies),
+        3,
+    );
+    assert_eq!(ranked.len(), 2);
+    assert_eq!(
+        ranked[0][0].pos_a_1based.get(),
+        1,
+        "Exact geometric match (H=1.500) must beat boundary decoy (H=1.499, ~2 A off)"
+    );
+}

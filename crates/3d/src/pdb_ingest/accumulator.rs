@@ -602,13 +602,14 @@ impl ResidueAtomAccumulator {
     }
 
     /// Computes canonical IUPAC sidechain `chi_1..chi_4` dihedral angles (in radians) from the
-    /// accumulated heavy atoms `(N, CA, CB, X_gamma, X_delta, X_epsilon, X_zeta)`, falling back to
-    /// $\pi / 3$ (`60 deg`, staggered $g^+$ rotamer) when experimental sidechain heavy atoms are absent.
+    /// accumulated heavy atoms `(N, CA, CB, X_gamma, X_delta, X_epsilon, X_zeta)`, marking absent
+    /// sidechain dihedrals as `f32::NAN` so [`crate::nerf::AnchoredTorsionFrame::from_cartesian_with_gaps_and_anchors`]
+    /// encodes them out-of-band as [`crate::nerf::QuantizedAngle::UNMODELED`] without colliding
+    /// with the canonical `+60.000 deg` `gauche+` rotamer well (`INV-LANE1-CHI-MASK-1`).
     #[inline]
     #[must_use]
     pub fn finalize_chi_radians(&self, bb: &BackboneResidueAtoms) -> [f32; 4] {
-        const DEFAULT_CHI_RAD: f32 = std::f32::consts::FRAC_PI_3;
-        let mut chis = [DEFAULT_CHI_RAD; 4];
+        let mut chis = [f32::NAN; 4];
         if (self.present_mask & BackboneAtomSlot::Cb.bit()) == 0 {
             return chis;
         }

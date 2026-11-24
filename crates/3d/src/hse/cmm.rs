@@ -1,8 +1,24 @@
-//! First-principles `CheckMyMetal` 3D holo metal coordination shell validation (`INV-CMM-1`;
-//! Harding 2004 *Acta Cryst. D* 60:849; Andreini et al. 2008 *JBIC* 13:1205;
-//! Zheng et al. 2014 *`CheckMyMetal`*).
+//! Backbone+Sidechain Donor-Shell Metal Coordination Geometry Validator (`INV-CMM-1`,
+//! `INV-LANE1-METAL-COFACTOR-5`; Harding 2004 *Acta Cryst. D* 60:849; Andreini et al. 2008
+//! *JBIC* 13:1205; Zheng et al. 2014 *`CheckMyMetal`* ligand-shell chemistry criteria).
+//!
+//! **Scope & Provenance Note**: Because `.p3d` torsion frames do not persist `HETATM` metal ion
+//! Cartesian coordinates, this module validates donor-shell residue chemistry, backbone carbonyl
+//! (`C=O`) convergence, spatial compactness, and pocket burial rather than computing physical
+//! metal-centered `CheckMyMetal` Bond Valence Sum (BVS), Valence Vector Sum (VECSUM), or
+//! coordination-polyhedron geometry RMSD (gRMSD).
 
+use crate::math::{dist_sq, dot, sub};
+use crate::nerf::BackboneResidueAtoms;
+use crate::state3di::resolve_residue_cb;
 use pvault_core::types::CofactorCode;
+
+/// Maximum squared distance (`6.0 Å * 6.0 Å = 36.0 Å²`) from an alkaline-earth anchor pocket
+/// centroid to a coordinating backbone carbonyl oxygen `O` (Harding 2004 EF-hand / C2 shell).
+const CARBONYL_POCKET_CENTROID_MAX_DIST_SQ: f32 = 6.0 * 6.0;
+/// Maximum squared distance (`8.5 Å * 8.5 Å = 72.25 Å²`) from a coordinating backbone carbonyl
+/// oxygen `O` to at least one acidic/polar anchor residue $C_\beta$ in the same coordination shell.
+const CARBONYL_ANCHOR_MAX_DIST_SQ: f32 = 8.5 * 8.5;
 
 /// Minimum mean non-local $C_\alpha$ neighbor count within $10.0\text{ \AA}$ (`|i - j| > 1`)
 /// required across conserved alkaline-earth (`MG`/`CA`) donor residues to distinguish folded
@@ -128,8 +144,9 @@ impl CompactShellFlags {
     }
 }
 
-/// Cohesive `CheckMyMetal` coordination-shell geometry summary computed once per 3D spatial contact
-/// cluster (`INV-CMM-1`; Harding 2004; Zheng et al. 2014).
+/// Cohesive backbone+sidechain donor-shell geometry summary computed once per 3D spatial contact
+/// cluster (`INV-CMM-1`, `INV-LANE1-METAL-COFACTOR-5`; Harding 2004; Zheng et al. 2014 — without
+/// `HETATM` metal ion coordinates, BVS, VECSUM, or gRMSD).
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
 pub struct MetalShellGeometrySummary {
     pub template_transition_donors: u16,
@@ -144,10 +161,100 @@ pub struct MetalShellGeometrySummary {
     pub query_alkaline_donors: u16,
     pub template_acidic_de_donors: u16,
     pub query_acidic_de_donors: u16,
+    /// Convergent inward-pointing backbone carbonyl (`C=O`) oxygen donors in the template pocket
+    /// (Harding 2004 major ligand class for `Ca²⁺`/`Mg²⁺` EF-hands and C2 domains).
+    pub template_backbone_carbonyl_donors: u16,
+    /// Convergent inward-pointing backbone carbonyl (`C=O`) oxygen donors preserved in the query pocket.
+    pub query_backbone_carbonyl_donors: u16,
     pub compact_shells: CompactShellFlags,
     /// Mean non-local $C_\alpha$ neighbors within $10.0\text{ \AA}$ (`|i - j| > 1`) across
     /// conserved alkaline-earth donor residues (`0.0` when uncomputed or non-finite).
     pub alkaline_mean_ca_neighbors_10a: f32,
+}
+
+#[inline]
+const fn is_finite_xyz(p: [f32; 3]) -> bool {
+    p[0].is_finite() && p[1].is_finite() && p[2].is_finite()
+}
+
+/// Counts backbone carbonyl (`C=O`) oxygens in `cluster_indices` whose `C -> O` bond vector points
+/// inward toward the alkaline-earth anchor pocket defined by `anchor_indices` (`Harding 2004`,
+/// `INV-LANE1-METAL-COFACTOR-5`).
+///
+/// Requires each counted residue to have finite `(C, O)` with non-degenerate `C=O` bond length,
+/// `dot(O - C, centroid - C) > 0.0`, `dist(O, centroid) <= 6.0 Å`, and `dist(O, anchor_cb) <= 8.5 Å`
+/// for at least one anchor residue in `anchor_indices`. Fails closed to `0` on empty/non-finite inputs.
+#[must_use]
+pub fn count_convergent_backbone_carbonyl_donors(
+    atoms: &[BackboneResidueAtoms],
+    cluster_indices: &[usize],
+    anchor_indices: &[usize],
+) -> u16 {
+    if atoms.is_empty() || cluster_indices.is_empty() || anchor_indices.is_empty() {
+        return 0;
+    }
+    let mut centroid = [0.0f64; 3];
+    let mut valid_anchors = 0u32;
+    for &a_idx in anchor_indices {
+        let Some(atom) = atoms.get(a_idx) else {
+            continue;
+        };
+        let cb = resolve_residue_cb(atom);
+        if !is_finite_xyz(cb) {
+            continue;
+        }
+        centroid[0] += f64::from(cb[0]);
+        centroid[1] += f64::from(cb[1]);
+        centroid[2] += f64::from(cb[2]);
+        valid_anchors = valid_anchors.saturating_add(1);
+    }
+    if valid_anchors == 0 {
+        return 0;
+    }
+    let inv_k = 1.0 / f64::from(valid_anchors);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Centroid of finite f32 protein coordinates fits cleanly in finite f32"
+    )]
+    let pocket_center = [
+        (centroid[0] * inv_k) as f32,
+        (centroid[1] * inv_k) as f32,
+        (centroid[2] * inv_k) as f32,
+    ];
+    if !is_finite_xyz(pocket_center) {
+        return 0;
+    }
+
+    let mut count = 0u16;
+    for &idx in cluster_indices {
+        let Some(atom) = atoms.get(idx) else {
+            continue;
+        };
+        if !is_finite_xyz(atom.c) || !is_finite_xyz(atom.o) {
+            continue;
+        }
+        let co = sub(atom.o, atom.c);
+        if dot(co, co) <= 1e-6 {
+            continue;
+        }
+        let to_center = sub(pocket_center, atom.c);
+        if dot(co, to_center) <= 0.0 {
+            continue;
+        }
+        if dist_sq(atom.o, pocket_center) > CARBONYL_POCKET_CENTROID_MAX_DIST_SQ {
+            continue;
+        }
+        let near_anchor = anchor_indices.iter().any(|&a_idx| {
+            atoms.get(a_idx).is_some_and(|anc| {
+                let cb = resolve_residue_cb(anc);
+                is_finite_xyz(cb) && dist_sq(atom.o, cb) <= CARBONYL_ANCHOR_MAX_DIST_SQ
+            })
+        });
+        if near_anchor {
+            count = count.saturating_add(1);
+        }
+    }
+    count
 }
 
 /// Closed algebraic verdict produced by [`evaluate_holo_metal_coordination`] (`INV-CMM-1`).
@@ -197,12 +304,60 @@ const fn clamp_u16_to_u8(v: u16) -> u8 {
     }
 }
 
-/// Evaluates whether a 3D spatial contact cluster satisfies published first-principles inorganic
-/// coordination chemistry for `metal_class` (`INV-CMM-1`; Harding 2004 *Acta Cryst. D* 60:849;
-/// Andreini et al. 2008 *JBIC* 13:1205; Zheng et al. 2014 *`CheckMyMetal`*).
+#[inline]
+fn evaluate_alkaline_earth_shell(
+    summary: &MetalShellGeometrySummary,
+    co_assisted: bool,
+) -> MetalCoordinationVerdict {
+    let buried = summary.alkaline_mean_ca_neighbors_10a.is_finite()
+        && summary.alkaline_mean_ca_neighbors_10a >= ALKALINE_EARTH_MIN_CA_NEIGHBORS_10A;
+    let tpl_total_donors = summary
+        .template_alkaline_donors
+        .saturating_add(summary.template_backbone_carbonyl_donors);
+    let qry_total_donors = summary
+        .query_alkaline_donors
+        .saturating_add(summary.query_backbone_carbonyl_donors);
+    let tpl_anchor_ok = summary.template_acidic_de_donors >= 2
+        || (summary.template_acidic_de_donors >= 1
+            && summary.template_backbone_carbonyl_donors >= 2);
+    let qry_anchor_ok = summary.query_acidic_de_donors >= 2
+        || (summary.query_acidic_de_donors >= 1 && summary.query_backbone_carbonyl_donors >= 2);
+    if tpl_total_donors >= 3
+        && qry_total_donors >= 3
+        && tpl_anchor_ok
+        && qry_anchor_ok
+        && summary.compact_shells.has_alkaline_earth()
+        && buried
+    {
+        return MetalCoordinationVerdict::PhysiologicalShell {
+            donor_count: clamp_u16_to_u8(qry_total_donors),
+            soft_donor_count: clamp_u16_to_u8(summary.query_acidic_de_donors),
+        };
+    }
+    if co_assisted && tpl_total_donors >= 1 && qry_total_donors >= 1 {
+        return MetalCoordinationVerdict::OrganicCoAssisted {
+            donor_count: clamp_u16_to_u8(qry_total_donors),
+        };
+    }
+    if tpl_total_donors < 3 || !tpl_anchor_ok {
+        MetalCoordinationVerdict::RejectedInsufficientDonors
+    } else if qry_total_donors < 3 || !qry_anchor_ok {
+        MetalCoordinationVerdict::RejectedUnconservedQuery
+    } else if !summary.compact_shells.has_alkaline_earth() {
+        MetalCoordinationVerdict::RejectedNonCompactShell
+    } else {
+        MetalCoordinationVerdict::RejectedCrystalSurfaceExposure
+    }
+}
+
+/// Evaluates whether a 3D spatial contact cluster satisfies backbone+sidechain donor-shell
+/// coordination chemistry for `metal_class` (`INV-CMM-1`, `INV-LANE1-METAL-COFACTOR-5`; Harding 2004
+/// *Acta Cryst. D* 60:849; Andreini et al. 2008 *JBIC* 13:1205; Zheng et al. 2014 ligand-shell
+/// criteria — without `HETATM` metal coordinates, BVS, VECSUM, or gRMSD).
 ///
-/// Strictly monotone in donor counts, soft/acidic anchor counts, compactness flags, pocket burial,
-/// and co-localized organic support; non-finite burial values fail closed to rejection.
+/// Strictly monotone in sidechain donor counts, soft/acidic anchor counts, convergent backbone
+/// carbonyl (`C=O`) oxygen donor counts, compactness flags, pocket burial, and co-localized organic
+/// support; non-finite burial values fail closed to rejection.
 #[must_use]
 pub fn evaluate_holo_metal_coordination(
     metal_class: MetalClass,
@@ -269,38 +424,6 @@ pub fn evaluate_holo_metal_coordination(
                 MetalCoordinationVerdict::RejectedNonCompactShell
             }
         }
-        MetalClass::AlkalineEarthHard => {
-            let buried = summary.alkaline_mean_ca_neighbors_10a.is_finite()
-                && summary.alkaline_mean_ca_neighbors_10a >= ALKALINE_EARTH_MIN_CA_NEIGHBORS_10A;
-            if summary.template_alkaline_donors >= 3
-                && summary.query_alkaline_donors >= 3
-                && summary.template_acidic_de_donors >= 2
-                && summary.query_acidic_de_donors >= 2
-                && summary.compact_shells.has_alkaline_earth()
-                && buried
-            {
-                return MetalCoordinationVerdict::PhysiologicalShell {
-                    donor_count: clamp_u16_to_u8(summary.query_alkaline_donors),
-                    soft_donor_count: clamp_u16_to_u8(summary.query_acidic_de_donors),
-                };
-            }
-            if co_assisted
-                && summary.template_alkaline_donors >= 1
-                && summary.query_alkaline_donors >= 1
-            {
-                return MetalCoordinationVerdict::OrganicCoAssisted {
-                    donor_count: clamp_u16_to_u8(summary.query_alkaline_donors),
-                };
-            }
-            if summary.template_alkaline_donors < 3 || summary.template_acidic_de_donors < 2 {
-                MetalCoordinationVerdict::RejectedInsufficientDonors
-            } else if summary.query_alkaline_donors < 3 || summary.query_acidic_de_donors < 2 {
-                MetalCoordinationVerdict::RejectedUnconservedQuery
-            } else if !summary.compact_shells.has_alkaline_earth() {
-                MetalCoordinationVerdict::RejectedNonCompactShell
-            } else {
-                MetalCoordinationVerdict::RejectedCrystalSurfaceExposure
-            }
-        }
+        MetalClass::AlkalineEarthHard => evaluate_alkaline_earth_shell(summary, co_assisted),
     }
 }

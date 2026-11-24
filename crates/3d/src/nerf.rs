@@ -60,7 +60,13 @@ pub const TORSION_FRAME_V3_HEADER_BYTES: usize = 16;
 pub const FRAME_V3_FLAG_BOND_RESIDUALS: u16 = 0x0001;
 /// v3 `flags` bit 1: explicit 1-byte `quality_q` array is present.
 pub const FRAME_V3_FLAG_QUALITY_Q: u16 = 0x0002;
-const FRAME_V3_KNOWN_FLAGS: u16 = FRAME_V3_FLAG_BOND_RESIDUALS | FRAME_V3_FLAG_QUALITY_Q;
+/// v3 `flags` bit 2: `chi_slab` encodes unmodeled sidechain dihedrals out-of-band as
+/// [`QuantizedAngle::UNMODELED`] (`i16::MIN`), distinguishing them from canonical `+60.000 deg`
+/// (`QuantizedAngle(10_922)`) `gauche+` rotamers (`INV-LANE1-CHI-MASK-1`).
+pub const FRAME_V3_FLAG_OUT_OF_BAND_UNMODELED_CHI: u16 = 0x0004;
+const FRAME_V3_KNOWN_FLAGS: u16 = FRAME_V3_FLAG_BOND_RESIDUALS
+    | FRAME_V3_FLAG_QUALITY_Q
+    | FRAME_V3_FLAG_OUT_OF_BAND_UNMODELED_CHI;
 
 /// Per-residue 8-bit signed covalent bond-angle residuals (`3 bytes`, `1 lsb = 0.0020 rad ≈ 0.1146 deg`)
 /// relative to Engh & Huber equilibrium angles (`BOND_ANGLE_C_N_CA`, `BOND_ANGLE_N_CA_C`, `BOND_ANGLE_CA_C_N`).
@@ -224,18 +230,105 @@ impl ChiMask {
     pub const fn count(self) -> usize {
         (self.0 & 0x0F).count_ones() as usize
     }
+
+    /// Computes the bitmask of authentically modeled `chi_1..chi_4` dihedrals within a residue's
+    /// dense `chi_slab` slice (`bit k = 1` iff `chis[k]` is modeled and not [`QuantizedAngle::UNMODELED`]).
+    #[inline]
+    #[must_use]
+    pub fn modeled_mask_for_slice(chis: &[QuantizedAngle]) -> Self {
+        let mut bits = 0u8;
+        for (idx, &q) in chis.iter().take(4).enumerate() {
+            if q.is_modeled() {
+                bits |= 1u8 << idx;
+            }
+        }
+        Self(bits)
+    }
+}
+
+/// Closed 2-variant domain ADT distinguishing an authentically modeled quantized sidechain dihedral
+/// (over the full circle $[-\pi, +\pi)$, including exact $+60.000^\circ$ / `QuantizedAngle(10_922)`)
+/// from an unmodeled sidechain dihedral (`INV-LANE1-CHI-MASK-1`).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum ChiModelState {
+    /// Authentically modeled sidechain dihedral in radians (`[-pi, +pi)`).
+    Modeled(f32),
+    /// Sidechain dihedral was absent / unmodeled in the source structure.
+    Unmodeled,
+}
+
+impl ChiModelState {
+    #[inline]
+    #[must_use]
+    pub const fn radians(self) -> Option<f32> {
+        match self {
+            Self::Modeled(rad) => Some(rad),
+            Self::Unmodeled => None,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_modeled(self) -> bool {
+        matches!(self, Self::Modeled(_))
+    }
 }
 
 /// 16-bit circular angle in $[-\pi, \pi)$ (`1 unit = pi / 32767 rad = 0.00549 deg`).
+///
+/// Finite quantized angles occupy `[-32_767, +32_767]`, leaving `i16::MIN` (`-32_768`) as an
+/// exact out-of-band niche [`QuantizedAngle::UNMODELED`] disjoint from all physical rotamers.
 #[repr(transparent)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct QuantizedAngle(pub i16);
 
 impl QuantizedAngle {
+    /// Exact out-of-band niche (`i16::MIN == -32_768`) marking an unmodeled sidechain dihedral
+    /// without colliding with any finite angle on $[-\pi, +\pi)$ (`INV-LANE1-CHI-MASK-1`).
+    pub const UNMODELED: Self = Self(i16::MIN);
+
     #[inline]
     #[must_use]
     pub fn from_radians(rad: f32) -> Self {
         Self(quantize_angle(rad))
+    }
+
+    /// Encodes a potentially unmodeled (`NaN` / non-finite) sidechain dihedral using the exact
+    /// out-of-band [`Self::UNMODELED`] niche for non-finite values and `[-32_767, +32_767]` for
+    /// all finite angles (`INV-LANE1-CHI-MASK-1`).
+    #[inline]
+    #[must_use]
+    pub fn from_optional_chi_radians(rad: f32) -> Self {
+        if rad.is_finite() {
+            Self::from_radians(rad)
+        } else {
+            Self::UNMODELED
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_unmodeled(self) -> bool {
+        self.0 == Self::UNMODELED.0
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_modeled(self) -> bool {
+        self.0 != Self::UNMODELED.0
+    }
+
+    /// Classifies this quantized angle into [`ChiModelState`], returning `Modeled(rad)` for every
+    /// quantized value in `[-32_767, +32_767]` (including exact `+60.000 deg` / `10_922`) and
+    /// `Unmodeled` strictly for [`Self::UNMODELED`] (`i16::MIN`).
+    #[inline]
+    #[must_use]
+    pub fn to_chi_model_state(self) -> ChiModelState {
+        if self.is_unmodeled() {
+            ChiModelState::Unmodeled
+        } else {
+            ChiModelState::Modeled(self.to_radians())
+        }
     }
 
     #[inline]
@@ -836,6 +929,31 @@ impl AnchoredTorsionFrame {
         &self.chi_slab[start..start + count]
     }
 
+    /// Returns the closed [`ChiModelState`] for sidechain dihedral `chi_idx` (`0..4` for
+    /// `chi_1..chi_4`) at residue `r`, failing closed to [`ChiModelState::Unmodeled`] on
+    /// out-of-bounds residue/chi indices or corrupt `chi_offsets`.
+    #[inline]
+    #[must_use]
+    pub fn chi_model_state(&self, r: usize, chi_idx: usize) -> ChiModelState {
+        let (Some(&start_u32), Some(t)) = (self.chi_offsets.get(r), self.torsions.get(r)) else {
+            return ChiModelState::Unmodeled;
+        };
+        let count = t.chi_mask().count();
+        if chi_idx >= count {
+            return ChiModelState::Unmodeled;
+        }
+        let Ok(start) = usize::try_from(start_u32) else {
+            return ChiModelState::Unmodeled;
+        };
+        let Some(slot) = start.checked_add(chi_idx) else {
+            return ChiModelState::Unmodeled;
+        };
+        self.chi_slab
+            .get(slot)
+            .copied()
+            .map_or(ChiModelState::Unmodeled, QuantizedAngle::to_chi_model_state)
+    }
+
     /// Serializes this `AnchoredTorsionFrame` into compact v3 bytes (`16 B` header + multi-anchor schedule)
     /// for `.p3d` Section 5 / `.p3d.pack` storage (`INV-NERF-MULTI-ANCHOR-GAPS-1`).
     #[must_use]
@@ -862,6 +980,9 @@ impl AnchoredTorsionFrame {
             !self.torsions.is_empty() && self.bond_residuals.len() == self.torsions.len();
         let emit_quality = !self.torsions.is_empty() && self.quality_q.len() == self.torsions.len();
         let mut flags = 0u16;
+        if !self.torsions.is_empty() {
+            flags |= FRAME_V3_FLAG_OUT_OF_BAND_UNMODELED_CHI;
+        }
         if emit_residuals {
             flags |= FRAME_V3_FLAG_BOND_RESIDUALS;
         }
@@ -1023,6 +1144,20 @@ impl AnchoredTorsionFrame {
         bytemuck::cast_slice_mut(&mut chi_slab)
             .copy_from_slice(&bytes[cursor..cursor + chi_byte_len]);
         cursor += chi_byte_len;
+        // Legacy `.p3d` v3 frames written prior to `INV-LANE1-CHI-MASK-1` lack flag bit 0x0004
+        // and encoded unmodeled sidechain dihedrals as `DEFAULT_UNMODELED_CHI_Q` (`10_922`).
+        // Translate those legacy sentinels on decode to the out-of-band `UNMODELED` niche so
+        // downstream `sidechain.rs` and all callers observe one canonical
+        // representation while newly encoded frames (`flags & 0x0004 != 0`) preserve authentic
+        // `+60.000 deg` (`10_922`) rotamers losslessly.
+        if (flags & FRAME_V3_FLAG_OUT_OF_BAND_UNMODELED_CHI) == 0 {
+            let legacy_sentinel = crate::sidechain::DEFAULT_UNMODELED_CHI_Q;
+            for q in &mut chi_slab {
+                if *q == legacy_sentinel {
+                    *q = QuantizedAngle::UNMODELED;
+                }
+            }
+        }
 
         let mut bond_residuals = vec![QuantizedBondAngleResiduals::ZERO; num_res];
         if has_residuals {
@@ -1141,7 +1276,6 @@ impl AnchoredTorsionFrame {
         let mut chi_slab = Vec::with_capacity(n.saturating_mul(2));
         let mut bond_residuals = vec![QuantizedBondAngleResiduals::ZERO; n];
         let default_geoms = DefaultNerfGeometries::new();
-        let default_chi_q = QuantizedAngle::from_radians(PI / 3.0);
         let has_gaps = !gap_runs.is_empty();
 
         for (a_idx, anchor) in anchors.iter().enumerate() {
@@ -1151,6 +1285,20 @@ impl AnchoredTorsionFrame {
                 .map_or(n, |&next_r| usize::from(next_r));
             let prev_contiguous =
                 block_start > 0 && (!has_gaps || !has_gap_run_at_slice(&gap_runs, block_start));
+            if prev_contiguous {
+                let delta_n = interior_bond_angle(
+                    atoms[block_start - 1].c,
+                    atoms[block_start].n,
+                    atoms[block_start].ca,
+                ) - BOND_ANGLE_C_N_CA;
+                let delta_ca = interior_bond_angle(
+                    atoms[block_start].n,
+                    atoms[block_start].ca,
+                    atoms[block_start].c,
+                ) - BOND_ANGLE_N_CA_C;
+                bond_residuals[block_start].d_theta_n = quantize_bond_angle_residual(delta_n);
+                bond_residuals[block_start].d_theta_ca = quantize_bond_angle_residual(delta_ca);
+            }
             let mut state =
                 ClosedLoopAnchorState::from_anchor(anchor, atoms, block_start, prev_contiguous);
 
@@ -1191,10 +1339,10 @@ impl AnchoredTorsionFrame {
                 let chi_count = chi_mask.count();
                 if let Some(chis) = chi_radians_per_res.and_then(|v| v.get(r)) {
                     for &rad in chis.iter().take(chi_count) {
-                        chi_slab.push(QuantizedAngle::from_radians(rad));
+                        chi_slab.push(QuantizedAngle::from_optional_chi_radians(rad));
                     }
                 } else {
-                    chi_slab.extend(core::iter::repeat_n(default_chi_q, chi_count));
+                    chi_slab.extend(core::iter::repeat_n(QuantizedAngle::UNMODELED, chi_count));
                 }
 
                 torsions.push(QuantizedResidueTorsion {
@@ -1708,8 +1856,45 @@ impl AnchoredTorsionFrame {
         Ok(())
     }
 
+    /// Zero-allocation backbone `(N, CA, C)` triad reconstruction at 0-based `target_r`,
+    /// propagating only from `target_r`'s owning anchor block without computing `O`/`CB`
+    /// or allocating a residue vector.
     #[inline]
-    fn propagate_next_backbone_step(
+    #[must_use]
+    pub(crate) fn reconstruct_triad_at(&self, target_r: usize) -> Option<RigidAnchor> {
+        let total_len = self.torsions.len();
+        if target_r >= total_len || self.anchors.is_empty() {
+            return None;
+        }
+        let uniform = self.has_uniform_anchor_stride();
+        let b = if uniform {
+            target_r / ANCHOR_STRIDE
+        } else {
+            self.anchor_block_index(target_r)
+        };
+        let (block_start, _) = self.anchor_block_bounds(b, uniform, total_len);
+        let anchor = self.anchors.get(b)?;
+        let (mut curr_n, mut curr_ca, mut curr_c) = (anchor.n, anchor.ca, anchor.c);
+        for res_idx in block_start..target_r {
+            let t = &self.torsions[res_idx];
+            let (sin_psi, cos_psi) = t.psi.to_radians().sin_cos();
+            (curr_n, curr_ca, curr_c) = self.propagate_next_backbone_step(
+                res_idx,
+                [curr_n, curr_ca, curr_c],
+                sin_psi,
+                cos_psi,
+                t.omega.to_radians(),
+            );
+        }
+        Some(RigidAnchor {
+            n: curr_n,
+            ca: curr_ca,
+            c: curr_c,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn propagate_next_backbone_step(
         &self,
         res_idx: usize,
         [curr_n, curr_ca, curr_c]: [[f32; 3]; 3],

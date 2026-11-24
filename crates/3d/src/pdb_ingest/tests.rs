@@ -2395,8 +2395,8 @@ fn selenocysteine_sec_chimask_1_ingest_nerf_and_sidechain_roundtrip() {
     let sidechains = &model.chi_radians_per_res;
     assert!(sidechains[2][0].is_finite(), "SEC chi1 must be finite");
     assert!(
-        (sidechains[2][1] - core::f32::consts::FRAC_PI_3).abs() < 1e-6,
-        "SEC unused chi2 slot remains default sentinel (not extracted)"
+        sidechains[2][1].is_nan(),
+        "SEC unused chi2 slot must be explicit NaN (unmodeled, not extracted)"
     );
 
     let frame =
