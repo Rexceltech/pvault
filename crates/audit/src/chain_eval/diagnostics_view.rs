@@ -874,7 +874,15 @@ impl<'a> DsspChainBoundaryCtx<'a> {
             spec.raw_slice.termini().has_intact_c_term() && eval_core_e0 >= self.raw_core_e0;
         let is_native_met1_initiator =
             bio_n_uncropped && spec.raw_slice.residues().get(eval_core_s0) == Some(&Residue::M);
-        let n_exempt = is_native_met1_initiator || (self.is_exact_member && bio_n_uncropped);
+        let local_core_s0 = eval_core_s0.saturating_sub(spec.slice_offset0);
+        let is_native_sp_junction = bio_n_uncropped
+            && pvault_core::biophysics::is_native_secreted_sp_junction(
+                spec.slice_cleavage,
+                local_core_s0,
+            );
+        let n_exempt = is_native_met1_initiator
+            || is_native_sp_junction
+            || (self.is_exact_member && bio_n_uncropped);
         let c_exempt = self.is_exact_member && bio_c_uncropped;
 
         let core_n_cargo0 = eval_core_s0

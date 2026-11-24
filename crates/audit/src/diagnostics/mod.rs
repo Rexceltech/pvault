@@ -117,10 +117,9 @@ pub(super) fn build_single_chain_diagnostics(
     );
     append_chain_nterm_and_cap_diagnostics(
         input.chain,
-        input.intent,
+        &term_arch,
         input.biology,
         input.raw_membrane_n_term_topology,
-        input.is_cropped_slice,
         &mut out,
     );
     append_chain_linker_diagnostics(input.chain, input.linker_eval, &mut out);

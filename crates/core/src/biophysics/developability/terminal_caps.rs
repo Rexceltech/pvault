@@ -797,6 +797,20 @@ pub fn evaluate_target_core_boundary_caps_with_sp(
     )
 }
 
+/// Returns `true` iff `core_s0` marks an intact native leading secretory signal-peptide cleavage
+/// junction (`TerminalTagKind::SignalPeptide` spanning `1..=core_s0`). Under `Secreted`/`Membrane`
+/// intent this physiological Signal Peptidase I junction is never an actionable N-terminal
+/// truncation defect (`P0-5`).
+#[must_use]
+pub fn is_native_secreted_sp_junction(cleavage: &CleavageMatureProfileDto, core_s0: usize) -> bool {
+    core_s0 > 0
+        && cleavage.detected_tags.iter().any(|t| {
+            t.kind == super::super::TerminalTagKind::SignalPeptide
+                && t.span.start_1based() == 1
+                && usize::from(t.span.end_1based()) == core_s0
+        })
+}
+
 /// Evaluates N/C-terminal boundary caps honoring both [`SignalPeptideOverride`] and
 /// [`super::PredictedSpClampPolicy`] (`INV-SP-CURATED-HYDRATION-PARITY`, `INV-W1B-SP-CLAMP-1`).
 #[must_use]
@@ -854,12 +868,6 @@ pub fn evaluate_target_core_boundary_caps_with_sp_and_clamp(
         sp_clamp,
         core_s0,
     );
-    let is_native_secreted_sp_junction = core_s0 > 0
-        && cleavage.detected_tags.iter().any(|t| {
-            t.kind == super::super::TerminalTagKind::SignalPeptide
-                && t.span.start_1based() == 1
-                && usize::from(t.span.end_1based()) == core_s0
-        });
     let mut cap = evaluate_terminal_boundary_caps_with_sp_and_clamp(
         crate::types::PolypeptideSlice::with_termini(core_slice, core_termini),
         1,
@@ -871,7 +879,8 @@ pub fn evaluate_target_core_boundary_caps_with_sp_and_clamp(
     // the physiological Signal Peptidase I cleavage junction (`core_s0 == sp_end`, e.g., Insulin
     // mature B-chain `F25-V26`) is never an actionable N-terminal `crop_core` trim and must never
     // emit a `start > 1` crop action stripping the native SP.
-    if is_native_secreted_sp_junction {
+    let native_sp_junction = is_native_secreted_sp_junction(cleavage, core_s0);
+    if native_sp_junction {
         apply_native_secreted_sp_junction_guard(&mut cap, core_slice);
     }
     let n_def = matches!(
@@ -903,7 +912,7 @@ pub fn evaluate_target_core_boundary_caps_with_sp_and_clamp(
         cap.retarget_snap_bounds(snapped_s_full, snapped_e_full);
     } else {
         cap.snapped_span = ConstructSpan1::from_raw_1based(snapped_s_full, snapped_e_full);
-        if is_native_secreted_sp_junction {
+        if native_sp_junction {
             cap.boundary_note = None;
         }
     }
@@ -1067,8 +1076,9 @@ pub fn evaluate_target_core_boundary_caps_with_reference_and_sp_clamp(
     let is_native_met1_initiator = core_s0 == 0
         && polypeptide.termini().has_intact_n_term()
         && residues.first() == Some(&Residue::M);
+    let n_exempt = is_native_met1_initiator || is_native_secreted_sp_junction(cleavage, core_s0);
     let (n_cuts_ref, c_cuts_ref) =
-        detect_reference_structured_truncation(core_slice, ref_seq, is_native_met1_initiator);
+        detect_reference_structured_truncation(core_slice, ref_seq, n_exempt);
     let last_c = core_slice.len() - 1;
 
     if !n_cuts_ref && !c_cuts_ref {

@@ -12,7 +12,7 @@ use crate::chain_eval::{
 };
 use crate::crop_3d::{crop_decision_variant_span, is_unpartitionable_multipass_tm_in_cytosolic};
 use crate::dto::{ChainViabilityDto, ConstructDiagnosticItemDto, DiagnosticActionKind};
-use crate::terminal_arch::TerminalArchitecture;
+use crate::terminal_arch::{SignalPeptideOrderStatus, TerminalArchitecture};
 use pvault_core::biophysics::{
     BufferZoneVerdict, ConstructCompartmentIntent, ConstructDiagnosticCategory,
     ConstructDiagnosticSeverity, DLVO_LOW_CHARGE_HYDROPHILIC_GRAVY_CEILING,
@@ -537,12 +537,13 @@ fn append_single_linker_diagnostic(
 
 pub(super) fn append_chain_nterm_and_cap_diagnostics(
     chain: &ChainViabilityDto,
-    intent: ConstructCompartmentIntent,
+    term_arch: &TerminalArchitecture<'_>,
     biology: ChainBiologyClass,
     raw_membrane_n_term_topology: MembraneNTermTopology,
-    is_cropped_slice: bool,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
+    let intent = term_arch.intent;
+    let is_cropped_slice = term_arch.is_cropped_slice;
     let Some(cp) = chain.cleavage_profile.as_ref() else {
         return;
     };
@@ -580,7 +581,7 @@ pub(super) fn append_chain_nterm_and_cap_diagnostics(
         missing_met,
         out,
     );
-    append_chain_boundary_cap_diagnostic(chain, intent, biology, is_cropped_slice, out);
+    append_chain_boundary_cap_diagnostic(chain, term_arch, biology, out);
     if is_cropped_slice && let Some(crop) = chain.soluble_core_crop.as_ref() {
         let plausible_removed: Vec<&pvault_core::biophysics::RemovedFunctionalMotifDto> = crop
             .removed_functional_motifs
@@ -762,13 +763,49 @@ fn append_chain_n_degron_diagnostic(
 
 const MIN_BOUNDARY_CAP_SEQ_LEN: usize = 6;
 
+/// Resolves the intent-safe `CropCore` action span (`1`-based inclusive) for a terminal boundary
+/// cap defect (`P0-5`): under `Secreted`/`Membrane` intent with an intact native leading SP,
+/// NEVER emit a `CropCore` action with `start > 1` that strips the native signal peptide (preserve
+/// `1..=sn_e` if a genuine C-terminal trim exists, or omit the `CropCore` action entirely).
+fn intent_safe_boundary_action_span(
+    term_arch: &TerminalArchitecture<'_>,
+    cap: &pvault_core::biophysics::TerminalBoundaryCapAuditDto,
+    tc_s: u16,
+    tc_e: u16,
+    seq_len_u16: u16,
+) -> Option<(u16, u16)> {
+    if !cap.has_actionable_snap(tc_s, tc_e) {
+        return None;
+    }
+    let (sn_s, sn_e) = span_bounds_or_zero(cap.snapped_span);
+    let preserve_leading_sp = matches!(
+        term_arch.intent,
+        ConstructCompartmentIntent::Secreted | ConstructCompartmentIntent::Membrane
+    ) && (term_arch.raw_has_native_leading_sp
+        || matches!(
+            term_arch.signal_peptide,
+            SignalPeptideOrderStatus::NativeLeading { .. }
+        ));
+    if preserve_leading_sp {
+        let action_e = sn_e.min(seq_len_u16);
+        if action_e < seq_len_u16 && action_e >= 1 {
+            Some((1, action_e))
+        } else {
+            None
+        }
+    } else {
+        Some((sn_s, sn_e))
+    }
+}
+
 fn append_chain_boundary_cap_diagnostic(
     chain: &ChainViabilityDto,
-    intent: ConstructCompartmentIntent,
+    term_arch: &TerminalArchitecture<'_>,
     biology: ChainBiologyClass,
-    is_cropped_slice: bool,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
+    let intent = term_arch.intent;
+    let is_cropped_slice = term_arch.is_cropped_slice;
     if chain.seq_len < MIN_BOUNDARY_CAP_SEQ_LEN {
         out.push(ConstructDiagnosticItemDto::for_chain(
             chain,
@@ -820,9 +857,10 @@ fn append_chain_boundary_cap_diagnostic(
         }
         let (tc_s, tc_e) = span_bounds_or_zero(cp.target_core_span);
         let offending_span = cap.offending_span(tc_s, tc_e);
-        let actionable = cap.has_actionable_snap(tc_s, tc_e);
-        let remediation = if actionable {
-            format!("Snap construct boundaries to loop-capped range {sn_s}..={sn_e}.")
+        let seq_len_u16 = u16::try_from(chain.seq_len).unwrap_or(u16::MAX);
+        let action_span = intent_safe_boundary_action_span(term_arch, cap, tc_s, tc_e, seq_len_u16);
+        let remediation = if let Some((act_s, act_e)) = action_span {
+            format!("Snap construct boundaries to loop-capped range {act_s}..={act_e}.")
         } else if cap.cuts_structured_element {
             "Extend construct boundaries outward to intact loop/domain boundaries to restore the severed secondary-structure element(s) rather than trimming further into the folded domain."
                 .to_owned()
@@ -841,8 +879,8 @@ fn append_chain_boundary_cap_diagnostic(
             }),
         )
         .with_remediation(remediation);
-        if actionable {
-            item = item.with_action(DiagnosticActionKind::CropCore, format!("{sn_s}:{sn_e}"));
+        if let Some((act_s, act_e)) = action_span {
+            item = item.with_action(DiagnosticActionKind::CropCore, format!("{act_s}:{act_e}"));
         }
         out.push(item);
     } else if !(chain.seq_len < 19 && chain.gravy >= 1.0) {

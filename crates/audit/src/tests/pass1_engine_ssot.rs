@@ -397,3 +397,111 @@ fn pass1_p1_9_parse_audit_chains_short_circuit_omits_biophysical_sub_audits() {
         parse_audit_chains_tolerant(">tiny\nA\n>dna\nATGGCCATTGTAATGGGCCGCTGAAAGGGTGCCCGATAG");
     assert_eq!(parsed.chains.len(), 2);
 }
+
+#[test]
+fn pass1_p0_5_secreted_native_sp_junction_exempts_ref_truncation_and_clamps_crop_action() {
+    use crate::tests::fixtures::derive_test_biology_class;
+    use crate::{ChainViabilityDto, DiagnosticActionKind};
+    use pvault_core::biophysics::{
+        PredictedSpClampPolicy, SignalPeptideOverride,
+        evaluate_cleavage_and_mature_profile_with_sp,
+        evaluate_target_core_boundary_caps_with_reference_and_sp_clamp,
+        is_native_secreted_sp_junction,
+    };
+    use pvault_core::types::ConstructPos1;
+    let sp24 = "MALWMRLLPLLALLALWGPDPALA";
+    let sp_ov = SignalPeptideOverride::Curated {
+        has_signal_peptide: true,
+        cleavage_end: core::num::NonZeroU16::new(24),
+    };
+    let eval_pair = |seq_str: &str| {
+        let res = parse_res(seq_str);
+        let poly = PolypeptideSlice::full_length(&res);
+        let clv = evaluate_cleavage_and_mature_profile_with_sp(
+            poly,
+            ConstructCompartmentIntent::Secreted,
+            sp_ov,
+        );
+        let cap = evaluate_target_core_boundary_caps_with_reference_and_sp_clamp(
+            poly,
+            &clv,
+            Some(&res),
+            sp_ov,
+            PredictedSpClampPolicy::Unclamped,
+        );
+        (res, clv, cap)
+    };
+    let (full_clean, clv_clean, cap_clean) = eval_pair(&format!(
+        "{sp24}AVILFVDKSTQENPGRKSTQENPGRKSTQENPGRKSTQENPGRKSTQENPGRKSTQENPGDGS"
+    ));
+    assert!(is_native_secreted_sp_junction(&clv_clean, 24));
+    assert!(
+        !cap_clean.has_cap_defect(),
+        "Unexpected N-cut: {cap_clean:?}"
+    );
+    assert_eq!(
+        cap_clean
+            .snapped_span
+            .map(|s| (s.start_1based(), s.end_1based())),
+        Some((1, u16::try_from(full_clean.len()).expect("len")))
+    );
+
+    // Genuine C-terminal hydrophobic overhang on same SP->AVI construct: `CropCore` MUST keep `1:..`.
+    let (full_bad_c, clv_bad_c, mut cap_bad_c) = eval_pair(&format!(
+        "{sp24}AVILFVDKSTQENPGRKSTQENPGRKSTQENPGRKSTQENPGRKSTQENPGRGSAVILFV"
+    ));
+    assert!(cap_bad_c.has_cap_defect());
+    cap_bad_c.snapped_span = Some(cspan(27, 76));
+    let mut chain = make_minimal_chain_dto(&full_bad_c);
+    chain.has_signal_peptide = true;
+    chain.signal_peptide_cleavage_pos = ConstructPos1::new(24);
+    chain.cleavage_profile = Some(clv_bad_c);
+    chain.boundary_cap_audit = Some(cap_bad_c);
+    chain.soluble_core_crop.as_mut().expect("crop").crop_applied = false;
+    let run_secreted_diags = |ch: &ChainViabilityDto| {
+        build_single_chain_diagnostics(&ChainDiagnosticsInput {
+            chain: ch,
+            vault_name: None,
+            execution_mode: ChainAuditExecutionMode::FullProtein,
+            intent: ConstructCompartmentIntent::Secreted,
+            stoichiometry: ComplexStoichiometryKind::Monomer,
+            ortholog_ctx: OrthologComplexContext::MonomerOrHomomer,
+            biology: derive_test_biology_class(ch),
+            liability_motifs: &[],
+            nglyc_sites: &[],
+            selenocysteine_positions: &[],
+            raw_membrane_n_term_topology: MembraneNTermTopology::default(),
+            quaternary_interface_mask: FrameMaskRef::empty(),
+            post_sp_cys_count: 0,
+            clade_outcome: &CladeEvalOutcome::NoCluster,
+            pross_outcome: &RescueTrackOutcome::NotRequested,
+            serp_outcome: &RescueTrackOutcome::NotRequested,
+            surface_cys_eval: &SurfaceCysEval::Skipped,
+            domain_completeness: DomainCompleteness::NotApplicable,
+            linker_eval: &LinkerEvalOutcome::Unannotated,
+            crop_decision: &CropDecision::NotNeeded,
+            one_d_ctx: OneDDiagnosticsContext::default(),
+            is_cropped_slice: false,
+            raw_has_native_leading_sp: true,
+            suite_flags: crate::diagnostics::AuditSuiteRequestFlags::default(),
+        })
+    };
+    let diags = run_secreted_diags(&chain);
+    let cap_diag = diags
+        .iter()
+        .find(|d| d.code == AuditDiagnosticCode::TerminalBoundaryCap)
+        .expect("C-term TERMINAL_BOUNDARY_CAP");
+    assert_eq!(cap_diag.action_kind, Some(DiagnosticActionKind::CropCore));
+    assert_eq!(cap_diag.action_payload.as_deref(), Some("1:76"));
+
+    // If snapped_span only trimmed N-term (`27..=full_len`), Secreted omits `CropCore` altogether.
+    let full_len_u16 = u16::try_from(full_bad_c.len()).expect("len");
+    chain.boundary_cap_audit.as_mut().expect("cap").snapped_span = Some(cspan(27, full_len_u16));
+    let diags_n_only = run_secreted_diags(&chain);
+    let cap_n_only = diags_n_only
+        .iter()
+        .find(|d| d.code == AuditDiagnosticCode::TerminalBoundaryCap)
+        .expect("N-only cap diag");
+    assert_eq!(cap_n_only.action_kind, None);
+    assert_eq!(cap_n_only.action_payload, None);
+}
