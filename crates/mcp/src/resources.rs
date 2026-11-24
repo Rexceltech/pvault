@@ -744,25 +744,25 @@ fn read_workflows_guide() -> Value {
 fn read_scientific_accuracy_guide() -> Value {
     json!({
         "exactness_tiers": {
-            "tier1_exact": "Deterministic sequence physics (MW incl. U=150.04 Da, Pace A280, GRAVY, Cys-masked 1D Bjellqvist pI/charge with model pKa), Kabsch-Sander H-bond DSSP (Q3=96.4%), BioLiP2 holo-ligand filter (0.00% artifact contamination).",
-            "tier2_3d_template": "Geometric solvers on matched WT .p3d template (disulfides F1=0.896, Cys/His metal F1=0.793, M-CSA top1=81.8%, AFDB disorder AUC=0.936). No mutant sidechain repacking or refolding; single primary template per chain.",
+            "tier1_exact": "Deterministic sequence physics (MW incl. U=150.04 Da, Pace A280, GRAVY, Cys-masked 1D Bjellqvist pI/charge with model pKa), Kabsch-Sander H-bond DSSP (Q3=99.3%), BioLiP2 holo-ligand filter (0.06% artifact rate).",
+            "tier2_3d_template": "Geometric solvers on matched WT .p3d template (disulfides F1=0.896, Cys/His metal F1=0.788, M-CSA top1=83.2%, AFDB disorder F1=0.763 / AUC=0.939). No mutant sidechain repacking or refolding.",
             "tier3_cpu_prescreen": "Millisecond zero-GPU sequence/MSA/3Di pre-screens with calibrated FPR guards and explicit accuracy ceilings.",
             "explicit_skipped": "severity='skipped' means missing template, inapplicable compartment, or insufficient Neff — never a pass or warning."
         },
         "dsl_field_caveats": {
-            "coiled_coils": "Dual-window Lupas (1996) MTIDK 28/21-aa (84.0% recall on >=28-aa coils; 88.9% recall & 99.75% NPV for =0 on Swiss-Prot FT COILED; blind-718 MCC=0.354). Because true coils are ~2-5% of proteomes and single-segment FPR is ~6-10%, bare unsorted coiled_coils>=1 yields ~75-85% false alarms: use =0 for globular exclusion, and >=2, ORDER BY coiled_coils_desc, or @3di_coiled_coil_long for discovery.",
-            "longest_idr": "Pure SEG-20 low-complexity tract length (CAID2 binary F1=0.094) — flags poly-Q/E/G/S/P repeats, misses ~90% of high-complexity polar/charged IDRs. Use min_plddt on AFDB structures or pvault_evaluate_construct (AFDB 3D AUC=0.936 / 1D TOP-IDP25+SEG-20 F1=0.549) for full disorder.",
-            "tm_helices": "SP-gated Hessa (2007) alpha-TM only (MCC=0.824, 93.5% seg prec). Misses outer-membrane beta-barrel OMPs (1.4%).",
-            "has_signal_peptide": "Curated Swiss-Prot FT SIGNAL on sprot2503; von Heijne Sec/SPI PSSM elsewhere (MCC=0.768, ~9.0% N-term TM1 FPR — pair with tm_helices=0 on unreviewed vaults). Excludes Sec/SPII Lipo & Tat.",
+            "coiled_coils": "MARCOIL-64 + Paircoil2/Multicoil2 MRF-HMM (blind-718 prec=91.1%, rec=35.8%, MCC=0.377, negative FPR=4.4%). Because true coils are ~2-5% of proteomes, use =0 for globular exclusion, and >=2, ORDER BY coiled_coils_desc, or @3di_coiled_coil_long for discovery.",
+            "longest_idr": "Pure SEG-20 low-complexity tract length (CAID2 binary F1=0.094) — flags polar/charged repeats, misses ~90% of high-complexity IDRs. Use min_plddt on AFDB structures or pvault_evaluate_construct (AFDB 3D F1=0.763 / 1D TOP-IDP25+SEG-20 AUC=0.824) for full disorder.",
+            "tm_helices": "SP-gated Hessa (2007) alpha-TM only (MCC=0.824). Misses outer-membrane beta-barrel OMPs (1.4%).",
+            "has_signal_peptide": "Curated Swiss-Prot FT SIGNAL on sprot2503; von Heijne Sec/SPI PSSM elsewhere (MCC=0.841, ~9.7% N-term TM1 FPR — pair with tm_helices=0 on unreviewed vaults). Excludes Sec/SPII Lipo & Tat.",
             "precision_mode": "Default PRECISION QUANTIZED evaluates 9 float columns on 8-bit SoA bins; opt into PRECISION EXACT for exact f32 boundary refinement."
         },
         "construct_audit_caveats": {
-            "cofactors_3d_vs_apo": "3D-backed BioLiP2 holo-ligands: 100% prec, 95.3% rec, F1=0.976, 0% FPR. Apo/no-3D Pfam-HMM + curated PROSITE: 96.0% prec, 37.5% rec, F1=0.539, 1.6% FPR (noisy regexes retired) — apo absence never rules out binding.",
-            "sap_8a": "Local hydrophobic patch triage (Info-only; rho=0.213 vs Jain 2017 mAb HIC). Not a standalone mAb HIC/viscosity/developability classifier.",
-            "domak_3d": "Contiguous single-cut domain boundaries only (MCC=0.536, 5.7% oversplit FPR); low 26.4% recall on discontinuous/inserted domains.",
-            "evolution_and_indels": "CPU MSA profile triage (ProteinGym subs rho=0.357, indels rho=0.250; >=90% centroid identity gate). Trails GPU PLMs on shallow/orphan families.",
-            "n_degron": "Warning strictly on cleaved cytosolic neo-N-termini; intact Met1 is Info-only (Timms GPS rho=0.076).",
-            "state3di_v2": "CATH v4.3.0 / structural-search ROC1: Superfamily=0.600, Family=0.807, distant Fold=0.070 (indexed Stage-0->3=0.511)."
+            "cofactors_3d_vs_apo": "3D-backed BioLiP2 holo-ligands: 91.0% prec, 95.3% rec, F1=0.931, 9.4% FPR. Apo/no-3D Pfam-EB + curated PROSITE: 93.9% prec, 71.9% rec, F1=0.814, 4.7% FPR — apo absence never rules out binding.",
+            "sap_8a": "Exposure-weighted Black & Mould surface hydrophobic triage (PROSS/SERp ranking; rho=0.316 vs Jain 2017 mAb HIC). Not a standalone mAb HIC/viscosity/developability classifier.",
+            "domak_3d": "Contiguous single-cut domain boundaries only (MCC=0.505, 3.9% oversplit FPR); low 22.6% recall on discontinuous/inserted domains.",
+            "evolution_and_indels": "CPU GEMME + plmDCA Potts + Durbin Plan-7 HMM (ProteinGym subs total rho=0.395, indep rho=0.410, multi-mutant rho=0.456, indels rho=0.279; >=90% centroid identity gate). Trails GPU PLMs on shallow/orphan families.",
+            "n_degron": "Warning strictly on cleaved cytosolic neo-N-termini; intact Met1 is Info-only (Timms GPS rho=0.284, AUROC=0.682, MCC=0.216; 0% secreted FPR).",
+            "state3di_v2": "CATH-S40 structural-search ROC1: Superfamily=0.730, Family=1.000, distant Fold=0.094."
         },
         "interpretation_rules": {
             "severity": "Info never taints PASS (0 Errors + 0 Warnings = PASS). SKIPPED signals an absent/inapplicable modality.",

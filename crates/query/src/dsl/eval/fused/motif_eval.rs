@@ -1291,7 +1291,7 @@ impl MemberMotifChunkScratch {
         let cc_ok = if ctx.coiled_coils_preds.is_empty() {
             true
         } else {
-            let cc = pvault_core::biophysics::count_coiled_coils_28(&self.seq_scratch);
+            let cc = pvault_core::biophysics::count_coiled_coils_28_with_sp(poly, sp_override);
             ctx.coiled_coils_preds.iter().all(|np| np.matches_ord(cc))
         };
         let idr_ok = if ctx.longest_idr_preds.is_empty() {
@@ -2031,7 +2031,21 @@ fn try_eval_p3d_motif_fast_path(
             }
         }
         if !ctx.coiled_coils_preds.is_empty() {
-            let cc = pvault_core::biophysics::count_coiled_coils_28_packed(packed_5bit, len_usize);
+            let cc = if ctx.curated_sp {
+                pvault_core::biophysics::count_coiled_coils_28_packed_with_sp_override(
+                    packed_5bit,
+                    len_usize,
+                    termini,
+                    sp_override,
+                )
+            } else {
+                let may_have_sp = termini.has_intact_n_term() && ctx.has_signal_peptide(seq_id);
+                pvault_core::biophysics::count_coiled_coils_28_packed_with_sp_hint(
+                    packed_5bit,
+                    len_usize,
+                    may_have_sp,
+                )
+            };
             if !ctx.coiled_coils_preds.iter().all(|np| np.matches_ord(cc)) {
                 return Some(false);
             }
@@ -2185,7 +2199,12 @@ impl MemberMotifChunkScratch {
         let cc_ok = if ctx.coiled_coils_preds.is_empty() {
             true
         } else {
-            let cc = pvault_core::biophysics::count_coiled_coils_28_packed(aa_slice, len_usize);
+            let cc = pvault_core::biophysics::count_coiled_coils_28_packed_with_sp_override(
+                aa_slice,
+                len_usize,
+                termini,
+                sp_override,
+            );
             ctx.coiled_coils_preds.iter().all(|np| np.matches_ord(cc))
         };
         let idr_ok = if ctx.longest_idr_preds.is_empty() {

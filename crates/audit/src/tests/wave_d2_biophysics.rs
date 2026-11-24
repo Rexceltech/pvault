@@ -391,13 +391,35 @@ fn d2_9_and_d2_10_type1_crop_orientation_and_omp_beta_barrel_wording() {
             .iter()
             .filter_map(|&b| Residue::from_ascii(b)),
     );
-    type1.extend(
-        (0..100).map(|i| [Residue::A, Residue::E, Residue::K, Residue::L, Residue::S][i % 5]),
-    );
+    type1.extend((0..100).map(|i| {
+        [
+            Residue::I,
+            Residue::L,
+            Residue::V,
+            Residue::F,
+            Residue::Y,
+            Residue::A,
+            Residue::E,
+            Residue::K,
+            Residue::G,
+            Residue::S,
+        ][i % 10]
+    }));
     type1.extend(std::iter::repeat_n(Residue::L, 23));
-    type1.extend(
-        (0..60).map(|i| [Residue::D, Residue::K, Residue::V, Residue::A, Residue::E][i % 5]),
-    );
+    type1.extend((0..60).map(|i| {
+        [
+            Residue::I,
+            Residue::L,
+            Residue::V,
+            Residue::F,
+            Residue::Y,
+            Residue::A,
+            Residue::D,
+            Residue::K,
+            Residue::G,
+            Residue::T,
+        ][i % 10]
+    }));
     let poly_t1 = PolypeptideSlice::full_length(&type1);
     let sp_ov = SignalPeptideOverride::curated_flag(true);
     let crop_sec = compute_soluble_core_crop_with_anchors_sp_and_intent(

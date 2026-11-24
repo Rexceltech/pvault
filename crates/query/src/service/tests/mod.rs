@@ -514,9 +514,9 @@ fn test_lookup_enrichment_policies_and_section6_topology_reuse() -> anyhow::Resu
     assert!(!LookupEnrichment::ExactBiophysics.includes_motifs());
     assert!(LookupEnrichment::WithMotifs.includes_motifs());
 
-    // Sequence containing @kinase_dfg motif ("VDFG") plus an unambiguous Hessa TM helix and low-complexity IDR tail
+    // Sequence containing @kinase_dfg motif ("VDFG") plus an unambiguous Hessa TM helix and polar low-complexity IDR tail
     let seq_str =
-        "MKKLVVLLADFGVAAKKDEEFGHIKLMNPQRSTVWYLLLLLLLLLLLLLLLLLLLLLAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        "MKKLVVLLADFGVAAKKDEEFGHIKLMNPQRSTVWYLLLLLLLLLLLLLLLLLLLLLSSSSSSSSSSSSSSSSSSSSSSSSSSSS";
     let a3m = format!("#KinaseTestFam\n>P12345_KIN\n{seq_str}\n");
     let mut writer = VaultWriter::new(TopologyMode::Monolithic);
     pvault_ingest::parse_a3m_stream(Cursor::new(a3m.as_bytes()), "KinaseTestFam", |c| {
