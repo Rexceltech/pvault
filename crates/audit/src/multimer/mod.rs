@@ -79,4 +79,5 @@ pub(super) struct MultimerPairingContext<'a> {
     pub(super) has_paralog_competition: bool,
     pub(super) unique_subunit_count: usize,
     pub(super) total_chain_count: usize,
+    pub(super) shared_pdb_assemblies: &'a [SharedPdbAssemblyDto],
 }

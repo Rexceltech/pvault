@@ -17,15 +17,140 @@ use pvault_core::types::{
 };
 use pvault_query::service::discovery::PrecomputedCluster3d;
 
+/// Closed 1-byte classifier of protease-cleavage liability motifs (`size_of::<Option<Self>>() == 1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ProteaseLiabilityKind {
+    /// Non-protease construct liability motif.
+    None = 1,
+    /// Endogenous host/autoproteolytic processing motif (`@furin_dibasic`, `@sea_autoproteolysis`).
+    EndogenousFurinOrSea = 2,
+    /// Engineered TEV protease site (`@tev_protease`).
+    TagProteaseTev = 3,
+    /// Engineered HRV-3C / `PreScission` protease site (`@hrv3c_prescission`, `@hrv3c_protease`).
+    TagProteaseHrv3c = 4,
+    /// Engineered Thrombin protease site (`@thrombin_site`, `@thrombin`).
+    TagProteaseThrombin = 5,
+}
+
+const _: () = assert!(core::mem::size_of::<ProteaseLiabilityKind>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<ProteaseLiabilityKind>>() == 1);
+
+/// Closed 1-byte classifier of engineered tag-cleavage proteases audited for internal cargo
+/// collisions (`INV-L1B-1`, aligned bit-for-bit with `coherence.rs` Rule 4).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+enum ActiveTagProtease {
+    Tev = 1,
+    Hrv3c = 2,
+    Thrombin = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<ActiveTagProtease>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<ActiveTagProtease>>() == 1);
+
+impl ActiveTagProtease {
+    #[inline]
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Tev => "TEV",
+            Self::Hrv3c => "HRV-3C",
+            Self::Thrombin => "Thrombin",
+        }
+    }
+
+    fn matches_active_site_label(self, active_site: &str) -> bool {
+        match self {
+            Self::Tev => contains_ascii_word_ci(active_site, "tev"),
+            Self::Hrv3c => {
+                contains_ascii_ci(active_site, "hrv-3c")
+                    || contains_ascii_word_ci(active_site, "hrv3c")
+                    || contains_ascii_word_ci(active_site, "prescission")
+            }
+            Self::Thrombin => contains_ascii_word_ci(active_site, "thrombin"),
+        }
+    }
+}
+
+impl ProteaseLiabilityKind {
+    #[inline]
+    fn from_handle_tag(handle_tag: &str) -> Self {
+        if handle_tag.eq_ignore_ascii_case("furin_dibasic")
+            || handle_tag.eq_ignore_ascii_case("sea_autoproteolysis")
+        {
+            Self::EndogenousFurinOrSea
+        } else if handle_tag.eq_ignore_ascii_case("tev_protease") {
+            Self::TagProteaseTev
+        } else if handle_tag.eq_ignore_ascii_case("hrv3c_prescission")
+            || handle_tag.eq_ignore_ascii_case("hrv3c_protease")
+        {
+            Self::TagProteaseHrv3c
+        } else if handle_tag.eq_ignore_ascii_case("thrombin_site")
+            || handle_tag.eq_ignore_ascii_case("thrombin")
+        {
+            Self::TagProteaseThrombin
+        } else {
+            Self::None
+        }
+    }
+
+    #[inline]
+    const fn active_tag_protease(self) -> Option<ActiveTagProtease> {
+        match self {
+            Self::TagProteaseTev => Some(ActiveTagProtease::Tev),
+            Self::TagProteaseHrv3c => Some(ActiveTagProtease::Hrv3c),
+            Self::TagProteaseThrombin => Some(ActiveTagProtease::Thrombin),
+            Self::None | Self::EndogenousFurinOrSea => None,
+        }
+    }
+}
+
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| {
+        w.iter()
+            .zip(n.iter())
+            .all(|(&hb, &nb)| hb.to_ascii_lowercase() == nb)
+    })
+}
+
+fn contains_ascii_word_ci(haystack: &str, word_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = word_lower.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return false;
+    }
+    for i in 0..=(h.len() - n.len()) {
+        let matches_word = h[i..i + n.len()]
+            .iter()
+            .zip(n.iter())
+            .all(|(&hb, &nb)| hb.to_ascii_lowercase() == nb);
+        if !matches_word {
+            continue;
+        }
+        let left_ok = i == 0 || !h[i - 1].is_ascii_alphanumeric();
+        let right_idx = i + n.len();
+        let right_ok = right_idx == h.len() || !h[right_idx].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+    }
+    false
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StructuredLiabilityMotif {
     pub(crate) display: String,
     pub(crate) span: Option<ConstructSpan1>,
-    pub(crate) is_endogenous_protease: bool,
+    pub(crate) protease_kind: ProteaseLiabilityKind,
 }
 
 impl StructuredLiabilityMotif {
-    fn from_parts(handle_tag: &str, name: &str, span: Option<ConstructSpan1>) -> Self {
+    pub(crate) fn from_parts(handle_tag: &str, name: &str, span: Option<ConstructSpan1>) -> Self {
         let display = match span {
             Some(sp) => format!(
                 "@{handle_tag} ({name} [{}..={}])",
@@ -34,12 +159,43 @@ impl StructuredLiabilityMotif {
             ),
             None => format!("@{handle_tag} ({name})"),
         };
-        let is_endogenous_protease = matches!(handle_tag, "furin_dibasic" | "sea_autoproteolysis");
         Self {
             display,
             span,
-            is_endogenous_protease,
+            protease_kind: ProteaseLiabilityKind::from_handle_tag(handle_tag),
         }
+    }
+
+    /// Returns `true` iff this motif is an endogenous host/autoproteolytic site (`Furin` / `SEA`).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_endogenous_protease(&self) -> bool {
+        matches!(
+            self.protease_kind,
+            ProteaseLiabilityKind::EndogenousFurinOrSea
+        )
+    }
+
+    /// Returns the colliding active tag protease label (`"TEV"`, `"HRV-3C"`, or `"Thrombin"`)
+    /// iff this motif matches `active_protease_site` and lies inside `mature_span` (failing
+    /// closed when `self.span` or `mature_span` is `None`, matching `filter_liability_motifs_to_bounds`
+    /// and Coherence Rule 4).
+    #[must_use]
+    pub(crate) fn colliding_active_tag_protease(
+        &self,
+        active_protease_site: &str,
+        mature_span: Option<ConstructSpan1>,
+    ) -> Option<&'static str> {
+        let protease = self.protease_kind.active_tag_protease()?;
+        if !protease.matches_active_site_label(active_protease_site) {
+            return None;
+        }
+        let within_mature = self.span.is_none_or(|sp| {
+            mature_span.is_none_or(|ms| {
+                sp.start_1based() >= ms.start_1based() && sp.end_1based() <= ms.end_1based()
+            })
+        });
+        within_mature.then_some(protease.label())
     }
 }
 

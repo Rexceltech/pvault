@@ -166,6 +166,80 @@ pub struct NDegronAuditDto {
     pub recommendation: String,
 }
 
+impl NDegronAuditDto {
+    /// Returns `true` iff this construct exposes a eukaryotic `GID4` `P1' = Pro` degron directly
+    /// (uninitiated `'P'` or `MAP`-cleaved `Met-Pro`).
+    #[inline]
+    #[must_use]
+    pub const fn is_p1_prime_proline_degron(&self) -> bool {
+        self.eukaryotic_direct.pathway as u8 == NDegronPathway::EukGid4Proline as u8
+            && (self.first_residue == 'P'
+                || (self.first_residue == 'M' && self.penultimate_residue == 'P'))
+    }
+
+    /// Returns `true` iff this construct exposes a eukaryotic `GID4` `P2' = Pro` degron (i.e.,
+    /// `EukGid4Proline` without `P1' = Pro`, such as `Gly-Pro` after `HRV-3C` cleavage).
+    #[inline]
+    #[must_use]
+    pub const fn is_p2_prime_proline_degron(&self) -> bool {
+        self.eukaryotic_direct.pathway as u8 == NDegronPathway::EukGid4Proline as u8
+            && !self.is_p1_prime_proline_degron()
+    }
+
+    /// Formats the single-source diagnostic message for an uninitiated (`missing_met`) construct
+    /// carrying a destabilizing N-terminus, guaranteeing 100% consistency with [`Self::recommendation`]
+    /// (never recommending `HRV-3C`, `Met-Gly`, or a 1-aa spacer for `P1' = Pro`).
+    #[must_use]
+    pub fn format_uninitiated_risk_message(&self) -> String {
+        let ecoli_t = self.ecoli_direct.estimated_half_life;
+        let euk_t = self.eukaryotic_direct.estimated_half_life;
+        let ch = self.first_residue;
+        let pen = self.penultimate_residue;
+        if self.is_p1_prime_proline_degron() {
+            format!(
+                "Uninitiated cropped insert begins with eukaryotic GID4 P1'=Pro degron '{ch}{pen}' (E. coli t1/2: {ecoli_t}, Eukaryotic t1/2: {euk_t}); avoid HRV-3C, flush Ulp1/SUMO cleavage, 1-aa scars, or Met-Gly (all leave P1'/P2'=Pro), and instead use a TEV site with a 2-aa Gly-Ser spacer (ENLYFQ|GS) or prepend Met-Ala-Ala."
+            )
+        } else if self.is_p2_prime_proline_degron() {
+            format!(
+                "Uninitiated cropped insert begins with eukaryotic GID4 P2'=Pro degron '{ch}{pen}' (E. coli t1/2: {ecoli_t}, Eukaryotic t1/2: {euk_t}); avoid HRV-3C or flush Ulp1/SUMO cleavage, and instead use a TEV protease site (ENLYFQ|G or ENLYFQ|S) to shift Pro to P3' or prepend Met-Ala."
+            )
+        } else {
+            format!(
+                "Uninitiated cropped insert begins with destabilizing residue '{ch}{pen}' (E. coli t1/2: {ecoli_t}, Eukaryotic t1/2: {euk_t}); avoid flush Ulp1/SUMO cleavage that would expose '{ch}' directly, and instead prepend Met-Ala/Met-Gly or use a TEV protease site (ENLYFQ|G or ENLYFQ|S; avoid HRV-3C in eukaryotes)."
+            )
+        }
+    }
+
+    /// Formats the single-source remediation for an engineered post-cleavage neo-N-terminus,
+    /// requiring a 2-aa `Gly-Ser` spacer (`ENLYFQ|GS`) for `P1' = Pro`, switching off `HRV-3C`
+    /// for `P2' = Pro`, and recommending a 1-aa `Gly, Ser, or Ala` spacer for `Arg/N-end` / tertiary
+    /// degrons (never recommending `HRV-3C`).
+    #[must_use]
+    pub fn format_cleaved_neo_nterm_remediation(&self, protease_site: Option<&str>) -> String {
+        let site_label = protease_site
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(
+                || "the N-terminal protease cleavage site".to_owned(),
+                |p| format!("the detected {p} cleavage site"),
+            );
+        if self.is_p1_prime_proline_degron() {
+            format!(
+                "Insert a 2-aa Gly-Ser spacer (e.g., ENLYFQ|GS) immediately after {site_label} (or prepend Met-Ala-Ala) so Pro shifts to P3' and avoids eukaryotic GID4 Pro/N-degron recognition; a 1-aa G/S/A spacer still leaves P2'=Pro, and avoid HRV-3C (which leaves a Gly-Pro GID4 degron)."
+            )
+        } else if self.is_p2_prime_proline_degron() {
+            format!(
+                "Use a TEV protease site (ENLYFQ|G or ENLYFQ|S) or insert a stabilizing Gly, Ser, or Ala spacer immediately after {site_label} to shift Pro from P2' to P3' (avoid HRV-3C, whose LEVLFQ|GP cleavage leaves a Gly-Pro GID4 Pro/N-degron)."
+            )
+        } else {
+            format!(
+                "Insert a stabilizing Gly, Ser, or Ala spacer residue immediately after {site_label} (P1' position) so post-cleavage processing exposes a stabilizing neo-N-terminus instead of '{}' (avoid HRV-3C in eukaryotes, as its Gly-Pro scar is a GID4 Pro/N-degron).",
+                self.first_residue
+            )
+        }
+    }
+}
+
 impl Default for NDegronAuditDto {
     #[inline]
     fn default() -> Self {
@@ -833,5 +907,60 @@ mod tests {
                 "serialized N-degron DTO must contain zero NUL bytes: {json}"
             );
         }
+    }
+
+    #[test]
+    fn single_source_prose_forbids_hrv3c_and_1aa_spacer_on_proline_degrons() {
+        // 1. P1'=Pro (P*50 uninitiated & post-cleavage)
+        let p_audit = evaluate_n_degron_audit(&[Residue::P, Residue::P, Residue::A, Residue::L]);
+        assert!(p_audit.is_p1_prime_proline_degron());
+        assert!(!p_audit.is_p2_prime_proline_degron());
+        let p_msg = p_audit.format_uninitiated_risk_message();
+        assert!(
+            p_msg.contains("ENLYFQ|GS") && p_msg.contains("Met-Ala-Ala"),
+            "P1'=Pro uninitiated message must recommend 2-aa GS or Met-Ala-Ala: {p_msg}"
+        );
+        assert!(
+            !p_msg.contains("use TEV/HRV-3C") && p_msg.contains("avoid"),
+            "P1'=Pro uninitiated message must not recommend HRV-3C: {p_msg}"
+        );
+        let p_rem = p_audit.format_cleaved_neo_nterm_remediation(Some("WELQut (WELQ↓X)"));
+        assert!(
+            p_rem.contains("2-aa Gly-Ser spacer") && p_rem.contains("ENLYFQ|GS"),
+            "P1'=Pro cleaved remediation must require 2-aa Gly-Ser spacer: {p_rem}"
+        );
+        assert!(
+            !p_rem.contains("Insert a stabilizing Gly, Ser, or Ala spacer"),
+            "P1'=Pro cleaved remediation must NOT suggest 1-aa G/S/A spacer: {p_rem}"
+        );
+
+        // 2. P2'=Pro (G-P post-HRV-3C scar)
+        let gp_audit = evaluate_n_degron_audit(&[Residue::G, Residue::P, Residue::A, Residue::L]);
+        assert!(!gp_audit.is_p1_prime_proline_degron());
+        assert!(gp_audit.is_p2_prime_proline_degron());
+        let gp_msg = gp_audit.format_uninitiated_risk_message();
+        assert!(gp_msg.contains("P2'=Pro") && gp_msg.contains("P3'"));
+        let gp_rem = gp_audit.format_cleaved_neo_nterm_remediation(Some("HRV-3C (LEVLFQ↓GP)"));
+        assert!(
+            gp_rem.contains("TEV") && gp_rem.contains("avoid HRV-3C"),
+            "P2'=Pro cleaved remediation must advise TEV and avoiding HRV-3C: {gp_rem}"
+        );
+
+        // 3. Arg/N-end primary (F-A-L)
+        let f_audit = evaluate_n_degron_audit(&[Residue::F, Residue::A, Residue::L]);
+        assert!(!f_audit.is_p1_prime_proline_degron());
+        assert!(!f_audit.is_p2_prime_proline_degron());
+        let f_msg = f_audit.format_uninitiated_risk_message();
+        assert!(
+            f_msg.contains("avoid HRV-3C") && !f_msg.contains("use TEV/HRV-3C"),
+            "Arg/N-end uninitiated message must not recommend HRV-3C: {f_msg}"
+        );
+        let f_rem = f_audit.format_cleaved_neo_nterm_remediation(Some("TEV (ENLYFQ↓X)"));
+        assert!(
+            f_rem.contains("Gly, Ser, or Ala spacer")
+                && f_rem.contains("TEV")
+                && f_rem.contains("avoid HRV-3C"),
+            "Arg/N-end cleaved remediation must keep 1-aa G/S/A spacer and avoid HRV-3C: {f_rem}"
+        );
     }
 }

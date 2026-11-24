@@ -358,26 +358,36 @@ fn test_p3djoin_v10_rescues_truncated_heteromer_and_identifies_cluster_compartme
     );
     assert_eq!(report.chains[0].compartment_hints, vec!["intracellular"]);
     assert_eq!(report.chains[1].compartment_hints, vec!["secreted"]);
+    // Verified 2/2 experimental PDB co-complex 9XYZ (>= 80% subunit identity) bridges the
+    // intracellular + secreted pair, downgrading MULTIMER_COMPARTMENT_CONFLICT from Error to Info
+    // and preserving `compartment_conflict == false` (Wave 7 Lane 1B 2D decision table).
     assert!(
-        report.compartment_conflict,
-        "Expected cluster-consensus compartment conflict (intracellular vs secreted) to fire!"
+        !report.compartment_conflict,
+        "Verified 2/2 experimental PDB co-complex 9XYZ must downgrade compartment_conflict to false!"
     );
     let conflict_diag = report
         .diagnostics
         .iter()
         .find(|d| d.code.as_str() == "MULTIMER_COMPARTMENT_CONFLICT")
         .expect("MULTIMER_COMPARTMENT_CONFLICT diagnostic");
+    assert_eq!(
+        conflict_diag.severity,
+        ConstructDiagnosticSeverity::Info,
+        "Verified co-complex must downgrade MULTIMER_COMPARTMENT_CONFLICT to Info: {conflict_diag:?}"
+    );
     assert!(
-        conflict_diag.message.contains("intracellular: chain #1"),
-        "Expected intracellular chain #1 in prose: {}",
+        conflict_diag.message.contains("intracellular: chain #1")
+            && conflict_diag
+                .message
+                .contains("secreted/extracellular: chain #2")
+            && conflict_diag.message.contains("9XYZ"),
+        "Expected intracellular #1, secreted #2, and verified PDB 9XYZ in prose: {}",
         conflict_diag.message
     );
     assert!(
-        conflict_diag
-            .message
-            .contains("secreted/extracellular: chain #2"),
-        "Expected secreted chain #2 in prose: {}",
-        conflict_diag.message
+        crate::check_report_coherence(&report).is_empty(),
+        "Verified co-complex report must satisfy check_report_coherence: {:?}",
+        crate::check_report_coherence(&report)
     );
     Ok(())
 }

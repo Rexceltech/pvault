@@ -2083,6 +2083,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             has_paralog_competition: !novelty_eval.paralog_competition_diagnostics.is_empty(),
             unique_subunit_count: ctx.valid_subset.unique_count(ctx.full_partition),
             total_chain_count: ctx.valid_subset.valid_indices.len(),
+            shared_pdb_assemblies: &novelty_eval.shared_pdb_assemblies,
         };
         let pairing_eval = self.evaluate_complex_pairing_and_compartments(
             valid_dtos,
