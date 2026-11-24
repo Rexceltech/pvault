@@ -352,11 +352,12 @@ fn build_hoisted_epistasis_table_inner<S: VaultStorage>(
         .collect();
 
     let mut col_residue_masks = vec![[SampledRowBitmask::default(); 21]; c_len];
-    let (sampled_rows, col_ins_counts) = populate_sampled_column_bitmasks(
+    let (sampled_rows, col_ins_counts, flat_msa) = populate_sampled_column_bitmasks(
         reader,
         spec.cluster_id,
         &profile,
         spec.filtered_seqs,
+        spec.clade_profile.neff,
         &mut col_residue_masks,
     );
 
@@ -371,7 +372,7 @@ fn build_hoisted_epistasis_table_inner<S: VaultStorage>(
         )
     });
 
-    Ok(HoistedClusterEpistasisTable::from_input(
+    let table = HoistedClusterEpistasisTable::from_input(
         pvault_core::epistasis::HoistedEpistasisBuildInput {
             centroid_residues: profile.residues,
             sampled_rows: sampled_rows as u16,
@@ -384,7 +385,14 @@ fn build_hoisted_epistasis_table_inner<S: VaultStorage>(
             apc_init: spec.apc_init,
         },
     )
-    .with_column_insertion_counts(col_ins_counts))
+    .with_column_insertion_counts(col_ins_counts);
+
+    let table = if flat_msa.is_empty() {
+        table
+    } else {
+        table.with_gemme_from_flat_msa(&flat_msa, sampled_rows)
+    };
+    Ok(table)
 }
 
 /// Samples up to [`MAX_EPISTASIS_SAMPLED_ROWS`] (`1,024`) sequence IDs across `seq_range`
@@ -575,29 +583,61 @@ fn decode_record_cols_and_insertions(
     drive_rans_delta_visitor(ctx, frame.core_delta, &mut visitor)
 }
 
+#[inline]
+fn record_sampled_row_bytes(
+    row_bytes: &[u8],
+    sampled_row_idx: usize,
+    col_residue_masks: &mut [[SampledRowBitmask; 21]],
+    flat_msa: Option<&mut Vec<u8>>,
+) {
+    let word = sampled_row_idx >> 6;
+    let bit_mask = 1u64 << (sampled_row_idx & 63);
+    if let Some(flat) = flat_msa {
+        for (col_masks, &byte) in col_residue_masks.iter_mut().zip(row_bytes.iter()) {
+            let b = usize::from(byte);
+            if b < 20 {
+                col_masks[b].0[word] |= bit_mask;
+                col_masks[NON_GAP_BITMASK_SLOT].0[word] |= bit_mask;
+                flat.push(byte);
+            } else {
+                flat.push(FLAT_MSA_GAP_BYTE);
+            }
+        }
+    } else {
+        for (col_masks, &byte) in col_residue_masks.iter_mut().zip(row_bytes.iter()) {
+            let b = usize::from(byte);
+            if b < 20 {
+                col_masks[b].0[word] |= bit_mask;
+                col_masks[NON_GAP_BITMASK_SLOT].0[word] |= bit_mask;
+            }
+        }
+    }
+}
+
 fn populate_sampled_column_bitmasks<S: VaultStorage>(
     reader: &VaultReader<S>,
     cluster_id: ClusterId,
     profile: &pvault_storage::reader::CentroidProfile,
     filtered_seqs: Option<&RoaringBitmap>,
+    effective_neff: f32,
     col_residue_masks: &mut [[SampledRowBitmask; 21]],
-) -> (usize, Vec<ColumnInsertionCounts>) {
+) -> (usize, Vec<ColumnInsertionCounts>, Vec<u8>) {
     let c_len = profile.residues.len();
     let mut sampled_rows = 0usize;
     if c_len == 0 {
-        return (0, Vec::new());
+        return (0, Vec::new(), Vec::new());
     }
     let Some(meta) = reader.cluster_meta(cluster_id) else {
-        return (0, Vec::new());
+        return (0, Vec::new(), Vec::new());
     };
     if meta.member_count <= 1 {
-        return (0, Vec::new());
+        return (0, Vec::new(), Vec::new());
     }
     let Some(extent) = meta.delta_extent() else {
-        return (0, Vec::new());
+        return (0, Vec::new(), Vec::new());
     };
     let Ok(block_bytes) = reader.storage().fetch_extent(extent) else {
-        return (0, Vec::new());
+        return (0, Vec::new(), Vec::new());
     };
 
     let view = reader.index_view();
@@ -608,28 +648,30 @@ fn populate_sampled_column_bitmasks<S: VaultStorage>(
     let mut pending_ins: Vec<(usize, u32)> = Vec::new();
     let mut committed_ins: Vec<(usize, u32)> = Vec::new();
     let sampled_ids = sample_strided_cluster_seq_ids(meta.seq_id_range(), filtered_seqs);
+    let capture_flat_msa = c_len >= 2
+        && effective_neff.is_finite()
+        && effective_neff >= MIN_GEMME_EFFECTIVE_NEFF
+        && sampled_ids.len() >= MIN_GEMME_SAMPLED_ROWS;
+    let mut flat_msa = if capture_flat_msa {
+        Vec::with_capacity(sampled_ids.len().min(MAX_EPISTASIS_SAMPLED_ROWS) * c_len)
+    } else {
+        Vec::new()
+    };
+    let centroid_bytes = pvault_core::simd::residue_slice_as_u8(&profile.residues);
 
     for raw_id in sampled_ids {
         if sampled_rows >= MAX_EPISTASIS_SAMPLED_ROWS {
             break;
         }
-        let Some(seq_id) = SeqId::new(raw_id) else {
+        let Some((entry, role)) =
+            SeqId::new(raw_id).and_then(|sid| view.resolve_cluster_member(cluster_id, &meta, sid))
+        else {
             continue;
         };
-        let Some((entry, role)) = view.resolve_cluster_member(cluster_id, &meta, seq_id) else {
-            continue;
-        };
+        let flat_opt = capture_flat_msa.then_some(&mut flat_msa);
         match role {
             ClusterMemberRole::Centroid => {
-                let word = sampled_rows >> 6;
-                let bit_mask = 1u64 << (sampled_rows & 63);
-                for (col_masks, &res) in col_residue_masks.iter_mut().zip(profile.residues.iter()) {
-                    let b = res.as_u8() as usize;
-                    if b < 20 {
-                        col_masks[b].0[word] |= bit_mask;
-                        col_masks[NON_GAP_BITMASK_SLOT].0[word] |= bit_mask;
-                    }
-                }
+                record_sampled_row_bytes(centroid_bytes, sampled_rows, col_residue_masks, flat_opt);
                 sampled_rows += 1;
             }
             ClusterMemberRole::DeltaRecord { .. } => {
@@ -650,16 +692,12 @@ fn populate_sampled_column_bitmasks<S: VaultStorage>(
                     )
                     .is_ok()
                 {
-                    let word = sampled_rows >> 6;
-                    let bit_mask = 1u64 << (sampled_rows & 63);
-                    for (col_masks, &byte) in col_residue_masks.iter_mut().zip(col_bytes_buf.iter())
-                    {
-                        let b = byte as usize;
-                        if b < 20 {
-                            col_masks[b].0[word] |= bit_mask;
-                            col_masks[NON_GAP_BITMASK_SLOT].0[word] |= bit_mask;
-                        }
-                    }
+                    record_sampled_row_bytes(
+                        &col_bytes_buf,
+                        sampled_rows,
+                        col_residue_masks,
+                        flat_opt,
+                    );
                     for &(left_col, ins_len) in &committed_ins {
                         if let Some(slot) = col_ins_counts.get_mut(left_col) {
                             slot.record_event(ins_len);
@@ -670,7 +708,7 @@ fn populate_sampled_column_bitmasks<S: VaultStorage>(
             }
         }
     }
-    (sampled_rows, col_ins_counts)
+    (sampled_rows, col_ins_counts, flat_msa)
 }
 
 struct SinglePassEpistasisCtx<'a> {

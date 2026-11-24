@@ -12,11 +12,78 @@
 /// Binary wire magic for [`HoistedClusterEpistasisTable`] (`"PVEP"`, `INV-WIRE-PVEP-SPARSE-1`).
 pub const WIRE_MAGIC_EPISTASIS: [u8; 4] = *b"PVEP";
 
-/// Binary wire format version (`2`) for `PVEP` payloads (`INV-WIRE-PVEP-SPARSE-1`).
-pub const WIRE_VERSION_EPISTASIS: u8 = 2;
+/// Binary wire format version (`3`) for `PVEP` payloads (`INV-WIRE-PVEP-SPARSE-1`).
+pub const WIRE_VERSION_EPISTASIS: u8 = 3;
 
-/// Fixed byte length of the `PVEP` v2 binary wire header (`48 bytes`, naturally 8-byte aligned).
+/// Fixed byte length of the `PVEP` v3 binary wire header (`48 bytes`, naturally 8-byte aligned).
 pub const PVEP_HEADER_BYTES: usize = 48;
+
+/// Header flag bit (`0x01`) indicating presence of the `c_len * 20 * 4 B` `dms_delta_e_epistatic`
+/// section immediately following `dms_delta_e` in a `PVEP` v3 payload.
+pub const PVEP_FLAG_HAS_EPISTATIC_DMS: u8 = 0x01;
+
+/// Canonical gap sentinel byte (`20`) used across flat row-major MSA buffers
+/// (`0..20` = canonical `Residue`, `20` = gap or normalized non-canonical residue).
+pub const FLAT_MSA_GAP_BYTE: u8 = 20;
+
+/// Closed, niche-optimized mutational fitness model provenance (`1 byte`, non-zero niche).
+#[repr(u8)]
+#[derive(
+    Copy,
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum EpistaticFitnessModel {
+    /// Site-independent Ekeberg-reweighted BLOSUM62-Dirichlet log-odds (`delta_e_epistatic == 0.0`).
+    #[default]
+    IndependentDirichlet = 1,
+    /// Clean-room GEMME $T_{\text{JET}}$ + global minimum-evolutionary-distance epistasis (Laine et al. 2019).
+    GemmeTraceAndMinDist = 2,
+    /// Reserved discriminant for Potts / `mfDCA` / `plmDCA` direct coupling inference.
+    PottsDirectCoupling = 3,
+    /// Reserved discriminant for combined GEMME + Potts ensemble.
+    GemmePlusPottsEnsemble = 4,
+}
+
+const _: () = assert!(core::mem::size_of::<EpistaticFitnessModel>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<EpistaticFitnessModel>>() == 1);
+
+impl EpistaticFitnessModel {
+    /// Decodes a `PVEP` wire discriminant byte (`1..=4`) fail-closed.
+    #[inline]
+    #[must_use]
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::IndependentDirichlet),
+            2 => Some(Self::GemmeTraceAndMinDist),
+            3 => Some(Self::PottsDirectCoupling),
+            4 => Some(Self::GemmePlusPottsEnsemble),
+            _ => None,
+        }
+    }
+
+    /// Returns the canonical lowercase `snake_case` wire name for this fitness model.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::IndependentDirichlet => "independent_dirichlet",
+            Self::GemmeTraceAndMinDist => "gemme_trace_and_min_dist",
+            Self::PottsDirectCoupling => "potts_direct_coupling",
+            Self::GemmePlusPottsEnsemble => "gemme_plus_potts_ensemble",
+        }
+    }
+}
 
 /// Minimum effective MSA depth (`effective_neff >= 64.0`, Hopf et al. 2017 *Nature Biotechnology* 35:128-135)
 /// required before pairwise epistatic couplings $J_{ij}$ are active (`INV-EPISTASIS-NEFF64-GATE-1`).
@@ -101,6 +168,7 @@ pub const MIN_BATCH_PARENT_CLADE_BRIDGE_PCT: f32 = 15.0;
 
 mod contacts_csr;
 mod evaluator;
+mod gemme;
 mod indel_hmm;
 mod msa_mi;
 mod parsers;
@@ -108,6 +176,7 @@ mod pvep_wire;
 
 pub use self::contacts_csr::*;
 pub use self::evaluator::*;
+pub use self::gemme::*;
 pub use self::indel_hmm::{
     ColumnIndelProfile, ColumnInsertionCounts, HMM_OCC_CONCENTRATION, HMM_OCC_PRIOR_MATCH,
     HMM_PRIOR_DD, HMM_PRIOR_DM, HMM_PRIOR_II, HMM_PRIOR_IM, HMM_PRIOR_MD, HMM_PRIOR_MI,

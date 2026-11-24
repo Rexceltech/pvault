@@ -663,9 +663,9 @@ fn test_pvep_v2_apc_csr_roundtrip_depth_gate_and_fail_closed_validation() {
         0.0
     );
 
-    // 3. Fail-closed validation: version 1, negative effective_neff, NaN effective_neff, non-zero reserved
+    // 3. Fail-closed validation: version 1/2, negative effective_neff, NaN effective_neff, non-zero reserved
     let mut bad_ver = wire.clone();
-    bad_ver[4] = 1;
+    bad_ver[4] = 2;
     assert!(HoistedClusterEpistasisTable::decode_wire_bytes(&bad_ver).is_err());
 
     let mut bad_neff_neg = wire.clone();
@@ -677,7 +677,7 @@ fn test_pvep_v2_apc_csr_roundtrip_depth_gate_and_fail_closed_validation() {
     assert!(HoistedClusterEpistasisTable::decode_wire_bytes(&bad_neff_nan).is_err());
 
     let mut bad_reserved = wire.clone();
-    bad_reserved[44..48].copy_from_slice(&1u32.to_le_bytes());
+    bad_reserved[46..48].copy_from_slice(&1u16.to_le_bytes());
     assert!(HoistedClusterEpistasisTable::decode_wire_bytes(&bad_reserved).is_err());
 
     // 4. Fail-closed CSR validation directly
@@ -2208,4 +2208,481 @@ fn test_p2_3_parent_anchored_batch_mutated_sites_and_nucleotide_like_defect() {
         "P2-3: M-prefixed DNA batch candidate must be flagged NUCLEOTIDE_LIKE"
     );
     assert!(dna_row.is_unaligned_outlier);
+}
+
+fn synthetic_dirichlet_for_flat_msa(
+    centroid: &[Residue],
+    flat_msa: &[u8],
+    n_rows: usize,
+    neff: f32,
+) -> Vec<[f32; 20]> {
+    let c_len = centroid.len();
+    let mut out = Vec::with_capacity(c_len);
+    for (c, &wt) in centroid.iter().enumerate() {
+        let mut counts = [0u32; 20];
+        let mut total = 0u32;
+        for r in 0..n_rows {
+            let b = usize::from(flat_msa[r * c_len + c]);
+            if b < 20 {
+                counts[b] += 1;
+                total += 1;
+            }
+        }
+        let mut freqs = [0.0f32; 20];
+        if total > 0 {
+            let inv = 1.0 / (total as f32);
+            for a in 0..20 {
+                freqs[a] = (counts[a] as f32) * inv;
+            }
+        }
+        let occ = (total as f32) / (n_rows.max(1) as f32);
+        out.push(crate::blosum::blosum62_dirichlet_column_delta_e(
+            &freqs,
+            neff * occ,
+            wt,
+        ));
+    }
+    out
+}
+
+fn build_hierarchical_gemme_msa() -> (Vec<Residue>, Vec<u8>, usize) {
+    // 24-column protein with clear phylogenetic hierarchy across 32 sequences:
+    // - col 0: 100% conserved across all non-gap homologs (T_JET == 1.0)
+    // - col 1: conserved across close + mid clades, diverges only in distant clade
+    // - col 2: mutates even in closest paralogs
+    // - cols 3..24: graded divergence establishing clean UPGMA clades
+    let centroid = parse_test_aa("ACDEFGHIKLMNPQRSTVWYACDE");
+    let c_len = centroid.len();
+    let base: Vec<u8> = centroid.iter().map(|r| r.as_u8()).collect();
+    let mut flat = Vec::new();
+    // Row 0 = exact query copy
+    flat.extend_from_slice(&base);
+
+    // Clade 1 (close, 10 seqs): differ at col 2 + 1..2 background cols
+    for i in 0..10u8 {
+        let mut row = base.clone();
+        row[2] = (base[2] + 1 + (i % 3)) % 20;
+        let idx = usize::from(4 + (i % 4));
+        row[idx] = (base[idx] + 2) % 20;
+        flat.extend_from_slice(&row);
+    }
+    // Clade 2 (mid, 10 seqs): col 1 STILL conserved; 6 background cols differ
+    for i in 0..10u8 {
+        let mut row = base.clone();
+        row[2] = (base[2] + 5) % 20;
+        for (k, slot) in row.iter_mut().enumerate().take(9).skip(3) {
+            let k_u8 = u8::try_from(k).expect("k < 24");
+            *slot = (base[k] + 1 + ((i + k_u8) % 5)) % 20;
+        }
+        flat.extend_from_slice(&row);
+    }
+    // Clade 3 (distant, 10 seqs): col 1 diverges; 14 background cols differ
+    for i in 0..10u8 {
+        let mut row = base.clone();
+        row[1] = (base[1] + 4) % 20;
+        row[2] = (base[2] + 7) % 20;
+        for (k, slot) in row.iter_mut().enumerate().take(17).skip(3) {
+            let k_u8 = u8::try_from(k).expect("k < 24");
+            *slot = (base[k] + 3 + ((i + k_u8) % 7)) % 20;
+        }
+        flat.extend_from_slice(&row);
+    }
+    // Clade 4 (distant partial-length homologs, 5 seqs): 100%-gapped at col 0, 18..24 diverge
+    for i in 0..5u8 {
+        let mut row = base.clone();
+        row[0] = FLAT_MSA_GAP_BYTE;
+        row[1] = (base[1] + 6) % 20;
+        row[2] = (base[2] + 9) % 20;
+        for (k, slot) in row.iter_mut().enumerate().take(21).skip(3) {
+            let k_u8 = u8::try_from(k).expect("k < 24");
+            *slot = (base[k] + 5 + ((i + k_u8) % 9)) % 20;
+        }
+        flat.extend_from_slice(&row);
+    }
+    let n_rows = flat.len() / c_len;
+    (centroid, flat, n_rows)
+}
+
+#[test]
+fn test_gemme_tjet_monotonicity_gapped_sibling_and_wt_identity() {
+    let (centroid, flat, n_rows) = build_hierarchical_gemme_msa();
+    let base_dms = synthetic_dirichlet_for_flat_msa(&centroid, &flat, n_rows, 24.0);
+    let res = compute_gemme_epistasis_from_flat_msa(&centroid, &flat, n_rows, 24.0, &base_dms)
+        .expect("GEMME should activate on deep multi-clade MSA");
+
+    // 100%-conserved col 0 retains exact T_JET == 1.0 even with 100%-gapped distant partial-length clade
+    assert!(
+        (res.t_jet[0] - 1.0).abs() < 1e-6,
+        "100%-conserved covered col 0 must yield exact T_JET == 1.0 despite gapped sibling clade, got {}",
+        res.t_jet[0]
+    );
+    assert!(
+        res.t_jet[0] > res.t_jet[1] && res.t_jet[1] > res.t_jet[2] && res.t_jet[2] > 0.0,
+        "Expected strict T_JET monotonicity col0 ({}) > col1 ({}) > col2 ({}) > 0",
+        res.t_jet[0],
+        res.t_jet[1],
+        res.t_jet[2]
+    );
+
+    // Exact 0.0 on WT identity across indep, epistatic, and combined
+    for (c, &wt) in centroid.iter().enumerate() {
+        let q = wt.as_usize();
+        assert_eq!(res.dms_delta_e_indep[c][q].to_bits(), 0.0f32.to_bits());
+        assert_eq!(res.dms_delta_e_epistatic[c][q].to_bits(), 0.0f32.to_bits());
+        assert_eq!(res.dms_delta_e_combined[c][q].to_bits(), 0.0f32.to_bits());
+        for a in 0..20 {
+            let sum = res.dms_delta_e_indep[c][a] + res.dms_delta_e_epistatic[c][a];
+            assert!((res.dms_delta_e_combined[c][a] - sum).abs() < 1e-6);
+            assert!(res.dms_delta_e_epistatic[c][a] <= 0.0);
+            assert!(res.dms_delta_e_combined[c][a].is_finite());
+        }
+    }
+}
+
+#[test]
+fn test_gemme_exact_permutation_invariance_and_canonical_norm() {
+    let (centroid, flat, n_rows) = build_hierarchical_gemme_msa();
+    let c_len = centroid.len();
+    let base_dms = synthetic_dirichlet_for_flat_msa(&centroid, &flat, n_rows, 24.0);
+    let baseline = compute_gemme_epistasis_from_flat_msa(&centroid, &flat, n_rows, 24.0, &base_dms)
+        .expect("baseline GEMME");
+
+    // Reversed row order
+    let mut rev_flat = Vec::with_capacity(flat.len());
+    for r in (0..n_rows).rev() {
+        rev_flat.extend_from_slice(&flat[r * c_len..(r + 1) * c_len]);
+    }
+    let rev_res =
+        compute_gemme_epistasis_from_flat_msa(&centroid, &rev_flat, n_rows, 24.0, &base_dms)
+            .expect("reversed GEMME");
+
+    // Deterministic stride permutation + non-canonical gap codes (0xFF, X=25, U=23, Z=21)
+    let mut perm_flat = Vec::with_capacity(flat.len());
+    for step in 0..n_rows {
+        let r = (step * 17 + 5) % n_rows;
+        for &b in &flat[r * c_len..(r + 1) * c_len] {
+            if b == FLAT_MSA_GAP_BYTE {
+                let alt_gap = match step % 4 {
+                    0 => 0xFF,
+                    1 => Residue::X.as_u8(),
+                    2 => Residue::U.as_u8(),
+                    _ => Residue::Z.as_u8(),
+                };
+                perm_flat.push(alt_gap);
+            } else {
+                perm_flat.push(b);
+            }
+        }
+    }
+    let perm_res =
+        compute_gemme_epistasis_from_flat_msa(&centroid, &perm_flat, n_rows, 24.0, &base_dms)
+            .expect("permuted GEMME");
+
+    for other in [&rev_res, &perm_res] {
+        for c in 0..c_len {
+            assert_eq!(baseline.t_jet[c].to_bits(), other.t_jet[c].to_bits());
+            for a in 0..20 {
+                assert_eq!(
+                    baseline.dms_delta_e_indep[c][a].to_bits(),
+                    other.dms_delta_e_indep[c][a].to_bits()
+                );
+                assert_eq!(
+                    baseline.dms_delta_e_epistatic[c][a].to_bits(),
+                    other.dms_delta_e_epistatic[c][a].to_bits()
+                );
+                assert_eq!(
+                    baseline.dms_delta_e_combined[c][a].to_bits(),
+                    other.dms_delta_e_combined[c][a].to_bits()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_gemme_global_epistatic_distance_and_overhang_abstention() {
+    // 22 columns: col 21 is a zero-homolog overhang (covered ONLY by query row 0).
+    // Col 0 and col 1 have identical marginal frequency for Val (4/20 = 20%),
+    // but col 0's Val occurs in close homologs (1 mismatch) while col 1's Val occurs ONLY in
+    // distant homologs (12 mismatches).
+    let centroid = parse_test_aa("AACDEFGHIKLMNPQRSTVWYG");
+    let c_len = centroid.len();
+    let q_bytes: Vec<u8> = centroid.iter().map(|r| r.as_u8()).collect();
+    let val_b = Residue::V.as_u8();
+
+    let mut flat = Vec::new();
+    flat.extend_from_slice(&q_bytes); // self copy with overhang col 21 present
+    // 12 close-to-mid homologs matching col 0 & col 1 as Ala
+    for i in 0..12u8 {
+        let mut row = q_bytes.clone();
+        row[c_len - 1] = FLAT_MSA_GAP_BYTE;
+        let idx = usize::from(3 + (i % 5));
+        row[idx] = (row[idx] + 1 + (i % 4)) % 20;
+        flat.extend_from_slice(&row);
+    }
+    // 4 close homologs carrying Val at col 0 (only 1..2 total mutations from query)
+    for i in 0..4usize {
+        let mut row = q_bytes.clone();
+        row[c_len - 1] = FLAT_MSA_GAP_BYTE;
+        row[0] = val_b;
+        row[10 + i] = (row[10 + i] + 1) % 20;
+        flat.extend_from_slice(&row);
+    }
+    // 4 distant homologs carrying Val at col 1 (13 background mutations from query)
+    for i in 0..4u8 {
+        let mut row = q_bytes.clone();
+        row[c_len - 1] = FLAT_MSA_GAP_BYTE;
+        row[1] = val_b;
+        for (k, slot) in row.iter_mut().enumerate().take(15).skip(2) {
+            let k_u8 = u8::try_from(k).expect("k < 22");
+            *slot = (*slot + 4 + ((i + k_u8) % 5)) % 20;
+        }
+        flat.extend_from_slice(&row);
+    }
+    let n_rows = flat.len() / c_len;
+    let base_dms = synthetic_dirichlet_for_flat_msa(&centroid, &flat, n_rows, 18.0);
+    let res = compute_gemme_epistasis_from_flat_msa(&centroid, &flat, n_rows, 18.0, &base_dms)
+        .expect("GEMME active");
+
+    // Zero-homolog overhang column 21 abstains cleanly with 0.0 across all arrays
+    assert_eq!(res.t_jet[c_len - 1], 0.0);
+    assert_eq!(res.dms_delta_e_indep[c_len - 1], [0.0f32; 20]);
+    assert_eq!(res.dms_delta_e_epistatic[c_len - 1], [0.0f32; 20]);
+    assert_eq!(res.dms_delta_e_combined[c_len - 1], [0.0f32; 20]);
+
+    // Global epistatic penalty for col 1 -> Val (distant background) strictly worse than col 0 -> Val (close background)
+    let epi_close = res.dms_delta_e_epistatic[0][Residue::V.as_usize()];
+    let epi_distant = res.dms_delta_e_epistatic[1][Residue::V.as_usize()];
+    assert!(
+        epi_distant < epi_close,
+        "Distant-background substitution (epi={epi_distant}) must be strictly more penalized than close-background substitution at identical frequency (epi={epi_close})"
+    );
+
+    // 2nd-minimum outlier guard (Laine et al. 2019): injecting a single close outlier bearing Val
+    // at col 1 (separated from the 4 distant Val homologs by > 0.05) must NOT erase col 1's
+    // epistatic penalty relative to col 0's well-supported close Val cluster.
+    let mut flat_with_outlier = flat.clone();
+    let mut outlier_row = q_bytes;
+    outlier_row[c_len - 1] = FLAT_MSA_GAP_BYTE;
+    outlier_row[1] = val_b;
+    flat_with_outlier.extend_from_slice(&outlier_row);
+    let n_rows_out = flat_with_outlier.len() / c_len;
+    let base_dms_out =
+        synthetic_dirichlet_for_flat_msa(&centroid, &flat_with_outlier, n_rows_out, 18.0);
+    let res_out = compute_gemme_epistasis_from_flat_msa(
+        &centroid,
+        &flat_with_outlier,
+        n_rows_out,
+        18.0,
+        &base_dms_out,
+    )
+    .expect("GEMME with outlier");
+    assert!(
+        res_out.dms_delta_e_epistatic[1][Residue::V.as_usize()]
+            < res_out.dms_delta_e_epistatic[0][Residue::V.as_usize()],
+        "Single close outlier at col 1 must be suppressed by 2nd-min guard: col1={} vs col0={}",
+        res_out.dms_delta_e_epistatic[1][Residue::V.as_usize()],
+        res_out.dms_delta_e_epistatic[0][Residue::V.as_usize()]
+    );
+
+    // Overhang removal parity: dropping col 21 completely leaves covered columns bit-identical
+    let centroid_trim = &centroid[..c_len - 1];
+    let mut flat_trim = Vec::with_capacity(n_rows * (c_len - 1));
+    for r in 0..n_rows {
+        flat_trim.extend_from_slice(&flat[r * c_len..r * c_len + c_len - 1]);
+    }
+    let res_trim = compute_gemme_epistasis_from_flat_msa(
+        centroid_trim,
+        &flat_trim,
+        n_rows,
+        18.0,
+        &base_dms[..c_len - 1],
+    )
+    .expect("trimmed GEMME");
+    for c in 0..(c_len - 1) {
+        assert_eq!(res.t_jet[c].to_bits(), res_trim.t_jet[c].to_bits());
+        for a in 0..20 {
+            assert_eq!(
+                res.dms_delta_e_combined[c][a].to_bits(),
+                res_trim.dms_delta_e_combined[c][a].to_bits()
+            );
+        }
+    }
+}
+
+fn build_hierarchical_gemme_table() -> (Vec<Residue>, Vec<u8>, usize, HoistedClusterEpistasisTable)
+{
+    let (centroid, flat, n_rows) = build_hierarchical_gemme_msa();
+    let c_len = centroid.len();
+    let base_dms = synthetic_dirichlet_for_flat_msa(&centroid, &flat, n_rows, 24.0);
+    let mut masks = vec![[SampledRowBitmask::default(); 21]; c_len];
+    for r in 0..n_rows {
+        for c in 0..c_len {
+            let b = usize::from(flat[r * c_len + c]);
+            if b < 20 {
+                masks[c][b].set(r);
+                masks[c][NON_GAP_BITMASK_SLOT].set(r);
+            }
+        }
+    }
+    let table = HoistedClusterEpistasisTable::from_input(HoistedEpistasisBuildInput {
+        centroid_residues: centroid.clone(),
+        sampled_rows: u16::try_from(n_rows).expect("rows"),
+        effective_neff: 24.0,
+        col_residue_masks: masks,
+        dms_delta_e: base_dms,
+        ultraconserved_flags: vec![false; c_len],
+        dominant_residues: centroid.clone(),
+        epistasis_report: ColumnEpistasisReport {
+            cluster_id: ClusterId::new(7).expect("cid"),
+            evaluated_seqs: u32::try_from(n_rows).expect("rows"),
+            active_columns: u16::try_from(c_len).expect("len"),
+            coordinate_frame: EpistasisCoordinateFrame::Centroid,
+            top_couplings: Vec::new(),
+        },
+        apc_init: ApcMiInitMode::ComputeIfDeep,
+    })
+    .with_gemme_from_flat_msa(&flat, n_rows);
+    (centroid, flat, n_rows, table)
+}
+
+#[test]
+fn test_gemme_fallback_guards_and_wt_parity() {
+    let (centroid, flat, n_rows, table) = build_hierarchical_gemme_table();
+    let c_len = centroid.len();
+    let base_dms = synthetic_dirichlet_for_flat_msa(&centroid, &flat, n_rows, 24.0);
+
+    // 1. Depth, length, shape, and all-gap fallbacks abstain cleanly without NaN
+    assert!(compute_gemme_epistasis_from_flat_msa(&centroid, &flat, 4, 24.0, &base_dms).is_none());
+    assert!(
+        compute_gemme_epistasis_from_flat_msa(&centroid, &flat, n_rows, 3.9, &base_dms).is_none()
+    );
+    assert!(
+        compute_gemme_epistasis_from_flat_msa(
+            &centroid,
+            &flat[..flat.len() - 1],
+            n_rows,
+            24.0,
+            &base_dms
+        )
+        .is_none()
+    );
+    let all_gap = vec![FLAT_MSA_GAP_BYTE; n_rows * c_len];
+    assert!(
+        compute_gemme_epistasis_from_flat_msa(&centroid, &all_gap, n_rows, 24.0, &base_dms)
+            .is_none()
+    );
+    assert!(
+        compute_gemme_epistasis_from_flat_msa(
+            &centroid[..1],
+            &flat[..n_rows],
+            n_rows,
+            24.0,
+            &base_dms[..1]
+        )
+        .is_none()
+    );
+
+    // 2. Exact WT identity => 0.0 / NearlyNeutral
+    assert_eq!(
+        table.fitness_model(),
+        EpistaticFitnessModel::GemmeTraceAndMinDist
+    );
+    assert_eq!(table.dms_delta_e_epistatic().len(), c_len);
+    let wt_fit = table.evaluate_construct_residues(&centroid);
+    assert_eq!(wt_fit.delta_e_indep, 0.0);
+    assert_eq!(wt_fit.delta_e_epistatic, 0.0);
+    assert_eq!(wt_fit.delta_e_total, 0.0);
+    assert_eq!(
+        wt_fit.effect_class,
+        Some(MutationalEffectClass::NearlyNeutral)
+    );
+
+    // 3. HoistedWtEpistasisContext exact algebraic parity on non-centroid WT + multi-mutant
+    let mut wt_alt = centroid.clone();
+    wt_alt[2] = Residue::W;
+    let wt_ctx = table.prepare_wt_epistasis_context(&wt_alt);
+    let muts = &[(0usize, Residue::W), (1usize, Residue::P)];
+    let mut var = wt_alt.clone();
+    for &(pos, aa) in muts {
+        var[pos] = aa;
+    }
+    let direct_wt = table.evaluate_construct_residues(&wt_alt);
+    let direct_var = table.evaluate_construct_residues(&var);
+    let wt_delta = wt_ctx.evaluate_wt_delta_construct_mutations(&table, muts);
+    assert!(wt_delta.delta_e_epistatic < 0.0);
+    assert!(
+        (wt_delta.delta_e_indep - (direct_var.delta_e_indep - direct_wt.delta_e_indep)).abs()
+            < 1e-4
+    );
+    assert!(
+        (wt_delta.delta_e_epistatic - (direct_var.delta_e_epistatic - direct_wt.delta_e_epistatic))
+            .abs()
+            < 1e-4
+    );
+    assert!(
+        (wt_delta.delta_e_total - (direct_var.delta_e_total - direct_wt.delta_e_total)).abs()
+            < 1e-4
+    );
+    assert!(
+        (wt_delta.delta_e_total - (wt_delta.delta_e_indep + wt_delta.delta_e_epistatic)).abs()
+            < 1e-6
+    );
+}
+
+#[test]
+fn test_pvep_v3_gemme_roundtrip_bitmask_parity_and_fail_closed() {
+    let (centroid, flat, n_rows, table) = build_hierarchical_gemme_table();
+    let c_len = centroid.len();
+
+    // 1. Bitmask-unpacked path matches flat-MSA path bit-identically
+    let table_bm = HoistedClusterEpistasisTable::from_input(HoistedEpistasisBuildInput {
+        centroid_residues: centroid.clone(),
+        sampled_rows: u16::try_from(n_rows).expect("rows"),
+        effective_neff: 24.0,
+        col_residue_masks: table.column_residue_masks().to_vec(),
+        dms_delta_e: synthetic_dirichlet_for_flat_msa(&centroid, &flat, n_rows, 24.0),
+        ultraconserved_flags: vec![false; c_len],
+        dominant_residues: centroid,
+        epistasis_report: table.epistasis_report.clone(),
+        apc_init: ApcMiInitMode::ComputeIfDeep,
+    })
+    .with_gemme_from_bitmasks();
+    assert_eq!(table_bm, table);
+
+    // 2. PVEP v3 bit-exact round-trip
+    let wire = table.encode_wire_bytes();
+    assert_eq!(wire[4], WIRE_VERSION_EPISTASIS);
+    assert_eq!(wire[44], EpistaticFitnessModel::GemmeTraceAndMinDist as u8);
+    assert_eq!(wire[45], PVEP_FLAG_HAS_EPISTATIC_DMS);
+    let decoded =
+        HoistedClusterEpistasisTable::decode_wire_bytes(&wire).expect("valid PVEP v3 GEMME");
+    assert_eq!(decoded, table);
+
+    // 3. Fail-closed PVEP v3 state-machine & difference-overflow checks
+    let mut bad_indep_with_epi = wire.clone();
+    bad_indep_with_epi[44] = EpistaticFitnessModel::IndependentDirichlet as u8;
+    assert!(HoistedClusterEpistasisTable::decode_wire_bytes(&bad_indep_with_epi).is_err());
+
+    let mut bad_model = wire.clone();
+    bad_model[44] = 9;
+    assert!(HoistedClusterEpistasisTable::decode_wire_bytes(&bad_model).is_err());
+
+    let mut bad_flags = wire.clone();
+    bad_flags[45] = 0x03;
+    assert!(HoistedClusterEpistasisTable::decode_wire_bytes(&bad_flags).is_err());
+
+    // Finite (total = +3e38, epi = -3e38) whose difference overflows to +Inf must fail closed
+    let nnz_masks = u32::from_le_bytes([wire[16], wire[17], wire[18], wire[19]]) as usize;
+    let words_per_mask = u16::from_le_bytes([wire[14], wire[15]]) as usize;
+    let dms_off = PVEP_HEADER_BYTES + nnz_masks * words_per_mask * 8;
+    let epi_off = dms_off + c_len * 20 * 4;
+    let mut bad_overflow = wire.clone();
+    bad_overflow[dms_off..dms_off + 4].copy_from_slice(&(3.0e38f32).to_le_bytes());
+    bad_overflow[epi_off..epi_off + 4].copy_from_slice(&(-3.0e38f32).to_le_bytes());
+    assert!(HoistedClusterEpistasisTable::decode_wire_bytes(&bad_overflow).is_err());
+
+    let mut bad_nan = wire.clone();
+    bad_nan[epi_off..epi_off + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+    assert!(HoistedClusterEpistasisTable::decode_wire_bytes(&bad_nan).is_err());
 }
