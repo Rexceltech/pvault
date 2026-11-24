@@ -1,5 +1,6 @@
 //! Taxonomic/operon multimer pairing (`pair.a3m`) and in-memory POSIX USTAR `.tar.gz` archive builder.
 
+mod clade_purity;
 mod pairing;
 mod pmi_decode;
 mod tarball;
@@ -16,6 +17,14 @@ use pvault_core::search::QueryPssmProfile;
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::reader::VaultReader;
 
+pub use clade_purity::{
+    ChainTaxonCladeProfile, CladeCountEntry, CladeProjectionCache, CrossChainDiscordanceMatrix,
+    MAX_DISCORDANT_OUTLIER_CLADE_SPECIES, MAX_ISOLATED_OUTLIER_CLADE_SPECIES,
+    MIN_CLADE_PROFILE_SPECIES, MajorCladeAnchor, OUTLIER_CLADE_FRACTION_INV,
+    TAX_ID_OTHER_SEQUENCES_ROOT, TAX_ID_SYNTHETIC_CONSTRUCT, TAX_ID_UNIDENTIFIED,
+    TaxonCladeSupport, is_scalar_synthetic_or_unidentified_tax_id, is_sub_order_lca_tax_id,
+    is_synthetic_or_vector_tax_id,
+};
 pub use pairing::{
     MultimerChainTaxInput, MultimerPairingSummary, MultimerPairingWithTaxa,
     collect_paired_species_summary_and_taxa_from_hits, count_paired_species_and_operons_from_hits,

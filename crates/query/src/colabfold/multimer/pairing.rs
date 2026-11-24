@@ -6,6 +6,10 @@ use super::super::{
 };
 use super::MAX_CANDIDATE_TUPLES_PER_SPECIES;
 use super::MAX_OPERON_TUPLES_PER_SPECIES;
+use super::clade_purity::{
+    ChainTaxonCladeProfile, CladeProjectionCache, CrossChainDiscordanceMatrix,
+    is_sub_order_lca_tax_id, is_synthetic_or_vector_tax_id,
+};
 use crate::reader::VaultReader;
 use crate::reader::search::{HomologSearchParams, TransitiveClusterHit, VaultSearchExt};
 use pvault_core::search::{CompositionBiasMode, QueryPssmProfile, ScoringMode};
@@ -769,50 +773,17 @@ fn extract_header_seed_species(
         raw_tid = pvault_storage::metadata::extract_uniprot_mnemonic_tax_id(entry_tok);
     }
     let tid = raw_tid?;
-    if tid.get() >= pvault_storage::metadata::SYNTHETIC_MNEMONIC_TAX_ID_BASE {
+    if tid.get() >= pvault_storage::metadata::SYNTHETIC_MNEMONIC_TAX_ID_BASE
+        || is_synthetic_or_vector_tax_id(pvtax, tid)
+    {
         return None;
     }
     match pvtax {
-        Some(tax) => tax.normalize_to_species(tid),
+        Some(tax) => tax
+            .normalize_to_species(tid)
+            .filter(|&sp_tid| !is_synthetic_or_vector_tax_id(Some(tax), sp_tid)),
         None => Some(tid),
     }
-}
-
-#[inline]
-fn is_sub_order_lca_tax_id(pvtax: &pvault_storage::taxonomy::TaxPvtaxView, raw_tid: TaxId) -> bool {
-    use pvault_storage::taxonomy::TaxRankKind;
-
-    if raw_tid.get() >= pvault_storage::metadata::SYNTHETIC_MNEMONIC_TAX_ID_BASE {
-        return false;
-    }
-    let mut cur = Some(raw_tid);
-    for _ in 0..16 {
-        let Some(tid) = cur else {
-            return false;
-        };
-        let Some(node) = pvtax.resolve_tax_id(tid) else {
-            return false;
-        };
-        match node.rank {
-            Some(r) if (r as u8) < (TaxRankKind::Family as u8) => return false,
-            Some(r)
-                if (r as u8) >= (TaxRankKind::Family as u8)
-                    && (r as u8) <= (TaxRankKind::SpeciesSubgroup as u8) =>
-            {
-                return true;
-            }
-            Some(r)
-                if (r as u8) >= (TaxRankKind::Species as u8)
-                    && (r as u8) <= (TaxRankKind::Varietas as u8) =>
-            {
-                return false;
-            }
-            _ => {
-                cur = node.parent_tax_id;
-            }
-        }
-    }
-    false
 }
 
 #[inline]
@@ -859,11 +830,15 @@ enum ClassifiedMemberTaxon {
 fn classify_member_taxon(
     meta_index: &pvault_storage::metadata::MetadataIndex,
     pvtax: Option<&pvault_storage::taxonomy::TaxPvtaxView>,
+    clade_cache: &CladeProjectionCache,
     seq_id: SeqId,
 ) -> ClassifiedMemberTaxon {
     let Some(tid) = meta_index.species_tax_id_for_seq(seq_id) else {
         return ClassifiedMemberTaxon::Excluded;
     };
+    if clade_cache.is_synthetic_or_vector(pvtax, tid) {
+        return ClassifiedMemberTaxon::Excluded;
+    }
     let Some(tax) = pvtax else {
         return ClassifiedMemberTaxon::Species(tid);
     };
@@ -871,7 +846,11 @@ fn classify_member_taxon(
         return ClassifiedMemberTaxon::Species(tid);
     }
     if let Some(sp_tid) = tax.normalize_to_species(tid) {
-        return ClassifiedMemberTaxon::Species(sp_tid);
+        return if clade_cache.is_synthetic_or_vector(Some(tax), sp_tid) {
+            ClassifiedMemberTaxon::Excluded
+        } else {
+            ClassifiedMemberTaxon::Species(sp_tid)
+        };
     }
     if tax.resolve_node_idx(tid).is_none() {
         return ClassifiedMemberTaxon::Species(tid);
@@ -959,6 +938,7 @@ fn build_chain_tax_csr_from_input(
     include_deltas: bool,
 ) -> ChainTaxCsr {
     let pvtax = meta_index.taxonomy().map(std::sync::Arc::as_ref);
+    let clade_cache = CladeProjectionCache::new(pvtax);
     let header_seed_species = (!input.hits.is_empty())
         .then(|| extract_header_seed_species(input.header, pvtax))
         .flatten();
@@ -1019,7 +999,7 @@ fn build_chain_tax_csr_from_input(
             if !is_primary && !is_fallback {
                 continue;
             }
-            let taxon_kind = classify_member_taxon(meta_index, pvtax, seq_id);
+            let taxon_kind = classify_member_taxon(meta_index, pvtax, &clade_cache, seq_id);
             if matches!(taxon_kind, ClassifiedMemberTaxon::Excluded) {
                 continue;
             }
@@ -1278,6 +1258,87 @@ fn collect_candidate_species_union(per_chain_tax_csr: &[ChainTaxCsr]) -> Vec<Tax
     out
 }
 
+fn build_chain_clade_profiles(
+    pvtax: Option<&pvault_storage::taxonomy::TaxPvtaxView>,
+    per_chain_tax_csr: &[ChainTaxCsr],
+    num_chains: usize,
+    clade_cache: &mut CladeProjectionCache,
+) -> Vec<ChainTaxonCladeProfile> {
+    let mut profiles = Vec::with_capacity(num_chains);
+    let mut lca_scratch: Vec<TaxId> = Vec::new();
+    for csr in per_chain_tax_csr.iter().take(num_chains) {
+        if csr.lca_by_tax_id.is_empty() {
+            profiles.push(ChainTaxonCladeProfile::from_admitted_sorted_taxa(
+                pvtax,
+                &csr.tax_ids,
+                clade_cache,
+            ));
+        } else {
+            lca_scratch.clear();
+            lca_scratch.extend(csr.lca_by_tax_id.iter().map(|e| e.tax_id));
+            profiles.push(ChainTaxonCladeProfile::from_species_and_lca_taxa(
+                pvtax,
+                &csr.tax_ids,
+                &lca_scratch,
+                clade_cache,
+            ));
+        }
+    }
+    profiles
+}
+
+struct ChainCladeFilterCtx<'a> {
+    pvtax: Option<&'a pvault_storage::taxonomy::TaxPvtaxView>,
+    profiles: &'a [ChainTaxonCladeProfile],
+    discordance: CrossChainDiscordanceMatrix,
+    has_any_dominant_depth: bool,
+}
+
+impl ChainCladeFilterCtx<'_> {
+    fn filter_permitted_chains(
+        &self,
+        clade_cache: &mut CladeProjectionCache,
+        tax_id: TaxId,
+        raw_mask: u16,
+    ) -> u16 {
+        let Some(tax) = self.pvtax else {
+            return raw_mask;
+        };
+        if !self.has_any_dominant_depth {
+            return raw_mask;
+        }
+        let Some(anchor) = clade_cache.resolve_major_clade(tax, tax_id) else {
+            return raw_mask;
+        };
+
+        let mut post_l1_mask = 0u16;
+        for (c_idx, profile) in self.profiles.iter().enumerate() {
+            let bit = 1u16 << c_idx;
+            if (raw_mask & bit) != 0 && profile.classify_anchor_layer1(anchor).is_permitted() {
+                post_l1_mask |= bit;
+            }
+        }
+        if !self.discordance.any_discordant() || post_l1_mask.count_ones() < 2 {
+            return post_l1_mask;
+        }
+
+        // Layer 2 evaluates every chain symmetrically against the immutable post-Layer-1 set `post_l1_mask`
+        // to preserve strict chain-order permutation invariance (`INV-WAVE3-MULTIMER-LCA-EULER-6`).
+        let mut post_l2_mask = 0u16;
+        for (c_idx, profile) in self.profiles.iter().enumerate() {
+            let bit = 1u16 << c_idx;
+            if (post_l1_mask & bit) == 0 {
+                continue;
+            }
+            let has_discordant_partner = (post_l1_mask & self.discordance.partner_mask(c_idx)) != 0;
+            if !has_discordant_partner || profile.classify_anchor_layer2(anchor).is_permitted() {
+                post_l2_mask |= bit;
+            }
+        }
+        post_l2_mask
+    }
+}
+
 pub(super) fn intersect_species_paralog_tuples(
     per_chain_tax_csr: &[ChainTaxCsr],
     meta_index: &pvault_storage::metadata::MetadataIndex,
@@ -1290,6 +1351,18 @@ pub(super) fn intersect_species_paralog_tuples(
         return (winning, ambiguous, 0);
     }
     let pvtax = meta_index.taxonomy().map(std::sync::Arc::as_ref);
+    let mut clade_cache = CladeProjectionCache::new(pvtax);
+    let clade_profiles =
+        build_chain_clade_profiles(pvtax, per_chain_tax_csr, num_chains, &mut clade_cache);
+    let discordance = CrossChainDiscordanceMatrix::from_profiles(&clade_profiles);
+    let clade_filter = ChainCladeFilterCtx {
+        pvtax,
+        profiles: &clade_profiles,
+        discordance,
+        has_any_dominant_depth: clade_profiles
+            .iter()
+            .any(ChainTaxonCladeProfile::has_dominant_depth),
+    };
     let candidate_species = collect_candidate_species_union(per_chain_tax_csr);
     let mut cursors = [0usize; MAX_PAIRING_CHAINS];
     let mut chain_lists: [&[ChainTaxCandidate]; MAX_PAIRING_CHAINS] = [&[]; MAX_PAIRING_CHAINS];
@@ -1299,18 +1372,30 @@ pub(super) fn intersect_species_paralog_tuples(
     let mut raw_max_subset = 0usize;
 
     for &tax_id in &candidate_species {
-        let mut present_chains = 0usize;
+        if clade_cache.is_synthetic_or_vector(pvtax, tax_id) {
+            continue;
+        }
+        let mut raw_mask = 0u16;
+        let mut raw_count = 0usize;
         for (c_idx, csr) in per_chain_tax_csr.iter().enumerate().take(num_chains) {
             let found = csr
                 .lookup_from(tax_id, &mut cursors[c_idx])
                 .or_else(|| pvtax.and_then(|tax| lookup_lca_ancestor_candidate(csr, tax, tax_id)));
             if let Some(cands) = found {
                 chain_lists[c_idx] = cands;
-                present_chains += 1;
-            } else if present_chains + (num_chains - 1 - c_idx) <= raw_max_subset {
+                raw_mask |= 1u16 << c_idx;
+                raw_count += 1;
+            } else if raw_count + (num_chains - 1 - c_idx) <= raw_max_subset {
                 break;
             }
         }
+        if raw_count < 2 {
+            raw_max_subset = raw_max_subset.max(raw_count);
+            continue;
+        }
+        let permitted_mask =
+            clade_filter.filter_permitted_chains(&mut clade_cache, tax_id, raw_mask);
+        let present_chains = permitted_mask.count_ones() as usize;
         raw_max_subset = raw_max_subset.max(present_chains);
         if present_chains < num_chains {
             continue;
