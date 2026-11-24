@@ -290,6 +290,7 @@ pub(crate) struct ResolvedChainTemplateEntry {
     pub(crate) dual_track: ResolvedDualTrackTemplates,
     pub(crate) primary_exp_cid: Option<P3dChainId>,
     pub(crate) experimental_cids: Vec<P3dChainId>,
+    pub(crate) cargo_sp_override: SignalPeptideOverride,
     pub(crate) eval_sp_override: SignalPeptideOverride,
     pub(crate) eval_curated_stored_tm: Option<u8>,
 }

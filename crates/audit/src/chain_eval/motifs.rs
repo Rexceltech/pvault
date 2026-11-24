@@ -333,7 +333,7 @@ fn merge_extra_cofactors(
             && c.cofactor_class == pvault_core::types::CofactorClass::ProstheticMetalOrRedox
     });
     if let Some(s) = ctx.surface_audit
-        && s.metal_coordinated_cysteines_count > 0
+        && s.metal_coordinated_cysteines_count >= 2
         && !has_specific_metal_or_fes
         && !has_pdb_holo_prosthetic_metal_or_redox
         && !ctx.has_full_cov_resolved_exp_pdb
@@ -670,6 +670,43 @@ fn scan_unconditional_nglyc_spans(
     spans
 }
 
+/// Builds sorted 1-based `(start, end)` `TransmembraneHelix` intervals from `topology_spans`.
+fn sorted_tm_spans_from_topology(topology_spans: &[TopologySpanDto]) -> Vec<(u16, u16)> {
+    let mut tm_spans: Vec<(u16, u16)> = topology_spans
+        .iter()
+        .filter(|sp| sp.kind == TopologySpanKind::TransmembraneHelix)
+        .map(|sp| (sp.span.start_1based(), sp.span.end_1based()))
+        .collect();
+    tm_spans.sort_unstable();
+    tm_spans
+}
+
+/// Span-level strictly reducing cytosolic sidedness predicate aligned with
+/// `INV-W4B-SECRETED-SIDEDNESS-3` (`INV-APO-OXIDIZING-1`):
+/// returns `true` iff `[start_1based..=end_1based]` has zero overlap with any `TransmembraneHelix`
+/// span AND both endpoints lie on the cytosolic side (`!is_position_lumenal_extracellular`).
+#[inline]
+#[must_use]
+fn is_span_strictly_reducing_cytosolic(
+    start_1based: u16,
+    end_1based: u16,
+    sorted_tm_spans: &[(u16, u16)],
+    raw_membrane_n_term_topology: MembraneNTermTopology,
+) -> bool {
+    if sorted_tm_spans
+        .iter()
+        .any(|&(tm_s, tm_e)| start_1based <= tm_e && end_1based >= tm_s)
+    {
+        return false;
+    }
+    !is_position_lumenal_extracellular(start_1based, sorted_tm_spans, raw_membrane_n_term_topology)
+        && !is_position_lumenal_extracellular(
+            end_1based,
+            sorted_tm_spans,
+            raw_membrane_n_term_topology,
+        )
+}
+
 #[inline]
 fn is_span_refuted_in_3d(
     refuted_3d_metal_spans: &[(&'static str, [u16; 2])],
@@ -875,6 +912,11 @@ pub(crate) fn partition_chain_motifs(
                 )
             })
             .collect();
+    let sorted_tm_spans = if ctx.has_signal_peptide {
+        sorted_tm_spans_from_topology(ctx.topology_spans)
+    } else {
+        Vec::new()
+    };
     for span in &active_metal_spans {
         if span.motif_id == "nifq_mofes" {
             let overlaps_metal_geom = ctx
@@ -885,6 +927,18 @@ pub(crate) fn partition_chain_motifs(
                 CofactorProvenance::Geometry3d
             } else {
                 if seg_low_complexity_cargo {
+                    continue;
+                }
+                // INV-APO-OXIDIZING-1: suppress uncorroborated Motif1d thiolate clusters outside
+                // strictly reducing cytosolic domains on signal-peptide-bearing secretory chains.
+                if ctx.has_signal_peptide
+                    && !is_span_strictly_reducing_cytosolic(
+                        span.start_pos,
+                        span.end_pos,
+                        &sorted_tm_spans,
+                        ctx.raw_membrane_n_term_topology,
+                    )
+                {
                     continue;
                 }
                 CofactorProvenance::Motif1d
@@ -967,6 +1021,26 @@ fn collect_matched_catalog_motif(
     }
 }
 
+fn has_strictly_cytosolic_unrefuted_metal_span(
+    m: &pvault_query::prosite::MatchedCatalogMotifDto,
+    ctx: &ContextualMotifContext<'_>,
+) -> bool {
+    let sorted_tm_spans = sorted_tm_spans_from_topology(ctx.topology_spans);
+    m.spans.iter().any(|sp| {
+        !is_span_refuted_in_3d(
+            ctx.refuted_3d_metal_spans,
+            m.id.as_str(),
+            sp.start_1based(),
+            sp.end_1based(),
+        ) && is_span_strictly_reducing_cytosolic(
+            sp.start_1based(),
+            sp.end_1based(),
+            &sorted_tm_spans,
+            ctx.raw_membrane_n_term_topology,
+        )
+    })
+}
+
 fn collect_cofactor_catalog_motif(
     m: &pvault_query::prosite::MatchedCatalogMotifDto,
     ctx: &ContextualMotifContext<'_>,
@@ -1022,6 +1096,16 @@ fn collect_cofactor_catalog_motif(
     // applicability domain of 1D PROSITE cofactor regexes; abstain from uncorroborated Motif1d
     // emissions while preserving verified 3D Geometry3d/PdbHolo cofactors.
     if provenance == CofactorProvenance::Motif1d && seg_low_complexity_cargo {
+        return;
+    }
+    // INV-APO-OXIDIZING-1 (aligned with INV-W4B-SECRETED-SIDEDNESS-3): on signal-peptide-bearing
+    // secretory chains, suppress uncorroborated `Motif1d` multi-knuckle thiolate clusters unless at
+    // least one unrefuted match span lies strictly in a reducing cytosolic compartment.
+    if provenance == CofactorProvenance::Motif1d
+        && ctx.has_signal_peptide
+        && is_multi_knuckle_structural_metal_motif_id(&m.id)
+        && !has_strictly_cytosolic_unrefuted_metal_span(m, ctx)
+    {
         return;
     }
     // INV-D2-PROSITE-3D-EXCLUSIVITY-3 & INV-W1B-COFACTOR-MOTIF-7:
@@ -1288,5 +1372,137 @@ mod tests {
                 .any(|m| m.display.contains("@furin_dibasic")),
             "Furin site in exposed DSSP coil/loop must remain active"
         );
+    }
+
+    #[test]
+    fn test_cmm3_single_cys_hx3h_spillover_rejected_and_two_cys_preserved() {
+        let mut cofactors_1 = Vec::new();
+        let sa_1 = make_surface_audit(0, 1);
+        merge_extra_cofactors(
+            &mut cofactors_1,
+            Vec::new(),
+            &ExtraCofactorMergeCtx {
+                surface_audit: Some(&sa_1),
+                has_signal_peptide: false,
+                clade_neff: Some(50.0),
+                has_full_cov_resolved_exp_pdb: false,
+            },
+        );
+        assert!(
+            cofactors_1.is_empty(),
+            "metal_coordinated_cysteines_count == 1 (HxxxH spillover) must NOT emit Zn2+ / structural metal"
+        );
+
+        let mut cofactors_2 = Vec::new();
+        let sa_2 = make_surface_audit(0, 2);
+        merge_extra_cofactors(
+            &mut cofactors_2,
+            Vec::new(),
+            &ExtraCofactorMergeCtx {
+                surface_audit: Some(&sa_2),
+                has_signal_peptide: false,
+                clade_neff: Some(50.0),
+                has_full_cov_resolved_exp_pdb: false,
+            },
+        );
+        assert_eq!(cofactors_2.len(), 1);
+        assert_eq!(cofactors_2[0].provenance, CofactorProvenance::Geometry3d);
+    }
+
+    #[test]
+    fn test_apo_oxidizing_1_span_level_cytosolic_sidedness_guard() {
+        use pvault_core::prosite::MotifCatalogSource;
+        use pvault_query::prosite::{MatchedCatalogMotifDto, MotifCategory};
+
+        static TYPE1_TM: [TopologySpanDto; 1] = [TopologySpanDto {
+            kind: TopologySpanKind::TransmembraneHelix,
+            span: match ConstructSpan1::from_raw_1based(50, 70) {
+                Some(s) => s,
+                None => unreachable!(),
+            },
+            peak_score: 2.5,
+            heptad_stutters: None,
+            oligomer_state: None,
+            provenance: None,
+        }];
+
+        let seq: Vec<Residue> = b"ACDEFGHIKLMNPQRSTVWY"
+            .iter()
+            .cycle()
+            .take(120)
+            .map(|&b| Residue::from_ascii(b).expect("valid aa"))
+            .collect();
+        let poly = PolypeptideSlice::full_length(&seq);
+        let mk_motif = |id: &str, name: &str, s: u16, e: u16| MatchedCatalogMotifDto {
+            id: id.to_owned(),
+            secondary_id: None,
+            handle: format!("@{id}"),
+            name: name.to_owned(),
+            pattern: String::new(),
+            category: MotifCategory::CofactorMetal,
+            category_label: "Cofactor/Metal".to_owned(),
+            source: MotifCatalogSource::Curated,
+            description: String::new(),
+            is_3di: false,
+            high_frequency: false,
+            spans: vec![ConstructSpan1::from_raw_1based(s, e).expect("span")],
+        };
+        let mk_ctx = |topo_spans: &'static [TopologySpanDto]| ContextualMotifContext {
+            construct_slice: poly,
+            intent: ConstructCompartmentIntent::Cytosolic,
+            has_signal_peptide: true,
+            sp_cleavage_pos: None,
+            tm_helices: u8::try_from(topo_spans.len()).unwrap_or(0),
+            raw_membrane_n_term_topology: MembraneNTermTopology::LumenalOrPeriplasmicOutside,
+            target_core_bounds: None,
+            mature_span: None,
+            topology_spans: topo_spans,
+            atoms0: None,
+            gap_runs: &[],
+            projection: None,
+            states_3di: None,
+            refuted_3d_metal_spans: &[],
+            verified_3d_hx3h_spans: &[],
+            metal_coordinated_residues: &[],
+            disulfide_bonded_residues: &[],
+            has_full_cov_exp_pdb: false,
+            verified_3d_cofactors: &[],
+            pdom_sea_spans: &[],
+            pdom_cofactors: &[],
+            has_cytochrome_c_pdom: false,
+        };
+
+        // 1. Pure secreted SP+ protein (0 TMs): uncorroborated Motif1d suppressed
+        let gata_ecto = mk_motif("gata_zinc_finger", "GATA / FCS-Like C4 Zinc Finger", 30, 55);
+        assert!(
+            partition_chain_motifs(&[gata_ecto], &mk_ctx(&[]))
+                .cofactors
+                .is_empty()
+        );
+
+        // 2. Type-I TM (SP + TM 50..=70, N-term outside): ecto, straddle, intramembrane suppressed;
+        //    strictly cytosolic RING (80..=110) preserved.
+        let type1_ctx = mk_ctx(&TYPE1_TM);
+        for (s, e, desc) in [
+            (20, 40, "ectodomain"),
+            (60, 85, "TM-straddling"),
+            (52, 68, "intramembrane"),
+        ] {
+            let m = mk_motif("ring_finger_c3hc4", "RING Finger C3HC4 Zinc Finger", s, e);
+            assert!(
+                partition_chain_motifs(&[m], &type1_ctx)
+                    .cofactors
+                    .is_empty(),
+                "{desc} Motif1d must be suppressed"
+            );
+        }
+        let ring_cyto = mk_motif(
+            "ring_finger_c3hc4",
+            "RING Finger C3HC4 Zinc Finger",
+            80,
+            110,
+        );
+        let preserved = partition_chain_motifs(&[ring_cyto], &type1_ctx);
+        assert_eq!(preserved.cofactors.len(), 1);
     }
 }

@@ -792,3 +792,205 @@ fn test_s3b_apo_trilateration_mode_and_metallothionein_3d_thiolate_cage() {
         "Extended non-compact Cys-rich filament must NOT be promoted by Step 3c"
     );
 }
+
+#[test]
+fn cmm_metal_class_exhaustive_partition_over_active_biological_codes() {
+    use super::super::cmm::MetalClass;
+    for raw in [
+        "ZN", "FE", "FE2", "CU", "CU1", "CU3", "CO", "CO3", "MO", "MOO", "V",
+    ] {
+        let code = pvault_core::types::CofactorCode::from_ascii_trimmed(raw).expect(raw);
+        assert_eq!(
+            MetalClass::from_code(code),
+            Some(MetalClass::TransitionThiolateImidazole),
+            "Expected TransitionThiolateImidazole for {raw}"
+        );
+    }
+    for raw in [
+        "SF4", "F4S", "FES", "F3S", "FS2", "FS3", "FS4", "CFM", "CFN", "CLF", "FEO",
+    ] {
+        let code = pvault_core::types::CofactorCode::from_ascii_trimmed(raw).expect(raw);
+        assert_eq!(
+            MetalClass::from_code(code),
+            Some(MetalClass::IronSulfurCluster),
+            "Expected IronSulfurCluster for {raw}"
+        );
+    }
+    for raw in ["MN", "MN3"] {
+        let code = pvault_core::types::CofactorCode::from_ascii_trimmed(raw).expect(raw);
+        assert_eq!(
+            MetalClass::from_code(code),
+            Some(MetalClass::ManganeseRedox),
+            "Expected ManganeseRedox for {raw}"
+        );
+    }
+    for raw in ["MG", "CA"] {
+        let code = pvault_core::types::CofactorCode::from_ascii_trimmed(raw).expect(raw);
+        assert_eq!(
+            MetalClass::from_code(code),
+            Some(MetalClass::AlkalineEarthHard),
+            "Expected AlkalineEarthHard for {raw}"
+        );
+    }
+    for non_metal in ["NI", "HEM", "HEC", "ATP", "GDP", "FAD", "GSH", "STI", "HOH"] {
+        let code =
+            pvault_core::types::CofactorCode::from_ascii_trimmed(non_metal).expect(non_metal);
+        assert_eq!(
+            MetalClass::from_code(code),
+            None,
+            "Expected None for non-active/organic code {non_metal}"
+        );
+    }
+}
+
+#[test]
+fn cmm_evaluate_holo_metal_coordination_shells() {
+    use super::super::cmm::{
+        ALKALINE_EARTH_MIN_CA_NEIGHBORS_10A, ClusterOrganicSupport, CompactShellFlags, MetalClass,
+        MetalCoordinationVerdict, MetalShellGeometrySummary, evaluate_holo_metal_coordination,
+    };
+    let eval = evaluate_holo_metal_coordination;
+    let absent = ClusterOrganicSupport::Absent;
+    let good_zn = MetalShellGeometrySummary {
+        template_transition_donors: 3,
+        query_transition_donors: 3,
+        template_soft_ch_donors: 2,
+        query_soft_ch_donors: 2,
+        compact_shells: CompactShellFlags::EMPTY.with_transition(true),
+        ..MetalShellGeometrySummary::default()
+    };
+    assert_eq!(
+        eval(MetalClass::TransitionThiolateImidazole, &good_zn, absent),
+        MetalCoordinationVerdict::PhysiologicalShell {
+            donor_count: 3,
+            soft_donor_count: 2,
+        }
+    );
+    assert_eq!(
+        eval(
+            MetalClass::TransitionThiolateImidazole,
+            &MetalShellGeometrySummary {
+                template_soft_ch_donors: 0,
+                query_soft_ch_donors: 0,
+                ..good_zn
+            },
+            absent,
+        ),
+        MetalCoordinationVerdict::RejectedInsufficientDonors
+    );
+    assert_eq!(
+        eval(
+            MetalClass::TransitionThiolateImidazole,
+            &MetalShellGeometrySummary {
+                compact_shells: CompactShellFlags::EMPTY,
+                ..good_zn
+            },
+            absent,
+        ),
+        MetalCoordinationVerdict::RejectedNonCompactShell
+    );
+    let catalytic_zn = MetalShellGeometrySummary {
+        template_transition_donors: 2,
+        query_transition_donors: 2,
+        template_soft_ch_donors: 1,
+        query_soft_ch_donors: 1,
+        ..MetalShellGeometrySummary::default()
+    };
+    assert_eq!(
+        eval(
+            MetalClass::TransitionThiolateImidazole,
+            &catalytic_zn,
+            ClusterOrganicSupport::CoLocalizedValidatedOrganic,
+        ),
+        MetalCoordinationVerdict::OrganicCoAssisted { donor_count: 2 }
+    );
+    let base_ca = MetalShellGeometrySummary {
+        template_alkaline_donors: 4,
+        query_alkaline_donors: 4,
+        template_acidic_de_donors: 2,
+        query_acidic_de_donors: 2,
+        compact_shells: CompactShellFlags::EMPTY.with_alkaline_earth(true),
+        alkaline_mean_ca_neighbors_10a: 4.9,
+        ..MetalShellGeometrySummary::default()
+    };
+    assert_eq!(
+        eval(MetalClass::AlkalineEarthHard, &base_ca, absent),
+        MetalCoordinationVerdict::RejectedCrystalSurfaceExposure
+    );
+    assert_eq!(
+        eval(
+            MetalClass::AlkalineEarthHard,
+            &MetalShellGeometrySummary {
+                alkaline_mean_ca_neighbors_10a: f32::NAN,
+                ..base_ca
+            },
+            absent,
+        ),
+        MetalCoordinationVerdict::RejectedCrystalSurfaceExposure
+    );
+    assert_eq!(
+        eval(
+            MetalClass::AlkalineEarthHard,
+            &MetalShellGeometrySummary {
+                alkaline_mean_ca_neighbors_10a: ALKALINE_EARTH_MIN_CA_NEIGHBORS_10A,
+                ..base_ca
+            },
+            absent,
+        ),
+        MetalCoordinationVerdict::PhysiologicalShell {
+            donor_count: 4,
+            soft_donor_count: 2,
+        }
+    );
+}
+
+#[test]
+fn cmm_evaluate_holo_metal_coordination_monotonicity() {
+    use super::super::cmm::{
+        ClusterOrganicSupport, CompactShellFlags, MetalClass, MetalShellGeometrySummary,
+        evaluate_holo_metal_coordination,
+    };
+    let mk = |d: u16, burial: f32| MetalShellGeometrySummary {
+        template_transition_donors: d,
+        query_transition_donors: d,
+        template_soft_ch_donors: d.min(2),
+        query_soft_ch_donors: d.min(2),
+        template_mn_donors: d,
+        query_mn_donors: d,
+        template_mn_strong_donors: d.min(2),
+        query_mn_strong_donors: d.min(2),
+        template_alkaline_donors: d,
+        query_alkaline_donors: d,
+        template_acidic_de_donors: d.min(2),
+        query_acidic_de_donors: d.min(2),
+        compact_shells: CompactShellFlags::EMPTY
+            .with_transition(d >= 3)
+            .with_manganese(d >= 3)
+            .with_alkaline_earth(d >= 3),
+        alkaline_mean_ca_neighbors_10a: burial,
+    };
+    for mc in [
+        MetalClass::TransitionThiolateImidazole,
+        MetalClass::IronSulfurCluster,
+        MetalClass::ManganeseRedox,
+        MetalClass::AlkalineEarthHard,
+    ] {
+        for d in 0u16..=4 {
+            for b_step in [0.0f32, 4.0, 5.0, 8.0] {
+                let lo = mk(d, b_step);
+                let hi = mk(d + 1, b_step + 1.0);
+                for support in [
+                    ClusterOrganicSupport::Absent,
+                    ClusterOrganicSupport::CoLocalizedValidatedOrganic,
+                ] {
+                    let v_lo = evaluate_holo_metal_coordination(mc, &lo, support);
+                    let v_hi = evaluate_holo_metal_coordination(mc, &hi, support);
+                    assert!(
+                        !v_lo.is_accepted() || v_hi.is_accepted(),
+                        "Monotonicity violated for {mc:?} d={d} burial={b_step} support={support:?}"
+                    );
+                }
+            }
+        }
+    }
+}

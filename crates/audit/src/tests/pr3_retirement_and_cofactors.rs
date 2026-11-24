@@ -1399,3 +1399,332 @@ fn edge_case_4_trimmed_terminal_disulfide_masks_only_cropped_cys_in_wt_cropped_c
         cropped_buf2.net_charge_ph74.to_bits()
     );
 }
+
+#[test]
+fn eb_pfam_cofactor_table_dedup_totality() {
+    use crate::chain_eval::holo_propagate::canonical_cofactor_chemical_group;
+    use pvault_core::types::PFAM_OBLIGATE_COFACTOR_FAMILIES;
+
+    // Every single-species entry (label without '/') in the Empirical Bayes table MUST resolve
+    // to `Some(CanonicalCofactorGroup)` so PdbHolo supersedes Motif1d without duplicate rows.
+    for entry in PFAM_OBLIGATE_COFACTOR_FAMILIES {
+        if entry.label.contains('/') {
+            continue;
+        }
+        let group = canonical_cofactor_chemical_group(entry.label, entry.cofactor_class);
+        assert!(
+            group.is_some(),
+            "INV-W1B-COFACTOR-MOTIF-7 violation: single-species EB entry {} ('{}', {:?}) returned None",
+            entry.accession,
+            entry.label,
+            entry.cofactor_class
+        );
+    }
+}
+
+#[test]
+fn eb_pfam_active_ccd_parity() {
+    use crate::chain_eval::holo_propagate::{
+        CanonicalCofactorGroup, annotation_from_verified_3d_code,
+        canonical_cofactor_chemical_group, upsert_cofactor_annotation_canonical,
+    };
+    use crate::dto::CofactorProvenance;
+    use pvault_core::types::CofactorCode;
+
+    // Every active ProstheticMetalOrRedox CCD code whose chemical species appears in the EB
+    // canonical label set maps to the exact same CanonicalCofactorGroup and supersedes Motif1d.
+    let pairs: &[(&str, &str, CanonicalCofactorGroup)] = &[
+        ("HEM", "Heme (b-type)", CanonicalCofactorGroup::Heme),
+        ("HEC", "Heme c", CanonicalCofactorGroup::Heme),
+        ("SRM", "Siroheme (SRM)", CanonicalCofactorGroup::Heme),
+        ("SF4", "4Fe-4S cluster", CanonicalCofactorGroup::IronSulfur),
+        ("FES", "2Fe-2S cluster", CanonicalCofactorGroup::IronSulfur),
+        ("F3S", "3Fe-4S cluster", CanonicalCofactorGroup::IronSulfur),
+        ("ZN", "Zn2+", CanonicalCofactorGroup::Zinc),
+        ("FE", "Fe2+", CanonicalCofactorGroup::Iron),
+        ("FE2", "Fe2+", CanonicalCofactorGroup::Iron),
+        ("CU", "Cu2+", CanonicalCofactorGroup::Copper),
+        ("CO", "Co2+ (Cobalt)", CanonicalCofactorGroup::Cobalt),
+        ("FAD", "FAD", CanonicalCofactorGroup::Flavin),
+        ("FMN", "FMN", CanonicalCofactorGroup::Flavin),
+        (
+            "PLP",
+            "PLP (Pyridoxal 5'-phosphate)",
+            CanonicalCofactorGroup::Plp,
+        ),
+        (
+            "TPP",
+            "TPP (Thiamine pyrophosphate)",
+            CanonicalCofactorGroup::Thiamine,
+        ),
+        ("BTN", "Biotin (BTN)", CanonicalCofactorGroup::Biotin),
+        ("B12", "Cobalamin (B12)", CanonicalCofactorGroup::Cobalamin),
+        (
+            "MGD",
+            "Molybdopterin",
+            CanonicalCofactorGroup::Molybdopterin,
+        ),
+        (
+            "MCD",
+            "Molybdopterin",
+            CanonicalCofactorGroup::Molybdopterin,
+        ),
+        (
+            "MCN",
+            "Molybdopterin",
+            CanonicalCofactorGroup::Molybdopterin,
+        ),
+        ("PQQ", "PQQ", CanonicalCofactorGroup::Pqq),
+        (
+            "H4B",
+            "Tetrahydrobiopterin",
+            CanonicalCofactorGroup::Tetrahydrobiopterin,
+        ),
+        (
+            "THB",
+            "Tetrahydrobiopterin",
+            CanonicalCofactorGroup::Tetrahydrobiopterin,
+        ),
+        (
+            "PNS",
+            "Phosphopantetheine",
+            CanonicalCofactorGroup::Phosphopantetheine,
+        ),
+    ];
+    for &(ccd, eb_label, expected_group) in pairs {
+        let code = CofactorCode::from_ascii_trimmed(ccd).expect(ccd);
+        assert_eq!(
+            code.classify_cofactor(),
+            Some(CofactorClass::ProstheticMetalOrRedox),
+            "{ccd} must classify as ProstheticMetalOrRedox"
+        );
+        assert_eq!(
+            canonical_cofactor_chemical_group(ccd, CofactorClass::ProstheticMetalOrRedox),
+            Some(expected_group)
+        );
+        assert_eq!(
+            canonical_cofactor_chemical_group(eb_label, CofactorClass::ProstheticMetalOrRedox),
+            Some(expected_group)
+        );
+        // Verify PdbHolo supersedes Motif1d without leaving duplicates
+        let mut cofs = vec![CofactorAnnotationDto {
+            label: eb_label.to_owned(),
+            cofactor_class: CofactorClass::ProstheticMetalOrRedox,
+            provenance: CofactorProvenance::Motif1d,
+            verified_3d: false,
+            chain_ids: Vec::new(),
+        }];
+        let holo = annotation_from_verified_3d_code(code).expect("holo ann");
+        upsert_cofactor_annotation_canonical(&mut cofs, holo);
+        assert_eq!(cofs.len(), 1, "Duplicate row left for {ccd} vs {eb_label}");
+        assert_eq!(cofs[0].label, ccd);
+        assert_eq!(cofs[0].provenance, CofactorProvenance::PdbHolo);
+    }
+}
+
+fn build_unpaired_cys_gsh_fixture() -> (
+    Vec<Residue>,
+    pvault_query::service::discovery::PrecomputedCluster3d,
+) {
+    let mut seq = parse_res(&"A".repeat(40));
+    seq[9] = Residue::E;
+    seq[10] = Residue::C;
+    seq[11] = Residue::K;
+    let mut atoms: Vec<pvault_3d::nerf::BackboneResidueAtoms> = (0..40)
+        .map(|i| {
+            #[expect(clippy::cast_precision_loss, reason = "i < 40")]
+            place_atom_with_cb([(i as f32) * 18.0, 0.0, 0.0])
+        })
+        .collect();
+    atoms[10].cb = [atoms[9].cb[0] + 4.0, 0.0, 0.0];
+    atoms[11].cb = [atoms[9].cb[0] + 5.0, 2.0, 0.0];
+
+    let mut p3d_ctx = build_synthetic_precomputed_3d(&seq, atoms, None);
+    p3d_ctx.resolved_3d.structure_source = Some(StructureSource::WwPdb);
+    p3d_ctx.resolved_3d.bound_cofactors =
+        vec![pvault_core::types::CofactorCode::from_ascii_const(b"GSH")];
+    p3d_ctx.resolved_3d.cofactor_contact_positions = vec![9, 10, 11];
+    (seq, p3d_ctx)
+}
+
+#[test]
+fn cmm3_stage1_gsh_redox_buffer_guard_unit() {
+    use crate::chain_eval::holo_propagate::{
+        GshExperimentalOccupancy, GshRedoxGuard, SecretoryRedoxContext,
+        validate_holo_chain_cofactors_with_gsh_guard,
+    };
+
+    let (seq, p3d_ctx) = build_unpaired_cys_gsh_fixture();
+    // 1. OxidizingSecretory + SparseObserved -> unpaired-Cys GSH adduct REJECTED
+    let rejected = validate_holo_chain_cofactors_with_gsh_guard(
+        &p3d_ctx,
+        &seq,
+        false,
+        GshRedoxGuard {
+            redox_ctx: SecretoryRedoxContext::OxidizingSecretory,
+            occupancy: GshExperimentalOccupancy::SparseObserved,
+        },
+    );
+    assert!(rejected.verified_cofactors.is_empty());
+
+    // 2. ReducingIntracellular + SparseObserved -> intracellular GST GSH PRESERVED
+    let intra = validate_holo_chain_cofactors_with_gsh_guard(
+        &p3d_ctx,
+        &seq,
+        false,
+        GshRedoxGuard {
+            redox_ctx: SecretoryRedoxContext::ReducingIntracellular,
+            occupancy: GshExperimentalOccupancy::SparseObserved,
+        },
+    );
+    assert!(intra.verified_cofactors.iter().any(|c| c.as_str() == "GSH"));
+
+    // 3. OxidizingSecretory + UnverifiableOrRecurrent (>=3 PDBs or join miss) -> PRESERVED
+    let recurrent = validate_holo_chain_cofactors_with_gsh_guard(
+        &p3d_ctx,
+        &seq,
+        false,
+        GshRedoxGuard {
+            redox_ctx: SecretoryRedoxContext::OxidizingSecretory,
+            occupancy: GshExperimentalOccupancy::UnverifiableOrRecurrent,
+        },
+    );
+    assert!(
+        recurrent
+            .verified_cofactors
+            .iter()
+            .any(|c| c.as_str() == "GSH")
+    );
+}
+
+#[test]
+fn cmm3_stage1_gsh_occupancy_fail_safe_join_miss() {
+    use crate::chain_eval::holo_propagate::{
+        AccessionHoloConsensusCache, CanonicalDomainSpan, GshExperimentalOccupancy,
+    };
+
+    let (seq, mut p3d_ctx) = build_unpaired_cys_gsh_fixture();
+    let tmp = tempfile::tempdir().expect("gsh occ tmp");
+    let p3d_path = tmp.path().join("gsh_occ.p3d");
+    let mut pw = StructureVaultWriter::new();
+    for (idx, (acc, sec)) in [
+        ("1KCG_C", "Q9BZM4"),
+        ("2REC_A", "P88888"),
+        ("2REC_B", "P88888"),
+        ("3REC_A", "P88888"),
+        ("4REC_A", "P88888"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut chain = make_experimental_pdb_chain(
+            &seq,
+            &p3d_ctx.atoms0,
+            Vec::new(),
+            u16::try_from(seq.len()).expect("len"),
+        );
+        chain.accession = acc.to_owned();
+        chain.secondary_accession = Some(sec.to_owned());
+        chain.bound_cofactors = vec![pvault_core::types::CofactorCode::from_ascii_const(b"GSH")];
+        chain.cofactor_contact_positions = vec![9, 10, 11];
+        pw.add_chain(chain)
+            .unwrap_or_else(|e| panic!("chain {idx}: {e}"));
+    }
+    pw.finish(&p3d_path).expect("finish p3d");
+    let p3d = StructureVaultReader::open(LocalP3dMmapStorage::open(&p3d_path).expect("mmap"))
+        .expect("open p3d");
+    let span = CanonicalDomainSpan {
+        start: 0,
+        len: u16::try_from(seq.len()).expect("len"),
+    };
+
+    p3d_ctx.resolved_3d.secondary_accession = Some("Q9BZM4".to_owned());
+    let mut cache_sparse = AccessionHoloConsensusCache::new(Some(&p3d_ctx), None);
+    assert_eq!(
+        cache_sparse.classify_gsh_occupancy_for_span(&p3d, span),
+        GshExperimentalOccupancy::SparseObserved
+    );
+
+    p3d_ctx.resolved_3d.secondary_accession = Some("P88888".to_owned());
+    let mut cache_rec = AccessionHoloConsensusCache::new(Some(&p3d_ctx), None);
+    assert_eq!(
+        cache_rec.classify_gsh_occupancy_for_span(&p3d, span),
+        GshExperimentalOccupancy::UnverifiableOrRecurrent
+    );
+
+    p3d_ctx.resolved_3d.secondary_accession = Some("UNINDEXED_ACC".to_owned());
+    let mut cache_miss = AccessionHoloConsensusCache::new(Some(&p3d_ctx), None);
+    assert_eq!(
+        cache_miss.classify_gsh_occupancy_for_span(&p3d, span),
+        GshExperimentalOccupancy::UnverifiableOrRecurrent
+    );
+}
+
+#[test]
+fn cmm3_stage1_gsh_guard_cassette_invariance_and_unlocalized_curated_sp() {
+    // Non-canonical N-terminus (von Heijne predicts NO SP), curated Swiss-Prot FT SIGNAL = true
+    // with cleavage_end: None (unlocalized curated SP), plus a 1-entry PDB carrying unpaired-Cys GSH.
+    let cargo_seq_str = format!("MEEDKTSPGQ{}ECKA{}", &KRAS_188[10..40], &KRAS_188[44..100]);
+    let cargo_res = parse_res(&cargo_seq_str);
+    let cys_pos0 = cargo_seq_str.find("ECKA").expect("ECKA") + 1;
+    let atoms = synthesize_compact_globular_backbone(&cargo_res);
+
+    let tmp = tempfile::tempdir().expect("cmm3 e2e tmp");
+    let reader = build_curated_sp_test_vault(
+        tmp.path(),
+        &[(
+            "Q9TEST",
+            "Secreted curated SP unpaired Cys GSH",
+            &cargo_res,
+            true,
+        )],
+    );
+    let p3d_path = tmp.path().join("cmm3.p3d");
+    let mut pw = StructureVaultWriter::new();
+    let mut chain = make_experimental_pdb_chain(
+        &cargo_res,
+        &atoms,
+        Vec::new(),
+        u16::try_from(cargo_res.len()).expect("len"),
+    );
+    chain.accession = "1KCG_C".to_owned();
+    chain.secondary_accession = Some("Q9TEST".to_owned());
+    chain.bound_cofactors = vec![pvault_core::types::CofactorCode::from_ascii_const(b"GSH")];
+    chain.cofactor_contact_positions = vec![
+        u16::try_from(cys_pos0 - 1).expect("p-1"),
+        u16::try_from(cys_pos0).expect("p"),
+        u16::try_from(cys_pos0 + 1).expect("p+1"),
+    ];
+    pw.add_chain(chain).expect("add chain");
+    pw.finish(&p3d_path).expect("finish p3d");
+    let p3d = Arc::new(
+        StructureVaultReader::open(LocalP3dMmapStorage::open(&p3d_path).expect("mmap"))
+            .expect("open p3d"),
+    );
+    let svc = VaultService::new(reader).with_structure_vault(p3d);
+
+    // 1. Bare cargo with unlocalized curated SP -> GSH adduct demoted!
+    let rep_bare = svc
+        .audit_construct(&ConstructAuditQuery::new(&format!(
+            ">Q9TEST\n{cargo_seq_str}"
+        )))
+        .expect("bare audit");
+    assert!(
+        !rep_bare.cofactors.iter().any(|c| c.label == "GSH"),
+        "Unlocalized curated SP must activate Stage-1 GSH guard: {:?}",
+        rep_bare.cofactors
+    );
+
+    // 2. N-terminal His6-TEV cassette prefix (INV-W4C-CARGO-NORM-1) -> identical GSH demotion!
+    let tagged_seq = format!("MHHHHHHSSGENLYFQG{cargo_seq_str}");
+    let rep_tagged = svc
+        .audit_construct(&ConstructAuditQuery::new(&format!(
+            ">Q9TEST_TAG\n{tagged_seq}"
+        )))
+        .expect("tagged audit");
+    assert!(
+        !rep_tagged.cofactors.iter().any(|c| c.label == "GSH"),
+        "His6-TEV cassette must preserve cargo-frame Stage-1 GSH guard: {:?}",
+        rep_tagged.cofactors
+    );
+}

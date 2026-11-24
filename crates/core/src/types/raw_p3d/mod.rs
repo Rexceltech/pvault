@@ -19,7 +19,7 @@ pub use self::biolip2::{
     WATER_AND_UNKNOWN_CCD_CODES, classify_cofactor_hint,
 };
 pub use self::pfam_cofactors::{
-    PFAM_CYTOCHROME_C_FAMILIES, PFAM_OBLIGATE_COFACTOR_FAMILIES,
+    CofactorEvidenceClass, PFAM_CYTOCHROME_C_FAMILIES, PFAM_OBLIGATE_COFACTOR_FAMILIES,
     PFAM_OUTER_MEMBRANE_BETA_BARREL_FAMILIES, PfamObligateCofactor, is_pfam_cytochrome_c_family,
     is_pfam_outer_membrane_beta_barrel, lookup_pfam_obligate_cofactor,
 };

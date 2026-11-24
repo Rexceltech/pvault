@@ -849,6 +849,7 @@ struct CompositeWindowEvalShared<'a> {
     full_dipole_mask: &'a [bool],
     full_sp_tm_mask: &'a [bool],
     bounds: ChainSpanBounds,
+    parent_redox_ctx: crate::chain_eval::holo_propagate::SecretoryRedoxContext,
     collect_raw_tail: bool,
 }
 
@@ -1015,6 +1016,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         afdb_disorder_3d: Option<&PrecomputedCluster3d>,
         win_slice: &[Residue],
         win_s0: usize,
+        parent_redox_ctx: crate::chain_eval::holo_propagate::SecretoryRedoxContext,
         acc: &mut CompositeWindowAccumulators,
     ) -> Vec<usize> {
         let holo = self.resolve_validated_chain_holo_cofactors(
@@ -1022,6 +1024,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             Some(p3d),
             afdb_disorder_3d,
             &[],
+            parent_redox_ctx,
         );
         for code in holo.verified_cofactors {
             if !acc.verified_3d_cofactors.contains(&code) {
@@ -1089,8 +1092,14 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let p3d = dom.p3d.as_ref();
         let afdb_disorder = dom.afdb_disorder_3d.as_ref().map(Domain3dRef::as_ref);
 
-        let propagated_metal_cys =
-            self.merge_window_holo_cofactors(p3d, afdb_disorder, win_slice, win_s0, acc);
+        let propagated_metal_cys = self.merge_window_holo_cofactors(
+            p3d,
+            afdb_disorder,
+            win_slice,
+            win_s0,
+            shared.parent_redox_ctx,
+            acc,
+        );
 
         let win_metal_prep = build_window_3d_metal_masks_and_atom_seq(
             p3d,
@@ -1297,6 +1306,14 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             inp.query.intent,
             inp.cleavage_opts,
         );
+        let parent_has_sp = inp.active_crop.signal_peptide_cleavage_pos.is_some()
+            || matches!(
+                inp.cleavage_opts.sp_override,
+                SignalPeptideOverride::Curated {
+                    has_signal_peptide: true,
+                    ..
+                }
+            );
         let shared = CompositeWindowEvalShared {
             construct_residues,
             spine: inp.spine,
@@ -1304,6 +1321,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             full_dipole_mask: &full_dipole_mask,
             full_sp_tm_mask: &full_sp_tm_mask,
             bounds,
+            parent_redox_ctx:
+                crate::chain_eval::holo_propagate::SecretoryRedoxContext::from_has_signal_peptide(
+                    parent_has_sp,
+                ),
             collect_raw_tail: inp.active_crop.crop_applied
                 && inp.query.intent != ConstructCompartmentIntent::Membrane
                 && !inp.active_crop.has_any_transmembrane_span(),
