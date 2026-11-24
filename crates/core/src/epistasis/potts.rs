@@ -663,10 +663,18 @@ impl PottsDirectCouplingModel {
                     }
                     return self.double_mutant_cycle_delta_j_slots(u0, w0, m0, u1, w1, m1);
                 }
-                // Exact O(d * R) bilinear identity with zero heap allocation (`r_dim <= 1025`):
+                // Exact O(d * R) bilinear identity with zero heap allocation on the hot path
+                // (`r_dim <= 1025`) and exact heap fallback when `r_dim > 1025` (zero truncation):
                 // sum_{p < q} <delta_p, delta_q> = 0.5 * (||sum_p delta_p||^2 - sum_p ||delta_p||^2).
-                let r_len = (*r_dim).min(MAX_EPISTASIS_SAMPLED_ROWS + 1);
-                let mut sum_delta = [0.0f64; MAX_EPISTASIS_SAMPLED_ROWS + 1];
+                let r_len = *r_dim;
+                let mut stack_buf = [0.0f64; MAX_EPISTASIS_SAMPLED_ROWS + 1];
+                let mut heap_buf = Vec::new();
+                let sum_delta: &mut [f64] = if r_len <= stack_buf.len() {
+                    &mut stack_buf[..r_len]
+                } else {
+                    heap_buf.resize(r_len, 0.0);
+                    &mut heap_buf
+                };
                 let mut sum_norm_sq = 0.0f64;
                 for &(slot, wa, ma) in active_muts {
                     if wa == ma {
@@ -679,13 +687,15 @@ impl PottsDirectCouplingModel {
                     }
                     let m_row = &yt_zs[rm * *r_stride..rm * *r_stride + r_len];
                     let w_row = &yt_zs[rw * *r_stride..rw * *r_stride + r_len];
-                    for r in 0..r_len {
-                        let d = f64::from(m_row[r]) - f64::from(w_row[r]);
-                        sum_delta[r] += d;
+                    for ((dst, &m_val), &w_val) in
+                        sum_delta.iter_mut().zip(m_row.iter()).zip(w_row.iter())
+                    {
+                        let d = f64::from(m_val) - f64::from(w_val);
+                        *dst += d;
                         sum_norm_sq += d * d;
                     }
                 }
-                let total_norm_sq = dot_f64(&sum_delta[..r_len], &sum_delta[..r_len]);
+                let total_norm_sq = dot_f64(sum_delta, sum_delta);
                 let out = (0.5 * (total_norm_sq - sum_norm_sq)) as f32;
                 if out.is_finite() { out } else { 0.0 }
             }
@@ -3210,5 +3220,98 @@ mod potts_unit_tests {
             top_pairs.contains(&(0, 4)) && top_pairs.contains(&(4, 8)),
             "K=256 Markov chain direct contacts must rank in top-4, got {top_pairs:?}"
         );
+    }
+
+    #[test]
+    fn test_potts_factored_multi_mutant_delta_j_no_truncation_above_1024_unique_rows() {
+        // Construct 1,100 guaranteed-unique rows over K = 6 columns so DualWoodbury produces
+        // r_dim = 1,101 > MAX_EPISTASIS_SAMPLED_ROWS + 1 (1,025), exercising the exact heap
+        // fallback path without truncating basis dimensions 1025..r_dim.
+        let n_rows = 1_100usize;
+        let c_len = 6usize;
+        let mut flat = vec![0u8; n_rows * c_len];
+        for r in 0..n_rows {
+            let row = &mut flat[r * c_len..(r + 1) * c_len];
+            row[0] = u8::try_from(r % 20).expect("mod 20");
+            row[1] = u8::try_from((r / 20) % 20).expect("mod 20");
+            row[2] = u8::try_from((r / 400) % 20).expect("mod 20");
+            // Strongly correlate cols 3..6 with cols 0..3 so J_ij couplings are non-trivial.
+            row[3] = (row[0] + row[1]) % 20;
+            row[4] = (row[1] + row[2] + 3) % 20;
+            row[5] = (row[0] + row[2] + 7) % 20;
+        }
+        let dual = solve_potts_from_flat_msa(
+            &flat,
+            n_rows,
+            c_len,
+            256.0,
+            PottsSolverConfig {
+                pseudocount_lambda: 0.5,
+                max_active_cols: MAX_POTTS_ACTIVE_COLS,
+                backend: PottsSolverBackend::ForceDualWoodbury,
+                column_scope: PottsColumnScope::FullOccupancyFiltered,
+            },
+        )
+        .model
+        .expect("dual model");
+        let primal = solve_potts_from_flat_msa(
+            &flat,
+            n_rows,
+            c_len,
+            256.0,
+            PottsSolverConfig {
+                pseudocount_lambda: 0.5,
+                max_active_cols: MAX_POTTS_ACTIVE_COLS,
+                backend: PottsSolverBackend::ForcePrimalCholesky,
+                column_scope: PottsColumnScope::FullOccupancyFiltered,
+            },
+        )
+        .model
+        .expect("primal model");
+        match &dual.storage {
+            PottsCouplingStorage::FactoredWoodbury { r_dim, .. } => {
+                assert_eq!(*r_dim, n_rows + 1, "expected all 1100 unique rows + 1");
+            }
+            PottsCouplingStorage::DenseUpper(_) => panic!("expected FactoredWoodbury storage"),
+        }
+
+        let wt_at_col: Vec<Option<Residue>> = (0..c_len)
+            .map(|c| Some(Residue::ALL[usize::from(flat[c])]))
+            .collect();
+        let wt_dual = dual.prepare_wt_context(&wt_at_col);
+        let wt_primal = primal.prepare_wt_context(&wt_at_col);
+        let muts: Vec<(usize, Residue, Residue)> = (0..4)
+            .map(|c| {
+                let w = wt_at_col[c].expect("wt");
+                (c, w, Residue::ALL[(w.as_usize() + 5) % 20])
+            })
+            .collect();
+        for d in [3usize, 4usize] {
+            let slice = &muts[..d];
+            let dj_dual = dual.multi_mutant_delta_j(slice);
+            let dj_primal = primal.multi_mutant_delta_j(slice);
+            let mut dj_pairs_sum = 0.0f32;
+            for p in 0..d {
+                for q in (p + 1)..d {
+                    let (ci, wi, mi) = slice[p];
+                    let (cj, wj, mj) = slice[q];
+                    dj_pairs_sum += dual.double_mutant_cycle_delta_j(ci, wi, mi, cj, wj, mj);
+                }
+            }
+            assert!(
+                (dj_dual - dj_pairs_sum).abs() < 1e-5,
+                "d={d}: multi_mutant_delta_j ({dj_dual}) diverged from pairwise sum ({dj_pairs_sum})"
+            );
+            assert!(
+                (dj_dual - dj_primal).abs() < 1e-5,
+                "d={d}: Dual ({dj_dual}) diverged from Primal ({dj_primal})"
+            );
+            let dh_dual = wt_dual.delta_h_nats_from_col_mutations(&dual, slice);
+            let dh_primal = wt_primal.delta_h_nats_from_col_mutations(&primal, slice);
+            assert!(
+                (dh_dual - dh_primal).abs() < 1e-5,
+                "d={d}: Dual delta_h ({dh_dual}) diverged from Primal ({dh_primal})"
+            );
+        }
     }
 }
