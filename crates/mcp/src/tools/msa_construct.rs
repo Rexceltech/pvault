@@ -22,7 +22,7 @@ use pvault_query::reader::{
     MsaHeaderFormat, MsaProjectionMode, MsaSubsamplingMode, VaultExportExt,
     parse_labeled_construct_sequence,
 };
-use pvault_query::service::VaultService;
+use pvault_query::service::{AuditRequestSelector, VaultService, parse_audit_request_selector};
 use pvault_storage::backend::VaultStorage;
 use roaring::RoaringBitmap;
 use serde_json::{Value, json};
@@ -44,6 +44,7 @@ struct MsaMaterializeContext<'a, S: VaultStorage> {
 
 struct EvaluateTargetSpec<'a> {
     params: &'a EvaluateConstructParams,
+    selector: &'a AuditRequestSelector,
     fasta_or_seq: &'a str,
     chain_count: usize,
     has_suite_req: bool,
@@ -374,6 +375,9 @@ impl<S: VaultStorage> McpServer<S> {
         req_id: &Value,
     ) -> anyhow::Result<Value> {
         let params: EvaluateConstructParams = serde_json::from_value(args.clone())?;
+        let selector =
+            parse_audit_request_selector(params.cluster_id, params.family_name.as_deref())?;
+        let intent = params.resolve_intent()?;
         let validated_batch_seqs = params.validate_construct_seqs()?;
         let fasta_or_seq = params.resolve_fasta_or_seq()?;
         let max_active_cols = params.resolve_max_active_cols()?;
@@ -389,6 +393,7 @@ impl<S: VaultStorage> McpServer<S> {
 
         let target = self.resolve_evaluate_construct_target(&EvaluateTargetSpec {
             params: &params,
+            selector: &selector,
             fasta_or_seq,
             chain_count,
             has_suite_req: has_batch || has_dms,
@@ -406,7 +411,7 @@ impl<S: VaultStorage> McpServer<S> {
             vault_name: Some(target.vault_name.as_str()),
             cluster_selector: target.explicit_cid.map(ClusterSelector::ById),
             candidate_seqs: target.where_bm.as_ref(),
-            intent: params.resolve_intent(),
+            intent,
             pairing_strategy: params.resolve_pairing_strategy(),
             pass_mode: HomologSearchPassMode::TwoPassAdaptive,
             max_active_cols,
@@ -440,14 +445,15 @@ impl<S: VaultStorage> McpServer<S> {
             resp.download_url = download_url;
             resp.truncate_dms_for_inline(inline_top_k);
         } else if self.is_remote_http_transport() {
-            // INV-P0-4-REMOTE-MCP-DOWNLOAD-URL: when remote HTTP MCP omits `output_path`,
-            // preserve zero overhead on small uncompacted payloads, and auto-mint a `download_url`
-            // from the full pre-compaction JSON whenever Stage 0 strips sequences/headers or
-            // Stages 1-4 compact fields/diagnostics/chains to fit `< 16,384 B` (`INV-5.1`).
+            // INV-P0-4-REMOTE-MCP-DOWNLOAD-URL & INV-LANE1C-WIRE-DIET-3: when remote HTTP MCP
+            // omits `output_path`, preserve zero sink overhead on small uncompacted payloads
+            // (with Stage-0 `charge_curve_ph55_95` stripped on the inline wire), and auto-mint
+            // a `download_url` from the full pre-compaction JSON (with 17-point titration curves
+            // intact) whenever Stage 0 strips sequences/headers or Stages 1-4 compact fields.
             if !resp.has_stage0_strippable_payload()
-                && let Some(uncompacted) = resp.try_fit_uncompacted_for_id(req_id)?
+                && let Some(dieted_inline) = resp.try_fit_stage0_diet_for_id(req_id)?
             {
-                return Ok(uncompacted);
+                return Ok(dieted_inline);
             }
             let full_bytes = serde_json::to_vec_pretty(&resp)?;
             let exported_bytes = full_bytes.len();
@@ -459,16 +465,38 @@ impl<S: VaultStorage> McpServer<S> {
         compact_evaluate_construct_for_id(&mut resp, req_id)
     }
 
+    fn resolve_explicit_selector_target(
+        &self,
+        params: &EvaluateConstructParams,
+        cluster_id: Option<u32>,
+        family_name: Option<&str>,
+        seq_hint: Option<&str>,
+    ) -> anyhow::Result<ResolvedEvaluateTarget<S>> {
+        let (vault_name, svc, resolved_cid) = self.resolve_construct_vault_and_cluster(
+            params.vault.as_deref(),
+            cluster_id,
+            family_name,
+            seq_hint,
+            params.where_clause.as_deref(),
+        )?;
+        let where_bm = self.resolve_optional_where_bitmap(
+            params.where_clause.as_deref(),
+            &svc,
+            Some(vault_name.as_str()),
+        )?;
+        Ok(ResolvedEvaluateTarget {
+            vault_name,
+            svc,
+            explicit_cid: Some(resolved_cid),
+            where_bm,
+        })
+    }
+
     fn resolve_evaluate_construct_target(
         &self,
         spec: &EvaluateTargetSpec<'_>,
     ) -> anyhow::Result<ResolvedEvaluateTarget<S>> {
         let params = spec.params;
-        let has_explicit_cluster = params.cluster_id.is_some()
-            || params
-                .family_name
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty());
         let has_where = params
             .where_clause
             .as_deref()
@@ -478,25 +506,24 @@ impl<S: VaultStorage> McpServer<S> {
             .then_some(spec.fasta_or_seq)
             .or(clean_batch_seed.as_deref());
 
-        if has_explicit_cluster {
-            let (vault_name, svc, cid) = self.resolve_construct_vault_and_cluster(
-                params.vault.as_deref(),
-                params.cluster_id,
-                params.family_name.as_deref(),
-                seq_hint,
-                params.where_clause.as_deref(),
-            )?;
-            let where_bm = self.resolve_optional_where_bitmap(
-                params.where_clause.as_deref(),
-                &svc,
-                Some(vault_name.as_str()),
-            )?;
-            return Ok(ResolvedEvaluateTarget {
-                vault_name,
-                svc,
-                explicit_cid: Some(cid),
-                where_bm,
-            });
+        match spec.selector {
+            AuditRequestSelector::ClusterId(cid) => {
+                return self.resolve_explicit_selector_target(
+                    params,
+                    Some(cid.get()),
+                    None,
+                    seq_hint,
+                );
+            }
+            AuditRequestSelector::FamilyName(fam) => {
+                return self.resolve_explicit_selector_target(
+                    params,
+                    None,
+                    Some(fam.as_str()),
+                    seq_hint,
+                );
+            }
+            AuditRequestSelector::Auto => {}
         }
 
         if spec.chain_count >= 2 || has_where {

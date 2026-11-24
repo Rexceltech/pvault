@@ -34,6 +34,11 @@ pub(super) fn build_cli_audit_report_and_json(
         "--max-active-cols must be in 2..=64 (got {})",
         args.max_active_cols
     );
+    anyhow::ensure!(
+        (1..=64).contains(&args.top_k),
+        "--top-k must be in 1..=64 (got {})",
+        args.top_k
+    );
 
     let service = open_vault_service(&args.vault, explicit_p3d)?;
     let vault_label = args.vault.display().to_string();
@@ -56,7 +61,7 @@ pub(super) fn build_cli_audit_report_and_json(
         "Provide --cluster-id, --family, --construct-seq, --fasta, or --batch-fasta"
     );
 
-    let inline_top_k = args.top_k.clamp(1, 64);
+    let inline_top_k = args.top_k;
     let dms_top_k = (args.output.is_some() && dms_span.is_some())
         .then_some(usize::from(MAX_DMS_WINDOW_COLS) * 19);
 
@@ -106,23 +111,19 @@ fn resolve_cli_audit_explicit_cluster<S: pvault_storage::backend::VaultStorage>(
     args: &crate::AuditArgs,
     service: &VaultService<S>,
 ) -> anyhow::Result<Option<ClusterId>> {
-    match (args.cluster_id, args.family.as_deref()) {
-        (Some(raw), None) => {
-            let cid =
-                ClusterId::new(raw).ok_or_else(|| anyhow::anyhow!("Invalid cluster_id {raw}"))?;
-            Ok(Some(
-                service
-                    .reader()
-                    .resolve_cluster(ClusterSelector::ById(cid))?,
-            ))
-        }
-        (None, Some(fam)) => Ok(Some(
+    use pvault_query::service::{AuditRequestSelector, parse_audit_request_selector};
+    match parse_audit_request_selector(args.cluster_id, args.family.as_deref())? {
+        AuditRequestSelector::ClusterId(cid) => Ok(Some(
             service
                 .reader()
-                .resolve_cluster(ClusterSelector::ByFamily(fam))?,
+                .resolve_cluster(ClusterSelector::ById(cid))?,
         )),
-        (None, None) => Ok(None),
-        (Some(_), Some(_)) => anyhow::bail!("Specify either --cluster-id or --family, not both"),
+        AuditRequestSelector::FamilyName(fam) => Ok(Some(
+            service
+                .reader()
+                .resolve_cluster(ClusterSelector::ByFamily(&fam))?,
+        )),
+        AuditRequestSelector::Auto => Ok(None),
     }
 }
 
@@ -1115,6 +1116,49 @@ mod tests {
             assert!(
                 text.contains(code),
                 "Expected Wave 4 diagnostic code {code} in CLI output: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn cli_audit_rejects_conflicting_cluster_and_family_and_out_of_range_top_k() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let vault_path = tmp.path().join("cli_conflict.pvault");
+        let sto = concat!(
+            "# STOCKHOLM 1.0\n",
+            "#=GF ID ConflictFam\n",
+            "#=GF AC PF00001.1\n",
+            "P12345.1/1-20 ACDEFGHIKLMNPQRSTVWY\n",
+            "//\n"
+        );
+        let mut writer =
+            pvault_storage::writer::VaultWriter::new(pvault_core::types::TopologyMode::Monolithic);
+        pvault_ingest::stockholm::parse_stockholm_stream(
+            std::io::Cursor::new(sto.as_bytes()),
+            |c| writer.add_cluster(c),
+        )
+        .expect("parse sto");
+        writer.finish(&vault_path).expect("finish vault");
+
+        let mut args_conflict = make_minimal_audit_args();
+        args_conflict.vault = vault_path;
+        args_conflict.cluster_id = Some(0);
+        args_conflict.family = Some("PF00001.1".to_owned());
+        let err = build_cli_audit_report_and_json(&args_conflict, None)
+            .expect_err("CLI audit must reject conflicting --cluster-id and --family");
+        assert_eq!(
+            err.to_string(),
+            "Specify either cluster_id or family_name, not both"
+        );
+
+        for bad_top_k in [0usize, 65usize] {
+            let mut args_bad_topk = make_minimal_audit_args();
+            args_bad_topk.top_k = bad_top_k;
+            let err_topk = build_cli_audit_report_and_json(&args_bad_topk, None)
+                .expect_err("out-of-range --top-k must fail closed");
+            assert!(
+                err_topk.to_string().contains("--top-k must be in 1..=64"),
+                "unexpected --top-k error: {err_topk}"
             );
         }
     }

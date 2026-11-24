@@ -66,6 +66,30 @@ pub fn parse_audit_request_selector(
     }
 }
 
+/// Strictly parses an optional construct expression compartment `intent` string across MCP and REST:
+/// - `None` or whitespace-only defaults to [`pvault_core::biophysics::ConstructCompartmentIntent::Cytosolic`].
+/// - Accepts only `"cytosolic"`, `"secreted"`, or `"membrane"` (ASCII case-insensitive).
+/// - Fails closed on any unknown string or legacy alias (e.g. `"extracellular"`).
+pub fn parse_strict_compartment_intent(
+    raw: Option<&str>,
+) -> anyhow::Result<pvault_core::biophysics::ConstructCompartmentIntent> {
+    use pvault_core::biophysics::ConstructCompartmentIntent;
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(ConstructCompartmentIntent::Cytosolic);
+    };
+    if trimmed.eq_ignore_ascii_case("cytosolic") {
+        Ok(ConstructCompartmentIntent::Cytosolic)
+    } else if trimmed.eq_ignore_ascii_case("secreted") {
+        Ok(ConstructCompartmentIntent::Secreted)
+    } else if trimmed.eq_ignore_ascii_case("membrane") {
+        Ok(ConstructCompartmentIntent::Membrane)
+    } else {
+        anyhow::bail!(
+            "Invalid intent '{trimmed}'; expected 'cytosolic', 'secreted', or 'membrane'"
+        );
+    }
+}
+
 /// Controls whether single-vault executions through [`VaultGroup`] (`ResolvedVaultTargets`)
 /// stamp `vault: Some(vault_name)` or preserve `vault: None` (`INV-VAULT-GROUP-ZERO-ALLOC-DEDUP-4`).
 #[repr(u8)]
@@ -587,25 +611,26 @@ impl<S: VaultStorage> ResolvedVaultTargets<S> {
         if self.targets.is_empty() {
             anyhow::bail!("No target vault resolved");
         }
-        let fam_clean = family_name.map(str::trim).filter(|s| !s.is_empty());
-        if let Some(fam) = fam_clean {
-            return self.resolve_construct_by_family(fam, handle_vault_hint);
+        match parse_audit_request_selector(cluster_id, family_name)? {
+            AuditRequestSelector::FamilyName(fam) => {
+                self.resolve_construct_by_family(&fam, handle_vault_hint)
+            }
+            AuditRequestSelector::ClusterId(cid) => {
+                let construct_residues: Vec<pvault_core::types::Residue> = construct_seq
+                    .map(pvault_core::epistasis::extract_construct_residues_clean)
+                    .unwrap_or_default();
+                self.resolve_construct_by_cluster_id(cid, &construct_residues, handle_vault_hint)
+            }
+            AuditRequestSelector::Auto => {
+                let construct_residues: Vec<pvault_core::types::Residue> = construct_seq
+                    .map(pvault_core::epistasis::extract_construct_residues_clean)
+                    .unwrap_or_default();
+                if !construct_residues.is_empty() {
+                    return self.auto_discover_construct_cluster(&construct_residues);
+                }
+                anyhow::bail!("Must provide cluster_id, family_name, or construct_seq")
+            }
         }
-        let construct_residues: Vec<pvault_core::types::Residue> = construct_seq
-            .map(pvault_core::epistasis::extract_construct_residues_clean)
-            .unwrap_or_default();
-
-        if let Some(raw_cid) = cluster_id {
-            return self.resolve_construct_by_numeric_id(
-                raw_cid,
-                &construct_residues,
-                handle_vault_hint,
-            );
-        }
-        if !construct_residues.is_empty() {
-            return self.auto_discover_construct_cluster(&construct_residues);
-        }
-        anyhow::bail!("Must provide cluster_id, family_name, or construct_seq")
     }
 
     fn resolve_construct_by_family(
@@ -636,15 +661,12 @@ impl<S: VaultStorage> ResolvedVaultTargets<S> {
         Ok((first_name.clone(), first_svc.clone(), cid))
     }
 
-    fn resolve_construct_by_numeric_id(
+    fn resolve_construct_by_cluster_id(
         &self,
-        raw_cid: u32,
+        cid: pvault_core::types::ClusterId,
         construct_residues: &[pvault_core::types::Residue],
         handle_vault_hint: Option<&str>,
     ) -> anyhow::Result<(String, VaultService<S>, pvault_core::types::ClusterId)> {
-        let cid = pvault_core::types::ClusterId::new(raw_cid)
-            .ok_or_else(|| anyhow::anyhow!("Invalid cluster_id {raw_cid}"))?;
-
         if let Some(hint) = handle_vault_hint
             && let Some((vname, svc)) = self.targets.iter().find(|(n, _)| n == hint)
             && svc.reader().cluster_meta(cid).is_some()
@@ -723,6 +745,8 @@ impl<S: VaultStorage> ResolvedVaultTargets<S> {
         &self,
         construct_residues: &[pvault_core::types::Residue],
     ) -> anyhow::Result<(String, VaultService<S>, pvault_core::types::ClusterId)> {
+        const MIN_AUTO_DISCOVER_DEEP_PCT_ID: u8 = 30;
+
         let query_str: String = construct_residues.iter().map(|r| r.to_char()).collect();
         let min_pct =
             pvault_core::types::Percentage::new(15).unwrap_or(pvault_core::types::Percentage::ZERO);
@@ -731,31 +755,40 @@ impl<S: VaultStorage> ResolvedVaultTargets<S> {
 
         let mut ordered_targets: SmallVec<[&(String, VaultService<S>); 4]> =
             self.targets.iter().collect();
-        ordered_targets.sort_by_key(|(vname, _)| Self::vault_curated_priority(vname));
+        ordered_targets
+            .sort_by_key(|(vname, _)| (Self::vault_curated_priority(vname), vname.as_str()));
 
         let mut best_hit: Option<AutoDiscoveredClusterHit<S>> = None;
         for (vname, svc) in ordered_targets {
             let is_env = Self::is_env_vault_name(vname);
-            if is_env && best_hit.is_some() {
+            if is_env && best_hit.as_ref().is_some_and(|b| b.key.is_deep_homolog) {
                 break;
             }
-            if let Ok(res) = svc.search_homologs(&query_str, min_pct, &filter, limit)
-                && let Some(top) = res.clusters.first()
-                && let Some(cid) = pvault_core::types::ClusterId::new(top.cluster_id)
-            {
-                let key = (
-                    u8::from(!is_env),
-                    top.pct_id_to_query,
-                    top.alignment_score,
-                    top.member_count,
-                );
-                if best_hit.as_ref().is_none_or(|b| key > b.key) {
-                    best_hit = Some(AutoDiscoveredClusterHit {
-                        key,
-                        vault_name: vname.clone(),
-                        service: svc.clone(),
-                        cluster_id: cid,
-                    });
+            let Ok(res) = svc.search_homologs(&query_str, min_pct, &filter, limit) else {
+                continue;
+            };
+            let curated_priority = Self::vault_curated_priority(vname);
+            for top in &res.clusters {
+                let Some(cid) = pvault_core::types::ClusterId::new(top.cluster_id) else {
+                    continue;
+                };
+                let key = AutoDiscoveredClusterRankKey {
+                    is_deep_homolog: top.member_count >= 2
+                        && top.pct_id_to_query >= MIN_AUTO_DISCOVER_DEEP_PCT_ID,
+                    is_curated: !is_env,
+                    pct_id_to_query: top.pct_id_to_query,
+                    alignment_score: top.alignment_score,
+                    member_count: top.member_count,
+                    curated_priority_tiebreak: std::cmp::Reverse(curated_priority),
+                };
+                let candidate = AutoDiscoveredClusterHit {
+                    key,
+                    vault_name: vname.clone(),
+                    service: svc.clone(),
+                    cluster_id: cid,
+                };
+                if best_hit.as_ref().is_none_or(|b| candidate.outranks(b)) {
+                    best_hit = Some(candidate);
                 }
             }
         }
@@ -799,11 +832,36 @@ struct DisambiguatedClusterRankKey {
     score: i32,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct AutoDiscoveredClusterRankKey {
+    is_deep_homolog: bool,
+    is_curated: bool,
+    pct_id_to_query: u8,
+    alignment_score: i32,
+    member_count: u32,
+    curated_priority_tiebreak: std::cmp::Reverse<u8>,
+}
+
 struct AutoDiscoveredClusterHit<S: VaultStorage> {
-    key: (u8, u8, i32, u32),
+    key: AutoDiscoveredClusterRankKey,
     vault_name: String,
     service: VaultService<S>,
     cluster_id: pvault_core::types::ClusterId,
+}
+
+impl<S: VaultStorage> AutoDiscoveredClusterHit<S> {
+    #[inline]
+    fn outranks(&self, other: &Self) -> bool {
+        (
+            self.key,
+            std::cmp::Reverse(self.vault_name.as_str()),
+            std::cmp::Reverse(self.cluster_id.get()),
+        ) > (
+            other.key,
+            std::cmp::Reverse(other.vault_name.as_str()),
+            std::cmp::Reverse(other.cluster_id.get()),
+        )
+    }
 }
 
 /// Shared multi-vault & group resolution catalog (`INV-VAULT-CATALOG-COHESION-5`).
@@ -1572,5 +1630,284 @@ mod tests {
                 "Specify either cluster_id or family_name, not both"
             );
         }
+    }
+
+    #[test]
+    fn test_parse_strict_compartment_intent_cases() {
+        use pvault_core::biophysics::ConstructCompartmentIntent;
+
+        assert_eq!(
+            parse_strict_compartment_intent(None).expect("None -> Cytosolic"),
+            ConstructCompartmentIntent::Cytosolic
+        );
+        assert_eq!(
+            parse_strict_compartment_intent(Some("   \t ")).expect("blank -> Cytosolic"),
+            ConstructCompartmentIntent::Cytosolic
+        );
+        assert_eq!(
+            parse_strict_compartment_intent(Some(" Cytosolic ")).expect("cytosolic"),
+            ConstructCompartmentIntent::Cytosolic
+        );
+        assert_eq!(
+            parse_strict_compartment_intent(Some("SECRETED")).expect("secreted"),
+            ConstructCompartmentIntent::Secreted
+        );
+        assert_eq!(
+            parse_strict_compartment_intent(Some("Membrane")).expect("membrane"),
+            ConstructCompartmentIntent::Membrane
+        );
+
+        for invalid in [
+            "extracellular",
+            "periplasmic",
+            "transmembrane",
+            "detergent",
+            "cytosol",
+            "bogus",
+        ] {
+            let err = parse_strict_compartment_intent(Some(invalid))
+                .expect_err("unknown intent or alias must fail closed");
+            assert!(
+                err.to_string().contains("Invalid intent"),
+                "unexpected error for {invalid}: {err}"
+            );
+        }
+    }
+
+    fn build_single_cluster_vault_from_members(
+        path: &std::path::Path,
+        fam_ac: &str,
+        members: &[(&str, &str)],
+    ) -> VaultService<LocalMmapStorage> {
+        use std::fmt::Write as _;
+        let mut sto = format!("# STOCKHOLM 1.0\n#=GF ID TestFam\n#=GF AC {fam_ac}\n");
+        for (acc, seq) in members {
+            let _ = writeln!(sto, "#=GS {acc}/1-{} OS Homo sapiens (OX=9606)", seq.len());
+        }
+        for (acc, seq) in members {
+            let _ = writeln!(sto, "{acc}/1-{} {seq}", seq.len());
+        }
+        sto.push_str("//\n");
+
+        let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))
+            .expect("parse synthetic stockholm");
+        writer.finish(path).expect("finish synthetic vault");
+        let reader = Arc::new(
+            VaultReader::open(LocalMmapStorage::open(path).expect("open synthetic vault"))
+                .expect("read synthetic vault"),
+        );
+        VaultService::new(reader)
+    }
+
+    struct DepthPriorityTestFixture {
+        temp_dir: std::path::PathBuf,
+        query_seq: &'static str,
+        svc_sprot_singleton: VaultService<LocalMmapStorage>,
+        svc_uniref_deep: VaultService<LocalMmapStorage>,
+        svc_sprot_deep: VaultService<LocalMmapStorage>,
+        svc_env_deep: VaultService<LocalMmapStorage>,
+        svc_env_singleton: VaultService<LocalMmapStorage>,
+        svc_low_id_deep: VaultService<LocalMmapStorage>,
+    }
+
+    fn build_depth_priority_fixture(dir_name: &str) -> DepthPriorityTestFixture {
+        let temp_dir = std::env::temp_dir().join(dir_name);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).expect("mkdir");
+
+        let query_seq = "MSKGEELFTGVVPILVELDGDVNGHKFSVSGEGEGDATYGKLTLKFICTT";
+        let deep_centroid = "MSKGEELFTGVVPILVELDGDVNGHKFSVSGEGEGDATYGKLTLKFICTA";
+        let low_id_noise = "MSKGEELFTGWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW";
+
+        let svc_sprot_singleton = build_single_cluster_vault_from_members(
+            &temp_dir.join("sprot2503.pvault"),
+            "SP00001.1",
+            &[("P42212.1", query_seq)],
+        );
+        let mut deep_members: Vec<(String, String)> = Vec::with_capacity(50);
+        deep_members.push(("UR30_000".to_owned(), deep_centroid.to_owned()));
+        for i in 1..50usize {
+            let mut bytes = deep_centroid.as_bytes().to_vec();
+            bytes[i % 40] = b'A';
+            deep_members.push((
+                format!("UR30_{i:03}"),
+                String::from_utf8(bytes).expect("ascii"),
+            ));
+        }
+        let deep_refs: Vec<(&str, &str)> = deep_members
+            .iter()
+            .map(|(a, s)| (a.as_str(), s.as_str()))
+            .collect();
+        let svc_uniref_deep = build_single_cluster_vault_from_members(
+            &temp_dir.join("uniref30_2601.pvault"),
+            "UR00001.1",
+            &deep_refs,
+        );
+        let svc_sprot_deep = build_single_cluster_vault_from_members(
+            &temp_dir.join("sprot_deep.pvault"),
+            "SP00002.1",
+            &deep_refs,
+        );
+        let svc_env_deep = build_single_cluster_vault_from_members(
+            &temp_dir.join("colabfold_envdb.pvault"),
+            "EV00001.1",
+            &deep_refs,
+        );
+        let svc_env_singleton = build_single_cluster_vault_from_members(
+            &temp_dir.join("colabfold_envdb_single.pvault"),
+            "EV00002.1",
+            &[("ENV_SINGLE", query_seq)],
+        );
+        let noise_members: Vec<(String, String)> = (0..10usize)
+            .map(|i| (format!("NOISE_{i:02}"), low_id_noise.to_owned()))
+            .collect();
+        let noise_refs: Vec<(&str, &str)> = noise_members
+            .iter()
+            .map(|(a, s)| (a.as_str(), s.as_str()))
+            .collect();
+        let svc_low_id_deep = build_single_cluster_vault_from_members(
+            &temp_dir.join("uniref30_lowid.pvault"),
+            "UR00002.1",
+            &noise_refs,
+        );
+
+        DepthPriorityTestFixture {
+            temp_dir,
+            query_seq,
+            svc_sprot_singleton,
+            svc_uniref_deep,
+            svc_sprot_deep,
+            svc_env_deep,
+            svc_env_singleton,
+            svc_low_id_deep,
+        }
+    }
+
+    #[test]
+    fn test_auto_discover_prefers_deep_cluster_over_singleton() {
+        let fx = build_depth_priority_fixture("pvault_test_auto_discover_depth_priority");
+
+        // 1. sprot singleton (100% id, 1 member) vs uniref30 deep (98% id, 50 members) -> uniref30 wins
+        for targets in [
+            vec![
+                ("sprot2503".to_owned(), fx.svc_sprot_singleton.clone()),
+                ("uniref30_2601".to_owned(), fx.svc_uniref_deep.clone()),
+            ],
+            vec![
+                ("uniref30_2601".to_owned(), fx.svc_uniref_deep.clone()),
+                ("sprot2503".to_owned(), fx.svc_sprot_singleton.clone()),
+            ],
+        ] {
+            let group = ResolvedVaultTargets::new("all".to_owned(), targets);
+            let (vname, _, cid) = group
+                .resolve_construct_cluster_target(None, None, Some(fx.query_seq), None)
+                .expect("deep cluster wins over singleton");
+            assert_eq!(vname, "uniref30_2601");
+            assert_eq!(cid.get(), 0);
+        }
+
+        // 2. Curated deep vs env deep -> curated wins regardless of target order
+        for targets in [
+            vec![
+                ("colabfold_envdb".to_owned(), fx.svc_env_deep.clone()),
+                ("uniref30_2601".to_owned(), fx.svc_uniref_deep.clone()),
+            ],
+            vec![
+                ("uniref30_2601".to_owned(), fx.svc_uniref_deep.clone()),
+                ("colabfold_envdb".to_owned(), fx.svc_env_deep.clone()),
+            ],
+        ] {
+            let group = ResolvedVaultTargets::new("all".to_owned(), targets);
+            let (vname, _, _) = group
+                .resolve_construct_cluster_target(None, None, Some(fx.query_seq), None)
+                .expect("curated deep beats env deep");
+            assert_eq!(vname, "uniref30_2601");
+        }
+
+        // 3. Curated singleton vs env deep -> env deep rescues singleton
+        let group_env_rescue = ResolvedVaultTargets::new(
+            "all".to_owned(),
+            vec![
+                ("sprot2503".to_owned(), fx.svc_sprot_singleton.clone()),
+                ("colabfold_envdb".to_owned(), fx.svc_env_deep),
+            ],
+        );
+        let (vname_rescue, _, _) = group_env_rescue
+            .resolve_construct_cluster_target(None, None, Some(fx.query_seq), None)
+            .expect("env deep rescues curated singleton");
+        assert_eq!(vname_rescue, "colabfold_envdb");
+
+        // 4. Curated 100% singleton vs <30% low-identity multi-member noise -> 100% singleton wins
+        let group_noise = ResolvedVaultTargets::new(
+            "all".to_owned(),
+            vec![
+                ("sprot2503".to_owned(), fx.svc_sprot_singleton),
+                ("uniref30_2601".to_owned(), fx.svc_low_id_deep),
+            ],
+        );
+        let (vname_noise, _, _) = group_noise
+            .resolve_construct_cluster_target(None, None, Some(fx.query_seq), None)
+            .expect("100% singleton beats <30% noise");
+        assert_eq!(vname_noise, "sprot2503");
+
+        let _ = std::fs::remove_dir_all(&fx.temp_dir);
+    }
+
+    #[test]
+    fn test_auto_discover_fallback_permutation_invariance_and_selector_conflict() {
+        let fx = build_depth_priority_fixture("pvault_test_auto_discover_ties_and_conflict");
+
+        // 1. All-singleton fallback -> curated singleton wins over env singleton
+        let group_singletons = ResolvedVaultTargets::new(
+            "all".to_owned(),
+            vec![
+                ("colabfold_envdb".to_owned(), fx.svc_env_singleton),
+                ("sprot2503".to_owned(), fx.svc_sprot_singleton),
+            ],
+        );
+        let (vname_single, _, _) = group_singletons
+            .resolve_construct_cluster_target(None, None, Some(fx.query_seq), None)
+            .expect("curated singleton fallback");
+        assert_eq!(vname_single, "sprot2503");
+
+        // 2. Tied deep curated vaults -> strictly permutation-invariant regardless of input order
+        let group_tie_a = ResolvedVaultTargets::new(
+            "all".to_owned(),
+            vec![
+                ("sprot2503".to_owned(), fx.svc_sprot_deep.clone()),
+                ("uniref30_2601".to_owned(), fx.svc_uniref_deep.clone()),
+            ],
+        );
+        let group_tie_b = ResolvedVaultTargets::new(
+            "all".to_owned(),
+            vec![
+                ("uniref30_2601".to_owned(), fx.svc_uniref_deep),
+                ("sprot2503".to_owned(), fx.svc_sprot_deep),
+            ],
+        );
+        let (va, _, ca) = group_tie_a
+            .resolve_construct_cluster_target(None, None, Some(fx.query_seq), None)
+            .expect("tie A");
+        let (vb, _, cb) = group_tie_b
+            .resolve_construct_cluster_target(None, None, Some(fx.query_seq), None)
+            .expect("tie B");
+        assert_eq!(
+            (va, ca),
+            (vb, cb),
+            "tied vault resolution must be permutation-invariant"
+        );
+
+        // 3. Conflicting cluster_id + family_name fails with canonical Phase 0 error
+        let err_conflict = group_singletons
+            .resolve_construct_cluster_target(Some(0), Some("SP00001.1"), Some(fx.query_seq), None)
+            .map(|(v, _, c)| (v, c))
+            .expect_err("conflicting cluster_id and family_name must fail");
+        assert_eq!(
+            err_conflict.to_string(),
+            "Specify either cluster_id or family_name, not both"
+        );
+
+        let _ = std::fs::remove_dir_all(&fx.temp_dir);
     }
 }
