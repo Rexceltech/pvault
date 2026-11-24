@@ -16,6 +16,12 @@ use pvault_3d::hse::{
     detect_serp_crystallization_patches, propose_pross_surface_rescue,
 };
 use pvault_3d::metrics::{LddtInclusionRadius, compute_ca_lddt_normalized};
+use pvault_3d::mpnn::format::canonical_tensor_lengths;
+use pvault_3d::mpnn::{
+    AlignedWeightsBuf, MPNN_VOCAB_SIZE, MpnnBackboneInput, MpnnConfig, MpnnModelKind, MpnnScratch,
+    MpnnSequenceInput, forward_causal, score_single_mutants_tied_ddg, serialize_mpnn_weights,
+    unconditional_probs,
+};
 use pvault_3d::nerf::{
     AnchoredTorsionFrame, BackboneResidueAtoms, QuantizedResidueTorsion, dist_sq,
     synthesize_ideal_backbone,
@@ -87,6 +93,45 @@ fn fixture_250aa() -> &'static SyntheticChainFixture {
 fn fixture_393aa() -> &'static SyntheticChainFixture {
     static FIXTURE_393: OnceLock<SyntheticChainFixture> = OnceLock::new();
     FIXTURE_393.get_or_init(|| SyntheticChainFixture::build(393))
+}
+
+fn fixture_200aa() -> &'static SyntheticChainFixture {
+    static FIXTURE_200: OnceLock<SyntheticChainFixture> = OnceLock::new();
+    FIXTURE_200.get_or_init(|| SyntheticChainFixture::build(200))
+}
+
+fn fixture_mpnn_128_48_weights() -> &'static AlignedWeightsBuf {
+    static WEIGHTS: OnceLock<AlignedWeightsBuf> = OnceLock::new();
+    WEIGHTS.get_or_init(|| {
+        let cfg = MpnnConfig {
+            hidden_dim: 128,
+            pos_emb_dim: 16,
+            num_enc_layers: 3,
+            num_dec_layers: 3,
+            k_neighbors: 48,
+            num_rbf: 16,
+            max_rel_pos: 32,
+            vocab_size: MPNN_VOCAB_SIZE,
+        };
+        let lens = canonical_tensor_lengths(cfg);
+        let owned: Vec<Vec<f32>> = lens
+            .iter()
+            .enumerate()
+            .map(|(t, &n)| {
+                (0..n)
+                    .map(|i| (((t * 13 + i * 7) % 31) as f32 - 15.0) * 0.005)
+                    .collect()
+            })
+            .collect();
+        let refs: Vec<&[f32]> = owned.iter().map(Vec::as_slice).collect();
+        serialize_mpnn_weights(
+            cfg,
+            MpnnModelKind::ProteinMpnn,
+            &refs,
+            "Synthetic benchmark ProteinMPNN weights (d=128, k=48, 3+3).",
+        )
+        .expect("serialize benchmark MPNN weights")
+    })
 }
 
 fn bench_p3d(c: &mut Criterion) {
@@ -439,6 +484,65 @@ fn bench_p3d(c: &mut Criterion) {
     });
 
     group.finish();
+
+    let mut mpnn_group = c.benchmark_group("mpnn_200aa");
+    mpnn_group.warm_up_time(Duration::from_secs(1));
+    mpnn_group.measurement_time(Duration::from_secs(6));
+    mpnn_group.sample_size(20);
+    mpnn_group.throughput(Throughput::Elements(200));
+
+    mpnn_group.bench_function("mpnn_unconditional_200aa", |b| {
+        let fx = fixture_200aa();
+        let wbuf = fixture_mpnn_128_48_weights();
+        let weights = wbuf.as_view().expect("mpnn view");
+        let bb = MpnnBackboneInput::single_chain(&fx.atoms);
+        let mut scratch = MpnnScratch::new();
+        b.iter(|| {
+            let out = unconditional_probs(black_box(&weights), black_box(&bb), &mut scratch)
+                .expect("unconditional");
+            black_box(out.log_probs[0][0])
+        });
+    });
+
+    mpnn_group.bench_function("mpnn_causal_200aa", |b| {
+        let fx = fixture_200aa();
+        let wbuf = fixture_mpnn_128_48_weights();
+        let weights = wbuf.as_view().expect("mpnn view");
+        let bb = MpnnBackboneInput::single_chain(&fx.atoms);
+        let seq_in = MpnnSequenceInput::new(bb, &fx.seq);
+        let order: Vec<usize> = (0..fx.seq.len()).collect();
+        let mut scratch = MpnnScratch::new();
+        b.iter(|| {
+            let out = forward_causal(
+                black_box(&weights),
+                black_box(&seq_in),
+                black_box(&order),
+                &mut scratch,
+            )
+            .expect("causal");
+            black_box(out.sequence_nll)
+        });
+    });
+
+    mpnn_group.bench_function("mpnn_tied_ddg_200aa", |b| {
+        let fx = fixture_200aa();
+        let wbuf = fixture_mpnn_128_48_weights();
+        let weights = wbuf.as_view().expect("mpnn view");
+        let bb = MpnnBackboneInput::single_chain(&fx.atoms);
+        let seq_in = MpnnSequenceInput::new(bb, &fx.seq);
+        let mut scratch = MpnnScratch::new();
+        b.iter(|| {
+            let out = score_single_mutants_tied_ddg(
+                black_box(&weights),
+                black_box(&seq_in),
+                &mut scratch,
+            )
+            .expect("tied_ddg");
+            black_box(out.ddg_log_odds[0][0])
+        });
+    });
+
+    mpnn_group.finish();
 }
 
 criterion_group!(benches, bench_p3d);

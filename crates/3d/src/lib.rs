@@ -9,6 +9,7 @@ pub mod hse;
 pub mod math;
 pub mod metrics;
 pub mod morph;
+pub mod mpnn;
 pub mod nerf;
 pub mod pdb_ingest;
 pub mod pdb_residues;
@@ -73,6 +74,17 @@ pub use crate::metrics::{
 };
 pub use crate::morph::MorphSeamPolicy;
 use crate::morph::{InterpolationAlpha, morph_torsion_frames_to_cartesian};
+pub use crate::mpnn::{
+    AlignedWeightsBuf, MPNN_ALPHABET, MPNN_CANONICAL_AA_COUNT, MPNN_VOCAB_SIZE, MpnnBackboneInput,
+    MpnnCausalOutput, MpnnConfig, MpnnDtype, MpnnEncodedBackbone, MpnnFormatError, MpnnInputError,
+    MpnnModelKind, MpnnScratch, MpnnSequenceInput, MpnnTiedDdgOutput, MpnnToken,
+    MpnnUnconditionalOutput, MpnnWeightsView, PVMPNN_ALIGN, PVMPNN_HEADER_BYTES, PVMPNN_MAGIC,
+    PVMPNN_VERSION, RawMpnnHeader, encode_backbone, encode_backbone_with_scratch, forward_causal,
+    forward_causal_from_encoded, score_sequence_causal_multi_order,
+    score_sequence_causal_multi_order_from_encoded, score_single_mutants_tied_ddg,
+    score_single_mutants_tied_ddg_from_encoded, unconditional_probs,
+    unconditional_probs_from_encoded,
+};
 use crate::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms, dist};
 pub use crate::nerf::{ChiModelState, PolymerGapRun};
 pub use crate::pdb_ingest::assembly::{
