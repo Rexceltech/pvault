@@ -1445,9 +1445,98 @@ pub fn count_coiled_coils_28_packed(packed_seq: &[u8], seq_len: usize) -> u8 {
     )
 }
 
+/// Counts non-overlapping Delorenzi & Speed (2002) `MARCOIL` 64-state windowless HMM coiled-coil
+/// segments across the mature chain of `slice` (`INV-POLYPEPTIDE-SLICE-TOTALITY-1`), excising a
+/// cleavable N-terminal signal peptide (`0..sp_end`) **iff** `slice.termini().has_intact_n_term()`
+/// and honoring an explicit [`SignalPeptideOverride`].
+#[inline]
+#[must_use]
+pub fn count_coiled_coils_28_with_sp(
+    slice: crate::types::PolypeptideSlice<'_>,
+    sp_override: SignalPeptideOverride,
+) -> u8 {
+    let residues = slice.residues();
+    let sp = resolve_signal_peptide_residues(slice, sp_override);
+    let sp_end = usize::from(sp.cleavage_end).min(residues.len());
+    count_coiled_coils_28(&residues[sp_end..])
+}
+
+/// Terminus-aware 5-bit packed `MARCOIL` coiled-coil segment counter (`INV-TERMINUS-BIOPHYS-GATING-2`):
+/// excises a predicted von Heijne N-terminal signal peptide **iff** `termini.has_intact_n_term()`,
+/// matching [`count_coiled_coils_28_with_sp`] bit-for-bit.
+#[inline]
+#[must_use]
+pub fn count_coiled_coils_28_packed_with_termini(
+    packed_seq: &[u8],
+    seq_len: usize,
+    termini: SequenceTermini,
+) -> u8 {
+    count_coiled_coils_28_packed_with_sp_override(
+        packed_seq,
+        seq_len,
+        termini,
+        SignalPeptideOverride::Predicted,
+    )
+}
+
+/// Evaluates 5-bit packed mature-chain `MARCOIL` coiled-coil segment count honoring an explicit
+/// [`SignalPeptideOverride`] (matching [`eval_construct_topology_packed_with_sp`] bit-for-bit).
+#[inline]
+#[must_use]
+pub fn count_coiled_coils_28_packed_with_sp_override(
+    packed_seq: &[u8],
+    seq_len: usize,
+    termini: SequenceTermini,
+    sp_override: SignalPeptideOverride,
+) -> u8 {
+    if seq_len < super::super::coiled_coil_hmm::COILED_COIL_MIN_SPAN_LEN
+        || packed_seq.len() < packed_5bit_byte_len(seq_len)
+    {
+        return 0;
+    }
+    with_unpacked_5bit_codes(packed_seq, seq_len, |codes| {
+        let sp = resolve_signal_peptide_from_codes(
+            &codes[..seq_len.min(SP_UNPACK_WINDOW)],
+            seq_len,
+            termini.has_intact_n_term(),
+            sp_override,
+        );
+        let sp_end = usize::from(sp.cleavage_end).min(seq_len);
+        super::super::coiled_coil_hmm::count_coiled_coil_segments_codes(&codes[sp_end..])
+    })
+}
+
+/// Evaluates 5-bit packed mature-chain `MARCOIL` coiled-coil segment count, running signal-peptide
+/// excision only when `may_have_sp` is `true`.
+#[inline]
+#[must_use]
+pub fn count_coiled_coils_28_packed_with_sp_hint(
+    packed_seq: &[u8],
+    seq_len: usize,
+    may_have_sp: bool,
+) -> u8 {
+    let termini = if may_have_sp {
+        SequenceTermini::BOTH_INTACT
+    } else {
+        SequenceTermini::NONE
+    };
+    count_coiled_coils_28_packed_with_sp_override(
+        packed_seq,
+        seq_len,
+        termini,
+        SignalPeptideOverride::Predicted,
+    )
+}
+
 /// Minimum number of canonical residues (`>= 50%` of the 20-aa `SEG` window) required for
 /// `SEG-20` complexity evaluation so unknown `X_20` or sparse boundary windows abstain cleanly.
 pub(crate) const SEG20_MIN_CANONICAL_RESIDUES: u8 = 10;
+
+/// Per-canonical-residue Kyte-Doolittle tenths ceiling (`< +1.00` mean KD over canonical residues,
+/// matching `200` at `n_canon == 20`) preventing hydrophobic homopolymers (`LLLL...`, `L_10 X_10`)
+/// from being misclassified as polar `SEG20` low-complexity IDRs across both scalar `longest_idr_seg20`
+/// and `topology_spans`.
+pub(crate) const SEG20_MAX_HYDROPHOBIC_KD_TENTHS_PER_CANON: i32 = 10;
 
 /// Exact Q10 low-complexity trigger thresholds `round(n * 1024 * (log2(n) - 2.20))` indexed by
 /// canonical residue count `n_canon in 0..=20` inside a 20-residue `SEG` window (`i32::MAX` for
@@ -1540,6 +1629,21 @@ impl SegIdrRingState {
     }
 
     #[inline]
+    fn is_non_hydrophobic_low_complexity(&self) -> bool {
+        if self.sum_q10 < SEG20_LOW_COMPLEXITY_THRESHOLD_Q10[self.n_canon as usize] {
+            return false;
+        }
+        // Compute Kyte-Doolittle sum lazily from `counts[0..20]` only on rare low-complexity
+        // windows (`KYTE_DOOLITTLE_TENTHS_32[20..32]` are all 0), keeping the per-residue
+        // sliding-window hot loop free of hydropathy loads.
+        let mut kd_sum = 0i32;
+        for (idx, &cnt) in self.counts.iter().enumerate() {
+            kd_sum += i32::from(cnt) * i32::from(KYTE_DOOLITTLE_TENTHS_32[idx]);
+        }
+        kd_sum < SEG20_MAX_HYDROPHOBIC_KD_TENTHS_PER_CANON * i32::from(self.n_canon)
+    }
+
+    #[inline]
     fn record_low_complexity_window(&mut self) {
         let win_end = self.seq_pos + 1;
         let win_start = win_end - SEG_IDR_WINDOW;
@@ -1573,7 +1677,7 @@ impl SegIdrRingState {
             self.win_len += 1;
             if usize::from(self.win_len) == SEG_IDR_WINDOW {
                 self.ring_pos = 0;
-                if self.sum_q10 >= SEG20_LOW_COMPLEXITY_THRESHOLD_Q10[usize::from(self.n_canon)] {
+                if self.is_non_hydrophobic_low_complexity() {
                     self.record_low_complexity_window();
                 }
             }
@@ -1598,7 +1702,7 @@ impl SegIdrRingState {
                     self.n_canon += 1;
                 }
             }
-            if self.sum_q10 >= SEG20_LOW_COMPLEXITY_THRESHOLD_Q10[usize::from(self.n_canon)] {
+            if self.is_non_hydrophobic_low_complexity() {
                 self.record_low_complexity_window();
             }
         }
@@ -1759,7 +1863,7 @@ pub(in crate::biophysics) fn eval_construct_topology_residues_with_sp_and_tm_hin
         HessaTmGate::ProvenAbsent => 0,
         HessaTmGate::MayHaveTm => count_tm_helices_19_from_slice(mature),
     };
-    let coiled_coils = count_coiled_coils_28(residues);
+    let coiled_coils = count_coiled_coils_28(mature);
     let longest_idr = longest_idr_seg20_from_slice(mature);
     ConstructTopologyMetrics {
         has_signal_peptide: sp.has_signal_peptide,
@@ -1810,7 +1914,8 @@ pub fn eval_construct_topology_packed_with_sp(
         );
         let sp_end = usize::from(sp.cleavage_end).min(seq_len);
         let tm_helices = count_tm_helices_from_codes(&codes[sp_end..]);
-        let coiled_coils = super::super::coiled_coil_hmm::count_coiled_coil_segments_codes(codes);
+        let coiled_coils =
+            super::super::coiled_coil_hmm::count_coiled_coil_segments_codes(&codes[sp_end..]);
         let mut idr_state = SegIdrRingState::new();
         for &code in &codes[sp_end..] {
             idr_state.step(code);

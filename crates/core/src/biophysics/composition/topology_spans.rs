@@ -7,7 +7,8 @@ use super::super::coiled_coil_hmm::{
 use super::super::{KYTE_DOOLITTLE_TENTHS_32, Residue};
 use super::topology::{
     SEG_IDR_WINDOW, SEG20_ENTROPY_DELTA_Q10, SEG20_LOG2_N, SEG20_LOW_COMPLEXITY_THRESHOLD_Q10,
-    SEG20_MIN_CANONICAL_RESIDUES, hessa_segment_dg_kcal, visit_hessa_tm_spans_residues,
+    SEG20_MAX_HYDROPHOBIC_KD_TENTHS_PER_CANON, SEG20_MIN_CANONICAL_RESIDUES, hessa_segment_dg_kcal,
+    visit_hessa_tm_spans_residues,
 };
 use super::topology_luts::{HESSA_TM_MAX_LEN, HESSA_TM_MIN_LEN};
 use crate::types::ConstructSpan1;
@@ -355,11 +356,22 @@ pub(super) fn append_coiled_coil_topology_spans(
     spans: &mut Vec<TopologySpanDto>,
 ) {
     let seq_len = usize::from(seq_len_u16).min(residues.len());
-    if seq_len < COILED_COIL_MIN_SPAN_LEN {
+    let mature_start = spans
+        .iter()
+        .find(|s| s.kind == TopologySpanKind::SignalPeptide)
+        .map_or(0usize, |s| usize::from(s.span.end_1based()).min(seq_len));
+    if seq_len.saturating_sub(mature_start) < COILED_COIL_MIN_SPAN_LEN {
         return;
     }
-    visit_coiled_coil_segments_residues(&residues[..seq_len], |seg| {
-        if let Some(span) = seg.to_construct_span1(seq_len_u16) {
+    visit_coiled_coil_segments_residues(&residues[mature_start..seq_len], |seg| {
+        let Some(start_1) = u16::try_from(mature_start + seg.start_0based + 1).ok() else {
+            return;
+        };
+        let Some(end_1) = u16::try_from((mature_start + seg.end_0based_excl).min(seq_len)).ok()
+        else {
+            return;
+        };
+        if let Some(span) = ConstructSpan1::from_raw_1based(start_1, end_1.min(seq_len_u16)) {
             let peak_score = (seg.peak_posterior * 100.0).round() / 100.0;
             spans.push(TopologySpanDto {
                 kind: TopologySpanKind::CoiledCoil,
@@ -373,48 +385,52 @@ pub(super) fn append_coiled_coil_topology_spans(
     });
 }
 
-/// Campen et al. (2008) `TOP-IDP` / Uversky charge-hydropathy intrinsic disorder propensity weights
-/// indexed by `Residue::as_u8() & 0x1F` (`INV-IDR-PROPENSITY-SEPARATION-1`).
+/// Exact **Campen et al. (2008) *Protein Pept. Lett.* 15(9):956–963 Table 2 `TOP-IDP`**
+/// amino acid intrinsic-disorder propensity scale in fixed-point milli-units (`× 1000`, `64 B`
+/// single cache line) indexed by `Residue::as_u8() & 0x1F` (`INV-IDR-PROPENSITY-SEPARATION-1`).
 ///
-/// Order-promoting core residues (`W, F, Y, C, I, L, M, V`) carry negative weights (`-6..-2`);
-/// disorder-promoting coil/proline/polar residues (`P = +4`, `S, T, G, E, Q = +2`, `D, K, R, A = +1`)
-/// carry positive weights.
-const TOP_IDP_PROPENSITY_WEIGHTS_32: [i8; 32] = [
-    1,  // 0: A
-    -5, // 1: C
-    1,  // 2: D
-    2,  // 3: E
-    -5, // 4: F
-    2,  // 5: G
-    0,  // 6: H
-    -4, // 7: I
-    1,  // 8: K
-    -3, // 9: L
-    -3, // 10: M
-    0,  // 11: N
-    4,  // 12: P
-    2,  // 13: Q
-    1,  // 14: R
-    2,  // 15: S
-    2,  // 16: T
-    -2, // 17: V
-    -6, // 18: W
-    -4, // 19: Y
+/// Order-promoting residues (`< 0`, 7 residues): `W = -0.884`, `F = -0.697`, `Y = -0.510`,
+/// `I = -0.486`, `M = -0.397`, `L = -0.326`, `V = -0.121`.
+/// Disorder-promoting residues (`> 0`, 13 residues): `N = +0.007`, `C = +0.020`, `T = +0.059`,
+/// `A = +0.060`, `G = +0.166`, `R = +0.180`, `D = +0.192`, `H = +0.303`, `Q = +0.318`,
+/// `S = +0.341`, `K = +0.586`, `E = +0.736`, `P = +0.987`. Non-canonical codes (`20..32`) = `0`.
+pub const TOP_IDP_MILLI_WEIGHTS_32: [i16; 32] = [
+    60,   // 0: A (+0.060)
+    20,   // 1: C (+0.020)
+    192,  // 2: D (+0.192)
+    736,  // 3: E (+0.736)
+    -697, // 4: F (-0.697)
+    166,  // 5: G (+0.166)
+    303,  // 6: H (+0.303)
+    -486, // 7: I (-0.486)
+    586,  // 8: K (+0.586)
+    -326, // 9: L (-0.326)
+    -397, // 10: M (-0.397)
+    7,    // 11: N (+0.007)
+    987,  // 12: P (+0.987)
+    318,  // 13: Q (+0.318)
+    180,  // 14: R (+0.180)
+    341,  // 15: S (+0.341)
+    59,   // 16: T (+0.059)
+    -121, // 17: V (-0.121)
+    -884, // 18: W (-0.884)
+    -510, // 19: Y (-0.510)
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 ];
 
-/// Bitmask of order-promoting hydrophobic/aromatic/cysteine core residues (`C, F, I, L, M, V, W, Y`).
+/// Bitmask of the 7 negative (`< 0`) order-promoting hydrophobic/aromatic residues in
+/// Campen et al. (2008) Table 2 (`F, I, L, M, V, W, Y`).
 const ORDER_PROMOTING_AA_MASK: u32 =
-    (1 << 1) | (1 << 4) | (1 << 7) | (1 << 9) | (1 << 10) | (1 << 17) | (1 << 18) | (1 << 19);
+    (1 << 4) | (1 << 7) | (1 << 9) | (1 << 10) | (1 << 17) | (1 << 18) | (1 << 19);
 
 const IDR_PROPENSITY_WINDOW: usize = 25;
-const IDR_PROPENSITY_THRESHOLD: i32 = 28;
+/// 25-residue milli-unit sum threshold (`>= 5_000` => mean Campen `TOP-IDP >= +0.200`, strictly
+/// above the Swiss-Prot globular proteome mean `+0.082`).
+const IDR_PROPENSITY_THRESHOLD_MILLI: i32 = 5_000;
+const TOP_IDP_WINDOW_MILLI_DENOM: f32 = 25_000.0;
+const _: () = assert!(IDR_PROPENSITY_WINDOW * 1_000 == 25_000);
 const IDR_MAX_ORDER_RESIDUES: i32 = 5;
 const IDR_GAP_BRIDGE_RESIDUES: u16 = 5;
-/// Per-canonical-residue Kyte-Doolittle tenths ceiling (`< +1.00` mean KD over canonical residues,
-/// matching `200` at `n_canon == 20`) preventing hydrophobic homopolymers (`LLLL...`, `L_10 X_10`)
-/// from being misclassified as polar `SEG20` low-complexity IDRs.
-const SEG20_MAX_HYDROPHOBIC_KD_TENTHS_PER_CANON: i32 = 10;
 
 #[inline]
 #[expect(
@@ -526,7 +542,7 @@ pub(super) fn append_seg_idr_topology_spans(
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_precision_loss,
-    reason = "ctx.seq_len_u16: u16 bounds 1-based positions i + 1 <= u16::MAX, and prop_sum in [-150, +100] is exact in IEEE-754 f32"
+    reason = "ctx.seq_len_u16: u16 bounds 1-based positions i + 1 <= u16::MAX, and prop_sum in [-22_100, +24_675] is exact in IEEE-754 f32"
 )]
 pub(super) fn append_idr_propensity_topology_spans(
     ctx: &MatureChainIdrScanCtx<'_>,
@@ -541,11 +557,11 @@ pub(super) fn append_idr_propensity_topology_spans(
     let mut order_cnt = 0i32;
     for &r in &ctx.residues[mature_start..mature_start + IDR_PROPENSITY_WINDOW] {
         let code = usize::from(r.as_u8() & 0x1F);
-        prop_sum += i32::from(TOP_IDP_PROPENSITY_WEIGHTS_32[code]);
+        prop_sum += i32::from(TOP_IDP_MILLI_WEIGHTS_32[code]);
         order_cnt += is_order_promoting_code(code);
     }
     let mut raw_idr = Vec::new();
-    if prop_sum >= IDR_PROPENSITY_THRESHOLD && order_cnt <= IDR_MAX_ORDER_RESIDUES {
+    if prop_sum >= IDR_PROPENSITY_THRESHOLD_MILLI && order_cnt <= IDR_MAX_ORDER_RESIDUES {
         push_or_merge_topology_span_with_gap(
             &mut raw_idr,
             TopologySpanKind::LowComplexityIdr,
@@ -553,7 +569,7 @@ pub(super) fn append_idr_propensity_topology_spans(
                 (mature_start + 1) as u16,
                 (mature_start + IDR_PROPENSITY_WINDOW) as u16,
             ),
-            ((prop_sum as f32) / (IDR_PROPENSITY_WINDOW as f32) * 100.0).round() / 100.0,
+            ((prop_sum as f32) / TOP_IDP_WINDOW_MILLI_DENOM * 1000.0).round() / 1000.0,
             IDR_GAP_BRIDGE_RESIDUES,
             SpanPeakAggregation::Maximize,
         );
@@ -561,15 +577,15 @@ pub(super) fn append_idr_propensity_topology_spans(
     for i in (mature_start + IDR_PROPENSITY_WINDOW)..seq_len {
         let out_code = usize::from(ctx.residues[i - IDR_PROPENSITY_WINDOW].as_u8() & 0x1F);
         let in_code = usize::from(ctx.residues[i].as_u8() & 0x1F);
-        prop_sum += i32::from(TOP_IDP_PROPENSITY_WEIGHTS_32[in_code])
-            - i32::from(TOP_IDP_PROPENSITY_WEIGHTS_32[out_code]);
+        prop_sum += i32::from(TOP_IDP_MILLI_WEIGHTS_32[in_code])
+            - i32::from(TOP_IDP_MILLI_WEIGHTS_32[out_code]);
         order_cnt += is_order_promoting_code(in_code) - is_order_promoting_code(out_code);
-        if prop_sum >= IDR_PROPENSITY_THRESHOLD && order_cnt <= IDR_MAX_ORDER_RESIDUES {
+        if prop_sum >= IDR_PROPENSITY_THRESHOLD_MILLI && order_cnt <= IDR_MAX_ORDER_RESIDUES {
             push_or_merge_topology_span_with_gap(
                 &mut raw_idr,
                 TopologySpanKind::LowComplexityIdr,
                 ResidueSpan1Based::new((i + 2 - IDR_PROPENSITY_WINDOW) as u16, (i + 1) as u16),
-                ((prop_sum as f32) / (IDR_PROPENSITY_WINDOW as f32) * 100.0).round() / 100.0,
+                ((prop_sum as f32) / TOP_IDP_WINDOW_MILLI_DENOM * 1000.0).round() / 1000.0,
                 IDR_GAP_BRIDGE_RESIDUES,
                 SpanPeakAggregation::Maximize,
             );
@@ -778,7 +794,8 @@ pub struct IdrComponentProfile {
     pub top_idp25_spans: Vec<TopologySpanDto>,
     /// Per-residue maximum `SEG-20` canonical entropy deficit (`log2(n_canon) - H(n_canon)` over non-hydrophobic windows with `n_canon >= 10`, `0.0` outside mature chain or on `X`-dominated windows).
     pub seg20_score: Vec<f32>,
-    /// Per-residue maximum `TOP-IDP25` mean window propensity (`prop_sum / 25.0`, clamped to `[-6.0, 4.0]`, `0.0` outside mature chain).
+    /// Per-residue maximum `TOP-IDP25` mean window propensity (`prop_sum / 25_000.0`, on the exact
+    /// Campen et al. 2008 Table 2 scale in `[-0.884, +0.987]`, `0.0` outside mature chain).
     pub top_idp25_score: Vec<f32>,
 }
 
@@ -852,7 +869,7 @@ fn fill_seg20_continuous_scores(residues: &[Residue], mature_start: usize, out: 
 
 #[expect(
     clippy::cast_precision_loss,
-    reason = "prop_sum in [-150, +100] and IDR_PROPENSITY_WINDOW == 25 are exact in IEEE-754 f32"
+    reason = "prop_sum in [-22_100, +24_675] is exact in IEEE-754 f32"
 )]
 fn fill_top_idp25_continuous_scores(residues: &[Residue], mature_start: usize, out: &mut [f32]) {
     let seq_len = residues.len().min(out.len());
@@ -861,10 +878,10 @@ fn fill_top_idp25_continuous_scores(residues: &[Residue], mature_start: usize, o
     }
     let mut prop_sum = 0i32;
     for &r in &residues[mature_start..mature_start + IDR_PROPENSITY_WINDOW] {
-        prop_sum += i32::from(TOP_IDP_PROPENSITY_WEIGHTS_32[usize::from(r.as_u8() & 0x1F)]);
+        prop_sum += i32::from(TOP_IDP_MILLI_WEIGHTS_32[usize::from(r.as_u8() & 0x1F)]);
     }
     let record_window = |win_start: usize, win_end: usize, p_sum: i32, dst: &mut [f32]| {
-        let score = (p_sum as f32) / (IDR_PROPENSITY_WINDOW as f32);
+        let score = (p_sum as f32) / TOP_IDP_WINDOW_MILLI_DENOM;
         for slot in &mut dst[win_start..win_end] {
             if score > *slot {
                 *slot = score;
@@ -880,8 +897,8 @@ fn fill_top_idp25_continuous_scores(residues: &[Residue], mature_start: usize, o
     for i in (mature_start + IDR_PROPENSITY_WINDOW)..seq_len {
         let out_code = usize::from(residues[i - IDR_PROPENSITY_WINDOW].as_u8() & 0x1F);
         let in_code = usize::from(residues[i].as_u8() & 0x1F);
-        prop_sum += i32::from(TOP_IDP_PROPENSITY_WEIGHTS_32[in_code])
-            - i32::from(TOP_IDP_PROPENSITY_WEIGHTS_32[out_code]);
+        prop_sum += i32::from(TOP_IDP_MILLI_WEIGHTS_32[in_code])
+            - i32::from(TOP_IDP_MILLI_WEIGHTS_32[out_code]);
         record_window(i + 1 - IDR_PROPENSITY_WINDOW, i + 1, prop_sum, out);
     }
 }

@@ -29,6 +29,24 @@ fn accum_packed_w40_bins(bins: &mut [u16; 32], w: u64) {
     bins[((w >> 35) & 0x1F) as usize] += 1;
 }
 
+/// Closed redox convention for Pace et al. (1995) / `ExPASy` `ProtParam` $\text{UV}_{280}$
+/// molar and specific extinction calculations (`size_of::<Option<ExtinctionRedoxConvention>>() == 1`,
+/// `INV-DOMAIN-ADT-NICHE-0`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ExtinctionRedoxConvention {
+    /// Oxidized cystine convention (`5500*n_W + 1490*n_Y + 125*floor(n_C / 2)`), matching
+    /// `ExPASy` `ProtParam` primary $A_{280}$, [`BiophysicsSummaryDto::a280`], and `.pvault`
+    /// Section 6 `RawSeqBiophys`.
+    OxidizedDisulfides = 1,
+    /// Reduced free-thiol (`-SH`) convention (`5500*n_W + 1490*n_Y`, zero disulfide contribution),
+    /// appropriate for cytosolic/reducing-buffer proteins.
+    ReducedThiols = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<ExtinctionRedoxConvention>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<ExtinctionRedoxConvention>>() == 1);
+
 /// Stack-allocated (`46 bytes`), zero-heap-allocation amino acid composition vector tracking
 /// canonical 20 AAs, Selenocysteine (`U`), Pyrrolysine (`O`), and generic non-canonical/ambiguous
 /// codes (`B, Z, J, X`).
@@ -345,12 +363,16 @@ impl AaComposition {
         (10.0 / len_f) * weighted_sum
     }
 
-    /// Computes all 18 1D biophysical metrics as a serializable [`BiophysicsSummaryDto`] given the
-    /// sequence-order-dependent `max_hydro_19` peak (`INV-BIOPHYS-DTO-COMPLETE`).
+    /// Computes 1D biophysical metrics as a serializable [`BiophysicsSummaryDto`] given only
+    /// composition counts and `max_hydro_19` (`INV-BIOPHYS-DTO-COMPLETE`).
+    ///
+    /// Because Hessa et al. (2007) $\Delta G_{\text{app}}$ transmembrane helix counts require
+    /// ordered residue coordinates (not just `max_hydro_19`), `tm_helices` defaults to `0`; use
+    /// [`BiophysicsSummaryDto::from_polypeptide`] or [`Self::to_summary_dto_with_topology`] when
+    /// ordered construct topology is available.
     #[must_use]
     pub fn to_summary_dto_with_max_hydro_19(&self, max_hydro_19: f32) -> BiophysicsSummaryDto {
-        let tm_helices = u8::from(self.total_len() >= 19 && max_hydro_19 >= 1.6);
-        self.to_summary_dto_with_hydro(max_hydro_19, tm_helices)
+        self.to_summary_dto_with_hydro(max_hydro_19, 0)
     }
 
     /// Computes all 18 1D biophysical metrics as a serializable [`BiophysicsSummaryDto`] given the
@@ -892,8 +914,33 @@ impl AaComposition {
     }
 
     /// Computes Pace et al. (1995) / `ExPASy` `ProtParam` molar extinction coefficient
+    /// $\varepsilon_{280}$ ($\text{M}^{-1}\,\text{cm}^{-1}$) under an explicit
+    /// [`ExtinctionRedoxConvention`] (`OxidizedDisulfides` vs. `ReducedThiols`).
+    #[inline]
+    #[must_use]
+    pub const fn extinction_coeff_280(&self, redox: ExtinctionRedoxConvention) -> u32 {
+        match redox {
+            ExtinctionRedoxConvention::OxidizedDisulfides => self.extinction_coeff_280_oxidized(),
+            ExtinctionRedoxConvention::ReducedThiols => self.extinction_coeff_280_reduced(),
+        }
+    }
+
+    /// Computes Pace et al. (1995) / `ExPASy` `ProtParam` specific $\text{UV}_{280}$ extinction
+    /// coefficient $A_{280}^{0.1\%} = \varepsilon_{280} / \text{MW}$ ($\text{L}\,\text{g}^{-1}\,\text{cm}^{-1}$)
+    /// under an explicit [`ExtinctionRedoxConvention`].
+    #[inline]
+    #[must_use]
+    pub fn abs_280_1g_per_l(&self, redox: ExtinctionRedoxConvention) -> f32 {
+        match redox {
+            ExtinctionRedoxConvention::OxidizedDisulfides => self.uv280_extinction(),
+            ExtinctionRedoxConvention::ReducedThiols => self.abs_280_1g_per_l_reduced(),
+        }
+    }
+
+    /// Computes Pace et al. (1995) / `ExPASy` `ProtParam` molar extinction coefficient
     /// $\varepsilon_{280,\text{oxidized}} = 5500\,n_{\text{Trp}} + 1490\,n_{\text{Tyr}} + 125\,\lfloor n_{\text{Cys}} / 2 \rfloor$
-    /// ($\text{M}^{-1}\,\text{cm}^{-1}$) assuming all Cysteine pairs form cystine disulfide bonds.
+    /// ($\text{M}^{-1}\,\text{cm}^{-1}$) assuming all Cysteine pairs form cystine disulfide bonds
+    /// ([`ExtinctionRedoxConvention::OxidizedDisulfides`]).
     #[inline]
     #[must_use]
     pub const fn extinction_coeff_280_oxidized(&self) -> u32 {
@@ -905,7 +952,8 @@ impl AaComposition {
 
     /// Computes Pace et al. (1995) / `ExPASy` `ProtParam` molar extinction coefficient
     /// $\varepsilon_{280,\text{reduced}} = 5500\,n_{\text{Trp}} + 1490\,n_{\text{Tyr}}$
-    /// ($\text{M}^{-1}\,\text{cm}^{-1}$) assuming all Cysteines are reduced (`-SH`, zero disulfide bonds).
+    /// ($\text{M}^{-1}\,\text{cm}^{-1}$) assuming all Cysteines are reduced (`-SH`, zero disulfide bonds,
+    /// [`ExtinctionRedoxConvention::ReducedThiols`]).
     #[inline]
     #[must_use]
     pub const fn extinction_coeff_280_reduced(&self) -> u32 {
@@ -916,7 +964,9 @@ impl AaComposition {
 
     /// Computes Pace et al. (1995) / `ExPASy` `ProtParam` specific $\text{UV}_{280}$ extinction coefficient
     /// $A_{280,\text{reduced}}^{0.1\%} = \varepsilon_{280,\text{reduced}} / \text{MW}$
-    /// ($\text{L}\,\text{g}^{-1}\,\text{cm}^{-1}$) assuming all Cysteines are reduced (`-SH`).
+    /// ($\text{L}\,\text{g}^{-1}\,\text{cm}^{-1}$) assuming all Cysteines are reduced (`-SH`,
+    /// [`ExtinctionRedoxConvention::ReducedThiols`]). For the oxidized-cystine primary convention used
+    /// by [`BiophysicsSummaryDto::a280`] and `.pvault` Section 6, see [`Self::uv280_extinction`].
     #[inline]
     #[must_use]
     pub fn abs_280_1g_per_l_reduced(&self) -> f32 {
@@ -933,9 +983,14 @@ impl AaComposition {
         eps_f / mw
     }
 
-    /// Computes Pace et al. (1995) specific $\text{UV}_{280}$ extinction coefficient
-    /// $A_{280}^{0.1\%} = \varepsilon_{280} / \text{MW}$ ($\text{L}\,\text{g}^{-1}\,\text{cm}^{-1}$),
-    /// where $\varepsilon_{280} = 5500\,n_{\text{Trp}} + 1490\,n_{\text{Tyr}} + 125\,\lfloor n_{\text{Cys}} / 2 \rfloor$.
+    /// Computes Pace et al. (1995) / `ExPASy` `ProtParam` oxidized-cystine specific $\text{UV}_{280}$
+    /// extinction coefficient $A_{280,\text{oxidized}}^{0.1\%} = \varepsilon_{280,\text{oxidized}} / \text{MW}$
+    /// ($\text{L}\,\text{g}^{-1}\,\text{cm}^{-1}$, [`ExtinctionRedoxConvention::OxidizedDisulfides`]),
+    /// where $\varepsilon_{280,\text{oxidized}} = 5500\,n_{\text{Trp}} + 1490\,n_{\text{Tyr}} + 125\,\lfloor n_{\text{Cys}} / 2 \rfloor$.
+    ///
+    /// Matches [`BiophysicsSummaryDto::a280`] and `.pvault` Section 6 `RawSeqBiophys`; for reduced
+    /// free-thiol (`-SH`) cytosolic extinction, use [`Self::abs_280_1g_per_l_reduced`] or
+    /// [`Self::abs_280_1g_per_l`]`(`[`ExtinctionRedoxConvention::ReducedThiols`]`)`.
     #[inline]
     #[must_use]
     pub fn uv280_extinction(&self) -> f32 {

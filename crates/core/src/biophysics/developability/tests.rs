@@ -269,7 +269,7 @@ fn test_wave2_canonical_coiled_coil_mask_and_tm_exempt() {
     );
     let idr_span = crop.longest_idr_span().expect("mucin stalk IDR span");
     assert_ne!(idr_span, ConstructSpan1::from_raw_1based(30, 718).unwrap());
-    assert!(idr_span.start_1based() >= 300 && idr_span.end_1based() <= 530);
+    assert!(idr_span.start_1based() >= 295 && idr_span.end_1based() <= 530);
 
     // Soluble compartment masks exclude 1..=27 and 754..=895 (including Lys793, Ile799, Cys770)
     let (comp_surf, comp_dip) = crop.build_compartment_surface_and_dipole_masks(
