@@ -111,6 +111,12 @@ proptest! {
             .service
             .audit_construct(&ConstructAuditQuery::new(&construct))
             .expect("audit_construct succeeds");
+        let coherence_violations = check_report_coherence(&rep);
+        prop_assert!(
+            coherence_violations.is_empty(),
+            "cross-diagnostic coherence violations: {:?}",
+            coherence_violations
+        );
         prop_assert_eq!(rep.chains.len(), 1);
         let chain = &rep.chains[0];
 
@@ -180,6 +186,12 @@ proptest! {
             .service
             .audit_construct(&ConstructAuditQuery::new(&construct))
             .expect("cleavable construct audit");
+        let coherence_violations = check_report_coherence(&rep);
+        prop_assert!(
+            coherence_violations.is_empty(),
+            "cleavable construct coherence violations: {:?}",
+            coherence_violations
+        );
         prop_assert_eq!(rep.chains.len(), 1);
         let cp = &rep.chains[0].cleavage_profile;
         prop_assert!(
@@ -244,6 +256,12 @@ proptest! {
             .service
             .audit_construct(&ConstructAuditQuery::new(&construct))
             .expect("tagged audit succeeds");
+        let coherence_violations = check_report_coherence(&rep);
+        prop_assert!(
+            coherence_violations.is_empty(),
+            "tagged construct coherence violations: {:?}",
+            coherence_violations
+        );
         prop_assert_ne!(rep.status, ConstructPreFlightStatus::Error);
         let ch = &rep.chains[0];
         let core_span = ch

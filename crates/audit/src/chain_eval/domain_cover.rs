@@ -243,7 +243,7 @@ fn resolve_mature_cargo_view_for_fitness(
         intent,
         cleavage_opts,
     );
-    MatureCargoView::from_cleavage_profile(expressed, &cleavage_profile)
+    MatureCargoView::target_core_from_cleavage_profile(expressed, &cleavage_profile)
 }
 
 #[inline]

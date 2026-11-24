@@ -1047,3 +1047,58 @@ fn lane1a_6b_unanchored_sabotage_still_escalates_destabilizing_warning() {
     };
     assert!(abstained.scored().is_none());
 }
+
+#[test]
+fn lane1a_6c_his6_tev_scar_wt_preserves_exact_member_fitness_parity() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut sto = String::from("# STOCKHOLM 1.0\n#=GF ID ORTH_FAM\n#=GF AC PF97102.1\n");
+    let _ = writeln!(sto, "UPI0000498077 {ORTH_CENTROID}");
+    let alts = b"ACDEFGHIKLMNPQRSTVWY";
+    let base = ORTH_CENTROID.as_bytes();
+    for row in 1..=30usize {
+        let mut s = base.to_vec();
+        let mut seed = (row as u64).wrapping_mul(6_364_136_223_846_793_005) ^ 0x1357_9BDF;
+        for slot in &mut s {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            if (seed >> 33) % 100 < 25 {
+                *slot = alts[usize::try_from((seed >> 17) % 20).expect("mod20")];
+            }
+        }
+        let s_str = String::from_utf8(s).expect("ascii");
+        let _ = writeln!(sto, "ORTH_HOM_{row:03} {s_str}");
+    }
+    sto.push_str("//\n");
+    let svc = open_sto_service(&tmp, "orth_fitness_tev_scar.pvault", &sto);
+
+    // `MGSSHHHHHHSSGENLYFQG` leaves a 1-aa `G` TEV cleavage scar in `mature_span` while
+    // `target_core_span` isolates exact `ORTH_CENTROID`; both must yield ExactMember ΔE = 0.0.
+    let bare_fasta = format!(">BARE_WT\n{ORTH_CENTROID}\n");
+    let tev_fasta = format!(">HIS6_TEV_WT\nMGSSHHHHHHSSGENLYFQG{ORTH_CENTROID}\n");
+    let rep_bare = svc
+        .audit_construct(&ConstructAuditQuery::new(&bare_fasta))
+        .expect("bare WT audit");
+    let rep_tev = svc
+        .audit_construct(&ConstructAuditQuery::new(&tev_fasta))
+        .expect("His6-TEV WT audit");
+
+    assert!(crate::coherence::check_report_coherence(&rep_bare).is_empty());
+    assert!(crate::coherence::check_report_coherence(&rep_tev).is_empty());
+
+    let fit_bare = rep_bare.chains[0]
+        .construct_fitness
+        .as_ref()
+        .expect("bare WT retains exact-member ΔE = 0.0");
+    let fit_tev = rep_tev.chains[0]
+        .construct_fitness
+        .as_ref()
+        .expect("His6-TEV-WT with 1-aa G cleavage scar must retain exact-member ΔE = 0.0 parity");
+    assert_eq!(fit_bare.mutated_positions, 0);
+    assert_eq!(fit_tev.mutated_positions, 0);
+    assert!((fit_bare.delta_e_total - fit_tev.delta_e_total).abs() < 1e-4);
+    assert_eq!(
+        fit_tev.effect_class,
+        Some(MutationalEffectClass::NearlyNeutral)
+    );
+}

@@ -530,20 +530,7 @@ pub(crate) struct MatureCargoView<'a> {
 }
 
 impl<'a> MatureCargoView<'a> {
-    /// Derives the canonical post-cleavage mature polypeptide view from `expressed` and
-    /// `cleavage` (`INV-W0-1`).
-    ///
-    /// Returns `None` when `expressed` is empty, `cleavage.mature_len == 0`, `cleavage.mature_span`
-    /// is absent, or the clamped interval is empty.
-    #[must_use]
-    pub(crate) fn from_cleavage_profile(
-        expressed: ExpressedPolypeptide<'a>,
-        cleavage: &CleavageMatureProfileDto,
-    ) -> Option<Self> {
-        if expressed.is_empty() || cleavage.mature_len == 0 {
-            return None;
-        }
-        let raw_span = cleavage.mature_span?;
+    fn from_span(expressed: ExpressedPolypeptide<'a>, raw_span: ConstructSpan1) -> Option<Self> {
         let exp_len = expressed.len();
         let s0 = usize::from(raw_span.start_1based().saturating_sub(1)).min(exp_len);
         let e0 = usize::from(raw_span.end_1based()).min(exp_len).max(s0);
@@ -560,6 +547,38 @@ impl<'a> MatureCargoView<'a> {
             slice,
             is_tag_shifted,
         })
+    }
+
+    /// Derives the canonical post-cleavage mature polypeptide view from `expressed` and
+    /// `cleavage` (`INV-W0-1`).
+    ///
+    /// Returns `None` when `expressed` is empty, `cleavage.mature_len == 0`, `cleavage.mature_span`
+    /// is absent, or the clamped interval is empty.
+    #[must_use]
+    pub(crate) fn from_cleavage_profile(
+        expressed: ExpressedPolypeptide<'a>,
+        cleavage: &CleavageMatureProfileDto,
+    ) -> Option<Self> {
+        if expressed.is_empty() || cleavage.mature_len == 0 {
+            return None;
+        }
+        Self::from_span(expressed, cleavage.mature_span?)
+    }
+
+    /// Derives the scar-free biological target-core view (`cleavage.target_core_span`, falling
+    /// back to `cleavage.mature_span`) for evolutionary parent matching and fitness scoring so
+    /// N/C affinity tags and 1–2 aa protease cleavage scars (`G`/`S`/`GP`/`GS`/`-ENLYFQ`) stay
+    /// invariant with the untagged wild-type cargo (`INV-W1C-1`, `INV-W4C-CARGO-NORM-1`).
+    #[must_use]
+    pub(crate) fn target_core_from_cleavage_profile(
+        expressed: ExpressedPolypeptide<'a>,
+        cleavage: &CleavageMatureProfileDto,
+    ) -> Option<Self> {
+        if expressed.is_empty() || cleavage.mature_len == 0 {
+            return None;
+        }
+        let raw_span = cleavage.target_core_span.or(cleavage.mature_span)?;
+        Self::from_span(expressed, raw_span)
     }
 
     #[inline]

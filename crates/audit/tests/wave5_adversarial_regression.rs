@@ -26,6 +26,7 @@ use pvault_3d::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms, synthesize_ide
 use pvault_3d::state3di::extract_3di_sequence;
 use pvault_audit::{
     CofactorProvenance, ConstructAuditQuery, ConstructNoveltyStatus, VaultAuditExt,
+    check_report_coherence,
 };
 use pvault_core::biophysics::{
     ConstructCompartmentIntent, ConstructDiagnosticSeverity, ConstructPreFlightStatus,
@@ -739,6 +740,11 @@ fn wave5_crosslane_resolved_template_catalog_novelty_and_coverage_pct() {
             ">query\n{SRC_LIKE_120}\n"
         )))
         .expect("monomer audit");
+    assert!(
+        check_report_coherence(&mono_rep).is_empty(),
+        "monomer coherence violations: {:?}",
+        check_report_coherence(&mono_rep)
+    );
     assert_eq!(
         mono_rep.novelty_status,
         ConstructNoveltyStatus::AlreadySolved
@@ -765,6 +771,11 @@ fn wave5_crosslane_resolved_template_catalog_novelty_and_coverage_pct() {
         let mut q = ConstructAuditQuery::new(&fasta);
         q.intent = ConstructCompartmentIntent::Secreted;
         let rep = svc.audit_construct(&q).expect("heteromer audit");
+        assert!(
+            check_report_coherence(&rep).is_empty(),
+            "heteromer coherence violations: {:?}",
+            check_report_coherence(&rep)
+        );
         assert_eq!(rep.novelty_status, ConstructNoveltyStatus::AlreadySolved);
         assert!(
             rep.shared_pdb_assemblies
@@ -809,6 +820,11 @@ fn wave5_crosslane_12chain_homomer_buffer_and_compartment_conflict() {
     let hom_rep = svc
         .audit_construct(&ConstructAuditQuery::new(&homomer_fasta))
         .expect("12x homomer audit");
+    assert!(
+        check_report_coherence(&hom_rep).is_empty(),
+        "12x homomer coherence violations: {:?}",
+        check_report_coherence(&hom_rep)
+    );
     let conflict = hom_rep
         .diagnostics
         .iter()
@@ -837,6 +853,11 @@ fn wave5_crosslane_12chain_homomer_buffer_and_compartment_conflict() {
     let mixed_rep = svc
         .audit_construct(&ConstructAuditQuery::new(&mixed_fasta))
         .expect("12-chain mixed compartment audit");
+    assert!(
+        check_report_coherence(&mixed_rep).is_empty(),
+        "12-chain mixed compartment coherence violations: {:?}",
+        check_report_coherence(&mixed_rep)
+    );
     assert!(mixed_rep.compartment_conflict);
     assert_eq!(mixed_rep.status, ConstructPreFlightStatus::Error);
     assert!(

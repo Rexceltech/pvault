@@ -370,9 +370,17 @@ fn classify_hydrophobic_linker_origin(
     let in_natural_domain_gap = merged.windows(2).any(|w| {
         let gap_start = w[0].1.saturating_add(1);
         let gap_end = w[1].0.saturating_sub(1);
-        gap_start <= gap_end
+        let exact_gap = gap_start <= gap_end
             && lnk.span.start_1based() >= gap_start
-            && lnk.span.end_1based() <= gap_end
+            && lnk.span.end_1based() <= gap_end;
+        // 3D-DSSP domain-boundary tightening (`evaluate_3d_anchored_inter_domain_linkers`) may
+        // widen an inter-domain hinge slightly into the flanking coil ends of `w[0]` / `w[1]`
+        // while remaining strictly interior between the two domain starts/ends.
+        let dssp_tightened_gap = lnk.span.start_1based() > w[0].0
+            && lnk.span.end_1based() < w[1].1
+            && lnk.span.start_1based() <= w[1].0
+            && lnk.span.end_1based() >= w[0].1;
+        exact_gap || dssp_tightened_gap
     });
     if in_natural_domain_gap {
         HydrophobicLinkerOrigin::NaturalDomainGap
