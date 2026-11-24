@@ -1,11 +1,11 @@
 //! Static `.rodata` tables for the Named Motif Catalog (`INV-NAMED-MOTIF-CATALOG`).
 //!
-//! Contains `91` curated short-alias biological/engineering motifs across 7 categories
+//! Contains `90` curated short-alias biological/engineering motifs across 7 categories
 //! and `1304` official `ExPASy` `prosite.dat` `TYPE=PATTERN` motifs (`<= 64` positions).
 
 use super::catalog::{CuratedMotifEntry, MotifCategory, PrositeCatalogEntry};
 
-/// `91` curated biological, construct-engineering, cleavage, trafficking, `SLiM`, and 3Di motifs.
+/// `90` curated biological, construct-engineering, cleavage, trafficking, `SLiM`, and 3Di motifs.
 pub static CURATED_MOTIFS: [CuratedMotifEntry; 90] = [
     CuratedMotifEntry {
         id: "walker_a",
@@ -51,7 +51,7 @@ pub static CURATED_MOTIFS: [CuratedMotifEntry; 90] = [
         id: "kinase_hrd",
         category: MotifCategory::Catalytic,
         name: "Ser/Thr Kinase Catalytic Loop (HRD)",
-        pattern: "[LIVMFYC]-x-[HY]-x-D-[LIVMFY]-K-x(2)-N-[LIVMFYCT]{3}",
+        pattern: "[LIVMFYC]-x-[HY]-x-D-[LIVMFY]-K-x(2)-N-[LIVMFYCT](3)",
         prosite_accession: Some("PS00108"),
         description: "Serine/threonine protein kinase catalytic loop proton-acceptor Asp active site",
     },
@@ -59,7 +59,7 @@ pub static CURATED_MOTIFS: [CuratedMotifEntry; 90] = [
         id: "kinase_tyr_hrd",
         category: MotifCategory::Catalytic,
         name: "Tyrosine Kinase Catalytic Loop",
-        pattern: "[LIVMFYC]-x-[HY]-x-D-[LIVMFY]-[RSTAC]-x(2)-N-[LIVMFYC]{3}",
+        pattern: "[LIVMFYC]-{A}-[HY]-x-D-[LIVMFY]-[RSTAC]-{D}-{PF}-N-[LIVMFYC](3)",
         prosite_accession: Some("PS00109"),
         description: "Tyrosine protein kinase catalytic loop HRD/DLAARN active site",
     },
@@ -115,7 +115,7 @@ pub static CURATED_MOTIFS: [CuratedMotifEntry; 90] = [
         id: "ptpase_hcxxgxxr",
         category: MotifCategory::Catalytic,
         name: "Tyrosine Phosphatase HCxxGxxR Loop",
-        pattern: "[LIVMF]-H-C-x(2)-G-x(3)-[STC]-[STAGP]-x-[LIVMFY]",
+        pattern: "[LIVMF]-H-C-x(2)-G-x(2)-R-[STC]-[STAGP]",
         prosite_accession: Some("PS00383"),
         description: "Protein-tyrosine phosphatase PTP-loop nucleophilic Cys and phosphate-cradle Arg",
     },
@@ -139,7 +139,7 @@ pub static CURATED_MOTIFS: [CuratedMotifEntry; 90] = [
         id: "cys_protease_cys",
         category: MotifCategory::Catalytic,
         name: "Papain/Cathepsin Cysteine Protease Cys",
-        pattern: "Q-x(3)-[GE]-x-C-W-x(2)-[ST]-[AG]",
+        pattern: "Q-{V}-x-{DE}-[GE]-{F}-C-[YW]-{DN}-x-[STAGC]-[STAGCV]",
         prosite_accession: Some("PS00139"),
         description: "C1 papain-family cysteine protease oxyanion Gln and nucleophilic Cys dyad",
     },
@@ -211,7 +211,7 @@ pub static CURATED_MOTIFS: [CuratedMotifEntry; 90] = [
         id: "fe2s2_ferredoxin",
         category: MotifCategory::CofactorMetal,
         name: "2Fe-2S Ferredoxin Cluster Motif",
-        pattern: "C-x(2)-C-x(2)-C-x(3)-C-[PEG]",
+        pattern: "C-{C}-{C}-[GA]-{C}-C-[GAST]-{CPDEKRHFYW}-C",
         prosite_accession: Some("PS00197"),
         description: "Plant-type [2Fe-2S] ferredoxin iron-sulfur cluster coordination loop",
     },
@@ -220,7 +220,7 @@ pub static CURATED_MOTIFS: [CuratedMotifEntry; 90] = [
         category: MotifCategory::CofactorMetal,
         name: "4Fe-4S Ferredoxin Cluster Signature",
         pattern: "C-x(2)-C-x(2)-C-x(3)-C",
-        prosite_accession: Some("PS00198"),
+        prosite_accession: None,
         description: "Bacterial-type cubane [4Fe-4S] ferredoxin CxxCxxCxxxC coordination motif",
     },
     CuratedMotifEntry {
@@ -252,7 +252,7 @@ pub static CURATED_MOTIFS: [CuratedMotifEntry; 90] = [
         category: MotifCategory::CofactorMetal,
         name: "GATA / FCS-Like C4 Zinc Finger",
         pattern: "C-x(1,2)-C-x(15,24)-C-x(2,4)-C",
-        prosite_accession: Some("PS00344"),
+        prosite_accession: None,
         description: "GATA, FCS-like (FLZ/DUF581), and canonical C2-C2 tetrahedral Cys4 zinc finger motif",
     },
     CuratedMotifEntry {
@@ -260,7 +260,7 @@ pub static CURATED_MOTIFS: [CuratedMotifEntry; 90] = [
         category: MotifCategory::CofactorMetal,
         name: "Nuclear Hormone Receptor C4 Finger",
         pattern: "C-x(2)-C-x(13)-C-x(2)-C",
-        prosite_accession: Some("PS00031"),
+        prosite_accession: None,
         description: "Steroid/nuclear receptor DNA-binding domain P-box C4 zinc finger",
     },
     CuratedMotifEntry {
@@ -283,7 +283,7 @@ pub static CURATED_MOTIFS: [CuratedMotifEntry; 90] = [
         id: "copper_type1_his_cys",
         category: MotifCategory::CofactorMetal,
         name: "Type-1 Blue Copper CxxHxxM Loop",
-        pattern: "[GA]-x(0,2)-[YSA]-x(0,1)-[VFY]-x-C-x(1,2)-[PG]-x(0,1)-H-x(2,4)-[MQ]",
+        pattern: "[GA]-x(0,2)-[YSA]-x(0,1)-[VFY]-{SEDT}-C-x(1,2)-[PG]-x(0,1)-H-x(2,4)-[MQ]",
         prosite_accession: Some("PS00196"),
         description: "Cupredoxin/azurin/plastocyanin trigonal Type-1 Cu2+ Cys-His-Met ligand loop",
     },
@@ -557,7 +557,7 @@ pub static CURATED_MOTIFS: [CuratedMotifEntry; 90] = [
         name: "Classical Monopartite Nuclear Localization (NLS)",
         pattern: "[PKR]-K-[KR]-[KR]",
         prosite_accession: None,
-        description: "Importin-alpha K-K/R-x-K/R basic nuclear import signal",
+        description: "Importin-alpha classical monopartite [PKR]-K-[KR]-[KR] basic nuclear import signal",
     },
     CuratedMotifEntry {
         id: "nes_crm1",
@@ -589,7 +589,7 @@ pub static CURATED_MOTIFS: [CuratedMotifEntry; 90] = [
         name: "APC/C Mitotic Destruction Box (D-box)",
         pattern: "R-x(2)-L-x(2,4)-[LIVM]",
         prosite_accession: None,
-        description: "Anaphase-promoting complex (APC/C) RxxLxxxxN cyclin B mitotic ubiquitin degron",
+        description: "Anaphase-promoting complex (APC/C) R-x(2)-L-x(2,4)-[LIVM] mitotic destruction-box ubiquitin degron",
     },
     CuratedMotifEntry {
         id: "degron_ken_box",
@@ -643,7 +643,7 @@ pub static CURATED_MOTIFS: [CuratedMotifEntry; 90] = [
         id: "pka_consensus",
         category: MotifCategory::DegronSlim,
         name: "PKA/PKG Basic RRxS/T Phosphorylation",
-        pattern: "[RK]{2}-x-[ST]",
+        pattern: "[RK](2)-x-[ST]",
         prosite_accession: Some("PS00004"),
         description: "cAMP- and cGMP-dependent protein kinase basophilic RRxS/T substrate motif",
     },

@@ -205,15 +205,16 @@ fn seg20_unknown_x_mask_and_mature_signal_peptide_exclusion() {
 
     // N-terminal signal peptide (n-region + low-complexity 10-aa h-region + AQA cleavage at 18)
     // followed by a folded globular mature domain: hydrophobic h-region inside SP must
-    // not be counted as a mature chain IDR (whereas non-intact N-term abstains and sees the low-complexity tract).
+    // not be counted as a mature chain IDR (whereas non-intact N-term abstains and sees the low-complexity tract,
+    // whose window `KKLLLLLLLLLLSSAQADDD` has mean KD = +0.91 < +1.00 due to flanking K/S/Q/D).
     let sp_plus_globular = parse_seq(
         b"MKKLLLLLLLLLLSSAQADDDQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQ",
     );
+    let sp_packed = pack_residues_5bit(&sp_plus_globular);
     assert!(
         longest_idr_seg20(PolypeptideSlice::cropped(&sp_plus_globular)) >= 20,
         "non-intact N-term must abstain on SP excision and observe the low-complexity leader"
     );
-    let sp_packed = pack_residues_5bit(&sp_plus_globular);
     assert_eq!(
         longest_idr_seg20(PolypeptideSlice::full_length(&sp_plus_globular)),
         0
@@ -225,6 +226,26 @@ fn seg20_unknown_x_mask_and_mature_signal_peptide_exclusion() {
             SequenceTermini::BOTH_INTACT
         ),
         0
+    );
+    // Genuine polar low-complexity leader before an explicit curated SP cleavage boundary is excised
+    // on full-length intact N-term chains while remaining observable when cropped (non-intact N-term).
+    let polar_sp_plus_globular = parse_seq(
+        b"MSSSSSSSSSSSSSSSSSSSSQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQ",
+    );
+    assert!(
+        longest_idr_seg20(PolypeptideSlice::cropped(&polar_sp_plus_globular)) >= 20,
+        "non-intact N-term must abstain on SP excision and observe the polar low-complexity tract"
+    );
+    assert_eq!(
+        pvault_core::biophysics::longest_idr_seg20_with_sp(
+            PolypeptideSlice::full_length(&polar_sp_plus_globular),
+            pvault_core::biophysics::SignalPeptideOverride::Curated {
+                has_signal_peptide: true,
+                cleavage_end: core::num::NonZeroU16::new(21),
+            },
+        ),
+        0,
+        "intact N-term with curated SP cleavage at 21 must excise the polar leader from mature SEG-20"
     );
 }
 
@@ -864,4 +885,346 @@ fn pure_3di_alignment_reports_zero_pct_id_1d() {
         aln.pct_id_1d, 0,
         "pure-3Di alignment without 1D sequences must report pct_id_1d == 0"
     );
+}
+
+/// Dark Oracle: 100% verbatim `ExPASy` pattern parity for every `CURATED_MOTIFS` entry carrying
+/// `prosite_accession: Some(acc)` present in `PROSITE_MOTIFS`, 100% `FREQUENT_CURATED_HANDLES`
+/// handle validity, catalytic `R` enforcement on `ptpase_hcxxgxxr` (`PS00383`), and plant-type
+/// 3-Cys `fe2s2_ferredoxin` (`PS00197`) vs. 4-Cys `fe4s4_ferredoxin` separation.
+#[test]
+fn prosite_curated_verbatim_parity_and_frequent_handles_totality() {
+    use pvault_core::prosite::catalog::{
+        FREQUENT_CURATED_HANDLES, MetalClusterStoichiometry, PrositeOverridePolicy,
+        extract_curated_structural_metal_clusters, resolve_named_motif, scan_sequence_motifs,
+    };
+    use pvault_core::prosite::{CURATED_MOTIFS, PROSITE_MOTIFS};
+
+    // 1. Every FREQUENT_CURATED_HANDLES ID must exist in CURATED_MOTIFS
+    assert!(!FREQUENT_CURATED_HANDLES.is_empty());
+    for &handle in FREQUENT_CURATED_HANDLES {
+        assert!(
+            CURATED_MOTIFS.iter().any(|c| c.id == handle),
+            "FREQUENT_CURATED_HANDLES entry '{handle}' does not exist in CURATED_MOTIFS"
+        );
+    }
+
+    // 2. Every CURATED_MOTIFS entry with prosite_accession: Some(acc) present in PROSITE_MOTIFS
+    //    must match the official ExPASy pattern verbatim
+    for curated in &CURATED_MOTIFS {
+        match curated.prosite_accession {
+            Some(acc) => {
+                assert_eq!(
+                    curated.prosite_override_policy(),
+                    PrositeOverridePolicy::VerbatimOfficial
+                );
+                if let Some(official) = PROSITE_MOTIFS.iter().find(|p| p.accession == acc) {
+                    assert_eq!(
+                        curated.pattern, official.pattern,
+                        "curated motif '{}' ({acc}) diverged from official ExPASy pattern",
+                        curated.id
+                    );
+                }
+            }
+            None => {
+                assert_eq!(
+                    curated.prosite_override_policy(),
+                    PrositeOverridePolicy::StandaloneCurated
+                );
+            }
+        }
+    }
+
+    // 3. ptpase_hcxxgxxr (PS00383) must require invariant catalytic Arg (R)
+    let ptp_pat =
+        PrositePattern::compile(resolve_named_motif("@ptpase_hcxxgxxr").unwrap().pattern).unwrap();
+    let ptp_wt = parse_seq(b"AAAVHCSAGIGRTAAA");
+    let ptp_r_mut = parse_seq(b"AAAVHCSAGIGATAAA");
+    assert!(ptp_pat.is_match(PolypeptideSlice::cropped(&ptp_wt)));
+    assert!(
+        !ptp_pat.is_match(PolypeptideSlice::cropped(&ptp_r_mut)),
+        "PS00383 PTPase signature must reject catalytic Arg->Ala mutant"
+    );
+
+    // 4. fe2s2_ferredoxin (PS00197) must match plant 2Fe-2S (spinach ferredoxin CRAGACSSC) as 3-Cys Mononuclear3
+    //    and reject bacterial 4Fe-4S CxxCxxCxxxC, while PS00198 / PS00344 / PS00031 remain live in catalog scans
+    let plant_2fe2s = parse_seq(b"AAAPYSCRAGACSSCAGKLAAA");
+    let clusters_2fe2s = extract_curated_structural_metal_clusters(&plant_2fe2s);
+    let c2 = clusters_2fe2s
+        .iter()
+        .find(|c| c.motif_id == "fe2s2_ferredoxin")
+        .expect("spinach 2Fe-2S ferredoxin must match PS00197 fe2s2_ferredoxin");
+    assert_eq!(c2.stoichiometry, MetalClusterStoichiometry::Mononuclear3);
+    assert_eq!(c2.all_ligands().collect::<Vec<_>>(), vec![7, 12, 15]);
+
+    let bact_4fe4s = parse_seq(b"AAKLCSECISCSKVCPAAKL");
+    let clusters_4fe4s = extract_curated_structural_metal_clusters(&bact_4fe4s);
+    assert!(
+        !clusters_4fe4s
+            .iter()
+            .any(|c| c.motif_id == "fe2s2_ferredoxin"),
+        "bacterial 4Fe-4S spacing must NOT match plant 2Fe-2S PS00197"
+    );
+    assert!(
+        clusters_4fe4s
+            .iter()
+            .any(|c| c.motif_id == "fe4s4_ferredoxin")
+    );
+    let hits_4fe4s = scan_sequence_motifs(PolypeptideSlice::cropped(&bact_4fe4s), None, true);
+    assert!(
+        hits_4fe4s.iter().any(|h| h.id == "PS00198"),
+        "official ExPASy PS00198 must remain live when fe4s4_ferredoxin is StandaloneCurated"
+    );
+}
+
+/// Dark Oracle: Verbatim Campen et al. (2008) Table 2 `TOP-IDP` milli-unit values, strict rank
+/// ordering, non-canonical neutrality, and continuous-vs-span dimensional homogeneity.
+#[test]
+fn campen_2008_table2_top_idp25_exact_values_rank_order_and_dimensional_homogeneity() {
+    use pvault_core::biophysics::{TOP_IDP_MILLI_WEIGHTS_32, eval_idr_component_profile};
+
+    let expected_ordered: &[(Residue, i16)] = &[
+        (Residue::W, -884),
+        (Residue::F, -697),
+        (Residue::Y, -510),
+        (Residue::I, -486),
+        (Residue::M, -397),
+        (Residue::L, -326),
+        (Residue::V, -121),
+        (Residue::N, 7),
+        (Residue::C, 20),
+        (Residue::T, 59),
+        (Residue::A, 60),
+        (Residue::G, 166),
+        (Residue::R, 180),
+        (Residue::D, 192),
+        (Residue::H, 303),
+        (Residue::Q, 318),
+        (Residue::S, 341),
+        (Residue::K, 586),
+        (Residue::E, 736),
+        (Residue::P, 987),
+    ];
+    for &(res, val) in expected_ordered {
+        assert_eq!(
+            TOP_IDP_MILLI_WEIGHTS_32[res.as_usize()],
+            val,
+            "Campen (2008) Table 2 mismatch for {res:?}"
+        );
+    }
+    for pair in expected_ordered.windows(2) {
+        assert!(
+            TOP_IDP_MILLI_WEIGHTS_32[pair[0].0.as_usize()]
+                < TOP_IDP_MILLI_WEIGHTS_32[pair[1].0.as_usize()],
+            "strict Campen rank order violated between {:?} and {:?}",
+            pair[0].0,
+            pair[1].0
+        );
+    }
+    for &weight in TOP_IDP_MILLI_WEIGHTS_32.iter().skip(20) {
+        assert_eq!(weight, 0);
+    }
+
+    // Dimensional homogeneity: span peak_score must match max(top_idp25_score[span]) within 0.001
+    let seq = parse_seq(b"MKVIFLKDWCEYGHNPQRSTEEEPPPKKKSSSQQQPPPEEEKKKSSSMKVIFLKDWCEYGHNPQRST");
+    let prof = eval_idr_component_profile(PolypeptideSlice::full_length(&seq));
+    assert!(!prof.top_idp25_spans.is_empty());
+    for sp in &prof.top_idp25_spans {
+        let lo = usize::from(sp.span.start_1based() - 1);
+        let hi = usize::from(sp.span.end_1based());
+        let max_cont = prof.top_idp25_score[lo..hi]
+            .iter()
+            .copied()
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            sp.peak_score >= 0.200 && sp.peak_score <= 0.987,
+            "TOP-IDP25 span peak_score must lie on Campen scale [+0.200, +0.987], got {}",
+            sp.peak_score
+        );
+        assert!(
+            (sp.peak_score - max_cont).abs() <= 0.0011,
+            "TOP-IDP25 span peak_score ({}) must match max continuous score ({max_cont})",
+            sp.peak_score
+        );
+    }
+}
+
+/// Dark Oracle: `SEG-20` poly-Leu parity across scalar/packed/spans, SP-excised `coiled_coils`
+/// across `eval_construct_topology_*` and untagged `compute_soluble_core_crop`, and
+/// `ExtinctionRedoxConvention` oxidized/reduced parity.
+#[test]
+fn seg20_poly_leu_parity_sp_excised_coiled_coils_and_extinction_redox_convention() {
+    use pvault_core::biophysics::{
+        ExtinctionRedoxConvention, SignalPeptideOverride, count_coiled_coils_28_with_sp,
+        eval_construct_topology_packed_with_sp, eval_construct_topology_residues_with_sp,
+        eval_idr_component_profile,
+    };
+
+    // 1. Poly-Leu (L*25) -> 0 across scalar, packed, topology, and spans
+    let poly_l = vec![Residue::L; 25];
+    let poly_l_packed = pack_residues_5bit(&poly_l);
+    assert_eq!(longest_idr_seg20(PolypeptideSlice::full_length(&poly_l)), 0);
+    assert_eq!(
+        longest_idr_seg20_packed_with_termini(
+            &poly_l_packed,
+            poly_l.len(),
+            SequenceTermini::BOTH_INTACT
+        ),
+        0
+    );
+    assert!(
+        eval_idr_component_profile(PolypeptideSlice::full_length(&poly_l))
+            .seg20_spans
+            .is_empty()
+    );
+
+    // 2. Coiled-coil heptad inside an N-terminal signal-peptide region is excised when SP is active
+    //    and observed when cropped / non-intact N-term across eval_construct_topology_* & soluble crop
+    let cc_leader_plus_glob =
+        parse_seq(b"LQEQLQQLQEQLQQLEELKEKLEELKEKMKVIFLKDWCEYGHNPQRSTACDEFGHIKLMNPQRSTVWY");
+    let packed_cc = pack_residues_5bit(&cc_leader_plus_glob);
+    let cur_sp = SignalPeptideOverride::Curated {
+        has_signal_peptide: true,
+        cleavage_end: core::num::NonZeroU16::new(28),
+    };
+    let topo_sp = eval_construct_topology_residues_with_sp(
+        PolypeptideSlice::full_length(&cc_leader_plus_glob),
+        cur_sp,
+    );
+    let topo_sp_pck = eval_construct_topology_packed_with_sp(
+        &packed_cc,
+        cc_leader_plus_glob.len(),
+        SequenceTermini::BOTH_INTACT,
+        cur_sp,
+    );
+    assert_eq!(topo_sp.coiled_coils, 0);
+    assert_eq!(topo_sp, topo_sp_pck);
+    assert_eq!(
+        count_coiled_coils_28_with_sp(PolypeptideSlice::full_length(&cc_leader_plus_glob), cur_sp),
+        0
+    );
+    assert!(
+        count_coiled_coils_28_with_sp(PolypeptideSlice::cropped(&cc_leader_plus_glob), cur_sp) >= 1
+    );
+
+    // Untagged compute_soluble_core_crop with real SP + mature coiled-coil shifts CC start > sp_end
+    let sp_and_cc =
+        parse_seq(b"MRMSVGLSLLLPLSGRTFLLLLSVVMAQSGGGLQEQLQQLQEQLQQLEELKEKLEELKEKLEELKEK");
+    let crop = compute_soluble_core_crop(PolypeptideSlice::full_length(&sp_and_cc));
+    let sp_end = crop.signal_peptide_cleavage_pos.expect("SP detected").get();
+    for cc_span in crop
+        .topology_spans
+        .iter()
+        .filter(|s| s.kind == TopologySpanKind::CoiledCoil)
+    {
+        assert!(
+            cc_span.span.start_1based() > sp_end,
+            "CoiledCoil span {}..={} must start strictly after SP cleavage {sp_end}",
+            cc_span.span.start_1based(),
+            cc_span.span.end_1based()
+        );
+    }
+
+    // 3. ExtinctionRedoxConvention oxidized vs reduced parity on BPTI (6 Cys -> 3 disulfides)
+    let bpti = parse_seq(b"RPDFCLEPPYTGPCKARIIRYFYNAKAGLCQTFVYGGCRAKRNNFKSAEDCMRTCGGA");
+    let comp = AaComposition::from_residues(&bpti);
+    assert_eq!(
+        comp.extinction_coeff_280(ExtinctionRedoxConvention::OxidizedDisulfides),
+        6335
+    );
+    assert_eq!(
+        comp.extinction_coeff_280(ExtinctionRedoxConvention::ReducedThiols),
+        5960
+    );
+}
+
+/// Dark Oracle: Timms et al. (2019) `CRL2^{ZYG11B/ZER1}` `Gly/N-degron` & unacetylated `Met-[R, K]`,
+/// Yan et al. (2021) acidic `P2'` shielding, Dong et al. (2018) human `GID4` S2/S3 pocket,
+/// Frottin et al. (2006) `P2'=Pro` `MetAP` inhibition, and single-source prose non-contradiction.
+#[test]
+fn n_degron_timms2019_dong2018_frottin2006_and_prose_invariants() {
+    use pvault_core::biophysics::{
+        MapExcisionOutcome, NDegronPathway, NDegronStabilityTier, evaluate_n_degron_audit,
+    };
+
+    // 1. Timms (2019) Nt-Gly -> DestabilizingTertiary (is_destabilizing && !is_primary_or_secondary)
+    let mg = evaluate_n_degron_audit(&parse_seq(b"MGALV"));
+    assert_eq!(mg.eukaryotic_direct.pathway, NDegronPathway::EukCrl2Glycine);
+    assert_eq!(
+        mg.eukaryotic_direct.tier,
+        NDegronStabilityTier::DestabilizingTertiary
+    );
+    assert!(mg.eukaryotic_direct.tier.is_destabilizing());
+    assert!(!mg.eukaryotic_direct.tier.is_primary_or_secondary());
+    assert!(!mg.recommendation.contains("ENLYFQ|G"));
+
+    // Yan (2021) Mol. Cell acidic P2' shielding: M-G-D / M-G-E -> Stabilizing
+    for seq in [b"MGDLV", b"MGELV"] {
+        let audit = evaluate_n_degron_audit(&parse_seq(seq));
+        assert_eq!(
+            audit.eukaryotic_direct.tier,
+            NDegronStabilityTier::Stabilizing
+        );
+    }
+
+    // 2. Dong (2018) human GID4 S2/S3 positive vs negative controls + Chen (2017) P2'=Pro
+    for pos in [b"MPGLW", b"MPALW", b"MPPAL"] {
+        let audit = evaluate_n_degron_audit(&parse_seq(pos));
+        assert_eq!(
+            audit.eukaryotic_direct.tier,
+            NDegronStabilityTier::Gid4ProlineDegron,
+            "{:?} must match GID4",
+            core::str::from_utf8(pos)
+        );
+    }
+    for neg in [b"MPGGW", b"MPGDW", b"MPGPW", b"MPKRF"] {
+        let audit = evaluate_n_degron_audit(&parse_seq(neg));
+        assert_eq!(
+            audit.eukaryotic_direct.tier,
+            NDegronStabilityTier::Stabilizing
+        );
+        assert_eq!(
+            audit.eukaryotic_post_sumo_flush.tier,
+            NDegronStabilityTier::Stabilizing
+        );
+        assert!(!audit.tev_3c_gly_ser_scar_rescues);
+    }
+
+    // 3. Frottin (2006) P2'=Pro inhibition of MetAP on Met-Val-Pro / Met-Thr-Pro
+    for seq in [b"MVPAL", b"MTPAL"] {
+        let audit = evaluate_n_degron_audit(&parse_seq(seq));
+        assert_eq!(audit.map_outcome, MapExcisionOutcome::Retained);
+        assert_eq!(audit.map_excision_probability_pct, 10);
+        assert_eq!(
+            audit.eukaryotic_direct.tier,
+            NDegronStabilityTier::ContextDependentAcOrGastc
+        );
+        assert_eq!(
+            audit.eukaryotic_post_sumo_flush.tier,
+            NDegronStabilityTier::Gid4ProlineDegron
+        );
+    }
+    let mva = evaluate_n_degron_audit(&parse_seq(b"MVAAL"));
+    assert_eq!(mva.map_outcome, MapExcisionOutcome::Partial);
+    assert_eq!(mva.map_excision_probability_pct, 75);
+
+    // 4. Retained Met-[R, K] (Timms 2019) vs NatB-stabilized Met-[D, E, N, Q] (Aksnes 2016)
+    for seq in [b"MRALV", b"MKALV"] {
+        let audit = evaluate_n_degron_audit(&parse_seq(seq));
+        assert_eq!(
+            audit.eukaryotic_direct.tier,
+            NDegronStabilityTier::DestabilizingTertiary
+        );
+        assert_eq!(
+            audit.eukaryotic_direct.pathway,
+            NDegronPathway::EukUbrType1Basic
+        );
+        assert!(!audit.recommendation.contains("UBR/NatC"));
+    }
+    for seq in [b"MDALV", b"MEALV", b"MNALV", b"MQALV"] {
+        let audit = evaluate_n_degron_audit(&parse_seq(seq));
+        assert_eq!(
+            audit.eukaryotic_direct.tier,
+            NDegronStabilityTier::Stabilizing
+        );
+    }
 }

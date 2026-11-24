@@ -520,6 +520,104 @@ fn test_eval_idr_component_profile_matches_soluble_crop_spans_and_scores() {
 }
 
 #[test]
+fn test_seg20_hydrophobic_parity_sp_excised_coiled_coil_and_redox_extinction_adt() {
+    use super::{
+        ExtinctionRedoxConvention, SignalPeptideOverride,
+        count_coiled_coils_28_packed_with_sp_hint, count_coiled_coils_28_packed_with_sp_override,
+        count_coiled_coils_28_packed_with_termini, count_coiled_coils_28_with_sp,
+    };
+
+    // 1. Hydrophobic poly-Leu (L*25) and L_10 X_10 must return 0 across scalar, packed, topology, and spans
+    for seq_str in ["LLLLLLLLLLLLLLLLLLLLLLLLL", "LLLLLLLLLLXXXXXXXXXX"] {
+        let seq = parse_seq(seq_str);
+        let packed = pack_residues_5bit(&seq);
+        let slice = PolypeptideSlice::full_length(&seq);
+        assert_eq!(longest_idr_seg20(slice), 0);
+        assert_eq!(
+            longest_idr_seg20_packed_with_termini(&packed, seq.len(), SequenceTermini::BOTH_INTACT),
+            0
+        );
+        assert_eq!(eval_construct_topology_residues(slice).longest_idr, 0);
+        assert_eq!(
+            eval_construct_topology_packed_with_termini(
+                &packed,
+                seq.len(),
+                SequenceTermini::BOTH_INTACT
+            )
+            .longest_idr,
+            0
+        );
+        let prof = super::eval_idr_component_profile(slice);
+        assert!(prof.seg20_spans.is_empty());
+        assert!(prof.seg20_score.iter().all(|&s| s == 0.0));
+    }
+
+    // 2. SP-aware coiled-coil helpers match eval_construct_topology_* across packed/unpacked & overrides
+    let sp_plus_cc = parse_seq("MRMSVGLSLLLPLSGRTFLLLLSVVMAQSLQEQLQQLQEQLQQLEELKEKLEELKEKLEELKEK");
+    let packed_cc = pack_residues_5bit(&sp_plus_cc);
+    for termini in [SequenceTermini::BOTH_INTACT, SequenceTermini::NONE] {
+        let slice = PolypeptideSlice::with_termini(&sp_plus_cc, termini);
+        let topo_res = eval_construct_topology_residues(slice);
+        let topo_pck =
+            eval_construct_topology_packed_with_termini(&packed_cc, sp_plus_cc.len(), termini);
+        assert_eq!(topo_res, topo_pck);
+        assert_eq!(
+            count_coiled_coils_28_with_sp(slice, SignalPeptideOverride::Predicted),
+            topo_res.coiled_coils
+        );
+        assert_eq!(
+            count_coiled_coils_28_packed_with_termini(&packed_cc, sp_plus_cc.len(), termini),
+            topo_res.coiled_coils
+        );
+        assert_eq!(
+            count_coiled_coils_28_packed_with_sp_override(
+                &packed_cc,
+                sp_plus_cc.len(),
+                termini,
+                SignalPeptideOverride::Predicted
+            ),
+            topo_res.coiled_coils
+        );
+        assert_eq!(
+            count_coiled_coils_28_packed_with_sp_hint(
+                &packed_cc,
+                sp_plus_cc.len(),
+                termini.has_intact_n_term()
+            ),
+            topo_res.coiled_coils
+        );
+    }
+
+    // 3. ExtinctionRedoxConvention niche ADT parity + legacy max_hydro_19 >= 1.6 TM heuristic retired
+    assert_eq!(core::mem::size_of::<Option<ExtinctionRedoxConvention>>(), 1);
+    let cys_rich = parse_seq("ACDEFGHIKLMNPQRSTVWYCCCC");
+    let comp = AaComposition::from_residues(&cys_rich);
+    assert_eq!(
+        comp.extinction_coeff_280(ExtinctionRedoxConvention::OxidizedDisulfides),
+        comp.extinction_coeff_280_oxidized()
+    );
+    assert_eq!(
+        comp.extinction_coeff_280(ExtinctionRedoxConvention::ReducedThiols),
+        comp.extinction_coeff_280_reduced()
+    );
+    assert_eq!(
+        comp.abs_280_1g_per_l(ExtinctionRedoxConvention::OxidizedDisulfides)
+            .to_bits(),
+        comp.uv280_extinction().to_bits()
+    );
+    assert_eq!(
+        comp.abs_280_1g_per_l(ExtinctionRedoxConvention::ReducedThiols)
+            .to_bits(),
+        comp.abs_280_1g_per_l_reduced().to_bits()
+    );
+    let dto_no_tm = comp.to_summary_dto_with_max_hydro_19(2.5);
+    assert_eq!(
+        dto_no_tm.tm_helices, 0,
+        "to_summary_dto_with_max_hydro_19 must not fabricate tm_helices from legacy max_hydro_19 >= 1.6"
+    );
+}
+
+#[test]
 fn test_hessa_2007_reference_oracle_vectors_and_sbo_island_zero_truncation() {
     use super::hessa_segment_dg_kcal;
 

@@ -136,6 +136,24 @@ impl MotifCatalogSource {
     }
 }
 
+/// Closed deduplication and verbatim-parity policy linking a [`CuratedMotifEntry`] to
+/// `PROSITE_MOTIFS` (`size_of::<Option<PrositeOverridePolicy>>() == 1`, `INV-DOMAIN-ADT-NICHE-0`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum PrositeOverridePolicy {
+    /// Entry carries `prosite_accession: Some(acc)` and MUST match the official `ExPASy`
+    /// `PROSITE_MOTIFS` pattern verbatim when `acc` is present, deduplicating it in
+    /// `COMPILED_CATALOG_MOTIFS`.
+    VerbatimOfficial = 1,
+    /// Standalone curated motif (`prosite_accession: None`), e.g. broad structural metal-knuckle
+    /// motifs (`gata_zinc_finger`, `nuclear_receptor_c4`, `fe4s4_ferredoxin`); never suppresses
+    /// any official `PROSITE_MOTIFS` entry.
+    StandaloneCurated = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<PrositeOverridePolicy>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<PrositeOverridePolicy>>() == 1);
+
 /// Static `.rodata` entry for a curated biological/engineering motif alias (`@walker_a`, `@tev_protease`, etc.).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct CuratedMotifEntry {
@@ -145,6 +163,20 @@ pub struct CuratedMotifEntry {
     pub pattern: &'static str,
     pub prosite_accession: Option<&'static str>,
     pub description: &'static str,
+}
+
+impl CuratedMotifEntry {
+    /// Classifies whether this curated entry deduplicates an official `ExPASy` PROSITE pattern
+    /// verbatim or stands alone without suppressing official `PROSITE_MOTIFS` entries.
+    #[inline]
+    #[must_use]
+    pub const fn prosite_override_policy(&self) -> PrositeOverridePolicy {
+        if self.prosite_accession.is_some() {
+            PrositeOverridePolicy::VerbatimOfficial
+        } else {
+            PrositeOverridePolicy::StandaloneCurated
+        }
+    }
 }
 
 /// Static `.rodata` entry for an official `ExPASy` `prosite.dat` `TYPE=PATTERN` motif (`@PS00028`, `@ZINC_FINGER_C2H2_1`).
@@ -548,6 +580,20 @@ struct CompiledCatalogMotif {
     high_frequency: bool,
 }
 
+/// Curated motif handles classified as high-frequency / unspecific (matching `ScanProsite` `SKIP_FREQUENT`).
+/// Every ID in this table MUST exist in [`CURATED_MOTIFS`].
+pub const FREQUENT_CURATED_HANDLES: &[&str] = &[
+    "n_glycosylation",
+    "deamidation_ng",
+    "isomerization_dg",
+    "cdk_consensus",
+    "pka_consensus",
+    "sumoylation_psikxe",
+    "sh3_pxxp",
+    "degron_destruction_box",
+    "degron_ken_box",
+];
+
 /// Classifies short, unspecific PTM or low-information motifs (matching `ScanProsite` `SKIP_FREQUENT`).
 #[must_use]
 pub fn is_high_frequency_catalog_motif(
@@ -567,18 +613,6 @@ pub fn is_high_frequency_catalog_motif(
         "PS00013", // PROKAR_LIPOPROTEIN
         "PS00016", // RGD
         "PS00017", // ATP_GTP_A (short P-loop when unanchored is kept non-frequent in curated, check below)
-    ];
-    const FREQUENT_CURATED_HANDLES: &[&str] = &[
-        "n_glycosylation",
-        "deamidation_ng",
-        "isomerization_dg",
-        "oxidation_met_trp",
-        "cdk_consensus",
-        "pka_consensus",
-        "sumo_psi_kx_e",
-        "sh3_pxxp_class1",
-        "d_box_degron",
-        "ken_box_degron",
     ];
 
     if category.is_3di() {
@@ -643,11 +677,11 @@ static COMPILED_CATALOG_MOTIFS: LazyLock<Vec<CompiledCatalogMotif>> = LazyLock::
     }
 
     for entry in &PROSITE_MOTIFS {
-        // Skip official PROSITE entries already represented by a curated alias with the same accession
-        if CURATED_MOTIFS
-            .iter()
-            .any(|c| c.prosite_accession == Some(entry.accession))
-        {
+        // Skip official PROSITE entries already represented verbatim by a curated alias with the same accession
+        if CURATED_MOTIFS.iter().any(|c| {
+            c.prosite_override_policy() == PrositeOverridePolicy::VerbatimOfficial
+                && c.prosite_accession == Some(entry.accession)
+        }) {
             continue;
         }
         let meta = ResolvedNamedMotif {
@@ -1660,6 +1694,64 @@ impl MetalSpanScratch<'_> {
     }
 }
 
+#[derive(Copy, Clone)]
+enum KnuckleCLigandFilter {
+    CysOnly,
+    HisOnly,
+    CysOrHis,
+}
+
+impl KnuckleCLigandFilter {
+    #[inline]
+    const fn matches(self, r: Residue) -> bool {
+        match self {
+            Self::CysOnly => matches!(r, Residue::C),
+            Self::HisOnly => matches!(r, Residue::H),
+            Self::CysOrHis => matches!(r, Residue::C | Residue::H),
+        }
+    }
+}
+
+fn extract_variable_knuckle_metal_candidates(
+    id: &'static str,
+    compiled: &PrositePattern,
+    s: u16,
+    e: u16,
+    scratch: &mut MetalSpanScratch<'_>,
+) -> Option<(MetalClusterStoichiometry, Vec<u16>, Vec<u16>)> {
+    let (stoich, n_tokens, c_tokens, c_filter) = match id {
+        "gata_zinc_finger" => (
+            MetalClusterStoichiometry::Mononuclear4Symmetric,
+            0..3,
+            4..7,
+            KnuckleCLigandFilter::CysOnly,
+        ),
+        "zinc_finger_c2h2" => (
+            MetalClusterStoichiometry::Mononuclear4Symmetric,
+            0..3,
+            6..9,
+            KnuckleCLigandFilter::HisOnly,
+        ),
+        "phd_zinc_finger" => (
+            MetalClusterStoichiometry::Binuclear8,
+            0..3,
+            4..11,
+            KnuckleCLigandFilter::CysOrHis,
+        ),
+        _ => return None,
+    };
+    scratch.probe_variable_knuckle_tokens(compiled, s, e, n_tokens, c_tokens);
+    let n_cands =
+        collect_masked_positions_filtered(scratch.residues, scratch.n_mask_buf, s, e, |r| {
+            r == Residue::C
+        });
+    let c_cands =
+        collect_masked_positions_filtered(scratch.residues, scratch.c_mask_buf, s, e, |r| {
+            c_filter.matches(r)
+        });
+    Some((stoich, n_cands, c_cands))
+}
+
 fn extract_per_span_metal_candidates(
     id: &'static str,
     compiled: &PrositePattern,
@@ -1673,7 +1765,12 @@ fn extract_per_span_metal_candidates(
             vec![s],
             vec![s.saturating_add(4), e],
         ),
-        "fe2s2_ferredoxin" | "fe4s4_ferredoxin" => (
+        "fe2s2_ferredoxin" => (
+            MetalClusterStoichiometry::Mononuclear3,
+            vec![s],
+            vec![s.saturating_add(5), e],
+        ),
+        "fe4s4_ferredoxin" => (
             MetalClusterStoichiometry::Mononuclear4Symmetric,
             vec![s, s.saturating_add(3)],
             vec![s.saturating_add(6), s.saturating_add(10)],
@@ -1693,67 +1790,7 @@ fn extract_per_span_metal_candidates(
             vec![s, s.saturating_add(2)],
             vec![s.saturating_add(5), s.saturating_add(8)],
         ),
-        "gata_zinc_finger" => {
-            scratch.probe_variable_knuckle_tokens(compiled, s, e, 0..3, 4..7);
-            (
-                MetalClusterStoichiometry::Mononuclear4Symmetric,
-                collect_masked_positions_filtered(
-                    scratch.residues,
-                    scratch.n_mask_buf,
-                    s,
-                    e,
-                    |r| r == Residue::C,
-                ),
-                collect_masked_positions_filtered(
-                    scratch.residues,
-                    scratch.c_mask_buf,
-                    s,
-                    e,
-                    |r| r == Residue::C,
-                ),
-            )
-        }
-        "zinc_finger_c2h2" => {
-            scratch.probe_variable_knuckle_tokens(compiled, s, e, 0..3, 6..9);
-            (
-                MetalClusterStoichiometry::Mononuclear4Symmetric,
-                collect_masked_positions_filtered(
-                    scratch.residues,
-                    scratch.n_mask_buf,
-                    s,
-                    e,
-                    |r| r == Residue::C,
-                ),
-                collect_masked_positions_filtered(
-                    scratch.residues,
-                    scratch.c_mask_buf,
-                    s,
-                    e,
-                    |r| r == Residue::H,
-                ),
-            )
-        }
-        "phd_zinc_finger" => {
-            scratch.probe_variable_knuckle_tokens(compiled, s, e, 0..3, 4..11);
-            (
-                MetalClusterStoichiometry::Binuclear8,
-                collect_masked_positions_filtered(
-                    scratch.residues,
-                    scratch.n_mask_buf,
-                    s,
-                    e,
-                    |r| r == Residue::C,
-                ),
-                collect_masked_positions_filtered(
-                    scratch.residues,
-                    scratch.c_mask_buf,
-                    s,
-                    e,
-                    |r| matches!(r, Residue::C | Residue::H),
-                ),
-            )
-        }
-        _ => return None,
+        _ => extract_variable_knuckle_metal_candidates(id, compiled, s, e, scratch)?,
     };
     if n_cands.is_empty() || c_cands.is_empty() {
         return None;
