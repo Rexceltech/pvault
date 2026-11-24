@@ -36,6 +36,52 @@ pub const DLVO_LOW_CHARGE_HYDROPHILIC_SOL_FLOOR: f32 = 0.55;
 /// downgrade outside `|7.40 - pI| > 0.50` (`INV-W1B-BUFFER-ORTHOLOG-8`).
 pub const DLVO_LOW_CHARGE_HYDROPHILIC_GRAVY_CEILING: f32 = -0.20;
 
+/// Closed 1-byte niche classification of physiological `pH 7.40` Bjellqvist buffer zone
+/// (`size_of::<Option<BufferZoneVerdict>>() == 1`), aligned identically with
+/// [`IsoelectricBufferAuditDto::crashes_1d_at_ph74`] and [`Ph74BufferRiskTier`].
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum BufferZoneVerdict {
+    /// Outside the isoelectric proximity window (`|7.40 - pI| > 0.50`) with sufficient electrostatic
+    /// repulsion (`|Z(7.40)| >= 1.50`).
+    Safe = 0,
+    /// Outside the isoelectric proximity window (`|7.40 - pI| > 0.50`) but low net electrostatic
+    /// charge (`|Z(7.40)| < 1.50`).
+    LowNetChargeOnly = 1,
+    /// Inside the isoelectric proximity window (`|7.40 - pI| <= 0.50`, unconditionally regardless
+    /// of `|Z(7.40)|`), or non-finite (`NaN`/`±Inf`) fail-closed.
+    IsoelectricCrash = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<BufferZoneVerdict>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<BufferZoneVerdict>>() == 1);
+
+/// Reference physiological buffer pH (`7.40`) matching `PH_GRID_IDX_HEPES_74` in `f32` precision
+/// so `6.90_f32` and `7.90_f32` have exact bit-symmetric distance `0.50` from `7.40_f32`.
+const PH74_REFERENCE_F32: f32 = 7.40;
+
+/// Classifies a polypeptide's physiological `pH 7.40` Bjellqvist `(active_pi, net_charge_ph74)`
+/// pair into its canonical [`BufferZoneVerdict`] using [`ISOELECTRIC_CRASH_PI_MARGIN`] (`0.50`)
+/// and [`ISOELECTRIC_CRASH_ABS_Z_FLOOR`] (`1.50`):
+/// - Non-finite `active_pi` or `net_charge_ph74` fails closed to [`BufferZoneVerdict::IsoelectricCrash`].
+/// - `|7.40 - active_pi| <= 0.50` -> [`BufferZoneVerdict::IsoelectricCrash`] unconditionally.
+/// - `|7.40 - active_pi| > 0.50` and `|net_charge_ph74| < 1.50` -> [`BufferZoneVerdict::LowNetChargeOnly`].
+/// - `|7.40 - active_pi| > 0.50` and `|net_charge_ph74| >= 1.50` -> [`BufferZoneVerdict::Safe`].
+#[inline]
+#[must_use]
+pub fn classify_buffer_zone_ph74(active_pi: f32, net_charge_ph74: f32) -> BufferZoneVerdict {
+    if !active_pi.is_finite() || !net_charge_ph74.is_finite() {
+        return BufferZoneVerdict::IsoelectricCrash;
+    }
+    if f64::from((PH74_REFERENCE_F32 - active_pi).abs()) <= ISOELECTRIC_CRASH_PI_MARGIN {
+        BufferZoneVerdict::IsoelectricCrash
+    } else if f64::from(net_charge_ph74.abs()) < ISOELECTRIC_CRASH_ABS_Z_FLOOR {
+        BufferZoneVerdict::LowNetChargeOnly
+    } else {
+        BufferZoneVerdict::Safe
+    }
+}
+
 /// Closed 1-byte niche classification of pH 7.40 single-chain colloidal buffer risk
 /// (`INV-W1B-BUFFER-ORTHOLOG-8`).
 #[repr(u8)]
@@ -174,6 +220,14 @@ impl IsoelectricBufferAuditDto {
     #[must_use]
     pub fn crashes_1d_at_ph74(&self) -> bool {
         self.crashes_1d_at_grid(PH_GRID_IDX_HEPES_74)
+    }
+
+    /// Returns the canonical 3-way [`BufferZoneVerdict`] at physiological `pH 7.40` from
+    /// `(self.active_pi, self.net_charge_ph74)`.
+    #[inline]
+    #[must_use]
+    pub fn buffer_zone_verdict(&self) -> BufferZoneVerdict {
+        classify_buffer_zone_ph74(self.active_pi, self.net_charge_ph74)
     }
 
     /// Classifies single-chain pH 7.40 colloidal buffer risk under the conservative DLVO
@@ -652,4 +706,88 @@ pub fn evaluate_complex_narrow_colysis_ph_window(
         &min_margins,
         &min_charges,
     ))
+}
+
+#[cfg(test)]
+mod buffer_zone_verdict_tests {
+    use super::*;
+
+    #[test]
+    fn classify_buffer_zone_ph74_boundary_matrix_and_nan_fail_closed() {
+        // Inside |7.40 - pI| <= 0.50 (symmetric inclusive boundaries 6.90 and 7.90, center 7.40):
+        // ALWAYS IsoelectricCrash regardless of |Z| (matching crashes_1d_at_ph74 / classify_ph74_buffer_risk).
+        for pi in [6.90_f32, 7.40_f32, 7.90_f32] {
+            for z in [-5.0_f32, -1.50, -1.49, -0.5, 0.0, 0.5, 1.49, 1.50, 5.0] {
+                assert_eq!(
+                    classify_buffer_zone_ph74(pi, z),
+                    BufferZoneVerdict::IsoelectricCrash,
+                    "pI={pi}, Z={z} inside [6.90, 7.90] must classify as IsoelectricCrash"
+                );
+            }
+        }
+
+        // Outside |7.40 - pI| > 0.50 (6.89, 7.91, 8.75):
+        // |Z| < 1.50 -> LowNetChargeOnly; |Z| >= 1.50 -> Safe.
+        for pi in [6.89_f32, 7.91_f32, 8.75_f32] {
+            for z in [-1.49_f32, -0.5, 0.0, 0.5, 1.49] {
+                assert_eq!(
+                    classify_buffer_zone_ph74(pi, z),
+                    BufferZoneVerdict::LowNetChargeOnly,
+                    "pI={pi}, Z={z} outside [6.90, 7.90] with |Z| < 1.50 must be LowNetChargeOnly"
+                );
+            }
+            for z in [-5.0_f32, -1.50, 1.50, 5.0] {
+                assert_eq!(
+                    classify_buffer_zone_ph74(pi, z),
+                    BufferZoneVerdict::Safe,
+                    "pI={pi}, Z={z} outside [6.90, 7.90] with |Z| >= 1.50 must be Safe"
+                );
+            }
+        }
+
+        // Non-finite inputs fail closed to IsoelectricCrash.
+        for (pi, z) in [
+            (f32::NAN, 4.0),
+            (8.75, f32::NAN),
+            (f32::NAN, f32::NAN),
+            (f32::INFINITY, 4.0),
+            (f32::NEG_INFINITY, -4.0),
+            (8.75, f32::INFINITY),
+            (8.75, f32::NEG_INFINITY),
+        ] {
+            assert_eq!(
+                classify_buffer_zone_ph74(pi, z),
+                BufferZoneVerdict::IsoelectricCrash,
+                "non-finite (pI={pi}, Z={z}) must fail closed to IsoelectricCrash"
+            );
+        }
+
+        // IsoelectricBufferAuditDto::buffer_zone_verdict delegates identically.
+        let dto_safe = IsoelectricBufferAuditDto {
+            active_pi: 8.75,
+            net_charge_ph74: 1.50,
+            ..IsoelectricBufferAuditDto::default()
+        };
+        assert_eq!(dto_safe.buffer_zone_verdict(), BufferZoneVerdict::Safe);
+
+        let dto_low_z = IsoelectricBufferAuditDto {
+            active_pi: 8.75,
+            net_charge_ph74: 1.49,
+            ..IsoelectricBufferAuditDto::default()
+        };
+        assert_eq!(
+            dto_low_z.buffer_zone_verdict(),
+            BufferZoneVerdict::LowNetChargeOnly
+        );
+
+        let dto_crash = IsoelectricBufferAuditDto {
+            active_pi: 7.40,
+            net_charge_ph74: -0.5,
+            ..IsoelectricBufferAuditDto::default()
+        };
+        assert_eq!(
+            dto_crash.buffer_zone_verdict(),
+            BufferZoneVerdict::IsoelectricCrash
+        );
+    }
 }

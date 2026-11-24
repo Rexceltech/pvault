@@ -296,7 +296,8 @@ fn append_single_linker_diagnostic(
             ),
         );
     } else if let Some(ref prot) = lnk.protease_liability {
-        let is_natural = lnk.linker_class == "natural_interdomain";
+        let is_natural =
+            lnk.linker_class == pvault_core::biophysics::LinkerClass::NaturalInterdomain;
         let (sev, rem) = if is_natural {
             (
                 ConstructDiagnosticSeverity::Info,

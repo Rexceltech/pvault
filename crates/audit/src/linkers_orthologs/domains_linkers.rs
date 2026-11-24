@@ -1616,9 +1616,9 @@ fn build_tightened_synthetic_linker_entry(
     let sequence: String = slice.iter().map(|r| r.to_char()).collect();
     let comp = AaComposition::from_residues(slice);
     let linker_class = if slice.len() >= 8 && comp.gravy() > 0.50 {
-        "hydrophobic_collapse_risk".to_owned()
+        pvault_core::biophysics::LinkerClass::HydrophobicCollapseRisk
     } else {
-        "flexible_gs".to_owned()
+        pvault_core::biophysics::LinkerClass::FlexibleGs
     };
     let raw_dist_a = backbone
         .ca
@@ -1730,8 +1730,10 @@ pub(crate) fn evaluate_3d_anchored_inter_domain_linkers(
         let upgraded =
             build_tightened_synthetic_linker_entry(b, gap_span, anchor_a0, anchor_b0, intent);
         if let Some(existing) = linkers.iter_mut().find(|l| l.span == gap_span) {
-            let is_upgradeable_natural = existing.linker_class == "natural_interdomain"
-                || (existing.linker_class == "hydrophobic_collapse_risk"
+            let is_upgradeable_natural = existing.linker_class
+                == pvault_core::biophysics::LinkerClass::NaturalInterdomain
+                || (existing.linker_class
+                    == pvault_core::biophysics::LinkerClass::HydrophobicCollapseRisk
                     && !contains_core_synthetic_linker_motif(gap_slice));
             if is_upgradeable_natural {
                 *existing = upgraded;

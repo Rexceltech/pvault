@@ -69,12 +69,18 @@ pub(crate) const MIN_PROSS_MSA_NEFF: f32 = 20.0;
 /// domains, and standalone orphan fallback (`INV-SCI-EXTERNAL-ORACLE-1`,
 /// `INV-D2-PROSS-COLLOIDAL-GUARD-6`, `INV-W1B-IGV-PROSS-5`).
 #[derive(Copy, Clone, Debug, PartialEq)]
-pub(crate) enum ProssRescueAbstention {
+pub enum ProssRescueAbstention {
     NoLinked3d,
-    ShallowClade { clade_neff: f32, sampled_rows: u16 },
+    ShallowClade {
+        clade_neff: f32,
+        sampled_rows: u16,
+    },
     OrphanNoCluster,
     ColloidalChargeBlocked,
     AntibodyIgV,
+    /// Outer-membrane $\beta$-barrel (OMP) carrying lipid-facing transmembrane $\beta$-strands
+    /// incompatible with Goldenzweig et al. (2016) soluble cytosolic PROSS surface solubilization.
+    OuterMembraneBetaBarrel,
 }
 
 /// Single-source-of-truth abstention state recorded by the 3D `SERp` crystallization patch evaluator

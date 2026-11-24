@@ -5,11 +5,11 @@ mod complex_novelty;
 mod pairing_and_cofactors;
 mod templates;
 
-pub use pairing_and_cofactors::is_o2_labile_fes_hint;
 #[cfg(test)]
+pub(crate) use pairing_and_cofactors::has_multimer_compartment_conflict;
+pub use pairing_and_cofactors::is_o2_labile_fes_hint;
 pub(crate) use pairing_and_cofactors::{
     ChainConflictCompartment, classify_chain_conflict_compartment,
-    has_multimer_compartment_conflict,
 };
 pub(crate) use templates::{
     is_solved_experimental_hit, multimer_hits_already_have_exact_shared_stem,

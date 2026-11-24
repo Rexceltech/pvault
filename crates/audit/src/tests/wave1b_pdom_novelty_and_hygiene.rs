@@ -665,7 +665,10 @@ fn wave1b_req3_3d_dssp_linker_tightening_polymer_gap_delta_loop_and_symmetry() {
         "expected 1 tightened linker: {linkers_2aa:?}"
     );
     assert_eq!(linkers_2aa[0].sequence, "GS");
-    assert_eq!(linkers_2aa[0].linker_class, "flexible_gs");
+    assert_eq!(
+        linkers_2aa[0].linker_class,
+        pvault_core::biophysics::LinkerClass::FlexibleGs
+    );
     assert!(
         linkers_2aa[0].is_geometrically_strained,
         "2-aa GS linker stretched across >7 Å must be flagged as geometrically strained: {:?}",
@@ -688,7 +691,10 @@ fn wave1b_req3_3d_dssp_linker_tightening_polymer_gap_delta_loop_and_symmetry() {
         ConstructCompartmentIntent::Cytosolic,
     );
     assert_eq!(linkers_rel.len(), 1);
-    assert_eq!(linkers_rel[0].linker_class, "flexible_gs");
+    assert_eq!(
+        linkers_rel[0].linker_class,
+        pvault_core::biophysics::LinkerClass::FlexibleGs
+    );
     assert!(!linkers_rel[0].is_geometrically_strained);
 
     // 2. 4-aa `GGGS` linker (inside pvault-core's 4..=60 natural_interdomain band!) must upgrade
@@ -719,7 +725,10 @@ fn wave1b_req3_3d_dssp_linker_tightening_polymer_gap_delta_loop_and_symmetry() {
         "4-aa GGGS upgrade must replace natural_interdomain in-place with 0 duplicates: {linkers_4aa:?}"
     );
     assert_eq!(linkers_4aa[0].sequence, "GGGS");
-    assert_eq!(linkers_4aa[0].linker_class, "flexible_gs");
+    assert_eq!(
+        linkers_4aa[0].linker_class,
+        pvault_core::biophysics::LinkerClass::FlexibleGs
+    );
     assert!(linkers_4aa[0].is_geometrically_strained);
 }
 
@@ -751,7 +760,10 @@ fn wave1b_req3_natural_interdomain_connector_remains_unstrained() {
         ConstructCompartmentIntent::Cytosolic,
     );
     assert_eq!(linkers_nat.len(), 1);
-    assert_eq!(linkers_nat[0].linker_class, "natural_interdomain");
+    assert_eq!(
+        linkers_nat[0].linker_class,
+        pvault_core::biophysics::LinkerClass::NaturalInterdomain
+    );
     assert!(
         !linkers_nat[0].is_geometrically_strained,
         "Natural inter-domain connector must NEVER trigger geometric strain"
@@ -804,7 +816,10 @@ fn wave1b_req3_polymer_gap_delta_loop_and_non_monotone() {
         1,
         "Hydrophobic Δloop gap must upgrade in-place with 0 duplicates: {linkers_dloop:?}"
     );
-    assert_eq!(linkers_dloop[0].linker_class, "hydrophobic_collapse_risk");
+    assert_eq!(
+        linkers_dloop[0].linker_class,
+        pvault_core::biophysics::LinkerClass::HydrophobicCollapseRisk
+    );
     assert!(
         linkers_dloop[0].is_geometrically_strained,
         "PolymerGapRun missing-density Δloop must detect geometric strain"
@@ -873,9 +888,10 @@ fn wave1b_req3_nan_anchors_and_solvent_exposed_eaaak_symmetry() {
         ConstructCompartmentIntent::Cytosolic,
     );
     assert!(
-        linkers_eaaak
-            .iter()
-            .any(|l| l.linker_class == "rigid_helical_eaaak" && l.sequence.contains("EAAAK")),
+        linkers_eaaak.iter().any(|l| {
+            l.linker_class == pvault_core::biophysics::LinkerClass::RigidHelicalEaaak
+                && l.sequence.contains("EAAAK")
+        }),
         "Full-gap bridging EAAAK helical linker must stay Unassigned and detected: {linkers_eaaak:?}"
     );
 
@@ -906,9 +922,10 @@ fn wave1b_req3_nan_anchors_and_solvent_exposed_eaaak_symmetry() {
         ConstructCompartmentIntent::Cytosolic,
     );
     assert!(
-        linkers_asym
-            .iter()
-            .any(|l| l.linker_class == "rigid_helical_eaaak" && l.sequence.contains("EAAAKEAAAK")),
+        linkers_asym.iter().any(|l| {
+            l.linker_class == pvault_core::biophysics::LinkerClass::RigidHelicalEaaak
+                && l.sequence.contains("EAAAKEAAAK")
+        }),
         "Asymmetric flush solvent-exposed EAAAK helix must remain Unassigned: {linkers_asym:?}"
     );
 }

@@ -982,6 +982,9 @@ fn format_pross_skip_message(
         RescueTrackOutcome::Skipped(ProssRescueAbstention::AntibodyIgV) => Some(format!(
             "3D PROSS surface solubilization skipped: immunoglobulin variable domain detected (Goldenzweig et al., 2016 — somatic hypermutation inflates CDR entropy, so unconstrained MSA-entropy PROSS abstains to protect antigen-binding loops){serp_suffix}."
         )),
+        RescueTrackOutcome::Skipped(ProssRescueAbstention::OuterMembraneBetaBarrel) => Some(format!(
+            "3D PROSS surface solubilization skipped: outer-membrane β-barrel detected — lipid-facing transmembrane β-strands require hydrophobic membrane-contact surfaces unsuitable for soluble cytosolic PROSS surface solubilization (Goldenzweig et al., 2016){serp_suffix}."
+        )),
         RescueTrackOutcome::NoneNeeded | RescueTrackOutcome::Proposed(_) => None,
     }
 }
@@ -1353,5 +1356,23 @@ pub(crate) fn collapse_uniform_opt_out_skipped_diagnostics(
             rule.code,
             rule.format_collapsed_message(n, intent),
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outer_membrane_beta_barrel_pross_abstention_formats_scientific_copy() {
+        let outcome = RescueTrackOutcome::Skipped(ProssRescueAbstention::OuterMembraneBetaBarrel);
+        let msg = format_pross_skip_message(&outcome, Some("uniref30_2601"), true)
+            .expect("OuterMembraneBetaBarrel must emit PROSS skip message");
+        assert!(
+            msg.contains("outer-membrane")
+                && msg.contains("β-barrel")
+                && msg.contains("lipid-facing"),
+            "unexpected OMP PROSS abstention copy: {msg}"
+        );
     }
 }

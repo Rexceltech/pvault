@@ -29,6 +29,43 @@ use smallvec::SmallVec;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+/// Closed selector for construct audit cluster/family targeting across CLI, MCP, and REST.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AuditRequestSelector {
+    /// Automatic homology-based cluster discovery (neither `cluster_id` nor `family_name` specified).
+    Auto,
+    /// Explicit 0-based numeric [`pvault_core::types::ClusterId`] (`NonMaxU32`, `0` valid, `u32::MAX` invalid).
+    ClusterId(pvault_core::types::ClusterId),
+    /// Explicit trimmed non-empty family accession/name (e.g., `"PF00071"`).
+    FamilyName(String),
+}
+
+/// Parses optional `(cluster_id, family_name)` request parameters into a validated
+/// [`AuditRequestSelector`]:
+/// - Treats blank or whitespace-only `family_name` as `None`.
+/// - Rejects specifying both `cluster_id` and a non-empty `family_name` with
+///   `"Specify either cluster_id or family_name, not both"`.
+/// - Validates `cluster_id` via [`pvault_core::types::ClusterId::new`] (`NonMaxU32`: `0` is valid
+///   [`pvault_core::types::ClusterId::ZERO`], `u32::MAX` is rejected as invalid).
+pub fn parse_audit_request_selector(
+    cluster_id: Option<u32>,
+    family_name: Option<&str>,
+) -> anyhow::Result<AuditRequestSelector> {
+    let trimmed_family = family_name.map(str::trim).filter(|s| !s.is_empty());
+    match (cluster_id, trimmed_family) {
+        (Some(_), Some(_)) => {
+            anyhow::bail!("Specify either cluster_id or family_name, not both");
+        }
+        (Some(raw), None) => {
+            let cid = pvault_core::types::ClusterId::new(raw)
+                .ok_or_else(|| anyhow::anyhow!("Invalid cluster_id {raw}"))?;
+            Ok(AuditRequestSelector::ClusterId(cid))
+        }
+        (None, Some(fam)) => Ok(AuditRequestSelector::FamilyName(fam.to_owned())),
+        (None, None) => Ok(AuditRequestSelector::Auto),
+    }
+}
+
 /// Controls whether single-vault executions through [`VaultGroup`] (`ResolvedVaultTargets`)
 /// stamp `vault: Some(vault_name)` or preserve `vault: None` (`INV-VAULT-GROUP-ZERO-ALLOC-DEDUP-4`).
 #[repr(u8)]
@@ -1483,5 +1520,57 @@ mod tests {
         assert_eq!(crop.trimmed_c_term_residues, 0);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_parse_audit_request_selector_all_combinations() {
+        // 1. Neither specified -> Auto
+        assert_eq!(
+            parse_audit_request_selector(None, None).expect("none/none -> Auto"),
+            AuditRequestSelector::Auto
+        );
+
+        // 2. Blank/whitespace-only family_name -> treated as None -> Auto
+        assert_eq!(
+            parse_audit_request_selector(None, Some("   \t\n ")).expect("blank family -> Auto"),
+            AuditRequestSelector::Auto
+        );
+
+        // 3. Valid 0-based ClusterId (including ClusterId::ZERO and non-zero with blank family)
+        assert_eq!(
+            parse_audit_request_selector(Some(0), None).expect("cluster_id 0 is valid NonMaxU32"),
+            AuditRequestSelector::ClusterId(pvault_core::types::ClusterId::ZERO)
+        );
+        assert_eq!(
+            parse_audit_request_selector(Some(42), Some("  ")).expect("cluster_id 42 + blank fam"),
+            AuditRequestSelector::ClusterId(
+                pvault_core::types::ClusterId::new(42).expect("valid cid 42")
+            )
+        );
+
+        // 4. Invalid ClusterId sentinel (u32::MAX, outside NonMaxU32) -> explicit error
+        let err_invalid_cid = parse_audit_request_selector(Some(u32::MAX), None)
+            .expect_err("u32::MAX must fail invalid cluster_id");
+        assert!(
+            err_invalid_cid.to_string().contains("Invalid cluster_id"),
+            "unexpected error: {err_invalid_cid}"
+        );
+
+        // 5. Trimmed non-empty family_name -> FamilyName
+        assert_eq!(
+            parse_audit_request_selector(None, Some("  PF00071 \n"))
+                .expect("trimmed family_name -> FamilyName"),
+            AuditRequestSelector::FamilyName("PF00071".to_owned())
+        );
+
+        // 6. Both cluster_id and non-empty family_name -> mutual exclusion error (even if cid is u32::MAX)
+        for cid in [0, 7, u32::MAX] {
+            let err_both = parse_audit_request_selector(Some(cid), Some("PF00071"))
+                .expect_err("both cluster_id and family_name must fail");
+            assert_eq!(
+                err_both.to_string(),
+                "Specify either cluster_id or family_name, not both"
+            );
+        }
     }
 }

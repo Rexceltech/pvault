@@ -31,7 +31,8 @@ pub use crate::reader::{
     P3dSearchFilterCtx, PrositeScanMode, Structural3DiSearchParams, ViolationSeverityTier,
 };
 pub use catalog::{
-    ResolvedVaultTargets, VaultCatalog, VaultGroup, VaultProvenancePolicy, VaultTargetQuery,
+    AuditRequestSelector, ResolvedVaultTargets, VaultCatalog, VaultGroup, VaultProvenancePolicy,
+    VaultTargetQuery, parse_audit_request_selector,
 };
 pub use colabfold::{ColabFoldArchiveBundle, ColabFoldAuditContext, ColabFoldSynthesisOptions};
 pub use discovery::{
@@ -49,19 +50,19 @@ pub use discovery::{
     resolve_aligned_ca_coords_from_p3d, validate_cluster_sort_window,
 };
 pub use dto::{
-    CleavageMatureProfileDto, ClusterInspectionDto, ConformationComparisonDto, ConformationFilter,
-    ConservedColumnDto, ConstellationBatchReportDto, ConstellationChainHitDto,
+    BufferZoneVerdict, CleavageMatureProfileDto, ClusterInspectionDto, ConformationComparisonDto,
+    ConformationFilter, ConservedColumnDto, ConstellationBatchReportDto, ConstellationChainHitDto,
     ConstructCompartmentIntent, ConstructDiagnosticCategory, ConstructDiagnosticSeverity,
     ConstructPreFlightStatus, ConstructRescueReportDto, FederatedDedupMode, Geometry3dQuery,
     Geometry3dReportDto, HomologClusterHitDto, HomologSearchDto, HomologSortOrder,
     HostNDegronOutcomeDto, InspectSelector, InterDomainLinkerAuditDto, IsoelectricBufferAuditDto,
-    LengthWindow, LookupEnrichment, MAX_CONTACT_PAIRS, MapExcisionOutcome, Measure3dTarget,
-    MetadataFilterReport, MetadataFilterSpec, MetadataFilterSummaryDto, NDegronAuditDto,
-    NDegronPathway, NDegronStabilityTier, PrositeSampleHitDto, PrositeSearchDto,
+    LengthWindow, LinkerClass, LookupEnrichment, MAX_CONTACT_PAIRS, MapExcisionOutcome,
+    Measure3dTarget, MetadataFilterReport, MetadataFilterSpec, MetadataFilterSummaryDto,
+    NDegronAuditDto, NDegronPathway, NDegronStabilityTier, PrositeSampleHitDto, PrositeSearchDto,
     ProssRescueMutationDto, ResidueContactMeasurementDto, ResidueContactQuery,
     ResidueEvolutionaryPrior, SearchResultWithBitmap, SequenceLookupRecordDto, SerpPatchDto,
     StoredEnsemble3D, TaxonCountDto, TerminalBoundaryCapAuditDto, TerminiFlagsDto,
-    VaultOverviewDto, VaultSectionDto, evaluate_n_degron_audit,
+    VaultOverviewDto, VaultSectionDto, classify_buffer_zone_ph74, evaluate_n_degron_audit,
 };
 pub use filter::{
     ClusterPageMaterializeOpts, QueryClustersReportDto, QueryStatementExecOptions,

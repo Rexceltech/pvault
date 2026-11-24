@@ -145,7 +145,7 @@ fn test_coiled_coil_heptad_core_mask_and_inter_domain_linker_audit() {
         ConstructCompartmentIntent::Secreted,
     );
     assert_eq!(nat_linkers.len(), 1);
-    assert_eq!(nat_linkers[0].linker_class, "natural_interdomain");
+    assert_eq!(nat_linkers[0].linker_class, LinkerClass::NaturalInterdomain);
     assert!(
         !nat_linkers[0].is_geometrically_strained,
         "natural_interdomain linker must NEVER flag geometric strain"
@@ -1051,7 +1051,7 @@ fn test_wave_a1_linker_origin_strain_threshold_furin_and_cap_rebase() {
         Some(&ca_ok),
         ConstructCompartmentIntent::Cytosolic,
     );
-    assert_eq!(l_ok[0].linker_class, "flexible_gs");
+    assert_eq!(l_ok[0].linker_class, LinkerClass::FlexibleGs);
     assert!(!l_ok[0].is_geometrically_strained);
 
     ca_ok[17] = Some([22.8, 0.0, 0.0]);

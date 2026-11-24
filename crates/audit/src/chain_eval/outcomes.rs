@@ -19,7 +19,9 @@ use crate::dto::{
 use crate::multimer::is_o2_labile_fes_hint;
 use crate::surface_and_rescue::{CLADE_MIN_NEFF, MIN_PROSS_MSA_NEFF};
 use pvault_core::biophysics::{
-    ConstructCompartmentIntent, InterDomainLinkerAuditDto, SolubleCoreCropDto, TopologySpanKind,
+    BlockedProteaseSiteDto, CleavageMatureProfileDto, ConstructCompartmentIntent,
+    DetectedTerminalTagDto, InterDomainLinkerAuditDto, SolubleCoreCropDto, TerminalTagKind,
+    TopologySpanKind,
 };
 use pvault_core::epistasis::ConstructFitnessSummary;
 use pvault_core::types::{CofactorClass, ConstructSpan1};
@@ -1073,5 +1075,245 @@ impl LinkerEvalOutcome {
                 }
             }
         }
+    }
+}
+
+/// Closed 1-byte classification distinguishing structural long-range disulfide bridges from
+/// redox-active vicinal `C-x-x-C` catalytic disulfides (`|i - j| == 3`, e.g., thioredoxin/DsbA/Grx)
+/// (`size_of::<Option<DisulfideClass>>() == 1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum DisulfideClass {
+    /// Non-vicinal structural covalent disulfide bridge (`|i - j| != 3`).
+    Structural = 0,
+    /// Vicinal `C-x-x-C` catalytic/redox-active disulfide (`|i - j| == 3`).
+    CatalyticVicinalCxxC = 1,
+}
+
+const _: () = assert!(core::mem::size_of::<DisulfideClass>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<DisulfideClass>>() == 1);
+
+/// Classifies an intra-chain 1-based cysteine disulfide pair `(res_i_1based, res_j_1based)` as
+/// [`DisulfideClass::CatalyticVicinalCxxC`] when `|res_j - res_i| == 3`, otherwise
+/// [`DisulfideClass::Structural`]. Order-invariant and overflow-free.
+#[inline]
+#[must_use]
+pub const fn classify_disulfide_pair(res_i_1based: u16, res_j_1based: u16) -> DisulfideClass {
+    if res_j_1based.abs_diff(res_i_1based) == 3 {
+        DisulfideClass::CatalyticVicinalCxxC
+    } else {
+        DisulfideClass::Structural
+    }
+}
+
+/// Closed 4-variant classification of engineered synthetic purification/fusion tag cassettes on a
+/// construct chain, strictly filtering out biological [`TerminalTagKind::SignalPeptide`] leaders
+/// and endogenous `"Signal peptidase I"` cleavage so native secretory leaders never classify as
+/// affinity tags.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TagCassetteOutcome {
+    /// No engineered affinity/epitope/fusion tags and no synthetic protease cleavage cassette.
+    NoSyntheticTags,
+    /// Engineered synthetic protease cleavage site present without blocked `P1' == Pro` sites.
+    CleavableSyntheticTag {
+        synthetic_tags: Vec<DetectedTerminalTagDto>,
+        protease_site: String,
+    },
+    /// One or more engineered synthetic tags present with neither a synthetic protease cleavage
+    /// site nor a blocked protease site (covalently retained on the mature polypeptide).
+    RetainedSyntheticTag {
+        synthetic_tags: Vec<DetectedTerminalTagDto>,
+    },
+    /// At least one terminal synthetic protease recognition site is sterically blocked (e.g., `P1' == Pro`);
+    /// fails closed with precedence over cleavable/retained states so broken cleavage is never masked.
+    BlockedCleavageTag {
+        synthetic_tags: Vec<DetectedTerminalTagDto>,
+        blocked_sites: Vec<BlockedProteaseSiteDto>,
+    },
+}
+
+impl TagCassetteOutcome {
+    /// Derives [`Self`] deterministically from `profile`, filtering out
+    /// [`TerminalTagKind::SignalPeptide`] and endogenous `"Signal peptidase I"` cleavage.
+    #[must_use]
+    pub fn from_cleavage_profile(profile: &CleavageMatureProfileDto) -> Self {
+        let synthetic_tags: Vec<DetectedTerminalTagDto> = profile
+            .detected_tags
+            .iter()
+            .copied()
+            .filter(|tag| tag.kind != TerminalTagKind::SignalPeptide)
+            .collect();
+        if !profile.blocked_protease_sites.is_empty() {
+            return Self::BlockedCleavageTag {
+                synthetic_tags,
+                blocked_sites: profile.blocked_protease_sites.clone(),
+            };
+        }
+        let synthetic_protease = profile
+            .protease_site
+            .as_deref()
+            .map(str::trim)
+            .filter(|ps| !ps.is_empty() && !ps.eq_ignore_ascii_case("Signal peptidase I"));
+        if let Some(ps) = synthetic_protease {
+            Self::CleavableSyntheticTag {
+                synthetic_tags,
+                protease_site: ps.to_owned(),
+            }
+        } else if !synthetic_tags.is_empty() {
+            Self::RetainedSyntheticTag { synthetic_tags }
+        } else {
+            Self::NoSyntheticTags
+        }
+    }
+}
+
+#[cfg(test)]
+mod phase0_adt_tests {
+    use super::*;
+    use pvault_core::biophysics::TagTerminus;
+    use pvault_core::types::Residue;
+
+    fn span(s: u16, e: u16) -> ConstructSpan1 {
+        ConstructSpan1::from_raw_1based(s, e).expect("valid span")
+    }
+
+    #[test]
+    fn classify_disulfide_pair_vicinal_vs_structural_and_symmetry() {
+        assert_eq!(
+            classify_disulfide_pair(32, 35),
+            DisulfideClass::CatalyticVicinalCxxC
+        );
+        assert_eq!(
+            classify_disulfide_pair(35, 32),
+            DisulfideClass::CatalyticVicinalCxxC
+        );
+        assert_eq!(
+            classify_disulfide_pair(1, 4),
+            DisulfideClass::CatalyticVicinalCxxC
+        );
+        assert_eq!(
+            classify_disulfide_pair(u16::MAX - 3, u16::MAX),
+            DisulfideClass::CatalyticVicinalCxxC
+        );
+        for (i, j) in [
+            (0, 0),
+            (10, 10),
+            (10, 11),
+            (10, 12),
+            (10, 14),
+            (1, 100),
+            (u16::MIN, u16::MAX),
+        ] {
+            assert_eq!(
+                classify_disulfide_pair(i, j),
+                DisulfideClass::Structural,
+                "pair ({i}, {j}) must classify as Structural"
+            );
+            assert_eq!(
+                classify_disulfide_pair(j, i),
+                DisulfideClass::Structural,
+                "reversed pair ({j}, {i}) must classify as Structural"
+            );
+        }
+    }
+
+    #[test]
+    fn tag_cassette_outcome_filters_signal_peptides_and_classifies_all_states() {
+        let sp_tag = DetectedTerminalTagDto {
+            kind: TerminalTagKind::SignalPeptide,
+            terminus: TagTerminus::NTerm,
+            span: span(1, 20),
+        };
+        let his_n = DetectedTerminalTagDto {
+            kind: TerminalTagKind::HisTag,
+            terminus: TagTerminus::NTerm,
+            span: span(1, 8),
+        };
+        let his_c = DetectedTerminalTagDto {
+            kind: TerminalTagKind::HisTag,
+            terminus: TagTerminus::CTerm,
+            span: span(120, 125),
+        };
+
+        // 1. Pure SignalPeptide (with or without Signal peptidase I) -> NoSyntheticTags
+        let sp_only = CleavageMatureProfileDto {
+            detected_tags: vec![sp_tag],
+            protease_site: Some("Signal peptidase I".to_owned()),
+            ..CleavageMatureProfileDto::default()
+        };
+        assert_eq!(
+            TagCassetteOutcome::from_cleavage_profile(&sp_only),
+            TagCassetteOutcome::NoSyntheticTags
+        );
+
+        let sp_no_prot = CleavageMatureProfileDto {
+            detected_tags: vec![sp_tag],
+            protease_site: None,
+            ..CleavageMatureProfileDto::default()
+        };
+        assert_eq!(
+            TagCassetteOutcome::from_cleavage_profile(&sp_no_prot),
+            TagCassetteOutcome::NoSyntheticTags
+        );
+
+        // 2. SignalPeptide + uncleaved C-term HisTag + Signal peptidase I -> RetainedSyntheticTag (only HisTag)
+        let sp_plus_chis = CleavageMatureProfileDto {
+            detected_tags: vec![sp_tag, his_c],
+            protease_site: Some("Signal peptidase I".to_owned()),
+            ..CleavageMatureProfileDto::default()
+        };
+        assert_eq!(
+            TagCassetteOutcome::from_cleavage_profile(&sp_plus_chis),
+            TagCassetteOutcome::RetainedSyntheticTag {
+                synthetic_tags: vec![his_c],
+            }
+        );
+
+        // 3. Uncleaved N-term HisTag -> RetainedSyntheticTag
+        let retained = CleavageMatureProfileDto {
+            detected_tags: vec![his_n],
+            ..CleavageMatureProfileDto::default()
+        };
+        assert_eq!(
+            TagCassetteOutcome::from_cleavage_profile(&retained),
+            TagCassetteOutcome::RetainedSyntheticTag {
+                synthetic_tags: vec![his_n],
+            }
+        );
+
+        // 4. Cleavable N-term HisTag + TEV -> CleavableSyntheticTag
+        let cleavable = CleavageMatureProfileDto {
+            detected_tags: vec![his_n],
+            protease_site: Some("TEV (ENLYFQ↓X)".to_owned()),
+            ..CleavageMatureProfileDto::default()
+        };
+        assert_eq!(
+            TagCassetteOutcome::from_cleavage_profile(&cleavable),
+            TagCassetteOutcome::CleavableSyntheticTag {
+                synthetic_tags: vec![his_n],
+                protease_site: "TEV (ENLYFQ↓X)".to_owned(),
+            }
+        );
+
+        // 5. Blocked P1' == Pro protease site takes fail-closed precedence -> BlockedCleavageTag
+        let blocked_site = BlockedProteaseSiteDto {
+            label: "TEV (ENLYFQ↓X)".to_owned(),
+            terminus: TagTerminus::NTerm,
+            motif_span: span(9, 14),
+            p1_prime: Residue::P,
+        };
+        let blocked = CleavageMatureProfileDto {
+            detected_tags: vec![his_n, sp_tag],
+            blocked_protease_sites: vec![blocked_site.clone()],
+            protease_site: Some("C-term HRV-3C (LEVLFQ↓GP)".to_owned()),
+            ..CleavageMatureProfileDto::default()
+        };
+        assert_eq!(
+            TagCassetteOutcome::from_cleavage_profile(&blocked),
+            TagCassetteOutcome::BlockedCleavageTag {
+                synthetic_tags: vec![his_n],
+                blocked_sites: vec![blocked_site],
+            }
+        );
     }
 }

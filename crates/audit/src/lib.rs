@@ -9,6 +9,7 @@
 //! `INV-AUDIT-PARITY-3`).
 
 mod chain_eval;
+mod coherence;
 mod composite_3d;
 mod crop_3d;
 mod diagnostics;
@@ -28,7 +29,10 @@ mod proptest_metamorphic;
 #[cfg(test)]
 mod tests;
 
-pub use chain_eval::outcomes::{CropDecision, CropReason};
+pub use chain_eval::outcomes::{
+    CropDecision, CropReason, DisulfideClass, TagCassetteOutcome, classify_disulfide_pair,
+};
+pub use coherence::{CoherenceViolation, CoherenceViolationKind, check_report_coherence};
 pub use diagnostics::AuditDiagnosticCode;
 pub use domak_3d::{Domak3dInput, segment_domains_domak_3d};
 pub use dto::{
@@ -47,6 +51,7 @@ pub use multimer::is_o2_labile_fes_hint;
 pub use pvault_core::types::CofactorClass;
 pub use surface_and_rescue::{
     Cluster3dConstructEvalRequest, ClusterRescueEvalSpec, PreparedCluster3dConstructAudit,
+    ProssRescueAbstention,
 };
 pub use variants::{
     VariantSynthesisContext, synthesize_variant_panel_from_components,

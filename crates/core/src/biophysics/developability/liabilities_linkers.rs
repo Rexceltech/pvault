@@ -43,13 +43,64 @@ pub fn find_longest_poly_gln_tract(residues: &[Residue]) -> Option<ConstructSpan
     ConstructSpan1::from_raw_1based(start_1b, end_1b)
 }
 
+/// Closed 1-byte classification of an inter-domain fusion or natural connector linker
+/// (`size_of::<Option<LinkerClass>>() == 1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum LinkerClass {
+    /// Flexible glycine-serine / polar engineered spacer (`GGGGS`, `GSAGSA`, `KESGSVSSEQLAQFRSLD`, or short synthetic GS).
+    FlexibleGs = 1,
+    /// Rigid $\alpha$-helical salt-bridged spacer (`EAAAK` repeat).
+    RigidHelicalEaaak = 2,
+    /// Rigid proline-alanine steric spacer (`PAPAP` repeat).
+    RigidProlinePapap = 3,
+    /// Long hydrophobic inter-domain span (`len >= 8` and `GRAVY > 0.50`) prone to hydrophobic collapse.
+    HydrophobicCollapseRisk = 4,
+    /// Native non-engineered inter-domain connector between annotated structural domains.
+    NaturalInterdomain = 5,
+}
+
+const _: () = assert!(core::mem::size_of::<LinkerClass>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<LinkerClass>>() == 1);
+
+impl LinkerClass {
+    /// Canonical lowercase `snake_case` wire string for this linker class.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FlexibleGs => "flexible_gs",
+            Self::RigidHelicalEaaak => "rigid_helical_eaaak",
+            Self::RigidProlinePapap => "rigid_proline_papap",
+            Self::HydrophobicCollapseRisk => "hydrophobic_collapse_risk",
+            Self::NaturalInterdomain => "natural_interdomain",
+        }
+    }
+}
+
+impl core::fmt::Display for LinkerClass {
+    #[inline]
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl AsRef<str> for LinkerClass {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
 /// Multi-domain fusion linker geometry, protease susceptibility, and 3D Euclidean strain audit (`RM-116`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct InterDomainLinkerAuditDto {
     pub span: ConstructSpan1,
     pub sequence: String,
-    pub linker_class: String,
+    pub linker_class: LinkerClass,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protease_liability: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -70,7 +121,7 @@ const _: () = assert!(core::mem::size_of::<Option<LinkerOrigin>>() == 1);
 struct LinkerSliceSpec {
     start_0: usize,
     end_0_excl: usize,
-    base_class: &'static str,
+    base_class: LinkerClass,
     origin: LinkerOrigin,
 }
 
@@ -113,17 +164,17 @@ pub fn mark_coiled_coil_heptad_core_mask(residues: &[Residue], mask: &mut [bool]
     }
 }
 
-const SYNTHETIC_LINKER_MOTIFS: [(&str, &[Residue]); 5] = [
+const SYNTHETIC_LINKER_MOTIFS: [(LinkerClass, &[Residue]); 5] = [
     (
-        "flexible_gs",
+        LinkerClass::FlexibleGs,
         &[Residue::G, Residue::G, Residue::G, Residue::G, Residue::S],
     ),
     (
-        "rigid_helical_eaaak",
+        LinkerClass::RigidHelicalEaaak,
         &[Residue::E, Residue::A, Residue::A, Residue::A, Residue::K],
     ),
     (
-        "flexible_gs",
+        LinkerClass::FlexibleGs,
         &[
             Residue::G,
             Residue::S,
@@ -134,11 +185,11 @@ const SYNTHETIC_LINKER_MOTIFS: [(&str, &[Residue]); 5] = [
         ],
     ),
     (
-        "rigid_proline_papap",
+        LinkerClass::RigidProlinePapap,
         &[Residue::P, Residue::A, Residue::P, Residue::A, Residue::P],
     ),
     (
-        "flexible_gs",
+        LinkerClass::FlexibleGs,
         &[
             Residue::K,
             Residue::E,
@@ -163,7 +214,7 @@ const SYNTHETIC_LINKER_MOTIFS: [(&str, &[Residue]); 5] = [
 ];
 
 #[inline]
-fn classify_synthetic_linker_subsequence(slice: &[Residue]) -> Option<&'static str> {
+fn classify_synthetic_linker_subsequence(slice: &[Residue]) -> Option<LinkerClass> {
     for (cls, motif) in SYNTHETIC_LINKER_MOTIFS {
         if slice.len() >= motif.len() && slice.windows(motif.len()).any(|w| w == motif) {
             return Some(cls);
@@ -223,9 +274,9 @@ fn build_linker_audit_entry_resolved_anchors(
     let seq_str: String = slice.iter().map(|r| r.to_char()).collect();
     let comp = AaComposition::from_residues(slice);
     let linker_class = if slice.len() >= 8 && comp.gravy() > 0.50 {
-        "hydrophobic_collapse_risk".to_owned()
+        LinkerClass::HydrophobicCollapseRisk
     } else {
-        spec.base_class.to_owned()
+        spec.base_class
     };
     let raw_dist_a = anchor_ca_pair.and_then(|(ca_a, ca_b)| {
         let dx = ca_b[0] - ca_a[0];
@@ -279,61 +330,72 @@ fn resolve_optional_anchor_pair(
     Some(((*coords.get(anchor_a)?)?, (*coords.get(anchor_b)?)?))
 }
 
-fn scan_inter_domain_linkers_with_anchor_lookup<F>(
+fn scan_annotated_domain_gap_linkers<F>(
     residues: &[Residue],
+    n: usize,
     domain_spans: &[ConstructSpan1],
     intent: ConstructCompartmentIntent,
-    lookup_anchors: F,
-) -> Vec<InterDomainLinkerAuditDto>
-where
+    lookup_anchors: &F,
+    results: &mut Vec<InterDomainLinkerAuditDto>,
+) where
     F: Fn(usize, usize) -> Option<([f32; 3], [f32; 3])>,
 {
-    let n = residues.len().min(usize::from(u16::MAX));
-    if n < 10 {
-        return Vec::new();
+    if domain_spans.len() < 2 {
+        return;
     }
-    let mut results = Vec::new();
-
-    if domain_spans.len() >= 2 {
-        let mut sorted_spans = domain_spans.to_vec();
-        sorted_spans.sort_unstable();
-        for pair in sorted_spans.windows(2) {
-            let prev_end_1 = usize::from(pair[0].end_1based());
-            let next_start_1 = usize::from(pair[1].start_1based());
-            if next_start_1 > prev_end_1 + 1 {
-                let gap_start_0 = prev_end_1.min(n);
-                let gap_end_0 = next_start_1.saturating_sub(1).min(n);
-                let gap_len = gap_end_0.saturating_sub(gap_start_0);
-                if (4..=60).contains(&gap_len) {
-                    let (base_class, origin) =
-                        classify_synthetic_linker_subsequence(&residues[gap_start_0..gap_end_0])
-                            .map_or(
-                                ("natural_interdomain", LinkerOrigin::NaturalInterdomain),
-                                |cls| (cls, LinkerOrigin::EngineeredSynthetic),
-                            );
-                    let anchor_a = gap_start_0.saturating_sub(1);
-                    let anchor_b = gap_end_0.min(n.saturating_sub(1));
-                    if let Some(entry) = build_linker_audit_entry_resolved_anchors(
-                        residues,
-                        LinkerSliceSpec {
-                            start_0: gap_start_0,
-                            end_0_excl: gap_end_0,
-                            base_class,
-                            origin,
-                        },
-                        intent,
-                        lookup_anchors(anchor_a, anchor_b),
-                    ) {
-                        results.push(entry);
-                    }
-                }
-            }
+    let mut sorted_spans = domain_spans.to_vec();
+    sorted_spans.sort_unstable();
+    for pair in sorted_spans.windows(2) {
+        let prev_end_1 = usize::from(pair[0].end_1based());
+        let next_start_1 = usize::from(pair[1].start_1based());
+        if next_start_1 <= prev_end_1 + 1 {
+            continue;
+        }
+        let gap_start_0 = prev_end_1.min(n);
+        let gap_end_0 = next_start_1.saturating_sub(1).min(n);
+        let gap_len = gap_end_0.saturating_sub(gap_start_0);
+        if !(4..=60).contains(&gap_len) {
+            continue;
+        }
+        let (base_class, origin) =
+            classify_synthetic_linker_subsequence(&residues[gap_start_0..gap_end_0]).map_or(
+                (
+                    LinkerClass::NaturalInterdomain,
+                    LinkerOrigin::NaturalInterdomain,
+                ),
+                |cls| (cls, LinkerOrigin::EngineeredSynthetic),
+            );
+        let anchor_a = gap_start_0.saturating_sub(1);
+        let anchor_b = gap_end_0.min(n.saturating_sub(1));
+        if let Some(entry) = build_linker_audit_entry_resolved_anchors(
+            residues,
+            LinkerSliceSpec {
+                start_0: gap_start_0,
+                end_0_excl: gap_end_0,
+                base_class,
+                origin,
+            },
+            intent,
+            lookup_anchors(anchor_a, anchor_b),
+        ) {
+            results.push(entry);
         }
     }
+}
 
+fn scan_synthetic_motif_linkers<F>(
+    residues: &[Residue],
+    n: usize,
+    has_multi_domain: bool,
+    intent: ConstructCompartmentIntent,
+    lookup_anchors: &F,
+    results: &mut Vec<InterDomainLinkerAuditDto>,
+) where
+    F: Fn(usize, usize) -> Option<([f32; 3], [f32; 3])>,
+{
     let mut idx = 4usize;
     while idx + 5 <= n.saturating_sub(4) {
-        let mut matched: Option<(&str, &[Residue], usize)> = None;
+        let mut matched: Option<(LinkerClass, &[Residue], usize)> = None;
         for (cls, motif) in SYNTHETIC_LINKER_MOTIFS {
             if residues[idx..].starts_with(motif) {
                 let mut end_idx = idx + motif.len();
@@ -359,7 +421,7 @@ where
             // by requiring >= 4 non-repeat flanking residues on BOTH termini, linker length <= 60,
             // and < 70% total repeat coverage.
             let span_len = end_idx.saturating_sub(idx);
-            let valid_unannotated_flanks = domain_spans.len() >= 2
+            let valid_unannotated_flanks = has_multi_domain
                 || (end_idx <= n.saturating_sub(4)
                     && span_len <= 60
                     && span_len.saturating_mul(10) < n.saturating_mul(7)
@@ -392,7 +454,38 @@ where
             idx += 1;
         }
     }
+}
 
+fn scan_inter_domain_linkers_with_anchor_lookup<F>(
+    residues: &[Residue],
+    domain_spans: &[ConstructSpan1],
+    intent: ConstructCompartmentIntent,
+    lookup_anchors: F,
+) -> Vec<InterDomainLinkerAuditDto>
+where
+    F: Fn(usize, usize) -> Option<([f32; 3], [f32; 3])>,
+{
+    let n = residues.len().min(usize::from(u16::MAX));
+    if n < 10 {
+        return Vec::new();
+    }
+    let mut results = Vec::new();
+    scan_annotated_domain_gap_linkers(
+        residues,
+        n,
+        domain_spans,
+        intent,
+        &lookup_anchors,
+        &mut results,
+    );
+    scan_synthetic_motif_linkers(
+        residues,
+        n,
+        domain_spans.len() >= 2,
+        intent,
+        &lookup_anchors,
+        &mut results,
+    );
     results
 }
 
@@ -461,5 +554,35 @@ mod non_finite_anchor_tests {
                 "non-finite anchor coord ({bad}) must never trigger is_geometrically_strained"
             );
         }
+    }
+
+    #[test]
+    fn linker_class_serde_display_and_niche_parity() {
+        let cases = [
+            (LinkerClass::FlexibleGs, "flexible_gs"),
+            (LinkerClass::RigidHelicalEaaak, "rigid_helical_eaaak"),
+            (LinkerClass::RigidProlinePapap, "rigid_proline_papap"),
+            (
+                LinkerClass::HydrophobicCollapseRisk,
+                "hydrophobic_collapse_risk",
+            ),
+            (LinkerClass::NaturalInterdomain, "natural_interdomain"),
+        ];
+        assert_eq!(core::mem::size_of::<LinkerClass>(), 1);
+        assert_eq!(core::mem::size_of::<Option<LinkerClass>>(), 1);
+        for (variant, expected_wire) in cases {
+            assert_eq!(variant.as_str(), expected_wire);
+            assert_eq!(variant.to_string(), expected_wire);
+            assert_eq!(variant.as_ref(), expected_wire);
+            let encoded = serde_json::to_string(&variant).expect("serialize LinkerClass");
+            assert_eq!(encoded, format!("\"{expected_wire}\""));
+            let decoded: LinkerClass =
+                serde_json::from_str(&encoded).expect("deserialize LinkerClass");
+            assert_eq!(decoded, variant);
+        }
+        assert!(
+            serde_json::from_str::<LinkerClass>("\"unknown_class\"").is_err(),
+            "closed LinkerClass enum must reject unknown wire tokens"
+        );
     }
 }
