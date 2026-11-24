@@ -15,9 +15,9 @@ use super::msa_mi::{
 };
 use super::parsers::{format_top_defect, parse_labeled_construct_sequence};
 use super::potts::{
-    MAX_POTTS_ACTIVE_COLS, PottsDirectCouplingModel, PottsDirectCouplingPair, PottsSolveOutcome,
-    PottsSolverBackend, PottsSolverConfig, PottsSolverRegime, solve_potts_from_bitmasks,
-    solve_potts_from_flat_msa,
+    HoistedPottsWtContext, MAX_POTTS_ACTIVE_COLS, PottsColumnScope, PottsDirectCouplingModel,
+    PottsDirectCouplingPair, PottsSolveOutcome, PottsSolverBackend, PottsSolverConfig,
+    PottsSolverRegime, solve_potts_from_bitmasks, solve_potts_from_flat_msa,
 };
 use super::{
     DEFAULT_DMS_TOP_K, EPISTASIS_MARGINAL_SUPPORT_KAPPA, EPISTASIS_PMI_CONTINUITY_TAU,
@@ -698,6 +698,15 @@ impl PartialEq for ApcEdgeMiCache {
     }
 }
 
+/// Boxed deferred wire state for lazy browser/WASM Potts reconstruction (`INV-POTTS-MFDCA-6`).
+#[derive(Debug)]
+pub(super) struct DeferredPottsWireState {
+    pub(super) regime: PottsSolverRegime,
+    pub(super) active_cols: Vec<u16>,
+    pub(super) pseudocount_lambda: f32,
+    pub(super) resolved: std::sync::OnceLock<PottsSolveOutcome>,
+}
+
 /// Encapsulated Potts direct-coupling state on [`HoistedClusterEpistasisTable`].
 ///
 /// Enforces zero synchronous browser WASM decode stall (`DeferredFromWire`) while upholding
@@ -706,12 +715,7 @@ impl PartialEq for ApcEdgeMiCache {
 pub(super) enum PottsTableState {
     Abstained(PottsSolverRegime),
     Solved(Box<PottsDirectCouplingModel>),
-    DeferredFromWire {
-        regime: PottsSolverRegime,
-        active_cols: Vec<u16>,
-        pseudocount_lambda: f32,
-        resolved: std::sync::OnceLock<PottsSolveOutcome>,
-    },
+    DeferredFromWire(Box<DeferredPottsWireState>),
 }
 
 impl Default for PottsTableState {
@@ -726,24 +730,19 @@ impl Clone for PottsTableState {
         match self {
             Self::Abstained(r) => Self::Abstained(*r),
             Self::Solved(m) => Self::Solved(m.clone()),
-            Self::DeferredFromWire {
-                regime,
-                active_cols,
-                pseudocount_lambda,
-                resolved,
-            } => {
-                if let Some(outcome) = resolved.get() {
+            Self::DeferredFromWire(deferred) => {
+                if let Some(outcome) = deferred.resolved.get() {
                     match &outcome.model {
                         Some(m) => Self::Solved(Box::new(m.clone())),
                         None => Self::Abstained(outcome.regime),
                     }
                 } else {
-                    Self::DeferredFromWire {
-                        regime: *regime,
-                        active_cols: active_cols.clone(),
-                        pseudocount_lambda: *pseudocount_lambda,
+                    Self::DeferredFromWire(Box::new(DeferredPottsWireState {
+                        regime: deferred.regime,
+                        active_cols: deferred.active_cols.clone(),
+                        pseudocount_lambda: deferred.pseudocount_lambda,
                         resolved: std::sync::OnceLock::new(),
-                    }
+                    }))
                 }
             }
         }
@@ -1078,7 +1077,7 @@ fn collect_existing_coupling_distances(
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_precision_loss,
-    reason = "Potts active column count K <= 64 fits losslessly in f64 and finite MI bits fit in f32"
+    reason = "Potts active column count K <= 256 fits losslessly in f64 and finite MI bits fit in f32"
 )]
 fn build_potts_ranked_couplings(
     active_cols: &[usize],
@@ -1227,27 +1226,23 @@ impl HoistedClusterEpistasisTable {
         match &self.potts_state {
             PottsTableState::Abstained(r) => *r,
             PottsTableState::Solved(m) => m.regime(),
-            PottsTableState::DeferredFromWire {
-                regime, resolved, ..
-            } => resolved.get().map_or(*regime, |o| o.regime),
+            PottsTableState::DeferredFromWire(deferred) => deferred
+                .resolved
+                .get()
+                .map_or(deferred.regime, |o| o.regime),
         }
     }
 
     /// Returns the solved zero-sum-gauge [`PottsDirectCouplingModel`], lazily reconstructing from
-    /// active-column bitmasks on first access when decoded via `PVEP` v4 (`DeferredFromWire`).
+    /// active-column bitmasks on first access when decoded via `PVEP` v5 (`DeferredFromWire`).
     #[must_use]
     pub fn potts_model(&self) -> Option<&PottsDirectCouplingModel> {
         match &self.potts_state {
             PottsTableState::Abstained(_) => None,
             PottsTableState::Solved(m) => Some(m),
-            PottsTableState::DeferredFromWire {
-                regime,
-                active_cols,
-                pseudocount_lambda,
-                resolved,
-            } => {
-                let outcome = resolved.get_or_init(|| {
-                    let backend = match *regime {
+            PottsTableState::DeferredFromWire(deferred) => {
+                let outcome = deferred.resolved.get_or_init(|| {
+                    let backend = match deferred.regime {
                         PottsSolverRegime::PrimalCholesky => {
                             PottsSolverBackend::ForcePrimalCholesky
                         }
@@ -1258,11 +1253,12 @@ impl HoistedClusterEpistasisTable {
                         &self.col_residue_masks,
                         usize::from(self.sampled_rows),
                         self.effective_neff,
-                        Some(active_cols),
+                        Some(&deferred.active_cols),
                         PottsSolverConfig {
-                            pseudocount_lambda: *pseudocount_lambda,
-                            max_active_cols: active_cols.len().min(MAX_POTTS_ACTIVE_COLS),
+                            pseudocount_lambda: deferred.pseudocount_lambda,
+                            max_active_cols: deferred.active_cols.len().min(MAX_POTTS_ACTIVE_COLS),
                             backend,
+                            column_scope: PottsColumnScope::FullOccupancyFiltered,
                         },
                     )
                 });
@@ -1271,7 +1267,7 @@ impl HoistedClusterEpistasisTable {
         }
     }
 
-    /// Inspects Potts wire metadata for `PVEP` v4 encoding without triggering lazy reconstruction.
+    /// Inspects Potts wire metadata for `PVEP` v5 encoding without triggering lazy reconstruction.
     #[inline]
     pub(super) fn potts_wire_metadata(&self) -> Option<(PottsSolverRegime, &[u16], f32)> {
         match &self.potts_state {
@@ -1279,22 +1275,17 @@ impl HoistedClusterEpistasisTable {
             PottsTableState::Solved(m) => {
                 Some((m.regime(), m.active_cols(), m.pseudocount_lambda()))
             }
-            PottsTableState::DeferredFromWire {
-                regime,
-                active_cols,
-                pseudocount_lambda,
-                resolved,
-            } => {
-                if let Some(outcome) = resolved.get() {
+            PottsTableState::DeferredFromWire(deferred) => {
+                if let Some(outcome) = deferred.resolved.get() {
                     outcome
                         .model
                         .as_ref()
                         .map(|m| (m.regime(), m.active_cols(), m.pseudocount_lambda()))
                 } else {
-                    regime.is_solved().then_some((
-                        *regime,
-                        active_cols.as_slice(),
-                        *pseudocount_lambda,
+                    deferred.regime.is_solved().then_some((
+                        deferred.regime,
+                        deferred.active_cols.as_slice(),
+                        deferred.pseudocount_lambda,
                     ))
                 }
             }
@@ -1369,11 +1360,11 @@ impl HoistedClusterEpistasisTable {
 
     /// Upgrades `self.epistasis_report.top_couplings` (in `Centroid` frame) to rank active pairs
     /// strictly by descending Potts $F_{ij}^{\text{APC}}$ while computing exact `raw_mi_bits` and
-    /// `mi_apc_bits` over the $K \le 64$ Potts active columns directly from `col_residue_masks`
+    /// `mi_apc_bits` over the $K \le 256$ Potts active columns directly from `col_residue_masks`
     /// (independent of `ApcBackgroundState`, preserving existing `distance_angstroms` metadata).
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "Potts active column count K <= 64 fits cleanly in u16"
+        reason = "Potts active column count K <= 256 fits cleanly in u16"
     )]
     pub fn upgrade_epistasis_report_with_potts(&mut self, top_k_budget: usize) {
         if self.epistasis_report.coordinate_frame != EpistasisCoordinateFrame::Centroid {
@@ -3583,6 +3574,54 @@ impl HoistedWtEpistasisContext {
     #[must_use]
     pub fn construct_pos_to_col(&self, pos_0based: usize) -> Option<usize> {
         self.construct_to_col.get(pos_0based).copied().flatten()
+    }
+
+    /// Prepares a hoisted WT Potts Hamiltonian context for `O(1)` single-mutant $\Delta H$ and
+    /// `O(d * R)` multi-mutant $\Delta J$ / $\Delta H$ scoring when `table.potts_model()` is solved.
+    #[must_use]
+    pub fn prepare_potts_wt_context(
+        &self,
+        table: &HoistedClusterEpistasisTable,
+    ) -> Option<HoistedPottsWtContext> {
+        table
+            .potts_model()
+            .map(|m| m.prepare_wt_context(&self.wt_at_col))
+    }
+
+    /// Evaluates full Potts `Delta H` (bits) and multi-mutant pairwise `Delta J` (bits)
+    /// (explicitly converted from `nats` via `LOG2_E`) for `muts` (`(wt_pos_0based, mut_aa)`)
+    /// relative to the hoisted WT construct.
+    #[must_use]
+    pub fn evaluate_wt_potts_delta_bits(
+        &self,
+        table: &HoistedClusterEpistasisTable,
+        potts_wt: &HoistedPottsWtContext,
+        muts: &[(usize, Residue)],
+    ) -> (f32, f32) {
+        let Some(model) = table.potts_model() else {
+            return (0.0, 0.0);
+        };
+        let mut col_muts: Vec<(usize, Residue, Residue)> = Vec::with_capacity(muts.len());
+        for &(pos_0based, mut_aa) in muts {
+            let Some(col_idx) = self.construct_pos_to_col(pos_0based) else {
+                continue;
+            };
+            let Some(wt_aa) = self.wt_at_col.get(col_idx).copied().flatten() else {
+                continue;
+            };
+            if let Some(existing) = col_muts.iter_mut().find(|(c, _, _)| *c == col_idx) {
+                existing.2 = mut_aa;
+            } else {
+                col_muts.push((col_idx, wt_aa, mut_aa));
+            }
+        }
+        col_muts.retain(|&(_, wt_aa, mut_aa)| wt_aa != mut_aa);
+        if col_muts.is_empty() {
+            return (0.0, 0.0);
+        }
+        let delta_j_bits = model.multi_mutant_delta_j_bits(&col_muts);
+        let delta_h_bits = potts_wt.delta_h_bits_from_col_mutations(model, &col_muts);
+        (delta_h_bits, delta_j_bits)
     }
 
     /// Evaluates `muts` (`(wt_pos_0based, mut_aa)`) relative to the hoisted WT construct in $O(d)$

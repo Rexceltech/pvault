@@ -8,8 +8,8 @@ use super::evaluator::{
 use super::indel_hmm::{ColumnInsertionCounts, hoist_column_indel_profiles};
 use super::msa_mi::{SampledRowBitmask, compute_apc_marginals_and_coupled_pairs_from_bitmasks};
 use super::potts::{
-    MAX_POTTS_ACTIVE_COLS, MIN_POTTS_ACTIVE_COLS, MIN_POTTS_PSEUDOCOUNT_LAMBDA, PottsSolverRegime,
-    validate_active_cols_bitmask_support,
+    MAX_POTTS_ACTIVE_COLS, MAX_PRIMAL_CHOLESKY_ACTIVE_COLS, MIN_POTTS_ACTIVE_COLS,
+    MIN_POTTS_PSEUDOCOUNT_LAMBDA, PottsSolverRegime, validate_active_cols_bitmask_support,
 };
 use super::{
     EpistaticFitnessModel, MAX_EPISTASIS_SAMPLED_ROWS, MIN_EPISTASIS_PAIRWISE_NEFF,
@@ -26,10 +26,10 @@ struct PvepEncodeHeaderFields {
     n_contacts: u32,
     mean_apc_mi: f32,
     cutoff_angstroms: f32,
+    n_potts_cols: u16,
     fitness_model: EpistaticFitnessModel,
     flags: u8,
     potts_regime: PottsSolverRegime,
-    n_potts_cols: u8,
 }
 
 struct PvepEncodeSections<'a> {
@@ -126,10 +126,10 @@ impl HoistedClusterEpistasisTable {
             n_contacts,
             mean_apc_mi,
             cutoff_angstroms,
+            n_potts_cols: potts_active_cols.len() as u16,
             fitness_model,
             flags,
             potts_regime,
-            n_potts_cols: potts_active_cols.len() as u8,
         };
         let sections = PvepEncodeSections {
             sparse_words: &sparse_words,
@@ -167,6 +167,8 @@ impl HoistedClusterEpistasisTable {
                 && lambda.is_finite()
                 && (MIN_POTTS_PSEUDOCOUNT_LAMBDA..1.0).contains(&lambda)
                 && (MIN_POTTS_ACTIVE_COLS..=MAX_POTTS_ACTIVE_COLS).contains(&cols.len())
+                && (regime != PottsSolverRegime::PrimalCholesky
+                    || cols.len() <= MAX_PRIMAL_CHOLESKY_ACTIVE_COLS)
                 && self.col_residue_masks.len() == c_len
                 && validate_active_cols_bitmask_support(
                     &self.col_residue_masks,
@@ -288,10 +290,11 @@ impl HoistedClusterEpistasisTable {
             0.0
         };
         out.extend_from_slice(&neff_clean.to_le_bytes());
+        out.extend_from_slice(&hdr.n_potts_cols.to_le_bytes());
         out.push(hdr.fitness_model as u8);
         out.push(hdr.flags);
         out.push(hdr.potts_regime as u8);
-        out.push(hdr.n_potts_cols);
+        out.extend_from_slice(&[0u8; 7]);
         debug_assert_eq!(out.len(), PVEP_HEADER_BYTES);
     }
 
@@ -529,12 +532,14 @@ fn build_decoded_potts_state(
             &potts_active_cols,
         )
         .map_err(|msg| anyhow::anyhow!("PVEP Potts active-column support check failed: {msg}"))?;
-        Ok(PottsTableState::DeferredFromWire {
-            regime: hdr.potts_regime,
-            active_cols: potts_active_cols,
-            pseudocount_lambda: lam,
-            resolved: std::sync::OnceLock::new(),
-        })
+        Ok(PottsTableState::DeferredFromWire(Box::new(
+            super::evaluator::DeferredPottsWireState {
+                regime: hdr.potts_regime,
+                active_cols: potts_active_cols,
+                pseudocount_lambda: lam,
+                resolved: std::sync::OnceLock::new(),
+            },
+        )))
     } else {
         Ok(PottsTableState::Abstained(hdr.potts_regime))
     }
@@ -609,6 +614,14 @@ fn validate_pvep_state_machine(hdr: &ParsedPvepHeader) -> anyhow::Result<()> {
                 hdr.n_potts_cols,
                 MAX_POTTS_ACTIVE_COLS,
                 hdr.c_len
+            );
+        }
+        if hdr.potts_regime == PottsSolverRegime::PrimalCholesky
+            && hdr.n_potts_cols > MAX_PRIMAL_CHOLESKY_ACTIVE_COLS
+        {
+            anyhow::bail!(
+                "PVEP PrimalCholesky n_potts_cols {} exceeds MAX_PRIMAL_CHOLESKY_ACTIVE_COLS ({MAX_PRIMAL_CHOLESKY_ACTIVE_COLS})",
+                hdr.n_potts_cols
             );
         }
         if hdr.c_len < MIN_POTTS_ACTIVE_COLS
@@ -788,16 +801,19 @@ fn parse_pvep_header(bytes: &[u8]) -> anyhow::Result<ParsedPvepHeader> {
     {
         anyhow::bail!("PVEP header scalars must be finite and non-negative where applicable");
     }
-    let fitness_model = EpistaticFitnessModel::from_u8(bytes[44])
-        .ok_or_else(|| anyhow::anyhow!("Invalid PVEP fitness_model discriminant {}", bytes[44]))?;
-    let flags = bytes[45];
+    let n_potts_cols = usize::from(read_u16_le(bytes, 44));
+    let fitness_model = EpistaticFitnessModel::from_u8(bytes[46])
+        .ok_or_else(|| anyhow::anyhow!("Invalid PVEP fitness_model discriminant {}", bytes[46]))?;
+    let flags = bytes[47];
     let allowed_flags = PVEP_FLAG_HAS_EPISTATIC_DMS | PVEP_FLAG_HAS_POTTS_ACTIVE_COLS;
     if flags & !allowed_flags != 0 {
         anyhow::bail!("Unsupported PVEP header flags 0x{flags:02x}");
     }
-    let potts_regime = PottsSolverRegime::from_u8(bytes[46])
-        .ok_or_else(|| anyhow::anyhow!("Invalid PVEP potts_regime discriminant {}", bytes[46]))?;
-    let n_potts_cols = usize::from(bytes[47]);
+    let potts_regime = PottsSolverRegime::from_u8(bytes[48])
+        .ok_or_else(|| anyhow::anyhow!("Invalid PVEP potts_regime discriminant {}", bytes[48]))?;
+    if bytes[49..PVEP_HEADER_BYTES].iter().any(|&b| b != 0) {
+        anyhow::bail!("PVEP v5 reserved header bytes 49..56 must be zero");
+    }
     let has_epistatic_dms = (flags & PVEP_FLAG_HAS_EPISTATIC_DMS) != 0;
     let has_potts_cols = (flags & PVEP_FLAG_HAS_POTTS_ACTIVE_COLS) != 0;
 

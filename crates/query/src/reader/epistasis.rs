@@ -165,6 +165,14 @@ pub trait VaultEpistasisExt<S: VaultStorage> {
         &self,
         spec: HoistedTableBuildSpec<'_>,
     ) -> anyhow::Result<HoistedClusterEpistasisTable>;
+
+    /// Builds a cache-resident [`HoistedClusterEpistasisTable`] with an explicit [`PottsColumnScope`]
+    /// for domain-scoped `DualWoodbury` Potts inference (`INV-POTTS-OCC50-SCOPE-4`).
+    fn build_hoisted_epistasis_table_with_potts_scope(
+        &self,
+        spec: HoistedTableBuildSpec<'_>,
+        potts_scope: PottsColumnScope,
+    ) -> anyhow::Result<HoistedClusterEpistasisTable>;
 }
 
 /// Cohesive build specification for [`VaultEpistasisExt::build_hoisted_epistasis_table_with_spec`].
@@ -321,7 +329,15 @@ impl<S: VaultStorage> VaultEpistasisExt<S> for VaultReader<S> {
         &self,
         spec: HoistedTableBuildSpec<'_>,
     ) -> anyhow::Result<HoistedClusterEpistasisTable> {
-        build_hoisted_epistasis_table_inner(self, spec)
+        build_hoisted_epistasis_table_inner(self, spec, PottsColumnScope::FullOccupancyFiltered)
+    }
+
+    fn build_hoisted_epistasis_table_with_potts_scope(
+        &self,
+        spec: HoistedTableBuildSpec<'_>,
+        potts_scope: PottsColumnScope,
+    ) -> anyhow::Result<HoistedClusterEpistasisTable> {
+        build_hoisted_epistasis_table_inner(self, spec, potts_scope)
     }
 }
 
@@ -332,6 +348,7 @@ impl<S: VaultStorage> VaultEpistasisExt<S> for VaultReader<S> {
 fn build_hoisted_epistasis_table_inner<S: VaultStorage>(
     reader: &VaultReader<S>,
     spec: HoistedTableBuildSpec<'_>,
+    potts_scope: PottsColumnScope,
 ) -> anyhow::Result<HoistedClusterEpistasisTable> {
     let profile = reader.unpack_centroid_profile(spec.cluster_id)?;
     let c_len = profile.residues.len();
@@ -399,7 +416,10 @@ fn build_hoisted_epistasis_table_inner<S: VaultStorage>(
                 &flat_msa,
                 sampled_rows,
                 spec.top_k,
-                PottsSolverConfig::default(),
+                PottsSolverConfig {
+                    column_scope: potts_scope,
+                    ..PottsSolverConfig::default()
+                },
             )
         } else {
             table

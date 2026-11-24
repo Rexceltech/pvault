@@ -47,9 +47,29 @@ pub const POOLED_EPISTASIS_MIN_CENTROID_PCT_ID: u8 = 25;
 pub const POOLED_EPISTASIS_MIN_COVERAGE_PCT: u8 = 50;
 
 /// Canonical `MMseqs2` default Karlin-Altschul E-value gate (`-e 1e-3`, Steinegger & Söding 2017)
-/// required when admitting a target-covering (`cov_mode = 1`: `cov_target >= 50%`) single-domain
-/// homolog against a longer multi-domain `FullLengthProtein` query (`INV-POOL-COMPBIAS-COVM1-1`).
+/// required for secondary clusters admitted into a pooled `FullLengthProtein` MSA
+/// (`INV-POOL-COMPBIAS-COVM1-1`).
 pub const POOLED_EPISTASIS_TARGET_COV_MAX_EVALUE: f64 = 1e-3;
+
+/// Single-sequence BLOSUM62 bit-score-per-aligned-column floor (`0.25 bits/col`) for
+/// bidirectional (`cov_query >= 50% && cov_target >= 50%`, `MMseqs2 cov_mode = 0`) homologs,
+/// preserving genuine 25–30% identity globular orthologs while rejecting composition-biased noise.
+pub const POOLED_EPISTASIS_BIDIR_MIN_BITS_PER_COL: f64 = 0.25;
+
+/// Stricter Hopf et al. (2017, *Nature Biotechnology* 35:128) `EVmutation` bit-score-per-aligned-column
+/// homology density floor (`0.35 bits/col`) for asymmetric / one-sided (`cov_query >= 50%` XOR
+/// `cov_target >= 50%`) hits, filtering out spurious repeat-sink and chimeric paralog alignments while
+/// remaining strictly database-addition monotone.
+pub const POOLED_EPISTASIS_ASYMMETRIC_MIN_BITS_PER_COL: f64 = 0.35;
+
+/// Minimum reciprocal target coverage (`15%`) for query-covering (`cov_query >= 50%`) full-length
+/// pooled hits when homology density is below [`POOLED_EPISTASIS_HIGH_CONF_BITS_PER_COL`],
+/// rejecting ultra-long non-homologous repeat sinks while preserving genuine multi-domain fusions.
+pub const POOLED_EPISTASIS_MIN_RECIPROCAL_TARGET_COV_PCT: u8 = 15;
+
+/// Moderate-to-high confidence bit-score density (`0.50 bits/col`, Hopf 2017) permitting genuine
+/// multi-domain fusion orthologs regardless of host protein length.
+pub const POOLED_EPISTASIS_HIGH_CONF_BITS_PER_COL: f64 = 0.50;
 
 /// Minimum aligned columns required for a `DomainSlice` cluster hit to contribute to a pooled MSA.
 pub const POOLED_EPISTASIS_MIN_DOMAIN_ALIGNED_COLS: usize = 30;
@@ -78,6 +98,8 @@ pub struct PooledEpistasisParams<'a> {
     /// APC MI initialization policy (defaults to [`pvault_core::epistasis::ApcMiInitMode::ComputeIfDeep`]
     /// for standalone callers; `VaultService` explicitly opts into `DeferUntilGatingResolved`).
     pub apc_init: pvault_core::epistasis::ApcMiInitMode,
+    /// Domain-scoped Potts column selection policy (`FullOccupancyFiltered` by default).
+    pub potts_column_scope: pvault_core::epistasis::PottsColumnScope,
 }
 
 impl Default for PooledEpistasisParams<'_> {
@@ -91,6 +113,7 @@ impl Default for PooledEpistasisParams<'_> {
             max_active_cols: 32,
             top_k: 16,
             apc_init: pvault_core::epistasis::ApcMiInitMode::ComputeIfDeep,
+            potts_column_scope: pvault_core::epistasis::PottsColumnScope::FullOccupancyFiltered,
         }
     }
 }
@@ -279,6 +302,64 @@ enum PoolingCoveragePolicy {
     FullLengthOrTargetDomain,
 }
 
+/// Per-hit paralog-safe homology density & reciprocal-coverage filter (`MMseqs2` Karlin-Altschul
+/// `E <= 1e-3`, Hopf et al. 2017 `EVmutation` `bits/col` density, database-addition monotone).
+#[derive(Copy, Clone, Debug)]
+struct PoolingParalogFilter {
+    max_e_value: f64,
+    bidir_min_bits_per_col: f64,
+    asymmetric_min_bits_per_col: f64,
+    min_reciprocal_target_cov_pct: u8,
+    high_conf_bits_per_col: f64,
+}
+
+impl Default for PoolingParalogFilter {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            max_e_value: POOLED_EPISTASIS_TARGET_COV_MAX_EVALUE,
+            bidir_min_bits_per_col: POOLED_EPISTASIS_BIDIR_MIN_BITS_PER_COL,
+            asymmetric_min_bits_per_col: POOLED_EPISTASIS_ASYMMETRIC_MIN_BITS_PER_COL,
+            min_reciprocal_target_cov_pct: POOLED_EPISTASIS_MIN_RECIPROCAL_TARGET_COV_PCT,
+            high_conf_bits_per_col: POOLED_EPISTASIS_HIGH_CONF_BITS_PER_COL,
+        }
+    }
+}
+
+impl PoolingParalogFilter {
+    #[inline]
+    fn admits_full_length_hit(self, hit: &TransitiveClusterHit) -> bool {
+        if !hit.e_value.is_finite()
+            || !hit.bit_score.is_finite()
+            || hit.bit_score <= 0.0
+            || hit.aln_len == 0
+            || hit.e_value > self.max_e_value
+        {
+            return false;
+        }
+        let bits_per_col = f64::from(hit.bit_score) / f64::from(hit.aln_len);
+        if !bits_per_col.is_finite() {
+            return false;
+        }
+        let cov_q_ok = hit.cov_query >= POOLED_EPISTASIS_MIN_COVERAGE_PCT;
+        let cov_t_ok = hit.cov_target >= POOLED_EPISTASIS_MIN_COVERAGE_PCT;
+        if cov_q_ok && cov_t_ok {
+            return bits_per_col >= self.bidir_min_bits_per_col;
+        }
+        if bits_per_col < self.asymmetric_min_bits_per_col {
+            return false;
+        }
+        if cov_t_ok {
+            return true;
+        }
+        if cov_q_ok {
+            return hit.cov_target >= self.min_reciprocal_target_cov_pct
+                || bits_per_col >= self.high_conf_bits_per_col;
+        }
+        false
+    }
+}
+
 impl PoolingCoveragePolicy {
     #[inline]
     const fn for_entity_kind(entity_kind: VaultEntityKind) -> Self {
@@ -307,9 +388,7 @@ impl PoolingCoveragePolicy {
                 hit.cov_target >= POOLED_EPISTASIS_MIN_COVERAGE_PCT && aligned_q_cols >= min_cols
             }
             Self::FullLengthOrTargetDomain => {
-                hit.cov_query >= POOLED_EPISTASIS_MIN_COVERAGE_PCT
-                    || (hit.cov_target >= POOLED_EPISTASIS_MIN_COVERAGE_PCT
-                        && hit.e_value <= POOLED_EPISTASIS_TARGET_COV_MAX_EVALUE)
+                PoolingParalogFilter::default().admits_full_length_hit(hit)
             }
         }
     }
@@ -682,6 +761,7 @@ struct PooledFinalizeSpec<'a> {
     max_active_cols: usize,
     top_k: usize,
     apc_init: pvault_core::epistasis::ApcMiInitMode,
+    potts_column_scope: pvault_core::epistasis::PottsColumnScope,
 }
 
 #[expect(
@@ -762,7 +842,10 @@ fn finalize_pooled_profile_and_table(
             spec.flat_msa,
             spec.n_rows,
             spec.top_k,
-            pvault_core::epistasis::PottsSolverConfig::default(),
+            pvault_core::epistasis::PottsSolverConfig {
+                column_scope: spec.potts_column_scope,
+                ..pvault_core::epistasis::PottsSolverConfig::default()
+            },
         )
     } else {
         hoisted
@@ -820,6 +903,7 @@ pub fn build_pooled_epistasis_table<S: VaultStorage>(
         max_active_cols: params.max_active_cols,
         top_k: params.top_k,
         apc_init: params.apc_init,
+        potts_column_scope: params.potts_column_scope,
     });
 
     Ok(Some(PooledEpistasisResult {
@@ -1071,13 +1155,9 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_pooling_coverage_policy_enforces_cov_mode1_evalue_and_nan_fail_closed() {
-        let dummy_cid = ClusterId::new(0).unwrap();
-        let dummy_span = pvault_core::types::ConstructSpan1::from_raw_1based(1, 56).unwrap();
-        let dummy_cspan = pvault_core::types::CentroidColSpan1::from_raw_1based(1, 56).unwrap();
-        let make_hit = |cov_q: u8, cov_t: u8, e_val: f64| TransitiveClusterHit {
-            cluster_id: dummy_cid,
+    fn make_test_pooling_hit(cov_q: u8, cov_t: u8, e_val: f64) -> TransitiveClusterHit {
+        TransitiveClusterHit {
+            cluster_id: ClusterId::new(0).unwrap(),
             centroid_seq_id: SeqId::new(0).unwrap(),
             alignment_score: 100,
             bit_score: 40.0,
@@ -1087,8 +1167,8 @@ mod tests {
             core_pct_id: 90,
             cov_query: cov_q,
             cov_target: cov_t,
-            query_span: dummy_span,
-            centroid_span: dummy_cspan,
+            query_span: pvault_core::types::ConstructSpan1::from_raw_1based(1, 56).unwrap(),
+            centroid_span: pvault_core::types::CentroidColSpan1::from_raw_1based(1, 56).unwrap(),
             centroid_len: 56,
             member_count: 3,
             aln_len: 56,
@@ -1100,24 +1180,101 @@ mod tests {
                 start_pos: 0,
                 ops: Vec::new(),
             },
-        };
+        }
+    }
+
+    #[test]
+    fn test_pooling_coverage_policy_enforces_cov_mode1_evalue_and_nan_fail_closed() {
         assert!(hit_passes_pooling_coverage(
-            &make_hit(12, 100, 1e-10),
+            &make_test_pooling_hit(12, 100, 1e-10),
             VaultEntityKind::FullLengthProtein,
             448
         ));
         assert!(!hit_passes_pooling_coverage(
-            &make_hit(12, 100, 5e-3),
+            &make_test_pooling_hit(12, 100, 5e-3),
             VaultEntityKind::FullLengthProtein,
             448
         ));
         assert!(!hit_passes_pooling_coverage(
-            &make_hit(12, 100, f64::NAN),
+            &make_test_pooling_hit(12, 100, f64::NAN),
             VaultEntityKind::FullLengthProtein,
             448
         ));
         assert!(!hit_passes_pooling_coverage(
-            &make_hit(12, 49, 1e-10),
+            &make_test_pooling_hit(12, 49, 1e-10),
+            VaultEntityKind::FullLengthProtein,
+            448
+        ));
+
+        // Unified E <= 1e-3 gate on cov_query >= 50% (closes 1e-3..1e-2 noise leak)
+        assert!(hit_passes_pooling_coverage(
+            &make_test_pooling_hit(80, 80, 1e-4),
+            VaultEntityKind::FullLengthProtein,
+            448
+        ));
+        assert!(!hit_passes_pooling_coverage(
+            &make_test_pooling_hit(80, 80, 5e-3),
+            VaultEntityKind::FullLengthProtein,
+            448
+        ));
+    }
+
+    #[test]
+    fn test_pooling_paralog_filter_bits_per_col_and_reciprocal_coverage() {
+        // Fail-closed on aln_len == 0, non-finite/non-positive bit_score, low bits/col paralog,
+        // and chimeric multi-domain low reciprocal target coverage (unless high-confidence >= 0.50 bits/col)
+        let mut zero_aln = make_test_pooling_hit(80, 80, 1e-10);
+        zero_aln.aln_len = 0;
+        assert!(!hit_passes_pooling_coverage(
+            &zero_aln,
+            VaultEntityKind::FullLengthProtein,
+            448
+        ));
+
+        let mut nan_bits = make_test_pooling_hit(80, 80, 1e-10);
+        nan_bits.bit_score = f32::NAN;
+        assert!(!hit_passes_pooling_coverage(
+            &nan_bits,
+            VaultEntityKind::FullLengthProtein,
+            448
+        ));
+
+        let mut distant_paralog = make_test_pooling_hit(80, 80, 1e-6);
+        distant_paralog.bit_score = 12.0; // 12 / 56 = 0.214 < 0.25 bidir bits/col
+        assert!(!hit_passes_pooling_coverage(
+            &distant_paralog,
+            VaultEntityKind::FullLengthProtein,
+            448
+        ));
+
+        let mut remote_ortholog = make_test_pooling_hit(80, 80, 1e-6);
+        remote_ortholog.bit_score = 15.0; // 15 / 56 = 0.268 >= 0.25 bidir bits/col
+        assert!(hit_passes_pooling_coverage(
+            &remote_ortholog,
+            VaultEntityKind::FullLengthProtein,
+            448
+        ));
+
+        let mut asym_repeat = make_test_pooling_hit(15, 80, 1e-5);
+        asym_repeat.bit_score = 16.0; // 16 / 56 = 0.286 < 0.35 asymmetric bits/col
+        assert!(!hit_passes_pooling_coverage(
+            &asym_repeat,
+            VaultEntityKind::FullLengthProtein,
+            448
+        ));
+
+        let mut chimeric_paralog = make_test_pooling_hit(80, 10, 1e-8);
+        chimeric_paralog.bit_score = 22.0; // 22 / 56 = 0.393 < 0.50, cov_target 10% < 15%
+        assert!(!hit_passes_pooling_coverage(
+            &chimeric_paralog,
+            VaultEntityKind::FullLengthProtein,
+            448
+        ));
+
+        let mut high_conf_fusion = make_test_pooling_hit(80, 10, 1e-20);
+        high_conf_fusion.bit_score = 34.0; // 34 / 56 = 0.607 >= 0.50 bits/col
+        assert!(hit_passes_pooling_coverage(
+            &high_conf_fusion,
             VaultEntityKind::FullLengthProtein,
             448
         ));

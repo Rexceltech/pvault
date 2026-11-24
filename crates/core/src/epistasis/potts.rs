@@ -23,7 +23,7 @@ use super::{
     NON_GAP_BITMASK_SLOT, canonical_aa_index,
 };
 use crate::simd::count_pairwise_mismatches_and_shared;
-use crate::types::{CentroidCol0, Residue};
+use crate::types::{CentroidCol0, CentroidColSpan1, Residue};
 
 /// Potts state alphabet cardinality ($q = 21$: 20 canonical amino acids + gap reference state `20`).
 pub const POTTS_ALPHABET_Q: usize = 21;
@@ -34,8 +34,13 @@ pub const POTTS_NON_GAP_STATES: usize = 20;
 /// Flat row-major element count per $20 \times 20$ coupling block (`400`).
 pub const POTTS_BLOCK_LEN: usize = POTTS_NON_GAP_STATES * POTTS_NON_GAP_STATES;
 
-/// Maximum active polymorphic columns solved in a bounded CPU Potts model (`K <= 64` -> `D <= 1280`).
-pub const MAX_POTTS_ACTIVE_COLS: usize = 64;
+/// Maximum active polymorphic columns solved in a bounded CPU Potts model (`K <= 256`,
+/// matching canonical single-domain `mfDCA`/`GaussDCA`/`EVmutation` Markov blanket coverage).
+pub const MAX_POTTS_ACTIVE_COLS: usize = 256;
+
+/// Strict upper bound on active columns for dense primal $D \times D$ Cholesky (`K <= 64` ->
+/// `D <= 1280`, `<= 13.1 MiB` working matrix). All `K > 64` runs execute on factored `DualWoodbury`.
+pub const MAX_PRIMAL_CHOLESKY_ACTIVE_COLS: usize = 64;
 
 /// Minimum active polymorphic columns required for pairwise direct couplings (`K >= 2`).
 pub const MIN_POTTS_ACTIVE_COLS: usize = 2;
@@ -51,11 +56,80 @@ pub const MIN_POTTS_PSEUDOCOUNT_LAMBDA: f32 = 0.01;
 /// Canonical Morcos et al. (2011) `mfDCA` pseudocount shrinkage weight ($\lambda = 0.5$).
 pub const DEFAULT_POTTS_PSEUDOCOUNT_LAMBDA: f32 = 0.5;
 
-/// Minimum non-gap column occupancy (`20%`) for automatic Potts active-column selection.
-pub const POTTS_MIN_COL_OCCUPANCY: f32 = 0.20;
+/// Canonical Morcos et al. (2011) / Baldassi et al. (2014) / Hopf et al. (2017) minimum non-gap
+/// column occupancy (`50%`) for automatic Potts active-column selection.
+pub const POTTS_MIN_COL_OCCUPANCY: f32 = 0.50;
 
 /// Strict SPD Cholesky pivot threshold (`1e-10`).
 const POTTS_CHOLESKY_PIVOT_EPS: f64 = 1e-10;
+
+/// Column selection scope for bounded CPU Potts (`mfDCA` / `GaussDCA`) direct-coupling inference.
+///
+/// Uses validated [`CentroidColSpan1`] so inverted domain intervals are unrepresentable by type.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PottsColumnScope {
+    /// Select all non-gappy polymorphic columns (`occ >= 0.50`) across the full alignment,
+    /// retaining every qualifying column when `count <= max_active_cols` and truncating by
+    /// descending `occ * entropy` only for giant single domains exceeding `max_active_cols`.
+    #[default]
+    FullOccupancyFiltered,
+    /// Restrict Potts Markov-blanket column selection strictly to the inclusive `CentroidCol`-frame
+    /// domain window `[span.start_0based()..=span.end_0based()]` (preserving all `occ >= 0.50`
+    /// polymorphic columns of that globular domain without out-of-domain entropy starvation).
+    DomainWindow(CentroidColSpan1),
+}
+
+impl PottsColumnScope {
+    /// Constructs a validated [`Self::DomainWindow`] from `0-based` inclusive centroid column
+    /// bounds `start_col0 <= end_col0` (`end_col0 < u16::MAX`), returning `None` on inverted
+    /// intervals or overflow.
+    #[inline]
+    #[must_use]
+    pub const fn domain_window_0based(start_col0: u16, end_col0: u16) -> Option<Self> {
+        let Some(start_1) = start_col0.checked_add(1) else {
+            return None;
+        };
+        let Some(end_1) = end_col0.checked_add(1) else {
+            return None;
+        };
+        match CentroidColSpan1::from_raw_1based(start_1, end_1) {
+            Some(span) => Some(Self::DomainWindow(span)),
+            None => None,
+        }
+    }
+
+    /// Resolves the inclusive-exclusive `[lo, hi)` centroid column bounds clamped to `c_len`,
+    /// returning `None` if the window starts at or past `c_len`.
+    #[inline]
+    #[must_use]
+    pub const fn col_range(self, c_len: usize) -> Option<(usize, usize)> {
+        let limit = if c_len < u16::MAX as usize {
+            c_len
+        } else {
+            u16::MAX as usize
+        };
+        if limit == 0 {
+            return None;
+        }
+        match self {
+            Self::FullOccupancyFiltered => Some((0, limit)),
+            Self::DomainWindow(span) => {
+                let lo = span.start_1based().saturating_sub(1) as usize;
+                let hi_incl = span.end_1based().saturating_sub(1) as usize;
+                if lo >= limit {
+                    None
+                } else {
+                    let hi = if hi_incl + 1 < limit {
+                        hi_incl + 1
+                    } else {
+                        limit
+                    };
+                    Some((lo, hi))
+                }
+            }
+        }
+    }
+}
 
 /// Closed, niche-optimized Potts direct-coupling solver execution regime (`1 byte`, non-zero niche).
 #[repr(u8)]
@@ -151,6 +225,8 @@ pub struct PottsSolverConfig {
     pub max_active_cols: usize,
     /// Linear-algebra backend selection policy (`Auto`, `ForcePrimalCholesky`, `ForceDualWoodbury`).
     pub backend: PottsSolverBackend,
+    /// Active-column selection scope (`FullOccupancyFiltered` or `DomainWindow`).
+    pub column_scope: PottsColumnScope,
 }
 
 impl Default for PottsSolverConfig {
@@ -159,6 +235,7 @@ impl Default for PottsSolverConfig {
             pseudocount_lambda: DEFAULT_POTTS_PSEUDOCOUNT_LAMBDA,
             max_active_cols: MAX_POTTS_ACTIVE_COLS,
             backend: PottsSolverBackend::Auto,
+            column_scope: PottsColumnScope::FullOccupancyFiltered,
         }
     }
 }
@@ -172,10 +249,31 @@ pub struct PottsDirectCouplingPair {
     pub frob_apc: f32,
 }
 
-/// Compact, flat-1D zero-sum-gauge Potts direct-coupling model (`<= 3.22 MiB` at `K = 64`).
+/// Closed storage representation for zero-sum Potts couplings (`INV-POTTS-256-FACTORED-1`).
 ///
-/// Stores strictly contiguous 1D slabs (`fields_zs`, upper-triangle `couplings_zs`, `frob_raw`,
-/// `frob_apc`) with zero jagged `Vec<Vec<T>>` allocations (`INV-POTTS-MFDCA-1..5`).
+/// - `DenseUpper`: flat upper-triangle `n_pairs * 400` `f32` slab strictly for `PrimalCholesky`
+///   (`K <= 64`, `<= 3.22 MiB`).
+/// - `FactoredWoodbury`: compacted zero-sum Woodbury basis $\tilde{Y}^T$ (`D_eff * r_stride` `f32`,
+///   with `r_stride = r_dim.next_multiple_of(8)`), eliminating the `156 MiB` dense $O(K^2 \cdot 400)$
+///   allocation at `K <= 256` while preserving exact $J_{uv}^{\text{ZS}}(a, b) = \langle \tilde{Y}^T_{u,a}, \tilde{Y}^T_{v,b} \rangle$.
+#[derive(Clone, Debug, PartialEq)]
+enum PottsCouplingStorage {
+    DenseUpper(Vec<f32>),
+    FactoredWoodbury {
+        r_dim: usize,
+        r_stride: usize,
+        /// Flat `[slot * 20 + aa] -> basis_row_idx` (`K * 20` `u32`s, `<= 20 KiB` at `K = 256`).
+        state_to_row: Vec<u32>,
+        /// Flat `n_basis_rows * r_stride` `f32` zero-sum-centered basis (tail padding strictly `0.0`).
+        yt_zs: Vec<f32>,
+    },
+}
+
+/// Compact, flat-1D zero-sum-gauge Potts direct-coupling model (`INV-POTTS-MFDCA-1..5`,
+/// `INV-POTTS-256-FACTORED-1`).
+///
+/// Stores strictly contiguous 1D slabs (`fields_zs`, `PottsCouplingStorage`, `frob_raw`, `frob_apc`)
+/// with zero jagged `Vec<Vec<T>>` allocations.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PottsDirectCouplingModel {
     regime: PottsSolverRegime,
@@ -183,9 +281,19 @@ pub struct PottsDirectCouplingModel {
     active_cols: Vec<u16>,
     col_to_active: Vec<u16>,
     fields_zs: Vec<[f32; POTTS_NON_GAP_STATES]>,
-    couplings_zs: Vec<f32>,
+    storage: PottsCouplingStorage,
     frob_raw: Vec<f32>,
     frob_apc: Vec<f32>,
+}
+
+/// Hoisted per-WT Potts Hamiltonian context enabling $O(1)$ single-mutant $\Delta H$ and
+/// $O(d \cdot R)$ multi-mutant $\Delta H$ / $\Delta J$ evaluation (`INV-POTTS-BILINEAR-DELT-J-3`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct HoistedPottsWtContext {
+    /// Canonical `0..20` WT amino acid per active Potts slot (`None` if unaligned or non-canonical).
+    wt_aa: Vec<Option<u8>>,
+    /// Precomputed single-mutant full-Potts Hamiltonian shifts `Delta H_single(u: wt -> a)` in `nats`.
+    single_delta_h_nats: Vec<[f32; POTTS_NON_GAP_STATES]>,
 }
 
 /// Outcome of a bounded Potts direct-coupling solve enforcing the strict bijection
@@ -241,25 +349,18 @@ impl PottsDirectCouplingModel {
         self.pseudocount_lambda
     }
 
-    /// Returns the strictly ascending active centroid column indices (`2 <= len <= 64`).
+    /// Returns the strictly ascending active centroid column indices (`2 <= len <= 256`).
     #[inline]
     #[must_use]
     pub fn active_cols(&self) -> &[u16] {
         &self.active_cols
     }
 
-    /// Returns the zero-sum-gauge local fields (`h_i^ZS(a)`) for each active column `0..K`.
+    /// Returns the zero-sum-gauge local fields (`h_i^ZS(a)`, in `nats`) for each active column `0..K`.
     #[inline]
     #[must_use]
     pub fn fields_zs(&self) -> &[[f32; POTTS_NON_GAP_STATES]] {
         &self.fields_zs
-    }
-
-    /// Returns the flat 1D upper-triangle slab of $20 \times 20$ zero-sum coupling blocks.
-    #[inline]
-    #[must_use]
-    pub fn couplings_zs_slab(&self) -> &[f32] {
-        &self.couplings_zs
     }
 
     /// Returns the active slot index `0..K` for `col_idx`, or `None` if inactive ($O(1)$).
@@ -270,38 +371,52 @@ impl PottsDirectCouplingModel {
         (raw != u16::MAX).then_some(usize::from(raw))
     }
 
-    /// Returns `(block_400, transposed)` for active pair `(col_a, col_b)`, or `None` if either
-    /// column is inactive or `col_a == col_b` ($O(1)$).
-    #[inline]
-    #[must_use]
-    pub fn coupling_block(&self, col_a: usize, col_b: usize) -> Option<(&[f32], bool)> {
-        if col_a == col_b {
-            return None;
-        }
-        let u = self.active_slot(col_a)?;
-        let v = self.active_slot(col_b)?;
-        let k = self.active_cols.len();
-        let (lo, hi, transposed) = if u < v { (u, v, false) } else { (v, u, true) };
-        let base = upper_pair_index(lo, hi, k) * POTTS_BLOCK_LEN;
-        let slice = self.couplings_zs.get(base..base + POTTS_BLOCK_LEN)?;
-        Some((slice, transposed))
-    }
-
-    /// Returns the symmetric zero-sum coupling $J_{ab}^{\text{ZS}}(\text{aa}_a, \text{aa}_b)$ in $O(1)$
+    /// Returns the symmetric zero-sum coupling $J_{ab}^{\text{ZS}}(\text{aa}_a, \text{aa}_b)$ in `nats`
     /// (`0.0` if inactive, diagonal, or non-canonical index `>= 20`).
     #[inline]
     #[must_use]
     pub fn coupling_entry(&self, col_a: usize, aa_a: usize, col_b: usize, aa_b: usize) -> f32 {
-        if aa_a >= POTTS_NON_GAP_STATES || aa_b >= POTTS_NON_GAP_STATES {
+        if col_a == col_b || aa_a >= POTTS_NON_GAP_STATES || aa_b >= POTTS_NON_GAP_STATES {
             return 0.0;
         }
-        let Some((block, transposed)) = self.coupling_block(col_a, col_b) else {
+        let (Some(u), Some(v)) = (self.active_slot(col_a), self.active_slot(col_b)) else {
             return 0.0;
         };
-        if transposed {
-            block[aa_b * POTTS_NON_GAP_STATES + aa_a]
-        } else {
-            block[aa_a * POTTS_NON_GAP_STATES + aa_b]
+        self.coupling_entry_by_slot(u, aa_a, v, aa_b)
+    }
+
+    #[inline]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Finite zero-sum Potts coupling entry fits cleanly in f32"
+    )]
+    fn coupling_entry_by_slot(&self, u: usize, aa_a: usize, v: usize, aa_b: usize) -> f32 {
+        match &self.storage {
+            PottsCouplingStorage::DenseUpper(slab) => {
+                let k = self.active_cols.len();
+                let (lo, hi, a_lo, a_hi) = if u < v {
+                    (u, v, aa_a, aa_b)
+                } else {
+                    (v, u, aa_b, aa_a)
+                };
+                let base = upper_pair_index(lo, hi, k) * POTTS_BLOCK_LEN;
+                slab.get(base + a_lo * POTTS_NON_GAP_STATES + a_hi)
+                    .copied()
+                    .unwrap_or(0.0)
+            }
+            PottsCouplingStorage::FactoredWoodbury {
+                r_dim,
+                r_stride,
+                state_to_row,
+                yt_zs,
+            } => {
+                let row_a = state_to_row[u * POTTS_NON_GAP_STATES + aa_a] as usize;
+                let row_b = state_to_row[v * POTTS_NON_GAP_STATES + aa_b] as usize;
+                let sa = &yt_zs[row_a * *r_stride..row_a * *r_stride + *r_dim];
+                let sb = &yt_zs[row_b * *r_stride..row_b * *r_stride + *r_dim];
+                let val = dot_f32_as_f64(sa, sb) as f32;
+                if val.is_finite() { val } else { 0.0 }
+            }
         }
     }
 
@@ -335,9 +450,8 @@ impl PottsDirectCouplingModel {
             .copied()
     }
 
-    /// Evaluates the exact gauge-invariant double-mutant cycle epistatic interaction energy
-    /// `Delta J(a, b) = J(m_a, m_b) - J(w_a, m_b) - J(m_a, w_b) + J(w_a, w_b)` in zero-sum gauge
-    /// in $O(1)$ (`INV-POTTS-MFDCA-5`).
+    /// Evaluates the exact gauge-invariant double-mutant cycle epistatic interaction energy in `nats`:
+    /// `Delta J(a, b) = J(m_a, m_b) - J(w_a, m_b) - J(m_a, w_b) + J(w_a, w_b)` (`INV-POTTS-MFDCA-5`).
     ///
     /// Returns `0.0` identically when `col_a == col_b`, `wt_a == mut_a`, `wt_b == mut_b`,
     /// either column is inactive, or any residue is non-canonical (`B, Z, J, U, O, X`).
@@ -363,31 +477,92 @@ impl PottsDirectCouplingModel {
         ) else {
             return 0.0;
         };
-        let Some((block, transposed)) = self.coupling_block(col_a, col_b) else {
+        let (Some(u), Some(v)) = (self.active_slot(col_a), self.active_slot(col_b)) else {
             return 0.0;
         };
-        let (j_mm, j_wm, j_mw, j_ww) = if transposed {
-            (
-                block[mb * POTTS_NON_GAP_STATES + ma],
-                block[mb * POTTS_NON_GAP_STATES + wa],
-                block[wb * POTTS_NON_GAP_STATES + ma],
-                block[wb * POTTS_NON_GAP_STATES + wa],
-            )
-        } else {
-            (
-                block[ma * POTTS_NON_GAP_STATES + mb],
-                block[wa * POTTS_NON_GAP_STATES + mb],
-                block[ma * POTTS_NON_GAP_STATES + wb],
-                block[wa * POTTS_NON_GAP_STATES + wb],
-            )
-        };
-        let delta = (j_mm - j_wm) - (j_mw - j_ww);
-        if delta.is_finite() { delta } else { 0.0 }
+        self.double_mutant_cycle_delta_j_slots(u, wa, ma, v, wb, mb)
+    }
+
+    /// Evaluates [`Self::double_mutant_cycle_delta_j`] explicitly converted to `bits` (`* log2(e)`).
+    #[inline]
+    #[must_use]
+    pub fn double_mutant_cycle_delta_j_bits(
+        &self,
+        col_a: usize,
+        wt_a: Residue,
+        mut_a: Residue,
+        col_b: usize,
+        wt_b: Residue,
+        mut_b: Residue,
+    ) -> f32 {
+        self.double_mutant_cycle_delta_j(col_a, wt_a, mut_a, col_b, wt_b, mut_b)
+            * core::f32::consts::LOG2_E
+    }
+
+    #[inline]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Double-mutant cycle Potts interaction energy fits cleanly in f32"
+    )]
+    fn double_mutant_cycle_delta_j_slots(
+        &self,
+        u: usize,
+        wa: usize,
+        ma: usize,
+        v: usize,
+        wb: usize,
+        mb: usize,
+    ) -> f32 {
+        match &self.storage {
+            PottsCouplingStorage::DenseUpper(slab) => {
+                let k = self.active_cols.len();
+                let (lo, hi, w_lo, m_lo, w_hi, m_hi) = if u < v {
+                    (u, v, wa, ma, wb, mb)
+                } else {
+                    (v, u, wb, mb, wa, ma)
+                };
+                let base = upper_pair_index(lo, hi, k) * POTTS_BLOCK_LEN;
+                let block = &slab[base..base + POTTS_BLOCK_LEN];
+                let j_mm = f64::from(block[m_lo * POTTS_NON_GAP_STATES + m_hi]);
+                let j_wm = f64::from(block[w_lo * POTTS_NON_GAP_STATES + m_hi]);
+                let j_mw = f64::from(block[m_lo * POTTS_NON_GAP_STATES + w_hi]);
+                let j_ww = f64::from(block[w_lo * POTTS_NON_GAP_STATES + w_hi]);
+                let delta = ((j_mm - j_wm) - (j_mw - j_ww)) as f32;
+                if delta.is_finite() { delta } else { 0.0 }
+            }
+            PottsCouplingStorage::FactoredWoodbury {
+                r_dim,
+                r_stride,
+                state_to_row,
+                yt_zs,
+            } => {
+                let rm_a = state_to_row[u * POTTS_NON_GAP_STATES + ma] as usize;
+                let rw_a = state_to_row[u * POTTS_NON_GAP_STATES + wa] as usize;
+                let rm_b = state_to_row[v * POTTS_NON_GAP_STATES + mb] as usize;
+                let rw_b = state_to_row[v * POTTS_NON_GAP_STATES + wb] as usize;
+                if rm_a == rw_a || rm_b == rw_b {
+                    return 0.0;
+                }
+                let ma_row = &yt_zs[rm_a * *r_stride..rm_a * *r_stride + *r_dim];
+                let wa_row = &yt_zs[rw_a * *r_stride..rw_a * *r_stride + *r_dim];
+                let mb_row = &yt_zs[rm_b * *r_stride..rm_b * *r_stride + *r_dim];
+                let wb_row = &yt_zs[rw_b * *r_stride..rw_b * *r_stride + *r_dim];
+                let mut acc = 0.0f64;
+                for r in 0..*r_dim {
+                    let da = f64::from(ma_row[r]) - f64::from(wa_row[r]);
+                    let db = f64::from(mb_row[r]) - f64::from(wb_row[r]);
+                    acc += da * db;
+                }
+                let delta = acc as f32;
+                if delta.is_finite() { delta } else { 0.0 }
+            }
+        }
     }
 
     /// Evaluates the sum of pairwise double-mutant cycle epistatic energies $\sum_{p < q} \Delta J_{p, q}$
-    /// across a reference-relative mutation list `[(col_idx, ref_aa, mut_aa)]` in $O(m_{\text{active}}^2)$
-    /// (`INV-POTTS-MFDCA-5`). Strictly `0.0` for `k <= 1` mutations.
+    /// (in `nats`) across a reference-relative mutation list `[(col_idx, ref_aa, mut_aa)]` in
+    /// $O(d \cdot R)$ on `FactoredWoodbury` and $O(d^2)$ on `DenseUpper` (`INV-POTTS-BILINEAR-DELT-J-3`).
+    /// Strictly `0.0` for `k <= 1` mutations.
     #[must_use]
     pub fn multi_mutant_delta_j(&self, mutations: &[(usize, Residue, Residue)]) -> f32 {
         if mutations.len() < 2 {
@@ -395,6 +570,25 @@ impl PottsDirectCouplingModel {
         }
         let mut active_muts: [(usize, usize, usize); MAX_POTTS_ACTIVE_COLS] =
             [(0, 0, 0); MAX_POTTS_ACTIVE_COLS];
+        let n_active = self.collect_active_mutations(mutations, &mut active_muts);
+        if n_active < 2 {
+            return 0.0;
+        }
+        self.multi_mutant_delta_j_from_slots(&active_muts[..n_active])
+    }
+
+    /// Evaluates [`Self::multi_mutant_delta_j`] explicitly converted to `bits` (`* log2(e)`).
+    #[inline]
+    #[must_use]
+    pub fn multi_mutant_delta_j_bits(&self, mutations: &[(usize, Residue, Residue)]) -> f32 {
+        self.multi_mutant_delta_j(mutations) * core::f32::consts::LOG2_E
+    }
+
+    fn collect_active_mutations(
+        &self,
+        mutations: &[(usize, Residue, Residue)],
+        out: &mut [(usize, usize, usize); MAX_POTTS_ACTIVE_COLS],
+    ) -> usize {
         let mut n_active = 0usize;
         for &(col_idx, ref_aa, mut_aa) in mutations {
             if ref_aa == mut_aa {
@@ -407,47 +601,239 @@ impl PottsDirectCouplingModel {
             ) else {
                 continue;
             };
-            if let Some(existing) = active_muts[..n_active].iter_mut().find(|x| x.0 == slot) {
+            if let Some(existing) = out[..n_active].iter_mut().find(|x| x.0 == slot) {
                 existing.2 = m_idx;
             } else if n_active < MAX_POTTS_ACTIVE_COLS {
-                active_muts[n_active] = (slot, r_idx, m_idx);
+                out[n_active] = (slot, r_idx, m_idx);
                 n_active += 1;
             }
         }
-        if n_active < 2 {
+        n_active
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Accumulated pairwise Potts double-mutant cycle energy fits cleanly in f32"
+    )]
+    fn multi_mutant_delta_j_from_slots(&self, active_muts: &[(usize, usize, usize)]) -> f32 {
+        let valid_count = active_muts.iter().filter(|&&(.., wa, ma)| wa != ma).count();
+        if valid_count < 2 {
             return 0.0;
         }
-        let k = self.active_cols.len();
-        let mut total = 0.0f64;
-        for p in 0..n_active {
-            let (slot_a, wa, ma) = active_muts[p];
-            if wa == ma {
-                continue;
-            }
-            for &(slot_b, wb, mb) in &active_muts[(p + 1)..n_active] {
-                if wb == mb || slot_a == slot_b {
-                    continue;
+        match &self.storage {
+            PottsCouplingStorage::DenseUpper(slab) => {
+                let k = self.active_cols.len();
+                let mut total = 0.0f64;
+                for (p, &(slot_a, wa, ma)) in active_muts.iter().enumerate() {
+                    if wa == ma {
+                        continue;
+                    }
+                    for &(slot_b, wb, mb) in &active_muts[(p + 1)..] {
+                        if wb == mb || slot_a == slot_b {
+                            continue;
+                        }
+                        let (lo, hi, w_lo, m_lo, w_hi, m_hi) = if slot_a < slot_b {
+                            (slot_a, slot_b, wa, ma, wb, mb)
+                        } else {
+                            (slot_b, slot_a, wb, mb, wa, ma)
+                        };
+                        let base = upper_pair_index(lo, hi, k) * POTTS_BLOCK_LEN;
+                        let block = &slab[base..base + POTTS_BLOCK_LEN];
+                        let j_mm = f64::from(block[m_lo * POTTS_NON_GAP_STATES + m_hi]);
+                        let j_wm = f64::from(block[w_lo * POTTS_NON_GAP_STATES + m_hi]);
+                        let j_mw = f64::from(block[m_lo * POTTS_NON_GAP_STATES + w_hi]);
+                        let j_ww = f64::from(block[w_lo * POTTS_NON_GAP_STATES + w_hi]);
+                        total += (j_mm - j_wm) - (j_mw - j_ww);
+                    }
                 }
-                let (lo, hi, w_lo, m_lo, w_hi, m_hi) = if slot_a < slot_b {
-                    (slot_a, slot_b, wa, ma, wb, mb)
-                } else {
-                    (slot_b, slot_a, wb, mb, wa, ma)
-                };
-                let base = upper_pair_index(lo, hi, k) * POTTS_BLOCK_LEN;
-                let block = &self.couplings_zs[base..base + POTTS_BLOCK_LEN];
-                let j_mm = f64::from(block[m_lo * POTTS_NON_GAP_STATES + m_hi]);
-                let j_wm = f64::from(block[w_lo * POTTS_NON_GAP_STATES + m_hi]);
-                let j_mw = f64::from(block[m_lo * POTTS_NON_GAP_STATES + w_hi]);
-                let j_ww = f64::from(block[w_lo * POTTS_NON_GAP_STATES + w_hi]);
-                total += (j_mm - j_wm) - (j_mw - j_ww);
+                let out = total as f32;
+                if out.is_finite() { out } else { 0.0 }
+            }
+            PottsCouplingStorage::FactoredWoodbury {
+                r_dim,
+                r_stride,
+                state_to_row,
+                yt_zs,
+            } => {
+                if active_muts.len() == 2 {
+                    let (u0, w0, m0) = active_muts[0];
+                    let (u1, w1, m1) = active_muts[1];
+                    if u0 == u1 || w0 == m0 || w1 == m1 {
+                        return 0.0;
+                    }
+                    return self.double_mutant_cycle_delta_j_slots(u0, w0, m0, u1, w1, m1);
+                }
+                // Exact O(d * R) bilinear identity with zero heap allocation (`r_dim <= 1025`):
+                // sum_{p < q} <delta_p, delta_q> = 0.5 * (||sum_p delta_p||^2 - sum_p ||delta_p||^2).
+                let r_len = (*r_dim).min(MAX_EPISTASIS_SAMPLED_ROWS + 1);
+                let mut sum_delta = [0.0f64; MAX_EPISTASIS_SAMPLED_ROWS + 1];
+                let mut sum_norm_sq = 0.0f64;
+                for &(slot, wa, ma) in active_muts {
+                    if wa == ma {
+                        continue;
+                    }
+                    let rm = state_to_row[slot * POTTS_NON_GAP_STATES + ma] as usize;
+                    let rw = state_to_row[slot * POTTS_NON_GAP_STATES + wa] as usize;
+                    if rm == rw {
+                        continue;
+                    }
+                    let m_row = &yt_zs[rm * *r_stride..rm * *r_stride + r_len];
+                    let w_row = &yt_zs[rw * *r_stride..rw * *r_stride + r_len];
+                    for r in 0..r_len {
+                        let d = f64::from(m_row[r]) - f64::from(w_row[r]);
+                        sum_delta[r] += d;
+                        sum_norm_sq += d * d;
+                    }
+                }
+                let total_norm_sq = dot_f64(&sum_delta[..r_len], &sum_delta[..r_len]);
+                let out = (0.5 * (total_norm_sq - sum_norm_sq)) as f32;
+                if out.is_finite() { out } else { 0.0 }
             }
         }
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "Accumulated pairwise Potts double-mutant cycle energy fits cleanly in f32"
-        )]
-        let out = total as f32;
-        if out.is_finite() { out } else { 0.0 }
+    }
+
+    /// Prepares a hoisted WT Potts Hamiltonian context for `O(1)` single-mutant $\Delta H$ and
+    /// `O(d * R)` multi-mutant $\Delta H$ evaluation (`INV-POTTS-BILINEAR-DELT-J-3`).
+    #[must_use]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Canonical AA indices < 20 fit in u8"
+    )]
+    pub fn prepare_wt_context(&self, wt_at_col: &[Option<Residue>]) -> HoistedPottsWtContext {
+        let wt_aa: Vec<Option<u8>> = self
+            .active_cols
+            .iter()
+            .map(|&col_u16| {
+                wt_at_col
+                    .get(usize::from(col_u16))
+                    .copied()
+                    .flatten()
+                    .and_then(canonical_aa_index)
+                    .map(|a| a as u8)
+            })
+            .collect();
+        let single_delta_h_nats = match &self.storage {
+            PottsCouplingStorage::DenseUpper(_) => self.build_wt_single_delta_h_dense(&wt_aa),
+            PottsCouplingStorage::FactoredWoodbury {
+                r_dim,
+                r_stride,
+                state_to_row,
+                yt_zs,
+            } => self.build_wt_single_delta_h_factored(
+                &wt_aa,
+                *r_dim,
+                *r_stride,
+                state_to_row,
+                yt_zs,
+            ),
+        };
+        HoistedPottsWtContext {
+            wt_aa,
+            single_delta_h_nats,
+        }
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Finite single-mutant Potts Hamiltonian shifts fit cleanly in f32"
+    )]
+    fn build_wt_single_delta_h_dense(
+        &self,
+        wt_aa: &[Option<u8>],
+    ) -> Vec<[f32; POTTS_NON_GAP_STATES]> {
+        let k = self.active_cols.len();
+        let mut out = vec![[0.0f32; POTTS_NON_GAP_STATES]; k];
+        for (u, &wu_opt) in wt_aa.iter().enumerate() {
+            let Some(wu_u8) = wu_opt else {
+                continue;
+            };
+            let wu = usize::from(wu_u8);
+            let h_wt = f64::from(self.fields_zs[u][wu]);
+            for (a, out_slot) in out[u].iter_mut().enumerate().take(POTTS_NON_GAP_STATES) {
+                if a == wu {
+                    continue;
+                }
+                let mut dh = f64::from(self.fields_zs[u][a]) - h_wt;
+                for (v, &wv_opt) in wt_aa.iter().enumerate() {
+                    if v != u
+                        && let Some(wv_u8) = wv_opt
+                    {
+                        let wv = usize::from(wv_u8);
+                        dh += f64::from(self.coupling_entry_by_slot(u, a, v, wv))
+                            - f64::from(self.coupling_entry_by_slot(u, wu, v, wv));
+                    }
+                }
+                let dh_f32 = dh as f32;
+                if dh_f32.is_finite() {
+                    *out_slot = dh_f32;
+                }
+            }
+        }
+        out
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Finite single-mutant Potts Hamiltonian shifts fit cleanly in f32"
+    )]
+    fn build_wt_single_delta_h_factored(
+        &self,
+        wt_aa: &[Option<u8>],
+        r_dim: usize,
+        r_stride: usize,
+        state_to_row: &[u32],
+        yt_zs: &[f32],
+    ) -> Vec<[f32; POTTS_NON_GAP_STATES]> {
+        let k = self.active_cols.len();
+        let mut out = vec![[0.0f32; POTTS_NON_GAP_STATES]; k];
+        let mut s_wt = vec![0.0f64; r_dim];
+        for (u, &wu_opt) in wt_aa.iter().enumerate() {
+            if let Some(wu_u8) = wu_opt {
+                let rw = state_to_row[u * POTTS_NON_GAP_STATES + usize::from(wu_u8)] as usize;
+                let row = &yt_zs[rw * r_stride..rw * r_stride + r_dim];
+                for (dst, &val) in s_wt.iter_mut().zip(row.iter()) {
+                    *dst += f64::from(val);
+                }
+            }
+        }
+        let mut s_minus_u = vec![0.0f64; r_dim];
+        for (u, &wu_opt) in wt_aa.iter().enumerate() {
+            let Some(wu_u8) = wu_opt else {
+                continue;
+            };
+            let wu = usize::from(wu_u8);
+            let rw = state_to_row[u * POTTS_NON_GAP_STATES + wu] as usize;
+            let wt_row = &yt_zs[rw * r_stride..rw * r_stride + r_dim];
+            for ((dst, &sw), &wv) in s_minus_u.iter_mut().zip(s_wt.iter()).zip(wt_row.iter()) {
+                *dst = sw - f64::from(wv);
+            }
+            let dot_wt = dot_f32_f64(wt_row, &s_minus_u);
+            let h_wt = f64::from(self.fields_zs[u][wu]);
+            let mut cached_row: Option<(usize, f64)> = None;
+            for a in 0..POTTS_NON_GAP_STATES {
+                if a == wu {
+                    continue;
+                }
+                let ra = state_to_row[u * POTTS_NON_GAP_STATES + a] as usize;
+                let dot_a = if ra == rw {
+                    dot_wt
+                } else if let Some((prev_r, prev_dot)) = cached_row
+                    && prev_r == ra
+                {
+                    prev_dot
+                } else {
+                    let row_a = &yt_zs[ra * r_stride..ra * r_stride + r_dim];
+                    let d = dot_f32_f64(row_a, &s_minus_u);
+                    cached_row = Some((ra, d));
+                    d
+                };
+                let dh = ((f64::from(self.fields_zs[u][a]) - h_wt) + (dot_a - dot_wt)) as f32;
+                if dh.is_finite() {
+                    out[u][a] = dh;
+                }
+            }
+        }
+        out
     }
 
     /// Returns the top direct-coupling pairs satisfying `|col_j - col_i| >= min_seq_sep`, ranked
@@ -501,6 +887,90 @@ impl PottsDirectCouplingModel {
     }
 }
 
+impl HoistedPottsWtContext {
+    /// Returns the hoisted single-mutant Potts Hamiltonian shift $\Delta H_{\text{single}}(col: w \to m)$
+    /// in `nats` (`0.0` if `col` is inactive, WT is absent/non-canonical, or `mut_aa == wt`).
+    #[inline]
+    #[must_use]
+    pub fn single_delta_h_nats(
+        &self,
+        model: &PottsDirectCouplingModel,
+        col_idx: usize,
+        mut_aa: Residue,
+    ) -> f32 {
+        let (Some(slot), Some(m_idx)) = (model.active_slot(col_idx), canonical_aa_index(mut_aa))
+        else {
+            return 0.0;
+        };
+        let Some(Some(wt_u8)) = self.wt_aa.get(slot).copied() else {
+            return 0.0;
+        };
+        if usize::from(wt_u8) == m_idx {
+            0.0
+        } else {
+            self.single_delta_h_nats[slot][m_idx]
+        }
+    }
+
+    /// Evaluates full Potts Hamiltonian shift $\Delta H(\sigma_{\text{mut}}) - H(\sigma_{\text{wt}})$
+    /// in `nats` across centroid-column mutations `[(col_idx, wt_aa, mut_aa)]` in $O(1)$ for single
+    /// mutants and $O(d \cdot R)$ for multi-mutants (`INV-POTTS-BILINEAR-DELT-J-3`).
+    #[must_use]
+    pub fn delta_h_nats_from_col_mutations(
+        &self,
+        model: &PottsDirectCouplingModel,
+        col_mutations: &[(usize, Residue, Residue)],
+    ) -> f32 {
+        if col_mutations.is_empty() {
+            return 0.0;
+        }
+        let mut active_muts: [(usize, usize, usize); MAX_POTTS_ACTIVE_COLS] =
+            [(0, 0, 0); MAX_POTTS_ACTIVE_COLS];
+        let mut n_active = 0usize;
+        for &(col_idx, _ref_aa, mut_aa) in col_mutations {
+            let (Some(slot), Some(m_idx)) =
+                (model.active_slot(col_idx), canonical_aa_index(mut_aa))
+            else {
+                continue;
+            };
+            let Some(Some(wt_u8)) = self.wt_aa.get(slot).copied() else {
+                continue;
+            };
+            let w_idx = usize::from(wt_u8);
+            if let Some(existing) = active_muts[..n_active].iter_mut().find(|x| x.0 == slot) {
+                existing.2 = m_idx;
+            } else if n_active < MAX_POTTS_ACTIVE_COLS {
+                active_muts[n_active] = (slot, w_idx, m_idx);
+                n_active += 1;
+            }
+        }
+        let mut sum_single = 0.0f32;
+        for &(slot, w_idx, m_idx) in &active_muts[..n_active] {
+            if w_idx != m_idx {
+                sum_single += self.single_delta_h_nats[slot][m_idx];
+            }
+        }
+        let pair_delta = if n_active >= 2 {
+            model.multi_mutant_delta_j_from_slots(&active_muts[..n_active])
+        } else {
+            0.0
+        };
+        let total = sum_single + pair_delta;
+        if total.is_finite() { total } else { 0.0 }
+    }
+
+    /// Evaluates [`Self::delta_h_nats_from_col_mutations`] explicitly converted to `bits` (`* log2(e)`).
+    #[inline]
+    #[must_use]
+    pub fn delta_h_bits_from_col_mutations(
+        &self,
+        model: &PottsDirectCouplingModel,
+        col_mutations: &[(usize, Residue, Residue)],
+    ) -> f32 {
+        self.delta_h_nats_from_col_mutations(model, col_mutations) * core::f32::consts::LOG2_E
+    }
+}
+
 /// Returns the valid-row bitmask over word `word_idx` for `sampled_rows` (`<= 1024`).
 #[inline]
 const fn valid_row_word_mask(word_idx: usize, sampled_rows: usize) -> u64 {
@@ -537,7 +1007,7 @@ pub fn validate_active_cols_bitmask_support(
         return Err("Potts active-column support requires c_len >= 2 and sampled_rows >= 2");
     }
     if active_cols.len() < MIN_POTTS_ACTIVE_COLS || active_cols.len() > MAX_POTTS_ACTIVE_COLS {
-        return Err("Potts active_cols count out of bounds (2..=64)");
+        return Err("Potts active_cols count out of bounds (2..=256)");
     }
     let words_needed = n_rows.div_ceil(64);
     let mut prev: Option<u16> = None;
@@ -579,40 +1049,53 @@ pub fn validate_active_cols_bitmask_support(
     Ok(())
 }
 
-/// Selects up to `max_active_cols.min(MAX_POTTS_ACTIVE_COLS)` highest-information polymorphic
-/// columns (`occupancy >= 0.20`, `>= 2` canonical AA states) from `col_residue_masks`, returned
-/// sorted ascending by column index.
+/// Selects up to `max_active_cols.min(MAX_POTTS_ACTIVE_COLS)` polymorphic columns satisfying
+/// canonical `>= 50%` non-gap occupancy (`2 * n_non_gap >= n_rows`, `>= 2` canonical AA states)
+/// within `scope` from `col_residue_masks`, returned sorted ascending by column index
+/// (`INV-POTTS-OCC50-SCOPE-4`).
 #[must_use]
 #[expect(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
-    reason = "Sampled row counts <= 1024 fit losslessly in f32 and active column indices are filtered to <= u16::MAX"
+    reason = "Sampled row counts <= 1024 fit losslessly in f32 and active column indices are filtered to < u16::MAX"
 )]
 pub fn select_potts_active_columns_from_bitmasks(
     col_residue_masks: &[[SampledRowBitmask; 21]],
     sampled_rows: usize,
     max_active_cols: usize,
+    scope: PottsColumnScope,
 ) -> Vec<u16> {
-    let c_len = col_residue_masks.len().min(usize::from(u16::MAX));
     let n_rows = sampled_rows.min(MAX_EPISTASIS_SAMPLED_ROWS);
     let cap = max_active_cols.min(MAX_POTTS_ACTIVE_COLS);
-    if c_len < MIN_POTTS_ACTIVE_COLS || n_rows < 2 || cap < MIN_POTTS_ACTIVE_COLS {
+    let Some((col_lo, col_hi)) = scope.col_range(col_residue_masks.len()) else {
+        return Vec::new();
+    };
+    if col_hi.saturating_sub(col_lo) < MIN_POTTS_ACTIVE_COLS
+        || n_rows < 2
+        || cap < MIN_POTTS_ACTIVE_COLS
+    {
         return Vec::new();
     }
     let words_needed = n_rows.div_ceil(64);
     let inv_rows = 1.0 / (n_rows as f32);
     let mut scored: Vec<(u16, f32)> = Vec::new();
 
-    for (col_idx, masks) in col_residue_masks.iter().enumerate().take(c_len) {
+    for (col_idx, masks) in col_residue_masks
+        .iter()
+        .enumerate()
+        .take(col_hi)
+        .skip(col_lo)
+    {
         let mut n_non_gap = 0u32;
         for w_idx in 0..words_needed {
             let valid = valid_row_word_mask(w_idx, n_rows);
             n_non_gap += (masks[NON_GAP_BITMASK_SLOT].0[w_idx] & valid).count_ones();
         }
-        let occ = (n_non_gap as f32) * inv_rows;
-        if n_non_gap < 2 || occ < POTTS_MIN_COL_OCCUPANCY {
+        // Exact integer occupancy >= 0.50 check (`2 * n_non_gap >= n_rows`) avoiding f32 rounding drift.
+        if n_non_gap < 2 || (n_non_gap as usize).saturating_mul(2) < n_rows {
             continue;
         }
+        let occ = (n_non_gap as f32) * inv_rows;
         let inv_ng = 1.0 / (n_non_gap as f32);
         let mut active_states = 0usize;
         let mut entropy = 0.0f32;
@@ -640,53 +1123,58 @@ pub fn select_potts_active_columns_from_bitmasks(
     scored.into_iter().map(|(col, _)| col).collect()
 }
 
-/// Selects up to `max_active_cols.min(MAX_POTTS_ACTIVE_COLS)` highest-information polymorphic
-/// columns (`occupancy >= 0.20`, `>= 2` canonical AA states) from a row-major `n_rows × c_len`
-/// flat MSA, returned sorted ascending by column index.
+/// Selects up to `max_active_cols.min(MAX_POTTS_ACTIVE_COLS)` polymorphic columns satisfying
+/// canonical `>= 50%` non-gap occupancy (`2 * n_non_gap >= n_rows`, `>= 2` canonical AA states)
+/// within `scope` from a row-major `n_rows × c_len` flat MSA, returned sorted ascending by column
+/// index (`INV-POTTS-OCC50-SCOPE-4`).
 #[must_use]
 #[expect(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
-    reason = "Sampled row counts <= 1024 fit losslessly in f32 and active column indices are filtered to <= u16::MAX"
+    reason = "Sampled row counts <= 1024 fit losslessly in f32 and active column indices are filtered to < u16::MAX"
 )]
 pub fn select_potts_active_columns_from_flat_msa(
     flat_msa: &[u8],
     n_rows: usize,
     c_len: usize,
     max_active_cols: usize,
+    scope: PottsColumnScope,
 ) -> Vec<u16> {
     let cap = max_active_cols.min(MAX_POTTS_ACTIVE_COLS);
-    if c_len < MIN_POTTS_ACTIVE_COLS
+    let Some((col_lo, col_hi)) = scope.col_range(c_len) else {
+        return Vec::new();
+    };
+    let span_len = col_hi.saturating_sub(col_lo);
+    if span_len < MIN_POTTS_ACTIVE_COLS
         || n_rows < 2
         || cap < MIN_POTTS_ACTIVE_COLS
         || n_rows.checked_mul(c_len) != Some(flat_msa.len())
     {
         return Vec::new();
     }
-    let clamped_len = c_len.min(usize::from(u16::MAX));
-    let mut counts = vec![[0u32; POTTS_NON_GAP_STATES]; clamped_len];
-    let mut non_gaps = vec![0u32; clamped_len];
+    let mut counts = vec![[0u32; POTTS_NON_GAP_STATES]; span_len];
+    let mut non_gaps = vec![0u32; span_len];
     for r in 0..n_rows {
-        let row = &flat_msa[r * c_len..r * c_len + clamped_len];
-        for (c, &b) in row.iter().enumerate() {
+        let row = &flat_msa[r * c_len + col_lo..r * c_len + col_hi];
+        for (rel, &b) in row.iter().enumerate() {
             if b < FLAT_MSA_GAP_BYTE {
-                counts[c][usize::from(b)] += 1;
-                non_gaps[c] += 1;
+                counts[rel][usize::from(b)] += 1;
+                non_gaps[rel] += 1;
             }
         }
     }
     let inv_rows = 1.0 / (n_rows as f32);
     let mut scored: Vec<(u16, f32)> = Vec::new();
-    for c in 0..clamped_len {
-        let ng = non_gaps[c];
-        let occ = (ng as f32) * inv_rows;
-        if ng < 2 || occ < POTTS_MIN_COL_OCCUPANCY {
+    for rel in 0..span_len {
+        let ng = non_gaps[rel];
+        if ng < 2 || (ng as usize).saturating_mul(2) < n_rows {
             continue;
         }
+        let occ = (ng as f32) * inv_rows;
         let inv_ng = 1.0 / (ng as f32);
         let mut active_states = 0usize;
         let mut entropy = 0.0f32;
-        for &cnt in &counts[c] {
+        for &cnt in &counts[rel] {
             if cnt > 0 {
                 active_states += 1;
                 let p = (cnt as f32) * inv_ng;
@@ -695,7 +1183,7 @@ pub fn select_potts_active_columns_from_flat_msa(
         }
         if active_states >= 2 {
             let score = (occ * entropy.clamp(0.0, 2.5)).max(0.0);
-            scored.push((c as u16, score));
+            scored.push(((col_lo + rel) as u16, score));
         }
     }
     if scored.len() > cap {
@@ -993,6 +1481,67 @@ fn dot_f64(a: &[f64], b: &[f64]) -> f64 {
     sum
 }
 
+/// Exact `f64`-accumulated dot product over two `f32` basis rows (`<= 1025` elements).
+#[inline]
+fn dot_f32_as_f64(a: &[f32], b: &[f32]) -> f64 {
+    debug_assert_eq!(a.len(), b.len());
+    let mut s0 = 0.0f64;
+    let mut s1 = 0.0f64;
+    let mut s2 = 0.0f64;
+    let mut s3 = 0.0f64;
+    let (ca, ra) = a.as_chunks::<4>();
+    let (cb, rb) = b.as_chunks::<4>();
+    for (xa, xb) in ca.iter().zip(cb.iter()) {
+        s0 += f64::from(xa[0]) * f64::from(xb[0]);
+        s1 += f64::from(xa[1]) * f64::from(xb[1]);
+        s2 += f64::from(xa[2]) * f64::from(xb[2]);
+        s3 += f64::from(xa[3]) * f64::from(xb[3]);
+    }
+    let mut sum = (s0 + s1) + (s2 + s3);
+    for (&xa, &xb) in ra.iter().zip(rb.iter()) {
+        sum += f64::from(xa) * f64::from(xb);
+    }
+    sum
+}
+
+/// Exact `f64`-accumulated dot product between an `f32` basis row and an `f64` WT accumulator vector.
+#[inline]
+fn dot_f32_f64(a: &[f32], b: &[f64]) -> f64 {
+    debug_assert_eq!(a.len(), b.len());
+    let mut s0 = 0.0f64;
+    let mut s1 = 0.0f64;
+    let mut s2 = 0.0f64;
+    let mut s3 = 0.0f64;
+    let (ca, ra) = a.as_chunks::<4>();
+    let (cb, rb) = b.as_chunks::<4>();
+    for (xa, xb) in ca.iter().zip(cb.iter()) {
+        s0 += f64::from(xa[0]) * xb[0];
+        s1 += f64::from(xa[1]) * xb[1];
+        s2 += f64::from(xa[2]) * xb[2];
+        s3 += f64::from(xa[3]) * xb[3];
+    }
+    let mut sum = (s0 + s1) + (s2 + s3);
+    for (&xa, &xb) in ra.iter().zip(rb.iter()) {
+        sum += f64::from(xa) * xb;
+    }
+    sum
+}
+
+/// Vectorized `f32` dot product over two 8-float-padded basis rows (tail lanes strictly `0.0`).
+#[inline]
+fn dot_f32_padded(a: &[f32], b: &[f32]) -> f32 {
+    debug_assert_eq!(a.len(), b.len());
+    let mut acc = [0.0f32; 8];
+    let (ca, _) = a.as_chunks::<8>();
+    let (cb, _) = b.as_chunks::<8>();
+    for (xa, xb) in ca.iter().zip(cb.iter()) {
+        for lane in 0..8 {
+            acc[lane] += xa[lane] * xb[lane];
+        }
+    }
+    ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]))
+}
+
 /// In-place Cholesky factorization $L L^T = M$ storing strict lower triangle of $L$ in `mat`,
 /// diagonal $L_{ii}$ in `diag`, and $1 / L_{ii}$ in `inv_diag`. Returns `None` on non-SPD pivot.
 fn cholesky_lower_in_place(mat: &mut [f64], d: usize) -> Option<(Vec<f64>, Vec<f64>)> {
@@ -1089,10 +1638,11 @@ fn project_block_to_zero_sum_20x20(
     (j_zs, frob_sq.sqrt(), row_means, col_means)
 }
 
-/// Raw `f64` solution shared between `PrimalCholesky` and `DualWoodbury` prior to APC + `f32` packing.
+/// Raw solution shared between `PrimalCholesky` (dense upper) and `DualWoodbury` (factored basis)
+/// prior to Dunn APC and final packing.
 struct RawPottsSolution {
     fields_zs: Vec<[f64; POTTS_NON_GAP_STATES]>,
-    couplings_zs: Vec<f64>,
+    storage: PottsCouplingStorage,
     frob_raw: Vec<f64>,
 }
 
@@ -1194,9 +1744,21 @@ fn solve_primal_cholesky(
     }
 
     center_fields_zero_sum(&mut fields_shifted);
+    let mut couplings_f32 = Vec::with_capacity(couplings_zs.len());
+    for &src in &couplings_zs {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "Finite zero-sum Potts coupling fits cleanly in f32"
+        )]
+        let v = src as f32;
+        if !v.is_finite() {
+            return None;
+        }
+        couplings_f32.push(v);
+    }
     Some(RawPottsSolution {
         fields_zs: fields_shifted,
-        couplings_zs,
+        storage: PottsCouplingStorage::DenseUpper(couplings_f32),
         frob_raw,
     })
 }
@@ -1212,6 +1774,72 @@ fn center_fields_zero_sum(fields: &mut [[f64; POTTS_NON_GAP_STATES]]) {
     }
 }
 
+/// Bit-exact compacted per-column state layout for `DualWoodbury` (`INV-POTTS-256-FACTORED-1`).
+///
+/// Unobserved amino acid states in column `i` share identical columns in `V^T`, hence identical
+/// columns in `Y = L_S^{-1} V^T` and zero-sum-centered `\tilde{Y}^T`, collapsing `D = 20K` to
+/// `D_eff = sum_i min(observed_i + 1, 20)` with zero approximation.
+struct CompactStateLayout {
+    /// Prefix offsets `col_offsets[i]..col_offsets[i + 1]` into compacted basis rows (`len = k + 1`).
+    col_offsets: Vec<usize>,
+    /// Flat `[i * 20 + a] -> basis_row_idx` (`len = k * 20`).
+    state_to_row: Vec<u32>,
+    /// Canonical AA `0..20` for observed rows, or `FLAT_MSA_GAP_BYTE (20)` for shared unobserved row.
+    row_aa: Vec<u8>,
+    /// Multiplicity (`1` for each observed AA, `20 - o_i` for the shared unobserved row).
+    row_mult: Vec<u8>,
+    /// Total distinct compacted basis rows (`D_eff <= 20 * K`).
+    n_basis_rows: usize,
+}
+
+impl CompactStateLayout {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "n_basis_rows <= 20 * 256 = 5120 fits in u32 and AA state indices/multiplicities <= 20 fit in u8"
+    )]
+    fn build(freqs: &EmpiricalFreqs, k: usize) -> Self {
+        let mut col_offsets = Vec::with_capacity(k + 1);
+        let mut state_to_row = vec![0u32; k * POTTS_NON_GAP_STATES];
+        let mut row_aa = Vec::with_capacity(k * 8);
+        let mut row_mult = Vec::with_capacity(k * 8);
+        col_offsets.push(0);
+
+        for i in 0..k {
+            let mut unobs_count = 0u8;
+            for a in 0..POTTS_NON_GAP_STATES {
+                if freqs.f1[i][a] > 0.0 {
+                    let row_idx = row_aa.len() as u32;
+                    state_to_row[i * POTTS_NON_GAP_STATES + a] = row_idx;
+                    row_aa.push(a as u8);
+                    row_mult.push(1);
+                } else {
+                    unobs_count += 1;
+                }
+            }
+            if unobs_count > 0 {
+                let unobs_row = row_aa.len() as u32;
+                row_aa.push(FLAT_MSA_GAP_BYTE);
+                row_mult.push(unobs_count);
+                for a in 0..POTTS_NON_GAP_STATES {
+                    if freqs.f1[i][a] == 0.0 {
+                        state_to_row[i * POTTS_NON_GAP_STATES + a] = unobs_row;
+                    }
+                }
+            }
+            col_offsets.push(row_aa.len());
+        }
+
+        let n_basis_rows = row_aa.len();
+        Self {
+            col_offsets,
+            state_to_row,
+            row_aa,
+            row_mult,
+            n_basis_rows,
+        }
+    }
+}
+
 /// Precomputed constants for sparse $O(R^2 K / 2)$ Dual Woodbury Gram matrix construction.
 struct DualWoodburyGramMeta {
     scale_a: f64,
@@ -1220,7 +1848,7 @@ struct DualWoodburyGramMeta {
     row_sqrt_w: Vec<f64>,
     row_alpha: Vec<f64>,
     gamma: f64,
-    v_delta: Vec<f64>,
+    v_delta_compact: Vec<f64>,
     mu_dot_v_delta: f64,
     delta_dot_v_delta: f64,
 }
@@ -1228,6 +1856,7 @@ struct DualWoodburyGramMeta {
 fn prepare_dual_woodbury_meta(
     msa: &WeightedUniqueActiveMsa,
     freqs: &EmpiricalFreqs,
+    layout: &CompactStateLayout,
     k: usize,
     lambda: f64,
 ) -> DualWoodburyGramMeta {
@@ -1235,11 +1864,10 @@ fn prepare_dual_woodbury_meta(
     let scale_a = q_f64 / lambda;
     let one_minus_l = 1.0 - lambda;
     let inv_q = 1.0 / q_f64;
-    let d = k * POTTS_NON_GAP_STATES;
 
     let mut col_s = vec![0.0f64; k];
     let mut gamma = 0.0f64;
-    let mut v_delta = vec![0.0f64; d];
+    let mut v_delta_compact = vec![0.0f64; layout.n_basis_rows];
     let mut mu_dot_v_delta = 0.0f64;
     let mut delta_dot_v_delta = 0.0f64;
 
@@ -1255,14 +1883,23 @@ fn prepare_dual_woodbury_meta(
         gamma += q_i + s_i * s_i;
 
         let delta_sum = s_i - (POTTS_NON_GAP_STATES as f64) * inv_q;
-        let base = i * POTTS_NON_GAP_STATES;
         for a in 0..POTTS_NON_GAP_STATES {
             let f = freqs.f1[i][a];
             let delta = f - inv_q;
             let vd = scale_a * (delta + delta_sum);
-            v_delta[base + a] = vd;
             mu_dot_v_delta += f * vd;
             delta_dot_v_delta += delta * vd;
+        }
+        let r_lo = layout.col_offsets[i];
+        let r_hi = layout.col_offsets[i + 1];
+        for (r_idx, vd_slot) in v_delta_compact.iter_mut().enumerate().take(r_hi).skip(r_lo) {
+            let aa = layout.row_aa[r_idx];
+            let f = if aa < FLAT_MSA_GAP_BYTE {
+                freqs.f1[i][usize::from(aa)]
+            } else {
+                0.0
+            };
+            *vd_slot = scale_a * ((f - inv_q) + delta_sum);
         }
     }
 
@@ -1287,7 +1924,7 @@ fn prepare_dual_woodbury_meta(
         row_sqrt_w,
         row_alpha,
         gamma,
-        v_delta,
+        v_delta_compact,
         mu_dot_v_delta,
         delta_dot_v_delta,
     }
@@ -1297,6 +1934,7 @@ fn prepare_dual_woodbury_meta(
 /// in $O(R^2 K / 2)$ via SIMD `count_pairwise_mismatches_and_shared` (`2*shared - mismatches`).
 fn build_dual_woodbury_gram(
     msa: &WeightedUniqueActiveMsa,
+    layout: &CompactStateLayout,
     meta: &DualWoodburyGramMeta,
     k: usize,
 ) -> Vec<f64> {
@@ -1329,7 +1967,9 @@ fn build_dual_woodbury_gram(
         let mut x_dot_vd = 0.0f64;
         for (i, &ai) in row.iter().enumerate() {
             if ai < FLAT_MSA_GAP_BYTE {
-                x_dot_vd += meta.v_delta[i * POTTS_NON_GAP_STATES + usize::from(ai)];
+                let b_row =
+                    layout.state_to_row[i * POTTS_NON_GAP_STATES + usize::from(ai)] as usize;
+                x_dot_vd += meta.v_delta_compact[b_row];
             }
         }
         s_mat[row_m + u] = meta.row_sqrt_w[u] * last_scale * (x_dot_vd - meta.mu_dot_v_delta);
@@ -1338,10 +1978,12 @@ fn build_dual_woodbury_gram(
     s_mat
 }
 
-/// Builds `V^T = (A^-1 U)^T` (`R x D`) and solves `L_S * Y = V^T` in-place.
-fn solve_dual_woodbury_y(
+/// Builds compacted `V_compact^T` (`R × D_eff`) and solves `L_S * Y_compact = V_compact^T` in-place
+/// with 4-row unrolled `f64` forward substitution (`INV-POTTS-256-FACTORED-1`).
+fn solve_dual_woodbury_y_compact(
     msa: &WeightedUniqueActiveMsa,
     freqs: &EmpiricalFreqs,
+    layout: &CompactStateLayout,
     meta: &DualWoodburyGramMeta,
     l_s: &[f64],
     inv_diag: &[f64],
@@ -1349,22 +1991,28 @@ fn solve_dual_woodbury_y(
 ) -> Option<Vec<f64>> {
     let m = msa.m_unique;
     let r_dim = m + 1;
-    let d = k * POTTS_NON_GAP_STATES;
-    let mut y = vec![0.0f64; r_dim * d];
+    let d_eff = layout.n_basis_rows;
+    let mut y = vec![0.0f64; r_dim * d_eff];
 
-    // Precompute -A^{-1} mu_emp once (length D) so each row of V^T adds only K sparse spikes.
-    let mut neg_a_inv_mu = vec![0.0f64; d];
+    let mut neg_a_inv_mu = vec![0.0f64; d_eff];
     for i in 0..k {
-        let base = i * POTTS_NON_GAP_STATES;
         let s_i = meta.col_s[i];
-        for a in 0..POTTS_NON_GAP_STATES {
-            neg_a_inv_mu[base + a] = -meta.scale_a * (freqs.f1[i][a] + s_i);
+        let r_lo = layout.col_offsets[i];
+        let r_hi = layout.col_offsets[i + 1];
+        for (r_idx, neg_slot) in neg_a_inv_mu.iter_mut().enumerate().take(r_hi).skip(r_lo) {
+            let aa = layout.row_aa[r_idx];
+            let f = if aa < FLAT_MSA_GAP_BYTE {
+                freqs.f1[i][usize::from(aa)]
+            } else {
+                0.0
+            };
+            *neg_slot = -meta.scale_a * (f + s_i);
         }
     }
 
     for u in 0..m {
         let wu = meta.row_sqrt_w[u];
-        let dst = &mut y[u * d..(u + 1) * d];
+        let dst = &mut y[u * d_eff..(u + 1) * d_eff];
         for (slot, &base_val) in dst.iter_mut().zip(neg_a_inv_mu.iter()) {
             *slot = wu * base_val;
         }
@@ -1372,28 +2020,47 @@ fn solve_dual_woodbury_y(
         let row = &msa.unique_rows[u * k..(u + 1) * k];
         for (i, &ai) in row.iter().enumerate() {
             if ai < FLAT_MSA_GAP_BYTE {
-                let base = i * POTTS_NON_GAP_STATES;
-                for slot in &mut dst[base..base + POTTS_NON_GAP_STATES] {
+                let r_lo = layout.col_offsets[i];
+                let r_hi = layout.col_offsets[i + 1];
+                for slot in &mut dst[r_lo..r_hi] {
                     *slot += add_scale;
                 }
-                dst[base + usize::from(ai)] += add_scale;
+                let b_row =
+                    layout.state_to_row[i * POTTS_NON_GAP_STATES + usize::from(ai)] as usize;
+                dst[b_row] += add_scale;
             }
         }
     }
 
     let last_scale = (meta.one_minus_l * (1.0 - meta.one_minus_l)).sqrt();
-    let dst_last = &mut y[m * d..(m + 1) * d];
-    for (slot, &vd) in dst_last.iter_mut().zip(meta.v_delta.iter()) {
+    let dst_last = &mut y[m * d_eff..(m + 1) * d_eff];
+    for (slot, &vd) in dst_last.iter_mut().zip(meta.v_delta_compact.iter()) {
         *slot = last_scale * vd;
     }
 
-    // Forward substitution L_S * Y = V^T in-place using contiguous unit-stride AXPY.
+    // 4-row unrolled forward substitution L_S * Y_compact = V_compact^T (4x fewer writes to y_r).
     for r in 0..r_dim {
-        let (prefix, suffix) = y.split_at_mut(r * d);
-        let y_r = &mut suffix[..d];
+        let (prefix, suffix) = y.split_at_mut(r * d_eff);
+        let y_r = &mut suffix[..d_eff];
         let l_row = &l_s[r * r_dim..r * r_dim + r];
-        for (k_idx, &l_rk) in l_row.iter().enumerate() {
-            let y_k = &prefix[k_idx * d..(k_idx + 1) * d];
+        let mut k_idx = 0usize;
+        while k_idx + 4 <= r {
+            let l0 = l_row[k_idx];
+            let l1 = l_row[k_idx + 1];
+            let l2 = l_row[k_idx + 2];
+            let l3 = l_row[k_idx + 3];
+            let y0 = &prefix[k_idx * d_eff..(k_idx + 1) * d_eff];
+            let y1 = &prefix[(k_idx + 1) * d_eff..(k_idx + 2) * d_eff];
+            let y2 = &prefix[(k_idx + 2) * d_eff..(k_idx + 3) * d_eff];
+            let y3 = &prefix[(k_idx + 3) * d_eff..(k_idx + 4) * d_eff];
+            for col in 0..d_eff {
+                y_r[col] -= l0 * y0[col] + l1 * y1[col] + l2 * y2[col] + l3 * y3[col];
+            }
+            k_idx += 4;
+        }
+        for (off, &l_rk) in l_row[k_idx..].iter().enumerate() {
+            let row_k = k_idx + off;
+            let y_k = &prefix[row_k * d_eff..(row_k + 1) * d_eff];
             for (dst_val, &src_val) in y_r.iter_mut().zip(y_k.iter()) {
                 *dst_val -= l_rk * src_val;
             }
@@ -1409,34 +2076,45 @@ fn solve_dual_woodbury_y(
     Some(y)
 }
 
-/// Computes canonical Morcos (2011) zero-sum local fields from Dual Woodbury factor $Y \in \mathbb{R}^{R \times D}$
-/// in $O(R \cdot D)$ prior to zero-sum-centering $Y$ (`INV-POTTS-MFDCA-3`).
-fn compute_dual_woodbury_fields_zs(
+/// Computes canonical Morcos (2011) zero-sum local fields from compacted Dual Woodbury factor
+/// $Y_{\text{compact}} \in \mathbb{R}^{R \times D_{\text{eff}}}$ in $O(R \cdot D_{\text{eff}})$
+/// using exact unobserved-state multiplicities (`INV-POTTS-MFDCA-3`, `INV-POTTS-256-FACTORED-1`).
+fn compute_dual_woodbury_fields_zs_compact(
     y: &[f64],
     freqs: &EmpiricalFreqs,
+    layout: &CompactStateLayout,
     k: usize,
     r_dim: usize,
+    lambda: f64,
 ) -> Vec<[f64; POTTS_NON_GAP_STATES]> {
-    let d = k * POTTS_NON_GAP_STATES;
+    let d_eff = layout.n_basis_rows;
     let inv_q = 1.0 / (POTTS_NON_GAP_STATES as f64);
+    let unif_p = lambda / (POTTS_ALPHABET_Q as f64);
 
-    // Per-column projections Y_j * f̃_j and Y_j * (1/20) across r = 0..R (flat K × R slabs).
     let mut y_f_col = vec![0.0f64; k * r_dim];
     let mut y_mean_col = vec![0.0f64; k * r_dim];
     let mut z_f = vec![0.0f64; r_dim];
     let mut z_mean = vec![0.0f64; r_dim];
 
     for r in 0..r_dim {
-        let y_r = &y[r * d..(r + 1) * d];
+        let y_r = &y[r * d_eff..(r + 1) * d_eff];
         let mut sum_f_all = 0.0f64;
         let mut sum_m_all = 0.0f64;
         for j in 0..k {
-            let y_rj = &y_r[j * POTTS_NON_GAP_STATES..(j + 1) * POTTS_NON_GAP_STATES];
+            let r_lo = layout.col_offsets[j];
+            let r_hi = layout.col_offsets[j + 1];
             let mut dot_f = 0.0f64;
             let mut sum_y = 0.0f64;
-            for (b, &v) in y_rj.iter().enumerate().take(POTTS_NON_GAP_STATES) {
-                dot_f += v * freqs.f1_tilde[j][b];
-                sum_y += v;
+            for (r_idx, &v) in y_r.iter().enumerate().take(r_hi).skip(r_lo) {
+                let aa = layout.row_aa[r_idx];
+                let mult = f64::from(layout.row_mult[r_idx]);
+                let f_tilde_w = if aa < FLAT_MSA_GAP_BYTE {
+                    freqs.f1_tilde[j][usize::from(aa)]
+                } else {
+                    mult * unif_p
+                };
+                dot_f += v * f_tilde_w;
+                sum_y += v * mult;
             }
             let mean_y = sum_y * inv_q;
             y_f_col[j * r_dim + r] = dot_f;
@@ -1448,27 +2126,195 @@ fn compute_dual_woodbury_fields_zs(
         z_mean[r] = sum_m_all;
     }
 
+    let mut field_shift_compact = vec![0.0f64; d_eff];
+    for i in 0..k {
+        let r_lo = layout.col_offsets[i];
+        let r_hi = layout.col_offsets[i + 1];
+        let yf_i = &y_f_col[i * r_dim..(i + 1) * r_dim];
+        let ym_i = &y_mean_col[i * r_dim..(i + 1) * r_dim];
+        let dst = &mut field_shift_compact[r_lo..r_hi];
+        for r in 0..r_dim {
+            let coeff = (z_mean[r] - ym_i[r]) - (z_f[r] - yf_i[r]);
+            let y_ri = &y[r * d_eff + r_lo..r * d_eff + r_hi];
+            for (slot, &y_val) in dst.iter_mut().zip(y_ri.iter()) {
+                *slot += y_val * coeff;
+            }
+        }
+    }
+
     let mut fields = vec![[0.0f64; POTTS_NON_GAP_STATES]; k];
     for (i, field_row) in fields.iter_mut().enumerate().take(k) {
         let inv_gap = 1.0 / freqs.f1_tilde_gap[i];
         for (a, slot) in field_row.iter_mut().enumerate().take(POTTS_NON_GAP_STATES) {
-            *slot = (freqs.f1_tilde[i][a] * inv_gap).ln();
-        }
-        let yf_i = &y_f_col[i * r_dim..(i + 1) * r_dim];
-        let ym_i = &y_mean_col[i * r_dim..(i + 1) * r_dim];
-        for r in 0..r_dim {
-            let coeff = (z_mean[r] - ym_i[r]) - (z_f[r] - yf_i[r]);
-            let y_ri = &y[r * d + i * POTTS_NON_GAP_STATES..r * d + (i + 1) * POTTS_NON_GAP_STATES];
-            for (slot, &y_val) in field_row.iter_mut().zip(y_ri.iter()) {
-                *slot += y_val * coeff;
-            }
+            let b_row = layout.state_to_row[i * POTTS_NON_GAP_STATES + a] as usize;
+            *slot = (freqs.f1_tilde[i][a] * inv_gap).ln() + field_shift_compact[b_row];
         }
     }
     center_fields_zero_sum(&mut fields);
     fields
 }
 
-/// Solves $\tilde{C}^{-1}$ via mathematically equivalent $R \times R$ Dual Woodbury identity (`INV-POTTS-MFDCA-2`).
+/// Transposes & 20-state zero-sum centers compacted `Y_compact` into 8-float-padded `f32` basis
+/// `yt_zs` (`D_eff × r_stride`, tail lanes strictly `0.0`).
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Finite zero-sum Woodbury basis coefficients fit cleanly in f32"
+)]
+fn pack_zero_sum_factored_basis(
+    y: &[f64],
+    layout: &CompactStateLayout,
+    k: usize,
+    r_dim: usize,
+) -> Option<(usize, Vec<f32>)> {
+    let d_eff = layout.n_basis_rows;
+    let r_stride = r_dim.next_multiple_of(8);
+    let inv_q = 1.0 / (POTTS_NON_GAP_STATES as f64);
+    let mut yt_zs = vec![0.0f32; d_eff * r_stride];
+
+    for r in 0..r_dim {
+        let y_r = &y[r * d_eff..(r + 1) * d_eff];
+        for i in 0..k {
+            let r_lo = layout.col_offsets[i];
+            let r_hi = layout.col_offsets[i + 1];
+            let mut sum = 0.0f64;
+            for (r_idx, &val) in y_r.iter().enumerate().take(r_hi).skip(r_lo) {
+                sum += f64::from(layout.row_mult[r_idx]) * val;
+            }
+            let mean = sum * inv_q;
+            for (r_idx, &val) in y_r.iter().enumerate().take(r_hi).skip(r_lo) {
+                let v = (val - mean) as f32;
+                if !v.is_finite() {
+                    return None;
+                }
+                yt_zs[r_idx * r_stride + r] = v;
+            }
+        }
+    }
+    Some((r_stride, yt_zs))
+}
+
+/// Computes the 4×4 tile of `f32` dot products between four rows of column `u` and four rows of
+/// column `v` over 8-float-padded `r_stride` and returns their multiplicity-weighted Frobenius sum.
+#[inline]
+fn frob_sq_tile_4x4(
+    ra: [&[f32]; 4],
+    rb: [&[f32]; 4],
+    ma: [f64; 4],
+    mb: [f64; 4],
+    r_stride: usize,
+) -> f64 {
+    let mut acc = [[0.0f32; 4]; 4];
+    let mut idx = 0usize;
+    while idx < r_stride {
+        for off in 0..8 {
+            let k = idx + off;
+            let a0 = ra[0][k];
+            let a1 = ra[1][k];
+            let a2 = ra[2][k];
+            let a3 = ra[3][k];
+            let b0 = rb[0][k];
+            let b1 = rb[1][k];
+            let b2 = rb[2][k];
+            let b3 = rb[3][k];
+            acc[0][0] += a0 * b0;
+            acc[0][1] += a0 * b1;
+            acc[0][2] += a0 * b2;
+            acc[0][3] += a0 * b3;
+            acc[1][0] += a1 * b0;
+            acc[1][1] += a1 * b1;
+            acc[1][2] += a1 * b2;
+            acc[1][3] += a1 * b3;
+            acc[2][0] += a2 * b0;
+            acc[2][1] += a2 * b1;
+            acc[2][2] += a2 * b2;
+            acc[2][3] += a2 * b3;
+            acc[3][0] += a3 * b0;
+            acc[3][1] += a3 * b1;
+            acc[3][2] += a3 * b2;
+            acc[3][3] += a3 * b3;
+        }
+        idx += 8;
+    }
+    let mut sum = 0.0f64;
+    for i_t in 0..4 {
+        for j_t in 0..4 {
+            let d = f64::from(acc[i_t][j_t]);
+            sum += ma[i_t] * mb[j_t] * d * d;
+        }
+    }
+    sum
+}
+
+/// Computes exact multiplicity-weighted squared Frobenius norm $\|J_{uv}^{\text{ZS}}\|_F^2$ directly
+/// from compacted zero-sum Woodbury basis rows using a 4×4 register-tiled `f32` microkernel.
+fn block_frob_sq_from_basis(
+    yt_zs: &[f32],
+    r_stride: usize,
+    layout: &CompactStateLayout,
+    col_u: usize,
+    col_v: usize,
+) -> f64 {
+    let u_lo = layout.col_offsets[col_u];
+    let u_hi = layout.col_offsets[col_u + 1];
+    let v_lo = layout.col_offsets[col_v];
+    let v_hi = layout.col_offsets[col_v + 1];
+
+    let mut frob_sq = 0.0f64;
+    let mut row_a = u_lo;
+    while row_a + 4 <= u_hi {
+        let ra = [
+            &yt_zs[row_a * r_stride..(row_a + 1) * r_stride],
+            &yt_zs[(row_a + 1) * r_stride..(row_a + 2) * r_stride],
+            &yt_zs[(row_a + 2) * r_stride..(row_a + 3) * r_stride],
+            &yt_zs[(row_a + 3) * r_stride..(row_a + 4) * r_stride],
+        ];
+        let ma = [
+            f64::from(layout.row_mult[row_a]),
+            f64::from(layout.row_mult[row_a + 1]),
+            f64::from(layout.row_mult[row_a + 2]),
+            f64::from(layout.row_mult[row_a + 3]),
+        ];
+        let mut row_b = v_lo;
+        while row_b + 4 <= v_hi {
+            let rb = [
+                &yt_zs[row_b * r_stride..(row_b + 1) * r_stride],
+                &yt_zs[(row_b + 1) * r_stride..(row_b + 2) * r_stride],
+                &yt_zs[(row_b + 2) * r_stride..(row_b + 3) * r_stride],
+                &yt_zs[(row_b + 3) * r_stride..(row_b + 4) * r_stride],
+            ];
+            let mb = [
+                f64::from(layout.row_mult[row_b]),
+                f64::from(layout.row_mult[row_b + 1]),
+                f64::from(layout.row_mult[row_b + 2]),
+                f64::from(layout.row_mult[row_b + 3]),
+            ];
+            frob_sq += frob_sq_tile_4x4(ra, rb, ma, mb, r_stride);
+            row_b += 4;
+        }
+        for b_rem in row_b..v_hi {
+            let rb_s = &yt_zs[b_rem * r_stride..(b_rem + 1) * r_stride];
+            let mb_rem = f64::from(layout.row_mult[b_rem]);
+            for (i_t, ra_slice) in ra.iter().enumerate() {
+                let dot_val = f64::from(dot_f32_padded(ra_slice, rb_s));
+                frob_sq += ma[i_t] * mb_rem * dot_val * dot_val;
+            }
+        }
+        row_a += 4;
+    }
+    for a_rem in row_a..u_hi {
+        let ra_s = &yt_zs[a_rem * r_stride..(a_rem + 1) * r_stride];
+        let ma_rem = f64::from(layout.row_mult[a_rem]);
+        for b_rem in v_lo..v_hi {
+            let rb_s = &yt_zs[b_rem * r_stride..(b_rem + 1) * r_stride];
+            let dot_val = f64::from(dot_f32_padded(ra_s, rb_s));
+            frob_sq += ma_rem * f64::from(layout.row_mult[b_rem]) * dot_val * dot_val;
+        }
+    }
+    frob_sq
+}
+
+/// Solves $\tilde{C}^{-1}$ via mathematically equivalent $R \times R$ Dual Woodbury identity
+/// storing strictly the compacted factored basis (`INV-POTTS-MFDCA-2`, `INV-POTTS-256-FACTORED-1`).
 fn solve_dual_woodbury(
     msa: &WeightedUniqueActiveMsa,
     freqs: &EmpiricalFreqs,
@@ -1476,74 +2322,44 @@ fn solve_dual_woodbury(
     lambda: f64,
 ) -> Option<RawPottsSolution> {
     let r_dim = msa.m_unique + 1;
-    let d = k * POTTS_NON_GAP_STATES;
-    let meta = prepare_dual_woodbury_meta(msa, freqs, k, lambda);
-    let mut s_mat = build_dual_woodbury_gram(msa, &meta, k);
+    let layout = CompactStateLayout::build(freqs, k);
+    let meta = prepare_dual_woodbury_meta(msa, freqs, &layout, k, lambda);
+    let mut s_mat = build_dual_woodbury_gram(msa, &layout, &meta, k);
     let (_diag, inv_diag) = cholesky_lower_in_place(&mut s_mat, r_dim)?;
-    let y = solve_dual_woodbury_y(msa, freqs, &meta, &s_mat, &inv_diag, k)?;
-    let fields_zs = compute_dual_woodbury_fields_zs(&y, freqs, k, r_dim);
-
-    // Transpose & 20-state zero-sum center Y -> Ỹ^T (shape D × R, row-major) so every coupling
-    // entry J_uv^ZS(a, b) = dot(Ỹ^T[20u+a], Ỹ^T[20v+b]) is a single contiguous unit-stride dot.
-    let inv_q = 1.0 / (POTTS_NON_GAP_STATES as f64);
-    let mut yt_zs = vec![0.0f64; d * r_dim];
-    for r in 0..r_dim {
-        let y_r = &y[r * d..(r + 1) * d];
-        for i in 0..k {
-            let base = i * POTTS_NON_GAP_STATES;
-            let mean = y_r[base..base + POTTS_NON_GAP_STATES]
-                .iter()
-                .copied()
-                .sum::<f64>()
-                * inv_q;
-            for a in 0..POTTS_NON_GAP_STATES {
-                yt_zs[(base + a) * r_dim + r] = y_r[base + a] - mean;
-            }
-        }
-    }
+    let y = solve_dual_woodbury_y_compact(msa, freqs, &layout, &meta, &s_mat, &inv_diag, k)?;
+    let fields_zs = compute_dual_woodbury_fields_zs_compact(&y, freqs, &layout, k, r_dim, lambda);
+    let (r_stride, yt_zs) = pack_zero_sum_factored_basis(&y, &layout, k, r_dim)?;
 
     let n_pairs = (k * (k - 1)) / 2;
-    let mut couplings_zs = vec![0.0f64; n_pairs * POTTS_BLOCK_LEN];
     let mut frob_raw = vec![0.0f64; n_pairs];
-
     for u in 0..k {
-        let base_u = u * POTTS_NON_GAP_STATES;
         for v in (u + 1)..k {
-            let base_v = v * POTTS_NON_GAP_STATES;
             let pair_idx = upper_pair_index(u, v, k);
-            let out_base = pair_idx * POTTS_BLOCK_LEN;
-            let mut frob_sq = 0.0f64;
-            for a in 0..POTTS_NON_GAP_STATES {
-                let row_a = &yt_zs[(base_u + a) * r_dim..(base_u + a + 1) * r_dim];
-                let block_row = &mut couplings_zs[out_base + a * POTTS_NON_GAP_STATES
-                    ..out_base + (a + 1) * POTTS_NON_GAP_STATES];
-                for (b, slot) in block_row.iter_mut().enumerate() {
-                    let row_b = &yt_zs[(base_v + b) * r_dim..(base_v + b + 1) * r_dim];
-                    let val = dot_f64(row_a, row_b);
-                    *slot = val;
-                    frob_sq += val * val;
-                }
-            }
-            frob_raw[pair_idx] = frob_sq.sqrt();
+            frob_raw[pair_idx] = block_frob_sq_from_basis(&yt_zs, r_stride, &layout, u, v).sqrt();
         }
     }
 
     Some(RawPottsSolution {
         fields_zs,
-        couplings_zs,
+        storage: PottsCouplingStorage::FactoredWoodbury {
+            r_dim,
+            r_stride,
+            state_to_row: layout.state_to_row,
+            yt_zs,
+        },
         frob_raw,
     })
 }
 
 /// Applies Dunn et al. (2008) APC correction to Frobenius norms (with `K == 2` guard) and packs
-/// the finalized `f64` solution into a compact `f32` [`PottsDirectCouplingModel`].
+/// the finalized solution into a compact `f32` [`PottsDirectCouplingModel`].
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_precision_loss,
-    reason = "Active column count K <= 64 fits cleanly in f64/u16, and finite zero-sum Potts parameters fit in f32"
+    reason = "Active column count K <= 256 fits cleanly in f64/u16, and finite zero-sum Potts parameters fit in f32"
 )]
 fn finalize_potts_model(
-    raw: &RawPottsSolution,
+    raw: RawPottsSolution,
     active_cols: Vec<u16>,
     c_len: usize,
     pseudocount_lambda: f32,
@@ -1598,15 +2414,6 @@ fn finalize_potts_model(
         fields_zs.push(out_h);
     }
 
-    let mut couplings_zs = Vec::with_capacity(raw.couplings_zs.len());
-    for &src in &raw.couplings_zs {
-        let v = src as f32;
-        if !v.is_finite() {
-            return None;
-        }
-        couplings_zs.push(v);
-    }
-
     let mut frob_raw = Vec::with_capacity(n_pairs);
     let mut frob_apc = Vec::with_capacity(n_pairs);
     for (&raw_f, &apc_f) in raw.frob_raw.iter().zip(frob_apc_f64.iter()) {
@@ -1632,7 +2439,7 @@ fn finalize_potts_model(
         active_cols,
         col_to_active,
         fields_zs,
-        couplings_zs,
+        storage: raw.storage,
         frob_raw,
         frob_apc,
     })
@@ -1656,6 +2463,11 @@ fn solve_potts_on_active_matrix(
     if active_cols.len() < MIN_POTTS_ACTIVE_COLS {
         return PottsSolveOutcome::abstained(PottsSolverRegime::AbstainedLowNeff);
     }
+    if cfg.backend == PottsSolverBackend::ForcePrimalCholesky
+        && active_cols.len() > MAX_PRIMAL_CHOLESKY_ACTIVE_COLS
+    {
+        return PottsSolveOutcome::abstained(PottsSolverRegime::AbstainedTooManyActiveCols);
+    }
     if !is_valid_potts_lambda(cfg.pseudocount_lambda) {
         return PottsSolveOutcome::abstained(PottsSolverRegime::AbstainedSingular);
     }
@@ -1668,7 +2480,9 @@ fn solve_potts_on_active_matrix(
     let d = k * POTTS_NON_GAP_STATES;
     let r_dim = msa.m_unique + 1;
     let use_dual = match cfg.backend {
-        PottsSolverBackend::Auto => r_dim.saturating_mul(3) < d.saturating_mul(2),
+        PottsSolverBackend::Auto => {
+            k > MAX_PRIMAL_CHOLESKY_ACTIVE_COLS || r_dim.saturating_mul(3) < d.saturating_mul(2)
+        }
         PottsSolverBackend::ForcePrimalCholesky => false,
         PottsSolverBackend::ForceDualWoodbury => true,
     };
@@ -1689,7 +2503,7 @@ fn solve_potts_on_active_matrix(
     let Some(raw) = raw_opt else {
         return PottsSolveOutcome::abstained(PottsSolverRegime::AbstainedSingular);
     };
-    match finalize_potts_model(&raw, active_cols, c_len, cfg.pseudocount_lambda, regime) {
+    match finalize_potts_model(raw, active_cols, c_len, cfg.pseudocount_lambda, regime) {
         Some(model) => PottsSolveOutcome::solved(model),
         None => PottsSolveOutcome::abstained(PottsSolverRegime::AbstainedSingular),
     }
@@ -1744,7 +2558,8 @@ pub fn solve_potts_from_active_cols_flat_msa(
 }
 
 /// Solves a clean-room CPU Potts (`mfDCA` / `GaussDCA`) model by auto-selecting up to
-/// `cfg.max_active_cols.min(64)` highest-information polymorphic columns from a flat `n_rows × c_len` MSA.
+/// `cfg.max_active_cols.min(256)` occupancy-filtered (`>= 50%`) polymorphic columns within
+/// `cfg.column_scope` from a flat `n_rows × c_len` MSA.
 #[must_use]
 pub fn solve_potts_from_flat_msa(
     flat_msa: &[u8],
@@ -1764,8 +2579,13 @@ pub fn solve_potts_from_flat_msa(
     if cfg.max_active_cols > MAX_POTTS_ACTIVE_COLS {
         return PottsSolveOutcome::abstained(PottsSolverRegime::AbstainedTooManyActiveCols);
     }
-    let cols =
-        select_potts_active_columns_from_flat_msa(flat_msa, n_rows, c_len, cfg.max_active_cols);
+    let cols = select_potts_active_columns_from_flat_msa(
+        flat_msa,
+        n_rows,
+        c_len,
+        cfg.max_active_cols,
+        cfg.column_scope,
+    );
     if cols.len() < MIN_POTTS_ACTIVE_COLS {
         return PottsSolveOutcome::abstained(PottsSolverRegime::AbstainedLowNeff);
     }
@@ -1774,7 +2594,7 @@ pub fn solve_potts_from_flat_msa(
 }
 
 /// Solves a clean-room CPU Potts (`mfDCA` / `GaussDCA`) model directly from hoisted
-/// `col_residue_masks` (unpacking strictly `<= 64 KiB` of active columns over `0..sampled_rows`).
+/// `col_residue_masks` (unpacking strictly active columns over `0..sampled_rows`).
 #[must_use]
 pub fn solve_potts_from_bitmasks(
     col_residue_masks: &[[SampledRowBitmask; 21]],
@@ -1805,6 +2625,7 @@ pub fn solve_potts_from_bitmasks(
             col_residue_masks,
             n_rows,
             cfg.max_active_cols,
+            cfg.column_scope,
         );
         if selected.len() < MIN_POTTS_ACTIVE_COLS {
             return PottsSolveOutcome::abstained(PottsSolverRegime::AbstainedLowNeff);
@@ -1902,104 +2723,164 @@ mod potts_unit_tests {
         }
     }
 
-    #[test]
-    fn test_potts_primal_vs_dual_differential_zero_sum_hamiltonian_and_permutation_invariance() {
-        // Test BOTH M < D (e.g. 60 rows, K = 6 -> D = 120) and M > D (e.g. 300 rows, K = 4 -> D = 80).
-        for (n_rows, c_len, seed) in [(60usize, 6usize, 0x1111u64), (300, 4, 0x2222u64)] {
-            let flat = build_markov_chain_msa(n_rows, c_len, seed);
-            let primal_out = solve_potts_from_flat_msa(
-                &flat,
-                n_rows,
-                c_len,
-                128.0,
-                PottsSolverConfig {
-                    pseudocount_lambda: 0.5,
-                    max_active_cols: MAX_POTTS_ACTIVE_COLS,
-                    backend: PottsSolverBackend::ForcePrimalCholesky,
-                },
-            );
-            let dual_out = solve_potts_from_flat_msa(
-                &flat,
-                n_rows,
-                c_len,
-                128.0,
-                PottsSolverConfig {
-                    pseudocount_lambda: 0.5,
-                    max_active_cols: MAX_POTTS_ACTIVE_COLS,
-                    backend: PottsSolverBackend::ForceDualWoodbury,
-                },
-            );
-            assert_eq!(primal_out.regime, PottsSolverRegime::PrimalCholesky);
-            assert_eq!(dual_out.regime, PottsSolverRegime::DualWoodbury);
-            let mp = primal_out.model.expect("primal");
-            let md = dual_out.model.expect("dual");
-            assert_eq!(mp.active_cols(), md.active_cols());
-
-            // 1. Primal vs Dual exact equivalence (< 1e-4 across couplings, fields, Frobenius APC)
-            for (&a, &b) in mp.couplings_zs_slab().iter().zip(md.couplings_zs_slab()) {
-                assert!(
-                    (a - b).abs() < 1e-4,
-                    "Primal vs Dual coupling mismatch: {a} vs {b}"
-                );
-            }
-            for (hp, hd) in mp.fields_zs().iter().zip(md.fields_zs()) {
-                for (&a, &b) in hp.iter().zip(hd.iter()) {
-                    assert!(
-                        (a - b).abs() < 1e-4,
-                        "Primal vs Dual field mismatch: {a} vs {b}"
-                    );
-                }
-            }
-            for u in 0..c_len {
-                for v in (u + 1)..c_len {
-                    let fp = mp.frob_apc_for_pair(u, v).expect("fp");
-                    let fd = md.frob_apc_for_pair(u, v).expect("fd");
-                    assert!((fp - fd).abs() < 1e-4, "frob_apc mismatch: {fp} vs {fd}");
-                    assert_eq!(mp.frob_apc_for_pair(v, u), Some(fp));
-                }
-            }
-
-            // 2. Zero-sum gauge invariance on every block J_ij^ZS and field h_i^ZS
-            for u in 0..c_len {
-                let h_sum: f32 = mp.fields_zs()[u].iter().copied().sum();
-                assert!(h_sum.abs() < 1e-4, "field zero-sum violated: {h_sum}");
-                for v in (u + 1)..c_len {
-                    for a in 0..POTTS_NON_GAP_STATES {
-                        let r_sum: f32 = (0..POTTS_NON_GAP_STATES)
-                            .map(|b| mp.coupling_entry(u, a, v, b))
-                            .sum();
-                        let c_sum: f32 = (0..POTTS_NON_GAP_STATES)
-                            .map(|b| mp.coupling_entry(u, b, v, a))
-                            .sum();
-                        assert!(r_sum.abs() < 1e-4, "row sum violated: {r_sum}");
-                        assert!(c_sum.abs() < 1e-4, "col sum violated: {c_sum}");
-                        for b in 0..POTTS_NON_GAP_STATES {
-                            assert_eq!(
-                                mp.coupling_entry(u, a, v, b),
-                                mp.coupling_entry(v, b, u, a)
-                            );
-                        }
+    fn assert_zero_sum_and_symmetry(model: &PottsDirectCouplingModel, c_len: usize) {
+        for u in 0..c_len {
+            let h_sum: f32 = model.fields_zs()[u].iter().copied().sum();
+            assert!(h_sum.abs() < 1e-4, "field zero-sum violated: {h_sum}");
+            for v in (u + 1)..c_len {
+                for a in 0..POTTS_NON_GAP_STATES {
+                    let r_sum: f32 = (0..POTTS_NON_GAP_STATES)
+                        .map(|b| model.coupling_entry(u, a, v, b))
+                        .sum();
+                    let c_sum: f32 = (0..POTTS_NON_GAP_STATES)
+                        .map(|b| model.coupling_entry(u, b, v, a))
+                        .sum();
+                    assert!(r_sum.abs() < 1e-4, "row sum violated: {r_sum}");
+                    assert!(c_sum.abs() < 1e-4, "col sum violated: {c_sum}");
+                    for b in 0..POTTS_NON_GAP_STATES {
+                        assert_eq!(
+                            model.coupling_entry(u, a, v, b),
+                            model.coupling_entry(v, b, u, a)
+                        );
                     }
                 }
             }
+        }
+    }
 
-            // 3. Bit-exact N!-row permutation invariance under reversed & strided row orders
-            let mut rev_flat = Vec::with_capacity(flat.len());
-            for r in (0..n_rows).rev() {
-                rev_flat.extend_from_slice(&flat[r * c_len..(r + 1) * c_len]);
+    fn assert_primal_dual_matrix_parity(
+        mp: &PottsDirectCouplingModel,
+        md: &PottsDirectCouplingModel,
+        c_len: usize,
+    ) {
+        for (hp, hd) in mp.fields_zs().iter().zip(md.fields_zs()) {
+            for (&a, &b) in hp.iter().zip(hd.iter()) {
+                assert!(
+                    (a - b).abs() < 1e-5,
+                    "Primal vs Dual field mismatch (K={c_len}): {a} vs {b}"
+                );
             }
-            let rev_out = solve_potts_from_flat_msa(
-                &rev_flat,
-                n_rows,
-                c_len,
-                128.0,
-                PottsSolverConfig {
-                    pseudocount_lambda: 0.5,
-                    max_active_cols: MAX_POTTS_ACTIVE_COLS,
-                    backend: PottsSolverBackend::ForceDualWoodbury,
-                },
+        }
+        for u in 0..c_len {
+            for v in (u + 1)..c_len {
+                let fr_p = mp.frob_raw_for_pair(u, v).expect("fr_p");
+                let fr_d = md.frob_raw_for_pair(u, v).expect("fr_d");
+                assert!((fr_p - fr_d).abs() < 1e-5, "frob_raw mismatch ({u},{v})");
+                let fp = mp.frob_apc_for_pair(u, v).expect("fp");
+                let fd = md.frob_apc_for_pair(u, v).expect("fd");
+                assert!((fp - fd).abs() < 1e-5, "frob_apc mismatch ({u},{v})");
+                assert_eq!(mp.frob_apc_for_pair(v, u), Some(fp));
+                assert_eq!(md.frob_apc_for_pair(v, u), Some(fd));
+                for a in 0..POTTS_NON_GAP_STATES {
+                    for b in 0..POTTS_NON_GAP_STATES {
+                        let jp = mp.coupling_entry(u, a, v, b);
+                        let jd = md.coupling_entry(u, a, v, b);
+                        assert!(
+                            (jp - jd).abs() < 1e-5,
+                            "coupling mismatch ({u}:{a},{v}:{b}): {jp} vs {jd}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn assert_primal_dual_case(n_rows: usize, c_len: usize, seed: u64, full_20: bool) {
+        let mut flat = build_markov_chain_msa(n_rows, c_len, seed);
+        if full_20 {
+            for aa in 0..20u8 {
+                flat[usize::from(aa) * c_len] = aa;
+                flat[usize::from(aa) * c_len + 1] = (aa + 3) % 20;
+            }
+        }
+        let primal_out = solve_potts_from_flat_msa(
+            &flat,
+            n_rows,
+            c_len,
+            128.0,
+            PottsSolverConfig {
+                pseudocount_lambda: 0.5,
+                max_active_cols: MAX_POTTS_ACTIVE_COLS,
+                backend: PottsSolverBackend::ForcePrimalCholesky,
+                column_scope: PottsColumnScope::FullOccupancyFiltered,
+            },
+        );
+        let dual_out = solve_potts_from_flat_msa(
+            &flat,
+            n_rows,
+            c_len,
+            128.0,
+            PottsSolverConfig {
+                pseudocount_lambda: 0.5,
+                max_active_cols: MAX_POTTS_ACTIVE_COLS,
+                backend: PottsSolverBackend::ForceDualWoodbury,
+                column_scope: PottsColumnScope::FullOccupancyFiltered,
+            },
+        );
+        assert_eq!(primal_out.regime, PottsSolverRegime::PrimalCholesky);
+        assert_eq!(dual_out.regime, PottsSolverRegime::DualWoodbury);
+        let mp = primal_out.model.expect("primal");
+        let md = dual_out.model.expect("dual");
+        assert_eq!(mp.active_cols(), md.active_cols());
+        assert_primal_dual_matrix_parity(&mp, &md, c_len);
+
+        let wt_at_col: Vec<Option<Residue>> = (0..c_len)
+            .map(|c| Some(Residue::ALL[usize::from(flat[c])]))
+            .collect();
+        let wt_p = mp.prepare_wt_context(&wt_at_col);
+        let wt_d = md.prepare_wt_context(&wt_at_col);
+        let mut_list: Vec<(usize, Residue, Residue)> = (0..c_len.min(4))
+            .map(|c| {
+                let w = wt_at_col[c].expect("wt");
+                (c, w, Residue::ALL[(w.as_usize() + 1) % 20])
+            })
+            .collect();
+        for d in 1..=mut_list.len() {
+            let slice = &mut_list[..d];
+            assert!((mp.multi_mutant_delta_j(slice) - md.multi_mutant_delta_j(slice)).abs() < 1e-5);
+            let dhp = wt_p.delta_h_nats_from_col_mutations(&mp, slice);
+            let dhd = wt_d.delta_h_nats_from_col_mutations(&md, slice);
+            assert!((dhp - dhd).abs() < 1e-5);
+            assert!(
+                (wt_d.delta_h_bits_from_col_mutations(&md, slice)
+                    - dhd * core::f32::consts::LOG2_E)
+                    .abs()
+                    < 1e-5
             );
-            assert_eq!(rev_out.model.expect("rev"), md);
+        }
+
+        if c_len <= 8 {
+            assert_zero_sum_and_symmetry(&md, c_len);
+        }
+
+        let mut rev_flat = Vec::with_capacity(flat.len());
+        for r in (0..n_rows).rev() {
+            rev_flat.extend_from_slice(&flat[r * c_len..(r + 1) * c_len]);
+        }
+        let rev_out = solve_potts_from_flat_msa(
+            &rev_flat,
+            n_rows,
+            c_len,
+            128.0,
+            PottsSolverConfig {
+                pseudocount_lambda: 0.5,
+                max_active_cols: MAX_POTTS_ACTIVE_COLS,
+                backend: PottsSolverBackend::ForceDualWoodbury,
+                column_scope: PottsColumnScope::FullOccupancyFiltered,
+            },
+        );
+        assert_eq!(rev_out.model.expect("rev"), md);
+    }
+
+    #[test]
+    fn test_potts_primal_vs_dual_differential_zero_sum_hamiltonian_and_permutation_invariance() {
+        for (n_rows, c_len, seed, full_20) in [
+            (60usize, 6usize, 0x1111u64, false),
+            (300, 4, 0x2222u64, false),
+            (120, 16, 0x3333u64, true),
+            (128, 32, 0x4444u64, false),
+        ] {
+            assert_primal_dual_case(n_rows, c_len, seed, full_20);
         }
     }
 
@@ -2061,13 +2942,13 @@ mod potts_unit_tests {
         assert_eq!(low.regime, PottsSolverRegime::AbstainedLowNeff);
         assert!(low.model.is_none());
 
-        // Too many active cols (> 64)
-        let many_cols: Vec<u16> = (0..65).collect();
-        let big_flat = vec![0u8; 128 * 70];
+        // Too many active cols (> 256)
+        let many_cols: Vec<u16> = (0..257).collect();
+        let big_flat = vec![0u8; 128 * 260];
         let too_many = solve_potts_from_active_cols_flat_msa(
             &big_flat,
             128,
-            70,
+            260,
             128.0,
             &many_cols,
             PottsSolverConfig::default(),
@@ -2077,6 +2958,25 @@ mod potts_unit_tests {
             PottsSolverRegime::AbstainedTooManyActiveCols
         );
         assert!(too_many.model.is_none());
+
+        // ForcePrimalCholesky > 64 must abstain cleanly (`INV-POTTS-PRIMAL-CAP-2`)
+        let cols_65: Vec<u16> = (0..65).collect();
+        let primal_cap = solve_potts_from_active_cols_flat_msa(
+            &big_flat,
+            128,
+            260,
+            128.0,
+            &cols_65,
+            PottsSolverConfig {
+                backend: PottsSolverBackend::ForcePrimalCholesky,
+                ..PottsSolverConfig::default()
+            },
+        );
+        assert_eq!(
+            primal_cap.regime,
+            PottsSolverRegime::AbstainedTooManyActiveCols
+        );
+        assert!(primal_cap.model.is_none());
 
         // Sub-floor & invalid lambda -> AbstainedSingular
         for bad_lambda in [0.0f32, 0.005, 1.0, 1.5, f32::NAN, -0.2] {
@@ -2200,6 +3100,7 @@ mod potts_unit_tests {
                     pseudocount_lambda: 0.5,
                     max_active_cols: MAX_POTTS_ACTIVE_COLS,
                     backend,
+                    column_scope: PottsColumnScope::FullOccupancyFiltered,
                 },
             )
             .model
@@ -2249,5 +3150,65 @@ mod potts_unit_tests {
         assert_eq!(top.len(), 1);
         assert!(f_apc > 0.0, "K=2 frob_apc must remain strictly positive");
         assert!((top[0].frob_apc - top[0].frob_raw).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_potts_domain_window_occ50_boundary_and_k256_dual_woodbury() {
+        // 1. Exact integer occ >= 0.50 boundary (63/128 excluded, 64/128 included) & DomainWindow
+        let n_rows = 128usize;
+        let c_len = 300usize;
+        let mut flat = build_markov_chain_msa(n_rows, c_len, 0xBEEF_1234);
+        // Make col 100 have exact 63/128 non-gap (< 50%) and col 101 have exact 64/128 non-gap (== 50%).
+        for r in 0..n_rows {
+            flat[r * c_len + 100] = if r < 63 {
+                u8::try_from(r % 4).expect("aa")
+            } else {
+                FLAT_MSA_GAP_BYTE
+            };
+            flat[r * c_len + 101] = if r < 64 {
+                u8::try_from(r % 4).expect("aa")
+            } else {
+                FLAT_MSA_GAP_BYTE
+            };
+        }
+        assert!(PottsColumnScope::domain_window_0based(120, 100).is_none());
+        assert!(PottsColumnScope::domain_window_0based(0, u16::MAX).is_none());
+
+        let scope = PottsColumnScope::domain_window_0based(100, 119).expect("valid window");
+        let selected = select_potts_active_columns_from_flat_msa(&flat, n_rows, c_len, 256, scope);
+        assert!(!selected.contains(&100), "63/128 (< 50%) must be excluded");
+        assert!(selected.contains(&101), "64/128 (== 50%) must be included");
+        assert!(
+            selected.iter().all(|&c| (100..=119).contains(&c)),
+            "DomainWindow must exclude all out-of-window columns"
+        );
+        assert_eq!(selected.len(), 19);
+
+        // 2. Full K = 256 DualWoodbury solve via Auto backend (no dense K^2*400 allocation)
+        let k256_scope = PottsColumnScope::domain_window_0based(0, 255).expect("k256 window");
+        let flat_256 = build_markov_chain_msa(96, 260, 0xCAFE_2560);
+        let out_256 = solve_potts_from_flat_msa(
+            &flat_256,
+            96,
+            260,
+            128.0,
+            PottsSolverConfig {
+                column_scope: k256_scope,
+                ..PottsSolverConfig::default()
+            },
+        );
+        assert_eq!(out_256.regime, PottsSolverRegime::DualWoodbury);
+        let model_256 = out_256.model.expect("K=256 DualWoodbury model");
+        assert_eq!(model_256.active_cols().len(), MAX_POTTS_ACTIVE_COLS);
+        let top = model_256.top_direct_couplings(3, 4);
+        assert!(!top.is_empty());
+        let top_pairs: Vec<(usize, usize)> = top
+            .iter()
+            .map(|p| (p.col_i.as_usize(), p.col_j.as_usize()))
+            .collect();
+        assert!(
+            top_pairs.contains(&(0, 4)) && top_pairs.contains(&(4, 8)),
+            "K=256 Markov chain direct contacts must rank in top-4, got {top_pairs:?}"
+        );
     }
 }
