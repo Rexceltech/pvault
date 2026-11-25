@@ -18,10 +18,7 @@ use super::chain_eval::outcomes::{
     CropAbstentionReason, CropDecision, CropReason, DomainCompleteness,
 };
 use super::chain_eval::{ChainTopologyClass, PrecomputedChainSpine};
-use super::domak_3d::{
-    Domak3dInput, evaluate_construct_domain_completeness_domak_3d,
-    evaluate_domain_completeness_domak_3d,
-};
+use super::domak_3d::{Domak3dInput, evaluate_domain_completeness_domak_3d};
 use super::linkers_orthologs::LabeledDomainSpan;
 use super::projection::AtomConstructProjection;
 use pvault_3d::{
@@ -1134,9 +1131,13 @@ fn is_exempt_leader_or_tm_pos0(
 /// domain bisection (or increases broken native intra-domain $C_\alpha \le 8.0\text{ \AA}$
 /// contacts) on `p3d_ctx` relative to the uncropped construct (`INV-CROP-DOMAIN-GUARD-1`).
 ///
-/// Intentionally excised `SignalPeptide` and `TransmembraneHelix` spans are exempt from being
-/// counted as missing globular-domain core atoms, whereas excised non-SP/non-TM globular
-/// residues (such as a bisected CYP3A4 P450 half-domain) are flagged by DOMAK.
+/// `cropped_atom_to_construct` is restricted strictly to `rec_span` so completely excised
+/// multi-TM domains (e.g., `ABC_membrane` when isolating disjoint `ABC_tran`) have `retained_n = 0`
+/// and never fabricate intra-domain breaks. Intentionally excised `SignalPeptide` and
+/// `TransmembraneHelix` atoms are omitted from DOMAK's globular-atom universe (`masked_plddt = 0`)
+/// in both the cropped and baseline passes so SP/TM excision is counted as neither retained nor
+/// missing, while excised non-SP/non-TM globular core residues (e.g., bisected `CYP3A4` P450)
+/// still trigger `DomainCompleteness::TruncatedFold`.
 fn template_crop_induces_domak_truncation(
     p3d_ctx: &pvault_query::service::discovery::PrecomputedCluster3d,
     proj: &AtomConstructProjection,
@@ -1146,30 +1147,45 @@ fn template_crop_induces_domak_truncation(
 ) -> bool {
     let rec_s0 = usize::from(rec_span.start_1based().saturating_sub(1)).min(seq_len);
     let rec_e0 = usize::from(rec_span.end_1based()).min(seq_len);
-    if rec_s0 >= rec_e0 || p3d_ctx.atoms0.is_empty() {
+    let n_atoms = p3d_ctx.atoms0.len();
+    if rec_s0 >= rec_e0 || n_atoms == 0 {
         return false;
     }
     let sp_end0 = usize::from(
         crop.signal_peptide_cleavage_pos
             .map_or(0, ConstructPos1::get),
     );
-    let cropped_atom_to_construct: Vec<Option<pvault_core::types::ConstructPos0>> = proj
-        .atom_to_construct
-        .iter()
-        .map(|&opt| {
-            opt.filter(|c0| {
-                let pos0 = c0.as_usize();
-                (pos0 >= rec_s0 && pos0 < rec_e0)
-                    || is_exempt_leader_or_tm_pos0(pos0, sp_end0, &crop.topology_spans)
-            })
-        })
-        .collect();
+    let quality = p3d_ctx.quality_track();
+    let exp_z = match quality {
+        PerResidue3dQuality::ExperimentalHalfBFactor(qs) => {
+            Some(compute_experimental_bfactor_z_scores(qs, n_atoms))
+        }
+        PerResidue3dQuality::Unannotated | PerResidue3dQuality::PredictedPlddt(_) => None,
+    };
+    let mut cropped_atom_to_construct = Vec::with_capacity(proj.atom_to_construct.len());
+    let mut masked_plddt = Vec::with_capacity(n_atoms);
+    for a_idx in 0..n_atoms {
+        let opt = proj.atom_to_construct.get(a_idx).copied().flatten();
+        let in_rec = opt.is_some_and(|c0| {
+            let pos0 = c0.as_usize();
+            pos0 >= rec_s0 && pos0 < rec_e0
+        });
+        let is_excised_sp_or_tm = !in_rec
+            && opt.is_some_and(|c0| {
+                is_exempt_leader_or_tm_pos0(c0.as_usize(), sp_end0, &crop.topology_spans)
+            });
+        cropped_atom_to_construct.push(opt.filter(|_| in_rec));
+        let keep_globular =
+            !is_excised_sp_or_tm && quality.is_globular_structured_at(exp_z.as_deref(), a_idx);
+        masked_plddt.push(if keep_globular { 90u8 } else { 0u8 });
+    }
     let active_res = p3d_ctx.active_3d_residues();
-    let residues = (active_res.len() == p3d_ctx.atoms0.len()).then_some(active_res);
+    let residues = (active_res.len() == n_atoms).then_some(active_res);
+    let masked_quality = PerResidue3dQuality::PredictedPlddt(&masked_plddt);
     let cropped_comp = evaluate_domain_completeness_domak_3d(&Domak3dInput {
         atoms: &p3d_ctx.atoms0,
         residues,
-        quality: p3d_ctx.quality_track(),
+        quality: masked_quality,
         gap_runs: &p3d_ctx.resolved_3d.ensemble.state0.gap_runs,
         atom_to_construct: &cropped_atom_to_construct,
         construct_len: seq_len,
@@ -1181,7 +1197,14 @@ fn template_crop_induces_domak_truncation(
     else {
         return false;
     };
-    let baseline_comp = evaluate_construct_domain_completeness_domak_3d(p3d_ctx, proj, seq_len);
+    let baseline_comp = evaluate_domain_completeness_domak_3d(&Domak3dInput {
+        atoms: &p3d_ctx.atoms0,
+        residues,
+        quality: masked_quality,
+        gap_runs: &p3d_ctx.resolved_3d.ensemble.state0.gap_runs,
+        atom_to_construct: &proj.atom_to_construct,
+        construct_len: seq_len,
+    });
     match baseline_comp {
         DomainCompleteness::TruncatedFold {
             broken_native_contacts: base_broken,
@@ -3925,6 +3948,77 @@ mod fold_authority_tests {
                 n,
             ),
             "Intentional SignalPeptide + TransmembraneHelix excision (26..=137) must NOT trigger DOMAK globular-domain truncation"
+        );
+    }
+
+    #[test]
+    fn test_domak_3d_truncation_guard_allows_excised_multi_tm_domain_for_disjoint_soluble_nbd() {
+        // Two-domain ABC-transporter-like 3D architecture (280 aa):
+        // - Domain 1 (1..=140, ABC_membrane): 2 TM helices (1..=25, 76..=100) packed with 90 aa
+        //   of structured inter-TM coupling loops (26..=75, 101..=140) in a 4x5x7 lattice at x=0.
+        // - Domain 2 (141..=280, ABC_tran NBD): disjoint compact soluble domain in a 4x5x7 lattice
+        //   translated +80 Å along X (zero inter-domain Cα <= 8.0 Å contacts).
+        let n = 280usize;
+        let mut p3d_ctx = build_compact_lattice_cluster_3d(n);
+        for (idx, atom) in p3d_ctx.atoms0.iter_mut().enumerate() {
+            let (local_idx, x_offset) = if idx < 140 {
+                (idx, 0.0_f32)
+            } else {
+                (idx - 140, 80.0_f32)
+            };
+            atom.ca = [
+                x_offset + ((local_idx % 4) as f32) * 4.5,
+                (((local_idx / 4) % 5) as f32) * 4.5,
+                ((local_idx / 20) as f32) * 4.5,
+            ];
+        }
+        let proj = AtomConstructProjection::identity(n);
+        let nbd_crop = SolubleCoreCropDto {
+            recommended_span: ConstructSpan1::from_raw_1based(141, 280),
+            crop_applied: true,
+            trimmed_n_term_residues: 140,
+            trimmed_c_term_residues: 0,
+            signal_peptide_cleavage_pos: None,
+            topology_spans: vec![
+                TopologySpanDto {
+                    kind: TopologySpanKind::TransmembraneHelix,
+                    span: ConstructSpan1::from_raw_1based(1, 25).expect("tm1"),
+                    peak_score: 2.6,
+                    provenance: None,
+                    oligomer_state: None,
+                    heptad_stutters: None,
+                },
+                TopologySpanDto {
+                    kind: TopologySpanKind::TransmembraneHelix,
+                    span: ConstructSpan1::from_raw_1based(76, 100).expect("tm2"),
+                    peak_score: 2.4,
+                    provenance: None,
+                    oligomer_state: None,
+                    heptad_stutters: None,
+                },
+            ],
+            rationale: Vec::new(),
+            removed_functional_motifs: Vec::new(),
+        };
+        assert!(
+            !template_crop_induces_domak_truncation(
+                &p3d_ctx,
+                &proj,
+                ConstructSpan1::from_raw_1based(141, 280).expect("nbd span"),
+                &nbd_crop,
+                n,
+            ),
+            "Isolating disjoint intact soluble domain (141..=280) while excising multi-TM domain + inter-TM loops must NOT fabricate DOMAK truncation"
+        );
+        assert!(
+            template_crop_induces_domak_truncation(
+                &p3d_ctx,
+                &proj,
+                ConstructSpan1::from_raw_1based(211, 280).expect("half nbd"),
+                &nbd_crop,
+                n,
+            ),
+            "Bisecting the retained soluble domain in half (211..=280) must still trigger DOMAK truncation"
         );
     }
 }
