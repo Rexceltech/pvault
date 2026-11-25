@@ -1481,6 +1481,7 @@ fn test_wave3a_format_top_defect_construct_coords_and_cassette_offset() {
                 parent_policy: BatchParentPolicy::ContextualParent(&core),
                 reference_envelope: env,
                 mpnn_context: None,
+                ..BatchEvalOptions::default()
             },
         )
         .expect("bare batch");
@@ -1502,6 +1503,7 @@ fn test_wave3a_format_top_defect_construct_coords_and_cassette_offset() {
                 parent_policy: BatchParentPolicy::ContextualParent(&core),
                 reference_envelope: env,
                 mpnn_context: None,
+                ..BatchEvalOptions::default()
             },
         )
         .expect("tagged batch");
@@ -1542,6 +1544,7 @@ fn test_wave3a_format_top_defect_construct_frame_indels() {
                 parent_policy: BatchParentPolicy::ContextualParent(&core),
                 reference_envelope: env,
                 mpnn_context: None,
+                ..BatchEvalOptions::default()
             },
         )
         .expect("indel batch");
@@ -1671,6 +1674,7 @@ fn test_wave3a_batch_contextual_parent_and_envelope_gate() {
                 parent_policy: BatchParentPolicy::ContextualParent(&wt),
                 reference_envelope: table.aligned_centroid_envelope(&wt),
                 mpnn_context: None,
+                ..BatchEvalOptions::default()
             },
         )
         .expect("contextual divergent fallback");
@@ -1689,6 +1693,7 @@ fn test_wave3a_batch_contextual_parent_and_envelope_gate() {
                 parent_policy: BatchParentPolicy::ContextualParent(&tagged_wt),
                 reference_envelope: table.aligned_centroid_envelope(&tagged_wt),
                 mpnn_context: None,
+                ..BatchEvalOptions::default()
             },
         )
         .expect("tagged parent parity");
@@ -1712,6 +1717,7 @@ fn test_wave3a_batch_contextual_parent_and_envelope_gate() {
                 parent_policy: BatchParentPolicy::ContextualParent(&gfp),
                 reference_envelope: Some((0, 49)),
                 mpnn_context: None,
+                ..BatchEvalOptions::default()
             },
         )
         .expect("clade-invalid parent fallback");
@@ -1747,6 +1753,7 @@ fn test_wave3a_batch_positive_anchor_and_all_outlier_batches() {
                 parent_policy: BatchParentPolicy::ContextualParent(&pos_parent),
                 reference_envelope: None,
                 mpnn_context: None,
+                ..BatchEvalOptions::default()
             },
         )
         .expect("positive parent");
@@ -1767,6 +1774,7 @@ fn test_wave3a_batch_positive_anchor_and_all_outlier_batches() {
                 parent_policy: BatchParentPolicy::ContextualParent(&pos_parent),
                 reference_envelope: None,
                 mpnn_context: None,
+                ..BatchEvalOptions::default()
             },
         )
         .expect("100% outlier batch");
@@ -2197,6 +2205,7 @@ fn test_p2_3_parent_anchored_batch_mutated_sites_and_nucleotide_like_defect() {
                 parent_policy: BatchParentPolicy::ContextualParent(&wt_parent),
                 reference_envelope: None,
                 mpnn_context: None,
+                ..BatchEvalOptions::default()
             },
         )
         .expect("rank batch with parent");
@@ -3602,4 +3611,292 @@ fn rm145_wave2_r1_partial_3d_batch_preserves_unmodeled_pairwise_residual() {
         "Fully mapped 3D pair must halve pairwise residual (-2.4 -> -1.2), got {epi_mapped}"
     );
     assert!(raw_mpnn_mapped < 0.0);
+}
+
+#[test]
+fn rw3_attenuate_terminal_idr_deletion_strict_monotonicity_and_bounds() {
+    assert_eq!(attenuate_terminal_idr_deletion(0.0), 0.0);
+    assert_eq!(attenuate_terminal_idr_deletion(5.0), 0.0);
+    assert_eq!(attenuate_terminal_idr_deletion(f32::NAN), 0.0);
+    assert_eq!(attenuate_terminal_idr_deletion(f32::NEG_INFINITY), 0.0);
+
+    let mut prev = 0.0_f32;
+    for step in 1..=200 {
+        let p = -(step as f32);
+        let y = attenuate_terminal_idr_deletion(p);
+        assert!(
+            y < prev,
+            "attenuate_terminal_idr_deletion must be strictly monotonic: f({p})={y} >= prev={prev}"
+        );
+        assert!(
+            y > -0.45 && y < 0.0,
+            "f({p})={y} must remain strictly within (-0.45, 0.0)"
+        );
+        prev = y;
+    }
+    // Both single-terminus and simultaneous two-terminus IDR truncations remain NearlyNeutral (> -1.0).
+    assert!(2.0 * attenuate_terminal_idr_deletion(-200.0) > -0.90);
+}
+
+fn build_rw3_kras_test_table(
+    wt: &[Residue],
+    n_prefix: &str,
+    centroid_first_aa: Option<Residue>,
+) -> (HoistedClusterEpistasisTable, usize) {
+    let mut centroid = parse_test_aa(n_prefix);
+    let core_offset = centroid.len();
+    centroid.extend_from_slice(wt);
+    if let Some(first) = centroid_first_aa {
+        centroid[core_offset] = first;
+    }
+    let n_cols = centroid.len();
+    let alts = [Residue::A, Residue::I, Residue::L, Residue::V];
+    let mut masks = vec![[SampledRowBitmask::default(); 21]; n_cols];
+    for row_idx in 0..48usize {
+        for (c, &aa) in centroid.iter().enumerate() {
+            let effective = if c == core_offset + 25 + (row_idx % 20) {
+                alts[row_idx % 4]
+            } else if row_idx % 3 == 0 && c == core_offset + 85 + (row_idx % 10) {
+                Residue::S
+            } else {
+                aa
+            };
+            masks[c][effective.as_usize()].set(row_idx);
+            masks[c][NON_GAP_BITMASK_SLOT].set(row_idx);
+        }
+    }
+    let mut dms = vec![[-6.0f32; 20]; n_cols];
+    for (c, &aa) in centroid.iter().enumerate() {
+        dms[c][aa.as_usize()] = 0.0;
+    }
+    let dom = centroid.clone();
+    let table = HoistedClusterEpistasisTable::from_input(HoistedEpistasisBuildInput {
+        centroid_residues: centroid,
+        sampled_rows: 48,
+        effective_neff: 48.0,
+        col_residue_masks: masks,
+        dms_delta_e: dms,
+        ultraconserved_flags: vec![false; n_cols],
+        dominant_residues: dom,
+        epistasis_report: ColumnEpistasisReport {
+            cluster_id: ClusterId::new(1).expect("cid"),
+            evaluated_seqs: 48,
+            active_columns: u16::try_from(n_cols).expect("u16"),
+            coordinate_frame: EpistasisCoordinateFrame::Centroid,
+            top_couplings: Vec::new(),
+        },
+        apc_init: ApcMiInitMode::DeferUntilGatingResolved,
+    });
+    (table, core_offset)
+}
+
+fn build_rw3_kras_panel() -> (Vec<Residue>, Vec<String>) {
+    let to_str = |r: &[Residue]| -> String { r.iter().map(|x| x.to_char()).collect() };
+    let base_core =
+        "MTEYKLVVVGAGGVGKSALTIQLIQNHFVDEYDPTIEDSYRKQVVIDGETCLLDILDTAGQEEYSAMRDQYMRTGEGFLC";
+    let base_tail = "VFAINNTKSFEDIHHYREQK";
+    let wt_str = format!("{base_core}{base_tail}");
+    let wt = parse_test_aa(&wt_str);
+    let his6_tev_wt = format!("MGSSHHHHHHSSGENLYFQS{}", &wt_str[1..]);
+    let mut g12d = wt.clone();
+    g12d[11] = Residue::D;
+    let mut k16a = wt.clone();
+    k16a[15] = Residue::A;
+    let mut s17n = wt.clone();
+    s17n[16] = Residue::N;
+    let panel = vec![
+        format!("wt:{wt_str}"),
+        format!("his6_tev_wt:{his6_tev_wt}"),
+        format!("idr_crop_1_80:{}", &wt_str[..80]),
+        format!("g12d:{}", to_str(&g12d)),
+        format!("s17n:{}", to_str(&s17n)),
+        format!("k16a:{}", to_str(&k16a)),
+        format!("core_cut_1_60:{}", &wt_str[..60]),
+        format!("untagged_del_met1:{}", &wt_str[1..]),
+    ];
+    (wt, panel)
+}
+
+#[test]
+fn rw3_batch_kras_panel_msa_and_msa_plus_mpnn_invariants() {
+    let (wt, panel) = build_rw3_kras_panel();
+    for (case_label, n_prefix, c0_override, with_mpnn) in [
+        ("centroid_met", "", None, false),
+        ("centroid_non_met", "", Some(Residue::L), false),
+        ("n_extended_centroid", "ACDEFGHIKL", None, false),
+        ("msa_plus_mpnn3d", "", None, true),
+    ] {
+        let (table, core_off) = build_rw3_kras_test_table(&wt, n_prefix, c0_override);
+        let col_to_atom: Vec<Option<usize>> =
+            (0..table.centroid_residues.len()).map(Some).collect();
+        let mut ddg_grid = vec![[0.0_f32; 20]; table.centroid_residues.len()];
+        for (c, row) in ddg_grid.iter_mut().enumerate() {
+            for (aa, slot) in row.iter_mut().enumerate() {
+                if aa != table.centroid_residues[c].as_usize() {
+                    *slot = -2.5;
+                }
+            }
+        }
+        let mpnn_ctx = with_mpnn.then_some(BatchMpnnContext {
+            col_to_mpnn_atom: &col_to_atom,
+            ddg_log_odds: &ddg_grid,
+            scale: MpnnEnsembleScale {
+                alpha: 1.0,
+                sigma_msa: 1.0,
+                sigma_mpnn: 1.0,
+                shared_pairs: 100,
+                mapped_positions: table.centroid_residues.len(),
+                total_aligned_positions: table.centroid_residues.len(),
+            },
+        });
+        let lb = table
+            .evaluate_construct_batch_with_options(
+                &panel,
+                BatchEvalOptions {
+                    parent_policy: BatchParentPolicy::ContextualParent(&wt),
+                    reference_envelope: table.aligned_centroid_envelope(&wt),
+                    mpnn_context: mpnn_ctx,
+                    parent_folded_core_cols: Some((core_off, core_off + 79)),
+                },
+            )
+            .expect("batch");
+        let by = |name: &str| {
+            lb.iter()
+                .find(|e| e.construct_label == name)
+                .unwrap_or_else(|| panic!("{case_label}: missing {name}"))
+        };
+        for e in &lb {
+            assert_eq!(e.ranking_mode, BatchRankingMode::ParentAnchored);
+        }
+        let (r_wt, r_tag, r_idr) = (by("wt"), by("his6_tev_wt"), by("idr_crop_1_80"));
+        assert!((r_wt.composite_score - 0.0).abs() < 1e-6);
+        assert!((r_tag.composite_score - 0.0).abs() < 1e-6);
+        assert_eq!(r_tag.delta_log_odds, r_wt.delta_log_odds);
+        assert_eq!(r_tag.epistatic_penalty, r_wt.epistatic_penalty);
+        assert_eq!(
+            r_tag.ultraconserved_violations,
+            r_wt.ultraconserved_violations
+        );
+        assert_eq!(r_tag.mutated_sites, 0);
+        if c0_override.is_none() {
+            assert_eq!(r_tag.top_defect, "WT");
+        } else {
+            // Direct pvault-core reports centroid-relative diff identically for WT and tagged WT
+            // (pvault-audit's `reanchor_parent_anchored_top_defects` re-anchors both to "WT").
+            assert!(r_wt.top_defect.starts_with("L1M "));
+            assert!(r_tag.top_defect.starts_with("L21M "));
+        }
+        assert_eq!(
+            r_tag.effect_class,
+            Some(MutationalEffectClass::NearlyNeutral)
+        );
+        assert!(r_idr.composite_score < 0.0 && r_idr.composite_score > -0.45);
+        assert_eq!(
+            r_idr.effect_class,
+            Some(MutationalEffectClass::NearlyNeutral)
+        );
+        for worse in ["g12d", "s17n", "k16a", "core_cut_1_60", "untagged_del_met1"] {
+            assert!(r_idr.composite_score > by(worse).composite_score);
+        }
+        assert_eq!(
+            by("untagged_del_met1").effect_class,
+            Some(MutationalEffectClass::Destabilizing)
+        );
+        assert_eq!(
+            by("core_cut_1_60").effect_class,
+            Some(MutationalEffectClass::Destabilizing)
+        );
+    }
+}
+
+#[test]
+fn rw3_batch_kras_divergent_ortholog_fallback_and_mpnn3d_only_parity() {
+    let to_str = |r: &[Residue]| -> String { r.iter().map(|x| x.to_char()).collect() };
+    let (wt, panel) = build_rw3_kras_panel();
+
+    // Divergent ortholog panel (< 90% shared+internal identity) MUST still route to DivergentOrtholog.
+    let (table_div, _) = build_rw3_kras_test_table(&wt, "", None);
+    let mut ortho_a = wt.clone();
+    let mut ortho_b = wt.clone();
+    for i in (0..wt.len()).step_by(5) {
+        ortho_a[i] = if wt[i] == Residue::A {
+            Residue::V
+        } else {
+            Residue::A
+        };
+        ortho_b[i] = if wt[i] == Residue::G {
+            Residue::S
+        } else {
+            Residue::G
+        };
+    }
+    let lb_div = table_div
+        .evaluate_construct_batch_with_options(
+            &[
+                format!("ortho_a:{}", to_str(&ortho_a)),
+                format!("ortho_b:{}", to_str(&ortho_b)),
+            ],
+            BatchEvalOptions {
+                parent_policy: BatchParentPolicy::ContextualParent(&wt),
+                reference_envelope: table_div.aligned_centroid_envelope(&wt),
+                ..BatchEvalOptions::default()
+            },
+        )
+        .expect("divergent ortholog panel");
+    assert_eq!(lb_div[0].ranking_mode, BatchRankingMode::DivergentOrtholog);
+    assert!(lb_div.iter().all(|e| e.effect_class.is_none()));
+
+    // Mpnn3dOnly parity: His6-TEV-WT ties WT at 0.00, IDR crop is attenuated NearlyNeutral,
+    // core-cutting crop & untagged ΔMet1 stay Destabilizing.
+    let ref_to_atom: Vec<Option<usize>> = (0..wt.len()).map(Some).collect();
+    let mut mpnn_ddg = vec![[0.0_f32; 20]; wt.len()];
+    for (i, row) in mpnn_ddg.iter_mut().enumerate() {
+        for (a, slot) in row.iter_mut().enumerate() {
+            if a != wt[i].as_usize() {
+                *slot = -3.0;
+            }
+        }
+    }
+    let mut buried_mask = vec![false; wt.len()];
+    for slot in &mut buried_mask[..80] {
+        *slot = true;
+    }
+    let lb_mpnn = evaluate_mpnn_3d_only_batch_with_options(
+        &wt,
+        &ref_to_atom,
+        &mpnn_ddg,
+        Some(&buried_mask),
+        &panel,
+        Some((0, 79)),
+    )
+    .expect("mpnn 3d only batch");
+    let by_m = |name: &str| {
+        lb_mpnn
+            .iter()
+            .find(|e| e.construct_label == name)
+            .expect("mpnn row")
+    };
+    assert_eq!(
+        by_m("his6_tev_wt").ranking_mode,
+        BatchRankingMode::ParentAnchored
+    );
+    assert!(by_m("his6_tev_wt").composite_score.abs() < 1e-6);
+    assert_eq!(by_m("his6_tev_wt").mutated_sites, 0);
+    assert_eq!(by_m("his6_tev_wt").top_defect, "WT");
+    assert_eq!(
+        by_m("idr_crop_1_80").effect_class,
+        Some(MutationalEffectClass::NearlyNeutral)
+    );
+    assert!(
+        by_m("idr_crop_1_80").composite_score > -0.45
+            && by_m("idr_crop_1_80").composite_score < 0.0
+    );
+    assert_eq!(
+        by_m("core_cut_1_60").effect_class,
+        Some(MutationalEffectClass::Destabilizing)
+    );
+    assert_eq!(
+        by_m("untagged_del_met1").effect_class,
+        Some(MutationalEffectClass::Destabilizing)
+    );
 }

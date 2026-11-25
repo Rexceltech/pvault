@@ -1870,3 +1870,159 @@ fn test_s1a_blocked_hrv3c_levlfq_pro_and_sp_tag_protease_layering() {
         );
     }
 }
+
+#[test]
+fn rw6_cterm_protease_requires_downstream_tag_except_sortase_and_preserves_builtin_fusions() {
+    use crate::biophysics::{
+        BuiltInFusionTagKind, FusionTagTerminus, ProteaseSiteStatus, detect_builtin_fusion_tag,
+        scan_terminal_engineering_cassettes,
+    };
+
+    // 1. His6-TEV-GFP with internal ENLYFQS 8 aa before native GFP C-term GMDELYK (NO C-tag):
+    //    MUST NOT promote internal ENLYFQS to a C-term TEV cleavage cassette (`RW-6`).
+    let gfp_with_internal_tev = concat!(
+        "MGSSHHHHHHSSGENLYFQS",
+        "VSKGEELFTGVVPILVELDGDVNGHKFSVSGEGEGDATYGKLTLKFICTTGKLPVPWPTLVTTLTYGVQCFSRYPDHMK",
+        "QHDFFKSAMPEGYVQERTIFFKDDGNYKTRAEVKFEGDTLVNRIELKGIDFKEDGNILGHKLEYNYNSHNVYIMADKQKN",
+        "GIKVNFKIRHNIEDGSVQLADHYQQNTPIGDGPVLLPDNHYLSTQSALSKDPNEKRDHMVLLEFVTAAG",
+        "ENLYFQS",
+        "GMDELYK"
+    );
+    let seq_internal = parse_seq(gfp_with_internal_tev);
+    let scan_internal = scan_terminal_engineering_cassettes(&seq_internal, None);
+    assert_eq!(
+        scan_internal.c_protease,
+        ProteaseSiteStatus::None,
+        "Internal ENLYFQS near untagged C-terminus must NOT classify as C-term TEV: {scan_internal:?}"
+    );
+    let prof_internal = evaluate_cleavage_and_mature_profile(
+        full(&seq_internal),
+        ConstructCompartmentIntent::Cytosolic,
+    );
+    assert_eq!(prof_internal.c_cleavage_pos, None);
+    assert_eq!(
+        prof_internal.protease_site.as_deref(),
+        Some("TEV (ENLYFQ↓X)")
+    );
+    assert_eq!(
+        prof_internal.mature_span.map(|s| s.end_1based()),
+        Some(u16::try_from(seq_internal.len()).unwrap())
+    );
+
+    // 2. Negative blocked C-protease (`ENLYFQP` 8 aa before untagged C-term) must NOT classify
+    //    as blocked C-term TEV, whereas with a downstream `HHHHHH` C-tag it MUST classify as Blocked.
+    let gfp_blocked_no_tag = gfp_with_internal_tev.replace("ENLYFQSGMDELYK", "ENLYFQPGMDELYK");
+    let scan_blk_no_tag =
+        scan_terminal_engineering_cassettes(&parse_seq(&gfp_blocked_no_tag), None);
+    assert_eq!(scan_blk_no_tag.c_protease, ProteaseSiteStatus::None);
+
+    let gfp_blocked_with_tag = format!("{gfp_blocked_no_tag}HHHHHH");
+    let scan_blk_with_tag =
+        scan_terminal_engineering_cassettes(&parse_seq(&gfp_blocked_with_tag), None);
+    assert!(
+        scan_blk_with_tag.c_protease.is_blocked(),
+        "Blocked ENLYFQP followed by C-term His6 MUST still classify as blocked C-term TEV: {scan_blk_with_tag:?}"
+    );
+
+    // 3. Tagless C-term Sortase A (`LPETG`) remains valid without a downstream C-tag.
+    let sortase_seq = parse_seq(concat!(
+        "MVSKGEELFTGVVPILVELDGDVNGHKFSVSGEGEGDATYGKLTLKFICTTGKLPVPWPTLVTTLTYGVQCFSRYPDHMK",
+        "QHDFFKSAMPEGYVQERTIFFKDDGNYKTRAEVKFEGDTLVNRIELKGIDFKEDGNILGHKLEYNYNSHNVYIMADKQKN",
+        "LPETGGG"
+    ));
+    let prof_srt = evaluate_cleavage_and_mature_profile(
+        full(&sortase_seq),
+        ConstructCompartmentIntent::Cytosolic,
+    );
+    assert!(
+        prof_srt
+            .protease_site
+            .as_deref()
+            .is_some_and(|s| s.contains("Sortase A")),
+        "Tagless C-term Sortase A must remain detected: {prof_srt:?}"
+    );
+    assert!(prof_srt.c_cleavage_pos.is_some());
+
+    // 4. Large C-term built-in fusions (`Cargo-TEV-MBP`, `Cargo-TEV-GST`) continue to detect C-term TEV.
+    let cargo = "MNIFEMLRIDEGLRLKIYKDTEGYYTIGIGHLLTKSPSLNAAKSELDKAIGRNTNGVITKDEAEKLFNQDVDAAVRGILRNAKLKPVYDSLDAVRRAALINMVFQMGETGVAGFTNSLRMLQQKRWDEAAVNLAKSRWYNQTPNRAKRVITTFRTGTWDAYKNL";
+    let gst = concat!(
+        "MSPILGYWKIKGLVQPTRLLLEYLEEKYEEHLYERDEGDKWRNKKFELGLEFPNLPYYIDGDVKLTQSMAIIRYIADKHN",
+        "MLGGCPKERAEISMLEGAVLDIRYGVSRIAYSKDFETLKVDFLSKLPEMLKMFEDRLCHKTYLNGDHVTHPDFMLYDALD",
+        "VVLYMDPMCLDAFPKLVCFKKRIEAIPQIDKYLKSSKYIAWPLQGWQATFGGGDHPPK"
+    );
+    let mbp = concat!(
+        "KIEEGKLVIWINGDKGYNGLAEVGKKFEKDTGIKVTVEHPDKLEEKFPQVAATGDGPDIIFWAHDRFGGYAQSGLLAEIT",
+        "PDKAFQDKLYPFTWDAVRYNGKLIAYPIAVEALSLIYNKDLLPNPPKTWEEIPALDKELKAKGKSALMFNLQEPYFTWPL",
+        "IAADGGYAFKYENGKYDIKDVGVDNAGAKAGLTFLVDLIKNKHMNADTDYSIAEAAFNKGETAMTINGPWAWSNIDTSKV",
+        "NYGVTVLPTFKGQPSKPFVGVLSAGINAASPNKELAKEFLENYLLTDEGLEAVNKDKPLGAVALKSYEEELAKDPRIAAT",
+        "MENAQKGEIMPNIPQMSAFWYAVRTAVINAASGRQTVDEALKDAQTRITK"
+    );
+    for (expected_kind, partner) in [
+        (BuiltInFusionTagKind::Gst, gst),
+        (BuiltInFusionTagKind::Mbp, mbp),
+    ] {
+        let fusion = parse_seq(&format!("{cargo}ENLYFQS{partner}"));
+        let hit = detect_builtin_fusion_tag(
+            full(&fusion),
+            crate::biophysics::SignalPeptideOverride::Predicted,
+        )
+        .expect("large C-term fusion must detect");
+        assert_eq!(hit.terminus, FusionTagTerminus::CTerm);
+        assert_eq!(hit.kind, expected_kind);
+        assert_eq!(hit.protease_label, "TEV (ENLYFQ↓X)");
+    }
+}
+
+#[test]
+fn rw8_attached_solubility_enhancer_ssot_covers_all_nine_enhancers_and_excludes_others() {
+    let enhancers = [
+        (TerminalTagKind::Mbp, "MBP"),
+        (TerminalTagKind::Sumo, "SUMO"),
+        (TerminalTagKind::Gst, "GST"),
+        (TerminalTagKind::TrxA, "TrxA"),
+        (TerminalTagKind::NusA, "NusA"),
+        (TerminalTagKind::Gb1, "GB1"),
+        (TerminalTagKind::Zz, "ZZ"),
+        (TerminalTagKind::DsbA, "DsbA"),
+        (TerminalTagKind::DsbC, "DsbC"),
+    ];
+    for (kind, expected_label) in enhancers {
+        assert!(kind.is_solubility_enhancer());
+        let profile = CleavageMatureProfileDto {
+            detected_tags: vec![DetectedTerminalTagDto {
+                kind,
+                terminus: TagTerminus::NTerm,
+                span: ConstructSpan1::from_raw_1based(1, 50).unwrap(),
+            }],
+            ..CleavageMatureProfileDto::default()
+        };
+        assert_eq!(profile.attached_solubility_enhancer(), Some(expected_label));
+    }
+    let non_enhancers = [
+        TerminalTagKind::HisTag,
+        TerminalTagKind::StrepTagIi,
+        TerminalTagKind::Flag,
+        TerminalTagKind::SignalPeptide,
+        TerminalTagKind::HaloTag,
+        TerminalTagKind::Snap,
+        TerminalTagKind::SpyCatcher,
+        TerminalTagKind::AviTag,
+        TerminalTagKind::CTag,
+    ];
+    for kind in non_enhancers {
+        assert!(!kind.is_solubility_enhancer());
+        let profile = CleavageMatureProfileDto {
+            detected_tags: vec![DetectedTerminalTagDto {
+                kind,
+                terminus: TagTerminus::NTerm,
+                span: ConstructSpan1::from_raw_1based(1, 10).unwrap(),
+            }],
+            ..CleavageMatureProfileDto::default()
+        };
+        assert_eq!(profile.attached_solubility_enhancer(), None);
+    }
+    assert_eq!(
+        CleavageMatureProfileDto::default().attached_solubility_enhancer(),
+        None
+    );
+}

@@ -456,9 +456,13 @@ pub fn evaluate_mpnn_3d_only_construct(
         query_residues,
         ref_residues,
         &proj,
-        ref_to_mpnn_atom,
-        mpnn_ddg_nats,
-        buried_core_atom_mask,
+        Mpnn3dScoringContext {
+            ref_to_mpnn_atom,
+            mpnn_ddg_nats,
+            buried_core_atom_mask,
+            exempt_initiator_met: false,
+            parent_folded_core_span: None,
+        },
     );
     let delta_e_indep = mpnn_nats_to_bits(scored.raw_mpnn_nats) + scored.indel_bits;
     let delta_e_total = delta_e_indep;
@@ -481,6 +485,15 @@ pub fn evaluate_mpnn_3d_only_construct(
     }
 }
 
+#[derive(Copy, Clone)]
+struct Mpnn3dScoringContext<'a> {
+    ref_to_mpnn_atom: &'a [Option<usize>],
+    mpnn_ddg_nats: &'a [[f32; 20]],
+    buried_core_atom_mask: Option<&'a [bool]>,
+    exempt_initiator_met: bool,
+    parent_folded_core_span: Option<(usize, usize)>,
+}
+
 struct Mpnn3dCandidateScore {
     raw_mpnn_nats: f32,
     indel_bits: f32,
@@ -501,27 +514,53 @@ fn score_terminal_mpnn_truncations(
     first_r: Option<usize>,
     last_r: Option<usize>,
     ref_len: usize,
-    ref_to_mpnn_atom: &[Option<usize>],
-    buried_core_atom_mask: Option<&[bool]>,
+    ctx: Mpnn3dScoringContext<'_>,
     worst_indel: &mut Option<(f32, String)>,
 ) -> f32 {
     let (Some(f_r), Some(l_r)) = (first_r, last_r) else {
         return 0.0;
     };
     let mut pen = 0.0_f32;
-    if f_r > 0 {
-        let del_pen = score_mpnn_deletion_run(0, f_r, ref_to_mpnn_atom, buried_core_atom_mask);
-        pen += del_pen.0;
-        if del_pen.0 < 0.0 {
-            update_worst_defect(worst_indel, del_pen);
+    if f_r > 0 && !(ctx.exempt_initiator_met && f_r == 1) {
+        let (raw_pen, core_deleted, label) = score_mpnn_deletion_run_detailed(
+            0,
+            f_r,
+            ctx.ref_to_mpnn_atom,
+            ctx.buried_core_atom_mask,
+        );
+        let adj_pen = if core_deleted == 0
+            && ctx
+                .parent_folded_core_span
+                .is_some_and(|(core_lo, _)| f_r <= core_lo)
+        {
+            super::attenuate_terminal_idr_deletion(raw_pen)
+        } else {
+            raw_pen
+        };
+        pen += adj_pen;
+        if adj_pen < 0.0 {
+            update_worst_defect(worst_indel, (adj_pen, label));
         }
     }
     if l_r + 1 < ref_len {
-        let del_pen =
-            score_mpnn_deletion_run(l_r + 1, ref_len, ref_to_mpnn_atom, buried_core_atom_mask);
-        pen += del_pen.0;
-        if del_pen.0 < 0.0 {
-            update_worst_defect(worst_indel, del_pen);
+        let (raw_pen, core_deleted, label) = score_mpnn_deletion_run_detailed(
+            l_r + 1,
+            ref_len,
+            ctx.ref_to_mpnn_atom,
+            ctx.buried_core_atom_mask,
+        );
+        let adj_pen = if core_deleted == 0
+            && ctx
+                .parent_folded_core_span
+                .is_some_and(|(_, core_hi)| l_r + 1 > core_hi)
+        {
+            super::attenuate_terminal_idr_deletion(raw_pen)
+        } else {
+            raw_pen
+        };
+        pen += adj_pen;
+        if adj_pen < 0.0 {
+            update_worst_defect(worst_indel, (adj_pen, label));
         }
     }
     pen
@@ -535,10 +574,11 @@ fn score_aligned_candidate_mpnn_3d_only(
     cand_residues: &[Residue],
     ref_residues: &[Residue],
     proj: &FrameProjection<Construct, Construct>,
-    ref_to_mpnn_atom: &[Option<usize>],
-    mpnn_ddg_nats: &[[f32; 20]],
-    buried_core_atom_mask: Option<&[bool]>,
+    ctx: Mpnn3dScoringContext<'_>,
 ) -> Mpnn3dCandidateScore {
+    let ref_to_mpnn_atom = ctx.ref_to_mpnn_atom;
+    let mpnn_ddg_nats = ctx.mpnn_ddg_nats;
+    let buried_core_atom_mask = ctx.buried_core_atom_mask;
     let (mut raw_mpnn_nats, mut indel_bits) = (0.0_f32, 0.0_f32);
     let (mut worst_buried_core_site_bits, mut worst_sub, mut worst_indel) = (None, None, None);
     let (mut prev, mut first_r, mut last_r) = (None, None, None);
@@ -556,14 +596,16 @@ fn score_aligned_candidate_mpnn_3d_only(
 
         if let Some((prev_q, prev_r)) = prev {
             if r_idx > prev_r + 1 {
-                let del_pen = score_mpnn_deletion_run(
+                let (del_pen, _, label) = score_mpnn_deletion_run_detailed(
                     prev_r + 1,
                     r_idx,
                     ref_to_mpnn_atom,
                     buried_core_atom_mask,
                 );
-                indel_bits += del_pen.0;
-                update_worst_defect(&mut worst_indel, del_pen);
+                indel_bits += del_pen;
+                if del_pen < 0.0 {
+                    update_worst_defect(&mut worst_indel, (del_pen, label));
+                }
             }
             if q_idx > prev_q + 1 {
                 let ins_len = q_idx - (prev_q + 1);
@@ -605,14 +647,8 @@ fn score_aligned_candidate_mpnn_3d_only(
         }
     }
 
-    indel_bits += score_terminal_mpnn_truncations(
-        first_r,
-        last_r,
-        ref_residues.len(),
-        ref_to_mpnn_atom,
-        buried_core_atom_mask,
-        &mut worst_indel,
-    );
+    indel_bits +=
+        score_terminal_mpnn_truncations(first_r, last_r, ref_residues.len(), ctx, &mut worst_indel);
 
     let top_defect = match (worst_indel, worst_sub) {
         (Some((ip, idesc)), Some((sp, sdesc))) => {
@@ -639,12 +675,12 @@ fn score_aligned_candidate_mpnn_3d_only(
     clippy::cast_precision_loss,
     reason = "Deleted modeled residue count <= 16384 fits cleanly in f32"
 )]
-fn score_mpnn_deletion_run(
+fn score_mpnn_deletion_run_detailed(
     start_r: usize,
     end_r: usize,
     ref_to_mpnn_atom: &[Option<usize>],
     buried_core_atom_mask: Option<&[bool]>,
-) -> (f32, String) {
+) -> (f32, usize, String) {
     let mut modeled_deleted = 0usize;
     let mut core_deleted = 0usize;
     for r in start_r..end_r {
@@ -659,7 +695,7 @@ fn score_mpnn_deletion_run(
         }
     }
     if modeled_deleted == 0 {
-        return (0.0, String::new());
+        return (0.0, 0, String::new());
     }
     let coil_deleted = modeled_deleted - core_deleted;
     let pen = MPNN_3D_GAP_OPEN_BITS
@@ -670,7 +706,7 @@ fn score_mpnn_deletion_run(
     } else {
         format!("del({}..={})", start_r + 1, end_r)
     };
-    (pen, label)
+    (pen, core_deleted, label)
 }
 
 /// Evaluates `1..=128` batch candidate constructs under orphan `Mpnn3dOnly` scoring
@@ -697,9 +733,7 @@ fn score_single_mpnn_batch_entry(
     idx: usize,
     raw_entry: &str,
     ref_residues: &[Residue],
-    ref_to_mpnn_atom: &[Option<usize>],
-    mpnn_ddg_nats: &[[f32; 20]],
-    buried_core_atom_mask: Option<&[bool]>,
+    base_ctx: Mpnn3dScoringContext<'_>,
 ) -> anyhow::Result<RawMpnnBatchCand> {
     let (label, residues) = parse_labeled_construct_sequence_tolerant(raw_entry, idx)?;
     if residues.is_empty() {
@@ -726,7 +760,8 @@ fn score_single_mpnn_batch_entry(
             top_defect: "NUCLEOTIDE_LIKE".to_owned(),
         });
     }
-    let (residues, _) = super::strip_non_homologous_terminal_cassette(&residues, ref_residues);
+    let stripped = super::strip_non_homologous_terminal_cassette_detailed(&residues, ref_residues);
+    let residues = stripped.slice;
     let pair_id = compute_pairwise_indel_consistent_identity(residues, ref_residues);
     let pct_id = pair_id.pct_id();
     let cov_pct = f32::from(pair_id.aligned_positions) * 100.0
@@ -744,14 +779,12 @@ fn score_single_mpnn_batch_entry(
         });
     }
     let proj = FrameProjection::<Construct, Construct>::build(residues, ref_residues);
-    let scored = score_aligned_candidate_mpnn_3d_only(
-        residues,
-        ref_residues,
-        &proj,
-        ref_to_mpnn_atom,
-        mpnn_ddg_nats,
-        buried_core_atom_mask,
-    );
+    let entry_ctx = Mpnn3dScoringContext {
+        exempt_initiator_met: stripped.stripped_n_cassette
+            && ref_residues.first() == Some(&Residue::M),
+        ..base_ctx
+    };
+    let scored = score_aligned_candidate_mpnn_3d_only(residues, ref_residues, &proj, entry_ctx);
     Ok(RawMpnnBatchCand {
         construct_idx: idx as u16,
         construct_label: label,
@@ -764,10 +797,6 @@ fn score_single_mpnn_batch_entry(
     })
 }
 
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "Batch size <= 128 fits in u16"
-)]
 pub fn evaluate_mpnn_3d_only_batch(
     ref_residues: &[Residue],
     ref_to_mpnn_atom: &[Option<usize>],
@@ -775,33 +804,17 @@ pub fn evaluate_mpnn_3d_only_batch(
     buried_core_atom_mask: Option<&[bool]>,
     construct_seqs: &[String],
 ) -> anyhow::Result<Vec<ConstructBatchRankEntry>> {
-    if construct_seqs.is_empty() {
-        anyhow::bail!("construct_seqs must contain at least 1 candidate sequence");
-    }
-    if construct_seqs.len() > MAX_CONSTRUCT_BATCH_SIZE {
-        anyhow::bail!(
-            "construct_seqs batch size {} exceeds maximum allowed ({MAX_CONSTRUCT_BATCH_SIZE})",
-            construct_seqs.len()
-        );
-    }
-    if ref_residues.is_empty() || mpnn_ddg_nats.is_empty() {
-        anyhow::bail!(
-            "3D template residues and MPNN log-odds are required for orphan batch ranking"
-        );
-    }
+    evaluate_mpnn_3d_only_batch_with_options(
+        ref_residues,
+        ref_to_mpnn_atom,
+        mpnn_ddg_nats,
+        buried_core_atom_mask,
+        construct_seqs,
+        None,
+    )
+}
 
-    let mut raw_cands = Vec::with_capacity(construct_seqs.len());
-    for (idx, raw_entry) in construct_seqs.iter().enumerate() {
-        raw_cands.push(score_single_mpnn_batch_entry(
-            idx,
-            raw_entry,
-            ref_residues,
-            ref_to_mpnn_atom,
-            mpnn_ddg_nats,
-            buried_core_atom_mask,
-        )?);
-    }
-
+fn resolve_mpnn_batch_mode_and_anchor(raw_cands: &[RawMpnnBatchCand]) -> (BatchRankingMode, f32) {
     let aligned_scores: Vec<f32> = raw_cands
         .iter()
         .filter(|c| c.outlier_rank == 0)
@@ -829,6 +842,60 @@ pub fn evaluate_mpnn_3d_only_batch(
         } else {
             0.0
         };
+    (ranking_mode, median_anchor)
+}
+
+/// Evaluates `1..=128` batch candidate constructs under orphan `Mpnn3dOnly` scoring with optional
+/// `0-based` inclusive `parent_folded_core_span` for terminal IDR deletion attenuation (`RW-3`).
+///
+/// # Errors
+/// Returns an error if `construct_seqs` is empty, exceeds [`MAX_CONSTRUCT_BATCH_SIZE`], or
+/// contains invalid sequence formatting, or if `ref_residues` / `mpnn_ddg_nats` is empty.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Batch size <= 128 fits in u16"
+)]
+pub fn evaluate_mpnn_3d_only_batch_with_options(
+    ref_residues: &[Residue],
+    ref_to_mpnn_atom: &[Option<usize>],
+    mpnn_ddg_nats: &[[f32; 20]],
+    buried_core_atom_mask: Option<&[bool]>,
+    construct_seqs: &[String],
+    parent_folded_core_span: Option<(usize, usize)>,
+) -> anyhow::Result<Vec<ConstructBatchRankEntry>> {
+    if construct_seqs.is_empty() {
+        anyhow::bail!("construct_seqs must contain at least 1 candidate sequence");
+    }
+    if construct_seqs.len() > MAX_CONSTRUCT_BATCH_SIZE {
+        anyhow::bail!(
+            "construct_seqs batch size {} exceeds maximum allowed ({MAX_CONSTRUCT_BATCH_SIZE})",
+            construct_seqs.len()
+        );
+    }
+    if ref_residues.is_empty() || mpnn_ddg_nats.is_empty() {
+        anyhow::bail!(
+            "3D template residues and MPNN log-odds are required for orphan batch ranking"
+        );
+    }
+
+    let base_ctx = Mpnn3dScoringContext {
+        ref_to_mpnn_atom,
+        mpnn_ddg_nats,
+        buried_core_atom_mask,
+        exempt_initiator_met: false,
+        parent_folded_core_span,
+    };
+    let mut raw_cands = Vec::with_capacity(construct_seqs.len());
+    for (idx, raw_entry) in construct_seqs.iter().enumerate() {
+        raw_cands.push(score_single_mpnn_batch_entry(
+            idx,
+            raw_entry,
+            ref_residues,
+            base_ctx,
+        )?);
+    }
+
+    let (ranking_mode, median_anchor) = resolve_mpnn_batch_mode_and_anchor(&raw_cands);
 
     let mut ranked: Vec<(u8, ConstructBatchRankEntry)> = raw_cands
         .into_iter()

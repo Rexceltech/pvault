@@ -74,6 +74,14 @@ pub enum CoherenceViolationKind {
     /// solubility guard (`mean_sap_8a >= 0.65` window guard or `trevino_solubility_guarded`
     /// per-residue guard).
     SerpVariantIgnoresTrevinoGuard = 12,
+    /// `COH-TAG-SOL-1`: `CYTOSOLIC_EXPRESSION_SOLUBILITY_LOW` emitted at `Warning`/`Error`
+    /// severity (or advising fusing an enhancer) on a chain carrying an attached solubility-enhancing
+    /// fusion partner (scoped on `post_crop` strictly to enhancers retained inside `recommended_span`).
+    SolubilityLowWarningWithEnhancerTag = 13,
+    /// `COH-CROP-FRAME-2`: `soluble_core_crop` frame accounting mismatch
+    /// (`recommended_span.len() + trimmed_n + trimmed_c != seq_len`) or `wt_cropped_core.mature_span`
+    /// escaping `wt_cropped_core.crop_span`.
+    CropSpanFrameAccountingMismatch = 14,
 }
 
 const _: () = assert!(core::mem::size_of::<CoherenceViolationKind>() == 1);
@@ -99,7 +107,7 @@ impl CoherenceViolation {
     }
 }
 
-/// Audits `report` against all 12 cross-diagnostic coherence invariants in a pure, zero-I/O pass.
+/// Audits `report` against all 14 cross-diagnostic coherence invariants in a pure, zero-I/O pass.
 #[must_use]
 pub fn check_report_coherence(report: &ConstructAuditReportDto) -> Vec<CoherenceViolation> {
     let mut violations = Vec::new();
@@ -115,6 +123,8 @@ pub fn check_report_coherence(report: &ConstructAuditReportDto) -> Vec<Coherence
     check_crop_bisects_intact_domain(report, &mut violations);
     check_crop_leaves_all_idr(report, &mut violations);
     check_serp_variant_ignores_trevino_guard(report, &mut violations);
+    check_solubility_low_warning_with_enhancer_tag(report, &mut violations);
+    check_crop_span_frame_accounting(report, &mut violations);
     violations
 }
 
@@ -1091,6 +1101,152 @@ fn check_serp_variant_ignores_trevino_guard(
     }
 }
 
+/// Rule 13 (`COH-TAG-SOL-1`): `CYTOSOLIC_EXPRESSION_SOLUBILITY_LOW` must never be emitted at
+/// `Warning`/`Error` severity (or advise fusing a solubility enhancer) on a chain carrying an
+/// attached solubility-enhancing fusion tag; on `post_crop`, applies strictly when the enhancer
+/// tag's span is contained within `soluble_core_crop.recommended_span`.
+fn check_solubility_low_warning_with_enhancer_tag(
+    report: &ConstructAuditReportDto,
+    out: &mut Vec<CoherenceViolation>,
+) {
+    let check_slice = |issues: &[AuditIssueDto],
+                       is_post_crop: bool,
+                       out: &mut Vec<CoherenceViolation>| {
+        for diag in issues {
+            if !matches!(
+                diag.code,
+                AuditDiagnosticCode::CytosolicExpressionSolubilityLow
+                    | AuditDiagnosticCode::CytosolicExpressionSolubilityModerate
+            ) {
+                continue;
+            }
+            let Some(cid) = diag.chain_id else {
+                continue;
+            };
+            let Some(chain) = find_chain(report, cid) else {
+                continue;
+            };
+            let Some(cp) = chain.cleavage_profile.as_ref() else {
+                continue;
+            };
+            let enhancer = if is_post_crop {
+                let Some(rec) = chain
+                    .soluble_core_crop
+                    .as_ref()
+                    .and_then(|c| c.recommended_span)
+                else {
+                    continue;
+                };
+                cp.detected_tags
+                    .iter()
+                    .find(|t| {
+                        t.kind.is_solubility_enhancer()
+                            && t.span.start_1based() >= rec.start_1based()
+                            && t.span.end_1based() <= rec.end_1based()
+                    })
+                    .map(|t| t.kind.display_label())
+            } else {
+                cp.attached_solubility_enhancer()
+            };
+            let Some(enhancer_label) = enhancer else {
+                continue;
+            };
+            let bad_severity = diag.code == AuditDiagnosticCode::CytosolicExpressionSolubilityLow
+                && matches!(
+                    diag.severity,
+                    AuditIssueSeverity::Warning | AuditIssueSeverity::Error
+                );
+            let bad_remediation = diag.remediation.as_deref().is_some_and(|r| {
+                contains_ascii_ci(r, "fuse to an n-terminal solubility enhancer")
+                    || contains_ascii_ci(r, "consider 18 °c induction or a cleavable his6-sumo")
+            });
+            if bad_severity || bad_remediation {
+                let slice_label = if is_post_crop { "post_crop" } else { "raw" };
+                out.push(CoherenceViolation::new(
+                    CoherenceViolationKind::SolubilityLowWarningWithEnhancerTag,
+                    Some(cid),
+                    format!(
+                        "Chain #{cid} ({slice_label}) carries solubility enhancer {enhancer_label} yet emitted {} at severity '{}'",
+                        diag.code.as_str(),
+                        diag.severity.as_str()
+                    ),
+                ));
+            }
+        }
+    };
+    check_slice(&report.issues, false, out);
+    if let Some(ref pc) = report.post_crop {
+        check_slice(&pc.issues, true, out);
+    }
+}
+
+/// Rule 14 (`COH-CROP-FRAME-2`): Every non-stub chain with `soluble_core_crop.recommended_span`
+/// must satisfy exact frame accounting (`rec.len() + trimmed_n + trimmed_c == expected_len`,
+/// `rec.start - 1 == trimmed_n`, `expected_len - rec.end == trimmed_c`) and keep
+/// `wt_cropped_core.mature_span` contained inside `wt_cropped_core.crop_span`.
+fn check_crop_span_frame_accounting(
+    report: &ConstructAuditReportDto,
+    out: &mut Vec<CoherenceViolation>,
+) {
+    for chain in &report.chains {
+        if chain.identical_to_chain_id.is_some() || chain.seq_len == 0 {
+            continue;
+        }
+        let Some(crop) = chain.soluble_core_crop.as_ref() else {
+            continue;
+        };
+        let Some(rec) = crop.recommended_span else {
+            continue;
+        };
+        let expected_len =
+            u16::try_from(chain.seq_len.min(usize::from(u16::MAX))).unwrap_or(u16::MAX);
+        let expected_n = rec.start_1based().saturating_sub(1);
+        let expected_c = expected_len.saturating_sub(rec.end_1based());
+        let accounted_len = usize::from(rec.len_u16())
+            .saturating_add(usize::from(crop.trimmed_n_term_residues))
+            .saturating_add(usize::from(crop.trimmed_c_term_residues));
+        if accounted_len != usize::from(expected_len)
+            || crop.trimmed_n_term_residues != expected_n
+            || crop.trimmed_c_term_residues != expected_c
+        {
+            out.push(CoherenceViolation::new(
+                CoherenceViolationKind::CropSpanFrameAccountingMismatch,
+                Some(chain.chain_id),
+                format!(
+                    "Chain #{} soluble_core_crop frame mismatch: recommended_span {}..={} (len {}) + trimmed_n ({}) + trimmed_c ({}) != seq_len ({expected_len})",
+                    chain.chain_id,
+                    rec.start_1based(),
+                    rec.end_1based(),
+                    rec.len_u16(),
+                    crop.trimmed_n_term_residues,
+                    crop.trimmed_c_term_residues
+                ),
+            ));
+        }
+        if let Some(wt) = chain
+            .recommended_variants
+            .iter()
+            .find(|v| v.variant_id == "wt_cropped_core")
+            && let Some(mat) = wt.mature_span
+            && (mat.start_1based() < wt.crop_span.start_1based()
+                || mat.end_1based() > wt.crop_span.end_1based())
+        {
+            out.push(CoherenceViolation::new(
+                CoherenceViolationKind::CropSpanFrameAccountingMismatch,
+                Some(chain.chain_id),
+                format!(
+                    "Chain #{} wt_cropped_core mature_span {}..={} escapes crop_span {}..={}",
+                    chain.chain_id,
+                    mat.start_1based(),
+                    mat.end_1based(),
+                    wt.crop_span.start_1based(),
+                    wt.crop_span.end_1based()
+                ),
+            ));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1762,23 +1918,20 @@ mod tests {
             CoherenceViolationKind::CropBisectsIntactDomain
         );
 
+        let set_crop_start = |ch: &mut ChainViabilityDto, start1: u16, end1: u16| {
+            let crop = ch.soluble_core_crop.as_mut().expect("crop");
+            crop.recommended_span = Some(span(start1, end1));
+            crop.trimmed_n_term_residues = start1 - 1;
+        };
+
         // Negative: Clean terminal-TM crop `28..=503` leaves PF00067 intact.
-        cyp.soluble_core_crop
-            .as_mut()
-            .expect("crop")
-            .recommended_span = Some(span(28, 503));
+        set_crop_start(&mut cyp, 28, 503);
         assert!(check_report_coherence(&single_chain_report(cyp.clone())).is_empty());
 
         // Negative: Small 19-aa fuzz (< 20 aa) inside domain passes cleanly; exact 20 aa fails.
-        cyp.soluble_core_crop
-            .as_mut()
-            .expect("crop")
-            .recommended_span = Some(span(57, 503));
+        set_crop_start(&mut cyp, 57, 503);
         assert!(check_report_coherence(&single_chain_report(cyp.clone())).is_empty());
-        cyp.soluble_core_crop
-            .as_mut()
-            .expect("crop")
-            .recommended_span = Some(span(58, 503));
+        set_crop_start(&mut cyp, 58, 503);
         assert_eq!(
             check_report_coherence(&single_chain_report(cyp.clone())).len(),
             1
@@ -1833,11 +1986,11 @@ mod tests {
             removed_functional_motifs: Vec::new(),
         });
         assert!(check_report_coherence(&single_chain_report(hormone.clone())).is_empty());
-        hormone
-            .soluble_core_crop
-            .as_mut()
-            .expect("crop")
-            .recommended_span = Some(span(46, 220));
+        {
+            let crop = hormone.soluble_core_crop.as_mut().expect("crop");
+            crop.recommended_span = Some(span(46, 220));
+            crop.trimmed_n_term_residues = 45;
+        }
         let v_hormone = check_report_coherence(&single_chain_report(hormone));
         assert_eq!(v_hormone.len(), 1);
         assert_eq!(
@@ -2092,5 +2245,154 @@ mod tests {
         ch_summary.construct_rescue = None;
         ch_summary.recommended_variants = vec![make_variant("serp_crystallography", 5.5, -4.0)];
         assert!(check_report_coherence(&single_chain_report(ch_summary)).is_empty());
+    }
+
+    #[test]
+    fn rule13_solubility_low_warning_with_enhancer_tag_positive_negative_and_post_crop_scoping() {
+        use crate::dto::{AuditChecksSummaryDto, PostCropDeltaDto};
+        use pvault_core::biophysics::{
+            CleavageMatureProfileDto, DetectedTerminalTagDto, SolubleCoreCropDto, TagTerminus,
+            TerminalTagKind,
+        };
+
+        let mk_crop = |rec: ConstructSpan1| SolubleCoreCropDto {
+            recommended_span: Some(rec),
+            crop_applied: true,
+            trimmed_n_term_residues: rec.start_1based() - 1,
+            trimmed_c_term_residues: 450 - rec.end_1based(),
+            signal_peptide_cleavage_pos: None,
+            topology_spans: Vec::new(),
+            rationale: Vec::new(),
+            removed_functional_motifs: Vec::new(),
+        };
+        let mk_enhancer_chain = |rec_span: Option<ConstructSpan1>| {
+            let mut ch = minimal_chain(1);
+            ch.seq_len = 450;
+            ch.cleavage_profile = Some(CleavageMatureProfileDto {
+                detected_tags: vec![DetectedTerminalTagDto {
+                    kind: TerminalTagKind::Mbp,
+                    terminus: TagTerminus::NTerm,
+                    span: span(1, 200),
+                }],
+                ..CleavageMatureProfileDto::default()
+            });
+            ch.soluble_core_crop = rec_span.map(mk_crop);
+            ch
+        };
+        let mk_sol_issue = |sev: AuditIssueSeverity, rem: &str| {
+            AuditIssueDto::for_chain(
+                1,
+                sev,
+                ConstructDiagnosticCategory::BufferAndIsoelectric,
+                None,
+                AuditDiagnosticCode::CytosolicExpressionSolubilityLow,
+                "Low predicted solubility".to_owned(),
+            )
+            .with_remediation(rem)
+        };
+
+        // 1. Positive: Warning on raw report when MBP enhancer is attached -> violation.
+        let mut rep_warn = single_chain_report(mk_enhancer_chain(None));
+        rep_warn.issues.push(mk_sol_issue(
+            AuditIssueSeverity::Warning,
+            "Post-cleavage precipitation risk after MBP removal.",
+        ));
+        let v1 = check_report_coherence(&rep_warn);
+        assert_eq!(v1.len(), 1);
+        assert_eq!(
+            v1[0].kind,
+            CoherenceViolationKind::SolubilityLowWarningWithEnhancerTag
+        );
+
+        // 2. Positive: Info severity with stale "Fuse to an N-terminal solubility enhancer" remediation -> violation.
+        let mut rep_stale = single_chain_report(mk_enhancer_chain(None));
+        rep_stale.issues.push(mk_sol_issue(
+            AuditIssueSeverity::Info,
+            "Fuse to an N-terminal solubility enhancer (His6-MBP).",
+        ));
+        assert_eq!(
+            check_report_coherence(&rep_stale)[0].kind,
+            CoherenceViolationKind::SolubilityLowWarningWithEnhancerTag
+        );
+
+        // 3. Negative: Info severity + post-cleavage remediation passes cleanly.
+        let mut rep_ok = single_chain_report(mk_enhancer_chain(None));
+        rep_ok.issues.push(mk_sol_issue(
+            AuditIssueSeverity::Info,
+            "Monitor post-cleavage precipitation after MBP removal.",
+        ));
+        assert!(check_report_coherence(&rep_ok).is_empty());
+
+        // 4. Post-crop scoping: when crop EXCISES MBP (`221..=450`), Warning in `post_crop` is VALID.
+        let mut rep_excised = single_chain_report(mk_enhancer_chain(Some(span(221, 450))));
+        rep_excised.post_crop = Some(PostCropDeltaDto {
+            issues: vec![mk_sol_issue(AuditIssueSeverity::Warning, "Excised MBP.")],
+            checks: AuditChecksSummaryDto::default(),
+            evaluated_chain_ids: vec![1],
+        });
+        assert!(check_report_coherence(&rep_excised).is_empty());
+
+        // 5. Post-crop scoping: when crop RETAINS MBP (`1..=435`), Warning in `post_crop` MUST FAIL.
+        let mut rep_retained = single_chain_report(mk_enhancer_chain(Some(span(1, 435))));
+        rep_retained.post_crop = Some(PostCropDeltaDto {
+            issues: vec![mk_sol_issue(AuditIssueSeverity::Warning, "Retained MBP.")],
+            checks: AuditChecksSummaryDto::default(),
+            evaluated_chain_ids: vec![1],
+        });
+        assert_eq!(
+            check_report_coherence(&rep_retained)[0].kind,
+            CoherenceViolationKind::SolubilityLowWarningWithEnhancerTag
+        );
+    }
+
+    #[test]
+    fn rule14_crop_span_frame_accounting_mismatch_positive_and_negative() {
+        use pvault_core::biophysics::SolubleCoreCropDto;
+
+        // 1. Positive: silent tag deletion (`recommended_span: 227..=435`, `trimmed_n: 0`, `trimmed_c: 15`, `seq_len: 450`).
+        let mut ch = minimal_chain(1);
+        ch.seq_len = 450;
+        ch.soluble_core_crop = Some(SolubleCoreCropDto {
+            recommended_span: Some(span(227, 435)),
+            crop_applied: true,
+            trimmed_n_term_residues: 0,
+            trimmed_c_term_residues: 15,
+            signal_peptide_cleavage_pos: None,
+            topology_spans: Vec::new(),
+            rationale: Vec::new(),
+            removed_functional_motifs: Vec::new(),
+        });
+        let v1 = check_report_coherence(&single_chain_report(ch.clone()));
+        assert_eq!(v1.len(), 1);
+        assert_eq!(
+            v1[0].kind,
+            CoherenceViolationKind::CropSpanFrameAccountingMismatch
+        );
+
+        // 2. Negative: cloneable crop preserving GST (`1..=435`, `trimmed_n: 0`, `trimmed_c: 15`) + valid `wt_cropped_core`.
+        ch.soluble_core_crop = Some(SolubleCoreCropDto {
+            recommended_span: Some(span(1, 435)),
+            crop_applied: true,
+            trimmed_n_term_residues: 0,
+            trimmed_c_term_residues: 15,
+            signal_peptide_cleavage_pos: None,
+            topology_spans: Vec::new(),
+            rationale: Vec::new(),
+            removed_functional_motifs: Vec::new(),
+        });
+        let mut wt_crop = make_variant("wt_cropped_core", 6.2, -3.0);
+        wt_crop.crop_span = span(1, 435);
+        wt_crop.mature_span = Some(span(227, 435));
+        ch.recommended_variants = vec![wt_crop];
+        assert!(check_report_coherence(&single_chain_report(ch.clone())).is_empty());
+
+        // 3. Positive: `wt_cropped_core.mature_span` escapes `crop_span` -> violation.
+        ch.recommended_variants[0].mature_span = Some(span(227, 450));
+        let v3 = check_report_coherence(&single_chain_report(ch));
+        assert_eq!(v3.len(), 1);
+        assert_eq!(
+            v3[0].kind,
+            CoherenceViolationKind::CropSpanFrameAccountingMismatch
+        );
     }
 }

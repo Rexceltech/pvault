@@ -193,13 +193,78 @@ pub enum BatchParentPolicy<'a> {
     ForcedVariantParent(&'a [Residue]),
 }
 
+/// Policy controlling Durbin et al. (1998) deletion run scoring in batch construct ranking
+/// (`RW-3`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct BatchDeletionPolicy {
+    /// Optional parent folded-core centroid column interval `(core_first_col, core_last_col)`
+    /// (`0-based` inclusive). Terminal deletion runs strictly outside this interval are attenuated
+    /// via [`attenuate_terminal_idr_deletion`]; internal deletions and core-overlapping terminal
+    /// deletions pay 100% unattenuated Durbin HMM log-odds penalty.
+    pub parent_folded_core_cols: Option<(usize, usize)>,
+}
+
+/// Result of peeling non-homologous synthetic terminal tags/protease cassettes from a construct.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct TerminalCassetteStripResult<'a> {
+    pub slice: &'a [Residue],
+    pub offset0: usize,
+    pub stripped_n_cassette: bool,
+    pub stripped_c_cassette: bool,
+}
+
+/// Smooth, strictly monotonic rational attenuation for terminal deletions strictly outside the
+/// parent's folded core (`RW-3`):
+///
+/// $$f(p) = \frac{0.10 \cdot p}{1 + \frac{0.10 \cdot |p|}{0.45}} \in (-0.45, 0.0]$$
+///
+/// Guarantees $f(0) = 0$, $f'(0) = 0.10$, strict monotonicity for all $p < 0$, and keeps both
+/// single-terminus (`> -0.45`) and simultaneous N+C (`> -0.90`) terminal IDR crops strictly
+/// inside [`MutationalEffectClass::NearlyNeutral`] ($\Delta E \ge -1.0$).
+#[inline]
+#[must_use]
+pub fn attenuate_terminal_idr_deletion(raw_penalty: f32) -> f32 {
+    const SMALL_SIGNAL_SLOPE: f32 = 0.10;
+    const ASYMPTOTE_ABS: f32 = 0.45;
+    if !raw_penalty.is_finite() || raw_penalty >= 0.0 {
+        return 0.0;
+    }
+    let scaled = SMALL_SIGNAL_SLOPE * raw_penalty;
+    scaled / (1.0 + scaled.abs() / ASYMPTOTE_ABS)
+}
+
+/// Canonical single source of truth for scoring a deletion run `[scored_start..=scored_end]`
+/// within `env_bounds = (env_lo, env_hi)` under `policy` (`RW-3`).
+#[must_use]
+pub fn score_batch_deletion_run_with_policy(
+    profiles: &[ColumnIndelProfile],
+    scored_start: usize,
+    scored_end: usize,
+    env_bounds: (usize, usize),
+    policy: BatchDeletionPolicy,
+) -> f32 {
+    let raw = score_deletion_run(profiles, scored_start, scored_end);
+    let Some((core_lo, core_hi)) = policy.parent_folded_core_cols else {
+        return raw;
+    };
+    let (env_lo, env_hi) = env_bounds;
+    let is_outside_n = scored_start == env_lo && scored_end < core_lo;
+    let is_outside_c = scored_end == env_hi && scored_start > core_hi;
+    if is_outside_n || is_outside_c {
+        attenuate_terminal_idr_deletion(raw)
+    } else {
+        raw
+    }
+}
+
 /// Cohesive domain options for [`HoistedClusterEpistasisTable::evaluate_construct_batch_with_options`]
-/// (`INV-W3A-3`, `INV-MPNN-WAVE2-ENSEMBLE-MATH-4`).
+/// (`INV-W3A-3`, `INV-MPNN-WAVE2-ENSEMBLE-MATH-4`, `RW-3`).
 #[derive(Copy, Clone, Debug, Default)]
 pub struct BatchEvalOptions<'a> {
     pub parent_policy: BatchParentPolicy<'a>,
     pub reference_envelope: Option<(usize, usize)>,
     pub mpnn_context: Option<BatchMpnnContext<'a>>,
+    pub parent_folded_core_cols: Option<(usize, usize)>,
 }
 
 /// Ranked candidate construct entry in a hoisted batch leaderboard (`RM-43`, `INV-W3A-3`).
@@ -1085,9 +1150,17 @@ impl BatchOutlierClass {
 #[derive(Copy, Clone)]
 struct BatchCandidateEvalCtx<'a> {
     scope: DeletionFrameScope,
+    deletion_policy: BatchDeletionPolicy,
     min_aligned_cols: u16,
     validated_parent: Option<&'a EvaluatedBatchParent>,
     mpnn_context: Option<BatchMpnnContext<'a>>,
+}
+
+#[derive(Copy, Clone, Default)]
+struct InitiatorMetNormalization {
+    enabled: bool,
+    initiator_col: usize,
+    ref_initiator_aa: Option<Residue>,
 }
 
 struct EvaluatedBatchCandidate {
@@ -2126,6 +2199,7 @@ impl HoistedClusterEpistasisTable {
                 parent_policy: BatchParentPolicy::Auto,
                 reference_envelope,
                 mpnn_context: None,
+                parent_folded_core_cols: None,
             },
         )
     }
@@ -2177,8 +2251,12 @@ impl HoistedClusterEpistasisTable {
         let min_aligned_cols = min_batch_aligned_cols(ref_span_len);
         let parent_ref = validated_parent.as_ref();
 
+        let deletion_policy = BatchDeletionPolicy {
+            parent_folded_core_cols: opts.parent_folded_core_cols,
+        };
         let batch_ctx = BatchCandidateEvalCtx {
             scope,
+            deletion_policy,
             min_aligned_cols,
             validated_parent: parent_ref,
             mpnn_context: opts.mpnn_context,
@@ -2248,12 +2326,24 @@ impl HoistedClusterEpistasisTable {
             }
             _ => DeletionFrameScope::Global,
         };
-        let (scored_slice, cassette_offset) =
-            strip_non_homologous_terminal_cassette(parent_residues, &self.centroid_residues);
-        let (scan, at_col) = self.scan_construct_mutations_with_columns(
-            scored_slice,
+        let stripped = strip_non_homologous_terminal_cassette_detailed(
+            parent_residues,
+            &self.centroid_residues,
+        );
+        let deletion_policy = BatchDeletionPolicy {
+            parent_folded_core_cols: opts.parent_folded_core_cols,
+        };
+        let initiator_norm = InitiatorMetNormalization {
+            enabled: stripped.stripped_n_cassette,
+            initiator_col: 0,
+            ref_initiator_aa: self.centroid_residues.first().copied(),
+        };
+        let (scan, at_col) = self.scan_construct_mutations_with_columns_and_policy(
+            stripped.slice,
             preliminary_scope,
-            cassette_offset,
+            stripped.offset0,
+            deletion_policy,
+            initiator_norm,
         );
         let is_clade_valid = scan.aligned_positions >= min_aligned_cols_global
             && scan.aligned_pct_id() >= MIN_BATCH_PARENT_CLADE_BRIDGE_PCT;
@@ -2389,10 +2479,27 @@ impl HoistedClusterEpistasisTable {
                 top_defect: "NUCLEOTIDE_LIKE".to_string(),
             };
         }
-        let (scored_slice, cassette_offset) =
-            strip_non_homologous_terminal_cassette(residues, &self.centroid_residues);
-        let (scan, at_col) =
-            self.scan_construct_mutations_with_columns(scored_slice, scope, cassette_offset);
+        let stripped =
+            strip_non_homologous_terminal_cassette_detailed(residues, &self.centroid_residues);
+        let initiator_col = validated_parent
+            .and_then(|parent| parent.at_col.iter().position(Option::is_some))
+            .unwrap_or(0);
+        let ref_initiator_aa = match validated_parent {
+            Some(parent) => parent.at_col.get(initiator_col).copied().flatten(),
+            None => self.centroid_residues.get(initiator_col).copied(),
+        };
+        let initiator_norm = InitiatorMetNormalization {
+            enabled: stripped.stripped_n_cassette,
+            initiator_col,
+            ref_initiator_aa,
+        };
+        let (scan, at_col) = self.scan_construct_mutations_with_columns_and_policy(
+            stripped.slice,
+            scope,
+            stripped.offset0,
+            ctx.deletion_policy,
+            initiator_norm,
+        );
         let clade_pct_id = scan.aligned_pct_id();
         let parent_pct_id = validated_parent
             .map(|parent| aligned_column_pairwise_identity_pct(&at_col, &parent.at_col));
@@ -2602,6 +2709,7 @@ impl HoistedClusterEpistasisTable {
                         parent_policy: BatchParentPolicy::ContextualParent(base),
                         reference_envelope: self.aligned_centroid_envelope(base),
                         mpnn_context: None,
+                        parent_folded_core_cols: None,
                     },
                     None => BatchEvalOptions::default(),
                 };
@@ -2644,11 +2752,13 @@ impl HoistedClusterEpistasisTable {
         self.scan_construct_mutations_with_scope_and_offset(construct_residues, scope, 0)
     }
 
-    fn scan_construct_mutations_with_columns(
+    fn scan_construct_mutations_with_columns_and_policy(
         &self,
         construct_residues: &[Residue],
         scope: DeletionFrameScope,
         construct_offset_0based: usize,
+        deletion_policy: BatchDeletionPolicy,
+        initiator_norm: InitiatorMetNormalization,
     ) -> (MutatedSitesScan, Vec<Option<Residue>>) {
         let proj = FrameProjection::<Construct, CentroidCol>::build(
             construct_residues,
@@ -2681,8 +2791,8 @@ impl HoistedClusterEpistasisTable {
             return (scan, at_col);
         }
         let ProjectedConstructColumns {
-            residues_at_col,
-            construct_pos_at_col,
+            mut residues_at_col,
+            mut construct_pos_at_col,
             insertions,
         } = extract_projected_columns_and_insertions(
             &proj,
@@ -2690,11 +2800,25 @@ impl HoistedClusterEpistasisTable {
             c_len,
             construct_offset_0based,
         );
-        let scan = self.collect_mutated_sites_with_positions_and_scope(
+        if initiator_norm.enabled
+            && initiator_norm.ref_initiator_aa == Some(Residue::M)
+            && initiator_norm.initiator_col < c_len
+            && residues_at_col[initiator_norm.initiator_col].is_none()
+            && residues_at_col
+                .get(initiator_norm.initiator_col + 1)
+                .is_some_and(Option::is_some)
+        {
+            residues_at_col[initiator_norm.initiator_col] = Some(Residue::M);
+            if let Some(slot) = construct_pos_at_col.get_mut(initiator_norm.initiator_col) {
+                *slot = construct_pos1_from_offset(construct_offset_0based, 0);
+            }
+        }
+        let scan = self.collect_mutated_sites_with_positions_scope_and_policy(
             &residues_at_col,
             Some(&construct_pos_at_col),
             &insertions,
             scope,
+            deletion_policy,
         );
         (scan, residues_at_col)
     }
@@ -2838,8 +2962,31 @@ impl HoistedClusterEpistasisTable {
         insertions: &[IndelRunSpan],
         scope: DeletionFrameScope,
     ) -> MutatedSitesScan {
+        self.collect_mutated_sites_with_positions_scope_and_policy(
+            construct_at_col,
+            construct_pos_at_col,
+            insertions,
+            scope,
+            BatchDeletionPolicy::default(),
+        )
+    }
+
+    fn collect_mutated_sites_with_positions_scope_and_policy(
+        &self,
+        construct_at_col: &[Option<Residue>],
+        construct_pos_at_col: Option<&[Option<ConstructPos1>]>,
+        insertions: &[IndelRunSpan],
+        scope: DeletionFrameScope,
+        deletion_policy: BatchDeletionPolicy,
+    ) -> MutatedSitesScan {
         let mut scan = self.collect_aligned_substitutions(construct_at_col, construct_pos_at_col);
-        self.accumulate_deletion_runs(construct_at_col, construct_pos_at_col, scope, &mut scan);
+        self.accumulate_deletion_runs(
+            construct_at_col,
+            construct_pos_at_col,
+            scope,
+            deletion_policy,
+            &mut scan,
+        );
         self.accumulate_internal_insertions(insertions, &mut scan);
         rank_and_cap_mutated_sites(&mut scan.sites);
         scan
@@ -2927,6 +3074,7 @@ impl HoistedClusterEpistasisTable {
         construct_at_col: &[Option<Residue>],
         construct_pos_at_col: Option<&[Option<ConstructPos1>]>,
         scope: DeletionFrameScope,
+        deletion_policy: BatchDeletionPolicy,
         scan: &mut MutatedSitesScan,
     ) {
         let c_len = self
@@ -2952,6 +3100,7 @@ impl HoistedClusterEpistasisTable {
                 Some((ref_first.min(c_len - 1), ref_last.min(c_len - 1)))
             }
         };
+        let active_env = glocal_bounds.unwrap_or((0, c_len - 1));
 
         let mut col = 0usize;
         while col < c_len {
@@ -2973,7 +3122,13 @@ impl HoistedClusterEpistasisTable {
                 }
                 None => (run_start, run_end),
             };
-            let penalty = score_deletion_run(&self.col_indel_profile, scored_start, scored_end);
+            let penalty = score_batch_deletion_run_with_policy(
+                &self.col_indel_profile,
+                scored_start,
+                scored_end,
+                active_env,
+                deletion_policy,
+            );
             scan.delta_e_indep += penalty;
 
             if let Some((first, last)) = first_aligned_col.zip(last_aligned_col)
@@ -4077,6 +4232,17 @@ fn rank_and_cap_mutated_sites(sites: &mut Vec<ProjectedMutatedSite>) {
 /// (e.g., `His6-TEV`, `His6-3C`, `His6-SUMO`, `His6-MBP-TEV`, `C-term Strep-II`) from a batch
 /// candidate prior to centroid projection (`INV-D2-GLOCAL-HMM-AND-CORE-DEL-7`, `INV-W3A-2`,
 /// `INV-BATCH-TAG-PEEL-1`), returning `(stripped_slice, construct_offset_0based)`.
+#[must_use]
+pub fn strip_non_homologous_terminal_cassette<'a>(
+    residues: &'a [Residue],
+    centroid: &[Residue],
+) -> (&'a [Residue], usize) {
+    let res = strip_non_homologous_terminal_cassette_detailed(residues, centroid);
+    (res.slice, res.offset0)
+}
+
+/// Detailed terminal cassette peeling returning both the cargo slice/offset and explicit flags
+/// indicating whether an N-terminal or C-terminal synthetic cassette was stripped (`RW-3`).
 ///
 /// - Built-in large fusions and un-proteased bare affinity runs are stripped **only** when the
 ///   overhang is non-homologous (`< 60%` exact identity) to the centroid's corresponding terminus,
@@ -4086,16 +4252,23 @@ fn rank_and_cap_mutated_sites(sites: &mut Vec<ProjectedMutatedSite>) {
 ///   unconditionally so a PDB-contaminated cluster centroid carrying an engineered tag never
 ///   penalizes tagged vs. untagged WT constructs in parent-anchored or cold-batch mode.
 #[must_use]
-pub fn strip_non_homologous_terminal_cassette<'a>(
+pub fn strip_non_homologous_terminal_cassette_detailed<'a>(
     residues: &'a [Residue],
     centroid: &[Residue],
-) -> (&'a [Residue], usize) {
+) -> TerminalCassetteStripResult<'a> {
     const MIN_CORE_AFTER_STRIP: usize = 15;
     if residues.len() <= MIN_CORE_AFTER_STRIP || centroid.is_empty() {
-        return (residues, 0);
+        return TerminalCassetteStripResult {
+            slice: residues,
+            offset0: 0,
+            stripped_n_cassette: false,
+            stripped_c_cassette: false,
+        };
     }
     let mut slice = residues;
     let mut offset0 = 0usize;
+    let mut stripped_n_cassette = false;
+    let mut stripped_c_cassette = false;
 
     // Step A: Built-in large solubility fusions (His6-SUMO, His6-MBP-TEV, GST, Trx, NusA, GB1)
     // guarded by centroid terminus non-homology so native fusion-homolog families stay intact.
@@ -4135,6 +4308,11 @@ pub fn strip_non_homologous_terminal_cassette<'a>(
         {
             slice = &slice[s0..e0];
             offset0 = offset0.saturating_add(s0);
+            if is_n_term {
+                stripped_n_cassette = true;
+            } else {
+                stripped_c_cassette = true;
+            }
         }
     }
 
@@ -4144,7 +4322,12 @@ pub fn strip_non_homologous_terminal_cassette<'a>(
     let mut s0 = cassette.n_synthetic_end.min(slice.len());
     let mut e0 = cassette.c_synthetic_start.min(slice.len()).max(s0);
     if s0 == 0 && e0 == slice.len() {
-        return (slice, offset0);
+        return TerminalCassetteStripResult {
+            slice,
+            offset0,
+            stripped_n_cassette,
+            stripped_c_cassette,
+        };
     }
     if s0 > 0
         && !cassette.n_protease.is_cleavable()
@@ -4159,9 +4342,25 @@ pub fn strip_non_homologous_terminal_cassette<'a>(
         e0 = slice.len();
     }
     if e0.saturating_sub(s0) >= MIN_CORE_AFTER_STRIP && (s0 > 0 || e0 < slice.len()) {
-        (&slice[s0..e0], offset0.saturating_add(s0))
+        if s0 > 0 {
+            stripped_n_cassette = true;
+        }
+        if e0 < slice.len() {
+            stripped_c_cassette = true;
+        }
+        TerminalCassetteStripResult {
+            slice: &slice[s0..e0],
+            offset0: offset0.saturating_add(s0),
+            stripped_n_cassette,
+            stripped_c_cassette,
+        }
     } else {
-        (slice, offset0)
+        TerminalCassetteStripResult {
+            slice,
+            offset0,
+            stripped_n_cassette,
+            stripped_c_cassette,
+        }
     }
 }
 
@@ -4205,6 +4404,45 @@ fn aligned_column_pairwise_identity_pct(a: &[Option<Residue>], b: &[Option<Resid
         }
     }
     pct_id_from_counts(shared_matches, union_cols)
+}
+
+/// Computes pairwise identity percentage over the shared aligned overlap `[shared_lo..=shared_hi]`
+/// including internal non-terminal indels while excluding clean N-/C-terminal truncations
+/// (`RW-3`). Used by `resolve_batch_mode_and_anchor` so parent truncation panels (e.g.,
+/// `KRAS 1-169`, `p53 DBD 94-312`) remain in `BatchRankingMode::ParentAnchored`, while divergent
+/// orthologs (`< 90%` shared+internal identity) route cleanly to `DivergentOrtholog`.
+#[inline]
+#[must_use]
+fn shared_and_internal_pairwise_identity_pct(a: &[Option<Residue>], b: &[Option<Residue>]) -> f32 {
+    let len = a.len().min(b.len());
+    let mut shared_lo: Option<usize> = None;
+    let mut shared_hi = 0usize;
+    for i in 0..len {
+        if a[i].is_some() && b[i].is_some() {
+            shared_lo.get_or_insert(i);
+            shared_hi = i;
+        }
+    }
+    let Some(lo) = shared_lo else {
+        return 0.0;
+    };
+    let mut shared_matches = 0usize;
+    let mut internal_union = 0usize;
+    for i in lo..=shared_hi {
+        match (a[i], b[i]) {
+            (Some(ra), Some(rb)) => {
+                internal_union += 1;
+                if ra == rb {
+                    shared_matches += 1;
+                }
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                internal_union += 1;
+            }
+            (None, None) => {}
+        }
+    }
+    pct_id_from_counts(shared_matches, internal_union)
 }
 
 fn aligned_median_anchor(candidates: &[EvaluatedBatchCandidate]) -> Option<(f32, f32)> {
@@ -4300,7 +4538,7 @@ fn resolve_batch_mode_and_anchor(
                 .iter()
                 .filter(|c| !c.is_unaligned_outlier)
                 .all(|c| {
-                    aligned_column_pairwise_identity_pct(&c.at_col, &parent.at_col)
+                    shared_and_internal_pairwise_identity_pct(&c.at_col, &parent.at_col)
                         >= MIN_BATCH_PARENT_IDENTITY_PCT
                 });
             if all_near_parent {
@@ -4328,7 +4566,7 @@ fn resolve_batch_mode_and_anchor(
                         .iter()
                         .filter(|c| !c.is_unaligned_outlier)
                         .all(|c| {
-                            aligned_column_pairwise_identity_pct(&c.at_col, &first.at_col)
+                            shared_and_internal_pairwise_identity_pct(&c.at_col, &first.at_col)
                                 >= MIN_BATCH_PARENT_IDENTITY_PCT
                         });
                 if all_near_first {

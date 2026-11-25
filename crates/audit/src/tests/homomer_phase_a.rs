@@ -597,7 +597,7 @@ fn build_phase_a_homomer_class_test_report(
         )
         .expect("clusters");
     let partition =
-        crate::sibling_assembly::SubunitEquivalencePartition::from_parsed_chains(&parsed.chains);
+        crate::sibling_assembly::SequenceEquivalencePartition::from_parsed_chains(&parsed.chains);
     let empty_hits = pvault_query::service::colabfold::ChainStructuralHitCsr::default();
     let mut spines = crate::AuditSvc(svc).precompute_chain_spines(
         &crate::chain_eval::AssemblyInterfaceMaskInput {
@@ -640,6 +640,7 @@ fn build_phase_a_homomer_class_test_report(
         &core_in,
         &crate::AuditChainsEvalContext {
             partition: &partition,
+            cargo_partition: &partition,
             chain_spines: &spines,
             paired_tax_ids: &[],
             stoichiometry: crate::chain_eval::ComplexStoichiometryKind::Homomer,
@@ -875,7 +876,7 @@ fn eval_test_spines(
         )
         .expect("clusters");
     let partition =
-        crate::sibling_assembly::SubunitEquivalencePartition::from_parsed_chains(&parsed.chains);
+        crate::sibling_assembly::SequenceEquivalencePartition::from_parsed_chains(&parsed.chains);
     let empty_hits = pvault_query::service::colabfold::ChainStructuralHitCsr::default();
     let spines = crate::AuditSvc(svc).precompute_chain_spines(
         &crate::chain_eval::AssemblyInterfaceMaskInput {

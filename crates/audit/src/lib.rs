@@ -84,10 +84,11 @@ use pvault_core::biophysics::{
     signal_peptide_cleavage_pos,
 };
 use pvault_core::epistasis::{
-    BatchRankingMode, ColumnIndelProfile, ConstructBatchRankEntry, HMM_PRIOR_II, HMM_PRIOR_IM,
+    BatchDeletionPolicy, BatchRankingMode, ConstructBatchRankEntry, HMM_PRIOR_II, HMM_PRIOR_IM,
     HMM_PRIOR_MI, HMM_TRANS_DIRICHLET_BETA, MIN_BATCH_PARENT_CLADE_BRIDGE_PCT,
     NON_GAP_BITMASK_SLOT, SAMPLED_ROW_BITMASK_WORDS, SampledRowBitmask,
-    parse_labeled_construct_sequence_tolerant, strip_non_homologous_terminal_cassette,
+    parse_labeled_construct_sequence_tolerant, score_batch_deletion_run_with_policy,
+    strip_non_homologous_terminal_cassette_detailed,
 };
 use pvault_core::search::HomologSearchPassMode;
 use pvault_core::types::{
@@ -112,7 +113,9 @@ use pvault_query::service::colabfold::{
 use pvault_query::service::{ConstructRescueReportDto, VaultGroup, VaultService};
 use pvault_storage::backend::VaultStorage;
 use roaring::RoaringBitmap;
-use sibling_assembly::SubunitEquivalencePartition;
+use sibling_assembly::{
+    SequenceEquivalencePartition, SubunitEquivalenceClass, SubunitEquivalencePartition,
+};
 
 /// Combined `ColabFold` MSA/template archive bundle and pre-flight complex viability audit.
 #[derive(Clone, Debug)]
@@ -1327,6 +1330,25 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     }
 }
 
+fn group_members_by_exact_cargo(
+    active_members: &[usize],
+    cargo_chains: &[ParsedFastaChain],
+) -> Vec<(usize, Vec<usize>)> {
+    let mut exact_subgroups: Vec<(usize, Vec<usize>)> = Vec::new();
+    for &m in active_members {
+        let seq = cargo_chains[m].residues.as_slice();
+        if let Some((_, members)) = exact_subgroups
+            .iter_mut()
+            .find(|(rep, _)| cargo_chains[*rep].residues.as_slice() == seq)
+        {
+            members.push(m);
+        } else {
+            exact_subgroups.push((m, vec![m]));
+        }
+    }
+    exact_subgroups
+}
+
 fn merge_pooled_p3d_hits(
     base: &mut Vec<pvault_storage::p3d::P3dStructuralSearchHitDto>,
     extras: Vec<pvault_storage::p3d::P3dStructuralSearchHitDto>,
@@ -1369,7 +1391,8 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             prepared.iter().map(|p| p.execution_mode).collect();
         let valid_protein_count = chain_modes.iter().filter(|m| m.is_valid_protein()).count();
         let is_multimer = valid_protein_count >= 2;
-        let cargo_partition = SubunitEquivalencePartition::from_parsed_chains(cargo_chains);
+        let cargo_partition =
+            SubunitEquivalencePartition::from_prepared_chains(prepared).cargo_core_classes;
         let mut hit_slots: Vec<Vec<pvault_storage::p3d::P3dStructuralSearchHitDto>> =
             vec![Vec::new(); n];
 
@@ -1383,46 +1406,55 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                         && !is_low_complexity_sequence(&cargo_chains[idx].residues)
                 })
                 .collect();
-            let Some(&rep_idx) = active_members.first() else {
+            if active_members.is_empty() {
                 continue;
-            };
-            let rep_chain = &cargo_chains[rep_idx];
+            }
             if class.is_multi_copy() {
-                // INV-SEAM-5: evaluate multi-copy classes sequence-only ONCE and deterministically
-                // pool any verified member-header `.p3d` chain hits across ALL class members so
-                // per-copy FASTA headers (`11AS_A` vs `12AS_A`) produce identical, permutation-
-                // invariant novelty hit sets.
-                let mut pooled_hits = self.resolve_audit_p3d_novelty_hits(
-                    p3d,
-                    "",
-                    &rep_chain.residues,
-                    primary_clusters.hits_for_chain(rep_idx),
-                    is_multimer,
-                );
+                // INV-SEAM-5 / RW-13: pool member-header `.p3d` chain IDs deterministically across
+                // ALL active members of the `cargo_core_class`, then evaluate per exact distinct
+                // `cargo_chain.residues` sub-group so 1-aa `Met1`-delta copies never share
+                // mismatched-length `query_span` coordinates while staying permutation-invariant.
                 let mut member_header_cids: Vec<pvault_core::types::P3dChainId> = Vec::new();
                 for &m in &active_members {
                     if let Some(tok) = cargo_chains[m].header.split_ascii_whitespace().next()
                         && let Some(cid) = p3d.resolve_primary_chain_id_for_selector(tok)
-                        && !pooled_hits.iter().any(|h| h.chain_id == cid.get())
                     {
                         member_header_cids.push(cid);
                     }
                 }
-                if !member_header_cids.is_empty() {
-                    member_header_cids.sort_unstable_by_key(|c| c.get());
-                    member_header_cids.dedup();
-                    let extra = p3d.evaluate_direct_template_candidates_with_3di(
-                        &rep_chain.residues,
-                        None,
-                        &member_header_cids,
+                member_header_cids.sort_unstable_by_key(|c| c.get());
+                member_header_cids.dedup();
+                let exact_subgroups = group_members_by_exact_cargo(&active_members, cargo_chains);
+                for (sub_rep_idx, sub_members) in exact_subgroups {
+                    let rep_residues = &cargo_chains[sub_rep_idx].residues;
+                    let mut pooled_hits = self.resolve_audit_p3d_novelty_hits(
+                        p3d,
+                        "",
+                        rep_residues,
+                        primary_clusters.hits_for_chain(sub_rep_idx),
+                        is_multimer,
                     );
-                    merge_pooled_p3d_hits(&mut pooled_hits, extra);
+                    let missing_cids: Vec<pvault_core::types::P3dChainId> = member_header_cids
+                        .iter()
+                        .copied()
+                        .filter(|cid| !pooled_hits.iter().any(|h| h.chain_id == cid.get()))
+                        .collect();
+                    if !missing_cids.is_empty() {
+                        let extra = p3d.evaluate_direct_template_candidates_with_3di(
+                            rep_residues,
+                            None,
+                            &missing_cids,
+                        );
+                        merge_pooled_p3d_hits(&mut pooled_hits, extra);
+                    }
+                    for &m in sub_members.iter().skip(1) {
+                        hit_slots[m].clone_from(&pooled_hits);
+                    }
+                    hit_slots[sub_rep_idx] = pooled_hits;
                 }
-                for &m in active_members.iter().skip(1) {
-                    hit_slots[m].clone_from(&pooled_hits);
-                }
-                hit_slots[rep_idx] = pooled_hits;
             } else {
+                let rep_idx = active_members[0];
+                let rep_chain = &cargo_chains[rep_idx];
                 let q_id = rep_chain
                     .header
                     .split_ascii_whitespace()
@@ -1475,7 +1507,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             return None;
         }
         let unique_valid_orig_indices: Vec<usize> = if valid_indices.len() == chains.len() {
-            let partition = SubunitEquivalencePartition::from_parsed_chains(chains);
+            let partition = SequenceEquivalencePartition::from_cargo_chains(chains);
             if partition.is_pure_homomer() {
                 return None;
             }
@@ -1485,7 +1517,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 .iter()
                 .map(|&idx| chains[idx].clone())
                 .collect();
-            let partition = SubunitEquivalencePartition::from_parsed_chains(&valid_chains);
+            let partition = SequenceEquivalencePartition::from_cargo_chains(&valid_chains);
             if partition.is_pure_homomer() {
                 return None;
             }
@@ -1523,7 +1555,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         eval_chains: &[ParsedFastaChain],
         chain_modes: &[ChainAuditExecutionMode],
         valid_indices: &[usize],
-        valid_partition: &SubunitEquivalencePartition,
+        valid_partition: &SequenceEquivalencePartition,
         shared_pdb_assemblies: &[SharedPdbAssemblyDto],
     ) -> Option<MultimerPairingWithTaxa> {
         let rep_orig_indices: Vec<usize> = valid_partition
@@ -1684,7 +1716,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         eval_chains: &[ParsedFastaChain],
         chain_modes: &[ChainAuditExecutionMode],
         valid_indices: &[usize],
-        valid_partition: &SubunitEquivalencePartition,
+        valid_partition: &SequenceEquivalencePartition,
         shared_pdb_assemblies: &[SharedPdbAssemblyDto],
     ) -> (Option<MultimerPairingSummary>, Vec<TaxId>) {
         if valid_indices.len() < 2 || valid_partition.unique_count() < 2 {
@@ -2057,7 +2089,8 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             }
         }
 
-        let cargo_partition = SubunitEquivalencePartition::from_parsed_chains(cargo_chains);
+        let cargo_partition =
+            SubunitEquivalencePartition::from_prepared_chains(prepared).cargo_core_classes;
         let mut hit_slots: Vec<Vec<pvault_query::reader::TransitiveClusterHit>> =
             vec![Vec::new(); n];
         let mut exact_member_anchors: Vec<Option<ExactMemberAnchor>> = vec![None; n];
@@ -2069,49 +2102,52 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 .copied()
                 .filter(|&idx| prepared[idx].execution_mode == ChainAuditExecutionMode::FullProtein)
                 .collect();
-            let Some(&rep_idx) = active_members.first() else {
+            if active_members.is_empty() {
                 continue;
-            };
-            // INV-SEAM-5: evaluate multi-copy classes ONCE without per-copy FASTA header
-            // promotion so copies with differing headers (e.g. `>11AS_A` / `>12AS_A`) receive
-            // identical, permutation-invariant cluster hits and exact-member anchors.
-            let (search_forced_cid, promote_primary_cid) = if class.is_multi_copy() {
-                (None, None)
-            } else {
-                self.resolve_chain_search_key(
-                    rep_idx,
-                    is_monomer,
-                    &cargo_chains[rep_idx],
-                    explicit_cid,
-                    seeded_unique_member_sid,
-                )
-            };
+            }
+            let is_multi_copy = class.is_multi_copy();
             // INV-SEAM-5: preserve multi-copy permutation invariance by only enabling blocked
             // P1'==Pro scar probing when ALL active copies in the equivalence class carry that scar.
             let all_blocked_scar = active_members
                 .iter()
                 .all(|&m| prepared[m].blocked_n_p1_prime_scar);
-            let (raw_hits, raw_anchor) = self.search_single_audit_chain_clusters(
-                &cargo_chains[rep_idx].residues,
-                all_blocked_scar,
-                search_forced_cid,
-                promote_primary_cid,
-                pass_mode,
-                candidate_seqs,
-            );
-            for &m in &active_members {
-                let prep = &prepared[m];
-                hit_slots[m] = rebase_cargo_hits_to_eval_frame(
-                    &raw_hits,
-                    prep.cargo_offset_in_eval,
-                    prep.eval_chain.residues.len(),
+            // RW-13: search once per exact distinct `cargo_chain.residues` sub-group so 1-aa
+            // `Met1`-delta members never drop hits during `rebase_cargo_hits_to_eval_frame`.
+            let exact_subgroups = group_members_by_exact_cargo(&active_members, cargo_chains);
+            for (sub_rep_idx, sub_members) in exact_subgroups {
+                let (search_forced_cid, promote_primary_cid) = if is_multi_copy {
+                    (None, None)
+                } else {
+                    self.resolve_chain_search_key(
+                        sub_rep_idx,
+                        is_monomer,
+                        &cargo_chains[sub_rep_idx],
+                        explicit_cid,
+                        seeded_unique_member_sid,
+                    )
+                };
+                let (raw_hits, raw_anchor) = self.search_single_audit_chain_clusters(
+                    &cargo_chains[sub_rep_idx].residues,
+                    all_blocked_scar,
+                    search_forced_cid,
+                    promote_primary_cid,
+                    pass_mode,
+                    candidate_seqs,
                 );
-                exact_member_anchors[m] = raw_anchor.map(|a| ExactMemberAnchor {
-                    seq_id: a.seq_id,
-                    match_frame: prep
-                        .cassette_strip_kind
-                        .compose_exact_match_frame(a.match_frame),
-                });
+                for &m in &sub_members {
+                    let prep = &prepared[m];
+                    hit_slots[m] = rebase_cargo_hits_to_eval_frame(
+                        &raw_hits,
+                        prep.cargo_offset_in_eval,
+                        prep.eval_chain.residues.len(),
+                    );
+                    exact_member_anchors[m] = raw_anchor.map(|a| ExactMemberAnchor {
+                        seq_id: a.seq_id,
+                        match_frame: prep
+                            .cassette_strip_kind
+                            .compose_exact_match_frame(a.match_frame),
+                    });
+                }
             }
         }
 
@@ -2172,7 +2208,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         let mut clusters = ChainClusterHitCsr::with_chain_capacity(parsed_chains.len());
         let mut exact_member_anchors: Vec<Option<ExactMemberAnchor>> =
             Vec::with_capacity(parsed_chains.len());
-        let partition = SubunitEquivalencePartition::from_parsed_chains(parsed_chains);
+        let partition = SequenceEquivalencePartition::from_parsed_chains(parsed_chains);
         let mut chain_search_keys: Vec<(Option<ClusterId>, Option<ClusterId>)> =
             Vec::with_capacity(parsed_chains.len());
         let is_monomer = parsed_chains.len() == 1;
@@ -2233,17 +2269,17 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
 struct ValidProteinSubsetSummary {
     valid_indices: Vec<usize>,
     all_chains_valid: bool,
-    valid_partition_owned: Option<SubunitEquivalencePartition>,
+    valid_partition_owned: Option<SequenceEquivalencePartition>,
     stoichiometry: ComplexStoichiometryKind,
 }
 
 impl ValidProteinSubsetSummary {
-    fn from_chains_and_modes(
-        parsed_chains: &[ParsedFastaChain],
+    fn from_prepared_and_modes(
+        prepared: &[PreparedChain],
         chain_modes: &[ChainAuditExecutionMode],
-        full_partition: &SubunitEquivalencePartition,
+        full_cargo_partition: &SequenceEquivalencePartition,
     ) -> Self {
-        let valid_indices: Vec<usize> = (0..parsed_chains.len())
+        let valid_indices: Vec<usize> = (0..prepared.len())
             .filter(|&idx| {
                 chain_modes
                     .get(idx)
@@ -2252,13 +2288,10 @@ impl ValidProteinSubsetSummary {
                     .is_valid_protein()
             })
             .collect();
-        let all_chains_valid = valid_indices.len() == parsed_chains.len();
+        let all_chains_valid = valid_indices.len() == prepared.len();
         let valid_partition_owned = (!all_chains_valid && !valid_indices.is_empty()).then(|| {
-            let valid_chains: Vec<ParsedFastaChain> = valid_indices
-                .iter()
-                .map(|&idx| parsed_chains[idx].clone())
-                .collect();
-            SubunitEquivalencePartition::from_parsed_chains(&valid_chains)
+            SubunitEquivalencePartition::from_prepared_subset(prepared, &valid_indices)
+                .cargo_core_classes
         });
         let valid_protein_count = valid_indices.len();
         let valid_unique_count = if valid_protein_count == 0 {
@@ -2266,7 +2299,7 @@ impl ValidProteinSubsetSummary {
         } else {
             valid_partition_owned
                 .as_ref()
-                .unwrap_or(full_partition)
+                .unwrap_or(full_cargo_partition)
                 .unique_count()
         };
         let stoichiometry = if valid_protein_count <= 1 {
@@ -2286,14 +2319,14 @@ impl ValidProteinSubsetSummary {
 
     fn partition<'a>(
         &'a self,
-        full_partition: &'a SubunitEquivalencePartition,
-    ) -> &'a SubunitEquivalencePartition {
+        full_partition: &'a SequenceEquivalencePartition,
+    ) -> &'a SequenceEquivalencePartition {
         self.valid_partition_owned
             .as_ref()
             .unwrap_or(full_partition)
     }
 
-    fn unique_count(&self, full_partition: &SubunitEquivalencePartition) -> usize {
+    fn unique_count(&self, full_partition: &SequenceEquivalencePartition) -> usize {
         if self.valid_indices.is_empty() {
             0
         } else {
@@ -2305,7 +2338,7 @@ impl ValidProteinSubsetSummary {
 struct ComplexEvalInputs<'a> {
     audit: &'a AuditCoreRequest<'a>,
     valid_subset: &'a ValidProteinSubsetSummary,
-    full_partition: &'a SubunitEquivalencePartition,
+    full_partition: &'a SequenceEquivalencePartition,
     effective_paired_counts: Option<MultimerPairingSummary>,
     chains: &'a [ChainViabilityDto],
 }
@@ -2415,6 +2448,9 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             .then(|| input.prepared.first())
             .flatten();
         let explicit_primary_cargo = primary_prepared.map(|p| p.cargo_chain.residues.as_slice());
+        let parent_folded_core_cargo_span = primary_prepared
+            .zip(primary_chain)
+            .and_then(|(p, c)| chain_eval::derive_parent_folded_core_cargo_span(p, c));
         let (dms_frame, cargo_cofactor_pocket_mask) = match primary_prepared {
             Some(p) => {
                 let (frame, mask) =
@@ -2428,6 +2464,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             BatchDmsResidues {
                 batch_ref: explicit_primary_cargo,
                 dms_frame,
+                parent_folded_core_cargo_span,
             },
             cargo_cofactor_pocket_mask,
             primary_hoisted,
@@ -2444,9 +2481,19 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 primary_hoisted.filter(|h| h.sampled_rows >= 2),
                 input.query.batch_construct_seqs,
             ) {
+                let parent_folded_core_cols = explicit_primary_cargo
+                    .zip(parent_folded_core_cargo_span)
+                    .and_then(|(parent, span)| {
+                        chain_eval::project_cargo_span_to_centroid_cols(
+                            parent,
+                            &h_table.centroid_residues,
+                            span,
+                        )
+                    });
                 reanchor_parent_anchored_top_defects(
                     h_table,
                     explicit_primary_cargo,
+                    parent_folded_core_cols,
                     seqs,
                     entries,
                 );
@@ -2482,8 +2529,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         self,
         input: &AuditCoreRequest<'_>,
         cargo_chains: &[ParsedFastaChain],
-        cargo_partition: &SubunitEquivalencePartition,
-        eval_partition: &SubunitEquivalencePartition,
+        cargo_partition: &SequenceEquivalencePartition,
         chain_modes: &[ChainAuditExecutionMode],
     ) -> (
         multimer::PdbNoveltyEvaluation,
@@ -2534,7 +2580,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 prepared: input.prepared,
                 shared_pdb_assemblies: &novelty_eval.shared_pdb_assemblies,
                 resolved_assembly_chains: &novelty_eval.resolved_assembly_chains,
-                partition: eval_partition,
+                partition: cargo_partition,
                 per_chain_hits: effective_hits.as_ref(),
                 template_catalog: Some(&template_catalog),
             },
@@ -2557,25 +2603,26 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         let mut primary_mpnn_handoff: Option<chain_eval::mpnn::PrimaryChainMpnnHandoff> = None;
 
         let partitions = PreparedAuditPartitions::from_prepared(input.prepared);
-        let valid_subset = ValidProteinSubsetSummary::from_chains_and_modes(
-            &partitions.eval_chains,
+        let cargo_classes = &partitions.partition.cargo_core_classes;
+        let expressed_classes = &partitions.partition.expressed_identity_classes;
+        let valid_subset = ValidProteinSubsetSummary::from_prepared_and_modes(
+            input.prepared,
             &partitions.chain_modes,
-            &partitions.eval_partition,
+            cargo_classes,
         );
 
         let (mut novelty_eval, chain_spines) = self.resolve_catalog_novelty_and_spines(
             &input,
             &partitions.cargo_chains,
-            &partitions.cargo_partition,
-            &partitions.eval_partition,
+            cargo_classes,
             &partitions.chain_modes,
         );
         let (effective_paired_counts, paired_tax_ids) = self.resolve_effective_pairing_and_taxa(
             &input,
-            &partitions.eval_chains,
+            &partitions.cargo_chains,
             &partitions.chain_modes,
             &valid_subset.valid_indices,
-            valid_subset.partition(&partitions.eval_partition),
+            valid_subset.partition(cargo_classes),
             &novelty_eval.shared_pdb_assemblies,
         );
         let mut diag_out = ReportDiagnosticOutputs {
@@ -2586,7 +2633,8 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         let primary_cofactor_pocket_mask = self.evaluate_all_audit_chains(
             &input,
             &AuditChainsEvalContext {
-                partition: &partitions.expressed_partition,
+                partition: expressed_classes,
+                cargo_partition: cargo_classes,
                 chain_spines: &chain_spines,
                 paired_tax_ids: &paired_tax_ids,
                 stoichiometry: valid_subset.stoichiometry,
@@ -2601,7 +2649,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             &ComplexEvalInputs {
                 audit: &input,
                 valid_subset: &valid_subset,
-                full_partition: &partitions.eval_partition,
+                full_partition: cargo_classes,
                 effective_paired_counts,
                 chains: &chains,
             },
@@ -2732,7 +2780,11 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                     .then_some(input.seeded_unique_member_sid)
                     .flatten(),
                 spine: &eval_ctx.chain_spines[rep_idx],
-                is_multi_copy_expressed_class: class.is_multi_copy(),
+                is_multi_copy_expressed_class: class.is_multi_copy()
+                    || eval_ctx
+                        .cargo_partition
+                        .class_for_chain(rep_idx)
+                        .is_some_and(SubunitEquivalenceClass::is_multi_copy),
             });
             if rep_idx == 0 {
                 if let Some((_, _, h_table)) = hoisted_opt {
@@ -2789,14 +2841,14 @@ struct P19GuardCtx<'a> {
     eval_chains: &'a [ParsedFastaChain],
     chain_modes: &'a [ChainAuditExecutionMode],
     valid_indices: &'a [usize],
-    valid_partition: &'a SubunitEquivalencePartition,
+    valid_partition: &'a SequenceEquivalencePartition,
     shared_pdb_assemblies: &'a [SharedPdbAssemblyDto],
 }
 
 fn collect_unique_orig_hits<'a>(
     clusters: &'a ChainClusterHitCsr,
     valid_indices: &[usize],
-    valid_partition: &SubunitEquivalencePartition,
+    valid_partition: &SequenceEquivalencePartition,
 ) -> Vec<&'a [pvault_query::reader::TransitiveClusterHit]> {
     valid_partition
         .unique_rep_indices
@@ -2805,47 +2857,36 @@ fn collect_unique_orig_hits<'a>(
         .collect()
 }
 
-/// Three explicit exact-sequence equivalence partitions (`INV-SEAM-5`,
-/// `INV-W2A-PARTITION-SEPARATION-4`, `INV-W4C-CARGO-NORM-1`):
-/// 1. `cargo_partition`: Phase A template catalog & Stage-5 novelty symmetry.
-/// 2. `eval_partition`: Phase C `PrecomputedChainSpine` & symmetric quaternary mask union.
-/// 3. `expressed_partition`: single full evaluation per class with bit-identical copy projection.
+/// Canonical two-tier equivalence partitions (`INV-SEAM-5`, `INV-W2A-PARTITION-SEPARATION-4`,
+/// `RW-13`):
+/// 1. `partition.cargo_core_classes`: Phase A template catalog, Stage-5 novelty, stoichiometry,
+///    multimer pairing, and symmetric cargo-aligned spine quaternary mask union.
+/// 2. `partition.expressed_identity_classes`: single full evaluation per identical expressed
+///    class with bit-identical `identical_to_chain_id` copy projection.
 struct PreparedAuditPartitions {
-    eval_chains: Vec<ParsedFastaChain>,
     cargo_chains: Vec<ParsedFastaChain>,
     chain_modes: Vec<ChainAuditExecutionMode>,
-    cargo_partition: SubunitEquivalencePartition,
-    eval_partition: SubunitEquivalencePartition,
-    expressed_partition: SubunitEquivalencePartition,
+    partition: SubunitEquivalencePartition,
 }
 
 impl PreparedAuditPartitions {
     fn from_prepared(prepared: &[PreparedChain]) -> Self {
-        let expressed_chains: Vec<ParsedFastaChain> =
-            prepared.iter().map(|p| p.expressed_chain.clone()).collect();
-        let eval_chains: Vec<ParsedFastaChain> =
-            prepared.iter().map(|p| p.eval_chain.clone()).collect();
         let cargo_chains: Vec<ParsedFastaChain> =
             prepared.iter().map(|p| p.cargo_chain.clone()).collect();
         let chain_modes: Vec<ChainAuditExecutionMode> =
             prepared.iter().map(|p| p.execution_mode).collect();
-        let cargo_partition = SubunitEquivalencePartition::from_parsed_chains(&cargo_chains);
-        let eval_partition = SubunitEquivalencePartition::from_parsed_chains(&eval_chains);
-        let expressed_partition =
-            SubunitEquivalencePartition::from_parsed_chains(&expressed_chains);
+        let partition = SubunitEquivalencePartition::from_prepared_chains(prepared);
         Self {
-            eval_chains,
             cargo_chains,
             chain_modes,
-            cargo_partition,
-            eval_partition,
-            expressed_partition,
+            partition,
         }
     }
 }
 
 pub(crate) struct AuditChainsEvalContext<'a> {
-    pub(crate) partition: &'a SubunitEquivalencePartition,
+    pub(crate) partition: &'a SequenceEquivalencePartition,
+    pub(crate) cargo_partition: &'a SequenceEquivalencePartition,
     pub(crate) chain_spines: &'a [chain_eval::PrecomputedChainSpine],
     pub(crate) paired_tax_ids: &'a [TaxId],
     pub(crate) stoichiometry: ComplexStoichiometryKind,
@@ -2932,6 +2973,8 @@ struct BatchSeqProjection {
     insertions_by_span: std::collections::BTreeMap<(usize, usize), u16>,
     aligned_positions: u16,
     exact_matches: u16,
+    cassette_offset: usize,
+    stripped_n_cassette: bool,
 }
 
 impl BatchSeqProjection {
@@ -2941,6 +2984,34 @@ impl BatchSeqProjection {
             0.0
         } else {
             f32::from(self.exact_matches) * 100.0 / f32::from(self.aligned_positions)
+        }
+    }
+
+    #[inline]
+    fn aligned_envelope(&self) -> Option<(usize, usize)> {
+        let first = self.at_col.iter().position(Option::is_some)?;
+        let last = self.at_col.iter().rposition(Option::is_some)?;
+        Some((first, last))
+    }
+
+    /// Normalizes a single missing initiator `Met1` column after canonical N-terminal synthetic
+    /// tag/protease cassette peeling (`RW-3`), matching `evaluator.rs` in lockstep.
+    fn normalize_stripped_initiator_met(
+        &mut self,
+        initiator_col: usize,
+        ref_initiator_aa: Option<Residue>,
+    ) {
+        if self.stripped_n_cassette
+            && ref_initiator_aa == Some(Residue::M)
+            && self.at_col.get(initiator_col).is_some_and(Option::is_none)
+            && self
+                .at_col
+                .get(initiator_col.saturating_add(1))
+                .is_some_and(Option::is_some)
+        {
+            self.at_col[initiator_col] = Some(Residue::M);
+            self.pos_at_col[initiator_col] =
+                batch_construct_pos1_from_offset(self.cassette_offset, 0);
         }
     }
 }
@@ -2960,8 +3031,9 @@ fn project_batch_seq_onto_centroid(
 ) -> BatchSeqProjection {
     let centroid = &h_table.centroid_residues;
     let c_len = centroid.len();
-    let (scored_slice, cassette_offset) =
-        strip_non_homologous_terminal_cassette(raw_residues, centroid);
+    let stripped = strip_non_homologous_terminal_cassette_detailed(raw_residues, centroid);
+    let scored_slice = stripped.slice;
+    let cassette_offset = stripped.offset0;
     let proj = FrameProjection::<Construct, CentroidCol>::build(scored_slice, centroid);
     let mut at_col = vec![None; c_len];
     let mut pos_at_col = vec![None; c_len];
@@ -3015,28 +3087,9 @@ fn project_batch_seq_onto_centroid(
         insertions_by_span,
         aligned_positions,
         exact_matches,
+        cassette_offset,
+        stripped_n_cassette: stripped.stripped_n_cassette,
     }
-}
-
-fn score_parent_relative_deletion_run(
-    profiles: &[ColumnIndelProfile],
-    start_col: usize,
-    end_col_inclusive: usize,
-) -> f32 {
-    if start_col > end_col_inclusive || end_col_inclusive >= profiles.len() {
-        return 0.0;
-    }
-    let mut penalty = profiles[start_col].del_open_bits;
-    for prof in &profiles[(start_col + 1)..=end_col_inclusive] {
-        penalty += prof.del_extend_bits;
-    }
-    if end_col_inclusive + 1 < profiles.len() {
-        penalty += profiles[end_col_inclusive + 1].del_close_bits;
-    }
-    for prof in &profiles[start_col..=end_col_inclusive] {
-        penalty -= prof.match_occupancy * prof.match_info_bits;
-    }
-    penalty.min(0.0)
 }
 
 #[inline]
@@ -3179,6 +3232,8 @@ fn find_worst_parent_relative_indel(
     h_table: &HoistedClusterEpistasisTable,
     parent: &BatchSeqProjection,
     cand: &BatchSeqProjection,
+    parent_env: (usize, usize),
+    deletion_policy: BatchDeletionPolicy,
 ) -> Option<(f32, usize, u16, String)> {
     let profiles = h_table.column_indel_profiles();
     let c_len = parent
@@ -3209,7 +3264,13 @@ fn find_worst_parent_relative_indel(
             {
                 col += 1;
             }
-            let penalty = score_parent_relative_deletion_run(profiles, run_start, col);
+            let penalty = score_batch_deletion_run_with_policy(
+                profiles,
+                run_start,
+                col,
+                parent_env,
+                deletion_policy,
+            );
             let (anchor_pos, label) =
                 format_parent_relative_deletion(run_start, col, &cand.pos_at_col, penalty);
             consider(penalty, run_start, anchor_pos, label);
@@ -3244,6 +3305,8 @@ fn compute_parent_relative_top_defect(
     h_table: &HoistedClusterEpistasisTable,
     parent: &BatchSeqProjection,
     cand: &BatchSeqProjection,
+    parent_env: (usize, usize),
+    deletion_policy: BatchDeletionPolicy,
 ) -> String {
     let c_len = parent
         .at_col
@@ -3281,7 +3344,8 @@ fn compute_parent_relative_top_defect(
         }
     }
 
-    let worst_indel = find_worst_parent_relative_indel(h_table, parent, cand);
+    let worst_indel =
+        find_worst_parent_relative_indel(h_table, parent, cand, parent_env, deletion_policy);
     if let Some((indel_penalty, _, _, indel_label)) = worst_indel
         && worst_sub.is_none_or(|(sub_delta, _, _, _, _)| indel_penalty < sub_delta)
     {
@@ -3307,8 +3371,10 @@ fn resolve_authoritative_batch_parent(
         return None;
     }
     let min_aligned_cols = u16::try_from((c_len / 4).clamp(1, 20)).unwrap_or(20);
+    let centroid_aa0 = h_table.centroid_residues.first().copied();
     if let Some(explicit_res) = explicit_primary_cargo {
-        let proj = project_batch_seq_onto_centroid(h_table, explicit_res);
+        let mut proj = project_batch_seq_onto_centroid(h_table, explicit_res);
+        proj.normalize_stripped_initiator_met(0, centroid_aa0);
         if proj.aligned_positions >= min_aligned_cols
             && proj.aligned_pct_id() >= MIN_BATCH_PARENT_CLADE_BRIDGE_PCT
         {
@@ -3322,7 +3388,8 @@ fn resolve_authoritative_batch_parent(
         if first_res.is_empty() {
             continue;
         }
-        let proj = project_batch_seq_onto_centroid(h_table, &first_res);
+        let mut proj = project_batch_seq_onto_centroid(h_table, &first_res);
+        proj.normalize_stripped_initiator_met(0, centroid_aa0);
         return (proj.aligned_positions > 0).then_some(proj);
     }
     None
@@ -3398,6 +3465,7 @@ fn build_dms_construct_frame<'a>(
 fn reanchor_parent_anchored_top_defects(
     h_table: &HoistedClusterEpistasisTable,
     explicit_primary_cargo: Option<&[Residue]>,
+    parent_folded_core_cols: Option<(usize, usize)>,
     batch_seqs: &[String],
     entries: &mut [ConstructBatchRankEntry],
 ) {
@@ -3411,6 +3479,14 @@ fn reanchor_parent_anchored_top_defects(
         resolve_authoritative_batch_parent(h_table, explicit_primary_cargo, batch_seqs)
     else {
         return;
+    };
+    let Some(parent_env) = parent.aligned_envelope() else {
+        return;
+    };
+    let initiator_col = parent_env.0;
+    let ref_initiator_aa = parent.at_col.get(initiator_col).copied().flatten();
+    let deletion_policy = BatchDeletionPolicy {
+        parent_folded_core_cols,
     };
     for entry in entries {
         if entry.is_unaligned_outlier
@@ -3429,8 +3505,15 @@ fn reanchor_parent_anchored_top_defects(
         if cand_res.is_empty() {
             continue;
         }
-        let cand = project_batch_seq_onto_centroid(h_table, &cand_res);
-        entry.top_defect = compute_parent_relative_top_defect(h_table, &parent, &cand);
+        let mut cand = project_batch_seq_onto_centroid(h_table, &cand_res);
+        cand.normalize_stripped_initiator_met(initiator_col, ref_initiator_aa);
+        entry.top_defect = compute_parent_relative_top_defect(
+            h_table,
+            &parent,
+            &cand,
+            parent_env,
+            deletion_policy,
+        );
     }
 }
 

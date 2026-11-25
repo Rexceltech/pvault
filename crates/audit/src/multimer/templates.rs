@@ -70,14 +70,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let mut class_pdb_maps: Vec<BTreeMap<[u8; 4], P3dChainId>> = classes
             .iter()
             .map(|c_indices| {
-                let rep_idx = c_indices[0];
                 collect_class_experimental_pdb_map(
                     self,
                     p3d,
-                    &chains[rep_idx],
+                    chains,
                     c_indices,
                     primary_clusters,
-                    per_chain_hits.hits_for_chain(rep_idx),
+                    per_chain_hits,
                 )
             })
             .collect();
@@ -95,16 +94,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             augment_class_pdb_maps_with_p1d_fallback(p3d, chains, &classes, &mut class_pdb_maps);
         }
 
-        let existing_cids_per_class: Vec<BTreeSet<u32>> = classes
-            .iter()
-            .map(|c_indices| {
-                per_chain_hits
-                    .hits_for_chain(c_indices[0])
-                    .iter()
-                    .map(|h| h.chain_id)
-                    .collect()
-            })
-            .collect();
+        let existing_cids_per_class =
+            collect_common_existing_cids_per_class(&classes, per_chain_hits);
 
         let proposed_cids: Vec<Vec<P3dChainId>> = if classes.len() >= 2 {
             select_heteromer_augment_cids(p3d, &classes, &class_pdb_maps, &existing_cids_per_class)
@@ -118,33 +109,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             )]
         };
 
-        let mut extra_hits_per_class: Vec<Vec<P3dStructuralSearchHitDto>> =
-            Vec::with_capacity(classes.len());
-        let mut any_added = false;
-        for (u, cids) in proposed_cids.iter().enumerate() {
-            if cids.is_empty() {
-                extra_hits_per_class.push(Vec::new());
-                continue;
-            }
-            let rep_idx = classes[u][0];
-            let evaluated: Vec<P3dStructuralSearchHitDto> = p3d
-                .evaluate_direct_template_candidates_with_3di(&chains[rep_idx].residues, None, cids)
-                .into_iter()
-                .filter(passes_template_hit_gate)
-                .collect();
-            if !evaluated.is_empty() {
-                any_added = true;
-            }
-            extra_hits_per_class.push(evaluated);
-        }
-        if any_added {
-            merge_extra_class_hits_into_csr(
-                chains.len(),
-                &classes,
-                &extra_hits_per_class,
-                per_chain_hits,
-            );
-        }
+        let _ = evaluate_and_merge_class_proposals_by_exact_cargo(
+            p3d,
+            chains,
+            &classes,
+            &proposed_cids,
+            per_chain_hits,
+        );
     }
 
     /// Unions experimental `.p3d` templates resolved in Phase A (`ResolvedTemplateCatalog`) into
@@ -266,28 +237,33 @@ fn upsert_class_pdb_rep(
 fn collect_class_experimental_pdb_map<S: VaultStorage>(
     svc: crate::AuditSvc<'_, S>,
     p3d: &StructureVaultReader<LocalP3dMmapStorage>,
-    rep_chain: &ParsedFastaChain,
+    chains: &[ParsedFastaChain],
     chain_indices: &[usize],
     primary_clusters: &ChainClusterHitCsr,
-    existing_hits: &[P3dStructuralSearchHitDto],
+    per_chain_hits: &ChainStructuralHitCsr,
 ) -> BTreeMap<[u8; 4], P3dChainId> {
     let packed_table = p3d.packed_residue_table();
     let mut ranked: BTreeMap<[u8; 4], (ClassPdbRepRank, P3dChainId)> = BTreeMap::new();
-    for hit in existing_hits {
-        if let Some(cid) = P3dChainId::new(hit.chain_id)
-            && let Some(pdb_id) =
-                parse_experimental_pdb_id_4(hit_raw_accession_source(hit), hit.chain_id)
-        {
-            upsert_class_pdb_rep(p3d, packed_table.as_ref(), &mut ranked, pdb_id, cid, 0);
+    let mut seen_hashes: BTreeSet<u64> = BTreeSet::new();
+    for &c_idx in chain_indices {
+        for hit in per_chain_hits.hits_for_chain(c_idx) {
+            if let Some(cid) = P3dChainId::new(hit.chain_id)
+                && let Some(pdb_id) =
+                    parse_experimental_pdb_id_4(hit_raw_accession_source(hit), hit.chain_id)
+            {
+                upsert_class_pdb_rep(p3d, packed_table.as_ref(), &mut ranked, pdb_id, cid, 0);
+            }
         }
-    }
-    let q_hash = SeqHash64::compute(&rep_chain.residues);
-    for cid in p3d.resolve_join(CrossTableJoinKey::BySeqHash(q_hash)) {
-        if let Some(sid) = SeqId::new(cid.get())
-            && let Ok(acc) = p3d.metadata().get_accession(sid)
-            && let Some(pdb_id) = parse_experimental_pdb_id_4(&acc, cid.get())
-        {
-            upsert_class_pdb_rep(p3d, packed_table.as_ref(), &mut ranked, pdb_id, cid, 0);
+        let q_hash = SeqHash64::compute(&chains[c_idx].residues);
+        if seen_hashes.insert(q_hash.get()) {
+            for cid in p3d.resolve_join(CrossTableJoinKey::BySeqHash(q_hash)) {
+                if let Some(sid) = SeqId::new(cid.get())
+                    && let Ok(acc) = p3d.metadata().get_accession(sid)
+                    && let Some(pdb_id) = parse_experimental_pdb_id_4(&acc, cid.get())
+                {
+                    upsert_class_pdb_rep(p3d, packed_table.as_ref(), &mut ranked, pdb_id, cid, 0);
+                }
+            }
         }
     }
     for &c_idx in chain_indices {
@@ -385,7 +361,19 @@ fn augment_class_pdb_maps_with_p1d_fallback(
     }
     let packed_table = p3d.packed_residue_table();
     for (u, c_indices) in classes.iter().enumerate() {
-        let rep_idx = c_indices[0];
+        let Some(&rep_idx) = c_indices.iter().min_by(|&&a, &&b| {
+            let key_a = (
+                chains[a].residues.first() != Some(&pvault_core::types::Residue::M),
+                chains[a].residues.as_slice(),
+            );
+            let key_b = (
+                chains[b].residues.first() != Some(&pvault_core::types::Residue::M),
+                chains[b].residues.as_slice(),
+            );
+            key_a.cmp(&key_b)
+        }) else {
+            continue;
+        };
         let mut hits: Vec<_> = p1d
             .search_homologous_clusters(&chains[rep_idx].residues, 40, None)
             .into_iter()
@@ -665,22 +653,27 @@ fn has_already_solved_exact_shared_stem_in_hits(
     let mut stem_distinct_cids: BTreeMap<[u8; 4], BTreeSet<u32>> = BTreeMap::new();
     for c_indices in classes {
         let mut cls_solved: BTreeSet<[u8; 4]> = BTreeSet::new();
-        for hit in per_chain_hits.hits_for_chain(c_indices[0]) {
-            if hit.pct_id_1d >= 95
-                && hit.cov_query >= 90
-                && let Some(pdb_id) =
-                    parse_experimental_pdb_id_4(hit_raw_accession_source(hit), hit.chain_id)
-                && let Some(cid) = P3dChainId::new(hit.chain_id)
-                && soa
-                    .source(cid.get() as usize)
-                    .is_some_and(StructureSource::is_experimental)
-                && !is_unmodeled_or_low_complexity_p3d_chain_with_table(packed_table.as_ref(), cid)
-            {
-                cls_solved.insert(pdb_id);
-                stem_distinct_cids
-                    .entry(pdb_id)
-                    .or_default()
-                    .insert(hit.chain_id);
+        for &c_idx in c_indices {
+            for hit in per_chain_hits.hits_for_chain(c_idx) {
+                if hit.pct_id_1d >= 95
+                    && hit.cov_query >= 90
+                    && let Some(pdb_id) =
+                        parse_experimental_pdb_id_4(hit_raw_accession_source(hit), hit.chain_id)
+                    && let Some(cid) = P3dChainId::new(hit.chain_id)
+                    && soa
+                        .source(cid.get() as usize)
+                        .is_some_and(StructureSource::is_experimental)
+                    && !is_unmodeled_or_low_complexity_p3d_chain_with_table(
+                        packed_table.as_ref(),
+                        cid,
+                    )
+                {
+                    cls_solved.insert(pdb_id);
+                    stem_distinct_cids
+                        .entry(pdb_id)
+                        .or_default()
+                        .insert(hit.chain_id);
+                }
             }
         }
         shared = Some(match shared {
@@ -770,6 +763,30 @@ fn select_permutation_invariant_catalog_stems(
     admitted
 }
 
+fn collect_common_existing_cids_per_class(
+    classes: &[Vec<usize>],
+    per_chain_hits: &ChainStructuralHitCsr,
+) -> Vec<BTreeSet<u32>> {
+    classes
+        .iter()
+        .map(|c_indices| {
+            let mut common: Option<BTreeSet<u32>> = None;
+            for &c_idx in c_indices {
+                let ids: BTreeSet<u32> = per_chain_hits
+                    .hits_for_chain(c_idx)
+                    .iter()
+                    .map(|h| h.chain_id)
+                    .collect();
+                common = Some(match common {
+                    None => ids,
+                    Some(prev) => prev.intersection(&ids).copied().collect(),
+                });
+            }
+            common.unwrap_or_default()
+        })
+        .collect()
+}
+
 fn build_multimer_catalog_proposals(
     p3d: &StructureVaultReader<LocalP3dMmapStorage>,
     classes: &[Vec<usize>],
@@ -777,24 +794,19 @@ fn build_multimer_catalog_proposals(
     per_chain_hits: &ChainStructuralHitCsr,
     admitted_stems: &[[u8; 4]],
 ) -> Vec<Vec<P3dChainId>> {
-    let existing_per_class: Vec<BTreeSet<u32>> = classes
-        .iter()
-        .map(|c_indices| {
-            per_chain_hits
-                .hits_for_chain(c_indices[0])
-                .iter()
-                .map(|h| h.chain_id)
-                .collect()
-        })
-        .collect();
+    let existing_per_class = collect_common_existing_cids_per_class(classes, per_chain_hits);
     let mut proposals: Vec<Vec<P3dChainId>> = vec![Vec::new(); classes.len()];
     for (u, c_indices) in classes.iter().enumerate() {
+        let mut class_cids: Vec<P3dChainId> = Vec::new();
         for &c_idx in c_indices {
             if let Some(entry) = catalog.entries.get(c_idx).and_then(Option::as_ref) {
-                for &cid in &entry.experimental_cids {
-                    push_unique_bounded_cid(&mut proposals[u], &existing_per_class[u], cid);
-                }
+                class_cids.extend_from_slice(&entry.experimental_cids);
             }
+        }
+        class_cids.sort_unstable_by_key(|c| c.get());
+        class_cids.dedup();
+        for cid in class_cids {
+            push_unique_bounded_cid(&mut proposals[u], &existing_per_class[u], cid);
         }
     }
     for &pdb_id in admitted_stems {
@@ -845,39 +857,16 @@ fn union_multimer_catalog_hits(
         return None;
     }
 
-    let mut extra_hits_per_class: Vec<Vec<P3dStructuralSearchHitDto>> =
-        Vec::with_capacity(classes.len());
-    let mut any_added = false;
-    for (u, cids) in proposals.iter().enumerate() {
-        if cids.is_empty() {
-            extra_hits_per_class.push(Vec::new());
-            continue;
-        }
-        let rep_idx = classes[u][0];
-        let evaluated: Vec<P3dStructuralSearchHitDto> = p3d
-            .evaluate_direct_template_candidates_with_3di(
-                &cargo_chains[rep_idx].residues,
-                None,
-                cids,
-            )
-            .into_iter()
-            .filter(passes_template_hit_gate)
-            .collect();
-        if !evaluated.is_empty() {
-            any_added = true;
-        }
-        extra_hits_per_class.push(evaluated);
-    }
-    if !any_added {
+    let mut merged = per_chain_hits.clone();
+    if !evaluate_and_merge_class_proposals_by_exact_cargo(
+        p3d,
+        cargo_chains,
+        &classes,
+        &proposals,
+        &mut merged,
+    ) {
         return None;
     }
-    let mut merged = per_chain_hits.clone();
-    merge_extra_class_hits_into_csr(
-        cargo_chains.len(),
-        &classes,
-        &extra_hits_per_class,
-        &mut merged,
-    );
     pvault_query::service::colabfold::boost_shared_quaternary_template_hits(&mut merged);
     Some(merged)
 }
@@ -961,34 +950,68 @@ struct HomomerPdbRankCandidate {
     cid: P3dChainId,
 }
 
-fn merge_extra_class_hits_into_csr(
-    num_chains: usize,
+/// Evaluates proposed `.p3d` CIDs once per exact distinct `cargo_chain.residues` sub-group inside
+/// each biological equivalence class (`RW-13`, `INV-5`), preventing ±1 coordinate shifts when a
+/// class contains a 1-aa `Met1`-delta pair (`His6-TEV-GFP(2..238)` + `StrepII-GFP(1..238)`).
+fn evaluate_and_merge_class_proposals_by_exact_cargo(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    chains: &[ParsedFastaChain],
     classes: &[Vec<usize>],
-    extra_hits_per_class: &[Vec<P3dStructuralSearchHitDto>],
+    proposed_cids: &[Vec<P3dChainId>],
     per_chain_hits: &mut ChainStructuralHitCsr,
-) {
-    let mut chain_to_class = vec![None; num_chains];
-    for (u, c_indices) in classes.iter().enumerate() {
-        for &c_idx in c_indices {
-            chain_to_class[c_idx] = Some(u);
+) -> bool {
+    let num_chains = chains.len();
+    let mut extra_per_chain: Vec<Vec<P3dStructuralSearchHitDto>> = vec![Vec::new(); num_chains];
+    let mut any_added = false;
+    for (u, cids) in proposed_cids.iter().enumerate() {
+        if cids.is_empty() {
+            continue;
+        }
+        let mut sub_groups: Vec<(usize, Vec<usize>)> = Vec::new();
+        for &c_idx in &classes[u] {
+            if let Some(group) = sub_groups
+                .iter_mut()
+                .find(|(rep, _)| chains[*rep].residues == chains[c_idx].residues)
+            {
+                group.1.push(c_idx);
+            } else {
+                sub_groups.push((c_idx, vec![c_idx]));
+            }
+        }
+        for (sub_rep, members) in sub_groups {
+            let evaluated: Vec<P3dStructuralSearchHitDto> = p3d
+                .evaluate_direct_template_candidates_with_3di(&chains[sub_rep].residues, None, cids)
+                .into_iter()
+                .filter(passes_template_hit_gate)
+                .collect();
+            if evaluated.is_empty() {
+                continue;
+            }
+            any_added = true;
+            for &m in members.iter().skip(1) {
+                extra_per_chain[m].clone_from(&evaluated);
+            }
+            extra_per_chain[sub_rep] = evaluated;
         }
     }
+    if !any_added {
+        return false;
+    }
     let mut rebuilt = ChainStructuralHitCsr::with_chain_capacity(num_chains);
-    for (c_idx, cls_opt) in chain_to_class.iter().enumerate() {
+    for (c_idx, extra) in extra_per_chain.into_iter().enumerate() {
         let mut merged = per_chain_hits.hits_for_chain(c_idx).to_vec();
-        if let Some(u) = *cls_opt
-            && !extra_hits_per_class[u].is_empty()
-        {
+        if !extra.is_empty() {
             let mut seen: BTreeSet<u32> = merged.iter().map(|h| h.chain_id).collect();
-            for hit in &extra_hits_per_class[u] {
+            for hit in extra {
                 if seen.insert(hit.chain_id) {
-                    merged.push(hit.clone());
+                    merged.push(hit);
                 }
             }
         }
         rebuilt.push_chain_hits(merged);
     }
     *per_chain_hits = rebuilt;
+    true
 }
 
 fn select_heteromer_augment_cids(

@@ -233,6 +233,7 @@ fn apply_builtin_c_term_fusion_to_cleavage_profile(
 struct ChainEvoFinalizeMeta<'a> {
     execution_mode: ChainAuditExecutionMode,
     cleavage_opts: CleavageEvalOptions,
+    builtin_fusion: Option<BuiltInFusionTagHit>,
     cofactor_pocket_mask: &'a [bool],
     stoichiometry: ComplexStoichiometryKind,
     has_shared_3d_co_complex: bool,
@@ -1134,6 +1135,7 @@ pub(super) fn assemble_and_finalize_chain_viability(
     let finalize_meta = ChainEvoFinalizeMeta {
         execution_mode: input.execution_mode,
         cleavage_opts: parts.cleavage_opts,
+        builtin_fusion: input.builtin_fusion,
         cofactor_pocket_mask,
         stoichiometry: input.stoichiometry,
         has_shared_3d_co_complex: input.spine.has_shared_3d_co_complex,
@@ -1331,6 +1333,7 @@ pub(super) fn evaluate_chain_mature_and_cropped_buffers(
         construct_slice,
         intent,
         cleavage_opts,
+        builtin_fusion,
         soluble_core_crop,
         evo_3d.cropped_non_titratable_cys_masked,
     );
@@ -1342,10 +1345,44 @@ pub(super) fn evaluate_chain_mature_and_cropped_buffers(
     )
 }
 
+fn rebase_builtin_c_fusion_for_cropped_slice(
+    builtin_fusion: Option<BuiltInFusionTagHit>,
+    crop_s0: usize,
+    crop_e0: usize,
+    raw_len: usize,
+) -> Option<BuiltInFusionTagHit> {
+    let hit = builtin_fusion?;
+    if hit.terminus != FusionTagTerminus::CTerm
+        || crop_e0 != raw_len
+        || crop_s0 >= hit.scissile_cut_0based
+    {
+        return None;
+    }
+    let offset = u16::try_from(crop_s0).ok()?;
+    let new_tag_s1 = hit.tag_span_1based.start_1based().checked_sub(offset)?;
+    let new_tag_e1 = hit.tag_span_1based.end_1based().checked_sub(offset)?;
+    let new_tag_span = ConstructSpan1::from_raw_1based(new_tag_s1, new_tag_e1)?;
+    let new_cargo_s1 = hit
+        .cargo_span_1based
+        .start_1based()
+        .saturating_sub(offset)
+        .max(1);
+    let new_cargo_e1 = hit.cargo_span_1based.end_1based().checked_sub(offset)?;
+    let new_cargo_span = ConstructSpan1::from_raw_1based(new_cargo_s1, new_cargo_e1)?;
+    Some(BuiltInFusionTagHit {
+        tag_span_1based: new_tag_span,
+        scissile_cut_0based: hit.scissile_cut_0based.checked_sub(crop_s0)?,
+        motif_recognition_end_0based: hit.motif_recognition_end_0based.checked_sub(crop_s0)?,
+        cargo_span_1based: new_cargo_span,
+        ..hit
+    })
+}
+
 fn evaluate_cropped_core_buffer_audit(
     construct_slice: PolypeptideSlice<'_>,
     intent: ConstructCompartmentIntent,
     cleavage_opts: CleavageEvalOptions,
+    builtin_fusion: Option<BuiltInFusionTagHit>,
     soluble_core_crop: &SolubleCoreCropDto,
     cropped_non_titratable_cys_masked: u16,
 ) -> Option<IsoelectricBufferAuditDto> {
@@ -1360,11 +1397,13 @@ fn evaluate_cropped_core_buffer_audit(
         .max(s0);
     let cropped_opts =
         cleavage_opts.for_cropped_slice(s0, e0, residues.len(), cropped_non_titratable_cys_masked);
+    let cropped_c_fusion =
+        rebase_builtin_c_fusion_for_cropped_slice(builtin_fusion, s0, e0, residues.len());
     let (_, buf) = evaluate_slice_post_cleavage_buffer_audit_with_fusion(
         construct_slice.subslice(s0..e0)?,
         intent,
         cropped_opts,
-        None,
+        cropped_c_fusion,
     );
     Some(buf)
 }
@@ -1820,6 +1859,20 @@ fn evaluate_cropped_cleavage_and_dssp_cap(
     );
     let mut cropped_cp =
         evaluate_cleavage_and_mature_profile_with_options(cropped_poly, intent, cropped_opts);
+    if let Some(c_hit) = rebase_builtin_c_fusion_for_cropped_slice(
+        evo_meta.builtin_fusion,
+        crop_s0,
+        crop_e0,
+        raw_slice.len(),
+    ) {
+        apply_builtin_c_term_fusion_to_cleavage_profile(
+            &mut cropped_cp,
+            cropped_poly,
+            intent,
+            cropped_opts,
+            c_hit,
+        );
+    }
     // INV-AUDIT-CLOSED-LOOP-1 & INV-POLYPEPTIDE-SLICE-TOTALITY-1: evaluate cropped boundary caps
     // with `PolypeptideSlice::full_length` so Met1-initiated cropped cores match standalone re-audit
     // while keeping SP provenance strictly lockstep with `cropped_cp`/`cropped_view` (`crop_s0 > 0`
@@ -2755,6 +2808,7 @@ mod wave3b_dssp_boundary_tests {
                 ),
                 ..CleavageEvalOptions::default()
             },
+            builtin_fusion: None,
             cofactor_pocket_mask: &[],
             stoichiometry: ComplexStoichiometryKind::Monomer,
             has_shared_3d_co_complex: false,

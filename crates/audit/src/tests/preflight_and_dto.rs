@@ -1398,6 +1398,7 @@ fn audit_polish_6_singleton_dms_and_protease_n_degron_remediation() {
                     u16::try_from(seq.len()).expect("len"),
                 ),
             }),
+            parent_folded_core_cargo_span: None,
         },
         Some(&singleton_hoisted),
         Some(&singleton_ch),
@@ -1440,6 +1441,7 @@ fn audit_polish_6_singleton_dms_and_protease_n_degron_remediation() {
         crate::chain_eval::BatchDmsResidues {
             batch_ref: None,
             dms_frame: None,
+            parent_folded_core_cargo_span: None,
         },
         Some(&singleton_hoisted),
         Some(&singleton_ch),

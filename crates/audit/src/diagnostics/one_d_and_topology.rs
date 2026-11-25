@@ -1602,6 +1602,22 @@ fn append_chain_gravy_diagnostic(
     }
 }
 
+fn retained_cleaved_mature_span(
+    chain: &ChainViabilityDto,
+    act_s: u16,
+    act_e: u16,
+) -> Option<ConstructSpan1> {
+    let cp = chain.cleavage_profile.as_ref()?;
+    let ms = (cp.cleavage_pos.is_some() || cp.c_cleavage_pos.is_some())
+        .then_some(cp.mature_span)
+        .flatten()?;
+    let s = ms.start_1based().max(act_s);
+    let e = ms.end_1based().min(act_e);
+    (s <= e && (s != act_s || e != act_e))
+        .then(|| ConstructSpan1::from_raw_1based(s, e))
+        .flatten()
+}
+
 fn append_soluble_core_crop_available_diagnostic(
     chain: &ChainViabilityDto,
     intent: ConstructCompartmentIntent,
@@ -1632,6 +1648,9 @@ fn append_soluble_core_crop_available_diagnostic(
     let (cs, ce) = (rec_span.start_1based(), rec_span.end_1based());
     let retains_membrane_tm =
         intent == ConstructCompartmentIntent::Membrane && crop.contains_transmembrane_helix();
+    let retained_cleaved_mature = (!preserve_native_sp_in_variant)
+        .then(|| retained_cleaved_mature_span(chain, act_s, act_e))
+        .flatten();
     let (msg, rem) = if retains_membrane_tm && preserve_native_sp_in_variant {
         (
             format!(
@@ -1660,6 +1679,19 @@ fn append_soluble_core_crop_available_diagnostic(
             ),
             format!(
                 "Crop construct to cloneable secreted core ({act_s}..={act_e}, preserving native signal peptide)."
+            ),
+        )
+    } else if let Some(mat_sp) = retained_cleaved_mature {
+        (
+            format!(
+                "Recommended cloneable soluble core crop ({act_s}..={act_e}, retaining cleavable tag; mature core {}..={}) trims {} N-term and {} C-term disordered/terminal overhang residue(s).",
+                mat_sp.start_1based(),
+                mat_sp.end_1based(),
+                crop.trimmed_n_term_residues,
+                crop.trimmed_c_term_residues
+            ),
+            format!(
+                "Crop construct to cloneable soluble core ({act_s}..={act_e}, preserving cleavable tag)."
             ),
         )
     } else {
@@ -2140,23 +2172,51 @@ fn append_cytosolic_protein_sol_diagnostics(
         .cleavage_profile
         .as_ref()
         .and_then(|cp| cp.mature_span);
+    let attached_enhancer = chain
+        .cleavage_profile
+        .as_ref()
+        .and_then(pvault_core::biophysics::CleavageMatureProfileDto::attached_solubility_enhancer);
     if score < PROTEIN_SOL_LOW_THRESHOLD {
-        out.push(
-            ConstructDiagnosticItemDto::for_chain(
-                chain,
+        let (severity, msg, rem) = if let Some(enhancer) = attached_enhancer {
+            (
+                ConstructDiagnosticSeverity::Info,
+                format!(
+                    "Low predicted E. coli cytosolic solubility for mature cargo: Protein-Sol scaled score = {score:.3} (< {PROTEIN_SOL_LOW_THRESHOLD:.2}; E. coli population average = {PROTEIN_SOL_POP_AVG_SCALED:.2}). Solubility-enhancing fusion partner ({enhancer}) is attached to mitigate inclusion-body formation during expression."
+                ),
+                format!(
+                    "Watch for post-cleavage precipitation once protease removes {enhancer}: keep the carrier attached during functional assays if possible, or screen cleavage buffers/pH/additives (150–300 mM NaCl, 5–10% glycerol, 16–18 °C) before tag removal."
+                ),
+            )
+        } else {
+            (
                 ConstructDiagnosticSeverity::Warning,
-                cat,
-                mature_span,
-                AuditDiagnosticCode::CytosolicExpressionSolubilityLow,
                 format!(
                     "Low predicted E. coli cytosolic solubility: Protein-Sol scaled score = {score:.3} (< {PROTEIN_SOL_LOW_THRESHOLD:.2}; E. coli population average = {PROTEIN_SOL_POP_AVG_SCALED:.2})."
                 ),
+                "Fuse to an N-terminal solubility enhancer (His6-MBP, His6-SUMO, or His6-Trx) and express at 16–18 °C (or screen soluble orthologs)."
+                    .to_owned(),
             )
-            .with_remediation(
-                "Fuse to an N-terminal solubility enhancer (His6-MBP, His6-SUMO, or His6-Trx) and express at 16–18 °C (or screen soluble orthologs).",
-            ),
+        };
+        out.push(
+            ConstructDiagnosticItemDto::for_chain(
+                chain,
+                severity,
+                cat,
+                mature_span,
+                AuditDiagnosticCode::CytosolicExpressionSolubilityLow,
+                msg,
+            )
+            .with_remediation(rem),
         );
     } else if score < PROTEIN_SOL_POP_AVG_SCALED {
+        let rem = if let Some(enhancer) = attached_enhancer {
+            format!(
+                "Solubility-enhancing fusion partner ({enhancer}) is already attached; standard 18 °C expression is viable—monitor for post-cleavage precipitation after protease removes {enhancer}."
+            )
+        } else {
+            "Standard E. coli expression is viable; consider 18 °C induction or a cleavable His6-SUMO tag if inclusion bodies occur."
+                .to_owned()
+        };
         out.push(
             ConstructDiagnosticItemDto::for_chain(
                 chain,
@@ -2168,9 +2228,7 @@ fn append_cytosolic_protein_sol_diagnostics(
                     "Moderate predicted E. coli cytosolic solubility: Protein-Sol scaled score = {score:.3} ({PROTEIN_SOL_LOW_THRESHOLD:.2}..<{PROTEIN_SOL_POP_AVG_SCALED:.2}; E. coli population average = {PROTEIN_SOL_POP_AVG_SCALED:.2})."
                 ),
             )
-            .with_remediation(
-                "Standard E. coli expression is viable; consider 18 °C induction or a cleavable His6-SUMO tag if inclusion bodies occur.",
-            ),
+            .with_remediation(rem),
         );
     } else {
         out.push(make_chain_pass_diagnostic(

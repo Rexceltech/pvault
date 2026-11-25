@@ -794,7 +794,7 @@ fn partition_cofactor_buckets(
 fn has_full_unique_subunit_pdb_cocomplex(
     shared_pdb_assemblies: &[SharedPdbAssemblyDto],
     valid_indices: &[usize],
-    valid_partition: &crate::sibling_assembly::SubunitEquivalencePartition,
+    valid_partition: &crate::sibling_assembly::SequenceEquivalencePartition,
 ) -> bool {
     let unique_count = valid_partition.unique_count();
     if unique_count < 2 || shared_pdb_assemblies.is_empty() {
@@ -1016,7 +1016,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         per_unique_chain_hits: &[&[pvault_query::reader::TransitiveClusterHit]],
         shared_pdb_assemblies: &[SharedPdbAssemblyDto],
         valid_indices: &[usize],
-        valid_partition: &crate::sibling_assembly::SubunitEquivalencePartition,
+        valid_partition: &crate::sibling_assembly::SequenceEquivalencePartition,
         pairing: &mut MultimerPairingWithTaxa,
     ) {
         if pairing.summary.paired_species_count == 0

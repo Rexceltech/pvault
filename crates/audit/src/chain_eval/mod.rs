@@ -544,6 +544,7 @@ pub(crate) struct DmsConstructFrame<'a> {
 pub(crate) struct BatchDmsResidues<'a> {
     pub(crate) batch_ref: Option<&'a [Residue]>,
     pub(crate) dms_frame: Option<DmsConstructFrame<'a>>,
+    pub(crate) parent_folded_core_cargo_span: Option<(usize, usize)>,
 }
 
 struct ChainDomainMotifEvalInput<'a> {
@@ -1453,8 +1454,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         );
 
         // Phase B: total cargo-to-expressed coordinate rebasing + expressed SP injection.
-        args.frame
-            .rebase_soluble_core_crop(&mut evo_crop.soluble_core_crop, args.expressed_sp_ctx);
+        args.frame.rebase_cargo_crop_to_cloneable(
+            &mut evo_crop.soluble_core_crop,
+            args.expressed_sp_ctx,
+            &args.input.expressed_chain.residues,
+            args.input.builtin_fusion,
+        );
         args.frame
             .rebase_crop_abstention_reason(&mut evo_crop.crop_abstention_reason);
         args.frame.rebase_evo_3d(&mut evo_crop.evo_3d);
@@ -2936,10 +2941,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             .as_ref()
             .map(mpnn::PreparedBatchMpnnBundle::as_batch_context);
 
-        // INV-D2-GLOCAL-HMM-AND-CORE-DEL-7 & INV-W3A-3: when ranking batch candidates alongside a
-        // contextual primary construct, pass `BatchParentPolicy::ContextualParent` and its
-        // clade-validated `aligned_centroid_envelope` so Mode 1 anchors variants while divergent
-        // ortholog panels fall back cleanly to Mode 2 (`effect_class: None`).
+        // INV-D2-GLOCAL-HMM-AND-CORE-DEL-7 & INV-W3A-3 & RW-3: when ranking batch candidates
+        // alongside a contextual primary construct, pass `BatchParentPolicy::ContextualParent`,
+        // its clade-validated `aligned_centroid_envelope`, and its rebased folded-core centroid
+        // column span so terminal IDR truncations outside the folded core are smoothly attenuated.
         let batch_leaderboard = match query.batch_construct_seqs {
             Some(seqs) if !seqs.is_empty() => {
                 let batch_opts = match residues.batch_ref.filter(|r| !r.is_empty()) {
@@ -2947,6 +2952,15 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                         parent_policy: BatchParentPolicy::ContextualParent(parent),
                         reference_envelope: h_table.aligned_centroid_envelope(parent),
                         mpnn_context: mpnn_ctx,
+                        parent_folded_core_cols: residues.parent_folded_core_cargo_span.and_then(
+                            |span| {
+                                project_cargo_span_to_centroid_cols(
+                                    parent,
+                                    &h_table.centroid_residues,
+                                    span,
+                                )
+                            },
+                        ),
                     },
                     None => BatchEvalOptions {
                         mpnn_context: mpnn_ctx,
@@ -3029,16 +3043,22 @@ fn try_evaluate_orphan_mpnn_3d_batch_and_dms(
     };
 
     let buried_mask = mpnn::build_buried_core_atom_mask(p3d);
+    let mpnn_core_span = residues
+        .batch_ref
+        .is_some_and(|r| r == ref_residues)
+        .then_some(residues.parent_folded_core_cargo_span)
+        .flatten();
     let batch_leaderboard = match query.batch_construct_seqs {
-        Some(seqs) if !seqs.is_empty() => {
-            Some(pvault_core::epistasis::evaluate_mpnn_3d_only_batch(
+        Some(seqs) if !seqs.is_empty() => Some(
+            pvault_core::epistasis::evaluate_mpnn_3d_only_batch_with_options(
                 ref_residues,
                 &ref_to_atom,
                 &ddg_out.ddg_log_odds,
                 (!buried_mask.is_empty()).then_some(buried_mask.as_slice()),
                 seqs,
-            )?)
-        }
+                mpnn_core_span,
+            )?,
+        ),
         _ => None,
     };
 
@@ -3348,6 +3368,161 @@ fn append_dms_window_abstention_diagnostics(
         };
         out.push(diag);
     }
+}
+
+fn rebase_expressed_span_to_cargo_0based(
+    span: ConstructSpan1,
+    batch_ref_offset0: usize,
+    cargo_len: usize,
+) -> Option<(usize, usize)> {
+    if cargo_len == 0 {
+        return None;
+    }
+    let cargo_s1 = batch_ref_offset0.saturating_add(1);
+    let cargo_e1 = batch_ref_offset0.saturating_add(cargo_len);
+    let s1 = usize::from(span.start_1based()).max(cargo_s1);
+    let e1 = usize::from(span.end_1based()).min(cargo_e1);
+    (s1 <= e1).then(|| (s1 - cargo_s1, e1 - cargo_s1))
+}
+
+/// Derives the parent's folded-core interval `[core_q_lo..=core_q_hi]` in 0-based
+/// `prepared.cargo_chain.residues` coordinates using strict expressed-to-cargo rebasing,
+/// per-terminus overhang eligibility flooring (`>= 15 aa` or terminal IDR/crop trim), and 3-tier
+/// precedence (`RW-3`). Returns `None` when the entire cargo is a folded core (zero terminal
+/// IDR attenuation).
+pub(crate) fn derive_parent_folded_core_cargo_span(
+    prepared: &frames::PreparedChain,
+    primary_chain: &ChainViabilityDto,
+) -> Option<(usize, usize)> {
+    const MIN_TRIM_PER_TERMINUS_AA: usize = 15;
+    let cargo_len = prepared.cargo_chain.residues.len();
+    if cargo_len < pvault_core::biophysics::MIN_MATURE_CORE_LEN {
+        return None;
+    }
+    let eval_offset0 = prepared.builtin_fusion.map_or(0usize, |hit| {
+        usize::from(hit.cargo_span_1based.start_1based().saturating_sub(1))
+    });
+    let batch_ref_offset0 = eval_offset0.saturating_add(usize::from(prepared.cargo_offset_in_eval));
+
+    let crop_opt = primary_chain.soluble_core_crop.as_ref();
+    let rebased_crop_span = crop_opt
+        .filter(|c| c.crop_applied)
+        .and_then(|c| c.recommended_span)
+        .and_then(|sp| rebase_expressed_span_to_cargo_0based(sp, batch_ref_offset0, cargo_len));
+    let mut rebased_idrs: Vec<(usize, usize)> = crop_opt
+        .map(|c| {
+            c.topology_spans
+                .iter()
+                .filter(|ts| ts.kind == TopologySpanKind::LowComplexityIdr)
+                .filter_map(|ts| {
+                    rebase_expressed_span_to_cargo_0based(ts.span, batch_ref_offset0, cargo_len)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    rebased_idrs.sort_unstable();
+
+    let has_n_term_idr = rebased_idrs.iter().any(|&(lo, _)| lo == 0);
+    let has_c_term_idr = rebased_idrs.iter().any(|&(_, hi)| hi + 1 == cargo_len);
+    let crop_trims_n = rebased_crop_span.is_some_and(|(lo, _)| lo > 0);
+    let crop_trims_c = rebased_crop_span.is_some_and(|(_, hi)| hi + 1 < cargo_len);
+    let has_tighter_crop_or_idr = crop_trims_n || crop_trims_c || has_n_term_idr || has_c_term_idr;
+
+    // Tier 1: Non-trivial `primary_chain.domains` with per-terminus tail eligibility floor.
+    let mut dom_bounds: Option<(usize, usize)> = None;
+    for d in &primary_chain.domains {
+        let Some((lo, hi)) =
+            rebase_expressed_span_to_cargo_0based(d.span, batch_ref_offset0, cargo_len)
+        else {
+            continue;
+        };
+        if d.source == super::dto::ConstructDomainSource::PfamPdom
+            && lo == 0
+            && hi + 1 == cargo_len
+            && has_tighter_crop_or_idr
+        {
+            continue;
+        }
+        dom_bounds = Some(match dom_bounds {
+            Some((acc_lo, acc_hi)) => (acc_lo.min(lo), acc_hi.max(hi)),
+            None => (lo, hi),
+        });
+    }
+    if let Some((dom_lo, dom_hi)) = dom_bounds {
+        let core_q_lo = if dom_lo >= MIN_TRIM_PER_TERMINUS_AA || crop_trims_n || has_n_term_idr {
+            dom_lo
+        } else {
+            0
+        };
+        let c_tail = cargo_len.saturating_sub(1).saturating_sub(dom_hi);
+        let core_q_hi = if c_tail >= MIN_TRIM_PER_TERMINUS_AA || crop_trims_c || has_c_term_idr {
+            dom_hi
+        } else {
+            cargo_len - 1
+        };
+        if core_q_lo <= core_q_hi && (core_q_lo > 0 || core_q_hi + 1 < cargo_len) {
+            return Some((core_q_lo, core_q_hi));
+        }
+    }
+
+    // Tier 2: Rebased `soluble_core_crop.recommended_span` when `crop_applied == true`.
+    if let Some((lo, hi)) = rebased_crop_span
+        && lo <= hi
+        && (lo > 0 || hi + 1 < cargo_len)
+    {
+        return Some((lo, hi));
+    }
+
+    // Tier 3: Complement of strictly terminal `LowComplexityIdr` spans touching 0 or cargo_len - 1.
+    let mut n_idr_end = 0usize;
+    for &(lo, hi) in &rebased_idrs {
+        if lo <= n_idr_end {
+            n_idr_end = n_idr_end.max(hi.saturating_add(1));
+        }
+    }
+    let mut c_idr_start = cargo_len;
+    for &(lo, hi) in rebased_idrs.iter().rev() {
+        if hi.saturating_add(1) >= c_idr_start {
+            c_idr_start = c_idr_start.min(lo);
+        }
+    }
+    if n_idr_end < c_idr_start
+        && (c_idr_start - n_idr_end) >= pvault_core::biophysics::MIN_MATURE_CORE_LEN
+        && (n_idr_end > 0 || c_idr_start < cargo_len)
+    {
+        return Some((n_idr_end, c_idr_start - 1));
+    }
+    None
+}
+
+/// Projects a 0-based inclusive cargo-frame folded-core interval `[core_q_lo..=core_q_hi]` onto
+/// aligned 0-based inclusive centroid column bounds `(core_first_col, core_last_col)` (`RW-3`).
+pub(crate) fn project_cargo_span_to_centroid_cols(
+    batch_ref: &[Residue],
+    centroid: &[Residue],
+    core_cargo_span: (usize, usize),
+) -> Option<(usize, usize)> {
+    let (core_q_lo, core_q_hi) = core_cargo_span;
+    if batch_ref.is_empty() || centroid.is_empty() || core_q_lo > core_q_hi {
+        return None;
+    }
+    let proj =
+        pvault_core::types::FrameProjection::<Construct, pvault_core::types::CentroidCol>::build(
+            batch_ref, centroid,
+        );
+    let hi_clamped = core_q_hi.min(batch_ref.len() - 1);
+    let mut first_col: Option<usize> = None;
+    let mut last_col: Option<usize> = None;
+    for q_idx in core_q_lo..=hi_clamped {
+        if let Some(c_pos) = proj.project_raw_0based(q_idx) {
+            let c_idx = c_pos.as_usize();
+            if c_idx < centroid.len() {
+                first_col = Some(first_col.map_or(c_idx, |prev| prev.min(c_idx)));
+                last_col = Some(last_col.map_or(c_idx, |prev| prev.max(c_idx)));
+            }
+        }
+    }
+    first_col.zip(last_col)
 }
 
 #[cfg(test)]

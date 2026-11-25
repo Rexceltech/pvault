@@ -250,6 +250,17 @@ impl CleavageMatureProfileDto {
             self.mature_n_degron = None;
         }
     }
+
+    /// Returns the canonical display label (e.g., `"MBP"`, `"SUMO"`, `"GST"`) of the first
+    /// attached solubility-enhancing fusion tag in `detected_tags`, or `None` when absent.
+    #[inline]
+    #[must_use]
+    pub fn attached_solubility_enhancer(&self) -> Option<&'static str> {
+        self.detected_tags
+            .iter()
+            .find(|t| t.kind.is_solubility_enhancer())
+            .map(|t| t.kind.display_label())
+    }
 }
 
 mod isoelectric_buffer;

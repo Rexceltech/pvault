@@ -318,7 +318,7 @@ pub(crate) struct ResolvedTemplateCatalog {
 pub(crate) struct TemplateCatalogBuildInput<'a> {
     pub(crate) prepared: &'a [PreparedChain],
     pub(crate) cargo_chains: &'a [ParsedFastaChain],
-    pub(crate) cargo_partition: &'a crate::sibling_assembly::SubunitEquivalencePartition,
+    pub(crate) cargo_partition: &'a crate::sibling_assembly::SequenceEquivalencePartition,
     pub(crate) primary_clusters: &'a ChainClusterHitCsr,
     pub(crate) exact_member_anchors: &'a [Option<ExactMemberAnchor>],
     pub(crate) per_chain_hits: &'a ChainStructuralHitCsr,
@@ -654,10 +654,11 @@ pub(super) struct ExpressedSpContext {
 }
 
 /// Total cargo-to-expressed 1-based coordinate-frame translator and per-residue mask expander
-/// (`INV-W2A-THREE-PHASE-BIFURCATION-2`).
+/// (`INV-W2A-THREE-PHASE-BIFURCATION-2`, `RW-10`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(super) struct CargoToExpressedFrame {
     offset0: u16,
+    cargo_len: usize,
     expressed_len: usize,
     is_bifurcated: bool,
 }
@@ -674,13 +675,20 @@ impl CargoToExpressedFrame {
         expressed_len: usize,
     ) -> Self {
         match builtin_fusion {
-            Some(hit) => Self {
-                offset0: hit.cargo_span_1based.start_1based().saturating_sub(1),
-                expressed_len,
-                is_bifurcated: true,
-            },
+            Some(hit) => {
+                let offset0 = hit.cargo_span_1based.start_1based().saturating_sub(1);
+                let cargo_len = usize::from(hit.cargo_span_1based.len_u16())
+                    .min(expressed_len.saturating_sub(usize::from(offset0)));
+                Self {
+                    offset0,
+                    cargo_len,
+                    expressed_len,
+                    is_bifurcated: true,
+                }
+            }
             None => Self {
                 offset0: 0,
+                cargo_len: expressed_len,
                 expressed_len,
                 is_bifurcated: false,
             },
@@ -754,13 +762,18 @@ impl CargoToExpressedFrame {
         out
     }
 
-    pub(super) fn rebase_soluble_core_crop(
+    /// Rebases a cargo-frame [`SolubleCoreCropDto`] into expressed-construct `1..=expressed_len`
+    /// coordinates while preserving healthy contiguous N- or C-terminal built-in fusion tags and
+    /// upholding exact frame accounting (`RW-10`, `COH-CROP-FRAME-2`):
+    /// `recommended_span.len() + trimmed_n_term_residues + trimmed_c_term_residues == expressed_len`.
+    pub(super) fn rebase_cargo_crop_to_cloneable(
         self,
         crop: &mut SolubleCoreCropDto,
         expressed_sp: Option<&ExpressedSpContext>,
+        expressed_residues: &[Residue],
+        builtin_fusion: Option<BuiltInFusionTagHit>,
     ) {
         if self.offset0 > 0 {
-            crop.recommended_span = crop.recommended_span.map(|sp| self.shift_span(sp));
             for ts in &mut crop.topology_spans {
                 ts.span = self.shift_span(ts.span);
             }
@@ -800,6 +813,64 @@ impl CargoToExpressedFrame {
                     crop.signal_peptide_cleavage_pos.map(|p| self.shift_pos(p));
             }
         }
+        let exp_len_u16 =
+            u16::try_from(self.expressed_len.min(usize::from(u16::MAX))).unwrap_or(u16::MAX);
+        if exp_len_u16 == 0 {
+            return;
+        }
+        if !crop.crop_applied {
+            crop.recommended_span = ConstructSpan1::from_raw_1based(1, exp_len_u16);
+            crop.trimmed_n_term_residues = 0;
+            crop.trimmed_c_term_residues = 0;
+            return;
+        }
+        let Some(cargo_rec) = crop.recommended_span else {
+            return;
+        };
+        let cargo_trimmed_n = crop.trimmed_n_term_residues;
+        let cargo_trimmed_c = crop.trimmed_c_term_residues;
+        let mat_span = self.shift_span(cargo_rec);
+        let mat_s = mat_span.start_1based().min(exp_len_u16);
+        let mat_e = mat_span.end_1based().min(exp_len_u16).max(mat_s);
+
+        let cassette = scan_terminal_engineering_cassettes_with_policy(
+            expressed_residues,
+            None,
+            ExtremeCTagPolicy::SuppressExactWildType,
+        );
+        let has_n_fusion = self.offset0 > 0;
+        let has_c_fusion =
+            usize::from(self.offset0).saturating_add(self.cargo_len) < self.expressed_len;
+        let has_misordered_sp = has_n_fusion
+            && crop
+                .topology_spans
+                .iter()
+                .any(|ts| ts.kind == TopologySpanKind::SignalPeptide && ts.span.start_1based() > 1);
+        let has_blocked_n_protease = cassette.n_protease.is_blocked()
+            || builtin_fusion.is_some_and(|hit| {
+                hit.terminus == FusionTagTerminus::NTerm
+                    && expressed_residues.get(hit.scissile_cut_0based) == Some(&Residue::P)
+            });
+        let has_blocked_c_protease = cassette.c_protease.is_blocked()
+            || builtin_fusion.is_some_and(|hit| {
+                hit.terminus == FusionTagTerminus::CTerm
+                    && expressed_residues.get(hit.scissile_cut_0based) == Some(&Residue::P)
+            });
+
+        let preserve_n_fusion =
+            has_n_fusion && cargo_trimmed_n == 0 && !has_misordered_sp && !has_blocked_n_protease;
+        let preserve_c_fusion = has_c_fusion && cargo_trimmed_c == 0 && !has_blocked_c_protease;
+
+        let clone_s = if preserve_n_fusion { 1 } else { mat_s };
+        let clone_e = if preserve_c_fusion {
+            exp_len_u16
+        } else {
+            mat_e
+        };
+        crop.recommended_span = ConstructSpan1::from_raw_1based(clone_s, clone_e);
+        crop.trimmed_n_term_residues = clone_s.saturating_sub(1);
+        crop.trimmed_c_term_residues = exp_len_u16.saturating_sub(clone_e);
+        crop.crop_applied = crop.trimmed_n_term_residues > 0 || crop.trimmed_c_term_residues > 0;
     }
 
     pub(super) fn rebase_crop_abstention_reason(self, reason: &mut Option<Cow<'static, str>>) {

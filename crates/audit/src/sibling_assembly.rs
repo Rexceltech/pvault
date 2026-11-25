@@ -90,7 +90,25 @@ const MAX_SIBLING_DP_LEN: usize = 2048;
 /// Maximum candidate chains per matched entity loaded for State-0 physical connectivity checks (`INV-2`).
 const MAX_ENTITY_CONTACT_CHAINS: usize = 16;
 
-/// One exact-sequence equivalence class inside a [`SubunitEquivalencePartition`] (`INV-SEAM-5`).
+/// Canonical cargo-core sequence key normalizing an optional single leading initiator `Residue::M`
+/// strictly when `residues.len() > MIN_MATURE_CORE_LEN` (`RW-13`, `INV-5`).
+///
+/// Ensures heterotagged homomer copies where an N-terminal protease cassette replaced native `Met1`
+/// (e.g., `His6-TEV-GFP(2..238)` vs. `StrepII-GFP(1..238)`) collapse into the same biological
+/// cargo equivalence class without conflating distinct paralogs or short peptides.
+#[inline]
+#[must_use]
+pub(crate) fn canonical_cargo_core_key(residues: &[Residue]) -> &[Residue] {
+    if residues.len() > pvault_core::biophysics::MIN_MATURE_CORE_LEN
+        && residues.first() == Some(&Residue::M)
+    {
+        &residues[1..]
+    } else {
+        residues
+    }
+}
+
+/// One sequence equivalence class inside a [`SequenceEquivalencePartition`] (`INV-SEAM-5`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SubunitEquivalenceClass {
     pub(crate) class_idx: usize,
@@ -106,26 +124,26 @@ impl SubunitEquivalenceClass {
     }
 }
 
-/// Exact-sequence equivalence partition across submitted query chains (`INV-4`, `INV-5`, `INV-SEAM-5`).
+/// Single-tier sequence equivalence partition across a chain slice (`INV-4`, `INV-5`, `INV-SEAM-5`).
 #[derive(Clone, Debug)]
-pub(crate) struct SubunitEquivalencePartition {
+pub(crate) struct SequenceEquivalencePartition {
     pub(crate) unique_rep_indices: Vec<usize>,
     pub(crate) chain_to_rep_idx: Vec<usize>,
     pub(crate) classes: Vec<SubunitEquivalenceClass>,
     pub(crate) total_chains: usize,
 }
 
-impl SubunitEquivalencePartition {
+impl SequenceEquivalencePartition {
     #[must_use]
-    pub(crate) fn from_parsed_chains(chains: &[ParsedFastaChain]) -> Self {
-        let mut unique_rep_indices: Vec<usize> = Vec::with_capacity(chains.len());
-        let mut chain_to_rep_idx = vec![0usize; chains.len()];
-        let mut classes: Vec<SubunitEquivalenceClass> = Vec::with_capacity(chains.len());
-        for (idx, chain) in chains.iter().enumerate() {
+    pub(crate) fn from_key_slices(keys: &[&[Residue]]) -> Self {
+        let mut unique_rep_indices: Vec<usize> = Vec::with_capacity(keys.len());
+        let mut chain_to_rep_idx = vec![0usize; keys.len()];
+        let mut classes: Vec<SubunitEquivalenceClass> = Vec::with_capacity(keys.len());
+        for (idx, &key) in keys.iter().enumerate() {
             if let Some((class_idx, &rep_idx)) = unique_rep_indices
                 .iter()
                 .enumerate()
-                .find(|&(_, &r)| chains[r].residues == chain.residues)
+                .find(|&(_, &r)| keys[r] == key)
             {
                 chain_to_rep_idx[idx] = rep_idx;
                 classes[class_idx].member_indices.push(idx);
@@ -144,14 +162,36 @@ impl SubunitEquivalencePartition {
             unique_rep_indices,
             chain_to_rep_idx,
             classes,
-            total_chains: chains.len(),
+            total_chains: keys.len(),
         }
+    }
+
+    #[must_use]
+    pub(crate) fn from_parsed_chains(chains: &[ParsedFastaChain]) -> Self {
+        let keys: Vec<&[Residue]> = chains.iter().map(|c| c.residues.as_slice()).collect();
+        Self::from_key_slices(&keys)
+    }
+
+    #[must_use]
+    pub(crate) fn from_cargo_chains(chains: &[ParsedFastaChain]) -> Self {
+        let keys: Vec<&[Residue]> = chains
+            .iter()
+            .map(|c| canonical_cargo_core_key(&c.residues))
+            .collect();
+        Self::from_key_slices(&keys)
     }
 
     #[inline]
     #[must_use]
     pub(crate) fn classes(&self) -> &[SubunitEquivalenceClass] {
         &self.classes
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn class_for_chain(&self, idx: usize) -> Option<&SubunitEquivalenceClass> {
+        let rep = *self.chain_to_rep_idx.get(idx)?;
+        self.classes.iter().find(|c| c.rep_idx == rep)
     }
 
     #[inline]
@@ -170,6 +210,59 @@ impl SubunitEquivalencePartition {
     #[must_use]
     pub(crate) const fn is_mixed_stoichiometry(&self) -> bool {
         self.unique_rep_indices.len() >= 2 && self.unique_rep_indices.len() < self.total_chains
+    }
+}
+
+/// Two-tier subunit equivalence partition separating expressed-sequence wire stub identity from
+/// biological tag-stripped cargo-core identity (`RW-13`, `INV-5`).
+#[derive(Clone, Debug)]
+pub(crate) struct SubunitEquivalencePartition {
+    /// Strict expressed-sequence classes (`expressed_chain.residues`); used exclusively for
+    /// identical-chain wire DTO stub compression (`identical_to_chain_id`) and single-pass
+    /// identical-expressed-chain DTO evaluation.
+    pub(crate) expressed_identity_classes: SequenceEquivalencePartition,
+    /// Biological tag-stripped cargo-core classes (`canonical_cargo_core_key(cargo_chain.residues)`);
+    /// used for stoichiometry, multimer pairing, Stage-5 PDB novelty, `PARALOGOUS_SUBUNIT_COMPETITION`,
+    /// template catalog pooling, and symmetric quaternary interface / disulfide mask propagation.
+    pub(crate) cargo_core_classes: SequenceEquivalencePartition,
+}
+
+impl SubunitEquivalencePartition {
+    #[must_use]
+    pub(crate) fn from_prepared_chains(
+        prepared: &[crate::chain_eval::frames::PreparedChain],
+    ) -> Self {
+        let exp_keys: Vec<&[Residue]> = prepared
+            .iter()
+            .map(|p| p.expressed_chain.residues.as_slice())
+            .collect();
+        let cargo_keys: Vec<&[Residue]> = prepared
+            .iter()
+            .map(|p| canonical_cargo_core_key(&p.cargo_chain.residues))
+            .collect();
+        Self {
+            expressed_identity_classes: SequenceEquivalencePartition::from_key_slices(&exp_keys),
+            cargo_core_classes: SequenceEquivalencePartition::from_key_slices(&cargo_keys),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn from_prepared_subset(
+        prepared: &[crate::chain_eval::frames::PreparedChain],
+        indices: &[usize],
+    ) -> Self {
+        let exp_keys: Vec<&[Residue]> = indices
+            .iter()
+            .map(|&idx| prepared[idx].expressed_chain.residues.as_slice())
+            .collect();
+        let cargo_keys: Vec<&[Residue]> = indices
+            .iter()
+            .map(|&idx| canonical_cargo_core_key(&prepared[idx].cargo_chain.residues))
+            .collect();
+        Self {
+            expressed_identity_classes: SequenceEquivalencePartition::from_key_slices(&exp_keys),
+            cargo_core_classes: SequenceEquivalencePartition::from_key_slices(&cargo_keys),
+        }
     }
 }
 

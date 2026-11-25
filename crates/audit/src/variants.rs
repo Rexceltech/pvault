@@ -111,9 +111,13 @@ impl VariantBaseSpan {
                 && e0 > s0
                 && let Some(sub) = full_poly.subslice(s0..e0)
             {
+                let mature_biophys_span = ctx
+                    .cleaved_mature_span
+                    .and_then(|ms| intersect_construct_spans(mature_span, ms))
+                    .unwrap_or(mature_span);
                 return Self {
                     span: variant_span,
-                    mature_biophys_span: mature_span,
+                    mature_biophys_span,
                     is_cropped: true,
                     preserves_native_sp: preserve_native_sp_in_variant,
                     termini: sub.termini(),

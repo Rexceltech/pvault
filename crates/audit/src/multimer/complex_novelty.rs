@@ -608,15 +608,16 @@ pub(super) fn build_query_equivalence_classes(
     let mut classes: Vec<QueryEquivalenceClass> = Vec::new();
     for idx in 0..num_chains {
         if let Some(pc) = parsed_chains.get(idx) {
+            let canon = crate::sibling_assembly::canonical_cargo_core_key(&pc.residues);
             if let Some(existing) = classes
                 .iter_mut()
-                .find(|c| c.canonical_key.1 == pc.residues)
+                .find(|c| c.canonical_key.1.as_slice() == canon)
             {
                 existing.chain_indices.push(idx);
             } else {
-                let hash = SeqHash64::compute(&pc.residues).get();
+                let hash = SeqHash64::compute(canon).get();
                 classes.push(QueryEquivalenceClass {
-                    canonical_key: (hash, pc.residues.clone()),
+                    canonical_key: (hash, canon.to_vec()),
                     chain_indices: vec![idx],
                 });
             }

@@ -326,6 +326,25 @@ impl TerminalTagKind {
                 | Self::CTag
         )
     }
+
+    /// Returns `true` iff this tag is a canonical solubility-enhancing fusion partner
+    /// (`MBP`, `SUMO`, `GST`, `TrxA`, `NusA`, `GB1`, `ZZ`, `DsbA`, `DsbC`).
+    #[inline]
+    #[must_use]
+    pub const fn is_solubility_enhancer(self) -> bool {
+        matches!(
+            self,
+            Self::Mbp
+                | Self::Sumo
+                | Self::Gst
+                | Self::TrxA
+                | Self::NusA
+                | Self::Gb1
+                | Self::Zz
+                | Self::DsbA
+                | Self::DsbC
+        )
+    }
 }
 
 /// Structured terminal affinity/fusion/signal-peptide tag span in expressed-construct 1-based
@@ -1234,15 +1253,12 @@ fn detect_innermost_c_protease(
                 t.start >= hit.scissile_cut
                     && t.start <= hit.motif_recognition_end + MAX_INTRA_CASSETTE_POLYLINKER
             });
-            let motif_len = hit.motif_recognition_end - hit.motif_start;
             let allowed = if hit.label.starts_with("Sortase") {
                 let near_cterm = seq_len.saturating_sub(hit.motif_start) <= 12;
                 let in_sortase_zone = seq_len.saturating_sub(hit.motif_start) <= 24;
                 in_sortase_zone && (near_cterm || followed_by_tag)
-            } else if motif_len <= 5 {
-                followed_by_tag
             } else {
-                seq_len.saturating_sub(hit.motif_recognition_end) <= 12 || followed_by_tag
+                followed_by_tag
             };
             if allowed {
                 return ProteaseSiteStatus::Cleavable(hit);
@@ -1258,12 +1274,7 @@ fn detect_innermost_c_protease(
             let followed_by_tag = c_tags.iter().any(|t| {
                 t.start >= scissile_cut && t.start <= blk.motif_end + MAX_INTRA_CASSETTE_POLYLINKER
             });
-            let allowed = if blk.core_len <= 5 {
-                followed_by_tag
-            } else {
-                seq_len.saturating_sub(blk.motif_end) <= 12 || followed_by_tag
-            };
-            if allowed {
+            if followed_by_tag {
                 first_blocked = Some(blk);
             }
         }

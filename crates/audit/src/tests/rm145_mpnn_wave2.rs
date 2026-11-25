@@ -332,6 +332,7 @@ fn rm145_wave2_r1_cleaved_orphan_dms_frame_parity_truncation_and_singleton_batch
         crate::chain_eval::BatchDmsResidues {
             batch_ref: Some(&expressed_res),
             dms_frame: Some(dms_frame),
+            parent_folded_core_cargo_span: None,
         },
         None,
         None,
@@ -424,6 +425,7 @@ fn rm145_wave2_r1_singleton_cluster_mpnn_batch_top_defect_and_terminal_truncatio
         crate::chain_eval::BatchDmsResidues {
             batch_ref: Some(&core_res),
             dms_frame: None,
+            parent_folded_core_cargo_span: None,
         },
         Some(&hoisted_1row),
         None,
@@ -452,6 +454,7 @@ fn rm145_wave2_r1_singleton_cluster_mpnn_batch_top_defect_and_terminal_truncatio
     crate::reanchor_parent_anchored_top_defects(
         &hoisted_1row,
         Some(&core_res),
+        None,
         &batch_seqs,
         entries,
     );

@@ -1064,7 +1064,7 @@ fn resolve_catalog_primary_accs(
         .collect();
     let cargo_chains: Vec<_> = prepared.iter().map(|p| p.cargo_chain.clone()).collect();
     let cargo_partition =
-        crate::sibling_assembly::SubunitEquivalencePartition::from_parsed_chains(&cargo_chains);
+        crate::sibling_assembly::SequenceEquivalencePartition::from_parsed_chains(&cargo_chains);
     let q = ConstructAuditQuery::new(fasta);
     let search = crate::AuditSvc(svc)
         .search_audit_chain_clusters(&cargo_chains, &[], None, None, q.pass_mode, None)

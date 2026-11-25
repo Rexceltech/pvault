@@ -14,7 +14,7 @@ use crate::dto::SharedPdbAssemblyDto;
 use crate::projection::AtomConstructProjection;
 use crate::sibling_assembly::{
     MIN_QUATERNARY_CA_CONTACTS, QUATERNARY_CA_CONTACT_DIST_A, ResolvedAssemblyChain,
-    SubunitEquivalencePartition, has_min_interchain_ca_contacts, transform_backbone_atoms,
+    SequenceEquivalencePartition, has_min_interchain_ca_contacts, transform_backbone_atoms,
 };
 use crate::surface_and_rescue::{
     AfdbDisorderTrack, DualTrackTemplateResolveSpec, PrecomputedChainSpineCore,
@@ -59,7 +59,7 @@ pub(crate) struct AssemblyInterfaceMaskInput<'a> {
     pub(crate) prepared: &'a [PreparedChain],
     pub(crate) shared_pdb_assemblies: &'a [SharedPdbAssemblyDto],
     pub(crate) resolved_assembly_chains: &'a BTreeMap<(String, String), ResolvedAssemblyChain>,
-    pub(crate) partition: &'a SubunitEquivalencePartition,
+    pub(crate) partition: &'a SequenceEquivalencePartition,
     pub(crate) per_chain_hits: &'a ChainStructuralHitCsr,
     pub(crate) template_catalog: Option<&'a ResolvedTemplateCatalog>,
 }
@@ -1619,6 +1619,49 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         }
     }
 
+    fn group_catalog_members_by_exact_cargo(
+        active_members: &[usize],
+        prepared: &[PreparedChain],
+    ) -> Vec<(usize, Vec<usize>)> {
+        let mut exact_subgroups: Vec<(usize, Vec<usize>)> = Vec::new();
+        for &m in active_members {
+            let seq = prepared[m].cargo_chain.residues.as_slice();
+            if let Some((_, members)) = exact_subgroups
+                .iter_mut()
+                .find(|(rep, _)| prepared[*rep].cargo_chain.residues.as_slice() == seq)
+            {
+                members.push(m);
+            } else {
+                exact_subgroups.push((m, vec![m]));
+            }
+        }
+        exact_subgroups
+    }
+
+    fn append_pooled_pinned_cids(
+        self,
+        p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+        active_members: &[usize],
+        prepared: &[PreparedChain],
+        cargo_residues: &[Residue],
+        dest: &mut Vec<P3dChainId>,
+    ) {
+        let pooled = self.collect_pooled_class_pinned_exp_cids(
+            p3d,
+            active_members,
+            prepared,
+            cargo_residues,
+        );
+        for cid in pooled {
+            if dest.len() >= MAX_CATALOG_EXP_CIDS_PER_CHAIN {
+                break;
+            }
+            if !dest.contains(&cid) {
+                dest.push(cid);
+            }
+        }
+    }
+
     /// Resolves per-chain primary/disorder 3D templates and bounded experimental `.p3d` candidate
     /// lists once per `cargo_partition` equivalence class (Phase A, `INV-W4C-TEMPLATE-CATALOG-3`,
     /// `INV-W4C-CARGO-NORM-1`, `INV-SEAM-5`), resolving multi-copy classes header-agnostically
@@ -1656,69 +1699,70 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     input.prepared[m].execution_mode == ChainAuditExecutionMode::FullProtein
                 })
                 .collect();
-            let Some(&rep_idx) = active_members.first() else {
+            if active_members.is_empty() {
                 continue;
-            };
+            }
             let is_multi_copy = class.is_multi_copy();
-            let rep_prep = &input.prepared[rep_idx];
-            let forced_cid = (rep_idx == 0 && is_monomer)
-                .then_some(input.explicit_cid)
-                .flatten();
-            let target_cid = forced_cid.or_else(|| {
-                input
-                    .primary_clusters
-                    .hits_for_chain(rep_idx)
-                    .first()
-                    .map(|h| h.cluster_id)
-            });
-            let rep_anchor = input.exact_member_anchors.get(rep_idx).copied().flatten();
-            let rep_sp_res = self.resolve_cargo_and_eval_curated_sp_context(
-                &rep_prep.eval_chain.residues,
-                &rep_prep.cargo_chain.residues,
-                input.primary_clusters.hits_for_chain(rep_idx).first(),
-                rep_anchor,
-                rep_prep.cassette_strip_kind,
-            );
-            let mut rep_entry = self.build_fresh_catalog_entry(&FreshCatalogEntrySpec {
-                cargo_chain: &rep_prep.cargo_chain,
-                header_override: is_multi_copy.then_some(""),
-                sp_res: rep_sp_res,
-                target_cid,
-                exact_anchor: rep_anchor,
-                structural_hits: input.per_chain_hits.hits_for_chain(rep_idx),
-                is_monomer,
-                multimer_has_shared_exact,
-            });
-            if is_multi_copy {
-                let pooled_pinned = self.collect_pooled_class_pinned_exp_cids(
-                    p3d,
-                    &active_members,
-                    input.prepared,
-                    &rep_prep.cargo_chain.residues,
-                );
-                for cid in pooled_pinned {
-                    if rep_entry.experimental_cids.len() >= MAX_CATALOG_EXP_CIDS_PER_CHAIN {
-                        break;
-                    }
-                    if !rep_entry.experimental_cids.contains(&cid) {
-                        rep_entry.experimental_cids.push(cid);
-                    }
-                }
-            }
-            for &m in active_members.iter().skip(1) {
-                let m_sp_res = self.resolve_member_curated_sp_reusing_rep(
-                    input, rep_prep, rep_anchor, rep_sp_res, m,
-                );
-                entries[m] = Some(ResolvedChainTemplateEntry {
-                    dual_track: clone_dual_track(&rep_entry.dual_track),
-                    primary_exp_cid: rep_entry.primary_exp_cid,
-                    experimental_cids: rep_entry.experimental_cids.clone(),
-                    cargo_sp_override: m_sp_res.cargo_sp_override,
-                    eval_sp_override: m_sp_res.eval_sp_override,
-                    eval_curated_stored_tm: m_sp_res.eval_curated_stored_tm,
+            for (sub_rep_idx, sub_members) in
+                Self::group_catalog_members_by_exact_cargo(&active_members, input.prepared)
+            {
+                let rep_prep = &input.prepared[sub_rep_idx];
+                let forced_cid = (sub_rep_idx == 0 && is_monomer)
+                    .then_some(input.explicit_cid)
+                    .flatten();
+                let target_cid = forced_cid.or_else(|| {
+                    input
+                        .primary_clusters
+                        .hits_for_chain(sub_rep_idx)
+                        .first()
+                        .map(|h| h.cluster_id)
                 });
+                let rep_anchor = input
+                    .exact_member_anchors
+                    .get(sub_rep_idx)
+                    .copied()
+                    .flatten();
+                let rep_sp_res = self.resolve_cargo_and_eval_curated_sp_context(
+                    &rep_prep.eval_chain.residues,
+                    &rep_prep.cargo_chain.residues,
+                    input.primary_clusters.hits_for_chain(sub_rep_idx).first(),
+                    rep_anchor,
+                    rep_prep.cassette_strip_kind,
+                );
+                let mut rep_entry = self.build_fresh_catalog_entry(&FreshCatalogEntrySpec {
+                    cargo_chain: &rep_prep.cargo_chain,
+                    header_override: is_multi_copy.then_some(""),
+                    sp_res: rep_sp_res,
+                    target_cid,
+                    exact_anchor: rep_anchor,
+                    structural_hits: input.per_chain_hits.hits_for_chain(sub_rep_idx),
+                    is_monomer,
+                    multimer_has_shared_exact,
+                });
+                if is_multi_copy {
+                    self.append_pooled_pinned_cids(
+                        p3d,
+                        &active_members,
+                        input.prepared,
+                        &rep_prep.cargo_chain.residues,
+                        &mut rep_entry.experimental_cids,
+                    );
+                }
+                for &m in sub_members.iter().skip(1) {
+                    let m_sp_res = self.resolve_member_curated_sp_reusing_rep(
+                        input, rep_prep, rep_anchor, rep_sp_res, m,
+                    );
+                    entries[m] = Some(ResolvedChainTemplateEntry {
+                        dual_track: clone_dual_track(&rep_entry.dual_track),
+                        primary_exp_cid: rep_entry.primary_exp_cid,
+                        experimental_cids: rep_entry.experimental_cids.clone(),
+                        cargo_sp_override: m_sp_res.cargo_sp_override,
+                        eval_sp_override: m_sp_res.eval_sp_override,
+                        eval_curated_stored_tm: m_sp_res.eval_curated_stored_tm,
+                    });
+                }
+                entries[sub_rep_idx] = Some(rep_entry);
             }
-            entries[rep_idx] = Some(rep_entry);
         }
         ResolvedTemplateCatalog { entries }
     }
@@ -1935,7 +1979,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             self.structure_vault().map(std::sync::Arc::as_ref),
         );
         self.mark_solved_assembly_interchain_3d_interfaces(asm_input, spines);
-        propagate_homotypic_partial_template_masks(asm_input.partition, spines);
+        propagate_homotypic_partial_template_masks(asm_input.prepared, asm_input.partition, spines);
 
         for (sp, prep) in spines.iter_mut().zip(asm_input.prepared) {
             if !prep.execution_mode.is_valid_protein() {
@@ -1993,8 +2037,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     cargo_offset_in_eval: prep.cargo_offset_in_eval,
                     target_cid,
                 };
-                if let Some(&(_, donor_idx)) = class_built.iter().find(|&&(k, _)| k == key)
-                    && let Some(donor) = spine_slots[donor_idx].as_ref()
+                if let Some(&(_, donor_idx)) = class_built.iter().find(|&&(k, donor_idx)| {
+                    k == key
+                        && asm_input.prepared[donor_idx].eval_chain.residues
+                            == prep.eval_chain.residues
+                }) && let Some(donor) = spine_slots[donor_idx].as_ref()
                 {
                     spine_slots[idx] = Some(Self::clone_reusable_chain_spine(donor, eval_len));
                     continue;
@@ -3224,10 +3271,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
 
 /// Unconditionally unions quaternary interface masks, inter-chain disulfide masks, and
 /// `has_shared_3d_co_complex` across EVERY member of every multi-copy equivalence class in
-/// `partition` (`INV-SEAM-5`, `INV-S3B-DOMAK-FURIN-LINKER-MULTIMER-4`), guaranteeing exact
-/// symmetry even when crystal ASU subunits differ by a few unmodeled loop residues.
+/// `partition` (`INV-SEAM-5`, `INV-S3B-DOMAK-FURIN-LINKER-MULTIMER-4`, `RW-13`), aligning
+/// heterotagged chains strictly in cargo coordinates (`eval_idx = cargo_offset_in_eval + met_delta + k`)
+/// so identical-length classes preserve `Met1` symmetry while mixed 1-aa `Met1`-delta classes
+/// propagate interface and disulfide masks without ±1 coordinate drift.
 fn propagate_homotypic_partial_template_masks(
-    partition: &SubunitEquivalencePartition,
+    prepared: &[PreparedChain],
+    partition: &SequenceEquivalencePartition,
     spines: &mut [PrecomputedChainSpine],
 ) {
     for class in partition.classes() {
@@ -3235,7 +3285,11 @@ fn propagate_homotypic_partial_template_masks(
             .member_indices
             .iter()
             .copied()
-            .filter(|&i| i < spines.len())
+            .filter(|&i| {
+                i < spines.len()
+                    && i < prepared.len()
+                    && prepared[i].execution_mode.is_valid_protein()
+            })
             .collect();
         if members.len() < 2 {
             continue;
@@ -3245,27 +3299,43 @@ fn propagate_homotypic_partial_template_masks(
                 spines[m].has_shared_3d_co_complex = true;
             }
         }
-        let mask_len = spines[members[0]].quaternary_interface_mask.len();
-        let mut union_mask = vec![false; mask_len];
-        let mut union_ss_mask = vec![false; mask_len];
+        let common_cargo_len = members
+            .iter()
+            .map(|&m| prepared[m].cargo_chain.residues.len())
+            .min()
+            .unwrap_or(0);
+        if common_cargo_len == 0 {
+            continue;
+        }
+        let mut union_mask = vec![false; common_cargo_len];
+        let mut union_ss_mask = vec![false; common_cargo_len];
         let mut any_set = false;
         for &m in &members {
-            for (dst, &src) in union_mask
-                .iter_mut()
-                .zip(spines[m].quaternary_interface_mask.as_bool_slice())
-            {
-                if src {
-                    *dst = true;
-                    any_set = true;
+            let prep = &prepared[m];
+            let met_delta = prep
+                .cargo_chain
+                .residues
+                .len()
+                .saturating_sub(common_cargo_len);
+            let start0 = usize::from(prep.cargo_offset_in_eval).saturating_add(met_delta);
+            let q_slice = spines[m].quaternary_interface_mask.as_bool_slice();
+            if start0 < q_slice.len() {
+                let end0 = start0.saturating_add(common_cargo_len).min(q_slice.len());
+                for (dst, &src) in union_mask.iter_mut().zip(&q_slice[start0..end0]) {
+                    if src {
+                        *dst = true;
+                        any_set = true;
+                    }
                 }
             }
-            for (dst, &src) in union_ss_mask
-                .iter_mut()
-                .zip(spines[m].interchain_disulfide_mask.as_bool_slice())
-            {
-                if src {
-                    *dst = true;
-                    any_set = true;
+            let ss_slice = spines[m].interchain_disulfide_mask.as_bool_slice();
+            if start0 < ss_slice.len() {
+                let end0 = start0.saturating_add(common_cargo_len).min(ss_slice.len());
+                for (dst, &src) in union_ss_mask.iter_mut().zip(&ss_slice[start0..end0]) {
+                    if src {
+                        *dst = true;
+                        any_set = true;
+                    }
                 }
             }
         }
@@ -3273,21 +3343,30 @@ fn propagate_homotypic_partial_template_masks(
             continue;
         }
         for &m in &members {
-            for (dst, &src) in spines[m]
-                .quaternary_interface_mask
-                .as_bool_mut_slice()
-                .iter_mut()
-                .zip(&union_mask)
-            {
-                *dst = src;
+            let prep = &prepared[m];
+            let met_delta = prep
+                .cargo_chain
+                .residues
+                .len()
+                .saturating_sub(common_cargo_len);
+            let start0 = usize::from(prep.cargo_offset_in_eval).saturating_add(met_delta);
+            let q_mut = spines[m].quaternary_interface_mask.as_bool_mut_slice();
+            if start0 < q_mut.len() {
+                let end0 = start0.saturating_add(common_cargo_len).min(q_mut.len());
+                for (dst, &src) in q_mut[start0..end0].iter_mut().zip(&union_mask) {
+                    if src {
+                        *dst = true;
+                    }
+                }
             }
-            for (dst, &src) in spines[m]
-                .interchain_disulfide_mask
-                .as_bool_mut_slice()
-                .iter_mut()
-                .zip(&union_ss_mask)
-            {
-                *dst = src;
+            let ss_mut = spines[m].interchain_disulfide_mask.as_bool_mut_slice();
+            if start0 < ss_mut.len() {
+                let end0 = start0.saturating_add(common_cargo_len).min(ss_mut.len());
+                for (dst, &src) in ss_mut[start0..end0].iter_mut().zip(&union_ss_mask) {
+                    if src {
+                        *dst = true;
+                    }
+                }
             }
         }
     }
