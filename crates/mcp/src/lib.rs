@@ -173,6 +173,15 @@ impl<S: VaultStorage> McpServer<S> {
         self
     }
 
+    /// Registers a reviewed Swiss-Prot reference vault across this server's catalog for
+    /// opportunistic curated `FT SIGNAL`, compartment, and `.pdom` bridging on unreviewed vaults.
+    #[must_use]
+    pub fn with_reviewed_reference_vault(mut self, ref_vault: Arc<VaultReader<S>>) -> Self {
+        self.catalog
+            .register_reviewed_reference_vault(None, ref_vault);
+        self
+    }
+
     /// Registers an additional named vault (multi-vault routing).
     #[must_use]
     pub fn with_named_vault(mut self, name: impl Into<String>, svc: VaultService<S>) -> Self {
@@ -304,7 +313,10 @@ impl<S: VaultStorage> McpServer<S> {
         let mut svc = VaultService::new(Arc::clone(&self.reader))
             .with_vault_name(self.default_vault_name())
             .with_shared_join_cache(Arc::clone(&self.p3d_join_cache))
-            .with_domain_vaults(self.domain_vaults.iter().cloned());
+            .with_domain_vaults(self.domain_vaults.iter().cloned())
+            .with_optional_reviewed_reference_vault(
+                self.catalog.reviewed_reference_vault().cloned(),
+            );
         if let Some(ref p3d) = self.p3d_reader {
             svc = svc.with_structure_vault(Arc::clone(p3d));
         }

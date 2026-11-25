@@ -124,6 +124,10 @@ pub struct VaultService<S: VaultStorage> {
     pub(crate) env_vaults: Vec<Arc<VaultReader<S>>>,
     /// Optional companion `.pdom`-equipped `.pvault` readers (`pfam_a.pvault`) for cross-vault domain architecture & linker resolution (`INV-AUDIT-CROSS-VAULT-PDOM-6`).
     pub(crate) domain_vaults: Vec<Arc<VaultReader<S>>>,
+    /// Optional reviewed Swiss-Prot `.pvault` reader (`sprot2503.pvault`) attached opportunistically
+    /// to unreviewed vaults (`uniref30_*`) for curated `FT SIGNAL`, compartment, and `.pdom`
+    /// bridging (`INV-S1B-ZERO-COPY-MMAP-1`).
+    pub(crate) reviewed_reference_vault: Option<Arc<VaultReader<S>>>,
     /// Lazily populated [`P3dJoinIndex`] for `.p3d <-> .pvault` cross-vault joins.
     pub(crate) p3d_join_cache: Arc<OnceLock<P3dJoinIndex>>,
     /// Lazily populated intersection of `universe_mask & p3d_join_cache.acc_matches` when `universe_mask` is active.
@@ -148,6 +152,7 @@ impl<S: VaultStorage> Clone for VaultService<S> {
             structure_vault: self.structure_vault.as_ref().map(Arc::clone),
             env_vaults: self.env_vaults.clone(),
             domain_vaults: self.domain_vaults.clone(),
+            reviewed_reference_vault: self.reviewed_reference_vault.as_ref().map(Arc::clone),
             p3d_join_cache: Arc::clone(&self.p3d_join_cache),
             p3d_universe_acc_cache: Arc::clone(&self.p3d_universe_acc_cache),
             p3d_universe_acc_count_cache: Arc::clone(&self.p3d_universe_acc_count_cache),
@@ -168,6 +173,7 @@ impl<S: VaultStorage> VaultService<S> {
             structure_vault: None,
             env_vaults: Vec::new(),
             domain_vaults: Vec::new(),
+            reviewed_reference_vault: None,
             p3d_join_cache: Arc::new(OnceLock::new()),
             p3d_universe_acc_cache: Arc::new(OnceLock::new()),
             p3d_universe_acc_count_cache: Arc::new(OnceLock::new()),
@@ -314,6 +320,45 @@ impl<S: VaultStorage> VaultService<S> {
     #[must_use]
     pub fn domain_vaults(&self) -> &[Arc<VaultReader<S>>] {
         &self.domain_vaults
+    }
+
+    /// Attaches an optional reviewed Swiss-Prot reference `.pvault` reader for opportunistic
+    /// curated `FT SIGNAL`, compartment, and `.pdom` bridging on unreviewed vaults.
+    ///
+    /// Explicitly clears `reviewed_reference_vault` to `None` when `ref_reader` points to this
+    /// service's own reader (`Arc::ptr_eq`) or when this service's reader already carries
+    /// curated Swiss-Prot signal peptides (`VAULT_FLAG_CURATED_SIGNAL_PEPTIDE`), preventing
+    /// self-attachment, redundant attachment, or stale prior references.
+    #[must_use]
+    pub fn with_reviewed_reference_vault(mut self, ref_reader: Arc<VaultReader<S>>) -> Self {
+        if Arc::ptr_eq(&self.reader, &ref_reader) || self.reader.has_curated_signal_peptide() {
+            self.reviewed_reference_vault = None;
+        } else {
+            self.reviewed_reference_vault = Some(ref_reader);
+        }
+        self
+    }
+
+    /// Reconciles the attached reviewed reference vault against an optional candidate: clears to
+    /// `None` when `None`, or delegates to [`Self::with_reviewed_reference_vault`] when `Some`.
+    #[must_use]
+    pub fn with_optional_reviewed_reference_vault(
+        mut self,
+        ref_reader: Option<Arc<VaultReader<S>>>,
+    ) -> Self {
+        if let Some(reader) = ref_reader {
+            self.with_reviewed_reference_vault(reader)
+        } else {
+            self.reviewed_reference_vault = None;
+            self
+        }
+    }
+
+    /// Returns the attached reviewed Swiss-Prot reference `.pvault` reader, if any.
+    #[inline]
+    #[must_use]
+    pub const fn reviewed_reference_vault(&self) -> Option<&Arc<VaultReader<S>>> {
+        self.reviewed_reference_vault.as_ref()
     }
 
     /// Attaches a shared [`P3dJoinIndex`] cache (`OnceLock`) across requests.
