@@ -11,7 +11,7 @@
 use crate::math::{cross, dist_sq, sub};
 use crate::mpnn::format::MpnnWeightsView;
 use crate::mpnn::kernel::{
-    MpnnScratch, StridedWeights, exp_neg_f32, layer_norm_in_place, matmul_nt_strided,
+    MpnnScratch, PackedWeights, add_and_layer_norm_in_place, exp_neg_f32, matmul_nt_packed,
 };
 use crate::mpnn::{MpnnBackboneInput, MpnnInputError};
 use crate::nerf::{BackboneResidueAtoms, canonicalize_polymer_gap_runs};
@@ -259,33 +259,31 @@ pub(crate) fn precompute_pos_emb_lut(weights: &MpnnWeightsView<'_>, lut_out: &mu
     let buckets = cfg.pos_bucket_count();
     let p = cfg.pos_emb_dim;
     let d = cfg.hidden_dim;
-    let edge_in = cfg.edge_in_dim();
-    let pos_w = weights.pos_linear.weight;
     let pos_b = weights.pos_linear.bias.unwrap_or(&[]);
-    let ee_w = weights.edge_embedding.weight;
+
+    let mut e_pos_all = vec![0.0_f32; buckets * p];
+    for bucket in 0..buckets {
+        let row_dst = &mut e_pos_all[bucket * p..(bucket + 1) * p];
+        for (row, dst) in row_dst.iter_mut().enumerate() {
+            let bias_val = pos_b.get(row).copied().unwrap_or(0.0);
+            *dst = weights.pos_linear.weight_at(row, bucket) + bias_val;
+        }
+    }
 
     lut_out.clear();
     lut_out.resize(buckets * d, 0.0);
-    let mut e_pos = vec![0.0_f32; p];
-    for bucket in 0..buckets {
-        for (row, dst) in e_pos.iter_mut().enumerate() {
-            let bias_val = pos_b.get(row).copied().unwrap_or(0.0);
-            *dst = pos_w[row * buckets + bucket] + bias_val;
-        }
-        let out_row = &mut lut_out[bucket * d..(bucket + 1) * d];
-        for (out_c, dst) in out_row.iter_mut().enumerate() {
-            let w_row = &ee_w[out_c * edge_in..out_c * edge_in + p];
-            let mut acc = 0.0_f32;
-            for (wv, ev) in w_row.iter().zip(&e_pos) {
-                acc = wv.mul_add(*ev, acc);
-            }
-            *dst = acc;
-        }
-    }
+    matmul_nt_packed(
+        &e_pos_all,
+        PackedWeights::col_block(&weights.edge_embedding, 0, p),
+        None,
+        lut_out,
+        buckets,
+        false,
+    );
 }
 
 /// Computes the 25 exact Dauparas `ProteinFeatures` atom-pair distances (`sqrt(d^2 + 1e-6)`)
-/// between residue `i` and neighbor `j`.
+/// between residue `i` and neighbor `j`, evaluating `sqrt` in 8-wide SIMD chunks (`3 x 8 + 1`).
 #[inline]
 fn pair_25_distances(
     a_i: &BackboneResidueAtoms,
@@ -293,37 +291,43 @@ fn pair_25_distances(
     a_j: &BackboneResidueAtoms,
     cb_j: [f32; 3],
 ) -> [f32; 25] {
-    #[inline]
-    fn d_eps(p: [f32; 3], q: [f32; 3]) -> f32 {
-        (dist_sq(p, q) + 1e-6_f32).sqrt()
+    let mut d = [
+        dist_sq(a_i.ca, a_j.ca), // 0: Ca-Ca
+        dist_sq(a_i.n, a_j.n),   // 1: N-N
+        dist_sq(a_i.c, a_j.c),   // 2: C-C
+        dist_sq(a_i.o, a_j.o),   // 3: O-O
+        dist_sq(cb_i, cb_j),     // 4: Cb-Cb
+        dist_sq(a_i.ca, a_j.n),  // 5: Ca-N
+        dist_sq(a_i.ca, a_j.c),  // 6: Ca-C
+        dist_sq(a_i.ca, a_j.o),  // 7: Ca-O
+        dist_sq(a_i.ca, cb_j),   // 8: Ca-Cb
+        dist_sq(a_i.n, a_j.c),   // 9: N-C
+        dist_sq(a_i.n, a_j.o),   // 10: N-O
+        dist_sq(a_i.n, cb_j),    // 11: N-Cb
+        dist_sq(cb_i, a_j.c),    // 12: Cb-C
+        dist_sq(cb_i, a_j.o),    // 13: Cb-O
+        dist_sq(a_i.o, a_j.c),   // 14: O-C
+        dist_sq(a_i.n, a_j.ca),  // 15: N-Ca
+        dist_sq(a_i.c, a_j.ca),  // 16: C-Ca
+        dist_sq(a_i.o, a_j.ca),  // 17: O-Ca
+        dist_sq(cb_i, a_j.ca),   // 18: Cb-Ca
+        dist_sq(a_i.c, a_j.n),   // 19: C-N
+        dist_sq(a_i.o, a_j.n),   // 20: O-N
+        dist_sq(cb_i, a_j.n),    // 21: Cb-N
+        dist_sq(a_i.c, cb_j),    // 22: C-Cb
+        dist_sq(a_i.o, cb_j),    // 23: O-Cb
+        dist_sq(a_i.c, a_j.o),   // 24: C-O
+    ];
+    let (chunks, rem) = d.as_chunks_mut::<8>();
+    for chunk in chunks {
+        for v in chunk.iter_mut() {
+            *v = (*v + 1e-6_f32).sqrt();
+        }
     }
-    [
-        d_eps(a_i.ca, a_j.ca), // 0: Ca-Ca
-        d_eps(a_i.n, a_j.n),   // 1: N-N
-        d_eps(a_i.c, a_j.c),   // 2: C-C
-        d_eps(a_i.o, a_j.o),   // 3: O-O
-        d_eps(cb_i, cb_j),     // 4: Cb-Cb
-        d_eps(a_i.ca, a_j.n),  // 5: Ca-N
-        d_eps(a_i.ca, a_j.c),  // 6: Ca-C
-        d_eps(a_i.ca, a_j.o),  // 7: Ca-O
-        d_eps(a_i.ca, cb_j),   // 8: Ca-Cb
-        d_eps(a_i.n, a_j.c),   // 9: N-C
-        d_eps(a_i.n, a_j.o),   // 10: N-O
-        d_eps(a_i.n, cb_j),    // 11: N-Cb
-        d_eps(cb_i, a_j.c),    // 12: Cb-C
-        d_eps(cb_i, a_j.o),    // 13: Cb-O
-        d_eps(a_i.o, a_j.c),   // 14: O-C
-        d_eps(a_i.n, a_j.ca),  // 15: N-Ca
-        d_eps(a_i.c, a_j.ca),  // 16: C-Ca
-        d_eps(a_i.o, a_j.ca),  // 17: O-Ca
-        d_eps(cb_i, a_j.ca),   // 18: Cb-Ca
-        d_eps(a_i.c, a_j.n),   // 19: C-N
-        d_eps(a_i.o, a_j.n),   // 20: O-N
-        d_eps(cb_i, a_j.n),    // 21: Cb-N
-        d_eps(a_i.c, cb_j),    // 22: C-Cb
-        d_eps(a_i.o, cb_j),    // 23: O-Cb
-        d_eps(a_i.c, a_j.o),   // 24: C-O
-    ]
+    for v in rem {
+        *v = (*v + 1e-6_f32).sqrt();
+    }
+    d
 }
 
 fn fill_rbf_tile(
@@ -334,9 +338,10 @@ fn fill_rbf_tile(
     inv_sigma: f32,
     scratch: &mut MpnnScratch,
 ) {
-    let num_rbf = scratch.rbf_mu.len();
+    let num_rbf = scratch.rbf_neg_mu_inv_sigma.len();
     let rbf_dim = 25 * num_rbf;
     let q0 = q_range.start;
+    let (nm_chunks, nm_rem) = scratch.rbf_neg_mu_inv_sigma.as_chunks::<8>();
     for q in q_range {
         let a_q = &atoms[q];
         let cb_q = scratch.cb[q];
@@ -347,9 +352,18 @@ fn fill_rbf_tile(
             let base = ((q - q0) * k_eff + k) * rbf_dim;
             let dst = &mut scratch.rbf_tile[base..base + rbf_dim];
             for (pair_idx, &dist_val) in dists.iter().enumerate() {
+                let scaled_d = dist_val * inv_sigma;
                 let pair_dst = &mut dst[pair_idx * num_rbf..(pair_idx + 1) * num_rbf];
-                for (out_v, &mu) in pair_dst.iter_mut().zip(&scratch.rbf_mu) {
-                    let z = (dist_val - mu) * inv_sigma;
+                let (out_chunks, out_rem) = pair_dst.as_chunks_mut::<8>();
+                let n8 = out_chunks.len().min(nm_chunks.len());
+                for (oc, nmc) in out_chunks[..n8].iter_mut().zip(&nm_chunks[..n8]) {
+                    for m in 0..8 {
+                        let z = scaled_d + nmc[m];
+                        oc[m] = exp_neg_f32(-(z * z));
+                    }
+                }
+                for (out_v, &nm) in out_rem.iter_mut().zip(nm_rem) {
+                    let z = scaled_d + nm;
                     *out_v = exp_neg_f32(-(z * z));
                 }
             }
@@ -373,7 +387,6 @@ pub(crate) fn extract_initial_edge_embeddings(
     let p = cfg.pos_emb_dim;
     let num_rbf = cfg.num_rbf;
     let rbf_dim = 25 * num_rbf;
-    let edge_in = cfg.edge_in_dim();
     let max_rel = i64::from(weights.header().max_rel_pos);
     let inter_chain_bucket = 2 * cfg.max_rel_pos + 1;
 
@@ -382,13 +395,14 @@ pub(crate) fn extract_initial_edge_embeddings(
     precompute_pos_emb_lut(weights, &mut scratch.pos_lut);
 
     scratch.rbf_mu.clear();
+    scratch.rbf_neg_mu_inv_sigma.clear();
     let denom = (num_rbf - 1) as f32;
-    for m in 0..num_rbf {
-        scratch
-            .rbf_mu
-            .push(2.0_f32 + (m as f32) * (20.0_f32 / denom));
-    }
     let inv_sigma = (num_rbf as f32) / 20.0_f32;
+    for m in 0..num_rbf {
+        let mu = 2.0_f32 + (m as f32) * (20.0_f32 / denom);
+        scratch.rbf_mu.push(mu);
+        scratch.rbf_neg_mu_inv_sigma.push(-mu * inv_sigma);
+    }
 
     h_e_out.clear();
     h_e_out.resize(len * k_eff * d, 0.0);
@@ -405,15 +419,9 @@ pub(crate) fn extract_initial_edge_embeddings(
 
         let rbf_slice = &scratch.rbf_tile[..tile_edges * rbf_dim];
         let e_slice = &mut scratch.tile_a[..tile_edges * d];
-        matmul_nt_strided(
+        matmul_nt_packed(
             rbf_slice,
-            StridedWeights {
-                data: weights.edge_embedding.weight,
-                out_dim: d,
-                in_dim: rbf_dim,
-                row_stride: edge_in,
-                col_offset: p,
-            },
+            PackedWeights::col_block(&weights.edge_embedding, p, rbf_dim),
             None,
             e_slice,
             tile_edges,
@@ -441,17 +449,14 @@ pub(crate) fn extract_initial_edge_embeddings(
                 let pos_vec = &scratch.pos_lut[bucket * d..(bucket + 1) * d];
                 let e_vec =
                     &mut e_slice[((q - q0) * k_eff + k) * d..((q - q0) * k_eff + k + 1) * d];
-                for (ev, &pv) in e_vec.iter_mut().zip(pos_vec) {
-                    *ev += pv;
-                }
-                layer_norm_in_place(e_vec, weights.norm_edges.weight, weights.norm_edges.bias);
+                add_and_layer_norm_in_place(e_vec, pos_vec, &weights.norm_edges);
             }
         }
 
         let h_e_tile = &mut h_e_out[q0 * k_eff * d..q1 * k_eff * d];
-        matmul_nt_strided(
+        matmul_nt_packed(
             e_slice,
-            StridedWeights::full(&weights.w_e),
+            PackedWeights::full(&weights.w_e),
             weights.w_e.bias,
             h_e_tile,
             tile_edges,

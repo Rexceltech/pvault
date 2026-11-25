@@ -624,6 +624,24 @@ fn fail_closed_pvmpnn01_format_and_non_canonical_residues() {
     .expect("non-canonical");
     assert!(nc_out.wt_tokens.iter().all(|&t| t == 20));
     assert!(nc_out.ddg_log_odds.iter().flatten().all(|v| v.is_finite()));
+}
+
+#[test]
+fn fail_closed_legacy_v1_and_k_eff_mismatch() {
+    let weights_buf = AlignedWeightsBuf::from_slice(TINY_WEIGHTS_BYTES);
+    let weights = weights_buf.as_view().expect("tiny view");
+    let mut scratch = MpnnScratch::new();
+
+    // Legacy v1 header version (re-signed CRC) must fail closed with UnsupportedVersion(1).
+    let mut legacy_v1 = weights_buf.clone();
+    let mut hdr5: RawMpnnHeader = *bytemuck::from_bytes(&legacy_v1.as_bytes()[..64]);
+    hdr5.version = 1;
+    hdr5.header_crc32c = hdr5.compute_header_crc32c();
+    legacy_v1.as_bytes_mut()[..64].copy_from_slice(bytemuck::bytes_of(&hdr5));
+    assert_eq!(
+        legacy_v1.as_view().unwrap_err(),
+        MpnnFormatError::UnsupportedVersion(1)
+    );
 
     // Cross-k_neighbors encoded backbone mismatch (k=6 encoded vs k=4 weights, same hidden_dim=8)
     // must fail closed rather than silently evaluating against the wrong k-NN graph.
