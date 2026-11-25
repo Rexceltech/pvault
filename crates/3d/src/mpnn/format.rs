@@ -11,8 +11,8 @@ use core::fmt;
 
 /// 8-byte `PVMPNN01` sidecar magic.
 pub const PVMPNN_MAGIC: [u8; 8] = *b"PVMPNN01";
-/// Current `PVMPNN01` wire format version.
-pub const PVMPNN_VERSION: u32 = 1;
+/// Current `PVMPNN01` wire format version (`2` = pre-packed `[N/16][K][16]` + `[N%16][K]` BLIS panels).
+pub const PVMPNN_VERSION: u32 = 2;
 /// Exact `RawMpnnHeader` byte length (`64 B`).
 pub const PVMPNN_HEADER_BYTES: usize = 64;
 /// Required cache-line alignment for the header, every tensor slab, attribution slab, and EOF (`64 B`).
@@ -335,13 +335,32 @@ impl AlignedWeightsBuf {
     }
 }
 
-/// Zero-copy row-major `[out_dim, in_dim]` linear projection weights with optional bias.
+/// Zero-copy pre-packed `[out_dim / 16][in_dim][16]` BLIS panel + trailing row-major
+/// `[out_dim % 16][in_dim]` linear projection weights with optional bias.
 #[derive(Copy, Clone, Debug)]
 pub struct LinearWeights<'a> {
-    pub weight: &'a [f32],
+    /// Pre-packed full 16-row panels (`(out_dim / 16) * in_dim` vectors of `[f32; 16]`).
+    /// Each vector is 64 bytes (`16 * 4 B`) and 64-byte aligned inside `PVMPNN01` v2 slabs.
+    pub panels: &'a [[f32; 16]],
+    /// Trailing row-major `[out_dim % 16][in_dim]` rows (empty whenever `out_dim % 16 == 0`).
+    pub tail: &'a [f32],
     pub bias: Option<&'a [f32]>,
     pub out_dim: usize,
     pub in_dim: usize,
+}
+
+impl LinearWeights<'_> {
+    /// Reads logical matrix element `(row, col)` from the pre-packed panel or row-major tail.
+    #[inline]
+    #[must_use]
+    pub fn weight_at(&self, row: usize, col: usize) -> f32 {
+        let n_full = (self.out_dim / 16) * 16;
+        if row < n_full {
+            self.panels[(row / 16) * self.in_dim + col][row % 16]
+        } else {
+            self.tail[(row - n_full) * self.in_dim + col]
+        }
+    }
 }
 
 /// Zero-copy `LayerNorm(D, eps=1e-5)` affine scale and shift parameters.
@@ -479,14 +498,19 @@ impl<'a> TensorCursor<'a> {
         let count = out_dim
             .checked_mul(in_dim)
             .ok_or(MpnnFormatError::InvalidDimensions)?;
-        let weight = self.next_f32_slice(count)?;
+        let raw_weight = self.next_f32_slice(count)?;
+        let n_full = (out_dim / 16) * 16;
+        let panel_floats = n_full * in_dim;
+        let (panel_raw, tail) = raw_weight.split_at(panel_floats);
+        let panels: &'a [[f32; 16]] = bytemuck::cast_slice(panel_raw);
         let bias = if has_bias {
             Some(self.next_f32_slice(out_dim)?)
         } else {
             None
         };
         Ok(LinearWeights {
-            weight,
+            panels,
+            tail,
             bias,
             out_dim,
             in_dim,
@@ -855,8 +879,94 @@ pub fn canonical_tensor_lengths(config: MpnnConfig) -> Vec<usize> {
     lens
 }
 
-/// Serializes an ordered slice of `f32` weight tensors into a validated 64-byte-aligned `PVMPNN01`
-/// buffer (used by synthetic tests, benchmarks, and round-trip verification).
+/// Canonical tensor packing metadata: `Some((out_dim, in_dim))` for linear weight matrices packed
+/// into `[out_dim/16][in_dim][16]` + `[out_dim%16][in_dim]`, or `None` for 1D vectors and `W_s`.
+fn canonical_linear_shapes(config: MpnnConfig) -> Vec<Option<(usize, usize)>> {
+    let d = config.hidden_dim;
+    let mut shapes = Vec::with_capacity(config.expected_tensor_count());
+    shapes.push(Some((config.pos_emb_dim, config.pos_bucket_count())));
+    shapes.push(None);
+    shapes.push(Some((d, config.edge_in_dim())));
+    shapes.push(None);
+    shapes.push(None);
+    shapes.push(Some((d, d)));
+    shapes.push(None);
+    shapes.push(None); // W_s token lookup table remains row-major [vocab_size, d].
+    for _ in 0..config.num_enc_layers {
+        shapes.extend_from_slice(&[
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some((d, 3 * d)),
+            None,
+            Some((d, d)),
+            None,
+            Some((d, d)),
+            None,
+            Some((d, 3 * d)),
+            None,
+            Some((d, d)),
+            None,
+            Some((d, d)),
+            None,
+            Some((4 * d, d)),
+            None,
+            Some((d, 4 * d)),
+            None,
+        ]);
+    }
+    for _ in 0..config.num_dec_layers {
+        shapes.extend_from_slice(&[
+            None,
+            None,
+            None,
+            None,
+            Some((d, 4 * d)),
+            None,
+            Some((d, d)),
+            None,
+            Some((d, d)),
+            None,
+            Some((4 * d, d)),
+            None,
+            Some((d, 4 * d)),
+            None,
+        ]);
+    }
+    shapes.push(Some((config.vocab_size, d)));
+    shapes.push(None);
+    shapes
+}
+
+/// Packs a row-major `[out_dim, in_dim]` matrix into `[out_dim/16][in_dim][16]` panels followed
+/// immediately by the `[out_dim%16][in_dim]` row-major tail.
+pub(crate) fn pack_linear_row_major(
+    src: &[f32],
+    out_dim: usize,
+    in_dim: usize,
+    dst: &mut Vec<f32>,
+) {
+    dst.clear();
+    dst.reserve(out_dim * in_dim);
+    let n_panels = out_dim / 16;
+    let n_full = n_panels * 16;
+    for p in 0..n_panels {
+        let row_base = p * 16;
+        for k in 0..in_dim {
+            for lane in 0..16 {
+                dst.push(src[(row_base + lane) * in_dim + k]);
+            }
+        }
+    }
+    dst.extend_from_slice(&src[n_full * in_dim..]);
+}
+
+/// Serializes an ordered slice of row-major `f32` weight tensors into a validated 64-byte-aligned
+/// `PVMPNN01` v2 buffer (packing every 2D linear weight matrix into `[N/16][K][16]` + `[N%16][K]`
+/// BLIS panels; used by synthetic tests, benchmarks, and round-trip verification).
 pub fn serialize_mpnn_weights(
     config: MpnnConfig,
     model_kind: MpnnModelKind,
@@ -871,6 +981,7 @@ pub fn serialize_mpnn_weights(
         return Err(MpnnFormatError::InvalidAttribution);
     }
     let expected_lens = canonical_tensor_lengths(config);
+    let linear_shapes = canonical_linear_shapes(config);
     if tensors.len() != expected_lens.len() {
         let expected =
             u16::try_from(expected_lens.len()).map_err(|_| MpnnFormatError::InvalidDimensions)?;
@@ -909,8 +1020,14 @@ pub fn serialize_mpnn_weights(
 
     let mut raw = vec![0u8; total_bytes];
     let mut cursor = PVMPNN_HEADER_BYTES;
-    for &t in tensors {
-        let tb: &[u8] = bytemuck::cast_slice(t);
+    let mut packed_scratch = Vec::new();
+    for (&t, &shape_opt) in tensors.iter().zip(&linear_shapes) {
+        let tb: &[u8] = if let Some((out_dim, in_dim)) = shape_opt {
+            pack_linear_row_major(t, out_dim, in_dim, &mut packed_scratch);
+            bytemuck::cast_slice(&packed_scratch)
+        } else {
+            bytemuck::cast_slice(t)
+        };
         raw[cursor..cursor + tb.len()].copy_from_slice(tb);
         cursor += tb.len().div_ceil(PVMPNN_ALIGN) * PVMPNN_ALIGN;
     }
@@ -1078,5 +1195,91 @@ mod tests {
                 elem_idx: 0
             })
         ));
+
+        // Legacy v1 version header must fail closed with UnsupportedVersion(1).
+        let mut legacy_v1 = buf;
+        let mut hdr_v1: RawMpnnHeader = *bytemuck::from_bytes(&legacy_v1.as_bytes()[..64]);
+        hdr_v1.version = 1;
+        hdr_v1.header_crc32c = hdr_v1.compute_header_crc32c();
+        legacy_v1.as_bytes_mut()[..64].copy_from_slice(bytemuck::bytes_of(&hdr_v1));
+        assert_eq!(
+            legacy_v1.as_view().unwrap_err(),
+            MpnnFormatError::UnsupportedVersion(1)
+        );
+    }
+
+    #[test]
+    fn packed_panel_bijection_and_non_finite_tail_check() {
+        // Test full panels (N=16, 32, 64) and mixed panel+tail (W_out N=21 = 16 + 5).
+        let cfg = MpnnConfig {
+            hidden_dim: 32,
+            pos_emb_dim: 16,
+            num_enc_layers: 1,
+            num_dec_layers: 1,
+            k_neighbors: 4,
+            num_rbf: 2,
+            max_rel_pos: 4,
+            vocab_size: MPNN_VOCAB_SIZE,
+        };
+        let lens = canonical_tensor_lengths(cfg);
+        let owned: Vec<Vec<f32>> = lens
+            .iter()
+            .enumerate()
+            .map(|(t, &n)| {
+                (0..n)
+                    .map(|k| ((t * 97 + k * 13) % 1021) as f32 * 0.001 - 0.5)
+                    .collect()
+            })
+            .collect();
+        let refs: Vec<&[f32]> = owned.iter().map(Vec::as_slice).collect();
+        let buf = serialize_mpnn_weights(
+            cfg,
+            MpnnModelKind::ProteinMpnn,
+            &refs,
+            "MIT License (packed bijection test)",
+        )
+        .expect("serialize");
+        let view = buf.as_view().expect("view");
+
+        // Verify 64-byte alignment of panels and exact element bijection for W_e (32x32) & W_out (21x32).
+        let w_e = view.w_e();
+        assert_eq!(w_e.panels.len(), 2 * 32);
+        assert!(w_e.tail.is_empty());
+        assert_eq!((w_e.panels.as_ptr() as usize) % PVMPNN_ALIGN, 0);
+        for row in 0..32 {
+            for col in 0..32 {
+                assert_eq!(w_e.weight_at(row, col), owned[5][row * 32 + col]);
+            }
+        }
+
+        let w_out = view.w_out();
+        assert_eq!(w_out.panels.len(), 32);
+        assert_eq!(w_out.tail.len(), 5 * 32);
+        assert_eq!((w_out.panels.as_ptr() as usize) % PVMPNN_ALIGN, 0);
+        assert_eq!((w_out.tail.as_ptr() as usize) % PVMPNN_ALIGN, 0);
+        let w_out_src = &owned[owned.len() - 2];
+        for row in 0..MPNN_VOCAB_SIZE {
+            for col in 0..32 {
+                assert_eq!(w_out.weight_at(row, col), w_out_src[row * 32 + col]);
+            }
+        }
+
+        // Inject NaN into W_out's tail region (row 16, col 0 => elem_idx = 16 * 32 = 512) and re-sign CRC.
+        let tail_offset = (w_out.tail.as_ptr() as usize) - (buf.as_bytes().as_ptr() as usize);
+        let mut bad_tail = buf.clone();
+        bad_tail.as_bytes_mut()[tail_offset..tail_offset + 4]
+            .copy_from_slice(&f32::NAN.to_le_bytes());
+        let new_crc = crc32c_castagnoli(&bad_tail.as_bytes()[64..]);
+        let mut hdr: RawMpnnHeader = *bytemuck::from_bytes(&bad_tail.as_bytes()[..64]);
+        hdr.crc32c = new_crc;
+        hdr.header_crc32c = hdr.compute_header_crc32c();
+        bad_tail.as_bytes_mut()[..64].copy_from_slice(bytemuck::bytes_of(&hdr));
+        assert_eq!(
+            bad_tail.as_view().unwrap_err(),
+            MpnnFormatError::NonFiniteWeight {
+                tensor_idx: owned.len() - 2,
+                elem_idx: 16 * 32,
+            }
+        );
     }
 }

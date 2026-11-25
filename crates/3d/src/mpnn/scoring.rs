@@ -16,9 +16,10 @@ use crate::mpnn::features::{
 };
 use crate::mpnn::format::{DecLayerWeights, MpnnWeightsView};
 use crate::mpnn::kernel::{
-    EDGE_TILE_RESIDUES, MPNN_MESSAGE_SCALE, MpnnScratch, StridedWeights,
-    add_and_layer_norm_in_place, apply_ffn_and_norm2, load_decoder_w1_e_tile, log_softmax_21,
-    matmul_nt_strided, maybe_cache_decoder_w1_e, run_edge_mlp_tail, run_encoder_layer,
+    EDGE_TILE_RESIDUES, MPNN_MESSAGE_SCALE, MpnnScratch, PackedWeights, accum_vec_in_place,
+    add_scaled_and_layer_norm_in_place, add_self_nbr_in_place, add_self_nbr_seq_in_place,
+    apply_ffn_and_norm2, log_softmax_21, matmul_nt_packed, maybe_cache_decoder_w1_e,
+    run_edge_mlp_tail, run_encoder_layer, write_fused_w1_e_add2, write_fused_w1_e_add3,
 };
 use crate::mpnn::{
     MPNN_CANONICAL_AA_COUNT, MPNN_VOCAB_SIZE, MpnnBackboneInput, MpnnInputError, MpnnSequenceInput,
@@ -217,9 +218,9 @@ fn project_to_log_probs(
     len: usize,
 ) -> Vec<[f32; MPNN_VOCAB_SIZE]> {
     let mut logits_flat = vec![0.0_f32; len * MPNN_VOCAB_SIZE];
-    matmul_nt_strided(
+    matmul_nt_packed(
         h_v,
-        StridedWeights::full(&weights.w_out),
+        PackedWeights::full(&weights.w_out),
         weights.w_out.bias,
         &mut logits_flat,
         len,
@@ -261,35 +262,37 @@ fn run_unconditional_decoder_layer(
     scratch.tile_b.resize(max_tile_edges * d, 0.0);
     scratch.tile_c.resize(max_tile_edges * d, 0.0);
 
-    matmul_nt_strided(
+    matmul_nt_packed(
         h_v,
-        StridedWeights::col_block(&layer.w1, 0, d),
+        PackedWeights::col_block(&layer.w1, 0, d),
         layer.w1.bias,
         &mut scratch.node_self[..len * d],
         len,
         false,
     );
-    matmul_nt_strided(
+    matmul_nt_packed(
         &encoded.h_v_enc,
-        StridedWeights::col_block(&layer.w1, 3 * d, d),
+        PackedWeights::col_block(&layer.w1, 3 * d, d),
         None,
         &mut scratch.node_enc_nbr[..len * d],
         len,
         false,
     );
 
+    let w1_edge = PackedWeights::col_block(&layer.w1, d, d);
     let mut q0 = 0;
     while q0 < len {
         let q1 = (q0 + EDGE_TILE_RESIDUES).min(len);
         let tile_edges = (q1 - q0) * k_eff;
-        load_decoder_w1_e_tile(
-            layer,
-            &encoded.h_e,
+        let start = q0 * k_eff * d;
+        let end = q1 * k_eff * d;
+        matmul_nt_packed(
+            &encoded.h_e[start..end],
+            w1_edge,
             None,
-            q0,
-            q1,
-            k_eff,
             &mut scratch.tile_a,
+            tile_edges,
+            false,
         );
 
         for q in q0..q1 {
@@ -300,9 +303,7 @@ fn run_unconditional_decoder_layer(
                 let nbr_vec = &scratch.node_enc_nbr[j * d..(j + 1) * d];
                 let dst =
                     &mut scratch.tile_a[((q - q0) * k_eff + k) * d..((q - q0) * k_eff + k + 1) * d];
-                for ((dv, &sv), &nv) in dst.iter_mut().zip(self_vec).zip(nbr_vec) {
-                    *dv += sv + nv;
-                }
+                add_self_nbr_in_place(dst, self_vec, nbr_vec);
             }
         }
 
@@ -346,15 +347,10 @@ fn reduce_tile_and_norm1(
         dh_q.fill(0.0);
         for k in 0..k_eff {
             let msg = &scratch.tile_c[((q - q0) * k_eff + k) * d..((q - q0) * k_eff + k + 1) * d];
-            for (acc, &mv) in dh_q.iter_mut().zip(msg) {
-                *acc += mv;
-            }
-        }
-        for acc in dh_q.iter_mut() {
-            *acc *= inv_scale;
+            accum_vec_in_place(dh_q, msg);
         }
         let hv_q = &mut h_v[q * d..(q + 1) * d];
-        add_and_layer_norm_in_place(hv_q, dh_q, &layer.norm1);
+        add_scaled_and_layer_norm_in_place(hv_q, dh_q, inv_scale, &layer.norm1);
     }
 }
 
@@ -424,44 +420,42 @@ fn prepare_causal_node_projections(
     scratch.tile_b.resize(max_tile_edges * d, 0.0);
     scratch.tile_c.resize(max_tile_edges * d, 0.0);
 
-    matmul_nt_strided(
+    matmul_nt_packed(
         h_v,
-        StridedWeights::col_block(&layer.w1, 0, d),
+        PackedWeights::col_block(&layer.w1, 0, d),
         layer.w1.bias,
         &mut scratch.node_self[..len * d],
         len,
         false,
     );
-    matmul_nt_strided(
+    matmul_nt_packed(
         &scratch.h_s[..len * d],
-        StridedWeights::col_block(&layer.w1, 2 * d, d),
+        PackedWeights::col_block(&layer.w1, 2 * d, d),
         None,
         &mut scratch.node_seq[..len * d],
         len,
         false,
     );
-    matmul_nt_strided(
+    matmul_nt_packed(
         h_v,
-        StridedWeights::col_block(&layer.w1, 3 * d, d),
+        PackedWeights::col_block(&layer.w1, 3 * d, d),
         None,
         &mut scratch.node_nbr[..len * d],
         len,
         false,
     );
-    matmul_nt_strided(
+    matmul_nt_packed(
         &encoded.h_v_enc,
-        StridedWeights::col_block(&layer.w1, 3 * d, d),
+        PackedWeights::col_block(&layer.w1, 3 * d, d),
         None,
         &mut scratch.node_enc_nbr[..len * d],
         len,
         false,
     );
-    for (bw, &sv) in scratch.node_nbr[..len * d]
-        .iter_mut()
-        .zip(&scratch.node_seq[..len * d])
-    {
-        *bw += sv;
-    }
+    accum_vec_in_place(
+        &mut scratch.node_nbr[..len * d],
+        &scratch.node_seq[..len * d],
+    );
 }
 
 /// Evaluates one `DecLayer` under a causal `rank` permutation (`mask_bw = rank[j] < rank[q]`).
@@ -477,18 +471,20 @@ fn run_causal_decoder_layer(
     let d = encoded.hidden_dim;
     prepare_causal_node_projections(layer, encoded, h_v, scratch);
 
+    let w1_edge = PackedWeights::col_block(&layer.w1, d, d);
     let mut q0 = 0;
     while q0 < len {
         let q1 = (q0 + EDGE_TILE_RESIDUES).min(len);
         let tile_edges = (q1 - q0) * k_eff;
-        load_decoder_w1_e_tile(
-            layer,
-            &encoded.h_e,
+        let start = q0 * k_eff * d;
+        let end = q1 * k_eff * d;
+        matmul_nt_packed(
+            &encoded.h_e[start..end],
+            w1_edge,
             None,
-            q0,
-            q1,
-            k_eff,
             &mut scratch.tile_a,
+            tile_edges,
+            false,
         );
         for q in q0..q1 {
             let rank_q = rank[q];
@@ -503,9 +499,7 @@ fn run_causal_decoder_layer(
                 };
                 let dst =
                     &mut scratch.tile_a[((q - q0) * k_eff + k) * d..((q - q0) * k_eff + k + 1) * d];
-                for ((dv, &sv), &nv) in dst.iter_mut().zip(self_vec).zip(nbr_vec) {
-                    *dv += sv + nv;
-                }
+                add_self_nbr_in_place(dst, self_vec, nbr_vec);
             }
         }
         run_edge_mlp_tail(
@@ -788,8 +782,171 @@ pub fn canonical_tied_decoding_order(len: usize, target: usize) -> Vec<usize> {
     order
 }
 
+/// Scatters tile messages (`msg0_fw` in `tile_c`, `msg0_bw` in `rbf_tile`) across all `n_levels`
+/// into `scratch.dh_levels` via an exact subtraction-free $O((K + B) \cdot D)$ 3-bucket prefix/suffix
+/// scan matching `tied_attends_backward(q, p, lv, tree_bits) = (b < lv) || (b > lv && p < q)`.
+fn scatter_tied_layer0_tile_prefix_suffix(
+    encoded: &MpnnEncodedBackbone,
+    q_range: core::ops::Range<usize>,
+    tree_bits: usize,
+    scratch: &mut MpnnScratch,
+) {
+    let q0 = q_range.start;
+    let len = encoded.len;
+    let k_eff = encoded.k_eff;
+    let d = encoded.hidden_dim;
+    let n_levels = tree_bits + 1;
+    let bucket_floats = n_levels * d;
+
+    scratch.tied_l0_all_bw.resize(bucket_floats, 0.0);
+    scratch.tied_l0_all_fw.resize(bucket_floats, 0.0);
+    scratch.tied_l0_suf_mix.resize(bucket_floats, 0.0);
+
+    for q in q_range {
+        let all_bw = &mut scratch.tied_l0_all_bw[..bucket_floats];
+        let all_fw = &mut scratch.tied_l0_all_fw[..bucket_floats];
+        let suf_mix = &mut scratch.tied_l0_suf_mix[..bucket_floats];
+        all_bw.fill(0.0);
+        all_fw.fill(0.0);
+        suf_mix.fill(0.0);
+
+        for (k, &nbr_u32) in encoded.edge_idx[q * k_eff..(q + 1) * k_eff]
+            .iter()
+            .enumerate()
+        {
+            let p = nbr_u32 as usize;
+            let b = tied_pair_level(q, p, tree_bits);
+            let b_off = b * d;
+            let off = ((q - q0) * k_eff + k) * d;
+            let msg_fw = &scratch.tile_c[off..off + d];
+            let msg_bw = &scratch.rbf_tile[off..off + d];
+            accum_vec_in_place(&mut all_bw[b_off..b_off + d], msg_bw);
+            accum_vec_in_place(&mut all_fw[b_off..b_off + d], msg_fw);
+            let suf_src = if p < q { msg_bw } else { msg_fw };
+            accum_vec_in_place(&mut suf_mix[b_off..b_off + d], suf_src);
+        }
+
+        // Forward prefix pass: dh_levels[lv, q] = sum_{b < lv} all_bw[b] + all_fw[lv].
+        // Reuse scratch.dh[0..d] as running prefix accumulator (L1D-resident).
+        let prefix = &mut scratch.dh[..d];
+        prefix.fill(0.0);
+        for lv in 0..n_levels {
+            let dh_q = &mut scratch.dh_levels[lv * len * d + q * d..lv * len * d + (q + 1) * d];
+            let fw_lv = &all_fw[lv * d..(lv + 1) * d];
+            let (dc, dr) = dh_q.as_chunks_mut::<8>();
+            let (pc, pr) = prefix.as_chunks::<8>();
+            let (fc, fr) = fw_lv.as_chunks::<8>();
+            let n8 = dc.len().min(pc.len()).min(fc.len());
+            for ((dv, pv), fv) in dc[..n8].iter_mut().zip(&pc[..n8]).zip(&fc[..n8]) {
+                for i in 0..8 {
+                    dv[i] = pv[i] + fv[i];
+                }
+            }
+            for ((dv, &pv), &fv) in dr.iter_mut().zip(pr).zip(fr) {
+                *dv = pv + fv;
+            }
+            accum_vec_in_place(prefix, &all_bw[lv * d..(lv + 1) * d]);
+        }
+
+        // Backward suffix pass: dh_levels[lv, q] += sum_{b > lv} suf_mix[b].
+        let suffix = &mut scratch.dh[..d];
+        suffix.fill(0.0);
+        for lv in (0..n_levels).rev() {
+            let dh_q = &mut scratch.dh_levels[lv * len * d + q * d..lv * len * d + (q + 1) * d];
+            accum_vec_in_place(dh_q, suffix);
+            accum_vec_in_place(suffix, &suf_mix[lv * d..(lv + 1) * d]);
+        }
+    }
+}
+
+/// Selects whether Layer-0 tied-ddG assembles forward-only (`h_V_enc`) or backward (`h_V_enc + h_S`)
+/// neighbor inputs into `scratch.tile_a`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum TiedLayer0Pass {
+    Forward,
+    Backward,
+}
+
+fn fill_tied_layer0_tile_input(
+    layer: &DecLayerWeights<'_>,
+    encoded: &MpnnEncodedBackbone,
+    q_range: core::ops::Range<usize>,
+    cached_w1_e: bool,
+    pass: TiedLayer0Pass,
+    scratch: &mut MpnnScratch,
+) {
+    let q0 = q_range.start;
+    let q1 = q_range.end;
+    let k_eff = encoded.k_eff;
+    let d = encoded.hidden_dim;
+    let tile_edges = (q1 - q0) * k_eff;
+    let tile_start = q0 * k_eff * d;
+    let tile_end = q1 * k_eff * d;
+
+    if cached_w1_e {
+        let cached = &scratch.w1_e_cache[tile_start..tile_end];
+        for q in q0..q1 {
+            let self_vec = &scratch.node_self[q * d..(q + 1) * d];
+            for (k, &nbr_u32) in encoded.edge_idx[q * k_eff..(q + 1) * k_eff]
+                .iter()
+                .enumerate()
+            {
+                let j = nbr_u32 as usize;
+                let off = ((q - q0) * k_eff + k) * d;
+                match pass {
+                    TiedLayer0Pass::Forward => write_fused_w1_e_add2(
+                        &mut scratch.tile_a[off..off + d],
+                        &cached[off..off + d],
+                        self_vec,
+                        &scratch.node_enc_nbr[j * d..(j + 1) * d],
+                    ),
+                    TiedLayer0Pass::Backward => write_fused_w1_e_add3(
+                        &mut scratch.tile_a[off..off + d],
+                        &cached[off..off + d],
+                        self_vec,
+                        &scratch.node_enc_nbr[j * d..(j + 1) * d],
+                        &scratch.node_seq[j * d..(j + 1) * d],
+                    ),
+                }
+            }
+        }
+    } else {
+        matmul_nt_packed(
+            &encoded.h_e[tile_start..tile_end],
+            PackedWeights::col_block(&layer.w1, d, d),
+            None,
+            &mut scratch.tile_a,
+            tile_edges,
+            false,
+        );
+        for q in q0..q1 {
+            let self_vec = &scratch.node_self[q * d..(q + 1) * d];
+            for (k, &nbr_u32) in encoded.edge_idx[q * k_eff..(q + 1) * k_eff]
+                .iter()
+                .enumerate()
+            {
+                let j = nbr_u32 as usize;
+                let off = ((q - q0) * k_eff + k) * d;
+                match pass {
+                    TiedLayer0Pass::Forward => add_self_nbr_in_place(
+                        &mut scratch.tile_a[off..off + d],
+                        self_vec,
+                        &scratch.node_enc_nbr[j * d..(j + 1) * d],
+                    ),
+                    TiedLayer0Pass::Backward => add_self_nbr_seq_in_place(
+                        &mut scratch.tile_a[off..off + d],
+                        self_vec,
+                        &scratch.node_enc_nbr[j * d..(j + 1) * d],
+                        &scratch.node_seq[j * d..(j + 1) * d],
+                    ),
+                }
+            }
+        }
+    }
+}
+
 /// Computes `msg0_fw` (`scratch.tile_c`) and `msg0_bw` (`scratch.rbf_tile`) for tile `q0..q1`
-/// and scatters them across all `n_levels` into `scratch.dh_levels`.
+/// and scatters them across all `n_levels` into `scratch.dh_levels` with zero `w1_e_cache` copy.
 fn eval_and_scatter_tied_layer0_tile(
     layer: &DecLayerWeights<'_>,
     encoded: &MpnnEncodedBackbone,
@@ -800,38 +957,17 @@ fn eval_and_scatter_tied_layer0_tile(
 ) {
     let q0 = q_range.start;
     let q1 = q_range.end;
-    let len = encoded.len;
-    let k_eff = encoded.k_eff;
-    let d = encoded.hidden_dim;
-    let tile_edges = (q1 - q0) * k_eff;
-    let n_levels = tree_bits + 1;
-    let cache_slice = cached_w1_e.then_some(scratch.w1_e_cache.as_slice());
+    let tile_edges = (q1 - q0) * encoded.k_eff;
 
     // Pass 1: msg0_fw -> scratch.tile_c
-    load_decoder_w1_e_tile(
+    fill_tied_layer0_tile_input(
         layer,
-        &encoded.h_e,
-        cache_slice,
-        q0,
-        q1,
-        k_eff,
-        &mut scratch.tile_a,
+        encoded,
+        q0..q1,
+        cached_w1_e,
+        TiedLayer0Pass::Forward,
+        scratch,
     );
-    for q in q0..q1 {
-        let self_vec = &scratch.node_self[q * d..(q + 1) * d];
-        for (k, &nbr_u32) in encoded.edge_idx[q * k_eff..(q + 1) * k_eff]
-            .iter()
-            .enumerate()
-        {
-            let j = nbr_u32 as usize;
-            let nbr_vec = &scratch.node_enc_nbr[j * d..(j + 1) * d];
-            let dst =
-                &mut scratch.tile_a[((q - q0) * k_eff + k) * d..((q - q0) * k_eff + k + 1) * d];
-            for ((dv, &sv), &nv) in dst.iter_mut().zip(self_vec).zip(nbr_vec) {
-                *dv += sv + nv;
-            }
-        }
-    }
     run_edge_mlp_tail(
         &layer.w2,
         &layer.w3,
@@ -842,31 +978,14 @@ fn eval_and_scatter_tied_layer0_tile(
     );
 
     // Pass 2: msg0_bw -> scratch.rbf_tile
-    load_decoder_w1_e_tile(
+    fill_tied_layer0_tile_input(
         layer,
-        &encoded.h_e,
-        cache_slice,
-        q0,
-        q1,
-        k_eff,
-        &mut scratch.tile_a,
+        encoded,
+        q0..q1,
+        cached_w1_e,
+        TiedLayer0Pass::Backward,
+        scratch,
     );
-    for q in q0..q1 {
-        let self_vec = &scratch.node_self[q * d..(q + 1) * d];
-        for (k, &nbr_u32) in encoded.edge_idx[q * k_eff..(q + 1) * k_eff]
-            .iter()
-            .enumerate()
-        {
-            let j = nbr_u32 as usize;
-            let nbr_vec = &scratch.node_enc_nbr[j * d..(j + 1) * d];
-            let seq_vec = &scratch.node_seq[j * d..(j + 1) * d];
-            let dst =
-                &mut scratch.tile_a[((q - q0) * k_eff + k) * d..((q - q0) * k_eff + k + 1) * d];
-            for (((dv, &sv), &nv), &qv) in dst.iter_mut().zip(self_vec).zip(nbr_vec).zip(seq_vec) {
-                *dv += sv + nv + qv;
-            }
-        }
-    }
     run_edge_mlp_tail(
         &layer.w2,
         &layer.w3,
@@ -876,29 +995,7 @@ fn eval_and_scatter_tied_layer0_tile(
         tile_edges,
     );
 
-    // Scatter tile messages across all n_levels directly from L2 cache.
-    for lv in 0..n_levels {
-        let lv_base = lv * len * d;
-        for q in q0..q1 {
-            let dh_q = &mut scratch.dh_levels[lv_base + q * d..lv_base + (q + 1) * d];
-            for (k, &nbr_u32) in encoded.edge_idx[q * k_eff..(q + 1) * k_eff]
-                .iter()
-                .enumerate()
-            {
-                let p = nbr_u32 as usize;
-                let (attends, _) = tied_attends_backward(q, p, lv, tree_bits);
-                let off = ((q - q0) * k_eff + k) * d;
-                let msg = if attends {
-                    &scratch.rbf_tile[off..off + d]
-                } else {
-                    &scratch.tile_c[off..off + d]
-                };
-                for (acc, &mv) in dh_q.iter_mut().zip(msg) {
-                    *acc += mv;
-                }
-            }
-        }
-    }
+    scatter_tied_layer0_tile_prefix_suffix(encoded, q0..q1, tree_bits, scratch);
 }
 
 /// Layer 0 of multi-layer tied-ddG: computes `msg0_fw` and `msg0_bw` strictly per `B_q <= 16`
@@ -917,8 +1014,8 @@ fn run_tied_decoder_layer0(
     scratch.node_self.resize(len * d, 0.0);
     scratch.node_seq.resize(len * d, 0.0);
     scratch.node_enc_nbr.resize(len * d, 0.0);
+    scratch.dh.resize(len * d, 0.0);
     scratch.dh_levels.resize(n_levels * len * d, 0.0);
-    scratch.dh_levels[..n_levels * len * d].fill(0.0);
 
     let max_tile_edges = EDGE_TILE_RESIDUES.min(len) * k_eff;
     scratch.tile_a.resize(max_tile_edges * d, 0.0);
@@ -926,25 +1023,25 @@ fn run_tied_decoder_layer0(
     scratch.tile_c.resize(max_tile_edges * d, 0.0);
     scratch.rbf_tile.resize(max_tile_edges * d, 0.0);
 
-    matmul_nt_strided(
+    matmul_nt_packed(
         &encoded.h_v_enc,
-        StridedWeights::col_block(&layer.w1, 0, d),
+        PackedWeights::col_block(&layer.w1, 0, d),
         layer.w1.bias,
         &mut scratch.node_self[..len * d],
         len,
         false,
     );
-    matmul_nt_strided(
+    matmul_nt_packed(
         &scratch.h_s[..len * d],
-        StridedWeights::col_block(&layer.w1, 2 * d, d),
+        PackedWeights::col_block(&layer.w1, 2 * d, d),
         None,
         &mut scratch.node_seq[..len * d],
         len,
         false,
     );
-    matmul_nt_strided(
+    matmul_nt_packed(
         &encoded.h_v_enc,
-        StridedWeights::col_block(&layer.w1, 3 * d, d),
+        PackedWeights::col_block(&layer.w1, 3 * d, d),
         None,
         &mut scratch.node_enc_nbr[..len * d],
         len,
@@ -967,11 +1064,13 @@ fn run_tied_decoder_layer0(
         let hv_lv = &mut scratch.h_v_levels_prev[lv_base..lv_base + len * d];
         hv_lv.copy_from_slice(&encoded.h_v_enc);
         for q in 0..len {
-            let dh_q = &mut scratch.dh_levels[lv_base + q * d..lv_base + (q + 1) * d];
-            for acc in dh_q.iter_mut() {
-                *acc *= inv_scale;
-            }
-            add_and_layer_norm_in_place(&mut hv_lv[q * d..(q + 1) * d], dh_q, &layer.norm1);
+            let dh_q = &scratch.dh_levels[lv_base + q * d..lv_base + (q + 1) * d];
+            add_scaled_and_layer_norm_in_place(
+                &mut hv_lv[q * d..(q + 1) * d],
+                dh_q,
+                inv_scale,
+                &layer.norm1,
+            );
         }
         apply_ffn_and_norm2(
             hv_lv,
@@ -985,21 +1084,97 @@ fn run_tied_decoder_layer0(
     }
 }
 
-/// Evaluates all `B_q <= 16` residue tiles for a single tied-ddG tree level `lv`.
-fn eval_tied_higher_layer_level(
-    layer: &DecLayerWeights<'_>,
-    encoded: &MpnnEncodedBackbone,
+#[derive(Copy, Clone)]
+struct TiedHigherLevelCtx {
     lv: usize,
     lv_start: usize,
     tree_bits: usize,
     cached_w1_e: bool,
+}
+
+fn fill_tied_higher_tile_input(
+    layer: &DecLayerWeights<'_>,
+    encoded: &MpnnEncodedBackbone,
+    q_range: core::ops::Range<usize>,
+    ctx: TiedHigherLevelCtx,
+    scratch: &mut MpnnScratch,
+) {
+    let q0 = q_range.start;
+    let q1 = q_range.end;
+    let len = encoded.len;
+    let k_eff = encoded.k_eff;
+    let d = encoded.hidden_dim;
+    let vi_base = (ctx.lv - ctx.lv_start) * len * d;
+    let tile_edges = (q1 - q0) * k_eff;
+    let tile_start = q0 * k_eff * d;
+    let tile_end = q1 * k_eff * d;
+
+    if ctx.cached_w1_e {
+        let cached = &scratch.w1_e_cache[tile_start..tile_end];
+        for q in q0..q1 {
+            let self_vec = &scratch.w1_vi_levels[vi_base + q * d..vi_base + (q + 1) * d];
+            for (k, &nbr_u32) in encoded.edge_idx[q * k_eff..(q + 1) * k_eff]
+                .iter()
+                .enumerate()
+            {
+                let p = nbr_u32 as usize;
+                let (attends, src_lv) = tied_attends_backward(q, p, ctx.lv, ctx.tree_bits);
+                let nbr_vec = if attends {
+                    let nb = src_lv * len * d + p * d;
+                    &scratch.w1_vj_levels[nb..nb + d]
+                } else {
+                    &scratch.node_enc_nbr[p * d..(p + 1) * d]
+                };
+                let off = ((q - q0) * k_eff + k) * d;
+                write_fused_w1_e_add2(
+                    &mut scratch.tile_a[off..off + d],
+                    &cached[off..off + d],
+                    self_vec,
+                    nbr_vec,
+                );
+            }
+        }
+    } else {
+        matmul_nt_packed(
+            &encoded.h_e[tile_start..tile_end],
+            PackedWeights::col_block(&layer.w1, d, d),
+            None,
+            &mut scratch.tile_a,
+            tile_edges,
+            false,
+        );
+        for q in q0..q1 {
+            let self_vec = &scratch.w1_vi_levels[vi_base + q * d..vi_base + (q + 1) * d];
+            for (k, &nbr_u32) in encoded.edge_idx[q * k_eff..(q + 1) * k_eff]
+                .iter()
+                .enumerate()
+            {
+                let p = nbr_u32 as usize;
+                let (attends, src_lv) = tied_attends_backward(q, p, ctx.lv, ctx.tree_bits);
+                let nbr_vec = if attends {
+                    let nb = src_lv * len * d + p * d;
+                    &scratch.w1_vj_levels[nb..nb + d]
+                } else {
+                    &scratch.node_enc_nbr[p * d..(p + 1) * d]
+                };
+                let off = ((q - q0) * k_eff + k) * d;
+                add_self_nbr_in_place(&mut scratch.tile_a[off..off + d], self_vec, nbr_vec);
+            }
+        }
+    }
+}
+
+/// Evaluates all `B_q <= 16` residue tiles for a single tied-ddG tree level `lv`.
+fn eval_tied_higher_layer_level(
+    layer: &DecLayerWeights<'_>,
+    encoded: &MpnnEncodedBackbone,
+    ctx: TiedHigherLevelCtx,
     scratch: &mut MpnnScratch,
 ) {
     let len = encoded.len;
     let k_eff = encoded.k_eff;
     let d = encoded.hidden_dim;
-    let lv_base = lv * len * d;
-    let vi_base = (lv - lv_start) * len * d;
+    let lv_base = ctx.lv * len * d;
     let inv_scale = MPNN_MESSAGE_SCALE.recip();
 
     scratch.h_v_levels_cur[lv_base..lv_base + len * d]
@@ -1009,38 +1184,7 @@ fn eval_tied_higher_layer_level(
     while q0 < len {
         let q1 = (q0 + EDGE_TILE_RESIDUES).min(len);
         let tile_edges = (q1 - q0) * k_eff;
-        let cache_slice = cached_w1_e.then_some(scratch.w1_e_cache.as_slice());
-        load_decoder_w1_e_tile(
-            layer,
-            &encoded.h_e,
-            cache_slice,
-            q0,
-            q1,
-            k_eff,
-            &mut scratch.tile_a,
-        );
-
-        for q in q0..q1 {
-            let self_vec = &scratch.w1_vi_levels[vi_base + q * d..vi_base + (q + 1) * d];
-            for (k, &nbr_u32) in encoded.edge_idx[q * k_eff..(q + 1) * k_eff]
-                .iter()
-                .enumerate()
-            {
-                let p = nbr_u32 as usize;
-                let (attends, src_lv) = tied_attends_backward(q, p, lv, tree_bits);
-                let nbr_vec = if attends {
-                    let nb = src_lv * len * d + p * d;
-                    &scratch.w1_vj_levels[nb..nb + d]
-                } else {
-                    &scratch.node_enc_nbr[p * d..(p + 1) * d]
-                };
-                let dst =
-                    &mut scratch.tile_a[((q - q0) * k_eff + k) * d..((q - q0) * k_eff + k + 1) * d];
-                for ((dv, &sv), &nv) in dst.iter_mut().zip(self_vec).zip(nbr_vec) {
-                    *dv += sv + nv;
-                }
-            }
-        }
+        fill_tied_higher_tile_input(layer, encoded, q0..q1, ctx, scratch);
 
         run_edge_mlp_tail(
             &layer.w2,
@@ -1057,16 +1201,12 @@ fn eval_tied_higher_layer_level(
             for k in 0..k_eff {
                 let msg =
                     &scratch.tile_c[((q - q0) * k_eff + k) * d..((q - q0) * k_eff + k + 1) * d];
-                for (acc, &mv) in dh_q.iter_mut().zip(msg) {
-                    *acc += mv;
-                }
+                accum_vec_in_place(dh_q, msg);
             }
-            for acc in dh_q.iter_mut() {
-                *acc *= inv_scale;
-            }
-            add_and_layer_norm_in_place(
+            add_scaled_and_layer_norm_in_place(
                 &mut scratch.h_v_levels_cur[lv_base + q * d..lv_base + (q + 1) * d],
                 dh_q,
+                inv_scale,
                 &layer.norm1,
             );
         }
@@ -1105,33 +1245,33 @@ fn run_tied_decoder_higher_layer(
     scratch.w1_vi_levels.resize(active_levels * len * d, 0.0);
     scratch.w1_vj_levels.resize(n_levels * len * d, 0.0);
 
-    matmul_nt_strided(
+    matmul_nt_packed(
         &scratch.h_s[..len * d],
-        StridedWeights::col_block(&layer.w1, 2 * d, d),
+        PackedWeights::col_block(&layer.w1, 2 * d, d),
         None,
         &mut scratch.node_seq[..len * d],
         len,
         false,
     );
-    matmul_nt_strided(
+    matmul_nt_packed(
         &encoded.h_v_enc,
-        StridedWeights::col_block(&layer.w1, 3 * d, d),
+        PackedWeights::col_block(&layer.w1, 3 * d, d),
         None,
         &mut scratch.node_enc_nbr[..len * d],
         len,
         false,
     );
-    matmul_nt_strided(
+    matmul_nt_packed(
         &scratch.h_v_levels_prev[lv_start * len * d..n_levels * len * d],
-        StridedWeights::col_block(&layer.w1, 0, d),
+        PackedWeights::col_block(&layer.w1, 0, d),
         layer.w1.bias,
         &mut scratch.w1_vi_levels[..active_levels * len * d],
         active_levels * len,
         false,
     );
-    matmul_nt_strided(
+    matmul_nt_packed(
         &scratch.h_v_levels_prev[..n_levels * len * d],
-        StridedWeights::col_block(&layer.w1, 3 * d, d),
+        PackedWeights::col_block(&layer.w1, 3 * d, d),
         None,
         &mut scratch.w1_vj_levels[..n_levels * len * d],
         n_levels * len,
@@ -1139,12 +1279,10 @@ fn run_tied_decoder_higher_layer(
     );
     for lv in 0..n_levels {
         let lv_base = lv * len * d;
-        for (dst, &sv) in scratch.w1_vj_levels[lv_base..lv_base + len * d]
-            .iter_mut()
-            .zip(&scratch.node_seq[..len * d])
-        {
-            *dst += sv;
-        }
+        accum_vec_in_place(
+            &mut scratch.w1_vj_levels[lv_base..lv_base + len * d],
+            &scratch.node_seq[..len * d],
+        );
     }
 
     let cached_w1_e = !final_level_only
@@ -1160,10 +1298,12 @@ fn run_tied_decoder_higher_layer(
         eval_tied_higher_layer_level(
             layer,
             encoded,
-            lv,
-            lv_start,
-            tree_bits,
-            cached_w1_e,
+            TiedHigherLevelCtx {
+                lv,
+                lv_start,
+                tree_bits,
+                cached_w1_e,
+            },
             scratch,
         );
     }
