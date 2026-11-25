@@ -542,31 +542,45 @@ fn insert_localized_sp_tag(
 ) -> Option<u16> {
     match secreted_localized_sp {
         LocalizedSignalPeptide::NativeLeading { span } => {
-            detected_tags.insert(
-                0,
-                DetectedTerminalTagDto {
-                    kind: TerminalTagKind::SignalPeptide,
-                    terminus: TagTerminus::NTerm,
-                    span,
-                },
-            );
+            if !detected_tags
+                .iter()
+                .any(|t| t.kind == TerminalTagKind::SignalPeptide)
+            {
+                // Keep downstream affinity tags (e.g. `SignalPeptide -> HisTag -> TEV -> Target`)
+                // strictly non-overlapping with the leading SignalPeptide span in N-to-C order.
+                detected_tags
+                    .retain(|t| t.terminus != TagTerminus::NTerm || !t.span.overlaps(span));
+                detected_tags.insert(
+                    0,
+                    DetectedTerminalTagDto {
+                        kind: TerminalTagKind::SignalPeptide,
+                        terminus: TagTerminus::NTerm,
+                        span,
+                    },
+                );
+            }
             Some(span.end_1based())
         }
         LocalizedSignalPeptide::MisorderedBehindTag { sp_span, .. } => {
             // Insert non-overlapping SP strictly after leading N-terminal affinity tags without
             // claiming Signal Peptidase I cleavage (`INV-SEAM-4`).
-            let insert_idx = detected_tags
+            if !detected_tags
                 .iter()
-                .take_while(|t| t.terminus == TagTerminus::NTerm)
-                .count();
-            detected_tags.insert(
-                insert_idx,
-                DetectedTerminalTagDto {
-                    kind: TerminalTagKind::SignalPeptide,
-                    terminus: TagTerminus::NTerm,
-                    span: sp_span,
-                },
-            );
+                .any(|t| t.kind == TerminalTagKind::SignalPeptide)
+            {
+                let insert_idx = detected_tags
+                    .iter()
+                    .take_while(|t| t.terminus == TagTerminus::NTerm)
+                    .count();
+                detected_tags.insert(
+                    insert_idx,
+                    DetectedTerminalTagDto {
+                        kind: TerminalTagKind::SignalPeptide,
+                        terminus: TagTerminus::NTerm,
+                        span: sp_span,
+                    },
+                );
+            }
             None
         }
         LocalizedSignalPeptide::Absent => None,

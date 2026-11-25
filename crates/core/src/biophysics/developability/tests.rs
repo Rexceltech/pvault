@@ -1786,3 +1786,74 @@ fn test_s3b_furin_junction_p1_prime_and_physical_l_plus_1_linker_contour() {
         "L=10 linker at 41.90 A > (10+1)*3.80 = 41.80 A MUST flag strain"
     );
 }
+
+#[test]
+fn test_s1a_blocked_hrv3c_levlfq_pro_and_sp_tag_protease_layering() {
+    let lysozyme = "KVFGRCELAAAMKRHGLDNYRGYSLGNWVCAAKFESNFNTQATNRNTDGSTDYGILQINSRWWCNDGRTPGSRNLCNIPCSALLSSDITASVNCAKKIVSDGNGMNAWVAWRNRCKGTDVQAWIRGCRL";
+
+    // 1. Blocked HRV-3C (`LEVLFQ|P`, missing Gly before Pro, Cordingley et al. 1990) must NOT cleave
+    //    and must surface in `blocked_protease_sites` with `p1_prime == Pro`.
+    let blocked_3c = parse_seq(&format!("MGSSHHHHHHSSGLEVLFQP{lysozyme}"));
+    let prof_blk = evaluate_cleavage_and_mature_profile(
+        full(&blocked_3c),
+        ConstructCompartmentIntent::Cytosolic,
+    );
+    assert_eq!(prof_blk.protease_site, None);
+    assert_eq!(prof_blk.cleavage_pos, None);
+    assert_eq!(prof_blk.blocked_protease_sites.len(), 1);
+    assert_eq!(
+        prof_blk.blocked_protease_sites[0].label,
+        "HRV-3C (LEVLFQ↓GP)"
+    );
+    assert_eq!(prof_blk.blocked_protease_sites[0].p1_prime, Residue::P);
+    assert_eq!(
+        prof_blk.blocked_protease_sites[0].motif_span,
+        ConstructSpan1::from_raw_1based(14, 19).unwrap()
+    );
+
+    // 2. `SignalPeptide -> AffinityTag -> Protease -> Target` (IgK-His6-TEV-Lysozyme, both
+    //    direct 1-aa `D` spacer and 8-aa `pSecTag2`-like polylinker): cleaving at TEV MUST
+    //    preserve BOTH `SignalPeptide` and `HisTag` non-overlapping in `detected_tags`.
+    for (label, spacer) in [("short_D_spacer", "D"), ("polylinker_8aa", "DAAQPARR")] {
+        let construct_str = format!("METDTLLLWVLLLWVPGSTG{spacer}HHHHHHSSGENLYFQG{lysozyme}");
+        let construct = parse_seq(&construct_str);
+        let prof = evaluate_cleavage_and_mature_profile_with_sp(
+            full(&construct),
+            ConstructCompartmentIntent::Secreted,
+            crate::biophysics::SignalPeptideOverride::curated_with_end(true, 20),
+        );
+        let kinds: Vec<(TagTerminus, TerminalTagKind)> = prof
+            .detected_tags
+            .iter()
+            .map(|t| (t.terminus, t.kind))
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                (TagTerminus::NTerm, TerminalTagKind::SignalPeptide),
+                (TagTerminus::NTerm, TerminalTagKind::HisTag),
+            ],
+            "{label}: SP -> His6 -> TEV -> Target must preserve both SignalPeptide and HisTag: {:?}",
+            prof.detected_tags
+        );
+        assert!(
+            prof.detected_tags[0].span.end_1based() < prof.detected_tags[1].span.start_1based(),
+            "{label}: SignalPeptide and HisTag spans must not overlap: {:?}",
+            prof.detected_tags
+        );
+        assert_eq!(prof.protease_site.as_deref(), Some("TEV (ENLYFQ↓X)"));
+        let expected_tev_cut = 20 + spacer.len() + 6 + 3 + 6;
+        assert_eq!(
+            prof.cleavage_pos.map(ConstructPos1::get),
+            Some(u16::try_from(expected_tev_cut).unwrap())
+        );
+        assert_eq!(
+            prof.mature_span.map(|s| s.start_1based()),
+            Some(u16::try_from(expected_tev_cut + 1).unwrap())
+        );
+        assert_eq!(
+            prof.target_core_span.map(|s| s.start_1based()),
+            Some(u16::try_from(expected_tev_cut + 2).unwrap())
+        );
+    }
+}

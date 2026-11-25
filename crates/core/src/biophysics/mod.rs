@@ -780,6 +780,8 @@ impl BiophysicsSummaryDto {
     }
 }
 
+pub mod bayesian;
+mod bayesian_luts;
 pub mod cassette;
 pub mod coiled_coil_hmm;
 mod coiled_coil_hmm_luts;
@@ -791,8 +793,11 @@ pub mod n_degron;
 pub mod nucleotide;
 pub mod overflow;
 pub mod predicate;
+pub mod signalp_hmm;
+mod signalp_hmm_luts;
 pub mod soa_view;
 
+pub use self::bayesian::*;
 pub use self::cassette::*;
 pub use self::coiled_coil_hmm::*;
 pub use self::composition::*;
@@ -803,6 +808,7 @@ pub use self::n_degron::*;
 pub use self::nucleotide::*;
 pub use self::overflow::*;
 pub use self::predicate::*;
+pub use self::signalp_hmm::*;
 pub use self::soa_view::*;
 
 #[cfg(test)]
