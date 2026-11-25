@@ -887,8 +887,11 @@ fn commit11_p1_9_deep_same_clade_heteromer_preserves_paired_species() {
     let pvtax = build_rich_pvtax(tmp.path());
 
     // Genuine deep same-clade heteromer (30 Chordata species each, 6 >= 5 shared, 0 operon pairs,
-    // 0 PDBs) MUST preserve all 6 paired species and `"co-evolving paired-species taxon"`.
-    let p53_imp = make_improving_variant(SEQ_B_CHORDATA, 4);
+    // 0 PDBs) on a Chain A carrying an active pH 7.4 precipitation liability (warranting soluble
+    // ortholog rescue under INV-S3A-ORTHOLOG-GATE-6) MUST preserve all 6 paired species and
+    // `"co-evolving paired-species taxon"`.
+    let chain_a_liable = "MKTAYICKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEEAVQVKVKCLPDGQFEVVHS";
+    let p53_imp = make_improving_variant(chain_a_liable, 4);
     let mut sto_same = String::from("# STOCKHOLM 1.0\n#=GF ID SameA\n");
     for i in 0..30u32 {
         let tid = 60_000 + i;
@@ -898,7 +901,7 @@ fn commit11_p1_9_deep_same_clade_heteromer_preserves_paired_species() {
         let s = if i == 0 {
             p53_imp.as_str()
         } else {
-            SEQ_B_CHORDATA
+            chain_a_liable
         };
         let _ = writeln!(sto_same, "SA_{i:02} {s}");
     }
@@ -924,7 +927,7 @@ fn commit11_p1_9_deep_same_clade_heteromer_preserves_paired_species() {
     let svc_same = VaultService::new(reader_same);
     let rep_same = svc_same
         .audit_construct(&ConstructAuditQuery::new(&format!(
-            ">A\n{SEQ_B_CHORDATA}\n>B\n{SEQ_C_CHORDATA}\n"
+            ">A\n{chain_a_liable}\n>B\n{SEQ_C_CHORDATA}\n"
         )))
         .expect("audit same clade 6");
     assert_eq!(
