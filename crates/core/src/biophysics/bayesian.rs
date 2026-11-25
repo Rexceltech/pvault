@@ -130,6 +130,7 @@ pub struct EvidenceTerm {
 }
 
 #[derive(Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 struct EvidenceTrailWire {
     terms: [EvidenceTerm; MAX_EVIDENCE_TERMS],
     len: u8,

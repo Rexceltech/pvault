@@ -52,13 +52,18 @@ const SA_CORE_MIN_LEN: usize = 9;
 
 mod serde_cdf65 {
     use core::fmt;
+    use serde::ser::SerializeTuple;
     use serde::{Deserializer, Serializer, de};
 
     pub(super) fn serialize<S: Serializer>(
         arr: &[f32; 65],
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(arr.iter())
+        let mut tup = serializer.serialize_tuple(65)?;
+        for &v in arr {
+            tup.serialize_element(&v)?;
+        }
+        tup.end()
     }
 
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(
@@ -698,5 +703,17 @@ mod tests {
         assert_eq!(corrupt_cdf.p_cleaved_before(1), 0.0);
         corrupt_cdf.cleavage_cdf_prefix[0] = f32::INFINITY;
         assert_eq!(corrupt_cdf.p_cleaved_before(1), 0.0);
+
+        // Serde round-trip & fixed 65-element tuple length validation
+        let json = serde_json::to_string(&full).expect("serialize SignalPeptideHmmPosterior");
+        let rt: SignalPeptideHmmPosterior =
+            serde_json::from_str(&json).expect("deserialize SignalPeptideHmmPosterior");
+        assert_eq!(rt, full);
+        let short_cdf = json.replacen("[0.0,0.0,", "[0.0,", 1);
+        assert_ne!(short_cdf, json);
+        assert!(
+            serde_json::from_str::<SignalPeptideHmmPosterior>(&short_cdf).is_err(),
+            "short cleavage_cdf_prefix tuple must fail deserialization"
+        );
     }
 }
