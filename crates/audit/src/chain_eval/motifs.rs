@@ -150,6 +150,7 @@ pub(crate) struct StructuredLiabilityMotif {
     pub(crate) display: String,
     pub(crate) span: Option<ConstructSpan1>,
     pub(crate) protease_kind: ProteaseLiabilityKind,
+    pub(crate) free_dithiol_cx2c: bool,
 }
 
 impl StructuredLiabilityMotif {
@@ -166,7 +167,15 @@ impl StructuredLiabilityMotif {
             display,
             span,
             protease_kind: ProteaseLiabilityKind::from_handle_tag(handle_tag),
+            free_dithiol_cx2c: handle_tag.eq_ignore_ascii_case("free_dithiol_cx2c"),
         }
+    }
+
+    /// Returns `true` iff this motif is a redox-sensitive `@free_dithiol_cx2c` (`CxxC`) hit.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_free_dithiol_cx2c(&self) -> bool {
+        self.free_dithiol_cx2c
     }
 
     /// Returns `true` iff this motif is an endogenous host/autoproteolytic site (`Furin` / `SEA`).
@@ -260,6 +269,10 @@ pub(crate) struct ContextualMotifContext<'a> {
     pub(crate) verified_3d_hx3h_spans: &'a [[u16; 2]],
     pub(crate) metal_coordinated_residues: &'a [ConstructPos1],
     pub(crate) disulfide_bonded_residues: &'a [ConstructPos1],
+    /// Sorted, deduplicated 1-based expressed-frame Cys positions proven covalently disulfide-bridged
+    /// or 3D metal-coordinated (untruncated `per_res` + `spine.core.anchors` + interchain + propagated
+    /// holo metal Cys, `INV-COF-SSOT-REDOX-3`).
+    pub(crate) redox_occupied_cys_1based: &'a [ConstructPos1],
     pub(crate) has_full_cov_exp_pdb: bool,
     pub(crate) verified_3d_cofactors: &'a [CofactorCode],
     pub(crate) pdom_sea_spans: &'a [ConstructSpan1],
@@ -412,6 +425,7 @@ struct SpineMotifPartitionSpec<'a> {
     topology_spans: &'a [TopologySpanDto],
     metal_coordinated_residues: &'a [ConstructPos1],
     disulfide_bonded_residues: &'a [ConstructPos1],
+    redox_occupied_cys_1based: &'a [ConstructPos1],
     pdom_sea_spans: &'a [ConstructSpan1],
     pdom_cofactors: &'a [&'static PfamObligateCofactor],
     has_cytochrome_c_pdom: bool,
@@ -474,6 +488,7 @@ fn partition_spine_chain_motifs(spec: &SpineMotifPartitionSpec<'_>) -> Partition
         verified_3d_hx3h_spans: &spec.spine.core.verified_3d_hx3h_spans,
         metal_coordinated_residues: spec.metal_coordinated_residues,
         disulfide_bonded_residues: spec.disulfide_bonded_residues,
+        redox_occupied_cys_1based: spec.redox_occupied_cys_1based,
         has_full_cov_exp_pdb,
         verified_3d_cofactors: spec.verified_3d_cofactors,
         pdom_sea_spans: spec.pdom_sea_spans,
@@ -629,6 +644,7 @@ pub(super) fn partition_and_merge_chain_motifs(
         topology_spans: &soluble_core_crop.topology_spans,
         metal_coordinated_residues,
         disulfide_bonded_residues: &disulfide_bonded_residues,
+        redox_occupied_cys_1based: &evo_3d.redox_occupied_cys_1based,
         pdom_sea_spans: pdom.pdom_sea_spans,
         pdom_cofactors: pdom.pdom_cofactors,
         has_cytochrome_c_pdom: pdom.has_cytochrome_c_pdom,
@@ -1097,6 +1113,21 @@ fn append_curated_liability_motifs(
                 if overlaps_metal {
                     return false;
                 }
+                // INV-COF-SSOT-REDOX-3: suppress any `CxxC` span whose both thiol endpoints
+                // (`start` and `end`) are proven 3D redox-occupied (disulfide-bridged or
+                // metal-coordinated) so genuine secondary free `CxxC` sites can still surface.
+                let both_cys_occupied = !ctx.redox_occupied_cys_1based.is_empty()
+                    && ctx
+                        .redox_occupied_cys_1based
+                        .binary_search(&sp.start())
+                        .is_ok()
+                    && ctx
+                        .redox_occupied_cys_1based
+                        .binary_search(&sp.end())
+                        .is_ok();
+                if both_cys_occupied {
+                    return false;
+                }
             }
             true
         });
@@ -1305,6 +1336,13 @@ fn collect_matched_catalog_motif(
             | pvault_query::prosite::MotifCategory::ProteaseCleavage
     ) {
         if m.id == "furin_dibasic" && ctx.intent != ConstructCompartmentIntent::Secreted {
+            return;
+        }
+        // Single `@free_dithiol_cx2c` emitter (`INV-COF-SSOT-REDOX-3`): defer `free_dithiol_cx2c`
+        // exclusively to `append_curated_liability_motifs` so 1D metal-span exclusion and 3D
+        // redox-occupied Cys filtering (`redox_occupied_cys_1based`) apply uniformly and a free
+        // secondary `CxxC` can still surface when the first span is 3D-occupied.
+        if m.id == "free_dithiol_cx2c" {
             return;
         }
         let first_core_span = if m.spans.is_empty() {
@@ -1643,6 +1681,7 @@ mod tests {
                 verified_3d_hx3h_spans: &[],
                 metal_coordinated_residues: &[],
                 disulfide_bonded_residues: &[],
+                redox_occupied_cys_1based: &[],
                 has_full_cov_exp_pdb: false,
                 verified_3d_cofactors: &[],
                 pdom_sea_spans: &[],
@@ -1786,6 +1825,7 @@ mod tests {
             verified_3d_hx3h_spans: &[],
             metal_coordinated_residues: &[],
             disulfide_bonded_residues: &[],
+            redox_occupied_cys_1based: &[],
             has_full_cov_exp_pdb: false,
             verified_3d_cofactors: &[],
             pdom_sea_spans: &[],
@@ -1869,6 +1909,7 @@ mod tests {
             verified_3d_hx3h_spans: &[],
             metal_coordinated_residues: &[],
             disulfide_bonded_residues: &[],
+            redox_occupied_cys_1based: &[],
             has_full_cov_exp_pdb: false,
             verified_3d_cofactors: &[],
             pdom_sea_spans: &[],

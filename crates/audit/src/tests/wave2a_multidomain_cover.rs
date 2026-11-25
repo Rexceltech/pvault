@@ -651,6 +651,12 @@ fn eval_composite_with_poisoned_spine(
         interchain_3d_mask: pvault_core::types::FrameMask::falses(0),
         interchain_disulfide_mask: pvault_core::types::FrameMask::falses(seq.len()),
         cofactor_pocket_mask: pvault_core::types::FrameMask::from_vec(poisoned_mask),
+        vetted_cofactor_contacts:
+            crate::chain_eval::holo_propagate::VettedCofactorContactsBuf::empty(),
+        vetted_primary_atom_contacts:
+            crate::chain_eval::holo_propagate::VettedPrimaryAtomContactsBuf::empty(),
+        direct_primary_verified_cofactors: Vec::new(),
+        propagated_metal_cys_construct_indices: Vec::new(),
         verified_3d_cofactors: vec![stu],
         verified_3d_cofactor_spans: Vec::new(),
         has_shared_3d_co_complex: false,

@@ -103,6 +103,11 @@ fn make_spine(
         sp_override: SignalPeptideOverride::Predicted,
         curated_stored_tm_helices: None,
         propagated_metal_cys_construct_indices: &[],
+        vetted_cofactor_contacts: crate::chain_eval::holo_propagate::VettedCofactorContacts::empty(
+        ),
+        vetted_primary_atom_contacts:
+            crate::chain_eval::holo_propagate::VettedPrimaryAtomContacts::empty(),
+        direct_primary_verified_cofactors: &[],
     });
     PrecomputedChainSpine {
         matched_motifs: Vec::new(),
@@ -112,6 +117,12 @@ fn make_spine(
         interchain_3d_mask: pvault_core::types::FrameMask::falses(len),
         interchain_disulfide_mask: pvault_core::types::FrameMask::falses(len),
         cofactor_pocket_mask: pvault_core::types::FrameMask::falses(len),
+        vetted_cofactor_contacts:
+            crate::chain_eval::holo_propagate::VettedCofactorContactsBuf::empty(),
+        vetted_primary_atom_contacts:
+            crate::chain_eval::holo_propagate::VettedPrimaryAtomContactsBuf::empty(),
+        direct_primary_verified_cofactors: Vec::new(),
+        propagated_metal_cys_construct_indices: Vec::new(),
         verified_3d_cofactors: Vec::new(),
         verified_3d_cofactor_spans: Vec::new(),
         has_shared_3d_co_complex: false,
@@ -917,6 +928,7 @@ fn wave4b_3_secreted_type1_tm_nglyc_and_cys_parity_exclude_cytoplasmic_tail() {
         verified_3d_hx3h_spans: &[],
         metal_coordinated_residues: &[],
         disulfide_bonded_residues: &[],
+        redox_occupied_cys_1based: &[],
         has_full_cov_exp_pdb: false,
         verified_3d_cofactors: &[],
         pdom_sea_spans: &[],

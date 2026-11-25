@@ -73,6 +73,33 @@ struct ChainCuratedSpResolution {
     eval_curated_stored_tm: Option<u8>,
 }
 
+/// Cohesive eval-frame holo cofactor validation bundle produced by
+/// `resolve_spine_holo_in_eval_frame` (`INV-COF-SSOT-1`).
+struct SpineHoloEvalResult {
+    cofactor_pocket_mask: FrameMask<Construct>,
+    verified_3d_cofactors: Vec<pvault_core::types::CofactorCode>,
+    verified_3d_cofactor_spans: Vec<super::holo_propagate::VerifiedHoloCofactor>,
+    propagated_metal_cys_construct_indices: Vec<usize>,
+    vetted_cofactor_contacts: super::holo_propagate::VettedCofactorContactsBuf,
+    vetted_primary_atom_contacts: super::holo_propagate::VettedPrimaryAtomContactsBuf,
+    direct_primary_verified_cofactors: Vec<pvault_core::types::CofactorCode>,
+}
+
+impl SpineHoloEvalResult {
+    fn empty(eval_len: usize) -> Self {
+        Self {
+            cofactor_pocket_mask: FrameMask::falses(eval_len),
+            verified_3d_cofactors: Vec::new(),
+            verified_3d_cofactor_spans: Vec::new(),
+            propagated_metal_cys_construct_indices: Vec::new(),
+            vetted_cofactor_contacts: super::holo_propagate::VettedCofactorContactsBuf::empty(),
+            vetted_primary_atom_contacts:
+                super::holo_propagate::VettedPrimaryAtomContactsBuf::empty(),
+            direct_primary_verified_cofactors: Vec::new(),
+        }
+    }
+}
+
 /// Cohesive parameter bundle for [`AuditSvc::build_fresh_catalog_entry`].
 struct FreshCatalogEntrySpec<'a> {
     cargo_chain: &'a ParsedFastaChain,
@@ -284,20 +311,17 @@ fn apply_type1_intent_oriented_crop(
         ConstructCompartmentIntent::Secreted => {}
         ConstructCompartmentIntent::Cytosolic => {
             let intra_start_1b = tm1_span.end_1based().saturating_add(1);
-            let fold_3d = spine
-                .core
-                .disorder_track(spine.pre_resolved_3d.as_deref())
-                .map_or(
-                    crate::crop_3d::Type1Intracellular3dFold::Insufficient3dCoverage,
-                    |track| {
-                        crate::crop_3d::resolve_folded_3d_intracellular_core_span(
-                            track,
-                            construct_slice.len(),
-                            intra_start_1b,
-                            &spine.core.anchors,
-                        )
-                    },
-                );
+            let fold_3d = spine.disorder_track().map_or(
+                crate::crop_3d::Type1Intracellular3dFold::Insufficient3dCoverage,
+                |track| {
+                    crate::crop_3d::resolve_folded_3d_intracellular_core_span(
+                        track,
+                        construct_slice.len(),
+                        intra_start_1b,
+                        &spine.core.anchors,
+                    )
+                },
+            );
             match fold_3d {
                 crate::crop_3d::Type1Intracellular3dFold::DisorderedOrShortTail => {
                     crop.recommended_span =
@@ -341,7 +365,7 @@ fn apply_type1_intent_oriented_crop(
         intent,
         tm_override: TmSpanOverride::Corroborated3d(&existing_tms),
     });
-    if let Some(track) = spine.core.disorder_track(spine.pre_resolved_3d.as_deref()) {
+    if let Some(track) = spine.disorder_track() {
         crate::crop_3d::subtract_3d_modeled_structured_from_idr_spans(
             crop,
             construct_slice.len(),
@@ -1817,20 +1841,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         cargo_sp_override: SignalPeptideOverride,
         pre_resolved_3d: Option<&PrecomputedCluster3d>,
         afdb_p3d: Option<&PrecomputedCluster3d>,
-    ) -> (
-        FrameMask<Construct>,
-        Vec<pvault_core::types::CofactorCode>,
-        Vec<super::holo_propagate::VerifiedHoloCofactor>,
-        Vec<usize>,
-    ) {
+    ) -> SpineHoloEvalResult {
         let eval_len = spec.eval_chain.residues.len();
         if spec.execution_mode != ChainAuditExecutionMode::FullProtein {
-            return (
-                FrameMask::falses(eval_len),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-            );
+            return SpineHoloEvalResult::empty(eval_len);
         }
         let cargo_offset0 = usize::from(spec.cargo_offset_in_eval);
         let needs_rebase = cargo_offset0 > 0 || spec.cargo_chain.residues.len() != eval_len;
@@ -1855,7 +1869,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             safe_holo_hits.as_ref(),
             redox_ctx,
         );
-        let pocket = if needs_rebase {
+        let cofactor_pocket_mask = if needs_rebase {
             FrameMask::from_vec(expand_bool_mask_at_offset(
                 &holo.cofactor_pocket_mask,
                 cargo_offset0,
@@ -1864,7 +1878,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         } else {
             FrameMask::from_vec(holo.cofactor_pocket_mask)
         };
-        let metal_cys = if needs_rebase {
+        let propagated_metal_cys_construct_indices = if needs_rebase {
             shift_usize_indices_at_offset(
                 &holo.propagated_metal_cys_construct_indices,
                 cargo_offset0,
@@ -1873,7 +1887,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         } else {
             holo.propagated_metal_cys_construct_indices
         };
-        let verified_cofactor_spans: Vec<super::holo_propagate::VerifiedHoloCofactor> =
+        let verified_3d_cofactor_spans: Vec<super::holo_propagate::VerifiedHoloCofactor> =
             if needs_rebase {
                 holo.verified_cofactor_spans
                     .into_iter()
@@ -1882,12 +1896,21 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             } else {
                 holo.verified_cofactor_spans
             };
-        (
-            pocket,
-            holo.verified_cofactors,
-            verified_cofactor_spans,
-            metal_cys,
-        )
+        let vetted_cofactor_contacts = if needs_rebase {
+            holo.vetted_construct_contacts
+                .shift_by(cargo_offset0, eval_len)
+        } else {
+            holo.vetted_construct_contacts
+        };
+        SpineHoloEvalResult {
+            cofactor_pocket_mask,
+            verified_3d_cofactors: holo.verified_cofactors,
+            verified_3d_cofactor_spans,
+            propagated_metal_cys_construct_indices,
+            vetted_cofactor_contacts,
+            vetted_primary_atom_contacts: holo.vetted_primary_atom_contacts,
+            direct_primary_verified_cofactors: holo.direct_primary_verified_cofactors,
+        }
     }
 
     fn build_fresh_chain_spine(self, spec: &FreshChainSpineBuildSpec<'_>) -> PrecomputedChainSpine {
@@ -1907,12 +1930,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             }
             track
         });
-        let (
-            cofactor_pocket_mask,
-            verified_3d_cofactors,
-            verified_3d_cofactor_spans,
-            eval_metal_cys_indices,
-        ) = self.resolve_spine_holo_in_eval_frame(
+        let holo = self.resolve_spine_holo_in_eval_frame(
             spec,
             resolved.cargo_sp_override,
             resolved.primary_3d.as_deref(),
@@ -1920,16 +1938,20 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         );
 
         let chain_slice = chain.as_polypeptide_slice();
-        // INV-D2-DISULFIDE-METAL-PRECEDENCE-1: pass validated propagated holo metal-Cys indices
-        // into `PrecomputedChainSpineCore::build_with_spec` BEFORE Step 2
-        // `sg_disulfide_cys_mask`, `anchors`, and `soluble_core_crop` execute.
+        // INV-D2-DISULFIDE-METAL-PRECEDENCE-1 + INV-COF-SSOT-1: pass validated propagated holo
+        // metal-Cys indices and direct-primary vetted contacts/codes into
+        // `PrecomputedChainSpineCore::build_with_spec` BEFORE Step 2 `sg_disulfide_cys_mask`,
+        // `anchors`, and `soluble_core_crop` execute.
         let core = PrecomputedChainSpineCore::build_with_spec(SpineCoreBuildSpec {
             construct_slice: chain_slice,
             pre_resolved_3d: resolved.primary_3d.as_deref(),
             afdb_disorder_track,
             sp_override: resolved.eval_sp_override,
             curated_stored_tm_helices: resolved.eval_curated_stored_tm,
-            propagated_metal_cys_construct_indices: &eval_metal_cys_indices,
+            propagated_metal_cys_construct_indices: &holo.propagated_metal_cys_construct_indices,
+            vetted_cofactor_contacts: holo.vetted_cofactor_contacts.as_ref(),
+            vetted_primary_atom_contacts: holo.vetted_primary_atom_contacts.as_ref(),
+            direct_primary_verified_cofactors: &holo.direct_primary_verified_cofactors,
         });
         let matched_motifs = scan_sequence_motifs_with_projected_3di(
             chain_slice,
@@ -1943,9 +1965,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             quaternary_interface_mask: FrameMask::falses(eval_len),
             interchain_3d_mask: FrameMask::falses(0),
             interchain_disulfide_mask: FrameMask::falses(eval_len),
-            cofactor_pocket_mask,
-            verified_3d_cofactors,
-            verified_3d_cofactor_spans,
+            cofactor_pocket_mask: holo.cofactor_pocket_mask,
+            vetted_cofactor_contacts: holo.vetted_cofactor_contacts,
+            vetted_primary_atom_contacts: holo.vetted_primary_atom_contacts,
+            direct_primary_verified_cofactors: holo.direct_primary_verified_cofactors,
+            propagated_metal_cys_construct_indices: holo.propagated_metal_cys_construct_indices,
+            verified_3d_cofactors: holo.verified_3d_cofactors,
+            verified_3d_cofactor_spans: holo.verified_3d_cofactor_spans,
             has_shared_3d_co_complex: false,
         }
     }
@@ -1962,6 +1988,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             interchain_3d_mask: FrameMask::falses(0),
             interchain_disulfide_mask: FrameMask::falses(eval_len),
             cofactor_pocket_mask: rep.cofactor_pocket_mask.clone(),
+            vetted_cofactor_contacts: rep.vetted_cofactor_contacts.clone(),
+            vetted_primary_atom_contacts: rep.vetted_primary_atom_contacts.clone(),
+            direct_primary_verified_cofactors: rep.direct_primary_verified_cofactors.clone(),
+            propagated_metal_cys_construct_indices: rep
+                .propagated_metal_cys_construct_indices
+                .clone(),
             verified_3d_cofactors: rep.verified_3d_cofactors.clone(),
             verified_3d_cofactor_spans: rep.verified_3d_cofactor_spans.clone(),
             has_shared_3d_co_complex: false,
@@ -2285,7 +2317,7 @@ fn rebuild_spine_crop_for_effective_sp(
             proj,
             effective_sp_override,
         );
-        if let Some(track) = spine.core.disorder_track(Some(p3d_ctx)) {
+        if let Some(track) = spine.disorder_track() {
             crate::crop_3d::subtract_3d_modeled_structured_from_idr_spans(
                 &mut crop,
                 construct_slice.len(),
@@ -2531,7 +2563,7 @@ fn corroborate_crop_tm_spans_with_spine_3d(
         intent,
         tm_override: TmSpanOverride::Corroborated3d(&outcome.tm_spans),
     });
-    if let Some(track) = spine.core.disorder_track(spine.pre_resolved_3d.as_deref()) {
+    if let Some(track) = spine.disorder_track() {
         crate::crop_3d::subtract_3d_modeled_structured_from_idr_spans(
             crop,
             construct_slice.len(),
@@ -2815,7 +2847,7 @@ fn filter_globular_false_tm_spans_bayesian(
         intent,
         tm_override: TmSpanOverride::Corroborated3d(&kept),
     });
-    if let Some(track) = spine.core.disorder_track(spine.pre_resolved_3d.as_deref()) {
+    if let Some(track) = spine.disorder_track() {
         crate::crop_3d::subtract_3d_modeled_structured_from_idr_spans(
             crop,
             construct_slice.len(),

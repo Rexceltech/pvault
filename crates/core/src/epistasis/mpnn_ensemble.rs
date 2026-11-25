@@ -1052,6 +1052,7 @@ pub fn scan_windowed_dms_mpnn_3d_only_with_extra_locks(
                 locked_mask |= 1u64 << bit;
             }
             locked_count = locked_count.saturating_add(1);
+            continue;
         }
         let ref_char = ref_aa.to_char();
         for &cand_aa in &Residue::ALL[..20] {
@@ -1074,7 +1075,7 @@ pub fn scan_windowed_dms_mpnn_3d_only_with_extra_locks(
                 composite_score: score_bits,
                 delta_log_odds: score_bits,
                 epistatic_penalty: 0.0,
-                ultraconserved: locked,
+                ultraconserved: false,
             });
         }
     }

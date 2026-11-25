@@ -643,6 +643,11 @@ fn dual_track_reconciled_fold_authority_prevents_split_brain() {
         sp_override: SignalPeptideOverride::Predicted,
         curated_stored_tm_helices: None,
         propagated_metal_cys_construct_indices: &[],
+        vetted_cofactor_contacts: crate::chain_eval::holo_propagate::VettedCofactorContacts::empty(
+        ),
+        vetted_primary_atom_contacts:
+            crate::chain_eval::holo_propagate::VettedPrimaryAtomContacts::empty(),
+        direct_primary_verified_cofactors: &[],
     });
     let spine = crate::chain_eval::PrecomputedChainSpine {
         matched_motifs: Vec::new(),
@@ -652,6 +657,12 @@ fn dual_track_reconciled_fold_authority_prevents_split_brain() {
         interchain_3d_mask: pvault_core::types::FrameMask::falses(res.len()),
         interchain_disulfide_mask: pvault_core::types::FrameMask::falses(res.len()),
         cofactor_pocket_mask: pvault_core::types::FrameMask::falses(res.len()),
+        vetted_cofactor_contacts:
+            crate::chain_eval::holo_propagate::VettedCofactorContactsBuf::empty(),
+        vetted_primary_atom_contacts:
+            crate::chain_eval::holo_propagate::VettedPrimaryAtomContactsBuf::empty(),
+        direct_primary_verified_cofactors: Vec::new(),
+        propagated_metal_cys_construct_indices: Vec::new(),
         verified_3d_cofactors: Vec::new(),
         verified_3d_cofactor_spans: Vec::new(),
         has_shared_3d_co_complex: false,

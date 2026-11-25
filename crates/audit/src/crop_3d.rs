@@ -624,13 +624,16 @@ pub(crate) struct PrimaryCofactorRef<'a> {
 }
 
 /// Borrowed disorder-authority template + projection pair together with an optional distinct
-/// primary experimental template reference (`INV-3D-DUAL-TRACK-DISORDER-2`,
-/// `INV-3D-DUAL-TRACK-COFACTOR-PROJECTION-3`).
+/// primary experimental template reference and compile-time vetted construct-frame cofactor
+/// contacts (`INV-3D-DUAL-TRACK-DISORDER-2`, `INV-3D-DUAL-TRACK-COFACTOR-PROJECTION-3`,
+/// `INV-COF-SSOT-1`).
 #[derive(Copy, Clone)]
 pub(crate) struct DisorderTemplateTrack<'a> {
     pub(crate) disorder_p3d: &'a pvault_query::service::discovery::PrecomputedCluster3d,
     pub(crate) disorder_proj: &'a AtomConstructProjection,
     pub(crate) primary_for_reconcile: Option<PrimaryCofactorRef<'a>>,
+    pub(crate) vetted_cofactor_contacts:
+        crate::chain_eval::holo_propagate::VettedCofactorContacts<'a>,
 }
 
 impl<'a> DisorderTemplateTrack<'a> {
@@ -643,20 +646,18 @@ impl<'a> DisorderTemplateTrack<'a> {
             disorder_p3d: p3d_ctx,
             disorder_proj: proj,
             primary_for_reconcile: None,
+            vetted_cofactor_contacts:
+                crate::chain_eval::holo_propagate::VettedCofactorContacts::empty(),
         }
     }
 
     #[inline]
-    fn cofactor_source(
-        self,
-    ) -> (
-        &'a pvault_query::service::discovery::PrecomputedCluster3d,
-        &'a AtomConstructProjection,
-    ) {
-        self.primary_for_reconcile
-            .map_or((self.disorder_p3d, self.disorder_proj), |primary| {
-                (primary.p3d_ctx, primary.proj)
-            })
+    pub(crate) const fn with_vetted_cofactors(
+        mut self,
+        vetted_cofactor_contacts: crate::chain_eval::holo_propagate::VettedCofactorContacts<'a>,
+    ) -> Self {
+        self.vetted_cofactor_contacts = vetted_cofactor_contacts;
+        self
     }
 
     #[inline]
@@ -848,13 +849,16 @@ fn resolve_spine_disorder_track<'a>(
     fallback_proj: &'a mut Option<AtomConstructProjection>,
     residues: &[Residue],
 ) -> Option<DisorderTemplateTrack<'a>> {
-    if let Some(track) = spine.core.disorder_track(spine.pre_resolved_3d.as_deref()) {
+    if let Some(track) = spine.disorder_track() {
         return Some(track);
     }
     let primary = spine.pre_resolved_3d.as_deref()?;
     let proj =
         fallback_proj.get_or_insert_with(|| AtomConstructProjection::build(primary, residues));
-    Some(DisorderTemplateTrack::single_track(primary, proj))
+    Some(
+        DisorderTemplateTrack::single_track(primary, proj)
+            .with_vetted_cofactors(spine.vetted_cofactor_contacts.as_ref()),
+    )
 }
 
 struct Prepared3dCropMasks {
@@ -1632,8 +1636,7 @@ fn build_4layer_anchor_masks(
         }
     }
 
-    let (cof_p3d, cof_proj) = track.cofactor_source();
-    mark_cofactor_topology_and_interface_anchors(input, crop, cof_p3d, cof_proj, &mut layer_bits);
+    mark_cofactor_topology_and_interface_anchors(input, crop, &mut layer_bits);
     let mut has_msa_layer = false;
     if let (Some(clade), Some(cols)) = (input.clade_profile, input.aligned_query_cols)
         && clade.neff >= MIN_MSA_ANCHOR_NEFF
@@ -1893,8 +1896,6 @@ fn mark_globular_structured_atom_runs(
 fn mark_cofactor_topology_and_interface_anchors(
     input: &FourLayerCropInput<'_>,
     crop: &SolubleCoreCropDto,
-    p3d_ctx: &pvault_query::service::discovery::PrecomputedCluster3d,
-    proj: &AtomConstructProjection,
     layer_bits: &mut [u8],
 ) {
     let seq_len = layer_bits.len();
@@ -1906,16 +1907,6 @@ fn mark_cofactor_topology_and_interface_anchors(
         let e0 = usize::from(anchor.core_end_pos()).min(seq_len);
         for slot in &mut layer_bits[s0..e0] {
             *slot |= ANCHOR_CORROBORATED_CORE;
-        }
-    }
-    for &raw_atom_pos in &p3d_ctx.resolved_3d.cofactor_contact_positions {
-        let a_idx = usize::from(raw_atom_pos);
-        if let Some(q_idx) = proj.atom_to_construct_usize(a_idx) {
-            let lo = q_idx.saturating_sub(2);
-            let hi = (q_idx + 3).min(seq_len);
-            for slot in &mut layer_bits[lo..hi] {
-                *slot |= ANCHOR_COFACTOR_POCKET;
-            }
         }
     }
     for (q_idx, &in_pocket) in input
@@ -2357,10 +2348,9 @@ fn build_3d_structured_mask_with_ctx(
             }
         }
     }
-    let (cof_p3d, cof_proj) = track.cofactor_source();
-    for &raw_atom_pos in &cof_p3d.resolved_3d.cofactor_contact_positions {
-        let a_idx = usize::from(raw_atom_pos);
-        if let Some(q_idx) = cof_proj.atom_to_construct_usize(a_idx) {
+    for &vetted_q0 in track.vetted_cofactor_contacts.as_slice() {
+        let q_idx = usize::from(vetted_q0);
+        if q_idx < seq_len {
             let lo = q_idx.saturating_sub(2);
             let hi = (q_idx + 3).min(seq_len);
             for (k, slot) in is_3d_structured.iter_mut().enumerate().take(hi).skip(lo) {
@@ -2462,12 +2452,12 @@ fn retain_unrefuted_idr_subspans(
 }
 
 /// Builds a construct-frame exclusion mask over TM helices, `CoiledCoil` spans, corroborated 3D
-/// metal/disulfide anchors, cofactor contact pockets (`±2 aa`), and inter-chain 3D interfaces so
-/// synthesized `Confirmed3d` disorder spans never overlap structured or exempt anchors.
+/// metal/disulfide anchors, vetted cofactor contact pockets (`±2 aa`), and inter-chain 3D
+/// interfaces so synthesized `Confirmed3d` disorder spans never overlap structured or exempt
+/// anchors (`INV-COF-SSOT-1`).
 fn build_3d_disorder_anchor_exclude_mask(
     crop: &SolubleCoreCropDto,
-    p3d_ctx: &pvault_query::service::discovery::PrecomputedCluster3d,
-    proj: &AtomConstructProjection,
+    vetted_cofactor_contacts: crate::chain_eval::holo_propagate::VettedCofactorContacts<'_>,
     corroborated_3d_anchors: &[ProtectedCoreAnchor],
     interchain_3d_mask: Option<&[bool]>,
     seq_len: usize,
@@ -2495,9 +2485,9 @@ fn build_3d_disorder_anchor_exclude_mask(
             excluded[s0..e0].fill(true);
         }
     }
-    for &raw_atom_pos in &p3d_ctx.resolved_3d.cofactor_contact_positions {
-        let a_idx = usize::from(raw_atom_pos);
-        if let Some(q_idx) = proj.atom_to_construct_usize(a_idx) {
+    for &vetted_q0 in vetted_cofactor_contacts.as_slice() {
+        let q_idx = usize::from(vetted_q0);
+        if q_idx < seq_len {
             let lo = q_idx.saturating_sub(2);
             let hi = (q_idx + 3).min(seq_len);
             if hi > lo {
@@ -2701,11 +2691,9 @@ fn build_confirmed_3d_disorder_mask(input: &Confirmed3dDisorderInput<'_>) -> Vec
     }
     let gap_runs = p3d_ctx.resolved_3d.ensemble.state0.gap_runs.as_slice();
     let lr_atom_mask = &disorder_ctx.lr_atom_mask;
-    let (cof_p3d, cof_proj) = track.cofactor_source();
     let excluded = build_3d_disorder_anchor_exclude_mask(
         crop,
-        cof_p3d,
-        cof_proj,
+        track.vetted_cofactor_contacts,
         corroborated_3d_anchors,
         interchain_3d_mask,
         seq_len,

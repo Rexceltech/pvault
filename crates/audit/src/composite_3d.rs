@@ -50,6 +50,7 @@ pub(crate) struct CompositeDomain3dOutcome {
     pub(crate) cropped_non_titratable_cys_masked: u16,
     pub(crate) raw_tail_exposed_free_cysteines: Vec<pvault_3d::ExposedFreeCysDto>,
     pub(crate) raw_tail_buried_free_cysteines_count: u16,
+    pub(crate) redox_occupied_cys_1based: Vec<ConstructPos1>,
     pub(crate) verified_3d_cofactors: Vec<CofactorCode>,
     pub(crate) verified_3d_cofactor_spans:
         Vec<crate::chain_eval::holo_propagate::VerifiedHoloCofactor>,
@@ -1053,6 +1054,7 @@ struct CompositeWindowAccumulators {
     cropped_non_titratable_cys_masked: u16,
     raw_tail_exposed_free_cysteines: Vec<pvault_3d::ExposedFreeCysDto>,
     raw_tail_buried_free_cysteines_count: u16,
+    redox_occupied_cys_1based: Vec<ConstructPos1>,
 }
 
 fn merge_domain_completeness(
@@ -1265,6 +1267,12 @@ fn select_better_window_match<'a>(
     }
 }
 
+struct WindowHoloVetting {
+    propagated_metal_cys: Vec<usize>,
+    vetted_primary_atom_contacts: crate::chain_eval::holo_propagate::VettedPrimaryAtomContactsBuf,
+    direct_primary_verified_cofactors: Vec<CofactorCode>,
+}
+
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     fn resolve_window_dual_track_match<'a>(
         self,
@@ -1305,7 +1313,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         win_s0: usize,
         parent_redox_ctx: crate::chain_eval::holo_propagate::SecretoryRedoxContext,
         acc: &mut CompositeWindowAccumulators,
-    ) -> Vec<usize> {
+    ) -> WindowHoloVetting {
         let holo = self.resolve_validated_chain_holo_cofactors(
             win_slice,
             Some(p3d),
@@ -1330,7 +1338,20 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 *slot = true;
             }
         }
-        holo.propagated_metal_cys_construct_indices
+        for &local_q in &holo.propagated_metal_cys_construct_indices {
+            if let Some(pos1) = win_s0
+                .checked_add(local_q)
+                .and_then(|q| q.checked_add(1))
+                .and_then(ConstructPos1::try_from_usize)
+            {
+                acc.redox_occupied_cys_1based.push(pos1);
+            }
+        }
+        WindowHoloVetting {
+            propagated_metal_cys: holo.propagated_metal_cys_construct_indices,
+            vetted_primary_atom_contacts: holo.vetted_primary_atom_contacts,
+            direct_primary_verified_cofactors: holo.direct_primary_verified_cofactors,
+        }
     }
 }
 
@@ -1386,7 +1407,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let p3d = dom.p3d.as_ref();
         let afdb_disorder = dom.afdb_disorder_3d.as_ref().map(Domain3dRef::as_ref);
 
-        let propagated_metal_cys = self.merge_window_holo_cofactors(
+        let win_holo = self.merge_window_holo_cofactors(
             p3d,
             afdb_disorder,
             win_slice,
@@ -1396,10 +1417,14 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         );
 
         let win_metal_prep = build_window_3d_metal_masks_and_atom_seq(
-            p3d,
-            win_slice,
-            &dom.proj,
-            &propagated_metal_cys,
+            &crate::surface_and_rescue::Window3dMetalMasksInput {
+                p3d_ctx: p3d,
+                win_residues: win_slice,
+                proj: &dom.proj,
+                propagated_metal_cys_construct_indices: &win_holo.propagated_metal_cys,
+                vetted_primary_atom_contacts: win_holo.vetted_primary_atom_contacts.as_ref(),
+                direct_primary_verified_cofactors: &win_holo.direct_primary_verified_cofactors,
+            },
         );
         let seq_for_audit = win_metal_prep
             .owned_atom_seq
@@ -1461,6 +1486,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         });
 
         accumulate_window_cys_and_tail(&dom, shared, &per_res, acc);
+        acc.redox_occupied_cys_1based.extend(
+            crate::surface_and_rescue::collect_untruncated_3d_redox_occupied_cys(
+                win_slice, &dom.proj, &per_res, win_s0,
+            ),
+        );
         let win_comp =
             evaluate_window_domain_completeness(p3d, afdb_disorder, &dom.proj, win_slice);
         acc.domain_completeness = merge_domain_completeness(acc.domain_completeness, win_comp);
@@ -1657,6 +1687,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let surface_audit = acc.surf_acc.finalize();
         acc.raw_tail_exposed_free_cysteines
             .sort_unstable_by_key(|c| c.residue_1based);
+        acc.redox_occupied_cys_1based.sort_unstable();
+        acc.redox_occupied_cys_1based.dedup();
 
         let (pross_outcome, serp_outcome, rescue_meta) =
             evaluate_composite_rescue_tracks(&CompositeRescueEvalCtx {
@@ -1677,6 +1709,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             cropped_non_titratable_cys_masked: acc.cropped_non_titratable_cys_masked,
             raw_tail_exposed_free_cysteines: acc.raw_tail_exposed_free_cysteines,
             raw_tail_buried_free_cysteines_count: acc.raw_tail_buried_free_cysteines_count,
+            redox_occupied_cys_1based: acc.redox_occupied_cys_1based,
             verified_3d_cofactors: acc.verified_3d_cofactors,
             verified_3d_cofactor_spans: acc.verified_3d_cofactor_spans,
             cofactor_pocket_mask: FrameMask::from_vec(acc.cofactor_pocket_mask),
@@ -1986,6 +2019,7 @@ mod tests {
             cropped_non_titratable_cys_masked: 0,
             raw_tail_exposed_free_cysteines: Vec::new(),
             raw_tail_buried_free_cysteines_count: 0,
+            redox_occupied_cys_1based: Vec::new(),
         };
         let _ = audit.merge_window_holo_cofactors(
             best.0.as_ref(),

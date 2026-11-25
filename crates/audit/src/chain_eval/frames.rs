@@ -910,6 +910,9 @@ impl CargoToExpressedFrame {
             if let Some(surf) = evo_3d.surface_audit.as_mut() {
                 self.rebase_surface_audit(surf);
             }
+            for pos in &mut evo_3d.redox_occupied_cys_1based {
+                *pos = self.shift_pos(*pos);
+            }
             for cys in &mut evo_3d.raw_tail_exposed_free_cysteines {
                 cys.residue_1based = self.shift_pos(cys.residue_1based);
             }

@@ -51,6 +51,7 @@ fn build_test_dag1_chain_dto_with_motifs(
             verified_3d_hx3h_spans: &[],
             metal_coordinated_residues: &[],
             disulfide_bonded_residues: &[],
+            redox_occupied_cys_1based: &[],
             has_full_cov_exp_pdb: false,
             verified_3d_cofactors: &[],
             // Human DAG1 (Q14118) harbors the canonical Pfam PF01390 SEA domain across aa 550..=670 (G653|S654).

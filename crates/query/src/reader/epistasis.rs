@@ -1448,9 +1448,12 @@ mod tests {
         let cspan = dms.centroid_span.expect("centroid_span");
         assert_eq!((cspan.start_1based(), cspan.end_1based()), (1, 10));
         assert_eq!(dms.window_cols, 10);
-        assert_eq!(dms.evaluated_single_mutants, 10 * 19);
         assert_eq!(dms.mutable_columns_count, 3);
         assert_eq!(dms.locked_columns_count, 7);
+        assert_eq!(
+            dms.evaluated_single_mutants,
+            u32::from(dms.mutable_columns_count) * 19
+        );
         assert!(!dms.top_single_mutants.is_empty());
         assert!(
             dms.top_single_mutants[0].mutation_code == "A1V"

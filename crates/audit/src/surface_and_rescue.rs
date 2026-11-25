@@ -234,13 +234,15 @@ pub(crate) fn project_msa_cys_his_freq_to_atoms(
 
 #[derive(Default)]
 pub(crate) struct Chain3dSurfaceAndContacts {
-    pub(crate) contact_positions: Vec<u16>,
     pub(crate) surface_audit: Option<ChainSurfaceAuditDto>,
     pub(crate) domain_completeness: crate::chain_eval::DomainCompleteness,
     pub(crate) raw_non_titratable_cys_masked: u16,
     pub(crate) cropped_non_titratable_cys_masked: u16,
     pub(crate) raw_tail_exposed_free_cysteines: Vec<pvault_3d::ExposedFreeCysDto>,
     pub(crate) raw_tail_buried_free_cysteines_count: u16,
+    /// Untruncated eval-frame 1-based `Cys` coordinates classified as `DisulfideBridged` or
+    /// `MetalCoordinated` in `per_res` (`INV-1.3`, `INV-COF-REDOX-RECONCILE-4`).
+    pub(crate) redox_occupied_cys_1based: Vec<pvault_core::types::ConstructPos1>,
     pub(crate) cached_active_hse: Option<Vec<pvault_3d::ResidueSpatialHotspot>>,
     pub(crate) construct_topo_mask: FrameMask<Construct>,
     pub(crate) atom_topo_mask: FrameMask<ModelAtom>,
@@ -295,6 +297,11 @@ pub(crate) struct SpineCoreBuildSpec<'a> {
     pub(crate) sp_override: SignalPeptideOverride,
     pub(crate) curated_stored_tm_helices: Option<u8>,
     pub(crate) propagated_metal_cys_construct_indices: &'a [usize],
+    pub(crate) vetted_cofactor_contacts:
+        crate::chain_eval::holo_propagate::VettedCofactorContacts<'a>,
+    pub(crate) vetted_primary_atom_contacts:
+        crate::chain_eval::holo_propagate::VettedPrimaryAtomContacts<'a>,
+    pub(crate) direct_primary_verified_cofactors: &'a [pvault_core::types::CofactorCode],
 }
 
 #[derive(Clone)]
@@ -353,120 +360,151 @@ fn apply_propagated_metal_cys_to_masks(
     }
 }
 
-fn collect_3d_spine_metal_and_disulfide_masks(
-    p3d_ctx: &PrecomputedCluster3d,
-    construct_residues: &[Residue],
-    seq_for_audit: &[Residue],
-    metal_spans: &[pvault_core::prosite::StructuralMetalMotifSpan],
-    proj: &AtomConstructProjection,
+struct SpineMetalDisulfideInput<'a> {
+    p3d_ctx: &'a PrecomputedCluster3d,
+    construct_residues: &'a [Residue],
+    seq_for_audit: &'a [Residue],
+    metal_spans: &'a [pvault_core::prosite::StructuralMetalMotifSpan],
+    proj: &'a AtomConstructProjection,
     seq_len_u16: u16,
-    propagated_metal_cys_construct_indices: &[usize],
-) -> SpineMetalDisulfidePrep {
-    let atoms0 = &p3d_ctx.atoms0;
-    let gap_runs = p3d_ctx.resolved_3d.ensemble.state0.gap_runs.as_slice();
-    let mut motif_metal_ligand_mask = vec![false; atoms0.len()];
-    let mut motif_binuclear_ligand_mask = vec![false; atoms0.len()];
-    let mut refuted_3d_metal_spans = Vec::new();
-    let mut verified_3d_hx3h_spans = Vec::new();
-    let mut anchors = Vec::with_capacity(metal_spans.len() + 4);
+    propagated_metal_cys_construct_indices: &'a [usize],
+    vetted_primary_atom_contacts: crate::chain_eval::holo_propagate::VettedPrimaryAtomContacts<'a>,
+    direct_primary_verified_cofactors: &'a [pvault_core::types::CofactorCode],
+}
 
-    // Step 1 (`INV-A2-1`, `INV-D2-DISULFIDE-METAL-PRECEDENCE-1`): Verified PV3DCOF1 PDB holo metal
-    // ligands (direct `primary_3d` and propagated `pdb100` templates) take strict precedence BEFORE
-    // covalent disulfide pairing (`sg_disulfide_cys_mask`) and apo motif corroboration.
-    corroborate_3d_holo_cofactor_metal_masks(
-        p3d_ctx,
-        seq_for_audit,
-        proj,
-        seq_len_u16,
-        &mut HoloCofactorCorroborationOut {
-            motif_metal_ligand_mask: &mut motif_metal_ligand_mask,
-            motif_binuclear_ligand_mask: &mut motif_binuclear_ligand_mask,
-            anchors: &mut anchors,
-        },
-    );
-    apply_propagated_metal_cys_to_masks(
-        proj,
-        propagated_metal_cys_construct_indices,
-        seq_len_u16,
-        &mut motif_metal_ligand_mask,
-        &mut motif_binuclear_ligand_mask,
-        &mut anchors,
-    );
-    let apo_mode = pvault_3d::hse::ApoMetalTrilaterationMode::from_experimental_and_cofactors(
-        p3d_ctx
-            .resolved_3d
-            .structure_source
-            .is_some_and(pvault_core::types::StructureSource::is_experimental),
-        &p3d_ctx.resolved_3d.bound_cofactors,
-    );
+struct Cluster3dRescueArgs<'a> {
+    req: &'a Cluster3dConstructEvalRequest<'a>,
+    construct_slice: PolypeptideSlice<'a>,
+    p3d_ctx: &'a PrecomputedCluster3d,
+    spine_core: &'a PrecomputedChainSpineCore,
+    surf_ctx: &'a Chain3dSurfaceAndContacts,
+    soluble_core_crop: &'a SolubleCoreCropDto,
+    cc_mask: &'a [bool],
+    cofactor_pocket_mask: &'a [bool],
+}
+
+fn detect_spine_sg_disulfides_and_corroborate_apo_metals(
+    inp: &SpineMetalDisulfideInput<'_>,
+    apo_mode: pvault_3d::hse::ApoMetalTrilaterationMode,
+    prep: &mut SpineMetalDisulfidePrep,
+) {
+    let atoms0 = &inp.p3d_ctx.atoms0;
+    let gap_runs = inp.p3d_ctx.resolved_3d.ensemble.state0.gap_runs.as_slice();
     let refutation_only =
         apo_mode == pvault_3d::hse::ApoMetalTrilaterationMode::DisabledExperimentalHolo;
     // Step 2 (`INV-A2-1`): Chain-wide oxidized covalent SG-SG disulfide mask (excluding verified
     // PV3DCOF1 holo ligands, respecting `native_residues`) guards 1D apo metal motif corroboration
     // against stealing interleaved cross-partner disulfides (e.g. EGF/TNFR ladders).
-    let native_res = (!proj.is_identity).then_some(p3d_ctx.active_3d_residues());
+    let native_res = (!inp.proj.is_identity).then_some(inp.p3d_ctx.active_3d_residues());
     let sg_disulfide_cys_mask = pvault_3d::hse::detect_covalent_sg_disulfide_cys_mask(
         &pvault_3d::HseSapInput {
-            residues: Some(seq_for_audit),
+            residues: Some(inp.seq_for_audit),
             polymer_gap_runs: gap_runs,
-            chi_frame: Some(&p3d_ctx.resolved_3d.ensemble.state0),
+            chi_frame: Some(&inp.p3d_ctx.resolved_3d.ensemble.state0),
             native_residues: native_res,
             apo_metal_trilateration_mode: apo_mode,
             ..pvault_3d::HseSapInput::new(atoms0)
         },
-        Some(&motif_metal_ligand_mask),
+        Some(&prep.motif_metal_ligand_mask),
     );
     corroborate_3d_apo_metal_spans(
-        construct_residues,
-        metal_spans,
-        proj,
+        inp.construct_residues,
+        inp.metal_spans,
+        inp.proj,
         atoms0,
-        seq_len_u16,
+        inp.seq_len_u16,
         refutation_only,
         &mut ApoMetalCorroborationOut {
             sg_disulfide_cys_mask: &sg_disulfide_cys_mask,
-            motif_metal_ligand_mask: &mut motif_metal_ligand_mask,
-            motif_binuclear_ligand_mask: &mut motif_binuclear_ligand_mask,
-            refuted_3d_metal_spans: &mut refuted_3d_metal_spans,
-            anchors: &mut anchors,
+            motif_metal_ligand_mask: &mut prep.motif_metal_ligand_mask,
+            motif_binuclear_ligand_mask: &mut prep.motif_binuclear_ligand_mask,
+            refuted_3d_metal_spans: &mut prep.refuted_3d_metal_spans,
+            anchors: &mut prep.anchors,
         },
     );
     if !refutation_only {
-        let is_exp_non_metal = p3d_ctx
+        let is_exp_non_metal = inp
+            .p3d_ctx
             .resolved_3d
             .structure_source
             .is_some_and(pvault_core::types::StructureSource::is_experimental);
         corroborate_3d_hx3h_metal_spans(
-            construct_residues,
-            seq_for_audit,
-            proj,
+            inp.construct_residues,
+            inp.seq_for_audit,
+            inp.proj,
             (atoms0, gap_runs),
-            seq_len_u16,
+            inp.seq_len_u16,
             is_exp_non_metal,
             &mut Hx3hCorroborationOut {
                 sg_disulfide_cys_mask: &sg_disulfide_cys_mask,
-                motif_metal_ligand_mask: &mut motif_metal_ligand_mask,
-                verified_3d_hx3h_spans: &mut verified_3d_hx3h_spans,
-                anchors: &mut anchors,
+                motif_metal_ligand_mask: &mut prep.motif_metal_ligand_mask,
+                verified_3d_hx3h_spans: &mut prep.verified_3d_hx3h_spans,
+                anchors: &mut prep.anchors,
             },
         );
     }
-    append_3d_holo_metal_and_disulfide_anchors(
-        p3d_ctx,
-        seq_for_audit,
-        (&motif_metal_ligand_mask, &motif_binuclear_ligand_mask),
-        proj,
-        seq_len_u16,
-        apo_mode,
-        &mut anchors,
+}
+
+fn collect_3d_spine_metal_and_disulfide_masks(
+    inp: &SpineMetalDisulfideInput<'_>,
+) -> SpineMetalDisulfidePrep {
+    let atoms0 = &inp.p3d_ctx.atoms0;
+    let mut prep = SpineMetalDisulfidePrep {
+        motif_metal_ligand_mask: vec![false; atoms0.len()],
+        motif_binuclear_ligand_mask: vec![false; atoms0.len()],
+        refuted_3d_metal_spans: Vec::new(),
+        verified_3d_hx3h_spans: Vec::new(),
+        anchors: Vec::with_capacity(inp.metal_spans.len() + 4),
+    };
+
+    // Step 1 (`INV-A2-1`, `INV-D2-DISULFIDE-METAL-PRECEDENCE-1`, `INV-COF-SSOT-1`):
+    // Verified PV3DCOF1 PDB holo metal ligands (direct `primary_3d` via `VettedPrimaryAtomContacts`
+    // and propagated `pdb100` templates) take strict precedence BEFORE covalent disulfide pairing
+    // (`sg_disulfide_cys_mask`) and apo motif corroboration.
+    corroborate_3d_holo_cofactor_metal_masks(
+        &DirectHoloMetalCorroborationInput {
+            p3d_ctx: inp.p3d_ctx,
+            seq_for_audit: inp.seq_for_audit,
+            proj: inp.proj,
+            seq_len_u16: inp.seq_len_u16,
+            vetted_primary_atom_contacts: inp.vetted_primary_atom_contacts,
+            direct_primary_verified_cofactors: inp.direct_primary_verified_cofactors,
+        },
+        &mut HoloCofactorCorroborationOut {
+            motif_metal_ligand_mask: &mut prep.motif_metal_ligand_mask,
+            motif_binuclear_ligand_mask: &mut prep.motif_binuclear_ligand_mask,
+            anchors: &mut prep.anchors,
+        },
     );
-    SpineMetalDisulfidePrep {
-        motif_metal_ligand_mask,
-        motif_binuclear_ligand_mask,
-        refuted_3d_metal_spans,
-        verified_3d_hx3h_spans,
-        anchors,
-    }
+    apply_propagated_metal_cys_to_masks(
+        inp.proj,
+        inp.propagated_metal_cys_construct_indices,
+        inp.seq_len_u16,
+        &mut prep.motif_metal_ligand_mask,
+        &mut prep.motif_binuclear_ligand_mask,
+        &mut prep.anchors,
+    );
+    let apo_mode = pvault_3d::hse::ApoMetalTrilaterationMode::from_experimental_and_cofactors(
+        inp.p3d_ctx
+            .resolved_3d
+            .structure_source
+            .is_some_and(pvault_core::types::StructureSource::is_experimental),
+        &inp.p3d_ctx.resolved_3d.bound_cofactors,
+    );
+    detect_spine_sg_disulfides_and_corroborate_apo_metals(inp, apo_mode, &mut prep);
+    append_3d_holo_metal_and_disulfide_anchors(
+        inp.p3d_ctx,
+        inp.seq_for_audit,
+        (
+            &prep.motif_metal_ligand_mask,
+            &prep.motif_binuclear_ligand_mask,
+        ),
+        inp.proj,
+        inp.seq_len_u16,
+        apo_mode,
+        &mut prep.anchors,
+    );
+    prep
 }
 
 impl PrecomputedChainSpineCore {
@@ -481,6 +519,7 @@ impl PrecomputedChainSpineCore {
     pub(crate) fn disorder_track<'a>(
         &'a self,
         primary: Option<&'a PrecomputedCluster3d>,
+        vetted_cofactor_contacts: crate::chain_eval::holo_propagate::VettedCofactorContacts<'a>,
     ) -> Option<super::crop_3d::DisorderTemplateTrack<'a>> {
         if let Some(ref track) = self.afdb_disorder_track {
             let primary_for_reconcile = primary
@@ -490,12 +529,14 @@ impl PrecomputedChainSpineCore {
                 disorder_p3d: track.p3d.as_ref(),
                 disorder_proj: &track.projection,
                 primary_for_reconcile,
+                vetted_cofactor_contacts,
             });
         }
         let (p3d_ctx, proj) = primary.zip(self.projection.as_ref())?;
-        Some(super::crop_3d::DisorderTemplateTrack::single_track(
-            p3d_ctx, proj,
-        ))
+        Some(
+            super::crop_3d::DisorderTemplateTrack::single_track(p3d_ctx, proj)
+                .with_vetted_cofactors(vetted_cofactor_contacts),
+        )
     }
 
     pub(crate) fn empty_short_circuit() -> Self {
@@ -580,6 +621,13 @@ impl PrecomputedChainSpineCore {
         curated_stored_tm_helices: Option<u8>,
         propagated_metal_cys_construct_indices: &[usize],
     ) -> Self {
+        let direct_holo = pre_resolved_3d.map(|p3d_ctx| {
+            crate::chain_eval::holo_propagate::validate_holo_chain_cofactors(
+                p3d_ctx,
+                construct_slice.residues(),
+                false,
+            )
+        });
         Self::build_with_spec(SpineCoreBuildSpec {
             construct_slice,
             pre_resolved_3d,
@@ -587,6 +635,17 @@ impl PrecomputedChainSpineCore {
             sp_override,
             curated_stored_tm_helices,
             propagated_metal_cys_construct_indices,
+            vetted_cofactor_contacts: direct_holo.as_ref().map_or(
+                crate::chain_eval::holo_propagate::VettedCofactorContacts::empty(),
+                |h| h.vetted_construct_contacts.as_ref(),
+            ),
+            vetted_primary_atom_contacts: direct_holo.as_ref().map_or(
+                crate::chain_eval::holo_propagate::VettedPrimaryAtomContacts::empty(),
+                |h| h.vetted_primary_atom_contacts.as_ref(),
+            ),
+            direct_primary_verified_cofactors: direct_holo
+                .as_ref()
+                .map_or(&[][..], |h| h.direct_primary_verified_cofactors.as_slice()),
         })
     }
 
@@ -598,6 +657,9 @@ impl PrecomputedChainSpineCore {
             sp_override,
             curated_stored_tm_helices,
             propagated_metal_cys_construct_indices,
+            vetted_cofactor_contacts,
+            vetted_primary_atom_contacts,
+            direct_primary_verified_cofactors,
         } = spec;
         let construct_residues = construct_slice.residues();
         let seq_len_u16 = u16::try_from(construct_residues.len()).unwrap_or(u16::MAX);
@@ -626,15 +688,17 @@ impl PrecomputedChainSpineCore {
             refuted_3d_metal_spans,
             verified_3d_hx3h_spans,
             anchors,
-        } = collect_3d_spine_metal_and_disulfide_masks(
+        } = collect_3d_spine_metal_and_disulfide_masks(&SpineMetalDisulfideInput {
             p3d_ctx,
             construct_residues,
             seq_for_audit,
-            &metal_spans,
-            &proj,
+            metal_spans: &metal_spans,
+            proj: &proj,
             seq_len_u16,
             propagated_metal_cys_construct_indices,
-        );
+            vetted_primary_atom_contacts,
+            direct_primary_verified_cofactors,
+        });
 
         let (mut soluble_core_crop, tm_refuted) = build_spine_crop_with_3d_tm_guard(
             construct_slice,
@@ -651,9 +715,11 @@ impl PrecomputedChainSpineCore {
                     p3d_ctx,
                     proj: &proj,
                 }),
+                vetted_cofactor_contacts,
             }
         } else {
             super::crop_3d::DisorderTemplateTrack::single_track(p3d_ctx, &proj)
+                .with_vetted_cofactors(vetted_cofactor_contacts)
         };
         super::crop_3d::subtract_3d_modeled_structured_from_idr_spans(
             &mut soluble_core_crop,
@@ -685,29 +751,40 @@ pub(crate) struct Window3dMetalMasksAndSeq {
     pub(crate) motif_binuclear_ligand_mask: Vec<bool>,
 }
 
+/// Cohesive input bundle for [`build_window_3d_metal_masks_and_atom_seq`] (`INV-COF-SSOT-1`).
+pub(crate) struct Window3dMetalMasksInput<'a> {
+    pub(crate) p3d_ctx: &'a PrecomputedCluster3d,
+    pub(crate) win_residues: &'a [Residue],
+    pub(crate) proj: &'a AtomConstructProjection,
+    pub(crate) propagated_metal_cys_construct_indices: &'a [usize],
+    pub(crate) vetted_primary_atom_contacts:
+        crate::chain_eval::holo_propagate::VettedPrimaryAtomContacts<'a>,
+    pub(crate) direct_primary_verified_cofactors: &'a [pvault_core::types::CofactorCode],
+}
+
 /// Builds overlaid atom residues and 3D holo/apo/Hx3H metal masks directly from an already-aligned
 /// [`AtomConstructProjection`], avoiding redundant DP alignment and discarded 1D/3D crop scans on
-/// composite multi-domain chimera windows (`INV-D3-MULTIDOMAIN-3D-PROJECTION-4`).
+/// composite multi-domain chimera windows (`INV-D3-MULTIDOMAIN-3D-PROJECTION-4`, `INV-COF-SSOT-1`).
 pub(crate) fn build_window_3d_metal_masks_and_atom_seq(
-    p3d_ctx: &PrecomputedCluster3d,
-    win_residues: &[Residue],
-    proj: &AtomConstructProjection,
-    propagated_metal_cys_construct_indices: &[usize],
+    inp: &Window3dMetalMasksInput<'_>,
 ) -> Window3dMetalMasksAndSeq {
-    let seq_len_u16 = u16::try_from(win_residues.len()).unwrap_or(u16::MAX);
-    let metal_spans = pvault_core::prosite::extract_curated_structural_metal_clusters(win_residues);
-    let owned_atom_seq =
-        (!proj.is_identity).then(|| build_overlaid_atom_residues(p3d_ctx, proj, win_residues));
-    let seq_for_audit = owned_atom_seq.as_deref().unwrap_or(win_residues);
-    let prep = collect_3d_spine_metal_and_disulfide_masks(
-        p3d_ctx,
-        win_residues,
+    let seq_len_u16 = u16::try_from(inp.win_residues.len()).unwrap_or(u16::MAX);
+    let metal_spans =
+        pvault_core::prosite::extract_curated_structural_metal_clusters(inp.win_residues);
+    let owned_atom_seq = (!inp.proj.is_identity)
+        .then(|| build_overlaid_atom_residues(inp.p3d_ctx, inp.proj, inp.win_residues));
+    let seq_for_audit = owned_atom_seq.as_deref().unwrap_or(inp.win_residues);
+    let prep = collect_3d_spine_metal_and_disulfide_masks(&SpineMetalDisulfideInput {
+        p3d_ctx: inp.p3d_ctx,
+        construct_residues: inp.win_residues,
         seq_for_audit,
-        &metal_spans,
-        proj,
+        metal_spans: &metal_spans,
+        proj: inp.proj,
         seq_len_u16,
-        propagated_metal_cys_construct_indices,
-    );
+        propagated_metal_cys_construct_indices: inp.propagated_metal_cys_construct_indices,
+        vetted_primary_atom_contacts: inp.vetted_primary_atom_contacts,
+        direct_primary_verified_cofactors: inp.direct_primary_verified_cofactors,
+    });
     Window3dMetalMasksAndSeq {
         owned_atom_seq,
         motif_metal_ligand_mask: prep.motif_metal_ligand_mask,
@@ -1325,13 +1402,47 @@ struct HoloCofactorCorroborationOut<'a> {
     anchors: &'a mut Vec<ProtectedCoreAnchor>,
 }
 
-fn corroborate_3d_holo_cofactor_metal_masks(
-    p3d_ctx: &PrecomputedCluster3d,
-    seq_for_audit: &[Residue],
-    proj: &AtomConstructProjection,
+struct DirectHoloMetalCorroborationInput<'a> {
+    p3d_ctx: &'a PrecomputedCluster3d,
+    seq_for_audit: &'a [Residue],
+    proj: &'a AtomConstructProjection,
     seq_len_u16: u16,
+    vetted_primary_atom_contacts: crate::chain_eval::holo_propagate::VettedPrimaryAtomContacts<'a>,
+    direct_primary_verified_cofactors: &'a [pvault_core::types::CofactorCode],
+}
+
+fn corroborate_3d_holo_cofactor_metal_masks(
+    inp: &DirectHoloMetalCorroborationInput<'_>,
     out: &mut HoloCofactorCorroborationOut<'_>,
 ) {
+    if inp.vetted_primary_atom_contacts.is_empty()
+        || inp.direct_primary_verified_cofactors.is_empty()
+    {
+        return;
+    }
+    // INV-COF-SSOT-1 + INV-3D-HOLO-COFACTOR-METAL-MASK-5: retain all direct-primary-verified
+    // coordinating metals, porphyrin hemes (`HEM`/`HEC`/`SRM`), `MN`/`MN3`, Fe-S clusters, and
+    // exotic metalloclusters (`is_coordinating_metal_or_cluster`), preserving non-coordinating
+    // organic ligands from `p3d_ctx.resolved_3d.bound_cofactors` strictly when >= 1 coordinating
+    // code is verified so mixed-cofactor 6.80 A / 8.20 A subcore isolation remains active while
+    // pure inhibitor-only templates short-circuit cleanly.
+    let mut mask_bound_cofactors: Vec<pvault_core::types::CofactorCode> = inp
+        .direct_primary_verified_cofactors
+        .iter()
+        .copied()
+        .filter(pvault_core::types::CofactorCode::is_coordinating_metal_or_cluster)
+        .collect();
+    if mask_bound_cofactors.is_empty() {
+        return;
+    }
+    for &code in &inp.p3d_ctx.resolved_3d.bound_cofactors {
+        if !code.is_coordinating_metal_or_cluster() && !mask_bound_cofactors.contains(&code) {
+            mask_bound_cofactors.push(code);
+        }
+    }
+    let p3d_ctx = inp.p3d_ctx;
+    let proj = inp.proj;
+    let seq_len_u16 = inp.seq_len_u16;
     let atoms0 = &p3d_ctx.atoms0;
     let active_template = p3d_ctx.active_3d_residues();
     let template_slice = &active_template[..atoms0.len().min(active_template.len())];
@@ -1340,11 +1451,11 @@ fn corroborate_3d_holo_cofactor_metal_masks(
         pvault_3d::build_holo_cofactor_metal_masks(&pvault_3d::HoloCofactorMetalMaskInput {
             atoms: atoms0,
             template_residues: template_slice,
-            construct_atom_residues: Some(seq_for_audit),
+            construct_atom_residues: Some(inp.seq_for_audit),
             unmapped_atom_exclude_mask: unmapped_mask.as_deref(),
             polymer_gap_runs: &p3d_ctx.resolved_3d.ensemble.state0.gap_runs,
-            bound_cofactors: &p3d_ctx.resolved_3d.bound_cofactors,
-            raw_cofactor_contacts_0based: &p3d_ctx.resolved_3d.cofactor_contact_positions,
+            bound_cofactors: &mask_bound_cofactors,
+            raw_cofactor_contacts_0based: inp.vetted_primary_atom_contacts.as_slice(),
         });
     if holo_masks.verified_atom_indices.is_empty() {
         return;
@@ -1512,13 +1623,36 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             return build_no_3d_cluster_construct_audit(req, construct_slice);
         };
         let p3d_ctx = p3d_ctx_arc.as_ref();
+        let has_sp = pvault_core::biophysics::resolve_signal_peptide_residues(
+            construct_slice,
+            SignalPeptideOverride::Predicted,
+        )
+        .has_signal_peptide;
+        let redox_ctx =
+            crate::chain_eval::holo_propagate::SecretoryRedoxContext::from_has_signal_peptide(
+                has_sp,
+            );
+        let afdb_disorder_3d = resolved_templates
+            .afdb_disorder_track
+            .as_ref()
+            .map(|t| t.p3d.as_ref());
+        let holo = self.resolve_validated_chain_holo_cofactors(
+            req.construct_residues,
+            Some(p3d_ctx),
+            afdb_disorder_3d,
+            &[],
+            redox_ctx,
+        );
         let spine_core = PrecomputedChainSpineCore::build_with_spec(SpineCoreBuildSpec {
             construct_slice,
             pre_resolved_3d: Some(p3d_ctx),
             afdb_disorder_track: resolved_templates.afdb_disorder_track,
             sp_override: SignalPeptideOverride::Predicted,
             curated_stored_tm_helices: None,
-            propagated_metal_cys_construct_indices: &[],
+            propagated_metal_cys_construct_indices: &holo.propagated_metal_cys_construct_indices,
+            vetted_cofactor_contacts: holo.vetted_construct_contacts.as_ref(),
+            vetted_primary_atom_contacts: holo.vetted_primary_atom_contacts.as_ref(),
+            direct_primary_verified_cofactors: &holo.direct_primary_verified_cofactors,
         });
         let soluble_core_crop = spine_core.soluble_core_crop.clone();
         let mut cc_mask = vec![false; req.construct_residues.len()];
@@ -1532,55 +1666,24 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             &soluble_core_crop,
             &cc_mask,
         );
-        let projected_contacts =
-            self.project_cluster_atom_contacts(req, p3d_ctx, &surf_ctx.contact_positions);
-        let disorder_override = spine_core
-            .afdb_disorder_track
-            .as_ref()
-            .map(|t| t.p3d.as_ref());
-        let construct_rescue =
-            req.rescue_spec
-                .map(|(clade_profile, hoisted, max_mutations, max_patches)| {
-                    let effective_3d = surf_ctx.surface_audit.is_some().then_some(p3d_ctx);
-                    Self::evaluate_construct_rescue_report_with_3d(
-                        construct_slice,
-                        clade_profile,
-                        hoisted,
-                        &RescueEval3dContext {
-                            precomputed_3d: effective_3d,
-                            cached_active_hse: surf_ctx.cached_active_hse.as_deref(),
-                            projection: surf_ctx.projection.as_ref(),
-                            quaternary_interface_mask: Some(FrameMaskRef::new(&cc_mask)),
-                            cofactor_pocket_mask: None,
-                            construct_topology_exclude_mask: Some(
-                                surf_ctx.construct_topo_mask.as_ref(),
-                            ),
-                            atom_topology_exclude_mask: Some(surf_ctx.atom_topo_mask.as_ref()),
-                            metal_coordinated_construct_positions: surf_ctx
-                                .surface_audit
-                                .as_ref()
-                                .map(|s| s.metal_coordinated_residues.as_slice()),
-                            intent: req.intent,
-                            fold_authority: effective_3d.map(|p| {
-                                crate::crop_3d::classify_effective_3d_fold_authority(
-                                    p,
-                                    disorder_override,
-                                )
-                            }),
-                            raw_non_titratable_cys_masked: surf_ctx.raw_non_titratable_cys_masked,
-                            antibody_ig_v:
-                                crate::linkers_orthologs::has_imgt_v_domain_framework_triad(
-                                    req.construct_residues,
-                                ),
-                            topology_class: classify_crop_tm_topology(&soluble_core_crop),
-                            active_vault_name: None,
-                            mpnn_models: self.mpnn_models(),
-                        },
-                        (max_mutations, max_patches),
-                    )
-                });
+        let projected_contacts = self.project_cluster_vetted_contacts(
+            req,
+            p3d_ctx,
+            holo.vetted_construct_contacts.as_ref(),
+            holo.vetted_primary_atom_contacts.as_ref(),
+        );
+        let construct_rescue = self.evaluate_cluster_3d_rescue_if_requested(&Cluster3dRescueArgs {
+            req,
+            construct_slice,
+            p3d_ctx,
+            spine_core: &spine_core,
+            surf_ctx: &surf_ctx,
+            soluble_core_crop: &soluble_core_crop,
+            cc_mask: &cc_mask,
+            cofactor_pocket_mask: &holo.cofactor_pocket_mask,
+        });
         PreparedCluster3dConstructAudit {
-            bound_cofactors: p3d_ctx.resolved_3d.bound_cofactors.clone(),
+            bound_cofactors: holo.verified_cofactors,
             cofactor_contact_positions: projected_contacts,
             surface_audit: surf_ctx.surface_audit,
             construct_rescue,
@@ -1588,27 +1691,106 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         }
     }
 
-    fn project_cluster_atom_contacts(
+    fn evaluate_cluster_3d_rescue_if_requested(
+        self,
+        args: &Cluster3dRescueArgs<'_>,
+    ) -> Option<ConstructRescueReportDto> {
+        let disorder_override = args
+            .spine_core
+            .afdb_disorder_track
+            .as_ref()
+            .map(|t| t.p3d.as_ref());
+        args.req
+            .rescue_spec
+            .map(|(clade_profile, hoisted, max_mutations, max_patches)| {
+                let effective_3d = args
+                    .surf_ctx
+                    .surface_audit
+                    .is_some()
+                    .then_some(args.p3d_ctx);
+                Self::evaluate_construct_rescue_report_with_3d(
+                    args.construct_slice,
+                    clade_profile,
+                    hoisted,
+                    &RescueEval3dContext {
+                        precomputed_3d: effective_3d,
+                        cached_active_hse: args.surf_ctx.cached_active_hse.as_deref(),
+                        projection: args.surf_ctx.projection.as_ref(),
+                        quaternary_interface_mask: Some(FrameMaskRef::new(args.cc_mask)),
+                        cofactor_pocket_mask: Some(FrameMaskRef::new(args.cofactor_pocket_mask)),
+                        construct_topology_exclude_mask: Some(
+                            args.surf_ctx.construct_topo_mask.as_ref(),
+                        ),
+                        atom_topology_exclude_mask: Some(args.surf_ctx.atom_topo_mask.as_ref()),
+                        metal_coordinated_construct_positions: args
+                            .surf_ctx
+                            .surface_audit
+                            .as_ref()
+                            .map(|s| s.metal_coordinated_residues.as_slice()),
+                        intent: args.req.intent,
+                        fold_authority: effective_3d.map(|p| {
+                            crate::crop_3d::classify_effective_3d_fold_authority(
+                                p,
+                                disorder_override,
+                            )
+                        }),
+                        raw_non_titratable_cys_masked: args.surf_ctx.raw_non_titratable_cys_masked,
+                        antibody_ig_v: crate::linkers_orthologs::has_imgt_v_domain_framework_triad(
+                            args.req.construct_residues,
+                        ),
+                        topology_class: classify_crop_tm_topology(args.soluble_core_crop),
+                        active_vault_name: None,
+                        mpnn_models: self.mpnn_models(),
+                    },
+                    (max_mutations, max_patches),
+                )
+            })
+    }
+
+    fn project_cluster_vetted_contacts(
         self,
         req: &Cluster3dConstructEvalRequest<'_>,
         p3d_ctx: &PrecomputedCluster3d,
-        raw_contacts: &[u16],
+        vetted_construct_contacts: crate::chain_eval::holo_propagate::VettedCofactorContacts<'_>,
+        vetted_primary_atom_contacts: crate::chain_eval::holo_propagate::VettedPrimaryAtomContacts<
+            '_,
+        >,
     ) -> Vec<pvault_core::types::CentroidCol0> {
-        if let Some((_, hoisted, _, _)) = req.rescue_spec {
-            pvault_query::reader::project_model_atom_contacts_to_centroid_cols(
-                p3d_ctx.active_3d_residues(),
-                &hoisted.centroid_residues,
-                raw_contacts,
-            )
-        } else if let Ok(cp) = self.reader().unpack_centroid_profile(req.cluster_id) {
-            pvault_query::reader::project_model_atom_contacts_to_centroid_cols(
-                p3d_ctx.active_3d_residues(),
-                &cp.residues,
-                raw_contacts,
-            )
-        } else {
-            Vec::new()
+        if vetted_construct_contacts.is_empty() && vetted_primary_atom_contacts.is_empty() {
+            return Vec::new();
         }
+        let owned_centroid;
+        let centroid_residues: &[Residue] = if let Some((_, hoisted, _, _)) = req.rescue_spec {
+            &hoisted.centroid_residues
+        } else if let Ok(cp) = self.reader().unpack_centroid_profile(req.cluster_id) {
+            owned_centroid = cp.residues;
+            &owned_centroid
+        } else {
+            return Vec::new();
+        };
+        let mut out = pvault_query::reader::project_model_atom_contacts_to_centroid_cols(
+            req.construct_residues,
+            centroid_residues,
+            vetted_construct_contacts.as_slice(),
+        );
+        if !vetted_primary_atom_contacts.is_empty() {
+            let p3d_res = p3d_ctx.active_3d_residues();
+            let p3d_contacts = vetted_primary_atom_contacts.as_slice();
+            if p3d_res != req.construct_residues
+                || p3d_contacts != vetted_construct_contacts.as_slice()
+            {
+                out.extend(
+                    pvault_query::reader::project_model_atom_contacts_to_centroid_cols(
+                        p3d_res,
+                        centroid_residues,
+                        p3d_contacts,
+                    ),
+                );
+                out.sort_unstable();
+                out.dedup();
+            }
+        }
+        out
     }
 
     pub(crate) fn evaluate_construct_rescue_report_with_3d(
@@ -2098,6 +2280,41 @@ struct SurfaceAssemblyInputs<'a> {
     atom_topo_mask: FrameMask<ModelAtom>,
 }
 
+/// Collects untruncated 1-based construct coordinates of every `Cys` classified as
+/// `DisulfideBridged` or `MetalCoordinated` in `per_res` (`INV-1.3`, `INV-COF-REDOX-RECONCILE-4`).
+pub(crate) fn collect_untruncated_3d_redox_occupied_cys(
+    construct_residues: &[Residue],
+    proj: &AtomConstructProjection,
+    per_res: &[pvault_3d::ResidueSpatialHotspot],
+    offset0: usize,
+) -> Vec<pvault_core::types::ConstructPos1> {
+    let mut out = Vec::new();
+    for (local_q, &res) in construct_residues.iter().enumerate() {
+        if res != Residue::C {
+            continue;
+        }
+        if let Some(a_idx) = proj.construct_to_atom_usize(local_q)
+            && let Some(spot) = per_res.get(a_idx)
+            && matches!(
+                spot.cys_redox_state,
+                Some(
+                    pvault_3d::CysRedoxState::DisulfideBridged
+                        | pvault_3d::CysRedoxState::MetalCoordinated
+                )
+            )
+            && let Some(pos1) = offset0
+                .checked_add(local_q)
+                .and_then(|q| q.checked_add(1))
+                .and_then(pvault_core::types::ConstructPos1::try_from_usize)
+        {
+            out.push(pos1);
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 fn assemble_chain_3d_surface_and_contacts(
     inputs: SurfaceAssemblyInputs<'_>,
 ) -> Chain3dSurfaceAndContacts {
@@ -2115,18 +2332,20 @@ fn assemble_chain_3d_surface_and_contacts(
         construct_topo_mask,
         atom_topo_mask,
     } = inputs;
+    let redox_occupied_cys_1based =
+        collect_untruncated_3d_redox_occupied_cys(construct_residues, &proj, &per_res, 0);
     let mut surf = proj.project_surface_summary(s, construct_residues);
     surf.template_accession
         .clone_from(&p3d_ctx.resolved_3d.primary_accession);
     surf.template_source = p3d_ctx.resolved_3d.structure_source;
     Chain3dSurfaceAndContacts {
-        contact_positions: p3d_ctx.resolved_3d.cofactor_contact_positions.clone(),
         surface_audit: Some(surf),
         domain_completeness,
         raw_non_titratable_cys_masked,
         cropped_non_titratable_cys_masked,
         raw_tail_exposed_free_cysteines,
         raw_tail_buried_free_cysteines_count,
+        redox_occupied_cys_1based,
         cached_active_hse: Some(per_res),
         construct_topo_mask,
         atom_topo_mask,

@@ -1,6 +1,6 @@
 //! Pure, Zero-I/O Cross-Diagnostic Coherence Oracle (`pvault_audit::coherence`).
 //!
-//! Validates that a finalized [`ConstructAuditReportDto`] obeys all 12 cross-diagnostic biological
+//! Validates that a finalized [`ConstructAuditReportDto`] obeys all 17 cross-diagnostic biological
 //! and structural consistency invariants without mutating state or performing any I/O.
 
 use crate::diagnostics::AuditDiagnosticCode;
@@ -82,6 +82,16 @@ pub enum CoherenceViolationKind {
     /// (`recommended_span.len() + trimmed_n + trimmed_c != seq_len`) or `wt_cropped_core.mature_span`
     /// escaping `wt_cropped_core.crop_span`.
     CropSpanFrameAccountingMismatch = 14,
+    /// `COH-COF-REDOX-3`: `@free_dithiol_cx2c` emitted in `liability_motifs` while both endpoints
+    /// (`start` and `end`) are proven 3D redox-occupied (disulfide-bridged or metal-coordinated)
+    /// in `surface_audit`.
+    FreeDithiolOnOccupied3dCys = 15,
+    /// `COH-DMS-LOCK-4`: `dms_window.top_single_mutants` or `top_double_mutants` contains a mutant
+    /// on a locked (`ultraconserved` or `locked_columns_hex`) column.
+    DmsMutantOnLockedColumn = 16,
+    /// `COH-COF-CONTACT-5`: `violations[]` marks `in_cofactor_contact == true` on a chain whose
+    /// `cofactors` list is empty or whose cofactor check was skipped (`COFACTOR_CHECK_SKIPPED`).
+    ViolationCofactorContactWithoutCofactor = 17,
 }
 
 const _: () = assert!(core::mem::size_of::<CoherenceViolationKind>() == 1);
@@ -107,7 +117,7 @@ impl CoherenceViolation {
     }
 }
 
-/// Audits `report` against all 14 cross-diagnostic coherence invariants in a pure, zero-I/O pass.
+/// Audits `report` against all 17 cross-diagnostic coherence invariants in a pure, zero-I/O pass.
 #[must_use]
 pub fn check_report_coherence(report: &ConstructAuditReportDto) -> Vec<CoherenceViolation> {
     let mut violations = Vec::new();
@@ -125,6 +135,9 @@ pub fn check_report_coherence(report: &ConstructAuditReportDto) -> Vec<Coherence
     check_serp_variant_ignores_trevino_guard(report, &mut violations);
     check_solubility_low_warning_with_enhancer_tag(report, &mut violations);
     check_crop_span_frame_accounting(report, &mut violations);
+    check_free_dithiol_on_occupied_3d_cys(report, &mut violations);
+    check_dms_mutant_on_locked_column(report, &mut violations);
+    check_violation_cofactor_contact_without_cofactor(report, &mut violations);
     violations
 }
 
@@ -1241,6 +1254,189 @@ fn check_crop_span_frame_accounting(
                     mat.end_1based(),
                     wt.crop_span.start_1based(),
                     wt.crop_span.end_1based()
+                ),
+            ));
+        }
+    }
+}
+
+/// Parses a trailing `[start..=end]` 1-based coordinate span from a formatted liability motif
+/// display string such as `"@free_dithiol_cx2c (Free Dithiol CxxC [187..=190])"`.
+fn parse_liability_motif_span(motif: &str) -> Option<(u16, u16)> {
+    let open = motif.rfind('[')?;
+    let rest = &motif[open + 1..];
+    let close = rest.find(']')?;
+    let inner = &rest[..close];
+    let (s_raw, e_raw) = inner.split_once("..=")?;
+    let start: u16 = s_raw.trim().parse().ok()?;
+    let end: u16 = e_raw.trim().parse().ok()?;
+    (start > 0 && start <= end).then_some((start, end))
+}
+
+/// Rule 15 (`COH-COF-REDOX-3`): `@free_dithiol_cx2c` must never remain in `liability_motifs`
+/// when both thiol endpoints (`start` and `end`) are proven 3D redox-occupied (disulfide-bridged
+/// or metal-coordinated) in `surface_audit`.
+fn check_free_dithiol_on_occupied_3d_cys(
+    report: &ConstructAuditReportDto,
+    out: &mut Vec<CoherenceViolation>,
+) {
+    for chain in &report.chains {
+        if chain.identical_to_chain_id.is_some() {
+            continue;
+        }
+        let Some(sa) = chain.surface_audit.as_ref() else {
+            continue;
+        };
+        let mut occupied: Vec<u16> = Vec::with_capacity(
+            sa.disulfide_pairs
+                .len()
+                .saturating_mul(2)
+                .saturating_add(sa.metal_coordinated_residues.len()),
+        );
+        for p in &sa.disulfide_pairs {
+            occupied.push(p.res_i_1based.get());
+            occupied.push(p.res_j_1based.get());
+        }
+        for &m in &sa.metal_coordinated_residues {
+            occupied.push(m.get());
+        }
+        if occupied.is_empty() {
+            continue;
+        }
+        occupied.sort_unstable();
+        occupied.dedup();
+        for motif in &chain.liability_motifs {
+            if !contains_ascii_ci(motif, "@free_dithiol_cx2c") {
+                continue;
+            }
+            let Some((start, end)) = parse_liability_motif_span(motif) else {
+                continue;
+            };
+            if occupied.binary_search(&start).is_ok() && occupied.binary_search(&end).is_ok() {
+                out.push(CoherenceViolation::new(
+                    CoherenceViolationKind::FreeDithiolOnOccupied3dCys,
+                    Some(chain.chain_id),
+                    format!(
+                        "Chain #{} emitted '{motif}' while both endpoints ({start}, {end}) are occupied in 3D disulfides or metal coordination",
+                        chain.chain_id
+                    ),
+                ));
+            }
+        }
+    }
+}
+
+#[inline]
+fn parse_locked_columns_hex(hex_opt: Option<&str>) -> Option<u64> {
+    let raw = hex_opt?.trim();
+    let digits = raw
+        .strip_prefix("0x")
+        .or_else(|| raw.strip_prefix("0X"))
+        .unwrap_or(raw);
+    u64::from_str_radix(digits, 16).ok()
+}
+
+#[inline]
+fn is_pos_locked_in_window_mask(pos_1based: u16, span_start_1based: u16, mask: u64) -> bool {
+    pos_1based
+        .checked_sub(span_start_1based)
+        .is_some_and(|bit| bit < 64 && ((mask >> bit) & 1) != 0)
+}
+
+/// Rule 16 (`COH-DMS-LOCK-4`): `dms_window` ranked single- and double-mutant recommendations must
+/// never touch a locked (`ultraconserved` or `locked_columns_hex`) column in either `Construct` or
+/// `Centroid` coordinate frames.
+fn check_dms_mutant_on_locked_column(
+    report: &ConstructAuditReportDto,
+    out: &mut Vec<CoherenceViolation>,
+) {
+    let Some(ref dms) = report.dms_window else {
+        return;
+    };
+    let locked_mask = parse_locked_columns_hex(dms.locked_columns_hex.as_deref());
+    let span_start = dms.target.start_1based();
+    let frame = dms.coordinate_frame();
+    let chain_id = report.chains.first().map(|c| c.chain_id);
+
+    for m in &dms.top_single_mutants {
+        let pos_1based = match frame {
+            pvault_core::epistasis::DmsCoordinateFrame::Construct => {
+                m.construct_pos.map(ConstructPos1::get)
+            }
+            pvault_core::epistasis::DmsCoordinateFrame::Centroid => {
+                m.centroid_col.map(pvault_core::types::CentroidCol1::get)
+            }
+        };
+        let bit_locked = locked_mask.is_some_and(|mask| {
+            pos_1based.is_some_and(|pos| is_pos_locked_in_window_mask(pos, span_start, mask))
+        });
+        if m.ultraconserved || bit_locked {
+            out.push(CoherenceViolation::new(
+                CoherenceViolationKind::DmsMutantOnLockedColumn,
+                chain_id,
+                format!(
+                    "DMS single mutant '{}' (rank {}, pos={pos_1based:?}, ultraconserved={}) targets a locked column in window starting at {span_start}",
+                    m.mutation_code, m.rank, m.ultraconserved
+                ),
+            ));
+        }
+    }
+
+    if let Some(mask) = locked_mask {
+        for dm in &dms.top_double_mutants {
+            let positions = match frame {
+                pvault_core::epistasis::DmsCoordinateFrame::Construct => [
+                    dm.construct_pos_i.map(ConstructPos1::get),
+                    dm.construct_pos_j.map(ConstructPos1::get),
+                ],
+                pvault_core::epistasis::DmsCoordinateFrame::Centroid => {
+                    [Some(dm.centroid_col_i.get()), Some(dm.centroid_col_j.get())]
+                }
+            };
+            if let Some(locked_pos) = positions
+                .into_iter()
+                .flatten()
+                .find(|&pos| is_pos_locked_in_window_mask(pos, span_start, mask))
+            {
+                out.push(CoherenceViolation::new(
+                    CoherenceViolationKind::DmsMutantOnLockedColumn,
+                    chain_id,
+                    format!(
+                        "DMS double mutant '{}' (rank {}) targets locked position {locked_pos} in window starting at {span_start}",
+                        dm.mutation_code, dm.rank
+                    ),
+                ));
+            }
+        }
+    }
+}
+
+/// Rule 17 (`COH-COF-CONTACT-5`): `violations[]` must never flag `in_cofactor_contact == true` on
+/// a chain whose `cofactors` list is empty or whose cofactor audit was skipped
+/// (`COFACTOR_CHECK_SKIPPED`).
+fn check_violation_cofactor_contact_without_cofactor(
+    report: &ConstructAuditReportDto,
+    out: &mut Vec<CoherenceViolation>,
+) {
+    for chain in &report.chains {
+        if chain.identical_to_chain_id.is_some() {
+            continue;
+        }
+        let has_contact_violation = chain.violations.iter().any(|v| v.in_cofactor_contact);
+        if !has_contact_violation {
+            continue;
+        }
+        let cofactor_skipped = report
+            .checks
+            .chain_skipped_has(chain.chain_id, AuditDiagnosticCode::CofactorCheckSkipped);
+        if chain.cofactors.is_empty() || cofactor_skipped {
+            out.push(CoherenceViolation::new(
+                CoherenceViolationKind::ViolationCofactorContactWithoutCofactor,
+                Some(chain.chain_id),
+                format!(
+                    "Chain #{} flagged violations[].in_cofactor_contact == true while cofactors.len()={} and COFACTOR_CHECK_SKIPPED={cofactor_skipped}",
+                    chain.chain_id,
+                    chain.cofactors.len()
                 ),
             ));
         }
@@ -2393,6 +2589,225 @@ mod tests {
         assert_eq!(
             v3[0].kind,
             CoherenceViolationKind::CropSpanFrameAccountingMismatch
+        );
+    }
+
+    #[test]
+    fn rule15_free_dithiol_on_occupied_3d_cys_positive_and_negative() {
+        use crate::dto::ChainSurfaceAuditDto;
+        use pvault_3d::DisulfideCysPairDto;
+
+        let make_sa =
+            |pairs: Vec<DisulfideCysPairDto>, metals: Vec<ConstructPos1>| ChainSurfaceAuditDto {
+                max_sap_8a: 0.0,
+                folded_surface_residues_count: 100,
+                disulfide_pairs: pairs,
+                disulfide_pairs_total_count: 1,
+                interchain_disulfide_cysteines_count: 0,
+                exposed_free_cysteines: Vec::new(),
+                exposed_free_cysteines_total_count: 0,
+                buried_free_cysteines_count: 0,
+                metal_coordinated_cysteines_count: u16::try_from(metals.len()).unwrap_or(0),
+                metal_coordinated_residues: metals,
+                protected_interface_residues_count: 0,
+                template_accession: None,
+                template_source: None,
+                template_coverage_pct: None,
+                projected_domains: Vec::new(),
+            };
+
+        // 1. Positive (disulfide-occupied endpoints 187 & 190 -> violation)
+        let mut ch_ss = minimal_chain(1);
+        ch_ss.liability_motifs =
+            vec!["@free_dithiol_cx2c (Free Dithiol CxxC [187..=190])".to_owned()];
+        ch_ss.surface_audit = Some(make_sa(
+            vec![
+                DisulfideCysPairDto {
+                    res_i_1based: ConstructPos1::new(187).expect("pos"),
+                    res_j_1based: ConstructPos1::new(201).expect("pos"),
+                    cb_distance_a: 3.9,
+                    ca_distance_a: 5.5,
+                },
+                DisulfideCysPairDto {
+                    res_i_1based: ConstructPos1::new(190).expect("pos"),
+                    res_j_1based: ConstructPos1::new(210).expect("pos"),
+                    cb_distance_a: 4.0,
+                    ca_distance_a: 5.6,
+                },
+            ],
+            Vec::new(),
+        ));
+        let v_ss = check_report_coherence(&single_chain_report(ch_ss));
+        assert_eq!(v_ss.len(), 1);
+        assert_eq!(
+            v_ss[0].kind,
+            CoherenceViolationKind::FreeDithiolOnOccupied3dCys
+        );
+
+        // 2. Positive (metal-coordinated endpoints 48 & 51 -> violation)
+        let mut ch_met = minimal_chain(1);
+        ch_met.liability_motifs =
+            vec!["@free_dithiol_cx2c (Free Dithiol CxxC [48..=51])".to_owned()];
+        ch_met.surface_audit = Some(make_sa(
+            Vec::new(),
+            vec![
+                ConstructPos1::new(48).expect("pos"),
+                ConstructPos1::new(51).expect("pos"),
+            ],
+        ));
+        let v_met = check_report_coherence(&single_chain_report(ch_met));
+        assert_eq!(v_met.len(), 1);
+        assert_eq!(
+            v_met[0].kind,
+            CoherenceViolationKind::FreeDithiolOnOccupied3dCys
+        );
+
+        // 3. Negative (only one endpoint occupied -> genuinely free dithiol half, allowed)
+        let mut ch_half = minimal_chain(1);
+        ch_half.liability_motifs =
+            vec!["@free_dithiol_cx2c (Free Dithiol CxxC [48..=51])".to_owned()];
+        ch_half.surface_audit = Some(make_sa(
+            Vec::new(),
+            vec![ConstructPos1::new(48).expect("pos")],
+        ));
+        assert!(check_report_coherence(&single_chain_report(ch_half)).is_empty());
+    }
+
+    #[test]
+    fn rule16_dms_mutant_on_locked_column_construct_and_centroid() {
+        use pvault_core::epistasis::{
+            DmsDoubleMutantEntry, DmsSingleMutantEntry, DmsWindowTarget, WindowedDmsReport,
+        };
+        use pvault_core::types::{CentroidCol1, CentroidColSpan1};
+
+        // Construct frame: span 10..=15, bit 2 (pos 12) locked (`0x4`).
+        let mut rep = single_chain_report(minimal_chain(1));
+        rep.dms_window = Some(WindowedDmsReport {
+            target: DmsWindowTarget::Construct { span: span(10, 15) },
+            centroid_span: CentroidColSpan1::from_raw_1based(10, 15),
+            window_cols: 6,
+            evaluated_single_mutants: 95,
+            evaluated_double_mutants: 0,
+            mutable_columns_count: 5,
+            locked_columns_count: 1,
+            locked_columns_hex: Some("0x0000000000000004".to_owned()),
+            top_single_mutants: vec![DmsSingleMutantEntry {
+                rank: 1,
+                centroid_col: CentroidCol1::new(12),
+                construct_pos: ConstructPos1::new(12),
+                wt_aa: 'G',
+                mut_aa: 'A',
+                mutation_code: "G12A".to_owned(),
+                composite_score: 0.5,
+                delta_log_odds: 0.5,
+                epistatic_penalty: 0.0,
+                ultraconserved: false,
+            }],
+            top_double_mutants: Vec::new(),
+            fitness_source: None,
+        });
+        let v1 = check_report_coherence(&rep);
+        assert_eq!(v1.len(), 1);
+        assert_eq!(v1[0].kind, CoherenceViolationKind::DmsMutantOnLockedColumn);
+
+        // Mutable position 13 (bit 3) passes cleanly.
+        if let Some(dms) = rep.dms_window.as_mut() {
+            dms.top_single_mutants[0].construct_pos = ConstructPos1::new(13);
+            dms.top_single_mutants[0].centroid_col = CentroidCol1::new(13);
+            dms.top_single_mutants[0].mutation_code = "A13V".to_owned();
+        }
+        assert!(check_report_coherence(&rep).is_empty());
+
+        // Centroid frame double mutant touching locked bit 0 (col 20) triggers violation.
+        rep.dms_window = Some(WindowedDmsReport {
+            target: DmsWindowTarget::Centroid {
+                span: CentroidColSpan1::from_raw_1based(20, 25).expect("cspan"),
+            },
+            centroid_span: CentroidColSpan1::from_raw_1based(20, 25),
+            window_cols: 6,
+            evaluated_single_mutants: 95,
+            evaluated_double_mutants: 10,
+            mutable_columns_count: 5,
+            locked_columns_count: 1,
+            locked_columns_hex: Some("0x0000000000000001".to_owned()),
+            top_single_mutants: Vec::new(),
+            top_double_mutants: vec![DmsDoubleMutantEntry {
+                rank: 1,
+                centroid_col_i: CentroidCol1::new(20).expect("col"),
+                construct_pos_i: None,
+                wt_i: 'G',
+                mut_i: 'A',
+                centroid_col_j: CentroidCol1::new(23).expect("col"),
+                construct_pos_j: None,
+                wt_j: 'L',
+                mut_j: 'V',
+                mutation_code: "G20A+L23V".to_owned(),
+                composite_score: 0.4,
+                delta_log_odds: 0.2,
+                epistatic_synergy: 0.2,
+                mutual_info_apc_bits: 0.3,
+            }],
+            fitness_source: None,
+        });
+        let v2 = check_report_coherence(&rep);
+        assert_eq!(v2.len(), 1);
+        assert_eq!(v2[0].kind, CoherenceViolationKind::DmsMutantOnLockedColumn);
+    }
+
+    #[test]
+    fn rule17_violation_cofactor_contact_without_cofactor_positive_and_negative() {
+        use crate::dto::{
+            CofactorAnnotationDto, CofactorProvenance, ConstructColumnViolationDto,
+            ConstructDefectKind, SkippedCheckDto,
+        };
+        use pvault_core::types::{CentroidCol1, CofactorClass};
+        use pvault_query::reader::ViolationSeverityTier;
+
+        let mk_viol = |in_contact: bool| ConstructColumnViolationDto {
+            centroid_col_1based: CentroidCol1::new(17).expect("col"),
+            conserved_residue: "T".to_owned(),
+            shannon_entropy_bits: 0.3,
+            clade_occupancy: 0.98,
+            in_cofactor_contact: in_contact,
+            defect_kind: ConstructDefectKind::Substituted,
+            query_pos_1based: ConstructPos1::new(17),
+            actual_residue: Some("A".to_owned()),
+            severity_tier: ViolationSeverityTier::ConservativeWarning,
+        };
+
+        // 1. Positive: `in_cofactor_contact == true` with `cofactors: []` -> violation.
+        let mut ch = minimal_chain(1);
+        ch.violations = vec![mk_viol(true)];
+        let v1 = check_report_coherence(&single_chain_report(ch.clone()));
+        assert_eq!(v1.len(), 1);
+        assert_eq!(
+            v1[0].kind,
+            CoherenceViolationKind::ViolationCofactorContactWithoutCofactor
+        );
+
+        // 2. Negative: backed by a verified cofactor and NOT skipped -> clean.
+        ch.cofactors = vec![CofactorAnnotationDto {
+            label: "MG (Mg2+)".to_owned(),
+            cofactor_class: CofactorClass::ProstheticMetalOrRedox,
+            provenance: CofactorProvenance::PdbHolo,
+            verified_3d: true,
+            chain_ids: vec![1],
+            binding_span: None,
+        }];
+        let mut rep = single_chain_report(ch);
+        assert!(check_report_coherence(&rep).is_empty());
+
+        // 3. Positive: `COFACTOR_CHECK_SKIPPED` present even with a cofactor entry -> violation.
+        rep.checks.skipped.push(SkippedCheckDto {
+            code: AuditDiagnosticCode::CofactorCheckSkipped,
+            chain_id: Some(1),
+            reason: "no experimental holo structure".to_owned(),
+        });
+        let v3 = check_report_coherence(&rep);
+        assert_eq!(v3.len(), 1);
+        assert_eq!(
+            v3[0].kind,
+            CoherenceViolationKind::ViolationCofactorContactWithoutCofactor
         );
     }
 }

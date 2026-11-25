@@ -1,5 +1,6 @@
 //! Unit tests for `pvault_audit` (`INV-AUDIT-NO-A3M-1`, `INV-AUDIT-DEVELOPABILITY-2`, `INV-AUDIT-PARITY-3`).
 
+mod cofactor_ssot;
 mod dag1_and_surface;
 mod domak_novelty_and_batch;
 mod fixtures;

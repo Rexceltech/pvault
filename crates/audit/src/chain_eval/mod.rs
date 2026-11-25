@@ -70,18 +70,18 @@ use super::surface_and_rescue::{
 use pvault_core::biophysics::{
     BiophysicsSummaryDto, BuiltInFusionTagHit, CleavageEvalOptions, CleavageMatureProfileDto,
     ConstructCompartmentIntent, ConstructDiagnosticCategory, ConstructDiagnosticSeverity,
-    ConstructPreFlightStatus, ExtremeCTagPolicy, FusionTagTerminus, IsoelectricBufferAuditDto,
-    MembraneNTermTopology, PredictedSpClampPolicy, SignalPeptideOverride, SignalPeptideProvenance,
-    SolubleCoreCropDto, TerminalBoundaryCapAuditDto, TopologySpanKind,
-    compute_soluble_core_crop_with_anchors_and_sp,
+    ConstructPreFlightStatus, CoreAnchorKind, ExtremeCTagPolicy, FusionTagTerminus,
+    IsoelectricBufferAuditDto, MembraneNTermTopology, PredictedSpClampPolicy,
+    SignalPeptideOverride, SignalPeptideProvenance, SolubleCoreCropDto,
+    TerminalBoundaryCapAuditDto, TopologySpanKind, compute_soluble_core_crop_with_anchors_and_sp,
 };
 use pvault_core::epistasis::{
     BatchEvalOptions, BatchParentPolicy, ColumnEpistasisReport, ConstructBatchRankEntry,
     EpistasisGatingMode, MAX_CONSTRUCT_BATCH_SIZE,
 };
 use pvault_core::types::{
-    CentroidCol0, ClusterId, CofactorCode, Construct, ConstructSpan1, FrameMask, PolypeptideSlice,
-    Residue, SeqId, TaxId,
+    CentroidCol0, ClusterId, CofactorCode, Construct, ConstructPos1, ConstructSpan1, FrameMask,
+    PolypeptideSlice, Residue, SeqId, TaxId,
 };
 use pvault_query::colabfold::{ParsedFastaChain, SynthesizedMsaBundle};
 use pvault_query::reader::search::TransitiveClusterHit;
@@ -116,6 +116,10 @@ pub(super) struct ChainEvolutionaryAnd3dExtras {
     pub(super) extra_verified_3d_cofactors: Vec<CofactorCode>,
     pub(super) extra_verified_3d_cofactor_spans: Vec<holo_propagate::VerifiedHoloCofactor>,
     pub(super) extra_cofactor_pocket_mask: Option<FrameMask<Construct>>,
+    /// Sorted, deduplicated 1-based Cys positions proven covalently disulfide-bridged or 3D
+    /// metal-coordinated in the current evaluation frame (`INV-COF-SSOT-REDOX-3`). Rebased into
+    /// expressed coordinates by `CargoToExpressedFrame::rebase_evo_3d`.
+    pub(super) redox_occupied_cys_1based: Vec<ConstructPos1>,
 }
 
 impl ChainEvolutionaryAnd3dExtras {
@@ -192,6 +196,10 @@ pub(crate) struct PrecomputedChainSpine {
     pub(super) interchain_3d_mask: FrameMask<Construct>,
     pub(super) interchain_disulfide_mask: FrameMask<Construct>,
     pub(super) cofactor_pocket_mask: FrameMask<Construct>,
+    pub(super) vetted_cofactor_contacts: holo_propagate::VettedCofactorContactsBuf,
+    pub(super) vetted_primary_atom_contacts: holo_propagate::VettedPrimaryAtomContactsBuf,
+    pub(super) direct_primary_verified_cofactors: Vec<CofactorCode>,
+    pub(super) propagated_metal_cys_construct_indices: Vec<usize>,
     pub(super) verified_3d_cofactors: Vec<CofactorCode>,
     pub(super) verified_3d_cofactor_spans: Vec<holo_propagate::VerifiedHoloCofactor>,
     pub(super) has_shared_3d_co_complex: bool,
@@ -207,10 +215,22 @@ impl PrecomputedChainSpine {
             interchain_3d_mask: FrameMask::falses(0),
             interchain_disulfide_mask: FrameMask::falses(seq_len),
             cofactor_pocket_mask: FrameMask::falses(seq_len),
+            vetted_cofactor_contacts: holo_propagate::VettedCofactorContactsBuf::empty(),
+            vetted_primary_atom_contacts: holo_propagate::VettedPrimaryAtomContactsBuf::empty(),
+            direct_primary_verified_cofactors: Vec::new(),
+            propagated_metal_cys_construct_indices: Vec::new(),
             verified_3d_cofactors: Vec::new(),
             verified_3d_cofactor_spans: Vec::new(),
             has_shared_3d_co_complex: false,
         }
+    }
+
+    #[inline]
+    pub(crate) fn disorder_track(&self) -> Option<crate::crop_3d::DisorderTemplateTrack<'_>> {
+        self.core.disorder_track(
+            self.pre_resolved_3d.as_deref(),
+            self.vetted_cofactor_contacts.as_ref(),
+        )
     }
 }
 
@@ -558,10 +578,86 @@ struct ChainDomainMotifEvalInput<'a> {
     loop_sidedness_posteriors: &'a [pvault_core::biophysics::LoopSidednessPosterior],
 }
 
+/// Assembles the sorted, deduplicated, untruncated set of 1-based redox-occupied cysteines
+/// (disulfide-bridged or 3D metal-coordinated) in the current evaluation frame
+/// (`INV-COF-SSOT-REDOX-3`, `INV-1.3`).
+pub(super) fn collect_chain_redox_occupied_cys_1based(
+    per_res_redox: &[ConstructPos1],
+    spine: &PrecomputedChainSpine,
+    surface_audit: Option<&ChainSurfaceAuditDto>,
+) -> Vec<ConstructPos1> {
+    let mut occupied: Vec<ConstructPos1> = per_res_redox.to_vec();
+    for anchor in &spine.core.anchors {
+        if anchor.kind == CoreAnchorKind::DisulfideBridge {
+            if let Some(p1) = ConstructPos1::new(anchor.core_start_pos()) {
+                occupied.push(p1);
+            }
+            if let Some(p2) = ConstructPos1::new(anchor.core_end_pos()) {
+                occupied.push(p2);
+            }
+        }
+    }
+    for (idx, &is_ss) in spine
+        .interchain_disulfide_mask
+        .as_bool_slice()
+        .iter()
+        .enumerate()
+    {
+        if is_ss && let Some(pos1) = idx.checked_add(1).and_then(ConstructPos1::try_from_usize) {
+            occupied.push(pos1);
+        }
+    }
+    for &q_idx in &spine.propagated_metal_cys_construct_indices {
+        if let Some(pos1) = q_idx.checked_add(1).and_then(ConstructPos1::try_from_usize) {
+            occupied.push(pos1);
+        }
+    }
+    if let Some(sa) = surface_audit {
+        for p in &sa.disulfide_pairs {
+            occupied.push(p.res_i_1based);
+            occupied.push(p.res_j_1based);
+        }
+        occupied.extend_from_slice(&sa.metal_coordinated_residues);
+    }
+    occupied.sort_unstable();
+    occupied.dedup();
+    occupied
+}
+
+/// Post-3D reconciliation pass (`INV-COF-SSOT-REDOX-3`): strips any `@free_dithiol_cx2c` liability
+/// motif whose both thiol endpoints (`start` and `end`) are proven occupied by a 3D disulfide bridge
+/// or 3D metal coordination site in expressed coordinates. Runs before DTO/cropped-view finalization
+/// so raw and post-crop views stay in lockstep.
+fn reconcile_3d_redox_free_dithiol_motifs(
+    liability_motifs: &mut Vec<motifs::StructuredLiabilityMotif>,
+    redox_occupied_cys_1based: &[ConstructPos1],
+) {
+    if redox_occupied_cys_1based.is_empty() {
+        return;
+    }
+    liability_motifs.retain(|m| {
+        if !m.is_free_dithiol_cx2c() {
+            return true;
+        }
+        let Some(sp) = m.span else {
+            return true;
+        };
+        let start_occ = redox_occupied_cys_1based.binary_search(&sp.start()).is_ok();
+        let end_occ = redox_occupied_cys_1based.binary_search(&sp.end()).is_ok();
+        !(start_occ && end_occ)
+    });
+}
+
 fn apply_composite_domain_3d_outcome(
     evo_3d: &mut ChainEvolutionaryAnd3dExtras,
+    spine: &PrecomputedChainSpine,
     composite: crate::composite_3d::CompositeDomain3dOutcome,
 ) {
+    evo_3d.redox_occupied_cys_1based = collect_chain_redox_occupied_cys_1based(
+        &composite.redox_occupied_cys_1based,
+        spine,
+        Some(&composite.surface_audit),
+    );
     evo_3d.surface_audit = Some(composite.surface_audit);
     evo_3d.domain_completeness = composite.domain_completeness;
     evo_3d.raw_non_titratable_cys_masked = composite.raw_non_titratable_cys_masked;
@@ -1769,8 +1865,12 @@ struct PhaseCResolvedExtras {
 fn finalize_expressed_chain_output(
     input: &SingleChainAuditInput<'_>,
     assembly: FinalExpressedChainAssembly,
-    extras: PhaseCResolvedExtras,
+    mut extras: PhaseCResolvedExtras,
 ) -> SingleChainAuditOutput {
+    reconcile_3d_redox_free_dithiol_motifs(
+        &mut extras.motifs.liability_motifs,
+        &assembly.evo_crop.evo_3d.redox_occupied_cys_1based,
+    );
     let centroid_residues = extras
         .hoisted
         .as_ref()
@@ -2617,15 +2717,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let query = input.query;
         let spine = input.spine;
         let pre_resolved_3d = spine.pre_resolved_3d.as_deref();
-        let raw_contacts = pre_resolved_3d.map_or(&[][..], |p| {
-            p.resolved_3d.cofactor_contact_positions.as_slice()
-        });
         let evo_in = domain_cover::CladeEpistasisEvalInput {
             chain,
             query,
             exact_member_anchor: input.exact_member_anchor,
             pre_resolved_3d,
-            contact_positions: raw_contacts,
+            vetted_contacts: spine.vetted_cofactor_contacts.as_ref(),
+            vetted_primary_atom_contacts: spine.vetted_primary_atom_contacts.as_ref(),
             cleavage_opts,
         };
         let mut mpnn_cache = mpnn::ChainMpnnCache::default();
@@ -2669,7 +2767,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 topology_class: crop_3d_ctx.topology_class,
             },
         ) {
-            apply_composite_domain_3d_outcome(&mut evo_3d, composite);
+            apply_composite_domain_3d_outcome(&mut evo_3d, spine, composite);
         } else {
             evaluate_single_template_3d_surface_and_rescue::<S>(
                 &mut evo_3d,

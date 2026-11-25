@@ -386,12 +386,9 @@ fn test_rm43_evaluate_construct_batch_and_dms_mcp_inv_5_1_frame_budget() -> anyh
         exported_val["batch_leaderboard"].as_array().map(Vec::len),
         Some(128)
     );
-    assert_eq!(
-        exported_val["dms_window"]["top_single_mutants"]
-            .as_array()
-            .map(Vec::len),
-        Some(20 * 19),
-    );
+    let dms = &exported_val["dms_window"];
+    assert_eq!(dms["mutable_columns_count"].as_u64(), Some(2));
+    assert_eq!(dms["top_single_mutants"].as_array().map(Vec::len), Some(38));
     assert!(
         exported_val["chains"][0]["construct_rescue"]
             .get("n_degron_audit")

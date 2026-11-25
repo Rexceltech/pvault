@@ -1509,6 +1509,11 @@ pub(super) fn finalize_chain_evo_3d_surface_and_rescue<S: VaultStorage>(
     evo_3d.pross_outcome = pross_outcome;
     evo_3d.serp_outcome = serp_outcome;
     evo_3d.rescue_meta = rescue_meta;
+    evo_3d.redox_occupied_cys_1based = super::collect_chain_redox_occupied_cys_1based(
+        &surf_ctx.redox_occupied_cys_1based,
+        spine,
+        surf_ctx.surface_audit.as_ref(),
+    );
     evo_3d.surface_audit = surf_ctx.surface_audit;
     evo_3d.raw_non_titratable_cys_masked = surf_ctx.raw_non_titratable_cys_masked;
     evo_3d.cropped_non_titratable_cys_masked = surf_ctx.cropped_non_titratable_cys_masked;

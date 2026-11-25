@@ -734,14 +734,22 @@ fn write_mylk_and_zn_p3d(
 
     let angles: Vec<(f32, f32, f32)> = vec![(-1.10, -0.75, core::f32::consts::PI); zn_seq.len()];
     let mut zn_atoms = synthesize_ideal_backbone(zn_seq, &angles);
-    zn_atoms[11].ca = [-3.0, 0.0, 0.0];
-    zn_atoms[11].cb = [-1.9, 0.2, 0.1];
-    zn_atoms[14].ca = [3.0, 0.0, 0.0];
-    zn_atoms[14].cb = [1.9, -0.2, 0.1];
-    zn_atoms[51].ca = [0.0, -3.0, 0.0];
-    zn_atoms[51].cb = [0.1, -1.9, -0.2];
-    zn_atoms[55].ca = [0.0, 3.0, 0.0];
-    zn_atoms[55].cb = [-0.1, 1.9, -0.2];
+    // Rigidly place the 4 tetrahedral Zn2+ ligands (C12/H15/C52/C56) into a true 3D coordination
+    // sphere so NeRF anchor encoding preserves the intact <= 6 Å C3H1 pocket rather than snapping
+    // C12/H15 and C52/C56 60 Å apart along the ideal helix.
+    for &(idx, [x, y, z], cb) in &[
+        (11usize, [-3.0_f32, 0.0, 0.0], [-1.9_f32, 0.2, 0.1]),
+        (14, [3.0, 0.0, 0.0], [1.9, -0.2, 0.1]),
+        (51, [0.0, -3.0, 0.0], [0.1, -1.9, -0.2]),
+        (55, [0.0, 3.0, 0.0], [-0.1, 1.9, -0.2]),
+    ] {
+        let a = &mut zn_atoms[idx];
+        a.n = [x - 1.4, y, z];
+        a.ca = [x, y, z];
+        a.c = [x + 1.4, y, z];
+        a.o = [x + 1.4, y + 1.2, z];
+        a.cb = cb;
+    }
     let mut zn_chain = build_test_p3d_chain_from_atoms(
         "1TUP_A",
         Some("P04637"),

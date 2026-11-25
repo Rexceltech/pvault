@@ -738,12 +738,8 @@ fn is_atom_site_protected(
     construct_pos: pvault_core::types::ConstructPos1,
 ) -> bool {
     let q0_opt = ConstructPos0::try_from_usize(full_q_idx);
-    let in_cofactor = input
-        .resolved_3d
-        .cofactor_contact_positions
-        .binary_search(&u16::try_from(atom_idx).unwrap_or(u16::MAX))
-        .is_ok()
-        || q0_opt.is_some_and(|q0| input.cofactor_pocket_mask.is_some_and(|m| m.get(q0)));
+    let in_cofactor =
+        q0_opt.is_some_and(|q0| input.cofactor_pocket_mask.is_some_and(|m| m.get(q0)));
     let in_interface =
         q0_opt.is_some_and(|q0| input.quaternary_interface_mask.is_some_and(|m| m.get(q0)));
     let in_topo_excluded = is_atom_topology_excluded(input, atom_idx, full_q_idx);

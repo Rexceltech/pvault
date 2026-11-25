@@ -2656,7 +2656,7 @@ impl HoistedClusterEpistasisTable {
         }
 
         let (mut double_mutants, evaluated_double_mutants) =
-            self.sweep_window_double_mutants(&ctx, mpnn_context);
+            self.sweep_window_double_mutants(&ctx, extra_locked_construct_mask, mpnn_context);
         double_mutants.sort_by(|a, b| {
             b.composite_score
                 .total_cmp(&a.composite_score)
@@ -3589,10 +3589,12 @@ impl HoistedClusterEpistasisTable {
 
         let mut singles = Vec::with_capacity(ctx.targets.len() * 19);
         for target in &ctx.targets {
+            if self.is_dms_target_locked(target, extra_locked_construct_mask) {
+                continue;
+            }
             let col_idx = target.col_idx;
             let ref_aa = target.ref_aa;
             let (ref_indep, ref_epi) = self.site_delta_e_parts(col_idx, ref_aa);
-            let ultraconserved = self.is_dms_target_locked(target, extra_locked_construct_mask);
             let col_1idx = target.col_1based;
             let display_pos = target
                 .construct_pos
@@ -3628,7 +3630,7 @@ impl HoistedClusterEpistasisTable {
                     composite_score,
                     delta_log_odds,
                     epistatic_penalty,
-                    ultraconserved,
+                    ultraconserved: false,
                 });
             }
         }
@@ -3643,6 +3645,7 @@ impl HoistedClusterEpistasisTable {
     fn sweep_window_double_mutants(
         &self,
         ctx: &PreparedDmsWindowContext,
+        extra_locked_construct_mask: Option<&[bool]>,
         mpnn_context: Option<BatchMpnnContext<'_>>,
     ) -> (Vec<DmsDoubleMutantEntry>, u32) {
         if self.sampled_rows == 0
@@ -3653,7 +3656,8 @@ impl HoistedClusterEpistasisTable {
             return (Vec::new(), 0);
         }
 
-        let candidate_pairs = self.select_window_coupled_column_pairs(ctx);
+        let candidate_pairs =
+            self.select_window_coupled_column_pairs(ctx, extra_locked_construct_mask);
         let mut doubles = Vec::new();
         let mut evaluated_double_mutants = 0u32;
 
@@ -3874,7 +3878,19 @@ impl HoistedClusterEpistasisTable {
     fn select_window_coupled_column_pairs(
         &self,
         ctx: &PreparedDmsWindowContext,
+        extra_locked_construct_mask: Option<&[bool]>,
     ) -> Vec<(usize, usize, f32)> {
+        // INV-DMS-MUTABLE-ONLY-5: filter locked columns BEFORE ranking and applying the 24-pair
+        // cap so couplings touching ultraconserved/cofactor sites never starve mutable pairs.
+        let mutable_targets: Vec<DmsWindowTargetSite> = ctx
+            .targets
+            .iter()
+            .copied()
+            .filter(|t| !self.is_dms_target_locked(t, extra_locked_construct_mask))
+            .collect();
+        if mutable_targets.len() < 2 {
+            return Vec::new();
+        }
         let mut pairs: Vec<(usize, usize, f32)> = Vec::new();
         let frame = self.epistasis_report.coordinate_frame;
         for c in &self.epistasis_report.top_couplings {
@@ -3891,9 +3907,9 @@ impl HoistedClusterEpistasisTable {
             let ci = ci0.as_usize();
             let cj = cj0.as_usize();
             let (lo, hi) = if ci <= cj { (ci, cj) } else { (cj, ci) };
-            let lo_in_window = ctx.targets.iter().any(|t| t.col_idx == lo);
-            let hi_in_window = ctx.targets.iter().any(|t| t.col_idx == hi);
-            let in_window = lo_in_window && hi_in_window;
+            let lo_in_mutable = mutable_targets.iter().any(|t| t.col_idx == lo);
+            let hi_in_mutable = mutable_targets.iter().any(|t| t.col_idx == hi);
+            let in_window = lo_in_mutable && hi_in_mutable;
             let both_present_in_base = ctx.base_at_col.get(lo).copied().flatten().is_some()
                 && ctx.base_at_col.get(hi).copied().flatten().is_some();
             if in_window
@@ -3918,9 +3934,8 @@ impl HoistedClusterEpistasisTable {
             return pairs;
         };
 
-        // Evaluate all in-window CSR edges and rank descending by `mi_apc_bits` before capping
-        // at 24 in BOTH Contact3dGated and ApcBackgroundCorrected modes (`INV-W3A-1`), preventing
-        // N-terminal column-order truncation on sequence-only vaults.
+        // Evaluate all in-window mutable CSR edges and rank descending by `mi_apc_bits` before
+        // capping at 24 in BOTH Contact3dGated and ApcBackgroundCorrected modes (`INV-W3A-1`).
         let mut extra_pairs = if self.gating_mode == EpistasisGatingMode::ApcBackgroundCorrected
             && let Some(edge_mi) = self
                 .apc_coupled_mi_bits
@@ -3928,9 +3943,9 @@ impl HoistedClusterEpistasisTable {
                 .as_deref()
                 .filter(|w| w.len() == active_csr.neighbors.len())
         {
-            Self::collect_weighted_apc_window_pairs(&ctx.targets, active_csr, edge_mi, &pairs)
+            Self::collect_weighted_apc_window_pairs(&mutable_targets, active_csr, edge_mi, &pairs)
         } else {
-            self.collect_unweighted_csr_window_pairs(&ctx.targets, active_csr, &pairs)
+            self.collect_unweighted_csr_window_pairs(&mutable_targets, active_csr, &pairs)
         };
         if !extra_pairs.is_empty() {
             extra_pairs.sort_unstable_by(|a, b| {

@@ -1434,6 +1434,12 @@ fn edge_case_2a_crop_abstention_reasons_msa_motif_moderate_plddt_and_min_trim() 
             interchain_3d_mask: pvault_core::types::FrameMask::falses(full_seq.len()),
             interchain_disulfide_mask: pvault_core::types::FrameMask::falses(full_seq.len()),
             cofactor_pocket_mask: pvault_core::types::FrameMask::falses(full_seq.len()),
+            vetted_cofactor_contacts:
+                crate::chain_eval::holo_propagate::VettedCofactorContactsBuf::empty(),
+            vetted_primary_atom_contacts:
+                crate::chain_eval::holo_propagate::VettedPrimaryAtomContactsBuf::empty(),
+            direct_primary_verified_cofactors: Vec::new(),
+            propagated_metal_cys_construct_indices: Vec::new(),
             verified_3d_cofactors: Vec::new(),
             verified_3d_cofactor_spans: Vec::new(),
             has_shared_3d_co_complex: false,

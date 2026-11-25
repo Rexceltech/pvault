@@ -63,7 +63,8 @@ pub(super) struct CladeEpistasisEvalInput<'a> {
     pub(super) query: &'a ConstructAuditQuery<'a>,
     pub(super) exact_member_anchor: Option<crate::ExactMemberAnchor>,
     pub(super) pre_resolved_3d: Option<&'a PrecomputedCluster3d>,
-    pub(super) contact_positions: &'a [u16],
+    pub(super) vetted_contacts: super::holo_propagate::VettedCofactorContacts<'a>,
+    pub(super) vetted_primary_atom_contacts: super::holo_propagate::VettedPrimaryAtomContacts<'a>,
     pub(super) cleavage_opts: CleavageEvalOptions,
 }
 
@@ -721,6 +722,63 @@ struct WindowViolationEvalArgs<'a> {
     p3d_opt: Option<&'a PrecomputedCluster3d>,
     is_exact_vault_member: bool,
     has_explicit_reference_parent: bool,
+    best_parent_member_pct_id: Option<f32>,
+}
+
+/// Projects vetted holo cofactor contacts onto `0-based` centroid columns by unioning
+/// construct-frame `vetted_contacts` (shifted to `[win_s0..win_e0)`) with direct-primary
+/// model-atom `vetted_primary_atom_contacts` (preserving indel fidelity on deleted direct-primary
+/// pocket residues, `INV-COF-SSOT-1`).
+fn project_vetted_cofactor_contacts_to_centroid_cols(
+    window_res: &[Residue],
+    win_s0: usize,
+    win_e0: usize,
+    centroid_residues: &[Residue],
+    p3d_opt: Option<&PrecomputedCluster3d>,
+    vetted_contacts: super::holo_propagate::VettedCofactorContacts<'_>,
+    vetted_primary_atom_contacts: super::holo_propagate::VettedPrimaryAtomContacts<'_>,
+) -> Vec<CentroidCol0> {
+    if vetted_contacts.is_empty() && vetted_primary_atom_contacts.is_empty() {
+        return Vec::new();
+    }
+    let mut projected = Vec::new();
+    let local_contacts: Vec<u16> = if vetted_contacts.is_empty() {
+        Vec::new()
+    } else {
+        vetted_contacts
+            .as_slice()
+            .iter()
+            .filter_map(|&q0| {
+                let q = usize::from(q0);
+                (q >= win_s0 && q < win_e0).then(|| u16::try_from(q - win_s0).ok())?
+            })
+            .collect()
+    };
+    if !local_contacts.is_empty() {
+        projected.extend(project_model_atom_contacts_to_centroid_cols(
+            window_res,
+            centroid_residues,
+            &local_contacts,
+        ));
+    }
+    if let Some(p3d) = p3d_opt
+        && !vetted_primary_atom_contacts.is_empty()
+    {
+        let p3d_res = p3d.active_3d_residues();
+        let p3d_contacts = vetted_primary_atom_contacts.as_slice();
+        // Fast path: avoid a duplicate NW alignment when direct-primary model residues and
+        // contact indices are already identical to the projected construct window.
+        if p3d_res != window_res || p3d_contacts != local_contacts.as_slice() {
+            projected.extend(project_model_atom_contacts_to_centroid_cols(
+                p3d_res,
+                centroid_residues,
+                p3d_contacts,
+            ));
+        }
+    }
+    projected.sort_unstable();
+    projected.dedup();
+    projected
 }
 
 /// Computes per-centroid-column 3D DSSP + `HSE-up` burial states (`Centroid3dCoreState`)
@@ -899,22 +957,41 @@ impl FitnessUnanchoredGuard {
         has_unanchored_impossible_site: bool,
         violations: &[ConstructColumnViolationDto],
     ) -> Self {
+        let anchoring = FitnessAnchoringMode::from_explicit(has_explicit_reference_parent);
         Self {
-            anchoring: FitnessAnchoringMode::from_explicit(has_explicit_reference_parent),
+            anchoring,
             has_unanchored_impossible_site,
-            has_unanchored_ultraconserved_deletion: has_ultraconserved_internal_deletion(
-                violations,
+            has_unanchored_ultraconserved_deletion: has_high_confidence_core_deletion(
+                violations, anchoring,
             ),
             has_ultraconserved_error: has_ultraconserved_error(violations),
         }
     }
 }
 
+/// Anchor-scoped high-confidence internal core deletion predicate (`INV-W3B-BURIED-CORE-DELETION-3`,
+/// `INV-COF-SSOT-UNANCHORED-2`):
+/// - Under `ExplicitParent`: requires `UltraconservedError` deletion (never promotes single-col
+///   moderate `ConservativeWarning` deletions).
+/// - Under `Unanchored`: matches `ConservativeWarning` (the retired unanchored cap for high-confidence
+///   core deletions) or `UltraconservedError`.
 #[inline]
-fn has_ultraconserved_internal_deletion(violations: &[ConstructColumnViolationDto]) -> bool {
+fn has_high_confidence_core_deletion(
+    violations: &[ConstructColumnViolationDto],
+    anchoring: FitnessAnchoringMode,
+) -> bool {
     violations.iter().any(|v| {
         v.defect_kind == ConstructDefectKind::Deleted
-            && v.severity_tier == ViolationSeverityTier::UltraconservedError
+            && match anchoring {
+                FitnessAnchoringMode::ExplicitParent => {
+                    v.severity_tier == ViolationSeverityTier::UltraconservedError
+                }
+                FitnessAnchoringMode::Unanchored => matches!(
+                    v.severity_tier,
+                    ViolationSeverityTier::UltraconservedError
+                        | ViolationSeverityTier::ConservativeWarning
+                ),
+            }
     })
 }
 
@@ -1084,7 +1161,8 @@ struct MultidomainWindowEvalInput<'a> {
     clade_profile: &'a CladeConservationProfile,
     hoisted: &'a HoistedClusterEpistasisTable,
     p3d_opt: Option<&'a PrecomputedCluster3d>,
-    contact_positions: &'a [u16],
+    vetted_contacts: super::holo_propagate::VettedCofactorContacts<'a>,
+    vetted_primary_atom_contacts: super::holo_propagate::VettedPrimaryAtomContacts<'a>,
     has_explicit_reference_parent: bool,
     include_epistasis: bool,
     mpnn_models: Option<&'a pvault_query::service::MpnnModelSet>,
@@ -1262,7 +1340,8 @@ fn resolve_single_chain_fitness_outcome(
     };
     let clade_neff = inp.clade_profile.neff;
     let aligned_cov_pct = aligned_coverage_pct(inp.mature_aligned_cols, mature.len());
-    let has_core_del = has_ultraconserved_internal_deletion(inp.violations);
+    let has_core_del =
+        has_high_confidence_core_deletion(inp.violations, inp.unanchored_guard.anchoring);
     let has_ultra_err = has_ultraconserved_error(inp.violations);
     let explicit_cluster = inp.unanchored_guard.anchoring.is_explicit();
 
@@ -1398,6 +1477,49 @@ fn build_multidomain_clade_outcome(
     clade_outcome
 }
 
+/// Intersects a `neff > 1.5` multi-domain window with `MatureCargoView` bounds and accumulates
+/// its MSA (or MSA+MPNN) fitness delta and aligned column count (`INV-W1C-1`, `INV-W1C-2`).
+fn accumulate_window_mature_fitness(
+    state: &mut MultiDomainEvalState,
+    args: &MultidomainWindowEvalInput<'_>,
+    win_cols_opt: Option<&[Option<CentroidCol0>]>,
+    mpnn_cache: &mut super::mpnn::ChainMpnnCache,
+) {
+    let (win_s0, win_e0) = args.window;
+    if args.clade_profile.neff <= 1.5 {
+        return;
+    }
+    let Some((mat_s0, mat_e0)) = args.mature_bounds else {
+        return;
+    };
+    let fit_s0 = win_s0.max(mat_s0);
+    let fit_e0 = win_e0.min(mat_e0);
+    if fit_e0 <= fit_s0 {
+        return;
+    }
+    let mature_win = &args.chain.residues[fit_s0..fit_e0];
+    let mut win_fit = args.hoisted.evaluate_construct_residues_glocal(mature_win);
+    if args.include_epistasis
+        && let (Some(p3d), Some(models)) = (args.p3d_opt, args.mpnn_models)
+        && let Some(ens) = super::mpnn::try_apply_msa_plus_mpnn_single_fitness(
+            &super::mpnn::MsaPlusMpnnSingleInput {
+                table: args.hoisted,
+                msa_summary: &win_fit,
+                query_residues: mature_win,
+                ref_residues: &args.hoisted.centroid_residues,
+                p3d,
+                mpnn_models: models,
+            },
+            mpnn_cache,
+        )
+    {
+        win_fit = ens;
+    }
+    state.acc_fitness.push(&win_fit);
+    state.mature_fitness_aligned_cols +=
+        count_aligned_cols_in_mature_span(win_cols_opt, win_s0, (mat_s0, mat_e0));
+}
+
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     fn accumulate_multidomain_window(
         self,
@@ -1421,13 +1543,19 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             &args.hoisted.centroid_residues,
             win_slice,
         );
-        let projected_contacts = args.p3d_opt.map_or_else(Vec::new, |p3d| {
-            project_model_atom_contacts_to_centroid_cols(
-                p3d.active_3d_residues(),
-                &args.hoisted.centroid_residues,
-                args.contact_positions,
-            )
-        });
+        let projected_contacts = project_vetted_cofactor_contacts_to_centroid_cols(
+            win_slice,
+            win_s0,
+            win_e0,
+            &args.hoisted.centroid_residues,
+            args.p3d_opt,
+            args.vetted_contacts,
+            if args.is_primary {
+                args.vetted_primary_atom_contacts
+            } else {
+                super::holo_propagate::VettedPrimaryAtomContacts::empty()
+            },
+        );
         let (win_viols, win_cols_opt, win_impossible) =
             Self::collect_window_column_violations(&WindowViolationEvalArgs {
                 centroid_res: &args.hoisted.centroid_residues,
@@ -1439,41 +1567,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 p3d_opt: args.p3d_opt,
                 is_exact_vault_member: is_exact_member,
                 has_explicit_reference_parent: args.has_explicit_reference_parent,
+                best_parent_member_pct_id: None,
             });
-        // `INV-W1C-1` & `INV-W1C-2`: intersect each `neff > 1.5` window with `MatureCargoView`
-        // bounds so tag residues are excluded and fitness coverage tracks strictly scored domains.
-        if args.clade_profile.neff > 1.5
-            && let Some((mat_s0, mat_e0)) = args.mature_bounds
-        {
-            let fit_s0 = win_s0.max(mat_s0);
-            let fit_e0 = win_e0.min(mat_e0);
-            if fit_e0 > fit_s0 {
-                let mature_win = &args.chain.residues[fit_s0..fit_e0];
-                let mut win_fit = args.hoisted.evaluate_construct_residues_glocal(mature_win);
-                if args.include_epistasis
-                    && let (Some(p3d), Some(models)) = (args.p3d_opt, args.mpnn_models)
-                    && let Some(ens) = super::mpnn::try_apply_msa_plus_mpnn_single_fitness(
-                        &super::mpnn::MsaPlusMpnnSingleInput {
-                            table: args.hoisted,
-                            msa_summary: &win_fit,
-                            query_residues: mature_win,
-                            ref_residues: &args.hoisted.centroid_residues,
-                            p3d,
-                            mpnn_models: models,
-                        },
-                        mpnn_cache,
-                    )
-                {
-                    win_fit = ens;
-                }
-                state.acc_fitness.push(&win_fit);
-                state.mature_fitness_aligned_cols += count_aligned_cols_in_mature_span(
-                    win_cols_opt.as_deref(),
-                    win_s0,
-                    (mat_s0, mat_e0),
-                );
-            }
-        }
+        accumulate_window_mature_fitness(state, args, win_cols_opt.as_deref(), mpnn_cache);
         state.any_unanchored_impossible_site |= win_impossible;
         state.total_aligned_cols += win_cols_opt
             .as_deref()
@@ -1553,7 +1649,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     clade_profile,
                     hoisted,
                     p3d_opt,
-                    contact_positions: eval_in.contact_positions,
+                    vetted_contacts: eval_in.vetted_contacts,
+                    vetted_primary_atom_contacts: eval_in.vetted_primary_atom_contacts,
                     has_explicit_reference_parent,
                     include_epistasis: query.include_epistasis,
                     mpnn_models,
@@ -2218,13 +2315,21 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     &chain.residues,
                 ));
         let has_explicit_reference_parent = query.cluster_selector.is_some();
-        let projected_contacts: Vec<CentroidCol0> = pre_resolved_3d.map_or_else(Vec::new, |p3d| {
-            project_model_atom_contacts_to_centroid_cols(
-                p3d.active_3d_residues(),
-                &hoisted.centroid_residues,
-                eval_in.contact_positions,
-            )
-        });
+        let best_parent_member_pct_id = match parent_match {
+            ClusterParentMatch::HighIdentityMember { pct_id, .. } => Some(pct_id),
+            ClusterParentMatch::ExactMember { .. } | ClusterParentMatch::CentroidOnly { .. } => {
+                None
+            }
+        };
+        let projected_contacts = project_vetted_cofactor_contacts_to_centroid_cols(
+            &chain.residues,
+            0,
+            chain.residues.len(),
+            &hoisted.centroid_residues,
+            pre_resolved_3d,
+            eval_in.vetted_contacts,
+            eval_in.vetted_primary_atom_contacts,
+        );
         let (mut violations, aligned_query_cols, has_unanchored_impossible_site) =
             Self::collect_window_column_violations(&WindowViolationEvalArgs {
                 centroid_res: &hoisted.centroid_residues,
@@ -2236,6 +2341,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 p3d_opt: pre_resolved_3d,
                 is_exact_vault_member,
                 has_explicit_reference_parent,
+                best_parent_member_pct_id,
             });
         sort_construct_violations_by_priority(&mut violations);
         let unanchored_guard = FitnessUnanchoredGuard::from_violations(
@@ -2296,6 +2402,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 contact_positions: args.contact_positions,
                 is_exact_vault_member: args.is_exact_vault_member,
                 has_explicit_reference_parent: args.has_explicit_reference_parent,
+                best_parent_member_pct_id: args.best_parent_member_pct_id,
             },
             || {
                 args.p3d_opt.map_or_else(Vec::new, |p3d| {
@@ -2492,7 +2599,10 @@ mod wave3b_buried_core_tests {
             actual_residue: None,
             severity_tier: ViolationSeverityTier::UltraconservedError,
         };
-        assert!(has_ultraconserved_internal_deletion(&[viol]));
+        assert!(has_high_confidence_core_deletion(
+            &[viol],
+            FitnessAnchoringMode::ExplicitParent
+        ));
 
         let mut neutral_acc = MultiDomainFitnessAccumulator::default();
         neutral_acc.push(&ConstructFitnessSummary {

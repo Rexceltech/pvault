@@ -731,6 +731,7 @@ fn wave4_calibrated_beta060_clade_monotonicity_and_active_site_errors() {
         contact_positions: &[],
         is_exact_vault_member: false,
         has_explicit_reference_parent: true,
+        best_parent_member_pct_id: None,
     })
     .unwrap();
     assert!(eval_shallow.violations.is_empty());
@@ -744,6 +745,7 @@ fn wave4_calibrated_beta060_clade_monotonicity_and_active_site_errors() {
         contact_positions: &[],
         is_exact_vault_member: false,
         has_explicit_reference_parent: true,
+        best_parent_member_pct_id: None,
     })
     .unwrap();
     assert_eq!(eval_deep.violations.len(), 1);
@@ -767,6 +769,7 @@ fn wave4_calibrated_beta060_clade_monotonicity_and_active_site_errors() {
         contact_positions: &[],
         is_exact_vault_member: false,
         has_explicit_reference_parent: true,
+        best_parent_member_pct_id: None,
     })
     .unwrap();
     assert_eq!(eval_mid.violations.len(), 1);
@@ -803,6 +806,7 @@ fn wave4_active_site_and_lipase_triad_errors() {
             contact_positions: contacts,
             is_exact_vault_member: false,
             has_explicit_reference_parent: true,
+            best_parent_member_pct_id: None,
         })
         .unwrap();
         assert_eq!(
@@ -834,6 +838,7 @@ fn wave4_active_site_and_lipase_triad_errors() {
         contact_positions: &[],
         is_exact_vault_member: false,
         has_explicit_reference_parent: true,
+        best_parent_member_pct_id: None,
     })
     .unwrap();
     assert_eq!(

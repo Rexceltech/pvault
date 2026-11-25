@@ -679,6 +679,7 @@ fn wave3_exact_vault_member_reports_anchored_substitution_while_suppressing_term
         ],
         is_exact_vault_member: true,
         has_explicit_reference_parent: true,
+        best_parent_member_pct_id: None,
     })
     .expect("eval");
 

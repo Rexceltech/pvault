@@ -3900,3 +3900,123 @@ fn rw3_batch_kras_divergent_ortholog_fallback_and_mpnn3d_only_parity() {
         Some(MutationalEffectClass::Destabilizing)
     );
 }
+
+fn build_rw1_coupled_dms_table() -> (Vec<Residue>, HoistedClusterEpistasisTable) {
+    // 12-col MSA where cols 0..8 are tightly coevolving (28 pairs > MAX_WINDOW_DOUBLE_PAIRS=24)
+    // and cols 8..12 are independently coevolving mutable pairs.
+    let m = 12usize;
+    let centroid: Vec<Residue> = b"ACDEFGHIKLMN"
+        .iter()
+        .map(|&b| Residue::from_ascii(b).expect("aa"))
+        .collect();
+    let mut masks = vec![[SampledRowBitmask::default(); 21]; m];
+    for row in 0..120usize {
+        let mut s = centroid.clone();
+        if row % 2 == 1 {
+            for (col, slot) in s.iter_mut().enumerate().take(8) {
+                *slot = if col % 2 == 0 { Residue::V } else { Residue::I };
+            }
+        }
+        if row % 3 == 0 {
+            s[8..12].copy_from_slice(&[Residue::R, Residue::E, Residue::Q, Residue::S]);
+        } else if row % 3 == 1 {
+            s[8..12].copy_from_slice(&[Residue::D, Residue::K, Residue::N, Residue::T]);
+        }
+        for (c, &aa) in s.iter().enumerate() {
+            masks[c][aa.as_usize()].set(row);
+            masks[c][NON_GAP_BITMASK_SLOT].set(row);
+        }
+    }
+    let table = HoistedClusterEpistasisTable::from_input(HoistedEpistasisBuildInput {
+        centroid_residues: centroid.clone(),
+        sampled_rows: 120,
+        effective_neff: 120.0,
+        col_residue_masks: masks,
+        dms_delta_e: vec![[-0.2_f32; 20]; m],
+        ultraconserved_flags: vec![false; m],
+        dominant_residues: centroid.clone(),
+        epistasis_report: ColumnEpistasisReport {
+            cluster_id: ClusterId::new(1).expect("cid"),
+            evaluated_seqs: 120,
+            active_columns: 12,
+            coordinate_frame: EpistasisCoordinateFrame::Centroid,
+            top_couplings: Vec::new(),
+        },
+        apc_init: ApcMiInitMode::ComputeIfDeep,
+    });
+    (centroid, table)
+}
+
+#[test]
+fn rw1_dms_mutable_only_singles_doubles_prefilter_over_24_and_mpnn_3d_only() {
+    let (centroid, table) = build_rw1_coupled_dms_table();
+    let m = centroid.len();
+    let mut pocket_lock = vec![false; m];
+    pocket_lock[0..8].fill(true);
+
+    // 1. Mixed window (1..=12): locked cols 1..=8 excluded from BOTH singles and doubles, AND
+    //    pre-cap filtering preserves mutable double mutants on cols 9..=12 despite 28 locked pairs!
+    let rep = table
+        .scan_windowed_dms_with_extra_locks(Some(&centroid), 1, 12, 16, Some(&pocket_lock))
+        .expect("dms mixed");
+    assert_eq!(rep.locked_columns_count, 8);
+    assert_eq!(rep.mutable_columns_count, 4);
+    assert_eq!(
+        rep.locked_columns_hex.as_deref(),
+        Some("0x00000000000000ff")
+    );
+    assert!(!rep.top_single_mutants.is_empty());
+    assert!(
+        rep.top_single_mutants
+            .iter()
+            .all(|e| { !e.ultraconserved && e.construct_pos.is_some_and(|p| p.get() >= 9) })
+    );
+    assert!(
+        !rep.top_double_mutants.is_empty(),
+        "Pre-cap locked-pair filtering must preserve mutable coupled pairs on cols 9..=12 even with 28 locked pairs"
+    );
+    assert!(rep.top_double_mutants.iter().all(|e| {
+        e.construct_pos_i.is_some_and(|p| p.get() >= 9)
+            && e.construct_pos_j.is_some_and(|p| p.get() >= 9)
+    }));
+
+    // 2. 100%-locked window (1..=8): returns empty top lists cleanly with exact lock mask.
+    let rep_all_locked = table
+        .scan_windowed_dms_with_extra_locks(Some(&centroid), 1, 8, 16, Some(&pocket_lock))
+        .expect("dms all locked");
+    assert_eq!(rep_all_locked.locked_columns_count, 8);
+    assert_eq!(rep_all_locked.mutable_columns_count, 0);
+    assert_eq!(rep_all_locked.evaluated_single_mutants, 0);
+    assert_eq!(rep_all_locked.evaluated_double_mutants, 0);
+    assert!(rep_all_locked.top_single_mutants.is_empty());
+    assert!(rep_all_locked.top_double_mutants.is_empty());
+
+    // 3. Orphan Mpnn3dOnly DMS with `extra_locked_construct_mask` also excludes locked columns.
+    let mapping: Vec<Option<usize>> = (0..m).map(Some).collect();
+    let mut mpnn = vec![[0.0_f32; 20]; m];
+    // Make locked pos 3 (0-based 2) have a huge +5.0 score to prove it is strictly excluded.
+    mpnn[2][Residue::W.as_usize()] = 5.0;
+    mpnn[9][Residue::E.as_usize()] = 1.5;
+    let rep_mpnn = scan_windowed_dms_mpnn_3d_only_with_extra_locks(
+        &centroid,
+        &mapping,
+        &mpnn,
+        1,
+        12,
+        8,
+        Some(&pocket_lock),
+    )
+    .expect("mpnn orphan dms");
+    assert_eq!(rep_mpnn.locked_columns_count, 8);
+    assert_eq!(rep_mpnn.mutable_columns_count, 4);
+    assert!(
+        rep_mpnn
+            .top_single_mutants
+            .iter()
+            .all(|e| e.construct_pos.is_some_and(|p| p.get() >= 9) && !e.ultraconserved)
+    );
+    assert_eq!(
+        rep_mpnn.top_single_mutants[0].construct_pos,
+        ConstructPos1::new(10)
+    );
+}

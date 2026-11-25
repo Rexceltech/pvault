@@ -477,7 +477,7 @@ fn wave5_info_tier_rollup_and_opt_in_rescue_default() {
 }
 
 #[test]
-fn wave5_unanchored_internal_conserved_deletion_still_emits_error() {
+fn wave5_unanchored_internal_conserved_deletion_caps_at_warning_and_never_emits_error() {
     let (_tmp, svc, seqs) = build_polymorphic_audit_test_service();
     // Delete 4 contiguous ultraconserved residues inside columns 14..18 while leaving flanks intact
     let deleted_internal = format!("{}{}", &seqs[0][..14], &seqs[0][18..]);
@@ -485,12 +485,39 @@ fn wave5_unanchored_internal_conserved_deletion_still_emits_error() {
         .audit_construct(&ConstructAuditQuery::new(&deleted_internal))
         .expect("audit internal deletion");
     assert!(
-        rep.all_diagnostics().iter().any(|d| {
+        !rep.all_diagnostics().iter().any(|d| {
             d.code.as_str() == "ULTRACONSERVED_VIOLATION"
                 && d.severity == ConstructDiagnosticSeverity::Error
         }),
-        "Multi-column internal deletion must still emit ULTRACONSERVED_VIOLATION Error when unanchored: {:?}",
+        "INV-COF-SSOT-UNANCHORED-2: unanchored query must never emit ULTRACONSERVED_VIOLATION Error: {:?}",
         rep.all_diagnostics()
+    );
+    assert!(
+        rep.all_diagnostics().iter().any(|d| {
+            matches!(
+                d.code.as_str(),
+                "CONSERVED_COLUMN_VIOLATION" | "CONSERVED_CLADE_DIVERGENCE_INFO"
+            )
+        }),
+        "Unanchored internal conserved deletion must still emit a conservation diagnostic (Warning on deep high-id clades, Info on shallow Neff<10 clades): {:?}",
+        rep.all_diagnostics()
+    );
+
+    // Explicitly anchoring the exact same internal deletion preserves ULTRACONSERVED_VIOLATION Error.
+    let mut anchored_q = ConstructAuditQuery::new(&deleted_internal);
+    anchored_q.cluster_selector = Some(pvault_query::reader::ClusterSelector::ById(
+        pvault_core::types::ClusterId::ZERO,
+    ));
+    let anchored_rep = svc
+        .audit_construct(&anchored_q)
+        .expect("audit anchored internal deletion");
+    assert!(
+        anchored_rep.all_diagnostics().iter().any(|d| {
+            d.code.as_str() == "ULTRACONSERVED_VIOLATION"
+                && d.severity == ConstructDiagnosticSeverity::Error
+        }),
+        "Anchored internal conserved deletion must still emit ULTRACONSERVED_VIOLATION Error: {:?}",
+        anchored_rep.all_diagnostics()
     );
 }
 
@@ -1411,6 +1438,7 @@ fn batch5b_structured_liability_motif_crop_and_protease_span() {
             verified_3d_hx3h_spans: &[],
             metal_coordinated_residues: &[],
             disulfide_bonded_residues: &[],
+            redox_occupied_cys_1based: &[],
             has_full_cov_exp_pdb: false,
             verified_3d_cofactors: &[],
             pdom_sea_spans: &[cspan(1, 21)],

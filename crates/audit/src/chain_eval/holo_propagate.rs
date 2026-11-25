@@ -72,6 +72,139 @@ impl VerifiedHoloCofactor {
     }
 }
 
+/// Zero-cost borrowed construct-frame 0-based vetted cofactor contact positions
+/// (`INV-COF-SSOT-1`).
+///
+/// Construction is private to `holo_propagate` (aside from [`Self::empty`]), making accidental
+/// downstream reads of raw `.p3d` `resolved_3d.cofactor_contact_positions` a compile-time error.
+#[repr(transparent)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct VettedCofactorContacts<'a>(&'a [u16]);
+
+impl<'a> VettedCofactorContacts<'a> {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn empty() -> Self {
+        Self(&[])
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn as_slice(self) -> &'a [u16] {
+        self.0
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_empty(self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// Owned, sorted, deduplicated construct-frame 0-based vetted cofactor contact positions
+/// (`INV-COF-SSOT-1`), strictly empty whenever `verified_cofactors.is_empty()`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct VettedCofactorContactsBuf(Vec<u16>);
+
+impl VettedCofactorContactsBuf {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn empty() -> Self {
+        Self(Vec::new())
+    }
+
+    fn from_unsorted(mut raw: Vec<u16>) -> Self {
+        raw.sort_unstable();
+        raw.dedup();
+        Self(raw)
+    }
+
+    fn extend_merge(&mut self, other: &Self) {
+        if other.0.is_empty() {
+            return;
+        }
+        self.0.extend_from_slice(&other.0);
+        self.0.sort_unstable();
+        self.0.dedup();
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn as_ref(&self) -> VettedCofactorContacts<'_> {
+        VettedCofactorContacts(self.0.as_slice())
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn shift_by(&self, offset0: usize, max_len: usize) -> Self {
+        if self.0.is_empty()
+            || (offset0 == 0 && self.0.last().is_none_or(|&p| usize::from(p) < max_len))
+        {
+            return self.clone();
+        }
+        let shifted: Vec<u16> = self
+            .0
+            .iter()
+            .filter_map(|&p| {
+                let q = usize::from(p).checked_add(offset0)?;
+                (q < max_len).then(|| u16::try_from(q).ok()).flatten()
+            })
+            .collect();
+        Self(shifted)
+    }
+}
+
+/// Zero-cost borrowed primary-template `ModelAtom` 0-based vetted cofactor contact positions
+/// paired strictly with direct-primary-verified cofactors (`INV-COF-SSOT-1`).
+#[repr(transparent)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct VettedPrimaryAtomContacts<'a>(&'a [u16]);
+
+impl<'a> VettedPrimaryAtomContacts<'a> {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn empty() -> Self {
+        Self(&[])
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn as_slice(self) -> &'a [u16] {
+        self.0
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_empty(self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// Owned, sorted, deduplicated primary-template `ModelAtom` 0-based vetted cofactor contact
+/// positions populated strictly from direct `primary_3d` validation (`INV-COF-SSOT-1`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct VettedPrimaryAtomContactsBuf(Vec<u16>);
+
+impl VettedPrimaryAtomContactsBuf {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn empty() -> Self {
+        Self(Vec::new())
+    }
+
+    fn from_unsorted(mut raw: Vec<u16>) -> Self {
+        raw.sort_unstable();
+        raw.dedup();
+        Self(raw)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn as_ref(&self) -> VettedPrimaryAtomContacts<'_> {
+        VettedPrimaryAtomContacts(self.0.as_slice())
+    }
+}
+
 /// Validated 3D biological cofactors and construct-frame pocket protection masks for a chain.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ValidatedHoloCofactorResult {
@@ -83,6 +216,15 @@ pub(crate) struct ValidatedHoloCofactorResult {
     /// Construct-frame 0-based `Cys` positions coordinated by a validated `ProstheticMetalOrRedox`
     /// transition metal or Fe-S cluster (used for metal-Cys masking when propagated onto apo AFDB).
     pub(crate) propagated_metal_cys_construct_indices: Vec<usize>,
+    /// Sorted, deduplicated construct-frame 0-based vetted cofactor contact positions
+    /// (`INV-COF-SSOT-1`), strictly empty whenever `verified_cofactors.is_empty()`.
+    pub(crate) vetted_construct_contacts: VettedCofactorContactsBuf,
+    /// Sorted, deduplicated primary-template `ModelAtom` 0-based vetted cofactor contact positions
+    /// populated strictly from direct `primary_3d` validation (never propagated templates).
+    pub(crate) vetted_primary_atom_contacts: VettedPrimaryAtomContactsBuf,
+    /// Direct-primary-verified cofactor codes corresponding 1:1 with `vetted_primary_atom_contacts`
+    /// (never merged with sibling/homolog-propagated metal codes across `merge_direct_inhibitor_cofactors`).
+    pub(crate) direct_primary_verified_cofactors: Vec<CofactorCode>,
 }
 
 /// Closed 1-byte Stage-1 secretory redox compartment context derived strictly in the cargo frame
@@ -694,7 +836,6 @@ struct HoloValidationFilter<'a> {
 /// 3D spatial contact clustering ($d_{C_\beta} \le 10.5\text{ \AA}$), `CheckMyMetal` coordination-sphere
 /// geometry (`INV-CMM-1`), template `SG-SG` disulfide exclusion, and the query-side pseudoenzyme
 /// conservation guard (`INV-5`, `INV-D2-PDB-HOLO-COORDINATION-4`).
-#[cfg(test)]
 pub(crate) fn validate_holo_chain_cofactors(
     holo_ctx: &PrecomputedCluster3d,
     construct_residues: &[Residue],
@@ -978,6 +1119,9 @@ fn validate_holo_chain_cofactors_filtered(
         verified_cofactor_spans: Vec::new(),
         cofactor_pocket_mask: vec![false; construct_residues.len()],
         propagated_metal_cys_construct_indices: Vec::new(),
+        vetted_construct_contacts: VettedCofactorContactsBuf::empty(),
+        vetted_primary_atom_contacts: VettedPrimaryAtomContactsBuf::empty(),
+        direct_primary_verified_cofactors: Vec::new(),
     };
     let bio_cofactors = collect_filtered_bio_cofactors(
         &holo_ctx.resolved_3d.bound_cofactors,
@@ -1039,37 +1183,90 @@ fn validate_holo_chain_cofactors_filtered(
         filter.gsh_guard,
         bayesian_gate,
     );
-    let mut validated_contact_positions_0b = collect_validated_pocket_and_metal_contacts(
+    finalize_validated_cluster_outputs(
+        holo_ctx,
         &clusters,
+        eval,
+        &FinalizeClusterContactsCtx {
+            template_slice,
+            gap_runs,
+            template_sg_disulfide_mask: &template_sg_disulfide_mask,
+            construct_residues,
+            proj: &proj,
+            is_propagated_template,
+        },
+        &mut out,
+    );
+    out
+}
+
+struct FinalizeClusterContactsCtx<'a> {
+    template_slice: &'a [Residue],
+    gap_runs: &'a [pvault_3d::PolymerGapRun],
+    template_sg_disulfide_mask: &'a [bool],
+    construct_residues: &'a [Residue],
+    proj: &'a AtomConstructProjection,
+    is_propagated_template: bool,
+}
+
+fn finalize_validated_cluster_outputs(
+    holo_ctx: &PrecomputedCluster3d,
+    clusters: &[Vec<usize>],
+    eval: EvaluatedClusterFlags,
+    ctx: &FinalizeClusterContactsCtx<'_>,
+    out: &mut ValidatedHoloCofactorResult,
+) {
+    let CollectedValidatedContacts {
+        construct,
+        primary_atom,
+        mut propagated_metal,
+    } = collect_validated_pocket_and_metal_contacts(
+        clusters,
         &eval,
-        &proj,
-        is_propagated_template,
+        ctx.proj,
+        ctx.is_propagated_template,
         &mut out.cofactor_pocket_mask,
     );
     out.verified_cofactors = eval.verified_cofactors;
     out.verified_cofactor_spans = eval.verified_cofactor_spans;
+    if out.verified_cofactors.is_empty() {
+        out.cofactor_pocket_mask.fill(false);
+    } else {
+        out.vetted_construct_contacts = VettedCofactorContactsBuf::from_unsorted(construct);
+        if !ctx.is_propagated_template {
+            out.vetted_primary_atom_contacts =
+                VettedPrimaryAtomContactsBuf::from_unsorted(primary_atom);
+            out.direct_primary_verified_cofactors
+                .clone_from(&out.verified_cofactors);
+        }
+    }
 
     // INV-D2-DISULFIDE-METAL-PRECEDENCE-1 + INV-3D-HOLO-COFACTOR-METAL-MASK-5:
     // On propagated templates (`is_propagated_template == true`), derive metal-coordinated `Cys`
     // positions strictly via `build_holo_cofactor_metal_masks` (preserving mixed-cofactor subcore
     // isolation by retaining non-coordinating organic ligands from `template_bound_cofactors`)
     // and exclude template `SG-SG` covalent disulfide cysteines.
-    if is_propagated_template && !validated_contact_positions_0b.is_empty() {
+    if ctx.is_propagated_template && !propagated_metal.is_empty() {
         out.propagated_metal_cys_construct_indices = collect_propagated_metal_cys_indices(
             &PropagatedMetalCysInputs {
-                atoms0,
-                template_slice,
-                gap_runs,
+                atoms0: &holo_ctx.atoms0,
+                template_slice: ctx.template_slice,
+                gap_runs: ctx.gap_runs,
                 verified_cofactors: &out.verified_cofactors,
                 template_bound_cofactors: &holo_ctx.resolved_3d.bound_cofactors,
-                template_sg_disulfide_mask: &template_sg_disulfide_mask,
-                proj: &proj,
-                construct_residues,
+                template_sg_disulfide_mask: ctx.template_sg_disulfide_mask,
+                proj: ctx.proj,
+                construct_residues: ctx.construct_residues,
             },
-            &mut validated_contact_positions_0b,
+            &mut propagated_metal,
         );
     }
-    out
+}
+
+struct CollectedValidatedContacts {
+    construct: Vec<u16>,
+    primary_atom: Vec<u16>,
+    propagated_metal: Vec<u16>,
 }
 
 fn collect_validated_pocket_and_metal_contacts(
@@ -1078,8 +1275,10 @@ fn collect_validated_pocket_and_metal_contacts(
     proj: &AtomConstructProjection,
     is_propagated_template: bool,
     cofactor_pocket_mask: &mut [bool],
-) -> Vec<u16> {
-    let mut validated_contact_positions_0b = Vec::new();
+) -> CollectedValidatedContacts {
+    let mut construct = Vec::new();
+    let mut primary_atom = Vec::new();
+    let mut propagated_metal = Vec::new();
     for (cl, (&val, &is_metal_cl)) in clusters.iter().zip(
         eval.validated_cluster_flags
             .iter()
@@ -1093,16 +1292,24 @@ fn collect_validated_pocket_and_metal_contacts(
                 && let Some(slot) = cofactor_pocket_mask.get_mut(q_idx)
             {
                 *slot = true;
+                if let Ok(q_u16) = u16::try_from(q_idx) {
+                    construct.push(q_u16);
+                }
             }
-            if is_propagated_template
-                && is_metal_cl
-                && let Ok(pos0) = u16::try_from(a_idx)
-            {
-                validated_contact_positions_0b.push(pos0);
+            if let Ok(pos0) = u16::try_from(a_idx) {
+                if !is_propagated_template {
+                    primary_atom.push(pos0);
+                } else if is_metal_cl {
+                    propagated_metal.push(pos0);
+                }
             }
         }
     }
-    validated_contact_positions_0b
+    CollectedValidatedContacts {
+        construct,
+        primary_atom,
+        propagated_metal,
+    }
 }
 
 struct PropagatedMetalCysInputs<'a> {
@@ -2134,6 +2341,14 @@ fn merge_direct_inhibitor_cofactors(
         {
             *dst |= src;
         }
+        prop.vetted_construct_contacts
+            .extend_merge(&direct.vetted_construct_contacts);
+        // INV-COF-SSOT-1: retain strictly direct-primary atom contacts & direct-primary verified
+        // codes so sibling-propagated metal codes never pair with direct inhibitor atom contacts.
+        prop.vetted_primary_atom_contacts
+            .clone_from(&direct.vetted_primary_atom_contacts);
+        prop.direct_primary_verified_cofactors
+            .clone_from(&direct.direct_primary_verified_cofactors);
     }
     prop
 }

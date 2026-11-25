@@ -1930,11 +1930,8 @@ fn commit11_dms_cofactor_pocket_lock_propagates_across_bare_and_tagged_frames() 
         Some("0x0000000000000001")
     );
     assert!(
-        !dms_holo.top_single_mutants.is_empty()
-            && dms_holo.top_single_mutants.iter().all(|m| {
-                m.construct_pos.map(pvault_core::types::Pos1::get) == Some(50) && m.ultraconserved
-            }),
-        "verified 3D cofactor-contact residue 50 must report ultraconserved=true in DMS: {:?}",
+        dms_holo.top_single_mutants.is_empty(),
+        "INV-DMS-LOCKED-FILTER-4: 100%-locked verified 3D cofactor-contact window must emit empty top_single_mutants: {:?}",
         dms_holo.top_single_mutants
     );
 
@@ -1952,11 +1949,8 @@ fn commit11_dms_cofactor_pocket_lock_propagates_across_bare_and_tagged_frames() 
         Some("0x0000000000000001")
     );
     assert!(
-        !dms_tag.top_single_mutants.is_empty()
-            && dms_tag.top_single_mutants.iter().all(|m| {
-                m.construct_pos.map(pvault_core::types::Pos1::get) == Some(70) && m.ultraconserved
-            }),
-        "tagged expressed pos 70 must inherit verified 3D cofactor lock cleanly: {:?}",
+        dms_tag.top_single_mutants.is_empty(),
+        "INV-DMS-LOCKED-FILTER-4: tagged expressed pos 70 inherits verified 3D cofactor lock and excludes locked mutants cleanly: {:?}",
         dms_tag.top_single_mutants
     );
 }
