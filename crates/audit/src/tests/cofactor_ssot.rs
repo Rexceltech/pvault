@@ -157,10 +157,14 @@ fn rw2_pocket_deletion_preserves_in_cofactor_contact_via_vetted_primary_atom_con
     use pvault_core::types::CentroidCol0;
     use pvault_query::reader::ViolationSeverityTier;
 
-    // 60-aa domain with vetted catalytic ZN (His at 10, 14, 30) on primary_3d.
+    // 60-aa domain with a 4-ligand tetrahedral ZN coordination sphere (His at 10, 14, 26, 30) on
+    // primary_3d so deleting H14 leaves 3 intact query donors (`>= 3`), keeping ZN vetted under
+    // CheckMyMetal while proving `VettedPrimaryAtomContacts` preserves `in_cofactor_contact=true`
+    // for the deleted direct-primary pocket residue!
     let mut base_bytes = *b"MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK";
     base_bytes[10] = b'H';
     base_bytes[14] = b'H';
+    base_bytes[26] = b'H';
     base_bytes[30] = b'H';
     let base = std::str::from_utf8(&base_bytes).expect("ascii");
 
@@ -168,12 +172,18 @@ fn rw2_pocket_deletion_preserves_in_cofactor_contact_via_vetted_primary_atom_con
     let alt_flank = *b"AVLIMFWPSTNQYKRDE";
     for row in 0..40usize {
         let mut s = base_bytes;
-        for col in [
-            2usize, 4, 6, 8, 18, 20, 22, 24, 36, 38, 40, 42, 46, 48, 52, 54,
-        ] {
-            s[col] = alt_flank[(row + col) % alt_flank.len()];
+        if row > 0 {
+            for col in [
+                2usize, 4, 6, 8, 18, 20, 22, 24, 36, 38, 40, 42, 46, 48, 52, 54,
+            ] {
+                s[col] = alt_flank[(row + col) % alt_flank.len()];
+            }
         }
-        if row < 6 {
+        // Keep ZND_00 (row 0, centroid & 3D template) identical to `base` with H14, while
+        // introducing 6/40 D14 variants on rows 34..40 so col 14 has moderate entropy
+        // (`0.58 < H_smooth <= 1.20`, `occ = 1.00`): only `in_cofactor_contact == true` can
+        // escalate a single-col deletion of col 14 to `UltraconservedError`!
+        if (34..40).contains(&row) {
             s[14] = b'D';
         }
         let seq_str = std::str::from_utf8(&s).expect("ascii");
@@ -185,11 +195,12 @@ fn rw2_pocket_deletion_preserves_in_cofactor_contact_via_vetted_primary_atom_con
         "ZND_00",
         base,
         vec![CofactorCode::from_ascii_const(b"ZN")],
-        vec![10, 14, 30],
+        vec![10, 14, 26, 30],
         &[
-            (10, [0.0, 0.0, 0.0]),
-            (14, [3.6, 0.0, 0.0]),
-            (30, [1.8, 3.1, 0.0]),
+            (10, [-2.5, 0.0, 0.0]),
+            (14, [2.5, 0.0, 0.0]),
+            (26, [0.0, -2.5, 0.0]),
+            (30, [0.0, 2.5, 0.0]),
         ],
     );
 
@@ -202,18 +213,21 @@ fn rw2_pocket_deletion_preserves_in_cofactor_contact_via_vetted_primary_atom_con
     q.cluster_selector = Some(ClusterSelector::ById(ClusterId::ZERO));
     let rep = svc.audit_construct(&q).expect("audit pocket del");
 
+    assert!(
+        !rep.chains[0].cofactors.is_empty(),
+        "4-His ZN pocket with 1 deleted His retains 3 query donors and must remain vetted"
+    );
     let col14_1b = CentroidCol0::new(14).expect("c14").to_1based();
-    if let Some(v) = rep.chains[0]
+    let v = rep.chains[0]
         .violations
         .iter()
         .find(|v| v.centroid_col_1based == col14_1b)
-    {
-        assert!(
-            v.in_cofactor_contact,
-            "Deleted direct-primary pocket residue must retain in_cofactor_contact=true via VettedPrimaryAtomContacts: {v:?}"
-        );
-        assert_eq!(v.severity_tier, ViolationSeverityTier::UltraconservedError);
-    }
+        .expect("deleted conserved pocket residue col 14 must be emitted in violations[]");
+    assert!(
+        v.in_cofactor_contact,
+        "Deleted direct-primary pocket residue must retain in_cofactor_contact=true via VettedPrimaryAtomContacts: {v:?}"
+    );
+    assert_eq!(v.severity_tier, ViolationSeverityTier::UltraconservedError);
     assert!(check_report_coherence(&rep).is_empty());
 }
 

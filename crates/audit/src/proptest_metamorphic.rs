@@ -71,7 +71,10 @@ const N_TAG_POOL: &[&str] = &[
 const C_TAG_POOL: &[&str] = &["", "LEHHHHHH", "GGGSGGGS", "SAWSHPQFEKGGGSGGGSGGSAWSHPQFEK"];
 
 fn alt_residue_for(ch: u8) -> u8 {
-    if ch == b'A' { b'W' } else { b'A' }
+    // Proline has strictly negative BLOSUM62 against every non-P amino acid (and P->W is -4),
+    // ensuring the metamorphic probe always introduces a radical substitution rather than a
+    // BLOSUM62 > 0 conservative change (e.g. S->A) that legitimately abstains on shallow clades.
+    if ch == b'P' { b'W' } else { b'P' }
 }
 
 proptest! {

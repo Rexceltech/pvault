@@ -822,14 +822,15 @@ fn canary_p0_2_and_p1_2_fitness_lockstep_and_wt_conservative_demotion() {
     assert_eq!(wt_base.as_bytes()[10], b'V');
     let mut sto = String::from("# STOCKHOLM 1.0\n#=GF ID Cah2Fam\n#=GF AC PF99018.1\n");
     let alts = *b"AEKDSTQNRG";
-    // Member 0 is exact WT centroid; members 1..=19 diversify 22% of non-active-site positions
-    // so Henikoff Neff >> 1.5 while keeping col 10 (H) and col 11 (V) 100% conserved (H = 0.00).
+    // Member 0 is exact WT centroid; members 1..=59 diversify ~30% of non-active-site positions
+    // so effective depth Neff >= 50 (H_smooth <= 0.25 bits, matching real CAH2 Neff ~ 50) while
+    // keeping col 10 (H) and col 11 (V) 100% conserved.
     let _ = writeln!(sto, "CAH2_00 {wt_base}");
-    for i in 1..20 {
+    for i in 1..60 {
         let mut seq = wt_base.as_bytes().to_vec();
-        for k in 0..14 {
-            let pos = 18 + ((i * 7 + k * 3) % (wt_base.len() - 18));
-            seq[pos] = alts[(i + k) % alts.len()];
+        for k in 0..18 {
+            let pos = 18 + ((i * 11 + k * 5 + (i / 3) * 3) % (wt_base.len() - 18));
+            seq[pos] = alts[(i * 3 + k * 7) % alts.len()];
         }
         let s = String::from_utf8(seq).expect("utf8");
         let _ = writeln!(sto, "CAH2_{i:02} {s}");

@@ -1538,11 +1538,20 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             .max(usize::try_from(args.clade_profile.matched_seq_count).unwrap_or(usize::MAX));
         state.any_evaluated = true;
 
-        let is_exact_member = self.reader().is_exact_cluster_member(
+        let parent_match = self.resolve_cluster_parent_match(
             args.cluster_id,
             &args.hoisted.centroid_residues,
             win_slice,
+            win_slice,
+            None,
         );
+        let is_exact_member = parent_match.is_exact();
+        let best_parent_member_pct_id = match parent_match {
+            ClusterParentMatch::HighIdentityMember { pct_id, .. } => Some(pct_id),
+            ClusterParentMatch::ExactMember { .. } | ClusterParentMatch::CentroidOnly { .. } => {
+                None
+            }
+        };
         let projected_contacts = project_vetted_cofactor_contacts_to_centroid_cols(
             win_slice,
             win_s0,
@@ -1567,7 +1576,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 p3d_opt: args.p3d_opt,
                 is_exact_vault_member: is_exact_member,
                 has_explicit_reference_parent: args.has_explicit_reference_parent,
-                best_parent_member_pct_id: None,
+                best_parent_member_pct_id,
             });
         accumulate_window_mature_fitness(state, args, win_cols_opt.as_deref(), mpnn_cache);
         state.any_unanchored_impossible_site |= win_impossible;

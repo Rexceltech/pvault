@@ -1108,7 +1108,13 @@ fn classify_violation_severity(
                             Some(ViolationSeverityTier::CladeDivergenceInfo)
                         }
                     } else if s > 0
-                        && ((!strict_conserved && !impossible_site) || ctx.is_exact_vault_member)
+                        && (ctx.is_exact_vault_member
+                            || (!impossible_site
+                                && (!strict_conserved
+                                    || (!conserved_functional_site
+                                        && compute_blosum62_regularized_entropy_bits(
+                                            col_stat, ctx.neff,
+                                        ) > 0.25))))
                     {
                         None
                     } else {
@@ -3438,5 +3444,38 @@ mod wave5_occupancy_tests {
             eval_d14e_auto.violations[0].severity_tier,
             ViolationSeverityTier::ConservativeWarning
         );
+    }
+
+    #[test]
+    fn rw2_strict_conserved_non_functional_conservative_anchor_monotonicity() {
+        let col5 = CentroidCol0::new(5).expect("col5");
+        let qpos5 = QueryCol0::new(5).expect("qpos5");
+        // Strictly conserved non-functional column (`92% I, 8% V`, `0.25 < h_q <= 0.58`) with
+        // conservative `BLOSUM62(V, I) = +3 > 0`: BOTH `ExplicitParent` and `AutoMatchedClade`
+        // must return `None` (universal anchor monotonicity `INV-COF-ANCHORED-SUPPORT-3`).
+        let mut counts_iv = [0u32; Residue::COUNT];
+        counts_iv[Residue::I.as_usize()] = 92;
+        counts_iv[Residue::V.as_usize()] = 8;
+        let stat_iv = ColumnConservationStats::from_counts(col5, &counts_iv, 100, Residue::I);
+        assert!(passes_smoothed_clade_conservation_gate(&stat_iv));
+        assert!(compute_blosum62_regularized_entropy_bits(&stat_iv, 20.0) > 0.25);
+        let sub_v = ConstructDefect::Substituted {
+            actual: Residue::V,
+            query_pos: qpos5,
+        };
+        let iv_ctx = ViolationSeverityContext {
+            neff: 20.0,
+            anchor_mode: ReferenceAnchorMode::ExplicitParent {
+                impossible_site: false,
+            },
+            is_functional_site: false,
+            is_exact_vault_member: false,
+            in_multi_col_internal_deletion: false,
+        };
+        assert_eq!(
+            classify_violation_severity(sub_v, Residue::I, &stat_iv, iv_ctx),
+            None
+        );
+        assert_explicit_not_weaker(sub_v, Residue::I, &stat_iv, iv_ctx);
     }
 }
