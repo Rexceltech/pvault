@@ -2020,18 +2020,32 @@ fn append_active_nglyc_outcome(
     remediation: &str,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
+    use pvault_core::biophysics::BayesianDecisionTier;
+
     let sequon_desc = if tm_gated {
         "lumenal/extracellular N-linked glycosylation sequon(s) (N-{P}-[ST]-{P}, >= 14 aa N-flank / >= 12 aa C-flank from TM boundaries)"
     } else {
         "N-linked glycosylation sequon(s) (N-{P}-[ST]-{P})"
     };
-    if let Some(&first_site) = nglyc_sites.first() {
+    let confident_lumenal: Vec<&ClassifiedNglycSite> = nglyc_sites
+        .iter()
+        .filter(|s| s.loop_sidedness_tier == BayesianDecisionTier::ConfidentPositive)
+        .collect();
+    if let Some(&first_site) = confident_lumenal.first() {
         let first_span = first_site.span;
-        let high_cnt = nglyc_sites
+        let has_high_posterior = confident_lumenal
+            .iter()
+            .any(|s| s.posterior.tier == BayesianDecisionTier::ConfidentPositive);
+        let severity = if has_high_posterior {
+            ConstructDiagnosticSeverity::Warning
+        } else {
+            ConstructDiagnosticSeverity::Info
+        };
+        let high_cnt = confident_lumenal
             .iter()
             .filter(|s| s.tier == NglycOccupancyTier::HighOccupancy)
             .count();
-        let reduced_cnt = nglyc_sites
+        let reduced_cnt = confident_lumenal
             .iter()
             .filter(|s| s.tier == NglycOccupancyTier::ReducedOccupancy)
             .count();
@@ -2043,19 +2057,34 @@ fn append_active_nglyc_outcome(
         out.push(
             ConstructDiagnosticItemDto::for_chain(
                 chain,
-                ConstructDiagnosticSeverity::Warning,
+                severity,
                 ConstructDiagnosticCategory::ChemicalLiability,
                 Some(first_span),
                 AuditDiagnosticCode::SecretedNGlycosylation,
                 format!(
                     "{} {sequon_desc} active under {intent_label} expression intent (first at {}..={}){tier_note}.",
-                    nglyc_sites.len(),
+                    confident_lumenal.len(),
                     first_span.start_1based(),
                     first_span.end_1based()
                 ),
             )
             .with_remediation(remediation),
         );
+    } else if nglyc_sites
+        .iter()
+        .any(|s| s.loop_sidedness_tier == BayesianDecisionTier::AmbiguousAbstain)
+    {
+        out.push(ConstructDiagnosticItemDto::for_chain(
+            chain,
+            ConstructDiagnosticSeverity::Skipped,
+            ConstructDiagnosticCategory::ChemicalLiability,
+            None,
+            AuditDiagnosticCode::SecretedNglycSkipped,
+            format!(
+                "Transmembrane N-linked glycosylation loop sidedness lies in the Chow abstention band (0.20 < P_lumenal < 0.80) under {intent_label} intent; abstaining from lumenal vs. cytosolic sequon assignment ({} TM-cleared N-X-[S/T] motif(s)).",
+                nglyc_sites.len()
+            ),
+        ));
     } else {
         let pass_desc = if tm_gated {
             format!(
@@ -2083,9 +2112,15 @@ fn append_secreted_nglyc_diagnostics(
     nglyc_sites: &[ClassifiedNglycSite],
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
+    use pvault_core::biophysics::BayesianDecisionTier;
+
+    let has_confident_lumenal_site = nglyc_sites
+        .iter()
+        .any(|s| s.loop_sidedness_tier == BayesianDecisionTier::ConfidentPositive);
     match intent {
         ConstructCompartmentIntent::Secreted => {
-            if chain.tm_helices > 0
+            if !has_confident_lumenal_site
+                && chain.tm_helices > 0
                 && raw_membrane_n_term_topology == MembraneNTermTopology::Indeterminate
             {
                 out.push(ConstructDiagnosticItemDto::for_chain(
@@ -2111,7 +2146,10 @@ fn append_secreted_nglyc_diagnostics(
             }
         }
         ConstructCompartmentIntent::Membrane => {
-            if raw_membrane_n_term_topology == MembraneNTermTopology::Indeterminate {
+            if chain.tm_helices == 0
+                || (!has_confident_lumenal_site
+                    && raw_membrane_n_term_topology == MembraneNTermTopology::Indeterminate)
+            {
                 out.push(ConstructDiagnosticItemDto::for_chain(
                     chain,
                     ConstructDiagnosticSeverity::Skipped,

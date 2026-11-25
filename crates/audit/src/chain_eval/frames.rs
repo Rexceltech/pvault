@@ -1692,21 +1692,24 @@ mod tests {
                 .lookup_reviewed_reference_hint(&unrelated, &centroid_res)
                 .is_none()
         );
+    }
 
-        // NTermCassetteShifted on a non-SP curated cargo (e.g., exogenous IgK-His6-TEV-CAH2)
-        // must keep eval_sp_override == Predicted so residue-1 exogenous leaders are not suppressed.
+    #[test]
+    fn test_reviewed_reference_hint_shifted_non_sp_cargo_preserves_exogenous_leader() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let unrelated = parse_res("ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY");
         let mut no_sp_bio = RawSeqBiophys::from_polypeptide_with_sp_override(
             PolypeptideSlice::full_length(&unrelated),
             SignalPeptideOverride::curated_flag(false),
         );
         no_sp_bio.topology_q = pvault_core::types::pack_topology_q(0, 0, false);
-        let no_sp_sto = format!(
-            "# STOCKHOLM 1.0\n#=GF ID SP_CYTO\nsp|P00918|CAH2_HUMAN {}\n//\n",
-            "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY"
+        let no_sp_sto = concat!(
+            "# STOCKHOLM 1.0\n",
+            "#=GF ID SP_CYTO\n",
+            "sp|P00918|CAH2_HUMAN ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY\n",
+            "//\n"
         );
-        let sub_dir = tmp.path().join("nosp");
-        std::fs::create_dir_all(&sub_dir).expect("mkdir");
-        let no_sp_path = sub_dir.join("sprot_nosp.pvault");
+        let no_sp_path = tmp.path().join("sprot_nosp.pvault");
         let mut w_nosp = VaultWriter::new(TopologyMode::Monolithic)
             .with_provenance(DatasetProvenance::from_preset(
                 ProvenancePreset::UniProtSwissProt,
@@ -1723,7 +1726,7 @@ mod tests {
             VaultReader::open(LocalMmapStorage::open(&no_sp_path).expect("mmap"))
                 .expect("open no-sp"),
         );
-        let bridged_nosp = VaultService::new(build_unreviewed_primary_vault(&sub_dir))
+        let bridged_nosp = VaultService::new(build_unreviewed_primary_vault(tmp.path()))
             .with_reviewed_reference_vault(no_sp_reader);
         let mut igk_tagged = parse_res("METDTLLLWVLLLWVPGSTGDHHHHHHENLYFQG");
         igk_tagged.extend_from_slice(&unrelated);

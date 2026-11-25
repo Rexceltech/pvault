@@ -192,10 +192,7 @@ pub(super) fn build_test_chain_diagnostics_with_motifs(
         crate::crop_3d::resolve_intent_crop_decision(chain.crop(), intent, None, None);
     let nglyc_sites: Vec<crate::chain_eval::ClassifiedNglycSite> = nglyc_spans
         .iter()
-        .map(|&span| crate::chain_eval::ClassifiedNglycSite {
-            span,
-            tier: pvault_core::biophysics::NglycOccupancyTier::HighOccupancy,
-        })
+        .map(|&span| crate::chain_eval::ClassifiedNglycSite::high_occupancy_lumenal(span))
         .collect();
     build_single_chain_diagnostics(&ChainDiagnosticsInput {
         chain,

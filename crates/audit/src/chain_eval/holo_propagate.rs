@@ -1577,6 +1577,52 @@ impl AccessionHoloConsensusCache {
         SpanHoloConsensus::KeyDecisions(decisions)
     }
 
+    /// Counts `(holo_hit_count, total_covering_entries)` across domain-covering experimental PDB
+    /// entries for ANY biological cofactor `code` via zero-`.p3d.pack` `SoA` scans, keyed by
+    /// `canonical_group_from_ccd(code)` (falling back to exact `CofactorCode` equality).
+    pub(crate) fn count_group_occupancy_for_span(
+        &mut self,
+        p3d: &pvault_storage::p3d::StructureVaultReader,
+        query_span: CanonicalDomainSpan,
+        code: CofactorCode,
+    ) -> (u16, u16) {
+        let total = self.distinct_entry_count_for_span(p3d, query_span);
+        if total == 0 {
+            return (0, 0);
+        }
+        let target_group = canonical_group_from_ccd(code);
+        let soa = p3d.index_view().soa_3d();
+        let mut matched_entries = 0usize;
+        let mut last_matched_entry: Option<ExperimentalEntryKey> = None;
+        if let Some(recs) = self.records.as_deref() {
+            for rec in recs {
+                if !rec.span.covers_queried_span(query_span)
+                    || last_matched_entry == Some(rec.entry_key)
+                {
+                    continue;
+                }
+                let has_match =
+                    soa.chain_cofactors(rec.cid.get() as usize)
+                        .into_iter()
+                        .any(|cand| {
+                            if let Some(g) = target_group {
+                                canonical_group_from_ccd(cand) == Some(g)
+                            } else {
+                                cand == code
+                            }
+                        });
+                if has_match {
+                    matched_entries += 1;
+                    last_matched_entry = Some(rec.entry_key);
+                }
+            }
+        }
+        (
+            u16::try_from(matched_entries).unwrap_or(u16::MAX),
+            u16::try_from(total).unwrap_or(u16::MAX),
+        )
+    }
+
     fn consensus_for_bound_cofactors(
         &mut self,
         p3d: &pvault_storage::p3d::StructureVaultReader,
@@ -1817,6 +1863,114 @@ pub(crate) fn accept_propagated_holo_candidate(
     )
 }
 
+/// Evaluates projected 1D sequence identity percentage (`0.0..=100.0`) between `holo_ctx` and
+/// `construct_residues` over their aligned residue pairs for Bayesian cofactor fusion.
+fn compute_holo_projection_identity_pct(
+    holo_ctx: &PrecomputedCluster3d,
+    construct_residues: &[Residue],
+) -> f32 {
+    let active_template = holo_ctx.active_3d_residues();
+    let template_slice = &active_template[..holo_ctx.atoms0.len().min(active_template.len())];
+    let proj = AtomConstructProjection::<pvault_core::types::Construct>::build(
+        holo_ctx,
+        construct_residues,
+    );
+    let mut aligned = 0u32;
+    let mut identical = 0u32;
+    for (a_idx, &t_res) in template_slice.iter().enumerate() {
+        if let Some(q_idx) = proj.atom_to_construct_usize(a_idx)
+            && let Some(&q_res) = construct_residues.get(q_idx)
+        {
+            aligned += 1;
+            if q_res == t_res {
+                identical += 1;
+            }
+        }
+    }
+    if aligned == 0 {
+        return 0.0;
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "aligned and identical are bounded residue counts <= u16::MAX, exact in f32"
+    )]
+    {
+        (identical as f32) * 100.0 / (aligned as f32)
+    }
+}
+
+/// Filters `result` through closed-form [`pvault_core::biophysics::fuse_cofactor_posterior`]
+/// strictly AFTER `CheckMyMetal`, `SpanHoloConsensus`, and `GshRedoxGuard` (`INV-CMM-1`,
+/// `INV-W2B-HOLO-CONSENSUS-1`, `INV-CMM-2`, `INV-CMM-3`).
+///
+/// Pocket-verified 3D cofactors map to [`CheckMyMetalGeometryGrade::CanonicalVetted`] (`+3.50`),
+/// keeping high-identity (`>= 85%`) holo ligands safely above `ConfidentNegative` (`p >= 0.242`)
+/// even at maximal apo saturation while suppressing low-identity propagated hits overwhelmingly
+/// refuted by high-identity experimental apo PDBs (`p <= 0.20`).
+struct BayesianHoloGateCtx<'a> {
+    holo_ctx: &'a PrecomputedCluster3d,
+    construct_residues: &'a [Residue],
+    p3d_opt: Option<&'a pvault_storage::p3d::StructureVaultReader>,
+    query_span: CanonicalDomainSpan,
+    is_primary_apo_exp: bool,
+}
+
+fn apply_bayesian_cofactor_posterior_gate(
+    result: &mut ValidatedHoloCofactorResult,
+    ctx: &BayesianHoloGateCtx<'_>,
+    consensus_cache: &mut AccessionHoloConsensusCache,
+) {
+    use pvault_core::biophysics::{
+        BayesianDecisionTier, CheckMyMetalGeometryGrade, CofactorBayesianInput,
+        DecisionCostProfile, ExperimentalApoEvidence, PdbHoloHomologEvidence,
+        fuse_cofactor_posterior,
+    };
+
+    if result.verified_cofactors.is_empty() {
+        return;
+    }
+    let id_pct = compute_holo_projection_identity_pct(ctx.holo_ctx, ctx.construct_residues);
+    let mut kept_codes: Vec<CofactorCode> = Vec::with_capacity(result.verified_cofactors.len());
+    for &code in &result.verified_cofactors {
+        let (holo_hits, total_entries) = ctx.p3d_opt.map_or((1u16, 1u16), |p3d| {
+            consensus_cache.count_group_occupancy_for_span(p3d, ctx.query_span, code)
+        });
+        let holo_hit_count = holo_hits.max(1);
+        let apo_hit_count = if total_entries > holo_hit_count {
+            total_entries - holo_hit_count
+        } else {
+            u16::from(ctx.is_primary_apo_exp && total_entries == 0)
+        };
+        let apo_id_pct = if apo_hit_count > 0 { 100.0 } else { 0.0 };
+        let posterior = fuse_cofactor_posterior(CofactorBayesianInput {
+            pfam_eb_prior: None,
+            cmm_geometry: CheckMyMetalGeometryGrade::CanonicalVetted,
+            pdb_holo: PdbHoloHomologEvidence {
+                holo_hit_count,
+                max_seq_identity_pct: id_pct,
+            },
+            experimental_apo: ExperimentalApoEvidence {
+                apo_hit_count,
+                max_seq_identity_pct: apo_id_pct,
+            },
+            cost_profile: DecisionCostProfile::LowCostInfoHint,
+        });
+        if posterior.tier != BayesianDecisionTier::ConfidentNegative {
+            kept_codes.push(code);
+        }
+    }
+    if kept_codes.len() < result.verified_cofactors.len() {
+        result.verified_cofactors = kept_codes;
+        result
+            .verified_cofactor_spans
+            .retain(|entry| result.verified_cofactors.contains(&entry.code));
+        if result.verified_cofactors.is_empty() {
+            result.cofactor_pocket_mask.fill(false);
+            result.propagated_metal_cys_construct_indices.clear();
+        }
+    }
+}
+
 fn accept_propagated_holo_candidate_with_consensus(
     holo_ctx: &PrecomputedCluster3d,
     construct_residues: &[Residue],
@@ -1993,7 +2147,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 &holo_ctx.resolved_3d.bound_cofactors,
                 ctx.redox_ctx,
             );
-            if let Some(res) = accept_propagated_holo_candidate_with_consensus(
+            if let Some(mut res) = accept_propagated_holo_candidate_with_consensus(
                 &holo_ctx,
                 ctx.construct_residues,
                 ctx.is_primary_apo_exp,
@@ -2001,7 +2155,20 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 gsh_guard,
                 seen_metal_pdb4s,
             ) {
-                return Some(res);
+                apply_bayesian_cofactor_posterior_gate(
+                    &mut res,
+                    &BayesianHoloGateCtx {
+                        holo_ctx: &holo_ctx,
+                        construct_residues: ctx.construct_residues,
+                        p3d_opt: Some(ctx.p3d),
+                        query_span: post_span,
+                        is_primary_apo_exp: ctx.is_primary_apo_exp,
+                    },
+                    consensus_cache,
+                );
+                if !res.verified_cofactors.is_empty() {
+                    return Some(res);
+                }
             }
         }
         None
@@ -2039,7 +2206,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 &holo_ctx.resolved_3d.bound_cofactors,
                 ctx.redox_ctx,
             );
-            if let Some(res) = accept_propagated_holo_candidate_with_consensus(
+            if let Some(mut res) = accept_propagated_holo_candidate_with_consensus(
                 &holo_ctx,
                 ctx.construct_residues,
                 ctx.is_primary_apo_exp,
@@ -2047,7 +2214,20 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 gsh_guard,
                 seen_metal_pdb4s,
             ) {
-                return Some(res);
+                apply_bayesian_cofactor_posterior_gate(
+                    &mut res,
+                    &BayesianHoloGateCtx {
+                        holo_ctx: &holo_ctx,
+                        construct_residues: ctx.construct_residues,
+                        p3d_opt: Some(ctx.p3d),
+                        query_span: post_span,
+                        is_primary_apo_exp: ctx.is_primary_apo_exp,
+                    },
+                    consensus_cache,
+                );
+                if !res.verified_cofactors.is_empty() {
+                    return Some(res);
+                }
             }
         }
         None
@@ -2075,7 +2255,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             &p3d_ctx.resolved_3d.bound_cofactors,
             redox_ctx,
         );
-        validate_holo_chain_cofactors_filtered(
+        let mut direct = validate_holo_chain_cofactors_filtered(
             p3d_ctx,
             construct_residues,
             false,
@@ -2084,7 +2264,19 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 consensus: direct_cons.as_ref(),
                 gsh_guard,
             },
-        )
+        );
+        apply_bayesian_cofactor_posterior_gate(
+            &mut direct,
+            &BayesianHoloGateCtx {
+                holo_ctx: p3d_ctx,
+                construct_residues,
+                p3d_opt,
+                query_span: direct_span,
+                is_primary_apo_exp: false,
+            },
+            consensus_cache,
+        );
+        direct
     }
 
     /// Resolves validated 3D biological cofactors and `cofactor_pocket_mask` for a chain.
