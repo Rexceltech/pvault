@@ -531,7 +531,7 @@ fn test_multi_turn_agent_exploration_and_response_size_gate() -> anyhow::Result<
     // Tiny 3-row identical-family fixture has Neff <= 1.5 -> singleton epistasis abstains cleanly!
     assert!(
         violations_payload["chains"][0]["construct_fitness"].is_null()
-            && violations_payload["diagnostics"]
+            && violations_payload["checks"]["skipped"]
                 .as_array()
                 .is_some_and(|ds| ds
                     .iter()
@@ -1179,7 +1179,7 @@ fn test_mcp_jsonrpc_resources_templates_and_schema_reads() -> anyhow::Result<()>
             .as_array()
             .unwrap()
             .len(),
-        5
+        10
     );
 
     for uri in [

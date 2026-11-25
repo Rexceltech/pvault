@@ -1532,7 +1532,7 @@ fn test_wave6_black_mould_monotonic_curves_sulfonate_escapes_and_met1_guard() {
 
     // 2. IEEE-754 f64 -> f32 17-point titration curves: L == 0 zeros + strict f64 / non-increasing f32 monotonicity
     let empty_audit = evaluate_isoelectric_buffer_audit(&[]);
-    assert_eq!(empty_audit.charge_curve_ph55_95, [0.0; 17]);
+    assert_eq!(empty_audit.charge_curve_ph55_95, Some([0.0; 17]));
     assert!(!empty_audit.in_precipitation_zone);
 
     let flz13 = parse_seq(
@@ -1548,8 +1548,9 @@ fn test_wave6_black_mould_monotonic_curves_sulfonate_escapes_and_met1_guard() {
         assert!(flz13_comp.net_charge_at_ph_f64(ph_b) < flz13_comp.net_charge_at_ph_f64(ph_a));
     }
     let flz13_buf = evaluate_isoelectric_buffer_audit(&flz13);
+    let flz13_curve = flz13_buf.charge_curve_ph55_95.expect("curve populated");
     for k in 0..16 {
-        assert!(flz13_buf.charge_curve_ph55_95[k + 1] <= flz13_buf.charge_curve_ph55_95[k]);
+        assert!(flz13_curve[k + 1] <= flz13_curve[k]);
     }
 
     // 3. Crash-checked sulfonate escape selection:

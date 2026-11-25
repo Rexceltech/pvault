@@ -558,6 +558,8 @@ fn build_audit_query<'a>(fasta_or_seq: &'a str, vault_name: &'a str) -> Construc
         dms_top_k: None,
         include_epistasis: false,
         include_rescue: false,
+        detail: pvault_audit::AuditDetailLevel::Standard,
+        include_curves: false,
         batch_construct_seqs: None,
         dms_span: None,
     }

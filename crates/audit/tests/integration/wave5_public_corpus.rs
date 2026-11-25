@@ -2,9 +2,7 @@
 //! `Neorhizobium galegae` `nifABDENQ` Nitrogenase Metalloenzyme Operon).
 
 use pvault_audit::{ConstructAuditQuery, VaultAuditExt};
-use pvault_core::biophysics::{
-    ConstructCompartmentIntent, ConstructDiagnosticSeverity, ConstructPreFlightStatus,
-};
+use pvault_core::biophysics::{ConstructCompartmentIntent, ConstructPreFlightStatus};
 use pvault_core::types::TopologyMode;
 use pvault_query::reader::VaultReader;
 use pvault_query::service::VaultService;
@@ -131,7 +129,7 @@ fn wave5_public_otsa_and_neoga_nif_abdenq_golden_guardrails() {
     q_otsa.intent = ConstructCompartmentIntent::Cytosolic;
     let rep_otsa = svc.audit_construct(&q_otsa).expect("audit OtsA");
     assert_eq!(rep_otsa.chains.len(), 2);
-    assert_eq!(rep_otsa.error_count, 0, "{:?}", rep_otsa.diagnostics);
+    assert_eq!(rep_otsa.error_count, 0, "{:?}", rep_otsa.issues);
     assert!(
         rep_otsa.chains[0]
             .protein_sol_score
@@ -140,16 +138,16 @@ fn wave5_public_otsa_and_neoga_nif_abdenq_golden_guardrails() {
         rep_otsa.chains[0].protein_sol_score
     );
     let otsa_warnings: Vec<&str> = rep_otsa
-        .diagnostics
+        .issues
         .iter()
-        .filter(|d| d.severity == ConstructDiagnosticSeverity::Warning)
+        .filter(|d| d.severity == pvault_audit::AuditIssueSeverity::Warning)
         .map(|d| d.code.as_str())
         .collect();
     assert_eq!(
         otsa_warnings,
         vec!["CYTOSOLIC_EXPRESSION_SOLUBILITY_LOW"],
         "OtsA must emit only the experimentally corroborated Protein-Sol Warning: {:?}",
-        rep_otsa.diagnostics
+        rep_otsa.issues
     );
     assert!(
         rep_otsa.info_count > 0,
@@ -165,30 +163,30 @@ fn wave5_public_otsa_and_neoga_nif_abdenq_golden_guardrails() {
     assert_eq!(
         rep_nif.error_count, 0,
         "Zero false-positive Errors on wild-type nifABDENQ: {:?}",
-        rep_nif.diagnostics
+        rep_nif.issues
     );
     // NifE (chain index 4) buried Rossmann DD beta-strand (`AAIFVYATCVPAMIGDDIV`) must NOT fire TM
     assert_eq!(rep_nif.chains[4].tm_helices, 0);
     assert!(
         !rep_nif
-            .diagnostics
+            .issues
             .iter()
             .any(|d| d.code.as_str() == "TM_IN_CYTOSOLIC"
                 || d.code.as_str() == "ULTRACONSERVED_VIOLATION"
                 || d.code.as_str() == "ENDOGENOUS_PROTEASE_CLEAVAGE_SITE"),
         "Unexpected false-positive rule on cytosolic nifABDENQ: {:?}",
-        rep_nif.diagnostics
+        rep_nif.issues
     );
     // Complex-level O2-labile Fe-S warning + per-chain cofactors on NifB (PF04055 Radical SAM,
     // INV-D2-PFAM-COFACTOR-2) and NifQ ([Mo-3Fe-4S]).
     assert!(
-        rep_nif.diagnostics.iter().any(|d| {
+        rep_nif.issues.iter().any(|d| {
             d.code.as_str() == "FE_S_CLUSTER_O2_LABILE_WARN"
-                && d.severity == ConstructDiagnosticSeverity::Warning
+                && d.severity == pvault_audit::AuditIssueSeverity::Warning
                 && d.message.contains("NifQ [Mo-3Fe-4S]")
         }),
         "Complex must emit FE_S_CLUSTER_O2_LABILE_WARN citing NifQ: {:?}",
-        rep_nif.diagnostics
+        rep_nif.issues
     );
     assert!(
         rep_nif.chains[1]
@@ -218,7 +216,7 @@ fn wave5_public_otsa_and_neoga_nif_abdenq_golden_guardrails() {
         rep_nif.chains[5].soluble_core_crop
     );
     // Fe-S nitrogenase chains must NEVER be told to switch_intent to oxidizing Secreted pathway
-    for d in &rep_nif.diagnostics {
+    for d in &rep_nif.issues {
         assert_ne!(
             d.action_kind.as_deref(),
             Some("switch_intent"),

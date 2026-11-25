@@ -6,8 +6,8 @@ use super::super::*;
 use super::fixtures::*;
 use super::motifs_metals_and_rescue::build_deep_clade_w12_test_service;
 use pvault_core::biophysics::{
-    CleavageMatureProfileDto, ConstructCompartmentIntent, ConstructDiagnosticSeverity,
-    ConstructPreFlightStatus, IsoelectricBufferAuditDto, MembraneNTermTopology, SolubleCoreCropDto,
+    CleavageMatureProfileDto, ConstructCompartmentIntent, ConstructPreFlightStatus,
+    IsoelectricBufferAuditDto, MembraneNTermTopology, SolubleCoreCropDto,
     TerminalBoundaryCapAuditDto,
 };
 use pvault_core::epistasis::MutationalEffectClass;
@@ -42,20 +42,21 @@ fn d1_1_dms_window_and_batch_fasta_never_escalate_unanchored_wt_clade_divergence
         rep_plain.status,
         ConstructPreFlightStatus::Error,
         "Baseline WT must not be Error: {:?}",
-        rep_plain.diagnostics
+        rep_plain.all_diagnostics()
     );
 
     let mut q_dms = ConstructAuditQuery::new(&wt_fasta);
     q_dms.dms_span = Some(cspan(1, 20));
     let rep_dms = svc.audit_construct(&q_dms).expect("dms wt audit");
     assert_eq!(
-        rep_dms.status, rep_plain.status,
+        rep_dms.status,
+        rep_plain.status,
         "INV-D1-DMS-PARENT-1: adding dms_span must not escalate unanchored WT status: {:?}",
-        rep_dms.diagnostics
+        rep_dms.all_diagnostics()
     );
     assert!(
         !rep_dms
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "ULTRACONSERVED_VIOLATION"),
         "Unanchored dms_span must not emit ULTRACONSERVED_VIOLATION"
@@ -75,7 +76,7 @@ fn d1_1_dms_window_and_batch_fasta_never_escalate_unanchored_wt_clade_divergence
     );
     assert!(
         rep_plain
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "EPISTASIS_FITNESS_SKIPPED"),
         "Unanchored non-destabilizing ortholog must emit EPISTASIS_FITNESS_SKIPPED"
@@ -95,19 +96,19 @@ fn d1_2_internal_stop_ambiguous_residues_and_alignment_gaps_diagnostics() {
     assert_eq!(seq_ascii, "MKLXBZU");
 
     let stop_diag = parsed
-        .diagnostics
+        .issues
         .iter()
         .find(|d| d.code.as_str() == "INTERNAL_STOP_CODON")
         .expect("internal stop codon diagnostic");
-    assert_eq!(stop_diag.severity, ConstructDiagnosticSeverity::Error);
+    assert_eq!(stop_diag.severity, crate::AuditIssueSeverity::Error);
     assert_eq!(stop_diag.span, Some(cspan(3, 3)));
 
     let amb_diag = parsed
-        .diagnostics
+        .issues
         .iter()
         .find(|d| d.code.as_str() == "AMBIGUOUS_RESIDUE_DETECTED")
         .expect("ambiguous residue diagnostic");
-    assert_eq!(amb_diag.severity, ConstructDiagnosticSeverity::Warning);
+    assert_eq!(amb_diag.severity, crate::AuditIssueSeverity::Warning);
     assert_eq!(amb_diag.span, Some(cspan(4, 4)));
     assert!(
         amb_diag.message.contains("(X/B/Z)"),
@@ -116,18 +117,18 @@ fn d1_2_internal_stop_ambiguous_residues_and_alignment_gaps_diagnostics() {
     );
 
     let gap_diag = parsed
-        .diagnostics
+        .issues
         .iter()
         .find(|d| d.code.as_str() == "ALIGNMENT_GAPS_STRIPPED")
         .expect("alignment gaps diagnostic");
-    assert_eq!(gap_diag.severity, ConstructDiagnosticSeverity::Info);
+    assert_eq!(gap_diag.severity, crate::AuditIssueSeverity::Info);
 
     // Trailing '*' only -> zero INTERNAL_STOP_CODON
     let trailing_only = parse_audit_chains_tolerant(">q2\nMKLAVW*");
     assert_eq!(trailing_only.chains.len(), 1);
     assert!(
         !trailing_only
-            .diagnostics
+            .issues
             .iter()
             .any(|d| d.code.as_str() == "INTERNAL_STOP_CODON")
     );
@@ -137,10 +138,10 @@ fn d1_2_internal_stop_ambiguous_residues_and_alignment_gaps_diagnostics() {
     assert!(all_empty.chains.is_empty());
     assert!(
         all_empty
-            .diagnostics
+            .issues
             .iter()
             .any(|d| d.code.as_str() == "EMPTY_SEQUENCE"
-                && d.severity == ConstructDiagnosticSeverity::Error)
+                && d.severity == crate::AuditIssueSeverity::Error)
     );
 }
 
@@ -293,12 +294,12 @@ fn d1_4_exact_member_anchoring_u_to_x_and_his_tev_curated_sp_frame_safety() -> a
     );
     assert!(
         rep_tagged
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "MISORDERED_TAG_BEFORE_SIGNAL_PEPTIDE"),
         "NTermCassetteShifted frame must preserve MISORDERED_TAG_BEFORE_SIGNAL_PEPTIDE: {:?}",
         rep_tagged
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .map(|d| d.code.as_str())
             .collect::<Vec<_>>()
@@ -431,7 +432,8 @@ fn d1_8_auto_cropped_core_with_cap_defect_omits_self_contradictory_warning_and_f
         matched_seq_id: None,
         cluster_id: None,
         family_name: None,
-        neff: 10.0,
+        primary_template: None,
+        neff: Some(10.0),
         homolog_count: 10,
         has_signal_peptide: false,
         signal_peptide_provenance: None,
@@ -439,11 +441,11 @@ fn d1_8_auto_cropped_core_with_cap_defect_omits_self_contradictory_warning_and_f
         tm_helices: 0,
         coiled_coils: 0,
         longest_idr: 0,
-        max_hydro_19: 0.5,
-        gravy: 0.0,
+        max_hydro_19: Some(0.5),
+        gravy: Some(0.0),
         cys_count: 6,
-        aliphatic_index: 80.0,
-        net_charge_ph74: -2.0,
+        aliphatic_index: Some(80.0),
+        net_charge_ph74: Some(-2.0),
         protein_sol_score: None,
         status: ConstructPreFlightStatus::Pass,
         liability_motifs: Vec::new(),

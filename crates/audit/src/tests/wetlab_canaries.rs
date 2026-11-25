@@ -128,13 +128,13 @@ fn canary_p0_5_misordered_tags_and_fusions_before_signal_peptide_vs_valid_sp_bef
         let rep = svc.audit_construct(&q).expect("audit misordered");
 
         let misordered = rep
-            .diagnostics
-            .iter()
+            .all_diagnostics()
+            .into_iter()
             .find(|d| d.code == AuditDiagnosticCode::MisorderedTagBeforeSignalPeptide)
             .unwrap_or_else(|| {
                 panic!(
                     "{label} must emit MISORDERED_TAG_BEFORE_SIGNAL_PEPTIDE, got: {:?}",
-                    rep.diagnostics
+                    rep.all_diagnostics()
                         .iter()
                         .map(|d| (d.code, d.severity))
                         .collect::<Vec<_>>()
@@ -142,7 +142,7 @@ fn canary_p0_5_misordered_tags_and_fusions_before_signal_peptide_vs_valid_sp_bef
             });
         assert_eq!(misordered.severity, ConstructDiagnosticSeverity::Warning);
         assert!(
-            !rep.diagnostics
+            !rep.all_diagnostics()
                 .iter()
                 .any(|d| d.code == AuditDiagnosticCode::CleavableTagDetected),
             "{label} must NOT emit contradictory CLEAVABLE_TAG_DETECTED"
@@ -174,7 +174,7 @@ fn canary_p0_5_misordered_tags_and_fusions_before_signal_peptide_vs_valid_sp_bef
     q_valid.intent = ConstructCompartmentIntent::Secreted;
     let rep_valid = svc.audit_construct(&q_valid).expect("audit valid sp-tag");
     assert!(
-        rep_valid.diagnostics.iter().any(|d| {
+        rep_valid.all_diagnostics().iter().any(|d| {
             d.code == AuditDiagnosticCode::SignalPeptideDetected
                 && d.severity == ConstructDiagnosticSeverity::Pass
         }),
@@ -182,7 +182,7 @@ fn canary_p0_5_misordered_tags_and_fusions_before_signal_peptide_vs_valid_sp_bef
     );
     assert!(
         !rep_valid
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code == AuditDiagnosticCode::MisorderedTagBeforeSignalPeptide),
         "Valid SP-His6-Lysozyme must NOT emit MISORDERED_TAG_BEFORE_SIGNAL_PEPTIDE"
@@ -211,8 +211,8 @@ fn canary_p1_4_blocked_protease_cleavage_site_p1_prime_pro_and_negative_controls
         "TEV recognition core ENLYFQ must span 14..=19 (P1' Pro is pos 20)"
     );
     let diag = rep_blocked
-        .diagnostics
-        .iter()
+        .all_diagnostics()
+        .into_iter()
         .find(|d| d.code == AuditDiagnosticCode::BlockedProteaseCleavageSite)
         .expect("must emit BLOCKED_PROTEASE_CLEAVAGE_SITE");
     assert_eq!(diag.severity, ConstructDiagnosticSeverity::Warning);
@@ -231,7 +231,7 @@ fn canary_p1_4_blocked_protease_cleavage_site_p1_prime_pro_and_negative_controls
     );
     assert!(
         !rep_blocked
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code == AuditDiagnosticCode::RetainedAffinityTagDetected),
         "Blocked cleavage must not double-warn with RETAINED_AFFINITY_TAG_DETECTED"
@@ -245,7 +245,7 @@ fn canary_p1_4_blocked_protease_cleavage_site_p1_prime_pro_and_negative_controls
     assert!(rep_clear.chains[0].cp().blocked_protease_sites.is_empty());
     assert!(
         !rep_clear
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code == AuditDiagnosticCode::BlockedProteaseCleavageSite)
     );
@@ -270,7 +270,7 @@ fn canary_p1_4_blocked_protease_cleavage_site_p1_prime_pro_and_negative_controls
     );
     assert!(
         !rep_internal
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code == AuditDiagnosticCode::BlockedProteaseCleavageSite)
     );
@@ -327,8 +327,8 @@ fn canary_p2_8_flag_tag_atomic_span_excludes_enterokinase_and_preserves_target_n
         "Enterokinase core DDDDK must span 2..=6 (P1' Pro is pos 7)"
     );
     let ek_diag = rep_ek
-        .diagnostics
-        .iter()
+        .all_diagnostics()
+        .into_iter()
         .find(|d| d.code == AuditDiagnosticCode::BlockedProteaseCleavageSite)
         .expect("MDDDDK|P must emit BLOCKED_PROTEASE_CLEAVAGE_SITE");
     assert!(
@@ -348,8 +348,8 @@ fn canary_p1_5_missing_signal_peptide_in_secreted_info_and_cropped_sp_suppressio
     q_sec.intent = ConstructCompartmentIntent::Secreted;
     let rep_sec = svc.audit_construct(&q_sec).expect("audit scfv secreted");
     let missing_sp = rep_sec
-        .diagnostics
-        .iter()
+        .all_diagnostics()
+        .into_iter()
         .find(|d| d.code == AuditDiagnosticCode::MissingSignalPeptideInSecreted)
         .expect("Secreted mature scFv must emit MISSING_SIGNAL_PEPTIDE_IN_SECRETED");
     assert_eq!(missing_sp.severity, ConstructDiagnosticSeverity::Info);
@@ -360,7 +360,7 @@ fn canary_p1_5_missing_signal_peptide_in_secreted_info_and_cropped_sp_suppressio
         .expect("audit scfv cytosolic");
     assert!(
         !rep_cyto
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code == AuditDiagnosticCode::MissingSignalPeptideInSecreted)
     );
@@ -493,11 +493,16 @@ fn canary_p0_6_homomer_symmetry_mixed_headers_and_hetero_fusion_separation() {
 
     assert_eq!(rep_ab.chains[0].identical_to_chain_id, None);
     assert_eq!(rep_ab.chains[1].identical_to_chain_id, Some(1));
+    assert!(rep_ab.chains[1].surface_audit.is_none());
+    assert!(rep_ab.chains[1].recommended_variants.is_empty());
     assert_eq!(
         rep_ab.chains[0].surface_audit,
-        rep_ab.chains[1].surface_audit
+        rep_ab.resolve_chain(2).expect("resolve #2").surface_audit
     );
-    assert_eq!(rep_ab.chains[0].cofactors, rep_ab.chains[1].cofactors);
+    assert_eq!(
+        rep_ab.chains[0].cofactors,
+        rep_ab.resolve_chain(2).expect("resolve #2").cofactors
+    );
     assert_eq!(
         rep_ab.chains[0].surface_audit,
         rep_ba.chains[0].surface_audit
@@ -505,37 +510,29 @@ fn canary_p0_6_homomer_symmetry_mixed_headers_and_hetero_fusion_separation() {
     assert_eq!(rep_ab.chains[0].cofactors, rep_ba.chains[0].cofactors);
     assert_eq!(
         rep_ab.chains[0].recommended_variants.len(),
-        rep_ab.chains[1].recommended_variants.len()
+        rep_ba.chains[0].recommended_variants.len()
     );
-    for (v0, v1) in rep_ab.chains[0]
-        .recommended_variants
-        .iter()
-        .zip(&rep_ab.chains[1].recommended_variants)
-    {
-        assert_eq!(v0.variant_id, v1.variant_id);
-        assert_eq!(v0.sequence, v1.sequence);
-        assert_eq!(v0.mutations_applied, v1.mutations_applied);
-        assert!(
-            v1.fasta_snippet.starts_with(">12AS_A|"),
-            "Copy FASTA snippet header must be restamped to copy header: {}",
-            v1.fasta_snippet
-        );
-    }
 
     let fasta_a2b2 = format!(">A1\n{seq_a}\n>B1\n{seq_b}\n>A2\n{seq_a}\n>B2\n{seq_b}\n");
     let rep_a2b2 = svc
         .audit_construct(&ConstructAuditQuery::new(&fasta_a2b2))
         .expect("a2b2");
+    assert_eq!(rep_a2b2.chains[2].identical_to_chain_id, Some(1));
+    assert_eq!(rep_a2b2.chains[3].identical_to_chain_id, Some(2));
     assert_eq!(
         rep_a2b2.chains[0].surface_audit,
-        rep_a2b2.chains[2].surface_audit
+        rep_a2b2
+            .resolve_chain(3)
+            .expect("resolve chain #3")
+            .surface_audit
     );
     assert_eq!(
         rep_a2b2.chains[1].surface_audit,
-        rep_a2b2.chains[3].surface_audit
+        rep_a2b2
+            .resolve_chain(4)
+            .expect("resolve chain #4")
+            .surface_audit
     );
-    assert_eq!(rep_a2b2.chains[2].identical_to_chain_id, Some(1));
-    assert_eq!(rep_a2b2.chains[3].identical_to_chain_id, Some(2));
 
     let fasta_het_fusion = format!(">MBP_A\n{BUILTIN_MBP_PREFIX}{seq_a}\n>BARE_A\n{seq_a}\n");
     let rep_hf = svc
@@ -642,7 +639,10 @@ fn canary_p2_4_cropped_variant_mutations_strictly_full_expressed_1based() {
             );
             let local_idx = p - 26;
             assert_eq!(
-                var.sequence.as_bytes()[local_idx],
+                var.sequence
+                    .as_deref()
+                    .expect("variant sequence")
+                    .as_bytes()[local_idx],
                 m.alt.to_ascii_upper(),
                 "{vid} mutation {m} alt must match cropped sequence[{local_idx}]"
             );
@@ -774,8 +774,8 @@ fn canary_p0_1_template_bit_score_floor_and_no_spurious_multimer_cocomplex() {
         "P0-1: unrelated P53+GFP+SYUA must never hallucinate a shared co-complex"
     );
     let mono_p53_codes: std::collections::BTreeSet<AuditDiagnosticCode> = mono_rep
-        .diagnostics
-        .iter()
+        .all_diagnostics()
+        .into_iter()
         .filter(|d| {
             d.chain_id == Some(1)
                 && matches!(
@@ -786,8 +786,8 @@ fn canary_p0_1_template_bit_score_floor_and_no_spurious_multimer_cocomplex() {
         .map(|d| d.code)
         .collect();
     let multi_p53_codes: std::collections::BTreeSet<AuditDiagnosticCode> = multi_rep
-        .diagnostics
-        .iter()
+        .all_diagnostics()
+        .into_iter()
         .filter(|d| {
             d.chain_id == Some(1)
                 && matches!(
@@ -858,9 +858,7 @@ fn canary_p0_2_and_p1_2_fitness_lockstep_and_wt_conservative_demotion() {
         "P0-2: pinned cluster_id on H=0.00 knockout must lockstep effect_class to Destabilizing"
     );
     let fit_diag = rep_anchored
-        .diagnostics
-        .iter()
-        .find(|d| d.code == AuditDiagnosticCode::EvolutionaryFitnessDestabilizing)
+        .all_diagnostics().into_iter().find(|d| d.code == AuditDiagnosticCode::EvolutionaryFitnessDestabilizing)
         .expect(
             "P0-2: pinned cluster_id on H=0.00 knockout must emit EVOLUTIONARY_FITNESS_DESTABILIZING",
         );
@@ -880,13 +878,13 @@ fn canary_p0_2_and_p1_2_fitness_lockstep_and_wt_conservative_demotion() {
         .expect("unanchored V11M");
     assert!(
         !rep_cons
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code == AuditDiagnosticCode::ConservedColumnViolation),
         "P1-2: unanchored conservative BLOSUM62>0 substitution V11M must NOT emit Warning CONSERVED_COLUMN_VIOLATION"
     );
     assert!(
-        rep_cons.diagnostics.iter().any(|d| {
+        rep_cons.all_diagnostics().iter().any(|d| {
             d.code == AuditDiagnosticCode::ConservedCladeDivergenceInfo
                 && d.severity == ConstructDiagnosticSeverity::Info
         }),
@@ -1140,12 +1138,12 @@ fn canary_p1_1_and_p1_3_chimeric_pv3dref1_cofactor_and_terminus_cap_isolation() 
     );
     assert!(
         !rep_full
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code == AuditDiagnosticCode::TerminalBoundaryCap),
         "P1-3: chimeric fusion overhang helix must suppress false TERMINAL_BOUNDARY_CAP: {:?}",
         rep_full
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .map(|d| (d.code, &d.message))
             .collect::<Vec<_>>()
@@ -1161,7 +1159,7 @@ fn canary_p1_1_and_p1_3_chimeric_pv3dref1_cofactor_and_terminus_cap_isolation() 
         .expect("audit truncated query");
     assert!(
         rep_trunc
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code == AuditDiagnosticCode::TerminalBoundaryCap),
         "P1-3: genuine intra-domain helix truncation inside P42212 must still fire TERMINAL_BOUNDARY_CAP"
@@ -1250,7 +1248,7 @@ fn canary_p1_6_p2_2_p2_6_p2_7_m_dna_putative_pocket_synthetic_linker_and_ultra_s
         .expect("audit M-DNA");
     assert!(
         rep_dna
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code == AuditDiagnosticCode::NucleotideLikeSequence
                 && d.severity == ConstructDiagnosticSeverity::Error),
@@ -1293,14 +1291,14 @@ fn canary_p1_6_p2_2_p2_6_p2_7_m_dna_putative_pocket_synthetic_linker_and_ultra_s
         .expect("audit pure linker");
     assert!(
         !rep_linker
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code == AuditDiagnosticCode::InterDomainLinkerLiability),
         "P2-6: pure M(GGGGS)x20 linker must NOT emit INTER_DOMAIN_LINKER_LIABILITY"
     );
     assert!(
         rep_linker
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code == AuditDiagnosticCode::InterDomainLinkerSkipped),
         "P2-6: pure M(GGGGS)x20 linker must emit INTER_DOMAIN_LINKER_SKIPPED"
@@ -1312,14 +1310,14 @@ fn canary_p1_6_p2_2_p2_6_p2_7_m_dna_putative_pocket_synthetic_linker_and_ultra_s
         .audit_construct(&ConstructAuditQuery::new(">PEPTIDE7\nMDYKDDD\n"))
         .expect("audit 7-aa peptide");
     let short_diag = rep_short
-        .diagnostics
-        .iter()
+        .all_diagnostics()
+        .into_iter()
         .find(|d| d.code == AuditDiagnosticCode::TooShortPeptide)
         .expect("P2-7: 7-aa peptide must emit TOO_SHORT_PEPTIDE");
     assert_eq!(short_diag.severity, ConstructDiagnosticSeverity::Warning);
     assert!(
         !rep_short
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code == AuditDiagnosticCode::TmInCytosolic
                 || d.code == AuditDiagnosticCode::BufferSolubilityPh74Pass),
@@ -1331,14 +1329,14 @@ fn canary_p1_6_p2_2_p2_6_p2_7_m_dna_putative_pocket_synthetic_linker_and_ultra_s
         .expect("audit 7-aa ambiguous");
     assert!(
         rep_ambig_short
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code == AuditDiagnosticCode::AmbiguousResidueSequence),
         "P2-7 precedence: XXXXXXX must emit AMBIGUOUS_RESIDUE_SEQUENCE"
     );
     assert!(
         !rep_ambig_short
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code == AuditDiagnosticCode::TooShortPeptide),
         "P2-7 precedence: AmbiguousResidueSequence must supersede TooShortPeptide"

@@ -88,7 +88,9 @@ pub struct DsspTerminalCutEvidence {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct TerminalBoundaryCapAuditDto {
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
     pub cuts_structured_element: bool,
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
     pub hydrophobic_overhang: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapped_span: Option<ConstructSpan1>,

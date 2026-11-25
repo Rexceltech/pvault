@@ -992,12 +992,14 @@ fn test_binary_non_titratable_cys_masking_updates_both_pi_and_alkaline_titration
         masked.active_pi
     );
     // Knot 12 = pH 8.50, knot 16 = pH 9.50: masked curve must stay significantly more positive
+    let masked_curve = masked.charge_curve_ph55_95.expect("masked curve");
+    let unmasked_curve = unmasked.charge_curve_ph55_95.expect("unmasked curve");
     assert!(
-        masked.charge_curve_ph55_95[12] > unmasked.charge_curve_ph55_95[12] + 0.8,
+        masked_curve[12] > unmasked_curve[12] + 0.8,
         "pH 8.50 curve knot must exclude masked Cys thiolate deprotonation"
     );
     assert!(
-        masked.charge_curve_ph55_95[16] > unmasked.charge_curve_ph55_95[16] + 2.5,
+        masked_curve[16] > unmasked_curve[16] + 2.5,
         "pH 9.50 curve knot must exclude masked Cys thiolate deprotonation"
     );
 

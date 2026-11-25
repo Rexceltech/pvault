@@ -431,12 +431,12 @@ fn wave2a_chimera_top32_saturation_pass2_discovers_domain_b_composite_3d_zn_and_
     assert_eq!(surf.projected_domains[0].template_accession, "1DMA_A");
     assert_eq!(surf.projected_domains[1].template_accession, "2CAH_A");
     assert!(
-        rep.diagnostics.iter().any(|d| {
+        rep.all_diagnostics().iter().any(|d| {
             d.code.as_str() == "MULTIDOMAIN_COMPOSITE_3D_PROJECTION"
                 && d.severity == ConstructDiagnosticSeverity::Info
         }),
         "expected MULTIDOMAIN_COMPOSITE_3D_PROJECTION diagnostic: {:?}",
-        rep.diagnostics
+        rep.all_diagnostics()
     );
     assert!(
         ch.cofactors

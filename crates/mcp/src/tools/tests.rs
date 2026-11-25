@@ -98,6 +98,8 @@ const EXPECTED_TOOL_SCHEMAS: &[(&str, &[&str])] = &[
             "include_epistasis",
             "include_rescue",
             "intent",
+            "detail",
+            "include_curves",
             "max_active_cols",
             "top_k",
         ],
@@ -337,10 +339,10 @@ fn build_rm43_mcp_test_server() -> anyhow::Result<(
 
 #[test]
 fn test_rm43_evaluate_construct_batch_and_dms_mcp_inv_5_1_frame_budget() -> anyhow::Result<()> {
-    use crate::compaction::fit_tool_call_response;
+    use crate::compaction::wrap_lossless_tool_call_response;
     use serde_json::json;
 
-    let (tmp, mcp) = build_rm43_mcp_test_server()?;
+    let (tmp, mut mcp) = build_rm43_mcp_test_server()?;
     let export_file = tmp.path().join("full_landscape.json");
     let batch_128: Vec<String> = (0..128)
         .map(|i| {
@@ -365,26 +367,18 @@ fn test_rm43_evaluate_construct_batch_and_dms_mcp_inv_5_1_frame_budget() -> anyh
     });
 
     let payload = mcp.tool_evaluate_construct_for_id(&args, &uuid_id)?;
-    assert_eq!(payload["batch_evaluated_count"].as_u64(), Some(128));
-    assert!(payload["batch_leaderboard"].as_array().is_some());
+    // 128-candidate batch + 380-entry DMS window exceeds 24 KiB -> lossless < 8 KiB Executive Summary + report_path + @a_xxxx handle!
+    assert_eq!(
+        payload["summary_reason"].as_str(),
+        Some("payload_exceeded_budget")
+    );
+    assert!(payload["report_path"].as_str().is_some());
+    assert!(payload["report_bytes"].as_u64().unwrap_or(0) > 24_576);
     assert!(
-        payload["chains"][0]["construct_rescue"]
-            .get("n_degron_audit")
-            .is_none(),
-        "duplicate construct_rescue.n_degron_audit must be omitted on MCP wire"
+        payload["report_handle"]
+            .as_str()
+            .is_some_and(|h| h.starts_with("a_"))
     );
-    assert_eq!(
-        payload["chains"][0]["cleavage_profile"]["mature_n_degron"]["first_residue"].as_str(),
-        Some("M")
-    );
-    assert_eq!(
-        payload["chains"][0]["cleavage_profile"]["mature_n_degron"]["penultimate_residue"].as_str(),
-        Some("W")
-    );
-    assert!(payload["dms_window"]["top_single_mutants"].is_array());
-    assert!(payload["dms_window"]["top_double_mutants"].is_array());
-    assert!(payload["exported_path"].as_str().is_some());
-    assert!(payload["exported_bytes"].as_u64().unwrap_or(0) > 0);
     assert!(export_file.exists());
 
     let exported_val: serde_json::Value = serde_json::from_slice(&std::fs::read(&export_file)?)?;
@@ -399,14 +393,39 @@ fn test_rm43_evaluate_construct_batch_and_dms_mcp_inv_5_1_frame_budget() -> anyh
         Some(20 * 19),
     );
     assert!(
+        exported_val["chains"][0]["construct_rescue"]
+            .get("n_degron_audit")
+            .is_none(),
+        "duplicate construct_rescue.n_degron_audit must be omitted on wire"
+    );
+    assert_eq!(
+        exported_val["chains"][0]["cleavage_profile"]["mature_n_degron"]["first_residue"].as_str(),
+        Some("M")
+    );
+    assert_eq!(
+        exported_val["chains"][0]["cleavage_profile"]["mature_n_degron"]["penultimate_residue"]
+            .as_str(),
+        Some("W")
+    );
+    assert!(
         exported_val["chains"][0]["epistasis"]["top_couplings"]
             .as_array()
             .is_some_and(|arr| arr.len() <= 4),
         "top_k=4 must remain decoupled from full DMS export"
     );
 
-    let rpc_frame = fit_tool_call_response(uuid_id, payload)?;
-    assert!(rpc_frame.len() < MAX_MCP_RESPONSE_BYTES);
+    let rpc_frame = wrap_lossless_tool_call_response(
+        uuid_id,
+        payload,
+        crate::MAX_MCP_AUDIT_SUMMARY_BYTES.saturating_sub(1),
+    )?
+    .expect("Executive Summary must fit strictly under MAX_MCP_AUDIT_SUMMARY_BYTES");
+    assert!(
+        rpc_frame.len() < crate::MAX_MCP_AUDIT_SUMMARY_BYTES,
+        "Executive Summary frame ({} B) must stay < {} B",
+        rpc_frame.len(),
+        crate::MAX_MCP_AUDIT_SUMMARY_BYTES
+    );
     let rpc_parsed: serde_json::Value = serde_json::from_str(&rpc_frame)?;
     assert!(
         rpc_parsed["result"]["structuredContent"]["truncated"]
@@ -418,41 +437,29 @@ fn test_rm43_evaluate_construct_batch_and_dms_mcp_inv_5_1_frame_budget() -> anyh
         .as_str()
         .expect("inner content text");
     let inner_json: serde_json::Value = serde_json::from_str(inner_text)?;
-    assert!(
-        !inner_json["batch_leaderboard"]
-            .as_array()
-            .expect("batch_leaderboard array")
-            .is_empty()
+    assert_eq!(
+        inner_json["summary_reason"].as_str(),
+        Some("payload_exceeded_budget")
     );
-    assert!(
-        !inner_json["dms_window"]["top_single_mutants"]
-            .as_array()
-            .expect("top_single_mutants array")
-            .is_empty()
-    );
+    assert_eq!(inner_json["chain_count"].as_u64(), Some(1));
     Ok(())
 }
 
 #[test]
 fn test_wave2_mcp_evaluate_construct_tm_offending_span_and_intent_parity() -> anyhow::Result<()> {
-    use crate::McpServer;
-    use crate::compaction::fit_tool_call_response;
+    use crate::{McpServer, compaction::wrap_lossless_tool_call_response};
     use pvault_core::types::TopologyMode;
-    use pvault_storage::backend::LocalMmapStorage;
-    use pvault_storage::reader::VaultReader;
-    use pvault_storage::writer::VaultWriter;
+    use pvault_storage::{backend::LocalMmapStorage, reader::VaultReader, writer::VaultWriter};
     use pvault_test_utils::parse_stockholm_stream;
     use serde_json::json;
-    use std::fmt::Write as _;
-    use std::io::Cursor;
+    use std::{fmt::Write as _, io::Cursor};
 
     // SP (1..=29) + folded soluble domain (30..=144) + TM helix + cytosolic tail
     let wt_seq = concat!(
         "MRMSVGLSLLLPLSGRTFLLLLSVVMAQS",
         "HWPSEPSEAVRDWENQLEASMHSVLSDLHEAVPTVVGIPDGTAVVGRSFRVTIPTDLIASSGD",
         "IIKVSAAGKEALPSWLHWDSQSHTLEGLPLDTDKGVHYISVSATRLGANGS",
-        "VIPAVVVAAILLIAGIIAMICYR",
-        "KKRKGKLTLE"
+        "VIPAVVVAAILLIAGIIAMICYRKKRKGKLTLE"
     );
     let mut sto = format!("# STOCKHOLM 1.0\n#=GF ID McpWave2\n#=GF AC PF90046.1\nM00 {wt_seq}\n");
     for i in 1..8 {
@@ -467,7 +474,7 @@ fn test_wave2_mcp_evaluate_construct_tm_offending_span_and_intent_parity() -> an
     writer.finish(&vault_path)?;
 
     let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
-    let mcp = McpServer::new(reader);
+    let mut mcp = McpServer::new(reader);
 
     for intent in ["cytosolic", "secreted", "membrane"] {
         let payload = mcp.tool_evaluate_construct(&json!({
@@ -482,37 +489,30 @@ fn test_wave2_mcp_evaluate_construct_tm_offending_span_and_intent_parity() -> an
             } else {
                 "TM_ANCHOR_IN_SECRETED"
             };
-            let diags = payload["diagnostics"]
-                .as_array()
-                .expect("diagnostics array");
-            let tm_diag = diags
+            let issues = payload["issues"].as_array().expect("issues array");
+            let tm_diag = issues
                 .iter()
                 .find(|d| d["code"].as_str() == Some(expected_tm_code))
                 .expect("expected canonical TM diagnostic code");
-            let span = &tm_diag["span"];
-            let s0 = span["start"].as_u64().expect("start");
-            let s1 = span["end"].as_u64().expect("end");
-            assert!(
-                s0 >= 130 && s1 <= 170 && s0 <= s1,
-                "TM_HELIX_SOLUBLE_MISMATCH span must identify offending TM helix, got {span}"
+            let (s0, s1) = (
+                tm_diag["span"]["start"].as_u64().expect("start"),
+                tm_diag["span"]["end"].as_u64().expect("end"),
             );
+            assert!(s0 >= 130 && s1 <= 170 && s0 <= s1, "bad TM span: {tm_diag}");
             let crop_obj = &payload["chains"][0]["soluble_core_crop"];
-            let crop_end = crop_obj["recommended_span"]["end"].as_u64().expect("end");
             if intent == "secreted" {
+                let crop_end = crop_obj["recommended_span"]["end"].as_u64().expect("end");
                 assert!(s0 > crop_end, "TM span [{s0}, {s1}] must follow {crop_end}");
                 assert_eq!(
                     tm_diag["action_payload"].as_str(),
                     Some(format!("1:{crop_end}").as_str())
                 );
             } else {
-                // Short-tail Type-I receptor abstains under Cytosolic intent rather than leaking ectodomain.
-                assert_eq!(
-                    crop_obj["crop_applied"].as_bool(),
-                    Some(false),
-                    "{crop_obj}"
-                );
+                assert!(!crop_obj["crop_applied"].as_bool().unwrap_or(false));
                 assert!(
-                    diags
+                    payload["checks"]["skipped"]
+                        .as_array()
+                        .expect("checks.skipped")
                         .iter()
                         .any(|d| d["code"].as_str() == Some("SOLUBLE_CORE_CROP_SKIPPED"))
                 );
@@ -521,9 +521,7 @@ fn test_wave2_mcp_evaluate_construct_tm_offending_span_and_intent_parity() -> an
         if intent == "secreted" || intent == "membrane" {
             let out_path = tmp.path().join(format!("wave2_{intent}.json"));
             let stage_a = mcp.tool_evaluate_construct(&json!({
-                "cluster_id": 0,
-                "construct_seq": wt_seq,
-                "intent": intent,
+                "cluster_id": 0, "construct_seq": wt_seq, "intent": intent,
                 "output_path": out_path.to_string_lossy(),
             }))?;
             let exported: serde_json::Value = serde_json::from_slice(&std::fs::read(&out_path)?)?;
@@ -531,11 +529,21 @@ fn test_wave2_mcp_evaluate_construct_tm_offending_span_and_intent_parity() -> an
                 exported["chains"][0]["cleavage_profile"]["mature_span"]["start"].as_u64(),
                 Some(28)
             );
-            let stage_a_frame = fit_tool_call_response(json!(2), stage_a)?;
-            assert!(stage_a_frame.len() < MAX_MCP_RESPONSE_BYTES);
+            let f = wrap_lossless_tool_call_response(
+                json!(2),
+                stage_a,
+                crate::MAX_MCP_CONSTRUCT_AUDIT_BYTES,
+            )?
+            .expect("fits <= 24 KiB");
+            assert!(f.len() <= crate::MAX_MCP_CONSTRUCT_AUDIT_BYTES);
         }
-        let rpc_frame = fit_tool_call_response(json!(1), payload)?;
-        assert!(rpc_frame.len() < MAX_MCP_RESPONSE_BYTES);
+        let f = wrap_lossless_tool_call_response(
+            json!(1),
+            payload,
+            crate::MAX_MCP_CONSTRUCT_AUDIT_BYTES,
+        )?
+        .expect("fits <= 24 KiB");
+        assert!(f.len() <= crate::MAX_MCP_CONSTRUCT_AUDIT_BYTES);
     }
     Ok(())
 }
@@ -608,9 +616,10 @@ fn test_evaluate_construct_eight_chain_multimer_inv_5_1() -> anyhow::Result<()> 
         }),
     })?;
     assert!(
-        multimer_rpc.len() < MAX_MCP_RESPONSE_BYTES,
-        "8-chain multimer JSON-RPC frame ({}) must be strictly < {MAX_MCP_RESPONSE_BYTES}",
-        multimer_rpc.len()
+        multimer_rpc.len() <= crate::MAX_MCP_CONSTRUCT_AUDIT_BYTES,
+        "8-chain multimer JSON-RPC frame ({}) must be <= {}",
+        multimer_rpc.len(),
+        crate::MAX_MCP_CONSTRUCT_AUDIT_BYTES
     );
     let rpc_val: serde_json::Value = serde_json::from_str(&multimer_rpc)?;
     assert!(
@@ -624,24 +633,23 @@ fn test_evaluate_construct_eight_chain_multimer_inv_5_1() -> anyhow::Result<()> 
             .as_str()
             .expect("content[0].text"),
     )?;
+    // Homomer duplicate compression keeps all 8 chains intact (6 duplicate stubs + 2 canonical)
+    // comfortably under the 24 KiB untouched cutoff!
+    assert_eq!(inline_json["chains"].as_array().map(Vec::len), Some(8));
     assert_eq!(
-        inline_json["chains"].as_array().map(Vec::len),
-        Some(8),
-        "Under 16 KiB INV-5.1 ceiling, 8-chain multimer with rescue+epistasis retains all 8 chains + scalar buffer fields in Stage 2 without Stage 4 chain truncation"
+        inline_json["chains"][2]["identical_to_chain_id"].as_u64(),
+        Some(1)
+    );
+    assert_eq!(
+        inline_json["chains"][3]["identical_to_chain_id"].as_u64(),
+        Some(2)
     );
     assert!(inline_json["chains"][0]["buffer_audit"]["charge_epps_ph85"].is_number());
     let full_disk: serde_json::Value = serde_json::from_slice(&std::fs::read(&multimer_out)?)?;
     assert_eq!(full_disk["chains"].as_array().map(Vec::len), Some(8));
-    assert_eq!(
-        full_disk["chains"][0]["buffer_audit"]["charge_curve_ph55_95"]
-            .as_array()
-            .map(Vec::len),
-        Some(17)
-    );
 
-    // Default 6-chain homomer pre-flight retains all 6 chains + scalar buffer metrics and
-    // untruncated diagnostics in Stage 1 (stripping bulk `charge_curve_ph55_95` floats first,
-    // `INV-MCP-WIRE-PRIORITY-7`).
+    // Default 6-chain homomer pre-flight retains all 6 chains with homomer stub compression
+    // and omits bulk charge_curve_ph55_95 unless include_curves=true.
     let mut fasta_6 = String::new();
     for idx in 0..6 {
         let _ = writeln!(fasta_6, ">subunit_{idx}\nMKVLWALLVTFLAGACDEFGHIKL");
@@ -651,20 +659,24 @@ fn test_evaluate_construct_eight_chain_multimer_inv_5_1() -> anyhow::Result<()> 
         &json!({ "fasta_query": fasta_6 }),
     )?;
     assert_eq!(inline_6["chains"].as_array().map(Vec::len), Some(6));
+    assert_eq!(
+        inline_6["chains"][1]["identical_to_chain_id"].as_u64(),
+        Some(1)
+    );
     assert!(inline_6["chains"][0]["buffer_audit"]["charge_epps_ph85"].is_number());
     assert!(
         inline_6["chains"][0]["buffer_audit"]
             .get("charge_curve_ph55_95")
             .is_none(),
-        "Stage 1 must strip bulk charge_curve_ph55_95 before truncating diagnostics"
+        "Default MCP wire must omit bulk charge_curve_ph55_95 unless include_curves=true"
     );
     assert!(
-        inline_6["diagnostics"]
+        inline_6["issues"]
             .as_array()
-            .expect("diagnostics")
+            .expect("issues")
             .iter()
             .all(|d| !d["message"].as_str().unwrap_or("").ends_with("...")),
-        "Stage 1 must not truncate diagnostic messages after stripping titration curves"
+        "Untouched inline response must never truncate issue messages"
     );
     Ok(())
 }
@@ -681,9 +693,9 @@ fn test_evaluate_construct_de_novo_and_where_handle_parity() -> anyhow::Result<(
     assert!(denovo_val.get("cluster_id").is_none());
     assert_eq!(denovo_val["chains"].as_array().map(Vec::len), Some(1));
     assert!(
-        denovo_val["diagnostics"]
+        denovo_val["checks"]["skipped"]
             .as_array()
-            .expect("diagnostics")
+            .expect("checks.skipped")
             .iter()
             .any(|d| d["code"].as_str() == Some("CLADE_CONSERVATION_SKIPPED"))
     );
@@ -903,8 +915,13 @@ fn rca2_and_rca7_mcp_full_disulfides_homomer_and_constellation_visibility() -> a
         Some(6)
     );
     assert_eq!(
-        homodimer_val["chains"][1]["surface_audit"]["disulfide_pairs_total_count"].as_u64(),
-        Some(6)
+        homodimer_val["chains"][1]["identical_to_chain_id"].as_u64(),
+        Some(1),
+        "Homodimer chain #2 emits compact stub pointing to canonical chain #1"
+    );
+    assert!(
+        homodimer_val["chains"][1].get("surface_audit").is_none(),
+        "Homodimer stub omits duplicated surface_audit subtree"
     );
 
     let geom_miss = stdio_mcp.call_tool(
@@ -1703,13 +1720,18 @@ fn test_mcp_wave3a_multi_vault_orphan_graceful_degradation() -> anyhow::Result<(
     )?;
     assert!(multi_orphan.get("batch_leaderboard").is_none());
     assert!(multi_orphan.get("dms_window").is_none());
-    let diags = multi_orphan["diagnostics"]
+    let skipped = multi_orphan["checks"]["skipped"]
         .as_array()
-        .expect("diagnostics array");
-    assert!(diags.iter().any(|d| d["code"] == "BATCH_RANKING_SKIPPED"));
-    assert!(diags.iter().any(|d| d["code"] == "DMS_SKIPPED"));
-    let frame = crate::compaction::fit_tool_call_response(json!("w3a-orphan"), multi_orphan)?;
-    assert!(frame.len() < crate::compaction::MAX_MCP_RESPONSE_BYTES);
+        .expect("checks.skipped array");
+    assert!(skipped.iter().any(|d| d["code"] == "BATCH_RANKING_SKIPPED"));
+    assert!(skipped.iter().any(|d| d["code"] == "DMS_SKIPPED"));
+    let frame = crate::compaction::wrap_lossless_tool_call_response(
+        json!("w3a-orphan"),
+        multi_orphan,
+        crate::MAX_MCP_CONSTRUCT_AUDIT_BYTES,
+    )?
+    .expect("orphan fits <= 24 KiB");
+    assert!(frame.len() <= crate::MAX_MCP_CONSTRUCT_AUDIT_BYTES);
     Ok(())
 }
 
@@ -1779,8 +1801,7 @@ fn test_p0_4_remote_http_evaluate_construct_auto_mints_download_url_only_when_co
     let (_tmp, base_mcp) = build_rm43_mcp_test_server()?;
     let sink_calls = Arc::new(AtomicUsize::new(0));
     let sink_payloads: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
-    let calls_cl = Arc::clone(&sink_calls);
-    let payloads_cl = Arc::clone(&sink_payloads);
+    let (calls_cl, payloads_cl) = (Arc::clone(&sink_calls), Arc::clone(&sink_payloads));
     let mut mcp = base_mcp.with_artifact_sink(Arc::new(move |bytes: Vec<u8>| {
         let idx = calls_cl.fetch_add(1, Ordering::SeqCst);
         payloads_cl.lock().expect("lock payloads").push(bytes);
@@ -1790,10 +1811,7 @@ fn test_p0_4_remote_http_evaluate_construct_auto_mints_download_url_only_when_co
 
     // 1. Small uncompacted call without output_path: zero sink overhead and no download_url.
     let small_payload = mcp.tool_evaluate_construct_for_id(
-        &json!({
-            "cluster_id": 0,
-            "construct_seq": "ACDEFGHIKLMNPQRSTVWY",
-        }),
+        &json!({ "cluster_id": 0, "construct_seq": "ACDEFGHIKLMNPQRSTVWY" }),
         &json!("small-1"),
     )?;
     assert_eq!(
@@ -1814,9 +1832,9 @@ fn test_p0_4_remote_http_evaluate_construct_auto_mints_download_url_only_when_co
     let small_frame = fit_tool_call_response(json!("small-1"), small_payload)?;
     assert!(small_frame.len() < MAX_MCP_RESPONSE_BYTES);
 
-    // 2. Large compacted batch + DMS + rescue call without output_path over remote HTTP:
-    //    auto-mints `download_url` + `exported_bytes` from pre-compaction full JSON while
-    //    keeping the MCP frame strictly `< 16,384 B` (`INV-5.1`).
+    // 2. Large batch + DMS + rescue call (> 24 KiB) without output_path over remote HTTP:
+    //    auto-mints `download_url` + `report_bytes` + `@a_xxxx` handle from untouched full JSON
+    //    while returning the lossless `< 8 KiB` Executive Summary.
     let batch_64: Vec<String> = (0..64)
         .map(|i| format!("cand_{i:03}:VLDEFGHIKLMNPQRSTVWY"))
         .collect();
@@ -1828,28 +1846,39 @@ fn test_p0_4_remote_http_evaluate_construct_auto_mints_download_url_only_when_co
             "scan_mutagenesis_span": [1, 20],
             "include_epistasis": true,
             "include_rescue": true,
+            "include_curves": true,
         }),
         &json!("large-1"),
     )?;
     assert_eq!(
         sink_calls.load(Ordering::SeqCst),
         1,
-        "Compacted remote HTTP payload must invoke sink exactly once"
+        "Oversized remote HTTP payload must invoke sink exactly once"
+    );
+    assert_eq!(
+        large_payload["summary_reason"].as_str(),
+        Some("payload_exceeded_budget")
     );
     assert_eq!(
         large_payload["download_url"].as_str(),
         Some("https://pvault.example.com/result/download/ticket_0"),
-        "Compacted remote HTTP payload must expose full download_url"
+        "Oversized remote HTTP payload must expose full download_url"
     );
     assert!(
-        large_payload["exported_bytes"].as_u64().unwrap_or(0) > 4_096,
-        "Compacted remote HTTP payload must report exported_bytes"
+        large_payload["report_bytes"].as_u64().unwrap_or(0) > 24_576,
+        "Oversized remote HTTP payload must report report_bytes"
     );
-    let large_frame = fit_tool_call_response(json!("large-1"), large_payload)?;
+    let large_frame = crate::compaction::wrap_lossless_tool_call_response(
+        json!("large-1"),
+        large_payload,
+        crate::MAX_MCP_AUDIT_SUMMARY_BYTES.saturating_sub(1),
+    )?
+    .expect("Executive Summary fits < 8 KiB");
     assert!(
-        large_frame.len() < MAX_MCP_RESPONSE_BYTES,
-        "Compacted remote HTTP frame ({} B) must remain < {MAX_MCP_RESPONSE_BYTES} B",
-        large_frame.len()
+        large_frame.len() < crate::MAX_MCP_AUDIT_SUMMARY_BYTES,
+        "Executive Summary remote HTTP frame ({} B) must remain < {} B",
+        large_frame.len(),
+        crate::MAX_MCP_AUDIT_SUMMARY_BYTES
     );
 
     let captured = sink_payloads.lock().expect("lock payloads");
@@ -1857,14 +1886,14 @@ fn test_p0_4_remote_http_evaluate_construct_auto_mints_download_url_only_when_co
     assert_eq!(
         full_json["batch_leaderboard"].as_array().map(Vec::len),
         Some(64),
-        "Auto-minted download_url artifact must retain all 64 uncompacted batch candidates"
+        "Auto-minted download_url artifact must retain all 64 untouched batch candidates"
     );
     assert_eq!(
         full_json["chains"][0]["buffer_audit"]["charge_curve_ph55_95"]
             .as_array()
             .map(Vec::len),
         Some(17),
-        "Auto-minted download_url artifact must preserve full 17-point charge_curve_ph55_95"
+        "Auto-minted download_url artifact with include_curves=true must preserve full 17-point charge_curve_ph55_95"
     );
     Ok(())
 }
@@ -1873,7 +1902,7 @@ fn test_p0_4_remote_http_evaluate_construct_auto_mints_download_url_only_when_co
 fn test_lane1c_mcp_evaluate_construct_selector_conflict_and_strict_intent() -> anyhow::Result<()> {
     use serde_json::json;
 
-    let (_tmp, mcp) = build_rm43_mcp_test_server()?;
+    let (_tmp, mut mcp) = build_rm43_mcp_test_server()?;
 
     let err_conflict = mcp
         .tool_evaluate_construct_for_id(

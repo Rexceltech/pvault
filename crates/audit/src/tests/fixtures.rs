@@ -39,7 +39,8 @@ pub(super) fn make_minimal_chain_dto(residues: &[Residue]) -> ChainViabilityDto 
         matched_seq_id: None,
         cluster_id: None,
         family_name: None,
-        neff: 0.0,
+        primary_template: None,
+        neff: Some(0.0),
         homolog_count: 0,
         has_signal_peptide: bio.has_signal_peptide,
         signal_peptide_provenance: bio.signal_peptide_provenance,
@@ -47,11 +48,11 @@ pub(super) fn make_minimal_chain_dto(residues: &[Residue]) -> ChainViabilityDto 
         tm_helices: bio.tm_helices,
         coiled_coils: bio.coiled_coils,
         longest_idr: soluble_core_crop.max_idr_span_len(),
-        max_hydro_19: bio.max_hydro_19,
-        gravy: bio.gravy,
+        max_hydro_19: Some(bio.max_hydro_19),
+        gravy: Some(bio.gravy),
         cys_count: bio.cys_count,
-        aliphatic_index: bio.aliphatic_index,
-        net_charge_ph74: cleavage_profile.expressed_charge_ph74,
+        aliphatic_index: Some(bio.aliphatic_index),
+        net_charge_ph74: Some(cleavage_profile.expressed_charge_ph74),
         protein_sol_score: None,
         status: ConstructPreFlightStatus::Pass,
         liability_motifs: Vec::new(),
@@ -125,11 +126,12 @@ pub(super) fn build_test_chain_diagnostics_with_motifs(
     nglyc_spans: &[ConstructSpan1],
     quaternary_interface_mask: &[bool],
 ) -> Vec<ConstructDiagnosticItemDto> {
-    let clade_outcome = if chain.homolog_count >= 2 && chain.neff > 1.5 {
+    let neff = chain.neff.unwrap_or(0.0);
+    let clade_outcome = if chain.homolog_count >= 2 && neff > 1.5 {
         crate::chain_eval::CladeEvalOutcome::Evaluated {
             cluster_homologs: chain.homolog_count,
             aligned_homologs: chain.homolog_count,
-            aligned_neff: chain.neff,
+            aligned_neff: neff,
             aligned_pct_id: 95.0,
             aligned_span: None,
             unaudited_segments: Vec::new(),
@@ -143,7 +145,7 @@ pub(super) fn build_test_chain_diagnostics_with_motifs(
         crate::chain_eval::CladeEvalOutcome::ShallowClade {
             cluster_homologs: chain.homolog_count,
             aligned_homologs: chain.homolog_count,
-            aligned_neff: chain.neff,
+            aligned_neff: neff,
             aligned_pct_id: 95.0,
             reason: crate::chain_eval::ShallowCladeReason::SingletonOrLowNeff,
         }

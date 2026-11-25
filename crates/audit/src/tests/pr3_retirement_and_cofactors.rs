@@ -150,8 +150,8 @@ fn pr3_caid2_kras_rigid_core_clears_while_afdb_disordered_tail_warns_and_1d_stay
         rep_3d.chains[0].soluble_core_crop
     );
     let idr_3d = rep_3d
-        .diagnostics
-        .iter()
+        .all_diagnostics()
+        .into_iter()
         .find(|d| d.code.as_str() == "LONG_DISORDERED_SEGMENT")
         .expect("3D-confirmed LONG_DISORDERED_SEGMENT");
     assert_eq!(idr_3d.severity, ConstructDiagnosticSeverity::Warning);
@@ -174,8 +174,8 @@ fn pr3_caid2_kras_rigid_core_clears_while_afdb_disordered_tail_warns_and_1d_stay
         rep_1d.chains[0].soluble_core_crop
     );
     let idr_1d = rep_1d
-        .diagnostics
-        .iter()
+        .all_diagnostics()
+        .into_iter()
         .find(|d| d.code.as_str() == "LONG_DISORDERED_SEGMENT")
         .expect("1D fallback LONG_DISORDERED_SEGMENT");
     assert_eq!(idr_1d.severity, ConstructDiagnosticSeverity::Info);
@@ -242,8 +242,8 @@ fn pr3_caid2_experimental_pdb_proportional_gap_vs_engineered_insertion_and_trunc
         .audit_construct(&ConstructAuditQuery::new(&format!(">Q\n{full_seq}")))
         .expect("audit A");
     let idr_a = rep_a
-        .diagnostics
-        .iter()
+        .all_diagnostics()
+        .into_iter()
         .find(|d| d.code.as_str() == "LONG_DISORDERED_SEGMENT")
         .expect("PDB gap LONG_DISORDERED_SEGMENT");
     assert_eq!(idr_a.severity, ConstructDiagnosticSeverity::Warning);
@@ -268,8 +268,8 @@ fn pr3_caid2_experimental_pdb_proportional_gap_vs_engineered_insertion_and_trunc
         .audit_construct(&ConstructAuditQuery::new(&format!(">Q\n{full_seq}")))
         .expect("audit B");
     let idr_b = rep_b
-        .diagnostics
-        .iter()
+        .all_diagnostics()
+        .into_iter()
         .find(|d| d.code.as_str() == "LONG_DISORDERED_SEGMENT")
         .expect("Engineered insertion LONG_DISORDERED_SEGMENT");
     assert_eq!(idr_b.severity, ConstructDiagnosticSeverity::Info);
@@ -294,13 +294,13 @@ fn pr3_caid2_experimental_pdb_proportional_gap_vs_engineered_insertion_and_trunc
     assert!(!rep_c.chains[0].crop().crop_applied);
     assert!(
         rep_c
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "SOLUBLE_CORE_CROP_SKIPPED")
     );
     let idr_c = rep_c
-        .diagnostics
-        .iter()
+        .all_diagnostics()
+        .into_iter()
         .find(|d| d.code.as_str() == "LONG_DISORDERED_SEGMENT")
         .expect("Truncated overhang LONG_DISORDERED_SEGMENT");
     assert_eq!(idr_c.severity, ConstructDiagnosticSeverity::Info);
@@ -468,13 +468,13 @@ fn pr3_holo_pdb100_propagation_vs_pseudoenzyme_abstention_and_apo_skip() {
     assert!(!rep_wt.cofactors.iter().any(|c| c.label == "GOL"));
     assert!(
         rep_wt
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "COFACTOR_BUFFER_STABILITY_HINT")
     );
     assert!(
         !rep_wt
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "APO_NO_COFACTOR_PASS")
     );
@@ -499,14 +499,14 @@ fn pr3_holo_pdb100_propagation_vs_pseudoenzyme_abstention_and_apo_skip() {
     );
     assert!(
         rep_pseudo
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "COFACTOR_CHECK_SKIPPED"
                 && d.severity == ConstructDiagnosticSeverity::Skipped)
     );
     assert!(
         !rep_pseudo
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "APO_NO_COFACTOR_PASS")
     );
@@ -562,8 +562,8 @@ fn pr3_cofactor_pocket_mask_protects_pross_without_inflating_interface_count_and
         "Singleton clade (neff <= 1.5) must abstain from construct_fitness"
     );
     let ep_skip = rep
-        .diagnostics
-        .iter()
+        .all_diagnostics()
+        .into_iter()
         .find(|d| d.code.as_str() == "EPISTASIS_FITNESS_SKIPPED")
         .expect("Singleton clade must emit EPISTASIS_FITNESS_SKIPPED");
     assert_eq!(ep_skip.severity, ConstructDiagnosticSeverity::Skipped);
@@ -762,8 +762,8 @@ fn pr4_experimental_pdb_verified_terminal_seqres_overhang_promotes_to_confirmed_
         )))
         .expect("verified seqres audit");
     let idr_warnings: Vec<_> = rep_verified
-        .diagnostics
-        .iter()
+        .all_diagnostics()
+        .into_iter()
         .filter(|d| {
             d.code.as_str() == "LONG_DISORDERED_SEGMENT"
                 && d.severity == ConstructDiagnosticSeverity::Warning
@@ -772,7 +772,7 @@ fn pr4_experimental_pdb_verified_terminal_seqres_overhang_promotes_to_confirmed_
     assert!(
         !idr_warnings.is_empty(),
         "Verified experimental PDB terminal SEQRES overhangs (>= 20 aa) must promote to Confirmed3d Warning: {:?}",
-        rep_verified.diagnostics
+        rep_verified.all_diagnostics()
     );
     // Upstream engineered MHHHHHH (pos 1..=7) must NOT be included in any confirmed IDR span.
     for diag in &idr_warnings {
@@ -805,12 +805,12 @@ fn pr4_experimental_pdb_verified_terminal_seqres_overhang_promotes_to_confirmed_
         )))
         .expect("truncated pdb audit");
     assert!(
-        !rep_trunc.diagnostics.iter().any(|d| {
+        !rep_trunc.all_diagnostics().iter().any(|d| {
             d.code.as_str() == "LONG_DISORDERED_SEGMENT"
                 && d.severity == ConstructDiagnosticSeverity::Warning
         }),
         "Truncated PDB without terminal SEQRES evidence must keep IDR diagnostics at Info: {:?}",
-        rep_trunc.diagnostics
+        rep_trunc.all_diagnostics()
     );
 }
 
@@ -917,7 +917,7 @@ fn pr4_curated_swissprot_sp_override_keeps_chain_dto_crop_buffer_and_caps_consis
     );
     assert!(
         rep_a
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "SIGNAL_PEPTIDE_IN_CYTOSOLIC"),
         "Curated positive SP in cytosolic intent must emit SIGNAL_PEPTIDE_IN_CYTOSOLIC"
@@ -950,16 +950,14 @@ fn pr4_curated_swissprot_sp_override_keeps_chain_dto_crop_buffer_and_caps_consis
             .as_deref()
             .is_none_or(|n| !n.contains("signal peptide"))
     );
-    assert!(
-        !ch_b
-            .crop()
-            .topology_spans
+    assert!(!ch_b.soluble_core_crop.as_ref().is_some_and(|c| {
+        c.topology_spans
             .iter()
             .any(|s| s.kind == TopologySpanKind::SignalPeptide)
-    );
+    }));
     assert!(
         !rep_b
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "SIGNAL_PEPTIDE_IN_CYTOSOLIC")
     );

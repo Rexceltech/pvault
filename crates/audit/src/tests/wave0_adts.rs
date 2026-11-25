@@ -236,24 +236,29 @@ fn wave0_biology_upstream_suppressed_cytoplasmic_sp_prevents_crop_and_variants()
     let ch_native = &rep_native.chains[0];
     assert!(!ch_native.has_signal_peptide);
     assert_eq!(ch_native.signal_peptide_cleavage_pos, None);
-    assert_eq!(ch_native.crop().signal_peptide_cleavage_pos, None);
     assert!(
         ch_native
-            .crop()
-            .recommended_span
-            .is_none_or(|sp| sp.start_1based() == 1),
+            .soluble_core_crop
+            .as_ref()
+            .is_none_or(|c| c.signal_peptide_cleavage_pos.is_none())
+    );
+    assert!(
+        ch_native
+            .soluble_core_crop
+            .as_ref()
+            .is_none_or(|c| c.recommended_span.is_none_or(|sp| sp.start_1based() == 1)),
         "SuppressedCytoplasmic must NOT crop N-term 1..18: {:?}",
         ch_native.soluble_core_crop
     );
     assert!(
         !rep_native
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "SIGNAL_PEPTIDE_IN_CYTOSOLIC")
     );
     assert!(
         rep_native
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "CYTOSOLIC_SOLUBLE_TOPOLOGY_PASS")
     );
@@ -278,7 +283,7 @@ fn wave0_biology_upstream_suppressed_cytoplasmic_sp_prevents_crop_and_variants()
     );
     assert!(
         rep_exog
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "SIGNAL_PEPTIDE_IN_CYTOSOLIC"),
         "Exogenous SP fused onto GPX1 must emit SIGNAL_PEPTIDE_IN_CYTOSOLIC"
@@ -322,7 +327,7 @@ fn wave0_biology_topology_and_antibody_ig_v_single_authority() {
         gravy: -0.3,
         cys_count: 2,
         aliphatic_index: 70.0,
-        sequence: "A".repeat(120),
+        sequence: Some("A".repeat(120)),
     }];
     let clade = CladeEvalOutcome::NoCluster;
     let pross_off = RescueTrackOutcome::NotRequested;

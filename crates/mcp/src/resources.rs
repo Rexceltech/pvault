@@ -2,7 +2,9 @@
 //! (`resources/templates/list`), and Bounded Resource Resolution (`resources/read`, `< 4,096 B`,
 //! `INV-5.1` & `INV-MCP-CATALOG-RESOURCES`).
 
-use serde_json::{Value, json};
+use crate::compaction::MAX_MCP_CONSTRUCT_AUDIT_BYTES;
+use crate::handle_store::{AuditReportHandleId, AuditReportStore, StoredAuditReport};
+use serde_json::{Map, Value, json};
 
 /// Execution cost tiers of the 67-field `WHERE` DSL (`INV-DSL-CANONICAL-FIELDS-1`, `Option<WhereDslTier>` is 1 byte).
 #[repr(u8)]
@@ -170,10 +172,501 @@ pub fn list_resource_templates_payload() -> Value {
                 "uriTemplate": "pvault://schema/where-dsl/{tier}",
                 "name": "WHERE DSL Fields & Examples by Execution Tier",
                 "mimeType": "application/json",
-                "description": "Inspect detailed field definitions, numeric units/ranges, and example predicates for a specific tier (tier0, tier1, tier2, tier3a, tier3b)."
+                "description": "Inspect field definitions, units/ranges, and predicates for a tier (tier0..tier3b)."
+            },
+            {
+                "uriTemplate": "pvault://audit/{handle}/chain/{chain_id}",
+                "name": "Audit Chain Sub-Report",
+                "mimeType": "application/json",
+                "description": "Read full resolved chain, issues, and checks for 1-based {chain_id} in cached audit {handle} (@a_xxxx)."
+            },
+            {
+                "uriTemplate": "pvault://audit/{handle}/variants",
+                "name": "Audit Synthesized Variants",
+                "mimeType": "application/json",
+                "description": "Read paginated synthesized variants (?chain_id, ?offset, ?limit) from cached audit {handle}."
+            },
+            {
+                "uriTemplate": "pvault://audit/{handle}/issues",
+                "name": "Audit Issues & Checks",
+                "mimeType": "application/json",
+                "description": "Read paginated issues & checks (?severity, ?chain_id, ?offset, ?limit; alias /diagnostics) from {handle}."
+            },
+            {
+                "uriTemplate": "pvault://audit/{handle}/post_crop",
+                "name": "Audit Post-Crop Delta",
+                "mimeType": "application/json",
+                "description": "Read post-crop delta issues, checks, and per-chain crop/buffer summaries from {handle}."
+            },
+            {
+                "uriTemplate": "pvault://audit/{handle}/raw",
+                "name": "Audit Raw JSON Slice",
+                "mimeType": "application/json",
+                "description": "Read UTF-8 byte-paginated raw JSON (?offset, ?limit) from cached audit {handle}."
             }
         ]
     })
+}
+
+/// Returns `true` iff `uri` addresses a session-scoped Construct Audit drill-down resource
+/// (`pvault://audit/{handle}/*`).
+#[inline]
+#[must_use]
+pub fn is_audit_resource_uri(raw_uri: &str) -> bool {
+    raw_uri.trim().starts_with("pvault://audit/")
+}
+
+const AUDIT_RESOURCE_ENVELOPE_RESERVE_BYTES: usize = 512;
+const DEFAULT_AUDIT_RAW_SLICE_LIMIT: usize = 16_384;
+const DEFAULT_AUDIT_PAGE_LIMIT: usize = 50;
+
+fn parse_query_usize(query: &str, key: &str) -> anyhow::Result<Option<usize>> {
+    for kv in query.split('&') {
+        if let Some((k, v)) = kv.split_once('=')
+            && k.trim() == key
+        {
+            let parsed = v
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| anyhow::anyhow!("Invalid integer query parameter '{key}={v}'"))?;
+            return Ok(Some(parsed));
+        }
+    }
+    Ok(None)
+}
+
+fn parse_query_u32(query: &str, key: &str) -> anyhow::Result<Option<u32>> {
+    for kv in query.split('&') {
+        if let Some((k, v)) = kv.split_once('=')
+            && k.trim() == key
+        {
+            let parsed = v
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| anyhow::anyhow!("Invalid integer query parameter '{key}={v}'"))?;
+            return Ok(Some(parsed));
+        }
+    }
+    Ok(None)
+}
+
+fn parse_query_str<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    query.split('&').find_map(|kv| {
+        let (k, v) = kv.split_once('=')?;
+        (k.trim() == key)
+            .then_some(v.trim())
+            .filter(|s| !s.is_empty())
+    })
+}
+
+fn wrap_audit_resource_contents(uri: &str, payload_json: &Value) -> anyhow::Result<Value> {
+    let text = serde_json::to_string(payload_json)?;
+    Ok(json!({
+        "contents": [
+            {
+                "uri": uri,
+                "mimeType": "application/json",
+                "text": text
+            }
+        ]
+    }))
+}
+
+fn fits_audit_resource_budget(uri: &str, payload_json: &Value) -> anyhow::Result<bool> {
+    let wrapped = wrap_audit_resource_contents(uri, payload_json)?;
+    let encoded_len = serde_json::to_string(&wrapped)?.len();
+    Ok(
+        encoded_len.saturating_add(AUDIT_RESOURCE_ENVELOPE_RESERVE_BYTES)
+            <= MAX_MCP_CONSTRUCT_AUDIT_BYTES,
+    )
+}
+
+fn read_audit_raw_slice(
+    stored: &StoredAuditReport,
+    uri: &str,
+    query: &str,
+) -> anyhow::Result<Value> {
+    let raw = stored.raw_json.as_ref();
+    let total_bytes = raw.len();
+    let mut offset = parse_query_usize(query, "offset")?.unwrap_or(0);
+    if offset > total_bytes {
+        offset = total_bytes;
+    }
+    while offset > 0 && !raw.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    let requested_limit = parse_query_usize(query, "limit")?
+        .unwrap_or(DEFAULT_AUDIT_RAW_SLICE_LIMIT)
+        .clamp(1, DEFAULT_AUDIT_RAW_SLICE_LIMIT);
+    let mut end = offset.saturating_add(requested_limit).min(total_bytes);
+    while end > offset && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+
+    loop {
+        let chunk = &raw[offset..end];
+        let has_more = end < total_bytes;
+        let mut payload = json!({
+            "handle": stored.handle_id.to_string(),
+            "offset": offset,
+            "returned_bytes": chunk.len(),
+            "has_more": has_more,
+            "total_bytes": total_bytes,
+            "chunk": chunk,
+        });
+        if has_more {
+            payload["next_offset"] = json!(end);
+        }
+        if fits_audit_resource_budget(uri, &payload)? || end <= offset + 1 {
+            return wrap_audit_resource_contents(uri, &payload);
+        }
+        let half = (end - offset) / 2;
+        end = offset + half.max(1);
+        while end > offset && !raw.is_char_boundary(end) {
+            end -= 1;
+        }
+    }
+}
+
+fn resolve_chain_json_with_rep(chains: &[Value], target_chain_id: u32) -> Option<Value> {
+    let chain = chains
+        .iter()
+        .find(|c| c.get("chain_id").and_then(Value::as_u64) == Some(u64::from(target_chain_id)))?;
+    let Some(rep_id) = chain.get("identical_to_chain_id").and_then(Value::as_u64) else {
+        return Some(chain.clone());
+    };
+    let Some(rep) = chains
+        .iter()
+        .find(|c| c.get("chain_id").and_then(Value::as_u64) == Some(rep_id))
+    else {
+        return Some(chain.clone());
+    };
+    let mut merged = rep.as_object().cloned().unwrap_or_default();
+    if let Some(copy_obj) = chain.as_object() {
+        for (k, v) in copy_obj {
+            merged.insert(k.clone(), v.clone());
+        }
+    }
+    Some(Value::Object(merged))
+}
+
+fn issue_affects_chain_json(issue: &Value, chain_id: u32) -> bool {
+    let target = u64::from(chain_id);
+    if issue.get("chain_id").and_then(Value::as_u64) == Some(target) {
+        return true;
+    }
+    issue
+        .get("chain_ids")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| arr.iter().any(|v| v.as_u64() == Some(target)))
+}
+
+fn read_audit_chain_view(
+    stored: &StoredAuditReport,
+    uri: &str,
+    chain_id_str: &str,
+) -> anyhow::Result<Value> {
+    let chain_id: u32 = chain_id_str.trim().parse().map_err(|_| {
+        anyhow::anyhow!("Invalid chain_id '{chain_id_str}' (expected 1-based positive integer)")
+    })?;
+    anyhow::ensure!(chain_id >= 1, "chain_id must be >= 1 (got 0)");
+    let doc: Value = serde_json::from_str(&stored.raw_json)?;
+    let chains = doc
+        .get("chains")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let Some(resolved_chain) = resolve_chain_json_with_rep(chains, chain_id) else {
+        anyhow::bail!(
+            "chain_id {chain_id} out of range for audit handle @{} ({} chain(s))",
+            stored.handle_id,
+            chains.len()
+        );
+    };
+    let rep_id = resolved_chain
+        .get("identical_to_chain_id")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(chain_id);
+    let issues: Vec<Value> = doc
+        .get("issues")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|i| issue_affects_chain_json(i, chain_id) || issue_affects_chain_json(i, rep_id))
+        .cloned()
+        .collect();
+    let passed_codes = doc
+        .pointer("/checks/chain_passed")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .find(|e| {
+                    let cid = e.get("chain_id").and_then(Value::as_u64);
+                    cid == Some(u64::from(chain_id)) || cid == Some(u64::from(rep_id))
+                })
+                .and_then(|e| e.get("codes"))
+                .cloned()
+        })
+        .unwrap_or_else(|| json!([]));
+    let skipped: Vec<Value> = doc
+        .pointer("/checks/skipped")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|s| {
+            let cid = s.get("chain_id").and_then(Value::as_u64);
+            cid.is_none() || cid == Some(u64::from(chain_id)) || cid == Some(u64::from(rep_id))
+        })
+        .cloned()
+        .collect();
+
+    let payload = json!({
+        "handle": stored.handle_id.to_string(),
+        "chain": resolved_chain,
+        "issues": issues,
+        "passed_checks": passed_codes,
+        "skipped_checks": skipped,
+    });
+    if fits_audit_resource_budget(uri, &payload)? {
+        return wrap_audit_resource_contents(uri, &payload);
+    }
+    let compact_pointer = json!({
+        "handle": stored.handle_id.to_string(),
+        "chain_id": chain_id,
+        "truncated_reason": "Single full-detail chain exceeded 24 KiB; use paginated sub-views.",
+        "header": resolved_chain.get("header").cloned().unwrap_or(Value::Null),
+        "status": resolved_chain.get("status").cloned().unwrap_or(Value::Null),
+        "issue_count": issues.len(),
+        "drilldown_uris": [
+            format!("pvault://audit/@{}/issues?chain_id={chain_id}", stored.handle_id),
+            format!("pvault://audit/@{}/variants?chain_id={chain_id}", stored.handle_id),
+            format!("pvault://audit/@{}/raw?offset=0&limit=16384", stored.handle_id),
+        ]
+    });
+    wrap_audit_resource_contents(uri, &compact_pointer)
+}
+
+fn read_audit_variants_view(
+    stored: &StoredAuditReport,
+    uri: &str,
+    query: &str,
+) -> anyhow::Result<Value> {
+    let filter_chain = parse_query_u32(query, "chain_id")?;
+    let offset = parse_query_usize(query, "offset")?.unwrap_or(0);
+    let mut limit = parse_query_usize(query, "limit")?
+        .unwrap_or(DEFAULT_AUDIT_PAGE_LIMIT)
+        .clamp(1, 200);
+    let doc: Value = serde_json::from_str(&stored.raw_json)?;
+    let chains = doc
+        .get("chains")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let mut all_variants = Vec::new();
+    for ch in chains {
+        let cid = ch
+            .get("chain_id")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(0);
+        if filter_chain.is_some_and(|want| want != cid) {
+            continue;
+        }
+        let header = ch
+            .get("header")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let resolved = resolve_chain_json_with_rep(chains, cid).unwrap_or_else(|| ch.clone());
+        if let Some(vars) = resolved
+            .get("recommended_variants")
+            .and_then(Value::as_array)
+        {
+            for v in vars {
+                all_variants.push(json!({
+                    "chain_id": cid,
+                    "header": header,
+                    "variant": v,
+                }));
+            }
+        }
+    }
+    let total_count = all_variants.len();
+    let start = offset.min(total_count);
+    loop {
+        let end = start.saturating_add(limit).min(total_count);
+        let slice = &all_variants[start..end];
+        let has_more = end < total_count;
+        let mut payload = json!({
+            "handle": stored.handle_id.to_string(),
+            "total_count": total_count,
+            "offset": start,
+            "returned_count": slice.len(),
+            "has_more": has_more,
+            "variants": slice,
+        });
+        if has_more {
+            payload["next_offset"] = json!(end);
+        }
+        if fits_audit_resource_budget(uri, &payload)? || limit <= 1 {
+            return wrap_audit_resource_contents(uri, &payload);
+        }
+        limit = (limit / 2).max(1);
+    }
+}
+
+fn read_audit_issues_view(
+    stored: &StoredAuditReport,
+    uri: &str,
+    query: &str,
+) -> anyhow::Result<Value> {
+    let filter_sev = parse_query_str(query, "severity").map(str::to_ascii_lowercase);
+    if let Some(ref s) = filter_sev
+        && !matches!(s.as_str(), "error" | "warning" | "info")
+    {
+        anyhow::bail!("Invalid severity filter '{s}' (expected 'error', 'warning', or 'info')");
+    }
+    let filter_chain = parse_query_u32(query, "chain_id")?;
+    let offset = parse_query_usize(query, "offset")?.unwrap_or(0);
+    let mut limit = parse_query_usize(query, "limit")?
+        .unwrap_or(DEFAULT_AUDIT_PAGE_LIMIT)
+        .clamp(1, 200);
+    let doc: Value = serde_json::from_str(&stored.raw_json)?;
+    let filtered: Vec<Value> = doc
+        .get("issues")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|issue| {
+            if let Some(ref want_sev) = filter_sev
+                && issue.get("severity").and_then(Value::as_str) != Some(want_sev.as_str())
+            {
+                return false;
+            }
+            if let Some(want_cid) = filter_chain
+                && !issue_affects_chain_json(issue, want_cid)
+            {
+                return false;
+            }
+            true
+        })
+        .cloned()
+        .collect();
+    let total_count = filtered.len();
+    let start = offset.min(total_count);
+    let include_checks_candidate =
+        start == 0 && filter_sev.is_none() && filter_chain.is_none() && doc.get("checks").is_some();
+    let mut include_checks = include_checks_candidate;
+
+    loop {
+        let end = start.saturating_add(limit).min(total_count);
+        let slice = &filtered[start..end];
+        let has_more = end < total_count;
+        let mut payload = json!({
+            "handle": stored.handle_id.to_string(),
+            "total_count": total_count,
+            "offset": start,
+            "returned_count": slice.len(),
+            "has_more": has_more,
+            "issues": slice,
+        });
+        if has_more {
+            payload["next_offset"] = json!(end);
+        }
+        if include_checks && let Some(checks) = doc.get("checks") {
+            payload["checks"] = checks.clone();
+        }
+        if fits_audit_resource_budget(uri, &payload)? {
+            return wrap_audit_resource_contents(uri, &payload);
+        }
+        if include_checks {
+            include_checks = false;
+            continue;
+        }
+        if limit <= 1 {
+            return wrap_audit_resource_contents(uri, &payload);
+        }
+        limit = (limit / 2).max(1);
+    }
+}
+
+fn read_audit_post_crop_view(stored: &StoredAuditReport, uri: &str) -> anyhow::Result<Value> {
+    let doc: Value = serde_json::from_str(&stored.raw_json)?;
+    let mut chain_crops = Vec::new();
+    if let Some(chains) = doc.get("chains").and_then(Value::as_array) {
+        for ch in chains {
+            let mut row = Map::new();
+            if let Some(cid) = ch.get("chain_id") {
+                row.insert("chain_id".to_owned(), cid.clone());
+            }
+            if let Some(hdr) = ch.get("header") {
+                row.insert("header".to_owned(), hdr.clone());
+            }
+            if let Some(id_to) = ch.get("identical_to_chain_id") {
+                row.insert("identical_to_chain_id".to_owned(), id_to.clone());
+            }
+            if let Some(crop) = ch.get("soluble_core_crop") {
+                row.insert("soluble_core_crop".to_owned(), crop.clone());
+            }
+            if let Some(cbuf) = ch.get("cropped_buffer_audit") {
+                row.insert("cropped_buffer_audit".to_owned(), cbuf.clone());
+            }
+            if row.contains_key("soluble_core_crop") || row.contains_key("cropped_buffer_audit") {
+                chain_crops.push(Value::Object(row));
+            }
+        }
+    }
+    let mut payload = json!({
+        "handle": stored.handle_id.to_string(),
+        "post_crop": doc.get("post_crop").cloned().unwrap_or(Value::Null),
+        "chains": chain_crops,
+    });
+    if !fits_audit_resource_budget(uri, &payload)? {
+        payload["chains"] = json!([]);
+    }
+    wrap_audit_resource_contents(uri, &payload)
+}
+
+/// Resolves a session-scoped Construct Audit drill-down URI (`pvault://audit/{handle}/*`)
+/// against `store`, strictly enforcing `<= MAX_MCP_CONSTRUCT_AUDIT_BYTES` (`24,576 B`).
+pub fn read_audit_resource_payload(
+    store: &mut AuditReportStore,
+    raw_uri: &str,
+) -> anyhow::Result<Value> {
+    let uri = raw_uri.trim();
+    let Some(rest) = uri.strip_prefix("pvault://audit/") else {
+        anyhow::bail!("Invalid audit resource URI '{uri}' (expected prefix 'pvault://audit/')");
+    };
+    let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let Some((raw_handle, sub_path)) = path.split_once('/') else {
+        anyhow::bail!(
+            "Incomplete audit resource URI '{uri}' (expected 'pvault://audit/@a_xxxx/<chain|variants|issues|post_crop|raw>')"
+        );
+    };
+    let handle_id: AuditReportHandleId = raw_handle.parse().map_err(|_| {
+        anyhow::anyhow!(
+            "Invalid audit report handle '{raw_handle}' in URI '{uri}' (expected @a_xxxx)"
+        )
+    })?;
+    let stored = store.get(handle_id).cloned().ok_or_else(|| {
+        anyhow::anyhow!(
+            "Unknown or evicted audit report handle '@{handle_id}'; re-run pvault_evaluate_construct or use report_path/download_url"
+        )
+    })?;
+
+    let trimmed_sub = sub_path.trim().trim_end_matches('/');
+    if let Some(chain_id_str) = trimmed_sub.strip_prefix("chain/") {
+        read_audit_chain_view(&stored, uri, chain_id_str)
+    } else {
+        match trimmed_sub {
+            "variants" => read_audit_variants_view(&stored, uri, query),
+            "issues" | "diagnostics" => read_audit_issues_view(&stored, uri, query),
+            "post_crop" => read_audit_post_crop_view(&stored, uri),
+            "raw" => read_audit_raw_slice(&stored, uri, query),
+            other => anyhow::bail!(
+                "Unknown audit resource sub-path '{other}'. Supported: chain/<chain_id>, variants, issues, diagnostics, post_crop, raw"
+            ),
+        }
+    }
 }
 
 /// Resolves an MCP `resources/read` URI (`pvault://catalog/...`, `pvault://schema/...`, `pvault://guides/...`)
@@ -801,7 +1294,7 @@ mod tests {
             .as_array()
             .expect("resourceTemplates array")
             .clone();
-        assert_eq!(templates.len(), 5);
+        assert_eq!(templates.len(), 10);
         for tmpl in &templates {
             let uri_tmpl = tmpl["uriTemplate"].as_str().expect("uriTemplate");
             assert!(

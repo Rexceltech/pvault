@@ -176,11 +176,11 @@ fn wave4b_1_ins_human_secreted_retains_native_sp_and_uses_mature_post_sp_gravy()
         CropDecision::NotNeeded
     );
     assert!(
-        !rep.diagnostics
+        !rep.all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "SOLUBLE_CORE_CROP_AVAILABLE"),
         "INS_HUMAN secreted must never emit SOLUBLE_CORE_CROP_AVAILABLE: {:?}",
-        rep.diagnostics
+        rep.all_diagnostics()
             .iter()
             .map(|d| d.code.as_str())
             .collect::<Vec<_>>()
@@ -195,16 +195,16 @@ fn wave4b_1_ins_human_secreted_retains_native_sp_and_uses_mature_post_sp_gravy()
     // Pre-cleavage INS_HUMAN GRAVY is > +0.15, while mature proinsulin (25..=110) GRAVY is negative (~-0.10):
     // POSITIVE_GRAVY_HYDROPHOBIC must evaluate strictly on the mature post-SP sequence!
     assert!(
-        ch.gravy > 0.10,
-        "Sanity check: full preproinsulin GRAVY ({}) should be > 0.10",
+        ch.gravy.unwrap_or(0.0) > 0.10,
+        "Sanity check: full preproinsulin GRAVY ({:?}) should be > 0.10",
         ch.gravy
     );
     assert!(
-        !rep.diagnostics
+        !rep.all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "POSITIVE_GRAVY_HYDROPHOBIC"),
         "INS_HUMAN secreted mature proinsulin GRAVY is negative so POSITIVE_GRAVY_HYDROPHOBIC must not fire: {:?}",
-        rep.diagnostics
+        rep.all_diagnostics()
     );
 
     // Conversely, under Cytosolic intent, LYSC_HUMAN SP-only trim MUST remain Recommended.
@@ -221,7 +221,7 @@ fn wave4b_1_ins_human_secreted_retains_native_sp_and_uses_mature_post_sp_gravy()
     );
     assert!(
         lysc_rep
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "SOLUBLE_CORE_CROP_AVAILABLE"),
         "LYSC_HUMAN cytosolic must emit SOLUBLE_CORE_CROP_AVAILABLE"
@@ -239,7 +239,7 @@ fn wave4b_1_ins_human_secreted_retains_native_sp_and_uses_mature_post_sp_gravy()
 fn wave4b_1_secreted_high_gravy_uses_secretory_remediation_never_cytosolic_sumo() {
     let seq = parse_res(&format!("MALWMRLLPLLALLALWGPDPAAA{}", "AILVFMG".repeat(16)));
     let mut chain = make_minimal_chain_dto(&seq);
-    chain.gravy = 0.95;
+    chain.gravy = Some(0.95);
     let clade = CladeEvalOutcome::NoCluster;
     let pross = RescueTrackOutcome::NotRequested;
     let serp = RescueTrackOutcome::NotRequested;
@@ -496,8 +496,9 @@ fn assert_variant_remapped_slice(
         .iter()
         .find(|v| v.variant_id == variant_id)
         .unwrap_or_else(|| panic!("expected variant {variant_id}"));
+    let var_seq = var.sequence.as_deref().expect("variant sequence");
     assert_eq!(var.crop_span, expected_span);
-    assert_eq!(var.sequence.len(), expected_len);
+    assert_eq!(var_seq.len(), expected_len);
     assert_eq!(
         var.mutations_applied
             .iter()
@@ -506,9 +507,9 @@ fn assert_variant_remapped_slice(
         expected_muts
     );
     for &(idx0, byte) in expected_bytes {
-        assert_eq!(var.sequence.as_bytes()[idx0], byte);
+        assert_eq!(var_seq.as_bytes()[idx0], byte);
     }
-    let expected_buf = evaluate_isoelectric_buffer_audit(&parse_res(&var.sequence));
+    let expected_buf = evaluate_isoelectric_buffer_audit(&parse_res(var_seq));
     assert_eq!(
         var.isoelectric_point.to_bits(),
         expected_buf.active_pi.to_bits()
@@ -733,7 +734,7 @@ fn wave4b_2_adrb2_membrane_tail_crop_emits_wt_cropped_core_and_egfr_sp_is_never_
         .find(|v| v.variant_id == "wt_cropped_core")
         .expect("ADRB2 membrane tail-crop must emit wt_cropped_core retaining TM bundle");
     assert_eq!(wt_crop_mem.crop_span, cspan(24, 120));
-    assert_eq!(wt_crop_mem.sequence.len(), 97);
+    assert_eq!(wt_crop_mem.sequence.as_deref().map(str::len), Some(97));
 }
 
 #[test]
@@ -792,10 +793,11 @@ fn wave4b_2_egfr_secreted_ectodomain_crop_preserves_native_sp_and_never_mutates_
         .iter()
         .find(|v| v.variant_id == "wt_cropped_core")
         .expect("EGFR secreted ectodomain crop emits wt_cropped_core retaining SP");
+    let egfr_seq = egfr_wt.sequence.as_deref().expect("egfr wt sequence");
     assert_eq!(egfr_wt.crop_span, cspan(1, 100));
-    assert_eq!(egfr_wt.sequence.len(), 100);
+    assert_eq!(egfr_seq.len(), 100);
     assert!(
-        egfr_wt.sequence.starts_with("MALWMRLLPLLALLALWGPDPAAA"),
+        egfr_seq.starts_with("MALWMRLLPLLALLALWGPDPAAA"),
         "EGFR wt_cropped_core must preserve native SP 1..=24"
     );
     let egfr_pross = egfr_panel
@@ -941,11 +943,11 @@ fn wave4b_3_secreted_type1_tm_nglyc_and_cys_parity_exclude_cytoplasmic_tail() {
         .audit_construct(&query)
         .expect("EGFR_MINI secreted audit");
     assert!(
-        !rep.diagnostics
+        !rep.all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "ODD_CYSTEINE_COUNT_SECRETED"),
         "Type I TM Secreted chain with 4 ectodomain Cys + 3 cytoplasmic Cys must NOT emit ODD_CYSTEINE_COUNT_SECRETED: {:?}",
-        rep.diagnostics
+        rep.all_diagnostics()
     );
 
     // Adding 1 extra Cys inside the ectodomain (5 ectodomain Cys = odd) MUST fire ODD_CYSTEINE_COUNT_SECRETED.
@@ -959,7 +961,7 @@ fn wave4b_3_secreted_type1_tm_nglyc_and_cys_parity_exclude_cytoplasmic_tail() {
         .expect("EGFR_MINI_ODD secreted audit");
     assert!(
         rep_odd
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "ODD_CYSTEINE_COUNT_SECRETED"),
         "Type I TM Secreted chain with 5 ectodomain Cys (odd) MUST emit ODD_CYSTEINE_COUNT_SECRETED"
@@ -1039,19 +1041,19 @@ fn wave4b_4_hba_hbb_typed_narrow_window_cross_reference() {
         .expect("HBA+HBB audit");
     assert!(
         hb_rep
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "COMPLEX_BUFFER_PH_NARROW_WINDOW"),
         "HBA+HBB must emit COMPLEX_BUFFER_PH_NARROW_WINDOW: {:?}",
         hb_rep
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .map(|d| d.code.as_str())
             .collect::<Vec<_>>()
     );
     for iso in hb_rep
-        .diagnostics
-        .iter()
+        .all_diagnostics()
+        .into_iter()
         .filter(|d| d.code.as_str() == "ISOELECTRIC_CRASH_PH74")
     {
         let r = iso.remediation.as_deref().unwrap_or("");
@@ -1133,19 +1135,19 @@ fn wave4b_5_sumo_ulp1_retired_seg_gate_homopolymers_and_poly_gln_rebased_warning
             "{name} must have protein_sol_score == None under SEG applicability gate"
         );
         assert!(
-            !rep.diagnostics
+            !rep.all_diagnostics()
                 .iter()
                 .any(|d| d.code.as_str() == "CYTOSOLIC_EXPRESSION_SOLUBILITY_PASS"),
             "{name} must never emit CYTOSOLIC_EXPRESSION_SOLUBILITY_PASS"
         );
         assert!(
-            rep.diagnostics.iter().any(|d| {
+            rep.all_diagnostics().iter().any(|d| {
                 d.code.as_str() == "CYTOSOLIC_EXPRESSION_SOLUBILITY_SKIPPED"
                     && d.severity == ConstructDiagnosticSeverity::Skipped
                     && d.message.contains("entropy")
             }),
             "{name} must emit CYTOSOLIC_EXPRESSION_SOLUBILITY_SKIPPED citing SEG entropy: {:?}",
-            rep.diagnostics
+            rep.all_diagnostics()
         );
         if name == "C80" || name == "HIS_TEV_C80" {
             assert!(
@@ -1154,7 +1156,7 @@ fn wave4b_5_sumo_ulp1_retired_seg_gate_homopolymers_and_poly_gln_rebased_warning
                 ch.cofactors
             );
             assert!(
-                !rep.diagnostics
+                !rep.all_diagnostics()
                     .iter()
                     .any(|d| d.code.as_str() == "FE_S_CLUSTER_O2_LABILE_WARN"),
                 "{name} must never emit FE_S_CLUSTER_O2_LABILE_WARN"
@@ -1166,14 +1168,14 @@ fn wave4b_5_sumo_ulp1_retired_seg_gate_homopolymers_and_poly_gln_rebased_warning
                 "Q*200 uninitiated ^Q must have nt_pyroglutamate_risk == true"
             );
             assert!(
-                rep.diagnostics
+                rep.all_diagnostics()
                     .iter()
                     .any(|d| d.code.as_str() == "NEO_NTERM_PYROGLUTAMATE"),
                 "Q*200 must emit NEO_NTERM_PYROGLUTAMATE consistent with cleavage_profile"
             );
             let poly_q = rep
-                .diagnostics
-                .iter()
+                .all_diagnostics()
+                .into_iter()
                 .find(|d| d.code.as_str() == "POLY_GLN_AMYLOID_RISK")
                 .expect("Q*200 must emit POLY_GLN_AMYLOID_RISK");
             assert_eq!(poly_q.severity, ConstructDiagnosticSeverity::Warning);
@@ -1193,8 +1195,8 @@ fn wave4b_5_sumo_ulp1_retired_seg_gate_homopolymers_and_poly_gln_rebased_warning
         .audit_construct(&ConstructAuditQuery::new(&fasta_tq))
         .expect("HIS_TEV_Q40 audit");
     let poly_q_diag = rep_tq
-        .diagnostics
-        .iter()
+        .all_diagnostics()
+        .into_iter()
         .find(|d| d.code.as_str() == "POLY_GLN_AMYLOID_RISK")
         .expect("HIS_TEV_Q40 must emit POLY_GLN_AMYLOID_RISK");
     assert_eq!(
@@ -1339,8 +1341,8 @@ fn wave4b_r1_tag_internal_idr_and_x40_canonical_length() {
         .audit_construct(&ConstructAuditQuery::new(ambig_21))
         .expect("16-canon+5X audit");
     let skip_diag = ambig_rep
-        .diagnostics
-        .iter()
+        .all_diagnostics()
+        .into_iter()
         .find(|d| d.code.as_str() == "CYTOSOLIC_EXPRESSION_SOLUBILITY_SKIPPED")
         .expect("16-canon+5X must emit CYTOSOLIC_EXPRESSION_SOLUBILITY_SKIPPED");
     assert!(

@@ -309,7 +309,7 @@ fn run_query_iter(
         let rep = svc.audit_construct(black_box(q)).expect("audit_construct");
         black_box((
             rep.chains.len(),
-            rep.diagnostics.len(),
+            rep.issues.len(),
             rep.shared_pdb_assemblies.len(),
         ))
     });

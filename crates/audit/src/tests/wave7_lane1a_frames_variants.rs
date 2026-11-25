@@ -478,7 +478,7 @@ fn lane1a_3a_tag_only_and_ctag_dms_emit_window_unaligned_and_oob_errors() {
     assert_eq!(dms_tag.centroid_span, None);
     assert_eq!(dms_tag.locked_columns_hex, "0x0000000000000000");
     assert!(dms_tag.top_single_mutants.is_empty());
-    assert!(rep_tag.diagnostics.iter().any(|d| {
+    assert!(rep_tag.all_diagnostics().iter().any(|d| {
         d.code == AuditDiagnosticCode::DmsWindowUnaligned
             && d.severity == ConstructDiagnosticSeverity::Skipped
     }));
@@ -491,7 +491,7 @@ fn lane1a_3a_tag_only_and_ctag_dms_emit_window_unaligned_and_oob_errors() {
     assert_eq!(rep_ctag.dms_window.as_ref().expect("c-tag").window_cols, 0);
     assert!(
         rep_ctag
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code == AuditDiagnosticCode::DmsWindowUnaligned)
     );
@@ -827,12 +827,19 @@ fn lane1a_5a_omp_beta_barrel_pross_abstention_and_coherence_rule3() {
         AuditDiagnosticCode::OmpBetaBarrelInCytosolic,
         "OMP detected".to_owned(),
     ));
-    let report = ConstructAuditReportDto {
+    let (issues, checks) = crate::fasta_input::partition_raw_diagnostics(diags);
+    let mut report = ConstructAuditReportDto {
         intent: ConstructCompartmentIntent::Cytosolic,
         chains: vec![ch],
-        diagnostics: diags,
+        issues,
+        checks,
         ..ConstructAuditReportDto::default()
     };
+    crate::fasta_input::finalize_normalized_report(
+        &mut report,
+        crate::AuditDetailLevel::Standard,
+        false,
+    );
     assert!(check_report_coherence(&report).is_empty());
 }
 
@@ -946,8 +953,8 @@ fn lane1a_6a_unanchored_ortholog_delta_e_retired_while_anchored_and_exact_preser
         .expect("unanchored ortholog audit");
     assert!(rep_unanchored.chains[0].construct_fitness.is_none());
     let skip_diag = rep_unanchored
-        .diagnostics
-        .iter()
+        .all_diagnostics()
+        .into_iter()
         .find(|d| {
             d.code == AuditDiagnosticCode::EpistasisFitnessSkipped
                 && d.severity == ConstructDiagnosticSeverity::Skipped
@@ -957,8 +964,8 @@ fn lane1a_6a_unanchored_ortholog_delta_e_retired_while_anchored_and_exact_preser
         skip_diag.message.contains("unanchored") && skip_diag.message.contains("UPI0000498077")
     );
     if let Some(pass_diag) = rep_unanchored
-        .diagnostics
-        .iter()
+        .all_diagnostics()
+        .into_iter()
         .find(|d| d.code == AuditDiagnosticCode::CladeConservationPass)
     {
         assert!(!pass_diag.message.contains("ΔE ="));
@@ -1036,7 +1043,7 @@ fn lane1a_6b_unanchored_sabotage_still_escalates_destabilizing_warning() {
             .and_then(|f| f.effect_class),
         Some(MutationalEffectClass::Destabilizing)
     );
-    assert!(rep_sab.diagnostics.iter().any(|d| {
+    assert!(rep_sab.all_diagnostics().iter().any(|d| {
         d.code == AuditDiagnosticCode::EvolutionaryFitnessDestabilizing
             && d.severity == ConstructDiagnosticSeverity::Warning
     }));

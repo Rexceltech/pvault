@@ -8,9 +8,7 @@
 use pvault_3d::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms, synthesize_ideal_backbone};
 use pvault_3d::state3di::extract_3di_sequence;
 use pvault_audit::{ConstructAuditQuery, VaultAuditExt};
-use pvault_core::biophysics::{
-    ConstructCompartmentIntent, ConstructDiagnosticSeverity, ConstructPreFlightStatus,
-};
+use pvault_core::biophysics::{ConstructCompartmentIntent, ConstructPreFlightStatus};
 use pvault_core::types::{
     CanonicalSpan0, CentroidCol0, ClusterId, ConstructDefect, QueryCol0, Residue, StructureSource,
     TaxId, TopologyMode,
@@ -444,7 +442,7 @@ fn assert_flz1_and_flz13_apo_metal_audit(rep: &pvault_audit::ConstructAuditRepor
         flz1_buf.net_charge_ph74.to_bits()
     );
     assert_eq!(
-        flz1.net_charge_ph74.to_bits(),
+        flz1.net_charge_ph74.expect("net_charge_ph74").to_bits(),
         flz1_cp.expressed_charge_ph74.to_bits()
     );
     assert!(
@@ -463,14 +461,14 @@ fn assert_flz1_and_flz13_apo_metal_audit(rep: &pvault_audit::ConstructAuditRepor
             .any(|v| v.variant_id == "cys_scrubbed")
     );
     assert!(
-        !rep.diagnostics
+        !rep.issues
             .iter()
             .any(|d| d.chain_id == Some(5) && d.code.as_str() == "EXPOSED_FREE_CYSTEINE_3D")
     );
     assert!(
-        !rep.diagnostics.iter().any(|d| d.chain_id == Some(5)
+        !rep.issues.iter().any(|d| d.chain_id == Some(5)
             && d.code.as_str() == "LONG_DISORDERED_SEGMENT"
-            && d.severity == ConstructDiagnosticSeverity::Warning),
+            && d.severity == pvault_audit::AuditIssueSeverity::Warning),
         "Uniform/unannotated FLZ1 fixture without low-pLDDT 3D confirmation must not emit Warning LONG_DISORDERED_SEGMENT"
     );
 
@@ -495,7 +493,7 @@ fn assert_flz1_and_flz13_apo_metal_audit(rep: &pvault_audit::ConstructAuditRepor
         "Supernumerary SSCCLC cysteine must remain exposed as a free thiol: {flz13_exp:?}"
     );
     let flz13_cys_diag = rep
-        .diagnostics
+        .issues
         .iter()
         .find(|d| d.chain_id == Some(6) && d.code.as_str() == "EXPOSED_FREE_CYSTEINE_3D")
         .expect("FLZ13 EXPOSED_FREE_CYSTEINE_3D for C87, supernumerary SSCCLC Cys, & C194");
@@ -530,8 +528,8 @@ fn wave4_arath_6chain_complex_apo_znf_crop_cys_mask_and_kinb3_tolerance() {
 
     assert_eq!(
         rep.error_count, 0,
-        "Wild-type 6-chain ARATH complex must emit 0 Pre-Flight ERRORs, got diagnostics: {:?}",
-        rep.diagnostics
+        "Wild-type 6-chain ARATH complex must emit 0 Pre-Flight ERRORs, got issues: {:?}",
+        rep.issues
     );
     assert_eq!(rep.status, ConstructPreFlightStatus::Warning);
 
@@ -539,11 +537,11 @@ fn wave4_arath_6chain_complex_apo_znf_crop_cys_mask_and_kinb3_tolerance() {
     let kinb3 = &rep.chains[2];
     assert_ne!(kinb3.status, ConstructPreFlightStatus::Error);
     assert!(
-        !rep.diagnostics
+        !rep.issues
             .iter()
             .any(|d| d.chain_id == Some(3) && d.code.as_str() == "ULTRACONSERVED_VIOLATION"),
         "KINB3 Thr95 vs 'S' must never emit ULTRACONSERVED_VIOLATION: {:?}",
-        rep.diagnostics
+        rep.issues
     );
 
     assert_flz1_and_flz13_apo_metal_audit(&rep);
@@ -926,11 +924,12 @@ fn wave4_dag1_human_crop_and_internal_mucin_idr_remediation_coherence() {
     );
     assert!(
         rep_cyto
-            .diagnostics
+            .checks
+            .skipped
             .iter()
             .any(|d| d.code.as_str() == "SOLUBLE_CORE_CROP_SKIPPED"),
         "Cytosolic Type-I abstention must emit SOLUBLE_CORE_CROP_SKIPPED: {:?}",
-        rep_cyto.diagnostics
+        rep_cyto.checks
     );
 
     // Under Secreted intent, DAG1_HUMAN retains the 28..=753 soluble ectodomain crop.
@@ -951,23 +950,23 @@ fn wave4_dag1_human_crop_and_internal_mucin_idr_remediation_coherence() {
         ch.soluble_core_crop
     );
     assert!(
-        !rep.diagnostics
-            .iter()
-            .any(|d| d.code.as_str() == "TERMINAL_BOUNDARY_CAP_PASS"),
+        !rep.checks
+            .has_code(pvault_audit::AuditDiagnosticCode::TerminalBoundaryCapPass),
         "TERMINAL_BOUNDARY_CAP_PASS must be suppressed on MatureRaw when crop_applied == true"
     );
     assert!(
-        rep.diagnostics
+        rep.checks
+            .skipped
             .iter()
             .any(|d| d.code.as_str() == "TERMINAL_BOUNDARY_CAP_SKIPPED"),
-        "TERMINAL_BOUNDARY_CAP_SKIPPED must be emitted in raw diagnostics when crop_applied == true"
+        "TERMINAL_BOUNDARY_CAP_SKIPPED must be emitted in raw checks.skipped when crop_applied == true"
     );
     let idr_diag = rep
-        .diagnostics
+        .issues
         .iter()
         .find(|d| d.code.as_str() == "LONG_DISORDERED_SEGMENT")
         .expect("DAG1 mucin LONG_DISORDERED_SEGMENT");
-    assert_eq!(idr_diag.severity, ConstructDiagnosticSeverity::Warning);
+    assert_eq!(idr_diag.severity, pvault_audit::AuditIssueSeverity::Warning);
     assert!(
         idr_diag.action_kind.is_none() && idr_diag.action_payload.is_none(),
         "Internal mucin IDR inside 28..=753 must NOT emit a terminal crop_core button: {idr_diag:?}"
@@ -1085,27 +1084,36 @@ fn req6_arath_cropped_only_companion_diagnostics_for_tps11_and_kinb2_core_liabil
             .expect("crop")
             .crop_applied
     );
+    let post_crop = rep.post_crop.as_ref().expect("post_crop delta");
     assert!(
-        rep.post_crop_diagnostics
+        post_crop
+            .issues
             .iter()
             .any(|d| d.chain_id == Some(1) && d.code.as_str() == "EXPOSED_FREE_CYSTEINE_3D"),
-        "TPS11 surviving core Cys must emit post-crop EXPOSED_FREE_CYSTEINE_3D: {:?}",
-        rep.post_crop_diagnostics
+        "TPS11 surviving core Cys must emit post-crop EXPOSED_FREE_CYSTEINE_3D: {post_crop:?}"
     );
     assert!(
-        rep.post_crop_diagnostics.iter().any(|d| {
+        post_crop.issues.iter().any(|d| {
             d.chain_id == Some(2)
                 && d.code.as_str() == "EXPOSED_FREE_CYSTEINE_3D"
                 && d.message.contains("Cys109")
         }),
-        "KINB2 surviving core Cys109 must emit post-crop EXPOSED_FREE_CYSTEINE_3D: {:?}",
-        rep.post_crop_diagnostics
+        "KINB2 surviving core Cys109 must emit post-crop EXPOSED_FREE_CYSTEINE_3D: {post_crop:?}"
     );
-    // 1:1 count invariant on raw diagnostics
+    // 1:1 count invariant on raw normalized issues + checks
     assert_eq!(
-        rep.error_count + rep.warning_count + rep.info_count + rep.pass_count + rep.skipped_count,
-        rep.diagnostics.len()
+        rep.error_count + rep.warning_count + rep.info_count,
+        rep.issues.len()
     );
+    let passed_total = rep.checks.passed.len()
+        + rep
+            .checks
+            .chain_passed
+            .iter()
+            .map(|e| e.codes.len())
+            .sum::<usize>();
+    assert_eq!(rep.pass_count, passed_total);
+    assert_eq!(rep.skipped_count, rep.checks.skipped.len());
     for (chain, acc) in [
         (&rep.chains[0], "Q9ZV48/1-862"),
         (&rep.chains[1], "Q9SCY5/1-289"),

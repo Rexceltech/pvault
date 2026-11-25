@@ -42,29 +42,20 @@ fn wrap_report(
     shared_pdb_assemblies: Vec<SharedPdbAssemblyDto>,
     compartment_conflict: bool,
 ) -> ConstructAuditReportDto {
-    ConstructAuditReportDto {
+    let (issues, checks) = crate::fasta_input::partition_raw_diagnostics(diagnostics);
+    let mut report = ConstructAuditReportDto {
         vault: Some("test.pvault".to_owned()),
         intent: ConstructCompartmentIntent::Cytosolic,
-        status: if diagnostics
-            .iter()
-            .any(|d| d.severity == ConstructDiagnosticSeverity::Error)
-        {
-            ConstructPreFlightStatus::Error
-        } else if diagnostics
-            .iter()
-            .any(|d| d.severity == ConstructDiagnosticSeverity::Warning)
-        {
-            ConstructPreFlightStatus::Warning
-        } else {
-            ConstructPreFlightStatus::Pass
-        },
         chains,
-        diagnostics,
+        issues,
+        checks,
         novelty_status: ConstructNoveltyStatus::NovelComplex,
         shared_pdb_assemblies,
         compartment_conflict,
         ..ConstructAuditReportDto::default()
-    }
+    };
+    crate::fasta_input::recompute_normalized_report_counts_and_sort(&mut report);
+    report
 }
 
 /// Req 1: Pure `SignalPeptide` constructs (GPX4-like cytosolic) never emit
@@ -175,16 +166,14 @@ fn lane1b_req2_internal_tag_protease_collision_and_coherence_rule4() {
         .expect("audit His6-TEV with internal ENLYFQS");
     assert!(
         rep_tev
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code == AuditDiagnosticCode::CleavableTagDetected),
         "Expected CLEAVABLE_TAG_DETECTED: {:?}",
-        rep_tev.diagnostics
+        rep_tev.all_diagnostics()
     );
     let collision_diag = rep_tev
-        .diagnostics
-        .iter()
-        .find(|d| {
+        .all_diagnostics().into_iter().find(|d| {
             d.code == AuditDiagnosticCode::EndogenousProteaseCleavageSite
                 && d.severity == ConstructDiagnosticSeverity::Warning
                 && d.message.contains("@tev_protease")
@@ -195,7 +184,7 @@ fn lane1b_req2_internal_tag_protease_collision_and_coherence_rule4() {
                 "Internal @tev_protease must emit Warning ENDOGENOUS_PROTEASE_CLEAVAGE_SITE citing @tev_protease and TEV; motifs={:?}; cp={:?}; diags={:?}",
                 rep_tev.chains[0].liability_motifs,
                 rep_tev.chains[0].cleavage_profile,
-                rep_tev.diagnostics
+                rep_tev.all_diagnostics()
             )
         });
     assert!(
@@ -219,11 +208,11 @@ fn lane1b_req2_internal_tag_protease_collision_and_coherence_rule4() {
         .expect("audit clean His6-TEV");
     assert!(
         !rep_clean
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code == AuditDiagnosticCode::EndogenousProteaseCleavageSite),
         "Tag's own N-term TEV site must NOT trigger internal protease collision: {:?}",
-        rep_clean.diagnostics
+        rep_clean.all_diagnostics()
     );
 
     // 3. Cross-protease non-collision: His6-TEV carrying internal Thrombin (LVPRGS) must NOT collide with TEV
@@ -233,11 +222,11 @@ fn lane1b_req2_internal_tag_protease_collision_and_coherence_rule4() {
         .expect("audit His6-TEV with internal Thrombin");
     assert!(
         !rep_cross
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code == AuditDiagnosticCode::EndogenousProteaseCleavageSite),
         "Internal Thrombin motif under active TEV tag must NOT false-trigger collision: {:?}",
-        rep_cross.diagnostics
+        rep_cross.all_diagnostics()
     );
 }
 
@@ -454,7 +443,7 @@ fn lane1b_req4_single_source_ndegron_prose_eliminates_p1_pro_and_hrv3c_contradic
     ch_cpro.cleavage_profile.as_mut().expect("cp").cleavage_pos =
         pvault_core::types::ConstructPos1::new(10);
     ch_cpro.cleavage_profile.as_mut().expect("cp").protease_site = Some("SUMO/Ulp1".to_owned());
-    assert_eq!(ch_cpro.cp().mature_n_degron.first_residue, 'P');
+    assert_eq!(ch_cpro.cp().neo_n_terminus, 'P');
     let diags_cpro = build_test_chain_diagnostics(
         &ch_cpro,
         ConstructCompartmentIntent::Cytosolic,
@@ -740,7 +729,7 @@ fn lane1b_req6_buffer_zone_verdict_symmetry_boundaries_and_multimer_reconciliati
         in_precipitation_zone: false,
         active_pi: 7.90_f32,
         net_charge_ph74: 2.50_f32,
-        charge_curve_ph55_95: [2.50_f32; 17],
+        charge_curve_ph55_95: Some([2.50_f32; 17]),
         ..IsoelectricBufferAuditDto::default()
     });
     let diags_790 = build_test_chain_diagnostics(
@@ -779,7 +768,7 @@ fn lane1b_req6_buffer_zone_verdict_symmetry_boundaries_and_multimer_reconciliati
         in_precipitation_zone: true,
         active_pi: 6.50_f32,
         net_charge_ph74: -1.50_f32,
-        charge_curve_ph55_95: [-1.496_f32; 17],
+        charge_curve_ph55_95: Some([-1.496_f32; 17]),
         ..IsoelectricBufferAuditDto::default()
     });
     let diags_round = build_test_chain_diagnostics(

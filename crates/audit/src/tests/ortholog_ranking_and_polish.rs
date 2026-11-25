@@ -198,7 +198,7 @@ fn vault_ortholog_pipeline_rejects_non_improving_wt_scores_indel_query_id_and_su
     );
     assert!(
         !rep_empty
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE"),
         "SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE must be suppressed when backup_orthologs is empty"
@@ -243,8 +243,8 @@ fn vault_ortholog_pipeline_rejects_non_improving_wt_scores_indel_query_id_and_su
         "Indel-shifted ortholog must get alignment-based pct_id_to_query >= 95%, got {qid}%"
     );
     let rescue_diag = rep_indel
-        .diagnostics
-        .iter()
+        .all_diagnostics()
+        .into_iter()
         .find(|d| d.code.as_str() == "SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE")
         .expect("SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE");
     assert!(
@@ -361,8 +361,8 @@ fn heteromer_strain_normalized_paired_species_boost_and_interface_caution() {
         "Strain TaxID=83333 normalized to species 562 must beat 26 unpaired 0-Cys decoys and bypass the 24-decode cap"
     );
     let diag_a = rep
-        .diagnostics
-        .iter()
+        .all_diagnostics()
+        .into_iter()
         .find(|d| d.chain_id == Some(1) && d.code.as_str() == "SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE")
         .expect("Chain A rescue diagnostic");
     assert!(
@@ -387,8 +387,8 @@ fn heteromer_strain_normalized_paired_species_boost_and_interface_caution() {
         )))
         .expect("homomer audit");
     let hom_diag = hom_rep
-        .diagnostics
-        .iter()
+        .all_diagnostics()
+        .into_iter()
         .find(|d| d.code.as_str() == "SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE")
         .expect("Homomer rescue diagnostic");
     assert!(

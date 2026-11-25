@@ -36,12 +36,13 @@ pub use coherence::{CoherenceViolation, CoherenceViolationKind, check_report_coh
 pub use diagnostics::AuditDiagnosticCode;
 pub use domak_3d::{Domak3dInput, segment_domains_domak_3d};
 pub use dto::{
-    ChainSurfaceAuditDto, ChainViabilityDto, CofactorAnnotationDto, CofactorProvenance,
-    ComplexViabilityReportDto, ConstructAuditQuery, ConstructAuditReportDto,
-    ConstructColumnViolationDto, ConstructDefectKind, ConstructDiagnosticItemDto,
-    ConstructDomainSource, ConstructDomainSpanDto, ConstructNoveltyStatus,
-    ConstructTemplateMutationDto, DEFAULT_MAX_ACTIVE_COLS, DiagnosticActionKind, OrthologBackupDto,
-    PdbSubunitMappingDto, ProjectedDomainTemplateDto, SharedPdbAssemblyDto,
+    AuditChecksSummaryDto, AuditDetailLevel, AuditIssueDto, AuditIssueSeverity,
+    ChainPassedChecksDto, ChainSurfaceAuditDto, ChainViabilityDto, CofactorAnnotationDto,
+    CofactorProvenance, ComplexViabilityReportDto, ConstructAuditQuery, ConstructAuditReportDto,
+    ConstructColumnViolationDto, ConstructDefectKind, ConstructDomainSource,
+    ConstructDomainSpanDto, ConstructNoveltyStatus, ConstructTemplateMutationDto,
+    DEFAULT_MAX_ACTIVE_COLS, DiagnosticActionKind, OrthologBackupDto, PdbSubunitMappingDto,
+    PostCropDeltaDto, ProjectedDomainTemplateDto, SharedPdbAssemblyDto, SkippedCheckDto,
     SynthesizedConstructVariantDto, VariantMutationDto, opt_structure_source_wire,
 };
 pub use fasta_input::{
@@ -71,7 +72,10 @@ use diagnostics::{
     append_novelty_diagnostics, collapse_uniform_opt_out_skipped_diagnostics,
     dedup_post_crop_against_raw,
 };
-use fasta_input::{finalize_empty_audit_report, recompute_report_counts_and_sort};
+use dto::ConstructDiagnosticItemDto;
+use fasta_input::{
+    finalize_empty_audit_report, finalize_normalized_report, partition_raw_diagnostics,
+};
 use multimer::MultimerPairingContext;
 use pvault_core::biophysics::{
     BuiltInFusionTagHit, ConstructDiagnosticCategory, ConstructDiagnosticSeverity,
@@ -563,6 +567,7 @@ pub(crate) struct AuditCoreRequest<'a> {
     pub(crate) query: &'a ConstructAuditQuery<'a>,
     pub(crate) explicit_cid: Option<ClusterId>,
     pub(crate) seeded_unique_member_sid: Option<SeqId>,
+    pub(crate) extra_input_issues: &'a [AuditIssueDto],
 }
 
 /// Maximum batch candidates sampled for modal-cluster cold batch seeding (`INV-W1A-MODAL-BATCH-SEED-5`).
@@ -595,14 +600,14 @@ struct EmptyChainSeedSpec<'a> {
 
 struct BatchValidationResult {
     sampled_candidates: Vec<ParsedBatchCandidate>,
-    empty_entry_diagnostics: Vec<ConstructDiagnosticItemDto>,
+    empty_entry_issues: Vec<AuditIssueDto>,
 }
 
 fn validate_batch_and_dms_request(
     query: &ConstructAuditQuery<'_>,
 ) -> anyhow::Result<BatchValidationResult> {
     let mut sampled_candidates: Vec<ParsedBatchCandidate> = Vec::new();
-    let mut empty_entry_diagnostics: Vec<ConstructDiagnosticItemDto> = Vec::new();
+    let mut empty_entry_issues: Vec<AuditIssueDto> = Vec::new();
     if let Some(seqs) = query.batch_construct_seqs {
         if seqs.is_empty() {
             anyhow::bail!("construct_seqs cannot be empty");
@@ -617,9 +622,9 @@ fn validate_batch_and_dms_request(
         for (idx, raw) in seqs.iter().enumerate() {
             let (label, res) = parse_labeled_construct_sequence_tolerant(raw.as_ref(), idx)?;
             if res.is_empty() {
-                empty_entry_diagnostics.push(
-                    ConstructDiagnosticItemDto::for_complex(
-                        ConstructDiagnosticSeverity::Warning,
+                empty_entry_issues.push(
+                    AuditIssueDto::for_complex(
+                        AuditIssueSeverity::Warning,
                         ConstructDiagnosticCategory::InputValidation,
                         AuditDiagnosticCode::EmptySequence,
                         format!(
@@ -659,7 +664,7 @@ fn validate_batch_and_dms_request(
     }
     Ok(BatchValidationResult {
         sampled_candidates,
-        empty_entry_diagnostics,
+        empty_entry_issues,
     })
 }
 
@@ -672,11 +677,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     ) -> anyhow::Result<ConstructAuditReportDto> {
         let BatchValidationResult {
             sampled_candidates: sampled_batch_candidates,
-            empty_entry_diagnostics,
+            empty_entry_issues,
         } = validate_batch_and_dms_request(query)?;
         let raw_is_empty = query.fasta_or_seq.trim().is_empty();
         let mut parsed = parse_audit_chains_tolerant(query.fasta_or_seq);
-        parsed.diagnostics.extend(empty_entry_diagnostics);
+        parsed.issues.extend(empty_entry_issues);
         let mut explicit_cid = match query.cluster_selector {
             Some(sel) => Some(self.reader().resolve_cluster(sel)?),
             None => None,
@@ -743,7 +748,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             effective_query.pairing_strategy,
         );
 
-        let mut report = self.build_construct_audit_report_core(AuditCoreRequest {
+        self.build_construct_audit_report_core(AuditCoreRequest {
             prepared: &prepared,
             primary_clusters: &primary_clusters,
             exact_member_anchors: &exact_member_anchors,
@@ -754,12 +759,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             query: &effective_query,
             explicit_cid,
             seeded_unique_member_sid,
-        })?;
-        if !parsed.diagnostics.is_empty() {
-            report.diagnostics.extend(parsed.diagnostics);
-            recompute_report_counts_and_sort(&mut report);
-        }
-        Ok(report)
+            extra_input_issues: &parsed.issues,
+        })
     }
 
     fn classify_audit_chain_modes(
@@ -770,7 +771,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         candidate_seqs: Option<&RoaringBitmap>,
     ) -> Vec<ChainAuditExecutionMode> {
         let mut modes = vec![ChainAuditExecutionMode::FullProtein; parsed.chains.len()];
-        for diag in &parsed.diagnostics {
+        for diag in &parsed.issues {
             let short_circuit_mode = match diag.code {
                 AuditDiagnosticCode::AmbiguousResidueSequence => {
                     Some(ChainAuditExecutionMode::AmbiguousSequenceShortCircuit)
@@ -1121,7 +1122,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             }
             return Ok(Some(finalize_empty_audit_report(
                 query.intent,
-                std::mem::take(&mut parsed.diagnostics),
+                std::mem::take(&mut parsed.issues),
             )));
         }
 
@@ -1135,7 +1136,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             };
             let rep = &spec.sampled_batch_candidates[rep_idx];
             *explicit_cid = Some(modal_cid);
-            parsed.diagnostics.clear();
+            parsed.issues.clear();
             parsed.chains.push(ParsedFastaChain {
                 chain_id: 0,
                 header: rep.label.clone(),
@@ -1162,7 +1163,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         if let Some(cid) = *explicit_cid {
             let profile = self.reader().unpack_centroid_profile(cid)?;
             if !profile.residues.is_empty() {
-                parsed.diagnostics.clear();
+                parsed.issues.clear();
                 let centroid_hdr = format!("cluster_{}_centroid", cid.get());
                 let termini = self.reader().cluster_centroid_termini(cid);
                 parsed.chains.push(ParsedFastaChain {
@@ -1183,7 +1184,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         }
         Ok(Some(finalize_empty_audit_report(
             query.intent,
-            std::mem::take(&mut parsed.diagnostics),
+            std::mem::take(&mut parsed.issues),
         )))
     }
 
@@ -1233,7 +1234,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 format!("{acc} {desc}")
             };
             let termini = self.reader().seq_termini_at(sid);
-            parsed.diagnostics.clear();
+            parsed.issues.clear();
             parsed.chains.push(ParsedFastaChain {
                 chain_id: 0,
                 header: acc,
@@ -1309,6 +1310,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             query: &default_q,
             explicit_cid: None,
             seeded_unique_member_sid: None,
+            extra_input_issues: &[],
         })
         .unwrap_or_default()
     }
@@ -2166,6 +2168,7 @@ struct ComplexEvalInputs<'a> {
 struct ReportDiagnosticOutputs<'a> {
     diagnostics: &'a mut Vec<ConstructDiagnosticItemDto>,
     post_crop_diagnostics: &'a mut Vec<ConstructDiagnosticItemDto>,
+    cropped_chain_ids: &'a mut Vec<u32>,
 }
 
 impl<S: VaultStorage> AuditSvc<'_, S> {
@@ -2381,6 +2384,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
     ) -> anyhow::Result<ConstructAuditReportDto> {
         let mut diagnostics = Vec::new();
         let mut post_crop_diagnostics = Vec::new();
+        let mut cropped_chain_ids = Vec::new();
         let mut chains = Vec::with_capacity(input.prepared.len());
         let mut primary_hoisted: Option<HoistedClusterEpistasisTable> = None;
 
@@ -2408,6 +2412,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         let mut diag_out = ReportDiagnosticOutputs {
             diagnostics: &mut diagnostics,
             post_crop_diagnostics: &mut post_crop_diagnostics,
+            cropped_chain_ids: &mut cropped_chain_ids,
         };
         self.evaluate_all_audit_chains(
             &input,
@@ -2434,12 +2439,19 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             &mut diag_out,
         );
 
-        let batch_dms = self.finalize_optional_primary_batch_and_dms(
+        let mut batch_dms = self.finalize_optional_primary_batch_and_dms(
             &input,
             primary_hoisted.as_ref(),
             chains.first(),
         )?;
-        diagnostics.extend(batch_dms.skipped_diagnostics);
+        diagnostics.extend(std::mem::take(&mut batch_dms.skipped_diagnostics));
+        diagnostics.extend(
+            input
+                .extra_input_issues
+                .iter()
+                .cloned()
+                .map(AuditIssueDto::into_raw_diagnostic),
+        );
 
         collapse_uniform_opt_out_skipped_diagnostics(
             &chains,
@@ -2448,30 +2460,25 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             &mut diagnostics,
         );
 
-        let mut report = ConstructAuditReportDto {
-            vault: input.query.vault_name.map(str::to_owned),
-            status: ConstructPreFlightStatus::Pass,
-            error_count: 0,
-            warning_count: 0,
-            info_count: 0,
-            skipped_count: 0,
-            pass_count: 0,
-            intent: input.query.intent,
-            novelty_status: novelty_eval.novelty_status,
-            paired_species_count: pairing_eval.paired_species_count,
-            operon_pair_count: pairing_eval.operon_pair_count,
-            compartment_conflict: pairing_eval.compartment_conflict,
-            compartment_summary: pairing_eval.compartment_summary,
-            cofactors,
-            shared_pdb_assemblies: novelty_eval.shared_pdb_assemblies,
-            diagnostics,
-            post_crop_diagnostics,
-            chains,
-            batch_leaderboard: batch_dms.batch_leaderboard,
-            dms_window: batch_dms.dms_window,
-        };
-        recompute_report_counts_and_sort(&mut report);
-        Ok(report)
+        debug_assert!(
+            coherence::check_raw_linker_pass_on_hydrophobic_collapse(&chains, &diagnostics)
+                .is_empty(),
+            "INV-AUDIT-CHECKS-ISSUES-2: raw INTER_DOMAIN_LINKER_PASS emitted on HydrophobicCollapseRisk span"
+        );
+
+        Ok(assemble_and_finalize_audit_report(
+            input.query,
+            NormalizedReportAssembly {
+                novelty_eval,
+                pairing_eval,
+                cofactors,
+                chains,
+                batch_dms,
+                diagnostics,
+                post_crop_diagnostics,
+                cropped_chain_ids,
+            },
+        ))
     }
 
     /// Evaluates every expressed-sequence equivalence class in `eval_ctx.partition` ONCE on its
@@ -2543,20 +2550,28 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             {
                 *primary_hoisted = Some(h_table);
             }
+            let rep_was_cropped = !rep_diags.full_post_crop.is_empty();
             let dedup_post = dedup_post_crop_against_raw(&rep_diags.raw, rep_diags.full_post_crop);
             diag_out.diagnostics.extend(rep_diags.raw);
             diag_out.post_crop_diagnostics.extend(dedup_post);
+            if rep_was_cropped {
+                diag_out.cropped_chain_ids.push(rep_dto.chain_id);
+            }
 
             for &m in &class.member_indices {
                 if m == rep_idx {
                     continue;
                 }
-                chain_slots[m] = Some(project_copy_chain_dto(
+                let copy = project_copy_chain_dto(
                     &rep_dto,
                     &rep_dto.header,
                     m,
                     &input.prepared[m].expressed_chain.header,
-                ));
+                );
+                if rep_was_cropped {
+                    diag_out.cropped_chain_ids.push(copy.chain_id);
+                }
+                chain_slots[m] = Some(copy);
             }
             chain_slots[rep_idx] = Some(rep_dto);
         }
@@ -2651,7 +2666,9 @@ fn project_copy_chain_dto(
     copy.identical_to_chain_id = Some(rep_dto.chain_id);
     copy.backup_orthologs.clear();
     for v in &mut copy.recommended_variants {
-        v.fasta_snippet = restamp_variant_fasta_snippet(&v.fasta_snippet, rep_header, copy_header);
+        if let Some(ref mut snippet) = v.fasta_snippet {
+            *snippet = restamp_variant_fasta_snippet(snippet, rep_header, copy_header);
+        }
     }
     copy
 }
@@ -3237,4 +3254,61 @@ fn reanchor_parent_anchored_top_defects(
         let cand = project_batch_seq_onto_centroid(h_table, &cand_res);
         entry.top_defect = compute_parent_relative_top_defect(h_table, &parent, &cand);
     }
+}
+
+struct NormalizedReportAssembly {
+    novelty_eval: multimer::PdbNoveltyEvaluation,
+    pairing_eval: multimer::ComplexPairingEvaluation,
+    cofactors: Vec<CofactorAnnotationDto>,
+    chains: Vec<ChainViabilityDto>,
+    batch_dms: chain_eval::BatchAndDmsEvalOutcome,
+    diagnostics: Vec<ConstructDiagnosticItemDto>,
+    post_crop_diagnostics: Vec<ConstructDiagnosticItemDto>,
+    cropped_chain_ids: Vec<u32>,
+}
+
+fn assemble_and_finalize_audit_report(
+    query: &ConstructAuditQuery<'_>,
+    mut parts: NormalizedReportAssembly,
+) -> ConstructAuditReportDto {
+    let (issues, checks) = partition_raw_diagnostics(parts.diagnostics);
+    parts.cropped_chain_ids.sort_unstable();
+    parts.cropped_chain_ids.dedup();
+    let post_crop = if parts.cropped_chain_ids.is_empty() && parts.post_crop_diagnostics.is_empty()
+    {
+        None
+    } else {
+        let (pc_issues, pc_checks) = partition_raw_diagnostics(parts.post_crop_diagnostics);
+        Some(PostCropDeltaDto {
+            issues: pc_issues,
+            checks: pc_checks,
+            evaluated_chain_ids: parts.cropped_chain_ids,
+        })
+    };
+
+    let mut report = ConstructAuditReportDto {
+        vault: query.vault_name.map(str::to_owned),
+        status: ConstructPreFlightStatus::Pass,
+        error_count: 0,
+        warning_count: 0,
+        info_count: 0,
+        skipped_count: 0,
+        pass_count: 0,
+        intent: query.intent,
+        novelty_status: parts.novelty_eval.novelty_status,
+        paired_species_count: parts.pairing_eval.paired_species_count,
+        operon_pair_count: parts.pairing_eval.operon_pair_count,
+        compartment_conflict: parts.pairing_eval.compartment_conflict,
+        compartment_summary: parts.pairing_eval.compartment_summary,
+        cofactors: parts.cofactors,
+        shared_pdb_assemblies: parts.novelty_eval.shared_pdb_assemblies,
+        issues,
+        checks,
+        post_crop,
+        chains: parts.chains,
+        batch_leaderboard: parts.batch_dms.batch_leaderboard,
+        dms_window: parts.batch_dms.dms_window,
+    };
+    finalize_normalized_report(&mut report, query.detail, query.include_curves);
+    report
 }

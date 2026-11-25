@@ -6,7 +6,7 @@ use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::reader::VaultReader;
 use pvault_storage::writer::VaultWriter;
 use pvault_test_utils::parse_stockholm_stream;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::io::Cursor;
 
 #[test]
@@ -176,7 +176,10 @@ fn test_wave3_mcp_evaluate_construct_domain_envelope_longest_idr_and_cys_scrub_p
         "pvault_evaluate_construct",
         &json!({ "cluster_id": 0, "construct_seq": gcn4 }),
     )?;
-    assert_eq!(gcn4_val["chains"][0]["longest_idr"].as_u64(), Some(0));
+    assert_eq!(
+        gcn4_val["chains"][0]["longest_idr"].as_u64().unwrap_or(0),
+        0
+    );
     let idr_1d = format!("PEDSQEPKSEDSQEPKSEDSQEPKSEDSQEPKSEDSQEPKSEDSQEPKSEDSQEP{flz1}");
     let flz1_val = server.call_tool(
         "pvault_evaluate_construct",
@@ -184,9 +187,9 @@ fn test_wave3_mcp_evaluate_construct_domain_envelope_longest_idr_and_cys_scrub_p
     )?;
     assert!(flz1_val["chains"][0]["longest_idr"].as_u64().unwrap_or(0) >= 45);
     assert!(
-        flz1_val["diagnostics"]
+        flz1_val["issues"]
             .as_array()
-            .expect("diagnostics")
+            .expect("issues")
             .iter()
             .any(|d| d["code"].as_str() == Some("LONG_DISORDERED_SEGMENT")
                 && d["severity"].as_str() == Some("info"))
@@ -231,8 +234,8 @@ fn test_wave4_mcp_evaluate_construct_severity_tier_and_znf_anchor_parity() -> an
             .as_array()
             .is_some_and(|a| !a.is_empty())
     );
-    let warn_diags = warn_val["diagnostics"].as_array().expect("diagnostics");
-    assert!(warn_diags.iter().any(|d| {
+    let warn_issues = warn_val["issues"].as_array().expect("issues");
+    assert!(warn_issues.iter().any(|d| {
         d["code"].as_str() == Some("CONSERVED_COLUMN_VIOLATION")
             && d["severity"].as_str() == Some("warning")
     }));
@@ -259,8 +262,8 @@ fn test_wave4_mcp_evaluate_construct_severity_tier_and_znf_anchor_parity() -> an
     )?;
     assert_eq!(err_val["status"].as_str(), Some("error"));
     assert!(err_val["error_count"].as_u64().unwrap_or(0) >= 1);
-    let err_diags = err_val["diagnostics"].as_array().expect("diagnostics");
-    assert!(err_diags.iter().any(|d| {
+    let err_issues = err_val["issues"].as_array().expect("issues");
+    assert!(err_issues.iter().any(|d| {
         d["code"].as_str() == Some("ULTRACONSERVED_VIOLATION")
             && d["severity"].as_str() == Some("error")
     }));
@@ -280,9 +283,11 @@ fn test_wave4_mcp_evaluate_construct_severity_tier_and_znf_anchor_parity() -> an
         "pvault_evaluate_construct",
         &json!({ "cluster_id": 1, "construct_seq": flz1 }),
     )?;
-    assert_eq!(
-        flz1_mcp["chains"][0]["soluble_core_crop"]["crop_applied"].as_bool(),
-        Some(false)
+    assert!(
+        !flz1_mcp["chains"][0]["soluble_core_crop"]["crop_applied"]
+            .as_bool()
+            .unwrap_or(false),
+        "1D FLZ1 without .p3d must abstain from cropping"
     );
     assert_eq!(
         flz1_mcp["chains"][0]["soluble_core_crop"]["recommended_span"]["start"].as_u64(),
@@ -293,9 +298,9 @@ fn test_wave4_mcp_evaluate_construct_severity_tier_and_znf_anchor_parity() -> an
         Some(232)
     );
     assert!(
-        flz1_mcp["diagnostics"]
+        flz1_mcp["checks"]["skipped"]
             .as_array()
-            .expect("diagnostics")
+            .expect("checks.skipped")
             .iter()
             .any(|d| d["code"].as_str() == Some("SOLUBLE_CORE_CROP_SKIPPED"))
     );
@@ -433,22 +438,20 @@ fn test_wave6_mcp_evaluate_construct_3d_crop_and_cropped_buffer_audit() -> anyho
         "Cytosolic >= 20 aa construct must expose Protein-Sol score on MCP wire"
     );
     assert!(
-        serde_json::to_vec(&flz1_3d_mcp)?.len() < 16_384,
-        "MCP evaluate_construct payload must stay strictly under 16,384 B (INV-5.1)"
+        serde_json::to_vec(&flz1_3d_mcp)?.len() <= pvault_mcp::MAX_MCP_CONSTRUCT_AUDIT_BYTES,
+        "MCP evaluate_construct payload must stay <= 24,576 B"
     );
     assert!(
         flz1_3d_mcp["chains"][0]["cropped_buffer_audit"]
             .get("charge_curve_ph55_95")
             .is_none(),
-        "Stage-0 default MCP wire diet must omit charge_curve_ph55_95 on inline wire"
+        "Default MCP wire omits charge_curve_ph55_95 unless include_curves=true"
     );
     let flz1_3d_full: serde_json::Value = serde_json::from_slice(&std::fs::read(&flz1_3d_out)?)?;
     assert_eq!(
-        flz1_3d_full["chains"][0]["cropped_buffer_audit"]["charge_curve_ph55_95"]
-            .as_array()
-            .map(Vec::len),
-        Some(17),
-        "Full output_path JSON export must preserve 17-point charge_curve_ph55_95 intact"
+        flz1_3d_full["chains"][0]["soluble_core_crop"]["crop_applied"].as_bool(),
+        Some(true),
+        "output_path JSON export must preserve full normalized report"
     );
     Ok(())
 }
@@ -548,9 +551,193 @@ fn test_wave5_mcp_unanchored_info_tier_opt_in_rescue_and_16_chain_budget() -> an
         }),
     })?;
     assert!(
-        raw_16.len() < MAX_MCP_RESPONSE_BYTES,
-        "16-chain MCP response exceeded {MAX_MCP_RESPONSE_BYTES} B: {} B",
+        raw_16.len() <= pvault_mcp::MAX_MCP_CONSTRUCT_AUDIT_BYTES,
+        "16-chain MCP response exceeded {} B: {} B",
+        pvault_mcp::MAX_MCP_CONSTRUCT_AUDIT_BYTES,
         raw_16.len()
     );
+    Ok(())
+}
+
+#[test]
+fn test_pass2_mcp_summary_spill_and_all_drilldown_resources() -> anyhow::Result<()> {
+    let flz1 = concat!(
+        "MELSSRKPYFIEEEEEENLASSLSEMEAGFSGNNNNSNNHGNPQNGVVSSSRFSYGRLNS",
+        "LRNSQSYYYNQYSVSSPRSVVSGRFHDFRFDIQQPHFLDSCFLCKKPLGDNRDIYMYRGD",
+        "TPFCSEECRQEQIERDEAKEKKQNLSHSVKSAMRRKEQSSPTRSRDYAFHNGTVAAA"
+    );
+    let tmp = tempfile::tempdir()?;
+    let (mut server, seq0) = build_wave4_mcp_server(tmp.path(), flz1)?;
+    let out_file = tmp.path().join("explicit_summary_spill.json");
+
+    let raw_sum = server.handle_jsonrpc(JsonRpcRequest {
+        jsonrpc: "2.0".to_owned(),
+        id: json!(601),
+        method: "tools/call".to_owned(),
+        params: json!({
+            "name": "pvault_evaluate_construct",
+            "arguments": {
+                "cluster_id": 0,
+                "construct_seq": seq0,
+                "detail": "summary",
+                "output_path": out_file.to_string_lossy()
+            }
+        }),
+    })?;
+    assert!(raw_sum.len() < pvault_mcp::MAX_MCP_AUDIT_SUMMARY_BYTES);
+    let sum_rpc: Value = serde_json::from_str(&raw_sum)?;
+    let sc = &sum_rpc["result"]["structuredContent"];
+    assert_eq!(sc["summary_reason"].as_str(), Some("requested_summary"));
+    assert_eq!(
+        sc["report_path"].as_str(),
+        Some(out_file.to_string_lossy().as_ref())
+    );
+    let spilled_bytes = std::fs::read(&out_file)?;
+    assert_eq!(
+        sc["report_bytes"].as_u64(),
+        Some(spilled_bytes.len() as u64)
+    );
+    let spilled_json: Value = serde_json::from_slice(&spilled_bytes)?;
+    assert!(spilled_json["chains"][0].get("buffer_audit").is_some());
+    assert!(spilled_json.get("diagnostics").is_none());
+    if let Some(issues) = spilled_json["issues"].as_array() {
+        for issue in issues {
+            let obj = issue.as_object().expect("issue object");
+            assert!(!obj.contains_key("chain_header"));
+            assert!(!obj.contains_key("chain_length"));
+            assert!(!obj.contains_key("source_basis"));
+            assert!(!obj.contains_key("evidence_grade"));
+        }
+    }
+
+    let handle = sc["report_handle"]
+        .as_str()
+        .expect("report_handle")
+        .to_owned();
+    assert!(handle.starts_with("a_"));
+    for uri in [
+        format!("pvault://audit/@{handle}/chain/1"),
+        format!("pvault://audit/@{handle}/issues"),
+        format!("pvault://audit/@{handle}/diagnostics"),
+        format!("pvault://audit/@{handle}/variants"),
+        format!("pvault://audit/@{handle}/post_crop"),
+        format!("pvault://audit/@{handle}/raw"),
+        format!("pvault://audit/@{handle}/raw?offset=0&limit=512"),
+    ] {
+        let raw_res = server.handle_jsonrpc(JsonRpcRequest {
+            jsonrpc: "2.0".to_owned(),
+            id: json!(602),
+            method: "resources/read".to_owned(),
+            params: json!({ "uri": uri }),
+        })?;
+        assert!(raw_res.len() <= pvault_mcp::MAX_MCP_CONSTRUCT_AUDIT_BYTES);
+        let parsed: Value = serde_json::from_str(&raw_res)?;
+        assert!(
+            parsed.get("error").is_none(),
+            "resource {uri} failed: {parsed}"
+        );
+    }
+
+    let missing_rpc: Value = serde_json::from_str(&server.handle_jsonrpc(JsonRpcRequest {
+        jsonrpc: "2.0".to_owned(),
+        id: json!(603),
+        method: "resources/read".to_owned(),
+        params: json!({ "uri": "pvault://audit/@a_9999/issues" }),
+    })?)?;
+    assert_eq!(missing_rpc["error"]["code"].as_i64(), Some(-32602));
+    Ok(())
+}
+
+#[test]
+fn test_pass2_mcp_audit_handle_lru_eviction_and_remote_sink_isolation() -> anyhow::Result<()> {
+    let flz1 = concat!(
+        "MELSSRKPYFIEEEEEENLASSLSEMEAGFSGNNNNSNNHGNPQNGVVSSSRFSYGRLNS",
+        "LRNSQSYYYNQYSVSSPRSVVSGRFHDFRFDIQQPHFLDSCFLCKKPLGDNRDIYMYRGD",
+        "TPFCSEECRQEQIERDEAKEKKQNLSHSVKSAMRRKEQSSPTRSRDYAFHNGTVAAA"
+    );
+    let tmp = tempfile::tempdir()?;
+    let (mut server, seq0) = build_wave4_mcp_server(tmp.path(), flz1)?;
+
+    let first = server.call_tool(
+        "pvault_evaluate_construct",
+        &json!({
+            "cluster_id": 0,
+            "construct_seq": seq0,
+            "detail": "summary",
+            "output_path": tmp.path().join("lru_first.json").to_string_lossy()
+        }),
+    )?;
+    let first_handle = first["report_handle"].as_str().expect("handle").to_owned();
+    let mut latest_handle = first_handle.clone();
+    for step in 0..pvault_mcp::MAX_ACTIVE_AUDIT_HANDLES {
+        let val = server.call_tool(
+            "pvault_evaluate_construct",
+            &json!({
+                "cluster_id": 0,
+                "construct_seq": seq0,
+                "detail": "summary",
+                "output_path": tmp.path().join(format!("lru_{step}.json")).to_string_lossy()
+            }),
+        )?;
+        latest_handle = val["report_handle"].as_str().expect("handle").to_owned();
+    }
+    let evicted_rpc: Value = serde_json::from_str(&server.handle_jsonrpc(JsonRpcRequest {
+        jsonrpc: "2.0".to_owned(),
+        id: json!(604),
+        method: "resources/read".to_owned(),
+        params: json!({ "uri": format!("pvault://audit/@{first_handle}/issues") }),
+    })?)?;
+    assert_eq!(evicted_rpc["error"]["code"].as_i64(), Some(-32602));
+    let newest_rpc: Value = serde_json::from_str(&server.handle_jsonrpc(JsonRpcRequest {
+        jsonrpc: "2.0".to_owned(),
+        id: json!(605),
+        method: "resources/read".to_owned(),
+        params: json!({ "uri": format!("pvault://audit/@{latest_handle}/issues") }),
+    })?)?;
+    assert!(newest_rpc.get("error").is_none());
+
+    let sink_called = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let sink_flag = std::sync::Arc::clone(&sink_called);
+    let mut remote = McpServer::with_shared(std::sync::Arc::clone(&server.reader))
+        .with_artifact_sink(std::sync::Arc::new(move |_bytes| {
+            sink_flag.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            "/result/download/ticket-pass2".to_owned()
+        }));
+    remote.set_artifact_base_origin(Some("https://pvault.example.org".to_owned()));
+    remote.set_audit_handle_policy(pvault_mcp::AuditHandlePolicy::Disabled);
+
+    let forbidden_path = tmp.path().join("must_not_exist.json");
+    let reject_rpc: Value = serde_json::from_str(&remote.handle_jsonrpc(JsonRpcRequest {
+        jsonrpc: "2.0".to_owned(),
+        id: json!(606),
+        method: "tools/call".to_owned(),
+        params: json!({
+            "name": "pvault_evaluate_construct",
+            "arguments": {
+                "cluster_id": 0,
+                "construct_seq": seq0,
+                "output_path": forbidden_path.to_string_lossy()
+            }
+        }),
+    })?)?;
+    assert_eq!(reject_rpc["error"]["code"].as_i64(), Some(-32000));
+    assert!(
+        reject_rpc["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("output_path")),
+        "expected output_path rejection message: {reject_rpc}"
+    );
+    assert!(!forbidden_path.exists());
+
+    let remote_val = remote.call_tool(
+        "pvault_evaluate_construct",
+        &json!({ "cluster_id": 0, "construct_seq": seq0, "detail": "summary" }),
+    )?;
+    assert_eq!(
+        remote_val["download_url"].as_str(),
+        Some("https://pvault.example.org/result/download/ticket-pass2")
+    );
+    assert!(remote_val.get("report_handle").is_none());
+    assert_eq!(sink_called.load(std::sync::atomic::Ordering::SeqCst), 1);
     Ok(())
 }

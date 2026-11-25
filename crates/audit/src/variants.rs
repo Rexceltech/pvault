@@ -900,7 +900,7 @@ fn build_synthesized_variant_entry(spec: VariantEntrySpec<'_>) -> SynthesizedCon
         delta_gravy,
         remaining_exposed_free_cys: u8::try_from(spec.remaining_exposed_free_cys)
             .unwrap_or(u8::MAX),
-        sequence,
-        fasta_snippet,
+        sequence: Some(sequence),
+        fasta_snippet: Some(fasta_snippet),
     }
 }

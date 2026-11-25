@@ -437,7 +437,7 @@ fn holo_consensus_demotes_rare_atp_additive_and_carrier_heme_direct_and_propagat
     assert!(!rep_lysc.cofactors.iter().any(|c| c.label == "ATP"));
     assert!(
         rep_lysc
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "COFACTOR_CHECK_SKIPPED")
     );

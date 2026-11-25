@@ -258,7 +258,7 @@ pub(crate) fn build_short_circuit_chain_dto(
         matched_seq_id: None,
         cluster_id: None,
         family_name: None,
-        neff: 1.0,
+        neff: None,
         homolog_count: 0,
         has_signal_peptide: false,
         signal_peptide_provenance: None,
@@ -266,12 +266,13 @@ pub(crate) fn build_short_circuit_chain_dto(
         tm_helices: 0,
         coiled_coils: 0,
         longest_idr: 0,
-        max_hydro_19: 0.0,
-        gravy: 0.0,
+        max_hydro_19: None,
+        gravy: None,
         cys_count: 0,
-        aliphatic_index: 0.0,
-        net_charge_ph74: 0.0,
+        aliphatic_index: None,
+        net_charge_ph74: None,
         protein_sol_score: None,
+        primary_template: None,
         status: if mode == ChainAuditExecutionMode::TooShortPeptideShortCircuit {
             ConstructPreFlightStatus::Warning
         } else {
@@ -2016,7 +2017,7 @@ fn build_batch_dms_skipped_diagnostics(
         .unwrap_or("active vault");
     let reason = if let Some(cid) = primary_chain.and_then(|c| c.cluster_id) {
         let homologs = primary_chain.map_or(0, |c| c.homolog_count);
-        let neff = primary_chain.map_or(1.0, |c| c.neff);
+        let neff = primary_chain.and_then(|c| c.neff).unwrap_or(1.0);
         format!(
             "matched cluster {cid} in vault '{vault}' is a singleton/empty clade ({homologs} homolog(s), Neff = {neff:.1}, {sampled_rows} sampled row(s))"
         )

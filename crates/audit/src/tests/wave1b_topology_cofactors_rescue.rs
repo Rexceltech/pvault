@@ -51,8 +51,8 @@ fn parse_res(s: &str) -> Vec<Residue> {
 fn minimal_chain_dto(seq_len: u16) -> ChainViabilityDto {
     let seq = vec![Residue::A; usize::from(seq_len)];
     let mut dto = make_minimal_chain_dto(&seq);
-    dto.gravy = -0.35;
-    dto.net_charge_ph74 = -4.0;
+    dto.gravy = Some(-0.35);
+    dto.net_charge_ph74 = Some(-4.0);
     dto.protein_sol_score = Some(0.68);
     dto.buffer_audit = Some(IsoelectricBufferAuditDto {
         in_precipitation_zone: false,
@@ -370,7 +370,7 @@ fn w1b_req1_membrane_intent_skips_globular_pass_and_n_out_myristoylation() {
     let mut base_crop = compute_soluble_core_crop(PolypeptideSlice::full_length(&seq));
     let mut mem_chain = minimal_chain_dto(160);
     mem_chain.tm_helices = 6;
-    mem_chain.gravy = 0.48;
+    mem_chain.gravy = Some(0.48);
     mem_chain.longest_idr = 10;
     base_crop.removed_functional_motifs = vec![myrist_motif.clone()];
     mem_chain.soluble_core_crop = Some(base_crop);
@@ -938,7 +938,7 @@ fn w1b_req3_crm1_nes_compartment_gating() {
 fn w1b_req4_dlvo_buffer_calibration_narrow_colysis_window_and_ortholog_hygiene() {
     // 1. Ubiquitin-like chain: |7.40 - pI| > 0.50, |Z| < 1.50, protein_sol >= 0.55, gravy < -0.20 -> Info LOW_NET_CHARGE_PH74
     let mut ubq_chain = minimal_chain_dto(76);
-    ubq_chain.gravy = -0.49;
+    ubq_chain.gravy = Some(-0.49);
     ubq_chain.protein_sol_score = Some(0.66);
     ubq_chain.buffer_audit = Some(IsoelectricBufferAuditDto {
         in_precipitation_zone: true,

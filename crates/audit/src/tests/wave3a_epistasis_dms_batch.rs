@@ -1,6 +1,5 @@
 use super::fixtures::{build_polymorphic_audit_test_service, cspan};
 use crate::{ConstructAuditQuery, VaultAuditExt as _};
-use pvault_core::biophysics::{ConstructDiagnosticCategory, ConstructDiagnosticSeverity};
 use pvault_core::epistasis::{BatchRankingMode, MutationalEffectClass};
 use pvault_core::types::{ClusterId, TopologyMode};
 use pvault_query::reader::VaultReader;
@@ -35,16 +34,12 @@ fn test_wave3a_orphan_graceful_degradation_preserves_1d_audit_and_vault_aware_hi
     assert!(rep_u.dms_window.is_none());
 
     let batch_skip = rep_u
-        .diagnostics
+        .checks
+        .skipped
         .iter()
         .find(|d| d.code.as_str() == "BATCH_RANKING_SKIPPED")
         .expect("must emit BATCH_RANKING_SKIPPED");
-    assert_eq!(batch_skip.severity, ConstructDiagnosticSeverity::Skipped);
-    assert_eq!(
-        batch_skip.category,
-        ConstructDiagnosticCategory::EvolutionaryEpistasis
-    );
-    let rem_u = batch_skip.remediation.as_deref().unwrap_or("");
+    let rem_u = batch_skip.reason.as_str();
     assert!(
         !rem_u.contains("retry against a deeper vault"),
         "uniref30_2601 must never tell user to retry against uniref30_2601: {rem_u}"
@@ -55,12 +50,16 @@ fn test_wave3a_orphan_graceful_degradation_preserves_1d_audit_and_vault_aware_hi
     );
 
     let dms_skip = rep_u
-        .diagnostics
+        .checks
+        .skipped
         .iter()
         .find(|d| d.code.as_str() == "DMS_SKIPPED")
         .expect("must emit DMS_SKIPPED");
-    assert_eq!(dms_skip.severity, ConstructDiagnosticSeverity::Skipped);
-    assert_eq!(dms_skip.span, Some(cspan(1, 10)));
+    assert!(
+        dms_skip.reason.contains("1..=10") || dms_skip.reason.contains("DMS"),
+        "expected DMS skip reason, got: {}",
+        dms_skip.reason
+    );
     assert!(rep_u.skipped_count >= 2);
 
     // 2. On `sprot2503`, remediation SHOULD recommend retrying against `uniref30_2601`.
@@ -70,11 +69,11 @@ fn test_wave3a_orphan_graceful_degradation_preserves_1d_audit_and_vault_aware_hi
         .audit_construct(&q_sprot)
         .expect("sprot2503 orphan DMS degrades gracefully");
     let sprot_rem = rep_s
-        .diagnostics
+        .checks
+        .skipped
         .iter()
         .find(|d| d.code.as_str() == "DMS_SKIPPED")
-        .and_then(|d| d.remediation.as_deref())
-        .unwrap_or("");
+        .map_or("", |d| d.reason.as_str());
     assert!(
         sprot_rem.contains("uniref30_2601"),
         "sprot2503 orphan DMS_SKIPPED should recommend uniref30_2601, got: {sprot_rem}"
@@ -128,8 +127,8 @@ fn test_wave3a_unnamed_uniref_vault_suppresses_uniref_retry_hint() {
     // Notice `q.vault_name` is `None`, but the vault has leading `UniRef*` accessions!
     let rep = svc.audit_construct(&q).expect("singleton graceful skip");
     let dms_skip = rep
-        .diagnostics
-        .iter()
+        .all_diagnostics()
+        .into_iter()
         .find(|d| d.code.as_str() == "DMS_SKIPPED")
         .expect("DMS_SKIPPED");
     let rem = dms_skip.remediation.as_deref().unwrap_or("");

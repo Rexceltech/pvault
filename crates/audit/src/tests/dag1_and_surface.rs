@@ -75,7 +75,8 @@ fn build_test_dag1_chain_dto_with_motifs(
         matched_seq_id: Some(1),
         cluster_id: Some(1),
         family_name: None,
-        neff: 64.0,
+        primary_template: None,
+        neff: Some(64.0),
         homolog_count: 120,
         has_signal_peptide: bio.has_signal_peptide,
         signal_peptide_provenance: bio.signal_peptide_provenance,
@@ -83,11 +84,11 @@ fn build_test_dag1_chain_dto_with_motifs(
         tm_helices: bio.tm_helices,
         coiled_coils: bio.coiled_coils,
         longest_idr: bio.longest_idr,
-        max_hydro_19: bio.max_hydro_19,
-        gravy: bio.gravy,
+        max_hydro_19: Some(bio.max_hydro_19),
+        gravy: Some(bio.gravy),
         cys_count: bio.cys_count,
-        aliphatic_index: bio.aliphatic_index,
-        net_charge_ph74: bio.net_charge_ph74,
+        aliphatic_index: Some(bio.aliphatic_index),
+        net_charge_ph74: Some(bio.net_charge_ph74),
         protein_sol_score: None,
         status: ConstructPreFlightStatus::Error,
         liability_motifs: motif_strings,
@@ -175,7 +176,7 @@ fn wave1_dag1_human_diagnostics_and_cropped_variant() {
         .find(|v| v.variant_id == "wt_cropped_core")
         .expect("wt_cropped_core variant present");
     assert_eq!(wt_crop_var.crop_span, cspan(28, 753));
-    assert_eq!(wt_crop_var.sequence.len(), 726);
+    assert_eq!(wt_crop_var.sequence.as_deref().map(str::len), Some(726));
 
     let diags = build_test_chain_diagnostics_with_motifs(
         &dag1_dto,
@@ -485,8 +486,9 @@ fn wave2_bidirectional_projection_partial_template_and_cys_scrubbed() {
         .iter()
         .find(|v| v.variant_id == "cys_scrubbed")
         .expect("cys_scrubbed variant");
-    assert_eq!(cys_var.sequence.len(), 689);
-    assert_eq!(cys_var.sequence.as_bytes()[9], b'S');
+    let cys_seq = cys_var.sequence.as_deref().expect("cys_scrubbed sequence");
+    assert_eq!(cys_seq.len(), 689);
+    assert_eq!(cys_seq.as_bytes()[9], b'S');
 
     // 500 / 895 = 55.9% coverage: passes >= 50% surface floor while staying below 90% pI_3D floor.
     let partial_seq = dag1_with_cys[29..529].to_vec();
@@ -526,14 +528,16 @@ fn pr3_binary_cys_masking_shifts_1d_pi_and_titration_curve_across_intents() {
         masked.active_pi
     );
     // At pH 9.50 (index 16 of 17-knot pH 5.50..=9.50 step 0.25), removing 4 Cys thiolates adds ~+3.0 net charge units
+    let masked_curve = masked.charge_curve_ph55_95.expect("masked curve");
+    let unmasked_curve = unmasked.charge_curve_ph55_95.expect("unmasked curve");
     assert!(
-        masked.charge_curve_ph55_95[16] > unmasked.charge_curve_ph55_95[16] + 2.0,
+        masked_curve[16] > unmasked_curve[16] + 2.0,
         "Masking 4 Cys must prevent artificial Cys thiolate deprotonation at pH 9.5: unmasked={} vs masked={}",
-        unmasked.charge_curve_ph55_95[16],
-        masked.charge_curve_ph55_95[16]
+        unmasked_curve[16],
+        masked_curve[16]
     );
     // At pH 8.50 (index 12), masked charge must also be strictly higher than unmasked (~+0.96)
-    assert!(masked.charge_curve_ph55_95[12] > unmasked.charge_curve_ph55_95[12] + 0.8);
+    assert!(masked_curve[12] > unmasked_curve[12] + 0.8);
 }
 
 #[test]
@@ -1003,7 +1007,7 @@ fn test_3d_modeled_idr_refutation_cah2_membrane_cluster_parity_and_disordered_sl
         let rep = svc_rigid.audit_construct(&q).expect("rigid audit");
         assert_eq!(rep.chains[0].longest_idr, 0);
         assert!(
-            !rep.diagnostics
+            !rep.all_diagnostics()
                 .iter()
                 .any(|d| d.code.as_str() == "LONG_DISORDERED_SEGMENT")
         );
@@ -1051,7 +1055,7 @@ fn test_3d_modeled_idr_refutation_cah2_membrane_cluster_parity_and_disordered_sl
     assert!(rep_dis.chains[0].longest_idr >= 45);
     assert!(
         rep_dis
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "LONG_DISORDERED_SEGMENT")
     );
@@ -1128,12 +1132,12 @@ fn test_domain_slice_centroid_audit_suppresses_false_signal_peptide_and_n_anchor
     assert_eq!(c0.signal_peptide_cleavage_pos, None);
     assert_eq!(c0.crop().signal_peptide_cleavage_pos, None);
     assert!(
-        !rep_dom0.diagnostics.iter().any(|d| {
+        !rep_dom0.all_diagnostics().iter().any(|d| {
             d.code.as_str() == "SIGNAL_PEPTIDE_IN_CYTOSOLIC"
                 || d.message.contains("uncleaved hydrophobic signal peptide")
         }),
         "DomainSlice centroid must not fire false N-terminal signal-peptide alerts: {:?}",
-        rep_dom0.diagnostics
+        rep_dom0.all_diagnostics()
     );
 
     let sp_res: Vec<Residue> = sp_mimic_dom
@@ -1356,7 +1360,7 @@ fn rca1a_raw_numeric_header_101_and_homology_guard() {
         assert!((surf.max_sap_8a - ctrl_surf.max_sap_8a).abs() < 1e-4);
         assert_eq!(rep.chains[0].longest_idr, 0);
         assert!(
-            !rep.diagnostics
+            !rep.all_diagnostics()
                 .iter()
                 .any(|d| d.code.as_str() == "SURFACE_3D_SKIPPED")
         );
@@ -1441,19 +1445,19 @@ fn rca1a_surface_3d_coverage_floor_and_rescue_abstention() {
     assert!(rep_tiny.chains[0].surface_audit.is_none());
     assert!(
         rep_tiny
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "SURFACE_3D_SKIPPED")
     );
     assert!(
         !rep_tiny
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "SURFACE_3D_AND_CYS_PASS")
     );
     assert!(
         rep_tiny
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "PROSS_RESCUE_SKIPPED")
     );

@@ -28,24 +28,48 @@ pub struct RemovedFunctionalMotifDto {
     pub span: ConstructSpan1,
 }
 
+#[inline]
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires fn(&T) -> bool signature"
+)]
+const fn is_zero_u16(val: &u16) -> bool {
+    *val == 0
+}
+
 /// Deterministic 1-click soluble folded-core crop recommendation and construct topology span audit.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SolubleCoreCropDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recommended_span: Option<ConstructSpan1>,
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
     pub crop_applied: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub trimmed_n_term_residues: u16,
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub trimmed_c_term_residues: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signal_peptide_cleavage_pos: Option<ConstructPos1>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub topology_spans: Vec<TopologySpanDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rationale: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub removed_functional_motifs: Vec<RemovedFunctionalMotifDto>,
 }
 
 impl SolubleCoreCropDto {
+    /// Returns `true` iff cropping did not apply and no topology spans, signal-peptide cleavage
+    /// sites, or excised functional motifs are present (omitted in `Standard` wire mode).
+    #[inline]
+    #[must_use]
+    pub fn is_wire_noop(&self) -> bool {
+        !self.crop_applied
+            && self.topology_spans.is_empty()
+            && self.signal_peptide_cleavage_pos.is_none()
+            && self.removed_functional_motifs.is_empty()
+    }
     /// Populates [`Self::removed_functional_motifs`] from high-specificity terminal signaling motifs
     /// excised outside `recommended_span` whenever `crop_applied == true`,
     /// excluding hits embedded inside cleaved hydrophobic `SignalPeptide` or `TransmembraneHelix` spans.

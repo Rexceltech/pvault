@@ -5,7 +5,8 @@
 
 use crate::diagnostics::AuditDiagnosticCode;
 use crate::dto::{
-    ChainViabilityDto, ConstructAuditReportDto, ConstructDiagnosticItemDto, SharedPdbAssemblyDto,
+    AuditIssueDto, AuditIssueSeverity, ChainViabilityDto, ConstructAuditReportDto,
+    ConstructDiagnosticItemDto, SharedPdbAssemblyDto,
 };
 use crate::multimer::{ChainConflictCompartment, classify_chain_conflict_compartment};
 use pvault_core::biophysics::{
@@ -92,7 +93,7 @@ pub fn check_report_coherence(report: &ConstructAuditReportDto) -> Vec<Coherence
 
 #[inline]
 fn find_chain(report: &ConstructAuditReportDto, chain_id: u32) -> Option<&ChainViabilityDto> {
-    report.chains.iter().find(|c| c.chain_id == chain_id)
+    report.resolve_chain(chain_id)
 }
 
 /// Rule 1: `RETAINED_AFFINITY_TAG_DETECTED` must never be emitted when `detected_tags` contains
@@ -101,13 +102,23 @@ fn check_retained_affinity_tag_only_signal_peptide(
     report: &ConstructAuditReportDto,
     out: &mut Vec<CoherenceViolation>,
 ) {
-    for diag in &report.diagnostics {
-        if diag.code != AuditDiagnosticCode::RetainedAffinityTagDetected {
-            continue;
+    let mut candidate_cids: Vec<u32> = report
+        .issues
+        .iter()
+        .filter(|d| d.code == AuditDiagnosticCode::RetainedAffinityTagDetected)
+        .filter_map(|d| d.chain_id)
+        .collect();
+    for entry in &report.checks.chain_passed {
+        if entry
+            .codes
+            .contains(&AuditDiagnosticCode::RetainedAffinityTagDetected)
+        {
+            candidate_cids.push(entry.chain_id);
         }
-        let Some(cid) = diag.chain_id else {
-            continue;
-        };
+    }
+    candidate_cids.sort_unstable();
+    candidate_cids.dedup();
+    for cid in candidate_cids {
         let Some(chain) = find_chain(report, cid) else {
             continue;
         };
@@ -135,7 +146,7 @@ fn check_retained_affinity_tag_only_signal_peptide(
 /// co-complex evidence bridging the conflicting chains of `diag`.
 fn assembly_bridges_compartment_conflict(
     report: &ConstructAuditReportDto,
-    diag: &ConstructDiagnosticItemDto,
+    diag: &AuditIssueDto,
     asm: &SharedPdbAssemblyDto,
     has_classified_conflict_pair: bool,
 ) -> bool {
@@ -179,7 +190,8 @@ fn check_compartment_conflict_with_verified_co_complex(
     let mut report_has_intra = false;
     let mut report_has_extra = false;
     for chain in &report.chains {
-        match classify_chain_conflict_compartment(chain) {
+        let resolved = report.resolve_chain(chain.chain_id).unwrap_or(chain);
+        match classify_chain_conflict_compartment(resolved) {
             ChainConflictCompartment::PureIntracellular => report_has_intra = true,
             ChainConflictCompartment::PureExtracellular => report_has_extra = true,
             ChainConflictCompartment::Abstain => {}
@@ -187,9 +199,9 @@ fn check_compartment_conflict_with_verified_co_complex(
     }
     let has_classified_conflict_pair = report_has_intra && report_has_extra;
 
-    for diag in &report.diagnostics {
+    for diag in &report.issues {
         if diag.code != AuditDiagnosticCode::MultimerCompartmentConflict
-            || diag.severity != ConstructDiagnosticSeverity::Error
+            || diag.severity != AuditIssueSeverity::Error
         {
             continue;
         }
@@ -232,26 +244,52 @@ fn check_pross_pass_on_membrane_omp(
     out: &mut Vec<CoherenceViolation>,
 ) {
     let mut omp_chains: Vec<u32> = report
-        .diagnostics
+        .issues
         .iter()
         .filter(|d| is_omp_beta_barrel_code(d.code))
         .filter_map(|d| d.chain_id)
         .collect();
+    for entry in &report.checks.chain_passed {
+        if entry.codes.iter().copied().any(is_omp_beta_barrel_code) {
+            omp_chains.push(entry.chain_id);
+        }
+    }
     omp_chains.sort_unstable();
     omp_chains.dedup();
 
     for cid in omp_chains {
-        let offending_diag = report.diagnostics.iter().find(|d| {
+        if report
+            .checks
+            .chain_passed_has(cid, AuditDiagnosticCode::ProssSerpRescueNoneNeeded)
+        {
+            out.push(CoherenceViolation::new(
+                CoherenceViolationKind::ProssPassOnMembraneOmp,
+                Some(cid),
+                format!(
+                    "Chain #{cid} emitted PROSS_SERP_RESCUE_NONE_NEEDED (pass) on an outer-membrane β-barrel"
+                ),
+            ));
+            continue;
+        }
+        if report
+            .checks
+            .chain_passed_has(cid, AuditDiagnosticCode::ProssRescueNoneNeeded)
+        {
+            out.push(CoherenceViolation::new(
+                CoherenceViolationKind::ProssPassOnMembraneOmp,
+                Some(cid),
+                format!(
+                    "Chain #{cid} emitted PROSS_RESCUE_NONE_NEEDED (pass) on an outer-membrane β-barrel"
+                ),
+            ));
+            continue;
+        }
+        let offending_issue = report.issues.iter().find(|d| {
             d.chain_id == Some(cid)
-                && ((d.code == AuditDiagnosticCode::ProssSerpRescueNoneNeeded
-                    && d.severity == ConstructDiagnosticSeverity::Pass)
-                    || (d.code == AuditDiagnosticCode::ProssRescueNoneNeeded
-                        && matches!(
-                            d.severity,
-                            ConstructDiagnosticSeverity::Pass | ConstructDiagnosticSeverity::Info
-                        )))
+                && d.code == AuditDiagnosticCode::ProssRescueNoneNeeded
+                && d.severity == AuditIssueSeverity::Info
         });
-        if let Some(diag) = offending_diag {
+        if let Some(diag) = offending_issue {
             out.push(CoherenceViolation::new(
                 CoherenceViolationKind::ProssPassOnMembraneOmp,
                 Some(cid),
@@ -320,7 +358,7 @@ impl CleavageTagProtease {
         }
     }
 
-    fn cited_in_endogenous_diag(self, diag: &ConstructDiagnosticItemDto) -> bool {
+    fn cited_in_endogenous_diag(self, diag: &AuditIssueDto) -> bool {
         let msg = diag.message.as_str();
         self.matches_liability_motif(msg) || self.mentioned_in_cleavage_text(msg)
     }
@@ -365,26 +403,39 @@ fn contains_ascii_word_ci(haystack: &str, word_lower: &str) -> bool {
 
 /// Rule 4: `CLEAVABLE_TAG_DETECTED` (`TEV`, `HRV-3C`, or `Thrombin`) must not leave a matching
 /// internal protease motif in `liability_motifs` without an `ENDOGENOUS_PROTEASE_CLEAVAGE_SITE`
-/// diagnostic citing that protease on the same chain.
+/// issue citing that protease on the same chain.
 fn check_uncaught_internal_tag_protease(
     report: &ConstructAuditReportDto,
     out: &mut Vec<CoherenceViolation>,
 ) {
-    for diag in &report.diagnostics {
-        if diag.code != AuditDiagnosticCode::CleavableTagDetected {
-            continue;
+    let mut cleavable_cids: Vec<(u32, Option<&str>)> = Vec::new();
+    for entry in &report.checks.chain_passed {
+        if entry
+            .codes
+            .contains(&AuditDiagnosticCode::CleavableTagDetected)
+        {
+            cleavable_cids.push((entry.chain_id, None));
         }
-        let Some(cid) = diag.chain_id else {
-            continue;
-        };
+    }
+    for diag in &report.issues {
+        if diag.code == AuditDiagnosticCode::CleavableTagDetected
+            && let Some(cid) = diag.chain_id
+        {
+            cleavable_cids.push((cid, Some(diag.message.as_str())));
+        }
+    }
+    for (cid, fallback_msg) in cleavable_cids {
         let Some(chain) = find_chain(report, cid) else {
             continue;
         };
-        let cleavage_text = chain
+        let Some(cleavage_text) = chain
             .cleavage_profile
             .as_ref()
             .and_then(|cp| cp.protease_site.as_deref())
-            .unwrap_or(diag.message.as_str());
+            .or(fallback_msg)
+        else {
+            continue;
+        };
         for protease in CleavageTagProtease::ALL {
             if !protease.mentioned_in_cleavage_text(cleavage_text) {
                 continue;
@@ -396,7 +447,7 @@ fn check_uncaught_internal_tag_protease(
             if !has_internal_motif {
                 continue;
             }
-            let caught_by_endogenous_diag = report.diagnostics.iter().any(|d| {
+            let caught_by_endogenous_diag = report.issues.iter().any(|d| {
                 d.chain_id == Some(cid)
                     && d.code == AuditDiagnosticCode::EndogenousProteaseCleavageSite
                     && protease.cited_in_endogenous_diag(d)
@@ -475,20 +526,25 @@ fn check_synthesized_variant_induces_isoelectric_crash(
     }
 }
 
-/// Rule 6: `INTER_DOMAIN_LINKER_PASS` must not be emitted on a linker span whose
-/// `inter_domain_linkers` entry is classified as [`LinkerClass::HydrophobicCollapseRisk`].
-fn check_linker_pass_on_hydrophobic_collapse(
-    report: &ConstructAuditReportDto,
-    out: &mut Vec<CoherenceViolation>,
-) {
-    for diag in &report.diagnostics {
-        if diag.code != AuditDiagnosticCode::InterDomainLinkerPass {
+/// Span-exact pre-finalization Rule 6 check over raw engine diagnostics (`INV-AUDIT-CHECKS-ISSUES-2`):
+/// `INTER_DOMAIN_LINKER_PASS` must never be emitted on a span classified as
+/// [`LinkerClass::HydrophobicCollapseRisk`].
+#[must_use]
+pub(crate) fn check_raw_linker_pass_on_hydrophobic_collapse(
+    chains: &[ChainViabilityDto],
+    raw_diags: &[ConstructDiagnosticItemDto],
+) -> Vec<CoherenceViolation> {
+    let mut out = Vec::new();
+    for diag in raw_diags {
+        if diag.code != AuditDiagnosticCode::InterDomainLinkerPass
+            || diag.severity != ConstructDiagnosticSeverity::Pass
+        {
             continue;
         }
         let (Some(cid), Some(span)) = (diag.chain_id, diag.span) else {
             continue;
         };
-        let Some(chain) = find_chain(report, cid) else {
+        let Some(chain) = chains.iter().find(|c| c.chain_id == cid) else {
             continue;
         };
         let has_collapse = chain.inter_domain_linkers.iter().any(|lnk| {
@@ -506,6 +562,60 @@ fn check_linker_pass_on_hydrophobic_collapse(
             ));
         }
     }
+    out
+}
+
+/// Rule 6 (normalized wire): Every [`LinkerClass::HydrophobicCollapseRisk`] linker must carry a
+/// matching `INTER_DOMAIN_LINKER_LIABILITY` issue on that exact span, and a chain whose linkers
+/// are exclusively `HydrophobicCollapseRisk` must never carry `INTER_DOMAIN_LINKER_PASS`.
+fn check_linker_pass_on_hydrophobic_collapse(
+    report: &ConstructAuditReportDto,
+    out: &mut Vec<CoherenceViolation>,
+) {
+    for chain in &report.chains {
+        if chain.inter_domain_linkers.is_empty() {
+            continue;
+        }
+        let mut collapse_count = 0usize;
+        for lnk in &chain.inter_domain_linkers {
+            if lnk.linker_class != LinkerClass::HydrophobicCollapseRisk {
+                continue;
+            }
+            collapse_count += 1;
+            let has_liability_issue = report.issues.iter().any(|d| {
+                d.chain_id == Some(chain.chain_id)
+                    && d.code == AuditDiagnosticCode::InterDomainLinkerLiability
+                    && d.span == Some(lnk.span)
+            });
+            if !has_liability_issue {
+                out.push(CoherenceViolation::new(
+                    CoherenceViolationKind::LinkerPassOnHydrophobicCollapse,
+                    Some(chain.chain_id),
+                    format!(
+                        "Chain #{} linker span {}..={} classified as hydrophobic_collapse_risk lacks matching INTER_DOMAIN_LINKER_LIABILITY issue",
+                        chain.chain_id,
+                        lnk.span.start_1based(),
+                        lnk.span.end_1based()
+                    ),
+                ));
+            }
+        }
+        if collapse_count > 0
+            && collapse_count == chain.inter_domain_linkers.len()
+            && report
+                .checks
+                .chain_passed_has(chain.chain_id, AuditDiagnosticCode::InterDomainLinkerPass)
+        {
+            out.push(CoherenceViolation::new(
+                CoherenceViolationKind::LinkerPassOnHydrophobicCollapse,
+                Some(chain.chain_id),
+                format!(
+                    "Chain #{} emitted INTER_DOMAIN_LINKER_PASS while all inter_domain_linkers are classified as hydrophobic_collapse_risk",
+                    chain.chain_id
+                ),
+            ));
+        }
+    }
 }
 
 /// Rule 7: `N_DEGRON_HALF_LIFE_RISK` must not recommend `HRV-3C` in `message` while advising
@@ -514,7 +624,7 @@ fn check_n_degron_hrv3c_contradiction(
     report: &ConstructAuditReportDto,
     out: &mut Vec<CoherenceViolation>,
 ) {
-    for diag in &report.diagnostics {
+    for diag in &report.issues {
         if diag.code != AuditDiagnosticCode::NDegronHalfLifeRisk {
             continue;
         }
@@ -605,7 +715,7 @@ fn check_dms_scored_inside_stripped_tag(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dto::{PdbSubunitMappingDto, SynthesizedConstructVariantDto};
+    use crate::dto::{ChainPassedChecksDto, PdbSubunitMappingDto, SynthesizedConstructVariantDto};
     use pvault_core::biophysics::{
         CleavageMatureProfileDto, ConstructCompartmentIntent, ConstructDiagnosticCategory,
         ConstructPreFlightStatus, DetectedTerminalTagDto, InterDomainLinkerAuditDto,
@@ -636,7 +746,7 @@ mod tests {
             matched_seq_id: None,
             cluster_id: None,
             family_name: None,
-            neff: 0.0,
+            neff: Some(0.0),
             homolog_count: 0,
             has_signal_peptide: false,
             signal_peptide_provenance: None,
@@ -644,12 +754,13 @@ mod tests {
             tm_helices: 0,
             coiled_coils: 0,
             longest_idr: 0,
-            max_hydro_19: 0.0,
-            gravy: -0.3,
+            max_hydro_19: Some(0.0),
+            gravy: Some(-0.3),
             cys_count: 0,
-            aliphatic_index: 80.0,
-            net_charge_ph74: -4.0,
+            aliphatic_index: Some(80.0),
+            net_charge_ph74: Some(-4.0),
             protein_sol_score: Some(0.65),
+            primary_template: None,
             status: ConstructPreFlightStatus::Pass,
             liability_motifs: Vec::new(),
             compartment_hints: Vec::new(),
@@ -701,8 +812,8 @@ mod tests {
             gravy: -0.3,
             delta_gravy: 0.0,
             remaining_exposed_free_cys: 0,
-            sequence: String::new(),
-            fasta_snippet: String::new(),
+            sequence: None,
+            fasta_snippet: None,
         }
     }
 
@@ -711,6 +822,26 @@ mod tests {
             intent: ConstructCompartmentIntent::Cytosolic,
             chains: vec![chain],
             ..ConstructAuditReportDto::default()
+        }
+    }
+
+    fn push_chain_pass(
+        rep: &mut ConstructAuditReportDto,
+        chain_id: u32,
+        code: AuditDiagnosticCode,
+    ) {
+        if let Some(entry) = rep
+            .checks
+            .chain_passed
+            .iter_mut()
+            .find(|e| e.chain_id == chain_id)
+        {
+            entry.codes.push(code);
+        } else {
+            rep.checks.chain_passed.push(ChainPassedChecksDto {
+                chain_id,
+                codes: vec![code],
+            });
         }
     }
 
@@ -739,23 +870,13 @@ mod tests {
             .recommended_variants
             .push(make_variant("pross_conservative", 5.2, -5.0));
 
-        let mut rep = single_chain_report(chain.clone());
-        rep.diagnostics.push(ConstructDiagnosticItemDto::for_chain(
-            &chain,
-            ConstructDiagnosticSeverity::Pass,
-            ConstructDiagnosticCategory::CleavageAndTermini,
-            Some(span(1, 120)),
+        let mut rep = single_chain_report(chain);
+        push_chain_pass(
+            &mut rep,
+            1,
             AuditDiagnosticCode::RetainedAffinityTagDetected,
-            "Detected N-term His-tag".to_owned(),
-        ));
-        rep.diagnostics.push(ConstructDiagnosticItemDto::for_chain(
-            &chain,
-            ConstructDiagnosticSeverity::Pass,
-            ConstructDiagnosticCategory::CleavageAndTermini,
-            Some(span(45, 54)),
-            AuditDiagnosticCode::InterDomainLinkerPass,
-            "Linker pass".to_owned(),
-        ));
+        );
+        push_chain_pass(&mut rep, 1, AuditDiagnosticCode::InterDomainLinkerPass);
         assert!(check_report_coherence(&rep).is_empty());
     }
 
@@ -767,15 +888,12 @@ mod tests {
             terminus: TagTerminus::NTerm,
             span: span(1, 20),
         }];
-        let mut rep = single_chain_report(chain.clone());
-        rep.diagnostics.push(ConstructDiagnosticItemDto::for_chain(
-            &chain,
-            ConstructDiagnosticSeverity::Pass,
-            ConstructDiagnosticCategory::CleavageAndTermini,
-            Some(span(1, 120)),
+        let mut rep = single_chain_report(chain);
+        push_chain_pass(
+            &mut rep,
+            1,
             AuditDiagnosticCode::RetainedAffinityTagDetected,
-            "Detected Signal peptide (1..20) with no enzymatic cleavage site".to_owned(),
-        ));
+        );
         let v = check_report_coherence(&rep);
         assert_eq!(v.len(), 1);
         assert_eq!(
@@ -794,8 +912,8 @@ mod tests {
         let mut c3 = minimal_chain(3);
         c3.compartment_hints = vec!["Cytoplasm".to_owned()];
 
-        let conflict_diag = ConstructDiagnosticItemDto::for_complex(
-            ConstructDiagnosticSeverity::Error,
+        let conflict_diag = AuditIssueDto::for_complex(
+            AuditIssueSeverity::Error,
             ConstructDiagnosticCategory::MultimerCoEvolution,
             AuditDiagnosticCode::MultimerCompartmentConflict,
             "Compartment mismatch".to_owned(),
@@ -805,7 +923,7 @@ mod tests {
         // Positive: both conflicting sides (1 intra + 2 extra) verified at >= 80% id in same PDB
         let mut rep_pos = ConstructAuditReportDto {
             chains: vec![c1.clone(), c2.clone()],
-            diagnostics: vec![conflict_diag.clone()],
+            issues: vec![conflict_diag.clone()],
             shared_pdb_assemblies: vec![SharedPdbAssemblyDto {
                 pdb_id: "7XYZ".to_owned(),
                 subunit_mappings: vec![
@@ -849,7 +967,7 @@ mod tests {
         // Negative (b): 3-chain partial same-compartment sub-assembly (1 intra + 3 intra in PDB, 2 extra excluded)
         let rep_partial_same = ConstructAuditReportDto {
             chains: vec![c1, c2, c3],
-            diagnostics: vec![conflict_diag],
+            issues: vec![conflict_diag],
             shared_pdb_assemblies: vec![SharedPdbAssemblyDto {
                 pdb_id: "1A3N".to_owned(),
                 subunit_mappings: vec![
@@ -887,53 +1005,39 @@ mod tests {
         // Case A: Cytosolic OMP + PROSS_SERP_RESCUE_NONE_NEEDED (Pass)
         let chain = minimal_chain(1);
         let mut rep_a = single_chain_report(chain.clone());
-        rep_a
-            .diagnostics
-            .push(ConstructDiagnosticItemDto::for_chain(
-                &chain,
-                ConstructDiagnosticSeverity::Warning,
-                ConstructDiagnosticCategory::TopologyAndIntent,
-                None,
-                AuditDiagnosticCode::OmpBetaBarrelInCytosolic,
-                "OMP in cytosolic".to_owned(),
-            ));
-        rep_a
-            .diagnostics
-            .push(ConstructDiagnosticItemDto::for_chain(
-                &chain,
-                ConstructDiagnosticSeverity::Pass,
-                ConstructDiagnosticCategory::EvolutionaryEpistasis,
-                None,
-                AuditDiagnosticCode::ProssSerpRescueNoneNeeded,
-                "None needed".to_owned(),
-            ));
+        rep_a.issues.push(AuditIssueDto::for_chain(
+            1,
+            AuditIssueSeverity::Warning,
+            ConstructDiagnosticCategory::TopologyAndIntent,
+            None,
+            AuditDiagnosticCode::OmpBetaBarrelInCytosolic,
+            "OMP in cytosolic".to_owned(),
+        ));
+        push_chain_pass(
+            &mut rep_a,
+            1,
+            AuditDiagnosticCode::ProssSerpRescueNoneNeeded,
+        );
         let v_a = check_report_coherence(&rep_a);
         assert_eq!(v_a.len(), 1);
         assert_eq!(v_a[0].kind, CoherenceViolationKind::ProssPassOnMembraneOmp);
 
         // Case B: Membrane OMP_BETA_BARREL_TOPOLOGY_CONFIRMED + PROSS_RESCUE_NONE_NEEDED (Info)
-        let mut rep_b = single_chain_report(chain.clone());
+        let mut rep_b = single_chain_report(chain);
         rep_b.intent = ConstructCompartmentIntent::Membrane;
-        rep_b
-            .diagnostics
-            .push(ConstructDiagnosticItemDto::for_chain(
-                &chain,
-                ConstructDiagnosticSeverity::Pass,
-                ConstructDiagnosticCategory::TopologyAndIntent,
-                None,
-                AuditDiagnosticCode::OmpBetaBarrelTopologyConfirmed,
-                "OMP confirmed".to_owned(),
-            ));
-        rep_b
-            .diagnostics
-            .push(ConstructDiagnosticItemDto::for_chain(
-                &chain,
-                ConstructDiagnosticSeverity::Info,
-                ConstructDiagnosticCategory::EvolutionaryEpistasis,
-                None,
-                AuditDiagnosticCode::ProssRescueNoneNeeded,
-                "PROSS none needed".to_owned(),
-            ));
+        push_chain_pass(
+            &mut rep_b,
+            1,
+            AuditDiagnosticCode::OmpBetaBarrelTopologyConfirmed,
+        );
+        rep_b.issues.push(AuditIssueDto::for_chain(
+            1,
+            AuditIssueSeverity::Info,
+            ConstructDiagnosticCategory::EvolutionaryEpistasis,
+            None,
+            AuditDiagnosticCode::ProssRescueNoneNeeded,
+            "PROSS none needed".to_owned(),
+        ));
         let v_b = check_report_coherence(&rep_b);
         assert_eq!(v_b.len(), 1);
         assert_eq!(v_b[0].kind, CoherenceViolationKind::ProssPassOnMembraneOmp);
@@ -954,17 +1058,15 @@ mod tests {
             serp_patches: Vec::new(),
             rescue_note: None,
         });
-        let mut rep_c = single_chain_report(chain_c.clone());
-        rep_c
-            .diagnostics
-            .push(ConstructDiagnosticItemDto::for_chain(
-                &chain_c,
-                ConstructDiagnosticSeverity::Warning,
-                ConstructDiagnosticCategory::TopologyAndIntent,
-                None,
-                AuditDiagnosticCode::OmpBetaBarrelInSecreted,
-                "OMP in secreted".to_owned(),
-            ));
+        let mut rep_c = single_chain_report(chain_c);
+        rep_c.issues.push(AuditIssueDto::for_chain(
+            1,
+            AuditIssueSeverity::Warning,
+            ConstructDiagnosticCategory::TopologyAndIntent,
+            None,
+            AuditDiagnosticCode::OmpBetaBarrelInSecreted,
+            "OMP in secreted".to_owned(),
+        ));
         let v_c = check_report_coherence(&rep_c);
         assert_eq!(v_c.len(), 1);
         assert_eq!(v_c[0].kind, CoherenceViolationKind::ProssPassOnMembraneOmp);
@@ -979,19 +1081,12 @@ mod tests {
             "@tev_protease (TEV Protease Cleavage Site [62..=68])".to_owned(),
             "@furin_dibasic (Furin Dibasic Cleavage Site [88..=91])".to_owned(),
         ];
-        let mut rep = single_chain_report(chain.clone());
-        rep.diagnostics.push(ConstructDiagnosticItemDto::for_chain(
-            &chain,
-            ConstructDiagnosticSeverity::Pass,
-            ConstructDiagnosticCategory::CleavageAndTermini,
-            Some(span(15, 120)),
-            AuditDiagnosticCode::CleavableTagDetected,
-            "Detected N-term His-tag + TEV (ENLYFQ↓X) cleavage".to_owned(),
-        ));
+        let mut rep = single_chain_report(chain);
+        push_chain_pass(&mut rep, 1, AuditDiagnosticCode::CleavableTagDetected);
         // Unrelated Furin endogenous protease warning must NOT mask uncaught internal TEV site!
-        rep.diagnostics.push(ConstructDiagnosticItemDto::for_chain(
-            &chain,
-            ConstructDiagnosticSeverity::Warning,
+        rep.issues.push(AuditIssueDto::for_chain(
+            1,
+            AuditIssueSeverity::Warning,
             ConstructDiagnosticCategory::CleavageAndTermini,
             Some(span(88, 91)),
             AuditDiagnosticCode::EndogenousProteaseCleavageSite,
@@ -1006,7 +1101,7 @@ mod tests {
         );
 
         // Once ENDOGENOUS_PROTEASE_CLEAVAGE_SITE cites @tev_protease, violation clears.
-        rep.diagnostics[1].message =
+        rep.issues[0].message =
             "1 internal protease motif detected: @tev_protease (TEV [62..=68]).".to_owned();
         assert!(check_report_coherence(&rep).is_empty());
 
@@ -1021,15 +1116,8 @@ mod tests {
             let mut ch = minimal_chain(1);
             ch.cleavage_profile.as_mut().expect("cp").protease_site = Some(prot_site.to_owned());
             ch.liability_motifs = vec![motif.to_owned()];
-            let mut r = single_chain_report(ch.clone());
-            r.diagnostics.push(ConstructDiagnosticItemDto::for_chain(
-                &ch,
-                ConstructDiagnosticSeverity::Pass,
-                ConstructDiagnosticCategory::CleavageAndTermini,
-                Some(span(15, 120)),
-                AuditDiagnosticCode::CleavableTagDetected,
-                format!("Detected N-term His-tag + {prot_site} cleavage"),
-            ));
+            let mut r = single_chain_report(ch);
+            push_chain_pass(&mut r, 1, AuditDiagnosticCode::CleavableTagDetected);
             let res = check_report_coherence(&r);
             assert_eq!(res.len(), 1, "expected violation for {prot_site} / {motif}");
             assert_eq!(
@@ -1091,31 +1179,41 @@ mod tests {
             end_to_end_distance_a: None,
             is_geometrically_strained: false,
         });
-        let mut rep = single_chain_report(chain.clone());
-        rep.diagnostics.push(ConstructDiagnosticItemDto::for_chain(
+        // Span-exact raw pre-finalization check
+        let raw_pass = ConstructDiagnosticItemDto::for_chain(
             &chain,
             ConstructDiagnosticSeverity::Pass,
             ConstructDiagnosticCategory::CleavageAndTermini,
             Some(span(40, 49)),
             AuditDiagnosticCode::InterDomainLinkerPass,
             "Inter-domain linker pass".to_owned(),
-        ));
-        let v = check_report_coherence(&rep);
-        assert_eq!(v.len(), 1);
+        );
+        let raw_v = check_raw_linker_pass_on_hydrophobic_collapse(&[chain.clone()], &[raw_pass]);
+        assert_eq!(raw_v.len(), 1);
         assert_eq!(
-            v[0].kind,
+            raw_v[0].kind,
             CoherenceViolationKind::LinkerPassOnHydrophobicCollapse
+        );
+
+        // Normalized wire check: catches both missing liability issue and spurious chain pass
+        let mut rep = single_chain_report(chain);
+        push_chain_pass(&mut rep, 1, AuditDiagnosticCode::InterDomainLinkerPass);
+        let v = check_report_coherence(&rep);
+        assert!(!v.is_empty());
+        assert!(
+            v.iter()
+                .all(|x| x.kind == CoherenceViolationKind::LinkerPassOnHydrophobicCollapse)
         );
     }
 
     #[test]
     fn rule7_n_degron_hrv3c_contradiction() {
         let chain = minimal_chain(1);
-        let mut rep = single_chain_report(chain.clone());
-        rep.diagnostics.push(
-            ConstructDiagnosticItemDto::for_chain(
-                &chain,
-                ConstructDiagnosticSeverity::Info,
+        let mut rep = single_chain_report(chain);
+        rep.issues.push(
+            AuditIssueDto::for_chain(
+                1,
+                AuditIssueSeverity::Info,
                 ConstructDiagnosticCategory::CleavageAndTermini,
                 Some(span(1, 2)),
                 AuditDiagnosticCode::NDegronHalfLifeRisk,

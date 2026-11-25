@@ -18,21 +18,21 @@ use roaring::RoaringBitmap;
 fn parse_audit_chains_tolerant_flags_empty_and_nucleotide_input() {
     let empty_rep = parse_audit_chains_tolerant("   ");
     assert!(empty_rep.chains.is_empty());
-    assert_eq!(empty_rep.diagnostics.len(), 1);
-    assert_eq!(empty_rep.diagnostics[0].code.as_str(), "EMPTY_SEQUENCE");
+    assert_eq!(empty_rep.issues.len(), 1);
+    assert_eq!(empty_rep.issues[0].code.as_str(), "EMPTY_SEQUENCE");
     assert_eq!(
-        empty_rep.diagnostics[0].severity,
-        ConstructDiagnosticSeverity::Error
+        empty_rep.issues[0].severity,
+        crate::AuditIssueSeverity::Error
     );
 
     let dna_rep = parse_audit_chains_tolerant(">cds_seq\nATGGCCATTGTAATGGGCCGCTGAAAGGGTGCCCGATAG");
     assert_eq!(dna_rep.chains.len(), 1);
     assert!(
         dna_rep
-            .diagnostics
+            .issues
             .iter()
             .any(|d| d.code.as_str() == "NUCLEOTIDE_LIKE_SEQUENCE"
-                && d.severity == ConstructDiagnosticSeverity::Error)
+                && d.severity == crate::AuditIssueSeverity::Error)
     );
 }
 
@@ -64,7 +64,8 @@ fn build_skipped_diagnostics_test_chain(residues: &[Residue]) -> ChainViabilityD
         matched_seq_id: None,
         cluster_id: None,
         family_name: None,
-        neff: 1.0,
+        primary_template: None,
+        neff: Some(1.0),
         homolog_count: 0,
         has_signal_peptide: bio.has_signal_peptide,
         signal_peptide_provenance: bio.signal_peptide_provenance,
@@ -72,11 +73,11 @@ fn build_skipped_diagnostics_test_chain(residues: &[Residue]) -> ChainViabilityD
         tm_helices: bio.tm_helices,
         coiled_coils: bio.coiled_coils,
         longest_idr: bio.longest_idr,
-        max_hydro_19: bio.max_hydro_19,
-        gravy: bio.gravy,
+        max_hydro_19: Some(bio.max_hydro_19),
+        gravy: Some(bio.gravy),
         cys_count: bio.cys_count,
-        aliphatic_index: bio.aliphatic_index,
-        net_charge_ph74: bio.net_charge_ph74,
+        aliphatic_index: Some(bio.aliphatic_index),
+        net_charge_ph74: Some(bio.net_charge_ph74),
         protein_sol_score: None,
         status: ConstructPreFlightStatus::Pass,
         liability_motifs: Vec::new(),
@@ -179,7 +180,7 @@ fn skipped_diagnostics_and_rm116_variant_panel_synthesized_correctly() {
 fn fasta_header_preserves_short_id_and_extracts_subcell_cofactor_ec_annotations() {
     let fasta = ">chain_A [SUBCELL=Cytoplasm] [COFACTOR=Zn(2+)] EC=3.2.1.17\nACDEFGHIKLMNPQRSTVWY";
     let parsed = parse_audit_chains_tolerant(fasta);
-    assert!(parsed.diagnostics.is_empty());
+    assert!(parsed.issues.is_empty());
     assert_eq!(parsed.chains.len(), 1);
     let chain = &parsed.chains[0];
     assert_eq!(chain.header, "chain_A");
@@ -399,7 +400,7 @@ fn audit_construct_explicit_invalid_input_does_not_substitute_centroid_while_emp
             "must not substitute cluster centroid for {invalid_raw:?}"
         );
         assert!(
-            rep.diagnostics
+            rep.all_diagnostics()
                 .iter()
                 .any(|d| d.code.as_str() == "EMPTY_SEQUENCE")
         );
@@ -512,7 +513,7 @@ fn audit_construct_fails_closed_on_missing_or_empty_clade_and_discovers_batch_se
     assert!(rep_orphan_batch.batch_leaderboard.is_none());
     assert!(
         rep_orphan_batch
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "BATCH_RANKING_SKIPPED"
                 && d.severity == ConstructDiagnosticSeverity::Skipped)
@@ -530,7 +531,7 @@ fn audit_construct_fails_closed_on_missing_or_empty_clade_and_discovers_batch_se
     assert!(rep_empty_clade.dms_window.is_none());
     assert!(
         rep_empty_clade
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "DMS_SKIPPED"
                 && d.severity == ConstructDiagnosticSeverity::Skipped)
@@ -739,8 +740,8 @@ fn test_escaped_whitespace_bare_cr_and_fasta_colon_separator_diagnostics() {
     for raw in ["   \\n\\t  ", "\\r\\n\\t\\r", "  \\r  "] {
         let rep = parse_audit_chains_tolerant(raw);
         assert!(rep.chains.is_empty(), "raw={raw:?} must yield 0 chains");
-        assert_eq!(rep.diagnostics.len(), 1);
-        assert_eq!(rep.diagnostics[0].code.as_str(), "EMPTY_SEQUENCE");
+        assert_eq!(rep.issues.len(), 1);
+        assert_eq!(rep.issues[0].code.as_str(), "EMPTY_SEQUENCE");
     }
 
     // 2. Bare literal `\r` FASTA separator normalizes to `\n` without losing the sequence body.
@@ -748,7 +749,7 @@ fn test_escaped_whitespace_bare_cr_and_fasta_colon_separator_diagnostics() {
     assert_eq!(cr_fasta.chains.len(), 1);
     assert_eq!(cr_fasta.chains[0].header, "hdr_cr");
     assert_eq!(cr_fasta.chains[0].residues.len(), 20);
-    assert!(cr_fasta.diagnostics.is_empty());
+    assert!(cr_fasta.issues.is_empty());
 
     // 3. `:` inside FASTA sequence body emits specific FASTA_COLON_SEPARATOR_IGNORED warning
     //    without double-counting `:` in NON_IUPAC_CHARACTERS_STRIPPED.
@@ -756,18 +757,18 @@ fn test_escaped_whitespace_bare_cr_and_fasta_colon_separator_diagnostics() {
     assert_eq!(mixed.chains.len(), 1);
     assert_eq!(mixed.chains[0].residues.len(), 40);
     assert!(
-        mixed.diagnostics.iter().any(|d| {
+        mixed.issues.iter().any(|d| {
             d.code.as_str() == "FASTA_COLON_SEPARATOR_IGNORED"
-                && d.severity == ConstructDiagnosticSeverity::Warning
+                && d.severity == crate::AuditIssueSeverity::Warning
                 && d.category == ConstructDiagnosticCategory::InputValidation
                 && d.message.contains("raw non-FASTA mode")
         }),
         "expected FASTA_COLON_SEPARATOR_IGNORED warning, got {:?}",
-        mixed.diagnostics
+        mixed.issues
     );
     assert!(
         !mixed
-            .diagnostics
+            .issues
             .iter()
             .any(|d| d.code.as_str() == "NON_IUPAC_CHARACTERS_STRIPPED"),
         "colon must not be double-counted as generic NON_IUPAC_CHARACTERS_STRIPPED"
@@ -776,7 +777,7 @@ fn test_escaped_whitespace_bare_cr_and_fasta_colon_separator_diagnostics() {
     // 4. Raw non-FASTA `:` still splits cleanly into 2 chains with zero warnings.
     let raw_pair = parse_audit_chains_tolerant("ACDEFGHIKLMNPQRSTVWY:MKTAYIAKQRQISFVKSHFS");
     assert_eq!(raw_pair.chains.len(), 2);
-    assert!(raw_pair.diagnostics.is_empty());
+    assert!(raw_pair.issues.is_empty());
 }
 
 #[test]
@@ -827,11 +828,11 @@ fn test_nucleotide_like_chain_short_circuits_monomer_and_preserves_multimer_sibl
     assert_eq!(mono_dna.chains[0].status, ConstructPreFlightStatus::Error);
     assert!(
         mono_dna
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .all(|d| d.category == ConstructDiagnosticCategory::InputValidation),
         "monomer DNA must emit ONLY InputValidation diagnostics: {:?}",
-        mono_dna.diagnostics
+        mono_dna.all_diagnostics()
     );
 
     // 2. [DNA (chain 1), ProteinA (chain 2)]: ProteinA audits cleanly as Monomer while DNA short-circuits.
@@ -846,19 +847,19 @@ fn test_nucleotide_like_chain_short_circuits_monomer_and_preserves_multimer_sibl
     assert_eq!(dna_plus_one.chains[1].cluster_id, Some(0));
     assert!(
         dna_plus_one
-            .diagnostics
-            .iter()
+            .all_diagnostics()
+            .into_iter()
             .filter(|d| d.chain_id == Some(1))
             .all(|d| d.category == ConstructDiagnosticCategory::InputValidation)
     );
     assert!(
         !dna_plus_one
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "MULTIMER_ZERO_PAIRED_SPECIES"
                 || d.code.as_str() == "COMPLEX_BUFFER_PH_PASS"),
         "single valid protein + DNA must not emit multimer pairing/colysis diagnostics: {:?}",
-        dna_plus_one.diagnostics
+        dna_plus_one.all_diagnostics()
     );
 
     // 3. [DNA (chain 1), ProteinA (chain 2), ProteinA (chain 3)]: valid subset is Homomer!
@@ -867,11 +868,11 @@ fn test_nucleotide_like_chain_short_circuits_monomer_and_preserves_multimer_sibl
     )))?;
     assert!(
         dna_plus_homo
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "HOMOMER_COEVOLUTION_SKIPPED"),
         "DNA + homodimer must classify valid protein subset as Homomer: {:?}",
-        dna_plus_homo.diagnostics
+        dna_plus_homo.all_diagnostics()
     );
 
     // 4. [DNA (chain 1), ProteinA (chain 2), ProteinB (chain 3)]: valid subset pairs ProteinA+ProteinB!
@@ -1047,17 +1048,17 @@ fn test_short_peptide_skips_homology_on_large_unfiltered_vault_preserving_1d_and
     assert_eq!(mix.chains.len(), 2);
     assert!(mix.chains[0].cluster_id.is_none());
     assert_eq!(mix.chains[0].cp().expressed_len, 10);
-    assert_eq!(mix.chains[0].cp().mature_n_degron.first_residue, 'M');
+    assert_eq!(mix.chains[0].cp().neo_n_terminus, 'M');
     assert!(mix.chains[0].buf().active_pi > 0.0);
     assert!(
-        mix.diagnostics.iter().any(|d| {
+        mix.all_diagnostics().iter().any(|d| {
             d.chain_id == Some(1)
                 && d.code.as_str() == "SHORT_PEPTIDE_HOMOLOGY_SKIPPED"
                 && d.severity == ConstructDiagnosticSeverity::Skipped
                 && d.category == ConstructDiagnosticCategory::EvolutionaryEpistasis
         }),
         "short peptide on large unfiltered vault must emit SHORT_PEPTIDE_HOMOLOGY_SKIPPED: {:?}",
-        mix.diagnostics
+        mix.all_diagnostics()
     );
     assert_eq!(
         mix.chains[1].cluster_id,
@@ -1075,7 +1076,7 @@ fn test_short_peptide_skips_homology_on_large_unfiltered_vault_preserving_1d_and
     assert_eq!(seeded_rep.chains[0].cluster_id, Some(1));
     assert!(
         !seeded_rep
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "SHORT_PEPTIDE_HOMOLOGY_SKIPPED")
     );
@@ -1248,7 +1249,7 @@ fn audit_polish_6_clade_conservation_fail_closed() {
         .collect();
     let mut ch = make_minimal_chain_dto(&seq);
     ch.homolog_count = 12;
-    ch.neff = 8.4;
+    ch.neff = Some(8.4);
 
     for (label, status) in [
         (
@@ -1337,7 +1338,7 @@ fn audit_polish_6_pross_single_source_abstention() {
         })
     );
     let mut ch_rounded = make_minimal_chain_dto(&fx.dag1);
-    ch_rounded.neff = 5.0;
+    ch_rounded.neff = Some(5.0);
     ch_rounded.surface_audit = surf_full.surface_audit;
     let pross_skip_diags = run_audit_polish_chain_diags(
         &ch_rounded,
@@ -1380,7 +1381,7 @@ fn audit_polish_6_singleton_dms_and_protease_n_degron_remediation() {
     let mut singleton_ch = make_minimal_chain_dto(&seq);
     singleton_ch.cluster_id = Some(42);
     singleton_ch.homolog_count = 1;
-    singleton_ch.neff = 1.0;
+    singleton_ch.neff = Some(1.0);
     let mut q_dms = ConstructAuditQuery::new(seq_str);
     q_dms.vault_name = Some("sprot2503");
     q_dms.dms_span = Some(cspan(1, 5));

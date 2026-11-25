@@ -1,6 +1,10 @@
 //! Monomer/Multimer MSA Materialization and Unified Canonical Construct Audit MCP Tools.
 
-use super::construct_wire::{McpEvaluateConstructResponse, compact_evaluate_construct_for_id};
+use super::construct_wire::{
+    AuditSpillPointers, AuditWireDecision, McpAuditInlineResponse,
+    build_executive_summary_under_budget, evaluate_inline_or_spill, maybe_register_audit_handle,
+    serialize_normalized_audit_json, write_atomic_audit_report_file,
+};
 use super::parse_subsampling_mode;
 use crate::McpServer;
 use crate::protocol::{
@@ -360,20 +364,36 @@ impl<S: VaultStorage> McpServer<S> {
 
     /// Tool 7: `pvault_evaluate_construct` (defaulting `req_id` to `1` for direct Rust callers).
     #[cfg(test)]
-    pub(crate) fn tool_evaluate_construct(&self, args: &Value) -> anyhow::Result<Value> {
+    pub(crate) fn tool_evaluate_construct(&mut self, args: &Value) -> anyhow::Result<Value> {
         self.tool_evaluate_construct_for_id(args, &json!(1))
     }
 
     /// Tool 7: `pvault_evaluate_construct`
-    /// Delegates monomer, multimer, *de novo*, batch-leaderboard, and windowed-DMS construct evaluation
-    /// directly to [`VaultService::audit_construct`], serializes uncompacted exports when `output_path`
-    /// is provided, and enforces deterministic typed `< 16,384 B` (`INV-5.1`) compaction.
+    /// Delegates monomer, multimer, *de novo*, batch-leaderboard, and windowed-DMS construct
+    /// evaluation directly to [`VaultService::audit_construct`], returning the normalized report
+    /// **100% untouched** when `<= 24,576 B` (`INV-MCP-AUDIT-24K-LOSSLESS-4`) or spilling the full
+    /// untouched JSON (`report_path` / `download_url` + session-scoped `@a_xxxx` drill-down handle)
+    /// alongside a `< 8,192 B` Executive Summary when `> 24,576 B` or `detail == "summary"`.
     pub(crate) fn tool_evaluate_construct_for_id(
-        &self,
+        &mut self,
         args: &Value,
         req_id: &Value,
     ) -> anyhow::Result<Value> {
         let params: EvaluateConstructParams = serde_json::from_value(args.clone())?;
+        let explicit_output_path = params
+            .output_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        // INV-MCP-REMOTE-ARTIFACT-ISOLATION-1: fail-closed reject client-supplied `output_path`
+        // unconditionally on remote HTTP MCP *before* executing the audit.
+        if self.is_remote_http_transport() && explicit_output_path.is_some() {
+            anyhow::bail!(
+                "output_path is not permitted on remote HTTP MCP; omit output_path to receive a download_url and session drill-down handle"
+            );
+        }
+
         let selector =
             parse_audit_request_selector(params.cluster_id, params.family_name.as_deref())?;
         let intent = params.resolve_intent()?;
@@ -398,12 +418,20 @@ impl<S: VaultStorage> McpServer<S> {
             has_suite_req: has_batch || has_dms,
         })?;
 
-        let has_output_path = params
-            .output_path
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty());
-        let dms_top_k =
-            (has_output_path && has_dms).then_some(usize::from(MAX_DMS_WINDOW_COLS) * 19);
+        let requested_detail = params
+            .detail
+            .unwrap_or(pvault_audit::AuditDetailLevel::Standard);
+        // When `detail == "summary"`, run the engine at `Standard` so the spilled report and
+        // `@a_xxxx` drill-down handle preserve the full actionable audit losslessly.
+        let engine_detail = match requested_detail {
+            pvault_audit::AuditDetailLevel::Summary => pvault_audit::AuditDetailLevel::Standard,
+            other => other,
+        };
+        let include_curves = params
+            .include_curves
+            .unwrap_or(engine_detail == pvault_audit::AuditDetailLevel::Full);
+        let dms_top_k = (explicit_output_path.is_some() && has_dms)
+            .then_some(usize::from(MAX_DMS_WINDOW_COLS) * 19);
 
         let report = target.svc.audit_construct(&ConstructAuditQuery {
             fasta_or_seq,
@@ -418,6 +446,8 @@ impl<S: VaultStorage> McpServer<S> {
             dms_top_k,
             include_epistasis,
             include_rescue: params.include_rescue,
+            detail: engine_detail,
+            include_curves,
             batch_construct_seqs: validated_batch_seqs,
             dms_span: params
                 .scan_mutagenesis_span
@@ -425,43 +455,78 @@ impl<S: VaultStorage> McpServer<S> {
         })?;
 
         let resolved_cid = infer_mcp_cluster_id(target.explicit_cid, &report);
-        let mut resp =
-            McpEvaluateConstructResponse::from_report(target.vault_name, resolved_cid, report);
+        self.finalize_evaluate_construct_delivery(
+            report,
+            resolved_cid,
+            explicit_output_path,
+            requested_detail,
+            req_id,
+        )
+    }
 
-        if let Some(out_path) = params
-            .output_path
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let full_bytes = serde_json::to_vec_pretty(&resp)?;
-            let exported_bytes = full_bytes.len();
-            let (written_path, download_url) =
-                self.write_or_sink_artifact(Some(out_path), full_bytes)?;
-            resp.output_path.clone_from(&written_path);
-            resp.exported_path = written_path;
-            resp.exported_bytes = Some(exported_bytes);
-            resp.download_url = download_url;
-            resp.truncate_dms_for_inline(inline_top_k);
-        } else if self.is_remote_http_transport() {
-            // INV-P0-4-REMOTE-MCP-DOWNLOAD-URL & INV-LANE1C-WIRE-DIET-3: when remote HTTP MCP
-            // omits `output_path`, preserve zero sink overhead on small uncompacted payloads
-            // (with Stage-0 `charge_curve_ph55_95` stripped on the inline wire), and auto-mint
-            // a `download_url` from the full pre-compaction JSON (with 17-point titration curves
-            // intact) whenever Stage 0 strips sequences/headers or Stages 1-4 compact fields.
-            if !resp.has_stage0_strippable_payload()
-                && let Some(dieted_inline) = resp.try_fit_stage0_diet_for_id(req_id)?
-            {
-                return Ok(dieted_inline);
-            }
-            let full_bytes = serde_json::to_vec_pretty(&resp)?;
-            let exported_bytes = full_bytes.len();
-            let (_written_path, download_url) = self.write_or_sink_artifact(None, full_bytes)?;
-            resp.exported_bytes = Some(exported_bytes);
-            resp.download_url = download_url;
+    fn finalize_evaluate_construct_delivery(
+        &mut self,
+        report: pvault_audit::ConstructAuditReportDto,
+        resolved_cid: Option<u32>,
+        explicit_output_path: Option<&str>,
+        requested_detail: pvault_audit::AuditDetailLevel,
+        req_id: &Value,
+    ) -> anyhow::Result<Value> {
+        let mut inline_resp = McpAuditInlineResponse {
+            cluster_id: resolved_cid,
+            report_path: None,
+            report_bytes: None,
+            report,
+        };
+
+        // On local `stdio`, always write explicit `output_path` atomically even if inline fits <= 24 KiB.
+        let mut pre_written_path: Option<String> = None;
+        let mut pre_written_bytes: Option<usize> = None;
+        if let Some(out_path) = explicit_output_path {
+            let (_, raw_json) = serialize_normalized_audit_json(&inline_resp)?;
+            let written = write_atomic_audit_report_file(Some(out_path), raw_json.as_bytes())?;
+            let n_bytes = raw_json.len();
+            inline_resp.report_path = Some(written.clone());
+            inline_resp.report_bytes = Some(n_bytes);
+            pre_written_path = Some(written);
+            pre_written_bytes = Some(n_bytes);
         }
 
-        compact_evaluate_construct_for_id(&mut resp, req_id)
+        match evaluate_inline_or_spill(&inline_resp, requested_detail, req_id)? {
+            AuditWireDecision::InlineUntouched(val) => Ok(val),
+            AuditWireDecision::NeedsSpillAndSummary { reason, raw_json } => {
+                let report_bytes = pre_written_bytes.unwrap_or(raw_json.len());
+                let (report_path, download_url) = if self.is_remote_http_transport() {
+                    let (_, url) =
+                        self.write_or_sink_artifact(None, raw_json.as_bytes().to_vec())?;
+                    (None, url)
+                } else if let Some(existing) = pre_written_path {
+                    (Some(existing), None)
+                } else {
+                    let written = write_atomic_audit_report_file(None, raw_json.as_bytes())?;
+                    (Some(written), None)
+                };
+                let report_handle = maybe_register_audit_handle(
+                    self.audit_handle_policy,
+                    &mut self.audit_handles,
+                    &inline_resp.report,
+                    resolved_cid,
+                    raw_json,
+                );
+                build_executive_summary_under_budget(
+                    &inline_resp.report,
+                    resolved_cid,
+                    reason,
+                    AuditSpillPointers {
+                        report_handle,
+                        report_path,
+                        download_url,
+                        report_bytes,
+                    },
+                    req_id,
+                )
+            }
+        }
     }
 
     fn resolve_explicit_selector_target(

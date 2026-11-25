@@ -182,6 +182,7 @@ impl ConstructDiagnosticCategory {
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CleavageMatureProfileDto {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub detected_tags: Vec<DetectedTerminalTagDto>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blocked_protease_sites: Vec<BlockedProteaseSiteDto>,
@@ -210,9 +211,45 @@ pub struct CleavageMatureProfileDto {
     pub mature_charge_ph74: f32,
     pub mature_a280_molar: u32,
     pub neo_n_terminus: char,
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
     pub nt_pyroglutamate_risk: bool,
-    #[serde(default)]
-    pub mature_n_degron: NDegronAuditDto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mature_n_degron: Option<NDegronAuditDto>,
+    /// Compact N-degron summary token (e.g. `"M->A:stable"`) emitted when `mature_n_degron` is
+    /// stable and omitted under `Standard` detail projection (`INV-AUDIT-WIRE-NORM-1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub n_degron_summary: Option<String>,
+}
+
+impl CleavageMatureProfileDto {
+    /// Returns `true` iff this chain has zero detected terminal tags, protease cleavage cuts,
+    /// blocked protease sites, pyroglutamate risks, or destabilizing N-degron outcomes.
+    #[inline]
+    #[must_use]
+    pub fn is_untagged_and_stable(&self) -> bool {
+        self.detected_tags.is_empty()
+            && self.blocked_protease_sites.is_empty()
+            && self.protease_site.is_none()
+            && self.bare_cassette_protease_site.is_none()
+            && self.cleavage_pos.is_none()
+            && self.c_cleavage_pos.is_none()
+            && !self.nt_pyroglutamate_risk
+            && !self
+                .mature_n_degron
+                .as_ref()
+                .is_some_and(NDegronAuditDto::is_direct_destabilizing)
+    }
+
+    /// Collapses a non-destabilizing `mature_n_degron` subtree into `n_degron_summary` (`~20 B`)
+    /// for normalized `Standard` wire output while preserving destabilizing N-degron details intact.
+    pub fn compact_stable_n_degron(&mut self) {
+        if let Some(ref nd) = self.mature_n_degron
+            && !nd.is_direct_destabilizing()
+        {
+            self.n_degron_summary = Some(nd.compact_summary_token());
+            self.mature_n_degron = None;
+        }
+    }
 }
 
 mod isoelectric_buffer;
@@ -691,7 +728,7 @@ pub fn evaluate_cleavage_and_mature_profile_with_options(
     if seq_len == 0 {
         return CleavageMatureProfileDto {
             neo_n_terminus: '-',
-            mature_n_degron: evaluate_n_degron_audit(&[]),
+            mature_n_degron: Some(evaluate_n_degron_audit(&[])),
             ..CleavageMatureProfileDto::default()
         };
     }
@@ -763,7 +800,8 @@ pub fn evaluate_cleavage_and_mature_profile_with_options(
         mature_a280_molar: compute_molar_extinction_280(&mature_comp, intent),
         neo_n_terminus: neo_n,
         nt_pyroglutamate_risk,
-        mature_n_degron: evaluate_n_degron_audit(mature_slice),
+        mature_n_degron: Some(evaluate_n_degron_audit(mature_slice)),
+        n_degron_summary: None,
     }
 }
 

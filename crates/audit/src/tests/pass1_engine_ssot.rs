@@ -11,9 +11,7 @@ use super::super::diagnostics::{
     AuditDiagnosticCode, ChainDiagnosticsInput, OneDDiagnosticsContext, OrthologComplexContext,
     build_single_chain_diagnostics,
 };
-use super::super::dto::{
-    CofactorAnnotationDto, CofactorProvenance, ConstructAuditQuery, ConstructDiagnosticItemDto,
-};
+use super::super::dto::{CofactorAnnotationDto, CofactorProvenance, ConstructAuditQuery};
 use super::super::surface_and_rescue::{ProssRescueAbstention, SerpRescueAbstention};
 use super::super::{VaultAuditExt, parse_audit_chains_tolerant};
 use super::fixtures::make_minimal_chain_dto;
@@ -105,7 +103,7 @@ fn pass1_p0_1_blocked_protease_search_cargo_strips_tag_and_marks_p1_prime_scar()
         .expect("audit blocked TEV T4L");
     assert_eq!(rep.chains[0].matched_accession.as_deref(), Some("P00720"));
     assert!(
-        rep.diagnostics
+        rep.all_diagnostics()
             .iter()
             .any(|d| d.code == AuditDiagnosticCode::BlockedProteaseCleavageSite)
     );
@@ -156,8 +154,8 @@ fn pass1_p0_7_reference_accession_tier_prefers_reviewed_swissprot_over_uniparc()
 
 #[test]
 fn pass1_p1_1_affects_chain_rolls_complex_diagnostics_into_chain_status() {
-    let diag = ConstructDiagnosticItemDto::for_complex(
-        ConstructDiagnosticSeverity::Warning,
+    let diag = crate::AuditIssueDto::for_complex(
+        crate::AuditIssueSeverity::Warning,
         ConstructDiagnosticCategory::ChemicalLiability,
         AuditDiagnosticCode::FeSClusterO2LabileWarn,
         "Fe-S cluster is O2-labile".to_owned(),
@@ -167,11 +165,9 @@ fn pass1_p1_1_affects_chain_rolls_complex_diagnostics_into_chain_status() {
     assert!(diag.affects_chain(2));
     assert!(!diag.affects_chain(3));
 
-    let seq = parse_res(CANONICAL_T4L);
-    let ch1 = make_minimal_chain_dto(&seq);
-    let single = ConstructDiagnosticItemDto::for_chain(
-        &ch1,
-        ConstructDiagnosticSeverity::Error,
+    let single = crate::AuditIssueDto::for_chain(
+        1,
+        crate::AuditIssueSeverity::Error,
         ConstructDiagnosticCategory::InputValidation,
         None,
         AuditDiagnosticCode::NucleotideLikeSequence,
@@ -307,7 +303,7 @@ fn pass1_p1_8_tolerant_batch_empty_dna_unaligned_and_aligned_ranking() {
     q.batch_construct_seqs = Some(&batch_inputs);
     let rep = svc.audit_construct(&q).expect("audit tolerant batch");
     assert!(
-        rep.diagnostics
+        rep.all_diagnostics()
             .iter()
             .any(|d| d.code == AuditDiagnosticCode::EmptySequence),
         "Leading empty batch entry must emit non-fatal EmptySequence diagnostic"
@@ -359,7 +355,7 @@ fn pass1_p1_9_bare_pet28a_tag_and_short_super_hydrophobic_peptide() {
         .expect("audit bare pET28a tag");
     assert!(
         !tag_rep
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.message.contains("no enzymatic cleavage site"))
     );
@@ -370,11 +366,11 @@ fn pass1_p1_9_bare_pet28a_tag_and_short_super_hydrophobic_peptide() {
         .expect("audit 14-aa super-hydrophobic peptide");
     assert!(
         !hydro_rep
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code == AuditDiagnosticCode::TerminalBoundaryCapPass)
     );
-    assert!(hydro_rep.diagnostics.iter().any(|d| {
+    assert!(hydro_rep.all_diagnostics().iter().any(|d| {
         d.message
             .contains("strongly hydrophobic / aggregation-prone")
     }));

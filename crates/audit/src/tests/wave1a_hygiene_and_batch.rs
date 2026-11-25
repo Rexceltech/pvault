@@ -77,13 +77,10 @@ fn mutate_ascii_seq(seq: &str, muts: &[(usize, u8)]) -> String {
 #[test]
 fn wave1a_req1_information_theoretic_nucleotide_detector() {
     let has_nt_error = |fasta: &str| {
-        parse_audit_chains_tolerant(fasta)
-            .diagnostics
-            .iter()
-            .any(|d| {
-                d.code.as_str() == "NUCLEOTIDE_LIKE_SEQUENCE"
-                    && d.severity == ConstructDiagnosticSeverity::Error
-            })
+        parse_audit_chains_tolerant(fasta).issues.iter().any(|d| {
+            d.code.as_str() == "NUCLEOTIDE_LIKE_SEQUENCE"
+                && d.severity == crate::AuditIssueSeverity::Error
+        })
     };
 
     // True positives: 18-bp DNA, 39-bp DNA, 39-bp RNA, and 50-bp DNA with a single N wildcard
@@ -189,12 +186,12 @@ fn wave1a_req2_three_layer_x_unk_guard_blocks_poly_unk_and_cofactor_hallucinatio
     assert_eq!(x_rep.chains.len(), 1);
     assert!(
         x_rep
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "AMBIGUOUS_RESIDUE_SEQUENCE"
                 && d.severity == ConstructDiagnosticSeverity::Error),
         "30x X must emit AMBIGUOUS_RESIDUE_SEQUENCE Error: {:?}",
-        x_rep.diagnostics
+        x_rep.all_diagnostics()
     );
     let x_ch = &x_rep.chains[0];
     assert_eq!(x_ch.matched_accession, None);
@@ -214,22 +211,22 @@ fn wave1a_req2_three_layer_x_unk_guard_blocks_poly_unk_and_cofactor_hallucinatio
     let p_err = parse_audit_chains_tolerant(&format!(">len15_14canon\n{fourteen_a_one_x}"));
     assert!(
         p_err
-            .diagnostics
+            .issues
             .iter()
             .any(|d| d.code.as_str() == "AMBIGUOUS_RESIDUE_SEQUENCE"
-                && d.severity == ConstructDiagnosticSeverity::Error),
+                && d.severity == crate::AuditIssueSeverity::Error),
         "14 canonical + 1 X (len=15) must emit AMBIGUOUS_RESIDUE_SEQUENCE Error"
     );
     let fifteen_a_one_x = format!("{}X", "A".repeat(15));
     let p_warn = parse_audit_chains_tolerant(&format!(">len16_15canon\n{fifteen_a_one_x}"));
     assert!(
         p_warn
-            .diagnostics
+            .issues
             .iter()
             .any(|d| d.code.as_str() == "AMBIGUOUS_RESIDUE_DETECTED"
-                && d.severity == ConstructDiagnosticSeverity::Warning)
+                && d.severity == crate::AuditIssueSeverity::Warning)
             && !p_warn
-                .diagnostics
+                .issues
                 .iter()
                 .any(|d| d.code.as_str() == "AMBIGUOUS_RESIDUE_SEQUENCE"),
         "15 canonical + 1 X (len=16) must stay Warning AMBIGUOUS_RESIDUE_DETECTED"
@@ -318,19 +315,22 @@ fn wave1a_req3_iterative_n_terminal_cleavage_peel_his6_sumo_tev_gfp() {
     assert_eq!(cp.neo_n_terminus, 'G');
     assert!(!cp.nt_pyroglutamate_risk);
     assert!(
-        !rep.diagnostics
+        !rep.all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "NEO_NTERM_PYROGLUTAMATE"),
         "Must not emit false NEO_NTERM_PYROGLUTAMATE on E119: {:?}",
-        rep.diagnostics.iter().map(|d| &d.code).collect::<Vec<_>>()
+        rep.all_diagnostics()
+            .iter()
+            .map(|d| &d.code)
+            .collect::<Vec<_>>()
     );
     assert!(
-        !rep.diagnostics
+        !rep.all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "N_DEGRON_HALF_LIFE_RISK"
                 && d.severity == ConstructDiagnosticSeverity::Warning),
         "Must not emit false N_DEGRON_HALF_LIFE_RISK Warning on EN: {:?}",
-        rep.diagnostics
+        rep.all_diagnostics()
             .iter()
             .map(|d| (&d.code, d.severity))
             .collect::<Vec<_>>()
@@ -512,7 +512,7 @@ fn wave1a_req6_parser_hygiene_unicode_scalar_count_and_non_colliding_empty_recor
     let parsed_uni = parse_audit_chains_tolerant(">uni_chain\n123🧬MKLAFVGSTWY");
     assert_eq!(parsed_uni.chains.len(), 1);
     let stripped_diag = parsed_uni
-        .diagnostics
+        .issues
         .iter()
         .find(|d| d.code.as_str() == "NON_IUPAC_CHARACTERS_STRIPPED")
         .expect("NON_IUPAC_CHARACTERS_STRIPPED diagnostic");
@@ -530,12 +530,11 @@ fn wave1a_req6_parser_hygiene_unicode_scalar_count_and_non_colliding_empty_recor
     assert_eq!(parsed_mixed.chains[0].header, "valid_second");
     assert_eq!(parsed_mixed.chains[0].chain_id, 0);
     let empty_diag = parsed_mixed
-        .diagnostics
+        .issues
         .iter()
         .find(|d| d.code.as_str() == "EMPTY_SEQUENCE")
         .expect("EMPTY_SEQUENCE diagnostic");
     assert_eq!(empty_diag.chain_id, None);
-    assert_eq!(empty_diag.chain_header.as_deref(), Some("empty_first"));
     assert_eq!(
         empty_diag.message,
         "FASTA record #1 ('empty_first') contains zero canonical amino acid residues."

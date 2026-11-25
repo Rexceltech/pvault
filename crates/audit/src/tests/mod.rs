@@ -8,6 +8,7 @@ mod motifs_metals_and_rescue;
 mod multidomain_and_cropping;
 mod ortholog_ranking_and_polish;
 mod pass1_engine_ssot;
+mod pass2_normalized_wire;
 mod pr3_retirement_and_cofactors;
 mod preflight_and_dto;
 mod wave0_adts;
@@ -35,3 +36,203 @@ mod wave_d2_biophysics;
 mod wave_d3_antibodies_chimeras;
 mod wave_s3b_pross_cofactor_topology;
 mod wetlab_canaries;
+
+use crate::{
+    AuditChecksSummaryDto, AuditIssueDto, ChainViabilityDto, ConstructAuditReportDto,
+    ConstructDiagnosticItemDto,
+};
+use pvault_core::biophysics::{ConstructDiagnosticCategory, ConstructDiagnosticSeverity};
+
+fn category_for_code(code: crate::AuditDiagnosticCode) -> ConstructDiagnosticCategory {
+    use crate::AuditDiagnosticCode as C;
+    match code {
+        C::CladeConservationPass
+        | C::CladeConservationSkipped
+        | C::ConservedCladeDivergenceInfo
+        | C::ConservedColumnViolation
+        | C::DmsEpistasisNoActivePairs
+        | C::DmsSkipped
+        | C::DmsWindowUnaligned
+        | C::EpistasisFitnessSkipped
+        | C::EvolutionaryFitnessDestabilizing
+        | C::BatchHeterogeneousFamiliesWarn
+        | C::BatchRankingSkipped
+        | C::ProssRescueNoneNeeded
+        | C::ProssRescueSkipped
+        | C::ProssSerpRescueNoneNeeded
+        | C::SerpRescueSkipped
+        | C::ShortPeptideHomologySkipped
+        | C::UltraconservedViolation => ConstructDiagnosticCategory::EvolutionaryEpistasis,
+        C::CofactorBufferStabilityHint
+        | C::CofactorCheckSkipped
+        | C::CofactorSmallMoleculeLigandNote
+        | C::CofactorSubstrateNote
+        | C::CofactorSupplementationHint
+        | C::FeSClusterO2LabileWarn
+        | C::SecretedNGlycosylation
+        | C::SecretedNglycPass
+        | C::SecretedNglycSkipped => ConstructDiagnosticCategory::ChemicalLiability,
+        C::Cysteine1dCountPass
+        | C::CysteineRedoxRisk
+        | C::DisulfideInCytosolic
+        | C::ExposedFreeCysteine3d
+        | C::OddCysteineCountSecreted
+        | C::Surface3dAndCysPass
+        | C::Surface3dSkipped => ConstructDiagnosticCategory::SurfaceAndDisulfide,
+        C::BufferSolubilityPh74Pass
+        | C::ComplexBufferPhConflict
+        | C::ComplexBufferPhNarrowWindow
+        | C::ComplexBufferPhPass
+        | C::CytosolicExpressionSolubilityLow
+        | C::CytosolicExpressionSolubilityModerate
+        | C::CytosolicExpressionSolubilityPass
+        | C::CytosolicExpressionSolubilitySkipped
+        | C::IsoelectricCrashPh74
+        | C::LowNetChargePh74 => ConstructDiagnosticCategory::BufferAndIsoelectric,
+        C::BlockedProteaseCleavageSite
+        | C::CleavableTagDetected
+        | C::EndogenousProteaseCleavageSite
+        | C::InterDomainLinkerLiability
+        | C::InterDomainLinkerPass
+        | C::InterDomainLinkerSkipped
+        | C::MisorderedTagBeforeSignalPeptide
+        | C::MissingInitiatorMet
+        | C::NDegronHalfLifeRisk
+        | C::NDegronSkipped
+        | C::NTermHalfLifePass
+        | C::NeoNtermPyroglutamate
+        | C::RetainedAffinityTagDetected
+        | C::TerminalBoundaryCap
+        | C::TerminalBoundaryCapPass
+        | C::TerminalBoundaryCapSkipped => ConstructDiagnosticCategory::CleavageAndTermini,
+        C::HomomerCoevolutionSkipped
+        | C::MultimerCompartmentConflict
+        | C::MultimerPairingSkipped
+        | C::MultimerSpeciesPairing
+        | C::MultimerZeroPairedSpecies
+        | C::ParalogousSubunitCompetition
+        | C::PdbAlreadySolved
+        | C::PdbHomologTemplateAvailable
+        | C::PdbNativeHomooligomerInfo
+        | C::PdbNovelTargetPass
+        | C::PdbNoveltySkipped => ConstructDiagnosticCategory::MultimerCoEvolution,
+        C::AlignmentGapsStripped
+        | C::AmbiguousResidueDetected
+        | C::AmbiguousResidueSequence
+        | C::AuditInputTruncatedWarn
+        | C::DuplicateChainSequence
+        | C::EmptySequence
+        | C::FastaColonSeparatorIgnored
+        | C::InternalStopCodon
+        | C::NonIupacCharactersStripped
+        | C::NucleotideLikeSequence
+        | C::SelenocysteineUgaStopRisk
+        | C::TooShortPeptide => ConstructDiagnosticCategory::InputValidation,
+        _ => ConstructDiagnosticCategory::TopologyAndIntent,
+    }
+}
+
+fn reconstruct_slice_diagnostics(
+    issues: &[AuditIssueDto],
+    checks: &AuditChecksSummaryDto,
+    chains: &[ChainViabilityDto],
+) -> Vec<ConstructDiagnosticItemDto> {
+    let header_for = |cid: Option<u32>| -> Option<String> {
+        let id = cid?;
+        chains
+            .iter()
+            .find(|c| c.chain_id == id)
+            .map(|c| c.header.clone())
+    };
+    let passed_count = checks.passed.len()
+        + checks
+            .chain_passed
+            .iter()
+            .map(|e| e.codes.len())
+            .sum::<usize>();
+    let mut out = Vec::with_capacity(issues.len() + passed_count + checks.skipped.len());
+    for issue in issues {
+        let severity = match issue.severity {
+            crate::AuditIssueSeverity::Error => ConstructDiagnosticSeverity::Error,
+            crate::AuditIssueSeverity::Warning => ConstructDiagnosticSeverity::Warning,
+            crate::AuditIssueSeverity::Info => ConstructDiagnosticSeverity::Info,
+        };
+        out.push(ConstructDiagnosticItemDto {
+            severity,
+            category: issue.category,
+            chain_id: issue.chain_id,
+            chain_ids: issue.chain_ids.clone(),
+            chain_header: header_for(issue.chain_id),
+            span: issue.span,
+            code: issue.code,
+            message: issue.message.clone(),
+            remediation: issue.remediation.clone(),
+            action_kind: issue.action_kind,
+            action_payload: issue.action_payload.clone(),
+        });
+    }
+    for &code in &checks.passed {
+        out.push(ConstructDiagnosticItemDto {
+            severity: ConstructDiagnosticSeverity::Pass,
+            category: category_for_code(code),
+            chain_id: None,
+            chain_ids: Vec::new(),
+            chain_header: None,
+            span: None,
+            code,
+            message: format!("Passed: {}", code.as_str()),
+            remediation: None,
+            action_kind: None,
+            action_payload: None,
+        });
+    }
+    for entry in &checks.chain_passed {
+        for &code in &entry.codes {
+            out.push(ConstructDiagnosticItemDto {
+                severity: ConstructDiagnosticSeverity::Pass,
+                category: category_for_code(code),
+                chain_id: Some(entry.chain_id),
+                chain_ids: Vec::new(),
+                chain_header: header_for(Some(entry.chain_id)),
+                span: None,
+                code,
+                message: format!("Passed: {}", code.as_str()),
+                remediation: None,
+                action_kind: None,
+                action_payload: None,
+            });
+        }
+    }
+    for skip in &checks.skipped {
+        out.push(ConstructDiagnosticItemDto {
+            severity: ConstructDiagnosticSeverity::Skipped,
+            category: category_for_code(skip.code),
+            chain_id: skip.chain_id,
+            chain_ids: Vec::new(),
+            chain_header: header_for(skip.chain_id),
+            span: None,
+            code: skip.code,
+            message: skip.reason.clone(),
+            remediation: None,
+            action_kind: None,
+            action_payload: None,
+        });
+    }
+    out
+}
+
+impl ConstructAuditReportDto {
+    /// Reconstructs a flat diagnostic view from normalized `(issues, checks)` in unit tests.
+    #[must_use]
+    pub(crate) fn all_diagnostics(&self) -> Vec<ConstructDiagnosticItemDto> {
+        reconstruct_slice_diagnostics(&self.issues, &self.checks, &self.chains)
+    }
+
+    /// Reconstructs a flat post-crop diagnostic view from normalized `post_crop` in unit tests.
+    #[must_use]
+    pub(crate) fn all_post_crop_diagnostics(&self) -> Vec<ConstructDiagnosticItemDto> {
+        self.post_crop.as_ref().map_or_else(Vec::new, |pc| {
+            reconstruct_slice_diagnostics(&pc.issues, &pc.checks, &self.chains)
+        })
+    }
+}

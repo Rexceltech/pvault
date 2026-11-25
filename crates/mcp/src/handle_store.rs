@@ -14,12 +14,248 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::num::NonZeroU64;
 use std::str::FromStr;
+use std::sync::Arc;
 
 /// Maximum active `ResultSetHandle`s retained in memory before evicting the oldest handle.
 pub const MAX_ACTIVE_HANDLES: usize = 256;
 
 /// Default cumulative byte budget for `ResultSetStore` (`64 MiB`).
 pub const MAX_TOTAL_HANDLE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Default maximum active Construct Audit drill-down handles (`@a_xxxx`) per `stdio` session.
+pub const MAX_ACTIVE_AUDIT_HANDLES: usize = 16;
+
+/// Default cumulative byte budget for `AuditReportStore` (`4 MiB`) per `stdio` session.
+pub const MAX_TOTAL_AUDIT_HANDLE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Closed 1-byte session policy gating whether `pvault_evaluate_construct` may register and
+/// resolve `@a_xxxx` drill-down handles (`INV-MCP-AUDIT-HANDLE-ISOLATION-5`).
+///
+/// - `Enabled`: permitted on local `stdio` and explicit stateful HTTP (`McpSessionKey::Stateful`).
+/// - `Disabled`: forbidden on HTTP `Ephemeral` and `StatelessDefault` sessions (including
+///   headerless `where="@h_xxxx"` calls) so `@a_xxxx` handles never leak across tenants/sessions.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AuditHandlePolicy {
+    #[default]
+    Enabled = 1,
+    Disabled = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<AuditHandlePolicy>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<AuditHandlePolicy>>() == 1);
+
+/// Niche-optimized, stack-allocated identifier for a cached Construct Audit report handle
+/// (serialized on the wire as `"a_0001"` and referenced in URIs as `@a_0001` or `a_0001`).
+#[repr(transparent)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AuditReportHandleId(pub NonZeroU64);
+
+const _: () = assert!(core::mem::size_of::<Option<AuditReportHandleId>>() == 8);
+
+impl AuditReportHandleId {
+    #[inline]
+    #[must_use]
+    pub const fn new(raw: u64) -> Option<Self> {
+        match NonZeroU64::new(raw) {
+            Some(nz) => Some(Self(nz)),
+            None => None,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0.get()
+    }
+}
+
+impl fmt::Display for AuditReportHandleId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "a_{:04}", self.0.get())
+    }
+}
+
+impl FromStr for AuditReportHandleId {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let trimmed = s.trim();
+        let without_at = trimmed.strip_prefix('@').unwrap_or(trimmed);
+        let digits = without_at
+            .strip_prefix("a_")
+            .ok_or_else(|| anyhow::anyhow!("Invalid AuditReportHandleId format: {s}"))?;
+        let raw: u64 = digits
+            .parse()
+            .map_err(|_| anyhow::anyhow!("Invalid AuditReportHandleId number: {s}"))?;
+        Self::new(raw).ok_or_else(|| anyhow::anyhow!("AuditReportHandleId cannot be zero: {s}"))
+    }
+}
+
+impl Serialize for AuditReportHandleId {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for AuditReportHandleId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        s.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+/// Single-representation cached Construct Audit report entry (`INV-MCP-AUDIT-HANDLE-ISOLATION-5`).
+///
+/// Stores strictly `raw_json: Arc<str>` plus tiny scalar metadata (zero duplicate AST cache) so
+/// `estimated_bytes` tracks actual heap RSS 1:1 with zero undercounting.
+#[derive(Clone, Debug)]
+pub struct StoredAuditReport {
+    pub handle_id: AuditReportHandleId,
+    pub vault: Option<String>,
+    pub cluster_id: Option<u32>,
+    pub chain_count: usize,
+    pub status: String,
+    pub raw_json: Arc<str>,
+}
+
+impl StoredAuditReport {
+    /// Exact in-memory byte estimate matching the single `raw_json` buffer + scalar header.
+    #[inline]
+    #[must_use]
+    pub fn estimated_bytes(&self) -> u64 {
+        128u64
+            .saturating_add(self.raw_json.len() as u64)
+            .saturating_add(self.vault.as_deref().map_or(0, str::len) as u64)
+            .saturating_add(self.status.len() as u64)
+    }
+}
+
+/// Bounded LRU store for spilled Construct Audit reports (`@a_xxxx`) served via
+/// `pvault://audit/{handle}/*` `resources/read` (`INV-MCP-AUDIT-HANDLE-ISOLATION-5`).
+#[derive(Debug)]
+pub struct AuditReportStore {
+    entries: HashMap<AuditReportHandleId, StoredAuditReport>,
+    lru_order: VecDeque<AuditReportHandleId>,
+    next_seq: NonZeroU64,
+    total_bytes: u64,
+    max_handles: ItemCountCeiling,
+    max_bytes: ByteBudget,
+}
+
+impl Default for AuditReportStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AuditReportStore {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_limits(
+            ItemCountCeiling::new_const(MAX_ACTIVE_AUDIT_HANDLES),
+            ByteBudget::new_const(MAX_TOTAL_AUDIT_HANDLE_BYTES),
+        )
+    }
+
+    #[must_use]
+    pub fn with_limits(max_handles: ItemCountCeiling, max_bytes: ByteBudget) -> Self {
+        Self {
+            entries: HashMap::new(),
+            lru_order: VecDeque::new(),
+            next_seq: NonZeroU64::MIN,
+            total_bytes: 0,
+            max_handles,
+            max_bytes,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn total_bytes(&self) -> u64 {
+        self.total_bytes
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn stats(&self) -> HandleStoreStats {
+        HandleStoreStats {
+            active_handles: self.entries.len(),
+            total_bytes: self.total_bytes,
+        }
+    }
+
+    /// Inserts a serialized Construct Audit report under a new `@a_xxxx` handle, evicting least
+    /// recently used handles to stay within `(max_handles, max_bytes)`.
+    ///
+    /// Returns `None` gracefully (without evicting existing handles) if the single entry itself
+    /// exceeds `max_bytes`.
+    pub fn insert(
+        &mut self,
+        vault: Option<String>,
+        cluster_id: Option<u32>,
+        chain_count: usize,
+        status: String,
+        raw_json: Arc<str>,
+    ) -> Option<AuditReportHandleId> {
+        let handle_id = AuditReportHandleId(self.next_seq);
+        let entry = StoredAuditReport {
+            handle_id,
+            vault,
+            cluster_id,
+            chain_count,
+            status,
+            raw_json,
+        };
+        let entry_bytes = entry.estimated_bytes();
+        if entry_bytes > self.max_bytes.as_u64() {
+            return None;
+        }
+        self.next_seq = self.next_seq.saturating_add(1);
+
+        while !self.entries.is_empty()
+            && (self.entries.len() >= self.max_handles.get()
+                || self.total_bytes.saturating_add(entry_bytes) > self.max_bytes.as_u64())
+        {
+            let Some(oldest) = self.lru_order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.estimated_bytes());
+            }
+        }
+
+        self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
+        self.lru_order.push_back(handle_id);
+        self.entries.insert(handle_id, entry);
+        Some(handle_id)
+    }
+
+    /// Looks up `id` and promotes it to most-recently-used.
+    #[must_use]
+    pub fn get(&mut self, id: AuditReportHandleId) -> Option<&StoredAuditReport> {
+        if !self.entries.contains_key(&id) {
+            return None;
+        }
+        if let Some(pos) = self.lru_order.iter().position(|&k| k == id) {
+            let _ = self.lru_order.remove(pos);
+            self.lru_order.push_back(id);
+        }
+        self.entries.get(&id)
+    }
+}
 
 /// Niche-optimized, stack-allocated identifier for an MCP result set handle (serialized on the wire as `"h_0001"`).
 #[repr(transparent)]

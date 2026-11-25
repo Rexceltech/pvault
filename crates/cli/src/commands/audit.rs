@@ -65,6 +65,8 @@ pub(super) fn build_cli_audit_report_and_json(
     let dms_top_k = (args.output.is_some() && dms_span.is_some())
         .then_some(usize::from(MAX_DMS_WINDOW_COLS) * 19);
 
+    let detail: pvault_audit::AuditDetailLevel = args.detail.into();
+    let include_curves = args.include_curves || detail == pvault_audit::AuditDetailLevel::Full;
     let audit_report = service.audit_construct(&ConstructAuditQuery {
         fasta_or_seq: effective_fasta,
         vault_name: Some(vault_label.as_str()),
@@ -78,6 +80,8 @@ pub(super) fn build_cli_audit_report_and_json(
         dms_top_k,
         include_epistasis: true,
         include_rescue: args.include_rescue,
+        detail,
+        include_curves,
         batch_construct_seqs: batch_seqs.as_deref(),
         dms_span,
     })?;
@@ -263,25 +267,33 @@ fn map_outcome_label(outcome: pvault_query::service::MapExcisionOutcome) -> &'st
     }
 }
 
-fn append_diagnostic_lines_text(
+fn resolve_chain_header(chains: &[ChainViabilityDto], chain_id: u32) -> &str {
+    chains
+        .iter()
+        .find(|c| c.chain_id == chain_id)
+        .map_or("-", |c| c.header.as_str())
+}
+
+fn append_issue_lines_text(
     out: &mut String,
     heading: &str,
-    diags: &[pvault_audit::ConstructDiagnosticItemDto],
-    n_chains: usize,
+    issues: &[pvault_audit::AuditIssueDto],
+    chains: &[ChainViabilityDto],
 ) {
     use std::fmt::Write as _;
 
-    if diags.is_empty() {
+    if issues.is_empty() {
         return;
     }
-    let _ = writeln!(out, "  {heading} ({}):", diags.len());
-    for d in diags {
+    let n_chains = chains.len();
+    let _ = writeln!(out, "  {heading} ({}):", issues.len());
+    for d in issues {
         let sev = d.severity.as_str().to_ascii_uppercase();
         let cat = d.category.as_str();
         let chain_prefix = if n_chains > 1
             && let Some(cid) = d.chain_id
         {
-            let c_hdr = d.chain_header.as_deref().unwrap_or("-");
+            let c_hdr = resolve_chain_header(chains, cid);
             format!("[Chain #{cid}: {c_hdr}] ")
         } else {
             String::new()
@@ -295,6 +307,52 @@ fn append_diagnostic_lines_text(
         if let Some(ref rem) = d.remediation {
             let _ = writeln!(out, "              Remediation: {rem}");
         }
+    }
+}
+
+fn append_checks_summary_text(
+    out: &mut String,
+    heading: &str,
+    checks: &pvault_audit::AuditChecksSummaryDto,
+    chains: &[ChainViabilityDto],
+) {
+    use std::fmt::Write as _;
+
+    if checks.is_empty() {
+        return;
+    }
+    let _ = writeln!(out, "  {heading}:");
+    if !checks.passed.is_empty() {
+        let codes: Vec<&str> = checks.passed.iter().map(|c| c.as_str()).collect();
+        let _ = writeln!(out, "    [PASS   ] Complex: {}", codes.join(", "));
+    }
+    for entry in &checks.chain_passed {
+        let codes: Vec<&str> = entry.codes.iter().map(|c| c.as_str()).collect();
+        let prefix = if chains.len() > 1 {
+            format!(
+                "[Chain #{}: {}] ",
+                entry.chain_id,
+                resolve_chain_header(chains, entry.chain_id)
+            )
+        } else {
+            String::new()
+        };
+        let _ = writeln!(out, "    [PASS   ] {prefix}{}", codes.join(", "));
+    }
+    for sk in &checks.skipped {
+        let prefix = if chains.len() > 1
+            && let Some(cid) = sk.chain_id
+        {
+            format!("[Chain #{cid}: {}] ", resolve_chain_header(chains, cid))
+        } else {
+            String::new()
+        };
+        let _ = writeln!(
+            out,
+            "    [SKIPPED] {prefix}{}: {}",
+            sk.code.as_str(),
+            sk.reason
+        );
     }
 }
 
@@ -322,18 +380,32 @@ pub(super) fn format_audit_construct_text(
         report.pass_count,
         report.skipped_count
     );
-    append_diagnostic_lines_text(
+    append_issue_lines_text(
         &mut out,
-        "Pre-Flight Diagnostics",
-        &report.diagnostics,
-        n_chains,
+        "Pre-Flight Issues",
+        &report.issues,
+        &report.chains,
     );
-    append_diagnostic_lines_text(
+    append_checks_summary_text(
         &mut out,
-        "Post-Crop Preview Diagnostics",
-        &report.post_crop_diagnostics,
-        n_chains,
+        "Pre-Flight Checks",
+        &report.checks,
+        &report.chains,
     );
+    if let Some(ref pc) = report.post_crop {
+        append_issue_lines_text(
+            &mut out,
+            "Post-Crop Preview Issues",
+            &pc.issues,
+            &report.chains,
+        );
+        append_checks_summary_text(
+            &mut out,
+            "Post-Crop Preview Checks",
+            &pc.checks,
+            &report.chains,
+        );
+    }
     append_report_cofactors_text(&mut out, &report.cofactors);
     if !report.shared_pdb_assemblies.is_empty() {
         let _ = writeln!(
@@ -516,6 +588,45 @@ fn append_audit_chain_text(out: &mut String, ch: &ChainViabilityDto, multi_chain
         let _ = writeln!(out, "  Excised Terminal Motifs: {motifs_str}");
     }
     append_synthesized_variants_text(out, &ch.recommended_variants);
+    append_chain_fitness_and_epistasis_text(out, ch);
+    if let Some(ref cp) = ch.cleavage_profile {
+        append_cleavage_profile_text(out, cp);
+    }
+    let sp_prov = ch.signal_peptide_provenance.map_or(
+        "predicted",
+        pvault_core::biophysics::SignalPeptideProvenance::as_str,
+    );
+    let _ = writeln!(
+        out,
+        "  Construct Topology: has_signal_peptide={} [{}] cleavage_pos={:?} tm_helices={} coiled_coils={} longest_idr={}",
+        ch.has_signal_peptide,
+        sp_prov,
+        ch.signal_peptide_cleavage_pos
+            .map(pvault_core::types::Pos1::get),
+        ch.tm_helices,
+        ch.coiled_coils,
+        ch.longest_idr,
+    );
+    append_backup_orthologs_text(out, &ch.backup_orthologs);
+    if let Some(ref surf) = ch.surface_audit {
+        append_surface_audit_provenance_text(out, surf);
+    }
+    if let Some(rescue) = ch.construct_rescue.as_ref() {
+        let nd_opt = ch
+            .cleavage_profile
+            .as_ref()
+            .and_then(|cp| cp.mature_n_degron.as_ref());
+        let nd_summary = ch
+            .cleavage_profile
+            .as_ref()
+            .and_then(|cp| cp.n_degron_summary.as_deref());
+        append_construct_rescue_text(out, rescue, nd_opt, nd_summary);
+    }
+}
+
+fn append_chain_fitness_and_epistasis_text(out: &mut String, ch: &ChainViabilityDto) {
+    use std::fmt::Write as _;
+
     if let Some(ref fit) = ch.construct_fitness {
         let effect = fit
             .effect_class
@@ -540,31 +651,6 @@ fn append_audit_chain_text(out: &mut String, ch: &ChainViabilityDto, multi_chain
             ep.active_columns,
             ep.top_couplings.len(),
         );
-    }
-    if let Some(ref cp) = ch.cleavage_profile {
-        append_cleavage_profile_text(out, cp);
-    }
-    let sp_prov = ch.signal_peptide_provenance.map_or(
-        "predicted",
-        pvault_core::biophysics::SignalPeptideProvenance::as_str,
-    );
-    let _ = writeln!(
-        out,
-        "  Construct Topology: has_signal_peptide={} [{}] cleavage_pos={:?} tm_helices={} coiled_coils={} longest_idr={}",
-        ch.has_signal_peptide,
-        sp_prov,
-        ch.signal_peptide_cleavage_pos
-            .map(pvault_core::types::Pos1::get),
-        ch.tm_helices,
-        ch.coiled_coils,
-        ch.longest_idr,
-    );
-    append_backup_orthologs_text(out, &ch.backup_orthologs);
-    if let Some(ref surf) = ch.surface_audit {
-        append_surface_audit_provenance_text(out, surf);
-    }
-    if let (Some(rescue), Some(cp)) = (ch.construct_rescue.as_ref(), ch.cleavage_profile.as_ref()) {
-        append_construct_rescue_text(out, rescue, &cp.mature_n_degron);
     }
 }
 
@@ -843,19 +929,29 @@ fn append_dms_window_text(
 fn append_construct_rescue_text(
     out: &mut String,
     rescue: &pvault_query::service::ConstructRescueReportDto,
-    nd: &pvault_core::biophysics::NDegronAuditDto,
+    nd: Option<&pvault_core::biophysics::NDegronAuditDto>,
+    nd_summary: Option<&str>,
 ) {
     use std::fmt::Write as _;
 
-    let _ = writeln!(
-        out,
-        "  Wet-Lab Construct Rescue (E16/E18/E19): N-term={}{}, MAP={} ({}%), recommendation={}",
-        nd.first_residue,
-        nd.penultimate_residue,
-        map_outcome_label(nd.map_outcome),
-        nd.map_excision_probability_pct,
-        nd.recommendation,
-    );
+    if let Some(nd) = nd {
+        let rec = nd.recommendation.as_deref().unwrap_or("none");
+        let _ = writeln!(
+            out,
+            "  Wet-Lab Construct Rescue (E16/E18/E19): N-term={}{}, MAP={} ({}%), recommendation={rec}",
+            nd.first_residue,
+            nd.penultimate_residue,
+            map_outcome_label(nd.map_outcome),
+            nd.map_excision_probability_pct,
+        );
+    } else if let Some(summary) = nd_summary {
+        let _ = writeln!(
+            out,
+            "  Wet-Lab Construct Rescue (E16/E18/E19): N-degron={summary}"
+        );
+    } else {
+        let _ = writeln!(out, "  Wet-Lab Construct Rescue (E16/E18/E19):");
+    }
     if !rescue.pross_rescue_mutations.is_empty() {
         let _ = writeln!(
             out,
@@ -906,10 +1002,11 @@ fn append_construct_rescue_text(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pvault_audit::{AuditDiagnosticCode, ChainSurfaceAuditDto, ConstructDiagnosticItemDto};
-    use pvault_core::biophysics::{
-        ConstructDiagnosticCategory, ConstructDiagnosticSeverity, ConstructPreFlightStatus,
+    use pvault_audit::{
+        AuditChecksSummaryDto, AuditDiagnosticCode, AuditIssueDto, AuditIssueSeverity,
+        ChainSurfaceAuditDto, PostCropDeltaDto,
     };
+    use pvault_core::biophysics::{ConstructDiagnosticCategory, ConstructPreFlightStatus};
     use pvault_core::types::StructureSource;
 
     fn make_minimal_audit_args() -> crate::AuditArgs {
@@ -926,6 +1023,8 @@ mod tests {
             max_active_cols: 48,
             top_k: 16,
             include_rescue: false,
+            detail: crate::CliAuditDetail::Standard,
+            include_curves: false,
             output: None,
             json: false,
         }
@@ -934,37 +1033,39 @@ mod tests {
     #[test]
     fn format_audit_text_renders_post_crop_preview_and_3d_template_provenance() {
         let args = make_minimal_audit_args();
-        let raw_diag = ConstructDiagnosticItemDto::for_complex(
-            ConstructDiagnosticSeverity::Warning,
+        let raw_issue = AuditIssueDto::for_complex(
+            AuditIssueSeverity::Warning,
             ConstructDiagnosticCategory::BufferAndIsoelectric,
             AuditDiagnosticCode::ComplexBufferPhConflict,
             "Raw subunit crashes at pH 7.40.".to_owned(),
         );
-        let post_diag = ConstructDiagnosticItemDto::for_complex(
-            ConstructDiagnosticSeverity::Pass,
-            ConstructDiagnosticCategory::BufferAndIsoelectric,
-            AuditDiagnosticCode::ComplexBufferPhPass,
-            "Cropped subunits safe at pH 7.40.".to_owned(),
-        );
         let mut report = ConstructAuditReportDto {
             status: ConstructPreFlightStatus::Warning,
             warning_count: 1,
-            diagnostics: vec![raw_diag],
-            post_crop_diagnostics: vec![post_diag],
+            issues: vec![raw_issue],
+            post_crop: Some(PostCropDeltaDto {
+                issues: Vec::new(),
+                checks: AuditChecksSummaryDto {
+                    passed: vec![AuditDiagnosticCode::ComplexBufferPhPass],
+                    chain_passed: Vec::new(),
+                    skipped: Vec::new(),
+                },
+                evaluated_chain_ids: vec![1, 2],
+            }),
             ..ConstructAuditReportDto::default()
         };
 
         let text_with_post = format_audit_construct_text(&args, None, &report);
-        assert!(text_with_post.contains("Pre-Flight Diagnostics (1):"));
+        assert!(text_with_post.contains("Pre-Flight Issues (1):"));
         assert!(text_with_post.contains("COMPLEX_BUFFER_PH_CONFLICT"));
-        assert!(text_with_post.contains("Post-Crop Preview Diagnostics (1):"));
+        assert!(text_with_post.contains("Post-Crop Preview Checks:"));
         assert!(text_with_post.contains("COMPLEX_BUFFER_PH_PASS"));
         assert!(!text_with_post.contains("[raw_only]"));
         assert!(!text_with_post.contains("[cropped_only]"));
 
-        report.post_crop_diagnostics.clear();
+        report.post_crop = None;
         let text_no_post = format_audit_construct_text(&args, None, &report);
-        assert!(!text_no_post.contains("Post-Crop Preview Diagnostics"));
+        assert!(!text_no_post.contains("Post-Crop Preview"));
 
         let mut surf_out = String::new();
         append_surface_audit_provenance_text(
@@ -1013,7 +1114,7 @@ mod tests {
             matched_seq_id: None,
             cluster_id: Some(3),
             family_name: None,
-            neff: 32.0,
+            neff: Some(32.0),
             homolog_count: 64,
             has_signal_peptide: false,
             signal_peptide_provenance: None,
@@ -1021,12 +1122,13 @@ mod tests {
             tm_helices: 0,
             coiled_coils: 0,
             longest_idr: 0,
-            max_hydro_19: 0.0,
-            gravy: -0.2,
+            max_hydro_19: Some(0.0),
+            gravy: Some(-0.2),
             cys_count: 0,
-            aliphatic_index: 80.0,
-            net_charge_ph74: -3.0,
+            aliphatic_index: Some(80.0),
+            net_charge_ph74: Some(-3.0),
             protein_sol_score: None,
+            primary_template: None,
             status: ConstructPreFlightStatus::Warning,
             liability_motifs: Vec::new(),
             compartment_hints: Vec::new(),
@@ -1073,27 +1175,27 @@ mod tests {
         let report = ConstructAuditReportDto {
             status: ConstructPreFlightStatus::Warning,
             warning_count: 4,
-            diagnostics: vec![
-                ConstructDiagnosticItemDto::for_complex(
-                    ConstructDiagnosticSeverity::Warning,
+            issues: vec![
+                AuditIssueDto::for_complex(
+                    AuditIssueSeverity::Warning,
                     ConstructDiagnosticCategory::EvolutionaryEpistasis,
                     AuditDiagnosticCode::EvolutionaryFitnessDestabilizing,
                     "Severely destabilizing ΔE.".to_owned(),
                 ),
-                ConstructDiagnosticItemDto::for_complex(
-                    ConstructDiagnosticSeverity::Warning,
+                AuditIssueDto::for_complex(
+                    AuditIssueSeverity::Warning,
                     ConstructDiagnosticCategory::EvolutionaryEpistasis,
                     AuditDiagnosticCode::TruncatedGlobularDomain,
                     "Missing core domain.".to_owned(),
                 ),
-                ConstructDiagnosticItemDto::for_complex(
-                    ConstructDiagnosticSeverity::Warning,
+                AuditIssueDto::for_complex(
+                    AuditIssueSeverity::Warning,
                     ConstructDiagnosticCategory::ChemicalLiability,
                     AuditDiagnosticCode::PolyGlnAmyloidRisk,
                     "Poly-Q tract >= 36 Q.".to_owned(),
                 ),
-                ConstructDiagnosticItemDto::for_complex(
-                    ConstructDiagnosticSeverity::Warning,
+                AuditIssueDto::for_complex(
+                    AuditIssueSeverity::Warning,
                     ConstructDiagnosticCategory::EvolutionaryEpistasis,
                     AuditDiagnosticCode::BatchHeterogeneousFamiliesWarn,
                     "Batch contains unrelated families.".to_owned(),

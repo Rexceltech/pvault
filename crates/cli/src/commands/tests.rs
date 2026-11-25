@@ -96,6 +96,8 @@ fn default_audit_args(vault: PathBuf) -> crate::AuditArgs {
         max_active_cols: 48,
         top_k: 8,
         include_rescue: true,
+        detail: crate::CliAuditDetail::Standard,
+        include_curves: false,
         output: None,
         json: true,
     }
