@@ -15,7 +15,8 @@ use super::{
 };
 use crate::diagnostics::{
     ChainDiagnosticsInput, ChainTwoSliceDiagnostics, OneDDiagnosticsContext,
-    OrthologComplexContext, build_single_chain_diagnostics, resolve_active_idr_window,
+    OrthologComplexContext, build_single_chain_diagnostics_with_pyrrolysine,
+    resolve_active_idr_window,
 };
 use crate::dto::{
     ChainSurfaceAuditDto, ChainViabilityDto, ConstructAuditQuery, ConstructDiagnosticItemDto,
@@ -300,11 +301,23 @@ fn build_one_d_diagnostics_context(
         let offset = view.expressed_span().start_1based().saturating_sub(1);
         local_span.checked_shift(offset)
     });
+    let shannon_entropy_bits = mature_view.and_then(|view| {
+        if view.residues().is_empty() {
+            return None;
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "Shannon entropy over 26 residues is in [0.0, log2(26) ~= 4.70], exact in f32 within 1e-6"
+        )]
+        let h = super::frames::shannon_sequence_entropy_bits(view.residues()) as f32;
+        Some(h)
+    });
     OneDDiagnosticsContext {
         mature_post_sp_gravy,
         protein_sol_outcome,
         poly_gln_amyloid_span,
         complex_buffer_outcome: None,
+        shannon_entropy_bits,
     }
 }
 
@@ -1599,18 +1612,30 @@ fn attach_variants_and_finalize_diagnostics(
     }
 }
 
-fn collect_selenocysteine_positions(residues: &[Residue], offset: u16) -> Vec<ConstructPos1> {
+fn collect_special_residue_positions(
+    residues: &[Residue],
+    target: Residue,
+    offset: u16,
+) -> Vec<ConstructPos1> {
     residues
         .iter()
         .enumerate()
         .filter_map(|(i, &r)| {
-            if r != Residue::U {
+            if r != target {
                 return None;
             }
             let pos = u16::try_from(i + 1).ok()?.saturating_add(offset);
             ConstructPos1::new(pos)
         })
         .collect()
+}
+
+fn collect_selenocysteine_positions(residues: &[Residue], offset: u16) -> Vec<ConstructPos1> {
+    collect_special_residue_positions(residues, Residue::U, offset)
+}
+
+fn collect_pyrrolysine_positions(residues: &[Residue], offset: u16) -> Vec<ConstructPos1> {
+    collect_special_residue_positions(residues, Residue::O, offset)
 }
 
 pub(crate) fn count_post_sp_mature_cysteines(
@@ -1715,6 +1740,7 @@ fn build_mature_raw_chain_diagnostics(
         query_ctx.raw_protein_sol_outcome,
     );
     let selenocysteine_positions = collect_selenocysteine_positions(expressed_poly.residues(), 0);
+    let pyrrolysine_positions = collect_pyrrolysine_positions(expressed_poly.residues(), 0);
     let surface_cys_eval = SurfaceCysEval::from_surface_audit_with_coverage(
         chain_dto.surface_audit.as_ref(),
         query.intent,
@@ -1726,35 +1752,38 @@ fn build_mature_raw_chain_diagnostics(
         ),
     );
 
-    build_single_chain_diagnostics(&ChainDiagnosticsInput {
-        chain: chain_dto,
-        vault_name: query.vault_name,
-        execution_mode: evo_meta.execution_mode,
-        intent: query.intent,
-        stoichiometry: evo_meta.stoichiometry,
-        ortholog_ctx: evo_meta.ortholog_ctx,
-        biology: evo_meta.biology,
-        liability_motifs: evo_meta.liability_motifs,
-        nglyc_sites,
-        selenocysteine_positions: &selenocysteine_positions,
-        raw_membrane_n_term_topology,
-        quaternary_interface_mask,
-        post_sp_cys_count,
-        clade_outcome: evo_meta.clade_outcome,
-        pross_outcome: evo_meta.pross_outcome,
-        serp_outcome: evo_meta.serp_outcome,
-        surface_cys_eval: &surface_cys_eval,
-        domain_completeness: evo_meta.domain_completeness,
-        linker_eval: evo_meta.linker_eval,
-        crop_decision: raw_crop_decision,
-        one_d_ctx,
-        is_cropped_slice: false,
-        raw_has_native_leading_sp,
-        suite_flags: crate::diagnostics::AuditSuiteRequestFlags {
-            has_batch_construct_seqs: query.batch_construct_seqs.is_some(),
-            has_dms_span: query.dms_span.is_some(),
+    build_single_chain_diagnostics_with_pyrrolysine(
+        &ChainDiagnosticsInput {
+            chain: chain_dto,
+            vault_name: query.vault_name,
+            execution_mode: evo_meta.execution_mode,
+            intent: query.intent,
+            stoichiometry: evo_meta.stoichiometry,
+            ortholog_ctx: evo_meta.ortholog_ctx,
+            biology: evo_meta.biology,
+            liability_motifs: evo_meta.liability_motifs,
+            nglyc_sites,
+            selenocysteine_positions: &selenocysteine_positions,
+            raw_membrane_n_term_topology,
+            quaternary_interface_mask,
+            post_sp_cys_count,
+            clade_outcome: evo_meta.clade_outcome,
+            pross_outcome: evo_meta.pross_outcome,
+            serp_outcome: evo_meta.serp_outcome,
+            surface_cys_eval: &surface_cys_eval,
+            domain_completeness: evo_meta.domain_completeness,
+            linker_eval: evo_meta.linker_eval,
+            crop_decision: raw_crop_decision,
+            one_d_ctx,
+            is_cropped_slice: false,
+            raw_has_native_leading_sp,
+            suite_flags: crate::diagnostics::AuditSuiteRequestFlags {
+                has_batch_construct_seqs: query.batch_construct_seqs.is_some(),
+                has_dms_span: query.dms_span.is_some(),
+            },
         },
-    })
+        &pyrrolysine_positions,
+    )
 }
 
 fn evaluate_cropped_cleavage_and_dssp_cap(
@@ -1928,6 +1957,7 @@ fn build_cropped_core_chain_diagnostics(
         .biology
         .for_cropped_slice(cropped_view.tm_helices, rec_span);
     let cropped_sec_positions = collect_selenocysteine_positions(cropped_slice, crop_s0 as u16);
+    let cropped_pyl_positions = collect_pyrrolysine_positions(cropped_slice, crop_s0 as u16);
     Some(emit_cropped_core_diagnostics(
         &cropped_view,
         &cropped_crop_decision,
@@ -1942,6 +1972,7 @@ fn build_cropped_core_chain_diagnostics(
             cropped_motifs: &cropped_motifs,
             cropped_nglyc: &cropped_nglyc,
             cropped_sec_positions: &cropped_sec_positions,
+            cropped_pyl_positions: &cropped_pyl_positions,
             raw_membrane_n_term_topology,
             raw_has_native_leading_sp,
         },
@@ -1957,6 +1988,7 @@ struct CroppedDiagEmitContext<'a> {
     cropped_motifs: &'a [StructuredLiabilityMotif],
     cropped_nglyc: &'a [ClassifiedNglycSite],
     cropped_sec_positions: &'a [ConstructPos1],
+    cropped_pyl_positions: &'a [ConstructPos1],
     raw_membrane_n_term_topology: MembraneNTermTopology,
     raw_has_native_leading_sp: bool,
 }
@@ -1997,35 +2029,38 @@ fn emit_cropped_core_diagnostics(
         &cropped_view.domains,
         cropped_view.inter_domain_linkers.clone(),
     );
-    build_single_chain_diagnostics(&ChainDiagnosticsInput {
-        chain: cropped_view,
-        vault_name: ctx.query.vault_name,
-        execution_mode: ctx.evo_meta.execution_mode,
-        intent: ctx.query.intent,
-        stoichiometry: ctx.evo_meta.stoichiometry,
-        ortholog_ctx: ctx.evo_meta.ortholog_ctx,
-        biology: cropped_biology,
-        liability_motifs: ctx.cropped_motifs,
-        nglyc_sites: ctx.cropped_nglyc,
-        selenocysteine_positions: ctx.cropped_sec_positions,
-        raw_membrane_n_term_topology: ctx.raw_membrane_n_term_topology,
-        quaternary_interface_mask: FrameMaskRef::empty(),
-        post_sp_cys_count: post_sp_cys,
-        clade_outcome: &cropped_clade_outcome,
-        pross_outcome: ctx.evo_meta.pross_outcome,
-        serp_outcome: ctx.evo_meta.serp_outcome,
-        surface_cys_eval: &cropped_surface_cys_eval,
-        domain_completeness: ctx.evo_meta.domain_completeness,
-        linker_eval: &cropped_linker_eval,
-        crop_decision: cropped_crop_decision,
-        one_d_ctx: cropped_one_d_ctx,
-        is_cropped_slice: true,
-        raw_has_native_leading_sp: ctx.raw_has_native_leading_sp,
-        suite_flags: crate::diagnostics::AuditSuiteRequestFlags {
-            has_batch_construct_seqs: ctx.query.batch_construct_seqs.is_some(),
-            has_dms_span: ctx.query.dms_span.is_some(),
+    build_single_chain_diagnostics_with_pyrrolysine(
+        &ChainDiagnosticsInput {
+            chain: cropped_view,
+            vault_name: ctx.query.vault_name,
+            execution_mode: ctx.evo_meta.execution_mode,
+            intent: ctx.query.intent,
+            stoichiometry: ctx.evo_meta.stoichiometry,
+            ortholog_ctx: ctx.evo_meta.ortholog_ctx,
+            biology: cropped_biology,
+            liability_motifs: ctx.cropped_motifs,
+            nglyc_sites: ctx.cropped_nglyc,
+            selenocysteine_positions: ctx.cropped_sec_positions,
+            raw_membrane_n_term_topology: ctx.raw_membrane_n_term_topology,
+            quaternary_interface_mask: FrameMaskRef::empty(),
+            post_sp_cys_count: post_sp_cys,
+            clade_outcome: &cropped_clade_outcome,
+            pross_outcome: ctx.evo_meta.pross_outcome,
+            serp_outcome: ctx.evo_meta.serp_outcome,
+            surface_cys_eval: &cropped_surface_cys_eval,
+            domain_completeness: ctx.evo_meta.domain_completeness,
+            linker_eval: &cropped_linker_eval,
+            crop_decision: cropped_crop_decision,
+            one_d_ctx: cropped_one_d_ctx,
+            is_cropped_slice: true,
+            raw_has_native_leading_sp: ctx.raw_has_native_leading_sp,
+            suite_flags: crate::diagnostics::AuditSuiteRequestFlags {
+                has_batch_construct_seqs: ctx.query.batch_construct_seqs.is_some(),
+                has_dms_span: ctx.query.dms_span.is_some(),
+            },
         },
-    })
+        ctx.cropped_pyl_positions,
+    )
 }
 
 fn rebase_cropped_cleavage_and_cap(

@@ -70,6 +70,14 @@ impl LowComplexityEntropyEvidence {
                 shannon_entropy_bits,
             });
         }
+        if let Some(shannon_entropy_bits) = one_d_ctx
+            .shannon_entropy_bits
+            .filter(|&h| h.is_finite() && h < 0.50)
+        {
+            return Some(Self::Exact {
+                shannon_entropy_bits,
+            });
+        }
         let len = chain.seq_len;
         let cys = usize::from(chain.cys_count);
         if len >= 10
@@ -100,6 +108,9 @@ pub(crate) struct OneDDiagnosticsContext {
     /// Optional pre-resolved [`ComplexBufferOutcome`] for typed `ISOELECTRIC_CRASH_PH74`
     /// cross-referencing.
     pub(crate) complex_buffer_outcome: Option<ComplexBufferOutcome>,
+    /// Exact Wootton–Federhen (1993) 26-symbol Shannon sequence entropy (bits) of the active
+    /// mature slice across all expression intents (`INV-S3A-SYN-GUARDS-8`).
+    pub(crate) shannon_entropy_bits: Option<f32>,
 }
 
 /// Suite-level optional request flags forwarded into per-chain diagnostic hint gating (`P2`).
@@ -140,6 +151,13 @@ pub(super) struct ChainDiagnosticsInput<'a> {
 pub(super) fn build_single_chain_diagnostics(
     input: &ChainDiagnosticsInput<'_>,
 ) -> Vec<ConstructDiagnosticItemDto> {
+    build_single_chain_diagnostics_with_pyrrolysine(input, &[])
+}
+
+pub(super) fn build_single_chain_diagnostics_with_pyrrolysine(
+    input: &ChainDiagnosticsInput<'_>,
+    pyrrolysine_positions: &[ConstructPos1],
+) -> Vec<ConstructDiagnosticItemDto> {
     let term_arch = TerminalArchitecture::from_chain(
         input.chain,
         input.intent,
@@ -150,7 +168,7 @@ pub(super) fn build_single_chain_diagnostics(
     );
     let mut out = Vec::new();
     append_chain_selenocysteine_diagnostic(input.chain, input.selenocysteine_positions, &mut out);
-    append_chain_pyrrolysine_diagnostic(input.chain, &[], &mut out);
+    append_chain_pyrrolysine_diagnostic(input.chain, pyrrolysine_positions, &mut out);
     append_chain_cleavage_tag_diagnostics(
         input.chain,
         &term_arch,
