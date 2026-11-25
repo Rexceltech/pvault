@@ -289,4 +289,164 @@ proptest! {
         let expected_shifted: Vec<u16> = wt_nglyc_positions.iter().map(|&p| p + l_n).collect();
         prop_assert_eq!(shifted_nglyc_positions, expected_shifted);
     }
+
+    #[test]
+    fn proptest_construct_audit_closed_loop_variant_and_crop_idempotence(
+        n_append_idx in 0u8..5,
+        c_append_idx in 0u8..4,
+        intent_idx in 0u8..2,
+    ) {
+        let f = fixture();
+        let n_append = match n_append_idx {
+            0 => "",
+            1 => "MKWVTFISLLFLFSSAYS",
+            2 => "MGGGGSGGGGSGGGGSGGGGSGGGGSGGGGSGGGGS",
+            3 => "MHHHHHHSSGENLYFQG",
+            _ => "MDEKRTGSLKALLVVILLLVVVILLLVVVILLLKKDEK",
+        };
+        let c_append = match c_append_idx {
+            0 => "",
+            1 => "GGGGSGGGGSGGGGSGGGGSGGGGSGGGGSGGGGS",
+            2 => "LEHHHHHH",
+            _ => "GSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGS",
+        };
+        let intent = if intent_idx == 0 {
+            pvault_core::biophysics::ConstructCompartmentIntent::Cytosolic
+        } else {
+            pvault_core::biophysics::ConstructCompartmentIntent::Secreted
+        };
+        let fasta = format!(">query\n{n_append}{}{c_append}", f.wt_seq);
+        let checked = verify_closed_loop_for_fasta(&f.service, &fasta, intent)
+            .expect("closed-loop verification passed");
+        // Keep compiler happy when no crop/variant was emitted on clean bare constructs.
+        let _ = checked;
+    }
+}
+
+fn is_closed_loop_regression_code(code: AuditDiagnosticCode) -> bool {
+    matches!(
+        code,
+        AuditDiagnosticCode::TruncatedGlobularDomain
+            | AuditDiagnosticCode::TerminalBoundaryCap
+            | AuditDiagnosticCode::UltraconservedViolation
+            | AuditDiagnosticCode::IsoelectricCrashPh74
+    )
+}
+
+fn collect_chain_baseline_warning_codes(
+    report: &ConstructAuditReportDto,
+    chain_id: u32,
+) -> std::collections::BTreeSet<AuditDiagnosticCode> {
+    let mut codes = std::collections::BTreeSet::new();
+    for issue in &report.issues {
+        if matches!(
+            issue.severity,
+            AuditIssueSeverity::Warning | AuditIssueSeverity::Error
+        ) && issue.affects_chain(chain_id)
+        {
+            codes.insert(issue.code);
+        }
+    }
+    if let Some(ref post_crop) = report.post_crop {
+        for issue in &post_crop.issues {
+            if matches!(
+                issue.severity,
+                AuditIssueSeverity::Warning | AuditIssueSeverity::Error
+            ) && issue.affects_chain(chain_id)
+            {
+                codes.insert(issue.code);
+            }
+        }
+    }
+    codes
+}
+
+fn verify_closed_loop_for_fasta(
+    service: &VaultService<LocalMmapStorage>,
+    fasta: &str,
+    intent: pvault_core::biophysics::ConstructCompartmentIntent,
+) -> Result<usize, String> {
+    let mut q = ConstructAuditQuery::new(fasta).with_detail(AuditDetailLevel::Full);
+    q.intent = intent;
+    q.include_rescue = true;
+    let rep = service
+        .audit_construct(&q)
+        .map_err(|e| format!("Pass 1 audit failed: {e:#}"))?;
+    let p1_violations = check_report_coherence(&rep);
+    if !p1_violations.is_empty() {
+        return Err(format!("Pass 1 coherence violations: {p1_violations:?}"));
+    }
+
+    let mut checked_variants = 0usize;
+    for chain in &rep.chains {
+        if chain.identical_to_chain_id.is_some() {
+            continue;
+        }
+        let baseline_codes = collect_chain_baseline_warning_codes(&rep, chain.chain_id);
+        for variant in &chain.recommended_variants {
+            let Some(var_seq) = variant.sequence.as_deref() else {
+                continue;
+            };
+            checked_variants += 1;
+            let re_fasta = format!(">query\n{var_seq}");
+            let mut re_q = ConstructAuditQuery::new(&re_fasta).with_detail(AuditDetailLevel::Full);
+            re_q.intent = intent;
+            let re_rep = service
+                .audit_construct(&re_q)
+                .map_err(|e| format!("Pass 2 audit failed for '{}': {e:#}", variant.variant_id))?;
+            let p2_violations = check_report_coherence(&re_rep);
+            if !p2_violations.is_empty() {
+                return Err(format!(
+                    "Pass 2 coherence violations for '{}': {p2_violations:?}",
+                    variant.variant_id
+                ));
+            }
+            if variant.variant_id == "wt_cropped_core"
+                && re_rep.chains.first().is_some_and(|c| {
+                    c.soluble_core_crop
+                        .as_ref()
+                        .is_some_and(|crop| crop.crop_applied)
+                })
+            {
+                return Err(format!(
+                    "wt_cropped_core re-audit violated crop fixed-point idempotence: {:?}",
+                    re_rep.chains[0].soluble_core_crop
+                ));
+            }
+            for issue in &re_rep.issues {
+                if matches!(
+                    issue.severity,
+                    AuditIssueSeverity::Warning | AuditIssueSeverity::Error
+                ) && is_closed_loop_regression_code(issue.code)
+                    && !baseline_codes.contains(&issue.code)
+                {
+                    return Err(format!(
+                        "Pass 2 variant '{}' introduced unpredicted {} ({}): {}",
+                        variant.variant_id,
+                        issue.code.as_str(),
+                        issue.severity.as_str(),
+                        issue.message
+                    ));
+                }
+            }
+        }
+    }
+    Ok(checked_variants)
+}
+
+#[test]
+fn test_closed_loop_wt_cropped_core_non_vacuous_idempotence() {
+    let f = fixture();
+    // Prepend canonical albumin signal peptide under Cytosolic intent to force wt_cropped_core.
+    let fasta = format!(">query\nMKWVTFISLLFLFSSAYS{}", f.wt_seq);
+    let checked = verify_closed_loop_for_fasta(
+        &f.service,
+        &fasta,
+        pvault_core::biophysics::ConstructCompartmentIntent::Cytosolic,
+    )
+    .expect("closed-loop wt_cropped_core verification must pass");
+    assert!(
+        checked >= 1,
+        "expected >= 1 synthesized wt_cropped_core variant re-audited (non-vacuous check)"
+    );
 }
