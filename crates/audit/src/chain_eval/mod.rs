@@ -1903,8 +1903,46 @@ struct SpCysSliceCalibrationCtx<'a> {
     frame: CargoToExpressedFrame,
     resolved_sp: ResolvedSignalPeptide,
     raw_membrane_n_term_topology: MembraneNTermTopology,
+    hmm_resolved: pvault_core::biophysics::ResolvedSignalPeptide,
     hmm: &'a pvault_core::biophysics::SignalPeptideHmmPosterior,
+    sp_post: &'a pvault_core::biophysics::NTermSpVsTm1Posterior,
     tm_spans: &'a [(u16, u16)],
+}
+
+/// Evaluates the exact conditional Bayesian product-law posterior cleavage probability
+/// $P_{\text{fused}}(C \ge \text{pos}_1 \mid X) = P_{\text{fused}}(\text{SP} \mid X) \cdot
+/// \frac{P_{\text{hmm}}(C \ge \text{pos}_1 \mid X)}{P_{\text{hmm}}(\text{SP} \mid X)}$,
+/// honoring authoritative curated Swiss-Prot cleavage coordinates, biochemical SPase-I `P1'/P2 == Pro`
+/// exclusion, Hessa TM1 competition, and upstream `.pdom`/3D-disulfide SP retraction.
+fn fused_sp_cys_cleavage_posterior(
+    pos1: u16,
+    resolved_sp: ResolvedSignalPeptide,
+    hmm_resolved: pvault_core::biophysics::ResolvedSignalPeptide,
+    hmm: &pvault_core::biophysics::SignalPeptideHmmPosterior,
+    sp_post: &pvault_core::biophysics::NTermSpVsTm1Posterior,
+) -> f32 {
+    if resolved_sp.provenance() == Some(SignalPeptideProvenance::Curated) {
+        let curated_end = resolved_sp
+            .cleavage_pos()
+            .map_or(0u16, pvault_core::types::Pos1::get);
+        return if pos1 <= curated_end {
+            1.0_f32
+        } else {
+            0.0_f32
+        };
+    }
+    let sp_retracted_or_blocked = !resolved_sp.is_active()
+        && (hmm_resolved.has_signal_peptide
+            || sp_post.p_sp >= pvault_core::biophysics::CHOW_LOW_COST_INFO_POSITIVE_MIN);
+    if sp_retracted_or_blocked
+        || !hmm.p_sp.is_finite()
+        || !sp_post.p_sp.is_finite()
+        || hmm.p_sp <= 0.0
+    {
+        return 0.0_f32;
+    }
+    let scale = (sp_post.p_sp / hmm.p_sp).clamp(0.0, 1.0);
+    (hmm.p_cleaved_before(pos1) * scale).clamp(0.0, 1.0)
 }
 
 fn is_expressed_pos_unmodeled_in_3d(
@@ -1943,8 +1981,6 @@ fn count_posterior_sp_unmodeled_cys_in_slice(
         .resolved_sp
         .cleavage_pos()
         .map_or(0u16, pvault_core::types::Pos1::get);
-    let is_curated_sp = ctx.resolved_sp.provenance() == Some(SignalPeptideProvenance::Curated);
-    let curated_sp_end1 = if is_curated_sp { active_sp_end1 } else { 0 };
     let mature_start1 = ctx
         .chain_dto
         .cleavage_profile
@@ -1987,15 +2023,13 @@ fn count_posterior_sp_unmodeled_cys_in_slice(
         if !is_expressed_pos_unmodeled_in_3d(pos1, ctx.chain_dto, ctx.input, ctx.frame) {
             continue;
         }
-        let p_cleaved = if is_curated_sp {
-            if pos1 <= curated_sp_end1 {
-                1.0_f32
-            } else {
-                0.0_f32
-            }
-        } else {
-            ctx.hmm.p_cleaved_before(pos1)
-        };
+        let p_cleaved = fused_sp_cys_cleavage_posterior(
+            pos1,
+            ctx.resolved_sp,
+            ctx.hmm_resolved,
+            ctx.hmm,
+            ctx.sp_post,
+        );
         if p_cleaved >= pvault_core::biophysics::CHOW_LOW_COST_INFO_POSITIVE_MIN {
             high_sp_cys += 1;
         } else if p_cleaved > pvault_core::biophysics::CHOW_CONFIDENT_NEGATIVE_MAX {
@@ -2130,10 +2164,11 @@ fn calibrate_posterior_sp_cys_diagnostics(
     if !has_odd_raw && !has_odd_crop {
         return;
     }
-    let (_, hmm, _) = pvault_core::biophysics::resolve_signal_peptide_posterior_residues(
-        input.expressed_chain.as_polypeptide_slice(),
-        SignalPeptideOverride::Predicted,
-    );
+    let (hmm_resolved, hmm, sp_post) =
+        pvault_core::biophysics::resolve_signal_peptide_posterior_residues(
+            input.expressed_chain.as_polypeptide_slice(),
+            SignalPeptideOverride::Predicted,
+        );
     let mut tm_spans: Vec<(u16, u16)> = chain_dto
         .soluble_core_crop
         .as_ref()
@@ -2154,7 +2189,9 @@ fn calibrate_posterior_sp_cys_diagnostics(
             frame,
             resolved_sp,
             raw_membrane_n_term_topology,
+            hmm_resolved,
             hmm: &hmm,
+            sp_post: &sp_post,
             tm_spans: &tm_spans,
         };
         let mut changed = false;
@@ -2957,5 +2994,119 @@ fn append_dms_window_abstention_diagnostics(
             ),
         };
         out.push(diag);
+    }
+}
+
+#[cfg(test)]
+mod commit5_sp_cys_posterior_tests {
+    use super::*;
+    use pvault_core::biophysics::{
+        BayesianDecisionTier, EvidenceTrail, NTermSpVsTm1Posterior,
+        ResolvedSignalPeptide as CoreResolvedSp, SignalPeptideHmmPosterior,
+    };
+
+    fn mk_hmm(p_sp: f32, cleavage_tail_p_at_24: f32) -> SignalPeptideHmmPosterior {
+        // `p_cleaved_before(pos1) = p_sp - cleavage_cdf_prefix[pos1 - 1]`, so set the prefix
+        // CDF at `pos1 - 1 = 23` to `p_sp - cleavage_tail_p_at_24`.
+        let mut cdf = [0.0_f32; 65];
+        let pre_24 = (p_sp - cleavage_tail_p_at_24).clamp(0.0, p_sp);
+        for slot in &mut cdf[20..=23] {
+            *slot = pre_24;
+        }
+        for slot in &mut cdf[24..] {
+            *slot = p_sp;
+        }
+        SignalPeptideHmmPosterior {
+            p_sp,
+            p_tm1_anchor: (1.0 - p_sp).max(0.0),
+            map_cleavage_pos: Some(20),
+            cleavage_cdf_prefix: cdf,
+        }
+    }
+
+    fn mk_fused(p_sp: f32) -> NTermSpVsTm1Posterior {
+        NTermSpVsTm1Posterior {
+            p_sp,
+            p_tm1_anchor: (1.0 - p_sp).max(0.0),
+            p_cytosolic: 0.0,
+            sp_bg_log_odds: 0.0,
+            tm1_bg_log_odds: 0.0,
+            sp_tier: if p_sp >= 0.50 {
+                BayesianDecisionTier::ConfidentPositive
+            } else {
+                BayesianDecisionTier::ConfidentNegative
+            },
+            tm1_tier: BayesianDecisionTier::ConfidentNegative,
+            map_cleavage_pos: Some(20),
+            sp_evidence_terms: EvidenceTrail::new(),
+            tm1_evidence_terms: EvidenceTrail::new(),
+        }
+    }
+
+    #[test]
+    fn fused_sp_cys_posterior_blocks_retracted_proline_and_tm1_refuted_leaders() {
+        let hmm_high = mk_hmm(0.95, 0.70);
+        let fused_high = mk_fused(0.95);
+        // 1. Proline-blocked SPase-I leader (`!hmm_resolved.has_signal_peptide && sp_post.p_sp >= 0.50`)
+        let pro_blocked = fused_sp_cys_cleavage_posterior(
+            24,
+            ResolvedSignalPeptide::Absent(SignalPeptideProvenance::Predicted),
+            CoreResolvedSp {
+                has_signal_peptide: false,
+                cleavage_end: 0,
+                provenance: SignalPeptideProvenance::Predicted,
+            },
+            &hmm_high,
+            &fused_high,
+        );
+        assert_eq!(pro_blocked, 0.0);
+
+        // 2. Upstream `.pdom`/disulfide-retracted SP (`hmm_resolved.has_signal_peptide && !resolved_sp.is_active()`)
+        let retracted = fused_sp_cys_cleavage_posterior(
+            24,
+            ResolvedSignalPeptide::Absent(SignalPeptideProvenance::Predicted),
+            CoreResolvedSp {
+                has_signal_peptide: true,
+                cleavage_end: 20,
+                provenance: SignalPeptideProvenance::Predicted,
+            },
+            &hmm_high,
+            &fused_high,
+        );
+        assert_eq!(retracted, 0.0);
+
+        // 3. Hessa-TM1-refuted leader (`hmm.p_sp = 0.65`, `fused.p_sp = 0.10`): product law scales
+        //    cleavage probability down to `0.65 * (0.10 / 0.65) = 0.10 <= 0.20` (no false exclusion).
+        let hmm_tm1 = mk_hmm(0.65, 0.65);
+        let fused_tm1 = mk_fused(0.10);
+        let tm1_refuted = fused_sp_cys_cleavage_posterior(
+            24,
+            ResolvedSignalPeptide::Absent(SignalPeptideProvenance::Predicted),
+            CoreResolvedSp {
+                has_signal_peptide: false,
+                cleavage_end: 0,
+                provenance: SignalPeptideProvenance::Predicted,
+            },
+            &hmm_tm1,
+            &fused_tm1,
+        );
+        assert!(tm1_refuted <= 0.11, "expected <= 0.11, got {tm1_refuted}");
+
+        // 4. Active predicted SP preserves conditional cleavage tail probability verbatim
+        let active = fused_sp_cys_cleavage_posterior(
+            24,
+            ResolvedSignalPeptide::Active {
+                cleavage_pos: pvault_core::types::ConstructPos1::new(20).expect("pos"),
+                provenance: SignalPeptideProvenance::Predicted,
+            },
+            CoreResolvedSp {
+                has_signal_peptide: true,
+                cleavage_end: 20,
+                provenance: SignalPeptideProvenance::Predicted,
+            },
+            &hmm_high,
+            &fused_high,
+        );
+        assert!((active - 0.70).abs() < 1e-5, "expected ~0.70, got {active}");
     }
 }

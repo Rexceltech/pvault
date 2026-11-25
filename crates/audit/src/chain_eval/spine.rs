@@ -2270,6 +2270,25 @@ fn raw_span_overlaps(a: [u16; 2], b: [u16; 2]) -> bool {
     a[0] <= b[1] && b[0] <= a[1]
 }
 
+/// Returns `true` iff a polymer chain break (`PolymerGapRun::atom_idx`, the 0-based `ModelAtomIdx0`
+/// immediately following the break per `raw_p3d/mod.rs`) lies strictly between `prev` and `a_idx`.
+#[inline]
+fn span_transition_crosses_gap(
+    prev: usize,
+    a_idx: usize,
+    gap_runs: &[pvault_3d::PolymerGapRun],
+) -> bool {
+    let (lo, hi) = if prev <= a_idx {
+        (prev, a_idx)
+    } else {
+        (a_idx, prev)
+    };
+    gap_runs.iter().any(|g| {
+        let gs = usize::from(g.atom_idx);
+        lo < gs && gs <= hi
+    })
+}
+
 fn collect_modeled_ca_atoms_in_span(
     track: crate::crop_3d::Tm3dTemplateTrack<'_>,
     span: [u16; 2],
@@ -2287,10 +2306,7 @@ fn collect_modeled_ca_atoms_in_span(
             && atom.ca.iter().all(|c| c.is_finite())
         {
             if let Some(prev) = prev_atom
-                && gap_runs.iter().any(|g| {
-                    let gs = usize::from(g.atom_idx);
-                    prev <= gs && gs < a_idx
-                })
+                && span_transition_crosses_gap(prev, a_idx, gap_runs)
             {
                 crosses_gap = true;
             }
@@ -3676,5 +3692,26 @@ mod commit6_bayesian_tm_tests {
             "SuppressedCytoplasmic SP must inject sp_posterior=0.0, got {}",
             suppressed_loops[0].p_lumenal
         );
+    }
+
+    #[test]
+    fn polymer_gap_run_boundary_semantics_avoid_leading_fp_and_catch_trailing_break() {
+        // Per `raw_p3d/mod.rs`, `PolymerGapRun::atom_idx` is the 0-based atom immediately
+        // AFTER the break (between `atom_idx - 1` and `atom_idx`).
+        let leading_gap = [pvault_3d::PolymerGapRun {
+            atom_idx: 10,
+            missing_residues: 5,
+        }];
+        // Span covering modeled atoms 10..=20: gap immediately BEFORE atom 10 must NOT cross span
+        for a in 11..=20 {
+            assert!(!span_transition_crosses_gap(a - 1, a, &leading_gap));
+        }
+        // Gap immediately BEFORE final atom 20 (`atom_idx == 20`) MUST be detected at (19 -> 20)
+        let trailing_gap = [pvault_3d::PolymerGapRun {
+            atom_idx: 20,
+            missing_residues: 4,
+        }];
+        assert!(!span_transition_crosses_gap(18, 19, &trailing_gap));
+        assert!(span_transition_crosses_gap(19, 20, &trailing_gap));
     }
 }
