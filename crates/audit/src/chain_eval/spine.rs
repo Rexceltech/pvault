@@ -405,12 +405,20 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     /// `INV-D1-EXACT-ANCHOR-4` (`INV-W4C-CARGO-NORM-1`).
     fn resolve_cargo_and_eval_curated_sp_context(
         self,
+        eval_residues: &[Residue],
         cargo_residues: &[Residue],
         top_hit: Option<&TransitiveClusterHit>,
         exact_member_anchor: Option<ExactMemberAnchor>,
         cassette_strip_kind: CassetteStripKind,
     ) -> ChainCuratedSpResolution {
         if !self.reader().has_curated_signal_peptide() {
+            if let Some(hint) = self.lookup_reviewed_reference_hint(eval_residues, cargo_residues) {
+                return ChainCuratedSpResolution {
+                    cargo_sp_override: hint.cargo_sp_override,
+                    eval_sp_override: hint.eval_sp_override,
+                    eval_curated_stored_tm: hint.curated_stored_tm,
+                };
+            }
             return ChainCuratedSpResolution {
                 cargo_sp_override: SignalPeptideOverride::Predicted,
                 eval_sp_override: SignalPeptideOverride::Predicted,
@@ -463,16 +471,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 SignalPeptideOverride::curated_flag(sp_flag),
                 (stored_tm < TOPOLOGY_TM_SENTINEL).then_some(stored_tm),
             ),
-            // INV-D1-EXACT-ANCHOR-4: when an N-terminal synthetic cassette shifts coordinates,
-            // never force `Curated { has_signal_peptide: true }` at construct residue 1 so
-            // `resolve_cassette_signal_peptide` localizes buried SPs cleanly at `sp_start > 1`.
-            ExactMemberMatchFrame::NTermCassetteShifted => {
-                if sp_flag {
-                    (SignalPeptideOverride::Predicted, None)
-                } else {
-                    (SignalPeptideOverride::curated_flag(false), None)
-                }
-            }
+            // INV-D1-EXACT-ANCHOR-4 / INV-S2A-2: when an N-terminal synthetic cassette shifts
+            // coordinates, always evaluate eval-frame residue 1 via SignalP-HMM (`Predicted`) so
+            // exogenous secretory leaders (e.g., IgK-His6-TEV-CAH2) are never curated-suppressed.
+            ExactMemberMatchFrame::NTermCassetteShifted => (SignalPeptideOverride::Predicted, None),
         };
         ChainCuratedSpResolution {
             cargo_sp_override,
@@ -1587,6 +1589,36 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         }
     }
 
+    fn resolve_member_curated_sp_reusing_rep(
+        self,
+        input: &TemplateCatalogBuildInput<'_>,
+        rep_prep: &PreparedChain,
+        rep_anchor: Option<ExactMemberAnchor>,
+        rep_sp_res: ChainCuratedSpResolution,
+        member_idx: usize,
+    ) -> ChainCuratedSpResolution {
+        let m_prep = &input.prepared[member_idx];
+        let m_anchor = input
+            .exact_member_anchors
+            .get(member_idx)
+            .copied()
+            .flatten();
+        if m_prep.cassette_strip_kind == rep_prep.cassette_strip_kind
+            && m_prep.eval_chain.residues == rep_prep.eval_chain.residues
+            && m_anchor == rep_anchor
+        {
+            rep_sp_res
+        } else {
+            self.resolve_cargo_and_eval_curated_sp_context(
+                &m_prep.eval_chain.residues,
+                &m_prep.cargo_chain.residues,
+                input.primary_clusters.hits_for_chain(member_idx).first(),
+                m_anchor,
+                m_prep.cassette_strip_kind,
+            )
+        }
+    }
+
     /// Resolves per-chain primary/disorder 3D templates and bounded experimental `.p3d` candidate
     /// lists once per `cargo_partition` equivalence class (Phase A, `INV-W4C-TEMPLATE-CATALOG-3`,
     /// `INV-W4C-CARGO-NORM-1`, `INV-SEAM-5`), resolving multi-copy classes header-agnostically
@@ -1641,6 +1673,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             });
             let rep_anchor = input.exact_member_anchors.get(rep_idx).copied().flatten();
             let rep_sp_res = self.resolve_cargo_and_eval_curated_sp_context(
+                &rep_prep.eval_chain.residues,
                 &rep_prep.cargo_chain.residues,
                 input.primary_clusters.hits_for_chain(rep_idx).first(),
                 rep_anchor,
@@ -1673,13 +1706,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 }
             }
             for &m in active_members.iter().skip(1) {
-                let m_prep = &input.prepared[m];
-                let m_anchor = input.exact_member_anchors.get(m).copied().flatten();
-                let m_sp_res = self.resolve_cargo_and_eval_curated_sp_context(
-                    &m_prep.cargo_chain.residues,
-                    input.primary_clusters.hits_for_chain(m).first(),
-                    m_anchor,
-                    m_prep.cassette_strip_kind,
+                let m_sp_res = self.resolve_member_curated_sp_reusing_rep(
+                    input, rep_prep, rep_anchor, rep_sp_res, m,
                 );
                 entries[m] = Some(ResolvedChainTemplateEntry {
                     dual_track: clone_dual_track(&rep_entry.dual_track),
@@ -1712,6 +1740,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             };
         }
         let sp_res = self.resolve_cargo_and_eval_curated_sp_context(
+            &spec.eval_chain.residues,
             &spec.cargo_chain.residues,
             spec.top_cluster_hit,
             spec.exact_member_anchor,

@@ -59,9 +59,9 @@ use super::dto::{
 };
 use super::linkers_orthologs::{
     BackupOrthologCollection, BackupOrthologQueryCtx, ChainVaultAnnotations,
-    DomainEvalChainContext, PreDomakPdomResult, is_authoritative_ig_domain_chain_with_cues,
-    is_native_cytoplasmic_nterm_aligned, is_pure_cytoplasm_compartment_hint,
-    resolve_large_n_fusion_tag,
+    DomainEvalChainContext, LabeledDomainSpan, PreDomakPdomResult,
+    is_authoritative_ig_domain_chain_with_cues, is_native_cytoplasmic_nterm_aligned,
+    is_pure_cytoplasm_compartment_hint, resolve_large_n_fusion_tag,
 };
 use super::surface_and_rescue::{
     PrecomputedChainSpineCore, ProssRescueAbstention, SerpRescueAbstention,
@@ -874,6 +874,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             resolve_expressed_sp_override_and_ctx(expressed_poly, chain, spine, frame);
         let (domain_cover, annotations, raw_cofactor_hints) =
             self.resolve_chain_cover_and_annotations(input);
+        let mut annotations = annotations;
+        let reviewed_ref_hint = self.lookup_reviewed_reference_hint_for_eval_chain(&chain.residues);
+        if let Some(hint) = reviewed_ref_hint.as_ref() {
+            merge_reviewed_hint_compartments(&hint.compartment_hints, &mut annotations);
+        }
         let target_cid = input
             .forced_cid
             .or_else(|| annotations.cluster_id.and_then(ClusterId::new));
@@ -885,11 +890,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             &annotations,
             target_cid,
         );
-        let pre_domak_pdom = self.resolve_pre_domak_pdom_domains(
-            chain,
-            DomainEvalChainContext::from_audit(input, &annotations),
-            spine,
+        let pre_domak_pdom = self.resolve_pre_domak_pdom_with_reviewed_fallback(
+            input,
+            &annotations,
             &domain_cover,
+            reviewed_ref_hint.as_ref(),
         );
         let is_exact_verbatim = input
             .exact_member_anchor
@@ -932,7 +937,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             cargo_cleavage_opts,
             evo_crop_ctx,
         );
-        let mut annotations = annotations;
         clear_unanchored_unaligned_annotations(
             input,
             &evo_crop.evo_3d.clade_outcome,
@@ -1524,7 +1528,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             assembly.frame.is_bifurcated(),
             input.builtin_fusion,
         );
-        let (chain_dto, chain_diags) = assemble_and_finalize_chain_viability(
+        let (mut chain_dto, mut chain_diags) = assemble_and_finalize_chain_viability(
             ChainViabilityBuildParts {
                 input,
                 bio: &assembly.bio,
@@ -1561,7 +1565,458 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             &motifs.nglyc_sites,
             assembly.raw_membrane_n_term_topology,
         );
+        calibrate_posterior_sp_cys_diagnostics(
+            input,
+            assembly.frame,
+            assembly.resolved_sp,
+            assembly.raw_membrane_n_term_topology,
+            &mut chain_dto,
+            &mut chain_diags,
+        );
         (chain_dto, chain_diags, assembly.evo_crop.hoisted_tuple)
+    }
+}
+
+/// Opportunistically resolves reviewed Swiss-Prot reference hints in the active `input.chain`
+/// (`eval_chain`) coordinate frame (`INV-S2A-2`), returning `None` in $O(1)$ on curated vaults or
+/// standalone deployments without `reviewed_reference_vault`.
+impl<S: VaultStorage> crate::AuditSvc<'_, S> {
+    fn resolve_pre_domak_pdom_with_reviewed_fallback(
+        self,
+        input: &SingleChainAuditInput<'_>,
+        annotations: &ChainVaultAnnotations,
+        domain_cover: &[&TransitiveClusterHit],
+        reviewed_ref_hint: Option<&frames::ReviewedReferenceHint>,
+    ) -> PreDomakPdomResult {
+        let pre_domak_pdom = self.resolve_pre_domak_pdom_domains(
+            input.chain,
+            DomainEvalChainContext::from_audit(input, annotations),
+            input.spine,
+            domain_cover,
+        );
+        if pre_domak_pdom.spans.is_empty()
+            && let Some(hint) = reviewed_ref_hint
+            && !hint.domains.is_empty()
+        {
+            return build_pre_domak_pdom_from_reviewed_domains(&hint.domains);
+        }
+        pre_domak_pdom
+    }
+
+    fn lookup_reviewed_reference_hint_for_eval_chain(
+        self,
+        eval_residues: &[Residue],
+    ) -> Option<frames::ReviewedReferenceHint> {
+        if self.reader().has_curated_signal_peptide() || self.reviewed_reference_vault().is_none() {
+            return None;
+        }
+        let cassette = pvault_core::biophysics::scan_terminal_engineering_cassettes_with_policy(
+            eval_residues,
+            None,
+            ExtremeCTagPolicy::Detect,
+        );
+        let bounds = cassette.search_cargo_bounds(eval_residues);
+        let cargo_detect = &eval_residues[bounds.start..bounds.end];
+        if let Some(hint) = self.lookup_reviewed_reference_hint(eval_residues, cargo_detect) {
+            return Some(hint);
+        }
+        if eval_residues.ends_with(&frames::EXTREME_CTAG_EPEA) {
+            let cassette_wt =
+                pvault_core::biophysics::scan_terminal_engineering_cassettes_with_policy(
+                    eval_residues,
+                    None,
+                    ExtremeCTagPolicy::SuppressExactWildType,
+                );
+            let wt_bounds = cassette_wt.search_cargo_bounds(eval_residues);
+            let cargo_wt = &eval_residues[wt_bounds.start..wt_bounds.end];
+            if cargo_wt != cargo_detect {
+                return self.lookup_reviewed_reference_hint(eval_residues, cargo_wt);
+            }
+        }
+        None
+    }
+}
+
+fn merge_reviewed_hint_compartments(
+    hint_compartments: &[String],
+    annotations: &mut ChainVaultAnnotations,
+) {
+    for hint in hint_compartments {
+        if !annotations
+            .compartment_hints
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(hint))
+        {
+            annotations.compartment_hints.push(hint.clone());
+        }
+    }
+}
+
+#[inline]
+fn is_reviewed_pdom_sea_label(label: &str) -> bool {
+    let trimmed = label.trim();
+    let base = trimmed.split('.').next().unwrap_or(trimmed);
+    base.eq_ignore_ascii_case("PF01390") || trimmed.eq_ignore_ascii_case("SEA")
+}
+
+#[inline]
+fn matches_reviewed_ig_token(tok: &str) -> bool {
+    let trimmed = tok.trim();
+    let base = trimmed.split('.').next().unwrap_or(trimmed);
+    base.eq_ignore_ascii_case("PF07686")
+        || base.eq_ignore_ascii_case("PF07654")
+        || base.eq_ignore_ascii_case("PF00047")
+        || trimmed.eq_ignore_ascii_case("V-set")
+        || trimmed.eq_ignore_ascii_case("C1-set")
+        || trimmed.eq_ignore_ascii_case("ig")
+}
+
+#[inline]
+fn is_reviewed_pdom_ig_label(label: &str) -> bool {
+    let trimmed = label.trim();
+    if matches_reviewed_ig_token(trimmed) {
+        return true;
+    }
+    if let Some((_, inner)) = trimmed.split_once('(')
+        && let Some(tok) = inner.strip_suffix(')')
+    {
+        return matches_reviewed_ig_token(tok);
+    }
+    false
+}
+
+fn build_pre_domak_pdom_from_reviewed_domains(
+    domains: &[ConstructDomainSpanDto],
+) -> PreDomakPdomResult {
+    let mut spans = Vec::with_capacity(domains.len());
+    let mut sea_spans = Vec::new();
+    let mut cofactors: Vec<&'static pvault_core::types::PfamObligateCofactor> = Vec::new();
+    let mut has_outer_membrane_beta_barrel = false;
+    let mut has_ig_domain = false;
+    let mut has_cytochrome_c_domain = false;
+
+    for dom in domains {
+        let label = dom.label.trim();
+        spans.push(LabeledDomainSpan {
+            span: [dom.span.start_1based(), dom.span.end_1based()],
+            family_name: (!label.is_empty()).then(|| label.to_owned()),
+        });
+        if label.is_empty() {
+            continue;
+        }
+        if is_reviewed_pdom_sea_label(label) {
+            sea_spans.push(dom.span);
+        }
+        if let Some(cf) = pvault_core::types::lookup_pfam_obligate_cofactor(label)
+            && !cofactors.iter().any(|ex| ex.accession == cf.accession)
+        {
+            cofactors.push(cf);
+        }
+        if pvault_core::types::is_pfam_outer_membrane_beta_barrel(label) {
+            has_outer_membrane_beta_barrel = true;
+        }
+        if is_reviewed_pdom_ig_label(label) {
+            has_ig_domain = true;
+        }
+        if pvault_core::types::is_pfam_cytochrome_c_family(label) {
+            has_cytochrome_c_domain = true;
+        }
+    }
+
+    PreDomakPdomResult {
+        spans,
+        sea_spans,
+        cofactors,
+        has_outer_membrane_beta_barrel,
+        has_ig_domain,
+        has_cytochrome_c_domain,
+    }
+}
+
+struct SpCysSliceCalibrationCtx<'a> {
+    chain_dto: &'a ChainViabilityDto,
+    input: &'a SingleChainAuditInput<'a>,
+    frame: CargoToExpressedFrame,
+    resolved_sp: ResolvedSignalPeptide,
+    raw_membrane_n_term_topology: MembraneNTermTopology,
+    hmm: &'a pvault_core::biophysics::SignalPeptideHmmPosterior,
+    tm_spans: &'a [(u16, u16)],
+}
+
+fn is_expressed_pos_unmodeled_in_3d(
+    pos1: u16,
+    chain_dto: &ChainViabilityDto,
+    input: &SingleChainAuditInput<'_>,
+    frame: CargoToExpressedFrame,
+) -> bool {
+    let Some(surface_audit) = chain_dto.surface_audit.as_ref() else {
+        return true;
+    };
+    if !surface_audit.projected_domains.is_empty() {
+        return !surface_audit
+            .projected_domains
+            .iter()
+            .any(|d| pos1 >= d.query_span.start_1based() && pos1 <= d.query_span.end_1based());
+    }
+    let Some(proj) = input.spine.core.projection.as_ref() else {
+        return true;
+    };
+    let pos0 = usize::from(pos1.saturating_sub(1));
+    let offset0 = frame.cargo_offset0();
+    let Some(cargo_q0) = pos0.checked_sub(offset0) else {
+        return true;
+    };
+    proj.construct_to_atom_usize(cargo_q0).is_none()
+}
+
+fn count_posterior_sp_unmodeled_cys_in_slice(
+    ctx: &SpCysSliceCalibrationCtx<'_>,
+    slice_start1: u16,
+    slice_end1: u16,
+) -> (usize, usize) {
+    let residues = &ctx.input.expressed_chain.residues;
+    let active_sp_end1 = ctx
+        .resolved_sp
+        .cleavage_pos()
+        .map_or(0u16, pvault_core::types::Pos1::get);
+    let is_curated_sp = ctx.resolved_sp.provenance() == Some(SignalPeptideProvenance::Curated);
+    let curated_sp_end1 = if is_curated_sp { active_sp_end1 } else { 0 };
+    let mature_start1 = ctx
+        .chain_dto
+        .cleavage_profile
+        .as_ref()
+        .and_then(|cp| cp.mature_span)
+        .map_or(1u16, |sp| sp.start_1based());
+    let mature_end1 = ctx
+        .chain_dto
+        .cleavage_profile
+        .as_ref()
+        .and_then(|cp| cp.mature_span)
+        .map_or(u16::try_from(residues.len()).unwrap_or(u16::MAX), |sp| {
+            sp.end_1based()
+        });
+    let eff_start1 = slice_start1
+        .max(mature_start1)
+        .max(active_sp_end1.saturating_add(1));
+    let eff_end1 = slice_end1.min(mature_end1);
+    if eff_start1 > eff_end1 {
+        return (0, 0);
+    }
+
+    let mut high_sp_cys = 0usize;
+    let mut ambig_sp_cys = 0usize;
+    for pos1 in eff_start1..=eff_end1 {
+        let idx0 = usize::from(pos1 - 1);
+        if residues.get(idx0).copied() != Some(Residue::C) {
+            continue;
+        }
+        if !ctx.tm_spans.is_empty()
+            && ctx.raw_membrane_n_term_topology != MembraneNTermTopology::Indeterminate
+            && !motifs::is_position_lumenal_extracellular(
+                pos1,
+                ctx.tm_spans,
+                ctx.raw_membrane_n_term_topology,
+            )
+        {
+            continue;
+        }
+        if !is_expressed_pos_unmodeled_in_3d(pos1, ctx.chain_dto, ctx.input, ctx.frame) {
+            continue;
+        }
+        let p_cleaved = if is_curated_sp {
+            if pos1 <= curated_sp_end1 {
+                1.0_f32
+            } else {
+                0.0_f32
+            }
+        } else {
+            ctx.hmm.p_cleaved_before(pos1)
+        };
+        if p_cleaved >= pvault_core::biophysics::CHOW_LOW_COST_INFO_POSITIVE_MIN {
+            high_sp_cys += 1;
+        } else if p_cleaved > pvault_core::biophysics::CHOW_CONFIDENT_NEGATIVE_MAX {
+            ambig_sp_cys += 1;
+        }
+    }
+    (high_sp_cys, ambig_sp_cys)
+}
+
+fn apply_sp_cys_calibration_to_slice(
+    ctx: &SpCysSliceCalibrationCtx<'_>,
+    slice_start1: u16,
+    slice_end1: u16,
+    diags: &mut Vec<ConstructDiagnosticItemDto>,
+) -> bool {
+    let Some(odd_idx) = diags
+        .iter()
+        .position(|d| d.code == AuditDiagnosticCode::OddCysteineCountSecreted)
+    else {
+        return false;
+    };
+    let (high_sp_cys, ambig_sp_cys) =
+        count_posterior_sp_unmodeled_cys_in_slice(ctx, slice_start1, slice_end1);
+    if high_sp_cys % 2 == 1 {
+        diags.remove(odd_idx);
+        if let Some(surf) = ctx.chain_dto.surface_audit.as_ref() {
+            let has_other_3d_cys_issue = diags.iter().any(|d| {
+                matches!(
+                    d.code,
+                    AuditDiagnosticCode::ExposedFreeCysteine3d
+                        | AuditDiagnosticCode::DisulfideInCytosolic
+                )
+            });
+            let has_3d_pass_or_skip = diags.iter().any(|d| {
+                matches!(
+                    d.code,
+                    AuditDiagnosticCode::Surface3dAndCysPass
+                        | AuditDiagnosticCode::Surface3dSkipped
+                )
+            });
+            if !has_other_3d_cys_issue && !has_3d_pass_or_skip {
+                if ctx.input.stoichiometry.is_multimer()
+                    && !ctx.input.spine.has_shared_3d_co_complex
+                    && surf.disulfide_pairs_total_count == 0
+                    && surf.interchain_disulfide_cysteines_count == 0
+                {
+                    diags.push(ConstructDiagnosticItemDto::for_chain(
+                        ctx.chain_dto,
+                        ConstructDiagnosticSeverity::Skipped,
+                        ConstructDiagnosticCategory::SurfaceAndDisulfide,
+                        None,
+                        AuditDiagnosticCode::Surface3dSkipped,
+                        "No shared experimental 3D co-complex template spans this multimer; monomeric 3D free-Cys check abstained after excluding SP-cleaved N-terminal Cys.".to_owned(),
+                    ));
+                } else {
+                    diags.push(ConstructDiagnosticItemDto::for_chain(
+                        ctx.chain_dto,
+                        ConstructDiagnosticSeverity::Pass,
+                        ConstructDiagnosticCategory::SurfaceAndDisulfide,
+                        None,
+                        AuditDiagnosticCode::Surface3dAndCysPass,
+                        "3D cysteine and disulfide parity verified after posterior exclusion of SP-cleaved N-terminal unmodeled cysteine(s).".to_owned(),
+                    ));
+                }
+            }
+        } else if !diags
+            .iter()
+            .any(|d| d.code == AuditDiagnosticCode::Cysteine1dCountPass)
+        {
+            diags.push(ConstructDiagnosticItemDto::for_chain(
+                ctx.chain_dto,
+                ConstructDiagnosticSeverity::Pass,
+                ConstructDiagnosticCategory::SurfaceAndDisulfide,
+                None,
+                AuditDiagnosticCode::Cysteine1dCountPass,
+                "Even mature cysteine parity under oxidizing Secreted intent after posterior exclusion of SP-cleaved N-terminal cysteine(s).".to_owned(),
+            ));
+        }
+        return true;
+    }
+    if high_sp_cys == 0 && ambig_sp_cys % 2 == 1 {
+        let diag = &mut diags[odd_idx];
+        diag.severity = ConstructDiagnosticSeverity::Info;
+        diag.message.push_str(
+            " [Softened to Info: unmodeled N-terminal cysteine lies in the SignalP-HMM cleavage uncertainty band (0.20 < P_cleaved < 0.50).]",
+        );
+        return true;
+    }
+    false
+}
+
+fn recompute_chain_status_from_raw_diags(
+    diags: &[ConstructDiagnosticItemDto],
+) -> ConstructPreFlightStatus {
+    if diags
+        .iter()
+        .any(|d| d.severity == ConstructDiagnosticSeverity::Error)
+    {
+        ConstructPreFlightStatus::Error
+    } else if diags
+        .iter()
+        .any(|d| d.severity == ConstructDiagnosticSeverity::Warning)
+    {
+        ConstructPreFlightStatus::Warning
+    } else {
+        ConstructPreFlightStatus::Pass
+    }
+}
+
+/// Posterior-gates N-terminal unmodeled Cys in `ODD_CYSTEINE_COUNT_SECRETED` directly via
+/// `SignalPeptideHmmPosterior::p_cleaved_before(cys_pos1)` (or curated cleavage pos) with zero
+/// hardcoded residue windows across both `raw` and `full_post_crop` slices (`INV-S2A-3`).
+fn calibrate_posterior_sp_cys_diagnostics(
+    input: &SingleChainAuditInput<'_>,
+    frame: CargoToExpressedFrame,
+    resolved_sp: ResolvedSignalPeptide,
+    raw_membrane_n_term_topology: MembraneNTermTopology,
+    chain_dto: &mut ChainViabilityDto,
+    chain_diags: &mut ChainTwoSliceDiagnostics,
+) {
+    if input.query.intent != ConstructCompartmentIntent::Secreted {
+        return;
+    }
+    let has_odd_raw = chain_diags
+        .raw
+        .iter()
+        .any(|d| d.code == AuditDiagnosticCode::OddCysteineCountSecreted);
+    let has_odd_crop = chain_diags
+        .full_post_crop
+        .iter()
+        .any(|d| d.code == AuditDiagnosticCode::OddCysteineCountSecreted);
+    if !has_odd_raw && !has_odd_crop {
+        return;
+    }
+    let (_, hmm, _) = pvault_core::biophysics::resolve_signal_peptide_posterior_residues(
+        input.expressed_chain.as_polypeptide_slice(),
+        SignalPeptideOverride::Predicted,
+    );
+    let mut tm_spans: Vec<(u16, u16)> = chain_dto
+        .soluble_core_crop
+        .as_ref()
+        .map_or(&[][..], |c| c.topology_spans.as_slice())
+        .iter()
+        .filter(|sp| sp.kind == TopologySpanKind::TransmembraneHelix)
+        .map(|sp| (sp.span.start_1based(), sp.span.end_1based()))
+        .collect();
+    tm_spans.sort_unstable();
+    let seq_len_u16 = u16::try_from(input.expressed_chain.residues.len()).unwrap_or(u16::MAX);
+    let active_sp_pos = resolved_sp
+        .cleavage_pos()
+        .map_or(0u16, pvault_core::types::Pos1::get);
+    let raw_changed = {
+        let ctx = SpCysSliceCalibrationCtx {
+            chain_dto,
+            input,
+            frame,
+            resolved_sp,
+            raw_membrane_n_term_topology,
+            hmm: &hmm,
+            tm_spans: &tm_spans,
+        };
+        let mut changed = false;
+        if has_odd_raw {
+            changed |=
+                apply_sp_cys_calibration_to_slice(&ctx, 1, seq_len_u16, &mut chain_diags.raw);
+        }
+        if has_odd_crop
+            && let Some(crop_span) = chain_dto
+                .soluble_core_crop
+                .as_ref()
+                .and_then(|c| c.recommended_span)
+            && (crop_span.start_1based() == 1
+                || (active_sp_pos > 0 && crop_span.start_1based() == active_sp_pos + 1))
+        {
+            let _ = apply_sp_cys_calibration_to_slice(
+                &ctx,
+                crop_span.start_1based(),
+                crop_span.end_1based(),
+                &mut chain_diags.full_post_crop,
+            );
+        }
+        changed
+    };
+    if raw_changed {
+        chain_dto.status = recompute_chain_status_from_raw_diags(&chain_diags.raw);
     }
 }
 

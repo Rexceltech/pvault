@@ -664,6 +664,11 @@ pub(super) struct CargoToExpressedFrame {
 
 impl CargoToExpressedFrame {
     #[inline]
+    pub(super) const fn cargo_offset0(self) -> usize {
+        self.offset0 as usize
+    }
+
+    #[inline]
     pub(super) fn from_fusion(
         builtin_fusion: Option<BuiltInFusionTagHit>,
         expressed_len: usize,
@@ -1009,13 +1014,6 @@ fn shift_text_aa_coords(text: &str, offset0: u16) -> Option<String> {
 /// Opportunistic reviewed Swiss-Prot reference annotations resolved via exact-sequence lookup
 /// against `VaultService::reviewed_reference_vault()` (`INV-S1B-ZERO-COPY-MMAP-1`,
 /// `INV-S1B-COORD-REBASE-TOTALITY-3`, `INV-S1B-CURATED-PROVENANCE-HONESTY-4`).
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "Lane S1b seam wired into chain_eval/spine.rs and chain_eval/mod.rs at parent merge"
-    )
-)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ReviewedReferenceHint {
     pub(crate) seq_id: SeqId,
@@ -1181,15 +1179,10 @@ fn resolve_reviewed_curated_sp_and_tm<S: VaultStorage>(
             cargo_sp_override,
             (stored_tm < TOPOLOGY_TM_SENTINEL).then_some(stored_tm),
         ),
-        // INV-D1-EXACT-ANCHOR-4: never force Curated { has_signal_peptide: true } at construct
-        // residue 1 or curated_stored_tm when an N-terminal synthetic cassette shifts coordinates.
-        ExactMemberMatchFrame::NTermCassetteShifted => {
-            if sp_flag {
-                (SignalPeptideOverride::Predicted, None)
-            } else {
-                (SignalPeptideOverride::curated_flag(false), None)
-            }
-        }
+        // INV-D1-EXACT-ANCHOR-4 / INV-S2A-2: when an N-terminal synthetic cassette shifts
+        // coordinates, always evaluate eval-frame residue 1 via SignalP-HMM (`Predicted`) so
+        // exogenous secretory leaders (e.g., IgK-His6-TEV-CAH2) are never curated-suppressed.
+        ExactMemberMatchFrame::NTermCassetteShifted => (SignalPeptideOverride::Predicted, None),
     };
     (
         cargo_sp_override,
@@ -1339,13 +1332,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     /// primary vault (`INV-S1B-ZERO-COPY-MMAP-1`, `INV-S1B-BOUNDED-SIDE-LOOKUP-2`).
     ///
     /// Returns `None` immediately with zero overhead when `reviewed_reference_vault` is `None`.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Lane S1b seam wired into chain_eval/spine.rs and chain_eval/mod.rs at parent merge"
-        )
-    )]
     #[must_use]
     pub(crate) fn lookup_reviewed_reference_hint(
         self,
@@ -1705,6 +1691,53 @@ mod tests {
             audit
                 .lookup_reviewed_reference_hint(&unrelated, &centroid_res)
                 .is_none()
+        );
+
+        // NTermCassetteShifted on a non-SP curated cargo (e.g., exogenous IgK-His6-TEV-CAH2)
+        // must keep eval_sp_override == Predicted so residue-1 exogenous leaders are not suppressed.
+        let mut no_sp_bio = RawSeqBiophys::from_polypeptide_with_sp_override(
+            PolypeptideSlice::full_length(&unrelated),
+            SignalPeptideOverride::curated_flag(false),
+        );
+        no_sp_bio.topology_q = pvault_core::types::pack_topology_q(0, 0, false);
+        let no_sp_sto = format!(
+            "# STOCKHOLM 1.0\n#=GF ID SP_CYTO\nsp|P00918|CAH2_HUMAN {}\n//\n",
+            "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY"
+        );
+        let sub_dir = tmp.path().join("nosp");
+        std::fs::create_dir_all(&sub_dir).expect("mkdir");
+        let no_sp_path = sub_dir.join("sprot_nosp.pvault");
+        let mut w_nosp = VaultWriter::new(TopologyMode::Monolithic)
+            .with_provenance(DatasetProvenance::from_preset(
+                ProvenancePreset::UniProtSwissProt,
+                "2025_03",
+            ))
+            .with_curated_signal_peptide_mode(CuratedSignalPeptideMode::SwissProtFtSignal);
+        parse_stockholm_stream(Cursor::new(no_sp_sto.as_bytes()), |mut c| {
+            c.members[0].pre_biophys = Some(no_sp_bio);
+            w_nosp.add_cluster(c)
+        })
+        .expect("parse no-sp stockholm");
+        w_nosp.finish(&no_sp_path).expect("finish no-sp sprot");
+        let no_sp_reader = Arc::new(
+            VaultReader::open(LocalMmapStorage::open(&no_sp_path).expect("mmap"))
+                .expect("open no-sp"),
+        );
+        let bridged_nosp = VaultService::new(build_unreviewed_primary_vault(&sub_dir))
+            .with_reviewed_reference_vault(no_sp_reader);
+        let mut igk_tagged = parse_res("METDTLLLWVLLLWVPGSTGDHHHHHHENLYFQG");
+        igk_tagged.extend_from_slice(&unrelated);
+        let shifted_nosp_hint = crate::AuditSvc(&bridged_nosp)
+            .lookup_reviewed_reference_hint(&igk_tagged, &unrelated)
+            .expect("shifted non-SP cargo hint");
+        assert_eq!(
+            shifted_nosp_hint.cargo_sp_override,
+            SignalPeptideOverride::curated_flag(false)
+        );
+        assert_eq!(
+            shifted_nosp_hint.eval_sp_override,
+            SignalPeptideOverride::Predicted,
+            "NTermCassetteShifted must keep eval_sp_override = Predicted for exogenous leaders"
         );
     }
 }

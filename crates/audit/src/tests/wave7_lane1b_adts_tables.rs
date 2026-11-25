@@ -71,6 +71,14 @@ fn lane1b_req1_tag_cassette_outcome_separates_signal_peptide_from_affinity_tags(
     ch.has_signal_peptide = true;
     ch.signal_peptide_cleavage_pos = pvault_core::types::ConstructPos1::new(25);
     ch.signal_peptide_provenance = Some(SignalPeptideProvenance::Predicted);
+    if let Some(crop) = ch.soluble_core_crop.as_mut() {
+        crop.signal_peptide_cleavage_pos = ch.signal_peptide_cleavage_pos;
+        for ts in &mut crop.topology_spans {
+            if ts.kind == pvault_core::biophysics::TopologySpanKind::SignalPeptide {
+                ts.span = cspan(1, 25);
+            }
+        }
+    }
     ch.cleavage_profile.as_mut().expect("cp").detected_tags = vec![DetectedTerminalTagDto {
         kind: TerminalTagKind::SignalPeptide,
         terminus: TagTerminus::NTerm,
