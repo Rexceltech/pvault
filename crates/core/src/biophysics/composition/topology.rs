@@ -1021,8 +1021,8 @@ fn resolve_sp_decision_from_posteriors(
     posterior: &super::super::bayesian::NTermSpVsTm1Posterior,
 ) -> ResolvedSignalPeptide {
     use super::super::bayesian::{
-        BayesianDecisionTier, CuratedSpPrior, DecisionCostProfile, NTermSpVsTm1Input,
-        fuse_n_term_sp_vs_tm1,
+        BayesianDecisionTier, CHOW_CONFIDENT_NEGATIVE_MAX, CuratedSpPrior, DecisionCostProfile,
+        NTermSpVsTm1Input, fuse_n_term_sp_vs_tm1,
     };
 
     let provenance = sp_override.provenance();
@@ -1030,7 +1030,11 @@ fn resolve_sp_decision_from_posteriors(
         SignalPeptideOverride::Predicted => {
             let (valid_mass, best_valid_c) =
                 select_spase1_valid_cleavage_in_window(prefix, full_seq_len, hmm);
+            // Single unified Chow (1970) 3-class simplex gate (zero split-threshold divergence):
+            // confidently exclude cytosolic background (`p_cytosolic <= 0.20`) AND verify Bayes-
+            // optimal SP dominance over TM1 (`p_sp >= 0.50`, `LowCostInfoHint`).
             let cleavage_end = if posterior.sp_tier == BayesianDecisionTier::ConfidentPositive
+                && posterior.p_cytosolic <= CHOW_CONFIDENT_NEGATIVE_MAX
                 && valid_mass >= 0.50
             {
                 best_valid_c.map_or(0, u16::from)
@@ -1073,11 +1077,12 @@ fn resolve_sp_decision_from_posteriors(
                 hmm: *hmm,
                 curated_sp: CuratedSpPrior::Unannotated,
                 hessa_tm1_dg_kcal,
-                cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
+                cost_profile: DecisionCostProfile::LowCostInfoHint,
             });
             let (valid_mass, best_valid_c) =
                 select_spase1_valid_cleavage_in_window(prefix, full_seq_len, hmm);
             let hmm_localized = (unannotated.sp_tier == BayesianDecisionTier::ConfidentPositive
+                && unannotated.p_cytosolic <= CHOW_CONFIDENT_NEGATIVE_MAX
                 && valid_mass >= 0.50)
                 .then_some(best_valid_c)
                 .flatten();
@@ -1123,7 +1128,7 @@ pub fn resolve_signal_peptide_posterior_from_codes(
             hmm: empty_hmm,
             curated_sp: CuratedSpPrior::Unannotated,
             hessa_tm1_dg_kcal: None,
-            cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
+            cost_profile: DecisionCostProfile::LowCostInfoHint,
         });
         return (
             ResolvedSignalPeptide {
@@ -1156,7 +1161,7 @@ pub fn resolve_signal_peptide_posterior_from_codes(
         hmm,
         curated_sp,
         hessa_tm1_dg_kcal,
-        cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
+        cost_profile: DecisionCostProfile::LowCostInfoHint,
     });
     let resolved = resolve_sp_decision_from_posteriors(
         prefix,
@@ -1305,63 +1310,6 @@ pub fn count_tm_helices_19(slice: crate::types::PolypeptideSlice<'_>) -> u8 {
     count_tm_helices_19_with_sp(slice, SignalPeptideOverride::Predicted)
 }
 
-/// Resolves signal peptide status together with the Chow (1970) symmetric TM1-scan start offset:
-/// confirmed SPs (`p_sp >= 0.80`) excise `0..cleavage_end`, while predicted Chow-abstain leaders
-/// with `p_sp >= 0.50` (`P(SP) > P(TM1)` and valid `15..=48` mass `>= 0.50`) abstain from calling
-/// that N-terminal hydrophobic core as a false `TM1` helix while keeping `has_signal_peptide == false`.
-#[inline]
-#[must_use]
-fn resolve_sp_and_tm_scan_start_from_codes(
-    codes: &[u8],
-    full_seq_len: usize,
-    has_intact_n_term: bool,
-    sp_override: SignalPeptideOverride,
-) -> (ResolvedSignalPeptide, usize) {
-    let (sp, hmm, posterior) = resolve_signal_peptide_posterior_from_codes(
-        codes,
-        full_seq_len,
-        has_intact_n_term,
-        sp_override,
-    );
-    let mut tm_start = usize::from(sp.cleavage_end).min(full_seq_len);
-    if tm_start == 0
-        && has_intact_n_term
-        && full_seq_len >= MIN_SIGNAL_PEPTIDE_SEQ_LEN
-        && sp_override == SignalPeptideOverride::Predicted
-        && posterior.p_sp >= super::super::bayesian::CHOW_LOW_COST_INFO_POSITIVE_MIN
-    {
-        let lim = codes.len().min(SP_HMM_UNPACK_WINDOW);
-        let (valid_mass, best_valid_c) =
-            select_spase1_valid_cleavage_in_window(&codes[..lim], full_seq_len, &hmm);
-        if valid_mass >= 0.50
-            && let Some(c) = best_valid_c
-        {
-            tm_start = usize::from(c).min(full_seq_len);
-        }
-    }
-    (sp, tm_start)
-}
-
-#[inline]
-#[must_use]
-fn resolve_sp_and_tm_scan_start_residues(
-    slice: crate::types::PolypeptideSlice<'_>,
-    sp_override: SignalPeptideOverride,
-) -> (ResolvedSignalPeptide, usize) {
-    let residues = slice.residues();
-    let lim = residues.len().min(SP_HMM_UNPACK_WINDOW);
-    let mut codes = [0u8; SP_HMM_UNPACK_WINDOW];
-    for (slot, &r) in codes[..lim].iter_mut().zip(residues[..lim].iter()) {
-        *slot = r.as_u8() & 0x1F;
-    }
-    resolve_sp_and_tm_scan_start_from_codes(
-        &codes[..lim],
-        residues.len(),
-        slice.termini().has_intact_n_term(),
-        sp_override,
-    )
-}
-
 /// Counts non-overlapping Hessa et al. (2007) $\alpha$-helical transmembrane domains (`L = 19..=23`)
 /// on `slice` honoring an explicit [`SignalPeptideOverride`].
 #[inline]
@@ -1371,8 +1319,9 @@ pub fn count_tm_helices_19_with_sp(
     sp_override: SignalPeptideOverride,
 ) -> u8 {
     let residues = slice.residues();
-    let (_, tm_start) = resolve_sp_and_tm_scan_start_residues(slice, sp_override);
-    count_tm_helices_19_from_slice(&residues[tm_start..])
+    let sp = resolve_signal_peptide_residues(slice, sp_override);
+    let sp_end = usize::from(sp.cleavage_end).min(residues.len());
+    count_tm_helices_19_from_slice(&residues[sp_end..])
 }
 
 #[inline]
@@ -1448,13 +1397,14 @@ pub fn count_tm_helices_19_packed_with_sp_override(
         return 0;
     }
     with_unpacked_5bit_codes(packed_seq, seq_len, |codes| {
-        let (_, tm_start) = resolve_sp_and_tm_scan_start_from_codes(
+        let sp = resolve_signal_peptide_from_codes(
             &codes[..seq_len.min(SP_HMM_UNPACK_WINDOW)],
             seq_len,
             termini.has_intact_n_term(),
             sp_override,
         );
-        count_tm_helices_from_codes(&codes[tm_start..])
+        let sp_end = usize::from(sp.cleavage_end).min(seq_len);
+        count_tm_helices_from_codes(&codes[sp_end..])
     })
 }
 
@@ -1998,12 +1948,12 @@ pub(in crate::biophysics) fn eval_construct_topology_residues_with_sp_and_tm_hin
     if residues.len() < super::super::coiled_coil_hmm::COILED_COIL_MIN_SPAN_LEN {
         return ConstructTopologyMetrics::default();
     }
-    let (sp, tm_start) = resolve_sp_and_tm_scan_start_residues(slice, sp_override);
+    let sp = resolve_signal_peptide_residues(slice, sp_override);
     let sp_end = usize::from(sp.cleavage_end).min(residues.len());
     let mature = &residues[sp_end..];
     let tm_helices = match tm_gate {
         HessaTmGate::ProvenAbsent => 0,
-        HessaTmGate::MayHaveTm => count_tm_helices_19_from_slice(&residues[tm_start..]),
+        HessaTmGate::MayHaveTm => count_tm_helices_19_from_slice(mature),
     };
     let coiled_coils = count_coiled_coils_28(mature);
     let longest_idr = longest_idr_seg20_from_slice(mature);
@@ -2048,14 +1998,14 @@ pub fn eval_construct_topology_packed_with_sp(
         return ConstructTopologyMetrics::default();
     }
     with_unpacked_5bit_codes(packed_seq, seq_len, |codes| {
-        let (sp, tm_start) = resolve_sp_and_tm_scan_start_from_codes(
+        let sp = resolve_signal_peptide_from_codes(
             &codes[..seq_len.min(SP_HMM_UNPACK_WINDOW)],
             seq_len,
             termini.has_intact_n_term(),
             sp_override,
         );
         let sp_end = usize::from(sp.cleavage_end).min(seq_len);
-        let tm_helices = count_tm_helices_from_codes(&codes[tm_start..]);
+        let tm_helices = count_tm_helices_from_codes(&codes[sp_end..]);
         let coiled_coils =
             super::super::coiled_coil_hmm::count_coiled_coil_segments_codes(&codes[sp_end..]);
         let mut idr_state = SegIdrRingState::new();
@@ -2147,18 +2097,38 @@ mod commit5_signalp_hmm_tests {
             "CYP3A4 N-terminal membrane anchor must classify as TM1"
         );
 
-        // Packed vs unpacked 70-aa parity across boundary lengths 60..=75
+        // Packed vs unpacked 70-aa parity + single-threshold INV-BIOPHYS-PARITY with
+        // `count_tm_helices_19_packed_with_sp_hint` across boundary lengths 60..=75.
         for len in 60..=igk.len() {
             let sub = &igk[..len];
             let packed = pack_residues_5bit(sub);
+            let topo = eval_construct_topology_residues(PolypeptideSlice::full_length(sub));
             assert_eq!(
-                eval_construct_topology_residues(PolypeptideSlice::full_length(sub)),
+                topo,
                 eval_construct_topology_packed_with_termini(
                     &packed,
                     len,
                     SequenceTermini::BOTH_INTACT
                 ),
                 "packed/unpacked topology parity mismatch at len={len}"
+            );
+            assert_eq!(
+                count_tm_helices_19_packed_with_sp_hint(&packed, len, topo.has_signal_peptide),
+                topo.tm_helices,
+                "INV-BIOPHYS-PARITY mismatch at len={len}"
+            );
+        }
+        for seq in [&igk, &hgh, &tem1, &lysc, &gfp, &cah2, &sod1, &cyp3a4] {
+            let packed = pack_residues_5bit(seq);
+            let topo = eval_construct_topology_residues(PolypeptideSlice::full_length(seq));
+            assert_eq!(
+                count_tm_helices_19_packed_with_sp_hint(
+                    &packed,
+                    seq.len(),
+                    topo.has_signal_peptide
+                ),
+                topo.tm_helices,
+                "single-threshold SP/TM hint parity must hold for every sequence"
             );
         }
     }

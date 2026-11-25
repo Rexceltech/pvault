@@ -411,12 +411,14 @@ fn push_outer_membrane_hint_if_absent(compartment_hints: &mut Vec<String>) {
 struct SingleChainPostCropState {
     frame: CargoToExpressedFrame,
     expressed_sp_ctx: Option<ExpressedSpContext>,
+    raw_expressed_sp_override: SignalPeptideOverride,
     resolved_sp: ResolvedSignalPeptide,
     bio: BiophysicsSummaryDto,
     annotations: ChainVaultAnnotations,
     raw_cofactor_hints: Vec<String>,
     pre_domak_pdom: PreDomakPdomResult,
     expressed_cleavage_opts: CleavageEvalOptions,
+    rescued_tm_spans: Vec<[u16; 2]>,
     evo_crop: EvaluatedChainEvoCrop3d,
 }
 
@@ -742,19 +744,63 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             cropped_buffer_audit,
         }
     }
+}
 
+struct ClampedSpBaseCrop {
+    base_crop: SolubleCoreCropDto,
+    cargo_cleavage_opts: CleavageEvalOptions,
+    expressed_cleavage_opts: CleavageEvalOptions,
+    pre_abstention_reason: Option<SolubleCropAbstentionReason>,
+    rescued_tm_spans: Vec<[u16; 2]>,
+}
+
+#[inline]
+fn compute_cargo_local_sp_end0(
+    frame: CargoToExpressedFrame,
+    resolved_sp: ResolvedSignalPeptide,
+    cargo_len: usize,
+) -> usize {
+    let raw = resolved_sp
+        .cleavage_pos()
+        .map_or(0usize, |p| usize::from(p.get()));
+    if frame.is_shifted() {
+        raw.saturating_sub(frame.cargo_offset0()).min(cargo_len)
+    } else {
+        raw.min(cargo_len)
+    }
+}
+
+fn evaluate_loop_sidedness_for_chain(
+    input: &SingleChainAuditInput<'_>,
+    frame: CargoToExpressedFrame,
+    topology_spans: &[pvault_core::biophysics::TopologySpanDto],
+    rescued_tm_spans: &[[u16; 2]],
+    resolved_sp: ResolvedSignalPeptide,
+    raw_expressed_sp_override: SignalPeptideOverride,
+) -> (
+    Vec<pvault_core::biophysics::LoopSidednessPosterior>,
+    MembraneNTermTopology,
+) {
+    spine::evaluate_chain_tm_loop_sidedness_posteriors(&spine::ChainLoopSidednessInput {
+        cargo_slice: input.chain.as_polypeptide_slice(),
+        expressed_slice: input.expressed_chain.as_polypeptide_slice(),
+        topology_spans,
+        rescued_tm_spans,
+        resolved_sp,
+        expressed_sp_override: resolved_sp.effective_sp_override(raw_expressed_sp_override),
+        cargo_sp_end0: compute_cargo_local_sp_end0(frame, resolved_sp, input.chain.residues.len()),
+        spine: input.spine,
+    })
+}
+
+impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     fn resolve_clamped_sp_cleavage_and_base_crop(
         self,
         input: &SingleChainAuditInput<'_>,
         ctx: &SpClampCropContext<'_>,
         resolved_sp: &mut ResolvedSignalPeptide,
         bio: &mut BiophysicsSummaryDto,
-    ) -> (
-        SolubleCoreCropDto,
-        CleavageEvalOptions,
-        CleavageEvalOptions,
-        Option<SolubleCropAbstentionReason>,
-    ) {
+    ) -> ClampedSpBaseCrop {
         let frame = ctx.frame;
         let pre_domak_pdom = ctx.pre_domak_pdom;
         let domain_cover = ctx.domain_cover;
@@ -801,30 +847,31 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         } else {
             effective_cargo_sp_override
         };
-        let (mut base_crop, _tm_refuted, pre_abstention_reason) = self
-            .resolve_initial_crop_and_tm_refutation(
-                &spine::InitialCropTmSpec {
-                    construct_slice: cargo_slice,
-                    intent: input.query.intent,
-                    effective_sp_override: initial_crop_sp_override,
-                    top_hit: input.cluster_hits.first(),
-                    pre_domak_pdom,
-                    spine,
-                },
-                bio,
-            );
+        let init_res = self.resolve_initial_crop_and_tm_refutation(
+            &spine::InitialCropTmSpec {
+                construct_slice: cargo_slice,
+                intent: input.query.intent,
+                effective_sp_override: initial_crop_sp_override,
+                top_hit: input.cluster_hits.first(),
+                pre_domak_pdom,
+                spine,
+            },
+            bio,
+        );
+        let mut base_crop = init_res.crop;
         super::crop_3d::apply_predicted_sp_clamp_to_crop(
             &mut base_crop,
             clamp_outcome,
             cargo_slice,
         );
         reconcile_clamped_sp_outcome(clamp_outcome, frame, &base_crop, resolved_sp, bio);
-        (
+        ClampedSpBaseCrop {
             base_crop,
             cargo_cleavage_opts,
             expressed_cleavage_opts,
-            pre_abstention_reason,
-        )
+            pre_abstention_reason: init_res.pre_abstention_reason,
+            rescued_tm_spans: init_res.rescued_tm_spans,
+        }
     }
 }
 
@@ -958,9 +1005,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let spine = input.spine;
         let (raw_expressed_sp_override, expressed_sp_ctx) =
             resolve_expressed_sp_override_and_ctx(expressed_poly, chain, spine, frame);
-        let (domain_cover, annotations, raw_cofactor_hints) =
+        let (domain_cover, mut annotations, raw_cofactor_hints) =
             self.resolve_chain_cover_and_annotations(input);
-        let mut annotations = annotations;
         let reviewed_ref_hint = self.lookup_reviewed_reference_hint_for_eval_chain(&chain.residues);
         if let Some(hint) = reviewed_ref_hint.as_ref() {
             merge_reviewed_hint_compartments(&hint.compartment_hints, &mut annotations);
@@ -982,30 +1028,32 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             &domain_cover,
             reviewed_ref_hint.as_ref(),
         );
-        let is_exact_verbatim = input
-            .exact_member_anchor
-            .is_some_and(|a| a.match_frame == crate::ExactMemberMatchFrame::FullLengthVerbatim);
-        let suppress_native_c_tag = is_exact_verbatim
-            || self.has_conserved_native_cterm_epea(&chain.residues, top_hit, input.forced_cid);
-        let (base_crop, cargo_cleavage_opts, expressed_cleavage_opts, pre_abstention_reason) = self
-            .resolve_clamped_sp_cleavage_and_base_crop(
-                input,
-                &SpClampCropContext {
-                    frame,
-                    raw_expressed_sp_override,
-                    suppress_native_c_tag,
-                    pre_domak_pdom: &pre_domak_pdom,
-                    domain_cover: &domain_cover,
-                },
-                &mut resolved_sp,
-                &mut bio,
-            );
-        let (_, raw_membrane_n_term_topology) = spine::evaluate_chain_tm_loop_sidedness_posteriors(
-            chain.as_polypeptide_slice(),
+        let suppress_native_c_tag = self.should_suppress_native_c_tag(input, top_hit);
+        let ClampedSpBaseCrop {
+            base_crop,
+            cargo_cleavage_opts,
+            expressed_cleavage_opts,
+            pre_abstention_reason,
+            rescued_tm_spans,
+        } = self.resolve_clamped_sp_cleavage_and_base_crop(
+            input,
+            &SpClampCropContext {
+                frame,
+                raw_expressed_sp_override,
+                suppress_native_c_tag,
+                pre_domak_pdom: &pre_domak_pdom,
+                domain_cover: &domain_cover,
+            },
+            &mut resolved_sp,
+            &mut bio,
+        );
+        let (_, raw_membrane_n_term_topology) = evaluate_loop_sidedness_for_chain(
+            input,
+            frame,
             &base_crop.topology_spans,
+            &rescued_tm_spans,
             resolved_sp,
-            resolved_sp.effective_sp_override(spine.core.sp_override),
-            spine,
+            raw_expressed_sp_override,
         );
         let evo_crop_ctx = build_chain_evo_crop_3d_context(
             input,
@@ -1039,12 +1087,14 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             SingleChainPostCropState {
                 frame,
                 expressed_sp_ctx,
+                raw_expressed_sp_override,
                 resolved_sp,
                 bio,
                 annotations,
                 raw_cofactor_hints,
                 pre_domak_pdom,
                 expressed_cleavage_opts,
+                rescued_tm_spans,
                 evo_crop,
             },
         )
@@ -1179,6 +1229,22 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     /// matched cluster centroid (or `>= 50%` consensus across up to `16` decoded cluster members,
     /// min `2` flush members) aligns flush to that `EPEA` C-terminus at `>= 75%` identity
     /// (`INV-W1A-CONSERVED-CTAG-4`).
+    fn should_suppress_native_c_tag(
+        self,
+        input: &SingleChainAuditInput<'_>,
+        top_hit: Option<&TransitiveClusterHit>,
+    ) -> bool {
+        let is_exact_verbatim = input
+            .exact_member_anchor
+            .is_some_and(|a| a.match_frame == crate::ExactMemberMatchFrame::FullLengthVerbatim);
+        is_exact_verbatim
+            || self.has_conserved_native_cterm_epea(
+                &input.chain.residues,
+                top_hit,
+                input.forced_cid,
+            )
+    }
+
     fn has_conserved_native_cterm_epea(
         self,
         cargo_residues: &[Residue],
@@ -1455,23 +1521,26 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let SingleChainPostCropState {
             frame,
             expressed_sp_ctx,
+            raw_expressed_sp_override,
             mut resolved_sp,
             mut bio,
             annotations,
             raw_cofactor_hints,
             pre_domak_pdom,
             expressed_cleavage_opts,
+            rescued_tm_spans,
             mut evo_crop,
         } = state;
 
         let effective_has_sp = resolved_sp.is_active();
         let (loop_sidedness_posteriors, raw_membrane_n_term_topology) =
-            spine::evaluate_chain_tm_loop_sidedness_posteriors(
-                input.chain.as_polypeptide_slice(),
+            evaluate_loop_sidedness_for_chain(
+                input,
+                frame,
                 &evo_crop.soluble_core_crop.topology_spans,
+                &rescued_tm_spans,
                 resolved_sp,
-                resolved_sp.effective_sp_override(input.spine.core.sp_override),
-                input.spine,
+                raw_expressed_sp_override,
             );
         let domains_state = self.evaluate_and_rebase_bifurcated_cargo_phase(
             &BifurcatedCargoPhaseInput {

@@ -2685,7 +2685,11 @@ fn filter_globular_false_tm_spans_bayesian(
         .copied()
         .filter(|s| s.kind == TopologySpanKind::TransmembraneHelix)
         .collect();
-    if tm_spans.is_empty() || pre_domak_pdom.spans.is_empty() {
+    if tm_spans.is_empty()
+        || (pre_domak_pdom.spans.is_empty()
+            && spine.pre_resolved_3d.is_none()
+            && spine.core.afdb_disorder_track.is_none())
+    {
         return false;
     }
     let slabs: Vec<Tm3dSlabEvidence> = (0..tm_spans.len())
@@ -2818,44 +2822,76 @@ fn collect_loop_kr_evidence_inputs(
     loops
 }
 
+/// Cohesive input descriptor for [`evaluate_chain_tm_loop_sidedness_posteriors`], keeping
+/// expressed-frame SP evaluation strictly separate from cargo-frame TM/loop coordinates on
+/// bifurcated fusion constructs (`INV-S2A-3`, `INV-W2A-THREE-PHASE-BIFURCATION-2`).
+pub(super) struct ChainLoopSidednessInput<'a> {
+    pub(super) cargo_slice: PolypeptideSlice<'a>,
+    pub(super) expressed_slice: PolypeptideSlice<'a>,
+    pub(super) topology_spans: &'a [pvault_core::biophysics::TopologySpanDto],
+    pub(super) rescued_tm_spans: &'a [[u16; 2]],
+    pub(super) resolved_sp: super::biology::ResolvedSignalPeptide,
+    pub(super) expressed_sp_override: SignalPeptideOverride,
+    pub(super) cargo_sp_end0: usize,
+    pub(super) spine: &'a PrecomputedChainSpine,
+}
+
+fn resolve_loop_bp_sp_posterior(input: &ChainLoopSidednessInput<'_>) -> f32 {
+    use pvault_core::biophysics::{
+        CHOW_LOW_COST_INFO_POSITIVE_MIN, SignalPeptideProvenance,
+        resolve_signal_peptide_posterior_residues,
+    };
+
+    let has_sp = input.resolved_sp.is_active();
+    if input.resolved_sp.provenance() == Some(SignalPeptideProvenance::Curated) {
+        return if has_sp { 1.0_f32 } else { 0.0_f32 };
+    }
+    if matches!(
+        input.resolved_sp,
+        super::biology::ResolvedSignalPeptide::SuppressedCytoplasmic { .. }
+    ) {
+        return 0.0_f32;
+    }
+    let (_, _, post) = resolve_signal_peptide_posterior_residues(
+        input.expressed_slice,
+        input.expressed_sp_override,
+    );
+    if has_sp {
+        post.p_sp.max(0.80)
+    } else if post.p_sp >= CHOW_LOW_COST_INFO_POSITIVE_MIN {
+        // Predicted SP was explicitly retracted upstream (e.g. `.pdom`/disulfide clamp):
+        // inject exact `0.0` rather than a residual `0.20` lumenal anchor bias.
+        0.0_f32
+    } else {
+        post.p_sp.min(0.20)
+    }
+}
+
 /// Evaluates exact log-domain 2-state Belief Propagation loop-sidedness posteriors and reconciles
 /// `MembraneNTermTopology` on the retained TM topology spans (`INV-S2A-3`).
 pub(super) fn evaluate_chain_tm_loop_sidedness_posteriors(
-    construct_slice: PolypeptideSlice<'_>,
-    topology_spans: &[pvault_core::biophysics::TopologySpanDto],
-    resolved_sp: super::biology::ResolvedSignalPeptide,
-    sp_override: SignalPeptideOverride,
-    spine: &PrecomputedChainSpine,
+    input: &ChainLoopSidednessInput<'_>,
 ) -> (
     Vec<pvault_core::biophysics::LoopSidednessPosterior>,
     pvault_core::biophysics::MembraneNTermTopology,
 ) {
     use pvault_core::biophysics::{
-        BayesianDecisionTier, DecisionCostProfile, MembraneNTermTopology, SignalPeptideProvenance,
-        TailAnchoredPrior, Tm3dSlabEvidence, TmHelixDomainContext, TmHelixEvidenceInput,
-        TmInsertionContext, TmTopologyFusionInput, fuse_tm_helix_and_loop_sidedness,
-        resolve_signal_peptide_posterior_residues,
+        BayesianDecisionTier, DecisionCostProfile, MembraneNTermTopology, TailAnchoredPrior,
+        Tm3dSlabEvidence, TmHelixDomainContext, TmHelixEvidenceInput, TmInsertionContext,
+        TmTopologyFusionInput, fuse_tm_helix_and_loop_sidedness,
     };
 
-    let residues = construct_slice.residues();
-    let mut tm_spans: Vec<pvault_core::biophysics::TopologySpanDto> = topology_spans
+    let residues = input.cargo_slice.residues();
+    let mut tm_spans: Vec<pvault_core::biophysics::TopologySpanDto> = input
+        .topology_spans
         .iter()
         .copied()
         .filter(|s| s.kind == TopologySpanKind::TransmembraneHelix)
         .collect();
     tm_spans.sort_by_key(|s| (s.span.start_1based(), s.span.end_1based()));
 
-    let has_sp = resolved_sp.is_active();
-    let sp_posterior = if resolved_sp.provenance() == Some(SignalPeptideProvenance::Curated) {
-        if has_sp { 1.0_f32 } else { 0.0_f32 }
-    } else {
-        let (_, _, post) = resolve_signal_peptide_posterior_residues(construct_slice, sp_override);
-        if has_sp {
-            post.p_sp.max(0.80)
-        } else {
-            post.p_sp.min(0.20)
-        }
-    };
+    let has_sp = input.resolved_sp.is_active();
+    let sp_posterior = resolve_loop_bp_sp_posterior(input);
 
     let m = tm_spans.len();
     let insertion_context = if m >= 2 {
@@ -2867,7 +2903,22 @@ pub(super) fn evaluate_chain_tm_loop_sidedness_posteriors(
         .iter()
         .enumerate()
         .map(|(i, &span)| {
-            let slab_3d = classify_tm_helix_3d_slab_evidence(i, &tm_spans, &[], spine);
+            // Retained TM helices MUST satisfy `l_tm >= 0.0` (`q >= 0.50`) so `propagate_flip_log_odds`
+            // never inverts compartment parity across a retained helix: clamp `DisprovedSolubleNonSlab`
+            // (`-2.20` nats) to neutral `Unmodeled` here after per-helix pruning has completed.
+            let slab_3d = match classify_tm_helix_3d_slab_evidence(
+                i,
+                &tm_spans,
+                input.rescued_tm_spans,
+                input.spine,
+            ) {
+                Tm3dSlabEvidence::CorroboratedByBundleSlab => {
+                    Tm3dSlabEvidence::CorroboratedByBundleSlab
+                }
+                Tm3dSlabEvidence::Unmodeled | Tm3dSlabEvidence::DisprovedSolubleNonSlab => {
+                    Tm3dSlabEvidence::Unmodeled
+                }
+            };
             let raw_dg = -span.peak_score;
             let eff_dg = if slab_3d == Tm3dSlabEvidence::CorroboratedByBundleSlab {
                 raw_dg.min(0.0)
@@ -2885,9 +2936,7 @@ pub(super) fn evaluate_chain_tm_loop_sidedness_posteriors(
         })
         .collect();
 
-    let sp_end0 = resolved_sp
-        .cleavage_pos()
-        .map_or(0usize, |p| usize::from(p.get()).min(residues.len()));
+    let sp_end0 = input.cargo_sp_end0.min(residues.len());
     let loops = collect_loop_kr_evidence_inputs(residues, &tm_spans, sp_end0);
 
     let tail_anchored_prior = if m == 1 && !has_sp {
@@ -2942,7 +2991,7 @@ fn apply_3d_tm_corroboration_and_globular_filter(
     spine: &PrecomputedChainSpine,
     crop: &mut SolubleCoreCropDto,
     bio: &mut BiophysicsSummaryDto,
-) {
+) -> Vec<[u16; 2]> {
     let (corroborated_3d, rescued_spans) = corroborate_crop_tm_spans_with_spine_3d(
         construct_slice,
         intent,
@@ -2975,6 +3024,7 @@ fn apply_3d_tm_corroboration_and_globular_filter(
             .count();
         bio.tm_helices = u8::try_from(tm_count).unwrap_or(u8::MAX);
     }
+    rescued_spans
 }
 
 pub(super) struct InitialCropTmSpec<'a> {
@@ -2986,16 +3036,18 @@ pub(super) struct InitialCropTmSpec<'a> {
     pub(super) spine: &'a PrecomputedChainSpine,
 }
 
+pub(super) struct InitialCropTmResolution {
+    pub(super) crop: SolubleCoreCropDto,
+    pub(super) pre_abstention_reason: Option<super::SolubleCropAbstentionReason>,
+    pub(super) rescued_tm_spans: Vec<[u16; 2]>,
+}
+
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     pub(super) fn resolve_initial_crop_and_tm_refutation(
         self,
         spec: &InitialCropTmSpec<'_>,
         bio: &mut BiophysicsSummaryDto,
-    ) -> (
-        SolubleCoreCropDto,
-        bool,
-        Option<super::SolubleCropAbstentionReason>,
-    ) {
+    ) -> InitialCropTmResolution {
         let construct_slice = spec.construct_slice;
         let intent = spec.intent;
         let effective_sp_override = spec.effective_sp_override;
@@ -3010,7 +3062,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             if crop.signal_peptide_cleavage_pos.is_some() {
                 bio.has_signal_peptide = true;
             }
-            apply_3d_tm_corroboration_and_globular_filter(
+            let rescued_tm_spans = apply_3d_tm_corroboration_and_globular_filter(
                 construct_slice,
                 intent,
                 effective_sp_override,
@@ -3019,7 +3071,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 &mut crop,
                 bio,
             );
-            return (crop, false, None);
+            return InitialCropTmResolution {
+                crop,
+                pre_abstention_reason: None,
+                rescued_tm_spans,
+            };
         }
         // INV-W0-2: when upstream `SuppressedCytoplasmic` overrides `spine.core.sp_override`,
         // rebuild with full 3D TM-guard and 3D structured-IDR subtraction parity.
@@ -3033,9 +3089,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         }
         if base_tm_refuted {
             bio.tm_helices = 0;
-            return (crop, true, None);
+            return InitialCropTmResolution {
+                crop,
+                pre_abstention_reason: None,
+                rescued_tm_spans: Vec::new(),
+            };
         }
-        apply_3d_tm_corroboration_and_globular_filter(
+        let rescued_tm_spans = apply_3d_tm_corroboration_and_globular_filter(
             construct_slice,
             intent,
             effective_sp_override,
@@ -3069,9 +3129,17 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 effective_sp_override,
             );
             bio.tm_helices = 0;
-            return (crop, true, None);
+            return InitialCropTmResolution {
+                crop,
+                pre_abstention_reason: None,
+                rescued_tm_spans: Vec::new(),
+            };
         }
-        (crop, false, pre_abstention)
+        InitialCropTmResolution {
+            crop,
+            pre_abstention_reason: pre_abstention,
+            rescued_tm_spans,
+        }
     }
 
     fn is_single_internal_tm_refuted_by_homologs(
@@ -3538,5 +3606,75 @@ mod commit6_bayesian_tm_tests {
         assert_eq!(loops[0].flanking_window_len, 15);
         assert_eq!(loops[1].flanking_kr_count, 10);
         assert_eq!(loops[1].flanking_window_len, 15);
+    }
+
+    #[test]
+    fn loop_sidedness_bp_rescues_polar_tm7_and_avoids_suppressed_sp_lumenal_bias() {
+        use super::super::biology::ResolvedSignalPeptide;
+        use pvault_core::biophysics::{MembraneNTermTopology, SignalPeptideProvenance};
+
+        // 7-TM GPCR with polar 3D-rescued TM7 (`peak_score = -4.01`, `dg = +4.01`): passing
+        // `rescued_tm_spans = &[[307, 328]]` promotes TM7 to `CorroboratedByBundleSlab` so
+        // loop-7 flips cleanly to cytosolic (`p_lumenal < 0.20`) instead of attenuating to 0.50.
+        let mut gpcr = vec![Residue::A; 380];
+        // Positive-inside K/R enrichment on intracellular loops 2, 4, 6 (cytosolic)
+        for &(s, e) in &[(62usize, 69usize), (130, 145), (225, 250), (330, 342)] {
+            for slot in &mut gpcr[s..e] {
+                *slot = Residue::K;
+            }
+        }
+        let gpcr_tms = [
+            mk_tm(39, 61, 1.80),
+            mk_tm(70, 92, 1.50),
+            mk_tm(108, 129, 1.40),
+            mk_tm(149, 167, 0.80),
+            mk_tm(205, 223, 0.90),
+            mk_tm(271, 292, 1.10),
+            mk_tm(307, 328, -4.01),
+        ];
+        let empty_spine = PrecomputedChainSpine::empty_short_circuit(gpcr.len());
+        let (loops, n_topo) =
+            evaluate_chain_tm_loop_sidedness_posteriors(&ChainLoopSidednessInput {
+                cargo_slice: PolypeptideSlice::full_length(&gpcr),
+                expressed_slice: PolypeptideSlice::full_length(&gpcr),
+                topology_spans: &gpcr_tms,
+                rescued_tm_spans: &[[307, 328]],
+                resolved_sp: ResolvedSignalPeptide::Absent(SignalPeptideProvenance::Predicted),
+                expressed_sp_override: SignalPeptideOverride::Predicted,
+                cargo_sp_end0: 0,
+                spine: &empty_spine,
+            });
+        assert_eq!(n_topo, MembraneNTermTopology::LumenalOrPeriplasmicOutside);
+        assert_eq!(loops.len(), 8);
+        assert_eq!(loops[0].tier, BayesianDecisionTier::ConfidentPositive);
+        assert_eq!(loops[7].tier, BayesianDecisionTier::ConfidentNegative);
+
+        // SuppressedCytoplasmic SP with 0 TMs must inject exact `sp_posterior = 0.0` (not `0.20`)
+        let igk_like: Vec<Residue> =
+            "METDTLLLWVLLLWVPGSTGDIVLTQSPASLAVSLGQRATISCRASESVDSYGNSFMHWYQQKPGQPPKLLIYLASN"
+                .bytes()
+                .map(|b| Residue::from_ascii(b).expect("res"))
+                .collect();
+        let sp_spine = PrecomputedChainSpine::empty_short_circuit(igk_like.len());
+        let (suppressed_loops, suppressed_topo) =
+            evaluate_chain_tm_loop_sidedness_posteriors(&ChainLoopSidednessInput {
+                cargo_slice: PolypeptideSlice::full_length(&igk_like),
+                expressed_slice: PolypeptideSlice::full_length(&igk_like),
+                topology_spans: &[],
+                rescued_tm_spans: &[],
+                resolved_sp: ResolvedSignalPeptide::SuppressedCytoplasmic {
+                    raw_cleavage_pos: pvault_core::types::ConstructPos1::new(21).expect("pos"),
+                },
+                expressed_sp_override: SignalPeptideOverride::Predicted,
+                cargo_sp_end0: 0,
+                spine: &sp_spine,
+            });
+        assert_eq!(suppressed_topo, MembraneNTermTopology::Indeterminate);
+        assert_eq!(suppressed_loops.len(), 1);
+        assert!(
+            suppressed_loops[0].p_lumenal < 0.01,
+            "SuppressedCytoplasmic SP must inject sp_posterior=0.0, got {}",
+            suppressed_loops[0].p_lumenal
+        );
     }
 }
