@@ -1270,7 +1270,7 @@ fn collect_pdom_raw_spans_from_reader<S: VaultStorage>(
     let hits = reader.metadata().scan_accession_prefix(uniprot_stem, limit);
     let mut out = Vec::new();
     for (sid, acc) in hits {
-        let acc_stem = pvault_storage::metadata::index::extract_uniprot_protein_stem(&acc);
+        let acc_stem = pvault_storage::pdom::extract_uniprot_protein_stem(&acc);
         if !acc_stem.eq_ignore_ascii_case(uniprot_stem) {
             continue;
         }
@@ -1396,8 +1396,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             );
         let compartment_hints = extract_reviewed_compartment_hints(ref_meta, seq_id, &desc);
 
-        let stem =
-            pvault_storage::metadata::index::extract_uniprot_protein_stem(&matched_accession);
+        let stem = pvault_storage::pdom::extract_uniprot_protein_stem(&matched_accession);
         let mut raw_pdom_spans = collect_pdom_raw_spans_from_reader(ref_vault, Some(seq_id), stem);
         if raw_pdom_spans.is_empty() && !stem.is_empty() {
             for dom_reader in self.domain_vaults() {

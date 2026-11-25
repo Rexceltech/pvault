@@ -904,7 +904,9 @@ impl<S: VaultStorage> VaultCatalog<S> {
             return true;
         }
         let stem = Self::canonical_vault_stem(vault_name);
-        stem.len() >= 5 && stem[..5].eq_ignore_ascii_case("sprot")
+        stem.as_bytes()
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"sprot"))
     }
 
     #[inline]
@@ -2126,8 +2128,21 @@ mod tests {
             ProvenancePreset::UniProtSwissProt,
         );
 
-        // 1. Standalone single-vault has reviewed_reference_vault == None
+        // 1. Standalone single-vault has reviewed_reference_vault == None, and multi-byte UTF-8
+        //    vault names straddling byte index 5 never panic in is_reviewed_reference_vault.
         assert!(svc_uniref.reviewed_reference_vault().is_none());
+        assert!(!VaultCatalog::is_reviewed_reference_vault(
+            "αβγ.pvault",
+            svc_uniref.reader()
+        ));
+        assert!(!VaultCatalog::is_reviewed_reference_vault(
+            "tst_α.pvault",
+            svc_uniref.reader()
+        ));
+        assert!(!VaultCatalog::is_reviewed_reference_vault(
+            "ééé.pvault",
+            svc_uniref.reader()
+        ));
 
         // 2. Order-independent auto-wiring (sprot first vs. uniref first)
         let mut cat_a = VaultCatalog::new("sprot2503", svc_sprot_curated.clone());

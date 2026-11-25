@@ -139,7 +139,11 @@ impl<S: VaultStorage> McpServer<S> {
     ) -> Self {
         self.p3d_reader = Some(p3d_reader);
         self.p3d_join_cache = Arc::new(std::sync::OnceLock::new());
-        let svc = self.service();
+        // Clear the catalog-derived reviewed_reference_vault before replacing default_service so
+        // `set_default_service` never pins a live named vault into `explicit_reviewed_reference_vault`
+        // (`INV-S1B-CATALOG-PERMUTATION-INVARIANCE-5`); `reconcile_reviewed_reference_vault`
+        // immediately re-attaches the live winner.
+        let svc = self.service().with_optional_reviewed_reference_vault(None);
         self.catalog.set_default_service(svc);
         self
     }
@@ -893,6 +897,120 @@ mod tests {
         let ok_frame: Value = serde_json::from_str(lines[1])?;
         assert_eq!(ok_frame["id"], json!(42));
         assert_eq!(ok_frame["result"], json!({}));
+        Ok(())
+    }
+
+    fn build_named_test_reader(
+        dir: &std::path::Path,
+        file_name: &str,
+        curated_sp: bool,
+    ) -> anyhow::Result<Arc<VaultReader<LocalMmapStorage>>> {
+        let sto = concat!(
+            "# STOCKHOLM 1.0\n",
+            "#=GF ID RefFam\n",
+            "#=GF AC PF00002.1\n",
+            "P01308.1/1-10 ACDEFGHIKL\n",
+            "//\n"
+        );
+        let path = dir.join(file_name);
+        let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+        if curated_sp {
+            writer = writer.with_curated_signal_peptide_mode(
+                pvault_storage::writer::CuratedSignalPeptideMode::SwissProtFtSignal,
+            );
+        }
+        parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+        writer.finish(&path)?;
+        Ok(Arc::new(VaultReader::open(LocalMmapStorage::open(&path)?)?))
+    }
+
+    fn build_minimal_test_p3d(
+        dir: &std::path::Path,
+    ) -> anyhow::Result<Arc<StructureVaultReader<LocalP3dMmapStorage>>> {
+        let residues: Vec<pvault_core::types::Residue> = "ACDEFGHIKL"
+            .bytes()
+            .filter_map(pvault_core::types::Residue::from_ascii)
+            .collect();
+        let angles = vec![(-1.05_f32, -0.78_f32, core::f32::consts::PI); residues.len()];
+        let atoms = pvault_3d::nerf::synthesize_ideal_backbone(&residues, &angles);
+        let frame = pvault_3d::nerf::AnchoredTorsionFrame::from_cartesian(&residues, &atoms, None)?;
+        let states_3di = pvault_3d::state3di::extract_3di_sequence(&atoms);
+        let p3d_path = dir.join("mcp_unit.p3d");
+        let mut pw = pvault_storage::p3d::StructureVaultWriter::new();
+        pw.add_chain(pvault_storage::p3d::P3dChainInput {
+            accession: "1ABC_A".to_owned(),
+            secondary_accession: None,
+            description: "Minimal test chain".to_owned(),
+            tax_id: pvault_core::types::TaxId::new(9606),
+            residues,
+            span: pvault_core::types::CanonicalSpan0::from_raw(0, 10)
+                .ok_or_else(|| anyhow::anyhow!("span"))?,
+            resolution: None,
+            source: pvault_core::types::StructureSource::WwPdb,
+            col0_quality_q: 20,
+            col1_worst_quality_q: 20,
+            states_3di,
+            state0_frame: frame,
+            variants: Vec::new(),
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+        })?;
+        pw.finish(&p3d_path)?;
+        Ok(Arc::new(StructureVaultReader::open(
+            LocalP3dMmapStorage::open(&p3d_path)?,
+        )?))
+    }
+
+    #[test]
+    fn with_structure_vault_does_not_pin_live_named_reviewed_vault_across_replacement()
+    -> anyhow::Result<()> {
+        let (tmp, base_server) = build_minimal_test_server()?;
+        let sprot_reader = build_named_test_reader(tmp.path(), "sprot_b.pvault", true)?;
+        let unreviewed_reader = build_named_test_reader(tmp.path(), "other_b.pvault", false)?;
+        let p3d = build_minimal_test_p3d(tmp.path())?;
+
+        // Order A: register curated named vault -> attach p3d -> replace named vault with unreviewed
+        let server_a = base_server
+            .with_named_vault("sprot_b", VaultService::new(Arc::clone(&sprot_reader)))
+            .with_structure_vault(Arc::clone(&p3d))
+            .with_named_vault("sprot_b", VaultService::new(Arc::clone(&unreviewed_reader)));
+        // Order B: attach p3d first -> register curated named vault -> replace with unreviewed
+        let (_, base_b) = build_minimal_test_server()?;
+        let server_b = base_b
+            .with_structure_vault(p3d)
+            .with_named_vault("sprot_b", VaultService::new(Arc::clone(&sprot_reader)))
+            .with_named_vault("sprot_b", VaultService::new(Arc::clone(&unreviewed_reader)));
+
+        // Both orders must resolve to the replacement `unreviewed_reader` (matched only by stem
+        // "sprot_b"), NEVER retaining the removed `sprot_reader` as a pinned phantom winner!
+        let ref_a = server_a
+            .service()
+            .reviewed_reference_vault()
+            .cloned()
+            .expect("stem sprot_b resolves to replacement");
+        let ref_b = server_b
+            .service()
+            .reviewed_reference_vault()
+            .cloned()
+            .expect("stem sprot_b resolves to replacement");
+        assert!(
+            Arc::ptr_eq(&ref_a, &unreviewed_reader),
+            "with_structure_vault must not pin removed curated vault into explicit_reviewed_reference_vault"
+        );
+        assert!(Arc::ptr_eq(&ref_b, &unreviewed_reader));
+
+        // And when the slot name itself is non-sprot (e.g., "curated_slot") and replaced with an
+        // unreviewed vault, both orders must clear reviewed_reference_vault to None!
+        let (_, base_c) = build_minimal_test_server()?;
+        let p3d_c = build_minimal_test_p3d(tmp.path())?;
+        let server_c = base_c
+            .with_named_vault("curated_slot", VaultService::new(Arc::clone(&sprot_reader)))
+            .with_structure_vault(p3d_c)
+            .with_named_vault("curated_slot", VaultService::new(unreviewed_reader));
+        assert!(
+            server_c.service().reviewed_reference_vault().is_none(),
+            "replacing curated_slot with unreviewed vault must clear reviewed_reference_vault to None"
+        );
         Ok(())
     }
 }
