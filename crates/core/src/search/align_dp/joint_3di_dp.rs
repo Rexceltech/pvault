@@ -166,10 +166,10 @@ struct LocalSwRowCarry {
 
 /// Best Local Smith-Waterman score and its 1-based `(row, col)` matrix endpoint (`(0, 0)` when `score == 0`).
 #[derive(Copy, Clone, Debug, Default)]
-struct LocalSwPeak {
-    score: i32,
-    best_i: usize,
-    best_j: usize,
+pub(super) struct LocalSwPeak {
+    pub(super) score: i32,
+    pub(super) best_i: usize,
+    pub(super) best_j: usize,
 }
 
 /// Computes the exact Local Smith-Waterman alignment score $\max_{i,j} H[i, j] \ge 0$ for
@@ -389,10 +389,10 @@ const fn empty_joint_alignment() -> Joint3DiAlignment {
     }
 }
 
-struct ClippedCigarSummary {
-    cigar: String,
-    aln_len: u32,
-    gap_opens: u16,
+pub(super) struct ClippedCigarSummary {
+    pub(super) cigar: String,
+    pub(super) aln_len: u32,
+    pub(super) gap_opens: u16,
 }
 
 struct JointAlignSummaryInputs<'a> {
@@ -477,7 +477,7 @@ fn finalize_joint_alignment(
 }
 
 #[inline]
-fn build_joint_local_cigar_alignment(
+pub(super) fn build_joint_local_cigar_alignment(
     aligned_pairs: &[(u16, u16)],
     clipped: Option<ClippedCigarSummary>,
     matches_1d: usize,
@@ -689,7 +689,7 @@ fn step_joint_local_trace_row(
     }
 }
 
-fn traceback_joint_local_sw(
+pub(super) fn traceback_joint_local_sw(
     trace: &[u8],
     peak: LocalSwPeak,
     stride: usize,

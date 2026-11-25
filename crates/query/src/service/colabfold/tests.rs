@@ -1052,3 +1052,418 @@ fn projected_query_3di_seed_compacted_atoms_verify_kabsch_and_exclude_unmodeled_
         self_hit.lddt
     );
 }
+
+fn verify_local_cigar_bijection(cigar: &str, q_start: u16, q_end: u16, t_start: u16, t_end: u16) {
+    assert!(!cigar.is_empty(), "CIGAR must be non-empty");
+    let mut q_consumed = 0u32;
+    let mut t_consumed = 0u32;
+    let mut num = 0u32;
+    for b in cigar.bytes() {
+        if b.is_ascii_digit() {
+            num = num * 10 + u32::from(b - b'0');
+        } else {
+            assert!(num > 0, "Zero-length CIGAR op in {cigar}");
+            match b {
+                b'M' => {
+                    q_consumed += num;
+                    t_consumed += num;
+                }
+                b'I' => q_consumed += num,
+                b'D' => t_consumed += num,
+                other => panic!("Unexpected CIGAR op {} in {cigar}", char::from(other)),
+            }
+            num = 0;
+        }
+    }
+    assert_eq!(num, 0, "Trailing digits in CIGAR {cigar}");
+    assert_eq!(q_consumed, u32::from(q_end - q_start + 1));
+    assert_eq!(t_consumed, u32::from(t_end - t_start + 1));
+}
+
+fn rm146_conservative_alt(r: Residue) -> Residue {
+    match r {
+        Residue::M => Residue::L,
+        Residue::K => Residue::R,
+        Residue::V | Residue::L => Residue::I,
+        Residue::I => Residue::V,
+        Residue::F | Residue::H => Residue::Y,
+        Residue::A | Residue::T => Residue::S,
+        Residue::D => Residue::E,
+        Residue::E => Residue::D,
+        Residue::Q => Residue::N,
+        Residue::N => Residue::Q,
+        Residue::R => Residue::K,
+        Residue::Y | Residue::W => Residue::F,
+        Residue::S => Residue::T,
+        Residue::P => Residue::G,
+        _ => Residue::A,
+    }
+}
+
+fn build_rm146_query_remote_and_pssm() -> (
+    Vec<Residue>,
+    Vec<Residue>,
+    pvault_core::search::QueryPssmProfile,
+) {
+    use pvault_core::search::{PssmSeedCentroid, QueryPssmProfile, align_query_to_centroid};
+
+    let query_str = concat!(
+        "MKVLIFAGDEQNRHYWSTCPMKVLIFAGDEQNRHYWSTCPKIVLFAWDEQNRHYASTCPMKVLI",
+        "FAGDEQNRHYWSTCPKVLIFAGDEQNRHYWST"
+    );
+    let query: Vec<Residue> = query_str
+        .bytes()
+        .map(|b| Residue::from_ascii(b).expect("aa"))
+        .collect();
+    assert_eq!(query.len(), 96);
+
+    let mut remote_homolog = query.clone();
+    for (idx, slot) in remote_homolog.iter_mut().enumerate() {
+        if idx % 3 != 0 {
+            *slot = rm146_conservative_alt(*slot);
+        }
+    }
+    let exact_id = query
+        .iter()
+        .zip(&remote_homolog)
+        .filter(|(a, b)| a == b)
+        .count();
+    assert!((30..=40).contains(&(exact_id * 100 / query.len())));
+
+    let seed_seqs: Vec<Vec<Residue>> = (0..12usize)
+        .map(|s| {
+            query
+                .iter()
+                .enumerate()
+                .map(|(idx, &r)| {
+                    if (idx + s) % 2 == 0 {
+                        remote_homolog[idx]
+                    } else {
+                        r
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let seed_alns: Vec<_> = seed_seqs
+        .iter()
+        .map(|s| align_query_to_centroid(&query, s))
+        .collect();
+    let seeds: Vec<PssmSeedCentroid<'_>> = seed_seqs
+        .iter()
+        .zip(&seed_alns)
+        .map(|(s, a)| PssmSeedCentroid {
+            residues: s,
+            query_to_centroid: &a.query_to_centroid,
+            pct_id_aligned: a.pct_id_aligned,
+            member_count: 32,
+        })
+        .collect();
+    let pssm = QueryPssmProfile::from_seed_centroids(&query, &seeds);
+    (query, remote_homolog, pssm)
+}
+
+#[test]
+fn rm146_pssm_p1d_rescues_remote_pdb_template_mode2_and_enforces_experimental_dedup() {
+    use crate::reader::pssm_p1d_templates::{
+        PssmP1dSearchConfig, PssmP1dTemplateSearchSpec, passes_pssm_sequence_only_template_gate,
+    };
+    use pvault_storage::p3d::writer::StructureVaultWriter;
+
+    let (query, remote_homolog, pssm) = build_rm146_query_remote_and_pssm();
+    let homopolymer_decoy = vec![Residue::A; 96];
+    let unrelated_decoy: Vec<Residue> = (0..96).map(|i| Residue::ALL[(i * 13 + 7) % 20]).collect();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let p3d_path = dir.path().join("rm146_mode2.p3d");
+    let mut writer = StructureVaultWriter::new().with_spool_dir(dir.path());
+    for (acc, seq, angles, src) in [
+        (
+            "2REM_A",
+            remote_homolog.clone(),
+            (-2.1, 2.3),
+            StructureSource::WwPdb,
+        ),
+        (
+            "2REM_B",
+            remote_homolog,
+            (-2.1, 2.3),
+            StructureSource::WwPdb,
+        ),
+        (
+            "P99999",
+            query.clone(),
+            (-2.1, 2.3),
+            StructureSource::AfdbSwissProt,
+        ),
+        (
+            "9HMP_A",
+            homopolymer_decoy,
+            (-1.05, -0.78),
+            StructureSource::WwPdb,
+        ),
+        (
+            "9DEC_A",
+            unrelated_decoy,
+            (-1.05, -0.78),
+            StructureSource::WwPdb,
+        ),
+    ] {
+        writer
+            .add_chain(build_1aps_test_chain_input(acc, seq, angles, src))
+            .expect(acc);
+    }
+    writer.finish(&p3d_path).expect("finish mode2 p3d");
+    let p3d = StructureVaultReader::open_path(&p3d_path).expect("open mode2 p3d");
+
+    let spec = PssmP1dTemplateSearchSpec {
+        query_residues: &query,
+        query_pssm: &pssm,
+        extra_stage0_cids: &[],
+        source_filter: P3dSourceFilter::ExperimentalOnly,
+        config: PssmP1dSearchConfig::DEFAULT,
+    };
+    let pssm_cands = p3d.search_pssm_p1d_template_candidates(&spec);
+    assert_eq!(pssm_cands.len(), 1);
+    let cid_afdb = p3d.resolve_matching_chain_ids_for_accession("P99999", 1)[0];
+    assert_ne!(pssm_cands[0].chain_id, cid_afdb);
+
+    let mode2_hits = p3d.materialize_pssm_template_hits(&pssm_cands, None);
+    assert_eq!(mode2_hits.len(), 1);
+    let m2_hit = &mode2_hits[0];
+    assert!(m2_hit.accession.starts_with("2REM"));
+    assert!(passes_pssm_sequence_only_template_gate(m2_hit));
+    assert!(m2_hit.superposed_rmsd_angstroms.is_none());
+    verify_local_cigar_bijection(
+        &m2_hit.cigar,
+        m2_hit.query_span.start_1based(),
+        m2_hit.query_span.end_1based(),
+        m2_hit.target_span.start_1based(),
+        m2_hit.target_span.end_1based(),
+    );
+}
+
+#[test]
+fn rm146_pssm_p1d_mode1_kabsch_verifies_same_fold_rejects_wrong_fold_and_guards_edges() {
+    use crate::reader::pssm_p1d_templates::{PssmP1dSearchConfig, PssmP1dTemplateSearchSpec};
+    use pvault_core::search::QueryPssmProfile;
+    use pvault_storage::p3d::writer::StructureVaultWriter;
+
+    let (query, remote_homolog, pssm) = build_rm146_query_remote_and_pssm();
+    let mut wrong_fold_seq = remote_homolog.clone();
+    wrong_fold_seq[0] = Residue::W;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let p3d_path = dir.path().join("rm146_mode1.p3d");
+    let mut writer = StructureVaultWriter::new().with_spool_dir(dir.path());
+    for (acc, seq, angles) in [
+        ("1SED_A", query.clone(), (-2.1, 2.3)),
+        ("2REM_A", remote_homolog, (-2.1, 2.3)),
+        ("9WRG_A", wrong_fold_seq, (-1.05, -0.78)),
+    ] {
+        writer
+            .add_chain(build_1aps_test_chain_input(
+                acc,
+                seq,
+                angles,
+                StructureSource::WwPdb,
+            ))
+            .expect(acc);
+    }
+    writer.finish(&p3d_path).expect("finish mode1 p3d");
+    let p3d = StructureVaultReader::open_path(&p3d_path).expect("open mode1 p3d");
+
+    let spec = PssmP1dTemplateSearchSpec {
+        query_residues: &query,
+        query_pssm: &pssm,
+        extra_stage0_cids: &[],
+        source_filter: P3dSourceFilter::ExperimentalOnly,
+        config: PssmP1dSearchConfig::DEFAULT,
+    };
+    let cid_seed = p3d.resolve_matching_chain_ids_for_accession("1SED_A", 1)[0];
+    let seed = ProjectedQuery3DiSeed::select_best(&p3d, &query, [cid_seed]).expect("seed");
+    let m1_cands = p3d.search_pssm_p1d_template_candidates(&spec);
+    let m1_hits = p3d.materialize_pssm_template_hits(&m1_cands, seed.projected_atoms());
+    assert!(m1_hits.iter().any(|h| h.accession == "2REM_A"
+        && h.superposed_rmsd_angstroms.is_some_and(|r| r < 0.5)
+        && h.tm_score >= 0.90));
+    assert!(!m1_hits.iter().any(|h| h.accession == "9WRG_A"));
+
+    let short_pssm = QueryPssmProfile::from_query_blosum62_prior(&query[..4]);
+    let short_spec = PssmP1dTemplateSearchSpec {
+        query_residues: &query[..4],
+        query_pssm: &short_pssm,
+        ..spec
+    };
+    assert!(
+        p3d.search_pssm_p1d_template_candidates(&short_spec)
+            .is_empty()
+    );
+
+    let mismatch_spec = PssmP1dTemplateSearchSpec {
+        query_residues: &query[..50],
+        ..spec
+    };
+    assert!(
+        p3d.search_pssm_p1d_template_candidates(&mismatch_spec)
+            .is_empty()
+    );
+
+    let nan_e_spec = PssmP1dTemplateSearchSpec {
+        config: PssmP1dSearchConfig {
+            e_value_ceiling: f64::NAN,
+            ..PssmP1dSearchConfig::DEFAULT
+        },
+        ..spec
+    };
+    assert!(
+        p3d.search_pssm_p1d_template_candidates(&nan_e_spec)
+            .is_empty()
+    );
+    assert_eq!(
+        PssmP1dSearchConfig::for_chain_mode(false).chains_per_protein_cap,
+        1
+    );
+    assert_eq!(
+        PssmP1dSearchConfig::for_chain_mode(true).chains_per_protein_cap,
+        3
+    );
+}
+
+fn make_rm146_dedup_hit(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    acc: &str,
+    pct_id: u8,
+    score: i32,
+) -> P3dStructuralSearchHitDto {
+    use pvault_core::types::{Construct, ModelAtom, Span1};
+
+    let cid = p3d.resolve_matching_chain_ids_for_accession(acc, 1)[0];
+    P3dStructuralSearchHitDto {
+        chain_id: cid.get(),
+        accession: acc.to_owned(),
+        secondary_accession: Some(format!("P{score}")),
+        description: String::new(),
+        tax_id: None,
+        span_len: 96,
+        mean_plddt: None,
+        mean_b_factor: Some(18.0),
+        resolution_angstroms: Some(2.0),
+        source: "WwPdb".to_owned(),
+        license: "CC0".to_owned(),
+        alignment_score: score,
+        bit_score: 80.0,
+        e_value: 1e-10,
+        pct_id_1d: pct_id,
+        pct_id_3di: 50,
+        cov_query: 100,
+        cov_target: 100,
+        query_span: Span1::<Construct>::from_raw_1based(1, 96).expect("qspan"),
+        target_span: Span1::<ModelAtom>::from_raw_1based(1, 96).expect("tspan"),
+        aln_len: 96,
+        matches_1d: u16::from(pct_id),
+        mismatches_1d: u16::from(96u8.saturating_sub(pct_id)),
+        gap_opens: 0,
+        cigar: "96M".to_owned(),
+        tm_score: 0.90,
+        superposed_rmsd_angstroms: Some(1.0),
+        lddt: Some(0.90),
+        fold_similarity_class: "SameFold".to_owned(),
+    }
+}
+
+#[test]
+fn rm146_query_time_pdb70_dedup_prioritizes_diverse_siblings_and_preserves_multimers() {
+    use super::templates::TemplateDedupPolicy;
+    use pvault_storage::p3d::writer::StructureVaultWriter;
+
+    let base_seq: Vec<Residue> = concat!(
+        "MKVLIFAGDEQNRHYWSTCPMKVLIFAGDEQNRHYWSTCPKIVLFAWDEQNRHYASTCPMKVLI",
+        "FAGDEQNRHYWSTCPKVLIFAGDEQNRHYWST"
+    )
+    .bytes()
+    .map(|b| Residue::from_ascii(b).expect("aa"))
+    .collect();
+    let mut ortholog_85 = base_seq.clone();
+    for i in (0..ortholog_85.len()).step_by(7) {
+        ortholog_85[i] = Residue::ALL[(ortholog_85[i].as_usize() + 3) % 20];
+    }
+    let mut remote_45 = base_seq.clone();
+    for (i, slot) in remote_45.iter_mut().enumerate() {
+        if i % 2 == 1 {
+            *slot = Residue::ALL[(slot.as_usize() + 5) % 20];
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let p3d_path = dir.path().join("rm146_pdb70_dedup.p3d");
+    let mut writer = StructureVaultWriter::new().with_spool_dir(dir.path());
+    for (acc, seq) in [
+        ("1AAA_A", base_seq),
+        ("2BBB_A", ortholog_85),
+        ("3CCC_A", remote_45),
+    ] {
+        writer
+            .add_chain(build_1aps_test_chain_input(
+                acc,
+                seq,
+                (-2.1, 2.3),
+                StructureSource::WwPdb,
+            ))
+            .expect(acc);
+    }
+    writer.finish(&p3d_path).expect("finish");
+    let p3d = StructureVaultReader::open_path(&p3d_path).expect("open");
+    let view = p3d.index_view();
+
+    let ranked = vec![
+        make_rm146_dedup_hit(&p3d, "1AAA_A", 88, 300),
+        make_rm146_dedup_hit(&p3d, "2BBB_A", 85, 290),
+        make_rm146_dedup_hit(&p3d, "3CCC_A", 45, 200),
+    ];
+
+    let mono_top2 =
+        VaultService::<pvault_storage::backend::LocalMmapStorage>::dedup_template_hits_by_sequence(
+            Some(&p3d),
+            view.chains(),
+            ranked.clone(),
+            TemplateDedupPolicy::for_colabfold_chain(2, false),
+        );
+    assert_eq!(
+        mono_top2
+            .iter()
+            .map(|h| h.accession.as_str())
+            .collect::<Vec<_>>(),
+        vec!["1AAA_A", "3CCC_A"]
+    );
+
+    let mono_top3 =
+        VaultService::<pvault_storage::backend::LocalMmapStorage>::dedup_template_hits_by_sequence(
+            Some(&p3d),
+            view.chains(),
+            ranked.clone(),
+            TemplateDedupPolicy::for_colabfold_chain(3, false),
+        );
+    assert_eq!(
+        mono_top3
+            .iter()
+            .map(|h| h.accession.as_str())
+            .collect::<Vec<_>>(),
+        vec!["1AAA_A", "3CCC_A", "2BBB_A"]
+    );
+
+    let multi_top2 =
+        VaultService::<pvault_storage::backend::LocalMmapStorage>::dedup_template_hits_by_sequence(
+            Some(&p3d),
+            view.chains(),
+            ranked,
+            TemplateDedupPolicy::for_colabfold_chain(2, true),
+        );
+    assert_eq!(
+        multi_top2
+            .iter()
+            .map(|h| h.accession.as_str())
+            .collect::<Vec<_>>(),
+        vec!["1AAA_A", "2BBB_A"]
+    );
+}

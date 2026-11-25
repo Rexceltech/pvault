@@ -1,20 +1,23 @@
 //! Position-Specific Scoring Matrix (`QueryPssmProfile`) Synthesis & Gotoh Affine-Gap Aligner
 //! (`pvault_core::search::align_dp::pssm_dp`).
 
+use super::joint_3di_dp::{
+    LocalSwPeak, build_joint_local_cigar_alignment, traceback_joint_local_sw,
+};
 use super::{
-    AlignerScratch, CentroidAlignment, NEG_INF, ScoreOnlyRowState, TRACE_EXTEND_F,
-    TRACE_PRED_DELETE_FROM_QUERY, TraceRowQuery, TraceRowState,
+    AlignerScratch, CentroidAlignment, LocalCigarAlignment, NEG_INF, ScoreOnlyRowState,
+    TRACE_EXTEND_F, TRACE_PRED_DELETE_FROM_QUERY, TRACE_PRED_STOP, TraceRowQuery, TraceRowState,
     align_query_to_centroid_with_options, empty_centroid_alignment, init_score_only_first_row,
-    init_score_only_first_row_i16, init_trace_first_row, step_pass1_row_score_only_uniform,
-    step_trace_row_uniform_gaps, traceback_affine_dp,
+    init_score_only_first_row_i16, init_trace_first_row, pack_trace_byte,
+    step_pass1_row_score_only_uniform, step_trace_row_uniform_gaps, traceback_affine_dp,
 };
 use crate::blosum::{BLOSUM62_BG_PROBS, BLOSUM62_SCORES};
 use crate::search::stats::{CompositionBiasMode, ScoringMode, compute_local_composition_bias};
 use crate::simd::{
     MAX_I16_SCORE_ONLY_DP_LEN, NEG_INF_I16, PrecomputedSimdRowI16, StripedPssmProfileI16,
-    score_striped_pssm_i16_simd, score_uniform_i16_matrix_simd,
+    score_striped_pssm_i16_simd, score_uniform_i16_matrix_simd, select_max_i32,
 };
-use crate::types::{DeltaOp, EntropyBin, Residue, SequenceDelta};
+use crate::types::{Construct, DeltaOp, EntropyBin, ModelAtom, Residue, SequenceDelta};
 use std::sync::{LazyLock, OnceLock};
 
 /// Precomputed $20 \times 20$ BLOSUM62 conditional target probability table
@@ -838,6 +841,29 @@ impl QueryPssmProfile {
         }
     }
 
+    /// Exact minimal raw PSSM score whose [`Self::rescale_score_to_half_bits`] output is
+    /// `>= min_half_bits` (returns `0` when `min_half_bits <= 0` and `1` when `min_half_bits == 1`).
+    ///
+    /// Used to derive a provably lossless Pass-1 score-only SIMD floor (`INV-DP-SCORE-GATE-1`)
+    /// without rejecting any candidate whose rescaled score meets `min_half_bits`.
+    #[inline]
+    #[must_use]
+    pub fn min_raw_score_for_half_bits(&self, min_half_bits: i32) -> i32 {
+        if min_half_bits <= 0 {
+            return 0;
+        }
+        if min_half_bits == 1 {
+            return 1;
+        }
+        if self.score_scale_q10 == 1024 {
+            return min_half_bits;
+        }
+        let q10 = i64::from(self.score_scale_q10.max(1));
+        let target = (i64::from(min_half_bits) << 10) - 512;
+        let raw = (target + q10 - 1) / q10;
+        i32::try_from(raw.max(1)).unwrap_or(i32::MAX)
+    }
+
     /// Returns the number of query columns in the profile.
     #[inline]
     #[must_use]
@@ -1590,6 +1616,467 @@ fn align_pssm_with_trace_into_scratch_with_options(
     let score = h_row[centroid_len].max(0);
     let cols = traceback_affine_dp(query, centroid, trace, stride);
     super::finalize_centroid_alignment_from_cols(score, query, centroid, cols, None)
+}
+
+/// Result of a true Local Smith-Waterman Gotoh alignment of a `QueryPssmProfile` against a target
+/// sequence (`INV-TEMPLATE-PSSM-P1D-PASS2`, `INV-CIGAR-MMSEQS-BIJECTION-1`, `INV-W1A-X-GUARD-3LAYER-2`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PssmLocalAlignment {
+    pub score: i32,
+    pub pct_id_aligned: u8,
+    pub cov_query: u8,
+    pub cov_target: u8,
+    pub alignment: Option<LocalCigarAlignment<Construct, ModelAtom>>,
+    pub aligned_pairs: Vec<(u16, u16)>,
+}
+
+/// Safe 16-lane Farrar (2007) striped `i16` profile for Local Smith-Waterman Gotoh scoring
+/// (`INV-TEMPLATE-PSSM-P1D-PASS2`). Auto-vectorizes to `AVX2` (`vpaddsw`/`vpmaxsw`) and `wasm32`
+/// `simd128` with zero `unsafe` code; falls back cleanly to exact `i32` on saturation (`>= 30_000`).
+#[derive(Clone, Debug)]
+pub struct StripedLocalSwPssmI16 {
+    query_len: usize,
+    seg_len: usize,
+    /// `[aa * seg_len + s][lane]` signed 16-bit substitution + bias score (`i16::MIN` on padding).
+    profile: Vec<[i16; 16]>,
+    /// Per-segment first-gap penalties (`gap_open + gap_ext < 0`; `i16::MIN` on padding).
+    gap_first: Vec<[i16; 16]>,
+    /// Per-segment gap-extension penalties (`gap_ext <= 0`; `i16::MIN` on padding).
+    gap_ext: Vec<[i16; 16]>,
+}
+
+impl StripedLocalSwPssmI16 {
+    const LANES: usize = 16;
+    const OVERFLOW_GUARD: i16 = 30_000;
+
+    /// Builds a 16-lane striped `i16` Local SW profile from `pssm` and optional `comp_bias`.
+    #[must_use]
+    pub fn try_new(pssm: &QueryPssmProfile, comp_bias: &[i8]) -> Option<Self> {
+        let query_len = pssm.len();
+        if query_len == 0 || query_len > MAX_I16_SCORE_ONLY_DP_LEN {
+            return None;
+        }
+        let seg_len = query_len.div_ceil(Self::LANES);
+        let mut profile = vec![[i16::MIN; Self::LANES]; Residue::COUNT * seg_len];
+        let mut gap_first = vec![[i16::MIN; Self::LANES]; seg_len];
+        let mut gap_ext = vec![[i16::MIN; Self::LANES]; seg_len];
+
+        for s in 0..seg_len {
+            for lane in 0..Self::LANES {
+                let q_idx = lane * seg_len + s;
+                if q_idx >= query_len {
+                    continue;
+                }
+                let q_bias = i16::from(comp_bias.get(q_idx).copied().unwrap_or(0));
+                let row = pssm.row(q_idx);
+                for aa in 0..Residue::COUNT {
+                    profile[aa * seg_len + s][lane] = i16::from(row[aa]).saturating_add(q_bias);
+                }
+                let cg = pssm.col_gap_penalty(q_idx);
+                gap_first[s][lane] = i16::from(cg.gap_open).saturating_add(i16::from(cg.gap_ext));
+                gap_ext[s][lane] = i16::from(cg.gap_ext);
+            }
+        }
+        Some(Self {
+            query_len,
+            seg_len,
+            profile,
+            gap_first,
+            gap_ext,
+        })
+    }
+
+    #[inline]
+    fn shift_right_1(v: [i16; 16]) -> [i16; 16] {
+        [
+            0, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12],
+            v[13], v[14],
+        ]
+    }
+
+    #[inline]
+    fn vec_max(a: [i16; 16], b: [i16; 16]) -> [i16; 16] {
+        let mut out = [0i16; 16];
+        for k in 0..16 {
+            out[k] = a[k].max(b[k]);
+        }
+        out
+    }
+
+    #[inline]
+    fn vec_sat_add_max0(a: [i16; 16], b: [i16; 16]) -> [i16; 16] {
+        let mut out = [0i16; 16];
+        for k in 0..16 {
+            out[k] = a[k].saturating_add(b[k]).max(0);
+        }
+        out
+    }
+
+    /// Computes exact Local SW score against `target`, returning `None` iff `i16` saturation guard
+    /// (`>= 30_000`) was reached so the caller can fall back to exact `i32` scalar DP.
+    #[must_use]
+    pub fn score_target(&self, target: &[Residue]) -> Option<i32> {
+        let seg_len = self.seg_len;
+        if seg_len == 0 || target.is_empty() {
+            return Some(0);
+        }
+        // Stack-resident L1 buffers for `query_len <= 1024` (`seg_len <= 64`, `4 * 2 KiB = 8 KiB`).
+        let mut h_bufs = [[[0i16; 16]; 64]; 2];
+        let mut e_col = [[0i16; 16]; 64];
+        let mut f_col = [[0i16; 16]; 64];
+        debug_assert!(seg_len <= 64);
+
+        let mut cur_parity = 0usize;
+        let mut v_max = [0i16; 16];
+        for &t_res in target {
+            let (first, second) = h_bufs.split_at_mut(1);
+            let (h_prev, h_curr) = if cur_parity == 0 {
+                (&first[0], &mut second[0])
+            } else {
+                (&second[0], &mut first[0])
+            };
+            let aa_base = t_res.as_usize() * seg_len;
+            let prof_slice = &self.profile[aa_base..aa_base + seg_len];
+
+            let mut v_h_diag = Self::shift_right_1(h_prev[seg_len - 1]);
+            let mut v_f_prev = [0i16; 16];
+            let mut v_h_up = [0i16; 16];
+
+            for s in 0..seg_len {
+                let diag = Self::vec_sat_add_max0(v_h_diag, prof_slice[s]);
+                let h_left = h_prev[s];
+                let e_left = e_col[s];
+                let gf = self.gap_first[s];
+                let ge = self.gap_ext[s];
+
+                let e_curr = Self::vec_max(
+                    Self::vec_sat_add_max0(e_left, ge),
+                    Self::vec_sat_add_max0(h_left, gf),
+                );
+                e_col[s] = e_curr;
+
+                let f_curr = Self::vec_max(
+                    Self::vec_sat_add_max0(v_f_prev, ge),
+                    Self::vec_sat_add_max0(v_h_up, gf),
+                );
+                f_col[s] = f_curr;
+
+                let h_val = Self::vec_max(diag, Self::vec_max(e_curr, f_curr));
+                h_curr[s] = h_val;
+                v_max = Self::vec_max(v_max, h_val);
+
+                v_h_diag = h_left;
+                v_h_up = h_val;
+                v_f_prev = f_curr;
+            }
+
+            // Lazy-F cross-stripe propagation (`<= 15` iterations worst-case, typically `0`).
+            let mut carry_f = Self::shift_right_1(v_f_prev);
+            let mut carry_h = Self::shift_right_1(v_h_up);
+            'lazy_f: for _ in 0..(Self::LANES - 1) {
+                let mut cur_f_prev = carry_f;
+                let mut cur_h_up = carry_h;
+                let mut any_changed = false;
+                for s in 0..seg_len {
+                    let new_f = Self::vec_max(
+                        Self::vec_sat_add_max0(cur_f_prev, self.gap_ext[s]),
+                        Self::vec_sat_add_max0(cur_h_up, self.gap_first[s]),
+                    );
+                    let old_f = f_col[s];
+                    let mut seg_improved = false;
+                    for k in 0..16 {
+                        if new_f[k] > old_f[k] {
+                            seg_improved = true;
+                        }
+                    }
+                    if !seg_improved {
+                        break 'lazy_f;
+                    }
+                    any_changed = true;
+                    let merged_f = Self::vec_max(old_f, new_f);
+                    f_col[s] = merged_f;
+                    let merged_h = Self::vec_max(h_curr[s], merged_f);
+                    h_curr[s] = merged_h;
+                    v_max = Self::vec_max(v_max, merged_h);
+                    cur_f_prev = merged_f;
+                    cur_h_up = merged_h;
+                }
+                if !any_changed {
+                    break;
+                }
+                carry_f = Self::shift_right_1(cur_f_prev);
+                carry_h = Self::shift_right_1(cur_h_up);
+            }
+
+            cur_parity ^= 1;
+        }
+
+        let mut best = 0i16;
+        for &lane_max in &v_max {
+            if lane_max > best {
+                best = lane_max;
+            }
+        }
+        (best < Self::OVERFLOW_GUARD).then_some(i32::from(best))
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn query_len(&self) -> usize {
+        self.query_len
+    }
+}
+
+/// Score-only 1D-row Pass-1 Local Smith-Waterman Gotoh DP for `QueryPssmProfile` against `target`
+/// (zero 2D trace allocation; exact bit-for-bit parity with Pass-2 traceback score).
+#[must_use]
+pub fn score_pass1_pssm_local_sw(
+    pssm: &QueryPssmProfile,
+    target: &[Residue],
+    comp_bias: &[i8],
+    scratch: &mut AlignerScratch,
+) -> i32 {
+    let query_len = pssm.len().min(usize::from(u16::MAX));
+    let target_len = target.len().min(usize::from(u16::MAX));
+    if query_len == 0 || target_len == 0 {
+        return 0;
+    }
+    let stride = target_len + 1;
+    scratch.h_row.clear();
+    scratch.h_row.resize(stride, 0);
+    scratch.f_row.clear();
+    scratch.f_row.resize(stride, 0);
+
+    let h_row = &mut scratch.h_row[..stride];
+    let f_row = &mut scratch.f_row[..stride];
+    let mut best_score = 0i32;
+
+    for q_idx in 0..query_len {
+        let q_bias = i32::from(comp_bias.get(q_idx).copied().unwrap_or(0));
+        let scores_q = pssm.row(q_idx);
+        let mut sub_lut = [0i32; Residue::COUNT];
+        for (aa_idx, slot) in sub_lut.iter_mut().enumerate() {
+            *slot = i32::from(scores_q[aa_idx]) + q_bias;
+        }
+        let col_gap = pssm.col_gap_penalty(q_idx);
+        let gap_first = i32::from(col_gap.gap_open) + i32::from(col_gap.gap_ext);
+        let gap_ext = i32::from(col_gap.gap_ext);
+
+        let mut prev_h_diag = 0i32;
+        let mut e_val = 0i32;
+        let mut h_left = 0i32;
+
+        for ((&t_res, h_slot), f_slot) in target[..target_len]
+            .iter()
+            .zip(&mut h_row[1..=target_len])
+            .zip(&mut f_row[1..=target_len])
+        {
+            let h_up = *h_slot;
+            let f_curr = select_max_i32(select_max_i32(*f_slot + gap_ext, h_up + gap_first), 0);
+            *f_slot = f_curr;
+
+            let e_curr = select_max_i32(select_max_i32(e_val + gap_ext, h_left + gap_first), 0);
+            e_val = e_curr;
+
+            let diag = prev_h_diag + sub_lut[t_res.as_usize()];
+            prev_h_diag = h_up;
+
+            let h_curr = select_max_i32(select_max_i32(diag, select_max_i32(f_curr, e_curr)), 0);
+            *h_slot = h_curr;
+            h_left = h_curr;
+            if h_curr > best_score {
+                best_score = h_curr;
+            }
+        }
+    }
+    best_score
+}
+
+fn fill_pssm_local_sw_trace(
+    pssm: &QueryPssmProfile,
+    target: &[Residue],
+    comp_bias: &[i8],
+    scratch: &mut AlignerScratch,
+) -> LocalSwPeak {
+    let query_len = pssm.len().min(usize::from(u16::MAX));
+    let target_len = target.len().min(usize::from(u16::MAX));
+    let stride = target_len + 1;
+    let trace_len = (query_len + 1) * stride;
+
+    if scratch.trace.len() < trace_len {
+        scratch.trace.resize(trace_len, TRACE_PRED_STOP);
+    }
+    scratch.h_row.clear();
+    scratch.h_row.resize(stride, 0);
+    scratch.f_row.clear();
+    scratch.f_row.resize(stride, 0);
+
+    let trace = &mut scratch.trace[..trace_len];
+    let h_row = &mut scratch.h_row[..stride];
+    let f_row = &mut scratch.f_row[..stride];
+    trace[..stride].fill(TRACE_PRED_STOP);
+
+    let mut peak = LocalSwPeak::default();
+    for q_idx in 1..=query_len {
+        let q0 = q_idx - 1;
+        let q_bias = i32::from(comp_bias.get(q0).copied().unwrap_or(0));
+        let scores_q = pssm.row(q0);
+        let mut sub_lut = [0i32; Residue::COUNT];
+        for (aa_idx, slot) in sub_lut.iter_mut().enumerate() {
+            *slot = i32::from(scores_q[aa_idx]) + q_bias;
+        }
+        let col_gap = pssm.col_gap_penalty(q0);
+        let gap_first = i32::from(col_gap.gap_open) + i32::from(col_gap.gap_ext);
+        let gap_ext = i32::from(col_gap.gap_ext);
+
+        h_row[0] = 0;
+        f_row[0] = 0;
+        let row_trace = &mut trace[q_idx * stride..(q_idx + 1) * stride];
+        row_trace[0] = TRACE_PRED_STOP;
+
+        let mut prev_h_diag = 0i32;
+        let mut e_val = 0i32;
+        let mut h_left = 0i32;
+
+        for (c_idx, (((&t_res, h_slot), f_slot), t_slot)) in target[..target_len]
+            .iter()
+            .zip(&mut h_row[1..=target_len])
+            .zip(&mut f_row[1..=target_len])
+            .zip(&mut row_trace[1..=target_len])
+            .enumerate()
+        {
+            let h_up = *h_slot;
+            let f_from_m = h_up + gap_first;
+            let f_from_f = *f_slot + gap_ext;
+            let ext_f = f_from_f >= f_from_m;
+            let f_curr = select_max_i32(select_max_i32(f_from_f, f_from_m), 0);
+            *f_slot = f_curr;
+
+            let e_from_m = h_left + gap_first;
+            let e_from_e = e_val + gap_ext;
+            let ext_e = e_from_e >= e_from_m;
+            let e_curr = select_max_i32(select_max_i32(e_from_e, e_from_m), 0);
+            e_val = e_curr;
+
+            let diag = prev_h_diag + sub_lut[t_res.as_usize()];
+            prev_h_diag = h_up;
+
+            let best_gap = select_max_i32(f_curr, e_curr);
+            let h_curr = select_max_i32(select_max_i32(diag, best_gap), 0);
+            *h_slot = h_curr;
+            h_left = h_curr;
+
+            let raw_trace = pack_trace_byte(diag, best_gap, f_curr, e_curr, ext_e, ext_f);
+            *t_slot = raw_trace | (u8::from(h_curr <= 0) * TRACE_PRED_STOP);
+
+            if h_curr > peak.score {
+                peak.score = h_curr;
+                peak.best_i = q_idx;
+                peak.best_j = c_idx + 1;
+            }
+        }
+    }
+    peak
+}
+
+/// Cohesive options for two-pass Local Smith-Waterman Gotoh alignment against a `QueryPssmProfile`.
+#[derive(Copy, Clone, Debug)]
+pub struct PssmLocalSwOptions<'a> {
+    pub comp_bias: CompositionBiasMode,
+    pub min_score: i32,
+    pub precomputed_comp_bias: Option<&'a [i8]>,
+    pub striped_pass1: Option<&'a StripedLocalSwPssmI16>,
+}
+
+/// Aligns `query` using `pssm` against `target` via two-pass Local Smith-Waterman Gotoh DP
+/// with an exact Pass-1 `min_score` gate (`INV-DP-SCORE-GATE-1`, `INV-TEMPLATE-PSSM-P1D-PASS2`).
+#[must_use]
+pub fn align_pssm_local_sw_with_score_floor(
+    query: &[Residue],
+    pssm: &QueryPssmProfile,
+    target: &[Residue],
+    opts: PssmLocalSwOptions<'_>,
+    scratch: &mut AlignerScratch,
+) -> Option<PssmLocalAlignment> {
+    let query_len = query.len().min(usize::from(u16::MAX));
+    let target_len = target.len().min(usize::from(u16::MAX));
+    if query_len == 0 || target_len == 0 || pssm.len() != query.len() {
+        return None;
+    }
+    let resolved_bias: &[i8] = match opts.precomputed_comp_bias {
+        Some(bias) => bias,
+        None => match opts.comp_bias {
+            CompositionBiasMode::LocalSlidingWindow20 => pssm.local_comp_bias(),
+            CompositionBiasMode::Disabled => &[],
+        },
+    };
+    let effective_min = opts.min_score.max(1);
+    let pass1_score = opts
+        .striped_pass1
+        .filter(|s| s.query_len() == query_len)
+        .and_then(|s| s.score_target(&target[..target_len]))
+        .unwrap_or_else(|| score_pass1_pssm_local_sw(pssm, target, resolved_bias, scratch));
+    if pass1_score < effective_min {
+        return None;
+    }
+
+    let peak = fill_pssm_local_sw_trace(pssm, target, resolved_bias, scratch);
+    if peak.score < effective_min {
+        return None;
+    }
+    let stride = target_len + 1;
+    let trace_len = (query_len + 1) * stride;
+    let (aligned_pairs, clipped_cigar) =
+        traceback_joint_local_sw(&scratch.trace[..trace_len], peak, stride);
+    let aligned_cols = aligned_pairs.len();
+    if aligned_cols == 0 {
+        return None;
+    }
+    let mut matches_1d = 0usize;
+    for &(q_p, t_p) in &aligned_pairs {
+        let q_aa = query[usize::from(q_p)];
+        if q_aa != Residue::X && q_aa == target[usize::from(t_p)] {
+            matches_1d += 1;
+        }
+    }
+    let pct_id_aligned = (matches_1d * 100)
+        .checked_div(aligned_cols)
+        .map_or(0, |v| u8::try_from(v.min(100)).unwrap_or(100));
+    let cov_query = (aligned_cols * 100)
+        .checked_div(query_len)
+        .map_or(0, |v| u8::try_from(v.min(100)).unwrap_or(100));
+    let cov_target = (aligned_cols * 100)
+        .checked_div(target_len)
+        .map_or(0, |v| u8::try_from(v.min(100)).unwrap_or(100));
+    let alignment = build_joint_local_cigar_alignment(
+        &aligned_pairs,
+        clipped_cigar,
+        matches_1d,
+        aligned_cols.saturating_sub(matches_1d),
+    );
+    Some(PssmLocalAlignment {
+        score: peak.score,
+        pct_id_aligned,
+        cov_query,
+        cov_target,
+        alignment,
+        aligned_pairs,
+    })
+}
+
+/// Aligns `query` using `pssm` against `scratch.target_aa` via two-pass Local Smith-Waterman Gotoh
+/// DP with an explicit `min_score` Pass-1 gate (`INV-TEMPLATE-PSSM-P1D-PASS2`).
+#[must_use]
+pub fn align_pssm_local_sw_scratch_target_with_score_floor(
+    query: &[Residue],
+    pssm: &QueryPssmProfile,
+    opts: PssmLocalSwOptions<'_>,
+    scratch: &mut AlignerScratch,
+) -> Option<PssmLocalAlignment> {
+    let target_aa = core::mem::take(&mut scratch.target_aa);
+    let res = align_pssm_local_sw_with_score_floor(query, pssm, &target_aa, opts, scratch);
+    scratch.target_aa = target_aa;
+    res
 }
 
 #[inline]
@@ -2541,6 +3028,187 @@ mod tests {
         );
         assert!(
             pssm_members_only.row(5)[Residue::D.as_usize()] > prior.row(5)[Residue::D.as_usize()]
+        );
+    }
+
+    #[test]
+    fn min_raw_score_for_half_bits_is_exact_minimal_inverse_of_rescale() {
+        let query = [Residue::A; 8];
+        let mut pssm = QueryPssmProfile::from_query_blosum62_prior(&query);
+        for q10 in (256u16..=1536u16).step_by(17) {
+            pssm.score_scale_q10 = q10;
+            assert_eq!(pssm.min_raw_score_for_half_bits(0), 0);
+            assert_eq!(pssm.min_raw_score_for_half_bits(-5), 0);
+            for target_half_bits in 1..=500 {
+                let raw = pssm.min_raw_score_for_half_bits(target_half_bits);
+                assert!(
+                    raw >= 1,
+                    "raw floor must be >= 1 for target_half_bits={target_half_bits}"
+                );
+                assert!(
+                    pssm.rescale_score_to_half_bits(raw) >= target_half_bits,
+                    "q10={q10} target={target_half_bits} raw={raw} rescaled={}",
+                    pssm.rescale_score_to_half_bits(raw)
+                );
+                assert!(
+                    pssm.rescale_score_to_half_bits(raw - 1) < target_half_bits,
+                    "q10={q10} target={target_half_bits} raw-1={} must rescale below target, got {}",
+                    raw - 1,
+                    pssm.rescale_score_to_half_bits(raw - 1)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn striped_local_sw_pssm_i16_matches_scalar_pass1_bit_exactly() {
+        use super::{
+            PssmLocalSwOptions, StripedLocalSwPssmI16, align_pssm_local_sw_with_score_floor,
+            score_pass1_pssm_local_sw,
+        };
+
+        let mut scratch = AlignerScratch::new();
+        for &q_len in &[5usize, 15, 16, 17, 31, 32, 33, 64, 97, 130] {
+            let query: Vec<Residue> = (0..q_len).map(|i| Residue::ALL[(i * 7 + 3) % 20]).collect();
+            let mut diverse_seed = query.clone();
+            for (i, slot) in diverse_seed.iter_mut().enumerate() {
+                if i % 3 == 0 {
+                    *slot = Residue::ALL[(i * 11 + 5) % 20];
+                }
+            }
+            let aln_seed = align_query_to_centroid(&query, &diverse_seed);
+            let seeds = [PssmSeedCentroid {
+                residues: &diverse_seed,
+                query_to_centroid: &aln_seed.query_to_centroid,
+                pct_id_aligned: aln_seed.pct_id_aligned,
+                member_count: 16,
+            }];
+            let pssm = QueryPssmProfile::from_seed_centroids(&query, &seeds);
+            let comp_bias = pssm.local_comp_bias();
+            let striped = StripedLocalSwPssmI16::try_new(&pssm, comp_bias)
+                .expect("standard PSSM must build StripedLocalSwPssmI16");
+
+            // Build target with N/C overhangs, interior deletion, interior insertion, and Residue::X.
+            let mut target: Vec<Residue> = vec![Residue::G, Residue::S, Residue::A, Residue::T];
+            for (idx, &r) in query.iter().enumerate() {
+                if idx == q_len / 3 {
+                    continue; // deletion in target
+                }
+                if idx == (2 * q_len) / 3 {
+                    target.push(Residue::D);
+                    target.push(Residue::E); // insertion in target
+                }
+                if idx % 5 == 0 {
+                    target.push(Residue::ALL[(r.as_usize() + 1) % 20]);
+                } else if idx == q_len / 2 {
+                    target.push(Residue::X);
+                } else {
+                    target.push(r);
+                }
+            }
+            target.extend_from_slice(&[Residue::K, Residue::P, Residue::Q, Residue::V]);
+
+            let scalar_score = score_pass1_pssm_local_sw(&pssm, &target, comp_bias, &mut scratch);
+            let striped_score = striped
+                .score_target(&target)
+                .expect("non-overflow target must return striped score");
+            assert_eq!(
+                striped_score, scalar_score,
+                "StripedLocalSwPssmI16 drifted from scalar Local SW at q_len={q_len}"
+            );
+
+            let full_aln = align_pssm_local_sw_with_score_floor(
+                &query,
+                &pssm,
+                &target,
+                PssmLocalSwOptions {
+                    comp_bias: CompositionBiasMode::LocalSlidingWindow20,
+                    min_score: 1,
+                    precomputed_comp_bias: Some(comp_bias),
+                    striped_pass1: Some(&striped),
+                },
+                &mut scratch,
+            )
+            .expect("local SW alignment must succeed");
+            assert_eq!(full_aln.score, scalar_score);
+        }
+    }
+
+    #[test]
+    fn pssm_local_sw_clips_multidomain_overhangs_with_exact_cigar_and_x_guard() {
+        use super::{PssmLocalSwOptions, align_pssm_local_sw_with_score_floor};
+
+        let core_domain: Vec<Residue> = (0..45).map(|i| Residue::ALL[(i * 7 + 1) % 20]).collect();
+        let mut query = vec![Residue::G; 15];
+        query.extend_from_slice(&core_domain);
+        query.extend_from_slice(&[Residue::S; 15]);
+
+        let mut target = vec![Residue::P; 40];
+        target.extend_from_slice(&core_domain);
+        target.extend_from_slice(&[Residue::E; 40]);
+
+        let pssm = QueryPssmProfile::from_query_blosum62_prior(&query);
+        let mut scratch = AlignerScratch::new();
+        let local = align_pssm_local_sw_with_score_floor(
+            &query,
+            &pssm,
+            &target,
+            PssmLocalSwOptions {
+                comp_bias: CompositionBiasMode::Disabled,
+                min_score: 1,
+                precomputed_comp_bias: Some(&[]),
+                striped_pass1: None,
+            },
+            &mut scratch,
+        )
+        .expect("local SW must recover shared core domain");
+        let semiglobal = align_pssm_to_centroid_with_score_floor(
+            &query,
+            &pssm,
+            &target,
+            PssmAlignmentOptions {
+                min_pct_id: 0,
+                comp_bias: CompositionBiasMode::Disabled,
+                scoring_mode: ScoringMode::StandardBlosum62,
+                centroid_entropy_bins: None,
+            },
+            i32::MIN,
+            None,
+            &mut scratch,
+        )
+        .expect("semi-global alignment");
+        assert!(
+            local.score > semiglobal.score,
+            "Local SW ({}) must strictly outperform semi-global ({}) when both query and target have unaligned overhangs",
+            local.score,
+            semiglobal.score
+        );
+        let lca = local.alignment.expect("exact local CIGAR");
+        assert_eq!(lca.matches_1d, 45);
+        assert_eq!(lca.aln_len.get() as usize, local.aligned_pairs.len());
+        assert_eq!(lca.query_span.start_1based(), 16);
+        assert_eq!(lca.query_span.end_1based(), 60);
+        assert_eq!(lca.target_span.start_1based(), 41);
+        assert_eq!(lca.target_span.end_1based(), 85);
+
+        // X == X exclusion (INV-W1A-X-GUARD-3LAYER-2)
+        let poly_x = vec![Residue::X; 30];
+        let pssm_x = QueryPssmProfile::from_query_blosum62_prior(&poly_x);
+        assert!(
+            align_pssm_local_sw_with_score_floor(
+                &poly_x,
+                &pssm_x,
+                &poly_x,
+                PssmLocalSwOptions {
+                    comp_bias: CompositionBiasMode::Disabled,
+                    min_score: 1,
+                    precomputed_comp_bias: Some(&[]),
+                    striped_pass1: None,
+                },
+                &mut scratch,
+            )
+            .is_none(),
+            "Poly-X self-alignment must score <= 0 and be rejected by Local SW"
         );
     }
 }

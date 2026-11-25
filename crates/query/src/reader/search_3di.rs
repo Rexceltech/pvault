@@ -28,8 +28,9 @@ use pvault_storage::p3d::format::{
 };
 use pvault_storage::p3d::reader::StructureVaultReader;
 use pvault_storage::syncmer_index::{
-    SYNCMER_SHORTLIST_GATE, State3DiSyncmerQuerySpec, SyncmerClusterIndex,
-    query_syncmer_3di_expanded_shortlist, query_syncmer_shortlist_from_buckets,
+    SYNCMER_SHORTLIST_GATE, State3DiSyncmerQuerySpec, SyncmerBatchQuerySpec, SyncmerClusterIndex,
+    query_syncmer_3di_expanded_shortlist, query_syncmer_shortlist_for_spec,
+    query_syncmer_shortlist_from_buckets,
 };
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
@@ -183,11 +184,11 @@ pub fn resolve_canonical_3di_protein_key_from_parts(
     format!("#seqhash:{seq_hash64:016x}")
 }
 
-struct P3dSourceFilteredClusterIndex<'a> {
-    chains: &'a [RawP3dChainEntry],
-    soa: SoaStructure3dView<'a>,
-    source_filter: P3dSourceFilter,
-    candidate_chains: Option<&'a RoaringBitmap>,
+pub(super) struct P3dSourceFilteredClusterIndex<'a> {
+    pub(super) chains: &'a [RawP3dChainEntry],
+    pub(super) soa: SoaStructure3dView<'a>,
+    pub(super) source_filter: P3dSourceFilter,
+    pub(super) candidate_chains: Option<&'a RoaringBitmap>,
 }
 
 impl SyncmerClusterIndex for P3dSourceFilteredClusterIndex<'_> {
@@ -227,7 +228,7 @@ struct PreparedStructuralQuery<'a> {
 }
 
 #[inline]
-fn estimate_alignment_tm_score(pct_id: u8, cov_query: u8, cov_target: u8) -> f32 {
+pub(super) fn estimate_alignment_tm_score(pct_id: u8, cov_query: u8, cov_target: u8) -> f32 {
     (f32::from(pct_id) * 0.007 + f32::from(cov_query.min(cov_target)) * 0.003).clamp(0.05, 1.0)
 }
 
@@ -238,16 +239,16 @@ fn estimate_joint_alignment_tm_score(aln: &Joint3DiAlignment) -> (f32, FoldSimil
     (est_tm, FoldSimilarityClass::from_tm_score(est_tm))
 }
 
-struct ChainDtoProvenance {
-    mean_plddt: Option<u8>,
-    mean_b_factor: Option<f32>,
-    resolution_angstroms: Option<f32>,
-    source_label: String,
-    license_label: String,
+pub(super) struct ChainDtoProvenance {
+    pub(super) mean_plddt: Option<u8>,
+    pub(super) mean_b_factor: Option<f32>,
+    pub(super) resolution_angstroms: Option<f32>,
+    pub(super) source_label: String,
+    pub(super) license_label: String,
 }
 
 #[inline]
-fn resolve_chain_dto_provenance(
+pub(super) fn resolve_chain_dto_provenance(
     soa: &SoaStructure3dView<'_>,
     c_idx: usize,
     conf: Option<&RawConformationEntry>,
@@ -453,7 +454,7 @@ pub(crate) enum Query3dAtomsView<'a> {
 
 impl<'a> Query3dAtomsView<'a> {
     #[inline]
-    fn dense_slice(self) -> &'a [BackboneResidueAtoms] {
+    pub(super) fn dense_slice(self) -> &'a [BackboneResidueAtoms] {
         match self {
             Self::Dense(s) => s,
             Self::Compacted(c) => &c.dense_atoms,
@@ -461,7 +462,7 @@ impl<'a> Query3dAtomsView<'a> {
     }
 
     #[inline]
-    fn lookup_query_pos(self, qp: u16) -> Option<(u16, BackboneResidueAtoms)> {
+    pub(super) fn lookup_query_pos(self, qp: u16) -> Option<(u16, BackboneResidueAtoms)> {
         match self {
             Self::Dense(s) => s.get(usize::from(qp)).copied().map(|a| (qp, a)),
             Self::Compacted(c) => {
@@ -716,7 +717,8 @@ impl<S: VaultStorage> StructureVaultSearchInternal for StructureVaultReader<S> {
             && !bypass_3di
             && let Some(syncmer_view) = ctx.view.syncmer_3di_index()
         {
-            let spec = State3DiSyncmerQuerySpec::new(&ctx.prep.query_3di);
+            let mut spec = State3DiSyncmerQuerySpec::new(&ctx.prep.query_3di);
+            spec.centroid_len_bounds = Some((ctx.min_len, ctx.max_len));
             if let Some(hits_3di) = query_syncmer_3di_expanded_shortlist(
                 syncmer_view,
                 &spec,
@@ -734,14 +736,18 @@ impl<S: VaultStorage> StructureVaultSearchInternal for StructureVaultReader<S> {
                 &ctx.prep.query_aa,
                 &mut query_1d_buckets,
             );
-            if let Some(shortlist_1d) = query_syncmer_shortlist_from_buckets(
+            let spec_1d = SyncmerBatchQuerySpec {
+                buckets: &query_1d_buckets,
+                query_len: ctx.prep.query_aa.len(),
+                centroid_len_bounds: Some((ctx.min_len, ctx.max_len)),
+                excluded_clusters: None,
+                shortlist_gate: SYNCMER_SHORTLIST_GATE,
+            };
+            if let Some(shortlist_1d) = query_syncmer_shortlist_for_spec(
                 p1d_syncmer,
-                &query_1d_buckets,
-                ctx.prep.query_aa.len(),
+                &spec_1d,
                 &cluster_idx,
                 ctx.candidate_chains,
-                None,
-                SYNCMER_SHORTLIST_GATE,
             ) {
                 shortlist.extend(shortlist_1d);
                 shortlist.sort_unstable();
@@ -1101,16 +1107,7 @@ impl<S: VaultStorage> StructureVaultSearchInternal for StructureVaultReader<S> {
     }
 
     fn resolve_chain_header_and_tax(&self, chain_ord: u32) -> (String, String, Option<u32>) {
-        if let Some(seq_id) = SeqId::new(chain_ord) {
-            let (acc, desc) = self
-                .metadata()
-                .get_header(seq_id)
-                .unwrap_or_else(|_| (format!("chain_{chain_ord}"), String::new()));
-            let tid = self.metadata().seq_tax_id(seq_id).map(TaxId::get);
-            (acc, desc, tid)
-        } else {
-            (format!("chain_{chain_ord}"), String::new(), None)
-        }
+        resolve_chain_header_and_tax(self, chain_ord)
     }
 
     fn stage3_rank_and_assemble_hits(
@@ -1532,8 +1529,26 @@ fn min_direct_candidate_bit_score(aln_len: u32, cov_query: u8, span_len: u16) ->
     (((q_est as f64) * (t_len as f64)).log2() + 13.287_712_379_549_45_f64).max(25.0)
 }
 
+#[inline]
+pub(super) fn resolve_chain_header_and_tax<S: VaultStorage>(
+    reader: &StructureVaultReader<S>,
+    chain_ord: u32,
+) -> (String, String, Option<u32>) {
+    if let Some(seq_id) = SeqId::new(chain_ord) {
+        let (acc, desc) = reader
+            .metadata()
+            .get_header(seq_id)
+            .unwrap_or_else(|_| (format!("chain_{chain_ord}"), String::new()));
+        let tid = reader.metadata().seq_tax_id(seq_id).map(TaxId::get);
+        (acc, desc, tid)
+    } else {
+        (format!("chain_{chain_ord}"), String::new(), None)
+    }
+}
+
 /// Crate-internal extension trait exposing Kabsch/lDDT-verified 3D template evaluation using
-/// pre-compacted frame-projected query seed atoms (`INV-3DI-SEED-KABSCH-VERIFY-1`).
+/// pre-compacted frame-projected query seed atoms (`INV-3DI-SEED-KABSCH-VERIFY-1`) and always-on
+/// MSA-PSSM Pass-2 remote template discovery on `.p3d.p1d` (`INV-TEMPLATE-PSSM-P1D-PASS2`).
 pub(crate) trait StructureVaultProjectedSearchExt {
     fn search_3di_homologs_with_projected_atoms(
         &self,
@@ -1542,6 +1557,7 @@ pub(crate) trait StructureVaultProjectedSearchExt {
         min_pct_id_3di: u8,
         limit: NonZeroU32,
         source_filter: P3dSourceFilter,
+        dedup_by_protein: bool,
     ) -> anyhow::Result<Vec<P3dStructuralSearchHitDto>>;
 
     #[must_use]
@@ -1551,6 +1567,19 @@ pub(crate) trait StructureVaultProjectedSearchExt {
         query_3di: Option<&[State3Di]>,
         projected_atoms: Option<&CompactedProjectedAtoms>,
         candidate_cids: &[P3dChainId],
+    ) -> Vec<P3dStructuralSearchHitDto>;
+
+    #[must_use]
+    fn search_pssm_p1d_template_candidates(
+        &self,
+        spec: &super::pssm_p1d_templates::PssmP1dTemplateSearchSpec<'_>,
+    ) -> Vec<super::pssm_p1d_templates::PssmP1dDiscoveredCandidate>;
+
+    #[must_use]
+    fn materialize_pssm_template_hits(
+        &self,
+        candidates: &[super::pssm_p1d_templates::PssmP1dDiscoveredCandidate],
+        projected_atoms: Option<&CompactedProjectedAtoms>,
     ) -> Vec<P3dStructuralSearchHitDto>;
 }
 
@@ -1564,8 +1593,10 @@ impl<S: VaultStorage> StructureVaultProjectedSearchExt for StructureVaultReader<
         min_pct_id_3di: u8,
         limit: NonZeroU32,
         source_filter: P3dSourceFilter,
+        dedup_by_protein: bool,
     ) -> anyhow::Result<Vec<P3dStructuralSearchHitDto>> {
-        let params = Structural3DiSearchParams::from_min_3di_and_limit(min_pct_id_3di, limit);
+        let mut params = Structural3DiSearchParams::from_min_3di_and_limit(min_pct_id_3di, limit);
+        params.dedup_by_protein = dedup_by_protein;
         params.validate()?;
         let filter_ctx = P3dSearchFilterCtx {
             source_filter,
@@ -1626,6 +1657,25 @@ impl<S: VaultStorage> StructureVaultProjectedSearchExt for StructureVaultReader<
             &view,
             projected_atoms.map(Query3dAtomsView::Compacted),
             surviving,
+        )
+    }
+
+    fn search_pssm_p1d_template_candidates(
+        &self,
+        spec: &super::pssm_p1d_templates::PssmP1dTemplateSearchSpec<'_>,
+    ) -> Vec<super::pssm_p1d_templates::PssmP1dDiscoveredCandidate> {
+        super::pssm_p1d_templates::search_pssm_p1d_template_candidates_impl(self, spec)
+    }
+
+    fn materialize_pssm_template_hits(
+        &self,
+        candidates: &[super::pssm_p1d_templates::PssmP1dDiscoveredCandidate],
+        projected_atoms: Option<&CompactedProjectedAtoms>,
+    ) -> Vec<P3dStructuralSearchHitDto> {
+        super::pssm_p1d_templates::materialize_pssm_template_hits_impl(
+            self,
+            candidates,
+            projected_atoms,
         )
     }
 }

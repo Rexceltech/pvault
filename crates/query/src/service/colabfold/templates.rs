@@ -7,8 +7,15 @@ use super::{
 };
 use crate::colabfold::{ColabFoldTemplateMode, ParsedFastaChain, SynthesizedMsaBundle};
 use crate::reader::StructureVaultSearchExt;
+use crate::reader::pssm_p1d_templates::{
+    MAX_PSSM_MODE1_FALLBACK_E_VALUE, PssmP1dDiscoveredCandidate, PssmP1dSearchConfig,
+    PssmP1dTemplateSearchSpec,
+};
 use crate::reader::search::TransitiveClusterHit;
-use crate::reader::search_3di::{CompactedProjectedAtoms, StructureVaultProjectedSearchExt};
+use crate::reader::search_3di::{
+    CompactedProjectedAtoms, StructureVaultProjectedSearchExt,
+    resolve_canonical_3di_protein_key_from_parts,
+};
 use core::fmt::Write as _;
 use pvault_3d::export::{
     ExportTempFactorTrack, MmcifChainSliceSpec, format_multichain_mmcif_template,
@@ -28,9 +35,14 @@ use std::num::NonZeroU32;
 
 /// Primary direct `.p3d` candidate buffer budget (distinct `(seq_hash64, span_len)` slots)
 /// before evaluating Kabsch-verified 1D+3Di alignments (`INV-TEMPLATE-P3DJOIN-CLUSTER-PROBE-3`).
-const MAX_DIRECT_TEMPLATE_CANDIDATES: usize = 160;
+const MAX_DIRECT_TEMPLATE_CANDIDATES: usize = 96;
 /// Maximum matched `.pvault` clusters probed via `.p3djoin` v10 `clusters_with_3d` / `cluster_pdb_entries`.
 const MAX_P3DJOIN_CLUSTER_PROBES: usize = 512;
+/// Maximum matched `.pvault` clusters harvested via `.p3djoin` v10 into Stage-1 PSSM Local SW
+/// template evaluation (`O(1)` `RoaringBitmap` check per cluster, `< 0.3 ms` total).
+const MAX_PSSM_P3DJOIN_CLUSTER_HARVEST: usize = 4_096;
+/// Maximum distinct `.p3djoin` experimental PDB chains harvested into Stage-1 PSSM Local SW.
+const MAX_PSSM_P3DJOIN_HARVEST_CIDS: usize = 2_048;
 /// Maximum distinct chains pulled from a single matched `.pvault` cluster via `.p3djoin`.
 const MAX_P3DJOIN_CHAINS_PER_CLUSTER: usize = 2;
 /// Bounded scan cap per cluster on legacy `seq_to_chain` fallback when `cluster_pdb_index` is absent
@@ -282,6 +294,16 @@ enum ColabFoldTemplateSearchSeed {
     SequenceOnly,
 }
 
+/// Closed 2-variant evaluation strategy dispatching between Mode 1 (Kabsch/lDDT-verified
+/// projected 3Di seed) and Mode 2 (`SequenceOnly` calibrated PSSM + BLOSUM62 hits).
+enum TemplateEvaluationStrategy<'a> {
+    WithProjectedSeed {
+        states_3di: &'a [pvault_core::types::State3Di],
+        projected_atoms: Option<&'a CompactedProjectedAtoms>,
+    },
+    SequenceOnly,
+}
+
 impl ColabFoldTemplateSearchSeed {
     #[inline]
     fn as_query_input<'a>(&'a self, residues: &'a [Residue]) -> P3dStructuralQueryInput<'a> {
@@ -302,6 +324,271 @@ impl ColabFoldTemplateSearchSeed {
             Self::SequenceOnly => None,
         }
     }
+
+    #[inline]
+    fn evaluation_strategy(&self) -> TemplateEvaluationStrategy<'_> {
+        match self {
+            Self::StructuralProfile(seed) => TemplateEvaluationStrategy::WithProjectedSeed {
+                states_3di: seed.as_slice(),
+                projected_atoms: seed.projected_atoms(),
+            },
+            Self::SequenceOnly => TemplateEvaluationStrategy::SequenceOnly,
+        }
+    }
+}
+
+/// Diversity and deduplication policy for final `ColabFold` template ranking (`INV-TEMPLATE-PSSM-P1D-PASS2`).
+#[derive(Copy, Clone, Debug)]
+pub(super) struct TemplateDedupPolicy {
+    pub(super) template_limit: usize,
+    pub(super) per_protein_cap: usize,
+    pub(super) near_self_primary_cap: usize,
+}
+
+impl TemplateDedupPolicy {
+    #[inline]
+    pub(super) const fn for_colabfold_chain(template_limit: usize, is_multimer: bool) -> Self {
+        Self {
+            template_limit,
+            per_protein_cap: if is_multimer { 4 } else { 1 },
+            near_self_primary_cap: if is_multimer { template_limit } else { 2 },
+        }
+    }
+
+    #[inline]
+    const fn uncapped_protein_diversity(template_limit: usize) -> Self {
+        Self {
+            template_limit,
+            per_protein_cap: template_limit,
+            near_self_primary_cap: template_limit,
+        }
+    }
+}
+
+struct TemplateDedupState {
+    max_templates: usize,
+    cap_per_protein: usize,
+    cap_near_self: usize,
+    apply_pdb70_cluster: bool,
+    primary: Vec<P3dStructuralSearchHitDto>,
+    seen_seq_keys: Vec<(u64, u16)>,
+    seen_template_ids: Vec<String>,
+    seen_protein_counts: std::collections::HashMap<String, usize>,
+    admitted_pdb70: Vec<(Vec<Residue>, Vec<u16>)>,
+    near_self_count: usize,
+    overflow: Vec<P3dStructuralSearchHitDto>,
+}
+
+impl TemplateDedupState {
+    fn new(
+        p3d: Option<&StructureVaultReader<LocalP3dMmapStorage>>,
+        policy: TemplateDedupPolicy,
+    ) -> Self {
+        let cap_per_protein = policy.per_protein_cap.max(1);
+        let apply_pdb70_cluster = p3d.is_some() && cap_per_protein == 1;
+        Self {
+            max_templates: policy.template_limit,
+            cap_per_protein,
+            cap_near_self: policy.near_self_primary_cap.max(1),
+            apply_pdb70_cluster,
+            primary: Vec::with_capacity(policy.template_limit),
+            seen_seq_keys: Vec::with_capacity(policy.template_limit),
+            seen_template_ids: Vec::with_capacity(policy.template_limit),
+            seen_protein_counts: std::collections::HashMap::with_capacity(policy.template_limit),
+            admitted_pdb70: if apply_pdb70_cluster {
+                Vec::with_capacity(policy.template_limit)
+            } else {
+                Vec::new()
+            },
+            near_self_count: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    fn hit_template_id(hit: &P3dStructuralSearchHitDto) -> String {
+        let raw_id_src = if hit.accession.is_empty() {
+            hit.secondary_accession.as_deref().unwrap_or("")
+        } else {
+            hit.accession.as_str()
+        };
+        normalize_colabfold_template_id(raw_id_src, hit.chain_id)
+    }
+
+    fn canonical_hit_protein_key(
+        chains: &[pvault_core::types::RawP3dChainEntry],
+        hit: &P3dStructuralSearchHitDto,
+    ) -> String {
+        let seq_hash64 = chains
+            .get(hit.chain_id as usize)
+            .map_or(u64::from(hit.chain_id), |e| e.seq_hash64);
+        resolve_canonical_3di_protein_key_from_parts(
+            &hit.accession,
+            hit.secondary_accession.as_deref(),
+            None,
+            seq_hash64,
+            None,
+        )
+    }
+
+    /// Attempts to admit `hit` into `self.primary`, deferring redundant copies to `self.overflow`.
+    /// Returns `true` once `self.primary` reaches `self.max_templates`.
+    fn try_admit_primary(
+        &mut self,
+        p3d: Option<&StructureVaultReader<LocalP3dMmapStorage>>,
+        chains: &[pvault_core::types::RawP3dChainEntry],
+        hit: P3dStructuralSearchHitDto,
+        scratch: &mut pvault_core::search::AlignerScratch,
+    ) -> bool {
+        if self.primary.iter().any(|h| h.chain_id == hit.chain_id)
+            || self.overflow.iter().any(|h| h.chain_id == hit.chain_id)
+        {
+            return false;
+        }
+        let template_id = Self::hit_template_id(&hit);
+        if self.seen_template_ids.contains(&template_id) {
+            return false;
+        }
+        let is_near_self = hit.pct_id_1d >= 90 && hit.cov_query >= 70;
+        if is_near_self && self.near_self_count >= self.cap_near_self {
+            self.overflow.push(hit);
+            return false;
+        }
+        let mut seq_key_opt = None;
+        let mut protein_key_opt = None;
+        if let Some(entry) = chains.get(hit.chain_id as usize) {
+            let key = (entry.seq_hash64, entry.span_len);
+            if self.seen_seq_keys.contains(&key) {
+                self.overflow.push(hit);
+                return false;
+            }
+            let protein_key = Self::canonical_hit_protein_key(chains, &hit);
+            if self
+                .seen_protein_counts
+                .get(&protein_key)
+                .copied()
+                .unwrap_or(0)
+                >= self.cap_per_protein
+            {
+                self.overflow.push(hit);
+                return false;
+            }
+            seq_key_opt = Some(key);
+            protein_key_opt = Some(protein_key);
+        }
+        if self.apply_pdb70_cluster
+            && let Some(reader) = p3d
+            && let Some(cand_seq) =
+                VaultService::<pvault_storage::backend::LocalMmapStorage>::unpack_aligned_target_slice(
+                    reader, &hit,
+                )
+        {
+            let cand_3mers =
+                VaultService::<pvault_storage::backend::LocalMmapStorage>::extract_sorted_exact_3mers(
+                    &cand_seq,
+                );
+            if VaultService::<pvault_storage::backend::LocalMmapStorage>::is_redundant_pdb70_member(
+                &cand_seq,
+                &cand_3mers,
+                &self.admitted_pdb70,
+                scratch,
+            ) {
+                self.overflow.push(hit);
+                return false;
+            }
+            self.admitted_pdb70.push((cand_seq, cand_3mers));
+        }
+        if let Some(key) = seq_key_opt {
+            self.seen_seq_keys.push(key);
+        }
+        if let Some(protein_key) = protein_key_opt {
+            *self.seen_protein_counts.entry(protein_key).or_insert(0) += 1;
+        }
+        if is_near_self {
+            self.near_self_count += 1;
+        }
+        self.seen_template_ids.push(template_id);
+        self.primary.push(hit);
+        self.primary.len() >= self.max_templates
+    }
+
+    fn finalize(mut self) -> Vec<P3dStructuralSearchHitDto> {
+        if self.primary.len() >= self.max_templates {
+            return self.primary;
+        }
+        for hit in self.overflow {
+            if self.primary.len() >= self.max_templates {
+                break;
+            }
+            let template_id = Self::hit_template_id(&hit);
+            if self.seen_template_ids.contains(&template_id) {
+                continue;
+            }
+            self.seen_template_ids.push(template_id);
+            self.primary.push(hit);
+        }
+        self.primary
+    }
+}
+
+/// Deterministic total-order comparator for Mode-2 (`SequenceOnly`) `P3dChainId` deduplication
+/// between direct hits and PSSM-discovered hits (`INV-TEMPLATE-PSSM-P1D-PASS2`).
+#[inline]
+fn cmp_mode2_template_hit_best_first(
+    a: (&P3dStructuralSearchHitDto, bool),
+    b: (&P3dStructuralSearchHitDto, bool),
+) -> core::cmp::Ordering {
+    let (ha, a_is_direct) = a;
+    let (hb, b_is_direct) = b;
+    let sa = template_hit_composite_score(ha);
+    let sb = template_hit_composite_score(hb);
+    sb.total_cmp(&sa)
+        .then_with(|| hb.bit_score.total_cmp(&ha.bit_score))
+        .then_with(|| hb.alignment_score.cmp(&ha.alignment_score))
+        .then_with(|| b_is_direct.cmp(&a_is_direct))
+        .then_with(|| ha.chain_id.cmp(&hb.chain_id))
+}
+
+fn merge_mode2_direct_and_pssm_hits(
+    direct_hits: Vec<P3dStructuralSearchHitDto>,
+    pssm_hits: Vec<P3dStructuralSearchHitDto>,
+) -> Vec<P3dStructuralSearchHitDto> {
+    if pssm_hits.is_empty() {
+        return direct_hits;
+    }
+    if direct_hits.is_empty() {
+        return pssm_hits;
+    }
+    let mut by_chain: std::collections::HashMap<u32, (P3dStructuralSearchHitDto, bool)> =
+        std::collections::HashMap::with_capacity(direct_hits.len() + pssm_hits.len());
+    for hit in direct_hits {
+        let cid = hit.chain_id;
+        match by_chain.get_mut(&cid) {
+            Some(slot)
+                if cmp_mode2_template_hit_best_first((&hit, true), (&slot.0, slot.1)).is_lt() =>
+            {
+                *slot = (hit, true);
+            }
+            Some(_) => {}
+            None => {
+                by_chain.insert(cid, (hit, true));
+            }
+        }
+    }
+    for hit in pssm_hits {
+        let cid = hit.chain_id;
+        match by_chain.get_mut(&cid) {
+            Some(slot)
+                if cmp_mode2_template_hit_best_first((&hit, false), (&slot.0, slot.1)).is_lt() =>
+            {
+                *slot = (hit, false);
+            }
+            Some(_) => {}
+            None => {
+                by_chain.insert(cid, (hit, false));
+            }
+        }
+    }
+    by_chain.into_values().map(|(h, _)| h).collect()
 }
 
 /// Length-normalized Karlin–Altschul (1990) pairwise bit-score significance floor for
@@ -607,6 +894,7 @@ impl<S: VaultStorage> VaultService<S> {
             };
         };
 
+        let is_multimer = parsed_chains.len() >= 2;
         let mut per_chain_hits = ChainStructuralHitCsr::with_chain_capacity(parsed_chains.len());
         for (idx, chain) in parsed_chains.iter().enumerate() {
             let acc_hint = chain
@@ -619,11 +907,12 @@ impl<S: VaultStorage> VaultService<S> {
             } else {
                 None
             };
-            per_chain_hits.push_chain_hits(self.resolve_p3d_template_hits(
+            per_chain_hits.push_chain_hits(self.resolve_p3d_template_hits_for_chain(
                 p3d,
                 acc_hint,
                 &chain.residues,
                 msa_bundle,
+                is_multimer,
             ));
         }
 
@@ -725,11 +1014,6 @@ impl<S: VaultStorage> VaultService<S> {
                 query_residues,
             ))),
         );
-        buf.extend(p3d.query_1d_syncmer_candidates(
-            query_residues,
-            source_filter,
-            max_direct_candidates,
-        ));
         let q_min_len = if q_id.contains('/') {
             query_len_u16
         } else {
@@ -743,6 +1027,8 @@ impl<S: VaultStorage> VaultService<S> {
             &mut buf,
         );
 
+        // Probe `.p3djoin` v10 across matched UniRef30 clusters BEFORE raw 1D query syncmers so
+        // 160 high-ID near-self PDB variants never starve remote `.p3djoin` cluster templates.
         if let Some(bundle) = msa_bundle {
             self.extend_p3djoin_cluster_template_candidates(
                 bundle,
@@ -750,6 +1036,14 @@ impl<S: VaultStorage> VaultService<S> {
                 max_direct_candidates,
                 &mut buf,
             );
+        }
+        buf.extend(p3d.query_1d_syncmer_candidates(
+            query_residues,
+            source_filter,
+            max_direct_candidates,
+        ));
+
+        if let Some(bundle) = msa_bundle {
             let view = self.reader.index_view();
             for c_hit in &bundle.matched_clusters {
                 if buf.primary.len() >= max_direct_candidates {
@@ -874,52 +1168,132 @@ impl<S: VaultStorage> VaultService<S> {
         }
     }
 
-    fn dedup_template_hits_by_sequence(
+    fn canonical_hit_protein_key(
+        chains: &[pvault_core::types::RawP3dChainEntry],
+        hit: &P3dStructuralSearchHitDto,
+    ) -> String {
+        let seq_hash64 = chains
+            .get(hit.chain_id as usize)
+            .map_or(u64::from(hit.chain_id), |e| e.seq_hash64);
+        resolve_canonical_3di_protein_key_from_parts(
+            &hit.accession,
+            hit.secondary_accession.as_deref(),
+            None,
+            seq_hash64,
+            None,
+        )
+    }
+
+    fn count_distinct_candidate_proteins(
+        chains: &[pvault_core::types::RawP3dChainEntry],
+        candidates: &[P3dStructuralSearchHitDto],
+    ) -> usize {
+        let mut seen: HashSet<String> = HashSet::with_capacity(candidates.len());
+        for hit in candidates {
+            seen.insert(Self::canonical_hit_protein_key(chains, hit));
+        }
+        seen.len()
+    }
+
+    fn extract_sorted_exact_3mers(residues: &[Residue]) -> Vec<u16> {
+        if residues.len() < 3 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(residues.len() - 2);
+        for w in residues.windows(3) {
+            let a = w[0].as_usize();
+            let b = w[1].as_usize();
+            let c = w[2].as_usize();
+            if a < 20 && b < 20 && c < 20 {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "Exact 3-mer code (a*400 + b*20 + c) < 8000 fits in u16"
+                )]
+                out.push((a * 400 + b * 20 + c) as u16);
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    fn count_sorted_u16_overlap(a: &[u16], b: &[u16]) -> usize {
+        let (mut i, mut j, mut hits) = (0usize, 0usize, 0usize);
+        while i < a.len() && j < b.len() {
+            match a[i].cmp(&b[j]) {
+                core::cmp::Ordering::Equal => {
+                    hits += 1;
+                    i += 1;
+                    j += 1;
+                }
+                core::cmp::Ordering::Less => i += 1,
+                core::cmp::Ordering::Greater => j += 1,
+            }
+        }
+        hits
+    }
+
+    fn unpack_aligned_target_slice(
+        p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+        hit: &P3dStructuralSearchHitDto,
+    ) -> Option<Vec<Residue>> {
+        let cid = P3dChainId::new(hit.chain_id)?;
+        let full = p3d.unpack_chain_residues(cid).ok()?;
+        if full.is_empty() {
+            return None;
+        }
+        let start = usize::from(hit.target_span.start_1based().saturating_sub(1)).min(full.len());
+        let end = usize::from(hit.target_span.end_1based()).clamp(start, full.len());
+        if end.saturating_sub(start) >= 15 {
+            Some(full[start..end].to_vec())
+        } else {
+            Some(full)
+        }
+    }
+
+    fn is_redundant_pdb70_member(
+        cand_seq: &[Residue],
+        cand_3mers: &[u16],
+        admitted: &[(Vec<Residue>, Vec<u16>)],
+        scratch: &mut pvault_core::search::AlignerScratch,
+    ) -> bool {
+        if cand_seq.len() < 15 || cand_3mers.is_empty() {
+            return false;
+        }
+        for (adm_seq, adm_3mers) in admitted {
+            let min_kmers = cand_3mers.len().min(adm_3mers.len());
+            if min_kmers == 0 {
+                continue;
+            }
+            // Fast 3-mer containment filter: >= 75% ID near-orthologs share >= 35% exact 3-mers.
+            let overlap = Self::count_sorted_u16_overlap(cand_3mers, adm_3mers);
+            if overlap.saturating_mul(100) < min_kmers.saturating_mul(35) {
+                continue;
+            }
+            if pvault_core::search::align_pct_id_pass1(cand_seq, adm_seq, scratch)
+                .is_some_and(|pct| pct >= 75)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(super) fn dedup_template_hits_by_sequence(
+        p3d: Option<&StructureVaultReader<LocalP3dMmapStorage>>,
         chains: &[pvault_core::types::RawP3dChainEntry],
         candidates: Vec<P3dStructuralSearchHitDto>,
-        max_templates: usize,
+        policy: TemplateDedupPolicy,
     ) -> Vec<P3dStructuralSearchHitDto> {
-        let mut primary: Vec<P3dStructuralSearchHitDto> = Vec::with_capacity(max_templates);
-        let mut seen_seq_keys: Vec<(u64, u16)> = Vec::with_capacity(max_templates);
-        let mut seen_template_ids: Vec<String> = Vec::with_capacity(max_templates);
-        let mut overflow: Vec<P3dStructuralSearchHitDto> = Vec::new();
-
-        for hit in candidates {
-            if primary.iter().any(|h| h.chain_id == hit.chain_id)
-                || overflow.iter().any(|h| h.chain_id == hit.chain_id)
-            {
-                continue;
-            }
-            let raw_id_src = if hit.accession.is_empty() {
-                hit.secondary_accession.as_deref().unwrap_or("")
-            } else {
-                hit.accession.as_str()
-            };
-            let template_id = normalize_colabfold_template_id(raw_id_src, hit.chain_id);
-            if seen_template_ids.contains(&template_id) {
-                continue;
-            }
-            if let Some(entry) = chains.get(hit.chain_id as usize) {
-                let key = (entry.seq_hash64, entry.span_len);
-                if seen_seq_keys.contains(&key) {
-                    overflow.push(hit);
-                    continue;
+        let mut state = TemplateDedupState::new(p3d, policy);
+        pvault_core::search::with_tls_aligner_scratch(|scratch| {
+            for hit in candidates {
+                if state.try_admit_primary(p3d, chains, hit, scratch) {
+                    return;
                 }
-                seen_seq_keys.push(key);
             }
-            seen_template_ids.push(template_id);
-            primary.push(hit);
-            if primary.len() >= max_templates {
-                return primary;
-            }
-        }
-        for hit in overflow {
-            if primary.len() >= max_templates {
-                break;
-            }
-            primary.push(hit);
-        }
-        primary
+        });
+        state.finalize()
     }
 
     fn rank_and_filter_template_candidates(
@@ -977,16 +1351,181 @@ impl<S: VaultStorage> VaultService<S> {
         }
     }
 
-    pub(super) fn resolve_p3d_template_hits(
+    pub(super) fn resolve_p3d_template_hits_for_chain(
         &self,
         p3d: &StructureVaultReader<LocalP3dMmapStorage>,
         q_id: &str,
         query_residues: &[Residue],
         msa_bundle: Option<&SynthesizedMsaBundle>,
+        is_multimer: bool,
     ) -> Vec<P3dStructuralSearchHitDto> {
         resolve_with_experimental_fallback(p3d, |sf| {
-            self.resolve_p3d_template_hits_with_filter(p3d, q_id, query_residues, msa_bundle, sf)
+            self.resolve_p3d_template_hits_with_filter(
+                p3d,
+                q_id,
+                query_residues,
+                msa_bundle,
+                sf,
+                is_multimer,
+            )
         })
+    }
+
+    fn collect_p3djoin_cids_for_pssm_pass2(
+        &self,
+        bundle: &SynthesizedMsaBundle,
+        source_filter: P3dSourceFilter,
+    ) -> Vec<P3dChainId> {
+        let Some(join_idx) = self.p3d_join_bitmaps() else {
+            return Vec::new();
+        };
+        let use_cluster_pdb_csr = source_filter == P3dSourceFilter::ExperimentalOnly
+            && join_idx.cluster_pdb_index().is_some();
+        let view = self.reader.index_view();
+        let mut out = Vec::with_capacity(256);
+        let mut seen: HashSet<u32> = HashSet::with_capacity(256);
+
+        for c_hit in bundle
+            .matched_clusters
+            .iter()
+            .take(MAX_PSSM_P3DJOIN_CLUSTER_HARVEST)
+        {
+            if out.len() >= MAX_PSSM_P3DJOIN_HARVEST_CIDS {
+                break;
+            }
+            if !join_idx.clusters_with_3d.contains(c_hit.cluster_id.get()) {
+                continue;
+            }
+            let mut added = 0usize;
+            if use_cluster_pdb_csr {
+                for entry in join_idx.cluster_pdb_entries(c_hit.cluster_id) {
+                    if let Some(cid) = P3dChainId::new(entry.chain_id)
+                        && seen.insert(cid.get())
+                    {
+                        out.push(cid);
+                        added += 1;
+                        if added >= MAX_P3DJOIN_CHAINS_PER_CLUSTER
+                            || out.len() >= MAX_PSSM_P3DJOIN_HARVEST_CIDS
+                        {
+                            break;
+                        }
+                    }
+                }
+            } else {
+                let range = view.cluster_seq_id_range(c_hit.cluster_id);
+                let start_pos = join_idx.seq_to_chain.partition_point_seq_id(range.start);
+                for offset in 0..MAX_SEQ_TO_CHAIN_SCAN_PER_CLUSTER {
+                    let Some(entry) = join_idx.seq_to_chain.entry_at(start_pos + offset) else {
+                        break;
+                    };
+                    if entry.pvault_seq_id >= range.end {
+                        break;
+                    }
+                    if seen.insert(entry.chain_id.get()) {
+                        out.push(entry.chain_id);
+                        added += 1;
+                        if added >= MAX_P3DJOIN_CHAINS_PER_CLUSTER
+                            || out.len() >= MAX_PSSM_P3DJOIN_HARVEST_CIDS
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn discover_pssm_p1d_template_candidates(
+        &self,
+        p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+        query_residues: &[Residue],
+        msa_bundle: Option<&SynthesizedMsaBundle>,
+        source_filter: P3dSourceFilter,
+        is_multimer: bool,
+    ) -> Vec<PssmP1dDiscoveredCandidate> {
+        let Some(bundle) = msa_bundle else {
+            return Vec::new();
+        };
+        let Some(pssm) = bundle.query_pssm.as_deref() else {
+            return Vec::new();
+        };
+        if p3d.companion_p1d().index_view().syncmer_index().is_none() {
+            return Vec::new();
+        }
+        let p3djoin_cids = self.collect_p3djoin_cids_for_pssm_pass2(bundle, source_filter);
+        let spec = PssmP1dTemplateSearchSpec {
+            query_residues,
+            query_pssm: pssm,
+            extra_stage0_cids: &p3djoin_cids,
+            source_filter,
+            config: PssmP1dSearchConfig::for_chain_mode(is_multimer),
+        };
+        p3d.search_pssm_p1d_template_candidates(&spec)
+    }
+
+    fn evaluate_template_candidates_for_strategy(
+        p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+        query_residues: &[Residue],
+        search_seed: &ColabFoldTemplateSearchSeed,
+        direct_cids: &[P3dChainId],
+        pssm_candidates: Vec<PssmP1dDiscoveredCandidate>,
+    ) -> Vec<P3dStructuralSearchHitDto> {
+        match search_seed.evaluation_strategy() {
+            TemplateEvaluationStrategy::WithProjectedSeed {
+                states_3di,
+                projected_atoms: proj_atoms,
+            } => {
+                let mut eval_cids = Vec::with_capacity(direct_cids.len() + pssm_candidates.len());
+                let mut seen_eval: HashSet<P3dChainId> =
+                    HashSet::with_capacity(direct_cids.len() + pssm_candidates.len());
+                for &cid in direct_cids {
+                    if seen_eval.insert(cid) {
+                        eval_cids.push(cid);
+                    }
+                }
+                for cand in &pssm_candidates {
+                    if seen_eval.insert(cand.chain_id) {
+                        eval_cids.push(cand.chain_id);
+                    }
+                }
+                let mut mode1_hits = p3d.evaluate_direct_template_candidates_with_3di_and_atoms(
+                    query_residues,
+                    Some(states_3di),
+                    proj_atoms,
+                    &eval_cids,
+                );
+                mode1_hits.retain(passes_template_hit_gate);
+
+                if !pssm_candidates.is_empty() {
+                    let surviving_cids: HashSet<u32> =
+                        mode1_hits.iter().map(|h| h.chain_id).collect();
+                    let missed_pssm: Vec<PssmP1dDiscoveredCandidate> = pssm_candidates
+                        .into_iter()
+                        .filter(|c| {
+                            c.ka.e_value <= MAX_PSSM_MODE1_FALLBACK_E_VALUE
+                                && !surviving_cids.contains(&c.chain_id.get())
+                        })
+                        .collect();
+                    if !missed_pssm.is_empty() {
+                        mode1_hits
+                            .extend(p3d.materialize_pssm_template_hits(&missed_pssm, proj_atoms));
+                    }
+                }
+                mode1_hits
+            }
+            TemplateEvaluationStrategy::SequenceOnly => {
+                let mut direct_hits = p3d.evaluate_direct_template_candidates_with_3di_and_atoms(
+                    query_residues,
+                    None,
+                    None,
+                    direct_cids,
+                );
+                direct_hits.retain(passes_template_hit_gate);
+                let pssm_hits = p3d.materialize_pssm_template_hits(&pssm_candidates, None);
+                merge_mode2_direct_and_pssm_hits(direct_hits, pssm_hits)
+            }
+        }
     }
 
     fn resolve_p3d_template_hits_with_filter(
@@ -996,6 +1535,7 @@ impl<S: VaultStorage> VaultService<S> {
         query_residues: &[Residue],
         msa_bundle: Option<&SynthesizedMsaBundle>,
         source_filter: P3dSourceFilter,
+        is_multimer: bool,
     ) -> Vec<P3dStructuralSearchHitDto> {
         let max_templates = MAX_COLABFOLD_M8_HITS_PER_CHAIN as usize;
         let direct_cids = self.collect_direct_p3d_template_candidates(
@@ -1006,23 +1546,36 @@ impl<S: VaultStorage> VaultService<S> {
             source_filter,
             MAX_DIRECT_TEMPLATE_CANDIDATES,
         );
-        let search_seed =
-            self.resolve_query_3di_seed(p3d, q_id, query_residues, msa_bundle, &direct_cids);
-        let seed_3di_slice = match search_seed {
-            ColabFoldTemplateSearchSeed::StructuralProfile(ref seed) => Some(seed.as_slice()),
-            ColabFoldTemplateSearchSeed::SequenceOnly => None,
-        };
-        let projected_atoms = search_seed.projected_atoms();
-        let mut candidates = p3d.evaluate_direct_template_candidates_with_3di_and_atoms(
+        let pssm_candidates = self.discover_pssm_p1d_template_candidates(
+            p3d,
             query_residues,
-            seed_3di_slice,
-            projected_atoms,
-            &direct_cids,
+            msa_bundle,
+            source_filter,
+            is_multimer,
         );
-        candidates.retain(passes_template_hit_gate);
 
-        if candidates.len() < max_templates {
-            let limit = NonZeroU32::new(MAX_COLABFOLD_M8_HITS_PER_CHAIN.saturating_mul(2))
+        let mut seed_probe_cids = direct_cids.clone();
+        for cand in &pssm_candidates {
+            if cand.pct_id_1d >= 45 && !seed_probe_cids.contains(&cand.chain_id) {
+                seed_probe_cids.push(cand.chain_id);
+            }
+        }
+        let search_seed =
+            self.resolve_query_3di_seed(p3d, q_id, query_residues, msa_bundle, &seed_probe_cids);
+        let projected_atoms = search_seed.projected_atoms();
+
+        let mut candidates = Self::evaluate_template_candidates_for_strategy(
+            p3d,
+            query_residues,
+            &search_seed,
+            &direct_cids,
+            pssm_candidates,
+        );
+
+        let view = p3d.index_view();
+        let distinct_proteins = Self::count_distinct_candidate_proteins(view.chains(), &candidates);
+        if distinct_proteins < max_templates {
+            let limit = NonZeroU32::new(MAX_COLABFOLD_M8_HITS_PER_CHAIN.saturating_add(14))
                 .unwrap_or(NonZeroU32::MIN);
             if let Ok(mut extra_hits) = p3d.search_3di_homologs_with_projected_atoms(
                 search_seed.as_query_input(query_residues),
@@ -1030,14 +1583,19 @@ impl<S: VaultStorage> VaultService<S> {
                 0,
                 limit,
                 source_filter,
+                !is_multimer,
             ) {
                 extra_hits.retain(passes_template_hit_gate);
                 candidates.extend(extra_hits);
             }
         }
         let ranked = Self::rank_and_filter_template_candidates(candidates);
-        let view = p3d.index_view();
-        Self::dedup_template_hits_by_sequence(view.chains(), ranked, max_templates)
+        Self::dedup_template_hits_by_sequence(
+            Some(p3d),
+            view.chains(),
+            ranked,
+            TemplateDedupPolicy::for_colabfold_chain(max_templates, is_multimer),
+        )
     }
 
     pub fn resolve_audit_p3d_novelty_hits(
@@ -1116,6 +1674,7 @@ impl<S: VaultStorage> VaultService<S> {
                     0,
                     limit,
                     source_filter,
+                    false,
                 ) {
                     extra_hits.retain(passes_template_hit_gate);
                     candidates.extend(extra_hits);
@@ -1124,7 +1683,12 @@ impl<S: VaultStorage> VaultService<S> {
         }
         let ranked = Self::rank_and_filter_template_candidates(candidates);
         let view = p3d.index_view();
-        Self::dedup_template_hits_by_sequence(view.chains(), ranked, max_templates)
+        Self::dedup_template_hits_by_sequence(
+            None,
+            view.chains(),
+            ranked,
+            TemplateDedupPolicy::uncapped_protein_diversity(max_templates),
+        )
     }
 
     fn resolve_audit_3di_seed_from_clusters(
@@ -1510,8 +2074,10 @@ pub(super) fn template_hit_composite_score(h: &P3dStructuralSearchHitDto) -> f32
     } else {
         1.0
     };
-    let bit_term = (h.bit_score.max(0.0) / 250.0).min(1.5);
-    (h.tm_score.max(0.05) * 2.0 + bit_term) * cov_factor * quality_bonus
+    let bit_term = (h.bit_score.max(0.0) / 300.0).min(1.0);
+    let seq_id_term = (f32::from(h.pct_id_1d) / 100.0) * 1.5;
+    let fold_quality = h.tm_score.max(h.lddt.unwrap_or(0.0)).max(0.05);
+    (fold_quality * 1.5 + bit_term + seq_id_term) * cov_factor * quality_bonus
 }
 
 /// Identifies 4-character experimental PDB stems (`template_id.len() == 4`) that appear across `>= 2` query chains

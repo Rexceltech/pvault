@@ -840,6 +840,10 @@ fn bench_vault_group_search_and_colabfold(c: &mut Criterion) {
         env_mode: ColabFoldEnvMode::IncludeEnvDb,
         ..cf_opts_primary
     };
+    let cf_opts_with_templates = ColabFoldSynthesisOptions {
+        template_mode: pvault_query::colabfold::ColabFoldTemplateMode::M8Only,
+        ..cf_opts_primary
+    };
 
     let mut cf_grp = c.benchmark_group("vg_colabfold_msa_synthesis");
     MeasurementTier::LargeCorpus.configure_group(&mut cf_grp, None);
@@ -855,6 +859,24 @@ fn bench_vault_group_search_and_colabfold(c: &mut Criterion) {
             black_box((bundle.uniref_a3m.len(), bundle.tarball_gz.len()))
         });
     });
+    if common::swissprot_p3d_path().exists() {
+        cf_grp.bench_function("u30_only_with_templates", |b| {
+            let svc = common::uniref30_service_with_3d();
+            b.iter(|| {
+                let bundle = svc
+                    .synthesize_colabfold_with_options(
+                        black_box(&fx.query_fasta),
+                        black_box(cf_opts_with_templates),
+                    )
+                    .expect("u30_only_with_templates synthesize_colabfold");
+                black_box((
+                    bundle.uniref_a3m.len(),
+                    bundle.pdb70_m8.len(),
+                    bundle.tarball_gz.len(),
+                ))
+            });
+        });
+    }
     cf_grp.bench_function("envdb_only", |b| {
         let grp = common::envdb_single_group();
         b.iter(|| {

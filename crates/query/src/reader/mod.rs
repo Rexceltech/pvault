@@ -6,6 +6,7 @@ pub mod epistasis_pool;
 pub mod export;
 pub mod lookup;
 pub mod motif_and_facet_search;
+pub(crate) mod pssm_p1d_templates;
 pub mod search;
 pub mod search_3di;
 pub mod tree;

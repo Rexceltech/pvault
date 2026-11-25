@@ -471,6 +471,61 @@ pub fn compute_local_pairwise_karlin_altschul_stats(
     }
 }
 
+/// Computes a provably lossless lower bound on the integer raw score required for
+/// [`compute_local_pairwise_karlin_altschul_stats`] to satisfy **both** `e_value <= max_e_value`
+/// and `bit_score >= min_bit_score_floor` (`INV-DP-SCORE-GATE-1`).
+///
+/// Uses conservative floor rounding on `raw_score` so floating-point precision boundaries never
+/// reject a borderline passing alignment.
+#[inline]
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    reason = "db_num_seqs is a continuous search space multiplier and clamped raw score fits in i32"
+)]
+pub fn min_local_pairwise_raw_score_for_e_value(
+    query_len: u16,
+    target_len: u16,
+    db_num_seqs: u64,
+    max_e_value: f64,
+    min_bit_score_floor: f64,
+    params: KarlinAltschulParams,
+) -> i32 {
+    if !(params.lambda.is_finite() && params.lambda > 0.0 && params.k.is_finite() && params.k > 0.0)
+    {
+        return 1;
+    }
+    let min_bits_from_ev = if max_e_value.is_finite() && max_e_value > 0.0 {
+        let m = f64::from(query_len.max(1));
+        let n = f64::from(target_len.max(1));
+        let n_seqs = (db_num_seqs.max(1)) as f64;
+        let eff_area = altschul_2001_effective_pairwise_area(m, n, params.k, params.h);
+        let ratio = (n_seqs * eff_area) / max_e_value;
+        if ratio.is_finite() && ratio > 1.0 {
+            ratio.log2()
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+    let floor_bits = if min_bit_score_floor.is_finite() && min_bit_score_floor > 0.0 {
+        min_bit_score_floor
+    } else {
+        0.0
+    };
+    let required_bits = min_bits_from_ev.max(floor_bits);
+    let raw_f64 = (required_bits * core::f64::consts::LN_2 + params.k.ln()) / params.lambda;
+    if !raw_f64.is_finite() || raw_f64 <= 1.0 {
+        1
+    } else if raw_f64 >= f64::from(i32::MAX) {
+        i32::MAX
+    } else {
+        (raw_f64.floor() as i32).max(1)
+    }
+}
+
 /// Solves the Altschul et al. (1997, 2001) / NCBI BLAST database-wide self-consistent edge-effect
 /// equation $H \ell = \ln\!\big(K (m - \ell)(N_{\text{db}} - N_{\text{seqs}} \ell)\big)$ on
 /// $\ell \in [0, L_{\max}]$, where $L_{\max}$ is the smaller root of
@@ -1068,5 +1123,43 @@ mod tests {
             compact_better_eval.cmp_best_first(long_worse_eval),
             Ordering::Less
         );
+    }
+
+    #[test]
+    fn min_local_pairwise_raw_score_for_e_value_is_provably_lossless() {
+        let params = super::KarlinAltschulParams::BLOSUM62_GAPPED;
+        for &q_len in &[16u16, 60, 150, 500, 2000] {
+            for &t_len in &[16u16, 80, 200, 800] {
+                for &db_num_seqs in &[1u64, 1_000, 1_305_729] {
+                    for &(max_ev, min_bits) in &[(1e-3, 25.0), (1e-4, 35.0), (1e-6, 25.0)] {
+                        let floor = super::min_local_pairwise_raw_score_for_e_value(
+                            q_len,
+                            t_len,
+                            db_num_seqs,
+                            max_ev,
+                            min_bits,
+                            params,
+                        );
+                        assert!(floor >= 1);
+                        if floor > 1 {
+                            let below = super::compute_local_pairwise_karlin_altschul_stats(
+                                floor - 1,
+                                q_len,
+                                t_len,
+                                db_num_seqs,
+                                params,
+                            );
+                            assert!(
+                                below.e_value > max_ev || f64::from(below.bit_score) < min_bits,
+                                "floor-1={} must fail gate for q={q_len} t={t_len} db={db_num_seqs} max_ev={max_ev} min_bits={min_bits}: got ev={} bits={}",
+                                floor - 1,
+                                below.e_value,
+                                below.bit_score
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }
