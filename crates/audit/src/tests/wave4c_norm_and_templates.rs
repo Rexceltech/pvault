@@ -423,7 +423,7 @@ fn wave4c_req1_mixed_tag_sp_permutation_invariance() {
 
     assert!(
         rep_ab
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.chain_id == Some(2)
                 && d.code.as_str() == "MISORDERED_TAG_BEFORE_SIGNAL_PEPTIDE"),
@@ -431,7 +431,7 @@ fn wave4c_req1_mixed_tag_sp_permutation_invariance() {
     );
     assert!(
         rep_ba
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.chain_id == Some(1)
                 && d.code.as_str() == "MISORDERED_TAG_BEFORE_SIGNAL_PEPTIDE"),
@@ -590,7 +590,7 @@ fn wave4c_req1_heterogeneous_batch_warning_threshold() {
     q_hetero.batch_construct_seqs = Some(&hetero_batch);
     let rep_hetero = svc.audit_construct(&q_hetero).expect("hetero audit");
     assert!(
-        rep_hetero.diagnostics.iter().any(|d| {
+        rep_hetero.all_diagnostics().iter().any(|d| {
             d.code.as_str() == "BATCH_HETEROGENEOUS_FAMILIES_WARN"
                 && d.severity == ConstructDiagnosticSeverity::Warning
                 && d.chain_id.is_none()
@@ -610,7 +610,7 @@ fn wave4c_req1_heterogeneous_batch_warning_threshold() {
     let rep_hom = svc.audit_construct(&q_hom).expect("mostly homolog audit");
     assert!(
         !rep_hom
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "BATCH_HETEROGENEOUS_FAMILIES_WARN"),
         "1/3 outlier batch must NOT emit BATCH_HETEROGENEOUS_FAMILIES_WARN"
@@ -679,6 +679,7 @@ fn wave4c_req2_unified_template_catalog_monomer_multimer_and_coverage_pct() {
     let rep_mono = crate::AuditSvc(&svc_mono)
         .build_construct_audit_report_core(crate::AuditCoreRequest {
             prepared: &prepared_mono,
+            extra_input_issues: &[],
             primary_clusters: &search_mono.clusters,
             exact_member_anchors: &search_mono.exact_member_anchors,
             primary_bundles: &[],
@@ -806,6 +807,7 @@ fn wave4c_req2_unified_template_catalog_multimer_1n8z_permutation_invariance() {
         let rep = crate::AuditSvc(&svc_multi)
             .build_construct_audit_report_core(crate::AuditCoreRequest {
                 prepared: &prepared,
+                extra_input_issues: &[],
                 primary_clusters: &search.clusters,
                 exact_member_anchors: &search.exact_member_anchors,
                 primary_bundles: &[],
@@ -974,13 +976,13 @@ fn wave4c_req3_poly_ala_cryo_em_guard_and_true_negatives() {
     assert!(rep_a200.cofactors.is_empty() && rep_a200.chains[0].cofactors.is_empty());
     assert!(
         !rep_a200
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "PDB_ALREADY_SOLVED"
                 || d.code.as_str() == "TERMINAL_BOUNDARY_CAP"),
         "A*200 must emit neither PDB_ALREADY_SOLVED nor TERMINAL_BOUNDARY_CAP (got {:?})",
         rep_a200
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .map(|d| &d.code)
             .collect::<Vec<_>>()
@@ -1198,6 +1200,7 @@ fn wave4c_r1_heteromer_separate_monomer_hits_still_discovers_cocomplex_1n8z() {
     let rep = crate::AuditSvc(&svc)
         .build_construct_audit_report_core(crate::AuditCoreRequest {
             prepared: &prepared,
+            extra_input_issues: &[],
             primary_clusters: &search.clusters,
             exact_member_anchors: &search.exact_member_anchors,
             primary_bundles: &[],
@@ -1338,6 +1341,7 @@ fn wave4c_r1_afdb_primary_monomer_with_homolog_hit_promotes_catalog_pdb() {
     let rep = crate::AuditSvc(&svc)
         .build_construct_audit_report_core(crate::AuditCoreRequest {
             prepared: &prepared,
+            extra_input_issues: &[],
             primary_clusters: &search.clusters,
             exact_member_anchors: &search.exact_member_anchors,
             primary_bundles: &[],
@@ -1489,6 +1493,7 @@ fn wave4c_r2_homodimer_and_close_paralog_monomer_hit_still_discover_dimers() {
         let rep = crate::AuditSvc(&svc)
             .build_construct_audit_report_core(crate::AuditCoreRequest {
                 prepared: &prepared,
+                extra_input_issues: &[],
                 primary_clusters: &search.clusters,
                 exact_member_anchors: &search.exact_member_anchors,
                 primary_bundles: &[],
@@ -1541,6 +1546,7 @@ fn run_core_audit_with_hits(
     crate::AuditSvc(svc)
         .build_construct_audit_report_core(crate::AuditCoreRequest {
             prepared: &prepared,
+            extra_input_issues: &[],
             primary_clusters: &search.clusters,
             exact_member_anchors: &search.exact_member_anchors,
             primary_bundles: &[],

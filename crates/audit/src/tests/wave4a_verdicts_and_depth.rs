@@ -278,11 +278,11 @@ fn wave4a_req1_band1_parent_anchor_destabilizing_verdict_and_zero_wt_fp() {
     );
     assert!(
         !rep_wt
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "EVOLUTIONARY_FITNESS_DESTABILIZING"),
         "Exact WT member must never trigger EVOLUTIONARY_FITNESS_DESTABILIZING: {:?}",
-        rep_wt.diagnostics
+        rep_wt.all_diagnostics()
     );
 
     // 2. Core-destroyed GFP mutant (W43D + Y51D at ultraconserved sites): Band-1 anchors to
@@ -311,20 +311,20 @@ fn wave4a_req1_band1_parent_anchor_destabilizing_verdict_and_zero_wt_fp() {
         Some(MutationalEffectClass::Destabilizing)
     );
     assert!(
-        rep_dest.diagnostics.iter().any(|d| {
+        rep_dest.all_diagnostics().iter().any(|d| {
             d.code.as_str() == "EVOLUTIONARY_FITNESS_DESTABILIZING"
                 && d.severity == ConstructDiagnosticSeverity::Warning
         }),
         "Expected EVOLUTIONARY_FITNESS_DESTABILIZING warning: {:?}",
-        rep_dest.diagnostics
+        rep_dest.all_diagnostics()
     );
     assert!(
         !rep_dest
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "CLADE_CONSERVATION_PASS"),
         "Destabilizing mutant must NEVER emit CLADE_CONSERVATION_PASS: {:?}",
-        rep_dest.diagnostics
+        rep_dest.all_diagnostics()
     );
     assert_ne!(ch_dest.status, ConstructPreFlightStatus::Pass);
 }
@@ -406,11 +406,11 @@ fn wave4a_req1_radical_buried_core_3d_escalation_and_unmutated_parent_guard() {
         .expect("benign audit");
     assert!(
         !rep_benign
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "EVOLUTIONARY_FITNESS_DESTABILIZING"),
         "Unmutated buried site (construct==parent!=centroid) must not false-positive: {:?}",
-        rep_benign.diagnostics
+        rep_benign.all_diagnostics()
     );
 
     // 2. Radical buried-core mutation (I -> D at `core_mut_col`, aa_freq == 0.0, ΔΔE <= -4.0)
@@ -422,12 +422,12 @@ fn wave4a_req1_radical_buried_core_3d_escalation_and_unmutated_parent_guard() {
         .audit_construct(&ConstructAuditQuery::new(&rad_fasta))
         .expect("radical core audit");
     assert!(
-        rep_rad.diagnostics.iter().any(|d| {
+        rep_rad.all_diagnostics().iter().any(|d| {
             d.code.as_str() == "EVOLUTIONARY_FITNESS_DESTABILIZING"
                 && d.severity == ConstructDiagnosticSeverity::Warning
         }),
         "Radical buried-core substitution (I->D) must escalate at Neff >= 5: {:?}",
-        rep_rad.diagnostics
+        rep_rad.all_diagnostics()
     );
 }
 
@@ -437,7 +437,7 @@ fn wave4a_req1_natural_ortholog_drift_omits_negative_delta_e_in_pass() {
     let wt_str = std::str::from_utf8(&wt_bytes).unwrap();
     let mut ch_drift = make_minimal_chain_dto(&parse_res(wt_str));
     ch_drift.homolog_count = 60;
-    ch_drift.neff = 30.0;
+    ch_drift.neff = Some(30.0);
     let drift_summary = ConstructFitnessSummary {
         mutated_positions: 4,
         delta_e_indep: -5.2,
@@ -573,7 +573,7 @@ fn wave4a_req1_src_human_splice_indel_and_inv_w4a_1_conservation() {
     assert!(fit.delta_e_total.abs() < 1e-4);
     assert_eq!(fit.effect_class, Some(MutationalEffectClass::NearlyNeutral));
     assert!(
-        !rep.diagnostics
+        !rep.all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "EVOLUTIONARY_FITNESS_DESTABILIZING")
     );
@@ -610,7 +610,7 @@ fn wave4a_req2_domak_3d_bisected_globular_domain_and_controls() {
     // Diagnostic emission: TRUNCATED_GLOBULAR_DOMAIN (Warning) + suppresses CLADE_CONSERVATION_PASS.
     let mut ch_half = make_minimal_chain_dto(half_seq);
     ch_half.homolog_count = 40;
-    ch_half.neff = 20.0;
+    ch_half.neff = Some(20.0);
     let clean_clade = CladeEvalOutcome::Evaluated {
         cluster_homologs: 40,
         aligned_homologs: 40,

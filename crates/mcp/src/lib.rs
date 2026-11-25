@@ -17,9 +17,14 @@ pub mod protocol;
 pub mod resources;
 pub mod tools;
 
-pub use compaction::{MAX_MCP_RESPONSE_BYTES, MAX_MCP_TOOLS_LIST_BYTES, ToolEnvelopeMode};
+pub use compaction::{
+    MAX_MCP_AUDIT_SUMMARY_BYTES, MAX_MCP_CONSTRUCT_AUDIT_BYTES, MAX_MCP_RESPONSE_BYTES,
+    MAX_MCP_TOOLS_LIST_BYTES, ToolEnvelopeMode,
+};
 pub use handle_store::{
-    HandleStoreStats, MAX_ACTIVE_HANDLES, ResultSetEntry, ResultSetHandleId, ResultSetStore,
+    AuditHandlePolicy, AuditReportHandleId, AuditReportStore, HandleStoreStats,
+    MAX_ACTIVE_AUDIT_HANDLES, MAX_ACTIVE_HANDLES, MAX_TOTAL_AUDIT_HANDLE_BYTES, ResultSetEntry,
+    ResultSetHandleId, ResultSetStore, StoredAuditReport,
 };
 pub use protocol::{
     JsonRpcError, JsonRpcRequest, JsonRpcResponse, McpDispatchOutcome, McpProtocolVersion,
@@ -76,6 +81,8 @@ pub struct McpServer<S: VaultStorage> {
     pub(crate) catalog: pvault_query::service::VaultCatalog<S>,
     pub(crate) artifact_transport: ArtifactTransport,
     pub(crate) handles: ResultSetStore,
+    pub(crate) audit_handles: AuditReportStore,
+    pub(crate) audit_handle_policy: AuditHandlePolicy,
 }
 
 impl<S: VaultStorage> McpServer<S> {
@@ -108,6 +115,8 @@ impl<S: VaultStorage> McpServer<S> {
             catalog,
             artifact_transport: ArtifactTransport::LocalFilesystem,
             handles: ResultSetStore::new(),
+            audit_handles: AuditReportStore::new(),
+            audit_handle_policy: AuditHandlePolicy::Enabled,
         }
     }
 
@@ -229,11 +238,42 @@ impl<S: VaultStorage> McpServer<S> {
         self
     }
 
-    /// Returns a snapshot of active `ResultSetHandleId` count and total byte usage in this session.
+    /// Overrides the per-session `AuditReportStore` (`@a_xxxx`) handle count and byte ceilings
+    /// (`INV-MCP-AUDIT-HANDLE-ISOLATION-5`).
+    #[must_use]
+    pub fn with_audit_handle_limits(
+        mut self,
+        max_handles: ItemCountCeiling,
+        max_bytes: ByteBudget,
+    ) -> Self {
+        self.audit_handles = AuditReportStore::with_limits(max_handles, max_bytes);
+        self
+    }
+
+    /// Sets the session's [`AuditHandlePolicy`] (`Enabled` for `stdio` and stateful HTTP sessions;
+    /// `Disabled` for HTTP `Ephemeral` and `StatelessDefault` sessions).
+    #[must_use]
+    pub const fn with_audit_handle_policy(mut self, policy: AuditHandlePolicy) -> Self {
+        self.audit_handle_policy = policy;
+        self
+    }
+
+    /// Updates the session's [`AuditHandlePolicy`] in place.
+    pub const fn set_audit_handle_policy(&mut self, policy: AuditHandlePolicy) {
+        self.audit_handle_policy = policy;
+    }
+
+    /// Returns a combined snapshot of active handle count and total byte usage across both
+    /// `ResultSetStore` (`@h_xxxx`) and `AuditReportStore` (`@a_xxxx`) (`INV-MCP-LOCK-ORDER`).
     #[inline]
     #[must_use]
     pub fn handle_store_stats(&self) -> HandleStoreStats {
-        self.handles.stats()
+        let rs = self.handles.stats();
+        let au = self.audit_handles.stats();
+        HandleStoreStats {
+            active_handles: rs.active_handles.saturating_add(au.active_handles),
+            total_bytes: rs.total_bytes.saturating_add(au.total_bytes),
+        }
     }
 
     /// Returns the configured default vault name.
@@ -542,6 +582,18 @@ impl<S: VaultStorage> McpServer<S> {
         )
     }
 
+    fn jsonrpc_ok_inclusive(id: Value, result: Value, max_bytes: usize) -> anyhow::Result<String> {
+        compaction::enforce_inclusive_frame_budget(
+            JsonRpcResponse {
+                jsonrpc: "2.0".to_string(),
+                id,
+                result: Some(result),
+                error: None,
+            },
+            max_bytes,
+        )
+    }
+
     fn jsonrpc_err(id: Value, code: i32, message: impl Into<String>) -> anyhow::Result<String> {
         compaction::enforce_frame_budget(
             JsonRpcResponse {
@@ -567,17 +619,54 @@ impl<S: VaultStorage> McpServer<S> {
             .cloned()
             .unwrap_or_else(|| json!({}));
 
+        if tool_name == "pvault_evaluate_construct" {
+            return match self.tool_evaluate_construct_wire_for_id(&args, &id) {
+                Ok(audit_payload) => {
+                    let max_bytes = audit_payload.max_envelope_bytes();
+                    let mut val = audit_payload.into_value();
+                    compaction::normalize_mcp_json_floats(&mut val);
+                    match compaction::wrap_lossless_tool_call_response(id.clone(), val, max_bytes)?
+                    {
+                        Some(frame) => Ok(frame),
+                        None => Self::jsonrpc_err(
+                            id,
+                            -32000,
+                            format!(
+                                "Construct audit response exceeded MCP wire budget ({max_bytes} B)"
+                            ),
+                        ),
+                    }
+                }
+                Err(e) => Self::jsonrpc_err(id, -32000, e.to_string()),
+            };
+        }
+
         match self.call_tool_for_id(tool_name, &args, &id) {
             Ok(tool_payload) => compaction::fit_tool_call_response(id, tool_payload),
             Err(e) => Self::jsonrpc_err(id, -32000, e.to_string()),
         }
     }
 
-    fn handle_resources_read(id: Value, params: &Value) -> anyhow::Result<String> {
+    fn handle_resources_read(&mut self, id: Value, params: &Value) -> anyhow::Result<String> {
         let uri = params
             .get("uri")
             .and_then(Value::as_str)
             .unwrap_or_default();
+        if resources::is_audit_resource_uri(uri) {
+            if self.audit_handle_policy != AuditHandlePolicy::Enabled {
+                return Self::jsonrpc_err(
+                    id,
+                    -32602,
+                    "Audit report drill-down handles (@a_xxxx) require a stateful MCP session (provide Mcp-Session-Id on HTTP MCP or use download_url)",
+                );
+            }
+            return match resources::read_audit_resource_payload(&mut self.audit_handles, uri) {
+                Ok(payload) => {
+                    Self::jsonrpc_ok_inclusive(id, payload, MAX_MCP_CONSTRUCT_AUDIT_BYTES)
+                }
+                Err(e) => Self::jsonrpc_err(id, -32602, e.to_string()),
+            };
+        }
         match read_resource_payload(uri) {
             Ok(payload) => Self::jsonrpc_ok(id, payload, MAX_MCP_RESPONSE_BYTES),
             Err(e) => Self::jsonrpc_err(id, -32602, e.to_string()),
@@ -629,7 +718,7 @@ impl<S: VaultStorage> McpServer<S> {
                 list_resource_templates_payload(),
                 MAX_MCP_RESPONSE_BYTES,
             ),
-            "resources/read" => Self::handle_resources_read(req.id, &req.params),
+            "resources/read" => self.handle_resources_read(req.id, &req.params),
             other => Self::jsonrpc_err(req.id, -32601, format!("Unsupported MCP method: {other}")),
         }
     }

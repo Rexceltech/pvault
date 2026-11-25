@@ -69,7 +69,7 @@ fn test_wave1_mcp_dms_coordinate_frame_parity() -> anyhow::Result<()> {
             }
         }),
     })?;
-    assert!(raw_tagged_dms.len() < MAX_MCP_RESPONSE_BYTES);
+    assert!(raw_tagged_dms.len() <= pvault_mcp::MAX_MCP_CONSTRUCT_AUDIT_BYTES);
     let tagged_dms_val = server.call_tool(
         "pvault_evaluate_construct",
         &json!({
@@ -792,13 +792,11 @@ fn test_wave_a2_unique_filtered_member_seed_unanchored_dms_and_domain_vault_isol
     assert_eq!(fit["effect_class"], "nearly_neutral");
     assert_eq!(chain0["epistasis_gating_mode"], "apc_background_corrected");
     assert!(
-        !sc["diagnostics"]
-            .as_array()
-            .unwrap()
+        !sc["issues"].as_array().is_some_and(|arr| arr
             .iter()
-            .any(|d| d["code"] == "EVOLUTIONARY_FITNESS_DESTABILIZING"),
+            .any(|d| d["code"] == "EVOLUTIONARY_FITNESS_DESTABILIZING")),
         "exact WT member must never emit destabilizing warning: {:?}",
-        sc["diagnostics"]
+        sc["issues"]
     );
 
     // 3. Full active clade homolog background (`homolog_count == 3`, `neff > 1.0`, NOT N=1 degeneracy!)

@@ -8,14 +8,23 @@
 use crate::protocol::JsonRpcResponse;
 use serde_json::{Map, Value, json};
 
-/// Hard upper bound on any runtime MCP JSON-RPC response (`tools/call`, `initialize`, `ping`, errors).
+/// Hard upper bound on runtime MCP JSON-RPC responses for all standard tools (`< 16,384 B`, `INV-5.1`).
 pub const MAX_MCP_RESPONSE_BYTES: usize = 16_384;
+
+/// Inclusive lossless inline cutoff for `pvault_evaluate_construct` and `pvault://audit/*`
+/// `resources/read` (`<= 24,576 B` / 24 KiB, `INV-MCP-AUDIT-24K-LOSSLESS-4`).
+pub const MAX_MCP_CONSTRUCT_AUDIT_BYTES: usize = 24_576;
+
+/// Strict upper bound on `McpAuditExecutiveSummaryResponse` emitted when a construct audit spills
+/// or `detail == "summary"` (`< 8,192 B` / 8 KiB, `INV-MCP-AUDIT-24K-LOSSLESS-4`).
+pub const MAX_MCP_AUDIT_SUMMARY_BYTES: usize = 8_192;
 
 /// Static schema discovery ceiling for `tools/list` (`16 KiB`, `INV-MCP-SURFACE-8`) so all 8 tools
 /// carry explicit JSON Schema parameter types and self-contained usage descriptions.
 pub const MAX_MCP_TOOLS_LIST_BYTES: usize = 16_384;
 
-/// Ordered list of preview array keys eligible for progressive tail trimming in Stage B.
+/// Ordered list of preview array keys eligible for progressive tail trimming in Stage B
+/// (non-construct-audit tools only; `pvault_evaluate_construct` uses lossless `24 KiB` framing).
 const TRIMMABLE_PREVIEW_ARRAY_KEYS: &[&str] = &[
     "records",
     "clusters",
@@ -30,11 +39,6 @@ const TRIMMABLE_PREVIEW_ARRAY_KEYS: &[&str] = &[
     "sample_members",
     "pair_distances",
     "polymer_gap_runs",
-    "batch_leaderboard",
-    "diagnostics",
-    "shared_pdb_assemblies",
-    "top_single_mutants",
-    "top_double_mutants",
 ];
 
 /// Closed ADT describing the envelope representation for a `tools/call` result.
@@ -208,10 +212,47 @@ pub fn fit_tool_call_response(id: Value, mut tool_payload: Value) -> anyhow::Res
     build_irreducible_truncated_response(id, single_str.len(), MAX_MCP_RESPONSE_BYTES)
 }
 
-/// Enforces `max_bytes` on a non-`tools/call` JSON-RPC response (`initialize`, `ping`, `tools/list`, or errors).
+/// Wraps a `tools/call` payload **losslessly** within an inclusive `<= max_bytes` frame budget
+/// (`INV-MCP-AUDIT-24K-LOSSLESS-4`): tries `DualContentAndStructured` first, then `TextContentOnly`
+/// to avoid the 2x envelope tax, and returns `Ok(None)` if it still exceeds `max_bytes` without
+/// ever silently trimming fields or popping array elements.
+pub fn wrap_lossless_tool_call_response(
+    id: Value,
+    mut tool_payload: Value,
+    max_bytes: usize,
+) -> anyhow::Result<Option<String>> {
+    normalize_mcp_json_floats(&mut tool_payload);
+    let dual_resp =
+        ToolEnvelopeMode::DualContentAndStructured.wrap_tool_payload(id.clone(), &tool_payload)?;
+    let dual_str = serde_json::to_string(&dual_resp)?;
+    if dual_str.len() <= max_bytes {
+        return Ok(Some(dual_str));
+    }
+    let single_resp = ToolEnvelopeMode::TextContentOnly.wrap_tool_payload(id, &tool_payload)?;
+    let single_str = serde_json::to_string(&single_resp)?;
+    if single_str.len() <= max_bytes {
+        return Ok(Some(single_str));
+    }
+    Ok(None)
+}
+
+/// Enforces `< max_bytes` on a non-`tools/call` JSON-RPC response (`initialize`, `ping`, `tools/list`, or errors).
 pub fn enforce_frame_budget(resp: JsonRpcResponse, max_bytes: usize) -> anyhow::Result<String> {
     let serialized = serde_json::to_string(&resp)?;
     if serialized.len() < max_bytes {
+        return Ok(serialized);
+    }
+    build_irreducible_truncated_response(resp.id, serialized.len(), max_bytes)
+}
+
+/// Enforces an inclusive `<= max_bytes` frame budget (used for `pvault://audit/*` `resources/read`
+/// under `MAX_MCP_CONSTRUCT_AUDIT_BYTES = 24,576 B`).
+pub fn enforce_inclusive_frame_budget(
+    resp: JsonRpcResponse,
+    max_bytes: usize,
+) -> anyhow::Result<String> {
+    let serialized = serde_json::to_string(&resp)?;
+    if serialized.len() <= max_bytes {
         return Ok(serialized);
     }
     build_irreducible_truncated_response(resp.id, serialized.len(), max_bytes)
@@ -244,22 +285,12 @@ const NESTED_TRIMMABLE_PREVIEW_ARRAYS: &[(&str, &str)] = &[
     ("spatial_conservation", "disulfide_pairs"),
     ("spatial_conservation", "exposed_free_cysteines"),
     ("epistasis", "top_couplings"),
-    ("dms_window", "top_double_mutants"),
-    ("dms_window", "top_single_mutants"),
-];
-
-const CHAIN_ELEMENT_TRIMMABLE_ARRAYS: &[&str] = &[
-    "recommended_variants",
-    "backup_orthologs",
-    "violations",
-    "inter_domain_linkers",
 ];
 
 #[derive(Copy, Clone)]
 enum TrimmableArrayTarget {
     TopLevel(&'static str),
     Nested(&'static str, &'static str),
-    ChainElement(usize, &'static str),
 }
 
 fn pop_one_from_largest_preview_array(tool_payload: &mut Value) -> Option<(&'static str, usize)> {
@@ -295,38 +326,12 @@ fn pop_one_from_largest_preview_array(tool_payload: &mut Value) -> Option<(&'sta
         && let Some(arr_len) = obj.get("chains").and_then(Value::as_array).map(Vec::len)
         && arr_len > best_len
     {
-        best_len = arr_len;
         best_target = Some(TrimmableArrayTarget::TopLevel("chains"));
-    }
-
-    if !is_paginated_structures && let Some(chains) = obj.get("chains").and_then(Value::as_array) {
-        for (idx, chain_val) in chains.iter().enumerate() {
-            for &child_key in CHAIN_ELEMENT_TRIMMABLE_ARRAYS {
-                if let Some(arr_len) = chain_val
-                    .get(child_key)
-                    .and_then(Value::as_array)
-                    .map(Vec::len)
-                    && arr_len > best_len
-                {
-                    best_len = arr_len;
-                    best_target = Some(TrimmableArrayTarget::ChainElement(idx, child_key));
-                }
-            }
-        }
-        if best_target.is_none() && chains.len() > 1 {
-            best_target = Some(TrimmableArrayTarget::TopLevel("chains"));
-        }
     }
 
     match best_target? {
         TrimmableArrayTarget::TopLevel(key) => {
-            if key == "chains" && !is_paginated_structures && !obj.contains_key("chain_count") {
-                let n = obj
-                    .get("chains")
-                    .and_then(Value::as_array)
-                    .map_or(0, Vec::len);
-                obj.insert("chain_count".to_owned(), json!(n));
-            } else if key == "polymer_gap_runs" && !obj.contains_key("polymer_gap_run_count") {
+            if key == "polymer_gap_runs" && !obj.contains_key("polymer_gap_run_count") {
                 let n = obj
                     .get("polymer_gap_runs")
                     .and_then(Value::as_array)
@@ -342,17 +347,6 @@ fn pop_one_from_largest_preview_array(tool_payload: &mut Value) -> Option<(&'sta
                 .get_mut(parent_key)
                 .and_then(Value::as_object_mut)
                 .and_then(|p| p.get_mut(child_key))
-                .and_then(Value::as_array_mut)?;
-            arr.pop();
-            Some((child_key, arr.len()))
-        }
-        TrimmableArrayTarget::ChainElement(idx, child_key) => {
-            let arr = obj
-                .get_mut("chains")
-                .and_then(Value::as_array_mut)
-                .and_then(|chains| chains.get_mut(idx))
-                .and_then(Value::as_object_mut)
-                .and_then(|c| c.get_mut(child_key))
                 .and_then(Value::as_array_mut)?;
             arr.pop();
             Some((child_key, arr.len()))
@@ -615,29 +609,43 @@ mod tests {
         assert_eq!(inner["next_offset"].as_u64(), Some(10 + rem as u64));
         assert!(inner.get("chain_count").is_none());
 
-        // 2. Construct Audit payload (`matched_chain_count` absent) preserves INV-AUDIT-PARITY-3:
-        //    trims CHAIN_ELEMENT_TRIMMABLE_ARRAYS before dropping chains, retains >= 1 chain,
-        //    and emits zero pagination fields.
+        // 2. Construct Audit uses `wrap_lossless_tool_call_response` (`INV-MCP-AUDIT-24K-LOSSLESS-4`):
+        //    returns untouched frame when `<= MAX_MCP_CONSTRUCT_AUDIT_BYTES` and `None` (zero silent
+        //    trimming!) when oversized so `construct_wire.rs` spills to Executive Summary + handle.
         let violations: Vec<Value> = (0..40u32)
             .map(|i| json!({ "code": format!("V{i}"), "detail": "Y".repeat(320) }))
             .collect();
-        let audit_payload = json!({
-            "status": "WARN",
+        let oversized_audit = json!({
+            "status": "warning",
             "chains": [
                 { "chain_id": 1, "violations": violations.clone() },
                 { "chain_id": 2, "violations": violations }
             ]
         });
-        let audit_frame = fit_tool_call_response(json!(8), audit_payload).expect("fit audit");
-        assert!(audit_frame.len() < MAX_MCP_RESPONSE_BYTES);
-        let audit_json: Value = serde_json::from_str(&audit_frame).expect("parse audit frame");
-        let audit_text = audit_json["result"]["content"][0]["text"]
-            .as_str()
-            .expect("audit text");
-        let audit_inner: Value = serde_json::from_str(audit_text).expect("parse audit inner");
-        assert_eq!(audit_inner["chains"].as_array().map(Vec::len), Some(2));
-        assert!(audit_inner.get("returned_count").is_none());
-        assert!(audit_inner.get("next_offset").is_none());
+        assert!(
+            wrap_lossless_tool_call_response(
+                json!(8),
+                oversized_audit,
+                MAX_MCP_CONSTRUCT_AUDIT_BYTES
+            )
+            .expect("wrap lossless")
+            .is_none(),
+            "Oversized audit > 24 KiB must return None instead of silently trimming violations"
+        );
+        let small_audit = json!({
+            "status": "pass",
+            "chains": [{ "chain_id": 1, "header": "WT", "seq_len": 120, "status": "pass" }]
+        });
+        let small_frame = wrap_lossless_tool_call_response(
+            json!(9),
+            small_audit.clone(),
+            MAX_MCP_CONSTRUCT_AUDIT_BYTES,
+        )
+        .expect("wrap small")
+        .expect("small audit fits untouched <= 24 KiB");
+        assert!(small_frame.len() <= MAX_MCP_CONSTRUCT_AUDIT_BYTES);
+        let small_parsed: Value = serde_json::from_str(&small_frame).expect("parse small frame");
+        assert_eq!(small_parsed["result"]["structuredContent"], small_audit);
     }
 
     #[test]

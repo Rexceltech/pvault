@@ -151,6 +151,111 @@ macro_rules! impl_str_backed_enum_traits {
     };
 }
 
+/// Detail verbosity tier controlling Construct Audit wire projection across all 4 surfaces
+/// (`INV-AUDIT-WIRE-NORM-1`). Niche-optimized (`size_of::<Option<AuditDetailLevel>>() == 1`).
+#[repr(u8)]
+#[derive(
+    Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum AuditDetailLevel {
+    /// Executive overview omitting heavy per-chain sub-audits, raw sequences, and titration curves.
+    Summary = 1,
+    /// Full normalized actionable audit omitting raw variant/ortholog sequences, curves (unless
+    /// requested), and clean-default sub-audit boilerplate.
+    #[default]
+    Standard = 2,
+    /// Complete lossless audit including variant `sequence`/`fasta_snippet`, backup ortholog
+    /// `sequence`, full `mature_n_degron`, and 17-point titration curves (unless disabled).
+    Full = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<AuditDetailLevel>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<AuditDetailLevel>>() == 1);
+
+impl AuditDetailLevel {
+    /// Returns the canonical lowercase `snake_case` wire string for this detail tier.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Summary => "summary",
+            Self::Standard => "standard",
+            Self::Full => "full",
+        }
+    }
+
+    /// Parses a canonical wire string token into an [`AuditDetailLevel`].
+    #[inline]
+    #[must_use]
+    pub fn from_str_token(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "summary" => Some(Self::Summary),
+            "standard" => Some(Self::Standard),
+            "full" => Some(Self::Full),
+            _ => None,
+        }
+    }
+}
+
+impl_str_backed_enum_traits!(AuditDetailLevel);
+
+/// Actionable issue severity emitted in [`ConstructAuditReportDto::issues`] and
+/// [`PostCropDeltaDto::issues`], making `Pass` and `Skipped` structurally unrepresentable inside
+/// `issues[]` (`INV-AUDIT-CHECKS-ISSUES-2`, `size_of::<Option<AuditIssueSeverity>>() == 1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum AuditIssueSeverity {
+    Info = 1,
+    Warning = 2,
+    Error = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<AuditIssueSeverity>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<AuditIssueSeverity>>() == 1);
+
+impl AuditIssueSeverity {
+    /// Returns the canonical lowercase `snake_case` wire string for this issue severity.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Info => "info",
+            Self::Warning => "warning",
+            Self::Error => "error",
+        }
+    }
+
+    /// Converts an internal [`ConstructDiagnosticSeverity`] to an [`AuditIssueSeverity`],
+    /// returning `None` for `Pass` and `Skipped` (which route to [`AuditChecksSummaryDto`]).
+    #[inline]
+    #[must_use]
+    pub const fn from_diagnostic_severity(sev: ConstructDiagnosticSeverity) -> Option<Self> {
+        match sev {
+            ConstructDiagnosticSeverity::Info => Some(Self::Info),
+            ConstructDiagnosticSeverity::Warning => Some(Self::Warning),
+            ConstructDiagnosticSeverity::Error => Some(Self::Error),
+            ConstructDiagnosticSeverity::Pass | ConstructDiagnosticSeverity::Skipped => None,
+        }
+    }
+
+    /// Upcasts to [`ConstructDiagnosticSeverity`] for internal engine emitters.
+    #[inline]
+    #[must_use]
+    pub const fn into_diagnostic_severity(self) -> ConstructDiagnosticSeverity {
+        match self {
+            Self::Info => ConstructDiagnosticSeverity::Info,
+            Self::Warning => ConstructDiagnosticSeverity::Warning,
+            Self::Error => ConstructDiagnosticSeverity::Error,
+        }
+    }
+}
+
+impl_str_backed_enum_traits!(AuditIssueSeverity);
+
 /// Soluble, zero-TM backup ortholog candidate from the same sequence cluster for one-click construct rescue.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -162,11 +267,32 @@ pub struct OrthologBackupDto {
     pub pct_id_to_centroid: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pct_id_to_query: Option<u8>,
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub tm_helices: u8,
     pub gravy: f32,
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub cys_count: u16,
     pub aliphatic_index: f32,
-    pub sequence: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence: Option<String>,
+}
+
+#[inline]
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if predicate requires &T signature"
+)]
+const fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+#[inline]
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if predicate requires &T signature"
+)]
+const fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
 }
 
 #[inline]
@@ -175,6 +301,15 @@ pub struct OrthologBackupDto {
     reason = "serde skip_serializing_if predicate requires &T signature"
 )]
 const fn is_zero_u16(v: &u16) -> bool {
+    *v == 0
+}
+
+#[inline]
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if predicate requires &T signature"
+)]
+const fn is_zero_usize(v: &usize) -> bool {
     *v == 0
 }
 
@@ -205,20 +340,23 @@ pub struct ChainSurfaceAuditDto {
     pub max_sap_8a: f32,
     #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub folded_surface_residues_count: u16,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disulfide_pairs: Vec<pvault_3d::DisulfideCysPairDto>,
     #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub disulfide_pairs_total_count: u16,
     #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub interchain_disulfide_cysteines_count: u16,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exposed_free_cysteines: Vec<pvault_3d::ExposedFreeCysDto>,
     #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub exposed_free_cysteines_total_count: u16,
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub buried_free_cysteines_count: u16,
     #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub metal_coordinated_cysteines_count: u16,
     #[serde(skip)]
     pub metal_coordinated_residues: Vec<ConstructPos1>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub protected_interface_residues_count: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template_accession: Option<String>,
@@ -350,7 +488,9 @@ pub struct SynthesizedConstructVariantDto {
     /// construct); omitted when equal to `crop_span` (`P1-3`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mature_span: Option<ConstructSpan1>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mutations_applied: Vec<VariantMutationDto>,
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub mutation_count: u16,
     pub predicted_delta_sap_8a: f32,
     pub mw_da: f32,
@@ -358,9 +498,12 @@ pub struct SynthesizedConstructVariantDto {
     pub net_charge_ph74: f32,
     pub gravy: f32,
     pub delta_gravy: f32,
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub remaining_exposed_free_cys: u8,
-    pub sequence: String,
-    pub fasta_snippet: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fasta_snippet: Option<String>,
 }
 
 impl ChainViabilityDto {
@@ -454,7 +597,7 @@ impl ConstructDefectKind {
 
 impl_str_backed_enum_traits!(ConstructDefectKind);
 
-/// One-click remediation action kind emitted on [`ConstructDiagnosticItemDto`].
+/// One-click remediation action kind emitted on [`AuditIssueDto`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -511,7 +654,7 @@ pub struct ConstructColumnViolationDto {
     pub conserved_residue: String,
     pub shannon_entropy_bits: f32,
     pub clade_occupancy: f32,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub in_cofactor_contact: bool,
     pub defect_kind: ConstructDefectKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -563,49 +706,73 @@ pub struct ChainViabilityDto {
     pub identical_to_chain_id: Option<u32>,
     pub header: String,
     pub seq_len: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matched_accession: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matched_seq_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cluster_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub family_name: Option<String>,
-    pub neff: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub neff: Option<f32>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub homolog_count: usize,
+    #[serde(default, skip_serializing_if = "is_false")]
     pub has_signal_peptide: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signal_peptide_provenance: Option<pvault_core::biophysics::SignalPeptideProvenance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signal_peptide_cleavage_pos: Option<ConstructPos1>,
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub tm_helices: u8,
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub coiled_coils: u8,
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub longest_idr: u16,
-    pub max_hydro_19: f32,
-    pub gravy: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_hydro_19: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gravy: Option<f32>,
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub cys_count: u16,
-    pub aliphatic_index: f32,
-    pub net_charge_ph74: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aliphatic_index: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_charge_ph74: Option<f32>,
     /// Hebditch et al. (2017) *Bioinformatics* `Protein-Sol` scaled *E. coli* cytosolic solubility
     /// score (`0.0..=1.0`, population average `0.45`), populated strictly under
     /// [`ConstructCompartmentIntent::Cytosolic`] when the mature polypeptide has `>= 20` residues.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protein_sol_score: Option<f32>,
+    /// Primary 3D template accession surfaced in `Summary` mode when `surface_audit` is omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_template: Option<String>,
     pub status: ConstructPreFlightStatus,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub liability_motifs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub compartment_hints: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cofactors: Vec<CofactorAnnotationDto>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub backup_orthologs: Vec<OrthologBackupDto>,
-    /// Pre-/post-cleavage biophysical profile; omitted (`None`) on short-circuit rejected chains (`P1-9`).
+    /// Pre-/post-cleavage biophysical profile; omitted (`None`) on short-circuit rejected chains
+    /// (`P1-9`), homomer stubs (`INV-AUDIT-HOMOMER-STUB-3`), or clean untagged chains in `Standard`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cleavage_profile: Option<CleavageMatureProfileDto>,
-    /// Isoelectric precipitation / pH 7.40 solubility buffer audit; omitted (`None`) on short-circuit rejected chains (`P1-9`).
+    /// Isoelectric precipitation / pH 7.40 solubility buffer audit; omitted (`None`) on short-circuit
+    /// rejected chains (`P1-9`) or homomer stubs (`INV-AUDIT-HOMOMER-STUB-3`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub buffer_audit: Option<IsoelectricBufferAuditDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cropped_buffer_audit: Option<IsoelectricBufferAuditDto>,
-    /// N/C-terminal boundary-cap audit; omitted (`None`) on short-circuit rejected chains (`P1-9`).
+    /// N/C-terminal boundary-cap audit; omitted (`None`) on short-circuit rejected chains (`P1-9`),
+    /// homomer stubs, or defect-free chains in `Standard`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boundary_cap_audit: Option<TerminalBoundaryCapAuditDto>,
-    /// Soluble-core cropping recommendation; omitted (`None`) on short-circuit rejected chains (`P1-9`).
+    /// Soluble-core cropping recommendation; omitted (`None`) on short-circuit rejected chains
+    /// (`P1-9`), homomer stubs, or uncropped no-op chains in `Standard`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub soluble_core_crop: Option<SolubleCoreCropDto>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -632,6 +799,61 @@ pub struct ChainViabilityDto {
     pub epistasis: Option<ColumnEpistasisReport>,
 }
 
+impl ChainViabilityDto {
+    /// Projects a sequence-identical homomer copy (`identical_to_chain_id.is_some()`) into a
+    /// compact wire stub carrying strictly `{ chain_id, identical_to_chain_id, header, seq_len,
+    /// status }` (`INV-AUDIT-HOMOMER-STUB-3`).
+    #[must_use]
+    pub fn to_homomer_stub(&self) -> Self {
+        Self {
+            chain_id: self.chain_id,
+            identical_to_chain_id: self.identical_to_chain_id,
+            header: self.header.clone(),
+            seq_len: self.seq_len,
+            matched_accession: None,
+            matched_seq_id: None,
+            cluster_id: None,
+            family_name: None,
+            neff: None,
+            homolog_count: 0,
+            has_signal_peptide: false,
+            signal_peptide_provenance: None,
+            signal_peptide_cleavage_pos: None,
+            tm_helices: 0,
+            coiled_coils: 0,
+            longest_idr: 0,
+            max_hydro_19: None,
+            gravy: None,
+            cys_count: 0,
+            aliphatic_index: None,
+            net_charge_ph74: None,
+            protein_sol_score: None,
+            primary_template: None,
+            status: self.status,
+            liability_motifs: Vec::new(),
+            compartment_hints: Vec::new(),
+            cofactors: Vec::new(),
+            backup_orthologs: Vec::new(),
+            cleavage_profile: None,
+            buffer_audit: None,
+            cropped_buffer_audit: None,
+            boundary_cap_audit: None,
+            soluble_core_crop: None,
+            domains: Vec::new(),
+            template_mutations: Vec::new(),
+            putative_nglyc_positions: Vec::new(),
+            inter_domain_linkers: Vec::new(),
+            recommended_variants: Vec::new(),
+            violations: Vec::new(),
+            construct_fitness: None,
+            surface_audit: None,
+            construct_rescue: None,
+            epistasis_gating_mode: None,
+            epistasis: None,
+        }
+    }
+}
+
 /// 1-to-1 assignment of a 1-based query subunit (`query_chain_id`) onto an experimental PDB template chain.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -649,6 +871,7 @@ pub struct PdbSubunitMappingDto {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SharedPdbAssemblyDto {
     pub pdb_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subunit_mappings: Vec<PdbSubunitMappingDto>,
     pub max_pct_id_1d: u8,
     #[serde(default)]
@@ -656,19 +879,20 @@ pub struct SharedPdbAssemblyDto {
     pub max_tm_score: f32,
 }
 
-/// Structured table row emitted in [`ConstructAuditReportDto::diagnostics`] or
-/// [`ConstructAuditReportDto::post_crop_diagnostics`].
+/// Fact-normalized actionable construct audit issue (`Error | Warning | Info`) emitted on
+/// [`ConstructAuditReportDto::issues`] and [`PostCropDeltaDto::issues`] (`INV-AUDIT-CHECKS-ISSUES-2`).
+///
+/// Redundant chain headers are omitted; consumers resolve `header` via `chain_id` lookup into
+/// [`ConstructAuditReportDto::chains`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct ConstructDiagnosticItemDto {
-    pub severity: ConstructDiagnosticSeverity,
+pub struct AuditIssueDto {
+    pub severity: AuditIssueSeverity,
     pub category: ConstructDiagnosticCategory,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chain_id: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub chain_header: Option<String>,
     /// Sorted ascending, deduplicated 1-based chain IDs referenced by multi-chain complex
-    /// diagnostics (`INV-SEAM-7`); omitted (`0 B`) on single-chain diagnostics.
+    /// issues (`INV-SEAM-7`); omitted (`0 B`) on single-chain issues.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chain_ids: Vec<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -683,19 +907,277 @@ pub struct ConstructDiagnosticItemDto {
     pub action_payload: Option<String>,
 }
 
-impl ConstructDiagnosticItemDto {
-    /// Returns `true` iff this diagnostic applies to 1-based `chain_id` either directly via
-    /// `self.chain_id` or as a multi-chain complex diagnostic via `self.chain_ids` (`P1-1`).
+impl AuditIssueDto {
+    /// Returns `true` iff this issue applies to 1-based `chain_id` either directly via
+    /// `self.chain_id` or as a multi-chain complex issue via `self.chain_ids`.
     #[inline]
     #[must_use]
     pub fn affects_chain(&self, chain_id: u32) -> bool {
         self.chain_id == Some(chain_id) || self.chain_ids.contains(&chain_id)
     }
 
-    /// Constructs a chain-scoped diagnostic row.
+    /// Constructs a chain-scoped actionable issue.
     #[inline]
     #[must_use]
     pub fn for_chain(
+        chain_id: u32,
+        severity: AuditIssueSeverity,
+        category: ConstructDiagnosticCategory,
+        span: Option<ConstructSpan1>,
+        code: AuditDiagnosticCode,
+        message: String,
+    ) -> Self {
+        Self {
+            severity,
+            category,
+            chain_id: Some(chain_id),
+            chain_ids: Vec::new(),
+            span,
+            code,
+            message,
+            remediation: None,
+            action_kind: None,
+            action_payload: None,
+        }
+    }
+
+    /// Constructs an assembly/report-scoped actionable issue (`chain_id: None`).
+    #[inline]
+    #[must_use]
+    pub fn for_complex(
+        severity: AuditIssueSeverity,
+        category: ConstructDiagnosticCategory,
+        code: AuditDiagnosticCode,
+        message: String,
+    ) -> Self {
+        Self {
+            severity,
+            category,
+            chain_id: None,
+            chain_ids: Vec::new(),
+            span: None,
+            code,
+            message,
+            remediation: None,
+            action_kind: None,
+            action_payload: None,
+        }
+    }
+
+    /// Attaches normalized (non-zero, ascending, deduplicated) 1-based chain IDs referenced by
+    /// this complex issue.
+    #[inline]
+    #[must_use]
+    pub fn with_chain_ids(mut self, mut chain_ids: Vec<u32>) -> Self {
+        chain_ids.retain(|&id| id > 0);
+        chain_ids.sort_unstable();
+        chain_ids.dedup();
+        self.chain_ids = chain_ids;
+        self
+    }
+
+    /// Attaches optional remediation prose.
+    #[inline]
+    #[must_use]
+    pub fn with_remediation(mut self, remediation: impl Into<String>) -> Self {
+        self.remediation = Some(remediation.into());
+        self
+    }
+
+    /// Attaches a typed one-click remediation action and payload.
+    #[inline]
+    #[must_use]
+    pub fn with_action(mut self, kind: DiagnosticActionKind, payload: impl Into<String>) -> Self {
+        self.action_kind = Some(kind);
+        self.action_payload = Some(payload.into());
+        self
+    }
+
+    /// Converts back into an internal [`ConstructDiagnosticItemDto`] for engine merging.
+    #[must_use]
+    pub(crate) fn into_raw_diagnostic(self) -> ConstructDiagnosticItemDto {
+        ConstructDiagnosticItemDto {
+            severity: self.severity.into_diagnostic_severity(),
+            category: self.category,
+            chain_id: self.chain_id,
+            chain_header: None,
+            chain_ids: self.chain_ids,
+            span: self.span,
+            code: self.code,
+            message: self.message,
+            remediation: self.remediation,
+            action_kind: self.action_kind,
+            action_payload: self.action_payload,
+        }
+    }
+}
+
+/// Concise abstention record for a skipped audit check (`INV-AUDIT-CHECKS-ISSUES-2`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SkippedCheckDto {
+    pub code: AuditDiagnosticCode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain_id: Option<u32>,
+    pub reason: String,
+}
+
+/// Deduplicated sorted list of passed check codes attributed to a specific 1-based chain
+/// (`INV-AUDIT-CHECKS-ISSUES-2`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ChainPassedChecksDto {
+    pub chain_id: u32,
+    pub codes: Vec<AuditDiagnosticCode>,
+}
+
+/// Fact-normalized summary of passing and skipped audit checks (`INV-AUDIT-CHECKS-ISSUES-2`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct AuditChecksSummaryDto {
+    /// Complex/report-level (`chain_id == None`) passed check codes, sorted ascending & deduplicated.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub passed: Vec<AuditDiagnosticCode>,
+    /// Per-chain passed check codes sorted ascending by `chain_id` (omitting redundant homomer
+    /// copies matching their representative `identical_to_chain_id`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chain_passed: Vec<ChainPassedChecksDto>,
+    /// Skipped check abstentions sorted deterministically by `(chain_id, code)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<SkippedCheckDto>,
+}
+
+impl AuditChecksSummaryDto {
+    /// Returns `true` iff no complex passed, per-chain passed, or skipped checks are recorded.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.passed.is_empty() && self.chain_passed.is_empty() && self.skipped.is_empty()
+    }
+
+    /// Returns the total deduplicated pass count (`passed.len() + sum(chain_passed.codes.len())`).
+    #[inline]
+    #[must_use]
+    pub fn pass_count(&self) -> usize {
+        self.passed.len()
+            + self
+                .chain_passed
+                .iter()
+                .map(|entry| entry.codes.len())
+                .sum::<usize>()
+    }
+
+    /// Returns `true` iff `code` passed at the complex/report level (`chain_id == None`).
+    #[inline]
+    #[must_use]
+    pub fn passed_has(&self, code: AuditDiagnosticCode) -> bool {
+        self.passed.contains(&code)
+    }
+
+    /// Returns `true` iff `code` passed for 1-based `chain_id`.
+    #[inline]
+    #[must_use]
+    pub fn chain_passed_has(&self, chain_id: u32, code: AuditDiagnosticCode) -> bool {
+        self.chain_passed
+            .iter()
+            .find(|entry| entry.chain_id == chain_id)
+            .is_some_and(|entry| entry.codes.contains(&code))
+    }
+
+    /// Returns `true` iff `code` passed either at complex level or on any chain.
+    #[inline]
+    #[must_use]
+    pub fn any_passed_has(&self, code: AuditDiagnosticCode) -> bool {
+        self.passed.contains(&code)
+            || self
+                .chain_passed
+                .iter()
+                .any(|entry| entry.codes.contains(&code))
+    }
+
+    /// Returns `true` iff `code` was skipped at report level or on any chain.
+    #[inline]
+    #[must_use]
+    pub fn skipped_has(&self, code: AuditDiagnosticCode) -> bool {
+        self.skipped.iter().any(|s| s.code == code)
+    }
+
+    /// Returns `true` iff `code` was skipped specifically for 1-based `chain_id` (or globally).
+    #[inline]
+    #[must_use]
+    pub fn chain_skipped_has(&self, chain_id: u32, code: AuditDiagnosticCode) -> bool {
+        self.skipped
+            .iter()
+            .any(|s| s.code == code && (s.chain_id == Some(chain_id) || s.chain_id.is_none()))
+    }
+
+    /// Returns `true` iff `code` appears anywhere in passed or skipped checks.
+    #[inline]
+    #[must_use]
+    pub fn has_code(&self, code: AuditDiagnosticCode) -> bool {
+        self.any_passed_has(code) || self.skipped_has(code)
+    }
+
+    /// Returns the passed check codes slice for `chain_id` (empty if none).
+    #[inline]
+    #[must_use]
+    pub fn chain_codes(&self, chain_id: u32) -> &[AuditDiagnosticCode] {
+        self.chain_passed
+            .iter()
+            .find(|entry| entry.chain_id == chain_id)
+            .map_or(&[], |entry| entry.codes.as_slice())
+    }
+}
+
+/// Post-crop soluble-core evaluation delta emitted on [`ConstructAuditReportDto::post_crop`]
+/// when at least one chain has a recommended soluble-core crop (`INV-AUDIT-CHECKS-ISSUES-2`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PostCropDeltaDto {
+    /// Active `Error`/`Warning`/`Info` issues on the cropped slice.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub issues: Vec<AuditIssueDto>,
+    /// Post-crop complex `passed`, per-chain `chain_passed` (including presence-only passes and
+    /// newly resolved check codes), and `skipped` deltas.
+    #[serde(default, skip_serializing_if = "AuditChecksSummaryDto::is_empty")]
+    pub checks: AuditChecksSummaryDto,
+    /// Sorted ascending 1-based chain IDs whose cropped slice was evaluated, unambiguously
+    /// distinguishing a clean post-crop `PASS` from an unevaluated chain.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evaluated_chain_ids: Vec<u32>,
+}
+
+impl PostCropDeltaDto {
+    /// Returns `true` iff this delta has no issues, no check changes, and no evaluated chains.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.issues.is_empty() && self.checks.is_empty() && self.evaluated_chain_ids.is_empty()
+    }
+}
+
+/// Internal engine diagnostic builder record partitioned during report finalization into
+/// [`AuditIssueDto`] (`Error`/`Warning`/`Info`) and [`AuditChecksSummaryDto`] (`Pass`/`Skipped`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ConstructDiagnosticItemDto {
+    pub severity: ConstructDiagnosticSeverity,
+    pub category: ConstructDiagnosticCategory,
+    pub chain_id: Option<u32>,
+    pub chain_header: Option<String>,
+    pub chain_ids: Vec<u32>,
+    pub span: Option<ConstructSpan1>,
+    pub code: AuditDiagnosticCode,
+    pub message: String,
+    pub remediation: Option<String>,
+    pub action_kind: Option<DiagnosticActionKind>,
+    pub action_payload: Option<String>,
+}
+
+impl ConstructDiagnosticItemDto {
+    /// Constructs a chain-scoped diagnostic row.
+    #[inline]
+    #[must_use]
+    pub(crate) fn for_chain(
         chain: &ChainViabilityDto,
         severity: ConstructDiagnosticSeverity,
         category: ConstructDiagnosticCategory,
@@ -718,37 +1200,10 @@ impl ConstructDiagnosticItemDto {
         }
     }
 
-    /// Constructs a chain-scoped input-validation diagnostic before [`ChainViabilityDto`] assembly.
-    #[inline]
-    #[must_use]
-    pub fn for_chain_header(
-        chain_id: Option<u32>,
-        header: &str,
-        severity: ConstructDiagnosticSeverity,
-        category: ConstructDiagnosticCategory,
-        span: Option<ConstructSpan1>,
-        code: AuditDiagnosticCode,
-        message: String,
-    ) -> Self {
-        Self {
-            severity,
-            category,
-            chain_id,
-            chain_header: Some(header.to_owned()),
-            chain_ids: Vec::new(),
-            span,
-            code,
-            message,
-            remediation: None,
-            action_kind: None,
-            action_payload: None,
-        }
-    }
-
     /// Constructs an assembly/report-scoped diagnostic row (`chain_id: None`).
     #[inline]
     #[must_use]
-    pub fn for_complex(
+    pub(crate) fn for_complex(
         severity: ConstructDiagnosticSeverity,
         category: ConstructDiagnosticCategory,
         code: AuditDiagnosticCode,
@@ -773,7 +1228,7 @@ impl ConstructDiagnosticItemDto {
     /// this complex diagnostic (`INV-SEAM-7`).
     #[inline]
     #[must_use]
-    pub fn with_chain_ids(mut self, mut chain_ids: Vec<u32>) -> Self {
+    pub(crate) fn with_chain_ids(mut self, mut chain_ids: Vec<u32>) -> Self {
         chain_ids.retain(|&id| id > 0);
         chain_ids.sort_unstable();
         chain_ids.dedup();
@@ -784,7 +1239,7 @@ impl ConstructDiagnosticItemDto {
     /// Attaches optional remediation prose.
     #[inline]
     #[must_use]
-    pub fn with_remediation(mut self, remediation: impl Into<String>) -> Self {
+    pub(crate) fn with_remediation(mut self, remediation: impl Into<String>) -> Self {
         self.remediation = Some(remediation.into());
         self
     }
@@ -792,7 +1247,7 @@ impl ConstructDiagnosticItemDto {
     /// Attaches optional remediation prose from an `Option<String>`.
     #[inline]
     #[must_use]
-    pub fn with_opt_remediation(mut self, remediation: Option<String>) -> Self {
+    pub(crate) fn with_opt_remediation(mut self, remediation: Option<String>) -> Self {
         self.remediation = remediation;
         self
     }
@@ -800,7 +1255,11 @@ impl ConstructDiagnosticItemDto {
     /// Attaches a typed one-click remediation action and payload.
     #[inline]
     #[must_use]
-    pub fn with_action(mut self, kind: DiagnosticActionKind, payload: impl Into<String>) -> Self {
+    pub(crate) fn with_action(
+        mut self,
+        kind: DiagnosticActionKind,
+        payload: impl Into<String>,
+    ) -> Self {
         self.action_kind = Some(kind);
         self.action_payload = Some(payload.into());
         self
@@ -809,7 +1268,7 @@ impl ConstructDiagnosticItemDto {
     /// Attaches an optional action kind and payload pair.
     #[inline]
     #[must_use]
-    pub fn with_opt_action(
+    pub(crate) fn with_opt_action(
         mut self,
         kind: Option<DiagnosticActionKind>,
         payload: Option<String>,
@@ -834,21 +1293,83 @@ pub struct ConstructAuditReportDto {
     pub pass_count: usize,
     pub intent: ConstructCompartmentIntent,
     pub novelty_status: ConstructNoveltyStatus,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub paired_species_count: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub operon_pair_count: usize,
+    #[serde(default, skip_serializing_if = "is_false")]
     pub compartment_conflict: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub compartment_summary: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cofactors: Vec<CofactorAnnotationDto>,
-    pub shared_pdb_assemblies: Vec<SharedPdbAssemblyDto>,
-    pub diagnostics: Vec<ConstructDiagnosticItemDto>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub post_crop_diagnostics: Vec<ConstructDiagnosticItemDto>,
+    pub shared_pdb_assemblies: Vec<SharedPdbAssemblyDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub issues: Vec<AuditIssueDto>,
+    #[serde(default, skip_serializing_if = "AuditChecksSummaryDto::is_empty")]
+    pub checks: AuditChecksSummaryDto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_crop: Option<PostCropDeltaDto>,
     pub chains: Vec<ChainViabilityDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch_leaderboard: Option<Vec<ConstructBatchRankEntry>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dms_window: Option<WindowedDmsReport>,
+}
+
+impl ConstructAuditReportDto {
+    /// Looks up a chain by 1-based `chain_id`, following `identical_to_chain_id` by one hop to
+    /// resolve stubbed homomer duplicates to their canonical representative
+    /// (`INV-AUDIT-HOMOMER-STUB-3`).
+    #[must_use]
+    pub fn resolve_chain(&self, chain_id: u32) -> Option<&ChainViabilityDto> {
+        let chain = self.chains.iter().find(|c| c.chain_id == chain_id)?;
+        if let Some(rep_id) = chain.identical_to_chain_id
+            && rep_id != chain.chain_id
+            && let Some(rep) = self.chains.iter().find(|c| c.chain_id == rep_id)
+        {
+            return Some(rep);
+        }
+        Some(chain)
+    }
+
+    /// Returns `true` iff `code` appears in `issues` or `checks`.
+    #[inline]
+    #[must_use]
+    pub fn has_code(&self, code: AuditDiagnosticCode) -> bool {
+        self.has_issue_code(code) || self.checks.has_code(code)
+    }
+
+    /// Returns `true` iff `code` appears in `issues`.
+    #[inline]
+    #[must_use]
+    pub fn has_issue_code(&self, code: AuditDiagnosticCode) -> bool {
+        self.issues.iter().any(|i| i.code == code)
+    }
+
+    /// Returns `true` iff `code` applies to 1-based `chain_id` in `issues` or `checks`
+    /// (resolving homomer duplicate `chain_id` to its representative for passed/skipped checks).
+    #[must_use]
+    pub fn has_chain_code(&self, chain_id: u32, code: AuditDiagnosticCode) -> bool {
+        if self
+            .issues
+            .iter()
+            .any(|i| i.code == code && i.affects_chain(chain_id))
+        {
+            return true;
+        }
+        let rep_id = self
+            .chains
+            .iter()
+            .find(|c| c.chain_id == chain_id)
+            .and_then(|c| c.identical_to_chain_id)
+            .unwrap_or(chain_id);
+        self.checks.chain_passed_has(chain_id, code)
+            || self.checks.chain_passed_has(rep_id, code)
+            || self.checks.chain_skipped_has(chain_id, code)
+            || self.checks.chain_skipped_has(rep_id, code)
+    }
 }
 
 /// Alias preserving type-name ergonomics inside [`pvault_query::service::ColabFoldArchiveBundle`].
@@ -869,6 +1390,8 @@ pub struct ConstructAuditQuery<'a> {
     pub dms_top_k: Option<usize>,
     pub include_epistasis: bool,
     pub include_rescue: bool,
+    pub detail: AuditDetailLevel,
+    pub include_curves: bool,
     pub batch_construct_seqs: Option<&'a [String]>,
     pub dms_span: Option<ConstructSpan1>,
 }
@@ -896,6 +1419,8 @@ impl<'a> ConstructAuditQuery<'a> {
             dms_top_k: None,
             include_epistasis: false,
             include_rescue: false,
+            detail: AuditDetailLevel::Standard,
+            include_curves: false,
             batch_construct_seqs: None,
             dms_span: None,
         }
@@ -906,6 +1431,22 @@ impl<'a> ConstructAuditQuery<'a> {
     #[must_use]
     pub const fn with_vault_name(mut self, vault_name: &'a str) -> Self {
         self.vault_name = Some(vault_name);
+        self
+    }
+
+    /// Sets the wire detail projection level (`Summary`, `Standard`, or `Full`).
+    #[inline]
+    #[must_use]
+    pub const fn with_detail(mut self, detail: AuditDetailLevel) -> Self {
+        self.detail = detail;
+        self
+    }
+
+    /// Controls whether 17-point titration curves (`charge_curve_ph55_95`) are retained on wire.
+    #[inline]
+    #[must_use]
+    pub const fn with_include_curves(mut self, include_curves: bool) -> Self {
+        self.include_curves = include_curves;
         self
     }
 }

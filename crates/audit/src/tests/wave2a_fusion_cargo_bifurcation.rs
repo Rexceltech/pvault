@@ -186,9 +186,10 @@ fn assert_translated_rescue_surface_and_variants(
             var.variant_id.as_str(),
             "cys_scrubbed" | "pross_conservative" | "serp_crystallography"
         ) {
-            assert_eq!(var.sequence.len(), expressed_str.len());
+            let var_seq = var.sequence.as_deref().expect("variant sequence");
+            assert_eq!(var_seq.len(), expressed_str.len());
             assert_eq!(
-                &var.sequence.as_bytes()[..prefix.len()],
+                &var_seq.as_bytes()[..prefix.len()],
                 prefix.as_bytes(),
                 "Variant '{}' must NEVER mutate any residue inside cleaved MBP tag",
                 var.variant_id
@@ -199,7 +200,7 @@ fn assert_translated_rescue_surface_and_variants(
                 let tgt = m.alt.to_ascii_upper();
                 assert!(pos1 > cargo_offset0);
                 assert_eq!(expressed_bytes[usize::from(pos1 - 1)], wt);
-                assert_eq!(var.sequence.as_bytes()[usize::from(pos1 - 1)], tgt);
+                assert_eq!(var_seq.as_bytes()[usize::from(pos1 - 1)], tgt);
             }
         }
     }
@@ -495,12 +496,12 @@ fn wave2a_exogenous_sp_guards_and_windowed_dms_expressed_frame_parity() {
     );
     assert!(
         sec_rep
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "MISORDERED_TAG_BEFORE_SIGNAL_PEPTIDE"),
         "His6-SP-MBP-TEV-GFP under Secreted intent must emit MISORDERED_TAG_BEFORE_SIGNAL_PEPTIDE: {:?}",
         sec_rep
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .map(|d| &d.code)
             .collect::<Vec<_>>()
@@ -515,14 +516,14 @@ fn wave2a_exogenous_sp_guards_and_windowed_dms_expressed_frame_parity() {
     assert!(cyto_rep.chains[0].has_signal_peptide);
     assert!(
         cyto_rep
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "SIGNAL_PEPTIDE_IN_CYTOSOLIC"),
         "SP-MBP-TEV-GFP under Cytosolic intent must emit SIGNAL_PEPTIDE_IN_CYTOSOLIC"
     );
     assert!(
         !cyto_rep
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "CYTOSOLIC_SOLUBLE_TOPOLOGY_PASS"),
         "SP-MBP-TEV-GFP must NOT simultaneously emit CYTOSOLIC_SOLUBLE_TOPOLOGY_PASS"
@@ -580,7 +581,7 @@ fn wave2a_nucleotide_like_short_circuit_has_clean_defaults_and_zero_nul_bytes() 
     );
     assert!(
         report
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "NUCLEOTIDE_LIKE_SEQUENCE"
                 && d.severity == ConstructDiagnosticSeverity::Error)

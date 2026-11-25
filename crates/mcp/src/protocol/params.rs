@@ -648,6 +648,12 @@ pub struct EvaluateConstructParams {
     #[serde(default)]
     #[cfg_attr(feature = "schema", schemars(description = "Top-k (1..=64)."))]
     pub top_k: Option<usize>,
+    #[serde(default)]
+    #[cfg_attr(feature = "schema", schemars(schema_with = "schema_audit_detail"))]
+    pub detail: Option<pvault_audit::AuditDetailLevel>,
+    #[serde(default)]
+    #[cfg_attr(feature = "schema", schemars(description = "pH curves."))]
+    pub include_curves: Option<bool>,
 }
 
 impl EvaluateConstructParams {
@@ -1018,6 +1024,15 @@ fn schema_compartment_intent(_gen: &mut schemars::SchemaGenerator) -> schemars::
         "type": "string",
         "enum": ["cytosolic", "secreted", "membrane"],
         "description": "Compartment."
+    })
+}
+
+#[cfg(feature = "schema")]
+fn schema_audit_detail(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "type": "string",
+        "enum": ["summary", "standard", "full"],
+        "description": "Detail."
     })
 }
 

@@ -226,7 +226,7 @@ fn apply_builtin_c_term_fusion_to_cleavage_profile(
         || (cp.cleavage_pos.is_none()
             && slice_poly.termini().has_intact_n_term()
             && cp.neo_n_terminus == 'Q');
-    cp.mature_n_degron = evaluate_n_degron_audit(mature_slice);
+    cp.mature_n_degron = Some(evaluate_n_degron_audit(mature_slice));
 }
 
 struct ChainEvoFinalizeMeta<'a> {
@@ -1029,7 +1029,7 @@ fn build_initial_chain_viability_dto(
         matched_seq_id: parts.annotations.matched_seq_id,
         cluster_id: parts.annotations.cluster_id,
         family_name: parts.annotations.family_name.take(),
-        neff: parts.neff,
+        neff: Some(parts.neff),
         homolog_count: parts.homolog_count,
         has_signal_peptide: parts.biology.signal_peptide.is_active(),
         signal_peptide_provenance: parts.biology.signal_peptide.provenance(),
@@ -1037,12 +1037,13 @@ fn build_initial_chain_viability_dto(
         tm_helices: bio.tm_helices,
         coiled_coils: bio.coiled_coils,
         longest_idr: bio.longest_idr,
-        max_hydro_19: bio.max_hydro_19,
-        gravy: bio.gravy,
+        max_hydro_19: Some(bio.max_hydro_19),
+        gravy: Some(bio.gravy),
         cys_count: bio.cys_count,
-        aliphatic_index: bio.aliphatic_index,
-        net_charge_ph74: parts.cleavage_profile.expressed_charge_ph74,
+        aliphatic_index: Some(bio.aliphatic_index),
+        net_charge_ph74: Some(parts.cleavage_profile.expressed_charge_ph74),
         protein_sol_score,
+        primary_template: None,
         status: ConstructPreFlightStatus::Pass,
         liability_motifs: liability_motif_strings,
         compartment_hints: std::mem::take(&mut parts.annotations.compartment_hints),
@@ -2144,11 +2145,11 @@ fn build_cropped_chain_viability_view(
     view.tm_helices = u8::try_from(tm_cnt).unwrap_or(u8::MAX);
     view.coiled_coils = cropped_bio.coiled_coils;
     view.longest_idr = cropped_longest_idr;
-    view.max_hydro_19 = cropped_bio.max_hydro_19;
-    view.gravy = cropped_bio.gravy;
+    view.max_hydro_19 = Some(cropped_bio.max_hydro_19);
+    view.gravy = Some(cropped_bio.gravy);
     view.cys_count = cropped_bio.cys_count;
-    view.aliphatic_index = cropped_bio.aliphatic_index;
-    view.net_charge_ph74 = cropped_cp.expressed_charge_ph74;
+    view.aliphatic_index = Some(cropped_bio.aliphatic_index);
+    view.net_charge_ph74 = Some(cropped_cp.expressed_charge_ph74);
     view.protein_sol_score = cropped_protein_sol;
     view.liability_motifs = cropped_motifs.iter().map(|m| m.display.clone()).collect();
     view.cleavage_profile = Some(cropped_cp);

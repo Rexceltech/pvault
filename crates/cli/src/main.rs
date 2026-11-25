@@ -569,6 +569,25 @@ pub(crate) struct InspectArgs {
     pub(crate) json: bool,
 }
 
+/// Wire detail verbosity tier for `pvault audit`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum CliAuditDetail {
+    Summary,
+    #[default]
+    Standard,
+    Full,
+}
+
+impl From<CliAuditDetail> for pvault_audit::AuditDetailLevel {
+    fn from(val: CliAuditDetail) -> Self {
+        match val {
+            CliAuditDetail::Summary => Self::Summary,
+            CliAuditDetail::Standard => Self::Standard,
+            CliAuditDetail::Full => Self::Full,
+        }
+    }
+}
+
 #[derive(Args, Debug)]
 pub(crate) struct AuditArgs {
     /// Path to the `.pvault` file
@@ -607,6 +626,12 @@ pub(crate) struct AuditArgs {
     /// Include sequence-mutating construct rescue variants (`E16` PROSS/SolubleMPNN, `E18` `SERp`, `Cys`-scrub)
     #[arg(long, visible_alias = "rescue")]
     pub(crate) include_rescue: bool,
+    /// Detail verbosity tier (`summary`, `standard`, or `full`; default `standard`)
+    #[arg(long, value_enum, ignore_case = true, default_value_t = CliAuditDetail::Standard)]
+    pub(crate) detail: CliAuditDetail,
+    /// Include 17-point pH 5.5..=9.5 titration curves (`charge_curve_ph55_95`, default `false` unless `--detail full`)
+    #[arg(long)]
+    pub(crate) include_curves: bool,
     /// Optional output path to write the full JSON construct audit & DMS landscape report
     #[arg(short, long)]
     pub(crate) output: Option<PathBuf>,

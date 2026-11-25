@@ -7,7 +7,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Vault entity_kind, counts, default_vault, registered_vaults, vault_groups.",
+      "description": "Vault counts, entity_kind, default_vault, registered_vaults, groups.",
       "inputSchema": {
         "properties": {
           "include": {
@@ -30,7 +30,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Lookup records (seq, termini, aligned_span) by accession, stem, prefix, seq_id, seq_hash, or domain_architecture.",
+      "description": "Lookup by accession, stem, prefix, seq_id, seq_hash, or domain_architecture.",
       "inputSchema": {
         "properties": {
           "include": {
@@ -80,7 +80,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Declarative query over .pvault, UNIONs, GROUP BY cluster, and .p3d structures; mints ResultSetHandleId.",
+      "description": "Query .pvault/UNION/GROUP BY/.p3d; mints ResultSetHandleId.",
       "inputSchema": {
         "properties": {
           "explain": {
@@ -114,7 +114,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "1D sequence or 3Di structural homolog search returning ResultSetHandleId and top hits.",
+      "description": "1D or 3Di homolog search returning handle and top hits.",
       "inputSchema": {
         "properties": {
           "comp_bias": {
@@ -200,7 +200,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Cluster conservation, Neff, foldability, 3D hotspots, subclade slicing & ASR.",
+      "description": "Cluster conservation, Neff, foldability, 3D hotspots, subclade & ASR.",
       "inputSchema": {
         "properties": {
           "algorithm": {
@@ -400,7 +400,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Audit monomer/multimer constructs, ΔE fitness, batch ranking, & DMS/epistasis.",
+      "description": "Audit constructs, ΔE fitness, batch ranking, & DMS/epistasis.",
       "inputSchema": {
         "properties": {
           "cluster_id": {
@@ -420,6 +420,15 @@
             "minItems": 1,
             "type": "array"
           },
+          "detail": {
+            "description": "Detail.",
+            "enum": [
+              "summary",
+              "standard",
+              "full"
+            ],
+            "type": "string"
+          },
           "family_name": {
             "description": "Family.",
             "type": "string"
@@ -427,6 +436,10 @@
           "fasta_query": {
             "description": "Monomer/multimer FASTA.",
             "type": "string"
+          },
+          "include_curves": {
+            "description": "pH curves.",
+            "type": "boolean"
           },
           "include_epistasis": {
             "description": "MI_APC couplings.",

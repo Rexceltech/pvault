@@ -29,8 +29,7 @@ use pvault_audit::{
     check_report_coherence,
 };
 use pvault_core::biophysics::{
-    ConstructCompartmentIntent, ConstructDiagnosticSeverity, ConstructPreFlightStatus,
-    TopologySpanKind,
+    ConstructCompartmentIntent, ConstructPreFlightStatus, TopologySpanKind,
 };
 use pvault_core::types::{
     CanonicalSpan0, ClusterId, CofactorCode, ConstructSpan1, ExperimentalResolution, Residue,
@@ -367,7 +366,7 @@ fn wave5_crosslane_4tag_normalization_and_parent_anchored_sabotage() {
             base_tpl = tpl;
         }
         assert!(
-            !rep.diagnostics
+            !rep.issues
                 .iter()
                 .any(|d| d.code.as_str() == "EVOLUTIONARY_FITNESS_DESTABILIZING"),
             "{name}: WT must never emit EVOLUTIONARY_FITNESS_DESTABILIZING"
@@ -388,13 +387,13 @@ fn wave5_crosslane_4tag_normalization_and_parent_anchored_sabotage() {
     let sab_rep = svc.audit_construct(&sab_q).expect("sabotage audit");
     assert_ne!(sab_rep.status, ConstructPreFlightStatus::Pass);
     assert!(
-        sab_rep.diagnostics.iter().any(|d| {
+        sab_rep.issues.iter().any(|d| {
             d.code.as_str() == "EVOLUTIONARY_FITNESS_DESTABILIZING"
                 || d.code.as_str() == "ULTRACONSERVED_VIOLATION"
         }),
         "Sabotaged core mutant must emit fitness/conservation violation: {:?}",
         sab_rep
-            .diagnostics
+            .issues
             .iter()
             .map(|d| d.code.as_str())
             .collect::<Vec<_>>()
@@ -474,7 +473,7 @@ fn wave5_crosslane_domak_bisection_vs_intact_globular_domain() {
         .expect("full audit");
     assert!(
         !full_rep
-            .diagnostics
+            .issues
             .iter()
             .any(|d| d.code.as_str() == "TRUNCATED_GLOBULAR_DOMAIN"),
         "Intact globular domain must not emit TRUNCATED_GLOBULAR_DOMAIN"
@@ -488,9 +487,9 @@ fn wave5_crosslane_domak_bisection_vs_intact_globular_domain() {
     assert_ne!(
         half_rep.status,
         ConstructPreFlightStatus::Pass,
-        "half_rep diags: {:?}, surface: {:?}",
+        "half_rep issues: {:?}, surface: {:?}",
         half_rep
-            .diagnostics
+            .issues
             .iter()
             .map(|d| d.code.as_str())
             .collect::<Vec<_>>(),
@@ -501,12 +500,12 @@ fn wave5_crosslane_domak_bisection_vs_intact_globular_domain() {
     );
     assert!(
         half_rep
-            .diagnostics
+            .issues
             .iter()
             .any(|d| d.code.as_str() == "TRUNCATED_GLOBULAR_DOMAIN"),
         "50%-bisected globular domain must emit TRUNCATED_GLOBULAR_DOMAIN: {:?}",
         half_rep
-            .diagnostics
+            .issues
             .iter()
             .map(|d| d.code.as_str())
             .collect::<Vec<_>>()
@@ -553,6 +552,7 @@ fn wave5_crosslane_intent_safe_crop_and_rescue_composition() {
     let mut t1_q = ConstructAuditQuery::new(&t1_fasta);
     t1_q.intent = ConstructCompartmentIntent::Secreted;
     t1_q.include_rescue = true;
+    t1_q.detail = pvault_audit::AuditDetailLevel::Full;
     let t1_rep = svc.audit_construct(&t1_q).expect("type1 secreted audit");
     let ch = &t1_rep.chains[0];
     assert!(
@@ -570,7 +570,10 @@ fn wave5_crosslane_intent_safe_crop_and_rescue_composition() {
         "Secreted Type-I crop variant must retain native N-terminal SP starting at pos 1"
     );
     assert!(
-        wt_crop.sequence.starts_with(SIGNAL_PEPTIDE_20),
+        wt_crop
+            .sequence
+            .as_deref()
+            .is_some_and(|s| s.starts_with(SIGNAL_PEPTIDE_20)),
         "Secreted Type-I crop variant sequence must start with native signal peptide"
     );
     for v in &ch.recommended_variants {
@@ -640,13 +643,14 @@ fn wave5_crosslane_seg_homopolymers_polyq_and_polyala_guard() {
     assert!(q50_rep.chains[0].protein_sol_score.is_none());
     assert!(
         q50_rep
-            .diagnostics
+            .checks
+            .skipped
             .iter()
             .any(|d| d.code.as_str() == "CYTOSOLIC_EXPRESSION_SOLUBILITY_SKIPPED")
     );
     assert!(
         q50_rep
-            .diagnostics
+            .issues
             .iter()
             .any(|d| d.code.as_str() == "POLY_GLN_AMYLOID_RISK")
     );
@@ -658,7 +662,7 @@ fn wave5_crosslane_seg_homopolymers_polyq_and_polyala_guard() {
         )))
         .expect("tagged Q50 audit");
     let poly_q_diag = tq50_rep
-        .diagnostics
+        .issues
         .iter()
         .find(|d| d.code.as_str() == "POLY_GLN_AMYLOID_RISK")
         .expect("tagged Q50 POLY_GLN_AMYLOID_RISK");
@@ -689,7 +693,8 @@ fn wave5_crosslane_seg_homopolymers_polyq_and_polyala_guard() {
             "{name}: Protein-Sol must abstain"
         );
         assert!(
-            rep.diagnostics
+            rep.checks
+                .skipped
                 .iter()
                 .any(|d| d.code.as_str() == "CYTOSOLIC_EXPRESSION_SOLUBILITY_SKIPPED"),
             "{name}: must emit CYTOSOLIC_EXPRESSION_SOLUBILITY_SKIPPED"
@@ -839,7 +844,7 @@ fn wave5_crosslane_12chain_homomer_buffer_and_compartment_conflict() {
         check_report_coherence(&hom_rep)
     );
     let conflict = hom_rep
-        .diagnostics
+        .issues
         .iter()
         .find(|d| d.code.as_str() == "COMPLEX_BUFFER_PH_CONFLICT")
         .expect("12x flat homomer must emit COMPLEX_BUFFER_PH_CONFLICT");
@@ -874,9 +879,9 @@ fn wave5_crosslane_12chain_homomer_buffer_and_compartment_conflict() {
     assert!(mixed_rep.compartment_conflict);
     assert_eq!(mixed_rep.status, ConstructPreFlightStatus::Error);
     assert!(
-        mixed_rep.diagnostics.iter().any(|d| {
+        mixed_rep.issues.iter().any(|d| {
             d.code.as_str() == "MULTIMER_COMPARTMENT_CONFLICT"
-                && d.severity == ConstructDiagnosticSeverity::Error
+                && d.severity == pvault_audit::AuditIssueSeverity::Error
         }),
         "11 cytosolic + 1 secreted chain must emit MULTIMER_COMPARTMENT_CONFLICT at Error severity"
     );

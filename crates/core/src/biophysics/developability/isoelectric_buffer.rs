@@ -157,6 +157,7 @@ const fn is_zero_u16(val: &u16) -> bool {
 #[derive(Copy, Clone, Debug, Default, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct IsoelectricBufferAuditDto {
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
     pub in_precipitation_zone: bool,
     pub active_pi: f32,
     #[serde(default, skip_serializing_if = "is_zero_u16")]
@@ -174,16 +175,26 @@ pub struct IsoelectricBufferAuditDto {
     pub recommended_basic_buffer: Option<&'static str>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recommended_basic_charge: Option<f32>,
-    #[serde(default)]
-    pub charge_curve_ph55_95: [f32; 17],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charge_curve_ph55_95: Option<[f32; 17]>,
 }
 
 impl IsoelectricBufferAuditDto {
-    /// Returns `true` iff this audit represents a degenerate zero-length ($L = 0$) polypeptide slice.
+    /// Strips the 17-point titration curve array (`charge_curve_ph55_95`) for compact wire emission
+    /// when `include_curves == false` (`INV-AUDIT-WIRE-NORM-1`).
+    #[inline]
+    pub const fn strip_titration_curves(&mut self) {
+        self.charge_curve_ph55_95 = None;
+    }
+
+    /// Returns `true` iff this audit represents a degenerate zero-length ($L = 0$) polypeptide slice
+    /// or has no attached titration curve.
     #[inline]
     #[must_use]
     pub fn is_empty_slice(&self) -> bool {
-        is_zero_charge_curve(&self.charge_curve_ph55_95)
+        self.charge_curve_ph55_95
+            .as_ref()
+            .is_none_or(is_zero_charge_curve)
     }
 
     /// Evaluates the 1D Bjellqvist (binary Cys-masked) precipitation predicate at grid index `m`
@@ -191,11 +202,14 @@ impl IsoelectricBufferAuditDto {
     #[inline]
     #[must_use]
     pub fn crashes_1d_at_grid(&self, m: usize) -> bool {
-        if self.is_empty_slice() {
+        let Some(ref curve) = self.charge_curve_ph55_95 else {
+            return false;
+        };
+        if is_zero_charge_curve(curve) {
             return false;
         }
         let ph = ph_at_grid_index(m);
-        let z_hat = interpolate_charge_curve_at_grid(&self.charge_curve_ph55_95, m);
+        let z_hat = interpolate_charge_curve_at_grid(curve, m);
         (ph - f64::from(self.active_pi)).abs() <= ISOELECTRIC_CRASH_PI_MARGIN
             || z_hat.abs() < ISOELECTRIC_CRASH_ABS_Z_FLOOR
     }
@@ -211,7 +225,9 @@ impl IsoelectricBufferAuditDto {
     #[inline]
     #[must_use]
     pub fn active_charge_at_grid_f64(&self, m: usize) -> f64 {
-        interpolate_charge_curve_at_grid(&self.charge_curve_ph55_95, m)
+        self.charge_curve_ph55_95
+            .as_ref()
+            .map_or(0.0, |curve| interpolate_charge_curve_at_grid(curve, m))
     }
 
     /// Returns `true` when the polypeptide falls inside the pH 7.40 precipitation zone
@@ -345,7 +361,7 @@ pub fn evaluate_isoelectric_buffer_audit_with_masked_cys(
             recommended_acidic_charge: None,
             recommended_basic_buffer: None,
             recommended_basic_charge: None,
-            charge_curve_ph55_95: [0.0; 17],
+            charge_curve_ph55_95: Some([0.0; 17]),
         };
     }
     let (comp, clamped_masked) = AaComposition::from_residues(mature_residues)
@@ -379,7 +395,7 @@ pub fn evaluate_isoelectric_buffer_audit_with_masked_cys(
         recommended_acidic_charge: None,
         recommended_basic_buffer: None,
         recommended_basic_charge: None,
-        charge_curve_ph55_95,
+        charge_curve_ph55_95: Some(charge_curve_ph55_95),
     };
     dto.refresh_precipitation_and_escape_buffers();
     dto
@@ -498,12 +514,15 @@ fn evaluate_ph_grid_point(
     let mut any_non_empty = false;
     for sub in subunits {
         let audit = &sub.buffer_audit;
-        if audit.is_empty_slice() {
+        let Some(ref curve) = audit.charge_curve_ph55_95 else {
+            continue;
+        };
+        if is_zero_charge_curve(curve) {
             continue;
         }
         any_non_empty = true;
         let margin = (ph - f64::from(audit.active_pi)).abs();
-        let abs_z = interpolate_charge_curve_at_grid(&audit.charge_curve_ph55_95, m).abs();
+        let abs_z = interpolate_charge_curve_at_grid(curve, m).abs();
         if audit.crashes_at_grid(m) {
             crashed += 1;
         }

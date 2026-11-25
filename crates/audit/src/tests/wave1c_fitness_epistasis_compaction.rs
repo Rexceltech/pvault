@@ -113,8 +113,8 @@ fn wave1c_mature_cargo_fitness_strips_his6_tev_tag_and_abstains_on_partial_chime
         rep_chim.chains[0].construct_fitness
     );
     let skip_diag = rep_chim
-        .diagnostics
-        .iter()
+        .all_diagnostics()
+        .into_iter()
         .find(|d| d.code.as_str() == "EPISTASIS_FITNESS_SKIPPED")
         .expect("Partial-coverage chimera must emit EPISTASIS_FITNESS_SKIPPED");
     assert!(
@@ -152,8 +152,8 @@ fn wave1c_multidomain_fitness_mixed_deep_plus_singleton_abstains_low_cov_and_iso
         rep_mixed.chains[0].construct_fitness
     );
     let mixed_skip = rep_mixed
-        .diagnostics
-        .iter()
+        .all_diagnostics()
+        .into_iter()
         .find(|d| d.code.as_str() == "EPISTASIS_FITNESS_SKIPPED")
         .expect("Mixed deep+singleton chimera must emit EPISTASIS_FITNESS_SKIPPED");
     assert!(
@@ -173,8 +173,8 @@ fn wave1c_multidomain_fitness_mixed_deep_plus_singleton_abstains_low_cov_and_iso
         .audit_construct(&ConstructAuditQuery::new(&chim_fasta))
         .expect("all-shallow audit");
     let shallow_skip = rep_shallow
-        .diagnostics
-        .iter()
+        .all_diagnostics()
+        .into_iter()
         .find(|d| d.code.as_str() == "EPISTASIS_FITNESS_SKIPPED")
         .expect("All-shallow chimera must emit EPISTASIS_FITNESS_SKIPPED");
     assert!(
@@ -288,7 +288,7 @@ fn wave1c_experimental_pdb_15aa_surface_floor_admits_insulin_a_and_rejects_model
     );
     assert!(
         !rep_exp
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "SURFACE_3D_SKIPPED"),
         "21-aa experimental high-ID template must not emit SURFACE_3D_SKIPPED"
@@ -307,7 +307,7 @@ fn wave1c_experimental_pdb_15aa_surface_floor_admits_insulin_a_and_rejects_model
     assert!(rep_afdb.chains[0].surface_audit.is_none());
     assert!(
         rep_afdb
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "SURFACE_3D_SKIPPED")
     );
@@ -325,7 +325,7 @@ fn wave1c_experimental_pdb_15aa_surface_floor_admits_insulin_a_and_rejects_model
     assert!(rep_low_id.chains[0].surface_audit.is_none());
     assert!(
         rep_low_id
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "SURFACE_3D_SKIPPED")
     );
@@ -339,7 +339,7 @@ fn wave1c_experimental_pdb_15aa_surface_floor_admits_insulin_a_and_rejects_model
     assert!(rep_low_cov.chains[0].surface_audit.is_none());
     assert!(
         rep_low_cov
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "SURFACE_3D_SKIPPED")
     );
@@ -370,7 +370,7 @@ fn wave1c_experimental_pdb_below_15aa_still_abstains_with_surface_3d_skipped() {
     assert!(rep14.chains[0].surface_audit.is_none());
     assert!(
         rep14
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "SURFACE_3D_SKIPPED")
     );
@@ -400,8 +400,8 @@ fn wave1c_dms_abstention_notes_emit_on_tag_only_zero_cols_and_zero_epistatic_pai
     let rep_tag = svc.audit_construct(&q_tag).expect("tag-only dms");
     assert_eq!(rep_tag.dms_window.as_ref().expect("dms").window_cols, 0);
     let unaligned_diag = rep_tag
-        .diagnostics
-        .iter()
+        .all_diagnostics()
+        .into_iter()
         .find(|d| d.code.as_str() == "DMS_WINDOW_UNALIGNED")
         .expect("Tag-only 0-col DMS window must emit DMS_WINDOW_UNALIGNED");
     assert_eq!(
@@ -419,9 +419,7 @@ fn wave1c_dms_abstention_notes_emit_on_tag_only_zero_cols_and_zero_epistatic_pai
     assert!(dms_core.window_cols > 0);
     assert_eq!(dms_core.evaluated_double_mutants, 0);
     let no_pairs_diag = rep_core
-        .diagnostics
-        .iter()
-        .find(|d| d.code.as_str() == "DMS_EPISTASIS_NO_ACTIVE_PAIRS")
+        .all_diagnostics().into_iter().find(|d| d.code.as_str() == "DMS_EPISTASIS_NO_ACTIVE_PAIRS")
         .expect("0-double-mutant DMS window under include_epistasis=true must emit DMS_EPISTASIS_NO_ACTIVE_PAIRS");
     assert_eq!(no_pairs_diag.severity, ConstructDiagnosticSeverity::Info);
 }
@@ -528,15 +526,15 @@ fn wave1c_end_to_end_two_chain_audit_collapses_opt_out_skipped_with_exact_catego
     q_cyto.intent = ConstructCompartmentIntent::Cytosolic;
     let rep_cyto = svc.audit_construct(&q_cyto).expect("cytosolic ins_ab");
     let cyto_pross: Vec<_> = rep_cyto
-        .diagnostics
-        .iter()
+        .all_diagnostics()
+        .into_iter()
         .filter(|d| d.code.as_str() == "PROSS_RESCUE_SKIPPED")
         .collect();
     assert_eq!(cyto_pross.len(), 1);
     assert_eq!(cyto_pross[0].chain_id, None);
     let cyto_nglyc: Vec<_> = rep_cyto
-        .diagnostics
-        .iter()
+        .all_diagnostics()
+        .into_iter()
         .filter(|d| d.code.as_str() == "SECRETED_NGLYC_SKIPPED")
         .collect();
     assert_eq!(cyto_nglyc.len(), 1);
@@ -548,8 +546,8 @@ fn wave1c_end_to_end_two_chain_audit_collapses_opt_out_skipped_with_exact_catego
     assert_eq!(
         rep_cyto.skipped_count,
         rep_cyto
-            .diagnostics
-            .iter()
+            .all_diagnostics()
+            .into_iter()
             .filter(|d| d.severity == ConstructDiagnosticSeverity::Skipped)
             .count()
     );
@@ -574,8 +572,8 @@ fn wave1c_end_to_end_two_chain_audit_collapses_opt_out_skipped_with_exact_catego
         ),
     ] {
         let rows: Vec<_> = rep_sec
-            .diagnostics
-            .iter()
+            .all_diagnostics()
+            .into_iter()
             .filter(|d| d.code.as_str() == code)
             .collect();
         assert_eq!(
@@ -589,8 +587,8 @@ fn wave1c_end_to_end_two_chain_audit_collapses_opt_out_skipped_with_exact_catego
     assert_eq!(
         rep_sec.skipped_count,
         rep_sec
-            .diagnostics
-            .iter()
+            .all_diagnostics()
+            .into_iter()
             .filter(|d| d.severity == ConstructDiagnosticSeverity::Skipped)
             .count()
     );
@@ -680,7 +678,8 @@ fn make_minimal_chain_dto(chain_id: u32, header: &str, seq_len: usize) -> ChainV
         matched_seq_id: None,
         cluster_id: None,
         family_name: None,
-        neff: 1.0,
+        primary_template: None,
+        neff: Some(1.0),
         homolog_count: 0,
         has_signal_peptide: false,
         signal_peptide_provenance: None,
@@ -688,11 +687,11 @@ fn make_minimal_chain_dto(chain_id: u32, header: &str, seq_len: usize) -> ChainV
         tm_helices: 0,
         coiled_coils: 0,
         longest_idr: 0,
-        max_hydro_19: 0.0,
-        gravy: 0.0,
+        max_hydro_19: Some(0.0),
+        gravy: Some(0.0),
         cys_count: 0,
-        aliphatic_index: 50.0,
-        net_charge_ph74: 0.0,
+        aliphatic_index: Some(50.0),
+        net_charge_ph74: Some(0.0),
         protein_sol_score: None,
         status: ConstructPreFlightStatus::Pass,
         liability_motifs: Vec::new(),

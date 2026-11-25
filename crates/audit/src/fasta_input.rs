@@ -1,13 +1,18 @@
 //! Tolerant Multi-Chain FASTA & Raw-Sequence Parser (`pvault_query::service::audit::fasta_input`).
 
 use super::diagnostics::AuditDiagnosticCode;
-use super::dto::{ConstructAuditReportDto, ConstructDiagnosticItemDto, ConstructNoveltyStatus};
+use super::dto::{
+    AuditChecksSummaryDto, AuditDetailLevel, AuditIssueDto, AuditIssueSeverity,
+    ChainPassedChecksDto, ChainViabilityDto, ConstructAuditReportDto, ConstructDiagnosticItemDto,
+    ConstructNoveltyStatus, SkippedCheckDto,
+};
 use pvault_core::biophysics::{
     ConstructCompartmentIntent, ConstructDiagnosticCategory, ConstructDiagnosticSeverity,
     ConstructPreFlightStatus,
 };
 use pvault_core::types::Residue;
 use pvault_query::colabfold::{ParsedFastaChain, sanitize_glued_sv_suffix};
+use std::collections::BTreeMap;
 
 /// Maximum number of polypeptide chains supported in a single Construct Audit request (`16`).
 pub const MAX_AUDIT_CHAINS: usize = 16;
@@ -15,11 +20,11 @@ pub const MAX_AUDIT_CHAINS: usize = 16;
 /// Maximum total amino-acid residues supported across all chains in a single Construct Audit request (`16,384`).
 pub const MAX_AUDIT_RESIDUES: usize = 16_384;
 
-/// Parsed multi-chain FASTA / raw amino-acid result alongside non-fatal input validation diagnostics.
+/// Parsed multi-chain FASTA / raw amino-acid result alongside non-fatal input validation issues.
 #[derive(Clone, Debug)]
 pub struct TolerantParsedChains {
     pub chains: Vec<ParsedFastaChain>,
-    pub diagnostics: Vec<ConstructDiagnosticItemDto>,
+    pub issues: Vec<AuditIssueDto>,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -45,9 +50,9 @@ pub fn parse_audit_chains_tolerant(raw_q: &str) -> TolerantParsedChains {
     if trimmed.is_empty() {
         return TolerantParsedChains {
             chains: Vec::new(),
-            diagnostics: vec![
-                ConstructDiagnosticItemDto::for_complex(
-                    ConstructDiagnosticSeverity::Error,
+            issues: vec![
+                AuditIssueDto::for_complex(
+                    AuditIssueSeverity::Error,
                     ConstructDiagnosticCategory::InputValidation,
                     AuditDiagnosticCode::EmptySequence,
                     "No amino acid sequence provided for construct audit.".to_owned(),
@@ -62,7 +67,7 @@ pub fn parse_audit_chains_tolerant(raw_q: &str) -> TolerantParsedChains {
     let raw_records = extract_raw_audit_records(trimmed);
     let raw_chain_count = raw_records.len();
     let mut chains: Vec<ParsedFastaChain> = Vec::new();
-    let mut diagnostics = Vec::new();
+    let mut issues = Vec::new();
     let mut total_residues = 0usize;
     let mut residue_budget_truncated = false;
 
@@ -80,7 +85,7 @@ pub fn parse_audit_chains_tolerant(raw_q: &str) -> TolerantParsedChains {
         }
         let next_chain_id = u32::try_from(chains.len() + 1).unwrap_or(1);
         let Some(mut residues) =
-            parse_single_audit_chain_record(idx, next_chain_id, &record, &mut diagnostics)
+            parse_single_audit_chain_record(idx, next_chain_id, &record, &mut issues)
         else {
             continue;
         };
@@ -102,25 +107,22 @@ pub fn parse_audit_chains_tolerant(raw_q: &str) -> TolerantParsedChains {
         raw_chain_count,
         residue_budget_truncated,
         &chains,
-        &mut diagnostics,
+        &mut issues,
     );
 
-    TolerantParsedChains {
-        chains,
-        diagnostics,
-    }
+    TolerantParsedChains { chains, issues }
 }
 
 fn append_truncation_and_duplicate_diagnostics(
     raw_chain_count: usize,
     residue_budget_truncated: bool,
     chains: &[ParsedFastaChain],
-    diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
+    issues: &mut Vec<AuditIssueDto>,
 ) {
     if raw_chain_count > MAX_AUDIT_CHAINS || residue_budget_truncated {
-        diagnostics.push(
-            ConstructDiagnosticItemDto::for_complex(
-                ConstructDiagnosticSeverity::Warning,
+        issues.push(
+            AuditIssueDto::for_complex(
+                AuditIssueSeverity::Warning,
                 ConstructDiagnosticCategory::InputValidation,
                 AuditDiagnosticCode::AuditInputTruncatedWarn,
                 format!(
@@ -140,10 +142,9 @@ fn append_truncation_and_duplicate_diagnostics(
         {
             let cj_id = u32::try_from(j + 1).unwrap_or(1);
             let rep_id = i + 1;
-            diagnostics.push(ConstructDiagnosticItemDto::for_chain_header(
-                Some(cj_id),
-                &cj.header,
-                ConstructDiagnosticSeverity::Info,
+            issues.push(AuditIssueDto::for_chain(
+                cj_id,
+                AuditIssueSeverity::Info,
                 ConstructDiagnosticCategory::InputValidation,
                 None,
                 AuditDiagnosticCode::DuplicateChainSequence,
@@ -327,10 +328,10 @@ fn append_parsed_chain_anomaly_diagnostics(
     hdr: &str,
     residues: &[Residue],
     stats: &ParsedChainAnomalyStats,
-    diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
+    issues: &mut Vec<AuditIssueDto>,
 ) {
-    append_parsed_chain_sequence_anomalies(chain_id_1based, hdr, residues, stats, diagnostics);
-    append_parsed_chain_formatting_anomalies(chain_id_1based, hdr, stats, diagnostics);
+    append_parsed_chain_sequence_anomalies(chain_id_1based, hdr, residues, stats, issues);
+    append_parsed_chain_formatting_anomalies(chain_id_1based, hdr, stats, issues);
 }
 
 fn append_parsed_chain_sequence_anomalies(
@@ -338,7 +339,7 @@ fn append_parsed_chain_sequence_anomalies(
     hdr: &str,
     residues: &[Residue],
     stats: &ParsedChainAnomalyStats,
-    diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
+    issues: &mut Vec<AuditIssueDto>,
 ) {
     let residues_len = residues.len();
     if stats.internal_stop_count > 0 {
@@ -346,11 +347,10 @@ fn append_parsed_chain_sequence_anomalies(
             .first_internal_stop_pos1
             .and_then(|p| pvault_core::types::ConstructSpan1::from_raw_1based(p, p));
         let positions = stats.internal_stop_positions_label();
-        diagnostics.push(
-            ConstructDiagnosticItemDto::for_chain_header(
-                Some(chain_id_1based),
-                hdr,
-                ConstructDiagnosticSeverity::Error,
+        issues.push(
+            AuditIssueDto::for_chain(
+                chain_id_1based,
+                AuditIssueSeverity::Error,
                 ConstructDiagnosticCategory::InputValidation,
                 pos_span,
                 AuditDiagnosticCode::InternalStopCodon,
@@ -370,11 +370,10 @@ fn append_parsed_chain_sequence_anomalies(
             && stats.canonical_20_count < MIN_CANONICAL_RESIDUES_WHEN_AMBIGUOUS);
     if is_excessively_ambiguous {
         let letters = stats.ambiguous_letters_label();
-        diagnostics.push(
-            ConstructDiagnosticItemDto::for_chain_header(
-                Some(chain_id_1based),
-                hdr,
-                ConstructDiagnosticSeverity::Error,
+        issues.push(
+            AuditIssueDto::for_chain(
+                chain_id_1based,
+                AuditIssueSeverity::Error,
                 ConstructDiagnosticCategory::InputValidation,
                 pvault_core::types::ConstructSpan1::from_raw_1based(
                     1,
@@ -395,11 +394,10 @@ fn append_parsed_chain_sequence_anomalies(
             .first_ambiguous_pos1
             .and_then(|p| pvault_core::types::ConstructSpan1::from_raw_1based(p, p));
         let letters = stats.ambiguous_letters_label();
-        diagnostics.push(
-            ConstructDiagnosticItemDto::for_chain_header(
-                Some(chain_id_1based),
-                hdr,
-                ConstructDiagnosticSeverity::Warning,
+        issues.push(
+            AuditIssueDto::for_chain(
+                chain_id_1based,
+                AuditIssueSeverity::Warning,
                 ConstructDiagnosticCategory::InputValidation,
                 pos_span,
                 AuditDiagnosticCode::AmbiguousResidueDetected,
@@ -419,7 +417,7 @@ fn append_parsed_chain_sequence_anomalies(
         hdr,
         residues,
         is_excessively_ambiguous,
-        diagnostics,
+        issues,
     );
 }
 
@@ -428,15 +426,14 @@ fn append_short_peptide_and_nucleotide_anomalies(
     hdr: &str,
     residues: &[Residue],
     is_excessively_ambiguous: bool,
-    diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
+    issues: &mut Vec<AuditIssueDto>,
 ) {
     let residues_len = residues.len();
     if !is_excessively_ambiguous && (1..MIN_PROTEIN_AUDIT_PEPTIDE_LEN).contains(&residues_len) {
-        diagnostics.push(
-            ConstructDiagnosticItemDto::for_chain_header(
-                Some(chain_id_1based),
-                hdr,
-                ConstructDiagnosticSeverity::Warning,
+        issues.push(
+            AuditIssueDto::for_chain(
+                chain_id_1based,
+                AuditIssueSeverity::Warning,
                 ConstructDiagnosticCategory::InputValidation,
                 pvault_core::types::ConstructSpan1::from_raw_1based(
                     1,
@@ -453,11 +450,10 @@ fn append_short_peptide_and_nucleotide_anomalies(
         );
     }
     if let Some(ev) = pvault_core::biophysics::evaluate_nucleotide_like_sequence(residues) {
-        diagnostics.push(
-            ConstructDiagnosticItemDto::for_chain_header(
-                Some(chain_id_1based),
-                hdr,
-                ConstructDiagnosticSeverity::Error,
+        issues.push(
+            AuditIssueDto::for_chain(
+                chain_id_1based,
+                AuditIssueSeverity::Error,
                 ConstructDiagnosticCategory::InputValidation,
                 pvault_core::types::ConstructSpan1::from_raw_1based(
                     1,
@@ -480,30 +476,26 @@ fn append_parsed_chain_formatting_anomalies(
     chain_id_1based: u32,
     hdr: &str,
     stats: &ParsedChainAnomalyStats,
-    diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
+    issues: &mut Vec<AuditIssueDto>,
 ) {
     if stats.gap_chars > 0 {
-        diagnostics.push(
-            ConstructDiagnosticItemDto::for_chain_header(
-                Some(chain_id_1based),
-                hdr,
-                ConstructDiagnosticSeverity::Info,
-                ConstructDiagnosticCategory::InputValidation,
-                None,
-                AuditDiagnosticCode::AlignmentGapsStripped,
-                format!(
-                    "Stripped {} alignment gap character(s) ('-'/'.') from chain '{hdr}' prior to construct evaluation.",
-                    stats.gap_chars
-                ),
+        issues.push(AuditIssueDto::for_chain(
+            chain_id_1based,
+            AuditIssueSeverity::Info,
+            ConstructDiagnosticCategory::InputValidation,
+            None,
+            AuditDiagnosticCode::AlignmentGapsStripped,
+            format!(
+                "Stripped {} alignment gap character(s) ('-'/'.') from chain '{hdr}' prior to construct evaluation.",
+                stats.gap_chars
             ),
-        );
+        ));
     }
     if stats.fasta_colon_chars > 0 {
-        diagnostics.push(
-            ConstructDiagnosticItemDto::for_chain_header(
-                Some(chain_id_1based),
-                hdr,
-                ConstructDiagnosticSeverity::Warning,
+        issues.push(
+            AuditIssueDto::for_chain(
+                chain_id_1based,
+                AuditIssueSeverity::Warning,
                 ConstructDiagnosticCategory::InputValidation,
                 None,
                 AuditDiagnosticCode::FastaColonSeparatorIgnored,
@@ -518,11 +510,10 @@ fn append_parsed_chain_formatting_anomalies(
         );
     }
     if stats.invalid_chars > 0 {
-        diagnostics.push(
-            ConstructDiagnosticItemDto::for_chain_header(
-                Some(chain_id_1based),
-                hdr,
-                ConstructDiagnosticSeverity::Warning,
+        issues.push(
+            AuditIssueDto::for_chain(
+                chain_id_1based,
+                AuditIssueSeverity::Warning,
                 ConstructDiagnosticCategory::InputValidation,
                 None,
                 AuditDiagnosticCode::NonIupacCharactersStripped,
@@ -540,7 +531,7 @@ fn parse_single_audit_chain_record(
     raw_record_idx: usize,
     chain_id_1based: u32,
     record: &RawAuditChainRecord,
-    diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
+    issues: &mut Vec<AuditIssueDto>,
 ) -> Option<Vec<Residue>> {
     let hdr = record.header.as_str();
     let raw_seq = record.raw_seq.as_str();
@@ -601,13 +592,10 @@ fn parse_single_audit_chain_record(
                 raw_record_idx + 1
             ),
         };
-        diagnostics.push(
-            ConstructDiagnosticItemDto::for_chain_header(
-                None,
-                hdr,
-                ConstructDiagnosticSeverity::Error,
+        issues.push(
+            AuditIssueDto::for_complex(
+                AuditIssueSeverity::Error,
                 ConstructDiagnosticCategory::InputValidation,
-                None,
                 AuditDiagnosticCode::EmptySequence,
                 empty_msg,
             )
@@ -615,13 +603,13 @@ fn parse_single_audit_chain_record(
         );
         return None;
     }
-    append_parsed_chain_anomaly_diagnostics(chain_id_1based, hdr, &residues, &stats, diagnostics);
+    append_parsed_chain_anomaly_diagnostics(chain_id_1based, hdr, &residues, &stats, issues);
     Some(residues)
 }
 
 pub(super) fn finalize_empty_audit_report(
     intent: ConstructCompartmentIntent,
-    diagnostics: Vec<ConstructDiagnosticItemDto>,
+    issues: Vec<AuditIssueDto>,
 ) -> ConstructAuditReportDto {
     let mut rep = ConstructAuditReportDto {
         vault: None,
@@ -639,13 +627,14 @@ pub(super) fn finalize_empty_audit_report(
         compartment_summary: String::new(),
         cofactors: Vec::new(),
         shared_pdb_assemblies: Vec::new(),
-        diagnostics,
-        post_crop_diagnostics: Vec::new(),
+        issues,
+        checks: AuditChecksSummaryDto::default(),
+        post_crop: None,
         chains: Vec::new(),
         batch_leaderboard: None,
         dms_window: None,
     };
-    recompute_report_counts_and_sort(&mut rep);
+    recompute_normalized_report_counts_and_sort(&mut rep);
     rep
 }
 
@@ -670,18 +659,15 @@ const fn max_preflight_status(
     }
 }
 
-fn chain_own_raw_status(
-    diagnostics: &[ConstructDiagnosticItemDto],
-    chain_id: u32,
-) -> ConstructPreFlightStatus {
+fn chain_own_raw_status(issues: &[AuditIssueDto], chain_id: u32) -> ConstructPreFlightStatus {
     let mut c_err = 0usize;
     let mut c_warn = 0usize;
-    for d in diagnostics {
+    for d in issues {
         if d.affects_chain(chain_id) {
             match d.severity {
-                ConstructDiagnosticSeverity::Error => c_err += 1,
-                ConstructDiagnosticSeverity::Warning => c_warn += 1,
-                _ => {}
+                AuditIssueSeverity::Error => c_err += 1,
+                AuditIssueSeverity::Warning => c_warn += 1,
+                AuditIssueSeverity::Info => {}
             }
         }
     }
@@ -689,14 +675,12 @@ fn chain_own_raw_status(
 }
 
 fn chain_inherited_raw_status(
-    diagnostics: &[ConstructDiagnosticItemDto],
+    issues: &[AuditIssueDto],
     chain_id: u32,
     rep_id: u32,
 ) -> ConstructPreFlightStatus {
-    // Non-InputValidation categories where this duplicate chain emitted its own audit diagnostics
-    // supersede the representative's diagnostics in those same categories (INV-5).
     let mut superseded_mask = 0u16;
-    for d in diagnostics {
+    for d in issues {
         if d.chain_id == Some(chain_id)
             && d.category != ConstructDiagnosticCategory::InputValidation
         {
@@ -705,23 +689,23 @@ fn chain_inherited_raw_status(
     }
     let mut rep_err = 0usize;
     let mut rep_warn = 0usize;
-    for d in diagnostics {
+    for d in issues {
         if d.chain_id == Some(rep_id)
             && d.category != ConstructDiagnosticCategory::InputValidation
             && (superseded_mask & (1u16 << (d.category as u8))) == 0
         {
             match d.severity {
-                ConstructDiagnosticSeverity::Error => rep_err += 1,
-                ConstructDiagnosticSeverity::Warning => rep_warn += 1,
-                _ => {}
+                AuditIssueSeverity::Error => rep_err += 1,
+                AuditIssueSeverity::Warning => rep_warn += 1,
+                AuditIssueSeverity::Info => {}
             }
         }
     }
     ConstructPreFlightStatus::from_counts(rep_err, rep_warn)
 }
 
-fn sort_diagnostic_slice(diags: &mut [ConstructDiagnosticItemDto]) {
-    diags.sort_by(|a, b| {
+fn sort_issues_slice(issues: &mut [AuditIssueDto]) {
+    issues.sort_by(|a, b| {
         b.severity
             .cmp(&a.severity)
             .then_with(|| a.chain_id.cmp(&b.chain_id))
@@ -731,38 +715,244 @@ fn sort_diagnostic_slice(diags: &mut [ConstructDiagnosticItemDto]) {
     });
 }
 
-pub(super) fn recompute_report_counts_and_sort(report: &mut ConstructAuditReportDto) {
-    sort_diagnostic_slice(&mut report.diagnostics);
-    sort_diagnostic_slice(&mut report.post_crop_diagnostics);
+/// Partitions internal raw diagnostics into fact-normalized `(issues, checks)` while preserving
+/// per-chain pass attribution and deterministic ordering (`INV-AUDIT-CHECKS-ISSUES-2`).
+pub(crate) fn partition_raw_diagnostics(
+    raw: Vec<ConstructDiagnosticItemDto>,
+) -> (Vec<AuditIssueDto>, AuditChecksSummaryDto) {
+    let mut issues = Vec::new();
+    let mut complex_passed: Vec<AuditDiagnosticCode> = Vec::new();
+    let mut chain_passed_map: BTreeMap<u32, Vec<AuditDiagnosticCode>> = BTreeMap::new();
+    let mut skipped: Vec<SkippedCheckDto> = Vec::new();
+
+    for diag in raw {
+        if let Some(sev) = AuditIssueSeverity::from_diagnostic_severity(diag.severity) {
+            issues.push(AuditIssueDto {
+                severity: sev,
+                category: diag.category,
+                chain_id: diag.chain_id,
+                chain_ids: diag.chain_ids,
+                span: diag.span,
+                code: diag.code,
+                message: diag.message,
+                remediation: diag.remediation,
+                action_kind: diag.action_kind,
+                action_payload: diag.action_payload,
+            });
+        } else {
+            match diag.severity {
+                ConstructDiagnosticSeverity::Pass => match diag.chain_id {
+                    Some(cid) => chain_passed_map.entry(cid).or_default().push(diag.code),
+                    None => complex_passed.push(diag.code),
+                },
+                ConstructDiagnosticSeverity::Skipped => {
+                    let msg = diag.message.trim();
+                    let reason = match diag
+                        .remediation
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        Some(rem) if !msg.contains(rem) => format!("{msg} {rem}"),
+                        _ => msg.to_owned(),
+                    };
+                    skipped.push(SkippedCheckDto {
+                        code: diag.code,
+                        chain_id: diag.chain_id,
+                        reason,
+                    });
+                }
+                ConstructDiagnosticSeverity::Info
+                | ConstructDiagnosticSeverity::Warning
+                | ConstructDiagnosticSeverity::Error => {}
+            }
+        }
+    }
+
+    sort_issues_slice(&mut issues);
+    complex_passed.sort_unstable();
+    complex_passed.dedup();
+    let chain_passed: Vec<ChainPassedChecksDto> = chain_passed_map
+        .into_iter()
+        .map(|(chain_id, mut codes)| {
+            codes.sort_unstable();
+            codes.dedup();
+            ChainPassedChecksDto { chain_id, codes }
+        })
+        .filter(|entry| !entry.codes.is_empty())
+        .collect();
+    skipped.sort_by(|a, b| {
+        a.chain_id
+            .cmp(&b.chain_id)
+            .then_with(|| a.code.cmp(&b.code))
+            .then_with(|| a.reason.cmp(&b.reason))
+    });
+
+    (
+        issues,
+        AuditChecksSummaryDto {
+            passed: complex_passed,
+            chain_passed,
+            skipped,
+        },
+    )
+}
+
+pub(crate) fn recompute_normalized_report_counts_and_sort(report: &mut ConstructAuditReportDto) {
+    sort_issues_slice(&mut report.issues);
+    report.checks.passed.sort_unstable();
+    report.checks.passed.dedup();
+    for entry in &mut report.checks.chain_passed {
+        entry.codes.sort_unstable();
+        entry.codes.dedup();
+    }
+    report.checks.chain_passed.retain(|e| !e.codes.is_empty());
+    report.checks.chain_passed.sort_by_key(|e| e.chain_id);
+    report.checks.skipped.sort_by(|a, b| {
+        a.chain_id
+            .cmp(&b.chain_id)
+            .then_with(|| a.code.cmp(&b.code))
+            .then_with(|| a.reason.cmp(&b.reason))
+    });
+    if let Some(ref mut pc) = report.post_crop {
+        sort_issues_slice(&mut pc.issues);
+        pc.checks.passed.sort_unstable();
+        pc.checks.passed.dedup();
+        for entry in &mut pc.checks.chain_passed {
+            entry.codes.sort_unstable();
+            entry.codes.dedup();
+        }
+        pc.checks.chain_passed.retain(|e| !e.codes.is_empty());
+        pc.checks.chain_passed.sort_by_key(|e| e.chain_id);
+        pc.checks.skipped.sort_by(|a, b| {
+            a.chain_id
+                .cmp(&b.chain_id)
+                .then_with(|| a.code.cmp(&b.code))
+                .then_with(|| a.reason.cmp(&b.reason))
+        });
+        pc.evaluated_chain_ids.sort_unstable();
+        pc.evaluated_chain_ids.dedup();
+    }
+
     let mut error_count = 0usize;
     let mut warning_count = 0usize;
     let mut info_count = 0usize;
-    let mut skipped_count = 0usize;
-    let mut pass_count = 0usize;
-    for d in &report.diagnostics {
+    for d in &report.issues {
         match d.severity {
-            ConstructDiagnosticSeverity::Error => error_count += 1,
-            ConstructDiagnosticSeverity::Warning => warning_count += 1,
-            ConstructDiagnosticSeverity::Info => info_count += 1,
-            ConstructDiagnosticSeverity::Skipped => skipped_count += 1,
-            ConstructDiagnosticSeverity::Pass => pass_count += 1,
+            AuditIssueSeverity::Error => error_count += 1,
+            AuditIssueSeverity::Warning => warning_count += 1,
+            AuditIssueSeverity::Info => info_count += 1,
         }
     }
     report.error_count = error_count;
     report.warning_count = warning_count;
     report.info_count = info_count;
-    report.skipped_count = skipped_count;
-    report.pass_count = pass_count;
+    report.pass_count = report.checks.pass_count();
+    report.skipped_count = report.checks.skipped.len();
+
     for chain in &mut report.chains {
-        let own_status = chain_own_raw_status(&report.diagnostics, chain.chain_id);
+        let own_status = chain_own_raw_status(&report.issues, chain.chain_id);
         chain.status = match chain.identical_to_chain_id {
             Some(rep_id) => {
-                let inherited =
-                    chain_inherited_raw_status(&report.diagnostics, chain.chain_id, rep_id);
+                let inherited = chain_inherited_raw_status(&report.issues, chain.chain_id, rep_id);
                 max_preflight_status(inherited, own_status)
             }
             None => own_status,
         };
     }
     report.status = ConstructPreFlightStatus::from_counts(report.error_count, report.warning_count);
+}
+
+fn project_chain_for_detail(
+    chain: &mut ChainViabilityDto,
+    detail: AuditDetailLevel,
+    effective_include_curves: bool,
+) {
+    if let Some(ref mut rescue) = chain.construct_rescue
+        && rescue.normalize_and_is_wire_empty()
+    {
+        chain.construct_rescue = None;
+    }
+
+    if chain.identical_to_chain_id.is_some() {
+        *chain = chain.to_homomer_stub();
+        return;
+    }
+
+    if !effective_include_curves {
+        if let Some(ref mut buf) = chain.buffer_audit {
+            buf.strip_titration_curves();
+        }
+        if let Some(ref mut cbuf) = chain.cropped_buffer_audit {
+            cbuf.strip_titration_curves();
+        }
+    }
+
+    match detail {
+        AuditDetailLevel::Full => {}
+        AuditDetailLevel::Standard => {
+            for v in &mut chain.recommended_variants {
+                v.sequence = None;
+                v.fasta_snippet = None;
+            }
+            for o in &mut chain.backup_orthologs {
+                o.sequence = None;
+            }
+            if let Some(ref mut cp) = chain.cleavage_profile {
+                cp.compact_stable_n_degron();
+            }
+            if chain.boundary_cap_audit.as_ref().is_some_and(|cap| {
+                !cap.cuts_structured_element
+                    && !cap.hydrophobic_overhang
+                    && cap.snapped_span.is_none()
+            }) {
+                chain.boundary_cap_audit = None;
+            }
+            if chain
+                .soluble_core_crop
+                .as_ref()
+                .is_some_and(pvault_core::biophysics::SolubleCoreCropDto::is_wire_noop)
+            {
+                chain.soluble_core_crop = None;
+            }
+        }
+        AuditDetailLevel::Summary => {
+            chain.primary_template = chain
+                .surface_audit
+                .as_ref()
+                .and_then(|s| s.template_accession.clone());
+            chain.backup_orthologs.clear();
+            chain.cleavage_profile = None;
+            chain.buffer_audit = None;
+            chain.cropped_buffer_audit = None;
+            chain.boundary_cap_audit = None;
+            chain.soluble_core_crop = None;
+            chain.domains.clear();
+            chain.template_mutations.clear();
+            chain.putative_nglyc_positions.clear();
+            chain.inter_domain_linkers.clear();
+            chain.recommended_variants.clear();
+            chain.violations.clear();
+            chain.construct_fitness = None;
+            chain.surface_audit = None;
+            chain.construct_rescue = None;
+            chain.epistasis_gating_mode = None;
+            chain.epistasis = None;
+        }
+    }
+}
+
+/// Applies fact-normalized finalization, exact count conservation, homomer duplicate stub
+/// compression (`INV-AUDIT-HOMOMER-STUB-3`), and `detail`/`include_curves` wire projection
+/// (`INV-AUDIT-WIRE-NORM-1`).
+pub(super) fn finalize_normalized_report(
+    report: &mut ConstructAuditReportDto,
+    detail: AuditDetailLevel,
+    include_curves: bool,
+) {
+    recompute_normalized_report_counts_and_sort(report);
+    let effective_include_curves = detail != AuditDetailLevel::Summary && include_curves;
+    for chain in &mut report.chains {
+        project_chain_for_detail(chain, detail, effective_include_curves);
+    }
 }

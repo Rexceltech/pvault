@@ -257,8 +257,8 @@ fn wave6_domak_2_and_3_globule_segmentation_and_unannotated_abstention() {
         .expect("single rod audit");
     assert!(rep_rod.chains[0].inter_domain_linkers.is_empty());
     let skip_diag = rep_rod
-        .diagnostics
-        .iter()
+        .all_diagnostics()
+        .into_iter()
         .find(|d| d.code.as_str() == "INTER_DOMAIN_LINKER_SKIPPED")
         .expect("INTER_DOMAIN_LINKER_SKIPPED");
     assert!(
@@ -380,7 +380,7 @@ fn assert_homodimer_preserves_copy_multiplicity(
     );
     assert!(
         !rep_hom
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "PARALOGOUS_SUBUNIT_COMPETITION"),
         "Solved homodimer must NEVER emit PARALOGOUS_SUBUNIT_COMPETITION"
@@ -448,8 +448,8 @@ fn wave6_p3d_seqhash64_homodimer_vs_heteroparalog_permutation_invariance() {
             .any(|m| m.query_chain_id == 2 && m.pdb_chain == "E")
     );
     let comp_fwd: Vec<_> = rep_fwd
-        .diagnostics
-        .iter()
+        .all_diagnostics()
+        .into_iter()
         .filter(|d| d.code.as_str() == "PARALOGOUS_SUBUNIT_COMPETITION")
         .collect();
     assert_eq!(comp_fwd.len(), 1);
@@ -467,7 +467,7 @@ fn wave6_p3d_seqhash64_homodimer_vs_heteroparalog_permutation_invariance() {
     let cf_viab = &cf_fwd.viability;
     assert!(
         cf_viab
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "PARALOGOUS_SUBUNIT_COMPETITION")
     );
@@ -510,7 +510,7 @@ fn wave6_uniprot_header_lookup_sv_glued_suffix_ox_species_credit_and_uniref_pros
     assert_eq!(rep_pair.paired_species_count, 1);
     assert!(
         !rep_pair
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "MULTIMER_ZERO_PAIRED_SPECIES")
     );
@@ -527,8 +527,8 @@ fn wave6_uniprot_header_lookup_sv_glued_suffix_ox_species_credit_and_uniref_pros
     let rep_3 = svc.audit_construct(&q_3).expect("3-chain zero paired");
     assert_eq!(rep_3.paired_species_count, 0);
     let zero_diag = rep_3
-        .diagnostics
-        .iter()
+        .all_diagnostics()
+        .into_iter()
         .find(|d| d.code.as_str() == "MULTIMER_ZERO_PAIRED_SPECIES")
         .expect("MULTIMER_ZERO_PAIRED_SPECIES");
     let rem = zero_diag.remediation.as_deref().unwrap_or("");

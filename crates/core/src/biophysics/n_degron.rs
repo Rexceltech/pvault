@@ -346,11 +346,43 @@ pub struct NDegronAuditDto {
     /// itself a eukaryotic `GID4 Pro/N-degron` and must NOT be used for eukaryotic rescue.
     /// (Field name retained for cross-surface JSON/TS contract compatibility.)
     pub tev_3c_gly_ser_scar_rescues: bool,
-    /// Actionable wet-lab construct design recommendation.
-    pub recommendation: String,
+    /// Actionable wet-lab construct design recommendation (omitted when empty).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommendation: Option<String>,
 }
 
 impl NDegronAuditDto {
+    /// Returns `true` iff direct expression exposes a destabilizing N-degron in either *E. coli*
+    /// or eukaryotic hosts.
+    #[inline]
+    #[must_use]
+    pub const fn is_direct_destabilizing(&self) -> bool {
+        self.ecoli_direct.tier.is_destabilizing() || self.eukaryotic_direct.tier.is_destabilizing()
+    }
+
+    /// Formats a compact single-token N-degron summary (e.g. `"M->A:stable"`, `"M:stable"`,
+    /// `"R:destabilizing"`) for normalized `Standard` wire output (`INV-AUDIT-WIRE-NORM-1`).
+    #[must_use]
+    pub fn compact_summary_token(&self) -> String {
+        let exposed = match self.map_outcome {
+            MapExcisionOutcome::Cleaved | MapExcisionOutcome::Partial => {
+                format!("{}->{}", self.first_residue, self.penultimate_residue)
+            }
+            MapExcisionOutcome::Retained | MapExcisionOutcome::NotMetInitiated => {
+                self.first_residue.to_string()
+            }
+        };
+        let status = match (
+            self.ecoli_direct.tier.is_destabilizing(),
+            self.eukaryotic_direct.tier.is_destabilizing(),
+        ) {
+            (false, false) => "stable",
+            (true, true) => "destabilizing",
+            (true, false) => "destabilizing_ecoli",
+            (false, true) => "destabilizing_euk",
+        };
+        format!("{exposed}:{status}")
+    }
     /// Returns `true` iff this construct exposes a eukaryotic `GID4` `P1' = Pro` degron directly
     /// (uninitiated `'P'` or `MAP`-cleaved `Met-Pro`).
     #[inline]
@@ -456,7 +488,7 @@ impl Default for NDegronAuditDto {
             ecoli_post_sumo_flush: HostNDegronOutcomeDto::default(),
             eukaryotic_post_sumo_flush: HostNDegronOutcomeDto::default(),
             tev_3c_gly_ser_scar_rescues: false,
-            recommendation: String::new(),
+            recommendation: None,
         }
     }
 }
@@ -751,7 +783,7 @@ fn evaluate_single_residue_n_degron(r0: Residue) -> NDegronAuditDto {
         ecoli_post_sumo_flush: ecoli,
         eukaryotic_post_sumo_flush: euk,
         tev_3c_gly_ser_scar_rescues: scar_rescues,
-        recommendation,
+        recommendation: (!recommendation.is_empty()).then_some(recommendation),
     }
 }
 
@@ -769,7 +801,7 @@ pub fn evaluate_n_degron_audit(residues: &[Residue]) -> NDegronAuditDto {
             ecoli_post_sumo_flush: HostNDegronOutcomeDto::default(),
             eukaryotic_post_sumo_flush: HostNDegronOutcomeDto::default(),
             tev_3c_gly_ser_scar_rescues: false,
-            recommendation: "Empty construct sequence.".to_owned(),
+            recommendation: Some("Empty construct sequence.".to_owned()),
         };
     };
     let Some(&r1) = residues.get(1) else {
@@ -801,9 +833,10 @@ pub fn evaluate_n_degron_audit(residues: &[Residue]) -> NDegronAuditDto {
             ecoli_post_sumo_flush: ecoli_flush,
             eukaryotic_post_sumo_flush: euk_flush,
             tev_3c_gly_ser_scar_rescues: scar_rescues,
-            recommendation: String::new(),
+            recommendation: None,
         };
-        audit.recommendation = format_n_degron_recommendation(&audit, false);
+        let rec = format_n_degron_recommendation(&audit, false);
+        audit.recommendation = (!rec.is_empty()).then_some(rec);
         audit
     }
 }
@@ -870,9 +903,10 @@ fn evaluate_met_initiated_n_degron(
         ecoli_post_sumo_flush: ecoli_sumo,
         eukaryotic_post_sumo_flush: euk_sumo,
         tev_3c_gly_ser_scar_rescues: scar_rescues,
-        recommendation: String::new(),
+        recommendation: None,
     };
-    audit.recommendation = format_n_degron_recommendation(&audit, true);
+    let rec = format_n_degron_recommendation(&audit, true);
+    audit.recommendation = (!rec.is_empty()).then_some(rec);
     audit
 }
 
@@ -1039,8 +1073,18 @@ mod tests {
         assert!(mg.eukaryotic_direct.tier.is_destabilizing());
         assert!(!mg.eukaryotic_direct.tier.is_primary_or_secondary());
         assert!(mg.tev_3c_gly_ser_scar_rescues);
-        assert!(!mg.recommendation.contains("ENLYFQ|G"));
-        assert!(!mg.recommendation.contains("Met-Gly"));
+        assert!(
+            !mg.recommendation
+                .as_deref()
+                .unwrap_or("")
+                .contains("ENLYFQ|G")
+        );
+        assert!(
+            !mg.recommendation
+                .as_deref()
+                .unwrap_or("")
+                .contains("Met-Gly")
+        );
 
         // 1b. Met-Gly-Asp-Leu (Yan et al. 2021 Mol. Cell acidic P2' shielding -> Stabilizing)
         let mgd = evaluate_n_degron_audit(&[Residue::M, Residue::G, Residue::D, Residue::L]);
@@ -1163,9 +1207,10 @@ mod tests {
             NDegronPathway::EukAdoCysOxidationTertiary
         );
         assert!(mc.tev_3c_gly_ser_scar_rescues);
-        assert!(mc.recommendation.contains("destabilizing in eukaryotes"));
-        assert!(!mc.recommendation.contains("stabilizing 'C' in both"));
-        assert!(!mc.recommendation.contains("TEV/3C"));
+        let mc_rec = mc.recommendation.as_deref().unwrap_or("");
+        assert!(mc_rec.contains("destabilizing in eukaryotes"));
+        assert!(!mc_rec.contains("stabilizing 'C' in both"));
+        assert!(!mc_rec.contains("TEV/3C"));
 
         // Asn / Gln use NTAN1/NTAQ1 amidase pathway (distinct from ADO Cys oxidation)
         let mn = evaluate_n_degron_audit(&[Residue::N, Residue::A, Residue::L]);
@@ -1200,7 +1245,13 @@ mod tests {
                 NDegronStabilityTier::Gid4ProlineDegron
             );
             assert!(m_x_p.tev_3c_gly_ser_scar_rescues);
-            assert!(!m_x_p.recommendation.contains("TEV/3C"));
+            assert!(
+                !m_x_p
+                    .recommendation
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("TEV/3C")
+            );
         }
 
         // Frottin (2006) P2'=Pro inhibition of MetAP on Met-Val-Pro / Met-Thr-Pro:
@@ -1232,7 +1283,13 @@ mod tests {
             gp_scar.eukaryotic_direct.pathway,
             NDegronPathway::EukGid4Proline
         );
-        assert!(!gp_scar.recommendation.contains("TEV/3C"));
+        assert!(
+            !gp_scar
+                .recommendation
+                .as_deref()
+                .unwrap_or("")
+                .contains("TEV/3C")
+        );
 
         // Precedence: Met-Cys-Pro -> exposed Nt-Cys (ADO/ATE1 tertiary) takes precedence over P2'=Pro
         let mcp = evaluate_n_degron_audit(&[Residue::M, Residue::C, Residue::P, Residue::A]);
@@ -1272,17 +1329,14 @@ mod tests {
             assert!(audit.eukaryotic_direct.tier.is_destabilizing());
             assert!(!audit.eukaryotic_direct.tier.is_primary_or_secondary());
             assert!(audit.ecoli_post_sumo_flush.tier.is_destabilizing());
+            let audit_rec = audit.recommendation.as_deref().unwrap_or("");
             assert!(
-                !audit.recommendation.contains("UBR/NatC")
-                    && !audit.recommendation.contains("bulky/hydrophobic"),
-                "Met-{p1_ch} must NOT blame bulky/hydrophobic UBR/NatC: {}",
-                audit.recommendation
+                !audit_rec.contains("UBR/NatC") && !audit_rec.contains("bulky/hydrophobic"),
+                "Met-{p1_ch} must NOT blame bulky/hydrophobic UBR/NatC: {audit_rec}"
             );
             assert!(
-                audit.recommendation.contains("Met-basic")
-                    && audit.recommendation.contains("NatB/NatC"),
-                "Met-{p1_ch} must cite unacetylated Met-basic escaping NatB/NatC: {}",
-                audit.recommendation
+                audit_rec.contains("Met-basic") && audit_rec.contains("NatB/NatC"),
+                "Met-{p1_ch} must cite unacetylated Met-basic escaping NatB/NatC: {audit_rec}"
             );
         }
 
@@ -1313,10 +1367,10 @@ mod tests {
                 NDegronStabilityTier::Gid4ProlineDegron
             );
             assert!(audit.tev_3c_gly_ser_scar_rescues);
+            let short_rec = audit.recommendation.as_deref().unwrap_or("");
             assert!(
-                !audit.recommendation.contains("exposing stabilizing 'P'"),
-                "Truncated Met-Pro recommendation must not contradict post-SUMO GID4 flag: {}",
-                audit.recommendation
+                !short_rec.contains("exposing stabilizing 'P'"),
+                "Truncated Met-Pro recommendation must not contradict post-SUMO GID4 flag: {short_rec}"
             );
         }
 
@@ -1326,14 +1380,9 @@ mod tests {
         assert_eq!(mi.map_outcome, MapExcisionOutcome::Retained);
         assert!(mi.eukaryotic_direct.tier.is_destabilizing());
         assert!(!mi.ecoli_post_sumo_flush.tier.is_destabilizing());
-        assert!(
-            mi.recommendation
-                .contains("triggers eukaryotic UBR/NatC degradation")
-        );
-        assert!(
-            !mi.recommendation
-                .contains("flush SUMO cleavage exposes destabilizing")
-        );
+        let mi_rec = mi.recommendation.as_deref().unwrap_or("");
+        assert!(mi_rec.contains("triggers eukaryotic UBR/NatC degradation"));
+        assert!(!mi_rec.contains("flush SUMO cleavage exposes destabilizing"));
     }
 
     #[test]

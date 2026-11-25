@@ -603,7 +603,7 @@ fn wave1b_req2_end_to_end_ig_veto_preserves_fabi_orthologs() -> anyhow::Result<(
     );
     assert!(
         !rep_vh
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE"),
         "SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE must be suppressed on VH"
@@ -618,7 +618,7 @@ fn wave1b_req2_end_to_end_ig_veto_preserves_fabi_orthologs() -> anyhow::Result<(
     );
     assert!(
         rep_fabi
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE"),
         "Non-Ig FabI enzyme must preserve SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE"
@@ -1153,17 +1153,17 @@ fn wave1b_req5_gpx1_sp_guard_and_where_filter_empty() -> anyhow::Result<()> {
     q_empty.candidate_seqs = Some(&empty_bm);
     let rep_empty = svc.audit_construct(&q_empty)?;
     assert!(
-        rep_empty.diagnostics.iter().any(|d| {
+        rep_empty.all_diagnostics().iter().any(|d| {
             d.code.as_str() == "WHERE_FILTER_EMPTY"
                 && d.severity == ConstructDiagnosticSeverity::Warning
                 && d.category == ConstructDiagnosticCategory::EvolutionaryEpistasis
         }),
         "Empty candidate_seqs WHERE filter must emit WHERE_FILTER_EMPTY Warning: {:?}",
-        rep_empty.diagnostics
+        rep_empty.all_diagnostics()
     );
     assert!(
         !rep_empty
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "CLADE_CONSERVATION_SKIPPED"),
         "Empty WHERE filter must not masquerade as orphan CLADE_CONSERVATION_SKIPPED"

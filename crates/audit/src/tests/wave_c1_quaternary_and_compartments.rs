@@ -82,7 +82,8 @@ fn make_synthetic_chain_dto(
         matched_seq_id: None,
         cluster_id: None,
         family_name: None,
-        neff: 10.0,
+        primary_template: None,
+        neff: Some(10.0),
         homolog_count: 10,
         has_signal_peptide,
         signal_peptide_provenance: None,
@@ -90,11 +91,11 @@ fn make_synthetic_chain_dto(
         tm_helices,
         coiled_coils: 0,
         longest_idr: 0,
-        max_hydro_19: 0.0,
-        gravy: 0.0,
+        max_hydro_19: Some(0.0),
+        gravy: Some(0.0),
         cys_count: 4,
-        aliphatic_index: 80.0,
-        net_charge_ph74: -2.0,
+        aliphatic_index: Some(80.0),
+        net_charge_ph74: Some(-2.0),
         protein_sol_score: None,
         status: ConstructPreFlightStatus::Pass,
         liability_motifs: Vec::new(),
@@ -366,8 +367,8 @@ fn test_p3djoin_v10_rescues_truncated_heteromer_and_identifies_cluster_compartme
         "Verified 2/2 experimental PDB co-complex 9XYZ must downgrade compartment_conflict to false!"
     );
     let conflict_diag = report
-        .diagnostics
-        .iter()
+        .all_diagnostics()
+        .into_iter()
         .find(|d| d.code.as_str() == "MULTIMER_COMPARTMENT_CONFLICT")
         .expect("MULTIMER_COMPARTMENT_CONFLICT diagnostic");
     assert_eq!(
@@ -455,7 +456,7 @@ fn wave5a_self_attributing_complex_diagnostics_embed_sorted_capped_chain_ids() {
         recommended_acidic_charge: None,
         recommended_basic_buffer: None,
         recommended_basic_charge: None,
-        charge_curve_ph55_95: curve,
+        charge_curve_ph55_95: Some(curve),
     };
     // Subunit #2 crashes on pH 6.00..=7.70 (safe >= 7.75); Subunit #5 crashes on pH >= 8.05
     // -> exact 6-point (0.25 pH: 7.75..=8.00) narrow safe window (`>= 5` and `< 9` grid points).

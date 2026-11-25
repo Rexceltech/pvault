@@ -483,11 +483,16 @@ fn explicit_header_pins_precede_byseqhash_and_preserve_multichain_permutation_in
     );
 
     let tpl_of = |fasta: &str| -> Vec<Option<String>> {
-        svc.audit_construct(&ConstructAuditQuery::new(fasta))
-            .expect("audit")
-            .chains
-            .into_iter()
-            .map(|c| c.surface_audit.and_then(|s| s.template_accession))
+        let rep = svc
+            .audit_construct(&ConstructAuditQuery::new(fasta))
+            .expect("audit");
+        rep.chains
+            .iter()
+            .map(|c| {
+                rep.resolve_chain(c.chain_id)
+                    .and_then(|r| r.surface_audit.as_ref())
+                    .and_then(|s| s.template_accession.clone())
+            })
             .collect()
     };
 

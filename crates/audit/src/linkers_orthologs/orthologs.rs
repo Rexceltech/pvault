@@ -379,7 +379,7 @@ fn format_top_backup_orthologs(
                 gravy: cand.bio.gravy,
                 cys_count: cand.bio.cys_count,
                 aliphatic_index: cand.bio.aliphatic_index,
-                sequence: cand.sequence,
+                sequence: Some(cand.sequence),
             }
         })
         .collect()

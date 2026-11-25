@@ -105,6 +105,7 @@ pub struct InterDomainLinkerAuditDto {
     pub protease_liability: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_to_end_distance_a: Option<f32>,
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
     pub is_geometrically_strained: bool,
 }
 

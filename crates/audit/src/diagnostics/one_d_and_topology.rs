@@ -547,12 +547,16 @@ pub(super) fn append_chain_nterm_and_cap_diagnostics(
     let Some(cp) = chain.cleavage_profile.as_ref() else {
         return;
     };
+    let first_res = cp
+        .mature_n_degron
+        .as_ref()
+        .map_or(cp.neo_n_terminus, |nd| nd.first_residue);
     let missing_met = intent == ConstructCompartmentIntent::Cytosolic
         && cp.detected_tags.is_empty()
         && cp.protease_site.is_none()
         && !biology.signal_peptide.is_active()
-        && cp.mature_n_degron.first_residue != 'M'
-        && cp.mature_n_degron.first_residue != '-';
+        && first_res != 'M'
+        && first_res != '-';
     if missing_met {
         let start_1b = cp.mature_span.map_or(1, |s| s.start_1based());
         let met_span = ConstructSpan1::from_raw_1based(start_1b, start_1b);
@@ -564,8 +568,7 @@ pub(super) fn append_chain_nterm_and_cap_diagnostics(
                 met_span,
                 AuditDiagnosticCode::MissingInitiatorMet,
                 format!(
-                    "Un-tagged cytosolic insert begins with '{}' rather than initiator Met1 (common for cropped domain inserts prior to vector subcloning).",
-                    cp.mature_n_degron.first_residue
+                    "Un-tagged cytosolic insert begins with '{first_res}' rather than initiator Met1 (common for cropped domain inserts prior to vector subcloning).",
                 ),
             )
             .with_remediation(
@@ -689,7 +692,9 @@ fn append_chain_n_degron_diagnostic(
     let Some(cp) = chain.cleavage_profile.as_ref() else {
         return;
     };
-    let nd = &cp.mature_n_degron;
+    let Some(nd) = cp.mature_n_degron.as_ref() else {
+        return;
+    };
     let nterm_span = cp.mature_span.and_then(|ms| {
         ConstructSpan1::from_raw_1based(
             ms.start_1based(),
@@ -728,7 +733,7 @@ fn append_chain_n_degron_diagnostic(
         let (sev, msg) =
             classify_n_degron_risk_severity_and_message(nd, cp.cleavage_pos.is_some(), missing_met);
         let remediation = if cp.cleavage_pos.is_some() {
-            nd.format_cleaved_neo_nterm_remediation(cp.protease_site.as_deref())
+            Some(nd.format_cleaved_neo_nterm_remediation(cp.protease_site.as_deref()))
         } else {
             nd.recommendation.clone()
         };
@@ -741,7 +746,7 @@ fn append_chain_n_degron_diagnostic(
                 AuditDiagnosticCode::NDegronHalfLifeRisk,
                 msg,
             )
-            .with_remediation(remediation),
+            .with_opt_remediation(remediation),
         );
     } else if !missing_met && !cp.nt_pyroglutamate_risk {
         out.push(ConstructDiagnosticItemDto::for_chain(
@@ -883,7 +888,7 @@ fn append_chain_boundary_cap_diagnostic(
             item = item.with_action(DiagnosticActionKind::CropCore, format!("{act_s}:{act_e}"));
         }
         out.push(item);
-    } else if !(chain.seq_len < 19 && chain.gravy >= 1.0) {
+    } else if !(chain.seq_len < 19 && chain.gravy.unwrap_or(0.0) >= 1.0) {
         out.push(ConstructDiagnosticItemDto::for_chain(
             chain,
             ConstructDiagnosticSeverity::Pass,
@@ -1062,7 +1067,7 @@ fn append_chain_tm_diagnostics(
             AuditDiagnosticCode::TmTopologyConfirmed,
             format!(
                 "{tm} transmembrane helix/helices confirmed for Membrane expression intent (max 19-aa hydropathy = {:+.2}).",
-                chain.max_hydro_19
+                chain.max_hydro_19.unwrap_or(0.0)
             ),
         )),
         (_, 0) => append_zero_tm_intent_diagnostics(chain, intent, biology, out),
@@ -1138,7 +1143,7 @@ fn append_zero_tm_intent_diagnostics(
                 AuditDiagnosticCode::CytosolicSolubleTopologyPass,
                 format!(
                     "0 α-helical transmembrane helices (Hessa ΔG_app; max 19-aa hydropathy = {:+.2}) and no secretory leader under Cytosolic intent.",
-                    chain.max_hydro_19
+                    chain.max_hydro_19.unwrap_or(0.0)
                 ),
             ),
         ),
@@ -1149,7 +1154,7 @@ fn append_zero_tm_intent_diagnostics(
             AuditDiagnosticCode::SecretedEctodomainTopologyPass,
             format!(
                 "0 mature α-helical transmembrane anchors (Hessa ΔG_app; max 19-aa hydropathy = {:+.2}) under Secreted intent.",
-                chain.max_hydro_19
+                chain.max_hydro_19.unwrap_or(0.0)
             ),
         )),
         ConstructCompartmentIntent::Cytosolic => {}
@@ -1452,10 +1457,11 @@ fn append_chain_gravy_diagnostic(
     if intent == ConstructCompartmentIntent::Membrane {
         return;
     }
+    let chain_gravy = chain.gravy.unwrap_or(0.0);
     let eval_gravy = if intent == ConstructCompartmentIntent::Secreted {
-        one_d_ctx.mature_post_sp_gravy.unwrap_or(chain.gravy)
+        one_d_ctx.mature_post_sp_gravy.unwrap_or(chain_gravy)
     } else {
-        chain.gravy
+        chain_gravy
     };
     if eval_gravy >= 0.10 {
         let hydro_tier = if eval_gravy >= 1.0 {
@@ -1497,7 +1503,8 @@ fn append_chain_gravy_diagnostic(
             AuditDiagnosticCode::GlobularOrderAndHydropathyPass,
             format!(
                 "Globular disorder/hydropathy within target range (longest IDR = {} aa < 50 aa, GRAVY = {eval_gravy:+.2}, aliphatic index = {:.1}).",
-                chain.longest_idr, chain.aliphatic_index
+                chain.longest_idr,
+                chain.aliphatic_index.unwrap_or(0.0)
             ),
         ));
     }
@@ -1753,11 +1760,12 @@ fn append_chain_ph74_buffer_diagnostic(
             );
         }
         BufferZoneVerdict::LowNetChargeOnly => {
+            let chain_gravy = chain.gravy.unwrap_or(f32::NAN);
             let hydrophilic_soluble = chain
                 .protein_sol_score
                 .is_some_and(|s| s.is_finite() && s >= DLVO_LOW_CHARGE_HYDROPHILIC_SOL_FLOOR)
-                && chain.gravy.is_finite()
-                && chain.gravy < DLVO_LOW_CHARGE_HYDROPHILIC_GRAVY_CEILING;
+                && chain_gravy.is_finite()
+                && chain_gravy < DLVO_LOW_CHARGE_HYDROPHILIC_GRAVY_CEILING;
             if hydrophilic_soluble {
                 out.push(
                     ConstructDiagnosticItemDto::for_chain(
@@ -1771,7 +1779,7 @@ fn append_chain_ph74_buffer_diagnostic(
                             buf.net_charge_ph74,
                             buf.active_pi,
                             chain.protein_sol_score.unwrap_or(0.0),
-                            chain.gravy,
+                            chain_gravy,
                         ),
                     )
                     .with_remediation(

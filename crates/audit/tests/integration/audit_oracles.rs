@@ -39,8 +39,8 @@ fn test_epi1_aud1_clone_cluster_neff_via_audit_construct() {
     let report = service.audit_construct(&query).unwrap();
     assert_eq!(report.chains.len(), 1);
     assert!(
-        report.chains[0].neff < 2.0,
-        "ConstructAuditReport chain neff on 200 identical clones must be < 2.0, got {}",
+        report.chains[0].neff.unwrap_or(0.0) < 2.0,
+        "ConstructAuditReport chain neff on 200 identical clones must be < 2.0, got {:?}",
         report.chains[0].neff
     );
 }
@@ -100,6 +100,8 @@ fn test_backup_ortholog_integrity_excludes_domain_slices_and_fragments() {
             dms_top_k: None,
             include_epistasis: false,
             include_rescue: false,
+            detail: pvault_audit::AuditDetailLevel::Standard,
+            include_curves: false,
             batch_construct_seqs: None,
             dms_span: None,
         })
@@ -123,6 +125,8 @@ fn test_backup_ortholog_integrity_excludes_domain_slices_and_fragments() {
             dms_top_k: None,
             include_epistasis: false,
             include_rescue: false,
+            detail: pvault_audit::AuditDetailLevel::Standard,
+            include_curves: false,
             batch_construct_seqs: None,
             dms_span: None,
         })

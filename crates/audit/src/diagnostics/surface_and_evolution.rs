@@ -804,7 +804,8 @@ fn append_evaluated_clade_diagnostics(
             AuditDiagnosticCode::CladeConservationPass,
             format!(
                 "0 conserved clade or cofactor-contact column violations across {} homologs (Neff = {:.1}{delta_str}).",
-                chain.homolog_count, chain.neff
+                chain.homolog_count,
+                chain.neff.unwrap_or(1.0)
             ),
         ));
     } else if !violations.is_empty() {

@@ -463,7 +463,7 @@ fn d2_9_and_d2_10_type1_crop_orientation_and_omp_beta_barrel_wording() {
         gravy: -0.2,
         cys_count: 2,
         aliphatic_index: 78.0,
-        sequence: "A".repeat(200),
+        sequence: Some("A".repeat(200)),
     }];
     let diags = build_test_chain_diagnostics(
         &chain,

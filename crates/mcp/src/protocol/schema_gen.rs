@@ -193,23 +193,23 @@ pub fn build_mcp_tools_payload() -> anyhow::Result<Value> {
     let tools = vec![
         compile_tool_schema::<VaultOverviewParams>(
             "pvault_vault_overview",
-            "Vault entity_kind, counts, default_vault, registered_vaults, vault_groups.",
+            "Vault counts, entity_kind, default_vault, registered_vaults, groups.",
         )?,
         compile_tool_schema::<LookupAccessionParams>(
             "pvault_lookup_accession",
-            "Lookup records (seq, termini, aligned_span) by accession, stem, prefix, seq_id, seq_hash, or domain_architecture.",
+            "Lookup by accession, stem, prefix, seq_id, seq_hash, or domain_architecture.",
         )?,
         compile_tool_schema::<QueryParams>(
             "pvault_query",
-            "Declarative query over .pvault, UNIONs, GROUP BY cluster, and .p3d structures; mints ResultSetHandleId.",
+            "Query .pvault/UNION/GROUP BY/.p3d; mints ResultSetHandleId.",
         )?,
         compile_tool_schema::<SearchHomologsParams>(
             "pvault_search_homologs",
-            "1D sequence or 3Di structural homolog search returning ResultSetHandleId and top hits.",
+            "1D or 3Di homolog search returning handle and top hits.",
         )?,
         compile_tool_schema::<InspectClusterParams>(
             "pvault_inspect_cluster",
-            "Cluster conservation, Neff, foldability, 3D hotspots, subclade slicing & ASR.",
+            "Cluster conservation, Neff, foldability, 3D hotspots, subclade & ASR.",
         )?,
         compile_tool_schema::<Measure3dGeometryParams>(
             "pvault_measure_3d_geometry",
@@ -221,7 +221,7 @@ pub fn build_mcp_tools_payload() -> anyhow::Result<Value> {
         )?,
         compile_tool_schema::<EvaluateConstructParams>(
             "pvault_evaluate_construct",
-            "Audit monomer/multimer constructs, ΔE fitness, batch ranking, & DMS/epistasis.",
+            "Audit constructs, ΔE fitness, batch ranking, & DMS/epistasis.",
         )?,
     ];
     let payload = json!({ "tools": tools });

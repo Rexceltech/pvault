@@ -165,7 +165,7 @@ fn phase_a_disordered_homodimer_sibling_expansion_and_interface_sap_masking() {
     );
     assert!(
         !mono_rep
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "SURFACE_HYDROPHOBIC_PATCH_SAP")
     );
@@ -206,7 +206,7 @@ fn phase_a_disordered_homodimer_sibling_expansion_and_interface_sap_masking() {
     );
     assert!(
         !dimer_rep
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "SURFACE_HYDROPHOBIC_PATCH_SAP")
     );
@@ -330,17 +330,10 @@ fn phase_a_alpha2_beta2_bridged_tetramer_pairing_and_cleaved_polyprotein_separat
     // Requirement 2: single-copy species S1 (1 alpha + 1 beta) MUST be counted!
     assert_eq!(rep.paired_species_count, 1);
     assert_eq!(rep.operon_pair_count, 1);
-    let pair_diag = rep
-        .diagnostics
-        .iter()
-        .find(|d| d.code.as_str() == "MULTIMER_SPECIES_PAIRING")
-        .expect("MULTIMER_SPECIES_PAIRING");
     assert!(
-        pair_diag
-            .message
-            .contains("2 unique subunit families (4 total chains"),
-        "Expected mixed-stoichiometry family/chain counts in prose, got: {}",
-        pair_diag.message
+        rep.checks
+            .has_code(crate::AuditDiagnosticCode::MultimerSpeciesPairing),
+        "Expected MULTIMER_SPECIES_PAIRING pass code in checks.passed"
     );
 
     // Producer parity across UnpairedAndPaired AND PairedOnly modes (INV-4)
@@ -410,7 +403,8 @@ fn phase_a_alpha6_homomer_partial_template_mask_propagation_coevolution_skip_and
     );
     assert_eq!(rep.shared_pdb_assemblies[0].subunit_mappings.len(), 2);
     for (idx, ch) in rep.chains.iter().enumerate() {
-        let surf = ch.surface_audit.as_ref().expect("surface_audit");
+        let resolved = rep.resolve_chain(ch.chain_id).expect("resolve chain");
+        let surf = resolved.surface_audit.as_ref().expect("surface_audit");
         assert!(
             surf.protected_interface_residues_count >= 10,
             "Chain #{} must inherit propagated dimer interface mask, got {}",
@@ -419,7 +413,7 @@ fn phase_a_alpha6_homomer_partial_template_mask_propagation_coevolution_skip_and
         );
     }
     assert!(
-        !rep.diagnostics
+        !rep.all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "SURFACE_HYDROPHOBIC_PATCH_SAP")
     );
@@ -429,8 +423,8 @@ fn phase_a_alpha6_homomer_partial_template_mask_propagation_coevolution_skip_and
     assert_eq!(rep.operon_pair_count, 0);
     assert!(!rep.compartment_conflict);
     let skip_diag = rep
-        .diagnostics
-        .iter()
+        .all_diagnostics()
+        .into_iter()
         .find(|d| d.code.as_str() == "HOMOMER_COEVOLUTION_SKIPPED")
         .expect("HOMOMER_COEVOLUTION_SKIPPED");
     assert_eq!(skip_diag.severity, ConstructDiagnosticSeverity::Skipped);
@@ -439,7 +433,7 @@ fn phase_a_alpha6_homomer_partial_template_mask_propagation_coevolution_skip_and
         ConstructDiagnosticCategory::MultimerCoEvolution
     );
     assert_eq!(skip_diag.chain_id, None);
-    assert!(rep.post_crop_diagnostics.is_empty());
+    assert!(rep.all_post_crop_diagnostics().is_empty());
 
     // Requirement 3: O(U) diagnostic deduplication + identical_to_chain_id + Warning status preserved on #2..#6
     assert_eq!(rep.chains[0].identical_to_chain_id, None);
@@ -458,8 +452,8 @@ fn phase_a_alpha6_homomer_partial_template_mask_propagation_coevolution_skip_and
             ch.chain_id
         );
         let non_dup_diags: Vec<_> = rep
-            .diagnostics
-            .iter()
+            .all_diagnostics()
+            .into_iter()
             .filter(|d| {
                 d.chain_id == Some(ch.chain_id) && d.code.as_str() != "DUPLICATE_CHAIN_SEQUENCE"
             })
@@ -471,8 +465,8 @@ fn phase_a_alpha6_homomer_partial_template_mask_propagation_coevolution_skip_and
         );
     }
     let dup_diags: Vec<_> = rep
-        .diagnostics
-        .iter()
+        .all_diagnostics()
+        .into_iter()
         .filter(|d| d.code.as_str() == "DUPLICATE_CHAIN_SEQUENCE")
         .collect();
     assert_eq!(dup_diags.len(), 5);
@@ -521,7 +515,7 @@ fn phase_a_distinct_paralogs_same_cluster_remain_uncollapsed_and_emit_competitio
     // Distinct sequences sharing one cluster must NOT be collapsed into a pure homomer
     assert!(
         !rep_pair
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "HOMOMER_COEVOLUTION_SKIPPED")
     );
@@ -538,7 +532,7 @@ fn phase_a_distinct_paralogs_same_cluster_remain_uncollapsed_and_emit_competitio
         .expect("paralog tri audit");
     assert!(
         rep_tri
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "PARALOGOUS_SUBUNIT_COMPETITION"),
         "Disordered same-entity copies must still trigger PARALOGOUS_SUBUNIT_COMPETITION for distinct paralogs"
@@ -589,15 +583,14 @@ fn build_phase_a_homomer_class_test_report(
         &primary_clusters.exact_member_anchors,
         None,
     );
-    // Simulate symmetric class-level mask unioning across all 3 identical copies (INV-SEAM-5).
     for sp in &mut spines {
         sp.quaternary_interface_mask.as_bool_mut_slice()[14] = true;
     }
-
-    let (mut chains, mut diagnostics, mut post_crop_diagnostics, mut primary_hoisted) =
-        (Vec::new(), Vec::new(), Vec::new(), None);
+    let (mut chains, mut diags, mut pc_diags, mut cropped_ids, mut hoisted) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), None);
     let core_in = crate::AuditCoreRequest {
         prepared: &prepared,
+        extra_input_issues: &[],
         primary_clusters: &primary_clusters.clusters,
         exact_member_anchors: &primary_clusters.exact_member_anchors,
         primary_bundles: &[],
@@ -609,8 +602,9 @@ fn build_phase_a_homomer_class_test_report(
         seeded_unique_member_sid: None,
     };
     let mut diag_out = crate::ReportDiagnosticOutputs {
-        diagnostics: &mut diagnostics,
-        post_crop_diagnostics: &mut post_crop_diagnostics,
+        diagnostics: &mut diags,
+        post_crop_diagnostics: &mut pc_diags,
+        cropped_chain_ids: &mut cropped_ids,
     };
     crate::AuditSvc(svc).evaluate_all_audit_chains(
         &core_in,
@@ -622,16 +616,33 @@ fn build_phase_a_homomer_class_test_report(
         },
         &mut chains,
         &mut diag_out,
-        &mut primary_hoisted,
+        &mut hoisted,
     );
-    diagnostics.extend(parsed.diagnostics);
+    diags.extend(
+        parsed
+            .issues
+            .into_iter()
+            .map(crate::AuditIssueDto::into_raw_diagnostic),
+    );
+    let (issues, checks) = crate::fasta_input::partition_raw_diagnostics(diags);
+    cropped_ids.sort_unstable();
+    cropped_ids.dedup();
+    let post_crop = (!cropped_ids.is_empty() || !pc_diags.is_empty()).then(|| {
+        let (pc_issues, pc_checks) = crate::fasta_input::partition_raw_diagnostics(pc_diags);
+        crate::PostCropDeltaDto {
+            issues: pc_issues,
+            checks: pc_checks,
+            evaluated_chain_ids: cropped_ids,
+        }
+    });
     let mut report = ConstructAuditReportDto {
-        diagnostics,
-        post_crop_diagnostics,
+        issues,
+        checks,
+        post_crop,
         chains,
         ..ConstructAuditReportDto::default()
     };
-    crate::fasta_input::recompute_report_counts_and_sort(&mut report);
+    crate::fasta_input::finalize_normalized_report(&mut report, query.detail, query.include_curves);
     report
 }
 
@@ -654,7 +665,7 @@ fn phase_a_asymmetric_identical_chains_category_diff_memoization_and_input_isola
     assert_eq!(parsed.chains.len(), 3);
     assert!(
         parsed
-            .diagnostics
+            .issues
             .iter()
             .any(|d| d.chain_id == Some(1) && d.code.as_str() == "NON_IUPAC_CHARACTERS_STRIPPED")
     );
@@ -670,19 +681,21 @@ fn phase_a_asymmetric_identical_chains_category_diff_memoization_and_input_isola
     assert_eq!(report.chains[0].status, ConstructPreFlightStatus::Warning);
     assert_eq!(report.chains[1].status, ConstructPreFlightStatus::Pass);
     assert_eq!(report.chains[2].status, ConstructPreFlightStatus::Pass);
-    // Identical class copies #2 and #3 receive identical surface_audit and emit zero duplicate non-input diagnostics.
+    // Identical class copies #2 and #3 emit compact stubs resolving to #1's surface_audit.
+    assert!(report.chains[1].surface_audit.is_none());
+    assert!(report.chains[2].surface_audit.is_none());
     assert_eq!(
         report.chains[0].surface_audit,
-        report.chains[1].surface_audit
+        report.resolve_chain(2).expect("resolve #2").surface_audit
     );
     assert_eq!(
         report.chains[0].surface_audit,
-        report.chains[2].surface_audit
+        report.resolve_chain(3).expect("resolve #3").surface_audit
     );
     for cid in [2u32, 3u32] {
         let non_input_count = report
-            .diagnostics
-            .iter()
+            .all_diagnostics()
+            .into_iter()
             .filter(|d| {
                 d.chain_id == Some(cid)
                     && d.category != ConstructDiagnosticCategory::InputValidation
@@ -1058,8 +1071,11 @@ fn p3d_v4_biomt_only_homodimer_resolves_already_solved_and_masks_interface() {
             > 0,
         "BIOMT virtual SE(3) mate must mask homomeric interface residues on Chain 1"
     );
+    assert_eq!(report.chains[1].identical_to_chain_id, Some(1));
     assert!(
-        report.chains[1]
+        report
+            .resolve_chain(2)
+            .expect("resolve2")
             .surface_audit
             .as_ref()
             .expect("surface1")
@@ -1069,7 +1085,7 @@ fn p3d_v4_biomt_only_homodimer_resolves_already_solved_and_masks_interface() {
     );
     assert!(
         report
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "HOMOMER_COEVOLUTION_SKIPPED")
     );
@@ -1203,7 +1219,10 @@ fn p3d_v4_biomt_alpha2_beta2_heterotetramer_maps_all_four_subunits() {
     assert_eq!(report.chains[3].identical_to_chain_id, Some(3));
     for (idx, ch) in report.chains.iter().enumerate() {
         assert!(
-            ch.surface_audit
+            report
+                .resolve_chain(ch.chain_id)
+                .expect("resolve")
+                .surface_audit
                 .as_ref()
                 .expect("surface")
                 .protected_interface_residues_count
@@ -1270,8 +1289,8 @@ fn p3d_v4_monomer_audit_emits_pdb_native_homooligomer_info_without_masking_surfa
         ConstructNoveltyStatus::AlreadySolved
     );
     let info_diag = rep_homo
-        .diagnostics
-        .iter()
+        .all_diagnostics()
+        .into_iter()
         .find(|d| d.code.as_str() == "PDB_NATIVE_HOMOOLIGOMER_INFO")
         .expect("monomer audit must emit PDB_NATIVE_HOMOOLIGOMER_INFO for native homodimer");
     assert_eq!(info_diag.severity, ConstructDiagnosticSeverity::Info);
@@ -1290,8 +1309,8 @@ fn p3d_v4_monomer_audit_emits_pdb_native_homooligomer_info_without_masking_surfa
     // Case 2: Hetero-oligomer with 2 copies of this subunit (copies = 2, total = 4)
     let rep_het = run_monomer_assembly_meta_audit("4HET_A", "MonoHet", 2, 4, Vec::new());
     let het_diag = rep_het
-        .diagnostics
-        .iter()
+        .all_diagnostics()
+        .into_iter()
         .find(|d| d.code.as_str() == "PDB_NATIVE_HOMOOLIGOMER_INFO")
         .expect("hetero-oligomer with 2 copies should emit PDB_NATIVE_HOMOOLIGOMER_INFO");
     assert!(
@@ -1306,7 +1325,7 @@ fn p3d_v4_monomer_audit_emits_pdb_native_homooligomer_info_without_masking_surfa
     let rep_mono = run_monomer_assembly_meta_audit("1MON_A", "TrueMono", 1, 1, Vec::new());
     assert!(
         !rep_mono
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "PDB_NATIVE_HOMOOLIGOMER_INFO"),
         "True biological monomer must not emit PDB_NATIVE_HOMOOLIGOMER_INFO"
@@ -1771,7 +1790,9 @@ fn p3d_v4_symmetry_mate_alpha2_beta2_single_stem_frame_stays_connected() {
     assert_eq!(mapped, vec!["A", "A#2", "B#2", "B#3"]);
     for (idx, ch) in rep.chains.iter().enumerate() {
         assert!(
-            ch.surface_audit
+            rep.resolve_chain(ch.chain_id)
+                .expect("resolve")
+                .surface_audit
                 .as_ref()
                 .expect("surface")
                 .protected_interface_residues_count

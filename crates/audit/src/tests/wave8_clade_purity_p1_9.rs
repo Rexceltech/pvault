@@ -340,8 +340,8 @@ fn wave8_p1_9_transgenic_multihost_cross_phylum_rejected() {
         0
     );
     let zero_diag = rep_abc
-        .diagnostics
-        .iter()
+        .all_diagnostics()
+        .into_iter()
         .find(|d| d.code.as_str() == "MULTIMER_ZERO_PAIRED_SPECIES")
         .expect("MULTIMER_ZERO_PAIRED_SPECIES");
     assert!(

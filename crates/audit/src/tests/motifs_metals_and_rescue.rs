@@ -457,20 +457,20 @@ fn wave5_info_tier_rollup_and_opt_in_rescue_default() {
     assert!(
         rep.info_count >= 2,
         "expected Info items, got diagnostics: {:?}",
-        rep.diagnostics
+        rep.all_diagnostics()
     );
     assert_eq!(rep.status, ConstructPreFlightStatus::Pass);
     assert_eq!(rep.chains[0].status, ConstructPreFlightStatus::Pass);
     assert!(
-        rep.diagnostics.iter().any(|d| {
+        rep.all_diagnostics().iter().any(|d| {
             d.code.as_str() == "CONSERVED_CLADE_DIVERGENCE_INFO"
                 && d.severity == ConstructDiagnosticSeverity::Info
                 && d.message.contains("Query A20 != consensus")
         }),
         "expected CONSERVED_CLADE_DIVERGENCE_INFO with explicit Query coord, got: {:?}",
-        rep.diagnostics
+        rep.all_diagnostics()
     );
-    assert!(rep.diagnostics.iter().any(|d| {
+    assert!(rep.all_diagnostics().iter().any(|d| {
         d.code.as_str() == "COFACTOR_SUPPLEMENTATION_HINT"
             && d.severity == ConstructDiagnosticSeverity::Info
     }));
@@ -485,12 +485,12 @@ fn wave5_unanchored_internal_conserved_deletion_still_emits_error() {
         .audit_construct(&ConstructAuditQuery::new(&deleted_internal))
         .expect("audit internal deletion");
     assert!(
-        rep.diagnostics.iter().any(|d| {
+        rep.all_diagnostics().iter().any(|d| {
             d.code.as_str() == "ULTRACONSERVED_VIOLATION"
                 && d.severity == ConstructDiagnosticSeverity::Error
         }),
         "Multi-column internal deletion must still emit ULTRACONSERVED_VIOLATION Error when unanchored: {:?}",
-        rep.diagnostics
+        rep.all_diagnostics()
     );
 }
 
@@ -628,21 +628,21 @@ fn wave5_colysis_ph_demotes_chain_isoelectric_crash_with_typed_cross_ref() {
         .audit_construct(&ConstructAuditQuery::new(fasta_ph))
         .expect("audit pH pair");
     assert!(
-        rep_ph.diagnostics.iter().all(|d| {
+        rep_ph.all_diagnostics().iter().all(|d| {
             !(d.code.as_str() == "ISOELECTRIC_CRASH_PH74"
                 && d.severity == ConstructDiagnosticSeverity::Warning)
         }),
         "Multimer co-lysis evaluation must demote per-chain ISOELECTRIC_CRASH_PH74 Warning to Info: {:?}",
-        rep_ph.diagnostics
+        rep_ph.all_diagnostics()
     );
     let demoted_info: Vec<_> = rep_ph
-        .diagnostics
-        .iter()
+        .all_diagnostics()
+        .into_iter()
         .filter(|d| d.code.as_str() == "ISOELECTRIC_CRASH_PH74")
         .collect();
     assert!(!demoted_info.is_empty(), "expected demoted Info row");
     let complex_buf_code = rep_ph
-        .diagnostics
+        .all_diagnostics()
         .iter()
         .find_map(|d| {
             d.code
@@ -904,12 +904,12 @@ fn test_wave6_construct_fitness_abstains_below_90pct_centroid_identity() {
     );
     assert!(
         div_rep
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "EPISTASIS_FITNESS_SKIPPED"
                 && d.severity == ConstructDiagnosticSeverity::Skipped),
         "Must emit EPISTASIS_FITNESS_SKIPPED: {:?}",
-        div_rep.diagnostics
+        div_rep.all_diagnostics()
     );
 }
 
@@ -967,7 +967,7 @@ fn wave5_monomer_and_multimer_1d_ph74_crash_parity_and_retired_pi3d_code() {
     let fasta = ">sub_1d_crash\nMDKDKDKDKHHHAAGGSSAAGGSSAAGGSSAA\n>sub_acidic\nMDDDDDDDDEEEEEEEEACFGILMNPQSTVWY\n";
     let (_tmp, svc, _) = build_polymorphic_audit_test_service();
     let rep = svc
-        .audit_construct(&ConstructAuditQuery::new(fasta))
+        .audit_construct(&ConstructAuditQuery::new(fasta).with_include_curves(true))
         .expect("audit 2-chain fixture");
     assert_eq!(rep.chains.len(), 2);
     assert!(
@@ -1505,8 +1505,8 @@ fn rca4_cluster_id_clade_scope_respects_90pct_fitness_gate_and_preserves_dms_bat
         rep_div.chains[0].construct_fitness
     );
     let skip_diag = rep_div
-        .diagnostics
-        .iter()
+        .all_diagnostics()
+        .into_iter()
         .find(|d| d.code.as_str() == "EPISTASIS_FITNESS_SKIPPED")
         .expect("must emit EPISTASIS_FITNESS_SKIPPED");
     assert!(
@@ -1566,30 +1566,30 @@ fn test_wave_a1_furin_secreted_only_and_selenocysteine() {
         q.intent = intent;
         let rep = svc.audit_construct(&q).expect("audit furin non-secreted");
         assert!(
-            !rep.diagnostics
+            !rep.all_diagnostics()
                 .iter()
                 .any(|d| d.code.as_str() == "ENDOGENOUS_PROTEASE_CLEAVAGE_SITE"),
             "Furin must not emit warning under {intent:?}: {:?}",
-            rep.diagnostics
+            rep.all_diagnostics()
         );
     }
     let mut q_sec = ConstructAuditQuery::new(furin_ok);
     q_sec.intent = ConstructCompartmentIntent::Secreted;
     let rep_sec = svc.audit_construct(&q_sec).expect("audit furin secreted");
     assert!(
-        rep_sec.diagnostics.iter().any(|d| {
+        rep_sec.all_diagnostics().iter().any(|d| {
             d.code.as_str() == "ENDOGENOUS_PROTEASE_CLEAVAGE_SITE"
                 && d.severity == ConstructDiagnosticSeverity::Warning
         }),
         "Furin R-x-[RK]-R-{{P}} must warn under Secreted intent: {:?}",
-        rep_sec.diagnostics
+        rep_sec.all_diagnostics()
     );
     let mut q_pro = ConstructAuditQuery::new(furin_pro);
     q_pro.intent = ConstructCompartmentIntent::Secreted;
     let rep_pro = svc.audit_construct(&q_pro).expect("audit furin P1'=P");
     assert!(
         !rep_pro
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "ENDOGENOUS_PROTEASE_CLEAVAGE_SITE"),
         "Furin with P1'=P must not warn under Secreted intent"
@@ -1601,19 +1601,19 @@ fn test_wave_a1_furin_secreted_only_and_selenocysteine() {
         .audit_construct(&ConstructAuditQuery::new(seleno_seq))
         .expect("audit selenoprotein");
     assert!(
-        rep_u.diagnostics.iter().any(|d| {
+        rep_u.all_diagnostics().iter().any(|d| {
             d.code.as_str() == "SELENOCYSTEINE_UGA_STOP_RISK"
                 && d.severity == ConstructDiagnosticSeverity::Warning
         }),
         "Expected SELENOCYSTEINE_UGA_STOP_RISK warning: {:?}",
-        rep_u.diagnostics
+        rep_u.all_diagnostics()
     );
     let rep_no_u = svc
         .audit_construct(&ConstructAuditQuery::new(furin_ok))
         .expect("audit non-seleno");
     assert!(
         !rep_no_u
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "SELENOCYSTEINE_UGA_STOP_RISK")
     );
@@ -1629,16 +1629,16 @@ fn test_wave_a1_ndegron_compartment_and_neo_nterm_gating() {
 
     // (a) Secreted intent -> N_DEGRON_SKIPPED (zero N_DEGRON_HALF_LIFE_RISK warning)
     assert!(
-        rep_sec.diagnostics.iter().any(|d| {
+        rep_sec.all_diagnostics().iter().any(|d| {
             d.code.as_str() == "N_DEGRON_SKIPPED"
                 && d.severity == ConstructDiagnosticSeverity::Skipped
         }),
         "Secreted intent must emit N_DEGRON_SKIPPED: {:?}",
-        rep_sec.diagnostics
+        rep_sec.all_diagnostics()
     );
     assert!(
         !rep_sec
-            .diagnostics
+            .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "N_DEGRON_HALF_LIFE_RISK")
     );
@@ -1648,12 +1648,12 @@ fn test_wave_a1_ndegron_compartment_and_neo_nterm_gating() {
     q_mem.intent = ConstructCompartmentIntent::Membrane;
     let rep_mem = svc.audit_construct(&q_mem).expect("audit membrane N_out");
     assert!(
-        rep_mem.diagnostics.iter().any(|d| {
+        rep_mem.all_diagnostics().iter().any(|d| {
             d.code.as_str() == "N_DEGRON_SKIPPED"
                 && d.severity == ConstructDiagnosticSeverity::Skipped
         }),
         "Lumenal N_out Membrane construct must emit N_DEGRON_SKIPPED: {:?}",
-        rep_mem.diagnostics
+        rep_mem.all_diagnostics()
     );
     // (c) Intact native Met1-Arg (Cytosolic, no cleavage) -> NEVER Warning (Info or Pass only)
     let native_mr = ">native_mr\nMRDEKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDQLSGAEK";
@@ -1661,12 +1661,12 @@ fn test_wave_a1_ndegron_compartment_and_neo_nterm_gating() {
         .audit_construct(&ConstructAuditQuery::new(native_mr))
         .expect("audit intact Met1-Arg");
     assert!(
-        !rep_mr.diagnostics.iter().any(|d| {
+        !rep_mr.all_diagnostics().iter().any(|d| {
             d.code.as_str() == "N_DEGRON_HALF_LIFE_RISK"
                 && d.severity == ConstructDiagnosticSeverity::Warning
         }),
         "Intact Met1 construct must not emit N_DEGRON_HALF_LIFE_RISK Warning: {:?}",
-        rep_mr.diagnostics
+        rep_mr.all_diagnostics()
     );
     // (d) Post-cleavage neo-N-terminus (His6-TEV-Phe/Asp exposing primary/secondary Arg/N-end) -> Warning!
     let cleaved_phe =
@@ -1675,12 +1675,12 @@ fn test_wave_a1_ndegron_compartment_and_neo_nterm_gating() {
         .audit_construct(&ConstructAuditQuery::new(cleaved_phe))
         .expect("audit cleaved neo-N-term Phe");
     assert!(
-        rep_phe.diagnostics.iter().any(|d| {
+        rep_phe.all_diagnostics().iter().any(|d| {
             d.code.as_str() == "N_DEGRON_HALF_LIFE_RISK"
                 && d.severity == ConstructDiagnosticSeverity::Warning
         }),
         "Cleaved neo-N-terminal Phe must emit N_DEGRON_HALF_LIFE_RISK Warning: {:?}",
-        rep_phe.diagnostics
+        rep_phe.all_diagnostics()
     );
     let cleaved_asp =
         ">cleaved_asp\nMGSSHHHHHHSSGENLYFQDEKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDQLS";
@@ -1688,12 +1688,12 @@ fn test_wave_a1_ndegron_compartment_and_neo_nterm_gating() {
         .audit_construct(&ConstructAuditQuery::new(cleaved_asp))
         .expect("audit cleaved neo-N-term Asp");
     assert!(
-        rep_asp.diagnostics.iter().any(|d| {
+        rep_asp.all_diagnostics().iter().any(|d| {
             d.code.as_str() == "N_DEGRON_HALF_LIFE_RISK"
                 && d.severity == ConstructDiagnosticSeverity::Warning
         }),
         "Cleaved neo-N-terminal Asp (secondary) must emit N_DEGRON_HALF_LIFE_RISK Warning: {:?}",
-        rep_asp.diagnostics
+        rep_asp.all_diagnostics()
     );
     // (e) Post-cleavage tertiary Asn (N) -> Info (never Warning)
     let cleaved_asn =
@@ -1702,14 +1702,14 @@ fn test_wave_a1_ndegron_compartment_and_neo_nterm_gating() {
         .audit_construct(&ConstructAuditQuery::new(cleaved_asn))
         .expect("audit cleaved neo-N-term Asn");
     assert!(
-        rep_asn.diagnostics.iter().any(|d| {
+        rep_asn.all_diagnostics().iter().any(|d| {
             d.code.as_str() == "N_DEGRON_HALF_LIFE_RISK"
                 && d.severity == ConstructDiagnosticSeverity::Info
         }),
         "Cleaved neo-N-terminal Asn (tertiary) must emit N_DEGRON_HALF_LIFE_RISK Info: {:?}",
-        rep_asn.diagnostics
+        rep_asn.all_diagnostics()
     );
-    assert!(!rep_asn.diagnostics.iter().any(|d| {
+    assert!(!rep_asn.all_diagnostics().iter().any(|d| {
         d.code.as_str() == "N_DEGRON_HALF_LIFE_RISK"
             && d.severity == ConstructDiagnosticSeverity::Warning
     }));
@@ -1719,7 +1719,7 @@ fn test_wave_a1_ndegron_compartment_and_neo_nterm_gating() {
     let rep_pro = svc
         .audit_construct(&ConstructAuditQuery::new(cleaved_pro))
         .expect("audit cleaved neo-N-term Pro");
-    assert!(!rep_pro.diagnostics.iter().any(|d| {
+    assert!(!rep_pro.all_diagnostics().iter().any(|d| {
         d.code.as_str() == "N_DEGRON_HALF_LIFE_RISK"
             && d.severity == ConstructDiagnosticSeverity::Warning
     }));

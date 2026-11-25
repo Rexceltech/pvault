@@ -1155,7 +1155,11 @@ fn n_degron_timms2019_dong2018_frottin2006_and_prose_invariants() {
     );
     assert!(mg.eukaryotic_direct.tier.is_destabilizing());
     assert!(!mg.eukaryotic_direct.tier.is_primary_or_secondary());
-    assert!(!mg.recommendation.contains("ENLYFQ|G"));
+    assert!(
+        !mg.recommendation
+            .as_deref()
+            .is_some_and(|r| r.contains("ENLYFQ|G"))
+    );
 
     // Yan (2021) Mol. Cell acidic P2' shielding: M-G-D / M-G-E -> Stabilizing
     for seq in [b"MGDLV", b"MGELV"] {
@@ -1218,7 +1222,12 @@ fn n_degron_timms2019_dong2018_frottin2006_and_prose_invariants() {
             audit.eukaryotic_direct.pathway,
             NDegronPathway::EukUbrType1Basic
         );
-        assert!(!audit.recommendation.contains("UBR/NatC"));
+        assert!(
+            !audit
+                .recommendation
+                .as_deref()
+                .is_some_and(|r| r.contains("UBR/NatC"))
+        );
     }
     for seq in [b"MDALV", b"MEALV", b"MNALV", b"MQALV"] {
         let audit = evaluate_n_degron_audit(&parse_seq(seq));
