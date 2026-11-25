@@ -541,7 +541,7 @@ fn hit_passes_pooling_coverage(
 /// always includes the cluster centroid (`meta.first_seq_id`) first when eligible, then sorts
 /// a bounded `<= 512` candidate pool by `(pct_id_to_centroid ASC, seq_id ASC)` via $O(1)$
 /// `mmap` `seq_dir` lookups and picks across evenly spaced divergence strata.
-fn select_diverse_cluster_member_ids(
+pub(crate) fn select_diverse_cluster_member_ids(
     view: &pvault_storage::format::PinnedIndexView<'_>,
     cluster_id: ClusterId,
     meta: &pvault_core::types::RawClusterMeta,

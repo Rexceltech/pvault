@@ -62,6 +62,10 @@ impl Default for QueryColGapPenalty {
     }
 }
 
+/// Canonical gap/unaligned sentinel byte inside flat projected PSSM member slabs
+/// (`INV-PSSM-MEMBER-ENRICHED-SEED-1`). Bit-identical to `pvault_codec::delta_codec::CENTROID_GAP_BYTE`.
+pub const PSSM_PROJECTED_GAP_BYTE: u8 = u8::MAX;
+
 /// Seed centroid slice, alignment delta, sequence identity, and cluster member count used to
 /// synthesize a Henikoff + cluster-size weighted [`QueryPssmProfile`] (`INV-PSSM-HENIKOFF-1`).
 #[derive(Copy, Clone, Debug)]
@@ -72,82 +76,379 @@ pub struct PssmSeedCentroid<'a> {
     pub member_count: u32,
 }
 
-/// Projected per-seed column residue matrix (`u8::MAX` = unaligned/gap) and per-column indel statistics.
+/// Per-row weighting and cluster-lineage metadata for a pre-projected `.pvpack` member row
+/// supplied to [`QueryPssmProfile::from_seeds_and_projected_members`] (`INV-PSSM-MEMBER-ENRICHED-SEED-1`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct PssmProjectedRowMeta {
+    /// Effective cluster weighting count (`1` for individually sampled `.pvpack` members).
+    pub weight_member_count: u32,
+    /// Aligned sequence identity percentage (`0..=100`) to the query.
+    pub pct_id_aligned: u8,
+    /// Optional `0`-based index into `seeds` identifying the parent cluster centroid from which
+    /// this member was expanded. Used strictly post-deduplication to normalize the parent
+    /// centroid's weight to `1` iff at least one distinct member survives (`INV-PSSM-NO-CLUSTER-DOUBLE-COUNT-4`).
+    pub parent_seed_idx: Option<u16>,
+}
+
+/// Flat contiguous row-major slab of pre-projected `.pvpack` member match columns
+/// (`num_rows * query_len` bytes, `0..Residue::COUNT` = aligned residue,
+/// [`PSSM_PROJECTED_GAP_BYTE`] = gap/unaligned) (`INV-PSSM-ZERO-HOT-RAM-AND-ZEROCOPY-2`).
+#[derive(Copy, Clone, Debug)]
+pub struct PssmProjectedMemberSlab<'a> {
+    pub aligned_aa: &'a [u8],
+    pub row_meta: &'a [PssmProjectedRowMeta],
+}
+
+impl PssmProjectedMemberSlab<'_> {
+    pub const EMPTY: Self = Self {
+        aligned_aa: &[],
+        row_meta: &[],
+    };
+
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.row_meta.is_empty() || self.aligned_aa.is_empty()
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+struct CandidateProjectedRow {
+    meta: PssmProjectedRowMeta,
+    centroid_seed_idx: Option<usize>,
+    input_order: usize,
+}
+
+#[inline]
+fn dedup_row_rank_key(cand: &CandidateProjectedRow) -> (bool, u32, u8, core::cmp::Reverse<usize>) {
+    (
+        cand.centroid_seed_idx.is_some(),
+        cand.meta.weight_member_count,
+        cand.meta.pct_id_aligned,
+        core::cmp::Reverse(cand.input_order),
+    )
+}
+
+#[inline]
+fn fnv1a_row_hash(row: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in row {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3u64);
+    }
+    h
+}
+
+/// Projected per-seed column residue matrix (`u8::MAX` = unaligned/gap) and dimensionally
+/// homogeneous per-column indel statistics (`INV-PSSM-EXACT-DEDUP-AND-GAP-HOMOGENEITY-5`).
 struct ProjectedSeedMsa {
-    /// Flat `seeds.len() * q_len` residue table (`0..20` or `u8::MAX`).
+    /// Flat `row_meta.len() * q_len` residue table (`0..Residue::COUNT` or `u8::MAX`).
     aligned_aa: Vec<u8>,
-    /// Number of aligned seeds (`Match` or `Substitute`) at each query column.
+    /// Per-row effective weighting metadata (`len == n_kept_rows`).
+    row_meta: Vec<PssmProjectedRowMeta>,
+    /// Number of aligned rows (`Match` or `Substitute`) at each query column (`<= n_kept_rows`).
     match_sub_count: Vec<u16>,
-    /// Number of seed `Delete` or adjacent `Insert` events at each query column.
-    indel_events: Vec<u16>,
+    /// Number of deletion events at each query column across all kept rows (`<= n_kept_rows`).
+    delete_events: Vec<u16>,
+    /// Number of centroid `Insert` anchor events at each query column across kept centroids.
+    insert_events: Vec<u16>,
+    /// Number of kept centroid rows (denominator for `insert_events`).
+    n_kept_centroids: usize,
 }
 
 impl ProjectedSeedMsa {
     fn from_seeds(q_len: usize, seeds: &[PssmSeedCentroid<'_>]) -> Self {
-        let mut aligned_aa = vec![u8::MAX; seeds.len().saturating_mul(q_len)];
+        let mut aligned_aa = vec![PSSM_PROJECTED_GAP_BYTE; seeds.len().saturating_mul(q_len)];
+        let mut row_meta = Vec::with_capacity(seeds.len());
         let mut match_sub_count = vec![0u16; q_len];
-        let mut indel_events = vec![0u16; q_len];
+        let mut delete_events = vec![0u16; q_len];
+        let mut insert_events = vec![0u16; q_len];
 
         for (s_idx, seed) in seeds.iter().enumerate() {
             let row_base = s_idx * q_len;
-            let mut q_pos = usize::from(seed.query_to_centroid.start_pos);
-            let mut c_pos = 0usize;
-            for op in &seed.query_to_centroid.ops {
-                match op {
-                    DeltaOp::Match { len } => {
-                        let n = usize::from(len.get());
-                        Self::record_aligned_run(
-                            seed.residues,
-                            &mut aligned_aa[row_base..row_base + q_len],
-                            &mut match_sub_count,
-                            q_pos,
-                            c_pos,
-                            n,
-                        );
-                        q_pos = q_pos.saturating_add(n);
-                        c_pos = c_pos.saturating_add(n);
-                    }
-                    DeltaOp::Substitute { ranks } => {
-                        let n = ranks.len();
-                        Self::record_aligned_run(
-                            seed.residues,
-                            &mut aligned_aa[row_base..row_base + q_len],
-                            &mut match_sub_count,
-                            q_pos,
-                            c_pos,
-                            n,
-                        );
-                        q_pos = q_pos.saturating_add(n);
-                        c_pos = c_pos.saturating_add(n);
-                    }
-                    DeltaOp::Insert { residues } => {
-                        if q_len > 0 && !residues.is_empty() {
-                            let anchor = q_pos.min(q_len - 1);
-                            indel_events[anchor] = indel_events[anchor].saturating_add(1);
-                            if q_pos > 0 && q_pos - 1 < q_len {
-                                indel_events[q_pos - 1] = indel_events[q_pos - 1].saturating_add(1);
-                            }
-                        }
-                        c_pos = c_pos.saturating_add(residues.len());
-                    }
-                    DeltaOp::Delete { len } => {
-                        let n = usize::from(len.get());
-                        for offset in 0..n {
-                            let qi = q_pos.saturating_add(offset);
-                            if let Some(slot) = indel_events.get_mut(qi) {
-                                *slot = slot.saturating_add(1);
-                            }
-                        }
-                        q_pos = q_pos.saturating_add(n);
-                    }
-                }
-            }
+            Self::project_centroid_row(
+                seed,
+                &mut aligned_aa[row_base..row_base + q_len],
+                Some(&mut match_sub_count),
+                Some((&mut delete_events, &mut insert_events)),
+            );
+            row_meta.push(PssmProjectedRowMeta {
+                weight_member_count: seed.member_count,
+                pct_id_aligned: seed.pct_id_aligned,
+                parent_seed_idx: None,
+            });
         }
 
         Self {
             aligned_aa,
+            row_meta,
             match_sub_count,
-            indel_events,
+            delete_events,
+            insert_events,
+            n_kept_centroids: seeds.len(),
+        }
+    }
+
+    fn from_seeds_and_members(
+        q_len: usize,
+        seeds: &[PssmSeedCentroid<'_>],
+        members: PssmProjectedMemberSlab<'_>,
+    ) -> Self {
+        let valid_member_rows = members
+            .aligned_aa
+            .len()
+            .checked_div(q_len)
+            .unwrap_or(0)
+            .min(members.row_meta.len());
+        let max_cands = seeds.len().saturating_add(valid_member_rows);
+        let mut cand_aa = Vec::with_capacity(max_cands.saturating_mul(q_len));
+        let mut cand_meta = Vec::with_capacity(max_cands);
+
+        for (s_idx, seed) in seeds.iter().enumerate() {
+            let row_base = cand_aa.len();
+            cand_aa.resize(row_base + q_len, PSSM_PROJECTED_GAP_BYTE);
+            Self::project_centroid_row(seed, &mut cand_aa[row_base..row_base + q_len], None, None);
+            cand_meta.push(CandidateProjectedRow {
+                meta: PssmProjectedRowMeta {
+                    weight_member_count: seed.member_count,
+                    pct_id_aligned: seed.pct_id_aligned,
+                    parent_seed_idx: None,
+                },
+                centroid_seed_idx: Some(s_idx),
+                input_order: cand_meta.len(),
+            });
+        }
+
+        let valid_code_limit = u8::try_from(Residue::COUNT).unwrap_or(26);
+        for m_idx in 0..valid_member_rows {
+            let src = &members.aligned_aa[m_idx * q_len..(m_idx + 1) * q_len];
+            let row_base = cand_aa.len();
+            let mut non_gap = 0usize;
+            for &b in src {
+                if b < valid_code_limit {
+                    cand_aa.push(b);
+                    non_gap += 1;
+                } else {
+                    cand_aa.push(PSSM_PROJECTED_GAP_BYTE);
+                }
+            }
+            if non_gap == 0 {
+                cand_aa.truncate(row_base);
+                continue;
+            }
+            cand_meta.push(CandidateProjectedRow {
+                meta: members.row_meta[m_idx],
+                centroid_seed_idx: None,
+                input_order: cand_meta.len(),
+            });
+        }
+
+        let kept_cands = Self::dedup_candidate_rows(q_len, &cand_aa, &cand_meta);
+        Self::assemble_kept_rows(q_len, seeds, &cand_aa, &cand_meta, &kept_cands)
+    }
+
+    fn dedup_candidate_rows(
+        q_len: usize,
+        cand_aa: &[u8],
+        cand_meta: &[CandidateProjectedRow],
+    ) -> Vec<usize> {
+        let mut heads: std::collections::HashMap<u64, usize> =
+            std::collections::HashMap::with_capacity(cand_meta.len());
+        let mut kept_cands: Vec<usize> = Vec::with_capacity(cand_meta.len());
+        let mut next_slot: Vec<usize> = Vec::with_capacity(cand_meta.len());
+
+        for (c_idx, cand) in cand_meta.iter().enumerate() {
+            let row = &cand_aa[c_idx * q_len..(c_idx + 1) * q_len];
+            let h = fnv1a_row_hash(row);
+            let mut matched_slot: Option<usize> = None;
+            let mut cur = heads.get(&h).copied().unwrap_or(usize::MAX);
+            while cur != usize::MAX {
+                let ex_idx = kept_cands[cur];
+                let ex_row = &cand_aa[ex_idx * q_len..(ex_idx + 1) * q_len];
+                if ex_row == row {
+                    matched_slot = Some(cur);
+                    break;
+                }
+                cur = next_slot[cur];
+            }
+            if let Some(slot) = matched_slot {
+                let ex_idx = kept_cands[slot];
+                if dedup_row_rank_key(cand) > dedup_row_rank_key(&cand_meta[ex_idx]) {
+                    kept_cands[slot] = c_idx;
+                }
+            } else {
+                let new_slot = kept_cands.len();
+                let prev_head = heads.insert(h, new_slot).unwrap_or(usize::MAX);
+                kept_cands.push(c_idx);
+                next_slot.push(prev_head);
+            }
+        }
+        kept_cands.sort_unstable();
+        kept_cands
+    }
+
+    fn assemble_kept_rows(
+        q_len: usize,
+        seeds: &[PssmSeedCentroid<'_>],
+        cand_aa: &[u8],
+        cand_meta: &[CandidateProjectedRow],
+        kept_cands: &[usize],
+    ) -> Self {
+        let mut centroid_has_surviving_member = vec![false; seeds.len()];
+        for &c_idx in kept_cands {
+            let cand = &cand_meta[c_idx];
+            if cand.centroid_seed_idx.is_none()
+                && let Some(p_idx) = cand.meta.parent_seed_idx
+                && let Some(slot) = centroid_has_surviving_member.get_mut(usize::from(p_idx))
+            {
+                *slot = true;
+            }
+        }
+
+        let mut aligned_aa = Vec::with_capacity(kept_cands.len().saturating_mul(q_len));
+        let mut row_meta = Vec::with_capacity(kept_cands.len());
+        let mut match_sub_count = vec![0u16; q_len];
+        let mut delete_events = vec![0u16; q_len];
+        let mut insert_events = vec![0u16; q_len];
+        let mut n_kept_centroids = 0usize;
+        let valid_code_limit = u8::try_from(Residue::COUNT).unwrap_or(26);
+
+        for &c_idx in kept_cands {
+            let cand = &cand_meta[c_idx];
+            let row = &cand_aa[c_idx * q_len..(c_idx + 1) * q_len];
+            aligned_aa.extend_from_slice(row);
+            for (qi, &b) in row.iter().enumerate() {
+                if b < valid_code_limit {
+                    match_sub_count[qi] = match_sub_count[qi].saturating_add(1);
+                }
+            }
+            let mut meta = cand.meta;
+            if let Some(s_idx) = cand.centroid_seed_idx {
+                n_kept_centroids += 1;
+                if centroid_has_surviving_member[s_idx] {
+                    meta.weight_member_count = 1;
+                }
+                Self::record_centroid_indels(
+                    &seeds[s_idx],
+                    q_len,
+                    &mut delete_events,
+                    &mut insert_events,
+                );
+            }
+            row_meta.push(meta);
+        }
+
+        Self {
+            aligned_aa,
+            row_meta,
+            match_sub_count,
+            delete_events,
+            insert_events,
+            n_kept_centroids,
+        }
+    }
+
+    fn project_centroid_row(
+        seed: &PssmSeedCentroid<'_>,
+        seed_row: &mut [u8],
+        mut match_sub_count: Option<&mut [u16]>,
+        mut indels: Option<(&mut [u16], &mut [u16])>,
+    ) {
+        let q_len = seed_row.len();
+        let mut q_pos = usize::from(seed.query_to_centroid.start_pos);
+        let mut c_pos = 0usize;
+        for op in &seed.query_to_centroid.ops {
+            match op {
+                DeltaOp::Match { len } => {
+                    let n = usize::from(len.get());
+                    Self::record_aligned_run(
+                        seed.residues,
+                        seed_row,
+                        match_sub_count.as_deref_mut(),
+                        q_pos,
+                        c_pos,
+                        n,
+                    );
+                    q_pos = q_pos.saturating_add(n);
+                    c_pos = c_pos.saturating_add(n);
+                }
+                DeltaOp::Substitute { ranks } => {
+                    let n = ranks.len();
+                    Self::record_aligned_run(
+                        seed.residues,
+                        seed_row,
+                        match_sub_count.as_deref_mut(),
+                        q_pos,
+                        c_pos,
+                        n,
+                    );
+                    q_pos = q_pos.saturating_add(n);
+                    c_pos = c_pos.saturating_add(n);
+                }
+                DeltaOp::Insert { residues } => {
+                    if let Some((_, ref mut ins_events)) = indels
+                        && q_len > 0
+                        && !residues.is_empty()
+                    {
+                        let anchor = q_pos.min(q_len - 1);
+                        ins_events[anchor] = ins_events[anchor].saturating_add(1);
+                        if q_pos > 0 && q_pos - 1 < q_len {
+                            ins_events[q_pos - 1] = ins_events[q_pos - 1].saturating_add(1);
+                        }
+                    }
+                    c_pos = c_pos.saturating_add(residues.len());
+                }
+                DeltaOp::Delete { len } => {
+                    let n = usize::from(len.get());
+                    if let Some((ref mut del_events, _)) = indels {
+                        for offset in 0..n {
+                            let qi = q_pos.saturating_add(offset);
+                            if let Some(slot) = del_events.get_mut(qi) {
+                                *slot = slot.saturating_add(1);
+                            }
+                        }
+                    }
+                    q_pos = q_pos.saturating_add(n);
+                }
+            }
+        }
+    }
+
+    fn record_centroid_indels(
+        seed: &PssmSeedCentroid<'_>,
+        q_len: usize,
+        delete_events: &mut [u16],
+        insert_events: &mut [u16],
+    ) {
+        let mut q_pos = usize::from(seed.query_to_centroid.start_pos);
+        for op in &seed.query_to_centroid.ops {
+            match op {
+                DeltaOp::Match { len } => {
+                    q_pos = q_pos.saturating_add(usize::from(len.get()));
+                }
+                DeltaOp::Substitute { ranks } => {
+                    q_pos = q_pos.saturating_add(ranks.len());
+                }
+                DeltaOp::Insert { residues } => {
+                    if q_len > 0 && !residues.is_empty() {
+                        let anchor = q_pos.min(q_len - 1);
+                        insert_events[anchor] = insert_events[anchor].saturating_add(1);
+                        if q_pos > 0 && q_pos - 1 < q_len {
+                            insert_events[q_pos - 1] = insert_events[q_pos - 1].saturating_add(1);
+                        }
+                    }
+                }
+                DeltaOp::Delete { len } => {
+                    let n = usize::from(len.get());
+                    for offset in 0..n {
+                        let qi = q_pos.saturating_add(offset);
+                        if let Some(slot) = delete_events.get_mut(qi) {
+                            *slot = slot.saturating_add(1);
+                        }
+                    }
+                    q_pos = q_pos.saturating_add(n);
+                }
+            }
         }
     }
 
@@ -155,7 +456,7 @@ impl ProjectedSeedMsa {
     fn record_aligned_run(
         centroid: &[Residue],
         seed_row: &mut [u8],
-        match_sub_count: &mut [u16],
+        mut match_sub_count: Option<&mut [u16]>,
         q_pos: usize,
         c_pos: usize,
         n: usize,
@@ -168,29 +469,28 @@ impl ProjectedSeedMsa {
                 && let Some(&c_res) = centroid.get(ci)
             {
                 seed_row[qi] = c_res.as_u8();
-                match_sub_count[qi] = match_sub_count[qi].saturating_add(1);
+                if let Some(ref mut counts) = match_sub_count {
+                    counts[qi] = counts[qi].saturating_add(1);
+                }
             }
         }
     }
 
     /// Computes normalized Henikoff & Henikoff (1994) position-based sequence weights scaled by
-    /// `1 + 0.25 * ilog2(member_count)` (`INV-PSSM-HENIKOFF-1`) alongside per-seed mean canonical
-    /// column diversity $\bar{R}_s$ (Altschul et al. 1997 / Schäffer et al. 2001) in $O(L \cdot S)$
-    /// (`INV-PSSM-NEFF-LINEAR-2`).
+    /// `1 + 0.25 * ilog2(weight_member_count)` (`INV-PSSM-HENIKOFF-1`) alongside per-row mean
+    /// canonical column diversity $\bar{R}_s$ (Altschul et al. 1997 / Schäffer et al. 2001) in
+    /// $O(L \cdot S)$ (`INV-PSSM-NEFF-LINEAR-2`).
     ///
-    /// Index `0` of `weights` is the query sequence; indices `1..=seeds.len()` correspond to `seeds`.
-    /// `seed_mean_diversity` has length `seeds.len()`.
+    /// Index `0` of `weights` is the query sequence; indices `1..=row_meta.len()` correspond to kept rows.
+    /// `seed_mean_diversity` has length `row_meta.len()`.
     #[expect(
         clippy::cast_precision_loss,
-        reason = "Sequence and column counts are <= 4096 and fit exactly in f32 mantissa"
+        reason = "Sequence and column counts are <= 65535 and fit exactly in f32 mantissa"
     )]
-    fn compute_sequence_weights_and_diversity(
-        &self,
-        query: &[Residue],
-        seeds: &[PssmSeedCentroid<'_>],
-    ) -> (Vec<f32>, Vec<f32>) {
+    fn compute_sequence_weights_and_diversity(&self, query: &[Residue]) -> (Vec<f32>, Vec<f32>) {
         let q_len = query.len();
-        let n_seqs = seeds.len() + 1;
+        let n_rows = self.row_meta.len();
+        let n_seqs = n_rows + 1;
         let mut henikoff_accum = vec![0.0f32; n_seqs];
         let mut aligned_cols = vec![0u32; n_seqs];
         let mut col_canon_diversity = vec![0u8; q_len];
@@ -200,7 +500,7 @@ impl ProjectedSeedMsa {
             let q_aa = q_res.as_usize();
             c_col[q_aa] = 1;
             let mut canon_mask = if q_aa < 20 { 1u32 << q_aa } else { 0u32 };
-            for s_idx in 0..seeds.len() {
+            for s_idx in 0..n_rows {
                 let aa = self.aligned_aa[s_idx * q_len + qi];
                 let aa_u = aa as usize;
                 if aa_u < Residue::COUNT {
@@ -225,7 +525,7 @@ impl ProjectedSeedMsa {
             henikoff_accum[0] += 1.0 / (r_f32 * f32::from(c_col[q_aa]));
             aligned_cols[0] += 1;
 
-            for s_idx in 0..seeds.len() {
+            for s_idx in 0..n_rows {
                 let aa = self.aligned_aa[s_idx * q_len + qi];
                 if (aa as usize) < Residue::COUNT {
                     let count_aa = c_col[aa as usize];
@@ -243,8 +543,9 @@ impl ProjectedSeedMsa {
             let cluster_mult = if s == 0 {
                 1.25
             } else {
-                let mc = seeds[s - 1].member_count.max(1);
-                let id_bonus = if seeds[s - 1].pct_id_aligned >= 50 {
+                let row_m = self.row_meta[s - 1];
+                let mc = row_m.weight_member_count.max(1);
+                let id_bonus = if row_m.pct_id_aligned >= 50 {
                     0.25
                 } else {
                     0.0
@@ -265,8 +566,8 @@ impl ProjectedSeedMsa {
             }
         }
 
-        // Per-seed mean canonical column diversity across each seed's aligned canonical columns.
-        let mut seed_mean_diversity = vec![1.0f32; seeds.len()];
+        // Per-row mean canonical column diversity across each row's aligned canonical columns.
+        let mut seed_mean_diversity = vec![1.0f32; n_rows];
         for (s_idx, mean_slot) in seed_mean_diversity.iter_mut().enumerate() {
             let row = &self.aligned_aa[s_idx * q_len..(s_idx + 1) * q_len];
             let mut sum_r = 0u32;
@@ -290,22 +591,36 @@ impl ProjectedSeedMsa {
         clippy::cast_precision_loss,
         reason = "Derived gap_open is explicitly clamped to [-14.0, -7.0] before casting to i8"
     )]
-    fn derive_col_gap_penalties(&self, q_len: usize, n_seeds: usize) -> Vec<QueryColGapPenalty> {
-        if n_seeds == 0 {
+    fn derive_col_gap_penalties(&self, q_len: usize) -> Vec<QueryColGapPenalty> {
+        let n_rows = self.row_meta.len();
+        if n_rows == 0 {
             return vec![QueryColGapPenalty::DEFAULT; q_len];
         }
-        let n_seeds_f = n_seeds as f32;
+        let n_rows_f = n_rows as f32;
+        let n_cent_f = self.n_kept_centroids as f32;
         let mut out = Vec::with_capacity(q_len);
         for qi in 0..q_len {
-            let occ = f32::from(self.match_sub_count[qi]) / n_seeds_f;
-            let indel = f32::from(self.indel_events[qi]) / n_seeds_f;
+            let occ = f32::from(self.match_sub_count[qi]) / n_rows_f;
+            let (del_rate, ins_rate) = if self.n_kept_centroids > 0 {
+                (
+                    f32::from(self.delete_events[qi]) / n_cent_f,
+                    f32::from(self.insert_events[qi]) / n_cent_f,
+                )
+            } else {
+                (0.0, 0.0)
+            };
+            let indel = del_rate + ins_rate;
             let penalty = if indel >= 0.15 {
                 let open = (-11.0 + (indel * 16.0).round()).clamp(-11.0, -7.0) as i8;
                 QueryColGapPenalty {
                     gap_open: open,
                     gap_ext: -1,
                 }
-            } else if n_seeds >= 3 && self.indel_events[qi] == 0 && occ >= 0.80 {
+            } else if n_rows >= 3
+                && self.delete_events[qi] == 0
+                && self.insert_events[qi] == 0
+                && occ >= 0.80
+            {
                 let open = (-11.0 - ((occ - 0.5) * 6.0).round()).clamp(-14.0, -11.0) as i8;
                 let ext = if occ >= 0.90 { -2 } else { -1 };
                 QueryColGapPenalty {
@@ -757,20 +1072,108 @@ impl QueryPssmProfile {
         Self::from_rows_and_gaps(query, rows, vec![QueryColGapPenalty::DEFAULT; q_len])
     }
 
-    /// Synthesizes a `QueryPssmProfile` from `query` and Pass-1 seed centroids using
-    /// Henikoff & Henikoff (1994) position-based sequence weights, `log2(member_count)` cluster
-    /// size scaling (`INV-PSSM-HENIKOFF-1`), and per-column indel penalties (`INV-PSSM-INDEL-2`).
+    /// Computes the mean canonical column diversity (`mean_N_c` in `[1.0, 20.0]`) across query
+    /// columns covered by at least one aligned centroid seed (`INV-PSSM-MEMBER-ENRICHED-SEED-1`).
+    ///
+    /// Runs in a single $O(L \cdot S)$ pass with `4 * query.len()` bytes of transient scratch and
+    /// returns `1.0` when `query` or `seeds` is empty.
     #[must_use]
-    pub fn from_seed_centroids(query: &[Residue], seeds: &[PssmSeedCentroid<'_>]) -> Self {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "Query length <= 65535 and sum of per-column diversities (<= 20 * 65535) fit exactly in f32 mantissa"
+    )]
+    pub fn mean_centroid_column_diversity(
+        query: &[Residue],
+        seeds: &[PssmSeedCentroid<'_>],
+    ) -> f32 {
+        const SEED_COVERED_BIT: u32 = 1u32 << 20;
         let q_len = query.len();
         if q_len == 0 || seeds.is_empty() {
+            return 1.0;
+        }
+        let mut col_masks = vec![0u32; q_len];
+        for (qi, &q_res) in query.iter().enumerate() {
+            let q_aa = q_res.as_usize();
+            if q_aa < 20 {
+                col_masks[qi] = 1u32 << q_aa;
+            }
+        }
+        for seed in seeds {
+            let mut q_pos = usize::from(seed.query_to_centroid.start_pos);
+            let mut c_pos = 0usize;
+            for op in &seed.query_to_centroid.ops {
+                match op {
+                    DeltaOp::Match { len } => {
+                        let n = usize::from(len.get());
+                        for offset in 0..n {
+                            let qi = q_pos.saturating_add(offset);
+                            let ci = c_pos.saturating_add(offset);
+                            if qi < q_len
+                                && let Some(&c_res) = seed.residues.get(ci)
+                            {
+                                let c_aa = c_res.as_usize();
+                                col_masks[qi] |= SEED_COVERED_BIT;
+                                if c_aa < 20 {
+                                    col_masks[qi] |= 1u32 << c_aa;
+                                }
+                            }
+                        }
+                        q_pos = q_pos.saturating_add(n);
+                        c_pos = c_pos.saturating_add(n);
+                    }
+                    DeltaOp::Substitute { ranks } => {
+                        let n = ranks.len();
+                        for offset in 0..n {
+                            let qi = q_pos.saturating_add(offset);
+                            let ci = c_pos.saturating_add(offset);
+                            if qi < q_len
+                                && let Some(&c_res) = seed.residues.get(ci)
+                            {
+                                let c_aa = c_res.as_usize();
+                                col_masks[qi] |= SEED_COVERED_BIT;
+                                if c_aa < 20 {
+                                    col_masks[qi] |= 1u32 << c_aa;
+                                }
+                            }
+                        }
+                        q_pos = q_pos.saturating_add(n);
+                        c_pos = c_pos.saturating_add(n);
+                    }
+                    DeltaOp::Insert { residues } => {
+                        c_pos = c_pos.saturating_add(residues.len());
+                    }
+                    DeltaOp::Delete { len } => {
+                        q_pos = q_pos.saturating_add(usize::from(len.get()));
+                    }
+                }
+            }
+        }
+        let mut sum_div = 0u32;
+        let mut covered_cols = 0u32;
+        for mask in col_masks {
+            if (mask & SEED_COVERED_BIT) != 0 {
+                let canon_div = (mask & 0x000F_FFFF).count_ones();
+                if canon_div > 0 {
+                    sum_div += canon_div;
+                    covered_cols += 1;
+                }
+            }
+        }
+        if covered_cols > 0 {
+            (sum_div as f32) / (covered_cols as f32)
+        } else {
+            1.0
+        }
+    }
+
+    fn synthesize_from_projected_msa(query: &[Residue], msa: &ProjectedSeedMsa) -> Self {
+        let q_len = query.len();
+        let n_rows = msa.row_meta.len();
+        if q_len == 0 || n_rows == 0 {
             return Self::from_query_blosum62_prior(query);
         }
-
-        let msa = ProjectedSeedMsa::from_seeds(q_len, seeds);
-        let (seq_weights, seed_mean_diversity) =
-            msa.compute_sequence_weights_and_diversity(query, seeds);
-        let col_gaps = msa.derive_col_gap_penalties(q_len, seeds.len());
+        let (seq_weights, seed_mean_diversity) = msa.compute_sequence_weights_and_diversity(query);
+        let col_gaps = msa.derive_col_gap_penalties(q_len);
 
         let mut rows = Vec::with_capacity(q_len);
         for (qi, &q_res) in query.iter().enumerate() {
@@ -782,7 +1185,7 @@ impl QueryPssmProfile {
             col_weights[q_res.as_usize()] += seq_weights[0];
             let mut div_weight_sum = 0.0f32;
             let mut div_weighted_r = 0.0f32;
-            for s_idx in 0..seeds.len() {
+            for s_idx in 0..n_rows {
                 let aa = msa.aligned_aa[s_idx * q_len + qi];
                 if (aa as usize) < Residue::COUNT {
                     let w = seq_weights[s_idx + 1];
@@ -792,7 +1195,7 @@ impl QueryPssmProfile {
                 }
             }
             // Altschul et al. (1997) / Schäffer et al. (2001) PSI-BLAST independent-observation
-            // count N_c (alpha = N_c - 1) computed from Henikoff-weighted participating-seed mean
+            // count N_c (alpha = N_c - 1) computed from Henikoff-weighted participating-row mean
             // distinct residue types per column (prevents redundant clones from swamping beta = 10).
             let eff_obs = if div_weight_sum > 0.0 {
                 (div_weighted_r / div_weight_sum).max(1.0)
@@ -807,6 +1210,46 @@ impl QueryPssmProfile {
         }
 
         Self::from_rows_and_gaps(query, rows, col_gaps)
+    }
+
+    /// Synthesizes a `QueryPssmProfile` from `query` and Pass-1 seed centroids using
+    /// Henikoff & Henikoff (1994) position-based sequence weights, `log2(member_count)` cluster
+    /// size scaling (`INV-PSSM-HENIKOFF-1`), and per-column indel penalties (`INV-PSSM-INDEL-2`).
+    #[must_use]
+    pub fn from_seed_centroids(query: &[Residue], seeds: &[PssmSeedCentroid<'_>]) -> Self {
+        let q_len = query.len();
+        if q_len == 0 || seeds.is_empty() {
+            return Self::from_query_blosum62_prior(query);
+        }
+
+        let msa = ProjectedSeedMsa::from_seeds(q_len, seeds);
+        Self::synthesize_from_projected_msa(query, &msa)
+    }
+
+    /// Synthesizes a member-enriched `QueryPssmProfile` from `query`, Pass-1 seed centroids, and
+    /// a flat slab of pre-projected `.pvpack` member rows (`INV-PSSM-MEMBER-ENRICHED-SEED-1`).
+    ///
+    /// When `members` is empty, delegates directly to [`Self::from_seed_centroids`] with zero
+    /// overhead. When `members` is non-empty, performs deterministic exact match-string
+    /// deduplication, post-dedup parent-centroid cluster-size normalization
+    /// (`INV-PSSM-NO-CLUSTER-DOUBLE-COUNT-4`), canonical Altschul (1997) / Schäffer (2001)
+    /// `alpha_c = mean_N_c - 1` (`beta = 10`) calibration, and dimensionally homogeneous
+    /// per-column gap-penalty derivation (`INV-PSSM-EXACT-DEDUP-AND-GAP-HOMOGENEITY-5`).
+    #[must_use]
+    pub fn from_seeds_and_projected_members(
+        query: &[Residue],
+        seeds: &[PssmSeedCentroid<'_>],
+        members: PssmProjectedMemberSlab<'_>,
+    ) -> Self {
+        let q_len = query.len();
+        if q_len == 0 || (seeds.is_empty() && members.is_empty()) {
+            return Self::from_query_blosum62_prior(query);
+        }
+        if members.is_empty() {
+            return Self::from_seed_centroids(query, seeds);
+        }
+        let msa = ProjectedSeedMsa::from_seeds_and_members(q_len, seeds, members);
+        Self::synthesize_from_projected_msa(query, &msa)
     }
 
     /// Synthesizes a `QueryPssmProfile` directly from `query` and the top aligned Pass-1 centroids
@@ -1689,6 +2132,415 @@ mod tests {
             "20 diverse homologs conserving D must penalize D->E ({}) at least as strongly as 100 clones ({})",
             pssm_20_diverse.row(5)[e_idx],
             pssm_100_clones.row(5)[e_idx]
+        );
+    }
+
+    #[test]
+    fn projected_members_dedup_post_dedup_centroid_weight_and_no_double_counting() {
+        use super::{PssmProjectedMemberSlab, PssmProjectedRowMeta};
+
+        let query = [
+            Residue::M,
+            Residue::K,
+            Residue::V,
+            Residue::L,
+            Residue::I,
+            Residue::F,
+            Residue::A,
+            Residue::G,
+            Residue::D,
+            Residue::E,
+            Residue::R,
+            Residue::H,
+        ];
+        // Cluster 0: huge cluster (M = 1024), identical to query at col 2 (V).
+        let c0_aln = align_query_to_centroid(&query, &query);
+        // Cluster 1: small diverse cluster (M = 1), W at col 2.
+        let mut c1_seq = query;
+        c1_seq[1] = Residue::R;
+        c1_seq[2] = Residue::W;
+        c1_seq[4] = Residue::V;
+        c1_seq[6] = Residue::S;
+        let c1_aln = align_query_to_centroid(&query, &c1_seq);
+
+        let seeds = [
+            PssmSeedCentroid {
+                residues: &query,
+                query_to_centroid: &c0_aln.query_to_centroid,
+                pct_id_aligned: c0_aln.pct_id_aligned,
+                member_count: 1024,
+            },
+            PssmSeedCentroid {
+                residues: &c1_seq,
+                query_to_centroid: &c1_aln.query_to_centroid,
+                pct_id_aligned: c1_aln.pct_id_aligned,
+                member_count: 1,
+            },
+        ];
+
+        // 1. All sampled members of Cluster 0 project identically to Cluster 0's centroid ->
+        //    dedup collapses them into the centroid, so Cluster 0 MUST retain its full M = 1024
+        //    cluster weight (bit-identical to centroid-only `from_seed_centroids`).
+        let mut identical_slab = Vec::new();
+        let mut identical_meta = Vec::new();
+        for _ in 0..4 {
+            identical_slab.extend(query.iter().map(|r| r.as_u8()));
+            identical_meta.push(PssmProjectedRowMeta {
+                weight_member_count: 1,
+                pct_id_aligned: 100,
+                parent_seed_idx: Some(0),
+            });
+        }
+        let pssm_centroid_only = QueryPssmProfile::from_seed_centroids(&query, &seeds);
+        let pssm_collapsed = QueryPssmProfile::from_seeds_and_projected_members(
+            &query,
+            &seeds,
+            PssmProjectedMemberSlab {
+                aligned_aa: &identical_slab,
+                row_meta: &identical_meta,
+            },
+        );
+        assert_eq!(
+            pssm_collapsed, pssm_centroid_only,
+            "Collapsed identical members must preserve centroid's full member_count=1024 weight post-dedup"
+        );
+    }
+
+    #[test]
+    fn projected_members_dedup_normalizes_expanded_centroid_and_handles_edge_cases() {
+        use super::{PssmProjectedMemberSlab, PssmProjectedRowMeta};
+
+        let query = [
+            Residue::M,
+            Residue::K,
+            Residue::V,
+            Residue::L,
+            Residue::I,
+            Residue::F,
+            Residue::A,
+            Residue::G,
+            Residue::D,
+            Residue::E,
+            Residue::R,
+            Residue::H,
+        ];
+        let c0_aln = align_query_to_centroid(&query, &query);
+        let mut c1_seq = query;
+        c1_seq[1] = Residue::R;
+        c1_seq[2] = Residue::W;
+        c1_seq[4] = Residue::V;
+        c1_seq[6] = Residue::S;
+        let c1_aln = align_query_to_centroid(&query, &c1_seq);
+        let seeds = [
+            PssmSeedCentroid {
+                residues: &query,
+                query_to_centroid: &c0_aln.query_to_centroid,
+                pct_id_aligned: c0_aln.pct_id_aligned,
+                member_count: 1024,
+            },
+            PssmSeedCentroid {
+                residues: &c1_seq,
+                query_to_centroid: &c1_aln.query_to_centroid,
+                pct_id_aligned: c1_aln.pct_id_aligned,
+                member_count: 1,
+            },
+        ];
+
+        // When a genuinely distinct member of Cluster 0 survives dedup, Cluster 0's centroid
+        // weight normalizes to 1 (no double-counting M=1024 alongside its expanded members).
+        let mut distinct_member: Vec<u8> = query.iter().map(|r| r.as_u8()).collect();
+        distinct_member[2] = Residue::Y.as_u8();
+        distinct_member[8] = Residue::N.as_u8();
+        let mut slab_dup_a = Vec::new();
+        slab_dup_a.extend_from_slice(&distinct_member);
+        slab_dup_a.extend_from_slice(&distinct_member);
+        let meta_dup_a = [
+            PssmProjectedRowMeta {
+                weight_member_count: 1,
+                pct_id_aligned: 80,
+                parent_seed_idx: Some(0),
+            },
+            PssmProjectedRowMeta {
+                weight_member_count: 1,
+                pct_id_aligned: 40,
+                parent_seed_idx: Some(0),
+            },
+        ];
+        // Reversed duplicate ordering must yield bit-identical PSSM (deterministic tie-break).
+        let meta_dup_b = [meta_dup_a[1], meta_dup_a[0]];
+        let pssm_a = QueryPssmProfile::from_seeds_and_projected_members(
+            &query,
+            &seeds,
+            PssmProjectedMemberSlab {
+                aligned_aa: &slab_dup_a,
+                row_meta: &meta_dup_a,
+            },
+        );
+        let pssm_b = QueryPssmProfile::from_seeds_and_projected_members(
+            &query,
+            &seeds,
+            PssmProjectedMemberSlab {
+                aligned_aa: &slab_dup_a,
+                row_meta: &meta_dup_b,
+            },
+        );
+        assert_eq!(pssm_a, pssm_b, "Duplicate ordering must be bit-identical");
+
+        // Compare against explicit centroid member_count=1 + single distinct member (no double count).
+        let seeds_norm = [
+            PssmSeedCentroid {
+                member_count: 1,
+                ..seeds[0]
+            },
+            seeds[1],
+        ];
+        let pssm_no_double = QueryPssmProfile::from_seeds_and_projected_members(
+            &query,
+            &seeds_norm,
+            PssmProjectedMemberSlab {
+                aligned_aa: &distinct_member,
+                row_meta: &[PssmProjectedRowMeta {
+                    weight_member_count: 1,
+                    pct_id_aligned: 80,
+                    parent_seed_idx: Some(0),
+                }],
+            },
+        );
+        assert_eq!(
+            pssm_a, pssm_no_double,
+            "Expanded cluster centroid weight must normalize to 1 post-dedup (zero double-counting)"
+        );
+    }
+
+    #[test]
+    fn projected_members_ignores_all_gap_and_truncated_slabs() {
+        use super::{PSSM_PROJECTED_GAP_BYTE, PssmProjectedMemberSlab, PssmProjectedRowMeta};
+
+        let query = [
+            Residue::M,
+            Residue::K,
+            Residue::V,
+            Residue::L,
+            Residue::I,
+            Residue::F,
+            Residue::A,
+            Residue::G,
+        ];
+        let aln = align_query_to_centroid(&query, &query);
+        let seeds = [PssmSeedCentroid {
+            residues: &query,
+            query_to_centroid: &aln.query_to_centroid,
+            pct_id_aligned: aln.pct_id_aligned,
+            member_count: 1024,
+        }];
+        let pssm_centroid_only = QueryPssmProfile::from_seed_centroids(&query, &seeds);
+        let all_gap = vec![PSSM_PROJECTED_GAP_BYTE; query.len()];
+        let pssm_gap_only = QueryPssmProfile::from_seeds_and_projected_members(
+            &query,
+            &seeds,
+            PssmProjectedMemberSlab {
+                aligned_aa: &all_gap,
+                row_meta: &[
+                    PssmProjectedRowMeta {
+                        weight_member_count: 1,
+                        pct_id_aligned: 50,
+                        parent_seed_idx: Some(99),
+                    },
+                    PssmProjectedRowMeta {
+                        weight_member_count: 1,
+                        pct_id_aligned: 50,
+                        parent_seed_idx: None,
+                    },
+                ],
+            },
+        );
+        assert_eq!(pssm_gap_only, pssm_centroid_only);
+    }
+
+    #[test]
+    fn projected_members_preserve_centroid_insert_loop_softening_and_member_deletions() {
+        use super::{PSSM_PROJECTED_GAP_BYTE, PssmProjectedMemberSlab, PssmProjectedRowMeta};
+
+        let query = [
+            Residue::M,
+            Residue::K,
+            Residue::V,
+            Residue::L,
+            Residue::I,
+            Residue::F,
+            Residue::A,
+            Residue::W,
+            Residue::D,
+            Residue::E,
+            Residue::R,
+            Residue::G,
+        ];
+        // Centroid with a 2-aa insertion (P, S) between query cols 4 (I) and 5 (F).
+        let centroid_with_ins = [
+            Residue::M,
+            Residue::K,
+            Residue::V,
+            Residue::L,
+            Residue::I,
+            Residue::P,
+            Residue::S,
+            Residue::F,
+            Residue::A,
+            Residue::W,
+            Residue::D,
+            Residue::E,
+            Residue::R,
+            Residue::G,
+        ];
+        let aln = align_query_to_centroid(&query, &centroid_with_ins);
+        let seeds = [PssmSeedCentroid {
+            residues: &centroid_with_ins,
+            query_to_centroid: &aln.query_to_centroid,
+            pct_id_aligned: aln.pct_id_aligned,
+            member_count: 64,
+        }];
+        let pssm_centroid_only = QueryPssmProfile::from_seed_centroids(&query, &seeds);
+        let loop_col = (0..query.len())
+            .find(|&qi| {
+                pssm_centroid_only.col_gap_penalty(qi).gap_open
+                    > QueryColGapPenalty::DEFAULT.gap_open
+            })
+            .expect("centroid DeltaOp::Insert must soften at least one loop anchor column");
+
+        // Expand k = 8 distinct members (no deletions at loop_col, but internal deletion at col 8).
+        let mut slab = Vec::new();
+        let mut meta = Vec::new();
+        for m in 0..8usize {
+            let mut row: Vec<u8> = query.iter().map(|r| r.as_u8()).collect();
+            row[1] = Residue::ALL[(m + 2) % 20].as_u8();
+            row[8] = PSSM_PROJECTED_GAP_BYTE;
+            slab.extend_from_slice(&row);
+            meta.push(PssmProjectedRowMeta {
+                weight_member_count: 1,
+                pct_id_aligned: 75,
+                parent_seed_idx: Some(0),
+            });
+        }
+
+        let pssm_enriched = QueryPssmProfile::from_seeds_and_projected_members(
+            &query,
+            &seeds,
+            PssmProjectedMemberSlab {
+                aligned_aa: &slab,
+                row_meta: &meta,
+            },
+        );
+        assert!(
+            pssm_enriched.col_gap_penalty(loop_col).gap_open > QueryColGapPenalty::DEFAULT.gap_open,
+            "Expanding 8 members must NOT dilute centroid DeltaOp::Insert softening at col {loop_col}: got {:?}",
+            pssm_enriched.col_gap_penalty(loop_col)
+        );
+        assert_eq!(
+            pssm_enriched.col_gap_penalty(8),
+            QueryColGapPenalty::DEFAULT,
+            "Gappy .pvpack members must NOT spuriously soften centroid-anchored core gap penalties at col 8"
+        );
+    }
+
+    #[test]
+    fn projected_members_altschul_calibration_and_mean_diversity_gate() {
+        use super::{PssmProjectedMemberSlab, PssmProjectedRowMeta};
+
+        let query = [
+            Residue::M,
+            Residue::K,
+            Residue::V,
+            Residue::L,
+            Residue::I,
+            Residue::D,
+            Residue::F,
+            Residue::A,
+            Residue::G,
+            Residue::T,
+            Residue::S,
+            Residue::Y,
+        ];
+        let self_aln = align_query_to_centroid(&query, &query);
+        let clone_seed = [PssmSeedCentroid {
+            residues: &query,
+            query_to_centroid: &self_aln.query_to_centroid,
+            pct_id_aligned: 100,
+            member_count: 1,
+        }];
+        assert!(
+            (QueryPssmProfile::mean_centroid_column_diversity(&query, &clone_seed) - 1.0).abs()
+                < 1e-6
+        );
+        assert!((QueryPssmProfile::mean_centroid_column_diversity(&query, &[]) - 1.0).abs() < 1e-6);
+
+        // 100 identical projected member clones collapse to BLOSUM62 prior (alpha = 0).
+        let prior = QueryPssmProfile::from_query_blosum62_prior(&query);
+        let mut clone_slab = Vec::new();
+        let mut clone_meta = Vec::new();
+        for _ in 0..100 {
+            clone_slab.extend(query.iter().map(|r| r.as_u8()));
+            clone_meta.push(PssmProjectedRowMeta {
+                weight_member_count: 1,
+                pct_id_aligned: 100,
+                parent_seed_idx: Some(0),
+            });
+        }
+        let pssm_clones = QueryPssmProfile::from_seeds_and_projected_members(
+            &query,
+            &clone_seed,
+            PssmProjectedMemberSlab {
+                aligned_aa: &clone_slab,
+                row_meta: &clone_meta,
+            },
+        );
+        assert!(
+            (pssm_clones.row(5)[Residue::D.as_usize()] - prior.row(5)[Residue::D.as_usize()]).abs()
+                <= 1
+        );
+
+        // 20 diverse projected members conserving D at col 5 lift D's log-odds strictly above clones.
+        let mut div_slab = Vec::new();
+        let mut div_meta = Vec::new();
+        for h in 0..20usize {
+            let mut row: Vec<u8> = query.iter().map(|r| r.as_u8()).collect();
+            for (pos, slot) in row.iter_mut().enumerate() {
+                if pos != 5 && pos % 2 == 0 {
+                    *slot = Residue::ALL[(pos + h) % 20].as_u8();
+                }
+            }
+            div_slab.extend_from_slice(&row);
+            div_meta.push(PssmProjectedRowMeta {
+                weight_member_count: 1,
+                pct_id_aligned: 55,
+                parent_seed_idx: Some(0),
+            });
+        }
+        let pssm_div = QueryPssmProfile::from_seeds_and_projected_members(
+            &query,
+            &clone_seed,
+            PssmProjectedMemberSlab {
+                aligned_aa: &div_slab,
+                row_meta: &div_meta,
+            },
+        );
+        assert!(
+            pssm_div.row(5)[Residue::D.as_usize()] > pssm_clones.row(5)[Residue::D.as_usize()],
+            "Diverse projected members conserving D must lift col 5 log-odds ({} vs {})",
+            pssm_div.row(5)[Residue::D.as_usize()],
+            pssm_clones.row(5)[Residue::D.as_usize()]
+        );
+
+        // Standalone non-empty members with empty seeds must also synthesize cleanly.
+        let pssm_members_only = QueryPssmProfile::from_seeds_and_projected_members(
+            &query,
+            &[],
+            PssmProjectedMemberSlab {
+                aligned_aa: &div_slab,
+                row_meta: &div_meta,
+            },
+        );
+        assert!(
+            pssm_members_only.row(5)[Residue::D.as_usize()] > prior.row(5)[Residue::D.as_usize()]
         );
     }
 }

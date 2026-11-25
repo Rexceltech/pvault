@@ -75,9 +75,16 @@ impl ProfilePassTier {
     }
 }
 
+pub(super) struct CollectedPass2Seeds {
+    pub(super) seed_centroids: Vec<SeedCentroidEntry>,
+    pub(super) frontier_seed_positions: Vec<usize>,
+    pub(super) local_seed_clusters: Vec<(usize, ClusterId)>,
+}
+
 pub(super) struct ProfilePassShortlistSpec<'a> {
     pub(super) seed_centroids: &'a [SeedCentroidEntry],
     pub(super) frontier_seed_positions: &'a [usize],
+    pub(super) extra_native_seeds: &'a super::dp_refine::ExtraNativeMemberSeeds,
     pub(super) pssm: &'a QueryPssmProfile,
     pub(super) tier: ProfilePassTier,
 }
@@ -198,7 +205,7 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
         hits: &[TransitiveClusterHit],
         frontier_offset: usize,
         seed_cache: &mut std::collections::HashMap<ClusterId, SeedCentroidEntry>,
-    ) -> (Vec<SeedCentroidEntry>, Vec<usize>) {
+    ) -> CollectedPass2Seeds {
         let view = self.reader.index_view();
         let arena = view.centroid_arena();
         let seed_indices = select_frontier_seed_indices(hits.len(), frontier_offset);
@@ -215,7 +222,7 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
                 let mut entry = cached.clone();
                 entry.query_to_centroid = hit.query_to_centroid.clone();
                 entry.pct_id_aligned = hit.pct_id_aligned;
-                local_seeds.push((entry, is_frontier));
+                local_seeds.push((entry, hit.cluster_id, is_frontier));
                 continue;
             }
             let Some(meta) = view.cluster_meta(hit.cluster_id) else {
@@ -238,7 +245,7 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
                 member_count: hit.member_count,
             };
             seed_cache.insert(hit.cluster_id, entry.clone());
-            local_seeds.push((entry, is_frontier));
+            local_seeds.push((entry, hit.cluster_id, is_frontier));
         }
         interleave_local_and_external_seeds(
             local_seeds,
@@ -249,12 +256,18 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
     fn build_pass2_multi_kmer_scorer(
         &self,
         seed_centroids: &[SeedCentroidEntry],
+        extra_native_seeds: &super::dp_refine::ExtraNativeMemberSeeds,
     ) -> MultiQueryKmerScorer {
         let kmer_indices = select_strided_indices(seed_centroids.len(), MAX_PASS2_KMER_SCORERS);
-        let mut scorers = Vec::with_capacity(1 + kmer_indices.len());
+        let extra_slots = MAX_PASS2_KMER_SCORERS.saturating_sub(kmer_indices.len());
+        let extra_indices = select_strided_indices(extra_native_seeds.count(), extra_slots);
+        let mut scorers = Vec::with_capacity(1 + kmer_indices.len() + extra_indices.len());
         scorers.push(QueryKmerScorer::new(self.query));
         for idx in kmer_indices {
             scorers.push(QueryKmerScorer::new(&seed_centroids[idx].residues));
+        }
+        for idx in extra_indices {
+            scorers.push(QueryKmerScorer::new(extra_native_seeds.slice(idx)));
         }
         MultiQueryKmerScorer::from_scorers(&scorers)
     }
@@ -335,6 +348,12 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
             select_strided_indices(seed_centroids.len(), MAX_PASS2_SYNCMER_SEEDS)
         };
 
+        let (extra_seed_offsets, extra_seed_data) = extract_extra_native_member_syncmer_csr(
+            shortlist_spec.extra_native_seeds,
+            shortlist_spec.tier,
+            syncmer_indices.len(),
+        );
+
         let mut expanded_buckets = Vec::new();
         expand_pssm_open_syncmers(
             self.query,
@@ -347,55 +366,17 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
             &mut expanded_buckets,
         );
 
-        let total_specs =
-            1 + syncmer_indices.len() + csrs.num_cohorts + usize::from(csrs.has_family_cohort) + 1;
-        let mut specs: Vec<SyncmerBatchQuerySpec<'_>> = Vec::with_capacity(total_specs);
-        let mut weights: Vec<u8> = Vec::with_capacity(total_specs);
-        let q_len = self.query.len();
-        let bounds = (self.min_centroid_len, self.max_centroid_len);
-
-        if !query_buckets.is_empty() {
-            push_or_merge_pass2_syncmer_spec(
-                &mut specs,
-                &mut weights,
-                mk_pass2_syncmer_spec(&query_buckets, q_len, bounds, seen_clusters),
-                3,
-            );
-        }
-        for &idx in &syncmer_indices {
-            let (s, e) = (csrs.seed_offsets[idx], csrs.seed_offsets[idx + 1]);
-            push_or_merge_pass2_syncmer_spec(
-                &mut specs,
-                &mut weights,
-                mk_pass2_syncmer_spec(&csrs.seed_data[s..e], q_len, bounds, seen_clusters),
-                2,
-            );
-        }
-        for c_idx in 0..csrs.num_cohorts {
-            let (s, e) = (csrs.cohort_offsets[c_idx], csrs.cohort_offsets[c_idx + 1]);
-            push_or_merge_pass2_syncmer_spec(
-                &mut specs,
-                &mut weights,
-                mk_pass2_syncmer_spec(&csrs.cohort_data[s..e], q_len, bounds, seen_clusters),
-                1,
-            );
-        }
-        if csrs.has_family_cohort {
-            let s = csrs.cohort_offsets[csrs.num_cohorts];
-            let e = csrs.cohort_offsets[csrs.num_cohorts + 1];
-            push_or_merge_pass2_syncmer_spec(
-                &mut specs,
-                &mut weights,
-                mk_pass2_syncmer_spec(&csrs.cohort_data[s..e], q_len, bounds, seen_clusters),
-                2,
-            );
-        }
-        push_or_merge_pass2_syncmer_spec(
-            &mut specs,
-            &mut weights,
-            mk_pass2_syncmer_spec(&expanded_buckets, q_len, bounds, seen_clusters),
-            2,
-        );
+        let (specs, weights) = assemble_pass2_syncmer_specs(&Pass2SyncmerInputs {
+            query_buckets: &query_buckets,
+            csrs: &csrs,
+            syncmer_indices: &syncmer_indices,
+            extra_seed_offsets: &extra_seed_offsets,
+            extra_seed_data: &extra_seed_data,
+            expanded_buckets: &expanded_buckets,
+            q_len: self.query.len(),
+            bounds: (self.min_centroid_len, self.max_centroid_len),
+            seen_clusters,
+        });
 
         let batch_results =
             query_syncmer_shortlist_batch(syncmer_view, &specs, view, candidate_seqs);
@@ -462,7 +443,10 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
         }
 
         let arena = view.centroid_arena();
-        let multi_scorer = self.build_pass2_multi_kmer_scorer(shortlist_spec.seed_centroids);
+        let multi_scorer = self.build_pass2_multi_kmer_scorer(
+            shortlist_spec.seed_centroids,
+            shortlist_spec.extra_native_seeds,
+        );
         let policy = if shortlist_spec.tier.is_sparse() {
             TwilightAcceptancePolicy::PssmShortlistFloor
         } else {
@@ -570,19 +554,22 @@ pub(super) fn select_frontier_seed_indices(hits_len: usize, frontier_offset: usi
 }
 
 fn interleave_local_and_external_seeds(
-    local_seeds: Vec<(SeedCentroidEntry, bool)>,
+    local_seeds: Vec<(SeedCentroidEntry, ClusterId, bool)>,
     ext_slice: &[SeedCentroidEntry],
-) -> (Vec<SeedCentroidEntry>, Vec<usize>) {
+) -> CollectedPass2Seeds {
     let mut seed_centroids = Vec::with_capacity(MAX_PASS1_PROFILE_SEEDS);
-    let mut frontier_positions = Vec::new();
+    let mut frontier_seed_positions = Vec::new();
+    let mut local_seed_clusters = Vec::with_capacity(local_seeds.len());
     let mut local_iter = local_seeds.into_iter();
     let mut ext_iter = ext_slice.iter();
     while seed_centroids.len() < MAX_PASS1_PROFILE_SEEDS {
         let mut progressed = false;
-        if let Some((loc, is_frontier)) = local_iter.next() {
+        if let Some((loc, cid, is_frontier)) = local_iter.next() {
+            let seed_idx = seed_centroids.len();
             if is_frontier {
-                frontier_positions.push(seed_centroids.len());
+                frontier_seed_positions.push(seed_idx);
             }
+            local_seed_clusters.push((seed_idx, cid));
             seed_centroids.push(loc);
             progressed = true;
             if seed_centroids.len() >= MAX_PASS1_PROFILE_SEEDS {
@@ -597,7 +584,11 @@ fn interleave_local_and_external_seeds(
             break;
         }
     }
-    (seed_centroids, frontier_positions)
+    CollectedPass2Seeds {
+        seed_centroids,
+        frontier_seed_positions,
+        local_seed_clusters,
+    }
 }
 
 #[inline]
@@ -668,6 +659,121 @@ fn is_sparse_hit_set(hits: &[TransitiveClusterHit]) -> bool {
                 .iter()
                 .fold(0u32, |acc, h| acc.saturating_add(h.member_count))
                 < 3_000)
+}
+
+fn extract_extra_native_member_syncmer_csr(
+    extra_native_seeds: &super::dp_refine::ExtraNativeMemberSeeds,
+    tier: ProfilePassTier,
+    centroid_syncmer_count: usize,
+) -> (Vec<usize>, Vec<SyncmerBucketId>) {
+    let extra_slots = if tier.is_pass3_frontier() {
+        0
+    } else {
+        MAX_PASS2_SYNCMER_SEEDS.saturating_sub(centroid_syncmer_count)
+    };
+    let indices = select_strided_indices(extra_native_seeds.count(), extra_slots);
+    if indices.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let mut offsets = Vec::with_capacity(indices.len() + 1);
+    let mut data = Vec::with_capacity(indices.len() * 64);
+    let mut tmp_buckets = Vec::with_capacity(128);
+    offsets.push(0);
+    for idx in indices {
+        extract_open_syncmers_residues(extra_native_seeds.slice(idx), &mut tmp_buckets);
+        data.extend_from_slice(&tmp_buckets);
+        offsets.push(data.len());
+    }
+    (offsets, data)
+}
+
+struct Pass2SyncmerInputs<'a> {
+    query_buckets: &'a [SyncmerBucketId],
+    csrs: &'a Pass2BucketCsrs,
+    syncmer_indices: &'a [usize],
+    extra_seed_offsets: &'a [usize],
+    extra_seed_data: &'a [SyncmerBucketId],
+    expanded_buckets: &'a [SyncmerBucketId],
+    q_len: usize,
+    bounds: (u16, u16),
+    seen_clusters: &'a RoaringBitmap,
+}
+
+fn assemble_pass2_syncmer_specs<'a>(
+    inputs: &Pass2SyncmerInputs<'a>,
+) -> (Vec<SyncmerBatchQuerySpec<'a>>, Vec<u8>) {
+    let num_extra_syncmers = inputs.extra_seed_offsets.len().saturating_sub(1);
+    let total_specs = 1
+        + inputs.syncmer_indices.len()
+        + num_extra_syncmers
+        + inputs.csrs.num_cohorts
+        + usize::from(inputs.csrs.has_family_cohort)
+        + 1;
+    let mut specs: Vec<SyncmerBatchQuerySpec<'a>> = Vec::with_capacity(total_specs);
+    let mut weights: Vec<u8> = Vec::with_capacity(total_specs);
+    let (q_len, bounds, seen_clusters) = (inputs.q_len, inputs.bounds, inputs.seen_clusters);
+
+    if !inputs.query_buckets.is_empty() {
+        push_or_merge_pass2_syncmer_spec(
+            &mut specs,
+            &mut weights,
+            mk_pass2_syncmer_spec(inputs.query_buckets, q_len, bounds, seen_clusters),
+            3,
+        );
+    }
+    for &idx in inputs.syncmer_indices {
+        let (s, e) = (
+            inputs.csrs.seed_offsets[idx],
+            inputs.csrs.seed_offsets[idx + 1],
+        );
+        push_or_merge_pass2_syncmer_spec(
+            &mut specs,
+            &mut weights,
+            mk_pass2_syncmer_spec(&inputs.csrs.seed_data[s..e], q_len, bounds, seen_clusters),
+            2,
+        );
+    }
+    for slot in 0..num_extra_syncmers {
+        let (s, e) = (
+            inputs.extra_seed_offsets[slot],
+            inputs.extra_seed_offsets[slot + 1],
+        );
+        push_or_merge_pass2_syncmer_spec(
+            &mut specs,
+            &mut weights,
+            mk_pass2_syncmer_spec(&inputs.extra_seed_data[s..e], q_len, bounds, seen_clusters),
+            2,
+        );
+    }
+    for c_idx in 0..inputs.csrs.num_cohorts {
+        let (s, e) = (
+            inputs.csrs.cohort_offsets[c_idx],
+            inputs.csrs.cohort_offsets[c_idx + 1],
+        );
+        push_or_merge_pass2_syncmer_spec(
+            &mut specs,
+            &mut weights,
+            mk_pass2_syncmer_spec(&inputs.csrs.cohort_data[s..e], q_len, bounds, seen_clusters),
+            1,
+        );
+    }
+    if inputs.csrs.has_family_cohort {
+        let s = inputs.csrs.cohort_offsets[inputs.csrs.num_cohorts];
+        let e = inputs.csrs.cohort_offsets[inputs.csrs.num_cohorts + 1];
+        push_or_merge_pass2_syncmer_spec(
+            &mut specs,
+            &mut weights,
+            mk_pass2_syncmer_spec(&inputs.csrs.cohort_data[s..e], q_len, bounds, seen_clusters),
+            2,
+        );
+    }
+    push_or_merge_pass2_syncmer_spec(
+        &mut specs,
+        &mut weights,
+        mk_pass2_syncmer_spec(inputs.expanded_buckets, q_len, bounds, seen_clusters),
+        2,
+    );
+    (specs, weights)
 }
 
 struct Pass2BucketCsrs {

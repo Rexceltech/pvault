@@ -604,3 +604,89 @@ fn test_overcap_bucket_parallel_pruning_preserves_diverse_lineages_and_domain_fl
         "Secondary-domain floors must survive over-cap pruning (kept {dom_b_kept})"
     );
 }
+
+#[test]
+fn test_build_cluster_expansion_pssm_shallow_member_enrichment_and_facet_filter()
+-> anyhow::Result<()> {
+    use super::projection::build_cluster_expansion_pssm;
+    use crate::reader::ClusterFacetFilter;
+    use crate::reader::search::{HomologSearchParams, VaultSearchExt};
+    use pvault_core::search::{PssmSeedCentroid, QueryPssmProfile};
+    use pvault_core::types::{Residue, TopologyMode};
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::fmt::Write as _;
+    use std::io::Cursor;
+
+    let centroid = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRV";
+    let alphabet = b"ACDEFGHIKLMNPQRSTVWY";
+    let mut sto =
+        format!("# STOCKHOLM 1.0\n#=GF ID ShallowExp\n#=GF AC PF91001.1\nCENT_0/1-40 {centroid}\n");
+    for m in 0..8usize {
+        let mut s = centroid.as_bytes().to_vec();
+        s[7] = b'W';
+        for pos in (0..40).step_by(5) {
+            if pos != 7 {
+                s[pos] = alphabet[(pos + m * 3 + 2) % alphabet.len()];
+            }
+        }
+        let s_str = std::str::from_utf8(&s)?;
+        writeln!(sto, "MEM_{m}/1-40 {s_str}")?;
+    }
+    sto.push_str("//\n");
+
+    let tmp = tempfile::tempdir()?;
+    let vault_path = tmp.path().join("shallow_exp.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&vault_path)?;
+
+    let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
+    let query: Vec<Residue> = centroid
+        .bytes()
+        .map(|b| Residue::from_ascii(b).expect("valid"))
+        .collect();
+    let hits =
+        reader.search_homologous_clusters_with_params(&query, &HomologSearchParams::default());
+    assert_eq!(hits.len(), 1);
+
+    let centroid_only_seeds = reader.extract_seed_centroids(&query, &hits, 64);
+    let centroid_refs: Vec<PssmSeedCentroid<'_>> = centroid_only_seeds
+        .iter()
+        .map(|e| PssmSeedCentroid {
+            residues: e.residues.as_slice(),
+            query_to_centroid: &e.query_to_centroid,
+            pct_id_aligned: e.pct_id_aligned,
+            member_count: e.member_count,
+        })
+        .collect();
+    let pssm_centroid_only = QueryPssmProfile::from_seed_centroids(&query, &centroid_refs);
+
+    let unconstrained = ClusterFacetFilter::default();
+    let pssm_enriched = build_cluster_expansion_pssm(&reader, &query, &hits, &[], &unconstrained)
+        .expect("must synthesize PSSM");
+    assert!(
+        pssm_enriched.row(7)[Residue::W.as_usize()]
+            > pssm_centroid_only.row(7)[Residue::W.as_usize()],
+        "Shallow-family build_cluster_expansion_pssm must enrich col 7 W ({} vs centroid-only {})",
+        pssm_enriched.row(7)[Residue::W.as_usize()],
+        pssm_centroid_only.row(7)[Residue::W.as_usize()]
+    );
+
+    // Restricting ClusterFacetFilter to a nonexistent taxonomy ID excludes all members ->
+    // fails closed to centroid-only PSSM without leaking excluded members.
+    let excluded_tax = [pvault_core::types::TaxId::new(999_999).expect("valid tax_id")];
+    let restrictive = ClusterFacetFilter {
+        tax_ids: &excluded_tax,
+        ..ClusterFacetFilter::default()
+    };
+    let pssm_restricted = build_cluster_expansion_pssm(&reader, &query, &hits, &[], &restrictive)
+        .expect("must synthesize PSSM");
+    assert_eq!(
+        pssm_restricted, pssm_centroid_only,
+        "Restrictive ClusterFacetFilter must fail closed and exclude filtered-out members"
+    );
+    Ok(())
+}

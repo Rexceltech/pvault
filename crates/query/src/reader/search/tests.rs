@@ -466,3 +466,316 @@ fn test_large_vault_short_and_homopolymer_queries_abstain_while_narrowed_bitmap_
     assert_eq!(calls_already_min, 0);
     Ok(())
 }
+
+#[test]
+fn test_member_enriched_pssm_respects_candidate_seqs_tenant_filter_isolation() -> anyhow::Result<()>
+{
+    use super::{
+        LocalSeedClusterMeta, PssmEnrichmentScope, PssmMemberEnrichConfig,
+        build_member_enriched_query_pssm,
+    };
+    use pvault_core::search::{PssmSeedCentroid, QueryPssmProfile, align_query_to_centroid};
+    use pvault_core::types::{ClusterId, Residue, TopologyMode};
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use roaring::RoaringBitmap;
+    use std::fmt::Write as _;
+    use std::io::Cursor;
+
+    let centroid = "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY";
+    // 8 diverse non-centroid members all substituting col 5 (G -> W) and varying other columns.
+    let mut sto =
+        format!("# STOCKHOLM 1.0\n#=GF ID TenantIso\n#=GF AC PF90001.1\nCENT_0/1-40 {centroid}\n");
+    let alphabet = b"ACDEFGHIKLMNPQRSTVWY";
+    for m in 0..8usize {
+        let mut s = centroid.as_bytes().to_vec();
+        s[5] = b'W';
+        for pos in (0..40).step_by(4) {
+            if pos != 5 {
+                s[pos] = alphabet[(pos + m * 3 + 1) % alphabet.len()];
+            }
+        }
+        let s_str = std::str::from_utf8(&s)?;
+        writeln!(sto, "MEM_{m}/1-40 {s_str}")?;
+    }
+    sto.push_str("//\n");
+
+    let tmp = tempfile::tempdir()?;
+    let vault_path = tmp.path().join("tenant_iso.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&vault_path)?;
+
+    let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
+    let query: Vec<Residue> = centroid
+        .bytes()
+        .map(|b| Residue::from_ascii(b).expect("valid"))
+        .collect();
+    let aln = align_query_to_centroid(&query, &query);
+    let cid = ClusterId::new(0).expect("cid 0");
+    let meta = reader.index_view().cluster_meta(cid).expect("meta");
+    let seed_refs = [PssmSeedCentroid {
+        residues: &query,
+        query_to_centroid: &aln.query_to_centroid,
+        pct_id_aligned: 100,
+        member_count: meta.member_count,
+    }];
+    let local_clusters = [LocalSeedClusterMeta {
+        seed_idx: 0,
+        cluster_id: cid,
+        member_count: meta.member_count,
+        centroid_len: meta.centroid_len,
+        query_to_centroid: &aln.query_to_centroid,
+    }];
+
+    // Allow ONLY the centroid (`first_seq_id`): disallowed W-bearing members MUST NOT leak into PSSM.
+    let mut tenant_bm = RoaringBitmap::new();
+    tenant_bm.insert(meta.first_seq_id);
+    let pssm_filtered = build_member_enriched_query_pssm(
+        &reader,
+        &query,
+        &seed_refs,
+        &local_clusters,
+        PssmEnrichmentScope::BitmapFilter(Some(&tenant_bm)),
+        PssmMemberEnrichConfig::DEFAULT,
+    );
+    let pssm_centroid_only = QueryPssmProfile::from_seed_centroids(&query, &seed_refs);
+    assert_eq!(
+        pssm_filtered, pssm_centroid_only,
+        "Tenant filter excluding non-centroid members must yield bit-identical centroid-only PSSM"
+    );
+
+    // Unconstrained scope enriches from the 8 W-bearing diverse members, lifting W at col 5.
+    let pssm_unconstrained = build_member_enriched_query_pssm(
+        &reader,
+        &query,
+        &seed_refs,
+        &local_clusters,
+        PssmEnrichmentScope::BitmapFilter(None),
+        PssmMemberEnrichConfig::DEFAULT,
+    );
+    assert!(
+        pssm_unconstrained.row(5)[Residue::W.as_usize()]
+            > pssm_filtered.row(5)[Residue::W.as_usize()],
+        "Unconstrained member enrichment must lift col 5 W log-odds ({} vs filtered {})",
+        pssm_unconstrained.row(5)[Residue::W.as_usize()],
+        pssm_filtered.row(5)[Residue::W.as_usize()]
+    );
+    Ok(())
+}
+
+fn build_dense_64_diverse_clusters_stockholm(
+    query_str: &str,
+) -> anyhow::Result<(String, Vec<Vec<pvault_core::types::Residue>>)> {
+    use pvault_core::types::Residue;
+    use std::fmt::Write as _;
+
+    let alphabet = b"ACDEFGHIKLMNPQRSTVWY";
+    let mut sto = String::new();
+    let mut cluster_seqs: Vec<Vec<Residue>> = Vec::with_capacity(64);
+    for c in 0..64usize {
+        let mut s = query_str.as_bytes().to_vec();
+        for pos in (0..40).step_by(2) {
+            if pos != 3 {
+                s[pos] = alphabet[(pos + c * 7 + 1) % alphabet.len()];
+            }
+        }
+        let mut m = s.clone();
+        m[3] = b'W';
+        let s_str = std::str::from_utf8(&s)?;
+        let m_str = std::str::from_utf8(&m)?;
+        writeln!(
+            sto,
+            "# STOCKHOLM 1.0\n#=GF ID Dense_{c}\n#=GF AC PF8{c:04}.1\nC{c}/1-40 {s_str}\nM{c}/1-40 {m_str}\n//"
+        )?;
+        cluster_seqs.push(
+            s.iter()
+                .map(|&b| Residue::from_ascii(b).expect("valid"))
+                .collect(),
+        );
+    }
+    Ok((sto, cluster_seqs))
+}
+
+#[test]
+fn test_member_enriched_pssm_conditional_gate_dense_skip_and_sparse_rescue() -> anyhow::Result<()> {
+    use super::{
+        LocalSeedClusterMeta, PssmEnrichmentScope, PssmMemberEnrichConfig,
+        build_member_enriched_query_pssm,
+    };
+    use pvault_core::search::{PssmSeedCentroid, QueryPssmProfile, align_query_to_centroid};
+    use pvault_core::types::{ClusterId, Residue, TopologyMode};
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::io::Cursor;
+
+    let query_str = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRV";
+    let query: Vec<Residue> = query_str
+        .bytes()
+        .map(|b| Residue::from_ascii(b).expect("valid"))
+        .collect();
+    let (sto, cluster_seqs) = build_dense_64_diverse_clusters_stockholm(query_str)?;
+
+    let tmp = tempfile::tempdir()?;
+    let vault_path = tmp.path().join("dense_gate.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&vault_path)?;
+    let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
+
+    let alns: Vec<_> = cluster_seqs
+        .iter()
+        .map(|s| align_query_to_centroid(&query, s))
+        .collect();
+    let seed_refs: Vec<PssmSeedCentroid<'_>> = cluster_seqs
+        .iter()
+        .zip(&alns)
+        .map(|(s, a)| PssmSeedCentroid {
+            residues: s.as_slice(),
+            query_to_centroid: &a.query_to_centroid,
+            pct_id_aligned: a.pct_id_aligned,
+            member_count: 2,
+        })
+        .collect();
+    let local_clusters: Vec<LocalSeedClusterMeta<'_>> = alns
+        .iter()
+        .enumerate()
+        .map(|(i, a)| LocalSeedClusterMeta {
+            seed_idx: i,
+            cluster_id: ClusterId::new(u32::try_from(i).expect("u32")).expect("cid"),
+            member_count: 2,
+            centroid_len: 40,
+            query_to_centroid: &a.query_to_centroid,
+        })
+        .collect();
+
+    assert!(
+        QueryPssmProfile::mean_centroid_column_diversity(&query, &seed_refs)
+            >= PssmMemberEnrichConfig::DEFAULT.low_diversity_threshold
+    );
+    let pssm_dense = build_member_enriched_query_pssm(
+        &reader,
+        &query,
+        &seed_refs,
+        &local_clusters,
+        PssmEnrichmentScope::BitmapFilter(None),
+        PssmMemberEnrichConfig::DEFAULT,
+    );
+    let pssm_dense_centroid_only = QueryPssmProfile::from_seed_centroids(&query, &seed_refs);
+    assert_eq!(
+        pssm_dense, pssm_dense_centroid_only,
+        "Dense >=64 diverse centroids must skip .pvpack enrichment with bit-identical centroid-only PSSM"
+    );
+
+    // Sparse subset (first 4 clusters < 64) activates enrichment and lifts W at col 3!
+    let pssm_sparse = build_member_enriched_query_pssm(
+        &reader,
+        &query,
+        &seed_refs[..4],
+        &local_clusters[..4],
+        PssmEnrichmentScope::BitmapFilter(None),
+        PssmMemberEnrichConfig::DEFAULT,
+    );
+    let pssm_sparse_centroid_only = QueryPssmProfile::from_seed_centroids(&query, &seed_refs[..4]);
+    assert!(
+        pssm_sparse.row(3)[Residue::W.as_usize()]
+            > pssm_sparse_centroid_only.row(3)[Residue::W.as_usize()],
+        "Sparse <64 multi-member clusters must activate .pvpack enrichment and lift col 3 W ({} vs {})",
+        pssm_sparse.row(3)[Residue::W.as_usize()],
+        pssm_sparse_centroid_only.row(3)[Residue::W.as_usize()]
+    );
+    Ok(())
+}
+
+#[test]
+fn test_sparse_pass2_native_member_seeds_respect_tenant_filter_and_preserve_insertions()
+-> anyhow::Result<()> {
+    use super::dp_refine::collect_sparse_pass2_native_member_seeds;
+    use super::{LocalSeedClusterMeta, PssmEnrichmentScope};
+    use pvault_core::search::align_query_to_centroid;
+    use pvault_core::types::{ClusterId, Residue, TopologyMode};
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use roaring::RoaringBitmap;
+    use std::io::Cursor;
+
+    // Centroid has gap columns `..` where MEM_INS carries a native 3-aa insertion `PQR`.
+    let sto = concat!(
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID NativeStage0\n",
+        "#=GF AC PF92001.1\n",
+        "CENT_0/1-40  MKTAYIAKQRQISFVKSHFS---RQLEERLGLIEVQAPILSRV\n",
+        "MEM_INS/1-43 MKTAYIAKQRQISFVKSHFSPQRRQLEERLGLIEVQAPILSRV\n",
+        "MEM_SUB/1-40 MKTAYIAKQRQISWVKSHFS---RQLEERLGLIEWQAPILSRV\n",
+        "//\n",
+    );
+    let tmp = tempfile::tempdir()?;
+    let vault_path = tmp.path().join("native_stage0.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&vault_path)?;
+    let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
+
+    let cid = ClusterId::new(0).expect("cid 0");
+    let meta = reader.index_view().cluster_meta(cid).expect("meta");
+    let profile = reader.unpack_centroid_profile(cid)?;
+    let aln = align_query_to_centroid(&profile.residues, &profile.residues);
+    let local_clusters = [LocalSeedClusterMeta {
+        seed_idx: 0,
+        cluster_id: cid,
+        member_count: meta.member_count,
+        centroid_len: meta.centroid_len,
+        query_to_centroid: &aln.query_to_centroid,
+    }];
+
+    // 1. Unconstrained: decodes both non-centroid members (never the centroid itself) and
+    //    preserves MEM_INS's full 43-aa native biological sequence including the `PQR` insertion.
+    let seeds = collect_sparse_pass2_native_member_seeds(
+        &reader,
+        &local_clusters,
+        PssmEnrichmentScope::BitmapFilter(None),
+        16,
+        15,
+    );
+    assert_eq!(
+        seeds.count(),
+        2,
+        "must decode strictly the 2 non-centroid members"
+    );
+    let lengths: Vec<usize> = (0..seeds.count()).map(|i| seeds.slice(i).len()).collect();
+    assert!(
+        lengths.contains(&43),
+        "native sequence decode must preserve the 3-aa biological insertion (43 aa), got {lengths:?}"
+    );
+    assert!(lengths.contains(&40));
+
+    // 2. Tenant-filtered bitmap containing only `first_seq_id`: zero non-centroid members decoded.
+    let mut centroid_only_bm = RoaringBitmap::new();
+    centroid_only_bm.insert(meta.first_seq_id);
+    let filtered = collect_sparse_pass2_native_member_seeds(
+        &reader,
+        &local_clusters,
+        PssmEnrichmentScope::BitmapFilter(Some(&centroid_only_bm)),
+        16,
+        15,
+    );
+    assert_eq!(
+        filtered.count(),
+        0,
+        "tenant filter excluding non-centroid members must return 0 extra Stage-0 seeds"
+    );
+
+    // Confirm no chimeric gap-stripping occurred on the 43-aa member: `PQR` sits intact at 20..23.
+    let ins_seq = (0..seeds.count())
+        .map(|i| seeds.slice(i))
+        .find(|s| s.len() == 43)
+        .expect("43-aa member");
+    assert_eq!(&ins_seq[20..23], &[Residue::P, Residue::Q, Residue::R]);
+    Ok(())
+}

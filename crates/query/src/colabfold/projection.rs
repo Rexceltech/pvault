@@ -4,13 +4,18 @@ use super::{
     compute_stratified_cluster_quotas, select_coverage_aware_range_ids, select_strided_slice_ids,
 };
 use crate::reader::export::ExportedA3mSlab;
-use crate::reader::search::{SeedCentroidEntry, VaultSearchExt, spans_1based_overlap};
+use crate::reader::search::{
+    LocalSeedClusterMeta, PssmEnrichmentScope, PssmMemberEnrichConfig, SeedCentroidEntry,
+    VaultSearchExt, build_member_enriched_query_pssm, select_strided_indices_pub,
+    spans_1based_overlap,
+};
 use crate::reader::{
     ClusterFacetFilter, ExportedA3mRow, MsaHeaderFormat, TransitiveClusterHit,
     TransitiveQueryContext, VaultReader,
 };
 use bytes::Bytes;
 use pvault_core::delta::transcode_to_a3m;
+use pvault_core::packed::{packed_5bit_byte_len, unpack_residues_5bit_into};
 use pvault_core::search::{
     CompositionBiasMode, PssmAlignmentOptions, PssmSeedCentroid, QueryPssmProfile, ScoringMode,
     SeqAlignmentOptions, align_pssm_to_scratch_target_with_score_floor, align_query_to_centroid,
@@ -32,32 +37,87 @@ pub(super) struct ClusterDecodeContext<'a> {
     pub(super) header_format: MsaHeaderFormat,
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "64-bit centroid_data_offset maps into 64-bit slice"
+)]
+fn unpack_local_expansion_seeds<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    matched_clusters: &[TransitiveClusterHit],
+    max_seeds: usize,
+) -> Vec<(SeedCentroidEntry, ClusterId)> {
+    if matched_clusters.is_empty() || max_seeds == 0 {
+        return Vec::new();
+    }
+    let view = reader.index_view();
+    let arena = view.centroid_arena();
+    let pool_len = matched_clusters.len().min(512);
+    let seed_indices = select_strided_indices_pub(pool_len, max_seeds);
+    let mut out = Vec::with_capacity(seed_indices.len());
+    for idx in seed_indices {
+        let hit = &matched_clusters[idx];
+        let Some(meta) = view.cluster_meta(hit.cluster_id) else {
+            continue;
+        };
+        let len = meta.centroid_len as usize;
+        let off = meta.centroid_data_offset as usize;
+        let aa_bytes = packed_5bit_byte_len(len);
+        let Some(slice) = arena.get(off..off + aa_bytes) else {
+            continue;
+        };
+        let mut centroid_aa = Vec::with_capacity(len);
+        if !unpack_residues_5bit_into(slice, len, &mut centroid_aa) {
+            continue;
+        }
+        out.push((
+            SeedCentroidEntry {
+                residues: centroid_aa,
+                query_to_centroid: hit.query_to_centroid.clone(),
+                pct_id_aligned: hit.pct_id_aligned,
+                member_count: hit.member_count,
+            },
+            hit.cluster_id,
+        ));
+    }
+    out
+}
+
 pub(crate) fn build_cluster_expansion_pssm<S: VaultStorage>(
     reader: &VaultReader<S>,
     q_res: &[Residue],
     matched_clusters: &[TransitiveClusterHit],
     external_seed_centroids: &[SeedCentroidEntry],
+    filter: &ClusterFacetFilter<'_>,
 ) -> Option<QueryPssmProfile> {
     if q_res.len() < 5 {
         return None;
     }
-    let local_seeds = reader.extract_seed_centroids(q_res, matched_clusters, 64);
+    let local_seeds = unpack_local_expansion_seeds(reader, matched_clusters, 64);
     let ext_slice = &external_seed_centroids[..external_seed_centroids.len().min(64)];
     if local_seeds.is_empty() && ext_slice.is_empty() {
         return None;
     }
     let mut seed_refs: Vec<PssmSeedCentroid<'_>> =
         Vec::with_capacity(local_seeds.len() + ext_slice.len());
+    let mut local_clusters: Vec<LocalSeedClusterMeta<'_>> = Vec::with_capacity(local_seeds.len());
     let mut local_iter = local_seeds.iter();
     let mut ext_iter = ext_slice.iter();
     loop {
         let mut progressed = false;
-        if let Some(loc) = local_iter.next() {
+        if let Some((loc, cid)) = local_iter.next() {
+            let seed_idx = seed_refs.len();
             seed_refs.push(PssmSeedCentroid {
                 residues: loc.residues.as_slice(),
                 query_to_centroid: &loc.query_to_centroid,
                 pct_id_aligned: loc.pct_id_aligned,
                 member_count: loc.member_count,
+            });
+            local_clusters.push(LocalSeedClusterMeta {
+                seed_idx,
+                cluster_id: *cid,
+                member_count: loc.member_count,
+                centroid_len: u16::try_from(loc.residues.len()).unwrap_or(u16::MAX),
+                query_to_centroid: &loc.query_to_centroid,
             });
             progressed = true;
         }
@@ -74,7 +134,14 @@ pub(crate) fn build_cluster_expansion_pssm<S: VaultStorage>(
             break;
         }
     }
-    Some(QueryPssmProfile::from_seed_centroids(q_res, &seed_refs))
+    Some(build_member_enriched_query_pssm(
+        reader,
+        q_res,
+        &seed_refs,
+        &local_clusters,
+        PssmEnrichmentScope::FacetFilter(filter),
+        PssmMemberEnrichConfig::DEFAULT,
+    ))
 }
 
 struct PreparedClusterCandidate<'a> {

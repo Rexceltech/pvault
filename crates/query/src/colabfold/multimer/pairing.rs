@@ -711,7 +711,8 @@ pub(super) fn build_per_chain_tax_csrs_and_pssms<S: VaultStorage>(
         let pssm_opt = if precomputed_pssms.get(idx).copied().flatten().is_some() {
             None
         } else {
-            build_cluster_expansion_pssm(reader, chain.residues, hits_slice, &[])
+            let unconstrained = crate::reader::ClusterFacetFilter::default();
+            build_cluster_expansion_pssm(reader, chain.residues, hits_slice, &[], &unconstrained)
         };
         owned_pssms.push(pssm_opt);
 

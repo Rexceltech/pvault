@@ -780,6 +780,7 @@ impl<S: VaultStorage> VaultColabFoldExt<S> for VaultReader<S> {
             q_res,
             &matched_clusters,
             query.external_seed_centroids,
+            &query.filter,
         )
         .map(std::sync::Arc::new);
         let mut query_comp_bias = Vec::new();

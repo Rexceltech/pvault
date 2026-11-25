@@ -11,6 +11,10 @@ pub use crate::reader::lookup::{
     ColumnConstraint, DomainBrick, LookupQuery, ProteinDomainArchitecture, SequenceLookupRecord,
     evaluate_column_constraint, project_delta_columns,
 };
+pub(crate) use dp_refine::{
+    LocalSeedClusterMeta, PssmEnrichmentScope, PssmMemberEnrichConfig,
+    build_member_enriched_query_pssm,
+};
 
 use crate::prosite::PrositePattern;
 use pvault_core::packed::{packed_5bit_byte_len, unpack_residues_5bit_into};

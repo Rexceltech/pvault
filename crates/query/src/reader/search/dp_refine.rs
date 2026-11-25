@@ -2,26 +2,630 @@
 
 use super::prefilter::{ProfilePassShortlistSpec, ProfilePassTier, TwilightAcceptancePolicy};
 use super::{
-    HomologSearchContext, HomologSearchParams, MAX_PASS1_PROFILE_SEEDS, MAX_REPEATS_PER_CLUSTER,
-    MAX_UNCOVERED_DOMAIN_SPANS, MIN_UNCOVERED_DOMAIN_LEN, MULTIDOMAIN_UNIT_MAX_E_VALUE,
-    PASS2_DEEP_TWILIGHT_MAX_E_VALUE, PASS2_SHORT_QUERY_MAX_E_VALUE, PASS2_TWILIGHT_MAX_E_VALUE,
-    PASS2_TWILIGHT_MIN_COV, PASS2_TWILIGHT_MIN_PCT_ID, PASS2_TWILIGHT_MIN_QUERY_COV,
-    SeedCentroidEntry, TransitiveClusterHit, spans1_overlap,
+    ClusterFacetFilter, HomologSearchContext, HomologSearchParams, MAX_PASS1_PROFILE_SEEDS,
+    MAX_PASS2_SYNCMER_SEEDS, MAX_REPEATS_PER_CLUSTER, MAX_UNCOVERED_DOMAIN_SPANS,
+    MIN_UNCOVERED_DOMAIN_LEN, MULTIDOMAIN_UNIT_MAX_E_VALUE, PASS2_DEEP_TWILIGHT_MAX_E_VALUE,
+    PASS2_SHORT_QUERY_MAX_E_VALUE, PASS2_TWILIGHT_MAX_E_VALUE, PASS2_TWILIGHT_MIN_COV,
+    PASS2_TWILIGHT_MIN_PCT_ID, PASS2_TWILIGHT_MIN_QUERY_COV, SeedCentroidEntry,
+    TransitiveClusterHit, VaultSearchExt, spans1_overlap,
+};
+use crate::reader::epistasis_pool::select_diverse_cluster_member_ids;
+use pvault_codec::delta_codec::{
+    DeltaDecodeContext, decode_record_to_centroid_columns_prefix_with_lut_into,
+    decode_record_to_sequence_with_lut_into,
 };
 use pvault_core::packed::packed_5bit_byte_len;
 use pvault_core::search::{
-    AlignerScratch, CentroidAlignment, HomologSearchPassMode, PssmAlignmentOptions,
-    PssmSeedCentroid, QueryKmerScorer, QueryPssmProfile, SYNCMER_BYPASS_QUERY_LEN,
-    SeqAlignmentOptions, align_pssm_to_scratch_target_with_score_floor,
-    align_query_to_scratch_target_with_score_floor, compute_karlin_altschul_stats_with_num_seqs,
-    homolog_centroid_len_bounds, with_tls_aligner_scratch,
+    AlignerScratch, CentroidAlignment, HomologSearchPassMode, PSSM_PROJECTED_GAP_BYTE,
+    PssmAlignmentOptions, PssmProjectedMemberSlab, PssmProjectedRowMeta, PssmSeedCentroid,
+    QueryKmerScorer, QueryPssmProfile, SYNCMER_BYPASS_QUERY_LEN, SeqAlignmentOptions,
+    align_pssm_to_scratch_target_with_score_floor, align_query_to_scratch_target_with_score_floor,
+    compute_karlin_altschul_stats_with_num_seqs, homolog_centroid_len_bounds,
+    with_tls_aligner_scratch,
 };
-use pvault_core::types::{ClusterId, EntropyBin, RawClusterMeta, Residue, SeqId};
+use pvault_core::types::{
+    ClusterId, ClusterMemberRole, DeltaOp, EntropyBin, RawClusterMeta, Residue, SeqId,
+    SequenceDelta,
+};
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::reader::VaultReader;
 use pvault_storage::syncmer_index::{SYNCMER_SHORTLIST_GATE, query_syncmer_shortlist_with_bounds};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
+
+/// Pass-1 cluster-count ceiling below which Pass-2 Stage-0 fills unused syncmer/3-mer prefilter
+/// slots with native ungapped `.pvpack` member sequences (`INV-PSSM-MEMBER-ENRICHED-SEED-1`).
+const ULTRA_SHALLOW_PASS2_STAGE0_CLUSTER_GATE: usize = 16;
+
+/// Configuration bounds governing conditional `.pvpack` member enrichment for
+/// `QueryPssmProfile` synthesis (`INV-PSSM-MEMBER-ENRICHED-SEED-1`).
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct PssmMemberEnrichConfig {
+    /// Always enrich ultra-shallow hit sets below this centroid count.
+    pub(crate) ultra_shallow_centroid_gate: usize,
+    /// Upper centroid count below which low-diversity enrichment (`< low_diversity_threshold`) activates.
+    pub(crate) centroid_count_gate: usize,
+    /// Mean canonical column diversity (`mean_N_c`) floor below which narrow-clade enrichment activates.
+    pub(crate) low_diversity_threshold: f32,
+    pub(crate) max_expanded_clusters: usize,
+    pub(crate) max_members_per_cluster: usize,
+    pub(crate) max_total_seed_rows: usize,
+    pub(crate) slab_budget_bytes: usize,
+    pub(crate) min_member_aligned_cols: usize,
+}
+
+impl PssmMemberEnrichConfig {
+    pub(crate) const DEFAULT: Self = Self {
+        ultra_shallow_centroid_gate: ULTRA_SHALLOW_PASS2_STAGE0_CLUSTER_GATE,
+        centroid_count_gate: MAX_PASS1_PROFILE_SEEDS,
+        low_diversity_threshold: 3.5,
+        max_expanded_clusters: 16,
+        max_members_per_cluster: 6,
+        max_total_seed_rows: MAX_PASS1_PROFILE_SEEDS,
+        slab_budget_bytes: 1_048_576,
+        min_member_aligned_cols: 15,
+    };
+}
+
+/// Tenant / facet filter scope enforced during bounded `.pvpack` member enrichment
+/// (`INV-PSSM-TENANT-FILTER-ISOLATION-6`).
+#[derive(Copy, Clone)]
+pub(crate) enum PssmEnrichmentScope<'a> {
+    /// Pre-evaluated sequence allowlist bitmap (`HomologSearchParams::candidate_seqs`).
+    BitmapFilter(Option<&'a RoaringBitmap>),
+    /// Per-cluster facet filter (`MultiClusterMsaQuery::filter`); fails closed on evaluation error.
+    FacetFilter(&'a ClusterFacetFilter<'a>),
+}
+
+/// Local Pass-1 / matched-cluster centroid lineage paired with its index in `seed_refs`.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct LocalSeedClusterMeta<'a> {
+    pub(crate) seed_idx: usize,
+    pub(crate) cluster_id: ClusterId,
+    pub(crate) member_count: u32,
+    pub(crate) centroid_len: u16,
+    pub(crate) query_to_centroid: &'a SequenceDelta,
+}
+
+/// Flat 1D CSR of native ungapped biological sequences decoded from diverse `.pvpack`
+/// members to fill unused Stage-0 syncmer/3-mer prefilter slots on ultra-sparse (`< 16` cluster)
+/// Pass-1 queries (`INV-PSSM-MEMBER-ENRICHED-SEED-1`).
+#[derive(Default)]
+pub(super) struct ExtraNativeMemberSeeds {
+    pub(super) offsets: Vec<usize>,
+    pub(super) residues: Vec<Residue>,
+}
+
+impl ExtraNativeMemberSeeds {
+    #[inline]
+    pub(super) fn count(&self) -> usize {
+        self.offsets.len().saturating_sub(1)
+    }
+
+    #[inline]
+    pub(super) fn slice(&self, idx: usize) -> &[Residue] {
+        let s = self.offsets[idx];
+        let e = self.offsets[idx + 1];
+        &self.residues[s..e]
+    }
+}
+
+struct MemberSlabAccum {
+    aligned_aa: Vec<u8>,
+    row_meta: Vec<PssmProjectedRowMeta>,
+    col_buf: Vec<u8>,
+    row_scratch: Vec<u8>,
+}
+
+fn aligned_pairs_from_query_delta_bounded(
+    delta: &SequenceDelta,
+    q_len: usize,
+    c_len: usize,
+) -> Vec<(u16, u16)> {
+    let mut pairs = Vec::with_capacity(q_len.min(c_len));
+    let mut q_pos = usize::from(delta.start_pos);
+    let mut c_pos = 0usize;
+    for op in &delta.ops {
+        match op {
+            DeltaOp::Match { len } => {
+                let n = usize::from(len.get());
+                for _ in 0..n {
+                    if q_pos < q_len
+                        && c_pos < c_len
+                        && let (Ok(q_u16), Ok(c_u16)) = (u16::try_from(q_pos), u16::try_from(c_pos))
+                    {
+                        pairs.push((q_u16, c_u16));
+                    }
+                    q_pos = q_pos.saturating_add(1);
+                    c_pos = c_pos.saturating_add(1);
+                }
+            }
+            DeltaOp::Substitute { ranks } => {
+                for _ in 0..ranks.len() {
+                    if q_pos < q_len
+                        && c_pos < c_len
+                        && let (Ok(q_u16), Ok(c_u16)) = (u16::try_from(q_pos), u16::try_from(c_pos))
+                    {
+                        pairs.push((q_u16, c_u16));
+                    }
+                    q_pos = q_pos.saturating_add(1);
+                    c_pos = c_pos.saturating_add(1);
+                }
+            }
+            DeltaOp::Delete { len } => {
+                q_pos = q_pos.saturating_add(usize::from(len.get()));
+            }
+            DeltaOp::Insert { residues } => {
+                c_pos = c_pos.saturating_add(residues.len());
+            }
+        }
+    }
+    pairs
+}
+
+enum ResolvedClusterFilter<'a> {
+    Unconstrained,
+    Borrowed(&'a RoaringBitmap),
+    Owned(RoaringBitmap),
+    SkipCluster,
+}
+
+impl ResolvedClusterFilter<'_> {
+    #[inline]
+    fn as_option(&self) -> Option<&RoaringBitmap> {
+        match self {
+            Self::Unconstrained | Self::SkipCluster => None,
+            Self::Borrowed(bm) => Some(bm),
+            Self::Owned(bm) => Some(bm),
+        }
+    }
+}
+
+fn resolve_enrichment_cluster_filter<'a, S: VaultStorage>(
+    reader: &VaultReader<S>,
+    cluster_id: ClusterId,
+    scope: PssmEnrichmentScope<'a>,
+) -> ResolvedClusterFilter<'a> {
+    match scope {
+        PssmEnrichmentScope::BitmapFilter(None) => ResolvedClusterFilter::Unconstrained,
+        PssmEnrichmentScope::BitmapFilter(Some(bm)) => ResolvedClusterFilter::Borrowed(bm),
+        PssmEnrichmentScope::FacetFilter(filter) => {
+            if filter.is_unconstrained() {
+                ResolvedClusterFilter::Unconstrained
+            } else {
+                match reader.filter_cluster_members(cluster_id, filter) {
+                    Ok(bm) if !bm.is_empty() => ResolvedClusterFilter::Owned(bm),
+                    // Fail closed on empty intersection or filter evaluation error (`INV-PSSM-TENANT-FILTER-ISOLATION-6`).
+                    Ok(_) | Err(_) => ResolvedClusterFilter::SkipCluster,
+                }
+            }
+        }
+    }
+}
+
+fn project_member_cols_onto_query(
+    query: &[Residue],
+    aligned_pairs: &[(u16, u16)],
+    col_buf: &[u8],
+    min_req_cols: usize,
+    row_scratch: &mut [u8],
+) -> Option<u8> {
+    row_scratch.fill(PSSM_PROJECTED_GAP_BYTE);
+    let valid_code_limit = u8::try_from(Residue::COUNT).unwrap_or(26);
+    let mut non_gap_mapped = 0usize;
+    let mut matches = 0usize;
+    for &(q_col, c_col) in aligned_pairs {
+        if let Some(&b) = col_buf.get(usize::from(c_col))
+            && b < valid_code_limit
+        {
+            let qi = usize::from(q_col);
+            row_scratch[qi] = b;
+            non_gap_mapped += 1;
+            if b == query[qi].as_u8() {
+                matches += 1;
+            }
+        }
+    }
+    if non_gap_mapped == 0
+        || non_gap_mapped < min_req_cols
+        || non_gap_mapped.saturating_mul(2) < aligned_pairs.len()
+    {
+        return None;
+    }
+    let pct_id = u8::try_from(((matches * 100) / non_gap_mapped).min(100)).unwrap_or(100);
+    Some(pct_id)
+}
+
+#[derive(Copy, Clone)]
+struct ClusterEnrichDecodeParams<'a> {
+    lc: LocalSeedClusterMeta<'a>,
+    scope: PssmEnrichmentScope<'a>,
+    quota: usize,
+    min_req_cols: usize,
+}
+
+fn decode_cluster_members_into_slab<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    query: &[Residue],
+    params: ClusterEnrichDecodeParams<'_>,
+    accum: &mut MemberSlabAccum,
+) {
+    let lc = params.lc;
+    if params.quota == 0 || lc.member_count <= 1 {
+        return;
+    }
+    let aligned_pairs = aligned_pairs_from_query_delta_bounded(
+        lc.query_to_centroid,
+        query.len(),
+        usize::from(lc.centroid_len),
+    );
+    if aligned_pairs.is_empty() {
+        return;
+    }
+    let max_aligned_c_col = aligned_pairs
+        .iter()
+        .map(|&(_, c)| usize::from(c))
+        .max()
+        .unwrap_or(0);
+
+    let resolved_filter = resolve_enrichment_cluster_filter(reader, lc.cluster_id, params.scope);
+    if matches!(resolved_filter, ResolvedClusterFilter::SkipCluster) {
+        return;
+    }
+
+    let view = reader.index_view();
+    let Some(meta) = view.cluster_meta(lc.cluster_id) else {
+        return;
+    };
+    let sampled_ids = select_diverse_cluster_member_ids(
+        &view,
+        lc.cluster_id,
+        &meta,
+        resolved_filter.as_option(),
+        params.quota.saturating_add(1),
+    );
+    if !sampled_ids
+        .iter()
+        .any(|&raw_id| raw_id != meta.first_seq_id)
+    {
+        return;
+    }
+    let Some(extent) = meta.delta_extent() else {
+        return;
+    };
+    let Ok(block_bytes) = reader.storage().fetch_extent(extent) else {
+        return;
+    };
+    let Ok(profile) = reader.unpack_centroid_profile(lc.cluster_id) else {
+        return;
+    };
+    let horizon = max_aligned_c_col
+        .saturating_add(1)
+        .min(profile.residues.len());
+    if horizon == 0 {
+        return;
+    }
+    accum.col_buf.resize(horizon, PSSM_PROJECTED_GAP_BYTE);
+
+    let member_ctx = ClusterMemberProjectCtx {
+        view: &view,
+        meta: &meta,
+        profile: &profile,
+        block_bytes: &block_bytes,
+        luts: reader.decode_luts(),
+        query,
+        aligned_pairs: &aligned_pairs,
+        max_aligned_c_col,
+        horizon,
+        lc,
+        quota: params.quota,
+        min_req_cols: params.min_req_cols,
+    };
+    append_decoded_cluster_members(&member_ctx, &sampled_ids, accum);
+}
+
+struct ClusterMemberProjectCtx<'a> {
+    view: &'a pvault_storage::format::PinnedIndexView<'a>,
+    meta: &'a RawClusterMeta,
+    profile: &'a crate::reader::CentroidProfile,
+    block_bytes: &'a [u8],
+    luts: &'a pvault_codec::tables::StaticDecodeLutTables,
+    query: &'a [Residue],
+    aligned_pairs: &'a [(u16, u16)],
+    max_aligned_c_col: usize,
+    horizon: usize,
+    lc: LocalSeedClusterMeta<'a>,
+    quota: usize,
+    min_req_cols: usize,
+}
+
+fn append_decoded_cluster_members(
+    ctx: &ClusterMemberProjectCtx<'_>,
+    sampled_ids: &[u32],
+    accum: &mut MemberSlabAccum,
+) {
+    let tables = &ctx.view.header().global_rans_cdfs;
+    let parent_seed_idx = u16::try_from(ctx.lc.seed_idx).ok();
+    let mut admitted = 0usize;
+
+    for &raw_id in sampled_ids {
+        if admitted >= ctx.quota {
+            break;
+        }
+        if raw_id == ctx.meta.first_seq_id {
+            continue;
+        }
+        let Some(seq_id) = SeqId::new(raw_id) else {
+            continue;
+        };
+        let Some((entry, role)) =
+            ctx.view
+                .resolve_cluster_member(ctx.lc.cluster_id, ctx.meta, seq_id)
+        else {
+            continue;
+        };
+        if matches!(role, ClusterMemberRole::Centroid) {
+            continue;
+        }
+        let Some(rec) = role.slice_from_block(ctx.block_bytes) else {
+            continue;
+        };
+        let dctx = DeltaDecodeContext {
+            tables,
+            luts: ctx.luts,
+            centroid: &ctx.profile.residues,
+            col_entropy_bins: &ctx.profile.entropy_bins,
+            pct_id_to_centroid: entry.pct_id_to_centroid,
+        };
+        if decode_record_to_centroid_columns_prefix_with_lut_into(
+            &dctx,
+            rec,
+            &mut accum.col_buf[..ctx.horizon],
+            ctx.max_aligned_c_col,
+        )
+        .is_err()
+        {
+            continue;
+        }
+        let Some(pct_id_aligned) = project_member_cols_onto_query(
+            ctx.query,
+            ctx.aligned_pairs,
+            &accum.col_buf[..ctx.horizon],
+            ctx.min_req_cols,
+            &mut accum.row_scratch,
+        ) else {
+            continue;
+        };
+        accum.aligned_aa.extend_from_slice(&accum.row_scratch);
+        accum.row_meta.push(PssmProjectedRowMeta {
+            weight_member_count: 1,
+            pct_id_aligned,
+            parent_seed_idx,
+        });
+        admitted += 1;
+    }
+}
+
+#[derive(Copy, Clone)]
+struct NativeMemberSeedDecodeParams<'a> {
+    lc: LocalSeedClusterMeta<'a>,
+    scope: PssmEnrichmentScope<'a>,
+    quota: usize,
+    max_total_seeds: usize,
+    min_seq_len: usize,
+}
+
+fn decode_cluster_native_member_seeds<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    params: NativeMemberSeedDecodeParams<'_>,
+    seq_scratch: &mut Vec<Residue>,
+    out: &mut ExtraNativeMemberSeeds,
+) {
+    let lc = params.lc;
+    let resolved_filter = resolve_enrichment_cluster_filter(reader, lc.cluster_id, params.scope);
+    if matches!(resolved_filter, ResolvedClusterFilter::SkipCluster) {
+        return;
+    }
+    let view = reader.index_view();
+    let Some(meta) = view.cluster_meta(lc.cluster_id) else {
+        return;
+    };
+    let sampled_ids = select_diverse_cluster_member_ids(
+        &view,
+        lc.cluster_id,
+        &meta,
+        resolved_filter.as_option(),
+        params.quota.saturating_add(1),
+    );
+    if !sampled_ids
+        .iter()
+        .any(|&raw_id| raw_id != meta.first_seq_id)
+    {
+        return;
+    }
+    let Some(extent) = meta.delta_extent() else {
+        return;
+    };
+    let Ok(block_bytes) = reader.storage().fetch_extent(extent) else {
+        return;
+    };
+    let Ok(profile) = reader.unpack_centroid_profile(lc.cluster_id) else {
+        return;
+    };
+    let tables = &view.header().global_rans_cdfs;
+    let luts = reader.decode_luts();
+    let mut added = 0usize;
+
+    for raw_id in sampled_ids {
+        if added >= params.quota || out.count() >= params.max_total_seeds {
+            break;
+        }
+        if raw_id == meta.first_seq_id {
+            continue;
+        }
+        let Some(seq_id) = SeqId::new(raw_id) else {
+            continue;
+        };
+        let Some((entry, role)) = view.resolve_cluster_member(lc.cluster_id, &meta, seq_id) else {
+            continue;
+        };
+        if matches!(role, ClusterMemberRole::Centroid) {
+            continue;
+        }
+        let Some(rec) = role.slice_from_block(&block_bytes) else {
+            continue;
+        };
+        let dctx = DeltaDecodeContext {
+            tables,
+            luts,
+            centroid: &profile.residues,
+            col_entropy_bins: &profile.entropy_bins,
+            pct_id_to_centroid: entry.pct_id_to_centroid,
+        };
+        seq_scratch.clear();
+        if decode_record_to_sequence_with_lut_into(&dctx, rec, seq_scratch).is_ok()
+            && seq_scratch.len() >= params.min_seq_len
+        {
+            if out.offsets.is_empty() {
+                out.offsets.push(0);
+            }
+            out.residues.extend_from_slice(seq_scratch);
+            out.offsets.push(out.residues.len());
+            added += 1;
+        }
+    }
+}
+
+/// Collects up to `max_extra_seeds` diverse native ungapped biological `.pvpack` member sequences
+/// into a flat 1D CSR (`ExtraNativeMemberSeeds`) to fill unused Pass-2 Stage-0 syncmer and 3-mer
+/// prefilter slots on ultra-sparse (`< 16` cluster) Pass-1 queries without altering Pass-2's
+/// centroid-anchored `QueryPssmProfile` (`INV-PSSM-MEMBER-ENRICHED-SEED-1`).
+pub(super) fn collect_sparse_pass2_native_member_seeds<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    local_clusters: &[LocalSeedClusterMeta<'_>],
+    scope: PssmEnrichmentScope<'_>,
+    max_extra_seeds: usize,
+    min_seq_len: usize,
+) -> ExtraNativeMemberSeeds {
+    let mut out = ExtraNativeMemberSeeds::default();
+    if max_extra_seeds == 0 || !local_clusters.iter().any(|c| c.member_count > 1) {
+        return out;
+    }
+    let multi_count = local_clusters
+        .iter()
+        .filter(|c| c.member_count > 1)
+        .count()
+        .min(ULTRA_SHALLOW_PASS2_STAGE0_CLUSTER_GATE);
+    let per_cluster_cap = max_extra_seeds.div_ceil(multi_count.max(1)).clamp(2, 6);
+    let mut seq_scratch = Vec::new();
+    let mut expanded_clusters = 0usize;
+
+    for &lc in local_clusters {
+        if expanded_clusters >= ULTRA_SHALLOW_PASS2_STAGE0_CLUSTER_GATE
+            || out.count() >= max_extra_seeds
+        {
+            break;
+        }
+        if lc.member_count <= 1 {
+            continue;
+        }
+        let remaining = max_extra_seeds.saturating_sub(out.count());
+        let quota = per_cluster_cap.min(remaining);
+        decode_cluster_native_member_seeds(
+            reader,
+            NativeMemberSeedDecodeParams {
+                lc,
+                scope,
+                quota,
+                max_total_seeds: max_extra_seeds,
+                min_seq_len,
+            },
+            &mut seq_scratch,
+            &mut out,
+        );
+        expanded_clusters += 1;
+    }
+    out
+}
+
+/// Builds a `QueryPssmProfile` with conditional bounded `.pvpack` member enrichment
+/// (`INV-PSSM-MEMBER-ENRICHED-SEED-1`).
+///
+/// Dense diverse families (`seed_refs.len() >= 64` or `>= 16` centroids with `mean_col_diversity >= 3.5`)
+/// execute `0` `.pvpack` decodes and delegate directly to [`QueryPssmProfile::from_seed_centroids`].
+pub(crate) fn build_member_enriched_query_pssm<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    query: &[Residue],
+    seed_refs: &[PssmSeedCentroid<'_>],
+    local_clusters: &[LocalSeedClusterMeta<'_>],
+    scope: PssmEnrichmentScope<'_>,
+    config: PssmMemberEnrichConfig,
+) -> QueryPssmProfile {
+    let q_len = query.len();
+    if q_len == 0 || seed_refs.is_empty() {
+        return QueryPssmProfile::from_query_blosum62_prior(query);
+    }
+    let effective_max_members = (config.slab_budget_bytes / q_len.max(1))
+        .min(config.max_total_seed_rows.saturating_sub(seed_refs.len()));
+    let has_multi_member = local_clusters.iter().any(|c| c.member_count > 1);
+    let should_enrich = effective_max_members > 0
+        && has_multi_member
+        && (seed_refs.len() < config.ultra_shallow_centroid_gate
+            || (seed_refs.len() < config.centroid_count_gate
+                && QueryPssmProfile::mean_centroid_column_diversity(query, seed_refs)
+                    < config.low_diversity_threshold));
+
+    if !should_enrich {
+        return QueryPssmProfile::from_seed_centroids(query, seed_refs);
+    }
+
+    let min_req_cols = config.min_member_aligned_cols.min(q_len).max(1);
+    let mut accum = MemberSlabAccum {
+        aligned_aa: Vec::with_capacity(effective_max_members.min(64).saturating_mul(q_len)),
+        row_meta: Vec::with_capacity(effective_max_members.min(64)),
+        col_buf: Vec::new(),
+        row_scratch: vec![PSSM_PROJECTED_GAP_BYTE; q_len],
+    };
+
+    let mut expanded_clusters = 0usize;
+    for &lc in local_clusters {
+        if expanded_clusters >= config.max_expanded_clusters
+            || accum.row_meta.len() >= effective_max_members
+        {
+            break;
+        }
+        if lc.member_count <= 1 {
+            continue;
+        }
+        let remaining = effective_max_members.saturating_sub(accum.row_meta.len());
+        let quota = config.max_members_per_cluster.min(remaining);
+        decode_cluster_members_into_slab(
+            reader,
+            query,
+            ClusterEnrichDecodeParams {
+                lc,
+                scope,
+                quota,
+                min_req_cols,
+            },
+            &mut accum,
+        );
+        expanded_clusters += 1;
+    }
+
+    if accum.row_meta.is_empty() {
+        return QueryPssmProfile::from_seed_centroids(query, seed_refs);
+    }
+
+    QueryPssmProfile::from_seeds_and_projected_members(
+        query,
+        seed_refs,
+        PssmProjectedMemberSlab {
+            aligned_aa: &accum.aligned_aa,
+            row_meta: &accum.row_meta,
+        },
+    )
+}
 
 struct Pass2RepeatProbeSpec<'a> {
     c_idx: usize,
@@ -880,12 +1484,12 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
         seed_cache: &mut std::collections::HashMap<ClusterId, SeedCentroidEntry>,
     ) -> usize {
         let tier = ProfilePassTier::classify(hits, frontier_offset);
-        let (seed_centroids, frontier_seed_positions) =
-            self.collect_pass2_seed_centroids(hits, frontier_offset, seed_cache);
-        if seed_centroids.is_empty() {
+        let collected = self.collect_pass2_seed_centroids(hits, frontier_offset, seed_cache);
+        if collected.seed_centroids.is_empty() {
             return 0;
         }
-        let seed_refs: Vec<PssmSeedCentroid<'_>> = seed_centroids
+        let seed_refs: Vec<PssmSeedCentroid<'_>> = collected
+            .seed_centroids
             .iter()
             .map(|entry| PssmSeedCentroid {
                 residues: entry.residues.as_slice(),
@@ -894,10 +1498,38 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
                 member_count: entry.member_count,
             })
             .collect();
+        let local_clusters: Vec<LocalSeedClusterMeta<'_>> = collected
+            .local_seed_clusters
+            .iter()
+            .filter_map(|&(seed_idx, cluster_id)| {
+                let entry = collected.seed_centroids.get(seed_idx)?;
+                Some(LocalSeedClusterMeta {
+                    seed_idx,
+                    cluster_id,
+                    member_count: entry.member_count,
+                    centroid_len: u16::try_from(entry.residues.len()).unwrap_or(u16::MAX),
+                    query_to_centroid: &entry.query_to_centroid,
+                })
+            })
+            .collect();
+        let max_extra_native =
+            if frontier_offset == 0 && seed_refs.len() < ULTRA_SHALLOW_PASS2_STAGE0_CLUSTER_GATE {
+                MAX_PASS2_SYNCMER_SEEDS.saturating_sub(seed_refs.len())
+            } else {
+                0
+            };
+        let extra_native_seeds = collect_sparse_pass2_native_member_seeds(
+            self.reader,
+            &local_clusters,
+            PssmEnrichmentScope::BitmapFilter(self.params.candidate_seqs),
+            max_extra_native,
+            15.min(self.query.len()).max(1),
+        );
         let pssm = QueryPssmProfile::from_seed_centroids(self.query, &seed_refs);
         let shortlist_spec = ProfilePassShortlistSpec {
-            seed_centroids: &seed_centroids,
-            frontier_seed_positions: &frontier_seed_positions,
+            seed_centroids: &collected.seed_centroids,
+            frontier_seed_positions: &collected.frontier_seed_positions,
+            extra_native_seeds: &extra_native_seeds,
             pssm: &pssm,
             tier,
         };
