@@ -2284,8 +2284,10 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             primary_mpnn_handoff,
         )?;
         if let Some(ref mut entries) = outcome.batch_leaderboard {
-            if let (Some(h_table), Some(seqs)) = (primary_hoisted, input.query.batch_construct_seqs)
-            {
+            if let (Some(h_table), Some(seqs)) = (
+                primary_hoisted.filter(|h| h.sampled_rows >= 2),
+                input.query.batch_construct_seqs,
+            ) {
                 reanchor_parent_anchored_top_defects(
                     h_table,
                     explicit_primary_cargo,
@@ -3254,7 +3256,10 @@ fn reanchor_parent_anchored_top_defects(
         return;
     };
     for entry in entries {
-        if entry.is_unaligned_outlier || entry.ranking_mode != BatchRankingMode::ParentAnchored {
+        if entry.is_unaligned_outlier
+            || entry.ranking_mode != BatchRankingMode::ParentAnchored
+            || entry.fitness_source == Some(pvault_core::epistasis::FitnessSource::Mpnn3dOnly)
+        {
             continue;
         }
         let idx = usize::from(entry.construct_idx);

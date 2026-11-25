@@ -2285,7 +2285,7 @@ impl HoistedClusterEpistasisTable {
         )
     }
 
-    fn adjust_batch_scores_with_mpnn(
+    pub(super) fn adjust_batch_scores_with_mpnn(
         &self,
         at_col: &[Option<Residue>],
         raw_indep: f32,
@@ -2297,6 +2297,8 @@ impl HoistedClusterEpistasisTable {
         let mut epi_site_adjust = 0.0_f32;
         let mut sum_all_site_epi = 0.0_f32;
         let mut mpnn_raw_nats = 0.0_f32;
+        let mut total_sub_sites = 0usize;
+        let mut mapped_sub_sites = 0usize;
         for (col_idx, &opt_aa) in at_col.iter().enumerate().take(len) {
             let Some(cand_aa) = opt_aa else {
                 continue;
@@ -2308,12 +2310,19 @@ impl HoistedClusterEpistasisTable {
             let site_epi = ce - re;
             sum_all_site_epi += site_epi;
 
+            let is_canonical_sub = cand_aa != cent_aa && canonical_aa_index(cand_aa).is_some();
+            if is_canonical_sub {
+                total_sub_sites += 1;
+            }
             if let Some(alt_idx) = canonical_aa_index(cand_aa)
                 && let Some(atom_idx) = mpnn.col_to_mpnn_atom.get(col_idx).copied().flatten()
                 && let Some(row) = mpnn.ddg_log_odds.get(atom_idx)
             {
                 let ddg = row[alt_idx];
                 if ddg.is_finite() {
+                    if is_canonical_sub {
+                        mapped_sub_sites += 1;
+                    }
                     mpnn_raw_nats += ddg;
                     indep_adjust += -0.5 * site_indep + 0.5 * mpnn.scale.alpha * ddg;
                     epi_site_adjust += -0.5 * site_epi;
@@ -2321,9 +2330,20 @@ impl HoistedClusterEpistasisTable {
             }
         }
         let pairwise_residual = raw_epistatic - sum_all_site_epi;
+        let pairwise_adjust = if total_sub_sites >= 2 && mapped_sub_sites >= 2 {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "Mutated site count <= 16384 fits cleanly in f32"
+            )]
+            let mapped_pair_frac = ((mapped_sub_sites * (mapped_sub_sites - 1)) as f32)
+                / ((total_sub_sites * (total_sub_sites - 1)) as f32);
+            -0.5 * mapped_pair_frac * pairwise_residual
+        } else {
+            0.0
+        };
         (
             raw_indep + indep_adjust,
-            raw_epistatic + epi_site_adjust - 0.5 * pairwise_residual,
+            raw_epistatic + epi_site_adjust + pairwise_adjust,
             mpnn_raw_nats,
         )
     }

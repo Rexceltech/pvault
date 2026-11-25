@@ -2292,9 +2292,12 @@ fn try_evaluate_orphan_mpnn_3d_batch_and_dms(
         Some(span) => {
             let dms = evaluate_windowed_dms_mpnn_3d_only_in_frame(
                 residues.dms_frame,
-                ref_residues,
-                &ref_to_atom,
-                &ddg_out.ddg_log_odds,
+                &Mpnn3dDmsEvalContext {
+                    p3d,
+                    ref_residues,
+                    ref_to_atom: &ref_to_atom,
+                    ddg_log_odds: &ddg_out.ddg_log_odds,
+                },
                 span,
                 dms_top_k,
             )?;
@@ -2317,19 +2320,24 @@ fn try_evaluate_orphan_mpnn_3d_batch_and_dms(
     }))
 }
 
+struct Mpnn3dDmsEvalContext<'a> {
+    p3d: &'a pvault_query::service::discovery::PrecomputedCluster3d,
+    ref_residues: &'a [Residue],
+    ref_to_atom: &'a [Option<usize>],
+    ddg_log_odds: &'a [[f32; 20]],
+}
+
 fn evaluate_windowed_dms_mpnn_3d_only_in_frame(
     dms_frame: Option<DmsConstructFrame<'_>>,
-    ref_residues: &[Residue],
-    ref_to_atom: &[Option<usize>],
-    ddg_log_odds: &[[f32; 20]],
+    ctx: &Mpnn3dDmsEvalContext<'_>,
     requested_span: ConstructSpan1,
     dms_top_k: usize,
 ) -> anyhow::Result<WindowedDmsReport> {
     let Some(frame) = dms_frame.filter(|f| f.expressed_len > 0) else {
         return pvault_core::epistasis::scan_windowed_dms_mpnn_3d_only(
-            ref_residues,
-            ref_to_atom,
-            ddg_log_odds,
+            ctx.ref_residues,
+            ctx.ref_to_atom,
+            ctx.ddg_log_odds,
             requested_span.start_1based(),
             requested_span.end_1based(),
             dms_top_k,
@@ -2349,10 +2357,30 @@ fn evaluate_windowed_dms_mpnn_3d_only_in_frame(
     let cargo_shift = cargo_span.start_1based().saturating_sub(1);
     let local_start = inter_start.saturating_sub(cargo_shift);
     let local_end = inter_end.saturating_sub(cargo_shift);
+    let owned_frame_to_atom: Option<Vec<Option<usize>>> =
+        if frame.cargo_residues == ctx.ref_residues {
+            None
+        } else {
+            let active_3d = ctx.p3d.active_3d_residues();
+            let proj = pvault_core::types::FrameProjection::<
+                pvault_core::types::Construct,
+                pvault_core::types::ModelAtom,
+            >::build(frame.cargo_residues, active_3d);
+            Some(
+                (0..frame.cargo_residues.len())
+                    .map(|q| {
+                        proj.project_raw_0based(q)
+                            .map(pvault_core::types::Pos0::as_usize)
+                            .filter(|&a| a < ctx.ddg_log_odds.len())
+                    })
+                    .collect(),
+            )
+        };
+    let active_to_atom = owned_frame_to_atom.as_deref().unwrap_or(ctx.ref_to_atom);
     let local_dms = pvault_core::epistasis::scan_windowed_dms_mpnn_3d_only(
-        ref_residues,
-        ref_to_atom,
-        ddg_log_odds,
+        frame.cargo_residues,
+        active_to_atom,
+        ctx.ddg_log_odds,
         local_start,
         local_end,
         dms_top_k,

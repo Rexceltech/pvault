@@ -431,8 +431,7 @@ pub fn evaluate_mpnn_3d_only_construct(
 
     if query_residues == ref_residues
         || (pair_id.total_mutated_positions == 0
-            && usize::from(pair_id.aligned_positions)
-                == query_residues.len().min(ref_residues.len()))
+            && usize::from(pair_id.aligned_positions) == ref_residues.len())
     {
         return Mpnn3dSingleConstructResult {
             summary: ConstructFitnessSummary {

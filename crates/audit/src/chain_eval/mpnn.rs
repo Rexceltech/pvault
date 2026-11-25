@@ -349,8 +349,11 @@ pub(crate) fn try_evaluate_mpnn_3d_only_fitness_outcome(
         }
     };
 
-    // 1. Exact 100% identity to `.p3d` template -> NearlyNeutral zero-point.
-    if res.summary.mutated_positions == 0 && res.summary.reference_pct_id >= 99.95 {
+    // 1. Exact 100% identity to `.p3d` template (with zero terminal truncation penalty) -> NearlyNeutral zero-point.
+    if res.summary.mutated_positions == 0
+        && res.summary.reference_pct_id >= 99.95
+        && res.summary.delta_e_total >= -0.05
+    {
         res.summary.effect_class = Some(MutationalEffectClass::NearlyNeutral);
         res.summary.fitness_source = Some(FitnessSource::Mpnn3dOnly);
         return Some(FitnessEvalOutcome::scored_from_summary_with_anchor(

@@ -3492,3 +3492,114 @@ fn test_mpnn_3d_only_batch_indel_monotonicity_and_orphan_dms() {
         Some(FitnessSource::MsaPlusMpnn3d)
     );
 }
+
+#[test]
+fn rm145_wave2_r1_mpnn_3d_only_terminal_truncation_and_partial_3d_batch_pairwise_residual() {
+    // 1. Terminal truncation of a modeled `.p3d` core MUST NOT short-circuit to 0.0 / NearlyNeutral
+    //    even when `mutated_positions == 0` and `pct_id == 100%` (`INV-MPNN-WAVE2-ENSEMBLE-MATH-4`).
+    let full_str =
+        "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRQQIAAALE";
+    let full: Vec<Residue> = full_str
+        .bytes()
+        .map(|b| Residue::from_ascii(b).expect("aa"))
+        .collect();
+    let trunc_c = &full[..full.len() - 18]; // 68/86 = 79.1% >= 75% cov, 100% ID, 18 aa C-term cut
+    let mapping: Vec<Option<usize>> = (0..full.len()).map(Some).collect();
+    let mpnn = vec![[0.0_f32; 20]; full.len()];
+    let mut core_mask = vec![false; full.len()];
+    core_mask[full.len() - 18..].fill(true);
+
+    let trunc_res = evaluate_mpnn_3d_only_construct(
+        trunc_c,
+        &full,
+        &mapping,
+        &mpnn,
+        Some(&core_mask),
+        Some("1SYN_A".to_owned()),
+    );
+    assert_eq!(trunc_res.summary.mutated_positions, 0);
+    assert!(
+        trunc_res.summary.delta_e_total < -1.0,
+        "18-aa core terminal truncation must incur negative delta_e_total, got {}",
+        trunc_res.summary.delta_e_total
+    );
+    assert_eq!(
+        trunc_res.summary.effect_class,
+        Some(MutationalEffectClass::Destabilizing)
+    );
+}
+
+#[test]
+fn rm145_wave2_r1_partial_3d_batch_preserves_unmodeled_pairwise_residual() {
+    // Partial-3D batch scoring (`adjust_batch_scores_with_mpnn`) must weight pairwise epistatic
+    // residual strictly by `mapped_pair_frac` when `mapped_sub_sites >= 2` and preserve 100% of
+    // MSA pairwise residual when mutated batch sites are unmodeled in 3D (`INV-MPNN-WAVE2-ENSEMBLE-MATH-4`).
+    let (table, centroid, _wt_str) = build_core_and_loop_hmm_fixture();
+    let mut col_to_atom: Vec<Option<usize>> = (0..centroid.len()).map(Some).collect();
+    col_to_atom[2] = None;
+    col_to_atom[3] = None;
+    let mut mpnn_grid = vec![[0.0_f32; 20]; centroid.len()];
+    for (p, row) in mpnn_grid.iter_mut().enumerate() {
+        for (a, slot) in row.iter_mut().enumerate() {
+            if a != centroid[p].as_usize() {
+                *slot = -0.5 - ((p % 5) as f32) * 0.25;
+            }
+        }
+    }
+    let scale = MpnnEnsembleScale {
+        alpha: 1.5,
+        sigma_msa: 1.5,
+        sigma_mpnn: 1.0,
+        shared_pairs: 100,
+        mapped_positions: 48,
+        total_aligned_positions: 50,
+    };
+    let mpnn_ctx = BatchMpnnContext {
+        col_to_mpnn_atom: &col_to_atom,
+        ddg_log_odds: &mpnn_grid,
+        scale,
+    };
+
+    let alt_ne = |r: Residue| {
+        if r == Residue::W {
+            Residue::A
+        } else {
+            Residue::W
+        }
+    };
+
+    // Case A: Both mutated sites (cols 2 & 3) are unmodeled in 3D -> 100% of pairwise residual preserved.
+    let mut at_col_unmodeled: Vec<Option<Residue>> = centroid.iter().copied().map(Some).collect();
+    at_col_unmodeled[2] = Some(alt_ne(centroid[2]));
+    at_col_unmodeled[3] = Some(alt_ne(centroid[3]));
+    let (_, epi_unmodeled, raw_mpnn_unmodeled) =
+        table.adjust_batch_scores_with_mpnn(&at_col_unmodeled, -3.0, -2.4, mpnn_ctx);
+    assert!(
+        (epi_unmodeled - (-2.4)).abs() < 1e-5,
+        "Unmodeled 3D mutated pair must keep 100% MSA pairwise residual (-2.4), got {epi_unmodeled}"
+    );
+    assert_eq!(raw_mpnn_unmodeled, 0.0);
+
+    // Case B: One mapped (col 5) + one unmodeled (col 2) -> mapped_sub_sites = 1 < 2 -> 0% pairwise halving.
+    let mut at_col_mixed: Vec<Option<Residue>> = centroid.iter().copied().map(Some).collect();
+    at_col_mixed[2] = Some(alt_ne(centroid[2]));
+    at_col_mixed[5] = Some(alt_ne(centroid[5]));
+    let (_, epi_mixed, _) =
+        table.adjust_batch_scores_with_mpnn(&at_col_mixed, -3.0, -2.4, mpnn_ctx);
+    assert!(
+        (epi_mixed - (-2.4)).abs() < 1e-5,
+        "Mixed 1-mapped + 1-unmodeled pair must not halve pairwise residual (-2.4), got {epi_mixed}"
+    );
+
+    // Case C: Both mutated sites (cols 5 & 6) are mapped in 3D -> mapped_pair_frac = 1.0 -> 50% halved.
+    let mut at_col_mapped: Vec<Option<Residue>> = centroid.iter().copied().map(Some).collect();
+    at_col_mapped[5] = Some(alt_ne(centroid[5]));
+    at_col_mapped[6] = Some(alt_ne(centroid[6]));
+    let (_, epi_mapped, raw_mpnn_mapped) =
+        table.adjust_batch_scores_with_mpnn(&at_col_mapped, -3.0, -2.4, mpnn_ctx);
+    assert!(
+        (epi_mapped - (-1.2)).abs() < 1e-5,
+        "Fully mapped 3D pair must halve pairwise residual (-2.4 -> -1.2), got {epi_mapped}"
+    );
+    assert!(raw_mpnn_mapped < 0.0);
+}
