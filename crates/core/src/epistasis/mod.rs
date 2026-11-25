@@ -246,7 +246,7 @@ pub use self::mpnn_ensemble::{
     MPNN_3D_GAP_OPEN_BITS, MPNN_3D_UNANCHORED_CORE_SITE_BITS, Mpnn3dSingleConstructResult,
     MpnnEnsembleScale, MsaMpnnConstructInput, apply_msa_plus_mpnn_to_construct_fitness,
     evaluate_mpnn_3d_only_batch, evaluate_mpnn_3d_only_construct, mpnn_nats_to_bits,
-    scan_windowed_dms_mpnn_3d_only,
+    scan_windowed_dms_mpnn_3d_only, scan_windowed_dms_mpnn_3d_only_with_extra_locks,
 };
 pub use self::msa_mi::*;
 pub use self::parsers::*;

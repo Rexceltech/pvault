@@ -726,7 +726,8 @@ fn score_single_mpnn_batch_entry(
             top_defect: "NUCLEOTIDE_LIKE".to_owned(),
         });
     }
-    let pair_id = compute_pairwise_indel_consistent_identity(&residues, ref_residues);
+    let (residues, _) = super::strip_non_homologous_terminal_cassette(&residues, ref_residues);
+    let pair_id = compute_pairwise_indel_consistent_identity(residues, ref_residues);
     let pct_id = pair_id.pct_id();
     let cov_pct = f32::from(pair_id.aligned_positions) * 100.0
         / (ref_residues.len() as f32).max(residues.len() as f32);
@@ -742,9 +743,9 @@ fn score_single_mpnn_batch_entry(
             top_defect: "unaligned_outlier (<50% id/cov vs 3D template)".to_owned(),
         });
     }
-    let proj = FrameProjection::<Construct, Construct>::build(&residues, ref_residues);
+    let proj = FrameProjection::<Construct, Construct>::build(residues, ref_residues);
     let scored = score_aligned_candidate_mpnn_3d_only(
-        &residues,
+        residues,
         ref_residues,
         &proj,
         ref_to_mpnn_atom,
@@ -882,10 +883,6 @@ pub fn evaluate_mpnn_3d_only_batch(
 /// Dutton (2024) `ProteinMPNN` 3D single-mutant log-odds (`INV-MPNN-WAVE2-ENSEMBLE-MATH-4`),
 /// emitting `centroid_col: None`, `centroid_span: None`, `locked_columns_hex: None`, and
 /// `fitness_source: Some(FitnessSource::Mpnn3dOnly)`.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "Window columns <= 64 and evaluated singles <= 1216 fit in u16/u32"
-)]
 pub fn scan_windowed_dms_mpnn_3d_only(
     base_residues: &[Residue],
     base_to_mpnn_atom: &[Option<usize>],
@@ -894,16 +891,31 @@ pub fn scan_windowed_dms_mpnn_3d_only(
     span_end_1idx: u16,
     top_k: usize,
 ) -> anyhow::Result<WindowedDmsReport> {
-    if base_residues.is_empty() {
+    scan_windowed_dms_mpnn_3d_only_with_extra_locks(
+        base_residues,
+        base_to_mpnn_atom,
+        mpnn_ddg_nats,
+        span_start_1idx,
+        span_end_1idx,
+        top_k,
+        None,
+    )
+}
+
+fn validate_mpnn_dms_span(
+    base_len: usize,
+    span_start_1idx: u16,
+    span_end_1idx: u16,
+) -> anyhow::Result<(ConstructSpan1, u16)> {
+    if base_len == 0 {
         anyhow::bail!("Construct sequence is empty");
     }
     if span_start_1idx == 0
         || span_end_1idx < span_start_1idx
-        || usize::from(span_end_1idx) > base_residues.len()
+        || usize::from(span_end_1idx) > base_len
     {
         anyhow::bail!(
-            "Invalid scan_mutagenesis_span [{span_start_1idx}, {span_end_1idx}]: must satisfy 1 <= start <= end <= {} (construct frame)",
-            base_residues.len()
+            "Invalid scan_mutagenesis_span [{span_start_1idx}, {span_end_1idx}]: must satisfy 1 <= start <= end <= {base_len} (construct frame)"
         );
     }
     let span_width = span_end_1idx - span_start_1idx + 1;
@@ -914,6 +926,27 @@ pub fn scan_windowed_dms_mpnn_3d_only(
     }
     let span = ConstructSpan1::from_raw_1based(span_start_1idx, span_end_1idx)
         .ok_or_else(|| anyhow::anyhow!("Invalid construct scan_mutagenesis_span"))?;
+    Ok((span, span_width))
+}
+
+/// Evaluates an orphan / shallow-MSA windowed in-silico DMS scan (`W <= 64`) directly from
+/// Dutton (2024) `ProteinMPNN` 3D single-mutant log-odds while honoring optional verified 3D
+/// cofactor/pocket column locks (`INV-MPNN-WAVE2-ENSEMBLE-MATH-4`, `INV-DMS-COFACTOR-LOCK-1`).
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Window columns <= 64 and evaluated singles <= 1216 fit in u16/u32"
+)]
+pub fn scan_windowed_dms_mpnn_3d_only_with_extra_locks(
+    base_residues: &[Residue],
+    base_to_mpnn_atom: &[Option<usize>],
+    mpnn_ddg_nats: &[[f32; 20]],
+    span_start_1idx: u16,
+    span_end_1idx: u16,
+    top_k: usize,
+    extra_locked_construct_mask: Option<&[bool]>,
+) -> anyhow::Result<WindowedDmsReport> {
+    let (span, span_width) =
+        validate_mpnn_dms_span(base_residues.len(), span_start_1idx, span_end_1idx)?;
     let max_cap = usize::from(MAX_DMS_WINDOW_COLS) * 19;
     let effective_k = if top_k == 0 {
         DEFAULT_DMS_TOP_K
@@ -923,6 +956,8 @@ pub fn scan_windowed_dms_mpnn_3d_only(
 
     let mut singles = Vec::with_capacity(usize::from(span_width) * 19);
     let mut modeled_cols = 0u16;
+    let mut locked_mask = 0u64;
+    let mut locked_count = 0u16;
     for pos1_raw in span_start_1idx..=span_end_1idx {
         let Some(pos1) = ConstructPos1::new(pos1_raw) else {
             continue;
@@ -941,6 +976,16 @@ pub fn scan_windowed_dms_mpnn_3d_only(
             continue;
         };
         modeled_cols = modeled_cols.saturating_add(1);
+        let locked = extra_locked_construct_mask
+            .and_then(|m| m.get(pos0).copied())
+            .unwrap_or(false);
+        if locked {
+            let bit = u32::from(pos1_raw - span_start_1idx);
+            if bit < 64 {
+                locked_mask |= 1u64 << bit;
+            }
+            locked_count = locked_count.saturating_add(1);
+        }
         let ref_char = ref_aa.to_char();
         for &cand_aa in &Residue::ALL[..20] {
             if cand_aa == ref_aa {
@@ -962,7 +1007,7 @@ pub fn scan_windowed_dms_mpnn_3d_only(
                 composite_score: score_bits,
                 delta_log_odds: score_bits,
                 epistatic_penalty: 0.0,
-                ultraconserved: false,
+                ultraconserved: locked,
             });
         }
     }
@@ -985,9 +1030,9 @@ pub fn scan_windowed_dms_mpnn_3d_only(
         window_cols: modeled_cols,
         evaluated_single_mutants,
         evaluated_double_mutants: 0,
-        mutable_columns_count: modeled_cols,
-        locked_columns_count: 0,
-        locked_columns_hex: None,
+        mutable_columns_count: modeled_cols.saturating_sub(locked_count),
+        locked_columns_count: locked_count,
+        locked_columns_hex: (locked_count > 0).then(|| format!("0x{locked_mask:016x}")),
         top_single_mutants: singles,
         top_double_mutants: Vec::new(),
         fitness_source: Some(FitnessSource::Mpnn3dOnly),

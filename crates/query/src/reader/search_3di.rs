@@ -431,6 +431,50 @@ pub trait StructureVaultSearchExt {
     ) -> Vec<P3dStructuralSearchHitDto>;
 }
 
+/// Pre-compacted 3D backbone atoms projected from a homologous `.p3d` seed chain into `Construct`
+/// query coordinates (`INV-3DI-SEED-KABSCH-VERIFY-1`).
+///
+/// Unmodeled (`None`) query positions are excluded strictly from `dense_atoms` so
+/// `compute_ca_lddt_normalized` never injects zero-coordinate placeholders into `< 15 Å` reference
+/// distance calculations (`INV-LDDT-FULL-QUERY-DENOMINATOR`).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CompactedProjectedAtoms {
+    pub(crate) dense_atoms: Vec<BackboneResidueAtoms>,
+    pub(crate) query_to_dense: Vec<Option<u16>>,
+}
+
+/// Borrowed view over query 3D backbone atoms supporting both dense full-query coordinates and
+/// frame-projected compacted seed coordinates.
+#[derive(Copy, Clone, Debug)]
+pub(crate) enum Query3dAtomsView<'a> {
+    Dense(&'a [BackboneResidueAtoms]),
+    Compacted(&'a CompactedProjectedAtoms),
+}
+
+impl<'a> Query3dAtomsView<'a> {
+    #[inline]
+    fn dense_slice(self) -> &'a [BackboneResidueAtoms] {
+        match self {
+            Self::Dense(s) => s,
+            Self::Compacted(c) => &c.dense_atoms,
+        }
+    }
+
+    #[inline]
+    fn lookup_query_pos(self, qp: u16) -> Option<(u16, BackboneResidueAtoms)> {
+        match self {
+            Self::Dense(s) => s.get(usize::from(qp)).copied().map(|a| (qp, a)),
+            Self::Compacted(c) => {
+                let dense_qp = (*c.query_to_dense.get(usize::from(qp))?)?;
+                c.dense_atoms
+                    .get(usize::from(dense_qp))
+                    .copied()
+                    .map(|a| (dense_qp, a))
+            }
+        }
+    }
+}
+
 trait StructureVaultSearchInternal {
     fn prepare_structural_query<'a>(
         &self,
@@ -478,10 +522,11 @@ trait StructureVaultSearchInternal {
     fn evaluate_candidate_superposition(
         &self,
         cid: P3dChainId,
-        query_atoms: Option<&[BackboneResidueAtoms]>,
+        query_atoms: Option<Query3dAtomsView<'_>>,
         aln: &Joint3DiAlignment,
         paired_q: &mut Vec<BackboneResidueAtoms>,
         paired_t: &mut Vec<BackboneResidueAtoms>,
+        dense_pairs: &mut Vec<(u16, u16)>,
     ) -> anyhow::Result<(f32, Option<f32>, Option<f32>, FoldSimilarityClass)>;
 
     fn resolve_chain_header_and_tax(&self, chain_ord: u32) -> (String, String, Option<u32>);
@@ -490,6 +535,7 @@ trait StructureVaultSearchInternal {
         &self,
         view: &P3dPinnedIndexView<'_>,
         prep: &PreparedStructuralQuery<'_>,
+        projected_atoms: Option<&CompactedProjectedAtoms>,
         stage2_hits: Vec<(usize, Joint3DiAlignment)>,
         params: &Structural3DiSearchParams,
         filter_ctx: P3dSearchFilterCtx<'_>,
@@ -1005,12 +1051,13 @@ impl<S: VaultStorage> StructureVaultSearchInternal for StructureVaultReader<S> {
     fn evaluate_candidate_superposition(
         &self,
         cid: P3dChainId,
-        query_atoms: Option<&[BackboneResidueAtoms]>,
+        query_atoms: Option<Query3dAtomsView<'_>>,
         aln: &Joint3DiAlignment,
         paired_q: &mut Vec<BackboneResidueAtoms>,
         paired_t: &mut Vec<BackboneResidueAtoms>,
+        dense_pairs: &mut Vec<(u16, u16)>,
     ) -> anyhow::Result<(f32, Option<f32>, Option<f32>, FoldSimilarityClass)> {
-        if let Some(q_atoms) = query_atoms
+        if let Some(q_atoms_view) = query_atoms
             && aln.aligned_pairs.len() >= 3
             && let Ok((t_frame, _, _)) = self.load_state0_frame(cid)
             && let Ok(t_res) = self.unpack_chain_residues(cid)
@@ -1019,22 +1066,26 @@ impl<S: VaultStorage> StructureVaultSearchInternal for StructureVaultReader<S> {
             let t_atoms = t_frame.reconstruct_full(&t_res)?;
             paired_q.clear();
             paired_t.clear();
+            dense_pairs.clear();
             paired_q.reserve(aln.aligned_pairs.len());
             paired_t.reserve(aln.aligned_pairs.len());
+            dense_pairs.reserve(aln.aligned_pairs.len());
             for &(qp, tp) in &aln.aligned_pairs {
-                if let (Some(&qa), Some(&ta)) =
-                    (q_atoms.get(usize::from(qp)), t_atoms.get(usize::from(tp)))
-                {
+                if let (Some((dense_qp, qa)), Some(&ta)) = (
+                    q_atoms_view.lookup_query_pos(qp),
+                    t_atoms.get(usize::from(tp)),
+                ) {
                     paired_q.push(qa);
                     paired_t.push(ta);
+                    dense_pairs.push((dense_qp, tp));
                 }
             }
             if paired_q.len() >= 3 {
                 let tm_res = compute_kabsch_tm_score_normalized(paired_q, paired_t, t_atoms.len());
                 let lddt_res = compute_ca_lddt_normalized(
-                    q_atoms,
+                    q_atoms_view.dense_slice(),
                     &t_atoms,
-                    &aln.aligned_pairs,
+                    dense_pairs,
                     LddtInclusionRadius::default(),
                 );
                 return Ok((
@@ -1066,6 +1117,7 @@ impl<S: VaultStorage> StructureVaultSearchInternal for StructureVaultReader<S> {
         &self,
         view: &P3dPinnedIndexView<'_>,
         prep: &PreparedStructuralQuery<'_>,
+        projected_atoms: Option<&CompactedProjectedAtoms>,
         stage2_hits: Vec<(usize, Joint3DiAlignment)>,
         params: &Structural3DiSearchParams,
         filter_ctx: P3dSearchFilterCtx<'_>,
@@ -1073,12 +1125,16 @@ impl<S: VaultStorage> StructureVaultSearchInternal for StructureVaultReader<S> {
         let chains = view.chains();
         let confs = view.confs();
         let soa = view.soa_3d();
-        let query_atoms: Option<Vec<BackboneResidueAtoms>> = prep.query_frame.and_then(|qf| {
+        let dense_atoms: Option<Vec<BackboneResidueAtoms>> = prep.query_frame.and_then(|qf| {
             (prep.query_aa.len() == qf.len())
                 .then(|| qf.reconstruct_full(&prep.query_aa).ok())
                 .flatten()
         });
-        if query_atoms.is_some() && !stage2_hits.is_empty() {
+        let query_atoms_view: Option<Query3dAtomsView<'_>> = dense_atoms
+            .as_deref()
+            .map(Query3dAtomsView::Dense)
+            .or_else(|| projected_atoms.map(Query3dAtomsView::Compacted));
+        if query_atoms_view.is_some() && !stage2_hits.is_empty() {
             let mut prefetch_extents: Vec<ByteExtent> = stage2_hits
                 .iter()
                 .filter(|(_, aln)| aln.aligned_pairs.len() >= 3)
@@ -1095,13 +1151,12 @@ impl<S: VaultStorage> StructureVaultSearchInternal for StructureVaultReader<S> {
         let query_len_u16 = u16::try_from(prep.query_3di.len()).unwrap_or(u16::MAX);
         let db_num_seqs = view.header().num_chains.max(1);
         let ka_params = KarlinAltschulParams::for_joint_weights(prep.w_1d, prep.w_3di);
-        let query_atoms_ref = query_atoms.as_deref();
 
         let mut results: Vec<P3dStructuralSearchHitDto> = stage2_hits
             .into_par_iter()
             .map_init(
-                || (Vec::new(), Vec::new()),
-                |(paired_q, paired_t),
+                || (Vec::new(), Vec::new(), Vec::new()),
+                |(paired_q, paired_t, dense_pairs),
                  (c_idx, aln)|
                  -> anyhow::Result<Option<P3dStructuralSearchHitDto>> {
                     #[expect(
@@ -1127,10 +1182,11 @@ impl<S: VaultStorage> StructureVaultSearchInternal for StructureVaultReader<S> {
                     );
                     let sup = self.evaluate_candidate_superposition(
                         cid,
-                        query_atoms_ref,
+                        query_atoms_view,
                         &aln,
                         paired_q,
                         paired_t,
+                        dense_pairs,
                     )?;
                     let hdr = self.resolve_chain_header_and_tax(chain_ord);
                     let sec = self.secondary_accession(cid).map(str::to_owned);
@@ -1386,7 +1442,7 @@ impl<S: VaultStorage> StructureVaultSearchExt for StructureVaultReader<S> {
         let stage2_hits = self.stage2_align_shortlisted_candidates(
             &view, &p1d_view, &prep, candidates, params, filter_ctx,
         );
-        self.stage3_rank_and_assemble_hits(&view, &prep, stage2_hits, params, filter_ctx)
+        self.stage3_rank_and_assemble_hits(&view, &prep, None, stage2_hits, params, filter_ctx)
     }
 
     fn query_1d_syncmer_candidates(
@@ -1454,46 +1510,167 @@ impl<S: VaultStorage> StructureVaultSearchExt for StructureVaultReader<S> {
         query_3di: Option<&[State3Di]>,
         candidate_cids: &[P3dChainId],
     ) -> Vec<P3dStructuralSearchHitDto> {
+        self.evaluate_direct_template_candidates_with_3di_and_atoms(
+            query_residues,
+            query_3di,
+            None,
+            candidate_cids,
+        )
+    }
+}
+
+#[inline]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Query and target lengths fit cleanly in f64 mantissa"
+)]
+fn min_direct_candidate_bit_score(aln_len: u32, cov_query: u8, span_len: u16) -> f64 {
+    let aln_u = u64::from(aln_len.max(1));
+    let cov_u = u64::from(cov_query.max(1));
+    let q_est = aln_u.saturating_mul(100).div_ceil(cov_u).max(aln_u);
+    let t_len = u64::from(span_len.max(1));
+    (((q_est as f64) * (t_len as f64)).log2() + 13.287_712_379_549_45_f64).max(25.0)
+}
+
+/// Crate-internal extension trait exposing Kabsch/lDDT-verified 3D template evaluation using
+/// pre-compacted frame-projected query seed atoms (`INV-3DI-SEED-KABSCH-VERIFY-1`).
+pub(crate) trait StructureVaultProjectedSearchExt {
+    fn search_3di_homologs_with_projected_atoms(
+        &self,
+        input: P3dStructuralQueryInput<'_>,
+        projected_atoms: Option<&CompactedProjectedAtoms>,
+        min_pct_id_3di: u8,
+        limit: NonZeroU32,
+        source_filter: P3dSourceFilter,
+    ) -> anyhow::Result<Vec<P3dStructuralSearchHitDto>>;
+
+    #[must_use]
+    fn evaluate_direct_template_candidates_with_3di_and_atoms(
+        &self,
+        query_residues: &[Residue],
+        query_3di: Option<&[State3Di]>,
+        projected_atoms: Option<&CompactedProjectedAtoms>,
+        candidate_cids: &[P3dChainId],
+    ) -> Vec<P3dStructuralSearchHitDto>;
+}
+
+impl<S: VaultStorage> StructureVaultProjectedSearchExt for StructureVaultReader<S> {
+    /// Three-stage structural homology search reusing pre-compacted frame-projected query 3D
+    /// backbone atoms for Kabsch `TM-score` + `lDDT` verification (`INV-3DI-SEED-KABSCH-VERIFY-1`).
+    fn search_3di_homologs_with_projected_atoms(
+        &self,
+        input: P3dStructuralQueryInput<'_>,
+        projected_atoms: Option<&CompactedProjectedAtoms>,
+        min_pct_id_3di: u8,
+        limit: NonZeroU32,
+        source_filter: P3dSourceFilter,
+    ) -> anyhow::Result<Vec<P3dStructuralSearchHitDto>> {
+        let params = Structural3DiSearchParams::from_min_3di_and_limit(min_pct_id_3di, limit);
+        params.validate()?;
+        let filter_ctx = P3dSearchFilterCtx {
+            source_filter,
+            ..P3dSearchFilterCtx::default()
+        };
+        let view = self.index_view();
+        if view.chains().is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut resolved_chain_holder: Option<ResolvedP3dChain> = None;
+        let Some(prep) = self.prepare_structural_query(input, &mut resolved_chain_holder)? else {
+            return Ok(Vec::new());
+        };
+        let p1d_view = self.companion_p1d().index_view();
+        let candidates = self.stage1_prefilter_3di_candidates(&view, &p1d_view, &prep, filter_ctx);
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let stage2_hits = self.stage2_align_shortlisted_candidates(
+            &view, &p1d_view, &prep, candidates, &params, filter_ctx,
+        );
+        self.stage3_rank_and_assemble_hits(
+            &view,
+            &prep,
+            projected_atoms,
+            stage2_hits,
+            &params,
+            filter_ctx,
+        )
+    }
+
+    /// 2-phase prefetched parallel direct template evaluator:
+    /// - Phase 1: Rayon-parallel 1D+3Di alignment with bit-score pre-filtering (zero Section 5 I/O on failing candidates).
+    /// - Phase 2: Offset-sorted batched `fetch_extents` + parallel Kabsch `TM-score`/`lDDT` superposition when `projected_atoms` is `Some`.
+    fn evaluate_direct_template_candidates_with_3di_and_atoms(
+        &self,
+        query_residues: &[Residue],
+        query_3di: Option<&[State3Di]>,
+        projected_atoms: Option<&CompactedProjectedAtoms>,
+        candidate_cids: &[P3dChainId],
+    ) -> Vec<P3dStructuralSearchHitDto> {
         if query_residues.is_empty() || candidate_cids.is_empty() {
             return Vec::new();
         }
         let view = self.index_view();
-        let soa = view.soa_3d();
-        let chains = view.chains();
-        let confs = view.confs();
-        let db_num_seqs = view.header().num_chains.max(1);
-        let query_len_u16 = u16::try_from(query_residues.len()).unwrap_or(u16::MAX);
-        let has_real_3di = query_3di.is_some_and(|s| s.len() == query_residues.len());
-        let fallback_3di;
-        let active_query_3di: &[State3Di] = if let Some(s3di) = query_3di
-            && s3di.len() == query_residues.len()
-        {
-            s3di
-        } else {
-            fallback_3di = vec![State3Di::Unknown; query_residues.len()];
-            &fallback_3di
-        };
-        let mut out = Vec::with_capacity(candidate_cids.len());
+        let surviving = align_and_prefilter_direct_candidates(
+            self,
+            &view,
+            query_residues,
+            query_3di,
+            candidate_cids,
+        );
+        if surviving.is_empty() {
+            return Vec::new();
+        }
+        prefetch_and_superpose_direct_candidates(
+            self,
+            &view,
+            projected_atoms.map(Query3dAtomsView::Compacted),
+            surviving,
+        )
+    }
+}
 
-        with_tls_aligner_scratch(|scratch| {
-            for &cid in candidate_cids {
-                let chain_ord = cid.get();
-                let Some(entry) = chains.get(chain_ord as usize) else {
-                    continue;
-                };
-                let Ok(target_3di) = self.unpack_chain_3di(cid) else {
-                    continue;
-                };
-                if target_3di.is_empty() {
-                    continue;
-                }
-                let target_aa = self.unpack_chain_residues(cid).unwrap_or_default();
-                let (w_1d, w_3di) = match (!target_aa.is_empty(), has_real_3di) {
-                    (true, true) => (1i32, 2i32),
-                    (true, false) => (2i32, 0i32),
-                    (false, _) => (0i32, 2i32),
-                };
-                let aln = align_joint_1d_3di_into_scratch(
+fn align_and_prefilter_direct_candidates<S: VaultStorage>(
+    p3d: &StructureVaultReader<S>,
+    view: &P3dPinnedIndexView<'_>,
+    query_residues: &[Residue],
+    query_3di: Option<&[State3Di]>,
+    candidate_cids: &[P3dChainId],
+) -> Vec<(
+    P3dChainId,
+    Joint3DiAlignment,
+    pvault_core::search::KarlinAltschulStats,
+)> {
+    let chains = view.chains();
+    let db_num_seqs = view.header().num_chains.max(1);
+    let query_len_u16 = u16::try_from(query_residues.len()).unwrap_or(u16::MAX);
+    let has_real_3di = query_3di.is_some_and(|s| s.len() == query_residues.len());
+    let fallback_3di;
+    let active_query_3di: &[State3Di] = if let Some(s3di) = query_3di
+        && s3di.len() == query_residues.len()
+    {
+        s3di
+    } else {
+        fallback_3di = vec![State3Di::Unknown; query_residues.len()];
+        &fallback_3di
+    };
+
+    candidate_cids
+        .par_iter()
+        .filter_map(|&cid| {
+            let entry = chains.get(cid.get() as usize)?;
+            let target_3di = p3d.unpack_chain_3di(cid).ok()?;
+            if target_3di.is_empty() {
+                return None;
+            }
+            let target_aa = p3d.unpack_chain_residues(cid).unwrap_or_default();
+            let (w_1d, w_3di) = match (!target_aa.is_empty(), has_real_3di) {
+                (true, true) => (1i32, 2i32),
+                (true, false) => (2i32, 0i32),
+                (false, _) => (0i32, 2i32),
+            };
+            let aln = with_tls_aligner_scratch(|scratch| {
+                align_joint_1d_3di_into_scratch(
                     query_residues,
                     active_query_3di,
                     &target_aa,
@@ -1501,88 +1678,102 @@ impl<S: VaultStorage> StructureVaultSearchExt for StructureVaultReader<S> {
                     w_1d,
                     w_3di,
                     scratch,
-                );
-                if aln.alignment.is_none() {
-                    continue;
-                }
-                let ka_params = KarlinAltschulParams::for_joint_weights(w_1d, w_3di);
-                let ka = compute_local_pairwise_karlin_altschul_stats(
-                    aln.score,
-                    query_len_u16,
-                    entry.span_len,
-                    db_num_seqs,
-                    ka_params,
-                );
+                )
+            });
+            let lca = aln.alignment.as_ref()?;
+            let ka_params = KarlinAltschulParams::for_joint_weights(w_1d, w_3di);
+            let ka = compute_local_pairwise_karlin_altschul_stats(
+                aln.score,
+                query_len_u16,
+                entry.span_len,
+                db_num_seqs,
+                ka_params,
+            );
+            if !ka.bit_score.is_finite()
+                || f64::from(ka.bit_score)
+                    < min_direct_candidate_bit_score(
+                        lca.aln_len.get(),
+                        aln.cov_query,
+                        entry.span_len,
+                    )
+            {
+                return None;
+            }
+            Some((cid, aln, ka))
+        })
+        .collect()
+}
+
+fn prefetch_and_superpose_direct_candidates<S: VaultStorage>(
+    p3d: &StructureVaultReader<S>,
+    view: &P3dPinnedIndexView<'_>,
+    query_atoms_view: Option<Query3dAtomsView<'_>>,
+    surviving: Vec<(
+        P3dChainId,
+        Joint3DiAlignment,
+        pvault_core::search::KarlinAltschulStats,
+    )>,
+) -> Vec<P3dStructuralSearchHitDto> {
+    let soa = view.soa_3d();
+    let chains = view.chains();
+    let confs = view.confs();
+    if query_atoms_view.is_some() {
+        let mut prefetch_extents: Vec<ByteExtent> = surviving
+            .iter()
+            .filter(|(_, aln, _)| aln.aligned_pairs.len() >= 3)
+            .filter_map(|(cid, _, _)| {
+                chains
+                    .get(cid.get() as usize)
+                    .and_then(|e| confs.get(e.first_conf_id as usize))
+                    .and_then(RawConformationEntry::frame_extent)
+            })
+            .collect();
+        prefetch_extents.sort_unstable_by_key(|ext| ext.offset);
+        let _ = p3d.storage().fetch_extents(&prefetch_extents);
+    }
+
+    surviving
+        .into_par_iter()
+        .map_init(
+            || (Vec::new(), Vec::new(), Vec::new()),
+            |(paired_q, paired_t, dense_pairs), (cid, aln, ka)| {
+                let chain_ord = cid.get();
                 let c_idx = chain_ord as usize;
+                let entry = chains.get(c_idx)?;
                 let prov = resolve_chain_dto_provenance(
                     &soa,
                     c_idx,
                     confs.get(entry.first_conf_id as usize),
                 );
-                let (accession, description, tax_id) = self.resolve_chain_header_and_tax(chain_ord);
-                if let Some(dto) = build_direct_template_hit_dto(
-                    cid,
-                    entry.span_len,
+                let sup = p3d
+                    .evaluate_candidate_superposition(
+                        cid,
+                        query_atoms_view,
+                        &aln,
+                        paired_q,
+                        paired_t,
+                        dense_pairs,
+                    )
+                    .unwrap_or_else(|_| {
+                        let (est_tm, fc) = estimate_joint_alignment_tm_score(&aln);
+                        (est_tm, None, None, fc)
+                    });
+                let hdr = p3d.resolve_chain_header_and_tax(chain_ord);
+                let sec = p3d.secondary_accession(cid).map(str::to_owned);
+                build_stage3_hit_dto(Stage3HitParts {
+                    chain_id: chain_ord,
+                    span_len: entry.span_len,
+                    hdr,
+                    secondary_accession: sec,
                     prov,
-                    (
-                        accession,
-                        self.secondary_accession(cid).map(str::to_owned),
-                        description,
-                        tax_id,
-                    ),
+                    ka: (ka.bit_score, ka.e_value),
                     aln,
-                    ka,
-                ) {
-                    out.push(dto);
-                }
-            }
-        });
-        out
-    }
-}
-
-fn build_direct_template_hit_dto(
-    cid: P3dChainId,
-    span_len: u16,
-    prov: ChainDtoProvenance,
-    meta: (String, Option<String>, String, Option<u32>),
-    aln: pvault_core::search::Joint3DiAlignment,
-    ka: pvault_core::search::KarlinAltschulStats,
-) -> Option<P3dStructuralSearchHitDto> {
-    let (est_tm, fold_class) = estimate_joint_alignment_tm_score(&aln);
-    let lca = aln.alignment?;
-    let (accession, secondary_accession, description, tax_id) = meta;
-    Some(P3dStructuralSearchHitDto {
-        chain_id: cid.get(),
-        accession,
-        secondary_accession,
-        description,
-        tax_id,
-        span_len,
-        mean_plddt: prov.mean_plddt,
-        mean_b_factor: prov.mean_b_factor,
-        resolution_angstroms: prov.resolution_angstroms,
-        source: prov.source_label,
-        license: prov.license_label,
-        alignment_score: aln.score,
-        bit_score: ka.bit_score,
-        e_value: ka.e_value,
-        pct_id_1d: aln.pct_id_1d,
-        pct_id_3di: aln.pct_id_3di,
-        cov_query: aln.cov_query,
-        cov_target: aln.cov_target,
-        query_span: lca.query_span,
-        target_span: lca.target_span,
-        aln_len: lca.aln_len.get(),
-        matches_1d: lca.matches_1d,
-        mismatches_1d: lca.mismatches_1d,
-        gap_opens: lca.gap_opens,
-        cigar: lca.cigar,
-        tm_score: est_tm,
-        superposed_rmsd_angstroms: None,
-        lddt: None,
-        fold_similarity_class: fold_class.as_str().to_owned(),
-    })
+                    sup,
+                })
+            },
+        )
+        .flatten()
+        .collect()
 }
 
 #[cfg(test)]

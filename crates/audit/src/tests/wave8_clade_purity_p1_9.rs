@@ -56,6 +56,7 @@ const RICH_PVTAX_BASE_NODES: &str = "\
 9031\t|\t7711\t|\tspecies\t|
 7955\t|\t7711\t|\tspecies\t|
 6100\t|\t6073\t|\tspecies\t|
+6099\t|\t33208\t|\tspecies\t|
 ";
 
 const RICH_PVTAX_BASE_NAMES: &str = "\
@@ -85,6 +86,7 @@ const RICH_PVTAX_BASE_NAMES: &str = "\
 9031\t|\tGallus gallus\t|\t\t|\tscientific name\t|
 7955\t|\tDanio rerio\t|\t\t|\tscientific name\t|
 6100\t|\tAequorea victoria\t|\t\t|\tscientific name\t|
+6099\t|\tMetazoa incertae sedis sp.\t|\t\t|\tscientific name\t|
 ";
 
 fn build_rich_pvtax(dir: &std::path::Path) -> Arc<TaxPvtaxView> {
@@ -619,4 +621,325 @@ fn wave8_p1_9_taxonomy_unavailable_graceful_fallback() {
     let orths = &rep.chains[0].backup_orthologs;
     assert_eq!(orths.len(), 1);
     assert_eq!(orths[0].accession, "A_MOUSE");
+}
+
+fn build_p53_gfp_syua_transgenic_sto(
+    gfp_chordata_taxa: &[u32],
+    include_basal_metazoa_member: bool,
+) -> String {
+    // GFP-like Cnidaria cluster: 160 Aequorea victoria (6100) members + 50 other Cnidaria species
+    // (total ~210 Cnidaria members across 51 Cnidaria species -> > 80% Cnidaria by member weight!)
+    // + optional basal Metazoa (33208) fallback member (verifying zero ancestor-hijack collapse)
+    // + `gfp_chordata_taxa` transgenic Chordata species (`>= 3/54 > 2%`, bypassing pvault-query's 2% gate).
+    let mut sto = String::from("# STOCKHOLM 1.0\n#=GF ID GfpCnidariaReal\n");
+    for i in 0..160u32 {
+        let _ = writeln!(sto, "#=GS GFP_AV_{i:03} DE AeqVic TaxID=6100");
+    }
+    for i in 0..50u32 {
+        let tid = 50_000 + i;
+        let _ = writeln!(sto, "#=GS GFP_CNI_{i:02} DE Cnidaria TaxID={tid}");
+    }
+    if include_basal_metazoa_member {
+        // Species TaxID=6099 sits directly under Kingdom Metazoa (33208) with no intervening
+        // phylum, so it passes `admit_sub_order_profile_taxon` and resolves via
+        // `resolve_major_clade` to `MajorCladeAnchor { tax_id: 33208 (Metazoa) }`, genuinely
+        // exercising `finalize_dominant_clade`'s direct-count anti-hijack invariant.
+        sto.push_str("#=GS GFP_BASAL_MET DE BasalMetazoa TaxID=6099\n");
+    }
+    for (idx, &tid) in gfp_chordata_taxa.iter().enumerate() {
+        let _ = writeln!(sto, "#=GS GFP_TR_{idx:02} DE Transgenic TaxID={tid}");
+    }
+    for i in 0..160u32 {
+        let _ = writeln!(sto, "GFP_AV_{i:03} {SEQ_A_CNIDARIA}");
+    }
+    for i in 0..50u32 {
+        let _ = writeln!(sto, "GFP_CNI_{i:02} {SEQ_A_CNIDARIA}");
+    }
+    if include_basal_metazoa_member {
+        let _ = writeln!(sto, "GFP_BASAL_MET {SEQ_A_CNIDARIA}");
+    }
+    for idx in 0..gfp_chordata_taxa.len() {
+        let _ = writeln!(sto, "GFP_TR_{idx:02} {SEQ_A_CNIDARIA}");
+    }
+    sto.push_str("//\n");
+
+    // P53-like + SYUA-like Chordata clusters (50 Chordata species each + shared model taxa),
+    // with an improving Danio rerio (7955) ortholog on P53 so any leaked paired_tax_ids would emit
+    // `"co-evolving paired-species taxon"`.
+    let p53_improving = make_improving_variant(SEQ_B_CHORDATA, 3);
+    for (fam, seq, improving_for_7955) in [
+        ("P53Chord", SEQ_B_CHORDATA, Some(p53_improving.as_str())),
+        ("SyuaChord", SEQ_C_CHORDATA, None),
+    ] {
+        let _ = writeln!(sto, "# STOCKHOLM 1.0\n#=GF ID {fam}");
+        for (idx, &tid) in gfp_chordata_taxa.iter().enumerate() {
+            let _ = writeln!(sto, "#=GS {fam}_TR_{idx:02} DE Chordata TaxID={tid}");
+        }
+        for i in 0..50u32 {
+            let tid = 60_000 + i;
+            let _ = writeln!(sto, "#=GS {fam}_C_{i:02} DE Chordata TaxID={tid}");
+        }
+        for (idx, &tid) in gfp_chordata_taxa.iter().enumerate() {
+            let s = if tid == 7955 {
+                improving_for_7955.unwrap_or(seq)
+            } else {
+                seq
+            };
+            let _ = writeln!(sto, "{fam}_TR_{idx:02} {s}");
+        }
+        for i in 0..50u32 {
+            let _ = writeln!(sto, "{fam}_C_{i:02} {seq}");
+        }
+        sto.push_str("//\n");
+    }
+    sto
+}
+
+#[test]
+fn commit11_p1_9_clade_breadth_and_member_weighted_cross_clade_rejects_p53_gfp_syua_with_basal_metazoa()
+ {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let pvtax = build_rich_pvtax(tmp.path());
+
+    // Subcase A: 3 transgenic Chordata species (9606, 10090, 7955) + basal Metazoa fallback member
+    // (33208) inside a 51-species Cnidaria cluster -> rejected by BOTH Stage A and Stage B across
+    // all chain permutations AND on the ColabFold `paired_msa` viability path!
+    let sto_3 = build_p53_gfp_syua_transgenic_sto(&[9606, 10090, 7955], true);
+    let reader_3 = build_vault_reader(
+        tmp.path(),
+        "p53_gfp_syua_3",
+        &sto_3,
+        Some(Arc::clone(&pvtax)),
+    );
+    let svc_3 = VaultService::new(Arc::clone(&reader_3));
+
+    for fasta in [
+        format!(">P53\n{SEQ_B_CHORDATA}\n>GFP\n{SEQ_A_CNIDARIA}\n>SYUA\n{SEQ_C_CHORDATA}\n"),
+        format!(">GFP\n{SEQ_A_CNIDARIA}\n>SYUA\n{SEQ_C_CHORDATA}\n>P53\n{SEQ_B_CHORDATA}\n"),
+    ] {
+        let rep = svc_3
+            .audit_construct(&ConstructAuditQuery::new(&fasta))
+            .expect("audit p53+gfp+syua 3");
+        assert_eq!(
+            rep.paired_species_count, 0,
+            "3-species transgenic P53+GFP+SYUA overlap must be rejected to 0 paired species"
+        );
+        assert!(
+            rep.all_diagnostics()
+                .iter()
+                .any(|d| d.code == AuditDiagnosticCode::MultimerZeroPairedSpecies),
+            "must emit MULTIMER_ZERO_PAIRED_SPECIES"
+        );
+        assert!(
+            !rep.issues.iter().any(|i| {
+                i.message
+                    .to_ascii_lowercase()
+                    .contains("co-evolving paired-species taxon")
+            }),
+            "P53+GFP+SYUA must NEVER emit 'co-evolving paired-species taxon': {:?}",
+            rep.issues
+        );
+    }
+
+    // ColabFold `build_complex_viability_report` / `paired_msa` parity across BOTH
+    // `UnpairedAndPaired` and `PairedOnly` (empty `primary_clusters` -> zero split-brain!):
+    let fasta_cf =
+        format!(">P53\n{SEQ_B_CHORDATA}\n>GFP\n{SEQ_A_CNIDARIA}\n>SYUA\n{SEQ_C_CHORDATA}\n");
+    for mode in [
+        pvault_query::colabfold::ColabFoldSearchMode::UnpairedAndPaired,
+        pvault_query::colabfold::ColabFoldSearchMode::PairedOnly,
+    ] {
+        let cf_bundle = svc_3
+            .synthesize_colabfold_with_viability(
+                &fasta_cf,
+                mode,
+                NonZeroU32::new(64).expect("64"),
+                ParalogPairingStrategy::BestIdentity,
+            )
+            .expect("colabfold viability");
+        assert_eq!(
+            cf_bundle.viability.paired_species_count, 0,
+            "ColabFold ({mode:?}) viability must enforce P1-9 clade-breadth guard (zero split-brain)"
+        );
+        assert!(
+            !cf_bundle.viability.issues.iter().any(|i| {
+                i.message
+                    .to_ascii_lowercase()
+                    .contains("co-evolving paired-species taxon")
+            }),
+            "ColabFold ({mode:?}) must not emit 'co-evolving paired-species taxon'"
+        );
+    }
+
+    // Subcase B: 8 transgenic Chordata species (`>= 5` raw paired species, still `< 10%` of GFP's
+    // 220 sequence members and `<= 16` species) WITH basal Metazoa (33208) present -> Stage A MUST
+    // keep `dom_c == Cnidaria` (zero ancestor-hijack) and reject all 8 transgenic Chordata taxa!
+    let eight_chordata = [9606, 10090, 9031, 7955, 60_100, 60_101, 60_102, 60_103];
+    let sto_8 = build_p53_gfp_syua_transgenic_sto(&eight_chordata, true);
+    let reader_8 = build_vault_reader(tmp.path(), "p53_gfp_syua_8", &sto_8, Some(pvtax));
+    let svc_8 = VaultService::new(reader_8);
+    let rep_8 = svc_8
+        .audit_construct(&ConstructAuditQuery::new(&fasta_cf))
+        .expect("audit p53+gfp+syua 8");
+    assert_eq!(
+        rep_8.paired_species_count, 0,
+        "8-species transgenic Chordata tail (< 10% of Cnidaria members) must be rejected even with basal Metazoa member present"
+    );
+    assert!(
+        !rep_8.issues.iter().any(|i| {
+            i.message
+                .to_ascii_lowercase()
+                .contains("co-evolving paired-species taxon")
+        }),
+        "8-species transgenic P53+GFP+SYUA must not emit 'co-evolving paired-species taxon'"
+    );
+}
+
+#[test]
+fn commit11_p1_9_partial_pdb_and_homomer_pdb_do_not_bypass() {
+    use pvault_3d::nerf::AnchoredTorsionFrame;
+    use pvault_3d::state3di::extract_3di_sequence;
+    use pvault_core::types::{CanonicalSpan0, ExperimentalResolution, StructureSource, TaxId};
+    use pvault_storage::p3d::{
+        LocalP3dMmapStorage, P3dChainInput, StructureVaultReader, StructureVaultWriter,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let pvtax = build_rich_pvtax(tmp.path());
+    let sto_3 = build_p53_gfp_syua_transgenic_sto(&[9606, 10090, 7955], false);
+    let reader = build_vault_reader(tmp.path(), "pdb_non_bypass", &sto_3, Some(pvtax));
+
+    // Build a .p3d containing BOTH a homomer PDB (`1HOM_A`, `1HOM_B` both = P53) AND a 2-chain
+    // heteromer sub-assembly (`2SUB_A` = P53, `2SUB_B` = SYUA) — neither covers GFP!
+    let mk_p3d = |acc: &str, seq: &str, y_off: f32| -> P3dChainInput {
+        let residues = parse_residues(seq);
+        let mut atoms = super::fixtures::synthesize_compact_globular_backbone(&residues);
+        for a in &mut atoms {
+            for atom in [&mut a.n, &mut a.ca, &mut a.c, &mut a.o, &mut a.cb] {
+                atom[1] += y_off;
+            }
+        }
+        let mut frame =
+            AnchoredTorsionFrame::from_cartesian(&residues, &atoms, None).expect("valid frame");
+        frame.quality_q = vec![20u8; residues.len()];
+        P3dChainInput {
+            accession: acc.to_owned(),
+            secondary_accession: None,
+            description: format!("Experimental {acc}"),
+            tax_id: TaxId::new(9606),
+            residues: residues.clone(),
+            span: CanonicalSpan0::from_raw(0, u16::try_from(residues.len()).expect("len u16"))
+                .expect("span"),
+            resolution: ExperimentalResolution::from_angstroms(1.8),
+            source: StructureSource::WwPdb,
+            col0_quality_q: 20,
+            col1_worst_quality_q: 20,
+            states_3di: extract_3di_sequence(&atoms),
+            state0_frame: frame,
+            variants: Vec::new(),
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+        }
+    };
+    let p3d_path = tmp.path().join("partial.p3d");
+    let mut p3d_writer = StructureVaultWriter::new();
+    for ch in [
+        mk_p3d("1HOM_A", SEQ_B_CHORDATA, 0.0),
+        mk_p3d("1HOM_B", SEQ_B_CHORDATA, 5.0),
+        mk_p3d("2SUB_A", SEQ_B_CHORDATA, 0.0),
+        mk_p3d("2SUB_B", SEQ_C_CHORDATA, 5.0),
+    ] {
+        p3d_writer.add_chain(ch).expect("add p3d chain");
+    }
+    p3d_writer.finish(&p3d_path).expect("finish p3d");
+    let p3d = Arc::new(
+        StructureVaultReader::open(LocalP3dMmapStorage::open(&p3d_path).expect("open p3d mmap"))
+            .expect("open p3d"),
+    );
+    let svc = VaultService::new(reader).with_structure_vault(p3d);
+
+    // 1. Homomer PDB (P53 + P53) + transgenic GFP (`A2B`) must NOT bypass P1-9 guard!
+    let rep_a2b = svc
+        .audit_construct(&ConstructAuditQuery::new(&format!(
+            ">P53_1\n{SEQ_B_CHORDATA}\n>P53_2\n{SEQ_B_CHORDATA}\n>GFP\n{SEQ_A_CNIDARIA}\n"
+        )))
+        .expect("audit a2b");
+    assert_eq!(
+        rep_a2b.paired_species_count, 0,
+        "Homomer PDB covering only 1/2 unique subunits must NOT bypass P1-9 guard"
+    );
+
+    // 2. Partial 2-chain PDB sub-assembly (P53 + SYUA) + transgenic GFP (`ABC`) must NOT bypass!
+    let rep_abc = svc
+        .audit_construct(&ConstructAuditQuery::new(&format!(
+            ">P53\n{SEQ_B_CHORDATA}\n>SYUA\n{SEQ_C_CHORDATA}\n>GFP\n{SEQ_A_CNIDARIA}\n"
+        )))
+        .expect("audit abc");
+    assert_eq!(
+        rep_abc.paired_species_count, 0,
+        "2-chain PDB sub-assembly covering only 2/3 unique subunits must NOT bypass P1-9 guard"
+    );
+}
+
+#[test]
+fn commit11_p1_9_deep_same_clade_heteromer_preserves_paired_species() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let pvtax = build_rich_pvtax(tmp.path());
+
+    // Genuine deep same-clade heteromer (30 Chordata species each, 6 >= 5 shared, 0 operon pairs,
+    // 0 PDBs) on a Chain A carrying an active pH 7.4 precipitation liability (warranting soluble
+    // ortholog rescue under INV-S3A-ORTHOLOG-GATE-6) MUST preserve all 6 paired species and
+    // `"co-evolving paired-species taxon"`.
+    let chain_a_liable = "MKTAYICKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEEAVQVKVKCLPDGQFEVVHS";
+    let p53_imp = make_improving_variant(chain_a_liable, 4);
+    let mut sto_same = String::from("# STOCKHOLM 1.0\n#=GF ID SameA\n");
+    for i in 0..30u32 {
+        let tid = 60_000 + i;
+        let _ = writeln!(sto_same, "#=GS SA_{i:02} DE Chordata TaxID={tid}");
+    }
+    for i in 0..30u32 {
+        let s = if i == 0 {
+            p53_imp.as_str()
+        } else {
+            chain_a_liable
+        };
+        let _ = writeln!(sto_same, "SA_{i:02} {s}");
+    }
+    sto_same.push_str("//\n# STOCKHOLM 1.0\n#=GF ID SameB\n");
+    // 6 shared species (60_000..60_006) + 24 disjoint Chordata species (60_100..60_124) = 30 total
+    for i in 0..6u32 {
+        let tid = 60_000 + i;
+        let _ = writeln!(sto_same, "#=GS SB_S_{i:02} DE Chordata TaxID={tid}");
+    }
+    for i in 0..24u32 {
+        let tid = 60_100 + i;
+        let _ = writeln!(sto_same, "#=GS SB_D_{i:02} DE Chordata TaxID={tid}");
+    }
+    for i in 0..6u32 {
+        let _ = writeln!(sto_same, "SB_S_{i:02} {SEQ_C_CHORDATA}");
+    }
+    for i in 0..24u32 {
+        let _ = writeln!(sto_same, "SB_D_{i:02} {SEQ_C_CHORDATA}");
+    }
+    sto_same.push_str("//\n");
+
+    let reader_same = build_vault_reader(tmp.path(), "same_clade_6", &sto_same, Some(pvtax));
+    let svc_same = VaultService::new(reader_same);
+    let rep_same = svc_same
+        .audit_construct(&ConstructAuditQuery::new(&format!(
+            ">A\n{chain_a_liable}\n>B\n{SEQ_C_CHORDATA}\n"
+        )))
+        .expect("audit same clade 6");
+    assert_eq!(
+        rep_same.paired_species_count, 6,
+        "Genuine deep same-clade heteromer with 6 >= 5 shared species must preserve all 6 pairs"
+    );
+    assert!(
+        rep_same.issues.iter().any(|i| {
+            i.message
+                .to_ascii_lowercase()
+                .contains("co-evolving paired-species taxon")
+        }),
+        "Genuine paired heteromer ortholog must still report 'co-evolving paired-species taxon'"
+    );
 }

@@ -475,9 +475,9 @@ fn pass1_p0_5_secreted_native_sp_junction_exempts_ref_truncation_and_clamps_crop
         Some((1, u16::try_from(full_clean.len()).expect("len")))
     );
 
-    // Genuine C-terminal hydrophobic overhang on same SP->AVI construct: `CropCore` MUST keep `1:..`.
+    // Genuine C-terminal proline overhang on same SP->AVI construct: `CropCore` MUST keep `1:..`.
     let (full_bad_c, clv_bad_c, mut cap_bad_c) = eval_pair(&format!(
-        "{sp24}AVILFVDKSTQENPGRKSTQENPGRKSTQENPGRKSTQENPGRKSTQENPGRGSAVILFV"
+        "{sp24}AVILFVDKSTQENPGRKSTQENPGRKSTQENPGRKSTQENPGRKSTQENPGRGSPPPPPP"
     ));
     assert!(cap_bad_c.has_cap_defect());
     cap_bad_c.snapped_span = Some(cspan(27, 76));

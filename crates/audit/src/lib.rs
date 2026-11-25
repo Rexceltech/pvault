@@ -80,14 +80,14 @@ use multimer::MultimerPairingContext;
 use pvault_core::biophysics::{
     BuiltInFusionTagHit, ConstructDiagnosticCategory, ConstructDiagnosticSeverity,
     ConstructPreFlightStatus, ExtremeCTagPolicy, MIN_MATURE_CORE_LEN, SignalPeptideOverride,
-    detect_builtin_fusion_tag, scan_terminal_engineering_cassettes,
-    scan_terminal_engineering_cassettes_with_policy, signal_peptide_cleavage_pos,
+    detect_builtin_fusion_tag, scan_terminal_engineering_cassettes_with_policy,
+    signal_peptide_cleavage_pos,
 };
 use pvault_core::epistasis::{
     BatchRankingMode, ColumnIndelProfile, ConstructBatchRankEntry, HMM_PRIOR_II, HMM_PRIOR_IM,
     HMM_PRIOR_MI, HMM_TRANS_DIRICHLET_BETA, MIN_BATCH_PARENT_CLADE_BRIDGE_PCT,
     NON_GAP_BITMASK_SLOT, SAMPLED_ROW_BITMASK_WORDS, SampledRowBitmask,
-    parse_labeled_construct_sequence_tolerant,
+    parse_labeled_construct_sequence_tolerant, strip_non_homologous_terminal_cassette,
 };
 use pvault_core::search::HomologSearchPassMode;
 use pvault_core::types::{
@@ -576,6 +576,7 @@ const MAX_MODAL_BATCH_SEED_SAMPLES: usize = 16;
 /// Parsed labeled batch construct candidate retained for modal-cluster cold batch seeding.
 #[derive(Clone)]
 struct ParsedBatchCandidate {
+    orig_idx: usize,
     label: String,
     residues: Vec<Residue>,
 }
@@ -589,6 +590,10 @@ struct ModalClusterVote {
     best_rep_pct_id: u8,
     best_rep_score: i32,
     best_cand_idx: usize,
+    /// Sampled index of `construct_seqs[0]` (`orig_idx == 0`) if it belongs to this cluster
+    /// (`INV-BATCH-ANCHOR-2`), preventing cold-batch seeding from swapping `chains[0]` away from
+    /// the user's submitted parent anchor.
+    first_entry_cand_idx: Option<usize>,
 }
 
 #[derive(Copy, Clone)]
@@ -637,6 +642,7 @@ fn validate_batch_and_dms_request(
                 );
             } else {
                 non_empty_parsed.push(ParsedBatchCandidate {
+                    orig_idx: idx,
                     label,
                     residues: res,
                 });
@@ -1055,10 +1061,14 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 let Some(top) = hits.first() else {
                     continue;
                 };
+                let first_entry_cand_idx = (cand.orig_idx == 0).then_some(cand_idx);
                 votes
                     .entry(top.cluster_id)
                     .and_modify(|v| {
                         v.vote_count += 1;
+                        if first_entry_cand_idx.is_some() {
+                            v.first_entry_cand_idx = first_entry_cand_idx;
+                        }
                         if (top.alignment_score, top.pct_id_aligned)
                             > (v.best_cluster_score, v.best_cluster_pct_id)
                         {
@@ -1080,6 +1090,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                         best_rep_pct_id: top.pct_id_aligned,
                         best_rep_score: top.alignment_score,
                         best_cand_idx: cand_idx,
+                        first_entry_cand_idx,
                     });
             }
             votes
@@ -1092,7 +1103,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                         core::cmp::Reverse(cid),
                     )
                 })
-                .map(|(cid, v)| (cid, v.best_cand_idx))
+                .map(|(cid, v)| (cid, v.first_entry_cand_idx.unwrap_or(v.best_cand_idx)))
         };
 
         tally_with_mode(HomologSearchPassMode::SinglePassFast).or_else(|| {
@@ -1506,6 +1517,167 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         ))
     }
 
+    fn resolve_mixed_stoichiometry_reduced_clusters_pairing(
+        self,
+        input: &AuditCoreRequest<'_>,
+        eval_chains: &[ParsedFastaChain],
+        chain_modes: &[ChainAuditExecutionMode],
+        valid_indices: &[usize],
+        valid_partition: &SubunitEquivalencePartition,
+        shared_pdb_assemblies: &[SharedPdbAssemblyDto],
+    ) -> Option<MultimerPairingWithTaxa> {
+        let rep_orig_indices: Vec<usize> = valid_partition
+            .unique_rep_indices
+            .iter()
+            .map(|&sub_idx| valid_indices[sub_idx])
+            .collect();
+        let rep_chains: Vec<ParsedFastaChain> = rep_orig_indices
+            .iter()
+            .map(|&orig_idx| eval_chains[orig_idx].clone())
+            .collect();
+        let rep_modes: Vec<ChainAuditExecutionMode> = rep_orig_indices
+            .iter()
+            .map(|&orig_idx| {
+                chain_modes
+                    .get(orig_idx)
+                    .copied()
+                    .unwrap_or(ChainAuditExecutionMode::FullProtein)
+            })
+            .collect();
+        let rep_outcome = self
+            .search_audit_chain_clusters(
+                &rep_chains,
+                &rep_modes,
+                None,
+                None,
+                input.query.pass_mode,
+                input.query.candidate_seqs,
+            )
+            .ok()?;
+        let tax_inputs: Vec<MultimerChainTaxInput<'_>> = rep_chains
+            .iter()
+            .enumerate()
+            .map(|(rep_slot, c)| MultimerChainTaxInput {
+                header: if c.raw_header.is_empty() {
+                    &c.header
+                } else {
+                    &c.raw_header
+                },
+                query_len: u16::try_from(c.residues.len()).unwrap_or(u16::MAX),
+                hits: rep_outcome.clusters.hits_for_chain(rep_slot),
+            })
+            .collect();
+        let mut guarded = collect_paired_species_summary_and_taxa_from_hits(
+            self.reader(),
+            &tax_inputs,
+            input.query.pairing_strategy,
+        );
+        let per_unique_hits: Vec<_> = (0..rep_chains.len())
+            .map(|rep_slot| rep_outcome.clusters.hits_for_chain(rep_slot))
+            .collect();
+        self.apply_p1_9_clade_breadth_pairing_guard(
+            &per_unique_hits,
+            shared_pdb_assemblies,
+            valid_indices,
+            valid_partition,
+            &mut guarded,
+        );
+        Some(guarded)
+    }
+
+    fn materialize_paired_msa_with_taxa(
+        self,
+        p_msa: &SynthesizedPairedMsa,
+        unique_count: usize,
+    ) -> MultimerPairingWithTaxa {
+        let mut paired_tax_ids = Vec::with_capacity(p_msa.slab.rows.len());
+        for row in &p_msa.slab.rows {
+            paired_tax_ids.push(row.tax_id);
+        }
+        paired_tax_ids.sort_unstable();
+        paired_tax_ids.dedup();
+        let (paired_species_count, operon_pair_count) =
+            self.count_paired_and_operon_rows(Some(p_msa));
+        let total_chains = u8::try_from(unique_count.max(1)).unwrap_or(u8::MAX);
+        MultimerPairingWithTaxa {
+            summary: MultimerPairingSummary {
+                paired_species_count,
+                operon_pair_count,
+                max_subset_chains_paired: if paired_species_count > 0 {
+                    total_chains
+                } else {
+                    0
+                },
+                total_chains,
+            },
+            paired_tax_ids,
+        }
+    }
+
+    fn apply_p1_9_guard_resolving_hits(
+        self,
+        input: &AuditCoreRequest<'_>,
+        ctx: &P19GuardCtx<'_>,
+        guarded: &mut MultimerPairingWithTaxa,
+    ) {
+        if guarded.summary.paired_species_count == 0 || guarded.summary.operon_pair_count > 0 {
+            return;
+        }
+        if input.primary_clusters.num_chains() >= ctx.eval_chains.len() {
+            let per_unique_hits = collect_unique_orig_hits(
+                input.primary_clusters,
+                ctx.valid_indices,
+                ctx.valid_partition,
+            );
+            self.apply_p1_9_clade_breadth_pairing_guard(
+                &per_unique_hits,
+                ctx.shared_pdb_assemblies,
+                ctx.valid_indices,
+                ctx.valid_partition,
+                guarded,
+            );
+            return;
+        }
+        let rep_orig_indices: Vec<usize> = ctx
+            .valid_partition
+            .unique_rep_indices
+            .iter()
+            .map(|&sub_idx| ctx.valid_indices[sub_idx])
+            .collect();
+        let rep_chains: Vec<ParsedFastaChain> = rep_orig_indices
+            .iter()
+            .map(|&orig_idx| ctx.eval_chains[orig_idx].clone())
+            .collect();
+        let rep_modes: Vec<ChainAuditExecutionMode> = rep_orig_indices
+            .iter()
+            .map(|&orig_idx| {
+                ctx.chain_modes
+                    .get(orig_idx)
+                    .copied()
+                    .unwrap_or(ChainAuditExecutionMode::FullProtein)
+            })
+            .collect();
+        if let Ok(rep_outcome) = self.search_audit_chain_clusters(
+            &rep_chains,
+            &rep_modes,
+            None,
+            None,
+            input.query.pass_mode,
+            input.query.candidate_seqs,
+        ) {
+            let per_unique_hits: Vec<_> = (0..rep_chains.len())
+                .map(|rep_slot| rep_outcome.clusters.hits_for_chain(rep_slot))
+                .collect();
+            self.apply_p1_9_clade_breadth_pairing_guard(
+                &per_unique_hits,
+                ctx.shared_pdb_assemblies,
+                ctx.valid_indices,
+                ctx.valid_partition,
+                guarded,
+            );
+        }
+    }
+
     fn resolve_effective_pairing_and_taxa(
         self,
         input: &AuditCoreRequest<'_>,
@@ -1513,13 +1685,25 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         chain_modes: &[ChainAuditExecutionMode],
         valid_indices: &[usize],
         valid_partition: &SubunitEquivalencePartition,
+        shared_pdb_assemblies: &[SharedPdbAssemblyDto],
     ) -> (Option<MultimerPairingSummary>, Vec<TaxId>) {
-        if valid_indices.len() < 2 {
+        if valid_indices.len() < 2 || valid_partition.unique_count() < 2 {
             return (None, Vec::new());
         }
+        let guard_ctx = P19GuardCtx {
+            eval_chains,
+            chain_modes,
+            valid_indices,
+            valid_partition,
+            shared_pdb_assemblies,
+        };
+
         if let Some(pre) = input.precomputed_paired {
-            return (Some(pre.summary), pre.paired_tax_ids.clone());
+            let mut guarded = pre.clone();
+            self.apply_p1_9_guard_resolving_hits(input, &guard_ctx, &mut guarded);
+            return (Some(guarded.summary), guarded.paired_tax_ids);
         }
+
         if valid_partition.is_mixed_stoichiometry() {
             let mixed = if input.primary_clusters.num_chains() >= eval_chains.len() {
                 self.compute_audit_multimer_pairing(
@@ -1528,71 +1712,32 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                     input.primary_clusters,
                     input.query.pairing_strategy,
                 )
-            } else {
-                let rep_orig_indices: Vec<usize> = valid_partition
-                    .unique_rep_indices
-                    .iter()
-                    .map(|&sub_idx| valid_indices[sub_idx])
-                    .collect();
-                let rep_chains: Vec<ParsedFastaChain> = rep_orig_indices
-                    .iter()
-                    .map(|&orig_idx| eval_chains[orig_idx].clone())
-                    .collect();
-                let rep_modes: Vec<ChainAuditExecutionMode> = rep_orig_indices
-                    .iter()
-                    .map(|&orig_idx| {
-                        chain_modes
-                            .get(orig_idx)
-                            .copied()
-                            .unwrap_or(ChainAuditExecutionMode::FullProtein)
-                    })
-                    .collect();
-                self.search_audit_chain_clusters(
-                    &rep_chains,
-                    &rep_modes,
-                    None,
-                    None,
-                    input.query.pass_mode,
-                    input.query.candidate_seqs,
-                )
-                .ok()
-                .map(|rep_outcome| {
-                    let tax_inputs: Vec<MultimerChainTaxInput<'_>> = rep_chains
-                        .iter()
-                        .enumerate()
-                        .map(|(rep_slot, c)| MultimerChainTaxInput {
-                            header: if c.raw_header.is_empty() {
-                                &c.header
-                            } else {
-                                &c.raw_header
-                            },
-                            query_len: u16::try_from(c.residues.len()).unwrap_or(u16::MAX),
-                            hits: rep_outcome.clusters.hits_for_chain(rep_slot),
-                        })
-                        .collect();
-                    collect_paired_species_summary_and_taxa_from_hits(
-                        self.reader(),
-                        &tax_inputs,
-                        input.query.pairing_strategy,
-                    )
+                .map(|mut guarded| {
+                    self.apply_p1_9_guard_resolving_hits(input, &guard_ctx, &mut guarded);
+                    guarded
                 })
+            } else {
+                self.resolve_mixed_stoichiometry_reduced_clusters_pairing(
+                    input,
+                    eval_chains,
+                    chain_modes,
+                    valid_indices,
+                    valid_partition,
+                    shared_pdb_assemblies,
+                )
             };
-            if let Some(p) = mixed {
-                return (Some(p.summary), p.paired_tax_ids);
+            if let Some(guarded) = mixed {
+                return (Some(guarded.summary), guarded.paired_tax_ids);
             }
         }
-        let mut paired_tax_ids = Vec::new();
-        if valid_partition.unique_count() > 1
-            && let Some(p_msa) = input.paired_msa
-        {
-            paired_tax_ids.reserve(p_msa.slab.rows.len());
-            for row in &p_msa.slab.rows {
-                paired_tax_ids.push(row.tax_id);
-            }
-            paired_tax_ids.sort_unstable();
-            paired_tax_ids.dedup();
+
+        if let Some(p_msa) = input.paired_msa {
+            let mut guarded =
+                self.materialize_paired_msa_with_taxa(p_msa, valid_partition.unique_count());
+            self.apply_p1_9_guard_resolving_hits(input, &guard_ctx, &mut guarded);
+            return (Some(guarded.summary), guarded.paired_tax_ids);
         }
-        (None, paired_tax_ids)
+        (None, Vec::new())
     }
 
     fn build_exact_probe_variants(
@@ -2260,6 +2405,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         self,
         input: &AuditCoreRequest<'_>,
         primary_hoisted: Option<&HoistedClusterEpistasisTable>,
+        primary_cofactor_pocket_mask: Option<&[bool]>,
         primary_chain: Option<&ChainViabilityDto>,
         primary_mpnn_handoff: Option<&mut chain_eval::mpnn::PrimaryChainMpnnHandoff>,
     ) -> anyhow::Result<chain_eval::BatchAndDmsEvalOutcome> {
@@ -2269,19 +2415,29 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             .then(|| input.prepared.first())
             .flatten();
         let explicit_primary_cargo = primary_prepared.map(|p| p.cargo_chain.residues.as_slice());
-        let dms_frame = primary_prepared.map(|p| build_dms_construct_frame(p, primary_chain));
+        let (dms_frame, cargo_cofactor_pocket_mask) = match primary_prepared {
+            Some(p) => {
+                let (frame, mask) =
+                    build_dms_construct_frame(p, primary_chain, primary_cofactor_pocket_mask);
+                (Some(frame), mask)
+            }
+            None => (None, None),
+        };
         let is_uniref_or_metagenomic = self.is_uniref_or_metagenomic_vault(input.query.vault_name);
-        let mut outcome = Self::evaluate_optional_batch_and_dms(
+        let mut outcome = Self::evaluate_optional_batch_and_dms_with_cofactor_locks(
             BatchDmsResidues {
                 batch_ref: explicit_primary_cargo,
                 dms_frame,
             },
+            cargo_cofactor_pocket_mask,
             primary_hoisted,
             primary_chain,
             input.query,
             is_uniref_or_metagenomic,
-            self.mpnn_models(),
-            primary_mpnn_handoff,
+            chain_eval::BatchDmsMpnnInput {
+                models: self.mpnn_models(),
+                handoff: primary_mpnn_handoff,
+            },
         )?;
         if let Some(ref mut entries) = outcome.batch_leaderboard {
             if let (Some(h_table), Some(seqs)) = (
@@ -2295,8 +2451,14 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                     entries,
                 );
             }
-            let outlier_count = entries.iter().filter(|e| e.is_unaligned_outlier).count();
-            if outlier_count >= 2 && outlier_count.saturating_mul(2) >= entries.len() {
+            // INV-BATCH-OUTLIER-WARN-3: emit `BATCH_HETEROGENEOUS_FAMILIES_WARN` whenever >= 1
+            // non-empty unaligned protein or nucleotide-like outlier is present (`EMPTY_SEQUENCE`
+            // already emits its dedicated `InputValidation` warning).
+            let outlier_count = entries
+                .iter()
+                .filter(|e| e.is_unaligned_outlier && e.top_defect != "EMPTY_SEQUENCE")
+                .count();
+            if outlier_count >= 1 {
                 outcome.skipped_diagnostics.push(
                     ConstructDiagnosticItemDto::for_complex(
                         ConstructDiagnosticSeverity::Warning,
@@ -2414,13 +2576,14 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             &partitions.chain_modes,
             &valid_subset.valid_indices,
             valid_subset.partition(&partitions.eval_partition),
+            &novelty_eval.shared_pdb_assemblies,
         );
         let mut diag_out = ReportDiagnosticOutputs {
             diagnostics: &mut diagnostics,
             post_crop_diagnostics: &mut post_crop_diagnostics,
             cropped_chain_ids: &mut cropped_chain_ids,
         };
-        self.evaluate_all_audit_chains(
+        let primary_cofactor_pocket_mask = self.evaluate_all_audit_chains(
             &input,
             &AuditChainsEvalContext {
                 partition: &partitions.expressed_partition,
@@ -2449,6 +2612,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         let mut batch_dms = self.finalize_optional_primary_batch_and_dms(
             &input,
             primary_hoisted.as_ref(),
+            primary_cofactor_pocket_mask.as_deref(),
             chains.first(),
             primary_mpnn_handoff.as_mut(),
         )?;
@@ -2489,6 +2653,34 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         ))
     }
 
+    fn populate_short_circuit_class_slots(
+        prepared: &[PreparedChain],
+        class: &sibling_assembly::SubunitEquivalenceClass,
+        chain_slots: &mut [Option<ChainViabilityDto>],
+    ) {
+        let rep_idx = class.rep_idx;
+        let rep_prep = &prepared[rep_idx];
+        let rep_dto = build_short_circuit_chain_dto(
+            rep_idx,
+            &rep_prep.expressed_chain,
+            rep_prep.execution_mode,
+        );
+        let rep_chain_id = rep_dto.chain_id;
+        for &m in &class.member_indices {
+            if m == rep_idx {
+                continue;
+            }
+            let mut copy = build_short_circuit_chain_dto(
+                m,
+                &prepared[m].expressed_chain,
+                prepared[m].execution_mode,
+            );
+            copy.identical_to_chain_id = Some(rep_chain_id);
+            chain_slots[m] = Some(copy);
+        }
+        chain_slots[rep_idx] = Some(rep_dto);
+    }
+
     /// Evaluates every expressed-sequence equivalence class in `eval_ctx.partition` ONCE on its
     /// canonical representative and projects the resulting [`ChainViabilityDto`] bit-identically
     /// onto every duplicate copy (`INV-SEAM-5`), eliminating post-hoc `spines_share_3d_eval_state`
@@ -2501,41 +2693,25 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         diag_out: &mut ReportDiagnosticOutputs<'_>,
         primary_hoisted: &mut Option<HoistedClusterEpistasisTable>,
         primary_mpnn_handoff: &mut Option<chain_eval::mpnn::PrimaryChainMpnnHandoff>,
-    ) {
+    ) -> Option<Vec<bool>> {
         let n = input.prepared.len();
         let is_monomer = n == 1;
         let mut chain_slots: Vec<Option<ChainViabilityDto>> = vec![None; n];
+        let mut primary_cofactor_pocket_mask: Option<Vec<bool>> = None;
 
         for class in eval_ctx.partition.classes() {
             let rep_idx = class.rep_idx;
             let rep_prep = &input.prepared[rep_idx];
             if rep_prep.execution_mode.is_short_circuit() {
-                let rep_dto = build_short_circuit_chain_dto(
-                    rep_idx,
-                    &rep_prep.expressed_chain,
-                    rep_prep.execution_mode,
-                );
-                let rep_chain_id = rep_dto.chain_id;
-                for &m in &class.member_indices {
-                    if m == rep_idx {
-                        continue;
-                    }
-                    let mut copy = build_short_circuit_chain_dto(
-                        m,
-                        &input.prepared[m].expressed_chain,
-                        input.prepared[m].execution_mode,
-                    );
-                    copy.identical_to_chain_id = Some(rep_chain_id);
-                    chain_slots[m] = Some(copy);
-                }
-                chain_slots[rep_idx] = Some(rep_dto);
+                Self::populate_short_circuit_class_slots(input.prepared, class, &mut chain_slots);
                 continue;
             }
 
             let chain_eval::SingleChainAuditOutput {
-                chain_dto: rep_dto,
+                dto: rep_dto,
                 diagnostics: rep_diags,
-                hoisted_tuple: hoisted_opt,
+                hoisted: hoisted_opt,
+                expressed_cofactor_pocket_mask,
                 mpnn_cache,
             } = self.evaluate_single_chain_audit(&SingleChainAuditInput {
                 idx: rep_idx,
@@ -2567,6 +2743,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                     primary_3d: eval_ctx.chain_spines[rep_idx].pre_resolved_3d.clone(),
                     cargo_residues: rep_prep.cargo_chain.residues.clone(),
                 });
+                primary_cofactor_pocket_mask = expressed_cofactor_pocket_mask;
             }
             let rep_was_cropped = !rep_diags.full_post_crop.is_empty();
             let dedup_post = dedup_post_crop_against_raw(&rep_diags.raw, rep_diags.full_post_crop);
@@ -2604,7 +2781,28 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 )
             }));
         }
+        primary_cofactor_pocket_mask
     }
+}
+
+struct P19GuardCtx<'a> {
+    eval_chains: &'a [ParsedFastaChain],
+    chain_modes: &'a [ChainAuditExecutionMode],
+    valid_indices: &'a [usize],
+    valid_partition: &'a SubunitEquivalencePartition,
+    shared_pdb_assemblies: &'a [SharedPdbAssemblyDto],
+}
+
+fn collect_unique_orig_hits<'a>(
+    clusters: &'a ChainClusterHitCsr,
+    valid_indices: &[usize],
+    valid_partition: &SubunitEquivalencePartition,
+) -> Vec<&'a [pvault_query::reader::TransitiveClusterHit]> {
+    valid_partition
+        .unique_rep_indices
+        .iter()
+        .map(|&sub_idx| clusters.hits_for_chain(valid_indices[sub_idx]))
+        .collect()
 }
 
 /// Three explicit exact-sequence equivalence partitions (`INV-SEAM-5`,
@@ -2747,57 +2945,6 @@ impl BatchSeqProjection {
     }
 }
 
-fn prefix_matches_terminus_local(
-    overhang: &[Residue],
-    centroid: &[Residue],
-    is_n_term: bool,
-) -> bool {
-    let ov_len = overhang.len();
-    if ov_len == 0 || centroid.len() < ov_len {
-        return false;
-    }
-    let cent_slice = if is_n_term {
-        &centroid[..ov_len]
-    } else {
-        &centroid[centroid.len() - ov_len..]
-    };
-    let exact = overhang
-        .iter()
-        .zip(cent_slice.iter())
-        .filter(|&(a, b)| a == b)
-        .count();
-    exact.saturating_mul(5) >= ov_len.saturating_mul(3)
-}
-
-/// Exact parity with `pvault_core::epistasis::evaluator::strip_non_homologous_terminal_cassette`
-/// (`INV-W4C-BATCH-PARENT-DEFECT-2`).
-fn strip_non_homologous_terminal_cassette_local<'a>(
-    residues: &'a [Residue],
-    centroid: &[Residue],
-) -> (&'a [Residue], usize) {
-    const MIN_CORE_AFTER_STRIP: usize = 15;
-    if residues.len() <= MIN_CORE_AFTER_STRIP || centroid.is_empty() {
-        return (residues, 0);
-    }
-    let cassette = scan_terminal_engineering_cassettes(residues, None);
-    let mut s0 = cassette.n_synthetic_end.min(residues.len());
-    let mut e0 = cassette.c_synthetic_start.min(residues.len()).max(s0);
-    if s0 == 0 && e0 == residues.len() {
-        return (residues, 0);
-    }
-    if s0 > 0 && prefix_matches_terminus_local(&residues[..s0], centroid, true) {
-        s0 = 0;
-    }
-    if e0 < residues.len() && prefix_matches_terminus_local(&residues[e0..], centroid, false) {
-        e0 = residues.len();
-    }
-    if e0.saturating_sub(s0) >= MIN_CORE_AFTER_STRIP && (s0 > 0 || e0 < residues.len()) {
-        (&residues[s0..e0], s0)
-    } else {
-        (residues, 0)
-    }
-}
-
 #[inline]
 fn batch_construct_pos1_from_offset(offset0: usize, q_idx: usize) -> Option<ConstructPos1> {
     offset0
@@ -2814,7 +2961,7 @@ fn project_batch_seq_onto_centroid(
     let centroid = &h_table.centroid_residues;
     let c_len = centroid.len();
     let (scored_slice, cassette_offset) =
-        strip_non_homologous_terminal_cassette_local(raw_residues, centroid);
+        strip_non_homologous_terminal_cassette(raw_residues, centroid);
     let proj = FrameProjection::<Construct, CentroidCol>::build(scored_slice, centroid);
     let mut at_col = vec![None; c_len];
     let mut pos_at_col = vec![None; c_len];
@@ -3184,19 +3331,23 @@ fn resolve_authoritative_batch_parent(
 /// Constructs a tag-masked [`chain_eval::DmsConstructFrame`] in expressed 1-based coordinates by
 /// intersecting `prepared`'s stripped cargo span with `primary_chain.cleavage_profile.mature_span`
 /// whenever N- or C-terminal proteolytic/signal-peptide cleavage occurred (`INV-DMS-FRAME-PARITY-1`,
-/// `coherence.rs` Rule 8).
+/// `INV-DMS-COFACTOR-LOCK-1`, `coherence.rs` Rule 8).
 fn build_dms_construct_frame<'a>(
     prepared: &'a PreparedChain,
     primary_chain: Option<&ChainViabilityDto>,
-) -> chain_eval::DmsConstructFrame<'a> {
+    expressed_cofactor_pocket_mask: Option<&'a [bool]>,
+) -> (chain_eval::DmsConstructFrame<'a>, Option<&'a [bool]>) {
     let expressed = prepared.expressed_chain.residues.as_slice();
     let expressed_len = expressed.len();
     if expressed_len == 0 {
-        return chain_eval::DmsConstructFrame {
-            expressed_len: 0,
-            cargo_residues: &[],
-            cargo_span_expressed: None,
-        };
+        return (
+            chain_eval::DmsConstructFrame {
+                expressed_len: 0,
+                cargo_residues: &[],
+                cargo_span_expressed: None,
+            },
+            None,
+        );
     }
     let eval_offset0 = prepared.builtin_fusion.map_or(0usize, |hit| {
         usize::from(hit.cargo_span_1based.start_1based().saturating_sub(1))
@@ -3223,16 +3374,22 @@ fn build_dms_construct_frame<'a>(
             pvault_core::types::ConstructSpan1::from_raw_1based(start1, end1)
         })
         .flatten();
-    let cargo_residues = if cargo_span_expressed.is_some() {
-        &expressed[s0..e0]
+    let (cargo_residues, cargo_cofactor_pocket_mask) = if cargo_span_expressed.is_some() {
+        let pocket_slice = expressed_cofactor_pocket_mask
+            .filter(|m| m.len() == expressed_len)
+            .and_then(|m| m.get(s0..e0));
+        (&expressed[s0..e0], pocket_slice)
     } else {
-        &[]
+        (&[][..], None)
     };
-    chain_eval::DmsConstructFrame {
-        expressed_len,
-        cargo_residues,
-        cargo_span_expressed,
-    }
+    (
+        chain_eval::DmsConstructFrame {
+            expressed_len,
+            cargo_residues,
+            cargo_span_expressed,
+        },
+        cargo_cofactor_pocket_mask,
+    )
 }
 
 /// Re-anchors `top_defect` on every non-outlier [`BatchRankingMode::ParentAnchored`] batch entry

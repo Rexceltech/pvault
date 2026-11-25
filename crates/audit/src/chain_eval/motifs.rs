@@ -203,11 +203,37 @@ impl StructuredLiabilityMotif {
 }
 
 /// Classified canonical `N-{P}-[ST]-{P}` glycosylation site carrying its published ER OST
-/// occupancy tier (`INV-W2A-NGLYC-OST-6`).
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+/// occupancy tier (`INV-W2A-NGLYC-OST-6`) and closed-form Bayesian posterior
+/// (`fuse_nglyc_site_occupancy`).
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) struct ClassifiedNglycSite {
     pub(crate) span: ConstructSpan1,
     pub(crate) tier: NglycOccupancyTier,
+    pub(crate) posterior: pvault_core::biophysics::NglycBayesianPosterior,
+    pub(crate) loop_sidedness_tier: pvault_core::biophysics::BayesianDecisionTier,
+}
+
+impl ClassifiedNglycSite {
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn high_occupancy_lumenal(span: ConstructSpan1) -> Self {
+        let posterior = pvault_core::biophysics::fuse_nglyc_site_occupancy(
+            pvault_core::biophysics::NglycBayesianInput {
+                x_res: Residue::A,
+                st_res: Residue::T,
+                c_term_dist_aa: 100,
+                steric_3d: Nglyc3dStericEvidence::Unmodeled1d,
+                p_lumenal: 1.0,
+                cost_profile: pvault_core::biophysics::DecisionCostProfile::LowCostInfoHint,
+            },
+        );
+        Self {
+            span,
+            tier: NglycOccupancyTier::HighOccupancy,
+            posterior,
+            loop_sidedness_tier: pvault_core::biophysics::BayesianDecisionTier::ConfidentPositive,
+        }
+    }
 }
 
 pub(crate) struct PartitionedChainMotifs {
@@ -380,6 +406,7 @@ struct SpineMotifPartitionSpec<'a> {
     sp_cleavage_pos: Option<ConstructPos1>,
     tm_helices: u8,
     raw_membrane_n_term_topology: MembraneNTermTopology,
+    loop_sidedness_posteriors: &'a [pvault_core::biophysics::LoopSidednessPosterior],
     target_core_bounds: Option<ConstructSpan1>,
     mature_span: Option<ConstructSpan1>,
     topology_spans: &'a [TopologySpanDto],
@@ -453,7 +480,11 @@ fn partition_spine_chain_motifs(spec: &SpineMotifPartitionSpec<'_>) -> Partition
         pdom_cofactors: spec.pdom_cofactors,
         has_cytochrome_c_pdom: spec.has_cytochrome_c_pdom,
     };
-    let mut out = partition_chain_motifs(&spec.spine.matched_motifs, &ctx);
+    let mut out = partition_chain_motifs_with_posteriors(
+        &spec.spine.matched_motifs,
+        &ctx,
+        spec.loop_sidedness_posteriors,
+    );
     if spec.verified_3d_cofactor_spans.is_empty() {
         for &cf in spec.verified_3d_cofactors {
             if let Some(ann) = annotation_from_verified_3d_code(cf) {
@@ -472,9 +503,57 @@ fn partition_spine_chain_motifs(spec: &SpineMotifPartitionSpec<'_>) -> Partition
 
 pub(super) struct MotifMergePdomInputs<'a> {
     pub(super) raw_membrane_n_term_topology: MembraneNTermTopology,
+    pub(super) loop_sidedness_posteriors: &'a [pvault_core::biophysics::LoopSidednessPosterior],
     pub(super) pdom_sea_spans: &'a [ConstructSpan1],
     pub(super) pdom_cofactors: &'a [&'static PfamObligateCofactor],
     pub(super) has_cytochrome_c_pdom: bool,
+}
+
+fn spans_overlap_1based(a: ConstructSpan1, b: ConstructSpan1) -> bool {
+    a.start_1based() <= b.end_1based() && b.start_1based() <= a.end_1based()
+}
+
+/// Merges composite-3D verified cofactors with disjoint-pocket spine cofactors so multi-domain
+/// chimeras (e.g. `HBA-(G4S)3-CAH2`) never drop either domain's verified `HEM` or `ZN` ligand.
+fn merge_disjoint_verified_3d_cofactors(
+    spine_codes: &[CofactorCode],
+    spine_spans: &[VerifiedHoloCofactor],
+    extra_codes: &[CofactorCode],
+    extra_spans: &[VerifiedHoloCofactor],
+) -> (Vec<CofactorCode>, Vec<VerifiedHoloCofactor>) {
+    if extra_codes.is_empty() {
+        return (spine_codes.to_vec(), spine_spans.to_vec());
+    }
+    let mut merged_codes = extra_codes.to_vec();
+    let mut merged_spans = extra_spans.to_vec();
+    for &sp_entry in spine_spans {
+        let Some(sp_class) = sp_entry.code.classify_cofactor() else {
+            continue;
+        };
+        let sp_group = super::holo_propagate::canonical_cofactor_chemical_group(
+            sp_entry.code.as_str(),
+            sp_class,
+        );
+        let collides = extra_spans.iter().any(|ex| {
+            let ex_group = ex.code.classify_cofactor().and_then(|cl| {
+                super::holo_propagate::canonical_cofactor_chemical_group(ex.code.as_str(), cl)
+            });
+            let same_species =
+                (sp_group.is_some() && sp_group == ex_group) || sp_entry.code == ex.code;
+            let overlapping_pocket = match (sp_entry.binding_span, ex.binding_span) {
+                (Some(sa), Some(sb)) => spans_overlap_1based(sa, sb),
+                _ => true,
+            };
+            same_species && overlapping_pocket
+        });
+        if !collides && sp_entry.binding_span.is_some() {
+            merged_spans.push(sp_entry);
+            if !merged_codes.contains(&sp_entry.code) {
+                merged_codes.push(sp_entry.code);
+            }
+        }
+    }
+    (merged_codes, merged_spans)
 }
 
 pub(super) fn partition_and_merge_chain_motifs(
@@ -528,28 +607,23 @@ pub(super) fn partition_and_merge_chain_motifs(
     disulfide_bonded_residues.sort_unstable();
     disulfide_bonded_residues.dedup();
     disulfide_bonded_residues.shrink_to_fit();
-    let (verified_3d_cofactors, verified_3d_cofactor_spans) =
-        if evo_3d.extra_verified_3d_cofactors.is_empty() {
-            (
-                input.spine.verified_3d_cofactors.as_slice(),
-                input.spine.verified_3d_cofactor_spans.as_slice(),
-            )
-        } else {
-            (
-                evo_3d.extra_verified_3d_cofactors.as_slice(),
-                evo_3d.extra_verified_3d_cofactor_spans.as_slice(),
-            )
-        };
+    let (merged_verified_codes, merged_verified_spans) = merge_disjoint_verified_3d_cofactors(
+        &input.spine.verified_3d_cofactors,
+        &input.spine.verified_3d_cofactor_spans,
+        &evo_3d.extra_verified_3d_cofactors,
+        &evo_3d.extra_verified_3d_cofactor_spans,
+    );
     let mut motifs = partition_spine_chain_motifs(&SpineMotifPartitionSpec {
         spine: input.spine,
-        verified_3d_cofactors,
-        verified_3d_cofactor_spans,
+        verified_3d_cofactors: &merged_verified_codes,
+        verified_3d_cofactor_spans: &merged_verified_spans,
         construct_slice: input.chain.as_polypeptide_slice(),
         intent: input.query.intent,
         has_signal_peptide: bio.has_signal_peptide,
         sp_cleavage_pos,
         tm_helices: bio.tm_helices,
         raw_membrane_n_term_topology: pdom.raw_membrane_n_term_topology,
+        loop_sidedness_posteriors: pdom.loop_sidedness_posteriors,
         target_core_bounds: cleavage_profile.target_core_span,
         mature_span: cleavage_profile.mature_span,
         topology_spans: &soluble_core_crop.topology_spans,
@@ -737,16 +811,54 @@ fn resolve_sequon_3d_steric_evidence(
     }
 }
 
-fn scan_classified_nglyc_sites(ctx: &ContextualMotifContext<'_>) -> Vec<ClassifiedNglycSite> {
+fn resolve_nglyc_loop_sidedness(
+    ctx: &ContextualMotifContext<'_>,
+    start_1based: u16,
+    tm_spans: &[(u16, u16)],
+    loop_sidedness_posteriors: &[pvault_core::biophysics::LoopSidednessPosterior],
+) -> (f32, pvault_core::biophysics::BayesianDecisionTier) {
+    use pvault_core::biophysics::BayesianDecisionTier;
+
+    if ctx.intent == ConstructCompartmentIntent::Cytosolic {
+        return (1.0, BayesianDecisionTier::ConfidentPositive);
+    }
+    if tm_spans.is_empty() {
+        return match ctx.intent {
+            ConstructCompartmentIntent::Membrane => (0.5, BayesianDecisionTier::AmbiguousAbstain),
+            ConstructCompartmentIntent::Secreted | ConstructCompartmentIntent::Cytosolic => {
+                (1.0, BayesianDecisionTier::ConfidentPositive)
+            }
+        };
+    }
+    let loop_idx = tm_spans
+        .iter()
+        .filter(|&&(_, tm_e)| tm_e < start_1based)
+        .count();
+    if let Some(lp) = loop_sidedness_posteriors.get(loop_idx) {
+        return (lp.p_lumenal, lp.tier);
+    }
+    if ctx.raw_membrane_n_term_topology == MembraneNTermTopology::Indeterminate {
+        return (0.5, BayesianDecisionTier::AmbiguousAbstain);
+    }
+    if is_position_lumenal_extracellular(start_1based, tm_spans, ctx.raw_membrane_n_term_topology) {
+        (1.0, BayesianDecisionTier::ConfidentPositive)
+    } else {
+        (0.0, BayesianDecisionTier::ConfidentNegative)
+    }
+}
+
+fn scan_classified_nglyc_sites(
+    ctx: &ContextualMotifContext<'_>,
+    loop_sidedness_posteriors: &[pvault_core::biophysics::LoopSidednessPosterior],
+) -> Vec<ClassifiedNglycSite> {
+    use pvault_core::biophysics::{
+        BayesianDecisionTier, DecisionCostProfile, NglycBayesianInput, fuse_nglyc_site_occupancy,
+    };
+
     let residues = ctx.construct_slice.residues();
     let (mature_s0, mature_e0) =
         resolve_mature_post_sp_slice_bounds(residues.len(), ctx.sp_cleavage_pos, ctx.mature_span);
     let tm_spans = sorted_tm_spans_from_topology(ctx.topology_spans);
-    let enforce_lumenal_side = matches!(
-        ctx.intent,
-        ConstructCompartmentIntent::Membrane | ConstructCompartmentIntent::Secreted
-    ) && !tm_spans.is_empty()
-        && ctx.raw_membrane_n_term_topology != MembraneNTermTopology::Indeterminate;
     let seq_len_u16 = u16::try_from(residues.len()).unwrap_or(u16::MAX);
     // INV-W4C-CARGO-NORM-1: compute C-terminal distance relative to tag-stripped cargo boundary.
     let cargo_c_end_1based = ctx
@@ -786,13 +898,13 @@ fn scan_classified_nglyc_sites(ctx: &ContextualMotifContext<'_>) -> Vec<Classifi
             if in_sp || is_within_tm_clearance_1based(start_1based, ctx.topology_spans) {
                 continue;
             }
-            if enforce_lumenal_side
-                && !is_position_lumenal_extracellular(
-                    start_1based,
-                    &tm_spans,
-                    ctx.raw_membrane_n_term_topology,
-                )
-            {
+            let (p_lumenal, loop_sidedness_tier) = resolve_nglyc_loop_sidedness(
+                ctx,
+                start_1based,
+                &tm_spans,
+                loop_sidedness_posteriors,
+            );
+            if loop_sidedness_tier == BayesianDecisionTier::ConfidentNegative {
                 continue;
             }
             let steric_3d = resolve_sequon_3d_steric_evidence(
@@ -802,18 +914,30 @@ fn scan_classified_nglyc_sites(ctx: &ContextualMotifContext<'_>) -> Vec<Classifi
                 &sorted_ss_u16,
                 canon_gaps_slice,
             );
+            let c_term_dist_aa = cargo_c_end_1based.saturating_sub(start_1based);
             let tier = classify_nglyc_ost_site(NglycOstSiteInput {
                 x_res: w[1],
                 st_res: w[2],
-                c_term_dist_aa: cargo_c_end_1based.saturating_sub(start_1based),
+                c_term_dist_aa,
                 steric_3d,
             });
-            if tier.is_ost_accessible() {
-                sites.push(ClassifiedNglycSite {
-                    span: cand_span,
-                    tier,
-                });
+            if !tier.is_ost_accessible() {
+                continue;
             }
+            let posterior = fuse_nglyc_site_occupancy(NglycBayesianInput {
+                x_res: w[1],
+                st_res: w[2],
+                c_term_dist_aa,
+                steric_3d,
+                p_lumenal,
+                cost_profile: DecisionCostProfile::LowCostInfoHint,
+            });
+            sites.push(ClassifiedNglycSite {
+                span: cand_span,
+                tier,
+                posterior,
+                loop_sidedness_tier,
+            });
         }
     }
     sites
@@ -1000,9 +1124,76 @@ fn resolve_seg_cargo_slice<'a>(ctx: &ContextualMotifContext<'a>) -> &'a [Residue
     if e0 > s0 { &residues[s0..e0] } else { residues }
 }
 
+#[cfg(test)]
 pub(crate) fn partition_chain_motifs(
     matched_motifs: &[pvault_query::prosite::MatchedCatalogMotifDto],
     ctx: &ContextualMotifContext<'_>,
+) -> PartitionedChainMotifs {
+    partition_chain_motifs_with_posteriors(matched_motifs, ctx, &[])
+}
+
+fn append_bayesian_pdom_cofactors(
+    ctx: &ContextualMotifContext<'_>,
+    cofactors: &mut Vec<CofactorAnnotationDto>,
+) {
+    use pvault_core::biophysics::{
+        BayesianDecisionTier, CheckMyMetalGeometryGrade, CofactorBayesianInput,
+        DecisionCostProfile, ExperimentalApoEvidence, PdbHoloHomologEvidence,
+        fuse_cofactor_posterior,
+    };
+
+    for pfam_cf in ctx.pdom_cofactors {
+        let pfam_group = super::holo_propagate::canonical_cofactor_chemical_group(
+            pfam_cf.label,
+            pfam_cf.cofactor_class,
+        );
+        let has_matching_holo = ctx.verified_3d_cofactors.iter().any(|c| {
+            let c_class = c.classify_cofactor();
+            let c_group = c_class.and_then(|cl| {
+                super::holo_propagate::canonical_cofactor_chemical_group(c.as_str(), cl)
+            });
+            (pfam_group.is_some() && pfam_group == c_group)
+                || c_class == Some(pfam_cf.cofactor_class)
+        });
+        let apo_ev = if ctx.has_full_cov_exp_pdb && !has_matching_holo {
+            ExperimentalApoEvidence {
+                apo_hit_count: 1,
+                max_seq_identity_pct: 100.0,
+            }
+        } else {
+            ExperimentalApoEvidence::default()
+        };
+        let posterior = fuse_cofactor_posterior(CofactorBayesianInput {
+            pfam_eb_prior: Some(f32::from(pfam_cf.posterior_permille) / 1000.0),
+            cmm_geometry: CheckMyMetalGeometryGrade::Unavailable,
+            pdb_holo: PdbHoloHomologEvidence {
+                holo_hit_count: u16::from(has_matching_holo),
+                max_seq_identity_pct: if has_matching_holo { 100.0 } else { 0.0 },
+            },
+            experimental_apo: apo_ev,
+            cost_profile: DecisionCostProfile::LowCostInfoHint,
+        });
+        if posterior.tier == BayesianDecisionTier::ConfidentNegative {
+            continue;
+        }
+        upsert_cofactor_annotation(
+            cofactors,
+            CofactorAnnotationDto {
+                label: pfam_cf.label.to_owned(),
+                cofactor_class: pfam_cf.cofactor_class,
+                provenance: CofactorProvenance::Motif1d,
+                verified_3d: false,
+                chain_ids: Vec::new(),
+                binding_span: None,
+            },
+        );
+    }
+}
+
+pub(crate) fn partition_chain_motifs_with_posteriors(
+    matched_motifs: &[pvault_query::prosite::MatchedCatalogMotifDto],
+    ctx: &ContextualMotifContext<'_>,
+    loop_sidedness_posteriors: &[pvault_core::biophysics::LoopSidednessPosterior],
 ) -> PartitionedChainMotifs {
     let _ = ctx.states_3di;
     let mut liability_motifs = Vec::new();
@@ -1010,7 +1201,7 @@ pub(crate) fn partition_chain_motifs(
     let residues = ctx.construct_slice.residues();
     let seg_low_complexity_cargo =
         is_extreme_low_complexity_homopolymer(resolve_seg_cargo_slice(ctx));
-    let nglyc_sites = scan_classified_nglyc_sites(ctx);
+    let nglyc_sites = scan_classified_nglyc_sites(ctx, loop_sidedness_posteriors);
     let mut ploop_spans: Vec<[u16; 2]> = Vec::new();
     let mut dssp_states: Option<Vec<pvault_core::types::SecondaryStructure>> = None;
 
@@ -1026,22 +1217,9 @@ pub(crate) fn partition_chain_motifs(
         );
     }
 
-    // INV-D2-PFAM-PDOM-COFACTOR-2: emit curated obligate prosthetic-cofactor Pfam `.pdom`
-    // annotations under `CofactorProvenance::Motif1d` (`verified_3d = false`) for high-precision
-    // apo/AFDB-only cofactor supplementation hints.
-    for pfam_cf in ctx.pdom_cofactors {
-        upsert_cofactor_annotation(
-            &mut cofactors,
-            CofactorAnnotationDto {
-                label: pfam_cf.label.to_owned(),
-                cofactor_class: pfam_cf.cofactor_class,
-                provenance: CofactorProvenance::Motif1d,
-                verified_3d: false,
-                chain_ids: Vec::new(),
-                binding_span: None,
-            },
-        );
-    }
+    // INV-D2-PFAM-PDOM-COFACTOR-2: fuse curated obligate prosthetic-cofactor Pfam `.pdom` EB
+    // priors with optional experimental-apo negative evidence via `fuse_cofactor_posterior`.
+    append_bayesian_pdom_cofactors(ctx, &mut cofactors);
 
     let active_metal_spans: Vec<pvault_core::prosite::StructuralMetalMotifSpan> =
         pvault_core::prosite::extract_curated_structural_metal_clusters(residues)
@@ -1647,5 +1825,95 @@ mod tests {
         );
         let preserved = partition_chain_motifs(&[ring_cyto], &type1_ctx);
         assert_eq!(preserved.cofactors.len(), 1);
+    }
+
+    #[test]
+    fn bayesian_nglyc_respects_loop_sidedness_posteriors_and_disjoint_3d_cofactor_merge() {
+        use pvault_core::biophysics::{
+            BayesianDecisionTier, EvidenceTrail, LoopSidednessPosterior,
+        };
+        use pvault_core::types::CofactorCode;
+
+        // 150-aa single-pass membrane protein with two N-X-T sequons:
+        // aa 20..22 (loop 0, N-side) and aa 100..102 (loop 1, C-side) across TM 50..70.
+        let mut seq = vec![Residue::A; 150];
+        seq[19] = Residue::N;
+        seq[20] = Residue::G;
+        seq[21] = Residue::T;
+        seq[99] = Residue::N;
+        seq[100] = Residue::G;
+        seq[101] = Residue::T;
+        let tm = [TopologySpanDto {
+            kind: TopologySpanKind::TransmembraneHelix,
+            span: ConstructSpan1::from_raw_1based(50, 70).expect("valid tm"),
+            peak_score: 2.0,
+            provenance: None,
+            oligomer_state: None,
+            heptad_stutters: None,
+        }];
+        let ctx = ContextualMotifContext {
+            construct_slice: PolypeptideSlice::full_length(&seq),
+            intent: ConstructCompartmentIntent::Membrane,
+            has_signal_peptide: false,
+            sp_cleavage_pos: None,
+            tm_helices: 1,
+            raw_membrane_n_term_topology: MembraneNTermTopology::LumenalOrPeriplasmicOutside,
+            target_core_bounds: None,
+            mature_span: None,
+            topology_spans: &tm,
+            atoms0: None,
+            gap_runs: &[],
+            projection: None,
+            states_3di: None,
+            refuted_3d_metal_spans: &[],
+            verified_3d_hx3h_spans: &[],
+            metal_coordinated_residues: &[],
+            disulfide_bonded_residues: &[],
+            has_full_cov_exp_pdb: false,
+            verified_3d_cofactors: &[],
+            pdom_sea_spans: &[],
+            pdom_cofactors: &[],
+            has_cytochrome_c_pdom: false,
+        };
+        // Loop 0: AmbiguousAbstain (p=0.50); Loop 1: ConfidentNegative (p=0.05, cytosolic)
+        let loop_posts = [
+            LoopSidednessPosterior {
+                p_lumenal: 0.50,
+                log_odds: 0.0,
+                tier: BayesianDecisionTier::AmbiguousAbstain,
+                evidence_terms: EvidenceTrail::new(),
+            },
+            LoopSidednessPosterior {
+                p_lumenal: 0.05,
+                log_odds: -2.94,
+                tier: BayesianDecisionTier::ConfidentNegative,
+                evidence_terms: EvidenceTrail::new(),
+            },
+        ];
+        let part = partition_chain_motifs_with_posteriors(&[], &ctx, &loop_posts);
+        // Loop 1 cytosolic site excluded; Loop 0 uncertain site retained with AmbiguousAbstain
+        assert_eq!(part.nglyc_sites.len(), 1);
+        assert_eq!(part.nglyc_sites[0].span.start_1based(), 20);
+        assert_eq!(
+            part.nglyc_sites[0].loop_sidedness_tier,
+            BayesianDecisionTier::AmbiguousAbstain
+        );
+
+        // Disjoint composite 3D + spine cofactors (HBA HEM + CAH2 ZN) both retained
+        let hem = CofactorCode::from_ascii_const(b"HEM");
+        let zn = CofactorCode::from_ascii_const(b"ZN");
+        let hem_span = VerifiedHoloCofactor {
+            code: hem,
+            binding_span: ConstructSpan1::from_raw_1based(50, 90),
+        };
+        let zn_span = VerifiedHoloCofactor {
+            code: zn,
+            binding_span: ConstructSpan1::from_raw_1based(200, 260),
+        };
+        let (merged_codes, merged_spans) =
+            merge_disjoint_verified_3d_cofactors(&[hem], &[hem_span], &[zn], &[zn_span]);
+        assert!(merged_codes.contains(&hem));
+        assert!(merged_codes.contains(&zn));
+        assert_eq!(merged_spans.len(), 2);
     }
 }

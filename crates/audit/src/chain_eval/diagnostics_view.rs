@@ -15,7 +15,8 @@ use super::{
 };
 use crate::diagnostics::{
     ChainDiagnosticsInput, ChainTwoSliceDiagnostics, OneDDiagnosticsContext,
-    OrthologComplexContext, build_single_chain_diagnostics, resolve_active_idr_window,
+    OrthologComplexContext, build_single_chain_diagnostics_with_pyrrolysine,
+    resolve_active_idr_window,
 };
 use crate::dto::{
     ChainSurfaceAuditDto, ChainViabilityDto, ConstructAuditQuery, ConstructDiagnosticItemDto,
@@ -301,11 +302,23 @@ fn build_one_d_diagnostics_context(
         let offset = view.expressed_span().start_1based().saturating_sub(1);
         local_span.checked_shift(offset)
     });
+    let shannon_entropy_bits = mature_view.and_then(|view| {
+        if view.residues().is_empty() {
+            return None;
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "Shannon entropy over 26 residues is in [0.0, log2(26) ~= 4.70], exact in f32 within 1e-6"
+        )]
+        let h = super::frames::shannon_sequence_entropy_bits(view.residues()) as f32;
+        Some(h)
+    });
     OneDDiagnosticsContext {
         mature_post_sp_gravy,
         protein_sol_outcome,
         poly_gln_amyloid_span,
         complex_buffer_outcome: None,
+        shannon_entropy_bits,
     }
 }
 
@@ -1614,18 +1627,30 @@ fn attach_variants_and_finalize_diagnostics(
     }
 }
 
-fn collect_selenocysteine_positions(residues: &[Residue], offset: u16) -> Vec<ConstructPos1> {
+fn collect_special_residue_positions(
+    residues: &[Residue],
+    target: Residue,
+    offset: u16,
+) -> Vec<ConstructPos1> {
     residues
         .iter()
         .enumerate()
         .filter_map(|(i, &r)| {
-            if r != Residue::U {
+            if r != target {
                 return None;
             }
             let pos = u16::try_from(i + 1).ok()?.saturating_add(offset);
             ConstructPos1::new(pos)
         })
         .collect()
+}
+
+fn collect_selenocysteine_positions(residues: &[Residue], offset: u16) -> Vec<ConstructPos1> {
+    collect_special_residue_positions(residues, Residue::U, offset)
+}
+
+fn collect_pyrrolysine_positions(residues: &[Residue], offset: u16) -> Vec<ConstructPos1> {
+    collect_special_residue_positions(residues, Residue::O, offset)
 }
 
 pub(crate) fn count_post_sp_mature_cysteines(
@@ -1730,6 +1755,7 @@ fn build_mature_raw_chain_diagnostics(
         query_ctx.raw_protein_sol_outcome,
     );
     let selenocysteine_positions = collect_selenocysteine_positions(expressed_poly.residues(), 0);
+    let pyrrolysine_positions = collect_pyrrolysine_positions(expressed_poly.residues(), 0);
     let surface_cys_eval = SurfaceCysEval::from_surface_audit_with_coverage(
         chain_dto.surface_audit.as_ref(),
         query.intent,
@@ -1741,36 +1767,39 @@ fn build_mature_raw_chain_diagnostics(
         ),
     );
 
-    build_single_chain_diagnostics(&ChainDiagnosticsInput {
-        chain: chain_dto,
-        vault_name: query.vault_name,
-        execution_mode: evo_meta.execution_mode,
-        intent: query.intent,
-        stoichiometry: evo_meta.stoichiometry,
-        ortholog_ctx: evo_meta.ortholog_ctx,
-        biology: evo_meta.biology,
-        liability_motifs: evo_meta.liability_motifs,
-        nglyc_sites,
-        selenocysteine_positions: &selenocysteine_positions,
-        raw_membrane_n_term_topology,
-        quaternary_interface_mask,
-        post_sp_cys_count,
-        clade_outcome: evo_meta.clade_outcome,
-        mpnn_3d_fitness_outcome: evo_meta.mpnn_3d_fitness_outcome,
-        pross_outcome: evo_meta.pross_outcome,
-        serp_outcome: evo_meta.serp_outcome,
-        surface_cys_eval: &surface_cys_eval,
-        domain_completeness: evo_meta.domain_completeness,
-        linker_eval: evo_meta.linker_eval,
-        crop_decision: raw_crop_decision,
-        one_d_ctx,
-        is_cropped_slice: false,
-        raw_has_native_leading_sp,
-        suite_flags: crate::diagnostics::AuditSuiteRequestFlags {
-            has_batch_construct_seqs: query.batch_construct_seqs.is_some(),
-            has_dms_span: query.dms_span.is_some(),
+    build_single_chain_diagnostics_with_pyrrolysine(
+        &ChainDiagnosticsInput {
+            chain: chain_dto,
+            vault_name: query.vault_name,
+            execution_mode: evo_meta.execution_mode,
+            intent: query.intent,
+            stoichiometry: evo_meta.stoichiometry,
+            ortholog_ctx: evo_meta.ortholog_ctx,
+            biology: evo_meta.biology,
+            liability_motifs: evo_meta.liability_motifs,
+            nglyc_sites,
+            selenocysteine_positions: &selenocysteine_positions,
+            raw_membrane_n_term_topology,
+            quaternary_interface_mask,
+            post_sp_cys_count,
+            clade_outcome: evo_meta.clade_outcome,
+            mpnn_3d_fitness_outcome: evo_meta.mpnn_3d_fitness_outcome,
+            pross_outcome: evo_meta.pross_outcome,
+            serp_outcome: evo_meta.serp_outcome,
+            surface_cys_eval: &surface_cys_eval,
+            domain_completeness: evo_meta.domain_completeness,
+            linker_eval: evo_meta.linker_eval,
+            crop_decision: raw_crop_decision,
+            one_d_ctx,
+            is_cropped_slice: false,
+            raw_has_native_leading_sp,
+            suite_flags: crate::diagnostics::AuditSuiteRequestFlags {
+                has_batch_construct_seqs: query.batch_construct_seqs.is_some(),
+                has_dms_span: query.dms_span.is_some(),
+            },
         },
-    })
+        &pyrrolysine_positions,
+    )
 }
 
 fn evaluate_cropped_cleavage_and_dssp_cap(
@@ -1791,12 +1820,25 @@ fn evaluate_cropped_cleavage_and_dssp_cap(
     );
     let mut cropped_cp =
         evaluate_cleavage_and_mature_profile_with_options(cropped_poly, intent, cropped_opts);
+    // INV-AUDIT-CLOSED-LOOP-1 & INV-POLYPEPTIDE-SLICE-TOTALITY-1: evaluate cropped boundary caps
+    // with `PolypeptideSlice::full_length` so Met1-initiated cropped cores match standalone re-audit
+    // while keeping SP provenance strictly lockstep with `cropped_cp`/`cropped_view` (`crop_s0 > 0`
+    // retracts SP re-detection on N-cropped subslices).
+    let cropped_cap_poly = PolypeptideSlice::full_length(cropped_poly.residues());
+    let (cap_sp_override, cap_sp_clamp) = if crop_s0 == 0 {
+        (cropped_opts.sp_override, cropped_opts.predicted_sp_clamp)
+    } else {
+        (
+            pvault_core::biophysics::SignalPeptideOverride::curated_flag(false),
+            pvault_core::biophysics::PredictedSpClampPolicy::Retracted,
+        )
+    };
     let mut cropped_cap = evaluate_target_core_boundary_caps_with_reference_and_sp_clamp(
-        cropped_poly,
+        cropped_cap_poly,
         &cropped_cp,
         evo_meta.centroid_residues,
-        cropped_opts.sp_override,
-        cropped_opts.predicted_sp_clamp,
+        cap_sp_override,
+        cap_sp_clamp,
     );
     if let Some(dssp_ctx) = dssp_boundary_ctx {
         let evidence = dssp_ctx.evaluate_slice_cuts(&DsspSliceBoundarySpec {
@@ -1931,6 +1973,7 @@ fn build_cropped_core_chain_diagnostics(
         .biology
         .for_cropped_slice(cropped_view.tm_helices, rec_span);
     let cropped_sec_positions = collect_selenocysteine_positions(cropped_slice, crop_s0 as u16);
+    let cropped_pyl_positions = collect_pyrrolysine_positions(cropped_slice, crop_s0 as u16);
     Some(emit_cropped_core_diagnostics(
         &cropped_view,
         &cropped_crop_decision,
@@ -1945,6 +1988,7 @@ fn build_cropped_core_chain_diagnostics(
             cropped_motifs: &cropped_motifs,
             cropped_nglyc: &cropped_nglyc,
             cropped_sec_positions: &cropped_sec_positions,
+            cropped_pyl_positions: &cropped_pyl_positions,
             raw_membrane_n_term_topology,
             raw_has_native_leading_sp,
         },
@@ -1960,6 +2004,7 @@ struct CroppedDiagEmitContext<'a> {
     cropped_motifs: &'a [StructuredLiabilityMotif],
     cropped_nglyc: &'a [ClassifiedNglycSite],
     cropped_sec_positions: &'a [ConstructPos1],
+    cropped_pyl_positions: &'a [ConstructPos1],
     raw_membrane_n_term_topology: MembraneNTermTopology,
     raw_has_native_leading_sp: bool,
 }
@@ -2000,36 +2045,39 @@ fn emit_cropped_core_diagnostics(
         &cropped_view.domains,
         cropped_view.inter_domain_linkers.clone(),
     );
-    build_single_chain_diagnostics(&ChainDiagnosticsInput {
-        chain: cropped_view,
-        vault_name: ctx.query.vault_name,
-        execution_mode: ctx.evo_meta.execution_mode,
-        intent: ctx.query.intent,
-        stoichiometry: ctx.evo_meta.stoichiometry,
-        ortholog_ctx: ctx.evo_meta.ortholog_ctx,
-        biology: cropped_biology,
-        liability_motifs: ctx.cropped_motifs,
-        nglyc_sites: ctx.cropped_nglyc,
-        selenocysteine_positions: ctx.cropped_sec_positions,
-        raw_membrane_n_term_topology: ctx.raw_membrane_n_term_topology,
-        quaternary_interface_mask: FrameMaskRef::empty(),
-        post_sp_cys_count: post_sp_cys,
-        clade_outcome: &cropped_clade_outcome,
-        mpnn_3d_fitness_outcome: ctx.evo_meta.mpnn_3d_fitness_outcome,
-        pross_outcome: ctx.evo_meta.pross_outcome,
-        serp_outcome: ctx.evo_meta.serp_outcome,
-        surface_cys_eval: &cropped_surface_cys_eval,
-        domain_completeness: ctx.evo_meta.domain_completeness,
-        linker_eval: &cropped_linker_eval,
-        crop_decision: cropped_crop_decision,
-        one_d_ctx: cropped_one_d_ctx,
-        is_cropped_slice: true,
-        raw_has_native_leading_sp: ctx.raw_has_native_leading_sp,
-        suite_flags: crate::diagnostics::AuditSuiteRequestFlags {
-            has_batch_construct_seqs: ctx.query.batch_construct_seqs.is_some(),
-            has_dms_span: ctx.query.dms_span.is_some(),
+    build_single_chain_diagnostics_with_pyrrolysine(
+        &ChainDiagnosticsInput {
+            chain: cropped_view,
+            vault_name: ctx.query.vault_name,
+            execution_mode: ctx.evo_meta.execution_mode,
+            intent: ctx.query.intent,
+            stoichiometry: ctx.evo_meta.stoichiometry,
+            ortholog_ctx: ctx.evo_meta.ortholog_ctx,
+            biology: cropped_biology,
+            liability_motifs: ctx.cropped_motifs,
+            nglyc_sites: ctx.cropped_nglyc,
+            selenocysteine_positions: ctx.cropped_sec_positions,
+            raw_membrane_n_term_topology: ctx.raw_membrane_n_term_topology,
+            quaternary_interface_mask: FrameMaskRef::empty(),
+            post_sp_cys_count: post_sp_cys,
+            clade_outcome: &cropped_clade_outcome,
+            mpnn_3d_fitness_outcome: ctx.evo_meta.mpnn_3d_fitness_outcome,
+            pross_outcome: ctx.evo_meta.pross_outcome,
+            serp_outcome: ctx.evo_meta.serp_outcome,
+            surface_cys_eval: &cropped_surface_cys_eval,
+            domain_completeness: ctx.evo_meta.domain_completeness,
+            linker_eval: &cropped_linker_eval,
+            crop_decision: cropped_crop_decision,
+            one_d_ctx: cropped_one_d_ctx,
+            is_cropped_slice: true,
+            raw_has_native_leading_sp: ctx.raw_has_native_leading_sp,
+            suite_flags: crate::diagnostics::AuditSuiteRequestFlags {
+                has_batch_construct_seqs: ctx.query.batch_construct_seqs.is_some(),
+                has_dms_span: ctx.query.dms_span.is_some(),
+            },
         },
-    })
+        ctx.cropped_pyl_positions,
+    )
 }
 
 fn rebase_cropped_cleavage_and_cap(
@@ -2687,5 +2735,116 @@ mod wave3b_dssp_boundary_tests {
                 .inward_loop_snap_1based,
             None
         );
+    }
+
+    fn make_finalize_meta_with_ref<'a>(
+        centroid_residues: Option<&'a [Residue]>,
+        clade_outcome: &'a CladeEvalOutcome,
+        pross_outcome: &'a RescueTrackOutcome<
+            pvault_3d::ProssRescueMutationDto,
+            ProssRescueAbstention,
+        >,
+        serp_outcome: &'a RescueTrackOutcome<pvault_3d::SerpPatchDto, SerpRescueAbstention>,
+        linker_eval: &'a LinkerEvalOutcome,
+    ) -> ChainEvoFinalizeMeta<'a> {
+        ChainEvoFinalizeMeta {
+            execution_mode: ChainAuditExecutionMode::FullProtein,
+            cleavage_opts: CleavageEvalOptions {
+                sp_override: pvault_core::biophysics::SignalPeptideOverride::curated_with_end(
+                    true, 25,
+                ),
+                ..CleavageEvalOptions::default()
+            },
+            cofactor_pocket_mask: &[],
+            stoichiometry: ComplexStoichiometryKind::Monomer,
+            has_shared_3d_co_complex: false,
+            ortholog_ctx: OrthologComplexContext::MonomerOrHomomer,
+            crop_abstention_reason: None,
+            centroid_residues,
+            clade_profile: None,
+            aligned_query_cols: None,
+            clade_outcome,
+            mpnn_3d_fitness_outcome: None,
+            pross_outcome,
+            serp_outcome,
+            domain_completeness: DomainCompleteness::NotApplicable,
+            linker_eval,
+            raw_non_titratable_cys_masked: 0,
+            cropped_non_titratable_cys_masked: 0,
+            raw_tail_exposed_free_cysteines: &[],
+            raw_tail_buried_free_cysteines_count: 0,
+            liability_motifs: &[],
+            biology: ChainBiologyClass::default(),
+        }
+    }
+
+    #[test]
+    fn post_crop_cap_parity_matches_standalone_full_length_audit_on_gpx4_and_met1_crop() {
+        // Human GPX4 (P36969, 197 aa): N-term 1..=25 (SP/MTS) + mature/cytosolic 26..=197 ending `...HYF`.
+        let gpx4_full = parse_res(concat!(
+            "MSLGRLCRLLKPALLCGALAAPGLAGTMCASRDDWRCARSMHEFSAKDIDGHMVNLDKYR",
+            "GFVCIVTNVASQCGKTEVNYTQLVDLHARYAECGLRILAFPCNQFGKQEPGSNEEIKEFA",
+            "AGYNVKFDMFSKICVNGDDAHPLWKWMKIQPKGKGILGNAIKWNFTKFLIDKNGCVVKRY",
+            "GPMEEPLVIEKDLPHYF"
+        ));
+        assert_eq!(gpx4_full.len(), 197);
+        let raw_slice = PolypeptideSlice::full_length(&gpx4_full);
+        let clade = CladeEvalOutcome::NoCluster;
+        let pross = RescueTrackOutcome::NotRequested;
+        let serp = RescueTrackOutcome::NotRequested;
+        let linker = LinkerEvalOutcome::Unannotated;
+        let meta = make_finalize_meta_with_ref(Some(&gpx4_full), &clade, &pross, &serp, &linker);
+        let (_, post_crop_cap) = evaluate_cropped_cleavage_and_dssp_cap(
+            raw_slice,
+            raw_slice.subslice(25..197).expect("26..=197"),
+            (25, 197),
+            ConstructCompartmentIntent::Cytosolic,
+            &meta,
+            0,
+            None,
+        );
+        let standalone_poly = PolypeptideSlice::full_length(&gpx4_full[25..197]);
+        let standalone_cp = evaluate_cleavage_and_mature_profile_with_options(
+            standalone_poly,
+            ConstructCompartmentIntent::Cytosolic,
+            CleavageEvalOptions::default(),
+        );
+        let standalone_cap = evaluate_target_core_boundary_caps_with_reference_and_sp_clamp(
+            standalone_poly,
+            &standalone_cp,
+            Some(&gpx4_full),
+            pvault_core::biophysics::SignalPeptideOverride::Predicted,
+            pvault_core::biophysics::PredictedSpClampPolicy::Unclamped,
+        );
+        assert!(!post_crop_cap.has_cap_defect() && !standalone_cap.has_cap_defect());
+
+        // Met1-initiated cropped core (`27..=197`, starting `MCAS...`) against an N-extended
+        // reference (`L*26` before `MCAS`): `is_native_met1_initiator` parity prevents false N-cut.
+        let mut ext_ref = parse_res("LLLLLLLLLLLLLLLLLLLLLLLLLL");
+        ext_ref.extend_from_slice(&gpx4_full[26..197]);
+        let met_meta = make_finalize_meta_with_ref(Some(&ext_ref), &clade, &pross, &serp, &linker);
+        let (_, post_met_cap) = evaluate_cropped_cleavage_and_dssp_cap(
+            raw_slice,
+            raw_slice.subslice(26..197).expect("27..=197"),
+            (26, 197),
+            ConstructCompartmentIntent::Cytosolic,
+            &met_meta,
+            0,
+            None,
+        );
+        let standalone_met_poly = PolypeptideSlice::full_length(&gpx4_full[26..197]);
+        let standalone_met_cp = evaluate_cleavage_and_mature_profile_with_options(
+            standalone_met_poly,
+            ConstructCompartmentIntent::Cytosolic,
+            CleavageEvalOptions::default(),
+        );
+        let standalone_met_cap = evaluate_target_core_boundary_caps_with_reference_and_sp_clamp(
+            standalone_met_poly,
+            &standalone_met_cp,
+            Some(&ext_ref),
+            pvault_core::biophysics::SignalPeptideOverride::Predicted,
+            pvault_core::biophysics::PredictedSpClampPolicy::Unclamped,
+        );
+        assert!(!post_met_cap.has_cap_defect() && !standalone_met_cap.has_cap_defect());
     }
 }

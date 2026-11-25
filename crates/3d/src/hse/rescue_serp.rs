@@ -1,0 +1,494 @@
+//! 3D Surface-Entropy Reduction (`SERp`) Crystallization Patch Detection (`E18`,
+//! `INV-CONSTRUCT-RESCUE-3D-1`, `INV-D2-SERP-APPLICABILITY-5`, `INV-S3A-VHH-FR2-2`,
+//! `INV-S3A-TREVINO-3`): Derewenda (2004/2011), Goldschmidt et al. (2007), Trevino & Derewenda
+//! (2007), Carugo-Argos normalized $B'$-factor $z$-scores (`RM-120`), and Muyldermans (2013)
+//! camelid VHH FR2 hallmark protection.
+
+use super::dto::{
+    CysRedoxState, HOTSPOT_HSE_UP_THRESHOLD, HotspotQuadrant, MAX_REPORTED_SERP_PATCHES,
+    PerResidue3dQuality, ResidueEvolutionaryPrior, ResidueSpatialHotspot, SAP_8A_PATCH_THRESHOLD,
+    SERP_MAX_EXP_BFACTOR_Z, SERP_MAX_EXP_HALF_BFACTOR, SERP_MIN_PLDDT, SerpPatchDto,
+    compute_experimental_bfactor_z_scores,
+};
+use super::exposure::is_peptide_window_contiguous;
+use crate::dssp::compute_dssp_secondary_structure_with_gaps;
+use crate::nerf::BackboneResidueAtoms;
+use pvault_core::BLACK_MOULD_SHIFTED_HYDROPHOBICITY;
+use pvault_core::types::{PolymerGapRun, Residue, canonicalize_polymer_gap_runs};
+
+#[inline]
+const fn is_serp_high_entropy_residue(res: Residue) -> bool {
+    matches!(res, Residue::K | Residue::E | Residue::Q)
+}
+
+/// Conserved Muyldermans (2013) *Annu. Rev. Biochem.* 82:775–797 camelid VHH FR2 hallmark motif
+/// length (`W[FYV]RQ.PG[KQ][EQ]R.[FGLW]`, anchored on conserved Ig-VH `Trp36` at offset `0`).
+const VHH_FR2_MOTIF_LEN: usize = 12;
+/// 0-based offsets from `Trp36` for the 4 camelid VHH FR2 hydrophilic hallmark residues
+/// (Kabat positions `37`, `44`, `45`, `47`; `INV-S3A-VHH-FR2-2`).
+const VHH_FR2_HALLMARK_OFFSETS: [usize; 4] = [1, 8, 9, 11];
+
+#[inline]
+fn matches_camelid_vhh_fr2_motif(win: &[Residue]) -> bool {
+    win.len() >= VHH_FR2_MOTIF_LEN
+        && win[0] == Residue::W
+        && matches!(win[1], Residue::F | Residue::Y | Residue::V)
+        && win[2] == Residue::R
+        && win[3] == Residue::Q
+        && win[5] == Residue::P
+        && win[6] == Residue::G
+        && matches!(win[7], Residue::K | Residue::Q)
+        && matches!(win[8], Residue::E | Residue::Q)
+        && win[9] == Residue::R
+        && matches!(win[11], Residue::F | Residue::G | Residue::L | Residue::W)
+}
+
+/// Builds a residue-level protection mask for all Muyldermans (2013) camelid VHH FR2 hallmark
+/// tetrads (`F/Y/V37, E/Q44, R45, F/G/L/W47`) in `residues`, allocating nothing on non-VHH chains.
+fn build_camelid_vhh_fr2_protected_mask(residues: &[Residue]) -> Option<Vec<bool>> {
+    if residues.len() < VHH_FR2_MOTIF_LEN {
+        return None;
+    }
+    let mut mask: Option<Vec<bool>> = None;
+    for i in 0..=(residues.len() - VHH_FR2_MOTIF_LEN) {
+        if matches_camelid_vhh_fr2_motif(&residues[i..i + VHH_FR2_MOTIF_LEN]) {
+            let m = mask.get_or_insert_with(|| vec![false; residues.len()]);
+            for off in VHH_FR2_HALLMARK_OFFSETS {
+                m[i + off] = true;
+            }
+        }
+    }
+    mask
+}
+
+struct SerpEvalInputs<'a> {
+    atoms: &'a [BackboneResidueAtoms],
+    gap_runs: &'a [PolymerGapRun],
+    core_mask: &'a [bool],
+    vhh_fr2_protected: Option<&'a [bool]>,
+    hotspots: &'a [ResidueSpatialHotspot],
+    priors: &'a [ResidueEvolutionaryPrior],
+    quality_track: PerResidue3dQuality<'a>,
+    exp_z_scores: Option<&'a [f32]>,
+}
+
+fn build_serp_substitutions(
+    hotspots: &[ResidueSpatialHotspot],
+    priors: &[ResidueEvolutionaryPrior],
+    keq_indices: &[usize],
+    window_solubility_guarded: bool,
+) -> (Vec<String>, bool) {
+    let bm_ala = BLACK_MOULD_SHIFTED_HYDROPHOBICITY[Residue::A.as_usize()];
+    // INV-S3A-TREVINO-3: apply the Trevino-Derewenda (2007) solubility guard uniformly across the
+    // entire patch whenever the window OR any candidate substitution breaches the SAP-8Å ceiling,
+    // preventing mixed `K->S` + `E->A` patches when `trevino_solubility_guarded == true`.
+    let any_post_ala_guarded = keq_indices.iter().any(|&k_idx| {
+        let p = &priors[k_idx];
+        let spot = &hotspots[k_idx];
+        let wt_idx = p.wt_residue.as_usize();
+        let bm_wt = if wt_idx < 20 {
+            BLACK_MOULD_SHIFTED_HYDROPHOBICITY[wt_idx]
+        } else {
+            0.0
+        };
+        let e_k = (1.0 - f32::from(spot.hse_up) / 14.0).max(0.0);
+        let post_ala_sap = spot.sap_8a + e_k * (bm_ala - bm_wt);
+        post_ala_sap >= SAP_8A_PATCH_THRESHOLD
+    });
+    let patch_guarded = window_solubility_guarded || any_post_ala_guarded;
+    let mut suggested_substitutions = Vec::new();
+    for &k_idx in keq_indices {
+        let p = &priors[k_idx];
+        let Some(pos_typed) = p.construct_pos else {
+            continue;
+        };
+        let pos = pos_typed.get();
+        let wt_ch = p.wt_residue.to_char();
+        if patch_guarded {
+            match p.wt_residue {
+                Residue::K => suggested_substitutions.push(format!("{wt_ch}{pos}S")),
+                Residue::Q => suggested_substitutions.push(format!("{wt_ch}{pos}T")),
+                _ => {} // Retain Glu (E) negative charge to prevent aggregation
+            }
+        } else {
+            suggested_substitutions.push(format!("{wt_ch}{pos}A"));
+        }
+        if suggested_substitutions.len() >= 3 {
+            break;
+        }
+    }
+    (suggested_substitutions, patch_guarded)
+}
+
+/// Rejects any candidate `SERp` window touching or immediately flanking (`±1`) a verified
+/// disulfide bridge, metal ligand, camelid VHH FR2 hallmark, or protected interface/pocket residue
+/// (Goldschmidt et al. 2007; Muyldermans 2013; `INV-D2-SERP-APPLICABILITY-5`, `INV-S3A-VHH-FR2-2`).
+#[inline]
+fn serp_window_touches_protected_or_cys_bond(
+    inp: &SerpEvalInputs<'_>,
+    start: usize,
+    end: usize,
+) -> bool {
+    let n = inp.hotspots.len().min(inp.priors.len());
+    let guard_lo = start.saturating_sub(1);
+    let guard_hi = end.min(n.saturating_sub(1));
+    (guard_lo..=guard_hi).any(|g_idx| {
+        inp.priors[g_idx].is_protected_site
+            || inp
+                .vhh_fr2_protected
+                .and_then(|m| m.get(g_idx).copied())
+                .unwrap_or(false)
+            || matches!(
+                inp.hotspots[g_idx].cys_redox_state,
+                Some(CysRedoxState::DisulfideBridged | CysRedoxState::MetalCoordinated)
+            )
+    })
+}
+
+/// Returns `true` when residue `idx` fails the Goldschmidt (2007) / Piovesan (2022) `SERp`
+/// folded-loop confidence floor (`pLDDT < 70` on predicted models, or hyper-mobile `B >= 80 Å²`
+/// with `z > 3.5` on experimental models; `INV-D2-SERP-APPLICABILITY-5`).
+#[inline]
+fn serp_residue_fails_quality_guard(inp: &SerpEvalInputs<'_>, idx: usize) -> bool {
+    match inp.quality_track {
+        PerResidue3dQuality::PredictedPlddt(ps) => {
+            ps.get(idx).copied().is_some_and(|p| p < SERP_MIN_PLDDT)
+        }
+        PerResidue3dQuality::ExperimentalHalfBFactor(qs) => {
+            qs.get(idx)
+                .copied()
+                .is_some_and(|q| q >= SERP_MAX_EXP_HALF_BFACTOR)
+                && inp
+                    .exp_z_scores
+                    .and_then(|zs| zs.get(idx).copied())
+                    .is_some_and(|z| z > SERP_MAX_EXP_BFACTOR_Z)
+        }
+        PerResidue3dQuality::Unannotated => false,
+    }
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Window length win_len in 3..=5 and keq_len <= 5 (< 2^24) are exact in IEEE-754 f32 mantissa"
+)]
+fn evaluate_serp_window(
+    inp: &SerpEvalInputs<'_>,
+    start: usize,
+    win_len: usize,
+) -> Option<(f32, SerpPatchDto)> {
+    let end = start + win_len;
+    let first_pos_typed = inp.priors[start].construct_pos?;
+    let first_pos = first_pos_typed.get();
+    if !is_peptide_window_contiguous(inp.atoms, start, end - 1, inp.gap_runs)
+        || serp_window_touches_protected_or_cys_bond(inp, start, end)
+    {
+        return None;
+    }
+
+    let mut sum_hse = 0.0f32;
+    let mut sum_sap = 0.0f32;
+    let mut max_sap = 0.0f32;
+    let mut sum_entropy = 0.0f32;
+    let mut sum_mobility_bonus = 0.0f32;
+    let mut any_msa = false;
+    let mut keq_indices = [0usize; 5];
+    let mut keq_len = 0usize;
+
+    for idx in start..end {
+        if serp_residue_fails_quality_guard(inp, idx) {
+            return None;
+        }
+        let spot = &inp.hotspots[idx];
+        let prior = &inp.priors[idx];
+        let rel_offset = u16::try_from(idx - start).unwrap_or(u16::MAX);
+        let expected_pos = first_pos.saturating_add(rel_offset);
+        if prior.construct_pos.map(pvault_core::types::Pos1::get) != Some(expected_pos)
+            || prior.is_protected_site
+            || spot.hse_up > HOTSPOT_HSE_UP_THRESHOLD
+            || spot.quadrant == HotspotQuadrant::SurfaceHotspot
+            || inp.core_mask[idx]
+        {
+            return None;
+        }
+        sum_hse += f32::from(spot.hse_up);
+        sum_sap += spot.sap_8a;
+        if spot.sap_8a > max_sap {
+            max_sap = spot.sap_8a;
+        }
+        if let Some(z) = inp.exp_z_scores.and_then(|zs| zs.get(idx).copied()) {
+            sum_mobility_bonus += 0.5 * z.clamp(0.0, 3.0);
+        }
+        if prior.has_msa_coverage {
+            any_msa = true;
+            sum_entropy += prior.shannon_entropy_bits;
+        }
+        if is_serp_high_entropy_residue(prior.wt_residue)
+            && spot.hse_up <= 8
+            && (!prior.has_msa_coverage || prior.shannon_entropy_bits >= 0.80)
+        {
+            keq_indices[keq_len] = idx;
+            keq_len += 1;
+        }
+    }
+
+    if keq_len < 2 {
+        return None;
+    }
+    let inv_w = 1.0 / (win_len as f32);
+    let mean_entropy = if any_msa { sum_entropy * inv_w } else { 0.0 };
+    if any_msa && mean_entropy < 0.80 {
+        return None;
+    }
+
+    let mean_hse = (sum_hse * inv_w * 100.0).round() / 100.0;
+    let mean_sap = (sum_sap * inv_w * 1000.0).round() / 1000.0;
+    let mean_mobility_bonus = sum_mobility_bonus * inv_w;
+    // Trevino-Derewenda (2007) solubility guard: when the local neighborhood is already
+    // moderately hydrophobic (`max_sap >= 0.80` or `mean_sap >= 0.65`), preserve solubilizing
+    // Glu (`E`) negative charges and mutate Lys/Gln (`K/Q`) to polar Ser/Thr instead of Ala.
+    let window_solubility_guarded = max_sap >= 0.80 || mean_sap >= 0.65;
+    let (suggested_substitutions, solubility_guarded) = build_serp_substitutions(
+        inp.hotspots,
+        inp.priors,
+        &keq_indices[..keq_len],
+        window_solubility_guarded,
+    );
+    if suggested_substitutions.is_empty() {
+        return None;
+    }
+
+    let mut motif = String::with_capacity(win_len);
+    for idx in start..end {
+        motif.push(inp.priors[idx].wt_residue.to_char());
+    }
+
+    let end_pos_typed = inp.priors[end - 1].construct_pos?;
+    let span = pvault_core::types::ConstructSpan1::try_new(first_pos_typed, end_pos_typed)?;
+    let score = (keq_len as f32) * 10.0 + (10.0 - mean_hse) + mean_entropy + mean_mobility_bonus;
+    Some((
+        score,
+        SerpPatchDto {
+            span,
+            motif,
+            mean_hse_up: mean_hse,
+            mean_sap_8a: mean_sap,
+            mean_shannon_entropy_bits: (mean_entropy * 100.0).round() / 100.0,
+            trevino_solubility_guarded: solubility_guarded,
+            suggested_substitutions,
+        },
+    ))
+}
+
+/// Detects surface conformational-entropy reduction (`SERP`, Derewenda 2004/2011) patches (`E18`)
+/// across exposed non-helical loops (`HSE-up <= 10`, $\ge 2$ `Lys`/`Glu`/`Gln` residues in a 3–5 aa window),
+/// enforcing the Trevino-Derewenda (2007) solubility guard when local `SAP-8Å >= 0.80` and weighting
+/// experimental loop mobility via Carugo-Argos normalized $B'$-factor $z$-scores (`RM-120`).
+#[inline]
+#[must_use]
+pub fn detect_serp_crystallization_patches(
+    atoms: &[BackboneResidueAtoms],
+    hotspots: &[ResidueSpatialHotspot],
+    priors: &[ResidueEvolutionaryPrior],
+    quality_track: PerResidue3dQuality<'_>,
+) -> Vec<SerpPatchDto> {
+    detect_serp_crystallization_patches_with_gaps(atoms, hotspots, priors, quality_track, &[])
+}
+
+/// Polymer-gap-aware canonical scored `SERp` crystallization patch detector
+/// (`INV-D2-SERP-APPLICABILITY-5`, `INV-D3-MULTIDOMAIN-3D-PROJECTION-4`), returning surviving
+/// non-overlapping `(canonical_derewenda_carugo_argos_score, SerpPatchDto)` tuples sorted
+/// descending by score (tie-broken ascending by `span.start_1based()`).
+#[must_use]
+pub fn detect_serp_crystallization_patches_scored(
+    atoms: &[BackboneResidueAtoms],
+    hotspots: &[ResidueSpatialHotspot],
+    priors: &[ResidueEvolutionaryPrior],
+    quality_track: PerResidue3dQuality<'_>,
+    gap_runs: &[PolymerGapRun],
+) -> Vec<(f32, SerpPatchDto)> {
+    let n = atoms.len().min(hotspots.len()).min(priors.len());
+    if n < 3 {
+        return Vec::new();
+    }
+    let canon_gaps = canonicalize_polymer_gap_runs(gap_runs, n);
+    let gap_runs = canon_gaps.as_ref();
+    let exp_z_scores = match quality_track {
+        PerResidue3dQuality::ExperimentalHalfBFactor(qs) => {
+            Some(compute_experimental_bfactor_z_scores(qs, n))
+        }
+        PerResidue3dQuality::Unannotated | PerResidue3dQuality::PredictedPlddt(_) => None,
+    };
+    let wt_residues: Vec<Residue> = priors[..n].iter().map(|p| p.wt_residue).collect();
+    let vhh_fr2_protected = build_camelid_vhh_fr2_protected_mask(&wt_residues);
+    let dssp =
+        compute_dssp_secondary_structure_with_gaps(&atoms[..n], Some(&wt_residues), gap_runs);
+    let core_mask: Vec<bool> = (0..n).map(|idx| dssp.is_core(idx)).collect();
+    let eval_inp = SerpEvalInputs {
+        atoms: &atoms[..n],
+        gap_runs,
+        core_mask: &core_mask,
+        vhh_fr2_protected: vhh_fr2_protected.as_deref(),
+        hotspots,
+        priors,
+        quality_track,
+        exp_z_scores: exp_z_scores.as_deref(),
+    };
+
+    let mut candidates: Vec<(usize, usize, f32, SerpPatchDto)> = Vec::new();
+    for start in 0..(n - 2) {
+        let mut best_for_start: Option<(usize, f32, SerpPatchDto)> = None;
+        for win_len in 3..=5 {
+            if start + win_len > n {
+                break;
+            }
+            if let Some((score, patch)) = evaluate_serp_window(&eval_inp, start, win_len)
+                && best_for_start
+                    .as_ref()
+                    .is_none_or(|(_, b_score, _)| score > *b_score)
+            {
+                best_for_start = Some((start + win_len, score, patch));
+            }
+        }
+        if let Some((end, score, patch)) = best_for_start {
+            candidates.push((start, end, score, patch));
+        }
+    }
+
+    candidates.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+
+    let mut chosen: Vec<(usize, usize, f32, SerpPatchDto)> = Vec::new();
+    for (start, end, score, patch) in candidates {
+        if chosen
+            .iter()
+            .all(|&(cs, ce, _, _)| end <= cs || start >= ce)
+        {
+            chosen.push((start, end, score, patch));
+            if chosen.len() >= MAX_REPORTED_SERP_PATCHES {
+                break;
+            }
+        }
+    }
+    chosen.into_iter().map(|(_, _, s, p)| (s, p)).collect()
+}
+
+/// Polymer-gap-aware variant of [`detect_serp_crystallization_patches`]
+/// (`INV-POLYMER-SEP-AND-3DI-BREAK-BIJECTION-3`).
+#[must_use]
+pub fn detect_serp_crystallization_patches_with_gaps(
+    atoms: &[BackboneResidueAtoms],
+    hotspots: &[ResidueSpatialHotspot],
+    priors: &[ResidueEvolutionaryPrior],
+    quality_track: PerResidue3dQuality<'_>,
+    gap_runs: &[PolymerGapRun],
+) -> Vec<SerpPatchDto> {
+    let mut chosen: Vec<SerpPatchDto> = detect_serp_crystallization_patches_scored(
+        atoms,
+        hotspots,
+        priors,
+        quality_track,
+        gap_runs,
+    )
+    .into_iter()
+    .map(|(_, p)| p)
+    .collect();
+    chosen.sort_by_key(|p| p.span.start_1based());
+    chosen
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn residues_from_str(s: &str) -> Vec<Residue> {
+        s.bytes()
+            .map(|b| Residue::from_ascii(b).expect("canonical residue"))
+            .collect()
+    }
+
+    #[test]
+    fn camelid_vhh_fr2_hallmark_mask_protects_single_and_tandem_vhh_but_not_human_vh() {
+        // Camelid VHH (6Y0E-like FR2 `WFRQAPGKEREF` starting at index 5)
+        let vhh = residues_from_str("AASGFWFRQAPGKEREFVAAIS");
+        let mask =
+            build_camelid_vhh_fr2_protected_mask(&vhh).expect("VHH must produce protection mask");
+        // W36 at idx 5 -> hallmarks at idx 6 (F37), 13 (E44), 14 (R45), 16 (F47)
+        for &idx in &[6usize, 13, 14, 16] {
+            assert!(mask[idx], "VHH hallmark index {idx} must be protected");
+        }
+        assert!(!mask[5], "W36 anchor itself is not in the 4-site tetrad");
+        assert!(!mask[12], "K43 outside tetrad remains unprotected");
+
+        // Tandem bivalent VHH: both FR2 tetrads must be protected
+        let mut tandem = vhh.clone();
+        tandem.extend_from_slice(&vhh);
+        let tmask = build_camelid_vhh_fr2_protected_mask(&tandem)
+            .expect("Tandem VHH must produce protection mask");
+        let offset = vhh.len();
+        for &idx in &[
+            6usize,
+            13,
+            14,
+            16,
+            offset + 6,
+            offset + 13,
+            offset + 14,
+            offset + 16,
+        ] {
+            assert!(
+                tmask[idx],
+                "Tandem VHH hallmark index {idx} must be protected"
+            );
+        }
+
+        // Classical human VH (`WVRQAPGKGLEW` — G44, L45) must NOT match
+        let human_vh = residues_from_str("AASGFWVRQAPGKGLEWVAAIS");
+        assert!(
+            build_camelid_vhh_fr2_protected_mask(&human_vh).is_none(),
+            "Classical human VH FR2 must not trigger camelid VHH hallmark mask"
+        );
+    }
+
+    #[test]
+    fn serp_substitutions_enforce_patch_uniform_trevino_guard() {
+        let residues = residues_from_str("AKQEKK");
+        let hotspots: Vec<ResidueSpatialHotspot> = residues
+            .iter()
+            .enumerate()
+            .map(|(i, _)| ResidueSpatialHotspot {
+                residue_idx: u16::try_from(i).expect("idx"),
+                hse_up: 3,
+                hse_down: 3,
+                coord_8a: 4,
+                coord_10a: 6,
+                shannon_entropy_bits: 2.0,
+                contact_entropy_8a: 2.0,
+                quadrant: HotspotQuadrant::SurfaceMutable,
+                sap_8a: if i == 1 { 0.40 } else { 0.20 },
+                cys_redox_state: None,
+            })
+            .collect();
+        let priors: Vec<ResidueEvolutionaryPrior> = residues
+            .iter()
+            .enumerate()
+            .map(|(i, &r)| ResidueEvolutionaryPrior {
+                construct_pos: pvault_core::types::ConstructPos1::new(
+                    u16::try_from(i + 1).expect("pos"),
+                ),
+                wt_residue: r,
+                ..ResidueEvolutionaryPrior::default()
+            })
+            .collect();
+        let keq_indices = [1usize, 2, 3];
+        // Hydrophilic unguarded patch permits canonical Derewenda K/Q/E -> A
+        let (subs_hydro, guarded_hydro) =
+            build_serp_substitutions(&hotspots, &priors, &keq_indices, false);
+        assert!(!guarded_hydro);
+        assert_eq!(subs_hydro, vec!["K2A", "Q3A", "E4A"]);
+
+        // Hydrophobic guarded patch forbids E mutations and uses K->S / Q->T uniformly
+        let (subs_guarded, guarded_flag) =
+            build_serp_substitutions(&hotspots, &priors, &keq_indices, true);
+        assert!(guarded_flag);
+        assert_eq!(subs_guarded, vec!["K2S", "Q3T"]);
+    }
+}

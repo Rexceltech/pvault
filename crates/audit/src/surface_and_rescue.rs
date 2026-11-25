@@ -1779,7 +1779,7 @@ fn build_rescue_priors_with_fallback<'a>(
                 ctx_3d.raw_non_titratable_cys_masked,
             )
         };
-    let priors = build_atom_evolutionary_priors_with_input(&AtomEvolutionaryPriorInput {
+    let mut priors = build_atom_evolutionary_priors_with_input(&AtomEvolutionaryPriorInput {
         active_3d_residues: &active_3d_residues[..atoms0.len().min(active_3d_residues.len())],
         construct_residues,
         construct_offset0: 0,
@@ -1793,7 +1793,57 @@ fn build_rescue_priors_with_fallback<'a>(
         atom_topology_exclude_mask: atom_topo_opt,
         metal_coordinated_construct_positions: metal_pos_opt,
     });
+    protect_camelid_vhh_fr2_hallmark_priors(construct_residues, &mut priors);
     (hse_sap_slice, priors, masked_cys)
+}
+
+/// Marks every Muyldermans (2013) camelid VHH FR2 hydrophilic hallmark tetrad
+/// (`F/Y/V37, E/Q44, R45, F/G/L/W47` anchored on conserved `Trp36` motif
+/// `W[FYV]RQ.PG[KQ][EQ]R.[FGLW]`) as `is_protected_site = true` across `priors`
+/// (`INV-S3A-VHH-FR2-2`), preventing `SERp`/`PROSS` from mutating solubilizing FR2 residues.
+pub(crate) fn protect_camelid_vhh_fr2_hallmark_priors(
+    construct_residues: &[Residue],
+    priors: &mut [pvault_3d::ResidueEvolutionaryPrior],
+) {
+    const VHH_FR2_MOTIF_LEN: usize = 12;
+    const VHH_FR2_HALLMARK_OFFSETS: [usize; 4] = [1, 8, 9, 11];
+    if construct_residues.len() < VHH_FR2_MOTIF_LEN || priors.is_empty() {
+        return;
+    }
+    let mut protected_positions: Vec<pvault_core::types::ConstructPos1> = Vec::new();
+    for i in 0..=(construct_residues.len() - VHH_FR2_MOTIF_LEN) {
+        let w = &construct_residues[i..i + VHH_FR2_MOTIF_LEN];
+        let is_vhh_fr2 = w[0] == Residue::W
+            && matches!(w[1], Residue::F | Residue::Y | Residue::V)
+            && w[2] == Residue::R
+            && w[3] == Residue::Q
+            && w[5] == Residue::P
+            && w[6] == Residue::G
+            && matches!(w[7], Residue::K | Residue::Q)
+            && matches!(w[8], Residue::E | Residue::Q)
+            && w[9] == Residue::R
+            && matches!(w[11], Residue::F | Residue::G | Residue::L | Residue::W);
+        if !is_vhh_fr2 {
+            continue;
+        }
+        for off in VHH_FR2_HALLMARK_OFFSETS {
+            if let Some(pos1) = pvault_core::types::ConstructPos1::try_from_usize(i + off + 1) {
+                protected_positions.push(pos1);
+            }
+        }
+    }
+    if protected_positions.is_empty() {
+        return;
+    }
+    protected_positions.sort_unstable();
+    protected_positions.dedup();
+    for prior in priors {
+        if let Some(cpos) = prior.construct_pos
+            && protected_positions.binary_search(&cpos).is_ok()
+        {
+            prior.is_protected_site = true;
+        }
+    }
 }
 
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
@@ -3288,5 +3338,52 @@ mod tests {
             &[16, 17, 18, 19],
             &sg_mask
         ));
+    }
+
+    #[test]
+    fn protect_camelid_vhh_fr2_hallmark_priors_marks_tetrad_without_touching_human_vh() {
+        let vhh: Vec<Residue> = "AASGFWFRQAPGKEREFVAAIS"
+            .bytes()
+            .map(|b| Residue::from_ascii(b).expect("aa"))
+            .collect();
+        let mut priors: Vec<pvault_3d::ResidueEvolutionaryPrior> = vhh
+            .iter()
+            .enumerate()
+            .map(|(i, &r)| pvault_3d::ResidueEvolutionaryPrior {
+                construct_pos: pvault_core::types::ConstructPos1::new(
+                    u16::try_from(i + 1).expect("pos"),
+                ),
+                wt_residue: r,
+                shannon_entropy_bits: 1.5,
+                ..pvault_3d::ResidueEvolutionaryPrior::default()
+            })
+            .collect();
+        protect_camelid_vhh_fr2_hallmark_priors(&vhh, &mut priors);
+        for &idx in &[6usize, 13, 14, 16] {
+            assert!(
+                priors[idx].is_protected_site,
+                "VHH FR2 hallmark prior at idx {idx} must be protected"
+            );
+        }
+        assert!(!priors[12].is_protected_site);
+
+        let human_vh: Vec<Residue> = "AASGFWVRQAPGKGLEWVAAIS"
+            .bytes()
+            .map(|b| Residue::from_ascii(b).expect("aa"))
+            .collect();
+        let mut hpriors: Vec<pvault_3d::ResidueEvolutionaryPrior> = human_vh
+            .iter()
+            .enumerate()
+            .map(|(i, &r)| pvault_3d::ResidueEvolutionaryPrior {
+                construct_pos: pvault_core::types::ConstructPos1::new(
+                    u16::try_from(i + 1).expect("pos"),
+                ),
+                wt_residue: r,
+                shannon_entropy_bits: 1.5,
+                ..pvault_3d::ResidueEvolutionaryPrior::default()
+            })
+            .collect();
+        protect_camelid_vhh_fr2_hallmark_priors(&human_vh, &mut hpriors);
+        assert!(hpriors.iter().all(|p| !p.is_protected_site));
     }
 }

@@ -815,182 +815,82 @@ pub(super) fn visit_hessa_tm_spans_residues<F: FnMut(HessaTmSpan)>(mature: &[Res
 }
 
 // ---------------------------------------------------------------------------
-// von Heijne (1985, 1986) + Bendtsen (2004) Signal Peptide Classifier
+// SignalP-HMM + Closed-Form Bayesian SP vs. TM1 Classifier
 // ---------------------------------------------------------------------------
 
-/// Minimum Bendtsen (2004) combined D-score (`S_pssm + S_h + S_n`) for de novo Sec/SPI detection.
-const SP_D_SCORE_THRESHOLD: i32 = 74;
-/// Minimum von Heijne (1986) cleavage-site PSSM log-odds score (`10 * ln`) for a valid candidate.
-const SP_PSSM_MIN_SCORE: i32 = 16;
-/// Prokaryotic matrix ($N=36$) finite-sample variance offset matching Eukaryotic ($N=161$) scale.
+/// Internal stack prefix window (`70` aa, matching `SIGNALP_HMM_MAX_PREFIX_LEN`) unpacked by all
+/// packed and unpacked signal-peptide entry points to guarantee bit-exact `INV-BIOPHYS-PARITY`
+/// across lengths `1..=u16::MAX` while leaving public `SP_UNPACK_WINDOW = 64` unchanged.
+const SP_HMM_UNPACK_WINDOW: usize = super::super::signalp_hmm::SIGNALP_HMM_MAX_PREFIX_LEN;
+/// Minimum 1-based SPase-I cleavage position (`15..=SP_SCAN_WINDOW`).
+const SP_MIN_CLEAVAGE_LEN: usize = 15;
+/// Prokaryotic matrix ($N=36$) finite-sample variance offset matching Eukaryotic ($N=161$) scale
+/// (used strictly by `signal_peptide_conditional_mle_from_codes` fallback for unlocalized curated SPs).
 const SP_PRO_PSSM_OFFSET: i32 = 15;
-/// Minimum 8-aa unbroken hydrophobic core Kyte-Doolittle tenths sum (`136` = mean `1.70`).
-const SP_H_CORE_MIN_KD_TENTHS: i32 = 136;
-/// Maximum Hessa $\Delta G_{\text{app}}$ (mcal/mol) classifying an N-terminal helix continuing
-/// $\ge c + 5$ into the mature chain as an uncleaved Type-II transmembrane signal anchor.
-const SP_SIGNAL_ANCHOR_DG_MCAL: i32 = -500;
-/// Maximum 0-based start of the 8-aa hydrophobic core (`n`-region length `1..=18`).
-const SP_H_START_MAX: usize = 18;
-/// Minimum S1 (`-1`) log-odds weight (`-10`) excluding hydrophobic outliers (`Leu = -24`) and
-/// forbidden residues (`-40`) while retaining all small/polar observed S1 residues (`A,G,S,C,T,Q,P`).
-const SP_S1_MIN_WEIGHT: i8 = -10;
+/// Maximum 0-based start of an N-terminal Hessa TM1 anchor window straddling candidate cleavage.
+const SP_TM1_ANCHOR_MAX_START: usize = 20;
+/// Minimum residues on each flank of candidate cleavage `c` required for a Hessa window `(s, L)`
+/// to count as a cleavage-straddling uncleavable TM1 anchor (`s + 5 <= c && s + L >= c + 5`).
+const SP_TM1_CLEAVE_STRADDLE_FLANK: usize = 5;
 
+/// Evaluates whether candidate 1-based cleavage position `c` (`15..=SP_SCAN_WINDOW`) honors the
+/// biochemical SPase-I proline exclusions (`P1' != Pro` at `codes[c]`, `P2 != Pro` at `codes[c - 2]`).
 #[inline]
-const fn is_sp_charged_or_pro_code(code: u8) -> bool {
-    matches!(
-        code,
-        2 | 3 | 8 | 12 | 14 // D, E, K, P, R
-    )
+const fn is_spase1_proline_valid(codes: &[u8], c: usize) -> bool {
+    c >= SP_MIN_CLEAVAGE_LEN
+        && c <= SP_SCAN_WINDOW
+        && c + 2 <= codes.len()
+        && (codes[c] & 0x1F) != 12
+        && (codes[c - 2] & 0x1F) != 12
 }
 
+/// Rejects synthetic homopolymer / 1-2-letter low-complexity prefixes (`< 3` distinct canonical
+/// amino acids in `0..c`, e.g. `"A".repeat(40)`) from de novo SPase-I localization.
 #[inline]
-const fn is_sp_c_region_polar_or_turn_code(code: u8) -> bool {
-    matches!(
-        code,
-        2 | 3 | 5 | 6 | 8 | 11 | 12 | 13 | 14 | 15 | 16 | 19 // D, E, G, H, K, N, P, Q, R, S, T, Y
-    )
-}
-
-#[inline]
-fn eval_von_heijne_pssm_at(codes: &[u8], c: usize) -> Option<(i32, i32)> {
-    // Hard Signal Peptidase I proline exclusions at P1' (idx c) and P2 (idx c - 2)
-    if codes[c] == 12 || codes[c - 2] == 12 {
-        return None;
-    }
-    let m1_code = usize::from(codes[c - 1] & 0x1F);
-    let m3_code = usize::from(codes[c - 3] & 0x1F);
-    let euk_ok = VON_HEIJNE_EUK_PSSM[12][m1_code] >= SP_S1_MIN_WEIGHT
-        && VON_HEIJNE_EUK_PSSM[10][m3_code] > -40;
-    let pro_ok = VON_HEIJNE_PRO_PSSM[12][m1_code] >= SP_S1_MIN_WEIGHT
-        && VON_HEIJNE_PRO_PSSM[10][m3_code] > -40;
-    if !euk_ok && !pro_ok {
-        return None;
-    }
-    let mut s_euk = 0i32;
-    let mut s_pro = 0i32;
-    for j in 0..15 {
-        let cd = usize::from(codes[c - 13 + j] & 0x1F);
-        s_euk += i32::from(VON_HEIJNE_EUK_PSSM[j][cd]);
-        s_pro += i32::from(VON_HEIJNE_PRO_PSSM[j][cd]);
-    }
-    let pssm = match (euk_ok, pro_ok) {
-        (true, true) => s_euk.max(s_pro - SP_PRO_PSSM_OFFSET),
-        (true, false) => s_euk,
-        (false, true) => s_pro - SP_PRO_PSSM_OFFSET,
-        (false, false) => return None,
-    };
-    Some((pssm, s_euk))
-}
-
-#[inline]
-fn is_hessa_type2_signal_anchor(codes: &[u8], h_start: usize, cleave_pos: usize) -> bool {
-    let lim = codes.len();
-    if lim < HESSA_TM_MIN_LEN {
-        return false;
-    }
-    let s_lo = h_start.saturating_sub(2);
-    let s_hi = (h_start + 4).min(lim - HESSA_TM_MIN_LEN);
-    for s in s_lo..=s_hi {
-        for l in [19usize, 21, 23] {
-            if s + l <= lim
-                && s + l >= cleave_pos + 5
-                && hessa_window_dg_mcal_le_generic(codes, s, l, SP_SIGNAL_ANCHOR_DG_MCAL).is_some()
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// Evaluates canonical von Heijne (1985, 1986) `[-13..+2]` Euk/Pro PSSM + Bendtsen (2004)
-/// D-score detection / C-score cleavage localization + Hessa (2007) Type-II signal-anchor
-/// rejection on a bounded N-terminal 5-bit code prefix (`codes.len() <= SP_UNPACK_WINDOW = 64`).
-///
-/// Requires `codes.len() >= MIN_SIGNAL_PEPTIDE_SEQ_LEN` (`35`). Returns 1-based cleavage end
-/// (`15..=48`) or `None`. Zero heap allocations.
-#[must_use]
-fn signal_peptide_cleavage_from_codes(codes: &[u8]) -> Option<u8> {
-    let lim = codes.len().min(SP_UNPACK_WINDOW);
-    if lim < MIN_SIGNAL_PEPTIDE_SEQ_LEN {
-        return None;
-    }
-    let c_hi = SP_SCAN_WINDOW.min(lim - 2);
-
-    let mut pref_kd = [0i32; SP_UNPACK_WINDOW + 1];
-    let mut pref_bad_h = [0u8; SP_UNPACK_WINDOW + 1];
-    let mut pref_bas = [0u8; SP_UNPACK_WINDOW + 1];
-    let mut pref_aci = [0u8; SP_UNPACK_WINDOW + 1];
-    for (i, &raw) in codes[..lim].iter().enumerate() {
+fn prefix_has_min_sp_alphabet_diversity(codes: &[u8], c: usize) -> bool {
+    let mut mask = 0u32;
+    for &raw in &codes[..c.min(codes.len())] {
         let cd = raw & 0x1F;
-        pref_kd[i + 1] = pref_kd[i] + i32::from(KYTE_DOOLITTLE_TENTHS_32[usize::from(cd)]);
-        pref_bad_h[i + 1] = pref_bad_h[i] + u8::from(is_sp_charged_or_pro_code(cd) || cd >= 20);
-        pref_bas[i + 1] = pref_bas[i] + u8::from(matches!(cd, 8 | 14));
-        pref_aci[i + 1] = pref_aci[i] + u8::from(matches!(cd, 2 | 3));
-    }
-
-    let mut best_d = i32::MIN;
-    let mut best_loc: Option<(i32, i32, i32, core::cmp::Reverse<usize>)> = None;
-    let mut best_c: Option<u8> = None;
-
-    for c in 15..=c_hi {
-        let Some((pssm, s_euk)) = eval_von_heijne_pssm_at(&codes[..lim], c) else {
-            continue;
-        };
-        if pssm < SP_PSSM_MIN_SCORE {
-            continue;
+        if cd < 20 {
+            mask |= 1u32 << cd;
         }
-        // von Heijne (1985) polar/turn c-region requirement in [c - 6 ..= c]
-        if !codes[c.saturating_sub(6)..=c]
-            .iter()
-            .any(|&cd| is_sp_c_region_polar_or_turn_code(cd & 0x1F))
+    }
+    mask.count_ones() >= 3
+}
+
+/// Computes the exact SPase-I-valid cleavage probability mass inside `15..=SP_SCAN_WINDOW` and its
+/// argmax position directly from `SignalPeptideHmmPosterior::cleavage_cdf_prefix` (`INV-MOTIF-BIOPHYS-TWO-SIDED-SOUNDNESS-3`).
+#[must_use]
+fn select_spase1_valid_cleavage_in_window(
+    codes: &[u8],
+    full_seq_len: usize,
+    hmm: &super::super::signalp_hmm::SignalPeptideHmmPosterior,
+) -> (f32, Option<u8>) {
+    let lim = codes.len().min(SP_HMM_UNPACK_WINDOW);
+    let c_hi = SP_SCAN_WINDOW
+        .min(full_seq_len.saturating_sub(2))
+        .min(lim.saturating_sub(2));
+    if c_hi < SP_MIN_CLEAVAGE_LEN {
+        return (0.0, None);
+    }
+    let mut valid_mass = 0.0_f64;
+    let mut best_p = 0.0_f32;
+    let mut best_c: Option<u8> = None;
+    for c in SP_MIN_CLEAVAGE_LEN..=c_hi {
+        if !is_spase1_proline_valid(&codes[..lim], c)
+            || !prefix_has_min_sp_alphabet_diversity(&codes[..lim], c)
         {
             continue;
         }
-        let h_lo = c.saturating_sub(20).max(1);
-        let h_hi = SP_H_START_MAX.min(c.saturating_sub(10));
-        let mut best_h_kd = i32::MIN;
-        let mut best_h_start: Option<usize> = None;
-        let mut best_n_net = 0i32;
-        for h_start in h_lo..=h_hi {
-            let bas = pref_bas[h_start];
-            let aci = pref_aci[h_start];
-            let net = i32::from(bas) - i32::from(aci);
-            // von Heijne (1985) J. Mol. Biol. 184:99: eukaryotic n-regions tolerate a single
-            // acidic residue (e.g. ME.../MD..., net >= -1), whereas acidic-rich (aci > 1) or
-            // strongly anionic (net < -1) N-termini are cytosolic/non-secretory.
-            if aci > 1 || net < -1 {
-                continue;
-            }
-            if pref_bad_h[h_start + 8] == pref_bad_h[h_start] {
-                let kd8 = pref_kd[h_start + 8] - pref_kd[h_start];
-                if kd8 > best_h_kd {
-                    best_h_kd = kd8;
-                    best_h_start = Some(h_start);
-                    best_n_net = net;
-                }
-            }
-        }
-        let Some(h_start) = best_h_start.filter(|_| best_h_kd >= SP_H_CORE_MIN_KD_TENTHS) else {
-            continue;
-        };
-        if is_hessa_type2_signal_anchor(&codes[..lim], h_start, c) {
-            continue;
-        }
-        let n_bonus = if best_n_net >= 1 {
-            12 + (best_n_net - 1).min(2) * 3
-        } else if best_n_net == 0 {
-            -10
-        } else {
-            -12
-        };
-        let d_score = pssm + (best_h_kd - SP_H_CORE_MIN_KD_TENTHS) / 2 + n_bonus;
-        if d_score > best_d {
-            best_d = d_score;
-        }
-        let loc_key = (pssm, d_score, s_euk, core::cmp::Reverse(c));
-        if best_loc.is_none_or(|prev| loc_key > prev) {
-            best_loc = Some(loc_key);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "c <= SP_SCAN_WINDOW == 48 fits in u16"
+        )]
+        let c_u16 = c as u16;
+        let p_c = (hmm.p_cleaved_before(c_u16) - hmm.p_cleaved_before(c_u16 + 1)).max(0.0);
+        valid_mass += f64::from(p_c);
+        if p_c > best_p {
+            best_p = p_c;
             #[expect(
                 clippy::cast_possible_truncation,
                 reason = "c <= SP_SCAN_WINDOW == 48 fits in u8"
@@ -1000,9 +900,72 @@ fn signal_peptide_cleavage_from_codes(codes: &[u8]) -> Option<u8> {
             }
         }
     }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "valid_mass is a bounded probability sum in [0.0, 1.0]"
+    )]
+    (valid_mass.clamp(0.0, 1.0) as f32, best_c)
+}
 
-    if best_d >= SP_D_SCORE_THRESHOLD {
-        best_c
+/// Scans N-terminal Hessa et al. (2007) windows (`s <= 20`, `L in 19..=23`) for a strictly
+/// favorable (`dg_kcal <= 0.0`) uncleavable TM1 anchor that straddles candidate cleavage
+/// (`s + 5 <= c && s + L >= c + 5`, or any qualifying window when `map_cleavage_pos` is `None`).
+#[must_use]
+fn extract_cleavage_straddling_hessa_tm1_dg_kcal(
+    codes: &[u8],
+    map_cleavage_pos: Option<u16>,
+) -> Option<f32> {
+    let lim = codes.len().min(SP_HMM_UNPACK_WINDOW);
+    if lim < HESSA_TM_MIN_LEN {
+        return None;
+    }
+    let max_s = SP_TM1_ANCHOR_MAX_START.min(lim - HESSA_TM_MIN_LEN);
+    let mut best_dg_mcal: Option<i32> = None;
+    for s in 0..=max_s {
+        for l in HESSA_TM_MIN_LEN..=HESSA_TM_MAX_LEN {
+            let end = s + l;
+            if end > lim {
+                break;
+            }
+            if let Some(c) = map_cleavage_pos {
+                let c_usize = usize::from(c);
+                if s + SP_TM1_CLEAVE_STRADDLE_FLANK > c_usize
+                    || end < c_usize + SP_TM1_CLEAVE_STRADDLE_FLANK
+                {
+                    continue;
+                }
+            }
+            if let Some(dg_mcal) = hessa_window_dg_mcal_le_generic(&codes[..lim], s, l, 0)
+                && best_dg_mcal.is_none_or(|prev| dg_mcal < prev)
+            {
+                best_dg_mcal = Some(dg_mcal);
+            }
+        }
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "dg_mcal in [-20_000, 0] is completely exact in IEEE-754 f32"
+    )]
+    best_dg_mcal.map(|mcal| (mcal as f32) / 1000.0)
+}
+
+/// Evaluates the 3-state SignalP-HMM + closed-form Bayesian SP-vs-TM1 classifier on a bounded
+/// N-terminal 5-bit code prefix (`codes.len() <= SP_HMM_UNPACK_WINDOW = 70`), returning the
+/// 1-based cleavage end (`15..=48`) or `None`. Zero heap allocations.
+#[must_use]
+fn signal_peptide_cleavage_from_codes(codes: &[u8]) -> Option<u8> {
+    let lim = codes.len().min(SP_HMM_UNPACK_WINDOW);
+    if lim < MIN_SIGNAL_PEPTIDE_SEQ_LEN {
+        return None;
+    }
+    let (resolved, _, _) = resolve_signal_peptide_posterior_from_codes(
+        &codes[..lim],
+        codes.len(),
+        true,
+        SignalPeptideOverride::Predicted,
+    );
+    if resolved.has_signal_peptide && resolved.cleavage_end > 0 {
+        u8::try_from(resolved.cleavage_end).ok()
     } else {
         None
     }
@@ -1010,10 +973,10 @@ fn signal_peptide_cleavage_from_codes(codes: &[u8]) -> Option<u8> {
 
 /// Conditional cleavage-site MLE used strictly when an authoritative curated Swiss-Prot
 /// `FT SIGNAL` record asserts `has_signal_peptide == true` without an explicit end coordinate
-/// (`FT SIGNAL 1..?` or hydrated from a 1-bit Section 6 flag) and thresholded von Heijne returns `None`.
+/// (`FT SIGNAL 1..?` or hydrated from a 1-bit Section 6 flag) and thresholded SignalP-HMM returns `None`.
 #[must_use]
 fn signal_peptide_conditional_mle_from_codes(codes: &[u8]) -> Option<u8> {
-    let lim = codes.len().min(SP_UNPACK_WINDOW);
+    let lim = codes.len().min(SP_HMM_UNPACK_WINDOW);
     if lim < 17 {
         return None;
     }
@@ -1021,9 +984,9 @@ fn signal_peptide_conditional_mle_from_codes(codes: &[u8]) -> Option<u8> {
     let mut best_key: Option<(i32, i32, core::cmp::Reverse<usize>)> = None;
     let mut best_c: Option<u8> = None;
 
-    for c in 15..=c_hi {
+    for c in SP_MIN_CLEAVAGE_LEN..=c_hi {
         // Honor hard SPase-I proline exclusions (P1' != Pro, P2 != Pro)
-        if codes[c] == 12 || codes[c - 2] == 12 {
+        if !is_spase1_proline_valid(&codes[..lim], c) {
             continue;
         }
         let mut s_euk = 0i32;
@@ -1049,25 +1012,35 @@ fn signal_peptide_conditional_mle_from_codes(codes: &[u8]) -> Option<u8> {
     best_c
 }
 
-#[inline]
-#[must_use]
-fn resolve_signal_peptide_from_codes(
-    codes: &[u8],
+fn resolve_sp_decision_from_posteriors(
+    prefix: &[u8],
     full_seq_len: usize,
-    has_intact_n_term: bool,
     sp_override: SignalPeptideOverride,
+    hmm: &super::super::signalp_hmm::SignalPeptideHmmPosterior,
+    hessa_tm1_dg_kcal: Option<f32>,
+    posterior: &super::super::bayesian::NTermSpVsTm1Posterior,
 ) -> ResolvedSignalPeptide {
+    use super::super::bayesian::{
+        BayesianDecisionTier, CHOW_CONFIDENT_NEGATIVE_MAX, CuratedSpPrior, DecisionCostProfile,
+        NTermSpVsTm1Input, fuse_n_term_sp_vs_tm1,
+    };
+
     let provenance = sp_override.provenance();
-    if !has_intact_n_term || full_seq_len < MIN_SIGNAL_PEPTIDE_SEQ_LEN {
-        return ResolvedSignalPeptide {
-            has_signal_peptide: false,
-            cleavage_end: 0,
-            provenance,
-        };
-    }
     match sp_override {
         SignalPeptideOverride::Predicted => {
-            let cleavage_end = signal_peptide_cleavage_from_codes(codes).map_or(0, u16::from);
+            let (valid_mass, best_valid_c) =
+                select_spase1_valid_cleavage_in_window(prefix, full_seq_len, hmm);
+            // Single unified Chow (1970) 3-class simplex gate (zero split-threshold divergence):
+            // confidently exclude cytosolic background (`p_cytosolic <= 0.20`) AND verify Bayes-
+            // optimal SP dominance over TM1 (`p_sp >= 0.50`, `LowCostInfoHint`).
+            let cleavage_end = if posterior.sp_tier == BayesianDecisionTier::ConfidentPositive
+                && posterior.p_cytosolic <= CHOW_CONFIDENT_NEGATIVE_MAX
+                && valid_mass >= 0.50
+            {
+                best_valid_c.map_or(0, u16::from)
+            } else {
+                0
+            };
             ResolvedSignalPeptide {
                 has_signal_peptide: cleavage_end > 0,
                 cleavage_end,
@@ -1097,8 +1070,24 @@ fn resolve_signal_peptide_from_codes(
             has_signal_peptide: true,
             cleavage_end: None,
         } => {
-            let localized = signal_peptide_cleavage_from_codes(codes)
-                .or_else(|| signal_peptide_conditional_mle_from_codes(codes))
+            // Accept HMM cleavage site strictly when the unannotated predicted HMM passes
+            // thresholded detection and SPase-I proline exclusion; otherwise fall back to
+            // conditional MLE (`composition/tests.rs` all-proline invariant).
+            let unannotated = fuse_n_term_sp_vs_tm1(NTermSpVsTm1Input {
+                hmm: *hmm,
+                curated_sp: CuratedSpPrior::Unannotated,
+                hessa_tm1_dg_kcal,
+                cost_profile: DecisionCostProfile::LowCostInfoHint,
+            });
+            let (valid_mass, best_valid_c) =
+                select_spase1_valid_cleavage_in_window(prefix, full_seq_len, hmm);
+            let hmm_localized = (unannotated.sp_tier == BayesianDecisionTier::ConfidentPositive
+                && unannotated.p_cytosolic <= CHOW_CONFIDENT_NEGATIVE_MAX
+                && valid_mass >= 0.50)
+                .then_some(best_valid_c)
+                .flatten();
+            let localized = hmm_localized
+                .or_else(|| signal_peptide_conditional_mle_from_codes(prefix))
                 .map_or(0, u16::from);
             ResolvedSignalPeptide {
                 has_signal_peptide: true,
@@ -1109,6 +1098,120 @@ fn resolve_signal_peptide_from_codes(
     }
 }
 
+/// Evaluates signal-peptide status, raw 3-state [`SignalPeptideHmmPosterior`], and fused
+/// [`NTermSpVsTm1Posterior`] on a 5-bit residue code prefix (`<= 70` aa) with zero heap allocation.
+#[must_use]
+pub fn resolve_signal_peptide_posterior_from_codes(
+    codes: &[u8],
+    full_seq_len: usize,
+    has_intact_n_term: bool,
+    sp_override: SignalPeptideOverride,
+) -> (
+    ResolvedSignalPeptide,
+    super::super::signalp_hmm::SignalPeptideHmmPosterior,
+    super::super::bayesian::NTermSpVsTm1Posterior,
+) {
+    use super::super::bayesian::{
+        CuratedSpPrior, DecisionCostProfile, NTermSpVsTm1Input, fuse_n_term_sp_vs_tm1,
+    };
+    use super::super::signalp_hmm::{SignalPeptideHmmPosterior, evaluate_signal_peptide_hmm_codes};
+
+    let provenance = sp_override.provenance();
+    let empty_hmm = SignalPeptideHmmPosterior {
+        p_sp: 0.0,
+        p_tm1_anchor: 0.0,
+        map_cleavage_pos: None,
+        cleavage_cdf_prefix: [0.0; 65],
+    };
+    if !has_intact_n_term || full_seq_len < MIN_SIGNAL_PEPTIDE_SEQ_LEN {
+        let post = fuse_n_term_sp_vs_tm1(NTermSpVsTm1Input {
+            hmm: empty_hmm,
+            curated_sp: CuratedSpPrior::Unannotated,
+            hessa_tm1_dg_kcal: None,
+            cost_profile: DecisionCostProfile::LowCostInfoHint,
+        });
+        return (
+            ResolvedSignalPeptide {
+                has_signal_peptide: false,
+                cleavage_end: 0,
+                provenance,
+            },
+            empty_hmm,
+            post,
+        );
+    }
+
+    let lim = codes.len().min(SP_HMM_UNPACK_WINDOW);
+    let prefix = &codes[..lim];
+    let hmm = evaluate_signal_peptide_hmm_codes(prefix, SequenceTermini::BOTH_INTACT);
+    let hessa_tm1_dg_kcal =
+        extract_cleavage_straddling_hessa_tm1_dg_kcal(prefix, hmm.map_cleavage_pos);
+    let curated_sp = match sp_override {
+        SignalPeptideOverride::Predicted => CuratedSpPrior::Unannotated,
+        SignalPeptideOverride::Curated {
+            has_signal_peptide: false,
+            ..
+        } => CuratedSpPrior::CuratedNegative,
+        SignalPeptideOverride::Curated {
+            has_signal_peptide: true,
+            cleavage_end,
+        } => CuratedSpPrior::CuratedPositive { cleavage_end },
+    };
+    let posterior = fuse_n_term_sp_vs_tm1(NTermSpVsTm1Input {
+        hmm,
+        curated_sp,
+        hessa_tm1_dg_kcal,
+        cost_profile: DecisionCostProfile::LowCostInfoHint,
+    });
+    let resolved = resolve_sp_decision_from_posteriors(
+        prefix,
+        full_seq_len,
+        sp_override,
+        &hmm,
+        hessa_tm1_dg_kcal,
+        &posterior,
+    );
+    (resolved, hmm, posterior)
+}
+
+#[inline]
+#[must_use]
+fn resolve_signal_peptide_from_codes(
+    codes: &[u8],
+    full_seq_len: usize,
+    has_intact_n_term: bool,
+    sp_override: SignalPeptideOverride,
+) -> ResolvedSignalPeptide {
+    resolve_signal_peptide_posterior_from_codes(codes, full_seq_len, has_intact_n_term, sp_override)
+        .0
+}
+
+/// Evaluates signal-peptide status, raw [`SignalPeptideHmmPosterior`], and fused
+/// [`NTermSpVsTm1Posterior`] on `slice` honoring `SequenceTermini` and [`SignalPeptideOverride`].
+#[inline]
+#[must_use]
+pub fn resolve_signal_peptide_posterior_residues(
+    slice: crate::types::PolypeptideSlice<'_>,
+    sp_override: SignalPeptideOverride,
+) -> (
+    ResolvedSignalPeptide,
+    super::super::signalp_hmm::SignalPeptideHmmPosterior,
+    super::super::bayesian::NTermSpVsTm1Posterior,
+) {
+    let residues = slice.residues();
+    let lim = residues.len().min(SP_HMM_UNPACK_WINDOW);
+    let mut codes = [0u8; SP_HMM_UNPACK_WINDOW];
+    for (slot, &r) in codes[..lim].iter_mut().zip(residues[..lim].iter()) {
+        *slot = r.as_u8() & 0x1F;
+    }
+    resolve_signal_peptide_posterior_from_codes(
+        &codes[..lim],
+        residues.len(),
+        slice.termini().has_intact_n_term(),
+        sp_override,
+    )
+}
+
 /// Resolves signal peptide status and cleavage end on `slice` honoring both `SequenceTermini`
 /// intact-N-terminus gating and [`SignalPeptideOverride`].
 #[inline]
@@ -1117,30 +1220,19 @@ pub fn resolve_signal_peptide_residues(
     slice: crate::types::PolypeptideSlice<'_>,
     sp_override: SignalPeptideOverride,
 ) -> ResolvedSignalPeptide {
-    let residues = slice.residues();
-    let lim = residues.len().min(SP_UNPACK_WINDOW);
-    let mut codes = [0u8; SP_UNPACK_WINDOW];
-    for (slot, &r) in codes[..lim].iter_mut().zip(residues[..lim].iter()) {
-        *slot = r.as_u8() & 0x1F;
-    }
-    resolve_signal_peptide_from_codes(
-        &codes[..lim],
-        residues.len(),
-        slice.termini().has_intact_n_term(),
-        sp_override,
-    )
+    resolve_signal_peptide_posterior_residues(slice, sp_override).0
 }
 
-/// Unpacks strictly `seq_len.min(SP_UNPACK_WINDOW)` 5-bit residue codes from `packed_seq` into
-/// `out`, reading strictly within `packed_5bit_byte_len(seq_len)` bytes (zero over-read on
-/// `35 <= seq_len < 64`).
+/// Unpacks strictly `seq_len.min(SP_HMM_UNPACK_WINDOW)` (`70`) 5-bit residue codes from
+/// `packed_seq` into `out`, reading strictly within `packed_5bit_byte_len(seq_len)` bytes (zero
+/// over-read on `35 <= seq_len < 70`).
 #[inline]
 fn unpack_prefix_5bit_codes(
     packed_seq: &[u8],
     seq_len: usize,
-    out: &mut [u8; SP_UNPACK_WINDOW],
+    out: &mut [u8; SP_HMM_UNPACK_WINDOW],
 ) -> usize {
-    let n = seq_len.min(SP_UNPACK_WINDOW);
+    let n = seq_len.min(SP_HMM_UNPACK_WINDOW);
     let full_blocks = n / 8;
     for (blk, chunk) in packed_seq[..full_blocks * 5]
         .as_chunks::<5>()
@@ -1186,8 +1278,8 @@ pub(in crate::biophysics) fn signal_peptide_cleavage_pos_raw(residues: &[Residue
     if residues.len() < MIN_SIGNAL_PEPTIDE_SEQ_LEN {
         return None;
     }
-    let lim = residues.len().min(SP_UNPACK_WINDOW);
-    let mut codes = [0u8; SP_UNPACK_WINDOW];
+    let lim = residues.len().min(SP_HMM_UNPACK_WINDOW);
+    let mut codes = [0u8; SP_HMM_UNPACK_WINDOW];
     for (slot, &r) in codes[..lim].iter_mut().zip(residues[..lim].iter()) {
         *slot = r.as_u8() & 0x1F;
     }
@@ -1202,7 +1294,7 @@ pub fn signal_peptide_cleavage_pos_packed(packed_seq: &[u8], seq_len: usize) -> 
     if seq_len < MIN_SIGNAL_PEPTIDE_SEQ_LEN || packed_seq.len() < packed_5bit_byte_len(seq_len) {
         return None;
     }
-    let mut codes = [0u8; SP_UNPACK_WINDOW];
+    let mut codes = [0u8; SP_HMM_UNPACK_WINDOW];
     let n = unpack_prefix_5bit_codes(packed_seq, seq_len, &mut codes);
     signal_peptide_cleavage_from_codes(&codes[..n]).map(u16::from)
 }
@@ -1228,8 +1320,8 @@ pub fn count_tm_helices_19_with_sp(
 ) -> u8 {
     let residues = slice.residues();
     let sp = resolve_signal_peptide_residues(slice, sp_override);
-    let start = usize::from(sp.cleavage_end).min(residues.len());
-    count_tm_helices_19_from_slice(&residues[start..])
+    let sp_end = usize::from(sp.cleavage_end).min(residues.len());
+    count_tm_helices_19_from_slice(&residues[sp_end..])
 }
 
 #[inline]
@@ -1306,7 +1398,7 @@ pub fn count_tm_helices_19_packed_with_sp_override(
     }
     with_unpacked_5bit_codes(packed_seq, seq_len, |codes| {
         let sp = resolve_signal_peptide_from_codes(
-            &codes[..seq_len.min(SP_UNPACK_WINDOW)],
+            &codes[..seq_len.min(SP_HMM_UNPACK_WINDOW)],
             seq_len,
             termini.has_intact_n_term(),
             sp_override,
@@ -1496,7 +1588,7 @@ pub fn count_coiled_coils_28_packed_with_sp_override(
     }
     with_unpacked_5bit_codes(packed_seq, seq_len, |codes| {
         let sp = resolve_signal_peptide_from_codes(
-            &codes[..seq_len.min(SP_UNPACK_WINDOW)],
+            &codes[..seq_len.min(SP_HMM_UNPACK_WINDOW)],
             seq_len,
             termini.has_intact_n_term(),
             sp_override,
@@ -1776,7 +1868,7 @@ pub fn longest_idr_seg20_packed_with_sp_override(
     if seq_len < SEG_IDR_WINDOW || packed_seq.len() < packed_5bit_byte_len(seq_len) {
         return 0;
     }
-    let mut prefix = [0u8; SP_UNPACK_WINDOW];
+    let mut prefix = [0u8; SP_HMM_UNPACK_WINDOW];
     let n = unpack_prefix_5bit_codes(packed_seq, seq_len, &mut prefix);
     let sp = resolve_signal_peptide_from_codes(
         &prefix[..n],
@@ -1907,7 +1999,7 @@ pub fn eval_construct_topology_packed_with_sp(
     }
     with_unpacked_5bit_codes(packed_seq, seq_len, |codes| {
         let sp = resolve_signal_peptide_from_codes(
-            &codes[..seq_len.min(SP_UNPACK_WINDOW)],
+            &codes[..seq_len.min(SP_HMM_UNPACK_WINDOW)],
             seq_len,
             termini.has_intact_n_term(),
             sp_override,
@@ -1928,4 +2020,116 @@ pub fn eval_construct_topology_packed_with_sp(
             longest_idr: idr_state.max_idr_len,
         }
     })
+}
+
+#[cfg(test)]
+mod commit5_signalp_hmm_tests {
+    use super::*;
+    use crate::packed::pack_residues_5bit;
+    use crate::types::{PolypeptideSlice, Residue, SequenceTermini};
+
+    fn parse(seq: &str) -> Vec<Residue> {
+        seq.bytes()
+            .map(|b| Residue::from_ascii(b).expect("canonical residue"))
+            .collect()
+    }
+
+    #[test]
+    fn signalp_hmm_resolves_canaries_rejects_cytosolic_and_tm1_and_matches_packed_70() {
+        let igk =
+            parse("METDTLLLWVLLLWVPGSTGDIVLTQSPASLAVSLGQRATISCRASESVDSYGNSFMHWYQQKPGQPPKLLIYLASN");
+        let hgh =
+            parse("MATGSRTSLLLAFGLLCLPWLQEGSAFPTIPLSRLFDNAMLRAHRLHQLAFDTYQEFEEAYIPKEQKYSFLQNPQ");
+        let tem1 =
+            parse("MSIQHFRVALIPFFAAFCLPVFAHPETLVKVKDAEDQLGARVGYIELDLNSGKILESFRPEERFPMMSTFKVLLC");
+        let lysc =
+            parse("MRSLLILVLCFLPLAALGKVFGRCELAAAMKRHGLDNYRGYSLGNWVCAAKFESNFNTQATNRNTDGSTDYGILQ");
+        for (name, seq, lo, hi) in [
+            ("IgK", &igk, 18u16, 23u16),
+            ("hGH", &hgh, 24u16, 28u16),
+            ("TEM-1", &tem1, 21u16, 25u16),
+            ("Lysozyme", &lysc, 16u16, 20u16),
+        ] {
+            let res = resolve_signal_peptide_residues(
+                PolypeptideSlice::full_length(seq),
+                SignalPeptideOverride::Predicted,
+            );
+            assert!(res.has_signal_peptide, "{name} must detect SP: {res:?}");
+            assert!(
+                (lo..=hi).contains(&res.cleavage_end),
+                "{name} cleavage_end={} out of expected [{lo}, {hi}]",
+                res.cleavage_end
+            );
+            let packed = pack_residues_5bit(seq);
+            assert_eq!(
+                signal_peptide_cleavage_pos(PolypeptideSlice::full_length(seq)),
+                signal_peptide_cleavage_pos_packed(&packed, seq.len()),
+                "{name} packed/unpacked SP parity mismatch"
+            );
+        }
+
+        // Cytosolic soluble controls & N-terminal TM1 anchor (CYP3A4) must reject SP
+        let gfp =
+            parse("MSKGEELFTGVVPILVELDGDVNGHKFSVSGEGEGDATYGKLTLKFICTTGKLPVPWPTLVTTFSYGVQCFSRYPDH");
+        let cah2 =
+            parse("MSHHWGYGKHNGPEHWHKDFPIAKGERQSPVDIDTHTAKYDPSLKPLSVSYDQATSLRILNNGHAFNVEFDDSQDK");
+        let sod1 =
+            parse("MATKAVCVLKGDGPVQGIINFEQKESNGPVKVWGSIKGLTEGLHGFHVHEFGDNTAGCTSAGPHFNPLSRKHGGPK");
+        let cyp3a4 =
+            parse("MALIPDLAMETWLLLAVSLVLLYLYGTHSHGLFKKLGIPGPTPLPFLGNILSYHKGFCMFDMECHKKYGKVWGFY");
+        for (name, seq) in [
+            ("GFP", &gfp),
+            ("CAH2", &cah2),
+            ("SOD1", &sod1),
+            ("CYP3A4", &cyp3a4),
+        ] {
+            let res = resolve_signal_peptide_residues(
+                PolypeptideSlice::full_length(seq),
+                SignalPeptideOverride::Predicted,
+            );
+            assert!(
+                !res.has_signal_peptide,
+                "{name} must NOT classify as cleavable SP: {res:?}"
+            );
+        }
+        assert!(
+            count_tm_helices_19(PolypeptideSlice::full_length(&cyp3a4)) >= 1,
+            "CYP3A4 N-terminal membrane anchor must classify as TM1"
+        );
+
+        // Packed vs unpacked 70-aa parity + single-threshold INV-BIOPHYS-PARITY with
+        // `count_tm_helices_19_packed_with_sp_hint` across boundary lengths 60..=75.
+        for len in 60..=igk.len() {
+            let sub = &igk[..len];
+            let packed = pack_residues_5bit(sub);
+            let topo = eval_construct_topology_residues(PolypeptideSlice::full_length(sub));
+            assert_eq!(
+                topo,
+                eval_construct_topology_packed_with_termini(
+                    &packed,
+                    len,
+                    SequenceTermini::BOTH_INTACT
+                ),
+                "packed/unpacked topology parity mismatch at len={len}"
+            );
+            assert_eq!(
+                count_tm_helices_19_packed_with_sp_hint(&packed, len, topo.has_signal_peptide),
+                topo.tm_helices,
+                "INV-BIOPHYS-PARITY mismatch at len={len}"
+            );
+        }
+        for seq in [&igk, &hgh, &tem1, &lysc, &gfp, &cah2, &sod1, &cyp3a4] {
+            let packed = pack_residues_5bit(seq);
+            let topo = eval_construct_topology_residues(PolypeptideSlice::full_length(seq));
+            assert_eq!(
+                count_tm_helices_19_packed_with_sp_hint(
+                    &packed,
+                    seq.len(),
+                    topo.has_signal_peptide
+                ),
+                topo.tm_helices,
+                "single-threshold SP/TM hint parity must hold for every sequence"
+            );
+        }
+    }
 }

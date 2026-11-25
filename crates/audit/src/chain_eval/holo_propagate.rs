@@ -705,6 +705,7 @@ pub(crate) fn validate_holo_chain_cofactors(
         construct_residues,
         is_propagated_template,
         HoloValidationFilter::default(),
+        None,
     )
 }
 
@@ -724,6 +725,7 @@ pub(crate) fn validate_holo_chain_cofactors_with_gsh_guard(
             consensus: None,
             gsh_guard,
         },
+        None,
     )
 }
 
@@ -776,11 +778,200 @@ fn partition_and_filter_clusters_for_query(
     clusters
 }
 
+struct BayesianHoloGate<'a> {
+    p3d_opt: Option<&'a pvault_storage::p3d::StructureVaultReader>,
+    query_span: CanonicalDomainSpan,
+    is_primary_apo_exp: bool,
+    consensus_cache: &'a mut AccessionHoloConsensusCache,
+}
+
+fn projection_identity_pct(
+    proj: &AtomConstructProjection,
+    template_slice: &[Residue],
+    construct_residues: &[Residue],
+) -> f32 {
+    let mut aligned = 0u32;
+    let mut identical = 0u32;
+    for (a_idx, &t_res) in template_slice.iter().enumerate() {
+        if let Some(q_idx) = proj.atom_to_construct_usize(a_idx)
+            && let Some(&q_res) = construct_residues.get(q_idx)
+        {
+            aligned = aligned.saturating_add(1);
+            if q_res == t_res {
+                identical = identical.saturating_add(1);
+            }
+        }
+    }
+    if aligned == 0 {
+        return 0.0;
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "aligned and identical are bounded residue counts <= u16::MAX, exact in f32"
+    )]
+    {
+        (identical as f32) * 100.0 / (aligned as f32)
+    }
+}
+
+/// Evaluates each pocket-verified cofactor code through closed-form
+/// [`pvault_core::biophysics::fuse_cofactor_posterior`] strictly AFTER `CheckMyMetal`,
+/// `SpanHoloConsensus`, and `GshRedoxGuard` (`INV-CMM-1`, `INV-W2B-HOLO-CONSENSUS-1`,
+/// `INV-CMM-2`, `INV-CMM-3`), returning the subset whose posterior is not `ConfidentNegative`.
+fn filter_codes_by_bayesian_cofactor_posterior(
+    codes: &[CofactorCode],
+    id_pct: f32,
+    gate: &mut BayesianHoloGate<'_>,
+) -> Vec<CofactorCode> {
+    use pvault_core::biophysics::{
+        BayesianDecisionTier, CheckMyMetalGeometryGrade, CofactorBayesianInput,
+        DecisionCostProfile, ExperimentalApoEvidence, PdbHoloHomologEvidence,
+        fuse_cofactor_posterior,
+    };
+
+    let mut kept: Vec<CofactorCode> = Vec::with_capacity(codes.len());
+    for &code in codes {
+        let (holo_hits, total_entries) = gate.p3d_opt.map_or((1u16, 1u16), |p3d| {
+            gate.consensus_cache
+                .count_group_occupancy_for_span(p3d, gate.query_span, code)
+        });
+        let holo_hit_count = holo_hits.max(1);
+        let apo_hit_count = if total_entries > holo_hit_count {
+            total_entries - holo_hit_count
+        } else {
+            u16::from(gate.is_primary_apo_exp && total_entries == 0)
+        };
+        let apo_id_pct = if apo_hit_count > 0 { 100.0 } else { 0.0 };
+        let posterior = fuse_cofactor_posterior(CofactorBayesianInput {
+            pfam_eb_prior: None,
+            cmm_geometry: CheckMyMetalGeometryGrade::CanonicalVetted,
+            pdb_holo: PdbHoloHomologEvidence {
+                holo_hit_count,
+                max_seq_identity_pct: id_pct,
+            },
+            experimental_apo: ExperimentalApoEvidence {
+                apo_hit_count,
+                max_seq_identity_pct: apo_id_pct,
+            },
+            cost_profile: DecisionCostProfile::LowCostInfoHint,
+        });
+        if posterior.tier != BayesianDecisionTier::ConfidentNegative {
+            kept.push(code);
+        }
+    }
+    kept
+}
+
+fn apply_bayesian_eval_filter(
+    bio_cofactors: &[CofactorCode],
+    profiles: &[ClusterResidueProfile],
+    is_propagated_template: bool,
+    gsh_guard: GshRedoxGuard,
+    id_pct: f32,
+    gate: &mut BayesianHoloGate<'_>,
+    eval: &mut EvaluatedClusterFlags,
+) {
+    if eval.verified_cofactors.is_empty() {
+        return;
+    }
+    let kept = filter_codes_by_bayesian_cofactor_posterior(&eval.verified_cofactors, id_pct, gate);
+    if kept.len() == eval.verified_cofactors.len() {
+        return;
+    }
+    // Re-evaluate cluster flags strictly on the Bayesian-retained subset BEFORE populating
+    // `cofactor_pocket_mask` and `propagated_metal_cys_construct_indices` so partial pruning
+    // never leaks rejected metal pockets or Cys masks.
+    let retained_bio: Vec<CofactorCode> = bio_cofactors
+        .iter()
+        .copied()
+        .filter(|c| {
+            kept.contains(c)
+                || (is_propagated_template
+                    && is_organic_non_heme_cofactor(*c)
+                    && is_nucleoside_or_coenzyme_for_cation_support(*c)
+                    && !is_propagatable_cofactor_class(*c))
+        })
+        .collect();
+    *eval = evaluate_cofactors_against_clusters(
+        &retained_bio,
+        profiles,
+        is_propagated_template,
+        gsh_guard,
+    );
+}
+
+fn populate_no_cluster_organic_cofactors(
+    bio_cofactors: Vec<CofactorCode>,
+    proj: &AtomConstructProjection,
+    template_slice: &[Residue],
+    construct_residues: &[Residue],
+    is_propagated_template: bool,
+    bayesian_gate: Option<&mut BayesianHoloGate<'_>>,
+    out: &mut ValidatedHoloCofactorResult,
+) {
+    if is_propagated_template || !proj.is_identity {
+        return;
+    }
+    let mut organic: Vec<CofactorCode> = bio_cofactors
+        .into_iter()
+        .filter(|&c| is_organic_non_heme_cofactor(c))
+        .collect();
+    organic.dedup();
+    if let Some(gate) = bayesian_gate
+        && !organic.is_empty()
+    {
+        let id_pct = projection_identity_pct(proj, template_slice, construct_residues);
+        organic = filter_codes_by_bayesian_cofactor_posterior(&organic, id_pct, gate);
+    }
+    for code in organic {
+        out.verified_cofactors.push(code);
+        push_verified_cofactor_span(&mut out.verified_cofactor_spans, code, None);
+    }
+}
+
+fn evaluate_holo_clusters_with_optional_bayesian_gate(
+    bio_cofactors: &[CofactorCode],
+    clusters: &[Vec<usize>],
+    prof_inp: &ClusterProfileInput<'_>,
+    is_propagated_template: bool,
+    gsh_guard: GshRedoxGuard,
+    bayesian_gate: Option<&mut BayesianHoloGate<'_>>,
+) -> EvaluatedClusterFlags {
+    let profiles: Vec<ClusterResidueProfile> = clusters
+        .iter()
+        .map(|cl| evaluate_cluster_profile(cl, prof_inp))
+        .collect();
+    let mut eval = evaluate_cofactors_against_clusters(
+        bio_cofactors,
+        &profiles,
+        is_propagated_template,
+        gsh_guard,
+    );
+    if let Some(gate) = bayesian_gate {
+        let id_pct = projection_identity_pct(
+            prof_inp.proj,
+            prof_inp.template_residues,
+            prof_inp.construct_residues,
+        );
+        apply_bayesian_eval_filter(
+            bio_cofactors,
+            &profiles,
+            is_propagated_template,
+            gsh_guard,
+            id_pct,
+            gate,
+            &mut eval,
+        );
+    }
+    eval
+}
+
 fn validate_holo_chain_cofactors_filtered(
     holo_ctx: &PrecomputedCluster3d,
     construct_residues: &[Residue],
     is_propagated_template: bool,
     filter: HoloValidationFilter<'_>,
+    bayesian_gate: Option<&mut BayesianHoloGate<'_>>,
 ) -> ValidatedHoloCofactorResult {
     let mut out = ValidatedHoloCofactorResult {
         verified_cofactors: Vec::new(),
@@ -806,14 +997,15 @@ fn validate_holo_chain_cofactors_filtered(
     );
     let clusters = partition_and_filter_clusters_for_query(holo_ctx, &proj);
     if clusters.is_empty() {
-        if !is_propagated_template && proj.is_identity {
-            for code in bio_cofactors {
-                if is_organic_non_heme_cofactor(code) && !out.verified_cofactors.contains(&code) {
-                    out.verified_cofactors.push(code);
-                    push_verified_cofactor_span(&mut out.verified_cofactor_spans, code, None);
-                }
-            }
-        }
+        populate_no_cluster_organic_cofactors(
+            bio_cofactors,
+            &proj,
+            template_slice,
+            construct_residues,
+            is_propagated_template,
+            bayesian_gate,
+            &mut out,
+        );
         return out;
     }
 
@@ -839,15 +1031,13 @@ fn validate_holo_chain_cofactors_filtered(
         proj: &proj,
         compute_alkaline_burial,
     };
-    let profiles: Vec<ClusterResidueProfile> = clusters
-        .iter()
-        .map(|cl| evaluate_cluster_profile(cl, &prof_inp))
-        .collect();
-    let eval = evaluate_cofactors_against_clusters(
+    let eval = evaluate_holo_clusters_with_optional_bayesian_gate(
         &bio_cofactors,
-        &profiles,
+        &clusters,
+        &prof_inp,
         is_propagated_template,
         filter.gsh_guard,
+        bayesian_gate,
     );
     let mut validated_contact_positions_0b = collect_validated_pocket_and_metal_contacts(
         &clusters,
@@ -1577,6 +1767,52 @@ impl AccessionHoloConsensusCache {
         SpanHoloConsensus::KeyDecisions(decisions)
     }
 
+    /// Counts `(holo_hit_count, total_covering_entries)` across domain-covering experimental PDB
+    /// entries for ANY biological cofactor `code` via zero-`.p3d.pack` `SoA` scans, keyed by
+    /// `canonical_group_from_ccd(code)` (falling back to exact `CofactorCode` equality).
+    pub(crate) fn count_group_occupancy_for_span(
+        &mut self,
+        p3d: &pvault_storage::p3d::StructureVaultReader,
+        query_span: CanonicalDomainSpan,
+        code: CofactorCode,
+    ) -> (u16, u16) {
+        let total = self.distinct_entry_count_for_span(p3d, query_span);
+        if total == 0 {
+            return (0, 0);
+        }
+        let target_group = canonical_group_from_ccd(code);
+        let soa = p3d.index_view().soa_3d();
+        let mut matched_entries = 0usize;
+        let mut last_matched_entry: Option<ExperimentalEntryKey> = None;
+        if let Some(recs) = self.records.as_deref() {
+            for rec in recs {
+                if !rec.span.covers_queried_span(query_span)
+                    || last_matched_entry == Some(rec.entry_key)
+                {
+                    continue;
+                }
+                let has_match =
+                    soa.chain_cofactors(rec.cid.get() as usize)
+                        .into_iter()
+                        .any(|cand| {
+                            if let Some(g) = target_group {
+                                canonical_group_from_ccd(cand) == Some(g)
+                            } else {
+                                cand == code
+                            }
+                        });
+                if has_match {
+                    matched_entries += 1;
+                    last_matched_entry = Some(rec.entry_key);
+                }
+            }
+        }
+        (
+            u16::try_from(matched_entries).unwrap_or(u16::MAX),
+            u16::try_from(total).unwrap_or(u16::MAX),
+        )
+    }
+
     fn consensus_for_bound_cofactors(
         &mut self,
         p3d: &pvault_storage::p3d::StructureVaultReader,
@@ -1813,6 +2049,7 @@ pub(crate) fn accept_propagated_holo_candidate(
         is_primary_apo_exp,
         None,
         GshRedoxGuard::default(),
+        None,
         seen_metal_pdb4s,
     )
 }
@@ -1823,6 +2060,7 @@ fn accept_propagated_holo_candidate_with_consensus(
     is_primary_apo_exp: bool,
     consensus: Option<&SpanHoloConsensus>,
     gsh_guard: GshRedoxGuard,
+    mut bayesian_gate: Option<&mut BayesianHoloGate<'_>>,
     seen_metal_pdb4s: &mut Vec<(CofactorCode, [u8; 4])>,
 ) -> Option<ValidatedHoloCofactorResult> {
     let propagated = validate_holo_chain_cofactors_filtered(
@@ -1834,6 +2072,7 @@ fn accept_propagated_holo_candidate_with_consensus(
             consensus,
             gsh_guard,
         },
+        bayesian_gate.as_deref_mut(),
     );
     if propagated.verified_cofactors.is_empty() {
         return None;
@@ -1866,6 +2105,7 @@ fn accept_propagated_holo_candidate_with_consensus(
                 consensus,
                 gsh_guard,
             },
+            bayesian_gate,
         );
         return (!filtered.verified_cofactors.is_empty()).then_some(filtered);
     }
@@ -1993,12 +2233,19 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 &holo_ctx.resolved_3d.bound_cofactors,
                 ctx.redox_ctx,
             );
+            let mut bayesian_gate = BayesianHoloGate {
+                p3d_opt: Some(ctx.p3d),
+                query_span: post_span,
+                is_primary_apo_exp: ctx.is_primary_apo_exp,
+                consensus_cache,
+            };
             if let Some(res) = accept_propagated_holo_candidate_with_consensus(
                 &holo_ctx,
                 ctx.construct_residues,
                 ctx.is_primary_apo_exp,
                 cons_opt.as_ref(),
                 gsh_guard,
+                Some(&mut bayesian_gate),
                 seen_metal_pdb4s,
             ) {
                 return Some(res);
@@ -2039,12 +2286,19 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 &holo_ctx.resolved_3d.bound_cofactors,
                 ctx.redox_ctx,
             );
+            let mut bayesian_gate = BayesianHoloGate {
+                p3d_opt: Some(ctx.p3d),
+                query_span: post_span,
+                is_primary_apo_exp: ctx.is_primary_apo_exp,
+                consensus_cache,
+            };
             if let Some(res) = accept_propagated_holo_candidate_with_consensus(
                 &holo_ctx,
                 ctx.construct_residues,
                 ctx.is_primary_apo_exp,
                 cons_opt.as_ref(),
                 gsh_guard,
+                Some(&mut bayesian_gate),
                 seen_metal_pdb4s,
             ) {
                 return Some(res);
@@ -2075,6 +2329,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             &p3d_ctx.resolved_3d.bound_cofactors,
             redox_ctx,
         );
+        let mut bayesian_gate = BayesianHoloGate {
+            p3d_opt,
+            query_span: direct_span,
+            is_primary_apo_exp: false,
+            consensus_cache,
+        };
         validate_holo_chain_cofactors_filtered(
             p3d_ctx,
             construct_residues,
@@ -2084,6 +2344,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 consensus: direct_cons.as_ref(),
                 gsh_guard,
             },
+            Some(&mut bayesian_gate),
         )
     }
 
@@ -2551,5 +2812,72 @@ pub(crate) fn annotation_from_cofactor_hint(
         verified_3d: provenance.is_verified_3d(),
         binding_span: None,
         chain_ids: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod commit6_bayesian_holo_gate_tests {
+    use super::*;
+
+    #[test]
+    fn partial_bayesian_pruning_clears_rejected_metal_cluster_and_preserves_retained_pocket() {
+        // Two spatial clusters: cluster 0 = HEM (retained), cluster 1 = ZN (pruned under
+        // low-identity apo-refuted gate). Re-evaluating cluster flags strictly on the retained
+        // subset must clear cluster 1's `validated_cluster_flags` and `validated_metal_cluster_flags`
+        // so neither `cofactor_pocket_mask` nor `propagated_metal_cys_construct_indices` leaks ZN.
+        let hem = CofactorCode::from_ascii_const(b"HEM");
+        let zn = CofactorCode::from_ascii_const(b"ZN");
+        let bio_cofactors = [hem, zn];
+
+        let hem_profile = ClusterResidueProfile {
+            template_cluster_size: 4,
+            metal_summary: pvault_3d::MetalShellGeometrySummary::default(),
+            query_heme_axials: 1,
+            mapped_count: 4,
+            exact_query_matches: 4,
+            has_pocket_gtpase_motif: false,
+            has_unpaired_template_cys: false,
+            binding_span: pvault_core::types::ConstructSpan1::from_raw_1based(10, 40),
+        };
+        let zn_profile = ClusterResidueProfile {
+            template_cluster_size: 4,
+            metal_summary: pvault_3d::MetalShellGeometrySummary {
+                template_transition_donors: 4,
+                query_transition_donors: 4,
+                template_soft_ch_donors: 4,
+                query_soft_ch_donors: 4,
+                compact_shells: pvault_3d::CompactShellFlags::EMPTY.with_transition(true),
+                ..pvault_3d::MetalShellGeometrySummary::default()
+            },
+            query_heme_axials: 0,
+            mapped_count: 4,
+            exact_query_matches: 4,
+            has_pocket_gtpase_motif: false,
+            has_unpaired_template_cys: true,
+            binding_span: pvault_core::types::ConstructSpan1::from_raw_1based(80, 100),
+        };
+        let profiles = [hem_profile, zn_profile];
+        let mut eval = evaluate_cofactors_against_clusters(
+            &bio_cofactors,
+            &profiles,
+            true,
+            GshRedoxGuard::default(),
+        );
+        assert_eq!(eval.verified_cofactors, vec![hem, zn]);
+        assert_eq!(eval.validated_cluster_flags, vec![true, true]);
+        assert_eq!(eval.validated_metal_cluster_flags, vec![false, true]);
+
+        // Re-run on retained subset `[hem]` (simulating Bayesian pruning of `zn`):
+        let retained_only =
+            evaluate_cofactors_against_clusters(&[hem], &profiles, true, GshRedoxGuard::default());
+        assert_eq!(retained_only.verified_cofactors, vec![hem]);
+        assert_eq!(retained_only.validated_cluster_flags, vec![true, false]);
+        assert_eq!(
+            retained_only.validated_metal_cluster_flags,
+            vec![false, false]
+        );
+        eval = retained_only;
+        assert_eq!(eval.verified_cofactor_spans.len(), 1);
+        assert_eq!(eval.verified_cofactor_spans[0].code, hem);
     }
 }

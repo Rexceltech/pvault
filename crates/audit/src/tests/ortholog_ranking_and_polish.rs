@@ -204,10 +204,12 @@ fn vault_ortholog_pipeline_rejects_non_improving_wt_scores_indel_query_id_and_su
         "SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE must be suppressed when backup_orthologs is empty"
     );
 
-    // Indel-shifted improving ortholog (2-aa N-term insertion + 2 Cys -> Ser mutations)
-    // Query != centroid; centroid still has 2 Cys (non-improving -> rejected!), indel ortholog has 0 Cys -> #1!
-    let wt_cys = "MKTAYICKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKCLPDGQFEVVHS";
-    let cent_worse = "MKTAYICKQRQISFVKSHFSRQLEERLGLILVLAPILSRVGDGTQDNLSGAEKAVQVKVKCLPDGQFEVVHS";
+    // Indel-shifted improving ortholog (2-aa N-term insertion + 2 Cys -> Ser mutations) on a
+    // construct carrying an active pH 7.4 isoelectric precipitation liability (warranting rescue
+    // under INV-S3A-ORTHOLOG-GATE-6). Query != centroid; centroid still has 2 Cys (non-improving
+    // -> rejected!), indel ortholog has 0 Cys -> #1!
+    let wt_cys = "MKTAYICKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEEAVQVKVKCLPDGQFEVVHS";
+    let cent_worse = "MKTAYICKQRQISFVKSHFSRQLEERLGLILVLAPILSRVGDGTQDNLSGAEEAVQVKVKCLPDGQFEVVHS";
     let indel_better_core = wt_cys.replace('C', "S");
     let sto_indel = format!(
         "# STOCKHOLM 1.0\n#=GF ID IndelFam\n\
@@ -340,10 +342,11 @@ fn build_strain_normalized_heteromer_service(
 #[test]
 fn heteromer_strain_normalized_paired_species_boost_and_interface_caution() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    // Chain A (2 Cys) has 26 non-paired 0-Cys super-hydrophilic decoys (TaxID=9606) PLUS
-    // 1 strain-level (TaxID=83333 -> species 562) 1-Cys improving ortholog at slot #28 (past 24 decode cap!).
-    // Chain B has a member in species 562 ONLY -> paired_tax_ids = [562]!
-    let chain_a = "MKTAYICKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKCLPDGQFEVVHS";
+    // Chain A (2 Cys + pH 7.4 precipitation liability) has 26 non-paired 0-Cys super-hydrophilic
+    // decoys (TaxID=9606) PLUS 1 strain-level (TaxID=83333 -> species 562) 1-Cys improving
+    // ortholog at slot #28 (past 24 decode cap!). Chain B has a member in species 562 ONLY ->
+    // paired_tax_ids = [562]!
+    let chain_a = "MKTAYICKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEEAVQVKVKCLPDGQFEVVHS";
     let chain_b = "MDGSGTGSRSGVESLPITFLLPHEKAAKPLDLKLPNLKLRIVAIKILNRRKIKNMEMEEKVRREIKILRLFM";
     let svc = build_strain_normalized_heteromer_service(tmp.path(), chain_a, chain_b);
 

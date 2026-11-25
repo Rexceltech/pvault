@@ -50,21 +50,31 @@ fn append_truncated_globular_domain_diagnostic(
     }
 }
 
+/// Cohesive borrowed context for 3D surface and 1D cysteine redox diagnostic formatting.
+pub(super) struct SurfaceAndCysDiagCtx<'a> {
+    pub(super) surface_cys_eval: &'a SurfaceCysEval,
+    pub(super) domain_completeness: DomainCompleteness,
+    pub(super) intent: ConstructCompartmentIntent,
+    pub(super) biology: ChainBiologyClass,
+    pub(super) post_sp_cys_count: u16,
+    pub(super) one_d_ctx: super::OneDDiagnosticsContext,
+}
+
 pub(super) fn append_chain_surface_and_cys_diagnostics(
     chain: &ChainViabilityDto,
-    surface_cys_eval: &SurfaceCysEval,
-    domain_completeness: DomainCompleteness,
-    intent: ConstructCompartmentIntent,
-    post_sp_cys_count: u16,
+    ctx: &SurfaceAndCysDiagCtx<'_>,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
-    append_truncated_globular_domain_diagnostic(chain, domain_completeness, out);
-    match surface_cys_eval {
+    let intent = ctx.intent;
+    let post_sp_cys_count = ctx.post_sp_cys_count;
+    append_truncated_globular_domain_diagnostic(chain, ctx.domain_completeness, out);
+    match ctx.surface_cys_eval {
         SurfaceCysEval::Audited { .. } => {
             append_chain_3d_surface_diagnostics(
                 chain,
-                surface_cys_eval,
+                ctx.surface_cys_eval,
                 intent,
+                ctx.biology,
                 post_sp_cys_count,
                 out,
             );
@@ -129,7 +139,7 @@ pub(super) fn append_chain_surface_and_cys_diagnostics(
                 "Identify and mutate the unpaired free cysteine to Ser/Ala to prevent intermolecular dimerization.",
             ),
         );
-    } else {
+    } else if super::LowComplexityEntropyEvidence::resolve(chain, ctx.one_d_ctx).is_none() {
         let effective_cys = if intent == ConstructCompartmentIntent::Secreted {
             post_sp_cys_count
         } else {
@@ -168,8 +178,45 @@ fn format_free_cys_preview(
     }
 }
 
+/// Closed 1-byte one-click action policy for `DISULFIDE_IN_CYTOSOLIC` (`INV-S3A-CYTO-SS-ACTION-7`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum DisulfideCytosolicActionPolicy {
+    SwitchToMembrane = 1,
+    SuppressActionMembraneOrOmp = 2,
+    SuppressActionCytosolicAuthority = 3,
+    SwitchToSecreted = 4,
+}
+
+const _: () = assert!(core::mem::size_of::<DisulfideCytosolicActionPolicy>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<DisulfideCytosolicActionPolicy>>() == 1);
+
+impl DisulfideCytosolicActionPolicy {
+    fn classify(chain: &ChainViabilityDto, biology: ChainBiologyClass) -> Self {
+        if chain.tm_helices >= 2 {
+            return Self::SwitchToMembrane;
+        }
+        if chain.tm_helices == 1 || biology.topology.is_outer_membrane_beta_barrel() {
+            return Self::SuppressActionMembraneOrOmp;
+        }
+        let has_cytosolic_only_authority = !biology.signal_peptide.is_active()
+            && (crate::linkers_orthologs::is_pure_cytoplasm_compartment_hint(
+                &chain.compartment_hints,
+            ) || matches!(
+                crate::multimer::classify_chain_conflict_compartment(chain),
+                crate::multimer::ChainConflictCompartment::PureIntracellular
+            ));
+        if has_cytosolic_only_authority {
+            Self::SuppressActionCytosolicAuthority
+        } else {
+            Self::SwitchToSecreted
+        }
+    }
+}
+
 fn append_disulfide_in_cytosolic_diagnostic(
     chain: &ChainViabilityDto,
+    biology: ChainBiologyClass,
     surf: Option<&ChainSurfaceAuditDto>,
     structural_ss: usize,
     interchain_ss_cys: usize,
@@ -217,31 +264,37 @@ fn append_disulfide_in_cytosolic_diagnostic(
             "{interchain_ss_cys} inter-chain covalent disulfide-bonded cysteine(s) detected in 3D co-complex under reducing Cytosolic intent; inter-chain disulfides will not oxidize in standard E. coli cytoplasm (trxB+/gor+)."
         )
     };
-    // INV-W2A-MULTIPASS-HINT-HYGIENE-5: multi-pass integral membrane proteins cannot be
-    // expressed as soluble secreted proteins; avoid contradictory `switch_intent -> secreted`.
-    let (remediation, switch_target) = if chain.tm_helices >= 2 {
-        (
+    let (remediation, action) = match DisulfideCytosolicActionPolicy::classify(chain, biology) {
+        DisulfideCytosolicActionPolicy::SwitchToMembrane => (
             "Switch compartment intent to Membrane (eukaryotic/oxidizing membrane expression in detergent/nanodisc) rather than reducing E. coli cytoplasm.",
-            "membrane",
-        )
-    } else {
-        (
+            Some((DiagnosticActionKind::SwitchIntent, "membrane")),
+        ),
+        DisulfideCytosolicActionPolicy::SuppressActionMembraneOrOmp => (
+            "Express in an oxidizing cytoplasm strain (SHuffle T7 / Origami trxB-/gor- or CyDisCo) or switch compartment intent to Membrane (detergent/liposome refolding or native membrane expression).",
+            None,
+        ),
+        DisulfideCytosolicActionPolicy::SuppressActionCytosolicAuthority => (
+            "Express in an oxidizing cytoplasm strain (SHuffle T7 / Origami trxB-/gor- or CyDisCo co-expression) to form native cytosolic disulfides without mistargeting this intracellular enzyme to the secretory pathway.",
+            None,
+        ),
+        DisulfideCytosolicActionPolicy::SwitchToSecreted => (
             "Express in an oxidizing cytoplasm strain (SHuffle / Origami trxB-/gor-) or switch compartment intent to Secreted.",
-            "secreted",
-        )
+            Some((DiagnosticActionKind::SwitchIntent, "secreted")),
+        ),
     };
-    out.push(
-        ConstructDiagnosticItemDto::for_chain(
-            chain,
-            ConstructDiagnosticSeverity::Warning,
-            ConstructDiagnosticCategory::SurfaceAndDisulfide,
-            span,
-            AuditDiagnosticCode::DisulfideInCytosolic,
-            message,
-        )
-        .with_remediation(remediation)
-        .with_action(DiagnosticActionKind::SwitchIntent, switch_target),
-    );
+    let mut item = ConstructDiagnosticItemDto::for_chain(
+        chain,
+        ConstructDiagnosticSeverity::Warning,
+        ConstructDiagnosticCategory::SurfaceAndDisulfide,
+        span,
+        AuditDiagnosticCode::DisulfideInCytosolic,
+        message,
+    )
+    .with_remediation(remediation);
+    if let Some((kind, payload)) = action {
+        item = item.with_action(kind, payload);
+    }
+    out.push(item);
 }
 
 fn format_catalytic_cxxc_note(
@@ -468,6 +521,7 @@ fn append_chain_3d_surface_diagnostics(
     chain: &ChainViabilityDto,
     surface_cys_eval: &SurfaceCysEval,
     intent: ConstructCompartmentIntent,
+    biology: ChainBiologyClass,
     post_sp_cys_count: u16,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
@@ -510,6 +564,7 @@ fn append_chain_3d_surface_diagnostics(
     if *disulfide_in_cytosolic_actionable {
         append_disulfide_in_cytosolic_diagnostic(
             chain,
+            biology,
             chain.surface_audit.as_ref(),
             structural_ss,
             interchain_ss_cys,
@@ -584,9 +639,12 @@ pub(crate) enum OrthologComplexContext {
 
 pub(super) struct EvolutionaryDiagnosticsCtx<'a> {
     pub(super) vault_name: Option<&'a str>,
+    pub(super) intent: ConstructCompartmentIntent,
     pub(super) execution_mode: ChainAuditExecutionMode,
     pub(super) ortholog_ctx: OrthologComplexContext,
     pub(super) biology: ChainBiologyClass,
+    pub(super) mature_post_sp_gravy: Option<f32>,
+    pub(super) surface_cys_eval: &'a SurfaceCysEval,
     pub(super) clade_outcome: &'a CladeEvalOutcome,
     pub(super) mpnn_3d_fitness_outcome: Option<&'a FitnessEvalOutcome>,
     pub(super) domain_completeness: DomainCompleteness,
@@ -938,7 +996,7 @@ pub(super) fn append_chain_evolutionary_diagnostics(
         );
     }
     append_rescue_track_diagnostics(chain, ctx, out);
-    append_backup_ortholog_diagnostic(chain, ctx.biology, ctx.ortholog_ctx, out);
+    append_backup_ortholog_diagnostic(chain, ctx, out);
 }
 
 /// Returns `true` when `vault_name` already targets `uniref30_2601` (ignoring whitespace,
@@ -994,7 +1052,7 @@ fn append_destabilizing_fitness_warning(
         "Clade-referenced"
     };
     let score_clause = if summary.delta_e_total.is_finite() && summary.delta_e_total < -1.0 {
-        format!("ΔE = {:+.2} < -1.0", summary.delta_e_total)
+        format!("ΔE = {:+.2} < -1.00", summary.delta_e_total)
     } else {
         format!(
             "ΔE = {:+.2}, ultraconserved site/deletion defect",
@@ -1257,18 +1315,96 @@ fn append_rescue_track_diagnostics(
     }
 }
 
+/// Single-source-of-truth defect gate for emitting `SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE`
+/// (`INV-S3A-ORTHOLOG-GATE-6`): suppresses unsolicited ortholog-swap noise on already-passing
+/// soluble constructs, healthy integral membrane proteins, and healthy `Membrane`-intent OMP
+/// $\beta$-barrels (`OmpF`), while preserving rescue recommendations whenever an active
+/// expression, solubility, TM, aggregation, redox, buffer, or high-liability defect is present.
+fn chain_warrants_ortholog_rescue(
+    chain: &ChainViabilityDto,
+    ctx: &EvolutionaryDiagnosticsCtx<'_>,
+    existing_diags: &[ConstructDiagnosticItemDto],
+) -> bool {
+    let intent = ctx.intent;
+    let is_omp = ctx.biology.topology.is_outer_membrane_beta_barrel();
+    if intent != ConstructCompartmentIntent::Membrane && (chain.tm_helices > 0 || is_omp) {
+        return true;
+    }
+    if chain
+        .protein_sol_score
+        .is_some_and(|s| s.is_finite() && s < pvault_core::biophysics::PROTEIN_SOL_POP_AVG_SCALED)
+        || chain.longest_idr >= 50
+    {
+        return true;
+    }
+    if intent != ConstructCompartmentIntent::Membrane {
+        let eval_gravy = if intent == ConstructCompartmentIntent::Secreted {
+            ctx.mature_post_sp_gravy.or(chain.gravy)
+        } else {
+            chain.gravy
+        };
+        if eval_gravy.is_some_and(|g| g.is_finite() && g >= 0.10) {
+            return true;
+        }
+    }
+    if chain
+        .buffer_audit
+        .as_ref()
+        .is_some_and(|b| b.in_precipitation_zone)
+    {
+        return true;
+    }
+    let has_cys_defect = match ctx.surface_cys_eval {
+        SurfaceCysEval::Audited {
+            actionable_exposed_free_cys_total_count,
+            ..
+        } => *actionable_exposed_free_cys_total_count > 0,
+        SurfaceCysEval::Skipped => {
+            intent == ConstructCompartmentIntent::Cytosolic && chain.cys_count >= 8
+        }
+    };
+    if has_cys_defect {
+        return true;
+    }
+    if intent != ConstructCompartmentIntent::Membrane
+        && !is_omp
+        && chain.surface_audit.as_ref().is_some_and(|s| {
+            s.max_sap_8a.is_finite() && s.max_sap_8a >= pvault_3d::SAP_8A_PATCH_THRESHOLD
+        })
+    {
+        return true;
+    }
+    existing_diags.iter().any(|d| {
+        matches!(
+            d.severity,
+            ConstructDiagnosticSeverity::Warning | ConstructDiagnosticSeverity::Error
+        ) && matches!(
+            d.category,
+            ConstructDiagnosticCategory::TopologyAndIntent
+                | ConstructDiagnosticCategory::BufferAndIsoelectric
+                | ConstructDiagnosticCategory::SurfaceAndDisulfide
+                | ConstructDiagnosticCategory::ChemicalLiability
+                | ConstructDiagnosticCategory::EvolutionaryEpistasis
+        )
+    })
+}
+
 fn append_backup_ortholog_diagnostic(
     chain: &ChainViabilityDto,
-    biology: ChainBiologyClass,
-    ortholog_ctx: OrthologComplexContext,
+    ctx: &EvolutionaryDiagnosticsCtx<'_>,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
+    let biology = ctx.biology;
+    let ortholog_ctx = ctx.ortholog_ctx;
     if biology.antibody_ig_v {
         return;
     }
     let Some(top_orth) = chain.backup_orthologs.first() else {
         return;
     };
+    if !chain_warrants_ortholog_rescue(chain, ctx, out) {
+        return;
+    }
     let id_clause = top_orth
         .pct_id_to_query
         .map_or_else(String::new, |qid| format!(", {qid}% query id"));
@@ -1388,12 +1524,18 @@ pub(crate) fn append_novelty_diagnostics(
                 )
             });
             let kind = top_pdb.as_ref().map(|_| DiagnosticActionKind::OpenPdb);
+            // RW-14 (`INV-S3A-RW14-POLISH-9`): display `min..max%` query coverage when multi-chain
+            // homolog assembly subunits span different coverage fractions (e.g., `CDK2+CCNA2`).
+            let message = format_homolog_complex_coverage_range_note(
+                novelty_note,
+                shared_pdb_assemblies.first(),
+            );
             diagnostics.push(
                 ConstructDiagnosticItemDto::for_complex(
                     ConstructDiagnosticSeverity::Info,
                     ConstructDiagnosticCategory::StructuralNovelty,
                     AuditDiagnosticCode::PdbHomologTemplateAvailable,
-                    novelty_note.to_owned(),
+                    message,
                 )
                 .with_opt_remediation(rem)
                 .with_opt_action(kind, top_pdb),
@@ -1408,6 +1550,36 @@ pub(crate) fn append_novelty_diagnostics(
             ));
         }
         ConstructNoveltyStatus::None => {}
+    }
+}
+
+fn format_homolog_complex_coverage_range_note(
+    novelty_note: &str,
+    top_assembly: Option<&SharedPdbAssemblyDto>,
+) -> String {
+    let Some(top) = top_assembly.filter(|a| a.subunit_mappings.len() >= 2) else {
+        return novelty_note.to_owned();
+    };
+    let min_cov = top
+        .subunit_mappings
+        .iter()
+        .map(|m| m.cov_query)
+        .min()
+        .unwrap_or(top.max_cov_query);
+    let max_cov = top
+        .subunit_mappings
+        .iter()
+        .map(|m| m.cov_query)
+        .max()
+        .unwrap_or(top.max_cov_query);
+    if min_cov >= max_cov {
+        return novelty_note.to_owned();
+    }
+    let needle = format!("{}% query coverage", top.max_cov_query);
+    if novelty_note.contains(&needle) {
+        novelty_note.replacen(&needle, &format!("{min_cov}..{max_cov}% query coverage"), 1)
+    } else {
+        novelty_note.to_owned()
     }
 }
 
@@ -1540,7 +1712,9 @@ pub(crate) fn collapse_uniform_opt_out_skipped_diagnostics(
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_stub_chain;
     use super::*;
+    use crate::chain_eval::{ChainTopologyClass, ResolvedSignalPeptide};
 
     #[test]
     fn outer_membrane_beta_barrel_pross_abstention_formats_scientific_copy() {
@@ -1552,6 +1726,140 @@ mod tests {
                 && msg.contains("β-barrel")
                 && msg.contains("lipid-facing"),
             "unexpected OMP PROSS abstention copy: {msg}"
+        );
+    }
+
+    #[test]
+    fn disulfide_in_cytosolic_action_policy_suppresses_secreted_switch_on_omp_tm_and_cytosolic_authority()
+     {
+        let omp_bio = ChainBiologyClass {
+            topology: ChainTopologyClass::OuterMembraneBetaBarrel,
+            signal_peptide: ResolvedSignalPeptide::None,
+            antibody_ig_v: false,
+        };
+        let soluble_bio = ChainBiologyClass {
+            topology: ChainTopologyClass::Globular,
+            signal_peptide: ResolvedSignalPeptide::None,
+            antibody_ig_v: false,
+        };
+        let mut ompa = test_stub_chain(1, "OmpA", 346);
+        assert_eq!(
+            DisulfideCytosolicActionPolicy::classify(&ompa, omp_bio),
+            DisulfideCytosolicActionPolicy::SuppressActionMembraneOrOmp
+        );
+
+        let mut tm_chain = test_stub_chain(2, "SingleTM", 200);
+        tm_chain.tm_helices = 1;
+        assert_eq!(
+            DisulfideCytosolicActionPolicy::classify(&tm_chain, soluble_bio),
+            DisulfideCytosolicActionPolicy::SuppressActionMembraneOrOmp
+        );
+
+        let mut sod1 = test_stub_chain(3, "SOD1", 154);
+        sod1.compartment_hints = vec!["cytoplasm".to_owned()];
+        assert_eq!(
+            DisulfideCytosolicActionPolicy::classify(&sod1, soluble_bio),
+            DisulfideCytosolicActionPolicy::SuppressActionCytosolicAuthority
+        );
+
+        ompa.compartment_hints = vec!["secreted".to_owned()];
+        assert_eq!(
+            DisulfideCytosolicActionPolicy::classify(&ompa, soluble_bio),
+            DisulfideCytosolicActionPolicy::SwitchToSecreted
+        );
+    }
+
+    #[test]
+    fn ortholog_rescue_gate_suppresses_healthy_soluble_and_omp_but_triggers_on_defects() {
+        let omp_bio = ChainBiologyClass {
+            topology: ChainTopologyClass::OuterMembraneBetaBarrel,
+            signal_peptide: ResolvedSignalPeptide::None,
+            antibody_ig_v: false,
+        };
+        let soluble_bio = ChainBiologyClass {
+            topology: ChainTopologyClass::Globular,
+            signal_peptide: ResolvedSignalPeptide::None,
+            antibody_ig_v: false,
+        };
+        let clade = CladeEvalOutcome::NoCluster;
+        let pross = RescueTrackOutcome::NotRequested;
+        let serp = RescueTrackOutcome::NotRequested;
+        let cys_skipped = SurfaceCysEval::Skipped;
+        let make_ctx = |intent, biology| EvolutionaryDiagnosticsCtx {
+            vault_name: None,
+            intent,
+            execution_mode: ChainAuditExecutionMode::FullProtein,
+            ortholog_ctx: OrthologComplexContext::MonomerOrHomomer,
+            biology,
+            mature_post_sp_gravy: None,
+            surface_cys_eval: &cys_skipped,
+            clade_outcome: &clade,
+            mpnn_3d_fitness_outcome: None,
+            domain_completeness: DomainCompleteness::NotApplicable,
+            pross_outcome: &pross,
+            serp_outcome: &serp,
+            has_batch_construct_seqs: false,
+            has_dms_span: false,
+        };
+
+        let mut healthy_soluble = test_stub_chain(1, "GFP", 238);
+        healthy_soluble.cys_count = 2;
+        healthy_soluble.gravy = Some(-0.45);
+        healthy_soluble.protein_sol_score = Some(0.62);
+        let cyto_ctx = make_ctx(ConstructCompartmentIntent::Cytosolic, soluble_bio);
+        assert!(!chain_warrants_ortholog_rescue(
+            &healthy_soluble,
+            &cyto_ctx,
+            &[]
+        ));
+
+        // Healthy Membrane OMP β-barrel with lipid-facing SAP=1.80 is exempt
+        let mut healthy_omp = test_stub_chain(2, "OmpF", 362);
+        healthy_omp.gravy = Some(-0.20);
+        healthy_omp.surface_audit = Some(crate::dto::ChainSurfaceAuditDto {
+            max_sap_8a: 1.80,
+            ..crate::dto::ChainSurfaceAuditDto::default()
+        });
+        let omp_ctx = make_ctx(ConstructCompartmentIntent::Membrane, omp_bio);
+        assert!(!chain_warrants_ortholog_rescue(&healthy_omp, &omp_ctx, &[]));
+
+        // Defective soluble chain with low Protein-Sol score warrants ortholog rescue
+        let mut insoluble = healthy_soluble;
+        insoluble.protein_sol_score = Some(0.30);
+        assert!(chain_warrants_ortholog_rescue(&insoluble, &cyto_ctx, &[]));
+    }
+
+    #[test]
+    fn homolog_complex_coverage_range_formats_min_max_when_chains_differ() {
+        let asm = SharedPdbAssemblyDto {
+            pdb_id: "1FIN".to_owned(),
+            subunit_mappings: vec![
+                crate::dto::PdbSubunitMappingDto {
+                    query_chain_id: 1,
+                    pdb_chain: "A".to_owned(),
+                    template_accession: "1FIN_A".to_owned(),
+                    pct_id_1d: 99,
+                    cov_query: 100,
+                    tm_score: 0.98,
+                },
+                crate::dto::PdbSubunitMappingDto {
+                    query_chain_id: 2,
+                    pdb_chain: "B".to_owned(),
+                    template_accession: "1FIN_B".to_owned(),
+                    pct_id_1d: 99,
+                    cov_query: 60,
+                    tm_score: 0.96,
+                },
+            ],
+            max_pct_id_1d: 99,
+            max_cov_query: 100,
+            max_tm_score: 0.98,
+        };
+        let note = "Homologous experimental PDB complex 1FIN spans 2/2 chains (99% max id, 100% query coverage).";
+        let formatted = format_homolog_complex_coverage_range_note(note, Some(&asm));
+        assert!(
+            formatted.contains("60..100% query coverage"),
+            "Expected min..max coverage range, got: {formatted}"
         );
     }
 }

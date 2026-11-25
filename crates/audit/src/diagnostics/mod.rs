@@ -28,8 +28,8 @@ use complex_buffer::ComplexBufferOutcome;
 use one_d_and_topology::{
     append_chain_buffer_and_chemical_diagnostics, append_chain_cleavage_tag_diagnostics,
     append_chain_disorder_and_gravy_diagnostics, append_chain_linker_diagnostics,
-    append_chain_nterm_and_cap_diagnostics, append_chain_selenocysteine_diagnostic,
-    append_chain_signal_and_tm_diagnostics,
+    append_chain_nterm_and_cap_diagnostics, append_chain_pyrrolysine_diagnostic,
+    append_chain_selenocysteine_diagnostic, append_chain_signal_and_tm_diagnostics,
 };
 use pvault_core::biophysics::{
     ConstructCompartmentIntent, ConstructDiagnosticCategory, ConstructDiagnosticSeverity,
@@ -37,9 +37,58 @@ use pvault_core::biophysics::{
 };
 use pvault_core::types::{Construct, ConstructPos1, ConstructSpan1, FrameMaskRef};
 use surface_and_evolution::{
-    EvolutionaryDiagnosticsCtx, append_chain_evolutionary_diagnostics,
+    EvolutionaryDiagnosticsCtx, SurfaceAndCysDiagCtx, append_chain_evolutionary_diagnostics,
     append_chain_surface_and_cys_diagnostics,
 };
+
+/// Closed low-complexity Wootton–Federhen (1993) Shannon-entropy applicability evidence
+/// (`H < 0.50 bits`, `INV-S3A-SYN-GUARDS-8`), separating exact computed entropy from provable
+/// mathematical upper bounds so diagnostic prose never fabricates a numeric `H` value.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub(super) enum LowComplexityEntropyEvidence {
+    Exact { shannon_entropy_bits: f32 },
+    ProvenCysHomopolymerBound,
+}
+
+impl LowComplexityEntropyEvidence {
+    /// Resolves whether the chain lies strictly below the Wootton–Federhen `0.50 bits` 20-AA
+    /// Shannon-entropy applicability floor using exact computed entropy when available, or a
+    /// mathematically proven 20-AA grouping bound for Cys-dominated homopolymers under
+    /// non-Cytosolic intents (`H_max(0.95) = 0.4988 < 0.50 bits` or `<= 1` non-Cys residue in
+    /// `L >= 10` yielding `H <= H_2(0.1) = 0.4690 < 0.50 bits`).
+    #[inline]
+    #[must_use]
+    pub(super) fn resolve(
+        chain: &ChainViabilityDto,
+        one_d_ctx: OneDDiagnosticsContext,
+    ) -> Option<Self> {
+        if let Some(pvault_core::biophysics::ProteinSolEvalOutcome::SkippedLowComplexity {
+            shannon_entropy_bits,
+        }) = one_d_ctx.protein_sol_outcome
+        {
+            return Some(Self::Exact {
+                shannon_entropy_bits,
+            });
+        }
+        if let Some(shannon_entropy_bits) = one_d_ctx
+            .shannon_entropy_bits
+            .filter(|&h| h.is_finite() && h < 0.50)
+        {
+            return Some(Self::Exact {
+                shannon_entropy_bits,
+            });
+        }
+        let len = chain.seq_len;
+        let cys = usize::from(chain.cys_count);
+        if len >= 10
+            && (cys.saturating_mul(20) >= len.saturating_mul(19) || len.saturating_sub(cys) <= 1)
+        {
+            Some(Self::ProvenCysHomopolymerBound)
+        } else {
+            None
+        }
+    }
+}
 
 /// Cohesive stack-`Copy` 1D biophysical & complex-buffer context passed from `chain_eval` into
 /// `diagnostics::one_d_and_topology` (`INV-W4B-CROP-INTENT-1`, `INV-W4B-HOMOMER-BUFFER-4`,
@@ -59,6 +108,9 @@ pub(crate) struct OneDDiagnosticsContext {
     /// Optional pre-resolved [`ComplexBufferOutcome`] for typed `ISOELECTRIC_CRASH_PH74`
     /// cross-referencing.
     pub(crate) complex_buffer_outcome: Option<ComplexBufferOutcome>,
+    /// Exact Wootton–Federhen (1993) 26-symbol Shannon sequence entropy (bits) of the active
+    /// mature slice across all expression intents (`INV-S3A-SYN-GUARDS-8`).
+    pub(crate) shannon_entropy_bits: Option<f32>,
 }
 
 /// Suite-level optional request flags forwarded into per-chain diagnostic hint gating (`P2`).
@@ -97,8 +149,16 @@ pub(super) struct ChainDiagnosticsInput<'a> {
     pub(super) suite_flags: AuditSuiteRequestFlags,
 }
 
+#[cfg(test)]
 pub(super) fn build_single_chain_diagnostics(
     input: &ChainDiagnosticsInput<'_>,
+) -> Vec<ConstructDiagnosticItemDto> {
+    build_single_chain_diagnostics_with_pyrrolysine(input, &[])
+}
+
+pub(super) fn build_single_chain_diagnostics_with_pyrrolysine(
+    input: &ChainDiagnosticsInput<'_>,
+    pyrrolysine_positions: &[ConstructPos1],
 ) -> Vec<ConstructDiagnosticItemDto> {
     let term_arch = TerminalArchitecture::from_chain(
         input.chain,
@@ -110,6 +170,7 @@ pub(super) fn build_single_chain_diagnostics(
     );
     let mut out = Vec::new();
     append_chain_selenocysteine_diagnostic(input.chain, input.selenocysteine_positions, &mut out);
+    append_chain_pyrrolysine_diagnostic(input.chain, pyrrolysine_positions, &mut out);
     append_chain_cleavage_tag_diagnostics(
         input.chain,
         &term_arch,
@@ -121,6 +182,7 @@ pub(super) fn build_single_chain_diagnostics(
         &term_arch,
         input.biology,
         input.raw_membrane_n_term_topology,
+        input.one_d_ctx,
         &mut out,
     );
     append_chain_linker_diagnostics(input.chain, input.linker_eval, &mut out);
@@ -144,19 +206,26 @@ pub(super) fn build_single_chain_diagnostics(
     append_chain_buffer_and_chemical_diagnostics(input, &mut out);
     append_chain_surface_and_cys_diagnostics(
         input.chain,
-        input.surface_cys_eval,
-        input.domain_completeness,
-        input.intent,
-        input.post_sp_cys_count,
+        &SurfaceAndCysDiagCtx {
+            surface_cys_eval: input.surface_cys_eval,
+            domain_completeness: input.domain_completeness,
+            intent: input.intent,
+            biology: input.biology,
+            post_sp_cys_count: input.post_sp_cys_count,
+            one_d_ctx: input.one_d_ctx,
+        },
         &mut out,
     );
     append_chain_evolutionary_diagnostics(
         input.chain,
         &EvolutionaryDiagnosticsCtx {
             vault_name: input.vault_name,
+            intent: input.intent,
             execution_mode: input.execution_mode,
             ortholog_ctx: input.ortholog_ctx,
             biology: input.biology,
+            mature_post_sp_gravy: input.one_d_ctx.mature_post_sp_gravy,
+            surface_cys_eval: input.surface_cys_eval,
             clade_outcome: input.clade_outcome,
             mpnn_3d_fitness_outcome: input.mpnn_3d_fitness_outcome,
             domain_completeness: input.domain_completeness,
@@ -178,6 +247,56 @@ pub(super) fn build_single_chain_diagnostics(
 pub(crate) struct ChainTwoSliceDiagnostics {
     pub(crate) raw: Vec<ConstructDiagnosticItemDto>,
     pub(crate) full_post_crop: Vec<ConstructDiagnosticItemDto>,
+}
+
+#[cfg(test)]
+pub(super) fn test_stub_chain(chain_id: u32, header: &str, seq_len: usize) -> ChainViabilityDto {
+    ChainViabilityDto {
+        chain_id,
+        identical_to_chain_id: None,
+        header: header.to_owned(),
+        seq_len,
+        matched_accession: None,
+        matched_seq_id: None,
+        cluster_id: None,
+        family_name: None,
+        neff: None,
+        homolog_count: 0,
+        has_signal_peptide: false,
+        signal_peptide_provenance: None,
+        signal_peptide_cleavage_pos: None,
+        tm_helices: 0,
+        coiled_coils: 0,
+        longest_idr: 0,
+        max_hydro_19: None,
+        gravy: None,
+        cys_count: 0,
+        aliphatic_index: None,
+        net_charge_ph74: None,
+        protein_sol_score: None,
+        primary_template: None,
+        status: pvault_core::biophysics::ConstructPreFlightStatus::Pass,
+        liability_motifs: Vec::new(),
+        compartment_hints: Vec::new(),
+        cofactors: Vec::new(),
+        backup_orthologs: Vec::new(),
+        cleavage_profile: None,
+        buffer_audit: None,
+        cropped_buffer_audit: None,
+        boundary_cap_audit: None,
+        soluble_core_crop: None,
+        domains: Vec::new(),
+        template_mutations: Vec::new(),
+        putative_nglyc_positions: Vec::new(),
+        inter_domain_linkers: Vec::new(),
+        recommended_variants: Vec::new(),
+        violations: Vec::new(),
+        construct_fitness: None,
+        surface_audit: None,
+        construct_rescue: None,
+        epistasis_gating_mode: None,
+        epistasis: None,
+    }
 }
 
 /// Selects one canonical anchor row (preferring the first `Pass` row, else the first row)

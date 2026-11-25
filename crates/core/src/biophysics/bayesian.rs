@@ -1,0 +1,1758 @@
+//! Closed-Form Calibrated Bayesian Evidence Fusion (`pvault_core::biophysics::bayesian`).
+//!
+//! Replaces ad-hoc rule cascades with exact, zero-I/O, `wasm32`-clean log-odds Bayesian fusion
+//! and Chow (1970) / Berger (1985) cost-ratio decision tiers (`ConfidentNegative`,
+//! `AmbiguousAbstain`, `ConfidentPositive`):
+//! 1. [`fuse_n_term_sp_vs_tm1`]: 3-class softmax fusion of [`SignalPeptideHmmPosterior`] +
+//!    curated Swiss-Prot SP prior + damped Hessa TM1 $\Delta G_{\text{app}}$.
+//! 2. [`fuse_single_tm_helix_posterior`], [`fuse_tm_helix_and_loop_sidedness`], and
+//!    [`fuse_tm_helix_and_loop_sidedness_into`]: per-helix Hessa $\Delta G_{\text{app}}$ +
+//!    globular Pfam/3D domain prior + 3D membrane-slab corroboration + exact `f64` log-domain
+//!    2-state Belief Propagation with generative Binomial von Heijne (1992) positive-inside rule
+//!    and $C^\infty$-continuous loop-0 SP anchoring across arbitrary helix counts $M \ge 0$.
+//! 3. [`fuse_nglyc_site_occupancy`]: Gavel & von Heijne (1990) `N-X-T`/`N-X-S` prior +
+//!    Shakin-Eshleman (1996) / Shrimal (2013) kinetics + Petrescu (2004) 3D `HSE-up` burial LLR +
+//!    exact product law against upstream $P(\text{lumenal})$.
+//! 4. [`fuse_cofactor_posterior`]: Empirical Bayes `UniProtKB×Pfam` prior + `CheckMyMetal` 3D
+//!    coordination geometry + `pdb_holo` homolog consensus + experimental-apo negative evidence.
+
+use super::bayesian_luts::{
+    BAYES_BERNOULLI_PROB_EPS, BAYES_LOG_ODDS_CLAMP, COFACTOR_APO_MIN_LLR, COFACTOR_APO_SCALE,
+    COFACTOR_BASE_PRIOR_PROB, COFACTOR_CMM_CANONICAL_LLR, COFACTOR_CMM_PARTIAL_LLR,
+    COFACTOR_CMM_REJECTED_LLR, COFACTOR_HOLO_MAX_LLR, COFACTOR_HOLO_SCALE, CURATED_SP_NEG_LLR,
+    CURATED_SP_POS_LLR, CURATED_SP_POS_TM1_PENALTY_LLR, HESSA_TM1_DAMPING_LAMBDA,
+    HESSA_TM1_LLR_CLAMP, LOOP0_SP_ESCAPE_EPS, NGLYC_3D_COIL_LLR, NGLYC_3D_CORE_LLR,
+    NGLYC_3D_SS_FLANK_LLR, NGLYC_3D_SS_WITHIN_LLR, NGLYC_HSE_UP_LLR_32, NGLYC_NXS_PRIOR_LLR,
+    NGLYC_NXT_PRIOR_LLR, NGLYC_SHAKIN_ESHLEMAN_X_LLR, NGLYC_SHRIMAL_CTERM_NXS_LLR,
+    TM_3D_SLAB_CORROBORATED_LLR, TM_3D_SLAB_DISPROVED_LLR, TM_DOMAIN_GLOBULAR_3D_LLR,
+    TM_DOMAIN_GLOBULAR_BOTH_LLR, TM_DOMAIN_GLOBULAR_PFAM_LLR, TM_HESSA_LLR_CLAMP,
+    TM_MULTIPASS_COOP_LLR, TYPE_IV_TAIL_ANCHOR_LLR, VON_HEIJNE_KR_LN_NON, VON_HEIJNE_KR_LN_POS,
+    VON_HEIJNE_KR_LOOP_LLR_CLAMP,
+};
+pub use super::bayesian_luts::{
+    CHOW_CONFIDENT_NEGATIVE_MAX, CHOW_HIGH_FP_POSITIVE_MIN, CHOW_LOW_COST_INFO_POSITIVE_MIN,
+    HESSA_RT_KCAL_PER_MOL, HMM_SIMPLEX_RELIABILITY_FLOOR,
+};
+use super::developability::{
+    NGLYC_CTERM_STT3A_CUTOFF_AA, Nglyc3dDisulfideProximity, Nglyc3dLocalFold,
+    Nglyc3dStericEvidence, is_shakin_eshleman_inhibitory_x,
+};
+use super::signalp_hmm::SignalPeptideHmmPosterior;
+use crate::types::Residue;
+use core::num::NonZeroU16;
+use serde::{Deserialize, Serialize};
+
+/// Maximum stack capacity for [`EvidenceTrail`] (at most 6 active terms across all 4 fusions).
+pub const MAX_EVIDENCE_TERMS: usize = 8;
+
+/// Maximum TM helix count using stack-only `[f64; 65]` log-domain message propagation before
+/// seamlessly falling back to `Vec<f64>` with zero silent truncation (`INV-S1A-ZERO-TRUNCATION-4`).
+const TM_STACK_MAX_HELICES: usize = 64;
+
+/// Closed 1-byte Chow (1970) / Berger (1985) Bayes-risk decision tier (`Option<Self>` is 1 byte).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum BayesianDecisionTier {
+    /// Posterior `<= 0.20` (confident negative; suppress warning/crop).
+    ConfidentNegative = 1,
+    /// Posterior inside the Chow (1970) reject/abstain band (or corrupted non-finite primary
+    /// input): abstain rather than emitting an overconfident binary flip.
+    AmbiguousAbstain = 2,
+    /// Posterior at or above the cost-profile positive threshold (`>= 0.80` for high-FP-cost
+    /// warnings/crops; `>= 0.50` for low-cost informational hints).
+    ConfidentPositive = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<BayesianDecisionTier>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<BayesianDecisionTier>>() == 1);
+
+/// Closed 1-byte Chow (1970) cost-ratio profile (`Option<Self>` is 1 byte).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionCostProfile {
+    /// Symmetric Chow (1970) reject band `(0.20, 0.80)` (`c_err / c_R = 5`, `4:1` odds)
+    /// for high-FP-cost construct warnings and sequence crops.
+    #[default]
+    HighFpCostWarningOrCrop = 1,
+    /// Asymmetric Chow (1970) low-FP-cost profile (`<= 0.20` negative, `(0.20, 0.50)` abstain,
+    /// `>= 0.50` positive; `c_FN : c_FP : c_R = 5 : 2 : 1`) for low-cost `Info` hints.
+    LowCostInfoHint = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<DecisionCostProfile>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<DecisionCostProfile>>() == 1);
+
+/// Closed 1-byte evidence channel tag for [`EvidenceTerm`] (`Option<Self>` is 1 byte).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceTermKind {
+    Prior = 1,
+    SignalPHmm = 2,
+    CuratedSwissProtSp = 3,
+    HessaTm1DeltaG = 4,
+    HessaHelixDeltaG = 5,
+    GlobularDomainPrior = 6,
+    Membrane3dSlab = 7,
+    MultiPassCooperative = 8,
+    PositiveInsideRule = 9,
+    SignalPeptideAnchor = 10,
+    TailAnchoredPrior = 11,
+    ForwardTopologyMessage = 12,
+    BackwardTopologyMessage = 13,
+    NglycSequonPrior = 14,
+    NglycInhibitoryX = 15,
+    NglycCtermStt3aEscape = 16,
+    Nglyc3dHseUpBurial = 17,
+    Nglyc3dLocalFold = 18,
+    Nglyc3dDisulfideProximity = 19,
+    InvalidSequonMotif = 20,
+    PfamEmpiricalBayesPrior = 21,
+    CheckMyMetal3dGeometry = 22,
+    PdbHoloHomologEvidence = 23,
+    ExperimentalApoNegativeEvidence = 24,
+}
+
+const _: () = assert!(core::mem::size_of::<EvidenceTermKind>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<EvidenceTermKind>>() == 1);
+
+/// Single additive log-odds evidence contribution in natural log units (nats).
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct EvidenceTerm {
+    pub kind: EvidenceTermKind,
+    pub log_odds_delta: f32,
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+struct EvidenceTrailWire {
+    terms: [EvidenceTerm; MAX_EVIDENCE_TERMS],
+    len: u8,
+}
+
+/// Zero-heap-allocation fixed-capacity log-odds evidence trail (`<= 8` terms).
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(try_from = "EvidenceTrailWire")]
+pub struct EvidenceTrail {
+    terms: [EvidenceTerm; MAX_EVIDENCE_TERMS],
+    len: u8,
+}
+
+impl TryFrom<EvidenceTrailWire> for EvidenceTrail {
+    type Error = &'static str;
+
+    fn try_from(wire: EvidenceTrailWire) -> Result<Self, Self::Error> {
+        if usize::from(wire.len) > MAX_EVIDENCE_TERMS {
+            return Err("EvidenceTrail len exceeds MAX_EVIDENCE_TERMS (8)");
+        }
+        Ok(Self {
+            terms: wire.terms,
+            len: wire.len,
+        })
+    }
+}
+
+impl Default for EvidenceTrail {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EvidenceTrail {
+    /// Creates an empty evidence trail.
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            terms: [EvidenceTerm {
+                kind: EvidenceTermKind::Prior,
+                log_odds_delta: 0.0,
+            }; MAX_EVIDENCE_TERMS],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, kind: EvidenceTermKind, log_odds_delta: f64) {
+        let idx = usize::from(self.len);
+        if idx < MAX_EVIDENCE_TERMS {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "log_odds_delta is bounded finite f64 within [-40, +40], exact in f32 within 0.5 ULP"
+            )]
+            let delta_f32 = log_odds_delta as f32;
+            self.terms[idx] = EvidenceTerm {
+                kind,
+                log_odds_delta: delta_f32,
+            };
+            self.len += 1;
+        }
+    }
+
+    /// Borrowed slice of recorded evidence terms (bounded by [`MAX_EVIDENCE_TERMS`]).
+    #[inline]
+    #[must_use]
+    pub fn as_slice(&self) -> &[EvidenceTerm] {
+        &self.terms[..self.len()]
+    }
+
+    /// Exact number of recorded evidence terms (bounded by [`MAX_EVIDENCE_TERMS`]).
+    #[inline]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        let n = self.len as usize;
+        if n > MAX_EVIDENCE_TERMS {
+            MAX_EVIDENCE_TERMS
+        } else {
+            n
+        }
+    }
+
+    /// Returns `true` iff no evidence terms were recorded.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Exact sum of all recorded `log_odds_delta` values (computed in `f64` for stability).
+    #[inline]
+    #[must_use]
+    pub fn sum_log_odds(&self) -> f32 {
+        let sum: f64 = self
+            .as_slice()
+            .iter()
+            .map(|t| f64::from(t.log_odds_delta))
+            .sum();
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "Sum of <= 8 bounded finite log-odds terms fits in normal f32"
+        )]
+        {
+            sum as f32
+        }
+    }
+}
+
+/// Authoritative curated Swiss-Prot `FT SIGNAL` prior passed to [`fuse_n_term_sp_vs_tm1`].
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CuratedSpPrior {
+    #[default]
+    Unannotated,
+    CuratedPositive {
+        cleavage_end: Option<NonZeroU16>,
+    },
+    CuratedNegative,
+}
+
+/// Cohesive input struct for [`fuse_n_term_sp_vs_tm1`].
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct NTermSpVsTm1Input {
+    pub hmm: SignalPeptideHmmPosterior,
+    pub curated_sp: CuratedSpPrior,
+    pub hessa_tm1_dg_kcal: Option<f32>,
+    pub cost_profile: DecisionCostProfile,
+}
+
+/// Structured 3-class (`SP` / `TM1` / `BG`) Bayesian posterior emitted by [`fuse_n_term_sp_vs_tm1`].
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NTermSpVsTm1Posterior {
+    pub p_sp: f32,
+    pub p_tm1_anchor: f32,
+    pub p_cytosolic: f32,
+    /// BG-referenced log-odds $\eta_{\text{sp}} = \ln(P(\text{SP}) / P(\text{BG}))$.
+    pub sp_bg_log_odds: f32,
+    /// BG-referenced log-odds $\eta_{\text{tm1}} = \ln(P(\text{TM1}) / P(\text{BG}))$.
+    pub tm1_bg_log_odds: f32,
+    pub sp_tier: BayesianDecisionTier,
+    pub tm1_tier: BayesianDecisionTier,
+    pub map_cleavage_pos: Option<u16>,
+    /// Additive log-odds trail summing verbatim to `sp_bg_log_odds`.
+    pub sp_evidence_terms: EvidenceTrail,
+    /// Additive log-odds trail summing verbatim to `tm1_bg_log_odds`.
+    pub tm1_evidence_terms: EvidenceTrail,
+}
+
+/// Closed 1-byte globular-domain context for a candidate TM helix (`Option<Self>` is 1 byte).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TmHelixDomainContext {
+    #[default]
+    None = 1,
+    InsideGlobularPfam = 2,
+    Inside3dGlobularFold = 3,
+    InsidePfamAnd3dGlobular = 4,
+}
+
+const _: () = assert!(core::mem::size_of::<TmHelixDomainContext>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<TmHelixDomainContext>>() == 1);
+
+/// Closed 1-byte 3D membrane-bundle slab corroboration status (`Option<Self>` is 1 byte).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Tm3dSlabEvidence {
+    #[default]
+    Unmodeled = 1,
+    CorroboratedByBundleSlab = 2,
+    DisprovedSolubleNonSlab = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<Tm3dSlabEvidence>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<Tm3dSlabEvidence>>() == 1);
+
+/// Closed 1-byte multi-pass cooperative insertion context (`Option<Self>` is 1 byte).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TmInsertionContext {
+    #[default]
+    Standalone = 1,
+    MultiPassCooperative = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<TmInsertionContext>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<TmInsertionContext>>() == 1);
+
+/// Closed 1-byte Kutay et al. (1993) Type-IV tail-anchored orientation prior (`Option<Self>` is 1 byte).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TailAnchoredPrior {
+    #[default]
+    None = 1,
+    TypeIvTailAnchor = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<TailAnchoredPrior>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<TailAnchoredPrior>>() == 1);
+
+/// Cohesive per-helix evidence descriptor for [`fuse_single_tm_helix_posterior`].
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct TmHelixEvidenceInput {
+    pub hessa_dg_kcal: f32,
+    pub domain_context: TmHelixDomainContext,
+    pub slab_3d: Tm3dSlabEvidence,
+    pub insertion_context: TmInsertionContext,
+}
+
+/// Dimensionally homogeneous flanking basic-residue evidence for a loop between TM helices.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct LoopEvidenceInput {
+    /// Count of `K + R` residues inside the loop's flanking TM window (`<= flanking_window_len`).
+    pub flanking_kr_count: u16,
+    /// Total residue length of the loop's flanking TM window (`0` contributes exact neutral `0.0`).
+    pub flanking_window_len: u16,
+}
+
+/// Cohesive input descriptor for [`fuse_tm_helix_and_loop_sidedness`] and
+/// [`fuse_tm_helix_and_loop_sidedness_into`].
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct TmTopologyFusionInput<'a> {
+    pub helices: &'a [TmHelixEvidenceInput],
+    pub loops: &'a [LoopEvidenceInput],
+    pub sp_posterior: f32,
+    pub tail_anchored_prior: TailAnchoredPrior,
+    pub cost_profile: DecisionCostProfile,
+}
+
+/// Per-helix Bayesian posterior emitted by [`fuse_single_tm_helix_posterior`].
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TmHelixPosterior {
+    pub p_tm: f32,
+    pub log_odds: f32,
+    pub tier: BayesianDecisionTier,
+    pub evidence_terms: EvidenceTrail,
+}
+
+/// Per-loop lumenal/extracellular sidedness posterior emitted by
+/// [`fuse_tm_helix_and_loop_sidedness`].
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LoopSidednessPosterior {
+    pub p_lumenal: f32,
+    pub log_odds: f32,
+    pub tier: BayesianDecisionTier,
+    pub evidence_terms: EvidenceTrail,
+}
+
+/// Fail-closed buffer capacity error returned by [`fuse_tm_helix_and_loop_sidedness_into`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum TmFusionBufferError {
+    HelicesSliceTooSmall { needed: usize, provided: usize },
+    LoopsSliceTooSmall { needed: usize, provided: usize },
+}
+
+/// Owned convenience result returned by [`fuse_tm_helix_and_loop_sidedness`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TmTopologyFusionResult {
+    pub helices: Vec<TmHelixPosterior>,
+    pub loops: Vec<LoopSidednessPosterior>,
+}
+
+/// Cohesive input struct for [`fuse_nglyc_site_occupancy`].
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct NglycBayesianInput {
+    pub x_res: Residue,
+    pub st_res: Residue,
+    pub c_term_dist_aa: u16,
+    pub steric_3d: Nglyc3dStericEvidence,
+    pub p_lumenal: f32,
+    pub cost_profile: DecisionCostProfile,
+}
+
+/// Structured N-glycosylation posterior emitted by [`fuse_nglyc_site_occupancy`].
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NglycBayesianPosterior {
+    /// Exact joint probability $P(\text{glycosylated}) = P(\text{OST} \mid \text{lumenal}) \cdot P(\text{lumenal})$.
+    pub p_glycosylated: f32,
+    /// Conditional ER OST transfer probability $P(\text{OST} \mid \text{lumenal}) = \sigma(\text{ost\_log\_odds})$.
+    pub p_ost_given_lumenal: f32,
+    /// Sanitized upstream lumenal compartment probability in `[0.0, 1.0]`.
+    pub p_lumenal: f32,
+    /// Exact additive conditional OST log-odds summing verbatim from `ost_evidence_terms`.
+    pub ost_log_odds: f32,
+    pub tier: BayesianDecisionTier,
+    pub ost_evidence_terms: EvidenceTrail,
+}
+
+/// Closed 1-byte `CheckMyMetal` (Zheng 2014 / Gucwa 2024) 3D coordination geometry grade
+/// (`Option<Self>` is 1 byte).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CheckMyMetalGeometryGrade {
+    #[default]
+    Unavailable = 1,
+    RejectedStericOrArtifact = 2,
+    PartialCoordination = 3,
+    CanonicalVetted = 4,
+}
+
+const _: () = assert!(core::mem::size_of::<CheckMyMetalGeometryGrade>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<CheckMyMetalGeometryGrade>>() == 1);
+
+/// Experimentally resolved holo-PDB homolog evidence for [`fuse_cofactor_posterior`].
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct PdbHoloHomologEvidence {
+    pub holo_hit_count: u16,
+    pub max_seq_identity_pct: f32,
+}
+
+/// Experimentally resolved apo-PDB negative evidence for [`fuse_cofactor_posterior`].
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct ExperimentalApoEvidence {
+    pub apo_hit_count: u16,
+    pub max_seq_identity_pct: f32,
+}
+
+/// Cohesive input struct for [`fuse_cofactor_posterior`].
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct CofactorBayesianInput {
+    pub pfam_eb_prior: Option<f32>,
+    pub cmm_geometry: CheckMyMetalGeometryGrade,
+    pub pdb_holo: PdbHoloHomologEvidence,
+    pub experimental_apo: ExperimentalApoEvidence,
+    pub cost_profile: DecisionCostProfile,
+}
+
+/// Structured cofactor Bayesian posterior emitted by [`fuse_cofactor_posterior`].
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CofactorBayesianPosterior {
+    pub p_cofactor: f32,
+    pub log_odds: f32,
+    pub tier: BayesianDecisionTier,
+    pub evidence_terms: EvidenceTrail,
+}
+
+// ---------------------------------------------------------------------------
+// Exact f64 Log-Odds & Chow (1970) Decision Helpers
+// ---------------------------------------------------------------------------
+
+/// Classifies a posterior probability into a Chow (1970) [`BayesianDecisionTier`].
+///
+/// Non-finite probabilities or `force_abstain == true` unconditionally return
+/// [`BayesianDecisionTier::AmbiguousAbstain`] under both cost profiles.
+#[inline]
+#[must_use]
+pub fn classify_decision_tier(
+    prob: f32,
+    profile: DecisionCostProfile,
+    force_abstain: bool,
+) -> BayesianDecisionTier {
+    if force_abstain || !prob.is_finite() {
+        return BayesianDecisionTier::AmbiguousAbstain;
+    }
+    let pos_min = match profile {
+        DecisionCostProfile::HighFpCostWarningOrCrop => CHOW_HIGH_FP_POSITIVE_MIN,
+        DecisionCostProfile::LowCostInfoHint => CHOW_LOW_COST_INFO_POSITIVE_MIN,
+    };
+    if prob >= pos_min {
+        BayesianDecisionTier::ConfidentPositive
+    } else if prob <= CHOW_CONFIDENT_NEGATIVE_MAX {
+        BayesianDecisionTier::ConfidentNegative
+    } else {
+        BayesianDecisionTier::AmbiguousAbstain
+    }
+}
+
+#[inline]
+fn sigma_f64(x: f64) -> f64 {
+    if x >= 0.0 {
+        1.0 / (1.0 + (-x).exp())
+    } else {
+        let e = x.exp();
+        e / (1.0 + e)
+    }
+}
+
+#[inline]
+fn logit_bernoulli_f64(p: f64) -> f64 {
+    let clamped = p.clamp(BAYES_BERNOULLI_PROB_EPS, 1.0 - BAYES_BERNOULLI_PROB_EPS);
+    (clamped / (1.0 - clamped)).ln()
+}
+
+#[inline]
+fn logaddexp_f64(a: f64, b: f64) -> f64 {
+    let hi = a.max(b);
+    let lo = a.min(b);
+    if hi.is_finite() {
+        hi + (lo - hi).exp().ln_1p()
+    } else {
+        hi
+    }
+}
+
+/// Exact `f64` log-domain 2-state belief propagation across a candidate TM helix with flip
+/// log-odds `l_tm` (`q = sigma(l_tm)`, `1 - q = sigma(-l_tm)`):
+/// `m_next = logaddexp(x, l_tm) - logaddexp(x + l_tm, 0.0)`.
+#[inline]
+fn propagate_flip_log_odds(x: f64, l_tm: f64) -> f64 {
+    logaddexp_f64(x, l_tm) - logaddexp_f64(x + l_tm, 0.0)
+}
+
+#[inline]
+fn cast_f64_to_f32_prob(p: f64) -> f32 {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Probability p is clamped to [0.0, 1.0] before narrowing to f32"
+    )]
+    {
+        p.clamp(0.0, 1.0) as f32
+    }
+}
+
+#[inline]
+fn cast_f64_to_f32_llr(x: f64) -> f32 {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Finite bounded log-odds fits in normal f32 within 0.5 ULP"
+    )]
+    {
+        x as f32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fusion 1: N-Terminal SP vs. TM1 Anchor vs. Cytosolic Background
+// ---------------------------------------------------------------------------
+
+/// Normalizes and reliability-smooths the 3-class HMM simplex `(p_sp, p_tm1, p_bg)` into
+/// BG-referenced base log-odds `(eta_sp_0, eta_tm1_0, had_non_finite)`.
+fn sanitize_hmm_simplex_to_log_odds(hmm: &SignalPeptideHmmPosterior) -> (f64, f64, bool) {
+    if !hmm.p_sp.is_finite() || !hmm.p_tm1_anchor.is_finite() {
+        return (0.0, 0.0, true);
+    }
+    let mut sp = f64::from(hmm.p_sp).max(0.0);
+    let mut tm1 = f64::from(hmm.p_tm1_anchor).max(0.0);
+    let sum = sp + tm1;
+    let bg = if sum > 1.0 {
+        sp /= sum;
+        tm1 /= sum;
+        0.0
+    } else {
+        (1.0 - sum).max(0.0)
+    };
+    let eps = HMM_SIMPLEX_RELIABILITY_FLOOR;
+    let u = eps / 3.0;
+    let keep = 1.0 - eps;
+    let sp_s = keep * sp + u;
+    let tm1_s = keep * tm1 + u;
+    let bg_s = keep * bg + u;
+    ((sp_s / bg_s).ln(), (tm1_s / bg_s).ln(), false)
+}
+
+/// Fuses 3-state SignalP-HMM posteriors + optional curated Swiss-Prot SP prior + damped Hessa
+/// TM1 $\Delta G_{\text{app}}$ via exact 3-class softmax over BG-referenced log-odds.
+#[must_use]
+pub fn fuse_n_term_sp_vs_tm1(input: NTermSpVsTm1Input) -> NTermSpVsTm1Posterior {
+    let (eta_sp_0, eta_tm1_0, hmm_non_finite) = sanitize_hmm_simplex_to_log_odds(&input.hmm);
+    let mut sp_trail = EvidenceTrail::new();
+    let mut tm1_trail = EvidenceTrail::new();
+
+    sp_trail.push(EvidenceTermKind::SignalPHmm, eta_sp_0);
+    tm1_trail.push(EvidenceTermKind::SignalPHmm, eta_tm1_0);
+
+    let mut eta_sp = eta_sp_0;
+    let mut eta_tm1 = eta_tm1_0;
+
+    let mut map_cleavage_pos = input.hmm.map_cleavage_pos;
+    match input.curated_sp {
+        CuratedSpPrior::Unannotated => {}
+        CuratedSpPrior::CuratedPositive { cleavage_end } => {
+            sp_trail.push(EvidenceTermKind::CuratedSwissProtSp, CURATED_SP_POS_LLR);
+            tm1_trail.push(
+                EvidenceTermKind::CuratedSwissProtSp,
+                CURATED_SP_POS_TM1_PENALTY_LLR,
+            );
+            eta_sp += CURATED_SP_POS_LLR;
+            eta_tm1 += CURATED_SP_POS_TM1_PENALTY_LLR;
+            if let Some(ce) = cleavage_end {
+                map_cleavage_pos = Some(ce.get());
+            }
+        }
+        CuratedSpPrior::CuratedNegative => {
+            sp_trail.push(EvidenceTermKind::CuratedSwissProtSp, CURATED_SP_NEG_LLR);
+            eta_sp += CURATED_SP_NEG_LLR;
+            map_cleavage_pos = None;
+        }
+    }
+
+    if let Some(dg_f32) = input.hessa_tm1_dg_kcal
+        && dg_f32.is_finite()
+    {
+        let llr_tm1 = (-HESSA_TM1_DAMPING_LAMBDA * f64::from(dg_f32) / HESSA_RT_KCAL_PER_MOL)
+            .clamp(-HESSA_TM1_LLR_CLAMP, HESSA_TM1_LLR_CLAMP);
+        tm1_trail.push(EvidenceTermKind::HessaTm1DeltaG, llr_tm1);
+        eta_tm1 += llr_tm1;
+    }
+
+    // Overflow-proof 3-class softmax over (eta_sp, eta_tm1, 0.0)
+    let log_z = logaddexp_f64(0.0, logaddexp_f64(eta_sp, eta_tm1));
+    let p_sp = cast_f64_to_f32_prob((eta_sp - log_z).exp());
+    let p_tm1 = cast_f64_to_f32_prob((eta_tm1 - log_z).exp());
+    let p_bg = cast_f64_to_f32_prob((-log_z).exp());
+
+    let sp_tier = classify_decision_tier(p_sp, input.cost_profile, hmm_non_finite);
+    let tm1_tier = classify_decision_tier(p_tm1, input.cost_profile, hmm_non_finite);
+
+    NTermSpVsTm1Posterior {
+        p_sp,
+        p_tm1_anchor: p_tm1,
+        p_cytosolic: p_bg,
+        sp_bg_log_odds: cast_f64_to_f32_llr(eta_sp),
+        tm1_bg_log_odds: cast_f64_to_f32_llr(eta_tm1),
+        sp_tier,
+        tm1_tier,
+        map_cleavage_pos,
+        sp_evidence_terms: sp_trail,
+        tm1_evidence_terms: tm1_trail,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fusion 2: Per-Helix P(TM) & Exact Log-Domain Per-Loop P(lumenal)
+// ---------------------------------------------------------------------------
+
+fn eval_single_tm_helix_f64(
+    helix: TmHelixEvidenceInput,
+    cost_profile: DecisionCostProfile,
+) -> (TmHelixPosterior, f64, bool) {
+    let mut trail = EvidenceTrail::new();
+    let hessa_non_finite = !helix.hessa_dg_kcal.is_finite();
+    let llr_hessa = if hessa_non_finite {
+        0.0
+    } else {
+        (-f64::from(helix.hessa_dg_kcal) / HESSA_RT_KCAL_PER_MOL)
+            .clamp(-TM_HESSA_LLR_CLAMP, TM_HESSA_LLR_CLAMP)
+    };
+    trail.push(EvidenceTermKind::HessaHelixDeltaG, llr_hessa);
+    let mut log_odds = llr_hessa;
+
+    let llr_domain = match helix.domain_context {
+        TmHelixDomainContext::None => 0.0,
+        TmHelixDomainContext::InsideGlobularPfam => TM_DOMAIN_GLOBULAR_PFAM_LLR,
+        TmHelixDomainContext::Inside3dGlobularFold => TM_DOMAIN_GLOBULAR_3D_LLR,
+        TmHelixDomainContext::InsidePfamAnd3dGlobular => TM_DOMAIN_GLOBULAR_BOTH_LLR,
+    };
+    if llr_domain != 0.0 {
+        trail.push(EvidenceTermKind::GlobularDomainPrior, llr_domain);
+        log_odds += llr_domain;
+    }
+
+    let llr_slab = match helix.slab_3d {
+        Tm3dSlabEvidence::Unmodeled => 0.0,
+        Tm3dSlabEvidence::CorroboratedByBundleSlab => TM_3D_SLAB_CORROBORATED_LLR,
+        Tm3dSlabEvidence::DisprovedSolubleNonSlab => TM_3D_SLAB_DISPROVED_LLR,
+    };
+    if llr_slab != 0.0 {
+        trail.push(EvidenceTermKind::Membrane3dSlab, llr_slab);
+        log_odds += llr_slab;
+    }
+
+    if helix.insertion_context == TmInsertionContext::MultiPassCooperative {
+        trail.push(
+            EvidenceTermKind::MultiPassCooperative,
+            TM_MULTIPASS_COOP_LLR,
+        );
+        log_odds += TM_MULTIPASS_COOP_LLR;
+    }
+
+    let p_tm = cast_f64_to_f32_prob(sigma_f64(log_odds));
+    let tier = classify_decision_tier(p_tm, cost_profile, hessa_non_finite);
+    (
+        TmHelixPosterior {
+            p_tm,
+            log_odds: cast_f64_to_f32_llr(log_odds),
+            tier,
+            evidence_terms: trail,
+        },
+        log_odds,
+        hessa_non_finite,
+    )
+}
+
+/// Evaluates the closed-form Bayesian posterior $P(\text{TM})$ of a single candidate transmembrane
+/// helix from Hessa $\Delta G_{\text{app}}$, globular Pfam/3D domain context, 3D membrane-slab
+/// corroboration, and multi-pass cooperative context.
+#[must_use]
+pub fn fuse_single_tm_helix_posterior(
+    helix: TmHelixEvidenceInput,
+    cost_profile: DecisionCostProfile,
+) -> TmHelixPosterior {
+    eval_single_tm_helix_f64(helix, cost_profile).0
+}
+
+#[inline]
+fn eval_positive_inside_binomial_llr(loop_ev: LoopEvidenceInput) -> f64 {
+    if loop_ev.flanking_window_len == 0 {
+        return 0.0;
+    }
+    let win_len = loop_ev.flanking_window_len;
+    let k = loop_ev.flanking_kr_count.min(win_len);
+    let non_k = win_len - k;
+    let raw = f64::from(k) * VON_HEIJNE_KR_LN_POS + f64::from(non_k) * VON_HEIJNE_KR_LN_NON;
+    raw.clamp(-VON_HEIJNE_KR_LOOP_LLR_CLAMP, VON_HEIJNE_KR_LOOP_LLR_CLAMP)
+}
+
+/// Computes the $C^\infty$-continuous loop-0 SP anchor log-odds across arbitrary $M \ge 0$
+/// candidate helices from exact `f64` helix log-odds (`1 - q_i = sigma(-l_tm_i)`).
+fn compute_loop0_sp_anchor_llr(sp_prob_clean: f64, helix_log_odds: &[f64]) -> f64 {
+    let mut prod_no_tm = 1.0_f64;
+    for &l_tm in helix_log_odds {
+        prod_no_tm *= sigma_f64(-l_tm);
+    }
+    let p_mem = (1.0 - prod_no_tm).clamp(0.0, 1.0);
+    let p_out_if_mem = sp_prob_clean * (1.0 - LOOP0_SP_ESCAPE_EPS) + (1.0 - sp_prob_clean) * 0.5;
+    let p0_prior = (1.0 - p_mem) * sp_prob_clean + p_mem * p_out_if_mem;
+    logit_bernoulli_f64(p0_prior)
+}
+
+fn run_loop_belief_propagation(
+    helix_llrs: &[f64],
+    local_llrs: &[f64],
+    msg_fwd: &mut [f64],
+    msg_bwd: &mut [f64],
+) {
+    let m = helix_llrs.len();
+    msg_fwd[0] = 0.0;
+    for k in 0..m {
+        msg_fwd[k + 1] = propagate_flip_log_odds(msg_fwd[k] + local_llrs[k], helix_llrs[k]);
+    }
+    msg_bwd[m] = 0.0;
+    for k in (0..m).rev() {
+        msg_bwd[k] = propagate_flip_log_odds(msg_bwd[k + 1] + local_llrs[k + 1], helix_llrs[k]);
+    }
+}
+
+fn write_loop_posteriors(
+    input: &TmTopologyFusionInput<'_>,
+    helix_llrs: &[f64],
+    local_llrs: &mut [f64],
+    msg_fwd: &mut [f64],
+    msg_bwd: &mut [f64],
+    force_abstain_all_loops: bool,
+    out_loops: &mut [LoopSidednessPosterior],
+) {
+    let m = helix_llrs.len();
+    let num_loops = m + 1;
+    let sp_clean = if input.sp_posterior.is_finite() {
+        f64::from(input.sp_posterior).clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let loop0_sp_llr = compute_loop0_sp_anchor_llr(sp_clean, helix_llrs);
+    let is_type4 = m == 1 && input.tail_anchored_prior == TailAnchoredPrior::TypeIvTailAnchor;
+
+    for (k, slot) in local_llrs[..num_loops].iter_mut().enumerate() {
+        let mut loc = 0.0_f64;
+        if k == 0 {
+            loc += loop0_sp_llr;
+        }
+        if is_type4 {
+            loc += if k == 0 {
+                -TYPE_IV_TAIL_ANCHOR_LLR
+            } else {
+                TYPE_IV_TAIL_ANCHOR_LLR
+            };
+        }
+        if m >= 1 {
+            let loop_ev = input.loops.get(k).copied().unwrap_or_default();
+            loc += eval_positive_inside_binomial_llr(loop_ev);
+        }
+        *slot = loc;
+    }
+
+    run_loop_belief_propagation(helix_llrs, &local_llrs[..num_loops], msg_fwd, msg_bwd);
+
+    for k in 0..num_loops {
+        let mut trail = EvidenceTrail::new();
+        if m >= 1 && k > 0 {
+            trail.push(EvidenceTermKind::ForwardTopologyMessage, msg_fwd[k]);
+        }
+        if k == 0 {
+            trail.push(EvidenceTermKind::SignalPeptideAnchor, loop0_sp_llr);
+        }
+        if is_type4 {
+            let ta_llr = if k == 0 {
+                -TYPE_IV_TAIL_ANCHOR_LLR
+            } else {
+                TYPE_IV_TAIL_ANCHOR_LLR
+            };
+            trail.push(EvidenceTermKind::TailAnchoredPrior, ta_llr);
+        }
+        if m >= 1 {
+            let loop_ev = input.loops.get(k).copied().unwrap_or_default();
+            let kr_llr = eval_positive_inside_binomial_llr(loop_ev);
+            if kr_llr != 0.0 {
+                trail.push(EvidenceTermKind::PositiveInsideRule, kr_llr);
+            }
+        }
+        if m >= 1 && k < m {
+            trail.push(EvidenceTermKind::BackwardTopologyMessage, msg_bwd[k]);
+        }
+
+        let total_llr = msg_fwd[k] + local_llrs[k] + msg_bwd[k];
+        let p_lum = cast_f64_to_f32_prob(sigma_f64(total_llr));
+        let tier = classify_decision_tier(p_lum, input.cost_profile, force_abstain_all_loops);
+        out_loops[k] = LoopSidednessPosterior {
+            p_lumenal: p_lum,
+            log_odds: cast_f64_to_f32_llr(total_llr),
+            tier,
+            evidence_terms: trail,
+        };
+    }
+}
+
+/// Zero-heap-allocation (for `M <= 64` helices, seamless `Vec` fallback for `M > 64`) closed-form
+/// TM helix and loop sidedness Bayesian fusion (`INV-S1A-ZERO-TRUNCATION-4`).
+///
+/// # Errors
+/// Returns [`TmFusionBufferError`] without panicking or truncating if `out_helices.len() < helices.len()`
+/// or `out_loops.len() < helices.len() + 1`.
+pub fn fuse_tm_helix_and_loop_sidedness_into(
+    input: &TmTopologyFusionInput<'_>,
+    out_helices: &mut [TmHelixPosterior],
+    out_loops: &mut [LoopSidednessPosterior],
+) -> Result<(), TmFusionBufferError> {
+    let m = input.helices.len();
+    let num_loops = m + 1;
+    if out_helices.len() < m {
+        return Err(TmFusionBufferError::HelicesSliceTooSmall {
+            needed: m,
+            provided: out_helices.len(),
+        });
+    }
+    if out_loops.len() < num_loops {
+        return Err(TmFusionBufferError::LoopsSliceTooSmall {
+            needed: num_loops,
+            provided: out_loops.len(),
+        });
+    }
+
+    let mut any_corrupted = !input.sp_posterior.is_finite();
+    if m <= TM_STACK_MAX_HELICES {
+        let mut helix_llrs = [0.0_f64; TM_STACK_MAX_HELICES];
+        let mut local_llrs = [0.0_f64; TM_STACK_MAX_HELICES + 1];
+        let mut msg_fwd = [0.0_f64; TM_STACK_MAX_HELICES + 1];
+        let mut msg_bwd = [0.0_f64; TM_STACK_MAX_HELICES + 1];
+
+        for (i, &h) in input.helices.iter().enumerate() {
+            let (post, llr, non_fin) = eval_single_tm_helix_f64(h, input.cost_profile);
+            out_helices[i] = post;
+            helix_llrs[i] = llr;
+            any_corrupted |= non_fin;
+        }
+        write_loop_posteriors(
+            input,
+            &helix_llrs[..m],
+            &mut local_llrs[..num_loops],
+            &mut msg_fwd[..num_loops],
+            &mut msg_bwd[..num_loops],
+            any_corrupted,
+            &mut out_loops[..num_loops],
+        );
+    } else {
+        let mut helix_llrs = vec![0.0_f64; m];
+        let mut local_llrs = vec![0.0_f64; num_loops];
+        let mut msg_fwd = vec![0.0_f64; num_loops];
+        let mut msg_bwd = vec![0.0_f64; num_loops];
+
+        for (i, &h) in input.helices.iter().enumerate() {
+            let (post, llr, non_fin) = eval_single_tm_helix_f64(h, input.cost_profile);
+            out_helices[i] = post;
+            helix_llrs[i] = llr;
+            any_corrupted |= non_fin;
+        }
+        write_loop_posteriors(
+            input,
+            &helix_llrs,
+            &mut local_llrs,
+            &mut msg_fwd,
+            &mut msg_bwd,
+            any_corrupted,
+            &mut out_loops[..num_loops],
+        );
+    }
+    Ok(())
+}
+
+/// Convenience allocating wrapper around [`fuse_tm_helix_and_loop_sidedness_into`].
+#[must_use]
+pub fn fuse_tm_helix_and_loop_sidedness(
+    input: &TmTopologyFusionInput<'_>,
+) -> TmTopologyFusionResult {
+    let m = input.helices.len();
+    let placeholder_helix = TmHelixPosterior {
+        p_tm: 0.0,
+        log_odds: 0.0,
+        tier: BayesianDecisionTier::AmbiguousAbstain,
+        evidence_terms: EvidenceTrail::new(),
+    };
+    let placeholder_loop = LoopSidednessPosterior {
+        p_lumenal: 0.0,
+        log_odds: 0.0,
+        tier: BayesianDecisionTier::AmbiguousAbstain,
+        evidence_terms: EvidenceTrail::new(),
+    };
+    let mut helices = vec![placeholder_helix; m];
+    let mut loops = vec![placeholder_loop; m + 1];
+    let _ = fuse_tm_helix_and_loop_sidedness_into(input, &mut helices, &mut loops);
+    TmTopologyFusionResult { helices, loops }
+}
+
+// ---------------------------------------------------------------------------
+// Fusion 3: ER OST N-Glycosylation Site Occupancy
+// ---------------------------------------------------------------------------
+
+/// Fuses Gavel & von Heijne (1990) `N-X-T`/`N-X-S` sequon prior, Shakin-Eshleman (1996) /
+/// Shrimal (2013) kinetic modifiers, Petrescu (2004) / Allen (1995) 3D steric burial & disulfide
+/// LLRs, and exact product-law upstream $P(\text{lumenal})$.
+#[must_use]
+pub fn fuse_nglyc_site_occupancy(input: NglycBayesianInput) -> NglycBayesianPosterior {
+    let lum_non_finite = !input.p_lumenal.is_finite();
+    let p_lum_f64 = if lum_non_finite {
+        0.5
+    } else {
+        f64::from(input.p_lumenal).clamp(0.0, 1.0)
+    };
+    let p_lumenal = cast_f64_to_f32_prob(p_lum_f64);
+
+    if input.x_res == Residue::P || !matches!(input.st_res, Residue::S | Residue::T) {
+        let mut trail = EvidenceTrail::new();
+        trail.push(EvidenceTermKind::InvalidSequonMotif, -BAYES_LOG_ODDS_CLAMP);
+        return NglycBayesianPosterior {
+            p_glycosylated: 0.0,
+            p_ost_given_lumenal: 0.0,
+            p_lumenal,
+            ost_log_odds: cast_f64_to_f32_llr(-BAYES_LOG_ODDS_CLAMP),
+            tier: BayesianDecisionTier::ConfidentNegative,
+            ost_evidence_terms: trail,
+        };
+    }
+
+    let mut trail = EvidenceTrail::new();
+    let is_nxs = input.st_res == Residue::S;
+    let prior_llr = if is_nxs {
+        NGLYC_NXS_PRIOR_LLR
+    } else {
+        NGLYC_NXT_PRIOR_LLR
+    };
+    trail.push(EvidenceTermKind::NglycSequonPrior, prior_llr);
+    let mut ost_llr = prior_llr;
+
+    if is_nxs && is_shakin_eshleman_inhibitory_x(input.x_res) {
+        trail.push(
+            EvidenceTermKind::NglycInhibitoryX,
+            NGLYC_SHAKIN_ESHLEMAN_X_LLR,
+        );
+        ost_llr += NGLYC_SHAKIN_ESHLEMAN_X_LLR;
+    }
+    if is_nxs && input.c_term_dist_aa <= NGLYC_CTERM_STT3A_CUTOFF_AA {
+        trail.push(
+            EvidenceTermKind::NglycCtermStt3aEscape,
+            NGLYC_SHRIMAL_CTERM_NXS_LLR,
+        );
+        ost_llr += NGLYC_SHRIMAL_CTERM_NXS_LLR;
+    }
+
+    if let Nglyc3dStericEvidence::Modeled3d {
+        hse_up,
+        local_fold,
+        disulfide_proximity,
+    } = input.steric_3d
+    {
+        let hse_llr = f64::from(NGLYC_HSE_UP_LLR_32[usize::from(hse_up.min(31))]);
+        trail.push(EvidenceTermKind::Nglyc3dHseUpBurial, hse_llr);
+        ost_llr += hse_llr;
+
+        let fold_llr = match local_fold {
+            Nglyc3dLocalFold::CoilOrTurn => NGLYC_3D_COIL_LLR,
+            Nglyc3dLocalFold::SecondaryStructureCore => NGLYC_3D_CORE_LLR,
+        };
+        trail.push(EvidenceTermKind::Nglyc3dLocalFold, fold_llr);
+        ost_llr += fold_llr;
+
+        let ss_llr = match disulfide_proximity {
+            Nglyc3dDisulfideProximity::None => 0.0,
+            Nglyc3dDisulfideProximity::AdjacentFlank => NGLYC_3D_SS_FLANK_LLR,
+            Nglyc3dDisulfideProximity::WithinSequonTripeptide => NGLYC_3D_SS_WITHIN_LLR,
+        };
+        if ss_llr != 0.0 {
+            trail.push(EvidenceTermKind::Nglyc3dDisulfideProximity, ss_llr);
+            ost_llr += ss_llr;
+        }
+    }
+
+    let p_ost_f64 = sigma_f64(ost_llr);
+    let p_glyc_f64 = p_ost_f64 * p_lum_f64;
+    let p_glycosylated = cast_f64_to_f32_prob(p_glyc_f64);
+    let tier = classify_decision_tier(p_glycosylated, input.cost_profile, lum_non_finite);
+
+    NglycBayesianPosterior {
+        p_glycosylated,
+        p_ost_given_lumenal: cast_f64_to_f32_prob(p_ost_f64),
+        p_lumenal,
+        ost_log_odds: cast_f64_to_f32_llr(ost_llr),
+        tier,
+        ost_evidence_terms: trail,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fusion 4: Obligate Cofactor Posterior
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn identity_confidence_weight(max_seq_identity_pct: f32) -> f64 {
+    if !max_seq_identity_pct.is_finite() {
+        return 0.0;
+    }
+    let frac = (f64::from(max_seq_identity_pct) / 100.0).clamp(0.0, 1.0);
+    frac * frac
+}
+
+/// Fuses Empirical Bayes `UniProtKB×Pfam` prior, `CheckMyMetal` 3D coordination geometry,
+/// experimentally resolved `pdb_holo` homolog evidence, and negative experimental-apo evidence.
+#[must_use]
+pub fn fuse_cofactor_posterior(input: CofactorBayesianInput) -> CofactorBayesianPosterior {
+    let mut trail = EvidenceTrail::new();
+
+    let (prior_kind, prior_llr) = match input.pfam_eb_prior {
+        Some(p) if p.is_finite() => (
+            EvidenceTermKind::PfamEmpiricalBayesPrior,
+            logit_bernoulli_f64(f64::from(p).clamp(0.0, 1.0)),
+        ),
+        _ => (
+            EvidenceTermKind::Prior,
+            logit_bernoulli_f64(COFACTOR_BASE_PRIOR_PROB),
+        ),
+    };
+    trail.push(prior_kind, prior_llr);
+    let mut log_odds = prior_llr;
+
+    let cmm_llr = match input.cmm_geometry {
+        CheckMyMetalGeometryGrade::Unavailable => 0.0,
+        CheckMyMetalGeometryGrade::RejectedStericOrArtifact => COFACTOR_CMM_REJECTED_LLR,
+        CheckMyMetalGeometryGrade::PartialCoordination => COFACTOR_CMM_PARTIAL_LLR,
+        CheckMyMetalGeometryGrade::CanonicalVetted => COFACTOR_CMM_CANONICAL_LLR,
+    };
+    if cmm_llr != 0.0 {
+        trail.push(EvidenceTermKind::CheckMyMetal3dGeometry, cmm_llr);
+        log_odds += cmm_llr;
+    }
+
+    if input.pdb_holo.holo_hit_count > 0 {
+        let w = identity_confidence_weight(input.pdb_holo.max_seq_identity_pct);
+        let holo_llr = (COFACTOR_HOLO_SCALE * f64::from(input.pdb_holo.holo_hit_count).ln_1p() * w)
+            .clamp(0.0, COFACTOR_HOLO_MAX_LLR);
+        if holo_llr > 0.0 {
+            trail.push(EvidenceTermKind::PdbHoloHomologEvidence, holo_llr);
+            log_odds += holo_llr;
+        }
+    }
+
+    if input.experimental_apo.apo_hit_count > 0 {
+        let w = identity_confidence_weight(input.experimental_apo.max_seq_identity_pct);
+        let apo_llr =
+            (COFACTOR_APO_SCALE * f64::from(input.experimental_apo.apo_hit_count).ln_1p() * w)
+                .clamp(COFACTOR_APO_MIN_LLR, 0.0);
+        if apo_llr < 0.0 {
+            trail.push(EvidenceTermKind::ExperimentalApoNegativeEvidence, apo_llr);
+            log_odds += apo_llr;
+        }
+    }
+
+    let p_cofactor = cast_f64_to_f32_prob(sigma_f64(log_odds));
+    let tier = classify_decision_tier(p_cofactor, input.cost_profile, false);
+
+    CofactorBayesianPosterior {
+        p_cofactor,
+        log_odds: cast_f64_to_f32_llr(log_odds),
+        tier,
+        evidence_terms: trail,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hmm_with(p_sp: f32, p_tm1: f32, map_c: Option<u16>) -> SignalPeptideHmmPosterior {
+        SignalPeptideHmmPosterior {
+            p_sp,
+            p_tm1_anchor: p_tm1,
+            map_cleavage_pos: map_c,
+            cleavage_cdf_prefix: [0.0; 65],
+        }
+    }
+
+    #[test]
+    fn chow_decision_tiers_respect_both_cost_profiles_and_fail_safe_non_finite() {
+        for profile in [
+            DecisionCostProfile::HighFpCostWarningOrCrop,
+            DecisionCostProfile::LowCostInfoHint,
+        ] {
+            assert_eq!(
+                classify_decision_tier(0.20, profile, false),
+                BayesianDecisionTier::ConfidentNegative
+            );
+            assert_eq!(
+                classify_decision_tier(0.21, profile, false),
+                BayesianDecisionTier::AmbiguousAbstain
+            );
+            assert_eq!(
+                classify_decision_tier(f32::NAN, profile, false),
+                BayesianDecisionTier::AmbiguousAbstain
+            );
+            assert_eq!(
+                classify_decision_tier(f32::INFINITY, profile, false),
+                BayesianDecisionTier::AmbiguousAbstain
+            );
+            assert_eq!(
+                classify_decision_tier(0.99, profile, true),
+                BayesianDecisionTier::AmbiguousAbstain
+            );
+        }
+        assert_eq!(
+            classify_decision_tier(0.50, DecisionCostProfile::HighFpCostWarningOrCrop, false),
+            BayesianDecisionTier::AmbiguousAbstain
+        );
+        assert_eq!(
+            classify_decision_tier(0.80, DecisionCostProfile::HighFpCostWarningOrCrop, false),
+            BayesianDecisionTier::ConfidentPositive
+        );
+        assert_eq!(
+            classify_decision_tier(0.50, DecisionCostProfile::LowCostInfoHint, false),
+            BayesianDecisionTier::ConfidentPositive
+        );
+    }
+
+    #[test]
+    fn fuse_n_term_sp_vs_tm1_additivity_curated_dominance_monotonicity_and_nan_safety() {
+        // 1. Exact log-odds additivity & simplex sum == 1.0
+        let post = fuse_n_term_sp_vs_tm1(NTermSpVsTm1Input {
+            hmm: hmm_with(0.75, 0.15, Some(22)),
+            curated_sp: CuratedSpPrior::Unannotated,
+            hessa_tm1_dg_kcal: Some(-1.8),
+            cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
+        });
+        assert!((post.sp_evidence_terms.sum_log_odds() - post.sp_bg_log_odds).abs() <= 1e-5);
+        assert!((post.tm1_evidence_terms.sum_log_odds() - post.tm1_bg_log_odds).abs() <= 1e-5);
+        assert!((post.p_sp + post.p_tm1_anchor + post.p_cytosolic - 1.0).abs() <= 1e-5);
+
+        // 2. Curated Swiss-Prot dominance over maximal HMM false negative, TM1 confusion, & FP
+        let cur_over_fn = fuse_n_term_sp_vs_tm1(NTermSpVsTm1Input {
+            hmm: hmm_with(0.0, 0.0, None),
+            curated_sp: CuratedSpPrior::CuratedPositive {
+                cleavage_end: NonZeroU16::new(24),
+            },
+            hessa_tm1_dg_kcal: None,
+            cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
+        });
+        assert_eq!(cur_over_fn.sp_tier, BayesianDecisionTier::ConfidentPositive);
+        assert!(cur_over_fn.p_sp >= 0.85);
+        assert_eq!(cur_over_fn.map_cleavage_pos, Some(24));
+
+        let cur_over_tm1 = fuse_n_term_sp_vs_tm1(NTermSpVsTm1Input {
+            hmm: hmm_with(0.0, 1.0, None),
+            curated_sp: CuratedSpPrior::CuratedPositive { cleavage_end: None },
+            hessa_tm1_dg_kcal: None,
+            cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
+        });
+        assert_eq!(
+            cur_over_tm1.sp_tier,
+            BayesianDecisionTier::ConfidentPositive
+        );
+        assert!(cur_over_tm1.p_sp >= 0.90);
+
+        let cur_neg_over_fp = fuse_n_term_sp_vs_tm1(NTermSpVsTm1Input {
+            hmm: hmm_with(1.0, 0.0, Some(20)),
+            curated_sp: CuratedSpPrior::CuratedNegative,
+            hessa_tm1_dg_kcal: None,
+            cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
+        });
+        assert_eq!(
+            cur_neg_over_fp.sp_tier,
+            BayesianDecisionTier::ConfidentNegative
+        );
+        assert!(cur_neg_over_fp.p_sp <= 0.20);
+        assert_eq!(cur_neg_over_fp.map_cleavage_pos, None);
+
+        // 3. Monotonicity in hessa_tm1_dg_kcal (more negative => higher p_tm1_anchor)
+        let mut prev_tm1 = 0.0_f32;
+        for dg in [4.0_f32, 2.0, 0.0, -1.5, -3.0, -5.0] {
+            let r = fuse_n_term_sp_vs_tm1(NTermSpVsTm1Input {
+                hmm: hmm_with(0.30, 0.30, Some(20)),
+                curated_sp: CuratedSpPrior::Unannotated,
+                hessa_tm1_dg_kcal: Some(dg),
+                cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
+            });
+            assert!(r.p_tm1_anchor >= prev_tm1 - 1e-6);
+            prev_tm1 = r.p_tm1_anchor;
+        }
+
+        // 4. Non-finite HMM simplex & out-of-simplex fail-safe under BOTH cost profiles
+        for profile in [
+            DecisionCostProfile::HighFpCostWarningOrCrop,
+            DecisionCostProfile::LowCostInfoHint,
+        ] {
+            let nan_res = fuse_n_term_sp_vs_tm1(NTermSpVsTm1Input {
+                hmm: hmm_with(f32::NAN, f32::INFINITY, None),
+                curated_sp: CuratedSpPrior::Unannotated,
+                hessa_tm1_dg_kcal: Some(f32::NAN),
+                cost_profile: profile,
+            });
+            assert_eq!(nan_res.sp_tier, BayesianDecisionTier::AmbiguousAbstain);
+            assert_eq!(nan_res.tm1_tier, BayesianDecisionTier::AmbiguousAbstain);
+            assert!((nan_res.p_sp - 1.0 / 3.0).abs() <= 1e-5);
+            assert!((nan_res.p_tm1_anchor - 1.0 / 3.0).abs() <= 1e-5);
+            assert!((nan_res.p_cytosolic - 1.0 / 3.0).abs() <= 1e-5);
+        }
+
+        let oos = fuse_n_term_sp_vs_tm1(NTermSpVsTm1Input {
+            hmm: hmm_with(0.8, 0.8, None),
+            curated_sp: CuratedSpPrior::Unannotated,
+            hessa_tm1_dg_kcal: None,
+            cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
+        });
+        assert!((oos.p_sp + oos.p_tm1_anchor + oos.p_cytosolic - 1.0).abs() <= 1e-5);
+        assert!((oos.p_sp - oos.p_tm1_anchor).abs() <= 1e-5);
+    }
+
+    #[test]
+    fn tm_helix_suppresses_cyp3a4_internal_helix_and_preserves_q_to_zero_continuity() {
+        let cyp_internal = fuse_single_tm_helix_posterior(
+            TmHelixEvidenceInput {
+                hessa_dg_kcal: -0.48,
+                domain_context: TmHelixDomainContext::InsideGlobularPfam,
+                slab_3d: Tm3dSlabEvidence::Unmodeled,
+                insertion_context: TmInsertionContext::Standalone,
+            },
+            DecisionCostProfile::HighFpCostWarningOrCrop,
+        );
+        assert!(
+            cyp_internal.p_tm <= 0.20,
+            "Weak internal -0.48 kcal/mol helix inside globular Pfam must be suppressed: p_tm={}",
+            cyp_internal.p_tm
+        );
+        assert_eq!(cyp_internal.tier, BayesianDecisionTier::ConfidentNegative);
+        assert!((cyp_internal.evidence_terms.sum_log_odds() - cyp_internal.log_odds).abs() <= 1e-5);
+
+        let refuted_topo = fuse_tm_helix_and_loop_sidedness(&TmTopologyFusionInput {
+            helices: &[TmHelixEvidenceInput {
+                hessa_dg_kcal: 2.0,
+                domain_context: TmHelixDomainContext::InsidePfamAnd3dGlobular,
+                slab_3d: Tm3dSlabEvidence::DisprovedSolubleNonSlab,
+                insertion_context: TmInsertionContext::Standalone,
+            }],
+            loops: &[
+                LoopEvidenceInput {
+                    flanking_kr_count: 0,
+                    flanking_window_len: 0,
+                },
+                LoopEvidenceInput {
+                    flanking_kr_count: 0,
+                    flanking_window_len: 0,
+                },
+            ],
+            sp_posterior: 0.01,
+            tail_anchored_prior: TailAnchoredPrior::None,
+            cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
+        });
+        assert_eq!(
+            refuted_topo.loops[0].tier,
+            BayesianDecisionTier::ConfidentNegative
+        );
+    }
+
+    #[test]
+    fn tm_topology_propagates_borderline_gpcr_tm7_abstention_vs_confident_ctail() {
+        let strong_tm = TmHelixEvidenceInput {
+            hessa_dg_kcal: -2.5,
+            domain_context: TmHelixDomainContext::None,
+            slab_3d: Tm3dSlabEvidence::Unmodeled,
+            insertion_context: TmInsertionContext::MultiPassCooperative,
+        };
+        let borderline_tm7 = TmHelixEvidenceInput {
+            hessa_dg_kcal: 0.0,
+            domain_context: TmHelixDomainContext::None,
+            slab_3d: Tm3dSlabEvidence::Unmodeled,
+            insertion_context: TmInsertionContext::Standalone,
+        };
+        let gpcr_loops = [
+            LoopEvidenceInput {
+                flanking_kr_count: 1,
+                flanking_window_len: 20,
+            },
+            LoopEvidenceInput {
+                flanking_kr_count: 5,
+                flanking_window_len: 15,
+            },
+            LoopEvidenceInput {
+                flanking_kr_count: 0,
+                flanking_window_len: 15,
+            },
+            LoopEvidenceInput {
+                flanking_kr_count: 6,
+                flanking_window_len: 18,
+            },
+            LoopEvidenceInput {
+                flanking_kr_count: 1,
+                flanking_window_len: 20,
+            },
+            LoopEvidenceInput {
+                flanking_kr_count: 7,
+                flanking_window_len: 20,
+            },
+            LoopEvidenceInput {
+                flanking_kr_count: 1,
+                flanking_window_len: 15,
+            },
+            LoopEvidenceInput {
+                flanking_kr_count: 0,
+                flanking_window_len: 0,
+            },
+        ];
+
+        let gpcr_borderline = fuse_tm_helix_and_loop_sidedness(&TmTopologyFusionInput {
+            helices: &[
+                strong_tm,
+                strong_tm,
+                strong_tm,
+                strong_tm,
+                strong_tm,
+                strong_tm,
+                borderline_tm7,
+            ],
+            loops: &gpcr_loops,
+            sp_posterior: 0.0,
+            tail_anchored_prior: TailAnchoredPrior::None,
+            cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
+        });
+        assert_eq!(
+            gpcr_borderline.loops[0].tier,
+            BayesianDecisionTier::ConfidentPositive
+        );
+        assert_eq!(
+            gpcr_borderline.loops[6].tier,
+            BayesianDecisionTier::ConfidentPositive
+        );
+        assert_eq!(
+            gpcr_borderline.loops[7].tier,
+            BayesianDecisionTier::AmbiguousAbstain
+        );
+        assert!(
+            gpcr_borderline.loops[7].p_lumenal > 0.20 && gpcr_borderline.loops[7].p_lumenal < 0.80
+        );
+        for (k, lp) in gpcr_borderline.loops.iter().enumerate() {
+            assert!(
+                (lp.evidence_terms.sum_log_odds() - lp.log_odds).abs() <= 1e-4,
+                "Loop {k} additivity mismatch"
+            );
+        }
+
+        let gpcr_confident = fuse_tm_helix_and_loop_sidedness(&TmTopologyFusionInput {
+            helices: &[strong_tm; 7],
+            loops: &gpcr_loops,
+            sp_posterior: 0.0,
+            tail_anchored_prior: TailAnchoredPrior::None,
+            cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
+        });
+        assert_eq!(
+            gpcr_confident.loops[7].tier,
+            BayesianDecisionTier::ConfidentNegative
+        );
+    }
+
+    #[test]
+    fn tm_topology_handles_zero_helices_type4_and_large_m_without_truncation() {
+        let m0 = fuse_tm_helix_and_loop_sidedness(&TmTopologyFusionInput {
+            helices: &[],
+            loops: &[],
+            sp_posterior: 0.94,
+            tail_anchored_prior: TailAnchoredPrior::TypeIvTailAnchor,
+            cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
+        });
+        assert_eq!(m0.loops.len(), 1);
+        assert!((m0.loops[0].p_lumenal - 0.94).abs() <= 1e-4);
+        assert_eq!(m0.loops[0].tier, BayesianDecisionTier::ConfidentPositive);
+
+        let tm1 = TmHelixEvidenceInput {
+            hessa_dg_kcal: -3.0,
+            domain_context: TmHelixDomainContext::None,
+            slab_3d: Tm3dSlabEvidence::Unmodeled,
+            insertion_context: TmInsertionContext::Standalone,
+        };
+        let t4 = fuse_tm_helix_and_loop_sidedness(&TmTopologyFusionInput {
+            helices: &[tm1],
+            loops: &[],
+            sp_posterior: 0.0,
+            tail_anchored_prior: TailAnchoredPrior::TypeIvTailAnchor,
+            cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
+        });
+        assert_eq!(t4.loops[0].tier, BayesianDecisionTier::ConfidentNegative);
+        assert_eq!(t4.loops[1].tier, BayesianDecisionTier::ConfidentPositive);
+
+        let ultra_tm = TmHelixEvidenceInput {
+            hessa_dg_kcal: -10.0,
+            domain_context: TmHelixDomainContext::None,
+            slab_3d: Tm3dSlabEvidence::CorroboratedByBundleSlab,
+            insertion_context: TmInsertionContext::MultiPassCooperative,
+        };
+        let helices70 = vec![ultra_tm; 70];
+        let loops71 = vec![LoopEvidenceInput::default(); 71];
+        let res70 = fuse_tm_helix_and_loop_sidedness(&TmTopologyFusionInput {
+            helices: &helices70,
+            loops: &loops71,
+            sp_posterior: 0.99,
+            tail_anchored_prior: TailAnchoredPrior::None,
+            cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
+        });
+        assert_eq!(res70.helices.len(), 70);
+        assert_eq!(res70.loops.len(), 71);
+        for (k, lp) in res70.loops.iter().enumerate() {
+            assert!(lp.p_lumenal.is_finite() && lp.log_odds.is_finite());
+            assert!((lp.evidence_terms.sum_log_odds() - lp.log_odds).abs() <= 1e-4);
+            let expected = if k % 2 == 0 {
+                BayesianDecisionTier::ConfidentPositive
+            } else {
+                BayesianDecisionTier::ConfidentNegative
+            };
+            assert_eq!(lp.tier, expected);
+        }
+    }
+
+    #[test]
+    fn tm_topology_fails_closed_on_undersized_buffers_and_non_finite_inputs() {
+        let tm1 = TmHelixEvidenceInput {
+            hessa_dg_kcal: -3.0,
+            domain_context: TmHelixDomainContext::None,
+            slab_3d: Tm3dSlabEvidence::Unmodeled,
+            insertion_context: TmInsertionContext::Standalone,
+        };
+        let ph_h =
+            fuse_single_tm_helix_posterior(tm1, DecisionCostProfile::HighFpCostWarningOrCrop);
+        let ph_l = LoopSidednessPosterior {
+            p_lumenal: 0.5,
+            log_odds: 0.0,
+            tier: BayesianDecisionTier::AmbiguousAbstain,
+            evidence_terms: EvidenceTrail::new(),
+        };
+        let inp1 = TmTopologyFusionInput {
+            helices: &[tm1],
+            loops: &[],
+            sp_posterior: 0.5,
+            tail_anchored_prior: TailAnchoredPrior::None,
+            cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
+        };
+        let mut small_h = [];
+        let mut small_l = [ph_l; 1];
+        assert_eq!(
+            fuse_tm_helix_and_loop_sidedness_into(&inp1, &mut small_h, &mut small_l),
+            Err(TmFusionBufferError::HelicesSliceTooSmall {
+                needed: 1,
+                provided: 0
+            })
+        );
+        let mut ok_h = [ph_h; 1];
+        assert_eq!(
+            fuse_tm_helix_and_loop_sidedness_into(&inp1, &mut ok_h, &mut small_l),
+            Err(TmFusionBufferError::LoopsSliceTooSmall {
+                needed: 2,
+                provided: 1
+            })
+        );
+
+        for profile in [
+            DecisionCostProfile::HighFpCostWarningOrCrop,
+            DecisionCostProfile::LowCostInfoHint,
+        ] {
+            let nan_h = TmHelixEvidenceInput {
+                hessa_dg_kcal: f32::NAN,
+                domain_context: TmHelixDomainContext::None,
+                slab_3d: Tm3dSlabEvidence::Unmodeled,
+                insertion_context: TmInsertionContext::MultiPassCooperative,
+            };
+            assert_eq!(
+                fuse_single_tm_helix_posterior(nan_h, profile).tier,
+                BayesianDecisionTier::AmbiguousAbstain
+            );
+            let topo_nan_h = fuse_tm_helix_and_loop_sidedness(&TmTopologyFusionInput {
+                helices: &[nan_h],
+                loops: &[],
+                sp_posterior: 0.99,
+                tail_anchored_prior: TailAnchoredPrior::None,
+                cost_profile: profile,
+            });
+            assert!(
+                topo_nan_h
+                    .loops
+                    .iter()
+                    .all(|l| l.tier == BayesianDecisionTier::AmbiguousAbstain)
+            );
+            let topo_nan_sp = fuse_tm_helix_and_loop_sidedness(&TmTopologyFusionInput {
+                helices: &[tm1],
+                loops: &[],
+                sp_posterior: f32::NAN,
+                tail_anchored_prior: TailAnchoredPrior::None,
+                cost_profile: profile,
+            });
+            assert!(
+                topo_nan_sp
+                    .loops
+                    .iter()
+                    .all(|l| l.tier == BayesianDecisionTier::AmbiguousAbstain)
+            );
+        }
+    }
+
+    #[test]
+    fn fuse_nglyc_additivity_and_monotonicity_across_hse_and_sequon() {
+        let exposed_nxt = fuse_nglyc_site_occupancy(NglycBayesianInput {
+            x_res: Residue::A,
+            st_res: Residue::T,
+            c_term_dist_aa: 150,
+            steric_3d: Nglyc3dStericEvidence::Modeled3d {
+                hse_up: 2,
+                local_fold: Nglyc3dLocalFold::CoilOrTurn,
+                disulfide_proximity: Nglyc3dDisulfideProximity::None,
+            },
+            p_lumenal: 0.98,
+            cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
+        });
+        assert_eq!(exposed_nxt.tier, BayesianDecisionTier::ConfidentPositive);
+        assert!(
+            (exposed_nxt.ost_evidence_terms.sum_log_odds() - exposed_nxt.ost_log_odds).abs()
+                <= 1e-5
+        );
+        assert!(
+            (exposed_nxt.p_glycosylated - exposed_nxt.p_ost_given_lumenal * exposed_nxt.p_lumenal)
+                .abs()
+                <= 1e-5
+        );
+
+        let buried_nxs = fuse_nglyc_site_occupancy(NglycBayesianInput {
+            x_res: Residue::A,
+            st_res: Residue::S,
+            c_term_dist_aa: 150,
+            steric_3d: Nglyc3dStericEvidence::Modeled3d {
+                hse_up: 14,
+                local_fold: Nglyc3dLocalFold::SecondaryStructureCore,
+                disulfide_proximity: Nglyc3dDisulfideProximity::None,
+            },
+            p_lumenal: 0.98,
+            cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
+        });
+        assert_eq!(buried_nxs.tier, BayesianDecisionTier::ConfidentNegative);
+
+        let mut prev_p = 1.0_f32;
+        for hse in 0u8..=31 {
+            let mk = |st_res| {
+                fuse_nglyc_site_occupancy(NglycBayesianInput {
+                    x_res: Residue::A,
+                    st_res,
+                    c_term_dist_aa: 120,
+                    steric_3d: Nglyc3dStericEvidence::Modeled3d {
+                        hse_up: hse,
+                        local_fold: Nglyc3dLocalFold::CoilOrTurn,
+                        disulfide_proximity: Nglyc3dDisulfideProximity::None,
+                    },
+                    p_lumenal: 0.95,
+                    cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
+                })
+            };
+            let cur_t = mk(Residue::T);
+            let cur_s = mk(Residue::S);
+            assert!(cur_t.p_glycosylated <= prev_p + 1e-6);
+            assert!(cur_t.p_glycosylated >= cur_s.p_glycosylated);
+            prev_p = cur_t.p_glycosylated;
+        }
+    }
+
+    #[test]
+    fn fuse_nglyc_abstains_on_borderline_lumenal_and_sanitizes_invalid_or_nan_inputs() {
+        let abst = fuse_nglyc_site_occupancy(NglycBayesianInput {
+            x_res: Residue::A,
+            st_res: Residue::T,
+            c_term_dist_aa: 150,
+            steric_3d: Nglyc3dStericEvidence::Unmodeled1d,
+            p_lumenal: 0.50,
+            cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
+        });
+        assert_eq!(abst.tier, BayesianDecisionTier::AmbiguousAbstain);
+
+        let inv = fuse_nglyc_site_occupancy(NglycBayesianInput {
+            x_res: Residue::P,
+            st_res: Residue::T,
+            c_term_dist_aa: 100,
+            steric_3d: Nglyc3dStericEvidence::Unmodeled1d,
+            p_lumenal: f32::NAN,
+            cost_profile: DecisionCostProfile::LowCostInfoHint,
+        });
+        assert_eq!(inv.p_glycosylated, 0.0);
+        assert_eq!(inv.p_ost_given_lumenal, 0.0);
+        assert!(inv.p_lumenal.is_finite());
+        assert_eq!(inv.tier, BayesianDecisionTier::ConfidentNegative);
+
+        for profile in [
+            DecisionCostProfile::HighFpCostWarningOrCrop,
+            DecisionCostProfile::LowCostInfoHint,
+        ] {
+            let nan_lum = fuse_nglyc_site_occupancy(NglycBayesianInput {
+                x_res: Residue::A,
+                st_res: Residue::T,
+                c_term_dist_aa: 150,
+                steric_3d: Nglyc3dStericEvidence::Unmodeled1d,
+                p_lumenal: f32::NAN,
+                cost_profile: profile,
+            });
+            assert!(nan_lum.p_lumenal.is_finite() && nan_lum.p_glycosylated.is_finite());
+            assert_eq!(nan_lum.tier, BayesianDecisionTier::AmbiguousAbstain);
+        }
+    }
+
+    #[test]
+    fn fuse_cofactor_additivity_monotonicity_apo_suppression_and_nan_fallback() {
+        // 1. High Pfam EB + CheckMyMetal + holo PDBs -> ConfidentPositive
+        let holo = fuse_cofactor_posterior(CofactorBayesianInput {
+            pfam_eb_prior: Some(0.92),
+            cmm_geometry: CheckMyMetalGeometryGrade::CanonicalVetted,
+            pdb_holo: PdbHoloHomologEvidence {
+                holo_hit_count: 3,
+                max_seq_identity_pct: 95.0,
+            },
+            experimental_apo: ExperimentalApoEvidence::default(),
+            cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
+        });
+        assert_eq!(holo.tier, BayesianDecisionTier::ConfidentPositive);
+        assert!((holo.evidence_terms.sum_log_odds() - holo.log_odds).abs() <= 1e-5);
+
+        // 2. Monotonicity: increasing apo_hit_count decreases p_cofactor; increasing holo increases it
+        let apo0 = fuse_cofactor_posterior(CofactorBayesianInput {
+            pfam_eb_prior: Some(0.80),
+            cmm_geometry: CheckMyMetalGeometryGrade::Unavailable,
+            pdb_holo: PdbHoloHomologEvidence::default(),
+            experimental_apo: ExperimentalApoEvidence {
+                apo_hit_count: 0,
+                max_seq_identity_pct: 98.0,
+            },
+            cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
+        });
+        let apo5 = fuse_cofactor_posterior(CofactorBayesianInput {
+            pfam_eb_prior: Some(0.80),
+            cmm_geometry: CheckMyMetalGeometryGrade::Unavailable,
+            pdb_holo: PdbHoloHomologEvidence::default(),
+            experimental_apo: ExperimentalApoEvidence {
+                apo_hit_count: 5,
+                max_seq_identity_pct: 98.0,
+            },
+            cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
+        });
+        assert!(apo5.p_cofactor < apo0.p_cofactor);
+        assert_eq!(apo5.tier, BayesianDecisionTier::ConfidentNegative);
+
+        // 3. pfam_eb_prior = Some(NaN) falls back identically to None (proteome base 0.08, NEVER 0.50!)
+        for profile in [
+            DecisionCostProfile::HighFpCostWarningOrCrop,
+            DecisionCostProfile::LowCostInfoHint,
+        ] {
+            let base = fuse_cofactor_posterior(CofactorBayesianInput {
+                pfam_eb_prior: None,
+                cmm_geometry: CheckMyMetalGeometryGrade::Unavailable,
+                pdb_holo: PdbHoloHomologEvidence {
+                    holo_hit_count: 2,
+                    max_seq_identity_pct: f32::NAN,
+                },
+                experimental_apo: ExperimentalApoEvidence {
+                    apo_hit_count: 2,
+                    max_seq_identity_pct: f32::INFINITY,
+                },
+                cost_profile: profile,
+            });
+            let nan_prior = fuse_cofactor_posterior(CofactorBayesianInput {
+                pfam_eb_prior: Some(f32::NAN),
+                cmm_geometry: CheckMyMetalGeometryGrade::Unavailable,
+                pdb_holo: PdbHoloHomologEvidence {
+                    holo_hit_count: 2,
+                    max_seq_identity_pct: f32::NAN,
+                },
+                experimental_apo: ExperimentalApoEvidence {
+                    apo_hit_count: 2,
+                    max_seq_identity_pct: f32::INFINITY,
+                },
+                cost_profile: profile,
+            });
+            assert_eq!(base, nan_prior);
+            assert_eq!(nan_prior.tier, BayesianDecisionTier::ConfidentNegative);
+            assert!(nan_prior.p_cofactor <= 0.10);
+        }
+    }
+
+    #[test]
+    fn evidence_trail_rejects_oversized_wire_len_and_bounds_slice_access() {
+        let mut trail = EvidenceTrail::new();
+        trail.push(EvidenceTermKind::Prior, -2.0);
+        let json = serde_json::to_string(&trail).expect("serialize EvidenceTrail");
+        let rt: EvidenceTrail = serde_json::from_str(&json).expect("deserialize valid trail");
+        assert_eq!(rt, trail);
+
+        let bad_json = json.replace("\"len\":1", "\"len\":255");
+        assert!(
+            serde_json::from_str::<EvidenceTrail>(&bad_json).is_err(),
+            "deserializing len > MAX_EVIDENCE_TERMS must fail cleanly"
+        );
+
+        // Defense-in-depth: even if mutated in-crate past capacity, len()/as_slice()/sum_log_odds() never panic
+        let corrupt = EvidenceTrail {
+            terms: trail.terms,
+            len: 255,
+        };
+        assert_eq!(corrupt.len(), MAX_EVIDENCE_TERMS);
+        assert_eq!(corrupt.as_slice().len(), MAX_EVIDENCE_TERMS);
+        assert!((corrupt.sum_log_odds() - (-2.0)).abs() <= 1e-6);
+    }
+}

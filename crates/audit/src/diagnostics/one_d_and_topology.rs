@@ -64,6 +64,45 @@ pub(super) fn append_chain_selenocysteine_diagnostic(
     );
 }
 
+/// Emits an explicit UAG-amber-recoding (`pylT`/`pylS`) warning whenever a construct chain encodes
+/// one or more pyrrolysine (`O`) residues (`INV-S3A-SYN-GUARDS-8`).
+pub(super) fn append_chain_pyrrolysine_diagnostic(
+    chain: &ChainViabilityDto,
+    pyrrolysine_positions: &[ConstructPos1],
+    out: &mut Vec<ConstructDiagnosticItemDto>,
+) {
+    let Some(&first_pos) = pyrrolysine_positions.first() else {
+        return;
+    };
+    let preview: Vec<String> = pyrrolysine_positions
+        .iter()
+        .take(4)
+        .map(|p| format!("Pyl{}", p.get()))
+        .collect();
+    let more_suffix = if pyrrolysine_positions.len() > preview.len() {
+        format!(" (+{} more)", pyrrolysine_positions.len() - preview.len())
+    } else {
+        String::new()
+    };
+    out.push(
+        ConstructDiagnosticItemDto::for_chain(
+            chain,
+            ConstructDiagnosticSeverity::Warning,
+            ConstructDiagnosticCategory::InputValidation,
+            ConstructSpan1::try_new(first_pos, first_pos),
+            AuditDiagnosticCode::AmbiguousResidueDetected,
+            format!(
+                "{} pyrrolysine (O) residue(s) detected ({}{more_suffix}): UAG amber stop-codon recoding requires an orthogonal pylT/pylS (tRNA^Pyl/PylRS) translation system and will terminate translation in standard expression hosts.",
+                pyrrolysine_positions.len(),
+                preview.join(", "),
+            ),
+        )
+        .with_remediation(
+            "Co-express an orthogonal pylT/pylS (tRNA^Pyl/PylRS) amber-suppression cassette with pyrrolysine or Boc-Lys analog supplementation, or substitute O->K if canonical lysine functionality is acceptable.",
+        ),
+    );
+}
+
 #[inline]
 const fn span_bounds_or_zero(span: Option<ConstructSpan1>) -> (u16, u16) {
     match span {
@@ -540,6 +579,7 @@ pub(super) fn append_chain_nterm_and_cap_diagnostics(
     term_arch: &TerminalArchitecture<'_>,
     biology: ChainBiologyClass,
     raw_membrane_n_term_topology: MembraneNTermTopology,
+    one_d_ctx: OneDDiagnosticsContext,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
     let intent = term_arch.intent;
@@ -584,7 +624,7 @@ pub(super) fn append_chain_nterm_and_cap_diagnostics(
         missing_met,
         out,
     );
-    append_chain_boundary_cap_diagnostic(chain, term_arch, biology, out);
+    append_chain_boundary_cap_diagnostic(chain, term_arch, biology, one_d_ctx, out);
     if is_cropped_slice && let Some(crop) = chain.soluble_core_crop.as_ref() {
         let plausible_removed: Vec<&pvault_core::biophysics::RemovedFunctionalMotifDto> = crop
             .removed_functional_motifs
@@ -803,10 +843,64 @@ fn intent_safe_boundary_action_span(
     }
 }
 
+fn format_low_complexity_boundary_cap_skip_reason(
+    low_h: super::LowComplexityEntropyEvidence,
+) -> String {
+    let floor = pvault_core::biophysics::SEG_APPLICABILITY_MIN_ENTROPY_BITS;
+    match low_h {
+        super::LowComplexityEntropyEvidence::Exact {
+            shannon_entropy_bits,
+        } => format!(
+            "Extreme low-complexity/homopolymer composition (Wootton–Federhen 20-AA Shannon entropy H = {shannon_entropy_bits:.2} bits < {floor:.2} bits applicability floor); 1D terminal boundary cap check skipped."
+        ),
+        super::LowComplexityEntropyEvidence::ProvenCysHomopolymerBound => format!(
+            "Extreme low-complexity/homopolymer composition (Wootton–Federhen 20-AA Shannon entropy upper bound H < {floor:.2} bits from Cys homopolymer composition); 1D terminal boundary cap check skipped."
+        ),
+    }
+}
+
+fn append_boundary_cap_defect_diagnostic(
+    chain: &ChainViabilityDto,
+    term_arch: &TerminalArchitecture<'_>,
+    cp: &pvault_core::biophysics::CleavageMatureProfileDto,
+    cap: &pvault_core::biophysics::TerminalBoundaryCapAuditDto,
+    out: &mut Vec<ConstructDiagnosticItemDto>,
+) {
+    let (tc_s, tc_e) = span_bounds_or_zero(cp.target_core_span);
+    let offending_span = cap.offending_span(tc_s, tc_e);
+    let seq_len_u16 = u16::try_from(chain.seq_len).unwrap_or(u16::MAX);
+    let action_span = intent_safe_boundary_action_span(term_arch, cap, tc_s, tc_e, seq_len_u16);
+    let remediation = if let Some((act_s, act_e)) = action_span {
+        format!("Snap construct boundaries to loop-capped range {act_s}..={act_e}.")
+    } else if cap.cuts_structured_element {
+        "Extend construct boundaries outward to intact loop/domain boundaries to restore the severed secondary-structure element(s) rather than trimming further into the folded domain."
+            .to_owned()
+    } else {
+        "Append a short polar loop cap (e.g., Gly-Ser) or fusion tag to shield exposed hydrophobic terminal residues."
+            .to_owned()
+    };
+    let mut item = ConstructDiagnosticItemDto::for_chain(
+        chain,
+        ConstructDiagnosticSeverity::Warning,
+        ConstructDiagnosticCategory::CleavageAndTermini,
+        offending_span,
+        AuditDiagnosticCode::TerminalBoundaryCap,
+        cap.boundary_note.clone().unwrap_or_else(|| {
+            "Terminal boundary cuts inside structured/hydrophobic segment.".to_owned()
+        }),
+    )
+    .with_remediation(remediation);
+    if let Some((act_s, act_e)) = action_span {
+        item = item.with_action(DiagnosticActionKind::CropCore, format!("{act_s}:{act_e}"));
+    }
+    out.push(item);
+}
+
 fn append_chain_boundary_cap_diagnostic(
     chain: &ChainViabilityDto,
     term_arch: &TerminalArchitecture<'_>,
     biology: ChainBiologyClass,
+    one_d_ctx: OneDDiagnosticsContext,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
     let intent = term_arch.intent;
@@ -845,6 +939,15 @@ fn append_chain_boundary_cap_diagnostic(
                 "Full-length terminal boundary cap check superseded by recommended soluble core crop ({cs}..={ce})."
             ),
         ));
+    } else if let Some(low_h) = super::LowComplexityEntropyEvidence::resolve(chain, one_d_ctx) {
+        out.push(ConstructDiagnosticItemDto::for_chain(
+            chain,
+            ConstructDiagnosticSeverity::Skipped,
+            ConstructDiagnosticCategory::CleavageAndTermini,
+            None,
+            AuditDiagnosticCode::TerminalBoundaryCapSkipped,
+            format_low_complexity_boundary_cap_skip_reason(low_h),
+        ));
     } else if cap.has_cap_defect() {
         // INV-D1-CLI-CASSETTE-8: when auditing the auto-cropper's own recommended core slice,
         // omit the self-contradictory `CroppedOnly` `TERMINAL_BOUNDARY_CAP` warning (and strictly
@@ -860,34 +963,7 @@ fn append_chain_boundary_cap_diagnostic(
         {
             return;
         }
-        let (tc_s, tc_e) = span_bounds_or_zero(cp.target_core_span);
-        let offending_span = cap.offending_span(tc_s, tc_e);
-        let seq_len_u16 = u16::try_from(chain.seq_len).unwrap_or(u16::MAX);
-        let action_span = intent_safe_boundary_action_span(term_arch, cap, tc_s, tc_e, seq_len_u16);
-        let remediation = if let Some((act_s, act_e)) = action_span {
-            format!("Snap construct boundaries to loop-capped range {act_s}..={act_e}.")
-        } else if cap.cuts_structured_element {
-            "Extend construct boundaries outward to intact loop/domain boundaries to restore the severed secondary-structure element(s) rather than trimming further into the folded domain."
-                .to_owned()
-        } else {
-            "Append a short polar loop cap (e.g., Gly-Ser) or fusion tag to shield exposed hydrophobic terminal residues."
-                .to_owned()
-        };
-        let mut item = ConstructDiagnosticItemDto::for_chain(
-            chain,
-            ConstructDiagnosticSeverity::Warning,
-            ConstructDiagnosticCategory::CleavageAndTermini,
-            offending_span,
-            AuditDiagnosticCode::TerminalBoundaryCap,
-            cap.boundary_note.clone().unwrap_or_else(|| {
-                "Terminal boundary cuts inside structured/hydrophobic segment.".to_owned()
-            }),
-        )
-        .with_remediation(remediation);
-        if let Some((act_s, act_e)) = action_span {
-            item = item.with_action(DiagnosticActionKind::CropCore, format!("{act_s}:{act_e}"));
-        }
-        out.push(item);
+        append_boundary_cap_defect_diagnostic(chain, term_arch, cp, cap, out);
     } else if !(chain.seq_len < 19 && chain.gravy.unwrap_or(0.0) >= 1.0) {
         out.push(ConstructDiagnosticItemDto::for_chain(
             chain,
@@ -1265,6 +1341,7 @@ fn classify_idr_locus(
 
 fn format_long_idr_remediation_and_action(
     chain: &ChainViabilityDto,
+    intent: ConstructCompartmentIntent,
     idr_span: Option<ConstructSpan1>,
     crop_decision: &CropDecision,
     is_cropped_slice: bool,
@@ -1275,6 +1352,11 @@ fn format_long_idr_remediation_and_action(
             .as_ref()
             .and_then(|c| c.recommended_span),
     );
+    let retains_membrane_tm = intent == ConstructCompartmentIntent::Membrane
+        && chain
+            .soluble_core_crop
+            .as_ref()
+            .is_some_and(pvault_core::biophysics::SolubleCoreCropDto::contains_transmembrane_helix);
     match classify_idr_locus(chain, idr_span, crop_decision, is_cropped_slice) {
         IdrLocusKind::ExcisedTerminal => {
             if let Some(action_span) = crop_decision_variant_span(crop_decision) {
@@ -1286,7 +1368,15 @@ fn format_long_idr_remediation_and_action(
                         ..
                     }
                 );
-                let msg = if preserve_sp {
+                let msg = if retains_membrane_tm && preserve_sp {
+                    format!(
+                        "Crop disordered terminal tail(s) to cloneable membrane core ({act_s}..={act_e}, preserving native signal peptide and transmembrane helix/helices; mature membrane core {cs}..={ce})."
+                    )
+                } else if retains_membrane_tm {
+                    format!(
+                        "Crop disordered terminal tail(s) to structured membrane core ({act_s}..={act_e}, keeping transmembrane helix/helices intact)."
+                    )
+                } else if preserve_sp {
                     format!(
                         "Crop disordered terminal tail(s) to cloneable secreted core ({act_s}..={act_e}, preserving native signal peptide; mature core {cs}..={ce})."
                     )
@@ -1381,6 +1471,7 @@ fn resolve_long_idr_span_and_provenance(
 
 fn build_long_disordered_segment_diagnostic(
     chain: &ChainViabilityDto,
+    intent: ConstructCompartmentIntent,
     crop_decision: &CropDecision,
     is_cropped_slice: bool,
 ) -> ConstructDiagnosticItemDto {
@@ -1397,6 +1488,7 @@ fn build_long_disordered_segment_diagnostic(
         DisorderSpanProvenance::Confirmed3d => {
             let (rem, ak, ap) = format_long_idr_remediation_and_action(
                 chain,
+                intent,
                 idr_span,
                 crop_decision,
                 is_cropped_slice,
@@ -1512,6 +1604,7 @@ fn append_chain_gravy_diagnostic(
 
 fn append_soluble_core_crop_available_diagnostic(
     chain: &ChainViabilityDto,
+    intent: ConstructCompartmentIntent,
     crop_decision: &CropDecision,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
@@ -1537,7 +1630,29 @@ fn append_soluble_core_crop_available_diagnostic(
     };
     let (act_s, act_e) = (action_span.start_1based(), action_span.end_1based());
     let (cs, ce) = (rec_span.start_1based(), rec_span.end_1based());
-    let (msg, rem) = if preserve_native_sp_in_variant {
+    let retains_membrane_tm =
+        intent == ConstructCompartmentIntent::Membrane && crop.contains_transmembrane_helix();
+    let (msg, rem) = if retains_membrane_tm && preserve_native_sp_in_variant {
+        (
+            format!(
+                "Recommended cloneable membrane core crop ({act_s}..={act_e}, retaining native signal peptide and transmembrane helix/helices; mature membrane core {cs}..={ce}) trims {} C-term disordered tail residue(s).",
+                crop.trimmed_c_term_residues
+            ),
+            format!(
+                "Crop construct to cloneable membrane core ({act_s}..={act_e}, preserving native signal peptide and transmembrane helix/helices)."
+            ),
+        )
+    } else if retains_membrane_tm {
+        (
+            format!(
+                "Recommended membrane core crop ({act_s}..={act_e}, retaining transmembrane helix/helices) trims {} N-term and {} C-term disordered tail residue(s).",
+                crop.trimmed_n_term_residues, crop.trimmed_c_term_residues
+            ),
+            format!(
+                "Crop construct to structured membrane core ({act_s}..={act_e}, keeping transmembrane helix/helices intact)."
+            ),
+        )
+    } else if preserve_native_sp_in_variant {
         (
             format!(
                 "Recommended cloneable core crop ({act_s}..={act_e}, retaining native signal peptide; mature core {cs}..={ce}) trims {} C-term disordered/TM overhang residue(s).",
@@ -1591,13 +1706,14 @@ pub(super) fn append_chain_disorder_and_gravy_diagnostics(
     if chain.longest_idr >= 50 {
         out.push(build_long_disordered_segment_diagnostic(
             chain,
+            intent,
             crop_decision,
             is_cropped_slice,
         ));
     }
     append_chain_gravy_diagnostic(chain, intent, one_d_ctx, out);
     if !is_cropped_slice {
-        append_soluble_core_crop_available_diagnostic(chain, crop_decision, out);
+        append_soluble_core_crop_available_diagnostic(chain, intent, crop_decision, out);
     }
 }
 
@@ -1815,12 +1931,67 @@ fn append_chain_ph74_buffer_diagnostic(
                 None,
                 AuditDiagnosticCode::BufferSolubilityPh74Pass,
                 format!(
-                    "Safe pH 7.40 solubility buffer window: Bjellqvist sequence pI = {:.2}{cys_note}, net charge Z(pH 7.40) = {:+.1} (|pH - pI| > 0.50, |Z| >= 1.5).",
+                    "Safe pH 7.40 solubility buffer window: Bjellqvist sequence pI = {:.2}{cys_note}, net charge Z(pH 7.40) = {:+.2} (|pH - pI| > 0.50, |Z| >= 1.50).",
                     buf.active_pi, buf.net_charge_ph74
                 ),
             ));
         }
     }
+}
+
+/// Emits a secondary `Info` `COFACTOR_SMALL_MOLECULE_LIGAND_NOTE` when a non-cropped chain binds
+/// BOTH `>= 1` primary cofactor (`ProstheticMetalOrRedox | FoldingEssentialLigand |
+/// ReversibleCatalyticSubstrate`) AND `>= 1` 3D-verified `SmallMoleculeLigandOrInhibitor`
+/// (the exact complement of `multimer::pairing_and_cofactors::has_only_small_molecule_ligands`,
+/// `INV-S3A-RW14-POLISH-9`).
+fn append_secondary_small_molecule_ligand_note(
+    chain: &ChainViabilityDto,
+    is_cropped_slice: bool,
+    out: &mut Vec<ConstructDiagnosticItemDto>,
+) {
+    use pvault_core::types::CofactorClass;
+
+    if is_cropped_slice || chain.cofactors.is_empty() {
+        return;
+    }
+    let has_primary = chain
+        .cofactors
+        .iter()
+        .any(|c| c.cofactor_class != CofactorClass::SmallMoleculeLigandOrInhibitor);
+    if !has_primary {
+        return;
+    }
+    let mut verified_ligands: Vec<&str> = Vec::new();
+    let mut first_span: Option<ConstructSpan1> = None;
+    for cof in &chain.cofactors {
+        if cof.cofactor_class == CofactorClass::SmallMoleculeLigandOrInhibitor && cof.verified_3d {
+            if first_span.is_none() {
+                first_span = cof.binding_span;
+            }
+            if !verified_ligands.contains(&cof.label.as_str()) {
+                verified_ligands.push(cof.label.as_str());
+            }
+        }
+    }
+    if verified_ligands.is_empty() {
+        return;
+    }
+    out.push(
+        ConstructDiagnosticItemDto::for_chain(
+            chain,
+            ConstructDiagnosticSeverity::Info,
+            ConstructDiagnosticCategory::ChemicalLiability,
+            first_span,
+            AuditDiagnosticCode::CofactorSmallMoleculeLigandNote,
+            format!(
+                "Secondary 3D-observed non-cofactor small-molecule ligand / inhibitor(s) bound alongside primary cofactor(s): {}. Pocket residues are protected from surface mutagenesis.",
+                verified_ligands.join(", ")
+            ),
+        )
+        .with_remediation(
+            "Reference only; non-cofactor small-molecule ligands and synthetic inhibitors bound alongside primary cofactors do NOT require expression-media supplementation.",
+        ),
+    );
 }
 
 pub(super) fn append_chain_buffer_and_chemical_diagnostics(
@@ -1842,9 +2013,11 @@ pub(super) fn append_chain_buffer_and_chemical_diagnostics(
         out,
     );
     append_poly_gln_amyloid_diagnostic(input.chain, input.one_d_ctx.poly_gln_amyloid_span, out);
+    append_secondary_small_molecule_ligand_note(input.chain, input.is_cropped_slice, out);
     append_secreted_nglyc_diagnostics(
         input.chain,
         input.intent,
+        input.biology.topology,
         input.raw_membrane_n_term_topology,
         input.nglyc_sites,
         out,
@@ -2020,18 +2193,32 @@ fn append_active_nglyc_outcome(
     remediation: &str,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
+    use pvault_core::biophysics::BayesianDecisionTier;
+
     let sequon_desc = if tm_gated {
         "lumenal/extracellular N-linked glycosylation sequon(s) (N-{P}-[ST]-{P}, >= 14 aa N-flank / >= 12 aa C-flank from TM boundaries)"
     } else {
         "N-linked glycosylation sequon(s) (N-{P}-[ST]-{P})"
     };
-    if let Some(&first_site) = nglyc_sites.first() {
+    let confident_lumenal: Vec<&ClassifiedNglycSite> = nglyc_sites
+        .iter()
+        .filter(|s| s.loop_sidedness_tier == BayesianDecisionTier::ConfidentPositive)
+        .collect();
+    if let Some(&first_site) = confident_lumenal.first() {
         let first_span = first_site.span;
-        let high_cnt = nglyc_sites
+        let has_high_posterior = confident_lumenal
+            .iter()
+            .any(|s| s.posterior.tier == BayesianDecisionTier::ConfidentPositive);
+        let severity = if has_high_posterior {
+            ConstructDiagnosticSeverity::Warning
+        } else {
+            ConstructDiagnosticSeverity::Info
+        };
+        let high_cnt = confident_lumenal
             .iter()
             .filter(|s| s.tier == NglycOccupancyTier::HighOccupancy)
             .count();
-        let reduced_cnt = nglyc_sites
+        let reduced_cnt = confident_lumenal
             .iter()
             .filter(|s| s.tier == NglycOccupancyTier::ReducedOccupancy)
             .count();
@@ -2043,19 +2230,34 @@ fn append_active_nglyc_outcome(
         out.push(
             ConstructDiagnosticItemDto::for_chain(
                 chain,
-                ConstructDiagnosticSeverity::Warning,
+                severity,
                 ConstructDiagnosticCategory::ChemicalLiability,
                 Some(first_span),
                 AuditDiagnosticCode::SecretedNGlycosylation,
                 format!(
                     "{} {sequon_desc} active under {intent_label} expression intent (first at {}..={}){tier_note}.",
-                    nglyc_sites.len(),
+                    confident_lumenal.len(),
                     first_span.start_1based(),
                     first_span.end_1based()
                 ),
             )
             .with_remediation(remediation),
         );
+    } else if nglyc_sites
+        .iter()
+        .any(|s| s.loop_sidedness_tier == BayesianDecisionTier::AmbiguousAbstain)
+    {
+        out.push(ConstructDiagnosticItemDto::for_chain(
+            chain,
+            ConstructDiagnosticSeverity::Skipped,
+            ConstructDiagnosticCategory::ChemicalLiability,
+            None,
+            AuditDiagnosticCode::SecretedNglycSkipped,
+            format!(
+                "Transmembrane N-linked glycosylation loop sidedness lies in the Chow abstention band (0.20 < P_lumenal < 0.80) under {intent_label} intent; abstaining from lumenal vs. cytosolic sequon assignment ({} TM-cleared N-X-[S/T] motif(s)).",
+                nglyc_sites.len()
+            ),
+        ));
     } else {
         let pass_desc = if tm_gated {
             format!(
@@ -2079,13 +2281,40 @@ fn append_active_nglyc_outcome(
 fn append_secreted_nglyc_diagnostics(
     chain: &ChainViabilityDto,
     intent: ConstructCompartmentIntent,
+    topology: crate::chain_eval::ChainTopologyClass,
     raw_membrane_n_term_topology: MembraneNTermTopology,
     nglyc_sites: &[ClassifiedNglycSite],
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
+    use pvault_core::biophysics::BayesianDecisionTier;
+
+    if topology.is_outer_membrane_beta_barrel()
+        && matches!(
+            intent,
+            ConstructCompartmentIntent::Secreted | ConstructCompartmentIntent::Membrane
+        )
+    {
+        out.push(ConstructDiagnosticItemDto::for_chain(
+            chain,
+            ConstructDiagnosticSeverity::Skipped,
+            ConstructDiagnosticCategory::ChemicalLiability,
+            None,
+            AuditDiagnosticCode::SecretedNglycSkipped,
+            format!(
+                "Outer-membrane bacterial β-barrel topology detected (Wimley 2003; PF01389/CL0193/outer_membrane); eukaryotic ER/Golgi N-linked glycosylation sequon check skipped ({} N-X-[S/T] motif(s) inactive in Gram-negative outer membranes).",
+                nglyc_sites.len()
+            ),
+        ));
+        return;
+    }
+
+    let has_confident_lumenal_site = nglyc_sites
+        .iter()
+        .any(|s| s.loop_sidedness_tier == BayesianDecisionTier::ConfidentPositive);
     match intent {
         ConstructCompartmentIntent::Secreted => {
-            if chain.tm_helices > 0
+            if !has_confident_lumenal_site
+                && chain.tm_helices > 0
                 && raw_membrane_n_term_topology == MembraneNTermTopology::Indeterminate
             {
                 out.push(ConstructDiagnosticItemDto::for_chain(
@@ -2111,7 +2340,10 @@ fn append_secreted_nglyc_diagnostics(
             }
         }
         ConstructCompartmentIntent::Membrane => {
-            if raw_membrane_n_term_topology == MembraneNTermTopology::Indeterminate {
+            if chain.tm_helices == 0
+                || (!has_confident_lumenal_site
+                    && raw_membrane_n_term_topology == MembraneNTermTopology::Indeterminate)
+            {
                 out.push(ConstructDiagnosticItemDto::for_chain(
                     chain,
                     ConstructDiagnosticSeverity::Skipped,
@@ -2148,5 +2380,194 @@ fn append_secreted_nglyc_diagnostics(
                 ),
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{LowComplexityEntropyEvidence, test_stub_chain};
+    use super::*;
+    use crate::chain_eval::{
+        ChainAuditExecutionMode, ChainBiologyClass, ChainTopologyClass, ResolvedSignalPeptide,
+    };
+
+    #[test]
+    fn pyrrolysine_diagnostic_emits_uag_amber_recoding_note() {
+        let chain = test_stub_chain(1, "MtmB", 100);
+        let mut out = Vec::new();
+        let pos = [ConstructPos1::new(42).expect("42")];
+        append_chain_pyrrolysine_diagnostic(&chain, &pos, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].code, AuditDiagnosticCode::AmbiguousResidueDetected);
+        assert!(
+            out[0].message.contains("pyrrolysine (O)")
+                && out[0].message.contains("UAG")
+                && out[0]
+                    .remediation
+                    .as_deref()
+                    .is_some_and(|r| r.contains("pylT") && r.contains("pylS")),
+            "Unexpected pyrrolysine diagnostic: {:?}",
+            out[0]
+        );
+    }
+
+    #[test]
+    fn omp_beta_barrel_exempts_eukaryotic_er_nglyc_under_membrane_and_secreted() {
+        let chain = test_stub_chain(1, "OmpF", 362);
+        for intent in [
+            ConstructCompartmentIntent::Membrane,
+            ConstructCompartmentIntent::Secreted,
+        ] {
+            let mut out = Vec::new();
+            append_secreted_nglyc_diagnostics(
+                &chain,
+                intent,
+                ChainTopologyClass::OuterMembraneBetaBarrel,
+                MembraneNTermTopology::Indeterminate,
+                &[],
+                &mut out,
+            );
+            assert_eq!(out.len(), 1);
+            assert_eq!(out[0].code, AuditDiagnosticCode::SecretedNglycSkipped);
+            assert_eq!(out[0].severity, ConstructDiagnosticSeverity::Skipped);
+            assert!(
+                out[0]
+                    .message
+                    .to_ascii_lowercase()
+                    .contains("outer-membrane")
+                    && out[0].message.contains("β-barrel"),
+                "Expected OMP β-barrel exemption copy: {}",
+                out[0].message
+            );
+        }
+    }
+
+    fn run_boundary_cap_diag(
+        chain: &ChainViabilityDto,
+        intent: ConstructCompartmentIntent,
+        ctx: OneDDiagnosticsContext,
+    ) -> Vec<ConstructDiagnosticItemDto> {
+        let biology = ChainBiologyClass {
+            topology: ChainTopologyClass::Globular,
+            signal_peptide: ResolvedSignalPeptide::None,
+            antibody_ig_v: false,
+        };
+        let term_arch = TerminalArchitecture::from_chain(
+            chain,
+            intent,
+            ChainAuditExecutionMode::FullProtein,
+            biology.signal_peptide,
+            false,
+            false,
+        );
+        let mut out = Vec::new();
+        append_chain_boundary_cap_diagnostic(chain, &term_arch, biology, ctx, &mut out);
+        out
+    }
+
+    #[test]
+    fn low_complexity_homopolymer_abstains_from_terminal_boundary_cap() {
+        let mut chain = test_stub_chain(1, "MC50", 51);
+        chain.cys_count = 50;
+        let helix_cut_seq = format!("{}{}", "A".repeat(20), "GDKAEQSKDG".repeat(4));
+        let overhang_res: Vec<pvault_core::types::Residue> = helix_cut_seq
+            .bytes()
+            .map(|b| pvault_core::types::Residue::from_ascii(b).expect("aa"))
+            .collect();
+        let poly = pvault_core::types::PolypeptideSlice::full_length(&overhang_res);
+        let cap_dto = pvault_core::biophysics::evaluate_terminal_boundary_caps(poly, 10, 60);
+        assert!(cap_dto.hydrophobic_overhang || cap_dto.cuts_structured_element);
+        let mut crop_dto = pvault_core::biophysics::compute_soluble_core_crop(poly);
+        crop_dto.crop_applied = false;
+        chain.cleavage_profile = Some(pvault_core::biophysics::CleavageMatureProfileDto::default());
+        chain.soluble_core_crop = Some(crop_dto);
+        chain.boundary_cap_audit = Some(cap_dto);
+
+        let exact_ctx = OneDDiagnosticsContext {
+            protein_sol_outcome: Some(
+                pvault_core::biophysics::ProteinSolEvalOutcome::SkippedLowComplexity {
+                    shannon_entropy_bits: 0.21,
+                },
+            ),
+            ..OneDDiagnosticsContext::default()
+        };
+        let out_exact =
+            run_boundary_cap_diag(&chain, ConstructCompartmentIntent::Cytosolic, exact_ctx);
+        assert_eq!(out_exact.len(), 1);
+        assert_eq!(
+            out_exact[0].code,
+            AuditDiagnosticCode::TerminalBoundaryCapSkipped
+        );
+        assert!(out_exact[0].message.contains("0.21 bits"));
+
+        // Non-Cytosolic Cys homopolymer bound (H < 0.50 without fabricated numeric H)
+        let out_bound = run_boundary_cap_diag(
+            &chain,
+            ConstructCompartmentIntent::Secreted,
+            OneDDiagnosticsContext::default(),
+        );
+        assert_eq!(out_bound.len(), 1);
+        assert_eq!(
+            out_bound[0].code,
+            AuditDiagnosticCode::TerminalBoundaryCapSkipped
+        );
+        assert!(out_bound[0].message.contains("H < 0.50 bits"));
+        assert_eq!(
+            LowComplexityEntropyEvidence::resolve(&chain, OneDDiagnosticsContext::default()),
+            Some(LowComplexityEntropyEvidence::ProvenCysHomopolymerBound)
+        );
+
+        // Real high-entropy protein still emits TerminalBoundaryCap warning
+        chain.header = "Globular".to_owned();
+        chain.cys_count = 1;
+        let out_real = run_boundary_cap_diag(
+            &chain,
+            ConstructCompartmentIntent::Cytosolic,
+            OneDDiagnosticsContext::default(),
+        );
+        assert_eq!(out_real.len(), 1);
+        assert_eq!(out_real[0].code, AuditDiagnosticCode::TerminalBoundaryCap);
+    }
+
+    #[test]
+    fn secondary_small_molecule_ligand_note_emits_only_alongside_primary_cofactor() {
+        use pvault_core::types::CofactorClass;
+
+        let mut chain = test_stub_chain(1, "Enz", 300);
+        chain.cofactors = vec![
+            crate::dto::CofactorAnnotationDto {
+                label: "Zn2+".to_owned(),
+                cofactor_class: CofactorClass::ProstheticMetalOrRedox,
+                provenance: crate::dto::CofactorProvenance::PdbHolo,
+                verified_3d: true,
+                binding_span: None,
+                chain_ids: Vec::new(),
+            },
+            crate::dto::CofactorAnnotationDto {
+                label: "STI".to_owned(),
+                cofactor_class: CofactorClass::SmallMoleculeLigandOrInhibitor,
+                provenance: crate::dto::CofactorProvenance::PdbHolo,
+                verified_3d: true,
+                binding_span: None,
+                chain_ids: Vec::new(),
+            },
+        ];
+        let mut out = Vec::new();
+        append_secondary_small_molecule_ligand_note(&chain, false, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            out[0].code,
+            AuditDiagnosticCode::CofactorSmallMoleculeLigandNote
+        );
+        assert!(out[0].message.contains("STI"));
+        assert_eq!(out[0].severity, ConstructDiagnosticSeverity::Info);
+
+        // When chain has ONLY small-molecule ligands (no primary cofactor), must abstain so
+        // pairing_and_cofactors.rs does not get duplicated.
+        let mut no_primary = test_stub_chain(2, "Kinase", 300);
+        no_primary.cofactors = vec![chain.cofactors[1].clone()];
+        let mut out2 = Vec::new();
+        append_secondary_small_molecule_ligand_note(&no_primary, false, &mut out2);
+        assert!(out2.is_empty());
     }
 }

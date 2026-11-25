@@ -1,24 +1,33 @@
 //! Pure, Zero-I/O Cross-Diagnostic Coherence Oracle (`pvault_audit::coherence`).
 //!
-//! Validates that a finalized [`ConstructAuditReportDto`] obeys all 8 cross-diagnostic biological
+//! Validates that a finalized [`ConstructAuditReportDto`] obeys all 12 cross-diagnostic biological
 //! and structural consistency invariants without mutating state or performing any I/O.
 
 use crate::diagnostics::AuditDiagnosticCode;
 use crate::dto::{
     AuditIssueDto, AuditIssueSeverity, ChainViabilityDto, ConstructAuditReportDto,
-    ConstructDiagnosticItemDto, SharedPdbAssemblyDto,
+    ConstructDiagnosticItemDto, ConstructDomainSource, DiagnosticActionKind, SharedPdbAssemblyDto,
+    SynthesizedConstructVariantDto,
 };
 use crate::multimer::{ChainConflictCompartment, classify_chain_conflict_compartment};
 use pvault_core::biophysics::{
     BufferZoneVerdict, ConstructDiagnosticSeverity, LinkerClass, TerminalTagKind,
     classify_buffer_zone_ph74,
 };
-use pvault_core::types::{ConstructPos1, ConstructSpan1};
+use pvault_core::types::{ConstructPos1, ConstructSpan1, Residue};
 use std::collections::HashSet;
 
 /// Minimum per-subunit 1D sequence identity (`>= 80%`) required for a shared PDB assembly mapping
 /// to constitute a verified experimental co-complex subunit anchor.
 const VERIFIED_COCOMPLEX_MIN_PCT_ID: u8 = 80;
+
+/// Minimum excised domain residues (`>= 20 aa`) on a trimmed terminus for a soluble-core crop to
+/// constitute an illegal domain bisection (`CoherenceViolationKind::CropBisectsIntactDomain`).
+const CROP_DOMAIN_BISECTION_MIN_EXCISED_AA: u16 = 20;
+
+/// Window-level Trevino–Derewenda (2007) mean `SAP-8Å` hydrophobicity threshold matching
+/// `pvault_3d::hse::rescue::evaluate_serp_window` (`mean_sap >= 0.65`).
+const TREVINO_GUARD_MEAN_SAP_THRESHOLD: f32 = 0.65;
 
 /// Closed 1-byte classifier of cross-diagnostic contradiction invariants audited by
 /// [`check_report_coherence`] (`size_of::<Option<CoherenceViolationKind>>() == 1`).
@@ -51,6 +60,20 @@ pub enum CoherenceViolationKind {
     /// `dms_window` contains a single- or double-mutant `construct_pos` strictly outside
     /// `cleavage_profile.mature_span` when N- or C-terminal cleavage occurred.
     DmsScoredInsideStrippedTag = 8,
+    /// `MISORDERED_TAG_BEFORE_SIGNAL_PEPTIDE` or `SIGNAL_PEPTIDE_IN_CYTOSOLIC` emits a
+    /// `strip_signal` `action_payload` whose 1-based start exceeds `signal_peptide_cleavage_pos + 1`.
+    StripSignalExceedsCleavagePos = 9,
+    /// `soluble_core_crop.crop_applied == true` recommends a span cutting strictly inside an intact
+    /// domain entry by `>= 20 aa` on a trimmed terminus (honoring `INV-W1B-SP-CLAMP-1` for
+    /// whole-precursor `[1..=seq_len]` `PfamPdom` envelopes).
+    CropBisectsIntactDomain = 10,
+    /// `soluble_core_crop.crop_applied == true` on a 100%-disordered chain (`longest_idr >= seq_len`)
+    /// whose post-crop `recommended_span` still contains zero non-IDR folded core.
+    CropLeavesAllIdr = 11,
+    /// `serp_crystallography` synthesized variant breaches the two-regime Trevino–Derewenda (2007)
+    /// solubility guard (`mean_sap_8a >= 0.65` window guard or `trevino_solubility_guarded`
+    /// per-residue guard).
+    SerpVariantIgnoresTrevinoGuard = 12,
 }
 
 const _: () = assert!(core::mem::size_of::<CoherenceViolationKind>() == 1);
@@ -76,7 +99,7 @@ impl CoherenceViolation {
     }
 }
 
-/// Audits `report` against all 8 cross-diagnostic coherence invariants in a pure, zero-I/O pass.
+/// Audits `report` against all 12 cross-diagnostic coherence invariants in a pure, zero-I/O pass.
 #[must_use]
 pub fn check_report_coherence(report: &ConstructAuditReportDto) -> Vec<CoherenceViolation> {
     let mut violations = Vec::new();
@@ -88,6 +111,10 @@ pub fn check_report_coherence(report: &ConstructAuditReportDto) -> Vec<Coherence
     check_linker_pass_on_hydrophobic_collapse(report, &mut violations);
     check_n_degron_hrv3c_contradiction(report, &mut violations);
     check_dms_scored_inside_stripped_tag(report, &mut violations);
+    check_strip_signal_exceeds_cleavage_pos(report, &mut violations);
+    check_crop_bisects_intact_domain(report, &mut violations);
+    check_crop_leaves_all_idr(report, &mut violations);
+    check_serp_variant_ignores_trevino_guard(report, &mut violations);
     violations
 }
 
@@ -712,6 +739,358 @@ fn check_dms_scored_inside_stripped_tag(
     }
 }
 
+/// Parses a one-click `"<start>:<end>"` 1-based coordinate payload, returning `None` on malformed
+/// or inverted payloads.
+#[inline]
+fn parse_action_span_payload(payload: &str) -> Option<(u16, u16)> {
+    let (s_raw, e_raw) = payload.trim().split_once(':')?;
+    let start: u16 = s_raw.trim().parse().ok()?;
+    let end: u16 = e_raw.trim().parse().ok()?;
+    if start == 0 || start > end {
+        return None;
+    }
+    Some((start, end))
+}
+
+#[inline]
+fn resolve_chain_sp_cleavage_pos(chain: &ChainViabilityDto) -> Option<ConstructPos1> {
+    chain.signal_peptide_cleavage_pos.or_else(|| {
+        chain
+            .soluble_core_crop
+            .as_ref()
+            .and_then(|crop| crop.signal_peptide_cleavage_pos)
+    })
+}
+
+/// Rule 9: `MISORDERED_TAG_BEFORE_SIGNAL_PEPTIDE` or `SIGNAL_PEPTIDE_IN_CYTOSOLIC` must not emit a
+/// `strip_signal` `action_payload` whose 1-based start exceeds `signal_peptide_cleavage_pos + 1`.
+fn check_strip_signal_exceeds_cleavage_pos(
+    report: &ConstructAuditReportDto,
+    out: &mut Vec<CoherenceViolation>,
+) {
+    for diag in &report.issues {
+        if !matches!(
+            diag.code,
+            AuditDiagnosticCode::MisorderedTagBeforeSignalPeptide
+                | AuditDiagnosticCode::SignalPeptideInCytosolic
+        ) || diag.action_kind != Some(DiagnosticActionKind::StripSignal)
+        {
+            continue;
+        }
+        let Some(payload) = diag.action_payload.as_deref() else {
+            continue;
+        };
+        let Some((payload_start, payload_end)) = parse_action_span_payload(payload) else {
+            continue;
+        };
+        let Some(cid) = diag.chain_id else {
+            continue;
+        };
+        let Some(chain) = find_chain(report, cid) else {
+            continue;
+        };
+        let Some(sp_pos) = resolve_chain_sp_cleavage_pos(chain) else {
+            continue;
+        };
+        let max_allowed_start = sp_pos.get().saturating_add(1);
+        if payload_start > max_allowed_start {
+            out.push(CoherenceViolation::new(
+                CoherenceViolationKind::StripSignalExceedsCleavagePos,
+                Some(cid),
+                format!(
+                    "Chain #{cid} {} strip_signal payload '{payload_start}:{payload_end}' starts at {payload_start}, exceeding signal_peptide_cleavage_pos + 1 ({max_allowed_start})",
+                    diag.code.as_str()
+                ),
+            ));
+        }
+    }
+}
+
+/// Rule 10: `soluble_core_crop.crop_applied == true` must not recommend a span that cuts strictly
+/// inside an intact `domains` entry by `>= 20 aa` on a cleaved/trimmed terminus.
+///
+/// Honors `INV-W1B-SP-CLAMP-1`: whole-precursor `[1..=seq_len]` `PfamPdom` envelopes with a
+/// resolved signal peptide measure N-side excision past `signal_peptide_cleavage_pos + 1`.
+fn check_crop_bisects_intact_domain(
+    report: &ConstructAuditReportDto,
+    out: &mut Vec<CoherenceViolation>,
+) {
+    for chain in &report.chains {
+        if chain.identical_to_chain_id.is_some() {
+            continue;
+        }
+        let Some(crop) = chain.soluble_core_crop.as_ref() else {
+            continue;
+        };
+        if !crop.crop_applied {
+            continue;
+        }
+        let Some(rec) = crop.recommended_span else {
+            continue;
+        };
+        let sp_pos = resolve_chain_sp_cleavage_pos(chain);
+        let rec_start = rec.start_1based();
+        let rec_end = rec.end_1based();
+
+        for dom in &chain.domains {
+            let dom_start = dom.span.start_1based();
+            let dom_end = dom.span.end_1based();
+            let is_whole_precursor_pdom = dom.source == ConstructDomainSource::PfamPdom
+                && dom_start == 1
+                && usize::from(dom_end) >= chain.seq_len;
+            let effective_dom_start = if is_whole_precursor_pdom {
+                sp_pos.map_or(dom_start, |p| p.get().saturating_add(1))
+            } else {
+                dom_start
+            };
+            if effective_dom_start > dom_end {
+                continue;
+            }
+            // Disjoint excluded domains are removed intact rather than bisected.
+            if rec_end < effective_dom_start || rec_start > dom_end {
+                continue;
+            }
+            let excised_n = rec_start.saturating_sub(effective_dom_start);
+            let excised_c = dom_end.saturating_sub(rec_end);
+            if excised_n >= CROP_DOMAIN_BISECTION_MIN_EXCISED_AA
+                || excised_c >= CROP_DOMAIN_BISECTION_MIN_EXCISED_AA
+            {
+                out.push(CoherenceViolation::new(
+                    CoherenceViolationKind::CropBisectsIntactDomain,
+                    Some(chain.chain_id),
+                    format!(
+                        "Chain #{} soluble_core_crop ({rec_start}..={rec_end}) bisects domain '{}' ({dom_start}..={dom_end}, effective_start={effective_dom_start}) excising N={excised_n} aa / C={excised_c} aa",
+                        chain.chain_id, dom.label
+                    ),
+                ));
+            }
+        }
+    }
+}
+
+/// Computes exact residue overlap count between `target` and a slice of sorted non-overlapping spans.
+fn covered_residues_in_disjoint_spans(target: ConstructSpan1, spans: &[ConstructSpan1]) -> u16 {
+    let t_start = target.start_1based();
+    let t_end = target.end_1based();
+    let mut covered = 0u16;
+    for sp in spans {
+        let ov_start = t_start.max(sp.start_1based());
+        let ov_end = t_end.min(sp.end_1based());
+        if ov_start <= ov_end {
+            let ov_len = ov_end.saturating_sub(ov_start).saturating_add(1);
+            covered = covered.saturating_add(ov_len);
+        }
+    }
+    covered
+}
+
+/// Rule 11: `soluble_core_crop.crop_applied == true` must not emit a crop on a 100%-disordered
+/// chain (`longest_idr >= seq_len`) whose post-crop span still has zero non-IDR folded core.
+fn check_crop_leaves_all_idr(report: &ConstructAuditReportDto, out: &mut Vec<CoherenceViolation>) {
+    for chain in &report.chains {
+        if chain.identical_to_chain_id.is_some() || chain.seq_len == 0 {
+            continue;
+        }
+        if usize::from(chain.longest_idr) < chain.seq_len {
+            continue;
+        }
+        let Some(crop) = chain.soluble_core_crop.as_ref() else {
+            continue;
+        };
+        if !crop.crop_applied {
+            continue;
+        }
+        let Some(rec) = crop.recommended_span else {
+            continue;
+        };
+        let idr_spans = crop.contiguous_idr_union_spans();
+        let rec_all_idr = idr_spans.is_empty()
+            || covered_residues_in_disjoint_spans(rec, &idr_spans) >= rec.len_u16();
+        if rec_all_idr {
+            out.push(CoherenceViolation::new(
+                CoherenceViolationKind::CropLeavesAllIdr,
+                Some(chain.chain_id),
+                format!(
+                    "Chain #{} soluble_core_crop ({}..={}) applied on 100%-IDR chain (longest_idr={}, seq_len={}) leaving zero folded core",
+                    chain.chain_id,
+                    rec.start_1based(),
+                    rec.end_1based(),
+                    chain.longest_idr,
+                    chain.seq_len
+                ),
+            ));
+        }
+    }
+}
+
+/// Parses a compact `SERp` substitution token (e.g., `"K10A"`, `"E44A"`, `"Q12T"`).
+fn parse_serp_sub_token_short(token: &str) -> Option<(Residue, ConstructPos1, Residue)> {
+    let bytes = token.trim().as_bytes();
+    if bytes.len() < 3 {
+        return None;
+    }
+    let wt = Residue::from_ascii(*bytes.first()?)?;
+    let alt = Residue::from_ascii(*bytes.last()?)?;
+    let pos_str = core::str::from_utf8(&bytes[1..bytes.len() - 1]).ok()?;
+    let pos_raw: u16 = pos_str.parse().ok()?;
+    let pos = ConstructPos1::new(pos_raw)?;
+    Some((wt, pos, alt))
+}
+
+#[inline]
+const fn is_trevino_forbidden_mutation(wt: Residue, alt: Residue) -> bool {
+    matches!(wt, Residue::E) || (matches!(wt, Residue::K | Residue::Q) && matches!(alt, Residue::A))
+}
+
+fn matching_serp_patches<'a>(
+    variant: &SynthesizedConstructVariantDto,
+    patches: &'a [pvault_3d::SerpPatchDto],
+) -> Vec<&'a pvault_3d::SerpPatchDto> {
+    if !variant.mutations_applied.is_empty() {
+        let by_muts: Vec<&pvault_3d::SerpPatchDto> = patches
+            .iter()
+            .filter(|patch| {
+                variant
+                    .mutations_applied
+                    .iter()
+                    .any(|m| patch.span.contains(m.expressed_pos))
+            })
+            .collect();
+        if !by_muts.is_empty() {
+            return by_muts;
+        }
+    }
+    let eff_span = variant.mature_span.unwrap_or(variant.crop_span);
+    let in_span: Vec<&pvault_3d::SerpPatchDto> = patches
+        .iter()
+        .filter(|patch| {
+            patch.span.start_1based() >= eff_span.start_1based()
+                && patch.span.end_1based() <= eff_span.end_1based()
+        })
+        .collect();
+    if !in_span.is_empty() {
+        return in_span;
+    }
+    patches.iter().collect()
+}
+
+fn check_serp_patch_trevino_regime(
+    chain_id: u32,
+    variant: &SynthesizedConstructVariantDto,
+    patch: &pvault_3d::SerpPatchDto,
+    out: &mut Vec<CoherenceViolation>,
+) {
+    let window_hydrophobic =
+        patch.mean_sap_8a.is_finite() && patch.mean_sap_8a >= TREVINO_GUARD_MEAN_SAP_THRESHOLD;
+
+    if window_hydrophobic {
+        if !patch.trevino_solubility_guarded {
+            out.push(CoherenceViolation::new(
+                CoherenceViolationKind::SerpVariantIgnoresTrevinoGuard,
+                Some(chain_id),
+                format!(
+                    "Chain #{chain_id} serp_crystallography patch {}..={} has mean_sap_8a={:.3} (>= {:.2}) with trevino_solubility_guarded=false",
+                    patch.span.start_1based(),
+                    patch.span.end_1based(),
+                    patch.mean_sap_8a,
+                    TREVINO_GUARD_MEAN_SAP_THRESHOLD
+                ),
+            ));
+            return;
+        }
+        let applied_breach = variant.mutations_applied.iter().find(|m| {
+            patch.span.contains(m.expressed_pos) && is_trevino_forbidden_mutation(m.wt, m.alt)
+        });
+        if let Some(m) = applied_breach {
+            out.push(CoherenceViolation::new(
+                CoherenceViolationKind::SerpVariantIgnoresTrevinoGuard,
+                Some(chain_id),
+                format!(
+                    "Chain #{chain_id} serp_crystallography applied forbidden mutation '{m}' inside hydrophobic Trevino-guarded patch {}..={} (mean_sap_8a={:.3})",
+                    patch.span.start_1based(),
+                    patch.span.end_1based(),
+                    patch.mean_sap_8a
+                ),
+            ));
+            return;
+        }
+        let suggested_breach = patch.suggested_substitutions.iter().find(|tok| {
+            parse_serp_sub_token_short(tok).is_some_and(|(wt, pos, alt)| {
+                patch.span.contains(pos) && is_trevino_forbidden_mutation(wt, alt)
+            })
+        });
+        if let Some(tok) = suggested_breach {
+            out.push(CoherenceViolation::new(
+                CoherenceViolationKind::SerpVariantIgnoresTrevinoGuard,
+                Some(chain_id),
+                format!(
+                    "Chain #{chain_id} serp_crystallography hydrophobic patch {}..={} (mean_sap_8a={:.3}) suggests forbidden Trevino substitution '{tok}'",
+                    patch.span.start_1based(),
+                    patch.span.end_1based(),
+                    patch.mean_sap_8a
+                ),
+            ));
+        }
+        return;
+    }
+
+    if !patch.trevino_solubility_guarded {
+        return;
+    }
+
+    // Per-residue / max_sap guarded regime (`mean_sap_8a < 0.65 && trevino_solubility_guarded`):
+    // `patch.suggested_substitutions` is the authoritative residue-level guard record.
+    for m in &variant.mutations_applied {
+        if !patch.span.contains(m.expressed_pos) || !is_trevino_forbidden_mutation(m.wt, m.alt) {
+            continue;
+        }
+        let explicitly_authorized = patch
+            .suggested_substitutions
+            .iter()
+            .any(|tok| parse_serp_sub_token_short(tok) == Some((m.wt, m.expressed_pos, m.alt)));
+        if !explicitly_authorized {
+            out.push(CoherenceViolation::new(
+                CoherenceViolationKind::SerpVariantIgnoresTrevinoGuard,
+                Some(chain_id),
+                format!(
+                    "Chain #{chain_id} serp_crystallography applied '{m}' inside per-residue Trevino-guarded patch {}..={} without matching patch.suggested_substitutions",
+                    patch.span.start_1based(),
+                    patch.span.end_1based()
+                ),
+            ));
+            return;
+        }
+    }
+}
+
+/// Rule 12: `serp_crystallography` synthesized variants must obey the two-regime Trevino–Derewenda
+/// (2007) solubility guard (`mean_sap_8a >= 0.65` window guard and `trevino_solubility_guarded`
+/// per-residue guard).
+fn check_serp_variant_ignores_trevino_guard(
+    report: &ConstructAuditReportDto,
+    out: &mut Vec<CoherenceViolation>,
+) {
+    for chain in &report.chains {
+        if chain.identical_to_chain_id.is_some() {
+            continue;
+        }
+        let Some(rescue) = chain.construct_rescue.as_ref() else {
+            continue;
+        };
+        if rescue.serp_patches.is_empty() {
+            continue;
+        }
+        for variant in &chain.recommended_variants {
+            if variant.variant_id != "serp_crystallography" {
+                continue;
+            }
+            for patch in matching_serp_patches(variant, &rescue.serp_patches) {
+                check_serp_patch_trevino_regime(chain.chain_id, variant, patch, out);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1294,5 +1673,424 @@ mod tests {
         dms.top_single_mutants[0].construct_pos = Some(pos(15));
         dms.top_double_mutants[0].construct_pos_i = Some(pos(16));
         assert!(check_report_coherence(&rep).is_empty());
+    }
+
+    #[test]
+    fn rule9_strip_signal_exceeds_cleavage_pos_positive_and_negative() {
+        let mut chain = minimal_chain(1);
+        chain.seq_len = 154;
+        chain.has_signal_peptide = true;
+        chain.signal_peptide_cleavage_pos = Some(pos(25));
+
+        // Positive: MHHHHHH-Lysozyme 4-aa overshoot (`30:154` > `25 + 1 = 26`).
+        let mut rep = single_chain_report(chain.clone());
+        rep.intent = ConstructCompartmentIntent::Secreted;
+        rep.issues.push(
+            AuditIssueDto::for_chain(
+                1,
+                AuditIssueSeverity::Warning,
+                ConstructDiagnosticCategory::TopologyAndIntent,
+                Some(span(1, 25)),
+                AuditDiagnosticCode::MisorderedTagBeforeSignalPeptide,
+                "Misordered tag before signal peptide".to_owned(),
+            )
+            .with_action(DiagnosticActionKind::StripSignal, "30:154"),
+        );
+        let v = check_report_coherence(&rep);
+        assert_eq!(v.len(), 1);
+        assert_eq!(
+            v[0].kind,
+            CoherenceViolationKind::StripSignalExceedsCleavagePos
+        );
+
+        // Positive: SignalPeptideInCytosolic overshoot (`27:154` > `26`).
+        let mut rep_cyto = single_chain_report(chain);
+        rep_cyto.issues.push(
+            AuditIssueDto::for_chain(
+                1,
+                AuditIssueSeverity::Warning,
+                ConstructDiagnosticCategory::TopologyAndIntent,
+                Some(span(1, 25)),
+                AuditDiagnosticCode::SignalPeptideInCytosolic,
+                "SP retained under cytosolic intent".to_owned(),
+            )
+            .with_action(DiagnosticActionKind::StripSignal, "27:154"),
+        );
+        let v_cyto = check_report_coherence(&rep_cyto);
+        assert_eq!(v_cyto.len(), 1);
+        assert_eq!(
+            v_cyto[0].kind,
+            CoherenceViolationKind::StripSignalExceedsCleavagePos
+        );
+
+        // Negative: Exact boundary `26:154` (`cleavage_pos + 1`) passes cleanly.
+        rep.issues[0].action_payload = Some("26:154".to_owned());
+        assert!(check_report_coherence(&rep).is_empty());
+
+        // Negative: Malformed payload does not panic and does not false-positive.
+        rep.issues[0].action_payload = Some("bad_payload".to_owned());
+        assert!(check_report_coherence(&rep).is_empty());
+    }
+
+    #[test]
+    fn rule10_crop_bisects_intact_domain_positive_negative_and_whole_precursor_sp() {
+        use crate::dto::ConstructDomainSpanDto;
+        use pvault_core::biophysics::SolubleCoreCropDto;
+
+        // Positive: CYP3A4 PF00067 (38..=493) sliced at 242..=503 (excises 204 aa).
+        let mut cyp = minimal_chain(1);
+        cyp.seq_len = 503;
+        cyp.domains.push(ConstructDomainSpanDto {
+            span: span(38, 493),
+            source: ConstructDomainSource::PfamPdom,
+            label: "PF00067".to_owned(),
+        });
+        cyp.soluble_core_crop = Some(SolubleCoreCropDto {
+            recommended_span: Some(span(242, 503)),
+            crop_applied: true,
+            trimmed_n_term_residues: 241,
+            trimmed_c_term_residues: 0,
+            signal_peptide_cleavage_pos: None,
+            topology_spans: Vec::new(),
+            rationale: Vec::new(),
+            removed_functional_motifs: Vec::new(),
+        });
+        let v_cyp = check_report_coherence(&single_chain_report(cyp.clone()));
+        assert_eq!(v_cyp.len(), 1);
+        assert_eq!(
+            v_cyp[0].kind,
+            CoherenceViolationKind::CropBisectsIntactDomain
+        );
+
+        // Negative: Clean terminal-TM crop `28..=503` leaves PF00067 intact.
+        cyp.soluble_core_crop
+            .as_mut()
+            .expect("crop")
+            .recommended_span = Some(span(28, 503));
+        assert!(check_report_coherence(&single_chain_report(cyp.clone())).is_empty());
+
+        // Negative: Small 19-aa fuzz (< 20 aa) inside domain passes cleanly; exact 20 aa fails.
+        cyp.soluble_core_crop
+            .as_mut()
+            .expect("crop")
+            .recommended_span = Some(span(57, 503));
+        assert!(check_report_coherence(&single_chain_report(cyp.clone())).is_empty());
+        cyp.soluble_core_crop
+            .as_mut()
+            .expect("crop")
+            .recommended_span = Some(span(58, 503));
+        assert_eq!(
+            check_report_coherence(&single_chain_report(cyp.clone())).len(),
+            1
+        );
+
+        // Negative: Disjoint second domain excluded intact (multi-domain receptor ectodomain crop).
+        let mut rtk = minimal_chain(1);
+        rtk.seq_len = 700;
+        rtk.domains = vec![
+            ConstructDomainSpanDto {
+                span: span(30, 400),
+                source: ConstructDomainSource::PfamPdom,
+                label: "PF_ECTO".to_owned(),
+            },
+            ConstructDomainSpanDto {
+                span: span(460, 690),
+                source: ConstructDomainSource::PfamPdom,
+                label: "PF_KINASE".to_owned(),
+            },
+        ];
+        rtk.soluble_core_crop = Some(SolubleCoreCropDto {
+            recommended_span: Some(span(25, 410)),
+            crop_applied: true,
+            trimmed_n_term_residues: 24,
+            trimmed_c_term_residues: 290,
+            signal_peptide_cleavage_pos: None,
+            topology_spans: Vec::new(),
+            rationale: Vec::new(),
+            removed_functional_motifs: Vec::new(),
+        });
+        assert!(check_report_coherence(&single_chain_report(rtk)).is_empty());
+
+        // Negative (INV-W1B-SP-CLAMP-1): Whole-precursor [1..=seq_len] PfamPdom envelope with
+        // pure 25-aa SP excision (`26..=220`) passes cleanly, while cutting 20 aa past SP (`46..=220`) fails.
+        let mut hormone = minimal_chain(1);
+        hormone.seq_len = 220;
+        hormone.has_signal_peptide = true;
+        hormone.signal_peptide_cleavage_pos = Some(pos(25));
+        hormone.domains.push(ConstructDomainSpanDto {
+            span: span(1, 220),
+            source: ConstructDomainSource::PfamPdom,
+            label: "PF00103".to_owned(),
+        });
+        hormone.soluble_core_crop = Some(SolubleCoreCropDto {
+            recommended_span: Some(span(26, 220)),
+            crop_applied: true,
+            trimmed_n_term_residues: 25,
+            trimmed_c_term_residues: 0,
+            signal_peptide_cleavage_pos: Some(pos(25)),
+            topology_spans: Vec::new(),
+            rationale: Vec::new(),
+            removed_functional_motifs: Vec::new(),
+        });
+        assert!(check_report_coherence(&single_chain_report(hormone.clone())).is_empty());
+        hormone
+            .soluble_core_crop
+            .as_mut()
+            .expect("crop")
+            .recommended_span = Some(span(46, 220));
+        let v_hormone = check_report_coherence(&single_chain_report(hormone));
+        assert_eq!(v_hormone.len(), 1);
+        assert_eq!(
+            v_hormone[0].kind,
+            CoherenceViolationKind::CropBisectsIntactDomain
+        );
+    }
+
+    #[test]
+    fn rule11_crop_leaves_all_idr_positive_and_negative() {
+        use pvault_core::biophysics::{
+            DisorderSpanProvenance, SolubleCoreCropDto, TopologySpanDto, TopologySpanKind,
+        };
+
+        // Positive: 100%-IDR chain (Tau-like) cropped to 244..=372 while full chain is IDR.
+        let mut tau = minimal_chain(1);
+        tau.seq_len = 758;
+        tau.longest_idr = 758;
+        tau.soluble_core_crop = Some(SolubleCoreCropDto {
+            recommended_span: Some(span(244, 372)),
+            crop_applied: true,
+            trimmed_n_term_residues: 243,
+            trimmed_c_term_residues: 386,
+            signal_peptide_cleavage_pos: None,
+            topology_spans: vec![TopologySpanDto {
+                kind: TopologySpanKind::LowComplexityIdr,
+                span: span(1, 758),
+                peak_score: 0.9,
+                provenance: Some(DisorderSpanProvenance::Fallback1d),
+                oligomer_state: None,
+                heptad_stutters: None,
+            }],
+            rationale: Vec::new(),
+            removed_functional_motifs: Vec::new(),
+        });
+        let v_tau = check_report_coherence(&single_chain_report(tau.clone()));
+        assert_eq!(v_tau.len(), 1);
+        assert_eq!(v_tau[0].kind, CoherenceViolationKind::CropLeavesAllIdr);
+
+        // Positive: empty topology_spans with longest_idr >= seq_len also catches all-IDR crop.
+        let mut tau_empty_spans = tau.clone();
+        tau_empty_spans
+            .soluble_core_crop
+            .as_mut()
+            .expect("crop")
+            .topology_spans
+            .clear();
+        assert_eq!(
+            check_report_coherence(&single_chain_report(tau_empty_spans)).len(),
+            1
+        );
+
+        // Negative: crop abstained (`crop_applied == false`) on 100%-IDR chain passes cleanly.
+        tau.soluble_core_crop.as_mut().expect("crop").crop_applied = false;
+        assert!(check_report_coherence(&single_chain_report(tau.clone())).is_empty());
+
+        // Negative: partial IDR chain (`longest_idr < seq_len`) cropping IDR tail away passes cleanly.
+        tau.longest_idr = 200;
+        tau.soluble_core_crop.as_mut().expect("crop").crop_applied = true;
+        assert!(check_report_coherence(&single_chain_report(tau)).is_empty());
+    }
+
+    fn make_serp_test_report(
+        patch: pvault_3d::SerpPatchDto,
+        muts: Vec<crate::dto::VariantMutationDto>,
+    ) -> ConstructAuditReportDto {
+        let mut ch = minimal_chain(1);
+        ch.construct_rescue = Some(ConstructRescueReportDto {
+            pross_rescue_mutations: Vec::new(),
+            serp_patches: vec![patch],
+            rescue_note: None,
+            pross_rescue_source: None,
+        });
+        let mut v = make_variant("serp_crystallography", 5.5, -4.0);
+        v.mutations_applied = muts;
+        v.mutation_count = u16::try_from(v.mutations_applied.len()).expect("len");
+        ch.recommended_variants = vec![v];
+        single_chain_report(ch)
+    }
+
+    #[test]
+    fn rule12_serp_trevino_guard_hydrophilic_and_mixed_regimes() {
+        use crate::dto::VariantMutationDto;
+        use pvault_3d::SerpPatchDto;
+
+        // 1. Hydrophilic unguarded regime (mean_sap < 0.65, guarded=false) with canonical K/E/Q -> A: PASS.
+        let rep_hydrophilic = make_serp_test_report(
+            SerpPatchDto {
+                span: span(40, 44),
+                motif: "KEQKK".to_owned(),
+                mean_hse_up: 3.0,
+                mean_sap_8a: 0.25,
+                mean_shannon_entropy_bits: 1.8,
+                trevino_solubility_guarded: false,
+                suggested_substitutions: vec!["K40A".to_owned(), "E41A".to_owned()],
+            },
+            vec![
+                VariantMutationDto {
+                    expressed_pos: pos(40),
+                    wt: Residue::K,
+                    alt: Residue::A,
+                },
+                VariantMutationDto {
+                    expressed_pos: pos(41),
+                    wt: Residue::E,
+                    alt: Residue::A,
+                },
+            ],
+        );
+        assert!(check_report_coherence(&rep_hydrophilic).is_empty());
+
+        // 2. Per-residue mixed-guard regime (mean_sap < 0.65, guarded=true):
+        //    K40A authorized by suggested_substitutions (E42 retained) -> PASS.
+        let mixed_patch = SerpPatchDto {
+            span: span(40, 42),
+            motif: "KGE".to_owned(),
+            mean_hse_up: 2.0,
+            mean_sap_8a: 0.45,
+            mean_shannon_entropy_bits: 1.8,
+            trevino_solubility_guarded: true,
+            suggested_substitutions: vec!["K40A".to_owned()],
+        };
+        let rep_mixed_ok = make_serp_test_report(
+            mixed_patch.clone(),
+            vec![VariantMutationDto {
+                expressed_pos: pos(40),
+                wt: Residue::K,
+                alt: Residue::A,
+            }],
+        );
+        assert!(check_report_coherence(&rep_mixed_ok).is_empty());
+
+        //    Mutating retained E42 -> A without suggested_substitutions authorization -> FAIL.
+        let rep_mixed_bad_e = make_serp_test_report(
+            mixed_patch,
+            vec![
+                VariantMutationDto {
+                    expressed_pos: pos(40),
+                    wt: Residue::K,
+                    alt: Residue::A,
+                },
+                VariantMutationDto {
+                    expressed_pos: pos(42),
+                    wt: Residue::E,
+                    alt: Residue::A,
+                },
+            ],
+        );
+        let v_mixed = check_report_coherence(&rep_mixed_bad_e);
+        assert_eq!(v_mixed.len(), 1);
+        assert_eq!(
+            v_mixed[0].kind,
+            CoherenceViolationKind::SerpVariantIgnoresTrevinoGuard
+        );
+
+        //    Downgrading guarded K40S to K40A -> FAIL.
+        let rep_downgrade = make_serp_test_report(
+            SerpPatchDto {
+                span: span(40, 43),
+                motif: "KEQK".to_owned(),
+                mean_hse_up: 3.0,
+                mean_sap_8a: 0.50,
+                mean_shannon_entropy_bits: 1.8,
+                trevino_solubility_guarded: true,
+                suggested_substitutions: vec!["K40S".to_owned(), "Q42T".to_owned()],
+            },
+            vec![VariantMutationDto {
+                expressed_pos: pos(40),
+                wt: Residue::K,
+                alt: Residue::A,
+            }],
+        );
+        assert_eq!(check_report_coherence(&rep_downgrade).len(), 1);
+    }
+
+    #[test]
+    fn rule12_serp_trevino_guard_window_hydrophobic_and_summary_abstention() {
+        use crate::dto::VariantMutationDto;
+        use pvault_3d::SerpPatchDto;
+
+        // 1. Window-level hydrophobic regime (mean_sap >= 0.65): guarded=true with polar K->S, Q->T -> PASS.
+        let rep_win_ok = make_serp_test_report(
+            SerpPatchDto {
+                span: span(50, 53),
+                motif: "KEQK".to_owned(),
+                mean_hse_up: 3.0,
+                mean_sap_8a: 0.72,
+                mean_shannon_entropy_bits: 1.8,
+                trevino_solubility_guarded: true,
+                suggested_substitutions: vec!["K50S".to_owned(), "Q52T".to_owned()],
+            },
+            vec![
+                VariantMutationDto {
+                    expressed_pos: pos(50),
+                    wt: Residue::K,
+                    alt: Residue::S,
+                },
+                VariantMutationDto {
+                    expressed_pos: pos(52),
+                    wt: Residue::Q,
+                    alt: Residue::T,
+                },
+            ],
+        );
+        assert!(check_report_coherence(&rep_win_ok).is_empty());
+
+        // 2. mean_sap >= 0.65 with guarded=false -> FAIL.
+        let rep_win_unguarded = make_serp_test_report(
+            SerpPatchDto {
+                span: span(50, 53),
+                motif: "KEQK".to_owned(),
+                mean_hse_up: 3.0,
+                mean_sap_8a: 0.65,
+                mean_shannon_entropy_bits: 1.8,
+                trevino_solubility_guarded: false,
+                suggested_substitutions: vec!["K50S".to_owned()],
+            },
+            vec![VariantMutationDto {
+                expressed_pos: pos(50),
+                wt: Residue::K,
+                alt: Residue::S,
+            }],
+        );
+        let v_unguarded = check_report_coherence(&rep_win_unguarded);
+        assert_eq!(v_unguarded.len(), 1);
+        assert_eq!(
+            v_unguarded[0].kind,
+            CoherenceViolationKind::SerpVariantIgnoresTrevinoGuard
+        );
+
+        // 3. mean_sap >= 0.65, guarded=true, yet applied E51A -> FAIL.
+        let rep_win_bad_mut = make_serp_test_report(
+            SerpPatchDto {
+                span: span(50, 53),
+                motif: "KEQK".to_owned(),
+                mean_hse_up: 3.0,
+                mean_sap_8a: 0.80,
+                mean_shannon_entropy_bits: 1.8,
+                trevino_solubility_guarded: true,
+                suggested_substitutions: vec!["K50S".to_owned()],
+            },
+            vec![VariantMutationDto {
+                expressed_pos: pos(51),
+                wt: Residue::E,
+                alt: Residue::A,
+            }],
+        );
+        assert_eq!(check_report_coherence(&rep_win_bad_mut).len(), 1);
+
+        // 4. Summary mode (`construct_rescue == None`) abstains cleanly.
+        let mut ch_summary = minimal_chain(1);
+        ch_summary.construct_rescue = None;
+        ch_summary.recommended_variants = vec![make_variant("serp_crystallography", 5.5, -4.0)];
+        assert!(check_report_coherence(&single_chain_report(ch_summary)).is_empty());
     }
 }

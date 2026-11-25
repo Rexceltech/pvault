@@ -18,6 +18,7 @@ mod exposure;
 mod holo_metal;
 mod interchain_disulfide;
 mod rescue;
+mod rescue_serp;
 mod sap_electrostatics;
 #[cfg(test)]
 mod tests;
@@ -73,11 +74,13 @@ pub use self::rescue::{
     PROSS_MPNN_MODE_A_MIN_DDG_NATS, PROSS_MPNN_MODE_B_MIN_DDG_NATS,
     PROSS_MPNN_MODE_B_PARTIAL_MSA_MAX_ENTROPY_BITS, PROSS_MPNN_MODE_B_PARTIAL_MSA_MIN_NEFF,
     PROSS_MPNN_MODE_B_PARTIAL_MSA_MIN_OCC, ProssBackboneFilter, ProssMpnnGuidance,
-    ProssRescueOptions, detect_serp_crystallization_patches,
-    detect_serp_crystallization_patches_scored, detect_serp_crystallization_patches_with_gaps,
-    is_positive_phi_glycine, propose_pross_surface_rescue, propose_pross_surface_rescue_ranked,
-    propose_pross_surface_rescue_ranked_with_filter,
+    ProssRescueOptions, is_positive_phi_glycine, propose_pross_surface_rescue,
+    propose_pross_surface_rescue_ranked, propose_pross_surface_rescue_ranked_with_filter,
     propose_pross_surface_rescue_ranked_with_options, propose_pross_surface_rescue_with_filter,
+};
+pub use self::rescue_serp::{
+    detect_serp_crystallization_patches, detect_serp_crystallization_patches_scored,
+    detect_serp_crystallization_patches_with_gaps,
 };
 pub use self::sap_electrostatics::{
     SapGlobularStatus, SurfaceSapProfile, compute_surface_sap_profile,

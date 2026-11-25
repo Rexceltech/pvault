@@ -13,25 +13,31 @@ use super::motifs::PartitionedChainMotifs;
 use super::outcomes::{CladeEvalOutcome, RescueTrackOutcome};
 use crate::ExactMemberAnchor;
 use crate::ExactMemberMatchFrame;
-use crate::dto::ChainSurfaceAuditDto;
+use crate::dto::{ChainSurfaceAuditDto, ConstructDomainSource, ConstructDomainSpanDto};
 use crate::linkers_orthologs::ChainDomainsAndLinkers;
 use crate::surface_and_rescue::ResolvedDualTrackTemplates;
 use pvault_core::biophysics::{
     BuiltInFusionTagHit, CleavageMatureProfileDto, ExtremeCTagPolicy, FusionTagTerminus,
     MIN_MATURE_CORE_LEN, ProteaseCutHit, SignalPeptideOverride, SignalPeptideProvenance,
     SolubleCoreCropDto, TopologySpanDto, TopologySpanKind, detect_builtin_fusion_tag,
-    peel_chained_n_terminal_protease, scan_terminal_engineering_cassettes_with_policy,
-    signal_peptide_cleavage_pos,
+    peel_chained_n_terminal_protease, resolve_signal_peptide_residues,
+    scan_terminal_engineering_cassettes_with_policy, signal_peptide_cleavage_pos,
 };
 use pvault_core::types::{
     CentroidCol, CentroidCol0, ClusterId, Construct, ConstructPos1, ConstructSpan1, FrameMask,
-    FrameMaskRef, FrameProjection, P3dChainId, PolypeptideSlice, Pos0, Residue, SequenceTermini,
+    FrameMaskRef, FrameProjection, P3dChainId, PolypeptideSlice, Pos0, Residue, SeqId,
+    SequenceTermini, SubcellularLocation, TOPOLOGY_TM_SENTINEL, unpack_topology_sp,
+    unpack_topology_tm,
 };
 use pvault_query::colabfold::ParsedFastaChain;
+use pvault_query::reader::VaultLookupExt;
 use pvault_query::service::colabfold::{ChainClusterHitCsr, ChainStructuralHitCsr};
 use pvault_query::service::discovery::PrecomputedCluster3d;
+use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::{LocalP3dMmapStorage, P3dPackedResidueTable, StructureVaultReader};
+use pvault_storage::reader::VaultReader;
 use std::borrow::Cow;
+use std::num::{NonZeroU16, NonZeroU32};
 use std::ops::Range;
 
 /// Wootton & Federhen (1993) Shannon sequence entropy threshold (bits) below which a protein
@@ -658,6 +664,11 @@ pub(super) struct CargoToExpressedFrame {
 
 impl CargoToExpressedFrame {
     #[inline]
+    pub(super) const fn cargo_offset0(self) -> usize {
+        self.offset0 as usize
+    }
+
+    #[inline]
     pub(super) fn from_fusion(
         builtin_fusion: Option<BuiltInFusionTagHit>,
         expressed_len: usize,
@@ -998,4 +1009,738 @@ fn shift_text_aa_coords(text: &str, offset0: u16) -> Option<String> {
         i += ch.len_utf8();
     }
     changed.then_some(out)
+}
+
+/// Opportunistic reviewed Swiss-Prot reference annotations resolved via exact-sequence lookup
+/// against `VaultService::reviewed_reference_vault()` (`INV-S1B-ZERO-COPY-MMAP-1`,
+/// `INV-S1B-COORD-REBASE-TOTALITY-3`, `INV-S1B-CURATED-PROVENANCE-HONESTY-4`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReviewedReferenceHint {
+    pub(crate) seq_id: SeqId,
+    pub(crate) cluster_id: ClusterId,
+    pub(crate) matched_accession: String,
+    pub(crate) match_frame: ExactMemberMatchFrame,
+    pub(crate) cargo_offset0: u16,
+    pub(crate) cargo_sp_override: SignalPeptideOverride,
+    pub(crate) eval_sp_override: SignalPeptideOverride,
+    pub(crate) curated_sp_cleavage_pos: Option<ConstructPos1>,
+    pub(crate) curated_stored_tm: Option<u8>,
+    pub(crate) compartment_hints: Vec<String>,
+    pub(crate) domains: Vec<ConstructDomainSpanDto>,
+}
+
+#[inline]
+fn find_subslice_offset(haystack: &[Residue], needle: &[Residue]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn probe_reviewed_exact_seq<S: VaultStorage>(
+    ref_vault: &VaultReader<S>,
+    seq: &[Residue],
+) -> Option<(ClusterId, SeqId)> {
+    if seq.is_empty() || seq.len() > usize::from(u16::MAX) {
+        return None;
+    }
+    if let Some(hit) = ref_vault
+        .find_exact_centroid_seq_id(seq, None)
+        .or_else(|| ref_vault.find_exact_member_in_compact_vault(seq, None))
+    {
+        return Some(hit);
+    }
+    if seq.contains(&Residue::U) {
+        let mapped: Vec<Residue> = seq
+            .iter()
+            .map(|&r| if r == Residue::U { Residue::X } else { r })
+            .collect();
+        return ref_vault
+            .find_exact_centroid_seq_id(&mapped, None)
+            .or_else(|| ref_vault.find_exact_member_in_compact_vault(&mapped, None));
+    }
+    None
+}
+
+fn extract_bracket_tag_value(desc: &str, prefix: &str) -> Option<String> {
+    let start = desc.find('[')?;
+    let mut rest = &desc[start..];
+    while let Some(open) = rest.find('[') {
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find(']') else {
+            break;
+        };
+        let inside = after_open[..close].trim();
+        if let Some(val) = inside.strip_prefix(prefix) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+        rest = &after_open[close + 1..];
+    }
+    None
+}
+
+fn extract_reviewed_compartment_hints(
+    meta: &pvault_storage::metadata::MetadataIndex,
+    sid: SeqId,
+    desc: &str,
+) -> Vec<String> {
+    let mut hints = Vec::new();
+    for loc in SubcellularLocation::ALL {
+        if meta.bitmap_for_location(loc).contains(sid.get()) {
+            hints.push(loc.as_str().to_owned());
+        }
+    }
+    if hints.is_empty()
+        && let Some(sub) = extract_bracket_tag_value(desc, "SUBCELL=")
+    {
+        hints.push(sub);
+    }
+    let has_outer_hint = hints.iter().any(|h| {
+        h.eq_ignore_ascii_case("outer_membrane") || h.eq_ignore_ascii_case("cell_outer_membrane")
+    });
+    if !has_outer_hint {
+        let subcell_mentions_outer = extract_bracket_tag_value(desc, "SUBCELL=").is_some_and(|s| {
+            let low = s.to_ascii_lowercase();
+            low.contains("outer membrane") || low.contains("outer_membrane")
+        });
+        let desc_lower = desc.to_ascii_lowercase();
+        let desc_mentions_outer_barrel = (meta
+            .bitmap_for_location(SubcellularLocation::CellMembrane)
+            .contains(sid.get())
+            || desc_lower.contains("outer membrane"))
+            && (desc_lower.contains("outer membrane") || desc_lower.contains("porin"));
+        if subcell_mentions_outer || desc_mentions_outer_barrel {
+            hints.push("outer_membrane".to_owned());
+        }
+    }
+    hints
+}
+
+fn resolve_reviewed_curated_sp_and_tm<S: VaultStorage>(
+    ref_vault: &VaultReader<S>,
+    sid: SeqId,
+    matched_seq: &[Residue],
+    match_frame: ExactMemberMatchFrame,
+    cargo_offset0: u16,
+    query_len: usize,
+) -> (
+    SignalPeptideOverride,
+    SignalPeptideOverride,
+    Option<ConstructPos1>,
+    Option<u8>,
+) {
+    if !ref_vault.has_curated_signal_peptide() {
+        return (
+            SignalPeptideOverride::Predicted,
+            SignalPeptideOverride::Predicted,
+            None,
+            None,
+        );
+    }
+    let Some(soa) = ref_vault.index_view().soa_biophys() else {
+        return (
+            SignalPeptideOverride::Predicted,
+            SignalPeptideOverride::Predicted,
+            None,
+            None,
+        );
+    };
+    let raw = soa.raw_seq_biophys(sid.get() as usize);
+    let sp_flag = unpack_topology_sp(raw.topology_q);
+    let stored_tm = unpack_topology_tm(raw.topology_q);
+    let native_cleavage_end = if sp_flag {
+        let resolved = resolve_signal_peptide_residues(
+            PolypeptideSlice::full_length(matched_seq),
+            SignalPeptideOverride::curated_flag(true),
+        );
+        NonZeroU16::new(resolved.cleavage_end)
+            .filter(|pos| usize::from(pos.get()) <= matched_seq.len())
+    } else {
+        None
+    };
+    let cargo_sp_override = SignalPeptideOverride::Curated {
+        has_signal_peptide: sp_flag,
+        cleavage_end: native_cleavage_end,
+    };
+    let curated_sp_cleavage_pos = native_cleavage_end.and_then(|pos| {
+        let shifted = pos.get().checked_add(cargo_offset0)?;
+        (usize::from(shifted) <= query_len)
+            .then(|| ConstructPos1::new(shifted))
+            .flatten()
+    });
+    let (eval_sp_override, curated_stored_tm) = match match_frame {
+        ExactMemberMatchFrame::FullLengthVerbatim
+        | ExactMemberMatchFrame::CTermCassetteStripped => (
+            cargo_sp_override,
+            (stored_tm < TOPOLOGY_TM_SENTINEL).then_some(stored_tm),
+        ),
+        // INV-D1-EXACT-ANCHOR-4 / INV-S2A-2: when an N-terminal synthetic cassette shifts
+        // coordinates, always evaluate eval-frame residue 1 via SignalP-HMM (`Predicted`) so
+        // exogenous secretory leaders (e.g., IgK-His6-TEV-CAH2) are never curated-suppressed.
+        ExactMemberMatchFrame::NTermCassetteShifted => (SignalPeptideOverride::Predicted, None),
+    };
+    (
+        cargo_sp_override,
+        eval_sp_override,
+        curated_sp_cleavage_pos,
+        curated_stored_tm,
+    )
+}
+
+fn resolve_pdom_family_label<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    family_id: u32,
+    seq_id: SeqId,
+) -> Option<String> {
+    if let Some(fid) = pvault_core::types::FamilyId::new(family_id)
+        && let Some(name) = reader.metadata().family_name(fid)
+        && !name.is_empty()
+    {
+        return Some(name.to_owned());
+    }
+    reader
+        .index_view()
+        .cluster_id_for_seq(seq_id)
+        .and_then(|cid| reader.family_for_cluster(cid))
+        .map(|(_, name)| name.into_owned())
+        .filter(|n| !n.is_empty())
+}
+
+fn collect_pdom_raw_spans_from_reader<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    seed_seq_id: Option<SeqId>,
+    uniprot_stem: &str,
+) -> Vec<([u16; 2], Option<String>)> {
+    let Some(dom) = reader.domain_sidecar() else {
+        return Vec::new();
+    };
+    if let Some(sid) = seed_seq_id {
+        if let Some(loci) =
+            pvault_query::reader::lookup::collect_pdom_csr_loci_for_seq_id(reader, sid, None)
+            && !loci.is_empty()
+        {
+            return loci
+                .into_iter()
+                .filter_map(|locus| {
+                    let sp = locus.canon_span_1based?;
+                    let label = resolve_pdom_family_label(reader, locus.family_id, locus.seq_id);
+                    Some(([sp.start_1based(), sp.end_1based()], label))
+                })
+                .collect();
+        }
+        if let Some(sp) = dom.domain_span1_for_seq(sid) {
+            let label = resolve_pdom_family_label(reader, 0, sid);
+            return vec![([sp.start_1based(), sp.end_1based()], label)];
+        }
+        return Vec::new();
+    }
+    if uniprot_stem.is_empty() {
+        return Vec::new();
+    }
+    if let Some(loci) = pvault_query::reader::lookup::collect_pdom_csr_loci_for_stem(
+        reader,
+        uniprot_stem,
+        &[],
+        None,
+        pvault_query::reader::lookup::PdomSeedLookupMode::FastPrefixOnly,
+    ) && !loci.is_empty()
+    {
+        return loci
+            .into_iter()
+            .filter_map(|locus| {
+                let sp = locus.canon_span_1based?;
+                let label = resolve_pdom_family_label(reader, locus.family_id, locus.seq_id);
+                Some(([sp.start_1based(), sp.end_1based()], label))
+            })
+            .collect();
+    }
+    let limit = NonZeroU32::new(64).unwrap_or(NonZeroU32::MIN);
+    let hits = reader.metadata().scan_accession_prefix(uniprot_stem, limit);
+    let mut out = Vec::new();
+    for (sid, acc) in hits {
+        let acc_stem = pvault_storage::pdom::extract_uniprot_protein_stem(&acc);
+        if !acc_stem.eq_ignore_ascii_case(uniprot_stem) {
+            continue;
+        }
+        if let Some(sp) = dom.domain_span1_for_seq(sid) {
+            let label = resolve_pdom_family_label(reader, 0, sid);
+            out.push(([sp.start_1based(), sp.end_1based()], label));
+        }
+    }
+    out
+}
+
+fn rebase_native_pdom_spans(
+    raw_spans: &[([u16; 2], Option<String>)],
+    matched_len: usize,
+    cargo_offset0: u16,
+    query_len: usize,
+) -> Vec<ConstructDomainSpanDto> {
+    let Ok(matched_len_u16) = u16::try_from(matched_len) else {
+        return Vec::new();
+    };
+    if matched_len_u16 == 0 || query_len == 0 {
+        return Vec::new();
+    }
+    let mut staged: Vec<([u16; 2], Option<String>)> = raw_spans
+        .iter()
+        .filter_map(|&([s1, e1], ref label)| {
+            // INV-S1B-COORD-REBASE-TOTALITY-3: validate strictly against native 1..=matched_len
+            // before checked +cargo_offset0 rebasing (preventing C-tag or longer-isoform bleed).
+            if s1 == 0 || s1 > matched_len_u16 || e1 < s1 {
+                return None;
+            }
+            let clamped_e1 = e1.min(matched_len_u16);
+            let shifted_s1 = s1.checked_add(cargo_offset0)?;
+            let shifted_e1 = clamped_e1.checked_add(cargo_offset0)?;
+            if usize::from(shifted_e1) > query_len {
+                return None;
+            }
+            Some(([shifted_s1, shifted_e1], label.clone()))
+        })
+        .collect();
+    staged.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut out: Vec<ConstructDomainSpanDto> = Vec::with_capacity(staged.len());
+    for ([s1, e1], label_opt) in staged {
+        if let Some(prev) = out.last()
+            && s1 <= prev.span.end_1based()
+        {
+            continue;
+        }
+        if let Some(span) = ConstructSpan1::from_raw_1based(s1, e1) {
+            let label = label_opt
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| format!("Domain {}", out.len() + 1));
+            out.push(ConstructDomainSpanDto {
+                span,
+                source: ConstructDomainSource::PfamPdom,
+                label,
+            });
+        }
+    }
+    out
+}
+
+impl<S: VaultStorage> crate::AuditSvc<'_, S> {
+    /// Opportunistically resolves curated Swiss-Prot `FT SIGNAL`, subcellular compartment hints,
+    /// and fallback `.pdom` domain spans from `self.reviewed_reference_vault()` for an unreviewed
+    /// primary vault (`INV-S1B-ZERO-COPY-MMAP-1`, `INV-S1B-BOUNDED-SIDE-LOOKUP-2`).
+    ///
+    /// Returns `None` immediately with zero overhead when `reviewed_reference_vault` is `None`.
+    #[must_use]
+    pub(crate) fn lookup_reviewed_reference_hint(
+        self,
+        query_residues: &[Residue],
+        cargo_residues: &[Residue],
+    ) -> Option<ReviewedReferenceHint> {
+        let ref_vault = self.reviewed_reference_vault()?;
+        if query_residues.is_empty() {
+            return None;
+        }
+
+        let (cluster_id, seq_id, matched_seq, cargo_offset0, match_frame) =
+            if let Some((cid, sid)) = probe_reviewed_exact_seq(ref_vault, query_residues) {
+                (
+                    cid,
+                    sid,
+                    query_residues,
+                    0u16,
+                    ExactMemberMatchFrame::FullLengthVerbatim,
+                )
+            } else if !cargo_residues.is_empty() && cargo_residues != query_residues {
+                let offset = find_subslice_offset(query_residues, cargo_residues)?;
+                let offset0 = u16::try_from(offset).ok()?;
+                let (cid, sid) = probe_reviewed_exact_seq(ref_vault, cargo_residues)?;
+                let frame = if offset0 > 0 {
+                    ExactMemberMatchFrame::NTermCassetteShifted
+                } else {
+                    ExactMemberMatchFrame::CTermCassetteStripped
+                };
+                (cid, sid, cargo_residues, offset0, frame)
+            } else {
+                return None;
+            };
+
+        let ref_meta = ref_vault.metadata();
+        let (matched_accession, desc) = ref_meta
+            .get_header(seq_id)
+            .unwrap_or_else(|_| (format!("seq_{}", seq_id.get()), String::new()));
+
+        let (cargo_sp_override, eval_sp_override, curated_sp_cleavage_pos, curated_stored_tm) =
+            resolve_reviewed_curated_sp_and_tm(
+                ref_vault,
+                seq_id,
+                matched_seq,
+                match_frame,
+                cargo_offset0,
+                query_residues.len(),
+            );
+        let compartment_hints = extract_reviewed_compartment_hints(ref_meta, seq_id, &desc);
+
+        let stem = pvault_storage::pdom::extract_uniprot_protein_stem(&matched_accession);
+        let mut raw_pdom_spans = collect_pdom_raw_spans_from_reader(ref_vault, Some(seq_id), stem);
+        if raw_pdom_spans.is_empty() && !stem.is_empty() {
+            for dom_reader in self.domain_vaults() {
+                let spans = collect_pdom_raw_spans_from_reader(dom_reader, None, stem);
+                if !spans.is_empty() {
+                    raw_pdom_spans = spans;
+                    break;
+                }
+            }
+        }
+        let domains = rebase_native_pdom_spans(
+            &raw_pdom_spans,
+            matched_seq.len(),
+            cargo_offset0,
+            query_residues.len(),
+        );
+
+        Some(ReviewedReferenceHint {
+            seq_id,
+            cluster_id,
+            matched_accession,
+            match_frame,
+            cargo_offset0,
+            cargo_sp_override,
+            eval_sp_override,
+            curated_sp_cleavage_pos,
+            curated_stored_tm,
+            compartment_hints,
+            domains,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pvault_core::types::{
+        DatasetProvenance, ProvenancePreset, RawSeqBiophys, TopologyMode, VaultEntityKind,
+    };
+    use pvault_query::service::VaultService;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::writer::{CuratedSignalPeptideMode, VaultWriter};
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::io::Cursor;
+    use std::sync::Arc;
+
+    /// Canonical 110-aa human preproinsulin (`P01308`, SP `1..=24`, mature `25..=110`).
+    const INS_HUMAN_110: &str = concat!(
+        "MALWMRLLPLLALLALWGPDPAAA",
+        "FVNQHLCGSHLVEALYLVCGERGFFYTPKTRREAEDLQVGQVELGGGPGAGSLQPLALEGSLQKRGIVEQCCTSICSLYQLENYCN"
+    );
+
+    fn parse_res(s: &str) -> Vec<Residue> {
+        s.bytes()
+            .map(|b| Residue::from_ascii(b).expect("valid residue"))
+            .collect()
+    }
+
+    fn build_unreviewed_primary_vault(dir: &std::path::Path) -> Arc<VaultReader<LocalMmapStorage>> {
+        let sto =
+            format!("# STOCKHOLM 1.0\n#=GF ID UniRef30Fam\nUniRef100_UNK {INS_HUMAN_110}\n//\n");
+        let path = dir.join("uniref30_2601.pvault");
+        let mut w = VaultWriter::new(TopologyMode::Monolithic).with_provenance(
+            DatasetProvenance::from_preset(ProvenancePreset::UniRef30, "2026_01"),
+        );
+        parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| w.add_cluster(c)).expect("sto");
+        w.finish(&path).expect("finish primary");
+        Arc::new(VaultReader::open(LocalMmapStorage::open(&path).expect("mmap")).expect("open"))
+    }
+
+    fn build_curated_sprot_reference_vault(
+        dir: &std::path::Path,
+    ) -> (
+        Arc<VaultReader<LocalMmapStorage>>,
+        Vec<Residue>,
+        Vec<Residue>,
+    ) {
+        let centroid_res = parse_res(INS_HUMAN_110);
+        // Non-centroid member in the same multi-member cluster (single point variant at pos 50)
+        let mut member_res = centroid_res.clone();
+        member_res[50] = Residue::A;
+        let member_str: String = member_res.iter().map(|r| r.to_char()).collect();
+        let (mut cent_bio, cent_ovf) =
+            RawSeqBiophys::from_polypeptide_with_sp_override_and_overflow(
+                PolypeptideSlice::full_length(&centroid_res),
+                SignalPeptideOverride::curated_with_end(true, 24),
+            );
+        let (mut mem_bio, mem_ovf) = RawSeqBiophys::from_polypeptide_with_sp_override_and_overflow(
+            PolypeptideSlice::full_length(&member_res),
+            SignalPeptideOverride::curated_with_end(true, 24),
+        );
+        cent_bio.topology_q = pvault_core::types::pack_topology_q(1, 0, true);
+        mem_bio.topology_q = pvault_core::types::pack_topology_q(0, 0, true);
+
+        let sto = format!(
+            concat!(
+                "# STOCKHOLM 1.0\n",
+                "#=GF ID SP_INS\n",
+                "#=GF AC SP00001\n",
+                "#=GS sp|P01308|INS_HUMAN DE Insulin OS=Homo sapiens [SUBCELL=Secreted]\n",
+                "#=GS sp|P01309|INS_VAR DE Insulin variant OS=Homo sapiens [SUBCELL=Secreted]\n",
+                "sp|P01308|INS_HUMAN {cent}\n",
+                "sp|P01309|INS_VAR {mem}\n",
+                "//\n"
+            ),
+            cent = INS_HUMAN_110,
+            mem = member_str
+        );
+        let path = dir.join("sprot2503.pvault");
+        let mut w = VaultWriter::new(TopologyMode::Monolithic)
+            .with_provenance(DatasetProvenance::from_preset(
+                ProvenancePreset::UniProtSwissProt,
+                "2025_03",
+            ))
+            .with_curated_signal_peptide_mode(CuratedSignalPeptideMode::SwissProtFtSignal);
+        parse_stockholm_stream(Cursor::new(sto.as_bytes()), |mut c| {
+            c.members[0].pre_biophys = Some(cent_bio);
+            c.members[0].pre_biophys_overflow = cent_ovf;
+            c.members[1].pre_biophys = Some(mem_bio);
+            c.members[1].pre_biophys_overflow = mem_ovf;
+            w.add_cluster(c)
+        })
+        .expect("parse curated stockholm");
+        w.finish(&path).expect("finish sprot");
+        let reader = Arc::new(
+            VaultReader::open(LocalMmapStorage::open(&path).expect("mmap")).expect("open"),
+        );
+        assert!(reader.has_curated_signal_peptide());
+        (reader, centroid_res, member_res)
+    }
+
+    fn build_companion_pdom_vault(dir: &std::path::Path) -> Arc<VaultReader<LocalMmapStorage>> {
+        // Two domains on P01308: one valid in-bounds (25..=108), plus one longer-isoform span
+        // (115..=140) that MUST be dropped during native 1..=110 validation (zero C-tag bleed!).
+        let dom1 = &INS_HUMAN_110[24..108];
+        let dom2 = "ACDEFGHIKLMNPQRSTVWYACDEFG";
+        let sto = format!(
+            concat!(
+                "# STOCKHOLM 1.0\n",
+                "#=GF ID Insulin\n",
+                "#=GF AC PF00049.1\n",
+                "P01308.1/25-108 {dom1}\n",
+                "//\n",
+                "# STOCKHOLM 1.0\n",
+                "#=GF ID IsoformTail\n",
+                "#=GF AC PF99999.1\n",
+                "P01308.1/115-140 {dom2}\n",
+                "//\n"
+            ),
+            dom1 = dom1,
+            dom2 = dom2
+        );
+        let path = dir.join("pfam_a.pvault");
+        let mut w = VaultWriter::new(TopologyMode::Monolithic)
+            .with_entity_kind(VaultEntityKind::DomainSlice)
+            .with_provenance(DatasetProvenance::from_preset(
+                ProvenancePreset::PfamA,
+                "37.0",
+            ));
+        parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| w.add_cluster(c)).expect("sto");
+        w.finish(&path).expect("finish pdom");
+        let reader = Arc::new(
+            VaultReader::open(LocalMmapStorage::open(&path).expect("mmap")).expect("open"),
+        );
+        assert!(reader.domain_sidecar().is_some());
+        reader
+    }
+
+    #[test]
+    fn test_reviewed_reference_hint_full_length_and_non_centroid() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let primary = build_unreviewed_primary_vault(tmp.path());
+        let (sprot, centroid_res, member_res) = build_curated_sprot_reference_vault(tmp.path());
+        let pfam = build_companion_pdom_vault(tmp.path());
+
+        // Standalone service without reviewed_reference_vault returns None immediately
+        let standalone =
+            VaultService::new(Arc::clone(&primary)).with_domain_vault(Arc::clone(&pfam));
+        assert!(
+            crate::AuditSvc(&standalone)
+                .lookup_reviewed_reference_hint(&centroid_res, &centroid_res)
+                .is_none()
+        );
+
+        let bridged = standalone.with_reviewed_reference_vault(Arc::clone(&sprot));
+        let audit = crate::AuditSvc(&bridged);
+
+        // Full-length exact centroid match
+        let full_hint = audit
+            .lookup_reviewed_reference_hint(&centroid_res, &centroid_res)
+            .expect("full-length centroid hint");
+        assert_eq!(full_hint.matched_accession, "sp|P01308|INS_HUMAN");
+        assert_eq!(
+            full_hint.match_frame,
+            ExactMemberMatchFrame::FullLengthVerbatim
+        );
+        assert_eq!(full_hint.cargo_offset0, 0);
+        assert!(matches!(
+            full_hint.cargo_sp_override,
+            SignalPeptideOverride::Curated {
+                has_signal_peptide: true,
+                cleavage_end: Some(_)
+            }
+        ));
+        assert_eq!(full_hint.eval_sp_override, full_hint.cargo_sp_override);
+        let native_sp = full_hint
+            .curated_sp_cleavage_pos
+            .expect("curated SP cleavage pos")
+            .get();
+        assert!((15..=48).contains(&native_sp));
+        assert_eq!(full_hint.curated_stored_tm, Some(1));
+        assert!(
+            full_hint
+                .compartment_hints
+                .iter()
+                .any(|h| h.eq_ignore_ascii_case("Secreted"))
+        );
+        assert_eq!(
+            full_hint.domains.len(),
+            1,
+            "out-of-bounds isoform span dropped"
+        );
+        assert_eq!(full_hint.domains[0].span.start_1based(), 25);
+        assert_eq!(full_hint.domains[0].span.end_1based(), 108);
+        assert_eq!(full_hint.domains[0].source, ConstructDomainSource::PfamPdom);
+        assert_eq!(full_hint.domains[0].label, "PF00049");
+
+        // Non-centroid multi-member exact match (Pass 1b compact-vault path)
+        let member_hint = audit
+            .lookup_reviewed_reference_hint(&member_res, &member_res)
+            .expect("non-centroid member hint");
+        assert_eq!(member_hint.matched_accession, "sp|P01309|INS_VAR");
+        assert_eq!(member_hint.curated_stored_tm, Some(0));
+        assert!(member_hint.curated_sp_cleavage_pos.is_some());
+    }
+
+    #[test]
+    fn test_reviewed_reference_hint_tagged_rebasing_and_abstention() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let primary = build_unreviewed_primary_vault(tmp.path());
+        let (sprot, centroid_res, _member_res) = build_curated_sprot_reference_vault(tmp.path());
+        let pfam = build_companion_pdom_vault(tmp.path());
+        let bridged = VaultService::new(primary)
+            .with_domain_vault(pfam)
+            .with_reviewed_reference_vault(sprot);
+        let audit = crate::AuditSvc(&bridged);
+        let native_sp = audit
+            .lookup_reviewed_reference_hint(&centroid_res, &centroid_res)
+            .and_then(|h| h.curated_sp_cleavage_pos)
+            .expect("native SP")
+            .get();
+
+        // N-tagged construct (13-aa His6 prefix + native curated SP cargo):
+        // verifies +tag_len coordinate rebasing & INV-D1-EXACT-ANCHOR-4 eval_sp_override/tm
+        let n_tag = parse_res("MGSSHHHHHHSSG");
+        let tag_len = u16::try_from(n_tag.len()).expect("tag len");
+        let mut n_tagged = n_tag;
+        n_tagged.extend_from_slice(&centroid_res);
+        let n_hint = audit
+            .lookup_reviewed_reference_hint(&n_tagged, &centroid_res)
+            .expect("N-tagged cargo fallback hint");
+        assert_eq!(
+            n_hint.match_frame,
+            ExactMemberMatchFrame::NTermCassetteShifted
+        );
+        assert_eq!(n_hint.cargo_offset0, tag_len);
+        assert_eq!(
+            n_hint.curated_sp_cleavage_pos.map(ConstructPos1::get),
+            Some(native_sp + tag_len)
+        );
+        assert_eq!(n_hint.eval_sp_override, SignalPeptideOverride::Predicted);
+        assert_eq!(n_hint.curated_stored_tm, None);
+        assert_eq!(n_hint.domains.len(), 1);
+        assert_eq!(n_hint.domains[0].span.start_1based(), 25 + tag_len);
+        assert_eq!(n_hint.domains[0].span.end_1based(), 108 + tag_len);
+
+        // C-tagged construct (native cargo + 30-aa synthetic C-tag):
+        // verifies CTermCassetteStripped & zero bleed of isoform span 115..=140 into C-tag
+        let c_tag = parse_res("GSGSGSGSGSGSGSGSGSGSGSGSGSGSGS");
+        let mut c_tagged = centroid_res.clone();
+        c_tagged.extend_from_slice(&c_tag);
+        let c_hint = audit
+            .lookup_reviewed_reference_hint(&c_tagged, &centroid_res)
+            .expect("C-tagged cargo fallback hint");
+        assert_eq!(
+            c_hint.match_frame,
+            ExactMemberMatchFrame::CTermCassetteStripped
+        );
+        assert_eq!(c_hint.cargo_offset0, 0);
+        assert_eq!(c_hint.curated_stored_tm, Some(1));
+        assert_eq!(
+            c_hint.domains.len(),
+            1,
+            "native 1..=110 bound must drop isoform 115..=140 even though query len is 140"
+        );
+        assert_eq!(c_hint.domains[0].span.end_1based(), 108);
+
+        // Unrelated sequence and non-subslice cargo abstain cleanly
+        let unrelated = parse_res("ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY");
+        assert!(
+            audit
+                .lookup_reviewed_reference_hint(&unrelated, &unrelated)
+                .is_none()
+        );
+        assert!(
+            audit
+                .lookup_reviewed_reference_hint(&unrelated, &centroid_res)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn test_reviewed_reference_hint_shifted_non_sp_cargo_preserves_exogenous_leader() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let unrelated = parse_res("ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY");
+        let mut no_sp_bio = RawSeqBiophys::from_polypeptide_with_sp_override(
+            PolypeptideSlice::full_length(&unrelated),
+            SignalPeptideOverride::curated_flag(false),
+        );
+        no_sp_bio.topology_q = pvault_core::types::pack_topology_q(0, 0, false);
+        let no_sp_sto = concat!(
+            "# STOCKHOLM 1.0\n",
+            "#=GF ID SP_CYTO\n",
+            "sp|P00918|CAH2_HUMAN ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY\n",
+            "//\n"
+        );
+        let no_sp_path = tmp.path().join("sprot_nosp.pvault");
+        let mut w_nosp = VaultWriter::new(TopologyMode::Monolithic)
+            .with_provenance(DatasetProvenance::from_preset(
+                ProvenancePreset::UniProtSwissProt,
+                "2025_03",
+            ))
+            .with_curated_signal_peptide_mode(CuratedSignalPeptideMode::SwissProtFtSignal);
+        parse_stockholm_stream(Cursor::new(no_sp_sto.as_bytes()), |mut c| {
+            c.members[0].pre_biophys = Some(no_sp_bio);
+            w_nosp.add_cluster(c)
+        })
+        .expect("parse no-sp stockholm");
+        w_nosp.finish(&no_sp_path).expect("finish no-sp sprot");
+        let no_sp_reader = Arc::new(
+            VaultReader::open(LocalMmapStorage::open(&no_sp_path).expect("mmap"))
+                .expect("open no-sp"),
+        );
+        let bridged_nosp = VaultService::new(build_unreviewed_primary_vault(tmp.path()))
+            .with_reviewed_reference_vault(no_sp_reader);
+        let mut igk_tagged = parse_res("METDTLLLWVLLLWVPGSTGDHHHHHHENLYFQG");
+        igk_tagged.extend_from_slice(&unrelated);
+        let shifted_nosp_hint = crate::AuditSvc(&bridged_nosp)
+            .lookup_reviewed_reference_hint(&igk_tagged, &unrelated)
+            .expect("shifted non-SP cargo hint");
+        assert_eq!(
+            shifted_nosp_hint.cargo_sp_override,
+            SignalPeptideOverride::curated_flag(false)
+        );
+        assert_eq!(
+            shifted_nosp_hint.eval_sp_override,
+            SignalPeptideOverride::Predicted,
+            "NTermCassetteShifted must keep eval_sp_override = Predicted for exogenous leaders"
+        );
+    }
 }
