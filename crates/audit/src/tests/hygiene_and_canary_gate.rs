@@ -75,6 +75,8 @@ fn syn1_comment_stripping_and_accession_or_prose_rejection() {
         "1GFL_A",
         "6LU7",
         "AF-P00533-F1",
+        "AF-P00533-F1-model_v4",
+        "af-p00533-f1",
         "PF00062",
         "UPI0000123456",
         "EGFR_HUMAN",
@@ -132,6 +134,25 @@ fn syn1_comment_stripping_and_accession_or_prose_rejection() {
     assert_eq!(lower_blocks.chains[0].residues.len(), 20);
     let raw_pair = parse_audit_chains_tolerant("MKTAYIAKQR:QISFVKSHFS");
     assert_eq!(raw_pair.chains.len(), 2);
+}
+
+#[test]
+fn syn1_gapped_fasta_starting_with_af_and_dash_f_parses_cleanly() {
+    let gapped_af =
+        parse_audit_chains_tolerant(">aln\nAF-MKTAYIAKQRQISFVK-FHSRQLEERLGLIEVQAPILSRVGDGTQ");
+    assert_eq!(gapped_af.chains.len(), 1);
+    assert!(
+        gapped_af
+            .issues
+            .iter()
+            .any(|i| i.code == AuditDiagnosticCode::AlignmentGapsStripped)
+            && !gapped_af
+                .issues
+                .iter()
+                .any(|i| i.code == AuditDiagnosticCode::InvalidSequenceInput),
+        "Gapped FASTA starting with AF- and containing -F must parse with ALIGNMENT_GAPS_STRIPPED: {:?}",
+        gapped_af.issues
+    );
 }
 
 #[test]

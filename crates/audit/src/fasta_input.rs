@@ -93,9 +93,24 @@ fn is_uniparc_id_token(tok: &str) -> bool {
 
 #[inline]
 fn is_afdb_id_token(tok: &str) -> bool {
-    tok.len() >= 9
-        && tok.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("AF-"))
-        && tok.contains("-F")
+    let Some(after_af) = tok
+        .get(3..)
+        .filter(|_| tok.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("AF-")))
+    else {
+        return false;
+    };
+    let Some((acc, rest)) = after_af.split_once('-') else {
+        return false;
+    };
+    if !(6..=16).contains(&acc.len())
+        || !acc.bytes().all(|b| b.is_ascii_alphanumeric())
+        || !acc.bytes().any(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    let frag = rest.split_once('-').map_or(rest, |(f, _)| f);
+    let fb = frag.as_bytes();
+    fb.len() >= 2 && fb[0].eq_ignore_ascii_case(&b'F') && fb[1..].iter().all(u8::is_ascii_digit)
 }
 
 #[inline]
