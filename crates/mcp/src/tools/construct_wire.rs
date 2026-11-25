@@ -369,6 +369,32 @@ pub(crate) enum AuditWireDecision {
     },
 }
 
+/// Typed `pvault_evaluate_construct` wire payload so `McpServer::handle_tools_call` enforces the
+/// strict `< 8,192 B` (`MAX_MCP_AUDIT_SUMMARY_BYTES - 1`) envelope budget on Executive Summaries
+/// vs. `<= 24,576 B` (`MAX_MCP_CONSTRUCT_AUDIT_BYTES`) on untouched inline reports
+/// (`INV-MCP-AUDIT-24K-LOSSLESS-4`).
+pub(crate) enum ConstructAuditWirePayload {
+    Inline(Value),
+    ExecutiveSummary(Value),
+}
+
+impl ConstructAuditWirePayload {
+    #[must_use]
+    pub(crate) const fn max_envelope_bytes(&self) -> usize {
+        match self {
+            Self::Inline(_) => MAX_MCP_CONSTRUCT_AUDIT_BYTES,
+            Self::ExecutiveSummary(_) => MAX_MCP_AUDIT_SUMMARY_BYTES.saturating_sub(1),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn into_value(self) -> Value {
+        match self {
+            Self::Inline(v) | Self::ExecutiveSummary(v) => v,
+        }
+    }
+}
+
 /// Decides whether `inline_resp` can be returned untouched `<= 24,576 B` or must spill to an
 /// Executive Summary (`INV-MCP-AUDIT-24K-LOSSLESS-4`).
 pub(crate) fn evaluate_inline_or_spill(

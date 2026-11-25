@@ -764,3 +764,73 @@ fn test_pass2_mcp_audit_handle_lru_eviction_and_remote_sink_isolation() -> anyho
     assert_eq!(sink_called.load(std::sync::atomic::Ordering::SeqCst), 1);
     Ok(())
 }
+
+#[test]
+fn test_pass2_mcp_16_chain_oversized_summary_strictly_under_8k_wire_envelope() -> anyhow::Result<()>
+{
+    use std::fmt::Write as _;
+
+    let flz1 = concat!(
+        "MELSSRKPYFIEEEEEENLASSLSEMEAGFSGNNNNSNNHGNPQNGVVSSSRFSYGRLNS",
+        "LRNSQSYYYNQYSVSSPRSVVSGRFHDFRFDIQQPHFLDSCFLCKKPLGDNRDIYMYRGD",
+        "TPFCSEECRQEQIERDEAKEKKQNLSHSVKSAMRRKEQSSPTRSRDYAFHNGTVAAA"
+    );
+    let tmp = tempfile::tempdir()?;
+    let (mut server, seq0) = build_wave4_mcp_server(tmp.path(), flz1)?;
+
+    // Build 16 distinct heterogeneous chains with long headers so the full report exceeds 24 KiB
+    // AND the Executive Summary JSON sits in the ~4.5-6.5 KiB band (where DualContentAndStructured
+    // would exceed 8,192 B unless handle_tools_call enforces MAX_MCP_AUDIT_SUMMARY_BYTES - 1).
+    let mut fasta_16 = String::new();
+    let alphabet = b"ACDEFGHIKLMNPQRSTVWY";
+    for idx in 0..16usize {
+        let mut bytes = seq0.as_bytes().to_vec();
+        bytes[13] = b'E';
+        bytes[2] = alphabet[idx % alphabet.len()];
+        bytes[5] = alphabet[(idx * 3 + 1) % alphabet.len()];
+        let mutated = String::from_utf8(bytes)?;
+        let _ = writeln!(
+            fasta_16,
+            ">subunit_{idx:02}_heterogeneous_complex_chain_with_descriptive_name_for_8k_gate\n{mutated}"
+        );
+    }
+
+    let raw_frame = server.handle_jsonrpc(JsonRpcRequest {
+        jsonrpc: "2.0".to_owned(),
+        id: json!(607),
+        method: "tools/call".to_owned(),
+        params: json!({
+            "name": "pvault_evaluate_construct",
+            "arguments": { "fasta_query": fasta_16 }
+        }),
+    })?;
+    assert!(
+        raw_frame.len() < pvault_mcp::MAX_MCP_AUDIT_SUMMARY_BYTES,
+        "16-chain Executive Summary JSON-RPC frame breached < 8,192 B: {} B",
+        raw_frame.len()
+    );
+    let rpc: Value = serde_json::from_str(&raw_frame)?;
+    let sc = rpc["result"]
+        .get("structuredContent")
+        .cloned()
+        .unwrap_or_else(|| {
+            serde_json::from_str(
+                rpc["result"]["content"][0]["text"]
+                    .as_str()
+                    .expect("content text"),
+            )
+            .expect("parse text summary")
+        });
+    assert_eq!(
+        sc["summary_reason"].as_str(),
+        Some("payload_exceeded_budget")
+    );
+    assert_eq!(sc["chain_count"].as_u64(), Some(16));
+    assert!(
+        sc["report_bytes"].as_u64().unwrap_or(0) > pvault_mcp::MAX_MCP_CONSTRUCT_AUDIT_BYTES as u64
+    );
+    if let Some(rp) = sc["report_path"].as_str() {
+        let _ = std::fs::remove_file(rp);
+    }
+    Ok(())
+}

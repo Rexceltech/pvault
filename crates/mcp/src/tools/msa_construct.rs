@@ -1,7 +1,7 @@
 //! Monomer/Multimer MSA Materialization and Unified Canonical Construct Audit MCP Tools.
 
 use super::construct_wire::{
-    AuditSpillPointers, AuditWireDecision, McpAuditInlineResponse,
+    AuditSpillPointers, AuditWireDecision, ConstructAuditWirePayload, McpAuditInlineResponse,
     build_executive_summary_under_budget, evaluate_inline_or_spill, maybe_register_audit_handle,
     serialize_normalized_audit_json, write_atomic_audit_report_file,
 };
@@ -368,17 +368,27 @@ impl<S: VaultStorage> McpServer<S> {
         self.tool_evaluate_construct_for_id(args, &json!(1))
     }
 
+    /// Tool 7: `pvault_evaluate_construct` (unwrapped JSON payload for `call_tool` / tests).
+    pub(crate) fn tool_evaluate_construct_for_id(
+        &mut self,
+        args: &Value,
+        req_id: &Value,
+    ) -> anyhow::Result<Value> {
+        self.tool_evaluate_construct_wire_for_id(args, req_id)
+            .map(ConstructAuditWirePayload::into_value)
+    }
+
     /// Tool 7: `pvault_evaluate_construct`
     /// Delegates monomer, multimer, *de novo*, batch-leaderboard, and windowed-DMS construct
     /// evaluation directly to [`VaultService::audit_construct`], returning the normalized report
     /// **100% untouched** when `<= 24,576 B` (`INV-MCP-AUDIT-24K-LOSSLESS-4`) or spilling the full
     /// untouched JSON (`report_path` / `download_url` + session-scoped `@a_xxxx` drill-down handle)
     /// alongside a `< 8,192 B` Executive Summary when `> 24,576 B` or `detail == "summary"`.
-    pub(crate) fn tool_evaluate_construct_for_id(
+    pub(crate) fn tool_evaluate_construct_wire_for_id(
         &mut self,
         args: &Value,
         req_id: &Value,
-    ) -> anyhow::Result<Value> {
+    ) -> anyhow::Result<ConstructAuditWirePayload> {
         let params: EvaluateConstructParams = serde_json::from_value(args.clone())?;
         let explicit_output_path = params
             .output_path
@@ -471,7 +481,7 @@ impl<S: VaultStorage> McpServer<S> {
         explicit_output_path: Option<&str>,
         requested_detail: pvault_audit::AuditDetailLevel,
         req_id: &Value,
-    ) -> anyhow::Result<Value> {
+    ) -> anyhow::Result<ConstructAuditWirePayload> {
         let mut inline_resp = McpAuditInlineResponse {
             cluster_id: resolved_cid,
             report_path: None,
@@ -493,7 +503,7 @@ impl<S: VaultStorage> McpServer<S> {
         }
 
         match evaluate_inline_or_spill(&inline_resp, requested_detail, req_id)? {
-            AuditWireDecision::InlineUntouched(val) => Ok(val),
+            AuditWireDecision::InlineUntouched(val) => Ok(ConstructAuditWirePayload::Inline(val)),
             AuditWireDecision::NeedsSpillAndSummary { reason, raw_json } => {
                 let canonical_raw = pre_written_json.unwrap_or(raw_json);
                 let report_bytes = canonical_raw.len();
@@ -514,7 +524,7 @@ impl<S: VaultStorage> McpServer<S> {
                     resolved_cid,
                     canonical_raw,
                 );
-                build_executive_summary_under_budget(
+                let summary_val = build_executive_summary_under_budget(
                     &inline_resp.report,
                     resolved_cid,
                     reason,
@@ -525,7 +535,8 @@ impl<S: VaultStorage> McpServer<S> {
                         report_bytes,
                     },
                     req_id,
-                )
+                )?;
+                Ok(ConstructAuditWirePayload::ExecutiveSummary(summary_val))
             }
         }
     }

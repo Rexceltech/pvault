@@ -619,21 +619,29 @@ impl<S: VaultStorage> McpServer<S> {
             .cloned()
             .unwrap_or_else(|| json!({}));
 
-        match self.call_tool_for_id(tool_name, &args, &id) {
-            Ok(tool_payload) if tool_name == "pvault_evaluate_construct" => {
-                match compaction::wrap_lossless_tool_call_response(
-                    id.clone(),
-                    tool_payload,
-                    MAX_MCP_CONSTRUCT_AUDIT_BYTES,
-                )? {
-                    Some(frame) => Ok(frame),
-                    None => Self::jsonrpc_err(
-                        id,
-                        -32000,
-                        "Construct audit response exceeded MAX_MCP_CONSTRUCT_AUDIT_BYTES (24,576 B)",
-                    ),
+        if tool_name == "pvault_evaluate_construct" {
+            return match self.tool_evaluate_construct_wire_for_id(&args, &id) {
+                Ok(audit_payload) => {
+                    let max_bytes = audit_payload.max_envelope_bytes();
+                    let mut val = audit_payload.into_value();
+                    compaction::normalize_mcp_json_floats(&mut val);
+                    match compaction::wrap_lossless_tool_call_response(id.clone(), val, max_bytes)?
+                    {
+                        Some(frame) => Ok(frame),
+                        None => Self::jsonrpc_err(
+                            id,
+                            -32000,
+                            format!(
+                                "Construct audit response exceeded MCP wire budget ({max_bytes} B)"
+                            ),
+                        ),
+                    }
                 }
-            }
+                Err(e) => Self::jsonrpc_err(id, -32000, e.to_string()),
+            };
+        }
+
+        match self.call_tool_for_id(tool_name, &args, &id) {
             Ok(tool_payload) => compaction::fit_tool_call_response(id, tool_payload),
             Err(e) => Self::jsonrpc_err(id, -32000, e.to_string()),
         }
