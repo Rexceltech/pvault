@@ -500,6 +500,9 @@ pub(crate) fn cmd_serve_mcp(
     let service = open_vault_service(&args.vault, explicit_p3d)?;
     let mut server = McpServer::with_shared(Arc::clone(service.reader()))
         .with_domain_vaults(service.domain_vaults().iter().cloned());
+    if let Some(ref_vault) = service.reviewed_reference_vault() {
+        server = server.with_reviewed_reference_vault(Arc::clone(ref_vault));
+    }
     if let Some(alias) = default_vault_alias {
         server = server.with_default_vault_name(alias);
     }

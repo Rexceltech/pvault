@@ -876,6 +876,8 @@ pub struct VaultCatalog<S: VaultStorage> {
     named_vaults: HashMap<String, VaultService<S>>,
     vault_groups: HashMap<String, Vec<String>>,
     domain_vaults: Vec<Arc<VaultReader<S>>>,
+    explicit_reviewed_reference_vault: Option<(Option<String>, Arc<VaultReader<S>>)>,
+    reviewed_reference_vault: Option<Arc<VaultReader<S>>>,
 }
 
 impl<S: VaultStorage> VaultCatalog<S> {
@@ -889,6 +891,160 @@ impl<S: VaultStorage> VaultCatalog<S> {
             Some(stem) if !stem.is_empty() => stem,
             _ => trimmed,
         }
+    }
+
+    /// Returns `true` iff `(vault_name, reader)` represents a reviewed `UniProt` Swiss-Prot
+    /// reference vault eligible for opportunistic curated SP, compartment, and `.pdom` bridging.
+    #[inline]
+    #[must_use]
+    pub fn is_reviewed_reference_vault(vault_name: &str, reader: &VaultReader<S>) -> bool {
+        if reader.has_curated_signal_peptide()
+            || reader.provenance().preset == ProvenancePreset::UniProtSwissProt
+        {
+            return true;
+        }
+        let stem = Self::canonical_vault_stem(vault_name);
+        stem.as_bytes()
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"sprot"))
+    }
+
+    #[inline]
+    fn reviewed_reference_rank<'a>(
+        stem: Option<&'a str>,
+        reader: &VaultReader<S>,
+    ) -> (bool, bool, bool, &'a str) {
+        (
+            !reader.has_curated_signal_peptide(),
+            reader.provenance().preset != ProvenancePreset::UniProtSwissProt,
+            stem.is_none(),
+            stem.unwrap_or(""),
+        )
+    }
+
+    /// Deterministically selects the highest-priority reviewed Swiss-Prot reference vault from an
+    /// iterator of `(vault_name, reader)` pairs (`INV-S1B-CATALOG-PERMUTATION-INVARIANCE-5`).
+    #[must_use]
+    pub fn select_reviewed_reference_vault_from_slice<'a>(
+        vaults: impl IntoIterator<Item = (&'a str, &'a Arc<VaultReader<S>>)>,
+    ) -> Option<Arc<VaultReader<S>>>
+    where
+        S: 'a,
+    {
+        let mut best: Option<(&'a str, &'a Arc<VaultReader<S>>)> = None;
+        for (raw_name, reader) in vaults {
+            if !Self::is_reviewed_reference_vault(raw_name, reader) {
+                continue;
+            }
+            let stem = Self::canonical_vault_stem(raw_name);
+            let cand_rank = Self::reviewed_reference_rank(Some(stem), reader);
+            if best.is_none_or(|(b_stem, b_reader)| {
+                cand_rank < Self::reviewed_reference_rank(Some(b_stem), b_reader)
+            }) {
+                best = Some((stem, reader));
+            }
+        }
+        best.map(|(_, reader)| Arc::clone(reader))
+    }
+
+    /// Deterministically selects the highest-priority reviewed Swiss-Prot reference vault from a
+    /// `BTreeMap<String, Arc<VaultReader<S>>>` (`INV-S1B-CATALOG-PERMUTATION-INVARIANCE-5`).
+    #[must_use]
+    pub fn select_reviewed_reference_vault_from_map(
+        vaults: &BTreeMap<String, Arc<VaultReader<S>>>,
+    ) -> Option<Arc<VaultReader<S>>> {
+        Self::select_reviewed_reference_vault_from_slice(
+            vaults.iter().map(|(name, reader)| (name.as_str(), reader)),
+        )
+    }
+
+    fn record_explicit_reviewed_candidate(
+        &mut self,
+        stem: Option<String>,
+        reader: Arc<VaultReader<S>>,
+    ) {
+        let cand_rank = Self::reviewed_reference_rank(stem.as_deref(), &reader);
+        let should_replace =
+            self.explicit_reviewed_reference_vault
+                .as_ref()
+                .is_none_or(|(cur_stem, cur_reader)| {
+                    cand_rank < Self::reviewed_reference_rank(cur_stem.as_deref(), cur_reader)
+                });
+        if should_replace {
+            self.explicit_reviewed_reference_vault = Some((stem, reader));
+        }
+    }
+
+    /// Recomputes the active reviewed reference vault from current live catalog state and
+    /// unconditionally reconciles `default_service` and every `named_vaults` entry so stale
+    /// attachments, redundant curated attachments, and phantom winners are impossible
+    /// (`INV-S1B-CATALOG-PERMUTATION-INVARIANCE-5`).
+    fn reconcile_reviewed_reference_vault(&mut self) {
+        let mut best: Option<(Option<&str>, &Arc<VaultReader<S>>)> = self
+            .explicit_reviewed_reference_vault
+            .as_ref()
+            .map(|(stem, reader)| (stem.as_deref(), reader));
+
+        if Self::is_reviewed_reference_vault(
+            &self.default_vault_name,
+            self.default_service.reader(),
+        ) {
+            let stem = Some(self.default_vault_name.as_str());
+            let reader = self.default_service.reader();
+            let cand_rank = Self::reviewed_reference_rank(stem, reader);
+            if best.is_none_or(|(b_stem, b_reader)| {
+                cand_rank < Self::reviewed_reference_rank(b_stem, b_reader)
+            }) {
+                best = Some((stem, reader));
+            }
+        }
+
+        for (stem, svc) in &self.named_vaults {
+            let reader = svc.reader();
+            if !Self::is_reviewed_reference_vault(stem, reader) {
+                continue;
+            }
+            let cand_rank = Self::reviewed_reference_rank(Some(stem.as_str()), reader);
+            if best.is_none_or(|(b_stem, b_reader)| {
+                cand_rank < Self::reviewed_reference_rank(b_stem, b_reader)
+            }) {
+                best = Some((Some(stem.as_str()), reader));
+            }
+        }
+
+        let winner = best.map(|(_, reader)| Arc::clone(reader));
+        self.reviewed_reference_vault.clone_from(&winner);
+        self.default_service = self
+            .default_service
+            .clone()
+            .with_optional_reviewed_reference_vault(winner.clone());
+        for svc in self.named_vaults.values_mut() {
+            *svc = svc
+                .clone()
+                .with_optional_reviewed_reference_vault(winner.clone());
+        }
+    }
+
+    /// Explicitly registers a reviewed Swiss-Prot reference vault across this catalog and
+    /// reconciles all registered services (`INV-S1B-CATALOG-PERMUTATION-INVARIANCE-5`).
+    pub fn register_reviewed_reference_vault(
+        &mut self,
+        name: Option<&str>,
+        ref_reader: Arc<VaultReader<S>>,
+    ) {
+        let stem = name
+            .map(Self::canonical_vault_stem)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        self.record_explicit_reviewed_candidate(stem, ref_reader);
+        self.reconcile_reviewed_reference_vault();
+    }
+
+    /// Returns the active winning reviewed Swiss-Prot reference vault tracked by this catalog.
+    #[inline]
+    #[must_use]
+    pub const fn reviewed_reference_vault(&self) -> Option<&Arc<VaultReader<S>>> {
+        self.reviewed_reference_vault.as_ref()
     }
 
     /// Creates a new [`VaultCatalog`] anchored on `default_service`.
@@ -905,16 +1061,23 @@ impl<S: VaultStorage> VaultCatalog<S> {
                 domain_vaults.push(Arc::clone(dom));
             }
         }
+        let explicit_reviewed_reference_vault = default_service
+            .reviewed_reference_vault()
+            .map(|r| (None, Arc::clone(r)));
         let raw_default = default_vault_name.into();
         let canonical_default = Self::canonical_vault_stem(&raw_default).to_owned();
         let default_service = default_service.with_vault_name(&canonical_default);
-        Self {
+        let mut catalog = Self {
             default_vault_name: canonical_default,
             default_service,
             named_vaults: HashMap::new(),
             vault_groups: HashMap::new(),
             domain_vaults,
-        }
+            explicit_reviewed_reference_vault,
+            reviewed_reference_vault: None,
+        };
+        catalog.reconcile_reviewed_reference_vault();
+        catalog
     }
 
     /// Registers a `.pdom`-equipped companion `VaultReader` across `default_service` and all
@@ -947,7 +1110,8 @@ impl<S: VaultStorage> VaultCatalog<S> {
     }
 
     /// Sets the default vault name (canonicalized to bare stem, `INV-MCP-CATALOG-CANONICAL-STEM-1`)
-    /// and re-stamps `default_service` so [`crate::dsl::ScopedBitmap`] ownership stays synchronized.
+    /// and re-stamps `default_service` so [`crate::dsl::ScopedBitmap`] ownership and reviewed
+    /// reference reconciliation stay synchronized.
     #[inline]
     pub fn set_default_vault_name(&mut self, name: impl Into<String>) {
         let raw = name.into();
@@ -955,11 +1119,12 @@ impl<S: VaultStorage> VaultCatalog<S> {
         if !canonical.is_empty() {
             canonical.clone_into(&mut self.default_vault_name);
             self.default_service = self.default_service.clone().with_vault_name(canonical);
+            self.reconcile_reviewed_reference_vault();
         }
     }
 
-    /// Updates the default [`VaultService`], cross-attaching companion `domain_vaults` order-independently
-    /// and stamping `default_vault_name` onto the replaced service.
+    /// Updates the default [`VaultService`], cross-attaching companion `domain_vaults` and
+    /// reconciling `reviewed_reference_vault` order-independently while stamping `default_vault_name`.
     pub fn set_default_service(&mut self, service: VaultService<S>) {
         if service.reader().domain_sidecar().is_some() {
             self.register_domain_vault(Arc::clone(service.reader()));
@@ -967,14 +1132,19 @@ impl<S: VaultStorage> VaultCatalog<S> {
         for dom in service.domain_vaults() {
             self.register_domain_vault(Arc::clone(dom));
         }
+        if let Some(pre_ref) = service.reviewed_reference_vault() {
+            self.record_explicit_reviewed_candidate(None, Arc::clone(pre_ref));
+        }
         self.default_service = service
             .with_domain_vaults(self.domain_vaults.clone())
             .with_vault_name(&self.default_vault_name);
+        self.reconcile_reviewed_reference_vault();
     }
 
     /// Registers an additional named [`VaultService`] under its canonical bare stem, cross-attaching
-    /// companion `domain_vaults` order-independently across all previously and newly registered
-    /// services (`INV-AUDIT-CROSS-VAULT-PDOM-6`, `INV-MCP-CATALOG-CANONICAL-STEM-1`).
+    /// companion `domain_vaults` and reconciling `reviewed_reference_vault` order-independently
+    /// across all previously and newly registered services
+    /// (`INV-AUDIT-CROSS-VAULT-PDOM-6`, `INV-MCP-CATALOG-CANONICAL-STEM-1`).
     pub fn insert_named_vault(&mut self, name: impl Into<String>, service: VaultService<S>) {
         if service.reader().domain_sidecar().is_some() {
             self.register_domain_vault(Arc::clone(service.reader()));
@@ -982,12 +1152,16 @@ impl<S: VaultStorage> VaultCatalog<S> {
         for dom in service.domain_vaults() {
             self.register_domain_vault(Arc::clone(dom));
         }
+        if let Some(pre_ref) = service.reviewed_reference_vault() {
+            self.record_explicit_reviewed_candidate(None, Arc::clone(pre_ref));
+        }
         let raw = name.into();
         let canonical = Self::canonical_vault_stem(&raw).to_owned();
         let enriched = service
             .with_domain_vaults(self.domain_vaults.clone())
             .with_vault_name(&canonical);
         self.named_vaults.insert(canonical, enriched);
+        self.reconcile_reviewed_reference_vault();
     }
 
     /// Registers a named vault group (`group_name -> Vec<canonical_member_stem>`).
@@ -1909,5 +2083,196 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&fx.temp_dir);
+    }
+
+    fn build_reviewed_test_vault(
+        path: &std::path::Path,
+        fam_ac: &str,
+        curated_sp: bool,
+        preset: ProvenancePreset,
+    ) -> VaultService<LocalMmapStorage> {
+        let sto = format!(
+            "# STOCKHOLM 1.0\n#=GF ID RefFam\n#=GF AC {fam_ac}\n#=GS P01241.1/1-25 OS Homo sapiens (OX=9606)\nP01241.1/1-25 MATGSRTSLLLAFGLLCLPWLQEGS\n//\n"
+        );
+        let mut writer = VaultWriter::new(TopologyMode::Monolithic).with_provenance(
+            pvault_core::types::DatasetProvenance::from_preset(preset, "2025_03"),
+        );
+        if curated_sp {
+            writer = writer.with_curated_signal_peptide_mode(
+                pvault_storage::writer::CuratedSignalPeptideMode::SwissProtFtSignal,
+            );
+        }
+        parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))
+            .expect("parse ref stockholm");
+        writer.finish(path).expect("finish ref vault");
+        let reader = Arc::new(
+            VaultReader::open(LocalMmapStorage::open(path).expect("open ref vault"))
+                .expect("read ref vault"),
+        );
+        VaultService::new(reader)
+    }
+
+    #[test]
+    fn test_catalog_reviewed_reference_wiring_order_independent() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let svc_uniref = build_reviewed_test_vault(
+            &tmp.path().join("uniref30_2601.pvault"),
+            "UR001.1",
+            false,
+            ProvenancePreset::UniRef30,
+        );
+        let svc_sprot_curated = build_reviewed_test_vault(
+            &tmp.path().join("sprot2503.pvault"),
+            "SP001.1",
+            true,
+            ProvenancePreset::UniProtSwissProt,
+        );
+
+        // 1. Standalone single-vault has reviewed_reference_vault == None, and multi-byte UTF-8
+        //    vault names straddling byte index 5 never panic in is_reviewed_reference_vault.
+        assert!(svc_uniref.reviewed_reference_vault().is_none());
+        assert!(!VaultCatalog::is_reviewed_reference_vault(
+            "αβγ.pvault",
+            svc_uniref.reader()
+        ));
+        assert!(!VaultCatalog::is_reviewed_reference_vault(
+            "tst_α.pvault",
+            svc_uniref.reader()
+        ));
+        assert!(!VaultCatalog::is_reviewed_reference_vault(
+            "ééé.pvault",
+            svc_uniref.reader()
+        ));
+
+        // 2. Order-independent auto-wiring (sprot first vs. uniref first)
+        let mut cat_a = VaultCatalog::new("sprot2503", svc_sprot_curated.clone());
+        cat_a.insert_named_vault("sprot2503", svc_sprot_curated.clone());
+        cat_a.insert_named_vault("uniref30_2601", svc_uniref.clone());
+
+        let mut cat_b = VaultCatalog::new("uniref30_2601", svc_uniref.clone());
+        cat_b.insert_named_vault("uniref30_2601", svc_uniref);
+        cat_b.insert_named_vault("sprot2503", svc_sprot_curated.clone());
+
+        let (_, u_a) = cat_a
+            .resolve_single_named_vault("uniref30_2601")
+            .expect("u_a");
+        let (_, u_b) = cat_b
+            .resolve_single_named_vault("uniref30_2601")
+            .expect("u_b");
+        let (_, s_a) = cat_a.resolve_single_named_vault("sprot2503").expect("s_a");
+        let (_, s_b) = cat_b.resolve_single_named_vault("sprot2503").expect("s_b");
+        assert!(Arc::ptr_eq(
+            u_a.reviewed_reference_vault().expect("u_a ref"),
+            svc_sprot_curated.reader()
+        ));
+        assert!(Arc::ptr_eq(
+            u_b.reviewed_reference_vault().expect("u_b ref"),
+            svc_sprot_curated.reader()
+        ));
+        assert!(s_a.reviewed_reference_vault().is_none());
+        assert!(s_b.reviewed_reference_vault().is_none());
+    }
+
+    #[test]
+    fn test_catalog_reviewed_reference_reconciliation_and_ranking() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let svc_uniref = build_reviewed_test_vault(
+            &tmp.path().join("uniref30_2601.pvault"),
+            "UR001.1",
+            false,
+            ProvenancePreset::UniRef30,
+        );
+        let svc_sprot_curated = build_reviewed_test_vault(
+            &tmp.path().join("sprot2503.pvault"),
+            "SP001.1",
+            true,
+            ProvenancePreset::UniProtSwissProt,
+        );
+        let svc_sprot_uncurated_a = build_reviewed_test_vault(
+            &tmp.path().join("sprot_a.pvault"),
+            "SP002.1",
+            false,
+            ProvenancePreset::Custom,
+        );
+        let svc_sprot_uncurated_b = build_reviewed_test_vault(
+            &tmp.path().join("sprot_b.pvault"),
+            "SP003.1",
+            false,
+            ProvenancePreset::Custom,
+        );
+
+        // 1. Reconciling permutation & rename safety:
+        //    new("default", svc_a) -> insert("sprot_b", svc_b) -> set_default_vault_name("sprot_a")
+        //    must promote svc_a and clear default_service's stale attachment to svc_b.
+        let mut cat_perm = VaultCatalog::new("default", svc_sprot_uncurated_a.clone());
+        cat_perm.insert_named_vault("sprot_b", svc_sprot_uncurated_b.clone());
+        assert!(Arc::ptr_eq(
+            cat_perm
+                .resolve_targets(None)
+                .expect("default target")
+                .targets[0]
+                .1
+                .reviewed_reference_vault()
+                .expect("attached to sprot_b before rename"),
+            svc_sprot_uncurated_b.reader()
+        ));
+        cat_perm.set_default_vault_name("sprot_a");
+        assert!(Arc::ptr_eq(
+            cat_perm.reviewed_reference_vault().expect("winner sprot_a"),
+            svc_sprot_uncurated_a.reader()
+        ));
+        assert!(
+            cat_perm
+                .default_service
+                .reviewed_reference_vault()
+                .is_none(),
+            "promoted default sprot_a must have stale sprot_b attachment cleared"
+        );
+        // Renaming default away from sprot_a demotes it back to sprot_b (no phantom winner)
+        cat_perm.set_default_vault_name("uniref_alias");
+        assert!(Arc::ptr_eq(
+            cat_perm
+                .reviewed_reference_vault()
+                .expect("reverted sprot_b"),
+            svc_sprot_uncurated_b.reader()
+        ));
+
+        // 2. with_reviewed_reference_vault clears stale attachment on self-attach AND curated vaults
+        let pre_attached = svc_sprot_uncurated_a
+            .clone()
+            .with_reviewed_reference_vault(Arc::clone(svc_sprot_uncurated_b.reader()));
+        assert!(pre_attached.reviewed_reference_vault().is_some());
+        let self_cleared =
+            pre_attached.with_reviewed_reference_vault(Arc::clone(svc_sprot_uncurated_a.reader()));
+        assert!(self_cleared.reviewed_reference_vault().is_none());
+        let curated_cleared = svc_sprot_curated
+            .clone()
+            .with_reviewed_reference_vault(Arc::clone(svc_sprot_uncurated_b.reader()));
+        assert!(curated_cleared.reviewed_reference_vault().is_none());
+
+        // 3. Curated SP vault outranks uncurated sprot*, and named stem outranks unnamed pre-attached
+        let svc_with_unnamed =
+            svc_uniref.with_reviewed_reference_vault(Arc::clone(svc_sprot_uncurated_b.reader()));
+        let mut cat_rank = VaultCatalog::new("uniref30_2601", svc_with_unnamed);
+        cat_rank.insert_named_vault("sprot_z", svc_sprot_uncurated_a.clone());
+        assert!(
+            Arc::ptr_eq(
+                cat_rank
+                    .reviewed_reference_vault()
+                    .expect("named sprot_z beats unnamed"),
+                svc_sprot_uncurated_a.reader()
+            ),
+            "named catalog stem must outrank unnamed pre-attached reader"
+        );
+        cat_rank.insert_named_vault("z_curated", svc_sprot_curated.clone());
+        assert!(
+            Arc::ptr_eq(
+                cat_rank
+                    .reviewed_reference_vault()
+                    .expect("curated beats uncurated"),
+                svc_sprot_curated.reader()
+            ),
+            "curated VAULT_FLAG_CURATED_SIGNAL_PEPTIDE vault must outrank uncurated sprot*"
+        );
     }
 }

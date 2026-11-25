@@ -37,6 +37,10 @@ use pvault_storage::backend::VaultStorage;
 
 const MIN_COMPOSITE_DOMAIN_LEN: usize = 30;
 const MIN_COMPOSITE_DOMAIN_IDENTITY_PCT: u8 = 40;
+/// Minimum experimental identity percentage below which multi-domain composite 3D runs a bounded
+/// `.p3d.p1d` sequence search fallback alongside the cluster-linked `.p3djoin` template
+/// (`INV-S1B-COMPOSITE-HOLO-TIER-6`).
+const COMPOSITE_P1D_FALLBACK_IDENTITY_FLOOR_PCT: u8 = 85;
 
 /// Unified output of multi-domain chimera composite per-domain `.p3d` projection.
 pub(crate) struct CompositeDomain3dOutcome {
@@ -1013,6 +1017,102 @@ type AdmittedWindowMatch<'a> = (
     ProjectedDomainTemplateDto,
 );
 
+#[inline]
+fn needs_composite_p1d_fallback(admitted: Option<&AdmittedWindowMatch<'_>>) -> bool {
+    match admitted {
+        None => true,
+        Some((_, _, _, prov)) => {
+            !prov
+                .template_source
+                .is_some_and(StructureSource::is_experimental)
+                || prov.identity_pct < COMPOSITE_P1D_FALLBACK_IDENTITY_FLOOR_PCT
+        }
+    }
+}
+
+fn window_match_rank_key(
+    matched: &AdmittedWindowMatch<'_>,
+    win_slice: &[Residue],
+) -> pvault_query::service::structure3d::TemplateRankKey {
+    let p3d = matched.0.as_ref();
+    let proj = &matched.2;
+    let cov = proj.projected_identity_and_coverage(p3d.active_3d_residues(), win_slice, 0);
+    let is_exp = p3d
+        .resolved_3d
+        .structure_source
+        .is_some_and(StructureSource::is_experimental);
+    let cov_target_pct = if p3d.atoms0.is_empty() {
+        0
+    } else {
+        u8::try_from((cov.aligned_pairs.saturating_mul(100) / p3d.atoms0.len()).min(100))
+            .unwrap_or(100)
+    };
+    pvault_query::service::structure3d::TemplateRankKey::from_precomputed_3d(
+        p3d,
+        cov.pct_id_1d,
+        cov.effective_cov_pct(is_exp),
+        cov_target_pct,
+    )
+}
+
+/// Promotes a validated AFDB disorder track from a superseded cluster-linked candidate when the
+/// winning `.p3d.p1d` experimental PDB candidate lacks its own parallel AFDB track
+/// (`INV-3D-DUAL-TRACK-DISORDER-2`), reusing `cluster.2` (`AtomConstructProjection`) with zero
+/// duplicate Gotoh alignments.
+fn promote_cluster_afdb_disorder_track<'a>(
+    cluster: AdmittedWindowMatch<'a>,
+    win_slice: &[Residue],
+) -> Option<Domain3dRef<'a>> {
+    if let Some(afdb) = cluster.1 {
+        return Some(afdb);
+    }
+    let p3d = cluster.0.as_ref();
+    if crate::chain_eval::frames::is_unmodeled_or_low_complexity_p3d_template(p3d)
+        || p3d
+            .resolved_3d
+            .structure_source
+            .is_some_and(StructureSource::is_experimental)
+        || !matches!(
+            p3d.quality_track(),
+            pvault_3d::PerResidue3dQuality::PredictedPlddt(_)
+        )
+    {
+        return None;
+    }
+    let cov = cluster
+        .2
+        .projected_identity_and_coverage(p3d.active_3d_residues(), win_slice, 0);
+    cov.meets_afdb_disorder_gate(win_slice.len())
+        .then_some(cluster.0)
+}
+
+fn select_better_window_match<'a>(
+    cluster: Option<AdmittedWindowMatch<'a>>,
+    p1d: Option<AdmittedWindowMatch<'a>>,
+    win_slice: &[Residue],
+) -> Option<AdmittedWindowMatch<'a>> {
+    match (cluster, p1d) {
+        (None, rhs) => rhs,
+        (lhs, None) => lhs,
+        (Some(c), Some(mut p)) => {
+            if window_match_rank_key(&p, win_slice) < window_match_rank_key(&c, win_slice) {
+                if p.1.is_none()
+                    && p.0
+                        .as_ref()
+                        .resolved_3d
+                        .structure_source
+                        .is_some_and(StructureSource::is_experimental)
+                {
+                    p.1 = promote_cluster_afdb_disorder_track(c, win_slice);
+                }
+                Some(p)
+            } else {
+                Some(c)
+            }
+        }
+    }
+}
+
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     fn resolve_window_dual_track_match<'a>(
         self,
@@ -1224,6 +1324,61 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         }
     }
 
+    fn resolve_window_best_match<'a>(
+        self,
+        win_slice: &[Residue],
+        win_s0: usize,
+        win_e0: usize,
+        cluster_id: pvault_core::types::ClusterId,
+        spine: &'a PrecomputedChainSpine,
+    ) -> Option<AdmittedWindowMatch<'a>> {
+        // Uniform domain-frame dual-track resolution across all `k >= 0` windows ensures
+        // exact `A-linker-B` vs. `B-linker-A` permutation invariance, domain-frame
+        // `INV-3D-TEMPLATE-TIER-RANK-1` tiering, and `INV-3D-DUAL-TRACK-DISORDER-2`
+        // parallel AFDB disorder authority (`INV-W2A-COMPOSITE-3D-DUALTRACK-3`).
+        let mut admitted_match =
+            self.resolve_window_dual_track_match(win_slice, win_s0, win_e0, Some(cluster_id), &[]);
+        // Bounded `.p3d.p1d` structural fallback (`INV-W4A-9`, `INV-S1B-COMPOSITE-HOLO-TIER-6`):
+        // run when the cluster-linked `.p3djoin` template is missing, non-experimental (e.g., apo
+        // AFDB), or below 85% identity, and select the winning candidate via canonical
+        // `TemplateRankKey` (preferring high-identity experimental holo PDB over lower-identity
+        // apo AFDB while never degrading a high-identity AFDB to a distant low-identity PDB).
+        if needs_composite_p1d_fallback(admitted_match.as_ref())
+            && self.structure_vault().is_some()
+            && let Ok(p1d_hits) = self.search_3di_homologs(
+                pvault_storage::p3d::P3dStructuralQueryInput::BySequenceOnly {
+                    residues: win_slice,
+                },
+                0,
+                std::num::NonZeroU32::MIN.saturating_add(7),
+            )
+            && !p1d_hits.is_empty()
+        {
+            let p1d_match =
+                self.resolve_window_dual_track_match(win_slice, win_s0, win_e0, None, &p1d_hits);
+            admitted_match = select_better_window_match(admitted_match, p1d_match, win_slice);
+        }
+        if admitted_match.is_none()
+            && let Some(primary) = spine.pre_resolved_3d.as_deref()
+            && !is_poly_unknown_template(primary)
+            && let Some((proj, provenance)) =
+                evaluate_window_template_admission(primary, win_slice, win_s0, win_e0)
+        {
+            let afdb_disorder_3d = spine
+                .core
+                .afdb_disorder_track
+                .as_ref()
+                .and_then(|t| validate_window_fallback_afdb_disorder(t, win_slice));
+            admitted_match = Some((
+                Domain3dRef::Borrowed(primary),
+                afdb_disorder_3d,
+                proj,
+                provenance,
+            ));
+        }
+        admitted_match
+    }
+
     fn resolve_admitted_composite_domains<'a>(
         self,
         inp: &'a CompositeDomain3dInput<'a>,
@@ -1237,54 +1392,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 continue;
             }
             let win_slice = &residues[win_s0..win_e0];
-            // Uniform domain-frame dual-track resolution across all `k >= 0` windows ensures
-            // exact `A-linker-B` vs. `B-linker-A` permutation invariance, domain-frame
-            // `INV-3D-TEMPLATE-TIER-RANK-1` tiering, and `INV-3D-DUAL-TRACK-DISORDER-2`
-            // parallel AFDB disorder authority (`INV-W2A-COMPOSITE-3D-DUALTRACK-3`).
-            let mut admitted_match = self.resolve_window_dual_track_match(
+            let Some((p3d, afdb_disorder_3d, proj, provenance)) = self.resolve_window_best_match(
                 win_slice,
                 win_s0,
                 win_e0,
-                Some(hit.cluster_id),
-                &[],
-            );
-            // Bounded `.p3d.p1d` structural fallback (`INV-W4A-9`): when a Pass-2 domain cluster
-            // lacks a direct `.p3djoin` link or fails admission (e.g., polyubiquitin tandem-repeat
-            // centroid vs. 76-aa Ubq), query `.p3d` sequence search once for this window.
-            if admitted_match.is_none()
-                && self.structure_vault().is_some()
-                && let Ok(p1d_hits) = self.search_3di_homologs(
-                    pvault_storage::p3d::P3dStructuralQueryInput::BySequenceOnly {
-                        residues: win_slice,
-                    },
-                    0,
-                    std::num::NonZeroU32::MIN.saturating_add(7),
-                )
-                && !p1d_hits.is_empty()
-            {
-                admitted_match = self
-                    .resolve_window_dual_track_match(win_slice, win_s0, win_e0, None, &p1d_hits);
-            }
-            if admitted_match.is_none()
-                && let Some(primary) = inp.spine.pre_resolved_3d.as_deref()
-                && !is_poly_unknown_template(primary)
-                && let Some((proj, provenance)) =
-                    evaluate_window_template_admission(primary, win_slice, win_s0, win_e0)
-            {
-                let afdb_disorder_3d = inp
-                    .spine
-                    .core
-                    .afdb_disorder_track
-                    .as_ref()
-                    .and_then(|t| validate_window_fallback_afdb_disorder(t, win_slice));
-                admitted_match = Some((
-                    Domain3dRef::Borrowed(primary),
-                    afdb_disorder_3d,
-                    proj,
-                    provenance,
-                ));
-            }
-            let Some((p3d, afdb_disorder_3d, proj, provenance)) = admitted_match else {
+                hit.cluster_id,
+                inp.spine,
+            ) else {
                 continue;
             };
             let cached_evo = inp
@@ -1533,5 +1647,307 @@ mod tests {
         let surf_unk = acc_unk.finalize();
         assert_eq!(surf_unk.template_accession, None);
         assert_eq!(surf_unk.template_source, None);
+    }
+
+    fn parse_res_test(s: &str) -> Vec<Residue> {
+        s.bytes()
+            .map(|b| Residue::from_ascii(b).expect("valid aa"))
+            .collect()
+    }
+
+    fn mutate_to_identity(src: &[Residue], target_id_pct: usize) -> Vec<Residue> {
+        const ALT: [Residue; 6] = [
+            Residue::D,
+            Residue::E,
+            Residue::K,
+            Residue::N,
+            Residue::Q,
+            Residue::T,
+        ];
+        let keep = (src.len() * target_id_pct) / 100;
+        let mut out = src.to_vec();
+        for (i, slot) in out.iter_mut().enumerate().skip(keep) {
+            let mut pick = ALT[i % ALT.len()];
+            if pick == *slot {
+                pick = ALT[(i + 1) % ALT.len()];
+            }
+            *slot = pick;
+        }
+        out
+    }
+
+    struct CompositeTestChainSpec<'a> {
+        acc: &'a str,
+        sec: Option<&'a str>,
+        residues: &'a [Residue],
+        source: StructureSource,
+        resolution: Option<f32>,
+        quality_val: u8,
+        cofactors: Vec<CofactorCode>,
+        cofactor_contacts: Vec<u16>,
+    }
+
+    fn build_composite_p3d_chain(
+        spec: CompositeTestChainSpec<'_>,
+    ) -> pvault_storage::p3d::P3dChainInput {
+        let angles = vec![(-1.05_f32, -0.78_f32, core::f32::consts::PI); spec.residues.len()];
+        let atoms = pvault_3d::nerf::synthesize_ideal_backbone(spec.residues, &angles);
+        let mut frame =
+            pvault_3d::nerf::AnchoredTorsionFrame::from_cartesian(spec.residues, &atoms, None)
+                .expect("frame");
+        frame.quality_q = vec![spec.quality_val; spec.residues.len()];
+        let states_3di = pvault_3d::state3di::extract_3di_sequence(&atoms);
+        pvault_storage::p3d::P3dChainInput {
+            accession: spec.acc.to_owned(),
+            secondary_accession: spec.sec.map(str::to_owned),
+            description: format!("Synthetic {}", spec.acc),
+            tax_id: pvault_core::types::TaxId::new(9606),
+            residues: spec.residues.to_vec(),
+            span: pvault_core::types::CanonicalSpan0::from_raw(
+                0,
+                u16::try_from(spec.residues.len()).expect("len u16"),
+            )
+            .expect("span"),
+            resolution: spec
+                .resolution
+                .and_then(pvault_core::types::ExperimentalResolution::from_angstroms),
+            source: spec.source,
+            col0_quality_q: spec.quality_val,
+            col1_worst_quality_q: spec.quality_val,
+            states_3di,
+            state0_frame: frame,
+            variants: Vec::new(),
+            bound_cofactors: spec.cofactors,
+            cofactor_contact_positions: spec.cofactor_contacts,
+        }
+    }
+
+    fn build_composite_fixture_service(
+        dir: &std::path::Path,
+        cluster_acc: &str,
+        cluster_seq: &str,
+        chains: Vec<pvault_storage::p3d::P3dChainInput>,
+    ) -> pvault_query::service::VaultService<pvault_storage::backend::LocalMmapStorage> {
+        let sto = format!("# STOCKHOLM 1.0\n#=GF ID CompFam\n{cluster_acc} {cluster_seq}\n//\n");
+        let pv_path = dir.join("comp.pvault");
+        let mut vw =
+            pvault_storage::writer::VaultWriter::new(pvault_core::types::TopologyMode::Monolithic);
+        pvault_test_utils::parse_stockholm_stream(std::io::Cursor::new(sto.as_bytes()), |c| {
+            vw.add_cluster(c)
+        })
+        .expect("sto");
+        vw.finish(&pv_path).expect("finish pv");
+        let reader = std::sync::Arc::new(
+            pvault_query::reader::VaultReader::open(
+                pvault_storage::backend::LocalMmapStorage::open(&pv_path).expect("mmap pv"),
+            )
+            .expect("open pv"),
+        );
+
+        let p3d_path = dir.join("comp.p3d");
+        let mut pw = pvault_storage::p3d::StructureVaultWriter::new();
+        for ch in chains {
+            pw.add_chain(ch).expect("add p3d chain");
+        }
+        pw.finish(&p3d_path).expect("finish p3d");
+        let p3d = std::sync::Arc::new(
+            pvault_storage::p3d::StructureVaultReader::open(
+                pvault_storage::p3d::LocalP3dMmapStorage::open(&p3d_path).expect("mmap p3d"),
+            )
+            .expect("open p3d"),
+        );
+        pvault_query::service::VaultService::new(reader).with_structure_vault(p3d)
+    }
+
+    #[test]
+    fn composite_p1d_fallback_upgrades_60pct_apo_afdb_to_100pct_holo_pdb_and_preserves_zn() {
+        // 60-aa synthetic CAH2-like domain with compact catalytic His coordination shell
+        const CAH2_DOM: &str = "MSHHWGYGKHNGPHHHHKDFHIAKGERQSPVDIDHTAKYDPSLKPLSVSYDQATSLRILN";
+        let dom_res = parse_res_test(CAH2_DOM);
+        let gorgo_60pct = mutate_to_identity(&dom_res, 60);
+        let gorgo_str: String = gorgo_60pct.iter().map(|r| r.to_char()).collect();
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let zn = CofactorCode::from_ascii_const(b"ZN");
+        // Chain 1: 60%-id apo AFDB linked via cluster accession Q7M316
+        let afdb_apo = build_composite_p3d_chain(CompositeTestChainSpec {
+            acc: "AF-Q7M316-F1",
+            sec: Some("Q7M316"),
+            residues: &gorgo_60pct,
+            source: StructureSource::AfdbSwissProt,
+            resolution: None,
+            quality_val: 92,
+            cofactors: Vec::new(),
+            cofactor_contacts: Vec::new(),
+        });
+        // Chain 2: 100%-id experimental holo PDB 7U5X_A (unlinked to Q7M316, discoverable via .p3d.p1d)
+        let pdb_holo = build_composite_p3d_chain(CompositeTestChainSpec {
+            acc: "7U5X_A",
+            sec: Some("P00918"),
+            residues: &dom_res,
+            source: StructureSource::WwPdb,
+            resolution: Some(1.5),
+            quality_val: 18,
+            cofactors: vec![zn],
+            cofactor_contacts: vec![13, 14, 15, 16],
+        });
+
+        let svc = build_composite_fixture_service(
+            tmp.path(),
+            "sp|Q7M316|CAH1_GORGO",
+            &gorgo_str,
+            vec![afdb_apo, pdb_holo],
+        );
+        let audit = crate::AuditSvc(&svc);
+        let empty_spine = PrecomputedChainSpine::empty_short_circuit(dom_res.len());
+        let best = audit
+            .resolve_window_best_match(
+                &dom_res,
+                0,
+                dom_res.len(),
+                pvault_core::types::ClusterId::ZERO,
+                &empty_spine,
+            )
+            .expect("must resolve upgraded experimental holo PDB");
+
+        assert_eq!(best.3.template_accession, "7U5X_A");
+        assert_eq!(best.3.template_source, Some(StructureSource::WwPdb));
+        assert!(best.3.identity_pct >= 95);
+        assert!(
+            best.0.as_ref().resolved_3d.bound_cofactors.contains(&zn),
+            "upgraded experimental holo PDB must preserve catalytic ZN cofactor"
+        );
+        // 60%-id AFDB must NOT be promoted into afdb_disorder_3d (fails 80% AFDB disorder gate)
+        assert!(best.1.is_none());
+
+        // Verify verified 3D cofactor extraction on the winning template retains ZN
+        let mut acc = CompositeWindowAccumulators {
+            verified_3d_cofactors: Vec::new(),
+            verified_3d_cofactor_spans: Vec::new(),
+            cofactor_pocket_mask: vec![false; dom_res.len()],
+            surf_acc: CompositeSurfaceAccumulator::default(),
+            domain_completeness: DomainCompleteness::NotApplicable,
+            raw_non_titratable_cys_masked: 0,
+            cropped_non_titratable_cys_masked: 0,
+            raw_tail_exposed_free_cysteines: Vec::new(),
+            raw_tail_buried_free_cysteines_count: 0,
+        };
+        let _ = audit.merge_window_holo_cofactors(
+            best.0.as_ref(),
+            best.1.as_ref().map(Domain3dRef::as_ref),
+            &dom_res,
+            0,
+            crate::chain_eval::holo_propagate::SecretoryRedoxContext::from_has_signal_peptide(
+                false,
+            ),
+            &mut acc,
+        );
+        assert!(
+            acc.verified_3d_cofactors.contains(&zn),
+            "merged window holo cofactors must contain verified ZN"
+        );
+    }
+
+    #[test]
+    fn composite_p1d_fallback_promotes_high_id_afdb_disorder_and_never_regresses_to_distant_pdb() {
+        const DOM_SEQ: &str = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK";
+        let dom_res = parse_res_test(DOM_SEQ);
+        let afdb_95 = mutate_to_identity(&dom_res, 95);
+        let afdb_95_str: String = afdb_95.iter().map(|r| r.to_char()).collect();
+        let pdb_distant_45 = mutate_to_identity(&dom_res, 45);
+        let empty_spine = PrecomputedChainSpine::empty_short_circuit(dom_res.len());
+
+        // Case A: 95%-id AFDB cluster link + 100%-id experimental holo PDB in .p3d.p1d ->
+        //         upgrades primary to 100%-id PDB AND promotes 95%-id AFDB to afdb_disorder_3d.
+        {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let afdb_hi = build_composite_p3d_chain(CompositeTestChainSpec {
+                acc: "AF-P11111-F1",
+                sec: Some("P11111"),
+                residues: &afdb_95,
+                source: StructureSource::AfdbSwissProt,
+                resolution: None,
+                quality_val: 94,
+                cofactors: Vec::new(),
+                cofactor_contacts: Vec::new(),
+            });
+            let pdb_exact = build_composite_p3d_chain(CompositeTestChainSpec {
+                acc: "8ABC_A",
+                sec: Some("P22222"),
+                residues: &dom_res,
+                source: StructureSource::WwPdb,
+                resolution: Some(1.8),
+                quality_val: 20,
+                cofactors: Vec::new(),
+                cofactor_contacts: Vec::new(),
+            });
+            let svc = build_composite_fixture_service(
+                tmp.path(),
+                "sp|P11111|TEST_HI",
+                &afdb_95_str,
+                vec![afdb_hi, pdb_exact],
+            );
+            let best = crate::AuditSvc(&svc)
+                .resolve_window_best_match(
+                    &dom_res,
+                    0,
+                    dom_res.len(),
+                    pvault_core::types::ClusterId::ZERO,
+                    &empty_spine,
+                )
+                .expect("upgraded to 8ABC_A");
+            assert_eq!(best.3.template_accession, "8ABC_A");
+            assert_eq!(best.3.template_source, Some(StructureSource::WwPdb));
+            let disorder = best
+                .1
+                .as_ref()
+                .expect("95%-id cluster AFDB primary must be promoted into afdb_disorder_3d");
+            assert_eq!(
+                disorder.as_ref().resolved_3d.primary_accession.as_deref(),
+                Some("AF-P11111-F1")
+            );
+        }
+
+        // Case B: 95%-id AFDB cluster link + only 45%-id distant PDB -> retains 95%-id AFDB
+        {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let afdb_hi = build_composite_p3d_chain(CompositeTestChainSpec {
+                acc: "AF-P11111-F1",
+                sec: Some("P11111"),
+                residues: &afdb_95,
+                source: StructureSource::AfdbSwissProt,
+                resolution: None,
+                quality_val: 94,
+                cofactors: Vec::new(),
+                cofactor_contacts: Vec::new(),
+            });
+            let pdb_dist = build_composite_p3d_chain(CompositeTestChainSpec {
+                acc: "9DIST_A",
+                sec: Some("P33333"),
+                residues: &pdb_distant_45,
+                source: StructureSource::WwPdb,
+                resolution: Some(1.9),
+                quality_val: 20,
+                cofactors: Vec::new(),
+                cofactor_contacts: Vec::new(),
+            });
+            let svc = build_composite_fixture_service(
+                tmp.path(),
+                "sp|P11111|TEST_HI",
+                &afdb_95_str,
+                vec![afdb_hi, pdb_dist],
+            );
+            let best = crate::AuditSvc(&svc)
+                .resolve_window_best_match(
+                    &dom_res,
+                    0,
+                    dom_res.len(),
+                    pvault_core::types::ClusterId::ZERO,
+                    &empty_spine,
+                )
+                .expect("retains 95%-id AFDB");
+            assert_eq!(best.3.template_accession, "AF-P11111-F1");
+            assert_eq!(best.3.template_source, Some(StructureSource::AfdbSwissProt));
+        }
     }
 }

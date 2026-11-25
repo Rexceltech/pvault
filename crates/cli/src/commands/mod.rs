@@ -19,7 +19,7 @@ pub(crate) use self::query::cmd_query;
 
 use crate::ProvenanceCliOpts;
 use pvault_core::types::{DatasetProvenance, OwnedLicensePolicy, ProvenancePreset};
-use pvault_query::service::{VaultGroup, VaultProvenancePolicy, VaultService};
+use pvault_query::service::{VaultCatalog, VaultGroup, VaultProvenancePolicy, VaultService};
 use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::p3d::{LocalP3dMmapStorage, StructureVaultReader};
 use pvault_storage::reader::{VaultReader, discover_sibling_domain_vaults};
@@ -155,13 +155,21 @@ pub(crate) fn open_vault_services(
         }
         services.push((name, svc));
     }
-    if !shared_domain_vaults.is_empty() {
+    let reviewed_ref = VaultCatalog::select_reviewed_reference_vault_from_slice(
+        services.iter().map(|(n, s)| (n.as_str(), s.reader())),
+    );
+    if !shared_domain_vaults.is_empty() || reviewed_ref.is_some() {
         services = services
             .into_iter()
             .map(|(name, svc)| {
+                let svc = if shared_domain_vaults.is_empty() {
+                    svc
+                } else {
+                    svc.with_domain_vaults(shared_domain_vaults.iter().cloned())
+                };
                 (
                     name,
-                    svc.with_domain_vaults(shared_domain_vaults.iter().cloned()),
+                    svc.with_optional_reviewed_reference_vault(reviewed_ref.clone()),
                 )
             })
             .collect();
