@@ -844,15 +844,39 @@ impl NormalizedMatchSlab {
     }
 }
 
-#[inline]
-fn fnv1a_hash64(bytes: &[u8]) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0100_0000_01b3u64);
+#[derive(Copy, Clone, Default)]
+struct Fnv1aHasher(u64);
+
+impl core::hash::Hasher for Fnv1aHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
     }
-    hash
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3u64);
+        }
+        self.0 = h;
+    }
 }
+
+#[derive(Copy, Clone, Default)]
+struct Fnv1aBuildHasher;
+
+impl core::hash::BuildHasher for Fnv1aBuildHasher {
+    type Hasher = Fnv1aHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        Fnv1aHasher(0xcbf2_9ce4_8422_2325u64)
+    }
+}
+
+type MatchRowDedupMap<'a> = std::collections::HashMap<&'a [u8], usize, Fnv1aBuildHasher>;
 
 #[inline]
 fn exact_dedup_winner_key(
@@ -863,68 +887,60 @@ fn exact_dedup_winner_key(
     (r.domain_cov, r.qcov, r.qid, core::cmp::Reverse(idx))
 }
 
-fn dedup_exact_normalized_match_rows(
+fn dedup_exact_normalized_match_rows<'a>(
     scored_rows: &[ScoredProjectedRowSpan],
-    slab: &NormalizedMatchSlab,
+    slab: &'a NormalizedMatchSlab,
     candidate_indices: &[usize],
-) -> (Vec<usize>, std::collections::HashMap<u64, Vec<usize>>) {
-    let mut by_hash: std::collections::HashMap<u64, Vec<usize>> =
-        std::collections::HashMap::with_capacity(candidate_indices.len());
+) -> (Vec<usize>, MatchRowDedupMap<'a>) {
+    let mut by_cols =
+        MatchRowDedupMap::with_capacity_and_hasher(candidate_indices.len(), Fnv1aBuildHasher);
     for &idx in candidate_indices {
         let cols = slab.row_cols(idx);
-        let h = fnv1a_hash64(cols);
-        let entry = by_hash.entry(h).or_default();
-        if let Some(slot) = entry
-            .iter_mut()
-            .find(|&&mut rep_idx| slab.row_cols(rep_idx) == cols)
-        {
-            if exact_dedup_winner_key(scored_rows, idx) > exact_dedup_winner_key(scored_rows, *slot)
-            {
-                *slot = idx;
+        match by_cols.entry(cols) {
+            std::collections::hash_map::Entry::Occupied(mut occ) => {
+                if exact_dedup_winner_key(scored_rows, idx)
+                    > exact_dedup_winner_key(scored_rows, *occ.get())
+                {
+                    occ.insert(idx);
+                }
             }
-        } else {
-            entry.push(idx);
+            std::collections::hash_map::Entry::Vacant(vac) => {
+                vac.insert(idx);
+            }
         }
     }
-    let mut winners: Vec<usize> = Vec::with_capacity(by_hash.len());
-    for reps in by_hash.values() {
-        winners.extend_from_slice(reps);
-    }
+    let mut winners: Vec<usize> = by_cols.values().copied().collect();
     winners.sort_unstable();
-    (winners, by_hash)
+    (winners, by_cols)
 }
 
-fn dedup_fallback_against_seen(
+fn dedup_fallback_against_seen<'a>(
     scored_rows: &[ScoredProjectedRowSpan],
-    slab: &NormalizedMatchSlab,
+    slab: &'a NormalizedMatchSlab,
     fallback_indices: &[usize],
-    seen_passing: &std::collections::HashMap<u64, Vec<usize>>,
+    seen_passing: &MatchRowDedupMap<'a>,
 ) -> Vec<usize> {
-    let mut local_seen: std::collections::HashMap<u64, Vec<usize>> =
-        std::collections::HashMap::new();
+    let mut local_seen =
+        MatchRowDedupMap::with_capacity_and_hasher(fallback_indices.len(), Fnv1aBuildHasher);
     for &idx in fallback_indices {
         let cols = slab.row_cols(idx);
-        let h = fnv1a_hash64(cols);
-        if seen_passing
-            .get(&h)
-            .is_some_and(|reps| reps.iter().any(|&rep| slab.row_cols(rep) == cols))
-        {
+        if seen_passing.contains_key(cols) {
             continue;
         }
-        let entry = local_seen.entry(h).or_default();
-        if let Some(slot) = entry
-            .iter_mut()
-            .find(|&&mut rep_idx| slab.row_cols(rep_idx) == cols)
-        {
-            if exact_dedup_winner_key(scored_rows, idx) > exact_dedup_winner_key(scored_rows, *slot)
-            {
-                *slot = idx;
+        match local_seen.entry(cols) {
+            std::collections::hash_map::Entry::Occupied(mut occ) => {
+                if exact_dedup_winner_key(scored_rows, idx)
+                    > exact_dedup_winner_key(scored_rows, *occ.get())
+                {
+                    occ.insert(idx);
+                }
             }
-        } else {
-            entry.push(idx);
+            std::collections::hash_map::Entry::Vacant(vac) => {
+                vac.insert(idx);
+            }
         }
     }
-    let mut out: Vec<usize> = local_seen.into_values().flatten().collect();
+    let mut out: Vec<usize> = local_seen.into_values().collect();
     out.sort_unstable();
     out
 }
