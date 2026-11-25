@@ -2292,16 +2292,38 @@ impl HoistedClusterEpistasisTable {
     ///   `construct_pos_1based - span_start_1based`.
     /// - **`Centroid` frame** (when `base_residues` is `None` or empty): validates `1..=M` on the
     ///   cluster centroid and indexes `locked_columns_hex` by `col - col_start`.
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "Evaluated window column count <= 64 and top_k <= 1216 fit in u16"
-    )]
     pub fn scan_windowed_dms(
         &self,
         base_residues: Option<&[Residue]>,
         span_start_1idx: u16,
         span_end_1idx: u16,
         top_k: usize,
+    ) -> anyhow::Result<WindowedDmsReport> {
+        self.scan_windowed_dms_with_extra_locks(
+            base_residues,
+            span_start_1idx,
+            span_end_1idx,
+            top_k,
+            None,
+        )
+    }
+
+    /// Performs a windowed in-silico DMS scan identical to [`Self::scan_windowed_dms`], OR-ing
+    /// an optional construct-frame boolean lock mask (`extra_locked_construct_mask`, aligned 1:1
+    /// with `base_residues`, e.g., verified 3D cofactor-coordinating / catalytic pocket positions)
+    /// into both `locked_columns_hex`/`locked_columns_count` and `DmsSingleMutantEntry.ultraconserved`
+    /// with zero table cloning or extra DP passes (`INV-DMS-COFACTOR-LOCK-1`).
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Evaluated window column count <= 64 and top_k <= 1216 fit in u16"
+    )]
+    pub fn scan_windowed_dms_with_extra_locks(
+        &self,
+        base_residues: Option<&[Residue]>,
+        span_start_1idx: u16,
+        span_end_1idx: u16,
+        top_k: usize,
+        extra_locked_construct_mask: Option<&[bool]>,
     ) -> anyhow::Result<WindowedDmsReport> {
         let ctx = self.prepare_dms_window_context(base_residues, span_start_1idx, span_end_1idx)?;
         let max_cap = usize::from(MAX_DMS_WINDOW_COLS) * 19;
@@ -2312,11 +2334,13 @@ impl HoistedClusterEpistasisTable {
         };
 
         let window_cols = ctx.targets.len() as u16;
-        let (locked_mask, locked_count) = self.compute_window_lock_mask(&ctx.targets);
+        let (locked_mask, locked_count) =
+            self.compute_window_lock_mask(&ctx.targets, extra_locked_construct_mask);
         let mutable_count = window_cols.saturating_sub(locked_count);
         let locked_columns_hex = format!("0x{locked_mask:016x}");
 
-        let (mut single_mutants, evaluated_single_mutants) = self.sweep_window_single_mutants(&ctx);
+        let (mut single_mutants, evaluated_single_mutants) =
+            self.sweep_window_single_mutants(&ctx, extra_locked_construct_mask);
         single_mutants.sort_by(|a, b| {
             b.composite_score
                 .total_cmp(&a.composite_score)
@@ -3151,16 +3175,38 @@ impl HoistedClusterEpistasisTable {
         })
     }
 
-    fn compute_window_lock_mask(&self, targets: &[DmsWindowTargetSite]) -> (u64, u16) {
+    #[inline]
+    fn is_dms_target_locked(
+        &self,
+        target: &DmsWindowTargetSite,
+        extra_locked_construct_mask: Option<&[bool]>,
+    ) -> bool {
+        if self
+            .ultraconserved_flags
+            .get(target.col_idx)
+            .copied()
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        extra_locked_construct_mask.is_some_and(|mask| {
+            target.construct_pos.is_some_and(|pos1| {
+                mask.get(pos1.to_0based().as_usize())
+                    .copied()
+                    .unwrap_or(false)
+            })
+        })
+    }
+
+    fn compute_window_lock_mask(
+        &self,
+        targets: &[DmsWindowTargetSite],
+        extra_locked_construct_mask: Option<&[bool]>,
+    ) -> (u64, u16) {
         let mut mask = 0u64;
         let mut locked = 0u16;
         for target in targets {
-            if self
-                .ultraconserved_flags
-                .get(target.col_idx)
-                .copied()
-                .unwrap_or(false)
-            {
+            if self.is_dms_target_locked(target, extra_locked_construct_mask) {
                 if target.bit_offset < 64 {
                     mask |= 1u64 << u32::from(target.bit_offset);
                 }
@@ -3177,6 +3223,7 @@ impl HoistedClusterEpistasisTable {
     fn sweep_window_single_mutants(
         &self,
         ctx: &PreparedDmsWindowContext,
+        extra_locked_construct_mask: Option<&[bool]>,
     ) -> (Vec<DmsSingleMutantEntry>, u32) {
         if ctx.targets.is_empty() {
             return (Vec::new(), 0);
@@ -3187,11 +3234,7 @@ impl HoistedClusterEpistasisTable {
             let col_idx = target.col_idx;
             let ref_aa = target.ref_aa;
             let (ref_indep, ref_epi) = self.site_delta_e_parts(col_idx, ref_aa);
-            let ultraconserved = self
-                .ultraconserved_flags
-                .get(col_idx)
-                .copied()
-                .unwrap_or(false);
+            let ultraconserved = self.is_dms_target_locked(target, extra_locked_construct_mask);
             let col_1idx = target.col_1based;
             let display_pos = target
                 .construct_pos
@@ -3740,11 +3783,20 @@ fn rank_and_cap_mutated_sites(sites: &mut Vec<ProjectedMutatedSite>) {
     }
 }
 
-/// Strips a detected synthetic terminal engineering cassette (e.g., `His6-TEV` or `C-term Strep-II`)
-/// from a batch candidate prior to centroid projection (`INV-D2-GLOCAL-HMM-AND-CORE-DEL-7`, `INV-W3A-2`)
-/// **only** when the stripped overhang is non-homologous (`< 60%` exact identity) to the centroid's own
-/// corresponding terminus, returning `(stripped_slice, construct_offset_0based)`.
-fn strip_non_homologous_terminal_cassette<'a>(
+/// Strips detected synthetic terminal engineering cassettes and built-in solubility fusion tags
+/// (e.g., `His6-TEV`, `His6-3C`, `His6-SUMO`, `His6-MBP-TEV`, `C-term Strep-II`) from a batch
+/// candidate prior to centroid projection (`INV-D2-GLOCAL-HMM-AND-CORE-DEL-7`, `INV-W3A-2`,
+/// `INV-BATCH-TAG-PEEL-1`), returning `(stripped_slice, construct_offset_0based)`.
+///
+/// - Built-in large fusions and un-proteased bare affinity runs are stripped **only** when the
+///   overhang is non-homologous (`< 60%` exact identity) to the centroid's corresponding terminus,
+///   protecting native SUMO/MBP/GST/Trx domains and native poly-His tracts.
+/// - Explicit cleavable terminal protease cassettes (`n_protease.is_cleavable()` /
+///   `c_protease.is_cleavable()`, e.g., `MGSSHHHHHHSSGENLYFQG`, `LEVLFQGP`, `LVPRGS`) are peeled
+///   unconditionally so a PDB-contaminated cluster centroid carrying an engineered tag never
+///   penalizes tagged vs. untagged WT constructs in parent-anchored or cold-batch mode.
+#[must_use]
+pub fn strip_non_homologous_terminal_cassette<'a>(
     residues: &'a [Residue],
     centroid: &[Residue],
 ) -> (&'a [Residue], usize) {
@@ -3752,22 +3804,74 @@ fn strip_non_homologous_terminal_cassette<'a>(
     if residues.len() <= MIN_CORE_AFTER_STRIP || centroid.is_empty() {
         return (residues, 0);
     }
-    let cassette = crate::biophysics::scan_terminal_engineering_cassettes(residues, None);
-    let mut s0 = cassette.n_synthetic_end.min(residues.len());
-    let mut e0 = cassette.c_synthetic_start.min(residues.len()).max(s0);
-    if s0 == 0 && e0 == residues.len() {
-        return (residues, 0);
+    let mut slice = residues;
+    let mut offset0 = 0usize;
+
+    // Step A: Built-in large solubility fusions (His6-SUMO, His6-MBP-TEV, GST, Trx, NusA, GB1)
+    // guarded by centroid terminus non-homology so native fusion-homolog families stay intact.
+    if let Some(hit) = crate::biophysics::detect_builtin_fusion_tag(
+        crate::types::PolypeptideSlice::full_length(slice),
+        crate::biophysics::SignalPeptideOverride::Predicted,
+    ) {
+        let mut s0 =
+            usize::from(hit.cargo_span_1based.start_1based().saturating_sub(1)).min(slice.len());
+        let e0 = usize::from(hit.cargo_span_1based.end_1based())
+            .min(slice.len())
+            .max(s0);
+        if hit.terminus == crate::biophysics::FusionTagTerminus::NTerm {
+            let peeled = crate::biophysics::peel_chained_n_terminal_protease(
+                slice,
+                crate::biophysics::ProteaseCutHit {
+                    label: hit.protease_label,
+                    motif_start: hit.scissile_cut_0based,
+                    scissile_cut: hit.scissile_cut_0based,
+                    motif_recognition_end: hit.motif_recognition_end_0based,
+                },
+                e0,
+            );
+            if peeled.motif_recognition_end > hit.motif_recognition_end_0based {
+                s0 = peeled.motif_recognition_end.min(e0);
+            }
+        }
+        let is_n_term = hit.terminus == crate::biophysics::FusionTagTerminus::NTerm;
+        let overhang = if is_n_term {
+            &slice[..s0]
+        } else {
+            &slice[e0..]
+        };
+        if !overhang.is_empty()
+            && e0.saturating_sub(s0) >= MIN_CORE_AFTER_STRIP
+            && !prefix_matches_terminus(overhang, centroid, is_n_term)
+        {
+            slice = &slice[s0..e0];
+            offset0 = offset0.saturating_add(s0);
+        }
     }
-    if s0 > 0 && prefix_matches_terminus(&residues[..s0], centroid, true) {
+
+    // Step B: Small terminal affinity / protease cassettes. Explicit cleavable protease cassettes
+    // peel unconditionally; bare affinity runs retain the `< 60%` centroid non-homology guard.
+    let cassette = crate::biophysics::scan_terminal_engineering_cassettes(slice, None);
+    let mut s0 = cassette.n_synthetic_end.min(slice.len());
+    let mut e0 = cassette.c_synthetic_start.min(slice.len()).max(s0);
+    if s0 == 0 && e0 == slice.len() {
+        return (slice, offset0);
+    }
+    if s0 > 0
+        && !cassette.n_protease.is_cleavable()
+        && prefix_matches_terminus(&slice[..s0], centroid, true)
+    {
         s0 = 0;
     }
-    if e0 < residues.len() && prefix_matches_terminus(&residues[e0..], centroid, false) {
-        e0 = residues.len();
+    if e0 < slice.len()
+        && !cassette.c_protease.is_cleavable()
+        && prefix_matches_terminus(&slice[e0..], centroid, false)
+    {
+        e0 = slice.len();
     }
-    if e0.saturating_sub(s0) >= MIN_CORE_AFTER_STRIP && (s0 > 0 || e0 < residues.len()) {
-        (&residues[s0..e0], s0)
+    if e0.saturating_sub(s0) >= MIN_CORE_AFTER_STRIP && (s0 > 0 || e0 < slice.len()) {
+        (&slice[s0..e0], offset0.saturating_add(s0))
     } else {
-        (residues, 0)
+        (slice, offset0)
     }
 }
 
@@ -4234,8 +4338,14 @@ mod wave_d2_glocal_tests {
             "Tagged WT ({tagged_e}) must strictly outrank deleterious mutant ({mut_e})"
         );
 
-        // Guarded stripping must NOT strip a real homologous His-rich N-terminus matching centroid
-        let mut homol_his = tag;
+        // Guarded stripping must NOT strip a real homologous un-proteased His-rich N-terminus
+        // matching the centroid >= 60%, whereas an explicit cleavable TEV cassette (`MHHHHHHENLYFQS`)
+        // MUST peel unconditionally even against a PDB-contaminated identically tagged centroid
+        // (`INV-BATCH-TAG-PEEL-1`).
+        let mut homol_his: Vec<Residue> = b"MHHHHHHSSG"
+            .iter()
+            .map(|&b| Residue::from_ascii(b).expect("aa"))
+            .collect();
         homol_his.extend_from_slice(&wt[..60]);
         let (stripped_homol, off_homol) =
             strip_non_homologous_terminal_cassette(&homol_his, &homol_his);
@@ -4243,7 +4353,17 @@ mod wave_d2_glocal_tests {
         assert_eq!(
             stripped_homol.len(),
             homol_his.len(),
-            "Homologous terminal motif matching centroid >= 60% must NOT be stripped"
+            "Homologous un-proteased His-rich terminus matching centroid >= 60% must NOT be stripped"
         );
+
+        let mut tagged_same_cent = tag;
+        tagged_same_cent.extend_from_slice(&wt[..60]);
+        let (stripped_tev, off_tev) =
+            strip_non_homologous_terminal_cassette(&tagged_same_cent, &tagged_same_cent);
+        assert_eq!(
+            off_tev, 14,
+            "Explicit cleavable His6-TEV cassette must peel unconditionally even vs tagged centroid"
+        );
+        assert_eq!(stripped_tev, &wt[..60]);
     }
 }

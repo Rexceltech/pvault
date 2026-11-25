@@ -578,7 +578,7 @@ fn wave4c_req1_heterogeneous_batch_warning_threshold() {
     let sto = build_deep_stockholm_cluster("GFP_WT", "P42212", CANONICAL_GFP, &[]);
     let svc = build_service_with_sto_and_p3d(tmp.path(), &sto, Vec::new());
 
-    // 3/4 (75% >= 50% and >= 2) unaligned outliers -> MUST emit BATCH_HETEROGENEOUS_FAMILIES_WARN.
+    // 3/4 unaligned outliers -> MUST emit BATCH_HETEROGENEOUS_FAMILIES_WARN.
     let hetero_batch = vec![
         format!("GFP:{CANONICAL_GFP}"),
         format!("FAM_A:{UNRELATED_FAM_A_90}"),
@@ -598,22 +598,60 @@ fn wave4c_req1_heterogeneous_batch_warning_threshold() {
         "3/4 outlier batch must emit complex-level Warning BATCH_HETEROGENEOUS_FAMILIES_WARN"
     );
 
-    // 1/3 (33% < 50%) unaligned outlier -> MUST NOT emit BATCH_HETEROGENEOUS_FAMILIES_WARN.
+    // INV-BATCH-OUTLIER-WARN-3: even 1/4 unrelated protein or DNA outlier -> MUST emit warning!
     let gfp_v1 = mutate_ascii(CANONICAL_GFP, &[(10, b'A')]);
-    let mostly_homolog_batch = vec![
+    let gfp_v2 = mutate_ascii(CANONICAL_GFP, &[(20, b'A')]);
+    let one_protein_outlier = vec![
         format!("GFP_WT:{CANONICAL_GFP}"),
         format!("GFP_V1:{gfp_v1}"),
+        format!("GFP_V2:{gfp_v2}"),
         format!("OUTLIER:{UNRELATED_FAM_A_90}"),
     ];
-    let mut q_hom = ConstructAuditQuery::new(&gfp_fasta);
-    q_hom.batch_construct_seqs = Some(&mostly_homolog_batch);
-    let rep_hom = svc.audit_construct(&q_hom).expect("mostly homolog audit");
+    let mut q_one_prot = ConstructAuditQuery::new(&gfp_fasta);
+    q_one_prot.batch_construct_seqs = Some(&one_protein_outlier);
+    let rep_one_prot = svc.audit_construct(&q_one_prot).expect("1/4 prot outlier");
     assert!(
-        !rep_hom
+        rep_one_prot.all_diagnostics().iter().any(|d| {
+            d.code.as_str() == "BATCH_HETEROGENEOUS_FAMILIES_WARN"
+                && d.severity == ConstructDiagnosticSeverity::Warning
+                && d.chain_id.is_none()
+        }),
+        "1/4 unrelated protein outlier batch must emit BATCH_HETEROGENEOUS_FAMILIES_WARN"
+    );
+
+    let one_dna_outlier = vec![
+        format!("GFP_WT:{CANONICAL_GFP}"),
+        format!("GFP_V1:{gfp_v1}"),
+        format!("GFP_V2:{gfp_v2}"),
+        "DNA:ATGCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCG".to_owned(),
+    ];
+    let mut q_one_dna = ConstructAuditQuery::new(&gfp_fasta);
+    q_one_dna.batch_construct_seqs = Some(&one_dna_outlier);
+    let rep_one_dna = svc.audit_construct(&q_one_dna).expect("1/4 dna outlier");
+    assert!(
+        rep_one_dna.all_diagnostics().iter().any(|d| {
+            d.code.as_str() == "BATCH_HETEROGENEOUS_FAMILIES_WARN"
+                && d.severity == ConstructDiagnosticSeverity::Warning
+                && d.chain_id.is_none()
+        }),
+        "1/4 accidental DNA outlier batch must emit BATCH_HETEROGENEOUS_FAMILIES_WARN"
+    );
+
+    // Clean 0-outlier homologous panel -> MUST NOT emit BATCH_HETEROGENEOUS_FAMILIES_WARN.
+    let clean_batch = vec![
+        format!("GFP_WT:{CANONICAL_GFP}"),
+        format!("GFP_V1:{gfp_v1}"),
+        format!("GFP_V2:{gfp_v2}"),
+    ];
+    let mut q_clean = ConstructAuditQuery::new(&gfp_fasta);
+    q_clean.batch_construct_seqs = Some(&clean_batch);
+    let rep_clean = svc.audit_construct(&q_clean).expect("clean batch");
+    assert!(
+        !rep_clean
             .all_diagnostics()
             .iter()
             .any(|d| d.code.as_str() == "BATCH_HETEROGENEOUS_FAMILIES_WARN"),
-        "1/3 outlier batch must NOT emit BATCH_HETEROGENEOUS_FAMILIES_WARN"
+        "0-outlier homologous batch must NOT emit BATCH_HETEROGENEOUS_FAMILIES_WARN"
     );
 }
 
@@ -1728,4 +1766,191 @@ fn wave4c_r3_unmodeled_cryoem_dimer_never_short_circuits_clean_heterodimer_catal
     let top_asm = rep.shared_pdb_assemblies.first().expect("clean 3HET");
     assert_eq!(top_asm.pdb_id, "3HET");
     assert_eq!(top_asm.subunit_mappings.len(), 2);
+}
+
+#[test]
+fn commit11_his_tev_and_sumo_tagged_wt_batch_zero_penalty_and_chains0_anchor() {
+    // 1. Even when a PDB-derived cluster centroid carries an N-terminal His6-TEV tag,
+    //    `His6-TEV-GFP` and `His6-SUMO-GFP` in a bare-WT-anchored batch MUST peel to WT GFP
+    //    with `mutated_sites == 0`, `delta_log_odds ≈ 0.0`, and `top_defect == "WT"`.
+    let tmp = tempfile::tempdir().expect("tempdir commit11 batch");
+    let his_tev_gfp = format!("MGSSHHHHHHSSGENLYFQG{CANONICAL_GFP}");
+    let his_sumo_gfp = format!("MGSSHHHHHHSSG{CANONICAL_SUMO}{CANONICAL_GFP}");
+    let gfp_y67a = mutate_ascii(CANONICAL_GFP, &[(66, b'A')]);
+    let sto_tagged_cent =
+        build_deep_stockholm_cluster("GFP_TAGGED_CENT", "PDB_HIS_GFP", &his_tev_gfp, &[86]);
+    let svc = build_service_with_sto_and_p3d(tmp.path(), &sto_tagged_cent, Vec::new());
+
+    let batch = vec![
+        format!("WT_GFP:{CANONICAL_GFP}"),
+        format!("Y67A:{gfp_y67a}"),
+        format!("His6_TEV_GFP:{his_tev_gfp}"),
+        format!("His6_SUMO_GFP:{his_sumo_gfp}"),
+    ];
+    let wt_fasta = format!(">WT_GFP\n{CANONICAL_GFP}");
+    let mut q = ConstructAuditQuery::new(&wt_fasta);
+    q.batch_construct_seqs = Some(&batch);
+    let rep = svc.audit_construct(&q).expect("tagged batch audit");
+    let lb = rep.batch_leaderboard.as_ref().expect("leaderboard");
+    for lbl in ["WT_GFP", "His6_TEV_GFP", "His6_SUMO_GFP"] {
+        let row = lb
+            .iter()
+            .find(|e| e.construct_label == lbl)
+            .expect("tagged row");
+        assert_eq!(
+            row.mutated_sites, 0,
+            "{lbl} must have 0 mutated_sites vs bare WT parent (got {})",
+            row.mutated_sites
+        );
+        assert!(
+            row.delta_log_odds.abs() < 1e-4,
+            "{lbl} must incur 0 tag deletion penalty (got {})",
+            row.delta_log_odds
+        );
+        assert_eq!(row.top_defect, "WT", "{lbl} top_defect must be WT");
+    }
+
+    // 1b. Cold-batch mode (`fasta_or_seq == ""`) against the SAME PDB-contaminated His6-TEV
+    //     centroid must ALSO peel His6-TEV-GFP cleanly with 0 mutated_sites and delta_log_odds ≈ 0!
+    let mut q_tagged_cold = ConstructAuditQuery::new("");
+    q_tagged_cold.batch_construct_seqs = Some(&batch);
+    let rep_tagged_cold = svc
+        .audit_construct(&q_tagged_cold)
+        .expect("cold tagged batch");
+    let lb_cold = rep_tagged_cold
+        .batch_leaderboard
+        .as_ref()
+        .expect("cold leaderboard");
+    for lbl in ["WT_GFP", "His6_TEV_GFP", "His6_SUMO_GFP"] {
+        let row = lb_cold
+            .iter()
+            .find(|e| e.construct_label == lbl)
+            .expect("cold tagged row");
+        assert_eq!(
+            row.mutated_sites, 0,
+            "cold-batch {lbl} vs His6-TEV centroid must have 0 mutated_sites (got {})",
+            row.mutated_sites
+        );
+        assert!(
+            row.delta_log_odds.abs() < 1e-4,
+            "cold-batch {lbl} vs His6-TEV centroid must incur 0 tag penalty (got {})",
+            row.delta_log_odds
+        );
+    }
+
+    // 2. INV-BATCH-ANCHOR-2: In cold batch mode (`fasta_or_seq == ""`), when `construct_seqs[0]`
+    //    belongs to the winning modal cluster, `chains[0]` MUST stay anchored on `construct_seqs[0]`
+    //    even if a later candidate (`construct_seqs[1]`) has higher identity to the cluster centroid.
+    let tmp_cold = tempfile::tempdir().expect("tempdir commit11 cold");
+    let sto_clean = build_deep_stockholm_cluster("GFP_WT", "P42212", CANONICAL_GFP, &[66]);
+    let svc_cold = build_service_with_sto_and_p3d(tmp_cold.path(), &sto_clean, Vec::new());
+    let user_parent_mut = mutate_ascii(CANONICAL_GFP, &[(10, b'A'), (11, b'A')]);
+    let cold_batch = vec![
+        format!(">user_parent_anchor\n{user_parent_mut}"),
+        format!(">closer_centroid_variant\n{CANONICAL_GFP}"),
+        format!(">his_tev_user_parent\nMGSSHHHHHHSSGENLYFQG{user_parent_mut}"),
+    ];
+    let mut q_cold = ConstructAuditQuery::new("");
+    q_cold.batch_construct_seqs = Some(&cold_batch);
+    let rep_cold = svc_cold.audit_construct(&q_cold).expect("cold anchor");
+    assert_eq!(
+        rep_cold.chains[0].header, "user_parent_anchor",
+        "cold batch must preserve chains[0] anchored on construct_seqs[0] when it belongs to modal cluster"
+    );
+}
+
+#[test]
+fn commit11_dms_cofactor_pocket_lock_propagates_across_bare_and_tagged_frames() {
+    use std::fmt::Write as _;
+
+    // Realistic CAH2-like Zn2+ triad (`H50/H52/H54`, 0-based `49/51/53`) conserved in 14/17
+    // (~82%) homologs: high enough to pass 3D holo pocket validation, yet below pure-MSA
+    // ultraconservation (`INV-DMS-COFACTOR-LOCK-1`).
+    let tmp = tempfile::tempdir().expect("tempdir commit11 dms lock");
+    let wt_zn = mutate_ascii(CANONICAL_GFP, &[(49, b'H'), (51, b'H'), (53, b'H')]);
+    let mut sto = format!("# STOCKHOLM 1.0\n#=GF ID ZN_ENZYME\nP00918 {wt_zn}\n");
+    let alts = b"DEKRNQSTAVIL";
+    let base_bytes = wt_zn.as_bytes();
+    for row in 1..=16usize {
+        let mut s = base_bytes.to_vec();
+        for (col, slot) in s.iter_mut().enumerate() {
+            if matches!(col, 49 | 51 | 53) {
+                if row <= 3 {
+                    *slot = b'Q';
+                }
+                continue;
+            }
+            if (col + row * 7) % 19 == 0 {
+                let cand = alts[(col + row) % alts.len()];
+                if cand != *slot {
+                    *slot = cand;
+                }
+            }
+        }
+        let s_str = String::from_utf8(s).expect("ascii");
+        let _ = writeln!(sto, "ZN_HOM_{row:02} {s_str}");
+    }
+    sto.push_str("//\n");
+
+    let holo_chain = make_experimental_p3d_chain(
+        "9ZNA_A",
+        Some("P00918"),
+        &wt_zn,
+        1.5,
+        [0.0, 0.0, 0.0],
+        vec![CofactorCode::from_ascii_const(b"ZN")],
+        vec![49, 51, 53],
+    );
+    let svc_holo = build_service_with_sto_and_p3d(tmp.path(), &sto, vec![holo_chain]);
+    let svc_apo = build_service_with_sto_and_p3d(tmp.path(), &sto, Vec::new());
+
+    // 1. Apo construct: position 50 is NOT locked by MSA alone -> locked_columns_count == 0.
+    let apo_fasta = format!(">ZN_APO\n{wt_zn}");
+    let mut q_apo = ConstructAuditQuery::new(&apo_fasta);
+    q_apo.dms_span = pvault_core::types::ConstructSpan1::from_raw_1based(50, 50);
+    let rep_apo = svc_apo.audit_construct(&q_apo).expect("apo dms");
+    let dms_apo = rep_apo.dms_window.as_ref().expect("apo dms_window");
+    assert_eq!(dms_apo.locked_columns_count, 0);
+    assert!(
+        dms_apo.top_single_mutants.iter().all(|m| !m.ultraconserved),
+        "apo column 50 must not be locked"
+    );
+
+    // 2. Holo bare construct: verified 3D ZN contact at pos 50 locks DMS column 50!
+    let holo_fasta = format!(">ZN_HOLO\n{wt_zn}");
+    let mut q_holo = ConstructAuditQuery::new(&holo_fasta);
+    q_holo.dms_span = pvault_core::types::ConstructSpan1::from_raw_1based(50, 50);
+    let rep_holo = svc_holo.audit_construct(&q_holo).expect("holo dms");
+    let dms_holo = rep_holo.dms_window.as_ref().expect("holo dms_window");
+    assert_eq!(dms_holo.window_cols, 1);
+    assert_eq!(dms_holo.locked_columns_count, 1);
+    assert_eq!(dms_holo.mutable_columns_count, 0);
+    assert_eq!(dms_holo.locked_columns_hex, "0x0000000000000001");
+    assert!(
+        !dms_holo.top_single_mutants.is_empty()
+            && dms_holo.top_single_mutants.iter().all(|m| {
+                m.construct_pos.map(pvault_core::types::Pos1::get) == Some(50) && m.ultraconserved
+            }),
+        "verified 3D cofactor-contact residue 50 must report ultraconserved=true in DMS: {:?}",
+        dms_holo.top_single_mutants
+    );
+
+    // 3. Holo His6-TEV-tagged construct (+20 aa shift): pos 50 sits at expressed pos 70!
+    let tagged_seq = format!("MGSSHHHHHHSSGENLYFQG{wt_zn}");
+    let tag_fasta = format!(">HIS_TEV_ZN\n{tagged_seq}");
+    let mut q_tag = ConstructAuditQuery::new(&tag_fasta);
+    q_tag.dms_span = pvault_core::types::ConstructSpan1::from_raw_1based(70, 70);
+    let rep_tag = svc_holo.audit_construct(&q_tag).expect("tagged holo dms");
+    let dms_tag = rep_tag.dms_window.as_ref().expect("tagged dms_window");
+    assert_eq!(dms_tag.locked_columns_count, 1);
+    assert_eq!(dms_tag.mutable_columns_count, 0);
+    assert_eq!(dms_tag.locked_columns_hex, "0x0000000000000001");
+    assert!(
+        !dms_tag.top_single_mutants.is_empty()
+            && dms_tag.top_single_mutants.iter().all(|m| {
+                m.construct_pos.map(pvault_core::types::Pos1::get) == Some(70) && m.ultraconserved
+            }),
+        "tagged expressed pos 70 must inherit verified 3D cofactor lock cleanly: {:?}",
+        dms_tag.top_single_mutants
+    );
 }

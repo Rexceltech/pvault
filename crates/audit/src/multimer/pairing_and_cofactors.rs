@@ -6,14 +6,40 @@ use crate::dto::{
     ChainViabilityDto, CofactorAnnotationDto, ConstructDiagnosticItemDto, SharedPdbAssemblyDto,
 };
 use pvault_core::biophysics::{ConstructDiagnosticCategory, ConstructDiagnosticSeverity};
-use pvault_core::types::SeqId;
-use pvault_query::colabfold::{MultimerPairingSummary, SynthesizedPairedMsa};
+use pvault_core::types::{ClusterId, SeqId, TaxId};
+use pvault_query::colabfold::{
+    CladeProjectionCache, DEFAULT_MAX_CLUSTERS, MAX_DISCORDANT_OUTLIER_CLADE_SPECIES,
+    MajorCladeAnchor, MultimerPairingSummary, MultimerPairingWithTaxa, SynthesizedPairedMsa,
+    is_synthetic_or_vector_tax_id,
+};
 use pvault_storage::backend::VaultStorage;
 
 /// Minimum per-subunit 1D sequence identity (`>= 80%`) required for an experimental PDB
 /// co-complex assembly to bridge conflicting macro-compartments (aligned bit-for-bit with
 /// `coherence.rs` Rule 2).
 const VERIFIED_COCOMPLEX_MIN_PCT_ID: u8 = 80;
+
+/// Minimum per-subunit 1D sequence identity (`>= 50%`) required for an experimental PDB
+/// co-complex assembly covering ALL unique valid subunits to bypass the `P1-9` deep-family
+/// clade-breadth pairing guard (`INV-P1-9-CLADE-BREADTH-1`).
+const P1_9_PDB_COCOMPLEX_MIN_PCT_ID: u8 = 50;
+
+/// Minimum distinct admitted non-synthetic taxon count (`N_c >= 20`) required across every unique
+/// valid subunit before the `P1-9` deep-family clade-breadth pairing guard activates, preserving
+/// small synthetic unit-test vaults and lineage-restricted clusters (`INV-P1-9-CLADE-BREADTH-1`).
+const P1_9_MIN_DEEP_CHAIN_TAXA: usize = 20;
+
+/// Minimum surviving species-paired rows (`>= 5`) required on deep, zero-operon, non-PDB-solved
+/// heteromer assemblies to claim biological co-evolution (`INV-P1-9-CLADE-BREADTH-1`).
+const P1_9_MIN_DEEP_PAIRED_SPECIES_BREADTH: usize = 5;
+
+/// Exact integer ratio (`3/5 = 60%`) for member-weighted major-clade dominance in Stage A.
+const P1_9_DOMINANT_MEMBER_NUM: u64 = 3;
+const P1_9_DOMINANT_MEMBER_DEN: u64 = 5;
+
+/// Exact integer denominator (`10` => `< 10%`) for minority transgenic member-mass tail rejection
+/// on discordant chains in Stage A.
+const P1_9_MINORITY_MEMBER_FRACTION_INV: u64 = 10;
 
 fn emit_homomer_coevolution_skipped(
     chains: &[ChainViabilityDto],
@@ -476,7 +502,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         emit_multimer_pairing_and_compartment_outcome(chains, summary, ctx, diagnostics)
     }
 
-    fn count_paired_and_operon_rows(
+    pub(crate) fn count_paired_and_operon_rows(
         self,
         paired_msa: Option<&SynthesizedPairedMsa>,
     ) -> (usize, usize) {
@@ -759,6 +785,327 @@ fn partition_cofactor_buckets(
         }
     }
     b
+}
+
+/// Returns `true` iff a single experimental PDB assembly in `shared_pdb_assemblies` maps (at
+/// `pct_id_1d >= 50`) ALL `valid_partition.unique_count()` distinct valid subunit equivalence
+/// classes (`INV-P1-9-CLADE-BREADTH-1`). Homomer PDBs inside `A2B` assemblies and partial 2-chain
+/// PDB sub-assemblies inside `ABC` assemblies return `false`.
+fn has_full_unique_subunit_pdb_cocomplex(
+    shared_pdb_assemblies: &[SharedPdbAssemblyDto],
+    valid_indices: &[usize],
+    valid_partition: &crate::sibling_assembly::SubunitEquivalencePartition,
+) -> bool {
+    let unique_count = valid_partition.unique_count();
+    if unique_count < 2 || shared_pdb_assemblies.is_empty() {
+        return false;
+    }
+    let mut covered_reps = Vec::with_capacity(unique_count);
+    for asm in shared_pdb_assemblies {
+        covered_reps.clear();
+        for mapping in &asm.subunit_mappings {
+            if mapping.pct_id_1d < P1_9_PDB_COCOMPLEX_MIN_PCT_ID {
+                continue;
+            }
+            let Some(orig_idx) = mapping
+                .query_chain_id
+                .checked_sub(1)
+                .and_then(|v| usize::try_from(v).ok())
+            else {
+                continue;
+            };
+            let Ok(sub_idx) = valid_indices.binary_search(&orig_idx) else {
+                continue;
+            };
+            let Some(&rep_idx) = valid_partition.chain_to_rep_idx.get(sub_idx) else {
+                continue;
+            };
+            if !covered_reps.contains(&rep_idx) {
+                covered_reps.push(rep_idx);
+                if covered_reps.len() == unique_count {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[derive(Copy, Clone, Debug)]
+struct MemberCladeCountEntry {
+    anchor: MajorCladeAnchor,
+    direct_member_count: u32,
+    direct_species_count: u32,
+}
+
+#[derive(Default)]
+struct ChainMemberCladeProfile {
+    distinct_taxa_count: usize,
+    total_admitted_members: u32,
+    dominant_clade: Option<MajorCladeAnchor>,
+    has_dominant_member_share: bool,
+    entries: Vec<MemberCladeCountEntry>,
+}
+
+impl ChainMemberCladeProfile {
+    #[inline]
+    fn directional_member_count(&self, target: MajorCladeAnchor) -> u32 {
+        let mut sum = 0u32;
+        for entry in &self.entries {
+            if target.contains_or_equals(entry.anchor) {
+                sum = sum.saturating_add(entry.direct_member_count);
+            }
+        }
+        sum
+    }
+
+    #[inline]
+    fn directional_species_count(&self, target: MajorCladeAnchor) -> u32 {
+        let mut sum = 0u32;
+        for entry in &self.entries {
+            if target.contains_or_equals(entry.anchor) {
+                sum = sum.saturating_add(entry.direct_species_count);
+            }
+        }
+        sum
+    }
+
+    #[inline]
+    fn increment_member(&mut self, anchor: MajorCladeAnchor) {
+        self.total_admitted_members = self.total_admitted_members.saturating_add(1);
+        for entry in &mut self.entries {
+            if entry.anchor.tax_id == anchor.tax_id {
+                entry.direct_member_count = entry.direct_member_count.saturating_add(1);
+                return;
+            }
+        }
+        self.entries.push(MemberCladeCountEntry {
+            anchor,
+            direct_member_count: 1,
+            direct_species_count: 0,
+        });
+    }
+
+    #[inline]
+    fn increment_species(&mut self, anchor: MajorCladeAnchor) {
+        for entry in &mut self.entries {
+            if entry.anchor.tax_id == anchor.tax_id {
+                entry.direct_species_count = entry.direct_species_count.saturating_add(1);
+                return;
+            }
+        }
+        self.entries.push(MemberCladeCountEntry {
+            anchor,
+            direct_member_count: 0,
+            direct_species_count: 1,
+        });
+    }
+
+    fn finalize_dominant_clade(&mut self) {
+        let mut dom: Option<MajorCladeAnchor> = None;
+        let mut dom_direct_members = 0u32;
+        for entry in &self.entries {
+            let better = entry.direct_member_count > dom_direct_members
+                || (entry.direct_member_count == dom_direct_members
+                    && dom.is_none_or(|d| entry.anchor.tax_id.get() < d.tax_id.get()));
+            if better && entry.direct_member_count > 0 {
+                dom = Some(entry.anchor);
+                dom_direct_members = entry.direct_member_count;
+            }
+        }
+        self.dominant_clade = dom;
+        self.has_dominant_member_share = dom.is_some_and(|dom_anchor| {
+            self.total_admitted_members > 0
+                && u64::from(self.directional_member_count(dom_anchor))
+                    .saturating_mul(P1_9_DOMINANT_MEMBER_DEN)
+                    >= u64::from(self.total_admitted_members)
+                        .saturating_mul(P1_9_DOMINANT_MEMBER_NUM)
+        });
+    }
+}
+
+fn build_chain_member_clade_profile(
+    view: &pvault_storage::format::PinnedIndexView<'_>,
+    meta_index: &pvault_storage::metadata::MetadataIndex,
+    pvtax: Option<&pvault_storage::taxonomy::TaxPvtaxView>,
+    hits: &[pvault_query::reader::TransitiveClusterHit],
+    clade_cache: &mut CladeProjectionCache,
+    admitted_taxa_scratch: &mut Vec<TaxId>,
+) -> ChainMemberCladeProfile {
+    admitted_taxa_scratch.clear();
+    let mut profile = ChainMemberCladeProfile::default();
+    let cap = usize::from(DEFAULT_MAX_CLUSTERS.get());
+    let mut seen_cids: Vec<ClusterId> = Vec::with_capacity(hits.len().min(cap));
+
+    for hit in hits.iter().take(cap) {
+        if seen_cids.contains(&hit.cluster_id) {
+            continue;
+        }
+        seen_cids.push(hit.cluster_id);
+        let Some(meta) = view.cluster_meta(hit.cluster_id) else {
+            continue;
+        };
+        for raw_sid in meta.seq_id_range() {
+            let Some(seq_id) = SeqId::new(raw_sid) else {
+                continue;
+            };
+            let Some(raw_tid) = meta_index.species_tax_id_for_seq(seq_id) else {
+                continue;
+            };
+            if let Some(tax) = pvtax {
+                let Some(admitted_tid) = clade_cache.admit_sub_order_profile_taxon(tax, raw_tid)
+                else {
+                    continue;
+                };
+                admitted_taxa_scratch.push(admitted_tid);
+                if let Some(anchor) = clade_cache.resolve_major_clade(tax, admitted_tid) {
+                    profile.increment_member(anchor);
+                }
+            } else if !is_synthetic_or_vector_tax_id(None, raw_tid) {
+                admitted_taxa_scratch.push(raw_tid);
+            }
+        }
+    }
+
+    admitted_taxa_scratch.sort_unstable();
+    admitted_taxa_scratch.dedup();
+    profile.distinct_taxa_count = admitted_taxa_scratch.len();
+    if let Some(tax) = pvtax {
+        for &tid in admitted_taxa_scratch.iter() {
+            if let Some(anchor) = clade_cache.resolve_major_clade(tax, tid) {
+                profile.increment_species(anchor);
+            }
+        }
+        profile.finalize_dominant_clade();
+    }
+    profile
+}
+
+fn find_discordant_member_dominant_chains(profiles: &[ChainMemberCladeProfile]) -> Vec<bool> {
+    let n = profiles.len();
+    let mut discordant = vec![false; n];
+    for a in 0..n {
+        if !profiles[a].has_dominant_member_share {
+            continue;
+        }
+        let Some(dom_a) = profiles[a].dominant_clade else {
+            continue;
+        };
+        for b in (a + 1)..n {
+            if !profiles[b].has_dominant_member_share {
+                continue;
+            }
+            let Some(dom_b) = profiles[b].dominant_clade else {
+                continue;
+            };
+            if !dom_a.is_congruent_with(dom_b) {
+                discordant[a] = true;
+                discordant[b] = true;
+            }
+        }
+    }
+    discordant
+}
+
+impl<S: VaultStorage> crate::AuditSvc<'_, S> {
+    /// Applies the two-stage `P1-9` deep-family clade-breadth and member-weighted cross-clade
+    /// transgenic pairing guard (`INV-P1-9-CLADE-BREADTH-1`) at the single pairing enforcement
+    /// point before either `backup_orthologs` or complex pairing diagnostics execute.
+    pub(crate) fn apply_p1_9_clade_breadth_pairing_guard(
+        self,
+        per_unique_chain_hits: &[&[pvault_query::reader::TransitiveClusterHit]],
+        shared_pdb_assemblies: &[SharedPdbAssemblyDto],
+        valid_indices: &[usize],
+        valid_partition: &crate::sibling_assembly::SubunitEquivalencePartition,
+        pairing: &mut MultimerPairingWithTaxa,
+    ) {
+        if pairing.summary.paired_species_count == 0
+            || pairing.summary.operon_pair_count > 0
+            || per_unique_chain_hits.len() < 2
+            || has_full_unique_subunit_pdb_cocomplex(
+                shared_pdb_assemblies,
+                valid_indices,
+                valid_partition,
+            )
+        {
+            return;
+        }
+
+        let view = self.reader().index_view();
+        let meta_index = self.reader().metadata();
+        let pvtax = meta_index.taxonomy().map(std::sync::Arc::as_ref);
+        let mut clade_cache = CladeProjectionCache::new(pvtax);
+        let mut scratch = Vec::new();
+        let mut profiles = Vec::with_capacity(per_unique_chain_hits.len());
+
+        for &hits in per_unique_chain_hits {
+            let prof = build_chain_member_clade_profile(
+                &view,
+                meta_index,
+                pvtax,
+                hits,
+                &mut clade_cache,
+                &mut scratch,
+            );
+            if prof.distinct_taxa_count < P1_9_MIN_DEEP_CHAIN_TAXA {
+                return;
+            }
+            profiles.push(prof);
+        }
+
+        let had_paired_taxa = !pairing.paired_tax_ids.is_empty();
+        // Stage A: Member-weighted cross-clade transgenic tail rejection when `tax.pvtax` is present.
+        if let Some(tax) = pvtax
+            && had_paired_taxa
+        {
+            let discordant = find_discordant_member_dominant_chains(&profiles);
+            if discordant.iter().any(|&flag| flag) {
+                pairing.paired_tax_ids.retain(|&tid| {
+                    let Some(anc) = clade_cache.resolve_major_clade(tax, tid) else {
+                        return true;
+                    };
+                    for (c_idx, prof) in profiles.iter().enumerate() {
+                        if !discordant[c_idx] {
+                            continue;
+                        }
+                        let Some(dom_c) = prof.dominant_clade else {
+                            continue;
+                        };
+                        if anc.is_congruent_with(dom_c) {
+                            continue;
+                        }
+                        let dir_mem = prof.directional_member_count(anc);
+                        let dir_sp = prof.directional_species_count(anc);
+                        let is_minority_member_tail = u64::from(dir_mem)
+                            .saturating_mul(P1_9_MINORITY_MEMBER_FRACTION_INV)
+                            < u64::from(prof.total_admitted_members);
+                        if is_minority_member_tail && dir_sp <= MAX_DISCORDANT_OUTLIER_CLADE_SPECIES
+                        {
+                            return false;
+                        }
+                    }
+                    true
+                });
+            }
+        }
+
+        // Stage B: Minimum paired-species breadth gate on deep, zero-operon, non-PDB complexes.
+        let surviving = if had_paired_taxa {
+            pairing.paired_tax_ids.len()
+        } else {
+            pairing.summary.paired_species_count
+        };
+        if surviving < P1_9_MIN_DEEP_PAIRED_SPECIES_BREADTH {
+            pairing.paired_tax_ids.clear();
+            pairing.summary.paired_species_count = 0;
+            pairing.summary.operon_pair_count = 0;
+            pairing.summary.max_subset_chains_paired = 0;
+        } else if had_paired_taxa
+            && pairing.paired_tax_ids.len() < pairing.summary.paired_species_count
+        {
+            pairing.summary.paired_species_count = pairing.paired_tax_ids.len();
+        }
+    }
 }
 
 /// Returns `true` when a cofactor label denotes an O2-labile Fe-S cluster that triggers
