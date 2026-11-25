@@ -64,8 +64,9 @@ fn aa_vec(raw: &str) -> Vec<Residue> {
 /// at position 0 without `!termini.has_intact_n_term()` gating!
 fn synthesize_otsa_p31677_474aa() -> String {
     let mut s = String::with_capacity(474);
-    // 1..=16 (16 aa): hydrophilic N-leader (prevents SP detection on full-length 1..=474!)
-    s.push_str("MSRLVVVSNRIAPPDE");
+    // 1..=16 (16 aa): strongly acidic cytosolic N-leader (prevents real Sec/SPI SP detection on
+    // full-length 1..=474 even under long-n-region SignalP-HMM, while keeping 17..=453 intact!)
+    s.push_str("MDDEDDEDDDEDDEDD");
     // 17..=453 (437 aa): PF00982 Glycos_transf_20 core starting with MK + 12-aa h-region + AQA cleavage motif!
     s.push_str("MKKLVVLLAVLLVLAFSGSAQAGGLAVGILGALKAAGGLWFGWSGETGNEDQPLKKVKKG");
     while s.len() < 453 {
