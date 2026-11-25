@@ -1775,12 +1775,25 @@ fn evaluate_cropped_cleavage_and_dssp_cap(
     );
     let mut cropped_cp =
         evaluate_cleavage_and_mature_profile_with_options(cropped_poly, intent, cropped_opts);
+    // INV-AUDIT-CLOSED-LOOP-1 & INV-POLYPEPTIDE-SLICE-TOTALITY-1: evaluate cropped boundary caps
+    // with `PolypeptideSlice::full_length` so Met1-initiated cropped cores match standalone re-audit
+    // while keeping SP provenance strictly lockstep with `cropped_cp`/`cropped_view` (`crop_s0 > 0`
+    // retracts SP re-detection on N-cropped subslices).
+    let cropped_cap_poly = PolypeptideSlice::full_length(cropped_poly.residues());
+    let (cap_sp_override, cap_sp_clamp) = if crop_s0 == 0 {
+        (cropped_opts.sp_override, cropped_opts.predicted_sp_clamp)
+    } else {
+        (
+            pvault_core::biophysics::SignalPeptideOverride::curated_flag(false),
+            pvault_core::biophysics::PredictedSpClampPolicy::Retracted,
+        )
+    };
     let mut cropped_cap = evaluate_target_core_boundary_caps_with_reference_and_sp_clamp(
-        cropped_poly,
+        cropped_cap_poly,
         &cropped_cp,
         evo_meta.centroid_residues,
-        cropped_opts.sp_override,
-        cropped_opts.predicted_sp_clamp,
+        cap_sp_override,
+        cap_sp_clamp,
     );
     if let Some(dssp_ctx) = dssp_boundary_ctx {
         let evidence = dssp_ctx.evaluate_slice_cuts(&DsspSliceBoundarySpec {
@@ -2670,5 +2683,115 @@ mod wave3b_dssp_boundary_tests {
                 .inward_loop_snap_1based,
             None
         );
+    }
+
+    fn make_finalize_meta_with_ref<'a>(
+        centroid_residues: Option<&'a [Residue]>,
+        clade_outcome: &'a CladeEvalOutcome,
+        pross_outcome: &'a RescueTrackOutcome<
+            pvault_3d::ProssRescueMutationDto,
+            ProssRescueAbstention,
+        >,
+        serp_outcome: &'a RescueTrackOutcome<pvault_3d::SerpPatchDto, SerpRescueAbstention>,
+        linker_eval: &'a LinkerEvalOutcome,
+    ) -> ChainEvoFinalizeMeta<'a> {
+        ChainEvoFinalizeMeta {
+            execution_mode: ChainAuditExecutionMode::FullProtein,
+            cleavage_opts: CleavageEvalOptions {
+                sp_override: pvault_core::biophysics::SignalPeptideOverride::curated_with_end(
+                    true, 25,
+                ),
+                ..CleavageEvalOptions::default()
+            },
+            cofactor_pocket_mask: &[],
+            stoichiometry: ComplexStoichiometryKind::Monomer,
+            has_shared_3d_co_complex: false,
+            ortholog_ctx: OrthologComplexContext::MonomerOrHomomer,
+            crop_abstention_reason: None,
+            centroid_residues,
+            clade_profile: None,
+            aligned_query_cols: None,
+            clade_outcome,
+            pross_outcome,
+            serp_outcome,
+            domain_completeness: DomainCompleteness::NotApplicable,
+            linker_eval,
+            raw_non_titratable_cys_masked: 0,
+            cropped_non_titratable_cys_masked: 0,
+            raw_tail_exposed_free_cysteines: &[],
+            raw_tail_buried_free_cysteines_count: 0,
+            liability_motifs: &[],
+            biology: ChainBiologyClass::default(),
+        }
+    }
+
+    #[test]
+    fn post_crop_cap_parity_matches_standalone_full_length_audit_on_gpx4_and_met1_crop() {
+        // Human GPX4 (P36969, 197 aa): N-term 1..=25 (SP/MTS) + mature/cytosolic 26..=197 ending `...HYF`.
+        let gpx4_full = parse_res(concat!(
+            "MSLGRLCRLLKPALLCGALAAPGLAGTMCASRDDWRCARSMHEFSAKDIDGHMVNLDKYR",
+            "GFVCIVTNVASQCGKTEVNYTQLVDLHARYAECGLRILAFPCNQFGKQEPGSNEEIKEFA",
+            "AGYNVKFDMFSKICVNGDDAHPLWKWMKIQPKGKGILGNAIKWNFTKFLIDKNGCVVKRY",
+            "GPMEEPLVIEKDLPHYF"
+        ));
+        assert_eq!(gpx4_full.len(), 197);
+        let raw_slice = PolypeptideSlice::full_length(&gpx4_full);
+        let clade = CladeEvalOutcome::NoCluster;
+        let pross = RescueTrackOutcome::NotRequested;
+        let serp = RescueTrackOutcome::NotRequested;
+        let linker = LinkerEvalOutcome::Unannotated;
+        let meta = make_finalize_meta_with_ref(Some(&gpx4_full), &clade, &pross, &serp, &linker);
+        let (_, post_crop_cap) = evaluate_cropped_cleavage_and_dssp_cap(
+            raw_slice,
+            raw_slice.subslice(25..197).expect("26..=197"),
+            (25, 197),
+            ConstructCompartmentIntent::Cytosolic,
+            &meta,
+            0,
+            None,
+        );
+        let standalone_poly = PolypeptideSlice::full_length(&gpx4_full[25..197]);
+        let standalone_cp = evaluate_cleavage_and_mature_profile_with_options(
+            standalone_poly,
+            ConstructCompartmentIntent::Cytosolic,
+            CleavageEvalOptions::default(),
+        );
+        let standalone_cap = evaluate_target_core_boundary_caps_with_reference_and_sp_clamp(
+            standalone_poly,
+            &standalone_cp,
+            Some(&gpx4_full),
+            pvault_core::biophysics::SignalPeptideOverride::Predicted,
+            pvault_core::biophysics::PredictedSpClampPolicy::Unclamped,
+        );
+        assert!(!post_crop_cap.has_cap_defect() && !standalone_cap.has_cap_defect());
+
+        // Met1-initiated cropped core (`27..=197`, starting `MCAS...`) against an N-extended
+        // reference (`L*26` before `MCAS`): `is_native_met1_initiator` parity prevents false N-cut.
+        let mut ext_ref = parse_res("LLLLLLLLLLLLLLLLLLLLLLLLLL");
+        ext_ref.extend_from_slice(&gpx4_full[26..197]);
+        let met_meta = make_finalize_meta_with_ref(Some(&ext_ref), &clade, &pross, &serp, &linker);
+        let (_, post_met_cap) = evaluate_cropped_cleavage_and_dssp_cap(
+            raw_slice,
+            raw_slice.subslice(26..197).expect("27..=197"),
+            (26, 197),
+            ConstructCompartmentIntent::Cytosolic,
+            &met_meta,
+            0,
+            None,
+        );
+        let standalone_met_poly = PolypeptideSlice::full_length(&gpx4_full[26..197]);
+        let standalone_met_cp = evaluate_cleavage_and_mature_profile_with_options(
+            standalone_met_poly,
+            ConstructCompartmentIntent::Cytosolic,
+            CleavageEvalOptions::default(),
+        );
+        let standalone_met_cap = evaluate_target_core_boundary_caps_with_reference_and_sp_clamp(
+            standalone_met_poly,
+            &standalone_met_cp,
+            Some(&ext_ref),
+            pvault_core::biophysics::SignalPeptideOverride::Predicted,
+            pvault_core::biophysics::PredictedSpClampPolicy::Unclamped,
+        );
+        assert!(!post_met_cap.has_cap_defect() && !standalone_met_cap.has_cap_defect());
     }
 }

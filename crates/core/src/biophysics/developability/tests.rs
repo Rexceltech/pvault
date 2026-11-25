@@ -158,13 +158,25 @@ fn test_coiled_coil_heptad_core_mask_and_inter_domain_linker_audit() {
 
 #[test]
 fn test_terminal_boundary_cap_hydrophobic_overhang() {
-    let seq = parse_seq("LLGSAKRDEQSTNGHIKLMNPQVV");
-    let audit = evaluate_terminal_boundary_caps(full(&seq), 1, u16::try_from(seq.len()).unwrap());
-    assert!(audit.hydrophobic_overhang);
-    assert!(audit.has_cap_defect());
-    let snapped = audit.snapped_span.expect("snapped_span");
-    assert!(snapped.start_1based() > 1);
-    assert!(snapped.end_1based() < u16::try_from(seq.len()).unwrap());
+    // INV-CAP-RETIRE-1D-HYDRO-1: 1D 2-residue bulky-hydrophobic termini no longer emit false
+    // TERMINAL_BOUNDARY_CAP defects, while C-terminal poly-Pro overhangs still fire and snap.
+    let hydro_only = parse_seq("LLGSAKRDEQSTNGHIKLMNPQVV");
+    let hydro_audit = evaluate_terminal_boundary_caps(
+        full(&hydro_only),
+        1,
+        u16::try_from(hydro_only.len()).unwrap(),
+    );
+    assert!(!hydro_audit.hydrophobic_overhang);
+    assert!(!hydro_audit.has_cap_defect());
+
+    let poly_pro = parse_seq("MGSAKRDEQSTNGHIKLMNPQPPPPPP");
+    let pro_len = u16::try_from(poly_pro.len()).unwrap();
+    let pro_audit = evaluate_terminal_boundary_caps(full(&poly_pro), 1, pro_len);
+    assert!(pro_audit.cuts_structured_element);
+    assert!(pro_audit.has_cap_defect());
+    let snapped = pro_audit.snapped_span.expect("snapped_span");
+    assert_eq!(snapped.start_1based(), 1);
+    assert!(snapped.end_1based() < pro_len);
 }
 
 #[test]
@@ -302,7 +314,7 @@ fn test_wave2_canonical_coiled_coil_mask_and_tm_exempt() {
 
 #[test]
 fn test_wave2_boundary_cap_retarget_unsnappable_and_membrane_sp_cleavage() {
-    let seq = parse_seq("LLGSAKRDEQSTNGHIKLMNPQVV");
+    let seq = parse_seq("MGSAKRDEQSTNGHIKLMNPQPPPPPP");
     let seq_len_u16 = u16::try_from(seq.len()).unwrap();
     let mut cap = evaluate_terminal_boundary_caps(full(&seq), 1, seq_len_u16);
     assert!(cap.has_cap_defect());
@@ -317,8 +329,8 @@ fn test_wave2_boundary_cap_retarget_unsnappable_and_membrane_sp_cleavage() {
     );
     assert!(cap.has_actionable_snap(1, seq_len_u16));
 
-    // Unsnappable terminal overhang (all-proline/hydrophobic 14-aa peptide where no clean interior snap exists)
-    let unsnappable = parse_seq("LLLLLLLLLLLLLL");
+    // Unsnappable terminal overhang (all-proline 12-aa peptide at MIN_MATURE_CORE_LEN floor)
+    let unsnappable = parse_seq("PPPPPPPPPPPP");
     let unsnap_len = u16::try_from(unsnappable.len()).unwrap();
     let unsnap_cap = evaluate_terminal_boundary_caps(full(&unsnappable), 1, unsnap_len);
     assert!(unsnap_cap.has_cap_defect());
@@ -374,9 +386,10 @@ fn test_wave5_severity_tier_tm_charged_guard_metalloclusters_and_complex_ph() {
         ConstructPreFlightStatus::Pass
     );
 
-    // Uncropped Met1 full-length sequence ending in native hydrophobic dyad (-LV) passes cap check,
-    // whereas an internal C-terminal crop (1..=N-1 ending in -LV) flags hydrophobic overhang.
-    let wt_full = parse_seq("MGSAKRDEQSTNGHIKLMNPQRLVV");
+    // Uncropped Met1 full-length sequence ending in native hydrophobic dyad (-ALVV) passes cap check,
+    // whereas an internal C-terminal crop cutting through a 4-residue structured run (`A,L,V,V`) flags
+    // `cuts_structured_element`.
+    let wt_full = parse_seq("MGSAKRDEQSTNGHIKLMNPQALVV");
     let wt_len = u16::try_from(wt_full.len()).unwrap();
     let wt_cap = evaluate_terminal_boundary_caps(full(&wt_full), 1, wt_len);
     assert!(
@@ -385,8 +398,8 @@ fn test_wave5_severity_tier_tm_charged_guard_metalloclusters_and_complex_ph() {
     );
     let cropped_cap = evaluate_terminal_boundary_caps(full(&wt_full), 1, wt_len - 1);
     assert!(
-        cropped_cap.has_cap_defect(),
-        "cropped hydrophobic C-terminus must warn"
+        cropped_cap.cuts_structured_element && cropped_cap.has_cap_defect(),
+        "interior structured-run C-terminal cut must warn"
     );
 
     // Buried Rossmann/lumenal beta-strands with >= 2 interior charged residues must not fire TM
@@ -1113,7 +1126,7 @@ fn test_wave_a1_linker_origin_strain_threshold_furin_and_cap_rebase() {
 
 #[test]
 fn test_wave_a1_terminal_cap_rebase_by_offset() {
-    let overhang_seq = parse_seq("VVVDEKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVVV");
+    let overhang_seq = parse_seq("MGSAKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRPPPPPP");
     let mut cap = evaluate_terminal_boundary_caps(
         full(&overhang_seq),
         1,
@@ -1355,15 +1368,15 @@ fn wave3b_dssp_3d_terminal_cuts_preserve_sp_suppress_half_fold_snap_and_rebase()
     use crate::types::SecondaryStructure;
     const INS_HUMAN: &str = "MALWMRLLPLLALLALWGPDPAAAFVNQHLCGSHLVEALYLVCGERGFFYTPKTRREAEDLQVGQVELGGGPGAGSLQPLALEGSLQKRGIVEQCCTSICSLYQLENYCN";
 
-    // 1. Severed half-barrel with 1D hydrophobic overhang at N-term (VV...):
-    //    3D DSSP severed-fold evidence (inward_loop_snap_1based = None) must suppress the
-    //    destructive 1D inward trim and report non-actionable outward-extension guidance.
+    // 1. Severed half-barrel with bulky hydrophobic termini (VV...VV) has zero retired 1D
+    //    hydrophobic_overhang defects; 3D DSSP severed-fold evidence (inward_loop_snap_1based = None)
+    //    reports cuts_structured_element with non-actionable outward-extension guidance.
     let seq = parse_seq("VVTSGDKQNSTGDKQNSTGDKQNSTGDKQNSTGDKQNSTGDKQNVV");
     let prof =
         evaluate_cleavage_and_mature_profile(full(&seq), ConstructCompartmentIntent::Cytosolic);
     let mut cap = evaluate_target_core_boundary_caps(full(&seq), &prof);
-    assert!(cap.hydrophobic_overhang);
-    assert!(cap.has_actionable_snap(1, 46));
+    assert!(!cap.hydrophobic_overhang);
+    assert!(!cap.has_cap_defect());
     cap.apply_dssp_3d_terminal_cuts(DsspTerminalCutEvidence {
         n_cut: Some(DsspTerminusCut {
             element: SecondaryStructure::Sheet,

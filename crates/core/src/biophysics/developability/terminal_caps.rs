@@ -686,19 +686,8 @@ pub fn evaluate_terminal_boundary_caps_with_sp_and_clamp(
         .flatten()
         .filter(|&sp_e| sp_e > 0 && sp_e + MIN_MATURE_CORE_LEN <= e_idx + 1);
 
-    let is_uncropped_full_length_met = s_idx == 0
-        && e_idx + 1 == seq_len
-        && polypeptide.termini().is_both_intact()
-        && residues[0] == Residue::M;
-    let n_hydro_overhang = uncleaved_sp_end.is_some()
-        || (s_idx + 2 < seq_len
-            && residues[s_idx] != Residue::M
-            && is_bulky_hydrophobic(residues[s_idx])
-            && is_bulky_hydrophobic(residues[s_idx + 1]));
-    let c_hydro_overhang = !is_uncropped_full_length_met
-        && e_idx >= 2
-        && is_bulky_hydrophobic(residues[e_idx])
-        && is_bulky_hydrophobic(residues[e_idx - 1]);
+    let n_hydro_overhang = uncleaved_sp_end.is_some();
+    let c_hydro_overhang = false;
     let c_proline_overhang = e_idx >= 5
         && residues[e_idx.saturating_sub(5)..=e_idx]
             .iter()
@@ -883,7 +872,7 @@ pub fn evaluate_target_core_boundary_caps_with_sp_and_clamp(
     // emit a `start > 1` crop action stripping the native SP.
     let native_sp_junction = is_native_secreted_sp_junction(cleavage, core_s0);
     if native_sp_junction {
-        apply_native_secreted_sp_junction_guard(&mut cap, core_slice);
+        apply_native_secreted_sp_junction_guard(&mut cap);
     }
     let n_def = matches!(
         cap.defect_locus,
@@ -921,13 +910,10 @@ pub fn evaluate_target_core_boundary_caps_with_sp_and_clamp(
     cap
 }
 
-/// Clears N-terminal hydrophobic/structured overhang defects on an intact native Signal Peptidase I
+/// Clears N-terminal uncleaved-SP/structured overhang defects on an intact native Signal Peptidase I
 /// cleavage junction (`core_s0 == sp_end`, e.g., Insulin B-chain `F25-V26`), preserving any genuine
 /// C-terminal defect (`P0-5`).
-fn apply_native_secreted_sp_junction_guard(
-    cap: &mut TerminalBoundaryCapAuditDto,
-    core_slice: &[Residue],
-) {
+fn apply_native_secreted_sp_junction_guard(cap: &mut TerminalBoundaryCapAuditDto) {
     let c_def_only = matches!(
         cap.defect_locus,
         TerminalCapDefectLocus::CTerminus | TerminalCapDefectLocus::BothTermini
@@ -937,19 +923,14 @@ fn apply_native_secreted_sp_junction_guard(
     } else {
         TerminalCapDefectLocus::None
     };
+    cap.hydrophobic_overhang = false;
     if c_def_only {
-        let c_hydro = cap.hydrophobic_overhang
-            && core_slice.len() >= 3
-            && is_bulky_hydrophobic(core_slice[core_slice.len() - 1])
-            && is_bulky_hydrophobic(core_slice[core_slice.len() - 2]);
-        cap.hydrophobic_overhang = c_hydro;
         cap.note_kind = classify_terminal_boundary_note_kind(
             false,
             cap.note_kind == TerminalCapNoteKind::CProlineOverhang,
             true,
         );
     } else {
-        cap.hydrophobic_overhang = false;
         cap.cuts_structured_element = false;
         cap.note_kind = TerminalCapNoteKind::None;
     }
@@ -1144,4 +1125,89 @@ pub fn evaluate_target_core_boundary_caps_with_reference_and_sp_clamp(
     cap.eval_end_1based = eval_e_full;
     cap.retarget_snap_bounds(snapped_s_full, snapped_e_full);
     cap
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::biophysics::{
+        CleavageEvalOptions, ConstructCompartmentIntent, PredictedSpClampPolicy,
+        SignalPeptideOverride, evaluate_cleavage_and_mature_profile_with_options,
+    };
+    use crate::types::PolypeptideSlice;
+
+    fn parse_seq(s: &str) -> Vec<Residue> {
+        s.bytes().filter_map(Residue::from_ascii).collect()
+    }
+
+    #[test]
+    fn retired_1d_hydrophobic_overhang_does_not_warn_on_insulin_b_or_gpx4_cropped() {
+        // 1. Mature human Insulin B-chain (`FVNQH...`, N-terminal Phe1-Val2 bulky hydrophobic).
+        let insulin_b = parse_seq("FVNQHLCGSHLVEALYLVCGERGFFYTPKT");
+        let ins_len = u16::try_from(insulin_b.len()).expect("len");
+        let ins_cap =
+            evaluate_terminal_boundary_caps(PolypeptideSlice::full_length(&insulin_b), 1, ins_len);
+        assert!(
+            !ins_cap.hydrophobic_overhang && !ins_cap.has_cap_defect(),
+            "Insulin B N-term Phe1-Val2 must not trigger retired 1D hydrophobic_overhang: {ins_cap:?}"
+        );
+
+        // 2. Human GPX4 cytosolic/cropped core (aa 26..=197, ending in native `...HYF` bulky hydrophobic).
+        let gpx4_26_197 = parse_seq(concat!(
+            "TMCASRDDWRCARSMHEFSAKDIDGHMVNLDKYRGFVCIVTNVASQCGKTEVNYTQLVDL",
+            "HARYAECGLRILAFPCNQFGKQEPGSNEEIKEFAAGYNVKFDMFSKICVNGDDAHPLWKW",
+            "MKIQPKGKGILGNAIKWNFTKFLIDKNGCVVKRYGPMEEPLVIEKDLPHYF"
+        ));
+        let gpx4_len = u16::try_from(gpx4_26_197.len()).expect("len");
+        let gpx4_poly = PolypeptideSlice::full_length(&gpx4_26_197);
+        let gpx4_clv = evaluate_cleavage_and_mature_profile_with_options(
+            gpx4_poly,
+            ConstructCompartmentIntent::Cytosolic,
+            CleavageEvalOptions::default(),
+        );
+        let gpx4_cap = evaluate_target_core_boundary_caps_with_reference_and_sp_clamp(
+            gpx4_poly,
+            &gpx4_clv,
+            None,
+            SignalPeptideOverride::curated_flag(false),
+            PredictedSpClampPolicy::Retracted,
+        );
+        assert!(
+            !gpx4_cap.hydrophobic_overhang && !gpx4_cap.has_cap_defect(),
+            "GPX4 26..197 ending in ...HYF must not trigger retired 1D hydrophobic_overhang: {gpx4_cap:?}"
+        );
+        assert!(!gpx4_cap.has_actionable_snap(1, gpx4_len));
+    }
+
+    #[test]
+    fn c_proline_overhang_uncleaved_sp_and_3d_dssp_cuts_still_fire() {
+        // 1. C-terminal poly-Proline overhang (>= 4 Pro in last 6 aa) still fires.
+        let poly_p = parse_seq("MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGPPPPPP");
+        let pp_len = u16::try_from(poly_p.len()).expect("len");
+        let pp_cap =
+            evaluate_terminal_boundary_caps(PolypeptideSlice::full_length(&poly_p), 1, pp_len);
+        assert!(pp_cap.cuts_structured_element && pp_cap.has_cap_defect());
+        assert!(pp_cap.has_actionable_snap(1, pp_len));
+
+        // 2. 3D Kabsch-Sander DSSP severed secondary-structure element still fires.
+        let mut dssp_cap = TerminalBoundaryCapAuditDto::default();
+        dssp_cap.apply_dssp_3d_terminal_cuts(DsspTerminalCutEvidence {
+            n_cut: None,
+            c_cut: Some(DsspTerminusCut {
+                element: SecondaryStructure::Helix,
+                construct_pos_1based: 40,
+                inward_loop_snap_1based: None,
+            }),
+            eval_start_1based: 1,
+            eval_end_1based: 40,
+            full_seq_len: 40,
+        });
+        assert!(dssp_cap.cuts_structured_element && dssp_cap.has_cap_defect());
+        assert!(
+            dssp_cap
+                .boundary_note
+                .as_deref()
+                .is_some_and(|n| n.contains("α-helix"))
+        );
+    }
 }

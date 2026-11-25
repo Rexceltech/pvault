@@ -14,8 +14,14 @@
 //!    `P1'`/`P2'`, and hydrophobic/reactive-Cys C-terminal plugs, recording excised terminal
 //!    signaling motifs in `SolubleCoreCropDto::removed_functional_motifs`.
 
-use super::chain_eval::outcomes::{CropAbstentionReason, CropDecision, CropReason};
+use super::chain_eval::outcomes::{
+    CropAbstentionReason, CropDecision, CropReason, DomainCompleteness,
+};
 use super::chain_eval::{ChainTopologyClass, PrecomputedChainSpine};
+use super::domak_3d::{
+    Domak3dInput, evaluate_construct_domain_completeness_domak_3d,
+    evaluate_domain_completeness_domak_3d,
+};
 use super::linkers_orthologs::LabeledDomainSpan;
 use super::projection::AtomConstructProjection;
 use pvault_3d::{
@@ -28,6 +34,7 @@ use pvault_core::biophysics::{
     TopologySpanDto, TopologySpanKind, best_hessa_window_dg_kcal_overlapping,
     classify_ecoli_exposed_n_terminus, classify_eukaryotic_exposed_n_terminus,
     evaluate_cleavage_and_mature_profile_with_options, evaluate_membrane_n_term_topology_evidence,
+    span_bisects_intact_domain_anchor,
 };
 use pvault_core::types::{
     CentroidCol0, ConstructPos1, ConstructSpan1, PolypeptideSlice, Residue, SecondaryStructure,
@@ -600,6 +607,15 @@ const NON_GLOBULAR_STRICT_LR_CONTACT_FLOOR: f64 = 0.05;
 /// Lobanov et al. (2008) Flory compactness ceiling (`R_g / N^(1/3)`) separating globular proteins
 /// (`~2.2--2.8 Å`) from extended single helices and unfolded IDPs.
 const NON_GLOBULAR_FLORY_RG_RATIO_MIN: f64 = 3.5;
+/// Minimal 3D gyration principal semi-axis (`sigma_3 = sqrt(lambda_3) < 1.45 Å`) and flatness
+/// ratio (`sqrt(lambda_3 / lambda_1) < 0.14`) separating single-layer planar cross-β amyloid
+/// fibril protomers (bounded by the 4.75 Å cross-β inter-rung repeat -> `sigma_3 ~ 0.5--1.2 Å`)
+/// from genuine 3D folds including compact 2-helix antiparallel α-hairpins (ideal α-helix `C_α`
+/// cylinder radius `R_α = 2.30 Å` -> `sigma_3 >= R_α / sqrt(2) = 1.626 Å`; `Lobanov et al., 2008`,
+/// `INV-3D-FIBRIL-PLANARITY-1`).
+const NON_GLOBULAR_MIN_SEMI_AXIS_A: f64 = 1.45;
+const NON_GLOBULAR_MIN_FLATNESS_RATIO: f64 = 0.14;
+const GYRATION_DEGENERATE_LAMBDA_MAX: f64 = 1e-9;
 
 /// Borrowed primary experimental template + construct projection pair used to preserve
 /// primary cofactor-contact protection and reconciled [`GlobularFoldAuthority`] when a
@@ -747,6 +763,50 @@ fn evaluate_subset_fold_authority(
     }
 
     let n_f = count as f64;
+    let cx = sum_x / n_f;
+    let cy = sum_y / n_f;
+    let cz = sum_z / n_f;
+    let mut g = [[0.0_f64; 3]; 3];
+    for (idx, atom) in atoms0.iter().enumerate() {
+        if !atom.ca.iter().all(|c| c.is_finite()) || !include_atom(idx) {
+            continue;
+        }
+        let dx = f64::from(atom.ca[0]) - cx;
+        let dy = f64::from(atom.ca[1]) - cy;
+        let dz = f64::from(atom.ca[2]) - cz;
+        g[0][0] += dx * dx;
+        g[0][1] += dx * dy;
+        g[0][2] += dx * dz;
+        g[1][1] += dy * dy;
+        g[1][2] += dy * dz;
+        g[2][2] += dz * dz;
+    }
+    let inv_n = 1.0 / n_f;
+    g[0][0] *= inv_n;
+    g[0][1] *= inv_n;
+    g[0][2] *= inv_n;
+    g[1][0] = g[0][1];
+    g[1][1] *= inv_n;
+    g[1][2] *= inv_n;
+    g[2][0] = g[0][2];
+    g[2][1] = g[1][2];
+    g[2][2] *= inv_n;
+
+    // INV-3D-FIBRIL-PLANARITY-1: reject single-layer planar cross-β amyloid fibril rungs and 1D
+    // extended rods BEFORE the `lr_frac >= 0.20` shortcut (planar β-arches pack in-plane at
+    // |i-j| >= 12, d_Ca < 8 Å while remaining ~4.75 Å flat along the fibril axis).
+    let Some([lambda_1, _, lambda_3]) = sym3x3_eigenvalues_desc(g) else {
+        return Some(GlobularFoldAuthority::NonGlobularExtended);
+    };
+    if lambda_1 <= GYRATION_DEGENERATE_LAMBDA_MAX {
+        return Some(GlobularFoldAuthority::NonGlobularExtended);
+    }
+    let sigma_3 = lambda_3.sqrt();
+    let flatness_ratio = (lambda_3 / lambda_1).sqrt();
+    if sigma_3 < NON_GLOBULAR_MIN_SEMI_AXIS_A && flatness_ratio < NON_GLOBULAR_MIN_FLATNESS_RATIO {
+        return Some(GlobularFoldAuthority::NonGlobularExtended);
+    }
+
     let lr_frac = (lr_hits as f64) / n_f;
     if lr_frac < NON_GLOBULAR_STRICT_LR_CONTACT_FLOOR {
         return Some(GlobularFoldAuthority::NonGlobularExtended);
@@ -755,20 +815,7 @@ fn evaluate_subset_fold_authority(
         return Some(GlobularFoldAuthority::GlobularCompact);
     }
 
-    let cx = sum_x / n_f;
-    let cy = sum_y / n_f;
-    let cz = sum_z / n_f;
-    let mut rg_sq_sum = 0.0_f64;
-    for (idx, atom) in atoms0.iter().enumerate() {
-        if !atom.ca.iter().all(|c| c.is_finite()) || !include_atom(idx) {
-            continue;
-        }
-        let dx = f64::from(atom.ca[0]) - cx;
-        let dy = f64::from(atom.ca[1]) - cy;
-        let dz = f64::from(atom.ca[2]) - cz;
-        rg_sq_sum += dx * dx + dy * dy + dz * dz;
-    }
-    let rg = (rg_sq_sum / n_f).sqrt();
+    let rg = (g[0][0] + g[1][1] + g[2][2]).max(0.0).sqrt();
     let rg_flory_ratio = rg / n_f.cbrt();
     Some(if rg_flory_ratio > NON_GLOBULAR_FLORY_RG_RATIO_MIN {
         GlobularFoldAuthority::NonGlobularExtended
@@ -992,36 +1039,28 @@ pub(super) fn resolve_4layer_3d_soluble_core_crop(
         let _ = apply_confirmed_3d_idr_spans(&mut crop, cm);
     }
 
-    // INV-W1B-MULTIPASS-FRAG-3: post-4-layer residual fragment solubility gate for multi-pass TM
-    // proteins (`tm_helices >= 2`) under Cytosolic intent.
-    let tm_span_count = crop
-        .topology_spans
-        .iter()
-        .filter(|s| s.kind == TopologySpanKind::TransmembraneHelix)
-        .count();
-    if input.intent == ConstructCompartmentIntent::Cytosolic
-        && tm_span_count >= 2
-        && crop.crop_applied
-        && !is_multipass_residual_fragment_soluble_core(
-            full_poly,
-            &crop,
-            track_opt,
-            prepared.as_ref().map(|p| p.is_3d_structured.as_slice()),
-        )
-    {
-        reset_rejected_soluble_core_crop(
-            &mut crop,
-            seq_len_u16,
-            "Multi-pass transmembrane residual fragment is not a soluble globular core (requires GRAVY < 0.0, max 19-aa hydropathy < 1.6, and >= 40 aa folded); use Membrane/Detergent intent",
-        );
-        abstention_reason = Some(Cow::Borrowed(
-            "Multi-pass transmembrane residual fragment failed soluble-core hydropathy/folding criteria (GRAVY < 0.0, max 19-aa hydropathy < 1.6, >= 40 aa folded); soluble-core cropping abstained — switch to Membrane intent.",
-        ));
-    }
+    enforce_multipass_cytosolic_fragment_guard(
+        input.intent,
+        full_poly,
+        track_opt,
+        prepared.as_ref().map(|p| p.is_3d_structured.as_slice()),
+        &mut crop,
+        &mut abstention_reason,
+    );
 
     if crop.crop_applied && !has_effective_crop(&crop, input.intent) {
         reset_sp_only_non_crop_for_secretory_intent(&mut crop, seq_len_u16);
     }
+
+    enforce_post_crop_domain_and_3d_completeness_guard(
+        &mut crop,
+        &mut abstention_reason,
+        &input.spine.core.anchors,
+        track_opt,
+        residues.len(),
+        seq_len_u16,
+    );
+    enforce_post_crop_all_idr_abstention_guard(&mut crop, &mut abstention_reason, seq_len_u16);
 
     filter_compartment_implausible_removed_motifs(
         &mut crop,
@@ -1034,6 +1073,228 @@ pub(super) fn resolve_4layer_3d_soluble_core_crop(
         crop,
         abstention_reason,
         fold_authority,
+    }
+}
+
+/// Enforces `INV-W1B-MULTIPASS-FRAG-3` post-4-layer residual fragment solubility gating for
+/// multi-pass TM proteins (`tm_helices >= 2`) under `Cytosolic` intent.
+fn enforce_multipass_cytosolic_fragment_guard(
+    intent: ConstructCompartmentIntent,
+    full_poly: PolypeptideSlice<'_>,
+    track_opt: Option<DisorderTemplateTrack<'_>>,
+    is_3d_structured: Option<&[bool]>,
+    crop: &mut SolubleCoreCropDto,
+    abstention_reason: &mut Option<Cow<'static, str>>,
+) {
+    let seq_len_u16 = u16::try_from(full_poly.len()).unwrap_or(u16::MAX);
+    let tm_span_count = crop
+        .topology_spans
+        .iter()
+        .filter(|s| s.kind == TopologySpanKind::TransmembraneHelix)
+        .count();
+    if intent == ConstructCompartmentIntent::Cytosolic
+        && tm_span_count >= 2
+        && crop.crop_applied
+        && !is_multipass_residual_fragment_soluble_core(
+            full_poly,
+            crop,
+            track_opt,
+            is_3d_structured,
+        )
+    {
+        reset_rejected_soluble_core_crop(
+            crop,
+            seq_len_u16,
+            "Multi-pass transmembrane residual fragment is not a soluble globular core (requires GRAVY < 0.0, max 19-aa hydropathy < 1.6, and >= 40 aa folded); use Membrane/Detergent intent",
+        );
+        *abstention_reason = Some(Cow::Borrowed(
+            "Multi-pass transmembrane residual fragment failed soluble-core hydropathy/folding criteria (GRAVY < 0.0, max 19-aa hydropathy < 1.6, >= 40 aa folded); soluble-core cropping abstained — switch to Membrane intent.",
+        ));
+    }
+}
+
+fn is_exempt_leader_or_tm_pos0(
+    c0: usize,
+    sp_end0: usize,
+    topology_spans: &[TopologySpanDto],
+) -> bool {
+    if c0 < sp_end0 {
+        return true;
+    }
+    topology_spans.iter().any(|sp| {
+        matches!(
+            sp.kind,
+            TopologySpanKind::SignalPeptide | TopologySpanKind::TransmembraneHelix
+        ) && c0 >= usize::from(sp.span.start_1based().saturating_sub(1))
+            && c0 < usize::from(sp.span.end_1based())
+    })
+}
+
+/// Evaluates whether cropping to `rec_span` induces a new Siddiqui & Barton (1995) DOMAK 3D
+/// domain bisection (or increases broken native intra-domain $C_\alpha \le 8.0\text{ \AA}$
+/// contacts) on `p3d_ctx` relative to the uncropped construct (`INV-CROP-DOMAIN-GUARD-1`).
+///
+/// Intentionally excised `SignalPeptide` and `TransmembraneHelix` spans are exempt from being
+/// counted as missing globular-domain core atoms, whereas excised non-SP/non-TM globular
+/// residues (such as a bisected CYP3A4 P450 half-domain) are flagged by DOMAK.
+fn template_crop_induces_domak_truncation(
+    p3d_ctx: &pvault_query::service::discovery::PrecomputedCluster3d,
+    proj: &AtomConstructProjection,
+    rec_span: ConstructSpan1,
+    crop: &SolubleCoreCropDto,
+    seq_len: usize,
+) -> bool {
+    let rec_s0 = usize::from(rec_span.start_1based().saturating_sub(1)).min(seq_len);
+    let rec_e0 = usize::from(rec_span.end_1based()).min(seq_len);
+    if rec_s0 >= rec_e0 || p3d_ctx.atoms0.is_empty() {
+        return false;
+    }
+    let sp_end0 = usize::from(
+        crop.signal_peptide_cleavage_pos
+            .map_or(0, ConstructPos1::get),
+    );
+    let cropped_atom_to_construct: Vec<Option<pvault_core::types::ConstructPos0>> = proj
+        .atom_to_construct
+        .iter()
+        .map(|&opt| {
+            opt.filter(|c0| {
+                let pos0 = c0.as_usize();
+                (pos0 >= rec_s0 && pos0 < rec_e0)
+                    || is_exempt_leader_or_tm_pos0(pos0, sp_end0, &crop.topology_spans)
+            })
+        })
+        .collect();
+    let active_res = p3d_ctx.active_3d_residues();
+    let residues = (active_res.len() == p3d_ctx.atoms0.len()).then_some(active_res);
+    let cropped_comp = evaluate_domain_completeness_domak_3d(&Domak3dInput {
+        atoms: &p3d_ctx.atoms0,
+        residues,
+        quality: p3d_ctx.quality_track(),
+        gap_runs: &p3d_ctx.resolved_3d.ensemble.state0.gap_runs,
+        atom_to_construct: &cropped_atom_to_construct,
+        construct_len: seq_len,
+    });
+    let DomainCompleteness::TruncatedFold {
+        broken_native_contacts: cropped_broken,
+        ..
+    } = cropped_comp
+    else {
+        return false;
+    };
+    let baseline_comp = evaluate_construct_domain_completeness_domak_3d(p3d_ctx, proj, seq_len);
+    match baseline_comp {
+        DomainCompleteness::TruncatedFold {
+            broken_native_contacts: base_broken,
+            ..
+        } => cropped_broken > base_broken,
+        _ => true,
+    }
+}
+
+fn crop_induces_domak_3d_domain_truncation(
+    track: DisorderTemplateTrack<'_>,
+    rec_span: ConstructSpan1,
+    crop: &SolubleCoreCropDto,
+    seq_len: usize,
+) -> bool {
+    if template_crop_induces_domak_truncation(
+        track.disorder_p3d,
+        track.disorder_proj,
+        rec_span,
+        crop,
+        seq_len,
+    ) {
+        return true;
+    }
+    if let Some(primary) = track.primary_for_reconcile
+        && template_crop_induces_domak_truncation(
+            primary.p3d_ctx,
+            primary.proj,
+            rec_span,
+            crop,
+            seq_len,
+        )
+    {
+        return true;
+    }
+    false
+}
+
+/// Authoritative post-crop intact-domain bisection (`>= 20 aa`) and 3D DOMAK intra-domain
+/// $C_\alpha$ contact completeness guard (`INV-CROP-DOMAIN-GUARD-1`).
+fn enforce_post_crop_domain_and_3d_completeness_guard(
+    crop: &mut SolubleCoreCropDto,
+    abstention_reason: &mut Option<Cow<'static, str>>,
+    anchors: &[ProtectedCoreAnchor],
+    track_opt: Option<DisorderTemplateTrack<'_>>,
+    seq_len: usize,
+    seq_len_u16: u16,
+) {
+    if !crop.crop_applied {
+        return;
+    }
+    let Some(rec_span) = crop.recommended_span else {
+        return;
+    };
+    let sp_end = crop
+        .signal_peptide_cleavage_pos
+        .map_or(0, ConstructPos1::get);
+    let bisects_anchor = span_bisects_intact_domain_anchor(
+        rec_span.start_1based(),
+        rec_span.end_1based(),
+        anchors,
+        seq_len_u16,
+        sp_end,
+    );
+    let induces_3d_truncation = !bisects_anchor
+        && track_opt.is_some_and(|track| {
+            crop_induces_domak_3d_domain_truncation(track, rec_span, crop, seq_len)
+        });
+    if bisects_anchor || induces_3d_truncation {
+        reset_rejected_soluble_core_crop(
+            crop,
+            seq_len_u16,
+            "Candidate soluble-core crop would bisect an intact globular domain (>= 20 aa or 3D DOMAK core contacts); auto-cropping abstained",
+        );
+        *abstention_reason = Some(Cow::Borrowed(
+            "Candidate soluble-core crop would bisect an intact globular domain (>= 20 aa or 3D intra-domain Cα contacts); soluble-core cropping abstained to preserve domain fold integrity.",
+        ));
+    }
+}
+
+/// Authoritative post-3D all-IDR abstention guard (`INV-CROP-ALL-IDR-ABSTAIN-1`, aligned with
+/// `coherence.rs` Rule 11 `CropLeavesAllIdr`).
+fn enforce_post_crop_all_idr_abstention_guard(
+    crop: &mut SolubleCoreCropDto,
+    abstention_reason: &mut Option<Cow<'static, str>>,
+    seq_len_u16: u16,
+) {
+    if !crop.crop_applied {
+        return;
+    }
+    let Some(rec_span) = crop.recommended_span else {
+        return;
+    };
+    if crop.idr_covered_residues_in_span(rec_span) < rec_span.len_u16() {
+        return;
+    }
+    let whole_chain_all_idr = crop.max_idr_span_len() >= seq_len_u16;
+    let is_sp_only = matches!(
+        CropDecision::from_crop_dto(crop, None),
+        CropDecision::Recommended {
+            reason: CropReason::SignalPeptideOnly,
+            ..
+        }
+    );
+    if whole_chain_all_idr || !is_sp_only {
+        reset_rejected_soluble_core_crop(
+            crop,
+            seq_len_u16,
+            "Candidate cropped span remains 100% intrinsically disordered with zero surviving globular core; soluble-core cropping abstained",
+        );
+        *abstention_reason = Some(Cow::Borrowed(
+            "Candidate cropped span remains 100% intrinsically disordered with zero surviving globular folded core; soluble-core cropping abstained.",
+        ));
     }
 }
 
@@ -1129,6 +1390,21 @@ fn evaluate_4layer_3d_crop_with_template(
     }
 
     let masks = build_4layer_anchor_masks(input, crop, track, disorder_ctx, win);
+    // Require a genuine non-MSA structural folded core (>= MIN_FOLDED_CORE_AA) before trimming:
+    // `ANCHOR_MSA_ISLAND` serves strictly as a halt/veto anchor on folded proteins and can never
+    // seed a crop on a 100%-IDR chain (e.g., Tau conserved microtubule-binding repeats).
+    if find_anchored_core_bounds_with_mask(
+        &masks.layer_bits,
+        ANCHOR_NON_MSA_MASK,
+        win.bio_s0,
+        win.bio_e0,
+    )
+    .is_none()
+    {
+        return (!effective_crop && win.has_1d_terminal_idr()).then_some(Cow::Borrowed(
+            "3D model lacks a >= 30 aa structured folded core; terminal IDR auto-cropping abstained.",
+        ));
+    }
     let Some((first_anchor0, last_anchor0)) = find_anchored_core_bounds_with_mask(
         &masks.layer_bits,
         ANCHOR_ANY_MASK,
@@ -1319,11 +1595,11 @@ fn build_4layer_anchor_masks(
             proj,
             &mut folded_3d_bool,
         );
+        proj.project_atom_mask_to_construct(
+            pvault_core::types::FrameMaskRef::new(&disorder_ctx.lr_atom_mask),
+            &mut folded_3d_bool,
+        );
     }
-    proj.project_atom_mask_to_construct(
-        pvault_core::types::FrameMaskRef::new(&disorder_ctx.lr_atom_mask),
-        &mut folded_3d_bool,
-    );
     for (dst, &is_folded) in layer_bits
         .iter_mut()
         .zip(folded_3d_bool.as_bool_slice().iter())
@@ -1600,6 +1876,9 @@ fn mark_cofactor_topology_and_interface_anchors(
 ) {
     let seq_len = layer_bits.len();
     for anchor in &input.spine.core.anchors {
+        if !anchor.kind.is_compact_core_anchor() {
+            continue;
+        }
         let s0 = usize::from(anchor.core_start_pos().saturating_sub(1)).min(seq_len);
         let e0 = usize::from(anchor.core_end_pos()).min(seq_len);
         for slot in &mut layer_bits[s0..e0] {
@@ -2026,25 +2305,27 @@ fn build_3d_structured_mask_with_ctx(
     }
     let quality = p3d_ctx.quality_track();
 
-    if !matches!(quality, PerResidue3dQuality::Unannotated)
-        && disorder_ctx.fold_authority == GlobularFoldAuthority::GlobularCompact
-    {
-        mark_globular_structured_atom_runs(
-            atoms0.len(),
-            quality,
-            disorder_ctx.exp_z.as_deref(),
-            proj,
+    if disorder_ctx.fold_authority == GlobularFoldAuthority::GlobularCompact {
+        if !matches!(quality, PerResidue3dQuality::Unannotated) {
+            mark_globular_structured_atom_runs(
+                atoms0.len(),
+                quality,
+                disorder_ctx.exp_z.as_deref(),
+                proj,
+                &mut is_3d_structured_mask,
+            );
+        }
+        proj.project_atom_mask_to_construct(
+            pvault_core::types::FrameMaskRef::new(&disorder_ctx.lr_atom_mask),
             &mut is_3d_structured_mask,
         );
     }
-
-    proj.project_atom_mask_to_construct(
-        pvault_core::types::FrameMaskRef::new(&disorder_ctx.lr_atom_mask),
-        &mut is_3d_structured_mask,
-    );
     let mut is_3d_structured = is_3d_structured_mask.into_vec();
 
     for anchor in corroborated_3d_anchors {
+        if !anchor.kind.is_compact_core_anchor() {
+            continue;
+        }
         let s0 = usize::from(anchor.core_start_pos().saturating_sub(1)).min(seq_len);
         let e0 = usize::from(anchor.core_end_pos()).min(seq_len);
         for (q_idx, slot) in is_3d_structured.iter_mut().enumerate().take(e0).skip(s0) {
@@ -2182,6 +2463,9 @@ fn build_3d_disorder_anchor_exclude_mask(
         }
     }
     for anchor in corroborated_3d_anchors {
+        if !anchor.kind.is_compact_core_anchor() {
+            continue;
+        }
         let s0 = usize::from(anchor.core_start_pos().saturating_sub(1)).min(seq_len);
         let e0 = usize::from(anchor.core_end_pos()).min(seq_len);
         if e0 > s0 {
@@ -2404,6 +2688,12 @@ fn build_confirmed_3d_disorder_mask(input: &Confirmed3dDisorderInput<'_>) -> Vec
         seq_len,
     );
 
+    // Unified single-source-of-truth fold-authority gate on `lr_atom_mask`: in-plane contacts of
+    // a `NonGlobularExtended` planar amyloid fibril cannot suppress `Confirmed3d` disorder spans.
+    let has_globular_lr_contact = |a_idx: usize| -> bool {
+        !is_non_globular && lr_atom_mask.get(a_idx).copied().unwrap_or(false)
+    };
+
     match quality {
         PerResidue3dQuality::PredictedPlddt(plddts) => {
             for (q_idx, opt_a) in proj.construct_to_atom.iter().enumerate().take(seq_len) {
@@ -2413,7 +2703,7 @@ fn build_confirmed_3d_disorder_mask(input: &Confirmed3dDisorderInput<'_>) -> Vec
                 if let Some(a0) = *opt_a
                     && let a_idx = a0.as_usize()
                     && plddts.get(a_idx).is_some_and(|&p| p < 50)
-                    && !lr_atom_mask.get(a_idx).copied().unwrap_or(false)
+                    && !has_globular_lr_contact(a_idx)
                 {
                     confirmed_mask[q_idx] = true;
                 }
@@ -2427,7 +2717,7 @@ fn build_confirmed_3d_disorder_mask(input: &Confirmed3dDisorderInput<'_>) -> Vec
                 }
                 if let Some(a0) = *opt_a
                     && let a_idx = a0.as_usize()
-                    && !lr_atom_mask.get(a_idx).copied().unwrap_or(false)
+                    && !has_globular_lr_contact(a_idx)
                     && exp_z.get(a_idx).is_some_and(|&z| z > 3.5)
                     && half_bs
                         .get(a_idx)
@@ -2448,9 +2738,9 @@ fn build_confirmed_3d_disorder_mask(input: &Confirmed3dDisorderInput<'_>) -> Vec
     }
 
     // Non-local contact & Flory compactness gate: when a predominantly modeled (>= 70%) 3D chain
-    // fails globular fold authority (e.g., micelle-bound NMR helices such as 1XQ8 alpha-synuclein
-    // or conditional AFDB isolated helices with near-zero tertiary packing), emit Confirmed3d
-    // across non-contacting, non-exempt modeled residues (exempting coiled-coils, TM helices,
+    // fails globular fold authority (e.g., micelle-bound NMR helices such as 1XQ8 alpha-synuclein,
+    // planar cross-β amyloid fibrils such as 5O3L/6A6B, or conditional AFDB isolated helices),
+    // emit Confirmed3d across non-exempt modeled residues (exempting coiled-coils, TM helices,
     // 3D metal/disulfide cores, cofactor pockets, and interchain interfaces).
     if is_non_globular {
         let modeled_in_construct = proj
@@ -2465,7 +2755,7 @@ fn build_confirmed_3d_disorder_mask(input: &Confirmed3dDisorderInput<'_>) -> Vec
                     continue;
                 }
                 if let Some(a0) = *opt_a
-                    && !lr_atom_mask.get(a0.as_usize()).copied().unwrap_or(false)
+                    && !has_globular_lr_contact(a0.as_usize())
                 {
                     confirmed_mask[q_idx] = true;
                 }
@@ -2786,10 +3076,10 @@ fn compute_helix_centroid_and_axis(
     Some((centroid, [diff[0] / norm, diff[1] / norm, diff[2] / norm]))
 }
 
-/// Exact deterministic $3 \times 3$ symmetric cyclic Jacobi eigensolver returning
-/// `(lambda_max, unit_eigenvector)` for a positive semi-definite orientation tensor
-/// (`INV-W2A-TM-BUNDLE-RESCUE-4`).
-fn principal_eigenvector_sym3x3(mut mat: [[f64; 3]; 3]) -> Option<(f64, [f64; 3])> {
+/// Exact deterministic $3 \times 3$ symmetric cyclic Jacobi diagonalization returning
+/// `(diagonalized_matrix, eigenvector_columns)` shared by TM-bundle spectral alignment
+/// (`INV-W2A-TM-BUNDLE-RESCUE-4`) and gyration-tensor planarity checks (`INV-3D-FIBRIL-PLANARITY-1`).
+fn jacobi_diagonalize_sym3x3(mut mat: [[f64; 3]; 3]) -> ([[f64; 3]; 3], [[f64; 3]; 3]) {
     let mut vecs = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     for _ in 0..15 {
         let mut max_off = 0.0f64;
@@ -2833,14 +3123,38 @@ fn principal_eigenvector_sym3x3(mut mat: [[f64; 3]; 3]) -> Option<(f64, [f64; 3]
             break;
         }
     }
+    (mat, vecs)
+}
+
+/// Returns sorted descending non-negative eigenvalues `[lambda_1, lambda_2, lambda_3]` for a
+/// $3 \times 3$ positive semi-definite symmetric matrix, clamping negative roundoff (`-1e-14`)
+/// to `0.0` before any downstream `.sqrt()` and failing closed (`None`) on non-finite entries.
+fn sym3x3_eigenvalues_desc(mat: [[f64; 3]; 3]) -> Option<[f64; 3]> {
+    let (diag, _) = jacobi_diagonalize_sym3x3(mat);
+    let mut vals = [diag[0][0], diag[1][1], diag[2][2]];
+    for v in &mut vals {
+        if !v.is_finite() {
+            return None;
+        }
+        *v = v.max(0.0);
+    }
+    vals.sort_by(|a, b| b.total_cmp(a));
+    Some(vals)
+}
+
+/// Exact deterministic $3 \times 3$ symmetric cyclic Jacobi eigensolver returning
+/// `(lambda_max, unit_eigenvector)` for a positive semi-definite orientation tensor
+/// (`INV-W2A-TM-BUNDLE-RESCUE-4`).
+fn principal_eigenvector_sym3x3(mat: [[f64; 3]; 3]) -> Option<(f64, [f64; 3])> {
+    let (diag, vecs) = jacobi_diagonalize_sym3x3(mat);
     let mut best_col = 0usize;
-    if mat[1][1] > mat[best_col][best_col] {
+    if diag[1][1] > diag[best_col][best_col] {
         best_col = 1;
     }
-    if mat[2][2] > mat[best_col][best_col] {
+    if diag[2][2] > diag[best_col][best_col] {
         best_col = 2;
     }
-    let lambda = mat[best_col][best_col];
+    let lambda = diag[best_col][best_col];
     let vec = [vecs[0][best_col], vecs[1][best_col], vecs[2][best_col]];
     let norm = (vec[0] * vec[0] + vec[1] * vec[1] + vec[2] * vec[2]).sqrt();
     if !lambda.is_finite() || !norm.is_finite() || norm < 1e-6 {
@@ -3378,6 +3692,239 @@ mod fold_authority_tests {
             ),
             GlobularFoldAuthority::GlobularCompact,
             "Compact 80-aa tertiary fold must retain GlobularCompact authority"
+        );
+    }
+
+    #[test]
+    fn test_planar_cross_beta_amyloid_fibril_classifies_non_globular_despite_in_plane_contacts() {
+        // Synthetic 72-aa planar C-shaped cross-β amyloid protofilament rung (Tau PHF 5O3L-like):
+        // Two anti-parallel arms separated by 6.0 Å in-plane (high |i-j| >= 12, d_Ca < 8.0 Å
+        // contact density >= 0.20) tilted onto an off-axis 2D plane (`z' ~ +-0.6 Å`) to stress
+        // both the planarity gate and PSD Jacobi roundoff clamping.
+        let n = 72usize;
+        let seq = vec![Residue::V; n];
+        let angles = vec![(-120.0 * PI / 180.0, 120.0 * PI / 180.0, PI); n];
+        let mut fibril_atoms = pvault_3d::nerf::synthesize_ideal_backbone(&seq, &angles);
+        // Orthogonal basis for a tilted plane in R^3.
+        let u = [0.6_f32, 0.8_f32, 0.0_f32];
+        let v = [-0.48_f32, 0.36_f32, 0.8_f32];
+        let w = [0.64_f32, -0.48_f32, 0.6_f32];
+        for (i, atom) in fibril_atoms.iter_mut().enumerate() {
+            let (px, py) = if i < 36 {
+                ((i as f32) * 3.2, 0.0_f32)
+            } else {
+                (((71 - i) as f32) * 3.2, 6.0_f32)
+            };
+            let pz = if i % 2 == 0 { 0.4_f32 } else { -0.4_f32 };
+            atom.ca = [
+                px * u[0] + py * v[0] + pz * w[0],
+                px * u[1] + py * v[1] + pz * w[1],
+                px * u[2] + py * v[2] + pz * w[2],
+            ];
+        }
+        let plddts = vec![92u8; n];
+        let q_plddt = PerResidue3dQuality::PredictedPlddt(&plddts);
+        let lr = compute_long_range_ca_contact_mask(&fibril_atoms, &[], q_plddt, 12, 8.0);
+        let lr_hits = lr.iter().filter(|&&b| b).count();
+        assert!(
+            lr_hits * 5 >= n,
+            "fixture must have >= 20% in-plane |i-j|>=12 contacts to test bypass: hits={lr_hits}/{n}"
+        );
+        assert_eq!(
+            classify_3d_globular_fold_authority(&fibril_atoms, q_plddt, None, &lr),
+            GlobularFoldAuthority::NonGlobularExtended,
+            "Planar 2D cross-β amyloid fibril rung must classify NonGlobularExtended even with high in-plane lr_frac"
+        );
+
+        // Exact 0-thickness off-axis plane must clamp Jacobi roundoff cleanly (never NaN fail-open).
+        for (i, atom) in fibril_atoms.iter_mut().enumerate() {
+            let (px, py) = if i < 36 {
+                ((i as f32) * 3.2, 0.0_f32)
+            } else {
+                (((71 - i) as f32) * 3.2, 6.0_f32)
+            };
+            atom.ca = [
+                px * u[0] + py * v[0],
+                px * u[1] + py * v[1],
+                px * u[2] + py * v[2],
+            ];
+        }
+        assert_eq!(
+            classify_3d_globular_fold_authority(&fibril_atoms, q_plddt, None, &lr),
+            GlobularFoldAuthority::NonGlobularExtended,
+            "Exact zero-thickness off-axis 2D plane must fail closed to NonGlobularExtended"
+        );
+    }
+
+    #[test]
+    fn test_post_crop_all_idr_guard_and_domain_bisection_guard() {
+        // 1. All-IDR post-crop guard abstains cleanly on Tau-like 100%-IDR chain.
+        let mut crop = SolubleCoreCropDto {
+            recommended_span: ConstructSpan1::from_raw_1based(244, 372),
+            crop_applied: true,
+            trimmed_n_term_residues: 243,
+            trimmed_c_term_residues: 386,
+            signal_peptide_cleavage_pos: None,
+            topology_spans: vec![TopologySpanDto {
+                kind: TopologySpanKind::LowComplexityIdr,
+                span: ConstructSpan1::from_raw_1based(1, 758).expect("full span"),
+                peak_score: 1.0,
+                provenance: Some(DisorderSpanProvenance::Confirmed3d),
+                oligomer_state: None,
+                heptad_stutters: None,
+            }],
+            rationale: vec!["Trimmed 3D-disordered N-terminal overhang".to_owned()],
+            removed_functional_motifs: Vec::new(),
+        };
+        let mut abs = None;
+        enforce_post_crop_all_idr_abstention_guard(&mut crop, &mut abs, 758);
+        assert!(!crop.crop_applied);
+        assert_eq!(
+            crop.recommended_span,
+            ConstructSpan1::from_raw_1based(1, 758)
+        );
+        assert!(abs.is_some());
+
+        // 2. Post-crop intact PfamPdom bisection guard abstains cleanly on CYP3A4-like 242..=503 crop.
+        let mut cyp_crop = SolubleCoreCropDto {
+            recommended_span: ConstructSpan1::from_raw_1based(242, 503),
+            crop_applied: true,
+            trimmed_n_term_residues: 241,
+            trimmed_c_term_residues: 0,
+            signal_peptide_cleavage_pos: None,
+            topology_spans: Vec::new(),
+            rationale: vec!["Partitioned around internal TM".to_owned()],
+            removed_functional_motifs: Vec::new(),
+        };
+        let mut cyp_abs = None;
+        let anchors = [ProtectedCoreAnchor::pfam_pdom(38, 493, 503)];
+        enforce_post_crop_domain_and_3d_completeness_guard(
+            &mut cyp_crop,
+            &mut cyp_abs,
+            &anchors,
+            None,
+            503,
+            503,
+        );
+        assert!(!cyp_crop.crop_applied);
+        assert_eq!(
+            cyp_crop.recommended_span,
+            ConstructSpan1::from_raw_1based(1, 503)
+        );
+        assert!(cyp_abs.is_some());
+    }
+
+    fn build_compact_lattice_cluster_3d(
+        n: usize,
+    ) -> pvault_query::service::discovery::PrecomputedCluster3d {
+        let seq = vec![Residue::A; n];
+        let angles = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); n];
+        let mut atoms = pvault_3d::nerf::synthesize_ideal_backbone(&seq, &angles);
+        for (idx, atom) in atoms.iter_mut().enumerate() {
+            atom.ca = [
+                ((idx % 4) as f32) * 4.5,
+                (((idx / 4) % 5) as f32) * 4.5,
+                ((idx / 20) as f32) * 4.5,
+            ];
+        }
+        let mut frame0 = pvault_3d::nerf::AnchoredTorsionFrame::from_cartesian(&seq, &atoms, None)
+            .expect("valid frame");
+        frame0.quality_q = vec![92u8; n];
+        let n_u16 = u16::try_from(n).expect("len fits u16");
+        pvault_query::service::discovery::PrecomputedCluster3d {
+            rep_residues: seq.clone(),
+            resolved_3d: pvault_storage::p3d::ResolvedSequenceEnsemble3D {
+                source: pvault_storage::p3d::EnsembleResolutionSource::LinkedStructureVault {
+                    chain_id: pvault_core::types::P3dChainId::new(0).expect("cid"),
+                },
+                structure_source: Some(pvault_core::types::StructureSource::AlphaFold3),
+                license: None,
+                chain_residues: seq,
+                ensemble: pvault_storage::p3d::StoredEnsemble3D {
+                    state0: frame0,
+                    variant_deltas: Vec::new(),
+                },
+                states_3di: None,
+                span: pvault_core::types::CanonicalSpan0::from_raw(0, n_u16),
+                full_chain_len: Some(n_u16),
+                termini: pvault_core::types::SequenceTermini::BOTH_INTACT,
+                ref_segments: Vec::new(),
+                seqres_n_lead: 0,
+                seqres_c_tail: 0,
+                mean_plddt: Some(92),
+                mean_b_factor: None,
+                resolution_angstroms: None,
+                primary_accession: None,
+                secondary_accession: None,
+                bound_cofactors: Vec::new(),
+                cofactor_contact_positions: Vec::new(),
+            },
+            atoms0: atoms,
+        }
+    }
+
+    #[test]
+    fn test_domak_3d_truncation_guard_rejects_half_domain_and_allows_sp_tm_excision() {
+        let n = 160usize;
+        let p3d_ctx = build_compact_lattice_cluster_3d(n);
+        let proj = AtomConstructProjection::identity(n);
+        let empty_crop = SolubleCoreCropDto {
+            recommended_span: ConstructSpan1::from_raw_1based(81, 160),
+            crop_applied: true,
+            trimmed_n_term_residues: 80,
+            trimmed_c_term_residues: 0,
+            signal_peptide_cleavage_pos: None,
+            topology_spans: Vec::new(),
+            rationale: Vec::new(),
+            removed_functional_motifs: Vec::new(),
+        };
+        assert!(
+            template_crop_induces_domak_truncation(
+                &p3d_ctx,
+                &proj,
+                ConstructSpan1::from_raw_1based(81, 160).expect("span"),
+                &empty_crop,
+                n,
+            ),
+            "Half-domain crop (81..=160) severing dense intra-domain 3D Cα contacts must be rejected by DOMAK guard"
+        );
+
+        let sp_tm_crop = SolubleCoreCropDto {
+            recommended_span: ConstructSpan1::from_raw_1based(26, 137),
+            crop_applied: true,
+            trimmed_n_term_residues: 25,
+            trimmed_c_term_residues: 23,
+            signal_peptide_cleavage_pos: ConstructPos1::new(25),
+            topology_spans: vec![
+                TopologySpanDto {
+                    kind: TopologySpanKind::SignalPeptide,
+                    span: ConstructSpan1::from_raw_1based(1, 25).expect("sp"),
+                    peak_score: 0.9,
+                    provenance: None,
+                    oligomer_state: None,
+                    heptad_stutters: None,
+                },
+                TopologySpanDto {
+                    kind: TopologySpanKind::TransmembraneHelix,
+                    span: ConstructSpan1::from_raw_1based(138, 160).expect("tm"),
+                    peak_score: 2.5,
+                    provenance: None,
+                    oligomer_state: None,
+                    heptad_stutters: None,
+                },
+            ],
+            rationale: Vec::new(),
+            removed_functional_motifs: Vec::new(),
+        };
+        assert!(
+            !template_crop_induces_domak_truncation(
+                &p3d_ctx,
+                &proj,
+                ConstructSpan1::from_raw_1based(26, 137).expect("span"),
+                &sp_tm_crop,
+                n,
+            ),
+            "Intentional SignalPeptide + TransmembraneHelix excision (26..=137) must NOT trigger DOMAK globular-domain truncation"
         );
     }
 }

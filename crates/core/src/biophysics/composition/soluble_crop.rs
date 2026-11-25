@@ -131,6 +131,24 @@ impl SolubleCoreCropDto {
         merged
     }
 
+    /// Returns the exact count of residues inside `target` covered by
+    /// [`Self::contiguous_idr_union_spans`] (`INV-CROP-ALL-IDR-ABSTAIN-1`).
+    #[must_use]
+    pub fn idr_covered_residues_in_span(&self, target: ConstructSpan1) -> u16 {
+        let t_start = target.start_1based();
+        let t_end = target.end_1based();
+        let mut covered = 0u16;
+        for sp in self.contiguous_idr_union_spans() {
+            let ov_start = t_start.max(sp.start_1based());
+            let ov_end = t_end.min(sp.end_1based());
+            if ov_start <= ov_end {
+                let ov_len = ov_end.saturating_sub(ov_start).saturating_add(1);
+                covered = covered.saturating_add(ov_len);
+            }
+        }
+        covered
+    }
+
     /// Returns the maximum length (in residues) over the contiguous union of all `LowComplexityIdr`
     /// topology spans across both provenances bridging `<= 3 aa` gaps (`INV-IDR-PROPENSITY-SEPARATION-1`).
     #[inline]
@@ -392,10 +410,89 @@ pub enum CoreAnchorKind {
     /// terminal IDR cropping without fabricating a structural metal-coordination rationale
     /// (`INV-P2-2-METAL-ANCHOR-TRUTHFULNESS`).
     PutativePocketAnchor = 5,
+    /// Intact Pfam `.pdom` domain envelope (`[start_pos, end_pos]`) guarded strictly against
+    /// mid-domain TM partitioning and crop bisection (`INV-CROP-DOMAIN-GUARD-1`, `INV-W1B-SP-CLAMP-1`).
+    PfamPdom = 6,
+    /// Intact 3D-folded globular domain envelope (`[start_pos, end_pos]`) guarded strictly against
+    /// mid-domain TM partitioning and crop bisection (`INV-CROP-DOMAIN-GUARD-1`).
+    Fold3dDomain = 7,
 }
 
 const _: () = assert!(core::mem::size_of::<CoreAnchorKind>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<CoreAnchorKind>>() == 1);
+
+impl CoreAnchorKind {
+    /// Returns `true` iff this anchor kind represents an intact globular/Pfam domain envelope
+    /// enforced by [`span_bisects_intact_domain_anchor`] (`INV-CROP-DOMAIN-GUARD-1`).
+    #[inline]
+    #[must_use]
+    pub const fn is_domain_bisection_guard(self) -> bool {
+        matches!(
+            self,
+            Self::PfamPdom | Self::Fold3dDomain | Self::Folded3dCore
+        )
+    }
+
+    /// Returns `true` iff this anchor kind is a compact structural core anchor (`CoiledCoil`,
+    /// `MetalCluster`, `DisulfideBridge`, `Folded3dCore`, `PutativePocketAnchor`) rather than a
+    /// broad domain-bisection guard envelope (`PfamPdom`, `Fold3dDomain`).
+    #[inline]
+    #[must_use]
+    pub const fn is_compact_core_anchor(self) -> bool {
+        !matches!(self, Self::PfamPdom | Self::Fold3dDomain)
+    }
+}
+
+/// Minimum excised domain residues (`>= 20 aa`) on a trimmed terminus for a soluble-core crop to
+/// constitute an illegal domain bisection (`INV-CROP-DOMAIN-GUARD-1`, matching `coherence.rs`
+/// Rule 10 `CropBisectsIntactDomain`).
+pub const CROP_DOMAIN_BISECTION_MIN_EXCISED_AA: u16 = 20;
+
+/// Returns `true` iff retaining `[rec_start..=rec_end]` overlaps an intact domain-guard anchor
+/// (`PfamPdom`, `Fold3dDomain`, or `Folded3dCore`) and excises `>= 20 aa` on either terminus,
+/// honoring `INV-W1B-SP-CLAMP-1` for whole-precursor `[1..=seq_len]` `PfamPdom` envelopes.
+///
+/// Disjoint excluded domains (removed intact) are permitted.
+#[must_use]
+pub fn span_bisects_intact_domain_anchor(
+    rec_start: u16,
+    rec_end: u16,
+    anchors: &[ProtectedCoreAnchor],
+    seq_len: u16,
+    sp_end: u16,
+) -> bool {
+    if rec_start > rec_end {
+        return false;
+    }
+    for anchor in anchors {
+        if !anchor.kind.is_domain_bisection_guard() {
+            continue;
+        }
+        let dom_start = anchor.core_start_pos();
+        let dom_end = anchor.core_end_pos();
+        let is_whole_precursor_pdom =
+            anchor.kind == CoreAnchorKind::PfamPdom && dom_start == 1 && dom_end >= seq_len;
+        let effective_dom_start = if is_whole_precursor_pdom && sp_end > 0 {
+            sp_end.saturating_add(1)
+        } else {
+            dom_start
+        };
+        if effective_dom_start > dom_end {
+            continue;
+        }
+        if rec_end < effective_dom_start || rec_start > dom_end {
+            continue;
+        }
+        let excised_n = rec_start.saturating_sub(effective_dom_start);
+        let excised_c = dom_end.saturating_sub(rec_end);
+        if excised_n >= CROP_DOMAIN_BISECTION_MIN_EXCISED_AA
+            || excised_c >= CROP_DOMAIN_BISECTION_MIN_EXCISED_AA
+        {
+            return true;
+        }
+    }
+    false
+}
 
 /// 1-based inclusive `[start_pos, end_pos]` structural core anchor protected from terminal IDR cropping
 /// (`INV-WAVE4-CORE-ANCHOR-UNION-1`).
@@ -474,6 +571,22 @@ impl ProtectedCoreAnchor {
     #[must_use]
     pub const fn disulfide_bridge(res_i: u16, res_j: u16, seq_len: u16) -> Self {
         Self::expanded(CoreAnchorKind::DisulfideBridge, res_i, res_j, 2, seq_len)
+    }
+
+    /// Marks an intact Pfam `.pdom` domain envelope `[start_pos, end_pos]` with a `0-aa` cap
+    /// strictly for domain-bisection guarding (`INV-CROP-DOMAIN-GUARD-1`, `INV-W1B-SP-CLAMP-1`).
+    #[inline]
+    #[must_use]
+    pub const fn pfam_pdom(start_pos: u16, end_pos: u16, seq_len: u16) -> Self {
+        Self::expanded(CoreAnchorKind::PfamPdom, start_pos, end_pos, 0, seq_len)
+    }
+
+    /// Marks an intact 3D-folded globular domain envelope `[start_pos, end_pos]` with a `0-aa` cap
+    /// strictly for domain-bisection guarding (`INV-CROP-DOMAIN-GUARD-1`).
+    #[inline]
+    #[must_use]
+    pub const fn fold_3d_domain(start_pos: u16, end_pos: u16, seq_len: u16) -> Self {
+        Self::expanded(CoreAnchorKind::Fold3dDomain, start_pos, end_pos, 0, seq_len)
     }
 
     /// Returns the un-padded 1-based start residue of the underlying structural anchor core.
@@ -666,11 +779,22 @@ fn has_tm_in_range(topology_spans: &[TopologySpanDto], lo: u16, hi: u16) -> bool
         .any(|s| s.kind == TopologySpanKind::TransmembraneHelix && s.span.overlaps(range))
 }
 
+/// Borrowed unfiltered intact-domain guard context passed into [`CoreCropWindowState`]
+/// (`INV-CROP-DOMAIN-GUARD-1`, `INV-W1B-SP-CLAMP-1`).
+#[derive(Copy, Clone)]
+struct DomainGuardCtx<'a> {
+    explicit_anchors: &'a [ProtectedCoreAnchor],
+    seq_len: u16,
+    sp_end: u16,
+}
+
 /// Cohesive mutable crop state machine encapsulating segment bounds, active crop bounds,
-/// and human-readable rationale during N/C-terminal overhang trimming and internal TM partitioning.
+/// intact-domain bisection guards, and human-readable rationale during N/C-terminal overhang
+/// trimming and internal TM partitioning.
 struct CoreCropWindowState<'a> {
     topology_spans: &'a [TopologySpanDto],
     soluble_anchors: &'a [ProtectedCoreAnchor],
+    domain_guard: DomainGuardCtx<'a>,
     seg_bounds: ResidueSpan1Based,
     crop_bounds: ResidueSpan1Based,
     preserve_tm_helices: bool,
@@ -686,6 +810,7 @@ impl<'a> CoreCropWindowState<'a> {
     fn new(
         topology_spans: &'a [TopologySpanDto],
         soluble_anchors: &'a [ProtectedCoreAnchor],
+        domain_guard: DomainGuardCtx<'a>,
         initial_bounds: ResidueSpan1Based,
         preserve_tm_helices: bool,
         has_curated_sp: bool,
@@ -693,12 +818,24 @@ impl<'a> CoreCropWindowState<'a> {
         Self {
             topology_spans,
             soluble_anchors,
+            domain_guard,
             seg_bounds: initial_bounds,
             crop_bounds: initial_bounds,
             preserve_tm_helices,
             has_curated_sp,
             rationale: Vec::new(),
         }
+    }
+
+    #[inline]
+    fn bisects_intact_domain(&self, bounds: ResidueSpan1Based) -> bool {
+        span_bisects_intact_domain_anchor(
+            bounds.start_pos,
+            bounds.end_pos,
+            self.domain_guard.explicit_anchors,
+            self.domain_guard.seq_len,
+            self.domain_guard.sp_end,
+        )
     }
 
     fn preserve_core_anchor_boundaries(&mut self) {
@@ -818,12 +955,9 @@ impl<'a> CoreCropWindowState<'a> {
                 break;
             }
             let cand_start = trim_end.saturating_add(1);
-            if self
-                .crop_bounds
-                .end_pos
-                .saturating_sub(cand_start)
-                .saturating_add(1)
-                >= Self::MIN_FOLDED_CORE_LEN
+            let cand_bounds = ResidueSpan1Based::new(cand_start, self.crop_bounds.end_pos);
+            if cand_bounds.len() >= Self::MIN_FOLDED_CORE_LEN
+                && !self.bisects_intact_domain(cand_bounds)
             {
                 self.rationale.push(format!(
                     "Trimmed N-terminal transmembrane anchor (aa {trim_from}..{trim_end})"
@@ -851,10 +985,9 @@ impl<'a> CoreCropWindowState<'a> {
                 break;
             }
             let cand_end = trim_start.saturating_sub(1);
-            if cand_end
-                .saturating_sub(self.crop_bounds.start_pos)
-                .saturating_add(1)
-                >= Self::MIN_FOLDED_CORE_LEN
+            let cand_bounds = ResidueSpan1Based::new(self.crop_bounds.start_pos, cand_end);
+            if cand_bounds.len() >= Self::MIN_FOLDED_CORE_LEN
+                && !self.bisects_intact_domain(cand_bounds)
             {
                 self.rationale.push(format!(
                     "Trimmed C-terminal transmembrane anchor (aa {trim_start}..{trim_to})"
@@ -929,13 +1062,16 @@ impl<'a> CoreCropWindowState<'a> {
         let mut sub_state = Self::new(
             self.topology_spans,
             self.soluble_anchors,
+            self.domain_guard,
             seg,
             false,
             self.has_curated_sp,
         );
         sub_state.apply_terminal_core_trims(TmCropPolicy::ExciseTmForSolubleCore);
         let trimmed_len = sub_state.crop_bounds.len();
-        if trimmed_len < Self::MIN_PARTITIONED_ECTODOMAIN_LEN {
+        if trimmed_len < Self::MIN_PARTITIONED_ECTODOMAIN_LEN
+            || self.bisects_intact_domain(sub_state.crop_bounds)
+        {
             return None;
         }
         let ordered_len = self.non_idr_residue_count(sub_state.crop_bounds);
@@ -1049,22 +1185,28 @@ impl<'a> CoreCropWindowState<'a> {
         }
 
         let mut best_seg: Option<((u16, u16), ResidueSpan1Based, Vec<String>)> = None;
-        for seg in segments {
-            if let Some((rank_key, bounds, rat)) = self.evaluate_partition_segment(seg)
-                && best_seg
+        let mut any_rejected_for_domain_bisection = false;
+        for &seg in &segments {
+            if let Some((rank_key, bounds, rat)) = self.evaluate_partition_segment(seg) {
+                if best_seg
                     .as_ref()
                     .is_none_or(|(best_rank, _, _)| rank_key > *best_rank)
+                {
+                    best_seg = Some((rank_key, bounds, rat));
+                }
+            } else if seg.len() >= Self::MIN_PARTITIONED_ECTODOMAIN_LEN
+                && self.bisects_intact_domain(seg)
             {
-                best_seg = Some((rank_key, bounds, rat));
+                any_rejected_for_domain_bisection = true;
             }
         }
 
         if let Some((_, best_bounds, seg_rat)) = best_seg {
             self.rationale
                 .retain(|r| !r.starts_with("Retained intact "));
-            self.rationale.push(format!(
-                "Partitioned around internal transmembrane helix (aa {tm1_start}..{tm1_end}) to isolate primary soluble core (aa {}..{})",
-                best_bounds.start_pos, best_bounds.end_pos
+            self.rationale.push(format_partition_flanking_tm_rationale(
+                &internal_tms,
+                best_bounds,
             ));
             self.rationale.extend(seg_rat);
             self.crop_bounds = best_bounds;
@@ -1072,11 +1214,47 @@ impl<'a> CoreCropWindowState<'a> {
         } else {
             self.crop_bounds = fallback_bounds;
             self.rationale.clear();
-            self.rationale.push(
+            let note = if any_rejected_for_domain_bisection {
+                "Internal transmembrane helix lies inside an intact globular domain; soluble-core partitioning abstained to avoid domain bisection (use Membrane/Detergent intent or verify in 3D)"
+            } else {
                 "Multi-pass or short transmembrane topology lacks a contiguous >= 40 aa soluble domain; use Membrane/Detergent intent"
-                    .to_owned(),
-            );
+            };
+            self.rationale.push(note.to_owned());
             true
+        }
+    }
+}
+
+fn format_partition_flanking_tm_rationale(
+    internal_tms: &[&TopologySpanDto],
+    best_bounds: ResidueSpan1Based,
+) -> String {
+    let left_tm = internal_tms
+        .iter()
+        .rev()
+        .find(|tm| tm.span.end_1based() < best_bounds.start_pos)
+        .map(|tm| (tm.span.start_1based(), tm.span.end_1based()));
+    let right_tm = internal_tms
+        .iter()
+        .find(|tm| tm.span.start_1based() > best_bounds.end_pos)
+        .map(|tm| (tm.span.start_1based(), tm.span.end_1based()));
+    match (left_tm, right_tm) {
+        (Some((ls, le)), Some((rs, re))) => format!(
+            "Partitioned between internal transmembrane helices (aa {ls}..{le} and aa {rs}..{re}) to isolate primary soluble core (aa {}..{})",
+            best_bounds.start_pos, best_bounds.end_pos
+        ),
+        (Some((ts, te)), None) | (None, Some((ts, te))) => format!(
+            "Partitioned around internal transmembrane helix (aa {ts}..{te}) to isolate primary soluble core (aa {}..{})",
+            best_bounds.start_pos, best_bounds.end_pos
+        ),
+        (None, None) => {
+            let (ts, te) = internal_tms
+                .first()
+                .map_or((0, 0), |tm| (tm.span.start_1based(), tm.span.end_1based()));
+            format!(
+                "Partitioned around internal transmembrane helix (aa {ts}..{te}) to isolate primary soluble core (aa {}..{})",
+                best_bounds.start_pos, best_bounds.end_pos
+            )
         }
     }
 }
@@ -1091,6 +1269,9 @@ fn filter_soluble_core_anchors(
     let max_bound = core_bounds.end_pos;
     let mut active = Vec::with_capacity(explicit_anchors.len());
     for anchor in explicit_anchors {
+        if !anchor.kind.is_compact_core_anchor() {
+            continue;
+        }
         if anchor.core_start_pos < min_bound || anchor.core_end_pos > max_bound {
             continue;
         }
@@ -1347,6 +1528,11 @@ fn compute_cassette_aware_core_crop(params: &CassetteCropParams<'_>) -> SolubleC
     let mut state = CoreCropWindowState::new(
         &eval.topology_spans,
         &eval.soluble_anchors,
+        DomainGuardCtx {
+            explicit_anchors: params.explicit_anchors,
+            seq_len,
+            sp_end: eval.sp_cleave.unwrap_or(0),
+        },
         core_bounds,
         preserve_tm,
         has_curated_sp,
@@ -1431,6 +1617,24 @@ fn finalize_soluble_core_crop_dto(
         rationale,
         removed_functional_motifs: Vec::new(),
     };
+    // INV-CROP-ALL-IDR-ABSTAIN-1 (aligned with `coherence.rs` Rule 11 `CropLeavesAllIdr`):
+    // abstain cleanly whenever a 100%-disordered full-length chain (`max_idr_span_len() >= seq_len`)
+    // would still leave zero non-IDR folded core inside `recommended_span`.
+    if dto.crop_applied
+        && let Some(rec) = dto.recommended_span
+        && dto.max_idr_span_len() >= seq_len
+        && dto.idr_covered_residues_in_span(rec) >= rec.len_u16()
+    {
+        dto.crop_applied = false;
+        dto.recommended_span = ConstructSpan1::from_raw_1based(1, seq_len);
+        dto.trimmed_n_term_residues = 0;
+        dto.trimmed_c_term_residues = 0;
+        dto.rationale.clear();
+        dto.rationale.push(
+            "Full-length chain is 100% intrinsically disordered with zero surviving folded core; soluble-core cropping abstained"
+                .to_owned(),
+        );
+    }
     dto.populate_removed_functional_motifs(slice);
     dto
 }
@@ -1616,6 +1820,11 @@ fn compute_soluble_core_crop_impl(
     let mut state = CoreCropWindowState::new(
         &topology_spans,
         &soluble_anchors,
+        DomainGuardCtx {
+            explicit_anchors,
+            seq_len,
+            sp_end,
+        },
         ResidueSpan1Based::new(1, seq_len),
         preserve_tm,
         has_curated_sp,
@@ -1950,5 +2159,142 @@ mod tests {
             vec![tm_span],
             "Corroborated3d span must stay in full request.slice 1-based frame without +core_offset shift"
         );
+    }
+
+    fn make_tm_span(start: u16, end: u16, peak_score: f32) -> TopologySpanDto {
+        TopologySpanDto {
+            kind: TopologySpanKind::TransmembraneHelix,
+            span: ConstructSpan1::from_raw_1based(start, end).expect("tm span"),
+            peak_score,
+            provenance: None,
+            oligomer_state: None,
+            heptad_stutters: None,
+        }
+    }
+
+    #[test]
+    fn domain_bisection_guard_protects_intact_pdom_and_sp_clamp() {
+        // CYP3A4-like architecture: N-term TM1 (3..25) + intact PF00067 (38..493) spanning a
+        // putative internal TM2 (218..240). Partitioning across TM2 bisects PF00067 by >= 20 aa
+        // on either side -> must abstain cleanly (`crop_applied == false`).
+        let mut seq_str = String::from("MA");
+        seq_str.push_str("LLLLLLLLLLLLLLLLLLLLLLL");
+        seq_str.push_str(&"AETKDGQVNLS".repeat(17));
+        seq_str.push_str("DGQVN");
+        seq_str.push_str("LLLLLLLLLLLLLLLLLLLLLLL");
+        seq_str.push_str(&"AETKDGQVNLS".repeat(24));
+        let res: Vec<Residue> = seq_str.bytes().filter_map(Residue::from_ascii).collect();
+        let len_u16 = u16::try_from(res.len()).expect("len fits u16");
+        let tms = [make_tm_span(3, 25, 3.2), make_tm_span(218, 240, 2.1)];
+        let pdom = [ProtectedCoreAnchor::pfam_pdom(38, 493, len_u16)];
+        let guarded = compute_soluble_core_crop_with_request(&SolubleCoreCropRequest {
+            slice: crate::types::PolypeptideSlice::full_length(&res),
+            explicit_anchors: &pdom,
+            sp_override: SignalPeptideOverride::curated_flag(false),
+            intent: ConstructCompartmentIntent::Cytosolic,
+            tm_override: TmSpanOverride::Corroborated3d(&tms),
+        });
+        assert!(
+            !guarded.crop_applied,
+            "internal TM strictly inside intact PfamPdom must abstain instead of bisecting domain: {guarded:?}"
+        );
+        assert_eq!(
+            guarded.recommended_span,
+            ConstructSpan1::from_raw_1based(1, len_u16)
+        );
+        assert!(
+            guarded
+                .rationale
+                .iter()
+                .any(|r| r.contains("intact globular domain")),
+            "expected domain-protection abstention rationale: {:?}",
+            guarded.rationale
+        );
+
+        // Whole-precursor [1..=seq_len] PfamPdom honors INV-W1B-SP-CLAMP-1 when SP 1..=24 is cleaved.
+        let wp_anchors = [ProtectedCoreAnchor::pfam_pdom(1, 300, 300)];
+        assert!(
+            !span_bisects_intact_domain_anchor(25, 300, &wp_anchors, 300, 24),
+            "SP cleavage past whole-precursor PfamPdom must satisfy INV-W1B-SP-CLAMP-1"
+        );
+        assert!(
+            span_bisects_intact_domain_anchor(60, 300, &wp_anchors, 300, 24),
+            "excising >= 20 aa past SP inside whole-precursor PfamPdom must be flagged"
+        );
+    }
+
+    #[test]
+    fn multidomain_tm_preserves_disjoint_soluble_domain_and_cites_actual_flanking_tm() {
+        // Multi-domain TM protein (ABC_membrane Pfam 10..233 + disjoint ABC_tran NBD 245..495):
+        // disjoint intact soluble domain 234..=508 MUST still be isolated, AND the rationale must
+        // cite the actual flanking TM2 (211..233) instead of hardcoded TM1 (56..78).
+        let mut two_dom_seq = "AETKDGQVNLS".repeat(5);
+        two_dom_seq.push_str("LLLLLLLLLLLLLLLLLLLLLLL");
+        two_dom_seq.push_str(&"AETKDGQVNLS".repeat(12));
+        two_dom_seq.push_str("LLLLLLLLLLLLLLLLLLLLLLL");
+        two_dom_seq.push_str(&"AETKDGQVNLS".repeat(25));
+        let two_res: Vec<Residue> = two_dom_seq
+            .bytes()
+            .filter_map(Residue::from_ascii)
+            .collect();
+        let two_len = u16::try_from(two_res.len()).expect("len fits u16");
+        let two_tms = [make_tm_span(56, 78, 3.1), make_tm_span(211, 233, 3.0)];
+        let two_anchors = [
+            ProtectedCoreAnchor::pfam_pdom(10, 233, two_len),
+            ProtectedCoreAnchor::pfam_pdom(245, 495, two_len),
+        ];
+        let isolated = compute_soluble_core_crop_with_request(&SolubleCoreCropRequest {
+            slice: crate::types::PolypeptideSlice::full_length(&two_res),
+            explicit_anchors: &two_anchors,
+            sp_override: SignalPeptideOverride::curated_flag(false),
+            intent: ConstructCompartmentIntent::Cytosolic,
+            tm_override: TmSpanOverride::Corroborated3d(&two_tms),
+        });
+        assert!(isolated.crop_applied);
+        assert_eq!(
+            isolated.recommended_span,
+            ConstructSpan1::from_raw_1based(234, two_len)
+        );
+        assert!(
+            isolated
+                .rationale
+                .iter()
+                .any(|r| r.contains("aa 211..233") && !r.contains("aa 56..78")),
+            "flanking rationale must report actual excised TM2 (211..233), not hardcoded TM1 (56..78): {:?}",
+            isolated.rationale
+        );
+    }
+
+    #[test]
+    fn all_idr_full_length_chain_abstains_in_1d_finalize() {
+        let len_u16 = 120u16;
+        let res = vec![Residue::G; usize::from(len_u16)];
+        let slice = crate::types::PolypeptideSlice::full_length(&res);
+        let idr_full = vec![TopologySpanDto {
+            kind: TopologySpanKind::LowComplexityIdr,
+            span: ConstructSpan1::from_raw_1based(1, len_u16).expect("full span"),
+            peak_score: 1.0,
+            provenance: None,
+            oligomer_state: None,
+            heptad_stutters: None,
+        }];
+        let dto = finalize_soluble_core_crop_dto(
+            ResidueSpan1Based::new(30, 90),
+            vec!["Hypothetical crop".to_owned()],
+            slice,
+            None,
+            idr_full,
+            len_u16,
+        );
+        assert!(
+            !dto.crop_applied,
+            "100%-IDR chain leaving zero non-IDR core must abstain (INV-CROP-ALL-IDR-ABSTAIN-1)"
+        );
+        assert_eq!(
+            dto.recommended_span,
+            ConstructSpan1::from_raw_1based(1, len_u16)
+        );
+        assert_eq!(dto.trimmed_n_term_residues, 0);
+        assert_eq!(dto.trimmed_c_term_residues, 0);
     }
 }
