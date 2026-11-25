@@ -569,21 +569,27 @@ fn schematic_template_mutations_and_domain_bounds_gate() {
     let rep = svc
         .audit_construct(&ConstructAuditQuery::new(&fasta))
         .expect("audit mut construct");
-    let muts = &rep.chains[0].template_mutations;
-    assert_eq!(
-        muts.len(),
-        2,
-        "matched_seq_id={:?}",
-        rep.chains[0].matched_seq_id
+    // RW-11 (`INV-PR3-RW11-TEMPLATE-MUTATIONS-9`): centroid-only vault without an experimental 3D
+    // PDB template must emit empty `template_mutations` rather than diffing arbitrary centroids.
+    assert!(
+        rep.chains[0].template_mutations.is_empty(),
+        "Centroid-only vault must abstain from template_mutations: {:?}",
+        rep.chains[0].template_mutations
     );
+
+    let wt_res: Vec<Residue> = wt.bytes().filter_map(Residue::from_ascii).collect();
+    let mut_res: Vec<Residue> = mut_seq.bytes().filter_map(Residue::from_ascii).collect();
+    let muts = crate::linkers_orthologs::evaluate_template_mutations_against_reference(
+        &mut_res,
+        crate::linkers_orthologs::TemplateMutationReference::ExperimentalPdbTemplate(&wt_res),
+    );
+    assert_eq!(muts.len(), 2);
     assert_eq!(muts[0].pos_1based, cpos(5));
     assert_eq!(muts[0].ref_residue, orig1);
     assert_eq!(muts[0].alt_residue, alt1);
     assert_eq!(muts[0].hgvs_short, format!("{orig1}5{alt1}"));
     assert_eq!(muts[1].pos_1based, cpos(13));
     assert_eq!(muts[1].hgvs_short, format!("{orig2}13{alt2}"));
-
-    let sid1 = rep.chains[0].matched_seq_id;
 
     // 2. > 8 substitutions -> abstains cleanly (empty Vec)
     let mut many_bytes = wt.as_bytes().to_vec();
@@ -596,9 +602,11 @@ fn schematic_template_mutations_and_domain_bounds_gate() {
         .filter_map(Residue::from_ascii)
         .collect();
     assert!(
-        crate::AuditSvc(&svc)
-            .evaluate_chain_template_mutations(&many_res, sid1)
-            .is_empty(),
+        crate::linkers_orthologs::evaluate_template_mutations_against_reference(
+            &many_res,
+            crate::linkers_orthologs::TemplateMutationReference::ExplicitParent(&wt_res),
+        )
+        .is_empty(),
         "More than 8 substitutions must abstain cleanly"
     );
 

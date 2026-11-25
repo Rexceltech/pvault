@@ -719,6 +719,50 @@ fn flush_hessa_island<F: FnMut(HessaTmSpan)>(island: &[HessaTmCand], on_span: &m
     }
 }
 
+/// Returns `true` iff `sub` contains at least 2 canonical 20-AA residues with Wootton–Federhen
+/// (1993) Shannon entropy $H(\text{sub}) \ge \text{SEG\_APPLICABILITY\_MIN\_ENTROPY\_BITS}$ (`0.50 bits`).
+///
+/// Evaluated lazily strictly on candidate windows passing Hessa $\Delta G_{\text{app}}$ using a
+/// zero-allocation `[u8; 20]` stack histogram and the L1-resident [`C_LOG2_C_LUT`]
+/// (`INV-PR3-SYN5-TM-ENTROPY-FLOOR-3`).
+#[inline]
+fn hessa_slice_meets_entropy_floor<T: HessaSeqElem>(sub: &[T]) -> bool {
+    let mut counts = [0u8; 20];
+    let mut canon = 0usize;
+    for &elem in sub {
+        let idx = elem.code_idx();
+        if idx < 20 {
+            counts[idx] += 1;
+            canon += 1;
+        }
+    }
+    if canon <= 1 {
+        return false;
+    }
+    let lut = &super::super::C_LOG2_C_LUT;
+    let mut sum_c_log2_c = 0.0_f32;
+    for &cnt in &counts {
+        sum_c_log2_c += lut[usize::from(cnt)];
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "canon <= HESSA_TM_MAX_LEN (23), exact in IEEE-754 f32"
+    )]
+    let canon_f32 = canon as f32;
+    let entropy = ((lut[canon] - sum_c_log2_c) / canon_f32).max(0.0);
+    entropy >= super::super::developability::SEG_APPLICABILITY_MIN_ENTROPY_BITS
+}
+
+/// Evaluates the per-window and interior bilayer-core (`[HESSA_CORE_FLANK..L - HESSA_CORE_FLANK]`)
+/// Wootton–Federhen Shannon entropy applicability floor (`INV-PR3-SYN5-TM-ENTROPY-FLOOR-3`),
+/// rejecting pure homopolymers and tag-fused homopolymers (`PolyC_20`, `His6-TEV-C80`) while
+/// preserving flank-extension monotonicity on genuine multi-residue TM helices.
+#[inline]
+fn hessa_window_meets_entropy_floor<T: HessaSeqElem>(win: &[T]) -> bool {
+    hessa_slice_meets_entropy_floor(win)
+        && hessa_slice_meets_entropy_floor(&win[HESSA_CORE_FLANK..win.len() - HESSA_CORE_FLANK])
+}
+
 /// Single-pass canonical Hessa et al. (2007) variable-length (`19..=23`) $\alpha$-TM span engine
 /// shared across `count_tm_helices_19*`, `eval_construct_topology_*`, and `append_tm_topology_spans`,
 /// guaranteeing 100% bit-exact count and span parity (`INV-BIOPHYS-PARITY`, `INV-RM125-1..3`).
@@ -764,6 +808,7 @@ fn visit_hessa_tm_spans_generic<T: HessaSeqElem, F: FnMut(HessaTmSpan)>(
             let max_allowed = best_dg - 1;
             if lb <= max_allowed
                 && let Some(dg) = hessa_window_dg_mcal_le_generic(slice, s, l, max_allowed)
+                && hessa_window_meets_entropy_floor(&slice[s..end])
             {
                 best_dg = dg;
                 best_l = l;

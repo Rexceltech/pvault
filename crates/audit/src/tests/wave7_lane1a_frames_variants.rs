@@ -305,6 +305,10 @@ fn lane1a_1_egfr_post_crop_colloidal_gate_and_coherence_rule5() {
     );
 
     let mut chain = make_minimal_chain_dto(&full_seq);
+    if let Some(cp) = chain.cleavage_profile.as_mut() {
+        cp.mature_n_degron = None;
+        cp.n_degron_summary = None;
+    }
     chain.recommended_variants = panel;
     let report = ConstructAuditReportDto {
         intent: ConstructCompartmentIntent::Secreted,

@@ -1366,7 +1366,9 @@ fn chain_warrants_ortholog_rescue(
     if has_cys_defect {
         return true;
     }
-    if intent != ConstructCompartmentIntent::Membrane
+    // INV-PR3-SAP-DIPOLE-GATING-11: gate SAP-8Å ortholog rescue strictly to Secreted constructs
+    // or antibody Ig folds so cytosolic globular folds do not receive SAP-triggered rescue.
+    if (intent == ConstructCompartmentIntent::Secreted || ctx.biology.antibody_ig_v)
         && !is_omp
         && chain.surface_audit.as_ref().is_some_and(|s| {
             s.max_sap_8a.is_finite() && s.max_sap_8a >= pvault_3d::SAP_8A_PATCH_THRESHOLD

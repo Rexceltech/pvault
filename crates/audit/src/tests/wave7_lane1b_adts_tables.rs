@@ -5,7 +5,7 @@
 
 use super::super::chain_eval::{ComplexStoichiometryKind, StructuredLiabilityMotif};
 use super::super::diagnostics::complex_buffer::{
-    ComplexBufferOutcome, reconcile_chain_isoelectric_cross_refs,
+    ComplexBufferDirective, reconcile_chain_isoelectric_cross_refs,
 };
 use super::super::diagnostics::{
     AuditDiagnosticCode, ChainDiagnosticsInput, OneDDiagnosticsContext,
@@ -109,8 +109,11 @@ fn lane1b_req1_tag_cassette_outcome_separates_signal_peptide_from_affinity_tags(
 
     // 2. Pure SignalPeptide + "Signal peptidase I" under Secreted intent -> neither Cleavable nor Retained tag
     let mut sec_sp = ch.clone();
-    sec_sp.cleavage_profile.as_mut().expect("cp").protease_site =
-        Some("Signal peptidase I".to_owned());
+    if let Some(cp) = sec_sp.cleavage_profile.as_mut() {
+        cp.protease_site = Some("Signal peptidase I".to_owned());
+        cp.mature_n_degron = None;
+        cp.n_degron_summary = None;
+    }
     let diags_sec = build_test_chain_diagnostics(
         &sec_sp,
         ConstructCompartmentIntent::Secreted,
@@ -860,7 +863,15 @@ fn lane1b_req6_multimer_low_net_charge_cross_ref_reconciliation() {
         raw_has_native_leading_sp: false,
         suite_flags: crate::diagnostics::AuditSuiteRequestFlags::default(),
     });
-    reconcile_chain_isoelectric_cross_refs(&mut diags_multi, ComplexBufferOutcome::NarrowWindow);
+    reconcile_chain_isoelectric_cross_refs(
+        &mut diags_multi,
+        ComplexBufferDirective::NarrowWindow {
+            ph_min: 6.50,
+            ph_max: 6.75,
+            optimal_ph: 6.60,
+            recommended_buffer: "MES",
+        },
+    );
     let multi_low = diags_multi
         .iter()
         .find(|d| d.code == AuditDiagnosticCode::LowNetChargePh74)

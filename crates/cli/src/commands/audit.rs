@@ -402,6 +402,13 @@ pub(super) fn format_audit_construct_text(
             &pc.issues,
             &report.chains,
         );
+        if !pc.resolved_codes.is_empty() {
+            let _ = writeln!(out, "  Post-Crop Resolved Issues:");
+            for entry in &pc.resolved_codes {
+                let codes: Vec<&str> = entry.codes.iter().map(|c| c.as_str()).collect();
+                let _ = writeln!(out, "    - Chain #{}: {}", entry.chain_id, codes.join(", "));
+            }
+        }
         append_checks_summary_text(
             &mut out,
             "Post-Crop Preview Checks",
@@ -1076,6 +1083,10 @@ mod tests {
                     chain_passed: Vec::new(),
                     skipped: Vec::new(),
                 },
+                resolved_codes: vec![pvault_audit::ChainPassedChecksDto {
+                    chain_id: 1,
+                    codes: vec![AuditDiagnosticCode::EndogenousProteaseCleavageSite],
+                }],
                 evaluated_chain_ids: vec![1, 2],
             }),
             ..ConstructAuditReportDto::default()
@@ -1086,6 +1097,8 @@ mod tests {
         assert!(text_with_post.contains("COMPLEX_BUFFER_PH_CONFLICT"));
         assert!(text_with_post.contains("Post-Crop Preview Checks:"));
         assert!(text_with_post.contains("COMPLEX_BUFFER_PH_PASS"));
+        assert!(text_with_post.contains("Post-Crop Resolved Issues:"));
+        assert!(text_with_post.contains("ENDOGENOUS_PROTEASE_CLEAVAGE_SITE"));
         assert!(!text_with_post.contains("[raw_only]"));
         assert!(!text_with_post.contains("[cropped_only]"));
 

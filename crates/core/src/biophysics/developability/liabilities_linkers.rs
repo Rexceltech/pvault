@@ -246,7 +246,9 @@ fn build_linker_audit_entry_resolved_anchors(
     let slice = &residues[spec.start_0..spec.end_0_excl];
     let seq_str: String = slice.iter().map(|r| r.to_char()).collect();
     let comp = AaComposition::from_residues(slice);
-    let linker_class = if slice.len() >= 8 && comp.gravy() > 0.50 {
+    let linker_class = if spec.base_class != LinkerClass::NaturalInterdomain {
+        spec.base_class
+    } else if slice.len() >= 8 && comp.gravy() > 0.50 {
         LinkerClass::HydrophobicCollapseRisk
     } else {
         spec.base_class
@@ -556,6 +558,40 @@ mod non_finite_anchor_tests {
         assert!(
             serde_json::from_str::<LinkerClass>("\"unknown_class\"").is_err(),
             "closed LinkerClass enum must reject unknown wire tokens"
+        );
+    }
+
+    #[test]
+    fn rw17_papap_rigid_proline_takes_precedence_over_gravy_hydrophobic_collapse() {
+        // OMPA_ECOLI natural Pro-Ala hinge `AAPVVAPAPAPAPEV` has GRAVY > 0.50 AND length >= 8,
+        // yet carries the canonical `PAPAP` rigid proline motif (`INV-PR3-RW17-LINKER-PRECEDENCE-4`).
+        let seq: Vec<Residue> = b"MKKTAAAPVVAPAPAPAPEVKGTQ"
+            .iter()
+            .map(|&b| Residue::from_ascii(b).expect("valid aa"))
+            .collect();
+        let audited =
+            audit_inter_domain_linkers(&seq, &[], None, ConstructCompartmentIntent::Cytosolic);
+        assert_eq!(audited.len(), 1);
+        assert_eq!(audited[0].linker_class, LinkerClass::RigidProlinePapap);
+
+        // Natural hydrophobic inter-domain linker lacking any synthetic/rigid motif still
+        // classifies as HydrophobicCollapseRisk when len >= 8 and GRAVY > 0.50.
+        let natural_hydro: Vec<Residue> = b"MKKTAAAAAAAAAILVAFILVAFKKTAAAAAAAAA"
+            .iter()
+            .map(|&b| Residue::from_ascii(b).expect("valid aa"))
+            .collect();
+        let d1 = ConstructSpan1::from_raw_1based(1, 12).expect("d1");
+        let d2 = ConstructSpan1::from_raw_1based(25, 35).expect("d2");
+        let audited_nat = audit_inter_domain_linkers(
+            &natural_hydro,
+            &[d1, d2],
+            None,
+            ConstructCompartmentIntent::Cytosolic,
+        );
+        assert_eq!(audited_nat.len(), 1);
+        assert_eq!(
+            audited_nat[0].linker_class,
+            LinkerClass::HydrophobicCollapseRisk
         );
     }
 }

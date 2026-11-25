@@ -665,9 +665,9 @@ fn test_hessa_2007_reference_oracle_vectors_and_sbo_island_zero_truncation() {
         1
     );
 
-    // Zero-truncation SBO island spill test: 180-aa contiguous poly-Leu (> 64 passing starts!)
-    let poly_l_180 = parse_seq(&"L".repeat(180));
-    let slice_180 = PolypeptideSlice::full_length(&poly_l_180);
+    // Zero-truncation SBO island spill test: 180-aa contiguous multi-residue hydrophobic island (> 64 passing starts!)
+    let hydro_180 = parse_seq(&"ILVAF".repeat(36));
+    let slice_180 = PolypeptideSlice::full_length(&hydro_180);
     let tm_cnt = count_tm_helices_19(slice_180);
     let crop_180 = compute_soluble_core_crop(slice_180);
     let span_cnt = crop_180
@@ -678,7 +678,70 @@ fn test_hessa_2007_reference_oracle_vectors_and_sbo_island_zero_truncation() {
     assert_eq!(usize::from(tm_cnt), span_cnt);
     assert!(
         tm_cnt >= 7,
-        "180-aa poly-Leu island (>64 starts) must spill without truncation: got {tm_cnt}"
+        "180-aa hydrophobic island (>64 starts) must spill without truncation: got {tm_cnt}"
+    );
+}
+
+#[test]
+fn test_syn5_tm_per_window_and_core_entropy_floor_tag_invariance() {
+    // SYN-5 (`INV-PR3-SYN5-TM-ENTROPY-FLOOR-3`): pure homopolymers and tag-fused homopolymers
+    // must report 0 TM helices (tag-invariance via per-window & interior bilayer-core entropy >= 0.50 bits).
+    let low_complexity_cases: &[(&str, String)] = &[
+        ("PolyC_20", "C".repeat(20)),
+        ("PolyC_80", "C".repeat(80)),
+        ("PolyL_180", "L".repeat(180)),
+        ("PolyX_30", "X".repeat(30)),
+        ("His6_PolyC_20", format!("MGSSHHHHHH{}", "C".repeat(20))),
+        (
+            "His6_TEV_PolyC_20",
+            format!("MGSSHHHHHHENLYFQG{}", "C".repeat(20)),
+        ),
+        (
+            "His6_TEV_C80",
+            format!("MGSSHHHHHHSSGLVPRGSENLYFQG{}", "C".repeat(80)),
+        ),
+    ];
+    for (label, seq_str) in low_complexity_cases {
+        let res = parse_seq(seq_str);
+        let packed = pack_residues_5bit(&res);
+        assert_eq!(
+            count_tm_helices_19(PolypeptideSlice::full_length(&res)),
+            0,
+            "{label} must report 0 TM helices"
+        );
+        assert_eq!(
+            count_tm_helices_19_packed_with_termini(
+                &packed,
+                res.len(),
+                SequenceTermini::BOTH_INTACT
+            ),
+            0,
+            "{label} packed must report 0 TM helices"
+        );
+        let crop = compute_soluble_core_crop(PolypeptideSlice::full_length(&res));
+        assert!(
+            !crop
+                .topology_spans
+                .iter()
+                .any(|s| s.kind == TopologySpanKind::TransmembraneHelix),
+            "{label} must emit 0 TransmembraneHelix topology spans"
+        );
+    }
+
+    // Flank-extension monotonicity: a genuine multi-residue TM helix embedded inside long
+    // low-complexity flanks preserves tm_helices == 1 identically.
+    let genuine_tm = "ITLIIFGVMAGVIGTILLISY";
+    let flanked_1000 = parse_seq(&format!("{}{genuine_tm}", "D".repeat(1000)));
+    assert_eq!(
+        count_tm_helices_19(PolypeptideSlice::full_length(&flanked_1000)),
+        1,
+        "D*1000 + genuine TM must preserve 1 TM helix"
+    );
+    let flanked_max = parse_seq(&format!("{}{genuine_tm}", "D".repeat(65_514)));
+    assert_eq!(
+        count_tm_helices_19(PolypeptideSlice::full_length(&flanked_max)),
+        1,
+        "D*65514 + genuine TM must preserve 1 TM helix"
     );
 }
 
@@ -806,6 +869,44 @@ fn reference_hessa_window_dg_mcal_hypot(codes: &[u8], start: usize, len: usize) 
     dg_sum + mu_mcal + HESSA_LEN_CORR_MCAL[l_idx]
 }
 
+fn reference_slice_meets_entropy_floor(sub: &[u8]) -> bool {
+    let mut counts = [0u32; 20];
+    let mut canon = 0u32;
+    for &c in sub {
+        let idx = usize::from(c & 0x1F);
+        if idx < 20 {
+            counts[idx] += 1;
+            canon += 1;
+        }
+    }
+    if canon <= 1 {
+        return false;
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "reference test window len <= 23 fits exact f32"
+    )]
+    let n = canon as f32;
+    let mut h = 0.0_f32;
+    for &cnt in &counts {
+        if cnt > 0 {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "reference test count <= 23 fits exact f32"
+            )]
+            let p = (cnt as f32) / n;
+            h -= p * p.log2();
+        }
+    }
+    h >= crate::biophysics::SEG_APPLICABILITY_MIN_ENTROPY_BITS
+}
+
+fn reference_window_meets_entropy_floor(codes: &[u8], start: usize, len: usize) -> bool {
+    let win = &codes[start..start + len];
+    reference_slice_meets_entropy_floor(win)
+        && reference_slice_meets_entropy_floor(&win[5..len - 5])
+}
+
 /// Independent naive 2-pass Hessa reference span detector for single-pass parity testing.
 fn reference_hessa_tm_spans_2pass(codes: &[u8]) -> Vec<(usize, usize, i32)> {
     let m = codes.len().min(usize::from(u16::MAX));
@@ -816,7 +917,9 @@ fn reference_hessa_tm_spans_2pass(codes: &[u8]) -> Vec<(usize, usize, i32)> {
     'prim: for s in 0..=(m - HESSA_TM_MIN_LEN) {
         let max_l = HESSA_TM_MAX_LEN.min(m - s);
         for l in HESSA_TM_MIN_LEN..=max_l {
-            if reference_hessa_window_dg_mcal_hypot(codes, s, l) <= HESSA_TM_INIT_THRESHOLD_MCAL {
+            if reference_hessa_window_dg_mcal_hypot(codes, s, l) <= HESSA_TM_INIT_THRESHOLD_MCAL
+                && reference_window_meets_entropy_floor(codes, s, l)
+            {
                 has_primary = true;
                 break 'prim;
             }
@@ -866,7 +969,10 @@ fn reference_hessa_tm_spans_2pass(codes: &[u8]) -> Vec<(usize, usize, i32)> {
         let mut best_l = 0usize;
         for l in HESSA_TM_MIN_LEN..=max_l {
             let dg = reference_hessa_window_dg_mcal_hypot(codes, s, l);
-            if dg <= HESSA_TM_COOP_THRESHOLD_MCAL && dg < best_dg {
+            if dg <= HESSA_TM_COOP_THRESHOLD_MCAL
+                && dg < best_dg
+                && reference_window_meets_entropy_floor(codes, s, l)
+            {
                 best_dg = dg;
                 best_l = l;
             }
@@ -971,16 +1077,16 @@ fn test_rm125_hessa_sqrt_and_integer_pregate_bit_exact_with_hypot() {
 fn test_rm125_single_pass_hessa_spans_match_2pass_reference() {
     use super::topology::{visit_hessa_tm_spans_codes, visit_hessa_tm_spans_residues};
 
-    // Cooperative helix (+0..+2000 mcal): 19x Ala has dG = +1.465 kcal/mol (+1465 mcal)
-    let coop = "AAAAAAAAAAAAAAAAAAA";
-    let primary = "LLLLLLLLLLLLLLLLLLLLL";
+    // Cooperative helix (+0..+2000 mcal) and primary TM helix (both with H >= 0.50 bits in full window & core)
+    let coop = "AAAVAAATAAAVAAATAAA";
+    let primary = "ILVAFILVAFILVAFILVAFI";
     let linker = "DDDDDDDDDD";
 
     // Build edge-case suite:
     // 1. Cooperative-only (no primary -> 0 spans)
     // 2. Cooperative before primary (both emitted in ascending order)
     // 3. >16 cooperative islands before a late primary (exercises PendingTmSpans SBO spill)
-    // 4. 180-aa poly-Leu single island (exercises HessaIslandBuf SBO spill)
+    // 4. 180-aa contiguous hydrophobic island (exercises HessaIslandBuf SBO spill)
     // 5. Boundary lengths around 18..=1025
     let mut many_coop_before_primary = String::new();
     for _ in 0..20 {
@@ -994,7 +1100,7 @@ fn test_rm125_single_pass_hessa_spans_match_2pass_reference() {
         parse_seq(&format!("{linker}{coop}{linker}{coop}{linker}")),
         parse_seq(&format!("{linker}{coop}{linker}{primary}{linker}{coop}")),
         parse_seq(&many_coop_before_primary),
-        parse_seq(&"L".repeat(180)),
+        parse_seq(&"ILVAF".repeat(36)),
         parse_seq(&format!("{}{}", "D".repeat(1005), primary)),
     ];
     let boundary_template = parse_seq(&format!("{primary}{linker}{coop}{linker}{primary}"));
@@ -1091,7 +1197,7 @@ fn test_rm125_fused_composition_hessa_pregate_zero_false_negatives() {
 
     // 65,535-aa (>= u16::MAX) fallback must conservatively return MayHaveTm
     let mut long_65535 = vec![Residue::D; usize::from(u16::MAX)];
-    long_65535[65_500..65_521].fill(Residue::L);
+    long_65535[65_500..65_521].copy_from_slice(&parse_seq("ILVAFILVAFILVAFILVAFI"));
     let long_scan = scan_composition_hydro_and_tm_gate(&long_65535);
     assert_eq!(long_scan.tm_gate, HessaTmGate::MayHaveTm);
     assert_eq!(

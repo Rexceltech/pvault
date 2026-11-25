@@ -40,13 +40,244 @@ struct RawAuditChainRecord {
     raw_seq: String,
 }
 
+/// Closed 1-byte classifier for fail-closed rejection of pasted database accessions and
+/// non-sequence prose (`INV-PR3-SYN1-COMMENT-AND-ACCESSION-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum RawInputRejectionKind {
+    PastedAccession = 1,
+    NonSequenceProse = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<RawInputRejectionKind>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<RawInputRejectionKind>>() == 1);
+
+#[inline]
+fn is_pdb_id_token(tok: &str) -> bool {
+    let bytes = tok.as_bytes();
+    if bytes.len() < 4 || !bytes[0].is_ascii_digit() {
+        return false;
+    }
+    if !bytes[1..4].iter().all(u8::is_ascii_alphanumeric)
+        || !bytes[1..4].iter().any(u8::is_ascii_alphabetic)
+    {
+        return false;
+    }
+    if bytes.len() == 4 {
+        return true;
+    }
+    if matches!(bytes[4], b'_' | b'.') {
+        let suffix = &bytes[5..];
+        return (1..=4).contains(&suffix.len()) && suffix.iter().all(u8::is_ascii_alphanumeric);
+    }
+    false
+}
+
+#[inline]
+fn is_pfam_id_token(tok: &str) -> bool {
+    let base = tok.split('.').next().unwrap_or(tok);
+    let b = base.as_bytes();
+    b.len() == 7
+        && b[0].eq_ignore_ascii_case(&b'P')
+        && b[1].eq_ignore_ascii_case(&b'F')
+        && b[2..7].iter().all(u8::is_ascii_digit)
+}
+
+#[inline]
+fn is_uniparc_id_token(tok: &str) -> bool {
+    let b = tok.as_bytes();
+    b.len() >= 10
+        && b[..4].eq_ignore_ascii_case(b"UPI0")
+        && b[4..].iter().all(u8::is_ascii_hexdigit)
+}
+
+#[inline]
+fn is_afdb_id_token(tok: &str) -> bool {
+    tok.len() >= 9
+        && tok.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("AF-"))
+        && tok.contains("-F")
+}
+
+#[inline]
+fn is_uniref_id_token(tok: &str) -> bool {
+    tok.get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case("uniref"))
+        && tok.contains('_')
+}
+
+#[inline]
+fn is_pipe_db_header_token(tok: &str) -> bool {
+    let Some((prefix, rest)) = tok.split_once('|') else {
+        return false;
+    };
+    !rest.is_empty()
+        && (prefix.eq_ignore_ascii_case("sp")
+            || prefix.eq_ignore_ascii_case("tr")
+            || prefix.eq_ignore_ascii_case("pdb")
+            || prefix.eq_ignore_ascii_case("ref")
+            || prefix.eq_ignore_ascii_case("gb")
+            || prefix.eq_ignore_ascii_case("emb")
+            || prefix.eq_ignore_ascii_case("dbj")
+            || rest.contains('|'))
+}
+
+#[inline]
+fn is_underscore_identifier_token(tok: &str) -> bool {
+    if tok.len() > 48 {
+        return false;
+    }
+    let Some((lhs, rhs)) = tok.split_once('_') else {
+        return false;
+    };
+    !lhs.is_empty()
+        && !rhs.is_empty()
+        && lhs.bytes().all(|b| b.is_ascii_alphanumeric())
+        && rhs
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+fn is_pasted_accession_input(trimmed: &str) -> bool {
+    let mut words = trimmed.split_whitespace();
+    let Some(first) = words.next() else {
+        return false;
+    };
+    let is_single_token = words.next().is_none();
+    if is_pipe_db_header_token(first)
+        || is_uniref_id_token(first)
+        || is_uniparc_id_token(first)
+        || is_afdb_id_token(first)
+    {
+        return true;
+    }
+    if !is_single_token {
+        return false;
+    }
+    let bare = first.trim_end_matches([',', ';']);
+    pvault_storage::pdom::is_canonical_uniprot_accession(bare)
+        || is_pdb_id_token(bare)
+        || is_pfam_id_token(bare)
+        || is_underscore_identifier_token(bare)
+}
+
+fn is_non_sequence_prose(trimmed: &str) -> bool {
+    let mut non_ws = 0usize;
+    let mut punct_chars = 0usize;
+    let mut non_iupac_non_digit = 0usize;
+    let mut canonical_20 = 0usize;
+    for ch in trimmed.chars() {
+        if ch.is_ascii_whitespace() {
+            continue;
+        }
+        non_ws += 1;
+        if !ch.is_ascii() {
+            non_iupac_non_digit += 1;
+            continue;
+        }
+        let b = ch as u8;
+        if matches!(b, b'-' | b'.' | b'*' | b':') {
+            continue;
+        }
+        if b.is_ascii_digit() {
+            continue;
+        }
+        if let Some(res) = Residue::from_ascii(b) {
+            if res.as_u8() < 20 {
+                canonical_20 += 1;
+            }
+        } else {
+            non_iupac_non_digit += 1;
+            if b.is_ascii_punctuation() {
+                punct_chars += 1;
+            }
+        }
+    }
+    if non_ws >= 4 && punct_chars.saturating_mul(5) >= non_ws {
+        return true;
+    }
+    if non_ws >= 4 && non_iupac_non_digit > canonical_20 {
+        return true;
+    }
+    // Multi-word lowercase English prose vs. clean fixed-width lowercase GenBank/UniProt sequence blocks.
+    let mut alpha_words = 0usize;
+    let mut has_lowercase = false;
+    let mut has_titlecase = false;
+    let mut has_short_nonfinal_lower = false;
+    let mut has_non_canon_lower_word = false;
+    let mut prev_short_lower = false;
+    for tok in trimmed.split_whitespace() {
+        let stripped = tok.trim_matches(|c: char| matches!(c, '-' | '.' | '*' | ','));
+        if stripped.is_empty() || stripped.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        if !stripped.bytes().any(|b| b.is_ascii_alphabetic()) {
+            continue;
+        }
+        if prev_short_lower {
+            has_short_nonfinal_lower = true;
+        }
+        alpha_words += 1;
+        let tok_has_lower = stripped.bytes().any(|b| b.is_ascii_lowercase());
+        if tok_has_lower {
+            has_lowercase = true;
+            let bytes = stripped.as_bytes();
+            if bytes.len() >= 2
+                && bytes[0].is_ascii_uppercase()
+                && bytes[1..].iter().all(u8::is_ascii_lowercase)
+            {
+                has_titlecase = true;
+            }
+            if bytes.iter().any(|&b| {
+                b.is_ascii_alphabetic() && Residue::from_ascii(b).is_none_or(|r| r.as_u8() >= 20)
+            }) {
+                has_non_canon_lower_word = true;
+            }
+        }
+        prev_short_lower = tok_has_lower && stripped.len() <= 7;
+    }
+    alpha_words >= 2
+        && has_lowercase
+        && (has_titlecase || has_short_nonfinal_lower || has_non_canon_lower_word)
+}
+
+fn classify_invalid_sequence_input(raw_seq: &str) -> Option<RawInputRejectionKind> {
+    let trimmed = raw_seq.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if is_pasted_accession_input(trimmed) {
+        return Some(RawInputRejectionKind::PastedAccession);
+    }
+    if is_non_sequence_prose(trimmed) {
+        return Some(RawInputRejectionKind::NonSequenceProse);
+    }
+    None
+}
+
+fn strip_leading_and_inline_comment_lines(normalized: &str) -> String {
+    let mut out = String::with_capacity(normalized.len());
+    for line in normalized.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(trimmed);
+    }
+    out
+}
+
 /// Tolerantly parses one or more FASTA records (or `:`-separated raw amino-acid chains) up to
-/// [`MAX_AUDIT_CHAINS`] and [`MAX_AUDIT_RESIDUES`], stripping non-IUPAC formatting
-/// characters while recording structured validation diagnostics.
+/// [`MAX_AUDIT_CHAINS`] and [`MAX_AUDIT_RESIDUES`], stripping `#` comment lines prior to FASTA vs.
+/// raw branching and failing closed on pasted database accessions or non-sequence prose
+/// (`INV-PR3-SYN1-COMMENT-AND-ACCESSION-1`).
 #[must_use]
 pub fn parse_audit_chains_tolerant(raw_q: &str) -> TolerantParsedChains {
     let normalized = pvault_core::epistasis::unescape_literal_whitespace(raw_q);
-    let trimmed = normalized.trim();
+    let cleaned = strip_leading_and_inline_comment_lines(&normalized);
+    let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         return TolerantParsedChains {
             chains: Vec::new(),
@@ -217,7 +448,7 @@ fn extract_raw_audit_records(trimmed: &str) -> Vec<RawAuditChainRecord> {
 }
 
 /// Minimum canonical amino-acid count required when a chain of length `>= 15` contains ambiguous
-/// `X/B/Z/J/O` residues (`INV-W1A-X-GUARD-3LAYER-2`).
+/// `X/B/Z/J` residues (`INV-W1A-X-GUARD-3LAYER-2`, `INV-PR3-SYN2-PYRROLYSINE-DEDUP-2`).
 const MIN_CANONICAL_RESIDUES_WHEN_AMBIGUOUS: usize = 15;
 
 struct ParsedChainAnomalyStats {
@@ -273,7 +504,6 @@ impl ParsedChainAnomalyStats {
             b'B' => 1u8 << 1,
             b'Z' => 1u8 << 2,
             b'J' => 1u8 << 3,
-            b'O' => 1u8 << 4,
             _ => return,
         };
         if self.first_ambiguous_pos1.is_none() {
@@ -284,12 +514,11 @@ impl ParsedChainAnomalyStats {
     }
 
     fn ambiguous_letters_label(&self) -> String {
-        const LETTERS: [(u8, char); 5] = [
+        const LETTERS: [(u8, char); 4] = [
             (1u8 << 0, 'X'),
             (1u8 << 1, 'B'),
             (1u8 << 2, 'Z'),
             (1u8 << 3, 'J'),
-            (1u8 << 4, 'O'),
         ];
         let mut out = String::new();
         for (bit, ch) in LETTERS {
@@ -408,7 +637,7 @@ fn append_parsed_chain_sequence_anomalies(
                 ),
             )
             .with_remediation(
-                "Resolve ambiguous X/B/Z/J/O residues to canonical amino acids before cloning and expression.",
+                "Resolve ambiguous X/B/Z/J residues to canonical amino acids before cloning and expression.",
             ),
         );
     }
@@ -527,6 +756,40 @@ fn append_parsed_chain_formatting_anomalies(
     }
 }
 
+fn push_invalid_sequence_input_issue(
+    raw_record_idx: usize,
+    raw_seq: &str,
+    rejection: RawInputRejectionKind,
+    issues: &mut Vec<AuditIssueDto>,
+) {
+    let preview: String = raw_seq.trim().chars().take(64).collect();
+    let (msg, remediation) = match rejection {
+        RawInputRejectionKind::PastedAccession => (
+            format!(
+                "Input segment #{} ('{preview}') looks like a database accession identifier rather than an amino acid sequence.",
+                raw_record_idx + 1
+            ),
+            "Resolve database accessions to their amino acid sequence first (e.g., via pvault_lookup_accession or UniProt/PDB fetch), then submit the FASTA or raw protein sequence.",
+        ),
+        RawInputRejectionKind::NonSequenceProse => (
+            format!(
+                "Input segment #{} ('{preview}') appears to be non-sequence prose or invalid markup rather than an amino acid sequence.",
+                raw_record_idx + 1
+            ),
+            "Submit one or more valid protein sequences in FASTA (>header\\nSEQUENCE) or raw amino acid format (resolve accessions via pvault_lookup_accession first).",
+        ),
+    };
+    issues.push(
+        AuditIssueDto::for_complex(
+            AuditIssueSeverity::Error,
+            ConstructDiagnosticCategory::InputValidation,
+            AuditDiagnosticCode::InvalidSequenceInput,
+            msg,
+        )
+        .with_remediation(remediation),
+    );
+}
+
 fn parse_single_audit_chain_record(
     raw_record_idx: usize,
     chain_id_1based: u32,
@@ -535,6 +798,10 @@ fn parse_single_audit_chain_record(
 ) -> Option<Vec<Residue>> {
     let hdr = record.header.as_str();
     let raw_seq = record.raw_seq.as_str();
+    if let Some(rejection) = classify_invalid_sequence_input(raw_seq) {
+        push_invalid_sequence_input_issue(raw_record_idx, raw_seq, rejection, issues);
+        return None;
+    }
     let mut residues = Vec::with_capacity(raw_seq.len());
     let mut stats = ParsedChainAnomalyStats::new();
     let mut pending_stops = 0usize;
@@ -572,7 +839,7 @@ fn parse_single_audit_chain_record(
             if res.as_u8() < 20 {
                 stats.canonical_20_count += 1;
             }
-            if matches!(upper, b'X' | b'B' | b'Z' | b'J' | b'O') {
+            if matches!(upper, b'X' | b'B' | b'Z' | b'J') {
                 let pos1 = u16::try_from(residues.len() + 1).unwrap_or(u16::MAX);
                 stats.record_ambiguous(upper, pos1);
             }
@@ -816,6 +1083,12 @@ pub(crate) fn recompute_normalized_report_counts_and_sort(report: &mut Construct
     });
     if let Some(ref mut pc) = report.post_crop {
         sort_issues_slice(&mut pc.issues);
+        for entry in &mut pc.resolved_codes {
+            entry.codes.sort_unstable();
+            entry.codes.dedup();
+        }
+        pc.resolved_codes.retain(|e| !e.codes.is_empty());
+        pc.resolved_codes.sort_by_key(|e| e.chain_id);
         pc.checks.passed.sort_unstable();
         pc.checks.passed.dedup();
         for entry in &mut pc.checks.chain_passed {

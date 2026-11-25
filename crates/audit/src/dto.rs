@@ -1134,9 +1134,14 @@ impl AuditChecksSummaryDto {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PostCropDeltaDto {
-    /// Active `Error`/`Warning`/`Info` issues on the cropped slice.
+    /// Active `Error`/`Warning`/`Info` delta issues on the cropped slice (changed or newly
+    /// introduced relative to raw; unchanged active raw issues are omitted, `INV-PR3-RW19-POST-CROP-DELTA-10`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub issues: Vec<AuditIssueDto>,
+    /// Per-chain raw `Error`/`Warning`/`Info` diagnostic codes that were completely resolved on
+    /// the cropped slice, enabling lossless bijection between `raw + post_crop` (`INV-PR3-RW19-POST-CROP-DELTA-10`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resolved_codes: Vec<ChainPassedChecksDto>,
     /// Post-crop complex `passed`, per-chain `chain_passed` (including presence-only passes and
     /// newly resolved check codes), and `skipped` deltas.
     #[serde(default, skip_serializing_if = "AuditChecksSummaryDto::is_empty")]
@@ -1148,11 +1153,14 @@ pub struct PostCropDeltaDto {
 }
 
 impl PostCropDeltaDto {
-    /// Returns `true` iff this delta has no issues, no check changes, and no evaluated chains.
+    /// Returns `true` iff this delta has no issues, no resolved codes, no check changes, and no evaluated chains.
     #[inline]
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.issues.is_empty() && self.checks.is_empty() && self.evaluated_chain_ids.is_empty()
+        self.issues.is_empty()
+            && self.resolved_codes.is_empty()
+            && self.checks.is_empty()
+            && self.evaluated_chain_ids.is_empty()
     }
 }
 

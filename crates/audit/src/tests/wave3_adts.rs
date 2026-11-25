@@ -120,8 +120,12 @@ fn wave3_audit_diagnostic_code_exhaustive_bijection_and_presence_only_pass() {
         ),
     ];
     let deduped = dedup_post_crop_against_raw(&raw, raw.clone());
-    assert_eq!(deduped.len(), 1);
-    assert_eq!(deduped[0].code, AuditDiagnosticCode::CleavableTagDetected);
+    assert_eq!(deduped.diagnostics.len(), 1);
+    assert_eq!(
+        deduped.diagnostics[0].code,
+        AuditDiagnosticCode::CleavableTagDetected
+    );
+    assert!(deduped.resolved_codes.is_empty());
 }
 
 #[test]

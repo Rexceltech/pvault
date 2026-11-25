@@ -678,14 +678,13 @@ fn wave5_colysis_ph_demotes_chain_isoelectric_crash_with_typed_cross_ref() {
                 .then_some(d.code.as_str())
         })
         .expect("expected complex buffer pH diagnostic");
-    let expected_ref =
-        format!("Superseded by complex co-lysis pH directive (see {complex_buf_code})");
     for d in demoted_info {
         assert_eq!(d.severity, ConstructDiagnosticSeverity::Info);
         assert!(
-            d.remediation
-                .as_deref()
-                .is_some_and(|r| r.contains(&expected_ref)),
+            d.remediation.as_deref().is_some_and(|r| {
+                r.contains("Superseded by complex co-lysis pH directive:")
+                    && r.contains(&format!("see {complex_buf_code}"))
+            }),
             "{d:?}"
         );
     }

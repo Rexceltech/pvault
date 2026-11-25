@@ -1506,7 +1506,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         };
         let mut cargo_bio_for_motifs = *args.bio;
         cargo_bio_for_motifs.has_signal_peptide = args.effective_has_sp;
-        let (mut domains_and_linkers, mut motifs) = self.evaluate_chain_domains_and_motifs(
+        let (mut domains_and_linkers, mut motifs) = Self::evaluate_chain_domains_and_motifs(
             &ChainDomainMotifEvalInput {
                 input: args.input,
                 annotations: args.annotations,
@@ -1609,7 +1609,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 pre_domak_pdom,
                 raw_cofactor_hints,
             } => {
-                let (dl, m) = self.evaluate_chain_domains_and_motifs(
+                let (dl, m) = Self::evaluate_chain_domains_and_motifs(
                     args,
                     pre_domak_pdom,
                     raw_cofactor_hints,
@@ -2574,7 +2574,6 @@ fn project_chain_epistasis_for_frame(
 
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     fn evaluate_chain_domains_and_motifs(
-        self,
         args: &ChainDomainMotifEvalInput<'_>,
         pre_domak_pdom: PreDomakPdomResult,
         raw_cofactor_hints: Vec<String>,
@@ -2582,7 +2581,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         super::linkers_orthologs::ChainDomainsAndLinkers,
         motifs::PartitionedChainMotifs,
     ) {
-        let mut domains_and_linkers = self.finalize_chain_domains_and_linkers(
+        let mut domains_and_linkers = Self::finalize_chain_domains_and_linkers(
             args.input.chain,
             DomainEvalChainContext::from_audit(args.input, args.annotations),
             args.input.spine,

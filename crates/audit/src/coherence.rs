@@ -92,6 +92,12 @@ pub enum CoherenceViolationKind {
     /// `COH-COF-CONTACT-5`: `violations[]` marks `in_cofactor_contact == true` on a chain whose
     /// `cofactors` list is empty or whose cofactor check was skipped (`COFACTOR_CHECK_SKIPPED`).
     ViolationCofactorContactWithoutCofactor = 17,
+    /// `COH-SECRETED-NDEGRON`: `cleavage_profile.{mature_n_degron, n_degron_summary}` leaked on a
+    /// chain where cytosolic N-degron auditing was skipped (`N_DEGRON_SKIPPED` or `Secreted` intent).
+    SecretedOrMembraneNDegronLeaked = 18,
+    /// `COH-NO-DANGLING-PASS-REF`: `issues[]` or `post_crop.issues[]` prose (`message` or
+    /// `remediation`) references a stripped `*_PASS` [`AuditDiagnosticCode`] wire token.
+    DanglingPassCodeReference = 19,
 }
 
 const _: () = assert!(core::mem::size_of::<CoherenceViolationKind>() == 1);
@@ -117,7 +123,7 @@ impl CoherenceViolation {
     }
 }
 
-/// Audits `report` against all 17 cross-diagnostic coherence invariants in a pure, zero-I/O pass.
+/// Audits `report` against all 19 cross-diagnostic coherence invariants in a pure, zero-I/O pass.
 #[must_use]
 pub fn check_report_coherence(report: &ConstructAuditReportDto) -> Vec<CoherenceViolation> {
     let mut violations = Vec::new();
@@ -138,6 +144,8 @@ pub fn check_report_coherence(report: &ConstructAuditReportDto) -> Vec<Coherence
     check_free_dithiol_on_occupied_3d_cys(report, &mut violations);
     check_dms_mutant_on_locked_column(report, &mut violations);
     check_violation_cofactor_contact_without_cofactor(report, &mut violations);
+    check_secreted_or_membrane_n_degron_leaked(report, &mut violations);
+    check_dangling_pass_code_references(report, &mut violations);
     violations
 }
 
@@ -1443,6 +1451,94 @@ fn check_violation_cofactor_contact_without_cofactor(
     }
 }
 
+/// Rule 18 (`COH-SECRETED-NDEGRON`): Sequestered `Secreted` / `N_DEGRON_SKIPPED` chains must never
+/// leak cytosolic `mature_n_degron` or `n_degron_summary` DTO payloads (`INV-PR3-RW16-NDEGRON-CLEAR-8`).
+fn check_secreted_or_membrane_n_degron_leaked(
+    report: &ConstructAuditReportDto,
+    out: &mut Vec<CoherenceViolation>,
+) {
+    for chain in &report.chains {
+        if chain.identical_to_chain_id.is_some() {
+            continue;
+        }
+        let n_degron_skipped = report.intent
+            == pvault_core::biophysics::ConstructCompartmentIntent::Secreted
+            || report
+                .checks
+                .chain_skipped_has(chain.chain_id, AuditDiagnosticCode::NDegronSkipped);
+        if !n_degron_skipped {
+            continue;
+        }
+        if let Some(cp) = chain.cleavage_profile.as_ref()
+            && (cp.mature_n_degron.is_some() || cp.n_degron_summary.is_some())
+        {
+            out.push(CoherenceViolation::new(
+                CoherenceViolationKind::SecretedOrMembraneNDegronLeaked,
+                Some(chain.chain_id),
+                format!(
+                    "Chain #{} leaked cytosolic cleavage_profile N-degron payload while intent='{}' / N_DEGRON_SKIPPED is active",
+                    chain.chain_id,
+                    report.intent.as_str()
+                ),
+            ));
+        }
+    }
+}
+
+fn find_dangling_pass_code_token(text: &str) -> Option<AuditDiagnosticCode> {
+    for tok in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+        if tok.ends_with("_PASS")
+            && let Some(code) = AuditDiagnosticCode::from_str_token(tok)
+        {
+            return Some(code);
+        }
+    }
+    None
+}
+
+/// Rule 19 (`COH-NO-DANGLING-PASS-REF`): Active `issues[]` and `post_crop.issues[]` prose must
+/// never direct users to stripped `*_PASS` diagnostic codes (`INV-PR3-RW9-INLINE-COLYSIS-PH-6`).
+fn check_dangling_pass_code_references(
+    report: &ConstructAuditReportDto,
+    out: &mut Vec<CoherenceViolation>,
+) {
+    let post_issues = report
+        .post_crop
+        .as_ref()
+        .map_or(&[][..], |pc| pc.issues.as_slice());
+    for (slice_label, issues) in [
+        ("raw", report.issues.as_slice()),
+        ("post_crop", post_issues),
+    ] {
+        for diag in issues {
+            if let Some(code) = find_dangling_pass_code_token(&diag.message) {
+                out.push(CoherenceViolation::new(
+                    CoherenceViolationKind::DanglingPassCodeReference,
+                    diag.chain_id,
+                    format!(
+                        "{slice_label} {} message references stripped pass code {}",
+                        diag.code.as_str(),
+                        code.as_str()
+                    ),
+                ));
+            }
+            if let Some(ref rem) = diag.remediation
+                && let Some(code) = find_dangling_pass_code_token(rem)
+            {
+                out.push(CoherenceViolation::new(
+                    CoherenceViolationKind::DanglingPassCodeReference,
+                    diag.chain_id,
+                    format!(
+                        "{slice_label} {} remediation references stripped pass code {}",
+                        diag.code.as_str(),
+                        code.as_str()
+                    ),
+                ));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2523,6 +2619,7 @@ mod tests {
         let mut rep_excised = single_chain_report(mk_enhancer_chain(Some(span(221, 450))));
         rep_excised.post_crop = Some(PostCropDeltaDto {
             issues: vec![mk_sol_issue(AuditIssueSeverity::Warning, "Excised MBP.")],
+            resolved_codes: Vec::new(),
             checks: AuditChecksSummaryDto::default(),
             evaluated_chain_ids: vec![1],
         });
@@ -2532,6 +2629,7 @@ mod tests {
         let mut rep_retained = single_chain_report(mk_enhancer_chain(Some(span(1, 435))));
         rep_retained.post_crop = Some(PostCropDeltaDto {
             issues: vec![mk_sol_issue(AuditIssueSeverity::Warning, "Retained MBP.")],
+            resolved_codes: Vec::new(),
             checks: AuditChecksSummaryDto::default(),
             evaluated_chain_ids: vec![1],
         });

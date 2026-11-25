@@ -2345,7 +2345,7 @@ struct ComplexEvalInputs<'a> {
 
 struct ReportDiagnosticOutputs<'a> {
     diagnostics: &'a mut Vec<ConstructDiagnosticItemDto>,
-    post_crop_diagnostics: &'a mut Vec<ConstructDiagnosticItemDto>,
+    pre_dedup_post_crop_diagnostics: &'a mut Vec<ConstructDiagnosticItemDto>,
     cropped_chain_ids: &'a mut Vec<u32>,
 }
 
@@ -2382,7 +2382,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             valid_dtos,
             ctx.valid_subset.stoichiometry,
             out.diagnostics,
-            out.post_crop_diagnostics,
+            out.pre_dedup_post_crop_diagnostics,
         );
         let pairing_ctx = MultimerPairingContext {
             vault_name: ctx.audit.query.vault_name,
@@ -2596,7 +2596,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         input: AuditCoreRequest<'_>,
     ) -> anyhow::Result<ConstructAuditReportDto> {
         let mut diagnostics = Vec::new();
-        let mut post_crop_diagnostics = Vec::new();
+        let mut pre_dedup_post_crop_diagnostics = Vec::new();
         let mut cropped_chain_ids = Vec::new();
         let mut chains = Vec::with_capacity(input.prepared.len());
         let mut primary_hoisted: Option<HoistedClusterEpistasisTable> = None;
@@ -2627,7 +2627,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         );
         let mut diag_out = ReportDiagnosticOutputs {
             diagnostics: &mut diagnostics,
-            post_crop_diagnostics: &mut post_crop_diagnostics,
+            pre_dedup_post_crop_diagnostics: &mut pre_dedup_post_crop_diagnostics,
             cropped_chain_ids: &mut cropped_chain_ids,
         };
         let primary_cofactor_pocket_mask = self.evaluate_all_audit_chains(
@@ -2657,6 +2657,15 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             &mut diag_out,
         );
 
+        // INV-PR3-RW9-INLINE-COLYSIS-PH-6 & INV-PR3-RW19-POST-CROP-DELTA-10:
+        // Deduplicate per-chain pre-dedup post_crop diagnostics strictly AFTER complex-level
+        // `evaluate_complex_colysis_ph_diagnostics` has reconciled both raw and cropped slices.
+        let (post_crop_diagnostics, post_crop_resolved_codes) =
+            dedup_all_reconciled_post_crop_diagnostics(
+                &diagnostics,
+                pre_dedup_post_crop_diagnostics,
+            );
+
         let mut batch_dms = self.finalize_optional_primary_batch_and_dms(
             &input,
             primary_hoisted.as_ref(),
@@ -2664,38 +2673,18 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             chains.first(),
             primary_mpnn_handoff.as_mut(),
         )?;
-        diagnostics.extend(std::mem::take(&mut batch_dms.skipped_diagnostics));
-        diagnostics.extend(
-            input
-                .extra_input_issues
-                .iter()
-                .cloned()
-                .map(AuditIssueDto::into_raw_diagnostic),
-        );
-
-        collapse_uniform_opt_out_skipped_diagnostics(
-            &chains,
-            input.query.intent,
-            input.query.include_rescue,
-            &mut diagnostics,
-        );
-
-        debug_assert!(
-            coherence::check_raw_linker_pass_on_hydrophobic_collapse(&chains, &diagnostics)
-                .is_empty(),
-            "INV-AUDIT-CHECKS-ISSUES-2: raw INTER_DOMAIN_LINKER_PASS emitted on HydrophobicCollapseRisk span"
-        );
-
-        Ok(assemble_and_finalize_audit_report(
-            input.query,
+        Ok(finalize_diagnostics_and_assemble_report(
+            &input,
+            &mut batch_dms,
             NormalizedReportAssembly {
                 novelty_eval,
                 pairing_eval,
                 cofactors,
                 chains,
-                batch_dms,
+                batch_dms: chain_eval::BatchAndDmsEvalOutcome::default(),
                 diagnostics,
                 post_crop_diagnostics,
+                post_crop_resolved_codes,
                 cropped_chain_ids,
             },
         ))
@@ -2798,9 +2787,10 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 primary_cofactor_pocket_mask = expressed_cofactor_pocket_mask;
             }
             let rep_was_cropped = !rep_diags.full_post_crop.is_empty();
-            let dedup_post = dedup_post_crop_against_raw(&rep_diags.raw, rep_diags.full_post_crop);
             diag_out.diagnostics.extend(rep_diags.raw);
-            diag_out.post_crop_diagnostics.extend(dedup_post);
+            diag_out
+                .pre_dedup_post_crop_diagnostics
+                .extend(rep_diags.full_post_crop);
             if rep_was_cropped {
                 diag_out.cropped_chain_ids.push(rep_dto.chain_id);
             }
@@ -3517,6 +3507,51 @@ fn reanchor_parent_anchored_top_defects(
     }
 }
 
+/// Partitions reconciled pre-dedup post-crop diagnostics by `chain_id` and executes
+/// [`dedup_post_crop_against_raw`] per chain strictly AFTER complex-level co-lysis pH directives
+/// have reconciled both raw and cropped slices (`INV-PR3-RW9-INLINE-COLYSIS-PH-6`,
+/// `INV-PR3-RW19-POST-CROP-DELTA-10`).
+fn dedup_all_reconciled_post_crop_diagnostics(
+    reconciled_raw: &[ConstructDiagnosticItemDto],
+    pre_dedup_post_crop: Vec<ConstructDiagnosticItemDto>,
+) -> (
+    Vec<ConstructDiagnosticItemDto>,
+    Vec<dto::ChainPassedChecksDto>,
+) {
+    if pre_dedup_post_crop.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let mut complex_rows = Vec::new();
+    let mut per_chain: std::collections::BTreeMap<u32, Vec<ConstructDiagnosticItemDto>> =
+        std::collections::BTreeMap::new();
+    for diag in pre_dedup_post_crop {
+        if let Some(cid) = diag.chain_id {
+            per_chain.entry(cid).or_default().push(diag);
+        } else {
+            complex_rows.push(diag);
+        }
+    }
+    let mut out_diags = Vec::new();
+    let mut resolved_codes = Vec::new();
+    for (cid, full_pc) in per_chain {
+        let raw_for_chain: Vec<ConstructDiagnosticItemDto> = reconciled_raw
+            .iter()
+            .filter(|d| d.chain_id == Some(cid))
+            .cloned()
+            .collect();
+        let res = dedup_post_crop_against_raw(&raw_for_chain, full_pc);
+        out_diags.extend(res.diagnostics);
+        if !res.resolved_codes.is_empty() {
+            resolved_codes.push(dto::ChainPassedChecksDto {
+                chain_id: cid,
+                codes: res.resolved_codes,
+            });
+        }
+    }
+    out_diags.extend(complex_rows);
+    (out_diags, resolved_codes)
+}
+
 struct NormalizedReportAssembly {
     novelty_eval: multimer::PdbNoveltyEvaluation,
     pairing_eval: multimer::ComplexPairingEvaluation,
@@ -3525,7 +3560,38 @@ struct NormalizedReportAssembly {
     batch_dms: chain_eval::BatchAndDmsEvalOutcome,
     diagnostics: Vec<ConstructDiagnosticItemDto>,
     post_crop_diagnostics: Vec<ConstructDiagnosticItemDto>,
+    post_crop_resolved_codes: Vec<dto::ChainPassedChecksDto>,
     cropped_chain_ids: Vec<u32>,
+}
+
+fn finalize_diagnostics_and_assemble_report(
+    input: &AuditCoreRequest<'_>,
+    batch_dms: &mut chain_eval::BatchAndDmsEvalOutcome,
+    mut parts: NormalizedReportAssembly,
+) -> ConstructAuditReportDto {
+    parts
+        .diagnostics
+        .extend(std::mem::take(&mut batch_dms.skipped_diagnostics));
+    parts.diagnostics.extend(
+        input
+            .extra_input_issues
+            .iter()
+            .cloned()
+            .map(AuditIssueDto::into_raw_diagnostic),
+    );
+    collapse_uniform_opt_out_skipped_diagnostics(
+        &parts.chains,
+        input.query.intent,
+        input.query.include_rescue,
+        &mut parts.diagnostics,
+    );
+    debug_assert!(
+        coherence::check_raw_linker_pass_on_hydrophobic_collapse(&parts.chains, &parts.diagnostics)
+            .is_empty(),
+        "INV-AUDIT-CHECKS-ISSUES-2: raw INTER_DOMAIN_LINKER_PASS emitted on HydrophobicCollapseRisk span"
+    );
+    parts.batch_dms = std::mem::take(batch_dms);
+    assemble_and_finalize_audit_report(input.query, parts)
 }
 
 fn assemble_and_finalize_audit_report(
@@ -3535,13 +3601,16 @@ fn assemble_and_finalize_audit_report(
     let (issues, checks) = partition_raw_diagnostics(parts.diagnostics);
     parts.cropped_chain_ids.sort_unstable();
     parts.cropped_chain_ids.dedup();
-    let post_crop = if parts.cropped_chain_ids.is_empty() && parts.post_crop_diagnostics.is_empty()
+    let post_crop = if parts.cropped_chain_ids.is_empty()
+        && parts.post_crop_diagnostics.is_empty()
+        && parts.post_crop_resolved_codes.is_empty()
     {
         None
     } else {
         let (pc_issues, pc_checks) = partition_raw_diagnostics(parts.post_crop_diagnostics);
         Some(PostCropDeltaDto {
             issues: pc_issues,
+            resolved_codes: parts.post_crop_resolved_codes,
             checks: pc_checks,
             evaluated_chain_ids: parts.cropped_chain_ids,
         })

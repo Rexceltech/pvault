@@ -404,7 +404,11 @@ fn d2_9_and_d2_10_type1_crop_orientation_and_omp_beta_barrel_wording() {
             Residue::S,
         ][i % 10]
     }));
-    type1.extend(std::iter::repeat_n(Residue::L, 23));
+    type1.extend(
+        b"LILVFLIVLAILVFLIVLAILVF"
+            .iter()
+            .filter_map(|&b| Residue::from_ascii(b)),
+    );
     type1.extend((0..60).map(|i| {
         [
             Residue::I,

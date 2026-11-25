@@ -1321,24 +1321,34 @@ fn edge_case_2a_terminal_idr_prose_guard_cropped_one_sided_and_partially_trimmed
         None,
         false,
     );
-    let post_int = dedup_post_crop_against_raw(
-        &raw_int,
-        run_idr_diags(
-            &slice_cropped_int,
-            ConstructCompartmentIntent::Cytosolic,
-            None,
-            true,
-        ),
+    let slice_int = run_idr_diags(
+        &slice_cropped_int,
+        ConstructCompartmentIntent::Cytosolic,
+        None,
+        true,
     );
+    assert!(
+        slice_int
+            .iter()
+            .any(|d| d.code.as_str() == "LONG_DISORDERED_SEGMENT"),
+        "Pre-dedup cropped interior IDR must remain present on cropped slice"
+    );
+    let post_int = dedup_post_crop_against_raw(&raw_int, slice_int);
     let int_crop_diag = raw_int
         .iter()
         .find(|d| d.code.as_str() == "LONG_DISORDERED_SEGMENT")
         .expect("cropped interior IDR");
+    // RW-19: unchanged interior IDR Warning/Info row is deduplicated from delta-only post_crop
+    // issues and omitted from resolved_codes (persists unchanged across crop).
     assert!(
-        post_int
+        !post_int
+            .diagnostics
             .iter()
-            .any(|d| d.code.as_str() == "LONG_DISORDERED_SEGMENT"),
-        "Active post-crop Warning/Info IDR row must remain present in post_crop_diagnostics"
+            .any(|d| d.code.as_str() == "LONG_DISORDERED_SEGMENT")
+            && !post_int
+                .resolved_codes
+                .contains(&crate::AuditDiagnosticCode::LongDisorderedSegment),
+        "Unchanged post-crop interior IDR row must be deduplicated without marking resolved: {post_int:?}"
     );
     assert!(
         int_crop_diag
@@ -1358,34 +1368,43 @@ fn edge_case_2a_terminal_idr_prose_guard_cropped_one_sided_and_partially_trimmed
         None,
         false,
     );
-    let post_os = dedup_post_crop_against_raw(
-        &raw_os,
-        run_idr_diags(
-            &slice_one_sided,
-            ConstructCompartmentIntent::Cytosolic,
-            None,
-            true,
-        ),
+    let slice_os = run_idr_diags(
+        &slice_one_sided,
+        ConstructCompartmentIntent::Cytosolic,
+        None,
+        true,
     );
+    assert!(
+        slice_os
+            .iter()
+            .any(|d| d.code.as_str() == "LONG_DISORDERED_SEGMENT"),
+        "Pre-dedup one-sided surviving IDR must remain present on cropped slice"
+    );
+    let post_os = dedup_post_crop_against_raw(&raw_os, slice_os);
     let one_sided_diag = raw_os
         .iter()
         .find(|d| d.code.as_str() == "LONG_DISORDERED_SEGMENT")
         .expect("one-sided terminal IDR");
     assert!(
-        post_os
-            .iter()
-            .any(|d| d.code.as_str() == "LONG_DISORDERED_SEGMENT"),
-        "One-sided surviving IDR must remain present in post_crop_diagnostics"
+        !post_os
+            .resolved_codes
+            .contains(&crate::AuditDiagnosticCode::LongDisorderedSegment),
+        "One-sided surviving IDR must never be marked resolved by crop: {post_os:?}"
     );
     let one_sided_rem = one_sided_diag.remediation.as_deref().unwrap_or("");
     assert!(one_sided_rem.contains("Terminal low-complexity/disordered tail"));
     assert!(!one_sided_rem.contains("Internal"));
     assert!(!one_sided_rem.contains("Δloop -> GGS"));
     assert!(!one_sided_rem.contains("SOLUBLE_CORE_CROP_SKIPPED"));
+}
 
-    // 3. Partially-trimmed terminal IDR (1..=70 cropped to 16..=200 -> clamped 16..=70 on cropped slice)
+#[test]
+fn edge_case_2a_terminal_idr_prose_guard_partially_trimmed() {
+    // Partially-trimmed terminal IDR (1..=70 cropped to 16..=200 -> clamped 16..=70 on cropped slice)
     let mut slice_partial = make_idr_test_chain(185, (16, 70), false, (16, 200), None);
-    zero_trims(&mut slice_partial);
+    let crop = slice_partial.soluble_core_crop.as_mut().expect("crop");
+    crop.trimmed_n_term_residues = 0;
+    crop.trimmed_c_term_residues = 0;
     let partial_rem = run_idr_diags(
         &slice_partial,
         ConstructCompartmentIntent::Cytosolic,
@@ -1683,11 +1702,27 @@ fn wave1c_dedup_post_crop_anchor_and_presence_only_pass_exemption() {
         ),
     ];
     let anchored = dedup_post_crop_against_raw(&raw_warn, full_post_all_matching);
-    assert_eq!(anchored.len(), 1);
-    assert_eq!(anchored[0].code.as_str(), "BUFFER_SOLUBILITY_PH74_PASS");
-    assert_eq!(anchored[0].severity, ConstructDiagnosticSeverity::Pass);
+    assert_eq!(anchored.diagnostics.len(), 1);
+    assert_eq!(
+        anchored.diagnostics[0].code.as_str(),
+        "BUFFER_SOLUBILITY_PH74_PASS"
+    );
+    assert_eq!(
+        anchored.diagnostics[0].severity,
+        ConstructDiagnosticSeverity::Pass
+    );
+    assert_eq!(
+        anchored.resolved_codes,
+        vec![crate::AuditDiagnosticCode::EndogenousProteaseCleavageSite]
+    );
+}
 
-    // Case 2: Presence-only Pass codes (`CLEAVABLE_TAG_DETECTED`, `SIGNAL_PEPTIDE_DETECTED`)
+#[test]
+fn wave1c_dedup_post_crop_presence_only_pass_exemption() {
+    use super::super::diagnostics::dedup_post_crop_against_raw;
+
+    let ch = make_idr_test_chain(150, (1, 30), true, (31, 150), None);
+    // Presence-only Pass codes (`CLEAVABLE_TAG_DETECTED`, `SIGNAL_PEPTIDE_DETECTED`)
     // are exempted from dedup so they appear in post_crop_diagnostics iff retained on cropped core,
     // while `INTER_DOMAIN_LINKER_SKIPPED` IS deduplicated even with clamped domain spans.
     let raw_with_sp = vec![
@@ -1727,6 +1762,10 @@ fn wave1c_dedup_post_crop_anchor_and_presence_only_pass_exemption() {
         ),
     ];
     let deduped = dedup_post_crop_against_raw(&raw_with_sp, post_with_sp);
-    assert_eq!(deduped.len(), 1);
-    assert_eq!(deduped[0].code.as_str(), "SIGNAL_PEPTIDE_DETECTED");
+    assert_eq!(deduped.diagnostics.len(), 1);
+    assert_eq!(
+        deduped.diagnostics[0].code.as_str(),
+        "SIGNAL_PEPTIDE_DETECTED"
+    );
+    assert!(deduped.resolved_codes.is_empty());
 }

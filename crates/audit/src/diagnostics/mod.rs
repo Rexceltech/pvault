@@ -10,7 +10,7 @@ mod one_d_and_topology;
 mod surface_and_evolution;
 
 pub use codes::AuditDiagnosticCode;
-pub(crate) use one_d_and_topology::resolve_active_idr_window;
+pub(crate) use one_d_and_topology::{is_cytosolic_n_degron_skipped, resolve_active_idr_window};
 pub(crate) use surface_and_evolution::OrthologComplexContext;
 pub(super) use surface_and_evolution::{
     append_novelty_diagnostics, collapse_uniform_opt_out_skipped_diagnostics,
@@ -21,10 +21,10 @@ use super::chain_eval::{
     ComplexStoichiometryKind, CropDecision, DomainCompleteness, FitnessEvalOutcome,
     LinkerEvalOutcome, RescueTrackOutcome, StructuredLiabilityMotif, SurfaceCysEval,
 };
-use super::dto::{ChainViabilityDto, ConstructDiagnosticItemDto};
+use super::dto::{ChainViabilityDto, ConstructDiagnosticItemDto, DiagnosticActionKind};
 use super::surface_and_rescue::{ProssRescueAbstention, SerpRescueAbstention};
 use super::terminal_arch::TerminalArchitecture;
-use complex_buffer::ComplexBufferOutcome;
+use complex_buffer::ComplexBufferDirective;
 use one_d_and_topology::{
     append_chain_buffer_and_chemical_diagnostics, append_chain_cleavage_tag_diagnostics,
     append_chain_disorder_and_gravy_diagnostics, append_chain_linker_diagnostics,
@@ -105,9 +105,9 @@ pub(crate) struct OneDDiagnosticsContext {
     /// Full-length expressed 1-based span of the longest contiguous poly-glutamine tract
     /// (`>= 36 aa`, Perutz et al. 1994) inside mature cargo.
     pub(crate) poly_gln_amyloid_span: Option<ConstructSpan1>,
-    /// Optional pre-resolved [`ComplexBufferOutcome`] for typed `ISOELECTRIC_CRASH_PH74`
-    /// cross-referencing.
-    pub(crate) complex_buffer_outcome: Option<ComplexBufferOutcome>,
+    /// Optional pre-resolved [`ComplexBufferDirective`] for inline `ISOELECTRIC_CRASH_PH74`
+    /// co-lysis pH remediation (`INV-PR3-RW9-INLINE-COLYSIS-PH-6`).
+    pub(crate) complex_buffer_directive: Option<ComplexBufferDirective>,
     /// Exact Wootton–Federhen (1993) 26-symbol Shannon sequence entropy (bits) of the active
     /// mature slice across all expression intents (`INV-S3A-SYN-GUARDS-8`).
     pub(crate) shannon_entropy_bits: Option<f32>,
@@ -164,6 +164,7 @@ pub(super) fn build_single_chain_diagnostics_with_pyrrolysine(
         input.chain,
         input.intent,
         input.execution_mode,
+        input.biology.topology,
         input.biology.signal_peptide,
         input.is_cropped_slice,
         input.raw_has_native_leading_sp,
@@ -299,34 +300,113 @@ pub(super) fn test_stub_chain(chain_id: u32, header: &str, seq_len: usize) -> Ch
     }
 }
 
-/// Selects one canonical anchor row (preferring the first `Pass` row, else the first row)
-/// from `full_post_crop` so cropped chains resolving raw defects never serialize `0` post-crop rows
-/// (`INV-W1C-2`).
-pub(crate) fn select_canonical_post_crop_anchor(
-    full_post_crop: &[ConstructDiagnosticItemDto],
-) -> Option<ConstructDiagnosticItemDto> {
-    full_post_crop
-        .iter()
-        .find(|d| d.severity == ConstructDiagnosticSeverity::Pass)
-        .or_else(|| full_post_crop.first())
-        .cloned()
+/// Cohesive output of [`dedup_post_crop_against_raw`] separating delta-only post-crop diagnostic
+/// rows from the sorted, deduplicated list of raw `Error`/`Warning`/`Info` codes completely
+/// resolved on the cropped slice (`INV-PR3-RW19-POST-CROP-DELTA-10`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PostCropDedupResult {
+    pub(crate) diagnostics: Vec<ConstructDiagnosticItemDto>,
+    pub(crate) resolved_codes: Vec<AuditDiagnosticCode>,
 }
 
-/// Deduplicates `full_post_crop` against `raw` (`INV-W1C-2`):
-/// - Retains all `Error`, `Warning`, and `Info` rows active on the cropped slice.
+#[inline]
+const fn is_issue_severity(sev: ConstructDiagnosticSeverity) -> bool {
+    matches!(
+        sev,
+        ConstructDiagnosticSeverity::Error
+            | ConstructDiagnosticSeverity::Warning
+            | ConstructDiagnosticSeverity::Info
+    )
+}
+
+type IssueSemanticKey<'a> = (
+    ConstructDiagnosticSeverity,
+    u8,
+    Option<ConstructSpan1>,
+    &'a str,
+    Option<&'a str>,
+    Option<&'static str>,
+    Option<&'a str>,
+);
+
+#[inline]
+fn issue_semantic_key(d: &ConstructDiagnosticItemDto) -> IssueSemanticKey<'_> {
+    (
+        d.severity,
+        d.category as u8,
+        d.span,
+        d.message.as_str(),
+        d.remediation.as_deref(),
+        d.action_kind.map(DiagnosticActionKind::as_str),
+        d.action_payload.as_deref(),
+    )
+}
+
+fn issue_multisets_equal(
+    raw_rows: &[&ConstructDiagnosticItemDto],
+    post_rows: &[&ConstructDiagnosticItemDto],
+) -> bool {
+    if raw_rows.len() != post_rows.len() {
+        return false;
+    }
+    if raw_rows.len() == 1 {
+        return issue_semantic_key(raw_rows[0]) == issue_semantic_key(post_rows[0]);
+    }
+    let mut raw_keys: Vec<IssueSemanticKey<'_>> =
+        raw_rows.iter().map(|d| issue_semantic_key(d)).collect();
+    let mut post_keys: Vec<IssueSemanticKey<'_>> =
+        post_rows.iter().map(|d| issue_semantic_key(d)).collect();
+    raw_keys.sort_unstable();
+    post_keys.sort_unstable();
+    raw_keys == post_keys
+}
+
+/// Selects one canonical resolution anchor from `full_post_crop` (preferring `Pass` -> `Skipped`,
+/// and if falling back to an `Error`/`Warning`/`Info` row of code `C`, returning ALL active rows
+/// for `C` to uphold whole-code completeness under `INV-PR3-RW19-POST-CROP-DELTA-10`).
+fn select_canonical_post_crop_anchor_rows(
+    full_post_crop: &[ConstructDiagnosticItemDto],
+) -> Vec<ConstructDiagnosticItemDto> {
+    if let Some(pass_row) = full_post_crop
+        .iter()
+        .find(|d| d.severity == ConstructDiagnosticSeverity::Pass)
+    {
+        return vec![pass_row.clone()];
+    }
+    if let Some(skip_row) = full_post_crop
+        .iter()
+        .find(|d| d.severity == ConstructDiagnosticSeverity::Skipped)
+    {
+        return vec![skip_row.clone()];
+    }
+    let Some(first) = full_post_crop.first() else {
+        return Vec::new();
+    };
+    let fallback_code = first.code;
+    full_post_crop
+        .iter()
+        .filter(|d| is_issue_severity(d.severity) && d.code == fallback_code)
+        .cloned()
+        .collect()
+}
+
+/// Deduplicates `full_post_crop` against `raw` into a lossless delta (`INV-W1C-2`,
+/// `INV-PR3-RW19-POST-CROP-DELTA-10`):
+/// - For `Error`/`Warning`/`Info` grouped by `code`:
+///   - Identical multiset `(severity, category, span, message, remediation, action_kind, action_payload)` -> omitted from `diagnostics` (unchanged active issue).
+///   - Present in `raw`, absent in `full_post_crop` -> omitted from `diagnostics`, added to `resolved_codes`.
+///   - Otherwise (new, count changed, or any semantic field changed) -> all `full_post_crop` rows for `code` emitted in `diagnostics`.
 /// - Retains presence-only `Pass` rows (`CLEAVABLE_TAG_DETECTED`, `RETAINED_AFFINITY_TAG_DETECTED`,
 ///   `SIGNAL_PEPTIDE_DETECTED`) whenever present on the cropped slice.
-/// - Omits other `Skipped` and `Pass` rows whose `(severity, category, code)` already exists in
-///   `raw` (eliminating duplicate `INTER_DOMAIN_LINKER_SKIPPED` and redundant unchanged `PASS`/
-///   `SKIPPED` rows).
+/// - Omits other `Skipped` and `Pass` rows whose `(severity, category, code)` already exists in `raw`.
 /// - Enforces the Mandatory Non-Empty Resolution Anchor when `raw` has any `Error`/`Warning` and
-///   deduplication would otherwise yield `0` rows from a non-empty `full_post_crop`.
+///   deduplication would otherwise yield `0` diagnostic rows from a non-empty `full_post_crop`.
 pub(crate) fn dedup_post_crop_against_raw(
     raw: &[ConstructDiagnosticItemDto],
     full_post_crop: Vec<ConstructDiagnosticItemDto>,
-) -> Vec<ConstructDiagnosticItemDto> {
+) -> PostCropDedupResult {
     if full_post_crop.is_empty() {
-        return Vec::new();
+        return PostCropDedupResult::default();
     }
     let raw_has_error_or_warning = raw.iter().any(|d| {
         matches!(
@@ -334,30 +414,59 @@ pub(crate) fn dedup_post_crop_against_raw(
             ConstructDiagnosticSeverity::Error | ConstructDiagnosticSeverity::Warning
         )
     });
-    let anchor = raw_has_error_or_warning
-        .then(|| select_canonical_post_crop_anchor(&full_post_crop))
-        .flatten();
+    let anchor_rows = if raw_has_error_or_warning {
+        select_canonical_post_crop_anchor_rows(&full_post_crop)
+    } else {
+        Vec::new()
+    };
+
+    let mut all_issue_codes: Vec<AuditDiagnosticCode> = raw
+        .iter()
+        .chain(full_post_crop.iter())
+        .filter(|d| is_issue_severity(d.severity))
+        .map(|d| d.code)
+        .collect();
+    all_issue_codes.sort_unstable();
+    all_issue_codes.dedup();
+
+    let mut unchanged_issue_codes: Vec<AuditDiagnosticCode> = Vec::new();
+    let mut resolved_codes: Vec<AuditDiagnosticCode> = Vec::new();
+    for code in all_issue_codes {
+        let raw_rows: Vec<&ConstructDiagnosticItemDto> = raw
+            .iter()
+            .filter(|d| is_issue_severity(d.severity) && d.code == code)
+            .collect();
+        let post_rows: Vec<&ConstructDiagnosticItemDto> = full_post_crop
+            .iter()
+            .filter(|d| is_issue_severity(d.severity) && d.code == code)
+            .collect();
+        if !raw_rows.is_empty() && post_rows.is_empty() {
+            resolved_codes.push(code);
+        } else if !raw_rows.is_empty() && issue_multisets_equal(&raw_rows, &post_rows) {
+            unchanged_issue_codes.push(code);
+        }
+    }
+
     let mut deduped: Vec<ConstructDiagnosticItemDto> = full_post_crop
         .into_iter()
         .filter(|c| {
-            let is_pass_or_skipped = matches!(
-                c.severity,
-                ConstructDiagnosticSeverity::Pass | ConstructDiagnosticSeverity::Skipped
-            );
-            let is_presence_only = c.code.is_presence_only_pass();
-            if !is_pass_or_skipped || is_presence_only {
+            if is_issue_severity(c.severity) {
+                return unchanged_issue_codes.binary_search(&c.code).is_err();
+            }
+            if c.code.is_presence_only_pass() {
                 return true;
             }
             !raw.iter()
                 .any(|r| r.severity == c.severity && r.category == c.category && r.code == c.code)
         })
         .collect();
-    if deduped.is_empty()
-        && let Some(anchor_row) = anchor
-    {
-        deduped.push(anchor_row);
+    if deduped.is_empty() && !anchor_rows.is_empty() {
+        deduped.extend(anchor_rows);
     }
-    deduped
+    PostCropDedupResult {
+        diagnostics: deduped,
+        resolved_codes,
+    }
 }
 
 pub(super) fn make_chain_pass_diagnostic(

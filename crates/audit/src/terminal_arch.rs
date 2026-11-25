@@ -11,7 +11,9 @@
 //!   construct lacks an active secretory leader (suppressed on `CroppedCore` slices whose raw
 //!   construct carries a native leading signal peptide or whose `CropDecision` preserves it).
 
-use crate::chain_eval::{ChainAuditExecutionMode, CropDecision, ResolvedSignalPeptide};
+use crate::chain_eval::{
+    ChainAuditExecutionMode, ChainTopologyClass, CropDecision, ResolvedSignalPeptide,
+};
 use crate::diagnostics::AuditDiagnosticCode;
 use crate::dto::{ChainViabilityDto, ConstructDiagnosticItemDto, DiagnosticActionKind};
 use pvault_core::biophysics::{
@@ -46,6 +48,7 @@ pub(crate) enum SignalPeptideOrderStatus {
 pub(crate) struct TerminalArchitecture<'a> {
     pub(crate) intent: ConstructCompartmentIntent,
     pub(crate) execution_mode: ChainAuditExecutionMode,
+    pub(crate) topology: ChainTopologyClass,
     pub(crate) detected_tags: &'a [DetectedTerminalTagDto],
     pub(crate) blocked_protease_sites: &'a [BlockedProteaseSiteDto],
     pub(crate) signal_peptide: SignalPeptideOrderStatus,
@@ -60,6 +63,7 @@ impl<'a> TerminalArchitecture<'a> {
         chain: &'a ChainViabilityDto,
         intent: ConstructCompartmentIntent,
         execution_mode: ChainAuditExecutionMode,
+        topology: ChainTopologyClass,
         resolved_sp: ResolvedSignalPeptide,
         is_cropped_slice: bool,
         raw_has_native_leading_sp: bool,
@@ -78,6 +82,7 @@ impl<'a> TerminalArchitecture<'a> {
         Self {
             intent,
             execution_mode,
+            topology,
             detected_tags,
             blocked_protease_sites,
             signal_peptide,
@@ -148,14 +153,21 @@ impl<'a> TerminalArchitecture<'a> {
         }
         match self.signal_peptide {
             SignalPeptideOrderStatus::NativeLeading { span, .. } => {
-                emit_native_leading_sp_diagnostic(chain, self.intent, span, out);
+                emit_native_leading_sp_diagnostic(chain, self.intent, self.topology, span, out);
             }
             SignalPeptideOrderStatus::MisorderedBehindTag {
                 leading_tag_span,
                 sp_span,
                 ..
             } => {
-                emit_misordered_sp_diagnostic(chain, self.intent, leading_tag_span, sp_span, out);
+                emit_misordered_sp_diagnostic(
+                    chain,
+                    self.intent,
+                    self.topology,
+                    leading_tag_span,
+                    sp_span,
+                    out,
+                );
             }
             SignalPeptideOrderStatus::Absent => {
                 self.maybe_emit_missing_sp_in_secreted(chain, crop_decision, out);
@@ -281,6 +293,7 @@ fn resolve_signal_peptide_order_status(
 fn emit_native_leading_sp_diagnostic(
     chain: &ChainViabilityDto,
     intent: ConstructCompartmentIntent,
+    topology: ChainTopologyClass,
     sp_span: ConstructSpan1,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
@@ -289,7 +302,7 @@ fn emit_native_leading_sp_diagnostic(
     let end_pos = u16::try_from(chain.seq_len).unwrap_or(u16::MAX);
     match intent {
         ConstructCompartmentIntent::Cytosolic => {
-            let remediation = build_cytosolic_sp_remediation(chain, next_start, end_pos);
+            let remediation = build_cytosolic_sp_remediation(chain, topology, next_start, end_pos);
             out.push(
                 ConstructDiagnosticItemDto::for_chain(
                     chain,
@@ -326,6 +339,7 @@ fn emit_native_leading_sp_diagnostic(
 fn emit_misordered_sp_diagnostic(
     chain: &ChainViabilityDto,
     intent: ConstructCompartmentIntent,
+    topology: ChainTopologyClass,
     leading_tag_span: ConstructSpan1,
     sp_span: ConstructSpan1,
     out: &mut Vec<ConstructDiagnosticItemDto>,
@@ -337,7 +351,7 @@ fn emit_misordered_sp_diagnostic(
     let end_pos = u16::try_from(chain.seq_len).unwrap_or(u16::MAX);
     match intent {
         ConstructCompartmentIntent::Cytosolic => {
-            let remediation = build_cytosolic_sp_remediation(chain, next_start, end_pos);
+            let remediation = build_cytosolic_sp_remediation(chain, topology, next_start, end_pos);
             out.push(
                 ConstructDiagnosticItemDto::for_chain(
                     chain,
@@ -383,9 +397,19 @@ fn emit_misordered_sp_diagnostic(
 
 fn build_cytosolic_sp_remediation(
     chain: &ChainViabilityDto,
+    topology: ChainTopologyClass,
     next_start: u16,
     end_pos: u16,
 ) -> String {
+    // INV-PR3-RW15-CYTOSOLIC-MEMBRANE-RECONCILE-7: reconcile SP remediation with
+    // `OMP_BETA_BARREL_IN_CYTOSOLIC` / uncroppable `TM_IN_CYTOSOLIC` by advising "Membrane"
+    // rather than contradicting with "Secreted".
+    if topology.is_outer_membrane_beta_barrel() {
+        return format!(
+            "Switch compartment intent to Membrane for native outer-membrane β-barrel translocation (or strip signal peptide 1..={} to {next_start}..={end_pos} for inclusion-body refolding in detergent/liposomes).",
+            next_start.saturating_sub(1),
+        );
+    }
     if let Some(crop) = chain.soluble_core_crop.as_ref()
         && chain.tm_helices > 0
         && crop.crop_applied
@@ -396,6 +420,10 @@ fn build_cytosolic_sp_remediation(
             "Strip signal peptide (crop to {next_start}..={end_pos}; downstream transmembrane anchor(s) also require soluble core crop {}..={}) or switch compartment intent to Secreted.",
             rec.start_1based(),
             rec.end_1based(),
+        )
+    } else if chain.tm_helices > 0 {
+        format!(
+            "Switch compartment intent to Membrane for native membrane translocation (or strip signal peptide to {next_start}..={end_pos} alongside transmembrane removal if a soluble ectodomain exists)."
         )
     } else {
         format!(
@@ -504,6 +532,7 @@ mod tests {
             &chain,
             ConstructCompartmentIntent::Secreted,
             ChainAuditExecutionMode::FullProtein,
+            ChainTopologyClass::Globular,
             resolved_sp,
             false,
             false,
@@ -531,6 +560,7 @@ mod tests {
             &chain,
             ConstructCompartmentIntent::Secreted,
             ChainAuditExecutionMode::FullProtein,
+            ChainTopologyClass::Globular,
             resolved_sp,
             false,
             false,
@@ -555,6 +585,7 @@ mod tests {
             &chain,
             ConstructCompartmentIntent::Secreted,
             ChainAuditExecutionMode::FullProtein,
+            ChainTopologyClass::Globular,
             resolved_sp,
             false,
             false,

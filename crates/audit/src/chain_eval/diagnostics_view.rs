@@ -16,7 +16,7 @@ use super::{
 use crate::diagnostics::{
     ChainDiagnosticsInput, ChainTwoSliceDiagnostics, OneDDiagnosticsContext,
     OrthologComplexContext, build_single_chain_diagnostics_with_pyrrolysine,
-    resolve_active_idr_window,
+    is_cytosolic_n_degron_skipped, resolve_active_idr_window,
 };
 use crate::dto::{
     ChainSurfaceAuditDto, ChainViabilityDto, ConstructAuditQuery, ConstructDiagnosticItemDto,
@@ -318,7 +318,7 @@ fn build_one_d_diagnostics_context(
         mature_post_sp_gravy,
         protein_sol_outcome,
         poly_gln_amyloid_span,
-        complex_buffer_outcome: None,
+        complex_buffer_directive: None,
         shannon_entropy_bits,
     }
 }
@@ -1554,6 +1554,104 @@ fn merge_raw_tail_cysteines_and_snapshot_core(
     Some(cropped_core_snapshot)
 }
 
+fn apply_raw_dto_protein_sol_and_ndegron_gates(
+    chain_dto: &mut ChainViabilityDto,
+    intent: ConstructCompartmentIntent,
+    biology: ChainBiologyClass,
+    is_unpartitionable_multipass: bool,
+    raw_membrane_n_term_topology: MembraneNTermTopology,
+) {
+    // INV-W2A-MULTIPASS-HINT-HYGIENE-5 & INV-PR3-RW15-CYTOSOLIC-MEMBRANE-RECONCILE-7:
+    // lockstep DTO/diagnostic parity when skipping Protein-Sol on cytosolic OMP β-barrels or
+    // constructs with active α-helical TM spans.
+    if (intent == ConstructCompartmentIntent::Cytosolic
+        && (biology.topology.is_outer_membrane_beta_barrel() || chain_dto.tm_helices >= 1))
+        || is_unpartitionable_multipass
+    {
+        chain_dto.protein_sol_score = None;
+    }
+    // INV-PR3-RW16-NDEGRON-CLEAR-8: clear cytosolic N-degron DTO payloads on sequestered
+    // Secreted / Membrane N_out / SP-bearing chains so scary cytosolic advice never leaks.
+    if is_cytosolic_n_degron_skipped(intent, biology, raw_membrane_n_term_topology)
+        && let Some(ref mut cp) = chain_dto.cleavage_profile
+    {
+        cp.mature_n_degron = None;
+        cp.n_degron_summary = None;
+    }
+}
+
+struct RawCropAndVariants {
+    crop_decision: super::CropDecision,
+    is_unpartitionable_multipass: bool,
+    has_native_leading_sp: bool,
+    recommended_variants: Vec<crate::SynthesizedConstructVariantDto>,
+}
+
+fn resolve_raw_crop_and_variants(
+    chain_dto: &ChainViabilityDto,
+    expressed_poly: ExpressedPolypeptide<'_>,
+    query: &ConstructAuditQuery,
+    evo_meta: &ChainEvoFinalizeMeta<'_>,
+    iface_mask_ref: FrameMaskRef<'_, Construct>,
+    pocket_mask_ref: FrameMaskRef<'_, Construct>,
+) -> Option<RawCropAndVariants> {
+    let raw_active_bio_window = resolve_active_idr_window(chain_dto, false);
+    let raw_crop = chain_dto.soluble_core_crop.as_ref()?;
+    let crop_decision = crate::crop_3d::resolve_intent_crop_decision(
+        raw_crop,
+        query.intent,
+        evo_meta.crop_abstention_reason,
+        raw_active_bio_window,
+    );
+    let is_unpartitionable_multipass = crate::crop_3d::is_unpartitionable_multipass_tm_in_cytosolic(
+        query.intent,
+        chain_dto.tm_helices,
+        raw_crop,
+        &crop_decision,
+    );
+    let has_native_leading_sp = chain_dto.has_signal_peptide
+        && raw_crop
+            .topology_spans
+            .iter()
+            .find(|s| s.kind == TopologySpanKind::SignalPeptide)
+            .is_none_or(|s| s.span.start_1based() == 1);
+    let authoritative_baseline_verdict = chain_dto
+        .cropped_buffer_audit
+        .as_ref()
+        .or(chain_dto.buffer_audit.as_ref())
+        .map(IsoelectricBufferAuditDto::buffer_zone_verdict);
+    let cleaved_mature_span = chain_dto.cleavage_profile.as_ref().and_then(|cp| {
+        (cp.cleavage_pos.is_some() || cp.c_cleavage_pos.is_some())
+            .then_some(cp.mature_span)
+            .flatten()
+    });
+    let recommended_variants = synthesize_variant_panel_with_context(&VariantSynthesisContext {
+        header: &chain_dto.header,
+        raw_residues: expressed_poly.residues(),
+        raw_termini: expressed_poly.termini(),
+        intent: query.intent,
+        soluble_core_crop: raw_crop,
+        crop_decision: &crop_decision,
+        surface_audit: chain_dto.surface_audit.as_ref(),
+        construct_rescue: chain_dto.construct_rescue.as_ref(),
+        clade_profile: evo_meta.clade_profile,
+        aligned_query_cols: evo_meta.aligned_query_cols,
+        quaternary_interface_mask: iface_mask_ref,
+        cofactor_pocket_mask: pocket_mask_ref,
+        include_mutagenic_rescue: query.include_rescue,
+        raw_non_titratable_cys_masked: evo_meta.raw_non_titratable_cys_masked,
+        cropped_non_titratable_cys_masked: evo_meta.cropped_non_titratable_cys_masked,
+        authoritative_baseline_verdict,
+        cleaved_mature_span,
+    });
+    Some(RawCropAndVariants {
+        crop_decision,
+        is_unpartitionable_multipass,
+        has_native_leading_sp,
+        recommended_variants,
+    })
+}
+
 fn attach_variants_and_finalize_diagnostics(
     chain_dto: &mut ChainViabilityDto,
     expressed_poly: ExpressedPolypeptide<'_>,
@@ -1567,70 +1665,33 @@ fn attach_variants_and_finalize_diagnostics(
     ),
 ) -> ChainTwoSliceDiagnostics {
     let query = query_ctx.query;
-    let raw_residues = expressed_poly.residues();
     let cropped_core_surface = merge_raw_tail_cysteines_and_snapshot_core(
         &mut chain_dto.surface_audit,
         evo_meta.raw_tail_exposed_free_cysteines,
         evo_meta.raw_tail_buried_free_cysteines_count,
     );
-    let raw_active_bio_window = resolve_active_idr_window(chain_dto, false);
-    let Some(raw_crop) = chain_dto.soluble_core_crop.as_ref() else {
-        return ChainTwoSliceDiagnostics::default();
-    };
-    let raw_crop_decision = crate::crop_3d::resolve_intent_crop_decision(
-        raw_crop,
-        query.intent,
-        evo_meta.crop_abstention_reason,
-        raw_active_bio_window,
-    );
-    // INV-W2A-MULTIPASS-HINT-HYGIENE-5: lockstep DTO/diagnostic parity when skipping Protein-Sol
-    // on unpartitionable multi-pass TM chains under Cytosolic intent.
-    if crate::crop_3d::is_unpartitionable_multipass_tm_in_cytosolic(
-        query.intent,
-        chain_dto.tm_helices,
-        raw_crop,
-        &raw_crop_decision,
-    ) {
-        chain_dto.protein_sol_score = None;
-    }
-    let raw_has_native_leading_sp = chain_dto.has_signal_peptide
-        && raw_crop
-            .topology_spans
-            .iter()
-            .find(|s| s.kind == TopologySpanKind::SignalPeptide)
-            .is_none_or(|s| s.span.start_1based() == 1);
     let iface_mask_ref = FrameMaskRef::<Construct>::new(quaternary_interface_mask);
     let pocket_mask_ref = FrameMaskRef::<Construct>::new(evo_meta.cofactor_pocket_mask);
-    let authoritative_baseline_verdict = chain_dto
-        .cropped_buffer_audit
-        .as_ref()
-        .or(chain_dto.buffer_audit.as_ref())
-        .map(IsoelectricBufferAuditDto::buffer_zone_verdict);
-    let cleaved_mature_span = chain_dto.cleavage_profile.as_ref().and_then(|cp| {
-        (cp.cleavage_pos.is_some() || cp.c_cleavage_pos.is_some())
-            .then_some(cp.mature_span)
-            .flatten()
-    });
-    chain_dto.recommended_variants =
-        synthesize_variant_panel_with_context(&VariantSynthesisContext {
-            header: &chain_dto.header,
-            raw_residues,
-            raw_termini: expressed_poly.termini(),
-            intent: query.intent,
-            soluble_core_crop: raw_crop,
-            crop_decision: &raw_crop_decision,
-            surface_audit: chain_dto.surface_audit.as_ref(),
-            construct_rescue: chain_dto.construct_rescue.as_ref(),
-            clade_profile: evo_meta.clade_profile,
-            aligned_query_cols: evo_meta.aligned_query_cols,
-            quaternary_interface_mask: iface_mask_ref,
-            cofactor_pocket_mask: pocket_mask_ref,
-            include_mutagenic_rescue: query.include_rescue,
-            raw_non_titratable_cys_masked: evo_meta.raw_non_titratable_cys_masked,
-            cropped_non_titratable_cys_masked: evo_meta.cropped_non_titratable_cys_masked,
-            authoritative_baseline_verdict,
-            cleaved_mature_span,
-        });
+    let Some(resolved) = resolve_raw_crop_and_variants(
+        chain_dto,
+        expressed_poly,
+        query,
+        evo_meta,
+        iface_mask_ref,
+        pocket_mask_ref,
+    ) else {
+        return ChainTwoSliceDiagnostics::default();
+    };
+    let raw_crop_decision = resolved.crop_decision;
+    let raw_has_native_leading_sp = resolved.has_native_leading_sp;
+    chain_dto.recommended_variants = resolved.recommended_variants;
+    apply_raw_dto_protein_sol_and_ndegron_gates(
+        chain_dto,
+        query.intent,
+        evo_meta.biology,
+        resolved.is_unpartitionable_multipass,
+        raw_membrane_n_term_topology,
+    );
 
     let raw_diags = build_mature_raw_chain_diagnostics(
         chain_dto,
@@ -1949,19 +2010,30 @@ fn resolve_cropped_polypeptide<'a>(
 fn resolve_cropped_crop_decision_and_apply_protein_sol_gate(
     cropped_view: &mut ChainViabilityDto,
     intent: ConstructCompartmentIntent,
+    cropped_biology: ChainBiologyClass,
 ) -> crate::CropDecision {
     let active_idr_window = resolve_active_idr_window(cropped_view, true);
     let Some(crop) = cropped_view.soluble_core_crop.as_ref() else {
+        if intent == ConstructCompartmentIntent::Cytosolic
+            && (cropped_biology.topology.is_outer_membrane_beta_barrel()
+                || cropped_view.tm_helices >= 1)
+        {
+            cropped_view.protein_sol_score = None;
+        }
         return crate::CropDecision::NotNeeded;
     };
     let decision =
         crate::crop_3d::resolve_intent_crop_decision(crop, intent, None, active_idr_window);
-    if crate::crop_3d::is_unpartitionable_multipass_tm_in_cytosolic(
-        intent,
-        cropped_view.tm_helices,
-        crop,
-        &decision,
-    ) {
+    if (intent == ConstructCompartmentIntent::Cytosolic
+        && (cropped_biology.topology.is_outer_membrane_beta_barrel()
+            || cropped_view.tm_helices >= 1))
+        || crate::crop_3d::is_unpartitionable_multipass_tm_in_cytosolic(
+            intent,
+            cropped_view.tm_helices,
+            crop,
+            &decision,
+        )
+    {
         cropped_view.protein_sol_score = None;
     }
     decision
@@ -2021,15 +2093,24 @@ fn build_cropped_core_chain_diagnostics(
             surface_audit: cropped_core_surface,
         },
     );
-    let cropped_crop_decision =
-        resolve_cropped_crop_decision_and_apply_protein_sol_gate(&mut cropped_view, query.intent);
+    let cropped_biology = evo_meta
+        .biology
+        .for_cropped_slice(cropped_view.tm_helices, rec_span);
+    let cropped_crop_decision = resolve_cropped_crop_decision_and_apply_protein_sol_gate(
+        &mut cropped_view,
+        query.intent,
+        cropped_biology,
+    );
+    if is_cytosolic_n_degron_skipped(query.intent, cropped_biology, raw_membrane_n_term_topology)
+        && let Some(ref mut cp) = cropped_view.cleavage_profile
+    {
+        cp.mature_n_degron = None;
+        cp.n_degron_summary = None;
+    }
     let raw_topo_spans = chain_dto
         .soluble_core_crop
         .as_ref()
         .map_or(&[][..], |c| c.topology_spans.as_slice());
-    let cropped_biology = evo_meta
-        .biology
-        .for_cropped_slice(cropped_view.tm_helices, rec_span);
     let cropped_sec_positions = collect_selenocysteine_positions(cropped_slice, crop_s0 as u16);
     let cropped_pyl_positions = collect_pyrrolysine_positions(cropped_slice, crop_s0 as u16);
     Some(emit_cropped_core_diagnostics(

@@ -553,6 +553,7 @@ fn finalize_phase_a_test_report(
         let (pc_issues, pc_checks) = crate::fasta_input::partition_raw_diagnostics(pc_diags);
         crate::PostCropDeltaDto {
             issues: pc_issues,
+            resolved_codes: Vec::new(),
             checks: pc_checks,
             evaluated_chain_ids: cropped_ids,
         }
@@ -632,7 +633,7 @@ fn build_phase_a_homomer_class_test_report(
     };
     let mut diag_out = crate::ReportDiagnosticOutputs {
         diagnostics: &mut diags,
-        post_crop_diagnostics: &mut pc_diags,
+        pre_dedup_post_crop_diagnostics: &mut pc_diags,
         cropped_chain_ids: &mut cropped_ids,
     };
     let mut mpnn_handoff = None;

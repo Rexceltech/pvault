@@ -36,7 +36,7 @@ use crate::diagnostics::{
     ChainDiagnosticsInput, OneDDiagnosticsContext, OrthologComplexContext,
     build_single_chain_diagnostics,
     complex_buffer::{
-        ComplexBufferOutcome, evaluate_complex_colysis_ph_diagnostics,
+        ComplexBufferDirective, evaluate_complex_colysis_ph_diagnostics,
         reconcile_chain_isoelectric_cross_refs,
     },
 };
@@ -1100,14 +1100,23 @@ fn wave4b_4_hba_hbb_typed_narrow_window_cross_reference() {
         action_kind: None,
         action_payload: None,
     }];
-    reconcile_chain_isoelectric_cross_refs(&mut synth_diags, ComplexBufferOutcome::NarrowWindow);
+    reconcile_chain_isoelectric_cross_refs(
+        &mut synth_diags,
+        ComplexBufferDirective::NarrowWindow {
+            ph_min: 6.50,
+            ph_max: 6.75,
+            optimal_ph: 6.60,
+            recommended_buffer: "MES",
+        },
+    );
     assert!(
         synth_diags[0]
             .remediation
             .as_deref()
             .is_some_and(|r| r.contains("COMPLEX_BUFFER_PH_NARROW_WINDOW")
+                && r.contains("6.60")
                 && !r.contains("COMPLEX_BUFFER_PH_CONFLICT")),
-        "reconcile_chain_isoelectric_cross_refs must rewrite to exact emitted code"
+        "reconcile_chain_isoelectric_cross_refs must rewrite to exact concrete narrow directive"
     );
 }
 

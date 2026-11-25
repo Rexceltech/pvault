@@ -239,8 +239,9 @@ fn wave2a_his6_mbp_tev_gfp_bifurcates_without_pdom_and_translates_all_coords() {
     ));
 
     let gfp_len_u16 = u16::try_from(gfp_wt.len()).expect("len");
-    let (_, p3d_gfp) =
+    let (_, mut p3d_gfp) =
         build_wave6_p3d_vault_chain("P42212", &gfp_wt, 1..=gfp_wt.len(), (0, gfp_len_u16));
+    p3d_gfp.source = pvault_core::types::StructureSource::WwPdb;
     let svc = build_service_with_stockholm_and_p3d(tmp.path(), &sto, vec![p3d_gfp]);
 
     let prefix = format!("MGSSHHHHHHSSG{CANONICAL_MBP}GGGGSENLYFQG");

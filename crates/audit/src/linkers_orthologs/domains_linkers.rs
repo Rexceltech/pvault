@@ -1243,8 +1243,100 @@ fn build_domain_span_dtos(
         .collect()
 }
 
-const MIN_TEMPLATE_IDENTITY_PCT: usize = 90;
+const MIN_TEMPLATE_IDENTITY_PCT: usize = 85;
 const MAX_TEMPLATE_SUBSTITUTIONS: usize = 8;
+
+/// Authoritative reference sequence for computing `ChainViabilityDto::template_mutations`
+/// (`INV-PR3-RW11-TEMPLATE-MUTATIONS-9`): arbitrary sequence-cluster centroid diffing is retired.
+#[derive(Copy, Clone, Debug)]
+pub(crate) enum TemplateMutationReference<'a> {
+    #[cfg(test)]
+    ExplicitParent(&'a [Residue]),
+    ExperimentalPdbTemplate(&'a [Residue]),
+}
+
+impl<'a> TemplateMutationReference<'a> {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn residues(self) -> &'a [Residue] {
+        match self {
+            #[cfg(test)]
+            Self::ExplicitParent(seq) => seq,
+            Self::ExperimentalPdbTemplate(seq) => seq,
+        }
+    }
+}
+
+/// Computes exact point substitutions relative to an authoritative [`TemplateMutationReference`]
+/// under `INV-PR3-RW11-TEMPLATE-MUTATIONS-9`: identity `>= 85%` over aligned core, `<= 8`
+/// substitutions, and zero internal indels in the aligned core.
+#[must_use]
+pub(crate) fn evaluate_template_mutations_against_reference(
+    construct_residues: &[Residue],
+    reference: TemplateMutationReference<'_>,
+) -> Vec<ConstructTemplateMutationDto> {
+    let ref_seq = reference.residues();
+    if construct_residues.is_empty()
+        || ref_seq.is_empty()
+        || construct_residues.len() > usize::from(u16::MAX)
+    {
+        return Vec::new();
+    }
+    let proj = FrameProjection::<Member, Construct>::build(ref_seq, construct_residues);
+    let Some((first_q, first_r)) = (0..construct_residues.len()).find_map(|q| {
+        proj.project_back_raw_0based(q)
+            .map(|r| (q, usize::from(r.get())))
+    }) else {
+        return Vec::new();
+    };
+    let Some((last_q, last_r)) = (0..construct_residues.len()).rev().find_map(|q| {
+        proj.project_back_raw_0based(q)
+            .map(|r| (q, usize::from(r.get())))
+    }) else {
+        return Vec::new();
+    };
+    let aligned_len = last_q.saturating_sub(first_q).saturating_add(1);
+    if aligned_len == 0 || last_r.saturating_sub(first_r).saturating_add(1) != aligned_len {
+        return Vec::new();
+    }
+
+    let mut matches = 0usize;
+    let mut mutations = Vec::new();
+    for (offset, q_idx) in (first_q..=last_q).enumerate() {
+        let expected_r = first_r + offset;
+        let Some(mapped_r) = proj.project_back_raw_0based(q_idx) else {
+            return Vec::new();
+        };
+        if usize::from(mapped_r.get()) != expected_r {
+            return Vec::new();
+        }
+        let r_res = ref_seq[expected_r];
+        let q_res = construct_residues[q_idx];
+        if r_res == q_res {
+            matches += 1;
+        } else {
+            let ref_ch = char::from(r_res.to_ascii_upper());
+            let alt_ch = char::from(q_res.to_ascii_upper());
+            let Some(pos_1based) = pvault_core::types::ConstructPos1::try_from_usize(q_idx + 1)
+            else {
+                return Vec::new();
+            };
+            mutations.push(ConstructTemplateMutationDto {
+                pos_1based,
+                ref_residue: ref_ch,
+                alt_residue: alt_ch,
+                hgvs_short: format!("{ref_ch}{pos_1based}{alt_ch}"),
+            });
+            if mutations.len() > MAX_TEMPLATE_SUBSTITUTIONS {
+                return Vec::new();
+            }
+        }
+    }
+    if matches.saturating_mul(100) < aligned_len.saturating_mul(MIN_TEMPLATE_IDENTITY_PCT) {
+        return Vec::new();
+    }
+    mutations
+}
 
 #[derive(Copy, Clone)]
 pub(crate) struct DomainEvalChainContext<'a> {
@@ -2081,7 +2173,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     /// normalizes domain DTOs, evaluates inter-domain linkers bounded by `target_core_bounds`,
     /// and computes template point mutations.
     pub(crate) fn finalize_chain_domains_and_linkers(
-        self,
         chain: &ParsedFastaChain,
         ctx: DomainEvalChainContext<'_>,
         spine: &PrecomputedChainSpine,
@@ -2144,8 +2235,20 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     && lnk.span.end_1based() <= core.end_1based()
             });
         }
-        let template_mutations =
-            self.evaluate_chain_template_mutations(&chain.residues, ctx.matched_seq_id);
+        let template_mutations = spine
+            .pre_resolved_3d
+            .as_deref()
+            .filter(|p3d| {
+                p3d.resolved_3d
+                    .structure_source
+                    .is_some_and(pvault_core::types::StructureSource::is_experimental)
+            })
+            .map_or_else(Vec::new, |p3d| {
+                evaluate_template_mutations_against_reference(
+                    &chain.residues,
+                    TemplateMutationReference::ExperimentalPdbTemplate(p3d.active_3d_residues()),
+                )
+            });
         ChainDomainsAndLinkers {
             domains,
             pdom_sea_spans,
@@ -2156,85 +2259,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             template_mutations,
             inter_domain_linkers: linkers,
         }
-    }
-
-    /// Computes exact point substitutions relative to `matched_seq_id` under `INV-SCHEMATIC-3`:
-    /// identity >= 90%, <= 8 substitutions, and zero internal indels in the aligned core.
-    pub(crate) fn evaluate_chain_template_mutations(
-        self,
-        construct_residues: &[Residue],
-        matched_seq_id: Option<u32>,
-    ) -> Vec<ConstructTemplateMutationDto> {
-        let Some(sid) = matched_seq_id.and_then(SeqId::new) else {
-            return Vec::new();
-        };
-        if construct_residues.is_empty() || construct_residues.len() > usize::from(u16::MAX) {
-            return Vec::new();
-        }
-        let mut cluster_cache = None;
-        let mut ref_seq = Vec::new();
-        if self
-            .reader()
-            .decode_sequence_with_cluster_cache(sid, &mut cluster_cache, &mut ref_seq)
-            .is_err()
-            || ref_seq.is_empty()
-        {
-            return Vec::new();
-        }
-        let proj = FrameProjection::<Member, Construct>::build(&ref_seq, construct_residues);
-        let Some((first_q, first_r)) = (0..construct_residues.len()).find_map(|q| {
-            proj.project_back_raw_0based(q)
-                .map(|r| (q, usize::from(r.get())))
-        }) else {
-            return Vec::new();
-        };
-        let Some((last_q, last_r)) = (0..construct_residues.len()).rev().find_map(|q| {
-            proj.project_back_raw_0based(q)
-                .map(|r| (q, usize::from(r.get())))
-        }) else {
-            return Vec::new();
-        };
-        let aligned_len = last_q.saturating_sub(first_q).saturating_add(1);
-        if aligned_len == 0 || last_r.saturating_sub(first_r).saturating_add(1) != aligned_len {
-            return Vec::new();
-        }
-
-        let mut matches = 0usize;
-        let mut mutations = Vec::new();
-        for (offset, q_idx) in (first_q..=last_q).enumerate() {
-            let expected_r = first_r + offset;
-            let Some(mapped_r) = proj.project_back_raw_0based(q_idx) else {
-                return Vec::new();
-            };
-            if usize::from(mapped_r.get()) != expected_r {
-                return Vec::new();
-            }
-            let r_res = ref_seq[expected_r];
-            let q_res = construct_residues[q_idx];
-            if r_res == q_res {
-                matches += 1;
-            } else {
-                let ref_ch = char::from(r_res.to_ascii_upper());
-                let alt_ch = char::from(q_res.to_ascii_upper());
-                let Some(pos_1based) = pvault_core::types::ConstructPos1::try_from_usize(q_idx + 1)
-                else {
-                    return Vec::new();
-                };
-                mutations.push(ConstructTemplateMutationDto {
-                    pos_1based,
-                    ref_residue: ref_ch,
-                    alt_residue: alt_ch,
-                    hgvs_short: format!("{ref_ch}{pos_1based}{alt_ch}"),
-                });
-                if mutations.len() > MAX_TEMPLATE_SUBSTITUTIONS {
-                    return Vec::new();
-                }
-            }
-        }
-        if matches.saturating_mul(100) < aligned_len.saturating_mul(MIN_TEMPLATE_IDENTITY_PCT) {
-            return Vec::new();
-        }
-        mutations
     }
 
     fn collect_domain_lookup_stems(

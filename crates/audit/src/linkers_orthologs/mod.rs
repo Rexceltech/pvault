@@ -18,7 +18,8 @@ pub(crate) use domains_linkers::{
 };
 #[cfg(test)]
 pub(crate) use domains_linkers::{
-    detect_deterministic_large_n_fusion_tag, extract_canonical_uniprot_stem,
+    TemplateMutationReference, detect_deterministic_large_n_fusion_tag,
+    evaluate_template_mutations_against_reference, extract_canonical_uniprot_stem,
     extract_chain_header_annotations, is_authoritative_ig_domain_chain, is_ig_pfam_family_name,
     is_uniparc_accession, normalize_non_overlapping_labeled_domains,
 };

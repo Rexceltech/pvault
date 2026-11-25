@@ -376,10 +376,75 @@ pub(crate) enum ChainConflictCompartment {
 
 const _: () = assert!(core::mem::size_of::<Option<ChainConflictCompartment>>() == 1);
 
+/// Returns `true` iff `hints` represent a peripheral inner-leaflet / prenylated cytosolic protein
+/// (`cell_membrane` / `plasma_membrane` paired with an intracellular/cytoplasmic hint, zero
+/// extracellular/secretory-organelle/outer-membrane hints) backed by 0 TM helices, 0 signal
+/// peptide, and `< 2` oxidizing 3D disulfides (`INV-PR3-RW7-PERIPHERAL-MEMBRANE-5`).
+fn is_peripheral_inner_leaflet_cytosolic(chain: &ChainViabilityDto) -> bool {
+    if chain.tm_helices > 0
+        || chain.has_signal_peptide
+        || crate::chain_eval::ChainTopologyClass::has_outer_membrane_hint(&chain.compartment_hints)
+    {
+        return false;
+    }
+    let total_oxidizing_disulfides = chain.surface_audit.as_ref().map_or(0usize, |surf| {
+        let non_cxxc = surf
+            .disulfide_pairs
+            .iter()
+            .filter(|pair| pair.res_j_1based.get().abs_diff(pair.res_i_1based.get()) >= 4)
+            .count();
+        non_cxxc.saturating_add(usize::from(surf.interchain_disulfide_cysteines_count))
+    });
+    if total_oxidizing_disulfides >= 2 {
+        return false;
+    }
+    let mut has_cell_membrane = false;
+    let mut has_intracellular = false;
+    for hint in &chain.compartment_hints {
+        let lower = hint.to_ascii_lowercase();
+        if lower.contains("secreted")
+            || lower.contains("extracellular")
+            || lower.contains("periplasm")
+            || lower.contains("outer_membrane")
+            || lower.contains("outer membrane")
+            || lower.contains("endoplasmic")
+            || lower.contains("golgi")
+            || lower.contains("lysosome")
+            || lower.contains("vacuole")
+            || lower.contains("endosome")
+            || lower.contains("exosome")
+        {
+            return false;
+        }
+        if lower.contains("cell_membrane")
+            || lower.contains("cell membrane")
+            || lower.contains("plasma_membrane")
+            || lower.contains("plasma membrane")
+        {
+            has_cell_membrane = true;
+        } else if lower.contains("membrane") {
+            return false;
+        }
+        if lower.contains("cytoplasm")
+            || lower.contains("cytosol")
+            || lower.contains("intracellular")
+            || lower.contains("nucleus")
+            || lower.contains("mitochondri")
+            || lower.contains("chloroplast")
+            || lower.contains("peroxisome")
+        {
+            has_intracellular = true;
+        }
+    }
+    has_cell_membrane && has_intracellular
+}
+
 /// Classifies a chain into a pure conflict macro-compartment using curated/consensus
-/// `compartment_hints` first, falling back to first-principles biophysical indicators
-/// (`SP || >= 2 non-CXXC 3D disulfides` vs. `!SP && tm_helices == 0 && non_cxxc_disulfides == 0`)
-/// strictly when `compartment_hints` is empty (`INV-P3DJOIN-V10-QUATERNARY-COMPARTMENT-1`).
+/// `compartment_hints` first (with peripheral inner-leaflet cytosolic recognition for 0-TM/0-SP
+/// `cell_membrane` + intracellular chains under `INV-PR3-RW7-PERIPHERAL-MEMBRANE-5`), falling back
+/// to first-principles biophysical indicators (`SP || >= 2 non-CXXC 3D disulfides` vs.
+/// `!SP && tm_helices == 0 && non_cxxc_disulfides == 0`) strictly when `compartment_hints` is empty
+/// (`INV-P3DJOIN-V10-QUATERNARY-COMPARTMENT-1`).
 #[must_use]
 pub(crate) fn classify_chain_conflict_compartment(
     chain: &ChainViabilityDto,
@@ -393,6 +458,11 @@ pub(crate) fn classify_chain_conflict_compartment(
             }
             crate::linkers_orthologs::CompartmentHintClass::PureCytoplasmic
             | crate::linkers_orthologs::CompartmentHintClass::PureIntracellularOrganelle => {
+                ChainConflictCompartment::PureIntracellular
+            }
+            crate::linkers_orthologs::CompartmentHintClass::MixedOrUnknown
+                if is_peripheral_inner_leaflet_cytosolic(chain) =>
+            {
                 ChainConflictCompartment::PureIntracellular
             }
             crate::linkers_orthologs::CompartmentHintClass::Empty

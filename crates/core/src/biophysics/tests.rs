@@ -790,7 +790,7 @@ fn test_count_tm_helices_19_residues_and_packed_parity() {
     );
 
     // 3. Single-pass 24-residue hydrophobic stretch (overlapping 19-windows in one TM segment) -> 1 TM helix
-    let single_tm = parse_seq("DDDDDIIIIIIIIIIIIIIIIIIIVVVVVKKKKK");
+    let single_tm = parse_seq("DDDDDILVAFILVAFILVAFILVAFVVVVVKKKKK");
     assert_eq!(
         count_tm_helices_19(PolypeptideSlice::full_length(&single_tm)),
         1
@@ -811,8 +811,9 @@ fn test_count_tm_helices_19_residues_and_packed_parity() {
     );
 
     // 4. Multi-pass (3 TM segments separated by hydrophilic loops) -> 3 TM helices
-    let multi_tm =
-        parse_seq("DDDDKIIIIIIIIIIIIIIIIIIIDDDDDKLLLLLLLLLLLLLLLLLLLDDDDDKVVVVVVVVVVVVVVVVVVVDDDD");
+    let multi_tm = parse_seq(
+        "DDDDKILVAFILVAFILVAFILVAFDDDDKLVFIALVFIALVFIALVFIADDDDKVFILAVFILAVFILAVFILADDDD",
+    );
     assert_eq!(
         count_tm_helices_19(PolypeptideSlice::full_length(&multi_tm)),
         3
@@ -889,7 +890,7 @@ fn test_signal_peptide_coiled_coils_longest_idr_and_topology_zone_pruning() {
     );
 
     // 2. N-terminal TM anchor (22-aa hydrophobic stretch followed by charged residues without AXA cleavage):
-    let n_anchor = parse_seq("MKKIIIIIIIIIIIIIIIIIIIVVVDDDDDKKKKKEEEEERRRRR");
+    let n_anchor = parse_seq("MKKILVAFILVAFILVAFILVAFVVDDDDDKKKKKEEEEERRRRR");
     assert_eq!(signal_peptide_cleavage_pos(full(&n_anchor)), None);
     assert_eq!(count_tm_helices_19(full(&n_anchor)), 1);
 

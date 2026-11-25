@@ -5,6 +5,7 @@ mod dag1_and_surface;
 mod domak_novelty_and_batch;
 mod fixtures;
 mod homomer_phase_a;
+mod hygiene_and_canary_gate;
 mod motifs_metals_and_rescue;
 mod multidomain_and_cropping;
 mod ortholog_ranking_and_polish;
@@ -127,8 +128,10 @@ fn category_for_code(code: crate::AuditDiagnosticCode) -> ConstructDiagnosticCat
         | C::EmptySequence
         | C::FastaColonSeparatorIgnored
         | C::InternalStopCodon
+        | C::InvalidSequenceInput
         | C::NonIupacCharactersStripped
         | C::NucleotideLikeSequence
+        | C::PyrrolysineUagRecodingRisk
         | C::SelenocysteineUgaStopRisk
         | C::TooShortPeptide => ConstructDiagnosticCategory::InputValidation,
         _ => ConstructDiagnosticCategory::TopologyAndIntent,

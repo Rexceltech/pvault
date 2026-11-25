@@ -1,14 +1,14 @@
 //! 1D Biophysical, Cleavage/Termini, Linker, Topology, & Buffer/Chemical Diagnostic Builders
 //! (`pvault_query::service::audit::diagnostics::one_d_and_topology`).
 
-use super::complex_buffer::ComplexBufferOutcome;
+use super::complex_buffer::ComplexBufferDirective;
 use super::{
     AuditDiagnosticCode, ChainDiagnosticsInput, OneDDiagnosticsContext, make_chain_pass_diagnostic,
 };
 use crate::TagCassetteOutcome;
 use crate::chain_eval::{
-    ChainBiologyClass, ClassifiedNglycSite, ComplexStoichiometryKind, CropDecision,
-    LinkerEvalOutcome, StructuredLiabilityMotif,
+    ChainBiologyClass, ChainTopologyClass, ClassifiedNglycSite, ComplexStoichiometryKind,
+    CropDecision, LinkerEvalOutcome, StructuredLiabilityMotif,
 };
 use crate::crop_3d::{crop_decision_variant_span, is_unpartitionable_multipass_tm_in_cytosolic};
 use crate::dto::{ChainViabilityDto, ConstructDiagnosticItemDto, DiagnosticActionKind};
@@ -90,7 +90,7 @@ pub(super) fn append_chain_pyrrolysine_diagnostic(
             ConstructDiagnosticSeverity::Warning,
             ConstructDiagnosticCategory::InputValidation,
             ConstructSpan1::try_new(first_pos, first_pos),
-            AuditDiagnosticCode::AmbiguousResidueDetected,
+            AuditDiagnosticCode::PyrrolysineUagRecodingRisk,
             format!(
                 "{} pyrrolysine (O) residue(s) detected ({}{more_suffix}): UAG amber stop-codon recoding requires an orthogonal pylT/pylS (tRNA^Pyl/PylRS) translation system and will terminate translation in standard expression hosts.",
                 pyrrolysine_positions.len(),
@@ -721,6 +721,22 @@ fn classify_n_degron_risk_severity_and_message(
     }
 }
 
+/// Single-authority predicate governing BOTH `N_DEGRON_SKIPPED` diagnostic emission and
+/// `cleavage_profile.{mature_n_degron, n_degron_summary}` DTO clearing (`INV-PR3-RW16-NDEGRON-CLEAR-8`).
+#[inline]
+#[must_use]
+pub(crate) fn is_cytosolic_n_degron_skipped(
+    intent: ConstructCompartmentIntent,
+    biology: ChainBiologyClass,
+    raw_membrane_n_term_topology: MembraneNTermTopology,
+) -> bool {
+    intent == ConstructCompartmentIntent::Secreted
+        || (intent == ConstructCompartmentIntent::Membrane
+            && (biology.signal_peptide.is_active()
+                || raw_membrane_n_term_topology
+                    == MembraneNTermTopology::LumenalOrPeriplasmicOutside))
+}
+
 fn append_chain_n_degron_diagnostic(
     chain: &ChainViabilityDto,
     intent: ConstructCompartmentIntent,
@@ -732,40 +748,33 @@ fn append_chain_n_degron_diagnostic(
     let Some(cp) = chain.cleavage_profile.as_ref() else {
         return;
     };
-    let Some(nd) = cp.mature_n_degron.as_ref() else {
-        return;
-    };
     let nterm_span = cp.mature_span.and_then(|ms| {
         ConstructSpan1::from_raw_1based(
             ms.start_1based(),
             ms.start_1based().saturating_add(1).min(ms.end_1based()),
         )
     });
-    if intent == ConstructCompartmentIntent::Secreted {
+    // INV-PR3-RW16-NDEGRON-CLEAR-8: check skip predicate BEFORE unwrapping `cp.mature_n_degron`
+    // because sequestered Secreted/Membrane chains clear `mature_n_degron = None`.
+    if is_cytosolic_n_degron_skipped(intent, biology, raw_membrane_n_term_topology) {
+        let msg = if intent == ConstructCompartmentIntent::Secreted {
+            "Cytosolic Arg/N-end rule (ClpS/UBR) check skipped under Secreted intent: secretory/extracellular N-termini are sequestered from cytosolic N-recognins."
+        } else {
+            "Cytosolic Arg/N-end rule (ClpS/UBR) check skipped under Membrane intent: N-terminus is predicted ER-lumenal/periplasmic (signal peptide or von Heijne positive-inside N_out topology)."
+        };
         out.push(ConstructDiagnosticItemDto::for_chain(
             chain,
             ConstructDiagnosticSeverity::Skipped,
             ConstructDiagnosticCategory::CleavageAndTermini,
             nterm_span,
             AuditDiagnosticCode::NDegronSkipped,
-            "Cytosolic Arg/N-end rule (ClpS/UBR) check skipped under Secreted intent: secretory/extracellular N-termini are sequestered from cytosolic N-recognins.".to_owned(),
+            msg.to_owned(),
         ));
         return;
     }
-    if intent == ConstructCompartmentIntent::Membrane
-        && (biology.signal_peptide.is_active()
-            || raw_membrane_n_term_topology == MembraneNTermTopology::LumenalOrPeriplasmicOutside)
-    {
-        out.push(ConstructDiagnosticItemDto::for_chain(
-            chain,
-            ConstructDiagnosticSeverity::Skipped,
-            ConstructDiagnosticCategory::CleavageAndTermini,
-            nterm_span,
-            AuditDiagnosticCode::NDegronSkipped,
-            "Cytosolic Arg/N-end rule (ClpS/UBR) check skipped under Membrane intent: N-terminus is predicted ER-lumenal/periplasmic (signal peptide or von Heijne positive-inside N_out topology).".to_owned(),
-        ));
+    let Some(nd) = cp.mature_n_degron.as_ref() else {
         return;
-    }
+    };
 
     let degron_risk =
         nd.ecoli_direct.tier.is_destabilizing() || nd.eukaryotic_direct.tier.is_destabilizing();
@@ -1776,23 +1785,21 @@ fn format_buffer_escape_remediation(
     }
 }
 
-const MULTIMER_PI_SUPERSEDED_PREFIX: &str = "Superseded by complex co-lysis pH directive (see ";
+const MULTIMER_PI_MONOMER_NOTE_SEP: &str = " Monomer note: ";
 
 fn resolve_isoelectric_crash_severity_and_remediation(
     buf: &pvault_core::biophysics::IsoelectricBufferAuditDto,
     stoichiometry: ComplexStoichiometryKind,
-    complex_outcome: Option<ComplexBufferOutcome>,
+    complex_directive: Option<ComplexBufferDirective>,
 ) -> (ConstructDiagnosticSeverity, String) {
     let esc = format_buffer_escape_remediation(buf);
     if stoichiometry.is_multimer() {
-        let ref_code = complex_outcome
-            .unwrap_or(ComplexBufferOutcome::NoJointSafeWindow)
-            .code();
+        let directive = complex_directive.unwrap_or(ComplexBufferDirective::NoJointSafeWindow);
         (
             ConstructDiagnosticSeverity::Info,
             format!(
-                "{MULTIMER_PI_SUPERSEDED_PREFIX}{}). Monomer note: {esc}",
-                ref_code.as_str()
+                "{}{MULTIMER_PI_MONOMER_NOTE_SEP}{esc}",
+                directive.format_inline_supersede_clause()
             ),
         )
     } else {
@@ -1801,12 +1808,14 @@ fn resolve_isoelectric_crash_severity_and_remediation(
 }
 
 /// Reconciles already-emitted chain-level multimer `ISOELECTRIC_CRASH_PH74` / `LOW_NET_CHARGE_PH74`
-/// cross-references against the evaluated complex [`ComplexBufferOutcome`] (`INV-W4B-HOMOMER-BUFFER-4`).
+/// cross-references against the evaluated complex [`ComplexBufferDirective`], inlining the
+/// concrete co-lysis pH window and eliminating dangling `COMPLEX_BUFFER_PH_PASS` references
+/// (`INV-W4B-HOMOMER-BUFFER-4`, `INV-PR3-RW9-INLINE-COLYSIS-PH-6`).
 pub(crate) fn reconcile_chain_isoelectric_cross_refs(
     diagnostics: &mut [ConstructDiagnosticItemDto],
-    outcome: ComplexBufferOutcome,
+    directive: ComplexBufferDirective,
 ) {
-    let target_code = outcome.code().as_str();
+    let inline_clause = directive.format_inline_supersede_clause();
     for diag in diagnostics {
         if diag.chain_id.is_none()
             || !matches!(
@@ -1819,10 +1828,8 @@ pub(crate) fn reconcile_chain_isoelectric_cross_refs(
         let Some(ref mut rem) = diag.remediation else {
             continue;
         };
-        if let Some(after_prefix) = rem.strip_prefix(MULTIMER_PI_SUPERSEDED_PREFIX)
-            && let Some((_, rest)) = after_prefix.split_once(')')
-        {
-            *rem = format!("{MULTIMER_PI_SUPERSEDED_PREFIX}{target_code}){rest}");
+        if let Some((_, monomer_note)) = rem.split_once(MULTIMER_PI_MONOMER_NOTE_SEP) {
+            *rem = format!("{inline_clause}{MULTIMER_PI_MONOMER_NOTE_SEP}{monomer_note}");
         }
     }
 }
@@ -1870,7 +1877,7 @@ fn format_isoelectric_crash_reason(z_ph74: f32) -> &'static str {
 fn append_chain_ph74_buffer_diagnostic(
     chain: &ChainViabilityDto,
     stoichiometry: ComplexStoichiometryKind,
-    complex_buffer_outcome: Option<ComplexBufferOutcome>,
+    complex_buffer_directive: Option<ComplexBufferDirective>,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
     let Some(buf) = chain.buffer_audit.as_ref() else {
@@ -1890,7 +1897,7 @@ fn append_chain_ph74_buffer_diagnostic(
             let (sev, rem) = resolve_isoelectric_crash_severity_and_remediation(
                 buf,
                 stoichiometry,
-                complex_buffer_outcome,
+                complex_buffer_directive,
             );
             out.push(
                 ConstructDiagnosticItemDto::for_chain(
@@ -1938,7 +1945,7 @@ fn append_chain_ph74_buffer_diagnostic(
                 let (sev, rem) = resolve_isoelectric_crash_severity_and_remediation(
                     buf,
                     stoichiometry,
-                    complex_buffer_outcome,
+                    complex_buffer_directive,
                 );
                 out.push(
                     ConstructDiagnosticItemDto::for_chain(
@@ -2033,13 +2040,14 @@ pub(super) fn append_chain_buffer_and_chemical_diagnostics(
     append_chain_ph74_buffer_diagnostic(
         input.chain,
         input.stoichiometry,
-        input.one_d_ctx.complex_buffer_outcome,
+        input.one_d_ctx.complex_buffer_directive,
         out,
     );
 
     append_cytosolic_protein_sol_diagnostics(
         input.chain,
         input.intent,
+        input.biology.topology,
         input.crop_decision,
         input.one_d_ctx.protein_sol_outcome,
         out,
@@ -2088,6 +2096,7 @@ fn append_poly_gln_amyloid_diagnostic(
 fn cytosolic_protein_sol_skip_reason(
     chain: &ChainViabilityDto,
     intent: ConstructCompartmentIntent,
+    topology: ChainTopologyClass,
     crop_decision: &CropDecision,
     protein_sol_outcome: Option<pvault_core::biophysics::ProteinSolEvalOutcome>,
 ) -> Option<String> {
@@ -2100,6 +2109,15 @@ fn cytosolic_protein_sol_skip_reason(
             "Expression intent is '{}' (not Cytosolic); E. coli cell-free Protein-Sol (Hebditch et al., 2017) solubility prediction skipped.",
             intent.as_str()
         ));
+    }
+    // INV-PR3-RW15-CYTOSOLIC-MEMBRANE-RECONCILE-7: outer-membrane β-barrels and constructs with
+    // active transmembrane helix spans are strictly outside E. coli cytosolic Protein-Sol's soluble
+    // globular applicability domain.
+    if topology.is_outer_membrane_beta_barrel() {
+        return Some(
+            "Outer-membrane β-barrel topology is outside the E. coli soluble cytoplasmic applicability domain of Protein-Sol (Hebditch et al., 2017); cytosolic solubility scoring skipped."
+                .to_owned(),
+        );
     }
     match protein_sol_outcome {
         Some(ProteinSolEvalOutcome::SkippedLowComplexity {
@@ -2129,6 +2147,12 @@ fn cytosolic_protein_sol_skip_reason(
             chain.tm_helices
         ));
     }
+    if chain.tm_helices >= 1 {
+        return Some(format!(
+            "Transmembrane topology ({} α-helical TM span(s) present on this slice) is outside the E. coli soluble cytoplasmic applicability domain of Protein-Sol (Hebditch et al., 2017); cytosolic solubility scoring skipped.",
+            chain.tm_helices
+        ));
+    }
     if chain.protein_sol_score.is_some() {
         return None;
     }
@@ -2144,6 +2168,7 @@ fn cytosolic_protein_sol_skip_reason(
 fn append_cytosolic_protein_sol_diagnostics(
     chain: &ChainViabilityDto,
     intent: ConstructCompartmentIntent,
+    topology: ChainTopologyClass,
     crop_decision: &CropDecision,
     protein_sol_outcome: Option<pvault_core::biophysics::ProteinSolEvalOutcome>,
     out: &mut Vec<ConstructDiagnosticItemDto>,
@@ -2151,9 +2176,13 @@ fn append_cytosolic_protein_sol_diagnostics(
     use pvault_core::biophysics::{PROTEIN_SOL_LOW_THRESHOLD, PROTEIN_SOL_POP_AVG_SCALED};
 
     let cat = ConstructDiagnosticCategory::BufferAndIsoelectric;
-    if let Some(skip_msg) =
-        cytosolic_protein_sol_skip_reason(chain, intent, crop_decision, protein_sol_outcome)
-    {
+    if let Some(skip_msg) = cytosolic_protein_sol_skip_reason(
+        chain,
+        intent,
+        topology,
+        crop_decision,
+        protein_sol_outcome,
+    ) {
         out.push(ConstructDiagnosticItemDto::for_chain(
             chain,
             ConstructDiagnosticSeverity::Skipped,
@@ -2456,7 +2485,7 @@ mod tests {
         let pos = [ConstructPos1::new(42).expect("42")];
         append_chain_pyrrolysine_diagnostic(&chain, &pos, &mut out);
         assert_eq!(out.len(), 1);
-        assert_eq!(out[0].code, AuditDiagnosticCode::AmbiguousResidueDetected);
+        assert_eq!(out[0].code, AuditDiagnosticCode::PyrrolysineUagRecodingRisk);
         assert!(
             out[0].message.contains("pyrrolysine (O)")
                 && out[0].message.contains("UAG")
@@ -2514,6 +2543,7 @@ mod tests {
             chain,
             intent,
             ChainAuditExecutionMode::FullProtein,
+            biology.topology,
             biology.signal_peptide,
             false,
             false,
