@@ -481,7 +481,7 @@ impl<S: VaultStorage> McpServer<S> {
 
         // On local `stdio`, always write explicit `output_path` atomically even if inline fits <= 24 KiB.
         let mut pre_written_path: Option<String> = None;
-        let mut pre_written_bytes: Option<usize> = None;
+        let mut pre_written_json: Option<std::sync::Arc<str>> = None;
         if let Some(out_path) = explicit_output_path {
             let (_, raw_json) = serialize_normalized_audit_json(&inline_resp)?;
             let written = write_atomic_audit_report_file(Some(out_path), raw_json.as_bytes())?;
@@ -489,21 +489,22 @@ impl<S: VaultStorage> McpServer<S> {
             inline_resp.report_path = Some(written.clone());
             inline_resp.report_bytes = Some(n_bytes);
             pre_written_path = Some(written);
-            pre_written_bytes = Some(n_bytes);
+            pre_written_json = Some(std::sync::Arc::from(raw_json));
         }
 
         match evaluate_inline_or_spill(&inline_resp, requested_detail, req_id)? {
             AuditWireDecision::InlineUntouched(val) => Ok(val),
             AuditWireDecision::NeedsSpillAndSummary { reason, raw_json } => {
-                let report_bytes = pre_written_bytes.unwrap_or(raw_json.len());
+                let canonical_raw = pre_written_json.unwrap_or(raw_json);
+                let report_bytes = canonical_raw.len();
                 let (report_path, download_url) = if self.is_remote_http_transport() {
                     let (_, url) =
-                        self.write_or_sink_artifact(None, raw_json.as_bytes().to_vec())?;
+                        self.write_or_sink_artifact(None, canonical_raw.as_bytes().to_vec())?;
                     (None, url)
                 } else if let Some(existing) = pre_written_path {
                     (Some(existing), None)
                 } else {
-                    let written = write_atomic_audit_report_file(None, raw_json.as_bytes())?;
+                    let written = write_atomic_audit_report_file(None, canonical_raw.as_bytes())?;
                     (Some(written), None)
                 };
                 let report_handle = maybe_register_audit_handle(
@@ -511,7 +512,7 @@ impl<S: VaultStorage> McpServer<S> {
                     &mut self.audit_handles,
                     &inline_resp.report,
                     resolved_cid,
-                    raw_json,
+                    canonical_raw,
                 );
                 build_executive_summary_under_budget(
                     &inline_resp.report,

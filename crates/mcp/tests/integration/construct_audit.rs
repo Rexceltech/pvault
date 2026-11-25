@@ -559,6 +559,21 @@ fn test_wave5_mcp_unanchored_info_tier_opt_in_rescue_and_16_chain_budget() -> an
     Ok(())
 }
 
+fn read_mcp_resource_json(
+    server: &mut McpServer<LocalMmapStorage>,
+    id: u64,
+    uri: &str,
+) -> anyhow::Result<(usize, Value)> {
+    let raw = server.handle_jsonrpc(JsonRpcRequest {
+        jsonrpc: "2.0".to_owned(),
+        id: json!(id),
+        method: "resources/read".to_owned(),
+        params: json!({ "uri": uri }),
+    })?;
+    let parsed: Value = serde_json::from_str(&raw)?;
+    Ok((raw.len(), parsed))
+}
+
 #[test]
 fn test_pass2_mcp_summary_spill_and_all_drilldown_resources() -> anyhow::Result<()> {
     let flz1 = concat!(
@@ -600,13 +615,15 @@ fn test_pass2_mcp_summary_spill_and_all_drilldown_resources() -> anyhow::Result<
     let spilled_json: Value = serde_json::from_slice(&spilled_bytes)?;
     assert!(spilled_json["chains"][0].get("buffer_audit").is_some());
     assert!(spilled_json.get("diagnostics").is_none());
-    if let Some(issues) = spilled_json["issues"].as_array() {
-        for issue in issues {
-            let obj = issue.as_object().expect("issue object");
-            assert!(!obj.contains_key("chain_header"));
-            assert!(!obj.contains_key("chain_length"));
-            assert!(!obj.contains_key("source_basis"));
-            assert!(!obj.contains_key("evidence_grade"));
+    for issue in spilled_json["issues"].as_array().into_iter().flatten() {
+        let obj = issue.as_object().expect("issue object");
+        for forbidden in [
+            "chain_header",
+            "chain_length",
+            "source_basis",
+            "evidence_grade",
+        ] {
+            assert!(!obj.contains_key(forbidden));
         }
     }
 
@@ -624,26 +641,32 @@ fn test_pass2_mcp_summary_spill_and_all_drilldown_resources() -> anyhow::Result<
         format!("pvault://audit/@{handle}/raw"),
         format!("pvault://audit/@{handle}/raw?offset=0&limit=512"),
     ] {
-        let raw_res = server.handle_jsonrpc(JsonRpcRequest {
-            jsonrpc: "2.0".to_owned(),
-            id: json!(602),
-            method: "resources/read".to_owned(),
-            params: json!({ "uri": uri }),
-        })?;
-        assert!(raw_res.len() <= pvault_mcp::MAX_MCP_CONSTRUCT_AUDIT_BYTES);
-        let parsed: Value = serde_json::from_str(&raw_res)?;
+        let (n_bytes, parsed) = read_mcp_resource_json(&mut server, 602, &uri)?;
+        assert!(n_bytes <= pvault_mcp::MAX_MCP_CONSTRUCT_AUDIT_BYTES);
         assert!(
             parsed.get("error").is_none(),
             "resource {uri} failed: {parsed}"
         );
     }
 
-    let missing_rpc: Value = serde_json::from_str(&server.handle_jsonrpc(JsonRpcRequest {
-        jsonrpc: "2.0".to_owned(),
-        id: json!(603),
-        method: "resources/read".to_owned(),
-        params: json!({ "uri": "pvault://audit/@a_9999/issues" }),
-    })?)?;
+    let (_, raw_full_rpc) =
+        read_mcp_resource_json(&mut server, 6025, &format!("pvault://audit/@{handle}/raw"))?;
+    let raw_slice: Value = serde_json::from_str(
+        raw_full_rpc["result"]["contents"][0]["text"]
+            .as_str()
+            .expect("raw text"),
+    )?;
+    assert_eq!(
+        raw_slice["total_bytes"].as_u64(),
+        Some(spilled_bytes.len() as u64)
+    );
+    assert_eq!(
+        raw_slice["chunk"].as_str().expect("chunk").as_bytes(),
+        spilled_bytes.as_slice()
+    );
+
+    let (_, missing_rpc) =
+        read_mcp_resource_json(&mut server, 603, "pvault://audit/@a_9999/issues")?;
     assert_eq!(missing_rpc["error"]["code"].as_i64(), Some(-32602));
     Ok(())
 }

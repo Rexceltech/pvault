@@ -298,10 +298,20 @@ fn read_audit_raw_slice(
     let requested_limit = parse_query_usize(query, "limit")?
         .unwrap_or(DEFAULT_AUDIT_RAW_SLICE_LIMIT)
         .clamp(1, DEFAULT_AUDIT_RAW_SLICE_LIMIT);
+    let min_end = if offset < total_bytes {
+        let mut e = offset + 1;
+        while e < total_bytes && !raw.is_char_boundary(e) {
+            e += 1;
+        }
+        e
+    } else {
+        offset
+    };
     let mut end = offset.saturating_add(requested_limit).min(total_bytes);
-    while end > offset && !raw.is_char_boundary(end) {
+    while end > min_end && !raw.is_char_boundary(end) {
         end -= 1;
     }
+    end = end.max(min_end);
 
     loop {
         let chunk = &raw[offset..end];
@@ -317,12 +327,12 @@ fn read_audit_raw_slice(
         if has_more {
             payload["next_offset"] = json!(end);
         }
-        if fits_audit_resource_budget(uri, &payload)? || end <= offset + 1 {
+        if fits_audit_resource_budget(uri, &payload)? || end <= min_end {
             return wrap_audit_resource_contents(uri, &payload);
         }
         let half = (end - offset) / 2;
-        end = offset + half.max(1);
-        while end > offset && !raw.is_char_boundary(end) {
+        end = (offset + half).max(min_end);
+        while end > min_end && !raw.is_char_boundary(end) {
             end -= 1;
         }
     }
@@ -1475,5 +1485,57 @@ mod tests {
                 parsed.min_len()
             );
         }
+    }
+
+    #[test]
+    fn test_pass2_audit_raw_slice_utf8_multibyte_forward_progress() {
+        let mut store = AuditReportStore::new();
+        let raw_payload = r#"{"msg":"ΔG → −2.5 kcal/mol — 8 Å α/β"}"#;
+        let handle = store
+            .insert(
+                Some("sprot2503".to_owned()),
+                None,
+                1,
+                "pass".to_owned(),
+                std::sync::Arc::from(raw_payload),
+            )
+            .expect("insert audit report");
+        let arrow_offset = raw_payload.find('→').expect("arrow char");
+        let uri = format!("pvault://audit/@{handle}/raw?offset={arrow_offset}&limit=1");
+        let resp = read_audit_resource_payload(&mut store, &uri)
+            .expect("read raw slice at 3-byte utf-8 char");
+        let text = resp["contents"][0]["text"].as_str().expect("text json");
+        let slice: Value = serde_json::from_str(text).expect("parse slice");
+        assert_eq!(slice["offset"].as_u64(), Some(arrow_offset as u64));
+        assert_eq!(slice["returned_bytes"].as_u64(), Some(3));
+        assert_eq!(slice["chunk"].as_str(), Some("→"));
+        assert_eq!(
+            slice["next_offset"].as_u64(),
+            Some((arrow_offset + 3) as u64)
+        );
+        assert_eq!(slice["has_more"].as_bool(), Some(true));
+
+        // Walk the entire payload with limit=1 and confirm exact reconstruction without looping.
+        let mut rebuilt = String::new();
+        let mut offset = 0usize;
+        let mut steps = 0usize;
+        loop {
+            steps += 1;
+            assert!(steps <= raw_payload.len() + 1, "infinite pagination loop");
+            let page_uri = format!("pvault://audit/@{handle}/raw?offset={offset}&limit=1");
+            let page_resp = read_audit_resource_payload(&mut store, &page_uri).expect("read page");
+            let page: Value =
+                serde_json::from_str(page_resp["contents"][0]["text"].as_str().expect("text"))
+                    .expect("parse page");
+            rebuilt.push_str(page["chunk"].as_str().expect("chunk"));
+            if !page["has_more"].as_bool().unwrap_or(false) {
+                break;
+            }
+            let next =
+                usize::try_from(page["next_offset"].as_u64().expect("next_offset")).expect("usize");
+            assert!(next > offset, "strict forward progress violated");
+            offset = next;
+        }
+        assert_eq!(rebuilt, raw_payload);
     }
 }
