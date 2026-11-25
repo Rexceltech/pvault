@@ -716,43 +716,298 @@ fn select_stratified_and_front_loaded_indices(
 
     infer_plan_free_secondary_domains(query_len, scored_rows, bufs, min_cov_floor);
 
-    let mut buckets: [Vec<usize>; 10] = core::array::from_fn(|_| Vec::new());
-    let mut fallback_indices: Vec<usize> = Vec::new();
-
+    let slab = NormalizedMatchSlab::from_rows(query_len, scored_rows, bufs);
+    let mut passing_raw: Vec<usize> = Vec::with_capacity(n_rows);
+    let mut fallback_raw: Vec<usize> = Vec::new();
     for (idx, item) in scored_rows.iter().enumerate() {
         let passes_domain = item.domain_cov >= 50 && item.non_gap_cols >= 20;
         if item.qcov >= min_cov_floor || passes_domain {
-            let b = (usize::from(item.qid) / 10).min(9);
-            buckets[b].push(idx);
+            passing_raw.push(idx);
         } else if item.qcov >= 20 {
-            fallback_indices.push(idx);
+            fallback_raw.push(idx);
         }
     }
 
-    let bucket_caps: [usize; 10] = core::array::from_fn(|b| buckets[b].len());
-    let total_passing: usize = bucket_caps.iter().sum();
+    let (unique_passing, seen_exact_hashes) =
+        dedup_exact_normalized_match_rows(scored_rows, &slab, &passing_raw);
+    let mut buckets: [Vec<usize>; 10] = core::array::from_fn(|_| Vec::new());
+    for &idx in &unique_passing {
+        let b = (usize::from(scored_rows[idx].qid) / 10).min(9);
+        buckets[b].push(idx);
+    }
+    let total_unique_passing = unique_passing.len();
 
     let mut selected_indices: Vec<usize> = Vec::with_capacity(max_total.min(n_rows));
-    if total_passing <= max_total {
+    if total_unique_passing <= max_total {
         for bucket in &buckets {
             selected_indices.extend_from_slice(bucket);
         }
-        // Only backfill lower-coverage fragments if total high-coverage rows are very sparse (< 64)
-        if selected_indices.len() < 64 && !fallback_indices.is_empty() {
+        // Only backfill lower-coverage fragments if total unique high-coverage rows are very sparse (< 64)
+        if selected_indices.len() < 64 && !fallback_raw.is_empty() {
             let need = (64usize.min(max_total)).saturating_sub(selected_indices.len());
-            selected_indices.extend(fallback_indices.into_iter().take(need));
+            let unique_fallback =
+                dedup_fallback_against_seen(scored_rows, &slab, &fallback_raw, &seen_exact_hashes);
+            selected_indices.extend(unique_fallback.into_iter().take(need));
         }
     } else {
         selected_indices =
-            select_stratified_with_domain_floors(scored_rows, &buckets, &bucket_caps, max_total);
+            select_overcap_pruned_stratified_indices(scored_rows, &slab, &buckets, max_total);
     }
 
     selected_indices.sort_unstable();
-    front_load_diverse_projected_indices(
-        query_len,
-        |idx| scored_rows.get(idx).map_or(&[][..], |r| r.seq(bufs)),
-        selected_indices,
-    )
+    front_load_diverse_projected_indices_with_slab(&slab, selected_indices)
+}
+
+/// Maximum `< 90%`-pruning representatives tracked per sequence-identity bucket during over-cap
+/// pre-capping redundancy reduction (`INV-CF-PRECAP-DEDUP-1`).
+const MAX_BUCKET_PRUNE_REPS: usize = 256;
+
+/// Flat contiguous normalized match-column slab (`n_rows * query_len` uppercase/gap bytes) built
+/// once and shared across exact deduplication, over-cap pruning, and Tier-1 front-loading
+/// (`INV-CF-PRECAP-DEDUP-1`).
+struct NormalizedMatchSlab {
+    query_len: usize,
+    data: Vec<u8>,
+    non_gap_counts: Vec<u16>,
+}
+
+impl NormalizedMatchSlab {
+    fn from_rows(query_len: usize, rows: &[ScoredProjectedRowSpan], bufs: &[Vec<u8>]) -> Self {
+        let n_rows = rows.len();
+        let mut data = Vec::with_capacity(n_rows.saturating_mul(query_len));
+        let mut non_gap_counts = Vec::with_capacity(n_rows);
+        for row in rows {
+            Self::push_normalized_seq(&mut data, &mut non_gap_counts, query_len, row.seq(bufs));
+        }
+        Self {
+            query_len,
+            data,
+            non_gap_counts,
+        }
+    }
+
+    fn from_indexed_seqs<'a, F>(query_len: usize, indices: &[usize], seq_at: F) -> Self
+    where
+        F: Fn(usize) -> &'a [u8],
+    {
+        let n_rows = indices.len();
+        let mut data = Vec::with_capacity(n_rows.saturating_mul(query_len));
+        let mut non_gap_counts = Vec::with_capacity(n_rows);
+        for &row_idx in indices {
+            Self::push_normalized_seq(&mut data, &mut non_gap_counts, query_len, seq_at(row_idx));
+        }
+        Self {
+            query_len,
+            data,
+            non_gap_counts,
+        }
+    }
+
+    fn push_normalized_seq(
+        data: &mut Vec<u8>,
+        non_gap_counts: &mut Vec<u16>,
+        query_len: usize,
+        seq: &[u8],
+    ) {
+        let mut written = 0usize;
+        let mut non_gap = 0u16;
+        for &b in seq {
+            if !b.is_ascii_lowercase() {
+                let up = b.to_ascii_uppercase();
+                let norm = if up == b'.' { b'-' } else { up };
+                if norm != b'-' {
+                    non_gap = non_gap.saturating_add(1);
+                }
+                data.push(norm);
+                written += 1;
+                if written == query_len {
+                    break;
+                }
+            }
+        }
+        while written < query_len {
+            data.push(b'-');
+            written += 1;
+        }
+        non_gap_counts.push(non_gap);
+    }
+
+    #[inline]
+    fn row_cols(&self, slot: usize) -> &[u8] {
+        let start = slot * self.query_len;
+        &self.data[start..start + self.query_len]
+    }
+
+    #[inline]
+    fn row_non_gap(&self, slot: usize) -> usize {
+        usize::from(self.non_gap_counts[slot])
+    }
+}
+
+#[inline]
+fn fnv1a_hash64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3u64);
+    }
+    hash
+}
+
+#[inline]
+fn exact_dedup_winner_key(
+    scored_rows: &[ScoredProjectedRowSpan],
+    idx: usize,
+) -> (u8, u8, u8, core::cmp::Reverse<usize>) {
+    let r = scored_rows[idx];
+    (r.domain_cov, r.qcov, r.qid, core::cmp::Reverse(idx))
+}
+
+fn dedup_exact_normalized_match_rows(
+    scored_rows: &[ScoredProjectedRowSpan],
+    slab: &NormalizedMatchSlab,
+    candidate_indices: &[usize],
+) -> (Vec<usize>, std::collections::HashMap<u64, Vec<usize>>) {
+    let mut by_hash: std::collections::HashMap<u64, Vec<usize>> =
+        std::collections::HashMap::with_capacity(candidate_indices.len());
+    for &idx in candidate_indices {
+        let cols = slab.row_cols(idx);
+        let h = fnv1a_hash64(cols);
+        let entry = by_hash.entry(h).or_default();
+        if let Some(slot) = entry
+            .iter_mut()
+            .find(|&&mut rep_idx| slab.row_cols(rep_idx) == cols)
+        {
+            if exact_dedup_winner_key(scored_rows, idx) > exact_dedup_winner_key(scored_rows, *slot)
+            {
+                *slot = idx;
+            }
+        } else {
+            entry.push(idx);
+        }
+    }
+    let mut winners: Vec<usize> = Vec::with_capacity(by_hash.len());
+    for reps in by_hash.values() {
+        winners.extend_from_slice(reps);
+    }
+    winners.sort_unstable();
+    (winners, by_hash)
+}
+
+fn dedup_fallback_against_seen(
+    scored_rows: &[ScoredProjectedRowSpan],
+    slab: &NormalizedMatchSlab,
+    fallback_indices: &[usize],
+    seen_passing: &std::collections::HashMap<u64, Vec<usize>>,
+) -> Vec<usize> {
+    let mut local_seen: std::collections::HashMap<u64, Vec<usize>> =
+        std::collections::HashMap::new();
+    for &idx in fallback_indices {
+        let cols = slab.row_cols(idx);
+        let h = fnv1a_hash64(cols);
+        if seen_passing
+            .get(&h)
+            .is_some_and(|reps| reps.iter().any(|&rep| slab.row_cols(rep) == cols))
+        {
+            continue;
+        }
+        let entry = local_seen.entry(h).or_default();
+        if let Some(slot) = entry
+            .iter_mut()
+            .find(|&&mut rep_idx| slab.row_cols(rep_idx) == cols)
+        {
+            if exact_dedup_winner_key(scored_rows, idx) > exact_dedup_winner_key(scored_rows, *slot)
+            {
+                *slot = idx;
+            }
+        } else {
+            entry.push(idx);
+        }
+    }
+    let mut out: Vec<usize> = local_seen.into_values().flatten().collect();
+    out.sort_unstable();
+    out
+}
+
+fn prune_bucket_near_duplicates(
+    bucket: &[usize],
+    slab: &NormalizedMatchSlab,
+    min_shared_cols: usize,
+) -> (Vec<usize>, Vec<usize>) {
+    let mut reps: Vec<usize> = Vec::with_capacity(bucket.len().min(MAX_BUCKET_PRUNE_REPS));
+    let mut diverse: Vec<usize> = Vec::with_capacity(bucket.len());
+    let mut near_dup: Vec<usize> = Vec::new();
+    for &row_idx in bucket {
+        let cand_non_gap = slab.row_non_gap(row_idx);
+        let cand_cols = slab.row_cols(row_idx);
+        let mut is_near_dup = false;
+        for &rep_idx in &reps {
+            let denom = cand_non_gap.min(slab.row_non_gap(rep_idx));
+            if denom < min_shared_cols {
+                continue;
+            }
+            let (_, matches) = pvault_core::simd::count_shared_non_gap_and_matches(
+                cand_cols,
+                slab.row_cols(rep_idx),
+            );
+            if matches * 10 >= denom * 9 {
+                is_near_dup = true;
+                break;
+            }
+        }
+        if is_near_dup {
+            near_dup.push(row_idx);
+        } else {
+            diverse.push(row_idx);
+            if reps.len() < MAX_BUCKET_PRUNE_REPS {
+                reps.push(row_idx);
+            }
+        }
+    }
+    (diverse, near_dup)
+}
+
+fn select_overcap_pruned_stratified_indices(
+    scored_rows: &[ScoredProjectedRowSpan],
+    slab: &NormalizedMatchSlab,
+    buckets: &[Vec<usize>; 10],
+    max_total: usize,
+) -> Vec<usize> {
+    let min_shared_cols = 16.min(slab.query_len).max(1);
+    let pruned: Vec<(Vec<usize>, Vec<usize>)> = buckets
+        .par_iter()
+        .map(|bucket| prune_bucket_near_duplicates(bucket, slab, min_shared_cols))
+        .collect();
+    let mut pruned_iter = pruned.into_iter();
+    let mut diverse_buckets: [Vec<usize>; 10] = core::array::from_fn(|_| Vec::new());
+    let mut near_dup_buckets: [Vec<usize>; 10] = core::array::from_fn(|_| Vec::new());
+    for b in 0..10 {
+        if let Some((div, dup)) = pruned_iter.next() {
+            diverse_buckets[b] = div;
+            near_dup_buckets[b] = dup;
+        }
+    }
+    let diverse_caps: [usize; 10] = core::array::from_fn(|b| diverse_buckets[b].len());
+    let mut selected = select_stratified_with_domain_floors(
+        scored_rows,
+        &diverse_buckets,
+        &diverse_caps,
+        max_total,
+    );
+    let rem = max_total.saturating_sub(selected.len());
+    if rem > 0 {
+        let near_dup_caps: [usize; 10] = core::array::from_fn(|b| near_dup_buckets[b].len());
+        let backfill_quotas = compute_stratified_cluster_quotas(&near_dup_caps, rem);
+        for (bucket, quota) in near_dup_buckets.iter().zip(backfill_quotas) {
+            if quota == 0 {
+                continue;
+            }
+            for pos in crate::reader::search::select_strided_indices_pub(bucket.len(), quota) {
+                selected.push(bucket[pos]);
+            }
+        }
+    }
+    selected
 }
 
 #[must_use]
@@ -815,54 +1070,17 @@ enum DiversityFrontLoadTier {
     Tier3Duplicate,
 }
 
-/// Reorders `selected_indices` into 3 priority tiers without dropping any rows:
-/// 1. **Tier 1 (`< 80%` shared-column identity to all prior Tier-1 reps, up to `1,024` reps)**:
-///    Mutually non-redundant evolutionary lineages placed at the front of the `.a3m`
-///    alignment (`Meff_80 @ 1,000` window).
-/// 2. **Tier 2 (`80%..90%` shared-column identity to a prior Tier-1 rep, or remaining rows after cap)**:
-///    Moderately diverse clade variants placed immediately after Tier 1.
-/// 3. **Tier 3 (`>= 90%` shared-column identity to a prior Tier-1 rep)**:
-///    Near-duplicate isolates moved to the tail of the `.a3m`.
-pub(crate) fn front_load_diverse_projected_indices<'a, F>(
-    query_len: usize,
-    seq_at: F,
+fn front_load_diverse_with_slot_fn(
+    slab: &NormalizedMatchSlab,
     selected_indices: Vec<usize>,
-) -> Vec<usize>
-where
-    F: Fn(usize) -> &'a [u8],
-{
-    if selected_indices.len() <= 1 || query_len == 0 {
+    slot_of: impl Fn(usize, usize) -> usize,
+) -> Vec<usize> {
+    if selected_indices.len() <= 1 || slab.query_len == 0 {
         return selected_indices;
     }
 
     let n_sel = selected_indices.len();
-    let mut ref_slab: Vec<u8> = Vec::with_capacity(n_sel.saturating_mul(query_len));
-    let mut non_gap_counts: Vec<u16> = Vec::with_capacity(n_sel);
-    for &row_idx in &selected_indices {
-        let mut written = 0usize;
-        let mut non_gap = 0u16;
-        for &b in seq_at(row_idx) {
-            if !b.is_ascii_lowercase() {
-                let up = b.to_ascii_uppercase();
-                let norm = if up == b'.' { b'-' } else { up };
-                if norm != b'-' {
-                    non_gap = non_gap.saturating_add(1);
-                }
-                ref_slab.push(norm);
-                written += 1;
-                if written == query_len {
-                    break;
-                }
-            }
-        }
-        while written < query_len {
-            ref_slab.push(b'-');
-            written += 1;
-        }
-        non_gap_counts.push(non_gap);
-    }
-
-    let min_shared_cols = 16.min(query_len).max(1);
+    let min_shared_cols = 16.min(slab.query_len).max(1);
     let mut tier1_rep_slots: Vec<usize> =
         Vec::with_capacity(n_sel.min(MAX_FRONT_LOADED_DIVERSE_REPS));
     let mut tier1_indices: Vec<usize> =
@@ -870,24 +1088,25 @@ where
     let mut tier2_indices: Vec<usize> = Vec::new();
     let mut tier3_indices: Vec<usize> = Vec::new();
 
-    for (slot, &row_idx) in selected_indices.iter().enumerate() {
+    for (pos, &row_idx) in selected_indices.iter().enumerate() {
         if tier1_rep_slots.len() >= MAX_FRONT_LOADED_DIVERSE_REPS {
             tier2_indices.push(row_idx);
             continue;
         }
-        let cand_non_gap = usize::from(non_gap_counts[slot]);
-        let cand_cols = &ref_slab[slot * query_len..(slot + 1) * query_len];
+        let slot = slot_of(pos, row_idx);
+        let cand_non_gap = slab.row_non_gap(slot);
+        let cand_cols = slab.row_cols(slot);
         let mut tier = DiversityFrontLoadTier::Tier1Diverse;
 
         for &rep_slot in &tier1_rep_slots {
-            let rep_non_gap = usize::from(non_gap_counts[rep_slot]);
-            let denom = cand_non_gap.min(rep_non_gap);
+            let denom = cand_non_gap.min(slab.row_non_gap(rep_slot));
             if denom < min_shared_cols {
                 continue;
             }
-            let rep_cols = &ref_slab[rep_slot * query_len..(rep_slot + 1) * query_len];
-            let (_shared_non_gap, matches) =
-                pvault_core::simd::count_shared_non_gap_and_matches(cand_cols, rep_cols);
+            let (_shared_non_gap, matches) = pvault_core::simd::count_shared_non_gap_and_matches(
+                cand_cols,
+                slab.row_cols(rep_slot),
+            );
             if matches * 10 >= denom * 9 {
                 tier = DiversityFrontLoadTier::Tier3Duplicate;
                 break;
@@ -913,6 +1132,36 @@ where
     tier1_indices.extend(tier2_indices);
     tier1_indices.extend(tier3_indices);
     tier1_indices
+}
+
+fn front_load_diverse_projected_indices_with_slab(
+    slab: &NormalizedMatchSlab,
+    selected_indices: Vec<usize>,
+) -> Vec<usize> {
+    front_load_diverse_with_slot_fn(slab, selected_indices, |_pos, row_idx| row_idx)
+}
+
+/// Reorders `selected_indices` into 3 priority tiers without dropping any rows:
+/// 1. **Tier 1 (`< 80%` shared-column identity to all prior Tier-1 reps, up to `1,024` reps)**:
+///    Mutually non-redundant evolutionary lineages placed at the front of the `.a3m`
+///    alignment (`Meff_80 @ 1,000` window).
+/// 2. **Tier 2 (`80%..90%` shared-column identity to a prior Tier-1 rep, or remaining rows after cap)**:
+///    Moderately diverse clade variants placed immediately after Tier 1.
+/// 3. **Tier 3 (`>= 90%` shared-column identity to a prior Tier-1 rep)**:
+///    Near-duplicate isolates moved to the tail of the `.a3m`.
+pub(crate) fn front_load_diverse_projected_indices<'a, F>(
+    query_len: usize,
+    seq_at: F,
+    selected_indices: Vec<usize>,
+) -> Vec<usize>
+where
+    F: Fn(usize) -> &'a [u8],
+{
+    if selected_indices.len() <= 1 || query_len == 0 {
+        return selected_indices;
+    }
+    let slab = NormalizedMatchSlab::from_indexed_seqs(query_len, &selected_indices, seq_at);
+    front_load_diverse_with_slot_fn(&slab, selected_indices, |pos, _row_idx| pos)
 }
 
 fn align_centroid_for_projection(

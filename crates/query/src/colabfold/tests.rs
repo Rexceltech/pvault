@@ -499,3 +499,108 @@ fn test_resolve_disjoint_colabfold_query_ids_handles_colliding_and_mixed_headers
         "Named PDB chain headers must normalize to [101, 102]"
     );
 }
+
+#[test]
+fn test_precap_exact_match_dedup_keeps_highest_domain_cov_and_collapses_insertions() {
+    let q = b"ACDEFGHIKLMNPQRSTVWY";
+    // Same normalized match columns despite different lowercase insertions -> must collapse to 1 row
+    // keeping earliest idx when (domain_cov, qcov, qid) tie.
+    let rows = vec![
+        ExportedA3mRow {
+            seq_id: SeqId::new(1),
+            header: ">dup_first".to_string(),
+            a3m_ascii: b"ACDEFaaGHIKLMNPQRSTVWY".to_vec(),
+        },
+        ExportedA3mRow {
+            seq_id: SeqId::new(2),
+            header: ">dup_second".to_string(),
+            a3m_ascii: b"ACDEFGHIKLbbMNPQRSTVWY".to_vec(),
+        },
+        ExportedA3mRow {
+            seq_id: SeqId::new(3),
+            header: ">distinct_homolog".to_string(),
+            a3m_ascii: b"ACDEFGHIKLWWWWWWWWWW".to_vec(),
+        },
+    ];
+    let out = filter_and_stratify_projected_rows(q, rows, 10);
+    let headers: Vec<&str> = out.iter().map(|r| r.header.as_str()).collect();
+    assert_eq!(
+        headers,
+        vec![">dup_first", ">distinct_homolog"],
+        "Pre-cap exact match-column dedup must collapse rows with identical match columns and keep deterministic earliest winner"
+    );
+}
+
+#[test]
+fn test_overcap_bucket_parallel_pruning_preserves_diverse_lineages_and_domain_floors() {
+    // 200-aa two-domain query: 120-aa DomA + 80-aa DomB
+    let dom_a_pat = b"MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRV";
+    let dom_a: Vec<u8> = dom_a_pat.iter().copied().cycle().take(120).collect();
+    let dom_b_pat = b"HPHWFRKCLVNDYTWQSMPCVGHKLMNPQRTWYCFGHIKL";
+    let dom_b: Vec<u8> = dom_b_pat.iter().copied().cycle().take(80).collect();
+    let mut query_ascii = Vec::with_capacity(200);
+    query_ascii.extend_from_slice(&dom_a);
+    query_ascii.extend_from_slice(&dom_b);
+
+    let alphabet = b"ACDEFGHIKLMNPQRSTVWY";
+    let mut rows = Vec::new();
+    // 80 near-duplicate clones of DomA (60% global cov >= 50% floor, leaving DomB low-depth)
+    // in the 90..100% bucket (differ at 1 position -> >=90% identical to clone_0).
+    for i in 0..80usize {
+        let mut s = dom_a.clone();
+        s[i % 120] = alphabet[(i + 3) % alphabet.len()];
+        s.resize(200, b'-');
+        rows.push(ExportedA3mRow {
+            seq_id: SeqId::new(u32::try_from(i + 1).expect("u32")),
+            header: format!(">clone_{i}"),
+            a3m_ascii: s,
+        });
+    }
+    // 12 mutually diverse DomA lineages (<60% pairwise id) in 50..60% bucket
+    for d in 0..12usize {
+        let mut s = dom_a.clone();
+        for pos in (0..120).step_by(2) {
+            s[pos] = alphabet[(pos + d * 3 + 1) % alphabet.len()];
+        }
+        s.resize(200, b'-');
+        rows.push(ExportedA3mRow {
+            seq_id: SeqId::new(u32::try_from(100 + d).expect("u32")),
+            header: format!(">diverse_{d}"),
+            a3m_ascii: s,
+        });
+    }
+    // 6 mutually diverse secondary-domain (DomB-only, 40% global cov, 100% DomB cov) rows
+    for b_idx in 0..6usize {
+        let mut s = vec![b'-'; 120];
+        let mut db = dom_b.clone();
+        for pos in (0..80).step_by(3) {
+            db[pos] = alphabet[(pos + b_idx * 3 + 7) % alphabet.len()];
+        }
+        s.extend_from_slice(&db);
+        rows.push(ExportedA3mRow {
+            seq_id: SeqId::new(u32::try_from(200 + b_idx).expect("u32")),
+            header: format!(">domB_{b_idx}"),
+            a3m_ascii: s,
+        });
+    }
+
+    // Over-cap budget = 24 (< 98 unique rows): all 12 diverse lineages + secondary-domain floors MUST survive!
+    let selected = filter_and_stratify_projected_rows(&query_ascii, rows, 24);
+    assert_eq!(selected.len(), 24);
+    let diverse_kept = selected
+        .iter()
+        .filter(|r| r.header.starts_with(">diverse_"))
+        .count();
+    let dom_b_kept = selected
+        .iter()
+        .filter(|r| r.header.starts_with(">domB_"))
+        .count();
+    assert_eq!(
+        diverse_kept, 12,
+        "Over-cap bucket-parallel <90% pruning must retain all 12 diverse lineages ahead of 80 near-duplicate clones"
+    );
+    assert!(
+        dom_b_kept >= 4,
+        "Secondary-domain floors must survive over-cap pruning (kept {dom_b_kept})"
+    );
+}

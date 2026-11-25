@@ -6,6 +6,7 @@ use super::templates::{
 use super::*;
 use crate::colabfold::{ColabFoldSearchMode, ColabFoldTemplateMode};
 use crate::reader::StructureVaultSearchExt;
+use crate::reader::search_3di::StructureVaultProjectedSearchExt;
 use pvault_3d::nerf::AnchoredTorsionFrame;
 use pvault_core::types::{P3dChainId, RawP3dChainEntry, Residue, StructureSource};
 use pvault_storage::p3d::{
@@ -872,5 +873,182 @@ fn test_spoofed_header_accession_rejected_while_homologous_header_admitted() {
     assert_eq!(
         admitted[0],
         p3d.resolve_matching_chain_ids_for_accession("1APS_A", 1)[0]
+    );
+}
+
+#[test]
+fn passes_template_hit_gate_enforces_kabsch_tm_lddt_multidomain_peptide_and_unverified_rules() {
+    let mut base = make_cf_test_hit(1, "1GGR_A", 1, 80, 1, 80);
+    base.span_len = 85;
+    base.aln_len = 80;
+    base.cov_query = 94;
+    base.cov_target = 94;
+    base.bit_score = 48.0;
+    base.e_value = 1e-6;
+
+    // 1. Kabsch-verified <20% id false fold (1GGR vs dUTPase collision) -> REJECTED.
+    let mut false_fold = base.clone();
+    false_fold.pct_id_1d = 12;
+    false_fold.pct_id_3di = 30;
+    false_fold.tm_score = 0.22;
+    false_fold.lddt = Some(0.28);
+    false_fold.superposed_rmsd_angstroms = Some(7.8);
+    assert!(
+        !passes_template_hit_gate(&false_fold),
+        "Kabsch-verified <20% id false fold (TM=0.22, lDDT=0.28, RMSD=7.8) must be rejected"
+    );
+
+    // 2. Kabsch-verified <20% id true remote fold (TM >= 0.45) -> ADMITTED.
+    let mut remote_true = false_fold.clone();
+    remote_true.tm_score = 0.52;
+    remote_true.superposed_rmsd_angstroms = Some(2.4);
+    assert!(
+        passes_template_hit_gate(&remote_true),
+        "Kabsch-verified <20% id true remote fold (TM=0.52) must be admitted"
+    );
+
+    // 3. Kabsch-verified larger multi-domain target (L_target=300 > L_query=100, TM_T=0.31, lDDT=0.85, RMSD=1.2) -> ADMITTED.
+    let mut larger_multidomain = base.clone();
+    larger_multidomain.span_len = 300;
+    larger_multidomain.aln_len = 100;
+    larger_multidomain.cov_query = 100;
+    larger_multidomain.cov_target = 33;
+    larger_multidomain.pct_id_1d = 18;
+    larger_multidomain.tm_score = 0.31;
+    larger_multidomain.lddt = Some(0.85);
+    larger_multidomain.superposed_rmsd_angstroms = Some(1.2);
+    assert!(
+        passes_template_hit_gate(&larger_multidomain),
+        "True domain inside larger 300-aa multi-domain target (lDDT=0.85, RMSD=1.2) must be admitted"
+    );
+
+    // 4. Multi-domain x multi-domain shared rigid domain (L_q=250, L_t=250, aln=100, TM_T=0.27, lDDT=0.25):
+    //    admitted at RMSD=1.5A (TM_aligned = 0.675 >= 0.45), rejected at RMSD=7.8A.
+    let mut md_x_md = base.clone();
+    md_x_md.span_len = 250;
+    md_x_md.aln_len = 100;
+    md_x_md.cov_query = 40;
+    md_x_md.cov_target = 40;
+    md_x_md.pct_id_1d = 32;
+    md_x_md.bit_score = 60.0;
+    md_x_md.tm_score = 0.27;
+    md_x_md.lddt = Some(0.25);
+    md_x_md.superposed_rmsd_angstroms = Some(1.5);
+    assert!(
+        passes_template_hit_gate(&md_x_md),
+        "Multi-domain x multi-domain rigid shared domain (RMSD=1.5A, TM_aligned=0.675) must be admitted"
+    );
+    let mut md_x_md_bad = md_x_md.clone();
+    md_x_md_bad.superposed_rmsd_angstroms = Some(7.8);
+    assert!(
+        !passes_template_hit_gate(&md_x_md_bad),
+        "Multi-domain x multi-domain non-superposing hit (RMSD=7.8A) must be rejected"
+    );
+
+    // 5. Short 18-aa high-identity peptide exemption (TM=0.15, RMSD=1.2A, 88% id, 100% cov) -> ADMITTED.
+    let mut peptide = base.clone();
+    peptide.span_len = 18;
+    peptide.aln_len = 18;
+    peptide.cov_query = 100;
+    peptide.cov_target = 100;
+    peptide.pct_id_1d = 88;
+    peptide.bit_score = 32.0;
+    peptide.tm_score = 0.15;
+    peptide.lddt = Some(0.40);
+    peptide.superposed_rmsd_angstroms = Some(1.2);
+    assert!(
+        passes_template_hit_gate(&peptide),
+        "Short 18-aa high-identity peptide must survive 3D fold gate"
+    );
+
+    // 6. Unverified (<15% id, superposed_rmsd_angstroms = None) MUST be rejected even when cov_target >= 70.
+    let mut unverified_backdoor = base;
+    unverified_backdoor.span_len = 60;
+    unverified_backdoor.aln_len = 50;
+    unverified_backdoor.cov_query = 40;
+    unverified_backdoor.cov_target = 83;
+    unverified_backdoor.pct_id_1d = 12;
+    unverified_backdoor.pct_id_3di = 22;
+    unverified_backdoor.bit_score = 45.0;
+    unverified_backdoor.e_value = 1e-2;
+    unverified_backdoor.superposed_rmsd_angstroms = None;
+    unverified_backdoor.lddt = None;
+    assert!(
+        !passes_template_hit_gate(&unverified_backdoor),
+        "Unverified <15% id hit must not bypass gate via meets_local_domain cov_target>=70"
+    );
+}
+
+#[test]
+fn projected_query_3di_seed_compacted_atoms_verify_kabsch_and_exclude_unmodeled_none() {
+    use pvault_storage::p3d::writer::StructureVaultWriter;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let core_97 = "SYEIKNVADGYADIKGVNTFDVVWGKVRGPAYFKLQPGDTVTVEADKIGPEAYQKLIKDGKVTFEVKPGSKFTIEAKDGPAAYKKLVKDGKVTFEVK";
+    // Query has an unmodeled leading Met at index 0 -> query_to_dense[0] == None, 97 modeled residues.
+    let q_98: Vec<Residue> = format!("M{core_97}")
+        .bytes()
+        .filter_map(Residue::from_ascii)
+        .collect();
+    let crystal_97: Vec<Residue> = core_97.bytes().filter_map(Residue::from_ascii).collect();
+    let mut decoy_res = crystal_97.clone();
+    for i in (0..decoy_res.len()).step_by(2) {
+        decoy_res[i] = Residue::W;
+    }
+
+    let p3d_path = dir.path().join("compacted_kabsch.p3d");
+    let mut writer = StructureVaultWriter::new().with_spool_dir(dir.path());
+    // Same fold (beta-sheet phi/psi) as seed
+    writer
+        .add_chain(build_1aps_test_chain_input(
+            "1APS_A",
+            crystal_97,
+            (-2.1, 2.3),
+            StructureSource::WwPdb,
+        ))
+        .expect("1aps");
+    // Orthogonal fold (alpha-helix phi/psi) decoy
+    writer
+        .add_chain(build_1aps_test_chain_input(
+            "9DEC_A",
+            decoy_res,
+            (-1.05, -0.78),
+            StructureSource::WwPdb,
+        ))
+        .expect("decoy");
+    writer.finish(&p3d_path).expect("finish");
+    let p3d = StructureVaultReader::open_path(&p3d_path).expect("open");
+
+    let cid_1aps = p3d.resolve_matching_chain_ids_for_accession("1APS_A", 1)[0];
+    let cid_decoy = p3d.resolve_matching_chain_ids_for_accession("9DEC_A", 1)[0];
+    let seed =
+        ProjectedQuery3DiSeed::select_best(&p3d, &q_98, [cid_1aps]).expect("1aps seed selected");
+    let compacted = seed
+        .projected_atoms()
+        .expect("compacted projected atoms populated once");
+    assert_eq!(compacted.query_to_dense.len(), 98);
+    assert!(compacted.query_to_dense[0].is_none());
+    assert_eq!(compacted.dense_atoms.len(), 97);
+
+    let hits = p3d.evaluate_direct_template_candidates_with_3di_and_atoms(
+        &q_98,
+        Some(seed.as_slice()),
+        Some(compacted),
+        &[cid_1aps, cid_decoy],
+    );
+    let self_hit = hits
+        .iter()
+        .find(|h| h.chain_id == cid_1aps.get())
+        .expect("1APS_A hit");
+    assert!(
+        self_hit.superposed_rmsd_angstroms.is_some_and(|r| r < 0.05),
+        "Kabsch RMSD on exact seed fold must be ~0A, got {:?}",
+        self_hit.superposed_rmsd_angstroms
+    );
+    assert!(
+        self_hit.tm_score >= 0.99 && self_hit.lddt.is_some_and(|l| l >= 0.99),
+        "Compacted lDDT must exclude None residue 0 and score >= 0.99 (got tm={}, lddt={:?})",
+        self_hit.tm_score,
+        self_hit.lddt
     );
 }
