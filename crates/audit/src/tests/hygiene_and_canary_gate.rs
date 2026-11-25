@@ -785,3 +785,94 @@ fn coherence_rules_18_and_19_catch_secreted_ndegron_leak_and_dangling_pass_refs(
         "Cleaned report must pass Rules 18 & 19 cleanly: {clean_viols:?}"
     );
 }
+
+#[test]
+fn rw19_complex_phase_pdb_native_homooligomer_info_never_leaks_into_resolved_codes() {
+    use super::fixtures::build_wave6_p3d_vault_chain;
+    use crate::{ConstructAuditQuery, VaultAuditExt};
+    use pvault_core::types::{
+        CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META, CHAIN_ASM_FLAG_IN_ASSEMBLY1, P3D_NO_ASSEMBLY_ENTRY,
+        RawChainAssemblyMeta, StructureSource, TopologyMode,
+    };
+    use pvault_query::reader::VaultReader;
+    use pvault_query::service::VaultService;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::p3d::{LocalP3dMmapStorage, StructureVaultReader, StructureVaultWriter};
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::io::Cursor;
+    use std::sync::Arc;
+
+    // Croppable monomer: 24-aa Albumin signal peptide (triggers Cytosolic SP crop +
+    // `SIGNAL_PEPTIDE_IN_CYTOSOLIC` resolution) + 200-aa folded globular core modeled in
+    // experimental native homodimer template `9HOM_A` (200/224 = 89.3% >= 80% PDB coverage,
+    // Assembly 1 copies = 2 -> `PDB_NATIVE_HOMOOLIGOMER_INFO`).
+    let tail = "MKWVTFISLLFLFSSAYSRGVFRR";
+    let core = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRQQIAAALEHMAKVYDAELKKVGLTVEEAKAKYDVVLVDGKTIEKGFQGLKELVAKYGAEVVLLKDTKEAFEKAGVNVTVADGKTIEKGFQGLKELVAKYGAEVVLLKDTKEAFEKAGVNVTVA";
+    let full = format!("{tail}{core}");
+    let core_len_u16 = u16::try_from(core.len()).expect("core len");
+    let (_, mut p3d_a) =
+        build_wave6_p3d_vault_chain("9HOM_A", core, 1..=core.len(), (0, core_len_u16));
+    p3d_a.source = StructureSource::WwPdb;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sto = format!("# STOCKHOLM 1.0\n#=GF ID Homodimer_Core\n9HOM_A {core}\n//\n");
+    let pv_path = tmp.path().join("homodimer.pvault");
+    let mut vw = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| vw.add_cluster(c)).expect("sto");
+    vw.finish(&pv_path).expect("finish pv");
+    let reader =
+        Arc::new(VaultReader::open(LocalMmapStorage::open(&pv_path).expect("mmap")).expect("open"));
+
+    let p3d_path = tmp.path().join("homodimer.p3d");
+    let mut pw = StructureVaultWriter::new();
+    let meta = RawChainAssemblyMeta {
+        assembly1_homomer_copies: 2,
+        assembly1_total_chains: 2,
+        flags: CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META | CHAIN_ASM_FLAG_IN_ASSEMBLY1,
+        reserved: [0; 3],
+    };
+    let prep = StructureVaultWriter::prepare_chain_input(p3d_a)
+        .expect("prepare")
+        .with_assembly_entry(meta, P3D_NO_ASSEMBLY_ENTRY);
+    pw.add_prepared_chain(prep).expect("add prepared");
+    pw.finish(&p3d_path).expect("finish p3d");
+    let p3d = Arc::new(
+        StructureVaultReader::open(LocalP3dMmapStorage::open(&p3d_path).expect("p3d mmap"))
+            .expect("p3d open"),
+    );
+    let svc = VaultService::new(reader).with_structure_vault(p3d);
+
+    let report = svc
+        .audit_construct(&ConstructAuditQuery::new(&full))
+        .expect("audit croppable homooligomer monomer");
+    assert!(
+        report.issues.iter().any(|i| {
+            i.code == AuditDiagnosticCode::PdbNativeHomooligomerInfo && i.chain_id == Some(1)
+        }),
+        "Expected PDB_NATIVE_HOMOOLIGOMER_INFO on chain 1 in raw issues: {:?}",
+        report.issues
+    );
+    let pc = report
+        .post_crop
+        .as_ref()
+        .expect("Croppable SP-bearing monomer must populate post_crop");
+    let resolved_all: Vec<AuditDiagnosticCode> = pc
+        .resolved_codes
+        .iter()
+        .flat_map(|c| c.codes.iter().copied())
+        .collect();
+    assert!(
+        resolved_all.contains(&AuditDiagnosticCode::SignalPeptideInCytosolic),
+        "Non-vacuity check: SIGNAL_PEPTIDE_IN_CYTOSOLIC must be recorded in post_crop.resolved_codes: {resolved_all:?}"
+    );
+    assert!(
+        !resolved_all.contains(&AuditDiagnosticCode::PdbNativeHomooligomerInfo),
+        "Complex-phase PDB_NATIVE_HOMOOLIGOMER_INFO must NEVER be marked resolved on crop: {resolved_all:?}"
+    );
+    assert!(
+        check_report_coherence(&report).is_empty(),
+        "Report must remain coherent: {:?}",
+        check_report_coherence(&report)
+    );
+}

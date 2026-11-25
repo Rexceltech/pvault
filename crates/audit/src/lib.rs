@@ -2349,26 +2349,32 @@ struct ReportDiagnosticOutputs<'a> {
     cropped_chain_ids: &'a mut Vec<u32>,
 }
 
+struct ComplexEvalOutcome {
+    pairing_eval: multimer::ComplexPairingEvaluation,
+    cofactors: Vec<dto::CofactorAnnotationDto>,
+    post_crop_diagnostics: Vec<ConstructDiagnosticItemDto>,
+    post_crop_resolved_codes: Vec<dto::ChainPassedChecksDto>,
+}
+
 impl<S: VaultStorage> AuditSvc<'_, S> {
     fn finalize_complex_level_evaluation(
         self,
         ctx: &ComplexEvalInputs<'_>,
         novelty_eval: &mut multimer::PdbNoveltyEvaluation,
         out: &mut ReportDiagnosticOutputs<'_>,
-    ) -> (
-        multimer::ComplexPairingEvaluation,
-        Vec<dto::CofactorAnnotationDto>,
-    ) {
+    ) -> ComplexEvalOutcome {
         if ctx.valid_subset.valid_indices.is_empty() {
-            return (
-                multimer::ComplexPairingEvaluation {
+            return ComplexEvalOutcome {
+                pairing_eval: multimer::ComplexPairingEvaluation {
                     compartment_conflict: false,
                     compartment_summary: String::new(),
                     paired_species_count: 0,
                     operon_pair_count: 0,
                 },
-                Vec::new(),
-            );
+                cofactors: Vec::new(),
+                post_crop_diagnostics: Vec::new(),
+                post_crop_resolved_codes: Vec::new(),
+            };
         }
         let valid_dtos_owned = (!ctx.valid_subset.all_chains_valid).then(|| {
             ctx.valid_subset
@@ -2384,6 +2390,18 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             out.diagnostics,
             out.pre_dedup_post_crop_diagnostics,
         );
+        // INV-PR3-RW9-INLINE-COLYSIS-PH-6 & INV-PR3-RW19-POST-CROP-DELTA-10:
+        // Deduplicate per-chain pre-dedup post_crop diagnostics strictly AFTER complex-level
+        // `evaluate_complex_colysis_ph_diagnostics` has reconciled both raw and cropped slices,
+        // and strictly BEFORE non-buffer complex/novelty-phase diagnostics (such as
+        // `PDB_NATIVE_HOMOOLIGOMER_INFO` or `MULTIMER_PAIRING_SKIPPED` carrying `chain_id: Some(1)`)
+        // are appended to `out.diagnostics`, so complex-only rows never falsely populate
+        // `post_crop.resolved_codes`.
+        let (post_crop_diagnostics, post_crop_resolved_codes) =
+            dedup_all_reconciled_post_crop_diagnostics(
+                out.diagnostics,
+                std::mem::take(out.pre_dedup_post_crop_diagnostics),
+            );
         let pairing_ctx = MultimerPairingContext {
             vault_name: ctx.audit.query.vault_name,
             is_uniref_vault: self.is_uniref_or_metagenomic_vault(ctx.audit.query.vault_name),
@@ -2431,7 +2449,12 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             &novelty_eval.shared_pdb_assemblies,
             out.diagnostics,
         );
-        (pairing_eval, cofactors)
+        ComplexEvalOutcome {
+            pairing_eval,
+            cofactors,
+            post_crop_diagnostics,
+            post_crop_resolved_codes,
+        }
     }
 
     fn finalize_optional_primary_batch_and_dms(
@@ -2645,7 +2668,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             &mut primary_mpnn_handoff,
         );
 
-        let (pairing_eval, cofactors) = self.finalize_complex_level_evaluation(
+        let complex_eval = self.finalize_complex_level_evaluation(
             &ComplexEvalInputs {
                 audit: &input,
                 valid_subset: &valid_subset,
@@ -2656,15 +2679,6 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             &mut novelty_eval,
             &mut diag_out,
         );
-
-        // INV-PR3-RW9-INLINE-COLYSIS-PH-6 & INV-PR3-RW19-POST-CROP-DELTA-10:
-        // Deduplicate per-chain pre-dedup post_crop diagnostics strictly AFTER complex-level
-        // `evaluate_complex_colysis_ph_diagnostics` has reconciled both raw and cropped slices.
-        let (post_crop_diagnostics, post_crop_resolved_codes) =
-            dedup_all_reconciled_post_crop_diagnostics(
-                &diagnostics,
-                pre_dedup_post_crop_diagnostics,
-            );
 
         let mut batch_dms = self.finalize_optional_primary_batch_and_dms(
             &input,
@@ -2678,13 +2692,13 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             &mut batch_dms,
             NormalizedReportAssembly {
                 novelty_eval,
-                pairing_eval,
-                cofactors,
+                pairing_eval: complex_eval.pairing_eval,
+                cofactors: complex_eval.cofactors,
                 chains,
                 batch_dms: chain_eval::BatchAndDmsEvalOutcome::default(),
                 diagnostics,
-                post_crop_diagnostics,
-                post_crop_resolved_codes,
+                post_crop_diagnostics: complex_eval.post_crop_diagnostics,
+                post_crop_resolved_codes: complex_eval.post_crop_resolved_codes,
                 cropped_chain_ids,
             },
         ))
