@@ -231,24 +231,34 @@ fn resolve_signal_peptide_order_status(
             cleavage_pos,
             provenance,
         } => {
-            let sp_span = chain
-                .soluble_core_crop
+            // INV-S3A-SP-CLAMP-1 / Rule 9: prefer clamped `detected_tags` over raw
+            // `crop.topology_spans` and unconditionally clamp the resolved end to `cleavage_pos`
+            // so `strip_signal` `action_payload` never overshoots `cleavage_pos + 1` into mature domains.
+            let raw_sp_span = chain
+                .cleavage_profile
                 .as_ref()
-                .and_then(|crop| {
-                    crop.topology_spans
+                .and_then(|cp| {
+                    cp.detected_tags
                         .iter()
-                        .find(|s| s.kind == TopologySpanKind::SignalPeptide)
-                        .map(|s| s.span)
+                        .find(|t| t.kind == TerminalTagKind::SignalPeptide)
+                        .map(|t| t.span)
                 })
                 .or_else(|| {
-                    chain.cleavage_profile.as_ref().and_then(|cp| {
-                        cp.detected_tags
+                    chain.soluble_core_crop.as_ref().and_then(|crop| {
+                        crop.topology_spans
                             .iter()
-                            .find(|t| t.kind == TerminalTagKind::SignalPeptide)
-                            .map(|t| t.span)
+                            .find(|s| s.kind == TopologySpanKind::SignalPeptide)
+                            .map(|s| s.span)
                     })
                 })
                 .unwrap_or_else(|| ConstructSpan1::prefix_to(cleavage_pos));
+            let clamped_end = raw_sp_span.end_1based().min(cleavage_pos.get());
+            let sp_span = if raw_sp_span.start_1based() <= clamped_end {
+                ConstructSpan1::from_raw_1based(raw_sp_span.start_1based(), clamped_end)
+                    .unwrap_or_else(|| ConstructSpan1::prefix_to(cleavage_pos))
+            } else {
+                ConstructSpan1::prefix_to(cleavage_pos)
+            };
             if sp_span.start_1based() > 1 {
                 let tag_end = sp_span.start_1based().saturating_sub(1).max(1);
                 let leading_tag_span = ConstructSpan1::from_raw_1based(1, tag_end)
@@ -391,5 +401,170 @@ fn build_cytosolic_sp_remediation(
         format!(
             "Strip signal peptide (crop to {next_start}..={end_pos}) or switch compartment intent to Secreted."
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pvault_core::biophysics::{
+        CleavageMatureProfileDto, ConstructPreFlightStatus, SolubleCoreCropDto, TopologySpanDto,
+    };
+
+    fn span(s: u16, e: u16) -> ConstructSpan1 {
+        ConstructSpan1::from_raw_1based(s, e).expect("valid span")
+    }
+
+    fn pos(p: u16) -> ConstructPos1 {
+        ConstructPos1::new(p).expect("valid pos")
+    }
+
+    fn make_stub_chain(seq_len: usize) -> ChainViabilityDto {
+        ChainViabilityDto {
+            chain_id: 1,
+            identical_to_chain_id: None,
+            header: "HIS_LYSC".to_owned(),
+            seq_len,
+            matched_accession: None,
+            matched_seq_id: None,
+            cluster_id: None,
+            family_name: None,
+            neff: None,
+            homolog_count: 0,
+            has_signal_peptide: true,
+            signal_peptide_provenance: Some(SignalPeptideProvenance::Predicted),
+            signal_peptide_cleavage_pos: Some(pos(25)),
+            tm_helices: 0,
+            coiled_coils: 0,
+            longest_idr: 0,
+            max_hydro_19: None,
+            gravy: None,
+            cys_count: 0,
+            aliphatic_index: None,
+            net_charge_ph74: None,
+            protein_sol_score: None,
+            primary_template: None,
+            status: ConstructPreFlightStatus::Pass,
+            liability_motifs: Vec::new(),
+            compartment_hints: Vec::new(),
+            cofactors: Vec::new(),
+            backup_orthologs: Vec::new(),
+            cleavage_profile: None,
+            buffer_audit: None,
+            cropped_buffer_audit: None,
+            boundary_cap_audit: None,
+            soluble_core_crop: None,
+            domains: Vec::new(),
+            template_mutations: Vec::new(),
+            putative_nglyc_positions: Vec::new(),
+            inter_domain_linkers: Vec::new(),
+            recommended_variants: Vec::new(),
+            violations: Vec::new(),
+            construct_fitness: None,
+            surface_audit: None,
+            construct_rescue: None,
+            epistasis_gating_mode: None,
+            epistasis: None,
+        }
+    }
+
+    #[test]
+    fn misordered_sp_clamps_unclamped_topology_span_to_cleavage_pos() {
+        let mut chain = make_stub_chain(154);
+        chain.soluble_core_crop = Some(SolubleCoreCropDto {
+            recommended_span: Some(span(26, 154)),
+            crop_applied: true,
+            trimmed_n_term_residues: 25,
+            trimmed_c_term_residues: 0,
+            signal_peptide_cleavage_pos: Some(pos(25)),
+            topology_spans: vec![TopologySpanDto {
+                kind: TopologySpanKind::SignalPeptide,
+                span: span(8, 29),
+                peak_score: 2.1,
+                provenance: None,
+                oligomer_state: None,
+                heptad_stutters: None,
+            }],
+            rationale: Vec::new(),
+            removed_functional_motifs: Vec::new(),
+        });
+        chain.cleavage_profile = Some(CleavageMatureProfileDto {
+            detected_tags: vec![DetectedTerminalTagDto {
+                kind: TerminalTagKind::SignalPeptide,
+                terminus: TagTerminus::NTerm,
+                span: span(8, 25),
+            }],
+            ..CleavageMatureProfileDto::default()
+        });
+        let resolved_sp = ResolvedSignalPeptide::Active {
+            cleavage_pos: pos(25),
+            provenance: SignalPeptideProvenance::Predicted,
+        };
+        let arch = TerminalArchitecture::from_chain(
+            &chain,
+            ConstructCompartmentIntent::Secreted,
+            ChainAuditExecutionMode::FullProtein,
+            resolved_sp,
+            false,
+            false,
+        );
+        assert_eq!(
+            arch.signal_peptide,
+            SignalPeptideOrderStatus::MisorderedBehindTag {
+                leading_tag_span: span(1, 7),
+                sp_span: span(8, 25),
+                provenance: SignalPeptideProvenance::Predicted,
+            }
+        );
+        let mut diags = Vec::new();
+        arch.append_signal_peptide_diagnostics(&chain, &CropDecision::NotNeeded, &mut diags);
+        let diag = diags
+            .iter()
+            .find(|d| d.code == AuditDiagnosticCode::MisorderedTagBeforeSignalPeptide)
+            .expect("MISORDERED_TAG_BEFORE_SIGNAL_PEPTIDE");
+        assert_eq!(diag.action_kind, Some(DiagnosticActionKind::StripSignal));
+        assert_eq!(diag.action_payload.as_deref(), Some("26:154"));
+
+        // Even when `detected_tags` is absent, unclamped `crop.topology_spans` (8..=29) is clamped to 8..=25.
+        chain.cleavage_profile = None;
+        let arch_no_tags = TerminalArchitecture::from_chain(
+            &chain,
+            ConstructCompartmentIntent::Secreted,
+            ChainAuditExecutionMode::FullProtein,
+            resolved_sp,
+            false,
+            false,
+        );
+        assert_eq!(
+            arch_no_tags.signal_peptide,
+            SignalPeptideOrderStatus::MisorderedBehindTag {
+                leading_tag_span: span(1, 7),
+                sp_span: span(8, 25),
+                provenance: SignalPeptideProvenance::Predicted,
+            }
+        );
+
+        // Degenerate start > cleavage_pos fails closed to 1..=cleavage_pos.
+        chain
+            .soluble_core_crop
+            .as_mut()
+            .expect("crop")
+            .topology_spans[0]
+            .span = span(28, 35);
+        let arch_degen = TerminalArchitecture::from_chain(
+            &chain,
+            ConstructCompartmentIntent::Secreted,
+            ChainAuditExecutionMode::FullProtein,
+            resolved_sp,
+            false,
+            false,
+        );
+        assert_eq!(
+            arch_degen.signal_peptide,
+            SignalPeptideOrderStatus::NativeLeading {
+                span: span(1, 25),
+                provenance: SignalPeptideProvenance::Predicted,
+            }
+        );
     }
 }
