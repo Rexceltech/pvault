@@ -148,6 +148,7 @@ pub(super) struct ChainDiagnosticsInput<'a> {
     pub(super) suite_flags: AuditSuiteRequestFlags,
 }
 
+#[cfg(test)]
 pub(super) fn build_single_chain_diagnostics(
     input: &ChainDiagnosticsInput<'_>,
 ) -> Vec<ConstructDiagnosticItemDto> {
