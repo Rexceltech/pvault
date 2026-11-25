@@ -337,6 +337,16 @@ pub(super) type HoistedEpistasisTuple = (
     HoistedClusterEpistasisTable,
 );
 
+/// Cohesive return bundle from single-chain audit evaluation (`INV-DMS-COFACTOR-LOCK-1`).
+pub(crate) struct SingleChainAuditOutput {
+    pub(crate) dto: ChainViabilityDto,
+    pub(crate) diagnostics: ChainTwoSliceDiagnostics,
+    pub(crate) hoisted: Option<HoistedEpistasisTuple>,
+    /// Expressed-frame verified 3D cofactor-pocket mask (`len == expressed_len`, `Some` iff at
+    /// least one verified 3D cofactor-coordinating/pocket residue is marked `true`).
+    pub(crate) expressed_cofactor_pocket_mask: Option<Vec<bool>>,
+}
+
 pub(super) struct EvaluatedChainEvoCrop3d {
     pub(super) evo_3d: ChainEvolutionaryAnd3dExtras,
     pub(super) hoisted_tuple: Option<HoistedEpistasisTuple>,
@@ -994,11 +1004,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     pub(super) fn evaluate_single_chain_audit(
         self,
         input: &SingleChainAuditInput<'_>,
-    ) -> (
-        ChainViabilityDto,
-        ChainTwoSliceDiagnostics,
-        Option<HoistedEpistasisTuple>,
-    ) {
+    ) -> SingleChainAuditOutput {
         let chain = input.chain;
         let expressed_poly = ExpressedPolypeptide::from_parsed_chain(input.expressed_chain);
         let frame = CargoToExpressedFrame::from_fusion(input.builtin_fusion, expressed_poly.len());
@@ -1301,7 +1307,6 @@ struct FinalExpressedChainAssembly {
     expressed_cleavage_opts: CleavageEvalOptions,
     raw_membrane_n_term_topology: pvault_core::biophysics::MembraneNTermTopology,
     loop_sidedness_posteriors: Vec<pvault_core::biophysics::LoopSidednessPosterior>,
-    domains_state: BifurcatedDomainsState,
     buf_state: ChainNeffAndBufferState,
     evo_crop: EvaluatedChainEvoCrop3d,
 }
@@ -1513,11 +1518,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         target_cid: Option<ClusterId>,
         top_hit: Option<&TransitiveClusterHit>,
         state: SingleChainPostCropState,
-    ) -> (
-        ChainViabilityDto,
-        ChainTwoSliceDiagnostics,
-        Option<HoistedEpistasisTuple>,
-    ) {
+    ) -> SingleChainAuditOutput {
         let SingleChainPostCropState {
             frame,
             expressed_sp_ctx,
@@ -1584,6 +1585,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         self.assemble_final_expressed_chain(
             input,
             top_hit,
+            domains_state,
             FinalExpressedChainAssembly {
                 frame,
                 resolved_sp,
@@ -1592,7 +1594,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 expressed_cleavage_opts,
                 raw_membrane_n_term_topology,
                 loop_sidedness_posteriors,
-                domains_state,
                 buf_state,
                 evo_crop,
             },
@@ -1637,27 +1638,18 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         self,
         input: &SingleChainAuditInput<'_>,
         top_hit: Option<&TransitiveClusterHit>,
+        domains_state: BifurcatedDomainsState,
         mut assembly: FinalExpressedChainAssembly,
-    ) -> (
-        ChainViabilityDto,
-        ChainTwoSliceDiagnostics,
-        Option<HoistedEpistasisTuple>,
-    ) {
-        let centroid_residues = assembly
-            .evo_crop
-            .hoisted_tuple
+    ) -> SingleChainAuditOutput {
+        let hoisted = assembly.evo_crop.hoisted_tuple.take();
+        let centroid_residues = hoisted
             .as_ref()
             .map(|(_, _, h)| h.centroid_residues.as_slice());
         let (centroid_termini, matched_member_ref) =
             self.resolve_intact_vault_reference_member(&assembly.annotations, centroid_residues);
-        let intact_vault_ref = select_intact_vault_ref(
-            centroid_residues,
-            centroid_termini,
-            matched_member_ref.as_ref(),
-        );
         let (domains_and_linkers, motifs, backup_orthologs, ortholog_ctx, antibody_ig_v) = self
             .resolve_domains_motifs_and_orthologs_phase_c(
-                assembly.domains_state,
+                domains_state,
                 &ChainDomainMotifEvalInput {
                     input,
                     annotations: &assembly.annotations,
@@ -1682,63 +1674,133 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             signal_peptide: assembly.resolved_sp,
             antibody_ig_v,
         };
-        let linker_eval = LinkerEvalOutcome::from_domains_and_linkers(
-            &domains_and_linkers.domains,
-            domains_and_linkers.inter_domain_linkers,
-        );
-        let (epistasis_gating_mode, epistasis) = project_chain_epistasis_for_frame(
-            assembly.evo_crop.hoisted_tuple.as_ref(),
-            input.query.include_epistasis,
-            assembly.frame.is_bifurcated(),
-            input.builtin_fusion,
-        );
-        let (mut chain_dto, mut chain_diags) = assemble_and_finalize_chain_viability(
-            ChainViabilityBuildParts {
-                input,
-                bio: &assembly.bio,
-                annotations: assembly.annotations,
-                neff: assembly.buf_state.neff,
-                homolog_count: assembly.buf_state.homolog_count,
-                liability_motifs: motifs.liability_motifs,
-                cofactors: motifs.cofactors,
+        let super::linkers_orthologs::ChainDomainsAndLinkers {
+            domains,
+            inter_domain_linkers,
+            template_mutations,
+            ..
+        } = domains_and_linkers;
+        let linker_eval =
+            LinkerEvalOutcome::from_domains_and_linkers(&domains, inter_domain_linkers);
+        finalize_expressed_chain_output(
+            input,
+            assembly,
+            PhaseCResolvedExtras {
+                hoisted,
+                centroid_termini,
+                matched_member_ref,
+                domains,
+                template_mutations,
+                motifs,
                 backup_orthologs,
                 ortholog_ctx,
-                cleavage_profile: assembly.buf_state.cleavage_profile,
-                buffer_audit: assembly.buf_state.buffer_audit,
-                cropped_buffer_audit: assembly.buf_state.cropped_buffer_audit,
-                boundary_cap_audit: assembly.buf_state.boundary_cap_audit,
-                soluble_core_crop: assembly.evo_crop.soluble_core_crop,
-                crop_abstention_reason: assembly.evo_crop.crop_abstention_reason,
-                centroid_residues,
-                intact_vault_ref,
-                domains: domains_and_linkers.domains,
-                template_mutations: domains_and_linkers.template_mutations,
                 linker_eval,
-                evo_3d: assembly.evo_crop.evo_3d,
-                epistasis_gating_mode,
-                epistasis,
-                cleavage_opts: assembly.expressed_cleavage_opts,
                 biology,
-                quaternary_interface_mask: assembly
-                    .frame
-                    .expand_frame_mask(input.spine.quaternary_interface_mask.as_ref()),
-                cofactor_pocket_mask: assembly
-                    .frame
-                    .expand_frame_mask(input.spine.cofactor_pocket_mask.as_ref()),
             },
-            &motifs.nglyc_sites,
-            assembly.raw_membrane_n_term_topology,
-        );
-        calibrate_posterior_sp_cys_diagnostics(
-            input,
-            assembly.frame,
-            assembly.resolved_sp,
-            assembly.raw_membrane_n_term_topology,
-            &mut chain_dto,
-            &mut chain_diags,
-        );
-        (chain_dto, chain_diags, assembly.evo_crop.hoisted_tuple)
+        )
     }
+}
+
+struct PhaseCResolvedExtras {
+    hoisted: Option<HoistedEpistasisTuple>,
+    centroid_termini: pvault_core::types::SequenceTermini,
+    matched_member_ref: Option<(Vec<Residue>, pvault_core::types::SequenceTermini)>,
+    domains: Vec<ConstructDomainSpanDto>,
+    template_mutations: Vec<ConstructTemplateMutationDto>,
+    motifs: motifs::PartitionedChainMotifs,
+    backup_orthologs: Vec<OrthologBackupDto>,
+    ortholog_ctx: OrthologComplexContext,
+    linker_eval: LinkerEvalOutcome,
+    biology: ChainBiologyClass,
+}
+
+fn finalize_expressed_chain_output(
+    input: &SingleChainAuditInput<'_>,
+    assembly: FinalExpressedChainAssembly,
+    extras: PhaseCResolvedExtras,
+) -> SingleChainAuditOutput {
+    let centroid_residues = extras
+        .hoisted
+        .as_ref()
+        .map(|(_, _, h)| h.centroid_residues.as_slice());
+    let intact_vault_ref = select_intact_vault_ref(
+        centroid_residues,
+        extras.centroid_termini,
+        extras.matched_member_ref.as_ref(),
+    );
+    let (epistasis_gating_mode, epistasis) = project_chain_epistasis_for_frame(
+        extras.hoisted.as_ref(),
+        input.query.include_epistasis,
+        assembly.frame.is_bifurcated(),
+        input.builtin_fusion,
+    );
+    let expanded_spine_cofactor_mask = assembly
+        .frame
+        .expand_frame_mask(input.spine.cofactor_pocket_mask.as_ref());
+    let expressed_cofactor_pocket_mask = extract_active_expressed_cofactor_mask(
+        assembly.evo_crop.evo_3d.extra_cofactor_pocket_mask.as_ref(),
+        expanded_spine_cofactor_mask.as_ref(),
+    );
+    let (mut chain_dto, mut chain_diags) = assemble_and_finalize_chain_viability(
+        ChainViabilityBuildParts {
+            input,
+            bio: &assembly.bio,
+            annotations: assembly.annotations,
+            neff: assembly.buf_state.neff,
+            homolog_count: assembly.buf_state.homolog_count,
+            liability_motifs: extras.motifs.liability_motifs,
+            cofactors: extras.motifs.cofactors,
+            backup_orthologs: extras.backup_orthologs,
+            ortholog_ctx: extras.ortholog_ctx,
+            cleavage_profile: assembly.buf_state.cleavage_profile,
+            buffer_audit: assembly.buf_state.buffer_audit,
+            cropped_buffer_audit: assembly.buf_state.cropped_buffer_audit,
+            boundary_cap_audit: assembly.buf_state.boundary_cap_audit,
+            soluble_core_crop: assembly.evo_crop.soluble_core_crop,
+            crop_abstention_reason: assembly.evo_crop.crop_abstention_reason,
+            centroid_residues,
+            intact_vault_ref,
+            domains: extras.domains,
+            template_mutations: extras.template_mutations,
+            linker_eval: extras.linker_eval,
+            evo_3d: assembly.evo_crop.evo_3d,
+            epistasis_gating_mode,
+            epistasis,
+            cleavage_opts: assembly.expressed_cleavage_opts,
+            biology: extras.biology,
+            quaternary_interface_mask: assembly
+                .frame
+                .expand_frame_mask(input.spine.quaternary_interface_mask.as_ref()),
+            cofactor_pocket_mask: expanded_spine_cofactor_mask,
+        },
+        &extras.motifs.nglyc_sites,
+        assembly.raw_membrane_n_term_topology,
+    );
+    calibrate_posterior_sp_cys_diagnostics(
+        input,
+        assembly.frame,
+        assembly.resolved_sp,
+        assembly.raw_membrane_n_term_topology,
+        &mut chain_dto,
+        &mut chain_diags,
+    );
+    SingleChainAuditOutput {
+        dto: chain_dto,
+        diagnostics: chain_diags,
+        hoisted: extras.hoisted,
+        expressed_cofactor_pocket_mask,
+    }
+}
+
+fn extract_active_expressed_cofactor_mask(
+    extra_pocket: Option<&FrameMask<Construct>>,
+    expanded_spine_pocket: &[bool],
+) -> Option<Vec<bool>> {
+    let active_mask = extra_pocket.map_or(expanded_spine_pocket, FrameMask::as_bool_slice);
+    active_mask
+        .iter()
+        .any(|&locked| locked)
+        .then(|| active_mask.to_vec())
 }
 
 /// Opportunistically resolves reviewed Swiss-Prot reference hints in the active `input.chain`
@@ -2735,8 +2797,27 @@ fn build_batch_dms_skipped_diagnostics(
 }
 
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
+    #[cfg(test)]
     pub(super) fn evaluate_optional_batch_and_dms(
         residues: BatchDmsResidues<'_>,
+        hoisted: Option<&HoistedClusterEpistasisTable>,
+        primary_chain: Option<&ChainViabilityDto>,
+        query: &ConstructAuditQuery<'_>,
+        is_uniref_or_metagenomic: bool,
+    ) -> anyhow::Result<BatchAndDmsEvalOutcome> {
+        Self::evaluate_optional_batch_and_dms_with_cofactor_locks(
+            residues,
+            None,
+            hoisted,
+            primary_chain,
+            query,
+            is_uniref_or_metagenomic,
+        )
+    }
+
+    pub(super) fn evaluate_optional_batch_and_dms_with_cofactor_locks(
+        residues: BatchDmsResidues<'_>,
+        cargo_cofactor_pocket_mask: Option<&[bool]>,
         hoisted: Option<&HoistedClusterEpistasisTable>,
         primary_chain: Option<&ChainViabilityDto>,
         query: &ConstructAuditQuery<'_>,
@@ -2788,8 +2869,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let mut skipped_diagnostics = Vec::new();
         let dms_window = match query.dms_span {
             Some(span) => {
-                let dms =
-                    evaluate_windowed_dms_in_frame(h_table, residues.dms_frame, span, dms_top_k)?;
+                let dms = evaluate_windowed_dms_in_frame(
+                    h_table,
+                    residues.dms_frame,
+                    cargo_cofactor_pocket_mask,
+                    span,
+                    dms_top_k,
+                )?;
                 append_dms_window_abstention_diagnostics(
                     primary_chain,
                     span,
@@ -2896,6 +2982,7 @@ fn rebase_dms_report_to_expressed_frame(
 fn evaluate_windowed_dms_in_frame(
     h_table: &HoistedClusterEpistasisTable,
     dms_frame: Option<DmsConstructFrame<'_>>,
+    cargo_cofactor_pocket_mask: Option<&[bool]>,
     requested_span: ConstructSpan1,
     dms_top_k: usize,
 ) -> anyhow::Result<WindowedDmsReport> {
@@ -2921,11 +3008,12 @@ fn evaluate_windowed_dms_in_frame(
     let cargo_shift = cargo_span.start_1based().saturating_sub(1);
     let local_start = inter_start.saturating_sub(cargo_shift);
     let local_end = inter_end.saturating_sub(cargo_shift);
-    let local_dms = h_table.scan_windowed_dms(
+    let local_dms = h_table.scan_windowed_dms_with_extra_locks(
         Some(frame.cargo_residues),
         local_start,
         local_end,
         dms_top_k,
+        cargo_cofactor_pocket_mask,
     )?;
     Ok(rebase_dms_report_to_expressed_frame(
         local_dms,
