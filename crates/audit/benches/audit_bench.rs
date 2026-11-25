@@ -106,7 +106,11 @@ fn pfam_seed_fixture() -> &'static PfamSeedAuditFixture {
             VaultReader::open(LocalMmapStorage::open(&pfam_path).expect("open pfam_a.pvault"))
                 .expect("read pfam_a.pvault"),
         );
-        let mut seed_svc = VaultService::new(Arc::clone(&pfam_reader)).with_structure_vault(p3d);
+        let mut seed_svc = VaultService::new(Arc::clone(&pfam_reader))
+            .with_structure_vault(p3d)
+            .with_mpnn_models(Arc::new(
+                pvault_query::service::MpnnModelSet::discover_optional(&data),
+            ));
         if pfam_reader.domain_sidecar().is_some() {
             seed_svc = seed_svc
                 .with_pfam_tier(PfamTier::Seed)
@@ -195,7 +199,11 @@ fn sprot_fixture() -> &'static SprotAuditFixture {
             VaultReader::open(LocalMmapStorage::open(&sprot_path).expect("open sprot2503.pvault"))
                 .expect("read sprot2503.pvault"),
         );
-        let svc = VaultService::new(reader).with_structure_vault(Arc::clone(&p3d));
+        let svc = VaultService::new(reader)
+            .with_structure_vault(Arc::clone(&p3d))
+            .with_mpnn_models(Arc::new(
+                pvault_query::service::MpnnModelSet::discover_optional(&data_dir()),
+            ));
         let (p53_monomer_fasta, fab_1n8z_fasta, hb_a2b2_fasta, sod1_homodimer_fasta) =
             build_sprot_fastas(&svc, &p3d);
 
@@ -250,7 +258,9 @@ fn u30_fixture() -> &'static U30AuditFixture {
             )
             .expect("read uniref30_2601.pvault"),
         );
-        let mut svc = VaultService::new(u30_reader);
+        let mut svc = VaultService::new(u30_reader).with_mpnn_models(Arc::new(
+            pvault_query::service::MpnnModelSet::discover_optional(&data),
+        ));
         let mut fab_1n8z_fasta = None;
         let mut hb_a2b2_fasta = None;
         if let Some(p3d) = shared_p3d_reader() {

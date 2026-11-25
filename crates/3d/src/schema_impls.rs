@@ -108,10 +108,7 @@ impl<S> JsonSchema for ProssRescueMutationDto<S> {
                 "wt_aa",
                 "target_aa",
                 "wt_sap_8a",
-                "predicted_delta_sap_8a",
-                "pssm_log2_odds",
-                "homolog_freq_pct",
-                "shannon_entropy_bits"
+                "predicted_delta_sap_8a"
             ],
             "properties": {
                 "position_1based": pos1,
@@ -119,9 +116,10 @@ impl<S> JsonSchema for ProssRescueMutationDto<S> {
                 "target_aa": { "type": "string" },
                 "wt_sap_8a": { "type": "number" },
                 "predicted_delta_sap_8a": { "type": "number" },
-                "pssm_log2_odds": { "type": "number" },
-                "homolog_freq_pct": { "type": "integer", "minimum": 0, "maximum": 255 },
-                "shannon_entropy_bits": { "type": "number" }
+                "pssm_log2_odds": { "type": ["number", "null"] },
+                "homolog_freq_pct": { "type": ["integer", "null"], "minimum": 0, "maximum": 255 },
+                "shannon_entropy_bits": { "type": ["number", "null"] },
+                "mpnn_ddg_log_odds": { "type": ["number", "null"] }
             }
         })
     }

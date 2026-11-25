@@ -340,6 +340,9 @@ struct Cli {
     /// Optional companion `.p3d` 3D Structure & Conformation Vault path (auto-discovered at `<stem>.p3d` when omitted)
     #[arg(long, global = true)]
     p3d: Option<PathBuf>,
+    /// Optional directory containing `.pvmpnn` 3D inverse-folding weights (`proteinmpnn_v48_020.pvmpnn`, `solublempnn_v48_020.pvmpnn`; auto-discovered under `<vault_dir>/mpnn` or `PVAULT_MPNN_DIR` when omitted)
+    #[arg(long, global = true)]
+    mpnn_dir: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Commands,
@@ -1044,6 +1047,7 @@ fn main() -> anyhow::Result<()> {
     let resource_cfg = PvaultResourceConfig::init_global(&overrides)?;
     let compute_threads = init_rayon_pool(Some(resource_cfg.ingest.compute_threads.get().get()));
     let explicit_p3d = cli.p3d.as_deref();
+    let explicit_mpnn_dir = cli.mpnn_dir.as_deref();
 
     match cli.command {
         Commands::Ingest(ref args) => cmd_ingest(args, explicit_p3d, compute_threads),
@@ -1053,7 +1057,7 @@ fn main() -> anyhow::Result<()> {
         Commands::Merge3d(ref args) => cmd_merge_3d(args, compute_threads),
         Commands::ExportPdb(ref args) => cmd_export_pdb(args, explicit_p3d, args.state),
         Commands::Inspect(ref args) => cmd_inspect(args, explicit_p3d),
-        Commands::Audit(ref args) => cmd_audit(args, explicit_p3d),
+        Commands::Audit(ref args) => cmd_audit(args, explicit_p3d, explicit_mpnn_dir),
         Commands::Lookup(ref args) => cmd_lookup(args, explicit_p3d),
         Commands::Query(ref args) => cmd_query(args, explicit_p3d),
         Commands::Asr(ref args) => cmd_asr(args, explicit_p3d),
@@ -1061,7 +1065,7 @@ fn main() -> anyhow::Result<()> {
         Commands::Search(ref args) => cmd_search(args, explicit_p3d),
         Commands::Measure3d(ref args) => cmd_measure_3d(args, explicit_p3d),
         Commands::Colabfold(ref args) => cmd_colabfold(args, explicit_p3d),
-        Commands::ServeMcp(ref args) => cmd_serve_mcp(args, explicit_p3d),
+        Commands::ServeMcp(ref args) => cmd_serve_mcp(args, explicit_p3d, explicit_mpnn_dir),
         Commands::Train3di(ref args) => cmd_train_3di(args),
     }
 }

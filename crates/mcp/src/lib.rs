@@ -77,6 +77,7 @@ pub struct McpServer<S: VaultStorage> {
     pub reader: Arc<VaultReader<S>>,
     pub(crate) p3d_reader: Option<Arc<StructureVaultReader<LocalP3dMmapStorage>>>,
     pub(crate) p3d_join_cache: Arc<std::sync::OnceLock<pvault_query::service::P3dJoinIndex>>,
+    pub(crate) mpnn_models: Option<Arc<pvault_query::service::MpnnModelSet>>,
     pub(crate) domain_vaults: Vec<Arc<VaultReader<S>>>,
     pub(crate) catalog: pvault_query::service::VaultCatalog<S>,
     pub(crate) artifact_transport: ArtifactTransport,
@@ -111,6 +112,7 @@ impl<S: VaultStorage> McpServer<S> {
             reader,
             p3d_reader: None,
             p3d_join_cache,
+            mpnn_models: None,
             domain_vaults,
             catalog,
             artifact_transport: ArtifactTransport::LocalFilesystem,
@@ -141,6 +143,19 @@ impl<S: VaultStorage> McpServer<S> {
         self.p3d_join_cache = Arc::new(std::sync::OnceLock::new());
         let svc = self.service();
         self.catalog.set_default_service(svc);
+        self
+    }
+
+    /// Attaches zero-copy `mmap`'d `.pvmpnn` weights (`ProteinMPNN` / `SolubleMPNN`) to both the
+    /// default service and every vault registered in the internal [`VaultCatalog`]
+    /// (`INV-MPNN-WAVE2-MMAP-1`).
+    #[must_use]
+    pub fn with_mpnn_models(
+        mut self,
+        mpnn_models: Arc<pvault_query::service::MpnnModelSet>,
+    ) -> Self {
+        self.mpnn_models = Some(Arc::clone(&mpnn_models));
+        self.catalog.register_mpnn_models(mpnn_models);
         self
     }
 
@@ -308,6 +323,7 @@ impl<S: VaultStorage> McpServer<S> {
         if let Some(ref p3d) = self.p3d_reader {
             svc = svc.with_structure_vault(Arc::clone(p3d));
         }
+        svc = svc.with_opt_mpnn_models(self.mpnn_models.clone());
         svc
     }
 

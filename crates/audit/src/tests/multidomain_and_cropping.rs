@@ -408,7 +408,7 @@ fn wave0_high2_high3_cofactor_contact_projection_and_dms_frame_parity() {
             (18..=24).contains(&cpos_val),
             "got construct_pos={cpos_val}"
         );
-        assert_eq!(cpos_val - 17, m.centroid_col.get());
+        assert_eq!(cpos_val - 17, m.centroid_col.expect("centroid_col").get());
     }
 
     // 4. Tag-only DMS window (`1..=17`) has `window_cols == 0` and `centroid_span == None`!
@@ -473,9 +473,10 @@ fn wave1_high4_cropped_pross_variant_rebase_and_wt_guard() {
         target_aa: tgt,
         wt_sap_8a: 1.5,
         predicted_delta_sap_8a: dsap,
-        pssm_log2_odds: 1.8,
-        homolog_freq_pct: 55,
-        shannon_entropy_bits: 1.6,
+        pssm_log2_odds: Some(1.8),
+        homolog_freq_pct: Some(55),
+        shannon_entropy_bits: Some(1.6),
+        mpnn_ddg_log_odds: None,
     };
     let rescue = pvault_query::service::ConstructRescueReportDto {
         pross_rescue_mutations: vec![
@@ -487,6 +488,7 @@ fn wave1_high4_cropped_pross_variant_rebase_and_wt_guard() {
             mk_mut(22, 'W', 'K', -0.6),
         ],
         serp_patches: Vec::new(),
+        pross_rescue_source: None,
         rescue_note: None,
     };
     let panel = crate::variants::synthesize_variant_panel_from_components(
@@ -1232,6 +1234,7 @@ fn run_idr_diags(
         quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
         post_sp_cys_count: 0,
         clade_outcome: &clade_outcome,
+        mpnn_3d_fitness_outcome: None,
         pross_outcome: &pross_off,
         serp_outcome: &serp_off,
         surface_cys_eval: &surface_cys_eval,

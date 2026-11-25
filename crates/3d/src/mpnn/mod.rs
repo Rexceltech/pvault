@@ -17,9 +17,9 @@ use pvault_core::types::Residue;
 
 pub use crate::mpnn::format::{
     AlignedWeightsBuf, DecLayerWeights, EncLayerWeights, LayerNormWeights, LinearWeights,
-    MpnnConfig, MpnnDtype, MpnnFormatError, MpnnModelKind, MpnnWeightsView, PVMPNN_ALIGN,
-    PVMPNN_HEADER_BYTES, PVMPNN_MAGIC, PVMPNN_VERSION, RawMpnnHeader, crc32c_castagnoli,
-    serialize_mpnn_weights,
+    MpnnConfig, MpnnDtype, MpnnFormatError, MpnnModelKind, MpnnWeightsProof, MpnnWeightsView,
+    PVMPNN_ALIGN, PVMPNN_HEADER_BYTES, PVMPNN_MAGIC, PVMPNN_VERSION, RawMpnnHeader,
+    crc32c_castagnoli, serialize_mpnn_weights, validate_mpnn_bytes,
 };
 pub use crate::mpnn::kernel::MpnnScratch;
 pub use crate::mpnn::scoring::{
@@ -30,6 +30,11 @@ pub use crate::mpnn::scoring::{
     score_single_mutants_tied_ddg_from_encoded, unconditional_probs,
     unconditional_probs_from_encoded,
 };
+
+/// Hard per-chain residue ceiling for `ProteinMPNN` / `SolubleMPNN` audit & rescue execution
+/// (`INV-MPNN-WAVE2-BOUNDED-MEM-3`), bounding transient encoder + tied-tree decoder heap to
+/// `<= 180 MiB` and single-thread latency to `<= 2.5 s`.
+pub const MAX_MPNN_RESIDUES: usize = 2_048;
 
 /// Canonical Dauparas `ProteinMPNN` 21-token alphabet: `"ACDEFGHIKLMNPQRSTVWYX"`.
 pub const MPNN_ALPHABET: &[u8; 21] = b"ACDEFGHIKLMNPQRSTVWYX";

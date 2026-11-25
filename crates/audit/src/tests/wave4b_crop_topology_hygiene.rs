@@ -125,9 +125,10 @@ fn make_pross_mut(pos: u16, wt_aa: char, target_aa: char) -> ProssRescueMutation
         target_aa,
         wt_sap_8a: 0.72,
         predicted_delta_sap_8a: -0.45,
-        pssm_log2_odds: 2.5,
-        homolog_freq_pct: 68,
-        shannon_entropy_bits: 1.8,
+        pssm_log2_odds: Some(2.5),
+        homolog_freq_pct: Some(68),
+        shannon_entropy_bits: Some(1.8),
+        mpnn_ddg_log_odds: None,
     }
 }
 
@@ -150,6 +151,7 @@ fn make_rescue_report(
     ConstructRescueReportDto {
         pross_rescue_mutations: pross,
         serp_patches: serp,
+        pross_rescue_source: None,
         rescue_note: None,
     }
 }
@@ -260,6 +262,7 @@ fn wave4b_1_secreted_high_gravy_uses_secretory_remediation_never_cytosolic_sumo(
         quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
         post_sp_cys_count: chain.cys_count,
         clade_outcome: &clade,
+        mpnn_3d_fitness_outcome: None,
         pross_outcome: &pross,
         serp_outcome: &serp,
         surface_cys_eval: &surface_cys,
@@ -1281,6 +1284,7 @@ fn wave4b_r1_long_idr_secreted_crop_preserves_native_sp() {
         quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
         post_sp_cys_count: 0,
         clade_outcome: &clade,
+        mpnn_3d_fitness_outcome: None,
         pross_outcome: &pross,
         serp_outcome: &serp,
         surface_cys_eval: &surface_cys,

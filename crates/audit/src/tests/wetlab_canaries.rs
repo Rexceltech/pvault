@@ -390,6 +390,7 @@ fn canary_p1_5_missing_signal_peptide_in_secreted_info_and_cropped_sp_suppressio
             quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
             post_sp_cys_count: ecto_chain.cys_count,
             clade_outcome: &clade,
+            mpnn_3d_fitness_outcome: None,
             pross_outcome: &pross,
             serp_outcome: &serp,
             surface_cys_eval: &surf,
@@ -543,6 +544,33 @@ fn canary_p0_6_homomer_symmetry_mixed_headers_and_hetero_fusion_separation() {
     assert_ne!(rep_hf.chains[0].seq_len, rep_hf.chains[1].seq_len);
 }
 
+fn make_canary_crop_rescue_fixture() -> pvault_query::service::ConstructRescueReportDto {
+    pvault_query::service::ConstructRescueReportDto {
+        pross_rescue_mutations: vec![pvault_3d::ProssRescueMutationDto {
+            position_1based: cpos(31),
+            wt_aa: 'F',
+            target_aa: 'Y',
+            wt_sap_8a: 1.4,
+            predicted_delta_sap_8a: -0.6,
+            pssm_log2_odds: Some(1.5),
+            homolog_freq_pct: Some(55),
+            shannon_entropy_bits: Some(1.5),
+            mpnn_ddg_log_odds: None,
+        }],
+        serp_patches: vec![pvault_3d::SerpPatchDto {
+            span: cspan(68, 71),
+            motif: "EEKK".to_owned(),
+            suggested_substitutions: vec!["E68A".to_owned(), "K70A".to_owned()],
+            mean_hse_up: 2.0,
+            mean_sap_8a: 0.2,
+            mean_shannon_entropy_bits: 1.8,
+            trevino_solubility_guarded: false,
+        }],
+        pross_rescue_source: None,
+        rescue_note: None,
+    }
+}
+
 #[test]
 fn canary_p2_4_cropped_variant_mutations_strictly_full_expressed_1based() {
     let tail_25 = "MGSQEPGSQEPGSQEPGSQEPGSQE";
@@ -567,28 +595,7 @@ fn canary_p2_4_cropped_variant_mutations_strictly_full_expressed_1based() {
         exposed_free_cysteines_total_count: 1,
         ..ChainSurfaceAuditDto::default()
     };
-    let rescue = pvault_query::service::ConstructRescueReportDto {
-        pross_rescue_mutations: vec![pvault_3d::ProssRescueMutationDto {
-            position_1based: cpos(31),
-            wt_aa: 'F',
-            target_aa: 'Y',
-            wt_sap_8a: 1.4,
-            predicted_delta_sap_8a: -0.6,
-            pssm_log2_odds: 1.5,
-            homolog_freq_pct: 55,
-            shannon_entropy_bits: 1.5,
-        }],
-        serp_patches: vec![pvault_3d::SerpPatchDto {
-            span: cspan(68, 71),
-            motif: "EEKK".to_owned(),
-            suggested_substitutions: vec!["E68A".to_owned(), "K70A".to_owned()],
-            mean_hse_up: 2.0,
-            mean_sap_8a: 0.2,
-            mean_shannon_entropy_bits: 1.8,
-            trevino_solubility_guarded: false,
-        }],
-        rescue_note: None,
-    };
+    let rescue = make_canary_crop_rescue_fixture();
     let (clade, aligned_cols) = make_unconserved_cys_clade(&raw);
     let crop_decision = crate::crop_3d::resolve_intent_crop_decision(
         &crop,
@@ -911,6 +918,7 @@ fn build_clade_only_diagnostics(
         quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
         post_sp_cys_count: chain.cys_count,
         clade_outcome,
+        mpnn_3d_fitness_outcome: None,
         pross_outcome: &crate::chain_eval::RescueTrackOutcome::NotRequested,
         serp_outcome: &crate::chain_eval::RescueTrackOutcome::NotRequested,
         surface_cys_eval: &crate::chain_eval::SurfaceCysEval::Skipped,
@@ -1012,6 +1020,8 @@ fn canary_p0_2_and_p2_1_entropy_sort_and_reference_anchor_prose() {
                 effect_class: Some(MutationalEffectClass::Destabilizing),
                 reference_accession: Some("CAH2_00".to_owned()),
                 reference_pct_id: 98.0,
+                mpnn_3d_delta_e: None,
+                fitness_source: None,
             },
             crate::chain_eval::ReferenceAnchor::AutoClusterCentroid {
                 centroid_acc: Some("CAH2_00".to_owned()),

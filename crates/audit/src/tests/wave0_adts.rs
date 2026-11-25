@@ -170,6 +170,7 @@ fn run_wave0_diags(f: &Wave0DiagFixture<'_>) -> Vec<ConstructDiagnosticItemDto> 
         quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
         post_sp_cys_count: f.post_sp_cys_count,
         clade_outcome: f.clade_outcome,
+        mpnn_3d_fitness_outcome: None,
         pross_outcome: f.pross_outcome,
         serp_outcome: f.serp_outcome,
         surface_cys_eval: f.surface_cys_eval,

@@ -111,7 +111,7 @@ fn cmd_audit_flattens_canonical_dto_and_supports_de_novo_and_multimer() {
     let mut homolog_args = default_audit_args(vault_path.clone());
     homolog_args.construct_seq = Some("MKVLWALLVTFLAGACDEFGHIKL".to_owned());
     let (cid, _rep, val) =
-        build_cli_audit_report_and_json(&homolog_args, None).expect("homolog audit");
+        build_cli_audit_report_and_json(&homolog_args, None, None).expect("homolog audit");
     assert_eq!(cid, Some(0));
     assert_eq!(val["cluster_id"].as_u64(), Some(0));
     assert!(
@@ -131,7 +131,7 @@ fn cmd_audit_flattens_canonical_dto_and_supports_de_novo_and_multimer() {
     let mut denovo_args = default_audit_args(vault_path.clone());
     denovo_args.construct_seq = Some("WWWWYYYYWWWWYYYYWWWWYYYY".to_owned());
     let (denovo_cid, _denovo_rep, denovo_val) =
-        build_cli_audit_report_and_json(&denovo_args, None).expect("de novo audit");
+        build_cli_audit_report_and_json(&denovo_args, None, None).expect("de novo audit");
     assert_eq!(denovo_cid, None);
     assert!(denovo_val.get("cluster_id").is_none());
     assert_eq!(denovo_val["chains"].as_array().map(Vec::len), Some(1));
@@ -141,7 +141,7 @@ fn cmd_audit_flattens_canonical_dto_and_supports_de_novo_and_multimer() {
     multi_args.fasta =
         Some(">subA\nMKVLWALLVTFLAGACDEFGHIKL\n>subB\nWWWWYYYYWWWWYYYYWWWWYYYY".to_owned());
     let (multi_cid, _multi_rep, multi_val) =
-        build_cli_audit_report_and_json(&multi_args, None).expect("multimer audit");
+        build_cli_audit_report_and_json(&multi_args, None, None).expect("multimer audit");
     assert_eq!(multi_cid, None);
     assert_eq!(multi_val["chains"].as_array().map(Vec::len), Some(2));
     assert_eq!(multi_val["chains"][0]["chain_id"].as_u64(), Some(1));
@@ -156,7 +156,8 @@ fn cmd_audit_propagates_max_active_cols_and_validates_bounds() {
     let mut args = default_audit_args(vault_path);
     args.cluster_id = Some(0);
     args.max_active_cols = 3;
-    let (_cid, _rep, val) = build_cli_audit_report_and_json(&args, None).expect("cluster audit");
+    let (_cid, _rep, val) =
+        build_cli_audit_report_and_json(&args, None, None).expect("cluster audit");
     assert!(
         val.get("epistasis").is_none(),
         "root epistasis must be removed in favor of chains[i].epistasis"
@@ -170,8 +171,8 @@ fn cmd_audit_propagates_max_active_cols_and_validates_bounds() {
     );
 
     args.max_active_cols = 1;
-    let err =
-        build_cli_audit_report_and_json(&args, None).expect_err("max_active_cols=1 must fail");
+    let err = build_cli_audit_report_and_json(&args, None, None)
+        .expect_err("max_active_cols=1 must fail");
     assert!(err.to_string().contains("--max-active-cols"));
 }
 
@@ -186,7 +187,7 @@ fn cmd_audit_formats_info_count_multimer_chain_attribution_and_clean_fitness() {
             .to_owned(),
     );
     let (multi_cid, multi_rep, multi_val) =
-        build_cli_audit_report_and_json(&multi_args, None).expect("multimer audit");
+        build_cli_audit_report_and_json(&multi_args, None, None).expect("multimer audit");
     assert!(multi_val["info_count"].as_u64().unwrap_or(0) >= 1);
     let rendered = format_audit_construct_text(&multi_args, multi_cid, &multi_rep);
     assert!(

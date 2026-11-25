@@ -2261,6 +2261,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         input: &AuditCoreRequest<'_>,
         primary_hoisted: Option<&HoistedClusterEpistasisTable>,
         primary_chain: Option<&ChainViabilityDto>,
+        primary_mpnn_handoff: Option<&mut chain_eval::mpnn::PrimaryChainMpnnHandoff>,
     ) -> anyhow::Result<chain_eval::BatchAndDmsEvalOutcome> {
         let has_explicit_primary =
             !input.query.fasta_or_seq.trim().is_empty() || input.seeded_unique_member_sid.is_some();
@@ -2279,6 +2280,8 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             primary_chain,
             input.query,
             is_uniref_or_metagenomic,
+            self.mpnn_models(),
+            primary_mpnn_handoff,
         )?;
         if let Some(ref mut entries) = outcome.batch_leaderboard {
             if let (Some(h_table), Some(seqs)) = (primary_hoisted, input.query.batch_construct_seqs)
@@ -2387,6 +2390,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         let mut cropped_chain_ids = Vec::new();
         let mut chains = Vec::with_capacity(input.prepared.len());
         let mut primary_hoisted: Option<HoistedClusterEpistasisTable> = None;
+        let mut primary_mpnn_handoff: Option<chain_eval::mpnn::PrimaryChainMpnnHandoff> = None;
 
         let partitions = PreparedAuditPartitions::from_prepared(input.prepared);
         let valid_subset = ValidProteinSubsetSummary::from_chains_and_modes(
@@ -2425,6 +2429,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             &mut chains,
             &mut diag_out,
             &mut primary_hoisted,
+            &mut primary_mpnn_handoff,
         );
 
         let (pairing_eval, cofactors) = self.finalize_complex_level_evaluation(
@@ -2443,6 +2448,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             &input,
             primary_hoisted.as_ref(),
             chains.first(),
+            primary_mpnn_handoff.as_mut(),
         )?;
         diagnostics.extend(std::mem::take(&mut batch_dms.skipped_diagnostics));
         diagnostics.extend(
@@ -2492,6 +2498,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         chains: &mut Vec<ChainViabilityDto>,
         diag_out: &mut ReportDiagnosticOutputs<'_>,
         primary_hoisted: &mut Option<HoistedClusterEpistasisTable>,
+        primary_mpnn_handoff: &mut Option<chain_eval::mpnn::PrimaryChainMpnnHandoff>,
     ) {
         let n = input.prepared.len();
         let is_monomer = n == 1;
@@ -2523,32 +2530,41 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 continue;
             }
 
-            let (rep_dto, rep_diags, hoisted_opt) =
-                self.evaluate_single_chain_audit(&SingleChainAuditInput {
-                    idx: rep_idx,
-                    execution_mode: rep_prep.execution_mode,
-                    stoichiometry: eval_ctx.stoichiometry,
-                    paired_tax_ids: eval_ctx.paired_tax_ids,
-                    expressed_chain: &rep_prep.expressed_chain,
-                    chain: &rep_prep.eval_chain,
-                    builtin_fusion: rep_prep.builtin_fusion,
-                    cluster_hits: input.primary_clusters.hits_for_chain(rep_idx),
-                    exact_member_anchor: input.exact_member_anchors.get(rep_idx).copied().flatten(),
-                    bundle_opt: input.primary_bundles.get(rep_idx),
-                    query: input.query,
-                    forced_cid: (rep_idx == 0 && is_monomer)
-                        .then_some(input.explicit_cid)
-                        .flatten(),
-                    seeded_unique_member_sid: (rep_idx == 0 && is_monomer)
-                        .then_some(input.seeded_unique_member_sid)
-                        .flatten(),
-                    spine: &eval_ctx.chain_spines[rep_idx],
-                    is_multi_copy_expressed_class: class.is_multi_copy(),
+            let chain_eval::SingleChainAuditOutput {
+                chain_dto: rep_dto,
+                diagnostics: rep_diags,
+                hoisted_tuple: hoisted_opt,
+                mpnn_cache,
+            } = self.evaluate_single_chain_audit(&SingleChainAuditInput {
+                idx: rep_idx,
+                execution_mode: rep_prep.execution_mode,
+                stoichiometry: eval_ctx.stoichiometry,
+                paired_tax_ids: eval_ctx.paired_tax_ids,
+                expressed_chain: &rep_prep.expressed_chain,
+                chain: &rep_prep.eval_chain,
+                builtin_fusion: rep_prep.builtin_fusion,
+                cluster_hits: input.primary_clusters.hits_for_chain(rep_idx),
+                exact_member_anchor: input.exact_member_anchors.get(rep_idx).copied().flatten(),
+                bundle_opt: input.primary_bundles.get(rep_idx),
+                query: input.query,
+                forced_cid: (rep_idx == 0 && is_monomer)
+                    .then_some(input.explicit_cid)
+                    .flatten(),
+                seeded_unique_member_sid: (rep_idx == 0 && is_monomer)
+                    .then_some(input.seeded_unique_member_sid)
+                    .flatten(),
+                spine: &eval_ctx.chain_spines[rep_idx],
+                is_multi_copy_expressed_class: class.is_multi_copy(),
+            });
+            if rep_idx == 0 {
+                if let Some((_, _, h_table)) = hoisted_opt {
+                    *primary_hoisted = Some(h_table);
+                }
+                *primary_mpnn_handoff = Some(chain_eval::mpnn::PrimaryChainMpnnHandoff {
+                    mpnn_cache,
+                    primary_3d: eval_ctx.chain_spines[rep_idx].pre_resolved_3d.clone(),
+                    cargo_residues: rep_prep.cargo_chain.residues.clone(),
                 });
-            if rep_idx == 0
-                && let Some((_, _, h_table)) = hoisted_opt
-            {
-                *primary_hoisted = Some(h_table);
             }
             let rep_was_cropped = !rep_diags.full_post_crop.is_empty();
             let dedup_post = dedup_post_crop_against_raw(&rep_diags.raw, rep_diags.full_post_crop);

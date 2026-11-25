@@ -588,6 +588,7 @@ pub(super) struct EvolutionaryDiagnosticsCtx<'a> {
     pub(super) ortholog_ctx: OrthologComplexContext,
     pub(super) biology: ChainBiologyClass,
     pub(super) clade_outcome: &'a CladeEvalOutcome,
+    pub(super) mpnn_3d_fitness_outcome: Option<&'a FitnessEvalOutcome>,
     pub(super) domain_completeness: DomainCompleteness,
     pub(super) pross_outcome:
         &'a RescueTrackOutcome<pvault_3d::ProssRescueMutationDto, ProssRescueAbstention>,
@@ -685,6 +686,7 @@ fn append_shallow_clade_diagnostics(
     chain: &ChainViabilityDto,
     vault_name: Option<&str>,
     info: ShallowCladeDiagInfo,
+    suppress_fitness_skip: bool,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
     let retry_suffix = if is_uniref30_vault(vault_name) {
@@ -725,13 +727,15 @@ fn append_shallow_clade_diagnostics(
         AuditDiagnosticCode::CladeConservationSkipped,
         msg,
     ));
-    append_shallow_clade_fitness_skipped(
-        chain,
-        info.aligned_neff,
-        info.aligned_pct_id,
-        info.reason,
-        out,
-    );
+    if !suppress_fitness_skip {
+        append_shallow_clade_fitness_skipped(
+            chain,
+            info.aligned_neff,
+            info.aligned_pct_id,
+            info.reason,
+            out,
+        );
+    }
 }
 
 fn append_no_cluster_diagnostic(
@@ -897,6 +901,7 @@ pub(super) fn append_chain_evolutionary_diagnostics(
                     aligned_pct_id: *aligned_pct_id,
                     reason: *reason,
                 },
+                ctx.mpnn_3d_fitness_outcome.is_some(),
                 out,
             );
         }
@@ -918,6 +923,19 @@ pub(super) fn append_chain_evolutionary_diagnostics(
         CladeEvalOutcome::NoCluster => {
             append_no_cluster_diagnostic(chain, ctx.execution_mode, out);
         }
+    }
+    if !matches!(
+        ctx.clade_outcome,
+        CladeEvalOutcome::Evaluated { .. } | CladeEvalOutcome::EmptyWhereFilter
+    ) && let Some(mpnn_fit) = ctx.mpnn_3d_fitness_outcome
+    {
+        append_fitness_outcome_diagnostic(
+            chain,
+            mpnn_fit,
+            ctx.has_batch_construct_seqs,
+            ctx.has_dms_span,
+            out,
+        );
     }
     append_rescue_track_diagnostics(chain, ctx, out);
     append_backup_ortholog_diagnostic(chain, ctx.biology, ctx.ortholog_ctx, out);

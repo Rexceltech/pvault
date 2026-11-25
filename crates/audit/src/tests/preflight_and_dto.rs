@@ -1225,6 +1225,7 @@ fn run_audit_polish_chain_diags(
         quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
         post_sp_cys_count: chain.cys_count,
         clade_outcome,
+        mpnn_3d_fitness_outcome: None,
         pross_outcome: &pross_outcome,
         serp_outcome: &serp_outcome,
         surface_cys_eval: &surface_cys_eval,
@@ -1322,6 +1323,7 @@ fn audit_polish_6_pross_single_source_abstention() {
                 antibody_ig_v: false,
                 topology_class: crate::chain_eval::ChainTopologyClass::Globular,
                 active_vault_name: None,
+                mpnn_models: None,
                 raw_non_titratable_cys_masked: surf_full.raw_non_titratable_cys_masked,
             },
             (8, 4),
@@ -1401,6 +1403,8 @@ fn audit_polish_6_singleton_dms_and_protease_n_degron_remediation() {
         Some(&singleton_ch),
         &q_dms,
         false,
+        None,
+        None,
     )
     .expect("singleton cluster DMS must degrade gracefully with DMS_SKIPPED");
     assert!(outcome.dms_window.is_none());
@@ -1441,6 +1445,8 @@ fn audit_polish_6_singleton_dms_and_protease_n_degron_remediation() {
         Some(&singleton_ch),
         &q_oob_centroid,
         false,
+        None,
+        None,
     )
     .expect_err("out-of-bounds centroid dms_span must fail closed even on singleton cluster")
     .to_string();

@@ -9,7 +9,7 @@ use crate::reader::ClusterSelector;
 pub use pvault_3d::{
     ConstellationConstraintMatchDto, ConstellationNodeSpec, ConstellationSpec,
     DistanceConstraintSpec, HseSapInput, MAX_3D_CONSTELLATION_CANDIDATES,
-    MAX_CONSTELLATION_CONSTRAINTS, ProssRescueMutationDto, ResidueAtomAnchor,
+    MAX_CONSTELLATION_CONSTRAINTS, ProssRescueMutationDto, ProssRescueSource, ResidueAtomAnchor,
     ResidueEvolutionaryPrior, SerpPatchDto, SpatialConservationSummaryDto,
     compute_spatial_conservation_hse_sap_with_input,
 };
@@ -602,6 +602,9 @@ impl HomologSortOrder {
 pub struct ConstructRescueReportDto {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pross_rescue_mutations: Vec<ProssRescueMutationDto>,
+    /// Scoring provenance backing `pross_rescue_mutations` (`Some(...)` iff non-empty).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pross_rescue_source: Option<ProssRescueSource>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub serp_patches: Vec<SerpPatchDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

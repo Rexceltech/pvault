@@ -1,6 +1,6 @@
 //! Search, 3D Geometry, `ColabFold`, and MCP Server Subcommand Handlers (`crates/cli/src/commands_search.rs`).
 
-use crate::commands::{open_vault_group, open_vault_service};
+use crate::commands::{open_vault_group, open_vault_service, open_vault_service_with_mpnn};
 use crate::{
     CliColabFoldMode, CliOutputFormat, CliSearchMode, ColabfoldArgs, Measure3dArgs, SearchArgs,
     ServeMcpArgs,
@@ -489,6 +489,7 @@ pub(crate) fn cmd_colabfold(
 pub(crate) fn cmd_serve_mcp(
     args: &ServeMcpArgs,
     explicit_p3d: Option<&std::path::Path>,
+    explicit_mpnn_dir: Option<&std::path::Path>,
 ) -> anyhow::Result<()> {
     let default_vault_alias = (!args.vault.exists())
         .then(|| args.vault.file_name().and_then(|s| s.to_str()))
@@ -497,7 +498,7 @@ pub(crate) fn cmd_serve_mcp(
             VaultService::<LocalMmapStorage>::parse_pfam_tier_vault_alias(name).is_some()
         })
         .map(str::to_owned);
-    let service = open_vault_service(&args.vault, explicit_p3d)?;
+    let service = open_vault_service_with_mpnn(&args.vault, explicit_p3d, explicit_mpnn_dir)?;
     let mut server = McpServer::with_shared(Arc::clone(service.reader()))
         .with_domain_vaults(service.domain_vaults().iter().cloned());
     if let Some(alias) = default_vault_alias {
@@ -505,6 +506,9 @@ pub(crate) fn cmd_serve_mcp(
     }
     if let Some(p3d) = service.structure_vault() {
         server = server.with_structure_vault(Arc::clone(p3d));
+    }
+    if let Some(mpnn) = service.mpnn_models_arc() {
+        server = server.with_mpnn_models(mpnn);
     }
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();

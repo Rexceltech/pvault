@@ -210,6 +210,7 @@ fn pass1_p1_2_pross_and_serp_share_membrane_and_non_globular_abstention() {
             quaternary_interface_mask: FrameMaskRef::empty(),
             post_sp_cys_count: 0,
             clade_outcome: &CladeEvalOutcome::NoCluster,
+            mpnn_3d_fitness_outcome: None,
             pross_outcome: &RescueTrackOutcome::from_optional_abstention(
                 Vec::new(),
                 Some(pross_abs),
@@ -394,10 +395,42 @@ fn pass1_p1_9_parse_audit_chains_short_circuit_omits_biophysical_sub_audits() {
     assert_eq!(parsed.chains.len(), 2);
 }
 
+fn run_secreted_sp_boundary_diags(
+    ch: &crate::ChainViabilityDto,
+) -> Vec<crate::ConstructDiagnosticItemDto> {
+    use crate::tests::fixtures::derive_test_biology_class;
+    build_single_chain_diagnostics(&ChainDiagnosticsInput {
+        chain: ch,
+        vault_name: None,
+        execution_mode: ChainAuditExecutionMode::FullProtein,
+        intent: ConstructCompartmentIntent::Secreted,
+        stoichiometry: ComplexStoichiometryKind::Monomer,
+        ortholog_ctx: OrthologComplexContext::MonomerOrHomomer,
+        biology: derive_test_biology_class(ch),
+        liability_motifs: &[],
+        nglyc_sites: &[],
+        selenocysteine_positions: &[],
+        raw_membrane_n_term_topology: MembraneNTermTopology::default(),
+        quaternary_interface_mask: FrameMaskRef::empty(),
+        post_sp_cys_count: 0,
+        clade_outcome: &CladeEvalOutcome::NoCluster,
+        mpnn_3d_fitness_outcome: None,
+        pross_outcome: &RescueTrackOutcome::NotRequested,
+        serp_outcome: &RescueTrackOutcome::NotRequested,
+        surface_cys_eval: &SurfaceCysEval::Skipped,
+        domain_completeness: DomainCompleteness::NotApplicable,
+        linker_eval: &LinkerEvalOutcome::Unannotated,
+        crop_decision: &CropDecision::NotNeeded,
+        one_d_ctx: OneDDiagnosticsContext::default(),
+        is_cropped_slice: false,
+        raw_has_native_leading_sp: true,
+        suite_flags: crate::diagnostics::AuditSuiteRequestFlags::default(),
+    })
+}
+
 #[test]
 fn pass1_p0_5_secreted_native_sp_junction_exempts_ref_truncation_and_clamps_crop_action() {
-    use crate::tests::fixtures::derive_test_biology_class;
-    use crate::{ChainViabilityDto, DiagnosticActionKind};
+    use crate::DiagnosticActionKind;
     use pvault_core::biophysics::{
         PredictedSpClampPolicy, SignalPeptideOverride,
         evaluate_cleavage_and_mature_profile_with_sp,
@@ -454,35 +487,7 @@ fn pass1_p0_5_secreted_native_sp_junction_exempts_ref_truncation_and_clamps_crop
     chain.cleavage_profile = Some(clv_bad_c);
     chain.boundary_cap_audit = Some(cap_bad_c);
     chain.soluble_core_crop.as_mut().expect("crop").crop_applied = false;
-    let run_secreted_diags = |ch: &ChainViabilityDto| {
-        build_single_chain_diagnostics(&ChainDiagnosticsInput {
-            chain: ch,
-            vault_name: None,
-            execution_mode: ChainAuditExecutionMode::FullProtein,
-            intent: ConstructCompartmentIntent::Secreted,
-            stoichiometry: ComplexStoichiometryKind::Monomer,
-            ortholog_ctx: OrthologComplexContext::MonomerOrHomomer,
-            biology: derive_test_biology_class(ch),
-            liability_motifs: &[],
-            nglyc_sites: &[],
-            selenocysteine_positions: &[],
-            raw_membrane_n_term_topology: MembraneNTermTopology::default(),
-            quaternary_interface_mask: FrameMaskRef::empty(),
-            post_sp_cys_count: 0,
-            clade_outcome: &CladeEvalOutcome::NoCluster,
-            pross_outcome: &RescueTrackOutcome::NotRequested,
-            serp_outcome: &RescueTrackOutcome::NotRequested,
-            surface_cys_eval: &SurfaceCysEval::Skipped,
-            domain_completeness: DomainCompleteness::NotApplicable,
-            linker_eval: &LinkerEvalOutcome::Unannotated,
-            crop_decision: &CropDecision::NotNeeded,
-            one_d_ctx: OneDDiagnosticsContext::default(),
-            is_cropped_slice: false,
-            raw_has_native_leading_sp: true,
-            suite_flags: crate::diagnostics::AuditSuiteRequestFlags::default(),
-        })
-    };
-    let diags = run_secreted_diags(&chain);
+    let diags = run_secreted_sp_boundary_diags(&chain);
     let cap_diag = diags
         .iter()
         .find(|d| d.code == AuditDiagnosticCode::TerminalBoundaryCap)
@@ -493,7 +498,7 @@ fn pass1_p0_5_secreted_native_sp_junction_exempts_ref_truncation_and_clamps_crop
     // If snapped_span only trimmed N-term (`27..=full_len`), Secreted omits `CropCore` altogether.
     let full_len_u16 = u16::try_from(full_bad_c.len()).expect("len");
     chain.boundary_cap_audit.as_mut().expect("cap").snapped_span = Some(cspan(27, full_len_u16));
-    let diags_n_only = run_secreted_diags(&chain);
+    let diags_n_only = run_secreted_sp_boundary_diags(&chain);
     let cap_n_only = diags_n_only
         .iter()
         .find(|d| d.code == AuditDiagnosticCode::TerminalBoundaryCap)

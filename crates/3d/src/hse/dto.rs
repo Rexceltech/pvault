@@ -556,8 +556,11 @@ impl Default for ResidueEvolutionaryPrior {
     }
 }
 
-/// Evolutionarily tolerated surface-solubilizing point mutation (`E16`, Goldenzweig et al. 2016 PROSS)
-/// targeting a solvent-exposed hydrophobic aggregation patch (`SAP-8Å >= 1.25`).
+pub use super::rescue::ProssRescueSource;
+
+/// Evolutionarily and/or structurally tolerated surface-solubilizing point mutation (`E16`,
+/// Goldenzweig et al. 2016 PROSS + Goverde et al. 2024 `SolubleMPNN`) targeting a solvent-exposed
+/// hydrophobic aggregation patch (`SAP-8Å >= 0.85` or hydrophobic WT `>= 0.45`).
 #[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(bound(serialize = "", deserialize = ""))]
 pub struct ProssRescueMutationDto<S = Construct> {
@@ -565,18 +568,41 @@ pub struct ProssRescueMutationDto<S = Construct> {
     pub position_1based: Pos1<S>,
     /// Wild-type hydrophobic surface residue (`L, I, V, F, Y, W, M`).
     pub wt_aa: char,
-    /// Proposed evolutionarily permitted polar/charged substitution (`D, E, K, R, N, Q, S, T, H`).
+    /// Proposed permitted polar/charged substitution (`D, E, K, R, N, Q, S, T, H`).
     pub target_aa: char,
     /// Wild-type $8.0\text{ \AA}$ Spatial Aggregation Propensity (`SAP-8Å`).
     pub wt_sap_8a: f32,
     /// Predicted direct $\Delta\text{SAP}_{8\text{\AA}}$ reduction (`< 0.0`) upon substitution.
     pub predicted_delta_sap_8a: f32,
-    /// Homolog PSSM log-odds (`log2(p_mut / p_wt) >= 0.0`).
-    pub pssm_log2_odds: f32,
-    /// Empirical homolog frequency (`0..=100%`) of `target_aa` at this MSA column.
-    pub homolog_freq_pct: u8,
-    /// MSA column Shannon entropy in bits.
-    pub shannon_entropy_bits: f32,
+    /// Homolog PSSM log-odds (`log2(p_mut / p_wt)`); `None` in orphan 3D-only `SolubleMPNN` rescue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pssm_log2_odds: Option<f32>,
+    /// Empirical homolog frequency (`0..=100%`) of `target_aa` at this MSA column; `None` when unaligned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub homolog_freq_pct: Option<u8>,
+    /// MSA column Shannon entropy in bits; `None` when unaligned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shannon_entropy_bits: Option<f32>,
+    /// Dutton (2024) `SolubleMPNN` / `ProteinMPNN` 3D single-mutant log-odds in nats; `None` when MPNN did not run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mpnn_ddg_log_odds: Option<f32>,
+}
+
+impl<S> ProssRescueMutationDto<S> {
+    /// Unified bit-scale favorability score (`pssm_log2_odds.unwrap_or(0.0) + mpnn_ddg_log_odds.unwrap_or(0.0) / LN_2`)
+    /// used as the deterministic secondary sort key across Mode A, Mode B, and composite multi-domain
+    /// PROSS proposals (`INV-MPNN-WAVE2-PROSS-DUAL-5`).
+    #[inline]
+    #[must_use]
+    pub fn combined_favorability_bits(&self) -> f32 {
+        let pssm_bits = self.pssm_log2_odds.filter(|v| v.is_finite()).unwrap_or(0.0);
+        let mpnn_bits = self
+            .mpnn_ddg_log_odds
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0)
+            / core::f32::consts::LN_2;
+        pssm_bits + mpnn_bits
+    }
 }
 
 /// Surface conformational-entropy reduction crystallization patch (`E18`, Derewenda 2004/2011 SERP)

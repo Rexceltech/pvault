@@ -539,6 +539,35 @@ fn phase_a_distinct_paralogs_same_cluster_remain_uncollapsed_and_emit_competitio
     );
 }
 
+fn finalize_phase_a_test_report(
+    chains: Vec<crate::ChainViabilityDto>,
+    diags: Vec<crate::ConstructDiagnosticItemDto>,
+    pc_diags: Vec<crate::ConstructDiagnosticItemDto>,
+    mut cropped_ids: Vec<u32>,
+    query: &ConstructAuditQuery<'_>,
+) -> ConstructAuditReportDto {
+    let (issues, checks) = crate::fasta_input::partition_raw_diagnostics(diags);
+    cropped_ids.sort_unstable();
+    cropped_ids.dedup();
+    let post_crop = (!cropped_ids.is_empty() || !pc_diags.is_empty()).then(|| {
+        let (pc_issues, pc_checks) = crate::fasta_input::partition_raw_diagnostics(pc_diags);
+        crate::PostCropDeltaDto {
+            issues: pc_issues,
+            checks: pc_checks,
+            evaluated_chain_ids: cropped_ids,
+        }
+    });
+    let mut report = ConstructAuditReportDto {
+        issues,
+        checks,
+        post_crop,
+        chains,
+        ..ConstructAuditReportDto::default()
+    };
+    crate::fasta_input::finalize_normalized_report(&mut report, query.detail, query.include_curves);
+    report
+}
+
 fn build_phase_a_homomer_class_test_report(
     svc: &VaultService<LocalMmapStorage>,
     fasta: &str,
@@ -606,6 +635,7 @@ fn build_phase_a_homomer_class_test_report(
         post_crop_diagnostics: &mut pc_diags,
         cropped_chain_ids: &mut cropped_ids,
     };
+    let mut mpnn_handoff = None;
     crate::AuditSvc(svc).evaluate_all_audit_chains(
         &core_in,
         &crate::AuditChainsEvalContext {
@@ -617,6 +647,7 @@ fn build_phase_a_homomer_class_test_report(
         &mut chains,
         &mut diag_out,
         &mut hoisted,
+        &mut mpnn_handoff,
     );
     diags.extend(
         parsed
@@ -624,26 +655,7 @@ fn build_phase_a_homomer_class_test_report(
             .into_iter()
             .map(crate::AuditIssueDto::into_raw_diagnostic),
     );
-    let (issues, checks) = crate::fasta_input::partition_raw_diagnostics(diags);
-    cropped_ids.sort_unstable();
-    cropped_ids.dedup();
-    let post_crop = (!cropped_ids.is_empty() || !pc_diags.is_empty()).then(|| {
-        let (pc_issues, pc_checks) = crate::fasta_input::partition_raw_diagnostics(pc_diags);
-        crate::PostCropDeltaDto {
-            issues: pc_issues,
-            checks: pc_checks,
-            evaluated_chain_ids: cropped_ids,
-        }
-    });
-    let mut report = ConstructAuditReportDto {
-        issues,
-        checks,
-        post_crop,
-        chains,
-        ..ConstructAuditReportDto::default()
-    };
-    crate::fasta_input::finalize_normalized_report(&mut report, query.detail, query.include_curves);
-    report
+    finalize_phase_a_test_report(chains, diags, pc_diags, cropped_ids, &query)
 }
 
 #[test]

@@ -18,8 +18,8 @@ pub(super) use surface_and_evolution::{
 
 use super::chain_eval::{
     ChainAuditExecutionMode, ChainBiologyClass, CladeEvalOutcome, ClassifiedNglycSite,
-    ComplexStoichiometryKind, CropDecision, DomainCompleteness, LinkerEvalOutcome,
-    RescueTrackOutcome, StructuredLiabilityMotif, SurfaceCysEval,
+    ComplexStoichiometryKind, CropDecision, DomainCompleteness, FitnessEvalOutcome,
+    LinkerEvalOutcome, RescueTrackOutcome, StructuredLiabilityMotif, SurfaceCysEval,
 };
 use super::dto::{ChainViabilityDto, ConstructDiagnosticItemDto};
 use super::surface_and_rescue::{ProssRescueAbstention, SerpRescueAbstention};
@@ -83,6 +83,7 @@ pub(super) struct ChainDiagnosticsInput<'a> {
     pub(super) quaternary_interface_mask: FrameMaskRef<'a, Construct>,
     pub(super) post_sp_cys_count: u16,
     pub(super) clade_outcome: &'a CladeEvalOutcome,
+    pub(super) mpnn_3d_fitness_outcome: Option<&'a FitnessEvalOutcome>,
     pub(super) pross_outcome:
         &'a RescueTrackOutcome<pvault_3d::ProssRescueMutationDto, ProssRescueAbstention>,
     pub(super) serp_outcome: &'a RescueTrackOutcome<pvault_3d::SerpPatchDto, SerpRescueAbstention>,
@@ -157,6 +158,7 @@ pub(super) fn build_single_chain_diagnostics(
             ortholog_ctx: input.ortholog_ctx,
             biology: input.biology,
             clade_outcome: input.clade_outcome,
+            mpnn_3d_fitness_outcome: input.mpnn_3d_fitness_outcome,
             domain_completeness: input.domain_completeness,
             pross_outcome: input.pross_outcome,
             serp_outcome: input.serp_outcome,

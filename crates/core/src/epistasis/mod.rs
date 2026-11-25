@@ -30,6 +30,58 @@ pub const PVEP_FLAG_HAS_POTTS_ACTIVE_COLS: u8 = 0x02;
 /// (`0..20` = canonical `Residue`, `20` = gap or normalized non-canonical residue).
 pub const FLAT_MSA_GAP_BYTE: u8 = 20;
 
+/// Closed 3-variant provenance ADT identifying the scoring modality backing a construct fitness,
+/// batch leaderboard, or windowed DMS evaluation (`1 byte`, non-zero niche,
+/// `INV-MPNN-WAVE2-ENSEMBLE-MATH-4`).
+#[repr(u8)]
+#[derive(
+    Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum FitnessSource {
+    /// Evolutionary MSA log-odds / GEMME / Potts only (3D template or `.pvmpnn` weights absent or skipped).
+    #[serde(rename = "msa_only")]
+    MsaOnly = 1,
+    /// Pure 3D `ProteinMPNN` Dutton (2024) single-mutant log-odds (shallow/orphan construct where MSA abstained).
+    #[serde(rename = "mpnn_3d_only")]
+    Mpnn3dOnly = 2,
+    /// Scale-equalized MSA + 3D `ProteinMPNN` ensemble (Notin et al. 2023 equal-weight z-score equivalent).
+    #[serde(rename = "msa_plus_mpnn_3d")]
+    MsaPlusMpnn3d = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<FitnessSource>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<FitnessSource>>() == 1);
+
+impl FitnessSource {
+    /// Returns the canonical lowercase `snake_case` wire label for this fitness source.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MsaOnly => "msa_only",
+            Self::Mpnn3dOnly => "mpnn_3d_only",
+            Self::MsaPlusMpnn3d => "msa_plus_mpnn_3d",
+        }
+    }
+
+    /// Closed lattice join for multi-domain construct aggregation (`INV-MPNN-WAVE2-ENSEMBLE-MATH-4`):
+    /// - `all MsaOnly -> MsaOnly`
+    /// - `all Mpnn3dOnly -> Mpnn3dOnly`
+    /// - any `MsaPlusMpnn3d` or mixed `{MsaOnly, Mpnn3dOnly}` -> `MsaPlusMpnn3d`.
+    #[inline]
+    #[must_use]
+    pub const fn join_domain_sources(a: Option<Self>, b: Option<Self>) -> Option<Self> {
+        match (a, b) {
+            (None, x) | (x, None) => x,
+            (Some(Self::MsaOnly), Some(Self::MsaOnly)) => Some(Self::MsaOnly),
+            (Some(Self::Mpnn3dOnly), Some(Self::Mpnn3dOnly)) => Some(Self::Mpnn3dOnly),
+            (Some(_), Some(_)) => Some(Self::MsaPlusMpnn3d),
+        }
+    }
+}
+
 /// Closed, niche-optimized mutational fitness model provenance (`1 byte`, non-zero niche).
 #[repr(u8)]
 #[derive(
@@ -174,6 +226,7 @@ mod contacts_csr;
 mod evaluator;
 mod gemme;
 mod indel_hmm;
+pub mod mpnn_ensemble;
 mod msa_mi;
 mod parsers;
 mod potts;
@@ -186,6 +239,14 @@ pub use self::indel_hmm::{
     ColumnIndelProfile, ColumnInsertionCounts, HMM_OCC_CONCENTRATION, HMM_OCC_PRIOR_MATCH,
     HMM_PRIOR_DD, HMM_PRIOR_DM, HMM_PRIOR_II, HMM_PRIOR_IM, HMM_PRIOR_MD, HMM_PRIOR_MI,
     HMM_PRIOR_MM, HMM_TRANS_DIRICHLET_BETA,
+};
+pub use self::mpnn_ensemble::{
+    BatchMpnnContext, MIN_MPNN_3D_COVERAGE_FRAC, MIN_MPNN_ENSEMBLE_SHARED_PAIRS,
+    MIN_MPNN_ENSEMBLE_STD, MPNN_3D_COIL_EXTEND_BITS, MPNN_3D_CORE_DEL_EXTEND_BITS,
+    MPNN_3D_GAP_OPEN_BITS, MPNN_3D_UNANCHORED_CORE_SITE_BITS, Mpnn3dSingleConstructResult,
+    MpnnEnsembleScale, MsaMpnnConstructInput, apply_msa_plus_mpnn_to_construct_fitness,
+    evaluate_mpnn_3d_only_batch, evaluate_mpnn_3d_only_construct, mpnn_nats_to_bits,
+    scan_windowed_dms_mpnn_3d_only,
 };
 pub use self::msa_mi::*;
 pub use self::parsers::*;

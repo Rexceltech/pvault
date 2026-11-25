@@ -16,6 +16,7 @@ fn main() -> anyhow::Result<()> {
     verify_host_cpu_features("pvault-mcp");
     let mut vault_path: Option<PathBuf> = None;
     let mut p3d_path: Option<PathBuf> = None;
+    let mut mpnn_dir: Option<PathBuf> = None;
 
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
@@ -32,8 +33,14 @@ fn main() -> anyhow::Result<()> {
                         .ok_or_else(|| anyhow::anyhow!("Missing value for --p3d"))?,
                 ));
             }
+            Some("--mpnn-dir") => {
+                mpnn_dir =
+                    Some(PathBuf::from(args.next().ok_or_else(|| {
+                        anyhow::anyhow!("Missing value for --mpnn-dir")
+                    })?));
+            }
             Some("-h" | "--help") => {
-                println!("Usage: pvault-mcp --vault <PATH> [--p3d <PATH>]");
+                println!("Usage: pvault-mcp --vault <PATH> [--p3d <PATH>] [--mpnn-dir <DIR>]");
                 return Ok(());
             }
             Some("-V" | "--version") => {
@@ -81,6 +88,11 @@ fn main() -> anyhow::Result<()> {
         let p3d_storage = LocalP3dMmapStorage::open(&p3d)?;
         let p3d_reader = Arc::new(StructureVaultReader::open(p3d_storage)?);
         server = server.with_structure_vault(p3d_reader);
+    }
+    let mpnn =
+        pvault_query::service::MpnnModelSet::discover_for_vault_path(&vault, mpnn_dir.as_deref())?;
+    if !mpnn.is_empty() {
+        server = server.with_mpnn_models(Arc::new(mpnn));
     }
 
     let stdin = std::io::stdin();

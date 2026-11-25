@@ -804,6 +804,7 @@ fn rm120_experimental_crystal_serp_mobility_parity_between_audit_and_overview() 
         antibody_ig_v: false,
         topology_class: crate::chain_eval::ChainTopologyClass::Globular,
         active_vault_name: None,
+        mpnn_models: None,
         raw_non_titratable_cys_masked: if cached {
             surf_cached.raw_non_titratable_cys_masked
         } else {

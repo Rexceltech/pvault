@@ -8,7 +8,7 @@
 use super::{
     ColabFoldArchiveBundle, ColabFoldSynthesisOptions, FederatedClusterFilterPageRequest,
     FederatedDedupMode, FilterPageRequest, FilteredClusterRecordDto, FilteredSeqRecordDto,
-    HomologSearchDto, LookupEnrichment, MetadataFilterSpec, MetadataFilterSummaryDto,
+    HomologSearchDto, LookupEnrichment, MetadataFilterSpec, MetadataFilterSummaryDto, MpnnModelSet,
     P3dStructuralSearchHitDto, PrositeScanMode, PrositeSearchDto, SequenceLookupRecordDto,
     VaultService, federated_explain_filter_metadata_with_mode,
     federated_export_filtered_cluster_fasta, federated_export_filtered_fasta,
@@ -876,6 +876,7 @@ pub struct VaultCatalog<S: VaultStorage> {
     named_vaults: HashMap<String, VaultService<S>>,
     vault_groups: HashMap<String, Vec<String>>,
     domain_vaults: Vec<Arc<VaultReader<S>>>,
+    mpnn_models: Option<Arc<MpnnModelSet>>,
 }
 
 impl<S: VaultStorage> VaultCatalog<S> {
@@ -907,6 +908,7 @@ impl<S: VaultStorage> VaultCatalog<S> {
         }
         let raw_default = default_vault_name.into();
         let canonical_default = Self::canonical_vault_stem(&raw_default).to_owned();
+        let mpnn_models = default_service.mpnn_models_arc();
         let default_service = default_service.with_vault_name(&canonical_default);
         Self {
             default_vault_name: canonical_default,
@@ -914,7 +916,31 @@ impl<S: VaultStorage> VaultCatalog<S> {
             named_vaults: HashMap::new(),
             vault_groups: HashMap::new(),
             domain_vaults,
+            mpnn_models,
         }
+    }
+
+    /// Propagates zero-copy `Arc<MpnnModelSet>` weights across `default_service` and every
+    /// registered named `VaultService` order-independently (`INV-MPNN-WAVE2-MMAP-1`).
+    pub fn register_mpnn_models(&mut self, models: Arc<MpnnModelSet>) {
+        if models.is_empty() {
+            return;
+        }
+        self.default_service = self
+            .default_service
+            .clone()
+            .with_mpnn_models(Arc::clone(&models));
+        for svc in self.named_vaults.values_mut() {
+            *svc = svc.clone().with_mpnn_models(Arc::clone(&models));
+        }
+        self.mpnn_models = Some(models);
+    }
+
+    /// Returns the zero-copy [`MpnnModelSet`] registered on this catalog, if any.
+    #[inline]
+    #[must_use]
+    pub fn mpnn_models(&self) -> Option<&Arc<MpnnModelSet>> {
+        self.mpnn_models.as_ref()
     }
 
     /// Registers a `.pdom`-equipped companion `VaultReader` across `default_service` and all
@@ -967,8 +993,12 @@ impl<S: VaultStorage> VaultCatalog<S> {
         for dom in service.domain_vaults() {
             self.register_domain_vault(Arc::clone(dom));
         }
+        if let Some(mpnn) = service.mpnn_models_arc() {
+            self.register_mpnn_models(mpnn);
+        }
         self.default_service = service
             .with_domain_vaults(self.domain_vaults.clone())
+            .with_opt_mpnn_models(self.mpnn_models.clone())
             .with_vault_name(&self.default_vault_name);
     }
 
@@ -982,10 +1012,16 @@ impl<S: VaultStorage> VaultCatalog<S> {
         for dom in service.domain_vaults() {
             self.register_domain_vault(Arc::clone(dom));
         }
+        if let Some(mpnn) = service.mpnn_models_arc()
+            && self.mpnn_models.is_none()
+        {
+            self.register_mpnn_models(mpnn);
+        }
         let raw = name.into();
         let canonical = Self::canonical_vault_stem(&raw).to_owned();
         let enriched = service
             .with_domain_vaults(self.domain_vaults.clone())
+            .with_opt_mpnn_models(self.mpnn_models.clone())
             .with_vault_name(&canonical);
         self.named_vaults.insert(canonical, enriched);
     }

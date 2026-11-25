@@ -271,11 +271,9 @@ fn test_trace_a_equal_length_crop_plus_tag_and_construct_native_dms_edge_cases()
         CentroidColSpan1::from_raw_1based(57, 80)
     );
     assert_eq!(dms_beyond.window_cols, 24);
-    assert!(
-        dms_beyond.top_single_mutants.iter().all(|m| {
-            m.construct_pos.map(ConstructPos1::get) == Some(m.centroid_col.get() + 28)
-        })
-    );
+    assert!(dms_beyond.top_single_mutants.iter().all(|m| {
+        m.construct_pos.map(ConstructPos1::get) == m.centroid_col.map(|c| c.get() + 28)
+    }));
 
     // 3. 100% inside N-tag ([1, 20] inside 28-aa N-tag) -> valid empty report, centroid_span == None:
     let dms_tag_only = table
@@ -293,7 +291,10 @@ fn test_trace_a_equal_length_crop_plus_tag_and_construct_native_dms_edge_cases()
         ),
         (0, 0)
     );
-    assert_eq!(dms_tag_only.locked_columns_hex, "0x0000000000000000");
+    assert_eq!(
+        dms_tag_only.locked_columns_hex.as_deref(),
+        Some("0x0000000000000000")
+    );
     let tag_json = serde_json::to_value(&dms_tag_only).expect("json");
     assert_eq!(
         (&tag_json["coordinate_frame"], &tag_json["span"]),
@@ -392,7 +393,10 @@ fn test_cropped_construct_dms_excludes_excised_couplings_and_cluster_only_frame(
     );
     // Construct pos 1 maps to ultraconserved centroid col 21 -> bit 0 set in locked_columns_hex:
     assert_eq!(dms_cropped.locked_columns_count, 1);
-    assert_eq!(dms_cropped.locked_columns_hex, "0x0000000000000001");
+    assert_eq!(
+        dms_cropped.locked_columns_hex.as_deref(),
+        Some("0x0000000000000001")
+    );
 
     // 5. Cluster-only mode (`base_residues: None`) emits Centroid frame and construct_pos: None:
     let dms_cluster = table
@@ -1476,6 +1480,7 @@ fn test_wave3a_format_top_defect_construct_coords_and_cassette_offset() {
             BatchEvalOptions {
                 parent_policy: BatchParentPolicy::ContextualParent(&core),
                 reference_envelope: env,
+                mpnn_context: None,
             },
         )
         .expect("bare batch");
@@ -1496,6 +1501,7 @@ fn test_wave3a_format_top_defect_construct_coords_and_cassette_offset() {
             BatchEvalOptions {
                 parent_policy: BatchParentPolicy::ContextualParent(&core),
                 reference_envelope: env,
+                mpnn_context: None,
             },
         )
         .expect("tagged batch");
@@ -1535,6 +1541,7 @@ fn test_wave3a_format_top_defect_construct_frame_indels() {
             BatchEvalOptions {
                 parent_policy: BatchParentPolicy::ContextualParent(&core),
                 reference_envelope: env,
+                mpnn_context: None,
             },
         )
         .expect("indel batch");
@@ -1663,6 +1670,7 @@ fn test_wave3a_batch_contextual_parent_and_envelope_gate() {
             BatchEvalOptions {
                 parent_policy: BatchParentPolicy::ContextualParent(&wt),
                 reference_envelope: table.aligned_centroid_envelope(&wt),
+                mpnn_context: None,
             },
         )
         .expect("contextual divergent fallback");
@@ -1680,6 +1688,7 @@ fn test_wave3a_batch_contextual_parent_and_envelope_gate() {
             BatchEvalOptions {
                 parent_policy: BatchParentPolicy::ContextualParent(&tagged_wt),
                 reference_envelope: table.aligned_centroid_envelope(&tagged_wt),
+                mpnn_context: None,
             },
         )
         .expect("tagged parent parity");
@@ -1702,6 +1711,7 @@ fn test_wave3a_batch_contextual_parent_and_envelope_gate() {
             BatchEvalOptions {
                 parent_policy: BatchParentPolicy::ContextualParent(&gfp),
                 reference_envelope: Some((0, 49)),
+                mpnn_context: None,
             },
         )
         .expect("clade-invalid parent fallback");
@@ -1736,6 +1746,7 @@ fn test_wave3a_batch_positive_anchor_and_all_outlier_batches() {
             BatchEvalOptions {
                 parent_policy: BatchParentPolicy::ContextualParent(&pos_parent),
                 reference_envelope: None,
+                mpnn_context: None,
             },
         )
         .expect("positive parent");
@@ -1755,6 +1766,7 @@ fn test_wave3a_batch_positive_anchor_and_all_outlier_batches() {
             BatchEvalOptions {
                 parent_policy: BatchParentPolicy::ContextualParent(&pos_parent),
                 reference_envelope: None,
+                mpnn_context: None,
             },
         )
         .expect("100% outlier batch");
@@ -2184,6 +2196,7 @@ fn test_p2_3_parent_anchored_batch_mutated_sites_and_nucleotide_like_defect() {
             BatchEvalOptions {
                 parent_policy: BatchParentPolicy::ContextualParent(&wt_parent),
                 reference_envelope: None,
+                mpnn_context: None,
             },
         )
         .expect("rank batch with parent");
@@ -3305,5 +3318,177 @@ fn test_gemme_multidomain_aligned_domain_scope_recovers_partial_domain_homologs(
     assert!(
         epi_v_aligned > epi_v_full + 0.05,
         "AlignedDomainColumns ({epi_v_aligned}) must rescue domain-A V dropped by FullQuery ({epi_v_full})"
+    );
+}
+
+#[test]
+fn test_mpnn_ensemble_scale_notin_equivalence_wt_zero_and_indel_preservation() {
+    let cid = ClusterId::new(11).expect("cid");
+    let n = 10usize;
+    let centroid = vec![Residue::A; n];
+    let mut masks = vec![[SampledRowBitmask::default(); 21]; n];
+    for r in 0..80 {
+        for col in &mut masks {
+            col[Residue::A.as_usize()].set(r);
+            col[NON_GAP_BITMASK_SLOT].set(r);
+        }
+    }
+    let mut dms = vec![[0.0_f32; 20]; n];
+    let mut mpnn = vec![[0.0_f32; 20]; n];
+    for i in 0..n {
+        for a in 0..20 {
+            if a == Residue::A.as_usize() {
+                dms[i][a] = 0.25; // Non-zero WT baseline to test WT-rebasing
+                mpnn[i][a] = 0.0;
+            } else {
+                dms[i][a] = -0.3 * (a as f32) - 0.1 * (i as f32);
+                mpnn[i][a] = -0.15 * ((a * 3 + i) % 17) as f32;
+            }
+        }
+    }
+    let table = HoistedClusterEpistasisTable::from_input(HoistedEpistasisBuildInput {
+        centroid_residues: centroid.clone(),
+        sampled_rows: 80,
+        effective_neff: 80.0,
+        col_residue_masks: masks,
+        dms_delta_e: dms.clone(),
+        ultraconserved_flags: vec![false; n],
+        dominant_residues: centroid.clone(),
+        epistasis_report: ColumnEpistasisReport {
+            cluster_id: cid,
+            evaluated_seqs: 80,
+            active_columns: 10,
+            coordinate_frame: EpistasisCoordinateFrame::Centroid,
+            top_couplings: Vec::new(),
+        },
+        apc_init: ApcMiInitMode::ComputeIfDeep,
+    });
+    let mapping: Vec<Option<usize>> = (0..n).map(Some).collect();
+    let scale = MpnnEnsembleScale::compute_from_table_and_mapping(
+        &table, &centroid, &mapping, &mapping, &mpnn,
+    )
+    .expect("valid ensemble scale");
+    assert!(scale.alpha > 0.0 && scale.alpha.is_finite());
+
+    // Exact Notin et al. (2023) positive-affine equivalence:
+    // z_msa + z_mpnn == (2 / sigma_msa) * (0.5 * (msa + alpha * mpnn)) + const
+    let mut diffs = Vec::new();
+    for i in 0..n {
+        let wt_msa = dms[i][Residue::A.as_usize()];
+        for a in 1..20 {
+            let msa_rebased = dms[i][a] - wt_msa;
+            let (ci, ce) = scale.combine_single_site(msa_rebased, 0.0, Some(mpnn[i][a]));
+            let ens = ci + ce;
+            let z_sum =
+                f64::from(msa_rebased) / scale.sigma_msa + f64::from(mpnn[i][a]) / scale.sigma_mpnn;
+            let scaled_ens = (2.0 / scale.sigma_msa) * f64::from(ens);
+            diffs.push((z_sum - scaled_ens).abs());
+        }
+    }
+    assert!(
+        diffs.iter().all(|&d| d < 1e-4),
+        "Scale-equalized ensemble must match Notin z_msa + z_mpnn up to exact constant"
+    );
+
+    // Exact WT zero-point
+    let wt_msa = table.evaluate_construct_relative_to_parent_glocal(&centroid, &centroid);
+    let wt_ens = apply_msa_plus_mpnn_to_construct_fitness(&MsaMpnnConstructInput {
+        table: &table,
+        scale,
+        msa_summary: &wt_msa,
+        query_residues: &centroid,
+        ref_residues: &centroid,
+        ref_to_col: &mapping,
+        ref_to_mpnn_atom: &mapping,
+        mpnn_ddg_nats: &mpnn,
+    });
+    assert_eq!(wt_ens.delta_e_total, 0.0);
+    assert_eq!(wt_ens.mpnn_3d_delta_e, Some(0.0));
+    assert_eq!(wt_ens.fitness_source, Some(FitnessSource::MsaPlusMpnn3d));
+
+    // Zero-variance landscape must cleanly abstain (`None`)
+    let zero_mpnn = vec![[0.0_f32; 20]; n];
+    assert!(
+        MpnnEnsembleScale::compute_from_table_and_mapping(
+            &table, &centroid, &mapping, &mapping, &zero_mpnn,
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn test_mpnn_3d_only_batch_indel_monotonicity_and_orphan_dms() {
+    let wt_str = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK";
+    let wt: Vec<Residue> = wt_str.bytes().filter_map(Residue::from_ascii).collect();
+    let n = wt.len();
+    let mapping: Vec<Option<usize>> = (0..n).map(Some).collect();
+    let mut mpnn = vec![[-1.2_f32; 20]; n];
+    for (i, &aa) in wt.iter().enumerate() {
+        mpnn[i][aa.as_usize()] = 0.0;
+    }
+    mpnn[5][Residue::E.as_usize()] = 0.85; // stabilizing substitution
+    mpnn[10][Residue::P.as_usize()] = -3.0; // severely destabilizing buried-core hit
+    let mut core_mask = vec![false; n];
+    core_mask[10] = true;
+    core_mask[20..25].fill(true);
+
+    // 1. Orphan batch: WT beats core deletion, which beats unaligned outlier
+    let mut del_core = wt_str.to_owned();
+    del_core.replace_range(20..25, "");
+    let batch = evaluate_mpnn_3d_only_batch(
+        &wt,
+        &mapping,
+        &mpnn,
+        Some(&core_mask),
+        &[
+            format!(">wt\n{wt_str}"),
+            format!(">del_core\n{del_core}"),
+            ">outlier\nGGGGGGGGGG".to_owned(),
+        ],
+    )
+    .expect("orphan batch");
+    assert_eq!(batch[0].construct_label, "wt");
+    assert_eq!(batch[0].composite_score, 0.0);
+    assert_eq!(batch[0].fitness_source, Some(FitnessSource::Mpnn3dOnly));
+    assert_eq!(batch[1].construct_label, "del_core");
+    assert!(batch[1].composite_score < -10.0);
+    assert!(batch[1].top_defect.starts_with("del_core("));
+    assert_eq!(batch[2].construct_label, "outlier");
+    assert!(batch[2].is_unaligned_outlier);
+    assert!(batch[2].effect_class.is_none());
+
+    // 2. Orphan DMS: centroid_col == None, locked_columns_hex == None, fitness_source == Mpnn3dOnly
+    let dms = scan_windowed_dms_mpnn_3d_only(&wt, &mapping, &mpnn, 1, 12, 8).expect("orphan dms");
+    assert_eq!(dms.fitness_source, Some(FitnessSource::Mpnn3dOnly));
+    assert!(dms.centroid_span.is_none());
+    assert!(dms.locked_columns_hex.is_none());
+    assert_eq!(dms.top_single_mutants[0].mutation_code, "I6E");
+    assert!(dms.top_single_mutants[0].centroid_col.is_none());
+    assert_eq!(
+        dms.top_single_mutants[0].construct_pos,
+        ConstructPos1::new(6)
+    );
+
+    // 3. Domain source join lattice
+    assert_eq!(
+        FitnessSource::join_domain_sources(
+            Some(FitnessSource::MsaOnly),
+            Some(FitnessSource::MsaOnly)
+        ),
+        Some(FitnessSource::MsaOnly)
+    );
+    assert_eq!(
+        FitnessSource::join_domain_sources(
+            Some(FitnessSource::Mpnn3dOnly),
+            Some(FitnessSource::Mpnn3dOnly)
+        ),
+        Some(FitnessSource::Mpnn3dOnly)
+    );
+    assert_eq!(
+        FitnessSource::join_domain_sources(
+            Some(FitnessSource::MsaOnly),
+            Some(FitnessSource::Mpnn3dOnly)
+        ),
+        Some(FitnessSource::MsaPlusMpnn3d)
     );
 }

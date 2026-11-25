@@ -102,6 +102,7 @@ fn build_chain_diags_for_test(
         quaternary_interface_mask: FrameMaskRef::empty(),
         post_sp_cys_count: chain.cys_count,
         clade_outcome: &CladeEvalOutcome::NoCluster,
+        mpnn_3d_fitness_outcome: None,
         pross_outcome,
         serp_outcome,
         surface_cys_eval,
@@ -170,9 +171,10 @@ fn make_pross_mut(pos_1based: u16, wt_aa: char, target_aa: char) -> ProssRescueM
         target_aa,
         wt_sap_8a: 0.72,
         predicted_delta_sap_8a: -0.45,
-        pssm_log2_odds: 2.5,
-        homolog_freq_pct: 68,
-        shannon_entropy_bits: 1.8,
+        pssm_log2_odds: Some(2.5),
+        homolog_freq_pct: Some(68),
+        shannon_entropy_bits: Some(1.8),
+        mpnn_ddg_log_odds: None,
     }
 }
 
@@ -259,6 +261,7 @@ fn lane1a_1_egfr_post_crop_colloidal_gate_and_coherence_rule5() {
             make_pross_mut(62, 'F', 'Y'),
         ],
         serp_patches: Vec::new(),
+        pross_rescue_source: None,
         rescue_note: None,
     };
     let panel = synthesize_variant_panel_with_context(&VariantSynthesisContext {
@@ -344,6 +347,7 @@ fn lane1a_2a_uncropped_authoritative_baseline_prevents_rule5_split_brain() {
             mean_shannon_entropy_bits: 1.5,
             trevino_solubility_guarded: false,
         }],
+        pross_rescue_source: None,
         rescue_note: None,
     };
     let panel = synthesize_variant_panel_with_context(&VariantSynthesisContext {
@@ -476,7 +480,10 @@ fn lane1a_3a_tag_only_and_ctag_dms_emit_window_unaligned_and_oob_errors() {
     assert_eq!(dms_tag.evaluated_single_mutants, 0);
     assert_eq!(dms_tag.evaluated_double_mutants, 0);
     assert_eq!(dms_tag.centroid_span, None);
-    assert_eq!(dms_tag.locked_columns_hex, "0x0000000000000000");
+    assert_eq!(
+        dms_tag.locked_columns_hex.as_deref(),
+        Some("0x0000000000000000")
+    );
     assert!(dms_tag.top_single_mutants.is_empty());
     assert!(rep_tag.all_diagnostics().iter().any(|d| {
         d.code == AuditDiagnosticCode::DmsWindowUnaligned
@@ -531,7 +538,7 @@ fn lane1a_3b_overlapping_tag_and_cargo_dms_rebases_coords_and_lock_mask() {
     for m in &dms_ov.top_single_mutants {
         let p = m.construct_pos.expect("construct_pos").get();
         assert!((21..=35).contains(&p));
-        assert_eq!(m.centroid_col.get(), p - 20);
+        assert_eq!(m.centroid_col.expect("centroid_col").get(), p - 20);
         assert_eq!(m.mutation_code, format!("{}{p}{}", m.wt_aa, m.mut_aa));
     }
     assert!(check_report_coherence(&rep_overlap).is_empty());
@@ -540,8 +547,15 @@ fn lane1a_3b_overlapping_tag_and_cargo_dms_rebases_coords_and_lock_mask() {
     q_lock.dms_span = Some(cspan(15, 56));
     let rep_lock = svc.audit_construct(&q_lock).expect("lock mask DMS audit");
     let dms_lock = rep_lock.dms_window.as_ref().expect("lock dms_window");
-    let mask = u64::from_str_radix(dms_lock.locked_columns_hex.trim_start_matches("0x"), 16)
-        .expect("hex mask");
+    let mask = u64::from_str_radix(
+        dms_lock
+            .locked_columns_hex
+            .as_deref()
+            .expect("locked_columns_hex")
+            .trim_start_matches("0x"),
+        16,
+    )
+    .expect("hex mask");
     assert_eq!(mask & ((1u64 << 6) - 1), 0);
     assert_ne!(mask & (1u64 << (52 - 15)), 0);
 }
@@ -736,66 +750,11 @@ fn build_minimal_hoisted(seq: &[Residue]) -> pvault_core::epistasis::HoistedClus
     )
 }
 
-#[test]
-fn lane1a_5a_omp_beta_barrel_pross_abstention_and_coherence_rule3() {
-    let seq = parse_res("MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK");
-    let p3d = build_synthetic_omp_3d(&seq);
-    let (clade, _) = make_unconserved_cys_clade(&seq);
-    let hoisted = build_minimal_hoisted(&seq);
-    let surf_ctx = crate::AuditSvc::<LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
-        Some(&p3d),
-        PolypeptideSlice::full_length(&seq),
-        ConstructCompartmentIntent::Cytosolic,
-        &[],
-    );
-
-    let (rep_clustered, pross_abs, _) =
-        crate::AuditSvc::<LocalMmapStorage>::evaluate_construct_rescue_report_with_3d_and_abstention(
-            PolypeptideSlice::full_length(&seq),
-            &clade,
-            &hoisted,
-            &RescueEval3dContext {
-                precomputed_3d: Some(&p3d),
-                cached_active_hse: surf_ctx.cached_active_hse.as_deref(),
-                projection: surf_ctx.projection.as_ref(),
-                quaternary_interface_mask: None,
-                cofactor_pocket_mask: None,
-                construct_topology_exclude_mask: Some(surf_ctx.construct_topo_mask.as_ref()),
-                atom_topology_exclude_mask: Some(surf_ctx.atom_topo_mask.as_ref()),
-                metal_coordinated_construct_positions: None,
-                intent: ConstructCompartmentIntent::Cytosolic,
-                fold_authority: None,
-                raw_non_titratable_cys_masked: 0,
-                antibody_ig_v: false,
-                topology_class: ChainTopologyClass::OuterMembraneBetaBarrel,
-                active_vault_name: None,
-            },
-            (8, 4),
-        );
-    assert!(rep_clustered.pross_rescue_mutations.is_empty());
-    assert_eq!(
-        pross_abs,
-        Some(ProssRescueAbstention::OuterMembraneBetaBarrel)
-    );
-
-    let (rep_orphan, orphan_pross_abs, _) =
-        evaluate_standalone_3d_rescue_without_cluster_with_abstention(&StandaloneRescueInput {
-            intent: ConstructCompartmentIntent::Cytosolic,
-            fold_authority: None,
-            antibody_ig_v: false,
-            topology_class: ChainTopologyClass::OuterMembraneBetaBarrel,
-            precomputed_3d: Some(&p3d),
-            surf_ctx: &surf_ctx,
-            quaternary_interface_mask: &[],
-            cofactor_pocket_mask: &[],
-        });
-    assert!(rep_orphan.pross_rescue_mutations.is_empty());
-    assert_eq!(
-        orphan_pross_abs,
-        Some(ProssRescueAbstention::OuterMembraneBetaBarrel)
-    );
-
-    let mut ch = make_minimal_chain_dto(&seq);
+fn assert_omp_pross_skipped_and_coherent(
+    seq: &[Residue],
+    rep_clustered: pvault_query::service::ConstructRescueReportDto,
+) {
+    let mut ch = make_minimal_chain_dto(seq);
     ch.construct_rescue = Some(rep_clustered);
     let mut diags = build_chain_diags_for_test(
         &ch,
@@ -841,6 +800,73 @@ fn lane1a_5a_omp_beta_barrel_pross_abstention_and_coherence_rule3() {
         false,
     );
     assert!(check_report_coherence(&report).is_empty());
+}
+
+#[test]
+fn lane1a_5a_omp_beta_barrel_pross_abstention_and_coherence_rule3() {
+    let seq = parse_res("MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK");
+    let p3d = build_synthetic_omp_3d(&seq);
+    let (clade, _) = make_unconserved_cys_clade(&seq);
+    let hoisted = build_minimal_hoisted(&seq);
+    let surf_ctx = crate::AuditSvc::<LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
+        Some(&p3d),
+        PolypeptideSlice::full_length(&seq),
+        ConstructCompartmentIntent::Cytosolic,
+        &[],
+    );
+
+    let (rep_clustered, pross_abs, _) =
+        crate::AuditSvc::<LocalMmapStorage>::evaluate_construct_rescue_report_with_3d_and_abstention(
+            PolypeptideSlice::full_length(&seq),
+            &clade,
+            &hoisted,
+            &RescueEval3dContext {
+                precomputed_3d: Some(&p3d),
+                cached_active_hse: surf_ctx.cached_active_hse.as_deref(),
+                projection: surf_ctx.projection.as_ref(),
+                quaternary_interface_mask: None,
+                cofactor_pocket_mask: None,
+                construct_topology_exclude_mask: Some(surf_ctx.construct_topo_mask.as_ref()),
+                atom_topology_exclude_mask: Some(surf_ctx.atom_topo_mask.as_ref()),
+                metal_coordinated_construct_positions: None,
+                intent: ConstructCompartmentIntent::Cytosolic,
+                fold_authority: None,
+                raw_non_titratable_cys_masked: 0,
+                antibody_ig_v: false,
+                topology_class: ChainTopologyClass::OuterMembraneBetaBarrel,
+                active_vault_name: None,
+                mpnn_models: None,
+            },
+            (8, 4),
+        );
+    assert!(rep_clustered.pross_rescue_mutations.is_empty());
+    assert_eq!(
+        pross_abs,
+        Some(ProssRescueAbstention::OuterMembraneBetaBarrel)
+    );
+
+    let (rep_orphan, orphan_pross_abs, _) =
+        evaluate_standalone_3d_rescue_without_cluster_with_abstention(
+            &StandaloneRescueInput {
+                construct_residues: &seq,
+                intent: ConstructCompartmentIntent::Cytosolic,
+                fold_authority: None,
+                antibody_ig_v: false,
+                topology_class: ChainTopologyClass::OuterMembraneBetaBarrel,
+                precomputed_3d: Some(&p3d),
+                surf_ctx: &surf_ctx,
+                quaternary_interface_mask: &[],
+                cofactor_pocket_mask: &[],
+                mpnn_models: None,
+            },
+            None,
+        );
+    assert!(rep_orphan.pross_rescue_mutations.is_empty());
+    assert_eq!(
+        orphan_pross_abs,
+        Some(ProssRescueAbstention::OuterMembraneBetaBarrel)
+    );
+    assert_omp_pross_skipped_and_coherent(&seq, rep_clustered);
 }
 
 #[test]

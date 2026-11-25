@@ -527,6 +527,7 @@ struct CompositeRescueMergeInput<'a> {
     topology_class: crate::chain_eval::ChainTopologyClass,
     max_mutations: usize,
     max_patches: usize,
+    mpnn_models: Option<&'a pvault_query::service::MpnnModelSet>,
 }
 
 #[derive(Copy, Clone)]
@@ -637,8 +638,49 @@ fn check_composite_pross_abstention(
     None
 }
 
+#[derive(Copy, Clone)]
+struct TaggedProssCandidate {
+    dto: pvault_3d::ProssRescueMutationDto,
+    source: pvault_3d::ProssRescueSource,
+}
+
+fn resolve_composite_pross_source(
+    filtered: &[pvault_3d::ProssRescueMutationDto],
+    tagged: &[TaggedProssCandidate],
+) -> Option<pvault_3d::ProssRescueSource> {
+    if filtered.is_empty() {
+        return None;
+    }
+    let mut has_mode_a_msa = false;
+    let mut has_mode_a_mpnn = false;
+    let mut has_mode_b = false;
+    for m in filtered {
+        if let Some(t) = tagged
+            .iter()
+            .find(|t| t.dto.position_1based == m.position_1based)
+        {
+            match t.source {
+                pvault_3d::ProssRescueSource::MsaOnly => has_mode_a_msa = true,
+                pvault_3d::ProssRescueSource::MsaPlusSolubleMpnn => has_mode_a_mpnn = true,
+                pvault_3d::ProssRescueSource::SolubleMpnn3dOnly => has_mode_b = true,
+                pvault_3d::ProssRescueSource::MixedMsaAndSolubleMpnn3d => {
+                    has_mode_a_mpnn = true;
+                    has_mode_b = true;
+                }
+            }
+        }
+    }
+    match (has_mode_a_msa || has_mode_a_mpnn, has_mode_b) {
+        (true, true) => Some(pvault_3d::ProssRescueSource::MixedMsaAndSolubleMpnn3d),
+        (false, true) => Some(pvault_3d::ProssRescueSource::SolubleMpnn3dOnly),
+        (true, false) if has_mode_a_mpnn => Some(pvault_3d::ProssRescueSource::MsaPlusSolubleMpnn),
+        (true, false) => Some(pvault_3d::ProssRescueSource::MsaOnly),
+        (false, false) => None,
+    }
+}
+
 fn merge_composite_pross_mutations(
-    mut all_ranked_pross: Vec<pvault_3d::ProssRescueMutationDto>,
+    mut all_ranked_pross: Vec<TaggedProssCandidate>,
     any_pross_qualified: bool,
     max_shallow_neff: f32,
     max_shallow_rows: u16,
@@ -646,6 +688,7 @@ fn merge_composite_pross_mutations(
     inp: &CompositeRescueMergeInput<'_>,
 ) -> (
     Vec<pvault_3d::ProssRescueMutationDto>,
+    Option<pvault_3d::ProssRescueSource>,
     Option<ProssRescueAbstention>,
     Option<String>,
 ) {
@@ -656,27 +699,34 @@ fn merge_composite_pross_mutations(
         serp_abstention,
         inp,
     ) {
-        return (Vec::new(), Some(abs), Some(note));
+        return (Vec::new(), None, Some(abs), Some(note));
     }
     all_ranked_pross.sort_by(|a, b| {
-        a.predicted_delta_sap_8a
-            .total_cmp(&b.predicted_delta_sap_8a)
-            .then_with(|| b.pssm_log2_odds.total_cmp(&a.pssm_log2_odds))
-            .then_with(|| a.position_1based.cmp(&b.position_1based))
+        a.dto
+            .predicted_delta_sap_8a
+            .total_cmp(&b.dto.predicted_delta_sap_8a)
+            .then_with(|| {
+                b.dto
+                    .combined_favorability_bits()
+                    .total_cmp(&a.dto.combined_favorability_bits())
+            })
+            .then_with(|| a.dto.position_1based.cmp(&b.dto.position_1based))
     });
-    let mut deduped: Vec<pvault_3d::ProssRescueMutationDto> =
-        Vec::with_capacity(all_ranked_pross.len());
+    let mut deduped_tagged: Vec<TaggedProssCandidate> = Vec::with_capacity(all_ranked_pross.len());
     for cand in all_ranked_pross {
-        if !deduped
+        if !deduped_tagged
             .iter()
-            .any(|d| d.position_1based == cand.position_1based)
+            .any(|d| d.dto.position_1based == cand.dto.position_1based)
         {
-            deduped.push(cand);
+            deduped_tagged.push(cand);
         }
     }
+    let deduped: Vec<pvault_3d::ProssRescueMutationDto> =
+        deduped_tagged.iter().map(|t| t.dto).collect();
     if deduped.is_empty() {
         return (
             Vec::new(),
+            None,
             None,
             Some(
                 "3D PROSS surface solubilization completed across projected domains with 0 qualifying hydrophobic surface mutations."
@@ -693,6 +743,7 @@ fn merge_composite_pross_mutations(
     if filtered.is_empty() {
         (
             Vec::new(),
+            None,
             Some(ProssRescueAbstention::ColloidalChargeBlocked),
             Some(format!(
                 "All {} ranked composite PROSS candidate mutation(s) moved the construct deeper into the Bjellqvist pH 7.40 isoelectric precipitation zone; PROSS rescue skipped to preserve colloidal stability.",
@@ -700,18 +751,19 @@ fn merge_composite_pross_mutations(
             )),
         )
     } else {
+        let source = resolve_composite_pross_source(&filtered, &deduped_tagged);
         let note = (serp_abstention == Some(SerpRescueAbstention::ColloidalChargeBlocked))
             .then(|| {
                 "All candidate composite 3D SERp crystallization patches moved the construct into the Bjellqvist pH 7.40 isoelectric precipitation zone; SERp skipped to preserve colloidal stability."
                     .to_owned()
             });
-        (filtered, None, note)
+        (filtered, source, None, note)
     }
 }
 
 struct CompositeDomainRescueAccumulator {
     all_scored_serp: Vec<(f32, pvault_3d::SerpPatchDto)>,
-    all_ranked_pross: Vec<pvault_3d::ProssRescueMutationDto>,
+    all_ranked_pross: Vec<TaggedProssCandidate>,
     serp_depth: CompositeSerpDepthSummary,
     any_pross_qualified: bool,
     max_shallow_pross_neff: f32,
@@ -746,6 +798,106 @@ fn update_max_shallow_depth(max_neff: &mut f32, max_rows: &mut u16, neff: f32, s
     if is_deeper {
         *max_neff = neff;
         *max_rows = sampled_rows;
+    }
+}
+
+struct DomainProssDepth {
+    has_real_clade: bool,
+    deep_pross: bool,
+    clade_neff: f32,
+    sampled_rows: u16,
+}
+
+fn accumulate_single_domain_pross_candidates(
+    dom: &EvaluatedDomainWindow<'_>,
+    inp: &CompositeRescueMergeInput<'_>,
+    mut effective_priors: Vec<pvault_3d::ResidueEvolutionaryPrior>,
+    depth: &DomainProssDepth,
+    acc: &mut CompositeDomainRescueAccumulator,
+) {
+    let p3d = dom.admitted.p3d.as_ref();
+    let atoms0 = &p3d.atoms0;
+    if !depth.has_real_clade {
+        for p in &mut effective_priors {
+            p.has_msa_coverage = false;
+        }
+    }
+    let backbone_filter = pvault_3d::ProssBackboneFilter::BackboneAtoms {
+        atoms: atoms0,
+        gap_runs: &p3d.resolved_3d.ensemble.state0.gap_runs,
+    };
+    let quality_track = p3d.quality_track();
+    let mpnn_out = if atoms0.len() <= pvault_3d::mpnn::MAX_MPNN_RESIDUES
+        && let Some(models) = inp.mpnn_models
+        && models.rescue_weights().is_some()
+        && let Some(overlaid_q) =
+            crate::chain_eval::mpnn::overlay_priors_onto_p3d_template(p3d, &effective_priors)
+    {
+        let mut local_cache = crate::chain_eval::mpnn::ChainMpnnCache::default();
+        local_cache
+            .eval_rescue_mpnn(Some(models), p3d, &overlaid_q)
+            .map(|(out, _)| out)
+    } else {
+        None
+    };
+
+    if depth.deep_pross {
+        acc.any_pross_qualified = true;
+        let (guidance, source) = match mpnn_out.as_deref() {
+            Some(out) => (
+                Some(pvault_3d::ProssMpnnGuidance::MsaPlusMpnn {
+                    ddg_log_odds: &out.ddg_log_odds,
+                }),
+                pvault_3d::ProssRescueSource::MsaPlusSolubleMpnn,
+            ),
+            None => (None, pvault_3d::ProssRescueSource::MsaOnly),
+        };
+        acc.all_ranked_pross.extend(
+            pvault_3d::propose_pross_surface_rescue_ranked_with_options(
+                &dom.per_res,
+                &effective_priors,
+                pvault_3d::ProssRescueOptions {
+                    backbone_filter,
+                    quality_track,
+                    mpnn_guidance: guidance,
+                },
+            )
+            .into_iter()
+            .map(|dto| TaggedProssCandidate { dto, source }),
+        );
+    } else if let Some(out) = mpnn_out.as_deref() {
+        acc.any_pross_qualified = true;
+        let eff_neff = if depth.has_real_clade {
+            depth.clade_neff
+        } else {
+            1.0
+        };
+        acc.all_ranked_pross.extend(
+            pvault_3d::propose_pross_surface_rescue_ranked_with_options(
+                &dom.per_res,
+                &effective_priors,
+                pvault_3d::ProssRescueOptions {
+                    backbone_filter,
+                    quality_track,
+                    mpnn_guidance: Some(pvault_3d::ProssMpnnGuidance::Mpnn3dOnly {
+                        ddg_log_odds: &out.ddg_log_odds,
+                        clade_neff: eff_neff,
+                    }),
+                },
+            )
+            .into_iter()
+            .map(|dto| TaggedProssCandidate {
+                dto,
+                source: pvault_3d::ProssRescueSource::SolubleMpnn3dOnly,
+            }),
+        );
+    } else if depth.has_real_clade {
+        update_max_shallow_depth(
+            &mut acc.max_shallow_pross_neff,
+            &mut acc.max_shallow_pross_rows,
+            depth.clade_neff,
+            depth.sampled_rows,
+        );
     }
 }
 
@@ -824,21 +976,18 @@ fn accumulate_single_domain_rescue_tracks(
             Some(dom.fold_authority),
         ) == crate::surface_and_rescue::GlobularRescueEligibility::Eligible
     {
-        if deep_pross {
-            acc.any_pross_qualified = true;
-            acc.all_ranked_pross
-                .extend(pvault_3d::propose_pross_surface_rescue_ranked(
-                    &dom.per_res,
-                    &priors,
-                ));
-        } else if has_real_clade {
-            update_max_shallow_depth(
-                &mut acc.max_shallow_pross_neff,
-                &mut acc.max_shallow_pross_rows,
-                clade_profile.neff,
-                hoisted.sampled_rows,
-            );
-        }
+        accumulate_single_domain_pross_candidates(
+            dom,
+            inp,
+            priors,
+            &DomainProssDepth {
+                has_real_clade,
+                deep_pross,
+                clade_neff: clade_profile.neff,
+                sampled_rows: hoisted.sampled_rows,
+            },
+            acc,
+        );
     }
 }
 
@@ -856,18 +1005,20 @@ fn evaluate_composite_multidomain_rescue(
 
     let (serp_patches, serp_abstention) =
         merge_composite_serp_patches(acc.all_scored_serp, acc.serp_depth, inp);
-    let (pross_rescue_mutations, pross_abstention, rescue_note) = merge_composite_pross_mutations(
-        acc.all_ranked_pross,
-        acc.any_pross_qualified,
-        acc.max_shallow_pross_neff,
-        acc.max_shallow_pross_rows,
-        serp_abstention,
-        inp,
-    );
+    let (pross_rescue_mutations, pross_rescue_source, pross_abstention, rescue_note) =
+        merge_composite_pross_mutations(
+            acc.all_ranked_pross,
+            acc.any_pross_qualified,
+            acc.max_shallow_pross_neff,
+            acc.max_shallow_pross_rows,
+            serp_abstention,
+            inp,
+        );
 
     (
         ConstructRescueReportDto {
             pross_rescue_mutations,
+            pross_rescue_source,
             serp_patches,
             rescue_note,
         },
@@ -887,6 +1038,7 @@ struct CompositeWindowEvalShared<'a> {
     collect_raw_tail: bool,
 }
 
+#[derive(Default)]
 struct CompositeWindowAccumulators {
     verified_3d_cofactors: Vec<CofactorCode>,
     verified_3d_cofactor_spans: Vec<crate::chain_eval::holo_propagate::VerifiedHoloCofactor>,
@@ -1375,15 +1527,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         // Initialize cofactor/pocket accumulators strictly empty so superseded full-construct
         // spine templates never leak into composite outcomes (`INV-W2A-COMPOSITE-3D-DUALTRACK-3`).
         let mut acc = CompositeWindowAccumulators {
-            verified_3d_cofactors: Vec::new(),
-            verified_3d_cofactor_spans: Vec::new(),
             cofactor_pocket_mask: vec![false; construct_len],
-            surf_acc: CompositeSurfaceAccumulator::default(),
-            domain_completeness: DomainCompleteness::NotApplicable,
-            raw_non_titratable_cys_masked: 0,
-            cropped_non_titratable_cys_masked: 0,
-            raw_tail_exposed_free_cysteines: Vec::new(),
-            raw_tail_buried_free_cysteines_count: 0,
+            ..CompositeWindowAccumulators::default()
         };
 
         let evaluated_domains: Vec<EvaluatedDomainWindow<'_>> = admitted
@@ -1399,15 +1544,17 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         acc.raw_tail_exposed_free_cysteines
             .sort_unstable_by_key(|c| c.residue_1based);
 
-        let (pross_outcome, serp_outcome, rescue_meta) = evaluate_composite_rescue_tracks(
-            inp,
-            construct_residues,
-            &evaluated_domains,
-            &acc.cofactor_pocket_mask,
-            acc.raw_non_titratable_cys_masked,
-            &full_topo_mask,
-            &surface_audit,
-        );
+        let (pross_outcome, serp_outcome, rescue_meta) =
+            evaluate_composite_rescue_tracks(&CompositeRescueEvalCtx {
+                inp,
+                construct_residues,
+                evaluated_domains: &evaluated_domains,
+                merged_cofactor_pocket_mask: &acc.cofactor_pocket_mask,
+                raw_non_titratable_cys_masked: acc.raw_non_titratable_cys_masked,
+                full_topo_mask: &full_topo_mask,
+                surface_audit: &surface_audit,
+                mpnn_models: self.mpnn_models(),
+            });
 
         Some(CompositeDomain3dOutcome {
             surface_audit,
@@ -1432,15 +1579,21 @@ type CompositeRescueTrackTriple = (
     Option<RescueReportMeta>,
 );
 
-fn evaluate_composite_rescue_tracks(
-    inp: &CompositeDomain3dInput<'_>,
-    construct_residues: &[Residue],
-    evaluated_domains: &[EvaluatedDomainWindow<'_>],
-    merged_cofactor_pocket_mask: &[bool],
+struct CompositeRescueEvalCtx<'a> {
+    inp: &'a CompositeDomain3dInput<'a>,
+    construct_residues: &'a [Residue],
+    evaluated_domains: &'a [EvaluatedDomainWindow<'a>],
+    merged_cofactor_pocket_mask: &'a [bool],
     raw_non_titratable_cys_masked: u16,
-    full_topo_mask: &[bool],
-    surface_audit: &ChainSurfaceAuditDto,
+    full_topo_mask: &'a [bool],
+    surface_audit: &'a ChainSurfaceAuditDto,
+    mpnn_models: Option<&'a pvault_query::service::MpnnModelSet>,
+}
+
+fn evaluate_composite_rescue_tracks(
+    ctx: &CompositeRescueEvalCtx<'_>,
 ) -> CompositeRescueTrackTriple {
+    let inp = ctx.inp;
     if !inp.query.include_rescue {
         return (
             RescueTrackOutcome::NotRequested,
@@ -1449,24 +1602,26 @@ fn evaluate_composite_rescue_tracks(
         );
     }
     let (rep, p_abs, s_abs) = evaluate_composite_multidomain_rescue(&CompositeRescueMergeInput {
-        construct_residues,
-        evaluated_domains,
+        construct_residues: ctx.construct_residues,
+        evaluated_domains: ctx.evaluated_domains,
         quaternary_interface_mask: inp.spine.quaternary_interface_mask.as_ref(),
-        merged_cofactor_pocket_mask: FrameMaskRef::new(merged_cofactor_pocket_mask),
-        full_topo_mask: FrameMaskRef::new(full_topo_mask),
-        merged_metal_positions: &surface_audit.metal_coordinated_residues,
-        raw_non_titratable_cys_masked,
+        merged_cofactor_pocket_mask: FrameMaskRef::new(ctx.merged_cofactor_pocket_mask),
+        full_topo_mask: FrameMaskRef::new(ctx.full_topo_mask),
+        merged_metal_positions: &ctx.surface_audit.metal_coordinated_residues,
+        raw_non_titratable_cys_masked: ctx.raw_non_titratable_cys_masked,
         intent: inp.query.intent,
         antibody_ig_v: inp.antibody_ig_v,
         topology_class: inp.topology_class,
         max_mutations: 8,
         max_patches: 4,
+        mpnn_models: ctx.mpnn_models,
     });
     (
         RescueTrackOutcome::from_optional_abstention(rep.pross_rescue_mutations, p_abs),
         RescueTrackOutcome::from_optional_abstention(rep.serp_patches, s_abs),
         Some(RescueReportMeta {
             rescue_note: rep.rescue_note,
+            pross_rescue_source: rep.pross_rescue_source,
         }),
     )
 }

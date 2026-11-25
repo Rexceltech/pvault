@@ -229,9 +229,10 @@ fn d2_5_and_d2_6_serp_non_globular_abstention_and_pross_colloidal_charge_filter(
         target_aa: tgt,
         wt_sap_8a: 1.5,
         predicted_delta_sap_8a: dsap,
-        pssm_log2_odds: 1.8,
-        homolog_freq_pct: 55,
-        shannon_entropy_bits: 1.6,
+        pssm_log2_odds: Some(1.8),
+        homolog_freq_pct: Some(55),
+        shannon_entropy_bits: Some(1.6),
+        mpnn_ddg_log_odds: None,
     };
     let bad_only = vec![mk_mut(11, 'L', 'E', -0.9)];
     let kept_bad = filter_pross_proposals_colloidal_safe(&raw_30, 0, &bad_only, 4);
@@ -249,14 +250,6 @@ fn d2_5_and_d2_6_serp_non_globular_abstention_and_pross_colloidal_charge_filter(
     chain.surface_audit = Some(ChainSurfaceAuditDto {
         max_sap_8a: 0.4,
         folded_surface_residues_count: 25,
-        disulfide_pairs: Vec::new(),
-        disulfide_pairs_total_count: 0,
-        exposed_free_cysteines: Vec::new(),
-        exposed_free_cysteines_total_count: 0,
-        buried_free_cysteines_count: 0,
-        metal_coordinated_cysteines_count: 0,
-        metal_coordinated_residues: Vec::new(),
-        protected_interface_residues_count: 0,
         ..ChainSurfaceAuditDto::default()
     });
     let clade_outcome = CladeEvalOutcome::Evaluated {
@@ -295,6 +288,7 @@ fn d2_5_and_d2_6_serp_non_globular_abstention_and_pross_colloidal_charge_filter(
         quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
         post_sp_cys_count: chain.cys_count,
         clade_outcome: &clade_outcome,
+        mpnn_3d_fitness_outcome: None,
         pross_outcome: &pross_outcome,
         serp_outcome: &serp_outcome,
         surface_cys_eval: &surface_cys_eval,

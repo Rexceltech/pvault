@@ -62,6 +62,7 @@ fn d3_1_interchain_disulfide_cytosolic_warning_compartment_and_homomer_memo_guar
         quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
         post_sp_cys_count: chain.cys_count,
         clade_outcome: &clade_outcome,
+        mpnn_3d_fitness_outcome: None,
         pross_outcome: &pross_off,
         serp_outcome: &serp_off,
         surface_cys_eval: &surface_cys_eval,

@@ -212,6 +212,7 @@ pub(super) fn build_test_chain_diagnostics_with_motifs(
         quaternary_interface_mask: pvault_core::types::FrameMaskRef::new(quaternary_interface_mask),
         post_sp_cys_count: chain.cys_count,
         clade_outcome: &clade_outcome,
+        mpnn_3d_fitness_outcome: None,
         pross_outcome: &pross_outcome,
         serp_outcome: &serp_outcome,
         surface_cys_eval: &surface_cys_eval,

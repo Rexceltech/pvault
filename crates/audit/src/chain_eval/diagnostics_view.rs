@@ -241,6 +241,7 @@ struct ChainEvoFinalizeMeta<'a> {
     clade_profile: Option<&'a CladeConservationProfile>,
     aligned_query_cols: Option<&'a [Option<CentroidCol0>]>,
     clade_outcome: &'a CladeEvalOutcome,
+    mpnn_3d_fitness_outcome: Option<&'a super::outcomes::FitnessEvalOutcome>,
     pross_outcome: &'a RescueTrackOutcome<pvault_3d::ProssRescueMutationDto, ProssRescueAbstention>,
     serp_outcome: &'a RescueTrackOutcome<pvault_3d::SerpPatchDto, SerpRescueAbstention>,
     domain_completeness: DomainCompleteness,
@@ -1063,7 +1064,11 @@ fn build_initial_chain_viability_dto(
         },
         recommended_variants: Vec::new(),
         violations: parts.evo_3d.clade_outcome.violations().to_vec(),
-        construct_fitness: parts.evo_3d.clade_outcome.scored_fitness().cloned(),
+        construct_fitness: parts
+            .evo_3d
+            .resolved_fitness_outcome()
+            .and_then(super::outcomes::FitnessEvalOutcome::scored)
+            .cloned(),
         surface_audit: parts.evo_3d.surface_audit.take(),
         construct_rescue: materialize_construct_rescue_dto(
             &parts.evo_3d.pross_outcome,
@@ -1125,6 +1130,7 @@ pub(super) fn assemble_and_finalize_chain_viability(
         clade_profile: evo_3d.clade_profile.as_ref(),
         aligned_query_cols: evo_3d.aligned_query_cols.as_deref(),
         clade_outcome: &evo_3d.clade_outcome,
+        mpnn_3d_fitness_outcome: evo_3d.mpnn_3d_fitness_outcome.as_ref(),
         pross_outcome: &evo_3d.pross_outcome,
         serp_outcome: &evo_3d.serp_outcome,
         domain_completeness: evo_3d.domain_completeness,
@@ -1359,11 +1365,13 @@ pub(super) struct SingleTemplateRescueInput<'a> {
     pub(super) construct_slice: PolypeptideSlice<'a>,
     pub(super) query: &'a ConstructAuditQuery<'a>,
     pub(super) spine: &'a PrecomputedChainSpine,
+    pub(super) mpnn_models: Option<&'a pvault_query::service::MpnnModelSet>,
 }
 
 pub(super) fn finalize_chain_evo_3d_surface_and_rescue<S: VaultStorage>(
     evo_3d: &mut ChainEvolutionaryAnd3dExtras,
     inp: SingleTemplateRescueInput<'_>,
+    mpnn_cache: &mut super::mpnn::ChainMpnnCache,
 ) {
     let SingleTemplateRescueInput {
         surf_ctx,
@@ -1374,6 +1382,7 @@ pub(super) fn finalize_chain_evo_3d_surface_and_rescue<S: VaultStorage>(
         construct_slice,
         query,
         spine,
+        mpnn_models,
     } = inp;
     let effective_3d = surf_ctx
         .surface_audit
@@ -1386,7 +1395,7 @@ pub(super) fn finalize_chain_evo_3d_surface_and_rescue<S: VaultStorage>(
         let (rep, pross_abs, serp_abs) = if let (Some(clade_profile), Some(hoisted)) =
             (evo_3d.clade_profile.as_ref(), hoisted_opt)
         {
-            crate::AuditSvc::<S>::evaluate_construct_rescue_report_with_3d_and_abstention(
+            crate::AuditSvc::<S>::evaluate_construct_rescue_report_with_3d_and_cache(
                 construct_slice,
                 clade_profile,
                 hoisted,
@@ -1408,12 +1417,15 @@ pub(super) fn finalize_chain_evo_3d_surface_and_rescue<S: VaultStorage>(
                     antibody_ig_v,
                     topology_class,
                     active_vault_name: query.vault_name,
+                    mpnn_models,
                 },
                 (8, 4),
+                Some(mpnn_cache),
             )
         } else {
             evaluate_standalone_3d_rescue_without_cluster_with_abstention(
                 &crate::surface_and_rescue::StandaloneRescueInput {
+                    construct_residues: construct_slice.residues(),
                     intent: query.intent,
                     fold_authority,
                     antibody_ig_v,
@@ -1422,13 +1434,16 @@ pub(super) fn finalize_chain_evo_3d_surface_and_rescue<S: VaultStorage>(
                     surf_ctx: &surf_ctx,
                     quaternary_interface_mask: quaternary_interface_mask.as_bool_slice(),
                     cofactor_pocket_mask: cofactor_pocket_mask.as_bool_slice(),
+                    mpnn_models,
                 },
+                Some(mpnn_cache),
             )
         };
         (
             RescueTrackOutcome::from_optional_abstention(rep.pross_rescue_mutations, pross_abs),
             RescueTrackOutcome::from_optional_abstention(rep.serp_patches, serp_abs),
             Some(RescueReportMeta {
+                pross_rescue_source: rep.pross_rescue_source,
                 rescue_note: rep.rescue_note,
             }),
         )
@@ -1741,6 +1756,7 @@ fn build_mature_raw_chain_diagnostics(
         quaternary_interface_mask,
         post_sp_cys_count,
         clade_outcome: evo_meta.clade_outcome,
+        mpnn_3d_fitness_outcome: evo_meta.mpnn_3d_fitness_outcome,
         pross_outcome: evo_meta.pross_outcome,
         serp_outcome: evo_meta.serp_outcome,
         surface_cys_eval: &surface_cys_eval,
@@ -1999,6 +2015,7 @@ fn emit_cropped_core_diagnostics(
         quaternary_interface_mask: FrameMaskRef::empty(),
         post_sp_cys_count: post_sp_cys,
         clade_outcome: &cropped_clade_outcome,
+        mpnn_3d_fitness_outcome: ctx.evo_meta.mpnn_3d_fitness_outcome,
         pross_outcome: ctx.evo_meta.pross_outcome,
         serp_outcome: ctx.evo_meta.serp_outcome,
         surface_cys_eval: &cropped_surface_cys_eval,

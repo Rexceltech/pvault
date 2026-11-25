@@ -426,19 +426,47 @@ const fn align_up_64_u64(v: u64) -> Option<u64> {
     }
 }
 
+/// Unforgeable validation proof token returned exclusively by [`validate_mpnn_bytes`]
+/// (`INV-MPNN-WAVE2-MMAP-1`).
+///
+/// Allows subsequent zero-copy [`MpnnWeightsView::from_validated_bytes`] borrows over the same
+/// immutable `Arc<Mmap>` weight buffer in `< 1 µs` (re-verifying the 64-byte header CRC-32C and
+/// metadata invariants without re-scanning the `6.64 MiB` weight payload CRC or finiteness).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct MpnnWeightsProof {
+    byte_len: usize,
+    header_crc32c: u32,
+    payload_crc32c: u32,
+}
+
+/// Performs full fail-closed `PVMPNN01` validation (magic, version, 64B alignment, header +
+/// payload CRC-32C, non-zero reserved bytes, weight finiteness, and UTF-8 attribution) once at
+/// load time, returning an unforgeable [`MpnnWeightsProof`] for subsequent `< 1 µs` zero-copy
+/// borrows via [`MpnnWeightsView::from_validated_bytes`].
+pub fn validate_mpnn_bytes(bytes: &[u8]) -> Result<MpnnWeightsProof, MpnnFormatError> {
+    let view = MpnnWeightsView::from_bytes(bytes)?;
+    Ok(MpnnWeightsProof {
+        byte_len: bytes.len(),
+        header_crc32c: view.header.header_crc32c,
+        payload_crc32c: view.header.crc32c,
+    })
+}
+
 /// Cursor walking 64-byte-aligned `f32` tensors sequentially inside a validated `PVMPNN01` buffer.
 struct TensorCursor<'a> {
     bytes: &'a [u8],
     offset: u64,
     tensor_idx: usize,
+    verify_weights: bool,
 }
 
 impl<'a> TensorCursor<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
+    fn new(bytes: &'a [u8], verify_weights: bool) -> Self {
         Self {
             bytes,
             offset: PVMPNN_HEADER_BYTES as u64,
             tensor_idx: 0,
+            verify_weights,
         }
     }
 
@@ -471,17 +499,19 @@ impl<'a> TensorCursor<'a> {
         let end = usize::try_from(end_u64).map_err(|_| MpnnFormatError::InvalidDimensions)?;
         let next_off =
             usize::try_from(next_off_u64).map_err(|_| MpnnFormatError::InvalidDimensions)?;
-        if self.bytes[end..next_off].iter().any(|&b| b != 0) {
+        if self.verify_weights && self.bytes[end..next_off].iter().any(|&b| b != 0) {
             return Err(MpnnFormatError::NonZeroReservedBytes);
         }
         let floats: &'a [f32] = bytemuck::cast_slice(&self.bytes[start..end]);
-        let tidx = self.tensor_idx;
-        for (eidx, &val) in floats.iter().enumerate() {
-            if !val.is_finite() {
-                return Err(MpnnFormatError::NonFiniteWeight {
-                    tensor_idx: tidx,
-                    elem_idx: eidx,
-                });
+        if self.verify_weights {
+            let tidx = self.tensor_idx;
+            for (eidx, &val) in floats.iter().enumerate() {
+                if !val.is_finite() {
+                    return Err(MpnnFormatError::NonFiniteWeight {
+                        tensor_idx: tidx,
+                        elem_idx: eidx,
+                    });
+                }
             }
         }
         self.offset = next_off_u64;
@@ -570,7 +600,7 @@ impl<'a> TensorCursor<'a> {
     }
 }
 
-fn validate_header(
+fn validate_header_metadata(
     bytes: &[u8],
 ) -> Result<(&RawMpnnHeader, MpnnModelKind, MpnnConfig), MpnnFormatError> {
     if bytes.len() < PVMPNN_HEADER_BYTES {
@@ -644,6 +674,13 @@ fn validate_header(
             actual: total_u64 - PVMPNN_HEADER_BYTES as u64,
         });
     }
+    Ok((header, model_kind, config))
+}
+
+fn validate_header(
+    bytes: &[u8],
+) -> Result<(&RawMpnnHeader, MpnnModelKind, MpnnConfig), MpnnFormatError> {
+    let (header, model_kind, config) = validate_header_metadata(bytes)?;
     let actual_payload_crc = crc32c_castagnoli(&bytes[PVMPNN_HEADER_BYTES..]);
     if actual_payload_crc != header.crc32c {
         return Err(MpnnFormatError::Crc32cMismatch {
@@ -693,11 +730,15 @@ fn validate_attribution<'a>(
 }
 
 impl<'a> MpnnWeightsView<'a> {
-    /// Validates and constructs a zero-copy view over a 64-byte-aligned `PVMPNN01` buffer.
-    pub fn from_bytes(bytes: &'a [u8]) -> Result<Self, MpnnFormatError> {
-        let (header, model_kind, config) = validate_header(bytes)?;
+    fn slice_tensors(
+        bytes: &'a [u8],
+        header: &'a RawMpnnHeader,
+        model_kind: MpnnModelKind,
+        config: MpnnConfig,
+        verify_weights: bool,
+    ) -> Result<Self, MpnnFormatError> {
         let d = config.hidden_dim;
-        let mut cursor = TensorCursor::new(bytes);
+        let mut cursor = TensorCursor::new(bytes, verify_weights);
 
         let pos_linear = cursor.next_linear(config.pos_emb_dim, config.pos_bucket_count(), true)?;
         let edge_embedding = cursor.next_linear(d, config.edge_in_dim(), false)?;
@@ -730,6 +771,45 @@ impl<'a> MpnnWeightsView<'a> {
             dec_layers,
             w_out,
         })
+    }
+
+    /// Validates and constructs a zero-copy view over a 64-byte-aligned `PVMPNN01` buffer.
+    pub fn from_bytes(bytes: &'a [u8]) -> Result<Self, MpnnFormatError> {
+        let (header, model_kind, config) = validate_header(bytes)?;
+        Self::slice_tensors(bytes, header, model_kind, config, true)
+    }
+
+    /// Constructs a zero-copy view over a previously validated immutable `PVMPNN01` buffer in
+    /// `< 1 µs` (`INV-MPNN-WAVE2-MMAP-1`).
+    ///
+    /// Recomputes `header.compute_header_crc32c()` over the 64-byte header (`< 50 ns`), checks
+    /// exact `byte_len`, `header_crc32c`, `payload_crc32c`, `model_kind`/`dtype`/`config`
+    /// consistency, and UTF-8 attribution bounds before zero-copy tensor slicing, skipping only
+    /// the full `6.64 MiB` payload CRC and weight-finiteness scan already proved by `proof`.
+    pub fn from_validated_bytes(
+        bytes: &'a [u8],
+        proof: MpnnWeightsProof,
+    ) -> Result<Self, MpnnFormatError> {
+        if bytes.len() != proof.byte_len {
+            return Err(MpnnFormatError::PayloadLengthMismatch {
+                expected: (proof.byte_len as u64).saturating_sub(PVMPNN_HEADER_BYTES as u64),
+                actual: (bytes.len() as u64).saturating_sub(PVMPNN_HEADER_BYTES as u64),
+            });
+        }
+        let (header, model_kind, config) = validate_header_metadata(bytes)?;
+        if header.header_crc32c != proof.header_crc32c {
+            return Err(MpnnFormatError::Crc32cMismatch {
+                expected: proof.header_crc32c,
+                actual: header.header_crc32c,
+            });
+        }
+        if header.crc32c != proof.payload_crc32c {
+            return Err(MpnnFormatError::Crc32cMismatch {
+                expected: proof.payload_crc32c,
+                actual: header.crc32c,
+            });
+        }
+        Self::slice_tensors(bytes, header, model_kind, config, false)
     }
 
     /// Returns the raw 64-byte header.
@@ -1281,5 +1361,47 @@ mod tests {
                 elem_idx: 16 * 32,
             }
         );
+    }
+
+    #[test]
+    fn validated_proof_roundtrip_and_mutated_header_rejection() {
+        let buf = build_tiny_buf();
+        let proof = validate_mpnn_bytes(buf.as_bytes()).expect("validate proof");
+        let full = MpnnWeightsView::from_bytes(buf.as_bytes()).expect("full view");
+        let fast = MpnnWeightsView::from_validated_bytes(buf.as_bytes(), proof).expect("fast view");
+        assert_eq!(fast.model_kind(), full.model_kind());
+        assert_eq!(fast.config(), full.config());
+        assert_eq!(fast.attribution(), full.attribution());
+        assert_eq!(fast.w_s(), full.w_s());
+        assert_eq!(fast.w_out().panels, full.w_out().panels);
+        assert_eq!(fast.w_out().tail, full.w_out().tail);
+
+        // Mutated 64B header keeping copied CRC fields MUST be rejected because
+        // `from_validated_bytes` recomputes `header.compute_header_crc32c()`.
+        let mut mutated_hdr = buf.clone();
+        let mut hdr: RawMpnnHeader = *bytemuck::from_bytes(&mutated_hdr.as_bytes()[..64]);
+        hdr.hidden_dim = 0; // copied header_crc32c & payload crc32c left untouched
+        mutated_hdr.as_bytes_mut()[..64].copy_from_slice(bytemuck::bytes_of(&hdr));
+        assert!(matches!(
+            MpnnWeightsView::from_validated_bytes(mutated_hdr.as_bytes(), proof),
+            Err(MpnnFormatError::Crc32cMismatch { .. })
+        ));
+
+        // Re-signed different buffer (SolubleMpnn instead of ProteinMpnn) MUST be rejected by proof mismatch.
+        let mut resigned = buf.clone();
+        let mut hdr2: RawMpnnHeader = *bytemuck::from_bytes(&resigned.as_bytes()[..64]);
+        hdr2.model_kind = MpnnModelKind::SolubleMpnn as u8;
+        hdr2.header_crc32c = hdr2.compute_header_crc32c();
+        resigned.as_bytes_mut()[..64].copy_from_slice(bytemuck::bytes_of(&hdr2));
+        assert!(matches!(
+            MpnnWeightsView::from_validated_bytes(resigned.as_bytes(), proof),
+            Err(MpnnFormatError::Crc32cMismatch { .. })
+        ));
+
+        // Truncated buffer MUST be rejected by proof byte_len check.
+        assert!(matches!(
+            MpnnWeightsView::from_validated_bytes(&buf.as_bytes()[..64], proof),
+            Err(MpnnFormatError::PayloadLengthMismatch { .. })
+        ));
     }
 }

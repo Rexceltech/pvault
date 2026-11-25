@@ -8,6 +8,7 @@ pub mod colabfold;
 pub mod discovery;
 pub mod dto;
 pub mod filter;
+pub mod mpnn;
 pub mod overview;
 pub mod p3d_chain_filter;
 pub mod p3d_join_builder;
@@ -59,7 +60,7 @@ pub use dto::{
     LengthWindow, LinkerClass, LookupEnrichment, MAX_CONTACT_PAIRS, MapExcisionOutcome,
     Measure3dTarget, MetadataFilterReport, MetadataFilterSpec, MetadataFilterSummaryDto,
     NDegronAuditDto, NDegronPathway, NDegronStabilityTier, PrositeSampleHitDto, PrositeSearchDto,
-    ProssRescueMutationDto, ResidueContactMeasurementDto, ResidueContactQuery,
+    ProssRescueMutationDto, ProssRescueSource, ResidueContactMeasurementDto, ResidueContactQuery,
     ResidueEvolutionaryPrior, SearchResultWithBitmap, SequenceLookupRecordDto, SerpPatchDto,
     StoredEnsemble3D, TaxonCountDto, TerminalBoundaryCapAuditDto, TerminiFlagsDto,
     VaultOverviewDto, VaultSectionDto, classify_buffer_zone_ph74, evaluate_n_degron_audit,
@@ -71,6 +72,10 @@ pub use filter::{
     execute_vault_group_query_statement, materialize_structure_chain_dto,
     materialize_structure_chain_dto_with_hydration, page_request_for_query_statement,
     select_sorted_p3d_chain_ids,
+};
+pub use mpnn::{
+    MappedMpnnWeights, MpnnModelSet, PROTEIN_MPNN_WEIGHTS_FILENAME, PVAULT_MPNN_DIR_ENV,
+    SOLUBLE_MPNN_WEIGHTS_FILENAME,
 };
 pub use pvault_3d::{
     HseSapInput, compute_spatial_conservation_hse_and_sap,
@@ -139,6 +144,8 @@ pub struct VaultService<S: VaultStorage> {
     pub(crate) vault_name: Option<Arc<str>>,
     /// Controls whether `.p3djoin` misses build in-memory (`AllowBuildAndSave`) or require a prebuilt sidecar (`PrebuiltSidecarOnly`).
     pub(crate) p3d_join_policy: P3dJoinLoadPolicy,
+    /// Optional zero-copy `Arc<Mmap>` `ProteinMPNN` / `SolubleMPNN` weight sidecars (`None` when absent -> `0 B`).
+    pub(crate) mpnn_models: Option<Arc<MpnnModelSet>>,
 }
 
 impl<S: VaultStorage> Clone for VaultService<S> {
@@ -155,6 +162,7 @@ impl<S: VaultStorage> Clone for VaultService<S> {
             universe_mask_len: self.universe_mask_len,
             vault_name: self.vault_name.as_ref().map(Arc::clone),
             p3d_join_policy: self.p3d_join_policy,
+            mpnn_models: self.mpnn_models.as_ref().map(Arc::clone),
         }
     }
 }
@@ -175,6 +183,7 @@ impl<S: VaultStorage> VaultService<S> {
             universe_mask_len: None,
             vault_name: None,
             p3d_join_policy: P3dJoinLoadPolicy::AllowBuildAndSave,
+            mpnn_models: None,
         }
     }
 
@@ -337,6 +346,35 @@ impl<S: VaultStorage> VaultService<S> {
     #[must_use]
     pub const fn p3d_join_policy(&self) -> P3dJoinLoadPolicy {
         self.p3d_join_policy
+    }
+
+    /// Attaches zero-copy `Arc<Mmap>` `ProteinMPNN` / `SolubleMPNN` weight sidecars
+    /// (`INV-MPNN-WAVE2-MMAP-1`). Passing an empty set leaves `mpnn_models = None`.
+    #[must_use]
+    pub fn with_mpnn_models(mut self, models: Arc<MpnnModelSet>) -> Self {
+        self.mpnn_models = (!models.is_empty()).then_some(models);
+        self
+    }
+
+    /// Attaches an optional zero-copy [`MpnnModelSet`] handle.
+    #[must_use]
+    pub fn with_opt_mpnn_models(mut self, models: Option<Arc<MpnnModelSet>>) -> Self {
+        self.mpnn_models = models.filter(|m| !m.is_empty());
+        self
+    }
+
+    /// Returns a borrowed reference to the attached [`MpnnModelSet`], if any.
+    #[inline]
+    #[must_use]
+    pub fn mpnn_models(&self) -> Option<&MpnnModelSet> {
+        self.mpnn_models.as_deref()
+    }
+
+    /// Returns a cloned `Arc<MpnnModelSet>` handle, if any.
+    #[inline]
+    #[must_use]
+    pub fn mpnn_models_arc(&self) -> Option<Arc<MpnnModelSet>> {
+        self.mpnn_models.as_ref().map(Arc::clone)
     }
 
     #[must_use]

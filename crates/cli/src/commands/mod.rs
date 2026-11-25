@@ -122,6 +122,25 @@ pub(crate) fn open_vault_service(
     Ok(service)
 }
 
+/// Opens a [`VaultService`] and attaches zero-copy `mmap`'d `.pvmpnn` weights discovered via
+/// explicit `--mpnn-dir` / `PVAULT_MPNN_DIR` (fail-closed) or sibling `<vault_dir>/mpnn/`
+/// (fail-open `None` when absent, `INV-MPNN-WAVE2-MMAP-1`).
+pub(crate) fn open_vault_service_with_mpnn(
+    vault_path: &std::path::Path,
+    explicit_p3d: Option<&std::path::Path>,
+    explicit_mpnn_dir: Option<&std::path::Path>,
+) -> anyhow::Result<VaultService<LocalMmapStorage>> {
+    let mut service = open_vault_service(vault_path, explicit_p3d)?;
+    let mpnn = pvault_query::service::MpnnModelSet::discover_for_vault_path(
+        vault_path,
+        explicit_mpnn_dir,
+    )?;
+    if !mpnn.is_empty() {
+        service = service.with_mpnn_models(Arc::new(mpnn));
+    }
+    Ok(service)
+}
+
 pub(crate) fn open_vault_services(
     vault_paths: &[std::path::PathBuf],
     explicit_p3d: Option<&std::path::Path>,

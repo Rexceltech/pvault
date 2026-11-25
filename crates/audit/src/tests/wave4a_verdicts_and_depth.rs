@@ -201,6 +201,7 @@ fn run_diags_with_completeness(
         quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
         post_sp_cys_count: chain.cys_count,
         clade_outcome,
+        mpnn_3d_fitness_outcome: None,
         pross_outcome,
         serp_outcome,
         surface_cys_eval: &surface_cys_eval,
@@ -446,6 +447,8 @@ fn wave4a_req1_natural_ortholog_drift_omits_negative_delta_e_in_pass() {
         effect_class: None,
         reference_accession: Some("CENTROID_GFP".to_owned()),
         reference_pct_id: 96.0,
+        mpnn_3d_delta_e: None,
+        fitness_source: None,
     };
     let drift_clade = CladeEvalOutcome::Evaluated {
         cluster_homologs: 60,
@@ -785,6 +788,7 @@ fn wave4a_req3_uniform_deep_clade_gate_serp_mi_apc_and_twilight_zone() {
                 antibody_ig_v: false,
                 topology_class: crate::chain_eval::ChainTopologyClass::Globular,
                 active_vault_name: None,
+                mpnn_models: None,
                 raw_non_titratable_cys_masked: surf.raw_non_titratable_cys_masked,
             },
             (8, 4),

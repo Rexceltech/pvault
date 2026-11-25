@@ -11,6 +11,7 @@ mod pass1_engine_ssot;
 mod pass2_normalized_wire;
 mod pr3_retirement_and_cofactors;
 mod preflight_and_dto;
+mod rm145_mpnn_wave2;
 mod wave0_adts;
 mod wave1a_hygiene_and_batch;
 mod wave1b_pdom_novelty_and_hygiene;

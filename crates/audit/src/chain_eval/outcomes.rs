@@ -699,17 +699,6 @@ impl CladeEvalOutcome {
         }
     }
 
-    #[must_use]
-    pub(crate) fn scored_fitness(&self) -> Option<&ConstructFitnessSummary> {
-        match self {
-            Self::Evaluated { fitness, .. } => fitness.scored(),
-            Self::NoCluster
-            | Self::EmptyWhereFilter
-            | Self::UnalignedMismatch { .. }
-            | Self::ShallowClade { .. } => None,
-        }
-    }
-
     /// Returns a [`DeepCladeEvidence`] proof token when this clade evaluation satisfies the
     /// uniform evolutionary depth floor (`neff >= 5.0 && aligned_homologs >= 5`).
     #[cfg(test)]
@@ -861,6 +850,7 @@ impl<T, R> RescueTrackOutcome<T, R> {
 #[derive(Clone, Debug)]
 pub(crate) struct RescueReportMeta {
     pub(crate) rescue_note: Option<String>,
+    pub(crate) pross_rescue_source: Option<pvault_3d::ProssRescueSource>,
 }
 
 /// Materializes the wire [`ConstructRescueReportDto`] directly from `pross_outcome`,
@@ -878,8 +868,13 @@ pub(crate) fn materialize_construct_rescue_dto(
     meta: Option<&RescueReportMeta>,
 ) -> Option<ConstructRescueReportDto> {
     let meta = meta?;
+    let pross_rescue_mutations = pross_outcome.proposals().to_vec();
+    let pross_rescue_source = (!pross_rescue_mutations.is_empty())
+        .then_some(meta.pross_rescue_source)
+        .flatten();
     Some(ConstructRescueReportDto {
-        pross_rescue_mutations: pross_outcome.proposals().to_vec(),
+        pross_rescue_mutations,
+        pross_rescue_source,
         serp_patches: serp_outcome.proposals().to_vec(),
         rescue_note: meta.rescue_note.clone(),
     })

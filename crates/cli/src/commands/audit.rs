@@ -1,6 +1,6 @@
 //! Pre-Flight Construct Viability, Hoisted Batch Leaderboard, and In-Silico DMS CLI Handlers.
 
-use super::open_vault_service;
+use super::open_vault_service_with_mpnn;
 use pvault_audit::{
     ChainViabilityDto, ConstructAuditQuery, ConstructAuditReportDto, VaultAuditExt,
 };
@@ -11,8 +11,10 @@ use pvault_query::service::VaultService;
 pub(crate) fn cmd_audit(
     args: &crate::AuditArgs,
     explicit_p3d: Option<&std::path::Path>,
+    explicit_mpnn_dir: Option<&std::path::Path>,
 ) -> anyhow::Result<()> {
-    let (resolved_cid, report, val) = build_cli_audit_report_and_json(args, explicit_p3d)?;
+    let (resolved_cid, report, val) =
+        build_cli_audit_report_and_json(args, explicit_p3d, explicit_mpnn_dir)?;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&val)?);
         return Ok(());
@@ -24,6 +26,7 @@ pub(crate) fn cmd_audit(
 pub(super) fn build_cli_audit_report_and_json(
     args: &crate::AuditArgs,
     explicit_p3d: Option<&std::path::Path>,
+    explicit_mpnn_dir: Option<&std::path::Path>,
 ) -> anyhow::Result<(Option<u32>, ConstructAuditReportDto, serde_json::Value)> {
     use pvault_query::reader::{
         MAX_DMS_WINDOW_COLS, parse_batch_fasta_constructs, parse_dms_window_spec,
@@ -40,7 +43,7 @@ pub(super) fn build_cli_audit_report_and_json(
         args.top_k
     );
 
-    let service = open_vault_service(&args.vault, explicit_p3d)?;
+    let service = open_vault_service_with_mpnn(&args.vault, explicit_p3d, explicit_mpnn_dir)?;
     let vault_label = args.vault.display().to_string();
     let raw_fasta_or_seq = resolve_cli_audit_fasta_or_seq(args)?;
     let batch_seqs = match args.batch_fasta.as_deref() {
@@ -523,9 +526,15 @@ fn append_batch_and_dms_audit_text(
                     format!(" [{}]", mutational_effect_label(cls))
                 })
             };
+            let mpnn_clause = row
+                .mpnn_3d_delta_e
+                .map_or_else(String::new, |v| format!(", mpnn_3d={v:+.3}"));
+            let src_clause = row
+                .fitness_source
+                .map_or_else(String::new, |s| format!(", src={}", s.as_str()));
             let _ = writeln!(
                 out,
-                "    #{:<3} {:<24} score={:+.3}{class_clause} (indep={:+.3}, epistatic={:+.3}, muts={}, ultra_viol={}, top_defect={})",
+                "    #{:<3} {:<24} score={:+.3}{class_clause} (indep={:+.3}, epistatic={:+.3}{mpnn_clause}{src_clause}, muts={}, ultra_viol={}, top_defect={})",
                 row.rank,
                 row.construct_label,
                 row.composite_score,
@@ -635,9 +644,15 @@ fn append_chain_fitness_and_epistasis_text(out: &mut String, ch: &ChainViability
             || format!(", ref_id={:.1}%", fit.reference_pct_id),
             |acc| format!(", ref={acc} ({:.1}% id)", fit.reference_pct_id),
         );
+        let mpnn_clause = fit
+            .mpnn_3d_delta_e
+            .map_or_else(String::new, |v| format!(", ΔE_mpnn_3d = {v:+.2}"));
+        let src_clause = fit
+            .fitness_source
+            .map_or_else(String::new, |s| format!(", source = {}", s.as_str()));
         let _ = writeln!(
             out,
-            "  Single Construct Fitness: ΔE_total = {:+.2} (ΔE_indep = {:+.2}, ΔE_epistatic = {:+.2}, muts = {}, effect = {effect}{ref_clause})",
+            "  Single Construct Fitness: ΔE_total = {:+.2} (ΔE_indep = {:+.2}, ΔE_epistatic = {:+.2}{mpnn_clause}, muts = {}, effect = {effect}{src_clause}{ref_clause})",
             fit.delta_e_total, fit.delta_e_indep, fit.delta_e_epistatic, fit.mutated_positions,
         );
     }
@@ -881,10 +896,17 @@ fn append_dms_window_text(
         }
         _ => String::new(),
     };
+    let mask_clause = dms
+        .locked_columns_hex
+        .as_deref()
+        .map_or_else(String::new, |hex| format!(" (mask={hex})"));
+    let src_suffix = dms
+        .fitness_source
+        .map_or_else(String::new, |s| format!(", source={}", s.as_str()));
     let _ = writeln!(
         out,
-        "  Windowed In-Silico DMS [{span_start}..={span_end}] (frame={frame}{cols_suffix}): mutable_cols={}, locked_cols={} (mask={})",
-        dms.mutable_columns_count, dms.locked_columns_count, dms.locked_columns_hex,
+        "  Windowed In-Silico DMS [{span_start}..={span_end}] (frame={frame}{cols_suffix}{src_suffix}): mutable_cols={}, locked_cols={}{mask_clause}",
+        dms.mutable_columns_count, dms.locked_columns_count,
     );
     if !dms.top_single_mutants.is_empty() {
         let _ = writeln!(
@@ -953,22 +975,26 @@ fn append_construct_rescue_text(
         let _ = writeln!(out, "  Wet-Lab Construct Rescue (E16/E18/E19):");
     }
     if !rescue.pross_rescue_mutations.is_empty() {
+        let src_clause = rescue
+            .pross_rescue_source
+            .map_or_else(String::new, |s| format!(" [{}]", s.as_str()));
         let _ = writeln!(
             out,
-            "    PROSS Surface Rescue Mutations ({}):",
+            "    PROSS Surface Rescue Mutations ({}){src_clause}:",
             rescue.pross_rescue_mutations.len()
         );
         for m in &rescue.pross_rescue_mutations {
+            let msa_clause = match (m.homolog_freq_pct, m.pssm_log2_odds) {
+                (Some(freq), Some(odds)) => format!(", freq={freq}%, log2_odds={odds:+.2}"),
+                _ => String::new(),
+            };
+            let mpnn_clause = m
+                .mpnn_ddg_log_odds
+                .map_or_else(String::new, |ddg| format!(", mpnn_ddg={ddg:+.2}"));
             let _ = writeln!(
                 out,
-                "      {}{}{} (SAP={:.2}, dSAP={:+.2}, freq={}%, log2_odds={:+.2})",
-                m.wt_aa,
-                m.position_1based,
-                m.target_aa,
-                m.wt_sap_8a,
-                m.predicted_delta_sap_8a,
-                m.homolog_freq_pct,
-                m.pssm_log2_odds,
+                "      {}{}{} (SAP={:.2}, dSAP={:+.2}{msa_clause}{mpnn_clause})",
+                m.wt_aa, m.position_1based, m.target_aa, m.wt_sap_8a, m.predicted_delta_sap_8a,
             );
         }
     }
@@ -1251,7 +1277,7 @@ mod tests {
         args_conflict.vault = vault_path;
         args_conflict.cluster_id = Some(0);
         args_conflict.family = Some("PF00001.1".to_owned());
-        let err = build_cli_audit_report_and_json(&args_conflict, None)
+        let err = build_cli_audit_report_and_json(&args_conflict, None, None)
             .expect_err("CLI audit must reject conflicting --cluster-id and --family");
         assert_eq!(
             err.to_string(),
@@ -1261,7 +1287,7 @@ mod tests {
         for bad_top_k in [0usize, 65usize] {
             let mut args_bad_topk = make_minimal_audit_args();
             args_bad_topk.top_k = bad_top_k;
-            let err_topk = build_cli_audit_report_and_json(&args_bad_topk, None)
+            let err_topk = build_cli_audit_report_and_json(&args_bad_topk, None, None)
                 .expect_err("out-of-range --top-k must fail closed");
             assert!(
                 err_topk.to_string().contains("--top-k must be in 1..=64"),

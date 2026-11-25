@@ -263,6 +263,7 @@ fn run_wave1b_chain_diags(
         quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
         post_sp_cys_count,
         clade_outcome: &clade_outcome,
+        mpnn_3d_fitness_outcome: None,
         pross_outcome: &pross_outcome,
         serp_outcome: &serp_outcome,
         surface_cys_eval: &surface_cys_eval,
@@ -1262,6 +1263,7 @@ fn wave1b_req5_unmodeled_cys_handshake_parity_and_rescue_none_needed() {
     ch_resc.construct_rescue = Some(ConstructRescueReportDto {
         pross_rescue_mutations: Vec::new(),
         serp_patches: Vec::new(),
+        pross_rescue_source: None,
         rescue_note: None,
     });
     let d_resc = run_wave1b_default_diags(

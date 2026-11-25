@@ -45,10 +45,10 @@ pub use self::dto::{
     MAX_REPORTED_HOTSPOTS, MAX_REPORTED_PROSS_MUTATIONS, MAX_REPORTED_SERP_PATCHES,
     MSA_METAL_CONSERVATION_MIN_COL_MEFF, MSA_METAL_CONSERVATION_MIN_COL_OCC,
     MSA_METAL_CONSERVATION_MIN_FREQ, MSA_METAL_CONSERVATION_MIN_NEFF, MsaMetalLigandConservation,
-    PerResidue3dQuality, ProssRescueMutationDto, ResidueEvolutionaryPrior, ResidueSpatialHotspot,
-    SAP_8A_PATCH_THRESHOLD, SERP_MAX_EXP_BFACTOR_Z, SERP_MAX_EXP_HALF_BFACTOR, SERP_MIN_PLDDT,
-    SURFACE_LIABILITY_HSE_UP_MAX, SerpPatchDto, SpatialConservationSummaryDto,
-    SpatialConservationTier, compute_experimental_bfactor_z_scores,
+    PerResidue3dQuality, ProssRescueMutationDto, ProssRescueSource, ResidueEvolutionaryPrior,
+    ResidueSpatialHotspot, SAP_8A_PATCH_THRESHOLD, SERP_MAX_EXP_BFACTOR_Z,
+    SERP_MAX_EXP_HALF_BFACTOR, SERP_MIN_PLDDT, SURFACE_LIABILITY_HSE_UP_MAX, SerpPatchDto,
+    SpatialConservationSummaryDto, SpatialConservationTier, compute_experimental_bfactor_z_scores,
 };
 pub use self::exposure::{
     DsspResidueContext, compute_outward_sidechain_unit_vector,
@@ -70,10 +70,14 @@ pub use self::interchain_disulfide::{
     InterchainDisulfideChainInput, mark_interchain_3d_disulfide_pair,
 };
 pub use self::rescue::{
-    ProssBackboneFilter, detect_serp_crystallization_patches,
+    PROSS_MPNN_MODE_A_MIN_DDG_NATS, PROSS_MPNN_MODE_B_MIN_DDG_NATS,
+    PROSS_MPNN_MODE_B_PARTIAL_MSA_MAX_ENTROPY_BITS, PROSS_MPNN_MODE_B_PARTIAL_MSA_MIN_NEFF,
+    PROSS_MPNN_MODE_B_PARTIAL_MSA_MIN_OCC, ProssBackboneFilter, ProssMpnnGuidance,
+    ProssRescueOptions, detect_serp_crystallization_patches,
     detect_serp_crystallization_patches_scored, detect_serp_crystallization_patches_with_gaps,
     is_positive_phi_glycine, propose_pross_surface_rescue, propose_pross_surface_rescue_ranked,
-    propose_pross_surface_rescue_ranked_with_filter, propose_pross_surface_rescue_with_filter,
+    propose_pross_surface_rescue_ranked_with_filter,
+    propose_pross_surface_rescue_ranked_with_options, propose_pross_surface_rescue_with_filter,
 };
 pub use self::sap_electrostatics::{
     SapGlobularStatus, SurfaceSapProfile, compute_surface_sap_profile,

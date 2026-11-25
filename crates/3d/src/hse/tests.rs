@@ -232,8 +232,9 @@ fn test_e16_pross_surface_rescue_guards() {
         assert_eq!(m.wt_aa, 'I');
         assert_eq!(m.target_aa, 'E');
         assert!(m.predicted_delta_sap_8a <= -0.15);
-        assert!(m.pssm_log2_odds >= 0.0);
-        assert!(m.homolog_freq_pct >= 5);
+        assert!(m.pssm_log2_odds.is_some_and(|v| v >= 0.0));
+        assert!(m.homolog_freq_pct.is_some_and(|v| v >= 5));
+        assert!(m.mpnn_ddg_log_odds.is_none());
     }
 }
 
@@ -1604,4 +1605,121 @@ fn hse_ref_segment_rebased_excludes_foreign_fusion_atoms_and_guards_empty_target
     assert!(empty_sum.morans_i_8a.is_none());
     assert!(empty_sum.top_surface_hotspots.is_empty());
     assert!(empty_sum.exposed_free_cysteines.is_empty());
+}
+
+fn make_mpnn_test_spot(idx: u16, hse_up: u8, sap_8a: f32) -> ResidueSpatialHotspot {
+    ResidueSpatialHotspot {
+        residue_idx: idx,
+        hse_up,
+        hse_down: 6,
+        coord_8a: 6,
+        coord_10a: 12,
+        shannon_entropy_bits: 1.5,
+        contact_entropy_8a: 1.5,
+        quadrant: HotspotQuadrant::SurfaceMutable,
+        sap_8a,
+        cys_redox_state: None,
+    }
+}
+
+#[test]
+fn test_pross_dual_mode_soluble_mpnn_mode_a_clash_veto() {
+    let spots = vec![make_mpnn_test_spot(0, 4, 1.10)];
+    let mut p0 = ResidueEvolutionaryPrior {
+        construct_pos: pvault_core::types::ConstructPos1::try_from_usize(10),
+        wt_residue: Residue::L,
+        aa_log2_odds: [-2.0; 20],
+        aa_freq_pct: [0; 20],
+        shannon_entropy_bits: 1.8,
+        occupancy: 0.90,
+        is_protected_site: false,
+        has_msa_coverage: true,
+    };
+    p0.aa_log2_odds[Residue::E.as_usize()] = 1.50;
+    p0.aa_freq_pct[Residue::E.as_usize()] = 30;
+    p0.aa_log2_odds[Residue::K.as_usize()] = 1.00;
+    p0.aa_freq_pct[Residue::K.as_usize()] = 20;
+
+    // Mode A: MPNN vetoes Glu (-0.40 < 0.0) and favors Lys (+0.90 >= 0.0)
+    let mut ddg = vec![[-1.0_f32; 20]; 1];
+    ddg[0][Residue::E.as_usize()] = -0.40;
+    ddg[0][Residue::K.as_usize()] = 0.90;
+    let mode_a = propose_pross_surface_rescue_ranked_with_options(
+        &spots,
+        &[p0],
+        ProssRescueOptions {
+            backbone_filter: ProssBackboneFilter::Unconstrained,
+            quality_track: PerResidue3dQuality::Unannotated,
+            mpnn_guidance: Some(ProssMpnnGuidance::MsaPlusMpnn { ddg_log_odds: &ddg }),
+        },
+    );
+    assert_eq!(mode_a.len(), 1);
+    assert_eq!(mode_a[0].target_aa, 'K');
+    assert_eq!(mode_a[0].pssm_log2_odds, Some(1.0));
+    assert_eq!(mode_a[0].homolog_freq_pct, Some(20));
+    assert_eq!(mode_a[0].mpnn_ddg_log_odds, Some(0.9));
+}
+
+#[test]
+fn test_pross_dual_mode_soluble_mpnn_mode_b_guards() {
+    let spots = vec![
+        make_mpnn_test_spot(0, 4, 1.10),  // Mode B eligible
+        make_mpnn_test_spot(1, 4, 1.10),  // Mode B low pLDDT -> vetoed
+        make_mpnn_test_spot(2, 4, 1.10),  // Mode B partial-MSA ultraconserved -> vetoed
+        make_mpnn_test_spot(3, 14, 1.10), // Buried HSE > 12 -> vetoed
+    ];
+    let orphan_priors = vec![
+        ResidueEvolutionaryPrior {
+            construct_pos: pvault_core::types::ConstructPos1::try_from_usize(10),
+            wt_residue: Residue::L,
+            has_msa_coverage: false,
+            ..ResidueEvolutionaryPrior::default()
+        },
+        ResidueEvolutionaryPrior {
+            construct_pos: pvault_core::types::ConstructPos1::try_from_usize(11),
+            wt_residue: Residue::L,
+            has_msa_coverage: false,
+            ..ResidueEvolutionaryPrior::default()
+        },
+        ResidueEvolutionaryPrior {
+            construct_pos: pvault_core::types::ConstructPos1::try_from_usize(12),
+            wt_residue: Residue::L,
+            has_msa_coverage: true,
+            occupancy: 0.80,
+            shannon_entropy_bits: 0.30,
+            ..ResidueEvolutionaryPrior::default()
+        },
+        ResidueEvolutionaryPrior {
+            construct_pos: pvault_core::types::ConstructPos1::try_from_usize(13),
+            wt_residue: Residue::L,
+            has_msa_coverage: false,
+            ..ResidueEvolutionaryPrior::default()
+        },
+    ];
+    let mut ddg = vec![[-1.0_f32; 20]; 4];
+    ddg[0][Residue::E.as_usize()] = 1.20; // >= +1.00
+    ddg[0][Residue::K.as_usize()] = 0.80; // < +1.00
+    ddg[1][Residue::E.as_usize()] = 1.20; // vetoed by pLDDT = 65 < 70
+    ddg[2][Residue::E.as_usize()] = 1.20; // vetoed by partial MSA entropy 0.30 <= 0.50 at Neff = 12
+    ddg[3][Residue::E.as_usize()] = 1.20; // vetoed by HSE = 14 > 12
+    let plddt = [85u8, 65, 90, 90];
+    let mode_b = propose_pross_surface_rescue_ranked_with_options(
+        &spots,
+        &orphan_priors,
+        ProssRescueOptions {
+            backbone_filter: ProssBackboneFilter::Unconstrained,
+            quality_track: PerResidue3dQuality::PredictedPlddt(&plddt),
+            mpnn_guidance: Some(ProssMpnnGuidance::Mpnn3dOnly {
+                ddg_log_odds: &ddg,
+                clade_neff: 12.0,
+            }),
+        },
+    );
+    assert_eq!(mode_b.len(), 1);
+    assert_eq!(mode_b[0].position_1based.get(), 10);
+    assert_eq!(mode_b[0].target_aa, 'E');
+    assert!(mode_b[0].pssm_log2_odds.is_none());
+    assert!(mode_b[0].homolog_freq_pct.is_none());
+    assert!(mode_b[0].shannon_entropy_bits.is_none());
+    assert_eq!(mode_b[0].mpnn_ddg_log_odds, Some(1.2));
 }
