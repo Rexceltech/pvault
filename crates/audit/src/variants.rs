@@ -395,7 +395,27 @@ fn append_cropped_core_variant(
             .filter(|c| base.mature_biophys_span.contains(c.residue_1based))
             .count()
     });
-    let rationale = if base.preserves_native_sp {
+    let retains_membrane_tm = ctx.intent == ConstructCompartmentIntent::Membrane
+        && ctx.soluble_core_crop.contains_transmembrane_helix();
+    let rationale = if retains_membrane_tm && base.preserves_native_sp {
+        let sp_end = ctx
+            .soluble_core_crop
+            .signal_peptide_cleavage_pos
+            .map_or(0, ConstructPos1::get);
+        format!(
+            "Retains native N-terminal signal peptide (1..={sp_end}) and transmembrane helix/helices while truncating disordered terminal tail(s) to cloneable membrane core {}..={} (mature core {}..={}).",
+            base.span.start_1based(),
+            base.span.end_1based(),
+            base.mature_biophys_span.start_1based(),
+            base.mature_biophys_span.end_1based(),
+        )
+    } else if retains_membrane_tm {
+        format!(
+            "Truncates disordered terminal tail(s) to structured membrane core {}..={} while keeping transmembrane helices intact.",
+            base.span.start_1based(),
+            base.span.end_1based()
+        )
+    } else if base.preserves_native_sp {
         let sp_end = ctx
             .soluble_core_crop
             .signal_peptide_cleavage_pos
@@ -406,14 +426,6 @@ fn append_cropped_core_variant(
             base.span.end_1based(),
             base.mature_biophys_span.start_1based(),
             base.mature_biophys_span.end_1based(),
-        )
-    } else if ctx.intent == ConstructCompartmentIntent::Membrane
-        && ctx.soluble_core_crop.contains_transmembrane_helix()
-    {
-        format!(
-            "Truncates disordered terminal tail(s) to structured membrane core {}..={} while keeping transmembrane helices intact.",
-            base.span.start_1based(),
-            base.span.end_1based()
         )
     } else {
         format!(
@@ -426,9 +438,7 @@ fn append_cropped_core_variant(
         header: ctx.header,
         wt_gravy,
         variant_id: "wt_cropped_core",
-        label: if ctx.intent == ConstructCompartmentIntent::Membrane
-            && ctx.soluble_core_crop.contains_transmembrane_helix()
-        {
+        label: if retains_membrane_tm {
             "Membrane Core Crop"
         } else {
             "Soluble Core Crop"
@@ -694,6 +704,45 @@ fn is_serp_patch_within_span(
     parsed_any
 }
 
+/// Window-level Trevino–Derewenda (2007) mean `SAP-8Å` hydrophobicity threshold matching
+/// `pvault_3d::hse::rescue::evaluate_serp_window` and `coherence.rs` Rule 12 (`mean_sap >= 0.65`).
+const TREVINO_GUARD_MEAN_SAP_THRESHOLD: f32 = 0.65;
+
+#[inline]
+const fn is_trevino_forbidden_mutation(wt: Residue, alt: Residue) -> bool {
+    matches!(wt, Residue::E) || (matches!(wt, Residue::K | Residue::Q) && matches!(alt, Residue::A))
+}
+
+/// Validates two-regime Trevino–Derewenda (2007) compliance (`INV-S3A-TREVINO-3`, lockstep with
+/// `coherence.rs` Rule 12 `SerpVariantIgnoresTrevinoGuard`):
+/// - Fails closed on non-finite `mean_sap_8a` or hydrophobic windows (`mean_sap_8a >= 0.65`)
+///   lacking `trevino_solubility_guarded == true`.
+/// - Under the guarded regime (`mean_sap_8a >= 0.65 || trevino_solubility_guarded`), forbids any
+///   `E -> *` mutation or `K/Q -> A` substitution (permitting polar `K -> S` / `Q -> T`).
+/// - Under the hydrophilic unguarded regime (`mean_sap_8a < 0.65 && !trevino_solubility_guarded`),
+///   permits canonical Derewenda `K/E/Q -> A` substitutions.
+fn is_serp_patch_trevino_compliant(patch: &pvault_3d::SerpPatchDto) -> bool {
+    if !patch.mean_sap_8a.is_finite() {
+        return false;
+    }
+    let window_hydrophobic = patch.mean_sap_8a >= TREVINO_GUARD_MEAN_SAP_THRESHOLD;
+    if window_hydrophobic && !patch.trevino_solubility_guarded {
+        return false;
+    }
+    let guarded_regime = window_hydrophobic || patch.trevino_solubility_guarded;
+    let mut parsed_any = false;
+    for token in &patch.suggested_substitutions {
+        let Some((wt, _, alt)) = parse_serp_sub_token(token) else {
+            return false;
+        };
+        if guarded_regime && is_trevino_forbidden_mutation(wt, alt) {
+            return false;
+        }
+        parsed_any = true;
+    }
+    parsed_any
+}
+
 fn append_serp_variant(
     ctx: &ProssSerpVariantCtx<'_>,
     patches: &[pvault_3d::SerpPatchDto],
@@ -702,7 +751,10 @@ fn append_serp_variant(
     let base = ctx.base;
     let in_core_patches: Vec<pvault_3d::SerpPatchDto> = patches
         .iter()
-        .filter(|p| is_serp_patch_within_span(p, base.mature_biophys_span))
+        .filter(|p| {
+            is_serp_patch_within_span(p, base.mature_biophys_span)
+                && is_serp_patch_trevino_compliant(p)
+        })
         .cloned()
         .collect();
     if in_core_patches.is_empty() {
@@ -902,5 +954,65 @@ fn build_synthesized_variant_entry(spec: VariantEntrySpec<'_>) -> SynthesizedCon
             .unwrap_or(u8::MAX),
         sequence: Some(sequence),
         fasta_snippet: Some(fasta_snippet),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn serp_patch(
+        mean_sap_8a: f32,
+        trevino_solubility_guarded: bool,
+        subs: &[&str],
+    ) -> pvault_3d::SerpPatchDto {
+        pvault_3d::SerpPatchDto {
+            span: ConstructSpan1::from_raw_1based(10, 12).expect("span"),
+            motif: "KQE".to_owned(),
+            mean_hse_up: 4.0,
+            mean_sap_8a,
+            mean_shannon_entropy_bits: 2.0,
+            trevino_solubility_guarded,
+            suggested_substitutions: subs.iter().map(|s| (*s).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn two_regime_trevino_derewenda_compliance_matrix() {
+        // Hydrophilic unguarded patch permits canonical Derewenda K/E/Q -> A
+        assert!(is_serp_patch_trevino_compliant(&serp_patch(
+            0.35,
+            false,
+            &["K10A", "Q11A", "E12A"],
+        )));
+        // Guarded hydrophobic patch permits K->S / Q->T
+        assert!(is_serp_patch_trevino_compliant(&serp_patch(
+            0.78,
+            true,
+            &["K10S", "Q11T"],
+        )));
+        // Guarded patch rejecting E->A or K->A
+        assert!(!is_serp_patch_trevino_compliant(&serp_patch(
+            0.78,
+            true,
+            &["K10S", "E12A"],
+        )));
+        assert!(!is_serp_patch_trevino_compliant(&serp_patch(
+            0.40,
+            true,
+            &["K10A", "Q11T"],
+        )));
+        // Hydrophobic patch missing trevino_solubility_guarded flag fails closed
+        assert!(!is_serp_patch_trevino_compliant(&serp_patch(
+            0.65,
+            false,
+            &["K10S", "Q11T"],
+        )));
+        // Non-finite mean_sap_8a fails closed
+        assert!(!is_serp_patch_trevino_compliant(&serp_patch(
+            f32::NAN,
+            false,
+            &["K10A", "Q11A"],
+        )));
     }
 }
