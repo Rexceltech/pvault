@@ -131,14 +131,18 @@ impl SignalPeptideHmmPosterior {
     #[inline]
     #[must_use]
     pub fn p_cytosolic(&self) -> f32 {
+        if !self.p_sp.is_finite() || !self.p_tm1_anchor.is_finite() {
+            return 0.0;
+        }
         (1.0 - self.p_sp - self.p_tm1_anchor).clamp(0.0, 1.0)
     }
 
     /// Posterior probability $P(C \ge \text{pos}_1 \mid X)$ that 1-based residue `pos1` lies
     /// inside the cleaved N-terminal signal peptide (`1..=C`).
     ///
-    /// Returns `0.0` for `pos1 == 0` or `pos1 > 64`, equals `self.p_sp` at `pos1 == 1`, and is
-    /// monotonically non-increasing in `pos1` for `pos1 >= 1`.
+    /// Returns `0.0` for `pos1 == 0`, `pos1 > 64`, or any negative/non-finite `p_sp` or CDF entry;
+    /// equals `self.p_sp.min(1.0)` at `pos1 == 1` for valid posteriors and is monotonically
+    /// non-increasing in `pos1` for `pos1 >= 1`.
     #[inline]
     #[must_use]
     pub fn p_cleaved_before(&self, pos1: u16) -> f32 {
@@ -146,7 +150,11 @@ impl SignalPeptideHmmPosterior {
             return 0.0;
         }
         let cdf_prev = self.cleavage_cdf_prefix[usize::from(pos1 - 1)];
-        (self.p_sp - cdf_prev).clamp(0.0, self.p_sp)
+        if !self.p_sp.is_finite() || self.p_sp <= 0.0 || !cdf_prev.is_finite() {
+            return 0.0;
+        }
+        let p_sp_clamped = self.p_sp.min(1.0);
+        (p_sp_clamped - cdf_prev).clamp(0.0, p_sp_clamped)
     }
 }
 
@@ -673,5 +681,22 @@ mod tests {
                 );
             }
         }
+
+        // Corrupted/deserialized non-finite or negative posteriors must never panic or emit NaN/Inf
+        for bad_p in [f32::NAN, -0.1, f32::INFINITY, f32::NEG_INFINITY] {
+            let corrupt = SignalPeptideHmmPosterior {
+                p_sp: bad_p,
+                p_tm1_anchor: bad_p,
+                map_cleavage_pos: Some(20),
+                cleavage_cdf_prefix: [0.0; SIGNALP_HMM_MAX_CLEAVAGE_POS + 1],
+            };
+            assert_eq!(corrupt.p_cleaved_before(1), 0.0);
+            assert!(corrupt.p_cytosolic().is_finite());
+        }
+        let mut corrupt_cdf = full;
+        corrupt_cdf.cleavage_cdf_prefix[0] = f32::NAN;
+        assert_eq!(corrupt_cdf.p_cleaved_before(1), 0.0);
+        corrupt_cdf.cleavage_cdf_prefix[0] = f32::INFINITY;
+        assert_eq!(corrupt_cdf.p_cleaved_before(1), 0.0);
     }
 }

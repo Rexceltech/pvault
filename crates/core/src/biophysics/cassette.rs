@@ -1398,7 +1398,7 @@ pub(crate) fn scan_terminal_tag_only_bounds(
 ) -> TerminalTagOnlyBounds {
     let seq_len = residues.len();
     let anchor_base = usize::from(outer_sp_end.unwrap_or(0));
-    let n_scan_end = seq_len.min(TERMINAL_CASSETTE_SCAN_WINDOW);
+    let n_scan_end = seq_len.min(anchor_base.saturating_add(TERMINAL_CASSETTE_SCAN_WINDOW));
     let raw_n = collect_window_tag_candidates(residues, 0, n_scan_end, false);
     let n_tags = filter_anchored_n_tags(raw_n, anchor_base);
     let n_tag_end = n_tags
@@ -1709,5 +1709,40 @@ mod tests {
         let non_res: Vec<Residue> = non_str.bytes().filter_map(Residue::from_ascii).collect();
         let non_scan = scan_terminal_engineering_cassettes(&non_res, None);
         assert_eq!(non_scan.n_protease, ProteaseSiteStatus::None);
+    }
+
+    #[test]
+    fn long_sp_post_sp_tag_crossing_residue_64_stays_synced_across_cassette_and_tag_only_bounds() {
+        // 48-aa SP + 12-aa linker + His6 (residues 61..=66, crossing 64) + GGS + TEV + cargo
+        let sp48 = "MAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        assert_eq!(sp48.len(), 48);
+        let cargo = "DEKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDQLK";
+        let full = format!("{sp48}GSGSGSGSGSGSHHHHHHGGSENLYFQG{cargo}");
+        let res: Vec<Residue> = full.bytes().filter_map(Residue::from_ascii).collect();
+
+        let sp_end = Some(48u16);
+        let cassette = scan_terminal_engineering_cassettes(&res, sp_end);
+        let tag_only = scan_terminal_tag_only_bounds(&res, sp_end);
+
+        assert_eq!(cassette.detected_tags.len(), 1);
+        assert_eq!(
+            cassette.detected_tags[0].span,
+            ConstructSpan1::from_raw_1based(61, 66).unwrap()
+        );
+        assert!(
+            tag_only.n_tag_end >= 66,
+            "tag_only.n_tag_end ({}) must include His6 crossing residue 64",
+            tag_only.n_tag_end
+        );
+        let np = cassette
+            .n_protease
+            .cleavable()
+            .expect("post-SP TEV after His6 past residue 64");
+        assert!(
+            np.motif_start <= tag_only.n_tag_end.saturating_add(12),
+            "n_protease motif_start ({}) must stay anchored to tag_only.n_tag_end ({})",
+            np.motif_start,
+            tag_only.n_tag_end
+        );
     }
 }

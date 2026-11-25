@@ -129,12 +129,33 @@ pub struct EvidenceTerm {
     pub log_odds_delta: f32,
 }
 
+#[derive(Deserialize)]
+struct EvidenceTrailWire {
+    terms: [EvidenceTerm; MAX_EVIDENCE_TERMS],
+    len: u8,
+}
+
 /// Zero-heap-allocation fixed-capacity log-odds evidence trail (`<= 8` terms).
 #[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(try_from = "EvidenceTrailWire")]
 pub struct EvidenceTrail {
     terms: [EvidenceTerm; MAX_EVIDENCE_TERMS],
     len: u8,
+}
+
+impl TryFrom<EvidenceTrailWire> for EvidenceTrail {
+    type Error = &'static str;
+
+    fn try_from(wire: EvidenceTrailWire) -> Result<Self, Self::Error> {
+        if usize::from(wire.len) > MAX_EVIDENCE_TERMS {
+            return Err("EvidenceTrail len exceeds MAX_EVIDENCE_TERMS (8)");
+        }
+        Ok(Self {
+            terms: wire.terms,
+            len: wire.len,
+        })
+    }
 }
 
 impl Default for EvidenceTrail {
@@ -175,18 +196,23 @@ impl EvidenceTrail {
         }
     }
 
-    /// Borrowed slice of recorded evidence terms.
+    /// Borrowed slice of recorded evidence terms (bounded by [`MAX_EVIDENCE_TERMS`]).
     #[inline]
     #[must_use]
     pub fn as_slice(&self) -> &[EvidenceTerm] {
-        &self.terms[..usize::from(self.len)]
+        &self.terms[..self.len()]
     }
 
-    /// Exact number of recorded evidence terms.
+    /// Exact number of recorded evidence terms (bounded by [`MAX_EVIDENCE_TERMS`]).
     #[inline]
     #[must_use]
     pub const fn len(&self) -> usize {
-        self.len as usize
+        let n = self.len as usize;
+        if n > MAX_EVIDENCE_TERMS {
+            MAX_EVIDENCE_TERMS
+        } else {
+            n
+        }
     }
 
     /// Returns `true` iff no evidence terms were recorded.
@@ -1703,5 +1729,29 @@ mod tests {
             assert_eq!(nan_prior.tier, BayesianDecisionTier::ConfidentNegative);
             assert!(nan_prior.p_cofactor <= 0.10);
         }
+    }
+
+    #[test]
+    fn evidence_trail_rejects_oversized_wire_len_and_bounds_slice_access() {
+        let mut trail = EvidenceTrail::new();
+        trail.push(EvidenceTermKind::Prior, -2.0);
+        let json = serde_json::to_string(&trail).expect("serialize EvidenceTrail");
+        let rt: EvidenceTrail = serde_json::from_str(&json).expect("deserialize valid trail");
+        assert_eq!(rt, trail);
+
+        let bad_json = json.replace("\"len\":1", "\"len\":255");
+        assert!(
+            serde_json::from_str::<EvidenceTrail>(&bad_json).is_err(),
+            "deserializing len > MAX_EVIDENCE_TERMS must fail cleanly"
+        );
+
+        // Defense-in-depth: even if mutated in-crate past capacity, len()/as_slice()/sum_log_odds() never panic
+        let corrupt = EvidenceTrail {
+            terms: trail.terms,
+            len: 255,
+        };
+        assert_eq!(corrupt.len(), MAX_EVIDENCE_TERMS);
+        assert_eq!(corrupt.as_slice().len(), MAX_EVIDENCE_TERMS);
+        assert!((corrupt.sum_log_odds() - (-2.0)).abs() <= 1e-6);
     }
 }
