@@ -2174,10 +2174,16 @@ fn append_poly_gln_amyloid_diagnostic(
         return;
     };
     let run_len = span.len_u16();
-    let rem = if policy.effective_host.is_ecoli() {
-        "Truncate or interrupt the poly-Q tract below 36 residues, or express fused to an N-terminal solubilizing chaperone (His6-MBP / His6-SUMO) for biochemical assays."
-    } else {
-        "Truncate or interrupt the poly-Q tract below 36 residues, or express fused to a host-compatible solubility carrier (e.g., GFP/HaloTag or GST fusion) for biochemical assays."
+    let rem = match (policy.intent, policy.effective_host) {
+        (ConstructCompartmentIntent::Cytosolic, EffectiveExpressionHost::EColi) => {
+            "Truncate or interrupt the poly-Q tract below 36 residues, or express fused to an N-terminal solubilizing chaperone (His6-MBP / His6-SUMO) for biochemical assays."
+        }
+        (ConstructCompartmentIntent::Secreted, EffectiveExpressionHost::EColi) => {
+            "Truncate or interrupt the poly-Q tract below 36 residues, or fuse to a periplasmic solubility carrier (MBP / DsbC periplasmic fusion) for biochemical assays."
+        }
+        _ => {
+            "Truncate or interrupt the poly-Q tract below 36 residues, or express fused to a host-compatible solubility carrier (e.g., GFP/HaloTag or GST fusion) for biochemical assays."
+        }
     };
     out.push(
         ConstructDiagnosticItemDto::for_chain(

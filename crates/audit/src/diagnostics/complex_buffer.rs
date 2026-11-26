@@ -8,12 +8,12 @@ pub(crate) use super::one_d_and_topology::reconcile_chain_isoelectric_cross_refs
 use crate::chain_eval::ComplexStoichiometryKind;
 use crate::dto::{ChainViabilityDto, ConstructDiagnosticItemDto};
 use pvault_core::biophysics::{
-    ComplexPhWindowEvaluation, ComplexSubunitTitrationInput, ConstructDiagnosticCategory,
-    ConstructDiagnosticSeverity, ISOELECTRIC_CRASH_ABS_Z_FLOOR, ISOELECTRIC_CRASH_PI_MARGIN,
-    IsoelectricBufferAuditDto, MIN_NARROW_SAFE_PH_WINDOW_POINTS, MIN_SAFE_PH_WINDOW_POINTS,
-    PH_GRID_IDX_HEPES_74, PH_GRID_POINTS, evaluate_complex_colysis_ph_window,
-    evaluate_complex_narrow_colysis_ph_window, interpolate_charge_curve_at_grid, ph_at_grid_index,
-    recommend_goods_buffer_for_ph,
+    ComplexPhWindowEvaluation, ComplexSubunitTitrationInput, ConstructCompartmentIntent,
+    ConstructDiagnosticCategory, ConstructDiagnosticSeverity, EffectiveExpressionHost,
+    ISOELECTRIC_CRASH_ABS_Z_FLOOR, ISOELECTRIC_CRASH_PI_MARGIN, IsoelectricBufferAuditDto,
+    MIN_NARROW_SAFE_PH_WINDOW_POINTS, MIN_SAFE_PH_WINDOW_POINTS, PH_GRID_IDX_HEPES_74,
+    PH_GRID_POINTS, evaluate_complex_colysis_ph_window, evaluate_complex_narrow_colysis_ph_window,
+    interpolate_charge_curve_at_grid, ph_at_grid_index, recommend_goods_buffer_for_ph,
 };
 
 /// Closed concrete co-lysis pH buffer directive carrying exact safe pH window parameters from
@@ -225,10 +225,19 @@ fn build_no_joint_safe_window_diagnostic(
     };
     let (message, remediation) = match stoichiometry {
         ComplexStoichiometryKind::Homomer | ComplexStoichiometryKind::Monomer => {
-            let carrier_hint = if policy.runs_ecoli_protein_sol() {
-                "or fuse a charged solubility tag (His6-SUMO / His6-MBP) to shift the monomer pI."
-            } else {
-                "or fuse a host-compatible charged solubility carrier (e.g., acidic/basic terminal tag or Fc/HSA carrier for secreted constructs) to shift the monomer pI."
+            let carrier_hint = match (policy.intent, policy.effective_host) {
+                (ConstructCompartmentIntent::Cytosolic, EffectiveExpressionHost::EColi) => {
+                    "or fuse a charged solubility tag (His6-SUMO / His6-MBP) to shift the monomer pI."
+                }
+                (ConstructCompartmentIntent::Secreted, EffectiveExpressionHost::EColi) => {
+                    "or fuse a periplasmic solubility carrier (e.g., MBP/DsbC periplasmic fusion or charged terminal tag) to shift the monomer pI."
+                }
+                (ConstructCompartmentIntent::Secreted, _) => {
+                    "or fuse a host-compatible charged secretory carrier (e.g., acidic/basic terminal tag or Fc/HSA carrier) to shift the monomer pI."
+                }
+                _ => {
+                    "or fuse a host-compatible charged solubility carrier (e.g., acidic/basic terminal tag) to shift the monomer pI."
+                }
             };
             (
                 format!(

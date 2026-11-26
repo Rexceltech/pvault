@@ -1557,8 +1557,16 @@ fn check_dangling_pass_code_references(
     }
 }
 
-const ECOLI_FORBIDDEN_MAMMALIAN_TOKENS: [&str; 5] =
-    ["igk", "human serum albumin", "hek293", "cho", "gnti-"];
+const ECOLI_FORBIDDEN_MAMMALIAN_TOKENS: [&str; 8] = [
+    "igk",
+    "cd33",
+    "fc/hsa",
+    "hsa",
+    "human serum albumin",
+    "hek293",
+    "cho",
+    "gnti-",
+];
 
 const NON_ECOLI_FORBIDDEN_PROKARYOTIC_TOKENS: [&str; 8] = [
     "his6-mbp",
@@ -1573,7 +1581,7 @@ const NON_ECOLI_FORBIDDEN_PROKARYOTIC_TOKENS: [&str; 8] = [
 
 fn find_forbidden_token<'a>(text: &str, tokens: &[&'a str]) -> Option<&'a str> {
     tokens.iter().copied().find(|&tok| {
-        if tok == "cho" || tok == "igk" {
+        if matches!(tok, "cho" | "igk" | "cd33" | "hsa") {
             contains_ascii_word_ci(text, tok)
         } else {
             contains_ascii_ci(text, tok)

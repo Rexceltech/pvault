@@ -462,3 +462,89 @@ fn rm144_coherence_rules_20_21_22_negative_tripwires() {
             .any(|v| v.kind == CoherenceViolationKind::HostMismatchedNDegron)
     );
 }
+
+#[test]
+fn rm144_ecoli_periplasmic_homomer_buffer_polyq_and_rule20_carrier_tripwires() {
+    let (_tmp, svc, _) = build_polymorphic_audit_test_service();
+
+    // 1. EColi x Secreted homomer COMPLEX_BUFFER_PH_CONFLICT uses periplasmic MBP/DsbC, never Fc/HSA or His6-SUMO
+    let acidic_res = parse_seq(&"MDEEEEDDDDEEEEDDDDAAAALLLLIIIIVVVVKKK".repeat(2));
+    let mut ch1 = make_minimal_chain_dto(&acidic_res);
+    ch1.protein_sol_score = None;
+    let mut ch2 = ch1.clone();
+    ch2.chain_id = 2;
+    ch2.header = "H2".to_owned();
+    ch2.identical_to_chain_id = Some(1);
+    let mut diags_ec_sec = Vec::new();
+    let mut post_ec_sec = Vec::new();
+    crate::diagnostics::complex_buffer::evaluate_complex_colysis_ph_diagnostics_with_policy(
+        &[ch1, ch2],
+        crate::chain_eval::ComplexStoichiometryKind::Homomer,
+        AuditPolicyContext::new(
+            ConstructCompartmentIntent::Secreted,
+            ExpressionHost::EColi,
+            false,
+            false,
+        ),
+        &mut diags_ec_sec,
+        &mut post_ec_sec,
+    );
+    for d in &diags_ec_sec {
+        let text = format!("{} {}", d.message, d.remediation.as_deref().unwrap_or(""));
+        assert!(
+            !text.contains("Fc/HSA") && !text.contains("His6-SUMO") && !text.contains("His6-MBP")
+        );
+        if d.code == AuditDiagnosticCode::ComplexBufferPhConflict {
+            assert!(
+                text.contains("MBP/DsbC"),
+                "Expected periplasmic MBP/DsbC hint: {text}"
+            );
+        }
+    }
+
+    // 2. EColi x Secreted POLY_GLN_AMYLOID_RISK uses periplasmic MBP/DsbC, never cytosolic His6-SUMO
+    let polyq_fasta = format!(">polyq_peri\nMDEKTAYIAK{}DEKTAYIAKQRQISFVK", "Q".repeat(40));
+    let mut q_pq = ConstructAuditQuery::new(&polyq_fasta);
+    q_pq.intent = ConstructCompartmentIntent::Secreted;
+    q_pq.host = ExpressionHost::EColi;
+    let rep_pq = svc.audit_construct(&q_pq).expect("ecoli secreted polyq");
+    let pq_diag = rep_pq
+        .all_diagnostics()
+        .into_iter()
+        .find(|d| d.code == AuditDiagnosticCode::PolyGlnAmyloidRisk)
+        .expect("POLY_GLN_AMYLOID_RISK");
+    let pq_rem = pq_diag.remediation.as_deref().unwrap_or("");
+    assert!(pq_rem.contains("periplasmic") && pq_rem.contains("MBP / DsbC"));
+    assert!(!pq_rem.contains("His6-SUMO") && !pq_rem.contains("His6-MBP"));
+    assert!(check_report_coherence(&rep_pq).is_empty());
+
+    // 3. Rule 20 negative tripwire catches Fc/HSA and CD33 leaks under EColi
+    let rep_fc_cd33 = ConstructAuditReportDto {
+        intent: ConstructCompartmentIntent::Secreted,
+        host: ExpressionHost::EColi,
+        issues: vec![
+            mk_issue(
+                AuditIssueSeverity::Warning,
+                ConstructDiagnosticCategory::BufferAndIsoelectric,
+                AuditDiagnosticCode::ComplexBufferPhConflict,
+                "Buffer conflict",
+                Some("Fuse an Fc/HSA carrier to shift monomer pI."),
+            ),
+            mk_issue(
+                AuditIssueSeverity::Warning,
+                ConstructDiagnosticCategory::CleavageAndTermini,
+                AuditDiagnosticCode::MissingSignalPeptideInSecreted,
+                "Missing SP",
+                Some("Prepend a CD33 signal peptide."),
+            ),
+        ],
+        ..ConstructAuditReportDto::default()
+    };
+    assert_eq!(
+        check_report_coherence(&rep_fc_cd33)
+            .iter()
+            .filter(|v| v.kind == CoherenceViolationKind::EcoliSecretedEukaryoticNglyc)
+            .count(),
+        2
+    );
+}
