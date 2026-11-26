@@ -422,6 +422,16 @@ fn project_member_domain_onto_construct_tail(
     (s1 <= e1).then_some([s1, e1])
 }
 
+/// Minimum internal unmapped construct jump (`45 aa`) that splits a projected canonical `.pdom`
+/// domain into separate constituent segments (e.g., `ADRB2-T4L` ICL3 insertion chimera, `RW-4`).
+const PDOM_DISCONTINUOUS_SPLIT_GAP_AA: u16 = 45;
+/// Minimum per-segment width (`30 aa`) required when emitting split discontinuous `.pdom` segments.
+const PDOM_DISCONTINUOUS_MIN_SEG_LEN: u16 = 30;
+/// Maximum boundary-touch overlap (`5 aa`) trimmed at midpoint instead of dropping the second
+/// `.pdom` domain during `normalize_non_overlapping_labeled_domains` (`RW-4`).
+const PDOM_BOUNDARY_TOUCH_MAX_OVERLAP_AA: u16 = 5;
+const PDOM_BOUNDARY_TOUCH_MIN_REMAINING_AA: u16 = 15;
+
 fn project_canonical_domains_with_parent(
     parent_seq: &[Residue],
     construct_residues: &[Residue],
@@ -438,8 +448,7 @@ fn project_canonical_domains_with_parent(
         let canon_len = usize::from(ce - cs) + 1;
         let mut mapped = 0usize;
         let mut conserved = 0usize;
-        let mut first_q: Option<u16> = None;
-        let mut last_q: Option<u16> = None;
+        let mut mapped_q: Vec<u16> = Vec::with_capacity(canon_len);
         for c_pos in cs..=ce {
             if let Some(cp1) = CanonicalPos1::new(c_pos)
                 && let Some(qp1) = proj.project_1based(cp1)
@@ -455,22 +464,38 @@ fn project_canonical_domains_with_parent(
                 if p_res == c_res || BLOSUM62_SCORES[p_res.as_usize()][c_res.as_usize()] > 0 {
                     conserved += 1;
                 }
-                first_q = Some(first_q.map_or(q, |prev| prev.min(q)));
-                last_q = Some(last_q.map_or(q, |prev| prev.max(q)));
+                mapped_q.push(q);
             }
         }
-        if mapped * 10 < canon_len * 7 || conserved * 2 < mapped {
+        if mapped * 10 < canon_len * 7 || conserved * 2 < mapped || mapped_q.is_empty() {
             continue;
         }
-        if let (Some(qs), Some(qe)) = (first_q, last_q)
-            && qs <= qe
-            && qs > prev_end_1b
-        {
-            out.push(LabeledDomainSpan {
-                span: [qs, qe],
-                family_name: rec.family_name.clone(),
-            });
-            prev_end_1b = qe;
+        mapped_q.sort_unstable();
+        mapped_q.dedup();
+        let mut runs: Vec<(u16, u16)> = Vec::with_capacity(2);
+        let mut run_s = mapped_q[0];
+        let mut run_e = mapped_q[0];
+        for &q in &mapped_q[1..] {
+            if q.saturating_sub(run_e) >= PDOM_DISCONTINUOUS_SPLIT_GAP_AA {
+                runs.push((run_s, run_e));
+                run_s = q;
+            }
+            run_e = q;
+        }
+        runs.push((run_s, run_e));
+        let is_split = runs.len() >= 2;
+        for (qs, qe) in runs {
+            let width = qe.saturating_sub(qs).saturating_add(1);
+            if is_split && width < PDOM_DISCONTINUOUS_MIN_SEG_LEN {
+                continue;
+            }
+            if qs <= qe && qs > prev_end_1b {
+                out.push(LabeledDomainSpan {
+                    span: [qs, qe],
+                    family_name: rec.family_name.clone(),
+                });
+                prev_end_1b = qe;
+            }
         }
     }
     out
@@ -1202,10 +1227,27 @@ pub(crate) fn normalize_non_overlapping_labeled_domains(
         .collect();
     clamped.sort_unstable_by_key(|d| d.span);
     let mut out: Vec<LabeledDomainSpan> = Vec::with_capacity(clamped.len());
-    for item in clamped {
-        if let Some(prev) = out.last()
+    for mut item in clamped {
+        if let Some(prev) = out.last_mut()
             && item.span[0] <= prev.span[1]
         {
+            let overlap = prev.span[1].saturating_sub(item.span[0]).saturating_add(1);
+            if overlap <= PDOM_BOUNDARY_TOUCH_MAX_OVERLAP_AA {
+                let prev_new_e = item.span[0].saturating_add(overlap / 2).saturating_sub(1);
+                let item_new_s = prev_new_e.saturating_add(1);
+                let prev_rem = prev_new_e.saturating_sub(prev.span[0]).saturating_add(1);
+                let item_rem = item.span[1].saturating_sub(item_new_s).saturating_add(1);
+                if prev_new_e >= prev.span[0]
+                    && item_new_s <= item.span[1]
+                    && prev_rem >= PDOM_BOUNDARY_TOUCH_MIN_REMAINING_AA
+                    && item_rem >= PDOM_BOUNDARY_TOUCH_MIN_REMAINING_AA
+                {
+                    prev.span[1] = prev_new_e;
+                    item.span[0] = item_new_s;
+                    out.push(item);
+                    continue;
+                }
+            }
             continue;
         }
         out.push(item);
@@ -2086,10 +2128,127 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         }
         self.resolve_and_project_pdom_domains(residues, primary_sids, &sib_stems, spine)
     }
+}
+
+/// Returns `true` iff `pdom_spans` already substantially covers the 0-based construct interval
+/// `[seg_s0, seg_e0)` (`overlap >= 15 aa` or `>= 25%` of segment width), avoiding spurious skips
+/// caused by `1..=5 aa` boundary touches (`RW-4`).
+fn pdom_spans_substantially_cover_segment(
+    pdom_spans: &[LabeledDomainSpan],
+    seg_s0: usize,
+    seg_e0: usize,
+) -> bool {
+    let seg_len = seg_e0.saturating_sub(seg_s0);
+    if seg_len == 0 {
+        return true;
+    }
+    let mut covered = 0usize;
+    for d in pdom_spans {
+        let ds0 = usize::from(d.span[0].saturating_sub(1));
+        let de0 = usize::from(d.span[1]);
+        let ov = de0.min(seg_e0).saturating_sub(ds0.max(seg_s0));
+        covered = covered.saturating_add(ov);
+    }
+    let capped = covered.min(seg_len);
+    capped >= 15 || capped.saturating_mul(4) >= seg_len
+}
+
+fn pdom_spans_cover_all_map_segments(
+    pdom_spans: &[LabeledDomainSpan],
+    residue_map: &crate::structural_model::DomainResidueMap,
+) -> bool {
+    residue_map.segments().iter().all(|seg| {
+        pdom_spans_substantially_cover_segment(
+            pdom_spans,
+            seg.construct_start0,
+            seg.construct_end0(),
+        )
+    })
+}
+
+fn push_mapped_local_pdom_spans(
+    win_spans: Vec<LabeledDomainSpan>,
+    residue_map: &crate::structural_model::DomainResidueMap,
+    seq_len: usize,
+    out: &mut Vec<LabeledDomainSpan>,
+) -> bool {
+    let mut added = false;
+    for sp in win_spans {
+        let Some(local_sp) = ConstructSpan1::from_raw_1based(sp.span[0], sp.span[1]) else {
+            continue;
+        };
+        for proj_sp in residue_map.project_local_span_to_construct_segments(local_sp, seq_len) {
+            out.push(LabeledDomainSpan {
+                span: [proj_sp.start_1based(), proj_sp.end_1based()],
+                family_name: sp.family_name.clone(),
+            });
+            added = true;
+        }
+    }
+    added
+}
+
+impl<S: VaultStorage> crate::AuditSvc<'_, S> {
+    fn try_secondary_uniprot_centroids_pdom_for_map(
+        self,
+        dom_residues: &[Residue],
+        residue_map: &crate::structural_model::DomainResidueMap,
+        cluster_hits: &[TransitiveClusterHit],
+        spine: &PrecomputedChainSpine,
+        seq_len: usize,
+    ) -> Vec<LabeledDomainSpan> {
+        let dom_len = residue_map.domain_len();
+        if dom_len == 0 {
+            return Vec::new();
+        }
+        let meta = self.reader().metadata();
+        let mut checked = 0usize;
+        for hit in cluster_hits.iter().skip(1) {
+            if checked >= 6 {
+                break;
+            }
+            let hit_topo = crate::chain_eval::extract_effective_domain_topology(hit, seq_len);
+            let mut local_ov = 0usize;
+            for &hsp in hit_topo.segments() {
+                let hs0 = usize::from(hsp.start_1based().saturating_sub(1)).min(seq_len);
+                let he0 = usize::from(hsp.end_1based()).min(seq_len).max(hs0);
+                for seg in residue_map.segments() {
+                    local_ov += he0
+                        .min(seg.construct_end0())
+                        .saturating_sub(hs0.max(seg.construct_start0));
+                }
+            }
+            if local_ov.saturating_mul(10) < dom_len.saturating_mul(7) {
+                continue;
+            }
+            let Ok(acc) = meta.get_accession(hit.centroid_seq_id) else {
+                continue;
+            };
+            let Some(canon) = extract_canonical_uniprot_stem(&acc) else {
+                continue;
+            };
+            checked += 1;
+            let mut hit_stems = Vec::with_capacity(4);
+            push_unique_stem(&mut hit_stems, canon);
+            push_expanded_query_stems(&mut hit_stems, &acc);
+            self.expand_stem_bridges_into(&mut hit_stems, 0);
+            let spans = self.resolve_and_project_pdom_domains(
+                dom_residues,
+                (None, Some(hit.centroid_seq_id)),
+                &hit_stems,
+                spine,
+            );
+            if !spans.is_empty() {
+                return spans;
+            }
+        }
+        Vec::new()
+    }
 
     /// Stage 1 (pre-crop / pre-cleavage): resolves pre-DOMAK `.pdom` Pfam domains across the
-    /// primary match and (on multi-domain chimeras) across all `domain_cover` windows, rebasing
-    /// window-local spans by `+ win_s0` (`INV-D3-LARGE-FUSION-TAG-AND-CTAG-GUARD-5`).
+    /// primary match and (on multi-domain chimeras) across all `domain_cover` [`DomainResidueMap`]
+    /// segments, projecting domain-local spans strictly via `DomainResidueMap`
+    /// (`INV-D3-LARGE-FUSION-TAG-AND-CTAG-GUARD-5`, `INV-STAGE23-DOMAIN-MAP-TOTALITY`).
     pub(crate) fn resolve_pre_domak_pdom_domains(
         self,
         chain: &ParsedFastaChain,
@@ -2108,54 +2267,34 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let candidate_stems =
             self.collect_domain_lookup_stems(chain, ctx, preferred_exact_sid, spine);
         let primary_cid = ctx.cluster_hits.first().map(|h| h.cluster_id);
-        let mut pdom_spans = self.resolve_pdom_with_sibling_fallback(
-            &chain.residues,
-            (preferred_exact_sid, matched_sid),
-            &candidate_stems,
-            primary_cid,
-            spine,
-        );
-        if pdom_spans.is_empty() && self.is_primary_centroid_uniparc(ctx, matched_sid) {
-            pdom_spans =
-                self.try_secondary_uniprot_centroids_pdom(&chain.residues, ctx.cluster_hits, spine);
-        }
 
-        if domain_cover.len() > 1 {
-            let windows =
-                crate::chain_eval::compute_domain_cover_windows(domain_cover, chain.residues.len());
-            for (&hit, &(win_s0, win_e0)) in domain_cover.iter().zip(&windows) {
-                if win_e0 <= win_s0 {
-                    continue;
-                }
-                let win_s1 = u16::try_from(win_s0.saturating_add(1)).unwrap_or(u16::MAX);
-                let win_e1 = u16::try_from(win_e0).unwrap_or(u16::MAX);
-                if pdom_spans
-                    .iter()
-                    .any(|d| d.span[0] <= win_e1 && d.span[1] >= win_s1)
-                {
-                    continue;
-                }
-                let mut win_stems = Vec::new();
-                if let Ok(acc) = self.reader().metadata().get_accession(hit.centroid_seq_id) {
-                    push_expanded_query_stems(&mut win_stems, &acc);
-                }
-                self.expand_stem_bridges_into(&mut win_stems, 0);
-                let win_spans = self.resolve_pdom_with_sibling_fallback(
-                    &chain.residues[win_s0..win_e0],
-                    (None, Some(hit.centroid_seq_id)),
-                    &win_stems,
-                    Some(hit.cluster_id),
+        let mut pdom_spans = if domain_cover.len() > 1 {
+            self.resolve_multidomain_map_pdom_spans(
+                chain,
+                ctx,
+                spine,
+                domain_cover,
+                (preferred_exact_sid, matched_sid),
+                &candidate_stems,
+            )
+        } else {
+            Vec::new()
+        };
+        if pdom_spans.is_empty() {
+            pdom_spans = self.resolve_pdom_with_sibling_fallback(
+                &chain.residues,
+                (preferred_exact_sid, matched_sid),
+                &candidate_stems,
+                primary_cid,
+                spine,
+            );
+            if pdom_spans.is_empty() && self.is_primary_centroid_uniparc(ctx, matched_sid) {
+                pdom_spans = self.try_secondary_uniprot_centroids_pdom(
+                    &chain.residues,
+                    ctx.cluster_hits,
                     spine,
                 );
-                let off_u16 = u16::try_from(win_s0).unwrap_or(u16::MAX);
-                for mut sp in win_spans {
-                    sp.span[0] = sp.span[0].saturating_add(off_u16);
-                    sp.span[1] = sp.span[1].saturating_add(off_u16);
-                    pdom_spans.push(sp);
-                }
             }
-            pdom_spans =
-                normalize_non_overlapping_labeled_domains(pdom_spans, chain.residues.len());
         }
 
         let ann = extract_pre_domak_pdom_annotations(&pdom_spans);
@@ -2169,15 +2308,136 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         }
     }
 
-    /// Stage 2 (post-cleavage): runs DOMAK 3D segmentation when `.pdom` has `< 2` domains,
-    /// normalizes domain DTOs, evaluates inter-domain linkers bounded by `target_core_bounds`,
-    /// and computes template point mutations.
+    fn resolve_multidomain_map_pdom_spans(
+        self,
+        chain: &ParsedFastaChain,
+        ctx: DomainEvalChainContext<'_>,
+        spine: &PrecomputedChainSpine,
+        domain_cover: &[&TransitiveClusterHit],
+        primary_sids: (Option<SeqId>, Option<SeqId>),
+        primary_stems: &[String],
+    ) -> Vec<LabeledDomainSpan> {
+        let seq_len = chain.residues.len();
+        let topos_and_maps =
+            crate::chain_eval::compute_domain_cover_topologies(domain_cover, seq_len);
+        let mut pdom_spans = Vec::new();
+        for (idx, (&hit, (_, residue_map))) in domain_cover.iter().zip(&topos_and_maps).enumerate()
+        {
+            if residue_map.is_empty() || pdom_spans_cover_all_map_segments(&pdom_spans, residue_map)
+            {
+                continue;
+            }
+            let dom_residues = residue_map.extract_residues(&chain.residues);
+            let centroid_acc = self
+                .reader()
+                .metadata()
+                .get_accession(hit.centroid_seq_id)
+                .ok();
+            let mut win_stems = if idx == 0 {
+                primary_stems.to_vec()
+            } else {
+                Vec::new()
+            };
+            if let Some(ref acc) = centroid_acc {
+                push_expanded_query_stems(&mut win_stems, acc);
+            }
+            self.expand_stem_bridges_into(&mut win_stems, 0);
+            let sids = if idx == 0 {
+                primary_sids
+            } else {
+                (None, Some(hit.centroid_seq_id))
+            };
+            let mut win_spans = self.resolve_pdom_with_sibling_fallback(
+                &dom_residues,
+                sids,
+                &win_stems,
+                Some(hit.cluster_id),
+                spine,
+            );
+            if win_spans.is_empty() && centroid_acc.as_deref().is_some_and(is_uniparc_accession) {
+                win_spans = self.try_secondary_uniprot_centroids_pdom_for_map(
+                    &dom_residues,
+                    residue_map,
+                    ctx.cluster_hits,
+                    spine,
+                    seq_len,
+                );
+            }
+            let _ = push_mapped_local_pdom_spans(win_spans, residue_map, seq_len, &mut pdom_spans);
+        }
+        normalize_non_overlapping_labeled_domains(pdom_spans, seq_len)
+    }
+
+    /// **Phase 3A Pre-Rescue `.pdom` Backfill (`Plan §1.3`)**: backfills missing `.pdom` Pfam
+    /// annotations from admitted 3D templates' `UniProt` `secondary_accession`/`primary_accession`
+    /// projected strictly through each domain's [`DomainResidueMap`] (preventing bleed across
+    /// insertion seams or linkers), then immediately re-runs [`extract_pre_domak_pdom_annotations`]
+    /// so Stage 3B rescue and Stage 4 diagnostics observe synchronized
+    /// `has_outer_membrane_beta_barrel`, `has_ig_domain`, `cofactors`, and `sea_spans`.
+    pub(crate) fn backfill_pre_domak_pdom_from_3d_templates(
+        self,
+        construct_residues: &[Residue],
+        spine: &PrecomputedChainSpine,
+        templates: &[(
+            &PrecomputedCluster3d,
+            &crate::structural_model::DomainResidueMap,
+        )],
+        pre_domak: &mut PreDomakPdomResult,
+    ) -> bool {
+        if construct_residues.is_empty() || templates.is_empty() {
+            return false;
+        }
+        let seq_len = construct_residues.len();
+        let mut added = false;
+        for &(p3d, residue_map) in templates {
+            if residue_map.is_empty()
+                || pdom_spans_cover_all_map_segments(&pre_domak.spans, residue_map)
+            {
+                continue;
+            }
+            let mut stems = Vec::with_capacity(6);
+            if let Some(sec) = p3d.resolved_3d.secondary_accession.as_deref() {
+                push_expanded_query_stems(&mut stems, sec);
+            }
+            if let Some(prim) = p3d.resolved_3d.primary_accession.as_deref() {
+                push_expanded_query_stems(&mut stems, prim);
+            }
+            if stems.is_empty() {
+                continue;
+            }
+            self.expand_stem_bridges_into(&mut stems, 0);
+            let dom_residues = residue_map.extract_residues(construct_residues);
+            let found =
+                self.resolve_and_project_pdom_domains(&dom_residues, (None, None), &stems, spine);
+            if push_mapped_local_pdom_spans(found, residue_map, seq_len, &mut pre_domak.spans) {
+                added = true;
+            }
+        }
+        if added {
+            pre_domak.spans = normalize_non_overlapping_labeled_domains(
+                std::mem::take(&mut pre_domak.spans),
+                seq_len,
+            );
+            let ann = extract_pre_domak_pdom_annotations(&pre_domak.spans);
+            pre_domak.sea_spans = ann.sea_spans;
+            pre_domak.cofactors = ann.cofactors;
+            pre_domak.has_outer_membrane_beta_barrel = ann.has_outer_membrane_beta_barrel;
+            pre_domak.has_ig_domain = ann.has_ig_domain;
+            pre_domak.has_cytochrome_c_domain = ann.has_cytochrome_c_domain;
+        }
+        added
+    }
+
+    /// Stage 2 (post-cleavage): runs DOMAK 3D segmentation when `.pdom` has `< 2` domains (and not
+    /// superseded by composite 3D), normalizes domain DTOs, evaluates inter-domain linkers bounded
+    /// by `target_core_bounds`, and computes template point mutations.
     pub(crate) fn finalize_chain_domains_and_linkers(
         chain: &ParsedFastaChain,
         ctx: DomainEvalChainContext<'_>,
         spine: &PrecomputedChainSpine,
         pre_domak: PreDomakPdomResult,
         target_core_bounds: Option<pvault_core::types::ConstructSpan1>,
+        is_composite_3d: bool,
     ) -> ChainDomainsAndLinkers {
         let PreDomakPdomResult {
             spans: pdom_spans,
@@ -2190,7 +2450,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let mut domain_source = (!pdom_spans.is_empty()).then_some(ConstructDomainSource::PfamPdom);
         let mut raw_labeled = pdom_spans;
 
-        if raw_labeled.len() < 2
+        if !is_composite_3d
+            && raw_labeled.len() < 2
             && let (Some(p3d), Some(proj)) = (
                 spine.pre_resolved_3d.as_deref(),
                 spine.core.projection.as_ref(),
@@ -2219,10 +2480,16 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             })
             .collect();
 
-        let p3d_and_proj = spine
-            .pre_resolved_3d
-            .as_deref()
-            .zip(spine.core.projection.as_ref());
+        // Suppress superseded single-template 3D coordinates and template_mutations on composite
+        // multi-domain chains (`Plan §1.3`).
+        let p3d_and_proj = (!is_composite_3d)
+            .then(|| {
+                spine
+                    .pre_resolved_3d
+                    .as_deref()
+                    .zip(spine.core.projection.as_ref())
+            })
+            .flatten();
         let mut linkers = evaluate_3d_anchored_inter_domain_linkers(
             &chain.residues,
             &projected_spans,
@@ -2235,20 +2502,26 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     && lnk.span.end_1based() <= core.end_1based()
             });
         }
-        let template_mutations = spine
-            .pre_resolved_3d
-            .as_deref()
-            .filter(|p3d| {
-                p3d.resolved_3d
-                    .structure_source
-                    .is_some_and(pvault_core::types::StructureSource::is_experimental)
-            })
-            .map_or_else(Vec::new, |p3d| {
-                evaluate_template_mutations_against_reference(
-                    &chain.residues,
-                    TemplateMutationReference::ExperimentalPdbTemplate(p3d.active_3d_residues()),
-                )
-            });
+        let template_mutations = if is_composite_3d {
+            Vec::new()
+        } else {
+            spine
+                .pre_resolved_3d
+                .as_deref()
+                .filter(|p3d| {
+                    p3d.resolved_3d
+                        .structure_source
+                        .is_some_and(pvault_core::types::StructureSource::is_experimental)
+                })
+                .map_or_else(Vec::new, |p3d| {
+                    evaluate_template_mutations_against_reference(
+                        &chain.residues,
+                        TemplateMutationReference::ExperimentalPdbTemplate(
+                            p3d.active_3d_residues(),
+                        ),
+                    )
+                })
+        };
         ChainDomainsAndLinkers {
             domains,
             pdom_sea_spans,

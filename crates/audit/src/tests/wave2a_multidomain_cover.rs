@@ -4,7 +4,7 @@
 //! (`INV-W2A-COMPOSITE-3D-DUALTRACK-3`).
 
 use super::super::chain_eval::PrecomputedChainSpine;
-use super::super::composite_3d::CompositeDomain3dInput;
+use super::super::composite_3d::{CompositeDomain3dAdmitInput, CompositeDomain3dEvalInput};
 use super::super::surface_and_rescue::PrecomputedChainSpineCore;
 use super::super::*;
 use super::fixtures::{cspan, place_atom_with_cb, synthesize_compact_globular_backbone};
@@ -665,19 +665,43 @@ fn eval_composite_with_poisoned_spine(
     q.include_rescue = true;
     q.intent = ConstructCompartmentIntent::Cytosolic;
     let crop = compute_soluble_core_crop(PolypeptideSlice::full_length(seq));
-    crate::AuditSvc(svc)
-        .try_evaluate_multidomain_composite_3d(&CompositeDomain3dInput {
+    let topos = crate::chain_eval::compute_domain_cover_topologies(cover, seq.len());
+    let segments: Vec<crate::chain_eval::DomainCoverSegment<'_>> = cover
+        .iter()
+        .zip(topos)
+        .enumerate()
+        .map(
+            |(idx, (&hit, (topology, residue_map)))| crate::chain_eval::DomainCoverSegment {
+                hit,
+                topology,
+                residue_map,
+                is_primary: idx == 0,
+                label: format!("dom_{idx}"),
+            },
+        )
+        .collect();
+    let audit_svc = crate::AuditSvc(svc);
+    let admitted = audit_svc
+        .admit_multidomain_composite_domains(&CompositeDomain3dAdmitInput {
             construct_slice: PolypeptideSlice::full_length(seq),
-            domain_cover: cover,
+            segments: &segments,
             domain_evo_cache: &[],
+            query: &q,
+            spine: &spine,
+        })
+        .expect("admitted composite 3D domains");
+    audit_svc.evaluate_admitted_composite_domains(
+        admitted,
+        &CompositeDomain3dEvalInput {
+            construct_slice: PolypeptideSlice::full_length(seq),
             query: &q,
             spine: &spine,
             active_crop: &crop,
             cleavage_opts: CleavageEvalOptions::default(),
             antibody_ig_v: false,
             topology_class: crate::chain_eval::ChainTopologyClass::Globular,
-        })
-        .expect("composite 3D outcome")
+        },
+    )
 }
 
 #[test]
@@ -717,49 +741,47 @@ fn wave2a_composite_3d_domain_frame_dual_track_and_permutation_invariance() {
 
     // 1. Exact permutation invariance of selected domain templates: DomainA promotes 1.4 A `1HZN_A`
     // (NOT 3.2 A `3LOW_A`) and DomainB promotes `2FIB_A` in BOTH orientations!
-    assert_eq!(out_ab.surface_audit.projected_domains.len(), 2);
-    assert_eq!(
-        out_ab.surface_audit.projected_domains[0].template_accession,
-        "1HZN_A"
-    );
-    assert_eq!(
-        out_ab.surface_audit.projected_domains[1].template_accession,
-        "2FIB_A"
-    );
-    assert_eq!(out_ba.surface_audit.projected_domains.len(), 2);
-    assert_eq!(
-        out_ba.surface_audit.projected_domains[0].template_accession,
-        "2FIB_A"
-    );
-    assert_eq!(
-        out_ba.surface_audit.projected_domains[1].template_accession,
-        "1HZN_A"
-    );
+    let sa_ab = out_ab
+        .structural_model
+        .surface_audit
+        .as_ref()
+        .expect("ab surface audit");
+    let sa_ba = out_ba
+        .structural_model
+        .surface_audit
+        .as_ref()
+        .expect("ba surface audit");
+    assert_eq!(sa_ab.projected_domains.len(), 2);
+    assert_eq!(sa_ab.projected_domains[0].template_accession, "1HZN_A");
+    assert_eq!(sa_ab.projected_domains[1].template_accession, "2FIB_A");
+    assert_eq!(sa_ba.projected_domains.len(), 2);
+    assert_eq!(sa_ba.projected_domains[0].template_accession, "2FIB_A");
+    assert_eq!(sa_ba.projected_domains[1].template_accession, "1HZN_A");
 
     // 2. Zero superseded spine leakage (`STU` absent, `ZN` present & canonically identical across
     // orientations; poisoned pocket positions 5..=7 cleared in both orientations).
-    assert_eq!(out_ab.verified_3d_cofactors, vec![fx.zn]);
-    assert_eq!(out_ba.verified_3d_cofactors, vec![fx.zn]);
+    assert_eq!(out_ab.structural_model.verified_3d_cofactors, vec![fx.zn]);
+    assert_eq!(out_ba.structural_model.verified_3d_cofactors, vec![fx.zn]);
     assert!(
-        !out_ab.cofactor_pocket_mask.as_bool_slice()[5]
-            && !out_ab.cofactor_pocket_mask.as_bool_slice()[6]
-            && !out_ab.cofactor_pocket_mask.as_bool_slice()[7]
+        !out_ab.structural_model.cofactor_pocket_mask.as_bool_slice()[5]
+            && !out_ab.structural_model.cofactor_pocket_mask.as_bool_slice()[6]
+            && !out_ab.structural_model.cofactor_pocket_mask.as_bool_slice()[7]
     );
     assert!(
-        !out_ba.cofactor_pocket_mask.as_bool_slice()[5]
-            && !out_ba.cofactor_pocket_mask.as_bool_slice()[6]
-            && !out_ba.cofactor_pocket_mask.as_bool_slice()[7]
+        !out_ba.structural_model.cofactor_pocket_mask.as_bool_slice()[5]
+            && !out_ba.structural_model.cofactor_pocket_mask.as_bool_slice()[6]
+            && !out_ba.structural_model.cofactor_pocket_mask.as_bool_slice()[7]
     );
     assert!(
-        out_ab.cofactor_pocket_mask.as_bool_slice()[30]
-            && out_ab.cofactor_pocket_mask.as_bool_slice()[50]
-            && out_ab.cofactor_pocket_mask.as_bool_slice()[70],
+        out_ab.structural_model.cofactor_pocket_mask.as_bool_slice()[30]
+            && out_ab.structural_model.cofactor_pocket_mask.as_bool_slice()[50]
+            && out_ab.structural_model.cofactor_pocket_mask.as_bool_slice()[70],
         "A-linker-B ZN pocket must map to DomainA 30/50/70"
     );
     assert!(
-        out_ba.cofactor_pocket_mask.as_bool_slice()[135 + 30]
-            && out_ba.cofactor_pocket_mask.as_bool_slice()[135 + 50]
-            && out_ba.cofactor_pocket_mask.as_bool_slice()[135 + 70],
+        out_ba.structural_model.cofactor_pocket_mask.as_bool_slice()[135 + 30]
+            && out_ba.structural_model.cofactor_pocket_mask.as_bool_slice()[135 + 50]
+            && out_ba.structural_model.cofactor_pocket_mask.as_bool_slice()[135 + 70],
         "B-linker-A ZN pocket must shift exactly by +135 to 165/185/205"
     );
 

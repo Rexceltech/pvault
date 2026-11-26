@@ -216,6 +216,7 @@ struct DisulfidePairAccum<'a> {
     disulfide_pairs_total_count: &'a mut u16,
     max_reported: usize,
     coord_mode: HseCoordinateMode<'a>,
+    register_untrusted_mask: Option<&'a [bool]>,
 }
 
 fn pair_disulfide_cysteines_pass(
@@ -228,12 +229,14 @@ fn pair_disulfide_cysteines_pass(
     let mut candidates: Vec<(f32, f32, f32, usize, usize)> = Vec::new();
     for (idx_a, &a) in cys_entries.iter().enumerate() {
         if accum.per_residue_state[a.atom_idx].is_some()
+            || is_mask_set(accum.register_untrusted_mask, a.atom_idx)
             || (pass == DisulfidePairingPass::SgVerifiedOnly && a.sg.is_none())
         {
             continue;
         }
         for &b in cys_entries.iter().skip(idx_a + 1) {
             if accum.per_residue_state[b.atom_idx].is_some()
+                || is_mask_set(accum.register_untrusted_mask, b.atom_idx)
                 || (pass == DisulfidePairingPass::SgVerifiedOnly && b.sg.is_none())
             {
                 continue;
@@ -335,7 +338,10 @@ fn collect_metal_ligand_nodes(
             if ctx.step1_reserved_atoms.binary_search(&i).is_ok() {
                 return false;
             }
-            if is_cys && per_residue_state[i].is_some() {
+            if is_cys
+                && (per_residue_state[i].is_some()
+                    || is_mask_set(ctx.input.disulfide_register_untrusted_mask, i))
+            {
                 return false;
             }
             msa_gate.is_none_or(|cons| cons.accepts_geometry3d_ligand(i))
@@ -497,6 +503,7 @@ fn run_disulfide_and_metal_pipeline(
                     disulfide_pairs_total_count: &mut disulfide_pairs_total_count,
                     max_reported: max_reported_disulfides,
                     coord_mode: input.coord_mode,
+                    register_untrusted_mask: input.disulfide_register_untrusted_mask,
                 },
             );
         };
@@ -576,6 +583,7 @@ pub fn detect_covalent_sg_disulfide_cys_mask(
             seq[i] == Residue::C
                 && input.includes_atom(i)
                 && !is_mask_set(input.topology_exclude_mask, i)
+                && !is_mask_set(input.disulfide_register_untrusted_mask, i)
                 && !is_mask_set(holo_exclude_mask, i)
         })
         .filter_map(|i| {
@@ -757,7 +765,8 @@ pub(super) fn audit_3d_cysteines(
     let (mut exposed_free_cysteines_total_count, mut buried_free_cysteines_count) = (0u16, 0u16);
     for entry in &cys_entries {
         let i = entry.atom_idx;
-        if per_residue_state[i].is_some() {
+        if per_residue_state[i].is_some() || is_mask_set(input.disulfide_register_untrusted_mask, i)
+        {
             continue;
         }
         let up = frames[i].up;

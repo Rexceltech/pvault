@@ -24,7 +24,7 @@ use super::chain_eval::{
 use super::dto::{
     AuditPolicyContext, ChainViabilityDto, ConstructDiagnosticItemDto, DiagnosticActionKind,
 };
-use super::surface_and_rescue::{ProssRescueAbstention, SerpRescueAbstention};
+use super::rescue::{ProssRescueAbstention, SerpRescueAbstention};
 use super::terminal_arch::TerminalArchitecture;
 use complex_buffer::ComplexBufferDirective;
 use one_d_and_topology::{

@@ -630,7 +630,7 @@ fn append_pross_variants(
     let (mat_s0, mat_e0) =
         VariantBaseSpan::slice_range_0based(base.mature_biophys_span, ctx.raw_residues.len());
     let mature_slice = &ctx.raw_residues[mat_s0..mat_e0];
-    let cons_filtered = crate::surface_and_rescue::filter_pross_proposals_colloidal_safe_dual(
+    let cons_filtered = crate::rescue::filter_pross_proposals_colloidal_safe_dual(
         mature_slice,
         None,
         base.non_titratable_cys_masked,
@@ -656,7 +656,7 @@ fn append_pross_variants(
     });
 
     if in_core.len() >= 4 {
-        let agg_filtered = crate::surface_and_rescue::filter_pross_proposals_colloidal_safe_dual(
+        let agg_filtered = crate::rescue::filter_pross_proposals_colloidal_safe_dual(
             mature_slice,
             None,
             base.non_titratable_cys_masked,
@@ -768,7 +768,7 @@ fn append_serp_variant(
     let (mat_s0, mat_e0) =
         VariantBaseSpan::slice_range_0based(base.mature_biophys_span, ctx.raw_residues.len());
     let mature_slice = &ctx.raw_residues[mat_s0..mat_e0];
-    let (safe_patches, _) = crate::surface_and_rescue::filter_serp_patches_colloidal_safe_dual(
+    let (safe_patches, _) = crate::rescue::filter_serp_patches_colloidal_safe_dual(
         mature_slice,
         None,
         base.non_titratable_cys_masked,

@@ -18,7 +18,7 @@ use super::super::diagnostics::{
     build_single_chain_diagnostics,
 };
 use super::super::dto::{ChainSurfaceAuditDto, ChainViabilityDto, ConstructAuditReportDto};
-use super::super::surface_and_rescue::{
+use super::super::rescue::{
     ColloidalChargeGuard, ProssRescueAbstention, RescueEval3dContext, SerpRescueAbstention,
     StandaloneRescueInput, evaluate_standalone_3d_rescue_without_cluster_with_abstention,
 };
@@ -935,19 +935,43 @@ fn lane1a_5b_composite_multidomain_omp_abstains_early_without_pross_scoring() {
     q.include_rescue = true;
     let spine = PrecomputedChainSpine::empty_short_circuit(full_res.len());
     let crop = compute_soluble_core_crop(PolypeptideSlice::full_length(&full_res));
-    if let Some(outcome) = crate::AuditSvc(&svc).try_evaluate_multidomain_composite_3d(
-        &crate::composite_3d::CompositeDomain3dInput {
+    let topos = crate::chain_eval::compute_domain_cover_topologies(&cover, full_res.len());
+    let segments: Vec<crate::chain_eval::DomainCoverSegment<'_>> = cover
+        .iter()
+        .zip(topos)
+        .enumerate()
+        .map(
+            |(idx, (&hit, (topology, residue_map)))| crate::chain_eval::DomainCoverSegment {
+                hit,
+                topology,
+                residue_map,
+                is_primary: idx == 0,
+                label: format!("dom_{idx}"),
+            },
+        )
+        .collect();
+    let audit_svc = crate::AuditSvc(&svc);
+    if let Some(admitted) = audit_svc.admit_multidomain_composite_domains(
+        &crate::composite_3d::CompositeDomain3dAdmitInput {
             construct_slice: PolypeptideSlice::full_length(&full_res),
-            domain_cover: &cover,
+            segments: &segments,
             domain_evo_cache: &[],
             query: &q,
             spine: &spine,
-            active_crop: &crop,
-            cleavage_opts: CleavageEvalOptions::default(),
-            antibody_ig_v: false,
-            topology_class: ChainTopologyClass::OuterMembraneBetaBarrel,
         },
     ) {
+        let outcome = audit_svc.evaluate_admitted_composite_domains(
+            admitted,
+            &crate::composite_3d::CompositeDomain3dEvalInput {
+                construct_slice: PolypeptideSlice::full_length(&full_res),
+                query: &q,
+                spine: &spine,
+                active_crop: &crop,
+                cleavage_opts: CleavageEvalOptions::default(),
+                antibody_ig_v: false,
+                topology_class: ChainTopologyClass::OuterMembraneBetaBarrel,
+            },
+        );
         assert_eq!(
             outcome.pross_outcome,
             RescueTrackOutcome::Skipped(ProssRescueAbstention::OuterMembraneBetaBarrel),

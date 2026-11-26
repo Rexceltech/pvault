@@ -996,3 +996,76 @@ fn cmm_evaluate_holo_metal_coordination_monotonicity() {
         }
     }
 }
+
+#[test]
+fn test_disulfide_register_untrusted_mask_prevents_partner_stealing_apo_metal_and_free_thiol() {
+    let mut seq = vec![Residue::A; 30];
+    // Cys 2 (well-registered), Cys 10 (mis-registered closer decoy), Cys 18 (well-registered true partner).
+    seq[2] = Residue::C;
+    seq[10] = Residue::C;
+    seq[18] = Residue::C;
+    let mut atoms = scaffold_atoms(seq.len());
+    // Place Cys 2 at origin, Cys 10 at 3.55 A CB (closer decoy!), Cys 18 at 3.90 A CB (true partner).
+    atoms[2] = BackboneResidueAtoms {
+        n: [-1.2, -0.8, 0.0],
+        ca: [0.0, 0.0, 0.0],
+        c: [1.2, -0.8, 0.0],
+        o: [1.2, -2.0, 0.0],
+        cb: [0.0, 1.5, 0.0],
+    };
+    atoms[10] = BackboneResidueAtoms {
+        n: [-1.2, 7.35, 0.0],
+        ca: [0.0, 5.55, 0.0],
+        c: [1.2, 7.35, 0.0],
+        o: [1.2, 8.55, 0.0],
+        cb: [0.0, 4.90, 0.0], // dist(cb2, cb10) = 3.40 A, dist(ca2, ca10) = 5.55 A
+    };
+    atoms[18] = BackboneResidueAtoms {
+        n: [4.5, -0.8, 0.0],
+        ca: [5.5, 0.0, 0.0],
+        c: [6.7, -0.8, 0.0],
+        o: [6.7, -2.0, 0.0],
+        cb: [3.8, 1.5, 0.0], // dist(cb2, cb18) = 3.80 A, ca = 5.50 A
+    };
+    // Without untrusted mask, Cys 2 greedily pairs with closer decoy Cys 10 (3.40 A < 3.80 A).
+    let (_, sum_unmasked) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&seq),
+        ..HseSapInput::new(&atoms)
+    });
+    assert_eq!(sum_unmasked.disulfide_pairs.len(), 1);
+    assert_eq!(sum_unmasked.disulfide_pairs[0].res_i_1based.get(), 3);
+    assert_eq!(sum_unmasked.disulfide_pairs[0].res_j_1based.get(), 11);
+
+    // With Cys 10 marked untrusted, Cys 2 pairs cleanly with its true partner Cys 18 (3..19),
+    // and Cys 10 abstains completely (not disulfide, not metal, not exposed/buried free thiol).
+    let mut untrusted = vec![false; seq.len()];
+    untrusted[10] = true;
+    let (per_res, sum_masked) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&seq),
+        disulfide_register_untrusted_mask: Some(&untrusted),
+        ..HseSapInput::new(&atoms)
+    });
+    assert_eq!(sum_masked.disulfide_pairs.len(), 1);
+    assert_eq!(sum_masked.disulfide_pairs_total_count, 1);
+    assert_eq!(sum_masked.disulfide_pairs[0].res_i_1based.get(), 3);
+    assert_eq!(sum_masked.disulfide_pairs[0].res_j_1based.get(), 19);
+    assert_eq!(per_res[10].cys_redox_state, None);
+    assert_eq!(sum_masked.exposed_free_cysteines_total_count, 0);
+    assert_eq!(sum_masked.buried_free_cysteines_count, 0);
+    assert_eq!(sum_masked.metal_coordinated_cysteines_count, 0);
+
+    // Untrusted mask must NOT suppress Step 1a interchain disulfides or Step 1b verified holo metal.
+    let mut ic_mask = vec![false; seq.len()];
+    ic_mask[10] = true;
+    let (per_res_ic, sum_ic) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&seq),
+        interchain_disulfide_mask: Some(&ic_mask),
+        disulfide_register_untrusted_mask: Some(&untrusted),
+        ..HseSapInput::new(&atoms)
+    });
+    assert_eq!(
+        per_res_ic[10].cys_redox_state,
+        Some(CysRedoxState::DisulfideBridged)
+    );
+    assert_eq!(sum_ic.interchain_disulfide_cysteines_count, 1);
+}

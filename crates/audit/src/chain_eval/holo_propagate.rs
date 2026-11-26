@@ -70,6 +70,37 @@ impl VerifiedHoloCofactor {
             binding_span,
         }
     }
+
+    /// Projects a domain-local [`VerifiedHoloCofactor`] onto construct coordinates via
+    /// [`crate::structural_model::DomainResidueMap`], splitting any binding span cleanly at
+    /// internal excision seams so no cofactor span bridges an inserted domain.
+    #[must_use]
+    pub(crate) fn project_with_map(
+        self,
+        map: &crate::structural_model::DomainResidueMap,
+        max_len: usize,
+    ) -> Vec<Self> {
+        let Some(local_span) = self.binding_span else {
+            return vec![Self {
+                code: self.code,
+                binding_span: None,
+            }];
+        };
+        let projected = map.project_local_span_to_construct_segments(local_span, max_len);
+        if projected.is_empty() {
+            return vec![Self {
+                code: self.code,
+                binding_span: None,
+            }];
+        }
+        projected
+            .into_iter()
+            .map(|sp| Self {
+                code: self.code,
+                binding_span: Some(sp),
+            })
+            .collect()
+    }
 }
 
 /// Zero-cost borrowed construct-frame 0-based vetted cofactor contact positions
@@ -151,6 +182,25 @@ impl VettedCofactorContactsBuf {
             })
             .collect();
         Self(shifted)
+    }
+
+    /// Projects domain-local 0-based contact indices into sorted, deduplicated construct-frame
+    /// 0-based indices via [`crate::structural_model::DomainResidueMap`].
+    #[must_use]
+    pub(crate) fn project_with_map(
+        &self,
+        map: &crate::structural_model::DomainResidueMap,
+        max_len: usize,
+    ) -> Self {
+        if self.0.is_empty() {
+            return Self::empty();
+        }
+        Self(map.project_local_contacts_to_construct(&self.0, max_len))
+    }
+
+    /// Unions `other` into `self` in sorted, deduplicated construct-frame order.
+    pub(crate) fn merge_from(&mut self, other: &Self) {
+        self.extend_merge(other);
     }
 }
 

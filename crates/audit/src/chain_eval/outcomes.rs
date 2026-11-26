@@ -17,7 +17,8 @@ use crate::dto::{
     ConstructDomainSpanDto,
 };
 use crate::multimer::is_o2_labile_fes_hint;
-use crate::surface_and_rescue::{CLADE_MIN_NEFF, MIN_PROSS_MSA_NEFF};
+use crate::rescue::MIN_PROSS_MSA_NEFF;
+use crate::surface_and_rescue::CLADE_MIN_NEFF;
 use pvault_core::biophysics::{
     BlockedProteaseSiteDto, CleavageMatureProfileDto, ConstructCompartmentIntent,
     DetectedTerminalTagDto, InterDomainLinkerAuditDto, SolubleCoreCropDto, TerminalTagKind,
@@ -966,12 +967,9 @@ pub(crate) struct RescueReportMeta {
 pub(crate) fn materialize_construct_rescue_dto(
     pross_outcome: &RescueTrackOutcome<
         pvault_3d::ProssRescueMutationDto,
-        crate::surface_and_rescue::ProssRescueAbstention,
+        crate::rescue::ProssRescueAbstention,
     >,
-    serp_outcome: &RescueTrackOutcome<
-        pvault_3d::SerpPatchDto,
-        crate::surface_and_rescue::SerpRescueAbstention,
-    >,
+    serp_outcome: &RescueTrackOutcome<pvault_3d::SerpPatchDto, crate::rescue::SerpRescueAbstention>,
     meta: Option<&RescueReportMeta>,
 ) -> Option<ConstructRescueReportDto> {
     let meta = meta?;

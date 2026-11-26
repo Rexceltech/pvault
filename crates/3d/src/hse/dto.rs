@@ -469,6 +469,12 @@ pub struct HseSapInput<'a> {
     /// Optional per-atom mask (`0..atoms.len()`) of cysteines verified to form a covalent
     /// inter-chain disulfide bond on an experimental co-complex (`INV-D3-INTERCHAIN-DISULFIDE-1`).
     pub interchain_disulfide_mask: Option<&'a [bool]>,
+    /// Optional per-atom mask (`0..atoms.len()`) of cysteines failing local-register confidence
+    /// (`< 40%` flanking sequence identity or adjacent alignment indel on a non-identity template).
+    /// Marked cysteines abstain cleanly across disulfide pairing (Steps 2a–2b), geometry-only apo
+    /// metal trilateration (Steps 3a–3c), and Step 4 free-thiol classification without disturbing
+    /// Step 1a inter-chain disulfides or Step 1b verified holo/motif metal ligands.
+    pub disulfide_register_untrusted_mask: Option<&'a [bool]>,
     /// Policy gating geometry-only apo metal-shell trilateration (`INV-S3B-COFACTOR-STEREOCHEM-2`).
     pub apo_metal_trilateration_mode: ApoMetalTrilaterationMode,
 }
@@ -493,6 +499,7 @@ impl<'a> HseSapInput<'a> {
             native_residues: None,
             msa_metal_ligand_conservation: None,
             interchain_disulfide_mask: None,
+            disulfide_register_untrusted_mask: None,
             apo_metal_trilateration_mode: ApoMetalTrilaterationMode::Enabled,
         }
     }

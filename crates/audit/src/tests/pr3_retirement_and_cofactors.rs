@@ -530,7 +530,7 @@ fn pr3_cofactor_pocket_mask_protects_pross_without_inflating_interface_count_and
     let priors = build_atom_evolutionary_priors_with_input(&AtomEvolutionaryPriorInput {
         active_3d_residues: &seq,
         construct_residues: &seq,
-        construct_offset0: 0,
+        residue_map: None,
         clade_profile: &clade,
         hoisted: &hoisted,
         resolved_3d: &p3d.resolved_3d,

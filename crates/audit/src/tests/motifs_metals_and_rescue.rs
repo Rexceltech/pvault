@@ -1280,7 +1280,7 @@ fn batch5b_orphan_construct_abstains_from_pross_without_synthetic_3di_priors() {
     let orphan_priors = build_atom_evolutionary_priors_with_input(&AtomEvolutionaryPriorInput {
         active_3d_residues: &seq,
         construct_residues: &seq,
-        construct_offset0: 0,
+        residue_map: None,
         clade_profile: &single_clade,
         hoisted: &single_hoisted,
         resolved_3d: &p3d.resolved_3d,

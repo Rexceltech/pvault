@@ -7,8 +7,9 @@ use super::holo_propagate::{
 use super::{ChainEvolutionaryAnd3dExtras, PrecomputedChainSpine, SingleChainAuditInput};
 use crate::dto::{ChainSurfaceAuditDto, CofactorAnnotationDto, CofactorProvenance};
 use crate::projection::AtomConstructProjection;
+use crate::structural_model::ChainStructuralModel;
 use pvault_core::biophysics::{
-    BiophysicsSummaryDto, CleavageMatureProfileDto, ConstructCompartmentIntent, CoreAnchorKind,
+    BiophysicsSummaryDto, CleavageMatureProfileDto, ConstructCompartmentIntent,
     MembraneNTermTopology, Nglyc3dLocalFold, Nglyc3dStericEvidence, NglycOccupancyTier,
     NglycOstSiteInput, SolubleCoreCropDto, TopologySpanDto, TopologySpanKind,
     classify_nglyc_disulfide_proximity, classify_nglyc_ost_site,
@@ -411,8 +412,10 @@ fn merge_extra_cofactors(
 
 struct SpineMotifPartitionSpec<'a> {
     spine: &'a PrecomputedChainSpine,
+    structural_model: &'a ChainStructuralModel,
     verified_3d_cofactors: &'a [CofactorCode],
     verified_3d_cofactor_spans: &'a [VerifiedHoloCofactor],
+    has_full_cov_exp_pdb: bool,
     construct_slice: PolypeptideSlice<'a>,
     intent: ConstructCompartmentIntent,
     has_signal_peptide: bool,
@@ -431,43 +434,18 @@ struct SpineMotifPartitionSpec<'a> {
     has_cytochrome_c_pdom: bool,
 }
 
-fn has_full_coverage_experimental_pdb(
-    pre_resolved_3d: Option<&PrecomputedCluster3d>,
-    proj: Option<&AtomConstructProjection>,
-    construct_len: usize,
-) -> bool {
-    let Some(p3d) = pre_resolved_3d else {
-        return false;
-    };
-    let is_exp = p3d
-        .resolved_3d
-        .structure_source
-        .is_some_and(pvault_core::types::StructureSource::is_experimental);
-    if !is_exp || construct_len == 0 {
-        return false;
-    }
-    let mapped = if let Some(p) = proj {
-        p.construct_to_atom
-            .iter()
-            .filter(|slot| slot.is_some())
-            .count()
-    } else {
-        p3d.atoms0.len().min(construct_len)
-    };
-    mapped.saturating_mul(10) >= construct_len.saturating_mul(7)
-}
-
 fn partition_spine_chain_motifs(spec: &SpineMotifPartitionSpec<'_>) -> PartitionedChainMotifs {
-    let pre_resolved_3d = spec.spine.pre_resolved_3d.as_deref();
+    let is_composite = spec.structural_model.is_composite();
+    // On composite multi-domain chains, suppress superseded single-template spine coordinates,
+    // 3Di states, metal refutations, and Hx3H verifications; per-domain 3D steric evidence is
+    // resolved directly through `spec.structural_model` (`Plan §1.3`).
+    let pre_resolved_3d = (!is_composite)
+        .then_some(spec.spine.pre_resolved_3d.as_deref())
+        .flatten();
     let atoms0_slice = pre_resolved_3d.map(|p3d| p3d.atoms0.as_slice());
     let states_3di_slice = pre_resolved_3d
         .and_then(|p3d| p3d.resolved_3d.states_3di.as_deref())
         .filter(|s| pre_resolved_3d.is_some_and(|p3d| s.len() == p3d.atoms0.len()));
-    let has_full_cov_exp_pdb = has_full_coverage_experimental_pdb(
-        pre_resolved_3d,
-        spec.spine.core.projection.as_ref(),
-        spec.construct_slice.len(),
-    );
     let ctx = ContextualMotifContext {
         construct_slice: spec.construct_slice,
         intent: spec.intent,
@@ -482,23 +460,34 @@ fn partition_spine_chain_motifs(spec: &SpineMotifPartitionSpec<'_>) -> Partition
         gap_runs: pre_resolved_3d.map_or(&[], |p3d| {
             p3d.resolved_3d.ensemble.state0.gap_runs.as_slice()
         }),
-        projection: spec.spine.core.projection.as_ref(),
+        projection: (!is_composite)
+            .then_some(spec.spine.core.projection.as_ref())
+            .flatten(),
         states_3di: states_3di_slice,
-        refuted_3d_metal_spans: &spec.spine.core.refuted_3d_metal_spans,
-        verified_3d_hx3h_spans: &spec.spine.core.verified_3d_hx3h_spans,
+        refuted_3d_metal_spans: if is_composite {
+            &[]
+        } else {
+            &spec.spine.core.refuted_3d_metal_spans
+        },
+        verified_3d_hx3h_spans: if is_composite {
+            &[]
+        } else {
+            &spec.spine.core.verified_3d_hx3h_spans
+        },
         metal_coordinated_residues: spec.metal_coordinated_residues,
         disulfide_bonded_residues: spec.disulfide_bonded_residues,
         redox_occupied_cys_1based: spec.redox_occupied_cys_1based,
-        has_full_cov_exp_pdb,
+        has_full_cov_exp_pdb: spec.has_full_cov_exp_pdb,
         verified_3d_cofactors: spec.verified_3d_cofactors,
         pdom_sea_spans: spec.pdom_sea_spans,
         pdom_cofactors: spec.pdom_cofactors,
         has_cytochrome_c_pdom: spec.has_cytochrome_c_pdom,
     };
-    let mut out = partition_chain_motifs_with_posteriors(
+    let mut out = partition_chain_motifs_with_posteriors_and_model(
         &spec.spine.matched_motifs,
         &ctx,
         spec.loop_sidedness_posteriors,
+        Some(spec.structural_model),
     );
     if spec.verified_3d_cofactor_spans.is_empty() {
         for &cf in spec.verified_3d_cofactors {
@@ -524,53 +513,6 @@ pub(super) struct MotifMergePdomInputs<'a> {
     pub(super) has_cytochrome_c_pdom: bool,
 }
 
-fn spans_overlap_1based(a: ConstructSpan1, b: ConstructSpan1) -> bool {
-    a.start_1based() <= b.end_1based() && b.start_1based() <= a.end_1based()
-}
-
-/// Merges composite-3D verified cofactors with disjoint-pocket spine cofactors so multi-domain
-/// chimeras (e.g. `HBA-(G4S)3-CAH2`) never drop either domain's verified `HEM` or `ZN` ligand.
-fn merge_disjoint_verified_3d_cofactors(
-    spine_codes: &[CofactorCode],
-    spine_spans: &[VerifiedHoloCofactor],
-    extra_codes: &[CofactorCode],
-    extra_spans: &[VerifiedHoloCofactor],
-) -> (Vec<CofactorCode>, Vec<VerifiedHoloCofactor>) {
-    if extra_codes.is_empty() {
-        return (spine_codes.to_vec(), spine_spans.to_vec());
-    }
-    let mut merged_codes = extra_codes.to_vec();
-    let mut merged_spans = extra_spans.to_vec();
-    for &sp_entry in spine_spans {
-        let Some(sp_class) = sp_entry.code.classify_cofactor() else {
-            continue;
-        };
-        let sp_group = super::holo_propagate::canonical_cofactor_chemical_group(
-            sp_entry.code.as_str(),
-            sp_class,
-        );
-        let collides = extra_spans.iter().any(|ex| {
-            let ex_group = ex.code.classify_cofactor().and_then(|cl| {
-                super::holo_propagate::canonical_cofactor_chemical_group(ex.code.as_str(), cl)
-            });
-            let same_species =
-                (sp_group.is_some() && sp_group == ex_group) || sp_entry.code == ex.code;
-            let overlapping_pocket = match (sp_entry.binding_span, ex.binding_span) {
-                (Some(sa), Some(sb)) => spans_overlap_1based(sa, sb),
-                _ => true,
-            };
-            same_species && overlapping_pocket
-        });
-        if !collides && sp_entry.binding_span.is_some() {
-            merged_spans.push(sp_entry);
-            if !merged_codes.contains(&sp_entry.code) {
-                merged_codes.push(sp_entry.code);
-            }
-        }
-    }
-    (merged_codes, merged_spans)
-}
-
 pub(super) fn partition_and_merge_chain_motifs(
     input: &SingleChainAuditInput<'_>,
     bio: &BiophysicsSummaryDto,
@@ -580,58 +522,23 @@ pub(super) fn partition_and_merge_chain_motifs(
     pdom: &MotifMergePdomInputs<'_>,
 ) -> PartitionedChainMotifs {
     let sp_cleavage_pos = soluble_core_crop.signal_peptide_cleavage_pos;
-    let metal_coordinated_residues = evo_3d
+    let model = &evo_3d.structural_model;
+    let active_surface = model
         .surface_audit
         .as_ref()
-        .map_or(&[][..], |s| s.metal_coordinated_residues.as_slice());
-    // INV-W2A-NGLYC-OST-6 / INV-1.3: assemble untruncated covalent 3D disulfide-bonded Cys
-    // positions from `spine.core.anchors` (`usize::MAX` cap), `spine.interchain_disulfide_mask`,
-    // and `surface_audit.disulfide_pairs` so >16-disulfide glycoproteins (e.g., EGFR) never
-    // silently drop bridges beyond `MAX_REPORTED_CYS_AUDIT_ENTRIES = 16`.
-    let mut disulfide_bonded_residues: Vec<ConstructPos1> = Vec::new();
-    for anchor in &input.spine.core.anchors {
-        if anchor.kind == CoreAnchorKind::DisulfideBridge {
-            if let Some(p1) = ConstructPos1::new(anchor.core_start_pos()) {
-                disulfide_bonded_residues.push(p1);
-            }
-            if let Some(p2) = ConstructPos1::new(anchor.core_end_pos()) {
-                disulfide_bonded_residues.push(p2);
-            }
-        }
-    }
-    for (idx, &is_ss) in input
-        .spine
-        .interchain_disulfide_mask
-        .as_bool_slice()
-        .iter()
-        .enumerate()
-    {
-        if is_ss
-            && let Ok(pos1) = u16::try_from(idx.saturating_add(1))
-            && let Some(p) = ConstructPos1::new(pos1)
-        {
-            disulfide_bonded_residues.push(p);
-        }
-    }
-    if let Some(s) = evo_3d.surface_audit.as_ref() {
-        for p in &s.disulfide_pairs {
-            disulfide_bonded_residues.push(p.res_i_1based);
-            disulfide_bonded_residues.push(p.res_j_1based);
-        }
-    }
-    disulfide_bonded_residues.sort_unstable();
-    disulfide_bonded_residues.dedup();
-    disulfide_bonded_residues.shrink_to_fit();
-    let (merged_verified_codes, merged_verified_spans) = merge_disjoint_verified_3d_cofactors(
-        &input.spine.verified_3d_cofactors,
-        &input.spine.verified_3d_cofactor_spans,
-        &evo_3d.extra_verified_3d_cofactors,
-        &evo_3d.extra_verified_3d_cofactor_spans,
-    );
+        .or(evo_3d.surface_audit.as_ref());
+    let metal_coordinated_residues =
+        active_surface.map_or(&[][..], |s| s.metal_coordinated_residues.as_slice());
+
+    // Phase 3C (`Plan §1.3`): `ChainStructuralModel` is the exclusive Stage 3 authority for
+    // untruncated disulfides, redox-occupied Cys, verified 3D cofactors, and experimental coverage
+    // flags — eliminating superseded primary-spine leaks on composite multi-domain chains.
     let mut motifs = partition_spine_chain_motifs(&SpineMotifPartitionSpec {
         spine: input.spine,
-        verified_3d_cofactors: &merged_verified_codes,
-        verified_3d_cofactor_spans: &merged_verified_spans,
+        structural_model: model,
+        verified_3d_cofactors: &model.verified_3d_cofactors,
+        verified_3d_cofactor_spans: &model.verified_3d_cofactor_spans,
+        has_full_cov_exp_pdb: model.has_full_cov_exp_pdb,
         construct_slice: input.chain.as_polypeptide_slice(),
         intent: input.query.intent,
         has_signal_peptide: bio.has_signal_peptide,
@@ -643,27 +550,20 @@ pub(super) fn partition_and_merge_chain_motifs(
         mature_span: cleavage_profile.mature_span,
         topology_spans: &soluble_core_crop.topology_spans,
         metal_coordinated_residues,
-        disulfide_bonded_residues: &disulfide_bonded_residues,
-        redox_occupied_cys_1based: &evo_3d.redox_occupied_cys_1based,
+        disulfide_bonded_residues: &model.disulfide_bonded_cys_1based,
+        redox_occupied_cys_1based: &model.redox_occupied_cys_1based,
         pdom_sea_spans: pdom.pdom_sea_spans,
         pdom_cofactors: pdom.pdom_cofactors,
         has_cytochrome_c_pdom: pdom.has_cytochrome_c_pdom,
     });
-    let pre_resolved_3d = input.spine.pre_resolved_3d.as_deref();
-    let has_full_cov_resolved_exp_pdb = has_full_coverage_experimental_pdb(
-        pre_resolved_3d,
-        input.spine.core.projection.as_ref(),
-        input.chain.as_polypeptide_slice().len(),
-    ) && pre_resolved_3d
-        .is_some_and(|p3d| p3d.resolved_3d.resolution_angstroms.is_some());
     merge_extra_cofactors(
         &mut motifs.cofactors,
         raw_cofactor_hints,
         &ExtraCofactorMergeCtx {
-            surface_audit: evo_3d.surface_audit.as_ref(),
+            surface_audit: active_surface,
             has_signal_peptide: bio.has_signal_peptide,
             clade_neff: evo_3d.clade_neff,
-            has_full_cov_resolved_exp_pdb,
+            has_full_cov_resolved_exp_pdb: model.has_full_cov_resolved_exp_pdb,
         },
     );
     motifs
@@ -792,11 +692,49 @@ fn compute_single_residue_hse_up(
 
 fn resolve_sequon_3d_steric_evidence(
     ctx: &ContextualMotifContext<'_>,
+    structural_model: Option<&ChainStructuralModel>,
     asn_q0: usize,
     asn_pos_1based: u16,
     sorted_disulfide_u16: &[u16],
     canon_gaps: &[pvault_3d::PolymerGapRun],
 ) -> Nglyc3dStericEvidence {
+    if let Some(model) = structural_model
+        && !model.domains.is_empty()
+    {
+        let Some((dom, local_q0)) = model.resolve_domain_at_construct0(asn_q0) else {
+            return Nglyc3dStericEvidence::Unmodeled1d;
+        };
+        let Some(a_idx) = dom.projection.construct_to_atom_usize(local_q0) else {
+            return Nglyc3dStericEvidence::Unmodeled1d;
+        };
+        let atoms = dom.template.atoms0.as_slice();
+        let Some(hse_up) = dom
+            .per_res_hse
+            .get(a_idx)
+            .map(|s| s.hse_up)
+            .or_else(|| compute_single_residue_hse_up(atoms, a_idx))
+        else {
+            return Nglyc3dStericEvidence::Unmodeled1d;
+        };
+        let dom_canon_gaps = canonicalize_polymer_gap_runs(
+            dom.template.resolved_3d.ensemble.state0.gap_runs.as_slice(),
+            atoms.len(),
+        );
+        let local_fold =
+            if pvault_3d::hse::is_helical_or_sheet_core_with_gaps(atoms, a_idx, &dom_canon_gaps) {
+                Nglyc3dLocalFold::SecondaryStructureCore
+            } else {
+                Nglyc3dLocalFold::CoilOrTurn
+            };
+        let disulfide_proximity =
+            classify_nglyc_disulfide_proximity(asn_pos_1based, sorted_disulfide_u16);
+        return Nglyc3dStericEvidence::Modeled3d {
+            hse_up,
+            local_fold,
+            disulfide_proximity,
+        };
+    }
+
     let Some(atoms) = ctx.atoms0 else {
         return Nglyc3dStericEvidence::Unmodeled1d;
     };
@@ -866,6 +804,7 @@ fn resolve_nglyc_loop_sidedness(
 fn scan_classified_nglyc_sites(
     ctx: &ContextualMotifContext<'_>,
     loop_sidedness_posteriors: &[pvault_core::biophysics::LoopSidednessPosterior],
+    structural_model: Option<&ChainStructuralModel>,
 ) -> Vec<ClassifiedNglycSite> {
     use pvault_core::biophysics::{
         BayesianDecisionTier, DecisionCostProfile, NglycBayesianInput, fuse_nglyc_site_occupancy,
@@ -925,6 +864,7 @@ fn scan_classified_nglyc_sites(
             }
             let steric_3d = resolve_sequon_3d_steric_evidence(
                 ctx,
+                structural_model,
                 asn_q0,
                 start_1based,
                 &sorted_ss_u16,
@@ -1221,10 +1161,25 @@ fn append_bayesian_pdom_cofactors(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn partition_chain_motifs_with_posteriors(
     matched_motifs: &[pvault_query::prosite::MatchedCatalogMotifDto],
     ctx: &ContextualMotifContext<'_>,
     loop_sidedness_posteriors: &[pvault_core::biophysics::LoopSidednessPosterior],
+) -> PartitionedChainMotifs {
+    partition_chain_motifs_with_posteriors_and_model(
+        matched_motifs,
+        ctx,
+        loop_sidedness_posteriors,
+        None,
+    )
+}
+
+pub(crate) fn partition_chain_motifs_with_posteriors_and_model(
+    matched_motifs: &[pvault_query::prosite::MatchedCatalogMotifDto],
+    ctx: &ContextualMotifContext<'_>,
+    loop_sidedness_posteriors: &[pvault_core::biophysics::LoopSidednessPosterior],
+    structural_model: Option<&ChainStructuralModel>,
 ) -> PartitionedChainMotifs {
     let _ = ctx.states_3di;
     let mut liability_motifs = Vec::new();
@@ -1232,7 +1187,7 @@ pub(crate) fn partition_chain_motifs_with_posteriors(
     let residues = ctx.construct_slice.residues();
     let seg_low_complexity_cargo =
         is_extreme_low_complexity_homopolymer(resolve_seg_cargo_slice(ctx));
-    let nglyc_sites = scan_classified_nglyc_sites(ctx, loop_sidedness_posteriors);
+    let nglyc_sites = scan_classified_nglyc_sites(ctx, loop_sidedness_posteriors, structural_model);
     let mut ploop_spans: Vec<[u16; 2]> = Vec::new();
     let mut dssp_states: Option<Vec<pvault_core::types::SecondaryStructure>> = None;
 
@@ -1872,7 +1827,6 @@ mod tests {
         use pvault_core::biophysics::{
             BayesianDecisionTier, EvidenceTrail, LoopSidednessPosterior,
         };
-        use pvault_core::types::CofactorCode;
 
         // 150-aa single-pass membrane protein with two N-X-T sequons:
         // aa 20..22 (loop 0, N-side) and aa 100..102 (loop 1, C-side) across TM 50..70.
@@ -1939,22 +1893,5 @@ mod tests {
             part.nglyc_sites[0].loop_sidedness_tier,
             BayesianDecisionTier::AmbiguousAbstain
         );
-
-        // Disjoint composite 3D + spine cofactors (HBA HEM + CAH2 ZN) both retained
-        let hem = CofactorCode::from_ascii_const(b"HEM");
-        let zn = CofactorCode::from_ascii_const(b"ZN");
-        let hem_span = VerifiedHoloCofactor {
-            code: hem,
-            binding_span: ConstructSpan1::from_raw_1based(50, 90),
-        };
-        let zn_span = VerifiedHoloCofactor {
-            code: zn,
-            binding_span: ConstructSpan1::from_raw_1based(200, 260),
-        };
-        let (merged_codes, merged_spans) =
-            merge_disjoint_verified_3d_cofactors(&[hem], &[hem_span], &[zn], &[zn_span]);
-        assert!(merged_codes.contains(&hem));
-        assert!(merged_codes.contains(&zn));
-        assert_eq!(merged_spans.len(), 2);
     }
 }

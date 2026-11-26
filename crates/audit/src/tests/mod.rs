@@ -2,6 +2,7 @@
 
 mod cofactor_ssot;
 mod coherence_oracle;
+mod composite_3d_tests;
 mod dag1_and_surface;
 mod domain_cover_and_evolution;
 mod domak_novelty_and_batch;
@@ -11,6 +12,7 @@ mod homomer_phase_a;
 mod hygiene_and_canary_gate;
 mod motifs_metals_and_rescue;
 mod multidomain_and_cropping;
+mod multidomain_chimera_3d_tests;
 mod ortholog_ranking_and_polish;
 mod pass1_engine_ssot;
 mod pass2_normalized_wire;
@@ -19,6 +21,7 @@ mod pr4_domain_scoped_evolution;
 mod preflight_and_dto;
 mod rm144_expression_host;
 mod rm145_mpnn_wave2;
+mod surface_and_rescue_tests;
 mod tag_frame_ssot;
 mod wave0_adts;
 mod wave1a_hygiene_and_batch;

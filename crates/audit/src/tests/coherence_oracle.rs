@@ -1159,12 +1159,13 @@ fn rule15_free_dithiol_on_occupied_3d_cys_positive_and_negative() {
     use crate::dto::ChainSurfaceAuditDto;
     use pvault_3d::DisulfideCysPairDto;
 
-    let make_sa =
-        |pairs: Vec<DisulfideCysPairDto>, metals: Vec<ConstructPos1>| ChainSurfaceAuditDto {
+    let make_sa = |pairs: Vec<DisulfideCysPairDto>, metals: Vec<ConstructPos1>| {
+        let pair_count = u16::try_from(pairs.len()).unwrap_or(0);
+        ChainSurfaceAuditDto {
             max_sap_8a: 0.0,
             folded_surface_residues_count: 100,
             disulfide_pairs: pairs,
-            disulfide_pairs_total_count: 1,
+            disulfide_pairs_total_count: pair_count,
             interchain_disulfide_cysteines_count: 0,
             exposed_free_cysteines: Vec::new(),
             exposed_free_cysteines_total_count: 0,
@@ -1176,10 +1177,12 @@ fn rule15_free_dithiol_on_occupied_3d_cys_positive_and_negative() {
             template_source: None,
             template_coverage_pct: None,
             projected_domains: Vec::new(),
-        };
+        }
+    };
 
     // 1. Positive (disulfide-occupied endpoints 187 & 190 -> violation)
     let mut ch_ss = minimal_chain(1);
+    ch_ss.seq_len = 220;
     ch_ss.liability_motifs = vec!["@free_dithiol_cx2c (Free Dithiol CxxC [187..=190])".to_owned()];
     ch_ss.surface_audit = Some(make_sa(
         vec![

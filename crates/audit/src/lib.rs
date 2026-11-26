@@ -19,7 +19,9 @@ mod fasta_input;
 mod linkers_orthologs;
 mod multimer;
 mod projection;
+mod rescue;
 mod sibling_assembly;
+mod structural_model;
 mod surface_and_rescue;
 mod terminal_arch;
 mod variants;
@@ -50,10 +52,8 @@ pub use fasta_input::{
 };
 pub use multimer::is_o2_labile_fes_hint;
 pub use pvault_core::types::CofactorClass;
-pub use surface_and_rescue::{
-    Cluster3dConstructEvalRequest, ClusterRescueEvalSpec, PreparedCluster3dConstructAudit,
-    ProssRescueAbstention,
-};
+pub use rescue::{ClusterRescueEvalSpec, ProssRescueAbstention};
+pub use surface_and_rescue::{Cluster3dConstructEvalRequest, PreparedCluster3dConstructAudit};
 pub use variants::{
     VariantSynthesisContext, synthesize_variant_panel_from_components,
     synthesize_variant_panel_with_context,
@@ -373,10 +373,12 @@ pub(crate) struct ExactMemberAnchor {
     pub(crate) match_frame: ExactMemberMatchFrame,
 }
 
-/// Cohesive Pass-1 domain-cover indices and complementary uncovered 0-based `[s0, e0)` segments
-/// produced when Pass-2 multi-domain enrichment is warranted (`INV-W2A-COVER-INTERVALS-1`).
+/// Cohesive Pass-1 domain-cover indices, effective segment topologies, and complementary uncovered
+/// 0-based `[s0, e0)` segments produced when Pass-2 multi-domain enrichment is warranted
+/// (`INV-W2A-COVER-INTERVALS-1`).
 pub(crate) struct Pass1CoverUncoveredPlan {
     pub(crate) cover_indices: Vec<usize>,
+    pub(crate) cover_topologies: Vec<structural_model::DomainTopologySpan>,
     pub(crate) uncovered_segments: Vec<(usize, usize)>,
 }
 
@@ -492,19 +494,23 @@ pub(crate) fn rebase_and_gate_pass2_hit(
 
 fn overlaps_pass1_cover_or_accepted(
     cand: &pvault_query::reader::TransitiveClusterHit,
-    pass1_cover_spans: &[(ClusterId, ConstructSpan1)],
+    cand_topology: &structural_model::DomainTopologySpan,
+    pass1_cover_topologies: &[(ClusterId, structural_model::DomainTopologySpan)],
     accepted_pass2: &[pvault_query::reader::TransitiveClusterHit],
+    seq_len: usize,
 ) -> bool {
-    let cand_span = cand.query_span;
-    if pass1_cover_spans
+    if pass1_cover_topologies
         .iter()
-        .any(|&(_, cov_span)| pvault_query::reader::search::spans1_overlap(cov_span, cand_span, 10))
+        .any(|(_, cov_topo)| cov_topo.overlaps(cand_topology, 10))
     {
         return true;
     }
     accepted_pass2.iter().any(|eh| {
-        eh.cluster_id == cand.cluster_id
-            && pvault_query::reader::search::spans1_overlap(eh.query_span, cand_span, 10)
+        if eh.cluster_id != cand.cluster_id {
+            return false;
+        }
+        let eh_topo = chain_eval::extract_effective_domain_topology(eh, seq_len);
+        eh_topo.overlaps(cand_topology, 10)
     })
 }
 
@@ -2211,6 +2217,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         const MAX_ITERATIVE_SECONDARY_FLANKS: usize = 3;
         let Some(Pass1CoverUncoveredPlan {
             cover_indices,
+            cover_topologies,
             uncovered_segments: initial_uncovered,
         }) = Self::pass1_cover_indices_and_uncovered_segments(matched, residues.len())
         else {
@@ -2230,10 +2237,12 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         let actual_residues = (view.centroid_arena().len() as u64).saturating_mul(8) / 5;
         let db_space = (actual_residues.max(db_num_seqs), db_num_seqs);
 
-        let pass1_cover_spans: Vec<(ClusterId, ConstructSpan1)> = cover_indices
-            .iter()
-            .map(|&idx| (matched[idx].cluster_id, matched[idx].query_span))
-            .collect();
+        let pass1_cover_topologies: Vec<(ClusterId, structural_model::DomainTopologySpan)> =
+            cover_indices
+                .iter()
+                .zip(cover_topologies)
+                .map(|(&idx, topo)| (matched[idx].cluster_id, topo))
+                .collect();
         let mut accepted_pass2: Vec<pvault_query::reader::TransitiveClusterHit> = Vec::new();
         let mut visited_flanks: Vec<(usize, usize)> =
             Vec::with_capacity(MAX_ITERATIVE_SECONDARY_FLANKS);
@@ -2279,7 +2288,15 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 else {
                     continue;
                 };
-                if overlaps_pass1_cover_or_accepted(&rebased, &pass1_cover_spans, &accepted_pass2) {
+                let cand_topo =
+                    chain_eval::extract_effective_domain_topology(&rebased, residues.len());
+                if overlaps_pass1_cover_or_accepted(
+                    &rebased,
+                    &cand_topo,
+                    &pass1_cover_topologies,
+                    &accepted_pass2,
+                    residues.len(),
+                ) {
                     continue;
                 }
                 accepted_pass2.push(rebased);

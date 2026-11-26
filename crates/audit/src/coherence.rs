@@ -121,6 +121,13 @@ pub enum CoherenceViolationKind {
     /// carried an empty label, matched the chain's primary `cluster_id`, or referenced an
     /// out-of-bounds `query_pos_1based`.
     ViolationDomainAttributionInvalid = 24,
+    /// `COH-PROJ-DOMAINS-1` (`RW-4`): `surface_audit.projected_domains` contained out-of-bounds,
+    /// overlapping/unsorted, empty-accession, zero-mapped, or `identity_pct > 100` segment entries.
+    ProjectedDomainsInvalid = 25,
+    /// `COH-COMPOSITE-3D-2` (`RW-4`): `surface_audit` contained out-of-bounds or inverted Cys
+    /// coordinates, truncated-count underflows, `template_coverage_pct > 100`, or missing
+    /// `template_accession` on a composite (`projected_domains.len() >= 2`) chain.
+    Composite3dSurfaceInconsistent = 26,
 }
 
 const _: () = assert!(core::mem::size_of::<CoherenceViolationKind>() == 1);
@@ -146,7 +153,7 @@ impl CoherenceViolation {
     }
 }
 
-/// Audits `report` against all 24 cross-diagnostic coherence invariants in a pure, zero-I/O pass.
+/// Audits `report` against all 26 cross-diagnostic coherence invariants in a pure, zero-I/O pass.
 #[must_use]
 pub fn check_report_coherence(report: &ConstructAuditReportDto) -> Vec<CoherenceViolation> {
     let mut violations = Vec::new();
@@ -174,6 +181,8 @@ pub fn check_report_coherence(report: &ConstructAuditReportDto) -> Vec<Coherence
     check_host_mismatched_n_degron(report, &mut violations);
     check_fitness_scope_invariants(report, &mut violations);
     check_violation_domain_attribution_invariants(report, &mut violations);
+    check_projected_domains_invariants(report, &mut violations);
+    check_composite_3d_surface_consistency(report, &mut violations);
     violations
 }
 
@@ -1986,6 +1995,178 @@ fn check_violation_domain_attribution_invariants(
                     ),
                 ));
             }
+        }
+    }
+}
+
+/// Rule 25 (`COH-PROJ-DOMAINS-1`, `RW-4`): Validates `surface_audit.projected_domains` bounds
+/// (`1 <= start <= end <= seq_len`), non-empty `template_accession`, `mapped_residues > 0`,
+/// `identity_pct <= 100`, and strictly ordered non-overlapping segment spans.
+fn check_projected_domains_invariants(
+    report: &ConstructAuditReportDto,
+    out: &mut Vec<CoherenceViolation>,
+) {
+    for chain in &report.chains {
+        if chain.identical_to_chain_id.is_some() {
+            continue;
+        }
+        let Some(surf) = chain.surface_audit.as_ref() else {
+            continue;
+        };
+        let mut prev_end: Option<u16> = None;
+        for dom in &surf.projected_domains {
+            let s1 = dom.query_span.start_1based();
+            let e1 = dom.query_span.end_1based();
+            if s1 > e1 || usize::from(e1) > chain.seq_len {
+                out.push(CoherenceViolation::new(
+                    CoherenceViolationKind::ProjectedDomainsInvalid,
+                    Some(chain.chain_id),
+                    format!(
+                        "Chain #{} projected_domains entry '{}' span {s1}..={e1} exceeds seq_len {}",
+                        chain.chain_id, dom.template_accession, chain.seq_len
+                    ),
+                ));
+            }
+            if dom.template_accession.trim().is_empty() {
+                out.push(CoherenceViolation::new(
+                    CoherenceViolationKind::ProjectedDomainsInvalid,
+                    Some(chain.chain_id),
+                    format!(
+                        "Chain #{} projected_domains span {s1}..={e1} has empty template_accession",
+                        chain.chain_id
+                    ),
+                ));
+            }
+            if dom.mapped_residues == 0 {
+                out.push(CoherenceViolation::new(
+                    CoherenceViolationKind::ProjectedDomainsInvalid,
+                    Some(chain.chain_id),
+                    format!(
+                        "Chain #{} projected_domains '{}' ({s1}..={e1}) has mapped_residues == 0",
+                        chain.chain_id, dom.template_accession
+                    ),
+                ));
+            }
+            if dom.identity_pct > 100 {
+                out.push(CoherenceViolation::new(
+                    CoherenceViolationKind::ProjectedDomainsInvalid,
+                    Some(chain.chain_id),
+                    format!(
+                        "Chain #{} projected_domains '{}' ({s1}..={e1}) has identity_pct {} > 100",
+                        chain.chain_id, dom.template_accession, dom.identity_pct
+                    ),
+                ));
+            }
+            if let Some(pe) = prev_end
+                && s1 <= pe
+            {
+                out.push(CoherenceViolation::new(
+                    CoherenceViolationKind::ProjectedDomainsInvalid,
+                    Some(chain.chain_id),
+                    format!(
+                        "Chain #{} projected_domains '{}' ({s1}..={e1}) overlaps or is unsorted relative to previous end {pe}",
+                        chain.chain_id, dom.template_accession
+                    ),
+                ));
+            }
+            prev_end = Some(e1);
+        }
+    }
+}
+
+/// Rule 26 (`COH-COMPOSITE-3D-2`, `RW-4`): Validates `surface_audit` Cys coordinate bounds,
+/// total-vs-reported count consistency, `template_coverage_pct <= 100`, and composite
+/// `template_accession` population when `projected_domains.len() >= 2`.
+fn check_composite_3d_surface_consistency(
+    report: &ConstructAuditReportDto,
+    out: &mut Vec<CoherenceViolation>,
+) {
+    for chain in &report.chains {
+        if chain.identical_to_chain_id.is_some() {
+            continue;
+        }
+        let Some(surf) = chain.surface_audit.as_ref() else {
+            continue;
+        };
+        for pair in &surf.disulfide_pairs {
+            let ri = pair.res_i_1based.get();
+            let rj = pair.res_j_1based.get();
+            if ri >= rj || usize::from(rj) > chain.seq_len {
+                out.push(CoherenceViolation::new(
+                    CoherenceViolationKind::Composite3dSurfaceInconsistent,
+                    Some(chain.chain_id),
+                    format!(
+                        "Chain #{} disulfide_pairs entry ({ri}, {rj}) is inverted or exceeds seq_len {}",
+                        chain.chain_id, chain.seq_len
+                    ),
+                ));
+            }
+        }
+        for cys in &surf.exposed_free_cysteines {
+            let p = cys.residue_1based.get();
+            if usize::from(p) > chain.seq_len {
+                out.push(CoherenceViolation::new(
+                    CoherenceViolationKind::Composite3dSurfaceInconsistent,
+                    Some(chain.chain_id),
+                    format!(
+                        "Chain #{} exposed_free_cysteines entry {p} exceeds seq_len {}",
+                        chain.chain_id, chain.seq_len
+                    ),
+                ));
+            }
+        }
+        if usize::from(surf.disulfide_pairs_total_count) < surf.disulfide_pairs.len() {
+            out.push(CoherenceViolation::new(
+                CoherenceViolationKind::Composite3dSurfaceInconsistent,
+                Some(chain.chain_id),
+                format!(
+                    "Chain #{} disulfide_pairs_total_count ({}) < disulfide_pairs.len() ({})",
+                    chain.chain_id,
+                    surf.disulfide_pairs_total_count,
+                    surf.disulfide_pairs.len()
+                ),
+            ));
+        }
+        if usize::from(surf.exposed_free_cysteines_total_count) < surf.exposed_free_cysteines.len()
+        {
+            out.push(CoherenceViolation::new(
+                CoherenceViolationKind::Composite3dSurfaceInconsistent,
+                Some(chain.chain_id),
+                format!(
+                    "Chain #{} exposed_free_cysteines_total_count ({}) < exposed_free_cysteines.len() ({})",
+                    chain.chain_id,
+                    surf.exposed_free_cysteines_total_count,
+                    surf.exposed_free_cysteines.len()
+                ),
+            ));
+        }
+        if let Some(cov) = surf.template_coverage_pct
+            && cov > 100
+        {
+            out.push(CoherenceViolation::new(
+                CoherenceViolationKind::Composite3dSurfaceInconsistent,
+                Some(chain.chain_id),
+                format!(
+                    "Chain #{} template_coverage_pct ({cov}) exceeds 100",
+                    chain.chain_id
+                ),
+            ));
+        }
+        if surf.projected_domains.len() >= 2
+            && surf
+                .template_accession
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+        {
+            out.push(CoherenceViolation::new(
+                CoherenceViolationKind::Composite3dSurfaceInconsistent,
+                Some(chain.chain_id),
+                format!(
+                    "Chain #{} emitted {} projected_domains with empty template_accession",
+                    chain.chain_id,
+                    surf.projected_domains.len()
+                ),
+            ));
         }
     }
 }

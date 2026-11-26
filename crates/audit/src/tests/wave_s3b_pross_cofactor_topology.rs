@@ -73,7 +73,7 @@ fn s3b_pross_depth_threshold_and_wt_rebasing_with_serp_msa_preservation() {
     let shallow_priors = build_atom_evolutionary_priors_with_input(&AtomEvolutionaryPriorInput {
         active_3d_residues: &seq,
         construct_residues: &seq,
-        construct_offset0: 0,
+        residue_map: None,
         clade_profile: &shallow_clade,
         hoisted: &hoisted,
         resolved_3d: &p3d.resolved_3d,
@@ -100,7 +100,7 @@ fn s3b_pross_depth_threshold_and_wt_rebasing_with_serp_msa_preservation() {
     let deep_priors = build_atom_evolutionary_priors_with_input(&AtomEvolutionaryPriorInput {
         active_3d_residues: &seq,
         construct_residues: &seq,
-        construct_offset0: 0,
+        residue_map: None,
         clade_profile: &deep_clade,
         hoisted: &hoisted,
         resolved_3d: &p3d.resolved_3d,

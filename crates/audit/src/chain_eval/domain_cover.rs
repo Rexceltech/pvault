@@ -9,6 +9,7 @@ use crate::dto::{
     ConstructAuditQuery, ConstructColumnViolationDto, ConstructDefectKind, DomainAttributionDto,
 };
 use crate::linkers_orthologs::PreDomakPdomResult;
+use crate::structural_model::{DomainResidueMap, DomainTopologySpan};
 use crate::surface_and_rescue::CLADE_MIN_NEFF;
 use pvault_core::biophysics::{
     CleavageEvalOptions, ConstructCompartmentIntent,
@@ -20,11 +21,11 @@ use pvault_core::epistasis::{
     compute_pairwise_indel_consistent_identity,
 };
 use pvault_core::types::{
-    CentroidCol0, ClusterId, Construct, ConstructDefect, ConstructPos1, ConstructSpan1,
+    CentroidCol0, ClusterId, Construct, ConstructDefect, ConstructPos1, ConstructSpan1, DeltaOp,
     FrameProjection, ReferenceAccessionTier, Residue, SeqId,
 };
 use pvault_query::colabfold::ParsedFastaChain;
-use pvault_query::reader::search::{TransitiveClusterHit, spans1_overlap};
+use pvault_query::reader::search::TransitiveClusterHit;
 use pvault_query::reader::{
     Centroid3dCoreState, CladeConservationProfile, ConstructViolationEvalSpec,
     HoistedClusterEpistasisTable, VaultViewportExt, ViolationSeverityTier,
@@ -79,13 +80,14 @@ const MAX_PASS2_UNCOVERED_SEGMENTS: usize = 3;
 const MIN_SEQ_LEN_FOR_PASS2_DOMAIN_COVER: usize = 100;
 
 /// Cohesive Stage 2 per-domain cover segment binding a non-overlapping homolog hit, its
-/// precomputed 0-based construct window, primary flag, and guaranteed non-empty domain label
-/// (`INV-PR4-DOMAIN-ARCH-SSOT-4`).
-pub(super) struct DomainCoverSegment<'a> {
-    pub(super) hit: &'a TransitiveClusterHit,
-    pub(super) window_0based: (usize, usize),
-    pub(super) is_primary: bool,
-    pub(super) label: String,
+/// effective [`DomainTopologySpan`], flat [`DomainResidueMap`] bijection, primary flag, and
+/// guaranteed non-empty domain label (`INV-PR4-DOMAIN-ARCH-SSOT-4`, `INV-STAGE23-DOMAIN-MAP-TOTALITY`).
+pub(crate) struct DomainCoverSegment<'a> {
+    pub(crate) hit: &'a TransitiveClusterHit,
+    pub(crate) topology: DomainTopologySpan,
+    pub(crate) residue_map: DomainResidueMap,
+    pub(crate) is_primary: bool,
+    pub(crate) label: String,
 }
 
 /// Stage 2 single-source-of-truth domain architecture constructed once per chain immediately after
@@ -116,6 +118,11 @@ impl<'a> ChainDomainArchitecture<'a> {
     #[inline]
     pub(super) const fn pre_domak_pdom(&self) -> &PreDomakPdomResult {
         &self.pre_domak_pdom
+    }
+
+    #[inline]
+    pub(super) fn pre_domak_pdom_mut(&mut self) -> &mut PreDomakPdomResult {
+        &mut self.pre_domak_pdom
     }
 
     #[inline]
@@ -370,10 +377,11 @@ fn aligned_coverage_pct(aligned_cols: usize, mature_len: usize) -> f32 {
 }
 
 /// Counts aligned mature columns and computes their 1-based inclusive expressed/eval-frame
-/// envelope strictly inside `mature_bounds` (`scored_span ⊆ mature_span`, `INV-PR4-FITNESS-SCOPE-1`).
-pub(crate) fn compute_mature_scored_span_and_count(
+/// envelope strictly inside `mature_bounds` (`scored_span ⊆ mature_span`, `INV-PR4-FITNESS-SCOPE-1`),
+/// translating domain-local indices exclusively through `residue_map`.
+pub(crate) fn compute_mature_scored_span_and_count_with_map(
     win_cols_opt: Option<&[Option<CentroidCol0>]>,
-    win_s0: usize,
+    residue_map: &DomainResidueMap,
     mature_bounds: (usize, usize),
 ) -> (usize, Option<ConstructSpan1>) {
     let Some(cols) = win_cols_opt else {
@@ -384,13 +392,13 @@ pub(crate) fn compute_mature_scored_span_and_count(
     let mut first_mat: Option<usize> = None;
     let mut last_mat: usize = 0;
     for (rel_i, opt_col) in cols.iter().enumerate() {
-        let full_i = win_s0.saturating_add(rel_i);
+        let Some(full_i) = residue_map.local_to_construct0(rel_i) else {
+            continue;
+        };
         if opt_col.is_some() && full_i >= mat_s0 && full_i < mat_e0 {
             count += 1;
-            if first_mat.is_none() {
-                first_mat = Some(full_i);
-            }
-            last_mat = full_i;
+            first_mat = Some(first_mat.map_or(full_i, |prev| prev.min(full_i)));
+            last_mat = last_mat.max(full_i);
         }
     }
     let span = first_mat.and_then(|lo| {
@@ -400,6 +408,21 @@ pub(crate) fn compute_mature_scored_span_and_count(
         )
     });
     (count, span)
+}
+
+/// Counts aligned mature columns and computes their 1-based inclusive expressed/eval-frame
+/// envelope strictly inside `mature_bounds` for a contiguous window starting at `win_s0`
+/// (`scored_span ⊆ mature_span`, `INV-PR4-FITNESS-SCOPE-1`).
+pub(crate) fn compute_mature_scored_span_and_count(
+    win_cols_opt: Option<&[Option<CentroidCol0>]>,
+    win_s0: usize,
+    mature_bounds: (usize, usize),
+) -> (usize, Option<ConstructSpan1>) {
+    let Some(cols) = win_cols_opt else {
+        return (0, None);
+    };
+    let map = DomainResidueMap::contiguous(win_s0, win_s0.saturating_add(cols.len()));
+    compute_mature_scored_span_and_count_with_map(Some(cols), &map, mature_bounds)
 }
 
 #[inline]
@@ -485,7 +508,7 @@ fn has_well_covered_annotated_domain_single(
 fn has_well_covered_annotated_domain_multidomain(
     arch: &ChainDomainArchitecture<'_>,
     mature_bounds: Option<(usize, usize)>,
-    fitness_windows: &[(usize, Vec<Option<CentroidCol0>>)],
+    fitness_windows: &[(DomainResidueMap, Vec<Option<CentroidCol0>>)],
 ) -> bool {
     let Some((mat_s0, mat_e0)) = mature_bounds else {
         return false;
@@ -503,10 +526,10 @@ fn has_well_covered_annotated_domain_multidomain(
             }
             let aligned_in_dom: usize = fitness_windows
                 .iter()
-                .map(|(win_s0, cols)| {
-                    compute_mature_scored_span_and_count(
+                .map(|(residue_map, cols)| {
+                    compute_mature_scored_span_and_count_with_map(
                         Some(cols.as_slice()),
-                        *win_s0,
+                        residue_map,
                         (eff_s0, eff_e0),
                     )
                     .0
@@ -589,27 +612,255 @@ pub(crate) fn collect_unscored_out_of_domain_positions(
     out
 }
 
-pub(super) fn select_non_overlapping_domain_cover(
+/// Minimum solid-block length (`15 aa`) below which isolated SW micro-islands flanked by large
+/// query insertions are stripped during [`extract_effective_domain_topology`] (`RW-4`).
+const MICRO_ISLAND_MIN_SOLID_BLOCK_LEN: usize = 15;
+/// Minimum flanking query-insertion gap (`10 aa` on BOTH sides) required to strip an interior
+/// `< 15 aa` SW micro-island (`ADRB2-T4L` ICL3 insertion recovery).
+const MICRO_ISLAND_INTERIOR_GAP_MIN: usize = 10;
+/// Minimum query-insertion gap (`25 aa`) separating a terminal `< 15 aa` micro-island from its
+/// sole neighbor block (`GFP-KRAS` `4867775` trailing 1-aa dots, while preserving legitimate
+/// `10..=14 aa` terminal helices/strands across `10..=24 aa` loops).
+const MICRO_ISLAND_TERMINAL_GAP_MIN: usize = 25;
+
+#[inline]
+fn clamp_span_to_seq_len(span: ConstructSpan1, seq_len: usize) -> ConstructSpan1 {
+    if seq_len == 0 {
+        return span;
+    }
+    let max_u16 = u16::try_from(seq_len).unwrap_or(u16::MAX);
+    let s1 = span.start_1based().min(max_u16).max(1);
+    let e1 = span.end_1based().min(max_u16).max(s1);
+    ConstructSpan1::from_raw_1based(s1, e1).unwrap_or(span)
+}
+
+/// Sub-twilight-zone local identity ceiling (`< 25%`; `Rost 1999`) for stripping spurious
+/// Smith-Waterman over-extension blocks separated by large gaps from a `>= 50%`-identity core.
+const SW_OVEREXTENSION_SUB_TWILIGHT_ID_PCT: usize = 25;
+/// Minimum core block length (`>= 45 aa`) and exact local identity (`>= 50%`) required before
+/// sub-twilight-zone over-extension stripping can engage (preserving genuine uniform remote homologs).
+const SW_CORE_BLOCK_MIN_LEN: usize = 45;
+const SW_CORE_BLOCK_MIN_ID_PCT: usize = 50;
+
+#[derive(Copy, Clone)]
+struct AlignedQueryBlock {
+    s0: usize,
+    e0: usize,
+    exact_matches: usize,
+}
+
+impl AlignedQueryBlock {
+    #[inline]
+    const fn len(self) -> usize {
+        self.e0.saturating_sub(self.s0)
+    }
+
+    #[inline]
+    const fn is_high_identity_core(self) -> bool {
+        let n = self.len();
+        n >= SW_CORE_BLOCK_MIN_LEN
+            && self.exact_matches.saturating_mul(100) >= n.saturating_mul(SW_CORE_BLOCK_MIN_ID_PCT)
+    }
+
+    #[inline]
+    const fn is_sub_twilight_overextension(self) -> bool {
+        let n = self.len();
+        n > 0
+            && self.exact_matches.saturating_mul(100)
+                < n.saturating_mul(SW_OVEREXTENSION_SUB_TWILIGHT_ID_PCT)
+    }
+}
+
+fn collect_aligned_query_blocks(
+    ops: &[DeltaOp],
+    start_pos: u16,
+    seq_len: usize,
+) -> Vec<AlignedQueryBlock> {
+    let mut blocks: Vec<AlignedQueryBlock> = Vec::new();
+    let mut q_cursor = usize::from(start_pos);
+    let mut cur_run: Option<AlignedQueryBlock> = None;
+    let push_run = |blocks: &mut Vec<AlignedQueryBlock>, run: AlignedQueryBlock| {
+        if let Some(prev) = blocks.last_mut()
+            && run.s0.saturating_sub(prev.e0) < MICRO_ISLAND_INTERIOR_GAP_MIN
+        {
+            prev.e0 = prev.e0.max(run.e0);
+            prev.exact_matches = prev.exact_matches.saturating_add(run.exact_matches);
+        } else {
+            blocks.push(run);
+        }
+    };
+    for op in ops {
+        match op {
+            DeltaOp::Match { len } => {
+                let n = usize::from(len.get());
+                let s0 = q_cursor.min(seq_len);
+                let e0 = q_cursor.saturating_add(n).min(seq_len);
+                let clamped = e0.saturating_sub(s0);
+                if clamped > 0 {
+                    cur_run = Some(match cur_run {
+                        Some(mut r) => {
+                            r.e0 = e0;
+                            r.exact_matches = r.exact_matches.saturating_add(clamped);
+                            r
+                        }
+                        None => AlignedQueryBlock {
+                            s0,
+                            e0,
+                            exact_matches: clamped,
+                        },
+                    });
+                }
+                q_cursor = q_cursor.saturating_add(n);
+            }
+            DeltaOp::Substitute { ranks } => {
+                let n = ranks.len();
+                let s0 = q_cursor.min(seq_len);
+                let e0 = q_cursor.saturating_add(n).min(seq_len);
+                if e0 > s0 {
+                    cur_run = Some(match cur_run {
+                        Some(mut r) => {
+                            r.e0 = e0;
+                            r
+                        }
+                        None => AlignedQueryBlock {
+                            s0,
+                            e0,
+                            exact_matches: 0,
+                        },
+                    });
+                }
+                q_cursor = q_cursor.saturating_add(n);
+            }
+            DeltaOp::Insert { .. } => {}
+            DeltaOp::Delete { len } => {
+                if let Some(run) = cur_run.take() {
+                    push_run(&mut blocks, run);
+                }
+                q_cursor = q_cursor.saturating_add(usize::from(len.get()));
+            }
+        }
+    }
+    if let Some(run) = cur_run {
+        push_run(&mut blocks, run);
+    }
+    blocks
+}
+
+fn strip_micro_islands_fixed_point(blocks: &mut Vec<AlignedQueryBlock>) {
+    let has_high_id_core = blocks.iter().any(|b| b.is_high_identity_core());
+    loop {
+        let n = blocks.len();
+        if n <= 1 {
+            break;
+        }
+        let mut next: Vec<AlignedQueryBlock> = Vec::with_capacity(n);
+        for (i, &blk) in blocks.iter().enumerate() {
+            let block_len = blk.len();
+            let is_candidate_noise = block_len < MICRO_ISLAND_MIN_SOLID_BLOCK_LEN
+                || (has_high_id_core && blk.is_sub_twilight_overextension());
+            let drop_block = if is_candidate_noise {
+                if i == 0 {
+                    blocks[1].s0.saturating_sub(blk.e0) >= MICRO_ISLAND_TERMINAL_GAP_MIN
+                } else if i + 1 == n {
+                    blk.s0.saturating_sub(blocks[n - 2].e0) >= MICRO_ISLAND_TERMINAL_GAP_MIN
+                } else {
+                    let left_gap = blk.s0.saturating_sub(blocks[i - 1].e0);
+                    let right_gap = blocks[i + 1].s0.saturating_sub(blk.e0);
+                    left_gap >= MICRO_ISLAND_INTERIOR_GAP_MIN
+                        && right_gap >= MICRO_ISLAND_INTERIOR_GAP_MIN
+                }
+            } else {
+                false
+            };
+            if !drop_block {
+                next.push(blk);
+            }
+        }
+        if next.len() == n {
+            break;
+        }
+        *blocks = next;
+    }
+}
+
+/// Extracts the effective [`DomainTopologySpan`] for `hit` inside a construct of length `seq_len`
+/// (`RW-4`), separating `>= 45 aa` internal query insertions (e.g., `ADRB2-T4L` ICL3 insertion
+/// chimeras) and collapsing spurious terminal Smith-Waterman micro-islands and sub-twilight-zone
+/// over-extensions (`GFP-KRAS` `4867775` / `KRAS-GFP` `29382523`).
+///
+/// Uses a zero-allocation fast path whenever `ops.is_empty()` or total query insertions (`Delete`)
+/// are `< 45 aa`.
+#[must_use]
+pub(crate) fn extract_effective_domain_topology(
+    hit: &TransitiveClusterHit,
+    seq_len: usize,
+) -> DomainTopologySpan {
+    let fallback = clamp_span_to_seq_len(hit.query_span, seq_len);
+    if seq_len == 0 || hit.query_to_centroid.ops.is_empty() {
+        return DomainTopologySpan::Contiguous(fallback);
+    }
+    let total_query_insertions: usize = hit
+        .query_to_centroid
+        .ops
+        .iter()
+        .map(|op| match op {
+            DeltaOp::Delete { len } => usize::from(len.get()),
+            DeltaOp::Match { .. } | DeltaOp::Substitute { .. } | DeltaOp::Insert { .. } => 0,
+        })
+        .sum();
+    if total_query_insertions < MIN_UNCOVERED_DOMAIN_SEGMENT_LEN {
+        return DomainTopologySpan::Contiguous(fallback);
+    }
+
+    let mut blocks = collect_aligned_query_blocks(
+        &hit.query_to_centroid.ops,
+        hit.query_to_centroid.start_pos,
+        seq_len,
+    );
+    strip_micro_islands_fixed_point(&mut blocks);
+    if blocks.is_empty() {
+        return DomainTopologySpan::Contiguous(fallback);
+    }
+
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(blocks.len());
+    for blk in blocks {
+        if let Some(prev) = merged.last_mut()
+            && blk.s0.saturating_sub(prev.1) < MIN_UNCOVERED_DOMAIN_SEGMENT_LEN
+        {
+            prev.1 = prev.1.max(blk.e0);
+        } else {
+            merged.push((blk.s0, blk.e0));
+        }
+    }
+    if merged.len() >= 2 {
+        merged.retain(|&(s0, e0)| e0.saturating_sub(s0) >= MICRO_ISLAND_MIN_SOLID_BLOCK_LEN);
+    }
+    DomainTopologySpan::from_segments_0based(&merged, seq_len)
+        .unwrap_or(DomainTopologySpan::Contiguous(fallback))
+}
+
+pub(crate) fn select_non_overlapping_domain_cover(
     cluster_hits: &[TransitiveClusterHit],
+    seq_len: usize,
 ) -> Vec<&TransitiveClusterHit> {
     let Some(first) = cluster_hits.first() else {
         return Vec::new();
     };
     let mut cover = Vec::with_capacity(cluster_hits.len().min(MAX_AUDITED_DOMAIN_HITS));
+    let mut cover_topos = Vec::with_capacity(cluster_hits.len().min(MAX_AUDITED_DOMAIN_HITS));
     cover.push(first);
+    cover_topos.push(extract_effective_domain_topology(first, seq_len));
     for hit in &cluster_hits[1..] {
         if cover.len() >= MAX_AUDITED_DOMAIN_HITS {
             break;
         }
-        if hit.query_span.len() < 15 {
+        let cand_topo = extract_effective_domain_topology(hit, seq_len);
+        if cand_topo.total_len() < MICRO_ISLAND_MIN_SOLID_BLOCK_LEN {
             continue;
         }
-        let cand_span = hit.query_span;
-        if !cover
-            .iter()
-            .any(|c| spans1_overlap(c.query_span, cand_span, 10))
-        {
+        if !cover_topos.iter().any(|c| c.overlaps(&cand_topo, 10)) {
             cover.push(hit);
+            cover_topos.push(cand_topo);
         }
     }
     cover
@@ -617,10 +868,9 @@ pub(super) fn select_non_overlapping_domain_cover(
 
 /// Pure $O(K \log K)$ interval complement computing 0-based half-open uncovered gaps `[s0, e0)`
 /// inside `0..seq_len` relative to a non-overlapping domain cover (`Chvátal 1979`;
-/// `Finn et al. 2011`; `INV-W2A-COVER-INTERVALS-1`).
-///
-/// Uses a zero-allocation $O(1)$ fast path for single-domain covered monomers.
-pub(super) fn find_uncovered_domain_segments(
+/// `Finn et al. 2011`; `INV-W2A-COVER-INTERVALS-1`), respecting discontinuous `>= 45 aa` internal
+/// insertion gaps while preserving a zero-allocation $O(1)$ fast path for contiguous monomers.
+pub(crate) fn find_uncovered_domain_segments(
     cover: &[&TransitiveClusterHit],
     seq_len: usize,
     min_segment_len: usize,
@@ -638,37 +888,45 @@ pub(super) fn find_uncovered_domain_segments(
         };
     }
     if cover.len() == 1 {
-        let s0 = usize::from(cover[0].query_span.start_1based().saturating_sub(1)).min(seq_len);
-        let e0 = usize::from(cover[0].query_span.end_1based())
-            .min(seq_len)
-            .max(s0);
-        let left_len = s0;
-        let right_len = seq_len.saturating_sub(e0);
-        if left_len < min_gap && right_len < min_gap {
-            return Vec::new();
+        let topo = extract_effective_domain_topology(cover[0], seq_len);
+        if let DomainTopologySpan::Contiguous(sp) = topo {
+            let s0 = usize::from(sp.start_1based().saturating_sub(1)).min(seq_len);
+            let e0 = usize::from(sp.end_1based()).min(seq_len).max(s0);
+            let left_len = s0;
+            let right_len = seq_len.saturating_sub(e0);
+            if left_len < min_gap && right_len < min_gap {
+                return Vec::new();
+            }
+            let mut gaps = Vec::with_capacity(2);
+            if left_len >= min_gap {
+                gaps.push((0, s0));
+            }
+            if right_len >= min_gap {
+                gaps.push((e0, seq_len));
+            }
+            gaps.sort_unstable_by(|a, b| (b.1 - b.0).cmp(&(a.1 - a.0)).then_with(|| a.0.cmp(&b.0)));
+            gaps.truncate(max_segments);
+            return gaps;
         }
-        let mut gaps = Vec::with_capacity(2);
-        if left_len >= min_gap {
-            gaps.push((0, s0));
-        }
-        if right_len >= min_gap {
-            gaps.push((e0, seq_len));
-        }
-        gaps.sort_unstable_by(|a, b| (b.1 - b.0).cmp(&(a.1 - a.0)).then_with(|| a.0.cmp(&b.0)));
-        gaps.truncate(max_segments);
-        return gaps;
+        let mut intervals = Vec::with_capacity(topo.segments().len());
+        topo.push_intervals_0based(seq_len, &mut intervals);
+        return complement_sorted_intervals(&mut intervals, seq_len, min_gap, max_segments);
     }
 
     let mut intervals: Vec<(usize, usize)> = Vec::with_capacity(cover.len());
     for hit in cover {
-        let s0 = usize::from(hit.query_span.start_1based().saturating_sub(1)).min(seq_len);
-        let e0 = usize::from(hit.query_span.end_1based())
-            .min(seq_len)
-            .max(s0);
-        if e0 > s0 {
-            intervals.push((s0, e0));
-        }
+        let topo = extract_effective_domain_topology(hit, seq_len);
+        topo.push_intervals_0based(seq_len, &mut intervals);
     }
+    complement_sorted_intervals(&mut intervals, seq_len, min_gap, max_segments)
+}
+
+fn complement_sorted_intervals(
+    intervals: &mut [(usize, usize)],
+    seq_len: usize,
+    min_gap: usize,
+    max_segments: usize,
+) -> Vec<(usize, usize)> {
     if intervals.is_empty() {
         return if seq_len >= min_gap {
             vec![(0, seq_len)]
@@ -677,10 +935,9 @@ pub(super) fn find_uncovered_domain_segments(
         };
     }
     intervals.sort_unstable_by_key(|&(s0, e0)| (s0, e0));
-
     let mut gaps: Vec<(usize, usize)> = Vec::with_capacity(intervals.len() + 1);
     let mut cursor = 0usize;
-    for (s0, e0) in intervals {
+    for &(s0, e0) in intervals.iter() {
         if s0 > cursor && s0 - cursor >= min_gap {
             gaps.push((cursor, s0));
         }
@@ -694,9 +951,9 @@ pub(super) fn find_uncovered_domain_segments(
     gaps
 }
 
-/// Computes Pass-1 non-overlapping cover indices and uncovered domain segments in a single entry
-/// point, short-circuiting with zero heap allocations on covered monomers
-/// (`INV-W2A-COVER-INTERVALS-1`, `INV-W2A-PASS2-BOUNDED-2`).
+/// Computes Pass-1 non-overlapping cover indices, effective topologies, and uncovered domain
+/// segments in a single entry point, short-circuiting with zero heap allocations on covered
+/// contiguous monomers (`INV-W2A-COVER-INTERVALS-1`, `INV-W2A-PASS2-BOUNDED-2`).
 fn collect_pass1_cover_indices_and_uncovered(
     cluster_hits: &[TransitiveClusterHit],
     seq_len: usize,
@@ -705,47 +962,51 @@ fn collect_pass1_cover_indices_and_uncovered(
     if seq_len < MIN_SEQ_LEN_FOR_PASS2_DOMAIN_COVER {
         return None;
     }
+    let first_topo = extract_effective_domain_topology(first, seq_len);
     // Exact zero-allocation O(1) monomer fast path: `cover[0] == cluster_hits[0]` always holds,
-    // so if `[s0, e0)` leaves `< MIN_UNCOVERED_DOMAIN_SEGMENT_LEN` on both flanks, the union of
-    // any non-overlapping cover provably leaves zero qualifying uncovered gaps.
-    let first_s0 = usize::from(first.query_span.start_1based().saturating_sub(1)).min(seq_len);
-    let first_e0 = usize::from(first.query_span.end_1based())
-        .min(seq_len)
-        .max(first_s0);
-    if first_s0 < MIN_UNCOVERED_DOMAIN_SEGMENT_LEN
-        && seq_len.saturating_sub(first_e0) < MIN_UNCOVERED_DOMAIN_SEGMENT_LEN
-    {
-        return None;
+    // so if `first_topo` is `Contiguous` and leaves `< MIN_UNCOVERED_DOMAIN_SEGMENT_LEN` on both
+    // flanks, the union of any non-overlapping cover provably leaves zero qualifying uncovered gaps.
+    if let DomainTopologySpan::Contiguous(sp) = first_topo {
+        let first_s0 = usize::from(sp.start_1based().saturating_sub(1)).min(seq_len);
+        let first_e0 = usize::from(sp.end_1based()).min(seq_len).max(first_s0);
+        if first_s0 < MIN_UNCOVERED_DOMAIN_SEGMENT_LEN
+            && seq_len.saturating_sub(first_e0) < MIN_UNCOVERED_DOMAIN_SEGMENT_LEN
+        {
+            return None;
+        }
     }
 
-    let mut cover_indices = Vec::with_capacity(cluster_hits.len().min(MAX_AUDITED_DOMAIN_HITS));
-    let mut cover_refs = Vec::with_capacity(cluster_hits.len().min(MAX_AUDITED_DOMAIN_HITS));
+    let cap = cluster_hits.len().min(MAX_AUDITED_DOMAIN_HITS);
+    let mut cover_indices = Vec::with_capacity(cap);
+    let mut cover_topologies = Vec::with_capacity(cap);
+    let mut intervals: Vec<(usize, usize)> = Vec::with_capacity(cap + 2);
     cover_indices.push(0);
-    cover_refs.push(first);
+    first_topo.push_intervals_0based(seq_len, &mut intervals);
+    cover_topologies.push(first_topo);
+
     for (idx, hit) in cluster_hits.iter().enumerate().skip(1) {
-        if cover_refs.len() >= MAX_AUDITED_DOMAIN_HITS {
+        if cover_indices.len() >= MAX_AUDITED_DOMAIN_HITS {
             break;
         }
-        if hit.query_span.len() < 15 {
+        let cand_topo = extract_effective_domain_topology(hit, seq_len);
+        if cand_topo.total_len() < MICRO_ISLAND_MIN_SOLID_BLOCK_LEN {
             continue;
         }
-        let cand_span = hit.query_span;
-        if !cover_refs
-            .iter()
-            .any(|c| spans1_overlap(c.query_span, cand_span, 10))
-        {
+        if !cover_topologies.iter().any(|c| c.overlaps(&cand_topo, 10)) {
             cover_indices.push(idx);
-            cover_refs.push(hit);
+            cand_topo.push_intervals_0based(seq_len, &mut intervals);
+            cover_topologies.push(cand_topo);
         }
     }
-    let uncovered_segments = find_uncovered_domain_segments(
-        &cover_refs,
+    let uncovered_segments = complement_sorted_intervals(
+        &mut intervals,
         seq_len,
         MIN_UNCOVERED_DOMAIN_SEGMENT_LEN,
         MAX_PASS2_UNCOVERED_SEGMENTS,
     );
     (!uncovered_segments.is_empty()).then_some(crate::Pass1CoverUncoveredPlan {
         cover_indices,
+        cover_topologies,
         uncovered_segments,
     })
 }
@@ -859,9 +1120,62 @@ pub(crate) fn compute_aligned_span_and_unaudited_segments(
     (aligned_span, unaudited)
 }
 
+/// Extracts maximal 0-based half-open covered construct intervals `[s0, e0)` from domain-local
+/// per-residue centroid column alignments mapped through `residue_map`, splitting strictly at
+/// every excision-seam segment boundary as well as any internal contiguous `None` run of length
+/// `>= min_split_gap` (`MIN_UNCOVERED_DOMAIN_SEGMENT_LEN = 45 aa`, `INV-PR4-FITNESS-SCOPE-1`,
+/// `INV-STAGE23-DOMAIN-MAP-TOTALITY`).
+pub(crate) fn aligned_intervals_from_cols_with_map(
+    cols: Option<&[Option<CentroidCol0>]>,
+    residue_map: &DomainResidueMap,
+    min_split_gap: usize,
+) -> Vec<(usize, usize)> {
+    let Some(cols) = cols else {
+        return Vec::new();
+    };
+    let mut intervals = Vec::new();
+    for seg in residue_map.segments() {
+        let mut cur_start: Option<usize> = None;
+        let mut cur_last_aligned: usize = 0;
+        let mut none_run: usize = 0;
+        let local_end = seg.local_end0().min(cols.len());
+        for (rel, col) in cols
+            .get(seg.local_start0..local_end)
+            .unwrap_or(&[])
+            .iter()
+            .enumerate()
+        {
+            if col.is_some() {
+                if let Some(s) = cur_start {
+                    if none_run >= min_split_gap {
+                        intervals.push((
+                            seg.construct_start0 + s,
+                            seg.construct_start0 + cur_last_aligned + 1,
+                        ));
+                        cur_start = Some(rel);
+                    }
+                } else {
+                    cur_start = Some(rel);
+                }
+                cur_last_aligned = rel;
+                none_run = 0;
+            } else if cur_start.is_some() {
+                none_run += 1;
+            }
+        }
+        if let Some(s) = cur_start {
+            intervals.push((
+                seg.construct_start0 + s,
+                seg.construct_start0 + cur_last_aligned + 1,
+            ));
+        }
+    }
+    intervals
+}
+
 /// Extracts maximal 0-based half-open covered intervals `[s0, e0)` from per-residue centroid
-/// column alignments, splitting whenever an internal contiguous `None` run has length
-/// `>= min_split_gap` (`MIN_UNCOVERED_DOMAIN_SEGMENT_LEN = 45 aa`, `INV-PR4-FITNESS-SCOPE-1`).
+/// column alignments on a contiguous window starting at `offset0`, splitting whenever an internal
+/// contiguous `None` run has length `>= min_split_gap`.
 pub(crate) fn aligned_intervals_from_cols(
     cols: Option<&[Option<CentroidCol0>]>,
     offset0: usize,
@@ -870,30 +1184,8 @@ pub(crate) fn aligned_intervals_from_cols(
     let Some(cols) = cols else {
         return Vec::new();
     };
-    let mut intervals = Vec::new();
-    let mut cur_start: Option<usize> = None;
-    let mut cur_last_aligned: usize = 0;
-    let mut none_run: usize = 0;
-    for (idx, col) in cols.iter().enumerate() {
-        if col.is_some() {
-            if let Some(s) = cur_start {
-                if none_run >= min_split_gap {
-                    intervals.push((offset0 + s, offset0 + cur_last_aligned + 1));
-                    cur_start = Some(idx);
-                }
-            } else {
-                cur_start = Some(idx);
-            }
-            cur_last_aligned = idx;
-            none_run = 0;
-        } else if cur_start.is_some() {
-            none_run += 1;
-        }
-    }
-    if let Some(s) = cur_start {
-        intervals.push((offset0 + s, offset0 + cur_last_aligned + 1));
-    }
-    intervals
+    let map = DomainResidueMap::contiguous(offset0, offset0.saturating_add(cols.len()));
+    aligned_intervals_from_cols_with_map(Some(cols), &map, min_split_gap)
 }
 
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
@@ -929,51 +1221,124 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
 
 const MAX_DOMAIN_WINDOW_FLANK_SLACK: usize = 4;
 
+#[derive(Copy, Clone)]
+struct FlattenedCoverSeg {
+    domain_idx: usize,
+    s0: usize,
+    e0: usize,
+    left_slack: usize,
+    right_slack: usize,
+}
+
+/// Computes globally flattened, strictly pairwise-disjoint [`DomainTopologySpan`] and
+/// [`DomainResidueMap`] pairs for every domain in `cover` (`RW-4`,
+/// `INV-STAGE23-DOMAIN-MAP-TOTALITY`).
+///
+/// Applies `<= 4 aa` (`MAX_DOMAIN_WINDOW_FLANK_SLACK`) flank slack strictly to exterior domain
+/// boundaries (`seg_idx == 0` left, `seg_idx == last` right; zero internal excision slack) and
+/// clamps every consecutive flattened segment pair at its midpoint.
+pub(crate) fn compute_domain_cover_topologies(
+    cover: &[&TransitiveClusterHit],
+    seq_len: usize,
+) -> Vec<(DomainTopologySpan, DomainResidueMap)> {
+    if cover.is_empty() {
+        return Vec::new();
+    }
+    let raw_topos: Vec<DomainTopologySpan> = cover
+        .iter()
+        .map(|h| extract_effective_domain_topology(h, seq_len))
+        .collect();
+    let mut flat: Vec<FlattenedCoverSeg> = Vec::with_capacity(cover.len() + 2);
+    for (domain_idx, (hit, topo)) in cover.iter().zip(raw_topos.iter()).enumerate() {
+        let segs = topo.segments();
+        let raw_left_slack = usize::from(hit.centroid_span.start_1based().saturating_sub(1))
+            .min(MAX_DOMAIN_WINDOW_FLANK_SLACK);
+        let raw_right_slack = usize::from(
+            hit.centroid_len
+                .saturating_sub(hit.centroid_span.end_1based()),
+        )
+        .min(MAX_DOMAIN_WINDOW_FLANK_SLACK);
+        for (seg_idx, &sp) in segs.iter().enumerate() {
+            let s0 = usize::from(sp.start_1based().saturating_sub(1)).min(seq_len);
+            let e0 = usize::from(sp.end_1based()).min(seq_len).max(s0);
+            if e0 <= s0 {
+                continue;
+            }
+            flat.push(FlattenedCoverSeg {
+                domain_idx,
+                s0,
+                e0,
+                left_slack: if seg_idx == 0 { raw_left_slack } else { 0 },
+                right_slack: if seg_idx + 1 == segs.len() {
+                    raw_right_slack
+                } else {
+                    0
+                },
+            });
+        }
+    }
+    flat.sort_unstable_by_key(|seg| (seg.s0, seg.e0, seg.domain_idx));
+
+    let m = flat.len();
+    let mut cuts = vec![0usize; m + 1];
+    cuts[m] = seq_len;
+    for i in 1..m {
+        let prev = flat[i - 1];
+        let next = flat[i];
+        let lo = prev.s0.min(next.e0);
+        let hi = prev.e0.max(next.s0).max(lo);
+        let mid = usize::midpoint(prev.e0, next.s0);
+        cuts[i] = mid.clamp(lo, hi).max(cuts[i - 1]).min(seq_len);
+    }
+
+    let mut per_domain: Vec<Vec<(usize, usize)>> = vec![Vec::new(); cover.len()];
+    for (i, seg) in flat.into_iter().enumerate() {
+        let left_bound = cuts[i];
+        let right_bound = cuts[i + 1];
+        let win_s0 = seg
+            .s0
+            .saturating_sub(seg.left_slack)
+            .clamp(left_bound, right_bound);
+        let win_e0 = seg
+            .e0
+            .saturating_add(seg.right_slack)
+            .clamp(win_s0, right_bound);
+        if win_e0 > win_s0 {
+            per_domain[seg.domain_idx].push((win_s0, win_e0));
+        }
+    }
+
+    raw_topos
+        .into_iter()
+        .zip(per_domain)
+        .map(|(fallback_topo, segs)| {
+            let map = DomainResidueMap::from_segments_0based(&segs, seq_len);
+            let topo = map.to_topology_span(seq_len).unwrap_or(fallback_topo);
+            (topo, map)
+        })
+        .collect()
+}
+
+#[cfg(test)]
 pub(crate) fn compute_domain_cover_windows(
     cover: &[&TransitiveClusterHit],
     seq_len: usize,
 ) -> Vec<(usize, usize)> {
-    if cover.is_empty() {
-        return Vec::new();
-    }
-    let mut indexed: Vec<(usize, usize, usize, usize, usize)> = cover
-        .iter()
-        .enumerate()
-        .map(|(idx, h)| {
-            let s0 = usize::from(h.query_span.start_1based() - 1).min(seq_len);
-            let e0 = usize::from(h.query_span.end_1based()).min(seq_len).max(s0);
-            let left_slack =
-                usize::from(h.centroid_span.start_1based() - 1).min(MAX_DOMAIN_WINDOW_FLANK_SLACK);
-            let right_slack =
-                usize::from(h.centroid_len.saturating_sub(h.centroid_span.end_1based()))
-                    .min(MAX_DOMAIN_WINDOW_FLANK_SLACK);
-            (idx, s0, e0, left_slack, right_slack)
+    compute_domain_cover_topologies(cover, seq_len)
+        .into_iter()
+        .map(|(topo, map)| {
+            if let Some(first) = map.segments().first()
+                && let Some(last) = map.segments().last()
+            {
+                (first.construct_start0, last.construct_end0())
+            } else {
+                let env = topo.envelope();
+                let s0 = usize::from(env.start_1based().saturating_sub(1)).min(seq_len);
+                let e0 = usize::from(env.end_1based()).min(seq_len).max(s0);
+                (s0, e0)
+            }
         })
-        .collect();
-    indexed.sort_unstable_by_key(|&(_, s0, e0, _, _)| (s0, e0));
-
-    let n = indexed.len();
-    let mut cuts = vec![0usize; n + 1];
-    cuts[n] = seq_len;
-    for i in 1..n {
-        let (_, prev_s0, prev_e0, _, _) = indexed[i - 1];
-        let (_, next_s0, next_e0, _, _) = indexed[i];
-        let lo = prev_s0.min(next_e0);
-        let hi = prev_e0.max(next_s0).max(lo);
-        let mid = usize::midpoint(prev_e0, next_s0);
-        cuts[i] = mid.clamp(lo, hi).max(cuts[i - 1]).min(seq_len);
-    }
-
-    let mut windows = vec![(0usize, seq_len); n];
-    for i in 0..n {
-        let (orig_idx, s0, e0, left_slack, right_slack) = indexed[i];
-        let left_bound = cuts[i];
-        let right_bound = cuts[i + 1];
-        let win_s0 = s0.saturating_sub(left_slack).clamp(left_bound, right_bound);
-        let win_e0 = e0.saturating_add(right_slack).clamp(win_s0, right_bound);
-        windows[orig_idx] = (win_s0, win_e0);
-    }
-    windows
+        .collect()
 }
 
 fn merge_window_violations(
@@ -1035,8 +1400,7 @@ impl MultiDomainFitnessAccumulator {
 struct WindowViolationEvalArgs<'a> {
     centroid_res: &'a [Residue],
     window_res: &'a [Residue],
-    win_s0: usize,
-    full_seq_len: usize,
+    residue_map: &'a DomainResidueMap,
     clade_profile: &'a CladeConservationProfile,
     contact_positions: &'a [CentroidCol0],
     p3d_opt: Option<&'a PrecomputedCluster3d>,
@@ -1047,13 +1411,12 @@ struct WindowViolationEvalArgs<'a> {
 }
 
 /// Projects vetted holo cofactor contacts onto `0-based` centroid columns by unioning
-/// construct-frame `vetted_contacts` (shifted to `[win_s0..win_e0)`) with direct-primary
-/// model-atom `vetted_primary_atom_contacts` (preserving indel fidelity on deleted direct-primary
-/// pocket residues, `INV-COF-SSOT-1`).
+/// construct-frame `vetted_contacts` (mapped into domain-local space via `residue_map`) with
+/// direct-primary model-atom `vetted_primary_atom_contacts` (preserving indel fidelity on deleted
+/// direct-primary pocket residues, `INV-COF-SSOT-1`, `INV-STAGE23-DOMAIN-MAP-TOTALITY`).
 fn project_vetted_cofactor_contacts_to_centroid_cols(
     window_res: &[Residue],
-    win_s0: usize,
-    win_e0: usize,
+    residue_map: &DomainResidueMap,
     centroid_residues: &[Residue],
     p3d_opt: Option<&PrecomputedCluster3d>,
     vetted_contacts: super::holo_propagate::VettedCofactorContacts<'_>,
@@ -1070,8 +1433,8 @@ fn project_vetted_cofactor_contacts_to_centroid_cols(
             .as_slice()
             .iter()
             .filter_map(|&q0| {
-                let q = usize::from(q0);
-                (q >= win_s0 && q < win_e0).then(|| u16::try_from(q - win_s0).ok())?
+                let local0 = residue_map.construct0_to_local(usize::from(q0))?;
+                u16::try_from(local0).ok()
             })
             .collect()
     };
@@ -1157,13 +1520,15 @@ struct PrimaryDomainEvoBundle {
 
 fn expand_window_cols_to_construct(
     win_cols_opt: Option<Vec<Option<CentroidCol0>>>,
-    win_s0: usize,
+    residue_map: &DomainResidueMap,
     full_seq_len: usize,
 ) -> Option<Vec<Option<CentroidCol0>>> {
     win_cols_opt.map(|local_cols| {
         let mut full = vec![None; full_seq_len];
         for (rel_i, col_opt) in local_cols.into_iter().enumerate() {
-            if let Some(slot) = full.get_mut(win_s0 + rel_i) {
+            if let Some(q0) = residue_map.local_to_construct0(rel_i)
+                && let Some(slot) = full.get_mut(q0)
+            {
                 *slot = col_opt;
             }
         }
@@ -1405,11 +1770,12 @@ pub(crate) fn build_multidomain_fitness_outcome(
     }
 }
 
-/// Cached per-domain clade profile, hoisted epistasis table, and window-local aligned columns
-/// reused by composite multi-domain `.p3d` projection with zero duplicate alignment or MSA hoisting
-/// (`INV-D3-MULTIDOMAIN-3D-PROJECTION-4`, `INV-A2-4`).
+/// Cached per-domain clade profile, hoisted epistasis table, flat [`DomainResidueMap`], and
+/// domain-local aligned columns reused by composite multi-domain `.p3d` projection with zero
+/// duplicate alignment or MSA hoisting (`INV-D3-MULTIDOMAIN-3D-PROJECTION-4`, `INV-A2-4`,
+/// `INV-STAGE23-DOMAIN-MAP-TOTALITY`).
 pub(crate) struct CachedDomainEvoEntry {
-    pub(crate) window: (usize, usize),
+    pub(crate) residue_map: DomainResidueMap,
     pub(crate) cluster_id: ClusterId,
     pub(crate) clade_profile: CladeConservationProfile,
     pub(crate) hoisted: HoistedClusterEpistasisTable,
@@ -1472,10 +1838,11 @@ impl PrimaryDomainEvoBundle {
         clade_profile: &CladeConservationProfile,
         hoisted: &HoistedClusterEpistasisTable,
         win_cols_opt: Option<Vec<Option<CentroidCol0>>>,
-        win_s0: usize,
+        residue_map: &DomainResidueMap,
         full_len: usize,
     ) -> Self {
-        let aligned_query_cols = expand_window_cols_to_construct(win_cols_opt, win_s0, full_len);
+        let aligned_query_cols =
+            expand_window_cols_to_construct(win_cols_opt, residue_map, full_len);
         let epistasis_report =
             finalize_chain_epistasis_report(clade_profile, hoisted, aligned_query_cols.as_deref());
         Self {
@@ -1497,7 +1864,7 @@ struct MultiDomainEvalState {
     total_aligned_cols: usize,
     mature_fitness_aligned_cols: usize,
     fitness_scored_span: Option<ConstructSpan1>,
-    fitness_contributing_windows: Vec<(usize, Vec<Option<CentroidCol0>>)>,
+    fitness_contributing_windows: Vec<(DomainResidueMap, Vec<Option<CentroidCol0>>)>,
     scope_guards: DomainScopedFitnessGuards,
     any_evaluated: bool,
     any_unanchored_impossible_site: bool,
@@ -1512,7 +1879,7 @@ struct MultidomainWindowEvalInput<'a> {
     chain: &'a ParsedFastaChain,
     mature_bounds: Option<(usize, usize)>,
     cluster_id: ClusterId,
-    window: (usize, usize),
+    residue_map: &'a DomainResidueMap,
     is_primary: bool,
     domain_attribution: Option<DomainAttributionDto>,
     clade_profile: &'a CladeConservationProfile,
@@ -1868,22 +2235,31 @@ fn build_multidomain_clade_outcome(
     clade_outcome
 }
 
-/// Intersects a `neff > 1.5` multi-domain window with `MatureCargoView` bounds and accumulates
-/// its MSA (or MSA+MPNN) fitness delta, aligned column count, and `DomainScoped` invariants
-/// (`INV-W1C-1`, `INV-W1C-2`, `INV-PR4-FITNESS-SCOPE-1`).
+/// Intersects a `neff > 1.5` multi-domain [`DomainResidueMap`] with `MatureCargoView` bounds and
+/// accumulates its MSA (or MSA+MPNN) fitness delta, aligned column count, and `DomainScoped`
+/// invariants (`INV-W1C-1`, `INV-W1C-2`, `INV-PR4-FITNESS-SCOPE-1`, `INV-STAGE23-DOMAIN-MAP-TOTALITY`).
 fn accumulate_window_mature_fitness(
     state: &mut MultiDomainEvalState,
     args: &MultidomainWindowEvalInput<'_>,
     win_cols_opt: Option<&[Option<CentroidCol0>]>,
     mpnn_cache: &mut super::mpnn::ChainMpnnCache,
 ) {
-    let (win_s0, win_e0) = args.window;
     let Some((mat_s0, mat_e0)) = args.mature_bounds else {
         return;
     };
-    let fit_s0 = win_s0.max(mat_s0);
-    let fit_e0 = win_e0.min(mat_e0);
-    let mat_ov_len = fit_e0.saturating_sub(fit_s0);
+    let clipped_segs: Vec<(usize, usize)> = args
+        .residue_map
+        .segments()
+        .iter()
+        .filter_map(|seg| {
+            let s0 = seg.construct_start0.max(mat_s0);
+            let e0 = seg.construct_end0().min(mat_e0);
+            (e0 > s0).then_some((s0, e0))
+        })
+        .collect();
+    let mature_dom_map =
+        DomainResidueMap::from_segments_0based(&clipped_segs, args.chain.residues.len());
+    let mat_ov_len = mature_dom_map.domain_len();
     if args.clade_profile.neff <= 1.5 {
         if mat_ov_len >= MIN_UNCOVERED_DOMAIN_SEGMENT_LEN {
             state.scope_guards.excluded_globular_domain = true;
@@ -1893,15 +2269,15 @@ fn accumulate_window_mature_fitness(
     if mat_ov_len == 0 {
         return;
     }
-    let mature_win = &args.chain.residues[fit_s0..fit_e0];
-    let mut win_fit = args.hoisted.evaluate_construct_residues_glocal(mature_win);
+    let mature_win = mature_dom_map.extract_residues(&args.chain.residues);
+    let mut win_fit = args.hoisted.evaluate_construct_residues_glocal(&mature_win);
     if args.include_epistasis
         && let (Some(p3d), Some(models)) = (args.p3d_opt, args.mpnn_models)
         && let Some(ens) = super::mpnn::try_apply_msa_plus_mpnn_single_fitness(
             &super::mpnn::MsaPlusMpnnSingleInput {
                 table: args.hoisted,
                 msa_summary: &win_fit,
-                query_residues: mature_win,
+                query_residues: &mature_win,
                 ref_residues: &args.hoisted.centroid_residues,
                 p3d,
                 mpnn_models: models,
@@ -1912,8 +2288,11 @@ fn accumulate_window_mature_fitness(
         win_fit = ens;
     }
     state.acc_fitness.push(&win_fit);
-    let (win_mat_cols, win_mat_span) =
-        compute_mature_scored_span_and_count(win_cols_opt, win_s0, (mat_s0, mat_e0));
+    let (win_mat_cols, win_mat_span) = compute_mature_scored_span_and_count_with_map(
+        win_cols_opt,
+        args.residue_map,
+        (mat_s0, mat_e0),
+    );
     state.mature_fitness_aligned_cols += win_mat_cols;
     if win_mat_cols < MIN_DOMAIN_SCOPED_SPAN_AA {
         state.scope_guards.has_sub_glocal_fitness_window = true;
@@ -1922,7 +2301,7 @@ fn accumulate_window_mature_fitness(
         if let Some(cols) = win_cols_opt {
             state
                 .fitness_contributing_windows
-                .push((win_s0, cols.to_vec()));
+                .push((args.residue_map.clone(), cols.to_vec()));
         }
     }
 }
@@ -1934,8 +2313,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         args: &MultidomainWindowEvalInput<'_>,
         mpnn_cache: &mut super::mpnn::ChainMpnnCache,
     ) {
-        let (win_s0, win_e0) = args.window;
-        let win_slice = &args.chain.residues[win_s0..win_e0];
+        let win_residues = args.residue_map.extract_residues(&args.chain.residues);
+        let win_slice: &[Residue] = &win_residues;
         state.max_domain_neff = state.max_domain_neff.max(args.clade_profile.neff);
         state.max_domain_cluster_seqs = state
             .max_domain_cluster_seqs
@@ -1961,8 +2340,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         };
         let projected_contacts = project_vetted_cofactor_contacts_to_centroid_cols(
             win_slice,
-            win_s0,
-            win_e0,
+            args.residue_map,
             &args.hoisted.centroid_residues,
             args.p3d_opt,
             args.vetted_contacts,
@@ -1976,8 +2354,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             Self::collect_window_column_violations(&WindowViolationEvalArgs {
                 centroid_res: &args.hoisted.centroid_residues,
                 window_res: win_slice,
-                win_s0,
-                full_seq_len: args.chain.residues.len(),
+                residue_map: args.residue_map,
                 clade_profile: args.clade_profile,
                 contact_positions: &projected_contacts,
                 p3d_opt: args.p3d_opt,
@@ -2000,7 +2377,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         state.total_denom += w_denom;
         merge_window_violations(&mut state.merged_violations, win_viols);
         state.domain_evo_cache.push(CachedDomainEvoEntry {
-            window: (win_s0, win_e0),
+            residue_map: args.residue_map.clone(),
             cluster_id: args.cluster_id,
             clade_profile: args.clade_profile.clone(),
             hoisted: args.hoisted.clone(),
@@ -2011,7 +2388,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 args.clade_profile,
                 args.hoisted,
                 win_cols_opt,
-                win_s0,
+                args.residue_map,
                 args.chain.residues.len(),
             ));
         }
@@ -2026,14 +2403,15 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         pre_domak_pdom: PreDomakPdomResult,
         seq_len: usize,
     ) -> ChainDomainArchitecture<'_> {
-        let windows = compute_domain_cover_windows(&domain_cover, seq_len);
+        let topos_and_maps = compute_domain_cover_topologies(&domain_cover, seq_len);
         let segments = domain_cover
             .iter()
-            .zip(windows)
+            .zip(topos_and_maps)
             .enumerate()
-            .map(|(k, (&hit, window_0based))| DomainCoverSegment {
+            .map(|(k, (&hit, (topology, residue_map)))| DomainCoverSegment {
                 hit,
-                window_0based,
+                topology,
+                residue_map,
                 is_primary: k == 0,
                 label: self.resolve_cluster_domain_label(hit.cluster_id),
             })
@@ -2087,9 +2465,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             .domain_evo_cache
             .iter()
             .flat_map(|e| {
-                aligned_intervals_from_cols(
+                aligned_intervals_from_cols_with_map(
                     e.aligned_win_cols.as_deref(),
-                    e.window.0,
+                    &e.residue_map,
                     MIN_UNCOVERED_DOMAIN_SEGMENT_LEN,
                 )
             })
@@ -2172,8 +2550,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let mut state = MultiDomainEvalState::default();
 
         for seg in segments {
-            let (win_s0, win_e0) = seg.window_0based;
-            if win_e0 <= win_s0 {
+            if seg.residue_map.is_empty() {
                 continue;
             }
             let p3d_opt = seg.is_primary.then_some(eval_in.pre_resolved_3d).flatten();
@@ -2183,11 +2560,20 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 query,
                 p3d_opt,
             ) else {
-                if let Some((mat_s0, mat_e0)) = mature_bounds
-                    && win_e0.min(mat_e0).saturating_sub(win_s0.max(mat_s0))
-                        >= MIN_UNCOVERED_DOMAIN_SEGMENT_LEN
-                {
-                    state.scope_guards.excluded_globular_domain = true;
+                if let Some((mat_s0, mat_e0)) = mature_bounds {
+                    let mat_ov: usize = seg
+                        .residue_map
+                        .segments()
+                        .iter()
+                        .map(|s| {
+                            s.construct_end0()
+                                .min(mat_e0)
+                                .saturating_sub(s.construct_start0.max(mat_s0))
+                        })
+                        .sum();
+                    if mat_ov >= MIN_UNCOVERED_DOMAIN_SEGMENT_LEN {
+                        state.scope_guards.excluded_globular_domain = true;
+                    }
                 }
                 continue;
             };
@@ -2198,7 +2584,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     chain,
                     mature_bounds,
                     cluster_id: seg.hit.cluster_id,
-                    window: (win_s0, win_e0),
+                    residue_map: &seg.residue_map,
                     is_primary: seg.is_primary,
                     domain_attribution: arch.attribution_for_segment(seg),
                     clade_profile,
@@ -2831,10 +3217,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 None
             }
         };
+        let full_map = DomainResidueMap::identity(chain.residues.len());
         let projected_contacts = project_vetted_cofactor_contacts_to_centroid_cols(
             &chain.residues,
-            0,
-            chain.residues.len(),
+            &full_map,
             &hoisted.centroid_residues,
             pre_resolved_3d,
             eval_in.vetted_contacts,
@@ -2844,8 +3230,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             Self::collect_window_column_violations(&WindowViolationEvalArgs {
                 centroid_res: &hoisted.centroid_residues,
                 window_res: &chain.residues,
-                win_s0: 0,
-                full_seq_len: chain.residues.len(),
+                residue_map: &full_map,
                 clade_profile: &clade_profile,
                 contact_positions: &projected_contacts,
                 p3d_opt: pre_resolved_3d,
@@ -2925,10 +3310,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             return (Vec::new(), None, false);
         };
         let has_unanchored_impossible_site = eval.has_unanchored_impossible_site;
-        let off_u16 = u16::try_from(args.win_s0).unwrap_or(u16::MAX);
-        let boundary_anchor = (args.win_s0 > 0 && args.full_seq_len > 0)
-            .then(|| ConstructPos1::try_from_usize((args.win_s0 + 1).min(args.full_seq_len)))
-            .flatten();
+        let boundary_anchor = args
+            .residue_map
+            .local_to_construct1(0)
+            .filter(|&p| p.get() > 1);
         let dtos = eval
             .violations
             .into_iter()
@@ -2938,15 +3323,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     ConstructDefect::Deleted { junction_query_pos } => (
                         ConstructDefectKind::Deleted,
                         junction_query_pos
-                            .and_then(|qp| {
-                                ConstructPos1::new(qp.to_1based().get().saturating_add(off_u16))
-                            })
+                            .and_then(|qp| args.residue_map.local_to_construct1(qp.as_usize()))
                             .or(boundary_anchor),
                         None,
                     ),
                     ConstructDefect::Substituted { query_pos, actual } => (
                         ConstructDefectKind::Substituted,
-                        ConstructPos1::new(query_pos.to_1based().get().saturating_add(off_u16)),
+                        args.residue_map.local_to_construct1(query_pos.as_usize()),
                         Some(char::from(actual.to_ascii_upper()).to_string()),
                     ),
                 };

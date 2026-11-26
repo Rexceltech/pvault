@@ -954,6 +954,19 @@ impl CargoToExpressedFrame {
                     }
                 }
             }
+            evo_3d
+                .structural_model
+                .rebase_construct_positions(usize::from(self.offset0), self.expressed_len);
+        } else if !evo_3d
+            .structural_model
+            .cofactor_pocket_mask
+            .as_bool_slice()
+            .is_empty()
+        {
+            let expanded = self
+                .expand_frame_mask(evo_3d.structural_model.cofactor_pocket_mask.as_ref())
+                .into_owned();
+            evo_3d.structural_model.cofactor_pocket_mask = FrameMask::from_vec(expanded);
         }
         if let Some(cols) = evo_3d.aligned_query_cols.take() {
             evo_3d.aligned_query_cols = Some(self.expand_aligned_cols(cols));

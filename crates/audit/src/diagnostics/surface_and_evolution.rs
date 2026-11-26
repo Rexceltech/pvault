@@ -12,9 +12,8 @@ use crate::dto::{
     ConstructDefectKind, ConstructDiagnosticItemDto, ConstructNoveltyStatus, DiagnosticActionKind,
     SharedPdbAssemblyDto,
 };
-use crate::surface_and_rescue::{
-    CLADE_MIN_NEFF, MIN_PROSS_MSA_NEFF, ProssRescueAbstention, SerpRescueAbstention,
-};
+use crate::rescue::{MIN_PROSS_MSA_NEFF, ProssRescueAbstention, SerpRescueAbstention};
+use crate::surface_and_rescue::CLADE_MIN_NEFF;
 use crate::{DisulfideClass, classify_disulfide_pair};
 use pvault_core::biophysics::{
     ConstructCompartmentIntent, ConstructDiagnosticCategory, ConstructDiagnosticSeverity,

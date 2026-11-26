@@ -143,10 +143,11 @@ fn d3_4_domain2_offset_protection_and_composite_info_diagnostic() {
     full_topo[115] = true; // local atom 15 -> full pos 116
     let metal_pos = [cpos(121)]; // local atom 20 -> full pos 121
 
+    let dom_map = crate::structural_model::DomainResidueMap::contiguous(100, 100 + win_seq.len());
     let priors = build_atom_evolutionary_priors_with_input(&AtomEvolutionaryPriorInput {
         active_3d_residues: &win_seq,
         construct_residues: &win_seq,
-        construct_offset0: 100,
+        residue_map: Some(&dom_map),
         clade_profile: &clade,
         hoisted: &hoisted,
         resolved_3d: &p3d.resolved_3d,

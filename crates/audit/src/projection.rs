@@ -2,13 +2,26 @@
 //! (`pvault_query::service::audit::projection`).
 
 use super::dto::ChainSurfaceAuditDto;
+use crate::structural_model::DomainResidueMap;
 use pvault_core::types::{
     CentroidCol, CentroidCol0, Construct, ConstructPos0, FrameMask, FrameMaskRef, FrameProjection,
-    ModelAtom, ModelAtomIdx0, Pos0, Residue, StructureSource,
+    ModelAtom, ModelAtomIdx0, PolymerGapRun, Pos0, Residue, StructureSource,
+    canonicalize_polymer_gap_runs, has_gap_run_at_slice,
 };
 use pvault_query::reader::{CladeConservationProfile, HoistedClusterEpistasisTable};
 use pvault_query::service::ResidueEvolutionaryPrior;
 use pvault_query::service::discovery::PrecomputedCluster3d;
+
+/// Half-width (`±5 aa`, up to 10 flanking positions excluding central Cys) of the local-register
+/// confidence window gating 3D disulfide calls on non-identity templates (`Chothia & Lesk 1986`,
+/// `Sánchez & Šali 1998`, `Fiser et al. 2000`).
+pub(crate) const DISULFIDE_LOCAL_REGISTER_HALF_WINDOW: usize = 5;
+/// Minimum flanking positions inside `[eff_lo..=eff_hi]` (excluding central Cys and crystallographic
+/// `PolymerGapRun` missing-density residues) required to evaluate local-register sequence identity.
+pub(crate) const DISULFIDE_LOCAL_REGISTER_MIN_FLANK_LEN: usize = 2;
+/// Minimum local flanking sequence identity (`40%`, exact integer cross-multiplication) around each
+/// paired Cys required to assert a 3D disulfide bridge on a non-identity template.
+pub(crate) const DISULFIDE_LOCAL_REGISTER_MIN_IDENTITY_PCT: usize = 40;
 
 /// Minimum mapped construct residues (`30 aa`) required for general/modeled 3D surface auditing
 /// (`INV-AUDIT-HEADER-3D-HOMOLOGY-1`).
@@ -374,6 +387,199 @@ impl<F> AtomConstructProjection<F> {
         }
     }
 
+    /// Returns `true` iff `q_idx` mapped to template atom `a_idx` satisfies local-register
+    /// confidence for 3D disulfide pairing (`Chothia & Lesk 1986`, `Sánchez & Šali 1998`,
+    /// `Fiser et al. 2000`):
+    /// 1. Identity fast path (`self.is_identity`) returns `true` in $O(1)$.
+    /// 2. Zero adjacent alignment indels immediately flanking `q_idx` (ignoring crystallographic
+    ///    `PolymerGapRun` missing-density breaks in `canon_gaps` and template/segment boundaries).
+    /// 3. `>= 40%` local sequence identity across flanking positions (`k != q_idx`) inside the
+    ///    clamped `±5 aa` window intersected with the template's modeled construct extent
+    ///    `[modeled_q_lo..=modeled_q_hi]` and the active `DomainResidueMap` segment
+    ///    `[seg_q_s0..seg_q_e0)` (excluding crystallographic missing-density gaps from `flank_len`).
+    #[must_use]
+    pub(crate) fn has_confident_disulfide_local_register(
+        &self,
+        a_idx: usize,
+        q_idx: usize,
+        ctx: DisulfideLocalRegisterCtx<'_>,
+    ) -> bool {
+        if self.is_identity {
+            return true;
+        }
+        let DisulfideLocalRegisterCtx {
+            template_residues,
+            construct_residues,
+            canon_gaps,
+            modeled_q_bounds,
+            seg_q_bounds,
+        } = ctx;
+        let c_len = construct_residues.len();
+        let t_len = template_residues.len();
+        if q_idx >= c_len || a_idx >= t_len || seg_q_bounds.1 <= seg_q_bounds.0 {
+            return false;
+        }
+        let eff_lo = seg_q_bounds.0.max(modeled_q_bounds.0);
+        let eff_hi = seg_q_bounds
+            .1
+            .saturating_sub(1)
+            .min(modeled_q_bounds.1)
+            .min(c_len.saturating_sub(1));
+        if q_idx < eff_lo || q_idx > eff_hi {
+            return false;
+        }
+        // Adjacent alignment indel checks (crystallographic `PolymerGapRun`-aware).
+        if q_idx > eff_lo
+            && a_idx > 0
+            && !has_gap_run_at_slice(canon_gaps, a_idx)
+            && self.construct_to_atom_usize(q_idx - 1) != Some(a_idx - 1)
+        {
+            return false;
+        }
+        if q_idx < eff_hi
+            && a_idx + 1 < t_len
+            && !has_gap_run_at_slice(canon_gaps, a_idx + 1)
+            && self.construct_to_atom_usize(q_idx + 1) != Some(a_idx + 1)
+        {
+            return false;
+        }
+
+        let win_lo = q_idx
+            .saturating_sub(DISULFIDE_LOCAL_REGISTER_HALF_WINDOW)
+            .max(eff_lo);
+        let win_hi = q_idx
+            .saturating_add(DISULFIDE_LOCAL_REGISTER_HALF_WINDOW)
+            .min(eff_hi);
+        let mut flank_len = 0usize;
+        let mut flank_exact = 0usize;
+        for k in win_lo..=win_hi {
+            if k == q_idx {
+                continue;
+            }
+            if let Some(ak) = self.construct_to_atom_usize(k) {
+                flank_len += 1;
+                if template_residues.get(ak) == construct_residues.get(k) {
+                    flank_exact += 1;
+                }
+            } else if !self.is_construct_pos_in_crystallographic_gap(k, eff_lo, eff_hi, canon_gaps)
+            {
+                flank_len += 1;
+            }
+        }
+        flank_len >= DISULFIDE_LOCAL_REGISTER_MIN_FLANK_LEN
+            && flank_exact.saturating_mul(100)
+                >= flank_len.saturating_mul(DISULFIDE_LOCAL_REGISTER_MIN_IDENTITY_PCT)
+    }
+
+    /// Returns `true` iff unmapped construct index `k` sits strictly between consecutive mapped
+    /// template atoms `(a_prev, a_prev + 1)` bridged by a crystallographic `PolymerGapRun`.
+    fn is_construct_pos_in_crystallographic_gap(
+        &self,
+        k: usize,
+        eff_lo: usize,
+        eff_hi: usize,
+        canon_gaps: &[PolymerGapRun],
+    ) -> bool {
+        if canon_gaps.is_empty() {
+            return false;
+        }
+        let mut prev_a: Option<usize> = None;
+        let mut p = k;
+        while p > eff_lo {
+            p -= 1;
+            if let Some(a) = self.construct_to_atom_usize(p) {
+                prev_a = Some(a);
+                break;
+            }
+        }
+        let Some(a_prev) = prev_a else {
+            return false;
+        };
+        let mut next_a: Option<usize> = None;
+        let mut n = k;
+        while n < eff_hi {
+            n += 1;
+            if let Some(a) = self.construct_to_atom_usize(n) {
+                next_a = Some(a);
+                break;
+            }
+        }
+        next_a == Some(a_prev + 1) && has_gap_run_at_slice(canon_gaps, a_prev + 1)
+    }
+
+    /// Builds a per-atom (`0..atoms_len`) untrusted-register mask marking every mapped Cys atom
+    /// failing [`Self::has_confident_disulfide_local_register`] (`None` with zero heap allocation
+    /// on identity templates or constructs with `< 2` cysteines).
+    #[must_use]
+    pub(crate) fn build_disulfide_register_untrusted_atom_mask(
+        &self,
+        p3d_ctx: &PrecomputedCluster3d,
+        construct_residues: &[Residue],
+        residue_map: Option<&DomainResidueMap>,
+    ) -> Option<Vec<bool>> {
+        if self.is_identity {
+            return None;
+        }
+        let cys_count = construct_residues
+            .iter()
+            .filter(|&&r| r == Residue::C)
+            .count();
+        if cys_count < 2 {
+            return None;
+        }
+        let atoms_len = p3d_ctx.atoms0.len();
+        let active_full = p3d_ctx.active_3d_residues();
+        let template_residues = &active_full[..atoms_len.min(active_full.len())];
+        if atoms_len == 0 || template_residues.is_empty() {
+            return None;
+        }
+        let modeled_bounds = self.modeled_construct_bounds(construct_residues.len())?;
+        let canon_gaps =
+            canonicalize_polymer_gap_runs(&p3d_ctx.resolved_3d.ensemble.state0.gap_runs, atoms_len);
+        let mut mask: Option<Vec<bool>> = None;
+        for (q_idx, &res) in construct_residues.iter().enumerate() {
+            if res != Residue::C {
+                continue;
+            }
+            let Some(a_idx) = self.construct_to_atom_usize(q_idx) else {
+                continue;
+            };
+            if a_idx >= atoms_len {
+                continue;
+            }
+            let seg_bounds = residue_map
+                .and_then(|rm| rm.local_segment_bounds(q_idx))
+                .unwrap_or((0, construct_residues.len()));
+            if !self.has_confident_disulfide_local_register(
+                a_idx,
+                q_idx,
+                DisulfideLocalRegisterCtx {
+                    template_residues,
+                    construct_residues,
+                    canon_gaps: canon_gaps.as_ref(),
+                    modeled_q_bounds: modeled_bounds,
+                    seg_q_bounds: seg_bounds,
+                },
+            ) {
+                let buf = mask.get_or_insert_with(|| vec![false; atoms_len]);
+                buf[a_idx] = true;
+            }
+        }
+        mask
+    }
+
+    fn modeled_construct_bounds(&self, construct_len: usize) -> Option<(usize, usize)> {
+        let mut first: Option<usize> = None;
+        let mut last: usize = 0;
+        for q_idx in 0..construct_len.min(self.construct_to_atom.len()) {
+            if self.construct_to_atom[q_idx].is_some() {
+                first.get_or_insert(q_idx);
+                last = q_idx;
+            }
+        }
+        first.map(|lo| (lo, last))
+    }
+
     /// Computes exact integer template coverage percentage (`0..=100`) of `construct_len`
     /// construct residues aligned onto modeled 3D template atoms (`None` when `construct_len == 0`).
     #[must_use]
@@ -596,12 +802,12 @@ fn normalize_projected_metal_residues(
 pub(crate) struct AtomEvolutionaryPriorInput<'a> {
     pub(crate) active_3d_residues: &'a [Residue],
     pub(crate) construct_residues: &'a [Residue],
-    /// `0`-based offset of `construct_residues` inside the full construct (`0` on single-template
-    /// chains; `win_s0` on composite multi-domain windows, `INV-D3-MULTIDOMAIN-3D-PROJECTION-4`).
-    /// All construct boolean protection masks (`quaternary_interface_mask`, `cofactor_pocket_mask`,
-    /// `construct_topology_exclude_mask`) and `metal_coordinated_construct_positions` are indexed
-    /// uniformly in full-construct coordinates (`full_q = construct_offset0 + q_idx`).
-    pub(crate) construct_offset0: usize,
+    /// Optional [`DomainResidueMap`] mapping domain-local indices `0..construct_residues.len()`
+    /// onto full-construct 0-based coordinates (`None` on single-template full-construct calls;
+    /// `Some(map)` on composite contiguous or discontinuous domains,
+    /// `INV-STAGE23-DOMAIN-MAP-TOTALITY`). All construct boolean protection masks and
+    /// `metal_coordinated_construct_positions` are indexed in full-construct coordinates.
+    pub(crate) residue_map: Option<&'a DomainResidueMap>,
     pub(crate) clade_profile: &'a CladeConservationProfile,
     pub(crate) hoisted: &'a HoistedClusterEpistasisTable,
     pub(crate) resolved_3d: &'a pvault_storage::p3d::ResolvedSequenceEnsemble3D,
@@ -638,10 +844,7 @@ fn compute_column_aa_priors(
         *pct_slot = (prob * 100.0).round().clamp(0.0, 100.0) as u8;
     }
     let wt_idx = wt_residue.as_usize();
-    if wt_idx >= 20
-        || !eff_depth.is_finite()
-        || eff_depth < crate::surface_and_rescue::MIN_PROSS_MSA_NEFF
-    {
+    if wt_idx >= 20 || !eff_depth.is_finite() || eff_depth < crate::rescue::MIN_PROSS_MSA_NEFF {
         return (aa_log2_odds, aa_freq_pct);
     }
     let wt_delta = col_stat.dms_delta_e[wt_idx];
@@ -676,6 +879,7 @@ struct AtomPriorColLookup<'a> {
     col_map: &'a [Option<usize>],
     q_to_clean_c_col: &'a [Option<usize>],
     projection: Option<&'a AtomConstructProjection>,
+    residue_map: Option<&'a DomainResidueMap>,
 }
 
 impl AtomPriorColLookup<'_> {
@@ -687,7 +891,8 @@ impl AtomPriorColLookup<'_> {
         }
         let c_col = self.span_start_0based.saturating_add(atom_idx);
         if c_col < self.c_len
-            && let Some(q_idx) = has_clean_5col_window(self.col_map, c_col)
+            && let Some(q_idx) =
+                has_clean_5col_window_with_map(self.col_map, c_col, self.residue_map)
         {
             return Some((c_col, q_idx));
         }
@@ -700,13 +905,14 @@ fn build_q_to_clean_c_col(
     construct_len: usize,
     col_map: &[Option<usize>],
     has_projection: bool,
+    residue_map: Option<&DomainResidueMap>,
 ) -> Vec<Option<usize>> {
     if !has_projection {
         return Vec::new();
     }
     let mut out = vec![None; construct_len];
     for c_col in 0..c_len {
-        if let Some(q_idx) = has_clean_5col_window(col_map, c_col)
+        if let Some(q_idx) = has_clean_5col_window_with_map(col_map, c_col, residue_map)
             && let Some(slot) = out.get_mut(q_idx)
         {
             *slot = Some(c_col);
@@ -774,6 +980,7 @@ pub(crate) fn build_atom_evolutionary_priors_with_input(
         construct_residues.len(),
         &col_map,
         input.projection.is_some(),
+        input.residue_map,
     );
     let col_lookup = AtomPriorColLookup {
         c_len,
@@ -781,13 +988,16 @@ pub(crate) fn build_atom_evolutionary_priors_with_input(
         col_map: &col_map,
         q_to_clean_c_col: &q_to_clean_c_col,
         projection: input.projection,
+        residue_map: input.residue_map,
     };
     let mut priors: Vec<ResidueEvolutionaryPrior> = Vec::with_capacity(num_atoms);
     for (atom_idx, &wt_3d_res) in active_3d_residues.iter().enumerate() {
         let prior = if let Some((c_col, q_idx)) = col_lookup.resolve(atom_idx)
             && let Some(&wt_residue) = construct_residues.get(q_idx)
             && (!has_explicit_chain_seq || wt_residue == wt_3d_res)
-            && let Some(full_q_idx) = input.construct_offset0.checked_add(q_idx)
+            && let Some(full_q_idx) = input
+                .residue_map
+                .map_or(Some(q_idx), |rm| rm.local_to_construct0(q_idx))
             && let Some(construct_pos) =
                 pvault_core::types::ConstructPos1::try_from_usize(full_q_idx + 1)
         {
@@ -840,7 +1050,25 @@ pub(crate) fn map_construct_to_centroid_columns(
         .collect()
 }
 
-pub(crate) fn has_clean_5col_window(col_map: &[Option<usize>], c_col: usize) -> Option<usize> {
+/// Domain-local context for evaluating local-register confidence around a projected Cys residue
+/// (`Chothia & Lesk 1986`, `Sánchez & Šali 1998`, `Fiser et al. 2000`).
+#[derive(Copy, Clone)]
+pub(crate) struct DisulfideLocalRegisterCtx<'a> {
+    pub(crate) template_residues: &'a [Residue],
+    pub(crate) construct_residues: &'a [Residue],
+    pub(crate) canon_gaps: &'a [PolymerGapRun],
+    pub(crate) modeled_q_bounds: (usize, usize),
+    pub(crate) seg_q_bounds: (usize, usize),
+}
+
+/// Checks 5-column gap-free alignment continuity around `c_col`, additionally rejecting windows
+/// that straddle an excision seam in a discontinuous [`DomainResidueMap`]
+/// (`INV-STAGE23-DOMAIN-MAP-TOTALITY`).
+pub(crate) fn has_clean_5col_window_with_map(
+    col_map: &[Option<usize>],
+    c_col: usize,
+    residue_map: Option<&DomainResidueMap>,
+) -> Option<usize> {
     let c_len = col_map.len();
     if c_col >= c_len {
         return None;
@@ -855,9 +1083,11 @@ pub(crate) fn has_clean_5col_window(col_map: &[Option<usize>], c_col: usize) -> 
     }
     let q_lo = col_map[lo]?;
     let q_hi = col_map[hi]?;
-    if q_hi.checked_sub(q_lo) == Some(hi - lo) {
-        Some(q_center)
-    } else {
-        None
+    if q_hi.checked_sub(q_lo) != Some(hi - lo) {
+        return None;
     }
+    if residue_map.is_some_and(|rm| !rm.are_contiguous_in_construct(q_lo, q_hi)) {
+        return None;
+    }
+    Some(q_center)
 }

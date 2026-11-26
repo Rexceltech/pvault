@@ -177,6 +177,7 @@ pub(super) fn run_dense_metallothionein_thiolate_cage_step(
             if res == Residue::C
                 && input.includes_atom(idx)
                 && !is_mask_set(input.topology_exclude_mask, idx)
+                && !is_mask_set(input.disulfide_register_untrusted_mask, idx)
                 && !rejected_by_mononuclear_cap
                 && msa_gate.is_none_or(|cons| cons.accepts_geometry3d_ligand(idx))
             {
