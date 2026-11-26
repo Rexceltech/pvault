@@ -1379,6 +1379,11 @@ pub(crate) fn classify_ig_biology_class(
 ) -> crate::chain_eval::IgBiologyClass {
     use crate::chain_eval::IgBiologyClass;
 
+    let n = inp.residues.len();
+    if n < 70 {
+        return IgBiologyClass::None;
+    }
+
     let mut dom_has_ig = false;
     let mut dom_v_set = 0u8;
     let mut dom_c1_set = 0u8;
@@ -1409,7 +1414,6 @@ pub(crate) fn classify_ig_biology_class(
         return IgBiologyClass::None;
     }
 
-    let n = inp.residues.len();
     let v_set_count = inp.pdom_summary.v_set_count().max(dom_v_set);
     let c1_set_count = inp.pdom_summary.c1_set_count().max(dom_c1_set);
 
@@ -1425,12 +1429,14 @@ pub(crate) fn classify_ig_biology_class(
         return IgBiologyClass::FullIgHeavy;
     }
 
-    // 2. ScFv: `<= 360 aa`, zero C1-set, scFv cue or >= 2 V-set or >= 2 non-all-VHH V-triads.
+    // 2. ScFv: `<= 360 aa`, zero C1-set, scFv cue or >= 2 non-VHH V-set/triad domains
+    //    (guards `.pdom`-annotated tandem VHHs with `v_set_count >= 2` -> `OtherIgDomain`).
     if n <= 360
         && c1_set_count == 0
         && (cues.has_scfv()
-            || v_set_count >= 2
-            || (triads.count >= 2 && !triads.all_triads_are_vhh()))
+            || (!triads.all_triads_are_vhh()
+                && !cues.has_vhh()
+                && (v_set_count >= 2 || triads.count >= 2)))
     {
         return IgBiologyClass::ScFv;
     }

@@ -320,6 +320,39 @@ fn pr4_req1_ig_biology_class_negative_controls_and_cropped_slice() {
     );
 }
 
+#[test]
+fn pr4_req1_pdom_tandem_vhh_and_short_peptide_bounds() {
+    // `.pdom`-annotated tandem VHH (`v_set_count == 2`) must NOT misclassify as `ScFv` (`INV-2`).
+    let tandem_vhh = parse_res(&format!("{CAMELID_VHH}GGGGSGGGGS{CAMELID_VHH}"));
+    for cues in [&[][..], &[Some("Bivalent anti-GFP VHH")][..]] {
+        assert_eq!(
+            classify_ig_biology_class(&IgClassifyInput {
+                pdom_summary: PdomFamilySummary::from_ig_counts(true, false, 2, 0),
+                domains: &[mk_domain("PF07686", 1, 120), mk_domain("PF07686", 131, 250)],
+                matched_motifs: &[],
+                residues: &tandem_vhh,
+                annotation_cues: cues,
+            }),
+            IgBiologyClass::OtherIgDomain
+        );
+    }
+
+    // Degenerate `< 70 aa` / empty sequences always return `IgBiologyClass::None` even with Ig cues.
+    let short_pep = parse_res("QVQLVESGGGLVQAG");
+    for seq in [&[][..], &short_pep[..]] {
+        assert_eq!(
+            classify_ig_biology_class(&IgClassifyInput {
+                pdom_summary: PdomFamilySummary::from_ig_counts(true, false, 1, 0),
+                domains: &[mk_domain("PF07686", 1, 15)],
+                matched_motifs: &[],
+                residues: seq,
+                annotation_cues: &[Some("anti-GFP nanobody scFv")],
+            }),
+            IgBiologyClass::None
+        );
+    }
+}
+
 fn make_full_igg4_surface(exposed: Vec<ExposedFreeCysDto>) -> ChainSurfaceAuditDto {
     ChainSurfaceAuditDto {
         max_sap_8a: 0.2,
@@ -1132,13 +1165,29 @@ fn pr4_req5_multiline_fasta_and_corrupted_negative_controls() {
         );
     }
 
-    // 6. Negative controls: English prose remains rejected as InvalidSequenceInput
+    // 6. Negative controls: English prose (including 2-3 word phrases & numbered Titlecase) -> InvalidSequenceInput
     for prose in [
+        "hello world",
+        "Hello world",
+        "Please audit",
         "Please audit human EGFR",
+        "Audit human EGFR",
+        "Check human EGFR",
+        "Protein fold",
+        "Sequence check",
+        "Insulin chain",
+        "1 Hello world",
+        "1 hello world",
+        "hemoglobin alpha",
+        "1 hemoglobin alpha",
         "hello world this is not a protein",
     ] {
         let p = parse_audit_chains_tolerant(prose);
-        assert!(p.chains.is_empty());
+        assert!(
+            p.chains.is_empty(),
+            "English prose '{prose}' must produce 0 chains, got {:?}",
+            p.chains
+        );
         assert!(
             p.issues
                 .iter()

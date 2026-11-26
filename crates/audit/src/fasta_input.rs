@@ -400,9 +400,36 @@ fn validate_trail_indices(lines: &[ParsedNumberedLine<'_>]) -> bool {
     }
 }
 
+#[inline]
+fn token_has_mixed_case(tok: &str) -> bool {
+    let mut has_upper = false;
+    let mut has_lower = false;
+    for b in tok.bytes() {
+        if b.is_ascii_uppercase() {
+            has_upper = true;
+        } else if b.is_ascii_lowercase() {
+            has_lower = true;
+        }
+        if has_upper && has_lower {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn token_is_canonical_20_or_gap(tok: &str) -> bool {
+    tok.bytes().all(|b| {
+        matches!(b, b'-' | b'.' | b'*')
+            || (b.is_ascii_alphabetic() && Residue::from_ascii(b).is_some_and(|r| r.as_u8() < 20))
+    })
+}
+
 /// Returns `true` iff `trimmed` is a clean `GenBank` / `UniProt` uniform-block sequence layout
-/// (uniform `>= 5`-aa pure-IUPAC blocks with optional validated boundary indices and/or step-10
-/// ruler lines), preventing lowercase 5-aa/10-aa blocks from triggering English prose rejection.
+/// (uniform-case, uniform-width pure-IUPAC blocks with optional validated boundary indices and/or
+/// step-10 ruler lines), preventing lowercase 5-aa/10-aa blocks from triggering English prose
+/// rejection while still rejecting English phrases (Titlecase, unnumbered non-10-aa word pairs,
+/// and non-canonical 2-word inputs).
 fn is_clean_uniform_sequence_block_layout(trimmed: &str) -> bool {
     let lines: Vec<ParsedNumberedLine<'_>> =
         trimmed.lines().filter_map(classify_numbered_line).collect();
@@ -413,6 +440,9 @@ fn is_clean_uniform_sequence_block_layout(trimmed: &str) -> bool {
     if seq_lines.is_empty() {
         return false;
     }
+    let has_ruler = lines
+        .iter()
+        .any(|l| matches!(l, ParsedNumberedLine::Ruler { .. }));
     let has_any_lead = seq_lines.iter().any(|l| {
         matches!(
             l,
@@ -437,7 +467,10 @@ fn is_clean_uniform_sequence_block_layout(trimmed: &str) -> bool {
     if has_any_trail && !validate_trail_indices(&lines) {
         return false;
     }
+    let has_numbering = has_any_lead || has_any_trail || has_ruler;
     let mut expected_width: Option<usize> = None;
+    let mut total_body_tokens = 0usize;
+    let mut all_canonical_20 = true;
     for (idx, ln) in seq_lines.iter().enumerate() {
         let ParsedNumberedLine::Sequence {
             body_tokens,
@@ -452,36 +485,43 @@ fn is_clean_uniform_sequence_block_layout(trimmed: &str) -> bool {
         }
         if !body_tokens
             .iter()
-            .all(|t| token_has_only_iupac_or_gap_letters(t))
+            .all(|t| token_has_only_iupac_or_gap_letters(t) && !token_has_mixed_case(t))
         {
             return false;
         }
+        total_body_tokens = total_body_tokens.saturating_add(body_tokens.len());
+        all_canonical_20 &= body_tokens.iter().all(|t| token_is_canonical_20_or_gap(t));
         let is_last_line = idx + 1 == seq_lines.len();
         if body_tokens.len() >= 2 {
             let w = body_tokens[0].len();
-            if w < 5 {
+            if w < 5 || expected_width.is_some_and(|exp| w != exp) {
                 return false;
             }
-            if let Some(exp) = expected_width {
-                if w != exp {
-                    return false;
-                }
-            } else {
-                expected_width = Some(w);
-            }
+            expected_width = Some(w);
             for (ti, tok) in body_tokens.iter().enumerate() {
                 let is_very_last = is_last_line && ti + 1 == body_tokens.len();
-                if is_very_last {
-                    if !(1..=w).contains(&tok.len()) {
-                        return false;
-                    }
-                } else if tok.len() != w {
+                let valid_len = if is_very_last {
+                    (1..=w).contains(&tok.len())
+                } else {
+                    tok.len() == w
+                };
+                if !valid_len {
                     return false;
                 }
             }
         } else if !is_last_line && body_tokens[0].len() < 10 {
             return false;
         }
+    }
+    if !has_numbering {
+        return expected_width == Some(10)
+            && (seq_lines.len() >= 2 || total_body_tokens >= 3 || all_canonical_20);
+    }
+    if expected_width.is_some_and(|w| w < 10) && seq_lines.len() < 2 && total_body_tokens < 3 {
+        return false;
+    }
+    if seq_lines.len() == 1 && total_body_tokens <= 2 && !all_canonical_20 {
+        return false;
     }
     true
 }
