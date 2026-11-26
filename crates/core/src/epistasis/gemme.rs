@@ -170,13 +170,14 @@ pub fn compute_gemme_epistasis_from_flat_msa_with_scope(
     let qnorm_epi =
         quantile_match_epistatic_to_indep(&msa.q_norm, &scaled_indep, &raw_epi, &active_cols);
 
-    // Information-coverage-calibrated GEMME combination weight (`w_indep + w_epi == 1.0`):
-    // Scales Laine et al. (2019) Eq. 8 (`0.50`) by the joint empirical information coverage
-    // (`global_cov_frac * observed_landscape_frac`) of finite `d_min(i, a)` measurements.
-    // Deep full-domain families (e.g., Pfam-A) receive strong global epistatic weight, whereas
-    // fragmented multi-domain pools or sparse global landscapes defer weight to the T_JET-weighted
-    // BLOSUM62-Dirichlet independent model instead of flat unobserved site-level ties.
-    let w_epi = (0.50 * epi_info_coverage).clamp(0.0, 0.50);
+    // Information-coverage & empirical-Bayes depth-calibrated GEMME combination weight
+    // (`w_indep + w_epi == 1.0`, `INV-MSA-POOL-QUALITY-1`):
+    // Modulates Laine et al. (2019) Eq. 8 (`0.50`) by joint empirical coverage AND smooth
+    // James-Stein depth shrinkage `w_depth(Neff) = Neff / (Neff + 200.0)` so shallow/medium
+    // MSAs shrink noisy finite-sample `d_min` variance toward `T_JET`-weighted independent
+    // log-odds while deep families converge smoothly to full global epistatic weight.
+    let w_depth = super::potts::epistatic_neff_shrinkage_weight(effective_neff);
+    let w_epi = (0.50 * epi_info_coverage * w_depth).clamp(0.0, 0.50);
     let w_indep = 1.0 - w_epi;
 
     let mut dms_delta_e_indep = vec![[0.0f32; 20]; c_len];

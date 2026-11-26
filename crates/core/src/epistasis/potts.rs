@@ -48,6 +48,26 @@ pub const MIN_POTTS_ACTIVE_COLS: usize = 2;
 /// Minimum effective MSA depth (`N_eff >= 64.0`) gating Potts inversion (`INV-EPISTASIS-NEFF64-GATE-1`).
 pub const MIN_POTTS_EFFECTIVE_NEFF: f32 = MIN_EPISTASIS_PAIRWISE_NEFF;
 
+/// Empirical-Bayes / James–Stein finite-sample half-saturation depth ($N_{0,\text{epi}} = 200.0$,
+/// James & Stein 1961; Hopf et al. 2017) governing smooth pairwise/global epistatic shrinkage
+/// $w_{\text{depth}}(N_{\text{eff}}) = N_{\text{eff}} / (N_{\text{eff}} + N_{0,\text{epi}})$
+/// (`INV-MSA-POOL-QUALITY-1`).
+pub const EPISTATIC_NEFF_SHRINKAGE_HALF_SAT: f32 = 200.0;
+
+/// Canonical smooth empirical-Bayes depth-shrinkage weight
+/// $w_{\text{depth}}(N_{\text{eff}}) = N_{\text{eff}} / (N_{\text{eff}} + 200.0) \in [0, 1)$
+/// shared across GEMME global epistasis and Potts pairwise couplings (`INV-MSA-POOL-QUALITY-1`).
+///
+/// Fails closed to `0.0` for non-finite or non-positive `effective_neff`.
+#[inline]
+#[must_use]
+pub fn epistatic_neff_shrinkage_weight(effective_neff: f32) -> f32 {
+    if !effective_neff.is_finite() || effective_neff <= 0.0 {
+        return 0.0;
+    }
+    (effective_neff / (effective_neff + EPISTATIC_NEFF_SHRINKAGE_HALF_SAT)).clamp(0.0, 1.0)
+}
+
 /// Positive conditioning floor on pseudocount shrinkage $\lambda$ (`[0.01, 1.0)`), guaranteeing
 /// $\kappa(\tilde{C}) \le 28{,}224 / \lambda \le 2.82 \times 10^6 \ll \epsilon_{f64}^{-1}$ and
 /// Cholesky pivots $\ge \sqrt{0.01 / 441} \approx 4.76 \times 10^{-3} \gg 10^{-10}$ (`INV-POTTS-MFDCA-2`).
@@ -372,6 +392,9 @@ enum PottsCouplingStorage {
 pub struct PottsDirectCouplingModel {
     regime: PottsSolverRegime,
     pseudocount_lambda: f32,
+    /// Empirical-Bayes pairwise coupling shrinkage weight `w_J(Neff) in [0, 1)`
+    /// (`INV-MSA-POOL-QUALITY-1`), synchronized with `HoistedClusterEpistasisTable::effective_neff`.
+    coupling_shrinkage: f32,
     active_cols: Vec<u16>,
     col_to_active: Vec<u16>,
     fields_zs: Vec<[f32; POTTS_NON_GAP_STATES]>,
@@ -405,6 +428,8 @@ pub struct HoistedPottsWtContext {
     capability: PottsModelCapability,
     /// Per-active-slot WT residue state (`Canonical(0..20)`, `Gap`, or `Ambiguous`).
     wt_state: Vec<PottsWtSiteState>,
+    /// Precomputed single-mutant local-field shifts `h_u(a) - h_u(wt)` in `nats`.
+    single_field_delta_nats: Vec<[f32; POTTS_NON_GAP_STATES]>,
     /// Precomputed single-mutant full-Potts Hamiltonian shifts `Delta H_single(u: wt -> a)` in `nats`.
     single_delta_h_nats: Vec<[f32; POTTS_NON_GAP_STATES]>,
 }
@@ -494,6 +519,21 @@ impl PottsDirectCouplingModel {
     #[must_use]
     pub const fn pseudocount_lambda(&self) -> f32 {
         self.pseudocount_lambda
+    }
+
+    /// Returns the empirical-Bayes pairwise coupling shrinkage weight
+    /// `w_J(Neff) = Neff / (Neff + 200.0) in [0, 1)` (`INV-MSA-POOL-QUALITY-1`).
+    #[inline]
+    #[must_use]
+    pub const fn coupling_shrinkage(&self) -> f32 {
+        self.coupling_shrinkage
+    }
+
+    /// Synchronizes [`Self::coupling_shrinkage`] when the enclosing table's `effective_neff`
+    /// changes (`INV-MSA-POOL-QUALITY-1`).
+    #[inline]
+    pub(super) fn set_coupling_shrinkage(&mut self, effective_neff: f32) {
+        self.coupling_shrinkage = epistatic_neff_shrinkage_weight(effective_neff);
     }
 
     /// Returns the strictly ascending active centroid column indices (`2 <= len <= 256`).
@@ -808,6 +848,15 @@ impl PottsDirectCouplingModel {
         self.multi_mutant_delta_j(mutations) * core::f32::consts::LOG2_E
     }
 
+    /// Evaluates [`Self::multi_mutant_delta_j_bits`] attenuated by the smooth empirical-Bayes
+    /// depth-shrinkage weight `w_J(Neff) = Neff / (Neff + 200.0)` (`INV-MSA-POOL-QUALITY-1`).
+    #[inline]
+    #[must_use]
+    pub fn shrunk_multi_mutant_delta_j_bits(&self, mutations: &[(usize, Residue, Residue)]) -> f32 {
+        let val = self.multi_mutant_delta_j_bits(mutations) * self.coupling_shrinkage;
+        if val.is_finite() { val } else { 0.0 }
+    }
+
     fn collect_active_mutations(
         &self,
         mutations: &[(usize, Residue, Residue)],
@@ -963,10 +1012,11 @@ impl PottsDirectCouplingModel {
                 },
             )
             .collect();
-        let single_delta_h_nats = match capability {
-            PottsModelCapability::ContactsOnly => {
-                vec![[0.0f32; POTTS_NON_GAP_STATES]; self.active_cols.len()]
-            }
+        let (single_field_delta_nats, single_delta_h_nats) = match capability {
+            PottsModelCapability::ContactsOnly => (
+                vec![[0.0f32; POTTS_NON_GAP_STATES]; self.active_cols.len()],
+                vec![[0.0f32; POTTS_NON_GAP_STATES]; self.active_cols.len()],
+            ),
             PottsModelCapability::GenerativeFitnessAndContacts => {
                 self.build_wt_single_delta_h_21(&wt_state)
             }
@@ -974,6 +1024,7 @@ impl PottsDirectCouplingModel {
         HoistedPottsWtContext {
             capability,
             wt_state,
+            single_field_delta_nats,
             single_delta_h_nats,
         }
     }
@@ -985,8 +1036,12 @@ impl PottsDirectCouplingModel {
     fn build_wt_single_delta_h_21(
         &self,
         wt_state: &[PottsWtSiteState],
-    ) -> Vec<[f32; POTTS_NON_GAP_STATES]> {
+    ) -> (
+        Vec<[f32; POTTS_NON_GAP_STATES]>,
+        Vec<[f32; POTTS_NON_GAP_STATES]>,
+    ) {
         let k = self.active_cols.len();
+        let mut field_out = vec![[0.0f32; POTTS_NON_GAP_STATES]; k];
         let mut out = vec![[0.0f32; POTTS_NON_GAP_STATES]; k];
         for (u, &su) in wt_state.iter().enumerate() {
             let PottsWtSiteState::Canonical(wu_u8) = su else {
@@ -994,11 +1049,12 @@ impl PottsDirectCouplingModel {
             };
             let wu = usize::from(wu_u8);
             let h_wt = f64::from(self.fields_zs[u][wu]);
-            for (a, out_slot) in out[u].iter_mut().enumerate().take(POTTS_NON_GAP_STATES) {
+            for a in 0..POTTS_NON_GAP_STATES {
                 if a == wu {
                     continue;
                 }
-                let mut dh = f64::from(self.fields_zs[u][a]) - h_wt;
+                let dh_field = f64::from(self.fields_zs[u][a]) - h_wt;
+                let mut dh = dh_field;
                 for (v, &sv) in wt_state.iter().enumerate() {
                     if v == u {
                         continue;
@@ -1011,13 +1067,17 @@ impl PottsDirectCouplingModel {
                     dh += f64::from(self.coupling_entry_21_by_slot(u, a, v, bg_state))
                         - f64::from(self.coupling_entry_21_by_slot(u, wu, v, bg_state));
                 }
+                let dh_field_f32 = dh_field as f32;
                 let dh_f32 = dh as f32;
+                if dh_field_f32.is_finite() {
+                    field_out[u][a] = dh_field_f32;
+                }
                 if dh_f32.is_finite() {
-                    *out_slot = dh_f32;
+                    out[u][a] = dh_f32;
                 }
             }
         }
-        out
+        (field_out, out)
     }
 
     /// Returns the top direct-coupling pairs satisfying `|col_j - col_i| >= min_seq_sep`, ranked
@@ -1106,6 +1166,33 @@ impl HoistedPottsWtContext {
         }
     }
 
+    fn collect_wt_active_mutations(
+        &self,
+        model: &PottsDirectCouplingModel,
+        col_mutations: &[(usize, Residue, Residue)],
+        out: &mut [(usize, usize, usize); MAX_POTTS_ACTIVE_COLS],
+    ) -> usize {
+        let mut n_active = 0usize;
+        for &(col_idx, _ref_aa, mut_aa) in col_mutations {
+            let (Some(slot), Some(m_idx)) =
+                (model.active_slot(col_idx), canonical_aa_index(mut_aa))
+            else {
+                continue;
+            };
+            let Some(PottsWtSiteState::Canonical(wt_u8)) = self.wt_state.get(slot).copied() else {
+                continue;
+            };
+            let w_idx = usize::from(wt_u8);
+            if let Some(existing) = out[..n_active].iter_mut().find(|x| x.0 == slot) {
+                existing.2 = m_idx;
+            } else if n_active < MAX_POTTS_ACTIVE_COLS {
+                out[n_active] = (slot, w_idx, m_idx);
+                n_active += 1;
+            }
+        }
+        n_active
+    }
+
     /// Evaluates full Potts Hamiltonian shift $\Delta H(\sigma_{\text{mut}}) - H(\sigma_{\text{wt}})$
     /// in `nats` across centroid-column mutations `[(col_idx, wt_aa, mut_aa)]` in $O(1)$ for single
     /// mutants and $O(d^2)$ for multi-mutants (`INV-POTTS-BILINEAR-DELT-J-3`).
@@ -1123,24 +1210,7 @@ impl HoistedPottsWtContext {
         }
         let mut active_muts: [(usize, usize, usize); MAX_POTTS_ACTIVE_COLS] =
             [(0, 0, 0); MAX_POTTS_ACTIVE_COLS];
-        let mut n_active = 0usize;
-        for &(col_idx, _ref_aa, mut_aa) in col_mutations {
-            let (Some(slot), Some(m_idx)) =
-                (model.active_slot(col_idx), canonical_aa_index(mut_aa))
-            else {
-                continue;
-            };
-            let Some(PottsWtSiteState::Canonical(wt_u8)) = self.wt_state.get(slot).copied() else {
-                continue;
-            };
-            let w_idx = usize::from(wt_u8);
-            if let Some(existing) = active_muts[..n_active].iter_mut().find(|x| x.0 == slot) {
-                existing.2 = m_idx;
-            } else if n_active < MAX_POTTS_ACTIVE_COLS {
-                active_muts[n_active] = (slot, w_idx, m_idx);
-                n_active += 1;
-            }
-        }
+        let n_active = self.collect_wt_active_mutations(model, col_mutations, &mut active_muts);
         let mut sum_single = 0.0f32;
         for &(slot, w_idx, m_idx) in &active_muts[..n_active] {
             if w_idx != m_idx {
@@ -1165,6 +1235,54 @@ impl HoistedPottsWtContext {
         col_mutations: &[(usize, Residue, Residue)],
     ) -> f32 {
         self.delta_h_nats_from_col_mutations(model, col_mutations) * core::f32::consts::LOG2_E
+    }
+
+    /// Evaluates empirical-Bayes coupling-shrunk Potts Hamiltonian shift
+    /// `H_s(mut) - H_s(wt)` in `nats` where
+    /// `H_s(sigma) = sum_i h_i^ZS21(sigma_i) + w_J(Neff) * sum_{i < j} J_ij^ZS21(sigma_i, sigma_j)`
+    /// (`INV-MSA-POOL-QUALITY-1`). Strictly abstains (`0.0`) on `ContactsOnly` models.
+    #[must_use]
+    pub fn shrunk_delta_h_nats_from_col_mutations(
+        &self,
+        model: &PottsDirectCouplingModel,
+        col_mutations: &[(usize, Residue, Residue)],
+    ) -> f32 {
+        if self.capability != PottsModelCapability::GenerativeFitnessAndContacts
+            || col_mutations.is_empty()
+        {
+            return 0.0;
+        }
+        let mut active_muts: [(usize, usize, usize); MAX_POTTS_ACTIVE_COLS] =
+            [(0, 0, 0); MAX_POTTS_ACTIVE_COLS];
+        let n_active = self.collect_wt_active_mutations(model, col_mutations, &mut active_muts);
+        let w_j = model.coupling_shrinkage();
+        let mut sum_single = 0.0f32;
+        for &(slot, w_idx, m_idx) in &active_muts[..n_active] {
+            if w_idx != m_idx {
+                let dh_field = self.single_field_delta_nats[slot][m_idx];
+                let dh_coupling = self.single_delta_h_nats[slot][m_idx] - dh_field;
+                sum_single += dh_field + w_j * dh_coupling;
+            }
+        }
+        let pair_delta = if n_active >= 2 {
+            w_j * model.multi_mutant_delta_j_from_slots(&active_muts[..n_active])
+        } else {
+            0.0
+        };
+        let total = sum_single + pair_delta;
+        if total.is_finite() { total } else { 0.0 }
+    }
+
+    /// Evaluates [`Self::shrunk_delta_h_nats_from_col_mutations`] explicitly converted to `bits` (`* log2(e)`).
+    #[inline]
+    #[must_use]
+    pub fn shrunk_delta_h_bits_from_col_mutations(
+        &self,
+        model: &PottsDirectCouplingModel,
+        col_mutations: &[(usize, Residue, Residue)],
+    ) -> f32 {
+        self.shrunk_delta_h_nats_from_col_mutations(model, col_mutations)
+            * core::f32::consts::LOG2_E
     }
 }
 
@@ -3587,6 +3705,7 @@ fn finalize_potts_model(
     active_cols: Vec<u16>,
     c_len: usize,
     pseudocount_lambda: f32,
+    effective_neff: f32,
     regime: PottsSolverRegime,
 ) -> Option<PottsDirectCouplingModel> {
     let k = active_cols.len();
@@ -3669,6 +3788,7 @@ fn finalize_potts_model(
     Some(PottsDirectCouplingModel {
         regime,
         pseudocount_lambda,
+        coupling_shrinkage: epistatic_neff_shrinkage_weight(effective_neff),
         active_cols,
         col_to_active,
         fields_zs,
@@ -3736,7 +3856,14 @@ fn solve_potts_on_active_matrix(
     let Some(raw) = raw_opt else {
         return PottsSolveOutcome::abstained(PottsSolverRegime::AbstainedSingular);
     };
-    match finalize_potts_model(raw, active_cols, c_len, cfg.pseudocount_lambda, regime) {
+    match finalize_potts_model(
+        raw,
+        active_cols,
+        c_len,
+        cfg.pseudocount_lambda,
+        effective_neff,
+        regime,
+    ) {
         Some(model) => PottsSolveOutcome::solved(model),
         None => PottsSolveOutcome::abstained(PottsSolverRegime::AbstainedSingular),
     }

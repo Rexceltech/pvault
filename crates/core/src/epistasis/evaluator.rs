@@ -1770,6 +1770,16 @@ impl HoistedClusterEpistasisTable {
                 }
                 other => other,
             };
+        } else {
+            match &mut self.potts_state {
+                PottsTableState::Solved(model) => {
+                    model.set_coupling_shrinkage(self.effective_neff);
+                }
+                PottsTableState::DeferredFromWire(deferred) => {
+                    deferred.resolved = std::sync::OnceLock::new();
+                }
+                PottsTableState::Abstained(_) => {}
+            }
         }
         self.col_indel_profile = hoist_column_indel_profiles(
             &self.centroid_residues,
@@ -4282,8 +4292,8 @@ impl HoistedWtEpistasisContext {
         if col_muts.is_empty() {
             return (0.0, 0.0);
         }
-        let delta_j_bits = model.multi_mutant_delta_j_bits(&col_muts);
-        let delta_h_bits = potts_wt.delta_h_bits_from_col_mutations(model, &col_muts);
+        let delta_j_bits = model.shrunk_multi_mutant_delta_j_bits(&col_muts);
+        let delta_h_bits = potts_wt.shrunk_delta_h_bits_from_col_mutations(model, &col_muts);
         (delta_h_bits, delta_j_bits)
     }
 
