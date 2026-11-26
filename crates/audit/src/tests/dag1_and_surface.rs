@@ -874,7 +874,8 @@ fn wave5_globular_tm_refutation_preserves_full_3d_surface() {
     let spine_core =
         crate::surface_and_rescue::PrecomputedChainSpineCore::build(seq_slice, Some(&p3d));
     assert!(
-        spine_core.tm_refuted && !spine_core.soluble_core_crop.has_any_transmembrane_span(),
+        spine_core.tm_refutation == crate::surface_and_rescue::Tm3dRefutationOutcome::All
+            && !spine_core.soluble_core_crop.has_any_transmembrane_span(),
         "Globular 3D core burial must refute single internal 1D TM span inside spine_core: {:?}",
         spine_core.soluble_core_crop
     );

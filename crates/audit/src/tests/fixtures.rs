@@ -111,10 +111,15 @@ pub(super) fn derive_test_biology_class(
             chain.signal_peptide_cleavage_pos,
             chain.signal_peptide_provenance,
         ),
-        antibody_ig_v: chain
+        ig_class: if chain
             .domains
             .iter()
-            .any(|d| crate::linkers_orthologs::is_ig_pfam_family_name(&d.label)),
+            .any(|d| crate::linkers_orthologs::is_ig_pfam_family_name(&d.label))
+        {
+            crate::chain_eval::IgBiologyClass::OtherIgDomain
+        } else {
+            crate::chain_eval::IgBiologyClass::None
+        },
     }
 }
 

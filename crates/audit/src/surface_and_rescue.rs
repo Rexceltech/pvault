@@ -198,6 +198,24 @@ pub(crate) struct SpineCoreBuildSpec<'a> {
     pub(crate) direct_primary_verified_cofactors: &'a [pvault_core::types::CofactorCode],
 }
 
+/// Closed 1-byte outcome of Stage-1 per-span 3D globular-burial TM refutation (`RW-6`,
+/// `size_of::<Option<Tm3dRefutationOutcome>>() == 1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum Tm3dRefutationOutcome {
+    /// Zero candidate TM spans were refuted by 3D globular burial.
+    #[default]
+    None = 0,
+    /// A strict non-empty subset of candidate TM spans was refuted (`0 < kept < initial`);
+    /// downstream corroboration, Type-I cropping, and homolog refutation must continue on `kept`.
+    Partial = 1,
+    /// All candidate TM spans were refuted (`kept.is_empty()`); `bio.tm_helices = 0`.
+    All = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Tm3dRefutationOutcome>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<Tm3dRefutationOutcome>>() == 1);
+
 #[derive(Clone)]
 pub(crate) struct PrecomputedChainSpineCore {
     pub(crate) sp_override: SignalPeptideOverride,
@@ -211,7 +229,7 @@ pub(crate) struct PrecomputedChainSpineCore {
     pub(crate) verified_3d_hx3h_spans: Vec<[u16; 2]>,
     pub(crate) anchors: Vec<ProtectedCoreAnchor>,
     pub(crate) soluble_core_crop: SolubleCoreCropDto,
-    pub(crate) tm_refuted: bool,
+    pub(crate) tm_refutation: Tm3dRefutationOutcome,
 }
 
 struct SpineMetalDisulfidePrep {
@@ -428,7 +446,7 @@ impl PrecomputedChainSpineCore {
             soluble_core_crop: pvault_core::biophysics::compute_soluble_core_crop(
                 PolypeptideSlice::full_length(&[]),
             ),
-            tm_refuted: false,
+            tm_refutation: Tm3dRefutationOutcome::None,
         }
     }
 
@@ -469,7 +487,7 @@ impl PrecomputedChainSpineCore {
             verified_3d_hx3h_spans: Vec::new(),
             anchors,
             soluble_core_crop,
-            tm_refuted: false,
+            tm_refutation: Tm3dRefutationOutcome::None,
         }
     }
 
@@ -577,7 +595,7 @@ impl PrecomputedChainSpineCore {
             disulfide_register_untrusted_mask: disulfide_register_untrusted.as_deref(),
         });
 
-        let (mut soluble_core_crop, tm_refuted) = build_spine_crop_with_3d_tm_guard(
+        let (mut soluble_core_crop, tm_refutation) = build_spine_crop_with_3d_tm_guard(
             construct_slice,
             &anchors,
             (atoms0, gap_runs),
@@ -617,7 +635,7 @@ impl PrecomputedChainSpineCore {
             verified_3d_hx3h_spans,
             anchors,
             soluble_core_crop,
-            tm_refuted,
+            tm_refutation,
         }
     }
 }
@@ -691,57 +709,183 @@ fn build_overlaid_atom_residues(
     overlaid
 }
 
-pub(super) fn single_non_signal_tm_span(crop: &SolubleCoreCropDto) -> Option<[u16; 2]> {
-    let mut found: Option<[u16; 2]> = None;
-    for s in &crop.topology_spans {
+/// Maximum candidate TM span count supported by the 1-byte `atom_tm_owner` mask (`0..254`,
+/// reserving `u8::MAX` as `NON_TM_ATOM`); chains exceeding 254 TM spans abstain cleanly.
+const MAX_3D_TM_BURIAL_SPANS: usize = 254;
+const NON_TM_ATOM_OWNER: u8 = u8::MAX;
+
+/// Collects all candidate `TransmembraneHelix` spans from `crop.topology_spans` sorted by start,
+/// strictly abstaining (returning empty) whenever any `SignalPeptide` span is present so Type-I
+/// secreted membrane receptors are never falsely refuted (`RW-6`).
+pub(super) fn collect_non_signal_tm_spans(
+    crop: &SolubleCoreCropDto,
+) -> Vec<pvault_core::biophysics::TopologySpanDto> {
+    let mut out = Vec::new();
+    for &s in &crop.topology_spans {
         match s.kind {
-            pvault_core::biophysics::TopologySpanKind::SignalPeptide => return None,
-            pvault_core::biophysics::TopologySpanKind::TransmembraneHelix => {
-                if found.is_some() {
-                    return None;
-                }
-                found = Some([s.span.start_1based(), s.span.end_1based()]);
-            }
+            pvault_core::biophysics::TopologySpanKind::SignalPeptide => return Vec::new(),
+            pvault_core::biophysics::TopologySpanKind::TransmembraneHelix => out.push(s),
             pvault_core::biophysics::TopologySpanKind::CoiledCoil
             | pvault_core::biophysics::TopologySpanKind::LowComplexityIdr => {}
         }
     }
-    found
+    out.sort_by_key(|s| (s.span.start_1based(), s.span.end_1based()));
+    out
 }
 
+fn collect_mapped_span_atoms(
+    span_1based: [u16; 2],
+    atom_count: usize,
+    proj: &AtomConstructProjection,
+) -> Vec<usize> {
+    let [tm_s, tm_e] = span_1based;
+    let span_len = usize::from(tm_e.saturating_sub(tm_s)) + 1;
+    let mut mapped = Vec::with_capacity(span_len);
+    for pos_1b in tm_s..=tm_e {
+        if let Some(a_idx) = proj.construct_to_atom_usize(usize::from(pos_1b.saturating_sub(1)))
+            && a_idx < atom_count
+        {
+            mapped.push(a_idx);
+        }
+    }
+    mapped
+}
+
+fn span_end_to_end_vec_and_sq(
+    atoms: &[pvault_3d::nerf::BackboneResidueAtoms],
+    mapped_atoms: &[usize],
+) -> Option<([f32; 3], f32)> {
+    let first = atoms[*mapped_atoms.first()?].ca;
+    let last = atoms[*mapped_atoms.last()?].ca;
+    let dx = last[0] - first[0];
+    let dy = last[1] - first[1];
+    let dz = last[2] - first[2];
+    let sq = dx * dx + dy * dy + dz * dz;
+    sq.is_finite().then_some(([dx, dy, dz], sq))
+}
+
+fn has_3d_bilayer_bundle_partner(
+    tm_idx: usize,
+    mapped_spans: &[Vec<usize>],
+    tm_spans: &[pvault_core::biophysics::TopologySpanDto],
+    atoms: &[pvault_3d::nerf::BackboneResidueAtoms],
+) -> bool {
+    // White & Wimley (1999) / Hessa et al. (2007): genuine multi-pass TM bundles span >= 18.0 A,
+    // align along the bilayer normal (|cos| >= 0.45), and pack with >= 3 inter-helix Ca contacts
+    // within 14.0 A (196.0 A^2).
+    const MIN_BILAYER_SPAN_SQ: f32 = 18.0 * 18.0;
+    const MIN_ABS_COS_SQ: f32 = 0.45 * 0.45;
+    const INTER_HELIX_CUTOFF_SQ: f32 = 14.0 * 14.0;
+
+    if tm_spans.len() < 2 {
+        return false;
+    }
+    let span_i_len = usize::from(tm_spans[tm_idx].span.len_u16());
+    let atoms_i = &mapped_spans[tm_idx];
+    if atoms_i.len().saturating_mul(10) < span_i_len.saturating_mul(7) {
+        return false;
+    }
+    let Some((vec_i, sq_i)) = span_end_to_end_vec_and_sq(atoms, atoms_i) else {
+        return false;
+    };
+    if sq_i < MIN_BILAYER_SPAN_SQ {
+        return false;
+    }
+    for (j, other_span) in tm_spans.iter().enumerate() {
+        if j == tm_idx {
+            continue;
+        }
+        let span_j_len = usize::from(other_span.span.len_u16());
+        let atoms_j = &mapped_spans[j];
+        if atoms_j.len().saturating_mul(10) < span_j_len.saturating_mul(7) {
+            continue;
+        }
+        let Some((vec_j, sq_j)) = span_end_to_end_vec_and_sq(atoms, atoms_j) else {
+            continue;
+        };
+        if sq_j < MIN_BILAYER_SPAN_SQ {
+            continue;
+        }
+        let dot = vec_i[0] * vec_j[0] + vec_i[1] * vec_j[1] + vec_i[2] * vec_j[2];
+        if !dot.is_finite() || (dot * dot) < MIN_ABS_COS_SQ * sq_i * sq_j {
+            continue;
+        }
+        let mut contacts = 0usize;
+        for &a_i in atoms_i {
+            let ca_i = atoms[a_i].ca;
+            for &a_j in atoms_j {
+                let ca_j = atoms[a_j].ca;
+                let dx = ca_j[0] - ca_i[0];
+                let dy = ca_j[1] - ca_i[1];
+                let dz = ca_j[2] - ca_i[2];
+                if dx * dx + dy * dy + dz * dz <= INTER_HELIX_CUTOFF_SQ {
+                    contacts += 1;
+                    if contacts >= 3 {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Evaluates whether candidate TM span `tm_idx` is a buried soluble-core internal helix rather
+/// than a genuine transmembrane helix (`RW-6`):
+/// - Requires internal position (`start > 35`, `end + 15 < seq_len`, `atoms.len() >= 40`),
+///   borderline Hessa energy (`peak_score < 2.50`), and `>= 70%` 3D atom mapping.
+/// - Vetoes refutation whenever span `tm_idx` packs in a 3D bilayer-aligned bundle against
+///   another candidate TM span.
+/// - Counts 10.0 A Ca neighbors (`polymer_sep > 2`) across non-TM soluble atoms AND span
+///   `tm_idx`'s own intra-helix atoms (`atom_tm_owner[a_j] == NON_TM_ATOM_OWNER || == tm_idx`),
+///   strictly excluding OTHER TM spans so `tm == 1` preserves bit-identical `>= 14.0` calibration
+///   while multi-pass TM bundles never inflate soluble-core burial density.
 #[expect(
     clippy::cast_precision_loss,
     reason = "19-aa TM span atom count fits exactly in f32 mantissa"
 )]
-pub(super) fn is_single_internal_tm_buried_in_globular_3d(
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "caller guarantees tm_idx < tm_spans.len() <= MAX_3D_TM_BURIAL_SPANS (254) < u8::MAX"
+)]
+fn is_internal_tm_span_buried_in_globular_3d(
     seq_len: usize,
-    tm_span_1based: [u16; 2],
+    tm_idx: usize,
+    tm_spans: &[pvault_core::biophysics::TopologySpanDto],
+    mapped_spans: &[Vec<usize>],
+    atom_tm_owner: &[u8],
     (atoms, gap_runs): (
         &[pvault_3d::nerf::BackboneResidueAtoms],
         &[pvault_3d::PolymerGapRun],
     ),
-    proj: &AtomConstructProjection,
 ) -> bool {
-    let [tm_s, tm_e] = tm_span_1based;
-    if tm_s <= 35 || usize::from(tm_e).saturating_add(15) >= seq_len || atoms.len() < 40 {
+    let span = tm_spans[tm_idx];
+    let tm_s = span.span.start_1based();
+    let tm_e = span.span.end_1based();
+    if span.peak_score >= 2.50
+        || tm_s <= 35
+        || usize::from(tm_e).saturating_add(15) >= seq_len
+        || atoms.len() < 40
+    {
         return false;
     }
     let span_len = usize::from(tm_e.saturating_sub(tm_s)) + 1;
-    let mut mapped_atoms = Vec::with_capacity(span_len);
-    for pos_1b in tm_s..=tm_e {
-        if let Some(a_idx) = proj.construct_to_atom_usize(usize::from(pos_1b.saturating_sub(1)))
-            && a_idx < atoms.len()
-        {
-            mapped_atoms.push(a_idx);
-        }
-    }
-    if mapped_atoms.len() * 10 < span_len * 7 {
+    let mapped_atoms = &mapped_spans[tm_idx];
+    if mapped_atoms.len().saturating_mul(10) < span_len.saturating_mul(7) {
         return false;
     }
+    if has_3d_bilayer_bundle_partner(tm_idx, mapped_spans, tm_spans, atoms) {
+        return false;
+    }
+    let self_owner = tm_idx as u8;
     let mut total_neighbors = 0usize;
-    for &a_i in &mapped_atoms {
+    for &a_i in mapped_atoms {
         let ca_i = atoms[a_i].ca;
         for (a_j, atom_j) in atoms.iter().enumerate() {
+            let owner = atom_tm_owner[a_j];
+            if owner != NON_TM_ATOM_OWNER && owner != self_owner {
+                continue;
+            }
             if pvault_core::types::polymer_sep_slice(gap_runs, a_i.min(a_j), a_i.max(a_j)) <= 2 {
                 continue;
             }
@@ -765,26 +909,70 @@ pub(crate) fn build_spine_crop_with_3d_tm_guard(
     ),
     proj: &AtomConstructProjection,
     sp_override: SignalPeptideOverride,
-) -> (SolubleCoreCropDto, bool) {
+) -> (SolubleCoreCropDto, Tm3dRefutationOutcome) {
     let construct_residues = construct_slice.residues();
     let crop = compute_soluble_core_crop_with_anchors_and_sp(construct_slice, anchors, sp_override);
-    // Strong canonical Hessa TM helices (ΔG_app <= -2.50 kcal/mol, peak_score >= 2.50) are never
-    // refuted as buried globular soluble artifacts; only borderline single-TM candidates are checked.
-    if let Some(tm_span) = single_non_signal_tm_span(&crop)
-        && crop.primary_tm_peak_score().is_some_and(|s| s < 2.50)
-        && is_single_internal_tm_buried_in_globular_3d(
-            construct_residues.len(),
-            tm_span,
-            atoms_and_gaps,
-            proj,
-        )
-    {
-        return (
-            compute_soluble_core_crop_ignoring_tm_with_sp(construct_slice, anchors, sp_override),
-            true,
-        );
+    let tm_spans = collect_non_signal_tm_spans(&crop);
+    if tm_spans.is_empty() || tm_spans.len() > MAX_3D_TM_BURIAL_SPANS {
+        return (crop, Tm3dRefutationOutcome::None);
     }
-    (crop, false)
+    let atoms = atoms_and_gaps.0;
+    let mapped_spans: Vec<Vec<usize>> = tm_spans
+        .iter()
+        .map(|s| {
+            collect_mapped_span_atoms(
+                [s.span.start_1based(), s.span.end_1based()],
+                atoms.len(),
+                proj,
+            )
+        })
+        .collect();
+    let mut atom_tm_owner = vec![NON_TM_ATOM_OWNER; atoms.len()];
+    for (idx, mapped) in mapped_spans.iter().enumerate() {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "guarded above: tm_spans.len() <= MAX_3D_TM_BURIAL_SPANS (254) < u8::MAX"
+        )]
+        let owner_tag = idx as u8;
+        for &a_idx in mapped {
+            if a_idx < atom_tm_owner.len() {
+                atom_tm_owner[a_idx] = owner_tag;
+            }
+        }
+    }
+    let mut kept: Vec<pvault_core::biophysics::TopologySpanDto> =
+        Vec::with_capacity(tm_spans.len());
+    for (idx, &span) in tm_spans.iter().enumerate() {
+        if !is_internal_tm_span_buried_in_globular_3d(
+            construct_residues.len(),
+            idx,
+            &tm_spans,
+            &mapped_spans,
+            &atom_tm_owner,
+            atoms_and_gaps,
+        ) {
+            kept.push(span);
+        }
+    }
+    if kept.len() == tm_spans.len() {
+        (crop, Tm3dRefutationOutcome::None)
+    } else if kept.is_empty() {
+        (
+            compute_soluble_core_crop_ignoring_tm_with_sp(construct_slice, anchors, sp_override),
+            Tm3dRefutationOutcome::All,
+        )
+    } else {
+        let rebuilt = pvault_core::biophysics::compute_soluble_core_crop_with_request(
+            &pvault_core::biophysics::SolubleCoreCropRequest {
+                slice: construct_slice,
+                explicit_anchors: anchors,
+                sp_override,
+                intent: ConstructCompartmentIntent::Cytosolic,
+                tm_override: pvault_core::biophysics::TmSpanOverride::Corroborated3d(&kept),
+            },
+        );
+        (rebuilt, Tm3dRefutationOutcome::Partial)
+    }
 }
 
 struct Hx3hCorroborationOut<'a> {

@@ -420,7 +420,7 @@ fn rw15_cytosolic_omp_skips_protein_sol_and_reconciles_sp_remediation_to_membran
             cleavage_pos: cpos(21),
             provenance: SignalPeptideProvenance::Predicted,
         },
-        antibody_ig_v: false,
+        ig_class: crate::chain_eval::IgBiologyClass::None,
     };
     let term_arch = TerminalArchitecture::from_chain(
         &ch,

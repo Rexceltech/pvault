@@ -2722,7 +2722,7 @@ mod tests {
         let biology = ChainBiologyClass {
             topology: ChainTopologyClass::Globular,
             signal_peptide: ResolvedSignalPeptide::None,
-            antibody_ig_v: false,
+            ig_class: crate::chain_eval::IgBiologyClass::None,
         };
         let term_arch = TerminalArchitecture::from_chain(
             chain,

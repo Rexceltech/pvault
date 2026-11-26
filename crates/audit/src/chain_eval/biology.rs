@@ -2,8 +2,8 @@
 //!
 //! Resolves transmembrane topology class (`ChainTopologyClass`), signal-peptide authority
 //! including upstream cytosolic false-positive suppression (`ResolvedSignalPeptide`, `INV-1B-5`,
-//! `INV-W0-2`), and authoritative antibody Ig-V/C1 identity (`antibody_ig_v`, `INV-1B-2`) once
-//! upstream in `chain_eval/` so cropping, cleavage, ortholog rescue, and pure `diagnostics/`
+//! `INV-W0-2`), and authoritative immunoglobulin biology (`IgBiologyClass`, `INV-1B-2`, `RW-3`)
+//! once upstream in `chain_eval/` so cropping, cleavage, ortholog rescue, and pure `diagnostics/`
 //! rendering share one consistent biological ground truth.
 
 use pvault_core::biophysics::{SignalPeptideOverride, SignalPeptideProvenance};
@@ -197,12 +197,106 @@ impl ResolvedSignalPeptide {
     }
 }
 
+/// Minimum cropped residue length (`350 aa`) required to retain [`IgBiologyClass::FullIgHeavy`]
+/// stoichiometry semantics after terminal cropping (preserving SP-trimmed full `IgG` heavy chains
+/// while downgrading Fc/Fab-excised single-domain slices to [`IgBiologyClass::OtherIgDomain`]).
+const MIN_FULL_IG_HEAVY_CROPPED_LEN: u16 = 350;
+
+/// Closed 1-byte immunoglobulin and engineered-antibody biology classification (`INV-1B-2`,
+/// `RW-3`, `size_of::<Option<IgBiologyClass>>() == 1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum IgBiologyClass {
+    /// Non-immunoglobulin polypeptide chain (zero authoritative Ig-domain evidence).
+    #[default]
+    None = 0,
+    /// Single-domain camelid/heavy-chain nanobody (VHH).
+    Vhh = 1,
+    /// Single-V heavy-chain Fab fragment (`VH + CH1`).
+    FabHeavy = 2,
+    /// Single-V kappa/lambda light-chain subunit (`VL + CL`).
+    FabLight = 3,
+    /// Full-length immunoglobulin heavy chain (`VH + CH1 + hinge + CH2 + CH3` Fc).
+    FullIgHeavy = 4,
+    /// Single-chain variable fragment (`VH-linker-VL` / `VL-linker-VH`).
+    ScFv = 5,
+    /// Any other authoritative Ig-superfamily / Ig-domain chain (standalone VH/VL, Fc-only,
+    /// tandem VHH, chimeric VHH-enzyme fusions, Ig-domain RTKs, Ig-CAMs, MHC/CD domains).
+    OtherIgDomain = 6,
+}
+
+const _: () = assert!(core::mem::size_of::<IgBiologyClass>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<IgBiologyClass>>() == 1);
+
+impl IgBiologyClass {
+    /// Returns `true` for any authoritative immunoglobulin / Ig-V/C1 chain (preserving existing
+    /// PROSS somatic-hypermutation abstention, SAP-8Å ortholog gating, and backup ortholog veto).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_antibody_ig_v(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    /// Returns `true` iff this chain is classified as a single-domain camelid VHH / nanobody.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_vhh(self) -> bool {
+        matches!(self, Self::Vhh)
+    }
+
+    /// Returns `true` iff this chain is classified as a full-length immunoglobulin heavy chain
+    /// (`VH + CH1 + hinge + Fc`).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_full_ig_heavy(self) -> bool {
+        matches!(self, Self::FullIgHeavy)
+    }
+
+    /// Returns `true` strictly for canonical non-enzymatic antibody formats (`Vhh`, `FabHeavy`,
+    /// `FabLight`, `FullIgHeavy`, `ScFv`), excluding generic [`Self::OtherIgDomain`] chains such
+    /// as Ig-domain RTKs (`FGFR1`/`VEGFR2`/`KIT`), `MLCK`/`Titin`, or VHH-enzyme chimeras.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_canonical_antibody_format(self) -> bool {
+        self.is_vhh()
+            || self.is_full_ig_heavy()
+            || matches!(self, Self::FabHeavy | Self::FabLight | Self::ScFv)
+    }
+}
+
+/// Closed 1-byte per-chain copy stoichiometry within the submitted construct complex (`RW-3`,
+/// `size_of::<Option<ChainCopyStoichiometry>>() == 1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum ChainCopyStoichiometry {
+    /// Chain equivalence class has 1 expressed copy (e.g. monomer `H1` or `H1L1` heterodimer).
+    #[default]
+    SingleCopy = 0,
+    /// Chain equivalence class has `>= 2` expressed copies (e.g. `H2L2` `IgG` tetramer or homodimer).
+    MultiCopy = 1,
+}
+
+const _: () = assert!(core::mem::size_of::<ChainCopyStoichiometry>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<ChainCopyStoichiometry>>() == 1);
+
+impl ChainCopyStoichiometry {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn from_is_multi_copy(is_multi_copy: bool) -> Self {
+        if is_multi_copy {
+            Self::MultiCopy
+        } else {
+            Self::SingleCopy
+        }
+    }
+}
+
 /// Consolidated single-authority biological identity for a single construct chain.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ChainBiologyClass {
     pub(crate) topology: ChainTopologyClass,
     pub(crate) signal_peptide: ResolvedSignalPeptide,
-    pub(crate) antibody_ig_v: bool,
+    pub(crate) ig_class: IgBiologyClass,
 }
 
 impl ChainBiologyClass {
@@ -222,10 +316,17 @@ impl ChainBiologyClass {
         } else {
             ChainTopologyClass::Globular
         };
+        let ig_class = if matches!(self.ig_class, IgBiologyClass::FullIgHeavy)
+            && crop_span.len_u16() < MIN_FULL_IG_HEAVY_CROPPED_LEN
+        {
+            IgBiologyClass::OtherIgDomain
+        } else {
+            self.ig_class
+        };
         Self {
             topology,
             signal_peptide: self.signal_peptide.for_cropped_span(crop_span),
-            antibody_ig_v: self.antibody_ig_v,
+            ig_class,
         }
     }
 }

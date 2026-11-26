@@ -526,7 +526,7 @@ fn w1b_req2_pross_ig_v_serp_colloidal_and_none_needed_diagnostics() {
         &chain,
         ConstructCompartmentIntent::Secreted,
         ChainBiologyClass {
-            antibody_ig_v: true,
+            ig_class: crate::chain_eval::IgBiologyClass::Vhh,
             ..ChainBiologyClass::default()
         },
         &pross_ig,

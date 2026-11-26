@@ -25,7 +25,7 @@ use pvault_core::biophysics::{
     TopologySpanKind,
 };
 use pvault_core::epistasis::ConstructFitnessSummary;
-use pvault_core::types::{CofactorClass, ConstructPos1, ConstructSpan1};
+use pvault_core::types::{CofactorClass, ConstructPos1, ConstructSpan1, Residue};
 use pvault_query::service::ConstructRescueReportDto;
 
 /// Closed 1-byte classification of why soluble-core cropping trimmed terminal overhang(s)
@@ -1173,11 +1173,27 @@ impl InterchainDisulfideCoverage {
     }
 }
 
+/// Cohesive borrowed input context for [`SurfaceCysEval::from_surface_audit_with_context`]
+/// (`RW-3`, `RW-7`), avoiding positional multi-argument / multi-boolean proliferation.
+#[derive(Copy, Clone)]
+pub(crate) struct SurfaceCysEvalContext<'a> {
+    pub(crate) intent: ConstructCompartmentIntent,
+    pub(crate) cofactors: &'a [CofactorAnnotationDto],
+    pub(crate) interchain_disulfide_coverage: InterchainDisulfideCoverage,
+    pub(crate) ig_class: super::biology::IgBiologyClass,
+    pub(crate) copy_stoichiometry: super::biology::ChainCopyStoichiometry,
+    pub(crate) expressed_residues: &'a [Residue],
+}
+
 /// Single-authority 3D surface & cysteine redox evaluation outcome (`INV-W0-4`,
-/// `INV-D2-DISULFIDE-METAL-PRECEDENCE-1`, `INV-S3B-DOMAK-FURIN-LINKER-MULTIMER-4`).
+/// `INV-D2-DISULFIDE-METAL-PRECEDENCE-1`, `INV-S3B-DOMAK-FURIN-LINKER-MULTIMER-4`,
+/// `RW-3`, `RW-7`).
 ///
 /// Separates actionable exposed free cysteines from membrane/intent-suppressed exposed free
-/// cysteines and precomputes cytosolic disulfide actionability outside `diagnostics/`.
+/// cysteines, tags single-copy `FullIgHeavy` core-hinge `C-x(2)-C` cysteines for `H2L2`
+/// stoichiometry remediation, and precomputes cytosolic disulfide actionability (exempting
+/// `C-x-x-C` thioredoxin/Grx and flavoprotein `C-x(4)-C` oxidoreductase catalytic dithiols)
+/// strictly outside `diagnostics/`.
 #[derive(Clone, Debug, Default)]
 pub(crate) enum SurfaceCysEval {
     #[default]
@@ -1186,12 +1202,22 @@ pub(crate) enum SurfaceCysEval {
         actionable_exposed_free_cys: Vec<pvault_3d::ExposedFreeCysDto>,
         actionable_exposed_free_cys_total_count: u16,
         suppressed_exposed_free_cys_count: u16,
+        /// Subset of `actionable_exposed_free_cys` matching canonical `IgG` core-hinge `C-x(2)-C`
+        /// HC–HC disulfide positions on a single-copy `FullIgHeavy` (`H1`/`H1L1`) submission.
+        unpaired_igg_hinge_cys: Vec<ConstructPos1>,
         disulfide_pairs_total_count: u16,
-        /// Structural intra-chain disulfide pairs (`|i - j| != 3`), plus any untruncated overflow
-        /// beyond the 16-entry `disulfide_pairs` DTO counted conservatively as structural.
+        /// Structural intra-chain disulfide pairs (excluding catalytic `C-x-x-C` and verified
+        /// flavoprotein `C-x(4)-C` dithiols), plus any untruncated overflow beyond the 16-entry
+        /// `disulfide_pairs` DTO counted conservatively as structural.
         structural_disulfide_pairs_count: u16,
         /// Redox-active vicinal catalytic `C-x-x-C` disulfide pairs (`|i - j| == 3`).
         catalytic_cxxc_pairs_count: u16,
+        /// Redox-active flavoprotein oxidoreductase catalytic `C-x(4)-C` disulfide pairs
+        /// (`|i - j| == 5`; Pai & Schulz 1983 / Argyrou & Blanchard 2004).
+        catalytic_flavoprotein_cxxxxc_pairs_count: u16,
+        /// Exact 1-based coordinate pairs classified as [`DisulfideClass::CatalyticFlavoproteinCxxxxC`]
+        /// for single-authority diagnostic rendering.
+        flavoprotein_cxxxxc_pairs: Vec<[ConstructPos1; 2]>,
         interchain_disulfide_cys_count: u16,
         metal_coordinated_cys_count: u16,
         buried_free_cys_count: u16,
@@ -1237,15 +1263,105 @@ fn has_soft_thiolate_metal_cage(
         })
 }
 
+/// Returns `true` iff `cofactors` contains a flavin prosthetic cofactor (`FAD`, `FMN`, or
+/// `"flavin"`) via canonical chemical-group matching (`RW-7`).
+#[inline]
+fn has_flavin_prosthetic_cofactor(cofactors: &[CofactorAnnotationDto]) -> bool {
+    cofactors.iter().any(|cf| {
+        super::holo_propagate::canonical_cofactor_chemical_group(&cf.label, cf.cofactor_class)
+            == Some(super::holo_propagate::CanonicalCofactorGroup::Flavin)
+    })
+}
+
+/// Returns `true` iff `cofactors` contains a pyridine nucleotide cofactor (`NAD`, `NAP`, `NAI`,
+/// `NDP`, or `"NAD(P)"`) via canonical chemical-group matching (`RW-7`).
+#[inline]
+fn has_nad_cofactor(cofactors: &[CofactorAnnotationDto]) -> bool {
+    cofactors.iter().any(|cf| {
+        super::holo_propagate::canonical_cofactor_chemical_group(&cf.label, cf.cofactor_class)
+            == Some(super::holo_propagate::CanonicalCofactorGroup::Nad)
+    })
+}
+
+/// Returns `true` iff `residues` at `[min(i,j)..=max(i,j)]` (`|i - j| == 5`) matches the canonical
+/// Class I pyridine nucleotide-disulfide oxidoreductase active-site hexapeptide
+/// `C-[VLI]-N-[VLI]-G-C` (PROSITE `PS00076`; Pai & Schulz 1983, *J. Biol. Chem.* 258:1752–1757;
+/// Argyrou & Blanchard 2004, *Prog. Nucleic Acid Res. Mol. Biol.* 78:89–142).
+#[inline]
+fn matches_class1_oxidoreductase_cxxxxc_hexapeptide(
+    residues: &[Residue],
+    res_i_1based: u16,
+    res_j_1based: u16,
+) -> bool {
+    if res_i_1based.abs_diff(res_j_1based) != 5 {
+        return false;
+    }
+    let lo1 = res_i_1based.min(res_j_1based);
+    let Some(lo0) = usize::from(lo1).checked_sub(1) else {
+        return false;
+    };
+    let Some(win) = residues.get(lo0..=lo0 + 5) else {
+        return false;
+    };
+    win[0] == Residue::C
+        && matches!(win[1], Residue::V | Residue::L | Residue::I)
+        && win[2] == Residue::N
+        && matches!(win[3], Residue::V | Residue::L | Residue::I)
+        && win[4] == Residue::G
+        && win[5] == Residue::C
+}
+
+#[inline]
+fn resolve_pair_disulfide_redox_context(
+    has_flavin: bool,
+    has_nad: bool,
+    expressed_residues: &[Residue],
+    res_i_1based: u16,
+    res_j_1based: u16,
+) -> DisulfideRedoxContext {
+    if has_flavin
+        || (has_nad
+            && matches_class1_oxidoreductase_cxxxxc_hexapeptide(
+                expressed_residues,
+                res_i_1based,
+                res_j_1based,
+            ))
+    {
+        DisulfideRedoxContext::FlavoproteinOxidoreductase
+    } else {
+        DisulfideRedoxContext::Standard
+    }
+}
+
+fn collect_unpaired_igg_hinge_cys(
+    actionable_exposed_free_cys: &[pvault_3d::ExposedFreeCysDto],
+    ctx: &SurfaceCysEvalContext<'_>,
+) -> Vec<ConstructPos1> {
+    if !ctx.ig_class.is_full_ig_heavy()
+        || ctx.copy_stoichiometry != super::biology::ChainCopyStoichiometry::SingleCopy
+        || ctx.intent == ConstructCompartmentIntent::Membrane
+    {
+        return Vec::new();
+    }
+    actionable_exposed_free_cys
+        .iter()
+        .filter(|c| {
+            crate::linkers_orthologs::is_igg_core_hinge_cys(
+                ctx.expressed_residues,
+                c.residue_1based,
+            )
+        })
+        .map(|c| c.residue_1based)
+        .collect()
+}
+
 impl SurfaceCysEval {
-    /// Derives [`Self`] in expressed coordinates from the active `surface_audit`, compartment
-    /// `intent`, resolved `cofactors`, and multimer [`InterchainDisulfideCoverage`].
+    /// Derives [`Self`] in expressed coordinates from the active `surface_audit` and cohesive
+    /// [`SurfaceCysEvalContext`] (`RW-3`, `RW-7`).
     #[must_use]
-    pub(crate) fn from_surface_audit_with_coverage(
+    pub(crate) fn from_surface_audit_with_context(
         surf: Option<&ChainSurfaceAuditDto>,
-        intent: ConstructCompartmentIntent,
-        cofactors: &[CofactorAnnotationDto],
-        interchain_disulfide_coverage: InterchainDisulfideCoverage,
+        ctx: &SurfaceCysEvalContext<'_>,
     ) -> Self {
         let Some(s) = surf else {
             return Self::Skipped;
@@ -1257,22 +1373,44 @@ impl SurfaceCysEval {
             actionable_exposed_free_cys,
             actionable_exposed_free_cys_total_count,
             suppressed_exposed_free_cys_count,
-        ) = if intent == ConstructCompartmentIntent::Membrane {
+        ) = if ctx.intent == ConstructCompartmentIntent::Membrane {
             (Vec::new(), 0, total_exposed)
         } else {
             (s.exposed_free_cysteines.clone(), total_exposed, 0)
         };
+        let unpaired_igg_hinge_cys =
+            collect_unpaired_igg_hinge_cys(&actionable_exposed_free_cys, ctx);
         let pairs_len_u16 = u16::try_from(s.disulfide_pairs.len()).unwrap_or(u16::MAX);
         let disulfide_pairs_total_count = s.disulfide_pairs_total_count.max(pairs_len_u16);
+        let has_flavin = has_flavin_prosthetic_cofactor(ctx.cofactors);
+        let has_nad = has_nad_cofactor(ctx.cofactors);
         let mut structural_in_vec = 0u16;
         let mut catalytic_cxxc_pairs_count = 0u16;
+        let mut catalytic_flavoprotein_cxxxxc_pairs_count = 0u16;
+        let mut flavoprotein_cxxxxc_pairs = Vec::new();
         for pair in &s.disulfide_pairs {
-            match classify_disulfide_pair(pair.res_i_1based.get(), pair.res_j_1based.get()) {
+            let redox_ctx = resolve_pair_disulfide_redox_context(
+                has_flavin,
+                has_nad,
+                ctx.expressed_residues,
+                pair.res_i_1based.get(),
+                pair.res_j_1based.get(),
+            );
+            match classify_disulfide_pair_with_context(
+                pair.res_i_1based.get(),
+                pair.res_j_1based.get(),
+                redox_ctx,
+            ) {
                 DisulfideClass::Structural => {
                     structural_in_vec = structural_in_vec.saturating_add(1);
                 }
                 DisulfideClass::CatalyticVicinalCxxC => {
                     catalytic_cxxc_pairs_count = catalytic_cxxc_pairs_count.saturating_add(1);
+                }
+                DisulfideClass::CatalyticFlavoproteinCxxxxC => {
+                    catalytic_flavoprotein_cxxxxc_pairs_count =
+                        catalytic_flavoprotein_cxxxxc_pairs_count.saturating_add(1);
+                    flavoprotein_cxxxxc_pairs.push([pair.res_i_1based, pair.res_j_1based]);
                 }
             }
         }
@@ -1280,25 +1418,52 @@ impl SurfaceCysEval {
         let unshown_overflow = disulfide_pairs_total_count.saturating_sub(pairs_len_u16);
         let structural_disulfide_pairs_count = structural_in_vec.saturating_add(unshown_overflow);
         let interchain_disulfide_cys_count = s.interchain_disulfide_cysteines_count;
-        let has_fes = cofactors.iter().any(|cf| is_o2_labile_fes_hint(&cf.label));
+        let has_fes = ctx
+            .cofactors
+            .iter()
+            .any(|cf| is_o2_labile_fes_hint(&cf.label));
         let disulfide_in_cytosolic_actionable = (structural_disulfide_pairs_count > 0
             || interchain_disulfide_cys_count > 0)
-            && intent == ConstructCompartmentIntent::Cytosolic
+            && ctx.intent == ConstructCompartmentIntent::Cytosolic
             && !has_fes
-            && !has_soft_thiolate_metal_cage(cofactors, s);
+            && !has_soft_thiolate_metal_cage(ctx.cofactors, s);
         Self::Audited {
             actionable_exposed_free_cys,
             actionable_exposed_free_cys_total_count,
             suppressed_exposed_free_cys_count,
+            unpaired_igg_hinge_cys,
             disulfide_pairs_total_count,
             structural_disulfide_pairs_count,
             catalytic_cxxc_pairs_count,
+            catalytic_flavoprotein_cxxxxc_pairs_count,
+            flavoprotein_cxxxxc_pairs,
             interchain_disulfide_cys_count,
             metal_coordinated_cys_count: s.metal_coordinated_cysteines_count,
             buried_free_cys_count: s.buried_free_cysteines_count,
             disulfide_in_cytosolic_actionable,
-            interchain_disulfide_coverage,
+            interchain_disulfide_coverage: ctx.interchain_disulfide_coverage,
         }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn from_surface_audit_with_coverage(
+        surf: Option<&ChainSurfaceAuditDto>,
+        intent: ConstructCompartmentIntent,
+        cofactors: &[CofactorAnnotationDto],
+        interchain_disulfide_coverage: InterchainDisulfideCoverage,
+    ) -> Self {
+        Self::from_surface_audit_with_context(
+            surf,
+            &SurfaceCysEvalContext {
+                intent,
+                cofactors,
+                interchain_disulfide_coverage,
+                ig_class: super::biology::IgBiologyClass::None,
+                copy_stoichiometry: super::biology::ChainCopyStoichiometry::SingleCopy,
+                expressed_residues: &[],
+            },
+        )
     }
 
     #[cfg(test)]
@@ -1387,31 +1552,81 @@ impl LinkerEvalOutcome {
 }
 
 /// Closed 1-byte classification distinguishing structural long-range disulfide bridges from
-/// redox-active vicinal `C-x-x-C` catalytic disulfides (`|i - j| == 3`, e.g., thioredoxin/DsbA/Grx)
-/// (`size_of::<Option<DisulfideClass>>() == 1`).
+/// redox-active catalytic dithiols (`size_of::<Option<DisulfideClass>>() == 1`):
+/// - [`Self::CatalyticVicinalCxxC`]: vicinal `C-x-x-C` (`|i - j| == 3`, thioredoxin/DsbA/Grx).
+/// - [`Self::CatalyticFlavoproteinCxxxxC`]: Class I pyridine nucleotide-disulfide oxidoreductase
+///   `C-x(4)-C` (`|i - j| == 5`, e.g. glutathione reductase `CVNVGC`, Pai & Schulz 1983,
+///   *J. Biol. Chem.* 258(3):1752–1757; Argyrou & Blanchard 2004,
+///   *Prog. Nucleic Acid Res. Mol. Biol.* 78:89–142), strictly gated on flavoprotein context.
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum DisulfideClass {
-    /// Non-vicinal structural covalent disulfide bridge (`|i - j| != 3`).
+    /// Non-catalytic structural covalent disulfide bridge.
     Structural = 0,
     /// Vicinal `C-x-x-C` catalytic/redox-active disulfide (`|i - j| == 3`).
     CatalyticVicinalCxxC = 1,
+    /// Flavoprotein / pyridine nucleotide-disulfide oxidoreductase catalytic `C-x(4)-C` redox
+    /// dithiol (`|i - j| == 5`; Pai & Schulz 1983 / Argyrou & Blanchard 2004).
+    CatalyticFlavoproteinCxxxxC = 2,
 }
 
 const _: () = assert!(core::mem::size_of::<DisulfideClass>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<DisulfideClass>>() == 1);
 
-/// Classifies an intra-chain 1-based cysteine disulfide pair `(res_i_1based, res_j_1based)` as
-/// [`DisulfideClass::CatalyticVicinalCxxC`] when `|res_j - res_i| == 3`, otherwise
-/// [`DisulfideClass::Structural`]. Order-invariant and overflow-free.
+/// Closed 1-byte enzymatic redox context gating [`DisulfideClass::CatalyticFlavoproteinCxxxxC`]
+/// so arbitrary `|i - j| == 5` structural disulfides in non-flavoprotein folds (knottins, toxins,
+/// EGF domains) remain classified as [`DisulfideClass::Structural`]
+/// (`size_of::<Option<DisulfideRedoxContext>>() == 1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DisulfideRedoxContext {
+    /// Standard non-flavoprotein fold (`|i - j| == 5` classifies as `Structural`).
+    #[default]
+    Standard = 0,
+    /// Verified flavoprotein / pyridine nucleotide-disulfide oxidoreductase context
+    /// (`|i - j| == 5` classifies as `CatalyticFlavoproteinCxxxxC`).
+    FlavoproteinOxidoreductase = 1,
+}
+
+const _: () = assert!(core::mem::size_of::<DisulfideRedoxContext>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<DisulfideRedoxContext>>() == 1);
+
+/// Classifies an intra-chain 1-based cysteine disulfide pair `(res_i_1based, res_j_1based)` under
+/// explicit [`DisulfideRedoxContext`]:
+/// - [`DisulfideClass::CatalyticVicinalCxxC`] when `|res_j - res_i| == 3`
+/// - [`DisulfideClass::CatalyticFlavoproteinCxxxxC`] when `|res_j - res_i| == 5` and
+///   `redox_ctx == DisulfideRedoxContext::FlavoproteinOxidoreductase`
+/// - [`DisulfideClass::Structural`] otherwise.
+///
+/// Strictly order-invariant and overflow-free across all `u16` inputs.
+#[inline]
+#[must_use]
+pub const fn classify_disulfide_pair_with_context(
+    res_i_1based: u16,
+    res_j_1based: u16,
+    redox_ctx: DisulfideRedoxContext,
+) -> DisulfideClass {
+    match res_j_1based.abs_diff(res_i_1based) {
+        3 => DisulfideClass::CatalyticVicinalCxxC,
+        5 if matches!(redox_ctx, DisulfideRedoxContext::FlavoproteinOxidoreductase) => {
+            DisulfideClass::CatalyticFlavoproteinCxxxxC
+        }
+        _ => DisulfideClass::Structural,
+    }
+}
+
+/// Classifies an intra-chain 1-based cysteine disulfide pair `(res_i_1based, res_j_1based)` under
+/// [`DisulfideRedoxContext::Standard`]: [`DisulfideClass::CatalyticVicinalCxxC`] when
+/// `|res_j - res_i| == 3`, otherwise [`DisulfideClass::Structural`]. Order-invariant and
+/// overflow-free.
 #[inline]
 #[must_use]
 pub const fn classify_disulfide_pair(res_i_1based: u16, res_j_1based: u16) -> DisulfideClass {
-    if res_j_1based.abs_diff(res_i_1based) == 3 {
-        DisulfideClass::CatalyticVicinalCxxC
-    } else {
-        DisulfideClass::Structural
-    }
+    classify_disulfide_pair_with_context(
+        res_i_1based,
+        res_j_1based,
+        DisulfideRedoxContext::Standard,
+    )
 }
 
 /// Closed 4-variant classification of engineered synthetic purification/fusion tag cassettes on a

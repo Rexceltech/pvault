@@ -346,12 +346,12 @@ fn disulfide_in_cytosolic_action_policy_suppresses_secreted_switch_on_omp_tm_and
     let omp_bio = ChainBiologyClass {
         topology: ChainTopologyClass::OuterMembraneBetaBarrel,
         signal_peptide: ResolvedSignalPeptide::None,
-        antibody_ig_v: false,
+        ig_class: crate::chain_eval::IgBiologyClass::None,
     };
     let soluble_bio = ChainBiologyClass {
         topology: ChainTopologyClass::Globular,
         signal_peptide: ResolvedSignalPeptide::None,
-        antibody_ig_v: false,
+        ig_class: crate::chain_eval::IgBiologyClass::None,
     };
     let mut ompa = crate::diagnostics::test_stub_chain(1, "OmpA", 346);
     assert_eq!(
@@ -385,12 +385,12 @@ fn ortholog_rescue_gate_suppresses_healthy_soluble_and_omp_but_triggers_on_defec
     let omp_bio = ChainBiologyClass {
         topology: ChainTopologyClass::OuterMembraneBetaBarrel,
         signal_peptide: ResolvedSignalPeptide::None,
-        antibody_ig_v: false,
+        ig_class: crate::chain_eval::IgBiologyClass::None,
     };
     let soluble_bio = ChainBiologyClass {
         topology: ChainTopologyClass::Globular,
         signal_peptide: ResolvedSignalPeptide::None,
-        antibody_ig_v: false,
+        ig_class: crate::chain_eval::IgBiologyClass::None,
     };
     let clade = CladeEvalOutcome::NoCluster;
     let pross = RescueTrackOutcome::NotRequested;

@@ -354,7 +354,7 @@ fn wave0_biology_topology_and_antibody_ig_v_single_authority() {
         biology: ChainBiologyClass {
             topology: ChainTopologyClass::Globular,
             signal_peptide: ResolvedSignalPeptide::None,
-            antibody_ig_v: true,
+            ig_class: crate::chain_eval::IgBiologyClass::Vhh,
         },
         post_sp_cys_count: 2,
         clade_outcome: &clade,

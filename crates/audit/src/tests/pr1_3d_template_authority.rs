@@ -805,7 +805,7 @@ fn pr1_req4_sterically_filtered_nglyc_info_diagnostic_bounds_and_host_gates() {
     let biology = ChainBiologyClass {
         topology: ChainTopologyClass::Globular,
         signal_peptide: ResolvedSignalPeptide::None,
-        antibody_ig_v: true,
+        ig_class: crate::chain_eval::IgBiologyClass::Vhh,
     };
     let many_filtered: Vec<StericallyFilteredNglycSite> = (0u16..10)
         .map(|k| StericallyFilteredNglycSite {
