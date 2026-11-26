@@ -109,13 +109,26 @@ const EXPECTED_TOOL_SCHEMAS: &[(&str, &[&str])] = &[
 
 #[test]
 fn test_tools_list_schema_completeness_and_frame_budget() {
+    const HIGH_SIGNAL_REQUIRED_DESCS: &[&str] = &[
+        "construct_seq",
+        "fasta_query",
+        "include_epistasis",
+        "include_curves",
+        "constellation",
+        "comp_bias",
+        "two_pass",
+        "sdp_rules",
+        "where",
+        "scan_mutagenesis_span",
+    ];
+
     let payload = list_tools_payload();
     let serialized_len = serde_json::to_string(&payload).map_or(0, |s| s.len());
     assert!(
         serialized_len > 0
-            && serialized_len < 8_192
-            && serialized_len + 64 < MAX_MCP_TOOLS_LIST_BYTES,
-        "tools/list serialized length ({serialized_len}) must fit comfortably inside 8,192 B and MAX_MCP_TOOLS_LIST_BYTES ({MAX_MCP_TOOLS_LIST_BYTES})"
+            && serialized_len < 12_288
+            && serialized_len + 1_536 <= MAX_MCP_TOOLS_LIST_BYTES,
+        "tools/list serialized length ({serialized_len}) must fit inside MAX_MCP_TOOLS_LIST_BYTES ({MAX_MCP_TOOLS_LIST_BYTES}) with >= 1.5 KiB headroom"
     );
 
     let Some(tools) = payload["tools"].as_array() else {
@@ -150,15 +163,30 @@ fn test_tools_list_schema_completeness_and_frame_budget() {
                 || prop_schema["oneOf"]
                     .as_array()
                     .is_some_and(|a| !a.is_empty());
-            let desc = prop_schema["description"].as_str().unwrap_or("");
             assert!(
                 has_type_or_union,
                 "Property {tool_name}.{prop_name} must declare a non-empty JSON Schema 'type' or 'oneOf'"
             );
-            assert!(
-                !desc.is_empty(),
-                "Property {tool_name}.{prop_name} must declare a non-empty JSON Schema 'description'"
-            );
+            if let Some(desc_val) = prop_schema.get("description") {
+                let desc = desc_val.as_str().unwrap_or("");
+                assert!(
+                    !desc.is_empty(),
+                    "Property {tool_name}.{prop_name} description, when present, must be non-empty"
+                );
+                let norm_desc = desc.trim_end_matches('.').to_ascii_lowercase();
+                let norm_name = prop_name.replace('_', " ").to_ascii_lowercase();
+                assert!(
+                    norm_desc != norm_name && norm_desc != prop_name.to_ascii_lowercase(),
+                    "Property {tool_name}.{prop_name} must omit zero-signal 1-word echo description '{desc}'"
+                );
+            }
+            if HIGH_SIGNAL_REQUIRED_DESCS.contains(&prop_name.as_str()) {
+                let desc = prop_schema["description"].as_str().unwrap_or("");
+                assert!(
+                    desc.len() >= 20,
+                    "Tricky parameter {tool_name}.{prop_name} must carry a high-signal description (>=20 chars), got '{desc}'"
+                );
+            }
         }
     }
 }

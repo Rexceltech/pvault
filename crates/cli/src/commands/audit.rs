@@ -32,10 +32,12 @@ pub(super) fn build_cli_audit_report_and_json(
         MAX_DMS_WINDOW_COLS, parse_batch_fasta_constructs, parse_dms_window_spec,
     };
 
+    let max_active_cols = args
+        .max_active_cols
+        .unwrap_or(pvault_audit::ConstructAuditDefaults::MAX_ACTIVE_COLS);
     anyhow::ensure!(
-        (2..=64).contains(&args.max_active_cols),
-        "--max-active-cols must be in 2..=64 (got {})",
-        args.max_active_cols
+        (2..=64).contains(&max_active_cols),
+        "--max-active-cols must be in 2..=64 (got {max_active_cols})"
     );
     anyhow::ensure!(
         (1..=64).contains(&args.top_k),
@@ -44,7 +46,7 @@ pub(super) fn build_cli_audit_report_and_json(
     );
 
     let service = open_vault_service_with_mpnn(&args.vault, explicit_p3d, explicit_mpnn_dir)?;
-    let vault_label = args.vault.display().to_string();
+    let sanitized_vault = pvault_audit::VaultLabel::from_path(&args.vault);
     let raw_fasta_or_seq = resolve_cli_audit_fasta_or_seq(args)?;
     let batch_seqs = match args.batch_fasta.as_deref() {
         Some(fasta_path) => {
@@ -58,31 +60,50 @@ pub(super) fn build_cli_audit_report_and_json(
         None => None,
     };
     let explicit_cid = resolve_cli_audit_explicit_cluster(args, &service)?;
-    let effective_fasta = raw_fasta_or_seq.as_deref().unwrap_or("");
+    // SYN-5: Fail fast only when NO target argument was supplied; explicit empty/whitespace
+    // `--construct-seq ""` or `--fasta <empty>` flows into `audit_construct` to emit canonical
+    // structured JSON (`status: "error"`, `EMPTY_SEQUENCE`).
     anyhow::ensure!(
-        explicit_cid.is_some() || !effective_fasta.trim().is_empty() || batch_seqs.is_some(),
+        explicit_cid.is_some()
+            || raw_fasta_or_seq.is_some()
+            || batch_seqs.is_some()
+            || dms_span.is_some(),
         "Provide --cluster-id, --family, --construct-seq, --fasta, or --batch-fasta"
     );
+    let effective_fasta = raw_fasta_or_seq.as_deref().unwrap_or("");
 
     let inline_top_k = args.top_k;
     let dms_top_k = (args.output.is_some() && dms_span.is_some())
         .then_some(usize::from(MAX_DMS_WINDOW_COLS) * 19);
 
     let detail: pvault_audit::AuditDetailLevel = args.detail.into();
-    let include_curves = args.include_curves || detail == pvault_audit::AuditDetailLevel::Full;
+    let include_curves =
+        pvault_audit::ConstructAuditDefaults::resolve_include_curves(args.include_curves, detail);
+    let target_kind = pvault_audit::AuditTargetKind::classify(
+        !effective_fasta.trim().is_empty(),
+        batch_seqs.is_some() || dms_span.is_some(),
+        explicit_cid.is_some(),
+    );
+    let include_epistasis = pvault_audit::ConstructAuditDefaults::resolve_include_epistasis(
+        pvault_audit::EpistasisResolutionInput {
+            explicit_include_epistasis: args.include_epistasis,
+            target: target_kind,
+            has_explicit_max_active_cols: args.max_active_cols.is_some(),
+        },
+    );
     let audit_report = service.audit_construct(&ConstructAuditQuery {
         fasta_or_seq: effective_fasta,
-        vault_name: Some(vault_label.as_str()),
+        vault_name: sanitized_vault.as_deref(),
         cluster_selector: explicit_cid.map(ClusterSelector::ById),
         candidate_seqs: None,
         intent: args.intent.into(),
         host: args.host.into(),
         pairing_strategy: args.pairing.into(),
         pass_mode: pvault_core::search::HomologSearchPassMode::TwoPassAdaptive,
-        max_active_cols: args.max_active_cols,
+        max_active_cols,
         top_k: inline_top_k,
         dms_top_k,
-        include_epistasis: true,
+        include_epistasis,
         include_rescue: args.include_rescue,
         detail,
         include_curves,
@@ -91,14 +112,34 @@ pub(super) fn build_cli_audit_report_and_json(
     })?;
 
     let resolved_cid = infer_cli_audit_cluster_id(explicit_cid, &audit_report);
-    let mut val = serde_json::to_value(&audit_report)?;
+    let val = finalize_cli_audit_json(
+        &audit_report,
+        sanitized_vault,
+        resolved_cid,
+        args.output.as_deref(),
+    )?;
+    Ok((resolved_cid, audit_report, val))
+}
+
+fn finalize_cli_audit_json(
+    audit_report: &ConstructAuditReportDto,
+    sanitized_vault: Option<pvault_audit::VaultLabel>,
+    resolved_cid: Option<u32>,
+    output_path: Option<&std::path::Path>,
+) -> anyhow::Result<serde_json::Value> {
+    let mut val = serde_json::to_value(audit_report)?;
     if let Some(obj) = val.as_object_mut() {
-        obj.insert("vault".to_owned(), serde_json::Value::String(vault_label));
+        if let Some(label) = sanitized_vault {
+            obj.insert(
+                "vault".to_owned(),
+                serde_json::Value::String(label.into_string()),
+            );
+        }
         if let Some(cid_u32) = resolved_cid {
             obj.insert("cluster_id".to_owned(), serde_json::json!(cid_u32));
         }
     }
-    if let Some(ref out_path) = args.output {
+    if let Some(out_path) = output_path {
         let json_bytes = serde_json::to_vec_pretty(&val)?;
         std::fs::write(out_path, &json_bytes)?;
         if let Some(obj) = val.as_object_mut() {
@@ -112,7 +153,7 @@ pub(super) fn build_cli_audit_report_and_json(
             );
         }
     }
-    Ok((resolved_cid, audit_report, val))
+    Ok(val)
 }
 
 fn resolve_cli_audit_explicit_cluster<S: pvault_storage::backend::VaultStorage>(
@@ -1085,11 +1126,12 @@ mod tests {
             pairing: crate::CliPairingStrategy::Greedy,
             batch_fasta: None,
             dms_window: None,
-            max_active_cols: 48,
+            max_active_cols: None,
             top_k: 16,
+            include_epistasis: None,
             include_rescue: false,
             detail: crate::CliAuditDetail::Standard,
-            include_curves: false,
+            include_curves: None,
             output: None,
             json: false,
         }

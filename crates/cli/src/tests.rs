@@ -84,7 +84,11 @@ fn test_cli_subcommands_and_output_format_niche() {
     ])
     .unwrap();
     match cli_audit.command {
-        Commands::Audit(ref a) => assert_eq!(a.max_active_cols, 24),
+        Commands::Audit(ref a) => {
+            assert_eq!(a.max_active_cols, Some(24));
+            assert_eq!(a.include_epistasis, None);
+            assert_eq!(a.include_curves, None);
+        }
         ref other => panic!("expected Audit subcommand, got {other:?}"),
     }
 }

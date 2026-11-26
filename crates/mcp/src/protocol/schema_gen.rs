@@ -10,8 +10,9 @@ use super::{
 use schemars::{JsonSchema, SchemaGenerator};
 use serde_json::{Map, Value, json};
 
-/// Hard wire ceiling for minified `tools/list` JSON payload (`INV-5.1`).
-pub const MAX_MCP_TOOLS_LIST_BYTES: usize = 8_192;
+/// Hard wire ceiling for minified `tools/list` JSON payload (`12 KiB`, strictly inside
+/// `INV-5.1`'s `16,384 B` ceiling; `INV-PR2-MCP-12K-5`).
+pub const MAX_MCP_TOOLS_LIST_BYTES: usize = 12_288;
 
 fn read_only_annotations() -> Value {
     json!({

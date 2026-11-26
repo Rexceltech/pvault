@@ -638,6 +638,7 @@ fn build_phase_a_homomer_class_test_report(
         cropped_chain_ids: &mut cropped_ids,
     };
     let mut mpnn_handoff = None;
+    let mut chain_summaries = Vec::new();
     crate::AuditSvc(svc).evaluate_all_audit_chains(
         &core_in,
         &crate::AuditChainsEvalContext {
@@ -647,10 +648,13 @@ fn build_phase_a_homomer_class_test_report(
             paired_tax_ids: &[],
             stoichiometry: crate::chain_eval::ComplexStoichiometryKind::Homomer,
         },
-        &mut chains,
-        &mut diag_out,
-        &mut hoisted,
-        &mut mpnn_handoff,
+        &mut crate::AuditChainsEvalOutputs {
+            chains: &mut chains,
+            chain_summaries: &mut chain_summaries,
+            diag_out: &mut diag_out,
+            primary_hoisted: &mut hoisted,
+            primary_mpnn_handoff: &mut mpnn_handoff,
+        },
     );
     diags.extend(
         parsed

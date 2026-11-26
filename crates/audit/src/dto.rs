@@ -1485,9 +1485,199 @@ pub struct ConstructAuditQuery<'a> {
 /// Default active-column budget (`2..=64`) for hoisted APC epistasis construction.
 pub const DEFAULT_MAX_ACTIVE_COLS: usize = 48;
 
+/// Closed 1-byte classifier of the primary audit target supplied at Stage 0 ingress
+/// (`INV-PR2-DEFAULTS-SSOT-1`, `INV-MPNN-WAVE2-LANE-ISOLATION-7`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AuditTargetKind {
+    /// No sequence, no batch/DMS, and no cluster/family/`where` target (e.g. `{}`, `{"q": ""}`, `SYN-5`).
+    #[default]
+    Empty = 0,
+    /// Non-empty construct sequence or FASTA query is present (with or without cluster/batch/DMS).
+    Sequence = 1,
+    /// Batch (`construct_seqs` / `--batch-fasta`) or DMS (`scan_mutagenesis_span` / `--dms-window`)
+    /// target without a primary sequence.
+    BatchOrDms = 2,
+    /// Cluster (`cluster_id` / `family` / `where`) selector only, without a primary sequence or batch/DMS.
+    ClusterOrWhereOnly = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<AuditTargetKind>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<AuditTargetKind>>() == 1);
+
+impl AuditTargetKind {
+    /// Classifies Stage 0 audit target presence with canonical precedence:
+    /// `Sequence` > `BatchOrDms` > `ClusterOrWhereOnly` > `Empty`.
+    #[inline]
+    #[must_use]
+    pub const fn classify(
+        has_sequence: bool,
+        has_batch_or_dms: bool,
+        has_cluster_or_where: bool,
+    ) -> Self {
+        if has_sequence {
+            Self::Sequence
+        } else if has_batch_or_dms {
+            Self::BatchOrDms
+        } else if has_cluster_or_where {
+            Self::ClusterOrWhereOnly
+        } else {
+            Self::Empty
+        }
+    }
+}
+
+/// Cohesive stack-only `Copy` input descriptor for [`ConstructAuditDefaults::resolve_include_epistasis`]
+/// (`INV-PR2-DEFAULTS-SSOT-1`, `INV-MPNN-WAVE2-LANE-ISOLATION-7`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct EpistasisResolutionInput {
+    pub explicit_include_epistasis: Option<bool>,
+    pub target: AuditTargetKind,
+    pub has_explicit_max_active_cols: bool,
+}
+
+/// Canonical Stage 0 Single Source of Truth for Construct Audit defaults across CLI, MCP, REST,
+/// Python SDK, and HTTP/MCP admission classifiers (`INV-PR2-DEFAULTS-SSOT-1`).
+pub struct ConstructAuditDefaults;
+
+impl ConstructAuditDefaults {
+    pub const INTENT: ConstructCompartmentIntent = ConstructCompartmentIntent::Cytosolic;
+    pub const HOST: ExpressionHost = ExpressionHost::Auto;
+    pub const PAIRING_STRATEGY: ParalogPairingStrategy = ParalogPairingStrategy::BestIdentity;
+    pub const PASS_MODE: HomologSearchPassMode = HomologSearchPassMode::TwoPassAdaptive;
+    pub const MAX_ACTIVE_COLS: usize = DEFAULT_MAX_ACTIVE_COLS;
+    pub const TOP_K: usize = 16;
+    pub const MCP_TOP_K: usize = 8;
+    pub const INCLUDE_EPISTASIS: bool = false;
+    pub const INCLUDE_RESCUE: bool = false;
+    pub const DETAIL: AuditDetailLevel = AuditDetailLevel::Standard;
+
+    /// Returns the canonical omitted default for `include_curves` given `detail`:
+    /// `true` strictly for [`AuditDetailLevel::Full`], `false` for `Summary` and `Standard`.
+    #[inline]
+    #[must_use]
+    pub const fn default_include_curves(detail: AuditDetailLevel) -> bool {
+        matches!(detail, AuditDetailLevel::Full)
+    }
+
+    /// Resolves `include_curves` honoring an explicit caller override or falling back to
+    /// [`Self::default_include_curves`].
+    #[inline]
+    #[must_use]
+    pub const fn resolve_include_curves(explicit: Option<bool>, detail: AuditDetailLevel) -> bool {
+        match explicit {
+            Some(v) => v,
+            None => Self::default_include_curves(detail),
+        }
+    }
+
+    /// Resolves `include_epistasis` across all 4 surfaces and HTTP/MCP quota admission classifiers:
+    /// - Explicit `Some(v)` always wins (including `Some(false)` on cluster-only requests).
+    /// - When omitted (`None`), activates iff `has_explicit_max_active_cols` or
+    ///   `target == AuditTargetKind::ClusterOrWhereOnly` (so sequence, batch/DMS, and empty/blank
+    ///   payloads stay fast with `include_epistasis == false`).
+    #[inline]
+    #[must_use]
+    pub const fn resolve_include_epistasis(input: EpistasisResolutionInput) -> bool {
+        match input.explicit_include_epistasis {
+            Some(v) => v,
+            None => {
+                input.has_explicit_max_active_cols
+                    || matches!(input.target, AuditTargetKind::ClusterOrWhereOnly)
+            }
+        }
+    }
+}
+
+/// Sanitized, host-path-free vault display label guaranteed to contain zero directory prefixes,
+/// `/` or `\` path separators, leading Windows drive prefixes (`C:`), or `.pvault`/`.pvpack`
+/// extensions (`INV-PR2-VAULT-SANITIZE-2`, `INV-SPLIT-SANITIZE-3`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct VaultLabel(String);
+
+impl VaultLabel {
+    /// Sanitizes any raw vault identifier or filesystem path string into a safe basename stem,
+    /// returning `None` for empty or degenerate path-only inputs (`"/"`, `"C:"`, `".pvault"`).
+    #[must_use]
+    pub fn sanitize(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim().trim_end_matches(['/', '\\']);
+        if trimmed.is_empty() {
+            return None;
+        }
+        let last_segment = trimmed
+            .rsplit(['/', '\\'])
+            .find(|seg| !seg.trim().is_empty())?
+            .trim();
+        let without_drive = match last_segment.as_bytes() {
+            [drive, b':', ..] if drive.is_ascii_alphabetic() => &last_segment[2..],
+            _ => last_segment,
+        }
+        .trim();
+        let stem = strip_vault_extension(without_drive).trim();
+        if stem.is_empty() || stem.contains('/') || stem.contains('\\') {
+            return None;
+        }
+        Some(Self(stem.to_owned()))
+    }
+
+    /// Sanitizes a filesystem [`std::path::Path`] into a safe [`VaultLabel`].
+    #[must_use]
+    pub fn from_path(path: &std::path::Path) -> Option<Self> {
+        Self::sanitize(&path.to_string_lossy())
+    }
+
+    /// Returns the sanitized vault stem as a `&str`.
+    #[inline]
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+
+    /// Consumes `self` and returns the owned sanitized vault stem `String`.
+    #[inline]
+    #[must_use]
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+
+impl AsRef<str> for VaultLabel {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl std::ops::Deref for VaultLabel {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_str()
+    }
+}
+
+impl std::fmt::Display for VaultLabel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+fn strip_vault_extension(name: &str) -> &str {
+    for suffix in [".pvault", ".pvpack"] {
+        if name.len() >= suffix.len() {
+            let split = name.len() - suffix.len();
+            if name.is_char_boundary(split) && name[split..].eq_ignore_ascii_case(suffix) {
+                return &name[..split];
+            }
+        }
+    }
+    name
+}
+
 impl<'a> ConstructAuditQuery<'a> {
     /// Default active-column budget (`2..=64`) for hoisted APC epistasis construction.
-    pub const DEFAULT_MAX_ACTIVE_COLS: usize = DEFAULT_MAX_ACTIVE_COLS;
+    pub const DEFAULT_MAX_ACTIVE_COLS: usize = ConstructAuditDefaults::MAX_ACTIVE_COLS;
 
     /// Constructs a default fast pre-flight [`ConstructAuditQuery`] for `fasta_or_seq`.
     #[must_use]
@@ -1497,17 +1687,19 @@ impl<'a> ConstructAuditQuery<'a> {
             vault_name: None,
             cluster_selector: None,
             candidate_seqs: None,
-            intent: ConstructCompartmentIntent::Cytosolic,
-            host: ExpressionHost::Auto,
-            pairing_strategy: ParalogPairingStrategy::BestIdentity,
-            pass_mode: HomologSearchPassMode::TwoPassAdaptive,
-            max_active_cols: Self::DEFAULT_MAX_ACTIVE_COLS,
-            top_k: 16,
+            intent: ConstructAuditDefaults::INTENT,
+            host: ConstructAuditDefaults::HOST,
+            pairing_strategy: ConstructAuditDefaults::PAIRING_STRATEGY,
+            pass_mode: ConstructAuditDefaults::PASS_MODE,
+            max_active_cols: ConstructAuditDefaults::MAX_ACTIVE_COLS,
+            top_k: ConstructAuditDefaults::TOP_K,
             dms_top_k: None,
-            include_epistasis: false,
-            include_rescue: false,
-            detail: AuditDetailLevel::Standard,
-            include_curves: false,
+            include_epistasis: ConstructAuditDefaults::INCLUDE_EPISTASIS,
+            include_rescue: ConstructAuditDefaults::INCLUDE_RESCUE,
+            detail: ConstructAuditDefaults::DETAIL,
+            include_curves: ConstructAuditDefaults::default_include_curves(
+                ConstructAuditDefaults::DETAIL,
+            ),
             batch_construct_seqs: None,
             dms_span: None,
         }

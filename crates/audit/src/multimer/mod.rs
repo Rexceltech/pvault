@@ -90,4 +90,7 @@ pub(super) struct MultimerPairingContext<'a> {
     pub(super) unique_subunit_count: usize,
     pub(super) total_chain_count: usize,
     pub(super) shared_pdb_assemblies: &'a [SharedPdbAssemblyDto],
+    pub(super) valid_indices: &'a [usize],
+    pub(super) valid_partition: Option<&'a super::sibling_assembly::SequenceEquivalencePartition>,
+    pub(super) chain_summaries: &'a [super::ChainEvaluatedSummary],
 }

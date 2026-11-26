@@ -110,14 +110,11 @@ fn format_zero_paired_species_prose(
     } else {
         format!("{unique_count} chains")
     };
-    let vault_scope = ctx
-        .vault_name
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .map_or_else(
-            || "taxonomic pairing index".to_owned(),
-            |v| format!("taxonomic pairing index ({v})"),
-        );
+    let sanitized_vault = ctx.vault_name.and_then(crate::dto::VaultLabel::sanitize);
+    let vault_scope = sanitized_vault.as_deref().map_or_else(
+        || "taxonomic pairing index".to_owned(),
+        |v| format!("taxonomic pairing index ({v})"),
+    );
     let has_partial_subset = unique_count >= 3
         && summary.max_subset_chains_paired >= 2
         && usize::from(summary.max_subset_chains_paired) < unique_count;
@@ -153,10 +150,8 @@ fn format_zero_paired_species_prose(
         )
     };
 
-    let active_vault_clause = ctx
-        .vault_name
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
+    let active_vault_clause = sanitized_vault
+        .as_deref()
         .map_or_else(String::new, |v| format!(" in active vault '{v}'"));
     let remediation = match (ctx.is_uniref_vault, ctx.has_paralog_competition) {
         (true, true) => format!(
@@ -183,11 +178,15 @@ struct CompartmentConflictSummary {
 
 fn collect_compartment_conflict_summary(
     chains: &[ChainViabilityDto],
+    chain_summaries: &[crate::ChainEvaluatedSummary],
 ) -> Option<CompartmentConflictSummary> {
     let mut intra_ids = Vec::new();
     let mut extra_ids = Vec::new();
     for chain in chains {
-        match classify_chain_conflict_compartment(chain) {
+        let summary = chain_summaries
+            .iter()
+            .find(|s| s.chain_id == chain.chain_id);
+        match classify_chain_conflict_compartment_with_summary(chain, summary) {
             ChainConflictCompartment::PureIntracellular => intra_ids.push(chain.chain_id),
             ChainConflictCompartment::PureExtracellular => extra_ids.push(chain.chain_id),
             ChainConflictCompartment::Abstain => {}
@@ -209,12 +208,30 @@ fn collect_compartment_conflict_summary(
     })
 }
 
-/// Returns the first experimental PDB co-complex ID bridging at least one `PureIntracellular`
-/// and at least one `PureExtracellular` conflicting subunit with `pct_id_1d >= 80` per subunit,
-/// matching `coherence.rs` Rule 2 with zero heap allocations.
-fn find_verified_bridging_co_complex_pdb_id<'a>(
+/// Closed mode selector for the shared experimental PDB co-complex verification predicate
+/// (`INV-PR2-COCOMPLEX-SSOT-4`, `RW-9`).
+#[derive(Copy, Clone)]
+enum VerifiedCoComplexMode<'a> {
+    /// Matches an assembly whose verified (`pct_id_1d >= 80`) subunit mappings bridge at least one
+    /// `PureIntracellular` and at least one `PureExtracellular` conflicting chain (`coherence.rs` Rule 2).
+    BridgingCompartmentConflict {
+        conflict_chain_ids: &'a [u32],
+        chain_summaries: &'a [crate::ChainEvaluatedSummary],
+    },
+    /// Matches an assembly whose verified (`pct_id_1d >= min_pct_id`) subunit mappings cover every
+    /// distinct cargo-core unique valid subunit equivalence class (`>= 2` unique subunits,
+    /// `INV-W2A-PARTITION-SEPARATION-4`).
+    CoveringAllUniqueSubunits {
+        valid_indices: &'a [usize],
+        valid_partition: Option<&'a crate::sibling_assembly::SequenceEquivalencePartition>,
+        min_pct_id: u8,
+    },
+}
+
+fn find_bridging_compartment_conflict_pdb<'a>(
     chains: &[ChainViabilityDto],
     conflict_chain_ids: &[u32],
+    chain_summaries: &[crate::ChainEvaluatedSummary],
     assemblies: &'a [SharedPdbAssemblyDto],
 ) -> Option<&'a str> {
     for asm in assemblies {
@@ -227,7 +244,10 @@ fn find_verified_bridging_co_complex_pdb_id<'a>(
                 continue;
             }
             if let Some(chain) = chains.iter().find(|c| c.chain_id == m.query_chain_id) {
-                match classify_chain_conflict_compartment(chain) {
+                let summary = chain_summaries
+                    .iter()
+                    .find(|s| s.chain_id == chain.chain_id);
+                match classify_chain_conflict_compartment_with_summary(chain, summary) {
                     ChainConflictCompartment::PureIntracellular => has_verified_intra = true,
                     ChainConflictCompartment::PureExtracellular => has_verified_extra = true,
                     ChainConflictCompartment::Abstain => {}
@@ -239,6 +259,109 @@ fn find_verified_bridging_co_complex_pdb_id<'a>(
         }
     }
     None
+}
+
+fn find_covering_unique_subunits_pdb<'a>(
+    chains: &[ChainViabilityDto],
+    assemblies: &'a [SharedPdbAssemblyDto],
+    valid_indices: &[usize],
+    valid_partition: Option<&crate::sibling_assembly::SequenceEquivalencePartition>,
+    min_pct_id: u8,
+) -> Option<&'a str> {
+    if let Some(part) = valid_partition {
+        let unique_count = part.unique_count();
+        if unique_count < 2 || assemblies.is_empty() {
+            return None;
+        }
+        let mut covered_reps = Vec::with_capacity(unique_count);
+        for asm in assemblies {
+            covered_reps.clear();
+            for mapping in &asm.subunit_mappings {
+                if mapping.pct_id_1d < min_pct_id {
+                    continue;
+                }
+                let Some(orig_idx) = mapping
+                    .query_chain_id
+                    .checked_sub(1)
+                    .and_then(|v| usize::try_from(v).ok())
+                else {
+                    continue;
+                };
+                let Ok(sub_idx) = valid_indices.binary_search(&orig_idx) else {
+                    continue;
+                };
+                let Some(&rep_idx) = part.chain_to_rep_idx.get(sub_idx) else {
+                    continue;
+                };
+                if !covered_reps.contains(&rep_idx) {
+                    covered_reps.push(rep_idx);
+                    if covered_reps.len() == unique_count {
+                        return Some(asm.pdb_id.as_str());
+                    }
+                }
+            }
+        }
+        return None;
+    }
+    let unique_rep_ids: Vec<u32> = chains
+        .iter()
+        .filter(|c| c.identical_to_chain_id.is_none())
+        .map(|c| c.chain_id)
+        .collect();
+    if unique_rep_ids.len() < 2 || assemblies.is_empty() {
+        return None;
+    }
+    let mut covered_reps = Vec::with_capacity(unique_rep_ids.len());
+    for asm in assemblies {
+        covered_reps.clear();
+        for mapping in &asm.subunit_mappings {
+            if mapping.pct_id_1d < min_pct_id {
+                continue;
+            }
+            let Some(chain) = chains.iter().find(|c| c.chain_id == mapping.query_chain_id) else {
+                continue;
+            };
+            let rep_id = chain.identical_to_chain_id.unwrap_or(chain.chain_id);
+            if unique_rep_ids.contains(&rep_id) && !covered_reps.contains(&rep_id) {
+                covered_reps.push(rep_id);
+                if covered_reps.len() == unique_rep_ids.len() {
+                    return Some(asm.pdb_id.as_str());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Shared experimental PDB co-complex verification predicate consumed by `MULTIMER_COMPARTMENT_CONFLICT`,
+/// `MULTIMER_ZERO_PAIRED_SPECIES`, and `P1-9` clade-breadth pairing bypass (`INV-PR2-COCOMPLEX-SSOT-4`).
+fn verified_co_complex_pdb<'a>(
+    chains: &[ChainViabilityDto],
+    assemblies: &'a [SharedPdbAssemblyDto],
+    mode: VerifiedCoComplexMode<'_>,
+) -> Option<&'a str> {
+    match mode {
+        VerifiedCoComplexMode::BridgingCompartmentConflict {
+            conflict_chain_ids,
+            chain_summaries,
+        } => find_bridging_compartment_conflict_pdb(
+            chains,
+            conflict_chain_ids,
+            chain_summaries,
+            assemblies,
+        ),
+        VerifiedCoComplexMode::CoveringAllUniqueSubunits {
+            valid_indices,
+            valid_partition,
+            min_pct_id,
+        } => find_covering_unique_subunits_pdb(
+            chains,
+            assemblies,
+            valid_indices,
+            valid_partition,
+            min_pct_id,
+        ),
+    }
 }
 
 fn emit_compartment_conflict_outcome(
@@ -306,23 +429,55 @@ fn emit_multimer_pairing_and_compartment_outcome(
 ) -> ComplexPairingEvaluation {
     let paired_species_count = summary.paired_species_count;
     let operon_pair_count = summary.operon_pair_count;
-    if let Some(conflict) = collect_compartment_conflict_summary(chains) {
-        let verified_pdb = find_verified_bridging_co_complex_pdb_id(
+    if let Some(conflict) = collect_compartment_conflict_summary(chains, ctx.chain_summaries) {
+        let verified_pdb = verified_co_complex_pdb(
             chains,
-            &conflict.chain_ids,
             ctx.shared_pdb_assemblies,
+            VerifiedCoComplexMode::BridgingCompartmentConflict {
+                conflict_chain_ids: &conflict.chain_ids,
+                chain_summaries: ctx.chain_summaries,
+            },
         );
         return emit_compartment_conflict_outcome(conflict, verified_pdb, summary, diagnostics);
     }
     if paired_species_count == 0 {
-        let has_partial_subset = ctx.unique_subunit_count >= 3
-            && summary.max_subset_chains_paired >= 2
-            && usize::from(summary.max_subset_chains_paired) < ctx.unique_subunit_count;
-        let (msg, remediation) = format_zero_paired_species_prose(summary, ctx);
-        let severity = if has_partial_subset {
-            ConstructDiagnosticSeverity::Info
+        let verified_pdb = verified_co_complex_pdb(
+            chains,
+            ctx.shared_pdb_assemblies,
+            VerifiedCoComplexMode::CoveringAllUniqueSubunits {
+                valid_indices: ctx.valid_indices,
+                valid_partition: ctx.valid_partition,
+                min_pct_id: VERIFIED_COCOMPLEX_MIN_PCT_ID,
+            },
+        );
+        let (severity, msg, remediation) = if let Some(pdb_id) = verified_pdb {
+            let vault_scope = ctx
+                .vault_name
+                .and_then(crate::dto::VaultLabel::sanitize)
+                .map_or_else(
+                    || "taxonomic pairing index".to_owned(),
+                    |v| format!("taxonomic pairing index ({v})"),
+                );
+            (
+                ConstructDiagnosticSeverity::Info,
+                format!(
+                    "0 shared species found in {vault_scope}, but experimental PDB co-complex '{pdb_id}' (>= {VERIFIED_COCOMPLEX_MIN_PCT_ID}% subunit identity across all unique subunits) confirms physical complex formation (typical for host-pathogen interfaces, cleaved proprotein chains, or cross-species co-complexes)."
+                ),
+                format!(
+                    "Experimental PDB co-complex {pdb_id} already verifies physical assembly; co-evolutionary species pairing is not required to validate this interface."
+                ),
+            )
         } else {
-            ConstructDiagnosticSeverity::Warning
+            let has_partial_subset = ctx.unique_subunit_count >= 3
+                && summary.max_subset_chains_paired >= 2
+                && usize::from(summary.max_subset_chains_paired) < ctx.unique_subunit_count;
+            let (msg, remediation) = format_zero_paired_species_prose(summary, ctx);
+            let severity = if has_partial_subset {
+                ConstructDiagnosticSeverity::Info
+            } else {
+                ConstructDiagnosticSeverity::Warning
+            };
+            (severity, msg, remediation)
         };
         diagnostics.push(
             ConstructDiagnosticItemDto::for_complex(
@@ -380,11 +535,28 @@ const _: () = assert!(core::mem::size_of::<Option<ChainConflictCompartment>>() =
 /// (`cell_membrane` / `plasma_membrane` paired with an intracellular/cytoplasmic hint, zero
 /// extracellular/secretory-organelle/outer-membrane hints) backed by 0 TM helices, 0 signal
 /// peptide, and `< 2` oxidizing 3D disulfides (`INV-PR3-RW7-PERIPHERAL-MEMBRANE-5`).
-fn is_peripheral_inner_leaflet_cytosolic(chain: &ChainViabilityDto) -> bool {
-    if chain.tm_helices > 0
-        || chain.has_signal_peptide
-        || crate::chain_eval::ChainTopologyClass::has_outer_membrane_hint(&chain.compartment_hints)
-    {
+fn is_peripheral_inner_leaflet_cytosolic(
+    chain: &ChainViabilityDto,
+    summary: Option<&crate::ChainEvaluatedSummary>,
+) -> bool {
+    let has_sp_or_mem_topology = summary.map_or_else(
+        || {
+            chain.tm_helices > 0
+                || chain.has_signal_peptide
+                || crate::chain_eval::ChainTopologyClass::has_outer_membrane_hint(
+                    &chain.compartment_hints,
+                )
+        },
+        |s| {
+            s.biology.topology != crate::chain_eval::ChainTopologyClass::Globular
+                || s.biology.signal_peptide.is_active()
+                || matches!(
+                    s.cleavage_mechanism,
+                    pvault_core::biophysics::CleavageMechanism::EndogenousSignalPeptidase
+                )
+        },
+    );
+    if has_sp_or_mem_topology {
         return false;
     }
     let total_oxidizing_disulfides = chain.surface_audit.as_ref().map_or(0usize, |surf| {
@@ -449,6 +621,14 @@ fn is_peripheral_inner_leaflet_cytosolic(chain: &ChainViabilityDto) -> bool {
 pub(crate) fn classify_chain_conflict_compartment(
     chain: &ChainViabilityDto,
 ) -> ChainConflictCompartment {
+    classify_chain_conflict_compartment_with_summary(chain, None)
+}
+
+#[must_use]
+fn classify_chain_conflict_compartment_with_summary(
+    chain: &ChainViabilityDto,
+    summary: Option<&crate::ChainEvaluatedSummary>,
+) -> ChainConflictCompartment {
     if !chain.compartment_hints.is_empty() {
         return match crate::linkers_orthologs::CompartmentHintClass::classify(
             &chain.compartment_hints,
@@ -461,7 +641,7 @@ pub(crate) fn classify_chain_conflict_compartment(
                 ChainConflictCompartment::PureIntracellular
             }
             crate::linkers_orthologs::CompartmentHintClass::MixedOrUnknown
-                if is_peripheral_inner_leaflet_cytosolic(chain) =>
+                if is_peripheral_inner_leaflet_cytosolic(chain, summary) =>
             {
                 ChainConflictCompartment::PureIntracellular
             }
@@ -473,13 +653,23 @@ pub(crate) fn classify_chain_conflict_compartment(
         };
     }
 
-    if chain.tm_helices > 0 {
+    let has_tm = summary.map_or(chain.tm_helices > 0, |s| {
+        s.biology.topology != crate::chain_eval::ChainTopologyClass::Globular
+    });
+    if has_tm {
         return ChainConflictCompartment::Abstain;
     }
+    let has_sp = summary.map_or(chain.has_signal_peptide, |s| {
+        s.biology.signal_peptide.is_active()
+            || matches!(
+                s.cleavage_mechanism,
+                pvault_core::biophysics::CleavageMechanism::EndogenousSignalPeptidase
+            )
+    });
     let Some(surf) = chain.surface_audit.as_ref() else {
         // Without a 3D structure to verify disulfides, 0 observed 3D disulfides is missing data
         // rather than proof of an intracellular disulfide-free fold (`INV-S3B-DOMAK-FURIN-LINKER-MULTIMER-4`).
-        return if chain.has_signal_peptide {
+        return if has_sp {
             ChainConflictCompartment::PureExtracellular
         } else {
             ChainConflictCompartment::Abstain
@@ -492,10 +682,9 @@ pub(crate) fn classify_chain_conflict_compartment(
         .count();
     let interchain_disulfides = usize::from(surf.interchain_disulfide_cysteines_count);
     let total_oxidizing_disulfides = non_cxxc_disulfides.saturating_add(interchain_disulfides);
-    if chain.has_signal_peptide || total_oxidizing_disulfides >= 2 {
+    if has_sp || total_oxidizing_disulfides >= 2 {
         ChainConflictCompartment::PureExtracellular
-    } else if !chain.has_signal_peptide && chain.tm_helices == 0 && total_oxidizing_disulfides == 0
-    {
+    } else if !has_sp && !has_tm && total_oxidizing_disulfides == 0 {
         ChainConflictCompartment::PureIntracellular
     } else {
         ChainConflictCompartment::Abstain
@@ -899,39 +1088,16 @@ fn has_full_unique_subunit_pdb_cocomplex(
     valid_indices: &[usize],
     valid_partition: &crate::sibling_assembly::SequenceEquivalencePartition,
 ) -> bool {
-    let unique_count = valid_partition.unique_count();
-    if unique_count < 2 || shared_pdb_assemblies.is_empty() {
-        return false;
-    }
-    let mut covered_reps = Vec::with_capacity(unique_count);
-    for asm in shared_pdb_assemblies {
-        covered_reps.clear();
-        for mapping in &asm.subunit_mappings {
-            if mapping.pct_id_1d < P1_9_PDB_COCOMPLEX_MIN_PCT_ID {
-                continue;
-            }
-            let Some(orig_idx) = mapping
-                .query_chain_id
-                .checked_sub(1)
-                .and_then(|v| usize::try_from(v).ok())
-            else {
-                continue;
-            };
-            let Ok(sub_idx) = valid_indices.binary_search(&orig_idx) else {
-                continue;
-            };
-            let Some(&rep_idx) = valid_partition.chain_to_rep_idx.get(sub_idx) else {
-                continue;
-            };
-            if !covered_reps.contains(&rep_idx) {
-                covered_reps.push(rep_idx);
-                if covered_reps.len() == unique_count {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+    verified_co_complex_pdb(
+        &[],
+        shared_pdb_assemblies,
+        VerifiedCoComplexMode::CoveringAllUniqueSubunits {
+            valid_indices,
+            valid_partition: Some(valid_partition),
+            min_pct_id: P1_9_PDB_COCOMPLEX_MIN_PCT_ID,
+        },
+    )
+    .is_some()
 }
 
 #[derive(Copy, Clone, Debug)]

@@ -137,6 +137,14 @@ pub enum CoherenceViolationKind {
     /// is present on a chain whose `putative_nglyc_positions` is empty while `liability_motifs`
     /// still carries an active `@n_glycosylation` entry.
     NglycMotifStericContradiction = 28,
+    /// `COH-NO-LOCAL-PATH-PROSE` (`RW-9`, `INV-PR2-VAULT-SANITIZE-2`): `report.vault` or any
+    /// diagnostic/skip/compartment prose leaked a local host filesystem path or path-prefixed
+    /// `.pvault`/`.pvpack` path.
+    NoLocalFilesystemPathInProse = 29,
+    /// `COH-SP1-TAG-SPACER` (`RW-8`, `INV-PR2-CLEAVAGE-ADT-3`): `NEO_NTERM_PYROGLUTAMATE` advised
+    /// inserting a `"Gly-Ser spacer"` or referenced `"after the protease site"` on a chain whose
+    /// cleavage mechanism is endogenous Signal Peptidase I.
+    SignalPeptidaseTagSpacerContradiction = 30,
 }
 
 const _: () = assert!(core::mem::size_of::<CoherenceViolationKind>() == 1);
@@ -162,7 +170,7 @@ impl CoherenceViolation {
     }
 }
 
-/// Audits `report` against all 28 cross-diagnostic coherence invariants in a pure, zero-I/O pass.
+/// Audits `report` against all 30 cross-diagnostic coherence invariants in a pure, zero-I/O pass.
 #[must_use]
 pub fn check_report_coherence(report: &ConstructAuditReportDto) -> Vec<CoherenceViolation> {
     let mut violations = Vec::new();
@@ -194,6 +202,8 @@ pub fn check_report_coherence(report: &ConstructAuditReportDto) -> Vec<Coherence
     check_composite_3d_surface_consistency(report, &mut violations);
     check_solved_pdb_template_drift(report, &mut violations);
     check_nglyc_motif_steric_contradiction(report, &mut violations);
+    check_no_local_filesystem_path_in_prose(report, &mut violations);
+    check_signal_peptidase_tag_spacer_contradiction(report, &mut violations);
     violations
 }
 
@@ -2429,6 +2439,199 @@ fn check_nglyc_motif_steric_contradiction(
                 format!(
                     "Chain #{} emitted SECRETED_NGLYC_PASS with empty putative_nglyc_positions while liability_motifs still contains @n_glycosylation",
                     chain.chain_id
+                ),
+            ));
+        }
+    }
+}
+
+fn vault_label_has_filesystem_path(vault: &str) -> bool {
+    let trimmed = vault.trim();
+    if trimmed.contains('/') || trimmed.contains('\\') {
+        return true;
+    }
+    if matches!(trimmed.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic()) {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.ends_with(".pvault") || lower.ends_with(".pvpack")
+}
+
+fn prose_contains_windows_drive_path(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    for i in 0..bytes.len().saturating_sub(2) {
+        if bytes[i].is_ascii_alphabetic() && bytes[i + 1] == b':' {
+            let boundary_before = i == 0
+                || bytes[i - 1].is_ascii_whitespace()
+                || matches!(bytes[i - 1], b'\'' | b'"' | b'(' | b'[' | b'`');
+            if !boundary_before {
+                continue;
+            }
+            if matches!(bytes[i + 2], b'\\' | b'/') {
+                return true;
+            }
+            // Drive-prefixed vault filename (e.g. `C:sprot2503.pvault`) without falsely flagging
+            // FASTA headers like `'H:Trastuzumab'` or `'A:KRAS'`.
+            let rest = &text[i + 2..];
+            let token = rest
+                .split(|c: char| {
+                    c.is_ascii_whitespace() || matches!(c, '\'' | '"' | ')' | ']' | ',' | ';')
+                })
+                .next()
+                .unwrap_or("");
+            let lower_tok = token.to_ascii_lowercase();
+            if lower_tok.ends_with(".pvault") || lower_tok.ends_with(".pvpack") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn prose_contains_path_prefixed_vault_file(text: &str) -> bool {
+    for raw_tok in text.split(|c: char| {
+        c.is_ascii_whitespace() || matches!(c, '\'' | '"' | '(' | ')' | '[' | ']' | ',' | ';')
+    }) {
+        if raw_tok.contains('/') || raw_tok.contains('\\') {
+            let lower = raw_tok.to_ascii_lowercase();
+            if lower.contains(".pvault") || lower.contains(".pvpack") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn prose_contains_local_filesystem_path(text: &str) -> bool {
+    const UNIX_PREFIXES: [&str; 5] = ["/home/", "/Users/", "/var/", "/tmp/", "/data/"];
+    UNIX_PREFIXES.iter().any(|p| text.contains(p))
+        || prose_contains_windows_drive_path(text)
+        || prose_contains_path_prefixed_vault_file(text)
+}
+
+fn check_issues_and_skips_for_local_paths(
+    issues: &[AuditIssueDto],
+    skips: &[crate::dto::SkippedCheckDto],
+    scope: &str,
+    out: &mut Vec<CoherenceViolation>,
+) {
+    for issue in issues {
+        if prose_contains_local_filesystem_path(&issue.message) {
+            out.push(CoherenceViolation::new(
+                CoherenceViolationKind::NoLocalFilesystemPathInProse,
+                issue.chain_id,
+                format!(
+                    "{scope} issue '{}' message leaks a local filesystem path: '{}'",
+                    issue.code.as_str(),
+                    issue.message
+                ),
+            ));
+        }
+        if let Some(ref rem) = issue.remediation
+            && prose_contains_local_filesystem_path(rem)
+        {
+            out.push(CoherenceViolation::new(
+                CoherenceViolationKind::NoLocalFilesystemPathInProse,
+                issue.chain_id,
+                format!(
+                    "{scope} issue '{}' remediation leaks a local filesystem path: '{rem}'",
+                    issue.code.as_str()
+                ),
+            ));
+        }
+    }
+    for skip in skips {
+        if prose_contains_local_filesystem_path(&skip.reason) {
+            out.push(CoherenceViolation::new(
+                CoherenceViolationKind::NoLocalFilesystemPathInProse,
+                skip.chain_id,
+                format!(
+                    "{scope} skipped check '{}' reason leaks a local filesystem path: '{}'",
+                    skip.code.as_str(),
+                    skip.reason
+                ),
+            ));
+        }
+    }
+}
+
+/// Rule 27 (`COH-NO-LOCAL-PATH-PROSE`, `INV-PR2-VAULT-SANITIZE-2`): Rejects raw host filesystem
+/// paths in `report.vault`, `compartment_summary`, `issues[]`, `checks.skipped[].reason`, and
+/// `post_crop.*`.
+fn check_no_local_filesystem_path_in_prose(
+    report: &ConstructAuditReportDto,
+    out: &mut Vec<CoherenceViolation>,
+) {
+    if let Some(ref vault) = report.vault
+        && vault_label_has_filesystem_path(vault)
+    {
+        out.push(CoherenceViolation::new(
+            CoherenceViolationKind::NoLocalFilesystemPathInProse,
+            None,
+            format!("report.vault contains an unsanitized filesystem path or extension: '{vault}'"),
+        ));
+    }
+    if prose_contains_local_filesystem_path(&report.compartment_summary) {
+        out.push(CoherenceViolation::new(
+            CoherenceViolationKind::NoLocalFilesystemPathInProse,
+            None,
+            format!(
+                "report.compartment_summary leaks a local filesystem path: '{}'",
+                report.compartment_summary
+            ),
+        ));
+    }
+    check_issues_and_skips_for_local_paths(&report.issues, &report.checks.skipped, "report", out);
+    if let Some(ref pc) = report.post_crop {
+        check_issues_and_skips_for_local_paths(&pc.issues, &pc.checks.skipped, "post_crop", out);
+    }
+}
+
+fn is_endogenous_sp1_cleavage(cp: &pvault_core::biophysics::CleavageMatureProfileDto) -> bool {
+    matches!(
+        cp.n_cleavage_mechanism,
+        pvault_core::biophysics::CleavageMechanism::EndogenousSignalPeptidase
+    ) || (cp.n_cleavage_mechanism.is_none()
+        && cp.protease_site.as_deref() == Some("Signal peptidase I"))
+}
+
+/// Rule 28 (`COH-SP1-TAG-SPACER`, `INV-PR2-CLEAVAGE-ADT-3`): Flags `NEO_NTERM_PYROGLUTAMATE`
+/// advising an engineered-tag `"Gly-Ser spacer"` or referencing `"after the protease site"` on a
+/// chain cleaved solely by endogenous Signal Peptidase I.
+fn check_signal_peptidase_tag_spacer_contradiction(
+    report: &ConstructAuditReportDto,
+    out: &mut Vec<CoherenceViolation>,
+) {
+    let all_issues = report
+        .issues
+        .iter()
+        .chain(report.post_crop.iter().flat_map(|pc| pc.issues.iter()));
+    for issue in all_issues {
+        if issue.code != AuditDiagnosticCode::NeoNtermPyroglutamate {
+            continue;
+        }
+        let Some(cid) = issue.chain_id else {
+            continue;
+        };
+        let Some(chain) = find_chain(report, cid) else {
+            continue;
+        };
+        let Some(cp) = chain.cleavage_profile.as_ref() else {
+            continue;
+        };
+        if !is_endogenous_sp1_cleavage(cp) {
+            continue;
+        }
+        let Some(ref rem) = issue.remediation else {
+            continue;
+        };
+        let lower = rem.to_ascii_lowercase();
+        if lower.contains("gly-ser spacer") || lower.contains("after the protease site") {
+            out.push(CoherenceViolation::new(
+                CoherenceViolationKind::SignalPeptidaseTagSpacerContradiction,
+                Some(cid),
+                format!(
+                    "Chain #{cid} NEO_NTERM_PYROGLUTAMATE advises engineered tag spacer remediation ('{rem}') on an endogenous Signal Peptidase I cleavage site"
                 ),
             ));
         }

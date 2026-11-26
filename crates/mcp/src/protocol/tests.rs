@@ -66,8 +66,8 @@ fn test_explain_schema_and_param_deserialization_parity() {
     let payload = list_tools_payload();
     let payload_bytes = serde_json::to_vec(&payload).expect("serialize tools/list");
     assert!(
-        payload_bytes.len() < 8_192,
-        "tools/list schema {} bytes must stay < 8,192 B",
+        payload_bytes.len() < 12_288,
+        "tools/list schema {} bytes must stay < 12,288 B",
         payload_bytes.len()
     );
     let tools = payload["tools"].as_array().expect("tools array");
