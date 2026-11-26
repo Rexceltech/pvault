@@ -151,3 +151,13 @@ fn test_mcp_generated_tools_schema_has_zero_drift() {
         "generated_tools_schema.json drifted from *Params structs; regenerate with PVAULT_UPDATE_SCHEMAS=1 cargo test -p pvault-mcp --features schema"
     );
 }
+
+#[test]
+fn test_evaluate_construct_params_accepts_parent() {
+    let eval_with_parent: EvaluateConstructParams = serde_json::from_value(json!({
+        "construct_seq": "MKVLWAALLV",
+        "parent": "P01116"
+    }))
+    .expect("EvaluateConstructParams deserializes with parent");
+    assert_eq!(eval_with_parent.parent.as_deref(), Some("P01116"));
+}

@@ -1231,7 +1231,7 @@ fn run_audit_polish_chain_diags(
         quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
         post_sp_cys_count: chain.cys_count,
         clade_outcome,
-        mpnn_3d_fitness_outcome: None,
+        fitness_outcome: &crate::chain_eval::FitnessEvalOutcome::NotApplicable,
         pross_outcome: &pross_outcome,
         serp_outcome: &serp_outcome,
         surface_cys_eval: &surface_cys_eval,
@@ -1297,7 +1297,7 @@ fn audit_polish_6_clade_conservation_fail_closed() {
 
 #[test]
 fn audit_polish_6_pross_single_source_abstention() {
-    use crate::chain_eval::{CladeEvalOutcome, FitnessEvalOutcome};
+    use crate::chain_eval::CladeEvalOutcome;
     use crate::surface_and_rescue::{MIN_PROSS_MSA_NEFF, ProssRescueAbstention};
     use pvault_storage::backend::LocalMmapStorage;
 
@@ -1357,7 +1357,6 @@ fn audit_polish_6_pross_single_source_abstention() {
             aligned_neff: 4.96,
             aligned_pct_id: 95.0,
             violations: Vec::new(),
-            fitness: FitnessEvalOutcome::NotApplicable,
             aligned_span: None,
             unaudited_segments: Vec::new(),
         },

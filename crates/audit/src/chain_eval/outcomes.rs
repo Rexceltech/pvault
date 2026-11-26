@@ -350,23 +350,36 @@ impl SolubleCropAbstentionReason {
     }
 }
 
-/// Closed provenance of the evolutionary reference sequence used for mutational `ΔE` fitness
-/// scoring and coverage/identity abstention diagnostics (`INV-P0-2-FITNESS-LOCKSTEP-SORT`,
-/// `INV-P2-1-ANCHOR-TRUTHFULNESS`).
+/// Closed provenance of the evolutionary or structural reference sequence used for mutational `ΔE`
+/// fitness scoring and coverage/identity abstention diagnostics (`INV-P0-2-FITNESS-LOCKSTEP-SORT`,
+/// `INV-P2-1-ANCHOR-TRUTHFULNESS`, `INV-PR3-ANCHOR-COMPILE-TIME-1`).
 ///
-/// Strictly separates the cluster centroid accession (the MSA coordinate frame against which
-/// `aligned_cov_pct` is measured) from any matched cluster member accession, and distinguishes
-/// explicit/parent-anchored evaluations from auto-matched clade evaluations.
+/// Strictly separates user-supplied explicit WT parents, exact vault members, cluster centroids,
+/// matched cluster members, and `.p3d` structural templates so `Mpnn3dOnly` can never print
+/// `"cluster centroid"` or cite `"Hopf et al., 2017"` at compile time.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ReferenceAnchor {
+    /// User-supplied wild-type `parent` (vault accession, `.p3d` chain accession, or raw/FASTA seq).
+    ExplicitParent { label: String },
+    /// Exact match to a wild-type member inside the active vault cluster.
+    ExactVaultMember {
+        accession: Option<String>,
+        centroid_acc: Option<String>,
+        explicit_cluster: bool,
+    },
     /// Explicit `--cluster-id` / `--family` cluster centroid.
     ExplicitClusterCentroid { centroid_acc: Option<String> },
     /// Auto-matched clade cluster centroid (unanchored query).
     AutoClusterCentroid { centroid_acc: Option<String> },
-    /// Matched exact or high-identity member inside a cluster whose centroid may be distinct.
+    /// Non-exact high-identity member inside a cluster whose centroid may be distinct.
     MatchedClusterMember {
         member_acc: Option<String>,
         centroid_acc: Option<String>,
+        explicit_cluster: bool,
+    },
+    /// `.p3d` 3D structural template backing `Mpnn3dOnly` when no explicit `parent` was supplied.
+    StructureTemplate {
+        template_acc: Option<String>,
         explicit_cluster: bool,
     },
 }
@@ -376,9 +389,15 @@ impl ReferenceAnchor {
     #[must_use]
     pub(crate) const fn is_parent_anchored(&self) -> bool {
         match self {
-            Self::ExplicitClusterCentroid { .. } => true,
+            Self::ExplicitParent { .. } | Self::ExplicitClusterCentroid { .. } => true,
             Self::AutoClusterCentroid { .. } => false,
-            Self::MatchedClusterMember {
+            Self::ExactVaultMember {
+                explicit_cluster, ..
+            }
+            | Self::MatchedClusterMember {
+                explicit_cluster, ..
+            }
+            | Self::StructureTemplate {
                 explicit_cluster, ..
             } => *explicit_cluster,
         }
@@ -386,10 +405,18 @@ impl ReferenceAnchor {
 
     #[inline]
     #[must_use]
+    pub(crate) const fn is_structure_template(&self) -> bool {
+        matches!(self, Self::StructureTemplate { .. })
+    }
+
+    #[inline]
+    #[must_use]
     pub(crate) fn centroid_accession(&self) -> Option<&str> {
         match self {
+            Self::ExplicitParent { .. } | Self::StructureTemplate { .. } => None,
             Self::ExplicitClusterCentroid { centroid_acc }
             | Self::AutoClusterCentroid { centroid_acc }
+            | Self::ExactVaultMember { centroid_acc, .. }
             | Self::MatchedClusterMember { centroid_acc, .. } => {
                 centroid_acc.as_deref().filter(|s| !s.is_empty())
             }
@@ -400,16 +427,32 @@ impl ReferenceAnchor {
     #[must_use]
     pub(crate) fn format_score_reference_label(&self) -> String {
         match self {
+            Self::ExplicitParent { label } => {
+                let trimmed = label.trim();
+                if trimmed.is_empty() {
+                    "explicit parent".to_owned()
+                } else {
+                    format!("parent '{trimmed}'")
+                }
+            }
+            Self::StructureTemplate { template_acc, .. } => {
+                format_acc_label("3D template", template_acc.as_deref())
+            }
             Self::ExplicitClusterCentroid { centroid_acc }
             | Self::AutoClusterCentroid { centroid_acc } => {
                 format_acc_label("cluster centroid", centroid_acc.as_deref())
             }
-            Self::MatchedClusterMember {
-                member_acc,
+            Self::ExactVaultMember {
+                accession,
+                centroid_acc,
+                ..
+            }
+            | Self::MatchedClusterMember {
+                member_acc: accession,
                 centroid_acc,
                 ..
             } => {
-                if let Some(m) = member_acc.as_deref().filter(|s| !s.is_empty()) {
+                if let Some(m) = accession.as_deref().filter(|s| !s.is_empty()) {
                     let is_same_as_centroid = centroid_acc
                         .as_deref()
                         .is_some_and(|c| c.eq_ignore_ascii_case(m));
@@ -425,14 +468,20 @@ impl ReferenceAnchor {
         }
     }
 
-    /// Formats the cluster-centroid MSA reference label for `AbstainedLowCoverage` (`INV-P2-1-ANCHOR-TRUTHFULNESS`).
-    /// Never mislabels a non-centroid matched member as the cluster centroid.
+    /// Formats the reference label for `AbstainedLowCoverage` (`INV-P2-1-ANCHOR-TRUTHFULNESS`,
+    /// `INV-PR3-ANCHOR-COMPILE-TIME-1`). Never mislabels a `.p3d` template or non-centroid matched
+    /// member as the cluster centroid.
     #[inline]
     #[must_use]
     pub(crate) fn format_coverage_centroid_label(&self) -> String {
-        let centroid_label = format_acc_label("cluster centroid", self.centroid_accession());
         match self {
-            Self::MatchedClusterMember {
+            Self::ExplicitParent { .. } | Self::StructureTemplate { .. } => {
+                self.format_score_reference_label()
+            }
+            Self::ExactVaultMember {
+                accession: Some(m), ..
+            }
+            | Self::MatchedClusterMember {
                 member_acc: Some(m),
                 ..
             } if !m.is_empty()
@@ -440,9 +489,11 @@ impl ReferenceAnchor {
                     .centroid_accession()
                     .is_some_and(|c| c.eq_ignore_ascii_case(m)) =>
             {
+                let centroid_label =
+                    format_acc_label("cluster centroid", self.centroid_accession());
                 format!("{centroid_label} (matched member '{m}')")
             }
-            _ => centroid_label,
+            _ => format_acc_label("cluster centroid", self.centroid_accession()),
         }
     }
 }
@@ -452,7 +503,7 @@ fn format_acc_label(noun: &str, acc: Option<&str>) -> String {
         .map_or_else(|| noun.to_owned(), |a| format!("{noun} '{a}'"))
 }
 
-/// Exhaustive outcome of evolutionary mutational `ΔE` fitness evaluation.
+/// Exhaustive outcome of evolutionary or 3D structural mutational `ΔE` fitness evaluation.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) enum FitnessEvalOutcome {
     Scored {
@@ -474,10 +525,13 @@ pub(crate) enum FitnessEvalOutcome {
     },
     AbstainedShallowClade {
         neff: f32,
+        aligned_pct_id: f32,
+        reason: ShallowCladeReason,
     },
-    /// Unanchored query matched a high-identity (`>= 90%`) cluster centroid/member without
-    /// confirmed active-site or buried-core destabilizing sabotage; raw ortholog-to-centroid
-    /// `ΔE` is retired to avoid scoring natural ortholog divergence as engineered mutations.
+    /// Unanchored query matched a high-identity (`>= 90%`) cluster centroid/member or `.p3d`
+    /// template without explicit parent anchoring or confirmed destabilizing defect; raw
+    /// ortholog-to-reference `ΔE` is retired to avoid scoring natural divergence or crystal
+    /// engineering mutations as user-introduced defects.
     AbstainedUnanchoredOrtholog {
         aligned_pct_id: f32,
         reference: ReferenceAnchor,
@@ -528,9 +582,17 @@ impl FitnessEvalOutcome {
     #[inline]
     #[must_use]
     pub(crate) fn scored_from_summary(summary: ConstructFitnessSummary) -> Self {
-        let reference = ReferenceAnchor::ExplicitClusterCentroid {
-            centroid_acc: summary.reference_accession.clone(),
-        };
+        let reference =
+            if summary.fitness_source == Some(pvault_core::epistasis::FitnessSource::Mpnn3dOnly) {
+                ReferenceAnchor::StructureTemplate {
+                    template_acc: summary.reference_accession.clone(),
+                    explicit_cluster: true,
+                }
+            } else {
+                ReferenceAnchor::ExplicitClusterCentroid {
+                    centroid_acc: summary.reference_accession.clone(),
+                }
+            };
         Self::scored_from_summary_with_anchor(summary, reference)
     }
 
@@ -545,6 +607,53 @@ impl FitnessEvalOutcome {
             | Self::AbstainedUnanchoredOrtholog { .. }
             | Self::NotApplicable => None,
         }
+    }
+
+    /// Returns `true` iff this outcome originated from standalone 3D `Mpnn3dOnly` scoring or a
+    /// `ReferenceAnchor::StructureTemplate` (`INV-PR3-ANCHOR-COMPILE-TIME-1`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_mpnn_3d_only(&self) -> bool {
+        match self {
+            Self::Scored {
+                summary, reference, ..
+            } => {
+                summary.fitness_source == Some(pvault_core::epistasis::FitnessSource::Mpnn3dOnly)
+                    || reference.is_structure_template()
+            }
+            Self::AbstainedLowIdentity { reference, .. }
+            | Self::AbstainedLowCoverage { reference, .. }
+            | Self::AbstainedUnanchoredOrtholog { reference, .. } => {
+                reference.is_structure_template()
+            }
+            Self::AbstainedShallowClade { .. } | Self::NotApplicable => false,
+        }
+    }
+
+    /// Projects [`Self`] onto a `CroppedCore` span (`rec_span`), degrading non-`Mpnn3dOnly`
+    /// outcomes lockstep to [`Self::AbstainedShallowClade`] whenever the cropped clade degraded to
+    /// [`CladeEvalOutcome::ShallowClade`].
+    #[must_use]
+    pub(crate) fn for_cropped_span_with_clade(
+        &self,
+        rec_span: ConstructSpan1,
+        cropped_clade: &CladeEvalOutcome,
+    ) -> Self {
+        if !self.is_mpnn_3d_only()
+            && let CladeEvalOutcome::ShallowClade {
+                aligned_neff,
+                aligned_pct_id,
+                reason,
+                ..
+            } = cropped_clade
+        {
+            return Self::AbstainedShallowClade {
+                neff: *aligned_neff,
+                aligned_pct_id: *aligned_pct_id,
+                reason: *reason,
+            };
+        }
+        self.for_cropped_span(rec_span)
     }
 
     /// Projects [`Self`] onto a `CroppedCore` span (`rec_span`) without inflating coverage across
@@ -630,11 +739,12 @@ impl FitnessEvalOutcome {
     }
 }
 
-/// Fail-closed, mutually exclusive clade conservation & epistasis outcome (`INV-W0-3`,
-/// `INV-W4A-7`, `INV-SCI-EXTERNAL-ORACLE-1`).
+/// Fail-closed, mutually exclusive clade conservation outcome (`INV-W0-3`, `INV-W4A-7`,
+/// `INV-SCI-EXTERNAL-ORACLE-1`).
 ///
-/// Violations and scored fitness can exist strictly under [`Self::Evaluated`], making
-/// `UnalignedMismatch` + `ULTRACONSERVED_VIOLATION` unrepresentable at compile time.
+/// Violations can exist strictly under [`Self::Evaluated`], making `UnalignedMismatch` +
+/// `ULTRACONSERVED_VIOLATION` unrepresentable at compile time. Mutational `ΔE` fitness lives in
+/// the single unified [`FitnessEvalOutcome`] channel on `ChainEvolutionaryAnd3dExtras`.
 #[derive(Clone, Debug, Default)]
 pub(crate) enum CladeEvalOutcome {
     #[default]
@@ -662,7 +772,6 @@ pub(crate) enum CladeEvalOutcome {
         /// iterative search (`P0-4`), emitted as `Info: UNAUDITED_UNALIGNED_SEGMENT`.
         unaudited_segments: Vec<ConstructSpan1>,
         violations: Vec<ConstructColumnViolationDto>,
-        fitness: FitnessEvalOutcome,
     },
 }
 
@@ -704,20 +813,18 @@ impl CladeEvalOutcome {
         }
     }
 
-    /// Builds [`Self`] from alignment statistics, discarding any raw violations or fitness
-    /// whenever the chain fails the `15.0%` identity / non-empty alignment gate (`UnalignedMismatch`)
-    /// or is a singleton (`aligned_homologs < 2`).
+    /// Builds [`Self`] from alignment statistics, discarding any raw violations whenever the chain
+    /// fails the `15.0%` identity / non-empty alignment gate (`UnalignedMismatch`) or is a
+    /// singleton (`aligned_homologs < 2`).
     ///
     /// For multi-sequence low-diversity (`aligned_neff <= 1.5`) or low-identity twilight-zone
     /// shallow clades (`aligned_pct_id < 40.0%` and `DeepCladeEvidence::try_new == None`),
     /// zero-violation queries fail closed into [`Self::ShallowClade`] (never emitting a false-green
-    /// `CLADE_CONSERVATION_PASS`), while explicit conserved-column violations stay [`Self::Evaluated`]
-    /// with `fitness` forced to [`FitnessEvalOutcome::AbstainedShallowClade`] when `neff <= 1.5`.
+    /// `CLADE_CONSERVATION_PASS`), while explicit conserved-column violations stay [`Self::Evaluated`].
     #[must_use]
     pub(crate) fn from_alignment(
         stats: CladeAlignmentStats,
         violations: Vec<ConstructColumnViolationDto>,
-        fitness: FitnessEvalOutcome,
     ) -> Self {
         if stats.aligned_cols == 0
             || !stats.aligned_pct_id.is_finite()
@@ -758,13 +865,6 @@ impl CladeEvalOutcome {
                 reason,
             }
         } else {
-            let effective_fitness = if stats.aligned_neff <= 1.5 {
-                FitnessEvalOutcome::AbstainedShallowClade {
-                    neff: stats.aligned_neff,
-                }
-            } else {
-                fitness
-            };
             Self::Evaluated {
                 cluster_homologs: stats.cluster_homologs.max(stats.aligned_homologs),
                 aligned_homologs: stats.aligned_homologs,
@@ -773,9 +873,65 @@ impl CladeEvalOutcome {
                 aligned_span: None,
                 unaudited_segments: Vec::new(),
                 violations,
-                fitness: effective_fitness,
             }
         }
+    }
+
+    /// Reconciles an MSA-origin [`FitnessEvalOutcome`] against the finalized [`CladeEvalOutcome`]
+    /// so `ShallowClade` / `neff <= 1.5` clades always map to
+    /// [`FitnessEvalOutcome::AbstainedShallowClade`] and `NoCluster`/`UnalignedMismatch`/
+    /// `EmptyWhereFilter` map to [`FitnessEvalOutcome::NotApplicable`].
+    #[must_use]
+    pub(crate) fn reconcile_msa_fitness(
+        &self,
+        msa_fitness: FitnessEvalOutcome,
+    ) -> FitnessEvalOutcome {
+        match self {
+            Self::Evaluated {
+                aligned_neff,
+                aligned_pct_id,
+                ..
+            } => {
+                if !aligned_neff.is_finite() || *aligned_neff <= 1.5 {
+                    FitnessEvalOutcome::AbstainedShallowClade {
+                        neff: if aligned_neff.is_finite() {
+                            *aligned_neff
+                        } else {
+                            1.0
+                        },
+                        aligned_pct_id: *aligned_pct_id,
+                        reason: ShallowCladeReason::SingletonOrLowNeff,
+                    }
+                } else {
+                    msa_fitness
+                }
+            }
+            Self::ShallowClade {
+                aligned_neff,
+                aligned_pct_id,
+                reason,
+                ..
+            } => FitnessEvalOutcome::AbstainedShallowClade {
+                neff: *aligned_neff,
+                aligned_pct_id: *aligned_pct_id,
+                reason: *reason,
+            },
+            Self::NoCluster | Self::EmptyWhereFilter | Self::UnalignedMismatch { .. } => {
+                FitnessEvalOutcome::NotApplicable
+            }
+        }
+    }
+
+    /// Returns `true` iff any clade violation on this chain is a blocking
+    /// `UltraconservedError` or sits at a 3D-verified cofactor-contact site
+    /// (`in_cofactor_contact == true`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn has_confirmed_active_site_defect(&self) -> bool {
+        self.violations().iter().any(|v| {
+            v.severity_tier == pvault_query::reader::ViolationSeverityTier::UltraconservedError
+                || v.in_cofactor_contact
+        })
     }
 
     /// Reconciles `cluster_homologs` against the chain's vault-wide `homolog_count`
@@ -843,7 +999,6 @@ impl CladeEvalOutcome {
                 aligned_span,
                 unaudited_segments,
                 violations,
-                fitness,
             } => {
                 let cropped_violations: Vec<_> = violations
                     .iter()
@@ -894,7 +1049,6 @@ impl CladeEvalOutcome {
                         aligned_span: cropped_aligned_span,
                         unaudited_segments: cropped_unaudited,
                         violations: cropped_violations,
-                        fitness: fitness.for_cropped_span(span),
                     }
                 }
             }

@@ -145,6 +145,11 @@ pub enum CoherenceViolationKind {
     /// inserting a `"Gly-Ser spacer"` or referenced `"after the protease site"` on a chain whose
     /// cleavage mechanism is endogenous Signal Peptidase I.
     SignalPeptidaseTagSpacerContradiction = 30,
+    /// `COH-MPNN-3D-CENTROID-PROSE` (`RW-5`, `INV-PR3-COHERENCE-RULE31-8`): `Mpnn3dOnly`
+    /// `EVOLUTIONARY_FITNESS_DESTABILIZING` or `Mpnn3dOnly`-origin `EPISTASIS_FITNESS_SKIPPED`
+    /// falsely cited `"cluster centroid"` or `"Hopf et al., 2017"` instead of `"3D template"` /
+    /// `"Dauparas et al., 2022; ProteinMPNN"`.
+    Mpnn3dOnlyClusterCentroidProse = 31,
 }
 
 const _: () = assert!(core::mem::size_of::<CoherenceViolationKind>() == 1);
@@ -170,7 +175,7 @@ impl CoherenceViolation {
     }
 }
 
-/// Audits `report` against all 30 cross-diagnostic coherence invariants in a pure, zero-I/O pass.
+/// Audits `report` against all 31 cross-diagnostic coherence invariants in a pure, zero-I/O pass.
 #[must_use]
 pub fn check_report_coherence(report: &ConstructAuditReportDto) -> Vec<CoherenceViolation> {
     let mut violations = Vec::new();
@@ -204,6 +209,7 @@ pub fn check_report_coherence(report: &ConstructAuditReportDto) -> Vec<Coherence
     check_nglyc_motif_steric_contradiction(report, &mut violations);
     check_no_local_filesystem_path_in_prose(report, &mut violations);
     check_signal_peptidase_tag_spacer_contradiction(report, &mut violations);
+    check_mpnn_3d_only_cluster_centroid_prose(report, &mut violations);
     violations
 }
 
@@ -2635,5 +2641,178 @@ fn check_signal_peptidase_tag_spacer_contradiction(
                 ),
             ));
         }
+    }
+}
+
+#[inline]
+fn prose_falsely_cites_msa_centroid_or_hopf(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("cluster centroid")
+        || lower.contains("hopf et al., 2017")
+        || lower.contains("hopf et al. 2017")
+}
+
+#[inline]
+fn prose_cites_mpnn_or_3d_template(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("3d template") || lower.contains("proteinmpnn") || lower.contains("dauparas")
+}
+
+#[inline]
+fn is_structural_template_token(acc: &str, is_experimental_source: bool) -> bool {
+    is_experimental_source
+        || extract_experimental_pdb_stem_4(acc).is_some()
+        || acc.starts_with("AF-")
+        || acc.starts_with("af-")
+}
+
+/// Extracts `'ACC'` immediately following case-insensitive `"cluster centroid "` in `reason`.
+fn extract_quoted_cluster_centroid_acc(reason: &str) -> Option<&str> {
+    let lower = reason.to_ascii_lowercase();
+    let needle = "cluster centroid '";
+    let start = lower.find(needle)? + needle.len();
+    let rest = reason.get(start..)?;
+    let end = rest.find('\'')?;
+    let acc = rest.get(..end)?.trim();
+    (!acc.is_empty()).then_some(acc)
+}
+
+fn skip_reason_is_mpnn_3d_only_origin(
+    chain: &crate::dto::ChainViabilityDto,
+    skip: &crate::dto::SkippedCheckDto,
+    scope_skips: &[crate::dto::SkippedCheckDto],
+) -> bool {
+    // Proof 1: Chain carries `Mpnn3dOnly` fitness_source directly.
+    if chain
+        .construct_fitness
+        .as_ref()
+        .and_then(|f| f.fitness_source)
+        == Some(pvault_core::epistasis::FitnessSource::Mpnn3dOnly)
+    {
+        return true;
+    }
+    // Proof 2: Skip reason itself mixes 3D-template / ProteinMPNN / Dauparas with MSA centroid/Hopf.
+    if prose_cites_mpnn_or_3d_template(&skip.reason) {
+        return true;
+    }
+    // Proof 3: Chain lacks an evaluated MSA clade in this scope (no cluster or clade skipped).
+    let clade_skipped_in_scope = scope_skips.iter().any(|s| {
+        s.code == AuditDiagnosticCode::CladeConservationSkipped && s.chain_id == skip.chain_id
+    });
+    if chain.cluster_id.is_none() || clade_skipped_in_scope {
+        return true;
+    }
+    // Proof 4: Quoted `'ACC'` after `"cluster centroid "` matches a structurally identifiable `.p3d`
+    // template token on `chain` AND differs from `chain.matched_accession` (zero-FPR on UniProt).
+    if let Some(quoted_acc) = extract_quoted_cluster_centroid_acc(&skip.reason) {
+        let same_as_matched = chain
+            .matched_accession
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case(quoted_acc));
+        if !same_as_matched {
+            let matches_surface_template = chain.surface_audit.as_ref().is_some_and(|sa| {
+                sa.template_accession.as_deref().is_some_and(|t| {
+                    t.eq_ignore_ascii_case(quoted_acc)
+                        && is_structural_template_token(
+                            t,
+                            sa.template_source
+                                .is_some_and(pvault_core::types::StructureSource::is_experimental),
+                        )
+                })
+            });
+            let matches_primary_template = chain.primary_template.as_deref().is_some_and(|t| {
+                t.eq_ignore_ascii_case(quoted_acc) && is_structural_template_token(t, false)
+            });
+            if matches_surface_template || matches_primary_template {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn check_mpnn_3d_only_prose_in_scope(
+    report: &ConstructAuditReportDto,
+    issues: &[crate::dto::AuditIssueDto],
+    skips: &[crate::dto::SkippedCheckDto],
+    scope: &str,
+    out: &mut Vec<CoherenceViolation>,
+) {
+    for issue in issues {
+        if issue.code != AuditDiagnosticCode::EvolutionaryFitnessDestabilizing {
+            continue;
+        }
+        let Some(cid) = issue.chain_id else {
+            continue;
+        };
+        let Some(chain) = find_chain(report, cid) else {
+            continue;
+        };
+        if chain
+            .construct_fitness
+            .as_ref()
+            .and_then(|f| f.fitness_source)
+            != Some(pvault_core::epistasis::FitnessSource::Mpnn3dOnly)
+        {
+            continue;
+        }
+        let bad_msg = prose_falsely_cites_msa_centroid_or_hopf(&issue.message);
+        let bad_rem = issue
+            .remediation
+            .as_deref()
+            .is_some_and(prose_falsely_cites_msa_centroid_or_hopf);
+        if bad_msg || bad_rem {
+            out.push(CoherenceViolation::new(
+                CoherenceViolationKind::Mpnn3dOnlyClusterCentroidProse,
+                Some(cid),
+                format!(
+                    "{scope} Chain #{cid} Mpnn3dOnly EVOLUTIONARY_FITNESS_DESTABILIZING falsely cites 'cluster centroid' or 'Hopf et al., 2017': '{}'",
+                    issue.message
+                ),
+            ));
+        }
+    }
+    for skip in skips {
+        if skip.code != AuditDiagnosticCode::EpistasisFitnessSkipped
+            || !prose_falsely_cites_msa_centroid_or_hopf(&skip.reason)
+        {
+            continue;
+        }
+        let Some(cid) = skip.chain_id else {
+            continue;
+        };
+        let Some(chain) = find_chain(report, cid) else {
+            continue;
+        };
+        if skip_reason_is_mpnn_3d_only_origin(chain, skip, skips) {
+            out.push(CoherenceViolation::new(
+                CoherenceViolationKind::Mpnn3dOnlyClusterCentroidProse,
+                Some(cid),
+                format!(
+                    "{scope} Chain #{cid} Mpnn3dOnly EPISTASIS_FITNESS_SKIPPED falsely cites 'cluster centroid' or 'Hopf et al., 2017': '{}'",
+                    skip.reason
+                ),
+            ));
+        }
+    }
+}
+
+/// Rule 31 (`COH-MPNN-3D-CENTROID-PROSE`, `INV-PR3-COHERENCE-RULE31-8`): Rejects `"cluster centroid"`
+/// or `"Hopf et al., 2017"` prose on `Mpnn3dOnly` `EVOLUTIONARY_FITNESS_DESTABILIZING` warnings and
+/// observably `Mpnn3dOnly`-origin `EPISTASIS_FITNESS_SKIPPED` entries across both top-level `report`
+/// and `report.post_crop`.
+fn check_mpnn_3d_only_cluster_centroid_prose(
+    report: &ConstructAuditReportDto,
+    out: &mut Vec<CoherenceViolation>,
+) {
+    check_mpnn_3d_only_prose_in_scope(
+        report,
+        &report.issues,
+        &report.checks.skipped,
+        "report",
+        out,
+    );
+    if let Some(ref pc) = report.post_crop {
+        check_mpnn_3d_only_prose_in_scope(report, &pc.issues, &pc.checks.skipped, "post_crop", out);
     }
 }

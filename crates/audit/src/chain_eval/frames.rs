@@ -910,7 +910,6 @@ impl CargoToExpressedFrame {
                 ref mut aligned_span,
                 ref mut unaudited_segments,
                 ref mut violations,
-                ref mut fitness,
                 ..
             } = evo_3d.clade_outcome
             {
@@ -921,11 +920,8 @@ impl CargoToExpressedFrame {
                 for viol in violations {
                     viol.query_pos_1based = viol.query_pos_1based.map(|p| self.shift_pos(p));
                 }
-                self.rebase_fitness_outcome(fitness);
             }
-            if let Some(ref mut mpnn_fit) = evo_3d.mpnn_3d_fitness_outcome {
-                self.rebase_fitness_outcome(mpnn_fit);
-            }
+            self.rebase_fitness_outcome(&mut evo_3d.fitness_outcome);
             if let RescueTrackOutcome::Proposed(ref mut muts) = evo_3d.pross_outcome {
                 for m in muts {
                     m.position_1based = self.shift_pos(m.position_1based);

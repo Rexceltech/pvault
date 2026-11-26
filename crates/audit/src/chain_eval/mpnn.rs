@@ -21,13 +21,13 @@ use pvault_3d::{
 };
 use pvault_core::epistasis::{
     ConstructFitnessSummary, FitnessSource, HoistedClusterEpistasisTable, Indel3dAtomSite,
-    Indel3dContext, MPNN_3D_UNANCHORED_CORE_SITE_BITS, Mpnn3dOnlyOptions, MpnnEnsembleScale,
-    MpnnScaleInput, MsaFusionContext, MsaMpnnConstructInput, MutationalEffectClass,
-    SiteFusionReliability, SiteMembraneContext, apply_msa_plus_mpnn_to_construct_fitness,
-    build_tm_helix_mask, evaluate_mpnn_3d_only_construct_with_options, project_seq_mask_to_atoms,
+    Indel3dContext, Mpnn3dOnlyOptions, MpnnEnsembleScale, MpnnScaleInput, MsaFusionContext,
+    MsaMpnnConstructInput, MutationalEffectClass, SiteFusionReliability, SiteMembraneContext,
+    apply_msa_plus_mpnn_to_construct_fitness, build_tm_helix_mask,
+    evaluate_mpnn_3d_only_construct_with_options, project_seq_mask_to_atoms,
     project_table_patch_conservation_to_atoms,
 };
-use pvault_core::types::{Construct, FrameProjection, ModelAtom, Residue};
+use pvault_core::types::{Construct, ConstructSpan1, FrameProjection, ModelAtom, Residue};
 use pvault_query::service::discovery::PrecomputedCluster3d;
 use pvault_query::service::{MappedMpnnWeights, MpnnModelSet};
 use std::sync::Arc;
@@ -407,34 +407,300 @@ pub(crate) fn try_apply_msa_plus_mpnn_single_fitness(
     ))
 }
 
-/// Evaluates Mode 2 (`Mpnn3dOnly`) single-construct fitness when MSA abstained
-/// (`NoCluster` / `ShallowClade` / `UnalignedMismatch` / `Abstained*`), enforcing `>= 90%` ID,
-/// `>= 75%` mature coverage, exact 100% WT zero-point, and the buried-core unanchored escalation
-/// rule (`INV-MPNN-WAVE2-ENSEMBLE-MATH-4`).
-pub(crate) fn try_evaluate_mpnn_3d_only_fitness_outcome(
-    mature_residues: &[Residue],
+/// Minimum aligned overlap (`30 aa`) and aligned-span identity (`50%`) required before an
+/// explicit `parent` sequence activates `Mpnn3dOnly` scoring (`INV-PR3-MPNN-EXPLICIT-PARENT-GLOCAL-3`).
+const MIN_EXPLICIT_PARENT_HOMOLOGY_COLS: usize = 30;
+const MIN_EXPLICIT_PARENT_HOMOLOGY_PCT_ID: f32 = 50.0;
+/// Terminal overhang length (`>= 30 aa`) trimmed symmetrically during explicit-parent glocal
+/// `Mpnn3dOnly` sub-slicing (`INV-PR3-MPNN-EXPLICIT-PARENT-GLOCAL-3`).
+const GLOCAL_OVERHANG_TRIM_LEN: usize = 30;
+
+/// Cohesive inputs for standalone Mode 2 (`Mpnn3dOnly`) single-construct fitness evaluation.
+pub(crate) struct Mpnn3dOnlyEvalInput<'a> {
+    pub(crate) mature_residues: &'a [Residue],
+    pub(crate) mature_start_offset0: usize,
+    pub(crate) p3d: &'a PrecomputedCluster3d,
+    pub(crate) mpnn_models: &'a MpnnModelSet,
+    pub(crate) explicit_cluster_selector: bool,
+    pub(crate) explicit_parent: Option<&'a crate::dto::ResolvedParentChain>,
+}
+
+/// Returns `true` iff at least one query-vs-parent substitution, deletion (internal or `< 30 aa`
+/// modeled terminal truncation), or internal-insertion flanking residue maps onto a modeled `.p3d`
+/// atom (`ref_to_atom[p_idx].is_some()`; `INV-PR3-MPNN-EXPLICIT-PARENT-GLOCAL-3`).
+fn has_modeled_3d_parent_mutation(
+    mature_sub: &[Residue],
+    parent_sub: &[Residue],
+    ref_to_atom: &[Option<usize>],
+) -> bool {
+    let proj = FrameProjection::<Construct, Construct>::build(mature_sub, parent_sub);
+    let mut parent_mapped = vec![false; parent_sub.len()];
+    let mut prev_pair: Option<(usize, usize)> = None;
+    for (qi, &q_aa) in mature_sub.iter().enumerate() {
+        let Some(p0) = proj.project_raw_0based(qi) else {
+            continue;
+        };
+        let pi = p0.as_usize();
+        if pi >= parent_sub.len() {
+            continue;
+        }
+        parent_mapped[pi] = true;
+        if q_aa != parent_sub[pi] && ref_to_atom.get(pi).copied().flatten().is_some() {
+            return true;
+        }
+        if let Some((prev_q, prev_p)) = prev_pair
+            && qi > prev_q + 1
+            && (ref_to_atom.get(prev_p).copied().flatten().is_some()
+                || ref_to_atom.get(pi).copied().flatten().is_some())
+        {
+            return true;
+        }
+        prev_pair = Some((qi, pi));
+    }
+    for (pi, &mapped) in parent_mapped.iter().enumerate() {
+        if !mapped && ref_to_atom.get(pi).copied().flatten().is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+struct GlocalMpnnParentSlice<'a> {
+    q_lo: usize,
+    q_hi: usize,
+    mature_sub: &'a [Residue],
+    parent_sub: &'a [Residue],
+    overlaid_parent: Vec<Residue>,
+    ref_to_atom: Vec<Option<usize>>,
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Protein chain lengths <= 16,384 fit losslessly in f32 mantissa"
+)]
+fn extract_glocal_mpnn_explicit_parent_slice<'a>(
+    mature: &'a [Residue],
+    p_res: &'a [Residue],
     p3d: &PrecomputedCluster3d,
-    mpnn_models: &MpnnModelSet,
-    explicit_cluster_selector: bool,
-    cache: &mut ChainMpnnCache,
-) -> Option<FitnessEvalOutcome> {
-    let active_3d = p3d.active_3d_residues();
-    if mature_residues.is_empty()
-        || active_3d.is_empty()
-        || active_3d.len() != p3d.atoms0.len()
-        || p3d.atoms0.len() > MAX_MPNN_RESIDUES
+    active_3d: &[Residue],
+) -> Option<GlocalMpnnParentSlice<'a>> {
+    if mature.is_empty() || p_res.is_empty() {
+        return None;
+    }
+    let proj = FrameProjection::<Construct, Construct>::build(mature, p_res);
+    let (mut aligned_cols, mut exact_matches) = (0usize, 0usize);
+    let (mut first_q, mut last_q, mut first_p, mut last_p) = (None, 0usize, None, 0usize);
+    for (qi, &q_aa) in mature.iter().enumerate() {
+        if let Some(p0) = proj.project_raw_0based(qi) {
+            let pi = p0.as_usize();
+            if let Some(&p_aa) = p_res.get(pi) {
+                aligned_cols += 1;
+                if q_aa == p_aa {
+                    exact_matches += 1;
+                }
+                first_q.get_or_insert(qi);
+                last_q = qi;
+                first_p.get_or_insert(pi);
+                last_p = pi;
+            }
+        }
+    }
+    let (Some(fq), Some(fp)) = (first_q, first_p) else {
+        return None;
+    };
+    let aligned_pct_id = (exact_matches as f32) * 100.0 / (aligned_cols as f32);
+    if aligned_cols < MIN_EXPLICIT_PARENT_HOMOLOGY_COLS
+        || aligned_pct_id < MIN_EXPLICIT_PARENT_HOMOLOGY_PCT_ID
     {
         return None;
     }
-    let ddg_out = cache.eval_protein_mpnn(Some(mpnn_models), p3d, active_3d)?;
-    let ref_to_atom: Vec<Option<usize>> = (0..active_3d.len()).map(Some).collect();
-    let buried_core_mask = build_buried_core_atom_mask(p3d);
-    let atom_reliability = cache.build_atom_reliability_for_ref(p3d, active_3d, &ref_to_atom, None);
+    let q_lo = if fq >= GLOCAL_OVERHANG_TRIM_LEN {
+        fq
+    } else {
+        0
+    };
+    let q_hi = if mature.len().saturating_sub(1).saturating_sub(last_q) >= GLOCAL_OVERHANG_TRIM_LEN
+    {
+        last_q
+    } else {
+        mature.len() - 1
+    };
+    let p_lo_pre = if fp >= GLOCAL_OVERHANG_TRIM_LEN {
+        fp
+    } else {
+        0
+    };
+    let p_hi_pre =
+        if p_res.len().saturating_sub(1).saturating_sub(last_p) >= GLOCAL_OVERHANG_TRIM_LEN {
+            last_p
+        } else {
+            p_res.len() - 1
+        };
+    let (pre_overlaid, pre_ref_to_atom) =
+        overlay_reference_onto_p3d_template(p3d, &p_res[p_lo_pre..=p_hi_pre])?;
+    let mut p_lo = p_lo_pre;
+    while p_lo < fp && pre_ref_to_atom[p_lo - p_lo_pre].is_none() {
+        p_lo += 1;
+    }
+    let mut p_hi = p_hi_pre;
+    while p_hi > last_p && pre_ref_to_atom[p_hi - p_lo_pre].is_none() {
+        p_hi -= 1;
+    }
+    let mature_sub = &mature[q_lo..=q_hi];
+    let parent_sub = &p_res[p_lo..=p_hi];
+    let (overlaid_parent, ref_to_atom) = if p_lo == p_lo_pre && p_hi == p_hi_pre {
+        (pre_overlaid, pre_ref_to_atom)
+    } else {
+        overlay_reference_onto_p3d_template(p3d, parent_sub)?
+    };
+    let mut mapped_parent_atoms = 0usize;
+    let mut p3d_parent_exact = 0usize;
+    for (r_idx, &atom_opt) in ref_to_atom.iter().enumerate() {
+        if let Some(a_idx) = atom_opt
+            && let Some(&t_aa) = active_3d.get(a_idx)
+        {
+            mapped_parent_atoms += 1;
+            if parent_sub[r_idx] == t_aa {
+                p3d_parent_exact += 1;
+            }
+        }
+    }
+    let parent_cov_frac = (mapped_parent_atoms as f32) / (parent_sub.len().max(1) as f32);
+    if mapped_parent_atoms == 0
+        || parent_cov_frac < MIN_MPNN_3D_ONLY_COVERAGE_FRAC
+        || p3d_parent_exact.saturating_mul(2) < mapped_parent_atoms
+    {
+        return None;
+    }
+    Some(GlocalMpnnParentSlice {
+        q_lo,
+        q_hi,
+        mature_sub,
+        parent_sub,
+        overlaid_parent,
+        ref_to_atom,
+    })
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Protein chain lengths <= 16,384 fit losslessly in f32 mantissa"
+)]
+fn evaluate_mpnn_3d_only_with_explicit_parent(
+    inp: &Mpnn3dOnlyEvalInput<'_>,
+    parent: &crate::dto::ResolvedParentChain,
+    active_3d: &[Residue],
+    cache: &mut ChainMpnnCache,
+) -> Option<FitnessEvalOutcome> {
+    let slice = extract_glocal_mpnn_explicit_parent_slice(
+        inp.mature_residues,
+        &parent.residues,
+        inp.p3d,
+        active_3d,
+    )?;
+    let ddg_out =
+        cache.eval_protein_mpnn(Some(inp.mpnn_models), inp.p3d, &slice.overlaid_parent)?;
+    let buried_core_mask = build_buried_core_atom_mask(inp.p3d);
+    let atom_reliability =
+        cache.build_atom_reliability_for_ref(inp.p3d, slice.parent_sub, &slice.ref_to_atom, None);
     let indel_3d_sites =
-        cache.finalize_indel_3d_sites(p3d, &atom_reliability, Some(&ddg_out.ddg_log_odds));
-    let template_acc = p3d.resolved_3d.primary_accession.clone();
+        cache.finalize_indel_3d_sites(inp.p3d, &atom_reliability, Some(&ddg_out.ddg_log_odds));
     let mut res = evaluate_mpnn_3d_only_construct_with_options(
-        mature_residues,
+        slice.mature_sub,
+        slice.parent_sub,
+        &slice.ref_to_atom,
+        &ddg_out.ddg_log_odds,
+        Mpnn3dOnlyOptions {
+            buried_core_atom_mask: Some(&buried_core_mask),
+            parent_folded_core_span: None,
+            indel_3d_sites: Some(&indel_3d_sites),
+        },
+        Some(parent.label.clone()),
+    );
+    let anchor = ReferenceAnchor::ExplicitParent {
+        label: parent.label.clone(),
+    };
+    if res.aligned_positions == 0 || res.summary.reference_pct_id < MIN_MPNN_3D_ONLY_IDENTITY_PCT {
+        return None;
+    }
+    if res.summary.mutated_positions > 0
+        && !has_modeled_3d_parent_mutation(slice.mature_sub, slice.parent_sub, &slice.ref_to_atom)
+    {
+        return None;
+    }
+    let span_s1 = u16::try_from(
+        inp.mature_start_offset0
+            .saturating_add(slice.q_lo)
+            .saturating_add(1),
+    )
+    .unwrap_or(u16::MAX);
+    let span_e1 = u16::try_from(
+        inp.mature_start_offset0
+            .saturating_add(slice.q_hi)
+            .saturating_add(1),
+    )
+    .unwrap_or(u16::MAX);
+    let scored_span = ConstructSpan1::from_raw_1based(span_s1, span_e1);
+    let parent_scored_cols = usize::from(res.aligned_positions).min(slice.mature_sub.len());
+    let Some(fitness_scope) = super::domain_cover::resolve_explicit_parent_fitness_scope(
+        inp.mature_residues.len(),
+        parent_scored_cols,
+        scored_span,
+    ) else {
+        let aligned_cov_pct = ((parent_scored_cols as f32) * 100.0
+            / (inp.mature_residues.len().max(1) as f32))
+            .clamp(0.0, 100.0);
+        return Some(FitnessEvalOutcome::AbstainedLowCoverage {
+            aligned_cov_pct,
+            reference: anchor,
+        });
+    };
+    res.summary.fitness_scope = Some(fitness_scope);
+    res.summary.unscored_out_of_domain_positions.clear();
+    res.summary.fitness_source = Some(FitnessSource::Mpnn3dOnly);
+    if res.summary.mutated_positions == 0
+        && res.summary.reference_pct_id >= 99.95
+        && res.summary.delta_e_total >= -0.05
+    {
+        res.summary.effect_class = Some(MutationalEffectClass::NearlyNeutral);
+    }
+    Some(FitnessEvalOutcome::scored_with_aligned_cols(
+        res.summary,
+        anchor,
+        res.aligned_positions,
+    ))
+}
+
+/// Evaluates Mode 2 (`Mpnn3dOnly`) single-construct fitness when MSA abstained
+/// (`NoCluster` / `ShallowClade` / `UnalignedMismatch` / `Abstained*`), enforcing
+/// `INV-PR3-ANCHOR-COMPILE-TIME-1` (`ReferenceAnchor::StructureTemplate` or `ExplicitParent`),
+/// `INV-PR3-WT-MPNN-ZERO-FPR-2` (zero unanchored WT false positives on engineered crystals), and
+/// `INV-PR3-MPNN-EXPLICIT-PARENT-GLOCAL-3` (glocal explicit-parent conditioning).
+pub(crate) fn try_evaluate_mpnn_3d_only_fitness_outcome(
+    inp: &Mpnn3dOnlyEvalInput<'_>,
+    cache: &mut ChainMpnnCache,
+) -> Option<FitnessEvalOutcome> {
+    let active_3d = inp.p3d.active_3d_residues();
+    if inp.mature_residues.is_empty()
+        || active_3d.is_empty()
+        || active_3d.len() != inp.p3d.atoms0.len()
+        || inp.p3d.atoms0.len() > MAX_MPNN_RESIDUES
+    {
+        return None;
+    }
+    if let Some(parent) = inp.explicit_parent {
+        return evaluate_mpnn_3d_only_with_explicit_parent(inp, parent, active_3d, cache);
+    }
+    let ddg_out = cache.eval_protein_mpnn(Some(inp.mpnn_models), inp.p3d, active_3d)?;
+    let ref_to_atom: Vec<Option<usize>> = (0..active_3d.len()).map(Some).collect();
+    let buried_core_mask = build_buried_core_atom_mask(inp.p3d);
+    let atom_reliability =
+        cache.build_atom_reliability_for_ref(inp.p3d, active_3d, &ref_to_atom, None);
+    let indel_3d_sites =
+        cache.finalize_indel_3d_sites(inp.p3d, &atom_reliability, Some(&ddg_out.ddg_log_odds));
+    let template_acc = inp.p3d.resolved_3d.primary_accession.clone();
+    let mut res = evaluate_mpnn_3d_only_construct_with_options(
+        inp.mature_residues,
         active_3d,
         &ref_to_atom,
         &ddg_out.ddg_log_odds,
@@ -451,14 +717,12 @@ pub(crate) fn try_evaluate_mpnn_3d_only_fitness_outcome(
     {
         return None;
     }
-    let anchor = if explicit_cluster_selector {
-        ReferenceAnchor::ExplicitClusterCentroid {
-            centroid_acc: template_acc,
-        }
-    } else {
-        ReferenceAnchor::AutoClusterCentroid {
-            centroid_acc: template_acc,
-        }
+    // INV-PR3-ANCHOR-COMPILE-TIME-1: standalone 3D scoring without explicit `parent` ALWAYS emits
+    // `ReferenceAnchor::StructureTemplate` — making "cluster centroid" / "Hopf et al., 2017"
+    // unrepresentable at compile time.
+    let anchor = ReferenceAnchor::StructureTemplate {
+        template_acc,
+        explicit_cluster: inp.explicit_cluster_selector,
     };
 
     res.summary.fitness_scope = Some(pvault_core::epistasis::FitnessScope::WholeCargo);
@@ -476,8 +740,8 @@ pub(crate) fn try_evaluate_mpnn_3d_only_fitness_outcome(
         ));
     }
 
-    // 2. Explicit reference anchor -> full bit-calibrated classification.
-    if explicit_cluster_selector {
+    // 2. Explicit `--cluster-id` / `--family` reference anchor -> full bit-calibrated classification.
+    if inp.explicit_cluster_selector {
         return Some(FitnessEvalOutcome::scored_with_aligned_cols(
             res.summary,
             anchor,
@@ -485,25 +749,13 @@ pub(crate) fn try_evaluate_mpnn_3d_only_fitness_outcome(
         ));
     }
 
-    // 3. Unanchored 90%..100%-ID `.p3d` match: abstain UNLESS buried folded core sabotage
-    // (`delta_e_total < -1.0` AND single-site buried DSSP-core `ddg_nats / LN_2 <= -3.5` bits).
-    let buried_core_sabotage = res.summary.delta_e_total < -1.0
-        && res
-            .worst_buried_core_site_bits
-            .is_some_and(|bits| bits <= MPNN_3D_UNANCHORED_CORE_SITE_BITS);
-    if buried_core_sabotage {
-        res.summary.effect_class = Some(MutationalEffectClass::Destabilizing);
-        Some(FitnessEvalOutcome::scored_with_aligned_cols(
-            res.summary,
-            anchor,
-            res.aligned_positions,
-        ))
-    } else {
-        Some(FitnessEvalOutcome::AbstainedUnanchoredOrtholog {
-            aligned_pct_id: res.summary.reference_pct_id,
-            reference: anchor,
-        })
-    }
+    // 3. INV-PR3-WT-MPNN-ZERO-FPR-2: Unanchored non-exact `.p3d` template comparisons NEVER
+    // escalate into `EVOLUTIONARY_FITNESS_DESTABILIZING` (protecting intact WT proteins such as
+    // WT eGFP against engineered mutant crystals like `6L27_A`; `wt_destabilizing_fpr == 0.0000`).
+    Some(FitnessEvalOutcome::AbstainedUnanchoredOrtholog {
+        aligned_pct_id: res.summary.reference_pct_id,
+        reference: anchor,
+    })
 }
 
 /// Owned 3D indel physics bundle backing [`Indel3dContext`] for single-construct and batch scoring

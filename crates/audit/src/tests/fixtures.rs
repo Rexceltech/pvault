@@ -137,6 +137,52 @@ pub(super) fn build_test_chain_diagnostics_with_motifs(
     )
 }
 
+fn derive_test_clade_and_fitness(
+    chain: &ChainViabilityDto,
+) -> (
+    crate::chain_eval::CladeEvalOutcome,
+    crate::chain_eval::FitnessEvalOutcome,
+) {
+    let neff = chain.neff.unwrap_or(0.0);
+    if chain.homolog_count >= 2 && neff > 1.5 {
+        (
+            crate::chain_eval::CladeEvalOutcome::Evaluated {
+                cluster_homologs: chain.homolog_count,
+                aligned_homologs: chain.homolog_count,
+                aligned_neff: neff,
+                aligned_pct_id: 95.0,
+                aligned_span: None,
+                unaudited_segments: Vec::new(),
+                violations: chain.violations.clone(),
+            },
+            chain.construct_fitness.clone().map_or(
+                crate::chain_eval::FitnessEvalOutcome::NotApplicable,
+                crate::chain_eval::FitnessEvalOutcome::scored_from_summary,
+            ),
+        )
+    } else if chain.homolog_count > 0 {
+        (
+            crate::chain_eval::CladeEvalOutcome::ShallowClade {
+                cluster_homologs: chain.homolog_count,
+                aligned_homologs: chain.homolog_count,
+                aligned_neff: neff,
+                aligned_pct_id: 95.0,
+                reason: crate::chain_eval::ShallowCladeReason::SingletonOrLowNeff,
+            },
+            crate::chain_eval::FitnessEvalOutcome::AbstainedShallowClade {
+                neff,
+                aligned_pct_id: 95.0,
+                reason: crate::chain_eval::ShallowCladeReason::SingletonOrLowNeff,
+            },
+        )
+    } else {
+        (
+            crate::chain_eval::CladeEvalOutcome::NoCluster,
+            crate::chain_eval::FitnessEvalOutcome::NotApplicable,
+        )
+    }
+}
+
 pub(super) fn build_test_chain_diagnostics_with_motifs_and_host(
     chain: &ChainViabilityDto,
     intent: ConstructCompartmentIntent,
@@ -146,32 +192,7 @@ pub(super) fn build_test_chain_diagnostics_with_motifs_and_host(
     nglyc_spans: &[ConstructSpan1],
     quaternary_interface_mask: &[bool],
 ) -> Vec<ConstructDiagnosticItemDto> {
-    let neff = chain.neff.unwrap_or(0.0);
-    let clade_outcome = if chain.homolog_count >= 2 && neff > 1.5 {
-        crate::chain_eval::CladeEvalOutcome::Evaluated {
-            cluster_homologs: chain.homolog_count,
-            aligned_homologs: chain.homolog_count,
-            aligned_neff: neff,
-            aligned_pct_id: 95.0,
-            aligned_span: None,
-            unaudited_segments: Vec::new(),
-            violations: chain.violations.clone(),
-            fitness: chain.construct_fitness.clone().map_or(
-                crate::chain_eval::FitnessEvalOutcome::NotApplicable,
-                crate::chain_eval::FitnessEvalOutcome::scored_from_summary,
-            ),
-        }
-    } else if chain.homolog_count > 0 {
-        crate::chain_eval::CladeEvalOutcome::ShallowClade {
-            cluster_homologs: chain.homolog_count,
-            aligned_homologs: chain.homolog_count,
-            aligned_neff: neff,
-            aligned_pct_id: 95.0,
-            reason: crate::chain_eval::ShallowCladeReason::SingletonOrLowNeff,
-        }
-    } else {
-        crate::chain_eval::CladeEvalOutcome::NoCluster
-    };
+    let (clade_outcome, fitness_outcome) = derive_test_clade_and_fitness(chain);
     let (pross_outcome, serp_outcome) = if !include_rescue {
         (
             crate::chain_eval::RescueTrackOutcome::NotRequested,
@@ -229,7 +250,7 @@ pub(super) fn build_test_chain_diagnostics_with_motifs_and_host(
         quaternary_interface_mask: pvault_core::types::FrameMaskRef::new(quaternary_interface_mask),
         post_sp_cys_count: chain.cys_count,
         clade_outcome: &clade_outcome,
-        mpnn_3d_fitness_outcome: None,
+        fitness_outcome: &fitness_outcome,
         pross_outcome: &pross_outcome,
         serp_outcome: &serp_outcome,
         surface_cys_eval: &surface_cys_eval,

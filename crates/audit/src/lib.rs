@@ -73,9 +73,10 @@ use diagnostics::{
     append_novelty_diagnostics, collapse_uniform_opt_out_skipped_diagnostics,
     dedup_post_crop_against_raw,
 };
-use dto::ConstructDiagnosticItemDto;
+use dto::{ConstructDiagnosticItemDto, ResolvedParentChain, ResolvedParentSource};
 use fasta_input::{
-    finalize_empty_audit_report, finalize_normalized_report, partition_raw_diagnostics,
+    MIN_PROTEIN_AUDIT_PEPTIDE_LEN, finalize_empty_audit_report, finalize_normalized_report,
+    partition_raw_diagnostics,
 };
 use multimer::MultimerPairingContext;
 use pvault_core::biophysics::{
@@ -570,6 +571,7 @@ pub(crate) struct AuditCoreRequest<'a> {
     pub(crate) prepared: &'a [PreparedChain],
     pub(crate) primary_clusters: &'a ChainClusterHitCsr,
     pub(crate) exact_member_anchors: &'a [Option<ExactMemberAnchor>],
+    pub(crate) resolved_parents: &'a [Option<ResolvedParentChain>],
     pub(crate) primary_bundles: &'a [SynthesizedMsaBundle],
     pub(crate) per_chain_hits: &'a ChainStructuralHitCsr,
     pub(crate) paired_msa: Option<&'a SynthesizedPairedMsa>,
@@ -577,6 +579,7 @@ pub(crate) struct AuditCoreRequest<'a> {
     pub(crate) query: &'a ConstructAuditQuery<'a>,
     pub(crate) explicit_cid: Option<ClusterId>,
     pub(crate) seeded_unique_member_sid: Option<SeqId>,
+    pub(crate) seeded_from_parent: bool,
     pub(crate) extra_input_issues: &'a [AuditIssueDto],
 }
 
@@ -606,11 +609,226 @@ struct ModalClusterVote {
     first_entry_cand_idx: Option<usize>,
 }
 
+fn seed_empty_chains_from_parent(
+    raw_parents: &[ResolvedParentChain],
+    has_suite_req: bool,
+    has_candidate_seqs: bool,
+    explicit_cid: &mut Option<ClusterId>,
+    seeded_from_parent: &mut bool,
+    parsed: &mut TolerantParsedChains,
+) -> anyhow::Result<bool> {
+    if has_suite_req {
+        if raw_parents.len() != 1 {
+            anyhow::bail!(
+                "Batch construct ranking and windowed DMS scanning with parent require a single-chain parent (got {} chains)",
+                raw_parents.len()
+            );
+        }
+        let p0 = &raw_parents[0];
+        if explicit_cid.is_none() {
+            *explicit_cid = p0.cluster_id();
+        }
+        parsed.issues.clear();
+        parsed.chains.push(ParsedFastaChain {
+            chain_id: 0,
+            header: p0.label.clone(),
+            raw_header: p0.label.clone(),
+            residues: p0.residues.clone(),
+            termini: pvault_core::types::SequenceTermini::BOTH_INTACT,
+        });
+        *seeded_from_parent = true;
+        return Ok(true);
+    }
+    if explicit_cid.is_none() && !has_candidate_seqs {
+        anyhow::bail!(
+            "parent requires a construct sequence/FASTA, construct_seqs batch, scan_mutagenesis_span, or cluster_id/family target"
+        );
+    }
+    Ok(false)
+}
+
 #[derive(Copy, Clone)]
 struct EmptyChainSeedSpec<'a> {
     query: &'a ConstructAuditQuery<'a>,
     raw_is_empty: bool,
     sampled_batch_candidates: &'a [ParsedBatchCandidate],
+    raw_parents: &'a [ResolvedParentChain],
+}
+
+fn validate_parent_chain_length(label: &str, len: usize) -> anyhow::Result<()> {
+    if len < MIN_PROTEIN_AUDIT_PEPTIDE_LEN {
+        anyhow::bail!(
+            "Resolved parent '{label}' length ({len} aa) is below the minimum allowed ({MIN_PROTEIN_AUDIT_PEPTIDE_LEN} aa)"
+        );
+    }
+    if len > MAX_AUDIT_RESIDUES {
+        anyhow::bail!(
+            "Resolved parent '{label}' length ({len} aa) exceeds maximum allowed ({MAX_AUDIT_RESIDUES} aa)"
+        );
+    }
+    Ok(())
+}
+
+fn parse_strict_parent_aa_bytes(raw: &str, label: &str) -> anyhow::Result<Vec<Residue>> {
+    let mut residues = Vec::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        let Some(aa) = Residue::from_ascii(b) else {
+            anyhow::bail!(
+                "Parent sequence '{label}' contains invalid non-amino-acid character '{}'",
+                char::from(b)
+            );
+        };
+        residues.push(aa);
+    }
+    validate_parent_chain_length(label, residues.len())?;
+    Ok(residues)
+}
+
+fn parse_fasta_parent_chains(raw_fasta: &str) -> anyhow::Result<Vec<ResolvedParentChain>> {
+    let mut out: Vec<ResolvedParentChain> = Vec::new();
+    let mut cur_label: Option<String> = None;
+    let mut cur_seq = String::new();
+    let flush = |label_opt: &mut Option<String>,
+                 seq_buf: &mut String,
+                 out: &mut Vec<ResolvedParentChain>|
+     -> anyhow::Result<()> {
+        if let Some(raw_lbl) = label_opt.take() {
+            if out.len() >= MAX_AUDIT_CHAINS {
+                anyhow::bail!(
+                    "Multi-chain parent exceeds maximum chain ceiling ({MAX_AUDIT_CHAINS} chains)"
+                );
+            }
+            let label = if raw_lbl.is_empty() {
+                format!("parent_chain_{}", out.len() + 1)
+            } else {
+                raw_lbl
+            };
+            let residues = parse_strict_parent_aa_bytes(seq_buf, &label)?;
+            out.push(ResolvedParentChain {
+                source: ResolvedParentSource::RawSequence {
+                    label: label.clone(),
+                },
+                label,
+                residues,
+            });
+            seq_buf.clear();
+        }
+        Ok(())
+    };
+    for line in raw_fasta.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(header_rest) = trimmed.strip_prefix('>') {
+            flush(&mut cur_label, &mut cur_seq, &mut out)?;
+            let tok = header_rest
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            cur_label = Some(tok);
+        } else {
+            cur_seq.push_str(trimmed);
+        }
+    }
+    flush(&mut cur_label, &mut cur_seq, &mut out)?;
+    if out.is_empty() {
+        anyhow::bail!("FASTA parent input contains 0 valid sequences");
+    }
+    Ok(out)
+}
+
+fn try_parse_raw_aa_parent_chains(raw: &str) -> Option<anyhow::Result<Vec<ResolvedParentChain>>> {
+    let segments: Vec<&str> = raw.split(':').collect();
+    if segments.len() > MAX_AUDIT_CHAINS {
+        return Some(Err(anyhow::anyhow!(
+            "Multi-chain parent exceeds maximum chain ceiling ({MAX_AUDIT_CHAINS} chains)"
+        )));
+    }
+    let all_ascii_aa = segments.iter().all(|seg| {
+        let mut count = 0usize;
+        for b in seg.bytes() {
+            if b.is_ascii_whitespace() {
+                continue;
+            }
+            if !b.is_ascii_alphabetic() || Residue::from_ascii(b).is_none() {
+                return false;
+            }
+            count += 1;
+        }
+        count > 0
+    });
+    if !all_ascii_aa {
+        return None;
+    }
+    let multi = segments.len() > 1;
+    let mut out = Vec::with_capacity(segments.len());
+    for (idx, seg) in segments.iter().enumerate() {
+        let label = if multi {
+            format!("parent_chain_{}", idx + 1)
+        } else {
+            "explicit_parent".to_owned()
+        };
+        let residues = match parse_strict_parent_aa_bytes(seg, &label) {
+            Ok(r) => r,
+            Err(e) => return Some(Err(e)),
+        };
+        out.push(ResolvedParentChain {
+            source: ResolvedParentSource::RawSequence {
+                label: label.clone(),
+            },
+            label,
+            residues,
+        });
+    }
+    Some(Ok(out))
+}
+
+fn bind_resolved_parents_to_prepared_chains(
+    prepared: &[PreparedChain],
+    raw_parents: Vec<ResolvedParentChain>,
+) -> anyhow::Result<Vec<Option<ResolvedParentChain>>> {
+    let n = prepared.len();
+    let m = raw_parents.len();
+    if m == 0 {
+        return Ok(vec![None; n]);
+    }
+    let partitions = SubunitEquivalencePartition::from_prepared_chains(prepared);
+    if m == n {
+        for class in partitions.expressed_identity_classes.classes() {
+            let rep = class.rep_idx;
+            for &member in &class.member_indices {
+                if raw_parents[member].residues != raw_parents[rep].residues {
+                    anyhow::bail!(
+                        "Multi-chain parent assigns distinct reference sequences ('{}' vs '{}') to sequence-identical expressed chains #{} and #{}; provide matching parent sequences for identical subunits.",
+                        raw_parents[rep].label,
+                        raw_parents[member].label,
+                        rep + 1,
+                        member + 1
+                    );
+                }
+            }
+        }
+        return Ok(raw_parents.into_iter().map(Some).collect());
+    }
+    if m == 1 && n > 1 {
+        let unique_cargo = partitions.cargo_core_classes.unique_count();
+        if unique_cargo == 1 {
+            return Ok(vec![Some(raw_parents[0].clone()); n]);
+        }
+        anyhow::bail!(
+            "Single-chain parent '{}' cannot anchor a {n}-chain heteromer ({unique_cargo} distinct subunit sequences); provide a multi-chain FASTA or ':'-separated parent matching all {n} chains.",
+            raw_parents[0].label
+        );
+    }
+    anyhow::bail!(
+        "Multi-chain parent chain count ({m}) does not match construct query chain count ({n}); provide {n} parent chains or a single parent for a homomer."
+    )
 }
 
 struct BatchValidationResult {
@@ -685,6 +903,111 @@ fn validate_batch_and_dms_request(
 }
 
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
+    fn resolve_single_token_vault_parent(
+        self,
+        token: &str,
+        candidate_seqs: Option<&RoaringBitmap>,
+    ) -> anyhow::Result<Option<ResolvedParentChain>> {
+        let reader = self.reader();
+        let meta = reader.metadata();
+        let tenant_allows = |sid: SeqId| {
+            self.universe_mask().is_none_or(|u| u.contains(sid.get()))
+                && candidate_seqs.is_none_or(|c| c.contains(sid.get()))
+        };
+        let mut resolved: Option<(SeqId, String)> = None;
+        if let Some(sid) = meta.lookup_accession(token)
+            && tenant_allows(sid)
+        {
+            let acc = meta.get_accession(sid).unwrap_or_else(|_| token.to_owned());
+            resolved = Some((sid, acc));
+        }
+        if resolved.is_none()
+            && let Some(lim) = std::num::NonZeroU32::new(16)
+        {
+            for (sid, acc) in meta.lookup_accession_stem_fast(token, lim) {
+                if tenant_allows(sid) {
+                    resolved = Some((sid, acc));
+                    break;
+                }
+            }
+        }
+        let Some((sid, accession)) = resolved else {
+            return Ok(None);
+        };
+        let residues = reader.decode_sequence(sid)?;
+        validate_parent_chain_length(&accession, residues.len())?;
+        let cluster_id = reader.index_view().cluster_id_for_seq(sid);
+        Ok(Some(ResolvedParentChain {
+            label: accession.clone(),
+            residues,
+            source: ResolvedParentSource::VaultSequence {
+                seq_id: sid,
+                cluster_id,
+                accession,
+            },
+        }))
+    }
+
+    fn resolve_single_token_p3d_parent(
+        self,
+        token: &str,
+    ) -> anyhow::Result<Option<ResolvedParentChain>> {
+        let Some(p3d) = self.structure_vault() else {
+            return Ok(None);
+        };
+        let Some(chain_id) = p3d.resolve_primary_chain_id_for_selector(token) else {
+            return Ok(None);
+        };
+        let accession = SeqId::new(chain_id.get())
+            .and_then(|sid| p3d.metadata().get_accession(sid).ok())
+            .unwrap_or_else(|| token.to_owned());
+        let residues = p3d.unpack_chain_residues(chain_id)?;
+        validate_parent_chain_length(&accession, residues.len())?;
+        Ok(Some(ResolvedParentChain {
+            label: accession.clone(),
+            residues,
+            source: ResolvedParentSource::P3dTemplate {
+                chain_id,
+                accession,
+            },
+        }))
+    }
+
+    fn resolve_explicit_parent_chains(
+        self,
+        query: &ConstructAuditQuery<'_>,
+    ) -> anyhow::Result<Vec<ResolvedParentChain>> {
+        let Some(raw) = query.parent.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(Vec::new());
+        };
+        // (a) FASTA record(s)
+        if raw.starts_with('>') {
+            return parse_fasta_parent_chains(raw);
+        }
+        let is_single_token = !raw.contains(':') && !raw.bytes().any(|b| b.is_ascii_whitespace());
+        if is_single_token {
+            // (b) Vault accession (exact then stem, honoring tenant mask)
+            if let Some(vault_parent) =
+                self.resolve_single_token_vault_parent(raw, query.candidate_seqs)?
+            {
+                return Ok(vec![vault_parent]);
+            }
+            // (c) `.p3d` chain selector (zero-coordinate residue unpack)
+            if let Some(p3d_parent) = self.resolve_single_token_p3d_parent(raw)? {
+                return Ok(vec![p3d_parent]);
+            }
+        }
+        // (d) Raw valid IUPAC amino-acid sequence (single-chain or ':'-separated multi-chain)
+        if let Some(parsed) = try_parse_raw_aa_parent_chains(raw) {
+            return parsed;
+        }
+        // (e) Fail closed with actionable error
+        let preview: String = raw.chars().take(48).collect();
+        anyhow::bail!(
+            "Could not resolve parent '{preview}': not found as a vault or .p3d accession and not a valid amino-acid sequence (supply FASTA, a valid vault/.p3d accession, or >= {MIN_PROTEIN_AUDIT_PEPTIDE_LEN} IUPAC amino-acid residues <= {MAX_AUDIT_RESIDUES} aa)"
+        )
+    }
+
     /// Executes the unified fast pre-flight Construct Audit (`INV-AUDIT-NO-A3M-1`) without
     /// synthesizing `.a3m` member strings, environmental MSA expansions, `.cif` coordinates, or `.tar.gz` archives.
     pub(crate) fn audit_construct(
@@ -696,6 +1019,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             sampled_candidates: sampled_batch_candidates,
             empty_entry_issues,
         } = validate_batch_and_dms_request(query)?;
+        let raw_parents = self.resolve_explicit_parent_chains(query)?;
         let raw_is_empty = query.fasta_or_seq.trim().is_empty();
         let mut parsed = parse_audit_chains_tolerant(query.fasta_or_seq);
         parsed.issues.extend(empty_entry_issues);
@@ -704,15 +1028,18 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             None => None,
         };
         let mut seeded_unique_member_sid: Option<SeqId> = None;
+        let mut seeded_from_parent = false;
 
         if let Some(mut empty_report) = self.seed_or_bail_on_empty_chains(
             EmptyChainSeedSpec {
                 query,
                 raw_is_empty,
                 sampled_batch_candidates: &sampled_batch_candidates,
+                raw_parents: &raw_parents,
             },
             &mut explicit_cid,
             &mut seeded_unique_member_sid,
+            &mut seeded_from_parent,
             &mut parsed,
         )? {
             empty_report.vault = sanitized_vault.map(VaultLabel::into_string);
@@ -744,6 +1071,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             explicit_cid,
             effective_query.candidate_seqs,
         )?;
+        let resolved_parents = bind_resolved_parents_to_prepared_chains(&prepared, raw_parents)?;
         let cargo_chains: Vec<ParsedFastaChain> =
             prepared.iter().map(|p| p.cargo_chain.clone()).collect();
 
@@ -770,6 +1098,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             prepared: &prepared,
             primary_clusters: &primary_clusters,
             exact_member_anchors: &exact_member_anchors,
+            resolved_parents: &resolved_parents,
             primary_bundles: &[],
             per_chain_hits: &per_chain_hits,
             paired_msa: None,
@@ -777,6 +1106,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             query: &effective_query,
             explicit_cid,
             seeded_unique_member_sid,
+            seeded_from_parent,
             extra_input_issues: &parsed.issues,
         })
     }
@@ -1130,6 +1460,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         spec: EmptyChainSeedSpec<'_>,
         explicit_cid: &mut Option<ClusterId>,
         seeded_unique_member_sid: &mut Option<SeqId>,
+        seeded_from_parent: &mut bool,
         parsed: &mut TolerantParsedChains,
     ) -> anyhow::Result<Option<ConstructAuditReportDto>> {
         let query = spec.query;
@@ -1147,6 +1478,19 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 query.policy(),
                 std::mem::take(&mut parsed.issues),
             )));
+        }
+
+        if !spec.raw_parents.is_empty()
+            && seed_empty_chains_from_parent(
+                spec.raw_parents,
+                has_suite_req,
+                query.candidate_seqs.is_some(),
+                explicit_cid,
+                seeded_from_parent,
+                parsed,
+            )?
+        {
+            return Ok(None);
         }
 
         if explicit_cid.is_none() && !spec.sampled_batch_candidates.is_empty() {
@@ -1326,6 +1670,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             prepared: &prepared,
             primary_clusters: &audit_ctx.primary_clusters,
             exact_member_anchors: &[],
+            resolved_parents: &[],
             primary_bundles: &audit_ctx.primary_bundles,
             per_chain_hits: &audit_ctx.per_chain_hits,
             paired_msa: audit_ctx.paired_msa.as_ref(),
@@ -1333,6 +1678,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             query: &default_q,
             explicit_cid: None,
             seeded_unique_member_sid: None,
+            seeded_from_parent: false,
             extra_input_issues: &[],
         })
         .unwrap_or_default()
@@ -2808,15 +3154,30 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         primary_chain: Option<&ChainViabilityDto>,
         primary_mpnn_handoff: Option<&mut chain_eval::mpnn::PrimaryChainMpnnHandoff>,
     ) -> anyhow::Result<chain_eval::BatchAndDmsEvalOutcome> {
-        let has_explicit_primary =
-            !input.query.fasta_or_seq.trim().is_empty() || input.seeded_unique_member_sid.is_some();
+        let has_explicit_primary = !input.query.fasta_or_seq.trim().is_empty()
+            || input.seeded_unique_member_sid.is_some()
+            || input.seeded_from_parent;
         let primary_prepared = has_explicit_primary
             .then(|| input.prepared.first())
             .flatten();
-        let explicit_primary_cargo = primary_prepared.map(|p| p.cargo_chain.residues.as_slice());
-        let parent_folded_core_cargo_span = primary_prepared
-            .zip(primary_chain)
-            .and_then(|(p, c)| chain_eval::derive_parent_folded_core_cargo_span(p, c));
+        let primary_parent_ref = input
+            .resolved_parents
+            .first()
+            .and_then(Option::as_ref)
+            .map(|p| p.residues.as_slice());
+        let explicit_primary_cargo = primary_parent_ref
+            .or_else(|| primary_prepared.map(|p| p.cargo_chain.residues.as_slice()));
+        let batch_ref_matches_primary_cargo = input.seeded_from_parent
+            || primary_parent_ref.is_none()
+            || primary_prepared
+                .is_some_and(|p| primary_parent_ref == Some(p.cargo_chain.residues.as_slice()));
+        let parent_folded_core_cargo_span = if batch_ref_matches_primary_cargo {
+            primary_prepared
+                .zip(primary_chain)
+                .and_then(|(p, c)| chain_eval::derive_parent_folded_core_cargo_span(p, c))
+        } else {
+            None
+        };
         let (dms_frame, cargo_cofactor_pocket_mask) = match primary_prepared {
             Some(p) => {
                 let (frame, mask) =
@@ -3167,6 +3528,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 builtin_fusion: rep_prep.builtin_fusion,
                 cluster_hits: input.primary_clusters.hits_for_chain(rep_idx),
                 exact_member_anchor: input.exact_member_anchors.get(rep_idx).copied().flatten(),
+                explicit_parent: input.resolved_parents.get(rep_idx).and_then(Option::as_ref),
                 bundle_opt: input.primary_bundles.get(rep_idx),
                 query: input.query,
                 forced_cid: (rep_idx == 0 && is_monomer)

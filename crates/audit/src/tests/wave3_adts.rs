@@ -445,7 +445,6 @@ fn wave3_fitness_verdict_domain_completeness_and_deep_clade_evidence() {
             aligned_neff: 8.5,
         },
         Vec::new(),
-        FitnessEvalOutcome::NotApplicable,
     );
     let ev = deep_clade
         .deep_clade_evidence()

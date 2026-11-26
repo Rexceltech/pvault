@@ -215,7 +215,7 @@ fn pass1_p1_2_pross_and_serp_share_membrane_and_non_globular_abstention() {
             quaternary_interface_mask: FrameMaskRef::empty(),
             post_sp_cys_count: 0,
             clade_outcome: &CladeEvalOutcome::NoCluster,
-            mpnn_3d_fitness_outcome: None,
+            fitness_outcome: &crate::chain_eval::FitnessEvalOutcome::NotApplicable,
             pross_outcome: &RescueTrackOutcome::from_optional_abstention(
                 Vec::new(),
                 Some(pross_abs),
@@ -424,7 +424,7 @@ fn run_secreted_sp_boundary_diags(
         quaternary_interface_mask: FrameMaskRef::empty(),
         post_sp_cys_count: 0,
         clade_outcome: &CladeEvalOutcome::NoCluster,
-        mpnn_3d_fitness_outcome: None,
+        fitness_outcome: &crate::chain_eval::FitnessEvalOutcome::NotApplicable,
         pross_outcome: &RescueTrackOutcome::NotRequested,
         serp_outcome: &RescueTrackOutcome::NotRequested,
         surface_cys_eval: &SurfaceCysEval::Skipped,

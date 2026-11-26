@@ -468,6 +468,10 @@
             ],
             "type": "string"
           },
+          "parent": {
+            "description": "Optional wild-type parent (vault/.p3d accession, FASTA, or raw AA sequence; auto-enables include_epistasis unless false).",
+            "type": "string"
+          },
           "scan_mutagenesis_span": {
             "description": "1-based inclusive window {start,end} or [start,end] (<=64 cols) for in-silico saturation mutagenesis.",
             "oneOf": [

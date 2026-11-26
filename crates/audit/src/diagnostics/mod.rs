@@ -137,7 +137,7 @@ pub(super) struct ChainDiagnosticsInput<'a> {
     pub(super) quaternary_interface_mask: FrameMaskRef<'a, Construct>,
     pub(super) post_sp_cys_count: u16,
     pub(super) clade_outcome: &'a CladeEvalOutcome,
-    pub(super) mpnn_3d_fitness_outcome: Option<&'a FitnessEvalOutcome>,
+    pub(super) fitness_outcome: &'a FitnessEvalOutcome,
     pub(super) pross_outcome:
         &'a RescueTrackOutcome<pvault_3d::ProssRescueMutationDto, ProssRescueAbstention>,
     pub(super) serp_outcome: &'a RescueTrackOutcome<pvault_3d::SerpPatchDto, SerpRescueAbstention>,
@@ -253,7 +253,7 @@ pub(super) fn build_single_chain_diagnostics_with_extras(
             mature_post_sp_gravy: input.one_d_ctx.mature_post_sp_gravy,
             surface_cys_eval: input.surface_cys_eval,
             clade_outcome: input.clade_outcome,
-            mpnn_3d_fitness_outcome: input.mpnn_3d_fitness_outcome,
+            fitness_outcome: input.fitness_outcome,
             domain_completeness: input.domain_completeness,
             pross_outcome: input.pross_outcome,
             serp_outcome: input.serp_outcome,

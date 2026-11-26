@@ -155,6 +155,13 @@ struct Wave0DiagFixture<'a> {
 }
 
 fn run_wave0_diags(f: &Wave0DiagFixture<'_>) -> Vec<ConstructDiagnosticItemDto> {
+    run_wave0_diags_with_fitness(f, &FitnessEvalOutcome::NotApplicable)
+}
+
+fn run_wave0_diags_with_fitness(
+    f: &Wave0DiagFixture<'_>,
+    fitness_outcome: &FitnessEvalOutcome,
+) -> Vec<ConstructDiagnosticItemDto> {
     build_single_chain_diagnostics(&ChainDiagnosticsInput {
         chain: f.chain,
         vault_name: f.vault_name,
@@ -175,7 +182,7 @@ fn run_wave0_diags(f: &Wave0DiagFixture<'_>) -> Vec<ConstructDiagnosticItemDto> 
         quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
         post_sp_cys_count: f.post_sp_cys_count,
         clade_outcome: f.clade_outcome,
-        mpnn_3d_fitness_outcome: None,
+        fitness_outcome,
         pross_outcome: f.pross_outcome,
         serp_outcome: f.serp_outcome,
         surface_cys_eval: f.surface_cys_eval,
@@ -390,7 +397,6 @@ fn wave0_outcomes_clade_unaligned_mismatch_never_carries_violations() {
                 aligned_neff: 30.0,
             },
             vec![fake_violation.clone()],
-            FitnessEvalOutcome::NotApplicable,
         );
         assert!(matches!(
             outcome,
@@ -460,17 +466,20 @@ fn wave0_outcomes_cropped_low_diversity_preserves_reconciled_cluster_homologs() 
             aligned_neff: 1.0,
         },
         vec![fake_violation],
-        FitnessEvalOutcome::NotApplicable,
     );
+    let reconciled_fit = low_div_viol.reconcile_msa_fitness(FitnessEvalOutcome::NotApplicable);
     low_div_viol.reconcile_vault_homolog_count(23);
     assert!(matches!(
         low_div_viol,
         CladeEvalOutcome::Evaluated {
             cluster_homologs: 23,
             aligned_homologs: 3,
-            fitness: FitnessEvalOutcome::AbstainedShallowClade { .. },
             ..
         }
+    ));
+    assert!(matches!(
+        reconciled_fit,
+        FitnessEvalOutcome::AbstainedShallowClade { .. }
     ));
     assert_eq!(low_div_viol.violations().len(), 1);
     assert!(matches!(
@@ -502,21 +511,28 @@ fn wave0_outcomes_shallow_homolog_reconciliation_and_low_coverage_fitness() {
             aligned_neff: 1.0,
         },
         Vec::new(),
-        FitnessEvalOutcome::AbstainedShallowClade { neff: 1.0 },
     );
-    shallow.reconcile_vault_homolog_count(23);
-    let d_shallow = run_wave0_diags(&Wave0DiagFixture {
-        chain: &ch,
-        vault_name: Some("uniref30_2601"),
-        intent: ConstructCompartmentIntent::Cytosolic,
-        biology: ChainBiologyClass::default(),
-        post_sp_cys_count: 0,
-        clade_outcome: &shallow,
-        pross_outcome: &pross_off,
-        serp_outcome: &serp_off,
-        surface_cys_eval: &surf_skip,
-        linker_eval: &lnk_unann,
+    let shallow_fit = shallow.reconcile_msa_fitness(FitnessEvalOutcome::AbstainedShallowClade {
+        neff: 1.0,
+        aligned_pct_id: 100.0,
+        reason: crate::chain_eval::ShallowCladeReason::SingletonOrLowNeff,
     });
+    shallow.reconcile_vault_homolog_count(23);
+    let d_shallow = run_wave0_diags_with_fitness(
+        &Wave0DiagFixture {
+            chain: &ch,
+            vault_name: Some("uniref30_2601"),
+            intent: ConstructCompartmentIntent::Cytosolic,
+            biology: ChainBiologyClass::default(),
+            post_sp_cys_count: 0,
+            clade_outcome: &shallow,
+            pross_outcome: &pross_off,
+            serp_outcome: &serp_off,
+            surface_cys_eval: &surf_skip,
+            linker_eval: &lnk_unann,
+        },
+        &shallow_fit,
+    );
     let skip_msg = &d_shallow
         .iter()
         .find(|d| d.code.as_str() == "CLADE_CONSERVATION_SKIPPED")
@@ -543,25 +559,28 @@ fn wave0_outcomes_shallow_homolog_reconciliation_and_low_coverage_fitness() {
         aligned_span: None,
         unaudited_segments: Vec::new(),
         violations: Vec::new(),
-        fitness: FitnessEvalOutcome::AbstainedLowCoverage {
-            aligned_cov_pct: 42.5,
-            reference: crate::chain_eval::ReferenceAnchor::AutoClusterCentroid {
-                centroid_acc: Some("P04637".to_owned()),
-            },
+    };
+    let low_cov_fit = FitnessEvalOutcome::AbstainedLowCoverage {
+        aligned_cov_pct: 42.5,
+        reference: crate::chain_eval::ReferenceAnchor::AutoClusterCentroid {
+            centroid_acc: Some("P04637".to_owned()),
         },
     };
-    let d_low_cov = run_wave0_diags(&Wave0DiagFixture {
-        chain: &ch,
-        vault_name: Some("sprot2503"),
-        intent: ConstructCompartmentIntent::Cytosolic,
-        biology: ChainBiologyClass::default(),
-        post_sp_cys_count: 0,
-        clade_outcome: &low_cov,
-        pross_outcome: &pross_off,
-        serp_outcome: &serp_off,
-        surface_cys_eval: &surf_skip,
-        linker_eval: &lnk_unann,
-    });
+    let d_low_cov = run_wave0_diags_with_fitness(
+        &Wave0DiagFixture {
+            chain: &ch,
+            vault_name: Some("sprot2503"),
+            intent: ConstructCompartmentIntent::Cytosolic,
+            biology: ChainBiologyClass::default(),
+            post_sp_cys_count: 0,
+            clade_outcome: &low_cov,
+            pross_outcome: &pross_off,
+            serp_outcome: &serp_off,
+            surface_cys_eval: &surf_skip,
+            linker_eval: &lnk_unann,
+        },
+        &low_cov_fit,
+    );
     let cov_msg = &d_low_cov
         .iter()
         .find(|d| d.code.as_str() == "EPISTASIS_FITNESS_SKIPPED")

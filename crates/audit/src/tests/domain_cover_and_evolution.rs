@@ -173,69 +173,57 @@ fn wave3b_ultraconserved_internal_deletion_promotes_effect_class_in_both_modes()
         fitness_scope: None,
         unscored_out_of_domain_positions: Vec::new(),
     });
-    let unanchored = build_multidomain_fitness_outcome(MultiDomainFitnessInput {
+    let mk_input = |anchoring, has_del, mature_len, acc_fitness| MultiDomainFitnessInput {
         any_evaluated: true,
         max_domain_neff: 25.0,
         aligned_pct_id: 96.0,
-        mature_len: 100,
-        mature_fitness_aligned_cols: 100,
-        scored_span: pvault_core::types::ConstructSpan1::from_raw_1based(1, 100),
+        mature_len,
+        mature_fitness_aligned_cols: mature_len,
+        scored_span: (mature_len > 0)
+            .then(|| pvault_core::types::ConstructSpan1::from_raw_1based(1, 100))
+            .flatten(),
         unaudited_segments: &[],
         scope_guards: DomainScopedFitnessGuards::default(),
         primary_centroid_acc: Some("P62593".to_owned()),
-        acc_fitness: neutral_acc.clone(),
+        explicit_parent: None,
+        parent_exact: 0,
+        parent_denom: 0,
+        parent_scored_cols: 0,
+        parent_scored_span: None,
+        acc_fitness,
         unanchored_guard: FitnessUnanchoredGuard {
-            anchoring: FitnessAnchoringMode::Unanchored,
+            anchoring,
             has_ultraconserved_error: false,
             has_unanchored_impossible_site: false,
-            has_unanchored_ultraconserved_deletion: true,
+            has_unanchored_ultraconserved_deletion: has_del,
         },
-    });
+    };
+    let unanchored = build_multidomain_fitness_outcome(mk_input(
+        FitnessAnchoringMode::Unanchored,
+        true,
+        100,
+        neutral_acc.clone(),
+    ));
     assert_eq!(
         unanchored.scored().and_then(|f| f.effect_class),
         Some(MutationalEffectClass::Destabilizing)
     );
-    let anchored = build_multidomain_fitness_outcome(MultiDomainFitnessInput {
-        any_evaluated: true,
-        max_domain_neff: 25.0,
-        aligned_pct_id: 96.0,
-        mature_len: 100,
-        mature_fitness_aligned_cols: 100,
-        scored_span: pvault_core::types::ConstructSpan1::from_raw_1based(1, 100),
-        unaudited_segments: &[],
-        scope_guards: DomainScopedFitnessGuards::default(),
-        primary_centroid_acc: Some("P62593".to_owned()),
-        acc_fitness: neutral_acc,
-        unanchored_guard: FitnessUnanchoredGuard {
-            anchoring: FitnessAnchoringMode::ExplicitParent,
-            has_ultraconserved_error: false,
-            has_unanchored_impossible_site: false,
-            has_unanchored_ultraconserved_deletion: true,
-        },
-    });
+    let anchored = build_multidomain_fitness_outcome(mk_input(
+        FitnessAnchoringMode::ExplicitParent,
+        true,
+        100,
+        neutral_acc,
+    ));
     assert_eq!(
         anchored.scored().and_then(|f| f.effect_class),
         Some(MutationalEffectClass::Destabilizing)
     );
-
-    let zero_mature = build_multidomain_fitness_outcome(MultiDomainFitnessInput {
-        any_evaluated: true,
-        max_domain_neff: 25.0,
-        aligned_pct_id: 96.0,
-        mature_len: 0,
-        mature_fitness_aligned_cols: 0,
-        scored_span: None,
-        unaudited_segments: &[],
-        scope_guards: DomainScopedFitnessGuards::default(),
-        primary_centroid_acc: Some("P62593".to_owned()),
-        acc_fitness: MultiDomainFitnessAccumulator::default(),
-        unanchored_guard: FitnessUnanchoredGuard {
-            anchoring: FitnessAnchoringMode::ExplicitParent,
-            has_ultraconserved_error: false,
-            has_unanchored_impossible_site: false,
-            has_unanchored_ultraconserved_deletion: false,
-        },
-    });
+    let zero_mature = build_multidomain_fitness_outcome(mk_input(
+        FitnessAnchoringMode::ExplicitParent,
+        false,
+        0,
+        MultiDomainFitnessAccumulator::default(),
+    ));
     assert_eq!(
         zero_mature,
         crate::chain_eval::FitnessEvalOutcome::NotApplicable
@@ -421,7 +409,7 @@ fn ortholog_rescue_gate_suppresses_healthy_soluble_and_omp_but_triggers_on_defec
         mature_post_sp_gravy: None,
         surface_cys_eval: &cys_skipped,
         clade_outcome: &clade,
-        mpnn_3d_fitness_outcome: None,
+        fitness_outcome: &crate::chain_eval::FitnessEvalOutcome::NotApplicable,
         domain_completeness: DomainCompleteness::NotApplicable,
         pross_outcome: &pross,
         serp_outcome: &serp,

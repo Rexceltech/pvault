@@ -88,6 +88,7 @@ const EXPECTED_TOOL_SCHEMAS: &[(&str, &[&str])] = &[
             "vault",
             "cluster_id",
             "family_name",
+            "parent",
             "construct_seq",
             "fasta_query",
             "pairing_strategy",
@@ -110,6 +111,7 @@ const EXPECTED_TOOL_SCHEMAS: &[(&str, &[&str])] = &[
 #[test]
 fn test_tools_list_schema_completeness_and_frame_budget() {
     const HIGH_SIGNAL_REQUIRED_DESCS: &[&str] = &[
+        "parent",
         "construct_seq",
         "fasta_query",
         "include_epistasis",
@@ -1986,5 +1988,44 @@ fn test_lane1c_mcp_evaluate_construct_selector_conflict_and_strict_intent() -> a
     )?;
     assert_eq!(ok_ecoli_sec["host"].as_str(), Some("e_coli"));
     assert_eq!(ok_ecoli_sec["intent"].as_str(), Some("secreted"));
+    Ok(())
+}
+
+#[test]
+fn pr3_mcp_evaluate_construct_parent_and_empty_seq_dms_routing() -> anyhow::Result<()> {
+    use crate::McpServer;
+    use serde_json::json;
+
+    let (_tmp, reader, p3d, seq_str) = build_rca_trypsin_fixture()?;
+    let mut mcp = McpServer::with_shared(reader).with_structure_vault(p3d);
+
+    // 1. Mutant evaluated with vault accession `parent` auto-enables epistasis and runs cleanly.
+    let mut mut_bytes = seq_str.clone().into_bytes();
+    mut_bytes[2] = if mut_bytes[2] == b'W' { b'G' } else { b'W' };
+    let mut_str = String::from_utf8(mut_bytes)?;
+    let with_parent = mcp.call_tool(
+        "pvault_evaluate_construct",
+        &json!({
+            "construct_seq": mut_str,
+            "parent": "TRYP_BOVIN",
+        }),
+    )?;
+    assert!(with_parent["chains"][0].is_object());
+    assert!(
+        with_parent["chains"][0]["epistasis"].is_object()
+            || with_parent["checks"]["skipped"].is_array(),
+        "parent must trigger evolutionary/epistasis path"
+    );
+
+    // 2. Empty sequence + raw-sequence `parent` + `scan_mutagenesis_span` succeeds without
+    //    rejecting missing `construct_seq`/`fasta_query`.
+    let dms_parent = mcp.call_tool(
+        "pvault_evaluate_construct",
+        &json!({
+            "parent": seq_str,
+            "scan_mutagenesis_span": { "start": 1, "end": 8 },
+        }),
+    )?;
+    assert!(dms_parent["chains"][0].is_object());
     Ok(())
 }

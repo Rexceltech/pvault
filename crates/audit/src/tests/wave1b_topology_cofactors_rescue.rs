@@ -90,7 +90,7 @@ fn default_diagnostics_input<'a>(
         quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
         post_sp_cys_count: 0,
         clade_outcome: &CladeEvalOutcome::NoCluster,
-        mpnn_3d_fitness_outcome: None,
+        fitness_outcome: &crate::chain_eval::FitnessEvalOutcome::NotApplicable,
         pross_outcome,
         serp_outcome,
         surface_cys_eval: &SurfaceCysEval::Skipped,

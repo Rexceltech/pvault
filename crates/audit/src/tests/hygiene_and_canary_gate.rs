@@ -214,7 +214,7 @@ fn syn2_pyrrolysine_emits_single_dedicated_warning_without_ambiguous_duplicate()
             quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
             post_sp_cys_count: 0,
             clade_outcome: &crate::chain_eval::CladeEvalOutcome::NoCluster,
-            mpnn_3d_fitness_outcome: None,
+            fitness_outcome: &crate::chain_eval::FitnessEvalOutcome::NotApplicable,
             pross_outcome: &pross,
             serp_outcome: &serp,
             surface_cys_eval: &surface_cys,
@@ -480,7 +480,7 @@ fn rw15_cytosolic_omp_skips_protein_sol_and_reconciles_sp_remediation_to_membran
             quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
             post_sp_cys_count: 0,
             clade_outcome: &crate::chain_eval::CladeEvalOutcome::NoCluster,
-            mpnn_3d_fitness_outcome: None,
+            fitness_outcome: &crate::chain_eval::FitnessEvalOutcome::NotApplicable,
             pross_outcome: &pross,
             serp_outcome: &serp,
             surface_cys_eval: &surface_cys,
@@ -551,7 +551,7 @@ fn rw16_secreted_emits_n_degron_skipped_even_when_dto_n_degron_cleared() {
             quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
             post_sp_cys_count: 0,
             clade_outcome: &crate::chain_eval::CladeEvalOutcome::NoCluster,
-            mpnn_3d_fitness_outcome: None,
+            fitness_outcome: &crate::chain_eval::FitnessEvalOutcome::NotApplicable,
             pross_outcome: &pross,
             serp_outcome: &serp,
             surface_cys_eval: &surface_cys,
@@ -659,7 +659,7 @@ fn rw11_template_mutations_85pct_gate_and_sap8a_cytosolic_gating() {
             quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
             post_sp_cys_count: 0,
             clade_outcome: &crate::chain_eval::CladeEvalOutcome::NoCluster,
-            mpnn_3d_fitness_outcome: None,
+            fitness_outcome: &crate::chain_eval::FitnessEvalOutcome::NotApplicable,
             pross_outcome: &pross,
             serp_outcome: &serp,
             surface_cys_eval: &surface_cys,
@@ -952,6 +952,7 @@ fn pr2_defaults_vault_label_and_syn6() {
             explicit_include_epistasis: None,
             target: AuditTargetKind::Empty,
             has_explicit_max_active_cols: false,
+            has_explicit_parent: false,
         }
     ));
     assert!(!ConstructAuditDefaults::resolve_include_epistasis(
@@ -959,6 +960,7 @@ fn pr2_defaults_vault_label_and_syn6() {
             explicit_include_epistasis: None,
             target: AuditTargetKind::Sequence,
             has_explicit_max_active_cols: false,
+            has_explicit_parent: false,
         }
     ));
     assert!(ConstructAuditDefaults::resolve_include_epistasis(
@@ -966,6 +968,7 @@ fn pr2_defaults_vault_label_and_syn6() {
             explicit_include_epistasis: None,
             target: AuditTargetKind::ClusterOrWhereOnly,
             has_explicit_max_active_cols: false,
+            has_explicit_parent: false,
         }
     ));
     assert!(!ConstructAuditDefaults::resolve_include_epistasis(
@@ -973,6 +976,7 @@ fn pr2_defaults_vault_label_and_syn6() {
             explicit_include_epistasis: Some(false),
             target: AuditTargetKind::ClusterOrWhereOnly,
             has_explicit_max_active_cols: true,
+            has_explicit_parent: false,
         }
     ));
 

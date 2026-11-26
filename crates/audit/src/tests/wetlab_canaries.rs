@@ -395,7 +395,7 @@ fn canary_p1_5_missing_signal_peptide_in_secreted_info_and_cropped_sp_suppressio
             quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
             post_sp_cys_count: ecto_chain.cys_count,
             clade_outcome: &clade,
-            mpnn_3d_fitness_outcome: None,
+            fitness_outcome: &crate::chain_eval::FitnessEvalOutcome::NotApplicable,
             pross_outcome: &pross,
             serp_outcome: &serp,
             surface_cys_eval: &surf,
@@ -908,6 +908,7 @@ fn canary_p0_2_and_p1_2_fitness_lockstep_and_wt_conservative_demotion() {
 fn build_clade_only_diagnostics(
     chain: &ChainViabilityDto,
     clade_outcome: &crate::chain_eval::CladeEvalOutcome,
+    fitness_outcome: &crate::chain_eval::FitnessEvalOutcome,
 ) -> Vec<ConstructDiagnosticItemDto> {
     crate::diagnostics::build_single_chain_diagnostics(&crate::diagnostics::ChainDiagnosticsInput {
         chain,
@@ -929,7 +930,7 @@ fn build_clade_only_diagnostics(
         quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
         post_sp_cys_count: chain.cys_count,
         clade_outcome,
-        mpnn_3d_fitness_outcome: None,
+        fitness_outcome,
         pross_outcome: &crate::chain_eval::RescueTrackOutcome::NotRequested,
         serp_outcome: &crate::chain_eval::RescueTrackOutcome::NotRequested,
         surface_cys_eval: &crate::chain_eval::SurfaceCysEval::Skipped,
@@ -974,14 +975,6 @@ fn canary_p0_2_and_p2_1_entropy_sort_and_reference_anchor_prose() {
     let v_zero_h = make_test_ultra_violation(10, "H", "A", 0.0, true);
     let clade = crate::chain_eval::CladeEvalOutcome::Evaluated {
         violations: vec![v_high_h, v_zero_h],
-        fitness: crate::chain_eval::FitnessEvalOutcome::AbstainedLowCoverage {
-            aligned_cov_pct: 60.8,
-            reference: crate::chain_eval::ReferenceAnchor::MatchedClusterMember {
-                member_acc: Some("UniRef100_P04637".to_owned()),
-                centroid_acc: Some("UniRef100_Q99999".to_owned()),
-                explicit_cluster: false,
-            },
-        },
         cluster_homologs: 20,
         aligned_homologs: 20,
         aligned_neff: 12.0,
@@ -989,7 +982,15 @@ fn canary_p0_2_and_p2_1_entropy_sort_and_reference_anchor_prose() {
         aligned_span: None,
         unaudited_segments: Vec::new(),
     };
-    let diags = build_clade_only_diagnostics(&chain, &clade);
+    let clade_fitness = crate::chain_eval::FitnessEvalOutcome::AbstainedLowCoverage {
+        aligned_cov_pct: 60.8,
+        reference: crate::chain_eval::ReferenceAnchor::MatchedClusterMember {
+            member_acc: Some("UniRef100_P04637".to_owned()),
+            centroid_acc: Some("UniRef100_Q99999".to_owned()),
+            explicit_cluster: false,
+        },
+    };
+    let diags = build_clade_only_diagnostics(&chain, &clade, &clade_fitness);
     let ultra = diags
         .iter()
         .find(|d| d.code == AuditDiagnosticCode::UltraconservedViolation)
@@ -1023,24 +1024,6 @@ fn canary_p0_2_and_p2_1_entropy_sort_and_reference_anchor_prose() {
 
     let unanchored_clade = crate::chain_eval::CladeEvalOutcome::Evaluated {
         violations: Vec::new(),
-        fitness: crate::chain_eval::FitnessEvalOutcome::scored_from_summary_with_anchor(
-            ConstructFitnessSummary {
-                mutated_positions: 1,
-                delta_e_indep: -4.2,
-                delta_e_epistatic: 0.0,
-                delta_e_total: -4.2,
-                effect_class: Some(MutationalEffectClass::Destabilizing),
-                reference_accession: Some("CAH2_00".to_owned()),
-                reference_pct_id: 98.0,
-                mpnn_3d_delta_e: None,
-                fitness_source: None,
-                fitness_scope: None,
-                unscored_out_of_domain_positions: Vec::new(),
-            },
-            crate::chain_eval::ReferenceAnchor::AutoClusterCentroid {
-                centroid_acc: Some("CAH2_00".to_owned()),
-            },
-        ),
         cluster_homologs: 20,
         aligned_homologs: 20,
         aligned_neff: 12.0,
@@ -1048,7 +1031,26 @@ fn canary_p0_2_and_p2_1_entropy_sort_and_reference_anchor_prose() {
         aligned_span: None,
         unaudited_segments: Vec::new(),
     };
-    let unanchored_diags = build_clade_only_diagnostics(&chain, &unanchored_clade);
+    let unanchored_fitness = crate::chain_eval::FitnessEvalOutcome::scored_from_summary_with_anchor(
+        ConstructFitnessSummary {
+            mutated_positions: 1,
+            delta_e_indep: -4.2,
+            delta_e_epistatic: 0.0,
+            delta_e_total: -4.2,
+            effect_class: Some(MutationalEffectClass::Destabilizing),
+            reference_accession: Some("CAH2_00".to_owned()),
+            reference_pct_id: 98.0,
+            mpnn_3d_delta_e: None,
+            fitness_source: None,
+            fitness_scope: None,
+            unscored_out_of_domain_positions: Vec::new(),
+        },
+        crate::chain_eval::ReferenceAnchor::AutoClusterCentroid {
+            centroid_acc: Some("CAH2_00".to_owned()),
+        },
+    );
+    let unanchored_diags =
+        build_clade_only_diagnostics(&chain, &unanchored_clade, &unanchored_fitness);
     let unanch_fit = unanchored_diags
         .iter()
         .find(|d| d.code == AuditDiagnosticCode::EvolutionaryFitnessDestabilizing)

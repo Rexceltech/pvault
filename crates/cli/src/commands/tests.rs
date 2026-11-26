@@ -87,6 +87,7 @@ fn default_audit_args(vault: PathBuf) -> crate::AuditArgs {
         vault,
         cluster_id: None,
         family: None,
+        parent: None,
         construct_seq: None,
         fasta: None,
         intent: crate::CliCompartmentIntent::Cytosolic,
@@ -459,5 +460,60 @@ fn pr2_cli_syn5_empty_json_vault_sanitization_and_defaults_parity() {
             .buffer_audit
             .as_ref()
             .is_some_and(|b| b.charge_curve_ph55_95.is_none())
+    );
+}
+
+#[test]
+fn pr3_cli_parent_flag_forwards_auto_enables_epistasis_and_rejects_unknown() {
+    use clap::Parser;
+
+    let (_tmp, vault_path) = write_test_cli_vault();
+
+    // 1. CLI clap parses `--parent` cleanly on `pvault audit`.
+    let parsed_cli = crate::Cli::try_parse_from([
+        "pvault",
+        "audit",
+        "--vault",
+        vault_path.to_str().expect("utf8 path"),
+        "--construct-seq",
+        "MKVLWALLVTFLAGACDEFGHIKW",
+        "--parent",
+        "seq1/1-24",
+    ])
+    .expect("clap must accept --parent");
+    let crate::Commands::Audit(cli_args) = parsed_cli.command else {
+        panic!("expected Audit command");
+    };
+    assert_eq!(cli_args.parent.as_deref(), Some("seq1/1-24"));
+
+    // 2. `--parent` auto-enables epistasis when `--include-epistasis` is omitted, while
+    //    `--include-epistasis=false` explicitly disables it.
+    let mut with_parent = default_audit_args(vault_path.clone());
+    with_parent.construct_seq = Some("MKVLWALLVTFLAGACDEFGHIKW".to_owned());
+    with_parent.parent = Some("seq1/1-24".to_owned());
+    let (_, rep_auto, _) =
+        build_cli_audit_report_and_json(&with_parent, None, None).expect("cli --parent");
+    assert!(
+        rep_auto.chains[0].epistasis.is_some(),
+        "CLI --parent must auto-enable include_epistasis when omitted"
+    );
+
+    with_parent.include_epistasis = Some(false);
+    let (_, rep_opt_out, _) =
+        build_cli_audit_report_and_json(&with_parent, None, None).expect("cli --parent opt-out");
+    assert!(
+        rep_opt_out.chains[0].epistasis.is_none(),
+        "CLI --include-epistasis=false must override --parent auto-epistasis"
+    );
+
+    // 3. Unknown `--parent` accession fails closed with clear error.
+    let mut bad_parent = default_audit_args(vault_path);
+    bad_parent.construct_seq = Some("MKVLWALLVTFLAGACDEFGHIKW".to_owned());
+    bad_parent.parent = Some("UNKNOWN_PARENT_999".to_owned());
+    let err = build_cli_audit_report_and_json(&bad_parent, None, None)
+        .expect_err("unknown --parent must fail closed");
+    assert!(
+        err.to_string().contains("UNKNOWN_PARENT_999"),
+        "error should cite unresolved parent token: {err}"
     );
 }
