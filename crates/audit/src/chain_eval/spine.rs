@@ -3266,6 +3266,12 @@ fn filter_globular_false_tm_spans_bayesian(
     if kept.len() == tm_spans.len() {
         return false;
     }
+    // Hessa (2007) Fig. 4 cooperative-only helices (`peak_score < 0.0`, ΔG_app > 0 kcal/mol)
+    // cannot stand alone once every primary hydrophobic TM anchor (`peak_score >= 0.0`) has been
+    // pruned by 3D/Pfam globular disproof (e.g., Huntingtin HEAT repeat 284..302 at ΔG = +1.56).
+    if kept.iter().all(|s| s.peak_score < 0.0) {
+        kept.clear();
+    }
     *crop = compute_soluble_core_crop_with_request(&SolubleCoreCropRequest {
         slice: construct_slice,
         explicit_anchors: &spine.core.anchors,
