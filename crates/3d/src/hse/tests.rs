@@ -1724,3 +1724,63 @@ fn test_pross_dual_mode_soluble_mpnn_mode_b_guards() {
     assert!(mode_b[0].shannon_entropy_bits.is_none());
     assert_eq!(mode_b[0].mpnn_ddg_log_odds, Some(1.2));
 }
+
+#[test]
+fn rm153_compute_hse_up_counts_and_site_fusion_reliability_track_parity() {
+    use pvault_core::epistasis::{SiteMembraneContext, SiteStructuralConfidence};
+
+    let atoms: Vec<BackboneResidueAtoms> = (0..40)
+        .map(|i| {
+            let t = i as f32 * 0.9;
+            let ca = [t.cos() * 4.5, t.sin() * 4.5, i as f32 * 1.5];
+            let n = [ca[0] - 1.2, ca[1] - 0.5, ca[2] - 0.4];
+            let c = [ca[0] + 1.2, ca[1] + 0.5, ca[2] + 0.4];
+            let cb = [ca[0] + t.cos() * 1.5, ca[1] + t.sin() * 1.5, ca[2]];
+            BackboneResidueAtoms {
+                n,
+                ca,
+                c,
+                o: [c[0], c[1] + 1.2, c[2]],
+                cb,
+            }
+        })
+        .collect();
+
+    let hse_fast = compute_hse_up_counts(&atoms);
+    let (hotspots, _) = compute_spatial_conservation_and_hse(&atoms, None);
+    let hse_full: Vec<u8> = hotspots.iter().map(|h| h.hse_up).collect();
+    assert_eq!(hse_fast, hse_full);
+    assert!(compute_hse_up_counts(&[]).is_empty());
+
+    let mut plddt = vec![88u8; atoms.len()];
+    plddt[0] = 0;
+    plddt[1] = 255; // unannotated sentinel
+    let mut tm_mask = vec![false; atoms.len()];
+    tm_mask[10..20].fill(true);
+    let track = build_site_fusion_reliability_track(
+        &atoms,
+        PerResidue3dQuality::PredictedPlddt(&plddt),
+        Some(&tm_mask),
+    );
+    assert_eq!(track.len(), atoms.len());
+    assert_eq!(
+        track[0].confidence,
+        SiteStructuralConfidence::PredictedPlddt(0)
+    );
+    assert_eq!(track[0].confidence.confidence_factor(), 0.0);
+    assert_eq!(
+        track[1].confidence,
+        SiteStructuralConfidence::PredictedPlddt(255)
+    );
+    assert_eq!(track[1].confidence.confidence_factor(), 0.0);
+    assert_eq!(track[12].membrane, SiteMembraneContext::TransmembraneHelix);
+    assert_eq!(track[2].membrane, SiteMembraneContext::Soluble);
+    assert_eq!(track[12].hse_up, hse_fast[12]);
+
+    // Unannotated NMR track maps cleanly to ExperimentalOrdered (c_3D == 1.0).
+    let nmr_track =
+        build_site_fusion_reliability_track(&atoms, PerResidue3dQuality::Unannotated, None);
+    assert!(nmr_track.iter().all(|s| s.confidence
+        == SiteStructuralConfidence::ExperimentalOrdered
+        && s.membrane == SiteMembraneContext::Soluble));
+}

@@ -3373,30 +3373,37 @@ fn test_mpnn_ensemble_scale_notin_equivalence_wt_zero_and_indel_preservation() {
         apc_init: ApcMiInitMode::ComputeIfDeep,
     });
     let mapping: Vec<Option<usize>> = (0..n).map(Some).collect();
-    let scale = MpnnEnsembleScale::compute_from_table_and_mapping(
-        &table, &centroid, &mapping, &mapping, &mpnn,
-    )
+    let scale = MpnnEnsembleScale::compute_from_input(&MpnnScaleInput {
+        table: &table,
+        ref_residues: &centroid,
+        ref_to_col: &mapping,
+        ref_to_mpnn_atom: &mapping,
+        mpnn_ddg_nats: &mpnn,
+        atom_reliability: None,
+    })
     .expect("valid ensemble scale");
     assert!(scale.alpha > 0.0 && scale.alpha.is_finite());
 
-    // Exact Notin et al. (2023) positive-affine equivalence:
-    // z_msa + z_mpnn == (2 / sigma_msa) * (0.5 * (msa + alpha * mpnn)) + const
+    // Exact weighted convex-combination equivalence at site weight `w`:
+    // `(1 - w) * msa + w * alpha * mpnn == sigma_msa * ((1 - w) * z_msa + w * z_mpnn)`.
+    let w_neutral = scale.site_mpnn_weight(None);
+    assert!(w_neutral > 0.0 && w_neutral < 1.0);
     let mut diffs = Vec::new();
     for i in 0..n {
         let wt_msa = dms[i][Residue::A.as_usize()];
         for a in 1..20 {
             let msa_rebased = dms[i][a] - wt_msa;
-            let (ci, ce) = scale.combine_single_site(msa_rebased, 0.0, Some(mpnn[i][a]));
+            let (ci, ce) = scale.combine_single_site(msa_rebased, 0.0, Some(mpnn[i][a]), None, 0.0);
             let ens = ci + ce;
-            let z_sum =
-                f64::from(msa_rebased) / scale.sigma_msa + f64::from(mpnn[i][a]) / scale.sigma_mpnn;
-            let scaled_ens = (2.0 / scale.sigma_msa) * f64::from(ens);
-            diffs.push((z_sum - scaled_ens).abs());
+            let expected = scale.sigma_msa
+                * (f64::from(1.0 - w_neutral) * (f64::from(msa_rebased) / scale.sigma_msa)
+                    + f64::from(w_neutral) * (f64::from(mpnn[i][a]) / scale.sigma_mpnn));
+            diffs.push((f64::from(ens) - expected).abs());
         }
     }
     assert!(
         diffs.iter().all(|&d| d < 1e-4),
-        "Scale-equalized ensemble must match Notin z_msa + z_mpnn up to exact constant"
+        "Scale-equalized adaptive ensemble must match weighted Notin z-combination"
     );
 
     // Exact WT zero-point
@@ -3410,6 +3417,7 @@ fn test_mpnn_ensemble_scale_notin_equivalence_wt_zero_and_indel_preservation() {
         ref_to_col: &mapping,
         ref_to_mpnn_atom: &mapping,
         mpnn_ddg_nats: &mpnn,
+        atom_reliability: None,
     });
     assert_eq!(wt_ens.delta_e_total, 0.0);
     assert_eq!(wt_ens.mpnn_3d_delta_e, Some(0.0));
@@ -3418,9 +3426,14 @@ fn test_mpnn_ensemble_scale_notin_equivalence_wt_zero_and_indel_preservation() {
     // Zero-variance landscape must cleanly abstain (`None`)
     let zero_mpnn = vec![[0.0_f32; 20]; n];
     assert!(
-        MpnnEnsembleScale::compute_from_table_and_mapping(
-            &table, &centroid, &mapping, &mapping, &zero_mpnn,
-        )
+        MpnnEnsembleScale::compute_from_input(&MpnnScaleInput {
+            table: &table,
+            ref_residues: &centroid,
+            ref_to_col: &mapping,
+            ref_to_mpnn_atom: &mapping,
+            mpnn_ddg_nats: &zero_mpnn,
+            atom_reliability: None,
+        })
         .is_none()
     );
 }
@@ -3555,6 +3568,7 @@ fn rm145_wave2_r1_partial_3d_batch_preserves_unmodeled_pairwise_residual() {
             }
         }
     }
+    let neutral_b = SiteFusionReliability::NEUTRAL.burial_prior();
     let scale = MpnnEnsembleScale {
         alpha: 1.5,
         sigma_msa: 1.5,
@@ -3562,11 +3576,17 @@ fn rm145_wave2_r1_partial_3d_batch_preserves_unmodeled_pairwise_residual() {
         shared_pairs: 100,
         mapped_positions: 48,
         total_aligned_positions: 50,
+        // Choose `eff_neff` so `r_MSA == b_burial(12)` -> `w_MPNN == 0.50` identically.
+        msa_context: MsaFusionContext::new_sanitized(
+            ADAPTIVE_FUSION_NEFF_HALF_SAT * neutral_b / (1.0 - neutral_b),
+            1.0,
+        ),
     };
     let mpnn_ctx = BatchMpnnContext {
         col_to_mpnn_atom: &col_to_atom,
         ddg_log_odds: &mpnn_grid,
         scale,
+        atom_reliability: None,
     };
 
     let alt_ne = |r: Residue| {
@@ -3747,7 +3767,9 @@ fn rw3_batch_kras_panel_msa_and_msa_plus_mpnn_invariants() {
                 shared_pairs: 100,
                 mapped_positions: table.centroid_residues.len(),
                 total_aligned_positions: table.centroid_residues.len(),
+                msa_context: MsaFusionContext::new_sanitized(table.effective_neff, 1.0),
             },
+            atom_reliability: None,
         });
         let lb = table
             .evaluate_construct_batch_with_options(
@@ -4019,4 +4041,477 @@ fn rw1_dms_mutable_only_singles_doubles_prefilter_over_24_and_mpnn_3d_only() {
         rep_mpnn.top_single_mutants[0].construct_pos,
         ConstructPos1::new(10)
     );
+}
+
+#[test]
+fn rm153_adaptive_mpnn_weight_monotonicity_in_msa_and_burial() {
+    let buried_ordered = SiteFusionReliability {
+        hse_up: 18,
+        confidence: SiteStructuralConfidence::ExperimentalOrdered,
+        membrane: SiteMembraneContext::Soluble,
+    };
+
+    // 1. Strict monotonicity in eff_neff: eff_neff -> 0 approaches w_MPNN = 1.0, strictly decreasing.
+    assert_eq!(
+        adaptive_mpnn_weight(MsaFusionContext::new_sanitized(0.0, 1.0), buried_ordered),
+        1.0
+    );
+    let mut prev_w = 1.0_f32;
+    for neff in [1.0_f32, 3.0, 10.0, 30.0, 100.0, 300.0, 1000.0] {
+        let w = adaptive_mpnn_weight(MsaFusionContext::new_sanitized(neff, 1.0), buried_ordered);
+        assert!(
+            w < prev_w && w > 0.0,
+            "w_MPNN must strictly decrease with eff_neff: neff={neff}, w={w}, prev={prev_w}"
+        );
+        prev_w = w;
+    }
+
+    // 2. Strict monotonicity in wt_id_frac: wt_id -> 0 approaches w_MPNN = 1.0.
+    assert_eq!(
+        adaptive_mpnn_weight(MsaFusionContext::new_sanitized(300.0, 0.0), buried_ordered),
+        1.0
+    );
+    prev_w = 1.0_f32;
+    for wt_id in [0.15_f32, 0.30, 0.50, 0.70, 0.90, 1.0] {
+        let w = adaptive_mpnn_weight(
+            MsaFusionContext::new_sanitized(300.0, wt_id),
+            buried_ordered,
+        );
+        assert!(
+            w < prev_w && w > 0.0,
+            "w_MPNN must strictly decrease with wt_id_frac: wt_id={wt_id}, w={w}, prev={prev_w}"
+        );
+        prev_w = w;
+    }
+
+    // 3. Strict monotonicity in HSE-up burial (`RSALOR` / `ESCOTT` core > surface).
+    let deep_msa = MsaFusionContext::new_sanitized(300.0, 1.0);
+    let mut prev_h_w = 0.0_f32;
+    for hse in [0u8, 4, 8, 12, 16, 20, 26] {
+        let w = adaptive_mpnn_weight(
+            deep_msa,
+            SiteFusionReliability {
+                hse_up: hse,
+                confidence: SiteStructuralConfidence::ExperimentalOrdered,
+                membrane: SiteMembraneContext::Soluble,
+            },
+        );
+        assert!(
+            w > prev_h_w && w < 1.0,
+            "w_MPNN must strictly increase with hse_up: hse={hse}, w={w}, prev={prev_h_w}"
+        );
+        prev_h_w = w;
+    }
+}
+
+#[test]
+fn rm153_adaptive_mpnn_weight_plddt_sentinels_tm_and_fail_closed() {
+    let deep_msa = MsaFusionContext::new_sanitized(300.0, 1.0);
+    let mut prev_c = -1.0_f32;
+    let mut prev_p_w = -1.0_f32;
+    for raw_q in 0u8..=255 {
+        let conf = SiteStructuralConfidence::PredictedPlddt(raw_q);
+        let c = conf.confidence_factor();
+        assert!(
+            (0.0..=1.0).contains(&c) && c.is_finite(),
+            "c_3D({raw_q})={c} out of [0, 1]"
+        );
+        let site = SiteFusionReliability {
+            hse_up: 18,
+            confidence: conf,
+            membrane: SiteMembraneContext::Soluble,
+        };
+        let w = adaptive_mpnn_weight(deep_msa, site);
+        if raw_q == 0 || raw_q > 100 {
+            assert_eq!(c, 0.0, "raw_q={raw_q} must fail closed to c_3D = 0.0");
+            assert_eq!(w, 0.0, "raw_q={raw_q} must fail closed to w_MPNN = 0.0");
+        } else {
+            assert!(
+                c > prev_c && w > prev_p_w,
+                "c_3D and w_MPNN must strictly increase on pLDDT 0..=100 at q={raw_q}"
+            );
+            prev_c = c;
+            prev_p_w = w;
+        }
+    }
+    assert_eq!(
+        SiteStructuralConfidence::PredictedPlddt(100).confidence_factor(),
+        1.0
+    );
+
+    // TM bilayer down-weight under deep MSA, converging to 1.0 at eff_neff == 0.
+    let tm_site = SiteFusionReliability {
+        hse_up: 16,
+        confidence: SiteStructuralConfidence::ExperimentalOrdered,
+        membrane: SiteMembraneContext::TransmembraneHelix,
+    };
+    let sol_site = SiteFusionReliability {
+        membrane: SiteMembraneContext::Soluble,
+        ..tm_site
+    };
+    assert!(
+        adaptive_mpnn_weight(deep_msa, tm_site) < adaptive_mpnn_weight(deep_msa, sol_site) * 0.75
+    );
+    assert_eq!(adaptive_mpnn_weight(MsaFusionContext::ZERO, tm_site), 1.0);
+
+    // Simultaneous zero reliability & non-finite inputs fail closed.
+    let zero_plddt = SiteFusionReliability {
+        hse_up: 18,
+        confidence: SiteStructuralConfidence::PredictedPlddt(0),
+        membrane: SiteMembraneContext::Soluble,
+    };
+    let sentinel_plddt = SiteFusionReliability {
+        confidence: SiteStructuralConfidence::PredictedPlddt(255),
+        ..zero_plddt
+    };
+    assert_eq!(
+        adaptive_mpnn_weight(MsaFusionContext::ZERO, zero_plddt),
+        0.0
+    );
+    assert_eq!(
+        adaptive_mpnn_weight(MsaFusionContext::ZERO, sentinel_plddt),
+        0.0
+    );
+    assert_eq!(
+        adaptive_mpnn_weight(
+            MsaFusionContext {
+                eff_neff: f32::NAN,
+                wt_id_frac: f32::INFINITY,
+            },
+            sol_site
+        ),
+        1.0
+    );
+    assert_eq!(
+        adaptive_mpnn_weight(
+            MsaFusionContext {
+                eff_neff: -50.0,
+                wt_id_frac: -0.5,
+            },
+            zero_plddt
+        ),
+        0.0
+    );
+}
+
+fn build_rm153_synthetic_fixture(
+    n: usize,
+) -> (HoistedClusterEpistasisTable, Vec<Residue>, Vec<[f32; 20]>) {
+    let cid = ClusterId::new(902).expect("cid");
+    let centroid = vec![Residue::A; n];
+    let masks = vec![[SampledRowBitmask::default(); 21]; n];
+    let mut dms = vec![[0.0_f32; 20]; n];
+    let mut mpnn = vec![[0.0_f32; 20]; n];
+    for i in 0..n {
+        for a in 0..20 {
+            if a != Residue::A.as_usize() {
+                dms[i][a] = -0.25 * (a as f32) - 0.1 * (i as f32);
+                mpnn[i][a] = -0.18 * (((a * 5 + i * 3) % 19) + 1) as f32;
+            }
+        }
+    }
+    let table = HoistedClusterEpistasisTable::from_input(HoistedEpistasisBuildInput {
+        centroid_residues: centroid.clone(),
+        sampled_rows: 120,
+        effective_neff: 120.0,
+        col_residue_masks: masks,
+        dms_delta_e: dms,
+        ultraconserved_flags: vec![false; n],
+        dominant_residues: centroid.clone(),
+        epistasis_report: ColumnEpistasisReport {
+            cluster_id: cid,
+            evaluated_seqs: 120,
+            active_columns: u16::try_from(n).expect("n fits u16"),
+            coordinate_frame: EpistasisCoordinateFrame::Centroid,
+            top_couplings: Vec::new(),
+        },
+        apc_init: ApcMiInitMode::ComputeIfDeep,
+    });
+    (table, centroid, mpnn)
+}
+
+#[test]
+fn rm153_weighted_welford_zero_guard_and_scale_invariance() {
+    let n = 12usize;
+    let (table, centroid, mpnn) = build_rm153_synthetic_fixture(n);
+    let mapping: Vec<Option<usize>> = (0..n).map(Some).collect();
+
+    // 1. Leading pLDDT == 0 N-terminal tail + folded core must NOT poison weighted Welford with NaN.
+    let mut rel_leading_zero = vec![
+        SiteFusionReliability {
+            hse_up: 4,
+            confidence: SiteStructuralConfidence::PredictedPlddt(0),
+            membrane: SiteMembraneContext::Soluble,
+        };
+        n
+    ];
+    for slot in &mut rel_leading_zero[4..] {
+        *slot = SiteFusionReliability {
+            hse_up: 18,
+            confidence: SiteStructuralConfidence::PredictedPlddt(92),
+            membrane: SiteMembraneContext::Soluble,
+        };
+    }
+    let scale_tail = MpnnEnsembleScale::compute_from_input(&MpnnScaleInput {
+        table: &table,
+        ref_residues: &centroid,
+        ref_to_col: &mapping,
+        ref_to_mpnn_atom: &mapping,
+        mpnn_ddg_nats: &mpnn,
+        atom_reliability: Some(&rel_leading_zero),
+    })
+    .expect("leading zero-pLDDT tail must not NaN-poison calibration");
+    assert!(scale_tail.alpha.is_finite() && scale_tail.alpha > 0.0);
+    assert_eq!(scale_tail.shared_pairs, 8 * 19);
+
+    // 2. Single positive-confidence residue (pLDDT=50) + zero-weight residues must abstain (`None`).
+    let mut rel_single_site = vec![
+        SiteFusionReliability {
+            hse_up: 4,
+            confidence: SiteStructuralConfidence::PredictedPlddt(0),
+            membrane: SiteMembraneContext::Soluble,
+        };
+        n
+    ];
+    rel_single_site[5].confidence = SiteStructuralConfidence::PredictedPlddt(50);
+    assert!(
+        MpnnEnsembleScale::compute_from_input(&MpnnScaleInput {
+            table: &table,
+            ref_residues: &centroid,
+            ref_to_col: &mapping,
+            ref_to_mpnn_atom: &mapping,
+            mpnn_ddg_nats: &mpnn,
+            atom_reliability: Some(&rel_single_site),
+        })
+        .is_none()
+    );
+
+    // 3. Exact scale invariance under positive rescaling k * mpnn.
+    let k = 3.75_f32;
+    let mpnn_scaled: Vec<[f32; 20]> = mpnn
+        .iter()
+        .map(|row| core::array::from_fn(|j| row[j] * k))
+        .collect();
+    let scale_k = MpnnEnsembleScale::compute_from_input(&MpnnScaleInput {
+        table: &table,
+        ref_residues: &centroid,
+        ref_to_col: &mapping,
+        ref_to_mpnn_atom: &mapping,
+        mpnn_ddg_nats: &mpnn_scaled,
+        atom_reliability: Some(&rel_leading_zero),
+    })
+    .expect("rescaled scale");
+    assert!((scale_k.alpha * k - scale_tail.alpha).abs() < 1e-5);
+}
+
+fn build_rm153_leading_zero_reliability(n: usize) -> Vec<SiteFusionReliability> {
+    let mut rel = vec![
+        SiteFusionReliability {
+            hse_up: 4,
+            confidence: SiteStructuralConfidence::PredictedPlddt(0),
+            membrane: SiteMembraneContext::Soluble,
+        };
+        n
+    ];
+    for slot in &mut rel[4..] {
+        *slot = SiteFusionReliability {
+            hse_up: 18,
+            confidence: SiteStructuralConfidence::PredictedPlddt(92),
+            membrane: SiteMembraneContext::Soluble,
+        };
+    }
+    rel
+}
+
+#[test]
+fn rm153_cross_surface_single_mutation_parity() {
+    let n = 12usize;
+    let (table, centroid, mpnn) = build_rm153_synthetic_fixture(n);
+    let mapping: Vec<Option<usize>> = (0..n).map(Some).collect();
+    let rel = build_rm153_leading_zero_reliability(n);
+    let scale = MpnnEnsembleScale::compute_from_input(&MpnnScaleInput {
+        table: &table,
+        ref_residues: &centroid,
+        ref_to_col: &mapping,
+        ref_to_mpnn_atom: &mapping,
+        mpnn_ddg_nats: &mpnn,
+        atom_reliability: Some(&rel),
+    })
+    .expect("valid scale");
+
+    let pos0 = 6usize;
+    let pos1 = u16::try_from(pos0 + 1).expect("pos1 fits u16");
+    let alt = Residue::W;
+    let mut query = centroid.clone();
+    query[pos0] = alt;
+    let wt_ctx = table.prepare_wt_epistasis_context(&centroid);
+    let (raw_indep, raw_epi) = table.site_delta_e_parts(pos0, alt);
+    let (wt_indep, wt_epi) = table.site_delta_e_parts(pos0, centroid[pos0]);
+    let (c_ind, c_epi) = scale.combine_single_site(
+        raw_indep - wt_indep,
+        raw_epi - wt_epi,
+        Some(mpnn[pos0][alt.as_usize()]),
+        Some(rel[pos0]),
+        table.column_conservation(pos0),
+    );
+    let (wt_d_ind, wt_d_epi, _) = scale.combine_wt_delta_mutations(
+        &WtDeltaMpnnInput {
+            table: &table,
+            wt_ctx: &wt_ctx,
+            wt_residues: &centroid,
+            ref_to_mpnn_atom: &mapping,
+            mpnn_ddg_nats: &mpnn,
+            atom_reliability: Some(&rel),
+        },
+        &[(pos0, alt)],
+    );
+    let msa_sum = table.evaluate_construct_relative_to_parent_glocal(&query, &centroid);
+    let fit_ens = apply_msa_plus_mpnn_to_construct_fitness(&MsaMpnnConstructInput {
+        table: &table,
+        scale,
+        msa_summary: &msa_sum,
+        query_residues: &query,
+        ref_residues: &centroid,
+        ref_to_col: &mapping,
+        ref_to_mpnn_atom: &mapping,
+        mpnn_ddg_nats: &mpnn,
+        atom_reliability: Some(&rel),
+    });
+    let batch_ctx = BatchMpnnContext {
+        scale,
+        col_to_mpnn_atom: &mapping,
+        ddg_log_odds: &mpnn,
+        atom_reliability: Some(&rel),
+    };
+    let at_col: Vec<Option<Residue>> = query.iter().copied().map(Some).collect();
+    let (b_ind, b_epi, _) = table.adjust_batch_scores_with_mpnn(
+        &at_col,
+        msa_sum.delta_e_indep,
+        msa_sum.delta_e_epistatic,
+        batch_ctx,
+    );
+    let dms_rep = table
+        .scan_windowed_dms_with_options(Some(&centroid), pos1, pos1, 20, None, Some(batch_ctx))
+        .expect("dms window");
+    let dms_entry = dms_rep
+        .top_single_mutants
+        .iter()
+        .find(|e| e.mut_aa == 'W')
+        .expect("W entry in DMS window");
+    let expected = c_ind + c_epi;
+    assert!(((wt_d_ind + wt_d_epi) - expected).abs() < 1e-5);
+    assert!((fit_ens.delta_e_total - expected).abs() < 1e-5);
+    assert!(((b_ind + b_epi) - expected).abs() < 1e-5);
+    assert!((dms_entry.composite_score - expected).abs() < 1e-5);
+}
+
+#[test]
+fn rm153_unmapped_msa_column_fail_closed() {
+    let n = 12usize;
+    let (table, centroid, mpnn) = build_rm153_synthetic_fixture(n);
+    let mapping: Vec<Option<usize>> = (0..n).map(Some).collect();
+    let rel = build_rm153_leading_zero_reliability(n);
+    let scale = MpnnEnsembleScale::compute_from_input(&MpnnScaleInput {
+        table: &table,
+        ref_residues: &centroid,
+        ref_to_col: &mapping,
+        ref_to_mpnn_atom: &mapping,
+        mpnn_ddg_nats: &mpnn,
+        atom_reliability: Some(&rel),
+    })
+    .expect("valid scale");
+
+    let mut ext_wt = vec![Residue::A; n + 2];
+    ext_wt[0] = Residue::M;
+    let ext_ctx = table.prepare_wt_epistasis_context(&ext_wt);
+    let u_pos = (0..ext_wt.len())
+        .find(|&p| ext_ctx.construct_pos_to_col(p).is_none())
+        .expect("at least one unmapped prefix/suffix position");
+    let mut ext_to_atom = vec![None; ext_wt.len()];
+    ext_to_atom[u_pos] = Some(0); // pLDDT == 0
+    let (zero_i, zero_e, _) = scale.combine_wt_delta_mutations(
+        &WtDeltaMpnnInput {
+            table: &table,
+            wt_ctx: &ext_ctx,
+            wt_residues: &ext_wt,
+            ref_to_mpnn_atom: &ext_to_atom,
+            mpnn_ddg_nats: &mpnn,
+            atom_reliability: Some(&rel),
+        },
+        &[(u_pos, Residue::W)],
+    );
+    assert_eq!(zero_i, 0.0);
+    assert_eq!(zero_e, 0.0);
+
+    ext_to_atom[u_pos] = Some(6); // pLDDT == 92
+    let (fold_i, fold_e, _) = scale.combine_wt_delta_mutations(
+        &WtDeltaMpnnInput {
+            table: &table,
+            wt_ctx: &ext_ctx,
+            wt_residues: &ext_wt,
+            ref_to_mpnn_atom: &ext_to_atom,
+            mpnn_ddg_nats: &mpnn,
+            atom_reliability: Some(&rel),
+        },
+        &[(u_pos, Residue::W)],
+    );
+    assert!((fold_i - scale.alpha * mpnn[6][Residue::W.as_usize()]).abs() < 1e-5);
+    assert_eq!(fold_e, 0.0);
+}
+
+#[test]
+fn rm153_conservation_partition_protects_exposed_hotspots_and_fails_closed_shallow() {
+    let deep_msa = MsaFusionContext::new_sanitized(400.0, 1.0);
+    let shallow_msa = MsaFusionContext::new_sanitized(2.0, 1.0);
+    let exposed = SiteFusionReliability {
+        hse_up: 3,
+        confidence: SiteStructuralConfidence::ExperimentalOrdered,
+        membrane: SiteMembraneContext::Soluble,
+    };
+
+    // 1. On an exposed site under deep MSA, increasing Shannon conservation strictly raises
+    //    RSALOR MSA retention and strictly lowers single-chain MPNN weight.
+    let mut prev_rho = -1.0_f32;
+    let mut prev_w = 2.0_f32;
+    for step in 0..=10 {
+        let cons = (step as f32) * 0.1;
+        let rho = exposed.rsalor_msa_scale(deep_msa, cons);
+        let w = adaptive_mpnn_weight_with_conservation(deep_msa, exposed, cons);
+        assert!(rho > prev_rho && rho <= 1.0);
+        assert!(w < prev_w && w >= 0.0);
+        prev_rho = rho;
+        prev_w = w;
+    }
+
+    // 2. Under shallow MSA (eff_neff = 2), high column conservation cannot override shallow depth.
+    let w_shallow_var = adaptive_mpnn_weight_with_conservation(shallow_msa, exposed, 0.0);
+    let w_shallow_cons = adaptive_mpnn_weight_with_conservation(shallow_msa, exposed, 1.0);
+    assert!(w_shallow_cons > 0.80 && (w_shallow_var - w_shallow_cons).abs() < 0.05);
+
+    // 3. Non-finite/negative conservation fails closed identically to 0.0; sentinel pLDDT keeps rho == 1.0.
+    assert_eq!(
+        exposed.rsalor_msa_scale(deep_msa, f32::NAN),
+        exposed.rsalor_msa_scale(deep_msa, 0.0)
+    );
+    assert_eq!(
+        exposed.rsalor_msa_scale(deep_msa, -0.5),
+        exposed.rsalor_msa_scale(deep_msa, 0.0)
+    );
+    let sentinel = SiteFusionReliability {
+        confidence: SiteStructuralConfidence::PredictedPlddt(255),
+        ..exposed
+    };
+    assert_eq!(sentinel.rsalor_msa_scale(deep_msa, 0.0), 1.0);
+
+    // 4. HoistedClusterEpistasisTable::column_conservation boundary values (0 obs, monomorphic, uniform).
+    let (mut table, _, _) = build_rm153_synthetic_fixture(6);
+    assert_eq!(table.column_conservation(0), 0.0);
+    for r in 0..40 {
+        table.col_residue_masks[1][Residue::A.as_usize()].set(r);
+        table.col_residue_masks[1][NON_GAP_BITMASK_SLOT].set(r);
+        table.col_residue_masks[2][r % 20].set(r);
+        table.col_residue_masks[2][NON_GAP_BITMASK_SLOT].set(r);
+    }
+    assert!((table.column_conservation(1) - 1.0).abs() < 1e-6);
+    assert!(table.column_conservation(2) < 1e-5);
 }

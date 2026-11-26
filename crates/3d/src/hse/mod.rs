@@ -30,7 +30,9 @@ pub use self::cmm::{
     MetalCoordinationVerdict, MetalShellGeometrySummary, count_convergent_backbone_carbonyl_donors,
     evaluate_holo_metal_coordination,
 };
-pub use self::contacts::compute_long_range_ca_contact_mask;
+pub use self::contacts::{
+    build_site_fusion_reliability_track, compute_hse_up_counts, compute_long_range_ca_contact_mask,
+};
 pub use self::coord_mode::HseCoordinateMode;
 pub use self::cys_metal::{
     detect_3d_metal_and_disulfide_anchor_spans, detect_3d_metal_and_disulfide_anchor_spans_masked,
