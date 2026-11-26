@@ -511,12 +511,13 @@ fn test_wave5_mcp_unanchored_info_tier_opt_in_rescue_and_16_chain_budget() -> an
     let tmp = tempfile::tempdir()?;
     let (mut server, seq0) = build_wave4_mcp_server(tmp.path(), flz1)?;
 
-    // 1. Unanchored monomer (`fasta_query` without `cluster_id`) with catalytic D14->E substitution:
-    // Because no explicit reference parent was specified, clade divergence emits `info` (`error_count == 0`).
-    let mut unanchored_bytes = seq0.into_bytes();
+    // 1a. Unanchored single-point catalytic D14->E knockout (`98.3%` aligned-span ID, 1 sub,
+    //     non-vault-member, H_emp = 0.00, occ = 1.00, functional @kinase_dfg site): under
+    //     `INV-PR3-UNANCHORED-ACTIVE-SITE-4` (RW-2), escalates to `error_count == 1`.
+    let mut unanchored_bytes = seq0.clone().into_bytes();
     unanchored_bytes[13] = b'E';
     let unanchored_seq = String::from_utf8(unanchored_bytes)?;
-    let unanchored_fasta = format!(">unanchored_homolog [COFACTOR=Mg(2+)]\n{unanchored_seq}");
+    let unanchored_fasta = format!(">unanchored_mutant [COFACTOR=Mg(2+)]\n{unanchored_seq}");
     let raw_unanchored = server.handle_jsonrpc(JsonRpcRequest {
         jsonrpc: "2.0".to_owned(),
         id: json!(501),
@@ -531,9 +532,29 @@ fn test_wave5_mcp_unanchored_info_tier_opt_in_rescue_and_16_chain_budget() -> an
         "pvault_evaluate_construct",
         &json!({ "fasta_query": unanchored_fasta }),
     )?;
-    assert_eq!(unanchored_val["error_count"].as_u64(), Some(0));
-    assert!(unanchored_val["info_count"].as_u64().unwrap_or(0) >= 2);
+    assert_eq!(unanchored_val["error_count"].as_u64(), Some(1));
     assert_eq!(unanchored_val["cluster_id"].as_u64(), Some(0));
+
+    // 1b. Unanchored diverged natural homolog / pseudoenzyme (~78% aligned-span ID, >5 subs,
+    //     carrying D14->E): 3-part WT guard blocks escalation (`error_count == 0`, `info_count >= 2`).
+    let mut diverged_bytes = seq0.into_bytes();
+    diverged_bytes[13] = b'E';
+    for pos in [20, 23, 26, 29, 32, 35, 38, 41, 44, 47, 50, 53] {
+        diverged_bytes[pos] = if diverged_bytes[pos] == b'A' {
+            b'G'
+        } else {
+            b'A'
+        };
+    }
+    let diverged_seq = String::from_utf8(diverged_bytes)?;
+    let diverged_fasta = format!(">unanchored_homolog [COFACTOR=Mg(2+)]\n{diverged_seq}");
+    let diverged_val = server.call_tool(
+        "pvault_evaluate_construct",
+        &json!({ "fasta_query": diverged_fasta }),
+    )?;
+    assert_eq!(diverged_val["error_count"].as_u64(), Some(0));
+    assert!(diverged_val["info_count"].as_u64().unwrap_or(0) >= 2);
+    assert_eq!(diverged_val["cluster_id"].as_u64(), Some(0));
 
     // 2. 16-chain heterocomplex stays strictly below 16,384 B (`INV-5.1`) over JSON-RPC.
     let mut fasta_16 = String::new();

@@ -107,7 +107,7 @@ fn build_chain_diags_for_test(
         quaternary_interface_mask: FrameMaskRef::empty(),
         post_sp_cys_count: chain.cys_count,
         clade_outcome: &CladeEvalOutcome::NoCluster,
-        mpnn_3d_fitness_outcome: None,
+        fitness_outcome: &crate::chain_eval::FitnessEvalOutcome::NotApplicable,
         pross_outcome,
         serp_outcome,
         surface_cys_eval,

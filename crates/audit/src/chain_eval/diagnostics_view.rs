@@ -247,7 +247,7 @@ struct ChainEvoFinalizeMeta<'a> {
     clade_profile: Option<&'a CladeConservationProfile>,
     aligned_query_cols: Option<&'a [Option<CentroidCol0>]>,
     clade_outcome: &'a CladeEvalOutcome,
-    mpnn_3d_fitness_outcome: Option<&'a super::outcomes::FitnessEvalOutcome>,
+    fitness_outcome: &'a super::outcomes::FitnessEvalOutcome,
     pross_outcome: &'a RescueTrackOutcome<pvault_3d::ProssRescueMutationDto, ProssRescueAbstention>,
     serp_outcome: &'a RescueTrackOutcome<pvault_3d::SerpPatchDto, SerpRescueAbstention>,
     domain_completeness: DomainCompleteness,
@@ -1091,11 +1091,7 @@ fn build_initial_chain_viability_dto(
         },
         recommended_variants: Vec::new(),
         violations: parts.evo_3d.clade_outcome.violations().to_vec(),
-        construct_fitness: parts
-            .evo_3d
-            .resolved_fitness_outcome()
-            .and_then(super::outcomes::FitnessEvalOutcome::scored)
-            .cloned(),
+        construct_fitness: parts.evo_3d.resolved_fitness_outcome().scored().cloned(),
         surface_audit: parts.evo_3d.structural_model.surface_audit.take(),
         construct_rescue: materialize_construct_rescue_dto(
             &parts.evo_3d.pross_outcome,
@@ -1161,7 +1157,7 @@ pub(super) fn assemble_and_finalize_chain_viability(
         clade_profile: evo_3d.clade_profile.as_ref(),
         aligned_query_cols: evo_3d.aligned_query_cols.as_deref(),
         clade_outcome: &evo_3d.clade_outcome,
-        mpnn_3d_fitness_outcome: evo_3d.mpnn_3d_fitness_outcome.as_ref(),
+        fitness_outcome: &evo_3d.fitness_outcome,
         pross_outcome: &evo_3d.pross_outcome,
         serp_outcome: &evo_3d.serp_outcome,
         domain_completeness: model.domain_completeness,
@@ -2025,7 +2021,7 @@ fn build_mature_raw_chain_diagnostics(
             quaternary_interface_mask,
             post_sp_cys_count,
             clade_outcome: evo_meta.clade_outcome,
-            mpnn_3d_fitness_outcome: evo_meta.mpnn_3d_fitness_outcome,
+            fitness_outcome: evo_meta.fitness_outcome,
             pross_outcome: evo_meta.pross_outcome,
             serp_outcome: evo_meta.serp_outcome,
             surface_cys_eval: &surface_cys_eval,
@@ -2332,6 +2328,10 @@ fn emit_cropped_core_diagnostics(
         cropped_protein_sol_outcome,
     );
     let cropped_clade_outcome = ctx.evo_meta.clade_outcome.for_cropped_span(ctx.rec_span);
+    let cropped_fitness_outcome = ctx
+        .evo_meta
+        .fitness_outcome
+        .for_cropped_span_with_clade(ctx.rec_span, &cropped_clade_outcome);
     let cropped_surface_cys_eval = SurfaceCysEval::from_surface_audit_with_coverage(
         cropped_view.surface_audit.as_ref(),
         ctx.query.intent,
@@ -2362,7 +2362,7 @@ fn emit_cropped_core_diagnostics(
             quaternary_interface_mask: FrameMaskRef::empty(),
             post_sp_cys_count: post_sp_cys,
             clade_outcome: &cropped_clade_outcome,
-            mpnn_3d_fitness_outcome: ctx.evo_meta.mpnn_3d_fitness_outcome,
+            fitness_outcome: &cropped_fitness_outcome,
             pross_outcome: ctx.evo_meta.pross_outcome,
             serp_outcome: ctx.evo_meta.serp_outcome,
             surface_cys_eval: &cropped_surface_cys_eval,
@@ -2699,6 +2699,7 @@ mod wave3b_dssp_boundary_tests {
             seeded_unique_member_sid: None,
             spine,
             is_multi_copy_expressed_class: false,
+            explicit_parent: None,
         }
     }
 
@@ -3069,7 +3070,7 @@ mod wave3b_dssp_boundary_tests {
             clade_profile: None,
             aligned_query_cols: None,
             clade_outcome,
-            mpnn_3d_fitness_outcome: None,
+            fitness_outcome: &crate::chain_eval::FitnessEvalOutcome::NotApplicable,
             pross_outcome,
             serp_outcome,
             domain_completeness: DomainCompleteness::NotApplicable,

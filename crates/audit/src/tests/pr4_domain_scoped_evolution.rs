@@ -386,18 +386,6 @@ fn rw12_small_tag_mat_s0_offset_and_bifurcated_fusion_rebasing() {
     let mut evo_3d = crate::chain_eval::ChainEvolutionaryAnd3dExtras {
         clade_outcome: CladeEvalOutcome::Evaluated {
             violations: Vec::new(),
-            fitness: FitnessEvalOutcome::scored_with_aligned_cols(
-                ConstructFitnessSummary {
-                    fitness_scope: Some(FitnessScope::DomainScoped {
-                        scored_span: cspan(56, 121),
-                        cargo_coverage_pct: 54.5,
-                    }),
-                    unscored_out_of_domain_positions: vec![cpos(5)],
-                    ..ConstructFitnessSummary::default()
-                },
-                ReferenceAnchor::ExplicitClusterCentroid { centroid_acc: None },
-                66,
-            ),
             cluster_homologs: 20,
             aligned_homologs: 20,
             aligned_neff: 12.0,
@@ -405,12 +393,24 @@ fn rw12_small_tag_mat_s0_offset_and_bifurcated_fusion_rebasing() {
             aligned_span: Some(cspan(56, 121)),
             unaudited_segments: Vec::new(),
         },
+        fitness_outcome: FitnessEvalOutcome::scored_with_aligned_cols(
+            ConstructFitnessSummary {
+                fitness_scope: Some(FitnessScope::DomainScoped {
+                    scored_span: cspan(56, 121),
+                    cargo_coverage_pct: 54.5,
+                }),
+                unscored_out_of_domain_positions: vec![cpos(5)],
+                ..ConstructFitnessSummary::default()
+            },
+            ReferenceAnchor::ExplicitClusterCentroid { centroid_acc: None },
+            66,
+        ),
         ..Default::default()
     };
     frame.rebase_evo_3d(&mut evo_3d);
     let rebased = evo_3d
         .resolved_fitness_outcome()
-        .and_then(FitnessEvalOutcome::scored)
+        .scored()
         .expect("rebased fitness");
     assert_eq!(
         rebased.fitness_scope,

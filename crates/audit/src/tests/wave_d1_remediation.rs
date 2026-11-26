@@ -496,7 +496,7 @@ fn d1_8_auto_cropped_core_with_cap_defect_omits_self_contradictory_warning_and_f
         quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
         post_sp_cys_count: 6,
         clade_outcome: &super::super::chain_eval::CladeEvalOutcome::NoCluster,
-        mpnn_3d_fitness_outcome: None,
+        fitness_outcome: &crate::chain_eval::FitnessEvalOutcome::NotApplicable,
         pross_outcome: &super::super::chain_eval::RescueTrackOutcome::NotRequested,
         serp_outcome: &super::super::chain_eval::RescueTrackOutcome::NotRequested,
         surface_cys_eval: &super::super::chain_eval::SurfaceCysEval::Skipped,

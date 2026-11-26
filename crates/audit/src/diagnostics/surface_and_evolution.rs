@@ -780,7 +780,7 @@ pub(crate) struct EvolutionaryDiagnosticsCtx<'a> {
     pub(crate) mature_post_sp_gravy: Option<f32>,
     pub(crate) surface_cys_eval: &'a SurfaceCysEval,
     pub(crate) clade_outcome: &'a CladeEvalOutcome,
-    pub(crate) mpnn_3d_fitness_outcome: Option<&'a FitnessEvalOutcome>,
+    pub(crate) fitness_outcome: &'a FitnessEvalOutcome,
     pub(crate) domain_completeness: DomainCompleteness,
     pub(crate) pross_outcome:
         &'a RescueTrackOutcome<pvault_3d::ProssRescueMutationDto, ProssRescueAbstention>,
@@ -821,6 +821,26 @@ fn cmp_violation_priority(
         })
 }
 
+fn format_clade_violation_subject(
+    total: usize,
+    sub_count: usize,
+    del_count: usize,
+    min_tier: ViolationSeverityTier,
+) -> String {
+    if min_tier == ViolationSeverityTier::CladeDivergenceInfo {
+        return format!("{total} clade-divergent conserved column position(s)");
+    }
+    if del_count > 0 && sub_count == 0 {
+        format!("{total} conserved clade column deletion(s)")
+    } else if sub_count > 0 && del_count == 0 {
+        format!("{total} conserved clade column substitution(s)")
+    } else {
+        format!(
+            "{total} conserved clade column violation(s) ({sub_count} substitution(s), {del_count} deletion(s))"
+        )
+    }
+}
+
 fn append_clade_violations_diagnostic(
     chain: &ChainViabilityDto,
     violations: &[ConstructColumnViolationDto],
@@ -837,24 +857,37 @@ fn append_clade_violations_diagnostic(
         .query_pos_1based
         .or_else(|| (chain.seq_len > 0).then(|| ConstructPos1::new(1)).flatten())
         .and_then(|pos| ConstructSpan1::try_new(pos, pos));
-    let (sev, code, noun, rem) = match min_tier {
+    let mut sub_count = 0usize;
+    let mut del_count = 0usize;
+    for v in violations {
+        match v.defect_kind {
+            ConstructDefectKind::Substituted => sub_count += 1,
+            ConstructDefectKind::Deleted => del_count += 1,
+        }
+    }
+    let subject = format_clade_violation_subject(violations.len(), sub_count, del_count, min_tier);
+    let (sev, code, rem) = match min_tier {
         ViolationSeverityTier::UltraconservedError => (
             ConstructDiagnosticSeverity::Error,
             AuditDiagnosticCode::UltraconservedViolation,
-            "conserved clade column violation(s)",
-            "Restore wild-type clade consensus residue(s) at ultraconserved / active-site / cofactor-contact positions or repair internal conserved domain deletion.",
+            "Restore wild-type clade consensus residue(s) at ultraconserved / active-site / cofactor-contact positions or repair internal conserved domain deletion (pass --parent for full parent-anchored ΔE scoring).",
         ),
-        ViolationSeverityTier::ConservativeWarning => (
-            ConstructDiagnosticSeverity::Warning,
-            AuditDiagnosticCode::ConservedColumnViolation,
-            "conserved clade column substitution(s)",
-            "Inspect conservative or moderate-entropy clade substitutions against the reference parent if consensus stability is required.",
-        ),
+        ViolationSeverityTier::ConservativeWarning => {
+            let warning_rem = if del_count > 0 && sub_count == 0 {
+                "Inspect conserved clade column deletion(s) against the reference parent if structural stability is required."
+            } else {
+                "Inspect conservative or moderate-entropy clade substitutions/deletions against the reference parent if consensus stability is required."
+            };
+            (
+                ConstructDiagnosticSeverity::Warning,
+                AuditDiagnosticCode::ConservedColumnViolation,
+                warning_rem,
+            )
+        }
         ViolationSeverityTier::CladeDivergenceInfo => (
             ConstructDiagnosticSeverity::Info,
             AuditDiagnosticCode::ConservedCladeDivergenceInfo,
-            "clade-divergent conserved column position(s)",
-            "Natural ortholog divergence relative to auto-matched homolog cluster consensus; pass an explicit reference cluster if auditing engineered point mutants.",
+            "Natural ortholog divergence relative to auto-matched homolog cluster consensus; pass an explicit reference parent (--parent) or cluster (--cluster-id) if auditing engineered point mutants.",
         ),
     };
     let detail = format_top_violation_detail(top_v, violations.len());
@@ -865,7 +898,7 @@ fn append_clade_violations_diagnostic(
             ConstructDiagnosticCategory::EvolutionaryEpistasis,
             span,
             code,
-            format!("{} {noun} detected ({detail}).", violations.len()),
+            format!("{subject} detected ({detail})."),
         )
         .with_remediation(rem),
     );
@@ -884,7 +917,6 @@ fn append_shallow_clade_diagnostics(
     chain: &ChainViabilityDto,
     vault_name: Option<&str>,
     info: ShallowCladeDiagInfo,
-    suppress_fitness_skip: bool,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
     let retry_suffix = if is_uniref30_vault(vault_name) {
@@ -925,15 +957,6 @@ fn append_shallow_clade_diagnostics(
         AuditDiagnosticCode::CladeConservationSkipped,
         msg,
     ));
-    if !suppress_fitness_skip {
-        append_shallow_clade_fitness_skipped(
-            chain,
-            info.aligned_neff,
-            info.aligned_pct_id,
-            info.reason,
-            out,
-        );
-    }
 }
 
 fn append_no_cluster_diagnostic(
@@ -970,13 +993,13 @@ fn append_no_cluster_diagnostic(
 fn append_evaluated_clade_diagnostics(
     chain: &ChainViabilityDto,
     violations: &[ConstructColumnViolationDto],
-    fitness: &FitnessEvalOutcome,
     aligned_span: Option<ConstructSpan1>,
     unaudited_segments: &[ConstructSpan1],
     ctx: &EvolutionaryDiagnosticsCtx<'_>,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
     let cat = ConstructDiagnosticCategory::EvolutionaryEpistasis;
+    let fitness = ctx.fitness_outcome;
     let fitness_destabilizing = matches!(
         fitness,
         FitnessEvalOutcome::Scored {
@@ -1034,13 +1057,6 @@ fn append_evaluated_clade_diagnostics(
             ),
         );
     }
-    append_fitness_outcome_diagnostic(
-        chain,
-        fitness,
-        ctx.has_batch_construct_seqs,
-        ctx.has_dms_span,
-        out,
-    );
 }
 
 pub(super) fn append_chain_evolutionary_diagnostics(
@@ -1052,7 +1068,6 @@ pub(super) fn append_chain_evolutionary_diagnostics(
     match ctx.clade_outcome {
         CladeEvalOutcome::Evaluated {
             violations,
-            fitness,
             aligned_span,
             unaudited_segments,
             ..
@@ -1060,7 +1075,6 @@ pub(super) fn append_chain_evolutionary_diagnostics(
             append_evaluated_clade_diagnostics(
                 chain,
                 violations,
-                fitness,
                 *aligned_span,
                 unaudited_segments,
                 ctx,
@@ -1100,7 +1114,6 @@ pub(super) fn append_chain_evolutionary_diagnostics(
                     aligned_pct_id: *aligned_pct_id,
                     reason: *reason,
                 },
-                ctx.mpnn_3d_fitness_outcome.is_some(),
                 out,
             );
         }
@@ -1123,21 +1136,37 @@ pub(super) fn append_chain_evolutionary_diagnostics(
             append_no_cluster_diagnostic(chain, ctx.execution_mode, out);
         }
     }
-    if !matches!(
-        ctx.clade_outcome,
-        CladeEvalOutcome::Evaluated { .. } | CladeEvalOutcome::EmptyWhereFilter
-    ) && let Some(mpnn_fit) = ctx.mpnn_3d_fitness_outcome
+    if !matches!(ctx.clade_outcome, CladeEvalOutcome::EmptyWhereFilter) {
+        append_chain_fitness_track(chain, ctx, out);
+    }
+    append_rescue_track_diagnostics(chain, ctx, out);
+    append_backup_ortholog_diagnostic(chain, ctx, out);
+}
+
+fn append_chain_fitness_track(
+    chain: &ChainViabilityDto,
+    ctx: &EvolutionaryDiagnosticsCtx<'_>,
+    out: &mut Vec<ConstructDiagnosticItemDto>,
+) {
+    if matches!(ctx.fitness_outcome, FitnessEvalOutcome::NotApplicable)
+        && let CladeEvalOutcome::ShallowClade {
+            aligned_neff,
+            aligned_pct_id,
+            reason,
+            ..
+        } = ctx.clade_outcome
     {
+        append_shallow_clade_fitness_skipped(chain, *aligned_neff, *aligned_pct_id, *reason, out);
+    } else {
         append_fitness_outcome_diagnostic(
             chain,
-            mpnn_fit,
+            ctx.fitness_outcome,
+            ctx.clade_outcome.has_confirmed_active_site_defect(),
             ctx.has_batch_construct_seqs,
             ctx.has_dms_span,
             out,
         );
     }
-    append_rescue_track_diagnostics(chain, ctx, out);
-    append_backup_ortholog_diagnostic(chain, ctx, out);
 }
 
 /// Returns `true` when `vault_name` already targets `uniref30_2601` (ignoring whitespace,
@@ -1230,10 +1259,33 @@ fn append_destabilizing_fitness_warning(
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
     let ref_label = reference.format_score_reference_label();
-    let anchor_prefix = if reference.is_parent_anchored() {
-        "Parent-anchored"
+    let is_mpnn_3d_only = summary.fitness_source
+        == Some(pvault_core::epistasis::FitnessSource::Mpnn3dOnly)
+        || reference.is_structure_template();
+    let (anchor_prefix, method_label, citation, remediation) = if is_mpnn_3d_only {
+        let prefix = if reference.is_parent_anchored() {
+            "Parent-anchored"
+        } else {
+            "Template-referenced"
+        };
+        (
+            prefix,
+            "3D structural fitness",
+            "Dauparas et al., 2022; ProteinMPNN",
+            "Revert strongly negative 3D structural substitutions at buried core or active-site positions (inspect violations[] or run windowed in-silico DMS to identify stabilizing reversions).",
+        )
     } else {
-        "Clade-referenced"
+        let prefix = if reference.is_parent_anchored() {
+            "Parent-anchored"
+        } else {
+            "Clade-referenced"
+        };
+        (
+            prefix,
+            "evolutionary fitness",
+            "Hopf et al., 2017",
+            "Revert strongly negative evolutionary substitutions at ultraconserved or buried 3D core sites (inspect violations[] or run windowed in-silico DMS to identify stabilizing reversions).",
+        )
     };
     let score_clause = if summary.delta_e_total.is_finite() && summary.delta_e_total < -1.0 {
         format!("ΔE = {:+.2} < -1.00", summary.delta_e_total)
@@ -1252,19 +1304,18 @@ fn append_destabilizing_fitness_warning(
             None,
             AuditDiagnosticCode::EvolutionaryFitnessDestabilizing,
             format!(
-                "{anchor_prefix} evolutionary fitness is destabilizing ({score_clause}{scope_clause}, {} mutated position(s) vs. {ref_label} at {:.1}% identity; Hopf et al., 2017).",
+                "{anchor_prefix} {method_label} is destabilizing ({score_clause}{scope_clause}, {} mutated position(s) vs. {ref_label} at {:.1}% identity; {citation}).",
                 summary.mutated_positions, summary.reference_pct_id
             ),
         )
-        .with_remediation(
-            "Revert strongly negative evolutionary substitutions at ultraconserved or buried 3D core sites (inspect violations[] or run windowed in-silico DMS to identify stabilizing reversions).",
-        ),
+        .with_remediation(remediation),
     );
 }
 
 fn append_fitness_outcome_diagnostic(
     chain: &ChainViabilityDto,
     fitness: &FitnessEvalOutcome,
+    has_confirmed_active_site_defect: bool,
     has_batch_construct_seqs: bool,
     has_dms_span: bool,
     out: &mut Vec<ConstructDiagnosticItemDto>,
@@ -1282,14 +1333,12 @@ fn append_fitness_outcome_diagnostic(
             }
         }
         FitnessEvalOutcome::NotApplicable => {}
-        FitnessEvalOutcome::AbstainedShallowClade { neff } => {
-            append_shallow_clade_fitness_skipped(
-                chain,
-                *neff,
-                0.0,
-                ShallowCladeReason::SingletonOrLowNeff,
-                out,
-            );
+        FitnessEvalOutcome::AbstainedShallowClade {
+            neff,
+            aligned_pct_id,
+            reason,
+        } => {
+            append_shallow_clade_fitness_skipped(chain, *neff, *aligned_pct_id, *reason, out);
         }
         FitnessEvalOutcome::AbstainedLowIdentity {
             aligned_pct_id,
@@ -1311,7 +1360,7 @@ fn append_fitness_outcome_diagnostic(
             aligned_cov_pct,
             reference,
         } => {
-            let centroid_label = reference.format_coverage_centroid_label();
+            let ref_label = reference.format_coverage_centroid_label();
             out.push(ConstructDiagnosticItemDto::for_chain(
                 chain,
                 ConstructDiagnosticSeverity::Skipped,
@@ -1319,7 +1368,7 @@ fn append_fitness_outcome_diagnostic(
                 None,
                 AuditDiagnosticCode::EpistasisFitnessSkipped,
                 format!(
-                    "Mutational ΔE fitness scoring abstained: aligned mature-cargo coverage to {centroid_label} is {aligned_cov_pct:.1}% (< 75.0% mature-cargo coverage threshold; partial-domain or chimera alignments are not scored as whole-construct ΔE)."
+                    "Mutational ΔE fitness scoring abstained: aligned mature-cargo coverage to {ref_label} is {aligned_cov_pct:.1}% (< 75.0% mature-cargo coverage threshold; partial-domain or chimera alignments are not scored as whole-construct ΔE)."
                 ),
             ));
         }
@@ -1333,18 +1382,27 @@ fn append_fitness_outcome_diagnostic(
             } else {
                 format!("differs from auto-matched {ref_label} ({aligned_pct_id:.1}% identity)")
             };
-            let mut hint_opts: Vec<&'static str> = vec!["--cluster-id", "--family"];
+            let mut hint_opts: Vec<&'static str> = vec!["--parent", "--cluster-id", "--family"];
             if !has_batch_construct_seqs {
                 hint_opts.push("construct_seqs");
             }
             if !has_dms_span {
                 hint_opts.push("scan_mutagenesis_span");
             }
-            let hint_list = if hint_opts.len() == 2 {
-                format!("{} or {}", hint_opts[0], hint_opts[1])
+            let last = hint_opts.pop().unwrap_or("--family");
+            let hint_list = format!("{}, or {last}", hint_opts.join(", "));
+            let msg = if reference.is_structure_template() {
+                format!(
+                    "3D structural ΔE fitness scoring (Dauparas et al., 2022; ProteinMPNN) abstained: unanchored query {relation}; template differences are not scored as engineered mutations unless an explicit reference parent is supplied (use {hint_list})."
+                )
+            } else if has_confirmed_active_site_defect {
+                format!(
+                    "Mutational ΔE fitness scoring abstained: unanchored query {relation}; confirmed active-site or cofactor-contact violation(s) are reported separately above, while full mutational ΔE requires an explicit reference parent or cluster (use {hint_list})."
+                )
             } else {
-                let last = hint_opts.pop().unwrap_or("--family");
-                format!("{}, or {last}", hint_opts.join(", "))
+                format!(
+                    "Mutational ΔE fitness scoring abstained: unanchored query {relation} without confirmed active-site or buried-core defect; raw ortholog-to-centroid ΔE is omitted unless an explicit reference parent or cluster is supplied (use {hint_list})."
+                )
             };
             out.push(ConstructDiagnosticItemDto::for_chain(
                 chain,
@@ -1352,9 +1410,7 @@ fn append_fitness_outcome_diagnostic(
                 cat,
                 None,
                 AuditDiagnosticCode::EpistasisFitnessSkipped,
-                format!(
-                    "Mutational ΔE fitness scoring abstained: unanchored query {relation} without confirmed active-site or buried-core defect; raw ortholog-to-centroid ΔE is omitted unless an explicit reference cluster/parent is supplied (use {hint_list})."
-                ),
+                msg,
             ));
         }
     }

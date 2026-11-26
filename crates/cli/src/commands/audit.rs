@@ -84,17 +84,24 @@ pub(super) fn build_cli_audit_report_and_json(
         batch_seqs.is_some() || dms_span.is_some(),
         explicit_cid.is_some(),
     );
+    let parent_opt = args
+        .parent
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let include_epistasis = pvault_audit::ConstructAuditDefaults::resolve_include_epistasis(
         pvault_audit::EpistasisResolutionInput {
             explicit_include_epistasis: args.include_epistasis,
             target: target_kind,
             has_explicit_max_active_cols: args.max_active_cols.is_some(),
+            has_explicit_parent: parent_opt.is_some(),
         },
     );
     let audit_report = service.audit_construct(&ConstructAuditQuery {
         fasta_or_seq: effective_fasta,
         vault_name: sanitized_vault.as_deref(),
         cluster_selector: explicit_cid.map(ClusterSelector::ById),
+        parent: parent_opt,
         candidate_seqs: None,
         intent: args.intent.into(),
         host: args.host.into(),
@@ -1119,6 +1126,7 @@ mod tests {
             vault: std::path::PathBuf::from("test.pvault"),
             cluster_id: None,
             family: None,
+            parent: None,
             construct_seq: None,
             fasta: None,
             intent: crate::CliCompartmentIntent::Cytosolic,

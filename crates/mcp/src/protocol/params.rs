@@ -622,6 +622,14 @@ pub struct EvaluateConstructParams {
     #[cfg_attr(
         feature = "schema",
         schemars(
+            description = "Optional wild-type parent (vault/.p3d accession, FASTA, or raw AA sequence; auto-enables include_epistasis unless false)."
+        )
+    )]
+    pub parent: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(
             description = "Single-chain raw amino acid sequence or inline FASTA to audit; omit if supplying fasta_query."
         )
     )]
@@ -822,11 +830,13 @@ impl EvaluateConstructParams {
             has_batch_or_dms,
             has_cluster_or_where,
         );
+        let has_explicit_parent = self.parent.as_deref().is_some_and(|s| !s.trim().is_empty());
         pvault_audit::ConstructAuditDefaults::resolve_include_epistasis(
             pvault_audit::EpistasisResolutionInput {
                 explicit_include_epistasis: self.include_epistasis,
                 target,
                 has_explicit_max_active_cols: self.max_active_cols.is_some(),
+                has_explicit_parent,
             },
         )
     }

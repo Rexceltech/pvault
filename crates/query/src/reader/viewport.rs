@@ -8,9 +8,10 @@ use pvault_core::blosum::{BLOSUM62_BG_PROBS, BLOSUM62_SCORES};
 use pvault_core::prosite::mark_catalytic_and_cofactor_conserved_residues;
 use pvault_core::search::align_query_to_centroid;
 use pvault_core::types::{
-    CentroidCol, CentroidCol0, CentroidColSpan0, ClusterId, ClusterMemberRole, ConstructDefect,
-    ConstructSpan1, DeltaOp, FrameProjection, MemberSpan1, ModelAtom, ModelAtomIdx0, Percentage,
-    QueryCol0, RawClusterMeta, Residue, RowWindow, SeqId, SequenceDelta, TaxId,
+    CentroidCol, CentroidCol0, CentroidColSpan0, ClusterId, ClusterMemberRole, Construct,
+    ConstructDefect, ConstructSpan1, DeltaOp, FrameProjection, MemberSpan1, ModelAtom,
+    ModelAtomIdx0, Percentage, QueryCol0, RawClusterMeta, Residue, RowWindow, SeqId, SequenceDelta,
+    TaxId,
 };
 use pvault_storage::backend::VaultStorage;
 use rayon::prelude::*;
@@ -117,14 +118,23 @@ pub struct ConstructViolationEvalSpec<'a> {
     /// (`INV-COFACTOR-AND-ENTROPY-3D-PROJ-1`).
     pub contact_positions: &'a [CentroidCol0],
     pub is_exact_vault_member: bool,
-    /// `true` when the caller anchored an explicit reference cluster/parent (`cluster_selector`,
+    /// `true` when the caller anchored an explicit reference cluster/viewport (`cluster_selector`,
     /// `batch_construct_seqs`, `dms_span`, or MSA viewport inspection); `false` for unanchored
     /// standalone FASTA construct audits (`INV-WAVE5-CLADE-ENTROPY-1`).
     pub has_explicit_reference_parent: bool,
-    /// Optional best matched cluster-member sequence identity (`0.0..=100.0`, e.g., from
-    /// `ClusterParentMatch::HighIdentityMember` on deep `uniref30_2601` clades whose centroid
-    /// is `< 50%` identical; `INV-COF-UNANCHORED-CAP-2`).
-    pub best_parent_member_pct_id: Option<f32>,
+    /// Optional bounded explicit parent sequence (`INV-PR3-PARENT-EXACT-DIFF-5`). When `Some`,
+    /// centroid columns inside `parent`'s aligned envelope activate explicit-parent escalation,
+    /// override `is_exact_vault_member` when `query` differs from `parent`, and exempt both shared
+    /// substitutions and shared lineage deletions relative to the cluster centroid.
+    pub explicit_parent_residues: Option<&'a [Residue]>,
+    /// Optional full residue sequence of a high-identity matched cluster member (e.g., from
+    /// `ClusterParentMatch::HighIdentityMember`) for Guard-2 aligned-span identity and per-column
+    /// wild-type consensus verification (`INV-PR3-UNANCHORED-ACTIVE-SITE-4`).
+    pub best_parent_member_residues: Option<&'a [Residue]>,
+    /// Optional matched `.p3d` structural template residue sequence (`active_3d_residues`) for
+    /// Guard-2 aligned-span identity and per-column wild-type consensus verification
+    /// (`INV-PR3-UNANCHORED-ACTIVE-SITE-4`).
+    pub reference_3d_residues: Option<&'a [Residue]>,
 }
 
 /// Projects raw `.p3d` `0-based` `ModelAtom` `cofactor_contact_positions` onto `0-based` cluster
@@ -370,19 +380,9 @@ impl<S: VaultStorage> VaultViewportExt<S> for VaultReader<S> {
             })
             .ok_or_else(|| anyhow::anyhow!("Empty centroid or column window"))?;
 
-        let (total_matched_seqs, visible_raw_ids) = if let Some(ordered) = ordered_seq_ids {
-            let seq_range = meta.seq_id_range();
-            let total = u32::try_from(ordered.len()).unwrap_or(u32::MAX);
-            let start_rank = (query.rows.offset.min(total)) as usize;
-            let end_rank = (query.rows.end_offset().min(total)) as usize;
-            let ids: Vec<u32> = ordered[start_rank..end_rank]
-                .iter()
-                .copied()
-                .filter(|id| seq_range.contains(id))
-                .collect();
-            (total, ids)
-        } else {
-            select_viewport_seq_ids(&meta, query.filtered_seqs, query.rows)
+        let (total_matched_seqs, visible_raw_ids) = match ordered_seq_ids {
+            Some(ordered) => select_ordered_viewport_seq_ids(&meta, ordered, query.rows),
+            None => select_viewport_seq_ids(&meta, query.filtered_seqs, query.rows),
         };
 
         let (
@@ -403,7 +403,9 @@ impl<S: VaultStorage> VaultViewportExt<S> for VaultReader<S> {
                     contact_positions: &[],
                     is_exact_vault_member,
                     has_explicit_reference_parent: true,
-                    best_parent_member_pct_id: None,
+                    explicit_parent_residues: None,
+                    best_parent_member_residues: None,
+                    reference_3d_residues: None,
                 };
                 let aln = align_query_to_centroid(q_res, &profile.residues);
                 let proj =
@@ -564,6 +566,23 @@ impl<S: VaultStorage> VaultViewportExt<S> for VaultReader<S> {
         }
         false
     }
+}
+
+fn select_ordered_viewport_seq_ids(
+    meta: &RawClusterMeta,
+    ordered: &[u32],
+    rows: RowWindow,
+) -> (u32, Vec<u32>) {
+    let seq_range = meta.seq_id_range();
+    let total = u32::try_from(ordered.len()).unwrap_or(u32::MAX);
+    let start_rank = (rows.offset.min(total)) as usize;
+    let end_rank = (rows.end_offset().min(total)) as usize;
+    let ids = ordered[start_rank..end_rank]
+        .iter()
+        .copied()
+        .filter(|id| seq_range.contains(id))
+        .collect();
+    (total, ids)
 }
 
 fn select_viewport_seq_ids(
@@ -830,7 +849,8 @@ fn classify_column_defect(
     dominant_residue: Residue,
     query_at_centroid_col: &[Option<(QueryCol0, Residue)>],
     envelope: &AlignedDomainEnvelope,
-    spec: &ConstructViolationEvalSpec<'_>,
+    query: &[Residue],
+    is_exact_vault_member: bool,
 ) -> Option<ConstructDefect> {
     if let Some((query_pos, actual)) = query_at_centroid_col.get(c).copied().flatten() {
         if actual == dominant_residue {
@@ -853,33 +873,28 @@ fn classify_column_defect(
             Some(ConstructDefect::Deleted { junction_query_pos })
         }
         Some((first_c, _)) if c < first_c => {
-            if spec.is_exact_vault_member
-                || first_c >= 25
-                || spec.query.first() == Some(&Residue::M)
-            {
+            if is_exact_vault_member || first_c >= 25 || query.first() == Some(&Residue::M) {
                 return None;
             }
-            let junction_query_pos = (!spec.query.is_empty()).then_some(QueryCol0::ZERO);
+            let junction_query_pos = (!query.is_empty()).then_some(QueryCol0::ZERO);
             Some(ConstructDefect::Deleted { junction_query_pos })
         }
         Some((_, last_c)) => {
             let tail_unaligned = c_len.saturating_sub(1).saturating_sub(last_c);
-            if spec.is_exact_vault_member || tail_unaligned >= 25 {
+            if is_exact_vault_member || tail_unaligned >= 25 {
                 return None;
             }
-            let junction_query_pos = spec
-                .query
+            let junction_query_pos = query
                 .len()
                 .checked_sub(1)
                 .and_then(QueryCol0::try_from_usize);
             Some(ConstructDefect::Deleted { junction_query_pos })
         }
         None => {
-            if spec.is_exact_vault_member || c_len >= 25 || spec.query.first() == Some(&Residue::M)
-            {
+            if is_exact_vault_member || c_len >= 25 || query.first() == Some(&Residue::M) {
                 return None;
             }
-            let junction_query_pos = (!spec.query.is_empty()).then_some(QueryCol0::ZERO);
+            let junction_query_pos = (!query.is_empty()).then_some(QueryCol0::ZERO);
             Some(ConstructDefect::Deleted { junction_query_pos })
         }
     }
@@ -949,17 +964,43 @@ const CLADE_SUPPORTED_POLYMORPHISM_MIN_FREQ: f32 = 0.05;
 /// pocket substitution domain (`INV-COF-ANCHORED-SUPPORT-3`).
 const MAX_EXPLICIT_COFACTOR_SEVERE_SUB_ENTROPY_BITS: f32 = 2.00;
 
+/// Minimum aligned-span columns (`30 aa`) required by Guard 2 for near-identical mutant
+/// active-site escalation (`INV-PR3-UNANCHORED-ACTIVE-SITE-4`).
+const MIN_NEAR_IDENTICAL_ALIGNED_COLS: usize = 30;
+/// Minimum aligned-span sequence identity (`>= 92.0%`) satisfying Guard 2
+/// (`INV-PR3-UNANCHORED-ACTIVE-SITE-4`).
+const MIN_NEAR_IDENTICAL_ALIGNED_PCT_ID: f32 = 92.0;
+/// Alternative Guard-2 floor for longer domains (`>= 50 aa` aligned with `<= 5` substitutions)
+/// (`INV-PR3-UNANCHORED-ACTIVE-SITE-4`).
+const MIN_NEAR_IDENTICAL_LOW_SUB_ALIGNED_COLS: usize = 50;
+const MAX_NEAR_IDENTICAL_ALIGNED_SUBS: usize = 5;
+/// Strict Guard-3 empirical entropy ceiling (`<= 0.05 bits`) for unanchored active-site /
+/// cofactor-ligand knockout escalation (`INV-PR3-UNANCHORED-ACTIVE-SITE-4`).
+const MAX_UNANCHORED_KNOCKOUT_EMP_ENTROPY_BITS: f32 = 0.05;
+/// Strict Guard-3 Dirichlet-smoothed entropy ceiling (`<= 0.25 bits`) for unanchored active-site /
+/// cofactor-ligand knockout escalation (`INV-PR3-UNANCHORED-ACTIVE-SITE-4`).
+const MAX_UNANCHORED_KNOCKOUT_SMOOTH_ENTROPY_BITS: f32 = 0.25;
+/// Strict Guard-3 clade occupancy floor (`>= 0.95`) for unanchored active-site / cofactor-ligand
+/// knockout escalation (`INV-PR3-UNANCHORED-ACTIVE-SITE-4`).
+const MIN_UNANCHORED_KNOCKOUT_OCCUPANCY: f32 = 0.95;
+
 /// Closed 1-byte confidence classification for unanchored auto-matched clades
-/// (`size_of::<Option<UnanchoredCladeConfidence>>() == 1`, `INV-COF-UNANCHORED-CAP-2`).
+/// (`size_of::<Option<UnanchoredCladeConfidence>>() == 1`, `INV-COF-UNANCHORED-CAP-2`,
+/// `INV-PR3-UNANCHORED-ACTIVE-SITE-4`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum UnanchoredCladeConfidence {
-    /// Effective clade identity `>= 50.0%` AND `Neff >= 10.0`: high-confidence active-site /
-    /// impossible-site knockouts and multi-column core deletions cap at `ConservativeWarning`.
-    HighConfidence = 1,
     /// Effective clade identity `< 50.0%` OR `Neff < 10.0` (remote / shallow / *de novo* clades):
     /// all substitutions and internal deletions cap at `CladeDivergenceInfo` (never `Warning`/`Error`).
-    LowConfidenceOrRemote = 2,
+    LowConfidenceOrRemote = 1,
+    /// Effective clade identity `>= 50.0%` AND `Neff >= 10.0`: high-confidence active-site /
+    /// impossible-site knockouts and multi-column core deletions cap at `ConservativeWarning`.
+    HighConfidence = 2,
+    /// Passes Guards 1 and 2 (`!is_exact_vault_member` AND high aligned-span identity to a
+    /// consensus-carrying reference at this column): permits `UltraconservedError` strictly when
+    /// Guard 3 holds, otherwise falls back to `HighConfidence` (`Neff >= 10`) or
+    /// `LowConfidenceOrRemote` (`Neff < 10`).
+    NearIdenticalMutant = 3,
 }
 
 const _: () = assert!(core::mem::size_of::<Option<UnanchoredCladeConfidence>>() == 1);
@@ -991,6 +1032,33 @@ impl UnanchoredCladeConfidence {
             Self::LowConfidenceOrRemote
         }
     }
+
+    #[inline]
+    fn is_high_confidence_for_neff(self, neff: f32) -> bool {
+        match self {
+            Self::LowConfidenceOrRemote => false,
+            Self::HighConfidence => true,
+            Self::NearIdenticalMutant => neff.is_finite() && neff >= MIN_UNANCHORED_HIGH_CONF_NEFF,
+        }
+    }
+}
+
+#[inline]
+fn passes_unanchored_active_site_knockout_guard(
+    col_stat: &ColumnConservationStats,
+    neff: f32,
+    is_functional_site: bool,
+) -> bool {
+    is_functional_site
+        && col_stat.non_gap_count >= MIN_VIOLATION_NON_GAP_COUNT
+        && neff.is_finite()
+        && neff > MIN_CLADE_DEL_NEFF
+        && col_stat.shannon_entropy_bits.is_finite()
+        && col_stat.shannon_entropy_bits <= MAX_UNANCHORED_KNOCKOUT_EMP_ENTROPY_BITS
+        && col_stat.smoothed_entropy_bits.is_finite()
+        && col_stat.smoothed_entropy_bits <= MAX_UNANCHORED_KNOCKOUT_SMOOTH_ENTROPY_BITS
+        && col_stat.occupancy.is_finite()
+        && col_stat.occupancy >= MIN_UNANCHORED_KNOCKOUT_OCCUPANCY
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -1086,14 +1154,27 @@ fn classify_violation_severity(
             impossible_site,
             confidence,
         } => {
-            // INV-COF-UNANCHORED-CAP-2: retire unanchored `ULTRACONSERVED_VIOLATION` (`Error`)
-            // completely — `HighConfidence` caps at `ConservativeWarning`, while
-            // `LowConfidenceOrRemote` caps at `CladeDivergenceInfo`.
+            // INV-PR3-UNANCHORED-ACTIVE-SITE-4: when Guards 1 + 2 (`NearIdenticalMutant`) AND
+            // Guard 3 (`is_functional_site`, `H_emp <= 0.05`, `H_smooth <= 0.25`, `occ >= 0.95`,
+            // `non_gap >= 5`, `neff > 1.5`) all hold simultaneously, escalate unanchored
+            // active-site / cofactor-ligand substitutions and deletions to `UltraconservedError`.
+            if confidence == UnanchoredCladeConfidence::NearIdenticalMutant
+                && passes_unanchored_active_site_knockout_guard(
+                    col_stat,
+                    ctx.neff,
+                    ctx.is_functional_site,
+                )
+            {
+                return Some(ViolationSeverityTier::UltraconservedError);
+            }
+            let is_high_conf = confidence.is_high_confidence_for_neff(ctx.neff);
+            // INV-COF-UNANCHORED-CAP-2: otherwise `HighConfidence` caps at `ConservativeWarning`,
+            // while `LowConfidenceOrRemote` caps at `CladeDivergenceInfo`.
             return match defect {
                 ConstructDefect::Deleted { .. } => {
                     if !ctx.in_multi_col_internal_deletion {
                         None
-                    } else if confidence == UnanchoredCladeConfidence::HighConfidence {
+                    } else if is_high_conf {
                         Some(ViolationSeverityTier::ConservativeWarning)
                     } else {
                         Some(ViolationSeverityTier::CladeDivergenceInfo)
@@ -1102,7 +1183,7 @@ fn classify_violation_severity(
                 ConstructDefect::Substituted { actual, .. } => {
                     let s = BLOSUM62_SCORES[actual.as_usize()][dominant_residue.as_usize()];
                     if impossible_site && (conserved_functional_site || s <= 0) {
-                        if confidence == UnanchoredCladeConfidence::HighConfidence {
+                        if is_high_conf {
                             Some(ViolationSeverityTier::ConservativeWarning)
                         } else {
                             Some(ViolationSeverityTier::CladeDivergenceInfo)
@@ -1657,10 +1738,23 @@ fn collect_construct_violations(
     clippy::cast_precision_loss,
     reason = "Aligned column counts <= 65_535 fit losslessly in f32 mantissa"
 )]
-fn compute_aligned_pct_id_to_centroid(
+fn is_near_identical_aligned_span(aligned_cols: usize, exact_matches: usize) -> (f32, bool) {
+    if aligned_cols == 0 {
+        return (0.0, false);
+    }
+    let pct_id = (exact_matches as f32) * 100.0 / (aligned_cols as f32);
+    let subs = aligned_cols.saturating_sub(exact_matches);
+    let qualifies = aligned_cols >= MIN_NEAR_IDENTICAL_ALIGNED_COLS
+        && (pct_id >= MIN_NEAR_IDENTICAL_ALIGNED_PCT_ID
+            || (aligned_cols >= MIN_NEAR_IDENTICAL_LOW_SUB_ALIGNED_COLS
+                && subs <= MAX_NEAR_IDENTICAL_ALIGNED_SUBS));
+    (pct_id, qualifies)
+}
+
+fn compute_centroid_aligned_span_stats(
     centroid: &[Residue],
     query_at_centroid_col: &[Option<(QueryCol0, Residue)>],
-) -> f32 {
+) -> (f32, bool) {
     let mut aligned = 0usize;
     let mut exact = 0usize;
     for (&c_aa, &slot) in centroid.iter().zip(query_at_centroid_col.iter()) {
@@ -1671,10 +1765,173 @@ fn compute_aligned_pct_id_to_centroid(
             }
         }
     }
-    if aligned == 0 {
-        0.0
-    } else {
-        (exact as f32) * 100.0 / (aligned as f32)
+    is_near_identical_aligned_span(aligned, exact)
+}
+
+struct ProjectedRefProof {
+    aligned_pct_id: f32,
+    qualifies_near_identical: bool,
+    residues_at_col: Vec<Option<Residue>>,
+    aligned_centroid_span: Option<(usize, usize)>,
+}
+
+impl ProjectedRefProof {
+    fn build(query: &[Residue], reference: &[Residue], centroid: &[Residue], c_len: usize) -> Self {
+        if query.is_empty() || reference.is_empty() {
+            return Self {
+                aligned_pct_id: 0.0,
+                qualifies_near_identical: false,
+                residues_at_col: Vec::new(),
+                aligned_centroid_span: None,
+            };
+        }
+        let q_to_ref = FrameProjection::<Construct, Construct>::build(query, reference);
+        let mut aligned_cols = 0usize;
+        let mut exact_matches = 0usize;
+        for (qi, &q_aa) in query.iter().enumerate() {
+            if let Some(r0) = q_to_ref.project_raw_0based(qi)
+                && let Some(&r_aa) = reference.get(r0.as_usize())
+            {
+                aligned_cols += 1;
+                if q_aa == r_aa {
+                    exact_matches += 1;
+                }
+            }
+        }
+        let (aligned_pct_id, qualifies_near_identical) =
+            is_near_identical_aligned_span(aligned_cols, exact_matches);
+        let (residues_at_col, aligned_centroid_span) =
+            if qualifies_near_identical && !centroid.is_empty() && c_len > 0 {
+                let cols = project_residues_onto_centroid_cols(reference, centroid, c_len);
+                let mut first = None;
+                let mut last = None;
+                for (idx, &aa) in cols.iter().enumerate() {
+                    if aa.is_some() {
+                        first.get_or_insert(idx);
+                        last = Some(idx);
+                    }
+                }
+                (cols, first.zip(last))
+            } else {
+                (Vec::new(), None)
+            };
+        Self {
+            aligned_pct_id,
+            qualifies_near_identical,
+            residues_at_col,
+            aligned_centroid_span,
+        }
+    }
+
+    #[inline]
+    fn carries_consensus_at(&self, col: usize, dominant_residue: Residue) -> bool {
+        self.qualifies_near_identical
+            && self.residues_at_col.get(col).copied().flatten() == Some(dominant_residue)
+    }
+
+    /// Matches a query substitution (`Some(q_aa)`) against a 3D crystal template residue at `col`.
+    /// Never treats `None == None` as agreement because missing crystal coordinates reflect
+    /// unmodeled density or cropped `.p3d` chains rather than biological deletion.
+    #[inline]
+    fn matches_query_substitution_at(
+        &self,
+        col: usize,
+        query_slot: Option<(QueryCol0, Residue)>,
+    ) -> bool {
+        self.qualifies_near_identical
+            && query_slot.is_some_and(|(_, q_aa)| {
+                self.residues_at_col.get(col).copied().flatten() == Some(q_aa)
+            })
+    }
+
+    /// Matches a query residue/gap against a full-sequence vault member at `col`. A shared gap
+    /// (`None == None`) counts ONLY when `col` is strictly interior to the member's aligned
+    /// centroid span `(lo + 1)..hi` (proving an actual internal deletion rather than truncation).
+    #[inline]
+    fn matches_query_member_at(
+        &self,
+        col: usize,
+        query_slot: Option<(QueryCol0, Residue)>,
+    ) -> bool {
+        if !self.qualifies_near_identical {
+            return false;
+        }
+        let ref_aa = self.residues_at_col.get(col).copied().flatten();
+        match query_slot {
+            Some((_, q_aa)) => ref_aa == Some(q_aa),
+            None => {
+                ref_aa.is_none()
+                    && self
+                        .aligned_centroid_span
+                        .is_some_and(|(lo, hi)| col > lo && col < hi)
+            }
+        }
+    }
+}
+
+fn project_residues_onto_centroid_cols(
+    seq: &[Residue],
+    centroid: &[Residue],
+    c_len: usize,
+) -> Vec<Option<Residue>> {
+    let proj = FrameProjection::<Construct, CentroidCol>::build(seq, centroid);
+    let mut out = vec![None; c_len];
+    for (si, &aa) in seq.iter().enumerate() {
+        if let Some(c0) = proj.project_raw_0based(si)
+            && let Some(slot) = out.get_mut(c0.as_usize())
+        {
+            *slot = Some(aa);
+        }
+    }
+    out
+}
+
+struct ExplicitParentProjection {
+    parent_at_col: Vec<Option<Residue>>,
+    envelope_span: Option<(usize, usize)>,
+    differs_from_query: bool,
+}
+
+impl ExplicitParentProjection {
+    fn build(
+        parent_res: &[Residue],
+        centroid: &[Residue],
+        query_at_centroid_col: &[Option<(QueryCol0, Residue)>],
+        c_len: usize,
+    ) -> Self {
+        let parent_at_col = project_residues_onto_centroid_cols(parent_res, centroid, c_len);
+        let mut first_c = None;
+        let mut last_c = None;
+        for (c, &p_aa) in parent_at_col.iter().enumerate() {
+            if p_aa.is_some() {
+                first_c.get_or_insert(c);
+                last_c = Some(c);
+            }
+        }
+        let envelope_span = first_c.zip(last_c);
+        let differs_from_query = envelope_span.is_some_and(|(lo, hi)| {
+            (lo..=hi).any(|c| {
+                let q_aa = query_at_centroid_col.get(c).and_then(|s| s.map(|(_, r)| r));
+                q_aa != parent_at_col[c]
+            })
+        });
+        Self {
+            parent_at_col,
+            envelope_span,
+            differs_from_query,
+        }
+    }
+
+    #[inline]
+    fn col_in_envelope(&self, c: usize) -> bool {
+        self.envelope_span
+            .is_some_and(|(lo, hi)| c >= lo && c <= hi)
+    }
+
+    #[inline]
+    fn is_col_exempt(&self, c: usize, query_slot: Option<(QueryCol0, Residue)>) -> bool {
+        self.col_in_envelope(c)
+            && query_slot.map(|(_, aa)| aa) == self.parent_at_col.get(c).copied().flatten()
     }
 }
 
@@ -1689,17 +1946,32 @@ fn collect_construct_violations_with_3d_core(
         return (violations, false);
     };
     let c_len = spec.centroid.len().min(query_at_centroid_col.len());
-    let aligned_pct_id = compute_aligned_pct_id_to_centroid(spec.centroid, query_at_centroid_col);
-    let unanchored_confidence = UnanchoredCladeConfidence::classify(
+    let (aligned_pct_id, centroid_qualifies_near_identical) =
+        compute_centroid_aligned_span_stats(spec.centroid, query_at_centroid_col);
+    let best_member_proof = spec
+        .best_parent_member_residues
+        .map(|m| ProjectedRefProof::build(spec.query, m, spec.centroid, c_len));
+    let ref_3d_proof = spec
+        .reference_3d_residues
+        .map(|r| ProjectedRefProof::build(spec.query, r, spec.centroid, c_len));
+    let explicit_parent_proj = spec
+        .explicit_parent_residues
+        .map(|p| ExplicitParentProjection::build(p, spec.centroid, query_at_centroid_col, c_len));
+    let best_member_pct_id = best_member_proof.as_ref().map(|p| p.aligned_pct_id);
+    let base_unanchored_confidence = UnanchoredCladeConfidence::classify(
         aligned_pct_id,
-        spec.best_parent_member_pct_id,
+        best_member_pct_id,
         spec.is_exact_vault_member,
         prof.neff,
     );
     let mut centroid_functional_mask = vec![false; spec.centroid.len()];
     mark_catalytic_and_cofactor_conserved_residues(spec.centroid, &mut centroid_functional_mask);
     let gate = ConservationGate::new(prof.neff);
-    let allow_3d_core = !spec.is_exact_vault_member || spec.has_explicit_reference_parent;
+    let allow_3d_core = !spec.is_exact_vault_member
+        || spec.has_explicit_reference_parent
+        || explicit_parent_proj
+            .as_ref()
+            .is_some_and(|p| p.differs_from_query);
     let lazy_buried_core = (allow_3d_core
         && has_candidate_3d_buried_deletion_run(
             spec.centroid,
@@ -1722,7 +1994,11 @@ fn collect_construct_violations_with_3d_core(
         c_len,
         prof,
         gate,
-        unanchored_confidence,
+        base_unanchored_confidence,
+        centroid_qualifies_near_identical,
+        best_member_proof: best_member_proof.as_ref(),
+        ref_3d_proof: ref_3d_proof.as_ref(),
+        explicit_parent_proj: explicit_parent_proj.as_ref(),
         query_at_centroid_col,
         envelope,
         centroid_functional_mask: &centroid_functional_mask,
@@ -1753,12 +2029,117 @@ struct ColumnViolationEvalCtx<'a> {
     c_len: usize,
     prof: &'a CladeConservationProfile,
     gate: ConservationGate,
-    unanchored_confidence: UnanchoredCladeConfidence,
+    base_unanchored_confidence: UnanchoredCladeConfidence,
+    centroid_qualifies_near_identical: bool,
+    best_member_proof: Option<&'a ProjectedRefProof>,
+    ref_3d_proof: Option<&'a ProjectedRefProof>,
+    explicit_parent_proj: Option<&'a ExplicitParentProjection>,
     query_at_centroid_col: &'a [Option<(QueryCol0, Residue)>],
     envelope: &'a AlignedDomainEnvelope,
     centroid_functional_mask: &'a [bool],
     internal_del_mask: &'a [bool],
     spec: &'a ConstructViolationEvalSpec<'a>,
+}
+
+impl ColumnViolationEvalCtx<'_> {
+    #[inline]
+    fn col_anchor_state(&self, c: usize) -> (bool, bool, bool) {
+        if let Some(parent_proj) = self.explicit_parent_proj {
+            if parent_proj.col_in_envelope(c) {
+                let exempt = parent_proj.is_col_exempt(c, self.query_at_centroid_col[c]);
+                let col_is_exact =
+                    self.spec.is_exact_vault_member && !parent_proj.differs_from_query;
+                return (true, col_is_exact, exempt);
+            }
+            return (
+                self.spec.has_explicit_reference_parent,
+                self.spec.is_exact_vault_member,
+                false,
+            );
+        }
+        (
+            self.spec.has_explicit_reference_parent,
+            self.spec.is_exact_vault_member,
+            false,
+        )
+    }
+
+    #[inline]
+    fn unanchored_confidence_for_col(
+        &self,
+        c: usize,
+        dominant_residue: Residue,
+        col_is_exact_vault_member: bool,
+    ) -> UnanchoredCladeConfidence {
+        if !col_is_exact_vault_member {
+            let query_slot = self.query_at_centroid_col.get(c).copied().flatten();
+            // If a qualifying (`>= 92%` ID / `<= 5` subs) vault member or 3D crystal reference
+            // already carries the query's own residue (or a strictly interior member deletion) at
+            // column `c`, NEVER escalate to `NearIdenticalMutant` (`INV-PR3-UNANCHORED-ACTIVE-SITE-4`).
+            let natural_ref_agrees_with_query = self
+                .best_member_proof
+                .is_some_and(|p| p.matches_query_member_at(c, query_slot))
+                || self
+                    .ref_3d_proof
+                    .is_some_and(|p| p.matches_query_substitution_at(c, query_slot));
+            if !natural_ref_agrees_with_query {
+                let centroid_ok = self.centroid_qualifies_near_identical
+                    && self.spec.centroid.get(c) == Some(&dominant_residue);
+                let member_ok = self
+                    .best_member_proof
+                    .is_some_and(|p| p.carries_consensus_at(c, dominant_residue));
+                let p3d_ok = self
+                    .ref_3d_proof
+                    .is_some_and(|p| p.carries_consensus_at(c, dominant_residue));
+                if centroid_ok || member_ok || p3d_ok {
+                    return UnanchoredCladeConfidence::NearIdenticalMutant;
+                }
+            }
+        }
+        self.base_unanchored_confidence
+    }
+    #[inline]
+    fn col_is_functional(&self, c: usize, in_cofactor: bool) -> bool {
+        in_cofactor
+            || self
+                .centroid_functional_mask
+                .get(c)
+                .copied()
+                .unwrap_or(false)
+    }
+
+    #[inline]
+    fn col_has_explicit_parent_severe_sub(
+        &self,
+        c: usize,
+        col_stat: &ColumnConservationStats,
+        col_has_explicit_parent: bool,
+        in_cofactor: bool,
+    ) -> bool {
+        col_has_explicit_parent
+            && self
+                .envelope
+                .anchored_col_mask
+                .get(c)
+                .copied()
+                .unwrap_or(false)
+            && self.query_at_centroid_col[c].is_some_and(|(_, actual)| {
+                self.gate
+                    .passes_explicit_parent_severe_sub_warning(col_stat, actual, in_cofactor)
+            })
+    }
+
+    #[inline]
+    fn col_has_local_coherence(&self, c: usize) -> bool {
+        self.query_at_centroid_col[c].is_none()
+            || has_local_register_coherence(
+                c,
+                self.c_len,
+                self.spec.centroid,
+                self.prof,
+                self.query_at_centroid_col,
+            )
+    }
 }
 
 fn evaluate_single_clade_column_violation(
@@ -1770,27 +2151,16 @@ fn evaluate_single_clade_column_violation(
     if c >= ctx.c_len {
         return None;
     }
-    let in_cofactor = ctx.spec.contact_positions.contains(&col_stat.col_idx);
-    let col_coherent = ctx.query_at_centroid_col[c].is_none()
-        || has_local_register_coherence(
-            c,
-            ctx.c_len,
-            ctx.spec.centroid,
-            ctx.prof,
-            ctx.query_at_centroid_col,
-        );
-    if !col_coherent {
+    let (col_has_explicit_parent, col_is_exact_vault_member, exempt_by_parent) =
+        ctx.col_anchor_state(c);
+    if exempt_by_parent || !ctx.col_has_local_coherence(c) {
         return None;
     }
-    let is_functional_site = in_cofactor
-        || ctx
-            .centroid_functional_mask
-            .get(c)
-            .copied()
-            .unwrap_or(false);
-    let conserved_functional_site =
-        is_functional_site && passes_functional_site_conservation_floor(col_stat);
-    let conserved_cofactor = in_cofactor && passes_functional_site_conservation_floor(col_stat);
+    let in_cofactor = ctx.spec.contact_positions.contains(&col_stat.col_idx);
+    let is_functional_site = ctx.col_is_functional(c, in_cofactor);
+    let passes_func_floor = passes_functional_site_conservation_floor(col_stat);
+    let conserved_functional_site = is_functional_site && passes_func_floor;
+    let conserved_cofactor = in_cofactor && passes_func_floor;
     let col_impossible = is_anchored_impossible_site(
         c,
         col_stat,
@@ -1798,25 +2168,20 @@ fn evaluate_single_clade_column_violation(
         ctx.query_at_centroid_col,
         ctx.envelope,
     );
-    let explicit_parent_severe_sub = ctx.spec.has_explicit_reference_parent
-        && ctx
-            .envelope
-            .anchored_col_mask
-            .get(c)
-            .copied()
-            .unwrap_or(false)
-        && ctx.query_at_centroid_col[c].is_some_and(|(_, actual)| {
-            ctx.gate
-                .passes_explicit_parent_severe_sub_warning(col_stat, actual, in_cofactor)
-        });
-    let is_unanchored_nonconservative_or_functional_impossible = col_impossible
-        && !ctx.spec.has_explicit_reference_parent
-        && ctx.unanchored_confidence == UnanchoredCladeConfidence::HighConfidence
-        && (conserved_functional_site
-            || ctx.query_at_centroid_col[c].is_none_or(|(_, actual)| {
-                BLOSUM62_SCORES[actual.as_usize()][col_stat.dominant_residue.as_usize()] <= 0
-            }));
-    if is_unanchored_nonconservative_or_functional_impossible {
+    let explicit_parent_severe_sub =
+        ctx.col_has_explicit_parent_severe_sub(c, col_stat, col_has_explicit_parent, in_cofactor);
+    let col_unanchored_confidence =
+        ctx.unanchored_confidence_for_col(c, col_stat.dominant_residue, col_is_exact_vault_member);
+    if !col_has_explicit_parent
+        && is_unanchored_impossible_column_signal(
+            col_impossible,
+            col_unanchored_confidence,
+            ctx.prof.neff,
+            conserved_functional_site,
+            ctx.query_at_centroid_col[c],
+            col_stat.dominant_residue,
+        )
+    {
         *has_unanchored_impossible_site = true;
     }
     if !passes_smoothed_clade_conservation_gate(col_stat)
@@ -1833,7 +2198,8 @@ fn evaluate_single_clade_column_violation(
         col_stat.dominant_residue,
         ctx.query_at_centroid_col,
         ctx.envelope,
-        ctx.spec,
+        ctx.spec.query,
+        col_is_exact_vault_member,
     )?;
     let severity_tier = classify_violation_severity(
         defect,
@@ -1842,12 +2208,12 @@ fn evaluate_single_clade_column_violation(
         ViolationSeverityContext {
             neff: ctx.prof.neff,
             anchor_mode: ReferenceAnchorMode::from_flags(
-                ctx.spec.has_explicit_reference_parent,
+                col_has_explicit_parent,
                 col_impossible,
-                ctx.unanchored_confidence,
+                col_unanchored_confidence,
             ),
             is_functional_site,
-            is_exact_vault_member: ctx.spec.is_exact_vault_member,
+            is_exact_vault_member: col_is_exact_vault_member,
             in_multi_col_internal_deletion: ctx.internal_del_mask[c],
         },
     )?;
@@ -1859,6 +2225,23 @@ fn evaluate_single_clade_column_violation(
         clade_occupancy: col_stat.occupancy,
         severity_tier,
     })
+}
+
+#[inline]
+fn is_unanchored_impossible_column_signal(
+    col_impossible: bool,
+    confidence: UnanchoredCladeConfidence,
+    neff: f32,
+    conserved_functional_site: bool,
+    query_slot: Option<(QueryCol0, Residue)>,
+    dominant_residue: Residue,
+) -> bool {
+    col_impossible
+        && confidence.is_high_confidence_for_neff(neff)
+        && (conserved_functional_site
+            || query_slot.is_none_or(|(_, actual)| {
+                BLOSUM62_SCORES[actual.as_usize()][dominant_residue.as_usize()] <= 0
+            }))
 }
 
 fn sort_viewport_violations_by_priority(
@@ -1899,6 +2282,11 @@ fn append_extra_cofactor_contact_violations(
         if c >= c_len || violations.iter().any(|v| v.centroid_col == col0) {
             continue;
         }
+        let (col_has_explicit_parent, col_is_exact_vault_member, exempt_by_parent) =
+            ctx.col_anchor_state(c);
+        if exempt_by_parent {
+            continue;
+        }
         if ctx.query_at_centroid_col[c].is_some()
             && !has_local_register_coherence(
                 c,
@@ -1923,9 +2311,14 @@ fn append_extra_cofactor_contact_violations(
             ctx.query_at_centroid_col,
             ctx.envelope,
         );
+        let col_unanchored_confidence = ctx.unanchored_confidence_for_col(
+            c,
+            col_stat.dominant_residue,
+            col_is_exact_vault_member,
+        );
         if col_impossible
-            && !spec.has_explicit_reference_parent
-            && ctx.unanchored_confidence == UnanchoredCladeConfidence::HighConfidence
+            && !col_has_explicit_parent
+            && col_unanchored_confidence.is_high_confidence_for_neff(prof.neff)
         {
             *has_unanchored_impossible_site = true;
         }
@@ -1935,7 +2328,8 @@ fn append_extra_cofactor_contact_violations(
             col_stat.dominant_residue,
             ctx.query_at_centroid_col,
             ctx.envelope,
-            spec,
+            spec.query,
+            col_is_exact_vault_member,
         ) && let Some(severity_tier) = classify_violation_severity(
             defect,
             col_stat.dominant_residue,
@@ -1943,12 +2337,12 @@ fn append_extra_cofactor_contact_violations(
             ViolationSeverityContext {
                 neff: prof.neff,
                 anchor_mode: ReferenceAnchorMode::from_flags(
-                    spec.has_explicit_reference_parent,
+                    col_has_explicit_parent,
                     col_impossible,
-                    ctx.unanchored_confidence,
+                    col_unanchored_confidence,
                 ),
                 is_functional_site: true,
-                is_exact_vault_member: spec.is_exact_vault_member,
+                is_exact_vault_member: col_is_exact_vault_member,
                 in_multi_col_internal_deletion: ctx.internal_del_mask[c],
             },
         ) {
@@ -2358,7 +2752,9 @@ mod wave5_occupancy_tests {
                 contact_positions: &[col7],
                 is_exact_vault_member: true,
                 has_explicit_reference_parent: false,
-                best_parent_member_pct_id: None,
+                explicit_parent_residues: None,
+                best_parent_member_residues: None,
+                reference_3d_residues: None,
             },
         );
         assert!(!has_unanchored_impossible_site);
@@ -2492,7 +2888,9 @@ mod wave5_occupancy_tests {
                 contact_positions: &[],
                 is_exact_vault_member: false,
                 has_explicit_reference_parent: false,
-                best_parent_member_pct_id: None,
+                explicit_parent_residues: None,
+                best_parent_member_residues: None,
+                reference_3d_residues: None,
             },
         );
         let (exp_v, exp_unanchored_imp) = collect_construct_violations(
@@ -2505,7 +2903,9 @@ mod wave5_occupancy_tests {
                 contact_positions: &[],
                 is_exact_vault_member: false,
                 has_explicit_reference_parent: true,
-                best_parent_member_pct_id: None,
+                explicit_parent_residues: None,
+                best_parent_member_residues: None,
+                reference_3d_residues: None,
             },
         );
         assert!(auto_unanchored_imp);
@@ -2591,7 +2991,9 @@ mod wave5_occupancy_tests {
             contact_positions: &[],
             is_exact_vault_member: false,
             has_explicit_reference_parent: false,
-            best_parent_member_pct_id: None,
+            explicit_parent_residues: None,
+            best_parent_member_residues: None,
+            reference_3d_residues: None,
         };
         assert!(
             evaluate_construct_domain_violations(&spec_auto)
@@ -2678,7 +3080,9 @@ mod wave5_occupancy_tests {
             contact_positions: &[],
             is_exact_vault_member: false,
             has_explicit_reference_parent: false,
-            best_parent_member_pct_id: None,
+            explicit_parent_residues: None,
+            best_parent_member_residues: None,
+            reference_3d_residues: None,
         };
         assert!(
             evaluate_construct_domain_violations_with_3d_core(&spec_auto, || {
@@ -2723,7 +3127,9 @@ mod wave5_occupancy_tests {
             contact_positions: &[],
             is_exact_vault_member: false,
             has_explicit_reference_parent: false,
-            best_parent_member_pct_id: None,
+            explicit_parent_residues: None,
+            best_parent_member_residues: None,
+            reference_3d_residues: None,
         };
 
         let prof_gappy = make_hydrophobic_variable_clade(&centroid, 100, 18..26, 70, 25.0);
@@ -3012,7 +3418,9 @@ mod wave5_occupancy_tests {
                 contact_positions: &[col5],
                 is_exact_vault_member: false,
                 has_explicit_reference_parent: true,
-                best_parent_member_pct_id: None,
+                explicit_parent_residues: None,
+                best_parent_member_residues: None,
+                reference_3d_residues: None,
             },
         );
         assert!(
@@ -3033,7 +3441,9 @@ mod wave5_occupancy_tests {
                 contact_positions: &[col5],
                 is_exact_vault_member: false,
                 has_explicit_reference_parent: true,
-                best_parent_member_pct_id: None,
+                explicit_parent_residues: None,
+                best_parent_member_residues: None,
+                reference_3d_residues: None,
             },
         );
         assert!(
@@ -3399,7 +3809,9 @@ mod wave5_occupancy_tests {
             contact_positions: &[col5, col7],
             is_exact_vault_member: false,
             has_explicit_reference_parent: true,
-            best_parent_member_pct_id: None,
+            explicit_parent_residues: None,
+            best_parent_member_residues: None,
+            reference_3d_residues: None,
         })
         .expect("eval g12d");
         let v_g12d = eval_g12d
@@ -3423,7 +3835,9 @@ mod wave5_occupancy_tests {
             contact_positions: &[col5, col7],
             is_exact_vault_member: false,
             has_explicit_reference_parent: true,
-            best_parent_member_pct_id: None,
+            explicit_parent_residues: None,
+            best_parent_member_residues: None,
+            reference_3d_residues: None,
         })
         .expect("eval d14e exp");
         assert_eq!(
@@ -3437,7 +3851,9 @@ mod wave5_occupancy_tests {
             contact_positions: &[col5, col7],
             is_exact_vault_member: false,
             has_explicit_reference_parent: false,
-            best_parent_member_pct_id: None,
+            explicit_parent_residues: None,
+            best_parent_member_residues: None,
+            reference_3d_residues: None,
         })
         .expect("eval d14e auto");
         assert_eq!(
@@ -3477,5 +3893,331 @@ mod wave5_occupancy_tests {
             None
         );
         assert_explicit_not_weaker(sub_v, Residue::I, &stat_iv, iv_ctx);
+    }
+
+    fn make_synthetic_clade_60(
+        centroid: &[Residue],
+        functional_col: usize,
+        neff: f32,
+        occ: f32,
+    ) -> CladeConservationProfile {
+        let mut columns = Vec::with_capacity(centroid.len());
+        for (i, &r) in centroid.iter().enumerate() {
+            let col0 = CentroidCol0::try_from_usize(i).expect("col");
+            let mut counts = [0u32; Residue::COUNT];
+            if i == functional_col {
+                counts[r.as_usize()] = 100;
+            } else {
+                counts[r.as_usize()] = 60;
+                let alt = if r == Residue::A {
+                    Residue::V
+                } else {
+                    Residue::A
+                };
+                counts[alt.as_usize()] = 40;
+            }
+            let mut st = ColumnConservationStats::from_counts(col0, &counts, 100, r);
+            if i == functional_col {
+                st.occupancy = occ;
+            }
+            columns.push(st);
+        }
+        CladeConservationProfile {
+            cluster_id: pvault_core::types::ClusterId::ZERO,
+            matched_seq_count: 100,
+            total_cluster_seqs: 100,
+            neff,
+            neff_per_sqrt_len: neff / (centroid.len() as f32).sqrt(),
+            foldability_tier: crate::reader::FoldabilityTier::ModerateConfidence,
+            centroid_residues: centroid.to_vec(),
+            columns,
+        }
+    }
+
+    fn mk_eval_spec<'a>(
+        query: &'a [Residue],
+        centroid: &'a [Residue],
+        prof: &'a CladeConservationProfile,
+        contacts: &'a [CentroidCol0],
+    ) -> ConstructViolationEvalSpec<'a> {
+        ConstructViolationEvalSpec {
+            query,
+            centroid,
+            clade_profile: Some(prof),
+            contact_positions: contacts,
+            is_exact_vault_member: false,
+            has_explicit_reference_parent: false,
+            explicit_parent_residues: None,
+            best_parent_member_residues: None,
+            reference_3d_residues: None,
+        }
+    }
+
+    fn pr3_centroid_80_with_c35() -> (Vec<Residue>, CladeConservationProfile, CentroidCol0) {
+        let mut centroid: Vec<Residue> =
+            b"MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPCLSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRQQ"
+                .iter()
+                .map(|&b| Residue::from_ascii(b).expect("aa"))
+                .collect();
+        centroid[35] = Residue::C;
+        let prof = make_synthetic_clade_60(&centroid, 35, 25.0, 1.0);
+        (centroid, prof, CentroidCol0::new(35).expect("col35"))
+    }
+
+    #[test]
+    fn pr3_rw2_unanchored_active_site_knockout_true_positives() {
+        let (centroid, prof, col35) = pr3_centroid_80_with_c35();
+        let contacts = [col35];
+
+        // 1. Cropped unanchored p53 DBD R175H+C242S analog (96.4% aligned-span ID, 2 <= 5 subs).
+        let mut cropped_mut = centroid[10..65].to_vec();
+        cropped_mut[25] = Residue::S;
+        cropped_mut[5] = Residue::H;
+        let eval_p53 = evaluate_construct_domain_violations(&mk_eval_spec(
+            &cropped_mut,
+            &centroid,
+            &prof,
+            &contacts,
+        ))
+        .expect("eval p53");
+        assert_eq!(
+            eval_p53
+                .violations
+                .iter()
+                .find(|v| v.centroid_col == col35)
+                .expect("C35S")
+                .severity_tier,
+            ViolationSeverityTier::UltraconservedError
+        );
+
+        // 2. Full-length Mpro C145A analog (98.8% aligned-span ID, 1 sub).
+        let mut mpro_mut = centroid.clone();
+        mpro_mut[35] = Residue::A;
+        let eval_mpro = evaluate_construct_domain_violations(&mk_eval_spec(
+            &mpro_mut, &centroid, &prof, &contacts,
+        ))
+        .expect("eval mpro");
+        assert_eq!(
+            eval_mpro
+                .violations
+                .iter()
+                .find(|v| v.centroid_col == col35)
+                .expect("C35A")
+                .severity_tier,
+            ViolationSeverityTier::UltraconservedError
+        );
+
+        // 3. Single-column verified active-site deletion.
+        let mut del_c35 = centroid.clone();
+        del_c35.remove(35);
+        let eval_del = evaluate_construct_domain_violations(&mk_eval_spec(
+            &del_c35, &centroid, &prof, &contacts,
+        ))
+        .expect("eval del");
+        assert_eq!(
+            eval_del
+                .violations
+                .iter()
+                .find(|v| v.centroid_col == col35)
+                .expect("del C35")
+                .severity_tier,
+            ViolationSeverityTier::UltraconservedError
+        );
+    }
+
+    #[test]
+    fn pr3_rw2_unanchored_active_site_knockout_zero_fpr_true_negatives() {
+        let (centroid, prof, col35) = pr3_centroid_80_with_c35();
+        let contacts = [col35];
+
+        // 1. Natural pseudoenzyme / apo-paralog (~68% aligned-span ID, >5 subs).
+        let mut pseudo = centroid.clone();
+        pseudo[35] = Residue::S;
+        for pos in (0..80).step_by(3) {
+            if pos != 35 {
+                pseudo[pos] = if pseudo[pos] == Residue::G {
+                    Residue::P
+                } else {
+                    Residue::G
+                };
+            }
+        }
+        let eval_pseudo = evaluate_construct_domain_violations(&mk_eval_spec(
+            &pseudo, &centroid, &prof, &contacts,
+        ))
+        .expect("eval pseudo");
+        assert!(
+            eval_pseudo
+                .violations
+                .iter()
+                .all(|v| v.severity_tier != ViolationSeverityTier::UltraconservedError)
+        );
+
+        // 2. Exact WT vault member (`is_exact_vault_member: true`).
+        let mut exact_mut = centroid.clone();
+        exact_mut[35] = Residue::A;
+        let mut exact_spec = mk_eval_spec(&exact_mut, &centroid, &prof, &contacts);
+        exact_spec.is_exact_vault_member = true;
+        let eval_exact_wt =
+            evaluate_construct_domain_violations(&exact_spec).expect("eval exact wt");
+        assert!(
+            eval_exact_wt
+                .violations
+                .iter()
+                .all(|v| v.severity_tier != ViolationSeverityTier::UltraconservedError)
+        );
+
+        // 3. Apo pseudoenzyme matching its own 100%-ID crystal (crystal carries `S` at col 35).
+        let mut apo_crystal = centroid.clone();
+        apo_crystal[35] = Residue::S;
+        let mut apo_spec = mk_eval_spec(&apo_crystal, &centroid, &prof, &contacts);
+        apo_spec.reference_3d_residues = Some(&apo_crystal);
+        let eval_apo_3d = evaluate_construct_domain_violations(&apo_spec).expect("eval apo 3d");
+        assert!(
+            eval_apo_3d
+                .violations
+                .iter()
+                .all(|v| v.severity_tier != ViolationSeverityTier::UltraconservedError)
+        );
+
+        // 4. 95%-ID ortholog of a vault pseudoenzyme member carrying `S` at col 35.
+        let mut pseudo_ortholog = apo_crystal.clone();
+        for pos in [2usize, 6usize] {
+            pseudo_ortholog[pos] = if pseudo_ortholog[pos] == Residue::A {
+                Residue::V
+            } else {
+                Residue::A
+            };
+        }
+        let mut orth_spec = mk_eval_spec(&pseudo_ortholog, &centroid, &prof, &contacts);
+        orth_spec.best_parent_member_residues = Some(&apo_crystal);
+        let eval_orth = evaluate_construct_domain_violations(&orth_spec).expect("eval orth");
+        assert!(
+            eval_orth
+                .violations
+                .iter()
+                .all(|v| v.severity_tier != ViolationSeverityTier::UltraconservedError)
+        );
+    }
+
+    #[test]
+    fn pr3_explicit_parent_envelope_shared_sub_del_exemption_and_exact_member_override() {
+        let (mut centroid, mut prof, col35) = pr3_centroid_80_with_c35();
+        centroid[15] = Residue::H;
+        centroid[60] = Residue::D;
+        for &c in &[15usize, 60usize] {
+            let mut counts = [0u32; Residue::COUNT];
+            counts[centroid[c].as_usize()] = 100;
+            prof.columns[c] = ColumnConservationStats::from_counts(
+                CentroidCol0::try_from_usize(c).expect("c"),
+                &counts,
+                100,
+                centroid[c],
+            );
+        }
+        let col60 = CentroidCol0::new(60).expect("c60");
+        let c35 = [col35];
+
+        // 1. Shared substitution (`query == parent != consensus`) -> exempted (`0` violations).
+        let mut wt_lineage = centroid.clone();
+        wt_lineage[35] = Residue::S;
+        let mut s_sub = mk_eval_spec(&wt_lineage, &centroid, &prof, &c35);
+        s_sub.has_explicit_reference_parent = true;
+        s_sub.explicit_parent_residues = Some(&wt_lineage);
+        assert!(
+            evaluate_construct_domain_violations(&s_sub)
+                .expect("sub")
+                .violations
+                .is_empty()
+        );
+
+        // 2. Shared deletion (`query` and `parent` both delete col 35) -> exempted (`0` violations).
+        let mut wt_del = centroid.clone();
+        wt_del.remove(35);
+        let mut s_del = mk_eval_spec(&wt_del, &centroid, &prof, &c35);
+        s_del.has_explicit_reference_parent = true;
+        s_del.explicit_parent_residues = Some(&wt_del);
+        assert!(
+            evaluate_construct_domain_violations(&s_del)
+                .expect("del")
+                .violations
+                .is_empty()
+        );
+
+        // 3a. Full-length WT differing outside cropped parent 20..70 (no `--cluster-id`) -> NOT escalated.
+        let cropped_parent = centroid[20..70].to_vec();
+        let mut full_wt = centroid.clone();
+        full_wt[15] = Residue::A;
+        let c35_60 = [col35, col60];
+        let mut s_out = mk_eval_spec(&full_wt, &centroid, &prof, &c35_60);
+        s_out.is_exact_vault_member = true;
+        s_out.has_explicit_reference_parent = false;
+        s_out.explicit_parent_residues = Some(&cropped_parent);
+        assert!(
+            evaluate_construct_domain_violations(&s_out)
+                .expect("outside without cluster selector")
+                .violations
+                .iter()
+                .all(|v| v.severity_tier != ViolationSeverityTier::UltraconservedError)
+        );
+
+        // 3b. Companion: when `--cluster-id` IS also passed (`has_explicit_reference_parent: true`,
+        //     `is_exact_vault_member: false`), columns outside cropped parent preserve explicit cluster anchoring.
+        let mut s_out_cid = mk_eval_spec(&full_wt, &centroid, &prof, &c35_60);
+        s_out_cid.is_exact_vault_member = false;
+        s_out_cid.has_explicit_reference_parent = true;
+        s_out_cid.explicit_parent_residues = Some(&cropped_parent);
+        let col15 = CentroidCol0::new(15).expect("c15");
+        assert_eq!(
+            evaluate_construct_domain_violations(&s_out_cid)
+                .expect("outside with cluster selector")
+                .violations
+                .iter()
+                .find(|v| v.centroid_col == col15)
+                .expect("H15A")
+                .severity_tier,
+            ViolationSeverityTier::UltraconservedError
+        );
+
+        // 4. Exact vault member `A` vs. distinct parent `B` overrides exact-member bypass inside envelope.
+        let mut member_a = centroid.clone();
+        member_a[35] = Residue::A;
+        let mut s_ab = mk_eval_spec(&member_a, &centroid, &prof, &c35);
+        s_ab.is_exact_vault_member = true;
+        s_ab.has_explicit_reference_parent = true;
+        s_ab.explicit_parent_residues = Some(&centroid);
+        let eval_ab = evaluate_construct_domain_violations(&s_ab).expect("A vs B");
+        assert_eq!(
+            eval_ab
+                .violations
+                .iter()
+                .find(|v| v.centroid_col == col35)
+                .expect("C35A")
+                .severity_tier,
+            ViolationSeverityTier::UltraconservedError
+        );
+    }
+
+    #[test]
+    fn pr3_rw2_active_site_deletion_escalates_even_when_3d_crystal_has_unmodeled_loop() {
+        let (centroid, prof, col35) = pr3_centroid_80_with_c35();
+        let contacts = [col35];
+        // Query deletes active-site C35; crystal reference is cropped (`centroid[40..80]`) or
+        // misses the active-site loop around col 35 -> `None == None` MUST NOT suppress Guard-3 ERROR!
+        let mut del_c35 = centroid.clone();
+        del_c35.remove(35);
+        for ref_3d in [&centroid[40..80], del_c35.as_slice()] {
+            let mut spec = mk_eval_spec(&del_c35, &centroid, &prof, &contacts);
+            spec.reference_3d_residues = Some(ref_3d);
+            let eval = evaluate_construct_domain_violations(&spec).expect("del with 3d gap");
+            assert_eq!(
+                eval.violations
+                    .iter()
+                    .find(|v| v.centroid_col == col35)
+                    .expect("del C35 must escalate despite unmodeled 3D crystal loop")
+                    .severity_tier,
+                ViolationSeverityTier::UltraconservedError
+            );
+        }
     }
 }

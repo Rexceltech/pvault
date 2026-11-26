@@ -19,19 +19,20 @@ pub(super) use self::diagnostics_view::{
 };
 #[cfg(test)]
 pub(super) use self::domain_cover::MultiDomainFitnessAccumulator;
+#[cfg(test)]
+pub(crate) use self::domain_cover::{
+    AlignedQueryBlock, DomainScopedFitnessGuards, FitnessAnchoringMode, FitnessScopeCandidate,
+    FitnessUnanchoredGuard, MultiDomainFitnessInput, aligned_intervals_from_cols,
+    aligned_intervals_from_cols_with_map, build_buried_structured_core_centroid_states,
+    build_multidomain_fitness_outcome, collect_unscored_out_of_domain_positions,
+    compute_aligned_span_and_unaudited_segments, compute_domain_cover_windows,
+    compute_mature_scored_span_and_count, find_uncovered_domain_segments,
+    has_high_confidence_core_deletion, resolve_fitness_scope, select_non_overlapping_domain_cover,
+    strip_micro_islands_fixed_point,
+};
 pub(crate) use self::domain_cover::{
     CachedDomainEvoEntry, DomainCoverSegment, compute_domain_cover_topologies,
     extract_effective_domain_topology, is_flank_idr_or_sp_tm_overhang,
-};
-#[cfg(test)]
-pub(crate) use self::domain_cover::{
-    DomainScopedFitnessGuards, FitnessAnchoringMode, FitnessScopeCandidate, FitnessUnanchoredGuard,
-    MultiDomainFitnessInput, aligned_intervals_from_cols, aligned_intervals_from_cols_with_map,
-    build_buried_structured_core_centroid_states, build_multidomain_fitness_outcome,
-    collect_unscored_out_of_domain_positions, compute_aligned_span_and_unaudited_segments,
-    compute_domain_cover_windows, compute_mature_scored_span_and_count,
-    find_uncovered_domain_segments, has_high_confidence_core_deletion, resolve_fitness_scope,
-    select_non_overlapping_domain_cover,
 };
 pub(crate) use self::frames::ExpressedPolypeptide;
 #[cfg(test)]
@@ -112,10 +113,9 @@ use std::borrow::Cow;
 #[derive(Default)]
 pub(super) struct ChainEvolutionaryAnd3dExtras {
     pub(super) clade_outcome: CladeEvalOutcome,
-    /// Decoupled `Mpnn3dOnly` fitness outcome when `clade_outcome` is `NoCluster`,
-    /// `ShallowClade`, or `UnalignedMismatch` while `include_epistasis == true` and a 3D template
-    /// + `ProteinMPNN` weights are available (`INV-MPNN-WAVE2-ENSEMBLE-MATH-4`).
-    pub(super) mpnn_3d_fitness_outcome: Option<FitnessEvalOutcome>,
+    /// Single unified mutational `ΔE` fitness outcome covering MSA-only, `MsaPlusMpnn3d`, and
+    /// standalone `Mpnn3dOnly` scoring (`INV-PR3-ANCHOR-COMPILE-TIME-1`).
+    pub(super) fitness_outcome: FitnessEvalOutcome,
     pub(super) pross_outcome:
         RescueTrackOutcome<pvault_3d::ProssRescueMutationDto, ProssRescueAbstention>,
     pub(super) serp_outcome: RescueTrackOutcome<pvault_3d::SerpPatchDto, SerpRescueAbstention>,
@@ -133,17 +133,8 @@ pub(super) struct ChainEvolutionaryAnd3dExtras {
 
 impl ChainEvolutionaryAnd3dExtras {
     #[inline]
-    pub(super) fn resolved_fitness_outcome(&self) -> Option<&FitnessEvalOutcome> {
-        match &self.clade_outcome {
-            CladeEvalOutcome::Evaluated { fitness, .. } => {
-                if fitness.scored().is_some() {
-                    Some(fitness)
-                } else {
-                    self.mpnn_3d_fitness_outcome.as_ref().or(Some(fitness))
-                }
-            }
-            _ => self.mpnn_3d_fitness_outcome.as_ref(),
-        }
+    pub(super) fn resolved_fitness_outcome(&self) -> &FitnessEvalOutcome {
+        &self.fitness_outcome
     }
 }
 
@@ -280,6 +271,7 @@ pub(crate) struct SingleChainAuditInput<'a> {
     pub(super) builtin_fusion: Option<BuiltInFusionTagHit>,
     pub(super) cluster_hits: &'a [TransitiveClusterHit],
     pub(super) exact_member_anchor: Option<crate::ExactMemberAnchor>,
+    pub(super) explicit_parent: Option<&'a crate::dto::ResolvedParentChain>,
     pub(super) bundle_opt: Option<&'a SynthesizedMsaBundle>,
     pub(super) query: &'a ConstructAuditQuery<'a>,
     pub(super) forced_cid: Option<ClusterId>,
@@ -2802,6 +2794,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let evo_in = domain_cover::CladeEpistasisEvalInput {
             chain,
             query,
+            explicit_parent: input.explicit_parent,
             exact_member_anchor: input.exact_member_anchor,
             pre_resolved_3d,
             vetted_contacts: spine.vetted_cofactor_contacts.as_ref(),

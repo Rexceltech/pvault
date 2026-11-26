@@ -445,10 +445,16 @@ impl<S: VaultStorage> McpServer<S> {
         let dms_top_k = (explicit_output_path.is_some() && has_dms)
             .then_some(usize::from(MAX_DMS_WINDOW_COLS) * 19);
 
+        let parent_opt = params
+            .parent
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let report = target.svc.audit_construct(&ConstructAuditQuery {
             fasta_or_seq,
             vault_name: Some(target.vault_name.as_str()),
             cluster_selector: target.explicit_cid.map(ClusterSelector::ById),
+            parent: parent_opt,
             candidate_seqs: target.where_bm.as_ref(),
             intent,
             host,
@@ -571,6 +577,52 @@ impl<S: VaultStorage> McpServer<S> {
         })
     }
 
+    fn resolve_seq_hint_evaluate_target(
+        &self,
+        spec: &EvaluateTargetSpec<'_>,
+        hint: &str,
+    ) -> anyhow::Result<ResolvedEvaluateTarget<S>> {
+        let params = spec.params;
+        let is_explicit_multi_vault_group =
+            !Self::is_default_vault_request(params.vault.as_deref())
+                && self
+                    .resolve_vault_targets(params.vault.as_deref())
+                    .is_ok_and(|g| g.len() > 1);
+        if is_explicit_multi_vault_group {
+            match self.resolve_construct_vault_and_cluster(
+                params.vault.as_deref(),
+                None,
+                None,
+                Some(hint),
+                None,
+            ) {
+                Ok((vault_name, svc, cid)) => {
+                    return Ok(ResolvedEvaluateTarget {
+                        vault_name,
+                        svc,
+                        explicit_cid: spec.has_suite_req.then_some(cid),
+                        where_bm: None,
+                    });
+                }
+                Err(err) if spec.has_suite_req && spec.fasta_or_seq.is_empty() => {
+                    return Err(err);
+                }
+                Err(_) => {}
+            }
+        }
+        // INV-MCP-DEFAULT-VAULT-SINGLE-PASS-6: Omitted/default or single-vault sequence-only
+        // and batch-only calls route directly to the single resolved primary vault in one pass
+        // without multi-vault fan-out or duplicate pre-search.
+        let (vault_name, svc) =
+            self.resolve_smart_primary_vault(params.vault.as_deref(), None, None)?;
+        Ok(ResolvedEvaluateTarget {
+            vault_name,
+            svc,
+            explicit_cid: None,
+            where_bm: None,
+        })
+    }
+
     fn resolve_evaluate_construct_target(
         &self,
         spec: &EvaluateTargetSpec<'_>,
@@ -630,36 +682,14 @@ impl<S: VaultStorage> McpServer<S> {
         }
 
         if let Some(hint) = seq_hint {
-            let is_explicit_multi_vault_group =
-                !Self::is_default_vault_request(params.vault.as_deref())
-                    && self
-                        .resolve_vault_targets(params.vault.as_deref())
-                        .is_ok_and(|g| g.len() > 1);
-            if is_explicit_multi_vault_group {
-                match self.resolve_construct_vault_and_cluster(
-                    params.vault.as_deref(),
-                    None,
-                    None,
-                    Some(hint),
-                    None,
-                ) {
-                    Ok((vault_name, svc, cid)) => {
-                        return Ok(ResolvedEvaluateTarget {
-                            vault_name,
-                            svc,
-                            explicit_cid: spec.has_suite_req.then_some(cid),
-                            where_bm: None,
-                        });
-                    }
-                    Err(err) if spec.has_suite_req && spec.fasta_or_seq.is_empty() => {
-                        return Err(err);
-                    }
-                    Err(_) => {}
-                }
-            }
-            // INV-MCP-DEFAULT-VAULT-SINGLE-PASS-6: Omitted/default or single-vault sequence-only
-            // and batch-only calls route directly to the single resolved primary vault in one pass
-            // without multi-vault fan-out or duplicate pre-search.
+            return self.resolve_seq_hint_evaluate_target(spec, hint);
+        }
+
+        let has_parent = params
+            .parent
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        if has_parent && spec.has_suite_req {
             let (vault_name, svc) =
                 self.resolve_smart_primary_vault(params.vault.as_deref(), None, None)?;
             return Ok(ResolvedEvaluateTarget {

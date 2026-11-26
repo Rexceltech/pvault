@@ -144,47 +144,57 @@ fn rm145_wave2_decoupled_mpnn_3d_only_diagnostics_suppress_skipped_and_respect_v
         .filter_map(|&b| Residue::from_ascii(b))
         .collect();
     let chain = make_minimal_chain_dto(&seq);
+    let run_mpnn_diags = |fitness_outcome: &FitnessEvalOutcome| {
+        build_single_chain_diagnostics(&ChainDiagnosticsInput {
+            chain: &chain,
+            vault_name: Some("sprot2503"),
+            execution_mode: crate::chain_eval::ChainAuditExecutionMode::FullProtein,
+            policy: crate::AuditPolicyContext::for_intent(ConstructCompartmentIntent::Cytosolic),
+            stoichiometry: crate::chain_eval::ComplexStoichiometryKind::Monomer,
+            ortholog_ctx: OrthologComplexContext::MonomerOrHomomer,
+            biology: crate::chain_eval::ChainBiologyClass::default(),
+            liability_motifs: &[],
+            nglyc_sites: &[],
+            selenocysteine_positions: &[],
+            raw_membrane_n_term_topology:
+                pvault_core::biophysics::MembraneNTermTopology::Indeterminate,
+            quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
+            post_sp_cys_count: chain.cys_count,
+            clade_outcome: &CladeEvalOutcome::NoCluster,
+            fitness_outcome,
+            pross_outcome: &RescueTrackOutcome::NotRequested,
+            serp_outcome: &RescueTrackOutcome::NotRequested,
+            surface_cys_eval: &crate::chain_eval::SurfaceCysEval::Skipped,
+            domain_completeness: crate::chain_eval::DomainCompleteness::NotApplicable,
+            linker_eval: &crate::chain_eval::LinkerEvalOutcome::Unannotated,
+            crop_decision: &CropDecision::NotNeeded,
+            raw_has_native_leading_sp: false,
+            suite_flags: AuditSuiteRequestFlags::default(),
+            is_cropped_slice: false,
+            one_d_ctx: OneDDiagnosticsContext::default(),
+        })
+    };
 
     // 1. Destabilizing buried-core Mpnn3dOnly on CladeEvalOutcome::NoCluster suppresses
     //    EPISTASIS_FITNESS_SKIPPED and emits EVOLUTIONARY_FITNESS_DESTABILIZING.
-    let destab_outcome = FitnessEvalOutcome::scored_from_summary(ConstructFitnessSummary {
-        mutated_positions: 1,
-        delta_e_indep: -4.5,
-        delta_e_total: -4.5,
-        effect_class: Some(MutationalEffectClass::Destabilizing),
-        reference_accession: Some("1ABC_A".to_owned()),
-        reference_pct_id: 97.5,
-        mpnn_3d_delta_e: Some(-3.12),
-        fitness_source: Some(FitnessSource::Mpnn3dOnly),
-        ..ConstructFitnessSummary::default()
-    });
-    let diags_destab = build_single_chain_diagnostics(&ChainDiagnosticsInput {
-        chain: &chain,
-        vault_name: Some("sprot2503"),
-        execution_mode: crate::chain_eval::ChainAuditExecutionMode::FullProtein,
-        policy: crate::AuditPolicyContext::for_intent(ConstructCompartmentIntent::Cytosolic),
-        stoichiometry: crate::chain_eval::ComplexStoichiometryKind::Monomer,
-        ortholog_ctx: OrthologComplexContext::MonomerOrHomomer,
-        biology: crate::chain_eval::ChainBiologyClass::default(),
-        liability_motifs: &[],
-        nglyc_sites: &[],
-        selenocysteine_positions: &[],
-        raw_membrane_n_term_topology: pvault_core::biophysics::MembraneNTermTopology::Indeterminate,
-        quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
-        post_sp_cys_count: chain.cys_count,
-        clade_outcome: &CladeEvalOutcome::NoCluster,
-        mpnn_3d_fitness_outcome: Some(&destab_outcome),
-        pross_outcome: &RescueTrackOutcome::NotRequested,
-        serp_outcome: &RescueTrackOutcome::NotRequested,
-        surface_cys_eval: &crate::chain_eval::SurfaceCysEval::Skipped,
-        domain_completeness: crate::chain_eval::DomainCompleteness::NotApplicable,
-        linker_eval: &crate::chain_eval::LinkerEvalOutcome::Unannotated,
-        crop_decision: &CropDecision::NotNeeded,
-        raw_has_native_leading_sp: false,
-        suite_flags: AuditSuiteRequestFlags::default(),
-        is_cropped_slice: false,
-        one_d_ctx: OneDDiagnosticsContext::default(),
-    });
+    let destab_outcome = FitnessEvalOutcome::scored_from_summary_with_anchor(
+        ConstructFitnessSummary {
+            mutated_positions: 1,
+            delta_e_indep: -4.5,
+            delta_e_total: -4.5,
+            effect_class: Some(MutationalEffectClass::Destabilizing),
+            reference_accession: Some("1ABC_A".to_owned()),
+            reference_pct_id: 97.5,
+            mpnn_3d_delta_e: Some(-3.12),
+            fitness_source: Some(FitnessSource::Mpnn3dOnly),
+            ..ConstructFitnessSummary::default()
+        },
+        crate::chain_eval::ReferenceAnchor::StructureTemplate {
+            template_acc: Some("1ABC_A".to_owned()),
+            explicit_cluster: false,
+        },
+    );
+    let diags_destab = run_mpnn_diags(&destab_outcome);
     assert!(
         !diags_destab
             .iter()
@@ -200,43 +210,23 @@ fn rm145_wave2_decoupled_mpnn_3d_only_diagnostics_suppress_skipped_and_respect_v
     );
 
     // 2. Benign unanchored ortholog (`effect_class: None`) NEVER emits Destabilizing Warning!
-    let benign_outcome = FitnessEvalOutcome::scored_from_summary(ConstructFitnessSummary {
-        mutated_positions: 2,
-        delta_e_indep: -2.1,
-        delta_e_total: -2.1,
-        reference_accession: Some("1ABC_A".to_owned()),
-        reference_pct_id: 95.0,
-        mpnn_3d_delta_e: Some(-1.45),
-        fitness_source: Some(FitnessSource::Mpnn3dOnly),
-        ..ConstructFitnessSummary::default()
-    });
-    let diags_benign = build_single_chain_diagnostics(&ChainDiagnosticsInput {
-        chain: &chain,
-        vault_name: Some("sprot2503"),
-        execution_mode: crate::chain_eval::ChainAuditExecutionMode::FullProtein,
-        policy: crate::AuditPolicyContext::for_intent(ConstructCompartmentIntent::Cytosolic),
-        stoichiometry: crate::chain_eval::ComplexStoichiometryKind::Monomer,
-        ortholog_ctx: OrthologComplexContext::MonomerOrHomomer,
-        biology: crate::chain_eval::ChainBiologyClass::default(),
-        liability_motifs: &[],
-        nglyc_sites: &[],
-        selenocysteine_positions: &[],
-        raw_membrane_n_term_topology: pvault_core::biophysics::MembraneNTermTopology::Indeterminate,
-        quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
-        post_sp_cys_count: chain.cys_count,
-        clade_outcome: &CladeEvalOutcome::NoCluster,
-        mpnn_3d_fitness_outcome: Some(&benign_outcome),
-        pross_outcome: &RescueTrackOutcome::NotRequested,
-        serp_outcome: &RescueTrackOutcome::NotRequested,
-        surface_cys_eval: &crate::chain_eval::SurfaceCysEval::Skipped,
-        domain_completeness: crate::chain_eval::DomainCompleteness::NotApplicable,
-        linker_eval: &crate::chain_eval::LinkerEvalOutcome::Unannotated,
-        crop_decision: &CropDecision::NotNeeded,
-        raw_has_native_leading_sp: false,
-        suite_flags: AuditSuiteRequestFlags::default(),
-        is_cropped_slice: false,
-        one_d_ctx: OneDDiagnosticsContext::default(),
-    });
+    let benign_outcome = FitnessEvalOutcome::scored_from_summary_with_anchor(
+        ConstructFitnessSummary {
+            mutated_positions: 2,
+            delta_e_indep: -2.1,
+            delta_e_total: -2.1,
+            reference_accession: Some("1ABC_A".to_owned()),
+            reference_pct_id: 95.0,
+            mpnn_3d_delta_e: Some(-1.45),
+            fitness_source: Some(FitnessSource::Mpnn3dOnly),
+            ..ConstructFitnessSummary::default()
+        },
+        crate::chain_eval::ReferenceAnchor::StructureTemplate {
+            template_acc: Some("1ABC_A".to_owned()),
+            explicit_cluster: false,
+        },
+    );
+    let diags_benign = run_mpnn_diags(&benign_outcome);
     assert!(
         !diags_benign
             .iter()
@@ -263,8 +253,18 @@ fn rm145_wave2_max_mpnn_residues_guard_and_wt_exact_zero_point() {
         .collect();
     let p3d = build_synthetic_p3d(&seq, "1TINY_A");
     let mut cache = ChainMpnnCache::default();
-    let outcome = try_evaluate_mpnn_3d_only_fitness_outcome(&seq, &p3d, &models, false, &mut cache)
-        .expect("WT Mpnn3dOnly outcome");
+    let outcome = try_evaluate_mpnn_3d_only_fitness_outcome(
+        &crate::chain_eval::mpnn::Mpnn3dOnlyEvalInput {
+            mature_residues: &seq,
+            mature_start_offset0: 0,
+            p3d: &p3d,
+            mpnn_models: &models,
+            explicit_cluster_selector: false,
+            explicit_parent: None,
+        },
+        &mut cache,
+    )
+    .expect("WT Mpnn3dOnly outcome");
     let summary = outcome.scored().expect("WT Mpnn3dOnly summary");
     assert_eq!(summary.fitness_source, Some(FitnessSource::Mpnn3dOnly));
     assert_eq!(summary.mutated_positions, 0);
@@ -276,8 +276,18 @@ fn rm145_wave2_max_mpnn_residues_guard_and_wt_exact_zero_point() {
     let mut huge_p3d = build_synthetic_p3d(&seq, "1HUGE_A");
     huge_p3d.atoms0 = vec![huge_p3d.atoms0[0]; MAX_MPNN_RESIDUES + 1];
     assert!(
-        try_evaluate_mpnn_3d_only_fitness_outcome(&huge_seq, &huge_p3d, &models, false, &mut cache)
-            .is_none(),
+        try_evaluate_mpnn_3d_only_fitness_outcome(
+            &crate::chain_eval::mpnn::Mpnn3dOnlyEvalInput {
+                mature_residues: &huge_seq,
+                mature_start_offset0: 0,
+                p3d: &huge_p3d,
+                mpnn_models: &models,
+                explicit_cluster_selector: false,
+                explicit_parent: None,
+            },
+            &mut cache,
+        )
+        .is_none(),
         "Chains > MAX_MPNN_RESIDUES must cleanly abstain (INV-MPNN-WAVE2-BOUNDED-MEM-3)"
     );
 }
@@ -489,9 +499,18 @@ fn rm145_wave2_r1_explicit_anchor_terminal_truncation_scores_destabilizing() {
     let long_p3d = build_synthetic_p3d(&long_res, "1LONG_A");
     let trunc_res = &long_res[..long_res.len() - 18];
     let mut cache = ChainMpnnCache::default();
-    let trunc_outcome =
-        try_evaluate_mpnn_3d_only_fitness_outcome(trunc_res, &long_p3d, &models, true, &mut cache)
-            .expect("trunc outcome");
+    let trunc_outcome = try_evaluate_mpnn_3d_only_fitness_outcome(
+        &crate::chain_eval::mpnn::Mpnn3dOnlyEvalInput {
+            mature_residues: trunc_res,
+            mature_start_offset0: 0,
+            p3d: &long_p3d,
+            mpnn_models: &models,
+            explicit_cluster_selector: true,
+            explicit_parent: None,
+        },
+        &mut cache,
+    )
+    .expect("trunc outcome");
     let trunc_summary = trunc_outcome.scored().expect("trunc summary");
     assert!(
         trunc_summary.delta_e_total < -1.0,

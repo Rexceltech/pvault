@@ -4,9 +4,11 @@ use super::ChainEvolutionaryAnd3dExtras;
 use super::frames::{ExpressedPolypeptide, MatureCargoView};
 use super::outcomes::{
     CladeAlignmentStats, CladeEvalOutcome, DeepCladeEvidence, FitnessEvalOutcome, ReferenceAnchor,
+    ShallowCladeReason,
 };
 use crate::dto::{
     ConstructAuditQuery, ConstructColumnViolationDto, ConstructDefectKind, DomainAttributionDto,
+    ResolvedParentChain,
 };
 use crate::linkers_orthologs::PreDomakPdomResult;
 use crate::structural_model::{DomainResidueMap, DomainTopologySpan};
@@ -159,6 +161,7 @@ impl<'a> ChainDomainArchitecture<'a> {
 pub(super) struct CladeEpistasisEvalInput<'a> {
     pub(super) chain: &'a ParsedFastaChain,
     pub(super) query: &'a ConstructAuditQuery<'a>,
+    pub(super) explicit_parent: Option<&'a ResolvedParentChain>,
     pub(super) exact_member_anchor: Option<crate::ExactMemberAnchor>,
     pub(super) pre_resolved_3d: Option<&'a PrecomputedCluster3d>,
     pub(super) vetted_contacts: super::holo_propagate::VettedCofactorContacts<'a>,
@@ -450,6 +453,124 @@ pub(crate) struct FitnessScopeCandidate<'a> {
     pub(crate) has_sub_glocal_fitness_window: bool,
 }
 
+/// Unified explicit-parent [`FitnessScope`] resolver shared across single-chain MSA, multi-domain
+/// MSA, and standalone `Mpnn3dOnly` scoring (`INV-PR3-PARENT-EXACT-DIFF-5` Contract A).
+///
+/// Leaves [`resolve_fitness_scope`] (`INV-PR4-FITNESS-SCOPE-1`) completely unchanged for
+/// unanchored/centroid audits while guaranteeing consistent `WholeCargo` vs. `DomainScoped` vs.
+/// `None` (`AbstainedLowCoverage`) transitions for all `explicit_parent` audits.
+pub(crate) fn resolve_explicit_parent_fitness_scope(
+    mature_len: usize,
+    parent_scored_cols: usize,
+    scored_span: Option<ConstructSpan1>,
+) -> Option<FitnessScope> {
+    if mature_len == 0 || parent_scored_cols < MIN_DOMAIN_SCOPED_SPAN_AA {
+        return None;
+    }
+    let cov_pct = aligned_coverage_pct(parent_scored_cols, mature_len);
+    if !cov_pct.is_finite() {
+        return None;
+    }
+    let outside_mature = mature_len.saturating_sub(parent_scored_cols);
+    if cov_pct >= MIN_PARENT_FITNESS_COVERAGE_PCT
+        && outside_mature < MIN_UNCOVERED_DOMAIN_SEGMENT_LEN
+    {
+        return Some(FitnessScope::WholeCargo);
+    }
+    let span = scored_span?;
+    if usize::from(span.len_u16()) < MIN_DOMAIN_SCOPED_SPAN_AA {
+        return None;
+    }
+    let rounded_cov = ((cov_pct.clamp(0.1, 100.0)) * 10.0).round() / 10.0;
+    Some(FitnessScope::DomainScoped {
+        scored_span: span,
+        cargo_coverage_pct: rounded_cov,
+    })
+}
+
+/// Minimum aligned overlap (`30 aa`) and aligned-span identity (`50.0%`) required before an
+/// explicit `parent` sequence activates parent-anchored fitness or conservation evaluation
+/// (`INV-PR3-PARENT-EXACT-DIFF-5`).
+const MIN_EXPLICIT_PARENT_ALIGNED_COLS: usize = 30;
+const MIN_EXPLICIT_PARENT_ALIGNED_PCT_ID: f32 = 50.0;
+/// Terminal padding (`<= 25 aa`) retained around `query`'s aligned span on `parent` when passing
+/// `explicit_parent_residues` into `viewport.rs`, matching `classify_column_defect`'s `< 25 aa`
+/// terminal deletion window while preventing `50–268 MiB` polyprotein Gotoh trace allocations.
+const EXPLICIT_PARENT_VIEWPORT_PAD_AA: usize = 25;
+
+#[derive(Copy, Clone, Debug)]
+struct AlignedExplicitParentSlice {
+    q_lo: usize,
+    q_hi: usize,
+    p_lo: usize,
+    p_hi: usize,
+    padded_p_lo: usize,
+    padded_p_hi: usize,
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Protein chain lengths <= 16,384 fit losslessly in f32 mantissa"
+)]
+fn align_query_slice_to_explicit_parent(
+    query_slice: &[Residue],
+    parent_res: &[Residue],
+    min_query_cov_pct: Option<usize>,
+) -> Option<AlignedExplicitParentSlice> {
+    if query_slice.is_empty() || parent_res.is_empty() {
+        return None;
+    }
+    let proj = FrameProjection::<Construct, Construct>::build(query_slice, parent_res);
+    let mut aligned_cols = 0usize;
+    let mut exact_matches = 0usize;
+    let mut first_q = None;
+    let mut last_q = 0usize;
+    let mut first_p = None;
+    let mut last_p = 0usize;
+    for (qi, &q_aa) in query_slice.iter().enumerate() {
+        if let Some(p0) = proj.project_raw_0based(qi) {
+            let pi = p0.as_usize();
+            if let Some(&p_aa) = parent_res.get(pi) {
+                aligned_cols += 1;
+                if q_aa == p_aa {
+                    exact_matches += 1;
+                }
+                first_q.get_or_insert(qi);
+                last_q = qi;
+                first_p.get_or_insert(pi);
+                last_p = pi;
+            }
+        }
+    }
+    let (Some(q_lo), Some(p_lo)) = (first_q, first_p) else {
+        return None;
+    };
+    if aligned_cols < MIN_EXPLICIT_PARENT_ALIGNED_COLS {
+        return None;
+    }
+    let aligned_pct_id = (exact_matches as f32) * 100.0 / (aligned_cols as f32);
+    if aligned_pct_id < MIN_EXPLICIT_PARENT_ALIGNED_PCT_ID {
+        return None;
+    }
+    if let Some(min_cov) = min_query_cov_pct
+        && aligned_cols.saturating_mul(100) < query_slice.len().saturating_mul(min_cov)
+    {
+        return None;
+    }
+    let padded_p_lo = p_lo.saturating_sub(EXPLICIT_PARENT_VIEWPORT_PAD_AA);
+    let padded_p_hi = last_p
+        .saturating_add(EXPLICIT_PARENT_VIEWPORT_PAD_AA)
+        .min(parent_res.len() - 1);
+    Some(AlignedExplicitParentSlice {
+        q_lo,
+        q_hi: last_q,
+        p_lo,
+        p_hi: last_p,
+        padded_p_lo,
+        padded_p_hi,
+    })
+}
+
 /// Resolves the closed 4-surface [`FitnessScope`] governing whether mutational ΔE scoring runs as
 /// `WholeCargo`, `DomainScoped`, or abstains (`None` -> `AbstainedLowCoverage`)
 /// (`INV-PR4-FITNESS-SCOPE-1`).
@@ -548,11 +669,24 @@ pub(crate) fn collect_unscored_out_of_domain_positions(
     parent_residues: &[Residue],
     scored_span: ConstructSpan1,
 ) -> Vec<ConstructPos1> {
-    let mature_res = mature.residues();
+    let mat_s0 = usize::from(mature.expressed_span().start_1based().saturating_sub(1));
+    collect_unscored_out_of_domain_positions_raw(
+        mature.residues(),
+        mat_s0,
+        parent_residues,
+        scored_span,
+    )
+}
+
+pub(super) fn collect_unscored_out_of_domain_positions_raw(
+    mature_res: &[Residue],
+    mat_s0: usize,
+    parent_residues: &[Residue],
+    scored_span: ConstructSpan1,
+) -> Vec<ConstructPos1> {
     if mature_res.is_empty() || parent_residues.is_empty() || mature_res == parent_residues {
         return Vec::new();
     }
-    let mat_s0 = usize::from(mature.expressed_span().start_1based().saturating_sub(1));
     let sc_start = scored_span.start_1based();
     let sc_end = scored_span.end_1based();
     let mut out = Vec::new();
@@ -642,11 +776,11 @@ const SW_OVEREXTENSION_SUB_TWILIGHT_ID_PCT: usize = 25;
 const SW_CORE_BLOCK_MIN_LEN: usize = 45;
 const SW_CORE_BLOCK_MIN_ID_PCT: usize = 50;
 
-#[derive(Copy, Clone)]
-struct AlignedQueryBlock {
-    s0: usize,
-    e0: usize,
-    exact_matches: usize,
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AlignedQueryBlock {
+    pub(crate) s0: usize,
+    pub(crate) e0: usize,
+    pub(crate) exact_matches: usize,
 }
 
 impl AlignedQueryBlock {
@@ -746,7 +880,16 @@ fn collect_aligned_query_blocks(
     blocks
 }
 
-fn strip_micro_islands_fixed_point(blocks: &mut Vec<AlignedQueryBlock>) {
+/// Maximum length (`24 aa`) and maximum exact identity (`< 45%`) for a strictly interior
+/// Smith-Waterman micro-island stripped inside a large chimeric insertion (`INV-PR3-INTERIOR-ISLAND-7`,
+/// `RW-13`, e.g., `2RH1_A` `ADRB2–T4L` 16-aa spurious interior block `296..=311`).
+const INTERIOR_SPURIOUS_ISLAND_MAX_LEN: usize = 24;
+const INTERIOR_SPURIOUS_ISLAND_MAX_ID_PCT: usize = 45;
+const INTERIOR_SPURIOUS_ISLAND_WIDE_GAP_MIN: usize = 40;
+const INTERIOR_SPURIOUS_ISLAND_ASYM_GAP_MIN: usize = 25;
+const INTERIOR_SPURIOUS_ISLAND_SUM_GAP_MIN: usize = 80;
+
+pub(crate) fn strip_micro_islands_fixed_point(blocks: &mut Vec<AlignedQueryBlock>) {
     let has_high_id_core = blocks.iter().any(|b| b.is_high_identity_core());
     loop {
         let n = blocks.len();
@@ -758,19 +901,32 @@ fn strip_micro_islands_fixed_point(blocks: &mut Vec<AlignedQueryBlock>) {
             let block_len = blk.len();
             let is_candidate_noise = block_len < MICRO_ISLAND_MIN_SOLID_BLOCK_LEN
                 || (has_high_id_core && blk.is_sub_twilight_overextension());
-            let drop_block = if is_candidate_noise {
-                if i == 0 {
-                    blocks[1].s0.saturating_sub(blk.e0) >= MICRO_ISLAND_TERMINAL_GAP_MIN
-                } else if i + 1 == n {
-                    blk.s0.saturating_sub(blocks[n - 2].e0) >= MICRO_ISLAND_TERMINAL_GAP_MIN
-                } else {
-                    let left_gap = blk.s0.saturating_sub(blocks[i - 1].e0);
-                    let right_gap = blocks[i + 1].s0.saturating_sub(blk.e0);
-                    left_gap >= MICRO_ISLAND_INTERIOR_GAP_MIN
-                        && right_gap >= MICRO_ISLAND_INTERIOR_GAP_MIN
-                }
+            let is_spurious_interior_island = has_high_id_core
+                && i > 0
+                && i + 1 < n
+                && block_len <= INTERIOR_SPURIOUS_ISLAND_MAX_LEN
+                && blk.exact_matches.saturating_mul(100)
+                    < block_len.saturating_mul(INTERIOR_SPURIOUS_ISLAND_MAX_ID_PCT);
+            let drop_block = if i == 0 {
+                is_candidate_noise
+                    && blocks[1].s0.saturating_sub(blk.e0) >= MICRO_ISLAND_TERMINAL_GAP_MIN
+            } else if i + 1 == n {
+                is_candidate_noise
+                    && blk.s0.saturating_sub(blocks[n - 2].e0) >= MICRO_ISLAND_TERMINAL_GAP_MIN
             } else {
-                false
+                let left_gap = blk.s0.saturating_sub(blocks[i - 1].e0);
+                let right_gap = blocks[i + 1].s0.saturating_sub(blk.e0);
+                let noise_drop = is_candidate_noise
+                    && left_gap >= MICRO_ISLAND_INTERIOR_GAP_MIN
+                    && right_gap >= MICRO_ISLAND_INTERIOR_GAP_MIN;
+                let island_drop = is_spurious_interior_island
+                    && ((left_gap >= INTERIOR_SPURIOUS_ISLAND_WIDE_GAP_MIN
+                        && right_gap >= INTERIOR_SPURIOUS_ISLAND_WIDE_GAP_MIN)
+                        || (left_gap >= INTERIOR_SPURIOUS_ISLAND_ASYM_GAP_MIN
+                            && right_gap >= INTERIOR_SPURIOUS_ISLAND_ASYM_GAP_MIN
+                            && left_gap.saturating_add(right_gap)
+                                >= INTERIOR_SPURIOUS_ISLAND_SUM_GAP_MIN));
+                noise_drop || island_drop
             };
             if !drop_block {
                 next.push(blk);
@@ -1406,7 +1562,8 @@ struct WindowViolationEvalArgs<'a> {
     p3d_opt: Option<&'a PrecomputedCluster3d>,
     is_exact_vault_member: bool,
     has_explicit_reference_parent: bool,
-    best_parent_member_pct_id: Option<f32>,
+    explicit_parent_residues: Option<&'a [Residue]>,
+    best_parent_member_residues: Option<&'a [Residue]>,
     domain_attribution: Option<&'a DomainAttributionDto>,
 }
 
@@ -1708,6 +1865,78 @@ pub(crate) struct MultiDomainFitnessInput<'a> {
     pub(crate) primary_centroid_acc: Option<String>,
     pub(crate) acc_fitness: MultiDomainFitnessAccumulator,
     pub(crate) unanchored_guard: FitnessUnanchoredGuard,
+    pub(crate) explicit_parent: Option<&'a ResolvedParentChain>,
+    pub(crate) mature_view: Option<MatureCargoView<'a>>,
+    pub(crate) parent_exact: usize,
+    pub(crate) parent_denom: usize,
+    pub(crate) parent_scored_cols: usize,
+    pub(crate) parent_scored_span: Option<ConstructSpan1>,
+}
+
+#[derive(Copy, Clone, Default)]
+struct ParentWindowGuardFlags {
+    has_ultraconserved_error: bool,
+    has_ultraconserved_deletion: bool,
+}
+
+fn apply_explicit_parent_fitness_lockstep(
+    summary: &mut ConstructFitnessSummary,
+    guard: FitnessUnanchoredGuard,
+) {
+    if summary.mutated_positions == 0
+        && summary.reference_pct_id >= 99.95
+        && summary.delta_e_total >= -0.05
+    {
+        summary.effect_class = Some(MutationalEffectClass::NearlyNeutral);
+    } else {
+        apply_fitness_effect_class_lockstep(summary, guard, false);
+    }
+}
+
+fn build_multidomain_explicit_parent_fitness_outcome(
+    inp: &MultiDomainFitnessInput<'_>,
+    parent: &ResolvedParentChain,
+) -> FitnessEvalOutcome {
+    let anchor = ReferenceAnchor::ExplicitParent {
+        label: parent.label.clone(),
+    };
+    let parent_pct_id = aligned_identity_pct_from_counts(inp.parent_exact, inp.parent_denom);
+    if parent_pct_id < MIN_PARENT_FITNESS_IDENTITY_PCT {
+        return FitnessEvalOutcome::AbstainedLowIdentity {
+            aligned_pct_id: parent_pct_id,
+            reference: anchor,
+        };
+    }
+    if inp.max_domain_neff <= 1.5 {
+        return FitnessEvalOutcome::AbstainedShallowClade {
+            neff: inp.max_domain_neff,
+            aligned_pct_id: parent_pct_id,
+            reason: ShallowCladeReason::SingletonOrLowNeff,
+        };
+    }
+    let Some(fitness_scope) = resolve_explicit_parent_fitness_scope(
+        inp.mature_len,
+        inp.parent_scored_cols,
+        inp.parent_scored_span,
+    ) else {
+        return FitnessEvalOutcome::AbstainedLowCoverage {
+            aligned_cov_pct: aligned_coverage_pct(inp.parent_scored_cols, inp.mature_len),
+            reference: anchor,
+        };
+    };
+    let mut summary = inp.acc_fitness.summary.clone();
+    summary.reference_accession = Some(parent.label.clone());
+    summary.reference_pct_id = (parent_pct_id * 10.0).round() / 10.0;
+    summary.fitness_scope = Some(fitness_scope);
+    summary.unscored_out_of_domain_positions = match (fitness_scope, inp.mature_view) {
+        (FitnessScope::DomainScoped { scored_span, .. }, Some(mature)) => {
+            collect_unscored_out_of_domain_positions(mature, &parent.residues, scored_span)
+        }
+        _ => Vec::new(),
+    };
+    apply_explicit_parent_fitness_lockstep(&mut summary, inp.unanchored_guard);
+    let aligned_u16 = u16::try_from(inp.parent_scored_cols).unwrap_or(u16::MAX);
+    FitnessEvalOutcome::scored_with_aligned_cols(summary, anchor, aligned_u16)
 }
 
 pub(crate) fn build_multidomain_fitness_outcome(
@@ -1715,6 +1944,9 @@ pub(crate) fn build_multidomain_fitness_outcome(
 ) -> FitnessEvalOutcome {
     if !inp.any_evaluated || inp.mature_len == 0 {
         return FitnessEvalOutcome::NotApplicable;
+    }
+    if let Some(parent) = inp.explicit_parent {
+        return build_multidomain_explicit_parent_fitness_outcome(&inp, parent);
     }
     let anchor = if inp.unanchored_guard.anchoring.is_explicit() {
         ReferenceAnchor::ExplicitClusterCentroid {
@@ -1735,6 +1967,8 @@ pub(crate) fn build_multidomain_fitness_outcome(
     if inp.max_domain_neff <= 1.5 {
         return FitnessEvalOutcome::AbstainedShallowClade {
             neff: inp.max_domain_neff,
+            aligned_pct_id: inp.aligned_pct_id,
+            reason: ShallowCladeReason::SingletonOrLowNeff,
         };
     }
     let Some(fitness_scope) = resolve_fitness_scope(&FitnessScopeCandidate {
@@ -1785,6 +2019,7 @@ pub(crate) struct CachedDomainEvoEntry {
 fn finalize_multidomain_evo_extras(
     any_evaluated: bool,
     clade_outcome: CladeEvalOutcome,
+    fitness_outcome: FitnessEvalOutcome,
     primary_bundle: Option<PrimaryDomainEvoBundle>,
     domain_evo_cache: Vec<CachedDomainEvoEntry>,
 ) -> (
@@ -1799,6 +2034,7 @@ fn finalize_multidomain_evo_extras(
         return (
             ChainEvolutionaryAnd3dExtras {
                 clade_outcome,
+                fitness_outcome,
                 ..ChainEvolutionaryAnd3dExtras::default()
             },
             None,
@@ -1809,6 +2045,7 @@ fn finalize_multidomain_evo_extras(
         (
             ChainEvolutionaryAnd3dExtras {
                 clade_outcome,
+                fitness_outcome,
                 clade_neff,
                 clade_profile: Some(primary.clade_profile),
                 aligned_query_cols: primary.aligned_query_cols,
@@ -1825,6 +2062,7 @@ fn finalize_multidomain_evo_extras(
         (
             ChainEvolutionaryAnd3dExtras {
                 clade_outcome,
+                fitness_outcome,
                 domain_evo_cache,
                 ..ChainEvolutionaryAnd3dExtras::default()
             },
@@ -1864,6 +2102,11 @@ struct MultiDomainEvalState {
     total_aligned_cols: usize,
     mature_fitness_aligned_cols: usize,
     fitness_scored_span: Option<ConstructSpan1>,
+    parent_exact: usize,
+    parent_denom: usize,
+    parent_scored_cols: usize,
+    parent_scored_span: Option<ConstructSpan1>,
+    parent_guard_flags: ParentWindowGuardFlags,
     fitness_contributing_windows: Vec<(DomainResidueMap, Vec<Option<CentroidCol0>>)>,
     scope_guards: DomainScopedFitnessGuards,
     any_evaluated: bool,
@@ -1888,6 +2131,7 @@ struct MultidomainWindowEvalInput<'a> {
     vetted_contacts: super::holo_propagate::VettedCofactorContacts<'a>,
     vetted_primary_atom_contacts: super::holo_propagate::VettedPrimaryAtomContacts<'a>,
     has_explicit_reference_parent: bool,
+    explicit_parent: Option<&'a ResolvedParentChain>,
     include_epistasis: bool,
     mpnn_models: Option<&'a pvault_query::service::MpnnModelSet>,
 }
@@ -1896,12 +2140,14 @@ struct SingleChainFitnessInput<'a> {
     mature_view: Option<MatureCargoView<'a>>,
     mature_aligned_cols: usize,
     scored_span: Option<ConstructSpan1>,
+    aligned_query_cols: Option<&'a [Option<CentroidCol0>]>,
     unaudited_segments: &'a [ConstructSpan1],
     has_well_covered_annotated_domain: bool,
     clade_profile: &'a CladeConservationProfile,
     hoisted: &'a HoistedClusterEpistasisTable,
     p3d_opt: Option<&'a PrecomputedCluster3d>,
     parent_match: &'a ClusterParentMatch,
+    explicit_parent: Option<&'a ResolvedParentChain>,
     centroid_acc: Option<String>,
     violations: &'a [ConstructColumnViolationDto],
     unanchored_guard: FitnessUnanchoredGuard,
@@ -2017,14 +2263,16 @@ fn resolve_exact_member_fitness_outcome(
     explicit_cluster: bool,
     mpnn_cache: &mut super::mpnn::ChainMpnnCache,
 ) -> FitnessEvalOutcome {
-    let anchor = ReferenceAnchor::MatchedClusterMember {
-        member_acc: accession.map(str::to_owned),
+    let anchor = ReferenceAnchor::ExactVaultMember {
+        accession: accession.map(str::to_owned),
         centroid_acc: inp.centroid_acc.clone(),
         explicit_cluster,
     };
     if inp.clade_profile.neff <= 1.5 {
         return FitnessEvalOutcome::AbstainedShallowClade {
             neff: inp.clade_profile.neff,
+            aligned_pct_id: 100.0,
+            reason: ShallowCladeReason::SingletonOrLowNeff,
         };
     }
     let Some(fitness_scope) = resolve_fitness_scope(&FitnessScopeCandidate {
@@ -2194,6 +2442,127 @@ fn evaluate_and_finalize_non_exact_single_fitness(
     FitnessEvalOutcome::scored_with_aligned_cols(fit, pref.anchor, aligned_u16)
 }
 
+fn resolve_explicit_parent_single_chain_fitness_outcome(
+    inp: &SingleChainFitnessInput<'_>,
+    mature: MatureCargoView<'_>,
+    parent: &ResolvedParentChain,
+    mpnn_cache: &mut super::mpnn::ChainMpnnCache,
+) -> FitnessEvalOutcome {
+    let anchor = ReferenceAnchor::ExplicitParent {
+        label: parent.label.clone(),
+    };
+    let Some(aln) = align_query_slice_to_explicit_parent(mature.residues(), &parent.residues, None)
+    else {
+        let pair_id =
+            compute_pairwise_indel_consistent_identity(mature.residues(), &parent.residues);
+        return FitnessEvalOutcome::AbstainedLowIdentity {
+            aligned_pct_id: pair_id.pct_id(),
+            reference: anchor,
+        };
+    };
+    let mature_sub = &mature.residues()[aln.q_lo..=aln.q_hi];
+    let parent_sub = &parent.residues[aln.p_lo..=aln.p_hi];
+    let pair_id = compute_pairwise_indel_consistent_identity(mature_sub, parent_sub);
+    let effective_pct_id = pair_id.pct_id();
+    if effective_pct_id < MIN_PARENT_FITNESS_IDENTITY_PCT {
+        return FitnessEvalOutcome::AbstainedLowIdentity {
+            aligned_pct_id: effective_pct_id,
+            reference: anchor,
+        };
+    }
+    let clade_neff = inp.clade_profile.neff;
+    if clade_neff <= 1.5 {
+        return FitnessEvalOutcome::AbstainedShallowClade {
+            neff: clade_neff,
+            aligned_pct_id: effective_pct_id,
+            reason: ShallowCladeReason::SingletonOrLowNeff,
+        };
+    }
+    let mat_s0 = mature_bounds_0based(Some(mature)).map_or(0, |(s0, _)| s0);
+    let parent_mat_s0 = mat_s0.saturating_add(aln.q_lo);
+    let parent_mat_e0 = mat_s0.saturating_add(aln.q_hi).saturating_add(1);
+    let (parent_scored_cols, parent_scored_span) = compute_mature_scored_span_and_count(
+        inp.aligned_query_cols,
+        0,
+        (parent_mat_s0, parent_mat_e0),
+    );
+    let Some(fitness_scope) =
+        resolve_explicit_parent_fitness_scope(mature.len(), parent_scored_cols, parent_scored_span)
+    else {
+        return FitnessEvalOutcome::AbstainedLowCoverage {
+            aligned_cov_pct: aligned_coverage_pct(parent_scored_cols, mature.len()),
+            reference: anchor,
+        };
+    };
+    let needs_indel_3d =
+        needs_3d_indel_context(mature_sub, Some(parent_sub), &inp.hoisted.centroid_residues);
+    let indel_3d_bundle = if needs_indel_3d {
+        inp.p3d_opt.and_then(|p3d| {
+            super::mpnn::prepare_indel_3d_bundle(
+                inp.hoisted,
+                parent_sub,
+                p3d,
+                inp.mpnn_models,
+                inp.include_epistasis,
+                mpnn_cache,
+            )
+        })
+    } else {
+        None
+    };
+    let indel_3d_ctx = indel_3d_bundle
+        .as_ref()
+        .map(super::mpnn::PreparedIndel3dBundle::as_context);
+    let mut fit = inp
+        .hoisted
+        .evaluate_construct_relative_to_parent_glocal_with_3d(mature_sub, parent_sub, indel_3d_ctx);
+    fit.reference_accession = Some(parent.label.clone());
+    if let Some(ens) =
+        maybe_apply_mpnn_single_fitness(inp, &fit, mature_sub, parent_sub, mpnn_cache)
+    {
+        fit = ens;
+        fit.reference_accession = Some(parent.label.clone());
+    }
+    fit.fitness_scope = Some(fitness_scope);
+    fit.unscored_out_of_domain_positions = match fitness_scope {
+        FitnessScope::DomainScoped { scored_span, .. } => {
+            collect_unscored_out_of_domain_positions(mature, &parent.residues, scored_span)
+        }
+        FitnessScope::WholeCargo => Vec::new(),
+    };
+    let scoped_guard = build_scoped_explicit_parent_guard(inp.violations, fitness_scope);
+    apply_explicit_parent_fitness_lockstep(&mut fit, scoped_guard);
+    let aligned_u16 = u16::try_from(parent_scored_cols).unwrap_or(u16::MAX);
+    FitnessEvalOutcome::scored_with_aligned_cols(fit, anchor, aligned_u16)
+}
+
+fn build_scoped_explicit_parent_guard(
+    violations: &[ConstructColumnViolationDto],
+    fitness_scope: FitnessScope,
+) -> FitnessUnanchoredGuard {
+    let scoped_viols: Vec<ConstructColumnViolationDto> = match fitness_scope {
+        FitnessScope::DomainScoped { scored_span, .. } => violations
+            .iter()
+            .filter(|v| {
+                v.query_pos_1based.is_some_and(|p| {
+                    p.get() >= scored_span.start_1based() && p.get() <= scored_span.end_1based()
+                })
+            })
+            .cloned()
+            .collect(),
+        FitnessScope::WholeCargo => violations.to_vec(),
+    };
+    FitnessUnanchoredGuard {
+        anchoring: FitnessAnchoringMode::ExplicitParent,
+        has_unanchored_ultraconserved_deletion: has_high_confidence_core_deletion(
+            &scoped_viols,
+            FitnessAnchoringMode::ExplicitParent,
+        ),
+        has_ultraconserved_error: has_ultraconserved_error(&scoped_viols),
+        has_unanchored_impossible_site: false,
+    }
+}
+
 fn resolve_single_chain_fitness_outcome(
     inp: &SingleChainFitnessInput<'_>,
     mpnn_cache: &mut super::mpnn::ChainMpnnCache,
@@ -2201,6 +2570,11 @@ fn resolve_single_chain_fitness_outcome(
     let Some(mature) = inp.mature_view else {
         return FitnessEvalOutcome::NotApplicable;
     };
+    if let Some(parent) = inp.explicit_parent {
+        return resolve_explicit_parent_single_chain_fitness_outcome(
+            inp, mature, parent, mpnn_cache,
+        );
+    }
     let clade_neff = inp.clade_profile.neff;
     let aligned_cov_pct = aligned_coverage_pct(inp.mature_aligned_cols, mature.len());
     let explicit_cluster = inp.unanchored_guard.anchoring.is_explicit();
@@ -2230,7 +2604,11 @@ fn resolve_single_chain_fitness_outcome(
         };
     }
     if clade_neff <= 1.5 {
-        return FitnessEvalOutcome::AbstainedShallowClade { neff: clade_neff };
+        return FitnessEvalOutcome::AbstainedShallowClade {
+            neff: clade_neff,
+            aligned_pct_id: pref.effective_pct_id,
+            reason: ShallowCladeReason::SingletonOrLowNeff,
+        };
     }
     let Some(fitness_scope) = resolve_fitness_scope(&FitnessScopeCandidate {
         aligned_cov_pct,
@@ -2253,7 +2631,6 @@ fn build_multidomain_clade_outcome(
     is_empty_where: bool,
     state: &mut MultiDomainEvalState,
     aligned_pct_id: f32,
-    fitness_outcome: FitnessEvalOutcome,
     aligned_span_val: Option<ConstructSpan1>,
     unaudited_val: Vec<ConstructSpan1>,
 ) -> CladeEvalOutcome {
@@ -2271,7 +2648,6 @@ fn build_multidomain_clade_outcome(
                 aligned_neff: state.max_domain_neff,
             },
             std::mem::take(&mut state.merged_violations),
-            fitness_outcome,
         )
     };
     if let CladeEvalOutcome::Evaluated {
@@ -2284,6 +2660,90 @@ fn build_multidomain_clade_outcome(
         *unaudited_segments = unaudited_val;
     }
     clade_outcome
+}
+
+fn accumulate_window_explicit_parent_fitness(
+    state: &mut MultiDomainEvalState,
+    args: &MultidomainWindowEvalInput<'_>,
+    parent: &ResolvedParentChain,
+    mature_dom_map: &DomainResidueMap,
+    mature_win: &[Residue],
+    win_cols_opt: Option<&[Option<CentroidCol0>]>,
+    mpnn_cache: &mut super::mpnn::ChainMpnnCache,
+) {
+    let Some(aln) = align_query_slice_to_explicit_parent(mature_win, &parent.residues, Some(50))
+    else {
+        return;
+    };
+    let mature_win_sub = &mature_win[aln.q_lo..=aln.q_hi];
+    let parent_mature_win = &parent.residues[aln.p_lo..=aln.p_hi];
+    let indel_3d_bundle = if needs_3d_indel_context(
+        mature_win_sub,
+        Some(parent_mature_win),
+        &args.hoisted.centroid_residues,
+    ) {
+        args.p3d_opt.and_then(|p3d| {
+            super::mpnn::prepare_indel_3d_bundle(
+                args.hoisted,
+                parent_mature_win,
+                p3d,
+                args.mpnn_models,
+                args.include_epistasis,
+                mpnn_cache,
+            )
+        })
+    } else {
+        None
+    };
+    let mut win_fit = args
+        .hoisted
+        .evaluate_construct_relative_to_parent_glocal_with_3d(
+            mature_win_sub,
+            parent_mature_win,
+            indel_3d_bundle
+                .as_ref()
+                .map(super::mpnn::PreparedIndel3dBundle::as_context),
+        );
+    if args.include_epistasis
+        && let (Some(p3d), Some(models)) = (args.p3d_opt, args.mpnn_models)
+        && let Some(ens) = super::mpnn::try_apply_msa_plus_mpnn_single_fitness(
+            &super::mpnn::MsaPlusMpnnSingleInput {
+                table: args.hoisted,
+                msa_summary: &win_fit,
+                query_residues: mature_win_sub,
+                ref_residues: parent_mature_win,
+                p3d,
+                mpnn_models: models,
+            },
+            mpnn_cache,
+        )
+    {
+        win_fit = ens;
+    }
+    state.acc_fitness.push(&win_fit);
+    let pair_id = compute_pairwise_indel_consistent_identity(mature_win_sub, parent_mature_win);
+    state.parent_exact = state
+        .parent_exact
+        .saturating_add(usize::from(pair_id.exact_matches));
+    state.parent_denom = state
+        .parent_denom
+        .saturating_add(usize::from(pair_id.alignment_denominator()));
+    if let (Some(sub_s1), Some(sub_e1)) = (
+        mature_dom_map.local_to_construct1(aln.q_lo),
+        mature_dom_map.local_to_construct1(aln.q_hi),
+    ) {
+        let sub_bounds = (
+            usize::from(sub_s1.get()).saturating_sub(1),
+            usize::from(sub_e1.get()),
+        );
+        let (sub_cols, sub_span) = compute_mature_scored_span_and_count_with_map(
+            win_cols_opt,
+            args.residue_map,
+            sub_bounds,
+        );
+        state.parent_scored_cols = state.parent_scored_cols.saturating_add(sub_cols);
+        state.parent_scored_span = union_construct_spans(state.parent_scored_span, sub_span);
+    }
 }
 
 /// Intersects a `neff > 1.5` multi-domain [`DomainResidueMap`] with `MatureCargoView` bounds and
@@ -2321,6 +2781,18 @@ fn accumulate_window_mature_fitness(
         return;
     }
     let mature_win = mature_dom_map.extract_residues(&args.chain.residues);
+    if let Some(parent) = args.explicit_parent {
+        accumulate_window_explicit_parent_fitness(
+            state,
+            args,
+            parent,
+            &mature_dom_map,
+            &mature_win,
+            win_cols_opt,
+            mpnn_cache,
+        );
+        return;
+    }
     let indel_3d_bundle =
         if needs_3d_indel_context(&mature_win, None, &args.hoisted.centroid_residues) {
             args.p3d_opt.and_then(|p3d| {
@@ -2404,12 +2876,16 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             None,
         );
         let is_exact_member = parent_match.is_exact();
-        let best_parent_member_pct_id = match parent_match {
-            ClusterParentMatch::HighIdentityMember { pct_id, .. } => Some(pct_id),
+        let best_parent_member_residues = match &parent_match {
+            ClusterParentMatch::HighIdentityMember { residues, .. } => Some(residues.as_slice()),
             ClusterParentMatch::ExactMember { .. } | ClusterParentMatch::CentroidOnly { .. } => {
                 None
             }
         };
+        let explicit_parent_slice = args.explicit_parent.and_then(|parent| {
+            align_query_slice_to_explicit_parent(win_slice, &parent.residues, Some(50))
+                .map(|aln| &parent.residues[aln.padded_p_lo..=aln.padded_p_hi])
+        });
         let projected_contacts = project_vetted_cofactor_contacts_to_centroid_cols(
             win_slice,
             args.residue_map,
@@ -2432,10 +2908,17 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 p3d_opt: args.p3d_opt,
                 is_exact_vault_member: is_exact_member,
                 has_explicit_reference_parent: args.has_explicit_reference_parent,
-                best_parent_member_pct_id,
+                explicit_parent_residues: explicit_parent_slice,
+                best_parent_member_residues,
                 domain_attribution: args.domain_attribution.as_ref(),
             });
         accumulate_window_mature_fitness(state, args, win_cols_opt.as_deref(), mpnn_cache);
+        if explicit_parent_slice.is_some() {
+            state.parent_guard_flags.has_ultraconserved_error |=
+                has_ultraconserved_error(&win_viols);
+            state.parent_guard_flags.has_ultraconserved_deletion |=
+                has_high_confidence_core_deletion(&win_viols, FitnessAnchoringMode::ExplicitParent);
+        }
         state.any_unanchored_impossible_site |= win_impossible;
         state.total_aligned_cols += win_cols_opt
             .as_deref()
@@ -2514,9 +2997,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
 
     fn finalize_multidomain_state_outcome(
         self,
-        chain: &ParsedFastaChain,
-        query: &ConstructAuditQuery<'_>,
+        eval_in: &CladeEpistasisEvalInput<'_>,
         arch: &ChainDomainArchitecture<'_>,
+        mature_view: Option<MatureCargoView<'_>>,
         mature_bounds: Option<(usize, usize)>,
         mature_len: usize,
         mut state: MultiDomainEvalState,
@@ -2528,10 +3011,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             HoistedClusterEpistasisTable,
         )>,
     ) {
+        let (chain, query) = (eval_in.chain, eval_in.query);
         let is_empty_where = query
             .candidate_seqs
             .is_some_and(roaring::RoaringBitmap::is_empty);
-        let has_explicit_reference_parent = query.cluster_selector.is_some();
+        let has_explicit_reference_parent =
+            query.cluster_selector.is_some() || eval_in.explicit_parent.is_some();
         let aligned_pct_id = aligned_identity_pct_from_counts(state.total_exact, state.total_denom);
         let covered_intervals: Vec<(usize, usize)> = state
             .domain_evo_cache
@@ -2559,7 +3044,23 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             .domain_cover()
             .first()
             .and_then(|hit| self.lookup_cluster_centroid_accession(hit.cluster_id));
-        let fitness_outcome = build_multidomain_fitness_outcome(MultiDomainFitnessInput {
+        let fitness_guard = if eval_in.explicit_parent.is_some() {
+            FitnessUnanchoredGuard {
+                anchoring: FitnessAnchoringMode::ExplicitParent,
+                has_ultraconserved_error: state.parent_guard_flags.has_ultraconserved_error,
+                has_unanchored_impossible_site: false,
+                has_unanchored_ultraconserved_deletion: state
+                    .parent_guard_flags
+                    .has_ultraconserved_deletion,
+            }
+        } else {
+            FitnessUnanchoredGuard::from_violations(
+                has_explicit_reference_parent,
+                state.any_unanchored_impossible_site,
+                &state.merged_violations,
+            )
+        };
+        let raw_fitness_outcome = build_multidomain_fitness_outcome(MultiDomainFitnessInput {
             any_evaluated: state.any_evaluated,
             max_domain_neff: state.max_domain_neff,
             aligned_pct_id,
@@ -2570,11 +3071,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             scope_guards: state.scope_guards,
             primary_centroid_acc,
             acc_fitness: std::mem::take(&mut state.acc_fitness),
-            unanchored_guard: FitnessUnanchoredGuard::from_violations(
-                has_explicit_reference_parent,
-                state.any_unanchored_impossible_site,
-                &state.merged_violations,
-            ),
+            unanchored_guard: fitness_guard,
+            explicit_parent: eval_in.explicit_parent,
+            mature_view,
+            parent_exact: state.parent_exact,
+            parent_denom: state.parent_denom,
+            parent_scored_cols: state.parent_scored_cols,
+            parent_scored_span: state.parent_scored_span,
         });
         sort_construct_violations_by_priority(&mut state.merged_violations);
         state.merged_violations.truncate(16);
@@ -2582,13 +3085,14 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             is_empty_where,
             &mut state,
             aligned_pct_id,
-            fitness_outcome,
             aligned_span_val,
             unaudited_val,
         );
+        let fitness_outcome = clade_outcome.reconcile_msa_fitness(raw_fitness_outcome);
         finalize_multidomain_evo_extras(
             state.any_evaluated,
             clade_outcome,
+            fitness_outcome,
             state.primary_bundle,
             state.domain_evo_cache,
         )
@@ -2610,8 +3114,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let chain = eval_in.chain;
         let query = eval_in.query;
         let mpnn_models = self.mpnn_models();
-        // INV-D1-DMS-PARENT-1: only an explicit `--cluster-id` / `--family` reference parent
-        // promotes clade divergence to `ULTRACONSERVED_VIOLATION` (`Error`).
+        // INV-D1-DMS-PARENT-1 / INV-PR3-PARENT-EXACT-DIFF-5: only `--cluster-id`/`--family`
+        // anchors globally across all windows; `explicit_parent` anchors strictly per-window when
+        // the window satisfies the parent homology floor.
         let has_explicit_reference_parent = query.cluster_selector.is_some();
         let mature_view =
             resolve_mature_cargo_view_for_fitness(chain, query.intent, eval_in.cleavage_opts);
@@ -2665,6 +3170,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     vetted_contacts: eval_in.vetted_contacts,
                     vetted_primary_atom_contacts: eval_in.vetted_primary_atom_contacts,
                     has_explicit_reference_parent,
+                    explicit_parent: eval_in.explicit_parent,
                     include_epistasis: query.include_epistasis,
                     mpnn_models,
                 },
@@ -2673,9 +3179,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         }
 
         self.finalize_multidomain_state_outcome(
-            chain,
-            query,
+            eval_in,
             arch,
+            mature_view,
             mature_bounds,
             mature_len,
             state,
@@ -2727,85 +3233,61 @@ struct SingleChainCladeOutcomeInput<'a> {
     clade_profile: &'a CladeConservationProfile,
     p3d_opt: Option<&'a PrecomputedCluster3d>,
     parent_match: &'a ClusterParentMatch,
+    explicit_parent: Option<&'a ResolvedParentChain>,
     aligned_query_cols: Option<&'a [Option<CentroidCol0>]>,
     centroid_acc: Option<String>,
     unanchored_guard: FitnessUnanchoredGuard,
+    explicit_cluster_selector: bool,
     is_empty_where: bool,
     include_epistasis: bool,
     mpnn_models: Option<&'a pvault_query::service::MpnnModelSet>,
 }
 
-fn maybe_eval_mpnn_3d_only(
+struct Mpnn3dFallbackArgs<'a> {
     include_epistasis: bool,
-    mature_view: Option<MatureCargoView<'_>>,
-    p3d_opt: Option<&PrecomputedCluster3d>,
-    mpnn_models: Option<&pvault_query::service::MpnnModelSet>,
-    explicit_cluster: bool,
-    mpnn_cache: &mut super::mpnn::ChainMpnnCache,
-) -> Option<FitnessEvalOutcome> {
-    if !include_epistasis {
-        return None;
-    }
-    let (Some(mature), Some(p3d), Some(models)) = (mature_view, p3d_opt, mpnn_models) else {
-        return None;
-    };
-    super::mpnn::try_evaluate_mpnn_3d_only_fitness_outcome(
-        mature.residues(),
-        p3d,
-        models,
-        explicit_cluster,
-        mpnn_cache,
-    )
+    mature_view: Option<MatureCargoView<'a>>,
+    p3d_opt: Option<&'a PrecomputedCluster3d>,
+    mpnn_models: Option<&'a pvault_query::service::MpnnModelSet>,
+    explicit_cluster_selector: bool,
+    explicit_parent: Option<&'a ResolvedParentChain>,
 }
 
-fn attach_single_chain_span_and_mpnn_fallback(
-    inp: &SingleChainCladeOutcomeInput<'_>,
-    outcome: &mut CladeEvalOutcome,
-    aligned_span_val: Option<ConstructSpan1>,
-    unaudited_val: Vec<ConstructSpan1>,
-    mut mpnn_3d_override: Option<FitnessEvalOutcome>,
+fn maybe_eval_mpnn_3d_only(
+    args: &Mpnn3dFallbackArgs<'_>,
     mpnn_cache: &mut super::mpnn::ChainMpnnCache,
 ) -> Option<FitnessEvalOutcome> {
-    let explicit_cluster = inp.unanchored_guard.anchoring.is_explicit();
-    match outcome {
-        CladeEvalOutcome::Evaluated {
-            aligned_span,
-            unaudited_segments,
-            fitness,
-            ..
-        } => {
-            *aligned_span = aligned_span_val;
-            *unaudited_segments = unaudited_val;
-            if fitness.scored().is_none()
-                && let Some(mpnn_fit) = mpnn_3d_override
-            {
-                *fitness = mpnn_fit;
-            }
-            None
-        }
-        CladeEvalOutcome::NoCluster
-        | CladeEvalOutcome::ShallowClade { .. }
-        | CladeEvalOutcome::UnalignedMismatch { .. } => mpnn_3d_override.take().or_else(|| {
-            maybe_eval_mpnn_3d_only(
-                inp.include_epistasis,
-                inp.mature_view,
-                inp.p3d_opt,
-                inp.mpnn_models,
-                explicit_cluster,
-                mpnn_cache,
-            )
-        }),
-        CladeEvalOutcome::EmptyWhereFilter => None,
+    if !args.include_epistasis {
+        return None;
     }
+    let (Some(mature), Some(p3d), Some(models)) =
+        (args.mature_view, args.p3d_opt, args.mpnn_models)
+    else {
+        return None;
+    };
+    let mature_start_offset0 = mature_bounds_0based(Some(mature)).map_or(0, |(s0, _)| s0);
+    super::mpnn::try_evaluate_mpnn_3d_only_fitness_outcome(
+        &super::mpnn::Mpnn3dOnlyEvalInput {
+            mature_residues: mature.residues(),
+            mature_start_offset0,
+            p3d,
+            mpnn_models: models,
+            explicit_cluster_selector: args.explicit_cluster_selector,
+            explicit_parent: args.explicit_parent,
+        },
+        mpnn_cache,
+    )
 }
 
 fn build_single_chain_clade_outcome(
     inp: &SingleChainCladeOutcomeInput<'_>,
     violations: Vec<ConstructColumnViolationDto>,
     mpnn_cache: &mut super::mpnn::ChainMpnnCache,
-) -> (CladeEvalOutcome, Option<FitnessEvalOutcome>) {
+) -> (CladeEvalOutcome, FitnessEvalOutcome) {
     if inp.is_empty_where {
-        return (CladeEvalOutcome::EmptyWhereFilter, None);
+        return (
+            CladeEvalOutcome::EmptyWhereFilter,
+            FitnessEvalOutcome::NotApplicable,
+        );
     }
     let aligned_clade_cols = inp
         .aligned_query_cols
@@ -2833,18 +3315,19 @@ fn build_single_chain_clade_outcome(
     };
     let has_well_covered_annotated_domain =
         has_well_covered_annotated_domain_single(inp.arch, mature_bounds, inp.aligned_query_cols);
-    let explicit_cluster = inp.unanchored_guard.anchoring.is_explicit();
-    let fitness_outcome = resolve_single_chain_fitness_outcome(
+    let raw_fitness_outcome = resolve_single_chain_fitness_outcome(
         &SingleChainFitnessInput {
             mature_view: inp.mature_view,
             mature_aligned_cols,
             scored_span,
+            aligned_query_cols: inp.aligned_query_cols,
             unaudited_segments: &unaudited_val,
             has_well_covered_annotated_domain,
             clade_profile: inp.clade_profile,
             hoisted: inp.hoisted,
             p3d_opt: inp.p3d_opt,
             parent_match: inp.parent_match,
+            explicit_parent: inp.explicit_parent,
             centroid_acc: inp.centroid_acc.clone(),
             violations: &violations,
             unanchored_guard: inp.unanchored_guard,
@@ -2853,25 +3336,6 @@ fn build_single_chain_clade_outcome(
         },
         mpnn_cache,
     );
-    let need_mpnn_fallback = matches!(
-        fitness_outcome,
-        FitnessEvalOutcome::AbstainedShallowClade { .. }
-            | FitnessEvalOutcome::AbstainedLowIdentity { .. }
-            | FitnessEvalOutcome::AbstainedLowCoverage { .. }
-    ) || aligned_clade_cols == 0
-        || aligned_pct_id < CladeEvalOutcome::MIN_ALIGNED_IDENTITY_PCT;
-    let mpnn_3d_override = need_mpnn_fallback
-        .then(|| {
-            maybe_eval_mpnn_3d_only(
-                inp.include_epistasis,
-                inp.mature_view,
-                inp.p3d_opt,
-                inp.mpnn_models,
-                explicit_cluster,
-                mpnn_cache,
-            )
-        })
-        .flatten();
     let mut outcome = CladeEvalOutcome::from_alignment(
         CladeAlignmentStats {
             aligned_cols: aligned_clade_cols,
@@ -2883,17 +3347,41 @@ fn build_single_chain_clade_outcome(
             aligned_neff: inp.clade_profile.neff,
         },
         violations,
-        fitness_outcome,
     );
-    let decoupled_mpnn_fitness = attach_single_chain_span_and_mpnn_fallback(
-        inp,
-        &mut outcome,
-        aligned_span_val,
-        unaudited_val,
-        mpnn_3d_override,
-        mpnn_cache,
-    );
-    (outcome, decoupled_mpnn_fitness)
+    if let CladeEvalOutcome::Evaluated {
+        ref mut aligned_span,
+        ref mut unaudited_segments,
+        ..
+    } = outcome
+    {
+        *aligned_span = aligned_span_val;
+        *unaudited_segments = unaudited_val;
+    }
+    let msa_fitness = outcome.reconcile_msa_fitness(raw_fitness_outcome);
+    let need_mpnn_fallback = matches!(
+        msa_fitness,
+        FitnessEvalOutcome::AbstainedShallowClade { .. }
+            | FitnessEvalOutcome::AbstainedLowIdentity { .. }
+            | FitnessEvalOutcome::AbstainedLowCoverage { .. }
+            | FitnessEvalOutcome::NotApplicable
+    ) && !matches!(outcome, CladeEvalOutcome::EmptyWhereFilter);
+    let final_fitness = if need_mpnn_fallback {
+        maybe_eval_mpnn_3d_only(
+            &Mpnn3dFallbackArgs {
+                include_epistasis: inp.include_epistasis,
+                mature_view: inp.mature_view,
+                p3d_opt: inp.p3d_opt,
+                mpnn_models: inp.mpnn_models,
+                explicit_cluster_selector: inp.explicit_cluster_selector,
+                explicit_parent: inp.explicit_parent,
+            },
+            mpnn_cache,
+        )
+        .unwrap_or(msa_fitness)
+    } else {
+        msa_fitness
+    };
+    (outcome, final_fitness)
 }
 
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
@@ -3159,11 +3647,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
 
     fn build_no_cluster_clade_extras(
         is_empty_where: bool,
-        include_epistasis: bool,
-        mature_view: Option<MatureCargoView<'_>>,
-        pre_resolved_3d: Option<&PrecomputedCluster3d>,
-        mpnn_models: Option<&pvault_query::service::MpnnModelSet>,
-        explicit_cluster: bool,
+        fallback: &Mpnn3dFallbackArgs<'_>,
         mpnn_cache: &mut super::mpnn::ChainMpnnCache,
     ) -> (
         ChainEvolutionaryAnd3dExtras,
@@ -3174,15 +3658,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         )>,
     ) {
         let mut extras = Self::no_cluster_extras(is_empty_where);
-        if !is_empty_where {
-            extras.mpnn_3d_fitness_outcome = maybe_eval_mpnn_3d_only(
-                include_epistasis,
-                mature_view,
-                pre_resolved_3d,
-                mpnn_models,
-                explicit_cluster,
-                mpnn_cache,
-            );
+        if !is_empty_where && let Some(mpnn_fit) = maybe_eval_mpnn_3d_only(fallback, mpnn_cache) {
+            extras.fitness_outcome = mpnn_fit;
         }
         (extras, None)
     }
@@ -3222,11 +3699,14 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let Some((cid, clade_profile, hoisted)) = loaded else {
             return Self::build_no_cluster_clade_extras(
                 is_empty_where,
-                query.include_epistasis,
-                mature_view,
-                pre_resolved_3d,
-                mpnn_models,
-                query.cluster_selector.is_some(),
+                &Mpnn3dFallbackArgs {
+                    include_epistasis: query.include_epistasis,
+                    mature_view,
+                    p3d_opt: pre_resolved_3d,
+                    mpnn_models,
+                    explicit_cluster_selector: query.cluster_selector.is_some(),
+                    explicit_parent: eval_in.explicit_parent,
+                },
                 mpnn_cache,
             );
         };
@@ -3282,42 +3762,22 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     &hoisted.centroid_residues,
                     &chain.residues,
                 ));
-        let has_explicit_reference_parent = query.cluster_selector.is_some();
-        let best_parent_member_pct_id = match parent_match {
-            ClusterParentMatch::HighIdentityMember { pct_id, .. } => Some(pct_id),
-            ClusterParentMatch::ExactMember { .. } | ClusterParentMatch::CentroidOnly { .. } => {
-                None
-            }
-        };
-        let full_map = DomainResidueMap::identity(chain.residues.len());
-        let projected_contacts = project_vetted_cofactor_contacts_to_centroid_cols(
-            &chain.residues,
-            &full_map,
-            &hoisted.centroid_residues,
-            pre_resolved_3d,
-            eval_in.vetted_contacts,
-            eval_in.vetted_primary_atom_contacts,
-        );
-        let (mut violations, aligned_query_cols, has_unanchored_impossible_site) =
-            Self::collect_window_column_violations(&WindowViolationEvalArgs {
-                centroid_res: &hoisted.centroid_residues,
-                window_res: &chain.residues,
-                residue_map: &full_map,
-                clade_profile: &clade_profile,
-                contact_positions: &projected_contacts,
-                p3d_opt: pre_resolved_3d,
+        let explicit_cluster_selector = query.cluster_selector.is_some();
+        let (violations, aligned_query_cols, has_unanchored_impossible_site) =
+            Self::collect_clustered_single_chain_violations(
+                eval_in,
+                &hoisted.centroid_residues,
+                &clade_profile,
+                &parent_match,
                 is_exact_vault_member,
-                has_explicit_reference_parent,
-                best_parent_member_pct_id,
-                domain_attribution: None,
-            });
-        sort_construct_violations_by_priority(&mut violations);
+                explicit_cluster_selector,
+            );
         let unanchored_guard = FitnessUnanchoredGuard::from_violations(
-            has_explicit_reference_parent,
+            explicit_cluster_selector || eval_in.explicit_parent.is_some(),
             has_unanchored_impossible_site,
             &violations,
         );
-        let (clade_outcome, mpnn_3d_fitness_outcome) = build_single_chain_clade_outcome(
+        let (clade_outcome, fitness_outcome) = build_single_chain_clade_outcome(
             &SingleChainCladeOutcomeInput {
                 chain,
                 arch,
@@ -3326,9 +3786,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 clade_profile: &clade_profile,
                 p3d_opt: pre_resolved_3d,
                 parent_match: &parent_match,
+                explicit_parent: eval_in.explicit_parent,
                 aligned_query_cols: aligned_query_cols.as_deref(),
                 centroid_acc: self.lookup_cluster_centroid_accession(cid),
                 unanchored_guard,
+                explicit_cluster_selector,
                 is_empty_where,
                 include_epistasis: query.include_epistasis,
                 mpnn_models: self.mpnn_models(),
@@ -3346,13 +3808,67 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         (
             ChainEvolutionaryAnd3dExtras {
                 clade_outcome,
-                mpnn_3d_fitness_outcome,
+                fitness_outcome,
                 clade_neff,
                 clade_profile: Some(clade_profile),
                 aligned_query_cols,
                 ..ChainEvolutionaryAnd3dExtras::default()
             },
             Some((gating, ep_rep, hoisted)),
+        )
+    }
+
+    fn collect_clustered_single_chain_violations(
+        eval_in: &CladeEpistasisEvalInput<'_>,
+        centroid_residues: &[Residue],
+        clade_profile: &CladeConservationProfile,
+        parent_match: &ClusterParentMatch,
+        is_exact_vault_member: bool,
+        explicit_cluster_selector: bool,
+    ) -> (
+        Vec<ConstructColumnViolationDto>,
+        Option<Vec<Option<CentroidCol0>>>,
+        bool,
+    ) {
+        let chain = eval_in.chain;
+        let explicit_parent_slice = eval_in.explicit_parent.and_then(|parent| {
+            align_query_slice_to_explicit_parent(&chain.residues, &parent.residues, None)
+                .map(|aln| &parent.residues[aln.padded_p_lo..=aln.padded_p_hi])
+        });
+        let best_parent_member_residues = match parent_match {
+            ClusterParentMatch::HighIdentityMember { residues, .. } => Some(residues.as_slice()),
+            ClusterParentMatch::ExactMember { .. } | ClusterParentMatch::CentroidOnly { .. } => {
+                None
+            }
+        };
+        let full_map = DomainResidueMap::identity(chain.residues.len());
+        let projected_contacts = project_vetted_cofactor_contacts_to_centroid_cols(
+            &chain.residues,
+            &full_map,
+            centroid_residues,
+            eval_in.pre_resolved_3d,
+            eval_in.vetted_contacts,
+            eval_in.vetted_primary_atom_contacts,
+        );
+        let (mut violations, aligned_query_cols, has_unanchored_impossible_site) =
+            Self::collect_window_column_violations(&WindowViolationEvalArgs {
+                centroid_res: centroid_residues,
+                window_res: &chain.residues,
+                residue_map: &full_map,
+                clade_profile,
+                contact_positions: &projected_contacts,
+                p3d_opt: eval_in.pre_resolved_3d,
+                is_exact_vault_member,
+                has_explicit_reference_parent: explicit_cluster_selector,
+                explicit_parent_residues: explicit_parent_slice,
+                best_parent_member_residues,
+                domain_attribution: None,
+            });
+        sort_construct_violations_by_priority(&mut violations);
+        (
+            violations,
+            aligned_query_cols,
+            has_unanchored_impossible_site,
         )
     }
 
@@ -3371,7 +3887,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 contact_positions: args.contact_positions,
                 is_exact_vault_member: args.is_exact_vault_member,
                 has_explicit_reference_parent: args.has_explicit_reference_parent,
-                best_parent_member_pct_id: args.best_parent_member_pct_id,
+                explicit_parent_residues: args.explicit_parent_residues,
+                best_parent_member_residues: args.best_parent_member_residues,
+                reference_3d_residues: args.p3d_opt.map(PrecomputedCluster3d::active_3d_residues),
             },
             || {
                 args.p3d_opt.map_or_else(Vec::new, |p3d| {

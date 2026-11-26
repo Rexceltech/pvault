@@ -393,6 +393,8 @@ fn run_core_audit(
             query: &q,
             explicit_cid,
             seeded_unique_member_sid: None,
+            resolved_parents: &[],
+            seeded_from_parent: false,
         })
         .expect("audit core")
 }
@@ -835,7 +837,7 @@ fn pr1_req4_sterically_filtered_nglyc_info_diagnostic_bounds_and_host_gates() {
                 quaternary_interface_mask: FrameMaskRef::empty(),
                 post_sp_cys_count: 0,
                 clade_outcome: &super::super::chain_eval::CladeEvalOutcome::default(),
-                mpnn_3d_fitness_outcome: None,
+                fitness_outcome: &crate::chain_eval::FitnessEvalOutcome::NotApplicable,
                 pross_outcome: &super::super::chain_eval::RescueTrackOutcome::default(),
                 serp_outcome: &super::super::chain_eval::RescueTrackOutcome::default(),
                 surface_cys_eval: &super::super::chain_eval::SurfaceCysEval::Skipped,

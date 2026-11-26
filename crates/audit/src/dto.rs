@@ -10,7 +10,8 @@ use pvault_core::biophysics::{
 };
 use pvault_core::search::HomologSearchPassMode;
 use pvault_core::types::{
-    CentroidCol1, CofactorClass, ConstructPos1, ConstructSpan1, Residue, StructureSource,
+    CentroidCol1, ClusterId, CofactorClass, ConstructPos1, ConstructSpan1, P3dChainId, Residue,
+    SeqId, StructureSource,
 };
 use pvault_query::colabfold::ParalogPairingStrategy;
 use pvault_query::reader::{
@@ -1466,6 +1467,9 @@ pub struct ConstructAuditQuery<'a> {
     pub fasta_or_seq: &'a str,
     pub vault_name: Option<&'a str>,
     pub cluster_selector: Option<ClusterSelector<'a>>,
+    /// Optional polymorphic wild-type reference parent (vault accession, `.p3d` chain accession,
+    /// FASTA record(s), or raw IUPAC amino-acid sequence) (`INV-PR3-PARENT-EXACT-DIFF-5`).
+    pub parent: Option<&'a str>,
     pub candidate_seqs: Option<&'a RoaringBitmap>,
     pub intent: ConstructCompartmentIntent,
     pub host: ExpressionHost,
@@ -1480,6 +1484,45 @@ pub struct ConstructAuditQuery<'a> {
     pub include_curves: bool,
     pub batch_construct_seqs: Option<&'a [String]>,
     pub dms_span: Option<ConstructSpan1>,
+}
+
+/// Stage-0/1 provenance of a resolved explicit wild-type `parent` chain (`INV-PR3-PARENT-EXACT-DIFF-5`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ResolvedParentSource {
+    VaultSequence {
+        seq_id: SeqId,
+        cluster_id: Option<ClusterId>,
+        accession: String,
+    },
+    P3dTemplate {
+        chain_id: P3dChainId,
+        accession: String,
+    },
+    RawSequence {
+        label: String,
+    },
+}
+
+/// Validated, bounded (`10..=16,384 aa`) Stage-0/1 explicit wild-type `parent` chain
+/// (`INV-PR3-PARENT-EXACT-DIFF-5`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ResolvedParentChain {
+    pub(crate) label: String,
+    pub(crate) residues: Vec<Residue>,
+    pub(crate) source: ResolvedParentSource,
+}
+
+impl ResolvedParentChain {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn cluster_id(&self) -> Option<ClusterId> {
+        match self.source {
+            ResolvedParentSource::VaultSequence { cluster_id, .. } => cluster_id,
+            ResolvedParentSource::P3dTemplate { .. } | ResolvedParentSource::RawSequence { .. } => {
+                None
+            }
+        }
+    }
 }
 
 /// Default active-column budget (`2..=64`) for hoisted APC epistasis construction.
@@ -1528,12 +1571,13 @@ impl AuditTargetKind {
 }
 
 /// Cohesive stack-only `Copy` input descriptor for [`ConstructAuditDefaults::resolve_include_epistasis`]
-/// (`INV-PR2-DEFAULTS-SSOT-1`, `INV-MPNN-WAVE2-LANE-ISOLATION-7`).
+/// (`INV-PR2-DEFAULTS-SSOT-1`, `INV-MPNN-WAVE2-LANE-ISOLATION-7`, `INV-PR3-PARENT-EXACT-DIFF-5`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct EpistasisResolutionInput {
     pub explicit_include_epistasis: Option<bool>,
     pub target: AuditTargetKind,
     pub has_explicit_max_active_cols: bool,
+    pub has_explicit_parent: bool,
 }
 
 /// Canonical Stage 0 Single Source of Truth for Construct Audit defaults across CLI, MCP, REST,
@@ -1572,10 +1616,10 @@ impl ConstructAuditDefaults {
     }
 
     /// Resolves `include_epistasis` across all 4 surfaces and HTTP/MCP quota admission classifiers:
-    /// - Explicit `Some(v)` always wins (including `Some(false)` on cluster-only requests).
-    /// - When omitted (`None`), activates iff `has_explicit_max_active_cols` or
-    ///   `target == AuditTargetKind::ClusterOrWhereOnly` (so sequence, batch/DMS, and empty/blank
-    ///   payloads stay fast with `include_epistasis == false`).
+    /// - Explicit `Some(v)` always wins (including `Some(false)` on cluster-only or `parent` requests).
+    /// - When omitted (`None`), activates iff `has_explicit_max_active_cols`, `has_explicit_parent`,
+    ///   or `target == AuditTargetKind::ClusterOrWhereOnly` (so unanchored sequence, batch/DMS, and
+    ///   empty/blank payloads stay fast with `include_epistasis == false`).
     #[inline]
     #[must_use]
     pub const fn resolve_include_epistasis(input: EpistasisResolutionInput) -> bool {
@@ -1583,6 +1627,7 @@ impl ConstructAuditDefaults {
             Some(v) => v,
             None => {
                 input.has_explicit_max_active_cols
+                    || input.has_explicit_parent
                     || matches!(input.target, AuditTargetKind::ClusterOrWhereOnly)
             }
         }
@@ -1686,6 +1731,7 @@ impl<'a> ConstructAuditQuery<'a> {
             fasta_or_seq,
             vault_name: None,
             cluster_selector: None,
+            parent: None,
             candidate_seqs: None,
             intent: ConstructAuditDefaults::INTENT,
             host: ConstructAuditDefaults::HOST,

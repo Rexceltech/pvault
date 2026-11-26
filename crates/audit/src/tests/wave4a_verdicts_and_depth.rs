@@ -177,6 +177,27 @@ fn run_diags_with_completeness(
     pross_outcome: &RescueTrackOutcome<pvault_3d::ProssRescueMutationDto, ProssRescueAbstention>,
     serp_outcome: &RescueTrackOutcome<pvault_3d::SerpPatchDto, SerpRescueAbstention>,
 ) -> Vec<ConstructDiagnosticItemDto> {
+    let fitness_outcome = clade_outcome.reconcile_msa_fitness(FitnessEvalOutcome::NotApplicable);
+    run_diags_with_completeness_and_fitness(
+        chain,
+        vault_name,
+        clade_outcome,
+        &fitness_outcome,
+        domain_completeness,
+        pross_outcome,
+        serp_outcome,
+    )
+}
+
+fn run_diags_with_completeness_and_fitness(
+    chain: &ChainViabilityDto,
+    vault_name: Option<&str>,
+    clade_outcome: &CladeEvalOutcome,
+    fitness_outcome: &FitnessEvalOutcome,
+    domain_completeness: DomainCompleteness,
+    pross_outcome: &RescueTrackOutcome<pvault_3d::ProssRescueMutationDto, ProssRescueAbstention>,
+    serp_outcome: &RescueTrackOutcome<pvault_3d::SerpPatchDto, SerpRescueAbstention>,
+) -> Vec<ConstructDiagnosticItemDto> {
     let surface_cys_eval = SurfaceCysEval::from_surface_audit(
         chain.surface_audit.as_ref(),
         ConstructCompartmentIntent::Cytosolic,
@@ -206,7 +227,7 @@ fn run_diags_with_completeness(
         quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
         post_sp_cys_count: chain.cys_count,
         clade_outcome,
-        mpnn_3d_fitness_outcome: None,
+        fitness_outcome,
         pross_outcome,
         serp_outcome,
         surface_cys_eval: &surface_cys_eval,
@@ -463,14 +484,15 @@ fn wave4a_req1_natural_ortholog_drift_omits_negative_delta_e_in_pass() {
         aligned_neff: 30.0,
         aligned_pct_id: 96.0,
         violations: Vec::new(),
-        fitness: FitnessEvalOutcome::scored_from_summary(drift_summary),
         aligned_span: None,
         unaudited_segments: Vec::new(),
     };
-    let drift_diags = run_diags_with_completeness(
+    let drift_fitness = FitnessEvalOutcome::scored_from_summary(drift_summary);
+    let drift_diags = run_diags_with_completeness_and_fitness(
         &ch_drift,
         Some("uniref30_2601"),
         &drift_clade,
+        &drift_fitness,
         DomainCompleteness::Complete,
         &RescueTrackOutcome::NotRequested,
         &RescueTrackOutcome::NotRequested,
@@ -627,7 +649,6 @@ fn wave4a_req2_domak_3d_bisected_globular_domain_and_controls() {
         aligned_neff: 20.0,
         aligned_pct_id: 98.0,
         violations: Vec::new(),
-        fitness: FitnessEvalOutcome::NotApplicable,
         aligned_span: None,
         unaudited_segments: Vec::new(),
     };
@@ -877,7 +898,6 @@ fn wave4a_req3_twilight_zone_and_shallow_mi_apc_gate() {
             aligned_neff: 2.0,
         },
         Vec::new(),
-        FitnessEvalOutcome::NotApplicable,
     );
     assert!(matches!(
         twilight,
@@ -938,7 +958,6 @@ fn wave4a_req3_twilight_zone_and_shallow_mi_apc_gate() {
             aligned_neff: 2.0,
         },
         vec![fake_viol],
-        FitnessEvalOutcome::NotApplicable,
     );
     let cropped_twilight = twilight_with_viol.for_cropped_span(cspan(20, 60));
     assert!(matches!(

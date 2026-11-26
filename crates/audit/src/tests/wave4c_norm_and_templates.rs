@@ -727,6 +727,8 @@ fn wave4c_req2_unified_template_catalog_monomer_multimer_and_coverage_pct() {
             query: &query_mono,
             explicit_cid: None,
             seeded_unique_member_sid: None,
+            resolved_parents: &[],
+            seeded_from_parent: false,
         })
         .expect("core mono report");
     let mono_surf = rep_mono.chains[0]
@@ -855,6 +857,8 @@ fn wave4c_req2_unified_template_catalog_multimer_1n8z_permutation_invariance() {
                 query: &q,
                 explicit_cid: None,
                 seeded_unique_member_sid: None,
+                resolved_parents: &[],
+                seeded_from_parent: false,
             })
             .expect("core multi report");
         assert_eq!(rep.novelty_status, ConstructNoveltyStatus::AlreadySolved);
@@ -1248,6 +1252,8 @@ fn wave4c_r1_heteromer_separate_monomer_hits_still_discovers_cocomplex_1n8z() {
             query: &q,
             explicit_cid: None,
             seeded_unique_member_sid: None,
+            resolved_parents: &[],
+            seeded_from_parent: false,
         })
         .expect("core report");
     assert_eq!(rep.novelty_status, ConstructNoveltyStatus::AlreadySolved);
@@ -1389,6 +1395,8 @@ fn wave4c_r1_afdb_primary_monomer_with_homolog_hit_promotes_catalog_pdb() {
             query: &q,
             explicit_cid: None,
             seeded_unique_member_sid: None,
+            resolved_parents: &[],
+            seeded_from_parent: false,
         })
         .expect("core report");
     assert_eq!(
@@ -1541,6 +1549,8 @@ fn wave4c_r2_homodimer_and_close_paralog_monomer_hit_still_discover_dimers() {
                 query: &q,
                 explicit_cid: None,
                 seeded_unique_member_sid: None,
+                resolved_parents: &[],
+                seeded_from_parent: false,
             })
             .expect("core report");
         assert_eq!(
@@ -1594,6 +1604,8 @@ fn run_core_audit_with_hits(
             query: &q,
             explicit_cid: None,
             seeded_unique_member_sid: None,
+            resolved_parents: &[],
+            seeded_from_parent: false,
         })
         .expect("core report")
 }

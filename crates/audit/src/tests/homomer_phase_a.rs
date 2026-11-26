@@ -631,6 +631,8 @@ fn build_phase_a_homomer_class_test_report(
         query: &query,
         explicit_cid: None,
         seeded_unique_member_sid: None,
+        resolved_parents: &[],
+        seeded_from_parent: false,
     };
     let mut diag_out = crate::ReportDiagnosticOutputs {
         diagnostics: &mut diags,

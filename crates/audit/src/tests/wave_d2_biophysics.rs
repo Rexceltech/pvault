@@ -259,7 +259,6 @@ fn d2_5_and_d2_6_serp_non_globular_abstention_and_pross_colloidal_charge_filter(
         aligned_neff: 30.0,
         aligned_pct_id: 95.0,
         violations: Vec::new(),
-        fitness: FitnessEvalOutcome::NotApplicable,
         aligned_span: None,
         unaudited_segments: Vec::new(),
     };
@@ -294,7 +293,7 @@ fn d2_5_and_d2_6_serp_non_globular_abstention_and_pross_colloidal_charge_filter(
         quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
         post_sp_cys_count: chain.cys_count,
         clade_outcome: &clade_outcome,
-        mpnn_3d_fitness_outcome: None,
+        fitness_outcome: &FitnessEvalOutcome::NotApplicable,
         pross_outcome: &pross_outcome,
         serp_outcome: &serp_outcome,
         surface_cys_eval: &surface_cys_eval,

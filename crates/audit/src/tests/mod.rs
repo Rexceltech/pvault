@@ -17,6 +17,7 @@ mod ortholog_ranking_and_polish;
 mod pass1_engine_ssot;
 mod pass2_normalized_wire;
 mod pr1_3d_template_authority;
+mod pr3_fitness_anchors_and_parent;
 mod pr3_retirement_and_cofactors;
 mod pr4_domain_scoped_evolution;
 mod preflight_and_dto;

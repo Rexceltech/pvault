@@ -868,7 +868,7 @@ fn lane1b_req6_multimer_low_net_charge_cross_ref_reconciliation() {
         quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
         post_sp_cys_count: 0,
         clade_outcome: &crate::chain_eval::CladeEvalOutcome::NoCluster,
-        mpnn_3d_fitness_outcome: None,
+        fitness_outcome: &crate::chain_eval::FitnessEvalOutcome::NotApplicable,
         pross_outcome: &pross,
         serp_outcome: &serp,
         surface_cys_eval: &surface_cys,

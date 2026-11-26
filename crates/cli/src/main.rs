@@ -629,6 +629,9 @@ pub(crate) struct AuditArgs {
     /// Optional Pfam family accession (`PF00001` or versioned `PF00001.25`)
     #[arg(short, long, conflicts_with = "cluster_id")]
     pub(crate) family: Option<String>,
+    /// Optional polymorphic wild-type reference parent (vault accession, `.p3d` chain accession, FASTA, or raw AA sequence; auto-enables `--include-epistasis` unless `--include-epistasis=false`)
+    #[arg(long, value_name = "ACCESSION_OR_SEQ")]
+    pub(crate) parent: Option<String>,
     /// Optional candidate construct sequence or inline FASTA (`>chainA\nACDEF...`)
     #[arg(long, allow_hyphen_values = true)]
     pub(crate) construct_seq: Option<String>,
