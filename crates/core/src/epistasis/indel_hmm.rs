@@ -528,3 +528,50 @@ pub(super) fn extract_projected_columns_and_insertions(
         insertions,
     }
 }
+
+/// Reusable-buffer sibling of [`extract_projected_columns_and_insertions`] populated directly from
+/// forward-order aligned `(q_idx, c_idx)` pairs (`INV-BATCH-EVAL-FASTPATH-2`).
+pub(super) fn fill_projected_columns_and_insertions_from_pairs(
+    pairs: &[(u16, u16)],
+    construct_residues: &[Residue],
+    c_len: usize,
+    construct_offset_0based: usize,
+    out_at_col: &mut Vec<Option<Residue>>,
+    out_pos_at_col: &mut Vec<Option<ConstructPos1>>,
+    out_insertions: &mut Vec<IndelRunSpan>,
+) {
+    out_at_col.clear();
+    out_at_col.resize(c_len, None);
+    out_pos_at_col.clear();
+    out_pos_at_col.resize(c_len, None);
+    out_insertions.clear();
+    let mut prev_aligned: Option<(usize, usize)> = None;
+
+    for &(q_u16, c_u16) in pairs {
+        let q_idx = usize::from(q_u16);
+        let c_idx = usize::from(c_u16);
+        if c_idx >= c_len {
+            continue;
+        }
+        let Some(&aa) = construct_residues.get(q_idx) else {
+            continue;
+        };
+        out_at_col[c_idx] = Some(aa);
+        out_pos_at_col[c_idx] = construct_pos1_from_offset(construct_offset_0based, q_idx);
+        if let Some((prev_q, prev_c)) = prev_aligned {
+            let gap_q = q_idx.saturating_sub(prev_q + 1);
+            if gap_q > 0 {
+                out_insertions.push(IndelRunSpan {
+                    left_col: prev_c,
+                    right_col: c_idx,
+                    inserted_len: u16::try_from(gap_q).unwrap_or(u16::MAX),
+                    after_construct_pos: construct_pos1_from_offset(
+                        construct_offset_0based,
+                        prev_q,
+                    ),
+                });
+            }
+        }
+        prev_aligned = Some((q_idx, c_idx));
+    }
+}

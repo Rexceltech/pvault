@@ -25,6 +25,9 @@ bytes.workspace = true
 serde.workspace = true
 schemars = { workspace = true, optional = true }
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rayon.workspace = true
+
 [dev-dependencies]
 proptest.workspace = true
 criterion.workspace = true

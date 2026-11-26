@@ -1,9 +1,13 @@
 //! Two-Pass Thresholded Affine-Gap BLOSUM62 Aligner (`pvault_core::search::align_dp`).
 
+pub mod fast_trim;
 pub mod joint_3di_dp;
 pub mod pssm_dp;
 pub mod seq_dp;
 
+pub use fast_trim::{
+    MAX_PARENT_DP_CACHE_CELLS, ParentGotohCheckpointCache, align_query_to_centroid_pairs_into,
+};
 pub use joint_3di_dp::*;
 pub use pssm_dp::*;
 pub use seq_dp::*;
@@ -211,6 +215,8 @@ pub struct AlignerScratch {
     pub(super) simd_rows_i16: Vec<crate::simd::PrecomputedSimdRowI16>,
     pub(super) trace: Vec<u8>,
     pub(super) comp_bias: Vec<i8>,
+    pub(super) corridor_h: Vec<i32>,
+    pub(super) corridor_f: Vec<i32>,
     /// Reusable unpacked target residue buffer for zero-allocation Stage-2 candidate evaluation.
     pub target_aa: Vec<Residue>,
     /// Reusable unpacked target 3Di state buffer for zero-allocation Stage-2 candidate evaluation.
@@ -440,6 +446,8 @@ impl AlignerScratch {
             simd_rows_i16: Vec::new(),
             trace: Vec::new(),
             comp_bias: Vec::new(),
+            corridor_h: Vec::new(),
+            corridor_f: Vec::new(),
             target_aa: Vec::new(),
             target_3di: Vec::new(),
         }
@@ -459,6 +467,8 @@ impl AlignerScratch {
             simd_rows_i16: Vec::with_capacity(max_query_len),
             trace: Vec::with_capacity((max_query_len + 1) * stride),
             comp_bias: Vec::with_capacity(max_query_len),
+            corridor_h: Vec::new(),
+            corridor_f: Vec::new(),
             target_aa: Vec::with_capacity(max_centroid_len),
             target_3di: Vec::with_capacity(max_centroid_len),
         }
@@ -477,6 +487,8 @@ impl AlignerScratch {
         clear_and_trim_vec(&mut self.simd_rows_i16, MAX_TLS_ROW_CAP);
         clear_and_trim_vec(&mut self.trace, MAX_TLS_TRACE_CAP);
         clear_and_trim_vec(&mut self.comp_bias, MAX_TLS_ROW_CAP);
+        clear_and_trim_vec(&mut self.corridor_h, MAX_TLS_ROW_CAP);
+        clear_and_trim_vec(&mut self.corridor_f, MAX_TLS_ROW_CAP);
         clear_and_trim_vec(&mut self.target_aa, MAX_TLS_ROW_CAP);
         clear_and_trim_vec(&mut self.target_3di, MAX_TLS_ROW_CAP);
     }
