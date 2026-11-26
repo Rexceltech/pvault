@@ -150,11 +150,6 @@ fn step_trace_row_paid_right(
 
 /// Fills `scratch.trace` for `(query, centroid)` under explicit `(left_mode, right_mode)` boundary
 /// gap policies, returning the raw unclamped terminal score `H[query.len()][centroid.len()]`.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    reason = "Sequence indices <= u16::MAX (65,535) fit cleanly in i32 for affine gap penalties"
-)]
 fn fill_trace_matrix_with_boundaries(
     query: &[Residue],
     centroid: &[Residue],
@@ -199,7 +194,10 @@ fn fill_trace_matrix_with_boundaries(
             h_row[0] = 0;
             trace[0] = 0;
             for (c, slot) in h_row.iter_mut().enumerate().skip(1) {
-                *slot = GAP_OPEN + (c as i32) * GAP_EXTEND;
+                let c_i32 = i32::try_from(c).unwrap_or(i32::MAX / 2);
+                *slot = GAP_OPEN
+                    .saturating_add(c_i32.saturating_mul(GAP_EXTEND))
+                    .max(NEG_INF);
             }
             if centroid_len >= 1 {
                 trace[1] = TRACE_PRED_INSERT_IN_CENTROID;
@@ -222,7 +220,12 @@ fn fill_trace_matrix_with_boundaries(
                     0
                 }
             }
-            DpBoundaryMode::PaidGlobal => GAP_OPEN + (q_idx as i32) * GAP_EXTEND,
+            DpBoundaryMode::PaidGlobal => {
+                let q_i32 = i32::try_from(q_idx).unwrap_or(i32::MAX / 2);
+                GAP_OPEN
+                    .saturating_add(q_i32.saturating_mul(GAP_EXTEND))
+                    .max(NEG_INF)
+            }
         };
         f_row[0] = NEG_INF;
         let row_trace = &mut trace[q_idx * stride..(q_idx + 1) * stride];
@@ -517,10 +520,7 @@ pub(super) fn try_align_query_to_centroid_regime1(
 
 /// Traces a single-table Gotoh `trace` slice directly into forward-order `(q_idx, c_idx)` pairs
 /// (shifted by `(q_offset, c_offset)`) without allocating `AlignedCol`, `SequenceDelta`, or `String`.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "Callers enforce query/centroid lengths <= u16::MAX (65,535)"
-)]
+/// Pairs whose coordinates exceed `u16::MAX` are omitted cleanly (matching `build_via_gotoh_alignment`).
 fn trace_pairs_from_single_table(
     query_len: usize,
     centroid_len: usize,
@@ -542,7 +542,12 @@ fn trace_pairs_from_single_table(
                 TRACE_PRED_MATCH_OR_SUB => {
                     row_i -= 1;
                     col_j -= 1;
-                    out_pairs.push(((q_offset + row_i) as u16, (c_offset + col_j) as u16));
+                    if let (Ok(q_u16), Ok(c_u16)) = (
+                        u16::try_from(q_offset + row_i),
+                        u16::try_from(c_offset + col_j),
+                    ) {
+                        out_pairs.push((q_u16, c_u16));
+                    }
                 }
                 TRACE_PRED_DELETE_FROM_QUERY => state = DpTraceState::DeleteFromQuery,
                 _ => state = DpTraceState::InsertInCentroid,
@@ -1169,10 +1174,6 @@ impl ParentGotohCheckpointCache {
 /// Emits bit-identical forward-order `(q_idx, c_idx)` aligned pairs for `(query, centroid)` into
 /// `out_pairs` using Regime 1 (direct corridor-locked trim), Regime 2 (`parent_cache`), or full
 /// Gotoh DP into `scratch` with zero `AlignedCol`/`SequenceDelta`/`String` allocations.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "Callers enforce query.len() <= u16::MAX and centroid.len() <= u16::MAX"
-)]
 pub fn align_query_to_centroid_pairs_into(
     query: &[Residue],
     centroid: &[Residue],
@@ -1192,7 +1193,9 @@ pub fn align_query_to_centroid_pairs_into(
         && let Some((bounds, _)) = try_fill_regime1_certified(query, centroid, scratch)
     {
         for i in 0..bounds.left_lock {
-            out_pairs.push((i as u16, i as u16));
+            if let Ok(i_u16) = u16::try_from(i) {
+                out_pairs.push((i_u16, i_u16));
+            }
         }
         let q_in_len = n - bounds.left_lock - bounds.right_lock;
         let c_in_len = m - bounds.left_lock - bounds.right_lock;
@@ -1208,10 +1211,12 @@ pub fn align_query_to_centroid_pairs_into(
             out_pairs,
         );
         for off in 0..bounds.right_lock {
-            out_pairs.push((
-                (n - bounds.right_lock + off) as u16,
-                (m - bounds.right_lock + off) as u16,
-            ));
+            if let (Ok(q_u16), Ok(c_u16)) = (
+                u16::try_from(n - bounds.right_lock + off),
+                u16::try_from(m - bounds.right_lock + off),
+            ) {
+                out_pairs.push((q_u16, c_u16));
+            }
         }
         return;
     }

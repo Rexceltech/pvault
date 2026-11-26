@@ -3281,10 +3281,6 @@ impl HoistedClusterEpistasisTable {
         }
     }
 
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "UniqueSubstring fast path enforces src/dst lengths <= u16::MAX (65,535)"
-    )]
     fn scan_construct_mutations_into_scratch(
         &self,
         construct_residues: &[Residue],
@@ -3326,9 +3322,12 @@ impl HoistedClusterEpistasisTable {
                 scratch.pairs_buf.clear();
                 scratch.pairs_buf.reserve(len);
                 for off in 0..len {
-                    scratch
-                        .pairs_buf
-                        .push(((src_start + off) as u16, (dst_start + off) as u16));
+                    if let (Ok(q_u16), Ok(c_u16)) = (
+                        u16::try_from(src_start + off),
+                        u16::try_from(dst_start + off),
+                    ) {
+                        scratch.pairs_buf.push((q_u16, c_u16));
+                    }
                 }
             }
             None => {

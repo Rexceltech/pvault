@@ -1476,8 +1476,12 @@ pub(crate) fn classify_pre_gotoh_projection(
         return check_equal_len_ungapped_substitutions(src, dst)
             .then_some(PreGotohProjectionKind::UngappedSubstitutions);
     }
+    let max_pos_len = usize::from(Pos0::<Construct>::MAX_RAW).saturating_add(1);
     let min_len = src.len().min(dst.len());
-    if min_len < MIN_UNIQUE_SUBSTRING_FASTPATH_LEN || u16::try_from(min_len).is_err() {
+    if min_len < MIN_UNIQUE_SUBSTRING_FASTPATH_LEN
+        || src.len() > max_pos_len
+        || dst.len() > max_pos_len
+    {
         return None;
     }
     if !src.iter().copied().all(Residue::is_canonical)
@@ -2272,6 +2276,22 @@ mod tests {
             let expected = build_via_gotoh_alignment::<Construct, CentroidCol>(&sa, &db);
             assert_eq!(proj.repr, expected);
         }
+
+        // > u16::MAX haystack must return None from classify_pre_gotoh_projection (no u16 wrap).
+        let needle = parse_seq("ACDEFGHIKLMNPQRS");
+        let mut huge_haystack = vec![Residue::W; usize::from(u16::MAX) + 1];
+        let tail_start = huge_haystack.len() - needle.len();
+        huge_haystack[tail_start..].copy_from_slice(&needle);
+        assert_eq!(
+            classify_pre_gotoh_projection(&needle, &huge_haystack),
+            None,
+            "UniqueSubstring must reject haystacks > Pos0::MAX_RAW + 1"
+        );
+        assert_eq!(
+            classify_pre_gotoh_projection(&huge_haystack, &needle),
+            None,
+            "UniqueSubstring must reject query haystacks > Pos0::MAX_RAW + 1"
+        );
     }
 
     #[test]
