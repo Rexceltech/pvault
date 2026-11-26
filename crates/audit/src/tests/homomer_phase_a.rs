@@ -603,6 +603,7 @@ fn build_phase_a_homomer_class_test_report(
     let mut spines = crate::AuditSvc(svc).precompute_chain_spines(
         &crate::chain_eval::AssemblyInterfaceMaskInput {
             prepared: &prepared,
+            novelty_status: ConstructNoveltyStatus::None,
             shared_pdb_assemblies: &[],
             resolved_assembly_chains: &std::collections::BTreeMap::new(),
             partition: &partition,
@@ -882,6 +883,7 @@ fn eval_test_spines(
     let spines = crate::AuditSvc(svc).precompute_chain_spines(
         &crate::chain_eval::AssemblyInterfaceMaskInput {
             prepared: &prepared,
+            novelty_status: ConstructNoveltyStatus::None,
             shared_pdb_assemblies: &[],
             resolved_assembly_chains: &std::collections::BTreeMap::new(),
             partition: &partition,

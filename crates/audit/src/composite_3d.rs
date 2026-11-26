@@ -1885,10 +1885,15 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             });
 
         let domains: Vec<ProjectedDomain3d> = evaluated_pairs.into_iter().map(|(d, _)| d).collect();
+        let primary_template = domains
+            .iter()
+            .max_by_key(|d| d.mapped_residue_count())
+            .map(|d| Arc::clone(&d.template));
         let (has_full_cov_exp_pdb, has_full_cov_resolved_exp_pdb) =
             ChainStructuralModel::compute_experimental_coverage_flags(&domains, construct_len);
 
         let structural_model = ChainStructuralModel {
+            primary_template,
             domains,
             surface_audit: Some(surface_audit),
             cofactor_pocket_mask: FrameMask::from_vec(acc.cofactor_pocket_mask),

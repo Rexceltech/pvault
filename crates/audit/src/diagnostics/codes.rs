@@ -102,28 +102,29 @@ pub enum AuditDiagnosticCode {
     SecretedEctodomainTopologyPass = 84,
     SecretedNglycPass = 85,
     SecretedNglycSkipped = 86,
-    SecretedNGlycosylation = 87,
-    SelenocysteineUgaStopRisk = 88,
-    SerpRescueSkipped = 89,
-    ShortPeptideHomologySkipped = 90,
-    SignalPeptideDetected = 91,
-    SignalPeptideInCytosolic = 92,
-    SolubleCoreCropAvailable = 93,
-    SolubleCoreCropSkipped = 94,
-    SolubleOrthologRescueAvailable = 95,
-    Surface3dAndCysPass = 96,
-    Surface3dSkipped = 97,
-    TerminalBoundaryCap = 98,
-    TerminalBoundaryCapPass = 99,
-    TerminalBoundaryCapSkipped = 100,
-    TmAnchorInSecreted = 101,
-    TmInCytosolic = 102,
-    TmTopologyConfirmed = 103,
-    TooShortPeptide = 104,
-    TruncatedGlobularDomain = 105,
-    UltraconservedViolation = 106,
-    UnauditedUnalignedSegment = 107,
-    WhereFilterEmpty = 108,
+    SecretedNglycStericallyFiltered = 87,
+    SecretedNGlycosylation = 88,
+    SelenocysteineUgaStopRisk = 89,
+    SerpRescueSkipped = 90,
+    ShortPeptideHomologySkipped = 91,
+    SignalPeptideDetected = 92,
+    SignalPeptideInCytosolic = 93,
+    SolubleCoreCropAvailable = 94,
+    SolubleCoreCropSkipped = 95,
+    SolubleOrthologRescueAvailable = 96,
+    Surface3dAndCysPass = 97,
+    Surface3dSkipped = 98,
+    TerminalBoundaryCap = 99,
+    TerminalBoundaryCapPass = 100,
+    TerminalBoundaryCapSkipped = 101,
+    TmAnchorInSecreted = 102,
+    TmInCytosolic = 103,
+    TmTopologyConfirmed = 104,
+    TooShortPeptide = 105,
+    TruncatedGlobularDomain = 106,
+    UltraconservedViolation = 107,
+    UnauditedUnalignedSegment = 108,
+    WhereFilterEmpty = 109,
 }
 
 const _: () = assert!(core::mem::size_of::<AuditDiagnosticCode>() == 1);
@@ -132,7 +133,7 @@ const _: () = assert!(core::mem::size_of::<Option<AuditDiagnosticCode>>() == 1);
 impl AuditDiagnosticCode {
     /// Complete ordered table of every [`AuditDiagnosticCode`] variant aligned 1-to-1 with its
     /// `#[repr(u8)]` discriminant and [`Self::WIRE_NAMES`].
-    pub const ALL: [Self; 109] = [
+    pub const ALL: [Self; 110] = [
         Self::AlignmentGapsStripped,
         Self::AmbiguousResidueDetected,
         Self::AmbiguousResidueSequence,
@@ -220,6 +221,7 @@ impl AuditDiagnosticCode {
         Self::SecretedEctodomainTopologyPass,
         Self::SecretedNglycPass,
         Self::SecretedNglycSkipped,
+        Self::SecretedNglycStericallyFiltered,
         Self::SecretedNGlycosylation,
         Self::SelenocysteineUgaStopRisk,
         Self::SerpRescueSkipped,
@@ -245,7 +247,7 @@ impl AuditDiagnosticCode {
     ];
 
     /// Strictly sorted canonical wire JSON `code` strings indexed by `AuditDiagnosticCode as usize`.
-    pub const WIRE_NAMES: [&'static str; 109] = [
+    pub const WIRE_NAMES: [&'static str; 110] = [
         "ALIGNMENT_GAPS_STRIPPED",
         "AMBIGUOUS_RESIDUE_DETECTED",
         "AMBIGUOUS_RESIDUE_SEQUENCE",
@@ -333,6 +335,7 @@ impl AuditDiagnosticCode {
         "SECRETED_ECTODOMAIN_TOPOLOGY_PASS",
         "SECRETED_NGLYC_PASS",
         "SECRETED_NGLYC_SKIPPED",
+        "SECRETED_NGLYC_STERICALLY_FILTERED",
         "SECRETED_N_GLYCOSYLATION",
         "SELENOCYSTEINE_UGA_STOP_RISK",
         "SERP_RESCUE_SKIPPED",

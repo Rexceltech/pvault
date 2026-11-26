@@ -2849,6 +2849,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         let chain_spines = self.precompute_chain_spines(
             &AssemblyInterfaceMaskInput {
                 prepared: input.prepared,
+                novelty_status: novelty_eval.novelty_status,
                 shared_pdb_assemblies: &novelty_eval.shared_pdb_assemblies,
                 resolved_assembly_chains: &novelty_eval.resolved_assembly_chains,
                 partition: cargo_partition,
@@ -3012,6 +3013,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 hoisted: hoisted_opt,
                 expressed_cofactor_pocket_mask,
                 mpnn_cache,
+                primary_3d,
             } = self.evaluate_single_chain_audit(&SingleChainAuditInput {
                 idx: rep_idx,
                 execution_mode: rep_prep.execution_mode,
@@ -3043,7 +3045,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 }
                 *primary_mpnn_handoff = Some(chain_eval::mpnn::PrimaryChainMpnnHandoff {
                     mpnn_cache,
-                    primary_3d: eval_ctx.chain_spines[rep_idx].pre_resolved_3d.clone(),
+                    primary_3d,
                     cargo_residues: rep_prep.cargo_chain.residues.clone(),
                 });
                 primary_cofactor_pocket_mask = expressed_cofactor_pocket_mask;

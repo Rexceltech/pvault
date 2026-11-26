@@ -36,11 +36,15 @@ pub(crate) use self::domain_cover::{
 pub(crate) use self::frames::ExpressedPolypeptide;
 #[cfg(test)]
 pub(crate) use self::frames::MatureCargoView;
-pub(super) use self::motifs::{ClassifiedNglycSite, StructuredLiabilityMotif};
+#[cfg(test)]
+pub(super) use self::motifs::NglycStericFilterReason;
+pub(super) use self::motifs::{
+    ClassifiedNglycSite, StericallyFilteredNglycSite, StructuredLiabilityMotif,
+};
 #[cfg(test)]
 pub(super) use self::motifs::{
     ContextualMotifContext, PartitionedChainMotifs, partition_chain_motifs,
-    scan_sequence_motifs_with_projected_3di,
+    partition_chain_motifs_with_posteriors, scan_sequence_motifs_with_projected_3di,
 };
 #[cfg(test)]
 pub(crate) use self::outcomes::{
@@ -52,7 +56,7 @@ pub(crate) use self::outcomes::{
     RescueReportMeta, RescueTrackOutcome, ShallowCladeReason, SolubleCropAbstentionReason,
     SurfaceCysEval,
 };
-pub(crate) use self::spine::AssemblyInterfaceMaskInput;
+pub(crate) use self::spine::{AssemblyInterfaceMaskInput, HeaderTemplatePin};
 #[cfg(test)]
 pub(crate) use pvault_core::types::ReferenceAccessionTier;
 
@@ -116,26 +120,14 @@ pub(super) struct ChainEvolutionaryAnd3dExtras {
         RescueTrackOutcome<pvault_3d::ProssRescueMutationDto, ProssRescueAbstention>,
     pub(super) serp_outcome: RescueTrackOutcome<pvault_3d::SerpPatchDto, SerpRescueAbstention>,
     pub(super) rescue_meta: Option<RescueReportMeta>,
-    pub(super) surface_audit: Option<ChainSurfaceAuditDto>,
-    pub(super) domain_completeness: DomainCompleteness,
-    pub(super) raw_non_titratable_cys_masked: u16,
-    pub(super) cropped_non_titratable_cys_masked: u16,
-    pub(super) raw_tail_exposed_free_cysteines: Vec<pvault_3d::ExposedFreeCysDto>,
-    pub(super) raw_tail_buried_free_cysteines_count: u16,
     pub(super) clade_neff: Option<f32>,
     pub(super) clade_profile: Option<CladeConservationProfile>,
     pub(super) aligned_query_cols: Option<Vec<Option<CentroidCol0>>>,
     pub(super) domain_evo_cache: Vec<CachedDomainEvoEntry>,
-    pub(super) extra_verified_3d_cofactors: Vec<CofactorCode>,
-    pub(super) extra_verified_3d_cofactor_spans: Vec<holo_propagate::VerifiedHoloCofactor>,
-    pub(super) extra_cofactor_pocket_mask: Option<FrameMask<Construct>>,
-    /// Sorted, deduplicated 1-based Cys positions proven covalently disulfide-bridged or 3D
-    /// metal-coordinated in the current evaluation frame (`INV-COF-SSOT-REDOX-3`). Rebased into
-    /// expressed coordinates by `CargoToExpressedFrame::rebase_evo_3d`.
-    pub(super) redox_occupied_cys_1based: Vec<ConstructPos1>,
     /// Unified Stage 3 structural model (`0..=N` [`ProjectedDomain3d`] domains) acting as the
-    /// single source of truth for surface/redox, holo-cofactors, experimental coverage flags,
-    /// per-domain N-glyc 3D steric evidence, and composite linker/mutation gating (`RW-4`).
+    /// exclusive single source of truth for primary template, surface/redox, holo-cofactors,
+    /// pocket mask, experimental coverage flags, per-domain N-glyc 3D steric evidence, and
+    /// composite linker/mutation gating (`RW-4`, `INV-PR1-STRUCTURAL-MODEL-SSOT-3`).
     pub(super) structural_model: ChainStructuralModel,
 }
 
@@ -396,7 +388,7 @@ pub(super) type HoistedEpistasisTuple = (
 );
 
 /// Cohesive return bundle from single-chain audit evaluation (`INV-DMS-COFACTOR-LOCK-1`,
-/// `INV-MPNN-WAVE2-BOUNDED-MEM-3`).
+/// `INV-MPNN-WAVE2-BOUNDED-MEM-3`, `INV-PR1-STRUCTURAL-MODEL-SSOT-3`).
 pub(crate) struct SingleChainAuditOutput {
     pub(crate) dto: ChainViabilityDto,
     pub(crate) diagnostics: ChainTwoSliceDiagnostics,
@@ -405,6 +397,9 @@ pub(crate) struct SingleChainAuditOutput {
     /// least one verified 3D cofactor-coordinating/pocket residue is marked `true`).
     pub(crate) expressed_cofactor_pocket_mask: Option<Vec<bool>>,
     pub(crate) mpnn_cache: mpnn::ChainMpnnCache,
+    /// Authoritative primary 3D template handed off from `ChainStructuralModel` to downstream
+    /// `PrimaryChainMpnnHandoff` (`INV-PR1-STRUCTURAL-MODEL-SSOT-3`).
+    pub(crate) primary_3d: Option<std::sync::Arc<PrecomputedCluster3d>>,
 }
 
 pub(super) struct EvaluatedChainEvoCrop3d {
@@ -669,26 +664,7 @@ fn apply_composite_domain_3d_outcome(
     evo_3d: &mut ChainEvolutionaryAnd3dExtras,
     composite: crate::composite_3d::CompositeDomain3dOutcome,
 ) {
-    let model = composite.structural_model;
-    evo_3d
-        .redox_occupied_cys_1based
-        .clone_from(&model.redox_occupied_cys_1based);
-    evo_3d.surface_audit.clone_from(&model.surface_audit);
-    evo_3d.domain_completeness = model.domain_completeness;
-    evo_3d.raw_non_titratable_cys_masked = model.raw_non_titratable_cys_masked;
-    evo_3d.cropped_non_titratable_cys_masked = model.cropped_non_titratable_cys_masked;
-    evo_3d
-        .raw_tail_exposed_free_cysteines
-        .clone_from(&model.raw_tail_exposed_free_cysteines);
-    evo_3d.raw_tail_buried_free_cysteines_count = model.raw_tail_buried_free_cysteines_count;
-    evo_3d
-        .extra_verified_3d_cofactors
-        .clone_from(&model.verified_3d_cofactors);
-    evo_3d
-        .extra_verified_3d_cofactor_spans
-        .clone_from(&model.verified_3d_cofactor_spans);
-    evo_3d.extra_cofactor_pocket_mask = Some(model.cofactor_pocket_mask.clone());
-    evo_3d.structural_model = model;
+    evo_3d.structural_model = composite.structural_model;
     evo_3d.pross_outcome = composite.pross_outcome;
     evo_3d.serp_outcome = composite.serp_outcome;
     evo_3d.rescue_meta = composite.rescue_meta;
@@ -760,7 +736,6 @@ fn evaluate_single_template_3d_surface_and_rescue<S: VaultStorage>(
             cleavage_opts,
         },
     );
-    evo_3d.domain_completeness = surf_ctx.domain_completeness;
     finalize_chain_evo_3d_surface_and_rescue::<S>(
         evo_3d,
         SingleTemplateRescueInput {
@@ -1921,8 +1896,13 @@ fn finalize_expressed_chain_output(
 ) -> SingleChainAuditOutput {
     reconcile_3d_redox_free_dithiol_motifs(
         &mut extras.motifs.liability_motifs,
-        &assembly.evo_crop.evo_3d.redox_occupied_cys_1based,
+        &assembly
+            .evo_crop
+            .evo_3d
+            .structural_model
+            .redox_occupied_cys_1based,
     );
+    let primary_3d = assembly.evo_crop.evo_3d.structural_model.primary_template();
     let centroid_residues = extras
         .hoisted
         .as_ref()
@@ -1941,8 +1921,14 @@ fn finalize_expressed_chain_output(
     let expanded_spine_cofactor_mask = assembly
         .frame
         .expand_frame_mask(input.spine.cofactor_pocket_mask.as_ref());
+    let model_pocket_slice = assembly
+        .evo_crop
+        .evo_3d
+        .structural_model
+        .cofactor_pocket_mask
+        .as_bool_slice();
     let expressed_cofactor_pocket_mask = extract_active_expressed_cofactor_mask(
-        assembly.evo_crop.evo_3d.extra_cofactor_pocket_mask.as_ref(),
+        (!model_pocket_slice.is_empty()).then_some(model_pocket_slice),
         expanded_spine_cofactor_mask.as_ref(),
     );
     let (mut chain_dto, mut chain_diags) = assemble_and_finalize_chain_viability(
@@ -1977,7 +1963,10 @@ fn finalize_expressed_chain_output(
                 .expand_frame_mask(input.spine.quaternary_interface_mask.as_ref()),
             cofactor_pocket_mask: expanded_spine_cofactor_mask,
         },
-        &extras.motifs.nglyc_sites,
+        diagnostics_view::ChainNglycMotifSlices {
+            nglyc_sites: &extras.motifs.nglyc_sites,
+            sterically_filtered_nglyc_sites: &extras.motifs.sterically_filtered_nglyc_sites,
+        },
         assembly.raw_membrane_n_term_topology,
     );
     calibrate_posterior_sp_cys_diagnostics(
@@ -1994,14 +1983,15 @@ fn finalize_expressed_chain_output(
         hoisted: extras.hoisted,
         expressed_cofactor_pocket_mask,
         mpnn_cache: assembly.evo_crop.mpnn_cache,
+        primary_3d,
     }
 }
 
 fn extract_active_expressed_cofactor_mask(
-    extra_pocket: Option<&FrameMask<Construct>>,
+    model_pocket: Option<&[bool]>,
     expanded_spine_pocket: &[bool],
 ) -> Option<Vec<bool>> {
-    let active_mask = extra_pocket.map_or(expanded_spine_pocket, FrameMask::as_bool_slice);
+    let active_mask = model_pocket.unwrap_or(expanded_spine_pocket);
     active_mask
         .iter()
         .any(|&locked| locked)
@@ -2672,7 +2662,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         // populate `domains[]` and re-evaluate cargo-frame `inter_domain_linkers` strictly prior
         // to bifurcated fusion rebasing (passing `None` for single-template 3D coordinates).
         if domains_and_linkers.domains.len() < 2
-            && let Some(surf) = args.evo_3d.surface_audit.as_ref()
+            && let Some(surf) = args.evo_3d.structural_model.surface_audit.as_ref()
             && surf.projected_domains.len() >= 2
         {
             populate_domains_and_linkers_from_composite_3d(

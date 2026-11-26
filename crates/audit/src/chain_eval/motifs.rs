@@ -10,7 +10,8 @@ use crate::projection::AtomConstructProjection;
 use crate::structural_model::ChainStructuralModel;
 use pvault_core::biophysics::{
     BiophysicsSummaryDto, CleavageMatureProfileDto, ConstructCompartmentIntent,
-    MembraneNTermTopology, Nglyc3dLocalFold, Nglyc3dStericEvidence, NglycOccupancyTier,
+    MembraneNTermTopology, NGLYC_DEEP_BURIAL_HSE_UP_MAX, NGLYC_MODERATE_BURIAL_HSE_UP_MAX,
+    Nglyc3dDisulfideProximity, Nglyc3dLocalFold, Nglyc3dStericEvidence, NglycOccupancyTier,
     NglycOstSiteInput, SolubleCoreCropDto, TopologySpanDto, TopologySpanKind,
     classify_nglyc_disulfide_proximity, classify_nglyc_ost_site,
     is_extreme_low_complexity_homopolymer, is_within_tm_clearance_1based,
@@ -246,10 +247,58 @@ impl ClassifiedNglycSite {
     }
 }
 
+/// Closed 1-byte classifier of the exact peer-reviewed branch of `classify_nglyc_ost_site` that
+/// sterically/kinetically cleared a confirmed ER-lumenal `N-{P}-[ST]-{P}` sequon
+/// (`INV-PR1-NGLYC-STERIC-RECONCILE-4`, `size_of::<Option<Self>>() == 1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum NglycStericFilterReason {
+    /// Deep 3D steric burial (`HSE-up > 12`, Petrescu et al. 2004).
+    Deep3dBurial = 1,
+    /// Moderate 3D burial (`HSE-up > 8`) compounded with C-terminal `N-X-S <= 60 aa`
+    /// (Shrimal et al. 2013) or within-sequon covalent `N-C-S` disulfide (Allen et al. 1995).
+    ModerateBurialWithCtermOrDisulfide = 2,
+    /// C-terminal `N-X-S <= 60 aa` (Shrimal et al. 2013) compounded with inhibitory
+    /// `+1 ∈ {W, D, E, L}` (Shakin-Eshleman et al. 1996) or within-sequon `N-C-S` disulfide
+    /// (Allen et al. 1995).
+    CtermNxsWithInhibitoryXOrDisulfide = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<NglycStericFilterReason>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<NglycStericFilterReason>>() == 1);
+
+impl NglycStericFilterReason {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Deep3dBurial => "deep 3D steric burial",
+            Self::ModerateBurialWithCtermOrDisulfide => {
+                "moderate 3D burial + C-term N-X-S or tripeptide disulfide"
+            }
+            Self::CtermNxsWithInhibitoryXOrDisulfide => {
+                "C-term N-X-S + inhibitory +1 residue or tripeptide disulfide"
+            }
+        }
+    }
+}
+
+/// Confirmed ER-lumenal 1D `N-{P}-[ST]-{P}` sequon cleared by 3D OST steric/kinetic gating
+/// (`NglycOccupancyTier::StericallyOccludedOrInhibited`, `INV-PR1-NGLYC-STERIC-RECONCILE-4`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StericallyFilteredNglycSite {
+    pub(crate) span: ConstructSpan1,
+    pub(crate) hse_up: u8,
+    pub(crate) local_fold: Nglyc3dLocalFold,
+    pub(crate) disulfide_proximity: Nglyc3dDisulfideProximity,
+    pub(crate) reason: NglycStericFilterReason,
+}
+
 pub(crate) struct PartitionedChainMotifs {
     pub(crate) liability_motifs: Vec<StructuredLiabilityMotif>,
     pub(crate) cofactors: Vec<CofactorAnnotationDto>,
     pub(crate) nglyc_sites: Vec<ClassifiedNglycSite>,
+    pub(crate) sterically_filtered_nglyc_sites: Vec<StericallyFilteredNglycSite>,
 }
 
 pub(crate) struct ContextualMotifContext<'a> {
@@ -523,10 +572,7 @@ pub(super) fn partition_and_merge_chain_motifs(
 ) -> PartitionedChainMotifs {
     let sp_cleavage_pos = soluble_core_crop.signal_peptide_cleavage_pos;
     let model = &evo_3d.structural_model;
-    let active_surface = model
-        .surface_audit
-        .as_ref()
-        .or(evo_3d.surface_audit.as_ref());
+    let active_surface = model.surface_audit.as_ref();
     let metal_coordinated_residues =
         active_surface.map_or(&[][..], |s| s.metal_coordinated_residues.as_slice());
 
@@ -801,15 +847,116 @@ fn resolve_nglyc_loop_sidedness(
     }
 }
 
-fn scan_classified_nglyc_sites(
-    ctx: &ContextualMotifContext<'_>,
-    loop_sidedness_posteriors: &[pvault_core::biophysics::LoopSidednessPosterior],
-    structural_model: Option<&ChainStructuralModel>,
-) -> Vec<ClassifiedNglycSite> {
+fn classify_nglyc_steric_filter_reason(hse_up: u8) -> NglycStericFilterReason {
+    if hse_up > NGLYC_DEEP_BURIAL_HSE_UP_MAX {
+        NglycStericFilterReason::Deep3dBurial
+    } else if hse_up > NGLYC_MODERATE_BURIAL_HSE_UP_MAX {
+        NglycStericFilterReason::ModerateBurialWithCtermOrDisulfide
+    } else {
+        NglycStericFilterReason::CtermNxsWithInhibitoryXOrDisulfide
+    }
+}
+
+struct NglycSequonScanEnv<'a> {
+    ctx: &'a ContextualMotifContext<'a>,
+    loop_sidedness_posteriors: &'a [pvault_core::biophysics::LoopSidednessPosterior],
+    structural_model: Option<&'a ChainStructuralModel>,
+    tm_spans: &'a [(u16, u16)],
+    cargo_c_end_1based: u16,
+    sorted_ss_u16: &'a [u16],
+    canon_gaps: &'a [pvault_3d::PolymerGapRun],
+}
+
+fn evaluate_single_nglyc_sequon(
+    env: &NglycSequonScanEnv<'_>,
+    asn_q0: usize,
+    x_res: Residue,
+    st_res: Residue,
+    sites: &mut Vec<ClassifiedNglycSite>,
+    sterically_filtered: &mut Vec<StericallyFilteredNglycSite>,
+) {
     use pvault_core::biophysics::{
         BayesianDecisionTier, DecisionCostProfile, NglycBayesianInput, fuse_nglyc_site_occupancy,
     };
 
+    let Ok(start_1based) = u16::try_from(asn_q0 + 1) else {
+        return;
+    };
+    let end_1based = start_1based.saturating_add(3);
+    let Some(cand_span) = ConstructSpan1::from_raw_1based(start_1based, end_1based) else {
+        return;
+    };
+    let in_sp = env
+        .ctx
+        .topology_spans
+        .iter()
+        .any(|sp| sp.kind == TopologySpanKind::SignalPeptide && sp.span.overlaps(cand_span));
+    if in_sp || is_within_tm_clearance_1based(start_1based, env.ctx.topology_spans) {
+        return;
+    }
+    let (p_lumenal, loop_sidedness_tier) = resolve_nglyc_loop_sidedness(
+        env.ctx,
+        start_1based,
+        env.tm_spans,
+        env.loop_sidedness_posteriors,
+    );
+    if loop_sidedness_tier == BayesianDecisionTier::ConfidentNegative {
+        return;
+    }
+    let steric_3d = resolve_sequon_3d_steric_evidence(
+        env.ctx,
+        env.structural_model,
+        asn_q0,
+        start_1based,
+        env.sorted_ss_u16,
+        env.canon_gaps,
+    );
+    let c_term_dist_aa = env.cargo_c_end_1based.saturating_sub(start_1based);
+    let tier = classify_nglyc_ost_site(NglycOstSiteInput {
+        x_res,
+        st_res,
+        c_term_dist_aa,
+        steric_3d,
+    });
+    if !tier.is_ost_accessible() {
+        if loop_sidedness_tier == BayesianDecisionTier::ConfidentPositive
+            && let Nglyc3dStericEvidence::Modeled3d {
+                hse_up,
+                local_fold,
+                disulfide_proximity,
+            } = steric_3d
+        {
+            sterically_filtered.push(StericallyFilteredNglycSite {
+                span: cand_span,
+                hse_up,
+                local_fold,
+                disulfide_proximity,
+                reason: classify_nglyc_steric_filter_reason(hse_up),
+            });
+        }
+        return;
+    }
+    let posterior = fuse_nglyc_site_occupancy(NglycBayesianInput {
+        x_res,
+        st_res,
+        c_term_dist_aa,
+        steric_3d,
+        p_lumenal,
+        cost_profile: DecisionCostProfile::LowCostInfoHint,
+    });
+    sites.push(ClassifiedNglycSite {
+        span: cand_span,
+        tier,
+        posterior,
+        loop_sidedness_tier,
+    });
+}
+
+fn scan_classified_nglyc_sites(
+    ctx: &ContextualMotifContext<'_>,
+    loop_sidedness_posteriors: &[pvault_core::biophysics::LoopSidednessPosterior],
+    structural_model: Option<&ChainStructuralModel>,
+) -> (Vec<ClassifiedNglycSite>, Vec<StericallyFilteredNglycSite>) {
     let residues = ctx.construct_slice.residues();
     let (mature_s0, mature_e0) =
         resolve_mature_post_sp_slice_bounds(residues.len(), ctx.sp_cleavage_pos, ctx.mature_span);
@@ -830,73 +977,35 @@ fn scan_classified_nglyc_sites(
     let canon_gaps = ctx
         .atoms0
         .map(|atoms| canonicalize_polymer_gap_runs(ctx.gap_runs, atoms.len()));
-    let canon_gaps_slice = canon_gaps.as_deref().unwrap_or(&[]);
+    let env = NglycSequonScanEnv {
+        ctx,
+        loop_sidedness_posteriors,
+        structural_model,
+        tm_spans: &tm_spans,
+        cargo_c_end_1based,
+        sorted_ss_u16: &sorted_ss_u16,
+        canon_gaps: canon_gaps.as_deref().unwrap_or(&[]),
+    };
 
     let mut sites = Vec::new();
+    let mut sterically_filtered = Vec::new();
     for (rel_i, w) in residues[mature_s0..mature_e0].windows(4).enumerate() {
         if w[0] == Residue::N
             && w[1] != Residue::P
             && matches!(w[2], Residue::S | Residue::T)
             && w[3] != Residue::P
         {
-            let asn_q0 = mature_s0 + rel_i;
-            let Ok(start_1based) = u16::try_from(asn_q0 + 1) else {
-                continue;
-            };
-            let end_1based = start_1based.saturating_add(3);
-            let Some(cand_span) = ConstructSpan1::from_raw_1based(start_1based, end_1based) else {
-                continue;
-            };
-            let in_sp = ctx.topology_spans.iter().any(|sp| {
-                sp.kind == TopologySpanKind::SignalPeptide && sp.span.overlaps(cand_span)
-            });
-            if in_sp || is_within_tm_clearance_1based(start_1based, ctx.topology_spans) {
-                continue;
-            }
-            let (p_lumenal, loop_sidedness_tier) = resolve_nglyc_loop_sidedness(
-                ctx,
-                start_1based,
-                &tm_spans,
-                loop_sidedness_posteriors,
+            evaluate_single_nglyc_sequon(
+                &env,
+                mature_s0 + rel_i,
+                w[1],
+                w[2],
+                &mut sites,
+                &mut sterically_filtered,
             );
-            if loop_sidedness_tier == BayesianDecisionTier::ConfidentNegative {
-                continue;
-            }
-            let steric_3d = resolve_sequon_3d_steric_evidence(
-                ctx,
-                structural_model,
-                asn_q0,
-                start_1based,
-                &sorted_ss_u16,
-                canon_gaps_slice,
-            );
-            let c_term_dist_aa = cargo_c_end_1based.saturating_sub(start_1based);
-            let tier = classify_nglyc_ost_site(NglycOstSiteInput {
-                x_res: w[1],
-                st_res: w[2],
-                c_term_dist_aa,
-                steric_3d,
-            });
-            if !tier.is_ost_accessible() {
-                continue;
-            }
-            let posterior = fuse_nglyc_site_occupancy(NglycBayesianInput {
-                x_res: w[1],
-                st_res: w[2],
-                c_term_dist_aa,
-                steric_3d,
-                p_lumenal,
-                cost_profile: DecisionCostProfile::LowCostInfoHint,
-            });
-            sites.push(ClassifiedNglycSite {
-                span: cand_span,
-                tier,
-                posterior,
-                loop_sidedness_tier,
-            });
         }
     }
-    sites
+    (sites, sterically_filtered)
 }
 
 /// Builds sorted 1-based `(start, end)` `TransmembraneHelix` intervals from `topology_spans`.
@@ -1011,6 +1120,7 @@ fn is_furin_cleavage_locked_in_dssp_core(
 fn append_curated_liability_motifs(
     ctx: &ContextualMotifContext<'_>,
     active_metal_spans: &[pvault_core::prosite::StructuralMetalMotifSpan],
+    nglyc_sites: &[ClassifiedNglycSite],
     dssp_states: &mut Option<Vec<pvault_core::types::SecondaryStructure>>,
     liability_motifs: &mut Vec<StructuredLiabilityMotif>,
 ) {
@@ -1037,6 +1147,12 @@ fn append_curated_liability_motifs(
         let chosen_span = hit.spans.iter().find(|&&sp| {
             if let Some(core) = ctx.target_core_bounds
                 && (sp.start_1based() < core.start_1based() || sp.end_1based() > core.end_1based())
+            {
+                return false;
+            }
+            if hit.motif_id == pvault_core::prosite::CuratedLiabilityMotifId::NLinkedGlycosylation
+                && ctx.intent != ConstructCompartmentIntent::Cytosolic
+                && !nglyc_sites.iter().any(|s| s.span == sp)
             {
                 return false;
             }
@@ -1187,7 +1303,8 @@ pub(crate) fn partition_chain_motifs_with_posteriors_and_model(
     let residues = ctx.construct_slice.residues();
     let seg_low_complexity_cargo =
         is_extreme_low_complexity_homopolymer(resolve_seg_cargo_slice(ctx));
-    let nglyc_sites = scan_classified_nglyc_sites(ctx, loop_sidedness_posteriors, structural_model);
+    let (nglyc_sites, sterically_filtered_nglyc_sites) =
+        scan_classified_nglyc_sites(ctx, loop_sidedness_posteriors, structural_model);
     let mut ploop_spans: Vec<[u16; 2]> = Vec::new();
     let mut dssp_states: Option<Vec<pvault_core::types::SecondaryStructure>> = None;
 
@@ -1260,6 +1377,7 @@ pub(crate) fn partition_chain_motifs_with_posteriors_and_model(
     append_curated_liability_motifs(
         ctx,
         &active_metal_spans,
+        &nglyc_sites,
         &mut dssp_states,
         &mut liability_motifs,
     );
@@ -1268,6 +1386,7 @@ pub(crate) fn partition_chain_motifs_with_posteriors_and_model(
         liability_motifs,
         cofactors,
         nglyc_sites,
+        sterically_filtered_nglyc_sites,
     }
 }
 
@@ -1293,11 +1412,10 @@ fn collect_matched_catalog_motif(
         if m.id == "furin_dibasic" && ctx.intent != ConstructCompartmentIntent::Secreted {
             return;
         }
-        // Single `@free_dithiol_cx2c` emitter (`INV-COF-SSOT-REDOX-3`): defer `free_dithiol_cx2c`
-        // exclusively to `append_curated_liability_motifs` so 1D metal-span exclusion and 3D
-        // redox-occupied Cys filtering (`redox_occupied_cys_1based`) apply uniformly and a free
-        // secondary `CxxC` can still surface when the first span is 3D-occupied.
-        if m.id == "free_dithiol_cx2c" {
+        // Single `@free_dithiol_cx2c` and `@n_glycosylation` emitter (`INV-COF-SSOT-REDOX-3`,
+        // `INV-PR1-NGLYC-STERIC-RECONCILE-4`): defer both to `append_curated_liability_motifs` so
+        // 3D redox-occupied Cys filtering and 3D OST steric/sidedness gating apply uniformly.
+        if m.id == "free_dithiol_cx2c" || m.id == "n_glycosylation" {
             return;
         }
         let first_core_span = if m.spans.is_empty() {

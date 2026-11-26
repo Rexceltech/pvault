@@ -41,12 +41,22 @@ const MONOMER_NOVELTY_MIN_ALIGNED_LEN: u32 = 30;
 const MONOMER_NOVELTY_SHORT_MIN_ALIGNED_LEN: u32 = 20;
 const MONOMER_NOVELTY_SHORT_MIN_PCT_ID: u8 = 50;
 
-/// Returns `true` iff a monomer experimental PDB hit meets either the `AlreadySolved` identity/coverage
-/// bar (`pct_id >= 85 && cov >= 80`), the `Xu & Zhang (2010)` same-fold structural threshold
+/// Strictly non-zero integer query-coverage floor (`cov_query >= 1%`) preventing truncated
+/// `0%`-coverage fragments on ultra-long repeats (e.g., 16,384-aa `syn11`) from entering PDB
+/// novelty while preserving genuine small-domain hits (`>= 1%`) on large multi-domain proteins
+/// (`INV-PR1-NOVELTY-COV-FLOOR-2`).
+pub(super) const MIN_PDB_NOVELTY_COV_QUERY: u8 = 1;
+
+/// Returns `true` iff a monomer experimental PDB hit meets the non-zero query-coverage floor
+/// (`cov_query >= 1%`) AND either the `AlreadySolved` identity/coverage bar
+/// (`pct_id >= 85 && cov >= 80`), the `Xu & Zhang (2010)` same-fold structural threshold
 /// (`tm_score >= 0.50 && aln_len >= 30`), or the `Rost (1999)` high-identity short-alignment
 /// threshold (`aln_len >= 20 && pct_id >= 50`).
 #[inline]
 pub(crate) fn passes_monomer_pdb_novelty_floor(hit: &P3dStructuralSearchHitDto) -> bool {
+    if hit.cov_query < MIN_PDB_NOVELTY_COV_QUERY {
+        return false;
+    }
     let already_solved = hit.pct_id_1d >= 85 && hit.cov_query >= 80;
     let same_fold_tm = hit.tm_score.is_finite()
         && hit.tm_score >= MONOMER_NOVELTY_MIN_TM_SCORE

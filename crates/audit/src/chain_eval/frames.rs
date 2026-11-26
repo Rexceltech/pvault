@@ -13,7 +13,7 @@ use super::motifs::PartitionedChainMotifs;
 use super::outcomes::{CladeEvalOutcome, RescueTrackOutcome};
 use crate::ExactMemberAnchor;
 use crate::ExactMemberMatchFrame;
-use crate::dto::{ChainSurfaceAuditDto, ConstructDomainSource, ConstructDomainSpanDto};
+use crate::dto::{ConstructDomainSource, ConstructDomainSpanDto};
 use crate::linkers_orthologs::ChainDomainsAndLinkers;
 use crate::surface_and_rescue::ResolvedDualTrackTemplates;
 use pvault_core::biophysics::{
@@ -24,10 +24,9 @@ use pvault_core::biophysics::{
     scan_terminal_engineering_cassettes_with_policy, signal_peptide_cleavage_pos,
 };
 use pvault_core::types::{
-    CentroidCol, CentroidCol0, ClusterId, Construct, ConstructPos1, ConstructSpan1, FrameMask,
-    FrameMaskRef, FrameProjection, P3dChainId, PolypeptideSlice, Pos0, Residue, SeqId,
-    SequenceTermini, SubcellularLocation, TOPOLOGY_TM_SENTINEL, unpack_topology_sp,
-    unpack_topology_tm,
+    CentroidCol, CentroidCol0, ClusterId, Construct, ConstructPos1, ConstructSpan1, FrameMaskRef,
+    FrameProjection, P3dChainId, PolypeptideSlice, Pos0, Residue, SeqId, SequenceTermini,
+    SubcellularLocation, TOPOLOGY_TM_SENTINEL, unpack_topology_sp, unpack_topology_tm,
 };
 use pvault_query::colabfold::ParsedFastaChain;
 use pvault_query::reader::VaultLookupExt;
@@ -927,18 +926,6 @@ impl CargoToExpressedFrame {
             if let Some(ref mut mpnn_fit) = evo_3d.mpnn_3d_fitness_outcome {
                 self.rebase_fitness_outcome(mpnn_fit);
             }
-            for cof in &mut evo_3d.extra_verified_3d_cofactor_spans {
-                cof.binding_span = cof.binding_span.map(|sp| self.shift_span(sp));
-            }
-            if let Some(surf) = evo_3d.surface_audit.as_mut() {
-                self.rebase_surface_audit(surf);
-            }
-            for pos in &mut evo_3d.redox_occupied_cys_1based {
-                *pos = self.shift_pos(*pos);
-            }
-            for cys in &mut evo_3d.raw_tail_exposed_free_cysteines {
-                cys.residue_1based = self.shift_pos(cys.residue_1based);
-            }
             if let RescueTrackOutcome::Proposed(ref mut muts) = evo_3d.pross_outcome {
                 for m in muts {
                     m.position_1based = self.shift_pos(m.position_1based);
@@ -954,43 +941,12 @@ impl CargoToExpressedFrame {
                     }
                 }
             }
-            evo_3d
-                .structural_model
-                .rebase_construct_positions(usize::from(self.offset0), self.expressed_len);
-        } else if !evo_3d
-            .structural_model
-            .cofactor_pocket_mask
-            .as_bool_slice()
-            .is_empty()
-        {
-            let expanded = self
-                .expand_frame_mask(evo_3d.structural_model.cofactor_pocket_mask.as_ref())
-                .into_owned();
-            evo_3d.structural_model.cofactor_pocket_mask = FrameMask::from_vec(expanded);
         }
+        evo_3d
+            .structural_model
+            .rebase_construct_positions(usize::from(self.offset0), self.expressed_len);
         if let Some(cols) = evo_3d.aligned_query_cols.take() {
             evo_3d.aligned_query_cols = Some(self.expand_aligned_cols(cols));
-        }
-        if let Some(mask) = evo_3d.extra_cofactor_pocket_mask.take() {
-            evo_3d.extra_cofactor_pocket_mask = Some(FrameMask::from_vec(
-                self.expand_frame_mask(mask.as_ref()).into_owned(),
-            ));
-        }
-    }
-
-    fn rebase_surface_audit(self, surf: &mut ChainSurfaceAuditDto) {
-        for pair in &mut surf.disulfide_pairs {
-            pair.res_i_1based = self.shift_pos(pair.res_i_1based);
-            pair.res_j_1based = self.shift_pos(pair.res_j_1based);
-        }
-        for cys in &mut surf.exposed_free_cysteines {
-            cys.residue_1based = self.shift_pos(cys.residue_1based);
-        }
-        for pos in &mut surf.metal_coordinated_residues {
-            *pos = self.shift_pos(*pos);
-        }
-        for dom in &mut surf.projected_domains {
-            dom.query_span = self.shift_span(dom.query_span);
         }
     }
 
@@ -1024,6 +980,9 @@ impl CargoToExpressedFrame {
             }
         }
         for site in &mut motifs.nglyc_sites {
+            site.span = self.shift_span(site.span);
+        }
+        for site in &mut motifs.sterically_filtered_nglyc_sites {
             site.span = self.shift_span(site.span);
         }
         for cof in &mut motifs.cofactors {

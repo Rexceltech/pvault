@@ -212,6 +212,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     fn classify_monomer_pdb_novelty(
         parsed_chains: &[ParsedFastaChain],
         assemblies: Vec<SharedPdbAssemblyDto>,
+        resolved_assembly_chains: BTreeMap<(String, String), ResolvedAssemblyChain>,
         top_hit_cid: Option<P3dChainId>,
         p3d_opt: Option<&StructureVaultReader<LocalP3dMmapStorage>>,
         monomer_chain_id: u32,
@@ -222,7 +223,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 novelty_note: "No close experimental PDB template found in .p3d structure vault."
                     .to_owned(),
                 shared_pdb_assemblies: assemblies,
-                resolved_assembly_chains: BTreeMap::new(),
+                resolved_assembly_chains,
                 paralog_competition_diagnostics: Vec::new(),
                 monomer_assembly_diagnostics: Vec::new(),
             };
@@ -245,7 +246,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 novelty_status: ConstructNoveltyStatus::AlreadySolved,
                 novelty_note,
                 shared_pdb_assemblies: assemblies,
-                resolved_assembly_chains: BTreeMap::new(),
+                resolved_assembly_chains,
                 paralog_competition_diagnostics: Vec::new(),
                 monomer_assembly_diagnostics,
             };
@@ -265,7 +266,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             novelty_status: ConstructNoveltyStatus::HomologComplexKnown,
             novelty_note,
             shared_pdb_assemblies: assemblies,
-            resolved_assembly_chains: BTreeMap::new(),
+            resolved_assembly_chains,
             paralog_competition_diagnostics: Vec::new(),
             monomer_assembly_diagnostics: Vec::new(),
         }
@@ -281,6 +282,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             .first()
             .is_some_and(|c| is_low_complexity_sequence(&c.residues));
         let mut assemblies = Vec::new();
+        let mut resolved_assembly_chains: BTreeMap<(String, String), ResolvedAssemblyChain> =
+            BTreeMap::new();
         let mut top_hit_cid: Option<P3dChainId> = None;
         for hit in hits {
             if query_low_complexity || !passes_monomer_pdb_novelty_floor(hit) {
@@ -306,8 +309,15 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             {
                 continue;
             }
+            let cid_opt = P3dChainId::new(hit.chain_id);
             if assemblies.is_empty() {
-                top_hit_cid = P3dChainId::new(hit.chain_id);
+                top_hit_cid = cid_opt;
+            }
+            if let Some(cid) = cid_opt {
+                resolved_assembly_chains.insert(
+                    (pdb_id.clone(), pdb_chain.clone()),
+                    ResolvedAssemblyChain::stored(cid),
+                );
             }
             assemblies.push(SharedPdbAssemblyDto {
                 pdb_id,
@@ -330,6 +340,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         Self::classify_monomer_pdb_novelty(
             parsed_chains,
             assemblies,
+            resolved_assembly_chains,
             top_hit_cid,
             p3d_opt,
             monomer_chain_id,
@@ -1097,6 +1108,9 @@ fn ingest_hits_by_stem(
         }
         let u = chain_to_class.get(chain_idx).copied().unwrap_or(0);
         for hit in per_chain_hits.hits_for_chain(chain_idx) {
+            if hit.cov_query < super::MIN_PDB_NOVELTY_COV_QUERY {
+                continue;
+            }
             if let Some(p3d) = p3d_opt
                 && let Some(cid) = P3dChainId::new(hit.chain_id)
                 && is_unmodeled_or_low_complexity_p3d_chain_packed(p3d, cid)

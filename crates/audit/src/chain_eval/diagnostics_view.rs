@@ -3,7 +3,8 @@
 use super::biology::ChainBiologyClass;
 use super::frames::{ExpressedPolypeptide, MatureCargoView};
 use super::motifs::{
-    ClassifiedNglycSite, StructuredLiabilityMotif, is_position_lumenal_extracellular,
+    ClassifiedNglycSite, StericallyFilteredNglycSite, StructuredLiabilityMotif,
+    is_position_lumenal_extracellular,
 };
 use super::outcomes::{
     CladeEvalOutcome, DomainCompleteness, LinkerEvalOutcome, RescueReportMeta, RescueTrackOutcome,
@@ -14,8 +15,8 @@ use super::{
     ComplexStoichiometryKind, PrecomputedChainSpine,
 };
 use crate::diagnostics::{
-    ChainDiagnosticsInput, ChainTwoSliceDiagnostics, OneDDiagnosticsContext,
-    OrthologComplexContext, build_single_chain_diagnostics_with_pyrrolysine,
+    ChainDiagnosticsInput, ChainSupplementalDiagInputs, ChainTwoSliceDiagnostics,
+    OneDDiagnosticsContext, OrthologComplexContext, build_single_chain_diagnostics_with_extras,
     is_cytosolic_n_degron_skipped, resolve_active_idr_window,
 };
 use crate::dto::{
@@ -1027,6 +1028,14 @@ fn build_dssp_ctx_and_upgrade_raw_boundary_caps<'a>(
     Some(ctx)
 }
 
+/// Borrowed raw-frame active and 3D-sterically-filtered N-glycosylation sequon slices
+/// (`INV-PR1-NGLYC-STERIC-RECONCILE-4`).
+#[derive(Copy, Clone)]
+pub(super) struct ChainNglycMotifSlices<'a> {
+    pub(super) nglyc_sites: &'a [ClassifiedNglycSite],
+    pub(super) sterically_filtered_nglyc_sites: &'a [StericallyFilteredNglycSite],
+}
+
 fn build_initial_chain_viability_dto(
     parts: &mut ChainViabilityBuildParts<'_>,
     boundary_cap_audit: TerminalBoundaryCapAuditDto,
@@ -1085,7 +1094,7 @@ fn build_initial_chain_viability_dto(
             .resolved_fitness_outcome()
             .and_then(super::outcomes::FitnessEvalOutcome::scored)
             .cloned(),
-        surface_audit: parts.evo_3d.surface_audit.take(),
+        surface_audit: parts.evo_3d.structural_model.surface_audit.take(),
         construct_rescue: materialize_construct_rescue_dto(
             &parts.evo_3d.pross_outcome,
             &parts.evo_3d.serp_outcome,
@@ -1098,7 +1107,7 @@ fn build_initial_chain_viability_dto(
 
 pub(super) fn assemble_and_finalize_chain_viability(
     mut parts: ChainViabilityBuildParts<'_>,
-    nglyc_sites: &[ClassifiedNglycSite],
+    nglyc: ChainNglycMotifSlices<'_>,
     raw_membrane_n_term_topology: MembraneNTermTopology,
 ) -> (ChainViabilityDto, ChainTwoSliceDiagnostics) {
     let input = parts.input;
@@ -1127,13 +1136,16 @@ pub(super) fn assemble_and_finalize_chain_viability(
         boundary_cap_audit,
         protein_sol_score,
         liability_motif_strings,
-        nglyc_sites,
+        nglyc.nglyc_sites,
     );
     let evo_3d = &parts.evo_3d;
-    let cofactor_pocket_mask = evo_3d.extra_cofactor_pocket_mask.as_ref().map_or(
-        parts.cofactor_pocket_mask.as_ref(),
-        pvault_core::types::FrameMask::as_bool_slice,
-    );
+    let model = &evo_3d.structural_model;
+    let model_pocket_slice = model.cofactor_pocket_mask.as_bool_slice();
+    let cofactor_pocket_mask = if model_pocket_slice.is_empty() {
+        parts.cofactor_pocket_mask.as_ref()
+    } else {
+        model_pocket_slice
+    };
     let finalize_meta = ChainEvoFinalizeMeta {
         execution_mode: input.execution_mode,
         cleavage_opts: parts.cleavage_opts,
@@ -1150,12 +1162,12 @@ pub(super) fn assemble_and_finalize_chain_viability(
         mpnn_3d_fitness_outcome: evo_3d.mpnn_3d_fitness_outcome.as_ref(),
         pross_outcome: &evo_3d.pross_outcome,
         serp_outcome: &evo_3d.serp_outcome,
-        domain_completeness: evo_3d.domain_completeness,
+        domain_completeness: model.domain_completeness,
         linker_eval: &parts.linker_eval,
-        raw_non_titratable_cys_masked: evo_3d.raw_non_titratable_cys_masked,
-        cropped_non_titratable_cys_masked: evo_3d.cropped_non_titratable_cys_masked,
-        raw_tail_exposed_free_cysteines: &evo_3d.raw_tail_exposed_free_cysteines,
-        raw_tail_buried_free_cysteines_count: evo_3d.raw_tail_buried_free_cysteines_count,
+        raw_non_titratable_cys_masked: model.raw_non_titratable_cys_masked,
+        cropped_non_titratable_cys_masked: model.cropped_non_titratable_cys_masked,
+        raw_tail_exposed_free_cysteines: &model.raw_tail_exposed_free_cysteines,
+        raw_tail_buried_free_cysteines_count: model.raw_tail_buried_free_cysteines_count,
         liability_motifs: &parts.liability_motifs,
         biology: parts.biology,
     };
@@ -1166,7 +1178,7 @@ pub(super) fn assemble_and_finalize_chain_viability(
         &finalize_meta,
         dssp_boundary_ctx.as_mut(),
         (
-            nglyc_sites,
+            nglyc,
             parts.quaternary_interface_mask.as_ref(),
             raw_membrane_n_term_topology,
         ),
@@ -1320,7 +1332,7 @@ pub(super) fn evaluate_chain_mature_and_cropped_buffers(
     Option<IsoelectricBufferAuditDto>,
 ) {
     let raw_opts = CleavageEvalOptions {
-        non_titratable_cys_masked: evo_3d.raw_non_titratable_cys_masked,
+        non_titratable_cys_masked: evo_3d.structural_model.raw_non_titratable_cys_masked,
         ..cleavage_opts
     };
     let (cleavage_profile, buffer_audit, boundary_cap_audit) =
@@ -1337,7 +1349,7 @@ pub(super) fn evaluate_chain_mature_and_cropped_buffers(
         cleavage_opts,
         builtin_fusion,
         soluble_core_crop,
-        evo_3d.cropped_non_titratable_cys_masked,
+        evo_3d.structural_model.cropped_non_titratable_cys_masked,
     );
     (
         cleavage_profile,
@@ -1512,30 +1524,12 @@ pub(super) fn finalize_chain_evo_3d_surface_and_rescue<S: VaultStorage>(
     evo_3d.serp_outcome = serp_outcome;
     evo_3d.rescue_meta = rescue_meta;
 
-    let model = build_single_template_structural_model(
+    evo_3d.structural_model = build_single_template_structural_model(
         construct_slice.len(),
         surf_ctx,
         fold_authority,
         spine,
     );
-    apply_single_template_model_to_evo_3d(evo_3d, model);
-}
-
-fn apply_single_template_model_to_evo_3d(
-    evo_3d: &mut ChainEvolutionaryAnd3dExtras,
-    model: crate::structural_model::ChainStructuralModel,
-) {
-    evo_3d
-        .redox_occupied_cys_1based
-        .clone_from(&model.redox_occupied_cys_1based);
-    evo_3d.surface_audit.clone_from(&model.surface_audit);
-    evo_3d.raw_non_titratable_cys_masked = model.raw_non_titratable_cys_masked;
-    evo_3d.cropped_non_titratable_cys_masked = model.cropped_non_titratable_cys_masked;
-    evo_3d
-        .raw_tail_exposed_free_cysteines
-        .clone_from(&model.raw_tail_exposed_free_cysteines);
-    evo_3d.raw_tail_buried_free_cysteines_count = model.raw_tail_buried_free_cysteines_count;
-    evo_3d.structural_model = model;
 }
 
 fn collect_single_template_disulfide_cys_1based(
@@ -1642,6 +1636,7 @@ fn build_single_template_structural_model(
     };
 
     crate::structural_model::ChainStructuralModel {
+        primary_template: spine.pre_resolved_3d.clone(),
         domains,
         surface_audit: surf_ctx.surface_audit,
         cofactor_pocket_mask: spine.cofactor_pocket_mask.clone(),
@@ -1798,8 +1793,8 @@ fn attach_variants_and_finalize_diagnostics(
     query_ctx: FinalizeQueryCtx<'_>,
     evo_meta: &ChainEvoFinalizeMeta<'_>,
     dssp_boundary_ctx: Option<&mut DsspChainBoundaryCtx<'_>>,
-    (nglyc_sites, quaternary_interface_mask, raw_membrane_n_term_topology): (
-        &[ClassifiedNglycSite],
+    (nglyc, quaternary_interface_mask, raw_membrane_n_term_topology): (
+        ChainNglycMotifSlices<'_>,
         &[bool],
         MembraneNTermTopology,
     ),
@@ -1839,7 +1834,7 @@ fn attach_variants_and_finalize_diagnostics(
         query_ctx,
         evo_meta,
         &raw_crop_decision,
-        (nglyc_sites, iface_mask_ref, raw_membrane_n_term_topology),
+        (nglyc, iface_mask_ref, raw_membrane_n_term_topology),
         raw_has_native_leading_sp,
     );
     let full_post_crop = build_cropped_core_chain_diagnostics(
@@ -1850,7 +1845,7 @@ fn attach_variants_and_finalize_diagnostics(
         evo_meta,
         dssp_boundary_ctx,
         (
-            nglyc_sites,
+            nglyc,
             raw_membrane_n_term_topology,
             raw_has_native_leading_sp,
         ),
@@ -1970,8 +1965,8 @@ fn build_mature_raw_chain_diagnostics(
     query_ctx: FinalizeQueryCtx<'_>,
     evo_meta: &ChainEvoFinalizeMeta<'_>,
     raw_crop_decision: &super::CropDecision,
-    (nglyc_sites, quaternary_interface_mask, raw_membrane_n_term_topology): (
-        &[ClassifiedNglycSite],
+    (nglyc, quaternary_interface_mask, raw_membrane_n_term_topology): (
+        ChainNglycMotifSlices<'_>,
         FrameMaskRef<'_, Construct>,
         MembraneNTermTopology,
     ),
@@ -2012,7 +2007,7 @@ fn build_mature_raw_chain_diagnostics(
         ),
     );
 
-    build_single_chain_diagnostics_with_pyrrolysine(
+    build_single_chain_diagnostics_with_extras(
         &ChainDiagnosticsInput {
             chain: chain_dto,
             vault_name: query.vault_name,
@@ -2022,7 +2017,7 @@ fn build_mature_raw_chain_diagnostics(
             ortholog_ctx: evo_meta.ortholog_ctx,
             biology: evo_meta.biology,
             liability_motifs: evo_meta.liability_motifs,
-            nglyc_sites,
+            nglyc_sites: nglyc.nglyc_sites,
             selenocysteine_positions: &selenocysteine_positions,
             raw_membrane_n_term_topology,
             quaternary_interface_mask,
@@ -2043,7 +2038,10 @@ fn build_mature_raw_chain_diagnostics(
                 has_dms_span: query.dms_span.is_some(),
             },
         },
-        &pyrrolysine_positions,
+        ChainSupplementalDiagInputs {
+            pyrrolysine_positions: &pyrrolysine_positions,
+            sterically_filtered_nglyc_sites: nglyc.sterically_filtered_nglyc_sites,
+        },
     )
 }
 
@@ -2129,6 +2127,22 @@ fn filter_nglyc_sites_to_mature(
         .collect()
 }
 
+fn filter_sterically_filtered_nglyc_to_mature(
+    filtered_sites: &[StericallyFilteredNglycSite],
+    mature_span: Option<ConstructSpan1>,
+) -> Vec<StericallyFilteredNglycSite> {
+    filtered_sites
+        .iter()
+        .copied()
+        .filter(|site| {
+            mature_span.is_some_and(|ms| {
+                site.span.start_1based() >= ms.start_1based()
+                    && site.span.end_1based() <= ms.end_1based()
+            })
+        })
+        .collect()
+}
+
 fn resolve_cropped_polypeptide<'a>(
     chain_dto: &ChainViabilityDto,
     raw_slice: PolypeptideSlice<'a>,
@@ -2190,8 +2204,8 @@ fn build_cropped_core_chain_diagnostics(
     query: &ConstructAuditQuery<'_>,
     evo_meta: &ChainEvoFinalizeMeta<'_>,
     dssp_boundary_ctx: Option<&mut DsspChainBoundaryCtx<'_>>,
-    (nglyc_sites, raw_membrane_n_term_topology, raw_has_native_leading_sp): (
-        &[ClassifiedNglycSite],
+    (nglyc, raw_membrane_n_term_topology, raw_has_native_leading_sp): (
+        ChainNglycMotifSlices<'_>,
         MembraneNTermTopology,
         bool,
     ),
@@ -2214,7 +2228,11 @@ fn build_cropped_core_chain_diagnostics(
         cropped_buf.non_titratable_cys_masked,
         dssp_boundary_ctx,
     );
-    let cropped_nglyc = filter_nglyc_sites_to_mature(nglyc_sites, cropped_cp.mature_span);
+    let cropped_nglyc = filter_nglyc_sites_to_mature(nglyc.nglyc_sites, cropped_cp.mature_span);
+    let cropped_sterically_filtered_nglyc = filter_sterically_filtered_nglyc_to_mature(
+        nglyc.sterically_filtered_nglyc_sites,
+        cropped_cp.mature_span,
+    );
     let cropped_motifs =
         filter_liability_motifs_to_bounds(evo_meta.liability_motifs, cropped_cp.target_core_span);
     let cropped_mature_view = MatureCargoView::from_cleavage_profile(expressed_poly, &cropped_cp);
@@ -2266,6 +2284,7 @@ fn build_cropped_core_chain_diagnostics(
             raw_topo_spans,
             cropped_motifs: &cropped_motifs,
             cropped_nglyc: &cropped_nglyc,
+            cropped_sterically_filtered_nglyc: &cropped_sterically_filtered_nglyc,
             cropped_sec_positions: &cropped_sec_positions,
             cropped_pyl_positions: &cropped_pyl_positions,
             raw_membrane_n_term_topology,
@@ -2282,6 +2301,7 @@ struct CroppedDiagEmitContext<'a> {
     raw_topo_spans: &'a [pvault_core::biophysics::TopologySpanDto],
     cropped_motifs: &'a [StructuredLiabilityMotif],
     cropped_nglyc: &'a [ClassifiedNglycSite],
+    cropped_sterically_filtered_nglyc: &'a [StericallyFilteredNglycSite],
     cropped_sec_positions: &'a [ConstructPos1],
     cropped_pyl_positions: &'a [ConstructPos1],
     raw_membrane_n_term_topology: MembraneNTermTopology,
@@ -2324,7 +2344,7 @@ fn emit_cropped_core_diagnostics(
         &cropped_view.domains,
         cropped_view.inter_domain_linkers.clone(),
     );
-    build_single_chain_diagnostics_with_pyrrolysine(
+    build_single_chain_diagnostics_with_extras(
         &ChainDiagnosticsInput {
             chain: cropped_view,
             vault_name: ctx.query.vault_name,
@@ -2355,7 +2375,10 @@ fn emit_cropped_core_diagnostics(
                 has_dms_span: ctx.query.dms_span.is_some(),
             },
         },
-        ctx.cropped_pyl_positions,
+        ChainSupplementalDiagInputs {
+            pyrrolysine_positions: ctx.cropped_pyl_positions,
+            sterically_filtered_nglyc_sites: ctx.cropped_sterically_filtered_nglyc,
+        },
     )
 }
 

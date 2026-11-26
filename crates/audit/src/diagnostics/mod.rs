@@ -19,7 +19,8 @@ pub(super) use surface_and_evolution::{
 use super::chain_eval::{
     ChainAuditExecutionMode, ChainBiologyClass, CladeEvalOutcome, ClassifiedNglycSite,
     ComplexStoichiometryKind, CropDecision, DomainCompleteness, FitnessEvalOutcome,
-    LinkerEvalOutcome, RescueTrackOutcome, StructuredLiabilityMotif, SurfaceCysEval,
+    LinkerEvalOutcome, RescueTrackOutcome, StericallyFilteredNglycSite, StructuredLiabilityMotif,
+    SurfaceCysEval,
 };
 use super::dto::{
     AuditPolicyContext, ChainViabilityDto, ConstructDiagnosticItemDto, DiagnosticActionKind,
@@ -150,16 +151,38 @@ pub(super) struct ChainDiagnosticsInput<'a> {
     pub(super) suite_flags: AuditSuiteRequestFlags,
 }
 
+/// Supplemental per-chain slices threaded alongside [`ChainDiagnosticsInput`] without altering
+/// its struct layout across unit-test fixtures (`INV-PR1-NGLYC-STERIC-RECONCILE-4`).
+#[derive(Copy, Clone, Default)]
+pub(super) struct ChainSupplementalDiagInputs<'a> {
+    pub(super) pyrrolysine_positions: &'a [ConstructPos1],
+    pub(super) sterically_filtered_nglyc_sites: &'a [StericallyFilteredNglycSite],
+}
+
 #[cfg(test)]
 pub(super) fn build_single_chain_diagnostics(
     input: &ChainDiagnosticsInput<'_>,
 ) -> Vec<ConstructDiagnosticItemDto> {
-    build_single_chain_diagnostics_with_pyrrolysine(input, &[])
+    build_single_chain_diagnostics_with_extras(input, ChainSupplementalDiagInputs::default())
 }
 
+#[cfg(test)]
 pub(super) fn build_single_chain_diagnostics_with_pyrrolysine(
     input: &ChainDiagnosticsInput<'_>,
     pyrrolysine_positions: &[ConstructPos1],
+) -> Vec<ConstructDiagnosticItemDto> {
+    build_single_chain_diagnostics_with_extras(
+        input,
+        ChainSupplementalDiagInputs {
+            pyrrolysine_positions,
+            sterically_filtered_nglyc_sites: &[],
+        },
+    )
+}
+
+pub(super) fn build_single_chain_diagnostics_with_extras(
+    input: &ChainDiagnosticsInput<'_>,
+    extras: ChainSupplementalDiagInputs<'_>,
 ) -> Vec<ConstructDiagnosticItemDto> {
     let term_arch = TerminalArchitecture::from_chain(
         input.chain,
@@ -172,7 +195,7 @@ pub(super) fn build_single_chain_diagnostics_with_pyrrolysine(
     );
     let mut out = Vec::new();
     append_chain_selenocysteine_diagnostic(input.chain, input.selenocysteine_positions, &mut out);
-    append_chain_pyrrolysine_diagnostic(input.chain, pyrrolysine_positions, &mut out);
+    append_chain_pyrrolysine_diagnostic(input.chain, extras.pyrrolysine_positions, &mut out);
     append_chain_cleavage_tag_diagnostics(
         input.chain,
         &term_arch,
@@ -215,6 +238,7 @@ pub(super) fn build_single_chain_diagnostics_with_pyrrolysine(
             biology: input.biology,
             post_sp_cys_count: input.post_sp_cys_count,
             one_d_ctx: input.one_d_ctx,
+            sterically_filtered_nglyc_sites: extras.sterically_filtered_nglyc_sites,
         },
         &mut out,
     );

@@ -6,8 +6,8 @@
 use crate::diagnostics::AuditDiagnosticCode;
 use crate::dto::{
     AuditIssueDto, AuditIssueSeverity, ChainViabilityDto, ConstructAuditReportDto,
-    ConstructDiagnosticItemDto, ConstructDomainSource, DiagnosticActionKind, SharedPdbAssemblyDto,
-    SynthesizedConstructVariantDto,
+    ConstructDiagnosticItemDto, ConstructDomainSource, ConstructNoveltyStatus,
+    DiagnosticActionKind, SharedPdbAssemblyDto, SynthesizedConstructVariantDto,
 };
 use crate::multimer::{ChainConflictCompartment, classify_chain_conflict_compartment};
 use pvault_core::biophysics::{
@@ -128,6 +128,15 @@ pub enum CoherenceViolationKind {
     /// coordinates, truncated-count underflows, `template_coverage_pct > 100`, or missing
     /// `template_accession` on a composite (`projected_domains.len() >= 2`) chain.
     Composite3dSurfaceInconsistent = 26,
+    /// `COH-SOLVED-PDB-DRIFT-1` (`RW-3`, `INV-PR1-COHERENCE-FIREWALL-5`): `novelty_status == AlreadySolved`
+    /// with a winning experimental PDB assembly/monomer mapping, yet a non-composite, unpinned
+    /// chain's experimental `surface_audit.template_accession` belongs to a different PDB entry
+    /// without a shared-`mature_len` coverage deficit (`>= 5` pp).
+    SolvedPdbTemplateDrift = 27,
+    /// `COH-NGLYC-STERIC-CONTRA-2` (`RW-10`, `INV-PR1-COHERENCE-FIREWALL-5`): `SECRETED_NGLYC_PASS`
+    /// is present on a chain whose `putative_nglyc_positions` is empty while `liability_motifs`
+    /// still carries an active `@n_glycosylation` entry.
+    NglycMotifStericContradiction = 28,
 }
 
 const _: () = assert!(core::mem::size_of::<CoherenceViolationKind>() == 1);
@@ -153,7 +162,7 @@ impl CoherenceViolation {
     }
 }
 
-/// Audits `report` against all 26 cross-diagnostic coherence invariants in a pure, zero-I/O pass.
+/// Audits `report` against all 28 cross-diagnostic coherence invariants in a pure, zero-I/O pass.
 #[must_use]
 pub fn check_report_coherence(report: &ConstructAuditReportDto) -> Vec<CoherenceViolation> {
     let mut violations = Vec::new();
@@ -183,6 +192,8 @@ pub fn check_report_coherence(report: &ConstructAuditReportDto) -> Vec<Coherence
     check_violation_domain_attribution_invariants(report, &mut violations);
     check_projected_domains_invariants(report, &mut violations);
     check_composite_3d_surface_consistency(report, &mut violations);
+    check_solved_pdb_template_drift(report, &mut violations);
+    check_nglyc_motif_steric_contradiction(report, &mut violations);
     violations
 }
 
@@ -1630,12 +1641,17 @@ fn check_ecoli_secreted_nglyc_and_mammalian_leaks(
     ] {
         if report.intent != pvault_core::biophysics::ConstructCompartmentIntent::Cytosolic {
             for diag in issues {
-                if diag.code == AuditDiagnosticCode::SecretedNGlycosylation {
+                if matches!(
+                    diag.code,
+                    AuditDiagnosticCode::SecretedNGlycosylation
+                        | AuditDiagnosticCode::SecretedNglycStericallyFiltered
+                ) {
                     out.push(CoherenceViolation::new(
                         CoherenceViolationKind::EcoliSecretedEukaryoticNglyc,
                         diag.chain_id,
                         format!(
-                            "{slice_label} emitted SECRETED_N_GLYCOSYLATION under effective_host=EColi (intent='{}')",
+                            "{slice_label} emitted {} under effective_host=EColi (intent='{}')",
+                            diag.code.as_str(),
                             report.intent.as_str()
                         ),
                     ));
@@ -2165,6 +2181,254 @@ fn check_composite_3d_surface_consistency(
                     "Chain #{} emitted {} projected_domains with empty template_accession",
                     chain.chain_id,
                     surf.projected_domains.len()
+                ),
+            ));
+        }
+    }
+}
+
+/// Coverage safety margin (percentage points) for Coherence Rule 27 (`5` pp stricter than Phase C's
+/// `10` pp promotion band so legitimate coverage-deficit rejections remain strictly exempted).
+const RULE27_COVERAGE_DEFICIT_MARGIN_PCT: u8 = 5;
+
+#[inline]
+const fn is_bifurcated_builtin_fusion_tag(kind: TerminalTagKind) -> bool {
+    matches!(
+        kind,
+        TerminalTagKind::Mbp
+            | TerminalTagKind::Sumo
+            | TerminalTagKind::Gst
+            | TerminalTagKind::TrxA
+            | TerminalTagKind::NusA
+            | TerminalTagKind::Gb1
+            | TerminalTagKind::Zz
+            | TerminalTagKind::DsbA
+            | TerminalTagKind::DsbC
+            | TerminalTagKind::HaloTag
+            | TerminalTagKind::Snap
+            | TerminalTagKind::SpyCatcher
+    )
+}
+
+/// Extracts a canonical 4-character experimental wwPDB stem (`[1-9][A-Za-z0-9]{3}`) from a
+/// `ChainSurfaceAuditDto::template_accession` token (`"6K0Y_B"`, `"pdb|5DK3_L/1-214"`, `"3K1K"`).
+fn extract_experimental_pdb_stem_4(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("pdb|")
+        .or_else(|| trimmed.strip_prefix("PDB|"))
+        .unwrap_or(trimmed);
+    let before_slash = stripped.split('/').next().unwrap_or(stripped);
+    let stem = before_slash
+        .split_once('_')
+        .map_or(before_slash, |(s, _)| s);
+    let b = stem.as_bytes();
+    (b.len() == 4
+        && b[0].is_ascii_digit()
+        && b[0] != b'0'
+        && b.iter().all(u8::is_ascii_alphanumeric))
+    .then_some(stem)
+}
+
+/// Resolves dimensionally homogeneous `(eval_len, cargo_len, mature_len)` denominators for Rule 27
+/// directly from `ChainViabilityDto` so both `surf.template_coverage_pct` (`eval_len`) and
+/// `mapping.cov_query` (`cargo_len`) project cleanly onto `mature_len` (`INV-PR1-COHERENCE-FIREWALL-5`).
+fn resolve_rule27_coverage_denominators(
+    chain: &ChainViabilityDto,
+) -> Option<(usize, usize, usize)> {
+    let seq_len = chain.seq_len;
+    if seq_len == 0 {
+        return None;
+    }
+    let cp_opt = chain.cleavage_profile.as_ref();
+    let has_builtin_fusion = cp_opt.is_some_and(|cp| {
+        cp.detected_tags
+            .iter()
+            .any(|t| is_bifurcated_builtin_fusion_tag(t.kind))
+    });
+    let sp_tag_span = cp_opt.and_then(|cp| {
+        cp.detected_tags
+            .iter()
+            .find(|t| t.kind == TerminalTagKind::SignalPeptide)
+            .map(|t| t.span)
+    });
+    let (sp_len, sp_end_1based) = if !chain.has_signal_peptide {
+        (0usize, 0u16)
+    } else if let Some(sp_span) = sp_tag_span {
+        (
+            usize::from(sp_span.len_u16()).min(seq_len),
+            sp_span.end_1based(),
+        )
+    } else if let Some(pos) = chain.signal_peptide_cleavage_pos {
+        let p = pos.get();
+        (usize::from(p).min(seq_len), p)
+    } else {
+        (0usize, 0u16)
+    };
+    let core_span = cp_opt.and_then(|cp| cp.target_core_span.or(cp.mature_span));
+    let cargo_len = if let Some(sp) = core_span {
+        let core_len = usize::from(sp.len_u16()).min(seq_len);
+        let add_back_sp = if sp_len > 0 && sp.start_1based() > sp_end_1based {
+            sp_len
+        } else {
+            0
+        };
+        core_len.saturating_add(add_back_sp).min(seq_len)
+    } else if has_builtin_fusion {
+        let fusion_len: usize = cp_opt.map_or(0, |cp| {
+            cp.detected_tags
+                .iter()
+                .filter(|t| is_bifurcated_builtin_fusion_tag(t.kind))
+                .map(|t| usize::from(t.span.len_u16()))
+                .sum()
+        });
+        seq_len.saturating_sub(fusion_len).max(1)
+    } else {
+        seq_len
+    };
+    if cargo_len == 0 {
+        return None;
+    }
+    let eval_len = if has_builtin_fusion {
+        cargo_len
+    } else {
+        seq_len
+    };
+    let mature_len = if sp_len > 0 && sp_len < cargo_len {
+        cargo_len - sp_len
+    } else {
+        cargo_len
+    };
+    (mature_len > 0).then_some((eval_len, cargo_len, mature_len))
+}
+
+fn rule27_exempted_by_coverage_deficit(
+    chain: &ChainViabilityDto,
+    surf_cov_opt: Option<u8>,
+    mapping_cov_query: u8,
+) -> bool {
+    let Some(surf_cov) = surf_cov_opt else {
+        return false;
+    };
+    let Some((eval_len, cargo_len, mature_len)) = resolve_rule27_coverage_denominators(chain)
+    else {
+        return false;
+    };
+    let norm_surf_cov =
+        u8::try_from((usize::from(surf_cov).saturating_mul(eval_len) / mature_len).min(100))
+            .unwrap_or(100);
+    let norm_map_cov = u8::try_from(
+        (usize::from(mapping_cov_query).saturating_mul(cargo_len) / mature_len).min(100),
+    )
+    .unwrap_or(100);
+    norm_map_cov.saturating_add(RULE27_COVERAGE_DEFICIT_MARGIN_PCT) < norm_surf_cov
+}
+
+/// Rule 27 (`COH-SOLVED-PDB-DRIFT-1`, `RW-3`, `INV-PR1-COHERENCE-FIREWALL-5`): When
+/// `novelty_status == AlreadySolved`, a non-composite, unpinned chain whose `surface_audit` uses
+/// an experimental PDB template must match the winning `AlreadySolved` PDB entry unless exempted
+/// by a shared-`mature_len` coverage deficit.
+fn check_solved_pdb_template_drift(
+    report: &ConstructAuditReportDto,
+    out: &mut Vec<CoherenceViolation>,
+) {
+    if report.novelty_status != ConstructNoveltyStatus::AlreadySolved {
+        return;
+    }
+    let Some(top_asm) = report.shared_pdb_assemblies.first() else {
+        return;
+    };
+    if top_asm.pdb_id.len() != 4 {
+        return;
+    }
+    let targets: Vec<(u32, u8)> = if !top_asm.subunit_mappings.is_empty() {
+        top_asm
+            .subunit_mappings
+            .iter()
+            .map(|m| (m.query_chain_id, m.cov_query))
+            .collect()
+    } else if report.chains.len() == 1 {
+        vec![(report.chains[0].chain_id, top_asm.max_cov_query)]
+    } else {
+        return;
+    };
+    let mut seen_cids: Vec<u32> = Vec::with_capacity(targets.len());
+    for (raw_cid, mapping_cov_query) in targets {
+        let Some(chain) = find_chain(report, raw_cid) else {
+            continue;
+        };
+        if seen_cids.contains(&chain.chain_id) {
+            continue;
+        }
+        seen_cids.push(chain.chain_id);
+        let Some(surf) = chain.surface_audit.as_ref() else {
+            continue;
+        };
+        if surf.projected_domains.len() >= 2
+            || surf
+                .template_source
+                .is_some_and(|src| !src.is_experimental())
+        {
+            continue;
+        }
+        let Some(surf_acc) = surf.template_accession.as_deref() else {
+            continue;
+        };
+        let Some(surf_pdb) = extract_experimental_pdb_stem_4(surf_acc) else {
+            continue;
+        };
+        if surf_pdb.eq_ignore_ascii_case(&top_asm.pdb_id) {
+            continue;
+        }
+        if crate::chain_eval::HeaderTemplatePin::classify(&chain.header).0
+            != crate::chain_eval::HeaderTemplatePin::Unpinned
+        {
+            continue;
+        }
+        if rule27_exempted_by_coverage_deficit(chain, surf.template_coverage_pct, mapping_cov_query)
+        {
+            continue;
+        }
+        out.push(CoherenceViolation::new(
+            CoherenceViolationKind::SolvedPdbTemplateDrift,
+            Some(chain.chain_id),
+            format!(
+                "Chain #{} surface_audit.template_accession ('{surf_acc}', PDB '{surf_pdb}') drifted from AlreadySolved PDB '{}' without header pin, composite projection, or coverage-deficit exemption",
+                chain.chain_id, top_asm.pdb_id
+            ),
+        ));
+    }
+}
+
+/// Rule 28 (`COH-NGLYC-STERIC-CONTRA-2`, `RW-10`, `INV-PR1-COHERENCE-FIREWALL-5`):
+/// `SECRETED_NGLYC_PASS` must never coexist with an active `@n_glycosylation` entry in
+/// `liability_motifs` when `putative_nglyc_positions` is empty.
+fn check_nglyc_motif_steric_contradiction(
+    report: &ConstructAuditReportDto,
+    out: &mut Vec<CoherenceViolation>,
+) {
+    for entry in &report.checks.chain_passed {
+        if !entry
+            .codes
+            .contains(&AuditDiagnosticCode::SecretedNglycPass)
+        {
+            continue;
+        }
+        let Some(chain) = find_chain(report, entry.chain_id) else {
+            continue;
+        };
+        if chain.putative_nglyc_positions.is_empty()
+            && chain
+                .liability_motifs
+                .iter()
+                .any(|m| contains_ascii_ci(m, "@n_glycosylation"))
+        {
+            out.push(CoherenceViolation::new(
+                CoherenceViolationKind::NglycMotifStericContradiction,
+                Some(chain.chain_id),
+                format!(
+                    "Chain #{} emitted SECRETED_NGLYC_PASS with empty putative_nglyc_positions while liability_motifs still contains @n_glycosylation",
+                    chain.chain_id
                 ),
             ));
         }

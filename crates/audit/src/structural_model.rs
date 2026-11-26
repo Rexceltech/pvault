@@ -559,6 +559,7 @@ impl ProjectedDomain3d {
 /// bifurcated `CargoToExpressedFrame` rebasing.
 #[derive(Default)]
 pub(crate) struct ChainStructuralModel {
+    pub(crate) primary_template: Option<Arc<PrecomputedCluster3d>>,
     pub(crate) domains: Vec<ProjectedDomain3d>,
     pub(crate) surface_audit: Option<ChainSurfaceAuditDto>,
     pub(crate) cofactor_pocket_mask: FrameMask<Construct>,
@@ -586,6 +587,19 @@ pub(crate) struct ChainStructuralModel {
 }
 
 impl ChainStructuralModel {
+    /// Returns the authoritative primary 3D template owned by this structural model
+    /// (`primary_template`, falling back to the highest-mapped constituent domain template on
+    /// composite chains, `INV-PR1-STRUCTURAL-MODEL-SSOT-3`).
+    #[must_use]
+    pub(crate) fn primary_template(&self) -> Option<Arc<PrecomputedCluster3d>> {
+        self.primary_template.clone().or_else(|| {
+            self.domains
+                .iter()
+                .max_by_key(|d| d.mapped_residue_count())
+                .map(|d| Arc::clone(&d.template))
+        })
+    }
+
     /// Returns `true` iff this model represents a multi-domain composite 3D projection (`>= 2`
     /// independently resolved [`ProjectedDomain3d`] domains superseding any single-template spine).
     #[inline]
@@ -653,9 +667,12 @@ impl ChainStructuralModel {
     }
 
     /// Shifts all construct-frame coordinates inside `self` forward by `offset0` clamped to
-    /// `max_len` during bifurcated `CargoToExpressedFrame` rebasing.
+    /// `max_len` during bifurcated `CargoToExpressedFrame` rebasing, and resizes/pads
+    /// `cofactor_pocket_mask` to `max_len` even when `offset0 == 0` (C-terminal built-in fusions,
+    /// `INV-PR1-STRUCTURAL-MODEL-SSOT-3`).
     pub(crate) fn rebase_construct_positions(&mut self, offset0: usize, max_len: usize) {
         if offset0 == 0 {
+            self.rebase_cofactor_pocket_mask(0, max_len);
             return;
         }
         for dom in &mut self.domains {
@@ -710,20 +727,25 @@ impl ChainStructuralModel {
             .copied()
             .filter_map(|p| shift_pos1(p, offset0, max_len))
             .collect();
+        self.rebase_cofactor_pocket_mask(offset0, max_len);
+    }
+
+    fn rebase_cofactor_pocket_mask(&mut self, offset0: usize, max_len: usize) {
         let old_mask = self.cofactor_pocket_mask.as_bool_slice();
-        if !old_mask.is_empty() {
-            let mut shifted_mask = vec![false; max_len];
-            for (idx, &flag) in old_mask.iter().enumerate() {
-                if flag
-                    && let Some(dst) = idx
-                        .checked_add(offset0)
-                        .and_then(|q| shifted_mask.get_mut(q))
-                {
-                    *dst = true;
-                }
-            }
-            self.cofactor_pocket_mask = FrameMask::from_vec(shifted_mask);
+        if old_mask.is_empty() || (offset0 == 0 && old_mask.len() == max_len) {
+            return;
         }
+        let mut shifted_mask = vec![false; max_len];
+        for (idx, &flag) in old_mask.iter().enumerate() {
+            if flag
+                && let Some(dst) = idx
+                    .checked_add(offset0)
+                    .and_then(|q| shifted_mask.get_mut(q))
+            {
+                *dst = true;
+            }
+        }
+        self.cofactor_pocket_mask = FrameMask::from_vec(shifted_mask);
     }
 }
 

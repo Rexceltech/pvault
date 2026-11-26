@@ -5,7 +5,7 @@ use super::{AuditDiagnosticCode, make_chain_pass_diagnostic};
 use crate::chain_eval::{
     ChainAuditExecutionMode, ChainBiologyClass, CladeEvalOutcome, DeepCladeEvidence,
     DomainCompleteness, FitnessEvalOutcome, FitnessVerdict, InterchainDisulfideCoverage,
-    RescueTrackOutcome, ShallowCladeReason, SurfaceCysEval,
+    RescueTrackOutcome, ShallowCladeReason, StericallyFilteredNglycSite, SurfaceCysEval,
 };
 use crate::dto::{
     AuditPolicyContext, ChainSurfaceAuditDto, ChainViabilityDto, ConstructColumnViolationDto,
@@ -51,6 +51,77 @@ fn append_truncated_globular_domain_diagnostic(
     }
 }
 
+/// Maximum number of 3D-sterically-filtered N-glycosylation sequons enumerated inline inside
+/// `SECRETED_NGLYC_STERICALLY_FILTERED` (`INV-PR1-NGLYC-STERIC-RECONCILE-4`, MCP `INV-5.1`).
+const MAX_NGLYC_STERIC_PREVIEW: usize = 6;
+
+fn format_sterically_filtered_nglyc_preview(sites: &[StericallyFilteredNglycSite]) -> String {
+    let shown = sites.len().min(MAX_NGLYC_STERIC_PREVIEW);
+    let preview = sites
+        .iter()
+        .take(shown)
+        .map(|s| {
+            format!(
+                "Asn{} ({}..={}, HSE-up={}, {})",
+                s.span.start_1based(),
+                s.span.start_1based(),
+                s.span.end_1based(),
+                s.hse_up,
+                s.reason.label()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    if sites.len() > shown {
+        format!("{preview} (+{} more)", sites.len() - shown)
+    } else {
+        preview
+    }
+}
+
+/// Emits an explanatory `Info` diagnostic when confirmed ER-lumenal 1D `N-{P}-[ST]-{P}` sequons
+/// were cleared by 3D OST steric/kinetic gating (`INV-PR1-NGLYC-STERIC-RECONCILE-4`), strictly
+/// mutually exclusive with `SECRETED_NGLYC_SKIPPED`, `Cytosolic`, `EColi`, and OMP $\beta$-barrels.
+fn append_sterically_filtered_nglyc_diagnostic(
+    chain: &ChainViabilityDto,
+    policy: AuditPolicyContext,
+    biology: ChainBiologyClass,
+    sites: &[StericallyFilteredNglycSite],
+    out: &mut Vec<ConstructDiagnosticItemDto>,
+) {
+    if sites.is_empty()
+        || !policy.effective_host.has_eukaryotic_er_ost()
+        || biology.topology.is_outer_membrane_beta_barrel()
+    {
+        return;
+    }
+    let active_intent = match policy.intent {
+        ConstructCompartmentIntent::Secreted => true,
+        ConstructCompartmentIntent::Membrane => chain.tm_helices > 0,
+        ConstructCompartmentIntent::Cytosolic => false,
+    };
+    if !active_intent {
+        return;
+    }
+    if out.iter().any(|d| {
+        d.chain_id == Some(chain.chain_id) && d.code == AuditDiagnosticCode::SecretedNglycSkipped
+    }) {
+        return;
+    }
+    let preview = format_sterically_filtered_nglyc_preview(sites);
+    out.push(ConstructDiagnosticItemDto::for_chain(
+        chain,
+        ConstructDiagnosticSeverity::Info,
+        ConstructDiagnosticCategory::ChemicalLiability,
+        Some(sites[0].span),
+        AuditDiagnosticCode::SecretedNglycStericallyFiltered,
+        format!(
+            "{} 1D N-linked glycosylation sequon(s) cleared by 3D ER OST steric/kinetic gating (Petrescu et al. 2004 / Shrimal et al. 2013 / Shakin-Eshleman et al. 1996) and removed from active liabilities: {preview}.",
+            sites.len()
+        ),
+    ));
+}
+
 /// Cohesive borrowed context for 3D surface and 1D cysteine redox diagnostic formatting.
 pub(super) struct SurfaceAndCysDiagCtx<'a> {
     pub(super) surface_cys_eval: &'a SurfaceCysEval,
@@ -59,6 +130,7 @@ pub(super) struct SurfaceAndCysDiagCtx<'a> {
     pub(super) biology: ChainBiologyClass,
     pub(super) post_sp_cys_count: u16,
     pub(super) one_d_ctx: super::OneDDiagnosticsContext,
+    pub(super) sterically_filtered_nglyc_sites: &'a [StericallyFilteredNglycSite],
 }
 
 pub(super) fn append_chain_surface_and_cys_diagnostics(
@@ -66,18 +138,22 @@ pub(super) fn append_chain_surface_and_cys_diagnostics(
     ctx: &SurfaceAndCysDiagCtx<'_>,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
-    let policy = ctx.policy;
-    let intent = policy.intent;
-    let post_sp_cys_count = ctx.post_sp_cys_count;
+    append_sterically_filtered_nglyc_diagnostic(
+        chain,
+        ctx.policy,
+        ctx.biology,
+        ctx.sterically_filtered_nglyc_sites,
+        out,
+    );
     append_truncated_globular_domain_diagnostic(chain, ctx.domain_completeness, out);
     match ctx.surface_cys_eval {
         SurfaceCysEval::Audited { .. } => {
             append_chain_3d_surface_diagnostics(
                 chain,
                 ctx.surface_cys_eval,
-                policy,
+                ctx.policy,
                 ctx.biology,
-                post_sp_cys_count,
+                ctx.post_sp_cys_count,
                 out,
             );
             return;
@@ -92,6 +168,17 @@ pub(super) fn append_chain_surface_and_cys_diagnostics(
         AuditDiagnosticCode::Surface3dSkipped,
         "No linked .p3d 3D structure with sufficient coverage (>= 50% and >= 30 aa, or >= 90% coverage / >= 80% identity / >= 15 aa for experimental PDB templates) resolved for this chain; 3D cysteine redox and disulfide geometry checks skipped.".to_owned(),
     ));
+    append_1d_cysteine_fallback_diagnostics(chain, ctx, out);
+}
+
+fn append_1d_cysteine_fallback_diagnostics(
+    chain: &ChainViabilityDto,
+    ctx: &SurfaceAndCysDiagCtx<'_>,
+    out: &mut Vec<ConstructDiagnosticItemDto>,
+) {
+    let policy = ctx.policy;
+    let intent = policy.intent;
+    let post_sp_cys_count = ctx.post_sp_cys_count;
     if chain.cys_count >= 8 && intent == ConstructCompartmentIntent::Cytosolic {
         let (message, remediation) = if chain.cofactors.is_empty() {
             let rem = if policy.effective_host.is_ecoli() {
