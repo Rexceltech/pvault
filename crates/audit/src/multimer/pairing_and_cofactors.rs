@@ -602,13 +602,19 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         (p.slab.len(), operon_cnt)
     }
 
-    pub(crate) fn emit_classified_cofactor_diagnostics(
+    pub(crate) fn emit_classified_cofactor_diagnostics_with_host(
         all_annotations: &[CofactorAnnotationDto],
+        effective_host: pvault_core::biophysics::EffectiveExpressionHost,
         diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
     ) {
         let buckets = partition_cofactor_buckets(all_annotations);
 
         if !buckets.fes_labels.is_empty() {
+            let fes_remediation = if effective_host.is_ecoli() {
+                "Supplement expression media with Fe2+/S2- (ferric ammonium citrate + L-cysteine), co-express isc/suf Fe-S assembly operons, and purify under reducing/anaerobic conditions (never use oxidizing SHuffle/Origami strains)."
+            } else {
+                "Supplement expression media with bioavailable iron/cysteine, maintain reducing/anaerobic purification conditions (1-5 mM TCEP/DTT, degassed buffers), and avoid oxidizing secretory compartments to protect O2-labile Fe-S clusters."
+            };
             diagnostics.push(
                 ConstructDiagnosticItemDto::for_complex(
                     ConstructDiagnosticSeverity::Warning,
@@ -620,9 +626,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     ),
                 )
                 .with_chain_ids(buckets.fes_chain_ids.clone())
-                .with_remediation(
-                    "Supplement expression media with Fe2+/S2- (ferric ammonium citrate + L-cysteine), co-express isc/suf Fe-S assembly operons, and purify under reducing/anaerobic conditions (never use oxidizing SHuffle/Origami strains).",
-                ),
+                .with_remediation(fes_remediation),
             );
         }
         if !buckets.prosthetic.is_empty() {
@@ -684,8 +688,21 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         }
     }
 
-    pub(crate) fn collect_complex_cofactors(
+    #[cfg(test)]
+    pub(crate) fn emit_classified_cofactor_diagnostics(
+        all_annotations: &[CofactorAnnotationDto],
+        diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
+    ) {
+        Self::emit_classified_cofactor_diagnostics_with_host(
+            all_annotations,
+            pvault_core::biophysics::EffectiveExpressionHost::EColi,
+            diagnostics,
+        );
+    }
+
+    pub(crate) fn collect_complex_cofactors_with_host(
         chains: &[ChainViabilityDto],
+        effective_host: pvault_core::biophysics::EffectiveExpressionHost,
         diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
     ) -> Vec<CofactorAnnotationDto> {
         let mut all_annotations: Vec<CofactorAnnotationDto> = Vec::new();
@@ -712,8 +729,24 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             ));
             return all_annotations;
         }
-        Self::emit_classified_cofactor_diagnostics(&all_annotations, diagnostics);
+        Self::emit_classified_cofactor_diagnostics_with_host(
+            &all_annotations,
+            effective_host,
+            diagnostics,
+        );
         all_annotations
+    }
+
+    #[cfg(test)]
+    pub(crate) fn collect_complex_cofactors(
+        chains: &[ChainViabilityDto],
+        diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
+    ) -> Vec<CofactorAnnotationDto> {
+        Self::collect_complex_cofactors_with_host(
+            chains,
+            pvault_core::biophysics::EffectiveExpressionHost::EColi,
+            diagnostics,
+        )
     }
 }
 

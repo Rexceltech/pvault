@@ -12,6 +12,7 @@
 //! vs. `TEV` `ENLYFQ↓G/S` scar rescue; noting that `HRV-3C` `LEVLFQ↓GP` leaves a `Gly-Pro` scar
 //! which is itself a eukaryotic `GID4 Pro/N-degron`).
 
+use super::developability::EffectiveExpressionHost;
 use crate::types::Residue;
 use serde::{Deserialize, Serialize};
 
@@ -360,10 +361,52 @@ impl NDegronAuditDto {
         self.ecoli_direct.tier.is_destabilizing() || self.eukaryotic_direct.tier.is_destabilizing()
     }
 
+    /// Returns `true` iff direct expression exposes a destabilizing N-degron in `host`
+    /// (`EColi` -> bacterial `ClpS/Aat` only; eukaryotic hosts -> `UBR/ATE1/GID4/CRL2` only;
+    /// `Unspecified` -> union of both).
+    #[inline]
+    #[must_use]
+    pub const fn is_direct_destabilizing_for_host(&self, host: EffectiveExpressionHost) -> bool {
+        match host {
+            EffectiveExpressionHost::EColi => self.ecoli_direct.tier.is_destabilizing(),
+            EffectiveExpressionHost::Mammalian
+            | EffectiveExpressionHost::Insect
+            | EffectiveExpressionHost::Yeast => self.eukaryotic_direct.tier.is_destabilizing(),
+            EffectiveExpressionHost::Unspecified => self.is_direct_destabilizing(),
+        }
+    }
+
+    /// Returns `true` iff direct expression exposes a primary or secondary Varshavsky N-end rule
+    /// degron in `host`.
+    #[inline]
+    #[must_use]
+    pub const fn is_primary_or_secondary_for_host(&self, host: EffectiveExpressionHost) -> bool {
+        match host {
+            EffectiveExpressionHost::EColi => self.ecoli_direct.tier.is_primary_or_secondary(),
+            EffectiveExpressionHost::Mammalian
+            | EffectiveExpressionHost::Insect
+            | EffectiveExpressionHost::Yeast => {
+                self.eukaryotic_direct.tier.is_primary_or_secondary()
+            }
+            EffectiveExpressionHost::Unspecified => {
+                self.ecoli_direct.tier.is_primary_or_secondary()
+                    || self.eukaryotic_direct.tier.is_primary_or_secondary()
+            }
+        }
+    }
+
     /// Formats a compact single-token N-degron summary (e.g. `"M->A:stable"`, `"M:stable"`,
     /// `"R:destabilizing"`) for normalized `Standard` wire output (`INV-AUDIT-WIRE-NORM-1`).
     #[must_use]
     pub fn compact_summary_token(&self) -> String {
+        self.compact_summary_token_for_host(EffectiveExpressionHost::Unspecified)
+    }
+
+    /// Formats a host-conditioned compact N-degron summary token (`INV-HOST-SCI-3`), never
+    /// emitting cross-host `"destabilizing_euk"` under `EColi` or `"destabilizing_ecoli"` under
+    /// eukaryotic hosts.
+    #[must_use]
+    pub fn compact_summary_token_for_host(&self, host: EffectiveExpressionHost) -> String {
         let exposed = match self.map_outcome {
             MapExcisionOutcome::Cleaved | MapExcisionOutcome::Partial => {
                 format!("{}->{}", self.first_residue, self.penultimate_residue)
@@ -372,14 +415,32 @@ impl NDegronAuditDto {
                 self.first_residue.to_string()
             }
         };
-        let status = match (
-            self.ecoli_direct.tier.is_destabilizing(),
-            self.eukaryotic_direct.tier.is_destabilizing(),
-        ) {
-            (false, false) => "stable",
-            (true, true) => "destabilizing",
-            (true, false) => "destabilizing_ecoli",
-            (false, true) => "destabilizing_euk",
+        let status = match host {
+            EffectiveExpressionHost::EColi => {
+                if self.ecoli_direct.tier.is_destabilizing() {
+                    "destabilizing"
+                } else {
+                    "stable"
+                }
+            }
+            EffectiveExpressionHost::Mammalian
+            | EffectiveExpressionHost::Insect
+            | EffectiveExpressionHost::Yeast => {
+                if self.eukaryotic_direct.tier.is_destabilizing() {
+                    "destabilizing"
+                } else {
+                    "stable"
+                }
+            }
+            EffectiveExpressionHost::Unspecified => match (
+                self.ecoli_direct.tier.is_destabilizing(),
+                self.eukaryotic_direct.tier.is_destabilizing(),
+            ) {
+                (false, false) => "stable",
+                (true, true) => "destabilizing",
+                (true, false) => "destabilizing_ecoli",
+                (false, true) => "destabilizing_euk",
+            },
         };
         format!("{exposed}:{status}")
     }
@@ -417,25 +478,44 @@ impl NDegronAuditDto {
     /// and never recommending a 1-aa spacer for `P1' = Pro`).
     #[must_use]
     pub fn format_uninitiated_risk_message(&self) -> String {
+        self.format_uninitiated_risk_message_for_host(EffectiveExpressionHost::Unspecified)
+    }
+
+    /// Host-conditioned uninitiated (`missing_met`) N-degron diagnostic message (`INV-HOST-SCI-3`).
+    #[must_use]
+    pub fn format_uninitiated_risk_message_for_host(
+        &self,
+        host: EffectiveExpressionHost,
+    ) -> String {
         let ecoli_t = self.ecoli_direct.estimated_half_life;
         let euk_t = self.eukaryotic_direct.estimated_half_life;
         let ch = self.first_residue;
         let pen = self.penultimate_residue;
+        if host.is_ecoli() {
+            return format!(
+                "Uninitiated cropped insert begins with bacterial ClpS/Aat destabilizing residue '{ch}{pen}' (E. coli t1/2: {ecoli_t}); avoid flush Ulp1/SUMO cleavage that would expose '{ch}' directly, and instead prepend Met-Ala/Met-Ser or use a TEV protease site (ENLYFQ|S or ENLYFQ|G)."
+            );
+        }
+        let hl_clause = if host.is_eukaryotic() {
+            format!("{} eukaryotic t1/2: {euk_t}", host.display_label())
+        } else {
+            format!("E. coli t1/2: {ecoli_t}, Eukaryotic t1/2: {euk_t}")
+        };
         if self.is_p1_prime_proline_degron() {
             format!(
-                "Uninitiated cropped insert begins with eukaryotic GID4 P1'=Pro degron '{ch}{pen}' (E. coli t1/2: {ecoli_t}, Eukaryotic t1/2: {euk_t}); avoid HRV-3C, flush Ulp1/SUMO cleavage, 1-aa scars, or Met-Gly (all leave P1'/P2'=Pro), and instead use a TEV site with a 2-aa Gly-Ser spacer (ENLYFQ|GS) or prepend Met-Ala-Ala."
+                "Uninitiated cropped insert begins with eukaryotic GID4 P1'=Pro degron '{ch}{pen}' ({hl_clause}); avoid HRV-3C, flush Ulp1/SUMO cleavage, 1-aa scars, or Met-Gly (all leave P1'/P2'=Pro), and instead use a TEV site with a 2-aa Gly-Ser spacer (ENLYFQ|GS) or prepend Met-Ala-Ala."
             )
         } else if self.is_p2_prime_proline_degron() {
             format!(
-                "Uninitiated cropped insert begins with eukaryotic GID4 P2'=Pro degron '{ch}{pen}' (E. coli t1/2: {ecoli_t}, Eukaryotic t1/2: {euk_t}); avoid HRV-3C or flush Ulp1/SUMO cleavage, and instead use a TEV protease site (ENLYFQ|G or ENLYFQ|S) to shift Pro to P3' or prepend Met-Ala."
+                "Uninitiated cropped insert begins with eukaryotic GID4 P2'=Pro degron '{ch}{pen}' ({hl_clause}); avoid HRV-3C or flush Ulp1/SUMO cleavage, and instead use a TEV protease site (ENLYFQ|G or ENLYFQ|S) to shift Pro to P3' or prepend Met-Ala."
             )
         } else if self.is_glycine_n_degron() {
             format!(
-                "Uninitiated cropped insert begins with eukaryotic CRL2^ZYG11B/ZER1 Gly/N-degron '{ch}{pen}' (E. coli t1/2: {ecoli_t}, Eukaryotic t1/2: {euk_t}); avoid flush Ulp1/SUMO cleavage or HRV-3C, and instead prepend NatA-acetylated Met-Ala/Met-Ser, use a Ser-scar TEV site (ENLYFQ|S), or introduce acidic P2' (Asp/Glu) shielding."
+                "Uninitiated cropped insert begins with eukaryotic CRL2^ZYG11B/ZER1 Gly/N-degron '{ch}{pen}' ({hl_clause}); avoid flush Ulp1/SUMO cleavage or HRV-3C, and instead prepend NatA-acetylated Met-Ala/Met-Ser, use a Ser-scar TEV site (ENLYFQ|S), or introduce acidic P2' (Asp/Glu) shielding."
             )
         } else {
             format!(
-                "Uninitiated cropped insert begins with destabilizing residue '{ch}{pen}' (E. coli t1/2: {ecoli_t}, Eukaryotic t1/2: {euk_t}); avoid flush Ulp1/SUMO cleavage that would expose '{ch}' directly, and instead prepend Met-Ala/Met-Ser or use a TEV protease site (ENLYFQ|S or ENLYFQ|G; avoid HRV-3C in eukaryotes)."
+                "Uninitiated cropped insert begins with destabilizing residue '{ch}{pen}' ({hl_clause}); avoid flush Ulp1/SUMO cleavage that would expose '{ch}' directly, and instead prepend Met-Ala/Met-Ser or use a TEV protease site (ENLYFQ|S or ENLYFQ|G; avoid HRV-3C in eukaryotes)."
             )
         }
     }
@@ -447,6 +527,19 @@ impl NDegronAuditDto {
     /// degrons (never recommending `HRV-3C`).
     #[must_use]
     pub fn format_cleaved_neo_nterm_remediation(&self, protease_site: Option<&str>) -> String {
+        self.format_cleaved_neo_nterm_remediation_for_host(
+            protease_site,
+            EffectiveExpressionHost::Unspecified,
+        )
+    }
+
+    /// Host-conditioned post-cleavage neo-N-terminus remediation (`INV-HOST-SCI-3`).
+    #[must_use]
+    pub fn format_cleaved_neo_nterm_remediation_for_host(
+        &self,
+        protease_site: Option<&str>,
+        host: EffectiveExpressionHost,
+    ) -> String {
         let site_label = protease_site
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -454,6 +547,12 @@ impl NDegronAuditDto {
                 || "the N-terminal protease cleavage site".to_owned(),
                 |p| format!("the detected {p} cleavage site"),
             );
+        if host.is_ecoli() {
+            return format!(
+                "Insert a stabilizing Gly, Ser, or Ala spacer residue immediately after {site_label} (P1' position, e.g., TEV ENLYFQ|S or ENLYFQ|G) so post-cleavage processing exposes a ClpS/Aat-stable neo-N-terminus instead of '{}'.",
+                self.first_residue
+            );
+        }
         if self.is_p1_prime_proline_degron() {
             format!(
                 "Insert a 2-aa Gly-Ser spacer (e.g., ENLYFQ|GS) immediately after {site_label} (or prepend Met-Ala-Ala) so Pro shifts to P3' and avoids eukaryotic GID4 Pro/N-degron recognition; a 1-aa G/S/A spacer still leaves P2'=Pro, and avoid HRV-3C (which leaves a Gly-Pro GID4 degron)."
@@ -471,6 +570,52 @@ impl NDegronAuditDto {
                 "Insert a stabilizing Gly, Ser, or Ala spacer residue immediately after {site_label} (P1' position) so post-cleavage processing exposes a stabilizing neo-N-terminus instead of '{}' (avoid HRV-3C in eukaryotes, as its Gly-Pro scar is a GID4 Pro/N-degron).",
                 self.first_residue
             )
+        }
+    }
+
+    /// Host-conditioned remediation for non-cleaved (`missing_met` or intact `Met1`) N-degron
+    /// diagnostics (`INV-HOST-SCI-3`), preventing dual-host `recommendation` text from leaking
+    /// eukaryotic guidance under `EColi` or *E. coli* guidance under eukaryotic hosts.
+    #[must_use]
+    pub fn format_non_cleaved_remediation_for_host(
+        &self,
+        host: EffectiveExpressionHost,
+    ) -> Option<String> {
+        if host.is_unspecified() {
+            return self.recommendation.clone();
+        }
+        let ch = self.first_residue;
+        let p1_ch = self.penultimate_residue;
+        if host.is_ecoli() {
+            let ecoli_t = self.ecoli_direct.estimated_half_life;
+            return Some(format!(
+                "Exposed bacterial N-terminus '{}' triggers E. coli ClpS/Aat turnover ({ecoli_t}); prepend Met-Ala/Met-Ser for direct translation or use a TEV protease site (ENLYFQ|S or ENLYFQ|G) rather than flush SUMO cleavage.",
+                self.ecoli_direct.exposed_n_terminus
+            ));
+        }
+        let host_lbl = host.display_label();
+        let euk_t = self.eukaryotic_direct.estimated_half_life;
+        if self.is_p1_prime_proline_degron() {
+            Some(format!(
+                "Exposed P1'=Pro triggers {host_lbl} eukaryotic GID4 Pro/N-degron turnover ({euk_t}); avoid flush SUMO, 1-aa scars, or HRV-3C—use a TEV site with a 2-aa Gly-Ser spacer (ENLYFQ|GS) or prepend Met-Ala-Ala."
+            ))
+        } else if self.is_p2_prime_proline_degron() {
+            Some(format!(
+                "Exposed P2'=Pro triggers {host_lbl} eukaryotic GID4 Pro/N-degron turnover ({euk_t}); avoid HRV-3C or flush SUMO—use a TEV protease site (ENLYFQ|G or ENLYFQ|S) to shift Pro to P3' or prepend Met-Ala."
+            ))
+        } else if self.is_glycine_n_degron() {
+            Some(format!(
+                "Exposed N-terminal Gly triggers {host_lbl} eukaryotic CRL2^ZYG11B/ZER1 Gly/N-degron turnover ({euk_t}); prepend NatA-acetylated Met-Ala/Met-Ser, use a Ser-scar TEV site (ENLYFQ|S), or introduce acidic P2' (Asp/Glu) shielding (avoid HRV-3C)."
+            ))
+        } else if ch == 'M' && self.map_outcome == MapExcisionOutcome::Retained {
+            Some(format!(
+                "Retained Met-'{p1_ch}' triggers {host_lbl} eukaryotic N-degron turnover ({euk_t}); insert NatA-acetylated Ala/Ser at position 2 or use a TEV protease site (ENLYFQ|S scar; avoid HRV-3C, whose Gly-Pro scar is a GID4 Pro/N-degron)."
+            ))
+        } else {
+            Some(format!(
+                "Exposed N-terminus '{}' triggers {host_lbl} eukaryotic UBR/ATE1 N-degron turnover ({euk_t}); prepend NatA-acetylated Met-Ala/Met-Ser or use a TEV protease site (ENLYFQ|S or ENLYFQ|G; avoid HRV-3C, whose Gly-Pro scar is a GID4 Pro/N-degron).",
+                self.eukaryotic_direct.exposed_n_terminus
+            ))
         }
     }
 }

@@ -1225,7 +1225,12 @@ fn run_idr_diags(
         chain: ch,
         vault_name: None,
         execution_mode: crate::chain_eval::ChainAuditExecutionMode::FullProtein,
-        intent,
+        policy: crate::AuditPolicyContext::new(
+            intent,
+            pvault_core::biophysics::ExpressionHost::Auto,
+            false,
+            false,
+        ),
         stoichiometry: crate::chain_eval::ComplexStoichiometryKind::Monomer,
         ortholog_ctx: crate::diagnostics::OrthologComplexContext::MonomerOrHomomer,
         biology: super::fixtures::derive_test_biology_class(ch),

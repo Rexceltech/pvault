@@ -98,6 +98,21 @@ pub enum CoherenceViolationKind {
     /// `COH-NO-DANGLING-PASS-REF`: `issues[]` or `post_crop.issues[]` prose (`message` or
     /// `remediation`) references a stripped `*_PASS` [`AuditDiagnosticCode`] wire token.
     DanglingPassCodeReference = 19,
+    /// `COH-HOST-ECOLI-NGLYC`: Under `effective_host == EColi`, non-Cytosolic reports emitted
+    /// eukaryotic `SECRETED_N_GLYCOSYLATION`/`SECRETED_NGLYC_PASS` or active remediation advised
+    /// mammalian-only leaders/carriers/cell lines (`IgK`, `human serum albumin`, `HEK293`, `CHO`, `GnTI-`).
+    EcoliSecretedEukaryoticNglyc = 20,
+    /// `COH-HOST-NON-ECOLI-PROTSOL`: Under `!effective_host.runs_ecoli_protein_sol(intent)`,
+    /// report emitted `CYTOSOLIC_EXPRESSION_SOLUBILITY_{LOW,MODERATE,PASS}` or non-`None`
+    /// `protein_sol_score`, or under `!effective_host.is_ecoli()` active remediation advised
+    /// *E. coli*-only tags/temperatures/operons/strains (`His6-MBP`, `His6-SUMO`, `His6-Trx`,
+    /// `16–18 °C`, `16-18 °C`, `SHuffle`, `Origami`, `isc/suf`).
+    HostMismatchedProteinSolOrProkaryoticAdvice = 21,
+    /// `COH-HOST-NDEGRON-MISMATCH`: Under `effective_host == EColi`, `N_DEGRON_HALF_LIFE_RISK`
+    /// leaked eukaryotic `GID4`/`Pro/N-degron`/`Eukaryotic t1/2`/`Euk:` or `n_degron_summary`
+    /// leaked `:destabilizing_euk`; under eukaryotic hosts, `N_DEGRON_HALF_LIFE_RISK` leaked
+    /// `E. coli t1/2`/`E. coli:`/`ClpS` or `n_degron_summary` leaked `:destabilizing_ecoli`.
+    HostMismatchedNDegron = 22,
 }
 
 const _: () = assert!(core::mem::size_of::<CoherenceViolationKind>() == 1);
@@ -123,7 +138,7 @@ impl CoherenceViolation {
     }
 }
 
-/// Audits `report` against all 19 cross-diagnostic coherence invariants in a pure, zero-I/O pass.
+/// Audits `report` against all 22 cross-diagnostic coherence invariants in a pure, zero-I/O pass.
 #[must_use]
 pub fn check_report_coherence(report: &ConstructAuditReportDto) -> Vec<CoherenceViolation> {
     let mut violations = Vec::new();
@@ -146,6 +161,9 @@ pub fn check_report_coherence(report: &ConstructAuditReportDto) -> Vec<Coherence
     check_violation_cofactor_contact_without_cofactor(report, &mut violations);
     check_secreted_or_membrane_n_degron_leaked(report, &mut violations);
     check_dangling_pass_code_references(report, &mut violations);
+    check_ecoli_secreted_nglyc_and_mammalian_leaks(report, &mut violations);
+    check_host_protein_sol_and_prokaryotic_remediation(report, &mut violations);
+    check_host_mismatched_n_degron(report, &mut violations);
     violations
 }
 
@@ -1539,6 +1557,287 @@ fn check_dangling_pass_code_references(
     }
 }
 
+const ECOLI_FORBIDDEN_MAMMALIAN_TOKENS: [&str; 5] =
+    ["igk", "human serum albumin", "hek293", "cho", "gnti-"];
+
+const NON_ECOLI_FORBIDDEN_PROKARYOTIC_TOKENS: [&str; 8] = [
+    "his6-mbp",
+    "his6-sumo",
+    "his6-trx",
+    "16–18 °c",
+    "16-18 °c",
+    "shuffle",
+    "origami",
+    "isc/suf",
+];
+
+fn find_forbidden_token<'a>(text: &str, tokens: &[&'a str]) -> Option<&'a str> {
+    tokens.iter().copied().find(|&tok| {
+        if tok == "cho" || tok == "igk" {
+            contains_ascii_word_ci(text, tok)
+        } else {
+            contains_ascii_ci(text, tok)
+        }
+    })
+}
+
+/// Rule 20 (`COH-HOST-ECOLI-NGLYC`, `INV-HOST-SCI-5`): Under `effective_host == EColi`,
+/// non-Cytosolic reports must never emit eukaryotic N-glyc diagnostics/passes, and active
+/// remediation across any intent must never advise mammalian-only leaders/carriers/cell lines.
+fn check_ecoli_secreted_nglyc_and_mammalian_leaks(
+    report: &ConstructAuditReportDto,
+    out: &mut Vec<CoherenceViolation>,
+) {
+    let effective_host = report.host.resolve_effective(report.intent);
+    if !effective_host.is_ecoli() {
+        return;
+    }
+    let post_issues = report
+        .post_crop
+        .as_ref()
+        .map_or(&[][..], |pc| pc.issues.as_slice());
+    let post_checks = report.post_crop.as_ref().map(|pc| &pc.checks);
+    for (slice_label, issues, checks) in [
+        ("raw", report.issues.as_slice(), Some(&report.checks)),
+        ("post_crop", post_issues, post_checks),
+    ] {
+        if report.intent != pvault_core::biophysics::ConstructCompartmentIntent::Cytosolic {
+            for diag in issues {
+                if diag.code == AuditDiagnosticCode::SecretedNGlycosylation {
+                    out.push(CoherenceViolation::new(
+                        CoherenceViolationKind::EcoliSecretedEukaryoticNglyc,
+                        diag.chain_id,
+                        format!(
+                            "{slice_label} emitted SECRETED_N_GLYCOSYLATION under effective_host=EColi (intent='{}')",
+                            report.intent.as_str()
+                        ),
+                    ));
+                }
+            }
+            if let Some(chk) = checks {
+                for entry in &chk.chain_passed {
+                    if entry
+                        .codes
+                        .contains(&AuditDiagnosticCode::SecretedNglycPass)
+                    {
+                        out.push(CoherenceViolation::new(
+                            CoherenceViolationKind::EcoliSecretedEukaryoticNglyc,
+                            Some(entry.chain_id),
+                            format!(
+                                "{slice_label} emitted SECRETED_NGLYC_PASS under effective_host=EColi (intent='{}')",
+                                report.intent.as_str()
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        for diag in issues {
+            if let Some(ref rem) = diag.remediation
+                && let Some(tok) = find_forbidden_token(rem, &ECOLI_FORBIDDEN_MAMMALIAN_TOKENS)
+            {
+                out.push(CoherenceViolation::new(
+                    CoherenceViolationKind::EcoliSecretedEukaryoticNglyc,
+                    diag.chain_id,
+                    format!(
+                        "{slice_label} {} remediation advised mammalian-only '{tok}' under effective_host=EColi",
+                        diag.code.as_str()
+                    ),
+                ));
+            }
+        }
+    }
+}
+
+/// Rule 21a (`COH-HOST-NON-ECOLI-PROTSOL`, `INV-HOST-SCI-5`): Enforces *E. coli* `Protein-Sol`
+/// abstention whenever `!effective_host.runs_ecoli_protein_sol(intent)`.
+fn check_host_protein_sol_gate(
+    report: &ConstructAuditReportDto,
+    effective_host: pvault_core::biophysics::EffectiveExpressionHost,
+    post_issues: &[AuditIssueDto],
+    post_checks: Option<&crate::dto::AuditChecksSummaryDto>,
+    out: &mut Vec<CoherenceViolation>,
+) {
+    if effective_host.runs_ecoli_protein_sol(report.intent) {
+        return;
+    }
+    for chain in &report.chains {
+        if chain.identical_to_chain_id.is_none() && chain.protein_sol_score.is_some() {
+            out.push(CoherenceViolation::new(
+                CoherenceViolationKind::HostMismatchedProteinSolOrProkaryoticAdvice,
+                Some(chain.chain_id),
+                format!(
+                    "Chain #{} populated protein_sol_score under ({}, {}) outside Cytosolic × EColi",
+                    chain.chain_id,
+                    report.intent.as_str(),
+                    effective_host.as_str()
+                ),
+            ));
+        }
+    }
+    for (slice_label, issues, checks) in [
+        ("raw", report.issues.as_slice(), Some(&report.checks)),
+        ("post_crop", post_issues, post_checks),
+    ] {
+        for diag in issues {
+            if matches!(
+                diag.code,
+                AuditDiagnosticCode::CytosolicExpressionSolubilityLow
+                    | AuditDiagnosticCode::CytosolicExpressionSolubilityModerate
+            ) {
+                out.push(CoherenceViolation::new(
+                    CoherenceViolationKind::HostMismatchedProteinSolOrProkaryoticAdvice,
+                    diag.chain_id,
+                    format!(
+                        "{slice_label} emitted {} under ({}, {}) outside Cytosolic × EColi",
+                        diag.code.as_str(),
+                        report.intent.as_str(),
+                        effective_host.as_str()
+                    ),
+                ));
+            }
+        }
+        if let Some(chk) = checks {
+            for entry in &chk.chain_passed {
+                if entry
+                    .codes
+                    .contains(&AuditDiagnosticCode::CytosolicExpressionSolubilityPass)
+                {
+                    out.push(CoherenceViolation::new(
+                        CoherenceViolationKind::HostMismatchedProteinSolOrProkaryoticAdvice,
+                        Some(entry.chain_id),
+                        format!(
+                            "{slice_label} emitted CYTOSOLIC_EXPRESSION_SOLUBILITY_PASS under ({}, {}) outside Cytosolic × EColi",
+                            report.intent.as_str(),
+                            effective_host.as_str()
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// Rule 21 (`COH-HOST-NON-ECOLI-PROTSOL`, `INV-HOST-SCI-5`): Enforces *E. coli* `Protein-Sol`
+/// abstention whenever `!effective_host.runs_ecoli_protein_sol(intent)` and forbids *E. coli*-only
+/// tag/temperature/operon/strain remediation whenever `!effective_host.is_ecoli()`.
+fn check_host_protein_sol_and_prokaryotic_remediation(
+    report: &ConstructAuditReportDto,
+    out: &mut Vec<CoherenceViolation>,
+) {
+    let effective_host = report.host.resolve_effective(report.intent);
+    let post_issues = report
+        .post_crop
+        .as_ref()
+        .map_or(&[][..], |pc| pc.issues.as_slice());
+    let post_checks = report.post_crop.as_ref().map(|pc| &pc.checks);
+    check_host_protein_sol_gate(report, effective_host, post_issues, post_checks, out);
+
+    if effective_host.is_ecoli() {
+        return;
+    }
+    for (slice_label, issues) in [
+        ("raw", report.issues.as_slice()),
+        ("post_crop", post_issues),
+    ] {
+        for diag in issues {
+            if let Some(ref rem) = diag.remediation
+                && let Some(tok) =
+                    find_forbidden_token(rem, &NON_ECOLI_FORBIDDEN_PROKARYOTIC_TOKENS)
+            {
+                out.push(CoherenceViolation::new(
+                    CoherenceViolationKind::HostMismatchedProteinSolOrProkaryoticAdvice,
+                    diag.chain_id,
+                    format!(
+                        "{slice_label} {} remediation advised E. coli-only '{tok}' under effective_host={}",
+                        diag.code.as_str(),
+                        effective_host.display_label()
+                    ),
+                ));
+            }
+        }
+    }
+}
+
+const ECOLI_FORBIDDEN_NDEGRON_TOKENS: [&str; 4] =
+    ["gid4", "pro/n-degron", "eukaryotic t1/2", "euk:"];
+
+const EUK_FORBIDDEN_NDEGRON_TOKENS: [&str; 3] = ["e. coli t1/2", "e. coli:", "clps"];
+
+/// Rule 22 (`COH-HOST-NDEGRON-MISMATCH`, `INV-HOST-SCI-5`): Verifies `N_DEGRON_HALF_LIFE_RISK`
+/// prose and `cleavage_profile.n_degron_summary` tokens strictly match `effective_host`.
+fn check_host_mismatched_n_degron(
+    report: &ConstructAuditReportDto,
+    out: &mut Vec<CoherenceViolation>,
+) {
+    let effective_host = report.host.resolve_effective(report.intent);
+    if effective_host.is_unspecified() {
+        return;
+    }
+    let post_issues = report
+        .post_crop
+        .as_ref()
+        .map_or(&[][..], |pc| pc.issues.as_slice());
+    let (forbidden_prose, forbidden_suffix): (&[&str], &str) = if effective_host.is_ecoli() {
+        (&ECOLI_FORBIDDEN_NDEGRON_TOKENS, ":destabilizing_euk")
+    } else {
+        (&EUK_FORBIDDEN_NDEGRON_TOKENS, ":destabilizing_ecoli")
+    };
+    for (slice_label, issues) in [
+        ("raw", report.issues.as_slice()),
+        ("post_crop", post_issues),
+    ] {
+        for diag in issues {
+            if diag.code != AuditDiagnosticCode::NDegronHalfLifeRisk {
+                continue;
+            }
+            if let Some(tok) = find_forbidden_token(&diag.message, forbidden_prose) {
+                out.push(CoherenceViolation::new(
+                    CoherenceViolationKind::HostMismatchedNDegron,
+                    diag.chain_id,
+                    format!(
+                        "{slice_label} N_DEGRON_HALF_LIFE_RISK message leaked '{tok}' under effective_host={}",
+                        effective_host.display_label()
+                    ),
+                ));
+            }
+            if let Some(ref rem) = diag.remediation
+                && let Some(tok) = find_forbidden_token(rem, forbidden_prose)
+            {
+                out.push(CoherenceViolation::new(
+                    CoherenceViolationKind::HostMismatchedNDegron,
+                    diag.chain_id,
+                    format!(
+                        "{slice_label} N_DEGRON_HALF_LIFE_RISK remediation leaked '{tok}' under effective_host={}",
+                        effective_host.display_label()
+                    ),
+                ));
+            }
+        }
+    }
+    for chain in &report.chains {
+        if chain.identical_to_chain_id.is_some() {
+            continue;
+        }
+        if let Some(summary) = chain
+            .cleavage_profile
+            .as_ref()
+            .and_then(|cp| cp.n_degron_summary.as_deref())
+            && summary.ends_with(forbidden_suffix)
+        {
+            out.push(CoherenceViolation::new(
+                CoherenceViolationKind::HostMismatchedNDegron,
+                Some(chain.chain_id),
+                format!(
+                    "Chain #{} cleavage_profile.n_degron_summary ('{summary}') leaked cross-host status under effective_host={}",
+                    chain.chain_id,
+                    effective_host.display_label()
+                ),
+            ));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1850,7 +2149,9 @@ mod tests {
         assert_eq!(v_a[0].kind, CoherenceViolationKind::ProssPassOnMembraneOmp);
 
         // Case B: Membrane OMP_BETA_BARREL_TOPOLOGY_CONFIRMED + PROSS_RESCUE_NONE_NEEDED (Info)
-        let mut rep_b = single_chain_report(chain);
+        let mut chain_b = chain;
+        chain_b.protein_sol_score = None;
+        let mut rep_b = single_chain_report(chain_b);
         rep_b.intent = ConstructCompartmentIntent::Membrane;
         push_chain_pass(
             &mut rep_b,
@@ -1871,6 +2172,7 @@ mod tests {
 
         // Case C: Secreted OMP + active pross_rescue_mutations
         let mut chain_c = minimal_chain(1);
+        chain_c.protein_sol_score = None;
         chain_c.construct_rescue = Some(ConstructRescueReportDto {
             pross_rescue_mutations: vec![pvault_3d::ProssRescueMutationDto {
                 position_1based: pos(40),
@@ -2037,8 +2339,10 @@ mod tests {
 
     #[test]
     fn rule7_n_degron_hrv3c_contradiction() {
-        let chain = minimal_chain(1);
+        let mut chain = minimal_chain(1);
+        chain.protein_sol_score = None;
         let mut rep = single_chain_report(chain);
+        rep.host = pvault_core::biophysics::ExpressionHost::Mammalian;
         rep.issues.push(
             AuditIssueDto::for_chain(
                 1,
@@ -2131,7 +2435,9 @@ mod tests {
         chain.signal_peptide_cleavage_pos = Some(pos(25));
 
         // Positive: MHHHHHH-Lysozyme 4-aa overshoot (`30:154` > `25 + 1 = 26`).
-        let mut rep = single_chain_report(chain.clone());
+        let mut chain_sec = chain.clone();
+        chain_sec.protein_sol_score = None;
+        let mut rep = single_chain_report(chain_sec);
         rep.intent = ConstructCompartmentIntent::Secreted;
         rep.issues.push(
             AuditIssueDto::for_chain(

@@ -159,7 +159,12 @@ fn run_wave0_diags(f: &Wave0DiagFixture<'_>) -> Vec<ConstructDiagnosticItemDto> 
         chain: f.chain,
         vault_name: f.vault_name,
         execution_mode: ChainAuditExecutionMode::FullProtein,
-        intent: f.intent,
+        policy: crate::AuditPolicyContext::new(
+            f.intent,
+            pvault_core::biophysics::ExpressionHost::Auto,
+            false,
+            false,
+        ),
         stoichiometry: crate::chain_eval::ComplexStoichiometryKind::Monomer,
         ortholog_ctx: OrthologComplexContext::MonomerOrHomomer,
         biology: f.biology,

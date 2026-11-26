@@ -485,7 +485,7 @@ fn d1_8_auto_cropped_core_with_cap_defect_omits_self_contradictory_warning_and_f
         chain: &chain,
         vault_name: None,
         execution_mode: super::super::chain_eval::ChainAuditExecutionMode::FullProtein,
-        intent: ConstructCompartmentIntent::Secreted,
+        policy: crate::AuditPolicyContext::for_intent(ConstructCompartmentIntent::Secreted),
         stoichiometry: crate::chain_eval::ComplexStoichiometryKind::Monomer,
         ortholog_ctx: super::super::diagnostics::OrthologComplexContext::MonomerOrHomomer,
         biology: derive_test_biology_class(&chain),

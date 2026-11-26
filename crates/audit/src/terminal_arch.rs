@@ -15,11 +15,13 @@ use crate::chain_eval::{
     ChainAuditExecutionMode, ChainTopologyClass, CropDecision, ResolvedSignalPeptide,
 };
 use crate::diagnostics::AuditDiagnosticCode;
-use crate::dto::{ChainViabilityDto, ConstructDiagnosticItemDto, DiagnosticActionKind};
+use crate::dto::{
+    AuditPolicyContext, ChainViabilityDto, ConstructDiagnosticItemDto, DiagnosticActionKind,
+};
 use pvault_core::biophysics::{
     BlockedProteaseSiteDto, ConstructCompartmentIntent, ConstructDiagnosticCategory,
-    ConstructDiagnosticSeverity, DetectedTerminalTagDto, SignalPeptideProvenance, TagTerminus,
-    TerminalTagKind, TopologySpanKind,
+    ConstructDiagnosticSeverity, DetectedTerminalTagDto, EffectiveExpressionHost,
+    SignalPeptideProvenance, TagTerminus, TerminalTagKind, TopologySpanKind,
 };
 use pvault_core::types::{ConstructPos1, ConstructSpan1};
 
@@ -46,7 +48,7 @@ pub(crate) enum SignalPeptideOrderStatus {
 /// Single-authority ordered summary of a chain's terminal engineering architecture (`INV-SEAM-4`).
 #[derive(Clone, Debug)]
 pub(crate) struct TerminalArchitecture<'a> {
-    pub(crate) intent: ConstructCompartmentIntent,
+    pub(crate) policy: AuditPolicyContext,
     pub(crate) execution_mode: ChainAuditExecutionMode,
     pub(crate) topology: ChainTopologyClass,
     pub(crate) detected_tags: &'a [DetectedTerminalTagDto],
@@ -61,7 +63,7 @@ impl<'a> TerminalArchitecture<'a> {
     #[must_use]
     pub(crate) fn from_chain(
         chain: &'a ChainViabilityDto,
-        intent: ConstructCompartmentIntent,
+        policy: AuditPolicyContext,
         execution_mode: ChainAuditExecutionMode,
         topology: ChainTopologyClass,
         resolved_sp: ResolvedSignalPeptide,
@@ -80,7 +82,7 @@ impl<'a> TerminalArchitecture<'a> {
                     )
                 });
         Self {
-            intent,
+            policy,
             execution_mode,
             topology,
             detected_tags,
@@ -153,7 +155,13 @@ impl<'a> TerminalArchitecture<'a> {
         }
         match self.signal_peptide {
             SignalPeptideOrderStatus::NativeLeading { span, .. } => {
-                emit_native_leading_sp_diagnostic(chain, self.intent, self.topology, span, out);
+                emit_native_leading_sp_diagnostic(
+                    chain,
+                    self.policy.intent,
+                    self.topology,
+                    span,
+                    out,
+                );
             }
             SignalPeptideOrderStatus::MisorderedBehindTag {
                 leading_tag_span,
@@ -162,7 +170,7 @@ impl<'a> TerminalArchitecture<'a> {
             } => {
                 emit_misordered_sp_diagnostic(
                     chain,
-                    self.intent,
+                    self.policy.intent,
                     self.topology,
                     leading_tag_span,
                     sp_span,
@@ -183,7 +191,7 @@ impl<'a> TerminalArchitecture<'a> {
         crop_decision: &CropDecision,
         out: &mut Vec<ConstructDiagnosticItemDto>,
     ) {
-        if self.intent != ConstructCompartmentIntent::Secreted
+        if self.policy.intent != ConstructCompartmentIntent::Secreted
             || !self.execution_mode.is_valid_protein()
         {
             return;
@@ -204,10 +212,36 @@ impl<'a> TerminalArchitecture<'a> {
             .detected_tags
             .iter()
             .any(|t| t.terminus == TagTerminus::NTerm && t.kind != TerminalTagKind::SignalPeptide);
+        let (leader_examples, host_remediation) = match self.policy.effective_host {
+            EffectiveExpressionHost::EColi => (
+                "PelB, OmpA, or DsbA periplasmic leader",
+                "Subclone behind a prokaryotic periplasmic signal peptide (PelB, OmpA, or DsbA) for oxidizing E. coli periplasmic translocation, or switch intent to Cytosolic if cytoplasmic expression is intended.",
+            ),
+            EffectiveExpressionHost::Mammalian => (
+                "IgK, CD33, or IL-2 SP",
+                "Subclone behind a mammalian N-terminal secretory signal peptide (e.g., IgK, CD33, or IL-2 SP for HEK293/CHO), or switch intent to Cytosolic if intracellular expression is intended.",
+            ),
+            EffectiveExpressionHost::Insect => (
+                "gp67 or honeybee melittin leader",
+                "Subclone behind an insect baculovirus secretory signal peptide (e.g., gp67 or honeybee melittin for Sf9/High Five), or switch intent to Cytosolic if intracellular expression is intended.",
+            ),
+            EffectiveExpressionHost::Yeast => (
+                "α-factor (MFα1) pre-pro leader",
+                "Subclone behind a yeast secretory signal peptide (e.g., α-factor pre-pro leader for P. pastoris/S. cerevisiae), or switch intent to Cytosolic if intracellular expression is intended.",
+            ),
+            EffectiveExpressionHost::Unspecified => (
+                "PelB, OmpA, IgK, or IL-2 SP",
+                "Subclone behind a host-matched N-terminal secretory signal peptide (e.g., PelB/OmpA for E. coli periplasm, IgK/CD33/IL-2 for mammalian HEK293/CHO, gp67 for insect, or α-factor for yeast), or switch intent to Cytosolic if intracellular expression is intended.",
+            ),
+        };
         let note = if has_n_tag {
-            "No N-terminal secretory signal peptide detected under Secreted intent (construct starts with an affinity/fusion tag); verify that the expression vector supplies an upstream secretory leader (e.g., PelB, OmpA, IgK, or IL-2 SP) ahead of the tag."
+            format!(
+                "No N-terminal secretory signal peptide detected under Secreted intent (construct starts with an affinity/fusion tag); verify that the expression vector supplies an upstream secretory leader (e.g., {leader_examples}) ahead of the tag."
+            )
         } else {
-            "No N-terminal secretory signal peptide detected under Secreted intent; if expressing a mature secreted insert (e.g., scFv, nanobody, or ectodomain), ensure the expression vector supplies an exogenous secretory leader (e.g., PelB, OmpA, IgK, or IL-2 SP)."
+            format!(
+                "No N-terminal secretory signal peptide detected under Secreted intent; if expressing a mature secreted insert (e.g., scFv, nanobody, or ectodomain), ensure the expression vector supplies an exogenous secretory leader (e.g., {leader_examples})."
+            )
         };
         out.push(
             ConstructDiagnosticItemDto::for_chain(
@@ -216,11 +250,9 @@ impl<'a> TerminalArchitecture<'a> {
                 ConstructDiagnosticCategory::TopologyAndIntent,
                 None,
                 AuditDiagnosticCode::MissingSignalPeptideInSecreted,
-                note.to_owned(),
+                note,
             )
-            .with_remediation(
-                "Subclone behind a host-matched N-terminal secretory signal peptide (e.g., PelB/OmpA for E. coli periplasm, IgK/CD33/IL-2 for mammalian HEK293/CHO), or switch intent to Cytosolic if intracellular expression is intended.",
-            ),
+            .with_remediation(host_remediation),
         );
     }
 }
@@ -528,9 +560,10 @@ mod tests {
             cleavage_pos: pos(25),
             provenance: SignalPeptideProvenance::Predicted,
         };
+        let secreted_policy = AuditPolicyContext::for_intent(ConstructCompartmentIntent::Secreted);
         let arch = TerminalArchitecture::from_chain(
             &chain,
-            ConstructCompartmentIntent::Secreted,
+            secreted_policy,
             ChainAuditExecutionMode::FullProtein,
             ChainTopologyClass::Globular,
             resolved_sp,
@@ -558,7 +591,7 @@ mod tests {
         chain.cleavage_profile = None;
         let arch_no_tags = TerminalArchitecture::from_chain(
             &chain,
-            ConstructCompartmentIntent::Secreted,
+            secreted_policy,
             ChainAuditExecutionMode::FullProtein,
             ChainTopologyClass::Globular,
             resolved_sp,
@@ -583,7 +616,7 @@ mod tests {
             .span = span(28, 35);
         let arch_degen = TerminalArchitecture::from_chain(
             &chain,
-            ConstructCompartmentIntent::Secreted,
+            secreted_policy,
             ChainAuditExecutionMode::FullProtein,
             ChainTopologyClass::Globular,
             resolved_sp,

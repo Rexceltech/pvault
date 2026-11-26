@@ -90,6 +90,7 @@ fn default_audit_args(vault: PathBuf) -> crate::AuditArgs {
         construct_seq: None,
         fasta: None,
         intent: crate::CliCompartmentIntent::Cytosolic,
+        host: crate::CliExpressionHost::Auto,
         pairing: crate::CliPairingStrategy::Greedy,
         batch_fasta: None,
         dms_window: None,
@@ -345,4 +346,37 @@ fn cmd_inspect_surfaces_section6_biophys_algo_fingerprint() {
         };
         super::cmd_inspect(&args, None).expect("cmd_inspect succeeds");
     }
+}
+
+#[test]
+fn cmd_audit_host_flag_sets_dto_host_and_formats_non_default_header() {
+    let (_tmp, vault_path) = write_test_cli_vault();
+    let seq = "MDEKTAYIAKQRQISFVKSHFCRQLEERLGLIEVQAPILCRVGDGTQDQLSGAEKNITAA".to_owned();
+
+    // Explicit non-default host (e_coli x secreted) stamps JSON host and shows Host in text header
+    let mut args = default_audit_args(vault_path.clone());
+    args.construct_seq = Some(seq.clone());
+    args.intent = crate::CliCompartmentIntent::Secreted;
+    args.host = crate::CliExpressionHost::EColi;
+    let (_cid, report, val) =
+        build_cli_audit_report_and_json(&args, None, None).expect("ecoli secreted audit");
+    assert_eq!(val["host"].as_str(), Some("e_coli"));
+    assert_eq!(report.host, pvault_core::biophysics::ExpressionHost::EColi);
+    let rendered = format_audit_construct_text(&args, None, &report);
+    assert!(
+        rendered.contains("| Host: E. coli (secreted)"),
+        "CLI header must display non-default host: {rendered}"
+    );
+
+    // Default Auto host keeps header clean without redundant Host tag
+    let mut auto_args = default_audit_args(vault_path);
+    auto_args.construct_seq = Some(seq);
+    let (_cid2, auto_rep, auto_val) =
+        build_cli_audit_report_and_json(&auto_args, None, None).expect("auto audit");
+    assert_eq!(auto_val["host"].as_str(), Some("auto"));
+    let auto_rendered = format_audit_construct_text(&auto_args, None, &auto_rep);
+    assert!(
+        !auto_rendered.contains("| Host:"),
+        "Default auto host should not clutter CLI header: {auto_rendered}"
+    );
 }

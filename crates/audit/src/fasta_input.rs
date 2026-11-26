@@ -7,8 +7,7 @@ use super::dto::{
     ConstructNoveltyStatus, SkippedCheckDto,
 };
 use pvault_core::biophysics::{
-    ConstructCompartmentIntent, ConstructDiagnosticCategory, ConstructDiagnosticSeverity,
-    ConstructPreFlightStatus,
+    ConstructDiagnosticCategory, ConstructDiagnosticSeverity, ConstructPreFlightStatus,
 };
 use pvault_core::types::Residue;
 use pvault_query::colabfold::{ParsedFastaChain, sanitize_glued_sv_suffix};
@@ -890,7 +889,7 @@ fn parse_single_audit_chain_record(
 }
 
 pub(super) fn finalize_empty_audit_report(
-    intent: ConstructCompartmentIntent,
+    policy: crate::dto::AuditPolicyContext,
     issues: Vec<AuditIssueDto>,
 ) -> ConstructAuditReportDto {
     let mut rep = ConstructAuditReportDto {
@@ -901,7 +900,8 @@ pub(super) fn finalize_empty_audit_report(
         info_count: 0,
         skipped_count: 0,
         pass_count: 0,
-        intent,
+        intent: policy.intent,
+        host: policy.host,
         novelty_status: ConstructNoveltyStatus::None,
         paired_species_count: 0,
         operon_pair_count: 0,
@@ -1155,6 +1155,7 @@ fn project_chain_for_detail(
     chain: &mut ChainViabilityDto,
     detail: AuditDetailLevel,
     effective_include_curves: bool,
+    effective_host: pvault_core::biophysics::EffectiveExpressionHost,
 ) {
     if let Some(ref mut rescue) = chain.construct_rescue
         && rescue.normalize_and_is_wire_empty()
@@ -1187,7 +1188,7 @@ fn project_chain_for_detail(
                 o.sequence = None;
             }
             if let Some(ref mut cp) = chain.cleavage_profile {
-                cp.compact_stable_n_degron();
+                cp.compact_stable_n_degron_for_host(effective_host);
             }
             if chain.boundary_cap_audit.as_ref().is_some_and(|cap| {
                 !cap.cuts_structured_element
@@ -1240,7 +1241,8 @@ pub(super) fn finalize_normalized_report(
 ) {
     recompute_normalized_report_counts_and_sort(report);
     let effective_include_curves = detail != AuditDetailLevel::Summary && include_curves;
+    let effective_host = report.host.resolve_effective(report.intent);
     for chain in &mut report.chains {
-        project_chain_for_detail(chain, detail, effective_include_curves);
+        project_chain_for_detail(chain, detail, effective_include_curves, effective_host);
     }
 }

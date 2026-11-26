@@ -11,13 +11,16 @@ use crate::chain_eval::{
     CropDecision, LinkerEvalOutcome, StructuredLiabilityMotif,
 };
 use crate::crop_3d::{crop_decision_variant_span, is_unpartitionable_multipass_tm_in_cytosolic};
-use crate::dto::{ChainViabilityDto, ConstructDiagnosticItemDto, DiagnosticActionKind};
+use crate::dto::{
+    AuditPolicyContext, ChainViabilityDto, ConstructDiagnosticItemDto, DiagnosticActionKind,
+};
 use crate::terminal_arch::{SignalPeptideOrderStatus, TerminalArchitecture};
 use pvault_core::biophysics::{
     BufferZoneVerdict, ConstructCompartmentIntent, ConstructDiagnosticCategory,
     ConstructDiagnosticSeverity, DLVO_LOW_CHARGE_HYDROPHILIC_GRAVY_CEILING,
     DLVO_LOW_CHARGE_HYDROPHILIC_SOL_FLOOR, DetectedTerminalTagDto, DisorderSpanProvenance,
-    LinkerClass, MembraneNTermTopology, NglycOccupancyTier, TopologySpanKind,
+    EffectiveExpressionHost, LinkerClass, MembraneNTermTopology, NglycOccupancyTier,
+    TopologySpanKind,
 };
 use pvault_core::types::{Construct, ConstructPos1, ConstructSpan1, FrameMaskRef};
 
@@ -582,7 +585,8 @@ pub(super) fn append_chain_nterm_and_cap_diagnostics(
     one_d_ctx: OneDDiagnosticsContext,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
-    let intent = term_arch.intent;
+    let policy = term_arch.policy;
+    let intent = policy.intent;
     let is_cropped_slice = term_arch.is_cropped_slice;
     let Some(cp) = chain.cleavage_profile.as_ref() else {
         return;
@@ -600,6 +604,11 @@ pub(super) fn append_chain_nterm_and_cap_diagnostics(
     if missing_met {
         let start_1b = cp.mature_span.map_or(1, |s| s.start_1based());
         let met_span = ConstructSpan1::from_raw_1based(start_1b, start_1b);
+        let met_remediation = if policy.effective_host.is_ecoli() {
+            "Prepend initiator Met1 (or subclone behind an N-terminal His6-TEV / His6-SUMO vector tag) before direct E. coli cytosolic translation."
+        } else {
+            "Prepend initiator Met1 with a Kozak consensus context (or subclone behind a cleavable eukaryotic expression vector tag) before direct cytosolic translation."
+        };
         out.push(
             ConstructDiagnosticItemDto::for_chain(
                 chain,
@@ -611,14 +620,12 @@ pub(super) fn append_chain_nterm_and_cap_diagnostics(
                     "Un-tagged cytosolic insert begins with '{first_res}' rather than initiator Met1 (common for cropped domain inserts prior to vector subcloning).",
                 ),
             )
-            .with_remediation(
-                "Prepend initiator Met1 (or subclone behind an N-terminal His6-TEV / His6-SUMO vector tag) before direct cytosolic translation.",
-            ),
+            .with_remediation(met_remediation),
         );
     }
     append_chain_n_degron_diagnostic(
         chain,
-        intent,
+        policy,
         biology,
         raw_membrane_n_term_topology,
         missing_met,
@@ -673,49 +680,77 @@ pub(super) fn append_chain_nterm_and_cap_diagnostics(
     }
 }
 
+fn format_n_degron_half_life_clause(
+    nd: &pvault_core::biophysics::NDegronAuditDto,
+    host: EffectiveExpressionHost,
+) -> String {
+    match host {
+        EffectiveExpressionHost::EColi => {
+            format!("E. coli t1/2: {}", nd.ecoli_direct.estimated_half_life)
+        }
+        EffectiveExpressionHost::Mammalian
+        | EffectiveExpressionHost::Insect
+        | EffectiveExpressionHost::Yeast => format!(
+            "{} eukaryotic t1/2: {}",
+            host.display_label(),
+            nd.eukaryotic_direct.estimated_half_life
+        ),
+        EffectiveExpressionHost::Unspecified => format!(
+            "E. coli t1/2: {}, Eukaryotic t1/2: {}",
+            nd.ecoli_direct.estimated_half_life, nd.eukaryotic_direct.estimated_half_life
+        ),
+    }
+}
+
 fn classify_n_degron_risk_severity_and_message(
     nd: &pvault_core::biophysics::NDegronAuditDto,
+    host: EffectiveExpressionHost,
     has_cleavage_site: bool,
     missing_met: bool,
 ) -> (ConstructDiagnosticSeverity, String) {
-    let is_primary_or_secondary = nd.ecoli_direct.tier.is_primary_or_secondary()
-        || nd.eukaryotic_direct.tier.is_primary_or_secondary();
+    let is_primary_or_secondary = nd.is_primary_or_secondary_for_host(host);
+    let hl_clause = format_n_degron_half_life_clause(nd, host);
     if has_cleavage_site && is_primary_or_secondary {
+        let pathway_label = if host.is_ecoli() {
+            "bacterial ClpS/Aat N-end rule proteolysis"
+        } else if host.is_eukaryotic() {
+            "eukaryotic UBR/ATE1 Arg/N-end rule proteolysis"
+        } else {
+            "Varshavsky Arg/N-end rule proteolysis"
+        };
         (
             ConstructDiagnosticSeverity::Warning,
             format!(
-                "Engineered post-cleavage neo-N-terminus ('{}{}') triggers Varshavsky Arg/N-end rule proteolysis (E. coli t1/2: {}, Eukaryotic t1/2: {}).",
-                nd.first_residue,
-                nd.penultimate_residue,
-                nd.ecoli_direct.estimated_half_life,
-                nd.eukaryotic_direct.estimated_half_life,
+                "Engineered post-cleavage neo-N-terminus ('{}{}') triggers {pathway_label} ({hl_clause}).",
+                nd.first_residue, nd.penultimate_residue,
             ),
         )
     } else if has_cleavage_site {
         (
             ConstructDiagnosticSeverity::Info,
             format!(
-                "Engineered post-cleavage neo-N-terminus ('{}{}') exposes a tertiary/proline N-degron signature (E. coli t1/2: {}, Eukaryotic t1/2: {}); Warnings are reserved for primary/secondary Varshavsky Arg/N-end rule destabilizing residues.",
-                nd.first_residue,
-                nd.penultimate_residue,
-                nd.ecoli_direct.estimated_half_life,
-                nd.eukaryotic_direct.estimated_half_life,
+                "Engineered post-cleavage neo-N-terminus ('{}{}') exposes a tertiary/proline N-degron signature ({hl_clause}); Warnings are reserved for primary/secondary Varshavsky Arg/N-end rule destabilizing residues.",
+                nd.first_residue, nd.penultimate_residue,
             ),
         )
     } else if missing_met {
         (
             ConstructDiagnosticSeverity::Info,
-            nd.format_uninitiated_risk_message(),
+            nd.format_uninitiated_risk_message_for_host(host),
         )
     } else {
+        let cond_label = if host.is_ecoli() {
+            "bacterial ClpS/Aat"
+        } else if host.is_eukaryotic() {
+            "eukaryotic"
+        } else {
+            "eukaryotic/post-cleavage"
+        };
         (
             ConstructDiagnosticSeverity::Info,
             format!(
-                "Intact native Met1 N-terminus ('{}{}') carries a conditional eukaryotic/post-cleavage N-degron signature (E. coli t1/2: {}, Eukaryotic t1/2: {}); Warnings are reserved for engineered post-cleavage neo-N-termini.",
-                nd.first_residue,
-                nd.penultimate_residue,
-                nd.ecoli_direct.estimated_half_life,
-                nd.eukaryotic_direct.estimated_half_life,
+                "Intact native Met1 N-terminus ('{}{}') carries a conditional {cond_label} N-degron signature ({hl_clause}); Warnings are reserved for engineered post-cleavage neo-N-termini.",
+                nd.first_residue, nd.penultimate_residue,
             ),
         )
     }
@@ -739,12 +774,14 @@ pub(crate) fn is_cytosolic_n_degron_skipped(
 
 fn append_chain_n_degron_diagnostic(
     chain: &ChainViabilityDto,
-    intent: ConstructCompartmentIntent,
+    policy: AuditPolicyContext,
     biology: ChainBiologyClass,
     raw_membrane_n_term_topology: MembraneNTermTopology,
     missing_met: bool,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
+    let intent = policy.intent;
+    let host = policy.effective_host;
     let Some(cp) = chain.cleavage_profile.as_ref() else {
         return;
     };
@@ -757,10 +794,21 @@ fn append_chain_n_degron_diagnostic(
     // INV-PR3-RW16-NDEGRON-CLEAR-8: check skip predicate BEFORE unwrapping `cp.mature_n_degron`
     // because sequestered Secreted/Membrane chains clear `mature_n_degron = None`.
     if is_cytosolic_n_degron_skipped(intent, biology, raw_membrane_n_term_topology) {
-        let msg = if intent == ConstructCompartmentIntent::Secreted {
-            "Cytosolic Arg/N-end rule (ClpS/UBR) check skipped under Secreted intent: secretory/extracellular N-termini are sequestered from cytosolic N-recognins."
+        let recognin_label = if host.is_ecoli() {
+            "bacterial ClpS/Aat"
+        } else if host.is_eukaryotic() {
+            "eukaryotic UBR/GID4"
         } else {
-            "Cytosolic Arg/N-end rule (ClpS/UBR) check skipped under Membrane intent: N-terminus is predicted ER-lumenal/periplasmic (signal peptide or von Heijne positive-inside N_out topology)."
+            "ClpS/UBR"
+        };
+        let msg = if intent == ConstructCompartmentIntent::Secreted {
+            format!(
+                "Cytosolic Arg/N-end rule ({recognin_label}) check skipped under Secreted intent: secretory/extracellular N-termini are sequestered from cytosolic N-recognins."
+            )
+        } else {
+            format!(
+                "Cytosolic Arg/N-end rule ({recognin_label}) check skipped under Membrane intent: N-terminus is predicted ER-lumenal/periplasmic (signal peptide or von Heijne positive-inside N_out topology)."
+            )
         };
         out.push(ConstructDiagnosticItemDto::for_chain(
             chain,
@@ -768,7 +816,7 @@ fn append_chain_n_degron_diagnostic(
             ConstructDiagnosticCategory::CleavageAndTermini,
             nterm_span,
             AuditDiagnosticCode::NDegronSkipped,
-            msg.to_owned(),
+            msg,
         ));
         return;
     }
@@ -776,15 +824,19 @@ fn append_chain_n_degron_diagnostic(
         return;
     };
 
-    let degron_risk =
-        nd.ecoli_direct.tier.is_destabilizing() || nd.eukaryotic_direct.tier.is_destabilizing();
-    if degron_risk {
-        let (sev, msg) =
-            classify_n_degron_risk_severity_and_message(nd, cp.cleavage_pos.is_some(), missing_met);
+    if nd.is_direct_destabilizing_for_host(host) {
+        let (sev, msg) = classify_n_degron_risk_severity_and_message(
+            nd,
+            host,
+            cp.cleavage_pos.is_some(),
+            missing_met,
+        );
         let remediation = if cp.cleavage_pos.is_some() {
-            Some(nd.format_cleaved_neo_nterm_remediation(cp.protease_site.as_deref()))
+            Some(
+                nd.format_cleaved_neo_nterm_remediation_for_host(cp.protease_site.as_deref(), host),
+            )
         } else {
-            nd.recommendation.clone()
+            nd.format_non_cleaved_remediation_for_host(host)
         };
         out.push(
             ConstructDiagnosticItemDto::for_chain(
@@ -798,6 +850,14 @@ fn append_chain_n_degron_diagnostic(
             .with_opt_remediation(remediation),
         );
     } else if !missing_met && !cp.nt_pyroglutamate_risk {
+        let hl_clause = format_n_degron_half_life_clause(nd, host);
+        let pass_prefix = if host.is_ecoli() {
+            "Stabilizing E. coli N-terminus"
+        } else if host.is_eukaryotic() {
+            "Stabilizing eukaryotic N-terminus"
+        } else {
+            "Stabilizing N-terminus"
+        };
         out.push(ConstructDiagnosticItemDto::for_chain(
             chain,
             ConstructDiagnosticSeverity::Pass,
@@ -805,11 +865,8 @@ fn append_chain_n_degron_diagnostic(
             nterm_span,
             AuditDiagnosticCode::NTermHalfLifePass,
             format!(
-                "Stabilizing N-terminus ('{}{}'): E. coli t1/2 {}, Eukaryotic t1/2 {} (no pyroglutamate cyclization risk).",
-                nd.first_residue,
-                nd.penultimate_residue,
-                nd.ecoli_direct.estimated_half_life,
-                nd.eukaryotic_direct.estimated_half_life,
+                "{pass_prefix} ('{}{}'): {hl_clause} (no pyroglutamate cyclization risk).",
+                nd.first_residue, nd.penultimate_residue,
             ),
         ));
     }
@@ -833,7 +890,7 @@ fn intent_safe_boundary_action_span(
     }
     let (sn_s, sn_e) = span_bounds_or_zero(cap.snapped_span);
     let preserve_leading_sp = matches!(
-        term_arch.intent,
+        term_arch.policy.intent,
         ConstructCompartmentIntent::Secreted | ConstructCompartmentIntent::Membrane
     ) && (term_arch.raw_has_native_leading_sp
         || matches!(
@@ -912,7 +969,7 @@ fn append_chain_boundary_cap_diagnostic(
     one_d_ctx: OneDDiagnosticsContext,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
-    let intent = term_arch.intent;
+    let intent = term_arch.policy.intent;
     let is_cropped_slice = term_arch.is_cropped_slice;
     if chain.seq_len < MIN_BOUNDARY_CAP_SEQ_LEN {
         out.push(ConstructDiagnosticItemDto::for_chain(
@@ -989,15 +1046,16 @@ fn append_chain_boundary_cap_diagnostic(
 
 pub(super) fn append_chain_signal_and_tm_diagnostics(
     chain: &ChainViabilityDto,
-    intent: ConstructCompartmentIntent,
+    policy: AuditPolicyContext,
     biology: ChainBiologyClass,
     term_arch: &TerminalArchitecture<'_>,
     crop_decision: &CropDecision,
     quaternary_interface_mask: FrameMaskRef<'_, Construct>,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
+    let intent = policy.intent;
     term_arch.append_signal_peptide_diagnostics(chain, crop_decision, out);
-    append_chain_tm_diagnostics(chain, intent, biology, crop_decision, out);
+    append_chain_tm_diagnostics(chain, policy, biology, crop_decision, out);
     let Some(crop) = chain.soluble_core_crop.as_ref() else {
         return;
     };
@@ -1057,13 +1115,26 @@ pub(super) fn append_chain_signal_and_tm_diagnostics(
     }
 }
 
+const fn membrane_tm_confirmed_host_context(host: EffectiveExpressionHost) -> &'static str {
+    match host {
+        EffectiveExpressionHost::Insect => {
+            " in Insect (Sf9/High Five baculovirus) membrane expression"
+        }
+        EffectiveExpressionHost::Mammalian => " in Mammalian (HEK293/CHO) membrane expression",
+        EffectiveExpressionHost::Yeast => " in Yeast membrane expression",
+        EffectiveExpressionHost::EColi => " in E. coli inner-membrane expression",
+        EffectiveExpressionHost::Unspecified => " for Membrane expression intent",
+    }
+}
+
 fn append_chain_tm_diagnostics(
     chain: &ChainViabilityDto,
-    intent: ConstructCompartmentIntent,
+    policy: AuditPolicyContext,
     biology: ChainBiologyClass,
     crop_decision: &CropDecision,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
+    let intent = policy.intent;
     let Some(crop) = chain.soluble_core_crop.as_ref() else {
         return;
     };
@@ -1145,16 +1216,19 @@ fn append_chain_tm_diagnostics(
                 ),
             );
         }
-        (ConstructCompartmentIntent::Membrane, tm) if tm >= 1 => out.push(make_chain_pass_diagnostic(
-            chain,
-            cat,
-            offending_tm_span,
-            AuditDiagnosticCode::TmTopologyConfirmed,
-            format!(
-                "{tm} transmembrane helix/helices confirmed for Membrane expression intent (max 19-aa hydropathy = {:+.2}).",
-                chain.max_hydro_19.unwrap_or(0.0)
-            ),
-        )),
+        (ConstructCompartmentIntent::Membrane, tm) if tm >= 1 => {
+            let host_context = membrane_tm_confirmed_host_context(policy.effective_host);
+            out.push(make_chain_pass_diagnostic(
+                chain,
+                cat,
+                offending_tm_span,
+                AuditDiagnosticCode::TmTopologyConfirmed,
+                format!(
+                    "{tm} transmembrane helix/helices confirmed{host_context} (max 19-aa hydropathy = {:+.2}).",
+                    chain.max_hydro_19.unwrap_or(0.0)
+                ),
+            ));
+        }
         (_, 0) => append_zero_tm_intent_diagnostics(chain, intent, biology, out),
         _ => {}
     }
@@ -1551,10 +1625,11 @@ fn build_long_disordered_segment_diagnostic(
 
 fn append_chain_gravy_diagnostic(
     chain: &ChainViabilityDto,
-    intent: ConstructCompartmentIntent,
+    policy: AuditPolicyContext,
     one_d_ctx: OneDDiagnosticsContext,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
+    let intent = policy.intent;
     if intent == ConstructCompartmentIntent::Membrane {
         return;
     }
@@ -1571,18 +1646,37 @@ fn append_chain_gravy_diagnostic(
             "moderately hydrophobic"
         };
         let (msg, rem) = if intent == ConstructCompartmentIntent::Secreted {
+            let rem = match policy.effective_host {
+                EffectiveExpressionHost::EColi => {
+                    "Consider periplasmic chaperone co-expression (Skp/FkpA) or a DsbC/MBP periplasmic carrier fusion if periplasmic aggregation occurs."
+                }
+                EffectiveExpressionHost::Insect => {
+                    "Consider an insect baculovirus gp67-tagged carrier fusion or mild non-ionic surfactant (0.01–0.05% polysorbate-20/80) if secreted aggregation occurs."
+                }
+                EffectiveExpressionHost::Yeast => {
+                    "Consider a yeast α-factor secreted carrier fusion or mild non-ionic surfactant (0.01–0.05% polysorbate-20/80) if secreted aggregation occurs."
+                }
+                EffectiveExpressionHost::Mammalian | EffectiveExpressionHost::Unspecified => {
+                    "Consider a secretory carrier fusion (e.g., Fc or human serum albumin) or mild non-ionic surfactant (0.01–0.05% polysorbate-20/80) if secreted aggregation occurs."
+                }
+            };
             (
                 format!(
                     "Elevated mature post-SP sequence GRAVY ({eval_gravy:+.2} >= +0.10) indicates {hydro_tier} secreted composition."
                 ),
-                "Consider a secretory carrier fusion (e.g., Fc or human serum albumin) or mild non-ionic surfactant (0.01–0.05% polysorbate-20/80) if secreted aggregation occurs.",
+                rem,
             )
         } else {
+            let rem = if policy.effective_host.is_ecoli() {
+                "Consider a solubility fusion tag (His6-SUMO / His6-MBP) if inclusion bodies occur."
+            } else {
+                "Consider a eukaryotic solubility carrier (e.g., GFP/HaloTag or GST fusion) or glycerol/non-ionic surfactant buffer additives if cytosolic aggregation occurs."
+            };
             (
                 format!(
                     "Elevated sequence GRAVY ({eval_gravy:+.2} >= +0.10) indicates {hydro_tier} composition."
                 ),
-                "Consider a solubility fusion tag (His6-SUMO / His6-MBP) if inclusion bodies occur.",
+                rem,
             )
         };
         out.push(
@@ -1728,12 +1822,13 @@ fn append_soluble_core_crop_available_diagnostic(
 
 pub(super) fn append_chain_disorder_and_gravy_diagnostics(
     chain: &ChainViabilityDto,
-    intent: ConstructCompartmentIntent,
+    policy: AuditPolicyContext,
     crop_decision: &CropDecision,
     one_d_ctx: OneDDiagnosticsContext,
     is_cropped_slice: bool,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
+    let intent = policy.intent;
     if let CropDecision::Abstained { reason, span } = crop_decision {
         out.push(ConstructDiagnosticItemDto::for_chain(
             chain,
@@ -1752,7 +1847,7 @@ pub(super) fn append_chain_disorder_and_gravy_diagnostics(
             is_cropped_slice,
         ));
     }
-    append_chain_gravy_diagnostic(chain, intent, one_d_ctx, out);
+    append_chain_gravy_diagnostic(chain, policy, one_d_ctx, out);
     if !is_cropped_slice {
         append_soluble_core_crop_available_diagnostic(chain, intent, crop_decision, out);
     }
@@ -2046,17 +2141,22 @@ pub(super) fn append_chain_buffer_and_chemical_diagnostics(
 
     append_cytosolic_protein_sol_diagnostics(
         input.chain,
-        input.intent,
+        input.policy,
         input.biology.topology,
         input.crop_decision,
         input.one_d_ctx.protein_sol_outcome,
         out,
     );
-    append_poly_gln_amyloid_diagnostic(input.chain, input.one_d_ctx.poly_gln_amyloid_span, out);
+    append_poly_gln_amyloid_diagnostic(
+        input.chain,
+        input.policy,
+        input.one_d_ctx.poly_gln_amyloid_span,
+        out,
+    );
     append_secondary_small_molecule_ligand_note(input.chain, input.is_cropped_slice, out);
     append_secreted_nglyc_diagnostics(
         input.chain,
-        input.intent,
+        input.policy,
         input.biology.topology,
         input.raw_membrane_n_term_topology,
         input.nglyc_sites,
@@ -2066,6 +2166,7 @@ pub(super) fn append_chain_buffer_and_chemical_diagnostics(
 
 fn append_poly_gln_amyloid_diagnostic(
     chain: &ChainViabilityDto,
+    policy: AuditPolicyContext,
     poly_gln_span: Option<ConstructSpan1>,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
@@ -2073,6 +2174,11 @@ fn append_poly_gln_amyloid_diagnostic(
         return;
     };
     let run_len = span.len_u16();
+    let rem = if policy.effective_host.is_ecoli() {
+        "Truncate or interrupt the poly-Q tract below 36 residues, or express fused to an N-terminal solubilizing chaperone (His6-MBP / His6-SUMO) for biochemical assays."
+    } else {
+        "Truncate or interrupt the poly-Q tract below 36 residues, or express fused to a host-compatible solubility carrier (e.g., GFP/HaloTag or GST fusion) for biochemical assays."
+    };
     out.push(
         ConstructDiagnosticItemDto::for_chain(
             chain,
@@ -2087,15 +2193,13 @@ fn append_poly_gln_amyloid_diagnostic(
                 pvault_core::biophysics::POLY_GLN_AMYLOID_THRESHOLD_AA,
             ),
         )
-        .with_remediation(
-            "Truncate or interrupt the poly-Q tract below 36 residues, or express fused to an N-terminal solubilizing chaperone (His6-MBP / His6-SUMO) for biochemical assays.",
-        ),
+        .with_remediation(rem),
     );
 }
 
 fn cytosolic_protein_sol_skip_reason(
     chain: &ChainViabilityDto,
-    intent: ConstructCompartmentIntent,
+    policy: AuditPolicyContext,
     topology: ChainTopologyClass,
     crop_decision: &CropDecision,
     protein_sol_outcome: Option<pvault_core::biophysics::ProteinSolEvalOutcome>,
@@ -2104,10 +2208,17 @@ fn cytosolic_protein_sol_skip_reason(
         PROTEIN_SOL_MIN_RESIDUES, ProteinSolEvalOutcome, SEG_APPLICABILITY_MIN_ENTROPY_BITS,
     };
 
+    let intent = policy.intent;
     if intent != ConstructCompartmentIntent::Cytosolic {
         return Some(format!(
             "Expression intent is '{}' (not Cytosolic); E. coli cell-free Protein-Sol (Hebditch et al., 2017) solubility prediction skipped.",
             intent.as_str()
+        ));
+    }
+    if !policy.effective_host.is_ecoli() {
+        return Some(format!(
+            "Expression host is '{}' (not E. coli); E. coli cell-free Protein-Sol (Hebditch et al., 2017; Niwa et al., 2009 eSOL) solubility prediction skipped because the model is calibrated strictly for E. coli cytoplasm.",
+            policy.effective_host.display_label()
         ));
     }
     // INV-PR3-RW15-CYTOSOLIC-MEMBRANE-RECONCILE-7: outer-membrane β-barrels and constructs with
@@ -2167,7 +2278,7 @@ fn cytosolic_protein_sol_skip_reason(
 
 fn append_cytosolic_protein_sol_diagnostics(
     chain: &ChainViabilityDto,
-    intent: ConstructCompartmentIntent,
+    policy: AuditPolicyContext,
     topology: ChainTopologyClass,
     crop_decision: &CropDecision,
     protein_sol_outcome: Option<pvault_core::biophysics::ProteinSolEvalOutcome>,
@@ -2178,7 +2289,7 @@ fn append_cytosolic_protein_sol_diagnostics(
     let cat = ConstructDiagnosticCategory::BufferAndIsoelectric;
     if let Some(skip_msg) = cytosolic_protein_sol_skip_reason(
         chain,
-        intent,
+        policy,
         topology,
         crop_decision,
         protein_sol_outcome,
@@ -2365,9 +2476,44 @@ fn append_active_nglyc_outcome(
     }
 }
 
+fn secreted_nglyc_remediation(
+    intent: ConstructCompartmentIntent,
+    host: EffectiveExpressionHost,
+) -> &'static str {
+    match (intent, host) {
+        (_, EffectiveExpressionHost::Yeast) => {
+            "Yeast (P. pastoris / S. cerevisiae) hyper-mannosylates accessible N-X-[S/T] sequons with heterogeneous high-mannose N-glycans; mutate Asn->Gln, treat with EndoH, or express in glycoengineered yeast strains if uniform glycosylation is required."
+        }
+        (_, EffectiveExpressionHost::Insect) => {
+            "Insect (Sf9 / High Five baculovirus) adds paucimannose N-glycans at accessible N-X-[S/T] sequons; treat with EndoH/PNGaseF or mutate Asn->Gln if glycan heterogeneity impedes crystallization."
+        }
+        (ConstructCompartmentIntent::Membrane, _) => {
+            "Treat with EndoH/PNGaseF, express in GnTI- (HEK293S) cells, or mutate exposed Asn->Gln if glycan heterogeneity impedes structural characterization."
+        }
+        _ => {
+            "Treat with EndoH/PNGaseF or mutate Asn->Gln if glycan heterogeneity impedes crystallization."
+        }
+    }
+}
+
+fn push_secreted_nglyc_skipped(
+    chain: &ChainViabilityDto,
+    message: String,
+    out: &mut Vec<ConstructDiagnosticItemDto>,
+) {
+    out.push(ConstructDiagnosticItemDto::for_chain(
+        chain,
+        ConstructDiagnosticSeverity::Skipped,
+        ConstructDiagnosticCategory::ChemicalLiability,
+        None,
+        AuditDiagnosticCode::SecretedNglycSkipped,
+        message,
+    ));
+}
+
 fn append_secreted_nglyc_diagnostics(
     chain: &ChainViabilityDto,
-    intent: ConstructCompartmentIntent,
+    policy: AuditPolicyContext,
     topology: crate::chain_eval::ChainTopologyClass,
     raw_membrane_n_term_topology: MembraneNTermTopology,
     nglyc_sites: &[ClassifiedNglycSite],
@@ -2375,23 +2521,33 @@ fn append_secreted_nglyc_diagnostics(
 ) {
     use pvault_core::biophysics::BayesianDecisionTier;
 
-    if topology.is_outer_membrane_beta_barrel()
-        && matches!(
-            intent,
-            ConstructCompartmentIntent::Secreted | ConstructCompartmentIntent::Membrane
-        )
-    {
-        out.push(ConstructDiagnosticItemDto::for_chain(
+    let intent = policy.intent;
+    let is_secreted_or_membrane = matches!(
+        intent,
+        ConstructCompartmentIntent::Secreted | ConstructCompartmentIntent::Membrane
+    );
+    if !policy.effective_host.has_eukaryotic_er_ost() && is_secreted_or_membrane {
+        push_secreted_nglyc_skipped(
             chain,
-            ConstructDiagnosticSeverity::Skipped,
-            ConstructDiagnosticCategory::ChemicalLiability,
-            None,
-            AuditDiagnosticCode::SecretedNglycSkipped,
+            format!(
+                "Expression host is 'E. coli' under '{}' intent; eukaryotic ER/Golgi OST N-linked glycosylation sequon check skipped (E. coli lacks eukaryotic ER oligosaccharyltransferase; {} N-X-[S/T] motif(s) are not glycosylated in bacterial periplasm or membranes).",
+                intent.as_str(),
+                nglyc_sites.len()
+            ),
+            out,
+        );
+        return;
+    }
+
+    if topology.is_outer_membrane_beta_barrel() && is_secreted_or_membrane {
+        push_secreted_nglyc_skipped(
+            chain,
             format!(
                 "Outer-membrane bacterial β-barrel topology detected (Wimley 2003; PF01389/CL0193/outer_membrane); eukaryotic ER/Golgi N-linked glycosylation sequon check skipped ({} N-X-[S/T] motif(s) inactive in Gram-negative outer membranes).",
                 nglyc_sites.len()
             ),
-        ));
+            out,
+        );
         return;
     }
 
@@ -2404,24 +2560,21 @@ fn append_secreted_nglyc_diagnostics(
                 && chain.tm_helices > 0
                 && raw_membrane_n_term_topology == MembraneNTermTopology::Indeterminate
             {
-                out.push(ConstructDiagnosticItemDto::for_chain(
+                push_secreted_nglyc_skipped(
                     chain,
-                    ConstructDiagnosticSeverity::Skipped,
-                    ConstructDiagnosticCategory::ChemicalLiability,
-                    None,
-                    AuditDiagnosticCode::SecretedNglycSkipped,
                     format!(
                         "Transmembrane N-linked glycosylation orientation is indeterminate under Secreted intent (equal K+R positive-inside counts without signal peptide); abstaining from lumenal vs. cytosolic sequon assignment ({} TM-cleared N-X-[S/T] motif(s)).",
                         nglyc_sites.len()
                     ),
-                ));
+                    out,
+                );
             } else {
                 append_active_nglyc_outcome(
                     chain,
                     nglyc_sites,
                     chain.tm_helices > 0,
                     "Secreted",
-                    "Treat with EndoH/PNGaseF or mutate Asn->Gln if glycan heterogeneity impedes crystallization.",
+                    secreted_nglyc_remediation(intent, policy.effective_host),
                     out,
                 );
             }
@@ -2431,41 +2584,35 @@ fn append_secreted_nglyc_diagnostics(
                 || (!has_confident_lumenal_site
                     && raw_membrane_n_term_topology == MembraneNTermTopology::Indeterminate)
             {
-                out.push(ConstructDiagnosticItemDto::for_chain(
+                push_secreted_nglyc_skipped(
                     chain,
-                    ConstructDiagnosticSeverity::Skipped,
-                    ConstructDiagnosticCategory::ChemicalLiability,
-                    None,
-                    AuditDiagnosticCode::SecretedNglycSkipped,
                     format!(
                         "Membrane N-linked glycosylation orientation is indeterminate (equal K+R positive-inside counts or 0 TM helices without signal peptide); abstaining from lumenal vs. cytosolic sequon assignment ({} TM-cleared N-X-[S/T] motif(s)).",
                         nglyc_sites.len()
                     ),
-                ));
+                    out,
+                );
             } else {
                 append_active_nglyc_outcome(
                     chain,
                     nglyc_sites,
                     true,
                     "Membrane",
-                    "Treat with EndoH/PNGaseF, express in GnTI- (HEK293S) cells, or mutate exposed Asn->Gln if glycan heterogeneity impedes structural characterization.",
+                    secreted_nglyc_remediation(intent, policy.effective_host),
                     out,
                 );
             }
         }
         ConstructCompartmentIntent::Cytosolic => {
-            out.push(ConstructDiagnosticItemDto::for_chain(
+            push_secreted_nglyc_skipped(
                 chain,
-                ConstructDiagnosticSeverity::Skipped,
-                ConstructDiagnosticCategory::ChemicalLiability,
-                None,
-                AuditDiagnosticCode::SecretedNglycSkipped,
                 format!(
                     "Expression intent is '{}' (not Secreted/Membrane); eukaryotic ER/Golgi N-linked glycosylation sequon check skipped ({} N-X-[S/T] motif(s) inactive).",
                     intent.as_str(),
                     nglyc_sites.len()
                 ),
-            ));
+                out,
+            );
         }
     }
 }
@@ -2508,7 +2655,12 @@ mod tests {
             let mut out = Vec::new();
             append_secreted_nglyc_diagnostics(
                 &chain,
-                intent,
+                AuditPolicyContext::new(
+                    intent,
+                    pvault_core::biophysics::ExpressionHost::Auto,
+                    false,
+                    false,
+                ),
                 ChainTopologyClass::OuterMembraneBetaBarrel,
                 MembraneNTermTopology::Indeterminate,
                 &[],
@@ -2541,7 +2693,12 @@ mod tests {
         };
         let term_arch = TerminalArchitecture::from_chain(
             chain,
-            intent,
+            AuditPolicyContext::new(
+                intent,
+                pvault_core::biophysics::ExpressionHost::Auto,
+                false,
+                false,
+            ),
             ChainAuditExecutionMode::FullProtein,
             biology.topology,
             biology.signal_peptide,

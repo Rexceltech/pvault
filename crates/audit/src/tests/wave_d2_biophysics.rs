@@ -278,7 +278,12 @@ fn d2_5_and_d2_6_serp_non_globular_abstention_and_pross_colloidal_charge_filter(
         chain: &chain,
         vault_name: None,
         execution_mode: ChainAuditExecutionMode::FullProtein,
-        intent: ConstructCompartmentIntent::Cytosolic,
+        policy: crate::AuditPolicyContext::new(
+            ConstructCompartmentIntent::Cytosolic,
+            pvault_core::biophysics::ExpressionHost::Auto,
+            false,
+            false,
+        ),
         stoichiometry: crate::chain_eval::ComplexStoichiometryKind::Monomer,
         ortholog_ctx: OrthologComplexContext::MonomerOrHomomer,
         biology: derive_test_biology_class(&chain),

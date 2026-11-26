@@ -194,7 +194,7 @@ pub struct QueryParams {
     #[cfg_attr(
         feature = "schema",
         schemars(
-            description = "FROM <vault|v1 UNION v2|structures> [WHERE ...] [GROUP BY cluster] [ORDER BY ...] [LIMIT ...] [OFFSET ...] [PRECISION QUANTIZED|EXACT] [SELECT ...]."
+            description = "FROM <vault|v1 UNION v2|structures> [WHERE] [GROUP BY cluster] [ORDER BY] [LIMIT] [OFFSET] [PRECISION QUANTIZED|EXACT] [SELECT]."
         )
     )]
     pub query: String,
@@ -467,7 +467,7 @@ pub struct SearchHomologsParams {
     #[cfg_attr(
         feature = "schema",
         schemars(
-            description = "1D: score|pct_id|cov|members_desc; 3Di: structural_score|tm_score|lddt|bit_score_desc|evalue_asc."
+            description = "1D: score|pct_id|cov|members_desc; 3Di: structural_score|tm_score|lddt|bit_score_desc|evalue_asc"
         )
     )]
     pub sort: Option<String>,
@@ -643,6 +643,9 @@ pub struct EvaluateConstructParams {
     )]
     pub intent: Option<String>,
     #[serde(default)]
+    #[cfg_attr(feature = "schema", schemars(schema_with = "schema_expression_host"))]
+    pub host: Option<String>,
+    #[serde(default)]
     #[cfg_attr(feature = "schema", schemars(description = "Cols (2..=64)."))]
     pub max_active_cols: Option<usize>,
     #[serde(default)]
@@ -664,6 +667,14 @@ impl EvaluateConstructParams {
         &self,
     ) -> anyhow::Result<pvault_core::biophysics::ConstructCompartmentIntent> {
         pvault_query::service::catalog::parse_strict_compartment_intent(self.intent.as_deref())
+    }
+
+    /// Strictly resolves the requested expression host (defaulting to
+    /// [`pvault_core::biophysics::ExpressionHost::Auto`] when omitted/blank, and rejecting
+    /// unknown strings or aliases).
+    pub fn resolve_host(&self) -> anyhow::Result<pvault_core::biophysics::ExpressionHost> {
+        pvault_core::biophysics::ExpressionHost::parse_strict(self.host.as_deref())
+            .map_err(|e| anyhow::anyhow!("{e}"))
     }
 
     /// Resolves the multi-chain paralog pairing strategy (defaulting to greedy best-identity).
@@ -1024,6 +1035,15 @@ fn schema_compartment_intent(_gen: &mut schemars::SchemaGenerator) -> schemars::
         "type": "string",
         "enum": ["cytosolic", "secreted", "membrane"],
         "description": "Compartment."
+    })
+}
+
+#[cfg(feature = "schema")]
+fn schema_expression_host(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "type": "string",
+        "enum": ["auto", "e_coli", "mammalian", "insect", "yeast"],
+        "description": "Host."
     })
 }
 

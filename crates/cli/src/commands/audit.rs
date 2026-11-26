@@ -76,6 +76,7 @@ pub(super) fn build_cli_audit_report_and_json(
         cluster_selector: explicit_cid.map(ClusterSelector::ById),
         candidate_seqs: None,
         intent: args.intent.into(),
+        host: args.host.into(),
         pairing_strategy: args.pairing.into(),
         pass_mode: pvault_core::search::HomologSearchPassMode::TwoPassAdaptive,
         max_active_cols: args.max_active_cols,
@@ -374,9 +375,18 @@ pub(super) fn format_audit_construct_text(
         None if n_chains > 1 => format!("{n_chains}-Chain Complex in {}", args.vault.display()),
         None => format!("De Novo in {}", args.vault.display()),
     };
+    let host_suffix = if report.host == pvault_core::biophysics::ExpressionHost::Auto {
+        String::new()
+    } else {
+        format!(
+            " | Host: {} ({})",
+            report.host.display_label(),
+            report.intent.as_str()
+        )
+    };
     let _ = writeln!(
         out,
-        "Pre-Flight Construct Audit ({scope_label}): {status} [errors={}, warnings={}, info={}, passed={}, skipped={}]",
+        "Pre-Flight Construct Audit ({scope_label}): {status}{host_suffix} [errors={}, warnings={}, info={}, passed={}, skipped={}]",
         report.error_count,
         report.warning_count,
         report.info_count,
@@ -1050,6 +1060,7 @@ mod tests {
             construct_seq: None,
             fasta: None,
             intent: crate::CliCompartmentIntent::Cytosolic,
+            host: crate::CliExpressionHost::Auto,
             pairing: crate::CliPairingStrategy::Greedy,
             batch_fasta: None,
             dms_window: None,

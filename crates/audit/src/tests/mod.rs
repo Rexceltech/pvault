@@ -13,6 +13,7 @@ mod pass1_engine_ssot;
 mod pass2_normalized_wire;
 mod pr3_retirement_and_cofactors;
 mod preflight_and_dto;
+mod rm144_expression_host;
 mod rm145_mpnn_wave2;
 mod tag_frame_ssot;
 mod wave0_adts;

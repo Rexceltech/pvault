@@ -4,8 +4,9 @@
 use crate::diagnostics::AuditDiagnosticCode;
 use pvault_core::biophysics::{
     CleavageMatureProfileDto, ConstructCompartmentIntent, ConstructDiagnosticCategory,
-    ConstructDiagnosticSeverity, ConstructPreFlightStatus, InterDomainLinkerAuditDto,
-    IsoelectricBufferAuditDto, SolubleCoreCropDto, TerminalBoundaryCapAuditDto,
+    ConstructDiagnosticSeverity, ConstructPreFlightStatus, EffectiveExpressionHost, ExpressionHost,
+    InterDomainLinkerAuditDto, IsoelectricBufferAuditDto, SolubleCoreCropDto,
+    TerminalBoundaryCapAuditDto,
 };
 use pvault_core::search::HomologSearchPassMode;
 use pvault_core::types::{
@@ -1300,6 +1301,8 @@ pub struct ConstructAuditReportDto {
     pub skipped_count: usize,
     pub pass_count: usize,
     pub intent: ConstructCompartmentIntent,
+    #[serde(default)]
+    pub host: ExpressionHost,
     pub novelty_status: ConstructNoveltyStatus,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub paired_species_count: usize,
@@ -1383,6 +1386,66 @@ impl ConstructAuditReportDto {
 /// Alias preserving type-name ergonomics inside [`pvault_query::service::ColabFoldArchiveBundle`].
 pub type ComplexViabilityReportDto = ConstructAuditReportDto;
 
+/// Cohesive stack-only `Copy` expression and audit policy context derived once from
+/// [`ConstructAuditQuery`] (`RM-144`, `INV-HOST-1`, `INV-HOST-2`).
+///
+/// Guarantees by construction that `effective_host == host.resolve_effective(intent)` across
+/// all diagnostic, DTO gating, wire normalization, and multimer stages.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct AuditPolicyContext {
+    pub intent: ConstructCompartmentIntent,
+    pub host: ExpressionHost,
+    pub effective_host: EffectiveExpressionHost,
+    pub include_rescue: bool,
+    pub include_epistasis: bool,
+}
+
+impl AuditPolicyContext {
+    /// Constructs a policy context deriving `effective_host` deterministically from `(host, intent)`.
+    #[inline]
+    #[must_use]
+    pub const fn new(
+        intent: ConstructCompartmentIntent,
+        host: ExpressionHost,
+        include_rescue: bool,
+        include_epistasis: bool,
+    ) -> Self {
+        Self {
+            intent,
+            host,
+            effective_host: host.resolve_effective(intent),
+            include_rescue,
+            include_epistasis,
+        }
+    }
+
+    /// Shorthand for default `Auto` host with rescue and epistasis disabled.
+    #[inline]
+    #[must_use]
+    pub const fn for_intent(intent: ConstructCompartmentIntent) -> Self {
+        Self::new(intent, ExpressionHost::Auto, false, false)
+    }
+
+    /// Derives an [`AuditPolicyContext`] directly from a [`ConstructAuditQuery`].
+    #[inline]
+    #[must_use]
+    pub const fn from_query(query: &ConstructAuditQuery<'_>) -> Self {
+        Self::new(
+            query.intent,
+            query.host,
+            query.include_rescue,
+            query.include_epistasis,
+        )
+    }
+
+    /// Returns `true` iff the Hebditch et al. (2017) *E. coli* `Protein-Sol` model applies.
+    #[inline]
+    #[must_use]
+    pub const fn runs_ecoli_protein_sol(self) -> bool {
+        self.effective_host.runs_ecoli_protein_sol(self.intent)
+    }
+}
+
 /// Cohesive domain query specification for [`pvault_query::service::VaultService::audit_construct`].
 #[derive(Clone, Debug)]
 pub struct ConstructAuditQuery<'a> {
@@ -1391,6 +1454,7 @@ pub struct ConstructAuditQuery<'a> {
     pub cluster_selector: Option<ClusterSelector<'a>>,
     pub candidate_seqs: Option<&'a RoaringBitmap>,
     pub intent: ConstructCompartmentIntent,
+    pub host: ExpressionHost,
     pub pairing_strategy: ParalogPairingStrategy,
     pub pass_mode: HomologSearchPassMode,
     pub max_active_cols: usize,
@@ -1420,6 +1484,7 @@ impl<'a> ConstructAuditQuery<'a> {
             cluster_selector: None,
             candidate_seqs: None,
             intent: ConstructCompartmentIntent::Cytosolic,
+            host: ExpressionHost::Auto,
             pairing_strategy: ParalogPairingStrategy::BestIdentity,
             pass_mode: HomologSearchPassMode::TwoPassAdaptive,
             max_active_cols: Self::DEFAULT_MAX_ACTIVE_COLS,
@@ -1432,6 +1497,21 @@ impl<'a> ConstructAuditQuery<'a> {
             batch_construct_seqs: None,
             dms_span: None,
         }
+    }
+
+    /// Sets the target expression host (`Auto`, `EColi`, `Mammalian`, `Insect`, `Yeast`).
+    #[inline]
+    #[must_use]
+    pub const fn with_host(mut self, host: ExpressionHost) -> Self {
+        self.host = host;
+        self
+    }
+
+    /// Returns the derived [`AuditPolicyContext`] for this query.
+    #[inline]
+    #[must_use]
+    pub const fn policy(&self) -> AuditPolicyContext {
+        AuditPolicyContext::from_query(self)
     }
 
     /// Attaches the canonical vault label for vault-aware remediation diagnostics.

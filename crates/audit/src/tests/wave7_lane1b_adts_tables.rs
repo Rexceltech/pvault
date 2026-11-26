@@ -36,16 +36,18 @@ fn parse_residues(seq: &str) -> Vec<Residue> {
         .collect()
 }
 
-fn wrap_report(
+fn wrap_report_with_host(
     chains: Vec<ChainViabilityDto>,
     diagnostics: Vec<ConstructDiagnosticItemDto>,
     shared_pdb_assemblies: Vec<SharedPdbAssemblyDto>,
     compartment_conflict: bool,
+    host: pvault_core::biophysics::ExpressionHost,
 ) -> ConstructAuditReportDto {
     let (issues, checks) = crate::fasta_input::partition_raw_diagnostics(diagnostics);
     let mut report = ConstructAuditReportDto {
         vault: Some("test.pvault".to_owned()),
         intent: ConstructCompartmentIntent::Cytosolic,
+        host,
         chains,
         issues,
         checks,
@@ -56,6 +58,21 @@ fn wrap_report(
     };
     crate::fasta_input::recompute_normalized_report_counts_and_sort(&mut report);
     report
+}
+
+fn wrap_report(
+    chains: Vec<ChainViabilityDto>,
+    diagnostics: Vec<ConstructDiagnosticItemDto>,
+    shared_pdb_assemblies: Vec<SharedPdbAssemblyDto>,
+    compartment_conflict: bool,
+) -> ConstructAuditReportDto {
+    wrap_report_with_host(
+        chains,
+        diagnostics,
+        shared_pdb_assemblies,
+        compartment_conflict,
+        pvault_core::biophysics::ExpressionHost::Auto,
+    )
 }
 
 /// Req 1: Pure `SignalPeptide` constructs (GPX4-like cytosolic) never emit
@@ -132,6 +149,7 @@ fn lane1b_req1_tag_cassette_outcome_separates_signal_peptide_from_affinity_tags(
 
     // 3. SignalPeptide + retained C-term HisTag + Signal peptidase I -> RETAINED_AFFINITY_TAG_DETECTED citing ONLY HisTag
     let mut sp_plus_his = sec_sp;
+    sp_plus_his.protein_sol_score = None;
     let end_u16 = u16::try_from(gpx4_like.len()).expect("len u16");
     sp_plus_his
         .cleavage_profile
@@ -159,7 +177,8 @@ fn lane1b_req1_tag_cassette_outcome_separates_signal_peptide_from_affinity_tags(
         "RETAINED_AFFINITY_TAG_DETECTED must list only synthetic tags, not Signal peptide: {}",
         retained.message
     );
-    let report_his = wrap_report(vec![sp_plus_his], diags_his, Vec::new(), false);
+    let mut report_his = wrap_report(vec![sp_plus_his], diags_his, Vec::new(), false);
+    report_his.intent = ConstructCompartmentIntent::Secreted;
     assert!(check_report_coherence(&report_his).is_empty());
 }
 
@@ -413,113 +432,94 @@ fn lane1b_req3_non_hydrophobic_linker_classes_pass() {
 }
 
 /// Req 4: Single-source N-degron prose eliminates the `HRV-3C` contradiction and forbids 1-aa
-/// `G/S/A` spacers on `P1' = Pro` (requiring 2-aa `Gly-Ser` `ENLYFQ|GS` or `Met-Ala-Ala`).
+/// `G/S/A` spacers on `P1' = Pro` (requiring 2-aa `Gly-Ser` `ENLYFQ|GS` or `Met-Ala-Ala`) under
+/// eukaryotic hosts (`Mammalian`).
 #[test]
 fn lane1b_req4_single_source_ndegron_prose_eliminates_p1_pro_and_hrv3c_contradictions() {
-    // 1. Uninitiated P*50 (P1'=Pro, missing_met)
+    use pvault_core::biophysics::ExpressionHost;
+    let eval_host = |ch: &ChainViabilityDto, host: ExpressionHost| {
+        super::fixtures::build_test_chain_diagnostics_with_motifs_and_host(
+            ch,
+            ConstructCompartmentIntent::Cytosolic,
+            host,
+            false,
+            &[],
+            &[],
+            &[],
+        )
+    };
+    let wrap_mam = |ch: ChainViabilityDto, diags: Vec<ConstructDiagnosticItemDto>| {
+        wrap_report_with_host(
+            vec![ch],
+            diags,
+            Vec::new(),
+            false,
+            ExpressionHost::Mammalian,
+        )
+    };
+    // 1. Uninitiated P*50 (P1'=Pro, missing_met) under Mammalian (eukaryotic GID4 Pro/N-degron)
     let p50 = parse_residues(&"P".repeat(50));
-    let ch_p50 = make_minimal_chain_dto(&p50);
-    let diags_p50 = build_test_chain_diagnostics(
-        &ch_p50,
-        ConstructCompartmentIntent::Cytosolic,
-        false,
-        &[],
-        &[],
-    );
+    let mut ch_p50 = make_minimal_chain_dto(&p50);
+    ch_p50.protein_sol_score = None;
+    let diags_p50 = eval_host(&ch_p50, ExpressionHost::Mammalian);
     let nd_p50 = diags_p50
         .iter()
         .find(|d| d.code == AuditDiagnosticCode::NDegronHalfLifeRisk)
-        .expect("P*50 must emit N_DEGRON_HALF_LIFE_RISK");
-    assert!(
-        nd_p50.message.contains("ENLYFQ|GS") && nd_p50.message.contains("Met-Ala-Ala"),
-        "P*50 message must recommend 2-aa GS / Met-Ala-Ala: {}",
-        nd_p50.message
-    );
-    assert!(
-        !nd_p50.message.contains("use TEV/HRV-3C"),
-        "P*50 message must never recommend HRV-3C: {}",
-        nd_p50.message
-    );
-    let rep_p50 = wrap_report(vec![ch_p50], diags_p50, Vec::new(), false);
-    assert!(
-        check_report_coherence(&rep_p50).is_empty(),
-        "Rule 7 coherence must pass on P*50: {:?}",
-        check_report_coherence(&rep_p50)
-    );
+        .expect("P*50 under Mammalian must emit N_DEGRON_HALF_LIFE_RISK");
+    assert!(nd_p50.message.contains("ENLYFQ|GS") && nd_p50.message.contains("Met-Ala-Ala"));
+    assert!(!nd_p50.message.contains("use TEV/HRV-3C"));
+    assert!(check_report_coherence(&wrap_mam(ch_p50.clone(), diags_p50)).is_empty());
 
-    // 2. Cleaved P1'=Pro (e.g., SUMO/Ulp1 flush exposing N-terminal Pro): must advise 2-aa Gly-Ser
-    //    spacer (`ENLYFQ|GS`), NEVER a 1-aa `G/S/A` spacer (which leaves P2'=Pro GID4 degron).
+    // 2. Cleaved P1'=Pro under Mammalian: requires 2-aa Gly-Ser spacer, never 1-aa G/S/A spacer
     let pro_cargo = parse_residues("PDEKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDQLS");
     let mut ch_cpro = make_minimal_chain_dto(&pro_cargo);
+    ch_cpro.protein_sol_score = None;
     ch_cpro.cleavage_profile.as_mut().expect("cp").cleavage_pos =
         pvault_core::types::ConstructPos1::new(10);
     ch_cpro.cleavage_profile.as_mut().expect("cp").protease_site = Some("SUMO/Ulp1".to_owned());
-    assert_eq!(ch_cpro.cp().neo_n_terminus, 'P');
-    let diags_cpro = build_test_chain_diagnostics(
-        &ch_cpro,
-        ConstructCompartmentIntent::Cytosolic,
-        false,
-        &[],
-        &[],
-    );
+    let diags_cpro = eval_host(&ch_cpro, ExpressionHost::Mammalian);
     let nd_cpro = diags_cpro
         .iter()
         .find(|d| d.code == AuditDiagnosticCode::NDegronHalfLifeRisk)
-        .expect("Cleaved P1'=Pro must emit N_DEGRON_HALF_LIFE_RISK");
+        .expect("Cleaved P1'=Pro under Mammalian must emit N_DEGRON_HALF_LIFE_RISK");
     let rem_cpro = nd_cpro.remediation.as_deref().unwrap_or("");
-    assert!(
-        rem_cpro.contains("2-aa Gly-Ser spacer") && rem_cpro.contains("ENLYFQ|GS"),
-        "Cleaved P1'=Pro remediation must require 2-aa Gly-Ser spacer: {rem_cpro}"
-    );
-    assert!(
-        !rem_cpro.contains("Insert a stabilizing Gly, Ser, or Ala spacer"),
-        "Cleaved P1'=Pro remediation must NOT suggest 1-aa G/S/A spacer: {rem_cpro}"
-    );
-    let rep_cpro = wrap_report(vec![ch_cpro], diags_cpro, Vec::new(), false);
-    assert!(check_report_coherence(&rep_cpro).is_empty());
+    assert!(rem_cpro.contains("2-aa Gly-Ser spacer") && rem_cpro.contains("ENLYFQ|GS"));
+    assert!(!rem_cpro.contains("Insert a stabilizing Gly, Ser, or Ala spacer"));
+    assert!(check_report_coherence(&wrap_mam(ch_cpro, diags_cpro)).is_empty());
 
-    // 3. Real HRV-3C cleavage (LEVLFQ|GP -> P2'=Pro Gly-Pro scar) must advise TEV / avoid HRV-3C cleanly
+    // 3. Real HRV-3C cleavage (LEVLFQ|GP -> P2'=Pro) under Mammalian advises TEV / avoid HRV-3C
     let hrv3c_seq =
         parse_residues("MGSSHHHHHHSSGLEVLFQGPDEKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDQLS");
-    let ch_hrv = make_minimal_chain_dto(&hrv3c_seq);
-    assert!(ch_hrv.cp().cleavage_pos.is_some());
-    let diags_hrv = build_test_chain_diagnostics(
-        &ch_hrv,
-        ConstructCompartmentIntent::Cytosolic,
-        false,
-        &[],
-        &[],
-    );
+    let mut ch_hrv = make_minimal_chain_dto(&hrv3c_seq);
+    ch_hrv.protein_sol_score = None;
+    let diags_hrv = eval_host(&ch_hrv, ExpressionHost::Mammalian);
     let nd_hrv = diags_hrv
         .iter()
         .find(|d| d.code == AuditDiagnosticCode::NDegronHalfLifeRisk)
-        .expect("HRV-3C LEVLFQ|GP must emit N_DEGRON_HALF_LIFE_RISK for P2'=Pro");
+        .expect("HRV-3C LEVLFQ|GP under Mammalian must emit N_DEGRON_HALF_LIFE_RISK");
     assert!(
         nd_hrv
             .remediation
             .as_deref()
             .is_some_and(|r| r.contains("TEV") && r.contains("avoid HRV-3C"))
     );
-    assert!(
-        check_report_coherence(&wrap_report(vec![ch_hrv], diags_hrv, Vec::new(), false)).is_empty()
-    );
+    assert!(check_report_coherence(&wrap_mam(ch_hrv.clone(), diags_hrv)).is_empty());
 
-    // 4. Uninitiated Arg-starting insert (R*50) must also pass Rule 7 with zero HRV-3C contradiction
+    // 4. E. coli abstains from eukaryotic-only GID4 Pro/N-degron on both P*50 and HRV-3C scar
+    for ch in [&ch_p50, &ch_hrv] {
+        assert!(
+            !eval_host(ch, ExpressionHost::EColi)
+                .iter()
+                .any(|d| d.code == AuditDiagnosticCode::NDegronHalfLifeRisk)
+        );
+    }
+
+    // 5. Uninitiated Arg-starting insert (R*50) must also pass Rule 7 with zero HRV-3C contradiction
     let r50 = parse_residues(&"R".repeat(50));
     let ch_r50 = make_minimal_chain_dto(&r50);
-    let diags_r50 = build_test_chain_diagnostics(
-        &ch_r50,
-        ConstructCompartmentIntent::Cytosolic,
-        false,
-        &[],
-        &[],
-    );
+    let diags_r50 = eval_host(&ch_r50, ExpressionHost::Auto);
     let rep_r50 = wrap_report(vec![ch_r50], diags_r50, Vec::new(), false);
-    assert!(
-        check_report_coherence(&rep_r50).is_empty(),
-        "Rule 7 coherence must pass on R*50: {:?}",
-        check_report_coherence(&rep_r50)
-    );
+    assert!(check_report_coherence(&rep_r50).is_empty());
 }
 
 fn make_test_shared_assembly(pdb_id: &str, mappings: &[(u32, u8)]) -> SharedPdbAssemblyDto {
@@ -838,7 +838,12 @@ fn lane1b_req6_multimer_low_net_charge_cross_ref_reconciliation() {
         chain: &ch_pep,
         vault_name: None,
         execution_mode: crate::chain_eval::ChainAuditExecutionMode::FullProtein,
-        intent: ConstructCompartmentIntent::Cytosolic,
+        policy: crate::AuditPolicyContext::new(
+            ConstructCompartmentIntent::Cytosolic,
+            pvault_core::biophysics::ExpressionHost::Auto,
+            false,
+            false,
+        ),
         stoichiometry: ComplexStoichiometryKind::Heteromer,
         ortholog_ctx: crate::diagnostics::OrthologComplexContext::Heteromer {
             top_in_paired_species: false,

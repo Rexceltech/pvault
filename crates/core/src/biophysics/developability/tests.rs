@@ -2026,3 +2026,123 @@ fn rw8_attached_solubility_enhancer_ssot_covers_all_nine_enhancers_and_excludes_
         None
     );
 }
+
+#[test]
+fn rm144_expression_host_niche_parse_and_resolution_matrix() {
+    use ConstructCompartmentIntent::{Cytosolic, Membrane, Secreted};
+    use EffectiveExpressionHost as Eff;
+    use ExpressionHost as Host;
+
+    assert_eq!(std::mem::size_of::<ExpressionHost>(), 1);
+    assert_eq!(std::mem::size_of::<Option<ExpressionHost>>(), 1);
+    assert_eq!(std::mem::size_of::<EffectiveExpressionHost>(), 1);
+    assert_eq!(std::mem::size_of::<Option<EffectiveExpressionHost>>(), 1);
+
+    assert_eq!(ExpressionHost::parse_strict(None), Ok(ExpressionHost::Auto));
+    for (raw, expected) in [
+        ("auto", ExpressionHost::Auto),
+        ("AUTO", ExpressionHost::Auto),
+        (" e_coli ", ExpressionHost::EColi),
+        ("mammalian", ExpressionHost::Mammalian),
+        ("insect", ExpressionHost::Insect),
+        ("yeast", ExpressionHost::Yeast),
+    ] {
+        assert_eq!(ExpressionHost::parse_strict(Some(raw)), Ok(expected));
+        assert_eq!(expected.as_str(), raw.trim().to_ascii_lowercase());
+    }
+    for bad in [
+        "ecoli",
+        "e-coli",
+        "cho",
+        "sf9",
+        "periplasmic",
+        "yeast_pichia",
+    ] {
+        assert!(
+            ExpressionHost::parse_strict(Some(bad)).is_err(),
+            "invalid host token {bad:?} must fail closed"
+        );
+    }
+
+    // Verify complete 5x3 (ExpressionHost x ConstructCompartmentIntent) resolution matrix
+    for host in [
+        Host::Auto,
+        Host::EColi,
+        Host::Mammalian,
+        Host::Insect,
+        Host::Yeast,
+    ] {
+        for intent in [Cytosolic, Secreted, Membrane] {
+            let eff = host.resolve_effective(intent);
+            let expected = match (host, intent) {
+                (Host::Auto, Cytosolic) | (Host::EColi, _) => Eff::EColi,
+                (Host::Auto, Secreted) | (Host::Mammalian, _) => Eff::Mammalian,
+                (Host::Auto, Membrane) => Eff::Unspecified,
+                (Host::Insect, _) => Eff::Insect,
+                (Host::Yeast, _) => Eff::Yeast,
+            };
+            assert_eq!(eff, expected, "resolve_effective({host:?}, {intent:?})");
+            assert_eq!(
+                eff.runs_ecoli_protein_sol(intent),
+                intent == Cytosolic && eff == Eff::EColi
+            );
+            assert_eq!(eff.has_eukaryotic_er_ost(), eff != Eff::EColi);
+        }
+    }
+}
+
+#[test]
+fn rm144_ndegron_host_conditioned_helpers() {
+    use super::super::n_degron::{NDegronAuditDto, NDegronPathway, evaluate_n_degron_audit};
+
+    // Pro/N-degron (GID4) is eukaryotic-only -> EColi treats as stable, Mammalian treats as risk.
+    let pro_seq = parse_seq("PAAAAAAAAAAAAAAA");
+    let nd_pro: NDegronAuditDto = evaluate_n_degron_audit(&pro_seq);
+    assert_eq!(
+        nd_pro.eukaryotic_direct.pathway,
+        NDegronPathway::EukGid4Proline
+    );
+    assert!(!nd_pro.is_direct_destabilizing_for_host(EffectiveExpressionHost::EColi));
+    assert!(nd_pro.is_direct_destabilizing_for_host(EffectiveExpressionHost::Mammalian));
+    assert_eq!(
+        nd_pro.compact_summary_token_for_host(EffectiveExpressionHost::EColi),
+        "P:stable"
+    );
+    assert_eq!(
+        nd_pro.compact_summary_token_for_host(EffectiveExpressionHost::Mammalian),
+        "P:destabilizing"
+    );
+    assert_eq!(
+        nd_pro.compact_summary_token_for_host(EffectiveExpressionHost::Unspecified),
+        "P:destabilizing_euk"
+    );
+
+    // Arg/N-degron secondary Asp is eukaryotic ATE1-only; Phe is conserved ClpS + UBR.
+    let asp_seq = parse_seq("DAAAAAAAAAAAAAAA");
+    let nd_asp = evaluate_n_degron_audit(&asp_seq);
+    assert!(!nd_asp.is_direct_destabilizing_for_host(EffectiveExpressionHost::EColi));
+    assert!(nd_asp.is_direct_destabilizing_for_host(EffectiveExpressionHost::Yeast));
+    assert_eq!(
+        nd_asp.compact_summary_token_for_host(EffectiveExpressionHost::EColi),
+        "D:stable"
+    );
+
+    let phe_seq = parse_seq("FAAAAAAAAAAAAAAA");
+    let nd_phe = evaluate_n_degron_audit(&phe_seq);
+    assert!(nd_phe.is_direct_destabilizing_for_host(EffectiveExpressionHost::EColi));
+    assert!(nd_phe.is_direct_destabilizing_for_host(EffectiveExpressionHost::Mammalian));
+    let rem_ecoli = nd_phe
+        .format_cleaved_neo_nterm_remediation_for_host(Some("TEV"), EffectiveExpressionHost::EColi);
+    assert!(rem_ecoli.contains("ClpS") && !rem_ecoli.contains("GID4"));
+    let rem_mam = nd_phe.format_cleaved_neo_nterm_remediation_for_host(
+        Some("TEV"),
+        EffectiveExpressionHost::Mammalian,
+    );
+    assert!(rem_mam.contains("GID4") && !rem_mam.contains("ClpS"));
+    let uninit_ecoli =
+        nd_phe.format_uninitiated_risk_message_for_host(EffectiveExpressionHost::EColi);
+    assert!(uninit_ecoli.contains("E. coli") && !uninit_ecoli.contains("Eukaryotic"));
+    let non_cleaved_mam =
+        nd_pro.format_non_cleaved_remediation_for_host(EffectiveExpressionHost::Mammalian);
+    assert!(non_cleaved_mam.is_some_and(|s| s.contains("ENLYFQ|GS") && !s.contains("ClpS")));
+}
