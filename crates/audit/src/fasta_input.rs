@@ -174,7 +174,319 @@ fn is_pasted_accession_input(trimmed: &str) -> bool {
         || is_underscore_identifier_token(bare)
 }
 
-fn is_non_sequence_prose(trimmed: &str) -> bool {
+#[inline]
+fn parse_positive_decimal_index(tok: &str) -> Option<u32> {
+    let bytes = tok.as_bytes();
+    if bytes.is_empty() || bytes.len() > 6 || !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    tok.parse::<u32>().ok().filter(|&v| v >= 1)
+}
+
+#[inline]
+fn is_step10_ruler_line(tokens: &[&str]) -> bool {
+    if tokens.is_empty() {
+        return false;
+    }
+    let mut prev: Option<u32> = None;
+    for &tok in tokens {
+        let Some(val) = parse_positive_decimal_index(tok) else {
+            return false;
+        };
+        if let Some(p) = prev {
+            if val != p.saturating_add(10) {
+                return false;
+            }
+        } else if val % 10 != 0 {
+            return false;
+        }
+        prev = Some(val);
+    }
+    true
+}
+
+#[inline]
+fn token_has_only_iupac_or_gap_letters(tok: &str) -> bool {
+    !tok.is_empty()
+        && tok
+            .bytes()
+            .all(|b| matches!(b, b'-' | b'.' | b'*') || Residue::from_ascii(b).is_some())
+        && tok.bytes().any(|b| Residue::from_ascii(b).is_some())
+}
+
+#[inline]
+fn body_tokens_form_uniform_block(body_tokens: &[&str]) -> bool {
+    match body_tokens {
+        [] => false,
+        [single] => single.len() >= 10,
+        [first, rest @ ..] => {
+            let width = first.len();
+            if width < 5 {
+                return false;
+            }
+            let Some((last, middle)) = rest.split_last() else {
+                return false;
+            };
+            middle.iter().all(|t| t.len() == width) && (1..=width).contains(&last.len())
+        }
+    }
+}
+
+#[inline]
+fn body_tokens_are_ten_aa_blocks(body_tokens: &[&str]) -> bool {
+    if body_tokens.len() < 2 {
+        return false;
+    }
+    let Some((last, leading)) = body_tokens.split_last() else {
+        return false;
+    };
+    leading.iter().all(|t| t.len() == 10) && (1..=10).contains(&last.len())
+}
+
+enum ParsedNumberedLine<'a> {
+    Ruler {
+        token_count: usize,
+    },
+    Sequence {
+        lead_idx: Option<u32>,
+        trail_idx: Option<u32>,
+        body_tokens: Vec<&'a str>,
+        all_tokens: Vec<&'a str>,
+        body_aa_count: usize,
+        has_interior_digit_tok: bool,
+        body_uniform_block: bool,
+    },
+}
+
+fn classify_numbered_line(line: &str) -> Option<ParsedNumberedLine<'_>> {
+    let tokens: Vec<&str> = line.split_ascii_whitespace().collect();
+    if tokens.is_empty() {
+        return None;
+    }
+    if is_step10_ruler_line(&tokens) {
+        return Some(ParsedNumberedLine::Ruler {
+            token_count: tokens.len(),
+        });
+    }
+    let mut start = 0usize;
+    let mut end = tokens.len();
+    let lead_idx = if end >= 2 {
+        parse_positive_decimal_index(tokens[0]).inspect(|_| start = 1)
+    } else {
+        None
+    };
+    let trail_idx = if end.saturating_sub(start) >= 2 {
+        parse_positive_decimal_index(tokens[end - 1]).inspect(|_| end -= 1)
+    } else {
+        None
+    };
+    let body_tokens = tokens[start..end].to_vec();
+    let has_interior_digit_tok = body_tokens
+        .iter()
+        .any(|t| parse_positive_decimal_index(t).is_some());
+    let body_aa_count: usize = body_tokens
+        .iter()
+        .map(|t| {
+            t.bytes()
+                .filter(|&b| Residue::from_ascii(b).is_some())
+                .count()
+        })
+        .sum();
+    let body_uniform_block =
+        !has_interior_digit_tok && body_tokens_form_uniform_block(&body_tokens);
+    Some(ParsedNumberedLine::Sequence {
+        lead_idx,
+        trail_idx,
+        body_tokens,
+        all_tokens: tokens,
+        body_aa_count,
+        has_interior_digit_tok,
+        body_uniform_block,
+    })
+}
+
+fn validate_lead_indices(lines: &[ParsedNumberedLine<'_>]) -> bool {
+    let mut indexed: Vec<(u32, usize, bool, bool)> = Vec::new();
+    for ln in lines {
+        if let ParsedNumberedLine::Sequence {
+            lead_idx: Some(idx),
+            body_tokens,
+            body_aa_count,
+            has_interior_digit_tok,
+            body_uniform_block,
+            ..
+        } = ln
+        {
+            if *has_interior_digit_tok || *body_aa_count == 0 {
+                return false;
+            }
+            indexed.push((
+                *idx,
+                *body_aa_count,
+                *body_uniform_block,
+                body_tokens_are_ten_aa_blocks(body_tokens),
+            ));
+        }
+    }
+    match indexed.as_slice() {
+        [] => false,
+        [(idx, aa_cnt, _, is_ten_blocks)] => *is_ten_blocks || (*idx == 1 && *aa_cnt >= 10),
+        many => {
+            for (pos, &(idx, aa_cnt, uniform, _)) in many.iter().enumerate() {
+                let is_last = pos + 1 == many.len();
+                if !is_last && !uniform {
+                    return false;
+                }
+                if let Some(&(next_idx, _, _, _)) = many.get(pos + 1) {
+                    let Some(delta) = next_idx.checked_sub(idx) else {
+                        return false;
+                    };
+                    if usize::try_from(delta).ok() != Some(aa_cnt) {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+    }
+}
+
+fn validate_trail_indices(lines: &[ParsedNumberedLine<'_>]) -> bool {
+    let mut indexed: Vec<(u32, usize, bool, bool)> = Vec::new();
+    for ln in lines {
+        if let ParsedNumberedLine::Sequence {
+            trail_idx: Some(idx),
+            body_tokens,
+            body_aa_count,
+            has_interior_digit_tok,
+            body_uniform_block,
+            ..
+        } = ln
+        {
+            if *has_interior_digit_tok || *body_aa_count == 0 {
+                return false;
+            }
+            indexed.push((
+                *idx,
+                *body_aa_count,
+                *body_uniform_block,
+                body_tokens_are_ten_aa_blocks(body_tokens),
+            ));
+        }
+    }
+    match indexed.as_slice() {
+        [] => false,
+        [(idx, aa_cnt, _, is_ten_blocks)] => {
+            usize::try_from(*idx).ok() == Some(*aa_cnt) && (*is_ten_blocks || *aa_cnt >= 10)
+        }
+        many => {
+            for (pos, &(idx, aa_cnt, uniform, _)) in many.iter().enumerate() {
+                let is_last = pos + 1 == many.len();
+                if !is_last && !uniform {
+                    return false;
+                }
+                if pos > 0 {
+                    let prev_idx = many[pos - 1].0;
+                    let Some(delta) = idx.checked_sub(prev_idx) else {
+                        return false;
+                    };
+                    if usize::try_from(delta).ok() != Some(aa_cnt) {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+    }
+}
+
+/// Returns `true` iff `trimmed` is a clean `GenBank` / `UniProt` uniform-block sequence layout
+/// (uniform `>= 5`-aa pure-IUPAC blocks with optional validated boundary indices and/or step-10
+/// ruler lines), preventing lowercase 5-aa/10-aa blocks from triggering English prose rejection.
+fn is_clean_uniform_sequence_block_layout(trimmed: &str) -> bool {
+    let lines: Vec<ParsedNumberedLine<'_>> =
+        trimmed.lines().filter_map(classify_numbered_line).collect();
+    let seq_lines: Vec<&ParsedNumberedLine<'_>> = lines
+        .iter()
+        .filter(|l| matches!(l, ParsedNumberedLine::Sequence { .. }))
+        .collect();
+    if seq_lines.is_empty() {
+        return false;
+    }
+    let has_any_lead = seq_lines.iter().any(|l| {
+        matches!(
+            l,
+            ParsedNumberedLine::Sequence {
+                lead_idx: Some(_),
+                ..
+            }
+        )
+    });
+    let has_any_trail = seq_lines.iter().any(|l| {
+        matches!(
+            l,
+            ParsedNumberedLine::Sequence {
+                trail_idx: Some(_),
+                ..
+            }
+        )
+    });
+    if has_any_lead && !validate_lead_indices(&lines) {
+        return false;
+    }
+    if has_any_trail && !validate_trail_indices(&lines) {
+        return false;
+    }
+    let mut expected_width: Option<usize> = None;
+    for (idx, ln) in seq_lines.iter().enumerate() {
+        let ParsedNumberedLine::Sequence {
+            body_tokens,
+            has_interior_digit_tok,
+            ..
+        } = ln
+        else {
+            continue;
+        };
+        if *has_interior_digit_tok || body_tokens.is_empty() {
+            return false;
+        }
+        if !body_tokens
+            .iter()
+            .all(|t| token_has_only_iupac_or_gap_letters(t))
+        {
+            return false;
+        }
+        let is_last_line = idx + 1 == seq_lines.len();
+        if body_tokens.len() >= 2 {
+            let w = body_tokens[0].len();
+            if w < 5 {
+                return false;
+            }
+            if let Some(exp) = expected_width {
+                if w != exp {
+                    return false;
+                }
+            } else {
+                expected_width = Some(w);
+            }
+            for (ti, tok) in body_tokens.iter().enumerate() {
+                let is_very_last = is_last_line && ti + 1 == body_tokens.len();
+                if is_very_last {
+                    if !(1..=w).contains(&tok.len()) {
+                        return false;
+                    }
+                } else if tok.len() != w {
+                    return false;
+                }
+            }
+        } else if !is_last_line && body_tokens[0].len() < 10 {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_non_sequence_prose(trimmed: &str, syntax: Option<AuditInputSyntax>) -> bool {
     let mut non_ws = 0usize;
     let mut punct_chars = 0usize;
     let mut non_iupac_non_digit = 0usize;
@@ -214,6 +526,20 @@ fn is_non_sequence_prose(trimmed: &str) -> bool {
     }
     if canonical_20 == 0 && non_iupac_non_digit > 0 {
         return true;
+    }
+    // Line-aware FASTA wrap guard (`INV-7`): single-token-per-line wrapped FASTA records
+    // (including lowercase extended-IUPAC `u`/`o`/`x`/`b`/`z`/`j`, short-wrapped lines, or
+    // soft-masked titlecase lines) are valid wrapped sequences rather than multi-word prose.
+    if syntax == Some(AuditInputSyntax::Fasta)
+        && trimmed
+            .lines()
+            .all(|line| line.split_ascii_whitespace().count() <= 1)
+    {
+        return false;
+    }
+    // Valid uniform >= 5-aa / 10-aa GenBank or UniProt numbered blocks are sequences, not prose.
+    if is_clean_uniform_sequence_block_layout(trimmed) {
+        return false;
     }
     // Multi-word lowercase English prose vs. clean fixed-width lowercase GenBank/UniProt sequence blocks.
     let mut alpha_words = 0usize;
@@ -257,7 +583,10 @@ fn is_non_sequence_prose(trimmed: &str) -> bool {
         && (has_titlecase || has_short_nonfinal_lower || has_non_canon_lower_word)
 }
 
-fn classify_invalid_sequence_input(raw_seq: &str) -> Option<RawInputRejectionKind> {
+fn classify_invalid_sequence_input(
+    raw_seq: &str,
+    syntax: Option<AuditInputSyntax>,
+) -> Option<RawInputRejectionKind> {
     let trimmed = raw_seq.trim();
     if trimmed.is_empty() {
         return None;
@@ -265,7 +594,7 @@ fn classify_invalid_sequence_input(raw_seq: &str) -> Option<RawInputRejectionKin
     if is_pasted_accession_input(trimmed) {
         return Some(RawInputRejectionKind::PastedAccession);
     }
-    if is_non_sequence_prose(trimmed) {
+    if is_non_sequence_prose(trimmed, syntax) {
         return Some(RawInputRejectionKind::NonSequenceProse);
     }
     None
@@ -439,6 +768,9 @@ fn extract_raw_audit_records(trimmed: &str) -> Vec<RawAuditChainRecord> {
                 };
                 cur_hdr = Some((clean, full_raw));
             } else {
+                if !cur_seq.is_empty() {
+                    cur_seq.push('\n');
+                }
                 cur_seq.push_str(line);
             }
         }
@@ -450,7 +782,7 @@ fn extract_raw_audit_records(trimmed: &str) -> Vec<RawAuditChainRecord> {
                 raw_seq: cur_seq,
             });
         }
-    } else if classify_invalid_sequence_input(trimmed).is_some()
+    } else if classify_invalid_sequence_input(trimmed, None).is_some()
         || !trimmed.bytes().any(|b| b.is_ascii_alphabetic())
     {
         // SYN-6: Reject whole-input prose/accessions or all-punctuation/non-alphabetic strings
@@ -482,6 +814,7 @@ const MIN_CANONICAL_RESIDUES_WHEN_AMBIGUOUS: usize = 15;
 
 struct ParsedChainAnomalyStats {
     invalid_chars: usize,
+    formatting_line_number_tokens: usize,
     fasta_colon_chars: usize,
     gap_chars: usize,
     internal_stop_count: usize,
@@ -498,6 +831,7 @@ impl ParsedChainAnomalyStats {
     fn new() -> Self {
         Self {
             invalid_chars: 0,
+            formatting_line_number_tokens: 0,
             fasta_colon_chars: 0,
             gap_chars: 0,
             internal_stop_count: 0,
@@ -782,6 +1116,18 @@ fn append_parsed_chain_formatting_anomalies(
             )
             .with_remediation("Remove digits or non-IUPAC formatting artifacts."),
         );
+    } else if stats.formatting_line_number_tokens > 0 {
+        issues.push(AuditIssueDto::for_chain(
+            chain_id_1based,
+            AuditIssueSeverity::Info,
+            ConstructDiagnosticCategory::InputValidation,
+            None,
+            AuditDiagnosticCode::NonIupacCharactersStripped,
+            format!(
+                "Stripped {} GenBank/UniProt sequence-numbering token(s) from chain '{hdr}' prior to construct evaluation.",
+                stats.formatting_line_number_tokens
+            ),
+        ));
     }
 }
 
@@ -819,23 +1165,14 @@ fn push_invalid_sequence_input_issue(
     );
 }
 
-fn parse_single_audit_chain_record(
-    raw_record_idx: usize,
-    chain_id_1based: u32,
-    record: &RawAuditChainRecord,
-    issues: &mut Vec<AuditIssueDto>,
-) -> Option<Vec<Residue>> {
-    let hdr = record.header.as_str();
-    let raw_seq = record.raw_seq.as_str();
-    if let Some(rejection) = classify_invalid_sequence_input(raw_seq) {
-        push_invalid_sequence_input_issue(raw_record_idx, raw_seq, rejection, issues);
-        return None;
-    }
-    let mut residues = Vec::with_capacity(raw_seq.len());
-    let mut stats = ParsedChainAnomalyStats::new();
-    let mut pending_stops = 0usize;
-    let mut pending_stop_pos1 = 1u16;
-    for ch in raw_seq.chars() {
+fn parse_token_chars_into_residues(
+    token: &str,
+    syntax: AuditInputSyntax,
+    residues: &mut Vec<Residue>,
+    stats: &mut ParsedChainAnomalyStats,
+    pending_stops: &mut (usize, u16),
+) {
+    for ch in token.chars() {
         if ch.is_ascii_whitespace() {
             continue;
         }
@@ -849,21 +1186,21 @@ fn parse_single_audit_chain_record(
             continue;
         }
         if b == b'*' {
-            if pending_stops == 0 {
-                pending_stop_pos1 = u16::try_from(residues.len() + 1).unwrap_or(u16::MAX);
+            if pending_stops.0 == 0 {
+                pending_stops.1 = u16::try_from(residues.len() + 1).unwrap_or(u16::MAX);
             }
-            pending_stops += 1;
+            pending_stops.0 += 1;
             continue;
         }
-        if record.syntax == AuditInputSyntax::Fasta && b == b':' {
+        if syntax == AuditInputSyntax::Fasta && b == b':' {
             stats.fasta_colon_chars += 1;
             continue;
         }
         let upper = b.to_ascii_uppercase();
         if let Some(res) = Residue::from_ascii(b) {
-            if pending_stops > 0 {
-                stats.record_internal_stops(pending_stops, pending_stop_pos1);
-                pending_stops = 0;
+            if pending_stops.0 > 0 {
+                stats.record_internal_stops(pending_stops.0, pending_stops.1);
+                pending_stops.0 = 0;
             }
             if res.as_u8() < 20 {
                 stats.canonical_20_count += 1;
@@ -875,6 +1212,80 @@ fn parse_single_audit_chain_record(
             residues.push(res);
         } else {
             stats.invalid_chars += 1;
+        }
+    }
+}
+
+fn parse_single_audit_chain_record(
+    raw_record_idx: usize,
+    chain_id_1based: u32,
+    record: &RawAuditChainRecord,
+    issues: &mut Vec<AuditIssueDto>,
+) -> Option<Vec<Residue>> {
+    let hdr = record.header.as_str();
+    let raw_seq = record.raw_seq.as_str();
+    if let Some(rejection) = classify_invalid_sequence_input(raw_seq, Some(record.syntax)) {
+        push_invalid_sequence_input_issue(raw_record_idx, raw_seq, rejection, issues);
+        return None;
+    }
+    let mut residues = Vec::with_capacity(raw_seq.len());
+    let mut stats = ParsedChainAnomalyStats::new();
+    let mut pending_stops = (0usize, 1u16);
+    let parsed_lines: Vec<ParsedNumberedLine<'_>> =
+        raw_seq.lines().filter_map(classify_numbered_line).collect();
+    let has_seq_lines = parsed_lines
+        .iter()
+        .any(|l| matches!(l, ParsedNumberedLine::Sequence { .. }));
+    let strip_leads = validate_lead_indices(&parsed_lines);
+    let strip_trails = validate_trail_indices(&parsed_lines);
+    for line in &parsed_lines {
+        match line {
+            ParsedNumberedLine::Ruler { token_count } => {
+                if has_seq_lines {
+                    stats.formatting_line_number_tokens += *token_count;
+                }
+            }
+            ParsedNumberedLine::Sequence {
+                lead_idx,
+                trail_idx,
+                body_tokens,
+                all_tokens,
+                ..
+            } => {
+                let use_lead = strip_leads && lead_idx.is_some();
+                let use_trail = strip_trails && trail_idx.is_some();
+                if use_lead || use_trail {
+                    let tokens_slice: &[&str] = if use_lead && use_trail {
+                        stats.formatting_line_number_tokens += 2;
+                        body_tokens.as_slice()
+                    } else if use_lead {
+                        stats.formatting_line_number_tokens += 1;
+                        &all_tokens[1..]
+                    } else {
+                        stats.formatting_line_number_tokens += 1;
+                        &all_tokens[..all_tokens.len() - 1]
+                    };
+                    for &tok in tokens_slice {
+                        parse_token_chars_into_residues(
+                            tok,
+                            record.syntax,
+                            &mut residues,
+                            &mut stats,
+                            &mut pending_stops,
+                        );
+                    }
+                } else {
+                    for &tok in all_tokens {
+                        parse_token_chars_into_residues(
+                            tok,
+                            record.syntax,
+                            &mut residues,
+                            &mut stats,
+                            &mut pending_stops,
+                        );
+                    }
+                }
+            }
         }
     }
     if residues.is_empty() {

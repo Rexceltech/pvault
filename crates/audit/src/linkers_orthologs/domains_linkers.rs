@@ -531,22 +531,120 @@ fn brick_slice_is_conserved(parent_slice: &[Residue], brick_seq: &[Residue]) -> 
     mapped * 5 >= min_len * 3 && conserved * 2 >= mapped
 }
 
+/// Compact 3-byte pre-DOMAK `.pdom` family summary preserved strictly prior to DOMAK 3D
+/// segmentation (`INV-D2-OUTER-MEMBRANE-BETA-BARREL-10`, `INV-1B-2`, `INV-W1B-COFACTOR-MOTIF-7`,
+/// `RW-3`, `RW-11`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PdomFamilySummary {
+    flags: u8,
+    v_set_count: u8,
+    c1_set_count: u8,
+}
+
+const _: () = assert!(core::mem::size_of::<PdomFamilySummary>() == 3);
+
+impl PdomFamilySummary {
+    const FLAG_OUTER_MEMBRANE_BETA_BARREL: u8 = 1 << 0;
+    const FLAG_IG_DOMAIN: u8 = 1 << 1;
+    const FLAG_NON_IG_DOMAIN: u8 = 1 << 2;
+    const FLAG_CYTOCHROME_C_DOMAIN: u8 = 1 << 3;
+
+    #[inline]
+    pub(crate) fn record_family_name(&mut self, fname: &str) {
+        let trimmed = fname.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if pvault_core::types::is_pfam_outer_membrane_beta_barrel(trimmed) {
+            self.flags |= Self::FLAG_OUTER_MEMBRANE_BETA_BARREL;
+        }
+        if is_ig_pfam_family_name(trimmed) {
+            self.flags |= Self::FLAG_IG_DOMAIN;
+            if is_ig_v_set_pfam_family_name(trimmed) {
+                self.v_set_count = self.v_set_count.saturating_add(1);
+            } else if is_ig_c1_set_pfam_family_name(trimmed) {
+                self.c1_set_count = self.c1_set_count.saturating_add(1);
+            }
+        } else {
+            self.flags |= Self::FLAG_NON_IG_DOMAIN;
+        }
+        if pvault_core::types::is_pfam_cytochrome_c_family(trimmed) {
+            self.flags |= Self::FLAG_CYTOCHROME_C_DOMAIN;
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn has_outer_membrane_beta_barrel(self) -> bool {
+        (self.flags & Self::FLAG_OUTER_MEMBRANE_BETA_BARREL) != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn has_ig_domain(self) -> bool {
+        (self.flags & Self::FLAG_IG_DOMAIN) != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn has_non_ig_domain(self) -> bool {
+        (self.flags & Self::FLAG_NON_IG_DOMAIN) != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn has_cytochrome_c_domain(self) -> bool {
+        (self.flags & Self::FLAG_CYTOCHROME_C_DOMAIN) != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn v_set_count(self) -> u8 {
+        self.v_set_count
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn c1_set_count(self) -> u8 {
+        self.c1_set_count
+    }
+
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) const fn from_ig_counts(
+        has_ig_domain: bool,
+        has_non_ig_domain: bool,
+        v_set_count: u8,
+        c1_set_count: u8,
+    ) -> Self {
+        let mut flags = 0u8;
+        if has_ig_domain || v_set_count > 0 || c1_set_count > 0 {
+            flags |= Self::FLAG_IG_DOMAIN;
+        }
+        if has_non_ig_domain {
+            flags |= Self::FLAG_NON_IG_DOMAIN;
+        }
+        Self {
+            flags,
+            v_set_count,
+            c1_set_count,
+        }
+    }
+}
+
 pub(crate) struct PreDomakPdomResult {
     pub(crate) spans: Vec<LabeledDomainSpan>,
     pub(crate) sea_spans: Vec<pvault_core::types::ConstructSpan1>,
     pub(crate) cofactors: Vec<&'static pvault_core::types::PfamObligateCofactor>,
-    pub(crate) has_outer_membrane_beta_barrel: bool,
-    pub(crate) has_ig_domain: bool,
-    pub(crate) has_cytochrome_c_domain: bool,
+    pub(crate) family_summary: PdomFamilySummary,
 }
 
 pub(crate) struct ChainDomainsAndLinkers {
     pub(crate) domains: Vec<ConstructDomainSpanDto>,
     pub(crate) pdom_sea_spans: Vec<pvault_core::types::ConstructSpan1>,
     pub(crate) pdom_cofactors: Vec<&'static pvault_core::types::PfamObligateCofactor>,
-    pub(crate) pdom_has_outer_membrane_beta_barrel: bool,
-    pub(crate) pdom_has_ig_domain: bool,
-    pub(crate) pdom_has_cytochrome_c_domain: bool,
+    pub(crate) pdom_summary: PdomFamilySummary,
     pub(crate) template_mutations: Vec<ConstructTemplateMutationDto>,
     pub(crate) inter_domain_linkers: Vec<InterDomainLinkerAuditDto>,
 }
@@ -898,15 +996,47 @@ fn is_pdom_sea_family_name(name: &str) -> bool {
 }
 
 #[inline]
+fn extract_parenthesized_token(trimmed: &str) -> Option<&str> {
+    let (_, inner) = trimmed.split_once('(')?;
+    inner.strip_suffix(')')
+}
+
+#[inline]
+fn matches_ig_v_set_token(tok: &str) -> bool {
+    let trimmed = tok.trim();
+    let base = pfam_base_token(trimmed);
+    base.eq_ignore_ascii_case("PF07686") || trimmed.eq_ignore_ascii_case("V-set")
+}
+
+#[inline]
+fn matches_ig_c1_set_token(tok: &str) -> bool {
+    let trimmed = tok.trim();
+    let base = pfam_base_token(trimmed);
+    base.eq_ignore_ascii_case("PF07654") || trimmed.eq_ignore_ascii_case("C1-set")
+}
+
+#[inline]
 fn matches_ig_pfam_token(tok: &str) -> bool {
     let trimmed = tok.trim();
     let base = pfam_base_token(trimmed);
-    base.eq_ignore_ascii_case("PF07686")
-        || base.eq_ignore_ascii_case("PF07654")
+    matches_ig_v_set_token(trimmed)
+        || matches_ig_c1_set_token(trimmed)
         || base.eq_ignore_ascii_case("PF00047")
-        || trimmed.eq_ignore_ascii_case("V-set")
-        || trimmed.eq_ignore_ascii_case("C1-set")
         || trimmed.eq_ignore_ascii_case("ig")
+}
+
+#[inline]
+fn is_ig_v_set_pfam_family_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    matches_ig_v_set_token(trimmed)
+        || extract_parenthesized_token(trimmed).is_some_and(matches_ig_v_set_token)
+}
+
+#[inline]
+fn is_ig_c1_set_pfam_family_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    matches_ig_c1_set_token(trimmed)
+        || extract_parenthesized_token(trimmed).is_some_and(matches_ig_c1_set_token)
 }
 
 /// Returns `true` iff `name` matches an authoritative Pfam immunoglobulin family accession
@@ -914,15 +1044,165 @@ fn matches_ig_pfam_token(tok: &str) -> bool {
 #[inline]
 pub(crate) fn is_ig_pfam_family_name(name: &str) -> bool {
     let trimmed = name.trim();
-    if matches_ig_pfam_token(trimmed) {
-        return true;
+    matches_ig_pfam_token(trimmed)
+        || extract_parenthesized_token(trimmed).is_some_and(matches_ig_pfam_token)
+}
+
+/// Compact 2-byte summary of strictly non-overlapping Lefranc et al. (2003) IMGT V-domain
+/// framework triads (`[c1..=y+2]`) detected across a polypeptide chain (`INV-1B-2`, `RW-3`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+struct ImgtVTriadSummary {
+    count: u8,
+    flags: u8,
+}
+
+impl ImgtVTriadSummary {
+    const FLAG_HEAVY_FR2: u8 = 1 << 0;
+    const FLAG_LIGHT_FR2: u8 = 1 << 1;
+    const FLAG_VHH_FR2: u8 = 1 << 2;
+    const FLAG_NON_VHH_TRIAD: u8 = 1 << 3;
+
+    #[inline]
+    const fn has_heavy_fr2(self) -> bool {
+        (self.flags & Self::FLAG_HEAVY_FR2) != 0
     }
-    if let Some((_, inner)) = trimmed.split_once('(')
-        && let Some(tok) = inner.strip_suffix(')')
-    {
-        return matches_ig_pfam_token(tok);
+
+    #[inline]
+    const fn has_light_fr2(self) -> bool {
+        (self.flags & Self::FLAG_LIGHT_FR2) != 0
     }
-    false
+
+    #[inline]
+    const fn has_vhh_fr2_hallmark(self) -> bool {
+        (self.flags & Self::FLAG_VHH_FR2) != 0
+    }
+
+    #[inline]
+    const fn all_triads_are_vhh(self) -> bool {
+        self.count > 0 && (self.flags & Self::FLAG_NON_VHH_TRIAD) == 0
+    }
+}
+
+/// Returns `true` iff `residues` at IMGT `Trp41` (`w`) carries the camelid VHH hydrophilic FR2
+/// hallmark tetrad (Vu et al. 1997; Muyldermans 2013, *Annu. Rev. Biochem.* 82:775–797):
+/// `IMGT42 (w+1) in {F, Y}`, `IMGT49 (w+8) in {E, Q}`, `IMGT50 (w+9) in {R, C}`, and
+/// `IMGT52 (w+11) != W` (`>= 3/4` matches including `IMGT50 in {R, C}`).
+#[inline]
+fn matches_vhh_fr2_hallmark_tetrad(residues: &[Residue], w: usize) -> bool {
+    if w + 11 >= residues.len() || !matches_imgt_heavy_fr2_trp41(residues, w) {
+        return false;
+    }
+    let pos42 = matches!(residues[w + 1], Residue::F | Residue::Y);
+    let pos49 = matches!(residues[w + 8], Residue::E | Residue::Q);
+    let pos50 = matches!(residues[w + 9], Residue::R | Residue::C);
+    let pos52 = residues[w + 11] != Residue::W;
+    let score = u8::from(pos42) + u8::from(pos49) + u8::from(pos50) + u8::from(pos52);
+    pos50 && score >= 3
+}
+
+#[inline]
+fn matches_imgt_light_fr2_trp41(residues: &[Residue], w: usize) -> bool {
+    w + 2 < residues.len()
+        && residues[w] == Residue::W
+        && matches!(residues[w + 1], Residue::Y | Residue::F)
+        && residues[w + 2] == Residue::Q
+}
+
+#[inline]
+fn matches_imgt_heavy_fr2_trp41(residues: &[Residue], w: usize) -> bool {
+    w + 3 < residues.len()
+        && residues[w] == Residue::W
+        && matches!(
+            residues[w + 1],
+            Residue::V | Residue::F | Residue::I | Residue::L | Residue::M | Residue::Y
+        )
+        && matches!(
+            residues[w + 2],
+            Residue::R | Residue::K | Residue::Q | Residue::L
+        )
+        && residues[w + 3] == Residue::Q
+}
+
+#[inline]
+fn matches_imgt_fr2_trp41(residues: &[Residue], w: usize) -> bool {
+    matches_imgt_light_fr2_trp41(residues, w) || matches_imgt_heavy_fr2_trp41(residues, w)
+}
+
+#[inline]
+fn find_first_imgt_triad_from_c1(residues: &[Residue], c1: usize) -> Option<(usize, usize)> {
+    const IMGT_CDR1_MIN_SEP: usize = 11;
+    const IMGT_CDR1_MAX_SEP: usize = 18;
+    const IMGT_FR2_TO_FR3_MIN_SEP: usize = 45;
+    const IMGT_FR2_TO_FR3_MAX_SEP: usize = 70;
+
+    let n = residues.len();
+    let w_lo = c1.saturating_add(IMGT_CDR1_MIN_SEP);
+    let w_hi = c1
+        .saturating_add(IMGT_CDR1_MAX_SEP)
+        .min(n.saturating_sub(3));
+    if w_lo > w_hi {
+        return None;
+    }
+    for w in w_lo..=w_hi {
+        if !matches_imgt_fr2_trp41(residues, w) {
+            continue;
+        }
+        let y_lo = w.saturating_add(IMGT_FR2_TO_FR3_MIN_SEP);
+        let y_hi = w
+            .saturating_add(IMGT_FR2_TO_FR3_MAX_SEP)
+            .min(n.saturating_sub(3));
+        if y_lo > y_hi {
+            continue;
+        }
+        for y in y_lo..=y_hi {
+            if residues[y] == Residue::Y
+                && matches!(residues[y + 1], Residue::Y | Residue::F)
+                && residues[y + 2] == Residue::C
+            {
+                return Some((w, y));
+            }
+        }
+    }
+    None
+}
+
+/// Scans strictly non-overlapping Lefranc et al. (2003, *Dev. Comp. Immunol.* 27:55-77) IMGT
+/// V-domain framework triads `[c1..=y+2]` across `residues`, advancing past `y + 2` on each match
+/// so single-domain dromedary VHHs carrying extra CDR1–CDR3 cysteines (e.g. `1MEL`, Muyldermans
+/// 2013) contribute at most `count == 1`.
+#[must_use]
+fn scan_imgt_v_domain_triads(residues: &[Residue]) -> ImgtVTriadSummary {
+    const MIN_TRIAD_SPAN: usize = 11 + 45 + 3;
+    let n = residues.len();
+    if n < MIN_TRIAD_SPAN {
+        return ImgtVTriadSummary::default();
+    }
+    let mut summary = ImgtVTriadSummary::default();
+    let mut c1 = 0usize;
+    while c1 + MIN_TRIAD_SPAN <= n {
+        if residues[c1] != Residue::C {
+            c1 += 1;
+            continue;
+        }
+        if let Some((w, y)) = find_first_imgt_triad_from_c1(residues, c1) {
+            summary.count = summary.count.saturating_add(1);
+            if matches_imgt_light_fr2_trp41(residues, w) {
+                summary.flags |= ImgtVTriadSummary::FLAG_LIGHT_FR2;
+            }
+            if matches_imgt_heavy_fr2_trp41(residues, w) {
+                summary.flags |= ImgtVTriadSummary::FLAG_HEAVY_FR2;
+            }
+            if matches_vhh_fr2_hallmark_tetrad(residues, w) {
+                summary.flags |= ImgtVTriadSummary::FLAG_VHH_FR2;
+            } else {
+                summary.flags |= ImgtVTriadSummary::FLAG_NON_VHH_TRIAD;
+            }
+            c1 = y + 3;
+        } else {
+            c1 += 1;
+        }
+    }
+    summary
 }
 
 /// Lefranc et al. (2003, *Dev. Comp. Immunol.* 27:55-77) IMGT V-domain invariant framework triad:
@@ -932,69 +1212,61 @@ pub(crate) fn is_ig_pfam_family_name(name: &str) -> bool {
 /// `45..=70` residues downstream (`y - w in 45..=70`) in FR3 (`Y[YF]C`) (`INV-1B-2`).
 #[must_use]
 pub(crate) fn has_imgt_v_domain_framework_triad(residues: &[Residue]) -> bool {
-    const IMGT_CDR1_MIN_SEP: usize = 11;
-    const IMGT_CDR1_MAX_SEP: usize = 18;
-    const IMGT_FR2_TO_FR3_MIN_SEP: usize = 45;
-    const IMGT_FR2_TO_FR3_MAX_SEP: usize = 70;
+    scan_imgt_v_domain_triads(residues).count > 0
+}
 
+/// Returns `true` iff 1-based position `pos_1based` in `residues` lies inside the `IgG` inter-domain
+/// core-hinge window (`38%..=65%` of chain length, between CH1 and CH2/Fc) AND participates in a
+/// proline-containing `C-x(2)-C` core-hinge HC–HC disulfide motif (`C-x1-x2-C` with `x1 == P || x2 == P`,
+/// covering `IgG1`/`IgG2`/`IgG4`-S228P `CPPC`, wild-type `IgG4` `CPSC`, `IgG3` `CPRC`, and murine `CGPC`/`CKPC`;
+/// Vidarsson et al. 2014, *Front. Immunol.* 5:520; Liu & May 2012, *mAbs* 4:17–23).
+#[must_use]
+pub(crate) fn is_igg_core_hinge_cys(
+    residues: &[Residue],
+    pos_1based: pvault_core::types::ConstructPos1,
+) -> bool {
     let n = residues.len();
-    if n < IMGT_CDR1_MIN_SEP + IMGT_FR2_TO_FR3_MIN_SEP + 3 {
+    if n < 350 {
         return false;
     }
-    for (c1, &res) in residues.iter().enumerate() {
-        if res != Residue::C {
-            continue;
-        }
-        let w_lo = c1.saturating_add(IMGT_CDR1_MIN_SEP);
-        let w_hi = c1
-            .saturating_add(IMGT_CDR1_MAX_SEP)
-            .min(n.saturating_sub(3));
-        if w_lo > w_hi {
-            break;
-        }
-        for w in w_lo..=w_hi {
-            if !matches_imgt_fr2_trp41(residues, w) {
-                continue;
-            }
-            let y_lo = w.saturating_add(IMGT_FR2_TO_FR3_MIN_SEP);
-            let y_hi = w
-                .saturating_add(IMGT_FR2_TO_FR3_MAX_SEP)
-                .min(n.saturating_sub(3));
-            if y_lo > y_hi {
-                continue;
-            }
-            for y in y_lo..=y_hi {
-                if residues[y] == Residue::Y
-                    && matches!(residues[y + 1], Residue::Y | Residue::F)
-                    && residues[y + 2] == Residue::C
-                {
-                    return true;
-                }
-            }
+    let pos1 = usize::from(pos_1based.get());
+    let pos0 = pos1 - 1;
+    if pos0 >= n || residues[pos0] != Residue::C {
+        return false;
+    }
+    if pos1.saturating_mul(100) < n.saturating_mul(38)
+        || pos1.saturating_mul(100) > n.saturating_mul(65)
+    {
+        return false;
+    }
+    let fwd = pos0 + 3 < n
+        && residues[pos0 + 3] == Residue::C
+        && (residues[pos0 + 1] == Residue::P || residues[pos0 + 2] == Residue::P);
+    let bwd = pos0 >= 3
+        && residues[pos0 - 3] == Residue::C
+        && (residues[pos0 - 2] == Residue::P || residues[pos0 - 1] == Residue::P);
+    fwd || bwd
+}
+
+/// Returns `true` iff `residues` (`>= 380 aa`) carries a canonical `IgG` proline-containing core-hinge
+/// `C-x(2)-C` motif in the inter-domain CH1–CH2 hinge band (`38%..=65%` of sequence length).
+#[must_use]
+fn has_igg_core_hinge_motif(residues: &[Residue]) -> bool {
+    let n = residues.len();
+    if n < 380 {
+        return false;
+    }
+    let lo0 = n.saturating_mul(38) / 100;
+    let hi0 = (n.saturating_mul(65) / 100).min(n.saturating_sub(4));
+    for i in lo0..=hi0 {
+        if residues[i] == Residue::C
+            && residues[i + 3] == Residue::C
+            && (residues[i + 1] == Residue::P || residues[i + 2] == Residue::P)
+        {
+            return true;
         }
     }
     false
-}
-
-#[inline]
-fn matches_imgt_fr2_trp41(residues: &[Residue], w: usize) -> bool {
-    if residues[w] != Residue::W {
-        return false;
-    }
-    let light_fr2 = w + 2 < residues.len()
-        && matches!(residues[w + 1], Residue::Y | Residue::F)
-        && residues[w + 2] == Residue::Q;
-    let heavy_or_igkv2_fr2 = w + 3 < residues.len()
-        && matches!(
-            residues[w + 1],
-            Residue::V | Residue::F | Residue::I | Residue::L | Residue::M | Residue::Y
-        )
-        && matches!(
-            residues[w + 2],
-            Residue::R | Residue::K | Residue::Q | Residue::L
-        )
-        && residues[w + 3] == Residue::Q;
-    light_fr2 || heavy_or_igkv2_fr2
 }
 
 #[inline]
@@ -1018,41 +1290,186 @@ fn contains_ascii_token(haystack: &str, needle: &str) -> bool {
     false
 }
 
-/// Returns `true` iff `text` (chain header, family name, or matched annotation) carries an
-/// unambiguous engineered-antibody or immunoglobulin variable-domain cue while explicitly
-/// rejecting bare `"fab"`, bare `"immunoglobulin"`, bare `"antibody"`, `"binding protein"` /
-/// `"receptor"` descriptions, and embedded base-36 accession substrings like `Q9VHH3`
-/// (preserving `FabI`, Protein A/G, Fc receptors, and *Drosophila* `Q9VHH*` under `INV-1B-2`,
-/// `INV-W1B-IGV-PROSS-5`).
-#[must_use]
-pub(crate) fn has_unambiguous_ig_v_annotation_cue(text: &str) -> bool {
-    const TOKEN_CUES: [&str; 2] = ["scfv", "vhh"];
-    const PHRASE_CUES: [&str; 11] = [
-        "single-chain fv",
-        "nanobody",
-        "heavy chain variable",
-        "light chain variable",
-        "immunoglobulin heavy",
-        "immunoglobulin light",
-        "immunoglobulin kappa",
-        "immunoglobulin lambda",
-        "ig heavy chain v",
-        "ig kappa chain v",
-        "ig lambda chain v",
-    ];
-    let lower = text.to_ascii_lowercase();
-    if lower.contains("binding protein") || lower.contains("receptor") {
-        return false;
+/// Compact bitmask of unambiguous immunoglobulin metadata cues (`INV-1B-2`, `RW-3`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+struct IgAnnotationCueFlags(u8);
+
+impl IgAnnotationCueFlags {
+    const ANY_IG_V: u8 = 1 << 0;
+    const VHH: u8 = 1 << 1;
+    const SCFV: u8 = 1 << 2;
+    const HEAVY: u8 = 1 << 3;
+    const LIGHT: u8 = 1 << 4;
+
+    fn from_cues(annotation_cues: &[Option<&str>]) -> Self {
+        let mut flags = 0u8;
+        for cue in annotation_cues.iter().flatten() {
+            let lower = cue.to_ascii_lowercase();
+            if lower.contains("binding protein") || lower.contains("receptor") {
+                continue;
+            }
+            if contains_ascii_token(&lower, "vhh") || lower.contains("nanobody") {
+                flags |= Self::ANY_IG_V | Self::VHH;
+            }
+            if contains_ascii_token(&lower, "scfv") || lower.contains("single-chain fv") {
+                flags |= Self::ANY_IG_V | Self::SCFV;
+            }
+            if lower.contains("heavy chain variable")
+                || lower.contains("immunoglobulin heavy")
+                || lower.contains("ig heavy chain v")
+            {
+                flags |= Self::ANY_IG_V | Self::HEAVY;
+            }
+            if lower.contains("light chain variable")
+                || lower.contains("immunoglobulin light")
+                || lower.contains("immunoglobulin kappa")
+                || lower.contains("immunoglobulin lambda")
+                || lower.contains("ig kappa chain v")
+                || lower.contains("ig lambda chain v")
+            {
+                flags |= Self::ANY_IG_V | Self::LIGHT;
+            }
+        }
+        Self(flags)
     }
-    TOKEN_CUES
-        .iter()
-        .any(|cue| contains_ascii_token(&lower, cue))
-        || PHRASE_CUES.iter().any(|cue| lower.contains(cue))
+
+    #[inline]
+    const fn has_any_ig_v(self) -> bool {
+        (self.0 & Self::ANY_IG_V) != 0
+    }
+
+    #[inline]
+    const fn has_vhh(self) -> bool {
+        (self.0 & Self::VHH) != 0
+    }
+
+    #[inline]
+    const fn has_scfv(self) -> bool {
+        (self.0 & Self::SCFV) != 0
+    }
+
+    #[inline]
+    const fn has_heavy(self) -> bool {
+        (self.0 & Self::HEAVY) != 0
+    }
+
+    #[inline]
+    const fn has_light(self) -> bool {
+        (self.0 & Self::LIGHT) != 0
+    }
+}
+
+/// Cohesive input context for single-authority [`classify_ig_biology_class`] (`INV-1B-2`, `RW-3`).
+pub(crate) struct IgClassifyInput<'a> {
+    pub(crate) pdom_summary: PdomFamilySummary,
+    pub(crate) domains: &'a [ConstructDomainSpanDto],
+    pub(crate) matched_motifs: &'a [MatchedCatalogMotifDto],
+    pub(crate) residues: &'a [Residue],
+    pub(crate) annotation_cues: &'a [Option<&'a str>],
+}
+
+/// Single-authority closed immunoglobulin biology classifier (`INV-1B-2`, `INV-W1B-IGV-PROSS-5`,
+/// `RW-3`) shared across Stage 3 (`ChainEvoCrop3dContext`) and Stage 4 (`ChainBiologyClass`).
+///
+/// Evaluated strictly in total precedence order:
+/// `None` -> `FullIgHeavy` -> `ScFv` -> `Vhh` -> `FabLight` -> `FabHeavy` -> `OtherIgDomain`.
+#[must_use]
+pub(crate) fn classify_ig_biology_class(
+    inp: &IgClassifyInput<'_>,
+) -> crate::chain_eval::IgBiologyClass {
+    use crate::chain_eval::IgBiologyClass;
+
+    let mut dom_has_ig = false;
+    let mut dom_v_set = 0u8;
+    let mut dom_c1_set = 0u8;
+    for d in inp.domains {
+        if is_ig_pfam_family_name(&d.label) {
+            dom_has_ig = true;
+            if is_ig_v_set_pfam_family_name(&d.label) {
+                dom_v_set = dom_v_set.saturating_add(1);
+            } else if is_ig_c1_set_pfam_family_name(&d.label) {
+                dom_c1_set = dom_c1_set.saturating_add(1);
+            }
+        }
+    }
+    let has_ps00290 = inp.matched_motifs.iter().any(|m| {
+        m.id.eq_ignore_ascii_case("PS00290")
+            || m.secondary_id
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("PS00290"))
+    });
+    let triads = scan_imgt_v_domain_triads(inp.residues);
+    let cues = IgAnnotationCueFlags::from_cues(inp.annotation_cues);
+    let has_authoritative_ig = inp.pdom_summary.has_ig_domain()
+        || dom_has_ig
+        || has_ps00290
+        || triads.count > 0
+        || cues.has_any_ig_v();
+    if !has_authoritative_ig {
+        return IgBiologyClass::None;
+    }
+
+    let n = inp.residues.len();
+    let v_set_count = inp.pdom_summary.v_set_count().max(dom_v_set);
+    let c1_set_count = inp.pdom_summary.c1_set_count().max(dom_c1_set);
+
+    // 1. FullIgHeavy: strictly requires `len >= 380` and C1-set or heavy-chain antibody authority.
+    let is_full_ig_heavy = n >= 380
+        && (c1_set_count >= 2
+            || (triads.has_heavy_fr2()
+                && (c1_set_count >= 1
+                    || cues.has_heavy()
+                    || has_igg_core_hinge_motif(inp.residues)))
+            || (n >= 400 && cues.has_heavy()));
+    if is_full_ig_heavy {
+        return IgBiologyClass::FullIgHeavy;
+    }
+
+    // 2. ScFv: `<= 360 aa`, zero C1-set, scFv cue or >= 2 V-set or >= 2 non-all-VHH V-triads.
+    if n <= 360
+        && c1_set_count == 0
+        && (cues.has_scfv()
+            || v_set_count >= 2
+            || (triads.count >= 2 && !triads.all_triads_are_vhh()))
+    {
+        return IgBiologyClass::ScFv;
+    }
+
+    // 3. Vhh: `<= 180 aa`, zero C1-set, VHH/nanobody cue or single V-triad with VHH FR2 hallmark.
+    if n <= 180
+        && c1_set_count == 0
+        && (cues.has_vhh() || (triads.count == 1 && triads.has_vhh_fr2_hallmark()))
+    {
+        return IgBiologyClass::Vhh;
+    }
+
+    // 4 & 5. FabLight / FabHeavy: strictly single-V, non-camelid-VHH subunits (`<= 1` C1-set).
+    let single_non_vhh_v = triads.count <= 1
+        && v_set_count <= 1
+        && c1_set_count <= 1
+        && !triads.has_vhh_fr2_hallmark()
+        && !cues.has_vhh();
+    if single_non_vhh_v
+        && (180..=285).contains(&n)
+        && (cues.has_light() || (triads.count == 1 && triads.has_light_fr2() && !cues.has_heavy()))
+    {
+        return IgBiologyClass::FabLight;
+    }
+    if single_non_vhh_v
+        && (180..=300).contains(&n)
+        && (cues.has_heavy() || (triads.count == 1 && triads.has_heavy_fr2() && !cues.has_light()))
+    {
+        return IgBiologyClass::FabHeavy;
+    }
+
+    // 6. OtherIgDomain: tandem VHH, VHH-enzyme chimeras, standalone VH/VL, Fc-only, RTKs, Ig-CAMs.
+    IgBiologyClass::OtherIgDomain
 }
 
 /// Authoritative external-evidence Ig-V / Ig-C1 detector (`INV-1B-2`, `INV-W1B-IGV-PROSS-5`,
 /// `INV-SCI-EXTERNAL-ORACLE-1`): returns `true` on `.pdom` (`PF07686`/`PF07654`/`PF00047`
 /// preserved pre-DOMAK), PROSITE `PS00290` (`IG_MHC`), or Lefranc (2003) IMGT V-domain triad.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn is_authoritative_ig_domain_chain(
     pdom_has_ig_domain: bool,
@@ -1060,19 +1477,19 @@ pub(crate) fn is_authoritative_ig_domain_chain(
     matched_motifs: &[MatchedCatalogMotifDto],
     residues: &[Residue],
 ) -> bool {
-    pdom_has_ig_domain
-        || domains.iter().any(|d| is_ig_pfam_family_name(&d.label))
-        || matched_motifs.iter().any(|m| {
-            m.id.eq_ignore_ascii_case("PS00290")
-                || m.secondary_id
-                    .as_deref()
-                    .is_some_and(|s| s.eq_ignore_ascii_case("PS00290"))
-        })
-        || has_imgt_v_domain_framework_triad(residues)
+    classify_ig_biology_class(&IgClassifyInput {
+        pdom_summary: PdomFamilySummary::from_ig_counts(pdom_has_ig_domain, false, 0, 0),
+        domains,
+        matched_motifs,
+        residues,
+        annotation_cues: &[],
+    })
+    .is_antibody_ig_v()
 }
 
 /// Multi-signal Ig-V / scFv / VHH detector combining [`is_authoritative_ig_domain_chain`] with
 /// unambiguous variable-domain/engineered-antibody metadata cues (`INV-W1B-IGV-PROSS-5`).
+#[cfg(test)]
 #[must_use]
 pub(crate) fn is_authoritative_ig_domain_chain_with_cues(
     pdom_has_ig_domain: bool,
@@ -1081,11 +1498,14 @@ pub(crate) fn is_authoritative_ig_domain_chain_with_cues(
     residues: &[Residue],
     annotation_cues: &[Option<&str>],
 ) -> bool {
-    is_authoritative_ig_domain_chain(pdom_has_ig_domain, domains, matched_motifs, residues)
-        || annotation_cues
-            .iter()
-            .flatten()
-            .any(|cue| has_unambiguous_ig_v_annotation_cue(cue))
+    classify_ig_biology_class(&IgClassifyInput {
+        pdom_summary: PdomFamilySummary::from_ig_counts(pdom_has_ig_domain, false, 0, 0),
+        domains,
+        matched_motifs,
+        residues,
+        annotation_cues,
+    })
+    .is_antibody_ig_v()
 }
 
 /// Closed 1-byte compartment-hint classification shared by cytosolic SP gating (`INV-1B-5`,
@@ -1230,21 +1650,18 @@ pub(crate) fn is_native_cytoplasmic_nterm_aligned(
 struct PreDomakPdomAnnotations {
     sea_spans: Vec<pvault_core::types::ConstructSpan1>,
     cofactors: Vec<&'static pvault_core::types::PfamObligateCofactor>,
-    has_outer_membrane_beta_barrel: bool,
-    has_ig_domain: bool,
-    has_cytochrome_c_domain: bool,
+    family_summary: PdomFamilySummary,
 }
 
 /// Preserves pre-DOMAK `.pdom` Pfam annotations (`PF01390` SEA spans, obligate prosthetic
-/// cofactor families, outer-membrane β-barrel families, Ig-V/C1 families, and c-type cytochrome
-/// families) before DOMAK 3D segmentation (`INV-D1-COFACTOR-SEA-5`, `INV-D2-PFAM-PDOM-COFACTOR-2`,
-/// `INV-D2-OUTER-MEMBRANE-BETA-BARREL-10`, `INV-1B-2`, `INV-W1B-COFACTOR-MOTIF-7`).
+/// cofactor families, outer-membrane β-barrel families, Ig-V/C1 + non-Ig family counts, and
+/// c-type cytochrome families) before DOMAK 3D segmentation (`INV-D1-COFACTOR-SEA-5`,
+/// `INV-D2-PFAM-PDOM-COFACTOR-2`, `INV-D2-OUTER-MEMBRANE-BETA-BARREL-10`, `INV-1B-2`,
+/// `INV-W1B-COFACTOR-MOTIF-7`).
 fn extract_pre_domak_pdom_annotations(pdom_spans: &[LabeledDomainSpan]) -> PreDomakPdomAnnotations {
     let mut sea_spans = Vec::new();
     let mut cofactors: Vec<&'static pvault_core::types::PfamObligateCofactor> = Vec::new();
-    let mut has_outer_membrane_beta_barrel = false;
-    let mut has_ig_domain = false;
-    let mut has_cytochrome_c_domain = false;
+    let mut family_summary = PdomFamilySummary::default();
     for item in pdom_spans {
         let Some(fname) = item.family_name.as_deref() else {
             continue;
@@ -1260,22 +1677,12 @@ fn extract_pre_domak_pdom_annotations(pdom_spans: &[LabeledDomainSpan]) -> PreDo
         {
             cofactors.push(cf);
         }
-        if pvault_core::types::is_pfam_outer_membrane_beta_barrel(fname) {
-            has_outer_membrane_beta_barrel = true;
-        }
-        if is_ig_pfam_family_name(fname) {
-            has_ig_domain = true;
-        }
-        if pvault_core::types::is_pfam_cytochrome_c_family(fname) {
-            has_cytochrome_c_domain = true;
-        }
+        family_summary.record_family_name(fname);
     }
     PreDomakPdomAnnotations {
         sea_spans,
         cofactors,
-        has_outer_membrane_beta_barrel,
-        has_ig_domain,
-        has_cytochrome_c_domain,
+        family_summary,
     }
 }
 
@@ -2375,9 +2782,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             spans: pdom_spans,
             sea_spans: ann.sea_spans,
             cofactors: ann.cofactors,
-            has_outer_membrane_beta_barrel: ann.has_outer_membrane_beta_barrel,
-            has_ig_domain: ann.has_ig_domain,
-            has_cytochrome_c_domain: ann.has_cytochrome_c_domain,
+            family_summary: ann.family_summary,
         }
     }
 
@@ -2494,9 +2899,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             let ann = extract_pre_domak_pdom_annotations(&pre_domak.spans);
             pre_domak.sea_spans = ann.sea_spans;
             pre_domak.cofactors = ann.cofactors;
-            pre_domak.has_outer_membrane_beta_barrel = ann.has_outer_membrane_beta_barrel;
-            pre_domak.has_ig_domain = ann.has_ig_domain;
-            pre_domak.has_cytochrome_c_domain = ann.has_cytochrome_c_domain;
+            pre_domak.family_summary = ann.family_summary;
         }
         added
     }
@@ -2516,9 +2919,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             spans: pdom_spans,
             sea_spans: pdom_sea_spans,
             cofactors: pdom_cofactors,
-            has_outer_membrane_beta_barrel: pdom_has_outer_membrane_beta_barrel,
-            has_ig_domain: pdom_has_ig_domain,
-            has_cytochrome_c_domain: pdom_has_cytochrome_c_domain,
+            family_summary: pdom_summary,
         } = pre_domak;
         let mut domain_source = (!pdom_spans.is_empty()).then_some(ConstructDomainSource::PfamPdom);
         let mut raw_labeled = pdom_spans;
@@ -2599,9 +3000,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             domains,
             pdom_sea_spans,
             pdom_cofactors,
-            pdom_has_outer_membrane_beta_barrel,
-            pdom_has_ig_domain,
-            pdom_has_cytochrome_c_domain,
+            pdom_summary,
             template_mutations,
             inter_domain_linkers: linkers,
         }

@@ -258,6 +258,7 @@ struct ChainEvoFinalizeMeta<'a> {
     raw_tail_buried_free_cysteines_count: u16,
     liability_motifs: &'a [StructuredLiabilityMotif],
     biology: ChainBiologyClass,
+    copy_stoichiometry: super::ChainCopyStoichiometry,
 }
 
 /// Evaluates the Hebditch et al. (2017) `Protein-Sol` cytosolic *E. coli* solubility score
@@ -1172,6 +1173,9 @@ pub(super) fn assemble_and_finalize_chain_viability(
         raw_tail_buried_free_cysteines_count: model.raw_tail_buried_free_cysteines_count,
         liability_motifs: &parts.liability_motifs,
         biology: parts.biology,
+        copy_stoichiometry: super::ChainCopyStoichiometry::from_is_multi_copy(
+            input.is_multi_copy_expressed_class,
+        ),
     };
     let diags = attach_variants_and_finalize_diagnostics(
         &mut dto,
@@ -1998,15 +2002,20 @@ fn build_mature_raw_chain_diagnostics(
     );
     let selenocysteine_positions = collect_selenocysteine_positions(expressed_poly.residues(), 0);
     let pyrrolysine_positions = collect_pyrrolysine_positions(expressed_poly.residues(), 0);
-    let surface_cys_eval = SurfaceCysEval::from_surface_audit_with_coverage(
+    let surface_cys_eval = SurfaceCysEval::from_surface_audit_with_context(
         chain_dto.surface_audit.as_ref(),
-        query.intent,
-        &chain_dto.cofactors,
-        super::InterchainDisulfideCoverage::resolve(
-            evo_meta.stoichiometry,
-            chain_dto.cys_count,
-            evo_meta.has_shared_3d_co_complex,
-        ),
+        &super::SurfaceCysEvalContext {
+            intent: query.intent,
+            cofactors: &chain_dto.cofactors,
+            interchain_disulfide_coverage: super::InterchainDisulfideCoverage::resolve(
+                evo_meta.stoichiometry,
+                chain_dto.cys_count,
+                evo_meta.has_shared_3d_co_complex,
+            ),
+            ig_class: evo_meta.biology.ig_class,
+            copy_stoichiometry: evo_meta.copy_stoichiometry,
+            expressed_residues: expressed_poly.residues(),
+        },
     );
 
     build_single_chain_diagnostics_with_extras(
@@ -2291,6 +2300,7 @@ fn build_cropped_core_chain_diagnostics(
             cropped_pyl_positions: &cropped_pyl_positions,
             raw_membrane_n_term_topology,
             raw_has_native_leading_sp,
+            expressed_residues: expressed_poly.residues(),
         },
     ))
 }
@@ -2308,6 +2318,7 @@ struct CroppedDiagEmitContext<'a> {
     cropped_pyl_positions: &'a [ConstructPos1],
     raw_membrane_n_term_topology: MembraneNTermTopology,
     raw_has_native_leading_sp: bool,
+    expressed_residues: &'a [Residue],
 }
 
 fn emit_cropped_core_diagnostics(
@@ -2332,15 +2343,20 @@ fn emit_cropped_core_diagnostics(
         cropped_protein_sol_outcome,
     );
     let cropped_clade_outcome = ctx.evo_meta.clade_outcome.for_cropped_span(ctx.rec_span);
-    let cropped_surface_cys_eval = SurfaceCysEval::from_surface_audit_with_coverage(
+    let cropped_surface_cys_eval = SurfaceCysEval::from_surface_audit_with_context(
         cropped_view.surface_audit.as_ref(),
-        ctx.query.intent,
-        &cropped_view.cofactors,
-        super::InterchainDisulfideCoverage::resolve(
-            ctx.evo_meta.stoichiometry,
-            cropped_view.cys_count,
-            ctx.evo_meta.has_shared_3d_co_complex,
-        ),
+        &super::SurfaceCysEvalContext {
+            intent: ctx.query.intent,
+            cofactors: &cropped_view.cofactors,
+            interchain_disulfide_coverage: super::InterchainDisulfideCoverage::resolve(
+                ctx.evo_meta.stoichiometry,
+                cropped_view.cys_count,
+                ctx.evo_meta.has_shared_3d_co_complex,
+            ),
+            ig_class: cropped_biology.ig_class,
+            copy_stoichiometry: ctx.evo_meta.copy_stoichiometry,
+            expressed_residues: ctx.expressed_residues,
+        },
     );
     let cropped_linker_eval = LinkerEvalOutcome::from_domains_and_linkers(
         &cropped_view.domains,
@@ -3080,6 +3096,7 @@ mod wave3b_dssp_boundary_tests {
             raw_tail_buried_free_cysteines_count: 0,
             liability_motifs: &[],
             biology: ChainBiologyClass::default(),
+            copy_stoichiometry: crate::chain_eval::ChainCopyStoichiometry::SingleCopy,
         }
     }
 

@@ -772,7 +772,7 @@ fn assert_omp_pross_skipped_and_coherent(
         ChainBiologyClass {
             topology: ChainTopologyClass::OuterMembraneBetaBarrel,
             signal_peptide: ResolvedSignalPeptide::None,
-            antibody_ig_v: false,
+            ig_class: crate::chain_eval::IgBiologyClass::None,
         },
         &RescueTrackOutcome::Skipped(ProssRescueAbstention::OuterMembraneBetaBarrel),
         &RescueTrackOutcome::NoneNeeded,

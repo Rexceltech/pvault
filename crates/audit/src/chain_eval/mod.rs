@@ -11,7 +11,10 @@ pub(crate) mod mpnn;
 pub(crate) mod outcomes;
 mod spine;
 
-pub(crate) use self::biology::{ChainBiologyClass, ChainTopologyClass, ResolvedSignalPeptide};
+pub(crate) use self::biology::{
+    ChainBiologyClass, ChainCopyStoichiometry, ChainTopologyClass, IgBiologyClass,
+    ResolvedSignalPeptide,
+};
 #[cfg(test)]
 pub(super) use self::diagnostics_view::{
     count_post_sp_mature_cysteines, evaluate_mature_buffer_and_boundary_caps_with_crop,
@@ -54,7 +57,7 @@ pub(crate) use self::outcomes::{
     CladeEvalOutcome, CropDecision, DeepCladeEvidence, DomainCompleteness, FitnessEvalOutcome,
     FitnessVerdict, InterchainDisulfideCoverage, LinkerEvalOutcome, ProssDeepCladeEvidence,
     RescueReportMeta, RescueTrackOutcome, ShallowCladeReason, SolubleCropAbstentionReason,
-    SurfaceCysEval,
+    SurfaceCysEval, SurfaceCysEvalContext,
 };
 pub(crate) use self::spine::{AssemblyInterfaceMaskInput, HeaderTemplatePin};
 #[cfg(test)]
@@ -77,8 +80,8 @@ use super::dto::{
 };
 use super::linkers_orthologs::{
     BackupOrthologCollection, BackupOrthologQueryCtx, ChainVaultAnnotations,
-    DomainEvalChainContext, LabeledDomainSpan, PreDomakPdomResult,
-    is_authoritative_ig_domain_chain_with_cues, is_native_cytoplasmic_nterm_aligned,
+    DomainEvalChainContext, IgClassifyInput, LabeledDomainSpan, PdomFamilySummary,
+    PreDomakPdomResult, classify_ig_biology_class, is_native_cytoplasmic_nterm_aligned,
     is_pure_cytoplasm_compartment_hint, resolve_large_n_fusion_tag,
 };
 use super::rescue::{ProssRescueAbstention, SerpRescueAbstention};
@@ -677,6 +680,7 @@ struct SpClampCropContext<'a> {
     raw_expressed_sp_override: SignalPeptideOverride,
     suppress_native_c_tag: bool,
     domain_arch: &'a ChainDomainArchitecture<'a>,
+    compartment_hints: &'a [String],
 }
 
 #[derive(Copy, Clone)]
@@ -684,7 +688,7 @@ struct ChainEvoCrop3dContext {
     topology_class: ChainTopologyClass,
     raw_membrane_n_term_topology: MembraneNTermTopology,
     has_signal_peptide: bool,
-    antibody_ig_v: bool,
+    ig_class: IgBiologyClass,
     pre_abstention_reason: Option<SolubleCropAbstentionReason>,
 }
 
@@ -742,7 +746,7 @@ fn evaluate_single_template_3d_surface_and_rescue<S: VaultStorage>(
         SingleTemplateRescueInput {
             surf_ctx,
             fold_authority,
-            antibody_ig_v: crop_3d_ctx.antibody_ig_v,
+            antibody_ig_v: crop_3d_ctx.ig_class.is_antibody_ig_v(),
             topology_class: crop_3d_ctx.topology_class,
             hoisted_opt: hoisted,
             construct_slice: chain_slice,
@@ -1006,6 +1010,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 effective_sp_override: initial_crop_sp_override,
                 top_hit: input.cluster_hits.first(),
                 pre_domak_pdom,
+                compartment_hints: ctx.compartment_hints,
                 spine,
             },
             bio,
@@ -1222,6 +1227,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 raw_expressed_sp_override,
                 suppress_native_c_tag,
                 domain_arch: &domain_arch,
+                compartment_hints: &annotations.compartment_hints,
             },
             &mut resolved_sp,
             &mut bio,
@@ -1497,7 +1503,7 @@ enum BifurcatedDomainsState {
         motifs: motifs::PartitionedChainMotifs,
         backup_orthologs: Vec<OrthologBackupDto>,
         ortholog_ctx: OrthologComplexContext,
-        antibody_ig_v: bool,
+        ig_class: IgBiologyClass,
     },
 }
 
@@ -1554,17 +1560,18 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         );
         let header_cue =
             (!args.input.is_multi_copy_expressed_class).then_some(args.input.chain.header.as_str());
-        let antibody_ig_v = is_authoritative_ig_domain_chain_with_cues(
-            domains_and_linkers.pdom_has_ig_domain,
-            &domains_and_linkers.domains,
-            &args.input.spine.matched_motifs,
-            &args.input.chain.residues,
-            &[
-                header_cue,
-                args.annotations.family_name.as_deref(),
-                args.annotations.matched_accession.as_deref(),
-            ],
-        );
+        let ig_cues = [
+            header_cue,
+            args.annotations.family_name.as_deref(),
+            args.annotations.matched_accession.as_deref(),
+        ];
+        let ig_class = classify_ig_biology_class(&IgClassifyInput {
+            pdom_summary: domains_and_linkers.pdom_summary,
+            domains: &domains_and_linkers.domains,
+            matched_motifs: &args.input.spine.matched_motifs,
+            residues: &args.input.chain.residues,
+            annotation_cues: &ig_cues,
+        });
         let cargo_sp_len = evo_crop
             .soluble_core_crop
             .signal_peptide_cleavage_pos
@@ -1578,7 +1585,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             args.bio,
             cargo_mature_len,
             args.input,
-            antibody_ig_v,
+            ig_class,
         );
 
         // Phase B: total cargo-to-expressed coordinate rebasing + expressed SP injection.
@@ -1599,7 +1606,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             motifs,
             backup_orthologs,
             ortholog_ctx,
-            antibody_ig_v,
+            ig_class,
         }
     }
 
@@ -1613,7 +1620,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         motifs::PartitionedChainMotifs,
         Vec<OrthologBackupDto>,
         OrthologComplexContext,
-        bool,
+        IgBiologyClass,
     ) {
         match domains_state {
             BifurcatedDomainsState::RebasedFusion {
@@ -1621,7 +1628,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 motifs,
                 backup_orthologs,
                 ortholog_ctx,
-                antibody_ig_v,
+                ig_class,
             } => {
                 if let Some(core) = args.cleavage_profile.target_core_span {
                     domains_and_linkers.inter_domain_linkers.retain(|lnk| {
@@ -1634,7 +1641,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     motifs,
                     backup_orthologs,
                     ortholog_ctx,
-                    antibody_ig_v,
+                    ig_class,
                 )
             }
             BifurcatedDomainsState::PendingNonFusion {
@@ -1648,17 +1655,18 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 );
                 let header_cue = (!args.input.is_multi_copy_expressed_class)
                     .then_some(args.input.chain.header.as_str());
-                let antibody_ig_v = is_authoritative_ig_domain_chain_with_cues(
-                    dl.pdom_has_ig_domain,
-                    &dl.domains,
-                    &args.input.spine.matched_motifs,
-                    &args.input.chain.residues,
-                    &[
-                        header_cue,
-                        args.annotations.family_name.as_deref(),
-                        args.annotations.matched_accession.as_deref(),
-                    ],
-                );
+                let ig_cues = [
+                    header_cue,
+                    args.annotations.family_name.as_deref(),
+                    args.annotations.matched_accession.as_deref(),
+                ];
+                let ig_class = classify_ig_biology_class(&IgClassifyInput {
+                    pdom_summary: dl.pdom_summary,
+                    domains: &dl.domains,
+                    matched_motifs: &args.input.spine.matched_motifs,
+                    residues: &args.input.chain.residues,
+                    annotation_cues: &ig_cues,
+                });
                 let sp_len = args
                     .soluble_core_crop
                     .signal_peptide_cleavage_pos
@@ -1685,9 +1693,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     args.bio,
                     q_mature_len,
                     args.input,
-                    antibody_ig_v,
+                    ig_class,
                 );
-                (dl, m, orths, octx, antibody_ig_v)
+                (dl, m, orths, octx, ig_class)
             }
         }
     }
@@ -1827,7 +1835,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             .map(|(_, _, h)| h.centroid_residues.as_slice());
         let (centroid_termini, matched_member_ref) =
             self.resolve_intact_vault_reference_member(&assembly.annotations, centroid_residues);
-        let (domains_and_linkers, motifs, backup_orthologs, ortholog_ctx, antibody_ig_v) = self
+        let (domains_and_linkers, mut motifs, backup_orthologs, ortholog_ctx, ig_class) = self
             .resolve_domains_motifs_and_orthologs_phase_c(
                 domains_state,
                 &ChainDomainMotifEvalInput {
@@ -1842,18 +1850,26 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 },
                 top_hit,
             );
-        if domains_and_linkers.pdom_has_outer_membrane_beta_barrel && assembly.bio.tm_helices == 0 {
+        let pdom_summary = domains_and_linkers.pdom_summary;
+        if pdom_summary.has_outer_membrane_beta_barrel() && assembly.bio.tm_helices == 0 {
             push_outer_membrane_hint_if_absent(&mut assembly.annotations.compartment_hints);
         }
         let biology = ChainBiologyClass {
             topology: ChainTopologyClass::classify(
                 assembly.bio.tm_helices,
-                domains_and_linkers.pdom_has_outer_membrane_beta_barrel,
+                pdom_summary.has_outer_membrane_beta_barrel(),
                 &assembly.annotations.compartment_hints,
             ),
             signal_peptide: assembly.resolved_sp,
-            antibody_ig_v,
+            ig_class,
         };
+        let cleared_cofactor_pocket_mask = apply_pure_antibody_substrate_gate(
+            biology,
+            assembly.bio.tm_helices,
+            pdom_summary,
+            &mut motifs.cofactors,
+            &mut assembly.evo_crop.evo_3d.structural_model,
+        );
         let super::linkers_orthologs::ChainDomainsAndLinkers {
             domains,
             inter_domain_linkers,
@@ -1876,9 +1892,52 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 ortholog_ctx,
                 linker_eval,
                 biology,
+                cleared_cofactor_pocket_mask,
             },
         )
     }
+}
+
+/// Strips `CofactorClass::ReversibleCatalyticSubstrate` annotations from pure canonical antibody
+/// chains (`Vhh | FabHeavy | FabLight | FullIgHeavy | ScFv`, `tm_helices == 0`, zero pre-DOMAK
+/// non-Ig `.pdom` domains; `RW-11`), preserving `SmallMoleculeLigandOrInhibitor` ligands,
+/// multi-Ig RTKs (`FGFR1`/`VEGFR2`/`KIT`), and chimeric antibody-enzyme fusions.
+///
+/// Upholds `INV-COF-SSOT-1`: returns `true` when stripping leaves zero `verified_3d` cofactors so
+/// both `structural_model.cofactor_pocket_mask` and `expressed_cofactor_pocket_mask` are cleared.
+pub(crate) fn apply_pure_antibody_substrate_gate(
+    biology: ChainBiologyClass,
+    tm_helices: u8,
+    pdom_summary: PdomFamilySummary,
+    cofactors: &mut Vec<CofactorAnnotationDto>,
+    structural_model: &mut ChainStructuralModel,
+) -> bool {
+    use pvault_core::types::CofactorClass;
+
+    if !biology.ig_class.is_canonical_antibody_format()
+        || tm_helices > 0
+        || pdom_summary.has_non_ig_domain()
+    {
+        return false;
+    }
+    let before = cofactors.len();
+    cofactors.retain(|c| c.cofactor_class != CofactorClass::ReversibleCatalyticSubstrate);
+    if cofactors.len() == before {
+        return false;
+    }
+    structural_model
+        .verified_3d_cofactors
+        .retain(|c| c.classify_cofactor() != Some(CofactorClass::ReversibleCatalyticSubstrate));
+    structural_model.verified_3d_cofactor_spans.retain(|e| {
+        e.code.classify_cofactor() != Some(CofactorClass::ReversibleCatalyticSubstrate)
+    });
+    if !cofactors.iter().any(|c| c.verified_3d) {
+        let mask_len = structural_model.cofactor_pocket_mask.as_bool_slice().len();
+        structural_model.cofactor_pocket_mask =
+            pvault_core::types::FrameMask::from_vec(vec![false; mask_len]);
+        return true;
+    }
+    false
 }
 
 struct PhaseCResolvedExtras {
@@ -1892,6 +1951,7 @@ struct PhaseCResolvedExtras {
     ortholog_ctx: OrthologComplexContext,
     linker_eval: LinkerEvalOutcome,
     biology: ChainBiologyClass,
+    cleared_cofactor_pocket_mask: bool,
 }
 
 fn finalize_expressed_chain_output(
@@ -1923,19 +1983,27 @@ fn finalize_expressed_chain_output(
         assembly.frame.is_bifurcated(),
         input.builtin_fusion,
     );
-    let expanded_spine_cofactor_mask = assembly
-        .frame
-        .expand_frame_mask(input.spine.cofactor_pocket_mask.as_ref());
+    let expanded_spine_cofactor_mask = if extras.cleared_cofactor_pocket_mask {
+        std::borrow::Cow::Owned(vec![false; input.expressed_chain.residues.len()])
+    } else {
+        assembly
+            .frame
+            .expand_frame_mask(input.spine.cofactor_pocket_mask.as_ref())
+    };
     let model_pocket_slice = assembly
         .evo_crop
         .evo_3d
         .structural_model
         .cofactor_pocket_mask
         .as_bool_slice();
-    let expressed_cofactor_pocket_mask = extract_active_expressed_cofactor_mask(
-        (!model_pocket_slice.is_empty()).then_some(model_pocket_slice),
-        expanded_spine_cofactor_mask.as_ref(),
-    );
+    let expressed_cofactor_pocket_mask = if extras.cleared_cofactor_pocket_mask {
+        None
+    } else {
+        extract_active_expressed_cofactor_mask(
+            (!model_pocket_slice.is_empty()).then_some(model_pocket_slice),
+            expanded_spine_cofactor_mask.as_ref(),
+        )
+    };
     let (mut chain_dto, mut chain_diags) = assemble_and_finalize_chain_viability(
         ChainViabilityBuildParts {
             input,
@@ -2086,41 +2154,13 @@ fn is_reviewed_pdom_sea_label(label: &str) -> bool {
     base.eq_ignore_ascii_case("PF01390") || trimmed.eq_ignore_ascii_case("SEA")
 }
 
-#[inline]
-fn matches_reviewed_ig_token(tok: &str) -> bool {
-    let trimmed = tok.trim();
-    let base = trimmed.split('.').next().unwrap_or(trimmed);
-    base.eq_ignore_ascii_case("PF07686")
-        || base.eq_ignore_ascii_case("PF07654")
-        || base.eq_ignore_ascii_case("PF00047")
-        || trimmed.eq_ignore_ascii_case("V-set")
-        || trimmed.eq_ignore_ascii_case("C1-set")
-        || trimmed.eq_ignore_ascii_case("ig")
-}
-
-#[inline]
-fn is_reviewed_pdom_ig_label(label: &str) -> bool {
-    let trimmed = label.trim();
-    if matches_reviewed_ig_token(trimmed) {
-        return true;
-    }
-    if let Some((_, inner)) = trimmed.split_once('(')
-        && let Some(tok) = inner.strip_suffix(')')
-    {
-        return matches_reviewed_ig_token(tok);
-    }
-    false
-}
-
 fn build_pre_domak_pdom_from_reviewed_domains(
     domains: &[ConstructDomainSpanDto],
 ) -> PreDomakPdomResult {
     let mut spans = Vec::with_capacity(domains.len());
     let mut sea_spans = Vec::new();
     let mut cofactors: Vec<&'static pvault_core::types::PfamObligateCofactor> = Vec::new();
-    let mut has_outer_membrane_beta_barrel = false;
-    let mut has_ig_domain = false;
-    let mut has_cytochrome_c_domain = false;
+    let mut family_summary = PdomFamilySummary::default();
 
     for dom in domains {
         let label = dom.label.trim();
@@ -2139,24 +2179,14 @@ fn build_pre_domak_pdom_from_reviewed_domains(
         {
             cofactors.push(cf);
         }
-        if pvault_core::types::is_pfam_outer_membrane_beta_barrel(label) {
-            has_outer_membrane_beta_barrel = true;
-        }
-        if is_reviewed_pdom_ig_label(label) {
-            has_ig_domain = true;
-        }
-        if pvault_core::types::is_pfam_cytochrome_c_family(label) {
-            has_cytochrome_c_domain = true;
-        }
+        family_summary.record_family_name(label);
     }
 
     PreDomakPdomResult {
         spans,
         sea_spans,
         cofactors,
-        has_outer_membrane_beta_barrel,
-        has_ig_domain,
-        has_cytochrome_c_domain,
+        family_summary,
     }
 }
 
@@ -2517,18 +2547,20 @@ fn build_chain_evo_crop_3d_context(
     ChainEvoCrop3dContext {
         topology_class: ChainTopologyClass::classify(
             bio.tm_helices,
-            pre_domak_pdom.has_outer_membrane_beta_barrel,
+            pre_domak_pdom
+                .family_summary
+                .has_outer_membrane_beta_barrel(),
             &annotations.compartment_hints,
         ),
         raw_membrane_n_term_topology,
         has_signal_peptide: resolved_sp.is_active(),
-        antibody_ig_v: is_authoritative_ig_domain_chain_with_cues(
-            pre_domak_pdom.has_ig_domain,
-            &[],
-            &input.spine.matched_motifs,
-            &input.chain.residues,
-            &ig_cues,
-        ),
+        ig_class: classify_ig_biology_class(&IgClassifyInput {
+            pdom_summary: pre_domak_pdom.family_summary,
+            domains: &[],
+            matched_motifs: &input.spine.matched_motifs,
+            residues: &input.chain.residues,
+            annotation_cues: &ig_cues,
+        }),
         pre_abstention_reason,
     }
 }
@@ -2547,16 +2579,18 @@ fn refresh_evo_crop_3d_ctx_from_pdom(
     ];
     crop_3d_ctx.topology_class = ChainTopologyClass::classify(
         bio.tm_helices,
-        pre_domak_pdom.has_outer_membrane_beta_barrel,
+        pre_domak_pdom
+            .family_summary
+            .has_outer_membrane_beta_barrel(),
         &annotations.compartment_hints,
     );
-    crop_3d_ctx.antibody_ig_v = is_authoritative_ig_domain_chain_with_cues(
-        pre_domak_pdom.has_ig_domain,
-        &[],
-        &input.spine.matched_motifs,
-        &input.chain.residues,
-        &ig_cues,
-    );
+    crop_3d_ctx.ig_class = classify_ig_biology_class(&IgClassifyInput {
+        pdom_summary: pre_domak_pdom.family_summary,
+        domains: &[],
+        matched_motifs: &input.spine.matched_motifs,
+        residues: &input.chain.residues,
+        annotation_cues: &ig_cues,
+    });
 }
 
 fn reconcile_rebased_expressed_sp(
@@ -2690,7 +2724,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 loop_sidedness_posteriors: args.loop_sidedness_posteriors,
                 pdom_sea_spans: &domains_and_linkers.pdom_sea_spans,
                 pdom_cofactors: &domains_and_linkers.pdom_cofactors,
-                has_cytochrome_c_pdom: domains_and_linkers.pdom_has_cytochrome_c_domain,
+                has_cytochrome_c_pdom: domains_and_linkers.pdom_summary.has_cytochrome_c_domain(),
             },
         );
         (domains_and_linkers, motifs)
@@ -2703,9 +2737,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         bio: &BiophysicsSummaryDto,
         q_mature_len: u32,
         input: &SingleChainAuditInput<'_>,
-        antibody_ig_v: bool,
+        ig_class: IgBiologyClass,
     ) -> (Vec<OrthologBackupDto>, OrthologComplexContext) {
-        if antibody_ig_v {
+        if ig_class.is_antibody_ig_v() {
             return (Vec::new(), OrthologComplexContext::MonomerOrHomomer);
         }
         let BackupOrthologCollection {
@@ -2910,7 +2944,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     spine,
                     active_crop: stage3.soluble_core_crop,
                     cleavage_opts: args.cleavage_opts,
-                    antibody_ig_v: crop_3d_ctx.antibody_ig_v,
+                    antibody_ig_v: crop_3d_ctx.ig_class.is_antibody_ig_v(),
                     topology_class: crop_3d_ctx.topology_class,
                 },
             );

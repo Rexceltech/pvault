@@ -18,6 +18,7 @@ mod pass1_engine_ssot;
 mod pass2_normalized_wire;
 mod pr1_3d_template_authority;
 mod pr3_retirement_and_cofactors;
+mod pr4_domain_biology_rules;
 mod pr4_domain_scoped_evolution;
 mod preflight_and_dto;
 mod rm144_expression_host;

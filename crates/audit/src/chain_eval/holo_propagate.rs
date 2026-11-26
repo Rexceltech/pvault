@@ -684,10 +684,40 @@ impl ClusterResidueProfile {
     }
 }
 
+/// Sorted `.rodata` table of crystallographic cryoprotectant / buffer free sugars excluded from
+/// biological holo-cofactor propagation and `COFACTOR_SUBSTRATE_NOTE` (`RW-11`):
+/// - `FRU` (β-D-fructofuranose, crystallization cryoprotectant / sucrose hydrolysis byproduct, e.g. `5DK3` Pembrolizumab Fc)
+/// - `TRE` (α,α-trehalose, crystallographic cryoprotectant / lyoprotectant disaccharide)
+///
+/// Kept strictly orthogonal to `pvault-core`'s `BIOLIP2_ARTIFACT_CODES` (`463`) and
+/// `ENDOGENOUS_SUBSTRATE_CCD_CODES` (`55`) so Oracle 8 table parity remains bit-identical.
+const CRYSTALLOGRAPHIC_BUFFER_SUGAR_CCD_CODES: [CofactorCode; 2] = [
+    CofactorCode::from_ascii_const(b"FRU"),
+    CofactorCode::from_ascii_const(b"TRE"),
+];
+
+/// Returns `true` iff `code` is a crystallographic cryoprotectant / buffer free sugar (`FRU`, `TRE`)
+/// that must neither emit `COFACTOR_SUBSTRATE_NOTE` nor rescue crystallographic cations (`RW-11`).
+#[inline]
+#[must_use]
+pub(crate) fn is_crystallographic_buffer_sugar(code: CofactorCode) -> bool {
+    CRYSTALLOGRAPHIC_BUFFER_SUGAR_CCD_CODES
+        .binary_search(&code)
+        .is_ok()
+}
+
+/// Returns `true` iff `code` is a covalent glycan monosaccharide or crystallographic cryoprotectant
+/// free sugar excluded from holo cofactor/substrate emission.
+#[inline]
+#[must_use]
+fn is_excluded_glycan_or_buffer_sugar(code: CofactorCode) -> bool {
+    code.is_covalent_glycan_monosaccharide() || is_crystallographic_buffer_sugar(code)
+}
+
 #[inline]
 fn is_organic_non_heme_cofactor(code: CofactorCode) -> bool {
     code.classify_cofactor().is_some()
-        && !code.is_covalent_glycan_monosaccharide()
+        && !is_excluded_glycan_or_buffer_sugar(code)
         && pvault_3d::MetalClass::from_code(code).is_none()
         && !code.is_porphyrin_heme()
 }
@@ -930,7 +960,7 @@ fn collect_filtered_bio_cofactors(
         .copied()
         .filter(|c| {
             c.classify_cofactor().is_some()
-                && !c.is_covalent_glycan_monosaccharide()
+                && !is_excluded_glycan_or_buffer_sugar(*c)
                 && filter.consensus.is_none_or(|cons| cons.admits_code(*c))
                 && filter.allowed_codes.is_none_or(|allowed| {
                     allowed.contains(c)
@@ -1673,7 +1703,7 @@ impl ConsensusCofactorKey {
         ) {
             return group_opt.map(Self::Group);
         }
-        if !code.is_covalent_glycan_monosaccharide()
+        if !is_excluded_glycan_or_buffer_sugar(code)
             && class == CofactorClass::ReversibleCatalyticSubstrate
         {
             return Some(group_opt.map_or(Self::ExactCode(code), Self::Group));
@@ -2167,7 +2197,7 @@ fn has_candidate_propagatable_cofactor_with_consensus(
     // Fast path: any non-gated propagatable cofactor (e.g., SF4, FAD, FMN, PLP, TPP, BTN, B12)
     // passes in O(1) without materializing the cross-PDB consensus cache.
     if cofs.iter().any(|&c| {
-        !c.is_covalent_glycan_monosaccharide()
+        !is_excluded_glycan_or_buffer_sugar(c)
             && is_propagatable_cofactor_class(c)
             && ConsensusCofactorKey::from_code(c).is_none()
     }) {
@@ -2175,7 +2205,7 @@ fn has_candidate_propagatable_cofactor_with_consensus(
     }
     let mut gated_keys: Vec<ConsensusCofactorKey> = cofs
         .iter()
-        .filter(|&&c| !c.is_covalent_glycan_monosaccharide() && is_propagatable_cofactor_class(c))
+        .filter(|&&c| !is_excluded_glycan_or_buffer_sugar(c) && is_propagatable_cofactor_class(c))
         .filter_map(|&c| ConsensusCofactorKey::from_code(c))
         .collect();
     if gated_keys.is_empty() {

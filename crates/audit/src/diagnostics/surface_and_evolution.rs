@@ -311,13 +311,23 @@ impl DisulfideCytosolicActionPolicy {
     }
 }
 
+fn is_flavoprotein_cxxxxc_pair(
+    pair: &pvault_3d::DisulfideCysPairDto,
+    flavoprotein_cxxxxc_pairs: &[[ConstructPos1; 2]],
+) -> bool {
+    flavoprotein_cxxxxc_pairs.iter().any(|&[a, b]| {
+        (a == pair.res_i_1based && b == pair.res_j_1based)
+            || (a == pair.res_j_1based && b == pair.res_i_1based)
+    })
+}
+
 fn append_disulfide_in_cytosolic_diagnostic(
     chain: &ChainViabilityDto,
     effective_host: EffectiveExpressionHost,
     biology: ChainBiologyClass,
     surf: Option<&ChainSurfaceAuditDto>,
-    structural_ss: usize,
-    interchain_ss_cys: usize,
+    flavoprotein_cxxxxc_pairs: &[[ConstructPos1; 2]],
+    (structural_ss, interchain_ss_cys): (usize, usize),
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
     let all_pairs = surf.map_or(&[][..], |s| s.disulfide_pairs.as_slice());
@@ -326,6 +336,7 @@ fn append_disulfide_in_cytosolic_diagnostic(
         .filter(|p| {
             classify_disulfide_pair(p.res_i_1based.get(), p.res_j_1based.get())
                 == DisulfideClass::Structural
+                && !is_flavoprotein_cxxxxc_pair(p, flavoprotein_cxxxxc_pairs)
         })
         .collect();
     let span = structural_pairs.first().and_then(|first_pair| {
@@ -417,40 +428,69 @@ fn append_disulfide_in_cytosolic_diagnostic(
     out.push(item);
 }
 
-fn format_catalytic_cxxc_note(
+fn format_catalytic_redox_note(
     surf: Option<&ChainSurfaceAuditDto>,
     catalytic_cxxc_count: u16,
+    catalytic_flavoprotein_cxxxxc_count: u16,
+    flavoprotein_cxxxxc_pairs: &[[ConstructPos1; 2]],
     policy: AuditPolicyContext,
 ) -> String {
-    if policy.intent != ConstructCompartmentIntent::Cytosolic || catalytic_cxxc_count == 0 {
+    if policy.intent != ConstructCompartmentIntent::Cytosolic
+        || (catalytic_cxxc_count == 0 && catalytic_flavoprotein_cxxxxc_count == 0)
+    {
         return String::new();
     }
-    let pairs_preview = surf
-        .map(|s| {
-            s.disulfide_pairs
-                .iter()
-                .filter(|p| {
-                    classify_disulfide_pair(p.res_i_1based.get(), p.res_j_1based.get())
-                        == DisulfideClass::CatalyticVicinalCxxC
-                })
-                .map(|p| format!("Cys{}-Cys{}", p.res_i_1based, p.res_j_1based))
-                .collect::<Vec<_>>()
-                .join(", ")
-        })
-        .unwrap_or_default();
-    let detail = if pairs_preview.is_empty() {
-        String::new()
-    } else {
-        format!(" [{pairs_preview}]")
-    };
     let oxidizing_target = if policy.effective_host.is_ecoli() {
         "periplasm/SHuffle"
     } else {
         "oxidizing ER"
     };
-    format!(
-        "; {catalytic_cxxc_count} vicinal catalytic CxxC active-site redox dithiol(s){detail} exempt from cytosolic oxidizing-compartment warning (cycles reversibly in cytosolic redox enzymes without requiring {oxidizing_target})"
-    )
+    let mut note = String::new();
+    if catalytic_cxxc_count > 0 {
+        let pairs_preview = surf
+            .map(|s| {
+                s.disulfide_pairs
+                    .iter()
+                    .filter(|p| {
+                        classify_disulfide_pair(p.res_i_1based.get(), p.res_j_1based.get())
+                            == DisulfideClass::CatalyticVicinalCxxC
+                    })
+                    .map(|p| format!("Cys{}-Cys{}", p.res_i_1based, p.res_j_1based))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        let detail = if pairs_preview.is_empty() {
+            String::new()
+        } else {
+            format!(" [{pairs_preview}]")
+        };
+        let _ = std::fmt::Write::write_fmt(
+            &mut note,
+            format_args!(
+                "; {catalytic_cxxc_count} vicinal catalytic CxxC active-site redox dithiol(s){detail} exempt from cytosolic oxidizing-compartment warning (cycles reversibly in cytosolic redox enzymes without requiring {oxidizing_target})"
+            ),
+        );
+    }
+    if catalytic_flavoprotein_cxxxxc_count > 0 {
+        let pairs_preview = flavoprotein_cxxxxc_pairs
+            .iter()
+            .map(|&[i, j]| format!("Cys{i}-Cys{j}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let detail = if pairs_preview.is_empty() {
+            String::new()
+        } else {
+            format!(" [{pairs_preview}]")
+        };
+        let _ = std::fmt::Write::write_fmt(
+            &mut note,
+            format_args!(
+                "; {catalytic_flavoprotein_cxxxxc_count} flavoprotein oxidoreductase catalytic C-x(4)-C active-site redox dithiol(s){detail} exempt from cytosolic oxidizing-compartment warning (cycles reversibly via FAD/NAD(P) in reducing cytoplasm without requiring {oxidizing_target}; Pai & Schulz 1983 / Argyrou & Blanchard 2004)"
+            ),
+        );
+    }
+    note
 }
 
 fn append_multidomain_composite_projection_info(
@@ -543,9 +583,19 @@ fn append_unmodeled_odd_cys_secreted_diagnostic(
     true
 }
 
+fn format_pos_list_preview(positions: &[ConstructPos1]) -> String {
+    positions
+        .iter()
+        .take(4)
+        .map(|p| format!("Cys{p}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn append_exposed_free_cys_diagnostic(
     chain: &ChainViabilityDto,
     exposed_free_cys: &[pvault_3d::ExposedFreeCysDto],
+    unpaired_igg_hinge_cys: &[ConstructPos1],
     counts: SurfaceCysCounts,
     intent: ConstructCompartmentIntent,
     out: &mut Vec<ConstructDiagnosticItemDto>,
@@ -559,15 +609,74 @@ fn append_exposed_free_cys_diagnostic(
     } else {
         String::new()
     };
-    let (severity, remediation) = if intent == ConstructCompartmentIntent::Secreted {
+    let hinge_count = unpaired_igg_hinge_cys.len();
+    let non_hinge_count = counts.exposed_free_total.saturating_sub(hinge_count);
+    let (severity, message, remediation) = if hinge_count > 0 && non_hinge_count == 0 {
+        let hinge_preview = format_pos_list_preview(unpaired_igg_hinge_cys);
+        let sev = if intent == ConstructCompartmentIntent::Secreted {
+            ConstructDiagnosticSeverity::Warning
+        } else {
+            ConstructDiagnosticSeverity::Info
+        };
+        (
+            sev,
+            format!(
+                "{} unpaired solvent-exposed IgG heavy-chain core-hinge C-x(2)-C cysteine(s) detected in single-copy stoichiometry [{hinge_preview}] (HSE-up <= 12; {} disulfide pair(s){metal_clause}, {} buried free Cys); these cysteines normally form HC-HC inter-chain disulfides in the physiological H2L2 tetramer.",
+                counts.exposed_free_total, counts.disulfide_pairs_total, counts.buried_free
+            ),
+            "Submit full native IgG H2L2 stoichiometry (2x heavy chain + 2x light chain) to audit physiological HC-HC hinge disulfide pairing rather than mutating native hinge cysteines to Ser/Ala.".to_owned(),
+        )
+    } else if hinge_count > 0 {
+        let hinge_preview = format_pos_list_preview(unpaired_igg_hinge_cys);
+        let non_hinge_preview = exposed_free_cys
+            .iter()
+            .filter(|c| !unpaired_igg_hinge_cys.contains(&c.residue_1based))
+            .take(4)
+            .map(|c| format!("Cys{}", c.residue_1based))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sev = if intent == ConstructCompartmentIntent::Secreted {
+            ConstructDiagnosticSeverity::Warning
+        } else {
+            ConstructDiagnosticSeverity::Info
+        };
+        let non_hinge_action = if intent == ConstructCompartmentIntent::Secreted {
+            format!(
+                "mutate only the {non_hinge_count} non-hinge unpaired free Cys ({non_hinge_preview}) to Ser/Ala to prevent intermolecular disulfide scrambling"
+            )
+        } else {
+            format!(
+                "maintain 1-5 mM TCEP/DTT reducing buffer hygiene for the {non_hinge_count} non-hinge free Cys ({non_hinge_preview})"
+            )
+        };
+        (
+            sev,
+            format!(
+                "{} unpaired solvent-exposed free-thiol cysteine(s) detected in 3D structure{preview_clause} (HSE-up <= 12; {hinge_count} native IgG core-hinge C-x(2)-C Cys [{hinge_preview}] unpaired in single-copy stoichiometry plus {non_hinge_count} non-hinge free Cys; {} disulfide pair(s){metal_clause}, {} buried free Cys).",
+                counts.exposed_free_total, counts.disulfide_pairs_total, counts.buried_free
+            ),
+            format!(
+                "Submit full native IgG H2L2 stoichiometry (2xHC + 2xLC) to pair native hinge cysteines [{hinge_preview}] (do not mutate hinge Cys to Ser/Ala), and {non_hinge_action}."
+            ),
+        )
+    } else if intent == ConstructCompartmentIntent::Secreted {
         (
             ConstructDiagnosticSeverity::Warning,
-            "Mutate exposed unpaired free Cys to Ser/Ala to prevent intermolecular disulfide scrambling in the secretory pathway.",
+            format!(
+                "{} unpaired solvent-exposed free-thiol cysteine(s) detected in 3D structure{preview_clause} (HSE-up <= 12; {} disulfide pair(s){metal_clause}, {} buried free Cys).",
+                counts.exposed_free_total, counts.disulfide_pairs_total, counts.buried_free
+            ),
+            "Mutate exposed unpaired free Cys to Ser/Ala to prevent intermolecular disulfide scrambling in the secretory pathway.".to_owned(),
         )
     } else {
         (
             ConstructDiagnosticSeverity::Info,
-            "Maintain 1-5 mM TCEP/DTT reducing buffer hygiene during purification and storage.",
+            format!(
+                "{} unpaired solvent-exposed free-thiol cysteine(s) detected in 3D structure{preview_clause} (HSE-up <= 12; {} disulfide pair(s){metal_clause}, {} buried free Cys).",
+                counts.exposed_free_total, counts.disulfide_pairs_total, counts.buried_free
+            ),
+            "Maintain 1-5 mM TCEP/DTT reducing buffer hygiene during purification and storage."
+                .to_owned(),
         )
     };
     out.push(
@@ -577,22 +686,25 @@ fn append_exposed_free_cys_diagnostic(
             ConstructDiagnosticCategory::SurfaceAndDisulfide,
             ConstructSpan1::try_new(first.residue_1based, first.residue_1based),
             AuditDiagnosticCode::ExposedFreeCysteine3d,
-            format!(
-                "{} unpaired solvent-exposed free-thiol cysteine(s) detected in 3D structure{preview_clause} (HSE-up <= 12; {} disulfide pair(s){metal_clause}, {} buried free Cys).",
-                counts.exposed_free_total, counts.disulfide_pairs_total, counts.buried_free
-            ),
+            message,
         )
         .with_remediation(remediation),
     );
     true
 }
 
+struct Surface3dPassMeta<'a> {
+    catalytic_cxxc_pairs_count: u16,
+    catalytic_flavoprotein_cxxxxc_pairs_count: u16,
+    flavoprotein_cxxxxc_pairs: &'a [[ConstructPos1; 2]],
+    suppressed_exposed_free_cys_count: u16,
+    interchain_disulfide_coverage: InterchainDisulfideCoverage,
+}
+
 fn append_surface_3d_pass_or_multimer_skipped(
     chain: &ChainViabilityDto,
     counts: SurfaceCysCounts,
-    catalytic_cxxc_pairs_count: u16,
-    suppressed_exposed_free_cys_count: u16,
-    interchain_disulfide_coverage: InterchainDisulfideCoverage,
+    meta: &Surface3dPassMeta<'_>,
     policy: AuditPolicyContext,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
@@ -601,14 +713,16 @@ fn append_surface_3d_pass_or_multimer_skipped(
     } else {
         String::new()
     };
-    let exposed_summary = if suppressed_exposed_free_cys_count > 0 {
+    let exposed_summary = if meta.suppressed_exposed_free_cys_count > 0 {
         format!(
-            "0 actionable exposed free Cys; {suppressed_exposed_free_cys_count} membrane/intent-suppressed exposed free Cys"
+            "0 actionable exposed free Cys; {} membrane/intent-suppressed exposed free Cys",
+            meta.suppressed_exposed_free_cys_count
         )
     } else {
         "0 exposed free Cys".to_owned()
     };
-    if interchain_disulfide_coverage == InterchainDisulfideCoverage::MultimerNoCoComplexTemplate
+    if meta.interchain_disulfide_coverage
+        == InterchainDisulfideCoverage::MultimerNoCoComplexTemplate
         && counts.disulfide_pairs_total == 0
         && counts.interchain_disulfide_cys == 0
     {
@@ -624,9 +738,11 @@ fn append_surface_3d_pass_or_multimer_skipped(
             ),
         ));
     } else {
-        let cxxc_note = format_catalytic_cxxc_note(
+        let catalytic_note = format_catalytic_redox_note(
             chain.surface_audit.as_ref(),
-            catalytic_cxxc_pairs_count,
+            meta.catalytic_cxxc_pairs_count,
+            meta.catalytic_flavoprotein_cxxxxc_pairs_count,
+            meta.flavoprotein_cxxxxc_pairs,
             policy,
         );
         out.push(make_chain_pass_diagnostic(
@@ -635,7 +751,7 @@ fn append_surface_3d_pass_or_multimer_skipped(
             None,
             AuditDiagnosticCode::Surface3dAndCysPass,
             format!(
-                "3D cysteine redox and disulfide geometry check passed ({exposed_summary}, {} disulfide pair(s){metal_note}, {} buried free Cys{cxxc_note}).",
+                "3D cysteine redox and disulfide geometry check passed ({exposed_summary}, {} disulfide pair(s){metal_note}, {} buried free Cys{catalytic_note}).",
                 counts.disulfide_pairs_total, counts.buried_free
             ),
         ));
@@ -655,9 +771,12 @@ fn append_chain_3d_surface_diagnostics(
         actionable_exposed_free_cys,
         actionable_exposed_free_cys_total_count,
         suppressed_exposed_free_cys_count,
+        unpaired_igg_hinge_cys,
         disulfide_pairs_total_count,
         structural_disulfide_pairs_count,
         catalytic_cxxc_pairs_count,
+        catalytic_flavoprotein_cxxxxc_pairs_count,
+        flavoprotein_cxxxxc_pairs,
         interchain_disulfide_cys_count,
         metal_coordinated_cys_count,
         buried_free_cys_count,
@@ -683,6 +802,7 @@ fn append_chain_3d_surface_diagnostics(
     let cys_diag = append_exposed_free_cys_diagnostic(
         chain,
         actionable_exposed_free_cys,
+        unpaired_igg_hinge_cys,
         actionable_counts,
         intent,
         out,
@@ -693,8 +813,8 @@ fn append_chain_3d_surface_diagnostics(
             policy.effective_host,
             biology,
             chain.surface_audit.as_ref(),
-            structural_ss,
-            interchain_ss_cys,
+            flavoprotein_cxxxxc_pairs,
+            (structural_ss, interchain_ss_cys),
             out,
         );
     }
@@ -713,9 +833,14 @@ fn append_chain_3d_surface_diagnostics(
         append_surface_3d_pass_or_multimer_skipped(
             chain,
             actionable_counts,
-            *catalytic_cxxc_pairs_count,
-            *suppressed_exposed_free_cys_count,
-            *interchain_disulfide_coverage,
+            &Surface3dPassMeta {
+                catalytic_cxxc_pairs_count: *catalytic_cxxc_pairs_count,
+                catalytic_flavoprotein_cxxxxc_pairs_count:
+                    *catalytic_flavoprotein_cxxxxc_pairs_count,
+                flavoprotein_cxxxxc_pairs,
+                suppressed_exposed_free_cys_count: *suppressed_exposed_free_cys_count,
+                interchain_disulfide_coverage: *interchain_disulfide_coverage,
+            },
             policy,
             out,
         );
@@ -1554,7 +1679,7 @@ pub(crate) fn chain_warrants_ortholog_rescue(
     }
     // INV-PR3-SAP-DIPOLE-GATING-11: gate SAP-8Å ortholog rescue strictly to Secreted constructs
     // or antibody Ig folds so cytosolic globular folds do not receive SAP-triggered rescue.
-    if (intent == ConstructCompartmentIntent::Secreted || ctx.biology.antibody_ig_v)
+    if (intent == ConstructCompartmentIntent::Secreted || ctx.biology.ig_class.is_antibody_ig_v())
         && !is_omp
         && chain.surface_audit.as_ref().is_some_and(|s| {
             s.max_sap_8a.is_finite() && s.max_sap_8a >= pvault_3d::SAP_8A_PATCH_THRESHOLD
@@ -1584,7 +1709,7 @@ fn append_backup_ortholog_diagnostic(
 ) {
     let biology = ctx.biology;
     let ortholog_ctx = ctx.ortholog_ctx;
-    if biology.antibody_ig_v {
+    if biology.ig_class.is_antibody_ig_v() {
         return;
     }
     let Some(top_orth) = chain.backup_orthologs.first() else {

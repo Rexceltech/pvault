@@ -32,7 +32,8 @@ mod proptest_metamorphic;
 mod tests;
 
 pub use chain_eval::outcomes::{
-    CropDecision, CropReason, DisulfideClass, TagCassetteOutcome, classify_disulfide_pair,
+    CropDecision, CropReason, DisulfideClass, DisulfideRedoxContext, TagCassetteOutcome,
+    classify_disulfide_pair, classify_disulfide_pair_with_context,
 };
 pub use coherence::{CoherenceViolation, CoherenceViolationKind, check_report_coherence};
 pub use diagnostics::AuditDiagnosticCode;
