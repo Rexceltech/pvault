@@ -372,20 +372,14 @@ fn run_core_audit(
     let parsed = parse_audit_chains_tolerant(fasta);
     let mut q = ConstructAuditQuery::new(fasta);
     q.intent = intent;
+    let modes = vec![ChainAuditExecutionMode::FullProtein; parsed.chains.len()];
+    let prepared = crate::AuditSvc(svc)
+        .prepare_chains_for_audit(&parsed.chains, &modes, explicit_cid, None)
+        .expect("prepare");
+    let cargo_chains: Vec<_> = prepared.iter().map(|p| p.cargo_chain.clone()).collect();
     let search = crate::AuditSvc(svc)
-        .search_audit_chain_clusters(&parsed.chains, &[], explicit_cid, None, q.pass_mode, None)
+        .search_audit_chain_clusters(&cargo_chains, &[], explicit_cid, None, q.pass_mode, None)
         .expect("search");
-    let prepared: Vec<_> = parsed
-        .chains
-        .iter()
-        .cloned()
-        .map(|c| {
-            crate::chain_eval::frames::PreparedChain::from_raw(
-                c,
-                ChainAuditExecutionMode::FullProtein,
-            )
-        })
-        .collect();
     crate::AuditSvc(svc)
         .build_construct_audit_report_core(crate::AuditCoreRequest {
             prepared: &prepared,
@@ -1041,4 +1035,166 @@ fn pr1_req5_coherence_rule28_and_rule20_ecoli_nglyc() {
             .iter()
             .any(|v| v.kind == CoherenceViolationKind::EcoliSecretedEukaryoticNglyc)
     );
+}
+
+fn build_asymmetric_homomer_fixture(
+    dir: &std::path::Path,
+) -> (VaultService<LocalMmapStorage>, ChainStructuralHitCsr) {
+    let sto = build_deep_stockholm("HOM_FAM", "HOM_Q", FAB_L_105);
+    let seq_6k0y = {
+        let mut b = FAB_L_105.as_bytes()[..101].to_vec();
+        b[3] = b'A';
+        b[4] = b'E';
+        String::from_utf8(b).expect("ascii")
+    };
+    let seq_5dk3_a = &FAB_L_105[..80]; // 76% cov
+    let atoms_6k0y = synthesize_compact_globular_backbone(&parse_res(&seq_6k0y));
+    let atoms_5dk3_a = synthesize_compact_globular_backbone(&parse_res(seq_5dk3_a));
+    let mut atoms_5dk3_b = synthesize_compact_globular_backbone(&parse_res(FAB_L_105));
+    for atom in &mut atoms_5dk3_b {
+        for p in [
+            &mut atom.n,
+            &mut atom.ca,
+            &mut atom.c,
+            &mut atom.o,
+            &mut atom.cb,
+        ] {
+            p[1] += 5.0;
+        }
+    }
+    let svc = build_service_with_sto_and_p3d(
+        dir,
+        &sto,
+        vec![
+            make_p3d_chain_from_atoms(
+                "6K0Y_A",
+                Some("HOM_Q"),
+                &seq_6k0y,
+                StructureSource::WwPdb,
+                Some(1.2),
+                &atoms_6k0y,
+                &[],
+            ),
+            make_p3d_chain_from_atoms(
+                "5DK3_A",
+                Some("HOM_Q"),
+                seq_5dk3_a,
+                StructureSource::WwPdb,
+                Some(2.5),
+                &atoms_5dk3_a,
+                &[],
+            ),
+            make_p3d_chain_from_atoms(
+                "5DK3_B",
+                Some("HOM_Q"),
+                FAB_L_105,
+                StructureSource::WwPdb,
+                Some(2.5),
+                &atoms_5dk3_b,
+                &[],
+            ),
+        ],
+    );
+    let p3d = svc.structure_vault().expect("p3d");
+    let cid_5dk3_a = p3d
+        .resolve_primary_chain_id_for_selector("5DK3_A")
+        .expect("5DK3_A")
+        .get();
+    let cid_5dk3_b = p3d
+        .resolve_primary_chain_id_for_selector("5DK3_B")
+        .expect("5DK3_B")
+        .get();
+
+    let mut hits = ChainStructuralHitCsr::with_chain_capacity(2);
+    let per_chain = vec![
+        mk_hit(cid_5dk3_a, "5DK3_A", 100, 76, 80, 0.90),
+        mk_hit(cid_5dk3_b, "5DK3_B", 100, 100, 105, 0.96),
+    ];
+    hits.push_chain_hits(per_chain.clone());
+    hits.push_chain_hits(per_chain);
+    (svc, hits)
+}
+
+#[test]
+fn pr1_req1_homomer_asymmetric_asu_promotes_complete_copy_and_is_permutation_invariant() {
+    // Homodimer where ASU chain 5DK3_A is truncated (76% cov, failing 76 + 10 < 96 vs Phase A's
+    // 1.2 Å 6K0Y_A at 96% cov), while ASU chain 5DK3_B is complete (100% cov).
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (svc, hits) = build_asymmetric_homomer_fixture(tmp.path());
+
+    for fasta in [
+        format!(">HOM_1\n{FAB_L_105}\n>HOM_2\n{FAB_L_105}\n"),
+        format!(">HOM_2\n{FAB_L_105}\n>HOM_1\n{FAB_L_105}\n"),
+    ] {
+        let rep = run_core_audit(
+            &svc,
+            &fasta,
+            ConstructCompartmentIntent::Secreted,
+            &hits,
+            None,
+        );
+        assert_eq!(rep.novelty_status, ConstructNoveltyStatus::AlreadySolved);
+        assert_eq!(
+            rep.chains[0]
+                .surface_audit
+                .as_ref()
+                .and_then(|s| s.template_accession.as_deref()),
+            Some("5DK3_B"),
+            "Homomer representative must promote complete ASU copy 5DK3_B over truncated 5DK3_A / 6K0Y_A"
+        );
+        assert_eq!(rep.chains[1].identical_to_chain_id, Some(1));
+        assert!(
+            check_report_coherence(&rep).is_empty(),
+            "Coherence must pass with zero violations: {:?}",
+            check_report_coherence(&rep)
+        );
+    }
+}
+
+#[test]
+fn pr1_req1_same_cargo_differently_tagged_copies_share_solved_target_permutation_invariantly() {
+    // Differently-tagged copies of the same cargo (`[His6-TEV-FAB_L, FAB_L]` and reversed) cannot
+    // clone each other's spines because `eval_chain.residues` differ; class-level pooling must
+    // promote complete `5DK3_B` on BOTH chains identically regardless of FASTA chain order.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (svc, hits) = build_asymmetric_homomer_fixture(tmp.path());
+    let tagged_l = format!("MGSSHHHHHHSSGENLYFQG{FAB_L_105}");
+
+    for (label, fasta) in [
+        (
+            "tagged_first",
+            format!(">HIS_L\n{tagged_l}\n>BARE_L\n{FAB_L_105}\n"),
+        ),
+        (
+            "bare_first",
+            format!(">BARE_L\n{FAB_L_105}\n>HIS_L\n{tagged_l}\n"),
+        ),
+    ] {
+        let rep = run_core_audit(
+            &svc,
+            &fasta,
+            ConstructCompartmentIntent::Secreted,
+            &hits,
+            None,
+        );
+        assert_eq!(
+            rep.novelty_status,
+            ConstructNoveltyStatus::AlreadySolved,
+            "{label}"
+        );
+        for (idx, ch) in rep.chains.iter().enumerate() {
+            assert_eq!(
+                ch.surface_audit
+                    .as_ref()
+                    .and_then(|s| s.template_accession.as_deref()),
+                Some("5DK3_B"),
+                "{label} chain #{idx} must promote complete ASU copy 5DK3_B across tag frames"
+            );
+        }
+        assert!(
+            check_report_coherence(&rep).is_empty(),
+            "{label} must have zero coherence violations: {:?}",
+            check_report_coherence(&rep)
+        );
+    }
 }

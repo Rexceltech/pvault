@@ -76,6 +76,15 @@ struct SolvedTemplatePromotionTarget<'a> {
     pdb_id: &'a str,
 }
 
+/// Evaluated Stage-5 `AlreadySolved` experimental candidate selected across a `cargo_partition`
+/// equivalence class (`INV-PR1-TEMPLATE-AUTHORITY-1`, `INV-SEAM-5`).
+struct BestSolvedPromotionCandidate<'a> {
+    target: SolvedTemplatePromotionTarget<'a>,
+    arc: std::sync::Arc<PrecomputedCluster3d>,
+    eff_cov: u8,
+    pct_id_1d: u8,
+}
+
 /// Modeled-atom coverage tolerance (percentage points) allowing a Stage-5 `AlreadySolved`
 /// co-complex or exact monomer chain with minor flexible-loop density gaps to supersede a
 /// different experimental PDB crystal (`INV-PR1-TEMPLATE-AUTHORITY-1`).
@@ -855,6 +864,23 @@ fn extract_solved_promotion_targets<'a>(
     targets
 }
 
+/// Pools all unique Stage-5 `AlreadySolved` promotion candidates mapped to any member of a
+/// `cargo_partition` equivalence class in deterministic ascending `P3dChainId` order so homomer
+/// ASU density asymmetries and differently-tagged same-cargo copies remain strictly
+/// permutation-invariant (`INV-PR1-TEMPLATE-AUTHORITY-1`, `INV-SEAM-5`).
+fn pool_class_solved_targets<'a>(
+    member_indices: &[usize],
+    per_chain_targets: &[Option<SolvedTemplatePromotionTarget<'a>>],
+) -> Vec<SolvedTemplatePromotionTarget<'a>> {
+    let mut pooled: Vec<SolvedTemplatePromotionTarget<'a>> = member_indices
+        .iter()
+        .filter_map(|&idx| per_chain_targets.get(idx).copied().flatten())
+        .collect();
+    pooled.sort_unstable_by_key(|t| t.source_cid);
+    pooled.dedup_by_key(|t| t.source_cid);
+    pooled
+}
+
 fn seed_phase_c_p3d_cache(
     template_catalog: Option<&ResolvedTemplateCatalog>,
 ) -> BTreeMap<P3dChainId, std::sync::Arc<PrecomputedCluster3d>> {
@@ -936,7 +962,7 @@ struct FreshChainSpineBuildSpec<'a> {
     exact_member_anchor: Option<ExactMemberAnchor>,
     structural_hits: &'a [P3dStructuralSearchHitDto],
     catalog_entry: Option<&'a ResolvedChainTemplateEntry>,
-    solved_target: Option<SolvedTemplatePromotionTarget<'a>>,
+    solved_targets: &'a [SolvedTemplatePromotionTarget<'a>],
 }
 
 /// Cohesive cargo- and eval-frame template + signal-peptide resolution bundle returned by
@@ -1905,20 +1931,70 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         Some(arc)
     }
 
-    /// Reconciles Phase A's independently ranked `primary_3d` against a Stage-5 `AlreadySolved`
-    /// assembly/monomer chain BEFORE NeRF-decoding surface, disulfides, and holo cofactors
-    /// (`INV-PR1-TEMPLATE-AUTHORITY-1`). Preserves explicit `--cluster-id`, explicit FASTA header
-    /// pins (`AF-*`, `XXXX_Y`, `chain_<id>`), and AFDB dual-track disorder handling.
+    fn select_best_solved_promotion_candidate<'a>(
+        self,
+        targets: &[SolvedTemplatePromotionTarget<'a>],
+        cargo_residues: &[Residue],
+        sp_cleavage_pos: usize,
+        p3d_cache: &mut BTreeMap<P3dChainId, std::sync::Arc<PrecomputedCluster3d>>,
+    ) -> Option<BestSolvedPromotionCandidate<'a>> {
+        let mut best: Option<BestSolvedPromotionCandidate<'a>> = None;
+        for &target in targets {
+            let Some(arc) = self.load_cached_valid_p3d_arc(target.source_cid, p3d_cache) else {
+                continue;
+            };
+            if !arc
+                .resolved_3d
+                .structure_source
+                .is_some_and(StructureSource::is_experimental)
+            {
+                continue;
+            }
+            let proj = AtomConstructProjection::<Construct>::build(&arc, cargo_residues);
+            let cov = proj.projected_identity_and_coverage(
+                arc.active_3d_residues(),
+                cargo_residues,
+                sp_cleavage_pos,
+            );
+            if !cov.meets_construct_homology(cargo_residues.len()) {
+                continue;
+            }
+            let eff_cov = cov.effective_cov_pct(true);
+            let pct_id_1d = cov.pct_id_1d;
+            let cand_key = (eff_cov, pct_id_1d, core::cmp::Reverse(target.source_cid));
+            let dominates = best.as_ref().is_none_or(|b| {
+                cand_key
+                    > (
+                        b.eff_cov,
+                        b.pct_id_1d,
+                        core::cmp::Reverse(b.target.source_cid),
+                    )
+            });
+            if dominates {
+                best = Some(BestSolvedPromotionCandidate {
+                    target,
+                    arc,
+                    eff_cov,
+                    pct_id_1d,
+                });
+            }
+        }
+        best
+    }
+
+    /// Reconciles Phase A's independently ranked `primary_3d` against the class-pooled Stage-5
+    /// `AlreadySolved` assembly/monomer candidates BEFORE NeRF-decoding surface, disulfides, and
+    /// holo cofactors (`INV-PR1-TEMPLATE-AUTHORITY-1`). Preserves explicit `--cluster-id`,
+    /// explicit FASTA header pins (`AF-*`, `XXXX_Y`, `chain_<id>`), and AFDB dual-track disorder
+    /// handling, while ensuring permutation invariance across homomer ASU density asymmetries and
+    /// differently-tagged copies of the same cargo.
     fn reconcile_solved_primary_template(
         self,
         spec: &FreshChainSpineBuildSpec<'_>,
         resolved: &mut ResolvedSpineTemplatesAndSp,
         p3d_cache: &mut BTreeMap<P3dChainId, std::sync::Arc<PrecomputedCluster3d>>,
     ) {
-        let Some(target) = spec.solved_target else {
-            return;
-        };
-        if spec.forced_cid.is_some() {
+        if spec.solved_targets.is_empty() || spec.forced_cid.is_some() {
             return;
         }
         if !spec.header_agnostic
@@ -1927,38 +2003,26 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         {
             return;
         }
-        if resolved
-            .primary_3d
-            .as_deref()
-            .is_some_and(|inc| precomputed_chain_id(inc) == target.source_cid)
-        {
-            return;
-        }
-        let Some(solved_arc) = self.load_cached_valid_p3d_arc(target.source_cid, p3d_cache) else {
-            return;
-        };
-        if !solved_arc
-            .resolved_3d
-            .structure_source
-            .is_some_and(StructureSource::is_experimental)
-        {
-            return;
-        }
         let cargo_residues = spec.cargo_chain.residues.as_slice();
         let sp_cleavage_pos = resolve_cassette_aware_sp_cleavage_pos(
             spec.cargo_chain.as_polypeptide_slice(),
             resolved.cargo_sp_override,
         );
-        let solved_proj = AtomConstructProjection::<Construct>::build(&solved_arc, cargo_residues);
-        let solved_cov = solved_proj.projected_identity_and_coverage(
-            solved_arc.active_3d_residues(),
+        let Some(best) = self.select_best_solved_promotion_candidate(
+            spec.solved_targets,
             cargo_residues,
             sp_cleavage_pos,
-        );
-        if !solved_cov.meets_construct_homology(cargo_residues.len()) {
+            p3d_cache,
+        ) else {
+            return;
+        };
+        if resolved
+            .primary_3d
+            .as_deref()
+            .is_some_and(|inc| precomputed_chain_id(inc) == best.target.source_cid)
+        {
             return;
         }
-        let solved_eff_cov = solved_cov.effective_cov_pct(true);
         let should_promote = match resolved.primary_3d.as_deref() {
             None => true,
             Some(inc)
@@ -1974,8 +2038,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     sp_cleavage_pos,
                 );
                 let solved_tier = (
-                    TemplateIdentityTier::from_pct_id(solved_cov.pct_id_1d),
-                    TemplateCoverageTier::from_pct(solved_eff_cov),
+                    TemplateIdentityTier::from_pct_id(best.pct_id_1d),
+                    TemplateCoverageTier::from_pct(best.eff_cov),
                 );
                 let inc_tier = (
                     TemplateIdentityTier::from_pct_id(inc_cov.pct_id_1d),
@@ -1992,10 +2056,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                         sp_cleavage_pos,
                     )
                     .effective_cov_pct(true);
-                if precomputed_template_matches_pdb_id(inc, target.pdb_id) {
-                    solved_eff_cov > inc_eff_cov
+                if precomputed_template_matches_pdb_id(inc, best.target.pdb_id) {
+                    best.eff_cov > inc_eff_cov
                 } else {
-                    solved_eff_cov.saturating_add(SOLVED_TEMPLATE_PROMOTION_COV_TOLERANCE_PCT)
+                    best.eff_cov
+                        .saturating_add(SOLVED_TEMPLATE_PROMOTION_COV_TOLERANCE_PCT)
                         >= inc_eff_cov
                 }
             }
@@ -2003,7 +2068,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         if !should_promote {
             return;
         }
-        if let Some(prev) = resolved.primary_3d.replace(solved_arc)
+        if let Some(prev) = resolved.primary_3d.replace(best.arc)
             && resolved.afdb_disorder_track.is_none()
             && !prev
                 .resolved_3d
@@ -2289,6 +2354,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let mut spine_slots: Vec<Option<PrecomputedChainSpine>> = (0..n).map(|_| None).collect();
 
         for class in asm_input.partition.classes() {
+            let class_solved_targets =
+                pool_class_solved_targets(&class.member_indices, &solved_targets);
             let mut class_built: Vec<(SpineClassKey, usize)> = Vec::new();
             for &idx in &class.member_indices {
                 let prep = &asm_input.prepared[idx];
@@ -2337,7 +2404,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                         exact_member_anchor: exact_member_anchors.get(idx).copied().flatten(),
                         structural_hits: asm_input.per_chain_hits.hits_for_chain(idx),
                         catalog_entry,
-                        solved_target: solved_targets[idx],
+                        solved_targets: &class_solved_targets,
                     },
                     &mut p3d_cache,
                 );
