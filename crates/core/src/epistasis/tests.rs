@@ -4515,3 +4515,170 @@ fn rm153_conservation_partition_protects_exposed_hotspots_and_fails_closed_shall
     assert!((table.column_conservation(1) - 1.0).abs() < 1e-6);
     assert!(table.column_conservation(2) < 1e-5);
 }
+
+fn build_rm155_synthetic_msa(
+    n_cols: usize,
+    n_rows: usize,
+) -> (Vec<Residue>, Vec<u8>, Vec<[f32; 20]>) {
+    let centroid = vec![Residue::A; n_cols];
+    let mut flat = vec![Residue::A.as_u8(); n_rows * n_cols];
+    for r in 0..n_rows {
+        let mut_aa = Residue::ALL[(r % 5) + 1].as_u8();
+        flat[r * n_cols] = mut_aa;
+        if r % 2 == 0 {
+            flat[r * n_cols + 1] = mut_aa;
+            flat[r * n_cols + 2] = Residue::ALL[(r % 4) + 6].as_u8();
+        }
+        if r % 3 == 0 {
+            flat[r * n_cols + 3] = Residue::D.as_u8();
+        }
+    }
+    let mut base_dms = vec![[-2.0f32; 20]; n_cols];
+    for (c, &aa) in centroid.iter().enumerate() {
+        base_dms[c][aa.as_usize()] = 0.0;
+    }
+    (centroid, flat, base_dms)
+}
+
+#[test]
+fn rm155_epistatic_neff_shrinkage_and_gemme_depth_scaling() {
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -10.0, 0.0] {
+        assert_eq!(epistatic_neff_shrinkage_weight(bad), 0.0);
+    }
+    let w10 = epistatic_neff_shrinkage_weight(10.0);
+    let w200 = epistatic_neff_shrinkage_weight(EPISTATIC_NEFF_SHRINKAGE_HALF_SAT);
+    let w1000 = epistatic_neff_shrinkage_weight(1000.0);
+    assert!(w10 > 0.0 && w10 < w200 && w200 < w1000 && w1000 < 1.0);
+    assert!((w200 - 0.5).abs() < 1e-6);
+
+    let (centroid, flat, base_dms) = build_rm155_synthetic_msa(8, 80);
+    let g_shallow = compute_gemme_epistasis_from_flat_msa(&centroid, &flat, 80, 10.0, &base_dms)
+        .expect("shallow gemme");
+    let g_med = compute_gemme_epistasis_from_flat_msa(&centroid, &flat, 80, 100.0, &base_dms)
+        .expect("medium gemme");
+    let g_deep = compute_gemme_epistasis_from_flat_msa(&centroid, &flat, 80, 1000.0, &base_dms)
+        .expect("deep gemme");
+    let epi_l1 = |g: &GemmeEpistasisResult| -> f32 {
+        g.dms_delta_e_epistatic
+            .iter()
+            .flat_map(|row| row.iter())
+            .map(|v| v.abs())
+            .sum()
+    };
+    assert!(epi_l1(&g_shallow) > 0.0);
+    assert!(epi_l1(&g_shallow) < epi_l1(&g_med));
+    assert!(epi_l1(&g_med) < epi_l1(&g_deep));
+}
+
+#[test]
+fn rm155_potts_coupling_shrinkage_with_effective_neff_and_pvep_roundtrip() {
+    let n_cols = 8usize;
+    let n_rows = 80usize;
+    let (centroid, flat, base_dms) = build_rm155_synthetic_msa(n_cols, n_rows);
+    let mut masks = vec![[SampledRowBitmask::default(); 21]; n_cols];
+    for r in 0..n_rows {
+        for c in 0..n_cols {
+            let aa = usize::from(flat[r * n_cols + c]);
+            masks[c][aa].set(r);
+            masks[c][NON_GAP_BITMASK_SLOT].set(r);
+        }
+    }
+    let report = ColumnEpistasisReport {
+        cluster_id: ClusterId::new(155).expect("nonzero"),
+        evaluated_seqs: u32::try_from(n_rows).expect("rows fit u32"),
+        active_columns: 4,
+        coordinate_frame: crate::epistasis::EpistasisCoordinateFrame::Centroid,
+        top_couplings: Vec::new(),
+    };
+    let table_80 = HoistedClusterEpistasisTable::from_input(HoistedEpistasisBuildInput {
+        centroid_residues: centroid.clone(),
+        sampled_rows: u16::try_from(n_rows).expect("rows fit u16"),
+        effective_neff: 80.0,
+        col_residue_masks: masks,
+        dms_delta_e: base_dms,
+        ultraconserved_flags: vec![false; n_cols],
+        dominant_residues: centroid.clone(),
+        epistasis_report: report,
+        apc_init: ApcMiInitMode::ComputeIfDeep,
+    })
+    .with_potts_from_flat_msa(&flat, n_rows, 8, PottsSolverConfig::default());
+
+    let potts_80 = table_80.potts_model().expect("solved potts at neff=80");
+    assert!((potts_80.coupling_shrinkage() - epistatic_neff_shrinkage_weight(80.0)).abs() < 1e-6);
+    let wt_ctx_80 = table_80.prepare_wt_epistasis_context(&centroid);
+    let potts_wt_80 = wt_ctx_80
+        .prepare_potts_wt_context(&table_80)
+        .expect("potts wt ctx 80");
+    let (_, dj_80) = wt_ctx_80.evaluate_wt_potts_delta_bits(
+        &table_80,
+        &potts_wt_80,
+        &[(0, Residue::C), (1, Residue::C)],
+    );
+
+    let table_800 = table_80.clone().with_effective_neff(800.0);
+    let potts_800 = table_800.potts_model().expect("solved potts at neff=800");
+    assert!((potts_800.coupling_shrinkage() - epistatic_neff_shrinkage_weight(800.0)).abs() < 1e-6);
+    let wt_ctx_800 = table_800.prepare_wt_epistasis_context(&centroid);
+    let potts_wt_800 = wt_ctx_800
+        .prepare_potts_wt_context(&table_800)
+        .expect("potts wt ctx 800");
+    let (_, dj_800) = wt_ctx_800.evaluate_wt_potts_delta_bits(
+        &table_800,
+        &potts_wt_800,
+        &[(0, Residue::C), (1, Residue::C)],
+    );
+    assert!(
+        dj_800.abs() >= dj_80.abs(),
+        "deeper neff must shrink pairwise ΔJ less: |{dj_800}| vs |{dj_80}|"
+    );
+
+    let wire = table_80.encode_wire_bytes();
+    let decoded = HoistedClusterEpistasisTable::decode_wire_bytes(&wire).expect("valid PVEP");
+    let decoded_potts = decoded.potts_model().expect("lazy decoded potts");
+    assert!((decoded_potts.coupling_shrinkage() - potts_80.coupling_shrinkage()).abs() < 1e-6);
+    let decoded_bumped = decoded.with_effective_neff(800.0);
+    let bumped_potts = decoded_bumped
+        .potts_model()
+        .expect("re-resolved lazy potts");
+    assert!((bumped_potts.coupling_shrinkage() - potts_800.coupling_shrinkage()).abs() < 1e-6);
+}
+
+#[test]
+fn rm155_rost_twilight_zone_hill4_reliability_ramp_and_monotonicity() {
+    let deep_neff = 250.0_f32;
+    let exact_wt = MsaFusionContext::new_sanitized(deep_neff, 1.0);
+    let expected_depth_rel = deep_neff / (deep_neff + ADAPTIVE_FUSION_NEFF_HALF_SAT);
+    assert!(
+        (exact_wt.reliability() - expected_depth_rel).abs() < 1e-6,
+        "at wt_id = 1.0 Rost Hill-4 ramp must equal exact f_depth"
+    );
+    assert_eq!(
+        MsaFusionContext::new_sanitized(deep_neff, 0.0).reliability(),
+        0.0
+    );
+    assert_eq!(
+        MsaFusionContext::new_sanitized(deep_neff, f32::NAN).reliability(),
+        0.0
+    );
+
+    // Strict monotonicity across (0, 1]
+    let mut prev = 0.0_f32;
+    for pct in [5u32, 15, 18, 25, 35, 50, 75, 100] {
+        let u = (pct as f32) / 100.0;
+        let r = MsaFusionContext::new_sanitized(deep_neff, u).reliability();
+        assert!(
+            r > prev && r <= 1.0,
+            "expected strict increase at u={u}: {r} <= {prev}"
+        );
+        prev = r;
+    }
+
+    // >= 4x stronger attenuation than legacy u^2 below the 25% Rost twilight-zone threshold (u = 0.176).
+    let u_twilight = 0.176_f32;
+    let r_twilight = MsaFusionContext::new_sanitized(deep_neff, u_twilight).reliability();
+    let legacy_u2 = expected_depth_rel * u_twilight * u_twilight;
+    assert!(
+        r_twilight * 4.0 < legacy_u2,
+        "expected >= 4x stronger twilight-zone attenuation at u={u_twilight}: {r_twilight} vs legacy {legacy_u2}"
+    );
+}

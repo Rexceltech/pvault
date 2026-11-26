@@ -46,6 +46,11 @@ pub const MIN_MPNN_3D_COVERAGE_FRAC: f32 = 0.50;
 /// $f_{\text{depth}}(N_{\text{eff}})$.
 pub const ADAPTIVE_FUSION_NEFF_HALF_SAT: f32 = super::MIN_EPISTASIS_PAIRWISE_NEFF;
 
+/// Rost (1999) twilight-zone sequence-identity midpoint (`u_0 = 0.25`) governing the normalized
+/// Hill-4 twilight-zone attenuation factor `g_Rost(u)` inside [`MsaFusionContext::reliability`]
+/// (`INV-MSA-POOL-QUALITY-1`).
+pub const ADAPTIVE_FUSION_ROST_TWILIGHT_ID: f32 = 0.25;
+
 /// `AlphaFold2` globular fold confidence midpoint (`pLDDT = 70.0`, Jumper et al. 2021).
 const ADAPTIVE_FUSION_PLDDT_MIDPOINT: f64 = 70.0;
 
@@ -313,7 +318,8 @@ impl MsaFusionContext {
     }
 
     /// Evaluates the smooth MSA evolutionary precision $r_{\text{MSA}} \in [0.0, 1.0]$
-    /// (`Hopf et al. 2017`; `Notin et al. 2023`; `Rost 1999`).
+    /// (`Hopf et al. 2017`; `Notin et al. 2023`; `Rost 1999`, `INV-MSA-POOL-QUALITY-1`):
+    /// $$r_{\text{MSA}} = \frac{N_{\text{eff}}}{N_{\text{eff}} + 64.0} \cdot u^2 \cdot \frac{u^4}{u^4 + 0.25^4}(1 + 0.25^4)$$
     #[inline]
     #[must_use]
     pub fn reliability(self) -> f32 {
@@ -322,7 +328,12 @@ impl MsaFusionContext {
             return 0.0;
         }
         let f_depth = clean.eff_neff / (clean.eff_neff + ADAPTIVE_FUSION_NEFF_HALF_SAT);
-        let f_id = clean.wt_id_frac * clean.wt_id_frac;
+        let u2 = clean.wt_id_frac * clean.wt_id_frac;
+        let u4 = u2 * u2;
+        let u0_2 = ADAPTIVE_FUSION_ROST_TWILIGHT_ID * ADAPTIVE_FUSION_ROST_TWILIGHT_ID;
+        let u0_4 = u0_2 * u0_2;
+        let g_rost = (u4 / (u4 + u0_4)) * (1.0 + u0_4);
+        let f_id = (u2 * g_rost).clamp(0.0, 1.0);
         (f_depth * f_id).clamp(0.0, 1.0)
     }
 }

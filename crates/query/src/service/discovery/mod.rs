@@ -29,7 +29,7 @@ use crate::reader::{
     POOLED_EPISTASIS_SHALLOW_NEFF_THRESHOLD, PooledEpistasisParams, PrositeScanMode,
     ProteinDomainArchitecture, TreeAlgorithm, TreeBuildQuery, TreeLeafLimit, TreeNodeId,
     VaultConservationExt, VaultEpistasisExt, VaultLookupExt, VaultSearchExt, VaultTreeExt,
-    build_pooled_epistasis_table,
+    build_pooled_epistasis_table_with_env_vaults,
 };
 use crate::service::{
     HomologClusterHitDto, HomologSearchDto, LookupEnrichment, MetadataFilterSpec,
@@ -864,9 +864,14 @@ impl<S: VaultStorage> VaultService<S> {
                 apc_init: pvault_core::epistasis::ApcMiInitMode::DeferUntilGatingResolved,
                 ..PooledEpistasisParams::default()
             };
-            if let Ok(Some(pooled)) =
-                build_pooled_epistasis_table(&self.reader, &clade.centroid_residues, &pool_params)
-                && pooled.pooled_cluster_count > 1
+            let env_refs: Vec<&crate::reader::VaultReader<S>> =
+                self.env_vaults.iter().map(std::sync::Arc::as_ref).collect();
+            if let Ok(Some(pooled)) = build_pooled_epistasis_table_with_env_vaults(
+                &self.reader,
+                &env_refs,
+                &clade.centroid_residues,
+                &pool_params,
+            ) && pooled.pooled_cluster_count > 1
                 && pooled.clade_profile.neff > clade.neff
             {
                 clade = pooled.clade_profile;
@@ -936,8 +941,14 @@ impl<S: VaultStorage> VaultService<S> {
             apc_init: pvault_core::epistasis::ApcMiInitMode::DeferUntilGatingResolved,
             ..PooledEpistasisParams::default()
         };
-        let Some(mut pooled) =
-            build_pooled_epistasis_table(&self.reader, anchor_residues, &pool_params)?
+        let env_refs: Vec<&crate::reader::VaultReader<S>> =
+            self.env_vaults.iter().map(std::sync::Arc::as_ref).collect();
+        let Some(mut pooled) = build_pooled_epistasis_table_with_env_vaults(
+            &self.reader,
+            &env_refs,
+            anchor_residues,
+            &pool_params,
+        )?
         else {
             return Ok(None);
         };
