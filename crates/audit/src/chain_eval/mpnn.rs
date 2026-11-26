@@ -4,6 +4,7 @@
 
 use super::outcomes::{FitnessEvalOutcome, ReferenceAnchor};
 use pvault_3d::dssp::compute_dssp_secondary_structure_with_gaps;
+use pvault_3d::hse::build_site_fusion_reliability_track;
 use pvault_3d::mpnn::{
     MAX_MPNN_RESIDUES, MpnnBackboneInput, MpnnEncodedBackbone, MpnnModelKind, MpnnScratch,
     MpnnTiedDdgOutput, encode_backbone_with_scratch, score_single_mutants_tied_ddg_from_encoded,
@@ -14,9 +15,10 @@ use pvault_3d::{
 };
 use pvault_core::epistasis::{
     ConstructFitnessSummary, FitnessSource, HoistedClusterEpistasisTable,
-    MPNN_3D_UNANCHORED_CORE_SITE_BITS, MpnnEnsembleScale, MsaMpnnConstructInput,
-    MutationalEffectClass, apply_msa_plus_mpnn_to_construct_fitness,
-    evaluate_mpnn_3d_only_construct,
+    MPNN_3D_UNANCHORED_CORE_SITE_BITS, MpnnEnsembleScale, MpnnScaleInput, MsaMpnnConstructInput,
+    MutationalEffectClass, SiteFusionReliability, SiteMembraneContext,
+    apply_msa_plus_mpnn_to_construct_fitness, build_tm_helix_mask, evaluate_mpnn_3d_only_construct,
+    project_seq_mask_to_atoms,
 };
 use pvault_core::types::{Construct, FrameProjection, ModelAtom, Residue};
 use pvault_query::service::discovery::PrecomputedCluster3d;
@@ -47,9 +49,47 @@ pub(crate) struct ChainMpnnCache {
     protein: ModelBackboneCache,
     soluble: ModelBackboneCache,
     scratch: MpnnScratch,
+    base_rel_p3d_ptr: usize,
+    base_atom_reliability: Vec<SiteFusionReliability>,
 }
 
 impl ChainMpnnCache {
+    /// Returns cached `(hse_up, SiteStructuralConfidence)` per-atom base reliability for `p3d`
+    /// (`SiteMembraneContext::Soluble`), recomputing `compute_hse_up_counts` at most once per `p3d`.
+    pub(crate) fn base_atom_reliability(
+        &mut self,
+        p3d: &PrecomputedCluster3d,
+    ) -> &[SiteFusionReliability] {
+        let ptr = std::ptr::from_ref(p3d) as usize;
+        if self.base_rel_p3d_ptr != ptr || self.base_atom_reliability.len() != p3d.atoms0.len() {
+            self.base_rel_p3d_ptr = ptr;
+            self.base_atom_reliability =
+                build_site_fusion_reliability_track(&p3d.atoms0, p3d.quality_track(), None);
+        }
+        &self.base_atom_reliability
+    }
+
+    /// Builds a per-atom [`SiteFusionReliability`] track for `(p3d, ref_residues, ref_to_atom)`,
+    /// reusing cached `(hse_up, confidence)` and overlaying any Hessa et al. (2007) TM helix mask.
+    pub(crate) fn build_atom_reliability_for_ref(
+        &mut self,
+        p3d: &PrecomputedCluster3d,
+        ref_residues: &[Residue],
+        ref_to_atom: &[Option<usize>],
+    ) -> Vec<SiteFusionReliability> {
+        let mut rel = self.base_atom_reliability(p3d).to_vec();
+        let ref_tm = build_tm_helix_mask(ref_residues);
+        if let Some(atom_tm) = project_seq_mask_to_atoms(ref_tm.as_deref(), ref_to_atom, rel.len())
+        {
+            for (slot, is_tm) in rel.iter_mut().zip(atom_tm) {
+                if is_tm {
+                    slot.membrane = SiteMembraneContext::TransmembraneHelix;
+                }
+            }
+        }
+        rel
+    }
+
     fn slot_mut(&mut self, kind: MpnnModelKind) -> &mut ModelBackboneCache {
         match kind {
             MpnnModelKind::SolubleMpnn => &mut self.soluble,
@@ -281,13 +321,16 @@ pub(crate) fn try_apply_msa_plus_mpnn_single_fitness(
         overlay_reference_onto_p3d_template(inp.p3d, inp.ref_residues)?;
     let ddg_out = cache.eval_protein_mpnn(Some(inp.mpnn_models), inp.p3d, &overlaid_ref)?;
     let ref_to_col = project_ref_to_centroid_cols(inp.ref_residues, &inp.table.centroid_residues);
-    let scale = MpnnEnsembleScale::compute_from_table_and_mapping(
-        inp.table,
-        inp.ref_residues,
-        &ref_to_col,
-        &ref_to_atom,
-        &ddg_out.ddg_log_odds,
-    )?;
+    let atom_reliability =
+        cache.build_atom_reliability_for_ref(inp.p3d, inp.ref_residues, &ref_to_atom);
+    let scale = MpnnEnsembleScale::compute_from_input(&MpnnScaleInput {
+        table: inp.table,
+        ref_residues: inp.ref_residues,
+        ref_to_col: &ref_to_col,
+        ref_to_mpnn_atom: &ref_to_atom,
+        mpnn_ddg_nats: &ddg_out.ddg_log_odds,
+        atom_reliability: Some(&atom_reliability),
+    })?;
     Some(apply_msa_plus_mpnn_to_construct_fitness(
         &MsaMpnnConstructInput {
             table: inp.table,
@@ -298,6 +341,7 @@ pub(crate) fn try_apply_msa_plus_mpnn_single_fitness(
             ref_to_col: &ref_to_col,
             ref_to_mpnn_atom: &ref_to_atom,
             mpnn_ddg_nats: &ddg_out.ddg_log_odds,
+            atom_reliability: Some(&atom_reliability),
         },
     ))
 }
@@ -396,6 +440,7 @@ pub(crate) struct PreparedBatchMpnnBundle {
     pub(crate) scale: MpnnEnsembleScale,
     pub(crate) col_to_mpnn_atom: Vec<Option<usize>>,
     pub(crate) ddg_out: Arc<MpnnTiedDdgOutput>,
+    pub(crate) atom_reliability: Vec<SiteFusionReliability>,
 }
 
 impl PreparedBatchMpnnBundle {
@@ -405,6 +450,7 @@ impl PreparedBatchMpnnBundle {
             scale: self.scale,
             col_to_mpnn_atom: &self.col_to_mpnn_atom,
             ddg_log_odds: &self.ddg_out.ddg_log_odds,
+            atom_reliability: Some(&self.atom_reliability),
         }
     }
 }
@@ -424,13 +470,15 @@ pub(crate) fn prepare_batch_mpnn_bundle(
     let (overlaid_q, ref_to_atom) = overlay_reference_onto_p3d_template(p3d, ref_residues)?;
     let ddg_out = cache.eval_protein_mpnn(Some(mpnn_models), p3d, &overlaid_q)?;
     let ref_to_col = project_ref_to_centroid_cols(ref_residues, &table.centroid_residues);
-    let scale = MpnnEnsembleScale::compute_from_table_and_mapping(
+    let atom_reliability = cache.build_atom_reliability_for_ref(p3d, ref_residues, &ref_to_atom);
+    let scale = MpnnEnsembleScale::compute_from_input(&MpnnScaleInput {
         table,
         ref_residues,
-        &ref_to_col,
-        &ref_to_atom,
-        &ddg_out.ddg_log_odds,
-    )?;
+        ref_to_col: &ref_to_col,
+        ref_to_mpnn_atom: &ref_to_atom,
+        mpnn_ddg_nats: &ddg_out.ddg_log_odds,
+        atom_reliability: Some(&atom_reliability),
+    })?;
     let mut col_to_mpnn_atom = vec![None; table.centroid_residues.len()];
     for (r_idx, &opt_col) in ref_to_col.iter().enumerate() {
         if let (Some(col_idx), Some(atom_idx)) = (opt_col, ref_to_atom[r_idx])
@@ -444,5 +492,6 @@ pub(crate) fn prepare_batch_mpnn_bundle(
         scale,
         col_to_mpnn_atom,
         ddg_out,
+        atom_reliability,
     })
 }

@@ -16,11 +16,22 @@ use super::{
     DEFAULT_DMS_TOP_K, FitnessSource, MAX_CONSTRUCT_BATCH_SIZE, MAX_DMS_WINDOW_COLS,
     MIN_BATCH_PARENT_IDENTITY_PCT, canonical_aa_index,
 };
-use crate::types::{Construct, ConstructPos1, ConstructSpan1, FrameProjection, Residue};
+use crate::biophysics::{
+    TopologySpanKind, compute_soluble_core_crop_with_anchors, count_tm_helices_19,
+};
+use crate::types::{
+    Construct, ConstructPos1, ConstructSpan1, FrameProjection, PolypeptideSlice, Residue,
+    decode_predicted_plddt_q,
+};
 
-/// Minimum number of shared finite non-WT `(position, alt_aa)` single-mutant pairs required to
-/// estimate reliable scale-equalizing standard deviations (`INV-MPNN-WAVE2-ENSEMBLE-MATH-4`).
+/// Minimum number of shared finite non-WT `(position, alt_aa)` positive-confidence pairs required
+/// to estimate reliable scale-equalizing standard deviations (`INV-MPNN-WAVE2-ENSEMBLE-MATH-4`,
+/// `INV-DMS-ADAPTIVE-MSA-MPNN-1`).
 pub const MIN_MPNN_ENSEMBLE_SHARED_PAIRS: usize = 20;
+
+/// Minimum summed structural confidence weight (`2.0`) required alongside
+/// [`MIN_MPNN_ENSEMBLE_SHARED_PAIRS`] before calibrating $\alpha = \sigma_{\text{MSA}} / \sigma_{\text{MPNN}}$.
+pub const MIN_MPNN_ENSEMBLE_WEIGHT_SUM: f64 = 2.0;
 
 /// Minimum empirical standard deviation floor (`1e-6`) guarding against degenerate constant-landscape
 /// division by zero when computing $\alpha = \sigma_{\text{MSA}} / \sigma_{\text{MPNN}}$.
@@ -29,6 +40,41 @@ pub const MIN_MPNN_ENSEMBLE_STD: f64 = 1e-6;
 /// Minimum fraction (`50%`) of MSA-aligned reference positions mapped onto the 3D template required
 /// before activating [`FitnessSource::MsaPlusMpnn3d`].
 pub const MIN_MPNN_3D_COVERAGE_FRAC: f32 = 0.50;
+
+/// Canonical Hopf et al. (2017) evolutionary saturation scale (`N_0 = 64.0`, matching
+/// [`super::MIN_EPISTASIS_PAIRWISE_NEFF`]) governing smooth Michaelis-Menten MSA depth saturation
+/// $f_{\text{depth}}(N_{\text{eff}})$.
+pub const ADAPTIVE_FUSION_NEFF_HALF_SAT: f32 = super::MIN_EPISTASIS_PAIRWISE_NEFF;
+
+/// `AlphaFold2` globular fold confidence midpoint (`pLDDT = 70.0`, Jumper et al. 2021).
+const ADAPTIVE_FUSION_PLDDT_MIDPOINT: f64 = 70.0;
+
+/// Smooth logistic temperature (`10.0` pLDDT units) across the `AlphaFold2` `[50, 90]` transition band.
+const ADAPTIVE_FUSION_PLDDT_TEMP: f64 = 10.0;
+
+/// Structural confidence factor for hyper-mobile crystallographic loops (`Carugo & Argos 1997`:
+/// `z > 3.5 && B >= 80.0 Å²`).
+const ADAPTIVE_FUSION_EXP_MOBILE_CONF: f32 = 0.25;
+
+/// Poisson hemisphere ray-occlusion decay scale (`6.0` upper-hemisphere $C_\alpha$ neighbors,
+/// matching Hamelryck 2005 empirical $10\text{ \AA}$ `HSE-up` to $1 - \text{RSA}$ calibration)
+/// mapping `HSE-up` onto the smooth 3D burial fraction $\beta(h) = 1 - \exp(-h / 6.0) \in [0, 1)$.
+const ADAPTIVE_FUSION_HSE_DECAY: f32 = 6.0;
+
+/// Exposed-surface floor (`0.10`) of the normalized 3D burial prior $b_{\text{burial}}(h)$.
+const ADAPTIVE_FUSION_BURIAL_MIN: f32 = 0.10;
+
+/// Deep hydrophobic-core ceiling (`1.00`) of the normalized 3D burial prior $b_{\text{burial}}(h)$.
+const ADAPTIVE_FUSION_BURIAL_MAX: f32 = 1.00;
+
+/// `RSALOR` (Tsishyn et al. 2025) solvent-accessibility attenuation strength ($\theta = 0.75$)
+/// modulating non-conserved exposed MSA log-odds by
+/// $\rho_{\text{RSALOR}}(h, C) = 1 - \theta \cdot \exp(-h / 6.0) \cdot (1 - r_{\text{MSA}} C^2) \in [0.25, 1.00]$.
+const RSALOR_RSA_ATTENUATION: f32 = 0.75;
+
+/// Lipid-bilayer mismatch attenuation (`0.55`) applied to single-chain aqueous `ProteinMPNN` inside
+/// Hessa et al. (2007) detected transmembrane $\alpha$-helices (`INV-DMS-ADAPTIVE-MSA-MPNN-1`).
+const ADAPTIVE_FUSION_TM_ATTENUATION: f32 = 0.55;
 
 /// Strictly monotonic structural gap-open penalty (bits) for orphan `Mpnn3dOnly` indels.
 pub const MPNN_3D_GAP_OPEN_BITS: f32 = -1.0;
@@ -50,6 +96,322 @@ pub const MPNN_3D_UNANCHORED_CORE_SITE_BITS: f32 = -3.5;
 /// ranking before classifying a candidate as an unaligned outlier.
 const MPNN_3D_BATCH_MIN_ID_AND_COV_PCT: f32 = 50.0;
 
+/// Closed 3-variant per-residue 3D coordinate reliability ADT (`2 B`, `INV-DMS-ADAPTIVE-MSA-MPNN-1`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SiteStructuralConfidence {
+    /// Predicted structure (`AlphaFold2` / `ESMFold`) raw `pLDDT` byte (`0..=100` valid; `> 100`
+    /// sentinel decodes via [`decode_predicted_plddt_q`] to fail-closed `c_3D = 0.0`).
+    PredictedPlddt(u8),
+    /// Well-ordered experimental crystal, cryo-EM, or unannotated NMR coordinate frame (`c_3D = 1.0`).
+    ExperimentalOrdered,
+    /// Hyper-mobile crystallographic loop (`Carugo & Argos 1997`: `z > 3.5 && B >= 80.0 Å²`, `c_3D = 0.25`).
+    ExperimentalMobile,
+}
+
+const _: () = assert!(core::mem::size_of::<SiteStructuralConfidence>() == 2);
+
+impl SiteStructuralConfidence {
+    /// Evaluates the smooth, strictly monotonic structural confidence factor $c_{\text{3D}} \in [0, 1]$
+    /// (`Jumper et al. 2021`; `Carugo & Argos 1997`).
+    ///
+    /// Decodes [`Self::PredictedPlddt`] strictly via [`decode_predicted_plddt_q`] so any raw byte
+    /// `> 100` (including `UNANNOTATED_PLDDT_SENTINEL = 255`) deterministically returns `0.0`.
+    #[inline]
+    #[must_use]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Normalized logistic ratio lies strictly in [0.0, 1.0] and fits exactly in f32"
+    )]
+    pub fn confidence_factor(self) -> f32 {
+        match self {
+            Self::ExperimentalOrdered => 1.0,
+            Self::ExperimentalMobile => ADAPTIVE_FUSION_EXP_MOBILE_CONF,
+            Self::PredictedPlddt(raw_q) => {
+                let Some(p_u8) = decode_predicted_plddt_q(raw_q) else {
+                    return 0.0;
+                };
+                if p_u8 == 0 {
+                    return 0.0;
+                }
+                if p_u8 == 100 {
+                    return 1.0;
+                }
+                let sig = |x: f64| {
+                    1.0 / (1.0
+                        + (-(x - ADAPTIVE_FUSION_PLDDT_MIDPOINT) / ADAPTIVE_FUSION_PLDDT_TEMP)
+                            .exp())
+                };
+                let s0 = sig(0.0);
+                let s100 = sig(100.0);
+                let norm = (sig(f64::from(p_u8)) - s0) / (s100 - s0);
+                (norm as f32).clamp(0.0, 1.0)
+            }
+        }
+    }
+}
+
+/// Closed 2-variant per-residue membrane bilayer context (`1 B`, `size_of::<Option<Self>>() == 1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum SiteMembraneContext {
+    /// Aqueous globular/soluble residue or absent TM topology mask.
+    #[default]
+    Soluble = 1,
+    /// Residue inside a Hessa et al. (2007) detected transmembrane $\alpha$-helix.
+    TransmembraneHelix = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<SiteMembraneContext>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<SiteMembraneContext>>() == 1);
+
+/// Compact per-atom 3D structural reliability descriptor (`4 B`, aligned 1:1 with `mpnn_ddg_nats`,
+/// `INV-DMS-ADAPTIVE-MSA-MPNN-1`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SiteFusionReliability {
+    /// Outward upper-hemisphere $10.0\text{ \AA}$ $C_\alpha$ neighbor count (`HSE-up`, Hamelryck 2005).
+    pub hse_up: u8,
+    /// Per-residue 3D coordinate confidence provenance.
+    pub confidence: SiteStructuralConfidence,
+    /// Per-residue lipid-bilayer context.
+    pub membrane: SiteMembraneContext,
+}
+
+const _: () = assert!(core::mem::size_of::<SiteFusionReliability>() == 4);
+
+impl SiteFusionReliability {
+    /// Neutral mid-burial, ordered, soluble fallback used when per-site 3D metadata is omitted (`None`).
+    pub const NEUTRAL: Self = Self {
+        hse_up: 12,
+        confidence: SiteStructuralConfidence::ExperimentalOrdered,
+        membrane: SiteMembraneContext::Soluble,
+    };
+
+    /// Evaluates the Poisson 3D hemisphere burial fraction $\beta(h) = 1 - \exp(-h / 6.0) \in [0, 1)$
+    /// (`Hamelryck 2005` $10\text{ \AA}$ `HSE-up` proxy for $1 - \text{RSA}$).
+    #[inline]
+    #[must_use]
+    pub fn burial_fraction(self) -> f32 {
+        let h = f32::from(self.hse_up);
+        (1.0 - (-h / ADAPTIVE_FUSION_HSE_DECAY).exp()).clamp(0.0, 1.0)
+    }
+
+    /// Evaluates the `RSALOR` (Tsishyn et al. 2025) + `ESCOTT` (Tekpinar et al. 2024)
+    /// conservation-protected solvent-accessibility amplitude factor
+    /// $\rho_{\text{RSALOR}}(h, C) = 1 - \theta \cdot \exp(-h / 6.0) \cdot (1 - r_{\text{MSA}} C^2) \in [1 - \theta, 1.0]$.
+    ///
+    /// Fails closed to `1.0` when `confidence` is an unannotated predicted sentinel (`raw_q > 100`).
+    /// Exposed variable surfaces ($C \to 0$) receive full `RSALOR` noise attenuation, while exposed
+    /// evolutionarily conserved functional hotspots (`HotspotQuadrant::SurfaceHotspot`, $r_{\text{MSA}} C^2 \to 1$)
+    /// retain full evolutionary constraint signal (`INV-DMS-ADAPTIVE-MSA-MPNN-1`).
+    #[inline]
+    #[must_use]
+    pub fn rsalor_msa_scale(self, msa: MsaFusionContext, col_conservation: f32) -> f32 {
+        if let SiteStructuralConfidence::PredictedPlddt(raw_q) = self.confidence
+            && decode_predicted_plddt_q(raw_q).is_none()
+        {
+            return 1.0;
+        }
+        let c_eff = effective_site_conservation(msa, col_conservation);
+        let psi_var = (1.0 - self.burial_fraction()) * (1.0 - c_eff);
+        (1.0 - RSALOR_RSA_ATTENUATION * psi_var).clamp(0.0, 1.0)
+    }
+
+    /// Evaluates the unit-normalized quadratic Poisson 3D burial prior $b_{\text{burial}}(h) \in [0.10, 1.00]$
+    /// (`RSALOR`, Tsishyn et al. 2025; `ESCOTT`, Tekpinar et al. 2024; Hamelryck 2005).
+    #[inline]
+    #[must_use]
+    pub fn burial_prior(self) -> f32 {
+        let beta = self.burial_fraction();
+        ADAPTIVE_FUSION_BURIAL_MIN
+            + (ADAPTIVE_FUSION_BURIAL_MAX - ADAPTIVE_FUSION_BURIAL_MIN) * (beta * beta)
+    }
+
+    /// Evaluates the combined per-site 3D structural reliability $r_{\text{3D}}(i) \ge 0.0$ with
+    /// zero column-conservation override (`col_conservation = 0.0`).
+    #[inline]
+    #[must_use]
+    pub fn structural_reliability(self) -> f32 {
+        self.structural_reliability_with_conservation(MsaFusionContext::ZERO, 0.0)
+    }
+
+    /// Evaluates the combined per-site 3D structural reliability $r_{\text{3D}}(i, C) \ge 0.0$
+    /// under the 3-state physical partition of unity
+    /// $\beta(h) + \psi_{\text{func}}(h, C) + \psi_{\text{var}}(h, C) = 1$, smoothly attenuating
+    /// single-chain aqueous `ProteinMPNN` on exposed conserved functional hotspots
+    /// ($\psi_{\text{func}} = e^{-h/6} \cdot r_{\text{MSA}} C^2$, `ESCOTT` Tekpinar et al. 2024).
+    #[inline]
+    #[must_use]
+    pub fn structural_reliability_with_conservation(
+        self,
+        msa: MsaFusionContext,
+        col_conservation: f32,
+    ) -> f32 {
+        let c_3d = self.confidence.confidence_factor();
+        if c_3d <= 0.0 {
+            return 0.0;
+        }
+        let c_eff = effective_site_conservation(msa, col_conservation);
+        let psi_func = (1.0 - self.burial_fraction()) * c_eff;
+        let m_tm = match self.membrane {
+            SiteMembraneContext::Soluble => 1.0,
+            SiteMembraneContext::TransmembraneHelix => ADAPTIVE_FUSION_TM_ATTENUATION,
+        };
+        c_3d * self.burial_prior() * (1.0 - psi_func) * m_tm
+    }
+}
+
+/// Sanitizes normalized column Shannon conservation $C \in [0.0, 1.0]$, applies quadratic hotspot
+/// concentration $C^2$ (suppressing variable surface columns while preserving
+/// `HotspotQuadrant::SurfaceHotspot` catalytic/interface sites with $H \le 1.20$ bits), and
+/// weights by MSA precision $r_{\text{MSA}}$ so shallow or divergent MSAs never trigger spurious
+/// surface conservation (`INV-DMS-ADAPTIVE-MSA-MPNN-1`).
+#[inline]
+#[must_use]
+fn effective_site_conservation(msa: MsaFusionContext, col_conservation: f32) -> f32 {
+    if !col_conservation.is_finite() || col_conservation <= 0.0 {
+        return 0.0;
+    }
+    let c = col_conservation.clamp(0.0, 1.0);
+    let c_hotspot = c * c;
+    (msa.reliability() * c_hotspot).clamp(0.0, 1.0)
+}
+
+/// Chain-level MSA evolutionary reliability context (`8 B`, `INV-DMS-ADAPTIVE-MSA-MPNN-1`).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct MsaFusionContext {
+    /// Sanitized non-negative finite effective MSA depth ($N_{\text{eff}} \ge 0.0$).
+    pub eff_neff: f32,
+    /// Reference-to-centroid aligned sequence identity fraction $u \in [0.0, 1.0]$.
+    pub wt_id_frac: f32,
+}
+
+impl MsaFusionContext {
+    /// Absent-MSA boundary context (`eff_neff = 0.0`, `wt_id_frac = 0.0`, $r_{\text{MSA}} = 0.0$).
+    pub const ZERO: Self = Self {
+        eff_neff: 0.0,
+        wt_id_frac: 0.0,
+    };
+
+    /// Constructs a sanitized [`Self`], clamping negative/non-finite inputs cleanly to `0.0`.
+    #[inline]
+    #[must_use]
+    pub const fn new_sanitized(eff_neff: f32, wt_id_frac: f32) -> Self {
+        let neff = if eff_neff.is_finite() && eff_neff > 0.0 {
+            eff_neff
+        } else {
+            0.0
+        };
+        let id = if wt_id_frac.is_finite() && wt_id_frac > 0.0 {
+            if wt_id_frac > 1.0 { 1.0 } else { wt_id_frac }
+        } else {
+            0.0
+        };
+        Self {
+            eff_neff: neff,
+            wt_id_frac: id,
+        }
+    }
+
+    /// Evaluates the smooth MSA evolutionary precision $r_{\text{MSA}} \in [0.0, 1.0]$
+    /// (`Hopf et al. 2017`; `Notin et al. 2023`; `Rost 1999`).
+    #[inline]
+    #[must_use]
+    pub fn reliability(self) -> f32 {
+        let clean = Self::new_sanitized(self.eff_neff, self.wt_id_frac);
+        if clean.eff_neff <= 0.0 || clean.wt_id_frac <= 0.0 {
+            return 0.0;
+        }
+        let f_depth = clean.eff_neff / (clean.eff_neff + ADAPTIVE_FUSION_NEFF_HALF_SAT);
+        let f_id = clean.wt_id_frac * clean.wt_id_frac;
+        (f_depth * f_id).clamp(0.0, 1.0)
+    }
+}
+
+/// Canonical Single Source of Truth computing the Bayesian precision-weighted per-site `ProteinMPNN`
+/// fusion weight $w_{\text{MPNN}}(i) \in [0.0, 1.0]$ at `col_conservation = 0.0`
+/// (`INV-DMS-ADAPTIVE-MSA-MPNN-1`).
+///
+/// Fails closed to `0.0` whenever `r_MSA + r_3D <= 0.0` or non-finite (never trusting `pLDDT == 0`
+/// or unannotated predicted sentinel coordinates).
+#[inline]
+#[must_use]
+pub fn adaptive_mpnn_weight(msa: MsaFusionContext, site: SiteFusionReliability) -> f32 {
+    adaptive_mpnn_weight_with_conservation(msa, site, 0.0)
+}
+
+/// Conservation-aware Bayesian precision-weighted per-site `ProteinMPNN` fusion weight
+/// $w_{\text{MPNN}}(i, C) \in [0.0, 1.0]$ (`INV-DMS-ADAPTIVE-MSA-MPNN-1`).
+#[inline]
+#[must_use]
+pub fn adaptive_mpnn_weight_with_conservation(
+    msa: MsaFusionContext,
+    site: SiteFusionReliability,
+    col_conservation: f32,
+) -> f32 {
+    let r_msa = msa.reliability();
+    let r_3d = site.structural_reliability_with_conservation(msa, col_conservation);
+    let denom = r_msa + r_3d;
+    if !denom.is_finite() || denom <= 0.0 {
+        return 0.0;
+    }
+    (r_3d / denom).clamp(0.0, 1.0)
+}
+
+/// Builds a `0-based` per-residue boolean transmembrane $\alpha$-helix mask (`len == residues.len()`)
+/// using a zero-allocation `count_tm_helices_19` fast path so soluble globular proteins incur ~1 µs
+/// overhead and zero heap allocations (`INV-DMS-ADAPTIVE-MSA-MPNN-1`).
+#[must_use]
+pub fn build_tm_helix_mask(residues: &[Residue]) -> Option<Vec<bool>> {
+    if residues.is_empty() {
+        return None;
+    }
+    let slice = PolypeptideSlice::full_length(residues);
+    if count_tm_helices_19(slice) == 0 {
+        return None;
+    }
+    let crop = compute_soluble_core_crop_with_anchors(slice, &[]);
+    let mut mask = vec![false; residues.len()];
+    let mut any_tm = false;
+    for ts in &crop.topology_spans {
+        if ts.kind != TopologySpanKind::TransmembraneHelix {
+            continue;
+        }
+        let s0 = usize::from(ts.span.start_1based().saturating_sub(1)).min(residues.len());
+        let e0 = usize::from(ts.span.end_1based()).min(residues.len());
+        if e0 > s0 {
+            mask[s0..e0].fill(true);
+            any_tm = true;
+        }
+    }
+    any_tm.then_some(mask)
+}
+
+/// Projects a sequence-frame boolean mask (`ref_mask`, `len == ref_to_atom.len()`) onto model-atom
+/// indices (`len == n_atoms`), returning `None` when `ref_mask` is absent.
+#[must_use]
+pub fn project_seq_mask_to_atoms(
+    ref_mask: Option<&[bool]>,
+    ref_to_atom: &[Option<usize>],
+    n_atoms: usize,
+) -> Option<Vec<bool>> {
+    let src = ref_mask?;
+    if n_atoms == 0 {
+        return None;
+    }
+    let mut out = vec![false; n_atoms];
+    let mut any_set = false;
+    for (r_idx, &is_set) in src.iter().enumerate() {
+        if is_set
+            && let Some(atom_idx) = ref_to_atom.get(r_idx).copied().flatten()
+            && atom_idx < n_atoms
+        {
+            out[atom_idx] = true;
+            any_set = true;
+        }
+    }
+    any_set.then_some(out)
+}
+
 /// Converts a Dutton et al. (2024) `ProteinMPNN` natural-log odds value (nats) to base-2 bits.
 #[inline]
 #[must_use]
@@ -57,8 +419,110 @@ pub fn mpnn_nats_to_bits(ddg_nats: f32) -> f32 {
     ddg_nats / core::f32::consts::LN_2
 }
 
-/// Parameter-free Notin et al. (2023) scale-equalizing ratio $\alpha = \sigma_{\text{MSA}} / \sigma_{\text{MPNN}}$
-/// computed over the shared WT-rebased total single-mutant landscape (`INV-MPNN-WAVE2-ENSEMBLE-MATH-4`).
+/// Cohesive borrowed inputs for [`MpnnEnsembleScale::compute_from_input`]
+/// (`INV-MPNN-WAVE2-ENSEMBLE-MATH-4`, `INV-DMS-ADAPTIVE-MSA-MPNN-1`).
+#[derive(Copy, Clone, Debug)]
+pub struct MpnnScaleInput<'a> {
+    pub table: &'a HoistedClusterEpistasisTable,
+    pub ref_residues: &'a [Residue],
+    pub ref_to_col: &'a [Option<usize>],
+    pub ref_to_mpnn_atom: &'a [Option<usize>],
+    pub mpnn_ddg_nats: &'a [[f32; 20]],
+    pub atom_reliability: Option<&'a [SiteFusionReliability]>,
+}
+
+/// Cohesive borrowed inputs for [`MpnnEnsembleScale::combine_wt_delta_mutations`]
+/// (`INV-DMS-ADAPTIVE-MSA-MPNN-1`).
+#[derive(Copy, Clone, Debug)]
+pub struct WtDeltaMpnnInput<'a> {
+    pub table: &'a HoistedClusterEpistasisTable,
+    pub wt_ctx: &'a HoistedWtEpistasisContext,
+    pub wt_residues: &'a [Residue],
+    pub ref_to_mpnn_atom: &'a [Option<usize>],
+    pub mpnn_ddg_nats: &'a [[f32; 20]],
+    pub atom_reliability: Option<&'a [SiteFusionReliability]>,
+}
+
+/// Single-pass West (1979) weighted Welford variance accumulator over positive-weight `(msa, mpnn)` pairs.
+#[derive(Default)]
+struct WeightedWelfordPair {
+    count: usize,
+    sum_w: f64,
+    mean_msa: f64,
+    m2_msa: f64,
+    mean_mpnn: f64,
+    m2_mpnn: f64,
+}
+
+impl WeightedWelfordPair {
+    #[inline]
+    fn push(&mut self, msa_val: f64, mpnn_val: f64, w: f64) {
+        if !w.is_finite() || w <= 0.0 || !msa_val.is_finite() || !mpnn_val.is_finite() {
+            return;
+        }
+        self.count += 1;
+        let next_w = self.sum_w + w;
+        let ratio = w / next_w;
+
+        let d_msa = msa_val - self.mean_msa;
+        self.mean_msa += ratio * d_msa;
+        self.m2_msa += w * d_msa * (msa_val - self.mean_msa);
+
+        let d_mpnn = mpnn_val - self.mean_mpnn;
+        self.mean_mpnn += ratio * d_mpnn;
+        self.m2_mpnn += w * d_mpnn * (mpnn_val - self.mean_mpnn);
+
+        self.sum_w = next_w;
+    }
+
+    #[inline]
+    fn std_pair(&self) -> Option<(f64, f64)> {
+        if self.count < MIN_MPNN_ENSEMBLE_SHARED_PAIRS
+            || !self.sum_w.is_finite()
+            || self.sum_w < MIN_MPNN_ENSEMBLE_WEIGHT_SUM
+        {
+            return None;
+        }
+        let inv_w = 1.0 / self.sum_w;
+        let sigma_msa = (self.m2_msa * inv_w).sqrt();
+        let sigma_mpnn = (self.m2_mpnn * inv_w).sqrt();
+        if !sigma_msa.is_finite()
+            || !sigma_mpnn.is_finite()
+            || sigma_msa < MIN_MPNN_ENSEMBLE_STD
+            || sigma_mpnn < MIN_MPNN_ENSEMBLE_STD
+        {
+            return None;
+        }
+        Some((sigma_msa, sigma_mpnn))
+    }
+}
+
+/// Shared pairwise coupling residual adjustment (`INV-DMS-ADAPTIVE-MSA-MPNN-1`) used identically
+/// by `apply_msa_plus_mpnn_to_construct_fitness` and `HoistedClusterEpistasisTable::adjust_batch_scores_with_mpnn`.
+#[inline]
+#[must_use]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Mutated site counts <= 16384 fit cleanly in IEEE-754 f32"
+)]
+pub(super) fn compute_pairwise_residual_adjust(
+    pairwise_residual: f32,
+    total_sub_sites: usize,
+    mapped_sub_sites: usize,
+    sum_mapped_w: f32,
+) -> f32 {
+    if total_sub_sites < 2 || mapped_sub_sites < 2 || !pairwise_residual.is_finite() {
+        return 0.0;
+    }
+    let mapped_pair_frac = ((mapped_sub_sites * (mapped_sub_sites - 1)) as f32)
+        / ((total_sub_sites * (total_sub_sites - 1)) as f32);
+    let mean_mapped_w = (sum_mapped_w / (mapped_sub_sites as f32)).clamp(0.0, 1.0);
+    -mean_mapped_w * mapped_pair_frac * pairwise_residual
+}
+
+/// Confidence-weighted Notin et al. (2023) scale-equalizing ratio $\alpha = \sigma_{\text{MSA}} / \sigma_{\text{MPNN}}$
+/// paired with chain-level [`MsaFusionContext`] (`INV-MPNN-WAVE2-ENSEMBLE-MATH-4`,
+/// `INV-DMS-ADAPTIVE-MSA-MPNN-1`).
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct MpnnEnsembleScale {
     pub sigma_msa: f64,
@@ -67,106 +531,104 @@ pub struct MpnnEnsembleScale {
     pub shared_pairs: usize,
     pub mapped_positions: usize,
     pub total_aligned_positions: usize,
+    pub msa_context: MsaFusionContext,
 }
 
 impl MpnnEnsembleScale {
-    /// Computes the canonical scale ratio $\alpha = \sigma_{\text{MSA}} / \sigma_{\text{MPNN}}$
-    /// over all shared non-WT `(position, alt_aa)` pairs mapped to both the MSA table and the
-    /// `ProteinMPNN` single-mutant `ddg_log_odds` tensor conditioned on `ref_residues`.
+    /// Computes the confidence-weighted scale ratio $\alpha = \sigma_{\text{MSA}} / \sigma_{\text{MPNN}}$
+    /// and chain-level [`MsaFusionContext`] over all shared positive-confidence non-WT `(position, alt_aa)`
+    /// pairs mapped to both the MSA table and the `ProteinMPNN` single-mutant `ddg_log_odds` tensor.
     ///
     /// Returns `None` (cleanly falling back to [`FitnessSource::MsaOnly`]) whenever 3D coverage is
-    /// `< 50%`, fewer than `20` finite non-WT pairs overlap, or either standard deviation is `< 1e-6`.
+    /// `< 50%`, fewer than `20` positive-weight finite pairs overlap, `sum_w < 2.0`, or either
+    /// standard deviation is `< 1e-6`.
     #[must_use]
     #[expect(
         clippy::cast_precision_loss,
         clippy::cast_possible_truncation,
         reason = "Position counts <= 16384 are exact in f32/f64 and positive ratio alpha fits cleanly in f32"
     )]
-    pub fn compute_from_table_and_mapping(
-        table: &HoistedClusterEpistasisTable,
-        ref_residues: &[Residue],
-        ref_to_col: &[Option<usize>],
-        ref_to_mpnn_atom: &[Option<usize>],
-        mpnn_ddg_nats: &[[f32; 20]],
-    ) -> Option<Self> {
-        let len = ref_residues
+    pub fn compute_from_input(inp: &MpnnScaleInput<'_>) -> Option<Self> {
+        let len = inp
+            .ref_residues
             .len()
-            .min(ref_to_col.len())
-            .min(ref_to_mpnn_atom.len());
-        if len == 0 || table.dms_delta_e.is_empty() || mpnn_ddg_nats.is_empty() {
+            .min(inp.ref_to_col.len())
+            .min(inp.ref_to_mpnn_atom.len());
+        if len == 0 || inp.table.dms_delta_e.is_empty() || inp.mpnn_ddg_nats.is_empty() {
             return None;
         }
 
         let mut total_aligned_positions = 0usize;
-        let mut mapped_positions = 0usize;
-        let mut count = 0usize;
-        let mut mean_msa = 0.0_f64;
-        let mut m2_msa = 0.0_f64;
-        let mut mean_mpnn = 0.0_f64;
-        let mut m2_mpnn = 0.0_f64;
-
+        let mut identical_aligned_positions = 0usize;
         for r in 0..len {
-            let Some(col_idx) = ref_to_col[r] else {
+            let Some(col_idx) = inp.ref_to_col[r] else {
                 continue;
             };
-            if col_idx >= table.dms_delta_e.len() {
+            if col_idx >= inp.table.dms_delta_e.len() {
                 continue;
             }
             total_aligned_positions += 1;
-            let Some(atom_idx) = ref_to_mpnn_atom[r] else {
+            if inp.table.centroid_residues.get(col_idx) == Some(&inp.ref_residues[r]) {
+                identical_aligned_positions += 1;
+            }
+        }
+        if total_aligned_positions == 0 {
+            return None;
+        }
+        let wt_id_frac = (identical_aligned_positions as f32) / (total_aligned_positions as f32);
+        let msa_context = MsaFusionContext::new_sanitized(inp.table.effective_neff, wt_id_frac);
+
+        let mut mapped_positions = 0usize;
+        let mut welford = WeightedWelfordPair::default();
+
+        for r in 0..len {
+            let Some(col_idx) = inp.ref_to_col[r] else {
                 continue;
             };
-            let Some(mpnn_row) = mpnn_ddg_nats.get(atom_idx) else {
+            if col_idx >= inp.table.dms_delta_e.len() {
+                continue;
+            }
+            let Some(atom_idx) = inp.ref_to_mpnn_atom[r] else {
+                continue;
+            };
+            let Some(mpnn_row) = inp.mpnn_ddg_nats.get(atom_idx) else {
                 continue;
             };
             mapped_positions += 1;
-            let Some(wt_idx) = canonical_aa_index(ref_residues[r]) else {
+            let site_opt = inp.atom_reliability.and_then(|rel| rel.get(atom_idx));
+            let q_r = site_opt.map_or(1.0_f64, |s| f64::from(s.confidence.confidence_factor()));
+            if !q_r.is_finite() || q_r <= 0.0 {
+                continue;
+            }
+            let col_cons = inp.table.column_conservation(col_idx);
+            let rsalor_r = site_opt.map_or(1.0_f64, |s| {
+                f64::from(s.rsalor_msa_scale(msa_context, col_cons))
+            });
+            let Some(wt_idx) = canonical_aa_index(inp.ref_residues[r]) else {
                 continue;
             };
-            let wt_msa_total = table.dms_delta_e[col_idx][wt_idx];
+            let wt_msa_total = inp.table.dms_delta_e[col_idx][wt_idx];
             if !wt_msa_total.is_finite() {
                 continue;
             }
-            let msa_row = &table.dms_delta_e[col_idx];
+            let msa_row = &inp.table.dms_delta_e[col_idx];
             for alt_idx in 0..20 {
                 if alt_idx == wt_idx {
                     continue;
                 }
-                let msa_val = f64::from(msa_row[alt_idx] - wt_msa_total);
-                let mpnn_val = f64::from(mpnn_row[alt_idx]);
-                if !msa_val.is_finite() || !mpnn_val.is_finite() {
-                    continue;
-                }
-                count += 1;
-                let n = count as f64;
-                let d_msa = msa_val - mean_msa;
-                mean_msa += d_msa / n;
-                m2_msa += d_msa * (msa_val - mean_msa);
-
-                let d_mpnn = mpnn_val - mean_mpnn;
-                mean_mpnn += d_mpnn / n;
-                m2_mpnn += d_mpnn * (mpnn_val - mean_mpnn);
+                welford.push(
+                    rsalor_r * f64::from(msa_row[alt_idx] - wt_msa_total),
+                    f64::from(mpnn_row[alt_idx]),
+                    q_r,
+                );
             }
         }
 
-        if total_aligned_positions == 0
-            || (mapped_positions as f32) / (total_aligned_positions as f32)
-                < MIN_MPNN_3D_COVERAGE_FRAC
-            || count < MIN_MPNN_ENSEMBLE_SHARED_PAIRS
+        if (mapped_positions as f32) / (total_aligned_positions as f32) < MIN_MPNN_3D_COVERAGE_FRAC
         {
             return None;
         }
-
-        let inv_n = 1.0 / (count as f64);
-        let sigma_msa = (m2_msa * inv_n).sqrt();
-        let sigma_mpnn = (m2_mpnn * inv_n).sqrt();
-        if !sigma_msa.is_finite()
-            || !sigma_mpnn.is_finite()
-            || sigma_msa < MIN_MPNN_ENSEMBLE_STD
-            || sigma_mpnn < MIN_MPNN_ENSEMBLE_STD
-        {
-            return None;
-        }
+        let (sigma_msa, sigma_mpnn) = welford.std_pair()?;
         let alpha = (sigma_msa / sigma_mpnn) as f32;
         if !alpha.is_finite() || alpha <= 0.0 {
             return None;
@@ -175,16 +637,60 @@ impl MpnnEnsembleScale {
             sigma_msa,
             sigma_mpnn,
             alpha,
-            shared_pairs: count,
+            shared_pairs: welford.count,
             mapped_positions,
             total_aligned_positions,
+            msa_context,
         })
     }
 
-    /// Combines a single substitution's `(msa_indep, msa_epi)` with optional finite `mpnn_ddg_nats`.
+    /// Returns a copy of `self` with an explicit [`MsaFusionContext`] override.
+    #[inline]
+    #[must_use]
+    pub const fn with_msa_context(mut self, ctx: MsaFusionContext) -> Self {
+        self.msa_context = MsaFusionContext::new_sanitized(ctx.eff_neff, ctx.wt_id_frac);
+        self
+    }
+
+    /// Evaluates the per-site adaptive `ProteinMPNN` weight $w_{\text{MPNN}}(i) \in [0.0, 1.0]$
+    /// for `site` at zero conservation (defaulting to [`SiteFusionReliability::NEUTRAL`] when `None`).
+    #[inline]
+    #[must_use]
+    pub fn site_mpnn_weight(self, site: Option<SiteFusionReliability>) -> f32 {
+        adaptive_mpnn_weight(
+            self.msa_context,
+            site.unwrap_or(SiteFusionReliability::NEUTRAL),
+        )
+    }
+
+    /// Evaluates the effective `(msa_eff, w_mpnn)` fusion coefficients for `site` and normalized
+    /// column Shannon conservation `col_conservation` (`RSALOR` Tsishyn et al. 2025 + `ESCOTT`
+    /// Tekpinar et al. 2024 + Bayesian precision weighting, `INV-DMS-ADAPTIVE-MSA-MPNN-1`):
+    /// - `w_mpnn = adaptive_mpnn_weight_with_conservation(self.msa_context, site.unwrap_or(NEUTRAL), col_conservation)`
+    /// - `msa_eff = (1.0 - w_mpnn) * site.map_or(1.0, |s| s.rsalor_msa_scale(self.msa_context, col_conservation))`
+    #[inline]
+    #[must_use]
+    pub fn site_fusion_coeffs(
+        self,
+        site: Option<SiteFusionReliability>,
+        col_conservation: f32,
+    ) -> (f32, f32) {
+        if let Some(s) = site {
+            let w = adaptive_mpnn_weight_with_conservation(self.msa_context, s, col_conservation);
+            let rho = s.rsalor_msa_scale(self.msa_context, col_conservation);
+            ((1.0 - w) * rho, w)
+        } else {
+            let w = adaptive_mpnn_weight(self.msa_context, SiteFusionReliability::NEUTRAL);
+            (1.0 - w, w)
+        }
+    }
+
+    /// Combines a single substitution's `(msa_indep, msa_epi)` with optional finite `mpnn_ddg_nats`,
+    /// per-site [`SiteFusionReliability`], and normalized column conservation `col_conservation`
+    /// (`INV-DMS-ADAPTIVE-MSA-MPNN-1`).
     ///
-    /// - Mapped in 3D: `(0.5 * (msa_indep + alpha * ddg), 0.5 * msa_epi)`.
-    /// - Unmodeled in 3D: `(msa_indep, msa_epi)` untouched.
+    /// - Mapped finite 3D: `(msa_eff * msa_indep + w * alpha * ddg, msa_eff * msa_epi)`.
+    /// - Unmodeled or non-finite 3D: `(msa_indep, msa_epi)` untouched.
     #[inline]
     #[must_use]
     pub fn combine_single_site(
@@ -192,34 +698,37 @@ impl MpnnEnsembleScale {
         msa_indep: f32,
         msa_epi: f32,
         mpnn_ddg_nats: Option<f32>,
+        site: Option<SiteFusionReliability>,
+        col_conservation: f32,
     ) -> (f32, f32) {
         match mpnn_ddg_nats {
             Some(ddg) if ddg.is_finite() => {
-                (f32::midpoint(msa_indep, self.alpha * ddg), 0.5 * msa_epi)
+                let (msa_eff, w) = self.site_fusion_coeffs(site, col_conservation);
+                (
+                    msa_eff * msa_indep + w * (self.alpha * ddg),
+                    msa_eff * msa_epi,
+                )
             }
             _ => (msa_indep, msa_epi),
         }
     }
 
-    /// Canonical SSOT multi-mutation WT-delta combiner shared with `proteingym.rs`.
+    /// Canonical SSOT multi-mutation WT-delta combiner shared across `proteingym` and
+    /// `clinvar_clinical` (`INV-DMS-ADAPTIVE-MSA-MPNN-1`).
     ///
-    /// Given `muts` (`(wt_pos_0based, alt_aa)` relative to `wt_residues`), combines MSA independent
-    /// and epistatic site deltas with `ProteinMPNN` `ddg_log_odds` at all mapped 3D positions while
-    /// keeping unmodeled positions at `1.0×` MSA weight. Returns `(delta_e_indep, delta_e_epistatic,
-    /// raw_mpnn_nats_sum)`.
+    /// Combines MSA independent and epistatic site deltas with `ProteinMPNN` `ddg_log_odds` at all
+    /// mapped 3D positions using [`Self::site_mpnn_weight`], while scaling unmapped MSA columns
+    /// (`col_idx == None`) through `adaptive_mpnn_weight(MsaFusionContext::ZERO, site)` so folded
+    /// atoms receive `1.0 × alpha × ddg` and `pLDDT == 0` / sentinel atoms fail closed to `0.0`.
     #[must_use]
     pub fn combine_wt_delta_mutations(
         self,
-        table: &HoistedClusterEpistasisTable,
-        wt_ctx: &HoistedWtEpistasisContext,
-        wt_residues: &[Residue],
-        ref_to_mpnn_atom: &[Option<usize>],
-        mpnn_ddg_nats: &[[f32; 20]],
+        inp: &WtDeltaMpnnInput<'_>,
         muts: &[(usize, Residue)],
     ) -> (f32, f32, f32) {
         let mut dedup: Vec<(usize, Residue, Residue)> = Vec::with_capacity(muts.len());
         for &(pos0, alt_aa) in muts {
-            let Some(&wt_aa) = wt_residues.get(pos0) else {
+            let Some(&wt_aa) = inp.wt_residues.get(pos0) else {
                 continue;
             };
             if let Some(existing) = dedup.iter_mut().find(|(p, _, _)| *p == pos0) {
@@ -237,29 +746,38 @@ impl MpnnEnsembleScale {
         let mut total_epi = 0.0_f32;
         let mut raw_mpnn_nats = 0.0_f32;
         for &(pos0, wt_aa, alt_aa) in &dedup {
-            let (msa_indep, msa_epi) = if let Some(col_idx) = wt_ctx.construct_pos_to_col(pos0) {
-                let (mi, me) = table.site_delta_e_parts(col_idx, alt_aa);
-                let (wi, we) = table.site_delta_e_parts(col_idx, wt_aa);
+            let col_opt = inp.wt_ctx.construct_pos_to_col(pos0);
+            let (msa_indep, msa_epi) = if let Some(col_idx) = col_opt {
+                let (mi, me) = inp.table.site_delta_e_parts(col_idx, alt_aa);
+                let (wi, we) = inp.table.site_delta_e_parts(col_idx, wt_aa);
                 (mi - wi, me - we)
             } else {
                 (0.0, 0.0)
             };
-            let mpnn_ddg = ref_to_mpnn_atom
-                .get(pos0)
-                .copied()
-                .flatten()
-                .and_then(|atom_idx| mpnn_ddg_nats.get(atom_idx))
+            let atom_opt = inp.ref_to_mpnn_atom.get(pos0).copied().flatten();
+            let mpnn_ddg = atom_opt
+                .and_then(|atom_idx| inp.mpnn_ddg_nats.get(atom_idx))
                 .and_then(|row| canonical_aa_index(alt_aa).map(|alt_idx| row[alt_idx]))
                 .filter(|v| v.is_finite());
+            let site_rel = atom_opt.and_then(|atom_idx| {
+                inp.atom_reliability
+                    .and_then(|rel| rel.get(atom_idx).copied())
+            });
             if let Some(ddg) = mpnn_ddg {
                 raw_mpnn_nats += ddg;
             }
-            if wt_ctx.construct_pos_to_col(pos0).is_some() {
-                let (ci, ce) = self.combine_single_site(msa_indep, msa_epi, mpnn_ddg);
+            if let Some(col_idx) = col_opt {
+                let col_cons = inp.table.column_conservation(col_idx);
+                let (ci, ce) =
+                    self.combine_single_site(msa_indep, msa_epi, mpnn_ddg, site_rel, col_cons);
                 total_indep += ci;
                 total_epi += ce;
             } else if let Some(ddg) = mpnn_ddg {
-                total_indep += self.alpha * ddg;
+                let w = adaptive_mpnn_weight(
+                    MsaFusionContext::ZERO,
+                    site_rel.unwrap_or(SiteFusionReliability::NEUTRAL),
+                );
+                total_indep += w * self.alpha * ddg;
             }
         }
         (total_indep, total_epi, raw_mpnn_nats)
@@ -268,8 +786,8 @@ impl MpnnEnsembleScale {
 
 /// Optional borrowed `ProteinMPNN` 3D context attached to [`super::evaluator::BatchEvalOptions`]
 /// so [`HoistedClusterEpistasisTable::evaluate_construct_batch_with_options`] applies exact
-/// scale-equalized `MsaPlusMpnn3d` scoring BEFORE `DivergentOrtholog` batch-median centering
-/// (`INV-MPNN-WAVE2-ENSEMBLE-MATH-4`).
+/// adaptive `MsaPlusMpnn3d` scoring BEFORE `DivergentOrtholog` batch-median centering
+/// (`INV-MPNN-WAVE2-ENSEMBLE-MATH-4`, `INV-DMS-ADAPTIVE-MSA-MPNN-1`).
 #[derive(Copy, Clone, Debug)]
 pub struct BatchMpnnContext<'a> {
     pub scale: MpnnEnsembleScale,
@@ -277,10 +795,12 @@ pub struct BatchMpnnContext<'a> {
     pub col_to_mpnn_atom: &'a [Option<usize>],
     /// Dutton (2024) single-mutant `tied_ddg` tensor `[L_atoms][20]` in nats conditioned on `Q_overlaid`.
     pub ddg_log_odds: &'a [[f32; 20]],
+    /// Optional per-atom structural reliability track (`len == ddg_log_odds.len()`).
+    pub atom_reliability: Option<&'a [SiteFusionReliability]>,
 }
 
 /// Cohesive borrowed inputs for [`apply_msa_plus_mpnn_to_construct_fitness`]
-/// (`INV-MPNN-WAVE2-ENSEMBLE-MATH-4`).
+/// (`INV-MPNN-WAVE2-ENSEMBLE-MATH-4`, `INV-DMS-ADAPTIVE-MSA-MPNN-1`).
 #[derive(Copy, Clone, Debug)]
 pub struct MsaMpnnConstructInput<'a> {
     pub table: &'a HoistedClusterEpistasisTable,
@@ -291,12 +811,13 @@ pub struct MsaMpnnConstructInput<'a> {
     pub ref_to_col: &'a [Option<usize>],
     pub ref_to_mpnn_atom: &'a [Option<usize>],
     pub mpnn_ddg_nats: &'a [[f32; 20]],
+    pub atom_reliability: Option<&'a [SiteFusionReliability]>,
 }
 
-/// Applies scale-equalized `MsaPlusMpnn3d` ensembling to an already-computed MSA
-/// [`ConstructFitnessSummary`] for `query_residues` relative to `ref_residues` (`P`), preserving
+/// Applies physics- and reliability-aware adaptive `MsaPlusMpnn3d` ensembling to an already-computed
+/// MSA [`ConstructFitnessSummary`] for `query_residues` relative to `ref_residues` (`P`), preserving
 /// 100% Durbin HMM indel penalties (`1.0 × ΔE_indel`), exact `delta_e_total == delta_e_indep +
-/// delta_e_epistatic`, and exact WT zero-point (`INV-MPNN-WAVE2-ENSEMBLE-MATH-4`).
+/// delta_e_epistatic`, and exact WT zero-point (`INV-DMS-ADAPTIVE-MSA-MPNN-1`).
 #[must_use]
 pub fn apply_msa_plus_mpnn_to_construct_fitness(
     inp: &MsaMpnnConstructInput<'_>,
@@ -322,6 +843,7 @@ pub fn apply_msa_plus_mpnn_to_construct_fitness(
     let mut sum_all_site_epi = 0.0_f32;
     let mut total_sub_sites = 0usize;
     let mut mapped_sub_sites = 0usize;
+    let mut sum_mapped_w = 0.0_f32;
     let mut raw_mpnn_nats = 0.0_f32;
 
     for (r_idx, &ref_aa) in ref_residues.iter().enumerate() {
@@ -356,28 +878,27 @@ pub fn apply_msa_plus_mpnn_to_construct_fitness(
         {
             let ddg = row[alt_idx];
             if ddg.is_finite() {
+                let site_rel = inp
+                    .atom_reliability
+                    .and_then(|rel| rel.get(atom_idx).copied());
+                let col_cons = table.column_conservation(col_idx);
+                let (msa_eff, w) = scale.site_fusion_coeffs(site_rel, col_cons);
                 mapped_sub_sites += 1;
+                sum_mapped_w += 1.0 - msa_eff;
                 raw_mpnn_nats += ddg;
-                indep_adjust += -0.5 * site_indep + 0.5 * scale.alpha * ddg;
-                epi_site_adjust += -0.5 * site_epi;
+                indep_adjust += (msa_eff - 1.0) * site_indep + w * (scale.alpha * ddg);
+                epi_site_adjust += (msa_eff - 1.0) * site_epi;
             }
         }
     }
 
-    // Pairwise coupling residual (`msa_summary.delta_e_epistatic - sum_all_site_epi`): scale by
-    // 0.5 when both endpoints are mapped in 3D, retaining 1.0 on unmodeled pairs.
     let pairwise_residual = msa_summary.delta_e_epistatic - sum_all_site_epi;
-    let pairwise_adjust = if total_sub_sites >= 2 && mapped_sub_sites >= 2 {
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "Mutated site count <= 16384 fits cleanly in f32"
-        )]
-        let mapped_pair_frac = ((mapped_sub_sites * (mapped_sub_sites - 1)) as f32)
-            / ((total_sub_sites * (total_sub_sites - 1)) as f32);
-        -0.5 * mapped_pair_frac * pairwise_residual
-    } else {
-        0.0
-    };
+    let pairwise_adjust = compute_pairwise_residual_adjust(
+        pairwise_residual,
+        total_sub_sites,
+        mapped_sub_sites,
+        sum_mapped_w,
+    );
 
     out.delta_e_indep = msa_summary.delta_e_indep + indep_adjust;
     out.delta_e_epistatic = msa_summary.delta_e_epistatic + epi_site_adjust + pairwise_adjust;

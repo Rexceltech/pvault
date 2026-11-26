@@ -1099,7 +1099,7 @@ struct CoupledPairSweepB<'a> {
     mode_gate: f32,
     synergy_scale: f32,
     base_delta_b: f32,
-    mpnn_row_b: Option<(super::MpnnEnsembleScale, &'a [f32; 20])>,
+    mpnn_row_b: Option<(super::MpnnEnsembleScale, &'a [f32; 20], f32, f32)>,
     n_ij: u32,
 }
 
@@ -1148,12 +1148,19 @@ impl BatchOutlierClass {
 }
 
 #[derive(Copy, Clone)]
+struct HoistedSiteFusionCoeffs {
+    msa_eff: f32,
+    w_mpnn: f32,
+}
+
+#[derive(Copy, Clone)]
 struct BatchCandidateEvalCtx<'a> {
     scope: DeletionFrameScope,
     deletion_policy: BatchDeletionPolicy,
     min_aligned_cols: u16,
     validated_parent: Option<&'a EvaluatedBatchParent>,
     mpnn_context: Option<BatchMpnnContext<'a>>,
+    hoisted_mpnn_coeffs: Option<&'a [Option<HoistedSiteFusionCoeffs>]>,
 }
 
 #[derive(Copy, Clone, Default)]
@@ -1610,6 +1617,43 @@ impl HoistedClusterEpistasisTable {
             self.dms_delta_e_epistatic = gemme.dms_delta_e_epistatic;
         }
         self
+    }
+
+    /// Normalized Shannon evolutionary conservation `C(c) = 1 - H(c) / log2(20)` in `[0.0, 1.0]`
+    /// computed directly from hoisted `col_residue_masks` (`Shannon 1948`; `ESCOTT`, Tekpinar et al.
+    /// 2024; `HotspotQuadrant` parity, `INV-DMS-ADAPTIVE-MSA-MPNN-1`).
+    ///
+    /// Fails closed to `0.0` when fewer than `5` canonical amino-acid observations exist in `col_idx`.
+    #[must_use]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "Bitmask popcounts <= 1024 are exact in IEEE-754 f32"
+    )]
+    pub fn column_conservation(&self, col_idx: usize) -> f32 {
+        const MIN_CANONICAL_OBS: u32 = 5;
+        const LOG2_20: f32 = 4.321_928_f32;
+        let Some(masks) = self.col_residue_masks.get(col_idx) else {
+            return 0.0;
+        };
+        let mut counts = [0u32; 20];
+        let mut total = 0u32;
+        for (slot, mask) in counts.iter_mut().zip(masks[..20].iter()) {
+            let c = mask.popcnt();
+            *slot = c;
+            total = total.saturating_add(c);
+        }
+        if total < MIN_CANONICAL_OBS {
+            return 0.0;
+        }
+        let inv_n = 1.0_f32 / (total as f32);
+        let mut entropy_bits = 0.0_f32;
+        for &c in &counts {
+            if c > 0 {
+                let p = (c as f32) * inv_n;
+                entropy_bits -= p * p.log2();
+            }
+        }
+        (1.0 - entropy_bits / LOG2_20).clamp(0.0, 1.0)
     }
 
     /// Returns `(site_indep, site_epi)` for substituting `centroid_residues[col_idx] -> aa` in $O(1)$
@@ -2234,8 +2278,15 @@ impl HoistedClusterEpistasisTable {
 
         let c_len = self.centroid_residues.len();
         let min_aligned_cols_global = min_batch_aligned_cols(c_len);
-        let (validated_parent, effective_policy, effective_env) =
-            self.resolve_batch_parent_and_envelope(opts, min_aligned_cols_global);
+        let hoisted_mpnn_coeffs = opts
+            .mpnn_context
+            .map(|mpnn| self.hoist_batch_mpnn_col_coeffs(mpnn));
+        let (validated_parent, effective_policy, effective_env) = self
+            .resolve_batch_parent_and_envelope(
+                opts,
+                min_aligned_cols_global,
+                hoisted_mpnn_coeffs.as_deref(),
+            );
 
         let (scope, ref_span_len) = match effective_env {
             Some((first, last))
@@ -2260,6 +2311,7 @@ impl HoistedClusterEpistasisTable {
             min_aligned_cols,
             validated_parent: parent_ref,
             mpnn_context: opts.mpnn_context,
+            hoisted_mpnn_coeffs: hoisted_mpnn_coeffs.as_deref(),
         };
         let mut raw_candidates = Vec::with_capacity(construct_seqs.len());
         for (idx, raw_entry) in construct_seqs.iter().enumerate() {
@@ -2303,10 +2355,37 @@ impl HoistedClusterEpistasisTable {
         Ok(entries)
     }
 
+    fn hoist_batch_mpnn_col_coeffs(
+        &self,
+        mpnn: BatchMpnnContext<'_>,
+    ) -> Vec<Option<HoistedSiteFusionCoeffs>> {
+        let len = self.centroid_residues.len();
+        let mut out = Vec::with_capacity(len);
+        for col_idx in 0..len {
+            let coeffs = mpnn
+                .col_to_mpnn_atom
+                .get(col_idx)
+                .copied()
+                .flatten()
+                .filter(|&atom_idx| atom_idx < mpnn.ddg_log_odds.len())
+                .map(|atom_idx| {
+                    let site_rel = mpnn
+                        .atom_reliability
+                        .and_then(|rel| rel.get(atom_idx).copied());
+                    let col_cons = self.column_conservation(col_idx);
+                    let (msa_eff, w_mpnn) = mpnn.scale.site_fusion_coeffs(site_rel, col_cons);
+                    HoistedSiteFusionCoeffs { msa_eff, w_mpnn }
+                });
+            out.push(coeffs);
+        }
+        out
+    }
+
     fn resolve_batch_parent_and_envelope<'a>(
         &self,
         opts: BatchEvalOptions<'a>,
         min_aligned_cols_global: u16,
+        hoisted_mpnn_coeffs: Option<&[Option<HoistedSiteFusionCoeffs>]>,
     ) -> (
         Option<EvaluatedBatchParent>,
         BatchParentPolicy<'a>,
@@ -2354,11 +2433,12 @@ impl HoistedClusterEpistasisTable {
         }
         let (raw_indep, raw_epistatic) = match opts.mpnn_context {
             Some(mpnn) => {
-                let (ai, ae, _) = self.adjust_batch_scores_with_mpnn(
+                let (ai, ae, _) = self.adjust_batch_scores_with_mpnn_hoisted(
                     &at_col,
                     scan.delta_e_indep,
                     scan.delta_e_epistatic,
                     mpnn,
+                    hoisted_mpnn_coeffs,
                 );
                 (ai, ae)
             }
@@ -2375,12 +2455,24 @@ impl HoistedClusterEpistasisTable {
         )
     }
 
+    #[cfg(test)]
     pub(super) fn adjust_batch_scores_with_mpnn(
         &self,
         at_col: &[Option<Residue>],
         raw_indep: f32,
         raw_epistatic: f32,
         mpnn: BatchMpnnContext<'_>,
+    ) -> (f32, f32, f32) {
+        self.adjust_batch_scores_with_mpnn_hoisted(at_col, raw_indep, raw_epistatic, mpnn, None)
+    }
+
+    fn adjust_batch_scores_with_mpnn_hoisted(
+        &self,
+        at_col: &[Option<Residue>],
+        raw_indep: f32,
+        raw_epistatic: f32,
+        mpnn: BatchMpnnContext<'_>,
+        hoisted_coeffs: Option<&[Option<HoistedSiteFusionCoeffs>]>,
     ) -> (f32, f32, f32) {
         let len = self.centroid_residues.len().min(at_col.len());
         let mut indep_adjust = 0.0_f32;
@@ -2389,6 +2481,7 @@ impl HoistedClusterEpistasisTable {
         let mut mpnn_raw_nats = 0.0_f32;
         let mut total_sub_sites = 0usize;
         let mut mapped_sub_sites = 0usize;
+        let mut sum_mapped_w = 0.0_f32;
         for (col_idx, &opt_aa) in at_col.iter().enumerate().take(len) {
             let Some(cand_aa) = opt_aa else {
                 continue;
@@ -2409,28 +2502,36 @@ impl HoistedClusterEpistasisTable {
                 && let Some(row) = mpnn.ddg_log_odds.get(atom_idx)
             {
                 let ddg = row[alt_idx];
-                if ddg.is_finite() {
-                    if is_canonical_sub {
-                        mapped_sub_sites += 1;
-                    }
-                    mpnn_raw_nats += ddg;
-                    indep_adjust += -0.5 * site_indep + 0.5 * mpnn.scale.alpha * ddg;
-                    epi_site_adjust += -0.5 * site_epi;
+                if !ddg.is_finite() || (!is_canonical_sub && ddg == 0.0) {
+                    continue;
                 }
+                let (msa_eff, w) = if let Some(c) =
+                    hoisted_coeffs.and_then(|slice| slice.get(col_idx).copied().flatten())
+                {
+                    (c.msa_eff, c.w_mpnn)
+                } else {
+                    let site_rel = mpnn
+                        .atom_reliability
+                        .and_then(|rel| rel.get(atom_idx).copied());
+                    let col_cons = self.column_conservation(col_idx);
+                    mpnn.scale.site_fusion_coeffs(site_rel, col_cons)
+                };
+                if is_canonical_sub {
+                    mapped_sub_sites += 1;
+                    sum_mapped_w += 1.0 - msa_eff;
+                }
+                mpnn_raw_nats += ddg;
+                indep_adjust += (msa_eff - 1.0) * site_indep + w * (mpnn.scale.alpha * ddg);
+                epi_site_adjust += (msa_eff - 1.0) * site_epi;
             }
         }
         let pairwise_residual = raw_epistatic - sum_all_site_epi;
-        let pairwise_adjust = if total_sub_sites >= 2 && mapped_sub_sites >= 2 {
-            #[expect(
-                clippy::cast_precision_loss,
-                reason = "Mutated site count <= 16384 fits cleanly in f32"
-            )]
-            let mapped_pair_frac = ((mapped_sub_sites * (mapped_sub_sites - 1)) as f32)
-                / ((total_sub_sites * (total_sub_sites - 1)) as f32);
-            -0.5 * mapped_pair_frac * pairwise_residual
-        } else {
-            0.0
-        };
+        let pairwise_adjust = super::mpnn_ensemble::compute_pairwise_residual_adjust(
+            pairwise_residual,
+            total_sub_sites,
+            mapped_sub_sites,
+            sum_mapped_w,
+        );
         (
             raw_indep + indep_adjust,
             raw_epistatic + epi_site_adjust + pairwise_adjust,
@@ -2518,11 +2619,12 @@ impl HoistedClusterEpistasisTable {
         };
         let (raw_indep, raw_epistatic, mpnn_raw_nats) =
             if !is_unaligned_outlier && let Some(mpnn) = mpnn_context {
-                let (ai, ae, nats) = self.adjust_batch_scores_with_mpnn(
+                let (ai, ae, nats) = self.adjust_batch_scores_with_mpnn_hoisted(
                     &at_col,
                     scan.delta_e_indep,
                     scan.delta_e_epistatic,
                     mpnn,
+                    ctx.hoisted_mpnn_coeffs,
                 );
                 (ai, ae, Some(nats))
             } else {
@@ -3600,10 +3702,7 @@ impl HoistedClusterEpistasisTable {
                 .construct_pos
                 .map_or(col_1idx.get(), ConstructPos1::get);
             let ref_char = ref_aa.to_char();
-            let mpnn_row = mpnn_context.and_then(|m| {
-                let atom_idx = m.col_to_mpnn_atom.get(col_idx).copied().flatten()?;
-                m.ddg_log_odds.get(atom_idx).map(|row| (m.scale, row))
-            });
+            let mpnn_row = self.resolve_dms_mpnn_row(mpnn_context, col_idx);
 
             for &cand_aa in &Residue::ALL[..20] {
                 if cand_aa == ref_aa {
@@ -3613,10 +3712,11 @@ impl HoistedClusterEpistasisTable {
                 let raw_indep = cand_indep - ref_indep;
                 let raw_epi = cand_epi - ref_epi;
                 let (delta_log_odds, epistatic_penalty) = match mpnn_row {
-                    Some((scale, row)) => {
-                        scale.combine_single_site(raw_indep, raw_epi, Some(row[cand_aa.as_usize()]))
-                    }
-                    None => (raw_indep, raw_epi),
+                    Some((scale, row, msa_eff, w)) if row[cand_aa.as_usize()].is_finite() => (
+                        msa_eff * raw_indep + w * (scale.alpha * row[cand_aa.as_usize()]),
+                        msa_eff * raw_epi,
+                    ),
+                    _ => (raw_indep, raw_epi),
                 };
                 let composite_score = delta_log_odds + epistatic_penalty;
                 let mut_char = cand_aa.to_char();
@@ -3707,25 +3807,30 @@ impl HoistedClusterEpistasisTable {
     #[inline]
     fn blend_dms_site_delta(
         raw_delta: f32,
-        mpnn_row: Option<(super::MpnnEnsembleScale, &[f32; 20])>,
+        mpnn_row: Option<(super::MpnnEnsembleScale, &[f32; 20], f32, f32)>,
         aa_idx: usize,
     ) -> f32 {
         match mpnn_row {
-            Some((scale, row)) if row[aa_idx].is_finite() => {
-                f32::midpoint(raw_delta, scale.alpha * row[aa_idx])
+            Some((scale, row, msa_eff, w)) if row[aa_idx].is_finite() => {
+                msa_eff * raw_delta + w * (scale.alpha * row[aa_idx])
             }
             _ => raw_delta,
         }
     }
 
     #[inline]
-    fn resolve_dms_mpnn_row(
-        mpnn_context: Option<BatchMpnnContext<'_>>,
+    fn resolve_dms_mpnn_row<'a>(
+        &self,
+        mpnn_context: Option<BatchMpnnContext<'a>>,
         col_idx: usize,
-    ) -> Option<(super::MpnnEnsembleScale, &[f32; 20])> {
+    ) -> Option<(super::MpnnEnsembleScale, &'a [f32; 20], f32, f32)> {
         let m = mpnn_context?;
         let atom = m.col_to_mpnn_atom.get(col_idx).copied().flatten()?;
-        m.ddg_log_odds.get(atom).map(|r| (m.scale, r))
+        let row = m.ddg_log_odds.get(atom)?;
+        let site_rel = m.atom_reliability.and_then(|rel| rel.get(atom).copied());
+        let col_cons = self.column_conservation(col_idx);
+        let (msa_eff, w) = m.scale.site_fusion_coeffs(site_rel, col_cons);
+        Some((m.scale, row, msa_eff, w))
     }
 
     fn sweep_coupled_pair_mut_b(
@@ -3821,12 +3926,11 @@ impl HoistedClusterEpistasisTable {
             self.dms_delta_e[pair.col_a][ref_a_idx],
             self.dms_delta_e[pair.col_b][ref_b_idx],
         );
-        let mpnn_row_a = Self::resolve_dms_mpnn_row(mpnn_context, pair.col_a);
-        let mpnn_row_b = Self::resolve_dms_mpnn_row(mpnn_context, pair.col_b);
-        let synergy_scale = if mpnn_row_a.is_some() && mpnn_row_b.is_some() {
-            0.5_f32
-        } else {
-            1.0_f32
+        let mpnn_row_a = self.resolve_dms_mpnn_row(mpnn_context, pair.col_a);
+        let mpnn_row_b = self.resolve_dms_mpnn_row(mpnn_context, pair.col_b);
+        let synergy_scale = match (mpnn_row_a, mpnn_row_b) {
+            (Some((_, _, msa_a, _)), Some((_, _, msa_b, _))) => f32::midpoint(msa_a, msa_b),
+            _ => 1.0_f32,
         };
         let b_ctx = CoupledPairSweepB {
             ref_b_idx,

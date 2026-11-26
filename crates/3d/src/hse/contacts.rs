@@ -4,6 +4,8 @@
 //! `C_alpha` traces without $O(L^2)$ unpruned pairwise distance loops.
 
 use super::dto::{PerResidue3dQuality, compute_experimental_bfactor_z_scores};
+use super::exposure::{accumulate_hse_and_coord_8a_unmapped, build_hse_frames};
+use super::is_mask_set;
 use crate::nerf::{BackboneResidueAtoms, dist_sq};
 use crate::state3di::{CA_BLOCK_LEN, CA_BLOCK_MIN_CHAIN_LEN, CaBlockAabb};
 use pvault_core::types::{PolymerGapRun, canonicalize_polymer_gap_runs, polymer_sep_slice};
@@ -94,4 +96,72 @@ pub fn compute_long_range_ca_contact_mask(
         }
     }
     anchored
+}
+
+/// Computes per-residue Hamelryck (2005) $10.0\text{ \AA}$ upper-hemisphere $C_\alpha$ neighbor
+/// counts (`hse_up`) in a single `CaBlockAabb`-pruned upper-triangle pass with zero entropy,
+/// Moran's $I$, or hotspot DTO allocations (`INV-DMS-ADAPTIVE-MSA-MPNN-1`).
+#[must_use]
+pub fn compute_hse_up_counts(atoms: &[BackboneResidueAtoms]) -> Vec<u8> {
+    if atoms.is_empty() {
+        return Vec::new();
+    }
+    let mut frames = build_hse_frames(atoms);
+    accumulate_hse_and_coord_8a_unmapped(&mut frames);
+    frames.into_iter().map(|f| f.up).collect()
+}
+
+/// Builds the canonical per-atom [`pvault_core::epistasis::SiteFusionReliability`] track (`4 B/atom`,
+/// aligned 1:1 with `atoms`) from 3D `HSE-up` burial, modality-pure [`PerResidue3dQuality`],
+/// and an optional atom-indexed transmembrane helix mask (`INV-DMS-ADAPTIVE-MSA-MPNN-1`).
+#[must_use]
+pub fn build_site_fusion_reliability_track(
+    atoms: &[BackboneResidueAtoms],
+    quality: PerResidue3dQuality<'_>,
+    tm_atom_mask: Option<&[bool]>,
+) -> Vec<pvault_core::epistasis::SiteFusionReliability> {
+    use pvault_core::epistasis::{
+        SiteFusionReliability, SiteMembraneContext, SiteStructuralConfidence,
+    };
+
+    let n = atoms.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let hse_up = compute_hse_up_counts(atoms);
+    let exp_z = match quality {
+        PerResidue3dQuality::ExperimentalHalfBFactor(qs) => {
+            Some(compute_experimental_bfactor_z_scores(qs, n))
+        }
+        PerResidue3dQuality::Unannotated | PerResidue3dQuality::PredictedPlddt(_) => None,
+    };
+
+    (0..n)
+        .map(|idx| {
+            let confidence = match quality {
+                PerResidue3dQuality::Unannotated => SiteStructuralConfidence::ExperimentalOrdered,
+                PerResidue3dQuality::PredictedPlddt(ps) => {
+                    let raw_q = ps.get(idx).copied().unwrap_or(u8::MAX);
+                    SiteStructuralConfidence::PredictedPlddt(raw_q)
+                }
+                PerResidue3dQuality::ExperimentalHalfBFactor(_) => {
+                    if quality.is_mobile_or_disordered_at(exp_z.as_deref(), idx) {
+                        SiteStructuralConfidence::ExperimentalMobile
+                    } else {
+                        SiteStructuralConfidence::ExperimentalOrdered
+                    }
+                }
+            };
+            let membrane = if is_mask_set(tm_atom_mask, idx) {
+                SiteMembraneContext::TransmembraneHelix
+            } else {
+                SiteMembraneContext::Soluble
+            };
+            SiteFusionReliability {
+                hse_up: hse_up[idx],
+                confidence,
+                membrane,
+            }
+        })
+        .collect()
 }
