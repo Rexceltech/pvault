@@ -578,9 +578,8 @@ impl DeletionScoreRequest<'_> {
             }
         }
 
-        let (bridge_mapped, c_bridge, e_close) =
-            compute_deletion_bridge_3d(r_start, r_end, self.env_bounds, ctx);
-        if !any_mapped_col && !bridge_mapped {
+        let (c_bridge, e_close) = compute_deletion_bridge_3d(r_start, r_end, self.env_bounds, ctx);
+        if !any_mapped_col && c_bridge <= 0.0 {
             return score_deletion_run(self.profiles, r_start, r_end);
         }
 
@@ -597,13 +596,8 @@ impl DeletionScoreRequest<'_> {
         } else {
             0.0
         };
-        let w_msa_bridge = if bridge_mapped || any_mapped_col {
-            w_msa_mapped
-        } else {
-            1.0
-        };
         let w_3d_bridge = indel_3d_fusion_weight(c_bridge, r_msa);
-        let bridge_term = w_msa_bridge * msa_close + w_3d_bridge * e_close;
+        let bridge_term = w_msa_max * msa_close + w_3d_bridge * e_close;
         (ss_del + msa_open_excess + col_body_sum + bridge_term).min(0.0)
     }
 }
@@ -638,24 +632,24 @@ fn compute_deletion_bridge_3d(
     r_end: usize,
     env_bounds: (usize, usize),
     ctx: Indel3dContext<'_>,
-) -> (bool, f32, f32) {
+) -> (f32, f32) {
     let (env_lo, env_hi) = env_bounds;
     if r_start <= env_lo || r_end >= env_hi || r_end + 1 >= ctx.col_to_atom.len() {
-        return (false, 0.0, 0.0);
+        return (0.0, 0.0);
     }
     let (Some(a_prev), Some(a_next)) = (
         ctx.atom_idx_at_col(r_start - 1),
         ctx.atom_idx_at_col(r_end + 1),
     ) else {
-        return (false, 0.0, 0.0);
+        return (0.0, 0.0);
     };
     if a_prev >= a_next {
-        return (false, 0.0, 0.0);
+        return (0.0, 0.0);
     }
     let prev = ctx.sites[a_prev];
     let next = ctx.sites[a_next];
     if prev.chain_seg_id != next.chain_seg_id || !prev.has_finite_ca() || !next.has_finite_ca() {
-        return (false, 0.0, 0.0);
+        return (0.0, 0.0);
     }
     let c_bridge = prev
         .reliability
@@ -663,14 +657,14 @@ fn compute_deletion_bridge_3d(
         .confidence_factor()
         .min(next.reliability.confidence.confidence_factor());
     if c_bridge <= 0.0 {
-        return (true, 0.0, 0.0);
+        return (0.0, 0.0);
     }
     let dist_a = ca_distance(prev.ca_xyz, next.ca_xyz);
     if !dist_a.is_finite() {
-        return (false, 0.0, 0.0);
+        return (0.0, 0.0);
     }
     let excess_a = (dist_a - TRANS_PEPTIDE_CA_CONTOUR_A).max(0.0);
-    (true, c_bridge, -(INDEL_3D_CLOSURE_BITS_PER_A * excess_a))
+    (c_bridge, -(INDEL_3D_CLOSURE_BITS_PER_A * excess_a))
 }
 
 /// Evaluates a deletion run with universal Boltzmann Log-Mean-Exp register marginalization and
@@ -978,8 +972,9 @@ pub(super) struct Mpnn3dDeletionRequest<'a> {
 }
 
 /// Scores a single deletion run `[start_r..end_r_exclusive)` in orphan `Mpnn3dOnly` mode (`r_MSA = 0`),
-/// smoothly blending `w_3D = c_3D` physical 3D terms against `(1.0 - c_3D)` monotonic structural
-/// fallback (`MPNN_3D_COIL_EXTEND_BITS` per column + run-level `max(1 - c_3D) * MPNN_3D_GAP_OPEN_BITS`),
+/// applying `w_3D = c_3D` physical 3D terms alongside a decoupled monotonic structural fallback
+/// (`INDEL_MSA_WEIGHT_FLOOR = 0.10` on modeled sites vs. `1.0` on unmapped sites for
+/// `MPNN_3D_COIL_EXTEND_BITS` and run-level `w_fallback_max * MPNN_3D_GAP_OPEN_BITS`),
 /// preserving left/right monotonicity, N/C symmetry, continuity at `c_3D -> 0+`, and `RW-3` attenuation.
 #[must_use]
 pub(super) fn score_mpnn_3d_deletion_run(req: &Mpnn3dDeletionRequest<'_>) -> (f32, usize) {
@@ -1043,7 +1038,7 @@ pub(super) fn score_mpnn_3d_deletion_run(req: &Mpnn3dDeletionRequest<'_>) -> (f3
 
     let ss_del = p_ss_min + INDEL_3D_SS_DEL_EXTEND_FACTOR * (p_ss_sum - p_ss_min);
     let fb_open = w_fallback_max * MPNN_3D_GAP_OPEN_BITS;
-    let (_, c_bridge, e_close) = compute_deletion_bridge_3d(r_start, r_end, req.env_bounds, ctx);
+    let (c_bridge, e_close) = compute_deletion_bridge_3d(r_start, r_end, req.env_bounds, ctx);
     let w_3d_bridge = indel_3d_fusion_weight(c_bridge, 0.0);
     let raw = (ss_del + fb_open + body_sum + w_3d_bridge * e_close).min(0.0);
 
@@ -1063,8 +1058,9 @@ pub(super) fn score_mpnn_3d_deletion_run(req: &Mpnn3dDeletionRequest<'_>) -> (f3
     (adjusted, core_deleted)
 }
 
-/// Scores a single internal insertion in orphan `Mpnn3dOnly` mode (`r_MSA = 0`), blending
-/// `w_3D = c_junc` physical 3D insertion chemistry against `(1.0 - c_junc)` monotonic fallback.
+/// Scores a single internal insertion in orphan `Mpnn3dOnly` mode (`r_MSA = 0`), applying
+/// `w_3D = c_junc` physical 3D insertion chemistry with `INDEL_MSA_WEIGHT_FLOOR` (`0.10`) on
+/// mapped unbroken junctions and full `1.0` monotonic fallback on unmapped/chain-broken junctions.
 #[must_use]
 #[expect(
     clippy::cast_precision_loss,
@@ -1510,10 +1506,7 @@ mod tests {
             indel_3d: Some(ctx_ov),
         };
         assert_eq!(req_ov.compute_deletion_register_range(), (2, 2));
-        assert_eq!(
-            compute_deletion_bridge_3d(2, 2, (2, 5), ctx_ov),
-            (false, 0.0, 0.0)
-        );
+        assert_eq!(compute_deletion_bridge_3d(2, 2, (2, 5), ctx_ov), (0.0, 0.0));
 
         // 2. RW-3 terminal homopolymer & short-domain SelfGlocal shift invariance across cols 0 and 1.
         let cent_rw3 = parse_seq("AAKKKK");
@@ -1826,7 +1819,7 @@ mod tests {
                 col_to_atom: &col_to_atom,
                 msa_context: MsaFusionContext::ZERO,
             };
-            compute_deletion_bridge_3d(2, 2, (0, 4), ctx).2
+            compute_deletion_bridge_3d(2, 2, (0, 4), ctx).1
         };
         let b_turn = bridge_at_dist(4.8, false);
         let b_strand = bridge_at_dist(6.8, false);
@@ -2105,5 +2098,98 @@ mod tests {
             }),
         );
         assert!(fit.delta_e_total < 0.0);
+    }
+
+    #[test]
+    fn mixed_unmapped_and_zero_plddt_deletion_monotonicity_and_zero_bridge_abstention() {
+        let cent = parse_seq("ACDEFGHIK");
+        let profiles = vec![uniform_profile(-4.2, -0.55, -1.4, 1.0); 9];
+        let zero = SiteStructuralConfidence::PredictedPlddt(0);
+        let sites: Vec<Indel3dAtomSite> = (0..9)
+            .map(|i| {
+                make_site(
+                    (i as f32) * 3.8,
+                    0,
+                    IndelSsClass::Turn,
+                    2,
+                    zero,
+                    OptionalUnitQ8::NONE,
+                )
+            })
+            .collect();
+
+        // Counterexample 1: unmapped col 2 abutting mapped pLDDT=0 col 3 with del_close = -1.4.
+        let col_to_atom_mixed = [
+            Some(0),
+            Some(1),
+            None,
+            Some(3),
+            Some(4),
+            Some(5),
+            Some(6),
+            Some(7),
+            Some(8),
+        ];
+        let ctx_mixed = Indel3dContext {
+            sites: &sites,
+            col_to_atom: &col_to_atom_mixed,
+            msa_context: MsaFusionContext::ZERO,
+        };
+        let eval_with = |ctx: Indel3dContext<'_>, s: usize, e: usize, env: (usize, usize)| {
+            DeletionScoreRequest {
+                profiles: &profiles,
+                centroid_residues: &cent,
+                parent_at_col: None,
+                construct_at_col: &[None; 9],
+                insertions: &[],
+                run_start: s,
+                run_end: e,
+                scored_start: s,
+                scored_end: e,
+                env_bounds: env,
+                active_self_glocal: false,
+                policy: BatchDeletionPolicy::default(),
+                indel_3d: Some(ctx),
+            }
+            .score_single_register(s, e)
+        };
+        let s_2 = eval_with(ctx_mixed, 2, 2, (2, 8));
+        let s_23 = eval_with(ctx_mixed, 2, 3, (2, 8));
+        let s_12 = eval_with(ctx_mixed, 1, 2, (0, 8));
+        assert!(
+            s_23 <= s_2 + 1e-6,
+            "right-ext inverted: s_23={s_23} > s_2={s_2}"
+        );
+        assert!(
+            s_12 <= s_2 + 1e-6,
+            "left-ext inverted: s_12={s_12} > s_2={s_2}"
+        );
+
+        // Counterexample 2: unmapped [2..=3] flanked by mapped pLDDT=0 cols 1 and 4 must abstain
+        // 0 ULP to `score_deletion_run` and remain monotonic from [2..=2] -> [2..=3].
+        let col_to_atom_gap = [
+            Some(0),
+            Some(1),
+            None,
+            None,
+            Some(4),
+            Some(5),
+            Some(6),
+            Some(7),
+            Some(8),
+        ];
+        let ctx_gap = Indel3dContext {
+            sites: &sites,
+            col_to_atom: &col_to_atom_gap,
+            msa_context: MsaFusionContext::ZERO,
+        };
+        let g_2 = eval_with(ctx_gap, 2, 2, (0, 8));
+        let g_23 = eval_with(ctx_gap, 2, 3, (0, 8));
+        let msa_23 = score_deletion_run(&profiles, 2, 3);
+        assert_eq!(g_23.to_bits(), msa_23.to_bits());
+        assert!(
+            g_23 <= g_2 + 1e-6,
+            "unmapped bridge inverted: g_23={g_23} > g_2={g_2}"
+        );
     }
 }
