@@ -27,6 +27,64 @@ use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::{LocalP3dMmapStorage, P3dStructuralSearchHitDto, StructureVaultReader};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[derive(Copy, Clone, Eq, PartialEq)]
+struct MonomerNoveltyRank {
+    is_exact_solved: bool,
+    is_solved: bool,
+    is_high_res: bool,
+    orig_idx: usize,
+}
+
+/// Ranks eligible experimental monomer hits preferring exact (`>= 95%` ID, `>= 80%` cov)
+/// high-resolution (`<= 2.50 Å`) structures over lower-resolution (`> 2.50 Å`) exact duplicates
+/// while preserving upstream identity/coverage order among high-resolution (`<= 2.50 Å`) hits,
+/// so Stage-5 novelty and Phase C 3D surface evaluation lock onto the same crystallographic
+/// authority.
+fn rank_monomer_pdb_novelty_hit_indices(
+    hits: &[P3dStructuralSearchHitDto],
+    p3d_opt: Option<&StructureVaultReader<LocalP3dMmapStorage>>,
+    query_low_complexity: bool,
+) -> Vec<usize> {
+    if query_low_complexity {
+        return Vec::new();
+    }
+    let soa_opt = p3d_opt.map(|p| p.index_view().soa_3d());
+    let mut ranked: Vec<MonomerNoveltyRank> = Vec::with_capacity(hits.len());
+    for (orig_idx, hit) in hits.iter().enumerate() {
+        if !passes_monomer_pdb_novelty_floor(hit) {
+            continue;
+        }
+        if let Some(p3d) = p3d_opt
+            && let Some(cid) = P3dChainId::new(hit.chain_id)
+            && is_unmodeled_or_low_complexity_p3d_chain_packed(p3d, cid)
+        {
+            continue;
+        }
+        let is_exact_solved = hit.pct_id_1d >= 95 && hit.cov_query >= 80;
+        let is_solved = hit.pct_id_1d >= 70 && hit.cov_query >= 80;
+        let is_high_res = is_exact_solved
+            && soa_opt
+                .and_then(|soa| {
+                    P3dChainId::new(hit.chain_id).and_then(|c| soa.resolution(c.get() as usize))
+                })
+                .is_some_and(|r| r.hundredths() <= 250);
+        ranked.push(MonomerNoveltyRank {
+            is_exact_solved,
+            is_solved,
+            is_high_res,
+            orig_idx,
+        });
+    }
+    ranked.sort_by(|a, b| {
+        b.is_exact_solved
+            .cmp(&a.is_exact_solved)
+            .then_with(|| b.is_solved.cmp(&a.is_solved))
+            .then_with(|| b.is_high_res.cmp(&a.is_high_res))
+            .then_with(|| a.orig_idx.cmp(&b.orig_idx))
+    });
+    ranked.into_iter().map(|r| r.orig_idx).collect()
+}
+
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     /// Evaluates Stage-5 PDB novelty strictly over the non-short-circuited valid protein chain
     /// subset while preserving each valid chain's original 1-based `chain_id` across
@@ -285,16 +343,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let mut resolved_assembly_chains: BTreeMap<(String, String), ResolvedAssemblyChain> =
             BTreeMap::new();
         let mut top_hit_cid: Option<P3dChainId> = None;
-        for hit in hits {
-            if query_low_complexity || !passes_monomer_pdb_novelty_floor(hit) {
-                continue;
-            }
-            if let Some(p3d) = p3d_opt
-                && let Some(cid) = P3dChainId::new(hit.chain_id)
-                && is_unmodeled_or_low_complexity_p3d_chain_packed(p3d, cid)
-            {
-                continue;
-            }
+        for orig_idx in rank_monomer_pdb_novelty_hit_indices(hits, p3d_opt, query_low_complexity) {
+            let hit = &hits[orig_idx];
             let (stem, pdb_chain) =
                 split_colabfold_template_and_chain(hit_raw_accession_source(hit), hit.chain_id);
             let norm_stem =

@@ -580,11 +580,14 @@ impl HeaderTemplatePin {
         if AfdbModelSelector::parse(tok).is_some() {
             return (Self::ExplicitAfdb, Some(tok));
         }
-        if matches!(
-            P3dChainSelector::parse(tok),
-            Some(P3dChainSelector::ByChainId(_))
-        ) || is_explicit_pdb_chain_token(tok)
-        {
+        let is_explicit_chain_id = tok
+            .get(..6)
+            .is_some_and(|p| p.eq_ignore_ascii_case("chain_"))
+            && matches!(
+                P3dChainSelector::parse(tok),
+                Some(P3dChainSelector::ByChainId(_))
+            );
+        if is_explicit_chain_id || is_explicit_pdb_chain_token(tok) {
             return (Self::ExplicitChainOrPdb, Some(tok));
         }
         (Self::Unpinned, Some(tok))
