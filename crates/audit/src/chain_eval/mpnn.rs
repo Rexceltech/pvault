@@ -8,6 +8,9 @@ use pvault_3d::hse::{
     SiteFusionTrackInput, build_site_fusion_reliability_track,
     overlay_conserved_surface_patch_onto_reliability,
 };
+use pvault_3d::indel_3d::{
+    BaseIndel3dAtomGeom, build_base_indel_3d_geom, finalize_indel_3d_atom_sites,
+};
 use pvault_3d::mpnn::{
     MAX_MPNN_RESIDUES, MpnnBackboneInput, MpnnEncodedBackbone, MpnnModelKind, MpnnScratch,
     MpnnTiedDdgOutput, encode_backbone_with_scratch, score_single_mutants_tied_ddg_from_encoded,
@@ -17,11 +20,12 @@ use pvault_3d::{
     compute_experimental_bfactor_z_scores, compute_spatial_conservation_and_hse,
 };
 use pvault_core::epistasis::{
-    ConstructFitnessSummary, FitnessSource, HoistedClusterEpistasisTable,
-    MPNN_3D_UNANCHORED_CORE_SITE_BITS, MpnnEnsembleScale, MpnnScaleInput, MsaMpnnConstructInput,
-    MutationalEffectClass, SiteFusionReliability, SiteMembraneContext,
-    apply_msa_plus_mpnn_to_construct_fitness, build_tm_helix_mask, evaluate_mpnn_3d_only_construct,
-    project_seq_mask_to_atoms, project_table_patch_conservation_to_atoms,
+    ConstructFitnessSummary, FitnessSource, HoistedClusterEpistasisTable, Indel3dAtomSite,
+    Indel3dContext, MPNN_3D_UNANCHORED_CORE_SITE_BITS, Mpnn3dOnlyOptions, MpnnEnsembleScale,
+    MpnnScaleInput, MsaFusionContext, MsaMpnnConstructInput, MutationalEffectClass,
+    SiteFusionReliability, SiteMembraneContext, apply_msa_plus_mpnn_to_construct_fitness,
+    build_tm_helix_mask, evaluate_mpnn_3d_only_construct_with_options, project_seq_mask_to_atoms,
+    project_table_patch_conservation_to_atoms,
 };
 use pvault_core::types::{Construct, FrameProjection, ModelAtom, Residue};
 use pvault_query::service::discovery::PrecomputedCluster3d;
@@ -54,9 +58,43 @@ pub(crate) struct ChainMpnnCache {
     scratch: MpnnScratch,
     base_rel_p3d_ptr: usize,
     base_atom_reliability: Vec<SiteFusionReliability>,
+    base_indel_geom_p3d_ptr: usize,
+    base_indel_3d_geom: Vec<BaseIndel3dAtomGeom>,
 }
 
 impl ChainMpnnCache {
+    /// Returns cached template-invariant [`BaseIndel3dAtomGeom`] (`ca_xyz`, `u32` `chain_seg_id`,
+    /// break-aware Kabsch–Sander DSSP `IndelSsClass`) for `p3d`, computed at most once per `p3d`.
+    pub(crate) fn base_indel_3d_geom(
+        &mut self,
+        p3d: &PrecomputedCluster3d,
+    ) -> &[BaseIndel3dAtomGeom] {
+        let ptr = std::ptr::from_ref(p3d) as usize;
+        if self.base_indel_geom_p3d_ptr != ptr || self.base_indel_3d_geom.len() != p3d.atoms0.len()
+        {
+            self.base_indel_geom_p3d_ptr = ptr;
+            self.base_indel_3d_geom = build_base_indel_3d_geom(
+                &p3d.atoms0,
+                Some(p3d.active_3d_residues()),
+                &p3d.resolved_3d.ensemble.state0.gap_runs,
+            );
+        }
+        &self.base_indel_3d_geom
+    }
+
+    /// Finalizes a per-reference [`Indel3dAtomSite`] vector from cached template-invariant
+    /// geometry plus freshly overlaid per-ref `reliability` and optional `mpnn_ddg_nats`,
+    /// preventing cross-reference cache poisoning between single-construct and batch paths.
+    pub(crate) fn finalize_indel_3d_sites(
+        &mut self,
+        p3d: &PrecomputedCluster3d,
+        reliability: &[SiteFusionReliability],
+        mpnn_ddg_nats: Option<&[[f32; 20]]>,
+    ) -> Vec<Indel3dAtomSite> {
+        let base_geom = self.base_indel_3d_geom(p3d).to_vec();
+        finalize_indel_3d_atom_sites(&base_geom, reliability, mpnn_ddg_nats)
+    }
+
     /// Returns cached `(hse_up, circular_variance, SiteStructuralConfidence)` per-atom base
     /// reliability for `p3d` (`SiteMembraneContext::Soluble`), recomputing fused `HSE-up`/`CV_i`
     /// and experimental native-template DSSP coil runs at most once per `p3d`.
@@ -391,13 +429,20 @@ pub(crate) fn try_evaluate_mpnn_3d_only_fitness_outcome(
     let ddg_out = cache.eval_protein_mpnn(Some(mpnn_models), p3d, active_3d)?;
     let ref_to_atom: Vec<Option<usize>> = (0..active_3d.len()).map(Some).collect();
     let buried_core_mask = build_buried_core_atom_mask(p3d);
+    let atom_reliability = cache.build_atom_reliability_for_ref(p3d, active_3d, &ref_to_atom, None);
+    let indel_3d_sites =
+        cache.finalize_indel_3d_sites(p3d, &atom_reliability, Some(&ddg_out.ddg_log_odds));
     let template_acc = p3d.resolved_3d.primary_accession.clone();
-    let mut res = evaluate_mpnn_3d_only_construct(
+    let mut res = evaluate_mpnn_3d_only_construct_with_options(
         mature_residues,
         active_3d,
         &ref_to_atom,
         &ddg_out.ddg_log_odds,
-        Some(&buried_core_mask),
+        Mpnn3dOnlyOptions {
+            buried_core_atom_mask: Some(&buried_core_mask),
+            parent_folded_core_span: None,
+            indel_3d_sites: Some(&indel_3d_sites),
+        },
         template_acc.clone(),
     );
     if res.aligned_positions == 0
@@ -461,13 +506,115 @@ pub(crate) fn try_evaluate_mpnn_3d_only_fitness_outcome(
     }
 }
 
-/// Owned bundle backing [`pvault_core::epistasis::BatchMpnnContext`] for Mode 1 (`MsaPlusMpnn3d`)
-/// hoisted batch leaderboard and windowed DMS scoring conditioned on `Q_overlaid`.
+/// Owned 3D indel physics bundle backing [`Indel3dContext`] for single-construct and batch scoring
+/// both with and without installed `ProteinMPNN` weights (`INV-INDEL-3D-PHYSICS-1`).
+pub(crate) struct PreparedIndel3dBundle {
+    pub(crate) sites: Vec<Indel3dAtomSite>,
+    pub(crate) col_to_atom: Vec<Option<usize>>,
+    pub(crate) msa_context: MsaFusionContext,
+}
+
+impl PreparedIndel3dBundle {
+    #[inline]
+    pub(crate) fn as_context(&self) -> Indel3dContext<'_> {
+        Indel3dContext {
+            sites: &self.sites,
+            col_to_atom: &self.col_to_atom,
+            msa_context: self.msa_context,
+        }
+    }
+}
+
+/// Computes `MsaFusionContext` (`eff_neff`, `wt_id_frac`) from `ref_residues` aligned to `table`.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Protein lengths <= 16384 fit losslessly in f32"
+)]
+fn compute_msa_fusion_context(
+    table: &HoistedClusterEpistasisTable,
+    ref_residues: &[Residue],
+    ref_to_col: &[Option<usize>],
+) -> MsaFusionContext {
+    let mut aligned = 0usize;
+    let mut identical = 0usize;
+    for (r_idx, &opt_col) in ref_to_col.iter().enumerate().take(ref_residues.len()) {
+        if let Some(col_idx) = opt_col
+            && let Some(&cent_aa) = table.centroid_residues.get(col_idx)
+        {
+            aligned += 1;
+            if cent_aa == ref_residues[r_idx] {
+                identical += 1;
+            }
+        }
+    }
+    let wt_id_frac = if aligned == 0 {
+        0.0
+    } else {
+        (identical as f32) / (aligned as f32)
+    };
+    MsaFusionContext::new_sanitized(table.effective_neff, wt_id_frac)
+}
+
+/// Prepares a per-reference [`PreparedIndel3dBundle`] for `(table, ref_residues, p3d)`.
+///
+/// Works for any chain length (including `> MAX_MPNN_RESIDUES`) and when `mpnn_models` is `None`
+/// or `allow_mpnn == false`, degrading cleanly to geometry-only `Indel3dAtomSite` scoring with
+/// `mpnn_info_unit = OptionalUnitQ8::NONE` (`INV-INDEL-3D-PHYSICS-1`).
+pub(crate) fn prepare_indel_3d_bundle(
+    table: &HoistedClusterEpistasisTable,
+    ref_residues: &[Residue],
+    p3d: &PrecomputedCluster3d,
+    mpnn_models: Option<&MpnnModelSet>,
+    allow_mpnn: bool,
+    cache: &mut ChainMpnnCache,
+) -> Option<PreparedIndel3dBundle> {
+    if p3d.atoms0.is_empty() || ref_residues.is_empty() || table.centroid_residues.is_empty() {
+        return None;
+    }
+    let (overlaid_ref, ref_to_atom) = overlay_reference_onto_p3d_template(p3d, ref_residues)?;
+    let ref_to_col = project_ref_to_centroid_cols(ref_residues, &table.centroid_residues);
+    let atom_reliability = cache.build_atom_reliability_for_ref(
+        p3d,
+        ref_residues,
+        &ref_to_atom,
+        Some((table, &ref_to_col)),
+    );
+    let ddg_out = if allow_mpnn && p3d.atoms0.len() <= MAX_MPNN_RESIDUES {
+        cache.eval_protein_mpnn(mpnn_models, p3d, &overlaid_ref)
+    } else {
+        None
+    };
+    let sites = cache.finalize_indel_3d_sites(
+        p3d,
+        &atom_reliability,
+        ddg_out.as_deref().map(|o| o.ddg_log_odds.as_slice()),
+    );
+    let mut col_to_atom = vec![None; table.centroid_residues.len()];
+    for (r_idx, &opt_col) in ref_to_col.iter().enumerate() {
+        if let (Some(col_idx), Some(atom_idx)) = (opt_col, ref_to_atom[r_idx])
+            && col_idx < col_to_atom.len()
+            && col_to_atom[col_idx].is_none()
+        {
+            col_to_atom[col_idx] = Some(atom_idx);
+        }
+    }
+    let msa_context = compute_msa_fusion_context(table, ref_residues, &ref_to_col);
+    Some(PreparedIndel3dBundle {
+        sites,
+        col_to_atom,
+        msa_context,
+    })
+}
+
+/// Owned bundle backing [`pvault_core::epistasis::BatchMpnnContext`] and [`Indel3dContext`] for
+/// Mode 1 (`MsaPlusMpnn3d`) hoisted batch leaderboard and windowed DMS scoring conditioned on
+/// `Q_overlaid`.
 pub(crate) struct PreparedBatchMpnnBundle {
     pub(crate) scale: MpnnEnsembleScale,
     pub(crate) col_to_mpnn_atom: Vec<Option<usize>>,
     pub(crate) ddg_out: Arc<MpnnTiedDdgOutput>,
     pub(crate) atom_reliability: Vec<SiteFusionReliability>,
+    pub(crate) indel_3d_sites: Vec<Indel3dAtomSite>,
 }
 
 impl PreparedBatchMpnnBundle {
@@ -478,6 +625,15 @@ impl PreparedBatchMpnnBundle {
             col_to_mpnn_atom: &self.col_to_mpnn_atom,
             ddg_log_odds: &self.ddg_out.ddg_log_odds,
             atom_reliability: Some(&self.atom_reliability),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_indel_3d_context(&self) -> Indel3dContext<'_> {
+        Indel3dContext {
+            sites: &self.indel_3d_sites,
+            col_to_atom: &self.col_to_mpnn_atom,
+            msa_context: self.scale.msa_context,
         }
     }
 }
@@ -511,6 +667,8 @@ pub(crate) fn prepare_batch_mpnn_bundle(
         mpnn_ddg_nats: &ddg_out.ddg_log_odds,
         atom_reliability: Some(&atom_reliability),
     })?;
+    let indel_3d_sites =
+        cache.finalize_indel_3d_sites(p3d, &atom_reliability, Some(&ddg_out.ddg_log_odds));
     let mut col_to_mpnn_atom = vec![None; table.centroid_residues.len()];
     for (r_idx, &opt_col) in ref_to_col.iter().enumerate() {
         if let (Some(col_idx), Some(atom_idx)) = (opt_col, ref_to_atom[r_idx])
@@ -525,5 +683,6 @@ pub(crate) fn prepare_batch_mpnn_bundle(
         col_to_mpnn_atom,
         ddg_out,
         atom_reliability,
+        indel_3d_sites,
     })
 }

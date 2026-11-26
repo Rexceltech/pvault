@@ -225,6 +225,7 @@ pub const MIN_BATCH_PARENT_CLADE_BRIDGE_PCT: f32 = 15.0;
 mod contacts_csr;
 mod evaluator;
 mod gemme;
+pub mod indel_3d;
 mod indel_hmm;
 pub mod mpnn_ensemble;
 mod msa_mi;
@@ -235,6 +236,14 @@ mod pvep_wire;
 pub use self::contacts_csr::*;
 pub use self::evaluator::*;
 pub use self::gemme::*;
+pub use self::indel_3d::{
+    INDEL_3D_CLOSURE_BITS_PER_A, INDEL_3D_DEL_CAVITY_BITS, INDEL_3D_DEL_MPNN_INFO_WEIGHT,
+    INDEL_3D_INS_CHARGE_BURIAL_BITS, INDEL_3D_INS_HELIX_BREAKER_BITS_PER_KCAL,
+    INDEL_3D_INS_SHEET_PRO_BITS, INDEL_3D_INS_STERIC_BITS, INDEL_3D_SS_DEL_EXTEND_FACTOR,
+    INDEL_3D_SS_INS_EXTEND_FACTOR, INDEL_BOLTZMANN_BETA_BITS, Indel3dAtomSite, Indel3dContext,
+    IndelSsClass, LOG2_20_BITS, MAX_BOLTZMANN_REGISTERS, PACE_SCHOLTZ_HELIX_PROPENSITY_KCAL,
+    TRANS_PEPTIDE_CA_CONTOUR_A, ZAMYATNIN_RESIDUE_VOLUMES_A3, indel_3d_fusion_weight,
+};
 pub use self::indel_hmm::{
     ColumnIndelProfile, ColumnInsertionCounts, HMM_OCC_CONCENTRATION, HMM_OCC_PRIOR_MATCH,
     HMM_PRIOR_DD, HMM_PRIOR_DM, HMM_PRIOR_II, HMM_PRIOR_IM, HMM_PRIOR_MD, HMM_PRIOR_MI,
@@ -245,14 +254,15 @@ pub use self::mpnn_ensemble::{
     ADAPTIVE_FUSION_ROST_TWILIGHT_ID, BatchMpnnContext, MIN_MPNN_3D_COVERAGE_FRAC,
     MIN_MPNN_ENSEMBLE_SHARED_PAIRS, MIN_MPNN_ENSEMBLE_STD, MIN_MPNN_ENSEMBLE_WEIGHT_SUM,
     MPNN_3D_COIL_EXTEND_BITS, MPNN_3D_CORE_DEL_EXTEND_BITS, MPNN_3D_GAP_OPEN_BITS,
-    MPNN_3D_UNANCHORED_CORE_SITE_BITS, Mpnn3dSingleConstructResult, MpnnEnsembleScale,
-    MpnnScaleInput, MsaFusionContext, MsaMpnnConstructInput, OptionalUnitQ8, SiteFusionReliability,
-    SiteMembraneContext, SiteStructuralConfidence, WtDeltaMpnnInput, adaptive_mpnn_weight,
-    adaptive_mpnn_weight_with_conservation, apply_msa_plus_mpnn_to_construct_fitness,
-    build_tm_helix_mask, evaluate_mpnn_3d_only_batch, evaluate_mpnn_3d_only_batch_with_options,
-    evaluate_mpnn_3d_only_construct, mpnn_nats_to_bits, project_seq_mask_to_atoms,
-    project_table_patch_conservation_to_atoms, scan_windowed_dms_mpnn_3d_only,
-    scan_windowed_dms_mpnn_3d_only_with_extra_locks,
+    MPNN_3D_UNANCHORED_CORE_SITE_BITS, Mpnn3dOnlyOptions, Mpnn3dSingleConstructResult,
+    MpnnEnsembleScale, MpnnScaleInput, MsaFusionContext, MsaMpnnConstructInput, OptionalUnitQ8,
+    SiteFusionReliability, SiteMembraneContext, SiteStructuralConfidence, WtDeltaMpnnInput,
+    adaptive_mpnn_weight, adaptive_mpnn_weight_with_conservation,
+    apply_msa_plus_mpnn_to_construct_fitness, build_tm_helix_mask, evaluate_mpnn_3d_only_batch,
+    evaluate_mpnn_3d_only_batch_with_3d_options, evaluate_mpnn_3d_only_batch_with_options,
+    evaluate_mpnn_3d_only_construct, evaluate_mpnn_3d_only_construct_with_options,
+    mpnn_nats_to_bits, project_seq_mask_to_atoms, project_table_patch_conservation_to_atoms,
+    scan_windowed_dms_mpnn_3d_only, scan_windowed_dms_mpnn_3d_only_with_extra_locks,
 };
 pub use self::msa_mi::*;
 pub use self::parsers::*;

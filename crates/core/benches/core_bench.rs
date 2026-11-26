@@ -1028,6 +1028,7 @@ fn bench_epistasis_batch(c: &mut Criterion) {
             parent_policy: BatchParentPolicy::ForcedVariantParent(&parent_eq),
             reference_envelope: None,
             mpnn_context: None,
+            indel_3d_context: None,
             parent_folded_core_cols: None,
         };
         b.iter(|| {
@@ -1044,6 +1045,7 @@ fn bench_epistasis_batch(c: &mut Criterion) {
             parent_policy: BatchParentPolicy::ForcedVariantParent(&parent_ne),
             reference_envelope: None,
             mpnn_context: None,
+            indel_3d_context: None,
             parent_folded_core_cols: None,
         };
         b.iter(|| {

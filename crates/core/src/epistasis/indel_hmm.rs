@@ -148,6 +148,8 @@ pub(super) struct IndelRunSpan {
     pub(super) left_col: usize,
     pub(super) right_col: usize,
     pub(super) inserted_len: u16,
+    /// `0-based` starting index of the inserted residue slice inside the stripped construct slice.
+    pub(super) ins_start_q0: u16,
     pub(super) after_construct_pos: Option<ConstructPos1>,
 }
 
@@ -511,6 +513,7 @@ pub(super) fn extract_projected_columns_and_insertions(
                             left_col: prev_c,
                             right_col: c_idx,
                             inserted_len: u16::try_from(gap_q).unwrap_or(u16::MAX),
+                            ins_start_q0: u16::try_from(prev_q + 1).unwrap_or(u16::MAX),
                             after_construct_pos: construct_pos1_from_offset(
                                 construct_offset_0based,
                                 prev_q,
@@ -565,6 +568,7 @@ pub(super) fn fill_projected_columns_and_insertions_from_pairs(
                     left_col: prev_c,
                     right_col: c_idx,
                     inserted_len: u16::try_from(gap_q).unwrap_or(u16::MAX),
+                    ins_start_q0: u16::try_from(prev_q + 1).unwrap_or(u16::MAX),
                     after_construct_pos: construct_pos1_from_offset(
                         construct_offset_0based,
                         prev_q,

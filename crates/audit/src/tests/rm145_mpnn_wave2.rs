@@ -503,3 +503,243 @@ fn rm145_wave2_r1_explicit_anchor_terminal_truncation_scores_destabilizing() {
         Some(MutationalEffectClass::Destabilizing)
     );
 }
+
+fn build_rm158_helix_coil_p3d(seq: &[Residue], acc: &str) -> PrecomputedCluster3d {
+    let deg = PI / 180.0;
+    let torsions: Vec<(f32, f32, f32)> = (0..seq.len())
+        .map(|i| {
+            if (18..42).contains(&i) {
+                (-60.0 * deg, -45.0 * deg, PI)
+            } else {
+                (-120.0 * deg, 120.0 * deg, PI)
+            }
+        })
+        .collect();
+    let atoms = synthesize_ideal_backbone(seq, &torsions);
+    let mut frame0 = AnchoredTorsionFrame::from_cartesian(seq, &atoms, None).expect("valid frame");
+    frame0.quality_q = (0..seq.len())
+        .map(|i| if (18..42).contains(&i) { 95u8 } else { 45u8 })
+        .collect();
+    PrecomputedCluster3d {
+        rep_residues: seq.to_vec(),
+        resolved_3d: ResolvedSequenceEnsemble3D {
+            source: EnsembleResolutionSource::LinkedStructureVault {
+                chain_id: P3dChainId::new(0).expect("cid"),
+            },
+            structure_source: Some(StructureSource::AlphaFold3),
+            license: None,
+            chain_residues: seq.to_vec(),
+            ensemble: StoredEnsemble3D {
+                state0: frame0,
+                variant_deltas: Vec::new(),
+            },
+            states_3di: None,
+            span: CanonicalSpan0::from_raw(0, u16::try_from(seq.len()).expect("len")),
+            full_chain_len: u16::try_from(seq.len()).ok(),
+            termini: SequenceTermini::BOTH_INTACT,
+            ref_segments: Vec::new(),
+            seqres_n_lead: 0,
+            seqres_c_tail: 0,
+            mean_plddt: Some(92),
+            mean_b_factor: None,
+            resolution_angstroms: None,
+            primary_accession: Some(acc.to_owned()),
+            secondary_accession: None,
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+        },
+        atoms0: atoms,
+    }
+}
+
+fn build_rm158_helix_fixture(
+    tmp: &Path,
+) -> (
+    String,
+    Vec<Residue>,
+    pvault_core::epistasis::HoistedClusterEpistasisTable,
+    Arc<PrecomputedCluster3d>,
+    MpnnModelSet,
+) {
+    let mpnn_dir = tmp.join("mpnn");
+    std::fs::create_dir_all(&mpnn_dir).expect("mkdir");
+    write_tiny_pvmpnn(
+        &mpnn_dir.join(PROTEIN_MPNN_WEIGHTS_FILENAME),
+        MpnnModelKind::ProteinMpnn,
+    );
+    let models = MpnnModelSet::discover_from_dir_strict(&mpnn_dir).expect("mpnn set");
+    let wt_str = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK".to_owned();
+    let wt_res: Vec<Residue> = wt_str
+        .bytes()
+        .map(|b| Residue::from_ascii(b).expect("aa"))
+        .collect();
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID HELIX_FAM\n#=GF AC PF99158\n\
+         S1/1-{n} {wt_str}\nS2/1-{n} {wt_str}\nS3/1-{n} {wt_str}\n\
+         S4/1-{n} {wt_str}\nS5/1-{n} {wt_str}\nS6/1-{n} {wt_str}\n//\n",
+        n = wt_res.len()
+    );
+    let vault_path = tmp.join("rm158.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c)).expect("parse");
+    writer.finish(&vault_path).expect("write");
+    let reader = Arc::new(
+        VaultReader::open(LocalMmapStorage::open(&vault_path).expect("mmap")).expect("open"),
+    );
+    let svc = VaultService::new(reader);
+    let hoisted = svc
+        .build_hoisted_epistasis_table(
+            pvault_query::reader::ClusterSelector::ById(pvault_core::types::ClusterId::ZERO),
+            None,
+            16,
+            4,
+        )
+        .expect("hoisted");
+    let p3d = Arc::new(build_rm158_helix_coil_p3d(&wt_res, "1RM158_A"));
+    (wt_str, wt_res, hoisted, p3d, models)
+}
+
+#[test]
+fn rm158_audit_batch_wires_3d_indel_with_and_without_mpnn_and_abstains_without_3d() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (wt_str, wt_res, hoisted, p3d, models) = build_rm158_helix_fixture(tmp.path());
+    let mut del_helix = wt_str.clone();
+    del_helix.replace_range(28..30, "");
+    let mut del_coil = wt_str.clone();
+    del_coil.replace_range(6..8, "");
+    let mut sub_str = wt_str.clone();
+    sub_str.replace_range(10..11, "A");
+    let batch_seqs = vec![
+        format!(">wt\n{wt_str}"),
+        format!(">del_helix\n{del_helix}"),
+        format!(">del_coil\n{del_coil}"),
+        format!(">sub_only\n{sub_str}"),
+    ];
+    let mut batch_query = ConstructAuditQuery::new(&wt_str);
+    batch_query.batch_construct_seqs = Some(&batch_seqs);
+    let res = crate::chain_eval::BatchDmsResidues {
+        batch_ref: Some(&wt_res),
+        dms_frame: None,
+        parent_folded_core_cargo_span: None,
+    };
+    let score_of = |lb: &[pvault_core::epistasis::ConstructBatchRankEntry], label: &str| {
+        lb.iter()
+            .find(|e| e.construct_label == label)
+            .expect(label)
+            .composite_score
+    };
+    let no_3d = crate::AuditSvc::<LocalMmapStorage>::evaluate_optional_batch_and_dms(
+        res,
+        Some(&hoisted),
+        None,
+        &batch_query,
+        false,
+        None,
+        None,
+    )
+    .expect("no-3d")
+    .batch_leaderboard
+    .expect("no-3d lb");
+    let sub_no_3d = score_of(&no_3d, "sub_only");
+    let msa_gap_delta = score_of(&no_3d, "del_helix") - score_of(&no_3d, "del_coil");
+    assert!(msa_gap_delta.abs() < 1.0, "msa_gap_delta={msa_gap_delta}");
+
+    let mut handoff = crate::chain_eval::mpnn::PrimaryChainMpnnHandoff {
+        primary_3d: Some(Arc::clone(&p3d)),
+        cargo_residues: wt_res.clone(),
+        mpnn_cache: ChainMpnnCache::default(),
+    };
+    let geom = crate::AuditSvc::<LocalMmapStorage>::evaluate_optional_batch_and_dms(
+        res,
+        Some(&hoisted),
+        None,
+        &batch_query,
+        false,
+        None,
+        Some(&mut handoff),
+    )
+    .expect("geom")
+    .batch_leaderboard
+    .expect("geom lb");
+    assert_eq!(score_of(&geom, "wt"), 0.0);
+    assert_eq!(score_of(&geom, "sub_only").to_bits(), sub_no_3d.to_bits());
+    assert!(
+        (score_of(&geom, "del_helix") - score_of(&geom, "del_coil")) < msa_gap_delta - 0.5,
+        "geom-only 3D must widen helix-vs-coil penalty: helix={} coil={} msa_delta={msa_gap_delta}",
+        score_of(&geom, "del_helix"),
+        score_of(&geom, "del_coil")
+    );
+
+    let mpnn = crate::AuditSvc::<LocalMmapStorage>::evaluate_optional_batch_and_dms(
+        res,
+        Some(&hoisted),
+        None,
+        &batch_query,
+        false,
+        Some(&models),
+        Some(&mut handoff),
+    )
+    .expect("mpnn")
+    .batch_leaderboard
+    .expect("mpnn lb");
+    assert_eq!(score_of(&mpnn, "wt"), 0.0);
+    assert!(
+        (score_of(&mpnn, "del_helix") - score_of(&mpnn, "del_coil")) < msa_gap_delta - 0.5,
+        "MPNN+3D must widen helix-vs-coil penalty: helix={} coil={} msa_delta={msa_gap_delta}",
+        score_of(&mpnn, "del_helix"),
+        score_of(&mpnn, "del_coil")
+    );
+}
+
+#[test]
+fn rm158_audit_single_construct_and_cache_isolation_across_references() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (wt_str, wt_res, hoisted, p3d, models) = build_rm158_helix_fixture(tmp.path());
+    let mut del_helix = wt_res.clone();
+    del_helix.drain(28..30);
+    let mut del_coil = wt_res.clone();
+    del_coil.drain(6..8);
+    let mut alt_ref_res = wt_res.clone();
+    alt_ref_res[5] = Residue::A;
+
+    let mut cache = ChainMpnnCache::default();
+    let b1 = crate::chain_eval::mpnn::prepare_indel_3d_bundle(
+        &hoisted, &wt_res, &p3d, None, false, &mut cache,
+    )
+    .expect("geom bundle");
+    let mode = pvault_core::epistasis::AlignmentFrameMode::GlocalDomainOverhang;
+    let s_helix_3d = hoisted.evaluate_construct_residues_with_mode_and_3d(
+        &del_helix,
+        mode,
+        Some(b1.as_context()),
+    );
+    let s_coil_3d = hoisted.evaluate_construct_residues_with_mode_and_3d(
+        &del_coil,
+        mode,
+        Some(b1.as_context()),
+    );
+    let s_helix_msa = hoisted.evaluate_construct_residues_with_mode_and_3d(&del_helix, mode, None);
+    let s_coil_msa = hoisted.evaluate_construct_residues_with_mode_and_3d(&del_coil, mode, None);
+    let msa_delta = s_helix_msa.delta_e_total - s_coil_msa.delta_e_total;
+    assert!(
+        (s_helix_3d.delta_e_total - s_coil_3d.delta_e_total) < msa_delta - 0.5,
+        "single-construct 3D must widen helix-vs-coil separation: helix={} coil={} msa_delta={msa_delta}",
+        s_helix_3d.delta_e_total,
+        s_coil_3d.delta_e_total
+    );
+
+    let b2 = crate::chain_eval::mpnn::prepare_indel_3d_bundle(
+        &hoisted,
+        &alt_ref_res,
+        &p3d,
+        Some(&models),
+        true,
+        &mut cache,
+    )
+    .expect("alt bundle");
+    assert_eq!(
+        b2.as_context().col_to_atom.len(),
+        hoisted.centroid_residues.len()
+    );
+    assert_eq!(b2.as_context().sites.len(), wt_str.len());
+}

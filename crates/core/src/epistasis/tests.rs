@@ -3778,6 +3778,7 @@ fn rw3_batch_kras_panel_msa_and_msa_plus_mpnn_invariants() {
                     parent_policy: BatchParentPolicy::ContextualParent(&wt),
                     reference_envelope: table.aligned_centroid_envelope(&wt),
                     mpnn_context: mpnn_ctx,
+                    indel_3d_context: None,
                     parent_folded_core_cols: Some((core_off, core_off + 79)),
                 },
             )

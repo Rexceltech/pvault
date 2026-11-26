@@ -3193,47 +3193,28 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             });
         };
 
-        // Mode 1 (`MsaPlusMpnn3d`): condition ProteinMPNN once on `Q_overlaid` (falling back to
-        // centroid when no explicit primary sequence was supplied) and share across batch + DMS.
-        let mpnn_bundle = mpnn.models.and_then(|models| {
-            let handoff = mpnn.handoff.as_mut()?;
-            let p3d = handoff.primary_3d.as_deref()?;
-            let ref_seq = residues
-                .batch_ref
-                .filter(|r| !r.is_empty())
-                .unwrap_or(&h_table.centroid_residues);
-            mpnn::prepare_batch_mpnn_bundle(h_table, ref_seq, p3d, models, &mut handoff.mpnn_cache)
-        });
+        let (mpnn_bundle, geom_only_indel_3d) =
+            prepare_batch_mpnn_and_indel_3d_bundles(h_table, residues.batch_ref, &mut mpnn);
         let mpnn_ctx = mpnn_bundle
             .as_ref()
             .map(mpnn::PreparedBatchMpnnBundle::as_batch_context);
+        let indel_3d_ctx = mpnn_bundle
+            .as_ref()
+            .map(mpnn::PreparedBatchMpnnBundle::as_indel_3d_context)
+            .or_else(|| {
+                geom_only_indel_3d
+                    .as_ref()
+                    .map(mpnn::PreparedIndel3dBundle::as_context)
+            });
 
-        // INV-D2-GLOCAL-HMM-AND-CORE-DEL-7 & INV-W3A-3 & RW-3: when ranking batch candidates
-        // alongside a contextual primary construct, pass `BatchParentPolicy::ContextualParent`,
-        // its clade-validated `aligned_centroid_envelope`, and its rebased folded-core centroid
-        // column span so terminal IDR truncations outside the folded core are smoothly attenuated.
+        // INV-D2-GLOCAL-HMM-AND-CORE-DEL-7 & INV-W3A-3 & RW-3 & INV-INDEL-3D-PHYSICS-1: when
+        // ranking batch candidates alongside a contextual primary construct, pass
+        // `BatchParentPolicy::ContextualParent`, its clade-validated `aligned_centroid_envelope`,
+        // 3D indel physics context, and its rebased folded-core centroid column span.
         let batch_leaderboard = match query.batch_construct_seqs {
             Some(seqs) if !seqs.is_empty() => {
-                let batch_opts = match residues.batch_ref.filter(|r| !r.is_empty()) {
-                    Some(parent) => BatchEvalOptions {
-                        parent_policy: BatchParentPolicy::ContextualParent(parent),
-                        reference_envelope: h_table.aligned_centroid_envelope(parent),
-                        mpnn_context: mpnn_ctx,
-                        parent_folded_core_cols: residues.parent_folded_core_cargo_span.and_then(
-                            |span| {
-                                project_cargo_span_to_centroid_cols(
-                                    parent,
-                                    &h_table.centroid_residues,
-                                    span,
-                                )
-                            },
-                        ),
-                    },
-                    None => BatchEvalOptions {
-                        mpnn_context: mpnn_ctx,
-                        ..BatchEvalOptions::default()
-                    },
-                };
+                let batch_opts =
+                    build_batch_eval_options(h_table, residues, mpnn_ctx, indel_3d_ctx);
                 Some(h_table.evaluate_construct_batch_with_options(seqs, batch_opts)?)
             }
             _ => None,
@@ -3269,6 +3250,72 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             dms_window,
             skipped_diagnostics,
         })
+    }
+}
+
+fn prepare_batch_mpnn_and_indel_3d_bundles(
+    h_table: &HoistedClusterEpistasisTable,
+    batch_ref: Option<&[Residue]>,
+    mpnn: &mut BatchDmsMpnnInput<'_>,
+) -> (
+    Option<mpnn::PreparedBatchMpnnBundle>,
+    Option<mpnn::PreparedIndel3dBundle>,
+) {
+    // Mode 1 (`MsaPlusMpnn3d`): condition ProteinMPNN once on `Q_overlaid` (falling back to
+    // centroid when no explicit primary sequence was supplied) and share across batch + DMS.
+    let batch_ref_seq = batch_ref
+        .filter(|r| !r.is_empty())
+        .unwrap_or(&h_table.centroid_residues);
+    let mpnn_bundle = mpnn.models.and_then(|models| {
+        let handoff = mpnn.handoff.as_mut()?;
+        let p3d = handoff.primary_3d.as_deref()?;
+        mpnn::prepare_batch_mpnn_bundle(
+            h_table,
+            batch_ref_seq,
+            p3d,
+            models,
+            &mut handoff.mpnn_cache,
+        )
+    });
+    let geom_only_indel_3d = if mpnn_bundle.is_none() {
+        mpnn.handoff.as_mut().and_then(|handoff| {
+            let p3d = handoff.primary_3d.as_deref()?;
+            mpnn::prepare_indel_3d_bundle(
+                h_table,
+                batch_ref_seq,
+                p3d,
+                None,
+                false,
+                &mut handoff.mpnn_cache,
+            )
+        })
+    } else {
+        None
+    };
+    (mpnn_bundle, geom_only_indel_3d)
+}
+
+fn build_batch_eval_options<'a>(
+    h_table: &HoistedClusterEpistasisTable,
+    residues: BatchDmsResidues<'a>,
+    mpnn_ctx: Option<pvault_core::epistasis::BatchMpnnContext<'a>>,
+    indel_3d_ctx: Option<pvault_core::epistasis::Indel3dContext<'a>>,
+) -> BatchEvalOptions<'a> {
+    match residues.batch_ref.filter(|r| !r.is_empty()) {
+        Some(parent) => BatchEvalOptions {
+            parent_policy: BatchParentPolicy::ContextualParent(parent),
+            reference_envelope: h_table.aligned_centroid_envelope(parent),
+            mpnn_context: mpnn_ctx,
+            indel_3d_context: indel_3d_ctx,
+            parent_folded_core_cols: residues.parent_folded_core_cargo_span.and_then(|span| {
+                project_cargo_span_to_centroid_cols(parent, &h_table.centroid_residues, span)
+            }),
+        },
+        None => BatchEvalOptions {
+            mpnn_context: mpnn_ctx,
+            indel_3d_context: indel_3d_ctx,
+            ..BatchEvalOptions::default()
+        },
     }
 }
 
@@ -3310,6 +3357,15 @@ fn try_evaluate_orphan_mpnn_3d_batch_and_dms(
     };
 
     let buried_mask = mpnn::build_buried_core_atom_mask(p3d);
+    let atom_reliability =
+        handoff
+            .mpnn_cache
+            .build_atom_reliability_for_ref(p3d, ref_residues, &ref_to_atom, None);
+    let indel_3d_sites = handoff.mpnn_cache.finalize_indel_3d_sites(
+        p3d,
+        &atom_reliability,
+        Some(&ddg_out.ddg_log_odds),
+    );
     let mpnn_core_span = residues
         .batch_ref
         .is_some_and(|r| r == ref_residues)
@@ -3317,13 +3373,17 @@ fn try_evaluate_orphan_mpnn_3d_batch_and_dms(
         .flatten();
     let batch_leaderboard = match query.batch_construct_seqs {
         Some(seqs) if !seqs.is_empty() => Some(
-            pvault_core::epistasis::evaluate_mpnn_3d_only_batch_with_options(
+            pvault_core::epistasis::evaluate_mpnn_3d_only_batch_with_3d_options(
                 ref_residues,
                 &ref_to_atom,
                 &ddg_out.ddg_log_odds,
-                (!buried_mask.is_empty()).then_some(buried_mask.as_slice()),
                 seqs,
-                mpnn_core_span,
+                pvault_core::epistasis::Mpnn3dOnlyOptions {
+                    buried_core_atom_mask: (!buried_mask.is_empty())
+                        .then_some(buried_mask.as_slice()),
+                    parent_folded_core_span: mpnn_core_span,
+                    indel_3d_sites: Some(&indel_3d_sites),
+                },
             )?,
         ),
         _ => None,

@@ -2,11 +2,15 @@
 
 use super::contacts_csr::{EpistasisGatingMode, HoistedColumn3dContacts};
 use super::gemme::{compute_gemme_epistasis_from_bitmasks, compute_gemme_epistasis_from_flat_msa};
+use super::indel_3d::{
+    DeletionScoreRequest, Indel3dContext, InsertionScoreRequest,
+    score_deletion_run_boltzmann_with_3d, score_insertion_run_boltzmann_with_3d,
+};
 use super::indel_hmm::{
     ColumnIndelProfile, ColumnInsertionCounts, IndelDefectKind, IndelRunSpan, ProjectedIndelDefect,
     construct_pos1_from_offset, extract_projected_columns_and_insertions,
     fill_projected_columns_and_insertions_from_pairs, hoist_column_indel_profiles,
-    normalize_column_insertion_counts, score_deletion_run, score_internal_insertion,
+    normalize_column_insertion_counts, score_deletion_run,
 };
 use super::mpnn_ensemble::BatchMpnnContext;
 use super::msa_mi::{
@@ -294,12 +298,13 @@ pub fn score_batch_deletion_run_with_policy(
 }
 
 /// Cohesive domain options for [`HoistedClusterEpistasisTable::evaluate_construct_batch_with_options`]
-/// (`INV-W3A-3`, `INV-MPNN-WAVE2-ENSEMBLE-MATH-4`, `RW-3`).
+/// (`INV-W3A-3`, `INV-MPNN-WAVE2-ENSEMBLE-MATH-4`, `INV-INDEL-3D-PHYSICS-1`, `RW-3`).
 #[derive(Copy, Clone, Debug, Default)]
 pub struct BatchEvalOptions<'a> {
     pub parent_policy: BatchParentPolicy<'a>,
     pub reference_envelope: Option<(usize, usize)>,
     pub mpnn_context: Option<BatchMpnnContext<'a>>,
+    pub indel_3d_context: Option<Indel3dContext<'a>>,
     pub parent_folded_core_cols: Option<(usize, usize)>,
 }
 
@@ -1242,6 +1247,7 @@ pub struct PreparedBatchEvaluator<'a> {
     parent_stripped: Option<TerminalCassetteStripResult<'a>>,
     parent_gotoh_cache: Option<ParentGotohCheckpointCache>,
     mpnn_context: Option<BatchMpnnContext<'a>>,
+    indel_3d_context: Option<Indel3dContext<'a>>,
     hoisted_mpnn_coeffs: Option<Vec<Option<HoistedSiteFusionCoeffs>>>,
     initiator_col: usize,
     ref_initiator_aa: Option<Residue>,
@@ -1273,6 +1279,7 @@ impl PreparedBatchEvaluator<'_> {
             parent_stripped: self.parent_stripped,
             parent_gotoh_cache: self.parent_gotoh_cache.as_ref().or(batch_parent_cache),
             mpnn_context: self.mpnn_context,
+            indel_3d_context: self.indel_3d_context,
             hoisted_mpnn_coeffs: self.hoisted_mpnn_coeffs.as_deref(),
             initiator_col: self.initiator_col,
             ref_initiator_aa: self.ref_initiator_aa,
@@ -1321,7 +1328,7 @@ impl PreparedBatchEvaluator<'_> {
         };
 
         let batch_ctx = self.candidate_eval_ctx(auto_parent_cache.as_ref());
-        let raw_candidates = self.evaluate_raw_candidates(construct_seqs, batch_ctx)?;
+        let raw_candidates = self.evaluate_raw_candidates(construct_seqs, &batch_ctx)?;
 
         let parent_ref = self.validated_parent.as_ref();
         let ResolvedBatchAnchor {
@@ -1388,7 +1395,7 @@ impl PreparedBatchEvaluator<'_> {
             seqs.par_iter()
                 .enumerate()
                 .map_init(BatchEvalScratch::new, |scratch, (idx, raw_entry)| {
-                    self.score_single_forced_parent_entry(idx, raw_entry, ctx, anchor, scratch)
+                    self.score_single_forced_parent_entry(idx, raw_entry, &ctx, anchor, scratch)
                 })
                 .collect::<anyhow::Result<Vec<f64>>>()?
         } else {
@@ -1398,7 +1405,7 @@ impl PreparedBatchEvaluator<'_> {
                 scores.push(self.score_single_forced_parent_entry(
                     idx,
                     raw_entry,
-                    ctx,
+                    &ctx,
                     anchor,
                     &mut scratch,
                 )?);
@@ -1414,7 +1421,7 @@ impl PreparedBatchEvaluator<'_> {
                 scores.push(self.score_single_forced_parent_entry(
                     idx,
                     raw_entry,
-                    ctx,
+                    &ctx,
                     anchor,
                     &mut scratch,
                 )?);
@@ -1430,7 +1437,7 @@ impl PreparedBatchEvaluator<'_> {
         &self,
         idx: usize,
         raw_entry: &str,
-        ctx: BatchCandidateEvalCtx<'_>,
+        ctx: &BatchCandidateEvalCtx<'_>,
         anchor: (f32, f32),
         scratch: &mut BatchEvalScratch,
     ) -> anyhow::Result<f64> {
@@ -1463,7 +1470,7 @@ impl PreparedBatchEvaluator<'_> {
     fn evaluate_raw_candidates(
         &self,
         construct_seqs: &[String],
-        batch_ctx: BatchCandidateEvalCtx<'_>,
+        batch_ctx: &BatchCandidateEvalCtx<'_>,
     ) -> anyhow::Result<Vec<EvaluatedBatchCandidate>> {
         #[cfg(not(target_arch = "wasm32"))]
         if construct_seqs.len() >= PARALLEL_BATCH_THRESHOLD {
@@ -1525,6 +1532,20 @@ struct ScratchMutationScanParams<'a> {
     deletion_policy: BatchDeletionPolicy,
     initiator_norm: InitiatorMetNormalization,
     parent_cache: Option<&'a ParentGotohCheckpointCache>,
+    parent_at_col: Option<&'a [Option<Residue>]>,
+    indel_3d_context: Option<Indel3dContext<'a>>,
+    use_self_as_parent_ref: bool,
+}
+
+/// Cohesive indel-scoring context threading construct residues, parent reference residues,
+/// scope/policy, and optional 3D structural physics into deletion and insertion accumulators.
+#[derive(Copy, Clone)]
+struct IndelScanContext<'a> {
+    construct_residues: &'a [Residue],
+    parent_at_col: Option<&'a [Option<Residue>]>,
+    scope: DeletionFrameScope,
+    deletion_policy: BatchDeletionPolicy,
+    indel_3d: Option<Indel3dContext<'a>>,
 }
 
 /// Minimal per-candidate scalar evaluation outcome shared by `evaluate_batch` and
@@ -1549,6 +1570,7 @@ struct BatchCandidateEvalCtx<'a> {
     parent_stripped: Option<TerminalCassetteStripResult<'a>>,
     parent_gotoh_cache: Option<&'a ParentGotohCheckpointCache>,
     mpnn_context: Option<BatchMpnnContext<'a>>,
+    indel_3d_context: Option<Indel3dContext<'a>>,
     hoisted_mpnn_coeffs: Option<&'a [Option<HoistedSiteFusionCoeffs>]>,
     initiator_col: usize,
     ref_initiator_aa: Option<Residue>,
@@ -2395,6 +2417,18 @@ impl HoistedClusterEpistasisTable {
         construct_residues: &[Residue],
         mode: AlignmentFrameMode,
     ) -> ConstructFitnessSummary {
+        self.evaluate_construct_residues_with_mode_and_3d(construct_residues, mode, None)
+    }
+
+    /// Evaluates a single candidate construct against the hoisted table under an explicit
+    /// [`AlignmentFrameMode`] and optional 3D structural indel context (`INV-INDEL-3D-PHYSICS-1`).
+    #[must_use]
+    pub fn evaluate_construct_residues_with_mode_and_3d(
+        &self,
+        construct_residues: &[Residue],
+        mode: AlignmentFrameMode,
+        indel_3d: Option<Indel3dContext<'_>>,
+    ) -> ConstructFitnessSummary {
         let c_len = self.centroid_residues.len();
         if c_len == 0 || construct_residues.is_empty() || self.dms_delta_e.len() != c_len {
             return ConstructFitnessSummary::default();
@@ -2403,7 +2437,8 @@ impl HoistedClusterEpistasisTable {
             AlignmentFrameMode::Global => DeletionFrameScope::Global,
             AlignmentFrameMode::GlocalDomainOverhang => DeletionFrameScope::SelfGlocal,
         };
-        let scan = self.scan_construct_mutations_with_scope(construct_residues, scope);
+        let scan =
+            self.scan_construct_mutations_with_3d(construct_residues, scope, 0, None, indel_3d);
         Self::finalize_construct_fitness_summary(&scan)
     }
 
@@ -2497,6 +2532,22 @@ impl HoistedClusterEpistasisTable {
         construct_residues: &[Residue],
         parent_residues: &[Residue],
     ) -> ConstructFitnessSummary {
+        self.evaluate_construct_relative_to_parent_glocal_with_3d(
+            construct_residues,
+            parent_residues,
+            None,
+        )
+    }
+
+    /// Evaluates `construct_residues` anchored relative to `parent_residues` with optional
+    /// 3D-aware indel physics and Boltzmann register marginalization (`INV-INDEL-3D-PHYSICS-1`).
+    #[must_use]
+    pub fn evaluate_construct_relative_to_parent_glocal_with_3d(
+        &self,
+        construct_residues: &[Residue],
+        parent_residues: &[Residue],
+        indel_3d: Option<Indel3dContext<'_>>,
+    ) -> ConstructFitnessSummary {
         let c_len = self.centroid_residues.len();
         if c_len == 0
             || construct_residues.is_empty()
@@ -2543,10 +2594,34 @@ impl HoistedClusterEpistasisTable {
                 unscored_out_of_domain_positions: Vec::new(),
             };
         }
-        let mut_fit = self.evaluate_construct_residues_glocal(construct_residues);
-        let parent_fit = self.evaluate_construct_residues_glocal(parent_residues);
-        let delta_e_indep = mut_fit.delta_e_indep - parent_fit.delta_e_indep;
-        let delta_e_epistatic = mut_fit.delta_e_epistatic - parent_fit.delta_e_epistatic;
+        let parent_proj = FrameProjection::<Construct, CentroidCol>::build(
+            parent_residues,
+            &self.centroid_residues,
+        );
+        let parent_projected =
+            extract_projected_columns_and_insertions(&parent_proj, parent_residues, c_len, 0);
+        let parent_at_col = parent_projected.residues_at_col.as_slice();
+        let parent_scan = self.collect_mutated_sites_with_context(
+            parent_at_col,
+            Some(&parent_projected.construct_pos_at_col),
+            &parent_projected.insertions,
+            IndelScanContext {
+                construct_residues: parent_residues,
+                parent_at_col: Some(parent_at_col),
+                scope: DeletionFrameScope::SelfGlocal,
+                deletion_policy: BatchDeletionPolicy::default(),
+                indel_3d,
+            },
+        );
+        let mut_scan = self.scan_construct_mutations_with_3d(
+            construct_residues,
+            DeletionFrameScope::SelfGlocal,
+            0,
+            Some(parent_at_col),
+            indel_3d,
+        );
+        let delta_e_indep = mut_scan.delta_e_indep - parent_scan.delta_e_indep;
+        let delta_e_epistatic = mut_scan.delta_e_epistatic - parent_scan.delta_e_epistatic;
         let delta_e_total = delta_e_indep + delta_e_epistatic;
         ConstructFitnessSummary {
             mutated_positions: pair_id.total_mutated_positions,
@@ -2696,6 +2771,7 @@ impl HoistedClusterEpistasisTable {
                 parent_policy: BatchParentPolicy::Auto,
                 reference_envelope,
                 mpnn_context: None,
+                indel_3d_context: None,
                 parent_folded_core_cols: None,
             },
         )
@@ -2763,6 +2839,7 @@ impl HoistedClusterEpistasisTable {
             parent_stripped,
             parent_gotoh_cache,
             mpnn_context: opts.mpnn_context,
+            indel_3d_context: opts.indel_3d_context,
             hoisted_mpnn_coeffs,
             initiator_col,
             ref_initiator_aa,
@@ -2860,6 +2937,9 @@ impl HoistedClusterEpistasisTable {
                 deletion_policy,
                 initiator_norm,
                 parent_cache: None,
+                parent_at_col: None,
+                indel_3d_context: opts.indel_3d_context,
+                use_self_as_parent_ref: true,
             },
             &mut scratch,
         );
@@ -2990,7 +3070,7 @@ impl HoistedClusterEpistasisTable {
     fn evaluate_batch_candidate_core(
         &self,
         residues: &[Residue],
-        ctx: BatchCandidateEvalCtx<'_>,
+        ctx: &BatchCandidateEvalCtx<'_>,
         scratch: &mut BatchEvalScratch,
     ) -> CandidateCoreOutcome {
         if residues.is_empty() {
@@ -3034,6 +3114,9 @@ impl HoistedClusterEpistasisTable {
                 deletion_policy: ctx.deletion_policy,
                 initiator_norm,
                 parent_cache: ctx.parent_gotoh_cache,
+                parent_at_col: ctx.validated_parent.map(|p| p.at_col.as_slice()),
+                indel_3d_context: ctx.indel_3d_context,
+                use_self_as_parent_ref: false,
             },
             scratch,
         );
@@ -3083,7 +3166,7 @@ impl HoistedClusterEpistasisTable {
         construct_idx: u16,
         construct_label: String,
         residues: &[Residue],
-        ctx: BatchCandidateEvalCtx<'_>,
+        ctx: &BatchCandidateEvalCtx<'_>,
         scratch: &mut BatchEvalScratch,
     ) -> EvaluatedBatchCandidate {
         let core = self.evaluate_batch_candidate_core(residues, ctx, scratch);
@@ -3273,6 +3356,7 @@ impl HoistedClusterEpistasisTable {
                         parent_policy: BatchParentPolicy::ContextualParent(base),
                         reference_envelope: self.aligned_centroid_envelope(base),
                         mpnn_context: None,
+                        indel_3d_context: None,
                         parent_folded_core_cols: None,
                     },
                     None => BatchEvalOptions::default(),
@@ -3305,15 +3389,13 @@ impl HoistedClusterEpistasisTable {
         &self,
         construct_residues: &[Residue],
     ) -> MutatedSitesScan {
-        self.scan_construct_mutations_with_scope(construct_residues, DeletionFrameScope::Global)
-    }
-
-    fn scan_construct_mutations_with_scope(
-        &self,
-        construct_residues: &[Residue],
-        scope: DeletionFrameScope,
-    ) -> MutatedSitesScan {
-        self.scan_construct_mutations_with_scope_and_offset(construct_residues, scope, 0)
+        self.scan_construct_mutations_with_3d(
+            construct_residues,
+            DeletionFrameScope::Global,
+            0,
+            None,
+            None,
+        )
     }
 
     fn fill_one_to_one_at_col(
@@ -3415,20 +3497,32 @@ impl HoistedClusterEpistasisTable {
                 *slot = construct_pos1_from_offset(params.construct_offset_0based, 0);
             }
         }
-        self.collect_mutated_sites_with_positions_scope_and_policy(
+        let effective_parent_at_col = if params.use_self_as_parent_ref {
+            Some(scratch.at_col_buf.as_slice())
+        } else {
+            params.parent_at_col
+        };
+        self.collect_mutated_sites_with_context(
             &scratch.at_col_buf,
             Some(&scratch.pos_at_col_buf),
             &scratch.insertions_buf,
-            params.scope,
-            params.deletion_policy,
+            IndelScanContext {
+                construct_residues,
+                parent_at_col: effective_parent_at_col,
+                scope: params.scope,
+                deletion_policy: params.deletion_policy,
+                indel_3d: params.indel_3d_context,
+            },
         )
     }
 
-    fn scan_construct_mutations_with_scope_and_offset(
+    fn scan_construct_mutations_with_3d(
         &self,
         construct_residues: &[Residue],
         scope: DeletionFrameScope,
         construct_offset_0based: usize,
+        parent_at_col: Option<&[Option<Residue>]>,
+        indel_3d: Option<Indel3dContext<'_>>,
     ) -> MutatedSitesScan {
         let proj = FrameProjection::<Construct, CentroidCol>::build(
             construct_residues,
@@ -3459,11 +3553,17 @@ impl HoistedClusterEpistasisTable {
                 c_len,
                 construct_offset_0based,
             );
-            self.collect_mutated_sites_with_positions_and_scope(
+            self.collect_mutated_sites_with_context(
                 &projected.residues_at_col,
                 Some(&projected.construct_pos_at_col),
                 &projected.insertions,
-                scope,
+                IndelScanContext {
+                    construct_residues,
+                    parent_at_col,
+                    scope,
+                    deletion_policy: BatchDeletionPolicy::default(),
+                    indel_3d,
+                },
             )
         }
     }
@@ -3548,47 +3648,36 @@ impl HoistedClusterEpistasisTable {
         construct_at_col: &[Option<Residue>],
         insertions: &[IndelRunSpan],
     ) -> MutatedSitesScan {
-        self.collect_mutated_sites_with_positions_and_scope(
+        self.collect_mutated_sites_with_context(
             construct_at_col,
             None,
             insertions,
-            DeletionFrameScope::Global,
+            IndelScanContext {
+                construct_residues: &[],
+                parent_at_col: None,
+                scope: DeletionFrameScope::Global,
+                deletion_policy: BatchDeletionPolicy::default(),
+                indel_3d: None,
+            },
         )
     }
 
-    fn collect_mutated_sites_with_positions_and_scope(
+    fn collect_mutated_sites_with_context(
         &self,
         construct_at_col: &[Option<Residue>],
         construct_pos_at_col: Option<&[Option<ConstructPos1>]>,
         insertions: &[IndelRunSpan],
-        scope: DeletionFrameScope,
-    ) -> MutatedSitesScan {
-        self.collect_mutated_sites_with_positions_scope_and_policy(
-            construct_at_col,
-            construct_pos_at_col,
-            insertions,
-            scope,
-            BatchDeletionPolicy::default(),
-        )
-    }
-
-    fn collect_mutated_sites_with_positions_scope_and_policy(
-        &self,
-        construct_at_col: &[Option<Residue>],
-        construct_pos_at_col: Option<&[Option<ConstructPos1>]>,
-        insertions: &[IndelRunSpan],
-        scope: DeletionFrameScope,
-        deletion_policy: BatchDeletionPolicy,
+        indel_ctx: IndelScanContext<'_>,
     ) -> MutatedSitesScan {
         let mut scan = self.collect_aligned_substitutions(construct_at_col, construct_pos_at_col);
         self.accumulate_deletion_runs(
             construct_at_col,
             construct_pos_at_col,
-            scope,
-            deletion_policy,
+            insertions,
+            indel_ctx,
             &mut scan,
         );
-        self.accumulate_internal_insertions(insertions, &mut scan);
+        self.accumulate_internal_insertions(construct_at_col, insertions, indel_ctx, &mut scan);
         rank_and_cap_mutated_sites(&mut scan.sites);
         scan
     }
@@ -3674,8 +3763,8 @@ impl HoistedClusterEpistasisTable {
         &self,
         construct_at_col: &[Option<Residue>],
         construct_pos_at_col: Option<&[Option<ConstructPos1>]>,
-        scope: DeletionFrameScope,
-        deletion_policy: BatchDeletionPolicy,
+        insertions: &[IndelRunSpan],
+        indel_ctx: IndelScanContext<'_>,
         scan: &mut MutatedSitesScan,
     ) {
         let c_len = self
@@ -3688,7 +3777,7 @@ impl HoistedClusterEpistasisTable {
         }
         let first_aligned_col = construct_at_col[..c_len].iter().position(Option::is_some);
         let last_aligned_col = construct_at_col[..c_len].iter().rposition(Option::is_some);
-        let glocal_bounds: Option<(usize, usize)> = match scope {
+        let glocal_bounds: Option<(usize, usize)> = match indel_ctx.scope {
             DeletionFrameScope::Global => None,
             DeletionFrameScope::SelfGlocal => {
                 if scan.aligned_positions >= GLOCAL_MIN_DOMAIN_LEN {
@@ -3702,6 +3791,8 @@ impl HoistedClusterEpistasisTable {
             }
         };
         let active_env = glocal_bounds.unwrap_or((0, c_len - 1));
+        let active_self_glocal =
+            matches!(indel_ctx.scope, DeletionFrameScope::SelfGlocal) && glocal_bounds.is_some();
 
         let mut col = 0usize;
         while col < c_len {
@@ -3723,73 +3814,109 @@ impl HoistedClusterEpistasisTable {
                 }
                 None => (run_start, run_end),
             };
-            let penalty = score_batch_deletion_run_with_policy(
-                &self.col_indel_profile,
+            let penalty = score_deletion_run_boltzmann_with_3d(&DeletionScoreRequest {
+                profiles: &self.col_indel_profile,
+                centroid_residues: &self.centroid_residues,
+                parent_at_col: indel_ctx.parent_at_col,
+                construct_at_col,
+                insertions,
+                run_start,
+                run_end,
                 scored_start,
                 scored_end,
-                active_env,
-                deletion_policy,
+                env_bounds: active_env,
+                active_self_glocal,
+                policy: indel_ctx.deletion_policy,
+                indel_3d: indel_ctx.indel_3d,
+            });
+            self.record_deletion_run_metrics(
+                scored_start,
+                scored_end,
+                penalty,
+                first_aligned_col.zip(last_aligned_col),
+                construct_pos_at_col,
+                scan,
             );
-            scan.delta_e_indep += penalty;
+        }
+    }
 
-            if let Some((first, last)) = first_aligned_col.zip(last_aligned_col)
-                && scored_start > first
-                && scored_end < last
-            {
-                let run_len = u16::try_from(scored_end - scored_start + 1).unwrap_or(u16::MAX);
-                scan.internal_indel_positions =
-                    scan.internal_indel_positions.saturating_add(run_len);
-                scan.total_mutated_positions = scan.total_mutated_positions.saturating_add(run_len);
-                for del_col in scored_start..=scored_end {
-                    if self
-                        .ultraconserved_flags
-                        .get(del_col)
-                        .copied()
-                        .unwrap_or(false)
-                    {
-                        scan.ultraconserved_violations =
-                            scan.ultraconserved_violations.saturating_add(1);
-                    }
+    #[inline]
+    fn record_deletion_run_metrics(
+        &self,
+        scored_start: usize,
+        scored_end: usize,
+        penalty: f32,
+        aligned_span: Option<(usize, usize)>,
+        construct_pos_at_col: Option<&[Option<ConstructPos1>]>,
+        scan: &mut MutatedSitesScan,
+    ) {
+        scan.delta_e_indep += penalty;
+        if let Some((first, last)) = aligned_span
+            && scored_start > first
+            && scored_end < last
+        {
+            let run_len = u16::try_from(scored_end - scored_start + 1).unwrap_or(u16::MAX);
+            scan.internal_indel_positions = scan.internal_indel_positions.saturating_add(run_len);
+            scan.total_mutated_positions = scan.total_mutated_positions.saturating_add(run_len);
+            for del_col in scored_start..=scored_end {
+                if self
+                    .ultraconserved_flags
+                    .get(del_col)
+                    .copied()
+                    .unwrap_or(false)
+                {
+                    scan.ultraconserved_violations =
+                        scan.ultraconserved_violations.saturating_add(1);
                 }
             }
-
-            let construct_after_pos = construct_pos_at_col.and_then(|pos| {
-                pos[..scored_start.min(pos.len())]
-                    .iter()
-                    .rev()
-                    .find_map(|p| *p)
-            });
-            let construct_before_pos = construct_pos_at_col.and_then(|pos| {
-                let next_idx = scored_end.saturating_add(1);
-                (next_idx < pos.len())
-                    .then(|| pos[next_idx..].iter().find_map(|p| *p))
-                    .flatten()
-            });
-            let candidate = ProjectedIndelDefect {
-                kind: IndelDefectKind::Deletion {
-                    start_col_1based: u16::try_from(scored_start + 1).unwrap_or(u16::MAX),
-                    end_col_1based: u16::try_from(scored_end + 1).unwrap_or(u16::MAX),
-                    construct_after_pos,
-                    construct_before_pos,
-                },
-                penalty_bits: penalty,
-            };
-            if scan
-                .worst_indel
-                .is_none_or(|w| candidate.penalty_bits < w.penalty_bits)
-            {
-                scan.worst_indel = Some(candidate);
-            }
+        }
+        let construct_after_pos = construct_pos_at_col.and_then(|pos| {
+            pos[..scored_start.min(pos.len())]
+                .iter()
+                .rev()
+                .find_map(|p| *p)
+        });
+        let construct_before_pos = construct_pos_at_col.and_then(|pos| {
+            let next_idx = scored_end.saturating_add(1);
+            (next_idx < pos.len())
+                .then(|| pos[next_idx..].iter().find_map(|p| *p))
+                .flatten()
+        });
+        let candidate = ProjectedIndelDefect {
+            kind: IndelDefectKind::Deletion {
+                start_col_1based: u16::try_from(scored_start + 1).unwrap_or(u16::MAX),
+                end_col_1based: u16::try_from(scored_end + 1).unwrap_or(u16::MAX),
+                construct_after_pos,
+                construct_before_pos,
+            },
+            penalty_bits: penalty,
+        };
+        if scan
+            .worst_indel
+            .is_none_or(|w| candidate.penalty_bits < w.penalty_bits)
+        {
+            scan.worst_indel = Some(candidate);
         }
     }
 
     fn accumulate_internal_insertions(
         &self,
+        construct_at_col: &[Option<Residue>],
         insertions: &[IndelRunSpan],
+        indel_ctx: IndelScanContext<'_>,
         scan: &mut MutatedSitesScan,
     ) {
         for &span in insertions {
-            let penalty = score_internal_insertion(&self.col_indel_profile, span);
+            let penalty = score_insertion_run_boltzmann_with_3d(&InsertionScoreRequest {
+                profiles: &self.col_indel_profile,
+                centroid_residues: &self.centroid_residues,
+                parent_at_col: indel_ctx.parent_at_col,
+                construct_at_col,
+                construct_residues: indel_ctx.construct_residues,
+                all_insertions: insertions,
+                span,
+                indel_3d: indel_ctx.indel_3d,
+            });
             scan.delta_e_indep += penalty;
             scan.internal_indel_positions = scan
                 .internal_indel_positions
@@ -5604,6 +5731,7 @@ mod wave_d2_glocal_tests {
                 parent_policy: BatchParentPolicy::ForcedVariantParent(parent),
                 reference_envelope: None,
                 mpnn_context: None,
+                indel_3d_context: None,
                 parent_folded_core_cols: None,
             };
             let eval = table.prepare_batch_evaluator(opts);
@@ -5664,6 +5792,7 @@ mod wave_d2_glocal_tests {
             parent_policy: BatchParentPolicy::ForcedVariantParent(&centroid_with_x),
             reference_envelope: None,
             mpnn_context: None,
+            indel_3d_context: None,
             parent_folded_core_cols: None,
         };
         let eval = table.prepare_batch_evaluator(opts);
@@ -5700,6 +5829,7 @@ mod wave_d2_glocal_tests {
             parent_policy: BatchParentPolicy::ForcedVariantParent(&invalid_parent),
             reference_envelope: None,
             mpnn_context: None,
+            indel_3d_context: None,
             parent_folded_core_cols: None,
         };
         let invalid_eval = table.prepare_batch_evaluator(invalid_opts);

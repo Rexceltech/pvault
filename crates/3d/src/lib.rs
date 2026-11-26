@@ -6,6 +6,7 @@ pub mod constellation;
 pub mod dssp;
 pub mod export;
 pub mod hse;
+pub mod indel_3d;
 pub mod math;
 pub mod metrics;
 pub mod morph;
@@ -72,6 +73,10 @@ pub use crate::hse::{
     propose_pross_surface_rescue, propose_pross_surface_rescue_ranked,
     propose_pross_surface_rescue_ranked_with_filter,
     propose_pross_surface_rescue_ranked_with_options, propose_pross_surface_rescue_with_filter,
+};
+pub use crate::indel_3d::{
+    BaseIndel3dAtomGeom, Indel3dProfileInput, build_base_indel_3d_geom, build_indel_3d_atom_sites,
+    compute_mpnn_site_info_unit, finalize_indel_3d_atom_sites,
 };
 pub use crate::metrics::{
     FoldSimilarityClass, KabschTmReport, LddtInclusionRadius, LddtReport, UnitQuaternion,

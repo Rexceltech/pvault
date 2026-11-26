@@ -2071,6 +2071,28 @@ fn resolve_exact_member_fitness_outcome(
     FitnessEvalOutcome::scored_with_aligned_cols(summary, anchor, aligned_u16)
 }
 
+/// Returns `true` when `construct` (or optional `parent`) may contain an insertion or deletion
+/// relative to `centroid`, skipping `prepare_indel_3d_bundle` with `0 ULP` exact parity on
+/// certified ungapped `1:1` substitution-only constructs.
+fn needs_3d_indel_context(
+    construct: &[Residue],
+    parent: Option<&[Residue]>,
+    centroid: &[Residue],
+) -> bool {
+    let is_ungapped_1to1 = |seq: &[Residue]| {
+        seq.len() == centroid.len()
+            && pvault_core::types::FrameProjection::<
+                pvault_core::types::Construct,
+                pvault_core::types::CentroidCol,
+            >::build(seq, centroid)
+            .is_one_to_one()
+    };
+    if !is_ungapped_1to1(construct) {
+        return true;
+    }
+    parent.is_some_and(|p| !is_ungapped_1to1(p))
+}
+
 fn evaluate_and_finalize_non_exact_single_fitness(
     inp: &SingleChainFitnessInput<'_>,
     mature: MatureCargoView<'_>,
@@ -2103,12 +2125,41 @@ fn evaluate_and_finalize_non_exact_single_fitness(
     } else {
         false
     };
+    let needs_indel_3d = needs_3d_indel_context(
+        mature.residues(),
+        pref.use_parent_member.then_some(pref.parent_residues),
+        &inp.hoisted.centroid_residues,
+    );
+    let indel_3d_bundle = if needs_indel_3d {
+        inp.p3d_opt.and_then(|p3d| {
+            super::mpnn::prepare_indel_3d_bundle(
+                inp.hoisted,
+                pref.parent_residues,
+                p3d,
+                inp.mpnn_models,
+                inp.include_epistasis,
+                mpnn_cache,
+            )
+        })
+    } else {
+        None
+    };
+    let indel_3d_ctx = indel_3d_bundle
+        .as_ref()
+        .map(super::mpnn::PreparedIndel3dBundle::as_context);
     let mut fit = if pref.use_parent_member {
         inp.hoisted
-            .evaluate_construct_relative_to_parent_glocal(mature.residues(), pref.parent_residues)
+            .evaluate_construct_relative_to_parent_glocal_with_3d(
+                mature.residues(),
+                pref.parent_residues,
+                indel_3d_ctx,
+            )
     } else {
-        inp.hoisted
-            .evaluate_construct_residues_glocal(mature.residues())
+        inp.hoisted.evaluate_construct_residues_with_mode_and_3d(
+            mature.residues(),
+            pvault_core::epistasis::AlignmentFrameMode::GlocalDomainOverhang,
+            indel_3d_ctx,
+        )
     };
     fit.reference_accession = pref.ref_acc;
     if let Some(ens) = maybe_apply_mpnn_single_fitness(
@@ -2270,7 +2321,28 @@ fn accumulate_window_mature_fitness(
         return;
     }
     let mature_win = mature_dom_map.extract_residues(&args.chain.residues);
-    let mut win_fit = args.hoisted.evaluate_construct_residues_glocal(&mature_win);
+    let indel_3d_bundle =
+        if needs_3d_indel_context(&mature_win, None, &args.hoisted.centroid_residues) {
+            args.p3d_opt.and_then(|p3d| {
+                super::mpnn::prepare_indel_3d_bundle(
+                    args.hoisted,
+                    &args.hoisted.centroid_residues,
+                    p3d,
+                    args.mpnn_models,
+                    args.include_epistasis,
+                    mpnn_cache,
+                )
+            })
+        } else {
+            None
+        };
+    let mut win_fit = args.hoisted.evaluate_construct_residues_with_mode_and_3d(
+        &mature_win,
+        pvault_core::epistasis::AlignmentFrameMode::GlocalDomainOverhang,
+        indel_3d_bundle
+            .as_ref()
+            .map(super::mpnn::PreparedIndel3dBundle::as_context),
+    );
     if args.include_epistasis
         && let (Some(p3d), Some(models)) = (args.p3d_opt, args.mpnn_models)
         && let Some(ens) = super::mpnn::try_apply_msa_plus_mpnn_single_fitness(
