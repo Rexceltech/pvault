@@ -658,10 +658,6 @@ impl ChainStructuralModel {
         if offset0 == 0 {
             return;
         }
-        let shift_pos = |p: ConstructPos1| -> Option<ConstructPos1> {
-            let shifted = usize::from(p.get()).saturating_add(offset0).min(max_len);
-            ConstructPos1::try_from_usize(shifted)
-        };
         for dom in &mut self.domains {
             dom.residue_map = dom.residue_map.shift_construct_by(offset0, max_len);
             if let Some(rebased_topo) = dom.residue_map.to_topology_span(max_len) {
@@ -676,24 +672,26 @@ impl ChainStructuralModel {
             for q0 in &mut dom.propagated_metal_cys_construct_indices {
                 *q0 = q0.saturating_add(offset0).min(max_len.saturating_sub(1));
             }
-            for seg in &mut dom.provenance_segments {
-                let s1 = u16::try_from(
-                    usize::from(seg.query_span.start_1based())
-                        .saturating_add(offset0)
-                        .min(max_len),
-                )
-                .unwrap_or(u16::MAX);
-                let e1 = u16::try_from(
-                    usize::from(seg.query_span.end_1based())
-                        .saturating_add(offset0)
-                        .min(max_len),
-                )
-                .unwrap_or(u16::MAX);
-                if let Some(sp) = ConstructSpan1::from_raw_1based(s1, e1) {
+            dom.provenance_segments.retain_mut(|seg| {
+                if let Some(sp) = shift_span1(seg.query_span, offset0, max_len) {
                     seg.query_span = sp;
+                    true
+                } else {
+                    false
                 }
-            }
+            });
         }
+        if let Some(ref mut surf) = self.surface_audit {
+            rebase_surface_audit_positions(surf, offset0, max_len);
+        }
+        self.raw_tail_exposed_free_cysteines.retain_mut(|cys| {
+            if let Some(pos) = shift_pos1(cys.residue_1based, offset0, max_len) {
+                cys.residue_1based = pos;
+                true
+            } else {
+                false
+            }
+        });
         self.vetted_cofactor_contacts = self.vetted_cofactor_contacts.shift_by(offset0, max_len);
         self.verified_3d_cofactor_spans = self
             .verified_3d_cofactor_spans
@@ -704,13 +702,13 @@ impl ChainStructuralModel {
             .disulfide_bonded_cys_1based
             .iter()
             .copied()
-            .filter_map(shift_pos)
+            .filter_map(|p| shift_pos1(p, offset0, max_len))
             .collect();
         self.redox_occupied_cys_1based = self
             .redox_occupied_cys_1based
             .iter()
             .copied()
-            .filter_map(shift_pos)
+            .filter_map(|p| shift_pos1(p, offset0, max_len))
             .collect();
         let old_mask = self.cofactor_pocket_mask.as_bool_slice();
         if !old_mask.is_empty() {
@@ -727,4 +725,75 @@ impl ChainStructuralModel {
             self.cofactor_pocket_mask = FrameMask::from_vec(shifted_mask);
         }
     }
+}
+
+fn shift_pos1(p: ConstructPos1, offset0: usize, max_len: usize) -> Option<ConstructPos1> {
+    let shifted = usize::from(p.get()).saturating_add(offset0).min(max_len);
+    ConstructPos1::try_from_usize(shifted)
+}
+
+fn shift_span1(sp: ConstructSpan1, offset0: usize, max_len: usize) -> Option<ConstructSpan1> {
+    let s1 = u16::try_from(
+        usize::from(sp.start_1based())
+            .saturating_add(offset0)
+            .min(max_len),
+    )
+    .ok()?;
+    let e1 = u16::try_from(
+        usize::from(sp.end_1based())
+            .saturating_add(offset0)
+            .min(max_len),
+    )
+    .ok()?;
+    ConstructSpan1::from_raw_1based(s1, e1)
+}
+
+fn rebase_surface_audit_positions(surf: &mut ChainSurfaceAuditDto, offset0: usize, max_len: usize) {
+    let before_pairs = surf.disulfide_pairs.len();
+    surf.disulfide_pairs.retain_mut(|pair| {
+        if let (Some(ri), Some(rj)) = (
+            shift_pos1(pair.res_i_1based, offset0, max_len),
+            shift_pos1(pair.res_j_1based, offset0, max_len),
+        ) && ri < rj
+        {
+            pair.res_i_1based = ri;
+            pair.res_j_1based = rj;
+            true
+        } else {
+            false
+        }
+    });
+    let dropped_pairs = before_pairs.saturating_sub(surf.disulfide_pairs.len());
+    surf.disulfide_pairs_total_count = surf
+        .disulfide_pairs_total_count
+        .saturating_sub(u16::try_from(dropped_pairs).unwrap_or(u16::MAX));
+
+    let before_free = surf.exposed_free_cysteines.len();
+    surf.exposed_free_cysteines.retain_mut(|cys| {
+        if let Some(pos) = shift_pos1(cys.residue_1based, offset0, max_len) {
+            cys.residue_1based = pos;
+            true
+        } else {
+            false
+        }
+    });
+    let dropped_free = before_free.saturating_sub(surf.exposed_free_cysteines.len());
+    surf.exposed_free_cysteines_total_count = surf
+        .exposed_free_cysteines_total_count
+        .saturating_sub(u16::try_from(dropped_free).unwrap_or(u16::MAX));
+
+    surf.metal_coordinated_residues = surf
+        .metal_coordinated_residues
+        .iter()
+        .copied()
+        .filter_map(|p| shift_pos1(p, offset0, max_len))
+        .collect();
+    surf.projected_domains.retain_mut(|dom| {
+        if let Some(sp) = shift_span1(dom.query_span, offset0, max_len) {
+            dom.query_span = sp;
+            true
+        } else {
+            false
+        }
+    });
 }

@@ -542,3 +542,178 @@ fn test_coherence_rules_25_and_26_projected_domains_and_composite_surface() {
             .any(|v| v.kind == CoherenceViolationKind::Composite3dSurfaceInconsistent)
     );
 }
+
+fn pos1(v: u16) -> ConstructPos1 {
+    ConstructPos1::new(v).expect("non-zero construct pos")
+}
+
+fn make_rebasable_composite_model(
+    cargo_len: usize,
+) -> crate::structural_model::ChainStructuralModel {
+    use crate::chain_eval::holo_propagate::VettedCofactorContactsBuf;
+    use crate::crop_3d::GlobularFoldAuthority;
+    use crate::structural_model::{ChainStructuralModel, DomainTopologySpan, ProjectedDomain3d};
+    use pvault_core::types::{FrameMask, ModelAtom};
+    use std::sync::Arc;
+
+    let dom_seq = vec![Residue::A; 20];
+    let deg = std::f32::consts::PI / 180.0;
+    let atoms = pvault_3d::nerf::synthesize_ideal_backbone(
+        &dom_seq,
+        &vec![(-57.0 * deg, -47.0 * deg, std::f32::consts::PI); dom_seq.len()],
+    );
+    let tpl = Arc::new(super::fixtures::build_synthetic_precomputed_3d(
+        &dom_seq, atoms, None,
+    ));
+
+    let make_dom = |s0: usize, e0: usize, acc: &str| {
+        let map = DomainResidueMap::from_segments_0based(&[(s0, e0)], cargo_len);
+        let topo = map.to_topology_span(cargo_len).expect("valid topology");
+        let span = match topo {
+            DomainTopologySpan::Contiguous(sp) => sp,
+            DomainTopologySpan::Discontinuous(ref segs) => segs[0],
+        };
+        ProjectedDomain3d {
+            topology: topo,
+            residue_map: map,
+            template: Arc::clone(&tpl),
+            projection: AtomConstructProjection {
+                construct_to_atom: vec![None; e0 - s0],
+                atom_to_construct: vec![None; dom_seq.len()],
+                is_identity: false,
+            },
+            vetted_cofactor_contacts: VettedCofactorContactsBuf::default(),
+            verified_cofactor_spans: Vec::new(),
+            propagated_metal_cys_construct_indices: vec![s0 + 2],
+            provenance_segments: vec![ProjectedDomainTemplateDto {
+                query_span: span,
+                template_accession: acc.to_owned(),
+                template_source: Some(StructureSource::WwPdb),
+                mapped_residues: 90,
+                identity_pct: 95,
+            }],
+            per_res_hse: Vec::new(),
+            atom_topo_mask: FrameMask::<ModelAtom>::from_vec(vec![false; dom_seq.len()]),
+            fold_authority: GlobularFoldAuthority::GlobularCompact,
+        }
+    };
+
+    let dom_a = make_dom(0, 100, "6L27_A");
+    let dom_b = make_dom(115, 215, "9IAY_A");
+    let surface_audit = ChainSurfaceAuditDto {
+        max_sap_8a: 0.45,
+        folded_surface_residues_count: 140,
+        disulfide_pairs: vec![DisulfideCysPairDto {
+            res_i_1based: pos1(20),
+            res_j_1based: pos1(75),
+            cb_distance_a: 3.9,
+            ca_distance_a: 5.4,
+        }],
+        disulfide_pairs_total_count: 1,
+        exposed_free_cysteines: vec![ExposedFreeCysDto {
+            residue_1based: pos1(130),
+            hse_up: 3,
+            coord_8a: 5,
+        }],
+        exposed_free_cysteines_total_count: 1,
+        metal_coordinated_cysteines_count: 1,
+        metal_coordinated_residues: vec![pos1(160)],
+        template_accession: Some("6L27_A+9IAY_A".to_owned()),
+        template_source: Some(StructureSource::WwPdb),
+        template_coverage_pct: Some(90),
+        projected_domains: vec![
+            dom_a.provenance_segments[0].clone(),
+            dom_b.provenance_segments[0].clone(),
+        ],
+        ..ChainSurfaceAuditDto::default()
+    };
+
+    let mut pocket_vec = vec![false; cargo_len];
+    pocket_vec[125] = true;
+    ChainStructuralModel {
+        domains: vec![dom_a, dom_b],
+        surface_audit: Some(surface_audit),
+        cofactor_pocket_mask: FrameMask::from_vec(pocket_vec),
+        disulfide_bonded_cys_1based: vec![pos1(20), pos1(75)],
+        redox_occupied_cys_1based: vec![pos1(20), pos1(75), pos1(160)],
+        raw_tail_exposed_free_cysteines: vec![ExposedFreeCysDto {
+            residue_1based: pos1(218),
+            hse_up: 2,
+            coord_8a: 4,
+        }],
+        ..ChainStructuralModel::default()
+    }
+}
+
+#[test]
+fn structural_model_rebase_shifts_all_construct_fields_and_passes_coherence() {
+    let cargo_len = 220usize;
+    let offset0 = 40usize;
+    let expressed_len = cargo_len + offset0;
+    let mut model = make_rebasable_composite_model(cargo_len);
+
+    model.rebase_construct_positions(offset0, expressed_len);
+
+    assert_eq!(
+        model.domains[0].provenance_segments[0].query_span,
+        ConstructSpan1::from_raw_1based(41, 140).expect("span")
+    );
+    assert_eq!(
+        model.domains[1].provenance_segments[0].query_span,
+        ConstructSpan1::from_raw_1based(156, 255).expect("span")
+    );
+    assert_eq!(
+        model.domains[0].propagated_metal_cys_construct_indices,
+        vec![42]
+    );
+    assert_eq!(
+        model.domains[1].propagated_metal_cys_construct_indices,
+        vec![157]
+    );
+    assert_eq!(model.disulfide_bonded_cys_1based, vec![pos1(60), pos1(115)]);
+    assert_eq!(
+        model.redox_occupied_cys_1based,
+        vec![pos1(60), pos1(115), pos1(200)]
+    );
+    assert_eq!(model.raw_tail_exposed_free_cysteines.len(), 1);
+    assert_eq!(
+        model.raw_tail_exposed_free_cysteines[0].residue_1based,
+        pos1(258)
+    );
+    assert_eq!(
+        model.cofactor_pocket_mask.as_bool_slice().len(),
+        expressed_len
+    );
+    assert!(model.cofactor_pocket_mask.as_bool_slice()[165]);
+    assert!(!model.cofactor_pocket_mask.as_bool_slice()[125]);
+
+    let surf = model.surface_audit.expect("rebased surface_audit");
+    assert_eq!(surf.disulfide_pairs.len(), 1);
+    assert_eq!(surf.disulfide_pairs[0].res_i_1based, pos1(60));
+    assert_eq!(surf.disulfide_pairs[0].res_j_1based, pos1(115));
+    assert_eq!(surf.disulfide_pairs_total_count, 1);
+    assert_eq!(surf.exposed_free_cysteines.len(), 1);
+    assert_eq!(surf.exposed_free_cysteines[0].residue_1based, pos1(170));
+    assert_eq!(surf.exposed_free_cysteines_total_count, 1);
+    assert_eq!(surf.metal_coordinated_residues, vec![pos1(200)]);
+    assert_eq!(
+        surf.projected_domains[0].query_span,
+        ConstructSpan1::from_raw_1based(41, 140).expect("span")
+    );
+    assert_eq!(
+        surf.projected_domains[1].query_span,
+        ConstructSpan1::from_raw_1based(156, 255).expect("span")
+    );
+
+    let mut report = make_minimal_report(expressed_len);
+    report.chains[0].surface_audit = Some(surf);
+    let viols = check_report_coherence(&report);
+    assert!(
+        !viols.iter().any(|v| matches!(
+            v.kind,
+            CoherenceViolationKind::ProjectedDomainsInvalid
+                | CoherenceViolationKind::Composite3dSurfaceInconsistent
+        )),
+        "rebased composite surface_audit must pass coherence Rules 25-26: {viols:?}"
+    );
+}
