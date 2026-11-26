@@ -1193,6 +1193,7 @@ fn template_crop_induces_domak_truncation(
         gap_runs: &p3d_ctx.resolved_3d.ensemble.state0.gap_runs,
         atom_to_construct: &cropped_atom_to_construct,
         construct_len: seq_len,
+        construct_residues: None,
     });
     let DomainCompleteness::TruncatedFold {
         broken_native_contacts: cropped_broken,
@@ -1208,6 +1209,7 @@ fn template_crop_induces_domak_truncation(
         gap_runs: &p3d_ctx.resolved_3d.ensemble.state0.gap_runs,
         atom_to_construct: &proj.atom_to_construct,
         construct_len: seq_len,
+        construct_residues: None,
     });
     match baseline_comp {
         DomainCompleteness::TruncatedFold {

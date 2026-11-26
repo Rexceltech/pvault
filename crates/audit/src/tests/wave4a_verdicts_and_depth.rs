@@ -626,7 +626,7 @@ fn wave4a_req2_domak_3d_bisected_globular_domain_and_controls() {
     let half_seq = &full_seq[..70];
     let half_proj = AtomConstructProjection::build(&full_p3d, half_seq);
     let half_comp =
-        evaluate_construct_domain_completeness_domak_3d(&full_p3d, &half_proj, half_seq.len());
+        evaluate_construct_domain_completeness_domak_3d(&full_p3d, &half_proj, half_seq);
     assert!(
         matches!(
             half_comp,
@@ -723,7 +723,7 @@ fn wave4a_req2_domak_3d_intact_multidomain_and_tail_controls() {
     // 3. Control A: Intact single globular domain -> Complete (zero false positives).
     let intact_proj = AtomConstructProjection::build(&full_p3d, &full_seq);
     let intact_comp =
-        evaluate_construct_domain_completeness_domak_3d(&full_p3d, &intact_proj, full_seq.len());
+        evaluate_construct_domain_completeness_domak_3d(&full_p3d, &intact_proj, &full_seq);
     assert_eq!(intact_comp, DomainCompleteness::Complete);
 
     // 4. Control B: Clean autonomous 2-domain template (two lobes separated by 40 Å -> DOMAK SV >= 50)
@@ -745,7 +745,7 @@ fn wave4a_req2_domak_3d_intact_multidomain_and_tail_controls() {
     let lobe1_seq = &two_dom_seq[..100];
     let lobe1_proj = AtomConstructProjection::build(&two_dom_p3d, lobe1_seq);
     let lobe1_comp =
-        evaluate_construct_domain_completeness_domak_3d(&two_dom_p3d, &lobe1_proj, lobe1_seq.len());
+        evaluate_construct_domain_completeness_domak_3d(&two_dom_p3d, &lobe1_proj, lobe1_seq);
     assert_ne!(
         lobe1_comp,
         DomainCompleteness::TruncatedFold {
@@ -774,7 +774,7 @@ fn wave4a_req2_domak_3d_intact_multidomain_and_tail_controls() {
     let core_only = &tail_seq[..120];
     let tail_proj = AtomConstructProjection::build(&tail_p3d, core_only);
     let tail_comp =
-        evaluate_construct_domain_completeness_domak_3d(&tail_p3d, &tail_proj, core_only.len());
+        evaluate_construct_domain_completeness_domak_3d(&tail_p3d, &tail_proj, core_only);
     assert!(
         !matches!(tail_comp, DomainCompleteness::TruncatedFold { .. }),
         "Disordered tail trim must NOT trigger TruncatedFold: {tail_comp:?}"

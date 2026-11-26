@@ -2952,6 +2952,13 @@ fn classify_tm_helix_3d_slab_evidence(
             if j == tm_idx {
                 continue;
             }
+            // Isolated 2-helix pairs in soluble α-solenoids (e.g. Huntingtin HEAT repeats with
+            // Hessa ΔG_app = +1.56 & -0.20 kcal/mol) pack antiparallel at ~28 Å without forming a
+            // membrane bundle; require at least one genuinely hydrophobic helix (ΔG_app <= -0.50)
+            // before stamping a 2-span-only pair as `CorroboratedByBundleSlab`.
+            if tm_spans.len() == 2 && tm_spans[tm_idx].peak_score.max(other.peak_score) < 0.50 {
+                continue;
+            }
             let (coords_j, len_j, _) = collect_modeled_ca_atoms_in_span(
                 track,
                 [other.span.start_1based(), other.span.end_1based()],
@@ -3021,6 +3028,110 @@ fn pdom_span_is_modeled_globular_3d(
     false
 }
 
+fn tm_span_is_embedded_in_3d_globular_fold(
+    tm_span: [u16; 2],
+    all_tms: &[pvault_core::biophysics::TopologySpanDto],
+    spine: &PrecomputedChainSpine,
+) -> bool {
+    const MIN_TOTAL_STRUCTURED_AA: usize = 200;
+    const MIN_FLANK_STRUCTURED_AA: usize = 60;
+    const JUXTAMEMBRANE_TIP_TRIM_AA: usize = 4;
+    const MIN_CORE_TM_ATOMS: usize = 9;
+    const NON_TM_CONTACT_DIST_SQ_A2: f32 = 8.0 * 8.0;
+    const NON_TM_SEQ_EXCLUSION_AA: u16 = 8;
+    const MIN_NON_TM_PACKING_CONTACTS: usize = 10;
+
+    let primary = spine
+        .pre_resolved_3d
+        .as_deref()
+        .zip(spine.core.projection.as_ref())
+        .map(|(p3d_ctx, proj)| crate::crop_3d::Tm3dTemplateTrack { p3d_ctx, proj });
+    let afdb = spine
+        .core
+        .afdb_disorder_track
+        .as_ref()
+        .map(|t| crate::crop_3d::Tm3dTemplateTrack {
+            p3d_ctx: t.p3d.as_ref(),
+            proj: &t.projection,
+        });
+    let tm_s0 = usize::from(tm_span[0].saturating_sub(1));
+    let tm_e0 = usize::from(tm_span[1]);
+    for track in [primary, afdb].into_iter().flatten() {
+        let (tm_coords, tm_len, _) = collect_modeled_ca_atoms_in_span(track, tm_span);
+        if tm_coords.len() < JUXTAMEMBRANE_TIP_TRIM_AA * 2 + MIN_CORE_TM_ATOMS
+            || tm_coords.len().saturating_mul(10) < tm_len.saturating_mul(7)
+        {
+            continue;
+        }
+        // Measure packing strictly against the mid-bilayer central core (trimming N/C tips) so
+        // real single-pass 1-TM helices cannot accumulate contacts from juxtamembrane/ectodomain
+        // interfaces or vacuum helix-end geometry.
+        let core_tm_coords =
+            &tm_coords[JUXTAMEMBRANE_TIP_TRIM_AA..(tm_coords.len() - JUXTAMEMBRANE_TIP_TRIM_AA)];
+        let quality = track.p3d_ctx.quality_track();
+        let exp_z = match quality {
+            pvault_3d::PerResidue3dQuality::ExperimentalHalfBFactor(qs) => Some(
+                pvault_3d::compute_experimental_bfactor_z_scores(qs, track.p3d_ctx.atoms0.len()),
+            ),
+            pvault_3d::PerResidue3dQuality::Unannotated
+            | pvault_3d::PerResidue3dQuality::PredictedPlddt(_) => None,
+        };
+        let n_construct = track.proj.construct_to_atom.len();
+        let mut total_structured = 0usize;
+        let mut n_flank_structured = 0usize;
+        let mut c_flank_structured = 0usize;
+        let mut non_tm_contacts = 0usize;
+        for q0 in 0..n_construct {
+            let Some(a_idx) = track.proj.construct_to_atom_usize(q0) else {
+                continue;
+            };
+            let Some(atom) = track.p3d_ctx.atoms0.get(a_idx) else {
+                continue;
+            };
+            if !atom.ca.iter().all(|c| c.is_finite())
+                || !quality.is_globular_structured_at(exp_z.as_deref(), a_idx)
+            {
+                continue;
+            }
+            total_structured += 1;
+            if q0 < tm_s0 {
+                n_flank_structured += 1;
+            } else if q0 >= tm_e0 {
+                c_flank_structured += 1;
+            }
+            if non_tm_contacts >= MIN_NON_TM_PACKING_CONTACTS {
+                continue;
+            }
+            let q1 = u16::try_from(q0 + 1).unwrap_or(u16::MAX);
+            let near_any_tm = all_tms.iter().any(|t| {
+                q1 >= t
+                    .span
+                    .start_1based()
+                    .saturating_sub(NON_TM_SEQ_EXCLUSION_AA)
+                    && q1 <= t.span.end_1based().saturating_add(NON_TM_SEQ_EXCLUSION_AA)
+            });
+            if !near_any_tm
+                && core_tm_coords.iter().any(|&c| {
+                    let dx = atom.ca[0] - c[0];
+                    let dy = atom.ca[1] - c[1];
+                    let dz = atom.ca[2] - c[2];
+                    dx * dx + dy * dy + dz * dz <= NON_TM_CONTACT_DIST_SQ_A2
+                })
+            {
+                non_tm_contacts += 1;
+            }
+        }
+        if total_structured >= MIN_TOTAL_STRUCTURED_AA
+            && n_flank_structured >= MIN_FLANK_STRUCTURED_AA
+            && c_flank_structured >= MIN_FLANK_STRUCTURED_AA
+            && non_tm_contacts >= MIN_NON_TM_PACKING_CONTACTS
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn classify_tm_helix_domain_context(
     tm_span: [u16; 2],
     all_tms: &[pvault_core::biophysics::TopologySpanDto],
@@ -3060,6 +3171,13 @@ fn classify_tm_helix_domain_context(
                 TmHelixDomainContext::InsideGlobularPfam
             };
         }
+    }
+    // 3D-modeled soluble fold/solenoid context (e.g. Huntingtin HEAT repeats where Pfam ends 1 aa
+    // before the buried hydrophobic helix, yet the continuous cryo-EM fold packs the helix against
+    // >= 10 non-TM residues with >= 60 modeled flank residues on both sides).
+    let strong_tms_on_chain = all_tms.iter().filter(|t| -t.peak_score <= -1.0).count();
+    if strong_tms_on_chain < 2 && tm_span_is_embedded_in_3d_globular_fold(tm_span, all_tms, spine) {
+        return TmHelixDomainContext::Inside3dGlobularFold;
     }
     TmHelixDomainContext::None
 }

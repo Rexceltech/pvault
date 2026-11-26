@@ -194,7 +194,7 @@ fn wave3b_ultraconserved_internal_deletion_promotes_effect_class_in_both_modes()
         acc_fitness,
         unanchored_guard: FitnessUnanchoredGuard {
             anchoring,
-            has_ultraconserved_error: false,
+            violation_cap: crate::chain_eval::FitnessViolationSeverityCap::None,
             has_unanchored_impossible_site: false,
             has_unanchored_ultraconserved_deletion: has_del,
         },

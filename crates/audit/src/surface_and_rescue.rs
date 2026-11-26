@@ -1957,11 +1957,11 @@ fn finalize_cys_tail_and_surface_assembly(
             &per_res,
             disulfide_register_untrusted_mask,
         );
-    let construct_len = eval_in.construct_slice.len();
+    let construct_residues = eval_in.construct_slice.residues();
     let mut domain_completeness = crate::domak_3d::evaluate_construct_domain_completeness_domak_3d(
         p3d_ctx,
         &proj,
-        construct_len,
+        construct_residues,
     );
     // Split-PDB fragment guard (`INV-W4A-5`): if primary experimental crystal structure is a
     // fragment (e.g., split-GFP 1..117), verify completeness against the already-resolved parallel
@@ -1974,7 +1974,7 @@ fn finalize_cys_tail_and_surface_assembly(
         let afdb_comp = crate::domak_3d::evaluate_construct_domain_completeness_domak_3d(
             afdb.p3d.as_ref(),
             &afdb.projection,
-            construct_len,
+            construct_residues,
         );
         if matches!(
             afdb_comp,

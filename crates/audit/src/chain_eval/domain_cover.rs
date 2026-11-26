@@ -1731,11 +1731,35 @@ fn aligned_identity_pct_from_counts(exact: usize, denom: usize) -> f32 {
     }
 }
 
-#[inline]
-fn has_ultraconserved_error(violations: &[ConstructColumnViolationDto]) -> bool {
-    violations
-        .iter()
-        .any(|v| v.severity_tier == ViolationSeverityTier::UltraconservedError)
+/// Closed 1-byte severity cap summarizing active conservation violations for fitness lockstep
+/// (`size_of::<FitnessViolationSeverityCap>() == 1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum FitnessViolationSeverityCap {
+    #[default]
+    None = 0,
+    /// Active `CONSERVED_COLUMN_VIOLATION` warning: caps `Beneficial` down to `NearlyNeutral`.
+    ConservedWarning = 1,
+    /// Blocking `ULTRACONSERVED_VIOLATION` error: promotes `effect_class` to `Destabilizing`.
+    UltraconservedError = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<FitnessViolationSeverityCap>() == 1);
+
+impl FitnessViolationSeverityCap {
+    #[inline]
+    fn from_violations(violations: &[ConstructColumnViolationDto]) -> Self {
+        let mut cap = Self::None;
+        for v in violations {
+            let tier_cap = match v.severity_tier {
+                ViolationSeverityTier::UltraconservedError => Self::UltraconservedError,
+                ViolationSeverityTier::ConservativeWarning => Self::ConservedWarning,
+                ViolationSeverityTier::CladeDivergenceInfo => Self::None,
+            };
+            cap = cap.max(tier_cap);
+        }
+        cap
+    }
 }
 
 fn sort_construct_violations_by_priority(violations: &mut [ConstructColumnViolationDto]) {
@@ -1796,7 +1820,7 @@ pub(crate) struct FitnessUnanchoredGuard {
     pub(crate) anchoring: FitnessAnchoringMode,
     pub(crate) has_unanchored_impossible_site: bool,
     pub(crate) has_unanchored_ultraconserved_deletion: bool,
-    pub(crate) has_ultraconserved_error: bool,
+    pub(crate) violation_cap: FitnessViolationSeverityCap,
 }
 
 impl FitnessUnanchoredGuard {
@@ -1813,7 +1837,7 @@ impl FitnessUnanchoredGuard {
             has_unanchored_ultraconserved_deletion: has_high_confidence_core_deletion(
                 violations, anchoring,
             ),
-            has_ultraconserved_error: has_ultraconserved_error(violations),
+            violation_cap: FitnessViolationSeverityCap::from_violations(violations),
         }
     }
 }
@@ -1875,7 +1899,7 @@ pub(crate) struct MultiDomainFitnessInput<'a> {
 
 #[derive(Copy, Clone, Default)]
 struct ParentWindowGuardFlags {
-    has_ultraconserved_error: bool,
+    violation_cap: FitnessViolationSeverityCap,
     has_ultraconserved_deletion: bool,
 }
 
@@ -2160,7 +2184,7 @@ fn apply_fitness_effect_class_lockstep(
     guard: FitnessUnanchoredGuard,
     has_radical_buried_core: bool,
 ) {
-    if guard.has_ultraconserved_error
+    if guard.violation_cap == FitnessViolationSeverityCap::UltraconservedError
         || guard.has_unanchored_ultraconserved_deletion
         || guard.has_unanchored_impossible_site
     {
@@ -2171,6 +2195,12 @@ fn apply_fitness_effect_class_lockstep(
         } else {
             None
         };
+    } else if guard.violation_cap == FitnessViolationSeverityCap::ConservedWarning
+        && fit.effect_class == Some(MutationalEffectClass::Beneficial)
+    {
+        // Never label a construct carrying an active CONSERVED_COLUMN_VIOLATION Warning (e.g.
+        // catalytic Cys->Ala where ProteinMPNN favors hydrophobic packing) as `Beneficial`.
+        fit.effect_class = Some(MutationalEffectClass::NearlyNeutral);
     }
 }
 
@@ -2351,7 +2381,8 @@ fn evaluate_and_finalize_non_exact_single_fitness(
     let explicit_cluster = inp.unanchored_guard.anchoring.is_explicit();
     let has_core_del =
         has_high_confidence_core_deletion(inp.violations, inp.unanchored_guard.anchoring);
-    let has_ultra_err = has_ultraconserved_error(inp.violations);
+    let violation_cap = FitnessViolationSeverityCap::from_violations(inp.violations);
+    let has_ultra_err = violation_cap == FitnessViolationSeverityCap::UltraconservedError;
     let has_violation_escalation =
         has_ultra_err || has_core_del || inp.unanchored_guard.has_unanchored_impossible_site;
     let has_radical_core = if !explicit_cluster && !has_violation_escalation {
@@ -2428,7 +2459,7 @@ fn evaluate_and_finalize_non_exact_single_fitness(
     };
     let effective_guard = FitnessUnanchoredGuard {
         has_unanchored_ultraconserved_deletion: has_core_del,
-        has_ultraconserved_error: has_ultra_err,
+        violation_cap,
         ..inp.unanchored_guard
     };
     apply_fitness_effect_class_lockstep(&mut fit, effective_guard, has_radical_core);
@@ -2558,7 +2589,7 @@ fn build_scoped_explicit_parent_guard(
             &scoped_viols,
             FitnessAnchoringMode::ExplicitParent,
         ),
-        has_ultraconserved_error: has_ultraconserved_error(&scoped_viols),
+        violation_cap: FitnessViolationSeverityCap::from_violations(&scoped_viols),
         has_unanchored_impossible_site: false,
     }
 }
@@ -2914,8 +2945,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             });
         accumulate_window_mature_fitness(state, args, win_cols_opt.as_deref(), mpnn_cache);
         if explicit_parent_slice.is_some() {
-            state.parent_guard_flags.has_ultraconserved_error |=
-                has_ultraconserved_error(&win_viols);
+            state.parent_guard_flags.violation_cap = state
+                .parent_guard_flags
+                .violation_cap
+                .max(FitnessViolationSeverityCap::from_violations(&win_viols));
             state.parent_guard_flags.has_ultraconserved_deletion |=
                 has_high_confidence_core_deletion(&win_viols, FitnessAnchoringMode::ExplicitParent);
         }
@@ -3047,7 +3080,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let fitness_guard = if eval_in.explicit_parent.is_some() {
             FitnessUnanchoredGuard {
                 anchoring: FitnessAnchoringMode::ExplicitParent,
-                has_ultraconserved_error: state.parent_guard_flags.has_ultraconserved_error,
+                violation_cap: state.parent_guard_flags.violation_cap,
                 has_unanchored_impossible_site: false,
                 has_unanchored_ultraconserved_deletion: state
                     .parent_guard_flags
@@ -3278,6 +3311,30 @@ fn maybe_eval_mpnn_3d_only(
     )
 }
 
+fn apply_clade_violation_cap_to_fitness_outcome(
+    fitness: &mut FitnessEvalOutcome,
+    violations: &[ConstructColumnViolationDto],
+) {
+    let FitnessEvalOutcome::Scored {
+        summary, verdict, ..
+    } = fitness
+    else {
+        return;
+    };
+    match FitnessViolationSeverityCap::from_violations(violations) {
+        FitnessViolationSeverityCap::UltraconservedError => {
+            summary.effect_class = Some(MutationalEffectClass::Destabilizing);
+            *verdict = crate::chain_eval::FitnessVerdict::DeleteriousWarning;
+        }
+        FitnessViolationSeverityCap::ConservedWarning
+            if summary.effect_class == Some(MutationalEffectClass::Beneficial) =>
+        {
+            summary.effect_class = Some(MutationalEffectClass::NearlyNeutral);
+        }
+        FitnessViolationSeverityCap::None | FitnessViolationSeverityCap::ConservedWarning => {}
+    }
+}
+
 fn build_single_chain_clade_outcome(
     inp: &SingleChainCladeOutcomeInput<'_>,
     violations: Vec<ConstructColumnViolationDto>,
@@ -3365,7 +3422,7 @@ fn build_single_chain_clade_outcome(
             | FitnessEvalOutcome::AbstainedLowCoverage { .. }
             | FitnessEvalOutcome::NotApplicable
     ) && !matches!(outcome, CladeEvalOutcome::EmptyWhereFilter);
-    let final_fitness = if need_mpnn_fallback {
+    let mut final_fitness = if need_mpnn_fallback {
         maybe_eval_mpnn_3d_only(
             &Mpnn3dFallbackArgs {
                 include_epistasis: inp.include_epistasis,
@@ -3381,6 +3438,7 @@ fn build_single_chain_clade_outcome(
     } else {
         msa_fitness
     };
+    apply_clade_violation_cap_to_fitness_outcome(&mut final_fitness, outcome.violations());
     (outcome, final_fitness)
 }
 

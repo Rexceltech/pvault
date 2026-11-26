@@ -922,15 +922,18 @@ impl CladeEvalOutcome {
         }
     }
 
-    /// Returns `true` iff any clade violation on this chain is a blocking
-    /// `UltraconservedError` or sits at a 3D-verified cofactor-contact site
-    /// (`in_cofactor_contact == true`).
+    /// Returns `true` iff any clade violation on this chain was actually escalated to a blocking
+    /// `UltraconservedError` or a `ConservativeWarning` at a 3D-verified cofactor-contact site
+    /// (never `CladeDivergenceInfo`, preventing self-contradictory `EPISTASIS_FITNESS_SKIPPED`
+    /// prose claiming a confirmed violation was reported above).
     #[inline]
     #[must_use]
     pub(crate) fn has_confirmed_active_site_defect(&self) -> bool {
         self.violations().iter().any(|v| {
             v.severity_tier == pvault_query::reader::ViolationSeverityTier::UltraconservedError
-                || v.in_cofactor_contact
+                || (v.severity_tier
+                    == pvault_query::reader::ViolationSeverityTier::ConservativeWarning
+                    && v.in_cofactor_contact)
         })
     }
 

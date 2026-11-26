@@ -14,7 +14,7 @@ use pvault_3d::state3di::{CA_BLOCK_LEN, CA_BLOCK_MIN_CHAIN_LEN, CaBlockAabb};
 use pvault_3d::{PerResidue3dQuality, compute_experimental_bfactor_z_scores};
 use pvault_core::types::{
     ConstructPos0, ConstructPos1, PolymerGapRun, Residue, SecondaryStructure,
-    canonicalize_polymer_gap_runs,
+    canonicalize_polymer_gap_runs, has_gap_run_at_slice,
 };
 use pvault_query::service::discovery::PrecomputedCluster3d;
 
@@ -27,6 +27,7 @@ pub struct Domak3dInput<'a> {
     pub gap_runs: &'a [PolymerGapRun],
     pub atom_to_construct: &'a [Option<ConstructPos0>],
     pub construct_len: usize,
+    pub construct_residues: Option<&'a [Residue]>,
 }
 
 const MIN_DOMAK_MAPPED_ATOMS: usize = 100;
@@ -59,6 +60,16 @@ const SS_CORE_SEVERANCE_MIN_BROKEN_RET_FRAC: f64 = 0.14;
 const SS_CORE_SEVERANCE_MIN_MISSING_SS_RESIDUES: usize = 20;
 const SS_CORE_SEVERANCE_MIN_ELEMENT_LEN: usize = 4;
 const SS_CORE_SEVERANCE_MIN_ELEMENTS: usize = 2;
+// Internal buried SS-core deletion gate (e.g. GFP 12-aa buried beta-strand deletion against an
+// experimental 3D template on a singleton MSA clade): strictly requires a contiguous excised
+// interior run (>= 8 aa) containing >= 6 DSSP Helix/Sheet residues (with >= 1 element >= 4 aa),
+// flanked by >= 15 retained globular atoms on BOTH sides inside the same DOMAK domain, severing
+// >= 18 native Cα <= 8 Å contacts at >= 1.5 contacts/aa.
+const INTERNAL_CORE_DEL_MIN_MISSING_ATOMS: usize = 8;
+const INTERNAL_CORE_DEL_MIN_SS_RESIDUES: usize = 6;
+const INTERNAL_CORE_DEL_MIN_FLANK_RETAINED: usize = 15;
+const INTERNAL_CORE_DEL_MIN_BROKEN_CONTACTS: u32 = 18;
+const INTERNAL_CORE_DEL_MIN_TEMPLATE_ID_PCT: usize = 85;
 
 #[derive(Copy, Clone)]
 struct MappedGlobularAtom {
@@ -123,6 +134,7 @@ pub(super) fn segment_construct_domains_domak_3d(
         gap_runs: &p3d_ctx.resolved_3d.ensemble.state0.gap_runs,
         atom_to_construct: &proj.atom_to_construct,
         construct_len,
+        construct_residues: None,
     })
 }
 
@@ -131,10 +143,16 @@ struct TemplateGlobularAtom {
     ca: [f32; 3],
     template_pos1: ConstructPos1,
     ss: SecondaryStructure,
-    retained: bool,
+    construct_pos0: Option<ConstructPos0>,
+    preceded_by_gap: bool,
 }
 
 impl TemplateGlobularAtom {
+    #[inline]
+    const fn is_retained(self) -> bool {
+        self.construct_pos0.is_some()
+    }
+
     #[inline]
     const fn to_mapped(self) -> MappedGlobularAtom {
         MappedGlobularAtom {
@@ -145,13 +163,106 @@ impl TemplateGlobularAtom {
     }
 }
 
-fn collect_template_globular_atoms(
+struct CollectedTemplateGlobularAtoms {
+    atoms: Vec<TemplateGlobularAtom>,
+    retained_count: usize,
+    missing_count: usize,
+    is_high_identity_template: bool,
+}
+
+struct GlobularPrescanSummary {
+    retained_count: usize,
+    missing_count: usize,
+    is_high_identity_template: bool,
+    has_candidate_internal_core_del: bool,
+}
+
+fn prescan_template_globular_atoms(
     input: &Domak3dInput<'_>,
-) -> (Vec<TemplateGlobularAtom>, usize, usize) {
+    exp_z: Option<&[f32]>,
+    gaps: &[PolymerGapRun],
+) -> GlobularPrescanSummary {
+    let mut retained_count = 0usize;
+    let mut missing_count = 0usize;
+    let mut mapped_id_total = 0usize;
+    let mut mapped_id_exact = 0usize;
+    let mut cur_missing_run = 0usize;
+    let mut retained_before_run = 0usize;
+    let mut best_internal_missing_run = 0usize;
+    let mut pending_internal_run = 0usize;
+    let mut retained_after_pending = 0usize;
+    for (a_idx, atom) in input.atoms.iter().enumerate() {
+        let gap_here = has_gap_run_at_slice(gaps, a_idx);
+        if !atom.ca.iter().all(|c| c.is_finite())
+            || !input.quality.is_globular_structured_at(exp_z, a_idx)
+        {
+            cur_missing_run = 0;
+            continue;
+        }
+        if gap_here {
+            cur_missing_run = 0;
+        }
+        let mapped_c0 = input
+            .atom_to_construct
+            .get(a_idx)
+            .copied()
+            .flatten()
+            .filter(|c0| c0.as_usize() < input.construct_len);
+        if let Some(c0) = mapped_c0 {
+            if let (Some(t_res), Some(q_res)) = (input.residues, input.construct_residues)
+                && let (Some(&ta), Some(&qa)) = (t_res.get(a_idx), q_res.get(c0.as_usize()))
+            {
+                mapped_id_total += 1;
+                if ta == qa {
+                    mapped_id_exact += 1;
+                }
+            }
+            if !gap_here
+                && cur_missing_run >= INTERNAL_CORE_DEL_MIN_MISSING_ATOMS
+                && retained_before_run >= INTERNAL_CORE_DEL_MIN_FLANK_RETAINED
+            {
+                pending_internal_run = pending_internal_run.max(cur_missing_run);
+                retained_after_pending = 0;
+            }
+            cur_missing_run = 0;
+            retained_count += 1;
+            if pending_internal_run > 0 {
+                retained_after_pending += 1;
+                if retained_after_pending >= INTERNAL_CORE_DEL_MIN_FLANK_RETAINED {
+                    best_internal_missing_run = best_internal_missing_run.max(pending_internal_run);
+                }
+            }
+        } else {
+            if cur_missing_run == 0 {
+                retained_before_run = retained_count;
+            }
+            cur_missing_run += 1;
+            missing_count += 1;
+        }
+    }
+    let is_high_identity_template = mapped_id_total > 0
+        && mapped_id_exact.saturating_mul(100)
+            >= mapped_id_total.saturating_mul(INTERNAL_CORE_DEL_MIN_TEMPLATE_ID_PCT);
+    GlobularPrescanSummary {
+        retained_count,
+        missing_count,
+        is_high_identity_template,
+        has_candidate_internal_core_del: is_high_identity_template
+            && best_internal_missing_run >= INTERNAL_CORE_DEL_MIN_MISSING_ATOMS,
+    }
+}
+
+fn collect_template_globular_atoms(input: &Domak3dInput<'_>) -> CollectedTemplateGlobularAtoms {
+    let empty = |retained_count, missing_count| CollectedTemplateGlobularAtoms {
+        atoms: Vec::new(),
+        retained_count,
+        missing_count,
+        is_high_identity_template: false,
+    };
     let atoms = input.atoms;
     let n_atoms = atoms.len();
     if n_atoms < MIN_COMPLETENESS_TEMPLATE_GLOBULAR_ATOMS || input.construct_len == 0 {
-        return (Vec::new(), 0, 0);
+        return empty(0, 0);
     }
     let quality = input.quality;
     let exp_z = match quality {
@@ -160,40 +271,21 @@ fn collect_template_globular_atoms(
         }
         PerResidue3dQuality::Unannotated | PerResidue3dQuality::PredictedPlddt(_) => None,
     };
-
-    // Zero-contact O(N_atoms) fast pre-scan: exit before running DSSP or contact discovery on
-    // intact monomers (`missing < 15`) or unmodeled/tiny fragments (`INV-W4A-5`).
-    let mut retained_count = 0usize;
-    let mut missing_count = 0usize;
-    for (a_idx, atom) in atoms.iter().enumerate() {
-        if !atom.ca.iter().all(|c| c.is_finite())
-            || !quality.is_globular_structured_at(exp_z.as_deref(), a_idx)
-        {
-            continue;
-        }
-        let is_ret = input
-            .atom_to_construct
-            .get(a_idx)
-            .copied()
-            .flatten()
-            .is_some_and(|c0| c0.as_usize() < input.construct_len);
-        if is_ret {
-            retained_count += 1;
-        } else {
-            missing_count += 1;
-        }
-    }
-    let total_glob = retained_count + missing_count;
-    if total_glob < MIN_COMPLETENESS_TEMPLATE_GLOBULAR_ATOMS
-        || retained_count < MIN_COMPLETENESS_RETAINED_ATOMS
-        || missing_count < MIN_COMPLETENESS_MISSING_ATOMS
-    {
-        return (Vec::new(), retained_count, missing_count);
-    }
-
     let canon_gaps = canonicalize_polymer_gap_runs(input.gap_runs, n_atoms);
-    let dssp =
-        compute_dssp_secondary_structure_with_gaps(atoms, input.residues, canon_gaps.as_ref());
+    let gaps = canon_gaps.as_ref();
+
+    // Zero-contact O(N_atoms) fast pre-scan (`INV-W4A-5`).
+    let scan = prescan_template_globular_atoms(input, exp_z.as_deref(), gaps);
+    let total_glob = scan.retained_count + scan.missing_count;
+    if total_glob < MIN_COMPLETENESS_TEMPLATE_GLOBULAR_ATOMS
+        || scan.retained_count < MIN_COMPLETENESS_RETAINED_ATOMS
+        || (scan.missing_count < MIN_COMPLETENESS_MISSING_ATOMS
+            && !scan.has_candidate_internal_core_del)
+    {
+        return empty(scan.retained_count, scan.missing_count);
+    }
+
+    let dssp = compute_dssp_secondary_structure_with_gaps(atoms, input.residues, gaps);
     let mut out = Vec::with_capacity(total_glob);
     for (a_idx, atom) in atoms.iter().enumerate() {
         if !atom.ca.iter().all(|c| c.is_finite())
@@ -204,12 +296,12 @@ fn collect_template_globular_atoms(
         let Some(tpos1) = ConstructPos1::try_from_usize(a_idx + 1) else {
             continue;
         };
-        let retained = input
+        let construct_pos0 = input
             .atom_to_construct
             .get(a_idx)
             .copied()
             .flatten()
-            .is_some_and(|c0| c0.as_usize() < input.construct_len);
+            .filter(|c0| c0.as_usize() < input.construct_len);
         let ss = dssp
             .states
             .get(a_idx)
@@ -219,10 +311,16 @@ fn collect_template_globular_atoms(
             ca: atom.ca,
             template_pos1: tpos1,
             ss,
-            retained,
+            construct_pos0,
+            preceded_by_gap: has_gap_run_at_slice(gaps, a_idx),
         });
     }
-    (out, retained_count, missing_count)
+    CollectedTemplateGlobularAtoms {
+        atoms: out,
+        retained_count: scan.retained_count,
+        missing_count: scan.missing_count,
+        is_high_identity_template: scan.is_high_identity_template,
+    }
 }
 
 #[expect(
@@ -234,6 +332,7 @@ fn evaluate_single_template_domain_truncation(
     dom_lo: usize,
     dom_hi: usize,
     contact_pairs: &[(usize, usize)],
+    is_high_identity_template: bool,
 ) -> Option<DomainCompleteness> {
     let dom_len = dom_hi.saturating_sub(dom_lo);
     if dom_len < MIN_COMPLETENESS_TEMPLATE_GLOBULAR_ATOMS {
@@ -241,16 +340,13 @@ fn evaluate_single_template_domain_truncation(
     }
     let retained_n = dom_atoms[dom_lo..dom_hi]
         .iter()
-        .filter(|a| a.retained)
+        .filter(|a| a.is_retained())
         .count();
     let missing_n = dom_len.saturating_sub(retained_n);
-    if retained_n < MIN_DOMAIN_RETAINED_ATOMS || missing_n < MIN_COMPLETENESS_MISSING_ATOMS {
+    if retained_n < MIN_DOMAIN_RETAINED_ATOMS || missing_n < INTERNAL_CORE_DEL_MIN_MISSING_ATOMS {
         return None;
     }
     let cov_pct = ((retained_n.saturating_mul(100)) / dom_len.max(1)).min(100) as u8;
-    if cov_pct > MAX_TRUNCATED_DOMAIN_COV_PCT {
-        return None;
-    }
 
     let mut intra_rr = 0u32;
     let mut intra_mm = 0u32;
@@ -259,7 +355,7 @@ fn evaluate_single_template_domain_truncation(
         if i < dom_lo || j >= dom_hi {
             continue;
         }
-        match (dom_atoms[i].retained, dom_atoms[j].retained) {
+        match (dom_atoms[i].is_retained(), dom_atoms[j].is_retained()) {
             (true, true) => intra_rr = intra_rr.saturating_add(1),
             (false, false) => intra_mm = intra_mm.saturating_add(1),
             _ => broken_rm = broken_rm.saturating_add(1),
@@ -274,27 +370,174 @@ fn evaluate_single_template_domain_truncation(
     if split_value >= DOMAK_MIN_SPLIT_SCORE {
         return None;
     }
-    let retained_denom = f64::from(intra_rr.saturating_add(broken_rm).max(1));
-    let broken_ret_frac = f64::from(broken_rm) / retained_denom;
-    let broken_intra_frac = f64::from(broken_rm) / f64::from(native_intra.max(1));
-    let passes_primary_contact_gate = broken_ret_frac >= MIN_BROKEN_RETAINED_CONTACT_FRAC
-        && broken_intra_frac >= MIN_BROKEN_INTRA_CONTACT_FRAC;
-    let passes_ss_core_severance = split_value < SS_CORE_SEVERANCE_MAX_SPLIT_SCORE
-        && broken_rm >= SS_CORE_SEVERANCE_MIN_BROKEN_CONTACTS
-        && broken_ret_frac >= SS_CORE_SEVERANCE_MIN_BROKEN_RET_FRAC
-        && broken_intra_frac >= MIN_BROKEN_INTRA_CONTACT_FRAC
-        && excised_domain_severs_multiple_ss_elements(&dom_atoms[dom_lo..dom_hi]);
-    if !passes_primary_contact_gate && !passes_ss_core_severance {
-        return None;
+    if missing_n >= MIN_COMPLETENESS_MISSING_ATOMS && cov_pct <= MAX_TRUNCATED_DOMAIN_COV_PCT {
+        let retained_denom = f64::from(intra_rr.saturating_add(broken_rm).max(1));
+        let broken_ret_frac = f64::from(broken_rm) / retained_denom;
+        let broken_intra_frac = f64::from(broken_rm) / f64::from(native_intra.max(1));
+        let passes_primary_contact_gate = broken_ret_frac >= MIN_BROKEN_RETAINED_CONTACT_FRAC
+            && broken_intra_frac >= MIN_BROKEN_INTRA_CONTACT_FRAC;
+        let passes_ss_core_severance = split_value < SS_CORE_SEVERANCE_MAX_SPLIT_SCORE
+            && broken_rm >= SS_CORE_SEVERANCE_MIN_BROKEN_CONTACTS
+            && broken_ret_frac >= SS_CORE_SEVERANCE_MIN_BROKEN_RET_FRAC
+            && broken_intra_frac >= MIN_BROKEN_INTRA_CONTACT_FRAC
+            && excised_domain_severs_multiple_ss_elements(&dom_atoms[dom_lo..dom_hi]);
+        if passes_primary_contact_gate || passes_ss_core_severance {
+            return Some(DomainCompleteness::TruncatedFold {
+                broken_native_contacts: u16::try_from(broken_rm).unwrap_or(u16::MAX),
+                native_intra_contacts: u16::try_from(native_intra).unwrap_or(u16::MAX),
+                aligned_domain_cov_pct: cov_pct,
+            });
+        }
     }
-    Some(DomainCompleteness::TruncatedFold {
-        broken_native_contacts: u16::try_from(broken_rm).unwrap_or(u16::MAX),
-        native_intra_contacts: u16::try_from(native_intra).unwrap_or(u16::MAX),
-        aligned_domain_cov_pct: cov_pct,
-    })
+    if is_high_identity_template
+        && let Some(broken_run) =
+            excised_domain_severs_internal_buried_ss_core(dom_atoms, dom_lo, dom_hi, contact_pairs)
+    {
+        return Some(DomainCompleteness::TruncatedFold {
+            broken_native_contacts: u16::try_from(broken_run).unwrap_or(u16::MAX),
+            native_intra_contacts: u16::try_from(native_intra).unwrap_or(u16::MAX),
+            aligned_domain_cov_pct: cov_pct,
+        });
+    }
+    None
 }
 
-/// Returns `true` iff the excised (`!retained`) portion of a single DOMAK domain removes at least
+fn internal_core_del_run_has_ss_support(run_atoms: &[TemplateGlobularAtom]) -> bool {
+    let mut total_ss = 0usize;
+    let mut max_ss_run = 0usize;
+    let mut cur_ss: Option<SecondaryStructure> = None;
+    let mut cur_len = 0usize;
+    for atom in run_atoms {
+        let ss_opt = matches!(
+            atom.ss,
+            SecondaryStructure::Helix | SecondaryStructure::Sheet
+        )
+        .then_some(atom.ss);
+        if ss_opt.is_some() {
+            total_ss += 1;
+        }
+        if ss_opt.is_some() && ss_opt == cur_ss {
+            cur_len += 1;
+        } else {
+            cur_ss = ss_opt;
+            cur_len = usize::from(ss_opt.is_some());
+        }
+        max_ss_run = max_ss_run.max(cur_len);
+    }
+    total_ss >= INTERNAL_CORE_DEL_MIN_SS_RESIDUES && max_ss_run >= SS_CORE_SEVERANCE_MIN_ELEMENT_LEN
+}
+
+fn count_broken_run_contacts(
+    dom_atoms: &[TemplateGlobularAtom],
+    dom_lo: usize,
+    dom_hi: usize,
+    run_lo: usize,
+    run_hi: usize,
+    contact_pairs: &[(usize, usize)],
+) -> u32 {
+    let mut broken_run = 0u32;
+    for &(i, j) in contact_pairs {
+        if i < dom_lo || j >= dom_hi {
+            continue;
+        }
+        let i_in_run = i >= run_lo && i < run_hi;
+        let j_in_run = j >= run_lo && j < run_hi;
+        if (i_in_run && dom_atoms[j].is_retained()) || (j_in_run && dom_atoms[i].is_retained()) {
+            broken_run = broken_run.saturating_add(1);
+        }
+    }
+    broken_run
+}
+
+/// Detects a strictly interior buried secondary-structure core deletion (e.g., an internal 12-aa
+/// β-strand excision in GFP on a singleton MSA clade) against a high-identity (`>= 85%`) template
+/// inside a single DOMAK domain (`SV < 50.0`): requires a contiguous, gap-free excised (`!is_retained`)
+/// run (`>= 8 aa`) with an actual net construct deletion (`t_span - q_span >= 8`), containing `>= 6`
+/// DSSP `Helix`/`Sheet` residues (with at least one `>= 4 aa` element), flanked inside the same
+/// domain by `>= 15` retained globular atoms on BOTH N- and C-sides, and severing `>= 18` native
+/// intra-domain $C_\alpha \le 8.0\text{ \AA}$ contacts (`>= 1.5` broken contacts per excised atom).
+fn excised_domain_severs_internal_buried_ss_core(
+    dom_atoms: &[TemplateGlobularAtom],
+    dom_lo: usize,
+    dom_hi: usize,
+    contact_pairs: &[(usize, usize)],
+) -> Option<u32> {
+    let mut best_broken = 0u32;
+    let mut idx = dom_lo;
+    while idx < dom_hi {
+        if dom_atoms[idx].is_retained() {
+            idx += 1;
+            continue;
+        }
+        let run_lo = idx;
+        idx += 1;
+        while idx < dom_hi
+            && !dom_atoms[idx].is_retained()
+            && !dom_atoms[idx].preceded_by_gap
+            && dom_atoms[idx].template_pos1.get() == dom_atoms[idx - 1].template_pos1.get() + 1
+        {
+            idx += 1;
+        }
+        let run_hi = idx;
+        let run_len = run_hi - run_lo;
+        if run_len < INTERNAL_CORE_DEL_MIN_MISSING_ATOMS || run_lo == dom_lo || run_hi >= dom_hi {
+            continue;
+        }
+        let (Some(q_prev), Some(q_next)) = (
+            dom_atoms[run_lo - 1].construct_pos0,
+            dom_atoms[run_hi].construct_pos0,
+        ) else {
+            continue;
+        };
+        if dom_atoms[run_lo].preceded_by_gap
+            || dom_atoms[run_hi].preceded_by_gap
+            || dom_atoms[run_lo].template_pos1.get()
+                != dom_atoms[run_lo - 1].template_pos1.get() + 1
+            || dom_atoms[run_hi].template_pos1.get()
+                != dom_atoms[run_hi - 1].template_pos1.get() + 1
+            || q_next.as_usize() <= q_prev.as_usize()
+        {
+            continue;
+        }
+        let t_span = usize::from(
+            dom_atoms[run_hi]
+                .template_pos1
+                .get()
+                .saturating_sub(dom_atoms[run_lo - 1].template_pos1.get()),
+        );
+        let q_span = q_next.as_usize() - q_prev.as_usize();
+        if t_span < q_span.saturating_add(INTERNAL_CORE_DEL_MIN_MISSING_ATOMS) {
+            continue;
+        }
+        let ret_before = dom_atoms[dom_lo..run_lo]
+            .iter()
+            .filter(|a| a.is_retained())
+            .count();
+        let ret_after = dom_atoms[run_hi..dom_hi]
+            .iter()
+            .filter(|a| a.is_retained())
+            .count();
+        if ret_before < INTERNAL_CORE_DEL_MIN_FLANK_RETAINED
+            || ret_after < INTERNAL_CORE_DEL_MIN_FLANK_RETAINED
+            || !internal_core_del_run_has_ss_support(&dom_atoms[run_lo..run_hi])
+        {
+            continue;
+        }
+        let broken_run =
+            count_broken_run_contacts(dom_atoms, dom_lo, dom_hi, run_lo, run_hi, contact_pairs);
+        if broken_run >= INTERNAL_CORE_DEL_MIN_BROKEN_CONTACTS
+            && usize::try_from(broken_run)
+                .unwrap_or(usize::MAX)
+                .saturating_mul(2)
+                >= run_len.saturating_mul(3)
+        {
+            best_broken = best_broken.max(broken_run);
+        }
+    }
+    (best_broken >= INTERNAL_CORE_DEL_MIN_BROKEN_CONTACTS).then_some(best_broken)
+}
+
+/// Returns `true` iff the excised (`!is_retained`) portion of a single DOMAK domain removes at least
 /// `SS_CORE_SEVERANCE_MIN_MISSING_SS_RESIDUES` (`20 aa`) of DSSP Helix/Sheet residues spanning at
 /// least `SS_CORE_SEVERANCE_MIN_ELEMENTS` (`2`) distinct contiguous secondary-structure elements
 /// (`>= 4 aa` each, `P0-3b`).
@@ -308,7 +551,7 @@ fn excised_domain_severs_multiple_ss_elements(domain_atoms: &[TemplateGlobularAt
             atom.ss,
             SecondaryStructure::Helix | SecondaryStructure::Sheet
         );
-        let cur_ss = (!atom.retained && is_ss).then_some(atom.ss);
+        let cur_ss = (!atom.is_retained() && is_ss).then_some(atom.ss);
         if cur_ss.is_some() {
             missing_ss_residues += 1;
         }
@@ -340,14 +583,19 @@ fn excised_domain_severs_multiple_ss_elements(domain_atoms: &[TemplateGlobularAt
 pub(crate) fn evaluate_domain_completeness_domak_3d(
     input: &Domak3dInput<'_>,
 ) -> DomainCompleteness {
-    let (dom_atoms, retained_count, missing_count) = collect_template_globular_atoms(input);
+    let CollectedTemplateGlobularAtoms {
+        atoms: dom_atoms,
+        retained_count,
+        missing_count,
+        is_high_identity_template,
+    } = collect_template_globular_atoms(input);
     let total_glob = retained_count + missing_count;
     if total_glob < MIN_COMPLETENESS_TEMPLATE_GLOBULAR_ATOMS
         || retained_count < MIN_COMPLETENESS_RETAINED_ATOMS
     {
         return DomainCompleteness::NotApplicable;
     }
-    if missing_count < MIN_COMPLETENESS_MISSING_ATOMS || dom_atoms.is_empty() {
+    if missing_count < INTERNAL_CORE_DEL_MIN_MISSING_ATOMS || dom_atoms.is_empty() {
         return DomainCompleteness::Complete;
     }
 
@@ -373,9 +621,13 @@ pub(crate) fn evaluate_domain_completeness_domak_3d(
     let mut worst: Option<DomainCompleteness> = None;
     let mut seg_start = 0usize;
     for &cut in cuts.iter().chain(std::iter::once(&dom_atoms.len())) {
-        if let Some(trunc) =
-            evaluate_single_template_domain_truncation(&dom_atoms, seg_start, cut, &contact_pairs)
-        {
+        if let Some(trunc) = evaluate_single_template_domain_truncation(
+            &dom_atoms,
+            seg_start,
+            cut,
+            &contact_pairs,
+            is_high_identity_template,
+        ) {
             let replace = match (worst, trunc) {
                 (None, _) => true,
                 (
@@ -407,7 +659,7 @@ pub(crate) fn evaluate_domain_completeness_domak_3d(
 pub(crate) fn evaluate_construct_domain_completeness_domak_3d(
     p3d_ctx: &PrecomputedCluster3d,
     proj: &AtomConstructProjection,
-    construct_len: usize,
+    construct_residues: &[Residue],
 ) -> DomainCompleteness {
     let active_res = p3d_ctx.active_3d_residues();
     let residues = (active_res.len() == p3d_ctx.atoms0.len()).then_some(active_res);
@@ -417,7 +669,8 @@ pub(crate) fn evaluate_construct_domain_completeness_domak_3d(
         quality: p3d_ctx.quality_track(),
         gap_runs: &p3d_ctx.resolved_3d.ensemble.state0.gap_runs,
         atom_to_construct: &proj.atom_to_construct,
-        construct_len,
+        construct_len: construct_residues.len(),
+        construct_residues: Some(construct_residues),
     })
 }
 

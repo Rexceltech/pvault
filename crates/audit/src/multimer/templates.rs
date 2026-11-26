@@ -116,6 +116,27 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             &proposed_cids,
             per_chain_hits,
         );
+
+        // Second-chance bounded `.p3d.p1d` refinement for mutated SP-prepended heteromers (e.g.,
+        // point-mutated humanized Fabs on germline Swiss-Prot): only runs when `.p3djoin` found
+        // shared stems yet evaluated hits still lack a >= 95%-ID solved shared co-complex.
+        if classes.len() >= 2
+            && !needs_p1d_fallback
+            && !has_already_solved_exact_shared_stem_in_hits(p3d, &classes, per_chain_hits)
+        {
+            augment_class_pdb_maps_with_p1d_fallback(p3d, chains, &classes, &mut class_pdb_maps);
+            let refreshed_existing =
+                collect_common_existing_cids_per_class(&classes, per_chain_hits);
+            let p1d_proposals =
+                select_heteromer_augment_cids(p3d, &classes, &class_pdb_maps, &refreshed_existing);
+            let _ = evaluate_and_merge_class_proposals_by_exact_cargo(
+                p3d,
+                chains,
+                &classes,
+                &p1d_proposals,
+                per_chain_hits,
+            );
+        }
     }
 
     /// Unions experimental `.p3d` templates resolved in Phase A (`ResolvedTemplateCatalog`) into
@@ -254,15 +275,30 @@ fn collect_class_experimental_pdb_map<S: VaultStorage>(
                 upsert_class_pdb_rep(p3d, packed_table.as_ref(), &mut ranked, pdb_id, cid, 0);
             }
         }
-        let q_hash = SeqHash64::compute(&chains[c_idx].residues);
-        if seen_hashes.insert(q_hash.get()) {
-            for cid in p3d.resolve_join(CrossTableJoinKey::BySeqHash(q_hash)) {
-                if let Some(sid) = SeqId::new(cid.get())
-                    && let Ok(acc) = p3d.metadata().get_accession(sid)
-                    && let Some(pdb_id) = parse_experimental_pdb_id_4(&acc, cid.get())
-                {
-                    upsert_class_pdb_rep(p3d, packed_table.as_ref(), &mut ranked, pdb_id, cid, 0);
+        let probe_seq_hash =
+            |residues: &[pvault_core::types::Residue],
+             seen: &mut BTreeSet<u64>,
+             out: &mut BTreeMap<[u8; 4], (ClassPdbRepRank, P3dChainId)>| {
+                let q_hash = SeqHash64::compute(residues);
+                if seen.insert(q_hash.get()) {
+                    for cid in p3d.resolve_join(CrossTableJoinKey::BySeqHash(q_hash)) {
+                        if let Some(sid) = SeqId::new(cid.get())
+                            && let Ok(acc) = p3d.metadata().get_accession(sid)
+                            && let Some(pdb_id) = parse_experimental_pdb_id_4(&acc, cid.get())
+                        {
+                            upsert_class_pdb_rep(p3d, packed_table.as_ref(), out, pdb_id, cid, 0);
+                        }
+                    }
                 }
+            };
+        let residues = &chains[c_idx].residues;
+        probe_seq_hash(residues, &mut seen_hashes, &mut ranked);
+        if let Some(sp_pos) = pvault_core::biophysics::signal_peptide_cleavage_pos(
+            pvault_core::types::PolypeptideSlice::full_length(residues),
+        ) {
+            let cut = usize::from(sp_pos);
+            if cut > 0 && cut.saturating_add(16) <= residues.len() {
+                probe_seq_hash(&residues[cut..], &mut seen_hashes, &mut ranked);
             }
         }
     }
@@ -395,9 +431,10 @@ fn augment_class_pdb_maps_with_p1d_fallback(
             upsert_class_pdb_rep(p3d, packed_table.as_ref(), &mut ranked, pdb_id, cid, 0);
         }
         let mut experimental_hits_used = 0usize;
+        let mut added_from_p1d = 0usize;
         for hit in hits {
             if experimental_hits_used >= MAX_P1D_FALLBACK_HITS_PER_CLASS
-                || ranked.len() >= MAX_P1D_FALLBACK_STEMS_PER_CLASS
+                || added_from_p1d >= MAX_P1D_FALLBACK_STEMS_PER_CLASS
             {
                 break;
             }
@@ -413,8 +450,8 @@ fn augment_class_pdb_maps_with_p1d_fallback(
             experimental_hits_used += 1;
             let hit_rank = u16::try_from(experimental_hits_used).unwrap_or(u16::MAX);
             for (pdb_id, (_, cid)) in hit_stems {
-                if ranked.len() >= MAX_P1D_FALLBACK_STEMS_PER_CLASS && !ranked.contains_key(&pdb_id)
-                {
+                let is_new = !ranked.contains_key(&pdb_id);
+                if is_new && added_from_p1d >= MAX_P1D_FALLBACK_STEMS_PER_CLASS {
                     break;
                 }
                 upsert_class_pdb_rep(
@@ -425,6 +462,9 @@ fn augment_class_pdb_maps_with_p1d_fallback(
                     cid,
                     hit_rank,
                 );
+                if is_new && ranked.contains_key(&pdb_id) {
+                    added_from_p1d += 1;
+                }
             }
         }
         class_pdb_maps[u] = ranked

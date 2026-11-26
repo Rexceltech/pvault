@@ -25,13 +25,13 @@ pub(super) use self::domain_cover::MultiDomainFitnessAccumulator;
 #[cfg(test)]
 pub(crate) use self::domain_cover::{
     AlignedQueryBlock, DomainScopedFitnessGuards, FitnessAnchoringMode, FitnessScopeCandidate,
-    FitnessUnanchoredGuard, MultiDomainFitnessInput, aligned_intervals_from_cols,
-    aligned_intervals_from_cols_with_map, build_buried_structured_core_centroid_states,
-    build_multidomain_fitness_outcome, collect_unscored_out_of_domain_positions,
-    compute_aligned_span_and_unaudited_segments, compute_domain_cover_windows,
-    compute_mature_scored_span_and_count, find_uncovered_domain_segments,
-    has_high_confidence_core_deletion, resolve_fitness_scope, select_non_overlapping_domain_cover,
-    strip_micro_islands_fixed_point,
+    FitnessUnanchoredGuard, FitnessViolationSeverityCap, MultiDomainFitnessInput,
+    aligned_intervals_from_cols, aligned_intervals_from_cols_with_map,
+    build_buried_structured_core_centroid_states, build_multidomain_fitness_outcome,
+    collect_unscored_out_of_domain_positions, compute_aligned_span_and_unaudited_segments,
+    compute_domain_cover_windows, compute_mature_scored_span_and_count,
+    find_uncovered_domain_segments, has_high_confidence_core_deletion, resolve_fitness_scope,
+    select_non_overlapping_domain_cover, strip_micro_islands_fixed_point,
 };
 pub(crate) use self::domain_cover::{
     CachedDomainEvoEntry, DomainCoverSegment, compute_domain_cover_topologies,

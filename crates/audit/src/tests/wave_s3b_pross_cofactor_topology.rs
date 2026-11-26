@@ -266,6 +266,7 @@ fn s3b_domak_long_coil_connector_and_multimer_0_disulfide_abstention() {
         gap_runs: &[],
         atom_to_construct: &atom_to_construct,
         construct_len: atoms.len(),
+        construct_residues: None,
     });
     assert_eq!(
         doms.len(),

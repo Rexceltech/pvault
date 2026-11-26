@@ -21,6 +21,7 @@ mod pr3_fitness_anchors_and_parent;
 mod pr3_retirement_and_cofactors;
 mod pr4_domain_biology_rules;
 mod pr4_domain_scoped_evolution;
+mod pr5_post_deploy_fixes;
 mod preflight_and_dto;
 mod rm144_expression_host;
 mod rm145_mpnn_wave2;

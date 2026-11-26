@@ -700,7 +700,10 @@ pub(super) struct UniqueSeqCandidateBuffer<'a> {
     capacity: usize,
     primary: Vec<P3dChainId>,
     seen_cids: HashSet<P3dChainId>,
-    seen_seq_keys: HashSet<(u64, u16)>,
+    /// Maps `(seq_hash64, span_len)` -> `(primary_slot_idx, resolution_hundredths_nulls_last)` so
+    /// higher-resolution identical-sequence structures (e.g., `1M40_A` 0.85 Å over `1ERO_A` 2.10 Å)
+    /// deterministically win the primary slot in O(1) without extra NW alignments.
+    seen_seq_slots: std::collections::HashMap<(u64, u16), (usize, u16)>,
     overflow: Vec<P3dChainId>,
 }
 
@@ -718,7 +721,7 @@ impl<'a> UniqueSeqCandidateBuffer<'a> {
             capacity,
             primary: Vec::with_capacity(capacity),
             seen_cids: HashSet::with_capacity(capacity.saturating_mul(2)),
-            seen_seq_keys: HashSet::with_capacity(capacity),
+            seen_seq_slots: std::collections::HashMap::with_capacity(capacity),
             overflow: Vec::new(),
         }
     }
@@ -733,14 +736,27 @@ impl<'a> UniqueSeqCandidateBuffer<'a> {
         if !self.seen_cids.insert(cid) {
             return;
         }
+        let res_h = self.chain_soa.and_then(|soa| soa.resolution(c_idx)).map_or(
+            u16::MAX,
+            pvault_core::types::ExperimentalResolution::hundredths,
+        );
         if let Some(entry) = self.chains.get(c_idx) {
             let key = (entry.seq_hash64, entry.span_len);
-            if !self.seen_seq_keys.insert(key) {
-                if self.overflow.len() < self.capacity {
+            if let Some((slot_idx, best_res_h)) = self.seen_seq_slots.get_mut(&key) {
+                if res_h < *best_res_h
+                    || (res_h == *best_res_h && cid.get() < self.primary[*slot_idx].get())
+                {
+                    let displaced = core::mem::replace(&mut self.primary[*slot_idx], cid);
+                    *best_res_h = res_h;
+                    if self.overflow.len() < self.capacity {
+                        self.overflow.push(displaced);
+                    }
+                } else if self.overflow.len() < self.capacity {
                     self.overflow.push(cid);
                 }
                 return;
             }
+            self.seen_seq_slots.insert(key, (self.primary.len(), res_h));
         }
         self.primary.push(cid);
     }
@@ -830,7 +846,7 @@ pub(super) fn extend_verified_header_accession_candidates(
             continue;
         }
         let key = (entry.seq_hash64, entry.span_len);
-        if buf.seen_seq_keys.contains(&key) {
+        if buf.seen_seq_slots.contains_key(&key) {
             buf.push(cid);
             continue;
         }
@@ -1750,6 +1766,22 @@ impl<S: VaultStorage> VaultService<S> {
                 query_residues,
             ))),
         );
+        // Secreted experimental PDB structures (clinical Fabs, mAbs, cytokines, ectodomains) are
+        // crystallized as mature chains without their N-terminal signal peptide; probe the exact
+        // O(1) post-SP mature hash so SP-prepended constructs recover 100%-ID experimental PDBs
+        // (e.g. IgK-Trastuzumab Fab -> 1N8Z_A/B) instead of lower-ID germline .p3djoin hits.
+        if let Some(sp_pos) = pvault_core::biophysics::signal_peptide_cleavage_pos(
+            pvault_core::types::PolypeptideSlice::full_length(query_residues),
+        ) {
+            let cut = usize::from(sp_pos);
+            if cut > 0 && cut.saturating_add(16) <= query_residues.len() {
+                buf.extend(
+                    p3d.resolve_join(CrossTableJoinKey::BySeqHash(SeqHash64::compute(
+                        &query_residues[cut..],
+                    ))),
+                );
+            }
+        }
         buf.extend(p3d.query_1d_syncmer_candidates(
             query_residues,
             source_filter,

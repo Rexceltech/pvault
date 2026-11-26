@@ -1332,19 +1332,14 @@ fn evaluate_window_domain_completeness(
     proj: &AtomConstructProjection,
     win_slice: &[Residue],
 ) -> DomainCompleteness {
-    let mut win_comp = crate::domak_3d::evaluate_construct_domain_completeness_domak_3d(
-        p3d,
-        proj,
-        win_slice.len(),
-    );
+    let mut win_comp =
+        crate::domak_3d::evaluate_construct_domain_completeness_domak_3d(p3d, proj, win_slice);
     if !matches!(win_comp, DomainCompleteness::TruncatedFold { .. })
         && let Some(afdb) = afdb_disorder
     {
         let afdb_proj = AtomConstructProjection::build(afdb, win_slice);
         let afdb_comp = crate::domak_3d::evaluate_construct_domain_completeness_domak_3d(
-            afdb,
-            &afdb_proj,
-            win_slice.len(),
+            afdb, &afdb_proj, win_slice,
         );
         win_comp = merge_domain_completeness(win_comp, afdb_comp);
     }

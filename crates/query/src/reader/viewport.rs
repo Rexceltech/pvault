@@ -983,6 +983,17 @@ const MAX_UNANCHORED_KNOCKOUT_SMOOTH_ENTROPY_BITS: f32 = 0.25;
 /// Strict Guard-3 clade occupancy floor (`>= 0.95`) for unanchored active-site / cofactor-ligand
 /// knockout escalation (`INV-PR3-UNANCHORED-ACTIVE-SITE-4`).
 const MIN_UNANCHORED_KNOCKOUT_OCCUPANCY: f32 = 0.95;
+/// Deep-clade Guard-3 ceilings for large heterogeneous clades (e.g., `uniref30_2601` where 10-15%
+/// partial fragments raise empirical entropy and slightly lower occupancy even on invariant Zn/
+/// active-site ligands; strictly gated behind `NearIdenticalMutant` Guards 1+2, `neff >= 10.0`,
+/// `dominant_freq >= 0.90`, `occupancy >= MIN_FUNCTIONAL_SITE_ESCALATION_OCCUPANCY (0.85)` to
+/// preserve `ExplicitParent >= AutoMatchedClade` monotonicity, `BLOSUM62 <= 0`, and `aa_freq < 0.02`).
+const MIN_UNANCHORED_DEEP_KNOCKOUT_NON_GAP: u32 = 10;
+const MIN_UNANCHORED_DEEP_KNOCKOUT_DOM_FREQ: f32 = 0.90;
+const MIN_UNANCHORED_DEEP_KNOCKOUT_OCCUPANCY: f32 = MIN_FUNCTIONAL_SITE_ESCALATION_OCCUPANCY;
+const MAX_UNANCHORED_DEEP_KNOCKOUT_EMP_ENTROPY_BITS: f32 = 0.50;
+const MAX_UNANCHORED_DEEP_KNOCKOUT_SMOOTH_ENTROPY_BITS: f32 = 0.58;
+const MAX_UNANCHORED_DEEP_KNOCKOUT_ACTUAL_FREQ: f32 = 0.02;
 
 /// Closed 1-byte confidence classification for unanchored auto-matched clades
 /// (`size_of::<Option<UnanchoredCladeConfidence>>() == 1`, `INV-COF-UNANCHORED-CAP-2`,
@@ -1045,20 +1056,51 @@ impl UnanchoredCladeConfidence {
 
 #[inline]
 fn passes_unanchored_active_site_knockout_guard(
+    defect: ConstructDefect,
+    dominant_residue: Residue,
     col_stat: &ColumnConservationStats,
     neff: f32,
     is_functional_site: bool,
 ) -> bool {
-    is_functional_site
-        && col_stat.non_gap_count >= MIN_VIOLATION_NON_GAP_COUNT
-        && neff.is_finite()
-        && neff > MIN_CLADE_DEL_NEFF
-        && col_stat.shannon_entropy_bits.is_finite()
-        && col_stat.shannon_entropy_bits <= MAX_UNANCHORED_KNOCKOUT_EMP_ENTROPY_BITS
-        && col_stat.smoothed_entropy_bits.is_finite()
+    if !is_functional_site
+        || col_stat.non_gap_count < MIN_VIOLATION_NON_GAP_COUNT
+        || !neff.is_finite()
+        || neff <= MIN_CLADE_DEL_NEFF
+        || !col_stat.shannon_entropy_bits.is_finite()
+        || !col_stat.smoothed_entropy_bits.is_finite()
+        || !col_stat.occupancy.is_finite()
+    {
+        return false;
+    }
+    if col_stat.shannon_entropy_bits <= MAX_UNANCHORED_KNOCKOUT_EMP_ENTROPY_BITS
         && col_stat.smoothed_entropy_bits <= MAX_UNANCHORED_KNOCKOUT_SMOOTH_ENTROPY_BITS
-        && col_stat.occupancy.is_finite()
         && col_stat.occupancy >= MIN_UNANCHORED_KNOCKOUT_OCCUPANCY
+    {
+        return true;
+    }
+    let dom_freq = col_stat.dominant_frequency();
+    if neff < MIN_UNANCHORED_HIGH_CONF_NEFF
+        || col_stat.non_gap_count < MIN_UNANCHORED_DEEP_KNOCKOUT_NON_GAP
+        || !dom_freq.is_finite()
+        || dom_freq < MIN_UNANCHORED_DEEP_KNOCKOUT_DOM_FREQ
+        || col_stat.occupancy < MIN_UNANCHORED_DEEP_KNOCKOUT_OCCUPANCY
+        || col_stat.shannon_entropy_bits > MAX_UNANCHORED_DEEP_KNOCKOUT_EMP_ENTROPY_BITS
+        || col_stat.smoothed_entropy_bits > MAX_UNANCHORED_DEEP_KNOCKOUT_SMOOTH_ENTROPY_BITS
+    {
+        return false;
+    }
+    match defect {
+        ConstructDefect::Deleted { .. } => true,
+        ConstructDefect::Substituted { actual, .. } => {
+            let actual_idx = actual.as_usize();
+            let dom_idx = dominant_residue.as_usize();
+            actual_idx < 20
+                && dom_idx < 20
+                && BLOSUM62_SCORES[actual_idx][dom_idx] <= 0
+                && col_stat.aa_frequencies[actual_idx].is_finite()
+                && col_stat.aa_frequencies[actual_idx] < MAX_UNANCHORED_DEEP_KNOCKOUT_ACTUAL_FREQ
+        }
+    }
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -1160,6 +1202,8 @@ fn classify_violation_severity(
             // active-site / cofactor-ligand substitutions and deletions to `UltraconservedError`.
             if confidence == UnanchoredCladeConfidence::NearIdenticalMutant
                 && passes_unanchored_active_site_knockout_guard(
+                    defect,
+                    dominant_residue,
                     col_stat,
                     ctx.neff,
                     ctx.is_functional_site,
@@ -4217,6 +4261,104 @@ mod wave5_occupancy_tests {
                     .expect("del C35 must escalate despite unmodeled 3D crystal loop")
                     .severity_tier,
                 ViolationSeverityTier::UltraconservedError
+            );
+        }
+    }
+
+    #[test]
+    fn pr5_deep_clade_unanchored_cofactor_knockout_escalates_while_pseudoenzyme_stays_info() {
+        let (centroid, mut prof, col35) = pr3_centroid_80_with_c35();
+        // Simulate a deep heterogeneous UniRef30 cluster (Neff = 181.9, 1336/1559 non-gap = 0.857
+        // occupancy, 94% dominant Cys, H_emp = 0.325 bits, H_smooth = 0.35 bits, p(S) = 0.001).
+        prof.neff = 181.9;
+        let stat = &mut prof.columns[35];
+        stat.non_gap_count = 1336;
+        stat.occupancy = 0.857;
+        stat.dominant_residue = Residue::C;
+        stat.shannon_entropy_bits = 0.325;
+        stat.smoothed_entropy_bits = 0.35;
+        stat.aa_frequencies = [0.0; 20];
+        stat.aa_frequencies[Residue::C.as_usize()] = 0.94;
+        stat.aa_frequencies[Residue::H.as_usize()] = 0.059;
+        stat.aa_frequencies[Residue::S.as_usize()] = 0.001;
+
+        let contacts = [col35];
+        let mut mut_c35s = centroid.clone();
+        mut_c35s[35] = Residue::S;
+
+        // 1. Engineered unanchored C35S knockout (centroid carries C, natural ref disagrees with S)
+        //    MUST escalate to UltraconservedError on deep UniRef30 clade!
+        let spec_ko = mk_eval_spec(&mut_c35s, &centroid, &prof, &contacts);
+        let eval_ko = evaluate_construct_domain_violations(&spec_ko).expect("deep uniref ko");
+        assert_eq!(
+            eval_ko
+                .violations
+                .iter()
+                .find(|v| v.centroid_col == col35)
+                .expect("C35S violation")
+                .severity_tier,
+            ViolationSeverityTier::UltraconservedError
+        );
+
+        // 2. Natural pseudoenzyme (e.g. ERBB3_KD where 3D crystal/member already carries S at col 35)
+        //    MUST NOT escalate — stays CladeDivergenceInfo!
+        let mut spec_pseudo = mk_eval_spec(&mut_c35s, &centroid, &prof, &contacts);
+        spec_pseudo.reference_3d_residues = Some(&mut_c35s);
+        let eval_pseudo =
+            evaluate_construct_domain_violations(&spec_pseudo).expect("pseudoenzyme neg");
+        assert!(
+            eval_pseudo
+                .violations
+                .iter()
+                .all(|v| v.severity_tier != ViolationSeverityTier::UltraconservedError),
+            "Natural pseudoenzyme agreeing with 3D reference must never emit UltraconservedError: {:?}",
+            eval_pseudo.violations
+        );
+
+        // 3. Shallow clade (Neff = 4.0 < 10.0) at H_emp = 0.325 MUST NOT trigger deep-clade branch.
+        let mut shallow_prof = prof.clone();
+        shallow_prof.neff = 4.0;
+        let spec_shallow = mk_eval_spec(&mut_c35s, &centroid, &shallow_prof, &contacts);
+        let eval_shallow =
+            evaluate_construct_domain_violations(&spec_shallow).expect("shallow neg");
+        assert!(
+            eval_shallow
+                .violations
+                .iter()
+                .all(|v| v.severity_tier != ViolationSeverityTier::UltraconservedError),
+            "Shallow clade at H=0.325 must not trigger deep-clade escalation"
+        );
+
+        // 4. Anchor monotonicity (`ExplicitParent >= AutoMatchedClade`) across occupancy [0.80, 0.90]
+        //    including `NearIdenticalMutant`: supplying `--parent` must NEVER downgrade Error -> Warning.
+        let rank = |tier: Option<ViolationSeverityTier>| match tier {
+            None => 0u8,
+            Some(ViolationSeverityTier::CladeDivergenceInfo) => 1,
+            Some(ViolationSeverityTier::ConservativeWarning) => 2,
+            Some(ViolationSeverityTier::UltraconservedError) => 3,
+        };
+        for occ in [0.80_f32, 0.82, 0.849, 0.85, 0.857, 0.90] {
+            let mut p_occ = prof.clone();
+            p_occ.columns[35].occupancy = occ;
+            let auto_spec = mk_eval_spec(&mut_c35s, &centroid, &p_occ, &contacts);
+            let mut exp_spec = mk_eval_spec(&mut_c35s, &centroid, &p_occ, &contacts);
+            exp_spec.has_explicit_reference_parent = true;
+            exp_spec.explicit_parent_residues = Some(&centroid);
+            let auto_tier = evaluate_construct_domain_violations(&auto_spec)
+                .expect("auto")
+                .violations
+                .iter()
+                .find(|v| v.centroid_col == col35)
+                .map(|v| v.severity_tier);
+            let exp_tier = evaluate_construct_domain_violations(&exp_spec)
+                .expect("explicit")
+                .violations
+                .iter()
+                .find(|v| v.centroid_col == col35)
+                .map(|v| v.severity_tier);
+            assert!(
+                rank(exp_tier) >= rank(auto_tier),
+                "ExplicitParent ({exp_tier:?}) must be >= AutoMatchedClade ({auto_tier:?}) at occ={occ}"
             );
         }
     }
