@@ -45,7 +45,7 @@ fn wrap_report_with_host(
 ) -> ConstructAuditReportDto {
     let (issues, checks) = crate::fasta_input::partition_raw_diagnostics(diagnostics);
     let mut report = ConstructAuditReportDto {
-        vault: Some("test.pvault".to_owned()),
+        vault: Some("test".to_owned()),
         intent: ConstructCompartmentIntent::Cytosolic,
         host,
         chains,
@@ -574,6 +574,9 @@ fn lane1b_req5_verified_cocomplex_downgrades_compartment_conflict_to_info() {
             unique_subunit_count: 2,
             total_chain_count: 2,
             shared_pdb_assemblies: &verified_asms,
+            valid_indices: &[0, 1],
+            valid_partition: None,
+            chain_summaries: &[],
         },
         &mut diags_ok,
     );
@@ -623,6 +626,9 @@ fn lane1b_req5_unverified_or_non_bridging_compartment_conflicts_stay_error() {
             unique_subunit_count: 2,
             total_chain_count: 2,
             shared_pdb_assemblies: &low_id_asms,
+            valid_indices: &[0, 1],
+            valid_partition: None,
+            chain_summaries: &[],
         },
         &mut diags_low,
     );
@@ -649,6 +655,9 @@ fn lane1b_req5_unverified_or_non_bridging_compartment_conflicts_stay_error() {
             unique_subunit_count: 3,
             total_chain_count: 3,
             shared_pdb_assemblies: &non_bridging,
+            valid_indices: &[0, 1, 2],
+            valid_partition: None,
+            chain_summaries: &[],
         },
         &mut diags_3,
     );
@@ -671,6 +680,9 @@ fn lane1b_req5_unverified_or_non_bridging_compartment_conflicts_stay_error() {
             unique_subunit_count: 2,
             total_chain_count: 2,
             shared_pdb_assemblies: &[],
+            valid_indices: &[0, 1],
+            valid_partition: None,
+            chain_summaries: &[],
         },
         &mut diags_none,
     );

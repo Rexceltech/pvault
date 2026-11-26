@@ -431,16 +431,17 @@ impl<S: VaultStorage> McpServer<S> {
 
         let requested_detail = params
             .detail
-            .unwrap_or(pvault_audit::AuditDetailLevel::Standard);
+            .unwrap_or(pvault_audit::ConstructAuditDefaults::DETAIL);
         // When `detail == "summary"`, run the engine at `Standard` so the spilled report and
         // `@a_xxxx` drill-down handle preserve the full actionable audit losslessly.
         let engine_detail = match requested_detail {
             pvault_audit::AuditDetailLevel::Summary => pvault_audit::AuditDetailLevel::Standard,
             other => other,
         };
-        let include_curves = params
-            .include_curves
-            .unwrap_or(engine_detail == pvault_audit::AuditDetailLevel::Full);
+        let include_curves = pvault_audit::ConstructAuditDefaults::resolve_include_curves(
+            params.include_curves,
+            engine_detail,
+        );
         let dms_top_k = (explicit_output_path.is_some() && has_dms)
             .then_some(usize::from(MAX_DMS_WINDOW_COLS) * 19);
 

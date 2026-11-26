@@ -1,7 +1,7 @@
 //! PR 3 Regression Tests (`SYN-1`, `SYN-2`, `SYN-5`, `RW-7`, `RW-9`, `RW-11`, `RW-15`, `RW-16`,
 //! `RW-19`, `SAP-8Å`, and Coherence Rules 18–19).
 
-use super::fixtures::make_minimal_chain_dto;
+use super::fixtures::{build_test_chain_diagnostics, make_minimal_chain_dto};
 use crate::chain_eval::{
     ChainAuditExecutionMode, ChainBiologyClass, ChainTopologyClass, ComplexStoichiometryKind,
     CropDecision, ResolvedSignalPeptide,
@@ -921,4 +921,542 @@ fn rw19_complex_phase_pdb_native_homooligomer_info_never_leaks_into_resolved_cod
         "Report must remain coherent: {:?}",
         check_report_coherence(&report)
     );
+}
+
+#[test]
+fn pr2_defaults_vault_label_and_syn6() {
+    use crate::dto::{
+        AuditDetailLevel, AuditTargetKind, ConstructAuditDefaults, EpistasisResolutionInput,
+        VaultLabel,
+    };
+
+    assert!(!ConstructAuditDefaults::default_include_curves(
+        AuditDetailLevel::Summary
+    ));
+    assert!(!ConstructAuditDefaults::default_include_curves(
+        AuditDetailLevel::Standard
+    ));
+    assert!(ConstructAuditDefaults::default_include_curves(
+        AuditDetailLevel::Full
+    ));
+    assert!(!ConstructAuditDefaults::resolve_include_curves(
+        Some(false),
+        AuditDetailLevel::Full
+    ));
+    assert!(ConstructAuditDefaults::resolve_include_curves(
+        Some(true),
+        AuditDetailLevel::Standard
+    ));
+    assert!(!ConstructAuditDefaults::resolve_include_epistasis(
+        EpistasisResolutionInput {
+            explicit_include_epistasis: None,
+            target: AuditTargetKind::Empty,
+            has_explicit_max_active_cols: false,
+        }
+    ));
+    assert!(!ConstructAuditDefaults::resolve_include_epistasis(
+        EpistasisResolutionInput {
+            explicit_include_epistasis: None,
+            target: AuditTargetKind::Sequence,
+            has_explicit_max_active_cols: false,
+        }
+    ));
+    assert!(ConstructAuditDefaults::resolve_include_epistasis(
+        EpistasisResolutionInput {
+            explicit_include_epistasis: None,
+            target: AuditTargetKind::ClusterOrWhereOnly,
+            has_explicit_max_active_cols: false,
+        }
+    ));
+    assert!(!ConstructAuditDefaults::resolve_include_epistasis(
+        EpistasisResolutionInput {
+            explicit_include_epistasis: Some(false),
+            target: AuditTargetKind::ClusterOrWhereOnly,
+            has_explicit_max_active_cols: true,
+        }
+    ));
+
+    assert_eq!(
+        VaultLabel::sanitize("/var/lib/pvault/data/sprot2503.pvault").as_deref(),
+        Some("sprot2503")
+    );
+    assert_eq!(
+        VaultLabel::sanitize("C:\\data\\uniref30_2601.PVPACK").as_deref(),
+        Some("uniref30_2601")
+    );
+    assert_eq!(
+        VaultLabel::sanitize("C:sprot2503.pvault").as_deref(),
+        Some("sprot2503")
+    );
+    assert_eq!(VaultLabel::sanitize("C:"), None);
+    assert_eq!(VaultLabel::sanitize("///"), None);
+    assert_eq!(VaultLabel::sanitize(".pvault"), None);
+
+    for bad in [
+        "!@#$:^&*()",
+        ":::",
+        "---:---",
+        "{\"seq\": \"MKTAY\"}",
+        "!:?",
+    ] {
+        let parsed = parse_audit_chains_tolerant(bad);
+        assert!(parsed.chains.is_empty(), "'{bad}' must yield 0 chains");
+        assert_eq!(
+            parsed.issues.len(),
+            1,
+            "SYN-6: '{bad}' must emit 1 issue without colon split: {:?}",
+            parsed.issues
+        );
+    }
+    assert_eq!(
+        parse_audit_chains_tolerant("MKTAYIAKQR:QISFVKSHFS")
+            .chains
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn pr2_pdom_sumo_ggp_and_downstream_tev_superseding() {
+    use crate::linkers_orthologs::{LabeledDomainSpan, detect_deterministic_large_n_fusion_tag};
+    use pvault_core::biophysics::{LargeFusionCleavageStatus, SignalPeptideOverride};
+    use pvault_core::types::PolypeptideSlice;
+
+    const SMT3: &str = "MSDSEVNQEAKPEVKPEVKPETHINLKVSDGSSEIFFKIKKTTPLRRLMEAFAKRQGKEMDSLRFLYDGIRIQADQTPEDLDMEDNDIIEAHREQIGG";
+    const CARGO: &str = "TEYKLVVVGAGGVGKSALTIQLIQNHFVDEYDPTIEDSYRKQVVIDGETCLLDILDTAGQEEYSAMRDQYMRTGEGFLCVFAINNTKSFEDIHHYREQIKRVKDSEDVPMVLVGNKCDLPSRTVDTKQAQDLARSYGIPFIETSAKTRQGVDDAFYTLVREIRKHKEK";
+
+    let pdom_sumo = vec![
+        LabeledDomainSpan {
+            span: [11, 108],
+            family_name: Some("PF11976.12".to_owned()),
+        },
+        LabeledDomainSpan {
+            span: [112, 270],
+            family_name: Some("PF00071.25".to_owned()),
+        },
+    ];
+    let pdom_sumo_tev = vec![
+        LabeledDomainSpan {
+            span: [11, 108],
+            family_name: Some("PF11976.12".to_owned()),
+        },
+        LabeledDomainSpan {
+            span: [140, 295],
+            family_name: Some("PF00071.25".to_owned()),
+        },
+    ];
+    let seq_blk = parse_res(&format!("MHHHHHHSSG{SMT3}P{CARGO}"));
+    let hit_blk = detect_deterministic_large_n_fusion_tag(
+        PolypeptideSlice::full_length(&seq_blk),
+        SignalPeptideOverride::Predicted,
+        &pdom_sumo,
+        &[],
+    )
+    .expect(".pdom SUMO GG|P must return blocked LargeFusionTagHit");
+    assert!(matches!(
+        hit_blk.cleavage_status,
+        LargeFusionCleavageStatus::BlockedProP1Prime { .. }
+    ));
+
+    let linker_20 = "GSGSGSGSGSGSGSGSGSGS";
+    let seq_tev = parse_res(&format!("MHHHHHHSSG{SMT3}P{linker_20}ENLYFQG{CARGO}"));
+    let hit_tev = detect_deterministic_large_n_fusion_tag(
+        PolypeptideSlice::full_length(&seq_tev),
+        SignalPeptideOverride::Predicted,
+        &pdom_sumo_tev,
+        &[],
+    )
+    .expect(".pdom His6-SUMO-P-(20aa)-TEV-KRAS must resolve to cleavable TEV");
+    assert_eq!(
+        hit_tev.cleavage_status,
+        LargeFusionCleavageStatus::Cleavable
+    );
+    assert!(hit_tev.protease_label.starts_with("TEV"));
+}
+
+fn make_pr2_chain_dto(chain_id: u32, header: &str, len: usize) -> crate::dto::ChainViabilityDto {
+    let seq = "A".repeat(len);
+    let mut ch = make_minimal_chain_dto(&parse_res(&seq));
+    ch.chain_id = chain_id;
+    ch.header = header.to_owned();
+    ch
+}
+
+fn make_pr2_shared_pdb(
+    pdb_id: &str,
+    mappings: &[(u32, &str, u8, f32)],
+) -> crate::dto::SharedPdbAssemblyDto {
+    use crate::dto::{PdbSubunitMappingDto, SharedPdbAssemblyDto};
+    let max_pct_id_1d = mappings.iter().map(|m| m.2).max().unwrap_or(0);
+    let max_tm_score = mappings.iter().map(|m| m.3).fold(0.0f32, f32::max);
+    SharedPdbAssemblyDto {
+        pdb_id: pdb_id.to_owned(),
+        subunit_mappings: mappings
+            .iter()
+            .map(
+                |&(query_chain_id, pdb_chain, pct_id_1d, tm_score)| PdbSubunitMappingDto {
+                    query_chain_id,
+                    pdb_chain: pdb_chain.to_owned(),
+                    template_accession: format!("{pdb_id}_{pdb_chain}"),
+                    pct_id_1d,
+                    cov_query: 100,
+                    tm_score,
+                },
+            )
+            .collect(),
+        max_pct_id_1d,
+        max_cov_query: 100,
+        max_tm_score,
+    }
+}
+
+fn run_pr2_pyro_diag(
+    neo: char,
+    mech: pvault_core::biophysics::CleavageMechanism,
+    prot: Option<&str>,
+    cut: Option<u16>,
+) -> (crate::dto::ChainViabilityDto, ConstructDiagnosticItemDto) {
+    let mut ch = make_pr2_chain_dto(1, "mab_vh", 120);
+    ch.cleavage_profile = Some(CleavageMatureProfileDto {
+        protease_site: prot.map(str::to_owned),
+        n_cleavage_mechanism: mech,
+        cleavage_pos: cut.map(cpos),
+        mature_span: Some(cspan(cut.map_or(1, |p| p + 1), 120)),
+        neo_n_terminus: neo,
+        nt_pyroglutamate_risk: true,
+        ..CleavageMatureProfileDto::default()
+    });
+    let diags =
+        build_test_chain_diagnostics(&ch, ConstructCompartmentIntent::Secreted, false, &[], &[]);
+    let pyro = diags
+        .into_iter()
+        .find(|d| d.code == AuditDiagnosticCode::NeoNtermPyroglutamate)
+        .expect("Expected NEO_NTERM_PYROGLUTAMATE diagnostic");
+    (ch, pyro)
+}
+
+#[test]
+fn pr2_rw8_pyroglu_sp1_vs_engineered_tiering() {
+    use pvault_core::biophysics::{CleavageMechanism, EngineeredProteaseKind};
+
+    let (_ch_e, d_e) = run_pr2_pyro_diag(
+        'E',
+        CleavageMechanism::EndogenousSignalPeptidase,
+        Some("Signal peptidase I"),
+        Some(19),
+    );
+    assert_eq!(d_e.severity, ConstructDiagnosticSeverity::Info);
+    assert!(
+        !d_e.remediation
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .contains("gly-ser spacer")
+    );
+
+    let (_ch_q, d_q) = run_pr2_pyro_diag(
+        'Q',
+        CleavageMechanism::EndogenousSignalPeptidase,
+        Some("Signal peptidase I"),
+        Some(19),
+    );
+    assert_eq!(d_q.severity, ConstructDiagnosticSeverity::Warning);
+    assert!(
+        !d_q.remediation
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .contains("gly-ser spacer")
+    );
+
+    let (_ch_tev, d_tev) = run_pr2_pyro_diag(
+        'Q',
+        CleavageMechanism::EngineeredTagProtease {
+            protease: EngineeredProteaseKind::Tev,
+            p1_prime_blocked: false,
+        },
+        Some("TEV (ENLYFQ↓X)"),
+        Some(16),
+    );
+    assert_eq!(d_tev.severity, ConstructDiagnosticSeverity::Warning);
+    assert!(
+        d_tev
+            .remediation
+            .as_deref()
+            .is_some_and(|r| r.contains("Gly-Ser spacer"))
+    );
+
+    let (_ch_blk, d_blk) = run_pr2_pyro_diag(
+        'Q',
+        CleavageMechanism::EngineeredTagProtease {
+            protease: EngineeredProteaseKind::Tev,
+            p1_prime_blocked: true,
+        },
+        None,
+        None,
+    );
+    assert_eq!(d_blk.severity, ConstructDiagnosticSeverity::Warning);
+    assert!(
+        d_blk
+            .remediation
+            .as_deref()
+            .is_some_and(|r| r.contains("Prepend initiator Met1") && !r.contains("Gly-Ser spacer"))
+    );
+}
+
+#[test]
+fn pr2_coherence_rules_27_and_28() {
+    use crate::dto::SkippedCheckDto;
+    use pvault_core::biophysics::CleavageMechanism;
+
+    let (ch_e, _d_e) = run_pr2_pyro_diag(
+        'E',
+        CleavageMechanism::EndogenousSignalPeptidase,
+        Some("Signal peptidase I"),
+        Some(19),
+    );
+
+    let bad_sp1_rep = ConstructAuditReportDto {
+        vault: Some("sprot2503".to_owned()),
+        chains: vec![ch_e.clone()],
+        issues: vec![
+            AuditIssueDto::for_chain(
+                1,
+                AuditIssueSeverity::Warning,
+                ConstructDiagnosticCategory::CleavageAndTermini,
+                None,
+                AuditDiagnosticCode::NeoNtermPyroglutamate,
+                "Post-cleavage neo-N-terminus is 'E'.".to_owned(),
+            )
+            .with_remediation("Insert a Gly-Ser spacer after the protease site."),
+        ],
+        ..ConstructAuditReportDto::default()
+    };
+    assert!(
+        check_report_coherence(&bad_sp1_rep)
+            .iter()
+            .any(|v| v.kind == CoherenceViolationKind::SignalPeptidaseTagSpacerContradiction)
+    );
+
+    let path_leak_rep = ConstructAuditReportDto {
+        vault: Some("C:sprot2503.pvault".to_owned()),
+        compartment_summary: "0 shared species in /tmp/test/sprot2503.pvault".to_owned(),
+        checks: crate::dto::AuditChecksSummaryDto {
+            skipped: vec![SkippedCheckDto {
+                code: AuditDiagnosticCode::BatchRankingSkipped,
+                chain_id: None,
+                reason: "Skipped against C:\\data\\sprot2503.pvault".to_owned(),
+            }],
+            ..Default::default()
+        },
+        ..ConstructAuditReportDto::default()
+    };
+    let rule27_hits: Vec<_> = check_report_coherence(&path_leak_rep)
+        .into_iter()
+        .filter(|v| v.kind == CoherenceViolationKind::NoLocalFilesystemPathInProse)
+        .collect();
+    assert!(rule27_hits.len() >= 3);
+
+    let clean_header_rep = ConstructAuditReportDto {
+        vault: Some("sprot2503".to_owned()),
+        chains: vec![ch_e],
+        issues: vec![AuditIssueDto::for_chain(
+            1,
+            AuditIssueSeverity::Info,
+            ConstructDiagnosticCategory::InputValidation,
+            None,
+            AuditDiagnosticCode::TooShortPeptide,
+            "Chain 'H:Trastuzumab' and chain 'A:KRAS' (N:C terminal check) audited cleanly."
+                .to_owned(),
+        )],
+        ..ConstructAuditReportDto::default()
+    };
+    assert!(
+        check_report_coherence(&clean_header_rep)
+            .iter()
+            .all(|v| v.kind != CoherenceViolationKind::NoLocalFilesystemPathInProse)
+    );
+}
+
+fn build_pr2_dummy_vault_service() -> (
+    tempfile::TempDir,
+    pvault_query::service::VaultService<pvault_storage::backend::LocalMmapStorage>,
+) {
+    use pvault_core::types::TopologyMode;
+    use pvault_query::reader::VaultReader;
+    use pvault_storage::{backend::LocalMmapStorage, writer::VaultWriter};
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::io::Cursor;
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let pv_path = tmp.path().join("sprot2503.pvault");
+    let sto =
+        "# STOCKHOLM 1.0\n#=GF ID PF00001\nP00001 ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY\n//\n";
+    let mut w = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| w.add_cluster(c)).expect("sto");
+    w.finish(&pv_path).expect("finish");
+    let reader =
+        Arc::new(VaultReader::open(LocalMmapStorage::open(&pv_path).expect("mmap")).expect("open"));
+    (tmp, pvault_query::service::VaultService::new(reader))
+}
+
+#[test]
+fn pr2_rw9_multimer_zero_paired_species_solved_and_unverified() {
+    use crate::multimer::MultimerPairingContext;
+
+    let (_tmp, svc) = build_pr2_dummy_vault_service();
+    let audit_svc = crate::AuditSvc(&svc);
+    let c1 = make_pr2_chain_dto(1, "ACE2", 80);
+    let c2 = make_pr2_chain_dto(2, "RBD", 80);
+    let c3 = make_pr2_chain_dto(3, "EXTRA", 80);
+    let solved_6m0j = vec![make_pr2_shared_pdb(
+        "6M0J",
+        &[(1, "A", 100, 0.99), (2, "E", 99, 0.98)],
+    )];
+
+    let mut diags_solved = Vec::new();
+    audit_svc.evaluate_complex_pairing_and_compartments(
+        &[c1.clone(), c2.clone()],
+        None,
+        None,
+        MultimerPairingContext {
+            vault_name: Some("/var/data/sprot2503.pvault"),
+            is_uniref_vault: false,
+            has_paralog_competition: false,
+            unique_subunit_count: 2,
+            total_chain_count: 2,
+            shared_pdb_assemblies: &solved_6m0j,
+            valid_indices: &[0, 1],
+            valid_partition: None,
+            chain_summaries: &[],
+        },
+        &mut diags_solved,
+    );
+    let zps_solved = diags_solved
+        .iter()
+        .find(|d| d.code == AuditDiagnosticCode::MultimerZeroPairedSpecies)
+        .expect("Expected Info MULTIMER_ZERO_PAIRED_SPECIES");
+    assert_eq!(zps_solved.severity, ConstructDiagnosticSeverity::Info);
+    assert!(zps_solved.message.contains("6M0J") && zps_solved.message.contains("sprot2503"));
+    assert!(!zps_solved.message.contains("/var/data/") && !zps_solved.message.contains(".pvault"));
+
+    let mut diags_partial = Vec::new();
+    audit_svc.evaluate_complex_pairing_and_compartments(
+        &[c1.clone(), c2.clone(), c3],
+        None,
+        None,
+        MultimerPairingContext {
+            vault_name: Some("sprot2503"),
+            is_uniref_vault: false,
+            has_paralog_competition: false,
+            unique_subunit_count: 3,
+            total_chain_count: 3,
+            shared_pdb_assemblies: &solved_6m0j,
+            valid_indices: &[0, 1, 2],
+            valid_partition: None,
+            chain_summaries: &[],
+        },
+        &mut diags_partial,
+    );
+    assert!(diags_partial.iter().any(|d| {
+        d.code == AuditDiagnosticCode::MultimerZeroPairedSpecies
+            && d.severity == ConstructDiagnosticSeverity::Warning
+    }));
+
+    let low_id = vec![make_pr2_shared_pdb(
+        "6M0J",
+        &[(1, "A", 100, 0.99), (2, "E", 79, 0.90)],
+    )];
+    let mut diags_low = Vec::new();
+    audit_svc.evaluate_complex_pairing_and_compartments(
+        &[c1, c2],
+        None,
+        None,
+        MultimerPairingContext {
+            vault_name: Some("sprot2503"),
+            is_uniref_vault: false,
+            has_paralog_competition: false,
+            unique_subunit_count: 2,
+            total_chain_count: 2,
+            shared_pdb_assemblies: &low_id,
+            valid_indices: &[0, 1],
+            valid_partition: None,
+            chain_summaries: &[],
+        },
+        &mut diags_low,
+    );
+    assert!(diags_low.iter().any(|d| {
+        d.code == AuditDiagnosticCode::MultimerZeroPairedSpecies
+            && d.severity == ConstructDiagnosticSeverity::Warning
+    }));
+}
+
+#[test]
+fn pr2_rw9_multimer_zero_paired_species_cargo_core_partition_invariance() {
+    use crate::multimer::MultimerPairingContext;
+    use crate::sibling_assembly::SequenceEquivalencePartition;
+    use pvault_query::colabfold::ParsedFastaChain;
+
+    let (_tmp, svc) = build_pr2_dummy_vault_service();
+    let audit_svc = crate::AuditSvc(&svc);
+
+    let seq_a = parse_res("MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQ");
+    let seq_b = parse_res("ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEF");
+    let cargo_chains = vec![
+        ParsedFastaChain {
+            chain_id: 0,
+            header: "His6_A".to_owned(),
+            raw_header: "His6_A".to_owned(),
+            residues: seq_a.clone(),
+            termini: pvault_core::types::SequenceTermini::BOTH_INTACT,
+        },
+        ParsedFastaChain {
+            chain_id: 1,
+            header: "Strep_A".to_owned(),
+            raw_header: "Strep_A".to_owned(),
+            residues: seq_a,
+            termini: pvault_core::types::SequenceTermini::BOTH_INTACT,
+        },
+        ParsedFastaChain {
+            chain_id: 2,
+            header: "B".to_owned(),
+            raw_header: "B".to_owned(),
+            residues: seq_b,
+            termini: pvault_core::types::SequenceTermini::BOTH_INTACT,
+        },
+    ];
+    let cargo_part = SequenceEquivalencePartition::from_parsed_chains(&cargo_chains);
+    assert_eq!(cargo_part.unique_count(), 2);
+
+    let c1 = make_pr2_chain_dto(1, "His6_A", 55);
+    let c2 = make_pr2_chain_dto(2, "Strep_A", 55);
+    let c3 = make_pr2_chain_dto(3, "B", 45);
+    let solved_tagged = vec![make_pr2_shared_pdb(
+        "1BEN",
+        &[(1, "A", 95, 0.95), (3, "B", 92, 0.94)],
+    )];
+    let mut diags_tagged = Vec::new();
+    audit_svc.evaluate_complex_pairing_and_compartments(
+        &[c1, c2, c3],
+        None,
+        None,
+        MultimerPairingContext {
+            vault_name: Some("sprot2503"),
+            is_uniref_vault: false,
+            has_paralog_competition: false,
+            unique_subunit_count: 2,
+            total_chain_count: 3,
+            shared_pdb_assemblies: &solved_tagged,
+            valid_indices: &[0, 1, 2],
+            valid_partition: Some(&cargo_part),
+            chain_summaries: &[],
+        },
+        &mut diags_tagged,
+    );
+    assert!(diags_tagged.iter().any(|d| {
+        d.code == AuditDiagnosticCode::MultimerZeroPairedSpecies
+            && d.severity == ConstructDiagnosticSeverity::Info
+            && d.message.contains("1BEN")
+    }));
 }

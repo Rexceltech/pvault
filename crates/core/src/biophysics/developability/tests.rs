@@ -1164,7 +1164,9 @@ fn test_wave_a1_terminal_cap_rebase_by_offset() {
 
 #[test]
 fn d3_5_and_d3_6_large_fusion_tag_cleavage_for_cropped_slice_and_ctag_wt_guard() {
-    use super::{CleavageEvalOptions, ExtremeCTagPolicy, LargeFusionTagHit};
+    use super::{
+        CleavageEvalOptions, ExtremeCTagPolicy, LargeFusionCleavageStatus, LargeFusionTagHit,
+    };
 
     // 1. D3.6: SuppressExactWildType suppresses native extreme C-terminal EPEA (alpha-synuclein),
     //    while Detect still fires on engineered GFP-EPEA.
@@ -1221,6 +1223,7 @@ fn d3_5_and_d3_6_large_fusion_tag_cleavage_for_cropped_slice_and_ctag_wt_guard()
             protease_label: "Ulp1/SENP1 (SUMO GG↓X)",
             scissile_cut: 118,
             motif_recognition_end: 118,
+            cleavage_status: LargeFusionCleavageStatus::Cleavable,
         }),
         ..CleavageEvalOptions::default()
     };
@@ -2145,4 +2148,137 @@ fn rm144_ndegron_host_conditioned_helpers() {
     let non_cleaved_mam =
         nd_pro.format_non_cleaved_remediation_for_host(EffectiveExpressionHost::Mammalian);
     assert!(non_cleaved_mam.is_some_and(|s| s.contains("ENLYFQ|GS") && !s.contains("ClpS")));
+}
+
+#[test]
+fn pr2_rw1_blocked_sumo_ggp_and_downstream_superseding() {
+    use super::{CleavageMechanism, EngineeredProteaseKind};
+
+    const SMT3: &str = "MSDSEVNQEAKPEVKPEVKPETHINLKVSDGSSEIFFKIKKTTPLRRLMEAFAKRQGKEMDSLRFLYDGIRIQADQTPEDLDMEDNDIIEAHREQIGG";
+    const KRAS_CORE: &str = "TEYKLVVVGAGGVGKSALTIQLIQNHFVDEYDPTIEDSYRKQVVIDGETCLLDILDTAGQEEYSAMRDQYMRTGEGFLCVFAINNTKSFEDIHHYREQIKRVKDSEDVPMVLVGNKCDLPSRTVDTKQAQDLARSYGIPFIETSAKTRQGVDDAFYTLVREIRKHKEK";
+    const UBQ_P: &str =
+        "MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGGP";
+
+    // 1. Built-in His6-SUMO-P-KRAS (no .pdom, large_n_fusion_tag=None) -> blocked SUMO GG|P
+    let sumo_p_seq = parse_seq(&format!("MHHHHHHSSG{SMT3}P{KRAS_CORE}"));
+    let prof_blocked = evaluate_cleavage_and_mature_profile(
+        full(&sumo_p_seq),
+        ConstructCompartmentIntent::Cytosolic,
+    );
+    assert_eq!(prof_blocked.cleavage_pos, None);
+    assert_eq!(prof_blocked.mature_span.map(|s| s.start_1based()), Some(1));
+    assert!(
+        prof_blocked
+            .detected_tags
+            .iter()
+            .any(|t| t.kind == super::super::TerminalTagKind::Sumo)
+    );
+    let blk = prof_blocked
+        .blocked_protease_sites
+        .iter()
+        .find(|b| b.label.contains("Ulp1"))
+        .expect("Blocked SUMO GG|P must emit Ulp1 BlockedProteaseSiteDto");
+    assert_eq!(blk.p1_prime, Residue::P);
+    let expected_p1_pos = u16::try_from(10 + SMT3.len() + 1).expect("fits u16");
+    assert_eq!(blk.motif_span.end_1based() + 1, expected_p1_pos);
+    assert_eq!(
+        prof_blocked.n_cleavage_mechanism,
+        CleavageMechanism::EngineeredTagProtease {
+            protease: EngineeredProteaseKind::Ulp1Sumo,
+            p1_prime_blocked: true,
+        }
+    );
+
+    // 2. Divergent SUMO ortholog (3-aa C-terminal shift before EQIGG|P) within ±4 window still caught
+    let smt3_div = format!("{}AAAEQIGG", &SMT3[..SMT3.len() - 5]);
+    let div_seq = parse_seq(&format!("MHHHHHHSSG{smt3_div}P{KRAS_CORE}"));
+    let prof_div =
+        evaluate_cleavage_and_mature_profile(full(&div_seq), ConstructCompartmentIntent::Cytosolic);
+    assert!(
+        prof_div
+            .blocked_protease_sites
+            .iter()
+            .any(|b| b.label.contains("Ulp1") && b.p1_prime == Residue::P)
+    );
+
+    // 3. Standalone His6-SUMO-P-TEV-KRAS (large_n_fusion_tag=None) must NOT emit false-positive
+    //    blocked SUMO site because downstream TEV supersedes it.
+    let sumo_p_tev_seq = parse_seq(&format!("MHHHHHHSSG{SMT3}PGGGGSENLYFQG{KRAS_CORE}"));
+    let prof_superseded = evaluate_cleavage_and_mature_profile(
+        full(&sumo_p_tev_seq),
+        ConstructCompartmentIntent::Cytosolic,
+    );
+    assert!(
+        prof_superseded
+            .blocked_protease_sites
+            .iter()
+            .all(|b| !b.label.contains("Ulp1"))
+    );
+
+    // 4. Native polyubiquitin LRLRGG|P must NOT trigger false-positive SUMO block
+    let ubq_seq = parse_seq(&format!("{UBQ_P}{KRAS_CORE}"));
+    let prof_ubq =
+        evaluate_cleavage_and_mature_profile(full(&ubq_seq), ConstructCompartmentIntent::Cytosolic);
+    assert!(prof_ubq.blocked_protease_sites.is_empty());
+}
+
+#[test]
+fn pr2_rw8_cleavage_mechanism_sp1_blocked_tev_and_crop_rebase() {
+    use super::{
+        CleavageEvalOptions, CleavageMechanism, EngineeredProteaseKind, LargeFusionCleavageStatus,
+        LargeFusionTagHit,
+    };
+
+    const KRAS_CORE: &str = "TEYKLVVVGAGGVGKSALTIQLIQNHFVDEYDPTIEDSYRKQVVIDGETCLLDILDTAGQEEYSAMRDQYMRTGEGFLCVFAINNTKSFEDIHHYREQIKRVKDSEDVPMVLVGNKCDLPSRTVDTKQAQDLARSYGIPFIETSAKTRQGVDDAFYTLVREIRKHKEK";
+
+    // 1. Uninitiated Q-starting construct with blocked TEV -> p1_prime_blocked=true, cleavage_pos=None
+    let q_blocked_tev = parse_seq(&format!("QHHHHHHGGSENLYFQP{KRAS_CORE}"));
+    let prof_q_blk = evaluate_cleavage_and_mature_profile(
+        full(&q_blocked_tev),
+        ConstructCompartmentIntent::Cytosolic,
+    );
+    assert_eq!(prof_q_blk.cleavage_pos, None);
+    assert!(prof_q_blk.nt_pyroglutamate_risk);
+    assert_eq!(
+        prof_q_blk.n_cleavage_mechanism,
+        CleavageMechanism::EngineeredTagProtease {
+            protease: EngineeredProteaseKind::Tev,
+            p1_prime_blocked: true,
+        }
+    );
+
+    // 2. Secreted native Signal Peptidase I -> EndogenousSignalPeptidase
+    let ins_raw = parse_seq(
+        "MALWMRLLPLLALLALWGPDPAAAFVNQHLCGSHLVEALYLVCGERGFFYTPKTRREAEDLQVGQVELGGGPGAGSLQPLALEGSLQKRGIVEQCCTSICSLYQLENYCN",
+    );
+    let prof_sp =
+        evaluate_cleavage_and_mature_profile(full(&ins_raw), ConstructCompartmentIntent::Secreted);
+    assert_eq!(
+        prof_sp.n_cleavage_mechanism,
+        CleavageMechanism::EndogenousSignalPeptidase
+    );
+
+    // 3. for_cropped_slice rebases and drops BlockedProP1Prime accurately
+    let blk_opts = CleavageEvalOptions {
+        large_n_fusion_tag: Some(LargeFusionTagHit {
+            kind: super::super::TerminalTagKind::Sumo,
+            tag_span: ConstructSpan1::from_raw_1based(11, 108).unwrap(),
+            protease_label: "Ulp1 (SUMO GG↓X)",
+            scissile_cut: 108,
+            motif_recognition_end: 108,
+            cleavage_status: LargeFusionCleavageStatus::BlockedProP1Prime {
+                motif_span: ConstructSpan1::from_raw_1based(105, 108).unwrap(),
+            },
+        }),
+        ..CleavageEvalOptions::default()
+    };
+    let kept = blk_opts.for_cropped_slice(10, 260, 260, 0);
+    assert_eq!(
+        kept.large_n_fusion_tag.map(|h| h.cleavage_status),
+        Some(LargeFusionCleavageStatus::BlockedProP1Prime {
+            motif_span: ConstructSpan1::from_raw_1based(95, 98).unwrap(),
+        })
+    );
+    let dropped = blk_opts.for_cropped_slice(108, 260, 260, 0);
+    assert!(dropped.large_n_fusion_tag.is_none());
 }

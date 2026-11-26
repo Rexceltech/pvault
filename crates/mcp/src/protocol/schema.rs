@@ -7,7 +7,7 @@ use serde_json::Value;
 
 const GENERATED_TOOLS_SCHEMA_JSON: &str = include_str!("generated_tools_schema.json");
 
-/// Returns the static MCP `tools/list` schema payload for all 8 `pvault_*` tools (`< 8,192 B`).
+/// Returns the static MCP `tools/list` schema payload for all 8 `pvault_*` tools (`< 12,288 B`).
 #[must_use]
 pub fn list_tools_payload() -> Value {
     serde_json::from_str(GENERATED_TOOLS_SCHEMA_JSON).unwrap_or(Value::Null)

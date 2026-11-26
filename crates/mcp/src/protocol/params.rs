@@ -68,7 +68,6 @@ define_projection_mask! {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct VaultOverviewParams {
     #[serde(default)]
-    #[cfg_attr(feature = "schema", schemars(description = "Vault."))]
     pub vault: Option<String>,
     #[serde(default)]
     #[cfg_attr(feature = "schema", schemars(description = "'sections','provenance'."))]
@@ -434,10 +433,14 @@ pub struct SearchHomologsParams {
     )]
     pub query: String,
     #[serde(default)]
-    #[cfg_attr(feature = "schema", schemars(description = "Mode."))]
     pub mode: SearchMode,
     #[serde(rename = "where", default)]
-    #[cfg_attr(feature = "schema", schemars(description = "WHERE or @h_xxxx."))]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(
+            description = "Optional SQL-like metadata filter expression or prior @h_xxxx result handle to restrict candidate sequences."
+        )
+    )]
     pub where_clause: Option<String>,
     #[serde(default, alias = "min_identity_pct", alias = "min_id")]
     #[cfg_attr(feature = "schema", schemars(description = "Min 1D %id."))]
@@ -458,7 +461,12 @@ pub struct SearchHomologsParams {
     #[cfg_attr(feature = "schema", schemars(schema_with = "schema_comp_bias"))]
     pub comp_bias: Option<String>,
     #[serde(default)]
-    #[cfg_attr(feature = "schema", schemars(description = "Two-pass."))]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(
+            description = "Enable two-pass adaptive alignment rescoring after fast Syncmer hit ranking (default true)."
+        )
+    )]
     pub two_pass: Option<bool>,
     #[serde(default)]
     #[cfg_attr(feature = "schema", schemars(description = "Max (1..=32)."))]
@@ -512,16 +520,18 @@ pub struct PhylogenySliceSpec {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct InspectClusterParams {
     #[serde(default)]
-    #[cfg_attr(feature = "schema", schemars(description = "Vault."))]
     pub vault: Option<String>,
     #[serde(default)]
-    #[cfg_attr(feature = "schema", schemars(description = "cluster_id."))]
     pub cluster_id: Option<u32>,
     #[serde(default)]
-    #[cfg_attr(feature = "schema", schemars(description = "Family."))]
     pub family_name: Option<String>,
     #[serde(rename = "where", default)]
-    #[cfg_attr(feature = "schema", schemars(description = "WHERE or @h_xxxx."))]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(
+            description = "Optional SQL-like metadata filter expression or prior @h_xxxx result handle to restrict cluster members."
+        )
+    )]
     pub where_clause: Option<String>,
     #[serde(default)]
     #[cfg_attr(feature = "schema", schemars(description = "Tree+ASR+handle."))]
@@ -536,7 +546,12 @@ pub struct InspectClusterParams {
     #[cfg_attr(feature = "schema", schemars(schema_with = "schema_asr_model"))]
     pub asr_model: Option<String>,
     #[serde(default)]
-    #[cfg_attr(feature = "schema", schemars(description = "SDP e.g. '42=C,88=H'."))]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(
+            description = "Specificity-determining position constraints (1-based centroid col=AA, comma-separated, e.g. '42=C,88=H')."
+        )
+    )]
     pub sdp_rules: Option<String>,
     #[serde(default)]
     #[cfg_attr(feature = "schema", schemars(description = "Max leaves (64)."))]
@@ -598,19 +613,26 @@ impl InspectClusterParams {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct EvaluateConstructParams {
     #[serde(default)]
-    #[cfg_attr(feature = "schema", schemars(description = "Vault."))]
     pub vault: Option<String>,
     #[serde(default)]
-    #[cfg_attr(feature = "schema", schemars(description = "cluster_id."))]
     pub cluster_id: Option<u32>,
     #[serde(default)]
-    #[cfg_attr(feature = "schema", schemars(description = "Family."))]
     pub family_name: Option<String>,
     #[serde(default)]
-    #[cfg_attr(feature = "schema", schemars(description = "Seq/FASTA."))]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(
+            description = "Single-chain raw amino acid sequence or inline FASTA to audit; omit if supplying fasta_query."
+        )
+    )]
     pub construct_seq: Option<String>,
     #[serde(default, alias = "fasta", alias = "query")]
-    #[cfg_attr(feature = "schema", schemars(description = "Monomer/multimer FASTA."))]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(
+            description = "Single- or multi-chain FASTA (or ':'-delimited raw chains) for monomer/multimer audit; mutually exclusive with construct_seq."
+        )
+    )]
     pub fasta_query: Option<String>,
     #[serde(default)]
     #[cfg_attr(feature = "schema", schemars(schema_with = "schema_pairing_strategy"))]
@@ -621,18 +643,30 @@ pub struct EvaluateConstructParams {
     #[serde(default)]
     #[cfg_attr(
         feature = "schema",
-        schemars(description = "1-based {start,end} or [start,end] (<=64).")
+        schemars(
+            description = "1-based inclusive window {start,end} or [start,end] (<=64 cols) for in-silico saturation mutagenesis."
+        )
     )]
     pub scan_mutagenesis_span: Option<pvault_core::types::MutagenesisSpanInput>,
     #[serde(default)]
     #[cfg_attr(feature = "schema", schemars(description = "Report JSON path."))]
     pub output_path: Option<String>,
     #[serde(rename = "where", default)]
-    #[cfg_attr(feature = "schema", schemars(description = "WHERE or @h_xxxx."))]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(
+            description = "Optional SQL-like metadata filter expression or prior @h_xxxx result handle to scope homolog/cluster selection."
+        )
+    )]
     pub where_clause: Option<String>,
     #[serde(default)]
-    #[cfg_attr(feature = "schema", schemars(description = "MI_APC couplings."))]
-    pub include_epistasis: bool,
+    #[cfg_attr(
+        feature = "schema",
+        schemars(
+            description = "Opt-in MI_APC co-evolutionary couplings and 3D/MSA fitness scoring (default false for sequence audits; true for cluster-only lookups)."
+        )
+    )]
+    pub include_epistasis: Option<bool>,
     #[serde(default)]
     #[cfg_attr(feature = "schema", schemars(description = "PROSS/SERp rescue."))]
     pub include_rescue: bool,
@@ -655,7 +689,12 @@ pub struct EvaluateConstructParams {
     #[cfg_attr(feature = "schema", schemars(schema_with = "schema_audit_detail"))]
     pub detail: Option<pvault_audit::AuditDetailLevel>,
     #[serde(default)]
-    #[cfg_attr(feature = "schema", schemars(description = "pH curves."))]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(
+            description = "Include 17-point pH 5.5-9.5 titration curves (default false unless detail='full')."
+        )
+    )]
     pub include_curves: Option<bool>,
 }
 
@@ -748,7 +787,7 @@ impl EvaluateConstructParams {
                 );
                 Ok(cols)
             }
-            None => Ok(pvault_audit::DEFAULT_MAX_ACTIVE_COLS),
+            None => Ok(pvault_audit::ConstructAuditDefaults::MAX_ACTIVE_COLS),
         }
     }
 
@@ -759,18 +798,37 @@ impl EvaluateConstructParams {
                 anyhow::ensure!((1..=64).contains(&k), "top_k must be in 1..=64 (got {k})");
                 Ok(k)
             }
-            None => Ok(8),
+            None => Ok(pvault_audit::ConstructAuditDefaults::MCP_TOP_K),
         }
     }
 
-    /// Determines whether `ConstructAuditReportDto::epistasis` (`ColumnEpistasisReport`) should be populated.
+    /// Determines whether `ConstructAuditReportDto::epistasis` (`ColumnEpistasisReport`) should be populated
+    /// using the canonical Stage 0 [`pvault_audit::ConstructAuditDefaults`] SSOT (`INV-PR2-DEFAULTS-SSOT-1`).
     #[must_use]
     pub fn resolve_include_epistasis(&self, fasta_or_seq: &str) -> bool {
         let has_batch_or_dms = self.construct_seqs.as_ref().is_some_and(|v| !v.is_empty())
             || self.scan_mutagenesis_span.is_some();
-        self.include_epistasis
-            || self.max_active_cols.is_some()
-            || (fasta_or_seq.is_empty() && !has_batch_or_dms)
+        let has_cluster_or_where = self.cluster_id.is_some()
+            || self
+                .family_name
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || self
+                .where_clause
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+        let target = pvault_audit::AuditTargetKind::classify(
+            !fasta_or_seq.trim().is_empty(),
+            has_batch_or_dms,
+            has_cluster_or_where,
+        );
+        pvault_audit::ConstructAuditDefaults::resolve_include_epistasis(
+            pvault_audit::EpistasisResolutionInput {
+                explicit_include_epistasis: self.include_epistasis,
+                target,
+                has_explicit_max_active_cols: self.max_active_cols.is_some(),
+            },
+        )
     }
 }
 
@@ -779,7 +837,6 @@ impl EvaluateConstructParams {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Measure3dGeometryParams {
     #[serde(default)]
-    #[cfg_attr(feature = "schema", schemars(description = "Vault."))]
     pub vault: Option<String>,
     #[serde(default)]
     #[cfg_attr(feature = "schema", schemars(description = "seq_id (or accession)."))]
@@ -793,11 +850,12 @@ pub struct Measure3dGeometryParams {
     #[serde(default)]
     #[cfg_attr(
         feature = "schema",
-        schemars(description = "Constellation (Cβ–Cβ Å, ':ca').")
+        schemars(
+            description = "3D catalytic triad/site pattern in Cβ–Cβ Å (append ':ca' for Cα–Cα, e.g. 'H-D-S:4.5,6.0')."
+        )
     )]
     pub constellation: Option<String>,
     #[serde(default)]
-    #[cfg_attr(feature = "schema", schemars(description = "Export PDB."))]
     pub export_pdb: bool,
     #[serde(default)]
     #[cfg_attr(feature = "schema", schemars(description = "PDB path."))]
@@ -872,7 +930,12 @@ pub struct MaterializeMsaParams {
     )]
     pub handle_id_or_cluster_id: Option<String>,
     #[serde(default)]
-    #[cfg_attr(feature = "schema", schemars(description = "FASTA for bundle."))]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(
+            description = "Multi-chain FASTA or ':'-separated sequences for ColabFold multimer MSA bundle synthesis."
+        )
+    )]
     pub fasta_query: Option<String>,
     #[serde(default)]
     #[cfg_attr(feature = "schema", schemars(description = "Path (.a3m/.tar.gz)."))]
@@ -883,20 +946,24 @@ pub struct MaterializeMsaParams {
     #[serde(rename = "where", default)]
     #[cfg_attr(
         feature = "schema",
-        schemars(description = "WHERE (pct_id/cov to cluster centroid).")
+        schemars(
+            description = "Optional SQL-like metadata filter expression or prior @h_xxxx result handle (pct_id/cov to cluster centroid)."
+        )
     )]
     pub where_clause: Option<String>,
     #[serde(default)]
     #[cfg_attr(feature = "schema", schemars(description = "0-based col."))]
     pub col_start: Option<u16>,
     #[serde(default)]
-    #[cfg_attr(feature = "schema", schemars(description = "Col count."))]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(description = "Number of aligned columns to slice from col_start.")
+    )]
     pub col_count: Option<u16>,
     #[serde(default)]
     #[cfg_attr(feature = "schema", schemars(description = "Projected query."))]
     pub query_seq: Option<String>,
     #[serde(default)]
-    #[cfg_attr(feature = "schema", schemars(description = "Header."))]
     pub header_format: McpHeaderFormat,
     #[serde(default)]
     #[cfg_attr(
@@ -905,7 +972,12 @@ pub struct MaterializeMsaParams {
     )]
     pub subsampling: Option<String>,
     #[serde(default)]
-    #[cfg_attr(feature = "schema", schemars(description = "SDP e.g. '42=C,88=H'."))]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(
+            description = "Specificity-determining position constraints (1-based centroid col=AA, comma-separated, e.g. '42=C,88=H')."
+        )
+    )]
     pub sdp_rules: Option<String>,
     #[serde(default)]
     #[cfg_attr(feature = "schema", schemars(schema_with = "schema_msa_mode"))]
@@ -989,7 +1061,7 @@ fn schema_comp_bias(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
     schemars::json_schema!({
         "type": "string",
         "enum": ["local_sliding_window", "none"],
-        "description": "Bias."
+        "description": "Composition-bias correction for 1D homolog alignment ('local_sliding_window' default, or 'none')."
     })
 }
 
@@ -997,8 +1069,7 @@ fn schema_comp_bias(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
 fn schema_tree_algorithm(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
     schemars::json_schema!({
         "type": "string",
-        "enum": ["nj", "upgma"],
-        "description": "Tree algo."
+        "enum": ["nj", "upgma"]
     })
 }
 
@@ -1006,8 +1077,7 @@ fn schema_tree_algorithm(_gen: &mut schemars::SchemaGenerator) -> schemars::Sche
 fn schema_asr_model(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
     schemars::json_schema!({
         "type": "string",
-        "enum": ["lg", "wag", "jukes-cantor"],
-        "description": "ASR."
+        "enum": ["lg", "wag", "jukes-cantor"]
     })
 }
 
@@ -1015,8 +1085,7 @@ fn schema_asr_model(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
 fn schema_msa_mode(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
     schemars::json_schema!({
         "type": "string",
-        "enum": ["all", "unpaired", "paired"],
-        "description": "MSA mode."
+        "enum": ["all", "unpaired", "paired"]
     })
 }
 
@@ -1024,8 +1093,7 @@ fn schema_msa_mode(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
 fn schema_pairing_strategy(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
     schemars::json_schema!({
         "type": "string",
-        "enum": ["greedy", "best", "operon"],
-        "description": "Pairing."
+        "enum": ["greedy", "best", "operon"]
     })
 }
 
@@ -1033,8 +1101,7 @@ fn schema_pairing_strategy(_gen: &mut schemars::SchemaGenerator) -> schemars::Sc
 fn schema_compartment_intent(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
     schemars::json_schema!({
         "type": "string",
-        "enum": ["cytosolic", "secreted", "membrane"],
-        "description": "Compartment."
+        "enum": ["cytosolic", "secreted", "membrane"]
     })
 }
 
@@ -1042,8 +1109,7 @@ fn schema_compartment_intent(_gen: &mut schemars::SchemaGenerator) -> schemars::
 fn schema_expression_host(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
     schemars::json_schema!({
         "type": "string",
-        "enum": ["auto", "e_coli", "mammalian", "insect", "yeast"],
-        "description": "Host."
+        "enum": ["auto", "e_coli", "mammalian", "insect", "yeast"]
     })
 }
 
@@ -1051,8 +1117,7 @@ fn schema_expression_host(_gen: &mut schemars::SchemaGenerator) -> schemars::Sch
 fn schema_audit_detail(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
     schemars::json_schema!({
         "type": "string",
-        "enum": ["summary", "standard", "full"],
-        "description": "Detail."
+        "enum": ["summary", "standard", "full"]
     })
 }
 

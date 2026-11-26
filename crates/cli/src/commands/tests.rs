@@ -94,11 +94,12 @@ fn default_audit_args(vault: PathBuf) -> crate::AuditArgs {
         pairing: crate::CliPairingStrategy::Greedy,
         batch_fasta: None,
         dms_window: None,
-        max_active_cols: 48,
+        max_active_cols: None,
         top_k: 8,
+        include_epistasis: None,
         include_rescue: true,
         detail: crate::CliAuditDetail::Standard,
-        include_curves: false,
+        include_curves: None,
         output: None,
         json: true,
     }
@@ -156,7 +157,7 @@ fn cmd_audit_propagates_max_active_cols_and_validates_bounds() {
     let (_tmp, vault_path) = write_test_cli_vault();
     let mut args = default_audit_args(vault_path);
     args.cluster_id = Some(0);
-    args.max_active_cols = 3;
+    args.max_active_cols = Some(3);
     let (_cid, _rep, val) =
         build_cli_audit_report_and_json(&args, None, None).expect("cluster audit");
     assert!(
@@ -171,7 +172,7 @@ fn cmd_audit_propagates_max_active_cols_and_validates_bounds() {
         "expected active_columns <= 3, got {active_cols}"
     );
 
-    args.max_active_cols = 1;
+    args.max_active_cols = Some(1);
     let err = build_cli_audit_report_and_json(&args, None, None)
         .expect_err("max_active_cols=1 must fail");
     assert!(err.to_string().contains("--max-active-cols"));
@@ -378,5 +379,85 @@ fn cmd_audit_host_flag_sets_dto_host_and_formats_non_default_header() {
     assert!(
         !auto_rendered.contains("| Host:"),
         "Default auto host should not clutter CLI header: {auto_rendered}"
+    );
+}
+
+#[test]
+fn pr2_cli_syn5_empty_json_vault_sanitization_and_defaults_parity() {
+    let (_tmp, vault_path) = write_test_cli_vault();
+
+    // 1. SYN-5: explicit empty or whitespace --construct-seq yields structured JSON EMPTY_SEQUENCE
+    //    and sanitized vault basename (never leaks host directory path or .pvault extension).
+    for empty_input in ["", "   \n\t  "] {
+        let mut args = default_audit_args(vault_path.clone());
+        args.construct_seq = Some(empty_input.to_owned());
+        let (_cid, rep, val) =
+            build_cli_audit_report_and_json(&args, None, None).expect("SYN-5 structured report");
+        assert_eq!(
+            rep.status,
+            pvault_core::biophysics::ConstructPreFlightStatus::Error
+        );
+        assert_eq!(val["status"].as_str(), Some("error"));
+        assert_eq!(val["issues"][0]["code"].as_str(), Some("EMPTY_SEQUENCE"));
+        let vlabel = val["vault"].as_str().expect("sanitized vault string");
+        assert!(!vlabel.contains('/') && !vlabel.contains('\\') && !vlabel.ends_with(".pvault"));
+    }
+
+    // 2. Sequence audit defaults include_epistasis = false; --include-epistasis enables it;
+    //    cluster-only defaults true and --include-epistasis=false disables it.
+    let mut seq_default = default_audit_args(vault_path.clone());
+    seq_default.construct_seq = Some("MKVLWALLVTFLAGACDEFGHIKL".to_owned());
+    let (_, rep_no_epi, _) =
+        build_cli_audit_report_and_json(&seq_default, None, None).expect("seq default");
+    assert!(
+        rep_no_epi.chains[0].epistasis.is_none(),
+        "CLI sequence audit must default include_epistasis=false"
+    );
+    seq_default.include_epistasis = Some(true);
+    let (_, rep_with_epi, _) =
+        build_cli_audit_report_and_json(&seq_default, None, None).expect("seq opt-in epistasis");
+    assert!(
+        rep_with_epi.chains[0].epistasis.is_some(),
+        "CLI --include-epistasis must populate chains[0].epistasis"
+    );
+
+    let mut cluster_off = default_audit_args(vault_path.clone());
+    cluster_off.cluster_id = Some(0);
+    cluster_off.include_epistasis = Some(false);
+    let (_, rep_c_off, _) =
+        build_cli_audit_report_and_json(&cluster_off, None, None).expect("cluster opt-out");
+    assert!(
+        rep_c_off.chains[0].epistasis.is_none(),
+        "CLI --include-epistasis=false must override cluster-only default"
+    );
+
+    // 3. include_curves default parity across Standard vs Full + explicit --include-curves=false
+    let mut std_args = default_audit_args(vault_path.clone());
+    std_args.construct_seq = Some("MKVLWALLVTFLAGACDEFGHIKL".to_owned());
+    let (_, rep_std, _) =
+        build_cli_audit_report_and_json(&std_args, None, None).expect("std curves");
+    assert!(
+        rep_std.chains[0]
+            .buffer_audit
+            .as_ref()
+            .is_some_and(|b| b.charge_curve_ph55_95.is_none())
+    );
+    std_args.detail = crate::CliAuditDetail::Full;
+    let (_, rep_full, _) =
+        build_cli_audit_report_and_json(&std_args, None, None).expect("full curves");
+    assert!(
+        rep_full.chains[0]
+            .buffer_audit
+            .as_ref()
+            .is_some_and(|b| b.charge_curve_ph55_95.is_some())
+    );
+    std_args.include_curves = Some(false);
+    let (_, rep_full_off, _) =
+        build_cli_audit_report_and_json(&std_args, None, None).expect("full curves off");
+    assert!(
+        rep_full_off.chains[0]
+            .buffer_audit
+            .as_ref()
+            .is_some_and(|b| b.charge_curve_ph55_95.is_none())
     );
 }

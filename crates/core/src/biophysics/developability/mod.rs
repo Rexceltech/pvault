@@ -369,6 +369,86 @@ impl ConstructDiagnosticCategory {
     }
 }
 
+/// Closed 1-byte classifier of engineered tag protease family for [`CleavageMechanism`]
+/// (`RW-1`, `RW-8`, `size_of::<Option<EngineeredProteaseKind>>() == 1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum EngineeredProteaseKind {
+    Tev = 1,
+    Hrv3c = 2,
+    Thrombin = 3,
+    FactorXa = 4,
+    Enterokinase = 5,
+    Welqut = 6,
+    Ulp1Sumo = 7,
+    SortaseA = 8,
+    Other = 9,
+}
+
+const _: () = assert!(core::mem::size_of::<EngineeredProteaseKind>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<EngineeredProteaseKind>>() == 1);
+
+impl EngineeredProteaseKind {
+    /// Classifies a canonical protease display label (including chained labels such as
+    /// `"Ulp1 (SUMO GG↓X) -> TEV (ENLYFQ↓X)"`, returning the terminal active protease).
+    #[must_use]
+    pub fn from_protease_label(label: &str) -> Self {
+        let terminal = label.rsplit("->").next().unwrap_or(label).trim();
+        let lower = terminal.to_ascii_lowercase();
+        if lower.starts_with("tev") {
+            Self::Tev
+        } else if lower.starts_with("hrv-3c") || lower.starts_with("hrv3c") {
+            Self::Hrv3c
+        } else if lower.starts_with("thrombin") {
+            Self::Thrombin
+        } else if lower.starts_with("factor xa") {
+            Self::FactorXa
+        } else if lower.starts_with("enterokinase") {
+            Self::Enterokinase
+        } else if lower.starts_with("welqut") {
+            Self::Welqut
+        } else if lower.starts_with("ulp1") || lower.starts_with("senp") || lower.contains("sumo") {
+            Self::Ulp1Sumo
+        } else if lower.starts_with("sortase") {
+            Self::SortaseA
+        } else {
+            Self::Other
+        }
+    }
+}
+
+/// Closed authoritative N-terminal cleavage origin produced in Stage 1 and consumed exhaustively
+/// in Stage 4 diagnostics (`RW-1`, `RW-8`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CleavageMechanism {
+    /// No N-terminal cleavage event (uncleaved native or uninitiated construct).
+    #[default]
+    None,
+    /// Host secretory Signal Peptidase I cleavage.
+    EndogenousSignalPeptidase,
+    /// Engineered recombinant tag protease (`p1_prime_blocked == true` indicates `P1' == Pro`
+    /// steric blockade with `cleavage_pos == None` and covalently retained tag).
+    EngineeredTagProtease {
+        protease: EngineeredProteaseKind,
+        p1_prime_blocked: bool,
+    },
+}
+
+const _: () = assert!(core::mem::size_of::<CleavageMechanism>() <= 4);
+
+impl CleavageMechanism {
+    /// Returns `true` iff no N-terminal cleavage or blocked engineered protease occurred.
+    #[inline]
+    #[must_use]
+    pub const fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+}
+
 /// Pre-cleavage (tagged/expressed) vs. post-cleavage (mature) biophysical and N-degron dual audit.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -379,6 +459,9 @@ pub struct CleavageMatureProfileDto {
     pub blocked_protease_sites: Vec<BlockedProteaseSiteDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protease_site: Option<String>,
+    /// Closed authoritative N-terminal cleavage mechanism (`RW-1`, `RW-8`).
+    #[serde(default, skip_serializing_if = "CleavageMechanism::is_none")]
+    pub n_cleavage_mechanism: CleavageMechanism,
     /// Site-specific N-terminal protease detected on a bare tag-only expression cassette whose
     /// downstream sequence is `< MIN_MATURE_CORE_LEN` (`12 aa`, `P1-9`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -421,6 +504,7 @@ impl CleavageMatureProfileDto {
         self.detected_tags.is_empty()
             && self.blocked_protease_sites.is_empty()
             && self.protease_site.is_none()
+            && self.n_cleavage_mechanism.is_none()
             && self.bare_cassette_protease_site.is_none()
             && self.cleavage_pos.is_none()
             && self.c_cleavage_pos.is_none()
@@ -526,9 +610,20 @@ pub fn evaluate_cleavage_and_mature_profile_with_sp(
     evaluate_cleavage_and_mature_profile_with_sp_and_masked_cys(polypeptide, intent, sp_override, 0)
 }
 
-/// Verified `.pdom`-backed N-terminal large solubility fusion tag (`SUMO`, `MBP`, or `GST`)
-/// paired with its canonical downstream site-specific protease cleavage cut
-/// (`INV-D3-LARGE-FUSION-TAG-AND-CTAG-GUARD-5`).
+/// Closed cleavage status of a detected N-terminal large fusion tag (`RW-1`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum LargeFusionCleavageStatus {
+    /// Active site-specific protease cut at `LargeFusionTagHit::scissile_cut`.
+    #[default]
+    Cleavable,
+    /// Sterically blocked (`P1' == Pro`) cleavage site (e.g., SUMO `GG|P`): tag remains
+    /// covalently attached (`mature_start` unchanged) and emits `BLOCKED_PROTEASE_CLEAVAGE_SITE`.
+    BlockedProP1Prime { motif_span: ConstructSpan1 },
+}
+
+/// Verified `.pdom`- or built-in-backed N-terminal large solubility fusion tag (`SUMO`, `MBP`, or
+/// `GST`) paired with its canonical downstream site-specific protease cleavage status
+/// (`INV-D3-LARGE-FUSION-TAG-AND-CTAG-GUARD-5`, `RW-1`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct LargeFusionTagHit {
     /// Closed tag kind (e.g., `TerminalTagKind::Sumo`, `TerminalTagKind::Mbp`, `TerminalTagKind::Gst`).
@@ -537,10 +632,24 @@ pub struct LargeFusionTagHit {
     pub tag_span: ConstructSpan1,
     /// Canonical protease display label (e.g., `"Ulp1 (SUMO GG↓X)"`, `"TEV (ENLYFQ↓X)"`).
     pub protease_label: &'static str,
-    /// `0`-based scissile bond index (`residues[..scissile_cut]` is cleaved off; `residues[scissile_cut..]` is mature cargo).
+    /// `0`-based scissile bond index (`residues[..scissile_cut]` is cleaved off when `Cleavable`).
     pub scissile_cut: usize,
     /// `0`-based exclusive end of the recognition motif (including `P1'`/`P2'` scars such as `G`/`S`/`GP`/`GS`).
     pub motif_recognition_end: usize,
+    /// Explicit cleavable vs. `P1' == Pro` sterically blocked status (`RW-1`).
+    pub cleavage_status: LargeFusionCleavageStatus,
+}
+
+impl LargeFusionTagHit {
+    /// Returns `true` iff this fusion tag's protease site is sterically blocked by `P1' == Pro`.
+    #[inline]
+    #[must_use]
+    pub const fn is_blocked(self) -> bool {
+        matches!(
+            self.cleavage_status,
+            LargeFusionCleavageStatus::BlockedProP1Prime { .. }
+        )
+    }
 }
 
 /// Clamp/retraction policy applied strictly to **predicted** (`SignalPeptideOverride::Predicted`)
@@ -671,31 +780,46 @@ impl CleavageEvalOptions {
             ExtremeCTagPolicy::Detect
         };
         let cropped_len = crop_e0.saturating_sub(crop_s0);
+        let shift = u16::try_from(crop_s0).unwrap_or(u16::MAX);
+        let cropped_len_u16 = u16::try_from(cropped_len).unwrap_or(u16::MAX);
         let large_n_fusion_tag = self.large_n_fusion_tag.and_then(|hit| {
-            (crop_s0 < hit.scissile_cut && hit.scissile_cut < crop_e0).then(|| {
-                let rebased_s1 = hit
-                    .tag_span
-                    .start_1based()
-                    .saturating_sub(u16::try_from(crop_s0).unwrap_or(u16::MAX))
-                    .max(1);
-                let rebased_e1 = hit
-                    .tag_span
-                    .end_1based()
-                    .saturating_sub(u16::try_from(crop_s0).unwrap_or(u16::MAX))
-                    .min(u16::try_from(cropped_len).unwrap_or(u16::MAX))
-                    .max(rebased_s1);
-                let tag_span =
-                    ConstructSpan1::from_raw_1based(rebased_s1, rebased_e1).unwrap_or(hit.tag_span);
-                LargeFusionTagHit {
-                    kind: hit.kind,
-                    tag_span,
-                    protease_label: hit.protease_label,
-                    scissile_cut: hit.scissile_cut - crop_s0,
-                    motif_recognition_end: hit
-                        .motif_recognition_end
-                        .saturating_sub(crop_s0)
-                        .min(cropped_len),
+            let rebased_status = match hit.cleavage_status {
+                LargeFusionCleavageStatus::Cleavable => (crop_s0 < hit.scissile_cut
+                    && hit.scissile_cut < crop_e0)
+                    .then_some(LargeFusionCleavageStatus::Cleavable)?,
+                LargeFusionCleavageStatus::BlockedProP1Prime { motif_span } => {
+                    let ms0 = usize::from(motif_span.start_1based().saturating_sub(1));
+                    let p1_prime_idx0 = usize::from(motif_span.end_1based());
+                    if crop_s0 > ms0 || p1_prime_idx0 >= crop_e0 {
+                        return None;
+                    }
+                    let rebased_ms1 = motif_span.start_1based().saturating_sub(shift);
+                    let rebased_me1 = motif_span.end_1based().saturating_sub(shift);
+                    let rebased_motif = ConstructSpan1::from_raw_1based(rebased_ms1, rebased_me1)?;
+                    LargeFusionCleavageStatus::BlockedProP1Prime {
+                        motif_span: rebased_motif,
+                    }
                 }
+            };
+            let rebased_s1 = hit.tag_span.start_1based().saturating_sub(shift).max(1);
+            let rebased_e1 = hit
+                .tag_span
+                .end_1based()
+                .saturating_sub(shift)
+                .min(cropped_len_u16)
+                .max(rebased_s1);
+            let tag_span =
+                ConstructSpan1::from_raw_1based(rebased_s1, rebased_e1).unwrap_or(hit.tag_span);
+            Some(LargeFusionTagHit {
+                kind: hit.kind,
+                tag_span,
+                protease_label: hit.protease_label,
+                scissile_cut: hit.scissile_cut.saturating_sub(crop_s0),
+                motif_recognition_end: hit
+                    .motif_recognition_end
+                    .saturating_sub(crop_s0)
+                    .min(cropped_len),
+                cleavage_status: rebased_status,
             })
         });
         Self {
@@ -737,6 +861,7 @@ struct ResolvedCleavageBounds {
     detected_tags: Vec<DetectedTerminalTagDto>,
     blocked_protease_sites: Vec<BlockedProteaseSiteDto>,
     protease_site: Option<String>,
+    n_cleavage_mechanism: CleavageMechanism,
     bare_cassette_protease_site: Option<String>,
     cleavage_pos_1based: Option<u16>,
     c_cleavage_pos_1based: Option<u16>,
@@ -797,9 +922,33 @@ fn insert_localized_sp_tag(
     }
 }
 
+fn insert_n_term_large_fusion_tag_if_absent(
+    detected_tags: &mut Vec<DetectedTerminalTagDto>,
+    hit: LargeFusionTagHit,
+) {
+    if !detected_tags
+        .iter()
+        .any(|t| t.terminus == TagTerminus::NTerm && t.kind == hit.kind)
+    {
+        let insert_idx = detected_tags
+            .iter()
+            .take_while(|t| t.terminus == TagTerminus::NTerm)
+            .count();
+        detected_tags.insert(
+            insert_idx,
+            DetectedTerminalTagDto {
+                kind: hit.kind,
+                terminus: TagTerminus::NTerm,
+                span: hit.tag_span,
+            },
+        );
+    }
+}
+
 fn collect_blocked_protease_sites(
     n_protease: super::cassette::ProteaseSiteStatus,
     c_protease: super::cassette::ProteaseSiteStatus,
+    blocked_large_n_fusion: Option<(&'static str, ConstructSpan1)>,
     cleavage_pos_1based: Option<u16>,
 ) -> Vec<BlockedProteaseSiteDto> {
     let mut blocked_protease_sites = Vec::new();
@@ -815,6 +964,22 @@ fn collect_blocked_protease_sites(
             });
         }
     }
+    if let Some((label, motif_span)) = blocked_large_n_fusion {
+        let superseded = cleavage_pos_1based
+            .is_some_and(|cut| usize::from(cut) > usize::from(motif_span.end_1based()));
+        if !superseded
+            && !blocked_protease_sites
+                .iter()
+                .any(|s| s.terminus == TagTerminus::NTerm && s.motif_span == motif_span)
+        {
+            blocked_protease_sites.push(BlockedProteaseSiteDto {
+                label: label.to_owned(),
+                terminus: TagTerminus::NTerm,
+                motif_span,
+                p1_prime: crate::types::Residue::P,
+            });
+        }
+    }
     if let Some((label, motif_span, p1_prime)) = c_protease.blocked() {
         blocked_protease_sites.push(BlockedProteaseSiteDto {
             label: label.to_owned(),
@@ -824,6 +989,51 @@ fn collect_blocked_protease_sites(
         });
     }
     blocked_protease_sites
+}
+
+struct NTermCleavageState {
+    mature_start: usize,
+    cleavage_pos_1based: Option<u16>,
+    n_prot_label: Option<&'static str>,
+    n_cleavage_mechanism: CleavageMechanism,
+    large_n_core_end: usize,
+    blocked_large_n_fusion: Option<(&'static str, ConstructSpan1)>,
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "seq_len is clamped to <= u16::MAX so all cleavage indices fit u16"
+)]
+fn apply_large_n_fusion_to_bounds(
+    seq_len: usize,
+    large_n_fusion_tag: Option<LargeFusionTagHit>,
+    detected_tags: &mut Vec<DetectedTerminalTagDto>,
+    state: &mut NTermCleavageState,
+) {
+    let Some(hit) = large_n_fusion_tag else {
+        return;
+    };
+    if hit.scissile_cut == 0 || seq_len.saturating_sub(hit.scissile_cut) < MIN_MATURE_CORE_LEN {
+        return;
+    }
+    insert_n_term_large_fusion_tag_if_absent(detected_tags, hit);
+    match hit.cleavage_status {
+        LargeFusionCleavageStatus::Cleavable => {
+            if hit.scissile_cut >= state.mature_start {
+                state.mature_start = hit.scissile_cut;
+                state.cleavage_pos_1based = Some(hit.scissile_cut as u16);
+                state.n_prot_label = Some(hit.protease_label);
+                state.n_cleavage_mechanism = CleavageMechanism::EngineeredTagProtease {
+                    protease: EngineeredProteaseKind::from_protease_label(hit.protease_label),
+                    p1_prime_blocked: false,
+                };
+            }
+            state.large_n_core_end = hit.motif_recognition_end.min(seq_len);
+        }
+        LargeFusionCleavageStatus::BlockedProP1Prime { motif_span } => {
+            state.blocked_large_n_fusion = Some((hit.protease_label, motif_span));
+        }
+    }
 }
 
 #[expect(
@@ -839,54 +1049,43 @@ fn resolve_cleavage_and_core_bounds(
     let mut detected_tags = cassette.detected_tags;
     let native_secreted_sp = insert_localized_sp_tag(&mut detected_tags, secreted_localized_sp);
 
-    let (mut mature_start, mut cleavage_pos_1based, mut n_prot_label) =
+    let (mature_start, cleavage_pos_1based, n_prot_label, n_cleavage_mechanism) =
         match (cassette.n_protease.cleavable(), native_secreted_sp) {
             (Some(np), sp_opt) if sp_opt.is_none_or(|sp| np.scissile_cut >= usize::from(sp)) => (
                 np.scissile_cut,
                 Some(np.scissile_cut as u16),
                 Some(np.label),
+                CleavageMechanism::EngineeredTagProtease {
+                    protease: EngineeredProteaseKind::from_protease_label(np.label),
+                    p1_prime_blocked: false,
+                },
             ),
             (_, Some(sp_end)) => (
                 usize::from(sp_end),
                 Some(sp_end),
                 Some("Signal peptidase I"),
+                CleavageMechanism::EndogenousSignalPeptidase,
             ),
-            _ => (0usize, None, None),
+            _ => (0usize, None, None, CleavageMechanism::None),
         };
-
-    let mut large_n_core_end = 0usize;
-    if let Some(hit) = large_n_fusion_tag
-        && hit.scissile_cut > 0
-        && seq_len.saturating_sub(hit.scissile_cut) >= MIN_MATURE_CORE_LEN
-    {
-        if !detected_tags
-            .iter()
-            .any(|t| t.terminus == TagTerminus::NTerm && t.kind == hit.kind)
-        {
-            let insert_idx = detected_tags
-                .iter()
-                .take_while(|t| t.terminus == TagTerminus::NTerm)
-                .count();
-            detected_tags.insert(
-                insert_idx,
-                DetectedTerminalTagDto {
-                    kind: hit.kind,
-                    terminus: TagTerminus::NTerm,
-                    span: hit.tag_span,
-                },
-            );
-        }
-        if hit.scissile_cut >= mature_start {
-            mature_start = hit.scissile_cut;
-            cleavage_pos_1based = Some(hit.scissile_cut as u16);
-            n_prot_label = Some(hit.protease_label);
-        }
-        large_n_core_end = hit.motif_recognition_end.min(seq_len);
-    }
+    let mut n_state = NTermCleavageState {
+        mature_start,
+        cleavage_pos_1based,
+        n_prot_label,
+        n_cleavage_mechanism,
+        large_n_core_end: 0,
+        blocked_large_n_fusion: None,
+    };
+    apply_large_n_fusion_to_bounds(
+        seq_len,
+        large_n_fusion_tag,
+        &mut detected_tags,
+        &mut n_state,
+    );
 
     let (mature_end, c_cleavage_pos_1based, c_prot_label) = if let Some(cp) =
         cassette.c_protease.cleavable()
-        && cp.scissile_cut >= mature_start + MIN_MATURE_CORE_LEN
+        && cp.scissile_cut >= n_state.mature_start + MIN_MATURE_CORE_LEN
         && cp.scissile_cut < seq_len
     {
         (
@@ -900,10 +1099,21 @@ fn resolve_cleavage_and_core_bounds(
     let blocked_protease_sites = collect_blocked_protease_sites(
         cassette.n_protease,
         cassette.c_protease,
-        cleavage_pos_1based,
+        n_state.blocked_large_n_fusion,
+        n_state.cleavage_pos_1based,
     );
+    if n_state.n_cleavage_mechanism.is_none()
+        && let Some(first_n_blocked) = blocked_protease_sites
+            .iter()
+            .find(|s| s.terminus == TagTerminus::NTerm)
+    {
+        n_state.n_cleavage_mechanism = CleavageMechanism::EngineeredTagProtease {
+            protease: EngineeredProteaseKind::from_protease_label(&first_n_blocked.label),
+            p1_prime_blocked: true,
+        };
+    }
 
-    let protease_site = format_combined_protease_site(n_prot_label, c_prot_label);
+    let protease_site = format_combined_protease_site(n_state.n_prot_label, c_prot_label);
     let bare_cassette_protease_site = if protease_site.is_none() {
         cassette.bare_cassette_protease_site.map(str::to_owned)
     } else {
@@ -911,12 +1121,12 @@ fn resolve_cleavage_and_core_bounds(
     };
     let mut core_s0 = cassette
         .n_synthetic_end
-        .max(mature_start)
-        .max(large_n_core_end);
+        .max(n_state.mature_start)
+        .max(n_state.large_n_core_end);
     let mut core_e0 = cassette.c_synthetic_start.min(mature_end);
-    let min_core = MIN_MATURE_CORE_LEN.min(mature_end.saturating_sub(mature_start));
+    let min_core = MIN_MATURE_CORE_LEN.min(mature_end.saturating_sub(n_state.mature_start));
     if core_e0.saturating_sub(core_s0) < min_core {
-        core_s0 = mature_start;
+        core_s0 = n_state.mature_start;
         core_e0 = mature_end;
     }
 
@@ -924,10 +1134,11 @@ fn resolve_cleavage_and_core_bounds(
         detected_tags,
         blocked_protease_sites,
         protease_site,
+        n_cleavage_mechanism: n_state.n_cleavage_mechanism,
         bare_cassette_protease_site,
-        cleavage_pos_1based,
+        cleavage_pos_1based: n_state.cleavage_pos_1based,
         c_cleavage_pos_1based,
-        mature_start,
+        mature_start: n_state.mature_start,
         mature_end,
         core_s0,
         core_e0,
@@ -978,11 +1189,14 @@ pub fn evaluate_cleavage_and_mature_profile_with_options(
     } else {
         LocalizedSignalPeptide::Absent
     };
+    let effective_large_n_fusion = options.large_n_fusion_tag.or_else(|| {
+        super::fusion_tags::detect_blocked_builtin_sumo_site(clamped_poly, options.sp_override)
+    });
     let bounds = resolve_cleavage_and_core_bounds(
         seq_len,
         cassette,
         secreted_localized_sp,
-        options.large_n_fusion_tag,
+        effective_large_n_fusion,
     );
 
     let expressed_comp = AaComposition::from_residues(slice);
@@ -1001,6 +1215,7 @@ pub fn evaluate_cleavage_and_mature_profile_with_options(
         detected_tags: bounds.detected_tags,
         blocked_protease_sites: bounds.blocked_protease_sites,
         protease_site: bounds.protease_site,
+        n_cleavage_mechanism: bounds.n_cleavage_mechanism,
         bare_cassette_protease_site: bounds.bare_cassette_protease_site,
         cleavage_pos: bounds.cleavage_pos_1based.and_then(ConstructPos1::new),
         c_cleavage_pos: bounds.c_cleavage_pos_1based.and_then(ConstructPos1::new),

@@ -18,7 +18,7 @@ use super::cassette::{
     scan_terminal_engineering_cassettes, scan_terminal_tag_only_bounds,
 };
 use super::composition::{SignalPeptideOverride, resolve_signal_peptide_residues};
-use super::developability::LargeFusionTagHit;
+use super::developability::{LargeFusionCleavageStatus, LargeFusionTagHit};
 use crate::blosum::BLOSUM62_SCORES;
 use crate::types::{ConstructSpan1, PolypeptideSlice, Residue};
 use serde::{Deserialize, Serialize};
@@ -168,6 +168,7 @@ impl BuiltInFusionTagHit {
                 protease_label: self.protease_label,
                 scissile_cut: self.scissile_cut_0based,
                 motif_recognition_end: self.motif_recognition_end_0based,
+                cleavage_status: LargeFusionCleavageStatus::Cleavable,
             }),
             FusionTagTerminus::CTerm => None,
         }
@@ -1123,6 +1124,123 @@ pub fn detect_builtin_fusion_tag(
     evaluate_terminus_candidates(index, residues, anchors, FusionTagTerminus::NTerm).or_else(|| {
         evaluate_terminus_candidates(index, residues, anchors, FusionTagTerminus::CTerm)
     })
+}
+
+/// Scans `expected_gg_end ± 4` for a sterically blocked SUMO/Ulp1 `[QET][ITVA]GG|P` site,
+/// matching [`find_ulp1_sumo_cut`]'s alignment-offset tolerance window (`RW-1`).
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "residues.len() is clamped to <= u16::MAX so 1-based motif coordinates fit u16"
+)]
+fn find_blocked_ulp1_sumo_site(
+    residues: &[Residue],
+    tag_end_0based: usize,
+    ref_len: usize,
+    ref_end_0based: usize,
+) -> Option<(usize, ConstructSpan1)> {
+    let seq_len = residues.len();
+    let expected_gg_end = tag_end_0based.saturating_add(ref_len.saturating_sub(ref_end_0based));
+    let lo = expected_gg_end.saturating_sub(4).max(4);
+    let hi = expected_gg_end
+        .saturating_add(4)
+        .min(seq_len.saturating_sub(1));
+    for gg_end in lo..=hi {
+        if residues[gg_end - 2] == Residue::G
+            && residues[gg_end - 1] == Residue::G
+            && residues[gg_end] == Residue::P
+            && matches!(residues[gg_end - 4], Residue::Q | Residue::E | Residue::T)
+            && matches!(
+                residues[gg_end - 3],
+                Residue::I | Residue::T | Residue::V | Residue::A
+            )
+            && let Some(motif_span) =
+                ConstructSpan1::from_raw_1based((gg_end - 3) as u16, gg_end as u16)
+        {
+            return Some((gg_end, motif_span));
+        }
+    }
+    None
+}
+
+/// Vault-independent built-in detector for an N-terminal SUMO fusion tag whose canonical Ulp1
+/// `[QET][ITVA]GG↓X` cleavage site is sterically blocked by `P1' == Pro` (`GG|P`, `RW-1`),
+/// with no superseding downstream site-specific protease and `>= 30 aa` downstream cargo.
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Construct coordinates are clamped to <= u16::MAX before ConstructSpan1 construction"
+)]
+pub fn detect_blocked_builtin_sumo_site(
+    construct_slice: PolypeptideSlice<'_>,
+    sp_override: SignalPeptideOverride,
+) -> Option<LargeFusionTagHit> {
+    let raw_len = construct_slice.len().min(usize::from(u16::MAX));
+    if raw_len < MIN_DETECTABLE_SEQ_LEN {
+        return None;
+    }
+    let slice = construct_slice.subslice(0..raw_len)?;
+    let residues = slice.residues();
+    let anchors = compute_fusion_anchors(slice, sp_override);
+    let index = &*BUILTIN_FUSION_INDEX;
+    let candidates = collect_stage1_candidates(index, residues, anchors, FusionTagTerminus::NTerm);
+
+    let mut best: Option<(usize, u8, LargeFusionTagHit)> = None;
+    for cand in candidates {
+        let kind = index.ref_kinds[cand.ref_idx];
+        if kind != BuiltInFusionTagKind::Sumo {
+            continue;
+        }
+        let ref_seq = index.ref_slice(cand.ref_idx);
+        let query_sub = &residues[cand.subwin_start..cand.subwin_end];
+        let Some(aln) = align_banded_local_sw(ref_seq, query_sub, cand.d_sub) else {
+            continue;
+        };
+        let tag_start_0 = cand.subwin_start + aln.q_start_0based;
+        let tag_end_0 = cand.subwin_start + aln.q_end_0based;
+        if tag_start_0 > anchors.n_anchor_end + MAX_TERMINAL_OFFSET {
+            continue;
+        }
+        // Symmetry with `.pdom` path: if any cleavable Ulp1 or downstream protease supersedes
+        // the junction within `MAX_FUSION_LINKER_GAP`, do not report a blocked SUMO site.
+        if find_n_junction_protease(residues, kind, tag_end_0, ref_seq.len(), aln.ref_end_0based)
+            .is_some()
+        {
+            continue;
+        }
+        let Some((gg_end, motif_span)) =
+            find_blocked_ulp1_sumo_site(residues, tag_end_0, ref_seq.len(), aln.ref_end_0based)
+        else {
+            continue;
+        };
+        let c_excl = if anchors.c_anchor_start >= gg_end {
+            anchors.c_anchor_start
+        } else {
+            anchors.c_tag_only_start
+        };
+        if c_excl.saturating_sub(gg_end) < MIN_CARGO_AA {
+            continue;
+        }
+        let Some(tag_span) =
+            ConstructSpan1::from_raw_1based((tag_start_0 + 1) as u16, gg_end as u16)
+        else {
+            continue;
+        };
+        let ref_aligned_len = aln.ref_end_0based.saturating_sub(aln.ref_start_0based);
+        let hit = LargeFusionTagHit {
+            kind: TerminalTagKind::Sumo,
+            tag_span,
+            protease_label: "Ulp1 (SUMO GG↓X)",
+            scissile_cut: gg_end,
+            motif_recognition_end: gg_end,
+            cleavage_status: LargeFusionCleavageStatus::BlockedProP1Prime { motif_span },
+        };
+        if best.as_ref().is_none_or(|(prev_len, prev_id, _)| {
+            (ref_aligned_len, aln.identity_pct) > (*prev_len, *prev_id)
+        }) {
+            best = Some((ref_aligned_len, aln.identity_pct, hit));
+        }
+    }
+    best.map(|(_, _, hit)| hit)
 }
 
 #[cfg(test)]

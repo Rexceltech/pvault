@@ -611,37 +611,63 @@ impl LargeFusionTagKind {
     }
 }
 
-fn find_ulp1_sumo_cut(
+fn has_sumo_c_term_tail(residues: &[Residue], gg_start: usize) -> bool {
+    gg_start >= 2
+        && matches!(residues[gg_start - 2], Residue::Q | Residue::E | Residue::T)
+        && matches!(
+            residues[gg_start - 1],
+            Residue::I | Residue::T | Residue::V | Residue::A
+        )
+}
+
+enum Ulp1SumoSite {
+    Cleavable {
+        cut: usize,
+    },
+    BlockedProP1Prime {
+        cut: usize,
+        motif_span: ConstructSpan1,
+    },
+}
+
+/// Scans the SUMO C-terminal junction window for the first diglycine (`GG`) motif, halting
+/// immediately if `P1' == Pro` (`GG|P`, `RW-1`) so a sterically blocked SUMO site can never skip
+/// past `GG|P` to falsely match an internal downstream cargo `GG` (e.g., KRAS P-loop `GAGGVG`).
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "residues.len() is bounded by MAX_AUDIT_RESIDUES <= u16::MAX"
+)]
+fn find_ulp1_sumo_site(
     residues: &[Residue],
     dom_end_1b: usize,
     require_sumo_tail: bool,
-) -> Option<(usize, usize)> {
+) -> Option<Ulp1SumoSite> {
     let scan_start = dom_end_1b.saturating_sub(2);
     let scan_end = dom_end_1b.saturating_add(20).min(residues.len());
     for pos in scan_start..scan_end {
         if pos + 2 >= residues.len() {
             break;
         }
-        if residues[pos] != Residue::G
-            || residues[pos + 1] != Residue::G
-            || residues[pos + 2] == Residue::P
-        {
+        if residues[pos] != Residue::G || residues[pos + 1] != Residue::G {
             continue;
         }
-        if require_sumo_tail {
-            // Canonical SUMO C-terminal tail `[QET][ITVA]GG↓[^P]` (e.g., SMT3 `EQIGG`,
-            // SUMO1 `EQTGG`, SUMO2/3 `QQVGG`) strictly excluding native polyubiquitin `LRLRGG`.
-            if pos < 2
-                || !matches!(residues[pos - 2], Residue::Q | Residue::E | Residue::T)
-                || !matches!(
-                    residues[pos - 1],
-                    Residue::I | Residue::T | Residue::V | Residue::A
-                )
-            {
-                continue;
-            }
+        if require_sumo_tail && !has_sumo_c_term_tail(residues, pos) {
+            continue;
         }
-        return Some((pos + 2, pos + 2));
+        let gg_end = pos + 2;
+        if residues[pos + 2] == Residue::P {
+            let motif_start_1b = if has_sumo_c_term_tail(residues, pos) {
+                (pos - 2 + 1) as u16
+            } else {
+                (pos + 1) as u16
+            };
+            let motif_span = ConstructSpan1::from_raw_1based(motif_start_1b, gg_end as u16)?;
+            return Some(Ulp1SumoSite::BlockedProP1Prime {
+                cut: gg_end,
+                motif_span,
+            });
+        }
+        return Some(Ulp1SumoSite::Cleavable { cut: gg_end });
     }
     None
 }
@@ -688,6 +714,76 @@ fn has_non_tag_downstream_cargo(
     let extends_past_tag_cluster =
         tag_cover_end.is_some_and(|ce| seq_len.saturating_sub(ce) >= MIN_CARGO_AA);
     cover_has_downstream_domain || pdom_has_downstream_domain || extends_past_tag_cluster
+}
+
+fn resolve_large_fusion_cut_for_kind(
+    kind: LargeFusionTagKind,
+    residues: &[Residue],
+    tag_dom_end: usize,
+    tag_cover_end: Option<usize>,
+) -> Option<(
+    &'static str,
+    usize,
+    usize,
+    pvault_core::biophysics::LargeFusionCleavageStatus,
+)> {
+    use pvault_core::biophysics::LargeFusionCleavageStatus;
+    match kind {
+        LargeFusionTagKind::SumoRad60 | LargeFusionTagKind::SumoUbiquitinFold => {
+            let require_tail = kind == LargeFusionTagKind::SumoUbiquitinFold;
+            let sumo_site = find_ulp1_sumo_site(residues, tag_dom_end, require_tail);
+            if let Some(Ulp1SumoSite::Cleavable { cut }) = sumo_site {
+                return Some((
+                    "Ulp1 (SUMO GG↓X)",
+                    cut,
+                    cut,
+                    LargeFusionCleavageStatus::Cleavable,
+                ));
+            }
+            // Check downstream cleavable proteases across +32 aa BEFORE falling back to
+            // blocked SUMO GG|P so `His6-SUMO-P-TEV-KRAS` resolves cleanly.
+            let scan_end = tag_dom_end
+                .saturating_add(32)
+                .max(tag_cover_end.unwrap_or(0).saturating_add(32));
+            if let Some(h) =
+                find_downstream_protease_cut(residues, tag_dom_end, scan_end, tag_dom_end)
+            {
+                return Some((
+                    h.label,
+                    h.scissile_cut,
+                    h.motif_recognition_end,
+                    LargeFusionCleavageStatus::Cleavable,
+                ));
+            }
+            match sumo_site {
+                Some(Ulp1SumoSite::BlockedProP1Prime { cut, motif_span }) => Some((
+                    "Ulp1 (SUMO GG↓X)",
+                    cut,
+                    cut,
+                    LargeFusionCleavageStatus::BlockedProP1Prime { motif_span },
+                )),
+                _ => None,
+            }
+        }
+        LargeFusionTagKind::Mbp | LargeFusionTagKind::Gst => {
+            let max_after_dom = if kind == LargeFusionTagKind::Mbp {
+                115
+            } else {
+                85
+            };
+            let scan_end = tag_dom_end
+                .saturating_add(max_after_dom)
+                .max(tag_cover_end.unwrap_or(0).saturating_add(32));
+            find_downstream_protease_cut(residues, tag_dom_end, scan_end, tag_dom_end).map(|h| {
+                (
+                    h.label,
+                    h.scissile_cut,
+                    h.motif_recognition_end,
+                    LargeFusionCleavageStatus::Cleavable,
+                )
+            })
+        }
+    }
 }
 
 /// Deterministic `.pdom`-backed N-terminal large solubility fusion tag detector (`SUMO`, `MBP`,
@@ -747,34 +843,10 @@ pub(crate) fn detect_deterministic_large_n_fusion_tag(
             })
             .map(|h| usize::from(h.query_span.end_1based()));
 
-        let cut_opt: Option<(&'static str, usize, usize)> = match kind {
-            LargeFusionTagKind::SumoRad60 | LargeFusionTagKind::SumoUbiquitinFold => {
-                let require_tail = kind == LargeFusionTagKind::SumoUbiquitinFold;
-                find_ulp1_sumo_cut(residues, tag_dom_end, require_tail)
-                    .map(|(cut, rec_end)| ("Ulp1 (SUMO GG↓X)", cut, rec_end))
-                    .or_else(|| {
-                        let scan_end = tag_dom_end
-                            .saturating_add(32)
-                            .max(tag_cover_end.unwrap_or(0).saturating_add(32));
-                        find_downstream_protease_cut(residues, tag_dom_end, scan_end, tag_dom_end)
-                            .map(|h| (h.label, h.scissile_cut, h.motif_recognition_end))
-                    })
-            }
-            LargeFusionTagKind::Mbp | LargeFusionTagKind::Gst => {
-                let max_after_dom = if kind == LargeFusionTagKind::Mbp {
-                    115
-                } else {
-                    85
-                };
-                let scan_end = tag_dom_end
-                    .saturating_add(max_after_dom)
-                    .max(tag_cover_end.unwrap_or(0).saturating_add(32));
-                find_downstream_protease_cut(residues, tag_dom_end, scan_end, tag_dom_end)
-                    .map(|h| (h.label, h.scissile_cut, h.motif_recognition_end))
-            }
-        };
+        let cut_opt = resolve_large_fusion_cut_for_kind(kind, residues, tag_dom_end, tag_cover_end);
 
-        if let Some((protease_label, scissile_cut, motif_recognition_end)) = cut_opt
+        if let Some((protease_label, scissile_cut, motif_recognition_end, cleavage_status)) =
+            cut_opt
             && has_non_tag_downstream_cargo(
                 residues.len(),
                 scissile_cut,
@@ -794,6 +866,7 @@ pub(crate) fn detect_deterministic_large_n_fusion_tag(
                 protease_label,
                 scissile_cut,
                 motif_recognition_end,
+                cleavage_status,
             });
         }
     }

@@ -536,7 +536,10 @@ fn wave6_uniprot_header_lookup_sv_glued_suffix_ox_species_credit_and_uniref_pros
         !rem.contains("e.g., UniRef30"),
         "UniRef30 vault remediation must never tell user to switch to UniRef30, got: {rem}"
     );
-    assert!(rem.contains("uniref30_2601.pvault"));
+    assert!(
+        rem.contains("uniref30_2601") && !rem.contains(".pvault"),
+        "Vault label in remediation must be sanitized without '.pvault' extension, got: {rem}"
+    );
 }
 
 #[test]

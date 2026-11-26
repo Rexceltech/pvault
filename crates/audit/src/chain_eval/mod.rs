@@ -399,6 +399,7 @@ pub(super) type HoistedEpistasisTuple = (
 /// `INV-MPNN-WAVE2-BOUNDED-MEM-3`).
 pub(crate) struct SingleChainAuditOutput {
     pub(crate) dto: ChainViabilityDto,
+    pub(crate) biology: ChainBiologyClass,
     pub(crate) diagnostics: ChainTwoSliceDiagnostics,
     pub(crate) hoisted: Option<HoistedEpistasisTuple>,
     /// Expressed-frame verified 3D cofactor-pocket mask (`len == expressed_len`, `Some` iff at
@@ -782,6 +783,9 @@ fn peel_large_n_fusion_tag_hit(
     expressed_residues: &[Residue],
     hit: pvault_core::biophysics::LargeFusionTagHit,
 ) -> pvault_core::biophysics::LargeFusionTagHit {
+    if hit.is_blocked() {
+        return hit;
+    }
     let peeled = pvault_core::biophysics::peel_chained_n_terminal_protease(
         expressed_residues,
         pvault_core::biophysics::ProteaseCutHit {
@@ -798,6 +802,7 @@ fn peel_large_n_fusion_tag_hit(
         protease_label: peeled.label,
         scissile_cut: peeled.scissile_cut,
         motif_recognition_end: peeled.motif_recognition_end,
+        cleavage_status: pvault_core::biophysics::LargeFusionCleavageStatus::Cleavable,
     }
 }
 
@@ -1990,6 +1995,7 @@ fn finalize_expressed_chain_output(
     );
     SingleChainAuditOutput {
         dto: chain_dto,
+        biology: extras.biology,
         diagnostics: chain_diags,
         hoisted: extras.hoisted,
         expressed_cofactor_pocket_mask,

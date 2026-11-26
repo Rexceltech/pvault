@@ -228,27 +228,54 @@ fn append_neo_nterm_pyroglutamate_diagnostic(
     let pyro_span = cp
         .mature_span
         .and_then(|s| ConstructSpan1::try_new(s.start(), s.start()));
-    let (msg, rem) = if cp.cleavage_pos.is_some() {
-        (
+    let (severity, msg, rem) = match cp.n_cleavage_mechanism {
+        pvault_core::biophysics::CleavageMechanism::EndogenousSignalPeptidase => {
+            if cp.neo_n_terminus == 'Q' {
+                (
+                    ConstructDiagnosticSeverity::Warning,
+                    format!(
+                        "Signal peptidase I cleavage exposes native N-terminal Gln (residue {m_start}), which spontaneously cyclizes to pyroglutamate (-17 Da mass shift and N-terminal charge loss)."
+                    ),
+                    "Monitor N-terminal pyroglutamate occupancy by intact-mass LC-MS (often near-quantitative and accepted for secreted biologics/mAbs) or mutate P1' Gln to Glu/Asp if an unmodified N-terminus is required.",
+                )
+            } else {
+                (
+                    ConstructDiagnosticSeverity::Info,
+                    format!(
+                        "Signal peptidase I cleavage exposes native N-terminal Glu (residue {m_start}); slow partial cyclization to pyroglutamate (~1-5%, -18 Da) is standard on clinical antibodies and secreted proteins."
+                    ),
+                    "No sequence engineering required for standard secreted/mAb expression; monitor low-level pyro-Glu heterogeneity during analytical release (LC-MS / IEX) if critical.",
+                )
+            }
+        }
+        pvault_core::biophysics::CleavageMechanism::EngineeredTagProtease {
+            p1_prime_blocked: false,
+            ..
+        } => (
+            ConstructDiagnosticSeverity::Warning,
             format!(
                 "Post-cleavage neo-N-terminus is '{}' (residue {m_start}); spontaneous cyclization to pyroglutamate causes -17/-18 Da mass and charge heterogeneity.",
                 cp.neo_n_terminus
             ),
             "Insert a Gly-Ser spacer after the protease site or mutate the neo-N-terminal Gln/Glu.",
-        )
-    } else {
-        (
+        ),
+        pvault_core::biophysics::CleavageMechanism::None
+        | pvault_core::biophysics::CleavageMechanism::EngineeredTagProtease {
+            p1_prime_blocked: true,
+            ..
+        } => (
+            ConstructDiagnosticSeverity::Warning,
             format!(
                 "Uninitiated N-terminus is '{}' (residue {m_start}); exposed N-terminal Gln spontaneously cyclizes to pyroglutamate (-17 Da mass and charge heterogeneity; consistent with @n_term_pyro_gln).",
                 cp.neo_n_terminus
             ),
             "Prepend initiator Met1/Met-Gly (or subclone behind a cleavable tag leaving a non-Gln P1' spacer) or mutate N-terminal Gln if charge heterogeneity is undesirable.",
-        )
+        ),
     };
     out.push(
         ConstructDiagnosticItemDto::for_chain(
             chain,
-            ConstructDiagnosticSeverity::Warning,
+            severity,
             ConstructDiagnosticCategory::CleavageAndTermini,
             pyro_span,
             AuditDiagnosticCode::NeoNtermPyroglutamate,

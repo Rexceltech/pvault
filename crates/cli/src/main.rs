@@ -651,20 +651,23 @@ pub(crate) struct AuditArgs {
     #[arg(long)]
     pub(crate) dms_window: Option<String>,
     /// Maximum information-content-sorted active alignment columns for APC epistasis (`2..=64`, default `48`)
-    #[arg(long, default_value_t = pvault_audit::DEFAULT_MAX_ACTIVE_COLS)]
-    pub(crate) max_active_cols: usize,
+    #[arg(long)]
+    pub(crate) max_active_cols: Option<usize>,
     /// Top-K coupled pairs or DMS mutants to report (`1..=64`, default `16`)
-    #[arg(long, default_value_t = 16)]
+    #[arg(long, default_value_t = pvault_audit::ConstructAuditDefaults::TOP_K)]
     pub(crate) top_k: usize,
+    /// Opt-in co-evolutionary APC epistasis & 3D/MSA fitness scoring (default `false` for sequence audits, `true` for cluster-only lookups; accepts `--include-epistasis[=true|false]`)
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub(crate) include_epistasis: Option<bool>,
     /// Include sequence-mutating construct rescue variants (`E16` PROSS/SolubleMPNN, `E18` `SERp`, `Cys`-scrub)
     #[arg(long, visible_alias = "rescue")]
     pub(crate) include_rescue: bool,
     /// Detail verbosity tier (`summary`, `standard`, or `full`; default `standard`)
     #[arg(long, value_enum, ignore_case = true, default_value_t = CliAuditDetail::Standard)]
     pub(crate) detail: CliAuditDetail,
-    /// Include 17-point pH 5.5..=9.5 titration curves (`charge_curve_ph55_95`, default `false` unless `--detail full`)
-    #[arg(long)]
-    pub(crate) include_curves: bool,
+    /// Include 17-point pH 5.5..=9.5 titration curves (`charge_curve_ph55_95`, default `false` unless `--detail full`; accepts `--include-curves[=true|false]`)
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub(crate) include_curves: Option<bool>,
     /// Optional output path to write the full JSON construct audit & DMS landscape report
     #[arg(short, long)]
     pub(crate) output: Option<PathBuf>,

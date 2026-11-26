@@ -212,6 +212,9 @@ fn is_non_sequence_prose(trimmed: &str) -> bool {
     if non_ws >= 4 && non_iupac_non_digit > canonical_20 {
         return true;
     }
+    if canonical_20 == 0 && non_iupac_non_digit > 0 {
+        return true;
+    }
     // Multi-word lowercase English prose vs. clean fixed-width lowercase GenBank/UniProt sequence blocks.
     let mut alpha_words = 0usize;
     let mut has_lowercase = false;
@@ -447,6 +450,18 @@ fn extract_raw_audit_records(trimmed: &str) -> Vec<RawAuditChainRecord> {
                 raw_seq: cur_seq,
             });
         }
+    } else if classify_invalid_sequence_input(trimmed).is_some()
+        || !trimmed.bytes().any(|b| b.is_ascii_alphabetic())
+    {
+        // SYN-6: Reject whole-input prose/accessions or all-punctuation/non-alphabetic strings
+        // prior to `:` splitting so inputs like `"!@#$:^&*()"`, `":::"`, or `{"seq": "MKTAY"}`
+        // produce a single canonical validation error rather than N duplicated segment errors.
+        raw_records.push(RawAuditChainRecord {
+            syntax: AuditInputSyntax::RawColonDelimited,
+            header: "101".to_owned(),
+            raw_header: "101".to_owned(),
+            raw_seq: trimmed.to_owned(),
+        });
     } else {
         for (idx, part) in trimmed.split(':').enumerate() {
             let id = format!("{}", 101 + idx);

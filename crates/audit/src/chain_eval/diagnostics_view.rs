@@ -97,6 +97,7 @@ fn recover_upstream_n_cleavage_for_short_c_fusion(
     let Some(prefix_poly) = slice_poly.subslice(0..cargo_end0.min(seq_len)) else {
         cp.cleavage_pos = None;
         cp.protease_site = None;
+        cp.n_cleavage_mechanism = pvault_core::biophysics::CleavageMechanism::None;
         return (0, 0);
     };
     let prefix_cp = evaluate_cleavage_and_mature_profile_with_options(
@@ -111,6 +112,7 @@ fn recover_upstream_n_cleavage_for_short_c_fusion(
         },
     );
     cp.cleavage_pos = prefix_cp.cleavage_pos;
+    cp.n_cleavage_mechanism = prefix_cp.n_cleavage_mechanism;
     cp.protease_site = prefix_cp.cleavage_pos.and_then(|_| {
         prefix_cp
             .protease_site
