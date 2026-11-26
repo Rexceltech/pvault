@@ -11,7 +11,11 @@ use pvault_core::biophysics::{
     eval_terminal_biophysics_packed, mark_coiled_coil_heptad_core_mask, max_hydropathy_window_19,
 };
 use pvault_core::delta::compose_delta;
-use pvault_core::epistasis::{DEFAULT_EPISTASIS_CONTACT_CUTOFF_A, HoistedColumn3dContacts};
+use pvault_core::epistasis::{
+    ApcMiInitMode, BatchEvalOptions, BatchParentPolicy, ColumnEpistasisReport,
+    DEFAULT_EPISTASIS_CONTACT_CUTOFF_A, EpistasisCoordinateFrame, HoistedClusterEpistasisTable,
+    HoistedColumn3dContacts, HoistedEpistasisBuildInput, NON_GAP_BITMASK_SLOT, SampledRowBitmask,
+};
 use pvault_core::packed::{
     count_conserved_entropy_2bit, pack_entropy_2bit, pack_residues_5bit, pack_residues_5bit_into,
     packed_5bit_byte_len, unpack_entropy_2bit, unpack_residues_5bit_into,
@@ -27,10 +31,10 @@ use pvault_core::simd::{
     first_mismatch_offset, max_u16_64, minmax_raw_seq_biophys,
 };
 use pvault_core::types::{
-    BIOPHYS_ZONE_U8_COLUMN_COUNT, BiophysicsColumnId, CURRENT_BIOPHYS_ALGO_FINGERPRINT, EntropyBin,
-    PVSOA_BIOPHYS_MAGIC, RawBiophysColumnDesc, RawSeqBiophys, RawSoaBiophysHeader, Residue,
-    SequenceDelta, State3Di, ZoneMatch, aligned_member_u8_col_byte_len, aligned_zone_mw_byte_len,
-    soa_biophys_zones_offset,
+    BIOPHYS_ZONE_U8_COLUMN_COUNT, BiophysicsColumnId, CURRENT_BIOPHYS_ALGO_FINGERPRINT, ClusterId,
+    EntropyBin, PVSOA_BIOPHYS_MAGIC, RawBiophysColumnDesc, RawSeqBiophys, RawSoaBiophysHeader,
+    Residue, SequenceDelta, State3Di, ZoneMatch, aligned_member_u8_col_byte_len,
+    aligned_zone_mw_byte_len, soa_biophys_zones_offset,
 };
 use std::hint::black_box;
 use std::sync::OnceLock;
@@ -896,11 +900,169 @@ fn bench_epistasis_contacts(c: &mut Criterion) {
     group.finish();
 }
 
+fn build_aav2_batch_bench_fixture(
+    diverge_parent_from_centroid: bool,
+) -> (HoistedClusterEpistasisTable, Vec<Residue>, Vec<String>) {
+    let mut rng = 0xD1B5_4A32_D192_ED03_u64;
+    let mut next_u32 = || -> u32 {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        (rng & 0xFFFF_FFFF) as u32
+    };
+    let canonical = &Residue::ALL[..20];
+    let len = 735usize;
+    let centroid: Vec<Residue> = (0..len)
+        .map(|_| canonical[(next_u32() as usize) % 20])
+        .collect();
+
+    let mut masks = vec![[SampledRowBitmask::default(); 21]; len];
+    for r in 0..64 {
+        for (c, &res) in centroid.iter().enumerate() {
+            masks[c][res.as_usize()].set(r);
+            masks[c][NON_GAP_BITMASK_SLOT].set(r);
+        }
+    }
+    let mut dms = vec![[-3.5f32; 20]; len];
+    for (c, &res) in centroid.iter().enumerate() {
+        dms[c][res.as_usize()] = 0.0;
+    }
+    let report = ColumnEpistasisReport {
+        cluster_id: ClusterId::new(1).expect("cid"),
+        evaluated_seqs: 64,
+        active_columns: len as u16,
+        coordinate_frame: EpistasisCoordinateFrame::Centroid,
+        top_couplings: Vec::new(),
+    };
+    let table = HoistedClusterEpistasisTable::from_input(HoistedEpistasisBuildInput {
+        centroid_residues: centroid.clone(),
+        sampled_rows: 64,
+        effective_neff: 80.0,
+        col_residue_masks: masks,
+        dms_delta_e: dms,
+        ultraconserved_flags: vec![false; len],
+        dominant_residues: centroid.clone(),
+        epistasis_report: report,
+        apc_init: ApcMiInitMode::DeferUntilGatingResolved,
+    });
+
+    let parent: Vec<Residue> = if diverge_parent_from_centroid {
+        // ~85% identity homolog with 1 N-half deletion & 1 C-half insertion (representative UniRef30 cluster)
+        let mut p = Vec::with_capacity(len);
+        for (i, &res) in centroid.iter().enumerate() {
+            if i == 120 {
+                continue;
+            }
+            if i % 7 == 3 && !(555..600).contains(&i) {
+                p.push(canonical[(res.as_usize() + 5) % 20]);
+            } else {
+                p.push(res);
+            }
+            if i == 660 {
+                p.push(Residue::G);
+            }
+        }
+        p
+    } else {
+        centroid
+    };
+
+    // 128 AAV2 VR-VIII-style variants differing strictly inside residues [560..588]
+    let mut batch = Vec::with_capacity(128);
+    for idx in 0..128usize {
+        let mut v = Vec::with_capacity(parent.len() + 6);
+        v.extend_from_slice(&parent[..560]);
+        let mode = idx % 4;
+        match mode {
+            0 => {
+                // 3-aa deletion + 2 subs in VR-VIII
+                v.extend_from_slice(&parent[560..570]);
+                v.extend_from_slice(&parent[573..588]);
+                v[563] = canonical[(v[563].as_usize() + 1 + (idx % 18)) % 20];
+                v[568] = canonical[(v[568].as_usize() + 3 + (idx % 16)) % 20];
+            }
+            1 => {
+                // 4-aa insertion + 1 sub in VR-VIII
+                v.extend_from_slice(&parent[560..574]);
+                for k in 0..4 {
+                    v.push(canonical[(idx + k * 7) % 20]);
+                }
+                v.extend_from_slice(&parent[574..588]);
+                v[565] = canonical[(v[565].as_usize() + 2 + (idx % 17)) % 20];
+            }
+            2 => {
+                // 1-aa deletion in VR-VIII
+                let del_at = 562 + (idx % 20);
+                v.extend_from_slice(&parent[560..del_at]);
+                v.extend_from_slice(&parent[del_at + 1..588]);
+            }
+            _ => {
+                // 6 substitutions + 2-aa insertion in VR-VIII
+                v.extend_from_slice(&parent[560..572]);
+                v.push(canonical[(idx * 3) % 20]);
+                v.push(canonical[(idx * 5 + 1) % 20]);
+                v.extend_from_slice(&parent[572..588]);
+                for off in [561, 564, 567, 570, 576, 581] {
+                    v[off] = canonical[(v[off].as_usize() + 4 + (idx % 15)) % 20];
+                }
+            }
+        }
+        v.extend_from_slice(&parent[588..]);
+        let seq: String = v.iter().map(|r| r.to_char()).collect();
+        batch.push(seq);
+    }
+
+    (table, parent, batch)
+}
+
+fn bench_epistasis_batch(c: &mut Criterion) {
+    let mut group = c.benchmark_group("core_epistasis_batch");
+    group.sample_size(10);
+    group.warm_up_time(Duration::from_secs(1));
+    group.measurement_time(Duration::from_secs(5));
+    group.throughput(Throughput::Elements(128));
+
+    let (table_eq, parent_eq, batch_eq) = build_aav2_batch_bench_fixture(false);
+    group.bench_function("batch_eval_128x735aa_aav2_indels_wt_eq_centroid", |b| {
+        let opts = BatchEvalOptions {
+            parent_policy: BatchParentPolicy::ForcedVariantParent(&parent_eq),
+            reference_envelope: None,
+            mpnn_context: None,
+            parent_folded_core_cols: None,
+        };
+        b.iter(|| {
+            let ranked = table_eq
+                .evaluate_construct_batch_with_options(black_box(&batch_eq), opts)
+                .expect("batch eval");
+            black_box(ranked.len())
+        });
+    });
+
+    let (table_ne, parent_ne, batch_ne) = build_aav2_batch_bench_fixture(true);
+    group.bench_function("batch_eval_128x735aa_aav2_indels_wt_ne_centroid", |b| {
+        let opts = BatchEvalOptions {
+            parent_policy: BatchParentPolicy::ForcedVariantParent(&parent_ne),
+            reference_envelope: None,
+            mpnn_context: None,
+            parent_folded_core_cols: None,
+        };
+        b.iter(|| {
+            let ranked = table_ne
+                .evaluate_construct_batch_with_options(black_box(&batch_ne), opts)
+                .expect("batch eval");
+            black_box(ranked.len())
+        });
+    });
+
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_packed_and_simd,
     bench_search_and_alignment,
     bench_biophysics,
-    bench_epistasis_contacts
+    bench_epistasis_contacts,
+    bench_epistasis_batch
 );
 criterion_main!(benches);

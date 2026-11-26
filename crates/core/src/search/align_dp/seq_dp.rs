@@ -259,8 +259,9 @@ fn score_and_stats_pass1_banded(
 
 /// Fast affine-gap global/semi-global BLOSUM62 aligner producing `Delta(Q -> C_k)` (`CentroidAlignment`).
 ///
-/// Uses a banded DP matrix when `|L_Q - L_C| <= band_half_width` (or full row-linear DP for short lengths)
-/// so that `Decode(Q, query_to_centroid) == C_k` holds bit-for-bit.
+/// Automatically applies the Regime-1 certified prefix/suffix corridor-locking fast path when
+/// canonical `AA_20` flanks match (`INV-BATCH-EVAL-FASTPATH-1`), falling back cleanly to full DP
+/// so that `Decode(Q, query_to_centroid) == C_k` and all tie-breaking remain bit-identical.
 #[must_use]
 pub fn align_query_to_centroid(query: &[Residue], centroid: &[Residue]) -> CentroidAlignment {
     let query_len = query.len();
@@ -269,9 +270,41 @@ pub fn align_query_to_centroid(query: &[Residue], centroid: &[Residue]) -> Centr
         return empty_centroid_alignment(query, centroid);
     }
     with_tls_aligner_scratch(|scratch| {
-        scratch.comp_bias.clear();
-        align_with_trace_into_scratch_with_options(query, centroid, None, scratch)
+        align_query_to_centroid_into_scratch(query, centroid, scratch)
     })
+}
+
+/// Aligns `query` against `centroid` reusing caller-supplied `scratch`, invoking the Regime-1
+/// certified prefix/suffix trim fast path before falling back to full Gotoh DP (`INV-BATCH-EVAL-FASTPATH-1`).
+#[must_use]
+pub fn align_query_to_centroid_into_scratch(
+    query: &[Residue],
+    centroid: &[Residue],
+    scratch: &mut AlignerScratch,
+) -> CentroidAlignment {
+    if query.is_empty() || centroid.is_empty() {
+        return empty_centroid_alignment(query, centroid);
+    }
+    scratch.comp_bias.clear();
+    if let Some(aln) =
+        super::fast_trim::try_align_query_to_centroid_regime1(query, centroid, scratch)
+    {
+        return aln;
+    }
+    align_with_trace_into_scratch_with_options(query, centroid, None, scratch)
+}
+
+#[cfg(test)]
+pub(super) fn align_with_trace_untrimmed_reference(
+    query: &[Residue],
+    centroid: &[Residue],
+    scratch: &mut AlignerScratch,
+) -> CentroidAlignment {
+    if query.is_empty() || centroid.is_empty() {
+        return empty_centroid_alignment(query, centroid);
+    }
+    scratch.comp_bias.clear();
+    align_with_trace_into_scratch_with_options(query, centroid, None, scratch)
 }
 
 #[inline]

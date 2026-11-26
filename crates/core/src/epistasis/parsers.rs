@@ -24,14 +24,14 @@ pub fn unescape_literal_whitespace(raw: &str) -> Cow<'_, str> {
     }
 }
 
-/// Strips optional FASTA `">header\n"` lines or `"label:SEQUENCE"` prefixes and extracts canonical
-/// [`Residue`] values, ignoring whitespace and gap characters (`-`, `.`).
-#[must_use]
-pub fn extract_construct_residues_clean(raw: &str) -> Vec<Residue> {
+/// Strips optional FASTA `">header\n"` lines or `"label:SEQUENCE"` prefixes and fills `out_residues`
+/// with canonical [`Residue`] values, reusing `out_residues`'s heap capacity.
+pub fn extract_construct_residues_clean_into(raw: &str, out_residues: &mut Vec<Residue>) {
+    out_residues.clear();
     let normalized = unescape_literal_whitespace(raw);
     let trimmed = normalized.trim();
     if trimmed.is_empty() {
-        return Vec::new();
+        return;
     }
     let seq_body = if let Some(rest) = trimmed.strip_prefix('>') {
         rest.split_once('\n').map_or("", |(_, body)| body)
@@ -40,27 +40,43 @@ pub fn extract_construct_residues_clean(raw: &str) -> Vec<Residue> {
     } else {
         trimmed
     };
-    seq_body
-        .lines()
-        .filter(|l| !l.trim_start().starts_with('>'))
-        .flat_map(str::bytes)
-        .filter(|b| !b.is_ascii_whitespace() && *b != b'-' && *b != b'.')
-        .filter_map(Residue::from_ascii)
-        .collect()
+    out_residues.reserve(seq_body.len());
+    for line in seq_body.lines() {
+        if line.trim_start().starts_with('>') {
+            continue;
+        }
+        for b in line.bytes() {
+            if !b.is_ascii_whitespace()
+                && b != b'-'
+                && b != b'.'
+                && let Some(res) = Residue::from_ascii(b)
+            {
+                out_residues.push(res);
+            }
+        }
+    }
 }
 
-/// Tolerant sibling of [`parse_labeled_construct_sequence`] for batch evaluation (`P1-8`):
-/// preserves empty or zero-residue entries as `Ok((label, Vec::new()))` so an empty record in a
-/// multi-construct batch emits a ranked `EMPTY_SEQUENCE` outlier and diagnostic rather than
-/// aborting the entire batch, while still enforcing `<= MAX_CONSTRUCT_SEQ_LEN`.
-pub fn parse_labeled_construct_sequence_tolerant(
+/// Strips optional FASTA `">header\n"` lines or `"label:SEQUENCE"` prefixes and extracts canonical
+/// [`Residue`] values, ignoring whitespace and gap characters (`-`, `.`).
+#[must_use]
+pub fn extract_construct_residues_clean(raw: &str) -> Vec<Residue> {
+    let mut out = Vec::new();
+    extract_construct_residues_clean_into(raw, &mut out);
+    out
+}
+
+/// Scratch-reusing sibling of [`parse_labeled_construct_sequence_tolerant`] (`INV-BATCH-EVAL-FASTPATH-2`).
+pub fn parse_labeled_construct_sequence_tolerant_into(
     raw: &str,
     default_idx: usize,
-) -> anyhow::Result<(String, Vec<Residue>)> {
+    out_residues: &mut Vec<Residue>,
+) -> anyhow::Result<String> {
+    out_residues.clear();
     let normalized = unescape_literal_whitespace(raw);
     let trimmed = normalized.trim();
     if trimmed.is_empty() {
-        return Ok((format!("construct_{default_idx}"), Vec::new()));
+        return Ok(format!("construct_{default_idx}"));
     }
     let label = if let Some(rest) = trimmed.strip_prefix('>') {
         let hdr = rest.split_once('\n').map_or(rest, |(h, _)| h);
@@ -81,13 +97,26 @@ pub fn parse_labeled_construct_sequence_tolerant(
         format!("construct_{default_idx}")
     };
 
-    let residues = extract_construct_residues_clean(trimmed);
-    if residues.len() > MAX_CONSTRUCT_SEQ_LEN {
+    extract_construct_residues_clean_into(trimmed, out_residues);
+    if out_residues.len() > MAX_CONSTRUCT_SEQ_LEN {
         anyhow::bail!(
             "Candidate construct '{label}' length {} exceeds maximum allowed ({MAX_CONSTRUCT_SEQ_LEN})",
-            residues.len()
+            out_residues.len()
         );
     }
+    Ok(label)
+}
+
+/// Tolerant sibling of [`parse_labeled_construct_sequence`] for batch evaluation (`P1-8`):
+/// preserves empty or zero-residue entries as `Ok((label, Vec::new()))` so an empty record in a
+/// multi-construct batch emits a ranked `EMPTY_SEQUENCE` outlier and diagnostic rather than
+/// aborting the entire batch, while still enforcing `<= MAX_CONSTRUCT_SEQ_LEN`.
+pub fn parse_labeled_construct_sequence_tolerant(
+    raw: &str,
+    default_idx: usize,
+) -> anyhow::Result<(String, Vec<Residue>)> {
+    let mut residues = Vec::new();
+    let label = parse_labeled_construct_sequence_tolerant_into(raw, default_idx, &mut residues)?;
     Ok((label, residues))
 }
 

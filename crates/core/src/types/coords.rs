@@ -1437,6 +1437,101 @@ impl<Src, Dst> FrameProjection<Src, Dst> {
     }
 }
 
+/// Shared pre-Gotoh fast-path classification used by both [`FrameProjection::build`] and
+/// zero-allocation batch evaluation (`INV-BATCH-EVAL-FASTPATH-2`), guaranteeing 100% parity
+/// on `ExactIdentity` (including `Residue::X`-containing centroids), `UngappedSubstitutions`,
+/// and unique canonical verbatim substrings.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PreGotohProjectionKind {
+    /// Byte-for-byte identical residue sequences (`src == dst`, `len <= u16::MAX`).
+    ExactIdentity,
+    /// Equal-length canonical `AA_20` sequences whose `1:1` diagonal is proven strictly optimal.
+    UngappedSubstitutions,
+    /// Unique verbatim canonical substring (`len >= 12`) embedded at `(src_start, dst_start)`.
+    UniqueSubstring {
+        src_start: usize,
+        dst_start: usize,
+        len: usize,
+    },
+}
+
+/// Classifies `(src, dst)` through [`FrameProjection::build`]'s exact pre-Gotoh fast-path cascade
+/// without allocating heap projection tables (`INV-BATCH-EVAL-FASTPATH-2`).
+#[must_use]
+pub(crate) fn classify_pre_gotoh_projection(
+    src: &[Residue],
+    dst: &[Residue],
+) -> Option<PreGotohProjectionKind> {
+    if src.is_empty() || dst.is_empty() {
+        return (src.is_empty() && dst.is_empty()).then_some(PreGotohProjectionKind::ExactIdentity);
+    }
+    if src.len() == dst.len() {
+        let len = u16::try_from(src.len()).ok()?;
+        if len > Pos0::<Construct>::MAX_RAW.saturating_add(1) {
+            return None;
+        }
+        if src == dst {
+            return Some(PreGotohProjectionKind::ExactIdentity);
+        }
+        return check_equal_len_ungapped_substitutions(src, dst)
+            .then_some(PreGotohProjectionKind::UngappedSubstitutions);
+    }
+    let max_pos_len = usize::from(Pos0::<Construct>::MAX_RAW).saturating_add(1);
+    let min_len = src.len().min(dst.len());
+    if min_len < MIN_UNIQUE_SUBSTRING_FASTPATH_LEN
+        || src.len() > max_pos_len
+        || dst.len() > max_pos_len
+    {
+        return None;
+    }
+    if !src.iter().copied().all(Residue::is_canonical)
+        || !dst.iter().copied().all(Residue::is_canonical)
+    {
+        return None;
+    }
+    if src.len() < dst.len() {
+        let offset = find_unique_subslice(dst, src)?;
+        Some(PreGotohProjectionKind::UniqueSubstring {
+            src_start: 0,
+            dst_start: offset,
+            len: src.len(),
+        })
+    } else {
+        let offset = find_unique_subslice(src, dst)?;
+        Some(PreGotohProjectionKind::UniqueSubstring {
+            src_start: offset,
+            dst_start: 0,
+            len: dst.len(),
+        })
+    }
+}
+
+/// Single-pass `O(L)` equal-length ungapped diagonal optimality check (`src.len() == dst.len() >= 1`, `src != dst`).
+fn check_equal_len_ungapped_substitutions(src: &[Residue], dst: &[Residue]) -> bool {
+    let mut d2_deficit: i32 = 0;
+    for (&s_aa, &d_aa) in src.iter().zip(dst.iter()) {
+        if s_aa == d_aa {
+            if !s_aa.is_canonical() {
+                return false;
+            }
+        } else {
+            if !s_aa.is_canonical() || !d_aa.is_canonical() {
+                return false;
+            }
+            let s_idx = s_aa.as_usize();
+            let d_idx = d_aa.as_usize();
+            let b_ss = i32::from(BLOSUM62_SCORES[s_idx][s_idx]);
+            let b_dd = i32::from(BLOSUM62_SCORES[d_idx][d_idx]);
+            let b_sd = i32::from(BLOSUM62_SCORES[s_idx][d_idx]);
+            d2_deficit += b_ss + b_dd - 2 * b_sd;
+            if d2_deficit > TIER2_D2_LIMIT_INCLUSIVE {
+                return false;
+            }
+        }
+    }
+    certify_ungapped_diagonal_from_deficit(src, dst, d2_deficit)
+}
+
 /// Single-pass `O(L)` equal-length projection classifier (`ExactIdentity` or certified `UngappedSubstitutions`).
 ///
 /// Precondition: `src.len() == dst.len() >= 1`.
@@ -1453,30 +1548,7 @@ fn try_build_equal_len_projection<Src, Dst>(
     if src == dst {
         return Some(FrameProjectionRepr::ExactIdentity { len });
     }
-
-    let mut d2_deficit: i32 = 0;
-    for (&s_aa, &d_aa) in src.iter().zip(dst.iter()) {
-        if s_aa == d_aa {
-            if !s_aa.is_canonical() {
-                return None;
-            }
-        } else {
-            if !s_aa.is_canonical() || !d_aa.is_canonical() {
-                return None;
-            }
-            let s_idx = s_aa.as_usize();
-            let d_idx = d_aa.as_usize();
-            let b_ss = i32::from(BLOSUM62_SCORES[s_idx][s_idx]);
-            let b_dd = i32::from(BLOSUM62_SCORES[d_idx][d_idx]);
-            let b_sd = i32::from(BLOSUM62_SCORES[s_idx][d_idx]);
-            d2_deficit += b_ss + b_dd - 2 * b_sd;
-            if d2_deficit > TIER2_D2_LIMIT_INCLUSIVE {
-                return None;
-            }
-        }
-    }
-
-    certify_ungapped_diagonal_from_deficit(src, dst, d2_deficit)
+    check_equal_len_ungapped_substitutions(src, dst)
         .then_some(FrameProjectionRepr::UngappedSubstitutions { len })
 }
 
@@ -2204,6 +2276,22 @@ mod tests {
             let expected = build_via_gotoh_alignment::<Construct, CentroidCol>(&sa, &db);
             assert_eq!(proj.repr, expected);
         }
+
+        // > u16::MAX haystack must return None from classify_pre_gotoh_projection (no u16 wrap).
+        let needle = parse_seq("ACDEFGHIKLMNPQRS");
+        let mut huge_haystack = vec![Residue::W; usize::from(u16::MAX) + 1];
+        let tail_start = huge_haystack.len() - needle.len();
+        huge_haystack[tail_start..].copy_from_slice(&needle);
+        assert_eq!(
+            classify_pre_gotoh_projection(&needle, &huge_haystack),
+            None,
+            "UniqueSubstring must reject haystacks > Pos0::MAX_RAW + 1"
+        );
+        assert_eq!(
+            classify_pre_gotoh_projection(&huge_haystack, &needle),
+            None,
+            "UniqueSubstring must reject query haystacks > Pos0::MAX_RAW + 1"
+        );
     }
 
     #[test]
