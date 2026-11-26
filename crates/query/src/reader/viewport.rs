@@ -1772,6 +1772,7 @@ struct ProjectedRefProof {
     aligned_pct_id: f32,
     qualifies_near_identical: bool,
     residues_at_col: Vec<Option<Residue>>,
+    aligned_centroid_span: Option<(usize, usize)>,
 }
 
 impl ProjectedRefProof {
@@ -1781,6 +1782,7 @@ impl ProjectedRefProof {
                 aligned_pct_id: 0.0,
                 qualifies_near_identical: false,
                 residues_at_col: Vec::new(),
+                aligned_centroid_span: None,
             };
         }
         let q_to_ref = FrameProjection::<Construct, Construct>::build(query, reference);
@@ -1798,15 +1800,26 @@ impl ProjectedRefProof {
         }
         let (aligned_pct_id, qualifies_near_identical) =
             is_near_identical_aligned_span(aligned_cols, exact_matches);
-        let residues_at_col = if qualifies_near_identical && !centroid.is_empty() && c_len > 0 {
-            project_residues_onto_centroid_cols(reference, centroid, c_len)
-        } else {
-            Vec::new()
-        };
+        let (residues_at_col, aligned_centroid_span) =
+            if qualifies_near_identical && !centroid.is_empty() && c_len > 0 {
+                let cols = project_residues_onto_centroid_cols(reference, centroid, c_len);
+                let mut first = None;
+                let mut last = None;
+                for (idx, &aa) in cols.iter().enumerate() {
+                    if aa.is_some() {
+                        first.get_or_insert(idx);
+                        last = Some(idx);
+                    }
+                }
+                (cols, first.zip(last))
+            } else {
+                (Vec::new(), None)
+            };
         Self {
             aligned_pct_id,
             qualifies_near_identical,
             residues_at_col,
+            aligned_centroid_span,
         }
     }
 
@@ -1816,10 +1829,43 @@ impl ProjectedRefProof {
             && self.residues_at_col.get(col).copied().flatten() == Some(dominant_residue)
     }
 
+    /// Matches a query substitution (`Some(q_aa)`) against a 3D crystal template residue at `col`.
+    /// Never treats `None == None` as agreement because missing crystal coordinates reflect
+    /// unmodeled density or cropped `.p3d` chains rather than biological deletion.
     #[inline]
-    fn matches_query_at(&self, col: usize, query_slot: Option<(QueryCol0, Residue)>) -> bool {
+    fn matches_query_substitution_at(
+        &self,
+        col: usize,
+        query_slot: Option<(QueryCol0, Residue)>,
+    ) -> bool {
         self.qualifies_near_identical
-            && self.residues_at_col.get(col).copied().flatten() == query_slot.map(|(_, aa)| aa)
+            && query_slot.is_some_and(|(_, q_aa)| {
+                self.residues_at_col.get(col).copied().flatten() == Some(q_aa)
+            })
+    }
+
+    /// Matches a query residue/gap against a full-sequence vault member at `col`. A shared gap
+    /// (`None == None`) counts ONLY when `col` is strictly interior to the member's aligned
+    /// centroid span `(lo + 1)..hi` (proving an actual internal deletion rather than truncation).
+    #[inline]
+    fn matches_query_member_at(
+        &self,
+        col: usize,
+        query_slot: Option<(QueryCol0, Residue)>,
+    ) -> bool {
+        if !self.qualifies_near_identical {
+            return false;
+        }
+        let ref_aa = self.residues_at_col.get(col).copied().flatten();
+        match query_slot {
+            Some((_, q_aa)) => ref_aa == Some(q_aa),
+            None => {
+                ref_aa.is_none()
+                    && self
+                        .aligned_centroid_span
+                        .is_some_and(|(lo, hi)| col > lo && col < hi)
+            }
+        }
     }
 }
 
@@ -2005,7 +2051,11 @@ impl ColumnViolationEvalCtx<'_> {
                     self.spec.is_exact_vault_member && !parent_proj.differs_from_query;
                 return (true, col_is_exact, exempt);
             }
-            return (false, self.spec.is_exact_vault_member, false);
+            return (
+                self.spec.has_explicit_reference_parent,
+                self.spec.is_exact_vault_member,
+                false,
+            );
         }
         (
             self.spec.has_explicit_reference_parent,
@@ -2024,15 +2074,14 @@ impl ColumnViolationEvalCtx<'_> {
         if !col_is_exact_vault_member {
             let query_slot = self.query_at_centroid_col.get(c).copied().flatten();
             // If a qualifying (`>= 92%` ID / `<= 5` subs) vault member or 3D crystal reference
-            // already carries the query's own residue/gap at column `c` (e.g., apo pseudoenzyme
-            // matching its own crystal or an ortholog of a vault pseudoenzyme member), NEVER
-            // escalate to `NearIdenticalMutant` (`INV-PR3-UNANCHORED-ACTIVE-SITE-4`, 0.0000 FPR).
+            // already carries the query's own residue (or a strictly interior member deletion) at
+            // column `c`, NEVER escalate to `NearIdenticalMutant` (`INV-PR3-UNANCHORED-ACTIVE-SITE-4`).
             let natural_ref_agrees_with_query = self
                 .best_member_proof
-                .is_some_and(|p| p.matches_query_at(c, query_slot))
+                .is_some_and(|p| p.matches_query_member_at(c, query_slot))
                 || self
                     .ref_3d_proof
-                    .is_some_and(|p| p.matches_query_at(c, query_slot));
+                    .is_some_and(|p| p.matches_query_substitution_at(c, query_slot));
             if !natural_ref_agrees_with_query {
                 let centroid_ok = self.centroid_qualifies_near_identical
                     && self.spec.centroid.get(c) == Some(&dominant_residue);
@@ -4095,21 +4144,39 @@ mod wave5_occupancy_tests {
                 .is_empty()
         );
 
-        // 3. Full-length WT differing outside cropped parent 20..70 -> NOT escalated to ERROR.
+        // 3a. Full-length WT differing outside cropped parent 20..70 (no `--cluster-id`) -> NOT escalated.
         let cropped_parent = centroid[20..70].to_vec();
         let mut full_wt = centroid.clone();
         full_wt[15] = Residue::A;
         let c35_60 = [col35, col60];
         let mut s_out = mk_eval_spec(&full_wt, &centroid, &prof, &c35_60);
         s_out.is_exact_vault_member = true;
-        s_out.has_explicit_reference_parent = true;
+        s_out.has_explicit_reference_parent = false;
         s_out.explicit_parent_residues = Some(&cropped_parent);
         assert!(
             evaluate_construct_domain_violations(&s_out)
-                .expect("outside")
+                .expect("outside without cluster selector")
                 .violations
                 .iter()
                 .all(|v| v.severity_tier != ViolationSeverityTier::UltraconservedError)
+        );
+
+        // 3b. Companion: when `--cluster-id` IS also passed (`has_explicit_reference_parent: true`,
+        //     `is_exact_vault_member: false`), columns outside cropped parent preserve explicit cluster anchoring.
+        let mut s_out_cid = mk_eval_spec(&full_wt, &centroid, &prof, &c35_60);
+        s_out_cid.is_exact_vault_member = false;
+        s_out_cid.has_explicit_reference_parent = true;
+        s_out_cid.explicit_parent_residues = Some(&cropped_parent);
+        let col15 = CentroidCol0::new(15).expect("c15");
+        assert_eq!(
+            evaluate_construct_domain_violations(&s_out_cid)
+                .expect("outside with cluster selector")
+                .violations
+                .iter()
+                .find(|v| v.centroid_col == col15)
+                .expect("H15A")
+                .severity_tier,
+            ViolationSeverityTier::UltraconservedError
         );
 
         // 4. Exact vault member `A` vs. distinct parent `B` overrides exact-member bypass inside envelope.
@@ -4129,5 +4196,28 @@ mod wave5_occupancy_tests {
                 .severity_tier,
             ViolationSeverityTier::UltraconservedError
         );
+    }
+
+    #[test]
+    fn pr3_rw2_active_site_deletion_escalates_even_when_3d_crystal_has_unmodeled_loop() {
+        let (centroid, prof, col35) = pr3_centroid_80_with_c35();
+        let contacts = [col35];
+        // Query deletes active-site C35; crystal reference is cropped (`centroid[40..80]`) or
+        // misses the active-site loop around col 35 -> `None == None` MUST NOT suppress Guard-3 ERROR!
+        let mut del_c35 = centroid.clone();
+        del_c35.remove(35);
+        for ref_3d in [&centroid[40..80], del_c35.as_slice()] {
+            let mut spec = mk_eval_spec(&del_c35, &centroid, &prof, &contacts);
+            spec.reference_3d_residues = Some(ref_3d);
+            let eval = evaluate_construct_domain_violations(&spec).expect("del with 3d gap");
+            assert_eq!(
+                eval.violations
+                    .iter()
+                    .find(|v| v.centroid_col == col35)
+                    .expect("del C35 must escalate despite unmodeled 3D crystal loop")
+                    .severity_tier,
+                ViolationSeverityTier::UltraconservedError
+            );
+        }
     }
 }

@@ -669,11 +669,24 @@ pub(crate) fn collect_unscored_out_of_domain_positions(
     parent_residues: &[Residue],
     scored_span: ConstructSpan1,
 ) -> Vec<ConstructPos1> {
-    let mature_res = mature.residues();
+    let mat_s0 = usize::from(mature.expressed_span().start_1based().saturating_sub(1));
+    collect_unscored_out_of_domain_positions_raw(
+        mature.residues(),
+        mat_s0,
+        parent_residues,
+        scored_span,
+    )
+}
+
+pub(super) fn collect_unscored_out_of_domain_positions_raw(
+    mature_res: &[Residue],
+    mat_s0: usize,
+    parent_residues: &[Residue],
+    scored_span: ConstructSpan1,
+) -> Vec<ConstructPos1> {
     if mature_res.is_empty() || parent_residues.is_empty() || mature_res == parent_residues {
         return Vec::new();
     }
-    let mat_s0 = usize::from(mature.expressed_span().start_1based().saturating_sub(1));
     let sc_start = scored_span.start_1based();
     let sc_end = scored_span.end_1based();
     let mut out = Vec::new();
@@ -1853,10 +1866,77 @@ pub(crate) struct MultiDomainFitnessInput<'a> {
     pub(crate) acc_fitness: MultiDomainFitnessAccumulator,
     pub(crate) unanchored_guard: FitnessUnanchoredGuard,
     pub(crate) explicit_parent: Option<&'a ResolvedParentChain>,
+    pub(crate) mature_view: Option<MatureCargoView<'a>>,
     pub(crate) parent_exact: usize,
     pub(crate) parent_denom: usize,
     pub(crate) parent_scored_cols: usize,
     pub(crate) parent_scored_span: Option<ConstructSpan1>,
+}
+
+#[derive(Copy, Clone, Default)]
+struct ParentWindowGuardFlags {
+    has_ultraconserved_error: bool,
+    has_ultraconserved_deletion: bool,
+}
+
+fn apply_explicit_parent_fitness_lockstep(
+    summary: &mut ConstructFitnessSummary,
+    guard: FitnessUnanchoredGuard,
+) {
+    if summary.mutated_positions == 0
+        && summary.reference_pct_id >= 99.95
+        && summary.delta_e_total >= -0.05
+    {
+        summary.effect_class = Some(MutationalEffectClass::NearlyNeutral);
+    } else {
+        apply_fitness_effect_class_lockstep(summary, guard, false);
+    }
+}
+
+fn build_multidomain_explicit_parent_fitness_outcome(
+    inp: &MultiDomainFitnessInput<'_>,
+    parent: &ResolvedParentChain,
+) -> FitnessEvalOutcome {
+    let anchor = ReferenceAnchor::ExplicitParent {
+        label: parent.label.clone(),
+    };
+    let parent_pct_id = aligned_identity_pct_from_counts(inp.parent_exact, inp.parent_denom);
+    if parent_pct_id < MIN_PARENT_FITNESS_IDENTITY_PCT {
+        return FitnessEvalOutcome::AbstainedLowIdentity {
+            aligned_pct_id: parent_pct_id,
+            reference: anchor,
+        };
+    }
+    if inp.max_domain_neff <= 1.5 {
+        return FitnessEvalOutcome::AbstainedShallowClade {
+            neff: inp.max_domain_neff,
+            aligned_pct_id: parent_pct_id,
+            reason: ShallowCladeReason::SingletonOrLowNeff,
+        };
+    }
+    let Some(fitness_scope) = resolve_explicit_parent_fitness_scope(
+        inp.mature_len,
+        inp.parent_scored_cols,
+        inp.parent_scored_span,
+    ) else {
+        return FitnessEvalOutcome::AbstainedLowCoverage {
+            aligned_cov_pct: aligned_coverage_pct(inp.parent_scored_cols, inp.mature_len),
+            reference: anchor,
+        };
+    };
+    let mut summary = inp.acc_fitness.summary.clone();
+    summary.reference_accession = Some(parent.label.clone());
+    summary.reference_pct_id = (parent_pct_id * 10.0).round() / 10.0;
+    summary.fitness_scope = Some(fitness_scope);
+    summary.unscored_out_of_domain_positions = match (fitness_scope, inp.mature_view) {
+        (FitnessScope::DomainScoped { scored_span, .. }, Some(mature)) => {
+            collect_unscored_out_of_domain_positions(mature, &parent.residues, scored_span)
+        }
+        _ => Vec::new(),
+    };
+    apply_explicit_parent_fitness_lockstep(&mut summary, inp.unanchored_guard);
+    let aligned_u16 = u16::try_from(inp.parent_scored_cols).unwrap_or(u16::MAX);
+    FitnessEvalOutcome::scored_with_aligned_cols(summary, anchor, aligned_u16)
 }
 
 pub(crate) fn build_multidomain_fitness_outcome(
@@ -1866,41 +1946,7 @@ pub(crate) fn build_multidomain_fitness_outcome(
         return FitnessEvalOutcome::NotApplicable;
     }
     if let Some(parent) = inp.explicit_parent {
-        let anchor = ReferenceAnchor::ExplicitParent {
-            label: parent.label.clone(),
-        };
-        let parent_pct_id = aligned_identity_pct_from_counts(inp.parent_exact, inp.parent_denom);
-        if parent_pct_id < MIN_PARENT_FITNESS_IDENTITY_PCT {
-            return FitnessEvalOutcome::AbstainedLowIdentity {
-                aligned_pct_id: parent_pct_id,
-                reference: anchor,
-            };
-        }
-        if inp.max_domain_neff <= 1.5 {
-            return FitnessEvalOutcome::AbstainedShallowClade {
-                neff: inp.max_domain_neff,
-                aligned_pct_id: parent_pct_id,
-                reason: ShallowCladeReason::SingletonOrLowNeff,
-            };
-        }
-        let Some(fitness_scope) = resolve_explicit_parent_fitness_scope(
-            inp.mature_len,
-            inp.parent_scored_cols,
-            inp.parent_scored_span,
-        ) else {
-            return FitnessEvalOutcome::AbstainedLowCoverage {
-                aligned_cov_pct: aligned_coverage_pct(inp.parent_scored_cols, inp.mature_len),
-                reference: anchor,
-            };
-        };
-        let mut summary = inp.acc_fitness.summary;
-        summary.reference_accession = Some(parent.label.clone());
-        summary.reference_pct_id = (parent_pct_id * 10.0).round() / 10.0;
-        summary.fitness_scope = Some(fitness_scope);
-        summary.unscored_out_of_domain_positions.clear();
-        apply_fitness_effect_class_lockstep(&mut summary, inp.unanchored_guard, false);
-        let aligned_u16 = u16::try_from(inp.parent_scored_cols).unwrap_or(u16::MAX);
-        return FitnessEvalOutcome::scored_with_aligned_cols(summary, anchor, aligned_u16);
+        return build_multidomain_explicit_parent_fitness_outcome(&inp, parent);
     }
     let anchor = if inp.unanchored_guard.anchoring.is_explicit() {
         ReferenceAnchor::ExplicitClusterCentroid {
@@ -2060,6 +2106,7 @@ struct MultiDomainEvalState {
     parent_denom: usize,
     parent_scored_cols: usize,
     parent_scored_span: Option<ConstructSpan1>,
+    parent_guard_flags: ParentWindowGuardFlags,
     fitness_contributing_windows: Vec<(DomainResidueMap, Vec<Option<CentroidCol0>>)>,
     scope_guards: DomainScopedFitnessGuards,
     any_evaluated: bool,
@@ -2477,19 +2524,43 @@ fn resolve_explicit_parent_single_chain_fitness_outcome(
         fit.reference_accession = Some(parent.label.clone());
     }
     fit.fitness_scope = Some(fitness_scope);
-    fit.unscored_out_of_domain_positions.clear();
-    let effective_guard = FitnessUnanchoredGuard {
-        anchoring: FitnessAnchoringMode::ExplicitParent,
-        has_unanchored_ultraconserved_deletion: has_high_confidence_core_deletion(
-            inp.violations,
-            FitnessAnchoringMode::ExplicitParent,
-        ),
-        has_ultraconserved_error: has_ultraconserved_error(inp.violations),
-        has_unanchored_impossible_site: false,
+    fit.unscored_out_of_domain_positions = match fitness_scope {
+        FitnessScope::DomainScoped { scored_span, .. } => {
+            collect_unscored_out_of_domain_positions(mature, &parent.residues, scored_span)
+        }
+        FitnessScope::WholeCargo => Vec::new(),
     };
-    apply_fitness_effect_class_lockstep(&mut fit, effective_guard, false);
+    let scoped_guard = build_scoped_explicit_parent_guard(inp.violations, fitness_scope);
+    apply_explicit_parent_fitness_lockstep(&mut fit, scoped_guard);
     let aligned_u16 = u16::try_from(parent_scored_cols).unwrap_or(u16::MAX);
     FitnessEvalOutcome::scored_with_aligned_cols(fit, anchor, aligned_u16)
+}
+
+fn build_scoped_explicit_parent_guard(
+    violations: &[ConstructColumnViolationDto],
+    fitness_scope: FitnessScope,
+) -> FitnessUnanchoredGuard {
+    let scoped_viols: Vec<ConstructColumnViolationDto> = match fitness_scope {
+        FitnessScope::DomainScoped { scored_span, .. } => violations
+            .iter()
+            .filter(|v| {
+                v.query_pos_1based.is_some_and(|p| {
+                    p.get() >= scored_span.start_1based() && p.get() <= scored_span.end_1based()
+                })
+            })
+            .cloned()
+            .collect(),
+        FitnessScope::WholeCargo => violations.to_vec(),
+    };
+    FitnessUnanchoredGuard {
+        anchoring: FitnessAnchoringMode::ExplicitParent,
+        has_unanchored_ultraconserved_deletion: has_high_confidence_core_deletion(
+            &scoped_viols,
+            FitnessAnchoringMode::ExplicitParent,
+        ),
+        has_ultraconserved_error: has_ultraconserved_error(&scoped_viols),
+        has_unanchored_impossible_site: false,
+    }
 }
 
 fn resolve_single_chain_fitness_outcome(
@@ -2842,6 +2913,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 domain_attribution: args.domain_attribution.as_ref(),
             });
         accumulate_window_mature_fitness(state, args, win_cols_opt.as_deref(), mpnn_cache);
+        if explicit_parent_slice.is_some() {
+            state.parent_guard_flags.has_ultraconserved_error |=
+                has_ultraconserved_error(&win_viols);
+            state.parent_guard_flags.has_ultraconserved_deletion |=
+                has_high_confidence_core_deletion(&win_viols, FitnessAnchoringMode::ExplicitParent);
+        }
         state.any_unanchored_impossible_site |= win_impossible;
         state.total_aligned_cols += win_cols_opt
             .as_deref()
@@ -2922,6 +2999,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         self,
         eval_in: &CladeEpistasisEvalInput<'_>,
         arch: &ChainDomainArchitecture<'_>,
+        mature_view: Option<MatureCargoView<'_>>,
         mature_bounds: Option<(usize, usize)>,
         mature_len: usize,
         mut state: MultiDomainEvalState,
@@ -2966,6 +3044,22 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             .domain_cover()
             .first()
             .and_then(|hit| self.lookup_cluster_centroid_accession(hit.cluster_id));
+        let fitness_guard = if eval_in.explicit_parent.is_some() {
+            FitnessUnanchoredGuard {
+                anchoring: FitnessAnchoringMode::ExplicitParent,
+                has_ultraconserved_error: state.parent_guard_flags.has_ultraconserved_error,
+                has_unanchored_impossible_site: false,
+                has_unanchored_ultraconserved_deletion: state
+                    .parent_guard_flags
+                    .has_ultraconserved_deletion,
+            }
+        } else {
+            FitnessUnanchoredGuard::from_violations(
+                has_explicit_reference_parent,
+                state.any_unanchored_impossible_site,
+                &state.merged_violations,
+            )
+        };
         let raw_fitness_outcome = build_multidomain_fitness_outcome(MultiDomainFitnessInput {
             any_evaluated: state.any_evaluated,
             max_domain_neff: state.max_domain_neff,
@@ -2977,12 +3071,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             scope_guards: state.scope_guards,
             primary_centroid_acc,
             acc_fitness: std::mem::take(&mut state.acc_fitness),
-            unanchored_guard: FitnessUnanchoredGuard::from_violations(
-                has_explicit_reference_parent,
-                state.any_unanchored_impossible_site,
-                &state.merged_violations,
-            ),
+            unanchored_guard: fitness_guard,
             explicit_parent: eval_in.explicit_parent,
+            mature_view,
             parent_exact: state.parent_exact,
             parent_denom: state.parent_denom,
             parent_scored_cols: state.parent_scored_cols,
@@ -3087,7 +3178,14 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             );
         }
 
-        self.finalize_multidomain_state_outcome(eval_in, arch, mature_bounds, mature_len, state)
+        self.finalize_multidomain_state_outcome(
+            eval_in,
+            arch,
+            mature_view,
+            mature_bounds,
+            mature_len,
+            state,
+        )
     }
 
     fn lookup_cluster_centroid_accession(self, cluster_id: ClusterId) -> Option<String> {

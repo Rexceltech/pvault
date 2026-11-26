@@ -478,6 +478,89 @@ struct GlocalMpnnParentSlice<'a> {
     clippy::cast_precision_loss,
     reason = "Protein chain lengths <= 16,384 fit losslessly in f32 mantissa"
 )]
+fn p3d_parent_overlay_stats(
+    parent_sub: &[Residue],
+    ref_to_atom: &[Option<usize>],
+    active_3d: &[Residue],
+) -> (usize, usize, f32) {
+    let mut mapped_parent_atoms = 0usize;
+    let mut p3d_parent_exact = 0usize;
+    for (r_idx, &atom_opt) in ref_to_atom.iter().enumerate() {
+        if let Some(a_idx) = atom_opt
+            && let Some(&t_aa) = active_3d.get(a_idx)
+        {
+            mapped_parent_atoms += 1;
+            if parent_sub[r_idx] == t_aa {
+                p3d_parent_exact += 1;
+            }
+        }
+    }
+    let parent_cov_frac = (mapped_parent_atoms as f32) / (parent_sub.len().max(1) as f32);
+    (mapped_parent_atoms, p3d_parent_exact, parent_cov_frac)
+}
+
+/// When a full-length explicit parent + query span exceeds a single crystallized 3D domain
+/// (`parent_cov_frac < MIN_MPNN_3D_ONLY_COVERAGE_FRAC`), narrows `(q_lo..=q_hi, p_lo..=p_hi)` to
+/// the contiguous 3D-modeled domain span so `DomainScoped` MPNN scoring still evaluates modeled
+/// mutations while tracking out-of-domain query mutations in `unscored_out_of_domain_positions`.
+fn restrict_parent_slice_to_3d_domain<'a>(
+    mature: &'a [Residue],
+    p_res: &'a [Residue],
+    proj: &FrameProjection<Construct, Construct>,
+    p3d: &PrecomputedCluster3d,
+    active_3d: &[Residue],
+    bounds: (usize, usize, usize),
+    ref_to_atom: &[Option<usize>],
+) -> Option<GlocalMpnnParentSlice<'a>> {
+    let (q_lo, q_hi, p_lo) = bounds;
+    let first_m = ref_to_atom.iter().position(Option::is_some)?;
+    let last_m = ref_to_atom.iter().rposition(Option::is_some)?;
+    if first_m == 0 && last_m + 1 >= ref_to_atom.len() {
+        return None;
+    }
+    let new_p_lo = p_lo + first_m;
+    let new_p_hi = p_lo + last_m;
+    if new_p_hi.saturating_sub(new_p_lo).saturating_add(1) < MIN_EXPLICIT_PARENT_HOMOLOGY_COLS {
+        return None;
+    }
+    let (mut fq_m, mut lq_m, mut mapped_q_cols) = (None, 0usize, 0usize);
+    for qi in q_lo..=q_hi {
+        if let Some(p0) = proj.project_raw_0based(qi) {
+            let pi = p0.as_usize();
+            if (new_p_lo..=new_p_hi).contains(&pi) {
+                fq_m.get_or_insert(qi);
+                lq_m = qi;
+                mapped_q_cols += 1;
+            }
+        }
+    }
+    let new_q_lo = fq_m?;
+    if mapped_q_cols < MIN_EXPLICIT_PARENT_HOMOLOGY_COLS {
+        return None;
+    }
+    let parent_sub = &p_res[new_p_lo..=new_p_hi];
+    let (overlaid_parent, narrowed_ref_to_atom) =
+        overlay_reference_onto_p3d_template(p3d, parent_sub)?;
+    let (mapped, exact, cov_frac) =
+        p3d_parent_overlay_stats(parent_sub, &narrowed_ref_to_atom, active_3d);
+    if mapped == 0 || cov_frac < MIN_MPNN_3D_ONLY_COVERAGE_FRAC || exact.saturating_mul(2) < mapped
+    {
+        return None;
+    }
+    Some(GlocalMpnnParentSlice {
+        q_lo: new_q_lo,
+        q_hi: lq_m,
+        mature_sub: &mature[new_q_lo..=lq_m],
+        parent_sub,
+        overlaid_parent,
+        ref_to_atom: narrowed_ref_to_atom,
+    })
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Protein chain lengths <= 16,384 fit losslessly in f32 mantissa"
+)]
 fn extract_glocal_mpnn_explicit_parent_slice<'a>(
     mature: &'a [Residue],
     p_res: &'a [Residue],
@@ -553,24 +636,21 @@ fn extract_glocal_mpnn_explicit_parent_slice<'a>(
     } else {
         overlay_reference_onto_p3d_template(p3d, parent_sub)?
     };
-    let mut mapped_parent_atoms = 0usize;
-    let mut p3d_parent_exact = 0usize;
-    for (r_idx, &atom_opt) in ref_to_atom.iter().enumerate() {
-        if let Some(a_idx) = atom_opt
-            && let Some(&t_aa) = active_3d.get(a_idx)
-        {
-            mapped_parent_atoms += 1;
-            if parent_sub[r_idx] == t_aa {
-                p3d_parent_exact += 1;
-            }
-        }
-    }
-    let parent_cov_frac = (mapped_parent_atoms as f32) / (parent_sub.len().max(1) as f32);
+    let (mapped_parent_atoms, p3d_parent_exact, parent_cov_frac) =
+        p3d_parent_overlay_stats(parent_sub, &ref_to_atom, active_3d);
     if mapped_parent_atoms == 0
         || parent_cov_frac < MIN_MPNN_3D_ONLY_COVERAGE_FRAC
         || p3d_parent_exact.saturating_mul(2) < mapped_parent_atoms
     {
-        return None;
+        return restrict_parent_slice_to_3d_domain(
+            mature,
+            p_res,
+            &proj,
+            p3d,
+            active_3d,
+            (q_lo, q_hi, p_lo),
+            &ref_to_atom,
+        );
     }
     Some(GlocalMpnnParentSlice {
         q_lo,
@@ -656,7 +736,22 @@ fn evaluate_mpnn_3d_only_with_explicit_parent(
         });
     };
     res.summary.fitness_scope = Some(fitness_scope);
-    res.summary.unscored_out_of_domain_positions.clear();
+    res.summary.unscored_out_of_domain_positions = match fitness_scope {
+        pvault_core::epistasis::FitnessScope::DomainScoped { scored_span, .. } => {
+            super::domain_cover::collect_unscored_out_of_domain_positions_raw(
+                inp.mature_residues,
+                inp.mature_start_offset0,
+                &parent.residues,
+                scored_span,
+            )
+        }
+        pvault_core::epistasis::FitnessScope::WholeCargo => Vec::new(),
+    };
+    if res.summary.mutated_positions == 0
+        && !res.summary.unscored_out_of_domain_positions.is_empty()
+    {
+        return None;
+    }
     res.summary.fitness_source = Some(FitnessSource::Mpnn3dOnly);
     if res.summary.mutated_positions == 0
         && res.summary.reference_pct_id >= 99.95

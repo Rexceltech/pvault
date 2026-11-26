@@ -186,6 +186,7 @@ fn wave3b_ultraconserved_internal_deletion_promotes_effect_class_in_both_modes()
         scope_guards: DomainScopedFitnessGuards::default(),
         primary_centroid_acc: Some("P62593".to_owned()),
         explicit_parent: None,
+        mature_view: None,
         parent_exact: 0,
         parent_denom: 0,
         parent_scored_cols: 0,

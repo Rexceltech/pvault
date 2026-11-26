@@ -1325,3 +1325,115 @@ fn pr3_req3_multidomain_explicit_parent_and_chimera_unrelated_domain_isolation()
         rep.issues
     );
 }
+
+#[test]
+fn pr3_cr1_explicit_parent_domain_scoped_populates_unscored_out_of_domain_positions() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let models = write_tiny_mpnn_model(tmp.path());
+    // 160-aa full-length parent: MSA clade covers aa 1..=80 (50% cargo -> DomainScoped), while
+    // query mutates aa 140 (strictly outside scored_span 1..=80) plus aa 20 inside scored_span.
+    let dom1 = make_diverse_seq(80, 501);
+    let tail2 = make_diverse_seq(80, 502);
+    let full_parent = format!("{dom1}{tail2}");
+    let mut query_bytes = full_parent.as_bytes().to_vec();
+    query_bytes[19] = if query_bytes[19] == b'P' { b'W' } else { b'P' }; // pos 20 (inside 1..=80)
+    query_bytes[139] = if query_bytes[139] == b'P' { b'W' } else { b'P' }; // pos 140 (outside)
+    let query_seq = String::from_utf8(query_bytes).expect("utf8");
+
+    // 1. MSA explicit-parent DomainScoped populates unscored_out_of_domain_positions = [140] + passes Rule 23.
+    let sto =
+        build_deep_stockholm_with_members("D1_FAM", "PF99501.1", &dom1, &[("P_D1", &dom1)], 24);
+    let svc = build_vault_and_p3d(tmp.path(), &sto, Vec::new(), None);
+    let mut q = ConstructAuditQuery::new(&query_seq);
+    q.parent = Some(&full_parent);
+    q.include_epistasis = true;
+    let rep = svc
+        .audit_construct(&q)
+        .expect("domain-scoped explicit parent");
+    let fit = rep.chains[0]
+        .construct_fitness
+        .as_ref()
+        .expect("DomainScoped fitness");
+    assert!(matches!(
+        fit.fitness_scope,
+        Some(FitnessScope::DomainScoped { .. })
+    ));
+    assert_eq!(fit.unscored_out_of_domain_positions, vec![cpos(140)]);
+    assert!(
+        check_report_coherence(&rep).is_empty(),
+        "DomainScoped explicit-parent report must satisfy all coherence rules (incl. Rule 23): {:?}",
+        check_report_coherence(&rep)
+    );
+
+    // 2. Mpnn3dOnly explicit-parent DomainScoped also populates unscored_out_of_domain_positions = [140].
+    let p3d_d1 = build_synthetic_p3d(&parse_res(&dom1), "8DOM1_A");
+    let parent_obj = ResolvedParentChain {
+        label: "FULL_P".to_owned(),
+        source: ResolvedParentSource::RawSequence {
+            label: "FULL_P".to_owned(),
+        },
+        residues: parse_res(&full_parent),
+    };
+    let mut cache = ChainMpnnCache::default();
+    let mpnn_out = try_evaluate_mpnn_3d_only_fitness_outcome(
+        &Mpnn3dOnlyEvalInput {
+            mature_residues: &parse_res(&query_seq),
+            mature_start_offset0: 0,
+            p3d: &p3d_d1,
+            mpnn_models: &models,
+            explicit_cluster_selector: false,
+            explicit_parent: Some(&parent_obj),
+        },
+        &mut cache,
+    )
+    .expect("Mpnn3dOnly DomainScoped");
+    let mpnn_sum = mpnn_out.scored().expect("Mpnn3dOnly scored");
+    assert!(matches!(
+        mpnn_sum.fitness_scope,
+        Some(FitnessScope::DomainScoped { .. })
+    ));
+    assert_eq!(mpnn_sum.unscored_out_of_domain_positions, vec![cpos(140)]);
+}
+
+#[test]
+fn pr3_cr1_multidomain_chimera_zero_mut_parent_domain_immune_to_unanchored_partner() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // Domain A (75 aa): query matches parent `P_DOMA` 100% (0 mutations, ΔE = 0.00).
+    // Domain B (75 aa): unrelated unanchored partner carrying an extreme conserved-column
+    // difference (`col_impossible` -> `ConservativeWarning` / `any_unanchored_impossible_site = true`).
+    let dom_a = make_diverse_seq(75, 601);
+    let dom_b_cent = make_diverse_seq(75, 602);
+    let mut dom_b_orth_bytes = dom_b_cent.as_bytes().to_vec();
+    dom_b_orth_bytes[35] = if dom_b_orth_bytes[35] == b'P' {
+        b'W'
+    } else {
+        b'P'
+    };
+    let dom_b_orth = String::from_utf8(dom_b_orth_bytes).expect("utf8");
+    let chimera = format!("{dom_a}GGGGSGGGGSGGGGS{dom_b_orth}");
+
+    let sto = format!(
+        "{}{}",
+        build_deep_stockholm_with_members("CHIM_A", "PF99601.1", &dom_a, &[("P_DOMA", &dom_a)], 24),
+        build_deep_stockholm_with_members("CHIM_B", "PF99602.1", &dom_b_cent, &[], 24),
+    );
+    let svc = build_vault_and_p3d(tmp.path(), &sto, Vec::new(), None);
+    let mut q = ConstructAuditQuery::new(&chimera);
+    q.parent = Some("P_DOMA");
+    q.include_epistasis = true;
+    let rep = svc.audit_construct(&q).expect("chimera zero-mut parent");
+    let fit = rep.chains[0]
+        .construct_fitness
+        .as_ref()
+        .expect("parent-matched domain A fitness");
+    assert_eq!(fit.mutated_positions, 0);
+    assert_eq!(fit.delta_e_total, 0.0);
+    assert_eq!(fit.effect_class, Some(MutationalEffectClass::NearlyNeutral));
+    assert!(
+        !rep.issues
+            .iter()
+            .any(|d| d.code == AuditDiagnosticCode::EvolutionaryFitnessDestabilizing),
+        "Unanchored chimeric partner defect must NOT flip 0-mutation parent match to Destabilizing: {:?}",
+        rep.issues
+    );
+}
