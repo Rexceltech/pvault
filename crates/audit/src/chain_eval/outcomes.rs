@@ -24,7 +24,7 @@ use pvault_core::biophysics::{
     TopologySpanKind,
 };
 use pvault_core::epistasis::ConstructFitnessSummary;
-use pvault_core::types::{CofactorClass, ConstructSpan1};
+use pvault_core::types::{CofactorClass, ConstructPos1, ConstructSpan1};
 use pvault_query::service::ConstructRescueReportDto;
 
 /// Closed 1-byte classification of why soluble-core cropping trimmed terminal overhang(s)
@@ -455,9 +455,13 @@ fn format_acc_label(noun: &str, acc: Option<&str>) -> String {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) enum FitnessEvalOutcome {
     Scored {
-        summary: ConstructFitnessSummary,
+        summary: Box<ConstructFitnessSummary>,
         verdict: FitnessVerdict,
         reference: ReferenceAnchor,
+        /// Exact aligned mature-cargo column count backing `summary` (internal; 0 wire bytes),
+        /// used by [`Self::for_cropped_span`] for non-inflating post-crop coverage projection
+        /// (`INV-PR4-FITNESS-SCOPE-1`).
+        aligned_cols_in_mature: u16,
     },
     AbstainedLowIdentity {
         aligned_pct_id: f32,
@@ -482,20 +486,41 @@ pub(crate) enum FitnessEvalOutcome {
 }
 
 impl FitnessEvalOutcome {
+    /// Constructs a [`Self::Scored`] outcome with its calibrated [`FitnessVerdict`] (`INV-W4A-3`),
+    /// explicit [`ReferenceAnchor`] provenance (`INV-P0-2-FITNESS-LOCKSTEP-SORT`), and exact
+    /// mature-cargo aligned column count (`INV-PR4-FITNESS-SCOPE-1`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn scored_with_aligned_cols(
+        summary: ConstructFitnessSummary,
+        reference: ReferenceAnchor,
+        aligned_cols_in_mature: u16,
+    ) -> Self {
+        let verdict = FitnessVerdict::from_evaluated_summary(&summary);
+        Self::Scored {
+            summary: Box::new(summary),
+            verdict,
+            reference,
+            aligned_cols_in_mature,
+        }
+    }
+
     /// Constructs a [`Self::Scored`] outcome with its calibrated [`FitnessVerdict`] (`INV-W4A-3`)
     /// and explicit [`ReferenceAnchor`] provenance (`INV-P0-2-FITNESS-LOCKSTEP-SORT`).
+    #[cfg(test)]
     #[inline]
     #[must_use]
     pub(crate) fn scored_from_summary_with_anchor(
         summary: ConstructFitnessSummary,
         reference: ReferenceAnchor,
     ) -> Self {
-        let verdict = FitnessVerdict::from_evaluated_summary(&summary);
-        Self::Scored {
-            summary,
-            verdict,
-            reference,
-        }
+        let fallback_cols = match summary.fitness_scope {
+            Some(pvault_core::epistasis::FitnessScope::DomainScoped { scored_span, .. }) => {
+                scored_span.len_u16()
+            }
+            _ => 0,
+        };
+        Self::scored_with_aligned_cols(summary, reference, fallback_cols)
     }
 
     #[cfg(test)]
@@ -510,14 +535,96 @@ impl FitnessEvalOutcome {
 
     #[inline]
     #[must_use]
-    pub(crate) const fn scored(&self) -> Option<&ConstructFitnessSummary> {
+    pub(crate) fn scored(&self) -> Option<&ConstructFitnessSummary> {
         match self {
-            Self::Scored { summary, .. } => Some(summary),
+            Self::Scored { summary, .. } => Some(summary.as_ref()),
             Self::AbstainedLowIdentity { .. }
             | Self::AbstainedLowCoverage { .. }
             | Self::AbstainedShallowClade { .. }
             | Self::AbstainedUnanchoredOrtholog { .. }
             | Self::NotApplicable => None,
+        }
+    }
+
+    /// Projects [`Self`] onto a `CroppedCore` span (`rec_span`) without inflating coverage across
+    /// internal gaps or leaking excised `unscored_out_of_domain_positions` (`INV-PR4-FITNESS-SCOPE-1`).
+    #[must_use]
+    pub(crate) fn for_cropped_span(&self, rec_span: ConstructSpan1) -> Self {
+        let Self::Scored {
+            summary,
+            verdict,
+            reference,
+            aligned_cols_in_mature,
+        } = self
+        else {
+            return self.clone();
+        };
+        let Some(pvault_core::epistasis::FitnessScope::DomainScoped { scored_span, .. }) =
+            summary.fitness_scope
+        else {
+            return self.clone();
+        };
+        let rs = rec_span.start_1based();
+        let re = rec_span.end_1based();
+        let Some(clipped_span) = ConstructSpan1::from_raw_1based(
+            scored_span.start_1based().max(rs),
+            scored_span.end_1based().min(re),
+        ) else {
+            return Self::NotApplicable;
+        };
+        let trimmed_from_scored = clipped_span
+            .start_1based()
+            .saturating_sub(scored_span.start_1based())
+            .saturating_add(
+                scored_span
+                    .end_1based()
+                    .saturating_sub(clipped_span.end_1based()),
+            );
+        let base_aligned = if *aligned_cols_in_mature > 0 {
+            *aligned_cols_in_mature
+        } else {
+            scored_span.len_u16()
+        };
+        let cropped_aligned_cols = base_aligned
+            .saturating_sub(trimmed_from_scored)
+            .min(clipped_span.len_u16());
+        let glocal_min = pvault_core::epistasis::GLOCAL_MIN_DOMAIN_LEN;
+        if clipped_span.len_u16() < glocal_min || cropped_aligned_cols < glocal_min {
+            return Self::NotApplicable;
+        }
+        let cs = clipped_span.start_1based();
+        let ce = clipped_span.end_1based();
+        let filtered_unscored: Vec<ConstructPos1> = summary
+            .unscored_out_of_domain_positions
+            .iter()
+            .copied()
+            .filter(|p| {
+                let v = p.get();
+                v >= rs && v <= re && (v < cs || v > ce)
+            })
+            .collect();
+        let cropped_cov_pct = ((f32::from(cropped_aligned_cols) * 100.0
+            / f32::from(rec_span.len_u16().max(1)))
+        .clamp(0.1, 100.0)
+            * 10.0)
+            .round()
+            / 10.0;
+        let next_scope = if filtered_unscored.is_empty() && cropped_cov_pct >= 75.0 {
+            pvault_core::epistasis::FitnessScope::WholeCargo
+        } else {
+            pvault_core::epistasis::FitnessScope::DomainScoped {
+                scored_span: clipped_span,
+                cargo_coverage_pct: cropped_cov_pct,
+            }
+        };
+        let mut updated = summary.as_ref().clone();
+        updated.fitness_scope = Some(next_scope);
+        updated.unscored_out_of_domain_positions = filtered_unscored;
+        Self::Scored {
+            summary: Box::new(updated),
+            verdict: *verdict,
+            reference: reference.clone(),
+            aligned_cols_in_mature: cropped_aligned_cols,
         }
     }
 }
@@ -786,7 +893,7 @@ impl CladeEvalOutcome {
                         aligned_span: cropped_aligned_span,
                         unaudited_segments: cropped_unaudited,
                         violations: cropped_violations,
-                        fitness: fitness.clone(),
+                        fitness: fitness.for_cropped_span(span),
                     }
                 }
             }

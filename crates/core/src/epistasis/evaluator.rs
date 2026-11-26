@@ -100,6 +100,26 @@ impl MutationalEffectClass {
     }
 }
 
+/// Closed 4-surface coverage scope ADT governing whether a [`ConstructFitnessSummary`] scores
+/// the whole mature cargo (`>= 75.0%` aligned) or a validated globular domain span
+/// (`INV-PR4-FITNESS-SCOPE-1`, `RW-12`).
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FitnessScope {
+    /// Aligned mature-cargo coverage is `>= 75.0%` (`MIN_PARENT_FITNESS_COVERAGE_PCT`).
+    WholeCargo,
+    /// Aligned mature-cargo coverage is `< 75.0%` (e.g., IDR-flanked or variable-loop protein)
+    /// while meeting the `>= GLOCAL_MIN_DOMAIN_LEN` (`50 aa`) glocal-regime, zero-unaudited-chimera,
+    /// and `>= 90.0%` parent-identity domain-scoped gates.
+    DomainScoped {
+        /// 1-based inclusive expressed-frame envelope of scored mature residues (`⊆ mature_span`).
+        scored_span: ConstructSpan1,
+        /// Percentage of mature cargo aligned inside `scored_span` (`(0.0, 100.0]`, 1 decimal place).
+        cargo_coverage_pct: f32,
+    },
+}
+
 /// Cohesive zero-shot epistatic construct fitness summary with explicit parent-reference provenance (`INV-AUDIT-CLADE-VS-PARENT-FITNESS-1`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(
@@ -124,6 +144,14 @@ pub struct ConstructFitnessSummary {
     /// Scoring modality provenance (`msa_only` | `mpnn_3d_only` | `msa_plus_mpnn_3d`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fitness_source: Option<FitnessSource>,
+    /// Coverage scope provenance (`whole_cargo` vs. `domain_scoped`, `INV-PR4-FITNESS-SCOPE-1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fitness_scope: Option<FitnessScope>,
+    /// Sorted, deduplicated 1-based expressed-frame positions where the query differs from the
+    /// matched reference parent strictly outside `FitnessScope::DomainScoped.scored_span`
+    /// (`<= 32` entries; always empty and omitted for `WholeCargo`, `INV-PR4-FITNESS-SCOPE-1`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unscored_out_of_domain_positions: Vec<ConstructPos1>,
 }
 
 impl Default for ConstructFitnessSummary {
@@ -138,6 +166,8 @@ impl Default for ConstructFitnessSummary {
             reference_pct_id: 0.0,
             mpnn_3d_delta_e: None,
             fitness_source: None,
+            fitness_scope: None,
+            unscored_out_of_domain_positions: Vec::new(),
         }
     }
 }
@@ -2071,6 +2101,8 @@ impl HoistedClusterEpistasisTable {
                 reference_pct_id: 100.0,
                 mpnn_3d_delta_e: None,
                 fitness_source: Some(FitnessSource::MsaOnly),
+                fitness_scope: None,
+                unscored_out_of_domain_positions: Vec::new(),
             };
         }
         let pair_id =
@@ -2092,6 +2124,8 @@ impl HoistedClusterEpistasisTable {
                 reference_pct_id,
                 mpnn_3d_delta_e: None,
                 fitness_source: Some(FitnessSource::MsaOnly),
+                fitness_scope: None,
+                unscored_out_of_domain_positions: Vec::new(),
             };
         }
         let mut_fit = self.evaluate_construct_residues_glocal(construct_residues);
@@ -2110,6 +2144,8 @@ impl HoistedClusterEpistasisTable {
             reference_pct_id,
             mpnn_3d_delta_e: None,
             fitness_source: Some(FitnessSource::MsaOnly),
+            fitness_scope: None,
+            unscored_out_of_domain_positions: Vec::new(),
         }
     }
 
@@ -2144,6 +2180,8 @@ impl HoistedClusterEpistasisTable {
             reference_pct_id,
             mpnn_3d_delta_e: None,
             fitness_source: Some(FitnessSource::MsaOnly),
+            fitness_scope: None,
+            unscored_out_of_domain_positions: Vec::new(),
         }
     }
 

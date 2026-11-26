@@ -192,7 +192,7 @@ fn format_free_cys_preview(
 /// Closed 1-byte one-click action policy for `DISULFIDE_IN_CYTOSOLIC` (`INV-S3A-CYTO-SS-ACTION-7`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum DisulfideCytosolicActionPolicy {
+pub(crate) enum DisulfideCytosolicActionPolicy {
     SwitchToMembrane = 1,
     SuppressActionMembraneOrOmp = 2,
     SuppressActionCytosolicAuthority = 3,
@@ -203,7 +203,7 @@ const _: () = assert!(core::mem::size_of::<DisulfideCytosolicActionPolicy>() == 
 const _: () = assert!(core::mem::size_of::<Option<DisulfideCytosolicActionPolicy>>() == 1);
 
 impl DisulfideCytosolicActionPolicy {
-    fn classify(chain: &ChainViabilityDto, biology: ChainBiologyClass) -> Self {
+    pub(crate) fn classify(chain: &ChainViabilityDto, biology: ChainBiologyClass) -> Self {
         if chain.tm_helices >= 2 {
             return Self::SwitchToMembrane;
         }
@@ -636,12 +636,19 @@ fn append_chain_3d_surface_diagnostics(
     }
 }
 
-fn format_top_violation_detail(top_v: &ConstructColumnViolationDto, total_count: usize) -> String {
+pub(crate) fn format_top_violation_detail(
+    top_v: &ConstructColumnViolationDto,
+    total_count: usize,
+) -> String {
     let cofactor_tag = if top_v.in_cofactor_contact {
         ", cofactor contact"
     } else {
         ""
     };
+    let domain_tag = top_v
+        .domain_attribution
+        .as_ref()
+        .map_or_else(String::new, |d| format!(", domain {}", d.label));
     let lead = match top_v.defect_kind {
         ConstructDefectKind::Substituted => {
             let q_tok = match (&top_v.actual_residue, top_v.query_pos_1based) {
@@ -650,7 +657,7 @@ fn format_top_violation_detail(top_v: &ConstructColumnViolationDto, total_count:
                 _ => "Query".to_owned(),
             };
             format!(
-                "{q_tok} != consensus '{}' (MSA col {}, H = {:.2} bits{cofactor_tag})",
+                "{q_tok} != consensus '{}' (MSA col {}, H = {:.2} bits{cofactor_tag}{domain_tag})",
                 top_v.conserved_residue, top_v.centroid_col_1based, top_v.shannon_entropy_bits
             )
         }
@@ -660,7 +667,7 @@ fn format_top_violation_detail(top_v: &ConstructColumnViolationDto, total_count:
                 |pos| format!("near Query aa {pos}"),
             );
             format!(
-                "Deleted consensus '{}' {q_loc} (MSA col {}, H = {:.2} bits{cofactor_tag})",
+                "Deleted consensus '{}' {q_loc} (MSA col {}, H = {:.2} bits{cofactor_tag}{domain_tag})",
                 top_v.conserved_residue, top_v.centroid_col_1based, top_v.shannon_entropy_bits
             )
         }
@@ -678,22 +685,22 @@ pub(crate) enum OrthologComplexContext {
     Heteromer { top_in_paired_species: bool },
 }
 
-pub(super) struct EvolutionaryDiagnosticsCtx<'a> {
-    pub(super) vault_name: Option<&'a str>,
-    pub(super) policy: AuditPolicyContext,
-    pub(super) execution_mode: ChainAuditExecutionMode,
-    pub(super) ortholog_ctx: OrthologComplexContext,
-    pub(super) biology: ChainBiologyClass,
-    pub(super) mature_post_sp_gravy: Option<f32>,
-    pub(super) surface_cys_eval: &'a SurfaceCysEval,
-    pub(super) clade_outcome: &'a CladeEvalOutcome,
-    pub(super) mpnn_3d_fitness_outcome: Option<&'a FitnessEvalOutcome>,
-    pub(super) domain_completeness: DomainCompleteness,
-    pub(super) pross_outcome:
+pub(crate) struct EvolutionaryDiagnosticsCtx<'a> {
+    pub(crate) vault_name: Option<&'a str>,
+    pub(crate) policy: AuditPolicyContext,
+    pub(crate) execution_mode: ChainAuditExecutionMode,
+    pub(crate) ortholog_ctx: OrthologComplexContext,
+    pub(crate) biology: ChainBiologyClass,
+    pub(crate) mature_post_sp_gravy: Option<f32>,
+    pub(crate) surface_cys_eval: &'a SurfaceCysEval,
+    pub(crate) clade_outcome: &'a CladeEvalOutcome,
+    pub(crate) mpnn_3d_fitness_outcome: Option<&'a FitnessEvalOutcome>,
+    pub(crate) domain_completeness: DomainCompleteness,
+    pub(crate) pross_outcome:
         &'a RescueTrackOutcome<pvault_3d::ProssRescueMutationDto, ProssRescueAbstention>,
-    pub(super) serp_outcome: &'a RescueTrackOutcome<pvault_3d::SerpPatchDto, SerpRescueAbstention>,
-    pub(super) has_batch_construct_seqs: bool,
-    pub(super) has_dms_span: bool,
+    pub(crate) serp_outcome: &'a RescueTrackOutcome<pvault_3d::SerpPatchDto, SerpRescueAbstention>,
+    pub(crate) has_batch_construct_seqs: bool,
+    pub(crate) has_dms_span: bool,
 }
 
 fn cmp_violation_priority(
@@ -720,6 +727,12 @@ fn cmp_violation_priority(
                 .cmp(&b.query_pos_1based.map_or(u16::MAX, ConstructPos1::get))
         })
         .then_with(|| a.centroid_col_1based.cmp(&b.centroid_col_1based))
+        .then_with(|| {
+            a.domain_attribution
+                .as_ref()
+                .map(|d| d.cluster_id.get())
+                .cmp(&b.domain_attribution.as_ref().map(|d| d.cluster_id.get()))
+        })
 }
 
 fn append_clade_violations_diagnostic(
@@ -896,7 +909,8 @@ fn append_evaluated_clade_diagnostics(
                 verdict: FitnessVerdict::NeutralOrBeneficial,
                 ..
             } if summary.delta_e_total.is_finite() && summary.delta_e_total >= -1.0 => {
-                format!(", ΔE = {:+.2}", summary.delta_e_total)
+                let scope_note = format_fitness_scope_clause(summary);
+                format!(", ΔE = {:+.2}{scope_note}", summary.delta_e_total)
             }
             _ => String::new(),
         };
@@ -1080,6 +1094,49 @@ fn append_shallow_clade_fitness_skipped(
     ));
 }
 
+fn format_fitness_scope_clause(
+    summary: &pvault_core::epistasis::ConstructFitnessSummary,
+) -> String {
+    let Some(pvault_core::epistasis::FitnessScope::DomainScoped {
+        scored_span,
+        cargo_coverage_pct,
+    }) = summary.fitness_scope
+    else {
+        return String::new();
+    };
+    let unscored_note = if summary.unscored_out_of_domain_positions.is_empty() {
+        String::new()
+    } else {
+        let preview = summary
+            .unscored_out_of_domain_positions
+            .iter()
+            .take(4)
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let extra = summary
+            .unscored_out_of_domain_positions
+            .len()
+            .saturating_sub(4);
+        if extra > 0 {
+            format!(
+                "; {} unscored out-of-domain position(s): aa {preview} (+{extra} more)",
+                summary.unscored_out_of_domain_positions.len()
+            )
+        } else {
+            format!(
+                "; {} unscored out-of-domain position(s): aa {preview}",
+                summary.unscored_out_of_domain_positions.len()
+            )
+        }
+    };
+    format!(
+        ", domain-scoped aa {}..={} ({cargo_coverage_pct:.1}% cargo{unscored_note})",
+        scored_span.start_1based(),
+        scored_span.end_1based()
+    )
+}
+
 fn append_destabilizing_fitness_warning(
     chain: &ChainViabilityDto,
     summary: &pvault_core::epistasis::ConstructFitnessSummary,
@@ -1100,6 +1157,7 @@ fn append_destabilizing_fitness_warning(
             summary.delta_e_total
         )
     };
+    let scope_clause = format_fitness_scope_clause(summary);
     out.push(
         ConstructDiagnosticItemDto::for_chain(
             chain,
@@ -1108,7 +1166,7 @@ fn append_destabilizing_fitness_warning(
             None,
             AuditDiagnosticCode::EvolutionaryFitnessDestabilizing,
             format!(
-                "{anchor_prefix} evolutionary fitness is destabilizing ({score_clause}, {} mutated position(s) vs. {ref_label} at {:.1}% identity; Hopf et al., 2017).",
+                "{anchor_prefix} evolutionary fitness is destabilizing ({score_clause}{scope_clause}, {} mutated position(s) vs. {ref_label} at {:.1}% identity; Hopf et al., 2017).",
                 summary.mutated_positions, summary.reference_pct_id
             ),
         )
@@ -1131,6 +1189,7 @@ fn append_fitness_outcome_diagnostic(
             summary,
             verdict,
             reference,
+            ..
         } => {
             if *verdict == FitnessVerdict::DeleteriousWarning {
                 append_destabilizing_fitness_warning(chain, summary, reference, out);
@@ -1215,7 +1274,7 @@ fn append_fitness_outcome_diagnostic(
     }
 }
 
-fn format_pross_skip_message(
+pub(crate) fn format_pross_skip_message(
     pross_outcome: &RescueTrackOutcome<pvault_3d::ProssRescueMutationDto, ProssRescueAbstention>,
     vault_name: Option<&str>,
     serp_is_skipped: bool,
@@ -1361,7 +1420,7 @@ fn append_rescue_track_diagnostics(
 /// soluble constructs, healthy integral membrane proteins, and healthy `Membrane`-intent OMP
 /// $\beta$-barrels (`OmpF`), while preserving rescue recommendations whenever an active
 /// expression, solubility, TM, aggregation, redox, buffer, or high-liability defect is present.
-fn chain_warrants_ortholog_rescue(
+pub(crate) fn chain_warrants_ortholog_rescue(
     chain: &ChainViabilityDto,
     ctx: &EvolutionaryDiagnosticsCtx<'_>,
     existing_diags: &[ConstructDiagnosticItemDto],
@@ -1596,7 +1655,7 @@ pub(crate) fn append_novelty_diagnostics(
     }
 }
 
-fn format_homolog_complex_coverage_range_note(
+pub(crate) fn format_homolog_complex_coverage_range_note(
     novelty_note: &str,
     top_assembly: Option<&SharedPdbAssemblyDto>,
 ) -> String {
@@ -1765,164 +1824,5 @@ pub(crate) fn collapse_uniform_opt_out_skipped_diagnostics(
             rule.code,
             rule.format_collapsed_message(n, policy),
         ));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::super::test_stub_chain;
-    use super::*;
-    use crate::chain_eval::{ChainTopologyClass, ResolvedSignalPeptide};
-
-    #[test]
-    fn outer_membrane_beta_barrel_pross_abstention_formats_scientific_copy() {
-        let outcome = RescueTrackOutcome::Skipped(ProssRescueAbstention::OuterMembraneBetaBarrel);
-        let msg = format_pross_skip_message(&outcome, Some("uniref30_2601"), true)
-            .expect("OuterMembraneBetaBarrel must emit PROSS skip message");
-        assert!(
-            msg.contains("outer-membrane")
-                && msg.contains("β-barrel")
-                && msg.contains("lipid-facing"),
-            "unexpected OMP PROSS abstention copy: {msg}"
-        );
-    }
-
-    #[test]
-    fn disulfide_in_cytosolic_action_policy_suppresses_secreted_switch_on_omp_tm_and_cytosolic_authority()
-     {
-        let omp_bio = ChainBiologyClass {
-            topology: ChainTopologyClass::OuterMembraneBetaBarrel,
-            signal_peptide: ResolvedSignalPeptide::None,
-            antibody_ig_v: false,
-        };
-        let soluble_bio = ChainBiologyClass {
-            topology: ChainTopologyClass::Globular,
-            signal_peptide: ResolvedSignalPeptide::None,
-            antibody_ig_v: false,
-        };
-        let mut ompa = test_stub_chain(1, "OmpA", 346);
-        assert_eq!(
-            DisulfideCytosolicActionPolicy::classify(&ompa, omp_bio),
-            DisulfideCytosolicActionPolicy::SuppressActionMembraneOrOmp
-        );
-
-        let mut tm_chain = test_stub_chain(2, "SingleTM", 200);
-        tm_chain.tm_helices = 1;
-        assert_eq!(
-            DisulfideCytosolicActionPolicy::classify(&tm_chain, soluble_bio),
-            DisulfideCytosolicActionPolicy::SuppressActionMembraneOrOmp
-        );
-
-        let mut sod1 = test_stub_chain(3, "SOD1", 154);
-        sod1.compartment_hints = vec!["cytoplasm".to_owned()];
-        assert_eq!(
-            DisulfideCytosolicActionPolicy::classify(&sod1, soluble_bio),
-            DisulfideCytosolicActionPolicy::SuppressActionCytosolicAuthority
-        );
-
-        ompa.compartment_hints = vec!["secreted".to_owned()];
-        assert_eq!(
-            DisulfideCytosolicActionPolicy::classify(&ompa, soluble_bio),
-            DisulfideCytosolicActionPolicy::SwitchToSecreted
-        );
-    }
-
-    #[test]
-    fn ortholog_rescue_gate_suppresses_healthy_soluble_and_omp_but_triggers_on_defects() {
-        let omp_bio = ChainBiologyClass {
-            topology: ChainTopologyClass::OuterMembraneBetaBarrel,
-            signal_peptide: ResolvedSignalPeptide::None,
-            antibody_ig_v: false,
-        };
-        let soluble_bio = ChainBiologyClass {
-            topology: ChainTopologyClass::Globular,
-            signal_peptide: ResolvedSignalPeptide::None,
-            antibody_ig_v: false,
-        };
-        let clade = CladeEvalOutcome::NoCluster;
-        let pross = RescueTrackOutcome::NotRequested;
-        let serp = RescueTrackOutcome::NotRequested;
-        let cys_skipped = SurfaceCysEval::Skipped;
-        let make_ctx = |intent, biology| EvolutionaryDiagnosticsCtx {
-            vault_name: None,
-            policy: AuditPolicyContext::new(
-                intent,
-                pvault_core::biophysics::ExpressionHost::Auto,
-                false,
-                false,
-            ),
-            execution_mode: ChainAuditExecutionMode::FullProtein,
-            ortholog_ctx: OrthologComplexContext::MonomerOrHomomer,
-            biology,
-            mature_post_sp_gravy: None,
-            surface_cys_eval: &cys_skipped,
-            clade_outcome: &clade,
-            mpnn_3d_fitness_outcome: None,
-            domain_completeness: DomainCompleteness::NotApplicable,
-            pross_outcome: &pross,
-            serp_outcome: &serp,
-            has_batch_construct_seqs: false,
-            has_dms_span: false,
-        };
-
-        let mut healthy_soluble = test_stub_chain(1, "GFP", 238);
-        healthy_soluble.cys_count = 2;
-        healthy_soluble.gravy = Some(-0.45);
-        healthy_soluble.protein_sol_score = Some(0.62);
-        let cyto_ctx = make_ctx(ConstructCompartmentIntent::Cytosolic, soluble_bio);
-        assert!(!chain_warrants_ortholog_rescue(
-            &healthy_soluble,
-            &cyto_ctx,
-            &[]
-        ));
-
-        // Healthy Membrane OMP β-barrel with lipid-facing SAP=1.80 is exempt
-        let mut healthy_omp = test_stub_chain(2, "OmpF", 362);
-        healthy_omp.gravy = Some(-0.20);
-        healthy_omp.surface_audit = Some(crate::dto::ChainSurfaceAuditDto {
-            max_sap_8a: 1.80,
-            ..crate::dto::ChainSurfaceAuditDto::default()
-        });
-        let omp_ctx = make_ctx(ConstructCompartmentIntent::Membrane, omp_bio);
-        assert!(!chain_warrants_ortholog_rescue(&healthy_omp, &omp_ctx, &[]));
-
-        // Defective soluble chain with low Protein-Sol score warrants ortholog rescue
-        let mut insoluble = healthy_soluble;
-        insoluble.protein_sol_score = Some(0.30);
-        assert!(chain_warrants_ortholog_rescue(&insoluble, &cyto_ctx, &[]));
-    }
-
-    #[test]
-    fn homolog_complex_coverage_range_formats_min_max_when_chains_differ() {
-        let asm = SharedPdbAssemblyDto {
-            pdb_id: "1FIN".to_owned(),
-            subunit_mappings: vec![
-                crate::dto::PdbSubunitMappingDto {
-                    query_chain_id: 1,
-                    pdb_chain: "A".to_owned(),
-                    template_accession: "1FIN_A".to_owned(),
-                    pct_id_1d: 99,
-                    cov_query: 100,
-                    tm_score: 0.98,
-                },
-                crate::dto::PdbSubunitMappingDto {
-                    query_chain_id: 2,
-                    pdb_chain: "B".to_owned(),
-                    template_accession: "1FIN_B".to_owned(),
-                    pct_id_1d: 99,
-                    cov_query: 60,
-                    tm_score: 0.96,
-                },
-            ],
-            max_pct_id_1d: 99,
-            max_cov_query: 100,
-            max_tm_score: 0.98,
-        };
-        let note = "Homologous experimental PDB complex 1FIN spans 2/2 chains (99% max id, 100% query coverage).";
-        let formatted = format_homolog_complex_coverage_range_note(note, Some(&asm));
-        assert!(
-            formatted.contains("60..100% query coverage"),
-            "Expected min..max coverage range, got: {formatted}"
-        );
     }
 }

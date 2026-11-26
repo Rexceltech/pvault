@@ -667,9 +667,30 @@ fn append_chain_fitness_and_epistasis_text(out: &mut String, ch: &ChainViability
         let src_clause = fit
             .fitness_source
             .map_or_else(String::new, |s| format!(", source = {}", s.as_str()));
+        let scope_clause = match fit.fitness_scope {
+            Some(pvault_core::epistasis::FitnessScope::DomainScoped {
+                scored_span,
+                cargo_coverage_pct,
+            }) => {
+                let unscored = if fit.unscored_out_of_domain_positions.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        ", +{} unscored out-of-domain",
+                        fit.unscored_out_of_domain_positions.len()
+                    )
+                };
+                format!(
+                    ", scope = domain_scoped (aa {}..={}, {cargo_coverage_pct:.1}% cargo{unscored})",
+                    scored_span.start_1based(),
+                    scored_span.end_1based()
+                )
+            }
+            Some(pvault_core::epistasis::FitnessScope::WholeCargo) | None => String::new(),
+        };
         let _ = writeln!(
             out,
-            "  Single Construct Fitness: ΔE_total = {:+.2} (ΔE_indep = {:+.2}, ΔE_epistatic = {:+.2}{mpnn_clause}, muts = {}, effect = {effect}{src_clause}{ref_clause})",
+            "  Single Construct Fitness: ΔE_total = {:+.2} (ΔE_indep = {:+.2}, ΔE_epistatic = {:+.2}{mpnn_clause}, muts = {}, effect = {effect}{src_clause}{scope_clause}{ref_clause})",
             fit.delta_e_total, fit.delta_e_indep, fit.delta_e_epistatic, fit.mutated_positions,
         );
     }

@@ -1600,45 +1600,165 @@ pub(super) fn sort_homolog_hits(hits: &mut [TransitiveClusterHit]) {
     });
 }
 
+/// Tight relative tie-band (`<= 2.0%` bit-score and audit weighted score) applied in Phase 2
+/// of `sort_audit_homolog_hits` (`INV-PR4-TIEBAND-STAB-2`, `RW-14`).
+const AUDIT_TIEBAND_MIN_PCT: i128 = 98;
+const AUDIT_TIEBAND_BIT_SCORE_FRAC: f32 = 0.98;
+
 #[inline]
-fn audit_homolog_rank_key(
-    h: &TransitiveClusterHit,
-) -> (
-    i64,
-    u8,
-    bool,
-    u8,
-    u8,
-    core::cmp::Reverse<u32>,
-    core::cmp::Reverse<u16>,
-) {
+fn audit_homolog_weighted_score(h: &TransitiveClusterHit) -> (i64, u8) {
     let bidir_cov = h.cov_query.min(h.cov_target);
     let bidir_weight = i64::from(50u32 + u32::from(bidir_cov) / 2);
     let non_singleton_mult = if h.member_count > 1 { 105i64 } else { 100i64 };
     let weighted_score = i64::from(h.alignment_score.max(0)) * bidir_weight * non_singleton_mult;
-    (
+    (weighted_score, bidir_cov)
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct AuditHomologRankKey {
+    weighted_score: i64,
+    bidir_cov: u8,
+    non_singleton: bool,
+    pct_id_aligned: u8,
+    cov_query: u8,
+    cluster_id_rev: core::cmp::Reverse<u32>,
+    query_start_rev: core::cmp::Reverse<u16>,
+}
+
+#[inline]
+fn audit_homolog_rank_key(h: &TransitiveClusterHit) -> AuditHomologRankKey {
+    let (weighted_score, bidir_cov) = audit_homolog_weighted_score(h);
+    AuditHomologRankKey {
         weighted_score,
         bidir_cov,
-        h.member_count > 1,
-        h.pct_id_aligned,
-        h.cov_query,
-        core::cmp::Reverse(h.cluster_id.get()),
-        core::cmp::Reverse(h.query_span.start().get()),
-    )
+        non_singleton: h.member_count > 1,
+        pct_id_aligned: h.pct_id_aligned,
+        cov_query: h.cov_query,
+        cluster_id_rev: core::cmp::Reverse(h.cluster_id.get()),
+        query_start_rev: core::cmp::Reverse(h.query_span.start().get()),
+    }
 }
 
-/// Deterministic MMseqs2-style bidirectional coverage (`min(cov_q, cov_t)`) and non-singleton
-/// (`1.05x`) ranking for construct-audit homolog discovery (`INV-D1-EXACT-ANCHOR-4`).
-#[inline]
-pub(super) fn sort_audit_homolog_hits(hits: &mut [TransitiveClusterHit]) {
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct AuditTieBandRankKey {
+    depth_tier: pvault_core::types::ClusterDepthTier,
+    reviewed_sprot_centroid: bool,
+    member_count: u32,
+    weighted_score: i64,
+    bidir_cov: u8,
+    pct_id_aligned: u8,
+    cluster_id_rev: core::cmp::Reverse<u32>,
+    query_start_rev: core::cmp::Reverse<u16>,
+}
+
+/// Deterministic MMseqs2-style bidirectional coverage (`min(cov_q, cov_t)`), non-singleton
+/// (`1.05x`), and permutation-invariant Phase-2 `<= 2.0%` depth-first tie-band stabilization for
+/// construct-audit homolog discovery (`INV-D1-EXACT-ANCHOR-4`, `INV-PR4-TIEBAND-STAB-2`).
+pub(super) fn sort_audit_homolog_hits_with_classifier<F>(
+    hits: &mut [TransitiveClusterHit],
+    mut is_reviewed_sprot_centroid: F,
+) where
+    F: FnMut(&TransitiveClusterHit) -> bool,
+{
+    // Phase 1: strict total order establishing a unique permutation-invariant leader at `hits[0]`.
     hits.sort_unstable_by_key(|h| core::cmp::Reverse(audit_homolog_rank_key(h)));
+    if hits.len() < 2 {
+        return;
+    }
+    let top_span = hits[0].query_span;
+    let top_bit_score = hits[0].bit_score;
+    let (top_weighted, _) = audit_homolog_weighted_score(&hits[0]);
+    if !top_bit_score.is_finite() || top_bit_score <= 0.0 || top_weighted <= 0 {
+        return;
+    }
+    let min_bit_score = top_bit_score * AUDIT_TIEBAND_BIT_SCORE_FRAC;
+    let min_weighted_x100 = i128::from(top_weighted) * AUDIT_TIEBAND_MIN_PCT;
+
+    // Fast path: check if ANY overlapping secondary hit enters the tight `<= 2.0%` tie band before
+    // performing any zero-copy `MetadataArena` accession lookups (`0 ns` on untied leaders).
+    let mut has_tie_peer = false;
+    for h in &hits[1..] {
+        let (w, _) = audit_homolog_weighted_score(h);
+        if i128::from(w) * 100 < min_weighted_x100 {
+            // `hits` is sorted descending by `weighted_score`, so all subsequent entries are lower.
+            break;
+        }
+        if h.bit_score.is_finite()
+            && h.bit_score >= min_bit_score
+            && spans1_overlap(h.query_span, top_span, 10)
+        {
+            has_tie_peer = true;
+            break;
+        }
+    }
+    if !has_tie_peer {
+        return;
+    }
+
+    // Phase 2: strict total-order selection within the tight `<= 2.0%` tie band relative to
+    // canonical `hits[0]`, ranking `ClusterDepthTier` strictly ahead of centroid accession tier.
+    let mut best_idx = 0usize;
+    let mut best_key: Option<AuditTieBandRankKey> = None;
+    for (idx, h) in hits.iter().enumerate() {
+        let (w, bidir_cov) = audit_homolog_weighted_score(h);
+        if i128::from(w) * 100 < min_weighted_x100 {
+            break;
+        }
+        if !h.bit_score.is_finite()
+            || h.bit_score < min_bit_score
+            || (idx > 0 && !spans1_overlap(h.query_span, top_span, 10))
+        {
+            continue;
+        }
+        let cand_key = AuditTieBandRankKey {
+            depth_tier: pvault_core::types::ClusterDepthTier::from_member_count(h.member_count),
+            reviewed_sprot_centroid: is_reviewed_sprot_centroid(h),
+            member_count: h.member_count,
+            weighted_score: w,
+            bidir_cov,
+            pct_id_aligned: h.pct_id_aligned,
+            cluster_id_rev: core::cmp::Reverse(h.cluster_id.get()),
+            query_start_rev: core::cmp::Reverse(h.query_span.start().get()),
+        };
+        if best_key.is_none_or(|prev| cand_key > prev) {
+            best_key = Some(cand_key);
+            best_idx = idx;
+        }
+    }
+    if best_idx > 0 {
+        hits[0..=best_idx].rotate_right(1);
+    }
 }
 
 #[inline]
-fn sort_hits_with_order(hits: &mut [TransitiveClusterHit], order: HitRankingOrder) {
+pub(super) fn sort_audit_homolog_hits_for_reader<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    hits: &mut [TransitiveClusterHit],
+) {
+    let meta = reader.metadata();
+    sort_audit_homolog_hits_with_classifier(hits, |h| {
+        pvault_core::types::ReferenceAccessionTier::classify(
+            meta.get_accession(h.centroid_seq_id).ok().as_deref(),
+        )
+        .is_reviewed_swissprot()
+    });
+}
+
+#[inline]
+fn sort_hits_with_order<S: VaultStorage>(
+    reader: Option<&VaultReader<S>>,
+    hits: &mut [TransitiveClusterHit],
+    order: HitRankingOrder,
+) {
     match order {
         HitRankingOrder::Standard => sort_homolog_hits(hits),
-        HitRankingOrder::AuditBidirectional => sort_audit_homolog_hits(hits),
+        HitRankingOrder::AuditBidirectional => {
+            if let Some(r) = reader {
+                sort_audit_homolog_hits_for_reader(r, hits);
+            } else {
+                sort_audit_homolog_hits_with_classifier(hits, |_| false);
+            }
+        }
     }
 }
 
@@ -1762,11 +1882,11 @@ pub(super) fn run_audit_window_search<S: VaultStorage>(
             full_query_len,
         );
         if let Some(mut fast_hits) = ctx.try_fast_audit_pass1() {
-            sort_audit_homolog_hits(&mut fast_hits);
+            sort_audit_homolog_hits_for_reader(reader, &mut fast_hits);
             return fast_hits;
         }
         let mut pass1_hits = ctx.run_pass1();
-        sort_audit_homolog_hits(&mut pass1_hits);
+        sort_audit_homolog_hits_for_reader(reader, &mut pass1_hits);
         if !pass1_hits.is_empty() || params.external_seed_centroids.is_empty() {
             return pass1_hits;
         }
@@ -1778,11 +1898,12 @@ pub(super) fn run_audit_window_search<S: VaultStorage>(
         centroid_len_bounds,
         full_query_len,
     );
-    sort_audit_homolog_hits(&mut hits);
+    sort_audit_homolog_hits_for_reader(reader, &mut hits);
     hits
 }
 
-pub(super) fn finalize_multidomain_homolog_hits<F>(
+pub(super) fn finalize_multidomain_homolog_hits<S: VaultStorage, F>(
+    reader: Option<&VaultReader<S>>,
     query: &[Residue],
     params: &HomologSearchParams<'_>,
     default_bounds: (u16, u16),
@@ -1795,7 +1916,7 @@ pub(super) fn finalize_multidomain_homolog_hits<F>(
     let full_len = query.len();
     if hits.is_empty() && full_len >= 60 && default_bounds.0 > 20 {
         *hits = sub_search(query, (20, default_bounds.1));
-        sort_hits_with_order(hits, ranking_order);
+        sort_hits_with_order(reader, hits, ranking_order);
     }
     if hits.is_empty() || full_len < 60 {
         return;
@@ -1839,7 +1960,7 @@ pub(super) fn finalize_multidomain_homolog_hits<F>(
         }
     }
     if added_any {
-        sort_hits_with_order(hits, ranking_order);
+        sort_hits_with_order(reader, hits, ranking_order);
     }
     partition_domain_leaders_first(hits);
 }

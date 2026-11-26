@@ -7,7 +7,7 @@
 mod codes;
 pub(crate) mod complex_buffer;
 mod one_d_and_topology;
-mod surface_and_evolution;
+pub(crate) mod surface_and_evolution;
 
 pub use codes::AuditDiagnosticCode;
 pub(crate) use one_d_and_topology::{is_cytosolic_n_degron_skipped, resolve_active_idr_window};

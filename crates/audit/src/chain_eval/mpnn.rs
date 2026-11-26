@@ -393,6 +393,7 @@ pub(crate) fn try_evaluate_mpnn_3d_only_fitness_outcome(
         }
     };
 
+    res.summary.fitness_scope = Some(pvault_core::epistasis::FitnessScope::WholeCargo);
     // 1. Exact 100% identity to `.p3d` template (with zero terminal truncation penalty) -> NearlyNeutral zero-point.
     if res.summary.mutated_positions == 0
         && res.summary.reference_pct_id >= 99.95
@@ -400,17 +401,19 @@ pub(crate) fn try_evaluate_mpnn_3d_only_fitness_outcome(
     {
         res.summary.effect_class = Some(MutationalEffectClass::NearlyNeutral);
         res.summary.fitness_source = Some(FitnessSource::Mpnn3dOnly);
-        return Some(FitnessEvalOutcome::scored_from_summary_with_anchor(
+        return Some(FitnessEvalOutcome::scored_with_aligned_cols(
             res.summary,
             anchor,
+            res.aligned_positions,
         ));
     }
 
     // 2. Explicit reference anchor -> full bit-calibrated classification.
     if explicit_cluster_selector {
-        return Some(FitnessEvalOutcome::scored_from_summary_with_anchor(
+        return Some(FitnessEvalOutcome::scored_with_aligned_cols(
             res.summary,
             anchor,
+            res.aligned_positions,
         ));
     }
 
@@ -422,9 +425,10 @@ pub(crate) fn try_evaluate_mpnn_3d_only_fitness_outcome(
             .is_some_and(|bits| bits <= MPNN_3D_UNANCHORED_CORE_SITE_BITS);
     if buried_core_sabotage {
         res.summary.effect_class = Some(MutationalEffectClass::Destabilizing);
-        Some(FitnessEvalOutcome::scored_from_summary_with_anchor(
+        Some(FitnessEvalOutcome::scored_with_aligned_cols(
             res.summary,
             anchor,
+            res.aligned_positions,
         ))
     } else {
         Some(FitnessEvalOutcome::AbstainedUnanchoredOrtholog {

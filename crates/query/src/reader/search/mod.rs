@@ -557,6 +557,7 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
             ..*params
         };
         dp_refine::finalize_multidomain_homolog_hits(
+            Some(self),
             query,
             params,
             default_bounds,
@@ -598,6 +599,7 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
         let mut hits =
             dp_refine::run_audit_window_search(self, query, &params, default_bounds, query.len());
         dp_refine::finalize_multidomain_homolog_hits(
+            Some(self),
             query,
             &params,
             default_bounds,

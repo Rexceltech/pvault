@@ -437,7 +437,8 @@ fn test_large_vault_short_and_homopolymer_queries_abstain_while_narrowed_bitmap_
     let params = HomologSearchParams::default();
     let mut hits_empty = Vec::new();
     let mut calls_wide = 0usize;
-    finalize_multidomain_homolog_hits(
+    finalize_multidomain_homolog_hits::<LocalMmapStorage, _>(
+        None,
         &q_90,
         &params,
         (30, 270),
@@ -452,7 +453,8 @@ fn test_large_vault_short_and_homopolymer_queries_abstain_while_narrowed_bitmap_
     assert_eq!(calls_wide, 1);
 
     let mut calls_already_min = 0usize;
-    finalize_multidomain_homolog_hits(
+    finalize_multidomain_homolog_hits::<LocalMmapStorage, _>(
+        None,
         &q_90,
         &params,
         (20, 270),
@@ -778,4 +780,105 @@ fn test_sparse_pass2_native_member_seeds_respect_tenant_filter_and_preserve_inse
         .expect("43-aa member");
     assert_eq!(&ins_seq[20..23], &[Residue::P, Residue::Q, Residue::R]);
     Ok(())
+}
+
+#[test]
+fn rw14_audit_tie_band_stabilization_is_permutation_invariant_and_depth_first() {
+    use super::TransitiveClusterHit;
+    use super::dp_refine::sort_audit_homolog_hits_with_classifier;
+    use pvault_core::types::{CentroidColSpan1, ClusterId, ConstructSpan1, SeqId, SequenceDelta};
+
+    let mk_hit = |cid: u32, score: i32, bit_score: f32, members: u32, span: (u16, u16)| {
+        TransitiveClusterHit {
+            cluster_id: ClusterId::new(cid).expect("cid"),
+            centroid_seq_id: SeqId::new(cid).expect("sid"),
+            alignment_score: score,
+            bit_score,
+            e_value: 1e-50,
+            pct_id_to_query: 95,
+            pct_id_aligned: 95,
+            core_pct_id: 95,
+            cov_query: 90,
+            cov_target: 90,
+            query_span: ConstructSpan1::from_raw_1based(span.0, span.1).expect("qspan"),
+            centroid_span: CentroidColSpan1::from_raw_1based(1, span.1).expect("cspan"),
+            centroid_len: span.1,
+            member_count: members,
+            aln_len: u32::from(span.1),
+            matches_1d: span.1 - 5,
+            mismatches_1d: 5,
+            gap_opens: 0,
+            cigar: String::new(),
+            query_to_centroid: SequenceDelta {
+                start_pos: 0,
+                ops: Vec::new(),
+            },
+        }
+    };
+
+    // 1. Within `<= 2.0%` tie-band: Deep16Plus (cluster 20, 200 members, unreviewed) MUST beat
+    //    Shallow2To4 (cluster 10, 4 members, reviewed 6-char accession) even though 10 has +1.0% score.
+    let shallow_reviewed = mk_hit(10, 1000, 400.0, 4, (1, 100));
+    let deep_unreviewed = mk_hit(20, 990, 396.0, 200, (1, 100));
+    let deep_reviewed = mk_hit(30, 985, 394.0, 150, (1, 100));
+
+    // All 6 permutations must yield identical winner: deep_reviewed (30) beats deep_unreviewed (20)
+    // within same Deep16Plus tier, and both beat shallow_reviewed (10).
+    let perms = [
+        [&shallow_reviewed, &deep_unreviewed, &deep_reviewed],
+        [&shallow_reviewed, &deep_reviewed, &deep_unreviewed],
+        [&deep_unreviewed, &shallow_reviewed, &deep_reviewed],
+        [&deep_unreviewed, &deep_reviewed, &shallow_reviewed],
+        [&deep_reviewed, &shallow_reviewed, &deep_unreviewed],
+        [&deep_reviewed, &deep_unreviewed, &shallow_reviewed],
+    ];
+    for p in perms {
+        let mut hits: Vec<TransitiveClusterHit> = p.iter().map(|h| (*h).clone()).collect();
+        sort_audit_homolog_hits_with_classifier(&mut hits, |h| {
+            matches!(h.cluster_id.get(), 10 | 30)
+        });
+        assert_eq!(
+            hits[0].cluster_id.get(),
+            30,
+            "deep reviewed cluster within <= 2% tie-band must win regardless of permutation"
+        );
+    }
+
+    // Without cluster 30, deep_unreviewed (20) MUST still beat shallow_reviewed (10) (depth > accession!).
+    let mut depth_vs_acc = vec![shallow_reviewed.clone(), deep_unreviewed.clone()];
+    sort_audit_homolog_hits_with_classifier(&mut depth_vs_acc, |h| h.cluster_id.get() == 10);
+    assert_eq!(
+        depth_vs_acc[0].cluster_id.get(),
+        20,
+        "Deep16Plus cluster must never be evicted by a Shallow2To4 cluster with a reviewed accession"
+    );
+
+    // 2. Outside `> 2.0%` tie-band: higher-scoring hit stays #1.
+    let strong_leader = mk_hit(40, 1000, 400.0, 4, (1, 100));
+    let far_deep = mk_hit(50, 970, 388.0, 500, (1, 100));
+    let mut outside = vec![far_deep, strong_leader];
+    sort_audit_homolog_hits_with_classifier(&mut outside, |h| h.cluster_id.get() == 50);
+    assert_eq!(
+        outside[0].cluster_id.get(),
+        40,
+        "hit outside > 2.0% tie-band must not be promoted"
+    );
+
+    // 3. Non-overlapping distinct domain within <= 2.0% must never displace leader.
+    let domain_a = mk_hit(60, 1000, 400.0, 4, (1, 100));
+    let domain_b = mk_hit(70, 995, 398.0, 500, (120, 220));
+    let mut disjoint = vec![domain_b, domain_a];
+    sort_audit_homolog_hits_with_classifier(&mut disjoint, |h| h.cluster_id.get() == 70);
+    assert_eq!(
+        disjoint[0].cluster_id.get(),
+        60,
+        "non-overlapping domain hit must not displace primary domain leader"
+    );
+
+    // 4. Non-positive / non-finite bit_score guard skips Phase 2 cleanly.
+    let zero_leader = mk_hit(80, 0, 0.0, 2, (1, 100));
+    let nan_peer = mk_hit(81, 0, f32::NAN, 500, (1, 100));
+    let mut degenerate = vec![nan_peer, zero_leader];
+    sort_audit_homolog_hits_with_classifier(&mut degenerate, |_| true);
+    assert_eq!(degenerate[0].cluster_id.get(), 80);
 }

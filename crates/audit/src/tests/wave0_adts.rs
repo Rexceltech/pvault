@@ -376,6 +376,7 @@ fn wave0_outcomes_clade_unaligned_mismatch_never_carries_violations() {
         clade_occupancy: 0.99,
         in_cofactor_contact: true,
         severity_tier: ViolationSeverityTier::UltraconservedError,
+        domain_attribution: None,
     };
 
     // UnalignedMismatch (< 15% identity or NaN) discards violations at construction time.
@@ -445,6 +446,7 @@ fn wave0_outcomes_cropped_low_diversity_preserves_reconciled_cluster_homologs() 
         clade_occupancy: 0.99,
         in_cofactor_contact: true,
         severity_tier: ViolationSeverityTier::UltraconservedError,
+        domain_attribution: None,
     };
     // Multi-sequence identical-clade (aligned_homologs >= 2, neff <= 1.5): preserves violations
     // while forcing fitness abstention, reconciles vault homolog count on Evaluated, and carries

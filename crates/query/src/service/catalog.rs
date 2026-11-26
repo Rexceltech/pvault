@@ -758,42 +758,52 @@ impl<S: VaultStorage> ResolvedVaultTargets<S> {
         ordered_targets
             .sort_by_key(|(vname, _)| (Self::vault_curated_priority(vname), vname.as_str()));
 
-        let mut best_hit: Option<AutoDiscoveredClusterHit<S>> = None;
+        let mut candidates: Vec<AutoDiscoveredClusterHit<S>> = Vec::with_capacity(16);
+        let mut has_deep_non_env = false;
         for (vname, svc) in ordered_targets {
             let is_env = Self::is_env_vault_name(vname);
-            if is_env && best_hit.as_ref().is_some_and(|b| b.key.is_deep_homolog) {
+            if is_env && has_deep_non_env {
                 break;
             }
             let Ok(res) = svc.search_homologs(&query_str, min_pct, &filter, limit) else {
                 continue;
             };
             let curated_priority = Self::vault_curated_priority(vname);
+            let is_sprot_vault = vname.to_ascii_lowercase().contains("sprot")
+                || vname.to_ascii_lowercase().contains("swiss");
             for top in &res.clusters {
                 let Some(cid) = pvault_core::types::ClusterId::new(top.cluster_id) else {
                     continue;
                 };
+                let is_deep_homolog =
+                    top.member_count >= 2 && top.pct_id_to_query >= MIN_AUTO_DISCOVER_DEEP_PCT_ID;
+                if !is_env && is_deep_homolog {
+                    has_deep_non_env = true;
+                }
+                let is_reviewed_sprot_support = is_sprot_vault
+                    || pvault_core::types::ReferenceAccessionTier::classify(Some(
+                        top.centroid_accession.as_str(),
+                    ))
+                    .is_reviewed_swissprot();
                 let key = AutoDiscoveredClusterRankKey {
-                    is_deep_homolog: top.member_count >= 2
-                        && top.pct_id_to_query >= MIN_AUTO_DISCOVER_DEEP_PCT_ID,
+                    is_deep_homolog,
                     is_curated: !is_env,
                     pct_id_to_query: top.pct_id_to_query,
                     alignment_score: top.alignment_score,
                     member_count: top.member_count,
                     curated_priority_tiebreak: std::cmp::Reverse(curated_priority),
                 };
-                let candidate = AutoDiscoveredClusterHit {
+                candidates.push(AutoDiscoveredClusterHit {
                     key,
+                    is_reviewed_sprot_support,
                     vault_name: vname.clone(),
                     service: svc.clone(),
                     cluster_id: cid,
-                };
-                if best_hit.as_ref().is_none_or(|b| candidate.outranks(b)) {
-                    best_hit = Some(candidate);
-                }
+                });
             }
         }
 
-        if let Some(hit) = best_hit {
+        if let Some(hit) = select_auto_discovered_cluster_winner(candidates) {
             return Ok((hit.vault_name, hit.service, hit.cluster_id));
         }
         anyhow::bail!(
@@ -842,8 +852,19 @@ struct AutoDiscoveredClusterRankKey {
     curated_priority_tiebreak: std::cmp::Reverse<u8>,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct AutoDiscoveredTieBandKey {
+    depth_tier: pvault_core::types::ClusterDepthTier,
+    is_reviewed_sprot_support: bool,
+    member_count: u32,
+    pct_id_to_query: u8,
+    alignment_score: i32,
+    curated_priority_tiebreak: std::cmp::Reverse<u8>,
+}
+
 struct AutoDiscoveredClusterHit<S: VaultStorage> {
     key: AutoDiscoveredClusterRankKey,
+    is_reviewed_sprot_support: bool,
     vault_name: String,
     service: VaultService<S>,
     cluster_id: pvault_core::types::ClusterId,
@@ -862,6 +883,72 @@ impl<S: VaultStorage> AutoDiscoveredClusterHit<S> {
             std::cmp::Reverse(other.cluster_id.get()),
         )
     }
+
+    #[inline]
+    fn tie_band_key(&self) -> AutoDiscoveredTieBandKey {
+        AutoDiscoveredTieBandKey {
+            depth_tier: pvault_core::types::ClusterDepthTier::from_member_count(
+                self.key.member_count,
+            ),
+            is_reviewed_sprot_support: self.is_reviewed_sprot_support,
+            member_count: self.key.member_count,
+            pct_id_to_query: self.key.pct_id_to_query,
+            alignment_score: self.key.alignment_score,
+            curated_priority_tiebreak: self.key.curated_priority_tiebreak,
+        }
+    }
+
+    #[inline]
+    fn outranks_in_tie_band(&self, other: &Self) -> bool {
+        (
+            self.tie_band_key(),
+            std::cmp::Reverse(self.vault_name.as_str()),
+            std::cmp::Reverse(self.cluster_id.get()),
+        ) > (
+            other.tie_band_key(),
+            std::cmp::Reverse(other.vault_name.as_str()),
+            std::cmp::Reverse(other.cluster_id.get()),
+        )
+    }
+}
+
+/// Permutation-invariant two-phase `<= 2.0%` `alignment_score` AND `<= 2` `pct_id_to_query`
+/// tie-band winner selection across auto-discovered vault clusters (`INV-PR4-TIEBAND-STAB-2`).
+fn select_auto_discovered_cluster_winner<S: VaultStorage>(
+    mut candidates: Vec<AutoDiscoveredClusterHit<S>>,
+) -> Option<AutoDiscoveredClusterHit<S>> {
+    if candidates.is_empty() {
+        return None;
+    }
+    // Phase 1: identify unique canonical leader under strict total order.
+    let mut leader_idx = 0usize;
+    for i in 1..candidates.len() {
+        if candidates[i].outranks(&candidates[leader_idx]) {
+            leader_idx = i;
+        }
+    }
+    let leader_key = candidates[leader_idx].key;
+    // Phase 2: strictly guarded depth-first tie-band stabilization (`alignment_score > 0`,
+    // same `(is_deep_homolog, is_curated)` tier, `<= 2.0%` alignment_score, `<= 2` pct_id).
+    if leader_key.alignment_score > 0 {
+        let min_score_x100 = i64::from(leader_key.alignment_score) * 98;
+        let mut best_idx = leader_idx;
+        for (i, cand) in candidates.iter().enumerate() {
+            if i == leader_idx {
+                continue;
+            }
+            let in_tie_band = cand.key.is_deep_homolog == leader_key.is_deep_homolog
+                && cand.key.is_curated == leader_key.is_curated
+                && cand.key.alignment_score > 0
+                && i64::from(cand.key.alignment_score) * 100 >= min_score_x100
+                && cand.key.pct_id_to_query.saturating_add(2) >= leader_key.pct_id_to_query;
+            if in_tie_band && cand.outranks_in_tie_band(&candidates[best_idx]) {
+                best_idx = i;
+            }
+        }
+        leader_idx = best_idx;
+    }
+    Some(candidates.swap_remove(leader_idx))
 }
 
 /// Shared multi-vault & group resolution catalog (`INV-VAULT-CATALOG-COHESION-5`).

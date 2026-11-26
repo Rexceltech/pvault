@@ -1,9 +1,12 @@
 //! Unit tests for `pvault_audit` (`INV-AUDIT-NO-A3M-1`, `INV-AUDIT-DEVELOPABILITY-2`, `INV-AUDIT-PARITY-3`).
 
 mod cofactor_ssot;
+mod coherence_oracle;
 mod dag1_and_surface;
+mod domain_cover_and_evolution;
 mod domak_novelty_and_batch;
 mod fixtures;
+mod frames_and_reviewed_hints;
 mod homomer_phase_a;
 mod hygiene_and_canary_gate;
 mod motifs_metals_and_rescue;
@@ -12,6 +15,7 @@ mod ortholog_ranking_and_polish;
 mod pass1_engine_ssot;
 mod pass2_normalized_wire;
 mod pr3_retirement_and_cofactors;
+mod pr4_domain_scoped_evolution;
 mod preflight_and_dto;
 mod rm144_expression_host;
 mod rm145_mpnn_wave2;

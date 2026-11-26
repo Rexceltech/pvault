@@ -454,6 +454,8 @@ fn wave4a_req1_natural_ortholog_drift_omits_negative_delta_e_in_pass() {
         reference_pct_id: 96.0,
         mpnn_3d_delta_e: None,
         fitness_source: None,
+        fitness_scope: None,
+        unscored_out_of_domain_positions: Vec::new(),
     };
     let drift_clade = CladeEvalOutcome::Evaluated {
         cluster_homologs: 60,
@@ -925,6 +927,7 @@ fn wave4a_req3_twilight_zone_and_shallow_mi_apc_gate() {
         clade_occupancy: 0.95,
         in_cofactor_contact: false,
         severity_tier: pvault_query::reader::ViolationSeverityTier::CladeDivergenceInfo,
+        domain_attribution: None,
     };
     let twilight_with_viol = CladeEvalOutcome::from_alignment(
         CladeAlignmentStats {

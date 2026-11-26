@@ -647,6 +647,16 @@ impl DiagnosticActionKind {
 
 impl_str_backed_enum_traits!(DiagnosticActionKind);
 
+/// Non-primary domain cluster provenance stamped onto a [`ConstructColumnViolationDto`]
+/// whenever a multi-domain cover violation originates from a cluster distinct from the
+/// chain's primary `cluster_id` (`RW-20`, `INV-PR4-DOMAIN-ATTR-3`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct DomainAttributionDto {
+    pub cluster_id: pvault_core::types::ClusterId,
+    pub label: String,
+}
+
 /// Conserved MSA or cofactor-contact column defect detected on a construct chain.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -662,6 +672,10 @@ pub struct ConstructColumnViolationDto {
     pub query_pos_1based: Option<ConstructPos1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actual_residue: Option<String>,
+    /// Non-primary domain cluster provenance (`None` and omitted on wire when originating from
+    /// the chain's primary cluster; `INV-PR4-DOMAIN-ATTR-3`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_attribution: Option<DomainAttributionDto>,
     #[serde(skip)]
     pub severity_tier: ViolationSeverityTier,
 }

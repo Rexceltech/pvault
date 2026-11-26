@@ -960,6 +960,7 @@ fn make_test_ultra_violation(
         query_pos_1based: Some(cpos(pos1)),
         actual_residue: Some(actual.to_owned()),
         severity_tier: pvault_query::reader::ViolationSeverityTier::UltraconservedError,
+        domain_attribution: None,
     }
 }
 
@@ -1033,6 +1034,8 @@ fn canary_p0_2_and_p2_1_entropy_sort_and_reference_anchor_prose() {
                 reference_pct_id: 98.0,
                 mpnn_3d_delta_e: None,
                 fitness_source: None,
+                fitness_scope: None,
+                unscored_out_of_domain_positions: Vec::new(),
             },
             crate::chain_eval::ReferenceAnchor::AutoClusterCentroid {
                 centroid_acc: Some("CAH2_00".to_owned()),

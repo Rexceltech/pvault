@@ -150,13 +150,13 @@ fn rm145_wave2_decoupled_mpnn_3d_only_diagnostics_suppress_skipped_and_respect_v
     let destab_outcome = FitnessEvalOutcome::scored_from_summary(ConstructFitnessSummary {
         mutated_positions: 1,
         delta_e_indep: -4.5,
-        delta_e_epistatic: 0.0,
         delta_e_total: -4.5,
         effect_class: Some(MutationalEffectClass::Destabilizing),
         reference_accession: Some("1ABC_A".to_owned()),
         reference_pct_id: 97.5,
         mpnn_3d_delta_e: Some(-3.12),
         fitness_source: Some(FitnessSource::Mpnn3dOnly),
+        ..ConstructFitnessSummary::default()
     });
     let diags_destab = build_single_chain_diagnostics(&ChainDiagnosticsInput {
         chain: &chain,
@@ -203,13 +203,12 @@ fn rm145_wave2_decoupled_mpnn_3d_only_diagnostics_suppress_skipped_and_respect_v
     let benign_outcome = FitnessEvalOutcome::scored_from_summary(ConstructFitnessSummary {
         mutated_positions: 2,
         delta_e_indep: -2.1,
-        delta_e_epistatic: 0.0,
         delta_e_total: -2.1,
-        effect_class: None,
         reference_accession: Some("1ABC_A".to_owned()),
         reference_pct_id: 95.0,
         mpnn_3d_delta_e: Some(-1.45),
         fitness_source: Some(FitnessSource::Mpnn3dOnly),
+        ..ConstructFitnessSummary::default()
     });
     let diags_benign = build_single_chain_diagnostics(&ChainDiagnosticsInput {
         chain: &chain,

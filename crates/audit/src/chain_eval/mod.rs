@@ -19,10 +19,16 @@ pub(super) use self::diagnostics_view::{
 };
 #[cfg(test)]
 pub(super) use self::domain_cover::MultiDomainFitnessAccumulator;
-#[cfg(test)]
-pub(crate) use self::domain_cover::ReferenceAccessionTier;
 pub(crate) use self::domain_cover::{
     CachedDomainEvoEntry, compute_domain_cover_windows, is_flank_idr_or_sp_tm_overhang,
+};
+#[cfg(test)]
+pub(crate) use self::domain_cover::{
+    DomainScopedFitnessGuards, FitnessAnchoringMode, FitnessScopeCandidate, FitnessUnanchoredGuard,
+    MultiDomainFitnessInput, aligned_intervals_from_cols,
+    build_buried_structured_core_centroid_states, build_multidomain_fitness_outcome,
+    collect_unscored_out_of_domain_positions, compute_aligned_span_and_unaudited_segments,
+    compute_mature_scored_span_and_count, has_high_confidence_core_deletion, resolve_fitness_scope,
 };
 pub(crate) use self::frames::ExpressedPolypeptide;
 #[cfg(test)]
@@ -44,12 +50,14 @@ pub(crate) use self::outcomes::{
     SurfaceCysEval,
 };
 pub(crate) use self::spine::AssemblyInterfaceMaskInput;
+#[cfg(test)]
+pub(crate) use pvault_core::types::ReferenceAccessionTier;
 
 use self::diagnostics_view::{
     SingleTemplateRescueInput, assemble_and_finalize_chain_viability,
     evaluate_chain_mature_and_cropped_buffers, finalize_chain_evo_3d_surface_and_rescue,
 };
-use self::domain_cover::select_non_overlapping_domain_cover;
+use self::domain_cover::{ChainDomainArchitecture, select_non_overlapping_domain_cover};
 use self::frames::{CargoToExpressedFrame, ExpressedSpContext};
 use self::motifs::{MotifMergePdomInputs, partition_and_merge_chain_motifs};
 use super::diagnostics::{AuditDiagnosticCode, ChainTwoSliceDiagnostics, OrthologComplexContext};
@@ -677,8 +685,7 @@ struct SpClampCropContext<'a> {
     frame: CargoToExpressedFrame,
     raw_expressed_sp_override: SignalPeptideOverride,
     suppress_native_c_tag: bool,
-    pre_domak_pdom: &'a PreDomakPdomResult,
-    domain_cover: &'a [&'a TransitiveClusterHit],
+    domain_arch: &'a ChainDomainArchitecture<'a>,
 }
 
 #[derive(Copy, Clone)]
@@ -786,8 +793,7 @@ struct ChainCleavageOptionBuildCtx<'a> {
     expressed_sp_override: SignalPeptideOverride,
     predicted_sp_clamp: PredictedSpClampPolicy,
     suppress_native_c_tag: bool,
-    pre_domak_pdom: &'a PreDomakPdomResult,
-    domain_cover: &'a [&'a TransitiveClusterHit],
+    domain_arch: &'a ChainDomainArchitecture<'a>,
 }
 
 fn build_cargo_and_expressed_cleavage_options(
@@ -813,8 +819,8 @@ fn build_cargo_and_expressed_cleavage_options(
         input.builtin_fusion,
         expressed_slice,
         ctx.expressed_sp_override,
-        &ctx.pre_domak_pdom.spans,
-        ctx.domain_cover,
+        &ctx.domain_arch.pre_domak_pdom().spans,
+        ctx.domain_arch.domain_cover(),
     );
     let large_n_fusion_tag = raw_large_n_fusion_tag.map(|hit| {
         if input.builtin_fusion.is_some() {
@@ -956,8 +962,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         bio: &mut BiophysicsSummaryDto,
     ) -> ClampedSpBaseCrop {
         let frame = ctx.frame;
-        let pre_domak_pdom = ctx.pre_domak_pdom;
-        let domain_cover = ctx.domain_cover;
+        let pre_domak_pdom = ctx.domain_arch.pre_domak_pdom();
         let spine = input.spine;
         let cargo_slice = input.chain.as_polypeptide_slice();
         let effective_cargo_sp_override = resolved_sp.effective_sp_override(spine.core.sp_override);
@@ -990,8 +995,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 expressed_sp_override: effective_expressed_sp_override,
                 predicted_sp_clamp: clamp_policy,
                 suppress_native_c_tag: ctx.suppress_native_c_tag,
-                pre_domak_pdom,
-                domain_cover,
+                domain_arch: ctx.domain_arch,
             });
         let initial_crop_sp_override = if matches!(
             clamp_outcome,
@@ -1145,30 +1149,32 @@ fn reconcile_clamped_sp_outcome(
 }
 
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
-    pub(super) fn evaluate_single_chain_audit(
+    fn resolve_chain_stage2_architecture_and_sp<'a>(
         self,
-        input: &SingleChainAuditInput<'_>,
-    ) -> SingleChainAuditOutput {
-        let chain = input.chain;
-        let expressed_poly = ExpressedPolypeptide::from_parsed_chain(input.expressed_chain);
-        let frame = CargoToExpressedFrame::from_fusion(input.builtin_fusion, expressed_poly.len());
-        let spine = input.spine;
-        let (raw_expressed_sp_override, expressed_sp_ctx) =
-            resolve_expressed_sp_override_and_ctx(expressed_poly, chain, spine, frame);
+        input: &SingleChainAuditInput<'a>,
+        expressed_poly: ExpressedPolypeptide<'_>,
+        expressed_sp_ctx: Option<&ExpressedSpContext>,
+    ) -> (
+        ChainDomainArchitecture<'a>,
+        ChainVaultAnnotations,
+        Vec<String>,
+        ResolvedSignalPeptide,
+        BiophysicsSummaryDto,
+    ) {
         let (domain_cover, mut annotations, raw_cofactor_hints) =
             self.resolve_chain_cover_and_annotations(input);
-        let reviewed_ref_hint = self.lookup_reviewed_reference_hint_for_eval_chain(&chain.residues);
+        let reviewed_ref_hint =
+            self.lookup_reviewed_reference_hint_for_eval_chain(&input.chain.residues);
         if let Some(hint) = reviewed_ref_hint.as_ref() {
             merge_reviewed_hint_compartments(&hint.compartment_hints, &mut annotations);
         }
         let target_cid = input
             .forced_cid
             .or_else(|| annotations.cluster_id.and_then(ClusterId::new));
-        let top_hit = input.cluster_hits.first();
-        let (mut resolved_sp, mut bio) = self.resolve_upstream_signal_peptide_and_bio(
+        let (resolved_sp, bio) = self.resolve_upstream_signal_peptide_and_bio(
             input,
             expressed_poly,
-            expressed_sp_ctx.as_ref(),
+            expressed_sp_ctx,
             &annotations,
             target_cid,
         );
@@ -1178,6 +1184,36 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             &domain_cover,
             reviewed_ref_hint.as_ref(),
         );
+        let domain_arch = self.build_chain_domain_architecture(
+            target_cid,
+            domain_cover,
+            pre_domak_pdom,
+            input.chain.residues.len(),
+        );
+        (
+            domain_arch,
+            annotations,
+            raw_cofactor_hints,
+            resolved_sp,
+            bio,
+        )
+    }
+
+    pub(super) fn evaluate_single_chain_audit(
+        self,
+        input: &SingleChainAuditInput<'_>,
+    ) -> SingleChainAuditOutput {
+        let expressed_poly = ExpressedPolypeptide::from_parsed_chain(input.expressed_chain);
+        let frame = CargoToExpressedFrame::from_fusion(input.builtin_fusion, expressed_poly.len());
+        let (raw_expressed_sp_override, expressed_sp_ctx) =
+            resolve_expressed_sp_override_and_ctx(expressed_poly, input.chain, input.spine, frame);
+        let (domain_arch, mut annotations, raw_cofactor_hints, mut resolved_sp, mut bio) = self
+            .resolve_chain_stage2_architecture_and_sp(
+                input,
+                expressed_poly,
+                expressed_sp_ctx.as_ref(),
+            );
+        let top_hit = input.cluster_hits.first();
         let suppress_native_c_tag = self.should_suppress_native_c_tag(input, top_hit);
         let ClampedSpBaseCrop {
             base_crop,
@@ -1191,8 +1227,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 frame,
                 raw_expressed_sp_override,
                 suppress_native_c_tag,
-                pre_domak_pdom: &pre_domak_pdom,
-                domain_cover: &domain_cover,
+                domain_arch: &domain_arch,
             },
             &mut resolved_sp,
             &mut bio,
@@ -1209,15 +1244,14 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             input,
             &bio,
             &annotations,
-            &pre_domak_pdom,
+            domain_arch.pre_domak_pdom(),
             resolved_sp,
             raw_membrane_n_term_topology,
             pre_abstention_reason,
         );
         let evo_crop = self.evaluate_chain_evolutionary_crop_and_3d(
             input,
-            &domain_cover,
-            target_cid,
+            &domain_arch,
             base_crop,
             cargo_cleavage_opts,
             evo_crop_ctx,
@@ -1242,7 +1276,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 bio,
                 annotations,
                 raw_cofactor_hints,
-                pre_domak_pdom,
+                pre_domak_pdom: domain_arch.into_pre_domak_pdom(),
                 expressed_cleavage_opts,
                 rescued_tm_spans,
                 evo_crop,
@@ -2129,7 +2163,7 @@ struct SpCysSliceCalibrationCtx<'a> {
 /// \frac{P_{\text{hmm}}(C \ge \text{pos}_1 \mid X)}{P_{\text{hmm}}(\text{SP} \mid X)}$,
 /// honoring authoritative curated Swiss-Prot cleavage coordinates, biochemical SPase-I `P1'/P2 == Pro`
 /// exclusion, Hessa TM1 competition, and upstream `.pdom`/3D-disulfide SP retraction.
-fn fused_sp_cys_cleavage_posterior(
+pub(crate) fn fused_sp_cys_cleavage_posterior(
     pos1: u16,
     resolved_sp: ResolvedSignalPeptide,
     hmm_resolved: pvault_core::biophysics::ResolvedSignalPeptide,
@@ -2706,8 +2740,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     fn evaluate_chain_evolutionary_crop_and_3d(
         self,
         input: &SingleChainAuditInput<'_>,
-        domain_cover: &[&TransitiveClusterHit],
-        target_cid: Option<ClusterId>,
+        domain_arch: &ChainDomainArchitecture<'_>,
         base_crop: SolubleCoreCropDto,
         cleavage_opts: CleavageEvalOptions,
         crop_3d_ctx: ChainEvoCrop3dContext,
@@ -2727,10 +2760,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         };
         let mut mpnn_cache = mpnn::ChainMpnnCache::default();
         let (mut evo_3d, hoisted_tuple) =
-            if domain_cover.len() > 1 && query.cluster_selector.is_none() {
-                self.resolve_multidomain_clade_and_epistasis(&evo_in, domain_cover, &mut mpnn_cache)
+            if domain_arch.domain_cover().len() > 1 && query.cluster_selector.is_none() {
+                self.resolve_multidomain_clade_and_epistasis(&evo_in, domain_arch, &mut mpnn_cache)
             } else {
-                self.resolve_chain_clade_and_epistasis(&evo_in, target_cid, &mut mpnn_cache)
+                self.resolve_chain_clade_and_epistasis(&evo_in, domain_arch, &mut mpnn_cache)
             };
         let chain_slice = chain.as_polypeptide_slice();
         let super::crop_3d::FourLayerCropOutcome {
@@ -2756,7 +2789,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         if let Some(composite) = self.try_evaluate_multidomain_composite_3d(
             &crate::composite_3d::CompositeDomain3dInput {
                 construct_slice: chain_slice,
-                domain_cover,
+                domain_cover: domain_arch.domain_cover(),
                 domain_evo_cache: &evo_3d.domain_evo_cache,
                 query,
                 spine,
@@ -3620,118 +3653,4 @@ pub(crate) fn project_cargo_span_to_centroid_cols(
         }
     }
     first_col.zip(last_col)
-}
-
-#[cfg(test)]
-mod commit5_sp_cys_posterior_tests {
-    use super::*;
-    use pvault_core::biophysics::{
-        BayesianDecisionTier, EvidenceTrail, NTermSpVsTm1Posterior,
-        ResolvedSignalPeptide as CoreResolvedSp, SignalPeptideHmmPosterior,
-    };
-
-    fn mk_hmm(p_sp: f32, cleavage_tail_p_at_24: f32) -> SignalPeptideHmmPosterior {
-        // `p_cleaved_before(pos1) = p_sp - cleavage_cdf_prefix[pos1 - 1]`, so set the prefix
-        // CDF at `pos1 - 1 = 23` to `p_sp - cleavage_tail_p_at_24`.
-        let mut cdf = [0.0_f32; 65];
-        let pre_24 = (p_sp - cleavage_tail_p_at_24).clamp(0.0, p_sp);
-        for slot in &mut cdf[20..=23] {
-            *slot = pre_24;
-        }
-        for slot in &mut cdf[24..] {
-            *slot = p_sp;
-        }
-        SignalPeptideHmmPosterior {
-            p_sp,
-            p_tm1_anchor: (1.0 - p_sp).max(0.0),
-            map_cleavage_pos: Some(20),
-            cleavage_cdf_prefix: cdf,
-        }
-    }
-
-    fn mk_fused(p_sp: f32) -> NTermSpVsTm1Posterior {
-        NTermSpVsTm1Posterior {
-            p_sp,
-            p_tm1_anchor: (1.0 - p_sp).max(0.0),
-            p_cytosolic: 0.0,
-            sp_bg_log_odds: 0.0,
-            tm1_bg_log_odds: 0.0,
-            sp_tier: if p_sp >= 0.50 {
-                BayesianDecisionTier::ConfidentPositive
-            } else {
-                BayesianDecisionTier::ConfidentNegative
-            },
-            tm1_tier: BayesianDecisionTier::ConfidentNegative,
-            map_cleavage_pos: Some(20),
-            sp_evidence_terms: EvidenceTrail::new(),
-            tm1_evidence_terms: EvidenceTrail::new(),
-        }
-    }
-
-    #[test]
-    fn fused_sp_cys_posterior_blocks_retracted_proline_and_tm1_refuted_leaders() {
-        let hmm_high = mk_hmm(0.95, 0.70);
-        let fused_high = mk_fused(0.95);
-        // 1. Proline-blocked SPase-I leader (`!hmm_resolved.has_signal_peptide && sp_post.p_sp >= 0.50`)
-        let pro_blocked = fused_sp_cys_cleavage_posterior(
-            24,
-            ResolvedSignalPeptide::Absent(SignalPeptideProvenance::Predicted),
-            CoreResolvedSp {
-                has_signal_peptide: false,
-                cleavage_end: 0,
-                provenance: SignalPeptideProvenance::Predicted,
-            },
-            &hmm_high,
-            &fused_high,
-        );
-        assert_eq!(pro_blocked, 0.0);
-
-        // 2. Upstream `.pdom`/disulfide-retracted SP (`hmm_resolved.has_signal_peptide && !resolved_sp.is_active()`)
-        let retracted = fused_sp_cys_cleavage_posterior(
-            24,
-            ResolvedSignalPeptide::Absent(SignalPeptideProvenance::Predicted),
-            CoreResolvedSp {
-                has_signal_peptide: true,
-                cleavage_end: 20,
-                provenance: SignalPeptideProvenance::Predicted,
-            },
-            &hmm_high,
-            &fused_high,
-        );
-        assert_eq!(retracted, 0.0);
-
-        // 3. Hessa-TM1-refuted leader (`hmm.p_sp = 0.65`, `fused.p_sp = 0.10`): product law scales
-        //    cleavage probability down to `0.65 * (0.10 / 0.65) = 0.10 <= 0.20` (no false exclusion).
-        let hmm_tm1 = mk_hmm(0.65, 0.65);
-        let fused_tm1 = mk_fused(0.10);
-        let tm1_refuted = fused_sp_cys_cleavage_posterior(
-            24,
-            ResolvedSignalPeptide::Absent(SignalPeptideProvenance::Predicted),
-            CoreResolvedSp {
-                has_signal_peptide: false,
-                cleavage_end: 0,
-                provenance: SignalPeptideProvenance::Predicted,
-            },
-            &hmm_tm1,
-            &fused_tm1,
-        );
-        assert!(tm1_refuted <= 0.11, "expected <= 0.11, got {tm1_refuted}");
-
-        // 4. Active predicted SP preserves conditional cleavage tail probability verbatim
-        let active = fused_sp_cys_cleavage_posterior(
-            24,
-            ResolvedSignalPeptide::Active {
-                cleavage_pos: pvault_core::types::ConstructPos1::new(20).expect("pos"),
-                provenance: SignalPeptideProvenance::Predicted,
-            },
-            CoreResolvedSp {
-                has_signal_peptide: true,
-                cleavage_end: 20,
-                provenance: SignalPeptideProvenance::Predicted,
-            },
-            &hmm_high,
-            &fused_high,
-        );
-        assert!((active - 0.70).abs() < 1e-5, "expected ~0.70, got {active}");
-    }
 }

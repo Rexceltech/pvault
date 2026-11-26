@@ -41,9 +41,9 @@ pub use dto::{
     CofactorProvenance, ComplexViabilityReportDto, ConstructAuditQuery, ConstructAuditReportDto,
     ConstructColumnViolationDto, ConstructDefectKind, ConstructDomainSource,
     ConstructDomainSpanDto, ConstructNoveltyStatus, ConstructTemplateMutationDto,
-    DEFAULT_MAX_ACTIVE_COLS, DiagnosticActionKind, OrthologBackupDto, PdbSubunitMappingDto,
-    PostCropDeltaDto, ProjectedDomainTemplateDto, SharedPdbAssemblyDto, SkippedCheckDto,
-    SynthesizedConstructVariantDto, VariantMutationDto, opt_structure_source_wire,
+    DEFAULT_MAX_ACTIVE_COLS, DiagnosticActionKind, DomainAttributionDto, OrthologBackupDto,
+    PdbSubunitMappingDto, PostCropDeltaDto, ProjectedDomainTemplateDto, SharedPdbAssemblyDto,
+    SkippedCheckDto, SynthesizedConstructVariantDto, VariantMutationDto, opt_structure_source_wire,
 };
 pub use fasta_input::{
     MAX_AUDIT_CHAINS, MAX_AUDIT_RESIDUES, TolerantParsedChains, parse_audit_chains_tolerant,
@@ -1959,6 +1959,12 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             {
                 matched.insert(0, exact_hit);
             }
+        } else if exact_anchor.is_none() && search_forced_cid.is_none() {
+            self.stabilize_shallow_cluster_with_near_exact_member(
+                residues,
+                candidate_seqs,
+                &mut matched,
+            );
         }
         if search_forced_cid.is_none() {
             self.enrich_uncovered_domain_segments_pass2(
@@ -1970,6 +1976,225 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         }
         matched.truncate(512);
         (matched, exact_anchor)
+    }
+}
+
+#[derive(Copy, Clone)]
+struct DeeperNearExactCandidate {
+    hit_idx: usize,
+    cluster_id: ClusterId,
+    member_count: u32,
+    exact_matches: usize,
+    best_tier: pvault_core::types::ReferenceAccessionTier,
+}
+
+/// Transitive, permutation-invariant two-phase winner selection among qualifying deeper clusters
+/// (`INV-PR4-TIEBAND-STAB-2`): Phase A finds the unique canonical leader maximizing exact matches,
+/// and Phase B picks the best `(Reverse(best_tier), member_count, exact_matches, Reverse(cid))`
+/// within `<= 0.5%` identity of that canonical leader.
+fn select_deeper_near_exact_winner(qualifying: &[DeeperNearExactCandidate]) -> Option<usize> {
+    let leader_exact = qualifying
+        .iter()
+        .max_by_key(|c| {
+            (
+                c.exact_matches,
+                core::cmp::Reverse(c.best_tier),
+                c.member_count,
+                core::cmp::Reverse(c.cluster_id.get()),
+            )
+        })?
+        .exact_matches;
+    let min_exact_x200 = leader_exact.saturating_mul(199);
+    qualifying
+        .iter()
+        .filter(|c| c.exact_matches.saturating_mul(200) >= min_exact_x200)
+        .max_by_key(|c| {
+            (
+                core::cmp::Reverse(c.best_tier),
+                c.member_count,
+                c.exact_matches,
+                core::cmp::Reverse(c.cluster_id.get()),
+            )
+        })
+        .map(|c| c.hit_idx)
+}
+
+impl<S: VaultStorage> AuditSvc<'_, S> {
+    /// Bounded, tenant-isolated shallow-cluster near-exact member stabilization
+    /// (`INV-PR4-TIEBAND-STAB-2`, `INV-PSSM-TENANT-FILTER-ISOLATION-6`, `RW-14`):
+    /// when `exact_anchor` is absent and `matched[0]` is a shallow cluster (`member_count < 16`),
+    /// checks up to `24` overlapping deeper clusters (`member_count >= 16` and `>= 4x` leader depth)
+    /// for a qualifying exact-length near-exact member (`mismatches <= (L / 50).max(1)` for `L >= 25`)
+    /// honoring `candidate_seqs` on every candidate including `first_seq_id`.
+    fn stabilize_shallow_cluster_with_near_exact_member(
+        self,
+        residues: &[Residue],
+        candidate_seqs: Option<&RoaringBitmap>,
+        matched: &mut [pvault_query::reader::TransitiveClusterHit],
+    ) {
+        const MIN_NEAR_EXACT_QUERY_LEN: usize = 25;
+        const SHALLOW_LEADER_MAX_MEMBERS: u32 = 16;
+        const MAX_DEEPER_CLUSTERS_SCANNED: usize = 24;
+        const MAX_NEAR_EXACT_PREDECODE_CANDIDATES: usize = 256;
+        const MAX_NEAR_EXACT_DECODE_CAP: usize = 32;
+
+        let q_len = residues.len();
+        if q_len < MIN_NEAR_EXACT_QUERY_LEN
+            || matched.len() < 2
+            || matched[0].member_count >= SHALLOW_LEADER_MAX_MEMBERS
+            || candidate_seqs.is_some_and(RoaringBitmap::is_empty)
+        {
+            return;
+        }
+        let max_mismatches = (q_len / 50).max(1);
+        let top_span = matched[0].query_span;
+        let min_deeper_members =
+            SHALLOW_LEADER_MAX_MEMBERS.max(matched[0].member_count.saturating_mul(4));
+        let mut scratch: Vec<Residue> = Vec::with_capacity(q_len);
+        let caps = (
+            MAX_NEAR_EXACT_PREDECODE_CANDIDATES,
+            MAX_NEAR_EXACT_DECODE_CAP,
+        );
+
+        let base_best = self.best_near_exact_member_in_cluster(
+            matched[0].cluster_id,
+            residues,
+            max_mismatches,
+            candidate_seqs,
+            caps,
+            &mut scratch,
+        );
+        let mut qualifying: Vec<DeeperNearExactCandidate> = Vec::new();
+        for (idx, hit) in matched
+            .iter()
+            .enumerate()
+            .take(MAX_DEEPER_CLUSTERS_SCANNED)
+            .skip(1)
+        {
+            if hit.member_count < min_deeper_members
+                || !pvault_query::reader::search::spans1_overlap(hit.query_span, top_span, 10)
+            {
+                continue;
+            }
+            let Some((exact_matches, best_tier)) = self.best_near_exact_member_in_cluster(
+                hit.cluster_id,
+                residues,
+                max_mismatches,
+                candidate_seqs,
+                caps,
+                &mut scratch,
+            ) else {
+                continue;
+            };
+            let beats_base = match base_best {
+                None => true,
+                Some((base_ex, base_tier)) => {
+                    exact_matches > base_ex
+                        || (exact_matches.saturating_mul(200) >= base_ex.saturating_mul(199)
+                            && (best_tier < base_tier
+                                || hit.member_count > matched[0].member_count))
+                }
+            };
+            if beats_base {
+                qualifying.push(DeeperNearExactCandidate {
+                    hit_idx: idx,
+                    cluster_id: hit.cluster_id,
+                    member_count: hit.member_count,
+                    exact_matches,
+                    best_tier,
+                });
+            }
+        }
+        if let Some(winner_idx) = select_deeper_near_exact_winner(&qualifying)
+            && winner_idx > 0
+        {
+            matched[0..=winner_idx].rotate_right(1);
+        }
+    }
+
+    fn best_near_exact_member_in_cluster(
+        self,
+        cid: ClusterId,
+        residues: &[Residue],
+        max_mismatches: usize,
+        candidate_seqs: Option<&RoaringBitmap>,
+        caps: (usize, usize),
+        scratch: &mut Vec<Residue>,
+    ) -> Option<(usize, pvault_core::types::ReferenceAccessionTier)> {
+        let (predecode_cap, decode_cap) = caps;
+        let reader = self.reader();
+        let view = reader.index_view();
+        let meta = view.cluster_meta(cid)?;
+        let meta_arena = reader.metadata();
+        let q_len = residues.len();
+        let min_exact = q_len.saturating_sub(max_mismatches);
+
+        let mut candidates: Vec<(pvault_core::types::ReferenceAccessionTier, SeqId)> =
+            Vec::with_capacity(predecode_cap.min(64));
+        // Includes `first_seq_id` (centroid) alongside non-centroid members while enforcing `candidate_seqs`.
+        for raw_id in meta.seq_id_range() {
+            if let Some(bm) = candidate_seqs
+                && !bm.contains(raw_id)
+            {
+                continue;
+            }
+            let Some(sid) = SeqId::new(raw_id) else {
+                continue;
+            };
+            if view
+                .seq_entry(sid)
+                .is_none_or(|e| usize::from(e.seq_len) != q_len)
+            {
+                continue;
+            }
+            let tier = pvault_core::types::ReferenceAccessionTier::classify(
+                meta_arena.get_accession(sid).ok().as_deref(),
+            );
+            candidates.push((tier, sid));
+            if candidates.len() >= predecode_cap {
+                break;
+            }
+        }
+        if candidates.is_empty() {
+            return None;
+        }
+        candidates.sort_unstable();
+
+        let mut cluster_cache = None;
+        let mut best: Option<(usize, pvault_core::types::ReferenceAccessionTier)> = None;
+        for (tier, sid) in candidates.into_iter().take(decode_cap) {
+            if reader
+                .decode_sequence_with_cluster_cache(sid, &mut cluster_cache, scratch)
+                .is_err()
+                || scratch.len() != q_len
+            {
+                continue;
+            }
+            let mut mismatches = 0usize;
+            for (&a, &b) in residues.iter().zip(scratch.iter()) {
+                if a != b {
+                    mismatches += 1;
+                    if mismatches > max_mismatches {
+                        break;
+                    }
+                }
+            }
+            if mismatches > max_mismatches {
+                continue;
+            }
+            let exact = q_len - mismatches;
+            if exact >= min_exact
+                && best.is_none_or(|(prev_ex, prev_tier)| {
+                    exact > prev_ex || (exact == prev_ex && tier < prev_tier)
+                })
+            {
+                best = Some((exact, tier));
+                if exact == q_len && tier.is_reviewed_swissprot() {
+                    break;
+                }
+            }
+        }
+        best
     }
 
     /// Bounded iterative Pass-2 sub-segment cluster search over uncovered `>= 45 aa` globular
