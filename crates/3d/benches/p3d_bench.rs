@@ -381,6 +381,7 @@ fn bench_p3d(c: &mut Criterion) {
                 occupancy: 0.95,
                 is_protected_site: false,
                 has_msa_coverage: true,
+                t_jet: pvault_core::epistasis::OptionalUnitQ8::NONE,
             })
             .collect();
         b.iter(|| {

@@ -241,16 +241,17 @@ pub use self::indel_hmm::{
     HMM_PRIOR_MM, HMM_TRANS_DIRICHLET_BETA,
 };
 pub use self::mpnn_ensemble::{
-    ADAPTIVE_FUSION_NEFF_HALF_SAT, ADAPTIVE_FUSION_ROST_TWILIGHT_ID, BatchMpnnContext,
-    MIN_MPNN_3D_COVERAGE_FRAC, MIN_MPNN_ENSEMBLE_SHARED_PAIRS, MIN_MPNN_ENSEMBLE_STD,
-    MIN_MPNN_ENSEMBLE_WEIGHT_SUM, MPNN_3D_COIL_EXTEND_BITS, MPNN_3D_CORE_DEL_EXTEND_BITS,
-    MPNN_3D_GAP_OPEN_BITS, MPNN_3D_UNANCHORED_CORE_SITE_BITS, Mpnn3dSingleConstructResult,
-    MpnnEnsembleScale, MpnnScaleInput, MsaFusionContext, MsaMpnnConstructInput,
-    SiteFusionReliability, SiteMembraneContext, SiteStructuralConfidence, WtDeltaMpnnInput,
-    adaptive_mpnn_weight, adaptive_mpnn_weight_with_conservation,
-    apply_msa_plus_mpnn_to_construct_fitness, build_tm_helix_mask, evaluate_mpnn_3d_only_batch,
-    evaluate_mpnn_3d_only_batch_with_options, evaluate_mpnn_3d_only_construct, mpnn_nats_to_bits,
-    project_seq_mask_to_atoms, scan_windowed_dms_mpnn_3d_only,
+    ADAPTIVE_FUSION_LONG_COIL_MIN_LEN, ADAPTIVE_FUSION_NEFF_HALF_SAT,
+    ADAPTIVE_FUSION_ROST_TWILIGHT_ID, BatchMpnnContext, MIN_MPNN_3D_COVERAGE_FRAC,
+    MIN_MPNN_ENSEMBLE_SHARED_PAIRS, MIN_MPNN_ENSEMBLE_STD, MIN_MPNN_ENSEMBLE_WEIGHT_SUM,
+    MPNN_3D_COIL_EXTEND_BITS, MPNN_3D_CORE_DEL_EXTEND_BITS, MPNN_3D_GAP_OPEN_BITS,
+    MPNN_3D_UNANCHORED_CORE_SITE_BITS, Mpnn3dSingleConstructResult, MpnnEnsembleScale,
+    MpnnScaleInput, MsaFusionContext, MsaMpnnConstructInput, OptionalUnitQ8, SiteFusionReliability,
+    SiteMembraneContext, SiteStructuralConfidence, WtDeltaMpnnInput, adaptive_mpnn_weight,
+    adaptive_mpnn_weight_with_conservation, apply_msa_plus_mpnn_to_construct_fitness,
+    build_tm_helix_mask, evaluate_mpnn_3d_only_batch, evaluate_mpnn_3d_only_batch_with_options,
+    evaluate_mpnn_3d_only_construct, mpnn_nats_to_bits, project_seq_mask_to_atoms,
+    project_table_patch_conservation_to_atoms, scan_windowed_dms_mpnn_3d_only,
     scan_windowed_dms_mpnn_3d_only_with_extra_locks,
 };
 pub use self::msa_mi::*;

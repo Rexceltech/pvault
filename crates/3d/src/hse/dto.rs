@@ -545,6 +545,10 @@ pub struct ResidueEvolutionaryPrior {
     pub is_protected_site: bool,
     /// `true` if backed by a multi-sequence homolog alignment column.
     pub has_msa_coverage: bool,
+    /// Optional hoisted `GEMME` / `JET` evolutionary trace conservation $T_{\text{JET}} \in [0, 1]$
+    /// (`1 B`, fits inside existing tail padding with `0 B` struct-size growth,
+    /// `INV-3D-ESCOTT-PATCH-CV-1`).
+    pub t_jet: pvault_core::epistasis::OptionalUnitQ8,
 }
 
 impl Default for ResidueEvolutionaryPrior {
@@ -559,6 +563,7 @@ impl Default for ResidueEvolutionaryPrior {
             occupancy: 1.0,
             is_protected_site: false,
             has_msa_coverage: false,
+            t_jet: pvault_core::epistasis::OptionalUnitQ8::NONE,
         }
     }
 }

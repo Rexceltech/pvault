@@ -187,3 +187,103 @@ fn protect_camelid_vhh_fr2_hallmark_priors_marks_tetrad_without_touching_human_v
     protect_camelid_vhh_fr2_hallmark_priors(&human_vh, &mut hpriors);
     assert!(hpriors.iter().all(|p| !p.is_protected_site));
 }
+
+#[test]
+fn rm156_conserved_surface_patch_protects_pross_and_serp_on_deep_clade() {
+    use core::f32::consts::PI;
+    use pvault_3d::nerf::{BackboneResidueAtoms, synthesize_ideal_backbone};
+
+    // 8-aa exposed coil with KEKQ SERp motif (indices 1..5) and hydrophobic L at idx 0.
+    let seq = vec![
+        Residue::L,
+        Residue::K,
+        Residue::E,
+        Residue::K,
+        Residue::Q,
+        Residue::A,
+        Residue::G,
+        Residue::A,
+    ];
+    let angles = vec![(-120.0 * PI / 180.0, 120.0 * PI / 180.0, PI); seq.len()];
+    let mut atoms: Vec<BackboneResidueAtoms> = synthesize_ideal_backbone(&seq, &angles);
+    // Compact residues 0..4 into an 8 A 3D conserved surface patch cluster.
+    let patch_pts = [
+        [0.0_f32, 0.0, 0.0],
+        [3.8, 0.0, 0.0],
+        [0.0, 3.8, 0.0],
+        [3.8, 3.8, 0.0],
+    ];
+    for (idx, ca) in patch_pts.into_iter().enumerate() {
+        let atom = &mut atoms[idx];
+        let delta = [ca[0] - atom.ca[0], ca[1] - atom.ca[1], ca[2] - atom.ca[2]];
+        for pt in [
+            &mut atom.n,
+            &mut atom.ca,
+            &mut atom.c,
+            &mut atom.o,
+            &mut atom.cb,
+        ] {
+            pt[0] += delta[0];
+            pt[1] += delta[1];
+            pt[2] += delta[2];
+        }
+    }
+    let hotspots: Vec<pvault_3d::ResidueSpatialHotspot> = (0..seq.len())
+        .map(|i| pvault_3d::ResidueSpatialHotspot {
+            residue_idx: u16::try_from(i).expect("idx"),
+            hse_up: 4,
+            hse_down: 4,
+            coord_8a: 3,
+            coord_10a: 4,
+            shannon_entropy_bits: 1.5,
+            contact_entropy_8a: 1.5,
+            quadrant: pvault_3d::HotspotQuadrant::SurfaceMutable,
+            sap_8a: if i == 0 { 1.15 } else { 0.20 },
+            cys_redox_state: None,
+        })
+        .collect();
+    let mut priors: Vec<pvault_3d::ResidueEvolutionaryPrior> = seq
+        .iter()
+        .enumerate()
+        .map(|(i, &r)| {
+            let mut aa_log2_odds = [-1.0; 20];
+            let mut aa_freq_pct = [0u8; 20];
+            aa_log2_odds[Residue::E.as_usize()] = 1.2;
+            aa_freq_pct[Residue::E.as_usize()] = 25;
+            pvault_3d::ResidueEvolutionaryPrior {
+                construct_pos: pvault_core::types::ConstructPos1::try_from_usize(i + 1),
+                wt_residue: r,
+                aa_log2_odds,
+                aa_freq_pct,
+                shannon_entropy_bits: 1.5,
+                occupancy: 0.95,
+                is_protected_site: false,
+                has_msa_coverage: true,
+                t_jet: pvault_core::epistasis::OptionalUnitQ8::from_unit_f32(if i < 4 {
+                    0.90
+                } else {
+                    0.15
+                }),
+            }
+        })
+        .collect();
+
+    // Without patch protection, L1 qualifies for PROSS rescue.
+    let before_pross = pvault_3d::propose_pross_surface_rescue(&hotspots, &priors);
+    assert_eq!(before_pross.len(), 1);
+    assert_eq!(before_pross[0].position_1based.get(), 1);
+
+    // After marking conserved 3D surface patches on a deep clade (Neff=50), L1 and its patch
+    // neighbors are protected so PROSS leaves the unmodeled binding interface untouched.
+    let locked = pvault_3d::mark_conserved_surface_patch_protected_priors(
+        &atoms,
+        &hotspots,
+        &mut priors,
+        50.0,
+        64,
+    );
+    assert!(locked >= 3);
+    assert!(priors[0].is_protected_site);
+    let after_pross = pvault_3d::propose_pross_surface_rescue(&hotspots, &priors);
+    assert!(after_pross.is_empty());
+}

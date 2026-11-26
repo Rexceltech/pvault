@@ -835,6 +835,7 @@ fn test_3d_15_paired_antiparallel_beta_sheet_and_helix_c_term_core_protection() 
             occupancy: 0.95,
             is_protected_site: false,
             has_msa_coverage: true,
+            ..ResidueEvolutionaryPrior::default()
         })
         .collect();
     let sheet_patches = detect_serp_crystallization_patches(
@@ -1454,6 +1455,7 @@ fn test_rm120_carugo_argos_bfactor_zscore_serp_monotonicity_and_color_parity() {
             occupancy: 0.95,
             is_protected_site: false,
             has_msa_coverage: true,
+            ..ResidueEvolutionaryPrior::default()
         })
         .collect();
     let unannot_serp = detect_serp_crystallization_patches(
@@ -2325,6 +2327,7 @@ fn oracle_lane1_pross_positive_phi_gly_protection() {
         occupancy: 0.95,
         is_protected_site: false,
         has_msa_coverage: true,
+        ..ResidueEvolutionaryPrior::default()
     };
     let hotspots = [mk_spot(1), mk_spot(3)];
     let priors = [mk_prior(2, Residue::G), mk_prior(4, Residue::G)];

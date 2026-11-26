@@ -215,6 +215,7 @@ fn test_e16_pross_surface_rescue_guards() {
                 occupancy: 0.92,
                 is_protected_site: false,
                 has_msa_coverage: true,
+                ..ResidueEvolutionaryPrior::default()
             }
         })
         .collect();
@@ -268,6 +269,7 @@ fn test_e18_serp_crystallization_patches_guards() {
             occupancy: 0.90,
             is_protected_site: false,
             has_msa_coverage: true,
+            ..ResidueEvolutionaryPrior::default()
         })
         .collect();
 
@@ -827,6 +829,7 @@ fn test_serp_break_isolation_and_uncanonicalized_gap_runs() {
             occupancy: 0.90,
             is_protected_site: false,
             has_msa_coverage: true,
+            ..ResidueEvolutionaryPrior::default()
         })
         .collect();
     assert!(
@@ -1463,6 +1466,7 @@ fn test_wave_d2_tight_backbone_disulfide_cutoff_and_serp_plddt_and_adjacency_gua
             occupancy: 0.90,
             is_protected_site: false,
             has_msa_coverage: true,
+            ..ResidueEvolutionaryPrior::default()
         })
         .collect();
     let low_plddt = vec![65u8; serp_seq.len()];
@@ -1635,6 +1639,7 @@ fn test_pross_dual_mode_soluble_mpnn_mode_a_clash_veto() {
         occupancy: 0.90,
         is_protected_site: false,
         has_msa_coverage: true,
+        ..ResidueEvolutionaryPrior::default()
     };
     p0.aa_log2_odds[Residue::E.as_usize()] = 1.50;
     p0.aa_freq_pct[Residue::E.as_usize()] = 30;
@@ -1757,11 +1762,10 @@ fn rm153_compute_hse_up_counts_and_site_fusion_reliability_track_parity() {
     plddt[1] = 255; // unannotated sentinel
     let mut tm_mask = vec![false; atoms.len()];
     tm_mask[10..20].fill(true);
-    let track = build_site_fusion_reliability_track(
-        &atoms,
-        PerResidue3dQuality::PredictedPlddt(&plddt),
-        Some(&tm_mask),
-    );
+    let track = build_site_fusion_reliability_track(&SiteFusionTrackInput {
+        tm_atom_mask: Some(&tm_mask),
+        ..SiteFusionTrackInput::new(&atoms, PerResidue3dQuality::PredictedPlddt(&plddt))
+    });
     assert_eq!(track.len(), atoms.len());
     assert_eq!(
         track[0].confidence,
@@ -1776,11 +1780,311 @@ fn rm153_compute_hse_up_counts_and_site_fusion_reliability_track_parity() {
     assert_eq!(track[12].membrane, SiteMembraneContext::TransmembraneHelix);
     assert_eq!(track[2].membrane, SiteMembraneContext::Soluble);
     assert_eq!(track[12].hse_up, hse_fast[12]);
+    assert!(track[12].circular_variance.is_some());
 
-    // Unannotated NMR track maps cleanly to ExperimentalOrdered (c_3D == 1.0).
-    let nmr_track =
-        build_site_fusion_reliability_track(&atoms, PerResidue3dQuality::Unannotated, None);
-    assert!(nmr_track.iter().all(|s| s.confidence
-        == SiteStructuralConfidence::ExperimentalOrdered
-        && s.membrane == SiteMembraneContext::Soluble));
+    // Ideal alpha-helix on an unannotated NMR template keeps interior residues ExperimentalOrdered (c_3D == 1.0),
+    // while synthetic non-H-bonded > 5 aa experimental coils map cleanly to ExperimentalLongCoil.
+    let deg = PI / 180.0;
+    let helix_seq = vec![Residue::A; 16];
+    let helix_angles = vec![(-57.0 * deg, -47.0 * deg, PI); 16];
+    let helix_atoms = synthesize_ideal_backbone(&helix_seq, &helix_angles);
+    let nmr_helix_track = build_site_fusion_reliability_track(&SiteFusionTrackInput {
+        residues: Some(&helix_seq),
+        ..SiteFusionTrackInput::new(&helix_atoms, PerResidue3dQuality::Unannotated)
+    });
+    for slot in &nmr_helix_track[2..14] {
+        assert_eq!(
+            slot.confidence,
+            SiteStructuralConfidence::ExperimentalOrdered
+        );
+        assert_eq!(slot.membrane, SiteMembraneContext::Soluble);
+    }
+}
+
+fn mk_test_ca_atom(ca: [f32; 3]) -> BackboneResidueAtoms {
+    BackboneResidueAtoms {
+        n: [ca[0] - 1.2, ca[1], ca[2]],
+        ca,
+        c: [ca[0] + 1.2, ca[1], ca[2]],
+        o: [ca[0] + 1.2, ca[1] + 1.2, ca[2]],
+        cb: [ca[0], ca[1] - 1.5, ca[2]],
+    }
+}
+
+#[test]
+fn rm156_circular_variance_geometry_ordering_and_degenerate_guards() {
+    // 1. Symmetric octahedron around origin -> exact CV == 1.0 at center, convex tips CV < 0.5.
+    let oct_atoms = vec![
+        mk_test_ca_atom([0.0, 0.0, 0.0]),
+        mk_test_ca_atom([5.0, 0.0, 0.0]),
+        mk_test_ca_atom([-5.0, 0.0, 0.0]),
+        mk_test_ca_atom([0.0, 5.0, 0.0]),
+        mk_test_ca_atom([0.0, -5.0, 0.0]),
+        mk_test_ca_atom([0.0, 0.0, 5.0]),
+        mk_test_ca_atom([0.0, 0.0, -5.0]),
+    ];
+    let cv_oct = compute_circular_variance(&oct_atoms);
+    assert!(
+        (cv_oct[0] - 1.0).abs() < 1e-5,
+        "isotropic sphere center must yield CV == 1.0, got {}",
+        cv_oct[0]
+    );
+
+    // 2. Concave hemisphere vs. convex tip ordering.
+    let mut concave = vec![mk_test_ca_atom([0.0, 0.0, 0.0])];
+    for &(x, y, z) in &[
+        (5.0, 0.0, -1.0),
+        (-5.0, 0.0, -1.0),
+        (0.0, 5.0, -1.0),
+        (0.0, -5.0, -1.0),
+        (0.0, 0.0, -5.0),
+        (3.5, 3.5, 1.5),
+        (-3.5, -3.5, 1.5),
+    ] {
+        concave.push(mk_test_ca_atom([x, y, z]));
+    }
+    let cv_concave = compute_circular_variance(&concave)[0];
+
+    let convex = vec![
+        mk_test_ca_atom([0.0, 0.0, 0.0]),
+        mk_test_ca_atom([1.0, 0.0, -5.0]),
+        mk_test_ca_atom([-1.0, 0.0, -5.0]),
+        mk_test_ca_atom([0.0, 1.0, -5.0]),
+        mk_test_ca_atom([0.0, -1.0, -5.0]),
+        mk_test_ca_atom([0.0, 0.0, -7.0]),
+    ];
+    let cv_convex = compute_circular_variance(&convex)[0];
+    assert!(
+        cv_oct[0] > cv_concave && cv_concave > cv_convex && cv_convex > 0.0,
+        "expected CV ordering buried ({}) > concave ({}) > convex ({}) > 0",
+        cv_oct[0],
+        cv_concave,
+        cv_convex
+    );
+
+    // 3. Isolated, coincident, and NaN atoms fail closed cleanly to 0.0.
+    let deg_atoms = vec![
+        mk_test_ca_atom([0.0, 0.0, 0.0]),
+        mk_test_ca_atom([0.0, 0.0, 0.0]),
+        mk_test_ca_atom([50.0, 0.0, 0.0]),
+        mk_test_ca_atom([f32::NAN, 0.0, 0.0]),
+    ];
+    assert_eq!(compute_circular_variance(&deg_atoms), vec![0.0; 4]);
+    assert!(compute_circular_variance(&[]).is_empty());
+}
+
+#[test]
+fn rm156_circular_variance_aabb_parity_large_chain() {
+    let n = 64usize;
+    let chain: Vec<BackboneResidueAtoms> = (0..n)
+        .map(|i| {
+            let t = i as f32 * 0.45;
+            mk_test_ca_atom([5.5 * t.cos(), 5.5 * t.sin(), i as f32 * 1.4])
+        })
+        .collect();
+    let (hse_fused, cv_aabb) = compute_hse_and_circular_variance(&chain);
+    assert_eq!(hse_fused, compute_hse_up_counts(&chain));
+    for (i, &cv_val) in cv_aabb.iter().enumerate() {
+        let mut sx = 0.0_f64;
+        let mut sy = 0.0_f64;
+        let mut sz = 0.0_f64;
+        let mut cnt = 0u32;
+        for (j, atom_j) in chain.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            let d = [
+                atom_j.ca[0] - chain[i].ca[0],
+                atom_j.ca[1] - chain[i].ca[1],
+                atom_j.ca[2] - chain[i].ca[2],
+            ];
+            let d2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+            if d2 > 1e-8 && d2 <= 144.0 {
+                let inv = 1.0_f64 / f64::from(d2).sqrt();
+                sx += f64::from(d[0]) * inv;
+                sy += f64::from(d[1]) * inv;
+                sz += f64::from(d[2]) * inv;
+                cnt += 1;
+            }
+        }
+        let expected_f64 = if cnt == 0 {
+            0.0_f64
+        } else {
+            (1.0 - (sx * sx + sy * sy + sz * sz).sqrt() / f64::from(cnt)).clamp(0.0, 1.0)
+        };
+        assert!(
+            (f64::from(cv_val) - expected_f64).abs() < 1e-6,
+            "CV CaBlockAabb mismatch at {i}: {cv_val} vs {expected_f64}"
+        );
+    }
+}
+
+fn build_rm156_patch_fixture() -> (Vec<BackboneResidueAtoms>, [u8; 9], [f32; 9]) {
+    let atoms = vec![
+        mk_test_ca_atom([0.0, 0.0, 0.0]),
+        mk_test_ca_atom([4.5, 0.0, 0.0]),
+        mk_test_ca_atom([0.0, 4.5, 0.0]),
+        mk_test_ca_atom([4.5, 4.5, 0.0]),
+        mk_test_ca_atom([2.0, 2.0, -4.0]),
+        mk_test_ca_atom([2.0, 2.0, 4.0]),
+        mk_test_ca_atom([40.0, 0.0, 0.0]),
+        mk_test_ca_atom([44.5, 0.0, 0.0]),
+        mk_test_ca_atom([42.0, 0.0, -4.0]),
+    ];
+    let hse_up = [4u8, 4, 4, 4, 18, 4, 4, 4, 18];
+    let cons = [0.70_f32, 0.95, 0.92, 0.90, 1.0, f32::NAN, 0.10, 0.10, 1.0];
+    (atoms, hse_up, cons)
+}
+
+#[test]
+fn rm156_conserved_surface_patch_isolation_and_buried_core_exclusion() {
+    let (atoms, hse_up, cons) = build_rm156_patch_fixture();
+    let scores = compute_conserved_surface_patch_scores(&atoms, &hse_up, &cons);
+    assert_eq!(scores[4], SurfacePatchScore::ZERO);
+    assert_eq!(scores[5], SurfacePatchScore::ZERO);
+    assert_eq!(scores[8], SurfacePatchScore::ZERO);
+    assert_eq!(scores[6].surface_neighbors, 1);
+    assert!(
+        (scores[6].patch_conservation - 0.10).abs() < 1e-5,
+        "buried core must not bleed into variable surface PC_i, got {}",
+        scores[6].patch_conservation
+    );
+    assert_eq!(scores[0].surface_neighbors, 3);
+    assert!(
+        scores[0].patch_conservation > CONSERVED_SURFACE_PATCH_PROTECTION_THRESHOLD,
+        "rim residue inside conserved 3D patch must exceed protection threshold, got {}",
+        scores[0].patch_conservation
+    );
+}
+
+#[test]
+fn rm156_conserved_surface_patch_rescue_protection_and_occupancy_gate() {
+    let (atoms, hse_up, cons) = build_rm156_patch_fixture();
+    let hotspots: Vec<ResidueSpatialHotspot> = hse_up
+        .iter()
+        .enumerate()
+        .map(|(i, &up)| ResidueSpatialHotspot {
+            residue_idx: u16::try_from(i).expect("idx"),
+            hse_up: up,
+            hse_down: 6,
+            coord_8a: 4,
+            coord_10a: 6,
+            shannon_entropy_bits: 1.5,
+            contact_entropy_8a: 1.5,
+            quadrant: HotspotQuadrant::SurfaceMutable,
+            sap_8a: 1.10,
+            cys_redox_state: None,
+        })
+        .collect();
+    let mk_priors = || -> Vec<ResidueEvolutionaryPrior> {
+        cons.iter()
+            .enumerate()
+            .map(|(i, &c)| ResidueEvolutionaryPrior {
+                construct_pos: pvault_core::types::ConstructPos1::try_from_usize(i + 1),
+                wt_residue: Residue::L,
+                aa_log2_odds: [1.0; 20],
+                aa_freq_pct: [20; 20],
+                shannon_entropy_bits: if i < 4 { 0.8 } else { 3.5 },
+                occupancy: if i == 5 { 0.30 } else { 0.95 },
+                is_protected_site: false,
+                has_msa_coverage: true,
+                t_jet: if i == 5 {
+                    pvault_core::epistasis::OptionalUnitQ8::from_unit_f32(1.0)
+                } else if c.is_finite() {
+                    pvault_core::epistasis::OptionalUnitQ8::from_unit_f32(c)
+                } else {
+                    pvault_core::epistasis::OptionalUnitQ8::NONE
+                },
+            })
+            .collect()
+    };
+
+    let mut shallow_priors = mk_priors();
+    assert_eq!(
+        mark_conserved_surface_patch_protected_priors(
+            &atoms,
+            &hotspots,
+            &mut shallow_priors,
+            12.0,
+            20
+        ),
+        0
+    );
+    assert!(shallow_priors.iter().all(|p| !p.is_protected_site));
+
+    let mut deep_priors = mk_priors();
+    let locked = mark_conserved_surface_patch_protected_priors(
+        &atoms,
+        &hotspots,
+        &mut deep_priors,
+        45.0,
+        50,
+    );
+    assert_eq!(locked, 4);
+    for (idx, prior) in deep_priors.iter().enumerate().take(4) {
+        assert!(
+            prior.is_protected_site,
+            "conserved patch atom {idx} must be protected"
+        );
+    }
+    assert!(
+        !deep_priors[5].is_protected_site,
+        "low-occupancy loop (occ=0.30) must not be locked despite t_jet=1.0"
+    );
+    assert!(!deep_priors[6].is_protected_site);
+    assert!(!deep_priors[7].is_protected_site);
+}
+
+#[test]
+fn rm156_experimental_long_coil_modality_and_mobile_precedence() {
+    use pvault_core::epistasis::SiteStructuralConfidence;
+    use pvault_core::types::PolymerGapRun;
+
+    let deg = PI / 180.0;
+    let seq = vec![Residue::A; 10];
+    let coil_angles = vec![(-120.0 * deg, 120.0 * deg, PI); 10];
+    let coil_atoms = synthesize_ideal_backbone(&seq, &coil_angles);
+
+    // 1. Experimental template: 10-aa contiguous coil triggers ExperimentalLongCoil(10).
+    let half_b = vec![40u8; 10]; // uniform 20 A^2 (not mobile)
+    let exp_track = build_site_fusion_reliability_track(&SiteFusionTrackInput {
+        residues: Some(&seq),
+        ..SiteFusionTrackInput::new(
+            &coil_atoms,
+            PerResidue3dQuality::ExperimentalHalfBFactor(&half_b),
+        )
+    });
+    assert!(
+        exp_track
+            .iter()
+            .all(|s| s.confidence == SiteStructuralConfidence::ExperimentalLongCoil(10))
+    );
+
+    // 2. Inserting a PolymerGapRun at idx 5 splits 10-aa coil into two 5-aa coils (<= 5) -> ExperimentalOrdered!
+    let gap = [PolymerGapRun::new(5, 3)];
+    let split_track = build_site_fusion_reliability_track(&SiteFusionTrackInput {
+        residues: Some(&seq),
+        gap_runs: &gap,
+        ..SiteFusionTrackInput::new(
+            &coil_atoms,
+            PerResidue3dQuality::ExperimentalHalfBFactor(&half_b),
+        )
+    });
+    assert!(
+        split_track
+            .iter()
+            .all(|s| s.confidence == SiteStructuralConfidence::ExperimentalOrdered)
+    );
+
+    // 3. Predicted AFDB model NEVER emits ExperimentalLongCoil (retains PredictedPlddt).
+    let plddt = vec![85u8; 10];
+    let pred_track = build_site_fusion_reliability_track(&SiteFusionTrackInput {
+        residues: Some(&seq),
+        ..SiteFusionTrackInput::new(&coil_atoms, PerResidue3dQuality::PredictedPlddt(&plddt))
+    });
+    assert!(
+        pred_track
+            .iter()
+            .all(|s| s.confidence == SiteStructuralConfidence::PredictedPlddt(85))
+    );
 }

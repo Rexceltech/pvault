@@ -57,6 +57,63 @@ impl DsspAssignment {
     pub const fn secondary_structure_pcts(&self) -> (f32, f32, f32) {
         (self.helix_pct, self.sheet_pct, self.coil_pct)
     }
+
+    /// Computes contiguous Kabsch–Sander DSSP coil (`Turn | Loop`) run lengths (`len == self.states.len().min(atoms.len())`),
+    /// assigning `0` to `Helix | Sheet` core residues and splitting coil segments strictly at
+    /// canonicalized `PolymerGapRun` voids and physical peptide breaks (`d^2(C_{r-1}, N_r) > 6.25 Å^2`)
+    /// (`ESCOTT`, Tekpinar et al. 2024; `INV-3D-ESCOTT-PATCH-CV-1`).
+    #[must_use]
+    pub fn coil_run_lengths(
+        &self,
+        atoms: &[BackboneResidueAtoms],
+        gap_runs: &[PolymerGapRun],
+    ) -> Vec<u16> {
+        let n = self.states.len().min(atoms.len());
+        if n == 0 {
+            return Vec::new();
+        }
+        let canon_gaps = canonicalize_polymer_gap_runs(gap_runs, n);
+        compute_coil_run_lengths_from_states(&self.states[..n], &atoms[..n], canon_gaps.as_ref())
+    }
+}
+
+#[inline]
+fn is_dssp_coil_state(state: SecondaryStructure) -> bool {
+    !matches!(state, SecondaryStructure::Helix | SecondaryStructure::Sheet)
+}
+
+fn compute_coil_run_lengths_from_states(
+    states: &[SecondaryStructure],
+    atoms: &[BackboneResidueAtoms],
+    canon_gaps: &[PolymerGapRun],
+) -> Vec<u16> {
+    let n = states.len().min(atoms.len());
+    let mut run_lens = vec![0u16; n];
+    let mut i = 0usize;
+    while i < n {
+        if !is_dssp_coil_state(states[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut end = i + 1;
+        while end < n && is_dssp_coil_state(states[end]) {
+            let prev = &atoms[end - 1];
+            let curr = &atoms[end];
+            let broken = has_gap_run_at_slice(canon_gaps, end)
+                || !is_finite_xyz(prev.c)
+                || !is_finite_xyz(curr.n)
+                || dist_sq(prev.c, curr.n) > PEPTIDE_BREAK_C_N_DIST_SQ_MAX;
+            if broken {
+                break;
+            }
+            end += 1;
+        }
+        let len_u16 = u16::try_from(end - start).unwrap_or(u16::MAX);
+        run_lens[start..end].fill(len_u16);
+        i = end;
+    }
+    run_lens
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -627,6 +684,23 @@ pub fn compute_dssp_secondary_structure(
     compute_dssp_secondary_structure_with_gaps(atoms, residues, &[])
 }
 
+/// Computes per-residue contiguous Kabsch–Sander DSSP coil (`Turn | Loop`) run lengths across
+/// `atoms` with native-template Proline exclusion (`residues`) and `PolymerGapRun` / physical
+/// peptide-break splitting (`ESCOTT` long-coil fallback, Tekpinar et al. 2024;
+/// `INV-3D-ESCOTT-PATCH-CV-1`).
+#[must_use]
+pub fn compute_dssp_coil_run_lengths_with_gaps(
+    atoms: &[BackboneResidueAtoms],
+    residues: Option<&[Residue]>,
+    gap_runs: &[PolymerGapRun],
+) -> Vec<u16> {
+    if atoms.is_empty() {
+        return Vec::new();
+    }
+    let dssp = compute_dssp_secondary_structure_with_gaps(atoms, residues, gap_runs);
+    dssp.coil_run_lengths(atoms, gap_runs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -877,5 +951,48 @@ mod tests {
                 .any(|b| b.i == 5 && b.j == 90 && b.kind == BetaBridgeKind::Antiparallel),
             "36-slot candidate buffer must capture bridge (5, 90) past old 24-slot cap: {bridges:?}"
         );
+    }
+
+    #[test]
+    fn test_dssp_coil_run_lengths_helix_coil_gap_and_peptide_break_splitting() {
+        let deg = PI / 180.0;
+        // 1. Ideal alpha-helix: interior helix residues must report coil run length 0.
+        let helix_seq = vec![Residue::A; 14];
+        let helix_angles = vec![(-57.0 * deg, -47.0 * deg, PI); 14];
+        let helix_atoms = synthesize_ideal_backbone(&helix_seq, &helix_angles);
+        let helix_runs =
+            compute_dssp_coil_run_lengths_with_gaps(&helix_atoms, Some(&helix_seq), &[]);
+        assert_eq!(helix_runs.len(), 14);
+        assert!(helix_runs[1..=12].iter().all(|&len| len == 0));
+
+        // 2. Contiguous 8-aa extended coil reports 8 on every residue.
+        let coil_seq = vec![Residue::A; 8];
+        let coil_angles = vec![(-120.0 * deg, 120.0 * deg, PI); 8];
+        let coil_atoms = synthesize_ideal_backbone(&coil_seq, &coil_angles);
+        let full_runs = compute_dssp_coil_run_lengths_with_gaps(&coil_atoms, Some(&coil_seq), &[]);
+        assert_eq!(full_runs, vec![8u16; 8]);
+
+        // 3. PolymerGapRun at idx 4 splits the 8-aa coil cleanly into two 4-aa segments.
+        let gap = [PolymerGapRun::new(4, 5)];
+        let gap_runs = compute_dssp_coil_run_lengths_with_gaps(&coil_atoms, Some(&coil_seq), &gap);
+        assert_eq!(gap_runs, vec![4u16; 8]);
+
+        // 4. Physical peptide break (> 2.5 A C-N jump) at idx 4 also splits into two 4-aa segments.
+        let mut broken_atoms = coil_atoms;
+        for atom in &mut broken_atoms[4..] {
+            for pt in [
+                &mut atom.n,
+                &mut atom.ca,
+                &mut atom.c,
+                &mut atom.o,
+                &mut atom.cb,
+            ] {
+                pt[0] += 10.0;
+            }
+        }
+        let break_runs =
+            compute_dssp_coil_run_lengths_with_gaps(&broken_atoms, Some(&coil_seq), &[]);
+        assert_eq!(break_runs, vec![4u16; 8]);
+        assert!(compute_dssp_coil_run_lengths_with_gaps(&[], None, &[]).is_empty());
     }
 }

@@ -898,6 +898,10 @@ pub struct HoistedClusterEpistasisTable {
     pub dms_delta_e: Vec<[f32; 20]>,
     /// Per-column global epistatic mutational effect $\Delta E_{\text{epi}}(i, a)$ (`Vec::new()` under `IndependentDirichlet`).
     pub(super) dms_delta_e_epistatic: Vec<[f32; 20]>,
+    /// Transient per-column `GEMME` / `JET` evolutionary trace conservation $T_{\text{JET}}(c) \in [0, 1]$
+    /// (`Vec::new()` when GEMME did not run or when deserialized from `.pvep`; `0 B` on-disk change,
+    /// `INV-3D-ESCOTT-PATCH-CV-1`).
+    pub(super) col_t_jet: Vec<f32>,
     pub ultraconserved_flags: Vec<bool>,
     pub dominant_residues: Vec<Residue>,
     pub epistasis_report: ColumnEpistasisReport,
@@ -1738,6 +1742,7 @@ impl HoistedClusterEpistasisTable {
             fitness_model: EpistaticFitnessModel::IndependentDirichlet,
             dms_delta_e: input.dms_delta_e,
             dms_delta_e_epistatic: Vec::new(),
+            col_t_jet: Vec::new(),
             ultraconserved_flags: input.ultraconserved_flags,
             dominant_residues: input.dominant_residues,
             epistasis_report: input.epistasis_report,
@@ -1984,6 +1989,7 @@ impl HoistedClusterEpistasisTable {
             self.fitness_model = EpistaticFitnessModel::GemmeTraceAndMinDist;
             self.dms_delta_e = gemme.dms_delta_e_combined;
             self.dms_delta_e_epistatic = gemme.dms_delta_e_epistatic;
+            self.col_t_jet = gemme.t_jet;
         }
         self
     }
@@ -2002,8 +2008,50 @@ impl HoistedClusterEpistasisTable {
             self.fitness_model = EpistaticFitnessModel::GemmeTraceAndMinDist;
             self.dms_delta_e = gemme.dms_delta_e_combined;
             self.dms_delta_e_epistatic = gemme.dms_delta_e_epistatic;
+            self.col_t_jet = gemme.t_jet;
         }
         self
+    }
+
+    /// Returns the hoisted `GEMME` / `JET` evolutionary trace conservation $T_{\text{JET}}(c) \in [0, 1]$
+    /// for `col_idx` when GEMME ran on this table (`None` otherwise or on non-finite entries).
+    #[inline]
+    #[must_use]
+    pub fn column_t_jet(&self, col_idx: usize) -> Option<f32> {
+        self.col_t_jet
+            .get(col_idx)
+            .copied()
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 1.0))
+    }
+
+    /// Uniform occupancy-gated per-column conservation in `[0.0, 1.0]` for $8.0\text{ \AA}$ 3D
+    /// conserved surface patch clustering (`PC_i`, `INV-3D-ESCOTT-PATCH-CV-1`).
+    ///
+    /// Enforces the mandatory outer eligibility gate (`sampled_rows >= 5`, canonical non-gap
+    /// observations `>= 5`, and exact integer occupancy `canonical_obs * 2 >= sampled_rows`, i.e.,
+    /// `>= 50%`) **before** selecting `T_JET` (when GEMME ran) vs. normalized Shannon
+    /// [`Self::column_conservation`], returning `None` on sparse/gapped loops so they are excluded
+    /// as `f32::NAN` rather than injecting un-damped `T_JET` or zero-diluting adjacent patches.
+    #[must_use]
+    pub fn column_patch_conservation(&self, col_idx: usize) -> Option<f32> {
+        const MIN_PATCH_CANONICAL_OBS: u32 = 5;
+        let sampled = u32::from(self.sampled_rows);
+        if sampled < MIN_PATCH_CANONICAL_OBS {
+            return None;
+        }
+        let masks = self.col_residue_masks.get(col_idx)?;
+        let mut canonical_obs = 0u32;
+        for mask in &masks[..20] {
+            canonical_obs = canonical_obs.saturating_add(mask.popcnt());
+        }
+        if canonical_obs < MIN_PATCH_CANONICAL_OBS || canonical_obs.saturating_mul(2) < sampled {
+            return None;
+        }
+        Some(
+            self.column_t_jet(col_idx)
+                .unwrap_or_else(|| self.column_conservation(col_idx)),
+        )
     }
 
     /// Normalized Shannon evolutionary conservation `C(c) = 1 - H(c) / log2(20)` in `[0.0, 1.0]`

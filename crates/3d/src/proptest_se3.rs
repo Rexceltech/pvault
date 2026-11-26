@@ -302,6 +302,66 @@ proptest! {
     }
 
     #[test]
+    fn prop_se3_invariance_circular_variance_and_surface_patch(
+        (_seq, atoms, entropies) in arb_chain(10, 56),
+        (rot, trans) in arb_so3_se3(),
+    ) {
+        let atoms_xform = transform_atoms(&atoms, &rot, trans);
+        let (hse1, cv1) = crate::hse::compute_hse_and_circular_variance(&atoms);
+        let (hse2, cv2) = crate::hse::compute_hse_and_circular_variance(&atoms_xform);
+        prop_assert_eq!(cv1.len(), cv2.len());
+        // Circular variance depends purely on pairwise Ca distances/unit directions; skip only
+        // atoms sitting within floating-point epsilon of the hard 12 A cutoff boundary.
+        let mut near_12a_boundary = vec![false; atoms.len()];
+        let mut near_8a_boundary = vec![false; atoms.len()];
+        for i in 0..atoms.len() {
+            for j in (i + 1)..atoms.len() {
+                let d = dist(atoms[i].ca, atoms[j].ca);
+                if (d - 12.0).abs() < 1e-3 {
+                    near_12a_boundary[i] = true;
+                    near_12a_boundary[j] = true;
+                }
+                if (d - 8.0).abs() < 1e-3 {
+                    near_8a_boundary[i] = true;
+                    near_8a_boundary[j] = true;
+                }
+            }
+        }
+        for i in 0..atoms.len() {
+            prop_assert!((0.0..=1.0).contains(&cv1[i]) && cv1[i].is_finite());
+            prop_assert!((0.0..=1.0).contains(&cv2[i]) && cv2[i].is_finite());
+            if !near_12a_boundary[i] {
+                prop_assert!(
+                    (cv1[i] - cv2[i]).abs() <= 1e-4,
+                    "Circular Variance differed under SE(3) at {i}: {} vs {}",
+                    cv1[i],
+                    cv2[i]
+                );
+            }
+        }
+        let cons: Vec<f32> = entropies
+            .iter()
+            .map(|&h| (1.0 - h / 4.321_928_f32).clamp(0.0, 1.0))
+            .collect();
+        let pc1 = crate::hse::compute_conserved_surface_patch_scores(&atoms, &hse1, &cons);
+        let pc2 = crate::hse::compute_conserved_surface_patch_scores(&atoms_xform, &hse2, &cons);
+        let any_hse_flip = hse1.iter().zip(hse2.iter()).any(|(&a, &b)| (a <= 12) != (b <= 12));
+        if !any_hse_flip {
+            for i in 0..atoms.len() {
+                if !near_8a_boundary[i] {
+                    prop_assert_eq!(pc1[i].surface_neighbors, pc2[i].surface_neighbors);
+                    prop_assert!(
+                        (pc1[i].patch_conservation - pc2[i].patch_conservation).abs() <= 1e-4,
+                        "Surface patch PC_i differed under SE(3) at {i}: {} vs {}",
+                        pc1[i].patch_conservation,
+                        pc2[i].patch_conservation
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn prop_se3_invariance_constellation_matching(
         (seq, atoms, _) in arb_chain(8, 30),
         (rot, trans) in arb_so3_se3(),

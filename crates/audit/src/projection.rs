@@ -1022,6 +1022,10 @@ pub(crate) fn build_atom_evolutionary_priors_with_input(
                 occupancy: col_stat.occupancy,
                 is_protected_site,
                 has_msa_coverage: col_stat.non_gap_count > 1 && wt_residue.as_usize() < 20,
+                t_jet: input.hoisted.column_t_jet(c_col).map_or(
+                    pvault_core::epistasis::OptionalUnitQ8::NONE,
+                    pvault_core::epistasis::OptionalUnitQ8::from_unit_f32,
+                ),
             }
         } else {
             ResidueEvolutionaryPrior::default()

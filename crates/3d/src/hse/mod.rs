@@ -31,7 +31,13 @@ pub use self::cmm::{
     evaluate_holo_metal_coordination,
 };
 pub use self::contacts::{
-    build_site_fusion_reliability_track, compute_hse_up_counts, compute_long_range_ca_contact_mask,
+    CIRCULAR_VARIANCE_CUTOFF_A, CONSERVED_PATCH_CUTOFF_A, CONSERVED_SURFACE_PATCH_MIN_NEIGHBORS,
+    CONSERVED_SURFACE_PATCH_PROTECTION_THRESHOLD, CONSERVED_SURFACE_PATCH_RESCUE_MIN_NEFF,
+    SiteFusionTrackInput, SurfacePatchScore, build_site_fusion_reliability_track,
+    compute_circular_variance, compute_conserved_surface_patch_scores,
+    compute_hse_and_circular_variance, compute_hse_up_counts, compute_long_range_ca_contact_mask,
+    mark_conserved_surface_patch_protected_priors,
+    overlay_conserved_surface_patch_onto_reliability,
 };
 pub use self::coord_mode::HseCoordinateMode;
 pub use self::cys_metal::{

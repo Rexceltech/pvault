@@ -4049,6 +4049,7 @@ fn rm153_adaptive_mpnn_weight_monotonicity_in_msa_and_burial() {
         hse_up: 18,
         confidence: SiteStructuralConfidence::ExperimentalOrdered,
         membrane: SiteMembraneContext::Soluble,
+        ..SiteFusionReliability::NEUTRAL
     };
 
     // 1. Strict monotonicity in eff_neff: eff_neff -> 0 approaches w_MPNN = 1.0, strictly decreasing.
@@ -4094,6 +4095,7 @@ fn rm153_adaptive_mpnn_weight_monotonicity_in_msa_and_burial() {
                 hse_up: hse,
                 confidence: SiteStructuralConfidence::ExperimentalOrdered,
                 membrane: SiteMembraneContext::Soluble,
+                ..SiteFusionReliability::NEUTRAL
             },
         );
         assert!(
@@ -4120,6 +4122,7 @@ fn rm153_adaptive_mpnn_weight_plddt_sentinels_tm_and_fail_closed() {
             hse_up: 18,
             confidence: conf,
             membrane: SiteMembraneContext::Soluble,
+            ..SiteFusionReliability::NEUTRAL
         };
         let w = adaptive_mpnn_weight(deep_msa, site);
         if raw_q == 0 || raw_q > 100 {
@@ -4144,6 +4147,7 @@ fn rm153_adaptive_mpnn_weight_plddt_sentinels_tm_and_fail_closed() {
         hse_up: 16,
         confidence: SiteStructuralConfidence::ExperimentalOrdered,
         membrane: SiteMembraneContext::TransmembraneHelix,
+        ..SiteFusionReliability::NEUTRAL
     };
     let sol_site = SiteFusionReliability {
         membrane: SiteMembraneContext::Soluble,
@@ -4159,6 +4163,7 @@ fn rm153_adaptive_mpnn_weight_plddt_sentinels_tm_and_fail_closed() {
         hse_up: 18,
         confidence: SiteStructuralConfidence::PredictedPlddt(0),
         membrane: SiteMembraneContext::Soluble,
+        ..SiteFusionReliability::NEUTRAL
     };
     let sentinel_plddt = SiteFusionReliability {
         confidence: SiteStructuralConfidence::PredictedPlddt(255),
@@ -4242,6 +4247,7 @@ fn rm153_weighted_welford_zero_guard_and_scale_invariance() {
             hse_up: 4,
             confidence: SiteStructuralConfidence::PredictedPlddt(0),
             membrane: SiteMembraneContext::Soluble,
+            ..SiteFusionReliability::NEUTRAL
         };
         n
     ];
@@ -4250,6 +4256,7 @@ fn rm153_weighted_welford_zero_guard_and_scale_invariance() {
             hse_up: 18,
             confidence: SiteStructuralConfidence::PredictedPlddt(92),
             membrane: SiteMembraneContext::Soluble,
+            ..SiteFusionReliability::NEUTRAL
         };
     }
     let scale_tail = MpnnEnsembleScale::compute_from_input(&MpnnScaleInput {
@@ -4270,6 +4277,7 @@ fn rm153_weighted_welford_zero_guard_and_scale_invariance() {
             hse_up: 4,
             confidence: SiteStructuralConfidence::PredictedPlddt(0),
             membrane: SiteMembraneContext::Soluble,
+            ..SiteFusionReliability::NEUTRAL
         };
         n
     ];
@@ -4310,6 +4318,7 @@ fn build_rm153_leading_zero_reliability(n: usize) -> Vec<SiteFusionReliability> 
             hse_up: 4,
             confidence: SiteStructuralConfidence::PredictedPlddt(0),
             membrane: SiteMembraneContext::Soluble,
+            ..SiteFusionReliability::NEUTRAL
         };
         n
     ];
@@ -4318,6 +4327,7 @@ fn build_rm153_leading_zero_reliability(n: usize) -> Vec<SiteFusionReliability> 
             hse_up: 18,
             confidence: SiteStructuralConfidence::PredictedPlddt(92),
             membrane: SiteMembraneContext::Soluble,
+            ..SiteFusionReliability::NEUTRAL
         };
     }
     rel
@@ -4467,6 +4477,7 @@ fn rm153_conservation_partition_protects_exposed_hotspots_and_fails_closed_shall
         hse_up: 3,
         confidence: SiteStructuralConfidence::ExperimentalOrdered,
         membrane: SiteMembraneContext::Soluble,
+        ..SiteFusionReliability::NEUTRAL
     };
 
     // 1. On an exposed site under deep MSA, increasing Shannon conservation strictly raises
@@ -4681,4 +4692,180 @@ fn rm155_rost_twilight_zone_hill4_reliability_ramp_and_monotonicity() {
         r_twilight * 4.0 < legacy_u2,
         "expected >= 4x stronger twilight-zone attenuation at u={u_twilight}: {r_twilight} vs legacy {legacy_u2}"
     );
+}
+
+#[test]
+fn rm156_optional_unit_q8_long_coil_and_escott_partition_monotonicity() {
+    // 1. OptionalUnitQ8 bounds and fail-closed non-finite handling.
+    assert!(OptionalUnitQ8::NONE.is_none());
+    assert_eq!(OptionalUnitQ8::NONE.get(), None);
+    assert_eq!(
+        OptionalUnitQ8::from_unit_f32(f32::NAN),
+        OptionalUnitQ8::NONE
+    );
+    assert_eq!(
+        OptionalUnitQ8::from_unit_f32(f32::INFINITY),
+        OptionalUnitQ8::NONE
+    );
+    assert_eq!(OptionalUnitQ8::from_unit_f32(-0.5).get(), Some(0.0));
+    assert_eq!(OptionalUnitQ8::from_unit_f32(0.0).get(), Some(0.0));
+    assert_eq!(OptionalUnitQ8::from_unit_f32(1.0).get(), Some(1.0));
+    assert_eq!(OptionalUnitQ8::from_unit_f32(1.5).get(), Some(1.0));
+    let mid = OptionalUnitQ8::from_unit_f32(0.5).get().expect("finite");
+    assert!((mid - 0.5).abs() <= 0.005);
+
+    // 2. ExperimentalLongCoil C^0 continuity at L=5 and strict monotonic decay for L=6..=50.
+    assert_eq!(
+        SiteStructuralConfidence::ExperimentalLongCoil(0).confidence_factor(),
+        1.0
+    );
+    assert_eq!(
+        SiteStructuralConfidence::ExperimentalLongCoil(5).confidence_factor(),
+        1.0
+    );
+    let mut prev_c = 1.0_f32;
+    for len in 6u8..=50 {
+        let c = SiteStructuralConfidence::ExperimentalLongCoil(len).confidence_factor();
+        assert!(
+            c < prev_c && c > 0.25,
+            "ExperimentalLongCoil({len})={c} must strictly decrease above 0.25 (prev={prev_c})"
+        );
+        prev_c = c;
+    }
+
+    // 3. Exact 3-state partition & monotonicity in CV_i and PC_i, plus exact RM-153 fallback when NONE.
+    let deep_msa = MsaFusionContext::new_sanitized(400.0, 1.0);
+    let base = SiteFusionReliability {
+        hse_up: 4,
+        confidence: SiteStructuralConfidence::ExperimentalOrdered,
+        membrane: SiteMembraneContext::Soluble,
+        circular_variance: OptionalUnitQ8::NONE,
+        patch_conservation: OptionalUnitQ8::NONE,
+    };
+    let expected_beta_hse = 1.0 - (-4.0_f32 / 6.0).exp();
+    assert!((base.burial_fraction() - expected_beta_hse).abs() < 1e-6);
+
+    // Extended exposed tail / straight helix (hse_up == 0, CV_i == 0.95 via 1D symmetry)
+    // must NOT fabricate core burial under multiplicative modulation!
+    let exposed_filament = SiteFusionReliability {
+        hse_up: 0,
+        circular_variance: OptionalUnitQ8::from_unit_f32(0.95),
+        ..base
+    };
+    assert_eq!(exposed_filament.burial_fraction(), 0.0);
+
+    // Increasing CV_i strictly increases burial_fraction and MPNN weight (concave cleft > convex tip).
+    let mut prev_b = -1.0_f32;
+    let mut prev_w = -1.0_f32;
+    for cv_step in [0.10_f32, 0.30, 0.50, 0.70, 0.90] {
+        let s = SiteFusionReliability {
+            circular_variance: OptionalUnitQ8::from_unit_f32(cv_step),
+            ..base
+        };
+        let b = s.burial_fraction();
+        let w = adaptive_mpnn_weight_with_conservation(deep_msa, s, 0.20);
+        assert!(b > prev_b && b <= 1.0);
+        assert!(w > prev_w && w <= 1.0);
+        prev_b = b;
+        prev_w = w;
+    }
+
+    // Increasing PC_i on an exposed rim residue (col_cons = 0.40) strictly raises RSALOR MSA retention
+    // and strictly lowers single-chain MPNN weight; isolated conserved site (col_cons = 0.95, PC_i = 0.30)
+    // is NOT diluted!
+    let mut prev_rho = -1.0_f32;
+    let mut prev_pc_w = 2.0_f32;
+    for pc_step in [0.40_f32, 0.55, 0.70, 0.85, 0.98] {
+        let s = SiteFusionReliability {
+            patch_conservation: OptionalUnitQ8::from_unit_f32(pc_step),
+            ..base
+        };
+        let rho = s.rsalor_msa_scale(deep_msa, 0.40);
+        let w = adaptive_mpnn_weight_with_conservation(deep_msa, s, 0.40);
+        assert!(rho > prev_rho && rho <= 1.0);
+        assert!(w < prev_pc_w && w >= 0.0);
+        prev_rho = rho;
+        prev_pc_w = w;
+    }
+    let cat_no_patch = base.rsalor_msa_scale(deep_msa, 0.95);
+    let cat_low_patch = SiteFusionReliability {
+        patch_conservation: OptionalUnitQ8::from_unit_f32(0.30),
+        ..base
+    }
+    .rsalor_msa_scale(deep_msa, 0.95);
+    assert_eq!(
+        cat_no_patch, cat_low_patch,
+        "PC_i must never dilute an isolated conserved catalytic site"
+    );
+
+    // Shallow/zero MSA suppresses PC_i completely (fail-closed r_MSA == 0).
+    let high_pc = SiteFusionReliability {
+        patch_conservation: OptionalUnitQ8::from_unit_f32(1.0),
+        ..base
+    };
+    assert_eq!(
+        adaptive_mpnn_weight_with_conservation(MsaFusionContext::ZERO, high_pc, 1.0),
+        1.0
+    );
+}
+
+#[test]
+fn rm156_column_patch_conservation_uniform_occupancy_gate_and_t_jet_projection() {
+    let (mut table, _, _) = build_rm153_synthetic_fixture(6);
+    table.sampled_rows = 40;
+    table.col_t_jet = vec![0.95, 0.88, 0.77, 0.99, 0.50, 0.25];
+
+    // Col 0: 100% occupied (40/40) -> returns T_JET (0.95).
+    for r in 0..40 {
+        table.col_residue_masks[0][Residue::A.as_usize()].set(r);
+        table.col_residue_masks[0][NON_GAP_BITMASK_SLOT].set(r);
+    }
+    // Col 1: 30% occupied (12/40 < 50%, even though above GEMME_FULL_OCCUPANCY_FLOOR = 0.20 and high T_JET=0.88) -> None!
+    for r in 0..12 {
+        table.col_residue_masks[1][Residue::G.as_usize()].set(r);
+        table.col_residue_masks[1][NON_GAP_BITMASK_SLOT].set(r);
+    }
+    // Col 2: exact 50% occupied (20/40) -> returns T_JET (0.77).
+    for r in 0..20 {
+        table.col_residue_masks[2][Residue::L.as_usize()].set(r);
+        table.col_residue_masks[2][NON_GAP_BITMASK_SLOT].set(r);
+    }
+    // Col 3: only 4 obs (< 5) -> None!
+    for r in 0..4 {
+        table.col_residue_masks[3][Residue::V.as_usize()].set(r);
+        table.col_residue_masks[3][NON_GAP_BITMASK_SLOT].set(r);
+    }
+
+    assert!((table.column_patch_conservation(0).expect("col 0") - 0.95).abs() < 1e-6);
+    assert_eq!(
+        table.column_patch_conservation(1),
+        None,
+        "30%-occupied gapped loop must be excluded despite high col_t_jet"
+    );
+    assert!((table.column_patch_conservation(2).expect("col 2") - 0.77).abs() < 1e-6);
+    assert_eq!(table.column_patch_conservation(3), None);
+
+    // SSOT projection maps excluded columns to f32::NAN.
+    let ref_to_col = [Some(0), Some(1), Some(2), Some(3)];
+    let ref_to_atom = [Some(0), Some(1), Some(2), Some(3)];
+    let projected = project_table_patch_conservation_to_atoms(&table, &ref_to_col, &ref_to_atom, 5)
+        .expect("some qualifying atoms");
+    assert_eq!(projected.len(), 5);
+    assert!((projected[0] - 0.95).abs() < 1e-6);
+    assert!(projected[1].is_nan());
+    assert!((projected[2] - 0.77).abs() < 1e-6);
+    assert!(projected[3].is_nan());
+    assert!(projected[4].is_nan());
+
+    // When col_t_jet is empty (non-GEMME / .pvep load), falls back cleanly to Shannon column_conservation.
+    table.col_t_jet.clear();
+    assert!(
+        (table
+            .column_patch_conservation(0)
+            .expect("shannon fallback")
+            - 1.0)
+            .abs()
+            < 1e-6
+    );
+    assert_eq!(table.column_patch_conservation(1), None);
 }

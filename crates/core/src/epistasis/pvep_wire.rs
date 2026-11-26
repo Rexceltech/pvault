@@ -443,6 +443,7 @@ impl HoistedClusterEpistasisTable {
             fitness_model: hdr.fitness_model,
             dms_delta_e,
             dms_delta_e_epistatic,
+            col_t_jet: Vec::new(),
             ultraconserved_flags,
             dominant_residues,
             epistasis_report: ColumnEpistasisReport {

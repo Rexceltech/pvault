@@ -436,6 +436,13 @@ fn build_rescue_priors_with_fallback<'a>(
         metal_coordinated_construct_positions: metal_pos_opt,
     });
     protect_camelid_vhh_fr2_hallmark_priors(construct_residues, &mut priors);
+    pvault_3d::mark_conserved_surface_patch_protected_priors(
+        atoms0,
+        hse_sap_slice,
+        &mut priors,
+        clade_profile.neff,
+        hoisted.sampled_rows,
+    );
     (hse_sap_slice, priors, masked_cys)
 }
 

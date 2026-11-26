@@ -61,6 +61,15 @@ const ADAPTIVE_FUSION_PLDDT_TEMP: f64 = 10.0;
 /// `z > 3.5 && B >= 80.0 Å²`).
 const ADAPTIVE_FUSION_EXP_MOBILE_CONF: f32 = 0.25;
 
+/// Minimum contiguous Kabsch–Sander DSSP coil run length (`> 5 aa`, `ESCOTT`, Tekpinar et al. 2024)
+/// above which single-chain `ProteinMPNN` is smoothly down-weighted strictly on experimental PDB /
+/// NMR templates lacking `pLDDT` (`INV-3D-ESCOTT-PATCH-CV-1`).
+pub const ADAPTIVE_FUSION_LONG_COIL_MIN_LEN: u8 = 5;
+
+/// Smooth exponential relaxation length (`5.0 aa`) controlling how rapidly experimental long-coil
+/// structural confidence decays from `1.0` at `L = 5` toward [`ADAPTIVE_FUSION_EXP_MOBILE_CONF`].
+const ADAPTIVE_FUSION_LONG_COIL_DECAY_LEN: f64 = 5.0;
+
 /// Poisson hemisphere ray-occlusion decay scale (`6.0` upper-hemisphere $C_\alpha$ neighbors,
 /// matching Hamelryck 2005 empirical $10\text{ \AA}$ `HSE-up` to $1 - \text{RSA}$ calibration)
 /// mapping `HSE-up` onto the smooth 3D burial fraction $\beta(h) = 1 - \exp(-h / 6.0) \in [0, 1)$.
@@ -101,7 +110,65 @@ pub const MPNN_3D_UNANCHORED_CORE_SITE_BITS: f32 = -3.5;
 /// ranking before classifying a candidate as an unaligned outlier.
 const MPNN_3D_BATCH_MIN_ID_AND_COV_PCT: f32 = 50.0;
 
-/// Closed 3-variant per-residue 3D coordinate reliability ADT (`2 B`, `INV-DMS-ADAPTIVE-MSA-MPNN-1`).
+/// Compact 1-byte optional unit-interval scalar (`[0.0, 1.0]` quantized linearly across `0..=254`,
+/// sentinel `255` = `NONE`, `INV-3D-ESCOTT-PATCH-CV-1`).
+#[repr(transparent)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct OptionalUnitQ8(u8);
+
+const _: () = assert!(core::mem::size_of::<OptionalUnitQ8>() == 1);
+
+impl Default for OptionalUnitQ8 {
+    #[inline]
+    fn default() -> Self {
+        Self::NONE
+    }
+}
+
+impl OptionalUnitQ8 {
+    /// Absent / unannotated sentinel (`255`), preserving exact `RM-153` fallback semantics.
+    pub const NONE: Self = Self(u8::MAX);
+
+    /// Quantizes a finite scalar in `[0.0, 1.0]` to `0..=254` (`0 -> 0.0`, `254 -> 1.0`),
+    /// failing closed to [`Self::NONE`] on non-finite (`NaN`/`±Inf`) inputs.
+    #[inline]
+    #[must_use]
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "Clamped value in [0.0, 1.0] * 254.0 rounds strictly into 0..=254 < u8::MAX"
+    )]
+    pub fn from_unit_f32(val: f32) -> Self {
+        if !val.is_finite() {
+            return Self::NONE;
+        }
+        Self((val.clamp(0.0, 1.0) * 254.0).round() as u8)
+    }
+
+    /// Decodes the stored unit-interval scalar, returning `None` when [`Self::NONE`].
+    #[inline]
+    #[must_use]
+    pub fn get(self) -> Option<f32> {
+        (self.0 < u8::MAX).then(|| f32::from(self.0) / 254.0)
+    }
+
+    /// Returns `true` when a quantized value is present (`!= 255`).
+    #[inline]
+    #[must_use]
+    pub const fn is_some(self) -> bool {
+        self.0 < u8::MAX
+    }
+
+    /// Returns `true` when unannotated (`== 255`).
+    #[inline]
+    #[must_use]
+    pub const fn is_none(self) -> bool {
+        self.0 == u8::MAX
+    }
+}
+
+/// Closed 4-variant per-residue 3D coordinate reliability ADT (`2 B`,
+/// `INV-DMS-ADAPTIVE-MSA-MPNN-1`, `INV-3D-ESCOTT-PATCH-CV-1`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum SiteStructuralConfidence {
     /// Predicted structure (`AlphaFold2` / `ESMFold`) raw `pLDDT` byte (`0..=100` valid; `> 100`
@@ -111,13 +178,17 @@ pub enum SiteStructuralConfidence {
     ExperimentalOrdered,
     /// Hyper-mobile crystallographic loop (`Carugo & Argos 1997`: `z > 3.5 && B >= 80.0 Å²`, `c_3D = 0.25`).
     ExperimentalMobile,
+    /// Contiguous `> 5 aa` Kabsch–Sander DSSP coil (`Loop | Turn`) segment strictly on an
+    /// experimental PDB / NMR template lacking `pLDDT` (`ESCOTT`, Tekpinar et al. 2024;
+    /// `INV-3D-ESCOTT-PATCH-CV-1`), storing saturated contiguous coil run length (`u8`).
+    ExperimentalLongCoil(u8),
 }
 
 const _: () = assert!(core::mem::size_of::<SiteStructuralConfidence>() == 2);
 
 impl SiteStructuralConfidence {
     /// Evaluates the smooth, strictly monotonic structural confidence factor $c_{\text{3D}} \in [0, 1]$
-    /// (`Jumper et al. 2021`; `Carugo & Argos 1997`).
+    /// (`Jumper et al. 2021`; `Carugo & Argos 1997`; `Tekpinar et al. 2024`).
     ///
     /// Decodes [`Self::PredictedPlddt`] strictly via [`decode_predicted_plddt_q`] so any raw byte
     /// `> 100` (including `UNANNOTATED_PLDDT_SENTINEL = 255`) deterministically returns `0.0`.
@@ -125,12 +196,22 @@ impl SiteStructuralConfidence {
     #[must_use]
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "Normalized logistic ratio lies strictly in [0.0, 1.0] and fits exactly in f32"
+        reason = "Normalized logistic and exponential decay ratios lie strictly in [0.0, 1.0] and fit exactly in f32"
     )]
     pub fn confidence_factor(self) -> f32 {
         match self {
             Self::ExperimentalOrdered => 1.0,
             Self::ExperimentalMobile => ADAPTIVE_FUSION_EXP_MOBILE_CONF,
+            Self::ExperimentalLongCoil(run_len) => {
+                if run_len <= ADAPTIVE_FUSION_LONG_COIL_MIN_LEN {
+                    return 1.0;
+                }
+                let excess = f64::from(run_len - ADAPTIVE_FUSION_LONG_COIL_MIN_LEN);
+                let c_min = f64::from(ADAPTIVE_FUSION_EXP_MOBILE_CONF);
+                let c =
+                    c_min + (1.0 - c_min) * (-excess / ADAPTIVE_FUSION_LONG_COIL_DECAY_LEN).exp();
+                (c as f32).clamp(ADAPTIVE_FUSION_EXP_MOBILE_CONF, 1.0)
+            }
             Self::PredictedPlddt(raw_q) => {
                 let Some(p_u8) = decode_predicted_plddt_q(raw_q) else {
                     return 0.0;
@@ -169,8 +250,8 @@ pub enum SiteMembraneContext {
 const _: () = assert!(core::mem::size_of::<SiteMembraneContext>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<SiteMembraneContext>>() == 1);
 
-/// Compact per-atom 3D structural reliability descriptor (`4 B`, aligned 1:1 with `mpnn_ddg_nats`,
-/// `INV-DMS-ADAPTIVE-MSA-MPNN-1`).
+/// Compact per-atom 3D structural reliability descriptor (`6 B`, aligned 1:1 with `mpnn_ddg_nats`,
+/// `INV-DMS-ADAPTIVE-MSA-MPNN-1`, `INV-3D-ESCOTT-PATCH-CV-1`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct SiteFusionReliability {
     /// Outward upper-hemisphere $10.0\text{ \AA}$ $C_\alpha$ neighbor count (`HSE-up`, Hamelryck 2005).
@@ -179,9 +260,15 @@ pub struct SiteFusionReliability {
     pub confidence: SiteStructuralConfidence,
     /// Per-residue lipid-bilayer context.
     pub membrane: SiteMembraneContext,
+    /// Optional $12.0\text{ \AA}$ $C_\alpha$ Circular Variance (`CV_i` in `[0, 1]`, `Mezei 2003`;
+    /// `JET2`, Laine & Carbone 2015; `ESCOTT`, Tekpinar et al. 2024).
+    pub circular_variance: OptionalUnitQ8,
+    /// Optional $8.0\text{ \AA}$ surface-only 3D conserved patch score (`PC_i` in `[0, 1]`,
+    /// `JET2`, Laine & Carbone 2015; `ESCOTT`, Tekpinar et al. 2024).
+    pub patch_conservation: OptionalUnitQ8,
 }
 
-const _: () = assert!(core::mem::size_of::<SiteFusionReliability>() == 4);
+const _: () = assert!(core::mem::size_of::<SiteFusionReliability>() == 6);
 
 impl SiteFusionReliability {
     /// Neutral mid-burial, ordered, soluble fallback used when per-site 3D metadata is omitted (`None`).
@@ -189,25 +276,66 @@ impl SiteFusionReliability {
         hse_up: 12,
         confidence: SiteStructuralConfidence::ExperimentalOrdered,
         membrane: SiteMembraneContext::Soluble,
+        circular_variance: OptionalUnitQ8::NONE,
+        patch_conservation: OptionalUnitQ8::NONE,
     };
 
-    /// Evaluates the Poisson 3D hemisphere burial fraction $\beta(h) = 1 - \exp(-h / 6.0) \in [0, 1)$
-    /// (`Hamelryck 2005` $10\text{ \AA}$ `HSE-up` proxy for $1 - \text{RSA}$).
+    /// Evaluates the continuous 3D burial fraction `beta_eff(h_i, CV_i)` in `[0, 1]`,
+    /// modulating Hamelryck (2005) directional `HSE-up` burial `beta_HSE(h) = 1 - exp(-h / 6.0)`
+    /// by Mezei (2003) / `ESCOTT` `12.0 Å` isotropic Circular Variance (`CV_i`):
+    /// `beta_eff = beta_HSE(h) * (0.65 + 0.35 * CV_i)`.
+    ///
+    /// Multiplicative modulation prevents 1D backbone symmetry cancellation (`CV_i -> 1` on
+    /// exposed extended tails or isolated straight helices where `HSE-up ~ 0`) from fabricating
+    /// core burial, while cleanly separating convex exposed protrusions (`CV_i ~ 0.3`) from deep
+    /// concave catalytic clefts (`CV_i ~ 0.85`) and buried hydrophobic cores (falling back
+    /// bit-identically to `beta_HSE(h)` when `circular_variance == NONE`).
     #[inline]
     #[must_use]
     pub fn burial_fraction(self) -> f32 {
         let h = f32::from(self.hse_up);
-        (1.0 - (-h / ADAPTIVE_FUSION_HSE_DECAY).exp()).clamp(0.0, 1.0)
+        let beta_hse = (1.0 - (-h / ADAPTIVE_FUSION_HSE_DECAY).exp()).clamp(0.0, 1.0);
+        match self.circular_variance.get() {
+            Some(cv) => (beta_hse * (0.65 + 0.35 * cv)).clamp(0.0, 1.0),
+            None => beta_hse,
+        }
+    }
+
+    /// Evaluates depth-weighted effective site conservation
+    /// `C_eff(i, c) = r_MSA * max(C(c), PC_i)^2` in `[0, 1]`,
+    /// preserving single-column catalytic conservation without dilution while protecting rim
+    /// residues inside spatially conserved `8.0 Å` 3D surface patches (`INV-3D-ESCOTT-PATCH-CV-1`).
+    #[inline]
+    #[must_use]
+    fn effective_conservation_with_patch(
+        self,
+        msa: MsaFusionContext,
+        col_conservation: f32,
+    ) -> f32 {
+        let c_col = if col_conservation.is_finite() && col_conservation > 0.0 {
+            col_conservation.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let c_site = match self.patch_conservation.get() {
+            Some(pc) => c_col.max(pc),
+            None => c_col,
+        };
+        if c_site <= 0.0 {
+            return 0.0;
+        }
+        (msa.reliability() * (c_site * c_site)).clamp(0.0, 1.0)
     }
 
     /// Evaluates the `RSALOR` (Tsishyn et al. 2025) + `ESCOTT` (Tekpinar et al. 2024)
     /// conservation-protected solvent-accessibility amplitude factor
-    /// $\rho_{\text{RSALOR}}(h, C) = 1 - \theta \cdot \exp(-h / 6.0) \cdot (1 - r_{\text{MSA}} C^2) \in [1 - \theta, 1.0]$.
+    /// $\rho_{\text{RSALOR}} = 1 - \theta \cdot (1 - \beta_{\text{eff}}) \cdot (1 - C_{\text{eff}}) \in [1 - \theta, 1.0]$.
     ///
     /// Fails closed to `1.0` when `confidence` is an unannotated predicted sentinel (`raw_q > 100`).
-    /// Exposed variable surfaces ($C \to 0$) receive full `RSALOR` noise attenuation, while exposed
-    /// evolutionarily conserved functional hotspots (`HotspotQuadrant::SurfaceHotspot`, $r_{\text{MSA}} C^2 \to 1$)
-    /// retain full evolutionary constraint signal (`INV-DMS-ADAPTIVE-MSA-MPNN-1`).
+    /// Exposed variable surfaces ($C_{\text{eff}} \to 0$) receive full `RSALOR` noise attenuation,
+    /// while exposed evolutionarily conserved catalytic sites and 3D functional surface patches
+    /// ($C_{\text{eff}} \to 1$) retain full evolutionary constraint signal
+    /// (`INV-DMS-ADAPTIVE-MSA-MPNN-1`, `INV-3D-ESCOTT-PATCH-CV-1`).
     #[inline]
     #[must_use]
     pub fn rsalor_msa_scale(self, msa: MsaFusionContext, col_conservation: f32) -> f32 {
@@ -216,12 +344,12 @@ impl SiteFusionReliability {
         {
             return 1.0;
         }
-        let c_eff = effective_site_conservation(msa, col_conservation);
+        let c_eff = self.effective_conservation_with_patch(msa, col_conservation);
         let psi_var = (1.0 - self.burial_fraction()) * (1.0 - c_eff);
         (1.0 - RSALOR_RSA_ATTENUATION * psi_var).clamp(0.0, 1.0)
     }
 
-    /// Evaluates the unit-normalized quadratic Poisson 3D burial prior $b_{\text{burial}}(h) \in [0.10, 1.00]$
+    /// Evaluates the unit-normalized quadratic 3D burial prior $b_{\text{burial}} \in [0.10, 1.00]$
     /// (`RSALOR`, Tsishyn et al. 2025; `ESCOTT`, Tekpinar et al. 2024; Hamelryck 2005).
     #[inline]
     #[must_use]
@@ -240,10 +368,11 @@ impl SiteFusionReliability {
     }
 
     /// Evaluates the combined per-site 3D structural reliability $r_{\text{3D}}(i, C) \ge 0.0$
-    /// under the 3-state physical partition of unity
-    /// $\beta(h) + \psi_{\text{func}}(h, C) + \psi_{\text{var}}(h, C) = 1$, smoothly attenuating
-    /// single-chain aqueous `ProteinMPNN` on exposed conserved functional hotspots
-    /// ($\psi_{\text{func}} = e^{-h/6} \cdot r_{\text{MSA}} C^2$, `ESCOTT` Tekpinar et al. 2024).
+    /// under the exact 3-state physical partition of unity
+    /// $\beta_{\text{eff}} + \psi_{\text{func}} + \psi_{\text{var}} = 1$, smoothly attenuating
+    /// single-chain aqueous `ProteinMPNN` on exposed conserved functional hotspots & 3D surface
+    /// patches ($\psi_{\text{func}} = (1 - \beta_{\text{eff}}) \cdot C_{\text{eff}}$,
+    /// `ESCOTT` Tekpinar et al. 2024).
     #[inline]
     #[must_use]
     pub fn structural_reliability_with_conservation(
@@ -255,7 +384,7 @@ impl SiteFusionReliability {
         if c_3d <= 0.0 {
             return 0.0;
         }
-        let c_eff = effective_site_conservation(msa, col_conservation);
+        let c_eff = self.effective_conservation_with_patch(msa, col_conservation);
         let psi_func = (1.0 - self.burial_fraction()) * c_eff;
         let m_tm = match self.membrane {
             SiteMembraneContext::Soluble => 1.0,
@@ -263,22 +392,6 @@ impl SiteFusionReliability {
         };
         c_3d * self.burial_prior() * (1.0 - psi_func) * m_tm
     }
-}
-
-/// Sanitizes normalized column Shannon conservation $C \in [0.0, 1.0]$, applies quadratic hotspot
-/// concentration $C^2$ (suppressing variable surface columns while preserving
-/// `HotspotQuadrant::SurfaceHotspot` catalytic/interface sites with $H \le 1.20$ bits), and
-/// weights by MSA precision $r_{\text{MSA}}$ so shallow or divergent MSAs never trigger spurious
-/// surface conservation (`INV-DMS-ADAPTIVE-MSA-MPNN-1`).
-#[inline]
-#[must_use]
-fn effective_site_conservation(msa: MsaFusionContext, col_conservation: f32) -> f32 {
-    if !col_conservation.is_finite() || col_conservation <= 0.0 {
-        return 0.0;
-    }
-    let c = col_conservation.clamp(0.0, 1.0);
-    let c_hotspot = c * c;
-    (msa.reliability() * c_hotspot).clamp(0.0, 1.0)
 }
 
 /// Chain-level MSA evolutionary reliability context (`8 B`, `INV-DMS-ADAPTIVE-MSA-MPNN-1`).
@@ -417,6 +530,36 @@ pub fn project_seq_mask_to_atoms(
             && atom_idx < n_atoms
         {
             out[atom_idx] = true;
+            any_set = true;
+        }
+    }
+    any_set.then_some(out)
+}
+
+/// Projects occupancy-gated per-column evolutionary conservation
+/// ([`HoistedClusterEpistasisTable::column_patch_conservation`]) onto model-atom indices
+/// (`len == n_atoms`), initializing unmapped or low-occupancy atoms to `f32::NAN` so they are
+/// excluded identically from $8.0\text{ \AA}$ `PC_i` surface patch smoothing across production
+/// audit and external oracles (`INV-3D-ESCOTT-PATCH-CV-1`).
+#[must_use]
+pub fn project_table_patch_conservation_to_atoms(
+    table: &HoistedClusterEpistasisTable,
+    ref_to_col: &[Option<usize>],
+    ref_to_atom: &[Option<usize>],
+    n_atoms: usize,
+) -> Option<Vec<f32>> {
+    if n_atoms == 0 {
+        return None;
+    }
+    let len = ref_to_col.len().min(ref_to_atom.len());
+    let mut out = vec![f32::NAN; n_atoms];
+    let mut any_set = false;
+    for r_idx in 0..len {
+        if let (Some(col_idx), Some(atom_idx)) = (ref_to_col[r_idx], ref_to_atom[r_idx])
+            && atom_idx < n_atoms
+            && let Some(cons) = table.column_patch_conservation(col_idx)
+        {
+            out[atom_idx] = cons;
             any_set = true;
         }
     }

@@ -1113,7 +1113,7 @@ fn accumulate_single_domain_rescue_tracks(
         )
         .is_some();
 
-    let priors = build_atom_evolutionary_priors_with_input(&AtomEvolutionaryPriorInput {
+    let mut priors = build_atom_evolutionary_priors_with_input(&AtomEvolutionaryPriorInput {
         active_3d_residues: &active_3d[..atoms0.len().min(active_3d.len())],
         construct_residues: win_slice,
         residue_map: Some(&dom.residue_map),
@@ -1127,6 +1127,15 @@ fn accumulate_single_domain_rescue_tracks(
         atom_topology_exclude_mask: Some(dom.atom_topo_mask.as_ref()),
         metal_coordinated_construct_positions: Some(inp.merged_metal_positions),
     });
+    if has_real_clade {
+        pvault_3d::mark_conserved_surface_patch_protected_priors(
+            atoms0,
+            &dom.per_res_hse,
+            &mut priors,
+            clade_profile.neff,
+            hoisted.sampled_rows,
+        );
+    }
 
     if dom.fold_authority != GlobularFoldAuthority::NonGlobularExtended {
         acc.serp_depth.any_globular_domain = true;
