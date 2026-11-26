@@ -51,7 +51,12 @@ fn d3_1_interchain_disulfide_cytosolic_warning_compartment_and_homomer_memo_guar
         chain: &chain,
         vault_name: None,
         execution_mode: crate::chain_eval::ChainAuditExecutionMode::FullProtein,
-        intent: ConstructCompartmentIntent::Cytosolic,
+        policy: crate::AuditPolicyContext::new(
+            ConstructCompartmentIntent::Cytosolic,
+            pvault_core::biophysics::ExpressionHost::Auto,
+            false,
+            false,
+        ),
         stoichiometry: crate::chain_eval::ComplexStoichiometryKind::Heteromer,
         ortholog_ctx: OrthologComplexContext::MonomerOrHomomer,
         biology: derive_test_biology_class(&chain),

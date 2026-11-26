@@ -8,12 +8,12 @@ pub(crate) use super::one_d_and_topology::reconcile_chain_isoelectric_cross_refs
 use crate::chain_eval::ComplexStoichiometryKind;
 use crate::dto::{ChainViabilityDto, ConstructDiagnosticItemDto};
 use pvault_core::biophysics::{
-    ComplexPhWindowEvaluation, ComplexSubunitTitrationInput, ConstructDiagnosticCategory,
-    ConstructDiagnosticSeverity, ISOELECTRIC_CRASH_ABS_Z_FLOOR, ISOELECTRIC_CRASH_PI_MARGIN,
-    IsoelectricBufferAuditDto, MIN_NARROW_SAFE_PH_WINDOW_POINTS, MIN_SAFE_PH_WINDOW_POINTS,
-    PH_GRID_IDX_HEPES_74, PH_GRID_POINTS, evaluate_complex_colysis_ph_window,
-    evaluate_complex_narrow_colysis_ph_window, interpolate_charge_curve_at_grid, ph_at_grid_index,
-    recommend_goods_buffer_for_ph,
+    ComplexPhWindowEvaluation, ComplexSubunitTitrationInput, ConstructCompartmentIntent,
+    ConstructDiagnosticCategory, ConstructDiagnosticSeverity, EffectiveExpressionHost,
+    ISOELECTRIC_CRASH_ABS_Z_FLOOR, ISOELECTRIC_CRASH_PI_MARGIN, IsoelectricBufferAuditDto,
+    MIN_NARROW_SAFE_PH_WINDOW_POINTS, MIN_SAFE_PH_WINDOW_POINTS, PH_GRID_IDX_HEPES_74,
+    PH_GRID_POINTS, evaluate_complex_colysis_ph_window, evaluate_complex_narrow_colysis_ph_window,
+    interpolate_charge_curve_at_grid, ph_at_grid_index, recommend_goods_buffer_for_ph,
 };
 
 /// Closed concrete co-lysis pH buffer directive carrying exact safe pH window parameters from
@@ -176,6 +176,7 @@ fn build_no_joint_safe_window_diagnostic(
     chains_len: usize,
     subunits: &[ComplexSubunitTitrationInput],
     stoichiometry: ComplexStoichiometryKind,
+    policy: crate::dto::AuditPolicyContext,
     crashed_ph74_chains: &[usize],
     min_crashed_subunits: usize,
 ) -> (ComplexBufferDirective, ConstructDiagnosticItemDto) {
@@ -223,14 +224,31 @@ fn build_no_joint_safe_window_diagnostic(
         format!(": {crashed_ids}")
     };
     let (message, remediation) = match stoichiometry {
-        ComplexStoichiometryKind::Homomer | ComplexStoichiometryKind::Monomer => (
-            format!(
-                "No contiguous >= 0.40 pH co-lysis window in pH 6.00..=8.50 ({}/{chains_len} identical homo-oligomer subunit(s) crash at pH 7.40{crashed_suffix}; min simultaneous crashes = {min_crashed_subunits}).",
-                crashed_ph74_chains.len(),
-            ),
-            "All homo-oligomer copies share identical titration curves with no >= 0.40 pH safe window in pH 6.00..=8.50; purify as a single species using high ionic strength (300-500 mM NaCl + 5-10% glycerol or 50-200 mM L-Arg/L-Glu osmolytes), shift buffer pH outside 6.0-8.5 if stability permits (e.g., acetate pH 5.0-5.5 or CHES/CAPS pH 9.0), or fuse a charged solubility tag (His6-SUMO / His6-MBP) to shift the monomer pI."
-                .to_owned(),
-        ),
+        ComplexStoichiometryKind::Homomer | ComplexStoichiometryKind::Monomer => {
+            let carrier_hint = match (policy.intent, policy.effective_host) {
+                (ConstructCompartmentIntent::Cytosolic, EffectiveExpressionHost::EColi) => {
+                    "or fuse a charged solubility tag (His6-SUMO / His6-MBP) to shift the monomer pI."
+                }
+                (ConstructCompartmentIntent::Secreted, EffectiveExpressionHost::EColi) => {
+                    "or fuse a periplasmic solubility carrier (e.g., MBP/DsbC periplasmic fusion or charged terminal tag) to shift the monomer pI."
+                }
+                (ConstructCompartmentIntent::Secreted, _) => {
+                    "or fuse a host-compatible charged secretory carrier (e.g., acidic/basic terminal tag or Fc/HSA carrier) to shift the monomer pI."
+                }
+                _ => {
+                    "or fuse a host-compatible charged solubility carrier (e.g., acidic/basic terminal tag) to shift the monomer pI."
+                }
+            };
+            (
+                format!(
+                    "No contiguous >= 0.40 pH co-lysis window in pH 6.00..=8.50 ({}/{chains_len} identical homo-oligomer subunit(s) crash at pH 7.40{crashed_suffix}; min simultaneous crashes = {min_crashed_subunits}).",
+                    crashed_ph74_chains.len(),
+                ),
+                format!(
+                    "All homo-oligomer copies share identical titration curves with no >= 0.40 pH safe window in pH 6.00..=8.50; purify as a single species using high ionic strength (300-500 mM NaCl + 5-10% glycerol or 50-200 mM L-Arg/L-Glu osmolytes), shift buffer pH outside 6.0-8.5 if stability permits (e.g., acetate pH 5.0-5.5 or CHES/CAPS pH 9.0), {carrier_hint}"
+                ),
+            )
+        }
         ComplexStoichiometryKind::Heteromer => (
             format!(
                 "No contiguous >= 0.40 pH co-lysis window in pH 6.00..=8.50 ({}/{chains_len} subunit(s) crash at pH 7.40{crashed_suffix}; min simultaneous crashes = {min_crashed_subunits}).",
@@ -258,6 +276,7 @@ pub(crate) fn build_complex_colysis_ph_diagnostic_with_directive(
     chains_len: usize,
     subunits: &[ComplexSubunitTitrationInput],
     stoichiometry: ComplexStoichiometryKind,
+    policy: crate::dto::AuditPolicyContext,
 ) -> (ComplexBufferDirective, ConstructDiagnosticItemDto) {
     match evaluate_complex_colysis_ph_window(subunits) {
         ComplexPhWindowEvaluation::AllSafeAtPh74 => {
@@ -316,6 +335,7 @@ pub(crate) fn build_complex_colysis_ph_diagnostic_with_directive(
             chains_len,
             subunits,
             stoichiometry,
+            policy,
             &crashed_ph74_chains,
             min_crashed_subunits,
         ),
@@ -330,8 +350,18 @@ pub(crate) fn build_complex_colysis_ph_diagnostic_with_outcome(
     subunits: &[ComplexSubunitTitrationInput],
     stoichiometry: ComplexStoichiometryKind,
 ) -> (ComplexBufferOutcome, ConstructDiagnosticItemDto) {
-    let (dir, diag) =
-        build_complex_colysis_ph_diagnostic_with_directive(chains_len, subunits, stoichiometry);
+    let policy = crate::dto::AuditPolicyContext::new(
+        pvault_core::biophysics::ConstructCompartmentIntent::Cytosolic,
+        pvault_core::biophysics::ExpressionHost::Auto,
+        false,
+        false,
+    );
+    let (dir, diag) = build_complex_colysis_ph_diagnostic_with_directive(
+        chains_len,
+        subunits,
+        stoichiometry,
+        policy,
+    );
     (dir.outcome(), diag)
 }
 
@@ -343,7 +373,14 @@ pub(crate) fn build_complex_colysis_ph_diagnostic(
     subunits: &[ComplexSubunitTitrationInput],
     stoichiometry: ComplexStoichiometryKind,
 ) -> ConstructDiagnosticItemDto {
-    build_complex_colysis_ph_diagnostic_with_directive(chains_len, subunits, stoichiometry).1
+    let policy = crate::dto::AuditPolicyContext::new(
+        pvault_core::biophysics::ConstructCompartmentIntent::Cytosolic,
+        pvault_core::biophysics::ExpressionHost::Auto,
+        false,
+        false,
+    );
+    build_complex_colysis_ph_diagnostic_with_directive(chains_len, subunits, stoichiometry, policy)
+        .1
 }
 
 /// Effective titration species in complex co-lysis pH evaluation, mapping either an individual
@@ -836,13 +873,18 @@ fn evaluate_effective_species_colysis(
     species: &[EffectiveTitrationSpecies],
     used_covalent_merge: bool,
     stoichiometry: ComplexStoichiometryKind,
+    policy: crate::dto::AuditPolicyContext,
 ) -> (ComplexBufferDirective, ConstructDiagnosticItemDto) {
     if used_covalent_merge && species.len() == 1 {
         return evaluate_single_covalent_assembly_ph_diagnostic(chains_len, &species[0]);
     }
     let subunits: Vec<ComplexSubunitTitrationInput> = species.iter().map(|s| s.input).collect();
-    let (directive, mut diag) =
-        build_complex_colysis_ph_diagnostic_with_directive(chains_len, &subunits, stoichiometry);
+    let (directive, mut diag) = build_complex_colysis_ph_diagnostic_with_directive(
+        chains_len,
+        &subunits,
+        stoichiometry,
+        policy,
+    );
     if used_covalent_merge && !diag.chain_ids.is_empty() {
         let rep_usize: Vec<usize> = diag
             .chain_ids
@@ -868,9 +910,10 @@ fn evaluate_effective_species_colysis(
 /// Evaluates raw and post-crop complex co-lysis pH diagnostics across valid complex subunits,
 /// collapsing covalently interchain-disulfide-linked heteromer assemblies via exact
 /// Henderson–Hasselbalch curve linearity (`INV-S3A-COV-BUFFER-5`, `INV-PR3-RW9-INLINE-COLYSIS-PH-6`).
-pub(crate) fn evaluate_complex_colysis_ph_diagnostics(
+pub(crate) fn evaluate_complex_colysis_ph_diagnostics_with_policy(
     chains: &[ChainViabilityDto],
     stoichiometry: ComplexStoichiometryKind,
+    policy: crate::dto::AuditPolicyContext,
     diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
     post_crop_diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
@@ -891,6 +934,7 @@ pub(crate) fn evaluate_complex_colysis_ph_diagnostics(
         &raw_species,
         raw_covalent,
         stoichiometry,
+        policy,
     );
     reconcile_chain_isoelectric_cross_refs(diagnostics, raw_directive);
 
@@ -909,6 +953,7 @@ pub(crate) fn evaluate_complex_colysis_ph_diagnostics(
         &cropped_species,
         cropped_covalent,
         stoichiometry,
+        policy,
     );
     reconcile_chain_isoelectric_cross_refs(post_crop_diagnostics, cropped_directive);
 
@@ -926,6 +971,29 @@ pub(crate) fn evaluate_complex_colysis_ph_diagnostics(
     if !identical && !same_pass_or_skipped {
         post_crop_diagnostics.push(cropped_diag);
     }
+}
+
+/// Test-only convenience wrapper defaulting to `Cytosolic × Auto`.
+#[cfg(test)]
+pub(crate) fn evaluate_complex_colysis_ph_diagnostics(
+    chains: &[ChainViabilityDto],
+    stoichiometry: ComplexStoichiometryKind,
+    diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
+    post_crop_diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
+) {
+    let policy = crate::dto::AuditPolicyContext::new(
+        pvault_core::biophysics::ConstructCompartmentIntent::Cytosolic,
+        pvault_core::biophysics::ExpressionHost::Auto,
+        false,
+        false,
+    );
+    evaluate_complex_colysis_ph_diagnostics_with_policy(
+        chains,
+        stoichiometry,
+        policy,
+        diagnostics,
+        post_crop_diagnostics,
+    );
 }
 
 #[cfg(test)]

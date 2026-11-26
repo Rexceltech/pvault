@@ -407,6 +407,7 @@ impl<S: VaultStorage> McpServer<S> {
         let selector =
             parse_audit_request_selector(params.cluster_id, params.family_name.as_deref())?;
         let intent = params.resolve_intent()?;
+        let host = params.resolve_host()?;
         let validated_batch_seqs = params.validate_construct_seqs()?;
         let fasta_or_seq = params.resolve_fasta_or_seq()?;
         let max_active_cols = params.resolve_max_active_cols()?;
@@ -449,6 +450,7 @@ impl<S: VaultStorage> McpServer<S> {
             cluster_selector: target.explicit_cid.map(ClusterSelector::ById),
             candidate_seqs: target.where_bm.as_ref(),
             intent,
+            host,
             pairing_strategy: params.resolve_pairing_strategy(),
             pass_mode: HomologSearchPassMode::TwoPassAdaptive,
             max_active_cols,

@@ -7,7 +7,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Vault counts, entity_kind, default_vault, registered_vaults, groups.",
+      "description": "Vault counts, entity_kind, default_vault, vaults, groups.",
       "inputSchema": {
         "properties": {
           "include": {
@@ -30,7 +30,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Lookup by accession, stem, prefix, seq_id, seq_hash, or domain_architecture.",
+      "description": "Lookup by accession, stem, prefix, seq_id, seq_hash, or domain_arch.",
       "inputSchema": {
         "properties": {
           "include": {
@@ -80,7 +80,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Query .pvault/UNION/GROUP BY/.p3d; mints ResultSetHandleId.",
+      "description": "Query .pvault/UNION/GROUP BY/.p3d; mints handle.",
       "inputSchema": {
         "properties": {
           "explain": {
@@ -96,7 +96,7 @@
             "type": "string"
           },
           "query": {
-            "description": "FROM <vault|v1 UNION v2|structures> [WHERE ...] [GROUP BY cluster] [ORDER BY ...] [LIMIT ...] [OFFSET ...] [PRECISION QUANTIZED|EXACT] [SELECT ...].",
+            "description": "FROM <vault|v1 UNION v2|structures> [WHERE] [GROUP BY cluster] [ORDER BY] [LIMIT] [OFFSET] [PRECISION QUANTIZED|EXACT] [SELECT].",
             "type": "string"
           }
         },
@@ -114,7 +114,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "1D or 3Di homolog search returning handle and top hits.",
+      "description": "1D/3Di homolog search returning handle & top hits.",
       "inputSchema": {
         "properties": {
           "comp_bias": {
@@ -170,7 +170,7 @@
             "type": "string"
           },
           "sort": {
-            "description": "1D: score|pct_id|cov|members_desc; 3Di: structural_score|tm_score|lddt|bit_score_desc|evalue_asc.",
+            "description": "1D: score|pct_id|cov|members_desc; 3Di: structural_score|tm_score|lddt|bit_score_desc|evalue_asc",
             "type": "string"
           },
           "two_pass": {
@@ -200,7 +200,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Cluster conservation, Neff, foldability, 3D hotspots, subclade & ASR.",
+      "description": "Cluster conservation, Neff, foldability, 3D, subclade & ASR.",
       "inputSchema": {
         "properties": {
           "algorithm": {
@@ -268,7 +268,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "3D Ca/Cb distances, lDDT/TM-score, constellation check, or PDB export.",
+      "description": "3D Ca/Cb dist, lDDT/TM, constellation, PDB.",
       "inputSchema": {
         "properties": {
           "accession": {
@@ -315,7 +315,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Materialize .a3m MSA or ColabFold multimer .tar.gz bundle.",
+      "description": "Materialize .a3m MSA or ColabFold .tar.gz.",
       "inputSchema": {
         "properties": {
           "col_count": {
@@ -400,7 +400,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Audit constructs, ΔE fitness, batch ranking, & DMS/epistasis.",
+      "description": "Audit constructs, ΔE, batch, DMS & epistasis.",
       "inputSchema": {
         "properties": {
           "cluster_id": {
@@ -435,6 +435,17 @@
           },
           "fasta_query": {
             "description": "Monomer/multimer FASTA.",
+            "type": "string"
+          },
+          "host": {
+            "description": "Host.",
+            "enum": [
+              "auto",
+              "e_coli",
+              "mammalian",
+              "insect",
+              "yeast"
+            ],
             "type": "string"
           },
           "include_curves": {

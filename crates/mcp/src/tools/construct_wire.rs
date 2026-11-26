@@ -109,6 +109,7 @@ pub(crate) struct McpAuditExecutiveSummaryResponse {
     pub(crate) summary_reason: AuditSummaryReason,
     pub(crate) status: ConstructPreFlightStatus,
     pub(crate) intent: ConstructCompartmentIntent,
+    pub(crate) host: pvault_core::biophysics::ExpressionHost,
     pub(crate) novelty_status: ConstructNoveltyStatus,
     pub(crate) chain_count: usize,
     pub(crate) summary_counts: AuditSummaryCountsDto,
@@ -249,6 +250,7 @@ pub(crate) fn build_executive_summary_under_budget(
         summary_reason,
         status: report.status,
         intent: report.intent,
+        host: report.host,
         novelty_status: report.novelty_status,
         chain_count: report.chains.len(),
         summary_counts: AuditSummaryCountsDto {
@@ -527,6 +529,7 @@ mod tests {
             skipped_count: 0,
             pass_count: 0,
             intent: ConstructCompartmentIntent::Cytosolic,
+            host: pvault_core::biophysics::ExpressionHost::Auto,
             novelty_status: ConstructNoveltyStatus::None,
             paired_species_count: 0,
             operon_pair_count: 0,

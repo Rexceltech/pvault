@@ -190,7 +190,12 @@ fn run_diags_with_completeness(
         chain,
         vault_name,
         execution_mode: ChainAuditExecutionMode::FullProtein,
-        intent: ConstructCompartmentIntent::Cytosolic,
+        policy: crate::AuditPolicyContext::new(
+            ConstructCompartmentIntent::Cytosolic,
+            pvault_core::biophysics::ExpressionHost::Auto,
+            false,
+            false,
+        ),
         stoichiometry: crate::chain_eval::ComplexStoichiometryKind::Monomer,
         ortholog_ctx: OrthologComplexContext::MonomerOrHomomer,
         biology: derive_test_biology_class(chain),

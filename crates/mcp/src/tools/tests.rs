@@ -98,6 +98,7 @@ const EXPECTED_TOOL_SCHEMAS: &[(&str, &[&str])] = &[
             "include_epistasis",
             "include_rescue",
             "intent",
+            "host",
             "detail",
             "include_curves",
             "max_active_cols",
@@ -358,6 +359,7 @@ fn test_rm43_evaluate_construct_batch_and_dms_mcp_inv_5_1_frame_budget() -> anyh
     let args = json!({
         "cluster_id": 0,
         "construct_seq": "MWDEFGHIKLMNPQRSTVWY",
+        "host": "mammalian",
         "construct_seqs": batch_128,
         "scan_mutagenesis_span": [1, 20],
         "include_epistasis": true,
@@ -1930,5 +1932,31 @@ fn test_lane1c_mcp_evaluate_construct_selector_conflict_and_strict_intent() -> a
         err_intent.to_string().contains("Invalid intent"),
         "unexpected intent error: {err_intent}"
     );
+
+    let err_host = mcp
+        .tool_evaluate_construct_for_id(
+            &json!({
+                "cluster_id": 0,
+                "construct_seq": "ACDEFGHIKLMNPQRSTVWY",
+                "host": "ecoli",
+            }),
+            &json!("host-bad-1"),
+        )
+        .expect_err("MCP must reject non-canonical host strings");
+    assert!(
+        err_host.to_string().contains("Invalid host"),
+        "unexpected host error: {err_host}"
+    );
+
+    let ok_ecoli_sec = mcp.tool_evaluate_construct_for_id(
+        &json!({
+            "construct_seq": "MDEKTAYIAKQRQISFVKSHFCRQLEERLGLIEVQAPILCRVGDGTQDQLSGAEKNITAA",
+            "intent": "secreted",
+            "host": "e_coli",
+        }),
+        &json!("host-ok-1"),
+    )?;
+    assert_eq!(ok_ecoli_sec["host"].as_str(), Some("e_coli"));
+    assert_eq!(ok_ecoli_sec["intent"].as_str(), Some("secreted"));
     Ok(())
 }

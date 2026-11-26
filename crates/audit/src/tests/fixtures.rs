@@ -126,6 +126,26 @@ pub(super) fn build_test_chain_diagnostics_with_motifs(
     nglyc_spans: &[ConstructSpan1],
     quaternary_interface_mask: &[bool],
 ) -> Vec<ConstructDiagnosticItemDto> {
+    build_test_chain_diagnostics_with_motifs_and_host(
+        chain,
+        intent,
+        pvault_core::biophysics::ExpressionHost::Auto,
+        include_rescue,
+        liability_motifs,
+        nglyc_spans,
+        quaternary_interface_mask,
+    )
+}
+
+pub(super) fn build_test_chain_diagnostics_with_motifs_and_host(
+    chain: &ChainViabilityDto,
+    intent: ConstructCompartmentIntent,
+    host: pvault_core::biophysics::ExpressionHost,
+    include_rescue: bool,
+    liability_motifs: &[super::super::chain_eval::StructuredLiabilityMotif],
+    nglyc_spans: &[ConstructSpan1],
+    quaternary_interface_mask: &[bool],
+) -> Vec<ConstructDiagnosticItemDto> {
     let neff = chain.neff.unwrap_or(0.0);
     let clade_outcome = if chain.homolog_count >= 2 && neff > 1.5 {
         crate::chain_eval::CladeEvalOutcome::Evaluated {
@@ -198,7 +218,7 @@ pub(super) fn build_test_chain_diagnostics_with_motifs(
         chain,
         vault_name: None,
         execution_mode: crate::chain_eval::ChainAuditExecutionMode::FullProtein,
-        intent,
+        policy: crate::AuditPolicyContext::new(intent, host, include_rescue, false),
         stoichiometry: crate::chain_eval::ComplexStoichiometryKind::Monomer,
         ortholog_ctx: crate::diagnostics::OrthologComplexContext::MonomerOrHomomer,
         biology: derive_test_biology_class(chain),

@@ -141,6 +141,197 @@ impl ConstructCompartmentIntent {
     }
 }
 
+/// Closed 1-byte target expression host for orthogonal 2D construct auditing (`RM-144`).
+///
+/// Niche-optimized (`size_of::<ExpressionHost>() == 1`, `size_of::<Option<ExpressionHost>>() == 1`).
+/// Pairs orthogonally with [`ConstructCompartmentIntent`] via [`ExpressionHost::resolve_effective`].
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ExpressionHost {
+    /// Automatically resolves host from compartment intent (`Cytosolic -> EColi`,
+    /// `Secreted -> Mammalian`, `Membrane -> Unspecified`).
+    #[default]
+    Auto = 0,
+    /// Prokaryotic *E. coli* expression (reducing cytoplasm or oxidizing DsbA/DsbC periplasm;
+    /// no eukaryotic ER OST N-glycosylation).
+    EColi = 1,
+    /// Mammalian expression (e.g., HEK293, CHO).
+    Mammalian = 2,
+    /// Insect baculovirus expression (e.g., Sf9, High Five).
+    Insect = 3,
+    /// Yeast expression (e.g., *Pichia pastoris*, *Saccharomyces cerevisiae*).
+    Yeast = 4,
+}
+
+const _: () = assert!(core::mem::size_of::<ExpressionHost>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<ExpressionHost>>() == 1);
+
+/// Concrete resolved expression host derived deterministically from
+/// `(ExpressionHost, ConstructCompartmentIntent)` (`size_of::<Option<Self>>() == 1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum EffectiveExpressionHost {
+    EColi = 1,
+    Mammalian = 2,
+    Insect = 3,
+    Yeast = 4,
+    /// Neutral membrane host when `host == ExpressionHost::Auto` under `Membrane` intent.
+    Unspecified = 5,
+}
+
+const _: () = assert!(core::mem::size_of::<EffectiveExpressionHost>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<EffectiveExpressionHost>>() == 1);
+
+impl ExpressionHost {
+    /// Canonical lowercase `snake_case` wire token.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::EColi => "e_coli",
+            Self::Mammalian => "mammalian",
+            Self::Insect => "insect",
+            Self::Yeast => "yeast",
+        }
+    }
+
+    /// Human-readable host display label for diagnostic prose and UI summaries.
+    #[inline]
+    #[must_use]
+    pub const fn display_label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::EColi => "E. coli",
+            Self::Mammalian => "Mammalian",
+            Self::Insect => "Insect",
+            Self::Yeast => "Yeast",
+        }
+    }
+
+    /// Strict fail-closed parser mapping `None`/blank to [`Self::Auto`] and accepting exact
+    /// ASCII case-insensitive wire tokens (`auto`, `e_coli`, `mammalian`, `insect`, `yeast`).
+    ///
+    /// # Errors
+    /// Returns a descriptive error enumerating all 5 valid tokens when `raw` is non-empty and
+    /// does not match a canonical wire token.
+    pub fn parse_strict(raw: Option<&str>) -> Result<Self, String> {
+        let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(Self::Auto);
+        };
+        if trimmed.eq_ignore_ascii_case("auto") {
+            Ok(Self::Auto)
+        } else if trimmed.eq_ignore_ascii_case("e_coli") {
+            Ok(Self::EColi)
+        } else if trimmed.eq_ignore_ascii_case("mammalian") {
+            Ok(Self::Mammalian)
+        } else if trimmed.eq_ignore_ascii_case("insect") {
+            Ok(Self::Insect)
+        } else if trimmed.eq_ignore_ascii_case("yeast") {
+            Ok(Self::Yeast)
+        } else {
+            Err(format!(
+                "Invalid host '{trimmed}'; expected 'auto', 'e_coli', 'mammalian', 'insect', or 'yeast'"
+            ))
+        }
+    }
+
+    /// Deterministically resolves the effective expression host given `intent`:
+    /// - `Auto + Cytosolic -> EColi`
+    /// - `Auto + Secreted -> Mammalian`
+    /// - `Auto + Membrane -> Unspecified`
+    /// - Explicit host -> exact host regardless of compartment intent.
+    #[inline]
+    #[must_use]
+    pub const fn resolve_effective(
+        self,
+        intent: ConstructCompartmentIntent,
+    ) -> EffectiveExpressionHost {
+        match self {
+            Self::Auto => match intent {
+                ConstructCompartmentIntent::Cytosolic => EffectiveExpressionHost::EColi,
+                ConstructCompartmentIntent::Secreted => EffectiveExpressionHost::Mammalian,
+                ConstructCompartmentIntent::Membrane => EffectiveExpressionHost::Unspecified,
+            },
+            Self::EColi => EffectiveExpressionHost::EColi,
+            Self::Mammalian => EffectiveExpressionHost::Mammalian,
+            Self::Insect => EffectiveExpressionHost::Insect,
+            Self::Yeast => EffectiveExpressionHost::Yeast,
+        }
+    }
+}
+
+impl EffectiveExpressionHost {
+    /// Returns `true` iff the effective host is prokaryotic *E. coli*.
+    #[inline]
+    #[must_use]
+    pub const fn is_ecoli(self) -> bool {
+        matches!(self, Self::EColi)
+    }
+
+    /// Returns `true` iff the effective host is an explicit eukaryotic system
+    /// (`Mammalian`, `Insect`, or `Yeast`).
+    #[inline]
+    #[must_use]
+    pub const fn is_eukaryotic(self) -> bool {
+        matches!(self, Self::Mammalian | Self::Insect | Self::Yeast)
+    }
+
+    /// Returns `true` iff no specific host was resolved (`Auto + Membrane`).
+    #[inline]
+    #[must_use]
+    pub const fn is_unspecified(self) -> bool {
+        matches!(self, Self::Unspecified)
+    }
+
+    /// Returns `true` iff eukaryotic ER/Golgi OST N-glycosylation applies
+    /// (every host except prokaryotic *E. coli*).
+    #[inline]
+    #[must_use]
+    pub const fn has_eukaryotic_er_ost(self) -> bool {
+        !self.is_ecoli()
+    }
+
+    /// Returns `true` iff the Hebditch et al. (2017) *E. coli* cell-free `Protein-Sol` model
+    /// is within its applicability domain (`Cytosolic × EColi`).
+    #[inline]
+    #[must_use]
+    pub const fn runs_ecoli_protein_sol(self, intent: ConstructCompartmentIntent) -> bool {
+        matches!(
+            (self, intent),
+            (Self::EColi, ConstructCompartmentIntent::Cytosolic)
+        )
+    }
+
+    /// Canonical lowercase `snake_case` wire token (`"auto"` for `Unspecified`).
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::EColi => "e_coli",
+            Self::Mammalian => "mammalian",
+            Self::Insect => "insect",
+            Self::Yeast => "yeast",
+            Self::Unspecified => "auto",
+        }
+    }
+
+    /// Human-readable display label for diagnostic prose.
+    #[inline]
+    #[must_use]
+    pub const fn display_label(self) -> &'static str {
+        match self {
+            Self::EColi => "E. coli",
+            Self::Mammalian => "Mammalian",
+            Self::Insect => "Insect",
+            Self::Yeast => "Yeast",
+            Self::Unspecified => "Unspecified",
+        }
+    }
+}
+
 /// Closed 9-variant category for construct audit diagnostic rows (`Option<ConstructDiagnosticCategory>` is 1 byte).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -243,10 +434,18 @@ impl CleavageMatureProfileDto {
     /// Collapses a non-destabilizing `mature_n_degron` subtree into `n_degron_summary` (`~20 B`)
     /// for normalized `Standard` wire output while preserving destabilizing N-degron details intact.
     pub fn compact_stable_n_degron(&mut self) {
+        self.compact_stable_n_degron_for_host(EffectiveExpressionHost::Unspecified);
+    }
+
+    /// Host-conditioned `Standard` wire compaction (`INV-HOST-SCI-3`): collapses
+    /// `mature_n_degron` into a host-scoped `n_degron_summary` token whenever the exposed
+    /// N-terminus is non-destabilizing in `host` (so eukaryotic-only degrons compact cleanly to
+    /// `"<exposed>:stable"` under `EColi` without leaking `"destabilizing_euk"`).
+    pub fn compact_stable_n_degron_for_host(&mut self, host: EffectiveExpressionHost) {
         if let Some(ref nd) = self.mature_n_degron
-            && !nd.is_direct_destabilizing()
+            && !nd.is_direct_destabilizing_for_host(host)
         {
-            self.n_degron_summary = Some(nd.compact_summary_token());
+            self.n_degron_summary = Some(nd.compact_summary_token_for_host(host));
             self.mature_n_degron = None;
         }
     }

@@ -193,35 +193,35 @@ pub fn build_mcp_tools_payload() -> anyhow::Result<Value> {
     let tools = vec![
         compile_tool_schema::<VaultOverviewParams>(
             "pvault_vault_overview",
-            "Vault counts, entity_kind, default_vault, registered_vaults, groups.",
+            "Vault counts, entity_kind, default_vault, vaults, groups.",
         )?,
         compile_tool_schema::<LookupAccessionParams>(
             "pvault_lookup_accession",
-            "Lookup by accession, stem, prefix, seq_id, seq_hash, or domain_architecture.",
+            "Lookup by accession, stem, prefix, seq_id, seq_hash, or domain_arch.",
         )?,
         compile_tool_schema::<QueryParams>(
             "pvault_query",
-            "Query .pvault/UNION/GROUP BY/.p3d; mints ResultSetHandleId.",
+            "Query .pvault/UNION/GROUP BY/.p3d; mints handle.",
         )?,
         compile_tool_schema::<SearchHomologsParams>(
             "pvault_search_homologs",
-            "1D or 3Di homolog search returning handle and top hits.",
+            "1D/3Di homolog search returning handle & top hits.",
         )?,
         compile_tool_schema::<InspectClusterParams>(
             "pvault_inspect_cluster",
-            "Cluster conservation, Neff, foldability, 3D hotspots, subclade & ASR.",
+            "Cluster conservation, Neff, foldability, 3D, subclade & ASR.",
         )?,
         compile_tool_schema::<Measure3dGeometryParams>(
             "pvault_measure_3d_geometry",
-            "3D Ca/Cb distances, lDDT/TM-score, constellation check, or PDB export.",
+            "3D Ca/Cb dist, lDDT/TM, constellation, PDB.",
         )?,
         compile_tool_schema::<MaterializeMsaParams>(
             "pvault_materialize_msa",
-            "Materialize .a3m MSA or ColabFold multimer .tar.gz bundle.",
+            "Materialize .a3m MSA or ColabFold .tar.gz.",
         )?,
         compile_tool_schema::<EvaluateConstructParams>(
             "pvault_evaluate_construct",
-            "Audit constructs, ΔE fitness, batch ranking, & DMS/epistasis.",
+            "Audit constructs, ΔE, batch, DMS & epistasis.",
         )?,
     ];
     let payload = json!({ "tools": tools });

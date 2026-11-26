@@ -962,7 +962,12 @@ fn build_test_multimer_cytosolic_diags(
         chain,
         vault_name: None,
         execution_mode: crate::chain_eval::ChainAuditExecutionMode::FullProtein,
-        intent: ConstructCompartmentIntent::Cytosolic,
+        policy: crate::AuditPolicyContext::new(
+            ConstructCompartmentIntent::Cytosolic,
+            pvault_core::biophysics::ExpressionHost::Auto,
+            false,
+            false,
+        ),
         stoichiometry: crate::chain_eval::ComplexStoichiometryKind::Heteromer,
         ortholog_ctx: crate::diagnostics::OrthologComplexContext::MonomerOrHomomer,
         biology: derive_test_biology_class(chain),
@@ -1702,41 +1707,38 @@ fn test_wave_a1_ndegron_compartment_and_neo_nterm_gating() {
     let rep_phe = svc
         .audit_construct(&ConstructAuditQuery::new(cleaved_phe))
         .expect("audit cleaved neo-N-term Phe");
-    assert!(
-        rep_phe.all_diagnostics().iter().any(|d| {
-            d.code.as_str() == "N_DEGRON_HALF_LIFE_RISK"
-                && d.severity == ConstructDiagnosticSeverity::Warning
-        }),
-        "Cleaved neo-N-terminal Phe must emit N_DEGRON_HALF_LIFE_RISK Warning: {:?}",
-        rep_phe.all_diagnostics()
-    );
+    assert!(rep_phe.all_diagnostics().iter().any(|d| {
+        d.code.as_str() == "N_DEGRON_HALF_LIFE_RISK"
+            && d.severity == ConstructDiagnosticSeverity::Warning
+    }));
     let cleaved_asp =
         ">cleaved_asp\nMGSSHHHHHHSSGENLYFQDEKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDQLS";
-    let rep_asp = svc
+    let mut q_asp_euk = ConstructAuditQuery::new(cleaved_asp);
+    q_asp_euk.host = pvault_core::biophysics::ExpressionHost::Mammalian;
+    let rep_asp = svc.audit_construct(&q_asp_euk).expect("audit Asp Mam");
+    assert!(rep_asp.all_diagnostics().iter().any(|d| {
+        d.code.as_str() == "N_DEGRON_HALF_LIFE_RISK"
+            && d.severity == ConstructDiagnosticSeverity::Warning
+    }));
+    let rep_asp_ec = svc
         .audit_construct(&ConstructAuditQuery::new(cleaved_asp))
-        .expect("audit cleaved neo-N-term Asp");
+        .expect("audit Asp E. coli");
     assert!(
-        rep_asp.all_diagnostics().iter().any(|d| {
-            d.code.as_str() == "N_DEGRON_HALF_LIFE_RISK"
-                && d.severity == ConstructDiagnosticSeverity::Warning
-        }),
-        "Cleaved neo-N-terminal Asp (secondary) must emit N_DEGRON_HALF_LIFE_RISK Warning: {:?}",
-        rep_asp.all_diagnostics()
+        !rep_asp_ec
+            .all_diagnostics()
+            .iter()
+            .any(|d| d.code.as_str() == "N_DEGRON_HALF_LIFE_RISK")
     );
-    // (e) Post-cleavage tertiary Asn (N) -> Info (never Warning)
+    // (e) Post-cleavage tertiary Asn (N) under Mammalian -> Info (never Warning)
     let cleaved_asn =
         ">cleaved_asn\nMGSSHHHHHHSSGENLYFQNDEKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDQLS";
-    let rep_asn = svc
-        .audit_construct(&ConstructAuditQuery::new(cleaved_asn))
-        .expect("audit cleaved neo-N-term Asn");
-    assert!(
-        rep_asn.all_diagnostics().iter().any(|d| {
-            d.code.as_str() == "N_DEGRON_HALF_LIFE_RISK"
-                && d.severity == ConstructDiagnosticSeverity::Info
-        }),
-        "Cleaved neo-N-terminal Asn (tertiary) must emit N_DEGRON_HALF_LIFE_RISK Info: {:?}",
-        rep_asn.all_diagnostics()
-    );
+    let mut q_asn_euk = ConstructAuditQuery::new(cleaved_asn);
+    q_asn_euk.host = pvault_core::biophysics::ExpressionHost::Mammalian;
+    let rep_asn = svc.audit_construct(&q_asn_euk).expect("audit Asn Mam");
+    assert!(rep_asn.all_diagnostics().iter().any(|d| {
+        d.code.as_str() == "N_DEGRON_HALF_LIFE_RISK"
+            && d.severity == ConstructDiagnosticSeverity::Info
+    }));
     assert!(!rep_asn.all_diagnostics().iter().any(|d| {
         d.code.as_str() == "N_DEGRON_HALF_LIFE_RISK"
             && d.severity == ConstructDiagnosticSeverity::Warning

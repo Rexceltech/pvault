@@ -36,7 +36,7 @@ pub use coherence::{CoherenceViolation, CoherenceViolationKind, check_report_coh
 pub use diagnostics::AuditDiagnosticCode;
 pub use domak_3d::{Domak3dInput, segment_domains_domak_3d};
 pub use dto::{
-    AuditChecksSummaryDto, AuditDetailLevel, AuditIssueDto, AuditIssueSeverity,
+    AuditChecksSummaryDto, AuditDetailLevel, AuditIssueDto, AuditIssueSeverity, AuditPolicyContext,
     ChainPassedChecksDto, ChainSurfaceAuditDto, ChainViabilityDto, CofactorAnnotationDto,
     CofactorProvenance, ComplexViabilityReportDto, ConstructAuditQuery, ConstructAuditReportDto,
     ConstructColumnViolationDto, ConstructDefectKind, ConstructDomainSource,
@@ -1135,7 +1135,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 );
             }
             return Ok(Some(finalize_empty_audit_report(
-                query.intent,
+                query.policy(),
                 std::mem::take(&mut parsed.issues),
             )));
         }
@@ -1197,7 +1197,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             );
         }
         Ok(Some(finalize_empty_audit_report(
-            query.intent,
+            query.policy(),
             std::mem::take(&mut parsed.issues),
         )))
     }
@@ -2384,9 +2384,11 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 .collect::<Vec<_>>()
         });
         let valid_dtos: &[ChainViabilityDto] = valid_dtos_owned.as_deref().unwrap_or(ctx.chains);
-        diagnostics::complex_buffer::evaluate_complex_colysis_ph_diagnostics(
+        let policy = ctx.audit.query.policy();
+        diagnostics::complex_buffer::evaluate_complex_colysis_ph_diagnostics_with_policy(
             valid_dtos,
             ctx.valid_subset.stoichiometry,
+            policy,
             out.diagnostics,
             out.pre_dedup_post_crop_diagnostics,
         );
@@ -2417,7 +2419,11 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             pairing_ctx,
             out.diagnostics,
         );
-        let cofactors = Self::collect_complex_cofactors(valid_dtos, out.diagnostics);
+        let cofactors = Self::collect_complex_cofactors_with_host(
+            valid_dtos,
+            policy.effective_host,
+            out.diagnostics,
+        );
         // P0-3b: Downgrade monomer `AlreadySolved` -> `HomologComplexKnown` whenever DOMAK 3D
         // detected a truncated globular fold (`TRUNCATED_GLOBULAR_DOMAIN`), rewriting
         // `novelty_note` and clearing monomer assembly diagnostics so PDB novelty never claims a
@@ -3595,8 +3601,7 @@ fn finalize_diagnostics_and_assemble_report(
     );
     collapse_uniform_opt_out_skipped_diagnostics(
         &parts.chains,
-        input.query.intent,
-        input.query.include_rescue,
+        input.query.policy(),
         &mut parts.diagnostics,
     );
     debug_assert!(
@@ -3639,6 +3644,7 @@ fn assemble_and_finalize_audit_report(
         skipped_count: 0,
         pass_count: 0,
         intent: query.intent,
+        host: query.host,
         novelty_status: parts.novelty_eval.novelty_status,
         paired_species_count: parts.pairing_eval.paired_species_count,
         operon_pair_count: parts.pairing_eval.operon_pair_count,

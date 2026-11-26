@@ -91,7 +91,12 @@ fn build_chain_diags_for_test(
         chain,
         vault_name,
         execution_mode: ChainAuditExecutionMode::FullProtein,
-        intent,
+        policy: crate::AuditPolicyContext::new(
+            intent,
+            pvault_core::biophysics::ExpressionHost::Auto,
+            false,
+            false,
+        ),
         stoichiometry: ComplexStoichiometryKind::Monomer,
         ortholog_ctx: OrthologComplexContext::MonomerOrHomomer,
         biology,

@@ -482,8 +482,12 @@ fn wave1c_cross_chain_uniform_opt_out_skipped_collapsing_and_count_parity() {
     ];
     collapse_uniform_opt_out_skipped_diagnostics(
         &chains,
-        ConstructCompartmentIntent::Cytosolic,
-        false,
+        crate::AuditPolicyContext::new(
+            ConstructCompartmentIntent::Cytosolic,
+            pvault_core::biophysics::ExpressionHost::Auto,
+            false,
+            false,
+        ),
         &mut diags_cyto,
     );
     let pross_rows: Vec<_> = diags_cyto
@@ -617,8 +621,12 @@ fn wave1c_cross_chain_opt_out_collapsing_respects_include_rescue_and_secreted_in
     ];
     collapse_uniform_opt_out_skipped_diagnostics(
         &chains,
-        ConstructCompartmentIntent::Cytosolic,
-        true,
+        crate::AuditPolicyContext::new(
+            ConstructCompartmentIntent::Cytosolic,
+            pvault_core::biophysics::ExpressionHost::Auto,
+            true,
+            false,
+        ),
         &mut diags_rescue,
     );
     assert_eq!(
@@ -658,8 +666,12 @@ fn wave1c_cross_chain_opt_out_collapsing_respects_include_rescue_and_secreted_in
     ];
     collapse_uniform_opt_out_skipped_diagnostics(
         &chains,
-        ConstructCompartmentIntent::Secreted,
-        true,
+        crate::AuditPolicyContext::new(
+            ConstructCompartmentIntent::Secreted,
+            pvault_core::biophysics::ExpressionHost::Auto,
+            true,
+            false,
+        ),
         &mut diags_sec,
     );
     assert_eq!(diags_sec.len(), 2);

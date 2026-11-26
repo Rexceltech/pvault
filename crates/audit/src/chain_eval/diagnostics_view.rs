@@ -257,17 +257,18 @@ struct ChainEvoFinalizeMeta<'a> {
 }
 
 /// Evaluates the Hebditch et al. (2017) `Protein-Sol` cytosolic *E. coli* solubility score
-/// (`0.0..=1.0`, rounded to 3 decimal places) strictly under `ConstructCompartmentIntent::Cytosolic`
-/// with canonical-length (`>= 20 aa`) and Wootton–Federhen (1993) SEG Shannon entropy
-/// (`H >= 0.50 bits`) applicability gating (`INV-6`, `INV-W4B-SEG-GATE-5`).
+/// (`0.0..=1.0`, rounded to 3 decimal places) strictly under `Cytosolic × EColi`
+/// (`policy.runs_ecoli_protein_sol()`) with canonical-length (`>= 20 aa`) and Wootton–Federhen
+/// (1993) SEG Shannon entropy (`H >= 0.50 bits`) applicability gating (`INV-6`,
+/// `INV-W4B-SEG-GATE-5`, `INV-HOST-SCI-1`).
 ///
 /// Returns `(protein_sol_score, protein_sol_eval_outcome_opt)`.
 #[inline]
 fn evaluate_cytosolic_protein_sol_for_mature_slice(
     mature: Option<MatureCargoView<'_>>,
-    intent: ConstructCompartmentIntent,
+    policy: crate::dto::AuditPolicyContext,
 ) -> (Option<f32>, Option<ProteinSolEvalOutcome>) {
-    if intent != ConstructCompartmentIntent::Cytosolic {
+    if !policy.runs_ecoli_protein_sol() {
         return (None, None);
     }
     let Some(view) = mature else {
@@ -1119,7 +1120,7 @@ pub(super) fn assemble_and_finalize_chain_viability(
     let mature_view =
         MatureCargoView::from_cleavage_profile(expressed_poly, &parts.cleavage_profile);
     let (protein_sol_score, raw_protein_sol_outcome) =
-        evaluate_cytosolic_protein_sol_for_mature_slice(mature_view, input.query.intent);
+        evaluate_cytosolic_protein_sol_for_mature_slice(mature_view, input.query.policy());
     let mut dto = build_initial_chain_viability_dto(
         &mut parts,
         boundary_cap_audit,
@@ -1556,23 +1557,24 @@ fn merge_raw_tail_cysteines_and_snapshot_core(
 
 fn apply_raw_dto_protein_sol_and_ndegron_gates(
     chain_dto: &mut ChainViabilityDto,
-    intent: ConstructCompartmentIntent,
+    policy: crate::dto::AuditPolicyContext,
     biology: ChainBiologyClass,
     is_unpartitionable_multipass: bool,
     raw_membrane_n_term_topology: MembraneNTermTopology,
 ) {
-    // INV-W2A-MULTIPASS-HINT-HYGIENE-5 & INV-PR3-RW15-CYTOSOLIC-MEMBRANE-RECONCILE-7:
-    // lockstep DTO/diagnostic parity when skipping Protein-Sol on cytosolic OMP β-barrels or
-    // constructs with active α-helical TM spans.
-    if (intent == ConstructCompartmentIntent::Cytosolic
-        && (biology.topology.is_outer_membrane_beta_barrel() || chain_dto.tm_helices >= 1))
+    // INV-W2A-MULTIPASS-HINT-HYGIENE-5, INV-PR3-RW15-CYTOSOLIC-MEMBRANE-RECONCILE-7 & INV-HOST-SCI-1:
+    // lockstep DTO/diagnostic parity when skipping Protein-Sol on non-(Cytosolic × EColi) pairs,
+    // cytosolic OMP β-barrels, or constructs with active α-helical TM spans.
+    if !policy.runs_ecoli_protein_sol()
+        || biology.topology.is_outer_membrane_beta_barrel()
+        || chain_dto.tm_helices >= 1
         || is_unpartitionable_multipass
     {
         chain_dto.protein_sol_score = None;
     }
     // INV-PR3-RW16-NDEGRON-CLEAR-8: clear cytosolic N-degron DTO payloads on sequestered
     // Secreted / Membrane N_out / SP-bearing chains so scary cytosolic advice never leaks.
-    if is_cytosolic_n_degron_skipped(intent, biology, raw_membrane_n_term_topology)
+    if is_cytosolic_n_degron_skipped(policy.intent, biology, raw_membrane_n_term_topology)
         && let Some(ref mut cp) = chain_dto.cleavage_profile
     {
         cp.mature_n_degron = None;
@@ -1687,7 +1689,7 @@ fn attach_variants_and_finalize_diagnostics(
     chain_dto.recommended_variants = resolved.recommended_variants;
     apply_raw_dto_protein_sol_and_ndegron_gates(
         chain_dto,
-        query.intent,
+        query.policy(),
         evo_meta.biology,
         resolved.is_unpartitionable_multipass,
         raw_membrane_n_term_topology,
@@ -1877,7 +1879,7 @@ fn build_mature_raw_chain_diagnostics(
             chain: chain_dto,
             vault_name: query.vault_name,
             execution_mode: evo_meta.execution_mode,
-            intent: query.intent,
+            policy: query.policy(),
             stoichiometry: evo_meta.stoichiometry,
             ortholog_ctx: evo_meta.ortholog_ctx,
             biology: evo_meta.biology,
@@ -2009,26 +2011,26 @@ fn resolve_cropped_polypeptide<'a>(
 
 fn resolve_cropped_crop_decision_and_apply_protein_sol_gate(
     cropped_view: &mut ChainViabilityDto,
-    intent: ConstructCompartmentIntent,
+    policy: crate::dto::AuditPolicyContext,
     cropped_biology: ChainBiologyClass,
 ) -> crate::CropDecision {
     let active_idr_window = resolve_active_idr_window(cropped_view, true);
     let Some(crop) = cropped_view.soluble_core_crop.as_ref() else {
-        if intent == ConstructCompartmentIntent::Cytosolic
-            && (cropped_biology.topology.is_outer_membrane_beta_barrel()
-                || cropped_view.tm_helices >= 1)
+        if !policy.runs_ecoli_protein_sol()
+            || cropped_biology.topology.is_outer_membrane_beta_barrel()
+            || cropped_view.tm_helices >= 1
         {
             cropped_view.protein_sol_score = None;
         }
         return crate::CropDecision::NotNeeded;
     };
     let decision =
-        crate::crop_3d::resolve_intent_crop_decision(crop, intent, None, active_idr_window);
-    if (intent == ConstructCompartmentIntent::Cytosolic
-        && (cropped_biology.topology.is_outer_membrane_beta_barrel()
-            || cropped_view.tm_helices >= 1))
+        crate::crop_3d::resolve_intent_crop_decision(crop, policy.intent, None, active_idr_window);
+    if !policy.runs_ecoli_protein_sol()
+        || cropped_biology.topology.is_outer_membrane_beta_barrel()
+        || cropped_view.tm_helices >= 1
         || crate::crop_3d::is_unpartitionable_multipass_tm_in_cytosolic(
-            intent,
+            policy.intent,
             cropped_view.tm_helices,
             crop,
             &decision,
@@ -2079,7 +2081,7 @@ fn build_cropped_core_chain_diagnostics(
         filter_liability_motifs_to_bounds(evo_meta.liability_motifs, cropped_cp.target_core_span);
     let cropped_mature_view = MatureCargoView::from_cleavage_profile(expressed_poly, &cropped_cp);
     let (cropped_protein_sol, cropped_protein_sol_outcome) =
-        evaluate_cytosolic_protein_sol_for_mature_slice(cropped_mature_view, query.intent);
+        evaluate_cytosolic_protein_sol_for_mature_slice(cropped_mature_view, query.policy());
     let mut cropped_view = build_cropped_chain_viability_view(
         chain_dto,
         CroppedChainViewArgs {
@@ -2098,7 +2100,7 @@ fn build_cropped_core_chain_diagnostics(
         .for_cropped_slice(cropped_view.tm_helices, rec_span);
     let cropped_crop_decision = resolve_cropped_crop_decision_and_apply_protein_sol_gate(
         &mut cropped_view,
-        query.intent,
+        query.policy(),
         cropped_biology,
     );
     if is_cytosolic_n_degron_skipped(query.intent, cropped_biology, raw_membrane_n_term_topology)
@@ -2189,7 +2191,7 @@ fn emit_cropped_core_diagnostics(
             chain: cropped_view,
             vault_name: ctx.query.vault_name,
             execution_mode: ctx.evo_meta.execution_mode,
-            intent: ctx.query.intent,
+            policy: ctx.query.policy(),
             stoichiometry: ctx.evo_meta.stoichiometry,
             ortholog_ctx: ctx.evo_meta.ortholog_ctx,
             biology: cropped_biology,

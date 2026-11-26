@@ -8,8 +8,9 @@ use crate::chain_eval::{
     RescueTrackOutcome, ShallowCladeReason, SurfaceCysEval,
 };
 use crate::dto::{
-    ChainSurfaceAuditDto, ChainViabilityDto, ConstructColumnViolationDto, ConstructDefectKind,
-    ConstructDiagnosticItemDto, ConstructNoveltyStatus, DiagnosticActionKind, SharedPdbAssemblyDto,
+    AuditPolicyContext, ChainSurfaceAuditDto, ChainViabilityDto, ConstructColumnViolationDto,
+    ConstructDefectKind, ConstructDiagnosticItemDto, ConstructNoveltyStatus, DiagnosticActionKind,
+    SharedPdbAssemblyDto,
 };
 use crate::surface_and_rescue::{
     CLADE_MIN_NEFF, MIN_PROSS_MSA_NEFF, ProssRescueAbstention, SerpRescueAbstention,
@@ -17,6 +18,7 @@ use crate::surface_and_rescue::{
 use crate::{DisulfideClass, classify_disulfide_pair};
 use pvault_core::biophysics::{
     ConstructCompartmentIntent, ConstructDiagnosticCategory, ConstructDiagnosticSeverity,
+    EffectiveExpressionHost,
 };
 use pvault_core::types::{ConstructPos1, ConstructSpan1, StructureSource};
 use pvault_query::reader::ViolationSeverityTier;
@@ -54,7 +56,7 @@ fn append_truncated_globular_domain_diagnostic(
 pub(super) struct SurfaceAndCysDiagCtx<'a> {
     pub(super) surface_cys_eval: &'a SurfaceCysEval,
     pub(super) domain_completeness: DomainCompleteness,
-    pub(super) intent: ConstructCompartmentIntent,
+    pub(super) policy: AuditPolicyContext,
     pub(super) biology: ChainBiologyClass,
     pub(super) post_sp_cys_count: u16,
     pub(super) one_d_ctx: super::OneDDiagnosticsContext,
@@ -65,7 +67,8 @@ pub(super) fn append_chain_surface_and_cys_diagnostics(
     ctx: &SurfaceAndCysDiagCtx<'_>,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
-    let intent = ctx.intent;
+    let policy = ctx.policy;
+    let intent = policy.intent;
     let post_sp_cys_count = ctx.post_sp_cys_count;
     append_truncated_globular_domain_diagnostic(chain, ctx.domain_completeness, out);
     match ctx.surface_cys_eval {
@@ -73,7 +76,7 @@ pub(super) fn append_chain_surface_and_cys_diagnostics(
             append_chain_3d_surface_diagnostics(
                 chain,
                 ctx.surface_cys_eval,
-                intent,
+                policy,
                 ctx.biology,
                 post_sp_cys_count,
                 out,
@@ -92,24 +95,32 @@ pub(super) fn append_chain_surface_and_cys_diagnostics(
     ));
     if chain.cys_count >= 8 && intent == ConstructCompartmentIntent::Cytosolic {
         let (message, remediation) = if chain.cofactors.is_empty() {
+            let rem = if policy.effective_host.is_ecoli() {
+                "Maintain 1-5 mM TCEP/DTT in purification and storage buffers (use SHuffle/Origami or Secreted pathway only if native structural disulfides are confirmed)."
+            } else {
+                "Maintain 1-5 mM TCEP/DTT in purification and storage buffers (switch to the oxidizing Secreted pathway only if native structural disulfides are confirmed)."
+            };
             (
                 format!(
                     "High cysteine count ({} Cys) under reducing Cytosolic intent; maintain reducing thiol buffer hygiene.",
                     chain.cys_count
                 ),
-                "Maintain 1-5 mM TCEP/DTT in purification and storage buffers (use SHuffle/Origami or Secreted pathway only if native structural disulfides are confirmed)."
-                    .to_owned(),
+                rem.to_owned(),
             )
         } else {
             let labels: Vec<&str> = chain.cofactors.iter().map(|c| c.label.as_str()).collect();
+            let rem = if policy.effective_host.is_ecoli() {
+                "Maintain 1-5 mM TCEP/DTT reducing buffer hygiene with appropriate metal/cofactor supplementation; do NOT express in oxidizing SHuffle/Origami strains or Secreted pathway."
+            } else {
+                "Maintain 1-5 mM TCEP/DTT reducing buffer hygiene with appropriate metal/cofactor supplementation; do NOT reroute this intracellular metalloprotein to the oxidizing Secreted pathway."
+            };
             (
                 format!(
                     "High cysteine count ({} Cys) with cofactor/metal-coordination motif(s) ({}) under reducing Cytosolic intent.",
                     chain.cys_count,
                     labels.join(", ")
                 ),
-                "Maintain 1-5 mM TCEP/DTT reducing buffer hygiene with appropriate metal/cofactor supplementation; do NOT express in oxidizing SHuffle/Origami strains or Secreted pathway."
-                    .to_owned(),
+                rem.to_owned(),
             )
         };
         out.push(
@@ -216,6 +227,7 @@ impl DisulfideCytosolicActionPolicy {
 
 fn append_disulfide_in_cytosolic_diagnostic(
     chain: &ChainViabilityDto,
+    effective_host: EffectiveExpressionHost,
     biology: ChainBiologyClass,
     surf: Option<&ChainSurfaceAuditDto>,
     structural_ss: usize,
@@ -235,6 +247,11 @@ fn append_disulfide_in_cytosolic_diagnostic(
         let pair_hi = first_pair.res_i_1based.max(first_pair.res_j_1based);
         ConstructSpan1::try_new(pair_lo, pair_hi)
     });
+    let cyto_env = if effective_host.is_ecoli() {
+        "standard E. coli cytoplasm (trxB+/gor+)"
+    } else {
+        "reducing eukaryotic cytoplasm (GSH/GSSG redox buffer)"
+    };
     let message = if structural_ss > 0 {
         let pairs_str = structural_pairs
             .iter()
@@ -257,28 +274,45 @@ fn append_disulfide_in_cytosolic_diagnostic(
             String::new()
         };
         format!(
-            "{structural_ss} structural disulfide bridge(s) detected in 3D ({pairs_str}{extra_clause}){inter_clause} under reducing Cytosolic intent; native disulfides will not oxidize in standard E. coli cytoplasm (trxB+/gor+)."
+            "{structural_ss} structural disulfide bridge(s) detected in 3D ({pairs_str}{extra_clause}){inter_clause} under reducing Cytosolic intent; native disulfides will not oxidize in {cyto_env}."
         )
     } else {
         format!(
-            "{interchain_ss_cys} inter-chain covalent disulfide-bonded cysteine(s) detected in 3D co-complex under reducing Cytosolic intent; inter-chain disulfides will not oxidize in standard E. coli cytoplasm (trxB+/gor+)."
+            "{interchain_ss_cys} inter-chain covalent disulfide-bonded cysteine(s) detected in 3D co-complex under reducing Cytosolic intent; inter-chain disulfides will not oxidize in {cyto_env}."
         )
     };
+    let is_ecoli = effective_host.is_ecoli();
     let (remediation, action) = match DisulfideCytosolicActionPolicy::classify(chain, biology) {
         DisulfideCytosolicActionPolicy::SwitchToMembrane => (
-            "Switch compartment intent to Membrane (eukaryotic/oxidizing membrane expression in detergent/nanodisc) rather than reducing E. coli cytoplasm.",
+            if is_ecoli {
+                "Switch compartment intent to Membrane (oxidizing membrane expression in detergent/nanodisc) rather than reducing E. coli cytoplasm."
+            } else {
+                "Switch compartment intent to Membrane (oxidizing eukaryotic membrane expression in detergent/nanodisc) rather than reducing cytoplasm."
+            },
             Some((DiagnosticActionKind::SwitchIntent, "membrane")),
         ),
         DisulfideCytosolicActionPolicy::SuppressActionMembraneOrOmp => (
-            "Express in an oxidizing cytoplasm strain (SHuffle T7 / Origami trxB-/gor- or CyDisCo) or switch compartment intent to Membrane (detergent/liposome refolding or native membrane expression).",
+            if is_ecoli {
+                "Express in an oxidizing cytoplasm strain (SHuffle T7 / Origami trxB-/gor- or CyDisCo) or switch compartment intent to Membrane (detergent/liposome refolding or native membrane expression)."
+            } else {
+                "Switch compartment intent to Membrane (native eukaryotic ER/membrane translocation with detergent/nanodisc solubilization) rather than reducing cytoplasm."
+            },
             None,
         ),
         DisulfideCytosolicActionPolicy::SuppressActionCytosolicAuthority => (
-            "Express in an oxidizing cytoplasm strain (SHuffle T7 / Origami trxB-/gor- or CyDisCo co-expression) to form native cytosolic disulfides without mistargeting this intracellular enzyme to the secretory pathway.",
+            if is_ecoli {
+                "Express in an oxidizing cytoplasm strain (SHuffle T7 / Origami trxB-/gor- or CyDisCo co-expression) to form native cytosolic disulfides without mistargeting this intracellular enzyme to the secretory pathway."
+            } else {
+                "Co-express a cytosolic sulfhydryl oxidase / isomerase system (e.g., CyDisCo) or oxidize purified protein in vitro using a controlled GSH/GSSG redox buffer without mistargeting this intracellular enzyme to the secretory pathway."
+            },
             None,
         ),
         DisulfideCytosolicActionPolicy::SwitchToSecreted => (
-            "Express in an oxidizing cytoplasm strain (SHuffle / Origami trxB-/gor-) or switch compartment intent to Secreted.",
+            if is_ecoli {
+                "Express in an oxidizing cytoplasm strain (SHuffle / Origami trxB-/gor-) or switch compartment intent to Secreted."
+            } else {
+                "Switch compartment intent to Secreted (oxidizing ER lumen with PDI/Ero1 disulfide catalysis) rather than reducing cytoplasm."
+            },
             Some((DiagnosticActionKind::SwitchIntent, "secreted")),
         ),
     };
@@ -300,9 +334,9 @@ fn append_disulfide_in_cytosolic_diagnostic(
 fn format_catalytic_cxxc_note(
     surf: Option<&ChainSurfaceAuditDto>,
     catalytic_cxxc_count: u16,
-    intent: ConstructCompartmentIntent,
+    policy: AuditPolicyContext,
 ) -> String {
-    if intent != ConstructCompartmentIntent::Cytosolic || catalytic_cxxc_count == 0 {
+    if policy.intent != ConstructCompartmentIntent::Cytosolic || catalytic_cxxc_count == 0 {
         return String::new();
     }
     let pairs_preview = surf
@@ -323,8 +357,13 @@ fn format_catalytic_cxxc_note(
     } else {
         format!(" [{pairs_preview}]")
     };
+    let oxidizing_target = if policy.effective_host.is_ecoli() {
+        "periplasm/SHuffle"
+    } else {
+        "oxidizing ER"
+    };
     format!(
-        "; {catalytic_cxxc_count} vicinal catalytic CxxC active-site redox dithiol(s){detail} exempt from cytosolic oxidizing-compartment warning (cycles reversibly in cytosolic redox enzymes without requiring ER/SHuffle)"
+        "; {catalytic_cxxc_count} vicinal catalytic CxxC active-site redox dithiol(s){detail} exempt from cytosolic oxidizing-compartment warning (cycles reversibly in cytosolic redox enzymes without requiring {oxidizing_target})"
     )
 }
 
@@ -468,7 +507,7 @@ fn append_surface_3d_pass_or_multimer_skipped(
     catalytic_cxxc_pairs_count: u16,
     suppressed_exposed_free_cys_count: u16,
     interchain_disulfide_coverage: InterchainDisulfideCoverage,
-    intent: ConstructCompartmentIntent,
+    policy: AuditPolicyContext,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
     let metal_note = if counts.metal_coordinated_cys > 0 {
@@ -502,7 +541,7 @@ fn append_surface_3d_pass_or_multimer_skipped(
         let cxxc_note = format_catalytic_cxxc_note(
             chain.surface_audit.as_ref(),
             catalytic_cxxc_pairs_count,
-            intent,
+            policy,
         );
         out.push(make_chain_pass_diagnostic(
             chain,
@@ -520,11 +559,12 @@ fn append_surface_3d_pass_or_multimer_skipped(
 fn append_chain_3d_surface_diagnostics(
     chain: &ChainViabilityDto,
     surface_cys_eval: &SurfaceCysEval,
-    intent: ConstructCompartmentIntent,
+    policy: AuditPolicyContext,
     biology: ChainBiologyClass,
     post_sp_cys_count: u16,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
+    let intent = policy.intent;
     let SurfaceCysEval::Audited {
         actionable_exposed_free_cys,
         actionable_exposed_free_cys_total_count,
@@ -564,6 +604,7 @@ fn append_chain_3d_surface_diagnostics(
     if *disulfide_in_cytosolic_actionable {
         append_disulfide_in_cytosolic_diagnostic(
             chain,
+            policy.effective_host,
             biology,
             chain.surface_audit.as_ref(),
             structural_ss,
@@ -589,7 +630,7 @@ fn append_chain_3d_surface_diagnostics(
             *catalytic_cxxc_pairs_count,
             *suppressed_exposed_free_cys_count,
             *interchain_disulfide_coverage,
-            intent,
+            policy,
             out,
         );
     }
@@ -639,7 +680,7 @@ pub(crate) enum OrthologComplexContext {
 
 pub(super) struct EvolutionaryDiagnosticsCtx<'a> {
     pub(super) vault_name: Option<&'a str>,
-    pub(super) intent: ConstructCompartmentIntent,
+    pub(super) policy: AuditPolicyContext,
     pub(super) execution_mode: ChainAuditExecutionMode,
     pub(super) ortholog_ctx: OrthologComplexContext,
     pub(super) biology: ChainBiologyClass,
@@ -1325,7 +1366,7 @@ fn chain_warrants_ortholog_rescue(
     ctx: &EvolutionaryDiagnosticsCtx<'_>,
     existing_diags: &[ConstructDiagnosticItemDto],
 ) -> bool {
-    let intent = ctx.intent;
+    let intent = ctx.policy.intent;
     let is_omp = ctx.biology.topology.is_outer_membrane_beta_barrel();
     if intent != ConstructCompartmentIntent::Membrane && (chain.tm_helices > 0 || is_omp) {
         return true;
@@ -1604,25 +1645,43 @@ impl OptOutSkippedCollapseRule {
             && (!self.require_no_span || d.span.is_none())
     }
 
-    fn format_collapsed_message(
-        &self,
-        unique_chains: usize,
-        intent: ConstructCompartmentIntent,
-    ) -> String {
+    fn format_collapsed_message(&self, unique_chains: usize, policy: AuditPolicyContext) -> String {
         match self.code {
             AuditDiagnosticCode::ProssRescueSkipped => format!(
                 "All {unique_chains} unique chains: mutagenic 3D PROSS/SERp rescue variants not requested (opt-in via include_rescue=true / --include-rescue)."
             ),
-            AuditDiagnosticCode::SecretedNglycSkipped => format!(
-                "All {unique_chains} unique chains: expression intent is '{}' (not Secreted/Membrane); eukaryotic ER/Golgi N-linked glycosylation sequon check skipped.",
-                intent.as_str()
-            ),
-            AuditDiagnosticCode::CytosolicExpressionSolubilitySkipped => format!(
-                "All {unique_chains} unique chains: expression intent is '{}' (not Cytosolic); E. coli cell-free Protein-Sol solubility prediction skipped.",
-                intent.as_str()
-            ),
+            AuditDiagnosticCode::SecretedNglycSkipped => {
+                if !policy.effective_host.has_eukaryotic_er_ost()
+                    && policy.intent != ConstructCompartmentIntent::Cytosolic
+                {
+                    format!(
+                        "All {unique_chains} unique chains: expression host is 'E. coli' under '{}' intent; eukaryotic ER/Golgi OST N-linked glycosylation sequon check skipped.",
+                        policy.intent.as_str()
+                    )
+                } else {
+                    format!(
+                        "All {unique_chains} unique chains: expression intent is '{}' (not Secreted/Membrane); eukaryotic ER/Golgi N-linked glycosylation sequon check skipped.",
+                        policy.intent.as_str()
+                    )
+                }
+            }
+            AuditDiagnosticCode::CytosolicExpressionSolubilitySkipped => {
+                if policy.intent == ConstructCompartmentIntent::Cytosolic
+                    && !policy.effective_host.is_ecoli()
+                {
+                    format!(
+                        "All {unique_chains} unique chains: expression host is '{}' (not E. coli); E. coli cell-free Protein-Sol solubility prediction skipped.",
+                        policy.effective_host.display_label()
+                    )
+                } else {
+                    format!(
+                        "All {unique_chains} unique chains: expression intent is '{}' (not Cytosolic); E. coli cell-free Protein-Sol solubility prediction skipped.",
+                        policy.intent.as_str()
+                    )
+                }
+            }
             _ => format!(
-                "All {unique_chains} unique chains: cytosolic Arg/N-end rule (ClpS/UBR) check skipped under Secreted intent."
+                "All {unique_chains} unique chains: cytosolic Arg/N-end rule check skipped under Secreted intent."
             ),
         }
     }
@@ -1635,12 +1694,11 @@ impl OptOutSkippedCollapseRule {
 /// Zero-allocation fast exit on single-chain or single-representative homomer reports. Strictly
 /// gated by report-level opt-out flags so chain-specific abstentions (e.g., `PROSS_RESCUE_SKIPPED`
 /// when `include_rescue == true` due to `NoLinked3d` vs. `ShallowClade`, or
-/// `CYTOSOLIC_EXPRESSION_SOLUBILITY_SKIPPED` under `Cytosolic` due to `< 20 aa`) are never
+/// `CYTOSOLIC_EXPRESSION_SOLUBILITY_SKIPPED` under `Cytosolic × EColi` due to `< 20 aa`) are never
 /// collapsed.
 pub(crate) fn collapse_uniform_opt_out_skipped_diagnostics(
     chains: &[ChainViabilityDto],
-    intent: ConstructCompartmentIntent,
-    include_rescue: bool,
+    policy: AuditPolicyContext,
     diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
     if chains
@@ -1661,28 +1719,26 @@ pub(crate) fn collapse_uniform_opt_out_skipped_diagnostics(
     let rules = [
         OptOutSkippedCollapseRule {
             code: AuditDiagnosticCode::ProssRescueSkipped,
-            enabled: !include_rescue,
+            enabled: !policy.include_rescue,
             category: ConstructDiagnosticCategory::EvolutionaryEpistasis,
             require_no_span: true,
         },
         OptOutSkippedCollapseRule {
             code: AuditDiagnosticCode::SecretedNglycSkipped,
-            enabled: intent == ConstructCompartmentIntent::Cytosolic,
+            enabled: policy.intent == ConstructCompartmentIntent::Cytosolic
+                || !policy.effective_host.has_eukaryotic_er_ost(),
             category: ConstructDiagnosticCategory::ChemicalLiability,
             require_no_span: true,
         },
         OptOutSkippedCollapseRule {
             code: AuditDiagnosticCode::CytosolicExpressionSolubilitySkipped,
-            enabled: matches!(
-                intent,
-                ConstructCompartmentIntent::Secreted | ConstructCompartmentIntent::Membrane
-            ),
+            enabled: !policy.runs_ecoli_protein_sol(),
             category: ConstructDiagnosticCategory::BufferAndIsoelectric,
             require_no_span: true,
         },
         OptOutSkippedCollapseRule {
             code: AuditDiagnosticCode::NDegronSkipped,
-            enabled: intent == ConstructCompartmentIntent::Secreted,
+            enabled: policy.intent == ConstructCompartmentIntent::Secreted,
             category: ConstructDiagnosticCategory::CleavageAndTermini,
             // Real `N_DEGRON_SKIPPED` rows carry per-chain `nterm_span` (`Some(1..=2)`).
             require_no_span: false,
@@ -1707,7 +1763,7 @@ pub(crate) fn collapse_uniform_opt_out_skipped_diagnostics(
             ConstructDiagnosticSeverity::Skipped,
             rule.category,
             rule.code,
-            rule.format_collapsed_message(n, intent),
+            rule.format_collapsed_message(n, policy),
         ));
     }
 }
@@ -1789,7 +1845,12 @@ mod tests {
         let cys_skipped = SurfaceCysEval::Skipped;
         let make_ctx = |intent, biology| EvolutionaryDiagnosticsCtx {
             vault_name: None,
-            intent,
+            policy: AuditPolicyContext::new(
+                intent,
+                pvault_core::biophysics::ExpressionHost::Auto,
+                false,
+                false,
+            ),
             execution_mode: ChainAuditExecutionMode::FullProtein,
             ortholog_ctx: OrthologComplexContext::MonomerOrHomomer,
             biology,

@@ -21,7 +21,9 @@ use super::chain_eval::{
     ComplexStoichiometryKind, CropDecision, DomainCompleteness, FitnessEvalOutcome,
     LinkerEvalOutcome, RescueTrackOutcome, StructuredLiabilityMotif, SurfaceCysEval,
 };
-use super::dto::{ChainViabilityDto, ConstructDiagnosticItemDto, DiagnosticActionKind};
+use super::dto::{
+    AuditPolicyContext, ChainViabilityDto, ConstructDiagnosticItemDto, DiagnosticActionKind,
+};
 use super::surface_and_rescue::{ProssRescueAbstention, SerpRescueAbstention};
 use super::terminal_arch::TerminalArchitecture;
 use complex_buffer::ComplexBufferDirective;
@@ -32,8 +34,7 @@ use one_d_and_topology::{
     append_chain_selenocysteine_diagnostic, append_chain_signal_and_tm_diagnostics,
 };
 use pvault_core::biophysics::{
-    ConstructCompartmentIntent, ConstructDiagnosticCategory, ConstructDiagnosticSeverity,
-    MembraneNTermTopology,
+    ConstructDiagnosticCategory, ConstructDiagnosticSeverity, MembraneNTermTopology,
 };
 use pvault_core::types::{Construct, ConstructPos1, ConstructSpan1, FrameMaskRef};
 use surface_and_evolution::{
@@ -124,7 +125,7 @@ pub(super) struct ChainDiagnosticsInput<'a> {
     pub(super) chain: &'a ChainViabilityDto,
     pub(super) vault_name: Option<&'a str>,
     pub(super) execution_mode: ChainAuditExecutionMode,
-    pub(super) intent: ConstructCompartmentIntent,
+    pub(super) policy: AuditPolicyContext,
     pub(super) stoichiometry: ComplexStoichiometryKind,
     pub(super) ortholog_ctx: OrthologComplexContext,
     pub(super) biology: ChainBiologyClass,
@@ -162,7 +163,7 @@ pub(super) fn build_single_chain_diagnostics_with_pyrrolysine(
 ) -> Vec<ConstructDiagnosticItemDto> {
     let term_arch = TerminalArchitecture::from_chain(
         input.chain,
-        input.intent,
+        input.policy,
         input.execution_mode,
         input.biology.topology,
         input.biology.signal_peptide,
@@ -189,7 +190,7 @@ pub(super) fn build_single_chain_diagnostics_with_pyrrolysine(
     append_chain_linker_diagnostics(input.chain, input.linker_eval, &mut out);
     append_chain_signal_and_tm_diagnostics(
         input.chain,
-        input.intent,
+        input.policy,
         input.biology,
         &term_arch,
         input.crop_decision,
@@ -198,7 +199,7 @@ pub(super) fn build_single_chain_diagnostics_with_pyrrolysine(
     );
     append_chain_disorder_and_gravy_diagnostics(
         input.chain,
-        input.intent,
+        input.policy,
         input.crop_decision,
         input.one_d_ctx,
         input.is_cropped_slice,
@@ -210,7 +211,7 @@ pub(super) fn build_single_chain_diagnostics_with_pyrrolysine(
         &SurfaceAndCysDiagCtx {
             surface_cys_eval: input.surface_cys_eval,
             domain_completeness: input.domain_completeness,
-            intent: input.intent,
+            policy: input.policy,
             biology: input.biology,
             post_sp_cys_count: input.post_sp_cys_count,
             one_d_ctx: input.one_d_ctx,
@@ -221,7 +222,7 @@ pub(super) fn build_single_chain_diagnostics_with_pyrrolysine(
         input.chain,
         &EvolutionaryDiagnosticsCtx {
             vault_name: input.vault_name,
-            intent: input.intent,
+            policy: input.policy,
             execution_mode: input.execution_mode,
             ortholog_ctx: input.ortholog_ctx,
             biology: input.biology,

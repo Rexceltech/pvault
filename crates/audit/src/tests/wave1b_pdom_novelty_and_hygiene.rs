@@ -252,7 +252,12 @@ fn run_wave1b_chain_diags(
         chain,
         vault_name: None,
         execution_mode: ChainAuditExecutionMode::FullProtein,
-        intent,
+        policy: crate::AuditPolicyContext::new(
+            intent,
+            pvault_core::biophysics::ExpressionHost::Auto,
+            false,
+            false,
+        ),
         stoichiometry: crate::chain_eval::ComplexStoichiometryKind::Monomer,
         ortholog_ctx: OrthologComplexContext::MonomerOrHomomer,
         biology,
