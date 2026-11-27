@@ -269,8 +269,8 @@ fn phase_a_alpha2_beta2_bridged_tetramer_pairing_and_cleaved_polyprotein_separat
     let beta = "MDGSGTGSRSGVESLPITFLLPHEKAAKPLDLKLPNLKLRIVAIKILNRRKIKNMEMEEKVRREIKILRLFM";
     // Single-copy bacterial species S1 (TaxID=562) has 1 alpha + 1 beta (NOT 2 of each!).
     let sto = format!(
-        "# STOCKHOLM 1.0\n#=GF ID AlphaFam\n#=GS WP_000100001.1 DE TaxID=562\nWP_000100001.1 {alpha}\n//\n\
-         # STOCKHOLM 1.0\n#=GF ID BetaFam\n#=GS WP_000100002.1 DE TaxID=562\nWP_000100002.1 {beta}\n//\n"
+        "# STOCKHOLM 1.0\n#=GF ID AlphaFam\n#=GS NP_414542.1 DE TaxID=562\nNP_414542.1 {alpha}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID BetaFam\n#=GS NP_414543.1 DE TaxID=562\nNP_414543.1 {beta}\n//\n"
     );
     // Bridged A-C-D-B topology: A at y=0, C at y=5.5, D at y=11.0, B at y=16.5 (A and B do NOT touch directly,
     // yet A-C, C-D, D-B all have >= 10 contacts <= 8.0 Å -> single connected tetramer!).

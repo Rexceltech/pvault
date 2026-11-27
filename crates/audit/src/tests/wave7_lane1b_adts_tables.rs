@@ -466,11 +466,11 @@ fn lane1b_req4_single_source_ndegron_prose_eliminates_p1_pro_and_hrv3c_contradic
         .iter()
         .find(|d| d.code == AuditDiagnosticCode::NDegronHalfLifeRisk)
         .expect("P*50 under Mammalian must emit N_DEGRON_HALF_LIFE_RISK");
-    assert!(nd_p50.message.contains("ENLYFQ|GS") && nd_p50.message.contains("Met-Ala-Ala"));
+    assert!(nd_p50.message.contains("ENLYFQ|SA") && nd_p50.message.contains("Met-Ala-Ala"));
     assert!(!nd_p50.message.contains("use TEV/HRV-3C"));
     assert!(check_report_coherence(&wrap_mam(ch_p50.clone(), diags_p50)).is_empty());
 
-    // 2. Cleaved P1'=Pro under Mammalian: requires 2-aa Gly-Ser spacer, never 1-aa G/S/A spacer
+    // 2. Cleaved P1'=Pro under Mammalian: requires 2-aa Ser-Ala spacer, never 1-aa G/S/A spacer
     let pro_cargo = parse_residues("PDEKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDQLS");
     let mut ch_cpro = make_minimal_chain_dto(&pro_cargo);
     ch_cpro.protein_sol_score = None;
@@ -483,7 +483,7 @@ fn lane1b_req4_single_source_ndegron_prose_eliminates_p1_pro_and_hrv3c_contradic
         .find(|d| d.code == AuditDiagnosticCode::NDegronHalfLifeRisk)
         .expect("Cleaved P1'=Pro under Mammalian must emit N_DEGRON_HALF_LIFE_RISK");
     let rem_cpro = nd_cpro.remediation.as_deref().unwrap_or("");
-    assert!(rem_cpro.contains("2-aa Gly-Ser spacer") && rem_cpro.contains("ENLYFQ|GS"));
+    assert!(rem_cpro.contains("2-aa Ser-Ala spacer") && rem_cpro.contains("ENLYFQ|SA"));
     assert!(!rem_cpro.contains("Insert a stabilizing Gly, Ser, or Ala spacer"));
     assert!(check_report_coherence(&wrap_mam(ch_cpro, diags_cpro)).is_empty());
 
