@@ -112,6 +112,20 @@ pub fn clean_nucleotide_bases(raw: &str, max_bases: usize) -> (Vec<u8>, bool, bo
     (out, had_non_iupac, saw_canonical)
 }
 
+/// Normalizes a translated coding-strand byte slice to uppercase DNA (`U/u -> T`) so
+/// `DnaTranslationMetadataDto::original_cds_dna` holds unconditionally for direct callers
+/// (`INV-DNA-CASE-RNA-NORM-4`).
+fn normalize_cds_slice_to_string(slice: &[u8]) -> Option<String> {
+    let bytes: Vec<u8> = slice
+        .iter()
+        .map(|&b| {
+            let up = b.to_ascii_uppercase();
+            if up == b'U' { b'T' } else { up }
+        })
+        .collect();
+    String::from_utf8(bytes).ok()
+}
+
 /// Computes the uppercase reverse complement of a cleaned DNA byte slice.
 #[must_use]
 pub fn reverse_complement_bytes(dna: &[u8]) -> Vec<u8> {
@@ -252,7 +266,7 @@ pub fn translate_longest_orf(dna: &[u8], table: DnaTranslTable) -> Option<Transl
             u32::try_from(winner.start_offset0 + cds_bp_len).unwrap_or(u32::MAX),
         )
     };
-    let original_cds_dna = String::from_utf8(cds_slice.to_vec()).ok();
+    let original_cds_dna = normalize_cds_slice_to_string(cds_slice);
 
     Some(TranslatedDnaOrf {
         residues,
@@ -321,7 +335,7 @@ pub fn translate_frame1(dna: &[u8], table: DnaTranslTable) -> Option<TranslatedD
     }
 
     let end_bp1 = u32::try_from(effective_codons * 3).unwrap_or(u32::MAX);
-    let original_cds_dna = String::from_utf8(cds_bytes).ok();
+    let original_cds_dna = normalize_cds_slice_to_string(&cds_bytes);
 
     Some(TranslatedDnaOrf {
         residues,

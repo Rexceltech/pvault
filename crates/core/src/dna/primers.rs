@@ -7,6 +7,7 @@
 use super::orf::reverse_complement_bytes;
 use super::transl_tables::{BASE_ENC_LUT, complement_base_code, encode_base};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
 /// Minimum annealing primer length (`18 bp`).
 pub const MIN_PRIMER_LEN: usize = 18;
@@ -227,7 +228,8 @@ pub fn santalucia_1998_tm_c(seq: &[u8], na_molar: f64, primer_conc_molar: f64) -
     // SantaLucia (1998) Eq. 6 monovalent cation entropy correction.
     let ds_salt = ds_cal + 0.368 * ((n - 1) as f64) * na_molar.ln();
     let denom = ds_salt + GAS_CONSTANT_CAL * (primer_conc_molar / x_denom).ln();
-    if denom.abs() < 1e-9 || !denom.is_finite() {
+    // Enforce physical thermodynamic sign bounds (dH < 0, dS_eff < 0 => T_m > 0 K).
+    if dh_kcal >= 0.0 || !dh_kcal.is_finite() || denom >= -1e-9 || !denom.is_finite() {
         return None;
     }
     let tm = (1000.0 * dh_kcal) / denom - 273.15;
@@ -374,8 +376,26 @@ fn select_best_annealing_primer(
     })
 }
 
+/// Normalizes input nucleotide bytes to uppercase DNA (`a/c/g/t -> A/C/G/T`, `U/u -> T`) with
+/// a zero-allocation fast path when already uppercase without `U` (`INV-DNA-CASE-RNA-NORM-4`).
+fn normalize_template_dna_upper(raw: &[u8]) -> Cow<'_, [u8]> {
+    if raw.iter().any(|&b| b.is_ascii_lowercase() || b == b'U') {
+        Cow::Owned(
+            raw.iter()
+                .map(|&b| {
+                    let up = b.to_ascii_uppercase();
+                    if up == b'U' { b'T' } else { up }
+                })
+                .collect(),
+        )
+    } else {
+        Cow::Borrowed(raw)
+    }
+}
+
 /// Designs deterministic forward & reverse PCR cloning primers (`18..=30 bp`, `Tm ~ 60 °C`) for
-/// `dna` (`A/C/G/T`) with optional Golden Gate or custom Gibson 5' overhangs.
+/// `dna` (`A/C/G/T`, case-insensitive, RNA `U` normalized to `T`) with optional Golden Gate or
+/// custom Gibson 5' overhangs.
 ///
 /// Returns `(None, None)` cleanly when `dna.len() < 18` (`MIN_PRIMER_LEN`).
 ///
@@ -387,8 +407,9 @@ pub fn design_cloning_primers(
     custom_fwd_overhang: Option<&str>,
     custom_rev_overhang: Option<&str>,
 ) -> Result<(Option<CloningPrimerDto>, Option<CloningPrimerDto>), String> {
-    let bytes = dna.as_bytes();
-    let starts_with_atg = bytes.len() >= 3 && bytes[..3].eq_ignore_ascii_case(b"ATG");
+    let norm = normalize_template_dna_upper(dna.as_bytes());
+    let bytes = norm.as_ref();
+    let starts_with_atg = bytes.len() >= 3 && &bytes[..3] == b"ATG";
     let (fwd_oh, rev_oh) = resolve_overhangs(
         preset,
         starts_with_atg,

@@ -326,3 +326,139 @@ fn i32_long_kernels_exact_parity_at_1025_2048_3144_4096_and_16384_no_overflow() 
     assert!(StripedProfileI32::try_new(&[[0i8; Residue::COUNT]], &[0], &[(-2_000, -1)]).is_none());
     assert!(StripedProfileI32::try_new(&[[0i8; Residue::COUNT]], &[0], &[(1, -1)]).is_none());
 }
+
+#[test]
+fn i32_long_zero_gap_lazy_f_wraparound_and_dirty_tail_padding_isolation() {
+    let mut v_h = Vec::new();
+    let mut v_e = Vec::new();
+    // 1. All-zero (0, 0) gap penalties across all rows force maximal lazy-F multi-lane propagation
+    for &c_len in &[1usize, 7, 8, 9, 15, 16, 17, 65] {
+        let centroid: Vec<Residue> = (0..c_len)
+            .map(|i| Residue::ALL[(i * 11 + 5) % Residue::COUNT])
+            .collect();
+        for &q_len in &[1usize, 7, 8, 9, 15, 16, 17, 65, 257] {
+            let mut raw_rows = Vec::with_capacity(q_len);
+            let mut row_major = Vec::with_capacity(q_len);
+            for q in 0..q_len {
+                let mut scores = [0i8; Residue::COUNT];
+                for (aa, slot) in scores.iter_mut().enumerate() {
+                    *slot = i8::try_from((q * 7 + aa * 13) % 23).unwrap_or(0) - 11;
+                }
+                raw_rows.push(scores);
+                row_major.push(PrecomputedSimdRowI16::try_from_row(&scores, 0, 0, 0).expect("row"));
+            }
+            let col_gaps = vec![(0i32, 0i32); q_len];
+            let ref_score = step_row_by_row_scalar_reference(&raw_rows, &[], &col_gaps, &centroid);
+
+            // 2. Pre-poison tail padding slots `c_len+1..c_len+9` with i32::MAX / i32::MIN to prove
+            //    inactive SIMD tail lanes can never leak leftward into `h_row[c_len]`.
+            let mut h_sm = vec![0i32; c_len + 9];
+            h_sm[c_len] = NEG_INF_I32;
+            for (k, slot) in h_sm[c_len + 1..].iter_mut().enumerate() {
+                *slot = if k % 2 == 0 { i32::MAX } else { i32::MIN };
+            }
+            let mut f_sm = vec![NEG_INF_I32; c_len + 9];
+            for (k, slot) in f_sm[c_len + 1..].iter_mut().enumerate() {
+                *slot = if k % 2 == 0 { i32::MIN } else { i32::MAX };
+            }
+            let mat_simd =
+                score_uniform_i32_matrix_simd(&row_major, &centroid, &mut h_sm, &mut f_sm);
+            assert_eq!(
+                mat_simd, ref_score,
+                "zero-gap/dirty-tail matrix_simd mismatch at ({q_len}, {c_len})"
+            );
+
+            let profile = StripedProfileI32::try_new(&raw_rows, &[], &col_gaps)
+                .expect("zero-gap striped profile");
+            let st_scalar = score_striped_i32_scalar(&profile, &centroid, &mut v_h, &mut v_e);
+            let st_simd = score_striped_i32_simd(&profile, &centroid, &mut v_h, &mut v_e);
+            assert_eq!(
+                st_scalar, ref_score,
+                "zero-gap striped_scalar ({q_len}, {c_len})"
+            );
+            assert_eq!(
+                st_simd, ref_score,
+                "zero-gap striped_simd ({q_len}, {c_len})"
+            );
+        }
+    }
+}
+
+#[test]
+fn i32_long_extreme_i8_scores_max_gaps_and_5000aa_parity() {
+    let mut v_h = Vec::new();
+    let mut v_e = Vec::new();
+
+    // Extreme substitution matrix (`i8::MIN = -128` / `i8::MAX = +127`) with maximum allowed gap
+    // magnitude `(-1024, -1024)` across degenerate tails and long lengths (including 2,049 aa).
+    for &(q_len, c_len) in &[
+        (1usize, 1usize),
+        (7, 9),
+        (8, 16),
+        (15, 17),
+        (1_025, 1_025),
+        (2_049, 2_049),
+    ] {
+        let centroid: Vec<Residue> = (0..c_len)
+            .map(|i| Residue::ALL[(i * 19 + 7) % Residue::COUNT])
+            .collect();
+        let mut raw_rows = Vec::with_capacity(q_len);
+        let mut row_major = Vec::with_capacity(q_len);
+        for q in 0..q_len {
+            let mut scores = [-128i8; Residue::COUNT];
+            scores[q % Residue::COUNT] = 127i8;
+            raw_rows.push(scores);
+            row_major.push(
+                PrecomputedSimdRowI16::try_from_row(&scores, 0, -1_024, -1_024).expect("extreme"),
+            );
+        }
+        let col_gaps = vec![(-1_024i32, -1_024i32); q_len];
+        let ref_score = step_row_by_row_scalar_reference(&raw_rows, &[], &col_gaps, &centroid);
+
+        let mut h_sm = vec![0i32; c_len + 9];
+        h_sm[c_len] = NEG_INF_I32;
+        let mut f_sm = vec![NEG_INF_I32; c_len + 9];
+        let mat_simd = score_uniform_i32_matrix_simd(&row_major, &centroid, &mut h_sm, &mut f_sm);
+        assert_eq!(
+            mat_simd, ref_score,
+            "extreme matrix_simd mismatch at ({q_len}, {c_len})"
+        );
+
+        let profile =
+            StripedProfileI32::try_new(&raw_rows, &[], &col_gaps).expect("extreme striped profile");
+        let st_simd = score_striped_i32_simd(&profile, &centroid, &mut v_h, &mut v_e);
+        assert_eq!(
+            st_simd, ref_score,
+            "extreme striped_simd mismatch at ({q_len}, {c_len})"
+        );
+    }
+
+    // 5,000 aa long-sequence bit-exact parity across scalar, matrix SIMD, and striped SIMD
+    let query_5k: Vec<Residue> = (0..5_000)
+        .map(|i| Residue::ALL[(i * 17 + 3) % 20])
+        .collect();
+    let mut cent_5k: Vec<Residue> = (0..5_000)
+        .map(|i| Residue::ALL[(i * 29 + 11) % 20])
+        .collect();
+    cent_5k[1_200..1_700].copy_from_slice(&query_5k[1_200..1_700]);
+    let raw_5k: Vec<[i8; Residue::COUNT]> = query_5k
+        .iter()
+        .map(|&r| crate::blosum::BLOSUM62_SCORES[r.as_usize()])
+        .collect();
+    let gaps_5k = vec![(-11i32, -1i32); 5_000];
+    let rows_5k: Vec<PrecomputedSimdRowI16> = raw_5k
+        .iter()
+        .map(|r| PrecomputedSimdRowI16::try_from_row(r, 0, -11, -1).expect("blosum row"))
+        .collect();
+
+    let ref_5k = step_row_by_row_scalar_reference(&raw_5k, &[], &gaps_5k, &cent_5k);
+    let mut h_5k = vec![0i32; 5_000 + 9];
+    h_5k[5_000] = NEG_INF_I32;
+    let mut f_5k = vec![NEG_INF_I32; 5_000 + 9];
+    let mat_5k = score_uniform_i32_matrix_simd(&rows_5k, &cent_5k, &mut h_5k, &mut f_5k);
+    let prof_5k =
+        StripedProfileI32::try_new_uniform_blosum62(&query_5k, &[], -11, -1).expect("5k profile");
+    let st_5k = score_striped_i32_simd(&prof_5k, &cent_5k, &mut v_h, &mut v_e);
+    assert_eq!(mat_5k, ref_5k);
+    assert_eq!(st_5k, ref_5k);
+}
