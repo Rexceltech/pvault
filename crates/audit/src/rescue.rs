@@ -670,7 +670,15 @@ fn classify_crop_tm_topology(crop: &SolubleCoreCropDto) -> crate::chain_eval::Ch
             .count(),
     )
     .unwrap_or(u8::MAX);
-    crate::chain_eval::ChainTopologyClass::classify(tm_count, false, &[])
+    crate::chain_eval::ChainTopologyClass::classify(
+        &crate::chain_eval::biology::ChainTopologyClassifyInput {
+            tm_helices: tm_count,
+            coiled_coils: 0,
+            residues: &[],
+            has_omp_beta_barrel_pdom: false,
+            compartment_hints: &[],
+        },
+    )
 }
 
 /// Stack-allocated lockstep colloidal charge guard enforcing Bjellqvist pH 7.40 stability

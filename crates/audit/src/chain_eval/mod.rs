@@ -10,6 +10,11 @@ mod motifs;
 pub(crate) mod mpnn;
 pub(crate) mod outcomes;
 mod spine;
+#[cfg(test)]
+pub(crate) use self::spine::{
+    Tm3dChainEvalCache, TmSpan3dEnvironment, apply_3d_tm_corroboration_and_globular_filter,
+    classify_tm_helix_3d_slab_evidence,
+};
 
 pub(crate) use self::biology::{
     ChainBiologyClass, ChainCopyStoichiometry, ChainTopologyClass, IgBiologyClass,
@@ -1850,11 +1855,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             push_outer_membrane_hint_if_absent(&mut assembly.annotations.compartment_hints);
         }
         let biology = ChainBiologyClass {
-            topology: ChainTopologyClass::classify(
-                assembly.bio.tm_helices,
-                pdom_summary.has_outer_membrane_beta_barrel(),
-                &assembly.annotations.compartment_hints,
-            ),
+            topology: ChainTopologyClass::classify(&biology::ChainTopologyClassifyInput {
+                tm_helices: assembly.bio.tm_helices,
+                coiled_coils: assembly.bio.coiled_coils,
+                residues: &input.chain.residues,
+                has_omp_beta_barrel_pdom: pdom_summary.has_outer_membrane_beta_barrel(),
+                compartment_hints: &assembly.annotations.compartment_hints,
+            }),
             signal_peptide: assembly.resolved_sp,
             ig_class,
         };
@@ -2540,13 +2547,15 @@ fn build_chain_evo_crop_3d_context(
         annotations.matched_accession.as_deref(),
     ];
     ChainEvoCrop3dContext {
-        topology_class: ChainTopologyClass::classify(
-            bio.tm_helices,
-            pre_domak_pdom
+        topology_class: ChainTopologyClass::classify(&biology::ChainTopologyClassifyInput {
+            tm_helices: bio.tm_helices,
+            coiled_coils: bio.coiled_coils,
+            residues: &input.chain.residues,
+            has_omp_beta_barrel_pdom: pre_domak_pdom
                 .family_summary
                 .has_outer_membrane_beta_barrel(),
-            &annotations.compartment_hints,
-        ),
+            compartment_hints: &annotations.compartment_hints,
+        }),
         raw_membrane_n_term_topology,
         has_signal_peptide: resolved_sp.is_active(),
         ig_class: classify_ig_biology_class(&IgClassifyInput {
@@ -2572,13 +2581,16 @@ fn refresh_evo_crop_3d_ctx_from_pdom(
         annotations.family_name.as_deref(),
         annotations.matched_accession.as_deref(),
     ];
-    crop_3d_ctx.topology_class = ChainTopologyClass::classify(
-        bio.tm_helices,
-        pre_domak_pdom
-            .family_summary
-            .has_outer_membrane_beta_barrel(),
-        &annotations.compartment_hints,
-    );
+    crop_3d_ctx.topology_class =
+        ChainTopologyClass::classify(&biology::ChainTopologyClassifyInput {
+            tm_helices: bio.tm_helices,
+            coiled_coils: bio.coiled_coils,
+            residues: &input.chain.residues,
+            has_omp_beta_barrel_pdom: pre_domak_pdom
+                .family_summary
+                .has_outer_membrane_beta_barrel(),
+            compartment_hints: &annotations.compartment_hints,
+        });
     crop_3d_ctx.ig_class = classify_ig_biology_class(&IgClassifyInput {
         pdom_summary: pre_domak_pdom.family_summary,
         domains: &[],
