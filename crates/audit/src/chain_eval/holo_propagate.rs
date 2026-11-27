@@ -3265,6 +3265,7 @@ pub(crate) enum CanonicalCofactorGroup {
     Pqq = 21,
     Tetrahydrobiopterin = 22,
     Phosphopantetheine = 23,
+    Nickel = 24,
 }
 
 const _: () = assert!(core::mem::size_of::<CanonicalCofactorGroup>() == 1);
@@ -3368,6 +3369,12 @@ pub(crate) fn canonical_cofactor_chemical_group(
         Some(CanonicalCofactorGroup::Calcium)
     } else if lower.contains("co2+") || lower.contains("cobalt") {
         Some(CanonicalCofactorGroup::Cobalt)
+    } else if lower.contains("ni2+")
+        || lower.contains("ni(2+)")
+        || lower.contains("nickel")
+        || lower.contains("coenzyme f430")
+    {
+        Some(CanonicalCofactorGroup::Nickel)
     } else if lower.contains("flavin") || lower == "fad" || lower == "fmn" {
         Some(CanonicalCofactorGroup::Flavin)
     } else if lower.contains("plp") || lower.contains("pyridoxal") {

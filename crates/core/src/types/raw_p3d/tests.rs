@@ -682,6 +682,23 @@ fn test_cofactor_class_four_way_totality_and_hints() {
         CofactorClass::ReversibleCatalyticSubstrate
     );
     assert_eq!(
+        classify_cofactor_hint("Ni2+"),
+        CofactorClass::ProstheticMetalOrRedox
+    );
+    assert_eq!(
+        classify_cofactor_hint("Ni2+ (Coenzyme F430)"),
+        CofactorClass::ProstheticMetalOrRedox
+    );
+    // Raw crystallographic IMAC artifact CCD `NI` and unrelated substrings must NOT match Ni2+
+    assert_eq!(
+        classify_cofactor_hint("NI"),
+        CofactorClass::SmallMoleculeLigandOrInhibitor
+    );
+    assert_eq!(
+        classify_cofactor_hint("nicotinamide"),
+        CofactorClass::SmallMoleculeLigandOrInhibitor
+    );
+    assert_eq!(
         classify_cofactor_hint("VDO"),
         CofactorClass::SmallMoleculeLigandOrInhibitor
     );
@@ -760,6 +777,14 @@ fn wave1b_polymer_terminal_caps_and_pfam_family_helpers() {
     assert!(is_pfam_cytochrome_c_family("CL0022"));
     assert!(is_pfam_cytochrome_c_family("PF00034.23"));
     assert!(!is_pfam_cytochrome_c_family("PF01030"));
+
+    assert!(is_pfam_physiological_ni_family("PF00449"));
+    assert!(is_pfam_physiological_ni_family("PF00449.26"));
+    assert!(is_pfam_physiological_ni_family("Urease_alpha"));
+    assert!(is_pfam_physiological_ni_family("HoxH"));
+    assert!(!is_pfam_physiological_ni_family("PF00903"));
+    assert!(!is_pfam_physiological_ni_family("PF01979"));
+    assert!(!is_pfam_physiological_ni_family("PF01402"));
 }
 
 #[repr(C, align(64))]
