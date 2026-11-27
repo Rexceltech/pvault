@@ -2737,7 +2737,7 @@ struct PlmBuiltCsrs {
 
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "K <= 256 implies 1 + total_feats <= 5377 < u16::MAX, m_unique <= 65535 fits in u16, and m_unique * k fits in u32"
+    reason = "Caller PlmFeatureTable::build enforces 1 <= k <= MAX_POTTS_ACTIVE_COLS (256) and 1 <= m_unique <= u16::MAX (65535), so 1 + total_feats <= 5377 < u16::MAX, r fits in u16, and m_unique * k <= 16_776_960 < u32::MAX"
 )]
 fn build_plm_csrs(
     msa: &WeightedUniqueActiveMsa,
@@ -2793,10 +2793,18 @@ fn build_plm_csrs(
 impl PlmFeatureTable {
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "K <= 256 implies total_feats <= 5376 < u16::MAX and classes <= 21 fit in u8"
+        reason = "Enforces 1 <= k <= MAX_POTTS_ACTIVE_COLS (256) and 1 <= m_unique <= u16::MAX (65535), so total_feats <= 5376 < u16::MAX and classes <= 21 fit in u8"
     )]
-    fn build(msa: &WeightedUniqueActiveMsa, k: usize) -> Self {
+    fn build(msa: &WeightedUniqueActiveMsa, k: usize) -> Option<Self> {
         let m_unique = msa.m_unique;
+        if k == 0
+            || k > MAX_POTTS_ACTIVE_COLS
+            || m_unique == 0
+            || m_unique > usize::from(u16::MAX)
+            || msa.unique_rows.len() < m_unique.saturating_mul(k)
+        {
+            return None;
+        }
         let mut col_feat_offsets = Vec::with_capacity(k + 1);
         let mut state_to_class = vec![0u8; k * POTTS_ALPHABET_Q];
         let mut col_classes = Vec::with_capacity(k);
@@ -2844,7 +2852,7 @@ impl PlmFeatureTable {
 
         let csrs = build_plm_csrs(msa, k, next_feat, &state_to_class, &state_to_feat);
 
-        Self {
+        Some(Self {
             k,
             m_unique,
             total_feats: next_feat,
@@ -2858,7 +2866,7 @@ impl PlmFeatureTable {
             feat_offsets: csrs.feat_offsets,
             feat_rows: csrs.feat_rows,
             row_targets: csrs.row_targets,
-        }
+        })
     }
 }
 
@@ -4341,7 +4349,7 @@ fn symmetrize_and_gauge_plm_solution(
     reason = "Active column count K <= 256 fits losslessly in f64"
 )]
 fn solve_asymmetric_plmdca(msa: &WeightedUniqueActiveMsa, k: usize) -> Option<RawPottsSolution> {
-    let table = PlmFeatureTable::build(msa, k);
+    let table = PlmFeatureTable::build(msa, k)?;
     let lambda_h = PLMDCA_LAMBDA_H;
     let lambda_j = PLMDCA_LAMBDA_J_PER_COL * ((k.saturating_sub(1)) as f64);
     let site_sols = solve_plm_sites_bounded_parallel(&table, &msa.raw_weights, lambda_h, lambda_j)?;
@@ -5506,5 +5514,25 @@ mod potts_unit_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_plm_feature_table_fails_closed_above_u16_max_unique_rows() {
+        let oversized_rows = usize::from(u16::MAX) + 1;
+        let k = 2usize;
+        let msa = WeightedUniqueActiveMsa {
+            unique_rows: vec![0u8; oversized_rows * k],
+            norm_weights: vec![1.0f64 / 65_536.0; oversized_rows],
+            raw_weights: vec![1.0f64; oversized_rows],
+            m_unique: oversized_rows,
+        };
+        assert!(
+            PlmFeatureTable::build(&msa, k).is_none(),
+            "PlmFeatureTable::build must fail closed when m_unique > u16::MAX instead of wrapping u16 row indices"
+        );
+        assert!(
+            solve_asymmetric_plmdca(&msa, k).is_none(),
+            "solve_asymmetric_plmdca must fail closed cleanly on oversized unique-row MSAs"
+        );
     }
 }
