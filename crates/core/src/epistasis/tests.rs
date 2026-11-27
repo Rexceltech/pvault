@@ -3581,6 +3581,7 @@ fn rm145_wave2_r1_partial_3d_batch_preserves_unmodeled_pairwise_residual() {
             ADAPTIVE_FUSION_NEFF_HALF_SAT * neutral_b / (1.0 - neutral_b),
             1.0,
         ),
+        gemme_w_epi: 0.0,
     };
     let mpnn_ctx = BatchMpnnContext {
         col_to_mpnn_atom: &col_to_atom,
@@ -3768,6 +3769,7 @@ fn rw3_batch_kras_panel_msa_and_msa_plus_mpnn_invariants() {
                 mapped_positions: table.centroid_residues.len(),
                 total_aligned_positions: table.centroid_residues.len(),
                 msa_context: MsaFusionContext::new_sanitized(table.effective_neff, 1.0),
+                gemme_w_epi: 0.0,
             },
             atom_reliability: None,
         });
@@ -4880,6 +4882,7 @@ fn build_a3_test_scale(eff_neff: f32, wt_id_frac: f32, sigma_mpnn: f32) -> MpnnE
         mapped_positions: 100,
         total_aligned_positions: 100,
         msa_context: MsaFusionContext::new_sanitized(eff_neff, wt_id_frac),
+        gemme_w_epi: 0.0,
     }
 }
 
@@ -5458,5 +5461,133 @@ fn a3_dms_coupled_double_opposite_sign_matches_single_sum() {
         (dbl.delta_log_odds - expected_sum).abs() < 1e-5,
         "Coupled double single-site baseline must match sum of DMS singles under opposite-sign (indep, epi): dbl={}, expected={expected_sum}",
         dbl.delta_log_odds
+    );
+}
+
+#[test]
+fn crit06_pred_indep_renormalization_conserves_weights_and_preserves_pred_total() {
+    let base_scale = build_a3_test_scale(200.0, 0.95, 1.5);
+    let site = Some(SiteFusionReliability {
+        hse_up: 14,
+        confidence: SiteStructuralConfidence::ExperimentalOrdered,
+        membrane: SiteMembraneContext::Soluble,
+        circular_variance: OptionalUnitQ8::from_unit_f32(0.80),
+        patch_conservation: OptionalUnitQ8::from_unit_f32(0.70),
+    });
+
+    // Test both symmetric (ddg <= 0) and A3 asymmetric (ddg > 0) across w_epi in {0.0, 0.25, 0.50}
+    for &w_epi in &[0.0_f32, 0.25, 0.50] {
+        let scale = base_scale.with_gemme_w_epi(w_epi);
+        for &(ddg, col_cons, scaled_indep, qnorm_epi) in &[
+            (-1.2_f32, 0.0_f32, -2.0_f32, -1.6_f32),
+            (-0.8_f32, 0.85_f32, -2.5_f32, -1.5_f32),
+            (1.4_f32, 0.90_f32, -2.2_f32, -1.8_f32),
+            (0.9_f32, 0.10_f32, 0.6_f32, -0.4_f32),
+        ] {
+            let msa_indep = (1.0 - w_epi) * scaled_indep;
+            let msa_epi = w_epi * qnorm_epi;
+
+            let (ci_full, ce_full) =
+                scale.combine_single_site(msa_indep, msa_epi, Some(ddg), site, col_cons);
+            let pred_total = ci_full + ce_full;
+
+            // pred_total must be bit-identical regardless of gemme_w_epi metadata
+            let (ci_ref, ce_ref) =
+                base_scale.combine_single_site(msa_indep, msa_epi, Some(ddg), site, col_cons);
+            assert_eq!(
+                pred_total.to_bits(),
+                (ci_ref + ce_ref).to_bits(),
+                "pred_total must remain bit-identical across gemme_w_epi={w_epi}"
+            );
+
+            // Check unconfounded ablated score weight conservation (using unit probes at rsalor=1,
+            // i.e. site = None where rsalor_rho == 1.0 -> weights on (scaled_indep, qnorm_epi, alpha*ddg_eff) sum to 1.0)
+            let ablated =
+                scale.combine_single_site_indep_ablation(msa_indep, Some(ddg), None, col_cons);
+            let base_none = scale.site_fusion_baseline(None, col_cons);
+            let terms_none =
+                scale.asymmetric_terms_from_baseline(base_none, scaled_indep, 0.0, ddg);
+            let w_msa_ablated = terms_none.msa_eff_indep;
+            let w_mpnn_ablated = terms_none.w_eff;
+            assert!(
+                ((terms_none.msa_eff_rebal + w_mpnn_ablated) - 1.0).abs() < 1e-6,
+                "Rebalanced ablated weights must sum to 1.0: got {} + {} = {}",
+                terms_none.msa_eff_rebal,
+                w_mpnn_ablated,
+                terms_none.msa_eff_rebal + w_mpnn_ablated
+            );
+            if ddg <= 0.0 || scaled_indep < 0.0 {
+                assert!(
+                    ((w_msa_ablated + w_mpnn_ablated) - 1.0).abs() < 1e-6,
+                    "Ablated weights must sum to 1.0: got {} + {} = {}",
+                    w_msa_ablated,
+                    w_mpnn_ablated,
+                    w_msa_ablated + w_mpnn_ablated
+                );
+            }
+            let expected_ablated =
+                w_msa_ablated * scaled_indep + w_mpnn_ablated * (scale.alpha * terms_none.ddg_eff);
+            assert!(
+                (ablated - expected_ablated).abs() < 1e-5,
+                "Ablated score must match exact renormalized weight combination (w_epi={w_epi}): got {ablated}, expected {expected_ablated}"
+            );
+
+            // Full-model effective weights on (scaled_indep, qnorm_epi, alpha*ddg_eff) also sum to 1.0
+            let full_none =
+                scale.combine_single_site(msa_indep, msa_epi, Some(ddg), None, col_cons);
+            let terms_full =
+                scale.asymmetric_terms_from_baseline(base_none, msa_indep, msa_epi, ddg);
+            if msa_indep < 0.0 && msa_epi < 0.0 {
+                let w_full_sum = terms_full.msa_eff_indep * (1.0 - w_epi)
+                    + terms_full.msa_eff_epi * w_epi
+                    + terms_full.w_eff;
+                assert!(
+                    (w_full_sum - 1.0).abs() < 1e-6,
+                    "Full-model weights must sum to 1.0: got {w_full_sum}"
+                );
+            }
+            if w_epi == 0.0 {
+                assert!(
+                    (ablated - (full_none.0 + full_none.1)).abs() < 1e-6,
+                    "At w_epi=0, ablated must equal full total"
+                );
+            }
+        }
+    }
+
+    // Verify estimate_table_gemme_w_epi returns 0.0 on IndependentDirichlet and recovers ~w_epi on GEMME
+}
+
+#[test]
+fn crit06_estimate_table_gemme_w_epi_recovers_mixing_weight() {
+    let centroid: Vec<Residue> = "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY"
+        .bytes()
+        .filter_map(Residue::from_ascii)
+        .collect();
+    let mut indep_table = build_cropped_dms_test_table(&centroid);
+    indep_table.dms_delta_e_epistatic.clear();
+    assert_eq!(estimate_table_gemme_w_epi(&indep_table), 0.0);
+
+    let mut gemme_table = indep_table.clone();
+    let n_cols = gemme_table.centroid_residues.len();
+    gemme_table.dms_delta_e = vec![[0.0; 20]; n_cols];
+    gemme_table.dms_delta_e_epistatic = vec![[0.0; 20]; n_cols];
+    for c in 0..n_cols {
+        let wt_aa = gemme_table.centroid_residues[c];
+        for a in 0..20 {
+            if a == wt_aa.as_usize() {
+                continue;
+            }
+            let base = -2.0 - ((c + a) % 5) as f32 * 0.4;
+            let indep_part = 0.65 * base;
+            let epi_part = 0.35 * base;
+            gemme_table.dms_delta_e[c][a] = indep_part + epi_part;
+            gemme_table.dms_delta_e_epistatic[c][a] = epi_part;
+        }
+    }
+    let est_w = estimate_table_gemme_w_epi(&gemme_table);
+    assert!(
+        (est_w - 0.35).abs() < 1e-5,
+        "Expected exact recovery w_epi=0.35, got {est_w}"
     );
 }

@@ -716,8 +716,8 @@ const A3_SIGMA_MPNN_MIN_NATS: f32 = 1e-3;
 const A3_SIGMA_MPNN_MAX_NATS: f32 = 1e6;
 
 /// Confidence-weighted Notin et al. (2023) scale-equalizing ratio $\alpha = \sigma_{\text{MSA}} / \sigma_{\text{MPNN}}$
-/// paired with chain-level [`MsaFusionContext`] (`INV-MPNN-WAVE2-ENSEMBLE-MATH-4`,
-/// `INV-DMS-ADAPTIVE-MSA-MPNN-1`).
+/// paired with chain-level [`MsaFusionContext`] and table-level GEMME epistatic blend weight
+/// `gemme_w_epi` (`INV-MPNN-WAVE2-ENSEMBLE-MATH-4`, `INV-DMS-ADAPTIVE-MSA-MPNN-1`).
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct MpnnEnsembleScale {
     pub sigma_msa: f64,
@@ -727,6 +727,62 @@ pub struct MpnnEnsembleScale {
     pub mapped_positions: usize,
     pub total_aligned_positions: usize,
     pub msa_context: MsaFusionContext,
+    /// Table-level GEMME epistatic blend weight $w_{\text{epi}} \in [0.0, 0.50]$ (`0.0` under
+    /// `IndependentDirichlet`), used to unconfound independent+MPNN epistasis ablations by
+    /// rescaling the independent MSA term by $1 / (1 - w_{\text{epi}})$.
+    pub gemme_w_epi: f32,
+}
+
+/// Cohesive stack-`Copy` single-pass output of [`MpnnEnsembleScale::combine_wt_delta_mutations_with_ablation`]
+/// (`20 B`), preserving additive `total == indep_part + epi_part` alongside the unconfounded
+/// independent+MPNN ablation score `indep_ablated` (renormalized by $1 / (1 - w_{\text{epi}})$).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct WtDeltaMpnnAblationScores {
+    pub total: f32,
+    pub indep_ablated: f32,
+    pub indep_part: f32,
+    pub epi_part: f32,
+    pub raw_mpnn_nats: f32,
+}
+
+const _: () = assert!(core::mem::size_of::<WtDeltaMpnnAblationScores>() == 20);
+
+/// Recovers the exact table-level GEMME epistatic blend weight $w_{\text{epi}} \in [0.0, 0.50]$
+/// from a [`HoistedClusterEpistasisTable`] using quantile-matching sum conservation
+/// ($\sum \max(0, -\Delta E_{\text{epi}}) / (\sum \max(0, -\Delta E_{\text{indep}}) + \sum \max(0, -\Delta E_{\text{epi}}))$).
+///
+/// Returns `0.0` when `dms_delta_e_epistatic` is absent (`IndependentDirichlet`) or all-zero.
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Normalized probability ratio in [0.0, 0.50] fits cleanly in IEEE-754 f32"
+)]
+pub fn estimate_table_gemme_w_epi(table: &HoistedClusterEpistasisTable) -> f32 {
+    if table.dms_delta_e_epistatic().is_empty() {
+        return 0.0;
+    }
+    let mut neg_indep = 0.0_f64;
+    let mut neg_epi = 0.0_f64;
+    for (col_idx, &centroid_aa) in table.centroid_residues.iter().enumerate() {
+        if canonical_aa_index(centroid_aa).is_none() {
+            continue;
+        }
+        for &aa in &Residue::ALL[..20] {
+            if aa == centroid_aa {
+                continue;
+            }
+            let (indep, epi) = table.site_delta_e_parts(col_idx, aa);
+            if indep.is_finite() && epi.is_finite() {
+                neg_indep += f64::from((-indep).max(0.0));
+                neg_epi += f64::from((-epi).max(0.0));
+            }
+        }
+    }
+    let denom = neg_indep + neg_epi;
+    if !denom.is_finite() || denom <= 1e-12 {
+        return 0.0;
+    }
+    ((neg_epi / denom) as f32).clamp(0.0, 0.50)
 }
 
 impl MpnnEnsembleScale {
@@ -836,6 +892,7 @@ impl MpnnEnsembleScale {
             mapped_positions,
             total_aligned_positions,
             msa_context,
+            gemme_w_epi: estimate_table_gemme_w_epi(inp.table),
         })
     }
 
@@ -845,6 +902,33 @@ impl MpnnEnsembleScale {
     pub const fn with_msa_context(mut self, ctx: MsaFusionContext) -> Self {
         self.msa_context = MsaFusionContext::new_sanitized(ctx.eff_neff, ctx.wt_id_frac);
         self
+    }
+
+    /// Returns a copy of `self` with an explicit sanitized `gemme_w_epi` in `[0.0, 0.50]`.
+    #[inline]
+    #[must_use]
+    pub const fn with_gemme_w_epi(mut self, w_epi: f32) -> Self {
+        self.gemme_w_epi = if w_epi.is_finite() && w_epi > 0.0 {
+            if w_epi > 0.50 { 0.50 } else { w_epi }
+        } else {
+            0.0
+        };
+        self
+    }
+
+    /// Returns the renormalization multiplier $1 / (1 - w_{\text{epi}})$ (guarded for
+    /// $w_{\text{epi}} < 1.0$) restoring the pure independent MSA scale when ablating epistasis.
+    #[inline]
+    #[must_use]
+    pub fn indep_ablation_renorm_factor(self) -> f32 {
+        if self.gemme_w_epi.is_finite()
+            && self.gemme_w_epi > 0.0
+            && (1.0 - self.gemme_w_epi) >= 1e-6
+        {
+            1.0 / (1.0 - self.gemme_w_epi)
+        } else {
+            1.0
+        }
     }
 
     /// Evaluates the per-site adaptive `ProteinMPNN` weight $w_{\text{MPNN}}(i) \in [0.0, 1.0]$
@@ -1016,19 +1100,40 @@ impl MpnnEnsembleScale {
         }
     }
 
-    /// Canonical SSOT multi-mutation WT-delta combiner shared across `proteingym` and
-    /// `clinvar_clinical` (`INV-DMS-ADAPTIVE-MSA-MPNN-1`).
-    ///
-    /// Combines MSA independent and epistatic site deltas with `ProteinMPNN` `ddg_log_odds` at all
-    /// mapped 3D positions using [`Self::site_mpnn_weight`], while scaling unmapped MSA columns
-    /// (`col_idx == None`) through `adaptive_mpnn_weight(MsaFusionContext::ZERO, site)` so folded
-    /// atoms receive `1.0 × alpha × ddg` and `pLDDT == 0` / sentinel atoms fail closed to `0.0`.
+    /// Evaluates the unconfounded independent+MPNN ablation score at a single substitution site,
+    /// rescaling `msa_indep` by $1 / (1 - w_{\text{epi}})$ before fusing with `ProteinMPNN` so
+    /// total non-epistatic weights sum to `1.0` and the MSA:MPNN weight ratio matches the full
+    /// model (`CRIT-06`).
+    #[inline]
     #[must_use]
-    pub fn combine_wt_delta_mutations(
+    pub fn combine_single_site_indep_ablation(
+        self,
+        msa_indep: f32,
+        mpnn_ddg_nats: Option<f32>,
+        site: Option<SiteFusionReliability>,
+        col_conservation: f32,
+    ) -> f32 {
+        let msa_indep_full = msa_indep * self.indep_ablation_renorm_factor();
+        match mpnn_ddg_nats {
+            Some(ddg) if ddg.is_finite() => {
+                let base = self.site_fusion_baseline(site, col_conservation);
+                let terms = self.asymmetric_terms_from_baseline(base, msa_indep_full, 0.0, ddg);
+                terms.msa_eff_indep * msa_indep_full + terms.w_eff * (self.alpha * terms.ddg_eff)
+            }
+            _ => msa_indep_full,
+        }
+    }
+
+    /// Canonical SSOT multi-mutation WT-delta combiner returning both the full additive ensemble
+    /// (`total == indep_part + epi_part`) and the unconfounded independent+MPNN ablation score
+    /// (`indep_ablated`, with `msa_indep` renormalized by $1 / (1 - w_{\text{epi}})$) in a single
+    /// pass (`INV-DMS-ADAPTIVE-MSA-MPNN-1`).
+    #[must_use]
+    pub fn combine_wt_delta_mutations_with_ablation(
         self,
         inp: &WtDeltaMpnnInput<'_>,
         muts: &[(usize, Residue)],
-    ) -> (f32, f32, f32) {
+    ) -> WtDeltaMpnnAblationScores {
         let mut dedup: Vec<(usize, Residue, Residue)> = Vec::with_capacity(muts.len());
         for &(pos0, alt_aa) in muts {
             let Some(&wt_aa) = inp.wt_residues.get(pos0) else {
@@ -1042,11 +1147,18 @@ impl MpnnEnsembleScale {
         }
         dedup.retain(|&(_, wt_aa, alt_aa)| wt_aa != alt_aa);
         if dedup.is_empty() {
-            return (0.0, 0.0, 0.0);
+            return WtDeltaMpnnAblationScores {
+                total: 0.0,
+                indep_ablated: 0.0,
+                indep_part: 0.0,
+                epi_part: 0.0,
+                raw_mpnn_nats: 0.0,
+            };
         }
 
         let mut total_indep = 0.0_f32;
         let mut total_epi = 0.0_f32;
+        let mut total_indep_ablated = 0.0_f32;
         let mut raw_mpnn_nats = 0.0_f32;
         for &(pos0, wt_aa, alt_aa) in &dedup {
             let col_opt = inp.wt_ctx.construct_pos_to_col(pos0);
@@ -1075,15 +1187,42 @@ impl MpnnEnsembleScale {
                     self.combine_single_site(msa_indep, msa_epi, mpnn_ddg, site_rel, col_cons);
                 total_indep += ci;
                 total_epi += ce;
+                total_indep_ablated += self
+                    .combine_single_site_indep_ablation(msa_indep, mpnn_ddg, site_rel, col_cons);
             } else if let Some(ddg) = mpnn_ddg {
                 let w = adaptive_mpnn_weight(
                     MsaFusionContext::ZERO,
                     site_rel.unwrap_or(SiteFusionReliability::NEUTRAL),
                 );
-                total_indep += w * self.alpha * ddg;
+                let contrib = w * self.alpha * ddg;
+                total_indep += contrib;
+                total_indep_ablated += contrib;
             }
         }
-        (total_indep, total_epi, raw_mpnn_nats)
+        WtDeltaMpnnAblationScores {
+            total: total_indep + total_epi,
+            indep_ablated: total_indep_ablated,
+            indep_part: total_indep,
+            epi_part: total_epi,
+            raw_mpnn_nats,
+        }
+    }
+
+    /// Canonical SSOT multi-mutation WT-delta combiner shared across `proteingym` and
+    /// `clinvar_clinical` (`INV-DMS-ADAPTIVE-MSA-MPNN-1`).
+    ///
+    /// Combines MSA independent and epistatic site deltas with `ProteinMPNN` `ddg_log_odds` at all
+    /// mapped 3D positions using [`Self::site_mpnn_weight`], while scaling unmapped MSA columns
+    /// (`col_idx == None`) through `adaptive_mpnn_weight(MsaFusionContext::ZERO, site)` so folded
+    /// atoms receive `1.0 × alpha × ddg` and `pLDDT == 0` / sentinel atoms fail closed to `0.0`.
+    #[must_use]
+    pub fn combine_wt_delta_mutations(
+        self,
+        inp: &WtDeltaMpnnInput<'_>,
+        muts: &[(usize, Residue)],
+    ) -> (f32, f32, f32) {
+        let s = self.combine_wt_delta_mutations_with_ablation(inp, muts);
+        (s.indep_part, s.epi_part, s.raw_mpnn_nats)
     }
 }
 
