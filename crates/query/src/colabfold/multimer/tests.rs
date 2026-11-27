@@ -567,6 +567,26 @@ fn test_operon_bridged_component_rejection_and_cross_namespace_guard() {
     let dup_cand = make_operon_cand(77, cid, 95, 100);
     assert!(!is_tuple_operon_proximal(&[dup_cand, dup_cand], 20));
     let _ = AccessionSerial::new(AccessionSerialNamespace::RefSeqNp, 100);
+
+    // Multi-byte UTF-8 inputs across prefix lengths 3/9/10 must return None without panicking
+    for non_ascii in [
+        "αβ",
+        "éé",
+        "aαβγδεζ",
+        "UniRef100_αβ",
+        "NP_αβ123",
+        "WP_αβ",
+        "αβγ12345",
+        "🧬🔬🧪",
+    ] {
+        assert_eq!(
+            extract_accession_serial(non_ascii),
+            None,
+            "Multi-byte UTF-8 input {non_ascii:?} must fail closed without panicking"
+        );
+        assert_eq!(extract_accession_numeric_id(non_ascii), None);
+        assert_eq!(resolve_operon_numeric_id(Some(42), non_ascii), None);
+    }
 }
 
 #[test]

@@ -355,6 +355,13 @@ fn extract_pipe_accession_token(raw: &str) -> &str {
 }
 
 #[inline]
+fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.as_bytes().get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix.as_bytes())
+        .then(|| &s[prefix.len()..])
+}
+
+#[inline]
 fn strip_isoform_suffix(s: &str) -> &str {
     if let Some((head, iso)) = s.rsplit_once('-')
         && !head.is_empty()
@@ -398,15 +405,17 @@ pub(super) fn extract_accession_serial(accession: &str) -> Option<AccessionSeria
     }
 
     for wrapper in ["UniRef100_", "UniRef90_", "UniRef50_"] {
-        if s.len() > wrapper.len() && s[..wrapper.len()].eq_ignore_ascii_case(wrapper) {
-            s = &s[wrapper.len()..];
+        if let Some(rest) = strip_ascii_prefix_ignore_case(s, wrapper)
+            && !rest.is_empty()
+        {
+            s = rest;
             break;
         }
     }
 
     // Explicitly reject non-chromosomal / global-archive accession namespaces (`CRIT-07`).
     for rejected in ["WP_", "UPI", "XP_", "AP_", "ZP_"] {
-        if s.len() >= rejected.len() && s[..rejected.len()].eq_ignore_ascii_case(rejected) {
+        if strip_ascii_prefix_ignore_case(s, rejected).is_some() {
             return None;
         }
     }
@@ -416,8 +425,10 @@ pub(super) fn extract_accession_serial(accession: &str) -> Option<AccessionSeria
         ("NP_", AccessionSerialNamespace::RefSeqNp),
         ("YP_", AccessionSerialNamespace::RefSeqYp),
     ] {
-        if s.len() > prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
-            let digits = strip_isoform_suffix(&s[prefix.len()..]);
+        if let Some(rest) = strip_ascii_prefix_ignore_case(s, prefix)
+            && !rest.is_empty()
+        {
+            let digits = strip_isoform_suffix(rest);
             if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
                 let val = digits.parse::<u64>().ok()?;
                 return AccessionSerial::new(ns, val);
