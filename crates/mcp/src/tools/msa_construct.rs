@@ -9,7 +9,7 @@ use super::construct_wire::{
 };
 use super::parse_subsampling_mode;
 use crate::McpServer;
-use crate::compaction::wrap_lossless_tool_call_response;
+use crate::compaction::{MAX_MCP_CONSTRUCT_AUDIT_BYTES, wrap_lossless_tool_call_response};
 use crate::protocol::{
     EvaluateConstructParams, MaterializeMsaParams, McpHeaderFormat, MsaSynthesisRequest,
 };
@@ -785,6 +785,19 @@ fn try_stage1_and_stage2_inline_compaction(
                 ConstructAuditWirePayload::InlineEvidenceTrimmed(stage1_val)
             }));
         }
+        // `INV-MCP-AUDIT-24K-LOSSLESS-4`: once Stage-1 removes all `evidence_terms`, a non-DNA
+        // report whose base payload lands in `(16_383 B, 24_576 B]` retains its lossless 24 KiB
+        // inline ceiling rather than degrading to an `< 8,192 B` `ExecutiveSummary`.
+        if !has_dna
+            && wrap_lossless_tool_call_response(
+                req_id.clone(),
+                stage1_val.clone(),
+                MAX_MCP_CONSTRUCT_AUDIT_BYTES,
+            )?
+            .is_some()
+        {
+            return Ok(Some(ConstructAuditWirePayload::Inline(stage1_val)));
+        }
     }
 
     // Stage-2 (`INV-DNA-MCP-BUDGET-5`): when DNA is present and the report still exceeds
@@ -927,5 +940,233 @@ mod pass1_batch_tests {
         let all_empty = vec![">e1\n".to_owned(), String::new()];
         let none = extract_clean_first_batch_seq(Some(&all_empty)).expect("all empty ok");
         assert_eq!(none, None);
+    }
+
+    fn make_stage_test_issue(
+        idx: usize,
+        msg_pad: usize,
+        with_evidence: bool,
+    ) -> pvault_audit::AuditIssueDto {
+        use pvault_audit::{AuditDiagnosticCode, AuditIssueDto, AuditIssueSeverity};
+        use pvault_core::biophysics::{
+            CalibratedDiagnosticEvidence, ConstructDiagnosticCategory, DiagnosticEvidenceTermDto,
+        };
+
+        let issue = AuditIssueDto::for_chain(
+            1,
+            AuditIssueSeverity::Warning,
+            ConstructDiagnosticCategory::TopologyAndIntent,
+            None,
+            AuditDiagnosticCode::TmInCytosolic,
+            format!("TM helix #{idx} detected: {}", "m".repeat(msg_pad)),
+        );
+        if with_evidence {
+            issue.with_calibrated_evidence(CalibratedDiagnosticEvidence {
+                posterior_probability: Some(0.94),
+                evidence_terms: vec![
+                    DiagnosticEvidenceTermDto {
+                        source: "hessa_dg_app".to_owned(),
+                        delta_log_odds: 3.1,
+                        detail: format!("Hydrophobic core score #{idx}: {}", "e".repeat(90)),
+                    },
+                    DiagnosticEvidenceTermDto {
+                        source: "prior".to_owned(),
+                        delta_log_odds: -0.4,
+                        detail: "Empirical TM helix prior".to_owned(),
+                    },
+                ],
+            })
+        } else {
+            issue
+        }
+    }
+
+    fn make_stage_test_inline(
+        issues: Vec<pvault_audit::AuditIssueDto>,
+        dna: Option<pvault_audit::ConstructDnaReportDto>,
+    ) -> super::McpAuditInlineResponse {
+        let mut report = super::ConstructAuditReportDto {
+            warning_count: issues.len(),
+            issues,
+            dna,
+            ..super::ConstructAuditReportDto::default()
+        };
+        report.vault = Some("sprot2503".to_owned());
+        super::McpAuditInlineResponse {
+            cluster_id: Some(7),
+            report_handle: None,
+            report_path: None,
+            download_url: None,
+            report_bytes: None,
+            report,
+        }
+    }
+
+    #[test]
+    fn stage1_non_dna_report_between_16k_and_24k_falls_back_to_lossless_inline() {
+        use super::{
+            AuditSpillPointers, ConstructAuditWirePayload, MAX_MCP_CONSTRUCT_AUDIT_BYTES,
+            MAX_MCP_EVIDENCE_INLINE_BYTES, try_stage1_and_stage2_inline_compaction,
+        };
+        use crate::compaction::wrap_lossless_tool_call_response;
+        use crate::handle_store::AuditReportHandleId;
+        use serde_json::json;
+
+        // 30 issues * ~600B message = ~18.5 KiB base payload (in `(16_383 B, 24_576 B]`)
+        // plus 2 evidence terms on each issue so untouched exceeds 24 KiB.
+        let issues: Vec<_> = (0..30)
+            .map(|idx| make_stage_test_issue(idx, 420, true))
+            .collect();
+        let inline = make_stage_test_inline(issues, None);
+        let handle = AuditReportHandleId::new(1).expect("valid handle");
+        let spill = AuditSpillPointers {
+            report_handle: Some(handle),
+            report_path: Some("/tmp/example/audit-18k.json".to_owned()),
+            download_url: None,
+            report_bytes: 28_000,
+        };
+
+        let compacted = try_stage1_and_stage2_inline_compaction(&inline, &spill, false, &json!(11))
+            .expect("compaction ok");
+        let Some(ConstructAuditWirePayload::Inline(val)) = compacted else {
+            panic!("expected lossless Inline fallback for non-DNA (16_383..=24_576 B] report");
+        };
+
+        assert!(
+            wrap_lossless_tool_call_response(json!(11), val.clone(), MAX_MCP_EVIDENCE_INLINE_BYTES)
+                .expect("wrap 16k")
+                .is_none(),
+            "base payload must exceed 16,383 B to prove the 24 KiB fallback path ran"
+        );
+        let frame =
+            wrap_lossless_tool_call_response(json!(11), val.clone(), MAX_MCP_CONSTRUCT_AUDIT_BYTES)
+                .expect("wrap 24k")
+                .expect("non-DNA Stage-1 stripped report must fit <= 24,576 B");
+        assert!(frame.len() <= MAX_MCP_CONSTRUCT_AUDIT_BYTES);
+        let arr = val["issues"].as_array().expect("issues array");
+        assert_eq!(arr.len(), 30);
+        for iss in arr {
+            assert_eq!(iss["posterior_probability"], json!(0.94));
+            assert!(iss.get("evidence_terms").is_none());
+        }
+    }
+
+    #[test]
+    fn stage1_chains_into_stage2_dna_compaction_preserving_posterior_under_16k() {
+        use super::{
+            AuditSpillPointers, ConstructAuditWirePayload, MAX_MCP_DNA_INLINE_BYTES,
+            try_stage1_and_stage2_inline_compaction,
+        };
+        use crate::compaction::wrap_lossless_tool_call_response;
+        use crate::handle_store::AuditReportHandleId;
+        use pvault_audit::{ChainDnaReportDto, ConstructDnaReportDto};
+        use pvault_core::dna::{
+            DnaInputMode, DnaOptimizeConfig, DnaOptimizeInput, optimize_coding_dna,
+        };
+        use pvault_core::types::Residue;
+        use serde_json::json;
+
+        let issues: Vec<_> = (0..6)
+            .map(|idx| make_stage_test_issue(idx, 40, true))
+            .collect();
+        let protein: Vec<Residue> = b"MNIFEMLRIDEGLRLKIYKDTEGYYTIGIGHLLTKSPSLNAAKSELDKAI"
+            .iter()
+            .map(|&b| Residue::from_ascii(b).expect("valid residue"))
+            .collect();
+        let mut opt = optimize_coding_dna(&DnaOptimizeInput {
+            protein_residues: &protein,
+            original_cds_dna: None,
+            wt_protein_residues: None,
+            config: DnaOptimizeConfig {
+                include_stop_codon: true,
+                ..DnaOptimizeConfig::default()
+            },
+        })
+        .expect("optimize dna");
+        opt.optimized_dna = Some("ATG".repeat(6_000));
+        let dna = ConstructDnaReportDto {
+            input_mode: DnaInputMode::Off,
+            dna_resource_uri: None,
+            chains: vec![ChainDnaReportDto {
+                chain_id: 1,
+                header: "DNA_CHAIN_1".to_owned(),
+                translation: None,
+                optimization: Some(opt),
+                skipped_reason: None,
+            }],
+        };
+        let inline = make_stage_test_inline(issues, Some(dna));
+        let handle = AuditReportHandleId::new(2).expect("valid handle");
+        let spill = AuditSpillPointers {
+            report_handle: Some(handle),
+            report_path: Some("/tmp/example/audit-dna.json".to_owned()),
+            download_url: None,
+            report_bytes: 24_000,
+        };
+
+        let compacted = try_stage1_and_stage2_inline_compaction(&inline, &spill, true, &json!(12))
+            .expect("compaction ok");
+        let Some(ConstructAuditWirePayload::InlineDnaBounded(val)) = compacted else {
+            panic!("expected Stage-1 + Stage-2 InlineDnaBounded");
+        };
+        let frame =
+            wrap_lossless_tool_call_response(json!(12), val.clone(), MAX_MCP_DNA_INLINE_BYTES)
+                .expect("wrap 16k")
+                .expect("Stage-1 + Stage-2 DNA report must fit <= 16,383 B");
+        assert!(frame.len() <= MAX_MCP_DNA_INLINE_BYTES);
+        assert_eq!(
+            val["dna"]["dna_resource_uri"],
+            json!("pvault://audit/@a_0002/dna")
+        );
+        assert_eq!(
+            val["dna"]["chains"][0]["optimization"]["dna_spilled"],
+            json!(true)
+        );
+        assert!(
+            val["dna"]["chains"][0]["optimization"]
+                .get("optimized_dna")
+                .is_none()
+        );
+        let arr = val["issues"].as_array().expect("issues");
+        assert_eq!(arr.len(), 6);
+        for iss in arr {
+            assert_eq!(iss["posterior_probability"], json!(0.94));
+            assert!(iss.get("evidence_terms").is_none());
+        }
+    }
+
+    #[test]
+    fn stage1_with_handle_policy_disabled_omits_report_handle_and_uris() {
+        use super::{
+            AuditSpillPointers, ConstructAuditWirePayload, MAX_MCP_EVIDENCE_INLINE_BYTES,
+            try_stage1_and_stage2_inline_compaction,
+        };
+        use crate::compaction::wrap_lossless_tool_call_response;
+        use serde_json::json;
+
+        let issues: Vec<_> = (0..24)
+            .map(|idx| make_stage_test_issue(idx, 40, true))
+            .collect();
+        let inline = make_stage_test_inline(issues, None);
+        // `AuditHandlePolicy::Disabled` produces `report_handle: None`.
+        let spill = AuditSpillPointers {
+            report_handle: None,
+            report_path: Some("/tmp/example/audit-disabled-handle.json".to_owned()),
+            download_url: None,
+            report_bytes: 20_000,
+        };
+
+        let compacted = try_stage1_and_stage2_inline_compaction(&inline, &spill, false, &json!(13))
+            .expect("compaction ok");
+        let Some(ConstructAuditWirePayload::InlineEvidenceTrimmed(val)) = compacted else {
+            panic!("expected InlineEvidenceTrimmed under disabled handle policy");
+        };
+        let frame =
+            wrap_lossless_tool_call_response(json!(13), val.clone(), MAX_MCP_EVIDENCE_INLINE_BYTES)
+                .expect("wrap 16k")
+                .expect("Stage-1 disabled-handle report must fit <= 16,383 B");
+        assert!(frame.len() <= MAX_MCP_EVIDENCE_INLINE_BYTES);
+        assert!(val.get("report_handle").is_none());
+        assert!(!frame.contains("pvault://audit/"));
     }
 }
