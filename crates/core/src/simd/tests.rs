@@ -919,3 +919,89 @@ fn extract_stockholm_non_gap_positions_matches_scalar_across_all_bytes_and_lengt
 
     Ok(())
 }
+
+#[test]
+fn ekeberg_pair_ge_80pct_simd_matches_scalar_across_lengths_bytes_and_thresholds() {
+    let count_non_gap = |row: &[u8]| -> u32 {
+        u32::try_from(
+            row.iter()
+                .filter(|&&b| b < EKEBERG_CANONICAL_AA_BOUND)
+                .count(),
+        )
+        .expect("len fits u32")
+    };
+
+    // 1. All lengths 0..=512 including exact 16/32 boundaries and high-bit bytes (128..=255).
+    for len in 0usize..=512 {
+        for mode in 0u8..4 {
+            let mut a = vec![0u8; len];
+            let mut b = vec![0u8; len];
+            for i in 0..len {
+                let hi_gap = u8::try_from(128 + (i % 128)).expect("fits u8");
+                let base = u8::try_from(i % 20).expect("fits u8");
+                a[i] = if i % 13 == 0 {
+                    hi_gap
+                } else if i % 17 == 0 {
+                    20
+                } else {
+                    base
+                };
+                b[i] = match mode {
+                    0 => a[i], // 100% identical
+                    1 => {
+                        if i % 5 == 0 {
+                            (base + 1) % 20
+                        } else {
+                            a[i]
+                        }
+                    } // ~80% boundary
+                    2 => {
+                        if i % 4 == 0 {
+                            hi_gap
+                        } else {
+                            a[i]
+                        }
+                    } // gap disagreements with high-bit bytes
+                    _ => u8::try_from((i * 7 + 3) % 256).expect("fits u8"), // full 0..=255 sweep
+                };
+            }
+            let ua = count_non_gap(&a);
+            let ub = count_non_gap(&b);
+            assert_eq!(
+                ekeberg_pair_ge_80pct(&a, &b, ua, ub),
+                ekeberg_pair_ge_80pct_scalar(&a, &b, ua, ub),
+                "SIMD/scalar mismatch at len={len}, mode={mode}, ua={ua}, ub={ub}"
+            );
+            assert_eq!(
+                ekeberg_pair_ge_80pct(&a, &b, ua, ub),
+                ekeberg_pair_ge_80pct(&b, &a, ub, ua),
+                "symmetry mismatch at len={len}, mode={mode}"
+            );
+        }
+    }
+
+    // 2. Exact 4/5 = 80% threshold boundary on 40-column rows (32/40 == true, 31/40 == false).
+    let row_base = [3u8; 40];
+    let mut row_80 = row_base;
+    row_80[32..40].fill(4);
+    let mut row_775 = row_base;
+    row_775[31..40].fill(4);
+    assert!(ekeberg_pair_ge_80pct(&row_base, &row_80, 40, 40));
+    assert!(!ekeberg_pair_ge_80pct(&row_base, &row_775, 40, 40));
+
+    // 3. High-bit bytes (>= 128) must ALWAYS be treated as gaps (>= 20), never as canonical AA!
+    let all_hi_a = [200u8; 64];
+    let all_hi_b = [200u8; 64];
+    assert!(!ekeberg_pair_ge_80pct(&all_hi_a, &all_hi_b, 0, 0));
+    let mut mixed_a = [5u8; 64];
+    let mut mixed_b = [5u8; 64];
+    mixed_a[0..32].fill(250);
+    mixed_b[0..32].fill(250);
+    assert!(ekeberg_pair_ge_80pct(&mixed_a, &mixed_b, 32, 32));
+    mixed_b[32..40].fill(250); // 24 matches / 32 union = 75% < 80%
+    assert!(!ekeberg_pair_ge_80pct(&mixed_a, &mixed_b, 32, 24));
+    assert_eq!(
+        ekeberg_pair_ge_80pct(&mixed_a, &mixed_b, 32, 24),
+        ekeberg_pair_ge_80pct_scalar(&mixed_a, &mixed_b, 32, 24)
+    );
+}

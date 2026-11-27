@@ -147,6 +147,11 @@ static BITMASK_MI_LOOKUPS: std::sync::LazyLock<BitmaskMiLookups> = std::sync::La
 
 /// Computes coverage-damped, gap-excluded non-gap Mutual Information (bits, $\ge 0.0$) between two
 /// pre-extracted non-empty bitmask slices (`obs_a`, `obs_b`) using stack-only marginals (`INV-W3A-1`).
+///
+/// Applies pre-APC empirical-Bayes coverage shrinkage `w_ij = n_ij / (n_ij + 10)`
+/// (`MI_COVERAGE_DAMPING_KAPPA = 10.0`) prior to Dunn et al. (2008) Average Product Correction so
+/// sparse overhang column pairs (`n_ij <= 10` co-occurring non-gap rows) cannot inject noisy
+/// finite-sample MI inflation into column marginals $\overline{\text{MI}}_i$ or global $\overline{\text{MI}}$.
 #[must_use]
 pub(super) fn column_pair_damped_mi_bits_prehoisted(
     obs_a: &[SampledRowBitmask],
