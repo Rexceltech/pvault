@@ -32,9 +32,22 @@ pub struct Domak3dInput<'a> {
 
 const MIN_DOMAK_MAPPED_ATOMS: usize = 100;
 const MIN_DOMAK_GLOBULE_ATOMS: usize = 40;
+const MIN_DOMAK_DISCONT_SEG_ATOMS: usize = 25;
+const MIN_DOMAK_2CUT_INSERT_ATOMS: usize = 45;
+const MIN_DOMAK_DISCONT_STITCH_CONTACTS: u32 = 20;
 const DOMAK_CA_CUTOFF_A: f32 = 8.0;
 const DOMAK_MIN_SEQ_SEP: usize = 5;
 const DOMAK_MIN_SPLIT_SCORE: f64 = 50.0;
+// Stricter autonomy & globular-core criteria for O(L^2) 2-cut discontinuous splits
+// (Siddiqui & Barton 1995): compensates for the quadratic cut-pair hypothesis space, prevents
+// a large host core `I_A` from subsidizing a small non-autonomous surface loop/cap `B`
+// (`min(I_A, I_B) >= 8 * E_AB`, >88% internal autonomy in both domains), and requires genuine
+// globular tertiary packing (`2 * I >= 3 * |domain|`, i.e. >= 1.5 undirected edges/res = >= 3.0
+// non-local Cα contacts/res, matching the buried-core packing density in line 584) in both A and B.
+const DOMAK_MIN_2CUT_SPLIT_SCORE: f64 = 200.0;
+const DOMAK_2CUT_MIN_DOMAIN_AUTONOMY: u32 = 8;
+const DOMAK_2CUT_MIN_INTRA_CONTACTS_NUM: usize = 3;
+const DOMAK_2CUT_MIN_INTRA_CONTACTS_DEN: usize = 2;
 const DOMAK_NEAR_PEAK_FRAC: f64 = 0.98;
 const DOMAK_CORE_MIN_COORD_8A: u16 = 6;
 const MIN_LINKER_CONNECTOR_AA: u16 = 4;
@@ -94,6 +107,60 @@ impl MappedGlobularAtom {
 struct CandidateDomakCut {
     cut_idx: usize,
     peak_score: f64,
+}
+
+#[derive(Copy, Clone)]
+struct Candidate2Cut {
+    cut_a: usize,
+    cut_b: usize,
+    peak_score: f64,
+    n_ab: u32,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum DomakSplitKind {
+    OneCut(usize),
+    TwoCut { cut_a: usize, cut_b: usize },
+}
+
+struct DomakPartition {
+    domain_of: Vec<u16>,
+    domain_count: u16,
+    cuts: Vec<usize>,
+}
+
+impl DomakPartition {
+    fn single(n: usize) -> Self {
+        Self {
+            domain_of: vec![0u16; n],
+            domain_count: u16::from(n > 0),
+            cuts: Vec::new(),
+        }
+    }
+}
+
+struct DomakSubsetContacts {
+    len: usize,
+    total: u32,
+    end_hist: Vec<u32>,
+    prefix_aa: Vec<u32>,
+    suffix_bb: Vec<u32>,
+    csr_offsets: Vec<u32>,
+    csr_targets: Vec<u32>,
+    cut_allowed: Vec<bool>,
+}
+
+#[derive(Copy, Clone)]
+struct DomainMembership<'a> {
+    domain_of: &'a [u16],
+    dom_id: u16,
+}
+
+impl DomainMembership<'_> {
+    #[inline]
+    fn contains(self, idx: usize) -> bool {
+        self.domain_of.get(idx).copied() == Some(self.dom_id)
+    }
 }
 
 /// Segments a construct into $\ge 2$ ordered 1-based domain spans (`[start_1based, end_1based]`)
@@ -366,19 +433,24 @@ fn collect_template_globular_atoms(input: &Domak3dInput<'_>) -> CollectedTemplat
 )]
 fn evaluate_single_template_domain_truncation(
     dom_atoms: &[TemplateGlobularAtom],
-    dom_lo: usize,
-    dom_hi: usize,
+    membership: DomainMembership<'_>,
     contact_pairs: &[(usize, usize)],
     is_high_identity_template: bool,
 ) -> Option<DomainCompleteness> {
-    let dom_len = dom_hi.saturating_sub(dom_lo);
+    let mut dom_indices: Vec<usize> = Vec::new();
+    let mut retained_n = 0usize;
+    for (idx, atom) in dom_atoms.iter().enumerate() {
+        if membership.contains(idx) {
+            dom_indices.push(idx);
+            if atom.is_retained() {
+                retained_n += 1;
+            }
+        }
+    }
+    let dom_len = dom_indices.len();
     if dom_len < MIN_COMPLETENESS_TEMPLATE_GLOBULAR_ATOMS {
         return None;
     }
-    let retained_n = dom_atoms[dom_lo..dom_hi]
-        .iter()
-        .filter(|a| a.is_retained())
-        .count();
     let missing_n = dom_len.saturating_sub(retained_n);
     if retained_n < MIN_DOMAIN_RETAINED_ATOMS || missing_n < INTERNAL_CORE_DEL_MIN_MISSING_ATOMS {
         return None;
@@ -389,7 +461,7 @@ fn evaluate_single_template_domain_truncation(
     let mut intra_mm = 0u32;
     let mut broken_rm = 0u32;
     for &(i, j) in contact_pairs {
-        if i < dom_lo || j >= dom_hi {
+        if !membership.contains(i) || !membership.contains(j) {
             continue;
         }
         match (dom_atoms[i].is_retained(), dom_atoms[j].is_retained()) {
@@ -417,7 +489,7 @@ fn evaluate_single_template_domain_truncation(
             && broken_rm >= SS_CORE_SEVERANCE_MIN_BROKEN_CONTACTS
             && broken_ret_frac >= SS_CORE_SEVERANCE_MIN_BROKEN_RET_FRAC
             && broken_intra_frac >= MIN_BROKEN_INTRA_CONTACT_FRAC
-            && excised_domain_severs_multiple_ss_elements(&dom_atoms[dom_lo..dom_hi]);
+            && excised_domain_severs_multiple_ss_elements(dom_atoms, &dom_indices);
         if passes_primary_contact_gate || passes_ss_core_severance {
             return Some(DomainCompleteness::TruncatedFold {
                 broken_native_contacts: u16::try_from(broken_rm).unwrap_or(u16::MAX),
@@ -427,8 +499,12 @@ fn evaluate_single_template_domain_truncation(
         }
     }
     if is_high_identity_template
-        && let Some(broken_run) =
-            excised_domain_severs_internal_buried_ss_core(dom_atoms, dom_lo, dom_hi, contact_pairs)
+        && let Some(broken_run) = excised_domain_severs_internal_buried_ss_core(
+            dom_atoms,
+            &dom_indices,
+            membership,
+            contact_pairs,
+        )
     {
         return Some(DomainCompleteness::TruncatedFold {
             broken_native_contacts: u16::try_from(broken_run).unwrap_or(u16::MAX),
@@ -439,12 +515,16 @@ fn evaluate_single_template_domain_truncation(
     None
 }
 
-fn internal_core_del_run_has_ss_support(run_atoms: &[TemplateGlobularAtom]) -> bool {
+fn internal_core_del_run_has_ss_support(
+    dom_atoms: &[TemplateGlobularAtom],
+    run_indices: &[usize],
+) -> bool {
     let mut total_ss = 0usize;
     let mut max_ss_run = 0usize;
     let mut cur_ss: Option<SecondaryStructure> = None;
     let mut cur_len = 0usize;
-    for atom in run_atoms {
+    for &idx in run_indices {
+        let atom = dom_atoms[idx];
         let ss_opt = matches!(
             atom.ss,
             SecondaryStructure::Helix | SecondaryStructure::Sheet
@@ -466,19 +546,18 @@ fn internal_core_del_run_has_ss_support(run_atoms: &[TemplateGlobularAtom]) -> b
 
 fn count_broken_run_contacts(
     dom_atoms: &[TemplateGlobularAtom],
-    dom_lo: usize,
-    dom_hi: usize,
-    run_lo: usize,
-    run_hi: usize,
+    membership: DomainMembership<'_>,
+    run_global_lo: usize,
+    run_global_hi_incl: usize,
     contact_pairs: &[(usize, usize)],
 ) -> u32 {
     let mut broken_run = 0u32;
     for &(i, j) in contact_pairs {
-        if i < dom_lo || j >= dom_hi {
+        if !membership.contains(i) || !membership.contains(j) {
             continue;
         }
-        let i_in_run = i >= run_lo && i < run_hi;
-        let j_in_run = j >= run_lo && j < run_hi;
+        let i_in_run = i >= run_global_lo && i <= run_global_hi_incl;
+        let j_in_run = j >= run_global_lo && j <= run_global_hi_incl;
         if (i_in_run && dom_atoms[j].is_retained()) || (j_in_run && dom_atoms[i].is_retained()) {
             broken_run = broken_run.saturating_add(1);
         }
@@ -495,54 +574,57 @@ fn count_broken_run_contacts(
 /// intra-domain $C_\alpha \le 8.0\text{ \AA}$ contacts (`>= 1.5` broken contacts per excised atom).
 fn excised_domain_severs_internal_buried_ss_core(
     dom_atoms: &[TemplateGlobularAtom],
-    dom_lo: usize,
-    dom_hi: usize,
+    dom_indices: &[usize],
+    membership: DomainMembership<'_>,
     contact_pairs: &[(usize, usize)],
 ) -> Option<u32> {
+    let dom_len = dom_indices.len();
     let mut best_broken = 0u32;
-    let mut idx = dom_lo;
-    while idx < dom_hi {
-        if dom_atoms[idx].is_retained() {
+    let mut idx = 0usize;
+    while idx < dom_len {
+        if dom_atoms[dom_indices[idx]].is_retained() {
             idx += 1;
             continue;
         }
         let run_lo = idx;
         idx += 1;
-        while idx < dom_hi
-            && !dom_atoms[idx].is_retained()
-            && !dom_atoms[idx].preceded_by_gap
-            && dom_atoms[idx].template_pos1.get() == dom_atoms[idx - 1].template_pos1.get() + 1
+        while idx < dom_len
+            && !dom_atoms[dom_indices[idx]].is_retained()
+            && !dom_atoms[dom_indices[idx]].preceded_by_gap
+            && dom_atoms[dom_indices[idx]].template_pos1.get()
+                == dom_atoms[dom_indices[idx - 1]].template_pos1.get() + 1
         {
             idx += 1;
         }
         let run_hi = idx;
         let run_len = run_hi - run_lo;
-        if run_len < INTERNAL_CORE_DEL_MIN_MISSING_ATOMS || run_lo == dom_lo || run_hi >= dom_hi {
+        if run_len < INTERNAL_CORE_DEL_MIN_MISSING_ATOMS || run_lo == 0 || run_hi >= dom_len {
             continue;
         }
-        let (Some(q_prev), Some(q_next)) = (
-            dom_atoms[run_lo - 1].construct_pos0,
-            dom_atoms[run_hi].construct_pos0,
-        ) else {
+        let prev_atom = dom_atoms[dom_indices[run_lo - 1]];
+        let first_run_atom = dom_atoms[dom_indices[run_lo]];
+        let last_run_atom = dom_atoms[dom_indices[run_hi - 1]];
+        let next_atom = dom_atoms[dom_indices[run_hi]];
+        let (Some(q_prev), Some(q_next)) = (prev_atom.construct_pos0, next_atom.construct_pos0)
+        else {
             continue;
         };
-        if dom_atoms[run_lo].template_pos1.get() != dom_atoms[run_lo - 1].template_pos1.get() + 1
-            || dom_atoms[run_hi].template_pos1.get()
-                != dom_atoms[run_hi - 1].template_pos1.get() + 1
+        if first_run_atom.template_pos1.get() != prev_atom.template_pos1.get() + 1
+            || next_atom.template_pos1.get() != last_run_atom.template_pos1.get() + 1
             || q_next.as_usize() <= q_prev.as_usize()
         {
             continue;
         }
         let t_atom_span = usize::from(
-            dom_atoms[run_hi]
+            next_atom
                 .template_pos1
                 .get()
-                .saturating_sub(dom_atoms[run_lo - 1].template_pos1.get()),
+                .saturating_sub(prev_atom.template_pos1.get()),
         );
         let t_polymer_span = usize::try_from(
-            dom_atoms[run_hi]
+            next_atom
                 .polymer_pos1
-                .saturating_sub(dom_atoms[run_lo - 1].polymer_pos1),
+                .saturating_sub(prev_atom.polymer_pos1),
         )
         .unwrap_or(usize::MAX);
         let flanking_gap_len = t_polymer_span.saturating_sub(t_atom_span);
@@ -561,22 +643,27 @@ fn excised_domain_severs_internal_buried_ss_core(
         if effective_t_span < q_span.saturating_add(INTERNAL_CORE_DEL_MIN_MISSING_ATOMS) {
             continue;
         }
-        let ret_before = dom_atoms[dom_lo..run_lo]
+        let ret_before = dom_indices[..run_lo]
             .iter()
-            .filter(|a| a.is_retained())
+            .filter(|&&i| dom_atoms[i].is_retained())
             .count();
-        let ret_after = dom_atoms[run_hi..dom_hi]
+        let ret_after = dom_indices[run_hi..]
             .iter()
-            .filter(|a| a.is_retained())
+            .filter(|&&i| dom_atoms[i].is_retained())
             .count();
         if ret_before < INTERNAL_CORE_DEL_MIN_FLANK_RETAINED
             || ret_after < INTERNAL_CORE_DEL_MIN_FLANK_RETAINED
-            || !internal_core_del_run_has_ss_support(&dom_atoms[run_lo..run_hi])
+            || !internal_core_del_run_has_ss_support(dom_atoms, &dom_indices[run_lo..run_hi])
         {
             continue;
         }
-        let broken_run =
-            count_broken_run_contacts(dom_atoms, dom_lo, dom_hi, run_lo, run_hi, contact_pairs);
+        let broken_run = count_broken_run_contacts(
+            dom_atoms,
+            membership,
+            dom_indices[run_lo],
+            dom_indices[run_hi - 1],
+            contact_pairs,
+        );
         if broken_run >= INTERNAL_CORE_DEL_MIN_BROKEN_CONTACTS
             && usize::try_from(broken_run)
                 .unwrap_or(usize::MAX)
@@ -593,13 +680,17 @@ fn excised_domain_severs_internal_buried_ss_core(
 /// `SS_CORE_SEVERANCE_MIN_MISSING_SS_RESIDUES` (`20 aa`) of DSSP Helix/Sheet residues spanning at
 /// least `SS_CORE_SEVERANCE_MIN_ELEMENTS` (`2`) distinct contiguous secondary-structure elements
 /// (`>= 4 aa` each, `P0-3b`).
-fn excised_domain_severs_multiple_ss_elements(domain_atoms: &[TemplateGlobularAtom]) -> bool {
+fn excised_domain_severs_multiple_ss_elements(
+    dom_atoms: &[TemplateGlobularAtom],
+    dom_indices: &[usize],
+) -> bool {
     let mut missing_ss_residues = 0usize;
     let mut missing_ss_elements = 0usize;
     let mut run_ss: Option<SecondaryStructure> = None;
     let mut run_len = 0usize;
     let mut prev_tpos1: Option<u16> = None;
-    for atom in domain_atoms {
+    for &idx in dom_indices {
+        let atom = dom_atoms[idx];
         let contiguous_from_prev = !atom.preceded_by_gap
             && prev_tpos1.is_some_and(|p| atom.template_pos1.get() == p.saturating_add(1));
         let is_ss = matches!(
@@ -665,22 +756,25 @@ pub(crate) fn evaluate_domain_completeness_domak_3d(
         return DomainCompleteness::Complete;
     }
 
-    // Segment the full template into autonomous contiguous DOMAK domains before testing each
-    // domain's `(R_d, M_d)` bipartition so clean single-domain crops of multi-domain templates
-    // never false-positive (`INV-W4A-6`).
-    let cuts = if mapped.len() >= MIN_DOMAK_MAPPED_ATOMS {
-        select_recursive_domak_cuts(&mapped, &contact_pairs)
+    // Segment the full template into autonomous (contiguous or 2-cut discontinuous) DOMAK domains
+    // before testing each domain's `(R_d, M_d)` bipartition so clean single-domain crops of
+    // multi-domain templates never false-positive while excising half of a discontinuous host
+    // domain still triggers `TruncatedFold` (`INV-W4A-6`).
+    let partition = if mapped.len() >= MIN_DOMAK_MAPPED_ATOMS {
+        select_recursive_domak_domains(&mapped, &contact_pairs)
     } else {
-        Vec::new()
+        DomakPartition::single(dom_atoms.len())
     };
 
     let mut worst: Option<DomainCompleteness> = None;
-    let mut seg_start = 0usize;
-    for &cut in cuts.iter().chain(std::iter::once(&dom_atoms.len())) {
+    for dom_id in 0..partition.domain_count {
+        let membership = DomainMembership {
+            domain_of: &partition.domain_of,
+            dom_id,
+        };
         if let Some(trunc) = evaluate_single_template_domain_truncation(
             &dom_atoms,
-            seg_start,
-            cut,
+            membership,
             &contact_pairs,
             is_high_identity_template,
         ) {
@@ -704,7 +798,6 @@ pub(crate) fn evaluate_domain_completeness_domak_3d(
                 worst = Some(trunc);
             }
         }
-        seg_start = cut;
     }
     worst.unwrap_or(DomainCompleteness::Complete)
 }
@@ -868,54 +961,129 @@ fn cut_slices_contiguous_dssp_sse(mapped: &[MappedGlobularAtom], cut_abs: usize)
         && left.ss == right.ss
 }
 
-fn find_best_domak_split_in_range(
-    lo: usize,
-    hi: usize,
+/// Computes per-local-cut admissibility for an ascending `subset` of original atom indices.
+/// Enforces both Kabsch–Sander DSSP SSE non-splitting and the inductive discontinuous-seam
+/// separation invariant (`INV-W4A-DOMAK-2CUT-2`): a cut `k` is allowed iff it either sits directly
+/// on an existing internal excision seam (`subset[k] != subset[k - 1] + 1`) OR lies strictly inside
+/// its enclosing contiguous run `[run_lo, run_hi)` at distance `>= MIN_DOMAK_DISCONT_SEG_ATOMS`
+/// (`25`) from both run boundaries without bisecting a contiguous DSSP Helix/Sheet element.
+fn build_subset_cut_allowed(mapped: &[MappedGlobularAtom], subset: &[usize]) -> Vec<bool> {
+    let m = subset.len();
+    let mut cut_allowed = vec![false; m];
+    let mut run_lo = 0usize;
+    while run_lo < m {
+        let mut run_hi = run_lo + 1;
+        while run_hi < m && subset[run_hi] == subset[run_hi - 1] + 1 {
+            run_hi += 1;
+        }
+        if run_lo > 0 {
+            cut_allowed[run_lo] = true;
+        }
+        let min_k = run_lo.saturating_add(MIN_DOMAK_DISCONT_SEG_ATOMS);
+        let max_k = run_hi.saturating_sub(MIN_DOMAK_DISCONT_SEG_ATOMS);
+        if min_k <= max_k {
+            for k in min_k..=max_k {
+                cut_allowed[k] = !cut_slices_contiguous_dssp_sse(mapped, subset[k]);
+            }
+        }
+        run_lo = run_hi;
+    }
+    cut_allowed
+}
+
+/// Builds $O(m + |C|)$ flat 1D CSR contact tables and prefix/suffix arrays for an ascending `subset`
+/// of original atom indices, reusing `pos_in_subset` (`u32::MAX` sentinel) with zero $O(m^2)$
+/// allocation (`INV-W4A-DOMAK-2CUT-1`).
+fn build_subset_contacts(
     mapped: &[MappedGlobularAtom],
+    subset: &[usize],
+    pos_in_subset: &mut [u32],
     contact_pairs: &[(usize, usize)],
-) -> Option<usize> {
-    let sub_len = hi.saturating_sub(lo);
-    if sub_len < 2 * MIN_DOMAK_GLOBULE_ATOMS {
+) -> Option<DomakSubsetContacts> {
+    let m = subset.len();
+    if m < 2 * MIN_DOMAK_GLOBULE_ATOMS {
         return None;
     }
+    for (local, &orig) in subset.iter().enumerate() {
+        pos_in_subset[orig] = u32::try_from(local).ok()?;
+    }
 
-    let mut end_hist = vec![0u32; sub_len];
-    let mut start_hist = vec![0u32; sub_len];
-    let mut local_total = 0u32;
+    let mut start_hist = vec![0u32; m];
+    let mut end_hist = vec![0u32; m];
+    let mut total = 0u32;
     for &(i, j) in contact_pairs {
-        if i >= lo && j < hi {
-            start_hist[i - lo] += 1;
-            end_hist[j - lo] += 1;
-            local_total += 1;
+        let u = pos_in_subset[i];
+        let v = pos_in_subset[j];
+        if u != u32::MAX && v != u32::MAX {
+            start_hist[u as usize] = start_hist[u as usize].saturating_add(1);
+            end_hist[v as usize] = end_hist[v as usize].saturating_add(1);
+            total = total.saturating_add(1);
         }
     }
-    if local_total == 0 {
+    if total == 0 {
+        for &orig in subset {
+            pos_in_subset[orig] = u32::MAX;
+        }
         return None;
     }
 
-    let mut prefix_aa = vec![0u32; sub_len + 1];
-    for idx in 0..sub_len {
-        prefix_aa[idx + 1] = prefix_aa[idx] + end_hist[idx];
+    let mut prefix_aa = vec![0u32; m + 1];
+    for idx in 0..m {
+        prefix_aa[idx + 1] = prefix_aa[idx].saturating_add(end_hist[idx]);
     }
-    let mut suffix_bb = vec![0u32; sub_len + 1];
-    for idx in (0..sub_len).rev() {
-        suffix_bb[idx] = suffix_bb[idx + 1] + start_hist[idx];
+    let mut suffix_bb = vec![0u32; m + 1];
+    for idx in (0..m).rev() {
+        suffix_bb[idx] = suffix_bb[idx + 1].saturating_add(start_hist[idx]);
     }
 
+    let mut csr_offsets = vec![0u32; m + 1];
+    for idx in 0..m {
+        csr_offsets[idx + 1] = csr_offsets[idx].saturating_add(start_hist[idx]);
+    }
+    let mut csr_cursor = csr_offsets[..m].to_vec();
+    let mut csr_targets = vec![0u32; total as usize];
+    for &(i, j) in contact_pairs {
+        let u = pos_in_subset[i];
+        let v = pos_in_subset[j];
+        if u != u32::MAX && v != u32::MAX {
+            let slot = csr_cursor[u as usize] as usize;
+            csr_targets[slot] = v;
+            csr_cursor[u as usize] += 1;
+        }
+    }
+    for &orig in subset {
+        pos_in_subset[orig] = u32::MAX;
+    }
+
+    let cut_allowed = build_subset_cut_allowed(mapped, subset);
+    Some(DomakSubsetContacts {
+        len: m,
+        total,
+        end_hist,
+        prefix_aa,
+        suffix_bb,
+        csr_offsets,
+        csr_targets,
+        cut_allowed,
+    })
+}
+
+fn find_best_1cut_in_subset(contacts: &DomakSubsetContacts) -> Option<usize> {
+    let m = contacts.len;
     let k_lo = MIN_DOMAK_GLOBULE_ATOMS;
-    let k_hi = sub_len - MIN_DOMAK_GLOBULE_ATOMS;
-    let mut scores = vec![0.0f64; sub_len];
-    let mut n_ab_vec = vec![u32::MAX; sub_len];
-    let mut valid = vec![false; sub_len];
+    let k_hi = m - MIN_DOMAK_GLOBULE_ATOMS;
+    let mut scores = vec![0.0f64; m];
+    let mut n_ab_vec = vec![u32::MAX; m];
+    let mut valid = vec![false; m];
     for k in k_lo..=k_hi {
-        let n_aa = prefix_aa[k];
-        let n_bb = suffix_bb[k];
-        let n_ab = local_total.saturating_sub(n_aa + n_bb);
+        let n_aa = contacts.prefix_aa[k];
+        let n_bb = contacts.suffix_bb[k];
+        let n_ab = contacts.total.saturating_sub(n_aa.saturating_add(n_bb));
         let eff_ab = f64::from(n_ab.max(1));
         let s_k = (f64::from(n_aa) * f64::from(n_bb)) / (eff_ab * eff_ab);
         scores[k] = s_k;
         n_ab_vec[k] = n_ab;
-        valid[k] = !cut_slices_contiguous_dssp_sse(mapped, lo + k) && s_k >= DOMAK_MIN_SPLIT_SCORE;
+        valid[k] = contacts.cut_allowed[k] && s_k >= DOMAK_MIN_SPLIT_SCORE;
     }
 
     let mut best_cand: Option<CandidateDomakCut> = None;
@@ -942,28 +1110,305 @@ fn find_best_domak_split_in_range(
             }
         }
     }
-    best_cand.map(|c| lo + c.cut_idx)
+    best_cand.map(|c| c.cut_idx)
+}
+
+/// Evaluates canonical Siddiqui & Barton (1995) 2-cut discontinuous DOMAK split value
+/// `SV(A, B) = (I_A / max(1, E_AB)) * (I_B / max(1, E_AB))` for `A = [0, a) U [b, m)` and
+/// `B = [a, b)`, requiring direct 3D stitching `E(A1, A2) >= MIN_DOMAK_DISCONT_STITCH_CONTACTS`
+/// (`INV-W4A-DOMAK-2CUT-1`, `INV-W4A-DOMAK-2CUT-2`).
+#[inline]
+fn eval_2cut_score(
+    contacts: &DomakSubsetContacts,
+    a: usize,
+    b: usize,
+    e_a1_b: u32,
+    i_b: u32,
+) -> Option<(f64, u32)> {
+    let i_a1 = contacts.prefix_aa[a];
+    let i_a2 = contacts.suffix_bb[b];
+    let cross_a = contacts
+        .total
+        .saturating_sub(i_a1.saturating_add(contacts.suffix_bb[a]));
+    let e_a1_a2 = cross_a.saturating_sub(e_a1_b);
+    if e_a1_a2 < MIN_DOMAK_DISCONT_STITCH_CONTACTS {
+        return None;
+    }
+    let i_a = i_a1.saturating_add(i_a2).saturating_add(e_a1_a2);
+    let len_b = b.saturating_sub(a);
+    let len_a = contacts.len.saturating_sub(len_b);
+    let i_a_scaled = usize::try_from(i_a)
+        .unwrap_or(usize::MAX)
+        .saturating_mul(DOMAK_2CUT_MIN_INTRA_CONTACTS_DEN);
+    let i_b_scaled = usize::try_from(i_b)
+        .unwrap_or(usize::MAX)
+        .saturating_mul(DOMAK_2CUT_MIN_INTRA_CONTACTS_DEN);
+    if i_a_scaled < len_a.saturating_mul(DOMAK_2CUT_MIN_INTRA_CONTACTS_NUM)
+        || i_b_scaled < len_b.saturating_mul(DOMAK_2CUT_MIN_INTRA_CONTACTS_NUM)
+    {
+        return None;
+    }
+    let e_b_a2 = contacts.suffix_bb[a].saturating_sub(i_b.saturating_add(i_a2));
+    let e_ab = e_a1_b.saturating_add(e_b_a2);
+    if e_a1_a2.saturating_mul(2) < e_ab
+        || i_a.min(i_b) < e_ab.saturating_mul(DOMAK_2CUT_MIN_DOMAIN_AUTONOMY)
+    {
+        return None;
+    }
+    let eff_ab = f64::from(e_ab.max(1));
+    let sv = (f64::from(i_a) * f64::from(i_b)) / (eff_ab * eff_ab);
+    (sv >= DOMAK_MIN_2CUT_SPLIT_SCORE).then_some((sv, e_ab))
+}
+
+/// Centers a winning 2-cut candidate `(cut_a, cut_b)` onto the midpoint of its 1D near-peak
+/// (`>= 0.98 * peak_score`, minimum `n_ab`) plateau along `a` then `b` in $O(m + |C|)$ time
+/// (`INV-W4A-DOMAK-2CUT-2`).
+fn center_2cut_on_plateau(contacts: &DomakSubsetContacts, best: Candidate2Cut) -> (usize, usize) {
+    let m = contacts.len;
+    let a_min = MIN_DOMAK_DISCONT_SEG_ATOMS;
+    let b_max = m - MIN_DOMAK_DISCONT_SEG_ATOMS;
+    let near_peak_floor = DOMAK_NEAR_PEAK_FRAC * best.peak_score;
+
+    // 1D plateau centering along `a` at fixed `b = best.cut_b` using `E(A1, B) = prefix_aa[b] - I(A1) - I(B)`.
+    let b_fix = best.cut_b;
+    let mut sub_start = vec![0u32; b_fix];
+    for (u, slot) in sub_start.iter_mut().enumerate() {
+        let s = contacts.csr_offsets[u] as usize;
+        let e = contacts.csr_offsets[u + 1] as usize;
+        for &v in &contacts.csr_targets[s..e] {
+            if (v as usize) < b_fix {
+                *slot = slot.saturating_add(1);
+            }
+        }
+    }
+    let mut suffix_sub = vec![0u32; b_fix + 1];
+    for u in (0..b_fix).rev() {
+        suffix_sub[u] = suffix_sub[u + 1].saturating_add(sub_start[u]);
+    }
+    let a_upper = b_fix - MIN_DOMAK_2CUT_INSERT_ATOMS;
+    let a_in_plateau = |a: usize| -> bool {
+        if a < a_min || a > a_upper || !contacts.cut_allowed[a] {
+            return false;
+        }
+        let i_b = suffix_sub[a];
+        let e_a1_b =
+            contacts.prefix_aa[b_fix].saturating_sub(contacts.prefix_aa[a].saturating_add(i_b));
+        eval_2cut_score(contacts, a, b_fix, e_a1_b, i_b)
+            .is_some_and(|(sv, e_ab)| sv >= near_peak_floor && e_ab == best.n_ab)
+    };
+    let mut a_lo = best.cut_a;
+    while a_lo > a_min && a_in_plateau(a_lo - 1) {
+        a_lo -= 1;
+    }
+    let mut a_hi = best.cut_a;
+    while a_hi < a_upper && a_in_plateau(a_hi + 1) {
+        a_hi += 1;
+    }
+    let a_mid = usize::midpoint(a_lo, a_hi);
+
+    // 1D plateau centering along `b` at fixed `a = a_mid` via $O(m + |C|)$ forward sweep.
+    let mut from_left_end = vec![0u32; m];
+    for u in 0..a_mid {
+        let s = contacts.csr_offsets[u] as usize;
+        let e = contacts.csr_offsets[u + 1] as usize;
+        for &v in &contacts.csr_targets[s..e] {
+            from_left_end[v as usize] = from_left_end[v as usize].saturating_add(1);
+        }
+    }
+    let b_lower = a_mid + MIN_DOMAK_2CUT_INSERT_ATOMS;
+    let mut b_plateau = vec![false; m];
+    let mut e_a1_b = 0u32;
+    let mut i_b = 0u32;
+    for (b, slot) in b_plateau
+        .iter_mut()
+        .enumerate()
+        .take(b_max + 1)
+        .skip(a_mid + 1)
+    {
+        let r = b - 1;
+        let fl = from_left_end[r];
+        e_a1_b = e_a1_b.saturating_add(fl);
+        i_b = i_b.saturating_add(contacts.end_hist[r].saturating_sub(fl));
+        if b >= b_lower && contacts.cut_allowed[b] {
+            *slot = eval_2cut_score(contacts, a_mid, b, e_a1_b, i_b)
+                .is_some_and(|(sv, e_ab)| sv >= near_peak_floor && e_ab == best.n_ab);
+        }
+    }
+    if !b_plateau[b_fix] {
+        return (best.cut_a, best.cut_b);
+    }
+    let mut b_lo = b_fix;
+    while b_lo > b_lower && b_plateau[b_lo - 1] {
+        b_lo -= 1;
+    }
+    let mut b_hi = b_fix;
+    while b_hi < b_max && b_plateau[b_hi + 1] {
+        b_hi += 1;
+    }
+    let b_mid = usize::midpoint(b_lo, b_hi);
+    if b_plateau[b_mid] {
+        (a_mid, b_mid)
+    } else {
+        (best.cut_a, best.cut_b)
+    }
+}
+
+/// Evaluates all valid 2-cut discontinuous partitions `A = [0, a) U [b, m)`, `B = [a, b)` in
+/// $O(m^2)$ worst-case time and strictly $O(m)$ working memory using an L1-cached sweep-line over
+/// `contacts` (`INV-W4A-DOMAK-2CUT-1`, `INV-W4A-DOMAK-2CUT-2`).
+fn find_best_2cut_in_subset(contacts: &DomakSubsetContacts) -> Option<(usize, usize)> {
+    let m = contacts.len;
+    let min_m = MIN_DOMAK_2CUT_INSERT_ATOMS + 2 * MIN_DOMAK_DISCONT_SEG_ATOMS;
+    if m < min_m {
+        return None;
+    }
+    let a_min = MIN_DOMAK_DISCONT_SEG_ATOMS;
+    let b_max = m - MIN_DOMAK_DISCONT_SEG_ATOMS;
+    let a_max = b_max - MIN_DOMAK_2CUT_INSERT_ATOMS;
+
+    let mut from_left_end = vec![0u32; m];
+    for u in 0..a_min {
+        let s = contacts.csr_offsets[u] as usize;
+        let e = contacts.csr_offsets[u + 1] as usize;
+        for &v in &contacts.csr_targets[s..e] {
+            from_left_end[v as usize] = from_left_end[v as usize].saturating_add(1);
+        }
+    }
+
+    let mut best: Option<Candidate2Cut> = None;
+    for a in a_min..=a_max {
+        if contacts.cut_allowed[a] {
+            let b_min = a + MIN_DOMAK_2CUT_INSERT_ATOMS;
+            let mut e_a1_b = 0u32;
+            let mut i_b = 0u32;
+            for b in (a + 1)..=b_max {
+                let r = b - 1;
+                let fl = from_left_end[r];
+                e_a1_b = e_a1_b.saturating_add(fl);
+                i_b = i_b.saturating_add(contacts.end_hist[r].saturating_sub(fl));
+                if b >= b_min
+                    && contacts.cut_allowed[b]
+                    && let Some((sv, e_ab)) = eval_2cut_score(contacts, a, b, e_a1_b, i_b)
+                {
+                    let replace = best.is_none_or(|prev| {
+                        sv.total_cmp(&prev.peak_score)
+                            .then_with(|| prev.n_ab.cmp(&e_ab))
+                            .then_with(|| prev.cut_a.cmp(&a))
+                            .then_with(|| prev.cut_b.cmp(&b))
+                            .is_gt()
+                    });
+                    if replace {
+                        best = Some(Candidate2Cut {
+                            cut_a: a,
+                            cut_b: b,
+                            peak_score: sv,
+                            n_ab: e_ab,
+                        });
+                    }
+                }
+            }
+        }
+        let s = contacts.csr_offsets[a] as usize;
+        let e = contacts.csr_offsets[a + 1] as usize;
+        for &v in &contacts.csr_targets[s..e] {
+            from_left_end[v as usize] = from_left_end[v as usize].saturating_add(1);
+        }
+    }
+    best.map(|cand| center_2cut_on_plateau(contacts, cand))
+}
+
+fn find_best_domak_split_in_subset(contacts: &DomakSubsetContacts) -> Option<DomakSplitKind> {
+    // 1-cut-first precedence preserves contiguous multi-domain boundary IoU (`INV-W4A-DOMAK-2CUT-2`).
+    if let Some(cut_idx) = find_best_1cut_in_subset(contacts) {
+        return Some(DomakSplitKind::OneCut(cut_idx));
+    }
+    find_best_2cut_in_subset(contacts).map(|(cut_a, cut_b)| DomakSplitKind::TwoCut { cut_a, cut_b })
+}
+
+fn select_recursive_domak_domains(
+    mapped: &[MappedGlobularAtom],
+    contact_pairs: &[(usize, usize)],
+) -> DomakPartition {
+    let n = mapped.len();
+    if n < 2 * MIN_DOMAK_GLOBULE_ATOMS {
+        return DomakPartition::single(n);
+    }
+
+    let mut domain_of = vec![0u16; n];
+    let mut domain_count = 1u16;
+    let mut stack = vec![0u16];
+    let mut subset_buf = Vec::with_capacity(n);
+    let mut pos_in_subset = vec![u32::MAX; n];
+
+    while let Some(cur_dom) = stack.pop() {
+        if domain_count == u16::MAX {
+            break;
+        }
+        subset_buf.clear();
+        for (idx, &d) in domain_of.iter().enumerate() {
+            if d == cur_dom {
+                subset_buf.push(idx);
+            }
+        }
+        if subset_buf.len() < 2 * MIN_DOMAK_GLOBULE_ATOMS {
+            continue;
+        }
+        let Some(contacts) =
+            build_subset_contacts(mapped, &subset_buf, &mut pos_in_subset, contact_pairs)
+        else {
+            continue;
+        };
+        let Some(split) = find_best_domak_split_in_subset(&contacts) else {
+            continue;
+        };
+        let new_dom = domain_count;
+        domain_count += 1;
+        match split {
+            DomakSplitKind::OneCut(k) => {
+                for &orig in &subset_buf[k..] {
+                    domain_of[orig] = new_dom;
+                }
+            }
+            DomakSplitKind::TwoCut { cut_a, cut_b } => {
+                for &orig in &subset_buf[cut_a..cut_b] {
+                    domain_of[orig] = new_dom;
+                }
+            }
+        }
+        stack.push(cur_dom);
+        stack.push(new_dom);
+    }
+
+    // Canonicalize domain IDs in deterministic ascending order of first atom index.
+    let mut remap = vec![u16::MAX; usize::from(domain_count)];
+    let mut next_id = 0u16;
+    for d in &mut domain_of {
+        let slot = &mut remap[usize::from(*d)];
+        if *slot == u16::MAX {
+            *slot = next_id;
+            next_id += 1;
+        }
+        *d = *slot;
+    }
+
+    let mut cuts = Vec::new();
+    for idx in 1..n {
+        if domain_of[idx] != domain_of[idx - 1] {
+            cuts.push(idx);
+        }
+    }
+    DomakPartition {
+        domain_of,
+        domain_count: next_id,
+        cuts,
+    }
 }
 
 fn select_recursive_domak_cuts(
     mapped: &[MappedGlobularAtom],
     contact_pairs: &[(usize, usize)],
 ) -> Vec<usize> {
-    let n = mapped.len();
-    if n < 2 * MIN_DOMAK_GLOBULE_ATOMS {
-        return Vec::new();
-    }
-    let mut cuts = Vec::new();
-    let mut stack = vec![(0usize, n)];
-    while let Some((lo, hi)) = stack.pop() {
-        if let Some(cut_abs) = find_best_domak_split_in_range(lo, hi, mapped, contact_pairs) {
-            cuts.push(cut_abs);
-            stack.push((lo, cut_abs));
-            stack.push((cut_abs, hi));
-        }
-    }
-    cuts.sort_unstable();
-    cuts
+    select_recursive_domak_domains(mapped, contact_pairs).cuts
 }
 
 fn select_contiguous_run_cut(
@@ -1319,7 +1764,17 @@ mod tests {
             for k in 0..4usize {
                 pairs.push((5 + k, 25 + k));
             }
-            excised_domain_severs_internal_buried_ss_core(&dom_atoms, 0, 60, &pairs)
+            let dom_indices: Vec<usize> = (0..60).collect();
+            let domain_of = vec![0u16; 60];
+            excised_domain_severs_internal_buried_ss_core(
+                &dom_atoms,
+                &dom_indices,
+                DomainMembership {
+                    domain_of: &domain_of,
+                    dom_id: 0,
+                },
+                &pairs,
+            )
         };
 
         // 1. Small flanking crystal gap (G = 4 < 8) retained in construct (q_span = G + 1 = 5),
@@ -1337,5 +1792,272 @@ mod tests {
         // 4. Large flanking crystal gap (G = 12 >= 8) with joint gap + 10-aa buried core excision
         //    (q_span = 1, conservative t_atom_span = 11 >= 1 + 8 = 9) -> DETECTED!
         assert_eq!(build_case(12, 1), Some(24));
+    }
+
+    fn build_inserted_discontinuous_pairs() -> Vec<(usize, usize)> {
+        // Host domain A = A1 (0..60) U A2 (140..200) with realistic globular intra-segment packing
+        // and strong A1<->A2 3D core stitching (90 distinct contacts so every 1-cut fails
+        // SV_1 < 50.0 and A1/A2 remain one unified discontinuous fold), plus compact globular
+        // inserted domain B = (60..140) with weak A<->B contacts (6 contacts).
+        let mut pairs = Vec::new();
+        for &(lo, hi) in &[(0usize, 60usize), (60, 140), (140, 200)] {
+            for i in lo..hi {
+                for j in (i + 5)..hi.min(i + 10) {
+                    pairs.push((i, j));
+                }
+            }
+        }
+        // Long-range hydrophobic-core contacts inside inserted domain B (60..140) so B is one fold
+        for k in 0..35usize {
+            pairs.push((62 + k, 102 + k));
+            pairs.push((62 + k, 104 + k));
+        }
+        // Strong 3D stitching between A1 (0..60) and A2 (140..200): 90 distinct contacts
+        for k in 0..30usize {
+            pairs.push((10 + k, 150 + k));
+            pairs.push((10 + k, 155 + k));
+            pairs.push((10 + k, 160 + k));
+        }
+        // Weak inter-domain interface between A and B: 6 contacts total
+        for k in 0..3usize {
+            pairs.push((50 + k, 65 + k));
+            pairs.push((130 + k, 145 + k));
+        }
+        pairs.sort_unstable();
+        pairs.dedup();
+        pairs
+    }
+
+    #[test]
+    fn test_domak_2cut_inserted_discontinuous_domain_and_projection() {
+        let pairs = build_inserted_discontinuous_pairs();
+        let mapped = mk_loop_chain(200);
+        let mut pos_buf = vec![u32::MAX; 200];
+        let all_idx: Vec<usize> = (0..200).collect();
+        let contacts = build_subset_contacts(&mapped, &all_idx, &mut pos_buf, &pairs)
+            .expect("non-empty contacts");
+        assert!(
+            find_best_1cut_in_subset(&contacts).is_none(),
+            "1-cut must fail when A1 and A2 share 60 core-stitching contacts"
+        );
+        let part = select_recursive_domak_domains(&mapped, &pairs);
+        assert_eq!(part.domain_count, 2);
+        assert_eq!(part.cuts, vec![60, 140]);
+        assert!(part.domain_of[0..60].iter().all(|&d| d == 0));
+        assert!(part.domain_of[60..140].iter().all(|&d| d == 1));
+        assert!(part.domain_of[140..200].iter().all(|&d| d == 0));
+
+        let coord_8a = vec![10u16; 200];
+        let spans = project_domak_cuts_to_construct_domains(&mapped, &coord_8a, &part.cuts, 200);
+        assert_eq!(spans.len(), 3, "2-cut must emit 3 ordered spans: {spans:?}");
+        assert!(spans[0][1] < spans[1][0] && spans[1][1] < spans[2][0]);
+    }
+
+    #[test]
+    fn test_domak_2cut_recursive_multidomain_and_seam_separation() {
+        // (a) 3-domain architecture: D0 (0..70) + A1 (70..120) + B (120..200) + A2 (200..250).
+        let mut pairs = Vec::new();
+        for &(lo, hi) in &[(0usize, 70usize), (70, 120), (120, 200), (200, 250)] {
+            for i in lo..hi {
+                for j in (i + 5)..hi.min(i + 10) {
+                    pairs.push((i, j));
+                }
+            }
+        }
+        // Long-range hydrophobic-core contacts inside inserted domain B (120..200)
+        for k in 0..35usize {
+            pairs.push((122 + k, 162 + k));
+            pairs.push((122 + k, 164 + k));
+        }
+        // Strong A1<->A2 core stitching (75 distinct contacts -> SV_1(A1, A2) << 50.0)
+        for k in 0..25usize {
+            pairs.push((75 + k, 205 + k));
+            pairs.push((75 + k, 210 + k));
+            pairs.push((75 + k, 215 + k));
+        }
+        // Weak inter-domain links
+        pairs.push((60, 75));
+        pairs.push((115, 125));
+        pairs.push((195, 205));
+        pairs.sort_unstable();
+        pairs.dedup();
+
+        let mapped = mk_loop_chain(250);
+        let part = select_recursive_domak_domains(&mapped, &pairs);
+        assert_eq!(part.domain_count, 3);
+        assert_eq!(part.cuts, vec![70, 120, 200]);
+        assert_eq!(part.domain_of[70], part.domain_of[200]);
+        assert_ne!(part.domain_of[0], part.domain_of[70]);
+        assert_ne!(part.domain_of[120], part.domain_of[70]);
+
+        // (b) Discontinuous-subset seam-separation invariant (`INV-W4A-DOMAK-2CUT-2`):
+        // Subset A = [0..40) U [120..210) (total len 130) has an internal seam at local idx 40.
+        // Run 0..40 (len 40 < 50) has no interior cut with >= 25 aa on both sides; run 40..130
+        // (len 90) allows interior cuts strictly in 65..=105 (`>= 25 aa` from seam 40 and end 130).
+        let subset: Vec<usize> = (0..40).chain(120..210).collect();
+        let allowed = build_subset_cut_allowed(&mapped, &subset);
+        assert!(allowed[40], "Exact existing excision seam must be allowed");
+        for (k, &is_ok) in allowed.iter().enumerate().take(40).skip(1) {
+            assert!(
+                !is_ok,
+                "Run 0..40 has length 40 < 50, so no interior cut {k} can keep >= 25 aa on both sides"
+            );
+        }
+        for (k, &is_ok) in allowed.iter().enumerate().take(65).skip(41) {
+            assert!(
+                !is_ok,
+                "Interior cut {k} is within < 25 aa of seam 40 and must be disallowed"
+            );
+        }
+        assert!(
+            allowed[65],
+            "Interior cut 65 is >= 25 aa from both seam 40 and end 130"
+        );
+        for (k, &is_ok) in allowed.iter().enumerate().take(130).skip(106) {
+            assert!(
+                !is_ok,
+                "Interior cut {k} is within < 25 aa of run end 130 and must be disallowed"
+            );
+        }
+    }
+
+    #[test]
+    fn test_domak_2cut_single_domain_and_non_touching_terminal_peel_negative_controls() {
+        // (a) Single dense globular domain (200 aa, strong long-range packing everywhere)
+        let mut dense_pairs = Vec::new();
+        for i in 0..200usize {
+            for j in (i + 5)..200usize {
+                if (j - i) <= 12 || ((i + j) % 7 == 0 && (j - i) <= 140) {
+                    dense_pairs.push((i, j));
+                }
+            }
+        }
+        let mapped = mk_loop_chain(200);
+        assert!(
+            select_recursive_domak_cuts(&mapped, &dense_pairs).is_empty(),
+            "Dense single globular domain must never oversplit under 1-cut or 2-cut"
+        );
+
+        // (b) Non-touching terminal peel: A1=[0..30), B=[30..170), A2=[170..200) with ZERO
+        // A1<->A2 contacts (E(A1, A2) = 0 < MIN_DOMAK_DISCONT_STITCH_CONTACTS = 20), even though
+        // unconstrained SV_2 would exceed threshold. Must be rejected by the 3D stitching guard!
+        let mut peel_pairs = Vec::new();
+        for &(lo, hi) in &[(0usize, 30usize), (30, 170), (170, 200)] {
+            for i in lo..hi {
+                for j in (i + 5)..hi.min(i + 15) {
+                    peel_pairs.push((i, j));
+                }
+            }
+        }
+        // Only moderate cross-contacts preventing 1-cut, ZERO A1<->A2 contacts
+        for k in 0..24usize {
+            peel_pairs.push((5 + k, 35 + k));
+            peel_pairs.push((140 + k, 170 + k));
+        }
+        peel_pairs.sort_unstable();
+        peel_pairs.dedup();
+        let mut pos_buf = vec![u32::MAX; 200];
+        let all_idx: Vec<usize> = (0..200).collect();
+        let contacts = build_subset_contacts(&mapped, &all_idx, &mut pos_buf, &peel_pairs)
+            .expect("non-empty peel contacts");
+        assert!(
+            find_best_2cut_in_subset(&contacts).is_none(),
+            "Non-touching terminal peel with E(A1, A2) == 0 must be rejected"
+        );
+    }
+
+    #[test]
+    fn test_domak_2cut_prohibits_cutting_buried_dssp_sse_on_either_cut() {
+        let pairs = build_inserted_discontinuous_pairs();
+        // Mark entire chain as one continuous DSSP alpha-helix -> neither 1-cut nor 2-cut may fire
+        let all_helix: Vec<MappedGlobularAtom> = (0..200)
+            .map(|i| {
+                mk_atom(
+                    [0.0, 0.0, 0.0],
+                    u16::try_from(i + 1).expect("u16"),
+                    SecondaryStructure::Helix,
+                )
+            })
+            .collect();
+        assert!(
+            select_recursive_domak_cuts(&all_helix, &pairs).is_empty(),
+            "2-cut DOMAK must never cut inside a continuous DSSP Helix"
+        );
+
+        // Place a buried DSSP Helix specifically spanning cut_a = 60 (55..65) and a buried DSSP
+        // Sheet specifically spanning cut_b = 140 (135..145): any emitted cut must stay strictly
+        // outside the SSE interiors (56..=64 and 136..=144).
+        let mut mixed = mk_loop_chain(200);
+        for atom in &mut mixed[55..65] {
+            atom.ss = SecondaryStructure::Helix;
+        }
+        for atom in &mut mixed[135..145] {
+            atom.ss = SecondaryStructure::Sheet;
+        }
+        let cuts = select_recursive_domak_cuts(&mixed, &pairs);
+        for &c in &cuts {
+            assert!(
+                !cut_slices_contiguous_dssp_sse(&mixed, c),
+                "2-cut boundary {c} illegally sliced a buried DSSP secondary-structure element"
+            );
+        }
+    }
+
+    #[test]
+    fn test_domak_2cut_discontinuous_domain_completeness_excision_vs_isolated_insert() {
+        let pairs = build_inserted_discontinuous_pairs();
+        let mk_template_atoms =
+            |retained_range: std::ops::Range<usize>| -> Vec<TemplateGlobularAtom> {
+                (0..200usize)
+                    .map(|i| TemplateGlobularAtom {
+                        ca: [0.0, 0.0, 0.0],
+                        template_pos1: ConstructPos1::try_from_usize(i + 1).expect("pos1"),
+                        polymer_pos1: u32::try_from(i + 1).expect("u32"),
+                        ss: SecondaryStructure::Helix,
+                        construct_pos0: retained_range.contains(&i).then(|| {
+                            ConstructPos0::try_from_usize(i - retained_range.start).expect("c0")
+                        }),
+                        preceded_by_gap: false,
+                    })
+                    .collect()
+            };
+        let mapped = mk_loop_chain(200);
+        let part = select_recursive_domak_domains(&mapped, &pairs);
+        assert_eq!(part.domain_count, 2);
+
+        // Case 1: Clean isolated expression of inserted domain B (60..140) -> Complete!
+        let insert_only = mk_template_atoms(60..140);
+        for dom_id in 0..part.domain_count {
+            let trunc = evaluate_single_template_domain_truncation(
+                &insert_only,
+                DomainMembership {
+                    domain_of: &part.domain_of,
+                    dom_id,
+                },
+                &pairs,
+                true,
+            );
+            assert!(
+                trunc.is_none(),
+                "Clean isolated expression of inserted domain B must not trigger TruncatedFold: {trunc:?}"
+            );
+        }
+
+        // Case 2: Bisecting discontinuous host domain A by retaining A1 + B (0..140) and excising
+        // A2 (140..200) severs all 60 A1<->A2 core contacts -> TruncatedFold on host domain 0!
+        let chopped_host = mk_template_atoms(0..140);
+        let trunc_host = evaluate_single_template_domain_truncation(
+            &chopped_host,
+            DomainMembership {
+                domain_of: &part.domain_of,
+                dom_id: 0,
+            },
+            &pairs,
+            true,
+        );
+        assert!(
+            matches!(trunc_host, Some(DomainCompleteness::TruncatedFold { .. })),
+            "Excising A2 from discontinuous host domain A = A1 U A2 must trigger TruncatedFold: {trunc_host:?}"
+        );
     }
 }

@@ -4,10 +4,10 @@
 //!
 //! Generated reproducibly from reviewed `UniProtKB/Swiss-Prot` (`CC-BY-4.0`) crossed with
 //! `Pfam-A` (`CC0-1.0`), strictly excluding 100% of *Homo sapiens* and *Escherichia coli*
-//! across all strains (`N_train = 511652` Pfam-annotated entries,
-//! `K_qualifying = 110686`, global base rate `p0 = 0.21633`,
-//! Beta-Binomial Empirical Bayes prior `M = 5.0`, `alpha0 = 1.0817`,
-//! `beta0 = 3.9183`, `n_f >= 5`, `p_hat >= 0.75`,
+//! across all strains (`N_train = 511350` Pfam-annotated entries,
+//! `K_qualifying = 110507`, global base rate `p0 = 0.21611`,
+//! Beta-Binomial Empirical Bayes prior `M = 5.0`, `alpha0 = 1.0805`,
+//! `beta0 = 3.9195`, `n_f >= 5`, `p_hat >= 0.75`,
 //! monotone Beta(1,1) single-domain anti-bystander guard `2*k_single >= n_single` for `n_single >= 3`;
 //! Gelman et al. 2013, *Bayesian Data Analysis*, 3rd ed., Ch. 5; Mistry et al. 2021, *NAR* 49:D412).
 //! Zero heap allocation, zero startup precomputation (`INV-INGEST-OVER-STARTUP`),
@@ -49,7 +49,7 @@ pub struct PfamObligateCofactor {
     pub evidence_class: CofactorEvidenceClass,
 }
 
-/// Sorted (by `accession`) `.rodata` table of `833` species-disjoint Empirical Bayes
+/// Sorted (by `accession`) `.rodata` table of `840` species-disjoint Empirical Bayes
 /// obligate enzymatic cofactor Pfam-A families (`INV-EB-PFAM-1`).
 pub const PFAM_OBLIGATE_COFACTOR_FAMILIES: &[PfamObligateCofactor] = &[
     PfamObligateCofactor {
@@ -121,7 +121,7 @@ pub const PFAM_OBLIGATE_COFACTOR_FAMILIES: &[PfamObligateCofactor] = &[
         short_id: "Fer2",
         label: "2Fe-2S cluster",
         cofactor_class: CofactorClass::ProstheticMetalOrRedox,
-        posterior_permille: 971,
+        posterior_permille: 970,
         evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
     },
     PfamObligateCofactor {
@@ -265,7 +265,7 @@ pub const PFAM_OBLIGATE_COFACTOR_FAMILIES: &[PfamObligateCofactor] = &[
         short_id: "Tyrosinase",
         label: "Cu2+",
         cofactor_class: CofactorClass::ProstheticMetalOrRedox,
-        posterior_permille: 909,
+        posterior_permille: 908,
         evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
     },
     PfamObligateCofactor {
@@ -425,7 +425,7 @@ pub const PFAM_OBLIGATE_COFACTOR_FAMILIES: &[PfamObligateCofactor] = &[
         short_id: "Rieske",
         label: "2Fe-2S cluster",
         cofactor_class: CofactorClass::ProstheticMetalOrRedox,
-        posterior_permille: 938,
+        posterior_permille: 937,
         evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
     },
     PfamObligateCofactor {
@@ -481,7 +481,7 @@ pub const PFAM_OBLIGATE_COFACTOR_FAMILIES: &[PfamObligateCofactor] = &[
         short_id: "Cu-oxidase",
         label: "Cu2+",
         cofactor_class: CofactorClass::ProstheticMetalOrRedox,
-        posterior_permille: 760,
+        posterior_permille: 778,
         evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
     },
     PfamObligateCofactor {
@@ -530,6 +530,14 @@ pub const PFAM_OBLIGATE_COFACTOR_FAMILIES: &[PfamObligateCofactor] = &[
         label: "FAD",
         cofactor_class: CofactorClass::ProstheticMetalOrRedox,
         posterior_permille: 968,
+        evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
+    },
+    PfamObligateCofactor {
+        accession: "PF00449",
+        short_id: "Urease_alpha",
+        label: "Ni2+",
+        cofactor_class: CofactorClass::ProstheticMetalOrRedox,
+        posterior_permille: 986,
         evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
     },
     PfamObligateCofactor {
@@ -753,7 +761,7 @@ pub const PFAM_OBLIGATE_COFACTOR_FAMILIES: &[PfamObligateCofactor] = &[
         short_id: "FMO-like",
         label: "FAD",
         cofactor_class: CofactorClass::ProstheticMetalOrRedox,
-        posterior_permille: 897,
+        posterior_permille: 905,
         evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
     },
     PfamObligateCofactor {
@@ -969,7 +977,7 @@ pub const PFAM_OBLIGATE_COFACTOR_FAMILIES: &[PfamObligateCofactor] = &[
         short_id: "FAD_binding_6",
         label: "FAD",
         cofactor_class: CofactorClass::ProstheticMetalOrRedox,
-        posterior_permille: 975,
+        posterior_permille: 974,
         evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
     },
     PfamObligateCofactor {
@@ -1041,7 +1049,7 @@ pub const PFAM_OBLIGATE_COFACTOR_FAMILIES: &[PfamObligateCofactor] = &[
         short_id: "DegT_DnrJ_EryC1",
         label: "PLP (Pyridoxal 5'-phosphate)",
         cofactor_class: CofactorClass::ProstheticMetalOrRedox,
-        posterior_permille: 857,
+        posterior_permille: 855,
         evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
     },
     PfamObligateCofactor {
@@ -1265,7 +1273,7 @@ pub const PFAM_OBLIGATE_COFACTOR_FAMILIES: &[PfamObligateCofactor] = &[
         short_id: "Peptidase_M19",
         label: "Zn2+",
         cofactor_class: CofactorClass::ProstheticMetalOrRedox,
-        posterior_permille: 765,
+        posterior_permille: 759,
         evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
     },
     PfamObligateCofactor {
@@ -1297,7 +1305,7 @@ pub const PFAM_OBLIGATE_COFACTOR_FAMILIES: &[PfamObligateCofactor] = &[
         short_id: "DAO",
         label: "FAD",
         cofactor_class: CofactorClass::ProstheticMetalOrRedox,
-        posterior_permille: 964,
+        posterior_permille: 963,
         evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
     },
     PfamObligateCofactor {
@@ -1369,7 +1377,7 @@ pub const PFAM_OBLIGATE_COFACTOR_FAMILIES: &[PfamObligateCofactor] = &[
         short_id: "DHH",
         label: "Mn2+",
         cofactor_class: CofactorClass::FoldingEssentialLigand,
-        posterior_permille: 865,
+        posterior_permille: 872,
         evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
     },
     PfamObligateCofactor {
@@ -1433,7 +1441,7 @@ pub const PFAM_OBLIGATE_COFACTOR_FAMILIES: &[PfamObligateCofactor] = &[
         short_id: "Reprolysin",
         label: "Zn2+",
         cofactor_class: CofactorClass::ProstheticMetalOrRedox,
-        posterior_permille: 839,
+        posterior_permille: 837,
         evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
     },
     PfamObligateCofactor {
@@ -1513,7 +1521,7 @@ pub const PFAM_OBLIGATE_COFACTOR_FAMILIES: &[PfamObligateCofactor] = &[
         short_id: "FAD_binding_3",
         label: "FAD",
         cofactor_class: CofactorClass::ProstheticMetalOrRedox,
-        posterior_permille: 843,
+        posterior_permille: 857,
         evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
     },
     PfamObligateCofactor {
@@ -1617,7 +1625,7 @@ pub const PFAM_OBLIGATE_COFACTOR_FAMILIES: &[PfamObligateCofactor] = &[
         short_id: "FAD_binding_4",
         label: "FAD",
         cofactor_class: CofactorClass::ProstheticMetalOrRedox,
-        posterior_permille: 960,
+        posterior_permille: 959,
         evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
     },
     PfamObligateCofactor {
@@ -1681,7 +1689,7 @@ pub const PFAM_OBLIGATE_COFACTOR_FAMILIES: &[PfamObligateCofactor] = &[
         short_id: "Peptidase_C9",
         label: "Mg2+",
         cofactor_class: CofactorClass::FoldingEssentialLigand,
-        posterior_permille: 897,
+        posterior_permille: 874,
         evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
     },
     PfamObligateCofactor {
@@ -2033,7 +2041,7 @@ pub const PFAM_OBLIGATE_COFACTOR_FAMILIES: &[PfamObligateCofactor] = &[
         short_id: "T_Ag_DNA_bind",
         label: "Mg2+",
         cofactor_class: CofactorClass::FoldingEssentialLigand,
-        posterior_permille: 849,
+        posterior_permille: 843,
         evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
     },
     PfamObligateCofactor {
@@ -2053,6 +2061,22 @@ pub const PFAM_OBLIGATE_COFACTOR_FAMILIES: &[PfamObligateCofactor] = &[
         evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
     },
     PfamObligateCofactor {
+        accession: "PF02240",
+        short_id: "MCR_gamma",
+        label: "Ni2+ (Coenzyme F430)",
+        cofactor_class: CofactorClass::ProstheticMetalOrRedox,
+        posterior_permille: 755,
+        evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
+    },
+    PfamObligateCofactor {
+        accession: "PF02241",
+        short_id: "MCR_beta",
+        label: "Ni2+ (Coenzyme F430)",
+        cofactor_class: CofactorClass::ProstheticMetalOrRedox,
+        posterior_permille: 755,
+        evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
+    },
+    PfamObligateCofactor {
         accession: "PF02244",
         short_id: "Propep_M14",
         label: "Zn2+",
@@ -2061,11 +2085,19 @@ pub const PFAM_OBLIGATE_COFACTOR_FAMILIES: &[PfamObligateCofactor] = &[
         evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
     },
     PfamObligateCofactor {
+        accession: "PF02249",
+        short_id: "MCR_alpha",
+        label: "Ni2+ (Coenzyme F430)",
+        cofactor_class: CofactorClass::ProstheticMetalOrRedox,
+        posterior_permille: 782,
+        evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
+    },
+    PfamObligateCofactor {
         accession: "PF02272",
         short_id: "DHHA1",
         label: "Zn2+",
         cofactor_class: CofactorClass::ProstheticMetalOrRedox,
-        posterior_permille: 970,
+        posterior_permille: 972,
         evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
     },
     PfamObligateCofactor {
@@ -2105,7 +2137,7 @@ pub const PFAM_OBLIGATE_COFACTOR_FAMILIES: &[PfamObligateCofactor] = &[
         short_id: "ApbE",
         label: "Mg2+",
         cofactor_class: CofactorClass::FoldingEssentialLigand,
-        posterior_permille: 770,
+        posterior_permille: 769,
         evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
     },
     PfamObligateCofactor {
@@ -2313,7 +2345,7 @@ pub const PFAM_OBLIGATE_COFACTOR_FAMILIES: &[PfamObligateCofactor] = &[
         short_id: "TauD",
         label: "Fe2+",
         cofactor_class: CofactorClass::ProstheticMetalOrRedox,
-        posterior_permille: 894,
+        posterior_permille: 893,
         evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
     },
     PfamObligateCofactor {
@@ -2362,6 +2394,14 @@ pub const PFAM_OBLIGATE_COFACTOR_FAMILIES: &[PfamObligateCofactor] = &[
         label: "Molybdopterin",
         cofactor_class: CofactorClass::ProstheticMetalOrRedox,
         posterior_permille: 905,
+        evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
+    },
+    PfamObligateCofactor {
+        accession: "PF02745",
+        short_id: "MCR_alpha_N",
+        label: "Ni2+ (Coenzyme F430)",
+        cofactor_class: CofactorClass::ProstheticMetalOrRedox,
+        posterior_permille: 782,
         evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
     },
     PfamObligateCofactor {
@@ -2442,6 +2482,14 @@ pub const PFAM_OBLIGATE_COFACTOR_FAMILIES: &[PfamObligateCofactor] = &[
         label: "TPP (Thiamine pyrophosphate)",
         cofactor_class: CofactorClass::ProstheticMetalOrRedox,
         posterior_permille: 990,
+        evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
+    },
+    PfamObligateCofactor {
+        accession: "PF02783",
+        short_id: "MCR_beta_N",
+        label: "Ni2+ (Coenzyme F430)",
+        cofactor_class: CofactorClass::ProstheticMetalOrRedox,
+        posterior_permille: 755,
         evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
     },
     PfamObligateCofactor {
@@ -2761,7 +2809,7 @@ pub const PFAM_OBLIGATE_COFACTOR_FAMILIES: &[PfamObligateCofactor] = &[
         short_id: "An_peroxidase",
         label: "Heme (b-type)",
         cofactor_class: CofactorClass::ProstheticMetalOrRedox,
-        posterior_permille: 764,
+        posterior_permille: 761,
         evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
     },
     PfamObligateCofactor {
@@ -2913,7 +2961,7 @@ pub const PFAM_OBLIGATE_COFACTOR_FAMILIES: &[PfamObligateCofactor] = &[
         short_id: "Peptidase_M44",
         label: "Zn2+",
         cofactor_class: CofactorClass::ProstheticMetalOrRedox,
-        posterior_permille: 770,
+        posterior_permille: 769,
         evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
     },
     PfamObligateCofactor {
@@ -3025,7 +3073,7 @@ pub const PFAM_OBLIGATE_COFACTOR_FAMILIES: &[PfamObligateCofactor] = &[
         short_id: "Methyltransf_7",
         label: "Mg2+",
         cofactor_class: CofactorClass::FoldingEssentialLigand,
-        posterior_permille: 799,
+        posterior_permille: 798,
         evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
     },
     PfamObligateCofactor {
@@ -3033,15 +3081,7 @@ pub const PFAM_OBLIGATE_COFACTOR_FAMILIES: &[PfamObligateCofactor] = &[
         short_id: "CdhC",
         label: "4Fe-4S cluster",
         cofactor_class: CofactorClass::ProstheticMetalOrRedox,
-        posterior_permille: 770,
-        evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
-    },
-    PfamObligateCofactor {
-        accession: "PF03652",
-        short_id: "RuvX",
-        label: "Mg2+ / Mn2+",
-        cofactor_class: CofactorClass::FoldingEssentialLigand,
-        posterior_permille: 993,
+        posterior_permille: 769,
         evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
     },
     PfamObligateCofactor {
@@ -3218,6 +3258,14 @@ pub const PFAM_OBLIGATE_COFACTOR_FAMILIES: &[PfamObligateCofactor] = &[
         label: "4Fe-4S cluster",
         cofactor_class: CofactorClass::ProstheticMetalOrRedox,
         posterior_permille: 885,
+        evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
+    },
+    PfamObligateCofactor {
+        accession: "PF04115",
+        short_id: "Ureidogly_lyase",
+        label: "Ni2+",
+        cofactor_class: CofactorClass::ProstheticMetalOrRedox,
+        posterior_permille: 909,
         evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
     },
     PfamObligateCofactor {
@@ -3529,7 +3577,7 @@ pub const PFAM_OBLIGATE_COFACTOR_FAMILIES: &[PfamObligateCofactor] = &[
         short_id: "MIOX",
         label: "Fe2+",
         cofactor_class: CofactorClass::ProstheticMetalOrRedox,
-        posterior_permille: 770,
+        posterior_permille: 769,
         evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
     },
     PfamObligateCofactor {
@@ -3713,7 +3761,7 @@ pub const PFAM_OBLIGATE_COFACTOR_FAMILIES: &[PfamObligateCofactor] = &[
         short_id: "Polyoma_lg_T_C",
         label: "Mg2+",
         cofactor_class: CofactorClass::FoldingEssentialLigand,
-        posterior_permille: 849,
+        posterior_permille: 843,
         evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
     },
     PfamObligateCofactor {
@@ -3969,7 +4017,7 @@ pub const PFAM_OBLIGATE_COFACTOR_FAMILIES: &[PfamObligateCofactor] = &[
         short_id: "Pyr_redox_2",
         label: "FAD",
         cofactor_class: CofactorClass::ProstheticMetalOrRedox,
-        posterior_permille: 950,
+        posterior_permille: 951,
         evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
     },
     PfamObligateCofactor {
@@ -4001,7 +4049,7 @@ pub const PFAM_OBLIGATE_COFACTOR_FAMILIES: &[PfamObligateCofactor] = &[
         short_id: "BBE",
         label: "FAD",
         cofactor_class: CofactorClass::ProstheticMetalOrRedox,
-        posterior_permille: 913,
+        posterior_permille: 910,
         evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
     },
     PfamObligateCofactor {
@@ -4097,7 +4145,7 @@ pub const PFAM_OBLIGATE_COFACTOR_FAMILIES: &[PfamObligateCofactor] = &[
         short_id: "P4Ha_N",
         label: "Fe2+",
         cofactor_class: CofactorClass::ProstheticMetalOrRedox,
-        posterior_permille: 770,
+        posterior_permille: 769,
         evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
     },
     PfamObligateCofactor {
@@ -4234,6 +4282,14 @@ pub const PFAM_OBLIGATE_COFACTOR_FAMILIES: &[PfamObligateCofactor] = &[
         label: "Mg2+",
         cofactor_class: CofactorClass::FoldingEssentialLigand,
         posterior_permille: 920,
+        evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
+    },
+    PfamObligateCofactor {
+        accession: "PF08753",
+        short_id: "NikR_C",
+        label: "Ni2+",
+        cofactor_class: CofactorClass::ProstheticMetalOrRedox,
+        posterior_permille: 952,
         evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
     },
     PfamObligateCofactor {
@@ -4737,7 +4793,7 @@ pub const PFAM_OBLIGATE_COFACTOR_FAMILIES: &[PfamObligateCofactor] = &[
         short_id: "FAD_oxidored",
         label: "FAD",
         cofactor_class: CofactorClass::ProstheticMetalOrRedox,
-        posterior_permille: 852,
+        posterior_permille: 874,
         evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
     },
     PfamObligateCofactor {
@@ -4977,7 +5033,7 @@ pub const PFAM_OBLIGATE_COFACTOR_FAMILIES: &[PfamObligateCofactor] = &[
         short_id: "NAD_binding_8",
         label: "FAD",
         cofactor_class: CofactorClass::ProstheticMetalOrRedox,
-        posterior_permille: 790,
+        posterior_permille: 797,
         evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
     },
     PfamObligateCofactor {
@@ -5121,7 +5177,7 @@ pub const PFAM_OBLIGATE_COFACTOR_FAMILIES: &[PfamObligateCofactor] = &[
         short_id: "Metallophos_C",
         label: "Fe2+",
         cofactor_class: CofactorClass::ProstheticMetalOrRedox,
-        posterior_permille: 797,
+        posterior_permille: 796,
         evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
     },
     PfamObligateCofactor {
@@ -5257,7 +5313,7 @@ pub const PFAM_OBLIGATE_COFACTOR_FAMILIES: &[PfamObligateCofactor] = &[
         short_id: "Reductase_C",
         label: "FAD",
         cofactor_class: CofactorClass::ProstheticMetalOrRedox,
-        posterior_permille: 841,
+        posterior_permille: 836,
         evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
     },
     PfamObligateCofactor {
@@ -5289,7 +5345,7 @@ pub const PFAM_OBLIGATE_COFACTOR_FAMILIES: &[PfamObligateCofactor] = &[
         short_id: "NUDIX_4",
         label: "4Fe-4S cluster",
         cofactor_class: CofactorClass::ProstheticMetalOrRedox,
-        posterior_permille: 770,
+        posterior_permille: 769,
         evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
     },
     PfamObligateCofactor {
@@ -5305,7 +5361,7 @@ pub const PFAM_OBLIGATE_COFACTOR_FAMILIES: &[PfamObligateCofactor] = &[
         short_id: "zf-C6H2",
         label: "Co2+ (Cobalt)",
         cofactor_class: CofactorClass::ProstheticMetalOrRedox,
-        posterior_permille: 770,
+        posterior_permille: 769,
         evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
     },
     PfamObligateCofactor {
@@ -5717,14 +5773,6 @@ pub const PFAM_OBLIGATE_COFACTOR_FAMILIES: &[PfamObligateCofactor] = &[
         evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
     },
     PfamObligateCofactor {
-        accession: "PF18323",
-        short_id: "CSN5_C",
-        label: "Mg2+ / Mn2+",
-        cofactor_class: CofactorClass::FoldingEssentialLigand,
-        posterior_permille: 830,
-        evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
-    },
-    PfamObligateCofactor {
         accession: "PF18331",
         short_id: "PKHD_C",
         label: "Fe2+",
@@ -5737,7 +5785,7 @@ pub const PFAM_OBLIGATE_COFACTOR_FAMILIES: &[PfamObligateCofactor] = &[
         short_id: "Molybdopterin_N",
         label: "Molybdopterin",
         cofactor_class: CofactorClass::ProstheticMetalOrRedox,
-        posterior_permille: 770,
+        posterior_permille: 769,
         evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
     },
     PfamObligateCofactor {
@@ -5785,7 +5833,7 @@ pub const PFAM_OBLIGATE_COFACTOR_FAMILIES: &[PfamObligateCofactor] = &[
         short_id: "tRNA_bind_4",
         label: "Zn2+",
         cofactor_class: CofactorClass::ProstheticMetalOrRedox,
-        posterior_permille: 770,
+        posterior_permille: 769,
         evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
     },
     PfamObligateCofactor {
@@ -5817,7 +5865,7 @@ pub const PFAM_OBLIGATE_COFACTOR_FAMILIES: &[PfamObligateCofactor] = &[
         short_id: "nos_propeller_2",
         label: "Ca2+",
         cofactor_class: CofactorClass::FoldingEssentialLigand,
-        posterior_permille: 770,
+        posterior_permille: 769,
         evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
     },
     PfamObligateCofactor {
@@ -5857,7 +5905,7 @@ pub const PFAM_OBLIGATE_COFACTOR_FAMILIES: &[PfamObligateCofactor] = &[
         short_id: "ASMase_C",
         label: "Zn2+",
         cofactor_class: CofactorClass::ProstheticMetalOrRedox,
-        posterior_permille: 770,
+        posterior_permille: 769,
         evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
     },
     PfamObligateCofactor {
@@ -5905,7 +5953,7 @@ pub const PFAM_OBLIGATE_COFACTOR_FAMILIES: &[PfamObligateCofactor] = &[
         short_id: "ACS_CODH_B_C",
         label: "4Fe-4S cluster",
         cofactor_class: CofactorClass::ProstheticMetalOrRedox,
-        posterior_permille: 770,
+        posterior_permille: 769,
         evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
     },
     PfamObligateCofactor {
@@ -6057,7 +6105,7 @@ pub const PFAM_OBLIGATE_COFACTOR_FAMILIES: &[PfamObligateCofactor] = &[
         short_id: "nsP3_ZBD",
         label: "Mg2+",
         cofactor_class: CofactorClass::FoldingEssentialLigand,
-        posterior_permille: 900,
+        posterior_permille: 878,
         evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
     },
     PfamObligateCofactor {
@@ -6249,7 +6297,7 @@ pub const PFAM_OBLIGATE_COFACTOR_FAMILIES: &[PfamObligateCofactor] = &[
         short_id: "MTHFR_C",
         label: "FAD",
         cofactor_class: CofactorClass::ProstheticMetalOrRedox,
-        posterior_permille: 770,
+        posterior_permille: 769,
         evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
     },
     PfamObligateCofactor {
@@ -6457,7 +6505,7 @@ pub const PFAM_OBLIGATE_COFACTOR_FAMILIES: &[PfamObligateCofactor] = &[
         short_id: "TPR_P4H",
         label: "Fe2+",
         cofactor_class: CofactorClass::ProstheticMetalOrRedox,
-        posterior_permille: 770,
+        posterior_permille: 769,
         evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
     },
     PfamObligateCofactor {
@@ -6513,7 +6561,7 @@ pub const PFAM_OBLIGATE_COFACTOR_FAMILIES: &[PfamObligateCofactor] = &[
         short_id: "THR4_C",
         label: "PLP (Pyridoxal 5'-phosphate)",
         cofactor_class: CofactorClass::ProstheticMetalOrRedox,
-        posterior_permille: 770,
+        posterior_permille: 769,
         evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
     },
     PfamObligateCofactor {
@@ -6625,7 +6673,7 @@ pub const PFAM_OBLIGATE_COFACTOR_FAMILIES: &[PfamObligateCofactor] = &[
         short_id: "PAZ_Dcl1",
         label: "Mg2+",
         cofactor_class: CofactorClass::FoldingEssentialLigand,
-        posterior_permille: 770,
+        posterior_permille: 769,
         evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
     },
     PfamObligateCofactor {
@@ -6682,6 +6730,14 @@ pub const PFAM_OBLIGATE_COFACTOR_FAMILIES: &[PfamObligateCofactor] = &[
         label: "Mg2+",
         cofactor_class: CofactorClass::FoldingEssentialLigand,
         posterior_permille: 975,
+        evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
+    },
+    PfamObligateCofactor {
+        accession: "PF27537",
+        short_id: "HoxH",
+        label: "Ni2+",
+        cofactor_class: CofactorClass::ProstheticMetalOrRedox,
+        posterior_permille: 894,
         evidence_class: CofactorEvidenceClass::PfamEmpiricalBayes,
     },
     PfamObligateCofactor {
@@ -6742,6 +6798,34 @@ pub const PFAM_CYTOCHROME_C_FAMILIES: &[(&str, &str)] = &[
     ("PF13442", "Cytochrome_CBB3"),
     ("PF14537", "Cytochrom_C3"),
     ("PF14715", "Cytochrom_C_3"),
+];
+
+/// Sorted (by `accession`) `.rodata` allowlist of biochemically Ni-specific physiological
+/// metalloenzyme, Ni-sensor, and Ni-metallochaperone Pfam-A families (`INV-W4A-NI-PFAM-ALLOWLIST-1`;
+/// Maroney & Ciurli 2014, *Chem. Rev.* 114:4206; Boer, Mulrooney & Hausinger 2014, *ABB* 544:142;
+/// Alfano & Cavazza 2020, *Protein Sci.* 29:1071). Excludes IMAC crystal artifacts and pan-metal
+/// superfamilies (`PF00903`, `PF01979`, `PF02492`).
+pub const PFAM_PHYSIOLOGICAL_NI_FAMILIES: &[(&str, &str)] = &[
+    ("PF00374", "NiFeSe_Hases"),
+    ("PF00449", "Urease_alpha"),
+    ("PF01155", "HypA"),
+    ("PF02240", "MCR_gamma"),
+    ("PF02241", "MCR_beta"),
+    ("PF02249", "MCR_alpha"),
+    ("PF02745", "MCR_alpha_N"),
+    ("PF02783", "MCR_beta_N"),
+    ("PF02814", "UreE_N"),
+    ("PF03598", "CdhC"),
+    ("PF04115", "Ureidogly_lyase"),
+    ("PF05194", "UreE_C"),
+    ("PF08753", "NikR_C"),
+    ("PF09055", "Sod_Ni"),
+    ("PF09861", "Lar_N"),
+    ("PF18473", "Urease_linker"),
+    ("PF18537", "CODH_A_N"),
+    ("PF19436", "ACS_CODH_B_C"),
+    ("PF21113", "LarA_C"),
+    ("PF27537", "HoxH"),
 ];
 
 /// Looks up a Pfam family accession (`PFxxxxx`, optionally with `.version`) or canonical Pfam
@@ -6809,6 +6893,38 @@ pub fn is_pfam_cytochrome_c_family(family_name: &str) -> bool {
     })
 }
 
+/// Returns `true` if `family_name` matches a peer-reviewed biochemically Ni-specific physiological
+/// metalloenzyme, Ni-sensor, or Ni-metallochaperone Pfam family (`PF00449` / `Urease_alpha`,
+/// `PF27537` / `HoxH`, `PF08753` / `NikR_C`, `PF02249` / `MCR_alpha`, etc.;
+/// `INV-W4A-NI-PFAM-ALLOWLIST-1`).
+#[must_use]
+pub fn is_pfam_physiological_ni_family(family_name: &str) -> bool {
+    let trimmed = family_name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let base = trimmed.split('.').next().unwrap_or(trimmed);
+    if base.len() == 7
+        && base.as_bytes()[0].eq_ignore_ascii_case(&b'P')
+        && base.as_bytes()[1].eq_ignore_ascii_case(&b'F')
+        && base.as_bytes()[2..].iter().all(u8::is_ascii_digit)
+    {
+        let mut upper = [0u8; 7];
+        upper[0] = b'P';
+        upper[1] = b'F';
+        upper[2..7].copy_from_slice(&base.as_bytes()[2..7]);
+        let Ok(key) = core::str::from_utf8(&upper) else {
+            return false;
+        };
+        return PFAM_PHYSIOLOGICAL_NI_FAMILIES
+            .binary_search_by_key(&key, |&(acc, _)| acc)
+            .is_ok();
+    }
+    PFAM_PHYSIOLOGICAL_NI_FAMILIES
+        .iter()
+        .any(|&(_, short_id)| trimmed.eq_ignore_ascii_case(short_id))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6847,6 +6963,14 @@ mod tests {
                 entry.label,
                 entry.accession
             );
+            if entry.label.contains("Ni") {
+                assert!(
+                    is_pfam_physiological_ni_family(entry.accession),
+                    "Non-allowlisted family {} must never receive a Ni cofactor label '{}'",
+                    entry.accession,
+                    entry.label
+                );
+            }
         }
 
         // Canonical obligate enzymatic cofactor families retained
@@ -6864,17 +6988,54 @@ mod tests {
             );
         }
 
-        // Structural zinc-finger & bystander/promiscuous families naturally excluded by EB
+        // Authentic physiological Ni-metalloenzyme / Ni-sensor families admitted via allowlist
+        for (acc, expected_label) in [
+            ("PF00449", "Ni2+"),
+            ("PF02249", "Ni2+ (Coenzyme F430)"),
+            ("PF04115", "Ni2+"),
+            ("PF08753", "Ni2+"),
+            ("PF27537", "Ni2+"),
+        ] {
+            let entry = lookup_pfam_obligate_cofactor(acc)
+                .unwrap_or_else(|| panic!("Expected physiological Ni family {acc} in EB table"));
+            assert_eq!(entry.label, expected_label, "Unexpected Ni label for {acc}");
+            assert_eq!(entry.cofactor_class, CofactorClass::ProstheticMetalOrRedox);
+        }
+
+        // Structural zinc-finger, bystander/promiscuous, and non-allowlisted Ni/pan-metal families excluded
         for excluded in [
             "PF00069", "PF00096", "PF00105", "PF00320", "PF00642", "PF00017", "PF00018", "PF00169",
-            "PF00240",
+            "PF00240", "PF00903", "PF01979", "PF01402", "PF01743", "PF01966", "PF02492", "PF00547",
+            "PF00699",
         ] {
             assert!(
                 lookup_pfam_obligate_cofactor(excluded).is_none(),
-                "Non-obligate/structural/bystander family {excluded} must be excluded by EB"
+                "Non-obligate/structural/bystander/non-allowlisted-Ni family {excluded} must be excluded by EB"
             );
         }
+        // Obligate Mg2+ family with incidental Swiss-Prot Ni annotation stays strictly Mg2+ (never Ni2+)
+        let polya = lookup_pfam_obligate_cofactor("PF12627").expect("PF12627 PolyA_pol_RNAbd");
+        assert_eq!(polya.label, "Mg2+");
+        assert!(!is_pfam_physiological_ni_family("PF12627"));
         assert!(lookup_pfam_obligate_cofactor("").is_none());
+
+        // Physiological Ni allowlist table strictly sorted and helper case/version-normalized
+        for w in PFAM_PHYSIOLOGICAL_NI_FAMILIES.windows(2) {
+            assert!(
+                w[0].0 < w[1].0,
+                "PFAM_PHYSIOLOGICAL_NI_FAMILIES must be strictly sorted: {} vs {}",
+                w[0].0,
+                w[1].0
+            );
+        }
+        assert!(is_pfam_physiological_ni_family("PF00449.26"));
+        assert!(is_pfam_physiological_ni_family("pf08753"));
+        assert!(is_pfam_physiological_ni_family("Urease_alpha"));
+        assert!(is_pfam_physiological_ni_family("Sod_Ni"));
+        assert!(!is_pfam_physiological_ni_family("PF00903"));
+        assert!(!is_pfam_physiological_ni_family("PF01979"));
+        assert!(!is_pfam_physiological_ni_family("PF01402"));
+        assert!(!is_pfam_physiological_ni_family(""));
     }
 
     #[test]
