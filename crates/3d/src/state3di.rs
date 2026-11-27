@@ -84,7 +84,8 @@ pub fn resolve_residue_cb(atom: &BackboneResidueAtoms) -> [f32; 3] {
     }
 }
 
-/// Computes the Foldseek virtual interaction center `V_i = C_{alpha,i} + 1.5 * (C_{beta,i} - C_{alpha,i})`
+/// Computes the `State3Di-v2` virtual interaction center `V_i = C_{alpha,i} + 1.5 * (C_{beta,i} - C_{alpha,i})`
+/// (~2.30 Å along the `C_alpha -> C_beta` vector, distinct from Foldseek's rotated 2.0 Å virtual center),
 /// using [`resolve_residue_cb`] so Glycine (`cb == ca`) reconstructs a non-collapsed tetrahedral virtual center.
 #[inline]
 #[must_use]

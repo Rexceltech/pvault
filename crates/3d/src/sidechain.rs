@@ -42,7 +42,7 @@ const HIS_CB_CG_ND1_ANGLE_DEG: f32 = 122.7;
 const HIS_CG_CD2_LEN_A: f32 = 1.354;
 const HIS_CB_CG_CD2_ANGLE_DEG: f32 = 131.2;
 const HIS_ND1_CE1_LEN_A: f32 = 1.321;
-const HIS_CG_ND1_CE1_ANGLE_DEG: f32 = 109.0;
+const HIS_CG_ND1_CE1_ANGLE_DEG: f32 = 109.3;
 const HIS_CD2_NE2_LEN_A: f32 = 1.374;
 const HIS_CG_CD2_NE2_ANGLE_DEG: f32 = 107.2;
 
@@ -1159,15 +1159,17 @@ fn append_aromatic_ring_sidechain(out: &mut ResidueAllAtoms, parent: &SidechainB
             out.push_bond(ce1_i, ne2_i, false);
         }
         Residue::W => {
+            // Engh & Huber (1991) Acta Cryst. A47:392-400 Table 2 & 3 Trp indole geometry:
+            // closes NE1-CE2 to 1.372 A (canonical 1.370 A) and CZ3-CH2 to 1.403 A (canonical 1.400 A).
             let cg = place(n, ca, cb, 1.498, 113.8, chis[0]);
-            let cd1 = place(ca, cb, cg, 1.365, 126.4, chis[1]);
-            let cd2 = place(ca, cb, cg, 1.433, 126.4, chis[1] + PI);
+            let cd1 = place(ca, cb, cg, 1.365, 126.9, chis[1]);
+            let cd2 = place(ca, cb, cg, 1.433, 126.8, chis[1] + PI);
             let ne1 = place(cb, cg, cd1, 1.374, 110.2, PI);
             let ce2 = place(cb, cg, cd2, 1.409, 107.2, PI);
-            let ce3 = place(cb, cg, cd2, 1.400, 132.8, 0.0);
-            let cz2 = place(cg, cd2, ce2, 1.394, 120.0, PI);
-            let cz3 = place(cg, cd2, ce3, 1.394, 120.0, PI);
-            let ch2 = place(cd2, ce2, cz2, 1.394, 120.0, 0.0);
+            let ce3 = place(cb, cg, cd2, 1.398, 134.0, 0.0);
+            let cz2 = place(cg, cd2, ce2, 1.394, 122.4, PI);
+            let cz3 = place(cg, cd2, ce3, 1.382, 118.8, PI);
+            let ch2 = place(cd2, ce2, cz2, 1.368, 117.5, 0.0);
             let cg_i = out.push_atom(side_atom(cg, " CG ", "CG", AtomElement::Carbon, col));
             let cd1_i = out.push_atom(side_atom(cd1, " CD1", "CD1", AtomElement::Carbon, col));
             let cd2_i = out.push_atom(side_atom(cd2, " CD2", "CD2", AtomElement::Carbon, col));
@@ -1790,6 +1792,80 @@ mod tests {
         assert!(
             dist(se_1chi, se_modal) > 0.2,
             "1-chi SEC should differ from modal -60 deg when chi1=-1.25 rad"
+        );
+    }
+
+    #[test]
+    fn test_f3_trp_and_his_engh_huber_1991_ring_closure_geometry() {
+        fn bond_angle_deg(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> f32 {
+            let v1 = sub(a, b);
+            let v2 = sub(c, b);
+            let cos_t = (dot(v1, v2) / (dot(v1, v1).sqrt() * dot(v2, v2).sqrt())).clamp(-1.0, 1.0);
+            cos_t.acos().to_degrees()
+        }
+
+        let seq = [Residue::W, Residue::H];
+        let angles = [(-1.05, -0.78, core::f32::consts::PI); 2];
+        let bb = synthesize_ideal_backbone(&seq, &angles);
+
+        // 1. Tryptophan indole 5-ring & 6-ring closure (Engh & Huber 1991 Table 2 & 3).
+        let trp = reconstruct_residue_heavy_atoms(Residue::W, 0, &bb[0], None);
+        let cg = find_atom_pos(&trp, "CG");
+        let cd1 = find_atom_pos(&trp, "CD1");
+        let cd2 = find_atom_pos(&trp, "CD2");
+        let ne1 = find_atom_pos(&trp, "NE1");
+        let ce2 = find_atom_pos(&trp, "CE2");
+        let ce3 = find_atom_pos(&trp, "CE3");
+        let cz2 = find_atom_pos(&trp, "CZ2");
+        let cz3 = find_atom_pos(&trp, "CZ3");
+        let ch2 = find_atom_pos(&trp, "CH2");
+
+        let ne1_ce2 = dist(ne1, ce2);
+        let cz3_ch2 = dist(cz3, ch2);
+        assert!(
+            (ne1_ce2 - 1.370).abs() < 0.01,
+            "Trp NE1-CE2 ring-closure bond must match canonical 1.370 A within < 0.01 A, got {ne1_ce2:.4} A"
+        );
+        assert!(
+            (cz3_ch2 - 1.400).abs() < 0.01,
+            "Trp CZ3-CH2 ring-closure bond must match canonical 1.400 A within < 0.01 A, got {cz3_ch2:.4} A"
+        );
+
+        let trp_angles = [
+            ("CD1-CG-CD2", bond_angle_deg(cd1, cg, cd2), 106.3),
+            ("CG-CD1-NE1", bond_angle_deg(cg, cd1, ne1), 110.2),
+            ("CD1-NE1-CE2", bond_angle_deg(cd1, ne1, ce2), 108.9),
+            ("NE1-CE2-CD2", bond_angle_deg(ne1, ce2, cd2), 107.4),
+            ("CG-CD2-CE2", bond_angle_deg(cg, cd2, ce2), 107.2),
+            ("CE3-CD2-CE2", bond_angle_deg(ce3, cd2, ce2), 118.8),
+            ("CD2-CE2-CZ2", bond_angle_deg(cd2, ce2, cz2), 122.4),
+            ("CE2-CZ2-CH2", bond_angle_deg(ce2, cz2, ch2), 117.5),
+            ("CZ2-CH2-CZ3", bond_angle_deg(cz2, ch2, cz3), 121.3),
+            ("CH2-CZ3-CE3", bond_angle_deg(ch2, cz3, ce3), 121.2),
+            ("CD2-CE3-CZ3", bond_angle_deg(cd2, ce3, cz3), 118.8),
+        ];
+        for (name, actual, expected) in trp_angles {
+            assert!(
+                (actual - expected).abs() < 0.5,
+                "Trp {name} angle must match Engh & Huber (1991) {expected:.1} deg within < 0.5 deg, got {actual:.2} deg"
+            );
+        }
+
+        // 2. Histidine imidazole ring closure (Engh & Huber 1991 CG-ND1-CE1 = 109.3 deg).
+        let his = reconstruct_residue_heavy_atoms(Residue::H, 1, &bb[1], None);
+        let h_cg = find_atom_pos(&his, "CG");
+        let h_nd1 = find_atom_pos(&his, "ND1");
+        let h_ce1 = find_atom_pos(&his, "CE1");
+        let h_ne2 = find_atom_pos(&his, "NE2");
+        let ce1_ne2 = dist(h_ce1, h_ne2);
+        assert!(
+            (ce1_ne2 - 1.320).abs() < 0.01,
+            "His CE1-NE2 ring-closure bond must match canonical 1.320 A within < 0.01 A, got {ce1_ne2:.4} A"
+        );
+        let cg_nd1_ce1 = bond_angle_deg(h_cg, h_nd1, h_ce1);
+        assert!(
+            (cg_nd1_ce1 - 109.3).abs() < 0.1,
+            "His CG-ND1-CE1 angle must be 109.3 deg, got {cg_nd1_ce1:.2} deg"
         );
     }
 }

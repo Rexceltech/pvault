@@ -190,7 +190,7 @@ fn evaluate_serp_window(
     let mut max_sap = 0.0f32;
     let mut sum_entropy = 0.0f32;
     let mut sum_mobility_bonus = 0.0f32;
-    let mut any_msa = false;
+    let mut msa_count = 0usize;
     let mut keq_indices = [0usize; 5];
     let mut keq_len = 0usize;
 
@@ -219,24 +219,29 @@ fn evaluate_serp_window(
             sum_mobility_bonus += 0.5 * z.clamp(0.0, 3.0);
         }
         if prior.has_msa_coverage {
-            any_msa = true;
+            if !prior.shannon_entropy_bits.is_finite() {
+                return None;
+            }
+            msa_count += 1;
             sum_entropy += prior.shannon_entropy_bits;
         }
         if is_serp_high_entropy_residue(prior.wt_residue)
             && spot.hse_up <= 8
-            && (!prior.has_msa_coverage || prior.shannon_entropy_bits >= 0.80)
+            && prior.has_msa_coverage
+            && prior.shannon_entropy_bits.is_finite()
+            && prior.shannon_entropy_bits >= 0.80
         {
             keq_indices[keq_len] = idx;
             keq_len += 1;
         }
     }
 
-    if keq_len < 2 {
+    if keq_len < 2 || msa_count < 2 {
         return None;
     }
     let inv_w = 1.0 / (win_len as f32);
-    let mean_entropy = if any_msa { sum_entropy * inv_w } else { 0.0 };
-    if any_msa && mean_entropy < 0.80 {
+    let mean_entropy = sum_entropy / (msa_count as f32);
+    if !mean_entropy.is_finite() || mean_entropy < 0.80 {
         return None;
     }
 
@@ -253,7 +258,7 @@ fn evaluate_serp_window(
         &keq_indices[..keq_len],
         window_solubility_guarded,
     );
-    if suggested_substitutions.is_empty() {
+    if suggested_substitutions.len() < 2 {
         return None;
     }
 
@@ -264,7 +269,10 @@ fn evaluate_serp_window(
 
     let end_pos_typed = inp.priors[end - 1].construct_pos?;
     let span = pvault_core::types::ConstructSpan1::try_new(first_pos_typed, end_pos_typed)?;
-    let score = (keq_len as f32) * 10.0 + (10.0 - mean_hse) + mean_entropy + mean_mobility_bonus;
+    let score = (suggested_substitutions.len() as f32) * 10.0
+        + (10.0 - mean_hse)
+        + mean_entropy
+        + mean_mobility_bonus;
     Some((
         score,
         SerpPatchDto {
@@ -295,9 +303,11 @@ pub fn detect_serp_crystallization_patches(
 }
 
 /// Polymer-gap-aware canonical scored `SERp` crystallization patch detector
-/// (`INV-D2-SERP-APPLICABILITY-5`, `INV-D3-MULTIDOMAIN-3D-PROJECTION-4`), returning surviving
-/// non-overlapping `(canonical_derewenda_carugo_argos_score, SerpPatchDto)` tuples sorted
-/// descending by score (tie-broken ascending by `span.start_1based()`).
+/// (`INV-D2-SERP-APPLICABILITY-5`, `INV-D3-MULTIDOMAIN-3D-PROJECTION-4`), returning **all**
+/// surviving non-overlapping `(canonical_derewenda_carugo_argos_score, SerpPatchDto)` tuples
+/// sorted descending by score (tie-broken ascending by `span.start_1based()`) without prematurely
+/// truncating to [`MAX_REPORTED_SERP_PATCHES`], so downstream colloidal charge guards can filter
+/// before applying the reporting cap.
 #[must_use]
 pub fn detect_serp_crystallization_patches_scored(
     atoms: &[BackboneResidueAtoms],
@@ -363,9 +373,6 @@ pub fn detect_serp_crystallization_patches_scored(
             .all(|&(cs, ce, _, _)| end <= cs || start >= ce)
         {
             chosen.push((start, end, score, patch));
-            if chosen.len() >= MAX_REPORTED_SERP_PATCHES {
-                break;
-            }
         }
     }
     chosen.into_iter().map(|(_, _, s, p)| (s, p)).collect()
@@ -389,6 +396,7 @@ pub fn detect_serp_crystallization_patches_with_gaps(
         gap_runs,
     )
     .into_iter()
+    .take(MAX_REPORTED_SERP_PATCHES)
     .map(|(_, p)| p)
     .collect();
     chosen.sort_by_key(|p| p.span.start_1based());
@@ -490,5 +498,145 @@ mod tests {
             build_serp_substitutions(&hotspots, &priors, &keq_indices, true);
         assert!(guarded_flag);
         assert_eq!(subs_guarded, vec!["K2S", "Q3T"]);
+    }
+
+    fn build_six_serp_patch_fixture(
+        has_msa: bool,
+    ) -> (
+        Vec<BackboneResidueAtoms>,
+        Vec<ResidueSpatialHotspot>,
+        Vec<ResidueEvolutionaryPrior>,
+    ) {
+        let mut seq_str = String::new();
+        for patch_idx in 0..6 {
+            seq_str.push_str("AAAAA");
+            if patch_idx == 5 {
+                seq_str.push_str("KEE");
+            } else {
+                seq_str.push_str("KEK");
+            }
+        }
+        seq_str.push_str("AAAAA");
+        let residues = residues_from_str(&seq_str);
+        let n = residues.len();
+        let atoms = (0..n)
+            .map(|i| {
+                #[expect(clippy::cast_precision_loss, reason = "n < 100 fits exactly in f32")]
+                let x = (i as f32) * 3.8;
+                BackboneResidueAtoms {
+                    n: [x - 1.2, 0.0, 0.0],
+                    ca: [x, 0.0, 0.0],
+                    c: [x + 1.2, 0.0, 0.0],
+                    o: [x + 1.2, 1.2, 0.0],
+                    cb: [x, -1.5, 0.0],
+                }
+            })
+            .collect();
+        let hotspots = (0..n)
+            .map(|i| ResidueSpatialHotspot {
+                residue_idx: u16::try_from(i).expect("idx"),
+                hse_up: 3,
+                hse_down: 2,
+                coord_8a: 3,
+                coord_10a: 5,
+                shannon_entropy_bits: 2.0,
+                contact_entropy_8a: 2.0,
+                quadrant: HotspotQuadrant::SurfaceMutable,
+                sap_8a: 0.25,
+                cys_redox_state: None,
+            })
+            .collect();
+        let priors = residues
+            .iter()
+            .enumerate()
+            .map(|(i, &wt)| ResidueEvolutionaryPrior {
+                construct_pos: pvault_core::types::ConstructPos1::try_from_usize(i + 1),
+                wt_residue: wt,
+                shannon_entropy_bits: 2.2,
+                occupancy: 0.90,
+                has_msa_coverage: has_msa,
+                ..ResidueEvolutionaryPrior::default()
+            })
+            .collect();
+        (atoms, hotspots, priors)
+    }
+
+    #[test]
+    fn serp_enforces_unaligned_loop_conservation_and_untruncated_scored_pool() {
+        let (atoms, hotspots, unaligned_priors) = build_six_serp_patch_fixture(false);
+        assert!(
+            detect_serp_crystallization_patches_scored(
+                &atoms,
+                &hotspots,
+                &unaligned_priors,
+                PerResidue3dQuality::Unannotated,
+                &[],
+            )
+            .is_empty(),
+            "Unaligned loop residues lacking MSA coverage must never bypass SERp conservation"
+        );
+
+        let (atoms, hotspots, aligned_priors) = build_six_serp_patch_fixture(true);
+        let scored = detect_serp_crystallization_patches_scored(
+            &atoms,
+            &hotspots,
+            &aligned_priors,
+            PerResidue3dQuality::Unannotated,
+            &[],
+        );
+        assert_eq!(
+            scored.len(),
+            6,
+            "detect_serp_crystallization_patches_scored must return all 6 non-overlapping patches untruncated"
+        );
+        let capped = detect_serp_crystallization_patches_with_gaps(
+            &atoms,
+            &hotspots,
+            &aligned_priors,
+            PerResidue3dQuality::Unannotated,
+            &[],
+        );
+        assert_eq!(capped.len(), MAX_REPORTED_SERP_PATCHES);
+    }
+
+    #[test]
+    fn serp_enforces_post_trevino_minimum_two_substitutions() {
+        let (atoms, mut guarded_spots, mut priors) = build_six_serp_patch_fixture(true);
+        let kee_start = 5 * 8 + 5;
+        for spot in &mut guarded_spots[kee_start..kee_start + 3] {
+            spot.sap_8a = 0.95;
+        }
+        let scored_guarded = detect_serp_crystallization_patches_scored(
+            &atoms,
+            &guarded_spots,
+            &priors,
+            PerResidue3dQuality::Unannotated,
+            &[],
+        );
+        assert_eq!(
+            scored_guarded.len(),
+            5,
+            "Trevino-guarded KEE patch reduced to 1 substitution (K->S) must be rejected"
+        );
+        assert!(
+            scored_guarded
+                .iter()
+                .all(|(_, p)| p.suggested_substitutions.len() >= 2),
+            "Every surviving SERp patch must retain >= 2 substitutions post-Trevino"
+        );
+
+        priors[kee_start + 1].wt_residue = Residue::Q;
+        let scored_kqe = detect_serp_crystallization_patches_scored(
+            &atoms,
+            &guarded_spots,
+            &priors,
+            PerResidue3dQuality::Unannotated,
+            &[],
+        );
+        assert_eq!(
+            scored_kqe.len(),
+            6,
+            "Trevino-guarded KQE patch retaining 2 substitutions (K->S, Q->T) must survive"
+        );
     }
 }

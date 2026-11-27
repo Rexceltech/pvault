@@ -880,19 +880,24 @@ fn evaluate_serp_with_applicability_guard(
             }),
         );
     }
-    let raw_patches = pvault_3d::detect_serp_crystallization_patches_with_gaps(
-        inp.atoms0,
-        inp.hse_sap_slice,
-        inp.priors,
-        inp.quality_track,
-        inp.gap_runs,
-    );
-    let (filtered, all_blocked) = filter_serp_patches_colloidal_safe(
+    let raw_patches: Vec<pvault_3d::SerpPatchDto> =
+        pvault_3d::detect_serp_crystallization_patches_scored(
+            inp.atoms0,
+            inp.hse_sap_slice,
+            inp.priors,
+            inp.quality_track,
+            inp.gap_runs,
+        )
+        .into_iter()
+        .map(|(_, patch)| patch)
+        .collect();
+    let (mut filtered, all_blocked) = filter_serp_patches_colloidal_safe(
         inp.construct_residues,
         inp.raw_non_titratable_cys_masked,
         &raw_patches,
         inp.max_patches,
     );
+    filtered.sort_by_key(|p| p.span.start_1based());
     if all_blocked {
         (
             Vec::new(),
@@ -1377,4 +1382,114 @@ pub(crate) fn evaluate_standalone_3d_rescue_without_cluster_with_abstention(
         Some(pross_abstention),
         serp_abstention,
     )
+}
+
+#[cfg(test)]
+mod serp_colloidal_order_tests {
+    use super::*;
+
+    #[test]
+    fn serp_colloidal_filtering_runs_before_max_patches_truncation() {
+        // Construct a chain with:
+        // - 4 higher-scoring 3-residue `EEE` patches (removing 3 negative charges collapses net
+        //   charge from -4 toward ~-1 right into the pH 7.4 pI crash zone -> colloidal-blocked!)
+        // - 1 lower-scoring 2-residue neutral `QQA` patch (5th by Derewenda score, zero charge
+        //   change -> colloidal-safe!).
+        // Also add 8 buried/spacer K residues so initial net charge is ~ -4 (12 E vs 8 K).
+        let seq_str = "AAKAAEEEAAKAAEEEAAKAAEEEAAKAAEEEAAKAAKAAKAAKAAQQA";
+        let construct_residues: Vec<Residue> = seq_str
+            .bytes()
+            .map(|b| Residue::from_ascii(b).expect("canonical residue"))
+            .collect();
+        let n = construct_residues.len();
+        let atoms0: Vec<pvault_3d::nerf::BackboneResidueAtoms> = (0..n)
+            .map(|i| {
+                #[expect(clippy::cast_precision_loss, reason = "n < 100 fits exactly in f32")]
+                let x = (i as f32) * 3.8;
+                pvault_3d::nerf::BackboneResidueAtoms {
+                    n: [x - 1.2, 0.0, 0.0],
+                    ca: [x, 0.0, 0.0],
+                    c: [x + 1.2, 0.0, 0.0],
+                    o: [x + 1.2, 1.2, 0.0],
+                    cb: [x, -1.5, 0.0],
+                }
+            })
+            .collect();
+        let hse_sap_slice: Vec<pvault_3d::ResidueSpatialHotspot> = (0..n)
+            .map(|i| pvault_3d::ResidueSpatialHotspot {
+                residue_idx: u16::try_from(i).expect("idx"),
+                hse_up: if construct_residues[i] == Residue::K {
+                    14 // buried spacer K so K is not picked as a SERp residue
+                } else {
+                    3
+                },
+                hse_down: 3,
+                coord_8a: 3,
+                coord_10a: 6,
+                shannon_entropy_bits: 2.2,
+                contact_entropy_8a: 2.2,
+                quadrant: pvault_3d::HotspotQuadrant::SurfaceMutable,
+                sap_8a: 0.10,
+                cys_redox_state: None,
+            })
+            .collect();
+        let priors: Vec<pvault_3d::ResidueEvolutionaryPrior> = construct_residues
+            .iter()
+            .enumerate()
+            .map(|(i, &wt)| pvault_3d::ResidueEvolutionaryPrior {
+                construct_pos: pvault_core::types::ConstructPos1::try_from_usize(i + 1),
+                wt_residue: wt,
+                shannon_entropy_bits: 2.2,
+                occupancy: 0.95,
+                has_msa_coverage: true,
+                ..pvault_3d::ResidueEvolutionaryPrior::default()
+            })
+            .collect();
+
+        // Confirm raw untruncated scored pool has 5 patches with the 4 `EEE` patches ranked #1..#4
+        // and the neutral `QQA` patch ranked #5.
+        let scored = pvault_3d::detect_serp_crystallization_patches_scored(
+            &atoms0,
+            &hse_sap_slice,
+            &priors,
+            pvault_3d::PerResidue3dQuality::Unannotated,
+            &[],
+        );
+        assert_eq!(
+            scored.len(),
+            5,
+            "Expected 4 EEE + 1 QQA patches: {scored:?}"
+        );
+        assert!(
+            scored[..4].iter().all(|(_, p)| p.motif.contains("EEE")),
+            "Top 4 ranked patches must be the 3-mutation EEE patches: {scored:?}"
+        );
+        assert!(
+            scored[4].1.motif.contains("QQ"),
+            "5th ranked patch must be the neutral QQ patch: {scored:?}"
+        );
+
+        let (filtered, abstention) = evaluate_serp_with_applicability_guard(&SerpGuardEvalInput {
+            atoms0: &atoms0,
+            hse_sap_slice: &hse_sap_slice,
+            priors: &priors,
+            quality_track: pvault_3d::PerResidue3dQuality::Unannotated,
+            gap_runs: &[],
+            construct_residues: &construct_residues,
+            raw_non_titratable_cys_masked: 0,
+            clade_neff: 50.0,
+            sampled_rows: 100,
+            intent: ConstructCompartmentIntent::Cytosolic,
+            fold_authority: None,
+            max_patches: pvault_3d::MAX_REPORTED_SERP_PATCHES,
+        });
+        assert!(
+            abstention.is_none(),
+            "5th-ranked colloidal-safe QQ patch must survive instead of abstaining as ColloidalChargeBlocked"
+        );
+        assert!(
+            filtered.iter().any(|p| p.motif.contains("QQ")),
+            "Colloidal-safe 5th-ranked QQ patch must survive after top-4 EEE patches are blocked: {filtered:?}"
+        );
+    }
 }

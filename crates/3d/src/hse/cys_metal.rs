@@ -403,6 +403,8 @@ fn run_apo_metal_cliques_and_remaining_disulfides<F>(
 ) where
     F: FnMut(DisulfidePairingPass, &mut [Option<CysRedoxState>]),
 {
+    let suppress_speculative_3_ligand = ctx.input.apo_metal_trilateration_mode
+        == ApoMetalTrilaterationMode::DisabledExperimentalHolo;
     let nodes = collect_metal_ligand_nodes(ctx, per_residue_state);
     if nodes.len() >= 3 {
         let csr = build_ligand_adjacency_csr(&nodes);
@@ -422,20 +424,22 @@ fn run_apo_metal_cliques_and_remaining_disulfides<F>(
             &mut commit_4,
         );
         run_disulfide_pass(DisulfidePairingPass::AllRemaining, per_residue_state);
-        let mut commit_3 = MetalCliqueCommitState {
-            nodes: &nodes,
-            assigned: &mut assigned,
-            per_residue_state,
-            coordinated_atom_indices: commit_atoms,
-            clique_spans_1based,
-            metal_cys_count: clique_cys_count,
-        };
-        detect_metal_cliques_3(
-            ctx.input.atoms,
-            ctx.input.polymer_gap_runs,
-            &csr,
-            &mut commit_3,
-        );
+        if !suppress_speculative_3_ligand {
+            let mut commit_3 = MetalCliqueCommitState {
+                nodes: &nodes,
+                assigned: &mut assigned,
+                per_residue_state,
+                coordinated_atom_indices: commit_atoms,
+                clique_spans_1based,
+                metal_cys_count: clique_cys_count,
+            };
+            detect_metal_cliques_3(
+                ctx.input.atoms,
+                ctx.input.polymer_gap_runs,
+                &csr,
+                &mut commit_3,
+            );
+        }
     } else {
         run_disulfide_pass(DisulfidePairingPass::AllRemaining, per_residue_state);
     }
@@ -514,32 +518,32 @@ fn run_disulfide_and_metal_pipeline(
     let mut clique_atoms = Vec::new();
     let mut clique_cys_count = 0u16;
 
-    if input.apo_metal_trilateration_mode == ApoMetalTrilaterationMode::DisabledExperimentalHolo {
-        run_disulfide_pass(DisulfidePairingPass::AllRemaining, per_residue_state);
-    } else {
-        let ctx = MetalCliqueDetectCtx {
-            input,
-            frames,
-            seq,
-            chi_frame,
-            step1_reserved_atoms: &metal_coordinated_atoms,
-        };
-        run_apo_metal_cliques_and_remaining_disulfides(
-            &ctx,
-            per_residue_state,
-            &mut clique_atoms,
-            &mut clique_spans_1based,
-            &mut clique_cys_count,
-            run_disulfide_pass,
-        );
-        let mut thiolate_commit = ThiolateClusterCommit {
-            per_residue_state,
-            metal_coordinated_atoms: &mut clique_atoms,
-            clique_spans_1based: &mut clique_spans_1based,
-            metal_cys_count: &mut clique_cys_count,
-        };
-        run_dense_metallothionein_thiolate_cage_step(input, seq, cys_entries, &mut thiolate_commit);
-    }
+    // Canonical INV-A2-1 ordering preserved across both Enabled and DisabledExperimentalHolo:
+    // Step 3a (high-specificity 4-ligand cliques on unmasked cysteines) -> Step 2b (Cbeta-fallback
+    // disulfides) -> [Step 3b speculative 3-ligand cliques, suppressed under DisabledExperimentalHolo]
+    // -> Step 3c/3d (dense metallothionein thiolate cages on unmasked cysteines).
+    let ctx = MetalCliqueDetectCtx {
+        input,
+        frames,
+        seq,
+        chi_frame,
+        step1_reserved_atoms: &metal_coordinated_atoms,
+    };
+    run_apo_metal_cliques_and_remaining_disulfides(
+        &ctx,
+        per_residue_state,
+        &mut clique_atoms,
+        &mut clique_spans_1based,
+        &mut clique_cys_count,
+        run_disulfide_pass,
+    );
+    let mut thiolate_commit = ThiolateClusterCommit {
+        per_residue_state,
+        metal_coordinated_atoms: &mut clique_atoms,
+        clique_spans_1based: &mut clique_spans_1based,
+        metal_cys_count: &mut clique_cys_count,
+    };
+    run_dense_metallothionein_thiolate_cage_step(input, seq, cys_entries, &mut thiolate_commit);
 
     metal_cys_count = metal_cys_count.saturating_add(clique_cys_count);
     metal_coordinated_atoms.extend(clique_atoms);

@@ -1,7 +1,10 @@
 //! Outward Sidechain Unit Vectors (`INV-HSE-HEMISPHERE-ORTHONORMAL`), `CaBlockAabb`-Pruned
-//! $10\text{ \AA}$ Half-Sphere Exposure & $8\text{ \AA}$ Spatial Conservation / Moran's $I_{8\text{\AA}}$
-//! Accumulators, Top-Level `compute_spatial_conservation_*` Entrypoints, and 3D Secondary-Structure
-//! Core Gates (`INV-COFACTOR-3D-HELIX-GATE-1`, `3D-15`).
+//! $10.0\text{ \AA}$ Half-Sphere Exposure (`d_sq <= 100.0`, equatorial-inclusive `dot >= 0.0`
+//! upper hemisphere; compact $10.0\text{ \AA}$ shell distinct from Hamelryck 2005's $13.0\text{ \AA}$
+//! radius) & $8.0\text{ \AA}$ Spatial Conservation / Global Moran's $I_{8\text{\AA}}$ (clamped to
+//! `[-1.0, 1.0]` for non-row-standardized Gaussian weights) Accumulators, Top-Level
+//! `compute_spatial_conservation_*` Entrypoints, and 3D Secondary-Structure Core Gates
+//! (`INV-COFACTOR-3D-HELIX-GATE-1`, `3D-15`).
 
 use super::cys_metal::{CysAuditOutcome, audit_3d_cysteines};
 use super::dto::{
@@ -148,9 +151,11 @@ pub(super) fn accumulate_hse_span_with_hook<F>(
     frame_i.c8 = c8_i;
 }
 
-/// Evaluates $10\text{ \AA}$ `HSE-up`/`HSE-down` and $8\text{ \AA}$ coordination counts in a single
-/// `CaBlockAabb`-pruned upper-triangle pass, invoking `on_8a_pair(i, j, d_sq, dot_i, dot_j)` for every
-/// $8\text{ \AA}$ neighbor pair (`d_sq <= 64.0`).
+/// Evaluates $10.0\text{ \AA}$ `HSE-up`/`HSE-down` (`d_sq <= 100.0`, assigning neighbors with
+/// `dot(Ca_j - Ca_i, u_i) >= 0.0` inclusively to the upper hemisphere and `< 0.0` to the lower
+/// hemisphere) and $8.0\text{ \AA}$ coordination counts in a single `CaBlockAabb`-pruned
+/// upper-triangle pass, invoking `on_8a_pair(i, j, d_sq, dot_i, dot_j)` for every $8.0\text{ \AA}$
+/// neighbor pair (`d_sq <= 64.0`).
 #[inline]
 pub(super) fn accumulate_hse_with_hook<F>(frames: &mut [ResidueHseFrame], mut on_8a_pair: F)
 where
@@ -510,8 +515,10 @@ fn build_spatial_summary_and_hotspots(
 }
 
 /// Evaluates per-residue $8.0\text{ \AA}$ contact-averaged Shannon entropy ($\bar{H}_{8\text{\AA}}$),
-/// $10.0\text{ \AA}$ Half-Sphere Exposure (`hse_up`, `hse_down`), 4-quadrant `HotspotQuadrant` classification,
-/// and whole-chain Global Moran's $I_{8\text{\AA}}$.
+/// $10.0\text{ \AA}$ Half-Sphere Exposure (`hse_up` with equatorial-inclusive `dot >= 0.0`,
+/// `hse_down` with `dot < 0.0`; compact $10.0\text{ \AA}$ radius distinct from Hamelryck 2005's
+/// $13.0\text{ \AA}$), 4-quadrant `HotspotQuadrant` classification, and whole-chain Global Moran's
+/// $I_{8\text{\AA}}$ (clamped to `[-1.0, 1.0]` for non-row-standardized Gaussian spatial weights).
 ///
 /// Equivalent to [`compute_spatial_conservation_hse_and_sap`] with `residues = None`.
 #[must_use]
@@ -555,6 +562,10 @@ pub fn compute_spatial_conservation_hse_sap_with_input(
 /// Frame-generic variant of [`compute_spatial_conservation_hse_sap_with_input`] emitting
 /// [`SpatialConservationSummaryDto<S>`] (`ModelAtom` prior to projection, `Canonical` on `.p3d`
 /// geometry reports, or `Construct` on direct construct coordinates).
+///
+/// Uses a $10.0\text{ \AA}$ HSE cutoff (`d_sq <= 100.0`, equatorial-inclusive `dot >= 0.0` for
+/// `hse_up`) and clamps Global Moran's $I_{8\text{\AA}}$ to `[-1.0, 1.0]` to bound spectral
+/// excursions from non-row-standardized Gaussian edge weights.
 #[must_use]
 #[expect(
     clippy::cast_precision_loss,

@@ -3,12 +3,13 @@
 //! (Goldenzweig et al., 2016; Goverde et al., 2024).
 
 use super::dto::{
-    CysRedoxState, MAX_REPORTED_PROSS_MUTATIONS, PerResidue3dQuality, ProssRescueMutationDto,
-    ResidueEvolutionaryPrior, ResidueSpatialHotspot, SAP_8A_PATCH_THRESHOLD,
-    SURFACE_LIABILITY_HSE_UP_MAX, compute_experimental_bfactor_z_scores,
+    CysRedoxState, HOTSPOT_ENTROPY_THRESHOLD_BITS, MAX_REPORTED_PROSS_MUTATIONS,
+    PerResidue3dQuality, ProssRescueMutationDto, ResidueEvolutionaryPrior, ResidueSpatialHotspot,
+    SAP_8A_PATCH_THRESHOLD, SURFACE_LIABILITY_HSE_UP_MAX, compute_experimental_bfactor_z_scores,
 };
 use crate::math::{cross, dist_sq, dot, sub};
 use crate::nerf::{BackboneResidueAtoms, PEPTIDE_BREAK_C_N_DIST_SQ_MAX, dihedral_angle};
+use crate::state3di::{compute_virtual_center, resolve_residue_cb};
 use pvault_core::BLACK_MOULD_SHIFTED_HYDROPHOBICITY;
 use pvault_core::types::{
     PolymerGapRun, Residue, canonicalize_polymer_gap_runs, has_gap_run_at_slice,
@@ -163,15 +164,51 @@ pub const PROSS_MPNN_MODE_A_MIN_DDG_NATS: f32 = 0.0;
 /// (`Goverde et al., 2024`; `INV-MPNN-WAVE2-PROSS-DUAL-5`).
 pub const PROSS_MPNN_MODE_B_MIN_DDG_NATS: f32 = 1.00;
 
-/// Minimum partial-MSA effective depth (`Neff >= 5.0`) activating the ultraconserved column veto
-/// (`shannon_entropy_bits <= 0.50 && occupancy >= 0.50`) in Mode B 3D-only rescue.
-pub const PROSS_MPNN_MODE_B_PARTIAL_MSA_MIN_NEFF: f32 = 5.0;
+/// Minimum partial-MSA effective depth (`Neff >= 2.0`) activating the ultraconserved / JET
+/// site-level conservation veto in Mode B 3D-only rescue (while retaining pure 3D rescue on true
+/// singletons `Neff = 1.0` / `has_msa_coverage == false`).
+pub const PROSS_MPNN_MODE_B_PARTIAL_MSA_MIN_NEFF: f32 = 2.0;
 
-/// Minimum partial-MSA column occupancy (`>= 0.50`) for the Mode B ultraconserved column veto.
+/// Minimum partial-MSA effective depth (`Neff >= 5.0`) activating target-level evolutionary
+/// compatibility checks on moderately conserved Mode B columns (`0.50 < H <= 1.20` bits).
+const PROSS_MPNN_MODE_B_CONDITIONAL_TARGET_MIN_NEFF: f32 = 5.0;
+
+/// Minimum partial-MSA column occupancy (`>= 0.50`) for Mode B conservation vetoes.
 pub const PROSS_MPNN_MODE_B_PARTIAL_MSA_MIN_OCC: f32 = 0.50;
 
 /// Maximum Shannon entropy (`<= 0.50` bits) defining an ultraconserved column vetoed in Mode B.
 pub const PROSS_MPNN_MODE_B_PARTIAL_MSA_MAX_ENTROPY_BITS: f32 = 0.50;
+
+/// Top-20% JET evolutionary trace conservation threshold (`t_jet >= 0.80`) vetoed in Mode B.
+const PROSS_MPNN_MODE_B_MAX_T_JET: f32 = 0.80;
+
+/// Minimum spatial separation (`4.0 Å`) between co-proposed same-sign charged PROSS substitutions
+/// (`D/E`–`D/E` or `K/R`–`K/R`) measured across both `C_beta` and `State3Di-v2` virtual centers.
+const PROSS_SAME_SIGN_CLASH_CUTOFF_A: f32 = 4.0;
+const PROSS_SAME_SIGN_CLASH_CUTOFF_SQ: f32 =
+    PROSS_SAME_SIGN_CLASH_CUTOFF_A * PROSS_SAME_SIGN_CLASH_CUTOFF_A;
+
+/// Closed formal charge sign for PROSS multi-site electrostatic clash suppression (`1 byte`, niche).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+enum ProssFormalChargeSign {
+    Negative = 1,
+    Positive = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<ProssFormalChargeSign>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<ProssFormalChargeSign>>() == 1);
+
+impl ProssFormalChargeSign {
+    #[inline]
+    const fn from_residue(res: Residue) -> Option<Self> {
+        match res {
+            Residue::D | Residue::E => Some(Self::Negative),
+            Residue::K | Residue::R => Some(Self::Positive),
+            _ => None,
+        }
+    }
+}
 
 /// Dual-mode `SolubleMPNN` / `ProteinMPNN` 3D structural guidance attached to
 /// [`ProssRescueOptions`] (`INV-MPNN-WAVE2-PROSS-DUAL-5`).
@@ -280,6 +317,7 @@ fn select_pross_mode_b_target(
     bm_wt: f32,
     exposure: f32,
     mpnn_row: &[f32; 20],
+    require_moderate_conservation_compat: bool,
 ) -> Option<ProssCandidateScore> {
     let mut best: Option<ProssCandidateScore> = None;
     for &target_res in &PROSS_SOLUBILIZING_TARGETS {
@@ -287,6 +325,21 @@ fn select_pross_mode_b_target(
             continue;
         }
         let t_idx = target_res.as_usize();
+        if require_moderate_conservation_compat {
+            let log2_odds = prior.aa_log2_odds[t_idx];
+            let evo_compat = if log2_odds.is_finite() {
+                log2_odds >= 0.0
+            } else if log2_odds == f32::NEG_INFINITY {
+                // Production `projection.rs` populates `[f32::NEG_INFINITY; 20]` when
+                // `eff_depth < 20.0` while still populating empirical `aa_freq_pct`.
+                prior.aa_freq_pct[t_idx] >= 5
+            } else {
+                false
+            };
+            if !evo_compat {
+                continue;
+            }
+        }
         let ddg = mpnn_row[t_idx];
         if !ddg.is_finite() || ddg < PROSS_MPNN_MODE_B_MIN_DDG_NATS {
             continue;
@@ -325,13 +378,13 @@ fn select_pross_site_target(
 ) -> Option<ProssCandidateScore> {
     match options.mpnn_guidance {
         None => {
-            if !prior.has_msa_coverage || prior.occupancy < 0.75 {
+            if !prior.has_msa_coverage || !prior.occupancy.is_finite() || prior.occupancy < 0.75 {
                 return None;
             }
             select_pross_mode_a_target(prior, bm_wt, exposure, None)
         }
         Some(ProssMpnnGuidance::MsaPlusMpnn { ddg_log_odds }) => {
-            if !prior.has_msa_coverage || prior.occupancy < 0.75 {
+            if !prior.has_msa_coverage || !prior.occupancy.is_finite() || prior.occupancy < 0.75 {
                 return None;
             }
             select_pross_mode_a_target(prior, bm_wt, exposure, ddg_log_odds.get(atom_idx))
@@ -340,31 +393,93 @@ fn select_pross_site_target(
             ddg_log_odds,
             clade_neff,
         }) => {
-            if !options
-                .quality_track
-                .is_globular_structured_at(exp_z_scores, atom_idx)
+            if !clade_neff.is_finite()
+                || !options
+                    .quality_track
+                    .is_globular_structured_at(exp_z_scores, atom_idx)
             {
                 return None;
             }
-            let partial_msa_ultraconserved = prior.has_msa_coverage
-                && prior.occupancy >= PROSS_MPNN_MODE_B_PARTIAL_MSA_MIN_OCC
-                && clade_neff.is_finite()
-                && clade_neff >= PROSS_MPNN_MODE_B_PARTIAL_MSA_MIN_NEFF
-                && prior.shannon_entropy_bits.is_finite()
-                && prior.shannon_entropy_bits <= PROSS_MPNN_MODE_B_PARTIAL_MSA_MAX_ENTROPY_BITS;
-            if partial_msa_ultraconserved {
-                return None;
+            let mut require_moderate_conservation_compat = false;
+            if prior.has_msa_coverage {
+                if !prior.occupancy.is_finite() {
+                    return None;
+                }
+                if prior.occupancy >= PROSS_MPNN_MODE_B_PARTIAL_MSA_MIN_OCC
+                    && clade_neff >= PROSS_MPNN_MODE_B_PARTIAL_MSA_MIN_NEFF
+                {
+                    let site_conserved_veto = !prior.shannon_entropy_bits.is_finite()
+                        || prior.shannon_entropy_bits
+                            <= PROSS_MPNN_MODE_B_PARTIAL_MSA_MAX_ENTROPY_BITS
+                        || prior
+                            .t_jet
+                            .get()
+                            .is_some_and(|t| t >= PROSS_MPNN_MODE_B_MAX_T_JET);
+                    if site_conserved_veto {
+                        return None;
+                    }
+                    require_moderate_conservation_compat = clade_neff
+                        >= PROSS_MPNN_MODE_B_CONDITIONAL_TARGET_MIN_NEFF
+                        && prior.shannon_entropy_bits <= HOTSPOT_ENTROPY_THRESHOLD_BITS;
+                }
             }
             let mpnn_row = ddg_log_odds.get(atom_idx)?;
-            select_pross_mode_b_target(prior, bm_wt, exposure, mpnn_row)
+            select_pross_mode_b_target(
+                prior,
+                bm_wt,
+                exposure,
+                mpnn_row,
+                require_moderate_conservation_compat,
+            )
         }
     }
 }
 
+struct RankedProssProposal {
+    dto: ProssRescueMutationDto,
+    atom_idx: usize,
+    charge_sign: Option<ProssFormalChargeSign>,
+}
+
+fn filter_same_sign_electrostatic_clashes(
+    ranked: Vec<RankedProssProposal>,
+    backbone_filter: ProssBackboneFilter<'_>,
+) -> Vec<ProssRescueMutationDto> {
+    let ProssBackboneFilter::BackboneAtoms { atoms, .. } = backbone_filter else {
+        return ranked.into_iter().map(|p| p.dto).collect();
+    };
+    let mut accepted = Vec::with_capacity(ranked.len());
+    let mut accepted_charged: Vec<(ProssFormalChargeSign, [f32; 3], [f32; 3])> = Vec::new();
+    for prop in ranked {
+        if let Some(sign) = prop.charge_sign
+            && let Some(atom) = atoms.get(prop.atom_idx)
+        {
+            let cb = resolve_residue_cb(atom);
+            let vc = compute_virtual_center(atom);
+            if is_finite_xyz(cb) && is_finite_xyz(vc) {
+                let clashes = accepted_charged
+                    .iter()
+                    .any(|&(prev_sign, prev_cb, prev_vc)| {
+                        prev_sign == sign
+                            && (dist_sq(cb, prev_cb) <= PROSS_SAME_SIGN_CLASH_CUTOFF_SQ
+                                || dist_sq(vc, prev_vc) <= PROSS_SAME_SIGN_CLASH_CUTOFF_SQ)
+                    });
+                if clashes {
+                    continue;
+                }
+                accepted_charged.push((sign, cb, vc));
+            }
+        }
+        accepted.push(prop.dto);
+    }
+    accepted
+}
+
 /// Proposes all ranked evolutionarily and/or structurally tolerated surface-solubilizing point
 /// mutations (`E16`, Goldenzweig et al. 2016 PROSS + Goverde et al. 2024 `SolubleMPNN`) without
-/// applying [`MAX_REPORTED_PROSS_MUTATIONS`], enforcing [`ProssBackboneFilter`], globular quality,
-/// partial-MSA ultraconserved vetoes, and unified bit-homogeneous cross-position ranking
+/// applying [`MAX_REPORTED_PROSS_MUTATIONS`], enforcing [`ProssBackboneFilter`], structural
+/// Proline exclusion, multi-site same-sign electrostatic clash suppression (`<= 4.0 Å`), globular
+/// quality, partial-MSA conservation vetoes, and unified bit-homogeneous cross-position ranking
 /// (`INV-LANE1-PROSS-SAP-4`, `INV-MPNN-WAVE2-PROSS-DUAL-5`).
 #[must_use]
 pub fn propose_pross_surface_rescue_ranked_with_options(
@@ -386,7 +501,7 @@ pub fn propose_pross_surface_rescue_ranked_with_options(
         ) => Some(compute_experimental_bfactor_z_scores(qs, qs.len().max(n))),
         _ => None,
     };
-    let mut proposals = Vec::new();
+    let mut proposals: Vec<RankedProssProposal> = Vec::new();
 
     for i in 0..n {
         let spot = &hotspots[i];
@@ -404,6 +519,7 @@ pub fn propose_pross_surface_rescue_ranked_with_options(
         let qualifies_sap = spot.sap_8a >= SAP_8A_PATCH_THRESHOLD
             || (is_surface_hydrophobic_wt(prior.wt_residue) && spot.sap_8a >= 0.45);
         if prior.is_protected_site
+            || prior.wt_residue == Residue::P
             || is_pos_phi_gly
             || spot.hse_up > SURFACE_LIABILITY_HSE_UP_MAX
             || !qualifies_sap
@@ -432,34 +548,40 @@ pub fn propose_pross_surface_rescue_ranked_with_options(
             &options,
             exp_z_scores.as_deref(),
         ) {
-            proposals.push(ProssRescueMutationDto {
-                position_1based: construct_pos,
-                wt_aa: prior.wt_residue.to_char(),
-                target_aa: chosen.target_res.to_char(),
-                wt_sap_8a: spot.sap_8a,
-                predicted_delta_sap_8a: chosen.delta_sap,
-                pssm_log2_odds: chosen.pssm_log2_odds.map(round_2dp),
-                homolog_freq_pct: chosen.homolog_freq_pct,
-                shannon_entropy_bits: prior
-                    .has_msa_coverage
-                    .then_some(prior.shannon_entropy_bits)
-                    .filter(|v| v.is_finite())
-                    .map(round_2dp),
-                mpnn_ddg_log_odds: chosen.mpnn_ddg_nats.map(round_2dp),
+            proposals.push(RankedProssProposal {
+                dto: ProssRescueMutationDto {
+                    position_1based: construct_pos,
+                    wt_aa: prior.wt_residue.to_char(),
+                    target_aa: chosen.target_res.to_char(),
+                    wt_sap_8a: spot.sap_8a,
+                    predicted_delta_sap_8a: chosen.delta_sap,
+                    pssm_log2_odds: chosen.pssm_log2_odds.map(round_2dp),
+                    homolog_freq_pct: chosen.homolog_freq_pct,
+                    shannon_entropy_bits: prior
+                        .has_msa_coverage
+                        .then_some(prior.shannon_entropy_bits)
+                        .filter(|v| v.is_finite())
+                        .map(round_2dp),
+                    mpnn_ddg_log_odds: chosen.mpnn_ddg_nats.map(round_2dp),
+                },
+                atom_idx,
+                charge_sign: ProssFormalChargeSign::from_residue(chosen.target_res),
             });
         }
     }
 
     proposals.sort_by(|a, b| {
-        a.predicted_delta_sap_8a
-            .total_cmp(&b.predicted_delta_sap_8a)
+        a.dto
+            .predicted_delta_sap_8a
+            .total_cmp(&b.dto.predicted_delta_sap_8a)
             .then_with(|| {
-                b.combined_favorability_bits()
-                    .total_cmp(&a.combined_favorability_bits())
+                b.dto
+                    .combined_favorability_bits()
+                    .total_cmp(&a.dto.combined_favorability_bits())
             })
-            .then_with(|| a.position_1based.cmp(&b.position_1based))
+            .then_with(|| a.dto.position_1based.cmp(&b.dto.position_1based))
     });
-    proposals
+    filter_same_sign_electrostatic_clashes(proposals, options.backbone_filter)
 }
 
 /// Proposes all ranked evolutionarily tolerated surface-solubilizing point mutations (`E16`,
