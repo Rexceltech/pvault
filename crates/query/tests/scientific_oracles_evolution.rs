@@ -554,12 +554,33 @@ fn test_asr3_asr4_root_fitch_occupancy_tie_breaking() {
 
 #[test]
 fn test_mul1_mul2_mul3_operon_accession_serial_parsing_and_hhfilter_identity() {
-    // MUL-1 & MUL-2: RefSeq WP_ with .version suffix and arbitrary accession_rank override
-    let wp1 = resolve_operon_numeric_id(Some(999_999), "WP_012345678.1");
-    let wp2 = resolve_operon_numeric_id(Some(123_456), "WP_012345679.1");
-    assert_eq!(wp1, Some(12_345_678));
-    assert_eq!(wp2, Some(12_345_679));
-    assert_eq!(wp1.unwrap().abs_diff(wp2.unwrap()), 1);
+    // CRIT-07: Non-chromosomal WP_, UPI, UniProt6Opq ([OPQ]), and FallbackRank MUST return None
+    assert_eq!(
+        resolve_operon_numeric_id(Some(999_999), "WP_012345678.1"),
+        None
+    );
+    assert_eq!(
+        resolve_operon_numeric_id(Some(123_456), "WP_012345679.1"),
+        None
+    );
+    assert_eq!(resolve_operon_numeric_id(Some(10), "UPI0001234567"), None);
+    assert_eq!(extract_accession_numeric_id("sp|P12348|HIS1_ECOLI"), None);
+    assert_eq!(extract_accession_numeric_id("P12349_ECOLI/1-100"), None);
+    assert_eq!(extract_accession_numeric_id("UniRef90_P12350"), None);
+    assert_eq!(
+        resolve_operon_numeric_id(Some(42), "UNPARSABLE_LABEL"),
+        None
+    );
+
+    // Authentic RefSeq chromosomal NP_ / YP_ with .version suffix and arbitrary accession_rank override
+    let np1 = resolve_operon_numeric_id(Some(999_999), "NP_012345678.1").unwrap();
+    let np2 = resolve_operon_numeric_id(Some(123_456), "NP_012345679.1").unwrap();
+    assert_eq!(np1.abs_diff(np2), 1);
+
+    let yp1 = resolve_operon_numeric_id(Some(999_999), "YP_000001.1").unwrap();
+    let yp2 = resolve_operon_numeric_id(Some(123_456), "YP_000002.1").unwrap();
+    assert_eq!(yp1.abs_diff(yp2), 1);
+    assert!(np1.abs_diff(yp1) > (1u64 << 55));
 
     // 10-char TrEMBL mixed-radix (last char decimal 0..9, preceding chars base-36):
     // A0A023GPI8 -> A0A023GPI9 -> A0A023GPJ0 must have exact delta = 1!
@@ -583,18 +604,10 @@ fn test_mul1_mul2_mul3_operon_accession_serial_parsing_and_hhfilter_identity() {
         "A0A023GPJ0 -> A0A023GPJ1 must have delta 1"
     );
 
-    // 6-char Swiss-Prot mixed-radix: P12348 -> P12349 -> P12350
-    let sp_48 = extract_accession_numeric_id("sp|P12348|HIS1_ECOLI").unwrap();
-    let sp_49 = extract_accession_numeric_id("P12349_ECOLI/1-100").unwrap();
-    let sp_50 = extract_accession_numeric_id("UniRef90_P12350").unwrap();
-    assert_eq!(sp_49 - sp_48, 1);
-    assert_eq!(sp_50 - sp_49, 1);
-
-    // Fallback to accession_rank ONLY when extract_accession_numeric_id returns None
-    assert_eq!(
-        resolve_operon_numeric_id(Some(42), "UNPARSABLE_LABEL"),
-        Some(42)
-    );
+    // Authentic INSDC GenBank/ENA chromosomal protein IDs: AAA12345 -> AAA12346
+    let gb1 = extract_accession_numeric_id("gb|AAA12345.1|").unwrap();
+    let gb2 = extract_accession_numeric_id("gb|AAA12346.1|").unwrap();
+    assert_eq!(gb2 - gb1, 1);
 
     // MUL-3: a3m_match_identity_pct normalizes by min(non_gap_a, non_gap_b)
     // Two 50-residue domain fragments in a 95-column centroid alignment that overlap on only 5 columns (all 5 identical):

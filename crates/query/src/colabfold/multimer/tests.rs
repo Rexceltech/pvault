@@ -1,9 +1,10 @@
 use super::super::{MsaHeaderFormat, PairedMsaQuery, ParalogPairingStrategy, VaultReader};
 use super::pairing::{
     AccessionSerial, AccessionSerialNamespace, AmbiguousSpeciesCsr, ChainTaxCandidate,
-    DEFAULT_OPERON_MAX_RANK_DELTA, WinningParalogSet, append_species_paralog_candidates,
-    append_winning_paralog_tuple, extract_accession_numeric_id, extract_accession_serial,
-    is_tuple_operon_proximal, resolve_operon_serial,
+    DEFAULT_OPERON_MAX_RANK_DELTA, OperonTaxonomyEligibility, SpeciesPairingCtx, WinningParalogSet,
+    append_species_paralog_candidates, append_winning_paralog_tuple,
+    classify_operon_taxonomy_eligibility, extract_accession_numeric_id, extract_accession_serial,
+    is_tuple_operon_proximal, resolve_operon_numeric_id, resolve_operon_serial,
 };
 use super::pmi_decode::{
     InterChainPmiModel, compute_leave_pair_out_apc_weights, extract_reference_column_residues,
@@ -18,8 +19,24 @@ fn make_operon_cand(seq_id: u32, cid: ClusterId, pct_id: u8, acc_rank: u64) -> C
         seq_id: SeqId::new(seq_id).unwrap(),
         cluster_id: cid,
         pct_id,
-        operon_ns: Some(AccessionSerialNamespace::NumericSerial),
+        operon_ns: Some(AccessionSerialNamespace::RefSeqNp),
         acc_rank,
+    }
+}
+
+fn prok_ctx(strategy: ParalogPairingStrategy) -> SpeciesPairingCtx<'static> {
+    SpeciesPairingCtx {
+        strategy,
+        operon_gate: OperonTaxonomyEligibility::ProkaryoticConfirmed,
+        lazy_meta: None,
+    }
+}
+
+fn euk_ctx(strategy: ParalogPairingStrategy) -> SpeciesPairingCtx<'static> {
+    SpeciesPairingCtx {
+        strategy,
+        operon_gate: OperonTaxonomyEligibility::NonProkaryoticForbidden,
+        lazy_meta: None,
     }
 }
 
@@ -41,9 +58,9 @@ fn test_operon_proximity_cross_chain_seq_id_deduplication_across_three_chains() 
     append_winning_paralog_tuple(
         tid,
         &lists,
-        ParalogPairingStrategy::OperonProximity {
+        prok_ctx(ParalogPairingStrategy::OperonProximity {
             max_rank_delta: NonZeroU32::new(10).unwrap(),
-        },
+        }),
         &mut winning,
     );
 
@@ -83,7 +100,7 @@ fn test_best_identity_ranks_purely_by_pct_id_then_reverse_dist_without_operon_bo
     append_winning_paralog_tuple(
         tid,
         &lists,
-        ParalogPairingStrategy::BestIdentity,
+        prok_ctx(ParalogPairingStrategy::BestIdentity),
         &mut winning,
     );
 
@@ -114,10 +131,9 @@ fn test_multi_tuple_disjoint_operon_extraction_and_eukaryotic_fallback() {
     append_species_paralog_candidates(
         tid_prok,
         &lists,
-        ParalogPairingStrategy::OperonProximity {
+        prok_ctx(ParalogPairingStrategy::OperonProximity {
             max_rank_delta: NonZeroU32::new(10).unwrap(),
-        },
-        None,
+        }),
         &mut winning,
         &mut ambiguous,
     );
@@ -128,25 +144,39 @@ fn test_multi_tuple_disjoint_operon_extraction_and_eukaryotic_fallback() {
     assert_eq!(winning.tuple_slice(1)[0].seq_id.get(), 20);
     assert_eq!(winning.tuple_slice(1)[1].seq_id.get(), 21);
 
-    // Eukaryotic species with 0 pairs within max_rank_delta = 10 falls back rather than being dropped.
+    // Eukaryotic species (NonProkaryoticForbidden) even with adjacent chromosomal ranks (100, 101)
+    // must NEVER trigger operon extraction and must fall back cleanly to BestIdentity!
     let tid_euk = TaxId::new(9606).unwrap();
-    let euk_c0 = [make_operon_cand(30, cid, 91, 100)];
-    let euk_c1 = [make_operon_cand(31, cid, 89, 9_000)];
+    let euk_c0 = [
+        make_operon_cand(30, cid, 91, 100),
+        make_operon_cand(32, cid, 80, 500),
+    ];
+    let euk_c1 = [
+        make_operon_cand(31, cid, 89, 101),
+        make_operon_cand(33, cid, 95, 9_000),
+    ];
     let euk_lists: [&[ChainTaxCandidate]; 2] = [&euk_c0, &euk_c1];
     append_species_paralog_candidates(
         tid_euk,
         &euk_lists,
-        ParalogPairingStrategy::OperonProximity {
+        euk_ctx(ParalogPairingStrategy::OperonProximity {
             max_rank_delta: NonZeroU32::new(10).unwrap(),
-        },
-        None,
+        }),
         &mut winning,
         &mut ambiguous,
     );
     assert_eq!(
         winning.species.len(),
-        3,
-        "Eukaryote with 0 operon pairs must fall back to ortholog pairing"
+        2,
+        "Eukaryote with multiple paralogs must fall back to BestIdentity/ambiguous rather than operon-extracting (30,31)"
+    );
+    assert_eq!(ambiguous.species.len(), 1);
+    let euk_primary = ambiguous.tuple_slice(0);
+    assert_eq!(euk_primary[0].seq_id.get(), 30);
+    assert_eq!(
+        euk_primary[1].seq_id.get(),
+        33,
+        "Eukaryote fallback must choose highest-identity SeqId(33) (95%), not operon-adjacent SeqId(31) (89%)"
     );
 }
 
@@ -227,10 +257,10 @@ fn test_best_identity_lazy_tie_break_and_operon_count_parity() -> anyhow::Result
     let seq_b = "MDGSGTGSRSGVESLPITFLLPHEKAAKPLDLKLPNLKLRIVAIKILNRRKIKNMEMEEK";
     let sto = format!(
         "# STOCKHOLM 1.0\n#=GF ID FamA\n\
-         #=GS WP_012345678.1 DE TaxID=562\nWP_012345678.1 {seq_a}\n//\n\
+         #=GS NP_414542.1 DE TaxID=562\nNP_414542.1 {seq_a}\n//\n\
          # STOCKHOLM 1.0\n#=GF ID FamB\n\
-         #=GS WP_099999999.1 DE TaxID=562\nWP_099999999.1 {seq_b}\n\
-         #=GS WP_012345679.1 DE TaxID=562\nWP_012345679.1 {seq_b}\n//\n"
+         #=GS NP_499999.1 DE TaxID=562\nNP_499999.1 {seq_b}\n\
+         #=GS NP_414543.1 DE TaxID=562\nNP_414543.1 {seq_b}\n//\n"
     );
     let tmp = tempfile::tempdir()?;
     let vault_path = tmp.path().join("best_id_lazy.pvault");
@@ -273,7 +303,7 @@ fn test_best_identity_lazy_tie_break_and_operon_count_parity() -> anyhow::Result
     assert_eq!(summary_best.operon_pair_count, 1);
     assert_eq!(summary_best, summary_operon);
 
-    // Lazy tie-breaking on equal pct_id must pick WP_012345679.1 (delta=1 from WP_012345678.1),
+    // Lazy tie-breaking on equal pct_id must pick chromosomal NP_414543.1 (delta=1 from NP_414542.1),
     // identical to OperonProximity.
     let q_chains = [
         ChainQuery {
@@ -302,14 +332,14 @@ fn test_best_identity_lazy_tie_break_and_operon_count_parity() -> anyhow::Result
     assert_eq!(paired_best.slab.len(), 1);
     let hdr = paired_best.slab.row_header(0);
     assert!(
-        hdr.contains("WP_012345679.1"),
-        "Expected lazy tie-breaker to pick operon-proximal WP_012345679.1, got '{hdr}'"
+        hdr.contains("NP_414543.1"),
+        "Expected lazy tie-breaker to pick chromosomal operon-proximal NP_414543.1, got '{hdr}'"
     );
     Ok(())
 }
 
 #[test]
-fn test_uniprot_mixed_radix_rollovers_namespaces_isoforms_pipes_and_no_underscore_collision() {
+fn test_uniprot_mixed_radix_rollovers_namespaces_isoforms_pipes_and_crit07_exclusions() {
     // 1. Official 10-char TrEMBL rollover: A0A023ZZZ9 -> A0A024A000 (exact abs_diff == 1)
     let t0 = extract_accession_serial("A0A023ZZZ9").expect("A0A023ZZZ9");
     let t1 = extract_accession_serial("A0A024A000").expect("A0A024A000");
@@ -318,15 +348,7 @@ fn test_uniprot_mixed_radix_rollovers_namespaces_isoforms_pipes_and_no_underscor
     assert_eq!(t0.distance(t1), Some(1));
     assert_eq!(t1.to_encoded_u64() - t0.to_encoded_u64(), 1);
 
-    // 2. Official 6-char [OPQ] rollover: P00099 -> P000A0 (exact abs_diff == 1)
-    let p0 = extract_accession_serial("P00099").expect("P00099");
-    let p1 = extract_accession_serial("P000A0").expect("P000A0");
-    assert_eq!(p0.namespace, AccessionSerialNamespace::UniProt6Opq);
-    assert_eq!(p1.namespace, AccessionSerialNamespace::UniProt6Opq);
-    assert_eq!(p0.distance(p1), Some(1));
-    assert_eq!(p1.to_encoded_u64() - p0.to_encoded_u64(), 1);
-
-    // 3. Official 6-char [A-NR-Z] rollovers: B0ZZZ9 -> B1A000 and N9ZZZ9 -> R0A000 (exact abs_diff == 1)
+    // 2. Official 6-char [A-NR-Z] rollovers: B0ZZZ9 -> B1A000 and N9ZZZ9 -> R0A000 (exact abs_diff == 1)
     let b0 = extract_accession_serial("B0ZZZ9").expect("B0ZZZ9");
     let b1 = extract_accession_serial("B1A000").expect("B1A000");
     assert_eq!(b0.namespace, AccessionSerialNamespace::UniProt6Standard);
@@ -335,38 +357,86 @@ fn test_uniprot_mixed_radix_rollovers_namespaces_isoforms_pipes_and_no_underscor
     let r0 = extract_accession_serial("R0A000").expect("R0A000");
     assert_eq!(n9.distance(r0), Some(1));
 
-    // 4. Disjoint namespaces NEVER collide or return Some(distance)
-    assert_eq!(p0.distance(b0), None);
-    assert_eq!(b0.distance(t0), None);
-    let wp = extract_accession_serial("WP_012345678.1").expect("WP");
-    assert_eq!(wp.namespace, AccessionSerialNamespace::NumericSerial);
-    assert_eq!(wp.to_encoded_u64(), 12_345_678);
-    assert_eq!(p0.distance(wp), None);
-    let fb = resolve_operon_serial(Some(42), "UNPARSABLE_LABEL").expect("fallback");
-    assert_eq!(fb.namespace, AccessionSerialNamespace::FallbackRank);
-    assert_eq!(fb.distance(wp), None);
-    assert_eq!(fb.to_encoded_u64(), 42);
-
-    // 5. UniProt isoform stripping (-1, -2) & trailing-pipe NCBI headers (gb|AAA12345.1|)
-    assert_eq!(
-        extract_accession_serial("sp|P12345-2|FOO_ECOLI"),
-        extract_accession_serial("P12345")
+    // 3. Authentic RefSeq chromosomal NP_ and YP_ namespaces (disjoint from each other)
+    let np1 = extract_accession_serial("ref|NP_414542.1|").expect("NP_1");
+    let np2 = extract_accession_serial("NP_414543.1").expect("NP_2");
+    assert_eq!(np1.namespace, AccessionSerialNamespace::RefSeqNp);
+    assert_eq!(np1.distance(np2), Some(1));
+    assert_eq!(np2.to_encoded_u64() - np1.to_encoded_u64(), 1);
+    let yp1 = extract_accession_serial("YP_414542.1").expect("YP_1");
+    let yp2 = extract_accession_serial("YP_414543.1").expect("YP_2");
+    assert_eq!(yp1.namespace, AccessionSerialNamespace::RefSeqYp);
+    assert_eq!(yp1.distance(yp2), Some(1));
+    assert_eq!(np1.distance(yp1), None);
+    assert!(
+        np1.to_encoded_u64().abs_diff(yp1.to_encoded_u64()) > (1u64 << 55),
+        "NP_ and YP_ must remain separated by >= 2^56 - 2^45 in to_encoded_u64"
     );
+    // Overflow beyond 2^45 rejected to preserve >= 2^56 - 2^45 cross-namespace gap
+    assert_eq!(extract_accession_serial("NP_35184372088832"), None);
+    assert_eq!(extract_accession_serial("NP_72057594037927935"), None);
+
+    // 4. INSDC 3+5 and 3+7 chromosomal protein IDs (cross-prefix safe + rollover exact)
+    let gb1 = extract_accession_serial("gb|AAA12345.1|").expect("gb1");
+    let gb2 = extract_accession_serial("gi|999999|gb|AAA12346.1|").expect("gb2");
+    assert_eq!(gb1.namespace, AccessionSerialNamespace::Insdc3Plus5);
+    assert_eq!(gb1.distance(gb2), Some(1));
+    let roll0 = extract_accession_serial("AAA99999").expect("AAA99999");
+    let roll1 = extract_accession_serial("AAB00000").expect("AAB00000");
+    assert_eq!(roll0.distance(roll1), Some(1));
+    let other_pfx = extract_accession_serial("BBB12346").expect("BBB12346");
+    assert!(gb1.distance(other_pfx).expect("same ns") > 1_000_000);
+    let wgs1 = extract_accession_serial("KAA1234567.1").expect("wgs1");
+    let wgs2 = extract_accession_serial("KAA1234568.1").expect("wgs2");
+    assert_eq!(wgs1.namespace, AccessionSerialNamespace::Insdc3Plus7);
+    assert_eq!(wgs1.distance(wgs2), Some(1));
+    assert_eq!(gb1.distance(wgs1), None);
+
+    // 5. CRIT-07 Explicit Exclusions: WP_, UPI, UniProt6Opq ([OPQ]), XP_, AP_, ZP_, FallbackRank, PF00001
+    for excluded in [
+        "WP_012345678.1",
+        "ref|WP_012345679.1|",
+        "UniRef100_WP_012345678",
+        "UPI0001234567",
+        "UniRef100_UPI0001234567",
+        "P12345",
+        "sp|P12345|HIS1_ECOLI",
+        "sp|P12345-2|FOO_ECOLI",
+        "P12345_1",
+        "Q9Y6K9",
+        "O00123",
+        "UniRef90_P12350",
+        "XP_012345678.1",
+        "AP_000001.1",
+        "ZP_000001.1",
+        "PF00001",
+        "12345",
+        "UNPARSABLE_1",
+        "UNPARSABLE_LABEL",
+    ] {
+        assert_eq!(
+            extract_accession_serial(excluded),
+            None,
+            "CRIT-07: non-chromosomal accession '{excluded}' must return None"
+        );
+        assert_eq!(
+            resolve_operon_serial(Some(42), excluded),
+            None,
+            "CRIT-07: resolve_operon_serial must NEVER fall back to accession_rank for '{excluded}'"
+        );
+        assert_eq!(
+            resolve_operon_numeric_id(Some(42), excluded),
+            None,
+            "CRIT-07: resolve_operon_numeric_id must NEVER fall back to accession_rank for '{excluded}'"
+        );
+    }
+
+    // 6. Disjoint authentic chromosomal namespaces NEVER collide
+    assert_eq!(b0.distance(t0), None);
+    assert_eq!(t0.distance(np1), None);
     assert_eq!(
         extract_accession_serial("UniRef100_A0A023ZZZ9-1/1-200"),
         Some(t0)
-    );
-    let gb1 = extract_accession_serial("gb|AAA12345.1|").expect("gb1");
-    let gb2 = extract_accession_serial("gi|999999|gb|AAA12346.1|").expect("gb2");
-    assert_eq!(gb1.distance(gb2), Some(1));
-
-    // 6. Elimination of false-positive `_<digits>` rule: P12345_1 vs Q99999_2 must NOT yield abs_diff == 1!
-    let u1 = extract_accession_numeric_id("P12345_1").expect("P12345_1");
-    let u2 = extract_accession_numeric_id("Q99999_2").expect("Q99999_2");
-    assert!(
-        u1.abs_diff(u2) > 100_000,
-        "Unrelated genes P12345_1 vs Q99999_2 must never collide via _<digits>, got diff {}",
-        u1.abs_diff(u2)
     );
     assert_eq!(extract_accession_numeric_id("UNPARSABLE_1"), None);
 }
@@ -417,10 +487,9 @@ fn test_operon_m3_chain_order_invariance_strategy_delta_and_bridged_component_re
         append_species_paralog_candidates(
             tid,
             &lists,
-            ParalogPairingStrategy::OperonProximity {
+            prok_ctx(ParalogPairingStrategy::OperonProximity {
                 max_rank_delta: NonZeroU32::new(10).unwrap(),
-            },
-            None,
+            }),
             &mut winning,
             &mut ambiguous,
         );
@@ -458,10 +527,9 @@ fn test_operon_bridged_component_rejection_and_cross_namespace_guard() {
     append_species_paralog_candidates(
         tid,
         &br_lists,
-        ParalogPairingStrategy::OperonProximity {
+        prok_ctx(ParalogPairingStrategy::OperonProximity {
             max_rank_delta: NonZeroU32::new(10).unwrap(),
-        },
-        None,
+        }),
         &mut br_winning,
         &mut br_ambiguous,
     );
@@ -483,14 +551,14 @@ fn test_operon_bridged_component_rejection_and_cross_namespace_guard() {
             seq_id: SeqId::new(1).unwrap(),
             cluster_id: cid,
             pct_id: 90,
-            operon_ns: Some(AccessionSerialNamespace::UniProt6Opq),
+            operon_ns: Some(AccessionSerialNamespace::RefSeqNp),
             acc_rank: 100,
         },
         ChainTaxCandidate {
             seq_id: SeqId::new(2).unwrap(),
             cluster_id: cid,
             pct_id: 90,
-            operon_ns: Some(AccessionSerialNamespace::UniProt6Standard),
+            operon_ns: Some(AccessionSerialNamespace::RefSeqYp),
             acc_rank: 101,
         },
     ];
@@ -498,7 +566,27 @@ fn test_operon_bridged_component_rejection_and_cross_namespace_guard() {
     // Duplicate SeqId tuple must NEVER be classified as operon-proximal
     let dup_cand = make_operon_cand(77, cid, 95, 100);
     assert!(!is_tuple_operon_proximal(&[dup_cand, dup_cand], 20));
-    let _ = AccessionSerial::new(AccessionSerialNamespace::UniProt6Opq, 100);
+    let _ = AccessionSerial::new(AccessionSerialNamespace::RefSeqNp, 100);
+
+    // Multi-byte UTF-8 inputs across prefix lengths 3/9/10 must return None without panicking
+    for non_ascii in [
+        "αβ",
+        "éé",
+        "aαβγδεζ",
+        "UniRef100_αβ",
+        "NP_αβ123",
+        "WP_αβ",
+        "αβγ12345",
+        "🧬🔬🧪",
+    ] {
+        assert_eq!(
+            extract_accession_serial(non_ascii),
+            None,
+            "Multi-byte UTF-8 input {non_ascii:?} must fail closed without panicking"
+        );
+        assert_eq!(extract_accession_numeric_id(non_ascii), None);
+        assert_eq!(resolve_operon_numeric_id(Some(42), non_ascii), None);
+    }
 }
 
 #[test]
@@ -1013,4 +1101,98 @@ fn test_clade_purity_layer2_discordance_and_prokaryotic_database_skew_safety() {
         !disc_ribo.any_discordant(),
         "Concordant universal multi-kingdom complex must report any_discordant == false"
     );
+}
+
+#[test]
+fn test_crit07_prokaryotic_taxonomy_gate_end_to_end_with_pvtax() -> anyhow::Result<()> {
+    use super::{MultimerChainTaxInput, count_paired_species_and_operons_from_hits};
+    use pvault_core::types::TopologyMode;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::io::Cursor;
+
+    let tmp = tempfile::tempdir()?;
+    let pvtax = build_clade_purity_test_pvtax(tmp.path());
+    let tid = |v: u32| TaxId::new(v).expect("nz");
+
+    // 1. Direct taxonomy eligibility classification
+    assert_eq!(
+        classify_operon_taxonomy_eligibility(Some(&pvtax), tid(562)),
+        OperonTaxonomyEligibility::ProkaryoticConfirmed
+    );
+    assert_eq!(
+        classify_operon_taxonomy_eligibility(Some(&pvtax), tid(2_157)),
+        OperonTaxonomyEligibility::ProkaryoticConfirmed
+    );
+    assert_eq!(
+        classify_operon_taxonomy_eligibility(Some(&pvtax), tid(9_606)),
+        OperonTaxonomyEligibility::NonProkaryoticForbidden
+    );
+    assert_eq!(
+        classify_operon_taxonomy_eligibility(Some(&pvtax), tid(10_239)),
+        OperonTaxonomyEligibility::NonProkaryoticForbidden
+    );
+    assert_eq!(
+        classify_operon_taxonomy_eligibility(None, tid(9_606)),
+        OperonTaxonomyEligibility::TaxonomyUnavailablePermitted
+    );
+
+    // 2. End-to-end vault with auto-discovered tax.pvtax containing:
+    //    - E. coli (Bacteria, 562) with chromosomal NP_414542.1 / NP_414543.1 -> operon_pair_count += 1
+    //    - Bacteria sp0 (70_000) with non-chromosomal WP_012345678.1 / WP_012345679.1 -> 0 operon
+    //    - Homo sapiens (Eukaryota, 9606) with adjacent chromosomal NP_000100.1 / NP_000101.1 -> 0 operon (eukaryote blocked!)
+    let seq_a = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK";
+    let seq_b = "MDGSGTGSRSGVESLPITFLLPHEKAAKPLDLKLPNLKLRIVAIKILNRRKIKNMEMEEK";
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID FamA\n\
+         #=GS NP_414542.1 DE TaxID=562\nNP_414542.1 {seq_a}\n\
+         #=GS WP_012345678.1 DE TaxID=70000\nWP_012345678.1 {seq_a}\n\
+         #=GS NP_000100.1 DE TaxID=9606\nNP_000100.1 {seq_a}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID FamB\n\
+         #=GS NP_414543.1 DE TaxID=562\nNP_414543.1 {seq_b}\n\
+         #=GS WP_012345679.1 DE TaxID=70000\nWP_012345679.1 {seq_b}\n\
+         #=GS NP_000101.1 DE TaxID=9606\nNP_000101.1 {seq_b}\n//\n"
+    );
+    let vault_path = tmp.path().join("crit07_tax_gate.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&vault_path)?;
+
+    let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?.with_taxonomy(pvtax);
+    let qa: Vec<Residue> = seq_a.bytes().filter_map(Residue::from_ascii).collect();
+    let qb: Vec<Residue> = seq_b.bytes().filter_map(Residue::from_ascii).collect();
+    let hits_a = reader.search_homologous_clusters(&qa, 50, None);
+    let hits_b = reader.search_homologous_clusters(&qb, 50, None);
+
+    let inputs = [
+        MultimerChainTaxInput {
+            header: "101",
+            query_len: u16::try_from(qa.len())?,
+            hits: &hits_a,
+        },
+        MultimerChainTaxInput {
+            header: "102",
+            query_len: u16::try_from(qb.len())?,
+            hits: &hits_b,
+        },
+    ];
+
+    for strategy in [
+        ParalogPairingStrategy::BestIdentity,
+        ParalogPairingStrategy::OperonProximity {
+            max_rank_delta: NonZeroU32::new(10).expect("10"),
+        },
+    ] {
+        let sum = count_paired_species_and_operons_from_hits(&reader, &inputs, strategy);
+        assert_eq!(
+            sum.paired_species_count, 3,
+            "All 3 species (E. coli, Bacteria sp0, Human) must pair under {strategy:?}"
+        );
+        assert_eq!(
+            sum.operon_pair_count, 1,
+            "ONLY prokaryotic chromosomal NP_ pair (E. coli 562) may count as operon under {strategy:?}; WP_ and Eukaryota must be excluded"
+        );
+    }
+    Ok(())
 }

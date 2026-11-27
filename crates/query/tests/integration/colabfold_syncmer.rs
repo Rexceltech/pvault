@@ -102,21 +102,21 @@ fn test_multimer_species_and_operon_pairing() {
         "#=GF ID ChainAFam\n",
         "#=GF AC PF00010.1\n",
         "#=GS P10001/1-40 OS Homo sapiens (OX=9606)\n",
-        "#=GS P20001/1-40 OS Escherichia coli (OX=562)\n",
-        "#=GS P90001/1-40 OS Escherichia coli (OX=562)\n",
+        "#=GS NP_414541.1/1-40 OS Escherichia coli (OX=562)\n",
+        "#=GS NP_419999.1/1-40 OS Escherichia coli (OX=562)\n",
         "P00010/1-40 ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY\n",
         "P10001/1-40 ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWW\n",
-        "P20001/1-40 ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWA\n",
-        "P90001/1-40 ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWC\n",
+        "NP_414541.1/1-40 ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWA\n",
+        "NP_419999.1/1-40 ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWC\n",
         "//\n",
         "# STOCKHOLM 1.0\n",
         "#=GF ID ChainBFam\n",
         "#=GF AC PF00020.1\n",
         "#=GS P10002/1-40 OS Homo sapiens (OX=9606)\n",
-        "#=GS P20002/1-40 OS Escherichia coli (OX=562)\n",
+        "#=GS NP_414542.1/1-40 OS Escherichia coli (OX=562)\n",
         "Q00010/1-40 MNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIKL\n",
         "P10002/1-40 MNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIKM\n",
-        "P20002/1-40 MNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIKN\n",
+        "NP_414542.1/1-40 MNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIKN\n",
         "//\n"
     );
 
@@ -171,7 +171,7 @@ fn test_multimer_species_and_operon_pairing() {
             pvault_query::colabfold::ColabFoldA3mWireFormat::StandaloneCardinalityA3m,
         ))
         .expect("utf8");
-    assert!(pair_a3m.contains("P20001/1-40\tP20002/1-40\tTaxID=562"));
+    assert!(pair_a3m.contains("NP_414541.1/1-40\tNP_414542.1/1-40\tTaxID=562"));
 }
 
 #[test]

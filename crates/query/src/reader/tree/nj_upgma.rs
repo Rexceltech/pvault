@@ -267,25 +267,18 @@ impl<'a> BionjSolver<'a> {
     }
 }
 
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "max_nodes <= 1023 (< TreeNodeId::MAX_NODES)"
-)]
-fn build_unrooted_star_graph(solver: &mut BionjSolver<'_>) -> (usize, Vec<Vec<(usize, f32)>>) {
-    solver
-        .active
-        .sort_by(|&a, &b| solver.keys[a].cmp(&solver.keys[b]));
-    let (u0, u1, u2) = (solver.active[0], solver.active[1], solver.active[2]);
-    let d01 = f64::from(sanitize_branch_len(
-        solver.dist_slab[u0 * solver.max_nodes + u1],
-    ));
-    let d02 = f64::from(sanitize_branch_len(
-        solver.dist_slab[u0 * solver.max_nodes + u2],
-    ));
-    let d12 = f64::from(sanitize_branch_len(
-        solver.dist_slab[u1 * solver.max_nodes + u2],
-    ));
-
+/// Resolves the 3 branch lengths `(b0, b1, b2)` of the final `r == 3` unrooted NJ star around
+/// center `c` from pairwise distances `(d01, d02, d12) >= 0`.
+///
+/// When non-additive distances violate the triangle inequality (at most one branch `b_i < 0`),
+/// clamps `b_i = 0` and transfers half the deficit (`0.5 * |b_i|`) symmetrically from
+/// each sibling star branch (3-way symmetric Kuhner & Felsenstein 1994 deficit transfer):
+/// - Guarantees `b0', b1', b2' >= 0` without collapsing degenerate `(0, 0, d)` stars to zero;
+/// - Preserves exact total branch length `b0' + b1' + b2' == b0 + b1 + b2 == 0.5 * (d01 + d02 + d12)`;
+/// - Preserves exact pairwise distance sum `d01' + d02' + d12' == d01 + d02 + d12`;
+/// - Preserves strict `3!`-permutation invariance across all 6 taxon orderings.
+#[inline]
+fn resolve_three_taxon_star_branches(d01: f64, d02: f64, d12: f64) -> (f64, f64, f64) {
     let mut b0 = 0.5 * (d01 + d02 - d12);
     let mut b1 = 0.5 * (d01 + d12 - d02);
     let mut b2 = 0.5 * (d02 + d12 - d01);
@@ -305,6 +298,29 @@ fn build_unrooted_star_graph(solver: &mut BionjSolver<'_>) -> (usize, Vec<Vec<(u
         b1 = (b1 - deficit).max(0.0);
         b2 = 0.0;
     }
+    (b0, b1, b2)
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "max_nodes <= 1023 (< TreeNodeId::MAX_NODES)"
+)]
+fn build_unrooted_star_graph(solver: &mut BionjSolver<'_>) -> (usize, Vec<Vec<(usize, f32)>>) {
+    solver
+        .active
+        .sort_by(|&a, &b| solver.keys[a].cmp(&solver.keys[b]));
+    let (u0, u1, u2) = (solver.active[0], solver.active[1], solver.active[2]);
+    let d01 = f64::from(sanitize_branch_len(
+        solver.dist_slab[u0 * solver.max_nodes + u1],
+    ));
+    let d02 = f64::from(sanitize_branch_len(
+        solver.dist_slab[u0 * solver.max_nodes + u2],
+    ));
+    let d12 = f64::from(sanitize_branch_len(
+        solver.dist_slab[u1 * solver.max_nodes + u2],
+    ));
+
+    let (b0, b1, b2) = resolve_three_taxon_star_branches(d01, d02, d12);
     let (b0, b1, b2) = (
         sanitize_branch_len(b0 as f32),
         sanitize_branch_len(b1 as f32),
@@ -998,6 +1014,75 @@ mod tests {
             assert!(
                 (0.40..=0.60).contains(&lam),
                 "Balanced 16-leaf BIONJ lambda drifted outside [0.40, 0.60]: {lam}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_three_taxon_non_additive_star_clamp_preserves_totals_and_permutation_invariance() {
+        // Non-additive matrix violating triangle inequality: d01=1.0, d02=1.0, d12=3.0
+        // Unclamped: b0 = -0.5, b1 = 1.5, b2 = 1.5 (sum = 2.5).
+        // Symmetric deficit transfer: b0' = 0.0, b1' = 1.25, b2' = 1.25 (sum = 2.5, d_sum = 5.0).
+        let (b0, b1, b2) = resolve_three_taxon_star_branches(1.0, 1.0, 3.0);
+        assert_eq!(b0, 0.0);
+        assert!((b1 - 1.25).abs() < 1e-12);
+        assert!((b2 - 1.25).abs() < 1e-12);
+        assert!(((b0 + b1 + b2) - 2.5).abs() < 1e-12);
+        assert!((((b0 + b1) + (b0 + b2) + (b1 + b2)) - 5.0).abs() < 1e-12);
+
+        // Verify negative branch in slot 1 (b1 < 0) and slot 2 (b2 < 0)
+        let (s1_0, s1_1, s1_2) = resolve_three_taxon_star_branches(1.0, 3.0, 1.0);
+        assert_eq!(s1_1, 0.0);
+        assert!((s1_0 - 1.25).abs() < 1e-12 && (s1_2 - 1.25).abs() < 1e-12);
+
+        let (s2_0, s2_1, s2_2) = resolve_three_taxon_star_branches(3.0, 1.0, 1.0);
+        assert_eq!(s2_2, 0.0);
+        assert!((s2_0 - 1.25).abs() < 1e-12 && (s2_1 - 1.25).abs() < 1e-12);
+
+        // Degenerate triangle violation (d01=0.0, d02=0.0, d12=1.0) must NOT collapse to all-zero
+        let (z0, z1, z2) = resolve_three_taxon_star_branches(0.0, 0.0, 1.0);
+        assert_eq!(z0, 0.0);
+        assert!((z1 - 0.25).abs() < 1e-12 && (z2 - 0.25).abs() < 1e-12);
+        assert!(((z0 + z1 + z2) - 0.5).abs() < 1e-12);
+
+        // Full assemble_neighbor_joining end-to-end verification across all 6 permutations
+        let base_d: [[f32; 3]; 3] = [[0.0, 0.8, 1.0], [0.8, 0.0, 2.8], [1.0, 2.8, 0.0]];
+        let expected_total_bl = 0.5 * (0.8_f32 + 1.0 + 2.8);
+        let perms: [[usize; 3]; 6] = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        for perm in perms {
+            let mut nodes = make_leaf_nodes(3);
+            for (slot, &orig) in perm.iter().enumerate() {
+                if let TreeNodeKind::Leaf(ref mut meta) = nodes[slot].kind {
+                    meta.accession = format!("TAX_{orig}");
+                    meta.taxon_label = format!("TAX_{orig}");
+                }
+            }
+            let max_nodes = 5usize;
+            let mut slab = vec![0.0f32; max_nodes * max_nodes];
+            for i in 0..3 {
+                for j in 0..3 {
+                    slab[i * max_nodes + j] = base_d[perm[i]][perm[j]];
+                }
+            }
+            let _root = assemble_neighbor_joining(&mut nodes, &mut slab, 3, max_nodes);
+            let total_bl: f32 = nodes.iter().map(|n| n.branch_length).sum();
+            for node in &nodes {
+                assert!(
+                    node.branch_length.is_finite() && node.branch_length >= 0.0,
+                    "perm {perm:?} produced invalid branch length {}",
+                    node.branch_length
+                );
+            }
+            assert!(
+                (total_bl - expected_total_bl).abs() < 1e-4,
+                "perm {perm:?} total branch length {total_bl} drifted from exact {expected_total_bl}"
             );
         }
     }
