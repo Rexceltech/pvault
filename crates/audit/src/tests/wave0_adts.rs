@@ -306,24 +306,30 @@ fn wave0_biology_upstream_suppressed_cytoplasmic_sp_prevents_crop_and_variants()
 
 #[test]
 fn wave0_biology_topology_and_antibody_ig_v_single_authority() {
+    let classify_basic = |tm_helices, has_omp_beta_barrel_pdom, compartment_hints: &[String]| {
+        ChainTopologyClass::classify(&crate::chain_eval::biology::ChainTopologyClassifyInput {
+            tm_helices,
+            coiled_coils: 0,
+            residues: &[],
+            has_omp_beta_barrel_pdom,
+            compartment_hints,
+        })
+    };
+    assert_eq!(classify_basic(0, false, &[]), ChainTopologyClass::Globular);
     assert_eq!(
-        ChainTopologyClass::classify(0, false, &[]),
-        ChainTopologyClass::Globular
-    );
-    assert_eq!(
-        ChainTopologyClass::classify(1, false, &[]),
+        classify_basic(1, false, &[]),
         ChainTopologyClass::SinglePassTm
     );
     assert_eq!(
-        ChainTopologyClass::classify(7, false, &[]),
+        classify_basic(7, false, &[]),
         ChainTopologyClass::MultiPassTm
     );
     assert_eq!(
-        ChainTopologyClass::classify(0, true, &[]),
+        classify_basic(0, true, &[]),
         ChainTopologyClass::OuterMembraneBetaBarrel
     );
     assert_eq!(
-        ChainTopologyClass::classify(0, false, &["cell_outer_membrane".to_owned()]),
+        classify_basic(0, false, &["cell_outer_membrane".to_owned()]),
         ChainTopologyClass::OuterMembraneBetaBarrel
     );
 

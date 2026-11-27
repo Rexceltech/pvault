@@ -7,7 +7,50 @@
 //! rendering share one consistent biological ground truth.
 
 use pvault_core::biophysics::{SignalPeptideOverride, SignalPeptideProvenance};
-use pvault_core::types::{ConstructPos1, ConstructSpan1};
+use pvault_core::types::{ConstructPos1, ConstructSpan1, Residue};
+
+/// Maximum cargo residue length (`< 120 aa`) below which an outer-membrane compartment hint
+/// lacking an explicit β-barrel Pfam domain (`PF01389`/`CL0193`) is guarded against short
+/// α-helical coiled-coil or Signal Peptidase II lipobox outer-membrane lipoproteins (e.g.
+/// Braun's lipoprotein `Lpp`, `P69776`, 78 aa; Juncker et al. 2003; Wimley 2003: minimum
+/// 8-stranded outer-membrane β-barrel exceeds `140 aa`, `0/221` `DeepTMHMM` OMPs `< 120 aa`).
+const SHORT_OM_LIPOPROTEIN_MAX_LEN: usize = 120;
+
+/// 0-based inclusive start (`11` = 1-based aa `12`) and exclusive end (`35` = 1-based aa `35`)
+/// of the N-terminal Signal Peptidase II (`LspA`) lipobox scan window (`INV-OMP-LIPOPROTEIN-EXCLUSION-3`).
+const SP2_LIPOBOX_WIN_START0: usize = 11;
+const SP2_LIPOBOX_WIN_END0_EXCL: usize = 35;
+
+/// Cohesive cargo-frame input descriptor for [`ChainTopologyClass::classify`]
+/// (`INV-OMP-LIPOPROTEIN-EXCLUSION-3`, `INV-W2A-THREE-PHASE-BIFURCATION-2`).
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct ChainTopologyClassifyInput<'a> {
+    pub(crate) tm_helices: u8,
+    pub(crate) coiled_coils: u8,
+    pub(crate) residues: &'a [Residue],
+    pub(crate) has_omp_beta_barrel_pdom: bool,
+    pub(crate) compartment_hints: &'a [String],
+}
+
+/// Returns `true` iff `residues` contains a canonical bacterial Signal Peptidase II (`LspA`)
+/// lipobox (`[LVI][ASTVI][GAS]C`; Juncker et al. 2003, *Protein Sci.* 12:1652–1662; PROSITE
+/// `PS51257`) completely within 1-based positions `12..=35` (e.g., `Lpp` `P69776` `LAGC` at
+/// `18..=21`).
+#[must_use]
+pub(crate) fn has_sp2_lipobox_in_n_term_window(residues: &[Residue]) -> bool {
+    let hi = residues.len().min(SP2_LIPOBOX_WIN_END0_EXCL);
+    residues.get(SP2_LIPOBOX_WIN_START0..hi).is_some_and(|win| {
+        win.windows(4).any(|w| {
+            matches!(w[0], Residue::L | Residue::V | Residue::I)
+                && matches!(
+                    w[1],
+                    Residue::A | Residue::S | Residue::T | Residue::V | Residue::I
+                )
+                && matches!(w[2], Residue::G | Residue::A | Residue::S)
+                && w[3] == Residue::C
+        })
+    })
+}
 
 /// Closed 1-byte niche classification of chain membrane topology (`INV-W0-6`).
 #[repr(u8)]
@@ -35,21 +78,25 @@ impl ChainTopologyClass {
         })
     }
 
-    /// Classifies chain topology once from Hessa α-helical TM count, pre-DOMAK `.pdom`
-    /// outer-membrane β-barrel Pfam classification, and curated compartment hints.
+    /// Classifies chain topology once from cargo-frame Hessa α-helical TM count, coiled-coil
+    /// count, cargo sequence, pre-DOMAK `.pdom` outer-membrane β-barrel Pfam classification, and
+    /// curated compartment hints (`INV-D2-OUTER-MEMBRANE-BETA-BARREL-10`,
+    /// `INV-OMP-LIPOPROTEIN-EXCLUSION-3`).
     #[must_use]
-    pub(crate) fn classify(
-        tm_helices: u8,
-        has_omp_beta_barrel_pdom: bool,
-        compartment_hints: &[String],
-    ) -> Self {
-        if tm_helices == 0
-            && (has_omp_beta_barrel_pdom || Self::has_outer_membrane_hint(compartment_hints))
+    pub(crate) fn classify(input: &ChainTopologyClassifyInput<'_>) -> Self {
+        let is_short_om_lipoprotein = !input.has_omp_beta_barrel_pdom
+            && !input.residues.is_empty()
+            && input.residues.len() < SHORT_OM_LIPOPROTEIN_MAX_LEN
+            && (input.coiled_coils > 0 || has_sp2_lipobox_in_n_term_window(input.residues));
+        if input.tm_helices == 0
+            && (input.has_omp_beta_barrel_pdom
+                || (!is_short_om_lipoprotein
+                    && Self::has_outer_membrane_hint(input.compartment_hints)))
         {
             Self::OuterMembraneBetaBarrel
-        } else if tm_helices == 1 {
+        } else if input.tm_helices == 1 {
             Self::SinglePassTm
-        } else if tm_helices >= 2 {
+        } else if input.tm_helices >= 2 {
             Self::MultiPassTm
         } else {
             Self::Globular

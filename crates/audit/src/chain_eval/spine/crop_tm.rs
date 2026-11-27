@@ -1,7 +1,8 @@
 //! Type-I Intent-Oriented Soluble Core Cropping, Effective-SP Crop Rebuild, & Homolog TM Refutation.
 
 use super::tm_3d_bayes::{
-    apply_3d_tm_corroboration_and_globular_filter, classify_tm_helix_3d_slab_evidence,
+    Tm3dChainEvalCache, apply_3d_tm_corroboration_and_globular_filter,
+    classify_tm_helix_3d_slab_evidence,
 };
 use crate::chain_eval::PrecomputedChainSpine;
 use crate::surface_and_rescue::{Tm3dRefutationOutcome, collect_non_signal_tm_spans};
@@ -465,6 +466,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             return None;
         }
         let seq_len = spec.residues.len();
+        let tm_3d_cache = Tm3dChainEvalCache::build(spec.residues, spec.tm_spans, spec.spine);
         let mut eligible = Vec::with_capacity(spec.tm_spans.len());
         let mut eligible_count = 0usize;
         for (i, &span) in spec.tm_spans.iter().enumerate() {
@@ -473,12 +475,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             let is_internal = tm_s > 35 && usize::from(tm_e).saturating_add(15) < seq_len;
             let is_borderline = span.peak_score < 2.50;
             let is_covered = tm_span_covered_by_hit(span, spec.top_hit.query_span);
-            let is_bundle_corroborated = classify_tm_helix_3d_slab_evidence(
-                i,
-                spec.tm_spans,
-                spec.rescued_tm_spans,
-                spec.spine,
-            ) == Tm3dSlabEvidence::CorroboratedByBundleSlab;
+            let is_bundle_corroborated =
+                classify_tm_helix_3d_slab_evidence(i, spec.rescued_tm_spans, &tm_3d_cache)
+                    == Tm3dSlabEvidence::CorroboratedByBundleSlab;
             let can_refute = is_internal && is_borderline && is_covered && !is_bundle_corroborated;
             eligible.push(can_refute);
             if can_refute {

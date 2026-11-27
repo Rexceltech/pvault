@@ -102,9 +102,13 @@ pub(super) fn derive_test_biology_class(
 ) -> crate::chain_eval::ChainBiologyClass {
     crate::chain_eval::ChainBiologyClass {
         topology: crate::chain_eval::ChainTopologyClass::classify(
-            chain.tm_helices,
-            false,
-            &chain.compartment_hints,
+            &crate::chain_eval::biology::ChainTopologyClassifyInput {
+                tm_helices: chain.tm_helices,
+                coiled_coils: chain.coiled_coils,
+                residues: &[],
+                has_omp_beta_barrel_pdom: false,
+                compartment_hints: &chain.compartment_hints,
+            },
         ),
         signal_peptide: crate::chain_eval::ResolvedSignalPeptide::from_raw_flags(
             chain.has_signal_peptide,
