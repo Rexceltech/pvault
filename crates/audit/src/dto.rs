@@ -1342,6 +1342,10 @@ pub struct ConstructAuditReportDto {
     pub batch_leaderboard: Option<Vec<ConstructBatchRankEntry>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dms_window: Option<WindowedDmsReport>,
+    /// Optional DNA ORF translation provenance and/or synthesis-ready codon optimization section
+    /// (`None` / `0 B` on default protein audits when `dna_input_mode == Off && !emit_dna`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dna: Option<crate::dna::ConstructDnaReportDto>,
 }
 
 impl ConstructAuditReportDto {
@@ -1461,6 +1465,33 @@ impl AuditPolicyContext {
     }
 }
 
+/// Opt-in synthesis-ready coding-DNA emission policy (`INV-DNA-CODON-OPT-1`).
+///
+/// 1-byte closed ADT replacing a raw `bool` flag on [`ConstructAuditQuery`].
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DnaEmitMode {
+    /// Default: emit `0 B` (`dna.optimization = None`), zero codon-optimization work.
+    #[default]
+    Off = 0,
+    /// Synthesize host-optimized coding DNA, QC metrics, glass-box edits, and PCR primers.
+    Synthesize = 1,
+}
+
+impl DnaEmitMode {
+    #[inline]
+    #[must_use]
+    pub const fn from_bool(enabled: bool) -> Self {
+        if enabled { Self::Synthesize } else { Self::Off }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_enabled(self) -> bool {
+        matches!(self, Self::Synthesize)
+    }
+}
+
 /// Cohesive domain query specification for [`pvault_query::service::VaultService::audit_construct`].
 #[derive(Clone, Debug)]
 pub struct ConstructAuditQuery<'a> {
@@ -1484,6 +1515,12 @@ pub struct ConstructAuditQuery<'a> {
     pub include_curves: bool,
     pub batch_construct_seqs: Option<&'a [String]>,
     pub dms_span: Option<ConstructSpan1>,
+    /// Optional coding-DNA input translation mode (defaults to `Off` across CLI/MCP/REST/SDK).
+    pub dna_input_mode: pvault_core::dna::DnaInputMode,
+    /// Opt-in synthesis-ready codon optimization, QC, glass-box edits, and PCR primers (`Off` by default).
+    pub emit_dna: DnaEmitMode,
+    /// Optional list of restriction enzyme names or `4..=12 bp` ACGT motifs to avoid when `emit_dna.is_enabled()`.
+    pub avoid_enzymes: Option<&'a [String]>,
 }
 
 /// Stage-0/1 provenance of a resolved explicit wild-type `parent` chain (`INV-PR3-PARENT-EXACT-DIFF-5`).
@@ -1595,6 +1632,8 @@ impl ConstructAuditDefaults {
     pub const INCLUDE_EPISTASIS: bool = false;
     pub const INCLUDE_RESCUE: bool = false;
     pub const DETAIL: AuditDetailLevel = AuditDetailLevel::Standard;
+    pub const DNA_INPUT_MODE: pvault_core::dna::DnaInputMode = pvault_core::dna::DnaInputMode::Off;
+    pub const EMIT_DNA: bool = false;
 
     /// Returns the canonical omitted default for `include_curves` given `detail`:
     /// `true` strictly for [`AuditDetailLevel::Full`], `false` for `Summary` and `Standard`.
@@ -1748,7 +1787,34 @@ impl<'a> ConstructAuditQuery<'a> {
             ),
             batch_construct_seqs: None,
             dms_span: None,
+            dna_input_mode: ConstructAuditDefaults::DNA_INPUT_MODE,
+            emit_dna: DnaEmitMode::from_bool(ConstructAuditDefaults::EMIT_DNA),
+            avoid_enzymes: None,
         }
+    }
+
+    /// Sets the coding-DNA input translation policy (`Off`, `LongestOrf`, or `Frame1`).
+    #[inline]
+    #[must_use]
+    pub const fn with_dna_input_mode(mut self, mode: pvault_core::dna::DnaInputMode) -> Self {
+        self.dna_input_mode = mode;
+        self
+    }
+
+    /// Enables or disables opt-in synthesis-ready codon optimization & primer design.
+    #[inline]
+    #[must_use]
+    pub const fn with_emit_dna(mut self, emit_dna: bool) -> Self {
+        self.emit_dna = DnaEmitMode::from_bool(emit_dna);
+        self
+    }
+
+    /// Attaches custom restriction enzymes / motifs to avoid when `emit_dna == true`.
+    #[inline]
+    #[must_use]
+    pub const fn with_avoid_enzymes(mut self, avoid_enzymes: &'a [String]) -> Self {
+        self.avoid_enzymes = Some(avoid_enzymes);
+        self
     }
 
     /// Sets the target expression host (`Auto`, `EColi`, `Mammalian`, `Insect`, `Yeast`).

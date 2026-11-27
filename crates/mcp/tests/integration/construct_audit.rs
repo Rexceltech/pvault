@@ -855,3 +855,207 @@ fn test_pass2_mcp_16_chain_oversized_summary_strictly_under_8k_wire_envelope() -
     }
     Ok(())
 }
+
+#[test]
+fn test_wave2_pr6_mcp_dna_schema_budget_and_default_zero_overhead() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let ubq = "MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG";
+    let (mut server, _seq0) = build_wave4_mcp_server(tmp.path(), ubq)?;
+
+    let tools_list_raw = server.handle_jsonrpc(JsonRpcRequest {
+        jsonrpc: "2.0".to_owned(),
+        id: json!(701),
+        method: "tools/list".to_owned(),
+        params: json!({}),
+    })?;
+    let tools_rpc: Value = serde_json::from_str(&tools_list_raw)?;
+    let tools_min = serde_json::to_string(&tools_rpc["result"]["tools"])?;
+    assert!(
+        tools_min.len() < pvault_mcp::MAX_MCP_TOOLS_LIST_BYTES,
+        "tools/list minified {} B must stay < {} B",
+        tools_min.len(),
+        pvault_mcp::MAX_MCP_TOOLS_LIST_BYTES
+    );
+
+    let default_val = server.call_tool(
+        "pvault_evaluate_construct",
+        &json!({ "construct_seq": ubq }),
+    )?;
+    assert!(
+        default_val.get("dna").is_none(),
+        "default emit_dna=false must omit dna field"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_wave2_pr6_mcp_dna_io_strict_16k_spill_and_resource_drilldown() -> anyhow::Result<()> {
+    use pvault_core::dna::{
+        DnaCodonHost, DnaOptimizeConfig, DnaOptimizeInput, optimize_coding_dna,
+    };
+    use pvault_core::types::Residue;
+
+    let tmp = tempfile::tempdir()?;
+    let ubq = "MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG";
+    let (mut server, _seq0) = build_wave4_mcp_server(tmp.path(), ubq)?;
+
+    // Large DNA optimization (> 18 KiB raw ATGC input + output) stays strictly < 16,384 B on
+    // JSON-RPC wire AND spills losslessly to pvault://audit/@a_xxxx/dna with UTF-8 byte-chunk paging!
+    let long_protein = ubq.repeat(40); // 3,040 aa -> 9,123 bp input + 9,123 bp output (> 18 KiB raw)
+    let long_res: Vec<Residue> = long_protein
+        .bytes()
+        .filter_map(Residue::from_ascii)
+        .collect();
+    let long_seed = optimize_coding_dna(&DnaOptimizeInput {
+        protein_residues: &long_res,
+        original_cds_dna: None,
+        wt_protein_residues: None,
+        config: DnaOptimizeConfig {
+            host: DnaCodonHost::EColiK12,
+            ..DnaOptimizeConfig::default()
+        },
+    })
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let long_dna = long_seed.optimized_dna.expect("long dna");
+    let raw_dna_rpc = server.handle_jsonrpc(JsonRpcRequest {
+        jsonrpc: "2.0".to_owned(),
+        id: json!(702),
+        method: "tools/call".to_owned(),
+        params: json!({
+            "name": "pvault_evaluate_construct",
+            "arguments": {
+                "construct_seq": long_dna,
+                "host": "e_coli",
+                "dna_input_mode": "longest_orf",
+                "emit_dna": true,
+                "avoid_enzymes": ["BsaI", "EcoRI"]
+            }
+        }),
+    })?;
+    assert!(
+        raw_dna_rpc.len() < pvault_mcp::MAX_MCP_RESPONSE_BYTES,
+        "DNA MCP JSON-RPC frame {} B breached INV-5.1 < {} B",
+        raw_dna_rpc.len(),
+        pvault_mcp::MAX_MCP_RESPONSE_BYTES
+    );
+    let dna_rpc: Value = serde_json::from_str(&raw_dna_rpc)?;
+    assert!(
+        dna_rpc.get("error").is_none(),
+        "unexpected error: {dna_rpc}"
+    );
+    let payload: Value = dna_rpc["result"]
+        .get("structuredContent")
+        .cloned()
+        .unwrap_or_else(|| {
+            serde_json::from_str(
+                dna_rpc["result"]["content"][0]["text"]
+                    .as_str()
+                    .expect("content text"),
+            )
+            .expect("parse text")
+        });
+    let handle = payload["report_handle"]
+        .as_str()
+        .expect("DNA spill/inline must register @a_xxxx handle");
+    assert!(handle.starts_with("@a_"), "unexpected handle: {handle}");
+
+    // Verify pvault://audit/@a_xxxx/dna resource across summary, chunked seq, fna, gb, csv
+    for uri in [
+        format!("pvault://audit/{handle}/dna?format=json&section=summary"),
+        format!(
+            "pvault://audit/{handle}/dna?format=json&section=seq&chain_id=1&offset=0&limit=512"
+        ),
+        format!("pvault://audit/{handle}/dna?format=fna&chain_id=1&offset=0&limit=512"),
+        format!("pvault://audit/{handle}/dna?format=gb&chain_id=1&offset=0&limit=512"),
+        format!("pvault://audit/{handle}/dna?format=csv&chain_id=1&offset=0&limit=512"),
+    ] {
+        let res_raw = server.handle_jsonrpc(JsonRpcRequest {
+            jsonrpc: "2.0".to_owned(),
+            id: json!(703),
+            method: "resources/read".to_owned(),
+            params: json!({ "uri": uri }),
+        })?;
+        assert!(
+            res_raw.len() < pvault_mcp::MAX_MCP_RESPONSE_BYTES,
+            "resource {uri} frame {} B breached < 16,384 B",
+            res_raw.len()
+        );
+        let res_rpc: Value = serde_json::from_str(&res_raw)?;
+        assert!(
+            res_rpc.get("error").is_none(),
+            "resource read failed for {uri}: {res_rpc}"
+        );
+        let text = res_rpc["result"]["contents"][0]["text"]
+            .as_str()
+            .expect("resource text");
+        assert!(!text.is_empty());
+    }
+
+    if let Some(rp) = payload["report_path"].as_str() {
+        let _ = std::fs::remove_file(rp);
+    }
+    Ok(())
+}
+
+#[test]
+fn test_wave2_pr6_mcp_dna_remote_disabled_handle_spill_under_16k() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let ubq = "MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG";
+    let (server, _seq0) = build_wave4_mcp_server(tmp.path(), ubq)?;
+    let long_protein = ubq.repeat(60);
+
+    let mut remote = McpServer::with_shared(std::sync::Arc::clone(&server.reader))
+        .with_artifact_sink(std::sync::Arc::new(|_bytes| {
+            "/result/download/dna-spill-ticket".to_owned()
+        }));
+    remote.set_artifact_base_origin(Some("https://pvault.example.org".to_owned()));
+    remote.set_audit_handle_policy(pvault_mcp::AuditHandlePolicy::Disabled);
+
+    let remote_frame = remote.handle_jsonrpc(JsonRpcRequest {
+        jsonrpc: "2.0".to_owned(),
+        id: json!(704),
+        method: "tools/call".to_owned(),
+        params: json!({
+            "name": "pvault_evaluate_construct",
+            "arguments": {
+                "construct_seq": long_protein,
+                "host": "e_coli",
+                "emit_dna": true
+            }
+        }),
+    })?;
+    assert!(
+        remote_frame.len() < pvault_mcp::MAX_MCP_RESPONSE_BYTES,
+        "remote disabled-handle DNA frame {} B breached < 16,384 B",
+        remote_frame.len()
+    );
+    let remote_rpc: Value = serde_json::from_str(&remote_frame)?;
+    let remote_payload: Value = remote_rpc["result"]
+        .get("structuredContent")
+        .cloned()
+        .unwrap_or_else(|| {
+            serde_json::from_str(
+                remote_rpc["result"]["content"][0]["text"]
+                    .as_str()
+                    .expect("remote text"),
+            )
+            .expect("parse remote text")
+        });
+    assert!(remote_payload.get("report_handle").is_none());
+    let has_spilled = remote_payload
+        .get("dna")
+        .and_then(|d| d["chains"].as_array())
+        .is_some_and(|cs| {
+            cs.iter()
+                .any(|c| c["optimization"]["dna_spilled"].as_bool() == Some(true))
+        })
+        || remote_payload.get("summary_reason").is_some();
+    if has_spilled {
+        assert_eq!(
+            remote_payload["download_url"].as_str(),
+            Some("https://pvault.example.org/result/download/dna-spill-ticket"),
+            "compacted/spilled remote DNA response must expose lossless download_url: {remote_payload}"
+        );
+    }
+    Ok(())
+}

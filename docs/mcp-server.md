@@ -100,6 +100,7 @@ To keep the 8-tool `tools/list` schema compact (`< 16 KiB`), `pvault-mcp` expose
 | `pvault://audit/{handle}/variants` | Read paginated synthesized construct variants (`?chain_id=N&offset=M&limit=K`, `<= 24 KiB`) from cached audit `{handle}`. |
 | `pvault://audit/{handle}/issues` | Read paginated actionable issues & checks (`?severity=error\|warning\|info&chain_id=N&offset=M&limit=K`; alias `/diagnostics`, `<= 24 KiB`) from cached audit `{handle}`. |
 | `pvault://audit/{handle}/post_crop` | Read counterfactual post-crop delta (`issues`, `checks`, `evaluated_chain_ids`) and per-chain crop/buffer summaries (`<= 24 KiB`) from cached audit `{handle}`. |
+| `pvault://audit/{handle}/dna` | Read byte-chunk paginated codon-optimized DNA, glass-box edits, or `.fna`/`.gb`/`.csv` exports (`?chain_id=N&format=json\|fna\|gb\|csv&section=summary\|seq\|edits&offset=B&limit=N`, `<= 24 KiB`) from cached audit `{handle}` (`RM-143` / `INV-DNA-CODON-OPT-1`). |
 | `pvault://audit/{handle}/raw` | Read UTF-8 char-boundary paginated raw JSON slices (`?offset=B&limit=N`, `<= 24 KiB`) from cached audit `{handle}`. |
 
 ---

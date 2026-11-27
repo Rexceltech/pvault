@@ -391,6 +391,13 @@
       "description": "Audit constructs, ΔE, batch, DMS & epistasis.",
       "inputSchema": {
         "properties": {
+          "avoid_enzymes": {
+            "description": "Restriction enzymes or 4-12bp motifs to avoid.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "cluster_id": {
             "type": "integer"
           },
@@ -414,6 +421,18 @@
               "full"
             ],
             "type": "string"
+          },
+          "dna_input_mode": {
+            "enum": [
+              "off",
+              "longest_orf",
+              "frame1"
+            ],
+            "type": "string"
+          },
+          "emit_dna": {
+            "description": "Emit codon-optimized DNA, QC & primers.",
+            "type": "boolean"
           },
           "family_name": {
             "type": "string"

@@ -709,6 +709,21 @@ pub struct EvaluateConstructParams {
         )
     )]
     pub include_curves: Option<bool>,
+    #[serde(default)]
+    #[cfg_attr(feature = "schema", schemars(schema_with = "schema_dna_input_mode"))]
+    pub dna_input_mode: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(description = "Emit codon-optimized DNA, QC & primers.")
+    )]
+    pub emit_dna: bool,
+    #[serde(default)]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(description = "Restriction enzymes or 4-12bp motifs to avoid.")
+    )]
+    pub avoid_enzymes: Option<Vec<String>>,
 }
 
 impl EvaluateConstructParams {
@@ -727,6 +742,47 @@ impl EvaluateConstructParams {
     pub fn resolve_host(&self) -> anyhow::Result<pvault_core::biophysics::ExpressionHost> {
         pvault_core::biophysics::ExpressionHost::parse_strict(self.host.as_deref())
             .map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
+    /// Strictly resolves the requested coding-DNA input mode (`off`, `longest_orf`, or `frame1`).
+    pub fn resolve_dna_input_mode(&self) -> anyhow::Result<pvault_core::dna::DnaInputMode> {
+        pvault_core::dna::DnaInputMode::parse_strict(self.dna_input_mode.as_deref())
+            .map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
+    /// Validates and returns the effective `fasta_or_seq` input (`""` when omitted), respecting
+    /// `dna_input_mode` and `transl_table` in the pre-residue stage (`INV-DNA-PRE-RESIDUE-STAGE-3`).
+    pub fn resolve_fasta_or_seq_with_dna(
+        &self,
+        dna_mode: pvault_core::dna::DnaInputMode,
+        transl_table: pvault_core::dna::DnaTranslTable,
+    ) -> anyhow::Result<&str> {
+        let cs = self
+            .construct_seq
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let fq = self
+            .fasta_query
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let raw = match (cs, fq) {
+            (Some(a), Some(b)) if a != b => {
+                anyhow::bail!("Specify either construct_seq or fasta_query, not both")
+            }
+            (Some(a), _) => a,
+            (None, Some(b)) => b,
+            (None, None) => return Ok(""),
+        };
+        let parsed =
+            pvault_audit::parse_audit_chains_tolerant_with_dna(raw, dna_mode, transl_table);
+        if parsed.chains.is_empty() {
+            anyhow::bail!(
+                "construct_seq / fasta_query must contain at least one canonical amino acid or valid coding DNA ORF"
+            );
+        }
+        Ok(raw)
     }
 
     /// Resolves the multi-chain paralog pairing strategy (defaulting to greedy best-identity).
@@ -1133,6 +1189,14 @@ fn schema_audit_detail(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema
     schemars::json_schema!({
         "type": "string",
         "enum": ["summary", "standard", "full"]
+    })
+}
+
+#[cfg(feature = "schema")]
+fn schema_dna_input_mode(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "type": "string",
+        "enum": ["off", "longest_orf", "frame1"]
     })
 }
 

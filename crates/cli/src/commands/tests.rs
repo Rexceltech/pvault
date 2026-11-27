@@ -101,6 +101,11 @@ fn default_audit_args(vault: PathBuf) -> crate::AuditArgs {
         include_rescue: true,
         detail: crate::CliAuditDetail::Standard,
         include_curves: None,
+        dna_input_mode: crate::CliDnaInputMode::Off,
+        emit_dna: false,
+        avoid_enzymes: None,
+        emit_dna_gb: None,
+        emit_dna_csv: None,
         output: None,
         json: true,
     }
@@ -516,4 +521,83 @@ fn pr3_cli_parent_flag_forwards_auto_enables_epistasis_and_rejects_unknown() {
         err.to_string().contains("UNKNOWN_PARENT_999"),
         "error should cite unresolved parent token: {err}"
     );
+}
+
+#[test]
+fn wave2_pr6_cli_dna_input_emit_and_atomic_gb_csv_exports() {
+    use clap::Parser;
+    use pvault_core::dna::{
+        DnaCodonHost, DnaOptimizeConfig, DnaOptimizeInput, optimize_coding_dna,
+    };
+
+    let (tmp, vault_path) = write_test_cli_vault();
+    let protein = "MKVLWALLVTFLAGACDEFGHIKL";
+    let protein_res: Vec<Residue> = protein.bytes().filter_map(Residue::from_ascii).collect();
+    let dna_seed = optimize_coding_dna(&DnaOptimizeInput {
+        protein_residues: &protein_res,
+        original_cds_dna: None,
+        wt_protein_residues: None,
+        config: DnaOptimizeConfig {
+            host: DnaCodonHost::EColiK12,
+            ..DnaOptimizeConfig::default()
+        },
+    })
+    .expect("seed dna");
+    let raw_dna = dna_seed.optimized_dna.expect("dna");
+    let gb_path = tmp.path().join("out_construct.gb");
+    let csv_path = tmp.path().join("out_construct.csv");
+
+    let parsed = crate::Cli::try_parse_from([
+        "pvault",
+        "audit",
+        "--vault",
+        vault_path.to_str().expect("utf8"),
+        "--construct-seq",
+        &raw_dna,
+        "--host",
+        "e_coli",
+        "--dna-input-mode",
+        "longest_orf",
+        "--emit-dna",
+        "--avoid-enzymes",
+        "BsaI,EcoRI,GCTCTTC",
+        "--emit-dna-gb",
+        gb_path.to_str().expect("utf8"),
+        "--emit-dna-csv",
+        csv_path.to_str().expect("utf8"),
+    ])
+    .expect("clap must parse RM-143 DNA flags");
+    let crate::Commands::Audit(cli_args) = parsed.command else {
+        panic!("expected Audit command");
+    };
+    assert_eq!(cli_args.dna_input_mode, crate::CliDnaInputMode::LongestOrf);
+    assert!(cli_args.emit_dna);
+    assert_eq!(
+        cli_args.avoid_enzymes.as_deref(),
+        Some(&["BsaI".to_owned(), "EcoRI".to_owned(), "GCTCTTC".to_owned()][..])
+    );
+
+    let (cid, report, json_val) =
+        build_cli_audit_report_and_json(&cli_args, None, None).expect("cli DNA audit");
+    assert_eq!(report.chains.len(), 1);
+    assert_eq!(report.chains[0].seq_len, protein.len());
+    let dna_rep = report.dna.as_ref().expect("dna report present");
+    assert_eq!(dna_rep.chains.len(), 1);
+    assert!(dna_rep.chains[0].translation.is_some());
+    assert!(dna_rep.chains[0].optimization.is_some());
+    assert!(json_val.get("dna").is_some());
+
+    let text = format_audit_construct_text(&cli_args, cid, &report);
+    assert!(
+        text.contains("DNA I/O"),
+        "CLI text must render DNA summary: {text}"
+    );
+    assert!(text.contains("CAI="), "CLI text must show CAI: {text}");
+
+    // Exercise atomic export writers through cmd_audit
+    crate::commands::audit::cmd_audit(&cli_args, None, None).expect("cmd_audit writes .gb & .csv");
+    let gb_text = std::fs::read_to_string(&gb_path).expect("read .gb");
+    let csv_text = std::fs::read_to_string(&csv_path).expect("read .csv");
+    assert!(gb_text.contains("LOCUS") && gb_text.contains("ORIGIN") && gb_text.contains("//"));
+    assert!(csv_text.starts_with("Name,Sequence,Length_bp,Host,CAI,GC_pct,Synthesis_Ready\n"));
 }

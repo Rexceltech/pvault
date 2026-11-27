@@ -5,6 +5,7 @@ pub mod biophysics;
 pub mod blosum;
 pub mod column_stats;
 pub mod delta;
+pub mod dna;
 pub mod epistasis;
 pub mod packed;
 pub mod predicates;
