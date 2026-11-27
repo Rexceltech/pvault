@@ -3445,14 +3445,23 @@ impl CompactLbfgsHistory {
             return None;
         }
 
+        let gamma = gamma64 as f32;
+        if !gamma.is_finite() {
+            return None;
+        }
         let mut cs = [0.0f32; PLMDCA_LBFGS_HISTORY];
         let mut cy = [0.0f32; PLMDCA_LBFGS_HISTORY];
         for p in 0..m {
-            cs[p] = cs64[p] as f32;
-            cy[p] = cy64[p] as f32;
+            let cs_p = cs64[p] as f32;
+            let cy_p = cy64[p] as f32;
+            if !cs_p.is_finite() || !cy_p.is_finite() {
+                return None;
+            }
+            cs[p] = cs_p;
+            cy[p] = cy_p;
         }
         Some(LbfgsDirectionCoeffs {
-            gamma: gamma64 as f32,
+            gamma,
             ord,
             cs,
             cy,
@@ -3672,7 +3681,8 @@ fn fast_exp_f64_nonpos_4(u: [f64; 4]) -> [f64; 4] {
 
     let mut out = [0.0f64; 4];
     for i in 0..4 {
-        let xc = u[i].max(-708.0);
+        // NaN-preserving lower clamp (`f64::max` uses IEEE maxNum and would hide NaN as -708.0).
+        let xc = if u[i] < -708.0 { -708.0 } else { u[i] };
         let ms = xc.mul_add(INV_LN2, MAGIC_BIAS);
         let k = ms - MAGIC_BIAS;
         let r = (-k).mul_add(LN2_LO, (-k).mul_add(LN2_HI, xc));
@@ -4249,6 +4259,9 @@ fn plm_armijo_line_search<const W: usize>(
                 let v = f64::from(scratch.x_next[c]);
                 h_s += v * v;
             }
+            if !h_s.is_finite() || !init.first_trial_norm_sq.is_finite() {
+                return None;
+            }
             (h_s, (init.first_trial_norm_sq - h_s).max(0.0))
         } else {
             let mut h_s = 0.0f64;
@@ -4261,6 +4274,9 @@ fn plm_armijo_line_search<const W: usize>(
                 &mut scratch.x_next[W..init.padded_dim],
                 &scratch.x[W..init.padded_dim],
             );
+            if !h_s.is_finite() || !j_s.is_finite() {
+                return None;
+            }
             (h_s, j_s)
         };
         let reg_penalty = ctx.lambda_h * h_sq + ctx.lambda_j * j_sq;
@@ -4302,7 +4318,9 @@ fn lbfgs_prepare_descent_and_trial0(
 ) -> Option<(f64, f64, f64)> {
     if let Some(coeffs) = history.compute_direction_coeffs(g_norm_sq) {
         let norm_sq = CompactLbfgsHistory::compute_first_trial(&coeffs, scratch, n_tiles, 1.0);
-        return Some((coeffs.dg, 1.0, norm_sq));
+        if norm_sq.is_finite() {
+            return Some((coeffs.dg, 1.0, norm_sq));
+        }
     }
 
     history.clear();
@@ -4347,7 +4365,7 @@ fn lbfgs_prepare_descent_and_trial0(
             norm_sq += f64::from(s0[i]) + f64::from(s1[i]);
         }
     }
-    Some((dg, initial_step, norm_sq))
+    norm_sq.is_finite().then_some((dg, initial_step, norm_sq))
 }
 
 /// Solves one independent site `i` subproblem at compile-time stride `W in {4, 8, 12, 16, 20, 24}`
@@ -6401,6 +6419,72 @@ mod potts_unit_tests {
             max_rel_err < 1e-12,
             "fast_exp_f64_nonpos_4 max relative error {max_rel_err:.3e} exceeded 1e-12"
         );
+        // Verify NaN propagates cleanly (never hidden as -708.0) while -Inf clamps cleanly
+        let edge = fast_exp_f64_nonpos_4([f64::NAN, 0.0, -1.0, f64::NEG_INFINITY]);
+        assert!(edge[0].is_nan(), "NaN lane must propagate as NaN");
+        assert!((edge[1] - 1.0).abs() < 1e-12);
+        assert!((edge[2] - (-1.0f64).exp()).abs() < 1e-12);
+        assert!(edge[3].is_finite() && edge[3] >= 0.0 && edge[3] < 1e-300);
+    }
+
+    #[test]
+    fn test_compact_lbfgs_nonfinite_coeffs_fallback_to_steepest_descent() {
+        let n_tiles = 1usize;
+        let padded_dim = PLM_LBFGS_TILE;
+        let mut scratch = PlmWorkerScratch {
+            x: vec![0.0f32; padded_dim],
+            x_next: vec![0.0f32; padded_dim],
+            grad: vec![0.5f32; padded_dim],
+            g_next: vec![0.0f32; padded_dim],
+            s_hist_q: vec![1i16; PLMDCA_LBFGS_HISTORY * padded_dim],
+            s_hist_scales: vec![1.0f32; PLMDCA_LBFGS_HISTORY * n_tiles],
+            y_hist_q: vec![1i16; PLMDCA_LBFGS_HISTORY * padded_dim],
+            y_hist_scales: vec![1.0f32; PLMDCA_LBFGS_HISTORY * n_tiles],
+            res_buf: Vec::new(),
+            g_h: [0.0f64; PLM_MAX_PADDED_WIDTH],
+        };
+        let g_norm_sq = norm_sq_f32(&scratch.grad);
+
+        // Case 1: f64 gamma exceeding f32::MAX overflows f32 cast -> must reject & reset to SD
+        let mut hist_overflow = CompactLbfgsHistory::new();
+        hist_overflow.len = 1;
+        hist_overflow.head = 1;
+        hist_overflow.rho[0] = 1.0;
+        hist_overflow.gamma[0] = 1e40; // > f32::MAX (~3.4e38)
+        hist_overflow.u_grad[0] = 1.0;
+        hist_overflow.v_grad[0] = 1.0;
+        hist_overflow.g_ss[0][0] = 1.0;
+        hist_overflow.g_sy[0][0] = 1.0;
+        hist_overflow.g_yy[0][0] = 1.0;
+        assert!(
+            hist_overflow.compute_direction_coeffs(g_norm_sq).is_none(),
+            "gamma > f32::MAX must fail closed in compute_direction_coeffs"
+        );
+        let (dg, step, norm_sq) =
+            lbfgs_prepare_descent_and_trial0(&mut hist_overflow, &mut scratch, n_tiles, g_norm_sq)
+                .expect("overflowing L-BFGS coeffs must fall back cleanly to steepest descent");
+        assert_eq!(hist_overflow.len, 0);
+        assert!(dg < 0.0 && step.is_finite() && norm_sq.is_finite());
+        assert!(scratch.x_next.iter().all(|v| v.is_finite()));
+
+        // Case 2: huge s_hist_scales causing norm_sq overflow in Trial #0 -> must fall back to SD
+        scratch.s_hist_scales[0] = 1e35;
+        let mut hist_scale_ovf = CompactLbfgsHistory::new();
+        hist_scale_ovf.len = 1;
+        hist_scale_ovf.head = 1;
+        hist_scale_ovf.rho[0] = 1.0;
+        hist_scale_ovf.gamma[0] = 1.0;
+        hist_scale_ovf.u_grad[0] = 1.0;
+        hist_scale_ovf.v_grad[0] = 1.0;
+        hist_scale_ovf.g_ss[0][0] = 1.0;
+        hist_scale_ovf.g_sy[0][0] = 1.0;
+        hist_scale_ovf.g_yy[0][0] = 1.0;
+        let (dg2, step2, norm_sq2) =
+            lbfgs_prepare_descent_and_trial0(&mut hist_scale_ovf, &mut scratch, n_tiles, g_norm_sq)
+                .expect("Trial #0 norm_sq overflow must fall back cleanly to steepest descent");
+        assert_eq!(hist_scale_ovf.len, 0);
+        assert!(dg2 < 0.0 && step2.is_finite() && norm_sq2.is_finite());
+        assert!(scratch.x_next.iter().all(|v| v.is_finite()));
     }
 
     #[test]
