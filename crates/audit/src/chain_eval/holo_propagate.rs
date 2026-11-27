@@ -1376,7 +1376,7 @@ fn filter_codes_by_bayesian_cofactor_posterior(
         // do not refute an anaerobic `CheckMyMetal`-vetted Fe-S cluster, so treat apo entries as
         // non-contradictory while still fusing CMM geometry, Pfam EB prior, and holo hits cleanly.
         let (total_entries, effective_primary_apo_exp) = if code.is_polynuclear_fe_s_cluster() {
-            (holo_hits.max(1), false)
+            (holo_hits, false)
         } else {
             (raw_total_entries, gate.is_primary_apo_exp)
         };
@@ -3987,5 +3987,59 @@ mod commit6_bayesian_holo_gate_tests {
         let direct_sti =
             filter_codes_by_bayesian_cofactor_posterior(&[sti], &[], false, 100.0, &mut gate);
         assert_eq!(direct_sti, vec![(sti, None)]);
+    }
+
+    #[test]
+    fn crit01_o2_labile_fes_cluster_zero_holo_hits_emits_zero_apo_evidence() {
+        use pvault_core::biophysics::{
+            BayesianDecisionTier, CheckMyMetalGeometryGrade, EvidenceTermKind,
+        };
+
+        let sf4 = CofactorCode::from_ascii_const(b"SF4");
+        let (sf4_post, sf4_h, sf4_eff_total) = evaluate_single_cofactor_bayesian_posterior(
+            CheckMyMetalGeometryGrade::CanonicalVetted,
+            None,
+            100.0,
+            0,
+            0,
+            false,
+        );
+        assert_eq!((sf4_h, sf4_eff_total), (1, 1));
+        assert_eq!(sf4_post.tier, BayesianDecisionTier::ConfidentPositive);
+        assert!(
+            !sf4_post
+                .evidence_terms
+                .as_slice()
+                .iter()
+                .any(|t| t.kind == EvidenceTermKind::ExperimentalApoNegativeEvidence),
+            "O2-labile SF4 with holo_hits == 0 must never emit a phantom ExperimentalApoNegativeEvidence term"
+        );
+
+        let mut cache = AccessionHoloConsensusCache::new(None, None);
+        let mut gate = BayesianHoloGate {
+            p3d_opt: None,
+            query_span: CanonicalDomainSpan { start: 0, len: 100 },
+            has_canonical_query_span: true,
+            is_primary_apo_exp: true,
+            pfam_eb_cofactors: &[],
+            consensus_cache: &mut cache,
+        };
+        let kept_sf4 = filter_codes_by_bayesian_cofactor_posterior(
+            &[sf4],
+            &[(sf4, CheckMyMetalGeometryGrade::CanonicalVetted)],
+            true,
+            100.0,
+            &mut gate,
+        );
+        assert_eq!(kept_sf4.len(), 1);
+        let sf4_gate_post = kept_sf4[0].1.expect("SF4 posterior");
+        assert!(
+            !sf4_gate_post
+                .evidence_terms
+                .as_slice()
+                .iter()
+                .any(|t| t.kind == EvidenceTermKind::ExperimentalApoNegativeEvidence),
+            "SF4 filtered through gate with is_primary_apo_exp=true must emit zero apo negative evidence"
+        );
     }
 }
