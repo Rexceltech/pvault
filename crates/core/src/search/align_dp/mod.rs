@@ -14,8 +14,9 @@ pub use seq_dp::*;
 
 use crate::delta::{AlignedCol, extract_delta};
 use crate::simd::{
-    NEG_INF_I16, ScoreOnlySimdRowParams, ScoreOnlySimdRowState, select_max_i32,
-    step_score_only_row_uniform_simd,
+    NEG_INF_I16, ScoreOnlySimdRowParams, ScoreOnlySimdRowState, TraceRowSimdParams,
+    TraceRowSimdState, select_max_i32, step_score_only_row_uniform_simd,
+    step_trace_row_uniform_i32_simd,
 };
 use crate::types::{
     CentroidCol, Construct, DeltaOp, EntropyBin, Residue, SequenceDelta, Span1, State3Di,
@@ -798,10 +799,75 @@ pub(super) fn step_pass1_row_uniform_gaps_banded(
     }
 }
 
-/// Evaluates a single Pass-2 row of Gotoh DP cells and direction trace bytes,
-/// hoisting `sub_lut` and terminal overhang parameters out of the `0..(centroid.len() - 1)` loop.
+/// Evaluates a single Pass-2 row of Gotoh DP cells and direction trace bytes using cross-ISA
+/// 32-bit `i32` SIMD (`step_trace_row_uniform_i32_simd`) for interior columns `1..centroid.len()`
+/// plus the exact terminal overhang column `col = centroid.len()` (`INV-SIMD-PASS2-TRACE-EXACT-1`).
 #[inline]
 pub(super) fn step_trace_row_uniform_gaps(
+    centroid: &[Residue],
+    q: TraceRowQuery<'_>,
+    state: TraceRowState<'_>,
+) {
+    let centroid_len = centroid.len();
+    let (e_open, e_ext) = if q.is_last_q {
+        (0, 0)
+    } else {
+        (q.q_gap_open, q.q_gap_ext)
+    };
+
+    let TraceRowState {
+        prev_h_diag,
+        h_row,
+        f_row,
+        row_trace,
+    } = state;
+    let inner_len = centroid_len.saturating_sub(1);
+    let mut simd_state = TraceRowSimdState {
+        prev_h_diag,
+        e_val: NEG_INF,
+        h_left: h_row[0],
+        h_row,
+        f_row,
+        row_trace,
+    };
+    step_trace_row_uniform_i32_simd(
+        &centroid[..inner_len],
+        TraceRowSimdParams {
+            scores_q: q.scores_q,
+            q_bias: q.q_bias,
+            gap_open: q.q_gap_open,
+            gap_ext: q.q_gap_ext,
+            e_open,
+            e_ext,
+            neg_inf: NEG_INF,
+        },
+        &mut simd_state,
+    );
+
+    let col = centroid_len;
+    let sub_score = i32::from(q.scores_q[centroid[col - 1].as_usize()]) + i32::from(q.q_bias);
+    let h_up = simd_state.h_row[col];
+    let f_from_m = h_up;
+    let f_from_f = simd_state.f_row[col];
+    let ext_f = f_from_f >= f_from_m;
+    let f_curr = select_max_i32(f_from_f, f_from_m);
+    simd_state.f_row[col] = f_curr;
+
+    let e_first = e_open + e_ext;
+    let e_from_m = simd_state.h_left + e_first;
+    let e_from_e = simd_state.e_val + e_ext;
+    let ext_e = e_from_e >= e_from_m;
+    let e_curr = select_max_i32(e_from_e, e_from_m);
+
+    let diag = simd_state.prev_h_diag + sub_score;
+    let best_gap = select_max_i32(f_curr, e_curr);
+    simd_state.h_row[col] = select_max_i32(diag, best_gap);
+
+    simd_state.row_trace[col] = pack_trace_byte(diag, best_gap, f_curr, e_curr, ext_e, ext_f);
+}
+
+#[cfg(test)]
+pub(super) fn step_trace_row_uniform_gaps_scalar_ref(
     centroid: &[Residue],
     q: TraceRowQuery<'_>,
     mut state: TraceRowState<'_>,

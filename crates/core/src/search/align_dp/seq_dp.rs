@@ -13,6 +13,7 @@ use crate::blosum::BLOSUM62_SCORES;
 use crate::search::stats::{CompositionBiasMode, ScoringMode, compute_local_composition_bias};
 use crate::simd::{
     MAX_I16_SCORE_ONLY_DP_LEN, NEG_INF_I16, PrecomputedSimdRowI16, StripedProfileI32,
+    TraceMatrixI16Scratch, can_use_uniform_i16_trace_simd, fill_uniform_i16_trace_matrix_simd,
     score_striped_i32_simd, score_uniform_i16_matrix_simd, score_uniform_i32_matrix_simd,
 };
 use crate::types::{EntropyBin, Residue};
@@ -68,6 +69,25 @@ pub fn align_query_to_centroid_with_seq_options(
     align_query_to_centroid_with_seq_options_and_profile(query, centroid, opts, None, scratch)
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum PrecomputedRowReuse {
+    BuildFromQuery,
+    ReuseScratchSimdRows,
+}
+
+#[inline]
+const fn prefer_direct_simd_i16_trace(query_len: usize, centroid_len: usize) -> bool {
+    cfg!(any(
+        all(
+            target_arch = "x86_64",
+            any(target_feature = "avx2", target_feature = "sse2")
+        ),
+        all(target_arch = "aarch64", target_feature = "neon"),
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )) && query_len <= MAX_I16_SCORE_ONLY_DP_LEN
+        && centroid_len <= MAX_I16_SCORE_ONLY_DP_LEN
+}
+
 #[inline]
 fn align_query_to_centroid_with_seq_options_and_profile(
     query: &[Residue],
@@ -94,9 +114,10 @@ fn align_query_to_centroid_with_seq_options_and_profile(
     }
 
     let ScoringMode::StandardBlosum62 = opts.scoring_mode;
+    let mut row_reuse = PrecomputedRowReuse::BuildFromQuery;
 
     if opts.min_score > i32::MIN {
-        let end_score = score_pass1_seq_with_options_and_profile(
+        let (end_score, reuse) = score_pass1_seq_with_options_and_profile(
             query,
             centroid,
             opts.precomputed_comp_bias,
@@ -106,7 +127,11 @@ fn align_query_to_centroid_with_seq_options_and_profile(
         if end_score < opts.min_score {
             return None;
         }
-    } else if opts.min_pct_id > 0 && u16::try_from(query_len.min(centroid_len)).is_ok() {
+        row_reuse = reuse;
+    } else if opts.min_pct_id > 0
+        && !prefer_direct_simd_i16_trace(query_len, centroid_len)
+        && u16::try_from(query_len.min(centroid_len)).is_ok()
+    {
         let end_stats = score_and_stats_pass1_with_options(
             query,
             centroid,
@@ -121,10 +146,11 @@ fn align_query_to_centroid_with_seq_options_and_profile(
         }
     }
 
-    let mut aln = align_with_trace_into_scratch_with_options(
+    let mut aln = align_with_trace_into_scratch_with_options_reusing(
         query,
         centroid,
         opts.precomputed_comp_bias,
+        row_reuse,
         scratch,
     );
     if let Some(bins) = opts.centroid_entropy_bins {
@@ -165,14 +191,16 @@ pub fn align_query_to_scratch_target_with_striped_profile(
     res
 }
 
-/// Two-pass thresholded affine-gap BLOSUM62 aligner using reusable `AlignerScratch` buffers.
+/// Thresholded affine-gap BLOSUM62 aligner using reusable `AlignerScratch` buffers.
 ///
-/// - **Pass 1 (L1-resident row filter):** When `min_pct_id > 0`, runs the affine-gap DP recurrence
-///   tracking `DpPathStats { matches, aligned_cols }` in 1D row buffers (`< 4.5 KiB`, zero `trace`
-///   matrix writes) using the exact tie-breaking rules of `traceback_affine_dp`. If the resulting
-///   `pct_id < min_pct_id`, returns `None` immediately without touching `scratch.trace`.
-/// - **Pass 2 (Full traceback):** Executed only when `pct_id >= min_pct_id`, producing a
-///   `CentroidAlignment` bit-for-bit identical to `align_query_to_centroid`.
+/// - For `max(query.len(), centroid.len()) <= MAX_I16_SCORE_ONLY_DP_LEN` on SIMD targets, runs
+///   the vectorized `i16` Pass-2 traceback kernel directly (which is faster than the scalar `i64`
+///   packed Pass-1 identity pre-pass on both accepts and rejects) and gates on exact `pct_id`.
+/// - For longer pairs (`> MAX_I16_SCORE_ONLY_DP_LEN`) or non-SIMD targets when `min_pct_id > 0`,
+///   runs the 1D-row Pass-1 packed `DpPathStats` filter first to avoid allocating multi-megabyte
+///   traceback matrices for rejected candidates, then executes Pass-2 traceback only when
+///   `pct_id >= min_pct_id`.
+/// - Produces a `CentroidAlignment` bit-for-bit identical to `align_query_to_centroid`.
 #[must_use]
 pub fn align_query_to_centroid_with_threshold(
     query: &[Residue],
@@ -459,19 +487,19 @@ fn score_pass1_seq_with_options_and_profile(
     precomputed_comp_bias: Option<&[i8]>,
     striped_i32: Option<&StripedProfileI32>,
     scratch: &mut AlignerScratch,
-) -> i32 {
+) -> (i32, PrecomputedRowReuse) {
     let query_len = query.len();
     let centroid_len = centroid.len();
     if query_len.max(centroid_len) <= MAX_I16_SCORE_ONLY_DP_LEN
         && let Some(score) =
             score_pass1_seq_uniform_i16(query, centroid, precomputed_comp_bias, scratch)
     {
-        return score;
+        return (score, PrecomputedRowReuse::ReuseScratchSimdRows);
     }
     if let Some(score) =
         score_pass1_seq_uniform_i32(query, centroid, precomputed_comp_bias, striped_i32, scratch)
     {
-        return score;
+        return (score, PrecomputedRowReuse::BuildFromQuery);
     }
     let stride = centroid_len + 1;
 
@@ -509,7 +537,10 @@ fn score_pass1_seq_with_options_and_profile(
         step_pass1_row_score_only_uniform(centroid, row_q, row_state);
     }
 
-    h_row[centroid_len].max(0)
+    (
+        h_row[centroid_len].max(0),
+        PrecomputedRowReuse::BuildFromQuery,
+    )
 }
 
 #[inline]
@@ -563,16 +594,111 @@ fn score_and_stats_pass1_with_options(
 }
 
 #[inline]
+fn populate_seq_simd_rows_i16(
+    query: &[Residue],
+    comp_bias: &[i8],
+    out_rows: &mut Vec<PrecomputedSimdRowI16>,
+) -> bool {
+    out_rows.clear();
+    out_rows.reserve(query.len());
+    for (q_idx, &q_res) in query.iter().enumerate() {
+        let q_bias = comp_bias.get(q_idx).copied().unwrap_or(0);
+        let Some(row) = PrecomputedSimdRowI16::try_from_row(
+            &BLOSUM62_SCORES[q_res.as_usize()],
+            q_bias,
+            GAP_OPEN_I16,
+            GAP_EXTEND_I16,
+        ) else {
+            return false;
+        };
+        out_rows.push(row);
+    }
+    true
+}
+
+#[inline]
+fn try_fill_seq_trace_uniform_i16(
+    query: &[Residue],
+    centroid: &[Residue],
+    precomputed_comp_bias: Option<&[i8]>,
+    row_reuse: PrecomputedRowReuse,
+    scratch: &mut AlignerScratch,
+) -> Option<i32> {
+    let query_len = query.len();
+    let centroid_len = centroid.len();
+    if query_len.max(centroid_len) > MAX_I16_SCORE_ONLY_DP_LEN {
+        return None;
+    }
+
+    if row_reuse == PrecomputedRowReuse::BuildFromQuery || scratch.simd_rows_i16.len() != query_len
+    {
+        let comp_bias: &[i8] = precomputed_comp_bias.unwrap_or(&scratch.comp_bias);
+        if !populate_seq_simd_rows_i16(query, comp_bias, &mut scratch.simd_rows_i16) {
+            return None;
+        }
+    }
+    if !can_use_uniform_i16_trace_simd(&scratch.simd_rows_i16[..query_len], centroid_len) {
+        return None;
+    }
+
+    let stride = centroid_len + 1;
+    let padded_stride = stride + 16;
+    let trace_len = (query_len + 1) * stride;
+    if scratch.trace.len() < trace_len {
+        scratch.trace.resize(trace_len, 0u8);
+    }
+    scratch.h_row_i16.clear();
+    scratch.h_row_i16.resize(padded_stride, NEG_INF_I16);
+    scratch.f_row_i16.clear();
+    scratch.f_row_i16.resize(padded_stride, NEG_INF_I16);
+
+    let mut trace_scratch = TraceMatrixI16Scratch {
+        h_row: &mut scratch.h_row_i16[..padded_stride],
+        f_row: &mut scratch.f_row_i16[..padded_stride],
+        trace: &mut scratch.trace[..trace_len],
+    };
+    Some(fill_uniform_i16_trace_matrix_simd(
+        &scratch.simd_rows_i16[..query_len],
+        centroid,
+        &mut trace_scratch,
+    ))
+}
+
+#[inline]
 fn align_with_trace_into_scratch_with_options(
     query: &[Residue],
     centroid: &[Residue],
     precomputed_comp_bias: Option<&[i8]>,
     scratch: &mut AlignerScratch,
 ) -> CentroidAlignment {
+    align_with_trace_into_scratch_with_options_reusing(
+        query,
+        centroid,
+        precomputed_comp_bias,
+        PrecomputedRowReuse::BuildFromQuery,
+        scratch,
+    )
+}
+
+#[inline]
+fn align_with_trace_into_scratch_with_options_reusing(
+    query: &[Residue],
+    centroid: &[Residue],
+    precomputed_comp_bias: Option<&[i8]>,
+    row_reuse: PrecomputedRowReuse,
+    scratch: &mut AlignerScratch,
+) -> CentroidAlignment {
     let query_len = query.len();
     let centroid_len = centroid.len();
     let stride = centroid_len + 1;
     let trace_len = (query_len + 1) * stride;
+
+    if let Some(score) =
+        try_fill_seq_trace_uniform_i16(query, centroid, precomputed_comp_bias, row_reuse, scratch)
+    {
+        let cols = traceback_affine_dp(query, centroid, &scratch.trace[..trace_len], stride);
+        return super::finalize_centroid_alignment_from_cols(score, query, centroid, cols, None);
+    }
 
     if scratch.trace.len() < trace_len {
         scratch.trace.resize(trace_len, 0u8);
@@ -748,7 +874,7 @@ mod tests {
 
             let full_unbiased =
                 align_with_trace_untrimmed_reference(&query, &centroid, &mut scratch);
-            let p1_unbiased = score_pass1_seq_with_options_and_profile(
+            let (p1_unbiased, _) = score_pass1_seq_with_options_and_profile(
                 &query,
                 &centroid,
                 None,
@@ -763,7 +889,7 @@ mod tests {
             let profile =
                 StripedProfileI32::try_new_uniform_blosum62(&query, &[], GAP_OPEN, GAP_EXTEND)
                     .expect("striped profile");
-            let p1_hoisted = score_pass1_seq_with_options_and_profile(
+            let (p1_hoisted, _) = score_pass1_seq_with_options_and_profile(
                 &query,
                 &centroid,
                 None,
@@ -784,7 +910,7 @@ mod tests {
                 Some(&bias),
                 &mut scratch,
             );
-            let p1_biased = score_pass1_seq_with_options_and_profile(
+            let (p1_biased, _) = score_pass1_seq_with_options_and_profile(
                 &query,
                 &centroid,
                 Some(&bias),
@@ -796,5 +922,314 @@ mod tests {
                 "biased Pass-1 i32 SIMD drift at ({q_len}, {c_len})"
             );
         }
+    }
+
+    fn run_scalar_i32_trace_reference(
+        query: &[Residue],
+        centroid: &[Residue],
+        comp_bias: &[i8],
+    ) -> (i32, Vec<u8>, CentroidAlignment) {
+        let query_len = query.len();
+        let centroid_len = centroid.len();
+        let stride = centroid_len + 1;
+        let trace_len = (query_len + 1) * stride;
+        let mut trace = vec![0u8; trace_len];
+        let mut h_row = vec![NEG_INF; stride];
+        let mut f_row = vec![NEG_INF; stride];
+        init_trace_first_row(&mut h_row, &mut trace, centroid_len);
+        for q_idx in 1..=query_len {
+            let is_last_q = q_idx == query_len;
+            let q_bias = comp_bias.get(q_idx - 1).copied().unwrap_or(0);
+            let scores_q = &BLOSUM62_SCORES[query[q_idx - 1].as_usize()];
+            let prev_h_diag = h_row[0];
+            h_row[0] = if is_last_q { NEG_INF } else { 0 };
+            f_row[0] = NEG_INF;
+            let row_trace = &mut trace[q_idx * stride..(q_idx + 1) * stride];
+            row_trace[0] = if q_idx > 1 {
+                TRACE_PRED_DELETE_FROM_QUERY | TRACE_EXTEND_F
+            } else {
+                TRACE_PRED_DELETE_FROM_QUERY
+            };
+            super::super::step_trace_row_uniform_gaps_scalar_ref(
+                centroid,
+                TraceRowQuery {
+                    scores_q,
+                    q_bias,
+                    q_gap_open: GAP_OPEN,
+                    q_gap_ext: GAP_EXTEND,
+                    is_last_q,
+                },
+                TraceRowState {
+                    prev_h_diag,
+                    h_row: &mut h_row,
+                    f_row: &mut f_row,
+                    row_trace,
+                },
+            );
+        }
+        let score = h_row[centroid_len].max(0);
+        let cols = traceback_affine_dp(query, centroid, &trace, stride);
+        let aln =
+            super::super::finalize_centroid_alignment_from_cols(score, query, centroid, cols, None);
+        (score, trace, aln)
+    }
+
+    fn run_simd_i32_trace_matrix(
+        query: &[Residue],
+        centroid: &[Residue],
+        comp_bias: &[i8],
+    ) -> (i32, Vec<u8>, CentroidAlignment) {
+        let query_len = query.len();
+        let centroid_len = centroid.len();
+        let stride = centroid_len + 1;
+        let trace_len = (query_len + 1) * stride;
+        let mut trace = vec![0u8; trace_len];
+        let mut h_row = vec![NEG_INF; stride];
+        let mut f_row = vec![NEG_INF; stride];
+        init_trace_first_row(&mut h_row, &mut trace, centroid_len);
+        for q_idx in 1..=query_len {
+            let is_last_q = q_idx == query_len;
+            let q_bias = comp_bias.get(q_idx - 1).copied().unwrap_or(0);
+            let scores_q = &BLOSUM62_SCORES[query[q_idx - 1].as_usize()];
+            let prev_h_diag = h_row[0];
+            h_row[0] = if is_last_q { NEG_INF } else { 0 };
+            f_row[0] = NEG_INF;
+            let row_trace = &mut trace[q_idx * stride..(q_idx + 1) * stride];
+            row_trace[0] = if q_idx > 1 {
+                TRACE_PRED_DELETE_FROM_QUERY | TRACE_EXTEND_F
+            } else {
+                TRACE_PRED_DELETE_FROM_QUERY
+            };
+            step_trace_row_uniform_gaps(
+                centroid,
+                TraceRowQuery {
+                    scores_q,
+                    q_bias,
+                    q_gap_open: GAP_OPEN,
+                    q_gap_ext: GAP_EXTEND,
+                    is_last_q,
+                },
+                TraceRowState {
+                    prev_h_diag,
+                    h_row: &mut h_row,
+                    f_row: &mut f_row,
+                    row_trace,
+                },
+            );
+        }
+        let score = h_row[centroid_len].max(0);
+        let cols = traceback_affine_dp(query, centroid, &trace, stride);
+        let aln =
+            super::super::finalize_centroid_alignment_from_cols(score, query, centroid, cols, None);
+        (score, trace, aln)
+    }
+
+    fn assert_all_pass2_trace_backends_bit_exact(
+        query: &[Residue],
+        centroid: &[Residue],
+        comp_bias: &[i8],
+        label: &str,
+    ) {
+        let (ref_score, ref_trace, ref_aln) =
+            run_scalar_i32_trace_reference(query, centroid, comp_bias);
+        let (i32_simd_score, i32_simd_trace, i32_simd_aln) =
+            run_simd_i32_trace_matrix(query, centroid, comp_bias);
+        assert_eq!(i32_simd_score, ref_score, "{label}: i32 SIMD score drift");
+        assert_eq!(
+            i32_simd_trace, ref_trace,
+            "{label}: i32 SIMD trace byte drift"
+        );
+        assert_eq!(i32_simd_aln, ref_aln, "{label}: i32 SIMD alignment drift");
+
+        let mut scratch = AlignerScratch::new();
+        let prod_aln = align_with_trace_into_scratch_with_options(
+            query,
+            centroid,
+            Some(comp_bias),
+            &mut scratch,
+        );
+        assert_eq!(
+            prod_aln, ref_aln,
+            "{label}: production Pass-2 alignment drift"
+        );
+        let trace_len = (query.len() + 1) * (centroid.len() + 1);
+        assert_eq!(
+            &scratch.trace[..trace_len],
+            &ref_trace[..],
+            "{label}: production Pass-2 trace matrix byte drift"
+        );
+
+        if query.len().max(centroid.len()) <= MAX_I16_SCORE_ONLY_DP_LEN {
+            let mut rows = Vec::new();
+            assert!(populate_seq_simd_rows_i16(query, comp_bias, &mut rows));
+            let stride = centroid.len() + 1;
+            let mut h_sc = vec![NEG_INF_I16; stride + 16];
+            let mut f_sc = vec![NEG_INF_I16; stride + 16];
+            let mut tr_sc = vec![0xAAu8; trace_len];
+            let mut sc_buf = TraceMatrixI16Scratch {
+                h_row: &mut h_sc,
+                f_row: &mut f_sc,
+                trace: &mut tr_sc,
+            };
+            let sc_score =
+                crate::simd::fill_uniform_i16_trace_matrix_scalar(&rows, centroid, &mut sc_buf);
+            assert_eq!(sc_score, ref_score, "{label}: i16 scalar score drift");
+            assert_eq!(tr_sc, ref_trace, "{label}: i16 scalar trace byte drift");
+
+            // Also verify Pass-1 -> Pass-2 ReuseScratchSimdRows path produces identical alignment
+            let gated = align_query_to_centroid_with_seq_options(
+                query,
+                centroid,
+                SeqAlignmentOptions {
+                    min_pct_id: 0,
+                    min_score: ref_score,
+                    comp_bias: CompositionBiasMode::Disabled,
+                    scoring_mode: ScoringMode::StandardBlosum62,
+                    centroid_entropy_bins: None,
+                    precomputed_comp_bias: Some(comp_bias),
+                },
+                &mut scratch,
+            )
+            .expect("exact min_score must pass");
+            assert_eq!(
+                gated, ref_aln,
+                "{label}: Pass-1 -> Pass-2 reused simd_rows_i16 drift"
+            );
+        }
+    }
+
+    #[test]
+    fn pass2_trace_simd_bit_exact_across_lengths_and_composition_bias() {
+        let mut rng = 0xD1B5_4A32_D192_ED03u64;
+        let mut next_res = |alphabet_len: usize| -> Residue {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            Residue::ALL[usize::try_from(rng % (alphabet_len as u64)).expect("fits usize")]
+        };
+
+        // 0-length degenerate inputs
+        let non_empty = vec![Residue::A; 12];
+        assert_eq!(align_query_to_centroid(&[], &non_empty).score, 0);
+        assert_eq!(align_query_to_centroid(&non_empty, &[]).score, 0);
+        assert_eq!(align_query_to_centroid(&[], &[]).score, 0);
+
+        // Exhaustive block-boundary & asymmetric lengths (1..=1500)
+        for &(q_len, c_len) in &[
+            (1usize, 1usize),
+            (1, 2),
+            (2, 1),
+            (1, 17),
+            (17, 1),
+            (3, 4),
+            (7, 8),
+            (8, 9),
+            (15, 15),
+            (16, 16),
+            (17, 17),
+            (31, 33),
+            (32, 32),
+            (63, 65),
+            (64, 64),
+            (128, 131),
+            (255, 257),
+            (384, 385),
+            (1_024, 1_024),
+            (1_025, 48),
+            (48, 1_025),
+            (1_500, 96),
+            (96, 1_500),
+        ] {
+            let query: Vec<Residue> = (0..q_len).map(|_| next_res(Residue::COUNT)).collect();
+            let mut centroid: Vec<Residue> = (0..c_len).map(|_| next_res(Residue::COUNT)).collect();
+            if q_len >= 12 && c_len >= 12 {
+                let copy_len = q_len.min(c_len).saturating_sub(4).min(24);
+                centroid[3..3 + copy_len].copy_from_slice(&query[2..2 + copy_len]);
+            }
+            assert_all_pass2_trace_backends_bit_exact(
+                &query,
+                &centroid,
+                &[],
+                &format!("rand_unbiased_{q_len}x{c_len}"),
+            );
+            let mut bias = Vec::new();
+            compute_local_composition_bias(&query, &mut bias);
+            assert_all_pass2_trace_backends_bit_exact(
+                &query,
+                &centroid,
+                &bias,
+                &format!("rand_biased_{q_len}x{c_len}"),
+            );
+        }
+    }
+
+    #[test]
+    fn pass2_trace_simd_bit_exact_on_ties_extremes_overflow_guards_and_local_sw() {
+        // Edge cases: all-match max BLOSUM62 (+11 W-W at 1024 aa), all-mismatch, poly-X, affine gap ties
+        let all_w_1024 = vec![Residue::W; 1_024];
+        assert_all_pass2_trace_backends_bit_exact(&all_w_1024, &all_w_1024, &[], "all_w_1024");
+        let all_w_64 = vec![Residue::W; 64];
+        let all_d_64 = vec![Residue::D; 64];
+        assert_all_pass2_trace_backends_bit_exact(&all_w_64, &all_d_64, &[], "all_mismatch_64");
+        let poly_x_40 = vec![Residue::X; 40];
+        assert_all_pass2_trace_backends_bit_exact(&poly_x_40, &poly_x_40, &[], "poly_x_40");
+
+        // Adversarial affine-gap tie pattern (repeated motif with periodic indels forcing diag==F==E ties)
+        let tie_q = parse_aa("AAAACCCCDDDDAAAACCCCDDDDAAAACCCCDDDDAAAA");
+        let tie_c = parse_aa("AAAADDDDAAAACCCCDDDDAAAADDDDAAAACCCCDDDD");
+        assert_all_pass2_trace_backends_bit_exact(&tie_q, &tie_c, &[], "affine_ties");
+
+        // Closed-form i16 non-saturation guard rejection checks
+        let extreme_pos_row = PrecomputedSimdRowI16::from_row(&[100i8; Residue::COUNT], 0, -11, -1);
+        assert!(
+            !can_use_uniform_i16_trace_simd(&vec![extreme_pos_row; 400], 400),
+            "400 * 100 = 40,000 > i16::MAX must reject i16 trace path"
+        );
+        let pos_gap_row = PrecomputedSimdRowI16::from_row(&BLOSUM62_SCORES[0], 0, 5, -1);
+        assert!(
+            !can_use_uniform_i16_trace_simd(&[pos_gap_row; 16], 16),
+            "positive gap_open must reject i16 trace path"
+        );
+        let deep_gap_row = PrecomputedSimdRowI16::from_row(&BLOSUM62_SCORES[0], 0, -11, -20);
+        assert!(
+            !can_use_uniform_i16_trace_simd(&vec![deep_gap_row; 900], 900),
+            "gap_ext < -16 must reject i16 trace path"
+        );
+        assert!(
+            !can_use_uniform_i16_trace_simd(
+                &vec![PrecomputedSimdRowI16::ZERO; MAX_I16_SCORE_ONLY_DP_LEN + 1],
+                32
+            ),
+            "> 1024 aa must reject i16 trace path"
+        );
+
+        // Verify Local SW (joint 1D+3Di) parity remains unaffected alongside Semi-Global Pass-2 SIMD
+        let q3: Vec<crate::types::State3Di> = (0..tie_q.len())
+            .map(|i| crate::types::State3Di::ALL[i % 20])
+            .collect();
+        let c3: Vec<crate::types::State3Di> = (0..tie_c.len())
+            .map(|i| crate::types::State3Di::ALL[(i + 1) % 20])
+            .collect();
+        let mut s_scratch = AlignerScratch::new();
+        let local_score = super::super::score_joint_1d_3di_into_scratch(
+            &tie_q,
+            &q3,
+            &tie_c,
+            &c3,
+            1,
+            2,
+            &mut s_scratch,
+        )
+        .expect("local score");
+        let local_aln = super::super::align_joint_1d_3di_into_scratch(
+            &tie_q,
+            &q3,
+            &tie_c,
+            &c3,
+            1,
+            2,
+            &mut s_scratch,
+        );
+        assert_eq!(local_score.0, local_aln.score);
     }
 }

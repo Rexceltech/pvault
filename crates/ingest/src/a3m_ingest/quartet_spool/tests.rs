@@ -310,6 +310,7 @@ fn write_synthetic_envdb_quartet(
 
 #[test]
 fn test_bucketed_pass1_to_pass3_matches_direct_ffindex_on_synthetic_quartet() {
+    let read_guard = super::super::quartet_types::evict_source_test_read_guard();
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path();
     let num_clusters = 300u32;
@@ -363,6 +364,8 @@ fn test_bucketed_pass1_to_pass3_matches_direct_ffindex_on_synthetic_quartet() {
         &quartet.header
     ));
     writer_direct.finish(&direct_vault).unwrap();
+    // Release shared read lock strictly before acquiring exclusive write lock for eviction check.
+    drop(read_guard);
 
     let reader_spooled = pvault_storage::reader::VaultReader::open(
         pvault_storage::backend::LocalMmapStorage::open(&spooled_vault).unwrap(),
@@ -385,13 +388,6 @@ fn test_bucketed_pass1_to_pass3_matches_direct_ffindex_on_synthetic_quartet() {
     );
 }
 
-struct ResetEvictGuard;
-impl Drop for ResetEvictGuard {
-    fn drop(&mut self) {
-        pvault_storage::spool::set_evict_consumed_source_files(false);
-    }
-}
-
 fn verify_evict_source_on_synthetic_quartet(
     num_clusters: u32,
     members_per_cluster: u32,
@@ -405,8 +401,7 @@ fn verify_evict_source_on_synthetic_quartet(
     let orig_aln_len = std::fs::metadata(&evict_quartet.aln).unwrap().len();
     assert!(orig_seq_len > 0 && orig_hdr_len > 0 && orig_aln_len > 0);
 
-    pvault_storage::spool::set_evict_consumed_source_files(true);
-    let guard = ResetEvictGuard;
+    let guard = super::super::quartet_types::EvictSourceTestWriteGuard::enable();
 
     let evict_vault = ep.join("evicted.pvault");
     let mut writer_evict =
@@ -642,6 +637,7 @@ fn write_rm125_parity_quartet(p: &Path) -> ColabFoldTsvQuartet {
 }
 
 fn verify_rm125_bucketed_vs_direct_parity() {
+    let _evict_read_guard = super::super::quartet_types::evict_source_test_read_guard();
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path();
     let quartet = write_rm125_parity_quartet(p);
@@ -823,6 +819,8 @@ fn assert_gpx1_vault_restored(
 fn test_p06_gpx1_human_selenocysteine_restoration_across_quartet_modes() -> anyhow::Result<()> {
     use pvault_core::types::TopologyMode;
 
+    // Lock hierarchy: acquire GLOBAL_EVICT_SOURCE_TEST_RWLOCK outer to GLOBAL_UNIPROT_REF_INGEST_TEST_LOCK.
+    let _evict_read_guard = super::super::quartet_types::evict_source_test_read_guard();
     let _lock = GLOBAL_UNIPROT_REF_INGEST_TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);

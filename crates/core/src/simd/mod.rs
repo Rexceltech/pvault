@@ -219,6 +219,7 @@ pub mod stockholm_gap;
 pub mod striped_dp;
 pub mod swar_pack;
 pub mod teddy;
+pub mod trace_dp;
 
 pub use self::ekeberg::*;
 pub use self::gaussian_splat::*;
@@ -228,6 +229,7 @@ pub use self::stockholm_gap::*;
 pub use self::striped_dp::*;
 pub use self::swar_pack::*;
 pub use self::teddy::*;
+pub use self::trace_dp::*;
 
 #[cfg(test)]
 mod proptest_kernels;
