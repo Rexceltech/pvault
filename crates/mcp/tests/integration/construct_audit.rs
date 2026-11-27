@@ -956,18 +956,18 @@ fn test_wave2_pr6_mcp_dna_io_strict_16k_spill_and_resource_drilldown() -> anyhow
         });
     let handle = payload["report_handle"]
         .as_str()
-        .expect("DNA spill/inline must register @a_xxxx handle");
-    assert!(handle.starts_with("@a_"), "unexpected handle: {handle}");
+        .expect("DNA spill/inline must register a_xxxx handle");
+    assert!(handle.starts_with("a_"), "unexpected handle: {handle}");
 
     // Verify pvault://audit/@a_xxxx/dna resource across summary, chunked seq, fna, gb, csv
     for uri in [
-        format!("pvault://audit/{handle}/dna?format=json&section=summary"),
+        format!("pvault://audit/@{handle}/dna?format=json&section=summary"),
         format!(
-            "pvault://audit/{handle}/dna?format=json&section=seq&chain_id=1&offset=0&limit=512"
+            "pvault://audit/@{handle}/dna?format=json&section=seq&chain_id=1&offset=0&limit=512"
         ),
-        format!("pvault://audit/{handle}/dna?format=fna&chain_id=1&offset=0&limit=512"),
-        format!("pvault://audit/{handle}/dna?format=gb&chain_id=1&offset=0&limit=512"),
-        format!("pvault://audit/{handle}/dna?format=csv&chain_id=1&offset=0&limit=512"),
+        format!("pvault://audit/@{handle}/dna?format=fna&chain_id=1&offset=0&limit=512"),
+        format!("pvault://audit/@{handle}/dna?format=gb&chain_id=1&offset=0&limit=512"),
+        format!("pvault://audit/@{handle}/dna?format=csv&chain_id=1&offset=0&limit=512"),
     ] {
         let res_raw = server.handle_jsonrpc(JsonRpcRequest {
             jsonrpc: "2.0".to_owned(),

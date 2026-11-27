@@ -571,7 +571,7 @@ impl<S: VaultStorage> McpServer<S> {
                 if has_dna && requested_detail != pvault_audit::AuditDetailLevel::Summary {
                     let dna_uri = report_handle.map(|h| format!("pvault://audit/@{h}/dna"));
                     let mut compacted = inline_resp.clone();
-                    compacted.report_handle = report_handle.map(|h| format!("@{h}"));
+                    compacted.report_handle = report_handle;
                     compacted.report_path.clone_from(&report_path);
                     compacted.download_url.clone_from(&download_url);
                     compacted.report_bytes = Some(report_bytes);

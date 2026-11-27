@@ -307,8 +307,7 @@ struct CrypticHit {
 ///   canonical `-10`/`-35` promoter hexamers (`TATAAT`, `TTGACA`).
 /// - Eukaryotic: canonical cryptic splice donor (`[AC]AGGT[AG]AGT`), cryptic poly-Y splice
 ///   acceptor (`[CT]{6}[ACGT][CT]AG`), and premature poly-A (`AATAAA`, `ATTAAA`).
-fn find_cryptic_motifs(dna: &[u8], host: DnaCodonHost) -> Vec<CrypticHit> {
-    let mut hits = Vec::new();
+fn for_each_cryptic_motif(dna: &[u8], host: DnaCodonHost, mut emit: impl FnMut(CrypticHit)) {
     let n = dna.len();
     if host.is_prokaryotic() {
         let mut i = 0usize;
@@ -327,7 +326,7 @@ fn find_cryptic_motifs(dna: &[u8], host: DnaCodonHost) -> Vec<CrypticHit> {
                 None
             };
             if let Some((len_bp, label)) = hit {
-                hits.push(CrypticHit {
+                emit(CrypticHit {
                     start_bp: i,
                     len_bp,
                     label,
@@ -352,7 +351,7 @@ fn find_cryptic_motifs(dna: &[u8], host: DnaCodonHost) -> Vec<CrypticHit> {
                 None
             };
             if let Some((len_bp, label)) = hit {
-                hits.push(CrypticHit {
+                emit(CrypticHit {
                     start_bp: i,
                     len_bp,
                     label,
@@ -363,7 +362,18 @@ fn find_cryptic_motifs(dna: &[u8], host: DnaCodonHost) -> Vec<CrypticHit> {
             }
         }
     }
+}
+
+fn find_cryptic_motifs(dna: &[u8], host: DnaCodonHost) -> Vec<CrypticHit> {
+    let mut hits = Vec::new();
+    for_each_cryptic_motif(dna, host, |h| hits.push(h));
     hits
+}
+
+fn count_cryptic_motifs(dna: &[u8], host: DnaCodonHost) -> u32 {
+    let mut count = 0u32;
+    for_each_cryptic_motif(dna, host, |_| count = count.saturating_add(1));
+    count
 }
 
 #[inline]
@@ -408,10 +418,7 @@ fn find_restriction_hits(dna: &[u8], enzymes: &[RestrictionSiteSpec]) -> Vec<(us
     hits
 }
 
-/// Finds all homopolymer runs of length `>= HOMOPOLYMER_HAZARD_LEN` (`6 bp`), returning
-/// `(start_bp, run_len)`.
-fn find_homopolymer_runs(dna: &[u8]) -> Vec<(usize, usize)> {
-    let mut runs = Vec::new();
+fn for_each_homopolymer_run(dna: &[u8], mut emit: impl FnMut(usize, usize)) {
     let n = dna.len();
     let mut i = 0usize;
     while i < n {
@@ -421,11 +428,24 @@ fn find_homopolymer_runs(dna: &[u8]) -> Vec<(usize, usize)> {
             j += 1;
         }
         if j - i >= HOMOPOLYMER_HAZARD_LEN {
-            runs.push((i, j - i));
+            emit(i, j - i);
         }
         i = j;
     }
+}
+
+/// Finds all homopolymer runs of length `>= HOMOPOLYMER_HAZARD_LEN` (`6 bp`), returning
+/// `(start_bp, run_len)`.
+fn find_homopolymer_runs(dna: &[u8]) -> Vec<(usize, usize)> {
+    let mut runs = Vec::new();
+    for_each_homopolymer_run(dna, |pos, len| runs.push((pos, len)));
     runs
+}
+
+fn count_homopolymer_runs(dna: &[u8]) -> u32 {
+    let mut count = 0u32;
+    for_each_homopolymer_run(dna, |_, _| count = count.saturating_add(1));
+    count
 }
 
 /// Finds exact non-overlapping direct repeats of length `>= DIRECT_REPEAT_MIN_LEN` (`10 bp`) in
@@ -454,26 +474,32 @@ fn find_direct_repeats_10bp(dna: &[u8]) -> Vec<(usize, usize)> {
         }
     }
     entries.sort_unstable();
-    let mut repeats = Vec::new();
-    let mut last_reported_pos2 = 0usize;
+    let mut raw_repeats = Vec::new();
     let mut i = 0usize;
     while i + 1 < entries.len() {
         let key = entries[i].0;
         let first_pos = entries[i].1 as usize;
+        let mut last_key_pos = first_pos;
         let mut j = i + 1;
         while j < entries.len() && entries[j].0 == key {
             let pos2 = entries[j].1 as usize;
-            if pos2 >= first_pos + DIRECT_REPEAT_MIN_LEN
-                && (repeats.is_empty() || pos2 >= last_reported_pos2 + 3)
-            {
-                repeats.push((first_pos, pos2));
-                last_reported_pos2 = pos2;
+            if pos2 >= last_key_pos + DIRECT_REPEAT_MIN_LEN {
+                raw_repeats.push((first_pos, pos2));
+                last_key_pos = pos2;
             }
             j += 1;
         }
         i = j;
     }
-    repeats.sort_unstable_by_key(|&(_, pos2)| pos2);
+    raw_repeats.sort_unstable_by_key(|&(first_pos, pos2)| (pos2, first_pos));
+    let mut repeats = Vec::with_capacity(raw_repeats.len());
+    let mut last_reported_pos2: Option<usize> = None;
+    for (first_pos, pos2) in raw_repeats {
+        if last_reported_pos2.is_none_or(|prev| pos2 >= prev + 3) {
+            repeats.push((first_pos, pos2));
+            last_reported_pos2 = Some(pos2);
+        }
+    }
     repeats
 }
 
@@ -569,11 +595,14 @@ pub fn evaluate_dna_qc(
             if !is_init_met && host.is_rare_codon(c) {
                 rare_codon_stalls = rare_codon_stalls.saturating_add(1);
             }
+        } else {
+            // Preserve 1:1 reading-frame alignment so `codons[0]` strictly tracks codon 0.
+            codons.push(0xFFu8);
         }
     }
     let first_is_met = codons
         .first()
-        .is_some_and(|&c| transl_table.is_start_codon(c));
+        .is_some_and(|&c| c < 64 && transl_table.is_start_codon(c));
     let cai = compute_cai_from_codons(&codons, host, first_is_met);
     let (gc_pct, min_window_gc_pct, max_window_gc_pct) = compute_gc_window_stats(dna);
     let restriction_hits =
@@ -673,26 +702,36 @@ impl<'a> OptimizerState<'a> {
         }
     }
 
-    /// Evaluates local hazard count in a `±12 bp` neighborhood around codon `idx` so local repairs
+    /// Evaluates local hazard count in a tight neighborhood around codon `idx` so local repairs
     /// never introduce new restriction sites, cryptic motifs, or homopolymers.
     fn local_hazard_penalty(&self, idx: usize) -> u32 {
         let base = idx * 3;
-        let win_start = base.saturating_sub(12);
-        let win_end = (base + 15).min(self.dna.len());
+        let max_motif: usize = if self.host.is_prokaryotic() { 6 } else { 10 };
+        let mut radius = max_motif.saturating_sub(1);
+        for spec in self.enzymes {
+            radius = radius.max(spec.forward.len().saturating_sub(1));
+        }
+        let win_start = base.saturating_sub(radius);
+        let win_end = (base + 3 + radius).min(self.dna.len());
         let slice = &self.dna[win_start..win_end];
         let mut pen = 0u32;
         for spec in self.enzymes {
             let mlen = spec.forward.len();
             if mlen > 0 && mlen <= slice.len() {
+                let fwd0 = spec.forward[0];
+                let rev0 = spec.revcomp[0];
                 for p in 0..=(slice.len() - mlen) {
-                    if spec.matches_at(slice, p) {
+                    let b = slice[p];
+                    if (b == fwd0 && &slice[p..p + mlen] == spec.forward.as_slice())
+                        || (b == rev0 && &slice[p..p + mlen] == spec.revcomp.as_slice())
+                    {
                         pen += 100;
                     }
                 }
             }
         }
-        pen += u32::try_from(find_cryptic_motifs(slice, self.host).len()).unwrap_or(10) * 80;
-        pen += u32::try_from(find_homopolymer_runs(slice).len()).unwrap_or(10) * 60;
+        pen += count_cryptic_motifs(slice, self.host).min(10) * 80;
+        pen += count_homopolymer_runs(slice).min(10) * 60;
         pen
     }
 
@@ -836,16 +875,24 @@ impl<'a> OptimizerState<'a> {
         }
         let mut changed = false;
         let mut win_start = 0usize;
+        let mut win_gc = self.dna[..LOCAL_GC_WINDOW_BP]
+            .iter()
+            .filter(|&&b| b == b'G' || b == b'C')
+            .count();
         while win_start + LOCAL_GC_WINDOW_BP <= self.dna.len() {
-            let win_gc = self.dna[win_start..win_start + LOCAL_GC_WINDOW_BP]
-                .iter()
-                .filter(|&&b| b == b'G' || b == b'C')
-                .count();
             let dir: i8 = if win_gc < 13 {
                 1 // need more GC
             } else if win_gc > 32 {
                 -1 // need less GC
             } else {
+                if win_start + LOCAL_GC_WINDOW_BP < self.dna.len() {
+                    if matches!(self.dna[win_start + LOCAL_GC_WINDOW_BP], b'G' | b'C') {
+                        win_gc += 1;
+                    }
+                    if matches!(self.dna[win_start], b'G' | b'C') {
+                        win_gc -= 1;
+                    }
+                }
                 win_start += 1;
                 continue;
             };
@@ -893,8 +940,20 @@ impl<'a> OptimizerState<'a> {
                         detail: label.to_owned(),
                     }),
                 );
+                win_gc = self.dna[win_start..win_start + LOCAL_GC_WINDOW_BP]
+                    .iter()
+                    .filter(|&&b| b == b'G' || b == b'C')
+                    .count();
                 changed = true;
             } else {
+                if win_start + LOCAL_GC_WINDOW_BP < self.dna.len() {
+                    if matches!(self.dna[win_start + LOCAL_GC_WINDOW_BP], b'G' | b'C') {
+                        win_gc += 1;
+                    }
+                    if matches!(self.dna[win_start], b'G' | b'C') {
+                        win_gc -= 1;
+                    }
+                }
                 win_start += 1;
             }
         }
@@ -902,14 +961,24 @@ impl<'a> OptimizerState<'a> {
     }
 
     /// Breaks exact `>= 10 bp` direct repeats by mutating a synonymous codon inside either copy.
-    fn repair_direct_repeats(&mut self) -> bool {
+    ///
+    /// Uses a deterministic `(pos2, pass_idx)` candidate diversity offset across top non-rare
+    /// synonyms so multi-copy tandem repeats diversify immediately instead of oscillating between
+    /// the same two codons across passes.
+    fn repair_direct_repeats(&mut self, pass_idx: usize) -> bool {
         let repeats = find_direct_repeats_10bp(&self.dna);
         if repeats.is_empty() {
             return false;
         }
         let mut changed = false;
         for (first_pos, pos2) in repeats {
-            let mut best: Option<(u16, usize, u8)> = None;
+            if self.dna[first_pos..first_pos + DIRECT_REPEAT_MIN_LEN]
+                != self.dna[pos2..pos2 + DIRECT_REPEAT_MIN_LEN]
+            {
+                continue;
+            }
+            let mut candidates: [(u16, usize, u8); 16] = [(0, 0, 0); 16];
+            let mut n_cand = 0usize;
             for copy_start in [pos2, first_pos] {
                 let c_start = copy_start / 3;
                 let c_end = ((copy_start + DIRECT_REPEAT_MIN_LEN - 1) / 3)
@@ -926,19 +995,22 @@ impl<'a> OptimizerState<'a> {
                             continue;
                         }
                         self.set_codon(idx, cand, None);
-                        if self.local_hazard_penalty(idx) <= orig_pen
-                            && best.is_none_or(|(bw, _, _)| w > bw)
-                        {
-                            best = Some((w, idx, cand));
+                        if self.local_hazard_penalty(idx) <= orig_pen && n_cand < candidates.len() {
+                            candidates[n_cand] = (w, idx, cand);
+                            n_cand += 1;
                         }
                     }
                     self.set_codon(idx, orig, None);
                 }
-                if best.is_some() {
+                if n_cand > 0 {
                     break;
                 }
             }
-            if let Some((_, idx, cand)) = best {
+            if n_cand > 0 {
+                candidates[..n_cand].sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+                let top_k = n_cand.min(4);
+                let pick = ((pos2 / 3).wrapping_mul(7).wrapping_add(pass_idx)) % top_k;
+                let (_, idx, cand) = candidates[pick];
                 self.set_codon(
                     idx,
                     cand,
@@ -955,7 +1027,7 @@ impl<'a> OptimizerState<'a> {
 
     fn run_repair_passes(&mut self) {
         self.relax_five_prime_hairpin();
-        for _ in 0..MAX_REPAIR_PASSES {
+        for pass_idx in 0..MAX_REPAIR_PASSES {
             let mut changed = false;
             let res_hits = find_restriction_hits(&self.dna, self.enzymes);
             for (pos, e_idx) in res_hits {
@@ -994,7 +1066,7 @@ impl<'a> OptimizerState<'a> {
             if self.repair_extreme_gc_windows() {
                 changed = true;
             }
-            if self.repair_direct_repeats() {
+            if self.repair_direct_repeats(pass_idx) {
                 changed = true;
             }
             if !changed {
@@ -1176,6 +1248,7 @@ fn collect_glass_box_edits(
 }
 
 fn append_unresolved_hazard_spans(state: &OptimizerState<'_>, edits: &mut Vec<DnaEditSpanDto>) {
+    let mut seen_unresolved = vec![false; state.codons.len()];
     for (pos, e_idx) in find_restriction_hits(&state.dna, state.enzymes) {
         let c_idx = (pos / 3).min(state.codons.len().saturating_sub(1));
         push_unresolved_span(
@@ -1185,12 +1258,19 @@ fn append_unresolved_hazard_spans(state: &OptimizerState<'_>, edits: &mut Vec<Dn
                 "Unavoidable {} restriction site in synonymous space",
                 state.enzymes[e_idx].name
             ),
+            &mut seen_unresolved,
             edits,
         );
     }
     for hit in find_cryptic_motifs(&state.dna, state.host) {
         let c_idx = (hit.start_bp / 3).min(state.codons.len().saturating_sub(1));
-        push_unresolved_span(state, c_idx, format!("Unavoidable {}", hit.label), edits);
+        push_unresolved_span(
+            state,
+            c_idx,
+            format!("Unavoidable {}", hit.label),
+            &mut seen_unresolved,
+            edits,
+        );
     }
     for (pos, len) in find_homopolymer_runs(&state.dna) {
         let c_idx = (pos / 3).min(state.codons.len().saturating_sub(1));
@@ -1198,8 +1278,48 @@ fn append_unresolved_hazard_spans(state: &OptimizerState<'_>, edits: &mut Vec<Dn
             state,
             c_idx,
             format!("Unavoidable {len}-bp homopolymer run"),
+            &mut seen_unresolved,
             edits,
         );
+    }
+    for (_, pos2) in find_direct_repeats_10bp(&state.dna) {
+        let c_idx = (pos2 / 3).min(state.codons.len().saturating_sub(1));
+        push_unresolved_span(
+            state,
+            c_idx,
+            "Unavoidable >=10 bp direct repeat".to_owned(),
+            &mut seen_unresolved,
+            edits,
+        );
+    }
+    if state.dna.len() >= LOCAL_GC_WINDOW_BP {
+        let mut win_gc = state.dna[..LOCAL_GC_WINDOW_BP]
+            .iter()
+            .filter(|&&b| b == b'G' || b == b'C')
+            .count();
+        let mut last_gc_flag_bp: Option<usize> = None;
+        for start in 0..=(state.dna.len() - LOCAL_GC_WINDOW_BP) {
+            if start > 0 {
+                if matches!(state.dna[start + LOCAL_GC_WINDOW_BP - 1], b'G' | b'C') {
+                    win_gc += 1;
+                }
+                if matches!(state.dna[start - 1], b'G' | b'C') {
+                    win_gc -= 1;
+                }
+            }
+            if !(13..=32).contains(&win_gc)
+                && last_gc_flag_bp.is_none_or(|prev| start >= prev + LOCAL_GC_WINDOW_BP)
+            {
+                let c_idx = (start / 3).min(state.codons.len().saturating_sub(1));
+                let detail = if win_gc < 13 {
+                    format!("Unavoidable low 50-bp GC window ({}%)", win_gc * 2)
+                } else {
+                    format!("Unavoidable high 50-bp GC window ({}%)", win_gc * 2)
+                };
+                push_unresolved_span(state, c_idx, detail, &mut seen_unresolved, edits);
+                last_gc_flag_bp = Some(start);
+            }
+        }
     }
 }
 
@@ -1207,15 +1327,17 @@ fn push_unresolved_span(
     state: &OptimizerState<'_>,
     c_idx: usize,
     detail: String,
+    seen_unresolved: &mut [bool],
     edits: &mut Vec<DnaEditSpanDto>,
 ) {
-    let pos1 = u16::try_from(c_idx + 1).unwrap_or(u16::MAX);
-    if edits
-        .iter()
-        .any(|e| e.codon_pos1 == pos1 && e.reason == DnaEditReason::UnresolvedHazard)
-    {
+    let Some(slot) = seen_unresolved.get_mut(c_idx) else {
+        return;
+    };
+    if *slot {
         return;
     }
+    *slot = true;
+    let pos1 = u16::try_from(c_idx + 1).unwrap_or(u16::MAX);
     let codon_s = codon_str(state.codons[c_idx]).to_owned();
     edits.push(DnaEditSpanDto {
         codon_pos1: pos1,

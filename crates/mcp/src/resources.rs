@@ -893,18 +893,55 @@ fn read_audit_dna_summary(
         }
     }
     let cid = filter_chain.unwrap_or(1);
-    let compact = json!({
-        "handle": stored.handle_id.to_string(),
-        "section": "summary",
-        "dna": filtered,
-        "drilldown_uris": [
-            format!("pvault://audit/@{}/dna?chain_id={cid}&section=seq&offset=0", stored.handle_id),
-            format!("pvault://audit/@{}/dna?chain_id={cid}&section=edits&offset=0", stored.handle_id),
-            format!("pvault://audit/@{}/dna?chain_id={cid}&format=gb&offset=0", stored.handle_id),
-            format!("pvault://audit/@{}/dna?chain_id={cid}&format=csv&offset=0", stored.handle_id),
-        ]
-    });
-    wrap_audit_resource_contents(uri, &compact)
+    let drilldown_uris = json!([
+        format!(
+            "pvault://audit/@{}/dna?chain_id={cid}&section=seq&offset=0",
+            stored.handle_id
+        ),
+        format!(
+            "pvault://audit/@{}/dna?chain_id={cid}&section=edits&offset=0",
+            stored.handle_id
+        ),
+        format!(
+            "pvault://audit/@{}/dna?chain_id={cid}&format=gb&offset=0",
+            stored.handle_id
+        ),
+        format!(
+            "pvault://audit/@{}/dna?chain_id={cid}&format=csv&offset=0",
+            stored.handle_id
+        ),
+    ]);
+    let mut omitted_chains_count = 0usize;
+    let mut primers_stripped = false;
+    loop {
+        let mut compact = json!({
+            "handle": stored.handle_id.to_string(),
+            "section": "summary",
+            "dna": filtered,
+            "drilldown_uris": drilldown_uris,
+        });
+        if omitted_chains_count > 0 {
+            compact["omitted_chains_count"] = json!(omitted_chains_count);
+        }
+        if fits_dna_resource_budget(uri, &compact)? {
+            return wrap_audit_resource_contents(uri, &compact);
+        }
+        if !primers_stripped {
+            for ch in &mut filtered.chains {
+                if let Some(ref mut opt) = ch.optimization {
+                    opt.forward_primer = None;
+                    opt.reverse_primer = None;
+                }
+            }
+            primers_stripped = true;
+            continue;
+        }
+        if filtered.chains.pop().is_some() {
+            omitted_chains_count += 1;
+            continue;
+        }
+        return wrap_audit_resource_contents(uri, &compact);
+    }
 }
 
 fn read_audit_dna_view(

@@ -265,17 +265,31 @@ pub fn validate_custom_overhang(raw: &str, label: &str) -> Result<String, String
 
 fn resolve_overhangs(
     preset: PrimerOverhangPreset,
+    starts_with_atg: bool,
     custom_fwd: Option<&str>,
     custom_rev: Option<&str>,
 ) -> Result<(String, String), String> {
     match preset {
         PrimerOverhangPreset::None => Ok((String::new(), String::new())),
-        // Standard 4-nt spacer + Type IIS recognition site + 1-nt spacer + MoClo/Golden Gate scar
+        // Standard 4-nt spacer (`GCTA`) + Type IIS site (`GGTCTC` / `CGTCTC`) + 1-nt spacer (`A`) + MoClo scar:
+        // - Forward: `5'-AATG-3'` without duplicating an existing `ATG` start codon (`A` + CDS `ATG...` -> `AATG`).
+        // - Reverse: `5'-AAGC-3'` on the bottom strand (`revcomp("GCTT") == "AAGC"`), yielding the canonical
+        //   non-palindromic MoClo `5'-GCTT-3'` top-strand 3' sticky end immediately after the CDS stop codon.
         PrimerOverhangPreset::GoldenGateBsaI => {
-            Ok(("GCTAGGTCTCAAATG".to_owned(), "GCTAGGTCTCAAGCTT".to_owned()))
+            let fwd = if starts_with_atg {
+                "GCTAGGTCTCAA"
+            } else {
+                "GCTAGGTCTCAAATG"
+            };
+            Ok((fwd.to_owned(), "GCTAGGTCTCAAAGC".to_owned()))
         }
         PrimerOverhangPreset::GoldenGateBsmBI => {
-            Ok(("GCTACGTCTCAAATG".to_owned(), "GCTACGTCTCAAGCTT".to_owned()))
+            let fwd = if starts_with_atg {
+                "GCTACGTCTCAA"
+            } else {
+                "GCTACGTCTCAAATG"
+            };
+            Ok((fwd.to_owned(), "GCTACGTCTCAAAGC".to_owned()))
         }
         PrimerOverhangPreset::GibsonCustom => {
             let fwd = match custom_fwd {
@@ -373,8 +387,14 @@ pub fn design_cloning_primers(
     custom_fwd_overhang: Option<&str>,
     custom_rev_overhang: Option<&str>,
 ) -> Result<(Option<CloningPrimerDto>, Option<CloningPrimerDto>), String> {
-    let (fwd_oh, rev_oh) = resolve_overhangs(preset, custom_fwd_overhang, custom_rev_overhang)?;
     let bytes = dna.as_bytes();
+    let starts_with_atg = bytes.len() >= 3 && bytes[..3].eq_ignore_ascii_case(b"ATG");
+    let (fwd_oh, rev_oh) = resolve_overhangs(
+        preset,
+        starts_with_atg,
+        custom_fwd_overhang,
+        custom_rev_overhang,
+    )?;
     if bytes.len() < MIN_PRIMER_LEN {
         return Ok((None, None));
     }

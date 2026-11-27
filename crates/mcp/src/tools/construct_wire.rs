@@ -91,7 +91,7 @@ pub(crate) struct McpAuditInlineResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) cluster_id: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) report_handle: Option<String>,
+    pub(crate) report_handle: Option<AuditReportHandleId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) report_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

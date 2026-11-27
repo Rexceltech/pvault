@@ -269,7 +269,19 @@ mod tests {
             santalucia_1998_tm_c(pal, DEFAULT_NA_MOLAR, DEFAULT_PRIMER_CONC_MOLAR).expect("pal Tm");
         assert!(tm_pal > 45.0 && tm_pal < 75.0);
 
-        // Overhang must not alter annealing Tm
+        // Short DNA (< 18 bp) cleanly returns (None, None)
+        assert_eq!(
+            design_cloning_primers("ATGGCTAAATAA", PrimerOverhangPreset::None, None, None)
+                .expect("short"),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn test_golden_gate_moclo_single_met_and_non_palindromic_overhangs() {
+        // Overhang must not alter annealing Tm; Golden Gate BsaI & BsmBI produce exact MoClo
+        // 5'-AATG-3' (single Met1, never AATG+ATG double-Met) and non-palindromic 5'-GCTT-3'
+        // (bottom strand 5'-AAGC-3') sticky ends upon Type IIS (1/5) digestion.
         let cds = "ATGCAGATCTTCGTGAAGACCCTGACCGGCAAGACCATCACCCTGGAAGTGGAGCCGAGCGATACCATCGAAAACGTGAAGGCGAAGATCCAGGACAAAGAAGGC";
         let (f_none, r_none) =
             design_cloning_primers(cds, PrimerOverhangPreset::None, None, None).expect("primers");
@@ -278,17 +290,102 @@ mod tests {
                 .expect("gg primers");
         let f0 = f_none.expect("fwd");
         let f1 = f_gg.expect("fwd gg");
+        let r1 = r_gg.expect("rev gg");
         assert_eq!(f0.annealing_seq, f1.annealing_seq);
         assert!((f0.tm_c - f1.tm_c).abs() < 1e-5);
         assert!(f1.full_seq.starts_with("GCTAGGTCTCAAATG"));
-        assert!(r_none.is_some() && r_gg.is_some());
-
-        // Short DNA (< 18 bp) cleanly returns (None, None)
+        assert!(!f1.full_seq.starts_with("GCTAGGTCTCAAATGATG"));
+        // Simulate BsaI cut GGTCTC(1/5) on forward primer: `GCTAGGTCTCA | AATG...`
+        let bsa_pos_f = f1.full_seq.find("GGTCTC").expect("fwd BsaI");
+        let fwd_sticky = &f1.full_seq[bsa_pos_f + 7..bsa_pos_f + 11];
+        assert_eq!(fwd_sticky, "AATG");
+        assert!(f1.full_seq[bsa_pos_f + 8..].starts_with("ATGCAG"));
+        // Simulate BsaI cut GGTCTC(1/5) on reverse primer: `GCTAGGTCTCA | AAGC <revcomp>`
+        let bsa_pos_r = r1.full_seq.find("GGTCTC").expect("rev BsaI");
+        let rev_sticky_bottom = &r1.full_seq[bsa_pos_r + 7..bsa_pos_r + 11];
+        assert_eq!(rev_sticky_bottom, "AAGC");
         assert_eq!(
-            design_cloning_primers("ATGGCTAAATAA", PrimerOverhangPreset::None, None, None)
-                .expect("short"),
-            (None, None)
+            String::from_utf8(reverse_complement_bytes(rev_sticky_bottom.as_bytes())).expect("rc"),
+            "GCTT"
         );
+        assert_ne!(
+            rev_sticky_bottom.as_bytes(),
+            reverse_complement_bytes(rev_sticky_bottom.as_bytes()).as_slice(),
+            "MoClo reverse sticky end must be non-palindromic"
+        );
+        // Non-ATG CDS gets full `GCTACGTCTCAAATG` overhang
+        let non_atg_cds = "GTGCAGATCTTCGTGAAGACCCTGACCGGCAAGACCATCACCCTGGAAGTGGAGCCGAGCGATACC";
+        let (f_non_atg, _) = design_cloning_primers(
+            non_atg_cds,
+            PrimerOverhangPreset::GoldenGateBsmBI,
+            None,
+            None,
+        )
+        .expect("bsmbi");
+        assert!(
+            f_non_atg
+                .expect("fwd")
+                .full_seq
+                .starts_with("GCTACGTCTCAAATGGTG")
+        );
+        assert!(r_none.is_some());
+    }
+
+    #[test]
+    fn test_r1_review_regressions_repeats_cai_alignment_and_export_sanitization() {
+        // 1. Direct repeats whose 20-bit keys sort inversely to pos2 must ALL be detected
+        // Key `AAAAAAAAAA` (0x00000) repeats near 3' end; key `TTTTTTTTTT` (0xFFFFF) repeats earlier!
+        let multi_rep = concat!(
+            "ATG",
+            "TTTTTTTTTT",
+            "CGA",
+            "TTTTTTTTTT",
+            "CCG",
+            "AAAAAAAAAA",
+            "GCT",
+            "AAAAAAAAAA",
+            "TAA"
+        );
+        let qc = evaluate_dna_qc(
+            multi_rep.as_bytes(),
+            DnaCodonHost::EColiK12,
+            DnaTranslTable::Bacterial11,
+            &[],
+        );
+        assert!(
+            qc.direct_repeat_hits >= 2,
+            "Both inverse-key-order direct repeats must be detected: {qc:?}"
+        );
+        assert!(!qc.twist_idt_ready);
+
+        // 2. Ambiguous codon 0 (`NNN`) must NOT shift codon 1 (`GTG`) into Met1 exclusion!
+        let nnn_gtg = "NNNGTGGCT";
+        let cai_nnn_gtg =
+            compute_cai_dna_str(nnn_gtg, DnaCodonHost::EColiK12, DnaTranslTable::Bacterial11);
+        let cai_gtg_only =
+            compute_cai_dna_str("GTGGCT", DnaCodonHost::EColiK12, DnaTranslTable::Standard1);
+        assert!(
+            (cai_nnn_gtg - cai_gtg_only).abs() < 1e-4,
+            "Codon-0 NNN must not shift codon-1 GTG into Met1 exclusion: {cai_nnn_gtg} vs {cai_gtg_only}"
+        );
+
+        // 3. Export CSV escapes formula-prefixed DNA and GenBank strips quotes/non-ASCII from translation
+        let rec = DnaExportRecord {
+            name: "=CMD()",
+            dna: "=HYPERLINK(\"x\")",
+            protein_translation: "MK\"α\nVL",
+            host: DnaCodonHost::EColiK12,
+            transl_table: DnaTranslTable::Bacterial11,
+            cai: 0.9,
+            gc_pct: 50.0,
+            synthesis_ready: false,
+            features: &[],
+        };
+        let csv = format_dna_twist_idt_csv(core::slice::from_ref(&rec));
+        assert!(csv.contains("'=CMD()"));
+        assert!(csv.contains("'=HYPERLINK("));
+        let gb = format_dna_genbank(&rec);
+        assert!(gb.contains("/translation=\"MKVL\""));
     }
 
     #[test]

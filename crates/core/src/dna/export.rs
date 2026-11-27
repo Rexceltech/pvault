@@ -159,7 +159,10 @@ pub fn format_dna_genbank(rec: &DnaExportRecord<'_>) -> String {
             rec.transl_table.ncbi_id()
         );
         if !rec.protein_translation.is_empty() {
-            write_wrapped_gb_qualifier(&mut out, "translation", rec.protein_translation);
+            let safe_prot = sanitize_gb_translation(rec.protein_translation);
+            if !safe_prot.is_empty() {
+                write_wrapped_gb_qualifier(&mut out, "translation", &safe_prot);
+            }
         }
     }
 
@@ -206,7 +209,7 @@ pub fn format_dna_twist_idt_csv(records: &[DnaExportRecord<'_>]) -> String {
             out,
             "{},{},{},{},{:.3},{:.1},{}",
             escape_csv_cell_safe(rec.name),
-            rec.dna,
+            escape_csv_cell_safe(rec.dna),
             rec.dna.len(),
             escape_csv_cell_safe(rec.host.as_str()),
             rec.cai,
@@ -226,27 +229,31 @@ fn sanitize_feature_key(raw: &str) -> &str {
     }
 }
 
+fn sanitize_gb_translation(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| c.is_ascii_graphic() && c != '"')
+        .collect()
+}
+
 fn write_wrapped_gb_qualifier(out: &mut String, key: &str, value: &str) {
     let prefix = format!("                     /{key}=\"");
     let first_room = 80usize.saturating_sub(prefix.len());
-    let bytes = value.as_bytes();
-    if bytes.len() <= first_room.saturating_sub(1) {
+    let chars: Vec<char> = value.chars().collect();
+    if chars.len() <= first_room.saturating_sub(1) {
         let _ = writeln!(out, "{prefix}{value}\"");
         return;
     }
-    let split = first_room.min(bytes.len());
-    if let Ok(head) = core::str::from_utf8(&bytes[..split]) {
-        let _ = writeln!(out, "{prefix}{head}");
-    }
+    let split = first_room.min(chars.len());
+    let head: String = chars[..split].iter().collect();
+    let _ = writeln!(out, "{prefix}{head}");
     let mut offset = split;
-    while offset < bytes.len() {
-        let end = (offset + 58).min(bytes.len());
-        if let Ok(chunk) = core::str::from_utf8(&bytes[offset..end]) {
-            if end == bytes.len() {
-                let _ = writeln!(out, "                     {chunk}\"");
-            } else {
-                let _ = writeln!(out, "                     {chunk}");
-            }
+    while offset < chars.len() {
+        let end = (offset + 58).min(chars.len());
+        let chunk: String = chars[offset..end].iter().collect();
+        if end == chars.len() {
+            let _ = writeln!(out, "                     {chunk}\"");
+        } else {
+            let _ = writeln!(out, "                     {chunk}");
         }
         offset = end;
     }

@@ -474,10 +474,13 @@ pub fn compute_cai_dna_str(dna: &str, host: DnaCodonHost, transl_table: DnaTrans
     for i in 0..n_codons {
         if let Some(c) = encode_codon(bytes[i * 3], bytes[i * 3 + 1], bytes[i * 3 + 2]) {
             codons.push(c);
+        } else {
+            // Keep reading-frame indices aligned so `codons[0]` strictly tracks codon 0.
+            codons.push(0xFFu8);
         }
     }
     let first_is_met = codons
         .first()
-        .is_some_and(|&c| transl_table.is_start_codon(c));
+        .is_some_and(|&c| c < 64 && transl_table.is_start_codon(c));
     compute_cai_from_codons(&codons, host, first_is_met)
 }
