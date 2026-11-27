@@ -198,10 +198,14 @@ impl IsoelectricBufferAuditDto {
     }
 
     /// Evaluates the 1D Bjellqvist (binary Cys-masked) precipitation predicate at grid index `m`
-    /// (`pH 6.00..=8.50`, `step = 0.05 pH`).
+    /// (`pH 6.00..=8.50`, `step = 0.05 pH`). At `m == PH_GRID_IDX_HEPES_74` (`pH 7.40`), delegates
+    /// to exact Henderson-Hasselbalch [`Self::crashes_1d_at_ph74`].
     #[inline]
     #[must_use]
     pub fn crashes_1d_at_grid(&self, m: usize) -> bool {
+        if m == PH_GRID_IDX_HEPES_74 {
+            return self.crashes_1d_at_ph74();
+        }
         let Some(ref curve) = self.charge_curve_ph55_95 else {
             return false;
         };
@@ -221,21 +225,34 @@ impl IsoelectricBufferAuditDto {
         self.crashes_1d_at_grid(m)
     }
 
-    /// Returns the interpolated net charge at grid index `m`.
+    /// Returns the net charge at grid index `m` (exact Henderson-Hasselbalch `net_charge_ph74` at
+    /// `m == PH_GRID_IDX_HEPES_74`, piecewise-linear knot interpolation elsewhere).
     #[inline]
     #[must_use]
     pub fn active_charge_at_grid_f64(&self, m: usize) -> f64 {
+        if m == PH_GRID_IDX_HEPES_74 {
+            return if self.is_empty_slice() {
+                0.0
+            } else {
+                f64::from(self.net_charge_ph74)
+            };
+        }
         self.charge_curve_ph55_95
             .as_ref()
             .map_or(0.0, |curve| interpolate_charge_curve_at_grid(curve, m))
     }
 
-    /// Returns `true` when the polypeptide falls inside the pH 7.40 precipitation zone
-    /// ($|\text{pI} - 7.40| \le 0.50$ or $|\hat{Z}(7.40)| < 1.50$).
+    /// Returns `true` when the polypeptide falls inside the physiological `pH 7.40` precipitation zone
+    /// using exact Henderson-Hasselbalch `(active_pi, net_charge_ph74)` via [`classify_buffer_zone_ph74`]
+    /// ($|7.40 - \text{pI}| \le 0.50$ or $|Z(7.40)| < 1.50$, failing closed on non-finite values;
+    /// returns `false` on empty/degenerate slices).
     #[inline]
     #[must_use]
     pub fn crashes_1d_at_ph74(&self) -> bool {
-        self.crashes_1d_at_grid(PH_GRID_IDX_HEPES_74)
+        if self.is_empty_slice() {
+            return false;
+        }
+        self.buffer_zone_verdict() != BufferZoneVerdict::Safe
     }
 
     /// Returns the canonical 3-way [`BufferZoneVerdict`] at physiological `pH 7.40` from
@@ -248,7 +265,8 @@ impl IsoelectricBufferAuditDto {
 
     /// Classifies single-chain pH 7.40 colloidal buffer risk under the conservative DLVO
     /// small-protein policy (`INV-W1B-BUFFER-ORTHOLOG-8`):
-    /// - Inside `|7.40 - pI| <= 0.50`: ALWAYS [`Ph74BufferRiskTier::IsoelectricCrashWarning`].
+    /// - Inside `|7.40 - pI| <= 0.50` or non-finite `(active_pi, net_charge_ph74)`: ALWAYS
+    ///   [`Ph74BufferRiskTier::IsoelectricCrashWarning`] via [`Self::buffer_zone_verdict`].
     /// - Outside `|7.40 - pI| > 0.50` with `|Z(7.40)| < 1.50`: downgrades to
     ///   [`Ph74BufferRiskTier::LowChargeHydrophilicInfo`] iff `protein_sol_score >= 0.55` and
     ///   `gravy < -0.20` (both finite); otherwise stays [`Ph74BufferRiskTier::IsoelectricCrashWarning`].
@@ -262,9 +280,7 @@ impl IsoelectricBufferAuditDto {
         if !self.in_precipitation_zone {
             return Ph74BufferRiskTier::Safe;
         }
-        if !self.active_pi.is_finite()
-            || (7.40_f64 - f64::from(self.active_pi)).abs() <= ISOELECTRIC_CRASH_PI_MARGIN
-        {
+        if self.buffer_zone_verdict() == BufferZoneVerdict::IsoelectricCrash {
             return Ph74BufferRiskTier::IsoelectricCrashWarning;
         }
         let hydrophilic_soluble = protein_sol_score
@@ -376,11 +392,22 @@ pub fn evaluate_isoelectric_buffer_audit_with_masked_cys(
         0.0
     } else {
         let mid = mature_residues.len() / 2;
-        let z_n = AaComposition::from_residues(&mature_residues[..mid])
-            .net_charge_ph74_with_termini(true, false);
-        let z_c = AaComposition::from_residues(&mature_residues[mid..])
-            .net_charge_ph74_with_termini(false, true);
-        round_2dp((z_n - z_c).abs())
+        let n_comp = AaComposition::from_residues(&mature_residues[..mid]);
+        let c_comp = AaComposition::from_residues(&mature_residues[mid..]);
+        let n_cys = u32::from(n_comp.cys_count());
+        let c_cys = u32::from(c_comp.cys_count());
+        let total_cys = n_cys + c_cys;
+        let mask_frac = if total_cys > 0 && clamped_masked > 0 {
+            f64::from(clamped_masked) / f64::from(total_cys)
+        } else {
+            0.0
+        };
+        let cys_q74 = f64::from(crate::biophysics::Q74_CYS);
+        let z_n = f64::from(n_comp.net_charge_ph74_with_termini(true, false))
+            - mask_frac * f64::from(n_cys) * cys_q74;
+        let z_c = f64::from(c_comp.net_charge_ph74_with_termini(false, true))
+            - mask_frac * f64::from(c_cys) * cys_q74;
+        round_2dp((z_n - z_c).abs() as f32)
     };
 
     let mut dto = IsoelectricBufferAuditDto {
@@ -521,8 +548,17 @@ fn evaluate_ph_grid_point(
             continue;
         }
         any_non_empty = true;
-        let margin = (ph - f64::from(audit.active_pi)).abs();
-        let abs_z = interpolate_charge_curve_at_grid(curve, m).abs();
+        let (margin, abs_z) = if m == PH_GRID_IDX_HEPES_74 {
+            (
+                f64::from((PH74_REFERENCE_F32 - audit.active_pi).abs()),
+                f64::from(audit.net_charge_ph74).abs(),
+            )
+        } else {
+            (
+                (ph - f64::from(audit.active_pi)).abs(),
+                interpolate_charge_curve_at_grid(curve, m).abs(),
+            )
+        };
         if audit.crashes_at_grid(m) {
             crashed += 1;
         }
@@ -807,6 +843,116 @@ mod buffer_zone_verdict_tests {
         assert_eq!(
             dto_crash.buffer_zone_verdict(),
             BufferZoneVerdict::IsoelectricCrash
+        );
+    }
+
+    #[test]
+    fn exact_ph74_verdict_symmetry_fail_closed_and_cys_masked_dipole_conservation() {
+        // 1. Exact Henderson-Hasselbalch net_charge_ph74 takes precedence over piecewise-linear
+        // interpolation at m == PH_GRID_IDX_HEPES_74: construct a synthetic audit where the
+        // 7.25/7.50 curve knots interpolate to -1.55 (safe), while exact net_charge_ph74 = -1.45 (crash).
+        let mut curve = [-2.5_f32; 17];
+        curve[7] = -1.52; // pH 7.25
+        curve[8] = -1.57; // pH 7.50 -> linear interp at 7.40 is -1.55 (|Z| >= 1.50)
+        let dto_exact_crash = IsoelectricBufferAuditDto {
+            in_precipitation_zone: true,
+            active_pi: 5.50,
+            net_charge_ph74: -1.45,
+            charge_curve_ph55_95: Some(curve),
+            ..IsoelectricBufferAuditDto::default()
+        };
+        assert!(dto_exact_crash.crashes_1d_at_ph74());
+        assert!(dto_exact_crash.crashes_at_grid(PH_GRID_IDX_HEPES_74));
+        assert!(
+            (dto_exact_crash.active_charge_at_grid_f64(PH_GRID_IDX_HEPES_74)
+                - f64::from(-1.45_f32))
+            .abs()
+                < 1e-6
+        );
+
+        // 2. Symmetric f32-precision boundary at active_pi == 7.90_f32 (|Z| >= 1.50) and non-finite
+        // net_charge_ph74 MUST NEVER downgrade to LowChargeHydrophilicInfo in classify_ph74_buffer_risk.
+        let dto_pi_790 = IsoelectricBufferAuditDto {
+            in_precipitation_zone: true,
+            active_pi: 7.90_f32,
+            net_charge_ph74: 3.00_f32,
+            charge_curve_ph55_95: Some([3.0_f32; 17]),
+            ..IsoelectricBufferAuditDto::default()
+        };
+        assert!(dto_pi_790.crashes_1d_at_ph74());
+        assert_eq!(
+            dto_pi_790.classify_ph74_buffer_risk(Some(0.75), -0.50),
+            Ph74BufferRiskTier::IsoelectricCrashWarning
+        );
+        let sub_790 = [ComplexSubunitTitrationInput::from_buffer_audit(
+            1, dto_pi_790,
+        )];
+        let (crashed_790, margin_790, abs_z_790) =
+            evaluate_ph_grid_point(&sub_790, PH_GRID_IDX_HEPES_74);
+        assert_eq!(crashed_790, 1);
+        assert!(
+            margin_790 <= ISOELECTRIC_CRASH_PI_MARGIN,
+            "margin at active_pi=7.90_f32 must be <= 0.50, got {margin_790}"
+        );
+        assert!((abs_z_790 - 3.0).abs() < 1e-6);
+
+        let dto_nan_z = IsoelectricBufferAuditDto {
+            in_precipitation_zone: true,
+            active_pi: 8.75_f32,
+            net_charge_ph74: f32::NAN,
+            charge_curve_ph55_95: Some([3.0_f32; 17]),
+            ..IsoelectricBufferAuditDto::default()
+        };
+        assert!(dto_nan_z.crashes_1d_at_ph74());
+        assert_eq!(
+            dto_nan_z.classify_ph74_buffer_risk(Some(0.75), -0.50),
+            Ph74BufferRiskTier::IsoelectricCrashWarning
+        );
+
+        // 3. Cys-masked n_to_c_charge_dipole_1d shifts when asymmetric Cys are masked and conserves
+        // total masked charge (`z_n_masked + z_c_masked == Z_total_masked`).
+        let seq: Vec<Residue> = b"CCCCCCCCCCCCCCCCCCCCAAAAAAAAAAAAAAAAAAAA"
+            .iter()
+            .filter_map(|&b| Residue::from_ascii(b))
+            .collect();
+        let unmasked = evaluate_isoelectric_buffer_audit_with_masked_cys(&seq, 0);
+        let fully_masked = evaluate_isoelectric_buffer_audit_with_masked_cys(&seq, 20);
+        assert_eq!(fully_masked.non_titratable_cys_masked, 20);
+        assert!(
+            (fully_masked.n_to_c_charge_dipole_1d - unmasked.n_to_c_charge_dipole_1d).abs() > 0.25,
+            "masking 20 N-half Cys must shift n_to_c_charge_dipole_1d (unmasked={}, masked={})",
+            unmasked.n_to_c_charge_dipole_1d,
+            fully_masked.n_to_c_charge_dipole_1d
+        );
+        // When all 20 Cys are masked, sidechain charge is 0 on both halves, leaving only backbone
+        // termini: |Q74_N_TERM - Q74_C_TERM| = |0.5573 - (-0.9999)| = 1.56.
+        let expected_masked_dipole =
+            round_2dp((crate::biophysics::Q74_N_TERM - crate::biophysics::Q74_C_TERM).abs());
+        assert_eq!(fully_masked.n_to_c_charge_dipole_1d, expected_masked_dipole);
+
+        // Verify exact charge conservation on a partial mask (`masked = 10` of `20` Cys):
+        let mid = seq.len() / 2;
+        let n_comp = AaComposition::from_residues(&seq[..mid]);
+        let c_comp = AaComposition::from_residues(&seq[mid..]);
+        let half_masked = evaluate_isoelectric_buffer_audit_with_masked_cys(&seq, 10);
+        let z_n_m = f64::from(n_comp.net_charge_ph74_with_termini(true, false))
+            - 0.5 * f64::from(n_comp.cys_count()) * f64::from(crate::biophysics::Q74_CYS);
+        let z_c_m = f64::from(c_comp.net_charge_ph74_with_termini(false, true))
+            - 0.5 * f64::from(c_comp.cys_count()) * f64::from(crate::biophysics::Q74_CYS);
+        let (full_comp_m, _) = AaComposition::from_residues(&seq).without_titratable_cys(10);
+        assert!(
+            ((z_n_m + z_c_m) - full_comp_m.net_charge_at_ph_f64(7.40)).abs() < 1e-4,
+            "Cys-masked half charges must conserve exact total masked charge"
+        );
+        let expected_half_dipole = ((z_n_m - z_c_m).abs() * 100.0).round() / 100.0;
+        assert!(
+            (f64::from(half_masked.n_to_c_charge_dipole_1d) - expected_half_dipole).abs() < 1e-4,
+            "half-masked dipole {} != expected {expected_half_dipole}",
+            half_masked.n_to_c_charge_dipole_1d
+        );
+        assert_eq!(
+            half_masked.in_precipitation_zone,
+            half_masked.crashes_1d_at_ph74()
         );
     }
 }

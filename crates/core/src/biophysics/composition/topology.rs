@@ -7,7 +7,7 @@
 //!   (Hessa et al., 2007 *Nature* 450:1026-1030, $L \in \{19..=23\}$, primary initiation at
 //!   $\le 0.00\text{ kcal/mol}$ and Fig. 4 cooperative multi-pass bound $\le +2.00\text{ kcal/mol}$).
 //!   Covers Sec61-inserted $\alpha$-helical TM domains only (excludes outer-membrane $\beta$-barrel OMPs).
-//! - 28-aa Lupas `COILS` (`MTIDK`) heptads and 20-aa Wootton-Federhen `SEG20` IDR tracts.
+//! - Delorenzi & Speed (2002) `MARCOIL-64` MRF-HMM coiled coils and 20-aa Wootton-Federhen `SEG20` IDR tracts.
 
 use super::super::{KYTE_DOOLITTLE_TENTHS_32, Residue};
 use super::terminal::{unpack_tail_w40, visit_packed_5bit_codes};
@@ -72,25 +72,6 @@ pub const fn min_seq_len_for_coiled_coils(count: u8) -> u16 {
         min_span.saturating_add(((count - 1) as u16).saturating_mul(step))
     }
 }
-
-/// Exact Lupas (1996) *Methods Enzymol.* 266:513–525 `MTIDK` 2.5x core-weighted Q8 log-sum threshold
-/// (`round(40 * 256 * ln(1.41791)) = 3576`) corresponding to Gaussian posterior $P = 0.50$ on a 28-residue window.
-pub const COILED_COIL_28_WEIGHTED_Q8_THRESHOLD: i32 = 3576;
-
-/// Exact Lupas (1996) `MTIDK` unweighted Q8 log-sum threshold (`round(28 * 256 * ln(1.36882)) = 2250`)
-/// corresponding to Gaussian posterior $P = 0.50$ on a 28-residue window.
-pub const COILED_COIL_28_UNWEIGHTED_Q8_THRESHOLD: i32 = 2250;
-
-/// Exact Lupas (1996) `MTIDK` 2.5x core-weighted Q8 log-sum threshold (`round(30 * 256 * ln(1.5744)) = 3486`)
-/// corresponding to high-specificity Gaussian posterior $P = 0.90$ on a 21-residue (`3`-heptad) window.
-pub const COILED_COIL_21_WEIGHTED_Q8_THRESHOLD: i32 = 3486;
-
-/// Exact Lupas (1996) `MTIDK` unweighted Q8 log-sum threshold (`round(21 * 256 * ln(1.4896)) = 2142`)
-/// corresponding to high-specificity Gaussian posterior $P = 0.90$ on a 21-residue (`3`-heptad) window.
-pub const COILED_COIL_21_UNWEIGHTED_Q8_THRESHOLD: i32 = 2142;
-
-/// Q8 heptad-stutter phase-switch hysteresis margin (`240` Q8 units $\approx +0.94$ log-odds over 40 weighted slots).
-pub const COILED_COIL_STUTTER_HYSTERESIS_Q8: i32 = 240;
 
 /// Canonical 20-residue sliding window width for Wootton-Federhen `SEG` low-complexity / IDR detection.
 pub const SEG_IDR_WINDOW: usize = 20;
@@ -189,7 +170,7 @@ pub struct ConstructTopologyMetrics {
     pub signal_peptide_end: u16,
     /// Exact non-overlapping Hessa et al. (2007) $\alpha$-helical TM segment count on the mature chain.
     pub tm_helices: u8,
-    /// Exact non-overlapping 28-residue Lupas `COILS` (`MTIDK`) coiled-coil segment count (`0..=255`).
+    /// Exact non-overlapping `MARCOIL-64` MRF-HMM coiled-coil segment count (`0..=255`).
     pub coiled_coils: u8,
     /// Exact residue length (`0..=65535`) of the longest contiguous Wootton-Federhen `SEG` 20-aa disordered region.
     pub longest_idr: u16,
@@ -1477,83 +1458,8 @@ pub fn count_tm_helices_19_packed_with_sp_hint(
 }
 
 // ---------------------------------------------------------------------------
-// Lupas (1996) MTIDK Dual-Window Coiled-Coil & SEG20 Kernels
+// MARCOIL-64 MRF-HMM Coiled-Coil & SEG20 Kernels
 // ---------------------------------------------------------------------------
-
-/// Published Lupas (1996) *Methods Enzymol.* 266:513–525 `MTIDK` (`new.mat`) `2.5x` core-weighted
-/// Q8 log-propensity table (`round(256 * w * ln(max(M, 0.002)))`, `w = 2.5` at `a`/`d`, `1.0` at
-/// `b,c,e,f,g`, `[a, b, c, d, e, f, g, 0]` per 5-bit residue code `0..32`, `INV-CC-LUPAS96-CORE-BALANCE-1`).
-pub const LUPAS_MTIDK_WEIGHTED_Q8_32: [[i16; 8]; 32] = [
-    [159, 79, 19, 510, -183, 60, -26, 0],                // A (0)
-    [-55, -1591, -244, -525, -507, -215, -650, 0],       // C (1)
-    [-1720, 190, 128, -1090, -105, 117, 86, 0],          // D (2)
-    [-812, 310, 281, -152, 405, 258, 343, 0],            // E (3)
-    [-457, -663, -240, -287, -532, -643, -837, 0],       // F (4)
-    [-1585, -394, -215, -1407, -481, -257, -532, 0],     // G (5)
-    [-338, -112, -138, -110, -302, -126, -237, 0],       // H (6)
-    [562, -344, -272, -46, -233, -210, -318, 0],         // I (7)
-    [134, 201, 153, -315, 189, 134, 181, 0],             // K (8)
-    [703, -336, -257, 863, -172, -170, -148, 0],         // L (9)
-    [493, -129, -209, 234, -128, -200, -144, 0],         // M (10)
-    [133, 133, 197, -1040, 129, 227, 186, 0],            // N (11)
-    [-3534, -570, -1028, -3274, -1179, -1413, -1270, 0], // P (12)
-    [-747, 212, 217, -134, 244, 197, 243, 0],            // Q (13)
-    [9, 100, 146, -1390, 131, 178, 157, 0],              // R (14)
-    [-706, -73, -19, -549, -79, -57, -168, 0],           // S (15)
-    [-1040, -156, -111, -247, -26, -113, -55, 0],        // T (16)
-    [270, -188, -269, -77, -320, -269, -260, 0],         // V (17)
-    [-1740, -704, -700, -187, -1310, -554, -1093, 0],    // W (18)
-    [177, -704, -643, 270, -407, -547, -600, 0],         // Y (19)
-    [-444, -177, -177, -444, -177, -177, -177, 0],       // B (20)
-    [-444, -177, -177, -444, -177, -177, -177, 0],       // Z (21)
-    [-444, -177, -177, -444, -177, -177, -177, 0],       // J (22)
-    [-444, -177, -177, -444, -177, -177, -177, 0],       // U (23)
-    [-444, -177, -177, -444, -177, -177, -177, 0],       // O (24)
-    [-444, -177, -177, -444, -177, -177, -177, 0],       // X (25)
-    [-444, -177, -177, -444, -177, -177, -177, 0],       // 26
-    [-444, -177, -177, -444, -177, -177, -177, 0],       // 27
-    [-444, -177, -177, -444, -177, -177, -177, 0],       // 28
-    [-444, -177, -177, -444, -177, -177, -177, 0],       // 29
-    [-444, -177, -177, -444, -177, -177, -177, 0],       // 30
-    [-444, -177, -177, -444, -177, -177, -177, 0],       // 31
-];
-
-/// Published Lupas (1996) `MTIDK` unweighted Q8 log-propensity table (`round(256 * ln(max(M, 0.002)))`,
-/// `[a, b, c, d, e, f, g, 0]` per 5-bit residue code `0..32`).
-pub const LUPAS_MTIDK_UNWEIGHTED_Q8_32: [[i16; 8]; 32] = [
-    [64, 79, 19, 204, -183, 60, -26, 0],                 // A (0)
-    [-22, -1591, -244, -210, -507, -215, -650, 0],       // C (1)
-    [-688, 190, 128, -436, -105, 117, 86, 0],            // D (2)
-    [-325, 310, 281, -61, 405, 258, 343, 0],             // E (3)
-    [-183, -663, -240, -115, -532, -643, -837, 0],       // F (4)
-    [-634, -394, -215, -563, -481, -257, -532, 0],       // G (5)
-    [-135, -112, -138, -44, -302, -126, -237, 0],        // H (6)
-    [225, -344, -272, -18, -233, -210, -318, 0],         // I (7)
-    [54, 201, 153, -126, 189, 134, 181, 0],              // K (8)
-    [281, -336, -257, 345, -172, -170, -148, 0],         // L (9)
-    [197, -129, -209, 94, -128, -200, -144, 0],          // M (10)
-    [53, 133, 197, -416, 129, 227, 186, 0],              // N (11)
-    [-1413, -570, -1028, -1310, -1179, -1413, -1270, 0], // P (12)
-    [-299, 212, 217, -54, 244, 197, 243, 0],             // Q (13)
-    [4, 100, 146, -556, 131, 178, 157, 0],               // R (14)
-    [-282, -73, -19, -220, -79, -57, -168, 0],           // S (15)
-    [-416, -156, -111, -99, -26, -113, -55, 0],          // T (16)
-    [108, -188, -269, -31, -320, -269, -260, 0],         // V (17)
-    [-696, -704, -700, -75, -1310, -554, -1093, 0],      // W (18)
-    [71, -704, -643, 108, -407, -547, -600, 0],          // Y (19)
-    [-177, -177, -177, -177, -177, -177, -177, 0],       // B (20)
-    [-177, -177, -177, -177, -177, -177, -177, 0],       // Z (21)
-    [-177, -177, -177, -177, -177, -177, -177, 0],       // J (22)
-    [-177, -177, -177, -177, -177, -177, -177, 0],       // U (23)
-    [-177, -177, -177, -177, -177, -177, -177, 0],       // O (24)
-    [-177, -177, -177, -177, -177, -177, -177, 0],       // X (25)
-    [-177, -177, -177, -177, -177, -177, -177, 0],       // 26
-    [-177, -177, -177, -177, -177, -177, -177, 0],       // 27
-    [-177, -177, -177, -177, -177, -177, -177, 0],       // 28
-    [-177, -177, -177, -177, -177, -177, -177, 0],       // 29
-    [-177, -177, -177, -177, -177, -177, -177, 0],       // 30
-    [-177, -177, -177, -177, -177, -177, -177, 0],       // 31
-];
 
 /// Counts non-overlapping Delorenzi & Speed (2002) `MARCOIL` 64-state windowless HMM coiled-coil
 /// segments across `residues` in $O(L)$ with zero-FN partition-function pre-gating

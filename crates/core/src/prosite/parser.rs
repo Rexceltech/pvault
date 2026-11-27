@@ -30,13 +30,13 @@ pub(super) fn detect_motif_dialect(pattern: &str) -> MotifSyntaxDialect {
     MotifSyntaxDialect::Prosite
 }
 
-/// Alphabet mode separating 1D amino-acid IUPAC/PROSITE semantics from concrete Foldseek 20-state `3Di` (`A..=T`).
+/// Alphabet mode separating 1D amino-acid IUPAC/PROSITE semantics from concrete Foldseek 20-state `3Di` (`ACDEFGHIKLMNPQRSTVWY`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(super) enum MotifAlphabetMode {
     /// Standard 1D amino-acid alphabet (`Residue::from_ascii`, IUPAC `B/Z/J` class expansion).
     AminoAcid1D = 1,
-    /// Concrete Foldseek 20-state 3Di alphabet (`A..=T` strictly, zero 1D IUPAC expansion).
+    /// Concrete Foldseek 20-state 3Di alphabet (`ACDEFGHIKLMNPQRSTVWY` strictly, zero 1D IUPAC expansion).
     Structural3Di = 2,
 }
 
@@ -796,15 +796,21 @@ fn window19_guarantees_hessa_tm(win: &[Option<u32>]) -> bool {
             return false;
         }
         let lut_k = &HESSA_DG_MCAL[0][k];
+        let x_dg = i32::from(lut_k[25]);
         let mut dg_lo = i32::MAX;
         let mut dg_hi = i32::MIN;
         let mut m = mask;
         while m != 0 {
             let idx = m.trailing_zeros() as usize;
             m &= m - 1;
-            let v = i32::from(lut_k[idx]);
-            dg_lo = dg_lo.min(v);
-            dg_hi = dg_hi.max(v);
+            // Non-canonical residues (`idx >= 20`, including `U` and `J`) do not contribute to
+            // canonical-only Hessa Shannon entropy applicability gating and used `X` (`lut_k[25]`)
+            // in legacy on-disk `.pvault` files; bound `dg_hi` conservatively by `max(lut_k[idx], x_dg)`
+            // to preserve zero-FN pruning across both live chains and legacy vaults.
+            let raw = i32::from(lut_k[idx]);
+            let v_hi = if idx >= 20 { raw.max(x_dg) } else { raw };
+            dg_lo = dg_lo.min(raw);
+            dg_hi = dg_hi.max(v_hi);
         }
         sum_dg += dg_hi;
         #[expect(
@@ -1260,16 +1266,21 @@ pub(super) fn branch_terminal_lower_bounds(
     for w_eff in w_eff_min..=w_eff_max {
         let mut max_offset = 0usize;
         let mut mandatory_in_win = 0usize;
+        let mut mandatory_canon_in_win = 0usize;
         let mut kd_sum_tenths = 0i32;
         let mut sc_charge_sum = 0.0_f32;
 
         let mut accumulate = |tok: &ParsedMotifToken| {
             let (tok_kd, tok_q74) = token_min_kd_and_charge(&tok.allowed);
+            let is_canon_only = is_canonical_only_class(&tok.allowed);
             for r in 0..tok.quantifier.min_usize() {
                 if max_offset + r < w_eff {
                     mandatory_in_win += 1;
-                    kd_sum_tenths += i32::from(tok_kd);
                     sc_charge_sum += tok_q74;
+                    if is_canon_only {
+                        mandatory_canon_in_win += 1;
+                        kd_sum_tenths += i32::from(tok_kd);
+                    }
                 }
             }
             max_offset = max_offset.saturating_add(tok.quantifier.max_usize());
@@ -1288,18 +1299,24 @@ pub(super) fn branch_terminal_lower_bounds(
             }
         }
 
-        let unconstrained = w_eff.saturating_sub(mandatory_in_win);
+        // INV-3: Terminal GRAVY divides by `canon_count` (excluding B/Z/J/U/O/X). Because
+        // `(S_m - 45*k) / (c_m + k)` is monotonically non-increasing in `k >= 0` for all
+        // `S_m >= -45 * c_m` (and `0.0 >= -4.5` when `canon_count == 0`), treating every slot
+        // outside canonical-only mandatory tokens as worst-case `-45` (`Arg`) yields a provably
+        // sound zero-FN lower bound.
+        let unconstrained_gravy = w_eff.saturating_sub(mandatory_canon_in_win);
+        let unconstrained_charge = w_eff.saturating_sub(mandatory_in_win);
         #[expect(
             clippy::cast_possible_truncation,
             clippy::cast_possible_wrap,
             clippy::cast_precision_loss,
-            reason = "w_eff and unconstrained are <= 64, so casts to i32 and f32 are exact"
+            reason = "w_eff and unconstrained counts are <= 64, so casts to i32 and f32 are exact"
         )]
         let (worst_gravy, unc_f32) = {
-            let worst_kd = kd_sum_tenths - 45 * (unconstrained as i32);
+            let worst_kd = kd_sum_tenths - 45 * (unconstrained_gravy as i32);
             (
                 (worst_kd as f32) / ((w_eff * 10) as f32),
-                unconstrained as f32,
+                unconstrained_charge as f32,
             )
         };
         let term_backbone_q = match terminus {
@@ -1443,11 +1460,9 @@ pub(super) fn accumulate_token_composition_bounds(
 
 #[inline]
 pub(super) const fn parse_3di_symbol(b: u8) -> Option<usize> {
-    let upper = b.to_ascii_uppercase();
-    if upper >= b'A' && upper <= b'T' {
-        Some((upper - b'A') as usize)
-    } else {
-        None
+    match State3Di::from_ascii(b) {
+        Some(State3Di::Unknown) | None => None,
+        Some(st) => Some(st.as_usize()),
     }
 }
 
@@ -1475,7 +1490,7 @@ fn parse_3di_bracket_class(
                 .and_then(parse_3di_symbol)
                 .ok_or_else(|| {
                     anyhow::anyhow!(
-                        "Invalid 3Di state '{ch}' in negated bracket '[^...]' (expected A..=T)"
+                        "Invalid 3Di state '{ch}' in negated bracket '[^...]' (expected Foldseek 20-state 3Di alphabet ACDEFGHIKLMNPQRSTVWY; B, J, O, U, Z are invalid)"
                     )
                 })?;
             mask[idx] = false;
@@ -1488,7 +1503,9 @@ fn parse_3di_bracket_class(
                 .ok()
                 .and_then(parse_3di_symbol)
                 .ok_or_else(|| {
-                    anyhow::anyhow!("Invalid 3Di state '{ch}' in bracket '[...]' (expected A..=T)")
+                    anyhow::anyhow!(
+                        "Invalid 3Di state '{ch}' in bracket '[...]' (expected Foldseek 20-state 3Di alphabet ACDEFGHIKLMNPQRSTVWY; B, J, O, U, Z are invalid)"
+                    )
                 })?;
             mask[idx] = true;
         }
@@ -1515,7 +1532,9 @@ fn parse_3di_brace_class(
             .ok()
             .and_then(parse_3di_symbol)
             .ok_or_else(|| {
-                anyhow::anyhow!("Invalid 3Di state '{ch}' in negation '{{...}}' (expected A..=T)")
+                anyhow::anyhow!(
+                    "Invalid 3Di state '{ch}' in negation '{{...}}' (expected Foldseek 20-state 3Di alphabet ACDEFGHIKLMNPQRSTVWY; B, J, O, U, Z are invalid)"
+                )
             })?;
         mask[idx] = false;
     }
@@ -1539,7 +1558,7 @@ fn parse_next_3di_atom(s: &str, start: usize) -> anyhow::Result<([bool; State3Di
         b => {
             let idx = parse_3di_symbol(b).ok_or_else(|| {
                 anyhow::anyhow!(
-                    "Invalid 3Di state '{}' in motif_3di pattern '{s}' (expected A..=T, x, or .)",
+                    "Invalid 3Di state '{}' in motif_3di pattern '{s}' (expected Foldseek 20-state 3Di alphabet ACDEFGHIKLMNPQRSTVWY, x, or .; B, J, O, U, Z are invalid)",
                     first_char_lossy(&s[start..])
                 )
             })?;
@@ -1550,10 +1569,11 @@ fn parse_next_3di_atom(s: &str, start: usize) -> anyhow::Result<([bool; State3Di
     }
 }
 
-/// Tokenizes a single Foldseek 20-state `3Di` branch string (`A..=T` strictly, zero 1D IUPAC
-/// ambiguity expansion) into `Vec<ParsedMotifToken>`. Supports unhyphenated (`DDD`), spaced
-/// (`D - P`), `{n,m}` / `(n,m)` / `?` quantifiers, `[...]` / `[^...]` / `{...}` classes, and
-/// `.` / `x` wildcards while rejecting consecutive hyphens (`D--P`) and terminal anchors.
+/// Tokenizes a single Foldseek 20-state `3Di` branch string (`ACDEFGHIKLMNPQRSTVWY` strictly,
+/// zero 1D IUPAC ambiguity expansion) into `Vec<ParsedMotifToken>`. Supports unhyphenated (`DDD`),
+/// spaced (`D - P`), `{n,m}` / `(n,m)` / `?` quantifiers, `[...]` / `[^...]` / `{...}` classes,
+/// and `.` / `x` wildcards while rejecting consecutive hyphens (`D--P`), non-Foldseek letters
+/// (`B, J, O, U, Z`), and terminal anchors.
 pub(super) fn parse_3di_branch_tokens(branch_str: &str) -> anyhow::Result<Vec<ParsedMotifToken>> {
     let s = branch_str.trim();
     if s.is_empty() {

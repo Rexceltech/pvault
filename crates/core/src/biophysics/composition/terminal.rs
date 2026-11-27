@@ -90,7 +90,7 @@ pub struct PackedSubwindowSlice<'a> {
 #[derive(Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TerminalBiophysMetrics {
     pub gravy: f32,
-    pub net_charge_ph7: f32,
+    pub net_charge_ph74: f32,
 }
 
 impl TerminalBiophysMetrics {
@@ -100,12 +100,12 @@ impl TerminalBiophysMetrics {
     pub const fn metric_value(self, metric: TerminalMetricKind) -> f32 {
         match metric {
             TerminalMetricKind::Gravy => self.gravy,
-            TerminalMetricKind::NetChargePh74 => self.net_charge_ph7,
+            TerminalMetricKind::NetChargePh74 => self.net_charge_ph74,
         }
     }
 }
 
-/// Evaluates exact Kyte-Doolittle `gravy` and physiological `net_charge_ph7` ($\text{pH } 7.4$)
+/// Evaluates exact Kyte-Doolittle `gravy` and physiological `net_charge_ph74` ($\text{pH } 7.4$)
 /// over the N-terminal (`0..W`) or C-terminal (`(L - W)..L`) sub-window of a 5-bit packed sequence
 /// (`W = min(window_len as usize, seq_len)`) using bit-shifted 8-residue SWAR unpacking
 /// (`INV-SWAR-TERMINAL-BIOPHYS-2`), adding `Q74_N_TERM` / `Q74_C_TERM` strictly when the
@@ -134,26 +134,54 @@ pub fn eval_terminal_biophysics_packed(
 const TERMINAL_Q74_SCALE: f64 = 8_388_608.0; // 2^23
 const TERMINAL_KD_BIAS: i32 = 45;
 
+/// Precomputed branchless affine `(1.0 / (10.0 * n), -4.5)` FMA factors for `n in 0..=255`
+/// (`(0.0, 0.0)` at `n == 0`), replacing `canon_count * 45`, `canon_count == 0` branching, and
+/// runtime `divss` on the critical path of [`finalize_terminal_metrics`] with a single `f64::mul_add`.
+const TERMINAL_GRAVY_AFFINE_F64_256: [(f64, f64); 256] = {
+    let mut lut = [(0.0f64, 0.0f64); 256];
+    let mut n = 1usize;
+    while n < 256 {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "n in 1..=255 fits losslessly in IEEE-754 f64"
+        )]
+        let denom = 10.0 * (n as f64);
+        lut[n] = (1.0 / denom, -4.5);
+        n += 1;
+    }
+    lut
+};
+
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
-    reason = "KYTE_DOOLITTLE_TENTHS_32 in -45..=45 gives kd_biased in 0..=90, and Q74_SIDECHAIN_32 in [-0.9997, +0.9999] gives q_biased in 2_652..=16_777_084 (< u32::MAX)"
+    reason = "For canonical codes 0..20, is_canon=1 and KYTE_DOOLITTLE_TENTHS_32 in -45..=45 gives kd_biased in 0..=90 (sum <= 255*90 = 22_950 < 2^16); for non-canonical codes 20..32, is_canon=0 and kd_biased=0; Q74_SIDECHAIN_32 in [-0.9997, +0.9999] gives q_biased in 2_652..=16_777_084 (sum <= 255*16_777_084 < 2^32)"
 )]
 const fn build_terminal_biophys_lut_32() -> [u64; 32] {
     let mut lut = [0u64; 32];
     let mut i = 0;
     while i < 32 {
-        let kd_biased = (KYTE_DOOLITTLE_TENTHS_32[i] as i32 + TERMINAL_KD_BIAS) as u64;
+        let (is_canon, kd_biased) = if i < 20 {
+            (
+                1u64,
+                (KYTE_DOOLITTLE_TENTHS_32[i] as i32 + TERMINAL_KD_BIAS) as u64,
+            )
+        } else {
+            (0u64, 0u64)
+        };
         let q_biased = ((Q74_SIDECHAIN_32[i] + 1.0) as f64 * TERMINAL_Q74_SCALE + 0.5) as u64;
-        lut[i] = (kd_biased << 32) | q_biased;
+        lut[i] = (is_canon << 48) | (kd_biased << 32) | q_biased;
         i += 1;
     }
     lut
 }
 
-/// Combined 64-bit SWAR lookup table packing biased Kyte-Doolittle hydropathy (`kd_tenths + 45` in
-/// bits `32..64`) and Q8.23 fixed-point biased side-chain charge (`round((q74 + 1.0) * 2^23)` in
-/// bits `0..32`) so each residue accumulates both metrics in a single associative `u64` integer add.
+/// Combined 64-bit 3-lane SWAR lookup table packing canonical residue indicator (`1` for `0..20`,
+/// `0` for `20..32` in bits `48..56`), biased Kyte-Doolittle hydropathy (`kd_tenths + 45` for
+/// canonical residues, `0` for non-canonical residues in bits `32..48`), and Q8.23 fixed-point
+/// biased side-chain charge (`round((q74 + 1.0) * 2^23)` in bits `0..32`) so each residue
+/// accumulates canonical count, GRAVY numerator, and pH 7.4 charge in a single associative `u64`
+/// integer add with zero inter-lane carry for all `w_len <= 255`.
 const TERMINAL_BIOPHYS_LUT_32: [u64; 32] = build_terminal_biophys_lut_32();
 
 const fn build_terminal_biophys_pair_lut_1024() -> [u64; 1024] {
@@ -332,28 +360,28 @@ fn finalize_terminal_metrics(
 
     #[expect(
         clippy::cast_possible_truncation,
-        clippy::cast_possible_wrap,
         clippy::cast_precision_loss,
-        reason = "w_len <= 255 (from window_len: u8), so kd_biased_sum <= 255 * 90 = 22_950 fits in i32 and q_biased_sum <= 255 * 16_777_084 = 4_278_156_420 < u32::MAX (4_294_967_295)"
+        reason = "w_len <= 255 (from window_len: u8), so canon_count <= 255 fits in bits 48..56, kd_biased_sum <= 255 * 90 = 22_950 fits in bits 32..48 (u16/u32), q_biased_sum <= 255 * 16_777_084 = 4_278_156_420 < u32::MAX (bits 0..32), and bounded GRAVY/charge fit finite f32"
     )]
-    let (gravy, net_charge_ph7) = {
-        let kd_biased_sum = (acc >> 32) as i32;
-        let kd_sum_tenths = kd_biased_sum - TERMINAL_KD_BIAS * (w_len as i32);
-        let gravy = (kd_sum_tenths as f32) / ((w_len * 10) as f32);
+    let (gravy, net_charge_ph74) = {
+        let canon_count = (acc >> 48) as u8;
+        let kd_biased_sum = ((acc >> 32) & 0xFFFF) as u32;
+        let (inv_denom, offset) = TERMINAL_GRAVY_AFFINE_F64_256[usize::from(canon_count)];
+        let gravy = f64::from(kd_biased_sum).mul_add(inv_denom, offset) as f32;
         let q_biased_sum = (acc & 0xFFFF_FFFF) as u32;
         let sidechain_charge =
             f64::from(q_biased_sum) * (1.0 / TERMINAL_Q74_SCALE) - (w_len as f64);
-        let net_charge_ph7 = (term_charge + sidechain_charge) as f32;
-        (gravy, net_charge_ph7)
+        let net_charge_ph74 = (term_charge + sidechain_charge) as f32;
+        (gravy, net_charge_ph74)
     };
 
     TerminalBiophysMetrics {
         gravy,
-        net_charge_ph7,
+        net_charge_ph74,
     }
 }
 
-/// Evaluates exact Kyte-Doolittle `gravy` and physiological `net_charge_ph7` ($\text{pH } 7.4$)
+/// Evaluates exact Kyte-Doolittle `gravy` and physiological `net_charge_ph74` ($\text{pH } 7.4$)
 /// over the N- or C-terminal sub-window of a 5-bit packed sub-chain slice (`sub`) using
 /// bit-shifted 8-residue SWAR unpacking (`INV-SWAR-TERMINAL-BIOPHYS-2`), gating `Q74_N_TERM` /
 /// `Q74_C_TERM` on `termini`.
@@ -382,7 +410,7 @@ pub fn eval_terminal_biophysics_subwindow(
     finalize_terminal_metrics(acc, w_len, rel_start, sub.slice_len, termini)
 }
 
-/// Evaluates exact Kyte-Doolittle `gravy` and physiological `net_charge_ph7` ($\text{pH } 7.4$)
+/// Evaluates exact Kyte-Doolittle `gravy` and physiological `net_charge_ph74` ($\text{pH } 7.4$)
 /// over the N-terminal (`0..W`) or C-terminal (`(L - W)..L`) sub-window of an unpacked `Residue`
 /// slice (`INV-SWAR-TERMINAL-BIOPHYS-2`), gating `Q74_N_TERM` / `Q74_C_TERM` on `termini`.
 #[inline]

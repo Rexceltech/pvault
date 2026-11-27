@@ -335,7 +335,7 @@ pub fn evaluate_3d_geometry_report_rebased(
     let state3di_prefix_32: String = states_3di
         .iter()
         .take(32)
-        .map(|s| char::from(b'A' + (*s as u8).min(20)))
+        .map(|s| s.to_ascii_char())
         .collect();
 
     let conformation_comparison = evaluate_variant_conformation_comparison(
@@ -836,6 +836,42 @@ mod tests {
             1,
             "Oxidized CXXC (SG={ox_sg:.2} Å) must be detected as a covalent disulfide"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn state3di_prefix_32_emits_canonical_foldseek_and_roundtrips_into_motif_3di()
+    -> anyhow::Result<()> {
+        use pvault_core::prosite::PrositePattern;
+        use pvault_core::types::State3Di;
+
+        // Exercise all 20 canonical Foldseek 3Di states (0..20) + Unknown (20 -> 'X').
+        let mut states_3di: Vec<State3Di> = (0..20u8)
+            .map(|i| State3Di::from_u8(i).expect("valid concrete state"))
+            .collect();
+        states_3di.push(State3Di::Unknown);
+        let seq = vec![Residue::A; states_3di.len()];
+        let atoms = synthesize_ideal_backbone(&seq, &[(-1.0, -0.8, core::f32::consts::PI); 21]);
+        let state0 = AnchoredTorsionFrame::from_cartesian(&seq, &atoms, None)?;
+        let ensemble = StoredEnsemble3D {
+            state0,
+            variant_deltas: Vec::new(),
+        };
+
+        let report = evaluate_3d_geometry_report(
+            7,
+            "FOLDSEEK_3DI_RT".to_owned(),
+            &seq,
+            &ensemble,
+            Some(&states_3di),
+            &[],
+        )?;
+        assert_eq!(report.state3di_prefix_32, "ACDEFGHIKLMNPQRSTVWYX");
+
+        // Exported Foldseek 3Di string round-trips directly into motif_3di (`X` -> `x` wildcard).
+        let query_pat = report.state3di_prefix_32.replace('X', "x");
+        let compiled = PrositePattern::compile_3di(&query_pat)?;
+        assert!(compiled.is_match_3di(&states_3di));
         Ok(())
     }
 }

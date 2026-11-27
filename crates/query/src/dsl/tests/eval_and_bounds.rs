@@ -1145,7 +1145,7 @@ fn test_multibranch_3di_syncmer_p3d_bridge_zero_false_negatives() {
 
     let parse_3di = |s: &str| -> Vec<State3Di> {
         s.bytes()
-            .map(|b| State3Di::from_u8(b - b'A').unwrap())
+            .map(|b| State3Di::from_ascii(b).unwrap())
             .collect()
     };
 
@@ -1155,9 +1155,9 @@ fn test_multibranch_3di_syncmer_p3d_bridge_zero_false_negatives() {
 
     // Chain 0 carries branch-0 3Di states; Chain 1 carries branch-1 3Di states; Chain 2 carries neither.
     for (acc, s3di) in [
-        ("CH0_A", "TTTTDFAAHKNTTTT"),
-        ("CH1_A", "TTTTPRAAFHKTTTT"),
-        ("CH2_A", "TTTTTTTTTTTTTTT"),
+        ("CH0_A", "YYYYEGAAIMQYYYY"),
+        ("CH1_A", "YYYYSVAAGIMYYYY"),
+        ("CH2_A", "YYYYYYYYYYYYYYY"),
     ] {
         let residues: Vec<Residue> = std::iter::repeat_n(Residue::A, s3di.len()).collect();
         let angles = vec![(-58.0 * PI / 180.0, -47.0 * PI / 180.0, PI); residues.len()];
@@ -1188,9 +1188,9 @@ fn test_multibranch_3di_syncmer_p3d_bridge_zero_false_negatives() {
     let p3d = Arc::new(
         StructureVaultReader::open(LocalP3dMmapStorage::open(&p3d_path).unwrap()).unwrap(),
     );
-    // Both branches yield strict syncmer anchors (`[ABC][ABC]` at offset 2 -> hash 0 open syncmer).
+    // Both branches yield strict syncmer anchors (`[ACD][ACD]` at offset 2 -> hash 0 open syncmer).
     let expr_both_anchored = FilterExpr::parse(
-        "motif_3di = '[DE][FG][ABC][ABC][HIJ][KLM][NO]|[PQ][RST][ABC][ABC][FG][HIJ][KLM]'",
+        "motif_3di = '[EF][GH][ACD][ACD][IKL][MNP][QR]|[ST][VWY][ACD][ACD][GH][IKL][MNP]'",
     )
     .unwrap();
     let hits_both =
@@ -1201,9 +1201,9 @@ fn test_multibranch_3di_syncmer_p3d_bridge_zero_false_negatives() {
         "Multi-branch 3Di syncmer pruning MUST union all branches (zero false negatives on branch 1+)"
     );
 
-    // Mixed: branch 0 has syncmer anchor, branch 1 (`PRF` short) has NO syncmer plan -> must skip syncmer pruning!
+    // Mixed: branch 0 has syncmer anchor, branch 1 (`SVAA` short) has NO syncmer plan -> must skip syncmer pruning!
     let expr_mixed =
-        FilterExpr::parse("motif_3di = '[DE][FG][ABC][ABC][HIJ][KLM][NO]|PRAA'").unwrap();
+        FilterExpr::parse("motif_3di = '[EF][GH][ACD][ACD][IKL][MNP][QR]|SVAA'").unwrap();
     let hits_mixed =
         eval_p3d_chain_filter_expr::<LocalMmapStorage>(&p3d, &[], &expr_mixed).unwrap();
     assert_eq!(

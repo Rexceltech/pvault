@@ -1740,11 +1740,12 @@ impl PrositePattern {
         })
     }
 
-    /// Compiles a 3Di structural motif pattern over the concrete 20-state `State3Di` alphabet
-    /// (`A..=T` strictly, zero 1D IUPAC expansion, plus `x`/`X`/`.` wildcards, `[...]` / `[^...]`
-    /// / `{...}` classes, `(n)` / `(n,m)` / `{n}` / `{n,m}` / `?` bounded quantifiers, `|`
-    /// alternations, quantified parenthesized groups, or `@3di_*` named motifs) into a
-    /// bit-parallel Shift-Or `PrositePattern` (`INV-3DI-MOTIF-ALPHABET-AND-BRANCH-PARITY-1`).
+    /// Compiles a 3Di structural motif pattern over the canonical Foldseek 20-state `State3Di` alphabet
+    /// (`ACDEFGHIKLMNPQRSTVWY` strictly, zero 1D IUPAC expansion; `B, J, O, U, Z` rejected, plus
+    /// `x`/`X`/`.` wildcards, `[...]` / `[^...]` / `{...}` classes, `(n)` / `(n,m)` / `{n}` / `{n,m}`
+    /// / `?` bounded quantifiers, `|` alternations, quantified parenthesized groups, or `@3di_*`
+    /// named motifs) into a bit-parallel Shift-Or `PrositePattern`
+    /// (`INV-3DI-MOTIF-ALPHABET-AND-BRANCH-PARITY-1`).
     pub fn compile_3di(pattern: &str) -> anyhow::Result<Self> {
         let raw_trimmed = pattern.trim();
         if raw_trimmed.is_empty() {
@@ -2903,11 +2904,8 @@ mod tests {
     fn parse_3di(s: &str) -> Vec<State3Di> {
         s.bytes()
             .map(|b| {
-                assert!(
-                    (b'A'..=b'T').contains(&b),
-                    "expected 3Di state A..=T, got {b}"
-                );
-                State3Di::from_u8(b - b'A').expect("valid 3di")
+                State3Di::from_ascii(b)
+                    .unwrap_or_else(|| panic!("expected canonical Foldseek 3Di state, got {b}"))
             })
             .collect()
     }
@@ -2968,20 +2966,24 @@ mod tests {
 
     #[test]
     fn motif_3di_alphabet_isolation_multi_branch_and_syntax() {
-        // Concrete B/J/O states in State3Di must NOT expand via 1D IUPAC (B->D|N, J->I|L).
-        let b_pat = PrositePattern::compile_3di("[B]").expect("[B]");
-        assert!(b_pat.is_match_3di(&parse_3di("B")));
-        assert!(!b_pat.is_match_3di(&parse_3di("D")));
-        assert!(!b_pat.is_match_3di(&parse_3di("N")));
+        // Canonical Foldseek 20-state alphabet (`ACDEFGHIKLMNPQRSTVWY`) accepts V/W/Y cleanly and
+        // rejects non-Foldseek symbols (`B, J, O, U, Z`) with actionable diagnostics.
+        let vwy_pat = PrositePattern::compile_3di("[VWY]").expect("[VWY]");
+        for ok in ["V", "W", "Y"] {
+            assert!(vwy_pat.is_match_3di(&parse_3di(ok)));
+        }
+        assert!(!vwy_pat.is_match_3di(&parse_3di("A")));
+        assert!(!vwy_pat.is_match_3di(&parse_3di("X")));
 
         let not_d = PrositePattern::compile_3di("[^D]").expect("[^D]");
-        assert!(not_d.is_match_3di(&parse_3di("B")));
+        assert!(not_d.is_match_3di(&parse_3di("C")));
         assert!(!not_d.is_match_3di(&parse_3di("D")));
+        assert!(!not_d.is_match_3di(&parse_3di("X")));
 
         // Unhyphenated, spaced, {n,m}, ., |, quantified groups all compile & match across all branches.
         let multi = PrositePattern::compile_3di("DDD|(PQ){2}|A - . - [^DE]{2}").expect("multi 3di");
         assert!(multi.branches().len() >= 3);
-        for hit in ["ADDDT", "APQPQT", "ATBJJT"] {
+        for hit in ["ADDDY", "APQPQY", "AYCVWY"] {
             let states = parse_3di(hit);
             let packed = pack_3di_5bit(&states);
             assert!(multi.is_match_3di(&states), "unpacked miss for {hit}");
@@ -2999,9 +3001,20 @@ mod tests {
         assert!(!multi.is_match_packed_3di(&pack_3di_5bit(&miss), miss.len()));
         assert!(multi.find_all_spans_3di(&miss).is_empty());
 
-        // Reject double-hyphen, invalid 3Di letters (U..Z), and terminal anchors.
+        // Reject double-hyphen, non-Foldseek letters (B, J, O, U, Z), X inside classes, and terminal anchors.
         assert!(PrositePattern::compile_3di("D--P").is_err());
-        assert!(PrositePattern::compile_3di("U-V-W").is_err());
+        for bad in [
+            "B-A-C", "J-A-C", "O-A-C", "U-V-W", "Z-A-C", "[B]", "[J]", "[^O]", "{U}", "{Z}", "[X]",
+            "[^X]", "{X}",
+        ] {
+            let err = PrositePattern::compile_3di(bad)
+                .expect_err(&format!("expected '{bad}' to be rejected"))
+                .to_string();
+            assert!(
+                err.contains("ACDEFGHIKLMNPQRSTVWY"),
+                "expected actionable Foldseek alphabet error for '{bad}', got: {err}"
+            );
+        }
         assert!(PrositePattern::compile_3di("^DDD").is_err());
         assert!(PrositePattern::compile_3di("DDD$").is_err());
         assert!(PrositePattern::compile_3di("<D-P").is_err());
@@ -3074,5 +3087,207 @@ mod tests {
         let multi_len = PrositePattern::compile_3di("DDDDDD|PP").expect("DDDDDD|PP");
         assert_eq!(multi_len.min_len(), 2);
         assert_eq!(multi_len.composition_bounds().min_len, 2);
+    }
+
+    #[test]
+    fn wave2_lane2a_crit_08_09_10_11_curated_motifs() {
+        use crate::prosite::{ExcisedFunctionalMotifId, MotifCategory, resolve_named_motif};
+
+        // CRIT-08: Peroxisome PTS2 matches canonical N-terminal eukaryotic targets within 1..=35
+        // (including Met1-initiated chains) and rejects internal (>35) or cropped N-termini.
+        let pts2 = PrositePattern::compile("@peroxisome_pts2").expect("@peroxisome_pts2");
+        assert_eq!(
+            resolve_named_motif("peroxisome_pts2")
+                .expect("peroxisome_pts2")
+                .pattern,
+            ExcisedFunctionalMotifId::PeroxisomePts2.pattern()
+        );
+        // Human ACAA1 (P09110): PTS2 RLQVVLGHL at 1-based pos 3..=11
+        let p09110 = parse_aa("MQRLQVVLGHLRGPADSGWMPQAAPCLSGAPQASAADVVVVHGRRTAICRAGRGGFKDTT");
+        // Human PHYH (O14832): PTS2 RLQIVLGHL at 1-based pos 9..=17
+        let o14832 = parse_aa("MEQLRAAARLQIVLGHLGRPSAGAVVAHPTSGTISSASFHPQQFQYTLDNNVLTLEQR");
+        // Yeast POT1 (Q05493): PTS2 RLQSIKDHL at 1-based pos 4..=12
+        let q05493 = parse_aa("MSQRLQSIKDHLVESAMGKGESKRKNSLLEKRPEDVVIVAANRSAIGKGFKGAFKDVN");
+        for seq in [&p09110, &o14832, &q05493] {
+            assert!(pts2.is_match(PolypeptideSlice::full_length(seq)));
+            assert!(
+                !pts2.is_match(PolypeptideSlice::cropped(seq)),
+                "cropped N-terminus must not match N-terminal PTS2"
+            );
+        }
+        // Internal PTS2 past position 35 must NOT match
+        let internal_pts2 = parse_aa(&format!("{}RLQVVLGHLAAAA", "A".repeat(30)));
+        assert!(!pts2.is_match(PolypeptideSlice::full_length(&internal_pts2)));
+        let non_pts2 = parse_aa("MAAAAAAALLLLLLLGGGGGGGEEEEEEEKKKKKKK");
+        assert!(!pts2.is_match(PolypeptideSlice::full_length(&non_pts2)));
+
+        // CRIT-09: Kinase APE activation-loop motif matches canonical Ser/Thr & Tyr kinases
+        let kinase_ape = PrositePattern::compile("@kinase_ape").expect("@kinase_ape");
+        let kinase_positives = [
+            ("P17612_PKA", "VKGRTWTLCGTPEYLAPEIILSKGYNKAVDWWAL"),
+            ("P24941_CDK2", "GVRTYTHEVVTLWYRAPEILLGCKYYSTAVDIWS"),
+            ("P28482_ERK2", "HTGFLTEYVATRWYRAPEIMLNSKGYTKSIDIWS"),
+            ("P12931_SRC", "EDNEYTARQGAKFPIKWTAPEAALYGRFTIKSDV"),
+            ("P00533_EGFR", "EKEYHAEGGKVPIKWMALESILHRIYTHQSDVWS"),
+            (
+                "Q9UQM7_CAMK2A",
+                "KGAILTTMLATRNFSGGKSGGNKKNDGVKESTPGTPEYLAPE",
+            ),
+            ("Q38997_KIN10", "GSCGSPNYAAPEVISGKLYAGPEVDVWSCGVILY"),
+        ];
+        // CDK2 (`VTLWYRAPE`), ERK2 (`ATRWYRAPE`), PKA (`GTPEYLAPE`), CAMK2A (`GTPEYLAPE`),
+        // KIN10 (`GSPNYAAPE`), Src (`PIKWTAPE`), and EGFR (`PIKWMALE`) all match canonical APE branches.
+        for (name, seq_s) in kinase_positives {
+            let seq = parse_aa(seq_s);
+            assert!(
+                kinase_ape.is_match(PolypeptideSlice::full_length(&seq)),
+                "CRIT-09 miss on {name}"
+            );
+        }
+        // Non-kinase controls must not match
+        for neg in [
+            "MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG", // Ubiquitin
+            "MKVFGRCELAAAMKRHGLDNYRGYSLGNWVCAAKFESNFNTQATNRNTDGSTDYGILQINSRWWCNDGRTPGSRNL", // Lysozyme
+            "MKKYTCTVCGYIYNPEDGDPDNGVNPGTDFKDIPDDWVCPLCGVGKDQFEEVEE", // Rubredoxin P00268
+        ] {
+            assert!(
+                !kinase_ape.is_match(PolypeptideSlice::full_length(&parse_aa(neg))),
+                "CRIT-09 false positive on negative control"
+            );
+        }
+
+        // CRIT-10: Rubredoxin Fe-C4 matches canonical rubredoxins (x(28,30)) and rejects x(11,12)
+        let rubredoxin = PrositePattern::compile("@rubredoxin_fe_c4").expect("@rubredoxin_fe_c4");
+        let rub_positives = [
+            (
+                "P00268_CLOPA",
+                "MKKYTCTVCGYIYNPEDGDPDNGVNPGTDFKDIPDDWVCPLCGVGKDQFEEVEE",
+            ),
+            (
+                "P24297_PYRFU",
+                "AKWVCKICGYIYDEDAGDPDNGISPGTKFEELPDDWVCPICGAPKSEFEKLED",
+            ),
+            (
+                "P00269_DESVH",
+                "MKKYVCTVCGYEYDPAEGDPDNGVKPGTSFDDLPADWVCPVCGAPKSEFEAA",
+            ),
+        ];
+        for (name, seq_s) in rub_positives {
+            let seq = parse_aa(seq_s);
+            let spans = rubredoxin.find_all_spans(PolypeptideSlice::full_length(&seq));
+            assert_eq!(spans.len(), 1, "CRIT-10 miss on {name}");
+            let s = usize::from(spans[0].start_pos.get()) - 1;
+            let e = usize::from(spans[0].end_pos.get()) - 1;
+            // Verify Cys1, Cys2, Cys3, Cys4 sit at exact expected knuckle offsets (s, s+3, e-3, e)
+            assert_eq!(seq[s], Residue::C);
+            assert_eq!(seq[s + 3], Residue::C);
+            assert_eq!(seq[e - 3], Residue::C);
+            assert_eq!(seq[e], Residue::C);
+        }
+        let old_short_spacer = parse_aa("AAACGGCGAAAAAAAAAAAACPACAAA");
+        assert!(!rubredoxin.is_match(PolypeptideSlice::full_length(&old_short_spacer)));
+
+        // CRIT-11: All 6 curated @3di_* motifs compile under Foldseek alphabet & match target states
+        for id in [
+            "3di_helix_core",
+            "3di_beta_strand",
+            "3di_helix_turn_helix",
+            "3di_beta_hairpin",
+            "3di_rossmann_bab",
+            "3di_coiled_coil_long",
+        ] {
+            let entry = resolve_named_motif(id).expect("curated 3di motif");
+            assert_eq!(entry.category, MotifCategory::Structural3Di);
+            let pat = PrositePattern::compile_3di(&format!("@{id}")).expect(id);
+            assert!(pat.min_len() >= 5);
+        }
+        let helix_pat = PrositePattern::compile_3di("@3di_helix_core").expect("@3di_helix_core");
+        assert!(helix_pat.is_match_3di(&parse_3di("AAANQVNQVNQVAAA")));
+        assert!(!helix_pat.is_match_3di(&parse_3di("AAACEFLCEFLCAAA")));
+        let hairpin_pat =
+            PrositePattern::compile_3di("@3di_beta_hairpin").expect("@3di_beta_hairpin");
+        assert!(hairpin_pat.is_match_3di(&parse_3di("AAACEFLKKKCEFLAAA")));
+    }
+
+    #[test]
+    fn wave2_lane2a_catalog_moderates_nits_and_terminal_bounds() {
+        use crate::biophysics::{TerminalMetricKind, TerminusKind};
+        use crate::prosite::{ExcisedFunctionalMotifId, resolve_named_motif};
+
+        // M3: myristoylation_n_gly rejects K at pos 3 (PS00008 `{EDRKHPFYW}`)
+        let myr = PrositePattern::compile("@myristoylation_n_gly").expect("@myristoylation_n_gly");
+        assert_eq!(
+            resolve_named_motif("myristoylation_n_gly")
+                .expect("myr")
+                .pattern,
+            ExcisedFunctionalMotifId::MyristoylationNGly.pattern()
+        );
+        assert!(myr.is_match(PolypeptideSlice::full_length(&parse_aa("MGAAASTAAA"))));
+        assert!(!myr.is_match(PolypeptideSlice::full_length(&parse_aa("MGKAASTAAA"))));
+
+        // M4: hd_phosphodiesterase matches canonical PS00126 (PDE4B / PDE5A)
+        let hd = PrositePattern::compile("@hd_phosphodiesterase").expect("@hd_phosphodiesterase");
+        assert_eq!(
+            resolve_named_motif("hd_phosphodiesterase")
+                .expect("hd")
+                .secondary_id,
+            Some("PS00126")
+        );
+        // PDE4B catalytic core: HDVDHPGVSNQFL
+        assert!(hd.is_match(PolypeptideSlice::full_length(&parse_aa(
+            "AAAHDVDHPGVSNQFLAAA"
+        ))));
+        assert!(!hd.is_match(PolypeptideSlice::full_length(&parse_aa("AAAHDLGAKAAA"))));
+
+        // M5: sh3_pxxp covers both Class I (`[RKY]-x(2)-P-x(2)-P`) and Class II (`P-x(2)-P-x-[KR]`)
+        let sh3 = PrositePattern::compile("@sh3_pxxp").expect("@sh3_pxxp");
+        assert!(sh3.is_match(PolypeptideSlice::full_length(&parse_aa("AAARPLPPLPAAA"))));
+        assert!(sh3.is_match(PolypeptideSlice::full_length(&parse_aa("AAAPPLPPRAAA"))));
+        assert!(!sh3.is_match(PolypeptideSlice::full_length(&parse_aa("AAAAPPLPPAAAA"))));
+
+        // Catalog Nits: n_term_pyro_gln, er_dilysine_kkxx, nls_monopartite, heme_c_cxxch
+        let pyro = resolve_named_motif("n_term_pyro_gln").expect("n_term_pyro_gln");
+        assert!(pyro.description.contains("-17.03 Da"));
+        let kkxx = PrositePattern::compile("@er_dilysine_kkxx").expect("@er_dilysine_kkxx");
+        assert_eq!(
+            resolve_named_motif("er_dilysine_kkxx")
+                .expect("kkxx")
+                .pattern,
+            ExcisedFunctionalMotifId::ErDilysineKkxx.pattern()
+        );
+        assert!(kkxx.is_match(PolypeptideSlice::full_length(&parse_aa("AAAAKKAA"))));
+        assert!(kkxx.is_match(PolypeptideSlice::full_length(&parse_aa("AAAAKAKAA"))));
+        let nls = PrositePattern::compile("@nls_monopartite").expect("@nls_monopartite");
+        assert_eq!(
+            resolve_named_motif("nls_monopartite").expect("nls").pattern,
+            ExcisedFunctionalMotifId::NlsMonopartite.pattern()
+        );
+        assert!(nls.is_match(PolypeptideSlice::full_length(&parse_aa("AAAKKRKAAA"))));
+        assert!(nls.is_match(PolypeptideSlice::full_length(&parse_aa("AAAKRVKAAA"))));
+        let heme = resolve_named_motif("heme_c_cxxch").expect("heme_c_cxxch");
+        assert_eq!(heme.secondary_id, None);
+        assert!(heme.description.contains("PS00190"));
+        assert!(heme.description.contains("PS51007"));
+
+        // INV-3: branch_terminal_lower_bounds soundness on `[IX]` (non-canonical-admitting token)
+        let ix_pat = PrositePattern::compile("<[IX](8)").expect("<[IX](8)");
+        let bounds = ix_pat.synthesized_terminal_bounds_for_window(8);
+        let all_x = parse_aa("XXXXXXXX");
+        let actual = crate::biophysics::eval_terminal_biophysics_residues(
+            &all_x,
+            TerminusKind::NTerm,
+            8,
+            crate::types::SequenceTermini::BOTH_INTACT,
+        );
+        assert!(ix_pat.is_match(PolypeptideSlice::full_length(&all_x)));
+        for (term, metric, win, min_val) in bounds {
+            if term == TerminusKind::NTerm && metric == TerminalMetricKind::Gravy && win == 8 {
+                assert!(
+                    min_val <= actual.gravy,
+                    "INV-3 violated: lower bound {min_val} > actual GRAVY {}",
+                    actual.gravy
+                );
+            }
+        }
     }
 }

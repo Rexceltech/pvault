@@ -47,7 +47,7 @@ pub enum MotifSyntaxDialect {
     Prosite,
     /// Eukaryotic Linear Motif (ELM / `SLiM`) PCRE-subset regex (`[RK].[^P][ST]P`, `^M.{0,1}[ST]`, `[KRHQSAP][DENQT]EL$`).
     ElmRegex,
-    /// 20-state 3Di structural alphabet motif (`A-[BD]-x(2,4)-{P}-T`).
+    /// Foldseek 20-state 3Di structural alphabet motif (`A-[CE]-x(2,4)-{S}-Y`).
     Structural3Di,
 }
 

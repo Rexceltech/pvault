@@ -2439,15 +2439,15 @@ impl ExcisedFunctionalMotifId {
 
     #[inline]
     #[must_use]
-    const fn pattern(self) -> &'static str {
+    pub(super) const fn pattern(self) -> &'static str {
         match self {
-            Self::MyristoylationNGly => "<M-G-{EDRHPFYW}-x(2)-[STAGCN]-{P}",
+            Self::MyristoylationNGly => "<M-G-{EDRKHPFYW}-x(2)-[STAGCN]-{P}",
             Self::PrenylationCaax => "C-{DENQ}-[LIVM]-x>",
             Self::PeroxisomePts1 => "[SAPC]-[RKH]-[LMFI]$",
-            Self::PeroxisomePts2 => "<[RK]-[LVI]-x(5)-[HQ]-[LAF]",
+            Self::PeroxisomePts2 => "<x(0,26)-[RK]-[LVI]-x(5)-[HQ]-[LAF]",
             Self::ErRetentionKdel => "[KRHQSA]-[DENQ]-E-L>",
-            Self::ErDilysineKkxx => "K-K-x(2)$",
-            Self::NlsMonopartite => "[PKR]-K-[KR]-[KR]",
+            Self::ErDilysineKkxx => "K-K-x(2)$|K-x-K-x(2)$",
+            Self::NlsMonopartite => "K-[KR]-x-[KR]",
             Self::BipartiteNls => "[KR]{2}-x(10,12)-[KR]{3,5}",
             Self::NesCrm1 => "[LIVFM]-x(2,3)-[LIVFM]-x(2,3)-[LIVFM]-x-[LIVFM]",
         }

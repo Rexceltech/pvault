@@ -632,8 +632,8 @@ fn test_eval_terminal_biophysics_packed_and_subwindow_parity_all_bit_alignments(
                     "gravy bit mismatch at len={len}, w={w}, terminus={terminus:?}"
                 );
                 assert_eq!(
-                    from_packed.net_charge_ph7.to_bits(),
-                    from_res.net_charge_ph7.to_bits(),
+                    from_packed.net_charge_ph74.to_bits(),
+                    from_res.net_charge_ph74.to_bits(),
                     "charge bit mismatch at len={len}, w={w}, terminus={terminus:?}"
                 );
             }
@@ -669,8 +669,8 @@ fn test_eval_terminal_biophysics_packed_and_subwindow_parity_all_bit_alignments(
                     );
                     assert_eq!(got.gravy.to_bits(), expected.gravy.to_bits());
                     assert_eq!(
-                        got.net_charge_ph7.to_bits(),
-                        expected.net_charge_ph7.to_bits()
+                        got.net_charge_ph74.to_bits(),
+                        expected.net_charge_ph74.to_bits()
                     );
                 }
             }
@@ -693,7 +693,7 @@ fn test_eval_terminal_biophysics_packed_and_subwindow_parity_all_bit_alignments(
             SequenceTermini::BOTH_INTACT,
         );
         assert!((full_win.gravy - comp.gravy()).abs() < 1e-6);
-        assert!((full_win.net_charge_ph7 - comp.net_charge_ph74()).abs() < 1e-5);
+        assert!((full_win.net_charge_ph74 - comp.net_charge_ph74()).abs() < 1e-5);
     }
 }
 

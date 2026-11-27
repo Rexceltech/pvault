@@ -238,9 +238,9 @@ fn test_dsl_motifs_biophysics_and_hinge_predicates() -> anyhow::Result<()> {
     // Chain 1 (B1/1-20, seq 3): 1 conformation only (single-state static structure)
     let ens3 = build_test_ensemble(&seq3_res, 0.0)?;
     let mut states3_3di = vec![pvault_core::types::State3Di::S0; 20];
-    states3_3di[0] = pvault_core::types::State3Di::S2; // 'C'
-    states3_3di[1] = pvault_core::types::State3Di::S3; // 'D'
-    states3_3di[2] = pvault_core::types::State3Di::S4; // 'E'
+    states3_3di[0] = pvault_core::types::State3Di::S2; // 'D'
+    states3_3di[1] = pvault_core::types::State3Di::S3; // 'E'
+    states3_3di[2] = pvault_core::types::State3Di::S4; // 'F'
 
     let mut p3d_writer = StructureVaultWriter::new();
     p3d_writer.add_chain(P3dChainInput {
@@ -336,8 +336,8 @@ fn test_dsl_motifs_biophysics_and_hinge_predicates() -> anyhow::Result<()> {
     assert!(b_ai.summary.records[0].biophysics.mw_da > 2000.0);
     assert!(b_ai.summary.records[0].biophysics.aliphatic_index >= 80.0);
 
-    // 4. 3Di structural motif (`motif_3di = "C-D-E"` matches chain 1 -> seq 3 by accession)
-    let m3di = service.evaluate_filter_expr(&FilterExpr::parse("motif_3di = 'C-D-E'")?)?;
+    // 4. 3Di structural motif (`motif_3di = "D-E-F"` matches chain 1 -> seq 3 by accession)
+    let m3di = service.evaluate_filter_expr(&FilterExpr::parse("motif_3di = 'D-E-F'")?)?;
     assert_eq!(m3di.iter().collect::<Vec<_>>(), vec![3]);
 
     // 5. Multi-state hinge predicates (`hinge_residues` & `hinge_rmsd`, `INV-P3D-HINGE-NULL-PARITY-7`):

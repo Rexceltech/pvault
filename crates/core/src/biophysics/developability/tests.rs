@@ -2147,7 +2147,9 @@ fn rm144_ndegron_host_conditioned_helpers() {
     assert!(uninit_ecoli.contains("E. coli") && !uninit_ecoli.contains("Eukaryotic"));
     let non_cleaved_mam =
         nd_pro.format_non_cleaved_remediation_for_host(EffectiveExpressionHost::Mammalian);
-    assert!(non_cleaved_mam.is_some_and(|s| s.contains("ENLYFQ|GS") && !s.contains("ClpS")));
+    assert!(non_cleaved_mam.is_some_and(|s| s.contains("ENLYFQ|SA")
+        && !s.contains("ENLYFQ|GS")
+        && !s.contains("ClpS")));
 }
 
 #[test]

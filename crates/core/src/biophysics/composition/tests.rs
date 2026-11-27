@@ -2,12 +2,9 @@
 //! for `pvault_core::biophysics::composition`.
 
 use crate::biophysics::composition::{
-    AaComposition, COILED_COIL_21_UNWEIGHTED_Q8_THRESHOLD, COILED_COIL_21_WEIGHTED_Q8_THRESHOLD,
-    COILED_COIL_28_UNWEIGHTED_Q8_THRESHOLD, COILED_COIL_28_WEIGHTED_Q8_THRESHOLD,
-    COILED_COIL_STUTTER_HYSTERESIS_Q8, COILED_COIL_WINDOW, CoiledCoilOligomerState,
-    ConstructTopologyMetrics, CoreAnchorKind, DEFAULT_TERMINAL_WINDOW_LEN,
-    HESSA_TM_COOP_THRESHOLD_MCAL, HESSA_TM_INIT_THRESHOLD_MCAL, HESSA_TM_MAX_LEN, HESSA_TM_MIN_LEN,
-    LUPAS_MTIDK_UNWEIGHTED_Q8_32, LUPAS_MTIDK_WEIGHTED_Q8_32, MAX_TERMINAL_WINDOW_LEN,
+    AaComposition, COILED_COIL_WINDOW, CoiledCoilOligomerState, ConstructTopologyMetrics,
+    CoreAnchorKind, DEFAULT_TERMINAL_WINDOW_LEN, HESSA_TM_COOP_THRESHOLD_MCAL,
+    HESSA_TM_INIT_THRESHOLD_MCAL, HESSA_TM_MAX_LEN, HESSA_TM_MIN_LEN, MAX_TERMINAL_WINDOW_LEN,
     MIN_SIGNAL_PEPTIDE_SEQ_LEN, MIN_TERMINAL_WINDOW_LEN, PackedSubwindowSlice, ProtectedCoreAnchor,
     SEG_IDR_WINDOW, SEG20_ENTROPY_DELTA_Q10, SEG20_LOW_COMPLEXITY_SUM_Q10, SP_SCAN_WINDOW,
     SP_UNPACK_WINDOW, SignalPeptideProvenance, SolubleCoreCropDto, TerminalBiophysMetrics,
@@ -52,26 +49,6 @@ fn test_three_surface_reexport_parity() {
         crate::MIN_SIGNAL_PEPTIDE_SEQ_LEN
     );
     assert_eq!(COILED_COIL_WINDOW, crate::COILED_COIL_WINDOW);
-    assert_eq!(
-        COILED_COIL_28_WEIGHTED_Q8_THRESHOLD,
-        crate::COILED_COIL_28_WEIGHTED_Q8_THRESHOLD
-    );
-    assert_eq!(
-        COILED_COIL_28_UNWEIGHTED_Q8_THRESHOLD,
-        crate::COILED_COIL_28_UNWEIGHTED_Q8_THRESHOLD
-    );
-    assert_eq!(
-        COILED_COIL_21_WEIGHTED_Q8_THRESHOLD,
-        crate::COILED_COIL_21_WEIGHTED_Q8_THRESHOLD
-    );
-    assert_eq!(
-        COILED_COIL_21_UNWEIGHTED_Q8_THRESHOLD,
-        crate::COILED_COIL_21_UNWEIGHTED_Q8_THRESHOLD
-    );
-    assert_eq!(
-        COILED_COIL_STUTTER_HYSTERESIS_Q8,
-        crate::COILED_COIL_STUTTER_HYSTERESIS_Q8
-    );
     assert_eq!(SEG_IDR_WINDOW, crate::SEG_IDR_WINDOW);
     assert_eq!(
         SEG20_LOW_COMPLEXITY_SUM_Q10,
@@ -80,8 +57,6 @@ fn test_three_surface_reexport_parity() {
     assert_eq!(SP_SCAN_WINDOW, 48);
     assert_eq!(SP_UNPACK_WINDOW, 64);
     assert_eq!(core::mem::size_of::<Option<SignalPeptideProvenance>>(), 1);
-    assert_eq!(LUPAS_MTIDK_WEIGHTED_Q8_32[9][3], 863);
-    assert_eq!(LUPAS_MTIDK_UNWEIGHTED_Q8_32[9][3], 345);
     assert_eq!(SEG20_ENTROPY_DELTA_Q10[1], 2048);
 
     // Extreme negative-penalty sequences (all-Pro, all-Trp, all-Cys) must never overflow i32 accumulators
@@ -210,7 +185,7 @@ fn assert_terminal_packed_parity(sub: &[Residue], packed: &[u8], len: usize) {
             let m_pck = eval_terminal_biophysics_packed(packed, sub.len(), term, win, both);
             assert!(
                 (m_res.gravy - m_pck.gravy).abs() <= 1e-6
-                    && (m_res.net_charge_ph7 - m_pck.net_charge_ph7).abs() <= 1e-5,
+                    && (m_res.net_charge_ph74 - m_pck.net_charge_ph74).abs() <= 1e-5,
                 "terminal biophysics mismatch at len={len}, win={win}, term={term:?}: {m_res:?} vs {m_pck:?}"
             );
         }
@@ -307,16 +282,16 @@ fn test_terminal_charge_terminus_intactness_gating_on_short_truncated_fragments(
             eval_terminal_biophysics_packed(&packed, seq.len(), TerminusKind::NTerm, w, n_only);
         let m_sub = eval_terminal_biophysics_subwindow(sub, TerminusKind::NTerm, w, n_only);
         assert!(
-            (m_res.net_charge_ph7 - Q74_N_TERM).abs() < 1e-5,
+            (m_res.net_charge_ph74 - Q74_N_TERM).abs() < 1e-5,
             "w={w}: {m_res:?}"
         );
         assert_eq!(
-            m_pck.net_charge_ph7.to_bits(),
-            m_res.net_charge_ph7.to_bits()
+            m_pck.net_charge_ph74.to_bits(),
+            m_res.net_charge_ph74.to_bits()
         );
         assert_eq!(
-            m_sub.net_charge_ph7.to_bits(),
-            m_res.net_charge_ph7.to_bits()
+            m_sub.net_charge_ph74.to_bits(),
+            m_res.net_charge_ph74.to_bits()
         );
     }
 
@@ -329,16 +304,16 @@ fn test_terminal_charge_terminus_intactness_gating_on_short_truncated_fragments(
             eval_terminal_biophysics_packed(&packed, seq.len(), TerminusKind::CTerm, w, c_only);
         let m_sub = eval_terminal_biophysics_subwindow(sub, TerminusKind::CTerm, w, c_only);
         assert!(
-            (m_res.net_charge_ph7 - Q74_C_TERM).abs() < 1e-5,
+            (m_res.net_charge_ph74 - Q74_C_TERM).abs() < 1e-5,
             "w={w}: {m_res:?}"
         );
         assert_eq!(
-            m_pck.net_charge_ph7.to_bits(),
-            m_res.net_charge_ph7.to_bits()
+            m_pck.net_charge_ph74.to_bits(),
+            m_res.net_charge_ph74.to_bits()
         );
         assert_eq!(
-            m_sub.net_charge_ph7.to_bits(),
-            m_res.net_charge_ph7.to_bits()
+            m_sub.net_charge_ph74.to_bits(),
+            m_res.net_charge_ph74.to_bits()
         );
     }
 
@@ -346,13 +321,70 @@ fn test_terminal_charge_terminus_intactness_gating_on_short_truncated_fragments(
     let both = SequenceTermini::BOTH_INTACT;
     let m18_n = eval_terminal_biophysics_residues(&seq, TerminusKind::NTerm, 18, both);
     let m19_n = eval_terminal_biophysics_residues(&seq, TerminusKind::NTerm, 19, both);
-    assert!((m18_n.net_charge_ph7 - Q74_N_TERM).abs() < 1e-5);
-    assert!((m19_n.net_charge_ph7 - (Q74_N_TERM + Q74_C_TERM)).abs() < 1e-5);
+    assert!((m18_n.net_charge_ph74 - Q74_N_TERM).abs() < 1e-5);
+    assert!((m19_n.net_charge_ph74 - (Q74_N_TERM + Q74_C_TERM)).abs() < 1e-5);
 
     // Neither intact: backbone charge is 0.0 for all windows.
     let none = SequenceTermini::NONE;
     let m_none = eval_terminal_biophysics_residues(&seq, TerminusKind::NTerm, 19, none);
-    assert!(m_none.net_charge_ph7.abs() < 1e-5);
+    assert!(m_none.net_charge_ph74.abs() < 1e-5);
+}
+
+#[test]
+fn test_terminal_gravy_canon_count_parity_with_non_canonical_and_all_x_windows() {
+    // Mixed canonical + non-canonical (`X`, `U`, `B`, `Z`, `J`, `O`): terminal GRAVY MUST divide
+    // strictly by canonical residue count (`AaComposition::gravy()` parity), never total `w_len`.
+    let mixed = parse_seq("IIIIXXXXUUUUIIIIXXXXUUUU");
+    let mixed_packed = pack_residues_5bit(&mixed);
+    let comp_mixed = AaComposition::from_residues(&mixed);
+    // 8 Ile (+4.5) and 16 non-canonical -> canonical GRAVY is exactly +4.5, NOT +1.5.
+    assert!((comp_mixed.gravy() - 4.5).abs() < 1e-6);
+    for term in [TerminusKind::NTerm, TerminusKind::CTerm] {
+        let m_res =
+            eval_terminal_biophysics_residues(&mixed, term, 24, SequenceTermini::BOTH_INTACT);
+        let m_pck = eval_terminal_biophysics_packed(
+            &mixed_packed,
+            mixed.len(),
+            term,
+            24,
+            SequenceTermini::BOTH_INTACT,
+        );
+        assert!(
+            (m_res.gravy - comp_mixed.gravy()).abs() < 1e-6,
+            "mixed terminal GRAVY {m_res:?} != AaComposition::gravy {}",
+            comp_mixed.gravy()
+        );
+        assert_eq!(m_pck.gravy.to_bits(), m_res.gravy.to_bits());
+        assert_eq!(
+            m_pck.net_charge_ph74.to_bits(),
+            m_res.net_charge_ph74.to_bits()
+        );
+        assert!(
+            (m_res.net_charge_ph74 - comp_mixed.net_charge_ph74()).abs() < 1e-5,
+            "mixed terminal charge {m_res:?} != AaComposition::net_charge_ph74 {}",
+            comp_mixed.net_charge_ph74()
+        );
+    }
+
+    // All non-canonical (`X` / `U` / `B` / `Z` / `J` / `O`): canon_count == 0 -> gravy == 0.0 (never NaN).
+    let all_noncanon = parse_seq("XXXXXXXXXXXXXXXXXXXXXXXX");
+    let all_noncanon_packed = pack_residues_5bit(&all_noncanon);
+    let m_res_x = eval_terminal_biophysics_residues(
+        &all_noncanon,
+        TerminusKind::NTerm,
+        24,
+        SequenceTermini::BOTH_INTACT,
+    );
+    let m_pck_x = eval_terminal_biophysics_packed(
+        &all_noncanon_packed,
+        all_noncanon.len(),
+        TerminusKind::NTerm,
+        24,
+        SequenceTermini::BOTH_INTACT,
+    );
+    assert_eq!(m_res_x.gravy, 0.0);
+    assert_eq!(m_pck_x.gravy, 0.0);
+    assert!(m_res_x.gravy.is_finite());
 }
 
 #[test]
