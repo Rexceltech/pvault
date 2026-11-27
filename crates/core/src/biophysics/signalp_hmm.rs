@@ -1,30 +1,38 @@
-//! First-principles 3-state (`n`/`h`/`c` + Sec/SPI `(-3, -1)` cleavage + competing TM1
-//! signal-anchor) Nielsen & Krogh (1998) SignalP-HMM over the N-terminal prefix (`<= 70 aa`).
+//! First-principles 3-state (`n`/`h`/`c`, Sec/SPI `(-3..-1, +1..+2)` cleavage, mature soluble
+//! flank, and competing TM1 signal-anchor) Nielsen & Krogh (1998) SignalP-HMM over the N-terminal
+//! prefix (`<= 70 aa`).
 //!
 //! ## Architecture & Mathematical Guarantees
 //! * **3-Branch Competing Generative HMM (`INV-S1A-ZERO-HEAP-HMM-1`)**: Evaluates exact
 //!   forward partition functions in `f64` likelihood-ratio space relative to cytosolic background
-//!   (`Z_BG = 1.0`) across three mutually exclusive hypotheses:
+//!   (`Z_BG = 1.0`) across three mutually exclusive hypotheses with full `t = 0` initiator-Met
+//!   neutrality across all three branches:
 //!   1. **Cytosolic / Globular Background (`BG`)**: prior `SIGNALP_PRIOR_BG`.
 //!   2. **Cleavable Sec/SPI Signal Peptide (`SP`)**: explicit-duration chain
-//!      `n (1..=24) -> h (7..=16) -> c_pre (0..=9) -> c_-3 -> c_-2 -> c_-1 | m_+1 -> m_+2 -> BG`
-//!      scoring every valid cleavage position `c in 15..=min(64, L - 2)` simultaneously.
-//!   3. **Uncleaved N-Terminal TM1 Signal Anchor (`TM1`)**: explicit-duration chain
-//!      `sa_n (0..=40) -> 3-aa N-belt -> sa_core (9..=19) -> 3-aa C-belt -> 10-aa sa_c -> BG`.
-//! * **Zero Heap Allocations & Zero Transcendentals in Inner Loop**: All 126 chain states and the
-//!   65-entry cleavage accumulator reside on the stack (`< 4 KiB`), with `f64` likelihood ratios
-//!   strictly bounded in `[0.004, 24.0]` so `0.004^60 >> f64::MIN_POSITIVE` and
-//!   `24.0^60 << f64::MAX` without Rabiner renormalization branches or `exp()`/`ln()` calls.
+//!      `n (1..=24) -> h (6..=14) -> c_pre (0..=9) -> c_-3 -> c_-2 -> c_-1 | m_+1 -> m_+2 -> m_post (+3..=+8) -> BG`
+//!      scoring every valid cleavage position `c in 15..=min(64, L - 2)` simultaneously, scaled
+//!      by `SIGNALP_SP_INV_REACHABLE_MASS` so the truncated-support Bayes factor satisfies
+//!      $E_{\text{BG}}[Z_{\text{SP}}] = 1.0$ at `lim = 70`.
+//!   3. **Uncleaved N-Terminal TM1 Signal Anchor (`TM1`)**: dual-orientation Phobius / von Heijne
+//!      (1992) positive-inside mixture (`N_in -> C_out` Type-II signal anchor with `pi_in` and
+//!      `N_out -> C_in` Type-I/GPCR TM1 with `1 - pi_in`), sharing a tied helix core
+//!      `sa_n_{in,out} (0..=50) -> 3-aa N-belt -> sa_core (9..=21) -> 3-aa C-belt -> 10-aa sa_c_{out,in} -> BG`.
+//! * **Zero Heap Allocations & Zero Transcendentals in Inner Loop**: All chain states and the
+//!   65-entry cleavage accumulator reside on the stack (`< 3 KiB << 4 KiB`), with `f64` likelihood
+//!   ratios strictly bounded in `[0.004, 24.0]` so `0.004^69 >> f64::MIN_POSITIVE` and
+//!   `24.0^69 << f64::MAX` without Rabiner renormalization branches or `exp()`/`ln()` calls.
 //! * **Terminus Totality (`INV-POLYPEPTIDE-SLICE-TOTALITY-1`)**: All public entry points accept
 //!   [`PolypeptideSlice`] or explicit [`SequenceTermini`] and return pure cytosolic background
 //!   whenever `!termini.has_intact_n_term()`.
 
 use super::signalp_hmm_luts::{
     SIGNALP_C_PRE_ENTRY_PROB, SIGNALP_EMIT_C_PRE_32, SIGNALP_EMIT_CLEAVE_5X32, SIGNALP_EMIT_H_32,
-    SIGNALP_EMIT_N_32, SIGNALP_EMIT_SA_C_32, SIGNALP_EMIT_SA_H_BELT_32, SIGNALP_EMIT_SA_H_CORE_32,
-    SIGNALP_EMIT_SA_N_32, SIGNALP_H_EXIT_PROB, SIGNALP_N_EXIT_PROB, SIGNALP_PRIOR_BG,
-    SIGNALP_PRIOR_SP, SIGNALP_PRIOR_TM1, SIGNALP_SA_CORE_EXIT_PROB, SIGNALP_SA_N_DIRECT_PROB,
-    SIGNALP_SA_N_EXIT_PROB,
+    SIGNALP_EMIT_M_POST_32, SIGNALP_EMIT_N_32, SIGNALP_EMIT_SA_C_IN_32, SIGNALP_EMIT_SA_C_OUT_32,
+    SIGNALP_EMIT_SA_H_BELT_C_32, SIGNALP_EMIT_SA_H_BELT_N_32, SIGNALP_EMIT_SA_H_CORE_32,
+    SIGNALP_EMIT_SA_N_IN_32, SIGNALP_EMIT_SA_N_OUT_32, SIGNALP_H_EXIT_PROB, SIGNALP_N_EXIT_PROB,
+    SIGNALP_PRIOR_BG, SIGNALP_PRIOR_SP, SIGNALP_PRIOR_TM1, SIGNALP_SA_CORE_EXIT_PROB,
+    SIGNALP_SA_N_IN_DIRECT_PROB, SIGNALP_SA_N_IN_EXIT_PROB, SIGNALP_SA_N_OUT_DIRECT_PROB,
+    SIGNALP_SA_N_OUT_EXIT_PROB, SIGNALP_SP_INV_REACHABLE_MASS, SIGNALP_TM1_PRIOR_N_IN,
 };
 use crate::types::{PolypeptideSlice, SequenceTermini};
 use serde::{Deserialize, Serialize};
@@ -42,12 +50,13 @@ pub const SIGNALP_HMM_MIN_CLEAVAGE_POS: usize = 15;
 pub const SIGNALP_HMM_MAX_CLEAVAGE_POS: usize = 64;
 
 const N_STATE_COUNT: usize = 24;
-const H_STATE_COUNT: usize = 16;
+const H_STATE_COUNT: usize = 14;
 const C_PRE_STATE_COUNT: usize = 9;
-const SA_N_STATE_COUNT: usize = 40;
-const SA_CORE_STATE_COUNT: usize = 19;
+const M_POST_FLANK_LEN: usize = 6;
+const SA_N_STATE_COUNT: usize = 50;
+const SA_CORE_STATE_COUNT: usize = 21;
 const SA_C_FLANK_LEN: usize = 10;
-const H_MIN_LEN: usize = 7;
+const H_MIN_LEN: usize = 6;
 const SA_CORE_MIN_LEN: usize = 9;
 
 mod serde_cdf65 {
@@ -163,9 +172,13 @@ impl SignalPeptideHmmPosterior {
     }
 }
 
-/// Stack-allocated forward state for the SP (`n`/`h`/`c`) branch.
+/// Stack-allocated forward state for the SP (`n`/`h`/`c_pre` + `(-3..-1)` cleavage) branch.
+///
+/// Because `n` starts strictly at `t = 0` and is never re-entered, at step `t` only length `t`
+/// carries nonzero probability mass, collapsing the 24-state `n` chain into a single `f64`
+/// scalar `n_mass` with exact 0-ULP equivalence (`O(1)` per residue).
 struct SpBranchState {
-    n: [f64; N_STATE_COUNT],
+    n_mass: f64,
     h: [f64; H_STATE_COUNT],
     c_pre: [f64; C_PRE_STATE_COUNT],
     c_m3: f64,
@@ -173,12 +186,12 @@ struct SpBranchState {
 }
 
 impl SpBranchState {
+    /// Initializes `t = 0` emission-neutrally (`n_mass = 1.0`) so universal initiator Methionine
+    /// cancels identically across `BG`, `SP`, and `TM1`.
     #[inline]
-    fn new(code0: usize) -> Self {
-        let mut n = [0.0_f64; N_STATE_COUNT];
-        n[0] = f64::from(SIGNALP_EMIT_N_32[code0]);
+    const fn new() -> Self {
         Self {
-            n,
+            n_mass: 1.0,
             h: [0.0_f64; H_STATE_COUNT],
             c_pre: [0.0_f64; C_PRE_STATE_COUNT],
             c_m3: 0.0,
@@ -186,34 +199,43 @@ impl SpBranchState {
         }
     }
 
-    /// Advances the SP chain by one residue `code` and returns the mass exiting `c_-1` at step `t`.
+    /// Advances the SP chain by one residue `code` at step `t` (`>= 1`) and returns the mass
+    /// exiting `c_-1`. Uses exact `O(1)` `n_mass` tracking and active prefix bounds to skip
+    /// provably zero states.
     #[inline]
-    fn step(&mut self, code: usize) -> f64 {
-        let e_n = f64::from(SIGNALP_EMIT_N_32[code]);
+    fn step(&mut self, t: usize, code: usize) -> f64 {
         let e_h = f64::from(SIGNALP_EMIT_H_32[code]);
-        let e_c_pre = f64::from(SIGNALP_EMIT_C_PRE_32[code]);
 
-        let mut n_to_h = 0.0_f64;
-        for (val, &exit_p) in self.n.iter().zip(SIGNALP_N_EXIT_PROB.iter()) {
-            n_to_h += val * exit_p;
-        }
-        for k in (1..N_STATE_COUNT).rev() {
-            self.n[k] = self.n[k - 1] * (1.0 - SIGNALP_N_EXIT_PROB[k - 1]) * e_n;
-        }
-        self.n[0] = 0.0;
+        let n_to_h = if t <= N_STATE_COUNT {
+            let exit_p = SIGNALP_N_EXIT_PROB[t - 1];
+            let out = self.n_mass * exit_p;
+            self.n_mass *= (1.0 - exit_p) * f64::from(SIGNALP_EMIT_N_32[code]);
+            out
+        } else {
+            0.0
+        };
 
+        let active_h = (t - 1).min(H_STATE_COUNT);
         let mut h_to_c = 0.0_f64;
-        for (&val, &exit_p) in self.h[(H_MIN_LEN - 1)..]
-            .iter()
-            .zip(SIGNALP_H_EXIT_PROB[(H_MIN_LEN - 1)..].iter())
-        {
-            h_to_c += val * exit_p;
+        if active_h >= H_MIN_LEN {
+            for (&val, &exit_p) in self.h[(H_MIN_LEN - 1)..active_h]
+                .iter()
+                .zip(SIGNALP_H_EXIT_PROB[(H_MIN_LEN - 1)..active_h].iter())
+            {
+                h_to_c += val * exit_p;
+            }
         }
-        for k in (1..H_STATE_COUNT).rev() {
+        let next_h_hi = t.min(H_STATE_COUNT);
+        for k in (1..next_h_hi).rev() {
             self.h[k] = self.h[k - 1] * (1.0 - SIGNALP_H_EXIT_PROB[k - 1]) * e_h;
         }
         self.h[0] = n_to_h * e_h;
 
+        if t <= H_MIN_LEN {
+            return 0.0;
+        }
+
+        let e_c_pre = f64::from(SIGNALP_EMIT_C_PRE_32[code]);
         let c_m1 = self.c_m2 * f64::from(SIGNALP_EMIT_CLEAVE_5X32[2][code]);
         self.c_m2 = self.c_m3 * f64::from(SIGNALP_EMIT_CLEAVE_5X32[1][code]);
         self.c_m3 = (h_to_c * SIGNALP_C_PRE_ENTRY_PROB[0] + self.c_pre[0])
@@ -230,96 +252,142 @@ impl SpBranchState {
     }
 }
 
-/// Stack-allocated forward state for the competing uncleaved TM1 signal-anchor branch:
-/// `sa_n (0..=40) -> 3-aa N-belt -> sa_core (9..=19) -> 3-aa C-belt -> 10-aa stop-transfer flank -> BG`.
+/// Dual-lane `[N_in, N_out]` stack-allocated forward state for the competing uncleaved TM1
+/// signal-anchor branch (Käll et al. 2004 Phobius; von Heijne 1992 positive-inside rule):
+/// `sa_n_{in,out} (0..=50) -> 3-aa N-belt -> sa_core (9..=21) -> 3-aa C-belt -> 10-aa sa_c_{out,in} -> BG`.
+///
+/// Because `sa_n_{in,out}` starts strictly at `t = 0` and is never re-entered, at step `t` only
+/// length `t` carries nonzero probability mass, collapsing both 50-state `sa_n` chains into a
+/// single `[f64; 2]` pair (`O(1)` per residue, total HMM stack `< 1.7 KiB << 4 KiB`).
 struct Tm1BranchState {
-    sa_n: [f64; SA_N_STATE_COUNT],
-    nbelt: [f64; 3],
-    core: [f64; SA_CORE_STATE_COUNT],
-    cbelt: [f64; 3],
-    sa_c: [f64; SA_C_FLANK_LEN],
-    z_completed: f64,
+    sa_n_mass: [f64; 2],
+    nbelt: [[f64; 2]; 3],
+    core: [[f64; 2]; SA_CORE_STATE_COUNT],
+    cbelt: [[f64; 2]; 3],
+    sa_c: [[f64; 2]; SA_C_FLANK_LEN],
+    z_completed: [f64; 2],
 }
 
 impl Tm1BranchState {
+    /// Initializes `t = 0` emission-neutrally across both `sa_n_mass` and `nbelt[0]` in both
+    /// orientations so `evaluate_signal_peptide_hmm_codes` is bit-exact invariant to `codes[0]`.
     #[inline]
-    fn new(code0: usize) -> Self {
-        let mut sa_n = [0.0_f64; SA_N_STATE_COUNT];
-        sa_n[0] = (1.0 - SIGNALP_SA_N_DIRECT_PROB) * f64::from(SIGNALP_EMIT_SA_N_32[code0]);
-        let nbelt = [
-            SIGNALP_SA_N_DIRECT_PROB * f64::from(SIGNALP_EMIT_SA_H_BELT_32[code0]),
-            0.0,
-            0.0,
-        ];
+    const fn new() -> Self {
         Self {
-            sa_n,
-            nbelt,
-            core: [0.0_f64; SA_CORE_STATE_COUNT],
-            cbelt: [0.0_f64; 3],
-            sa_c: [0.0_f64; SA_C_FLANK_LEN],
-            z_completed: 0.0,
+            sa_n_mass: [
+                1.0 - SIGNALP_SA_N_IN_DIRECT_PROB,
+                1.0 - SIGNALP_SA_N_OUT_DIRECT_PROB,
+            ],
+            nbelt: [
+                [SIGNALP_SA_N_IN_DIRECT_PROB, SIGNALP_SA_N_OUT_DIRECT_PROB],
+                [0.0, 0.0],
+                [0.0, 0.0],
+            ],
+            core: [[0.0_f64; 2]; SA_CORE_STATE_COUNT],
+            cbelt: [[0.0_f64; 2]; 3],
+            sa_c: [[0.0_f64; 2]; SA_C_FLANK_LEN],
+            z_completed: [0.0, 0.0],
         }
     }
 
     #[inline]
-    fn step(&mut self, code: usize) {
-        let e_sa_n = f64::from(SIGNALP_EMIT_SA_N_32[code]);
+    fn step(&mut self, t: usize, code: usize) {
+        let e_nbelt = f64::from(SIGNALP_EMIT_SA_H_BELT_N_32[code]);
         let e_core = f64::from(SIGNALP_EMIT_SA_H_CORE_32[code]);
-        let e_belt = f64::from(SIGNALP_EMIT_SA_H_BELT_32[code]);
-        let e_sa_c = f64::from(SIGNALP_EMIT_SA_C_32[code]);
 
-        let mut sa_n_to_nbelt = 0.0_f64;
-        for (val, &exit_p) in self.sa_n.iter().zip(SIGNALP_SA_N_EXIT_PROB.iter()) {
-            sa_n_to_nbelt += val * exit_p;
+        let [san_to_nb_in, san_to_nb_out] = if t <= SA_N_STATE_COUNT {
+            let p_in = SIGNALP_SA_N_IN_EXIT_PROB[t - 1];
+            let p_out = SIGNALP_SA_N_OUT_EXIT_PROB[t - 1];
+            let out_in = self.sa_n_mass[0] * p_in;
+            let out_out = self.sa_n_mass[1] * p_out;
+            self.sa_n_mass[0] *= (1.0 - p_in) * f64::from(SIGNALP_EMIT_SA_N_IN_32[code]);
+            self.sa_n_mass[1] *= (1.0 - p_out) * f64::from(SIGNALP_EMIT_SA_N_OUT_32[code]);
+            [out_in, out_out]
+        } else {
+            [0.0, 0.0]
+        };
+
+        let nb_to_core = self.nbelt[2];
+        self.nbelt[2] = [self.nbelt[1][0] * e_nbelt, self.nbelt[1][1] * e_nbelt];
+        self.nbelt[1] = [self.nbelt[0][0] * e_nbelt, self.nbelt[0][1] * e_nbelt];
+        self.nbelt[0] = [san_to_nb_in * e_nbelt, san_to_nb_out * e_nbelt];
+
+        if t < 3 {
+            return;
         }
-        for k in (1..SA_N_STATE_COUNT).rev() {
-            self.sa_n[k] = self.sa_n[k - 1] * (1.0 - SIGNALP_SA_N_EXIT_PROB[k - 1]) * e_sa_n;
+
+        let active_core = (t - 3).min(SA_CORE_STATE_COUNT);
+        let mut core_to_cb = [0.0_f64; 2];
+        if active_core >= SA_CORE_MIN_LEN {
+            for (val, &p) in self.core[(SA_CORE_MIN_LEN - 1)..active_core]
+                .iter()
+                .zip(SIGNALP_SA_CORE_EXIT_PROB[(SA_CORE_MIN_LEN - 1)..active_core].iter())
+            {
+                core_to_cb[0] += val[0] * p;
+                core_to_cb[1] += val[1] * p;
+            }
         }
-        self.sa_n[0] = 0.0;
-
-        let nbelt_to_core = self.nbelt[2];
-        self.nbelt[2] = self.nbelt[1] * e_belt;
-        self.nbelt[1] = self.nbelt[0] * e_belt;
-        self.nbelt[0] = sa_n_to_nbelt * e_belt;
-
-        let mut core_to_cbelt = 0.0_f64;
-        for (&val, &exit_p) in self.core[(SA_CORE_MIN_LEN - 1)..]
-            .iter()
-            .zip(SIGNALP_SA_CORE_EXIT_PROB[(SA_CORE_MIN_LEN - 1)..].iter())
-        {
-            core_to_cbelt += val * exit_p;
+        let next_core_hi = (t - 2).min(SA_CORE_STATE_COUNT);
+        for k in (1..next_core_hi).rev() {
+            let stay_e = (1.0 - SIGNALP_SA_CORE_EXIT_PROB[k - 1]) * e_core;
+            self.core[k] = [self.core[k - 1][0] * stay_e, self.core[k - 1][1] * stay_e];
         }
-        for k in (1..SA_CORE_STATE_COUNT).rev() {
-            self.core[k] = self.core[k - 1] * (1.0 - SIGNALP_SA_CORE_EXIT_PROB[k - 1]) * e_core;
+        self.core[0] = [nb_to_core[0] * e_core, nb_to_core[1] * e_core];
+
+        if t < 3 + SA_CORE_MIN_LEN {
+            return;
         }
-        self.core[0] = nbelt_to_core * e_core;
 
-        let cbelt_to_sa_c = self.cbelt[2];
-        self.cbelt[2] = self.cbelt[1] * e_belt;
-        self.cbelt[1] = self.cbelt[0] * e_belt;
-        self.cbelt[0] = core_to_cbelt * e_belt;
+        let e_cbelt = f64::from(SIGNALP_EMIT_SA_H_BELT_C_32[code]);
+        let cb_to_sac = self.cbelt[2];
+        self.cbelt[2] = [self.cbelt[1][0] * e_cbelt, self.cbelt[1][1] * e_cbelt];
+        self.cbelt[1] = [self.cbelt[0][0] * e_cbelt, self.cbelt[0][1] * e_cbelt];
+        self.cbelt[0] = [core_to_cb[0] * e_cbelt, core_to_cb[1] * e_cbelt];
 
+        if t < 6 + SA_CORE_MIN_LEN {
+            return;
+        }
+
+        let e_sa_c_out = f64::from(SIGNALP_EMIT_SA_C_OUT_32[code]);
+        let e_sa_c_in = f64::from(SIGNALP_EMIT_SA_C_IN_32[code]);
         for k in (1..SA_C_FLANK_LEN).rev() {
-            self.sa_c[k] = self.sa_c[k - 1] * e_sa_c;
+            self.sa_c[k][0] = self.sa_c[k - 1][0] * e_sa_c_out;
+            self.sa_c[k][1] = self.sa_c[k - 1][1] * e_sa_c_in;
         }
-        self.sa_c[0] = cbelt_to_sa_c * e_sa_c;
-        self.z_completed += self.sa_c[SA_C_FLANK_LEN - 1];
+        self.sa_c[0] = [cb_to_sac[0] * e_sa_c_out, cb_to_sac[1] * e_sa_c_in];
+        self.z_completed[0] += self.sa_c[SA_C_FLANK_LEN - 1][0];
+        self.z_completed[1] += self.sa_c[SA_C_FLANK_LEN - 1][1];
     }
 
-    /// Finalizes TM1 partition function including helices of length `>= 15` spanning past or
-    /// finishing their C-terminal stop-transfer flank near the 70-aa prefix boundary.
+    /// Finalizes the 2-orientation mixture TM1 partition function
+    /// `Z_TM1 = pi_in * Z_TM1(N_in) + (1 - pi_in) * Z_TM1(N_out)`, conserving exact unit
+    /// expectation `E_BG[Z_TM1] == 1.0`.
     #[inline]
     fn finish_z(&self) -> f64 {
-        let mut z = self.z_completed + self.cbelt[0] + self.cbelt[1] + self.cbelt[2];
-        for &v in &self.sa_c[..(SA_C_FLANK_LEN - 1)] {
-            z += v;
+        let mut z_in = self.z_completed[0] + self.cbelt[0][0] + self.cbelt[1][0] + self.cbelt[2][0];
+        let mut z_out =
+            self.z_completed[1] + self.cbelt[0][1] + self.cbelt[1][1] + self.cbelt[2][1];
+        for v in &self.sa_c[..(SA_C_FLANK_LEN - 1)] {
+            z_in += v[0];
+            z_out += v[1];
         }
-        for &val in &self.core[(SA_CORE_MIN_LEN - 1)..] {
-            z += val;
+        for val in &self.core[(SA_CORE_MIN_LEN - 1)..] {
+            z_in += val[0];
+            z_out += val[1];
         }
-        z
+        SIGNALP_TM1_PRIOR_N_IN * z_in + (1.0 - SIGNALP_TM1_PRIOR_N_IN) * z_out
     }
 }
+
+// Compile-time enforcement of INV-S1A-ZERO-HEAP-HMM-1 (< 4 KiB total stack working set).
+const _: () = {
+    let total_stack_bytes = core::mem::size_of::<SpBranchState>()
+        + core::mem::size_of::<Tm1BranchState>()
+        + core::mem::size_of::<[f64; SIGNALP_HMM_MAX_CLEAVAGE_POS + 1]>()
+        + core::mem::size_of::<[u8; SIGNALP_HMM_MAX_PREFIX_LEN]>()
+        + core::mem::size_of::<[f32; SIGNALP_HMM_MAX_CLEAVAGE_POS + 1]>();
+    assert!(total_stack_bytes < 4096);
+};
 
 /// Evaluates the 3-state Nielsen & Krogh (1998) SignalP-HMM on a terminus-tagged
 /// [`PolypeptideSlice`] (`INV-POLYPEPTIDE-SLICE-TOTALITY-1`, `INV-S1A-ZERO-HEAP-HMM-1`).
@@ -356,15 +424,14 @@ pub fn evaluate_signal_peptide_hmm_codes(
 
 fn eval_hmm_prefix_codes(codes: &[u8]) -> SignalPeptideHmmPosterior {
     let lim = codes.len();
-    let code0 = usize::from(codes[0] & 0x1F);
-    let mut sp = SpBranchState::new(code0);
-    let mut tm1 = Tm1BranchState::new(code0);
+    let mut sp = SpBranchState::new();
+    let mut tm1 = Tm1BranchState::new();
     let mut site_mass = [0.0_f64; SIGNALP_HMM_MAX_CLEAVAGE_POS + 1];
 
     for t in 1..lim {
         let cd = usize::from(codes[t] & 0x1F);
-        let c_m1 = sp.step(cd);
-        tm1.step(cd);
+        let c_m1 = sp.step(t, cd);
+        tm1.step(t, cd);
 
         let cleave_pos1 = t + 1;
         if (SIGNALP_HMM_MIN_CLEAVAGE_POS..=SIGNALP_HMM_MAX_CLEAVAGE_POS).contains(&cleave_pos1)
@@ -372,9 +439,13 @@ fn eval_hmm_prefix_codes(codes: &[u8]) -> SignalPeptideHmmPosterior {
         {
             let p1 = usize::from(codes[t + 1] & 0x1F);
             let p2 = usize::from(codes[t + 2] & 0x1F);
-            let mass = c_m1
+            let mut mass = c_m1
                 * f64::from(SIGNALP_EMIT_CLEAVE_5X32[3][p1])
                 * f64::from(SIGNALP_EMIT_CLEAVE_5X32[4][p2]);
+            let mp_end = lim.min(t + 3 + M_POST_FLANK_LEN);
+            for &raw_mp in &codes[(t + 3)..mp_end] {
+                mass *= f64::from(SIGNALP_EMIT_M_POST_32[usize::from(raw_mp & 0x1F)]);
+            }
             site_mass[cleave_pos1] = mass;
         }
     }
@@ -415,8 +486,9 @@ fn finalize_posterior(
     } else {
         0.0
     };
+    let sp_weight = SIGNALP_PRIOR_SP * SIGNALP_SP_INV_REACHABLE_MASS;
     let w_bg = SIGNALP_PRIOR_BG;
-    let w_sp = SIGNALP_PRIOR_SP * z_sp;
+    let w_sp = sp_weight * z_sp;
     let w_tm1 = SIGNALP_PRIOR_TM1 * safe_tm1;
     let z_total = w_bg + w_sp + w_tm1;
     if !(z_total > 0.0 && z_total.is_finite()) {
@@ -439,7 +511,7 @@ fn finalize_posterior(
     let mut cum = 0.0_f64;
     for (pos1, &mass) in site_mass.iter().enumerate().skip(1) {
         if mass > 0.0 && mass.is_finite() {
-            cum += SIGNALP_PRIOR_SP * mass * inv_z;
+            cum += sp_weight * mass * inv_z;
         }
         #[expect(
             clippy::cast_possible_truncation,
@@ -463,9 +535,14 @@ fn finalize_posterior(
 #[cfg(test)]
 mod tests {
     use super::super::signalp_hmm_luts::{
-        SIGNALP_BG_FREQ_20, SIGNALP_EMIT_C_PRE_32, SIGNALP_EMIT_CLEAVE_5X32, SIGNALP_EMIT_H_32,
-        SIGNALP_EMIT_N_32, SIGNALP_EMIT_SA_C_32, SIGNALP_EMIT_SA_H_BELT_32,
-        SIGNALP_EMIT_SA_H_CORE_32, SIGNALP_EMIT_SA_N_32,
+        SIGNALP_BG_FREQ_20, SIGNALP_C_PRE_ENTRY_PROB, SIGNALP_EMIT_C_PRE_32,
+        SIGNALP_EMIT_CLEAVE_5X32, SIGNALP_EMIT_H_32, SIGNALP_EMIT_M_POST_32, SIGNALP_EMIT_N_32,
+        SIGNALP_EMIT_SA_C_IN_32, SIGNALP_EMIT_SA_C_OUT_32, SIGNALP_EMIT_SA_H_BELT_C_32,
+        SIGNALP_EMIT_SA_H_BELT_N_32, SIGNALP_EMIT_SA_H_CORE_32, SIGNALP_EMIT_SA_N_IN_32,
+        SIGNALP_EMIT_SA_N_OUT_32, SIGNALP_H_EXIT_PROB, SIGNALP_N_EXIT_PROB, SIGNALP_PRIOR_BG,
+        SIGNALP_PRIOR_SP, SIGNALP_PRIOR_TM1, SIGNALP_SA_CORE_EXIT_PROB,
+        SIGNALP_SA_N_IN_DIRECT_PROB, SIGNALP_SA_N_IN_EXIT_PROB, SIGNALP_SA_N_OUT_DIRECT_PROB,
+        SIGNALP_SA_N_OUT_EXIT_PROB, SIGNALP_SP_INV_REACHABLE_MASS, SIGNALP_TM1_PRIOR_N_IN,
     };
     use super::*;
     use crate::types::Residue;
@@ -474,9 +551,21 @@ mod tests {
         s.bytes().filter_map(Residue::from_ascii).collect()
     }
 
+    fn hazards_to_pmf(hazards: &[f64]) -> Vec<f64> {
+        let mut surv = 1.0_f64;
+        let mut pmf = Vec::with_capacity(hazards.len());
+        for &h in hazards {
+            assert!((0.0..=1.0).contains(&h), "Hazard {h} out of [0, 1]");
+            let p = surv * h;
+            pmf.push(p);
+            surv = (surv - p).max(0.0);
+        }
+        pmf
+    }
+
     #[test]
-    fn emission_tables_are_column_normalized_against_leak_free_background() {
-        let tables: [(&str, &[f32; 32]); 12] = [
+    fn emission_tables_are_column_normalized_and_bounded_against_leak_free_background() {
+        let tables: [(&str, &[f32; 32]); 16] = [
             ("n", &SIGNALP_EMIT_N_32),
             ("h", &SIGNALP_EMIT_H_32),
             ("c_pre", &SIGNALP_EMIT_C_PRE_32),
@@ -485,18 +574,22 @@ mod tests {
             ("cleave_-1", &SIGNALP_EMIT_CLEAVE_5X32[2]),
             ("cleave_+1", &SIGNALP_EMIT_CLEAVE_5X32[3]),
             ("cleave_+2", &SIGNALP_EMIT_CLEAVE_5X32[4]),
-            ("sa_n", &SIGNALP_EMIT_SA_N_32),
+            ("m_post", &SIGNALP_EMIT_M_POST_32),
+            ("sa_n_in", &SIGNALP_EMIT_SA_N_IN_32),
+            ("sa_n_out", &SIGNALP_EMIT_SA_N_OUT_32),
+            ("sa_h_belt_n", &SIGNALP_EMIT_SA_H_BELT_N_32),
             ("sa_h_core", &SIGNALP_EMIT_SA_H_CORE_32),
-            ("sa_h_belt", &SIGNALP_EMIT_SA_H_BELT_32),
-            ("sa_c", &SIGNALP_EMIT_SA_C_32),
+            ("sa_h_belt_c", &SIGNALP_EMIT_SA_H_BELT_C_32),
+            ("sa_c_out", &SIGNALP_EMIT_SA_C_OUT_32),
+            ("sa_c_in", &SIGNALP_EMIT_SA_C_IN_32),
         ];
         for (name, tbl) in tables {
             let mut sum = 0.0_f64;
             for (a, (&raw_r, &bg)) in tbl[..20].iter().zip(SIGNALP_BG_FREQ_20.iter()).enumerate() {
                 let r = f64::from(raw_r);
                 assert!(
-                    (0.002..=25.0).contains(&r),
-                    "{name}[{a}] out of safe bounds: {r}"
+                    (0.004..=24.0).contains(&r),
+                    "{name}[{a}] out of strict [0.004, 24.0] bounds: {r}"
                 );
                 sum += bg * r;
             }
@@ -504,6 +597,15 @@ mod tests {
                 (sum - 1.0).abs() <= 1e-5,
                 "Emission table {name} column expectation {sum} != 1.0"
             );
+            // Exact IUPAC ambiguous midpoints: B=(D,N), Z=(E,Q), J=(I,L)
+            for (amb, ca, cb) in [(20usize, 2usize, 11usize), (21, 3, 13), (22, 7, 9)] {
+                let expected = f32::midpoint(tbl[ca], tbl[cb]);
+                assert!(
+                    (tbl[amb] - expected).abs() <= 1e-5,
+                    "{name}[{amb}] IUPAC midpoint mismatch: {} vs {expected}",
+                    tbl[amb]
+                );
+            }
             // Non-canonical U/O/X and unused 5-bit slots must be neutral 1.0
             for (offset, &val) in tbl[23..].iter().enumerate() {
                 let slot = offset + 23;
@@ -513,6 +615,120 @@ mod tests {
                 );
             }
         }
+        // Biochemical SPase-I P1' != Proline upper cap <= 0.005
+        assert!(
+            SIGNALP_EMIT_CLEAVE_5X32[3][12] <= 0.005,
+            "cleave[+1, Pro] must satisfy steric cap <= 0.005, got {}",
+            SIGNALP_EMIT_CLEAVE_5X32[3][12]
+        );
+    }
+
+    #[test]
+    fn durations_priors_and_truncated_support_bayes_factors_conserve_exact_unit_mass() {
+        let prior_sum = SIGNALP_PRIOR_BG + SIGNALP_PRIOR_SP + SIGNALP_PRIOR_TM1;
+        assert!(
+            (prior_sum - 1.0).abs() <= 1e-6,
+            "Class priors sum {prior_sum} != 1.0"
+        );
+        const {
+            assert!(SIGNALP_PRIOR_BG > 0.0 && SIGNALP_PRIOR_SP > 0.0 && SIGNALP_PRIOR_TM1 > 0.0);
+        }
+
+        let n_pmf = hazards_to_pmf(&SIGNALP_N_EXIT_PROB);
+        assert!((n_pmf.iter().sum::<f64>() - 1.0).abs() <= 1e-6);
+        assert!((SIGNALP_N_EXIT_PROB[N_STATE_COUNT - 1] - 1.0).abs() <= 1e-12);
+
+        for &h in &SIGNALP_H_EXIT_PROB[..(H_MIN_LEN - 1)] {
+            assert_eq!(h, 0.0);
+        }
+        let h_pmf = hazards_to_pmf(&SIGNALP_H_EXIT_PROB);
+        assert!((h_pmf.iter().sum::<f64>() - 1.0).abs() <= 1e-6);
+        assert!((SIGNALP_H_EXIT_PROB[H_STATE_COUNT - 1] - 1.0).abs() <= 1e-12);
+
+        assert!((SIGNALP_C_PRE_ENTRY_PROB.iter().sum::<f64>() - 1.0).abs() <= 1e-6);
+
+        const {
+            assert!(SIGNALP_TM1_PRIOR_N_IN > 0.0 && SIGNALP_TM1_PRIOR_N_IN < 1.0);
+        }
+        for (direct, exit_probs) in [
+            (SIGNALP_SA_N_IN_DIRECT_PROB, &SIGNALP_SA_N_IN_EXIT_PROB),
+            (SIGNALP_SA_N_OUT_DIRECT_PROB, &SIGNALP_SA_N_OUT_EXIT_PROB),
+        ] {
+            let sa_n_pmf = hazards_to_pmf(exit_probs);
+            let sa_n_tot = direct + (1.0 - direct) * sa_n_pmf.iter().sum::<f64>();
+            assert!((sa_n_tot - 1.0).abs() <= 1e-6);
+            assert!((exit_probs[SA_N_STATE_COUNT - 1] - 1.0).abs() <= 1e-12);
+        }
+
+        for &h in &SIGNALP_SA_CORE_EXIT_PROB[..(SA_CORE_MIN_LEN - 1)] {
+            assert_eq!(h, 0.0);
+        }
+        let sa_core_pmf = hazards_to_pmf(&SIGNALP_SA_CORE_EXIT_PROB);
+        assert!((sa_core_pmf.iter().sum::<f64>() - 1.0).abs() <= 1e-6);
+        assert!((SIGNALP_SA_CORE_EXIT_PROB[SA_CORE_STATE_COUNT - 1] - 1.0).abs() <= 1e-12);
+
+        // Evaluating a 70-aa neutral sequence (slot 25 = 'X' -> ratio 1.0 across all 16 tables)
+        // must yield exact E_BG[Z_SP] == 1.0 and E_BG[Z_TM1] == 1.0, so posteriors match priors!
+        let neutral_70 = [25u8; SIGNALP_HMM_MAX_PREFIX_LEN];
+        let post = evaluate_signal_peptide_hmm_codes(&neutral_70, SequenceTermini::BOTH_INTACT);
+        assert!(
+            (f64::from(post.p_sp) - SIGNALP_PRIOR_SP).abs() <= 1e-4,
+            "Neutral 70-aa p_sp {} != prior {}",
+            post.p_sp,
+            SIGNALP_PRIOR_SP
+        );
+        assert!(
+            (f64::from(post.p_tm1_anchor) - SIGNALP_PRIOR_TM1).abs() <= 1e-4,
+            "Neutral 70-aa p_tm1 {} != prior {}",
+            post.p_tm1_anchor,
+            SIGNALP_PRIOR_TM1
+        );
+        assert!(
+            (f64::from(post.p_cytosolic()) - SIGNALP_PRIOR_BG).abs() <= 1e-4,
+            "Neutral 70-aa p_bg {} != prior {}",
+            post.p_cytosolic(),
+            SIGNALP_PRIOR_BG
+        );
+        const {
+            assert!(SIGNALP_SP_INV_REACHABLE_MASS >= 1.0 && SIGNALP_SP_INV_REACHABLE_MASS < 2.0);
+        }
+    }
+
+    #[test]
+    fn enforces_full_t0_initiator_met_invariance_and_mature_flank_discrimination() {
+        let igk = parse_seq(
+            "METDTLLLWVLLLWVPGSTGDIVLTQSPASLAVSLGQRATISCRASESVDSYGNSFMHWYQQKPGQPPKLLIYLASN",
+        );
+        let cyp3a4 = parse_seq(
+            "MALIPDLAMETWLLLAVSLVLLYLYGTHSHGLFKKLGIPGPTPLPFLGNILSYHKGFCMFDMECHKKYGKVWGFY",
+        );
+        for base_seq in [&igk, &cyp3a4] {
+            let mut codes: Vec<u8> = base_seq.iter().map(|r| r.as_u8()).collect();
+            let baseline = evaluate_signal_peptide_hmm_codes(&codes, SequenceTermini::BOTH_INTACT);
+            for aa in 0u8..20u8 {
+                codes[0] = aa;
+                let mutated =
+                    evaluate_signal_peptide_hmm_codes(&codes, SequenceTermini::BOTH_INTACT);
+                assert_eq!(
+                    mutated, baseline,
+                    "t=0 mutation to code {aa} broke 3-branch initiator-Met invariance"
+                );
+            }
+        }
+
+        // Mature soluble flank (+3..=+8) vs continuing hydrophobic TM helix flank after cleavage
+        let soluble_flank =
+            parse_seq("MKKLLLLLLLLLLSSAQADDDDDKKKKKEEEEERRRRRQQQQQNNNNNTTTTTSSSSSAAAAAGGGGGPPPPP");
+        let hydro_flank =
+            parse_seq("MKKLLLLLLLLLLSSAQALLLLLIIIIIVVVVVLLLLLQQQQQNNNNNTTTTTSSSSSAAAAAGGGGGPPPPP");
+        let p_sol = evaluate_signal_peptide_hmm(PolypeptideSlice::full_length(&soluble_flank));
+        let p_hyd = evaluate_signal_peptide_hmm(PolypeptideSlice::full_length(&hydro_flank));
+        assert!(
+            p_sol.p_sp > p_hyd.p_sp,
+            "Soluble mature flank must score higher SP posterior than continuing hydrophobic flank: sol={} vs hyd={}",
+            p_sol.p_sp,
+            p_hyd.p_sp
+        );
     }
 
     #[test]
