@@ -1922,6 +1922,40 @@ impl HoistedClusterEpistasisTable {
         self
     }
 
+    /// Lazily upgrades this hoisted table to generative 21-state `AsymmetricPlmDca` directly
+    /// from its lossless `col_residue_masks` (`INV-PLMDCA-LAZY-GATE-1`).
+    ///
+    /// Returns `true` iff a fresh `AsymmetricPlmDca` model solved cleanly and atomically reset
+    /// pre-upgrade 3D/APC gating state (`gating_mode = ApcBackgroundCorrected`, `contacts_3d = None`,
+    /// cleared `apc_background`, and freshly ranked `top_couplings` with zero stale pre-upgrade
+    /// `distance_angstroms`), ready for the caller's canonical 3D annotation & contact-gating pass.
+    /// Returns `false` leaving `self` completely untouched if already solved as `AsymmetricPlmDca`,
+    /// below `MIN_EPISTASIS_PAIRWISE_NEFF`, or if `plmDCA` abstains.
+    pub fn try_upgrade_potts_from_bitmasks_for_lazy_plmdca(&mut self, top_k_budget: usize) -> bool {
+        if self.effective_neff < MIN_EPISTASIS_PAIRWISE_NEFF
+            || self.potts_regime() == PottsSolverRegime::AsymmetricPlmDca
+        {
+            return false;
+        }
+        let outcome = solve_potts_from_bitmasks(
+            &self.col_residue_masks,
+            usize::from(self.sampled_rows),
+            self.effective_neff,
+            None,
+            PottsSolverConfig::default(),
+        );
+        let Some(model) = outcome.model else {
+            return false;
+        };
+        self.gating_mode = EpistasisGatingMode::ApcBackgroundCorrected;
+        self.contacts_3d = None;
+        self.clear_apc_background();
+        self.epistasis_report.top_couplings.clear();
+        self.potts_state = PottsTableState::Solved(Box::new(model));
+        self.upgrade_epistasis_report_with_potts(top_k_budget);
+        true
+    }
+
     fn apply_potts_solve_outcome(&mut self, outcome: PottsSolveOutcome, top_k_budget: usize) {
         match outcome.model {
             Some(model) => {

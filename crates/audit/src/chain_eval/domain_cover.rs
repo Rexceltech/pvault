@@ -19,7 +19,8 @@ use pvault_core::biophysics::{
 };
 use pvault_core::epistasis::{
     ColumnEpistasisReport, ConstructFitnessSummary, EpistasisGatingMode, FitnessScope,
-    GLOCAL_MIN_DOMAIN_LEN, MutationalEffectClass, PairwiseIndelIdentity,
+    GLOCAL_MIN_DOMAIN_LEN, MIN_EPISTASIS_PAIRWISE_NEFF, MutationalEffectClass,
+    PairwiseIndelIdentity, PottsSolvePolicy, PottsSolverRegime,
     compute_pairwise_indel_consistent_identity,
 };
 use pvault_core::types::{
@@ -498,6 +499,158 @@ const MIN_EXPLICIT_PARENT_ALIGNED_PCT_ID: f32 = 50.0;
 /// terminal deletion window while preventing `50–268 MiB` polyprotein Gotoh trace allocations.
 const EXPLICIT_PARENT_VIEWPORT_PAD_AA: usize = 25;
 
+/// Closed 1-byte classification of whether a construct's expressed N-terminal `Met1`
+/// (`construct_pos0 == 0`) is a synthetic cloning initiator prepended onto an N-terminally
+/// truncated internal domain (`INV-AUDIT-SYNTHETIC-M1-EXEMPT-4`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum InitiatorMet1Exemption {
+    #[default]
+    None = 0,
+    ExemptLeadingMet1 = 1,
+}
+
+const _: () = assert!(core::mem::size_of::<InitiatorMet1Exemption>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<InitiatorMet1Exemption>>() == 1);
+
+impl InitiatorMet1Exemption {
+    #[inline]
+    pub(super) const fn is_exempt(self) -> bool {
+        matches!(self, Self::ExemptLeadingMet1)
+    }
+}
+
+/// Minimum contiguous post-`Met1` local domain window (`5..=10 aa`) and exact WT identity (`>= 80%`)
+/// required to classify leading `query[0] == Met` at `construct_pos0 == 0` as a synthetic cloning
+/// initiator rather than a real N-terminal mutation or mismatch cluster
+/// (`INV-AUDIT-SYNTHETIC-M1-EXEMPT-4`).
+const SYNTHETIC_M1_MIN_BODY_WINDOW_AA: usize = 5;
+const SYNTHETIC_M1_MAX_BODY_WINDOW_AA: usize = 10;
+
+/// Detects whether `query_slice[0] == Residue::M` at expressed construct position `0` is a
+/// synthetic cloning initiator `Met1` aligned to an internal non-Met reference residue
+/// `ref_pos0 > 0` immediately preceding a contiguous `>= 80%`-identical WT domain body
+/// (`INV-AUDIT-SYNTHETIC-M1-EXEMPT-4`).
+pub(super) fn detect_synthetic_initiator_m1_from_projection(
+    query_slice: &[Residue],
+    ref_slice: &[Residue],
+    proj: &FrameProjection<Construct, Construct>,
+    starts_at_expressed_pos0: bool,
+) -> InitiatorMet1Exemption {
+    if !starts_at_expressed_pos0
+        || query_slice.len() <= SYNTHETIC_M1_MIN_BODY_WINDOW_AA
+        || query_slice[0] != Residue::M
+    {
+        return InitiatorMet1Exemption::None;
+    }
+    let (ref_pos0, body_ref_start0) = match proj
+        .project_raw_0based(0)
+        .map(pvault_core::types::Pos0::as_usize)
+    {
+        // Case A (e.g., p53 L93M where BLOSUM62(M, L) > 0): M1 aligns directly onto internal `ref_pos0 > 0`.
+        Some(r0) if r0 > 0 => (r0, r0.saturating_add(1)),
+        // Case B (e.g., EGFR E711M where BLOSUM62(M, E) < 0): local SW clips M1 (`None`) and anchors
+        // `query[1]` onto internal `body_ref_start0 >= 2` (so replaced `ref_pos0 = b0 - 1 >= 1 > 0`).
+        None => {
+            let Some(b0) = proj
+                .project_raw_0based(1)
+                .map(pvault_core::types::Pos0::as_usize)
+            else {
+                return InitiatorMet1Exemption::None;
+            };
+            if b0 < 2 {
+                return InitiatorMet1Exemption::None;
+            }
+            (b0 - 1, b0)
+        }
+        Some(_) => return InitiatorMet1Exemption::None,
+    };
+    if ref_slice.get(ref_pos0).copied() == Some(Residue::M) {
+        return InitiatorMet1Exemption::None;
+    }
+    let window_len = (query_slice.len() - 1).min(SYNTHETIC_M1_MAX_BODY_WINDOW_AA);
+    if body_ref_start0.saturating_add(window_len) > ref_slice.len() {
+        return InitiatorMet1Exemption::None;
+    }
+    let mut exact = 0usize;
+    for k in 0..window_len {
+        let expected_ref = body_ref_start0 + k;
+        if proj
+            .project_raw_0based(1 + k)
+            .map(pvault_core::types::Pos0::as_usize)
+            == Some(expected_ref)
+            && query_slice[1 + k] == ref_slice[expected_ref]
+        {
+            exact += 1;
+        }
+    }
+    if exact.saturating_mul(5) >= window_len.saturating_mul(4) {
+        InitiatorMet1Exemption::ExemptLeadingMet1
+    } else {
+        InitiatorMet1Exemption::None
+    }
+}
+
+/// Convenience wrapper building a `FrameProjection` only when all cheap leading-`Met1`
+/// preconditions pass (`INV-AUDIT-SYNTHETIC-M1-EXEMPT-4`).
+pub(crate) fn detect_synthetic_initiator_m1_vs_ref(
+    query_slice: &[Residue],
+    ref_slice: &[Residue],
+    starts_at_expressed_pos0: bool,
+) -> InitiatorMet1Exemption {
+    if !starts_at_expressed_pos0
+        || query_slice.len() <= SYNTHETIC_M1_MIN_BODY_WINDOW_AA
+        || ref_slice.len() <= SYNTHETIC_M1_MIN_BODY_WINDOW_AA
+        || query_slice[0] != Residue::M
+    {
+        return InitiatorMet1Exemption::None;
+    }
+    let proj = FrameProjection::<Construct, Construct>::build(query_slice, ref_slice);
+    detect_synthetic_initiator_m1_from_projection(query_slice, ref_slice, &proj, true)
+}
+
+/// Drops local index `0` from `residue_map`, shifting the leading segment's start by `+1` so
+/// `&window_res[1..]` projects onto exact original 1-based construct coordinates while preserving
+/// the unshifted `boundary_anchor` (`INV-AUDIT-SYNTHETIC-M1-EXEMPT-4`).
+fn drop_leading_residue_from_map(
+    residue_map: &DomainResidueMap,
+    seq_len: usize,
+) -> DomainResidueMap {
+    let mut shifted_segs = Vec::with_capacity(residue_map.segments().len());
+    let mut skipped_first = false;
+    for seg in residue_map.segments() {
+        if skipped_first {
+            shifted_segs.push((seg.construct_start0, seg.construct_end0()));
+        } else {
+            skipped_first = true;
+            if seg.len > 1 {
+                shifted_segs.push((seg.construct_start0.saturating_add(1), seg.construct_end0()));
+            }
+        }
+    }
+    DomainResidueMap::from_segments_0based(&shifted_segs, seq_len)
+}
+
+/// Resolves the initial [`PottsSolvePolicy`] for a chain or domain before violation/fitness
+/// evaluation (`INV-PLMDCA-LAZY-GATE-1`).
+#[inline]
+const fn initial_potts_solve_policy(
+    query: &ConstructAuditQuery<'_>,
+    explicit_parent: Option<&ResolvedParentChain>,
+    is_primary_domain: bool,
+) -> PottsSolvePolicy {
+    if explicit_parent.is_some() || query.cluster_selector.is_some() || query.include_rescue {
+        return PottsSolvePolicy::GenerativePlmDca;
+    }
+    if is_primary_domain && (query.batch_construct_seqs.is_some() || query.dms_span.is_some()) {
+        return PottsSolvePolicy::GenerativePlmDca;
+    }
+    if is_primary_domain && query.include_epistasis {
+        return PottsSolvePolicy::ContactMfDcaOnly;
+    }
+    PottsSolvePolicy::Skip
+}
+
 #[derive(Copy, Clone, Debug)]
 struct AlignedExplicitParentSlice {
     q_lo: usize,
@@ -506,6 +659,7 @@ struct AlignedExplicitParentSlice {
     p_hi: usize,
     padded_p_lo: usize,
     padded_p_hi: usize,
+    initiator_m1_exemption: InitiatorMet1Exemption,
 }
 
 #[expect(
@@ -516,18 +670,26 @@ fn align_query_slice_to_explicit_parent(
     query_slice: &[Residue],
     parent_res: &[Residue],
     min_query_cov_pct: Option<usize>,
+    starts_at_expressed_pos0: bool,
 ) -> Option<AlignedExplicitParentSlice> {
     if query_slice.is_empty() || parent_res.is_empty() {
         return None;
     }
     let proj = FrameProjection::<Construct, Construct>::build(query_slice, parent_res);
+    let initiator_m1_exemption = detect_synthetic_initiator_m1_from_projection(
+        query_slice,
+        parent_res,
+        &proj,
+        starts_at_expressed_pos0,
+    );
     let mut aligned_cols = 0usize;
     let mut exact_matches = 0usize;
     let mut first_q = None;
     let mut last_q = 0usize;
     let mut first_p = None;
     let mut last_p = 0usize;
-    for (qi, &q_aa) in query_slice.iter().enumerate() {
+    let start_qi = usize::from(initiator_m1_exemption.is_exempt());
+    for (qi, &q_aa) in query_slice.iter().enumerate().skip(start_qi) {
         if let Some(p0) = proj.project_raw_0based(qi) {
             let pi = p0.as_usize();
             if let Some(&p_aa) = parent_res.get(pi) {
@@ -552,8 +714,9 @@ fn align_query_slice_to_explicit_parent(
     if aligned_pct_id < MIN_EXPLICIT_PARENT_ALIGNED_PCT_ID {
         return None;
     }
+    let effective_query_len = query_slice.len().saturating_sub(start_qi).max(1);
     if let Some(min_cov) = min_query_cov_pct
-        && aligned_cols.saturating_mul(100) < query_slice.len().saturating_mul(min_cov)
+        && aligned_cols.saturating_mul(100) < effective_query_len.saturating_mul(min_cov)
     {
         return None;
     }
@@ -568,6 +731,7 @@ fn align_query_slice_to_explicit_parent(
         p_hi: last_p,
         padded_p_lo,
         padded_p_hi,
+        initiator_m1_exemption,
     })
 }
 
@@ -1556,6 +1720,7 @@ impl MultiDomainFitnessAccumulator {
 struct WindowViolationEvalArgs<'a> {
     centroid_res: &'a [Residue],
     window_res: &'a [Residue],
+    full_chain_len: usize,
     residue_map: &'a DomainResidueMap,
     clade_profile: &'a CladeConservationProfile,
     contact_positions: &'a [CentroidCol0],
@@ -1563,6 +1728,7 @@ struct WindowViolationEvalArgs<'a> {
     is_exact_vault_member: bool,
     has_explicit_reference_parent: bool,
     explicit_parent_residues: Option<&'a [Residue]>,
+    explicit_parent_m1_exemption: Option<InitiatorMet1Exemption>,
     best_parent_member_residues: Option<&'a [Residue]>,
     domain_attribution: Option<&'a DomainAttributionDto>,
 }
@@ -1895,6 +2061,7 @@ pub(crate) struct MultiDomainFitnessInput<'a> {
     pub(crate) parent_denom: usize,
     pub(crate) parent_scored_cols: usize,
     pub(crate) parent_scored_span: Option<ConstructSpan1>,
+    pub(crate) parent_m1_exempt: bool,
 }
 
 #[derive(Copy, Clone, Default)]
@@ -1954,7 +2121,12 @@ fn build_multidomain_explicit_parent_fitness_outcome(
     summary.fitness_scope = Some(fitness_scope);
     summary.unscored_out_of_domain_positions = match (fitness_scope, inp.mature_view) {
         (FitnessScope::DomainScoped { scored_span, .. }, Some(mature)) => {
-            collect_unscored_out_of_domain_positions(mature, &parent.residues, scored_span)
+            let mut unscored =
+                collect_unscored_out_of_domain_positions(mature, &parent.residues, scored_span);
+            if inp.parent_m1_exempt {
+                unscored.retain(|p| p.get() != 1);
+            }
+            unscored
         }
         _ => Vec::new(),
     };
@@ -2130,6 +2302,7 @@ struct MultiDomainEvalState {
     parent_denom: usize,
     parent_scored_cols: usize,
     parent_scored_span: Option<ConstructSpan1>,
+    parent_m1_exempt: bool,
     parent_guard_flags: ParentWindowGuardFlags,
     fitness_contributing_windows: Vec<(DomainResidueMap, Vec<Option<CentroidCol0>>)>,
     scope_guards: DomainScopedFitnessGuards,
@@ -2371,6 +2544,25 @@ fn needs_3d_indel_context(
     parent.is_some_and(|p| !is_ungapped_1to1(p))
 }
 
+fn collect_scoped_unscored_positions(
+    fitness_scope: FitnessScope,
+    mature: MatureCargoView<'_>,
+    parent_residues: &[Residue],
+    m1_exempt: InitiatorMet1Exemption,
+) -> Vec<ConstructPos1> {
+    match fitness_scope {
+        FitnessScope::DomainScoped { scored_span, .. } => {
+            let mut unscored =
+                collect_unscored_out_of_domain_positions(mature, parent_residues, scored_span);
+            if m1_exempt.is_exempt() {
+                unscored.retain(|p| p.get() != 1);
+            }
+            unscored
+        }
+        FitnessScope::WholeCargo => Vec::new(),
+    }
+}
+
 fn evaluate_and_finalize_non_exact_single_fitness(
     inp: &SingleChainFitnessInput<'_>,
     mature: MatureCargoView<'_>,
@@ -2379,6 +2571,14 @@ fn evaluate_and_finalize_non_exact_single_fitness(
     mpnn_cache: &mut super::mpnn::ChainMpnnCache,
 ) -> FitnessEvalOutcome {
     let explicit_cluster = inp.unanchored_guard.anchoring.is_explicit();
+    let mat_s0 = mature_bounds_0based(Some(mature)).map_or(0, |(s0, _)| s0);
+    let m1_exempt =
+        detect_synthetic_initiator_m1_vs_ref(mature.residues(), pref.parent_residues, mat_s0 == 0);
+    let eval_mature: &[Residue] = if m1_exempt.is_exempt() {
+        &mature.residues()[1..]
+    } else {
+        mature.residues()
+    };
     let has_core_del =
         has_high_confidence_core_deletion(inp.violations, inp.unanchored_guard.anchoring);
     let violation_cap = FitnessViolationSeverityCap::from_violations(inp.violations);
@@ -2388,7 +2588,7 @@ fn evaluate_and_finalize_non_exact_single_fitness(
     let has_radical_core = if !explicit_cluster && !has_violation_escalation {
         let radical = inp.p3d_opt.is_some()
             && has_parent_relative_radical_buried_core_mutation(&RadicalBuriedCoreCheck {
-                mature_residues: mature.residues(),
+                mature_residues: eval_mature,
                 parent_residues: pref.parent_residues,
                 clade_profile: inp.clade_profile,
                 hoisted: inp.hoisted,
@@ -2405,7 +2605,7 @@ fn evaluate_and_finalize_non_exact_single_fitness(
         false
     };
     let needs_indel_3d = needs_3d_indel_context(
-        mature.residues(),
+        eval_mature,
         pref.use_parent_member.then_some(pref.parent_residues),
         &inp.hoisted.centroid_residues,
     );
@@ -2429,34 +2629,26 @@ fn evaluate_and_finalize_non_exact_single_fitness(
     let mut fit = if pref.use_parent_member {
         inp.hoisted
             .evaluate_construct_relative_to_parent_glocal_with_3d(
-                mature.residues(),
+                eval_mature,
                 pref.parent_residues,
                 indel_3d_ctx,
             )
     } else {
         inp.hoisted.evaluate_construct_residues_with_mode_and_3d(
-            mature.residues(),
+            eval_mature,
             pvault_core::epistasis::AlignmentFrameMode::GlocalDomainOverhang,
             indel_3d_ctx,
         )
     };
     fit.reference_accession = pref.ref_acc;
-    if let Some(ens) = maybe_apply_mpnn_single_fitness(
-        inp,
-        &fit,
-        mature.residues(),
-        pref.parent_residues,
-        mpnn_cache,
-    ) {
+    if let Some(ens) =
+        maybe_apply_mpnn_single_fitness(inp, &fit, eval_mature, pref.parent_residues, mpnn_cache)
+    {
         fit = ens;
     }
     fit.fitness_scope = Some(fitness_scope);
-    fit.unscored_out_of_domain_positions = match fitness_scope {
-        FitnessScope::DomainScoped { scored_span, .. } => {
-            collect_unscored_out_of_domain_positions(mature, pref.parent_residues, scored_span)
-        }
-        FitnessScope::WholeCargo => Vec::new(),
-    };
+    fit.unscored_out_of_domain_positions =
+        collect_scoped_unscored_positions(fitness_scope, mature, pref.parent_residues, m1_exempt);
     let effective_guard = FitnessUnanchoredGuard {
         has_unanchored_ultraconserved_deletion: has_core_del,
         violation_cap,
@@ -2482,8 +2674,13 @@ fn resolve_explicit_parent_single_chain_fitness_outcome(
     let anchor = ReferenceAnchor::ExplicitParent {
         label: parent.label.clone(),
     };
-    let Some(aln) = align_query_slice_to_explicit_parent(mature.residues(), &parent.residues, None)
-    else {
+    let mat_s0 = mature_bounds_0based(Some(mature)).map_or(0, |(s0, _)| s0);
+    let Some(aln) = align_query_slice_to_explicit_parent(
+        mature.residues(),
+        &parent.residues,
+        None,
+        mat_s0 == 0,
+    ) else {
         let pair_id =
             compute_pairwise_indel_consistent_identity(mature.residues(), &parent.residues);
         return FitnessEvalOutcome::AbstainedLowIdentity {
@@ -2509,7 +2706,6 @@ fn resolve_explicit_parent_single_chain_fitness_outcome(
             reason: ShallowCladeReason::SingletonOrLowNeff,
         };
     }
-    let mat_s0 = mature_bounds_0based(Some(mature)).map_or(0, |(s0, _)| s0);
     let parent_mat_s0 = mat_s0.saturating_add(aln.q_lo);
     let parent_mat_e0 = mat_s0.saturating_add(aln.q_hi).saturating_add(1);
     let (parent_scored_cols, parent_scored_span) = compute_mature_scored_span_and_count(
@@ -2557,7 +2753,12 @@ fn resolve_explicit_parent_single_chain_fitness_outcome(
     fit.fitness_scope = Some(fitness_scope);
     fit.unscored_out_of_domain_positions = match fitness_scope {
         FitnessScope::DomainScoped { scored_span, .. } => {
-            collect_unscored_out_of_domain_positions(mature, &parent.residues, scored_span)
+            let mut unscored =
+                collect_unscored_out_of_domain_positions(mature, &parent.residues, scored_span);
+            if aln.initiator_m1_exemption.is_exempt() {
+                unscored.retain(|p| p.get() != 1);
+            }
+            unscored
         }
         FitnessScope::WholeCargo => Vec::new(),
     };
@@ -2702,10 +2903,16 @@ fn accumulate_window_explicit_parent_fitness(
     win_cols_opt: Option<&[Option<CentroidCol0>]>,
     mpnn_cache: &mut super::mpnn::ChainMpnnCache,
 ) {
-    let Some(aln) = align_query_slice_to_explicit_parent(mature_win, &parent.residues, Some(50))
-    else {
+    let starts_at_expressed_pos0 = mature_dom_map.local_to_construct0(0) == Some(0);
+    let Some(aln) = align_query_slice_to_explicit_parent(
+        mature_win,
+        &parent.residues,
+        Some(50),
+        starts_at_expressed_pos0,
+    ) else {
         return;
     };
+    state.parent_m1_exempt |= aln.initiator_m1_exemption.is_exempt();
     let mature_win_sub = &mature_win[aln.q_lo..=aln.q_hi];
     let parent_mature_win = &parent.residues[aln.p_lo..=aln.p_hi];
     let indel_3d_bundle = if needs_3d_indel_context(
@@ -2778,13 +2985,11 @@ fn accumulate_window_explicit_parent_fitness(
 }
 
 /// Intersects a `neff > 1.5` multi-domain [`DomainResidueMap`] with `MatureCargoView` bounds and
-/// accumulates its MSA (or MSA+MPNN) fitness delta, aligned column count, and `DomainScoped`
-/// invariants (`INV-W1C-1`, `INV-W1C-2`, `INV-PR4-FITNESS-SCOPE-1`, `INV-STAGE23-DOMAIN-MAP-TOTALITY`).
-fn accumulate_window_mature_fitness(
+/// records coverage/scope bookkeeping strictly without running fitness DP (`INV-PLMDCA-LAZY-GATE-1`).
+fn record_window_mature_coverage_only(
     state: &mut MultiDomainEvalState,
     args: &MultidomainWindowEvalInput<'_>,
     win_cols_opt: Option<&[Option<CentroidCol0>]>,
-    mpnn_cache: &mut super::mpnn::ChainMpnnCache,
 ) {
     let Some((mat_s0, mat_e0)) = args.mature_bounds else {
         return;
@@ -2811,6 +3016,67 @@ fn accumulate_window_mature_fitness(
     if mat_ov_len == 0 {
         return;
     }
+    let (win_mat_cols, win_mat_span) = compute_mature_scored_span_and_count_with_map(
+        win_cols_opt,
+        args.residue_map,
+        (mat_s0, mat_e0),
+    );
+    state.mature_fitness_aligned_cols += win_mat_cols;
+    if win_mat_cols < MIN_DOMAIN_SCOPED_SPAN_AA {
+        state.scope_guards.has_sub_glocal_fitness_window = true;
+    } else {
+        state.fitness_scored_span = union_construct_spans(state.fitness_scored_span, win_mat_span);
+        if let Some(cols) = win_cols_opt {
+            state
+                .fitness_contributing_windows
+                .push((args.residue_map.clone(), cols.to_vec()));
+        }
+    }
+}
+
+/// Clips a domain's [`DomainResidueMap`] onto mature-cargo bounds `[mat_s0, mat_e0)`.
+fn clip_domain_map_to_mature(
+    residue_map: &DomainResidueMap,
+    mat_s0: usize,
+    mat_e0: usize,
+    chain_len: usize,
+) -> DomainResidueMap {
+    let clipped_segs: Vec<(usize, usize)> = residue_map
+        .segments()
+        .iter()
+        .filter_map(|seg| {
+            let s0 = seg.construct_start0.max(mat_s0);
+            let e0 = seg.construct_end0().min(mat_e0);
+            (e0 > s0).then_some((s0, e0))
+        })
+        .collect();
+    DomainResidueMap::from_segments_0based(&clipped_segs, chain_len)
+}
+
+/// Intersects a `neff > 1.5` multi-domain [`DomainResidueMap`] with `MatureCargoView` bounds and
+/// accumulates its MSA (or MSA+MPNN) fitness delta, aligned column count, and `DomainScoped`
+/// invariants (`INV-W1C-1`, `INV-W1C-2`, `INV-PR4-FITNESS-SCOPE-1`, `INV-STAGE23-DOMAIN-MAP-TOTALITY`).
+fn accumulate_window_mature_fitness(
+    state: &mut MultiDomainEvalState,
+    args: &MultidomainWindowEvalInput<'_>,
+    win_cols_opt: Option<&[Option<CentroidCol0>]>,
+    mpnn_cache: &mut super::mpnn::ChainMpnnCache,
+) {
+    let Some((mat_s0, mat_e0)) = args.mature_bounds else {
+        return;
+    };
+    let mature_dom_map =
+        clip_domain_map_to_mature(args.residue_map, mat_s0, mat_e0, args.chain.residues.len());
+    let mat_ov_len = mature_dom_map.domain_len();
+    if args.clade_profile.neff <= 1.5 {
+        if mat_ov_len >= MIN_UNCOVERED_DOMAIN_SEGMENT_LEN {
+            state.scope_guards.excluded_globular_domain = true;
+        }
+        return;
+    }
+    if mat_ov_len == 0 {
+        return;
+    }
     let mature_win = mature_dom_map.extract_residues(&args.chain.residues);
     if let Some(parent) = args.explicit_parent {
         accumulate_window_explicit_parent_fitness(
@@ -2824,23 +3090,34 @@ fn accumulate_window_mature_fitness(
         );
         return;
     }
-    let indel_3d_bundle =
-        if needs_3d_indel_context(&mature_win, None, &args.hoisted.centroid_residues) {
-            args.p3d_opt.and_then(|p3d| {
-                super::mpnn::prepare_indel_3d_bundle(
-                    args.hoisted,
-                    &args.hoisted.centroid_residues,
-                    p3d,
-                    args.mpnn_models,
-                    args.include_epistasis,
-                    mpnn_cache,
-                )
-            })
-        } else {
-            None
-        };
-    let mut win_fit = args.hoisted.evaluate_construct_residues_with_mode_and_3d(
+    let starts_at_expressed_pos0 = mature_dom_map.local_to_construct0(0) == Some(0);
+    let m1_exempt = detect_synthetic_initiator_m1_vs_ref(
         &mature_win,
+        &args.hoisted.centroid_residues,
+        starts_at_expressed_pos0,
+    );
+    let eval_win: &[Residue] = if m1_exempt.is_exempt() {
+        &mature_win[1..]
+    } else {
+        &mature_win
+    };
+    let indel_3d_bundle = if needs_3d_indel_context(eval_win, None, &args.hoisted.centroid_residues)
+    {
+        args.p3d_opt.and_then(|p3d| {
+            super::mpnn::prepare_indel_3d_bundle(
+                args.hoisted,
+                &args.hoisted.centroid_residues,
+                p3d,
+                args.mpnn_models,
+                args.include_epistasis,
+                mpnn_cache,
+            )
+        })
+    } else {
+        None
+    };
+    let mut win_fit = args.hoisted.evaluate_construct_residues_with_mode_and_3d(
+        eval_win,
         pvault_core::epistasis::AlignmentFrameMode::GlocalDomainOverhang,
         indel_3d_bundle
             .as_ref()
@@ -2852,7 +3129,7 @@ fn accumulate_window_mature_fitness(
             &super::mpnn::MsaPlusMpnnSingleInput {
                 table: args.hoisted,
                 msa_summary: &win_fit,
-                query_residues: &mature_win,
+                query_residues: eval_win,
                 ref_residues: &args.hoisted.centroid_residues,
                 p3d,
                 mpnn_models: models,
@@ -2881,15 +3158,192 @@ fn accumulate_window_mature_fitness(
     }
 }
 
+struct MultidomainPhaseBInput<'a> {
+    eval_in: &'a CladeEpistasisEvalInput<'a>,
+    arch: &'a ChainDomainArchitecture<'a>,
+    mature_bounds: Option<(usize, usize)>,
+    has_explicit_reference_parent: bool,
+}
+
+struct SingleChainLazyUpgradeCtx<'a> {
+    eval_in: &'a CladeEpistasisEvalInput<'a>,
+    explicit_cluster_selector: bool,
+    mature_view: Option<MatureCargoView<'a>>,
+    mature_starts_at_pos0: bool,
+    parent_match: &'a ClusterParentMatch,
+    clade_profile: &'a CladeConservationProfile,
+    violations: &'a [ConstructColumnViolationDto],
+    unanchored_guard: FitnessUnanchoredGuard,
+    hoisted: &'a mut HoistedClusterEpistasisTable,
+}
+
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
-    fn accumulate_multidomain_window(
+    fn finalize_multidomain_windows_phase_b(
+        self,
+        phase_b: &MultidomainPhaseBInput<'_>,
+        table_cache: &mut [CachedDomainTableEntry],
+        pending_windows: Vec<PendingMultidomainWindow>,
+        state: &mut MultiDomainEvalState,
+        mpnn_cache: &mut super::mpnn::ChainMpnnCache,
+    ) {
+        let eval_in = phase_b.eval_in;
+        let chain = eval_in.chain;
+        let query = eval_in.query;
+        let mpnn_models = self.mpnn_models();
+        let segments = phase_b.arch.segments();
+        let anchoring = FitnessAnchoringMode::from_explicit(phase_b.has_explicit_reference_parent);
+        let will_score_fitness = eval_in.explicit_parent.is_some()
+            || phase_b.has_explicit_reference_parent
+            || state.any_unanchored_impossible_site
+            || FitnessViolationSeverityCap::from_violations(&state.merged_violations)
+                == FitnessViolationSeverityCap::UltraconservedError
+            || has_high_confidence_core_deletion(&state.merged_violations, anchoring);
+
+        if will_score_fitness {
+            let top_k = query.top_k.clamp(1, 32);
+            for entry in table_cache.iter_mut() {
+                let entry_p3d = entry
+                    .use_primary_3d
+                    .then_some(eval_in.pre_resolved_3d)
+                    .flatten();
+                let _ = self.upgrade_hoisted_table_to_plmdca_with_3d(
+                    &mut entry.hoisted,
+                    top_k,
+                    entry_p3d,
+                );
+            }
+        }
+
+        for pending in pending_windows {
+            let seg = &segments[pending.seg_idx];
+            let entry = &table_cache[pending.cache_idx];
+            let p3d_opt = seg.is_primary.then_some(eval_in.pre_resolved_3d).flatten();
+            let win_input = MultidomainWindowEvalInput {
+                chain,
+                mature_bounds: phase_b.mature_bounds,
+                cluster_id: seg.hit.cluster_id,
+                residue_map: &seg.residue_map,
+                is_primary: seg.is_primary,
+                domain_attribution: phase_b.arch.attribution_for_segment(seg),
+                clade_profile: &entry.clade_profile,
+                hoisted: &entry.hoisted,
+                p3d_opt,
+                vetted_contacts: eval_in.vetted_contacts,
+                vetted_primary_atom_contacts: eval_in.vetted_primary_atom_contacts,
+                has_explicit_reference_parent: phase_b.has_explicit_reference_parent,
+                explicit_parent: eval_in.explicit_parent,
+                include_epistasis: query.include_epistasis,
+                mpnn_models,
+            };
+            if will_score_fitness {
+                accumulate_window_mature_fitness(
+                    state,
+                    &win_input,
+                    pending.win_cols_opt.as_deref(),
+                    mpnn_cache,
+                );
+            } else {
+                record_window_mature_coverage_only(
+                    state,
+                    &win_input,
+                    pending.win_cols_opt.as_deref(),
+                );
+            }
+            state.domain_evo_cache.push(CachedDomainEvoEntry {
+                residue_map: seg.residue_map.clone(),
+                cluster_id: seg.hit.cluster_id,
+                clade_profile: entry.clade_profile.clone(),
+                hoisted: entry.hoisted.clone(),
+                aligned_win_cols: pending.win_cols_opt.clone(),
+            });
+            if seg.is_primary {
+                state.primary_bundle = Some(PrimaryDomainEvoBundle::from_window(
+                    &entry.clade_profile,
+                    &entry.hoisted,
+                    pending.win_cols_opt,
+                    &seg.residue_map,
+                    chain.residues.len(),
+                ));
+            }
+        }
+    }
+
+    fn maybe_lazy_upgrade_single_chain_plmdca(self, ctx: &mut SingleChainLazyUpgradeCtx<'_>) {
+        if ctx.hoisted.potts_regime() == PottsSolverRegime::AsymmetricPlmDca
+            || ctx.hoisted.effective_neff < MIN_EPISTASIS_PAIRWISE_NEFF
+            || ctx.eval_in.explicit_parent.is_some()
+            || ctx.explicit_cluster_selector
+            || ctx.parent_match.is_exact()
+        {
+            return;
+        }
+        let Some(mature) = ctx.mature_view else {
+            return;
+        };
+        let has_violation_escalation = FitnessViolationSeverityCap::from_violations(ctx.violations)
+            == FitnessViolationSeverityCap::UltraconservedError
+            || has_high_confidence_core_deletion(ctx.violations, ctx.unanchored_guard.anchoring)
+            || ctx.unanchored_guard.has_unanchored_impossible_site;
+        let has_radical_core =
+            !has_violation_escalation && ctx.eval_in.pre_resolved_3d.is_some() && {
+                let parent_res = match ctx.parent_match {
+                    ClusterParentMatch::HighIdentityMember { residues, .. } => residues.as_slice(),
+                    ClusterParentMatch::CentroidOnly { .. }
+                    | ClusterParentMatch::ExactMember { .. } => {
+                        ctx.hoisted.centroid_residues.as_slice()
+                    }
+                };
+                let eval_mature = if detect_synthetic_initiator_m1_vs_ref(
+                    mature.residues(),
+                    parent_res,
+                    ctx.mature_starts_at_pos0,
+                )
+                .is_exempt()
+                {
+                    &mature.residues()[1..]
+                } else {
+                    mature.residues()
+                };
+                has_parent_relative_radical_buried_core_mutation(&RadicalBuriedCoreCheck {
+                    mature_residues: eval_mature,
+                    parent_residues: parent_res,
+                    clade_profile: ctx.clade_profile,
+                    hoisted: ctx.hoisted,
+                    p3d_opt: ctx.eval_in.pre_resolved_3d,
+                })
+            };
+        if has_violation_escalation || has_radical_core {
+            let _ = self.upgrade_hoisted_table_to_plmdca_with_3d(
+                ctx.hoisted,
+                ctx.eval_in.query.top_k.clamp(1, 32),
+                ctx.eval_in.pre_resolved_3d,
+            );
+        }
+    }
+}
+
+struct CachedDomainTableEntry {
+    cluster_id: ClusterId,
+    clade_profile: CladeConservationProfile,
+    hoisted: HoistedClusterEpistasisTable,
+    use_primary_3d: bool,
+}
+
+struct PendingMultidomainWindow {
+    seg_idx: usize,
+    cache_idx: usize,
+    win_cols_opt: Option<Vec<Option<CentroidCol0>>>,
+}
+
+impl<S: VaultStorage> crate::AuditSvc<'_, S> {
+    fn collect_multidomain_window_violations(
         self,
         state: &mut MultiDomainEvalState,
         args: &MultidomainWindowEvalInput<'_>,
-        mpnn_cache: &mut super::mpnn::ChainMpnnCache,
-    ) {
+    ) -> Option<Vec<Option<CentroidCol0>>> {
         let win_residues = args.residue_map.extract_residues(&args.chain.residues);
         let win_slice: &[Residue] = &win_residues;
+        let starts_at_expressed_pos0 = args.residue_map.local_to_construct0(0) == Some(0);
         state.max_domain_neff = state.max_domain_neff.max(args.clade_profile.neff);
         state.max_domain_cluster_seqs = state
             .max_domain_cluster_seqs
@@ -2905,6 +3359,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             win_slice,
             win_slice,
             None,
+            starts_at_expressed_pos0,
         );
         let is_exact_member = parent_match.is_exact();
         let best_parent_member_residues = match &parent_match {
@@ -2913,10 +3368,22 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 None
             }
         };
-        let explicit_parent_slice = args.explicit_parent.and_then(|parent| {
-            align_query_slice_to_explicit_parent(win_slice, &parent.residues, Some(50))
-                .map(|aln| &parent.residues[aln.padded_p_lo..=aln.padded_p_hi])
+        let explicit_parent_aln = args.explicit_parent.and_then(|parent| {
+            align_query_slice_to_explicit_parent(
+                win_slice,
+                &parent.residues,
+                Some(50),
+                starts_at_expressed_pos0,
+            )
+            .map(|aln| {
+                (
+                    &parent.residues[aln.padded_p_lo..=aln.padded_p_hi],
+                    aln.initiator_m1_exemption,
+                )
+            })
         });
+        let explicit_parent_slice = explicit_parent_aln.map(|(s, _)| s);
+        let explicit_parent_m1_exemption = explicit_parent_aln.map(|(_, ex)| ex);
         let projected_contacts = project_vetted_cofactor_contacts_to_centroid_cols(
             win_slice,
             args.residue_map,
@@ -2933,6 +3400,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             Self::collect_window_column_violations(&WindowViolationEvalArgs {
                 centroid_res: &args.hoisted.centroid_residues,
                 window_res: win_slice,
+                full_chain_len: args.chain.residues.len(),
                 residue_map: args.residue_map,
                 clade_profile: args.clade_profile,
                 contact_positions: &projected_contacts,
@@ -2940,10 +3408,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 is_exact_vault_member: is_exact_member,
                 has_explicit_reference_parent: args.has_explicit_reference_parent,
                 explicit_parent_residues: explicit_parent_slice,
+                explicit_parent_m1_exemption,
                 best_parent_member_residues,
                 domain_attribution: args.domain_attribution.as_ref(),
             });
-        accumulate_window_mature_fitness(state, args, win_cols_opt.as_deref(), mpnn_cache);
         if explicit_parent_slice.is_some() {
             state.parent_guard_flags.violation_cap = state
                 .parent_guard_flags
@@ -2964,22 +3432,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         state.total_exact += w_exact;
         state.total_denom += w_denom;
         merge_window_violations(&mut state.merged_violations, win_viols);
-        state.domain_evo_cache.push(CachedDomainEvoEntry {
-            residue_map: args.residue_map.clone(),
-            cluster_id: args.cluster_id,
-            clade_profile: args.clade_profile.clone(),
-            hoisted: args.hoisted.clone(),
-            aligned_win_cols: win_cols_opt.clone(),
-        });
-        if args.is_primary {
-            state.primary_bundle = Some(PrimaryDomainEvoBundle::from_window(
-                args.clade_profile,
-                args.hoisted,
-                win_cols_opt,
-                args.residue_map,
-                args.chain.residues.len(),
-            ));
-        }
+        win_cols_opt
     }
 
     /// Constructs the Stage 2 single-source-of-truth [`ChainDomainArchitecture`] once per chain
@@ -3111,6 +3564,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             parent_denom: state.parent_denom,
             parent_scored_cols: state.parent_scored_cols,
             parent_scored_span: state.parent_scored_span,
+            parent_m1_exempt: state.parent_m1_exempt,
         });
         sort_construct_violations_by_priority(&mut state.merged_violations);
         state.merged_violations.truncate(16);
@@ -3156,19 +3610,25 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let mature_bounds = mature_bounds_0based(mature_view);
         let mature_len = mature_view.map_or(0, MatureCargoView::len);
         let segments = arch.segments();
-        let mut table_cache = Vec::with_capacity(segments.len());
+        let mut table_cache: Vec<CachedDomainTableEntry> = Vec::with_capacity(segments.len());
+        let mut pending_windows: Vec<PendingMultidomainWindow> = Vec::with_capacity(segments.len());
         let mut state = MultiDomainEvalState::default();
 
-        for seg in segments {
+        // Phase A (`INV-PLMDCA-LAZY-GATE-1`): build per-domain clade profiles & collect column
+        // violations across all segments under the lazy initial `PottsSolvePolicy`.
+        for (seg_idx, seg) in segments.iter().enumerate() {
             if seg.residue_map.is_empty() {
                 continue;
             }
             let p3d_opt = seg.is_primary.then_some(eval_in.pre_resolved_3d).flatten();
-            let Some(idx_in_cache) = self.ensure_domain_table_cached(
+            let potts_policy =
+                initial_potts_solve_policy(query, eval_in.explicit_parent, seg.is_primary);
+            let Some(cache_idx) = self.ensure_domain_table_cached(
                 &mut table_cache,
                 seg.hit.cluster_id,
                 query,
                 p3d_opt,
+                potts_policy,
             ) else {
                 if let Some((mat_s0, mat_e0)) = mature_bounds {
                     let mat_ov: usize = seg
@@ -3187,8 +3647,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 }
                 continue;
             };
-            let (_, ref clade_profile, ref hoisted) = table_cache[idx_in_cache];
-            self.accumulate_multidomain_window(
+            let entry = &table_cache[cache_idx];
+            let win_cols_opt = self.collect_multidomain_window_violations(
                 &mut state,
                 &MultidomainWindowEvalInput {
                     chain,
@@ -3197,8 +3657,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     residue_map: &seg.residue_map,
                     is_primary: seg.is_primary,
                     domain_attribution: arch.attribution_for_segment(seg),
-                    clade_profile,
-                    hoisted,
+                    clade_profile: &entry.clade_profile,
+                    hoisted: &entry.hoisted,
                     p3d_opt,
                     vetted_contacts: eval_in.vetted_contacts,
                     vetted_primary_atom_contacts: eval_in.vetted_primary_atom_contacts,
@@ -3207,9 +3667,29 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     include_epistasis: query.include_epistasis,
                     mpnn_models,
                 },
-                mpnn_cache,
             );
+            pending_windows.push(PendingMultidomainWindow {
+                seg_idx,
+                cache_idx,
+                win_cols_opt,
+            });
         }
+
+        // Phase B (`INV-PLMDCA-LAZY-GATE-1`): upgrade participating domains to generative `plmDCA`
+        // preserving each domain's original `precomputed_3d` scope strictly when multi-domain
+        // mutational fitness will actually score (Conditions (a)-(d)).
+        self.finalize_multidomain_windows_phase_b(
+            &MultidomainPhaseBInput {
+                eval_in,
+                arch,
+                mature_bounds,
+                has_explicit_reference_parent,
+            },
+            &mut table_cache,
+            pending_windows,
+            &mut state,
+            mpnn_cache,
+        );
 
         self.finalize_multidomain_state_outcome(
             eval_in,
@@ -3229,31 +3709,31 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
 
     fn ensure_domain_table_cached(
         self,
-        table_cache: &mut Vec<(
-            ClusterId,
-            CladeConservationProfile,
-            HoistedClusterEpistasisTable,
-        )>,
+        table_cache: &mut Vec<CachedDomainTableEntry>,
         cluster_id: ClusterId,
         query: &ConstructAuditQuery<'_>,
         p3d_opt: Option<&PrecomputedCluster3d>,
+        potts_policy: PottsSolvePolicy,
     ) -> Option<usize> {
-        if let Some(pos) = table_cache
-            .iter()
-            .position(|(cid, _, _)| *cid == cluster_id)
-        {
+        if let Some(pos) = table_cache.iter().position(|e| e.cluster_id == cluster_id) {
             return Some(pos);
         }
         let (prof, h) = self
-            .build_hoisted_epistasis_table_with_clade_and_given_3d(
+            .build_hoisted_epistasis_table_with_clade_3d_and_potts_policy(
                 cluster_id,
                 query.candidate_seqs,
                 query.max_active_cols.clamp(2, 64),
                 query.top_k.clamp(1, 32),
                 p3d_opt,
+                potts_policy,
             )
             .ok()?;
-        table_cache.push((cluster_id, prof, h));
+        table_cache.push(CachedDomainTableEntry {
+            cluster_id,
+            clade_profile: prof,
+            hoisted: h,
+            use_primary_3d: p3d_opt.is_some(),
+        });
         Some(table_cache.len() - 1)
     }
 }
@@ -3622,6 +4102,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         mature_residues: &[Residue],
         full_residues: &[Residue],
         exact_member_anchor: Option<crate::ExactMemberAnchor>,
+        starts_at_expressed_pos0: bool,
     ) -> ClusterParentMatch {
         if mature_residues.is_empty() {
             return ClusterParentMatch::CentroidOnly { pct_id: 0.0 };
@@ -3633,8 +4114,18 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         }
         let reader = self.reader();
         let Some(meta) = reader.index_view().cluster_meta(cid) else {
-            let pct_id =
-                compute_pairwise_indel_consistent_identity(mature_residues, centroid).pct_id();
+            let eval_res = if detect_synthetic_initiator_m1_vs_ref(
+                mature_residues,
+                centroid,
+                starts_at_expressed_pos0,
+            )
+            .is_exempt()
+            {
+                &mature_residues[1..]
+            } else {
+                mature_residues
+            };
+            let pct_id = compute_pairwise_indel_consistent_identity(eval_res, centroid).pct_id();
             return ClusterParentMatch::CentroidOnly { pct_id };
         };
         let seq_range = meta.seq_id_range();
@@ -3670,7 +4161,18 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             return ClusterParentMatch::ExactMember { accession };
         }
 
-        let centroid_pair = compute_pairwise_indel_consistent_identity(mature_residues, centroid);
+        let eval_centroid_res = if detect_synthetic_initiator_m1_vs_ref(
+            mature_residues,
+            centroid,
+            starts_at_expressed_pos0,
+        )
+        .is_exempt()
+        {
+            &mature_residues[1..]
+        } else {
+            mature_residues
+        };
+        let centroid_pair = compute_pairwise_indel_consistent_identity(eval_centroid_res, centroid);
         let centroid_pct = centroid_pair.pct_id();
         if let ExactLengthBandScan::BestHighIdentity(Some((best_ex, best_sid, best_seq))) = band1 {
             #[expect(
@@ -3743,13 +4245,15 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             .is_some_and(roaring::RoaringBitmap::is_empty);
         let mature_view =
             resolve_mature_cargo_view_for_fitness(chain, query.intent, eval_in.cleavage_opts);
+        let potts_policy = initial_potts_solve_policy(query, eval_in.explicit_parent, true);
         let loaded = arch.primary_cluster_id().and_then(|cid| {
-            self.build_hoisted_epistasis_table_with_clade_and_given_3d(
+            self.build_hoisted_epistasis_table_with_clade_3d_and_potts_policy(
                 cid,
                 query.candidate_seqs,
                 query.max_active_cols.clamp(2, 64),
                 query.top_k.clamp(1, 32),
                 pre_resolved_3d,
+                potts_policy,
             )
             .ok()
             .map(|(clade_profile, hoisted)| (cid, clade_profile, hoisted))
@@ -3799,19 +4303,21 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let ResolvedClusterEpistasis {
             cid,
             clade_profile,
-            hoisted,
+            mut hoisted,
             mature_view,
             is_empty_where,
         } = resolved;
         let (chain, query, pre_resolved_3d) =
             (eval_in.chain, eval_in.query, eval_in.pre_resolved_3d);
         let mature_slice = mature_view.map_or(chain.residues.as_slice(), MatureCargoView::residues);
+        let mature_starts_at_pos0 = mature_bounds_0based(mature_view).is_none_or(|(s0, _)| s0 == 0);
         let parent_match = self.resolve_cluster_parent_match(
             cid,
             &hoisted.centroid_residues,
             mature_slice,
             &chain.residues,
             eval_in.exact_member_anchor,
+            mature_starts_at_pos0,
         );
         let is_exact_vault_member = parent_match.is_exact()
             || (mature_slice.len() != chain.residues.len()
@@ -3835,6 +4341,20 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             has_unanchored_impossible_site,
             &violations,
         );
+        // Condition (c)/(d) lazy `plmDCA` upgrade (`INV-PLMDCA-LAZY-GATE-1`): strictly mirrors
+        // `resolve_single_chain_fitness_outcome`'s non-exact execution gate so unanchored active-site
+        // / buried-core knockouts upgrade to full generative `plmDCA` before fitness scoring.
+        self.maybe_lazy_upgrade_single_chain_plmdca(&mut SingleChainLazyUpgradeCtx {
+            eval_in,
+            explicit_cluster_selector,
+            mature_view,
+            mature_starts_at_pos0,
+            parent_match: &parent_match,
+            clade_profile: &clade_profile,
+            violations: &violations,
+            unanchored_guard,
+            hoisted: &mut hoisted,
+        });
         let (clade_outcome, fitness_outcome) = build_single_chain_clade_outcome(
             &SingleChainCladeOutcomeInput {
                 chain,
@@ -3889,10 +4409,18 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         bool,
     ) {
         let chain = eval_in.chain;
-        let explicit_parent_slice = eval_in.explicit_parent.and_then(|parent| {
-            align_query_slice_to_explicit_parent(&chain.residues, &parent.residues, None)
-                .map(|aln| &parent.residues[aln.padded_p_lo..=aln.padded_p_hi])
+        let explicit_parent_aln = eval_in.explicit_parent.and_then(|parent| {
+            align_query_slice_to_explicit_parent(&chain.residues, &parent.residues, None, true).map(
+                |aln| {
+                    (
+                        &parent.residues[aln.padded_p_lo..=aln.padded_p_hi],
+                        aln.initiator_m1_exemption,
+                    )
+                },
+            )
         });
+        let explicit_parent_slice = explicit_parent_aln.map(|(s, _)| s);
+        let explicit_parent_m1_exemption = explicit_parent_aln.map(|(_, ex)| ex);
         let best_parent_member_residues = match parent_match {
             ClusterParentMatch::HighIdentityMember { residues, .. } => Some(residues.as_slice()),
             ClusterParentMatch::ExactMember { .. } | ClusterParentMatch::CentroidOnly { .. } => {
@@ -3912,6 +4440,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             Self::collect_window_column_violations(&WindowViolationEvalArgs {
                 centroid_res: centroid_residues,
                 window_res: &chain.residues,
+                full_chain_len: chain.residues.len(),
                 residue_map: &full_map,
                 clade_profile,
                 contact_positions: &projected_contacts,
@@ -3919,6 +4448,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 is_exact_vault_member,
                 has_explicit_reference_parent: explicit_cluster_selector,
                 explicit_parent_residues: explicit_parent_slice,
+                explicit_parent_m1_exemption,
                 best_parent_member_residues,
                 domain_attribution: None,
             });
@@ -3937,9 +4467,30 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         Option<Vec<Option<CentroidCol0>>>,
         bool,
     ) {
+        // Strict reference-anchor precedence (`INV-AUDIT-SYNTHETIC-M1-EXEMPT-4`): when an
+        // explicit `--parent` aligned, exemption is determined exclusively against full
+        // `parent.residues`; otherwise against `best_parent_member_residues.unwrap_or(centroid)`.
+        let starts_at_expressed_pos0 = args.residue_map.local_to_construct0(0) == Some(0);
+        let m1_exempt = args.explicit_parent_m1_exemption.unwrap_or_else(|| {
+            detect_synthetic_initiator_m1_vs_ref(
+                args.window_res,
+                args.best_parent_member_residues
+                    .unwrap_or(args.centroid_res),
+                starts_at_expressed_pos0,
+            )
+        });
+        let shifted_map = m1_exempt
+            .is_exempt()
+            .then(|| drop_leading_residue_from_map(args.residue_map, args.full_chain_len));
+        let eval_query: &[Residue] = if m1_exempt.is_exempt() {
+            &args.window_res[1..]
+        } else {
+            args.window_res
+        };
+        let active_map = shifted_map.as_ref().unwrap_or(args.residue_map);
         let Some(eval) = evaluate_construct_domain_violations_with_3d_core(
             &ConstructViolationEvalSpec {
-                query: args.window_res,
+                query: eval_query,
                 centroid: args.centroid_res,
                 clade_profile: Some(args.clade_profile),
                 contact_positions: args.contact_positions,
@@ -3958,26 +4509,36 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             return (Vec::new(), None, false);
         };
         let has_unanchored_impossible_site = eval.has_unanchored_impossible_site;
+        // Derive `boundary_anchor` strictly from the UNSHIFTED `args.residue_map` so exempting
+        // leading `Met1` never distorts single-chain `boundary_anchor` from `None` to `Some(2)`.
         let boundary_anchor = args
             .residue_map
             .local_to_construct1(0)
             .filter(|&p| p.get() > 1);
+        let first_aligned_c = eval.envelope.anchored_centroid_span.map(|(fc, _)| fc);
         let dtos = eval
             .violations
             .into_iter()
+            .filter(|v| {
+                // Preserve `viewport.rs`'s `query.first() == Some(&Residue::M)` N-terminal deletion
+                // guard when `window_res[1..]` shifts `eval_query.first()` off `Met` on `first_c < 25`.
+                !(m1_exempt.is_exempt()
+                    && matches!(v.defect, ConstructDefect::Deleted { .. })
+                    && first_aligned_c.is_some_and(|fc| v.centroid_col.as_usize() < fc))
+            })
             .take(16)
             .map(|v| {
                 let (defect_kind, query_pos_1based, actual_residue) = match v.defect {
                     ConstructDefect::Deleted { junction_query_pos } => (
                         ConstructDefectKind::Deleted,
                         junction_query_pos
-                            .and_then(|qp| args.residue_map.local_to_construct1(qp.as_usize()))
+                            .and_then(|qp| active_map.local_to_construct1(qp.as_usize()))
                             .or(boundary_anchor),
                         None,
                     ),
                     ConstructDefect::Substituted { query_pos, actual } => (
                         ConstructDefectKind::Substituted,
-                        args.residue_map.local_to_construct1(query_pos.as_usize()),
+                        active_map.local_to_construct1(query_pos.as_usize()),
                         Some(char::from(actual.to_ascii_upper()).to_string()),
                     ),
                 };
@@ -3995,9 +4556,17 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 }
             })
             .collect();
+        let aligned_query_cols = if m1_exempt.is_exempt() {
+            let mut full_cols = Vec::with_capacity(eval.query_to_centroid_col.len() + 1);
+            full_cols.push(None);
+            full_cols.extend(eval.query_to_centroid_col);
+            full_cols
+        } else {
+            eval.query_to_centroid_col
+        };
         (
             dtos,
-            Some(eval.query_to_centroid_col),
+            Some(aligned_query_cols),
             has_unanchored_impossible_site,
         )
     }

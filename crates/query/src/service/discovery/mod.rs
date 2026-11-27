@@ -837,6 +837,30 @@ impl<S: VaultStorage> VaultService<S> {
         crate::reader::CladeConservationProfile,
         crate::reader::HoistedClusterEpistasisTable,
     )> {
+        self.build_hoisted_epistasis_table_with_clade_3d_and_potts_policy(
+            cluster_id,
+            filtered_seqs,
+            max_active_cols,
+            top_k,
+            precomputed_3d,
+            pvault_core::epistasis::PottsSolvePolicy::GenerativePlmDca,
+        )
+    }
+
+    /// Builds a clade profile and hoisted epistasis table with an explicit [`PottsSolvePolicy`]
+    /// (`INV-PLMDCA-LAZY-GATE-1`).
+    pub fn build_hoisted_epistasis_table_with_clade_3d_and_potts_policy(
+        &self,
+        cluster_id: ClusterId,
+        filtered_seqs: Option<&RoaringBitmap>,
+        max_active_cols: usize,
+        top_k: usize,
+        precomputed_3d: Option<&PrecomputedCluster3d>,
+        potts_policy: pvault_core::epistasis::PottsSolvePolicy,
+    ) -> anyhow::Result<(
+        crate::reader::CladeConservationProfile,
+        crate::reader::HoistedClusterEpistasisTable,
+    )> {
         let mut clade = self
             .reader
             .compute_filtered_column_profile(cluster_id, filtered_seqs)?;
@@ -847,7 +871,7 @@ impl<S: VaultStorage> VaultService<S> {
         };
 
         // Shallow-cluster gate (`INV-PERF-APC-1`): attempt pooling BEFORE building the primary
-        // hoisted table so shallow clusters (`neff < 30.0`) do not build & discard a primary table.
+        // hoisted table so shallow clusters (`neff < 100.0`) do not build & discard a primary table.
         let mut hoisted_opt: Option<crate::reader::HoistedClusterEpistasisTable> = None;
         if clade.neff < POOLED_EPISTASIS_SHALLOW_NEFF_THRESHOLD {
             let scoped_filter: Option<RoaringBitmap> = match (filtered_seqs, self.universe_mask()) {
@@ -862,6 +886,7 @@ impl<S: VaultStorage> VaultService<S> {
                 max_active_cols,
                 top_k: candidate_top_k,
                 apc_init: pvault_core::epistasis::ApcMiInitMode::DeferUntilGatingResolved,
+                potts_policy,
                 ..PooledEpistasisParams::default()
             };
             let env_refs: Vec<&crate::reader::VaultReader<S>> =
@@ -880,19 +905,56 @@ impl<S: VaultStorage> VaultService<S> {
         }
         let mut hoisted = match hoisted_opt {
             Some(h) => h,
-            None => self.reader.build_hoisted_epistasis_table_with_spec(
-                crate::reader::HoistedTableBuildSpec {
-                    cluster_id,
-                    clade_profile: &clade,
-                    filtered_seqs,
-                    epistasis_report: None,
-                    max_active_cols,
-                    top_k: candidate_top_k,
-                    apc_init: pvault_core::epistasis::ApcMiInitMode::DeferUntilGatingResolved,
-                },
-            )?,
+            None => self
+                .reader
+                .build_hoisted_epistasis_table_with_potts_policy(
+                    crate::reader::HoistedTableBuildSpec {
+                        cluster_id,
+                        clade_profile: &clade,
+                        filtered_seqs,
+                        epistasis_report: None,
+                        max_active_cols,
+                        top_k: candidate_top_k,
+                        apc_init: pvault_core::epistasis::ApcMiInitMode::DeferUntilGatingResolved,
+                    },
+                    pvault_core::epistasis::PottsColumnScope::FullOccupancyFiltered,
+                    potts_policy,
+                )?,
         };
 
+        self.finalize_hoisted_3d_gating_and_apc(&mut hoisted, top_k, precomputed_3d);
+        Ok((clade, hoisted))
+    }
+
+    /// Lazily upgrades a previously built [`HoistedClusterEpistasisTable`] (`Skip` or
+    /// `ContactMfDcaOnly`) to full generative 21-state `AsymmetricPlmDca`, atomically resetting
+    /// pre-upgrade 3D/APC gating state strictly upon solved `plmDCA` and executing the exact
+    /// canonical 3D distance annotation, contact-gating, APC background, and `top_k` truncation
+    /// sequence (`INV-PLMDCA-LAZY-GATE-1`).
+    pub fn upgrade_hoisted_table_to_plmdca_with_3d(
+        &self,
+        hoisted: &mut crate::reader::HoistedClusterEpistasisTable,
+        top_k: usize,
+        precomputed_3d: Option<&PrecomputedCluster3d>,
+    ) -> bool {
+        let candidate_top_k = if precomputed_3d.is_some() || self.structure_vault.is_some() {
+            top_k.saturating_mul(8).max(64)
+        } else {
+            top_k
+        };
+        if !hoisted.try_upgrade_potts_from_bitmasks_for_lazy_plmdca(candidate_top_k) {
+            return false;
+        }
+        self.finalize_hoisted_3d_gating_and_apc(hoisted, top_k, precomputed_3d);
+        true
+    }
+
+    fn finalize_hoisted_3d_gating_and_apc(
+        &self,
+        hoisted: &mut crate::reader::HoistedClusterEpistasisTable,
+        top_k: usize,
+        precomputed_3d: Option<&PrecomputedCluster3d>,
+    ) {
         let ca_coords = precomputed_3d
             .and_then(|p3d_ctx| {
                 Self::extract_centroid_ca_coords_from_3d(p3d_ctx, &hoisted.centroid_residues)
@@ -904,11 +966,10 @@ impl<S: VaultStorage> VaultService<S> {
             });
         if let Some(ca_coords) = ca_coords {
             Self::annotate_coupling_3d_distances(&mut hoisted.epistasis_report, &ca_coords);
-            Self::apply_3d_contact_gating_or_fallback(&mut hoisted, &ca_coords);
+            Self::apply_3d_contact_gating_or_fallback(hoisted, &ca_coords);
         }
         hoisted.ensure_apc_background_computed();
         hoisted.epistasis_report.top_couplings.truncate(top_k);
-        Ok((clade, hoisted))
     }
 
     /// Builds a direct zero-`.a3m` pooled epistasis table anchored on an arbitrary query/wild-type

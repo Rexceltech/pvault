@@ -191,6 +191,7 @@ fn wave3b_ultraconserved_internal_deletion_promotes_effect_class_in_both_modes()
         parent_denom: 0,
         parent_scored_cols: 0,
         parent_scored_span: None,
+        parent_m1_exempt: false,
         acc_fitness,
         unanchored_guard: FitnessUnanchoredGuard {
             anchoring,
