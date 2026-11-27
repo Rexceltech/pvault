@@ -1474,7 +1474,11 @@ mod tests {
         assert_eq!(leaderboard[0].rank, 1);
         assert_eq!(leaderboard[0].construct_label, "synergistic_double");
         assert!(leaderboard[0].composite_score > leaderboard[1].composite_score);
-        assert_eq!(leaderboard[3].construct_label, "clash_double");
+        assert_eq!(leaderboard[1].construct_label, "wt");
+        assert_eq!(leaderboard[2].construct_label, "clash_double");
+        assert!(leaderboard[2].composite_score < -1.0);
+        assert!(leaderboard[2].top_defect.contains('-'));
+        assert_eq!(leaderboard[3].construct_label, "indel_short");
         assert!(leaderboard[3].composite_score < -1.0);
         assert!(leaderboard[3].top_defect.contains('-'));
 

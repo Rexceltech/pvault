@@ -11,7 +11,9 @@ use super::{
     init_score_only_first_row_i16, init_trace_first_row, pack_trace_byte,
     step_pass1_row_score_only_uniform, step_trace_row_uniform_gaps, traceback_affine_dp,
 };
-use crate::blosum::{BLOSUM62_BG_PROBS, BLOSUM62_SCORES};
+use crate::blosum::{
+    BLOSUM62_BG_PROBS, BLOSUM62_CONDITIONAL_PROBS, BLOSUM62_SCORES, BLOSUM62_UNGAPPED_LAMBDA,
+};
 use crate::search::stats::{CompositionBiasMode, ScoringMode, compute_local_composition_bias};
 use crate::simd::{
     MAX_I16_SCORE_ONLY_DP_LEN, NEG_INF_I16, PrecomputedSimdRowI16, StripedProfileI32,
@@ -19,29 +21,16 @@ use crate::simd::{
     score_uniform_i16_matrix_simd, score_uniform_i32_matrix_simd, select_max_i32,
 };
 use crate::types::{Construct, DeltaOp, EntropyBin, ModelAtom, Residue, SequenceDelta};
-use std::sync::{LazyLock, OnceLock};
+use std::sync::OnceLock;
 
-/// Precomputed $20 \times 20$ BLOSUM62 conditional target probability table
-/// `q(a | b) = p_a * 2^(S_BLOSUM62(a, b) / 2) / sum_{a'} p_{a'} * 2^(S_BLOSUM62(a', b) / 2)`
-/// indexed as `BLOSUM62_CONDITIONAL_PROB[b][a]` for observed amino acid `b` and target amino acid `a`
-/// (Altschul et al. 1997, Eq. 2).
-static BLOSUM62_CONDITIONAL_PROB: LazyLock<[[f32; 20]; 20]> = LazyLock::new(|| {
-    let mut table = [[0.0f32; 20]; 20];
-    for (b, row_out) in table.iter_mut().enumerate() {
-        let mut unnorm = [0.0f32; 20];
-        let mut norm = 0.0f32;
-        for a in 0..20 {
-            let w = BLOSUM62_BG_PROBS[a] * (f32::from(BLOSUM62_SCORES[a][b]) * 0.5).exp2();
-            unnorm[a] = w;
-            norm += w;
-        }
-        let inv_norm = if norm > 0.0 { 1.0 / norm } else { 0.05 };
-        for (a, slot) in row_out.iter_mut().enumerate() {
-            *slot = unnorm[a] * inv_norm;
-        }
-    }
-    table
-});
+/// Reciprocal of canonical ungapped BLOSUM62 Karlin-Altschul scale (`1.0 / 0.3176`),
+/// used by `QueryPssmProfile::column_from_weighted_counts` to invert [`BLOSUM62_CONDITIONAL_PROBS`]
+/// cleanly back to integer BLOSUM62 score units (`Altschul et al. 1997`, Eq. 2).
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "1.0 / BLOSUM62_UNGAPPED_LAMBDA (~3.1486) fits in f32 mantissa with < 1e-7 relative error"
+)]
+const INV_BLOSUM62_UNGAPPED_LAMBDA_F32: f32 = (1.0 / BLOSUM62_UNGAPPED_LAMBDA) as f32;
 
 /// Per-query-column affine gap open/extension penalties derived from Pass-1 MSA insertion/deletion
 /// and match occupancy frequencies (`INV-PSSM-INDEL-2`).
@@ -675,7 +664,7 @@ impl Eq for QueryPssmProfile {}
 )]
 fn solve_ungapped_karlin_lambda(rows: &[[i8; Residue::COUNT]]) -> f64 {
     if rows.is_empty() {
-        return 0.3466;
+        return BLOSUM62_UNGAPPED_LAMBDA;
     }
     let mut pos_check = 0.0f64;
     let mut mean_score = 0.0f64;
@@ -699,7 +688,7 @@ fn solve_ungapped_karlin_lambda(rows: &[[i8; Residue::COUNT]]) -> f64 {
         }
     }
     if pos_check <= 0.0 || mean_score >= -1e-6 {
-        return 0.3466;
+        return BLOSUM62_UNGAPPED_LAMBDA;
     }
     let inv_len = 1.0 / (rows.len() as f64);
     let mut lo = 0.05f64;
@@ -1076,7 +1065,7 @@ impl QueryPssmProfile {
             *slot = col_weights[b] / total_weight;
         }
 
-        let q_cond = &*BLOSUM62_CONDITIONAL_PROB;
+        let q_cond = &BLOSUM62_CONDITIONAL_PROBS;
         let mut g_pseudo = [0.0f32; 20];
         for (b, &f_b) in f_obs.iter().enumerate() {
             if f_b > 0.0 {
@@ -1091,8 +1080,8 @@ impl QueryPssmProfile {
         for a in 0..20 {
             let q_blend = (alpha * f_obs[a] + BETA_PSEUDOCOUNT * g_pseudo[a]) * inv_alpha_beta;
             let p_a = BLOSUM62_BG_PROBS[a].max(1e-6);
-            let log_odds_half_bits = 2.0 * (q_blend.max(1e-9) / p_a).log2();
-            row[a] = log_odds_half_bits.round().clamp(-12.0, 15.0) as i8;
+            let log_odds_score = (q_blend.max(1e-9) / p_a).ln() * INV_BLOSUM62_UNGAPPED_LAMBDA_F32;
+            row[a] = log_odds_score.round().clamp(-12.0, 15.0) as i8;
         }
         row
     }
@@ -1100,7 +1089,7 @@ impl QueryPssmProfile {
     /// Synthesizes a single PSSM column row from observed column amino acid counts using
     /// PSI-BLAST probability-space pseudocount blending (Altschul et al. 1997, Eq. 2):
     /// `g_{c,a} = sum_b f_{c,b} * q(a | b)`, `Q_{c,a} = (alpha * f_{c,a} + beta * g_{c,a}) / (alpha + beta)`,
-    /// and half-bit log-odds `round(2 * log2(Q_{c,a} / p_a))` clamped to `[-12, 15]`.
+    /// and log-odds `round(ln(Q_{c,a} / p_a) / lambda_u)` (`lambda_u = 0.3176`) clamped to `[-12, 15]`.
     #[must_use]
     #[expect(
         clippy::cast_precision_loss,
@@ -2237,23 +2226,36 @@ fn find_aligned_query_col_bounds(a3m_row: &[u8], q_len: usize) -> Option<(usize,
 #[cfg(test)]
 mod tests {
     use super::{
-        AlignerScratch, BLOSUM62_CONDITIONAL_PROB, CompositionBiasMode, PssmAlignmentOptions,
-        PssmSeedCentroid, QueryColGapPenalty, QueryPssmProfile, ScoringMode,
-        align_pssm_to_centroid_with_score_floor, score_pass1_pssm_with_options,
+        AlignerScratch, CompositionBiasMode, PssmAlignmentOptions, PssmSeedCentroid,
+        QueryColGapPenalty, QueryPssmProfile, ScoringMode, align_pssm_to_centroid_with_score_floor,
+        score_pass1_pssm_with_options,
     };
-    use crate::blosum::BLOSUM62_SCORES;
+    use crate::blosum::{BLOSUM62_CONDITIONAL_PROBS, BLOSUM62_SCORES, BLOSUM62_UNGAPPED_LAMBDA};
     use crate::search::align_dp::align_query_to_centroid;
     use crate::types::Residue;
 
     #[test]
     fn probability_space_pseudocount_blending_satisfies_normalization_and_jensen_inequality() {
-        let q_cond = &*BLOSUM62_CONDITIONAL_PROB;
+        let q_cond = &BLOSUM62_CONDITIONAL_PROBS;
         for (b, row) in q_cond.iter().enumerate() {
             let sum: f32 = row.iter().sum();
             assert!(
                 (sum - 1.0).abs() < 1e-5,
                 "Conditional target distribution q(. | {b}) must sum to 1.0, got {sum}"
             );
+        }
+
+        // Exact 400/400 BLOSUM62 recovery at alpha = 0 (eff_obs = 1.0) under lambda_u = 0.3176
+        for (b, &res) in Residue::ALL.iter().enumerate().take(20) {
+            let mut single_obs = [0.0f32; Residue::COUNT];
+            single_obs[b] = 1.0;
+            let row = QueryPssmProfile::column_from_weighted_counts(res, &single_obs, 1.0);
+            for a in 0..20 {
+                assert_eq!(
+                    row[a], BLOSUM62_SCORES[b][a],
+                    "Single-sequence alpha=0 PSSM must recover BLOSUM62_SCORES[{b}][{a}] exactly"
+                );
+            }
         }
 
         // Mixed column: 50% I (4 counts) and 50% V (4 counts).
@@ -2558,7 +2560,7 @@ mod tests {
 
         fn naive_karlin_lambda(rows: &[[i8; Residue::COUNT]]) -> f64 {
             if rows.is_empty() {
-                return 0.3466;
+                return BLOSUM62_UNGAPPED_LAMBDA;
             }
             let mut pos_check = 0.0f64;
             let mut mean_score = 0.0f64;
@@ -2573,7 +2575,7 @@ mod tests {
                 }
             }
             if pos_check <= 0.0 || mean_score >= -1e-6 {
-                return 0.3466;
+                return BLOSUM62_UNGAPPED_LAMBDA;
             }
             let inv_len = 1.0 / (rows.len() as f64);
             let mut lo = 0.05f64;
@@ -2620,10 +2622,10 @@ mod tests {
             "extreme i8 histogram lambda {lam_ext_hist} drifted from naive oracle {lam_ext_naive}"
         );
 
-        // 3. Degenerate cases (empty and all-negative)
-        assert!((solve_ungapped_karlin_lambda(&[]) - 0.3466).abs() < 1e-12);
+        // 3. Degenerate cases (empty and all-negative) fall back to canonical BLOSUM62 lambda_u = 0.3176
+        assert!((solve_ungapped_karlin_lambda(&[]) - BLOSUM62_UNGAPPED_LAMBDA).abs() < 1e-12);
         let all_neg = vec![[-4i8; Residue::COUNT]; 8];
-        assert!((solve_ungapped_karlin_lambda(&all_neg) - 0.3466).abs() < 1e-12);
+        assert!((solve_ungapped_karlin_lambda(&all_neg) - BLOSUM62_UNGAPPED_LAMBDA).abs() < 1e-12);
     }
 
     #[test]

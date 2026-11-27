@@ -21,9 +21,18 @@ use std::collections::HashMap;
 /// used when evaluating prokaryotic operon proximity under `ParalogPairingStrategy::BestIdentity`.
 pub(super) const DEFAULT_OPERON_MAX_RANK_DELTA: u32 = 20;
 
-/// Upper bound (`2^56`) on raw serial values inside `AccessionSerial` so namespace tags in bits
-/// `56..64` of `AccessionSerial::to_encoded_u64` never collide across namespaces.
-const MAX_ACCESSION_SERIAL_EXCLUSIVE: u64 = 1u64 << 56;
+/// Upper bound (`2^45 = 35,184,372,088,832`) on raw serial values inside `AccessionSerial`.
+/// Strictly exceeds `UniProt10Trembl`'s maximum (`26,114,669,568,000`) and accommodates up to 13
+/// decimal digits for `RefSeqNp`/`RefSeqYp` while mathematically guaranteeing
+/// `abs_diff >= 2^56 - (2^45 - 1) > 2^56 - 2^45` across every pair of disjoint namespaces in
+/// [`AccessionSerial::to_encoded_u64`].
+const MAX_ACCESSION_SERIAL_EXCLUSIVE: u64 = 1u64 << 45;
+
+/// NCBI `TaxId` for superkingdom/domain `Bacteria`.
+const TAX_ID_BACTERIA: u32 = 2;
+
+/// NCBI `TaxId` for superkingdom/domain `Archaea`.
+const TAX_ID_ARCHAEA: u32 = 2_157;
 
 /// Maximum per-chain deduplicated candidates retained within a single operon anchor window
 /// (preserving minimum-serial and maximum-serial endpoints alongside top-`pct_id` bridges).
@@ -35,25 +44,88 @@ const MAX_OPERON_SEARCH_NODES: usize = 4_096;
 /// Hard per-species retained candidate operon tuple pool bound (`INV-MUL-OPERON-PERMUTATION-INVARIANT-6`).
 const MAX_OPERON_CANDIDATE_TUPLES: usize = 64;
 
-/// Disjoint protein accession serial namespaces encoding the official `UniProtKB` accession
-/// regular-expression grammar alongside RefSeq/GenBank numeric serials and Section 4 fallback ranks
-/// (`INV-MUL-UNIPROT-GRAMMAR-ADT-5`).
+/// Disjoint authentic chromosomal-order protein accession serial namespaces (`CRIT-07`,
+/// `INV-MUL-UNIPROT-GRAMMAR-ADT-5`).
 ///
-/// Non-zero `u8` discriminants (`1..=5`) give `Option<AccessionSerialNamespace>` a 1-byte niche
+/// Explicitly EXCLUDES non-chromosomal / global-archive namespaces (`WP_` `RefSeq` non-redundant
+/// clusters, `UPI` `UniParc`, `UniProt6Opq` legacy `[OPQ]` Swiss-Prot/TrEMBL accessions, `XP_`/`AP_`/`ZP_`,
+/// and vault-wide `FallbackRank`).
+///
+/// Non-zero `u8` discriminants (`1..=6`) give `Option<AccessionSerialNamespace>` a 1-byte niche
 /// representation, keeping `ChainTaxCandidate` at exactly 24 bytes.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub(super) enum AccessionSerialNamespace {
-    /// 6-character `UniProtKB` `[OPQ][0-9][A-Z0-9]{3}[0-9]` (`P12345`, `Q9Y6K9`, `O00123`).
-    UniProt6Opq = 1,
-    /// 6-character `UniProtKB` `[A-NR-Z][0-9][A-Z][A-Z0-9]{2}[0-9]` (`A0A000`, `B0ZZZ9`).
-    UniProt6Standard = 2,
+    /// 6-character `UniProtKB`/`TrEMBL` `[A-NR-Z][0-9][A-Z][A-Z0-9]{2}[0-9]` (`A0A000`, `B0ZZZ9`).
+    UniProt6Standard = 1,
     /// 10-character `UniProtKB`/`TrEMBL` `[A-NR-Z][0-9]([A-Z][A-Z0-9]{2}[0-9]){2}` (`A0A023GPI8`).
-    UniProt10Trembl = 3,
-    /// Numeric, `RefSeq` (`WP_`/`NP_`/`YP_`/`XP_`/`ZP_`/`AP_`/`UPI`), or `GenBank` trailing-digit (`>= 3`) serial.
-    NumericSerial = 4,
-    /// Section 4 sorted `accession_rank` fallback when the accession string has no parseable biological serial.
-    FallbackRank = 5,
+    UniProt10Trembl = 2,
+    /// NCBI `RefSeq` curated chromosomal protein serial `NP_<digits>` (`NP_414542.1`).
+    RefSeqNp = 3,
+    /// NCBI `RefSeq` prokaryotic/organellar chromosomal protein serial `YP_<digits>` (`YP_000001.1`).
+    RefSeqYp = 4,
+    /// INSDC (GenBank/ENA/DDBJ) 3-letter + 5-digit chromosomal protein ID `[A-Z]{3}[0-9]{5}` (`AAA12345`).
+    Insdc3Plus5 = 5,
+    /// INSDC (GenBank/ENA/DDBJ) 3-letter + 7-digit WGS chromosomal protein ID `[A-Z]{3}[0-9]{7}` (`KAA1234567`).
+    Insdc3Plus7 = 6,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<AccessionSerialNamespace>>() == 1);
+
+/// Closed taxonomy eligibility predicate for prokaryotic chromosomal operon proximity (`CRIT-07`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum OperonTaxonomyEligibility {
+    /// Confirmed `Bacteria` (`TaxId(2)`) or `Archaea` (`TaxId(2157)`) via `tax.pvtax`.
+    ProkaryoticConfirmed = 1,
+    /// Companion `tax.pvtax` side-table is not attached; authentic chromosomal namespaces remain eligible.
+    TaxonomyUnavailablePermitted = 2,
+    /// Confirmed non-prokaryotic (`Eukaryota`, `Viruses`, synthetic, or unconfirmed under attached `tax.pvtax`):
+    /// chromosomal operon pairing is strictly forbidden.
+    NonProkaryoticForbidden = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<OperonTaxonomyEligibility>>() == 1);
+
+impl OperonTaxonomyEligibility {
+    /// Returns `true` iff prokaryotic operon proximity arithmetic is permitted for this taxon.
+    #[inline]
+    #[must_use]
+    pub(super) const fn is_eligible(self) -> bool {
+        matches!(
+            self,
+            Self::ProkaryoticConfirmed | Self::TaxonomyUnavailablePermitted
+        )
+    }
+}
+
+/// Evaluates [`OperonTaxonomyEligibility`] for `tax_id` using `TaxPvtaxView::superkingdom_tax_id`
+/// when `tax.pvtax` is attached (`CRIT-07`).
+#[inline]
+#[must_use]
+pub(super) fn classify_operon_taxonomy_eligibility(
+    pvtax: Option<&pvault_storage::taxonomy::TaxPvtaxView>,
+    tax_id: TaxId,
+) -> OperonTaxonomyEligibility {
+    let Some(tax) = pvtax else {
+        return OperonTaxonomyEligibility::TaxonomyUnavailablePermitted;
+    };
+    if tax_id.get() >= pvault_storage::metadata::SYNTHETIC_MNEMONIC_TAX_ID_BASE {
+        return OperonTaxonomyEligibility::NonProkaryoticForbidden;
+    }
+    match tax.superkingdom_tax_id(tax_id).map(TaxId::get) {
+        Some(TAX_ID_BACTERIA | TAX_ID_ARCHAEA) => OperonTaxonomyEligibility::ProkaryoticConfirmed,
+        _ => OperonTaxonomyEligibility::NonProkaryoticForbidden,
+    }
+}
+
+/// Cohesive per-species paralog pairing context bundling strategy, prokaryotic taxonomy gate,
+/// and optional lazy `MetadataIndex` for chromosomal accession resolution.
+#[derive(Copy, Clone)]
+pub(super) struct SpeciesPairingCtx<'a> {
+    pub(super) strategy: ParalogPairingStrategy,
+    pub(super) operon_gate: OperonTaxonomyEligibility,
+    pub(super) lazy_meta: Option<&'a pvault_storage::metadata::MetadataIndex>,
 }
 
 /// Namespace-tagged chromosomal/operon accession serial (`INV-MUL-UNIPROT-GRAMMAR-ADT-5`).
@@ -86,24 +158,13 @@ impl AccessionSerial {
         }
     }
 
-    /// Encodes this [`AccessionSerial`] as a `u64` compatible with legacy callers of
-    /// [`extract_accession_numeric_id`] / [`resolve_operon_numeric_id`]:
-    /// - `UniProt6Opq`, `UniProt6Standard`, and `UniProt10Trembl` pack `(namespace as u64) << 56 | serial`,
-    ///   preserving exact `abs_diff == 1` within each grammar while separating distinct grammars by `>= 2^56 - 2^45`.
-    /// - `NumericSerial` and `FallbackRank` preserve exact raw integer values (`< 2^56`).
+    /// Encodes this [`AccessionSerial`] as a namespace-tagged `u64` (`(namespace as u64) << 56 | serial`),
+    /// preserving exact `abs_diff` within each chromosomal namespace while mathematically guaranteeing
+    /// `abs_diff >= 2^56 - (2^45 - 1) > 2^56 - 2^45` across every pair of disjoint namespaces.
     #[inline]
     #[must_use]
     pub(super) const fn to_encoded_u64(self) -> u64 {
-        match self.namespace {
-            AccessionSerialNamespace::UniProt6Opq
-            | AccessionSerialNamespace::UniProt6Standard
-            | AccessionSerialNamespace::UniProt10Trembl => {
-                ((self.namespace as u64) << 56) | self.serial
-            }
-            AccessionSerialNamespace::NumericSerial | AccessionSerialNamespace::FallbackRank => {
-                self.serial
-            }
-        }
+        ((self.namespace as u64) << 56) | self.serial
     }
 }
 
@@ -117,29 +178,21 @@ pub(super) struct ChainTaxCandidate {
     pub(super) acc_rank: u64,
 }
 
+const _: () = assert!(core::mem::size_of::<ChainTaxCandidate>() == 24);
+
 impl ChainTaxCandidate {
     #[inline]
-    pub(super) const fn with_fallback_rank(
+    pub(super) const fn without_operon_serial(
         seq_id: SeqId,
         cluster_id: ClusterId,
         pct_id: u8,
-        raw_rank: Option<u32>,
     ) -> Self {
-        match raw_rank {
-            Some(r) => Self {
-                seq_id,
-                cluster_id,
-                pct_id,
-                operon_ns: Some(AccessionSerialNamespace::FallbackRank),
-                acc_rank: r as u64,
-            },
-            None => Self {
-                seq_id,
-                cluster_id,
-                pct_id,
-                operon_ns: None,
-                acc_rank: 0,
-            },
+        Self {
+            seq_id,
+            cluster_id,
+            pct_id,
+            operon_ns: None,
+            acc_rank: 0,
         }
     }
 
@@ -180,16 +233,6 @@ const fn alnum_base36(b: u8) -> Option<u64> {
     }
 }
 
-#[inline]
-const fn uniprot_opq_lead(b: u8) -> Option<u64> {
-    match b.to_ascii_uppercase() {
-        b'O' => Some(0),
-        b'P' => Some(1),
-        b'Q' => Some(2),
-        _ => None,
-    }
-}
-
 /// Maps `[A-NR-Z]` to dense `0..23` (`A..=N -> 0..=13`, `R..=Z -> 14..=22`) so `N9ZZZ9 -> R0A000`
 /// has exact `abs_diff == 1` across the skipped `[OPQ]` range.
 #[inline]
@@ -216,24 +259,10 @@ const fn decode_uniprot_quartet(b0: u8, b1: u8, b2: u8, b3: u8) -> Option<u64> {
 }
 
 #[inline]
-const fn decode_uniprot_mixed_radix_stem(s: &str) -> Option<AccessionSerial> {
+const fn decode_uniprot_chromosomal_stem(s: &str) -> Option<AccessionSerial> {
     let b = s.as_bytes();
     if b.len() == 6 {
-        // Grammar A: `[OPQ][0-9][A-Z0-9]{3}[0-9]`
-        if let Some(lead) = uniprot_opq_lead(b[0]) {
-            let (Some(d1), Some(c2), Some(c3), Some(c4), Some(d5)) = (
-                digit_base10(b[1]),
-                alnum_base36(b[2]),
-                alnum_base36(b[3]),
-                alnum_base36(b[4]),
-                digit_base10(b[5]),
-            ) else {
-                return None;
-            };
-            let val = ((((lead * 10 + d1) * 36 + c2) * 36 + c3) * 36 + c4) * 10 + d5;
-            return AccessionSerial::new(AccessionSerialNamespace::UniProt6Opq, val);
-        }
-        // Grammar B: `[A-NR-Z][0-9][A-Z][A-Z0-9]{2}[0-9]`
+        // Explicitly reject opaque 6-char `[OPQ][0-9][A-Z0-9]{3}[0-9]` legacy Swiss-Prot/TrEMBL accessions (`CRIT-07`).
         if let (Some(lead), Some(d1), Some(q)) = (
             uniprot_anrz_lead(b[0]),
             digit_base10(b[1]),
@@ -246,7 +275,7 @@ const fn decode_uniprot_mixed_radix_stem(s: &str) -> Option<AccessionSerial> {
     }
 
     if b.len() == 10 {
-        // Grammar C: `[A-NR-Z][0-9]([A-Z][A-Z0-9]{2}[0-9]){2}`
+        // Official 10-char TrEMBL `[A-NR-Z][0-9]([A-Z][A-Z0-9]{2}[0-9]){2}`
         if let (Some(lead), Some(d1), Some(q1), Some(q2)) = (
             uniprot_anrz_lead(b[0]),
             digit_base10(b[1]),
@@ -258,6 +287,31 @@ const fn decode_uniprot_mixed_radix_stem(s: &str) -> Option<AccessionSerial> {
         }
     }
     None
+}
+
+/// Decodes INSDC (GenBank/ENA/DDBJ) chromosomal protein accessions (`[A-Z]{3}[0-9]{5}` and
+/// `[A-Z]{3}[0-9]{7}`) via exact mixed-radix encoding so cross-prefix accessions never collide
+/// while `AAA99999 -> AAB00000` rolls over with exact distance `1`.
+#[inline]
+fn decode_insdc_chromosomal_stem(s: &str) -> Option<AccessionSerial> {
+    let b = s.as_bytes();
+    let (ns, radix) = match b.len() {
+        8 => (AccessionSerialNamespace::Insdc3Plus5, 100_000u64),
+        10 => (AccessionSerialNamespace::Insdc3Plus7, 10_000_000u64),
+        _ => return None,
+    };
+    let (Some(p0), Some(p1), Some(p2)) =
+        (alpha_base26(b[0]), alpha_base26(b[1]), alpha_base26(b[2]))
+    else {
+        return None;
+    };
+    let digits = &s[3..];
+    if !digits.bytes().all(|d| d.is_ascii_digit()) {
+        return None;
+    }
+    let num = digits.parse::<u64>().ok()?;
+    let prefix_val = (p0 * 26 + p1) * 26 + p2;
+    AccessionSerial::new(ns, prefix_val * radix + num)
 }
 
 #[inline]
@@ -312,18 +366,19 @@ fn strip_isoform_suffix(s: &str) -> &str {
     s
 }
 
-/// Extracts a namespace-tagged chromosomal/operon serial ([`AccessionSerial`]) from a raw protein
-/// accession (`INV-MUL-UNIPROT-GRAMMAR-ADT-5`, `MUL-2`).
+/// Extracts a namespace-tagged authentic chromosomal/operon serial ([`AccessionSerial`]) from a raw
+/// protein accession (`CRIT-07`, `INV-MUL-UNIPROT-GRAMMAR-ADT-5`).
 ///
 /// 1. Strips `/start-end` domain coordinates, pipe-delimited database wrappers (`sp|`, `tr|`, `gb|`,
-///    `ref|`, `emb|`, `dbj|`, including trailing pipes such as `gb|AAA12345.1|`), and `.version` suffixes.
-/// 2. Strips known database prefixes (`UniRef100_`, `UniRef90_`, `UniRef50_`, `WP_`, `NP_`, `YP_`,
-///    `XP_`, `ZP_`, `AP_`, `UPI`), `_SPECIES` / `_<suffix>` tags (never treating bare `_<digits>`
-///    suffixes like `P12345_1` vs `Q99999_2` as standalone serials), and `UniProt` isoform suffixes (`-1`, `-2`).
-/// 3. Decodes official `UniProtKB` 6-character (`[OPQ][0-9][A-Z0-9]{3}[0-9]`,
-///    `[A-NR-Z][0-9][A-Z][A-Z0-9]{2}[0-9]`) and 10-character
-///    (`[A-NR-Z][0-9]([A-Z][A-Z0-9]{2}[0-9]){2}`) stems via exact positional mixed-radix so rollovers
-///    (`A0A023ZZZ9 -> A0A024A000`, `P00099 -> P000A0`, `B0ZZZ9 -> B1A000`) yield exact `abs_diff == 1`.
+///    `ref|`, `emb|`, `dbj|`, including trailing pipes such as `gb|AAA12345.1|`), `.version` suffixes,
+///    and `UniRef{100,90,50}_` cluster wrappers.
+/// 2. Explicitly rejects non-chromosomal / global-archive namespaces (`WP_`, `UPI`, `XP_`, `AP_`, `ZP_`,
+///    and opaque 6-character `[OPQ]` `UniProtKB` accessions), returning `None`.
+/// 3. Decodes strictly authentic chromosomal-order protein serials:
+///    - `RefSeqNp` (`NP_<digits>`) and `RefSeqYp` (`YP_<digits>`);
+///    - `UniProt6Standard` (`[A-NR-Z][0-9][A-Z][A-Z0-9]{2}[0-9]`) and `UniProt10Trembl`
+///      (`[A-NR-Z][0-9]([A-Z][A-Z0-9]{2}[0-9]){2}`) via exact positional mixed-radix;
+///    - INSDC `Insdc3Plus5` (`[A-Z]{3}[0-9]{5}`) and `Insdc3Plus7` (`[A-Z]{3}[0-9]{7}`).
 #[must_use]
 pub(super) fn extract_accession_serial(accession: &str) -> Option<AccessionSerial> {
     let mut s = accession.trim().split_ascii_whitespace().next()?;
@@ -342,21 +397,32 @@ pub(super) fn extract_accession_serial(accession: &str) -> Option<AccessionSeria
         s = head;
     }
 
-    for prefix in [
-        "UniRef100_",
-        "UniRef90_",
-        "UniRef50_",
-        "WP_",
-        "NP_",
-        "YP_",
-        "XP_",
-        "ZP_",
-        "AP_",
-        "UPI",
+    for wrapper in ["UniRef100_", "UniRef90_", "UniRef50_"] {
+        if s.len() > wrapper.len() && s[..wrapper.len()].eq_ignore_ascii_case(wrapper) {
+            s = &s[wrapper.len()..];
+            break;
+        }
+    }
+
+    // Explicitly reject non-chromosomal / global-archive accession namespaces (`CRIT-07`).
+    for rejected in ["WP_", "UPI", "XP_", "AP_", "ZP_"] {
+        if s.len() >= rejected.len() && s[..rejected.len()].eq_ignore_ascii_case(rejected) {
+            return None;
+        }
+    }
+
+    // Authentic RefSeq chromosomal protein namespaces (`NP_`, `YP_`).
+    for (prefix, ns) in [
+        ("NP_", AccessionSerialNamespace::RefSeqNp),
+        ("YP_", AccessionSerialNamespace::RefSeqYp),
     ] {
         if s.len() > prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
-            s = &s[prefix.len()..];
-            break;
+            let digits = strip_isoform_suffix(&s[prefix.len()..]);
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                let val = digits.parse::<u64>().ok()?;
+                return AccessionSerial::new(ns, val);
+            }
+            return None;
         }
     }
 
@@ -372,55 +438,37 @@ pub(super) fn extract_accession_serial(accession: &str) -> Option<AccessionSeria
         return None;
     }
 
-    if s.bytes().all(|b| b.is_ascii_digit()) {
-        let val = s.parse::<u64>().ok()?;
-        return AccessionSerial::new(AccessionSerialNamespace::NumericSerial, val);
-    }
-
-    if let Some(uniprot_serial) = decode_uniprot_mixed_radix_stem(s) {
+    if let Some(uniprot_serial) = decode_uniprot_chromosomal_stem(s) {
         return Some(uniprot_serial);
     }
 
-    let bytes = s.as_bytes();
-    let digit_start = bytes
-        .iter()
-        .rposition(|b| !b.is_ascii_digit())
-        .map_or(0, |idx| idx + 1);
-    let digit_slice = &s[digit_start..];
-    if digit_slice.len() >= 3 {
-        let val = digit_slice.parse::<u64>().ok()?;
-        return AccessionSerial::new(AccessionSerialNamespace::NumericSerial, val);
-    }
-    None
+    decode_insdc_chromosomal_stem(s)
 }
 
-/// Resolves the namespace-tagged operon proximity key ([`AccessionSerial`]) for a sequence (`MUL-1`),
-/// prioritizing [`extract_accession_serial`] and falling back to `FallbackRank(accession_rank)` only
-/// when the accession string contains no parseable biological serial.
+/// Resolves the namespace-tagged operon proximity key ([`AccessionSerial`]) strictly from authentic
+/// chromosomal accession namespaces via [`extract_accession_serial`] (`CRIT-07`).
+///
+/// Never falls back to vault-wide `accession_rank`.
 #[inline]
 #[must_use]
 pub(super) fn resolve_operon_serial(
-    accession_rank: Option<u32>,
+    _accession_rank: Option<u32>,
     accession: &str,
 ) -> Option<AccessionSerial> {
-    if let Some(serial) = extract_accession_serial(accession) {
-        return Some(serial);
-    }
-    accession_rank
-        .and_then(|r| AccessionSerial::new(AccessionSerialNamespace::FallbackRank, u64::from(r)))
+    extract_accession_serial(accession)
 }
 
-/// Extracts a chromosomal/operon serial integer from a raw protein accession (`MUL-2`), delegating
-/// to [`extract_accession_serial`] and [`AccessionSerial::to_encoded_u64`].
+/// Extracts a namespace-tagged chromosomal/operon serial integer from a raw protein accession
+/// (`CRIT-07`), delegating strictly to [`extract_accession_serial`] and
+/// [`AccessionSerial::to_encoded_u64`].
 #[inline]
 #[must_use]
 pub fn extract_accession_numeric_id(accession: &str) -> Option<u64> {
     extract_accession_serial(accession).map(AccessionSerial::to_encoded_u64)
 }
 
-/// Resolves the numeric operon proximity key for a sequence (`MUL-1`), prioritizing
-/// [`extract_accession_numeric_id`] and falling back to `accession_rank` only when the
-/// accession string contains no parseable serial number.
+/// Resolves the namespace-tagged numeric operon proximity key strictly from authentic chromosomal
+/// accession namespaces (`CRIT-07`), never falling back to vault-wide `accession_rank`.
 #[inline]
 #[must_use]
 pub fn resolve_operon_numeric_id(accession_rank: Option<u32>, accession: &str) -> Option<u64> {
@@ -864,7 +912,6 @@ fn classify_member_taxon(
 }
 
 fn resolve_hit_seed_credit_candidate(
-    meta_index: &pvault_storage::metadata::MetadataIndex,
     meta: &RawClusterMeta,
     cluster_id: ClusterId,
     header_exact_sid: Option<SeqId>,
@@ -874,22 +921,18 @@ fn resolve_hit_seed_credit_candidate(
     if let Some(ex_sid) = header_exact_sid
         && meta.seq_id_range().contains(&ex_sid.get())
     {
-        return Some(ChainTaxCandidate::with_fallback_rank(
-            ex_sid,
-            cluster_id,
-            100,
-            meta_index.accession_rank(ex_sid),
+        return Some(ChainTaxCandidate::without_operon_serial(
+            ex_sid, cluster_id, 100,
         ));
     }
     if hit_qid >= 95
         && hit_qcov >= 80
         && let Some(cent_sid) = SeqId::new(meta.first_seq_id)
     {
-        return Some(ChainTaxCandidate::with_fallback_rank(
+        return Some(ChainTaxCandidate::without_operon_serial(
             cent_sid,
             cluster_id,
             u8::try_from(hit_qid.min(100)).unwrap_or(100),
-            meta_index.accession_rank(cent_sid),
         ));
     }
     None
@@ -965,7 +1008,6 @@ fn build_chain_tax_csr_from_input(
         let hit_qcov = u16::from(hit.cov_query.max(1));
         if seed_credit_cand.is_none() && header_seed_species.is_some() {
             seed_credit_cand = resolve_hit_seed_credit_candidate(
-                meta_index,
                 &meta,
                 hit.cluster_id,
                 header_exact_sid,
@@ -1004,16 +1046,10 @@ fn build_chain_tax_csr_from_input(
             if matches!(taxon_kind, ClassifiedMemberTaxon::Excluded) {
                 continue;
             }
-            let raw_rank = meta_index.accession_rank(seq_id);
             buckets.record(
                 taxon_kind,
                 is_primary,
-                ChainTaxCandidate::with_fallback_rank(
-                    seq_id,
-                    hit.cluster_id,
-                    composite_qid,
-                    raw_rank,
-                ),
+                ChainTaxCandidate::without_operon_serial(seq_id, hit.cluster_id, composite_qid),
             );
         }
     }
@@ -1047,13 +1083,10 @@ fn resolve_candidate_operon_serial(
     meta_index: &pvault_storage::metadata::MetadataIndex,
     cand: ChainTaxCandidate,
 ) -> Option<AccessionSerial> {
-    let raw_rank = (cand.operon_ns == Some(AccessionSerialNamespace::FallbackRank))
-        .then(|| u32::try_from(cand.acc_rank).ok())
-        .flatten();
     meta_index
         .get_accession(cand.seq_id)
         .ok()
-        .and_then(|acc| resolve_operon_serial(raw_rank, &acc))
+        .and_then(|acc| extract_accession_serial(&acc))
 }
 
 #[inline]
@@ -1112,7 +1145,7 @@ pub(super) fn is_tuple_operon_proximal(tuple: &[ChainTaxCandidate], max_rank_del
         return false;
     }
     let mut serials = [AccessionSerial {
-        namespace: AccessionSerialNamespace::FallbackRank,
+        namespace: AccessionSerialNamespace::RefSeqNp,
         serial: 0,
     }; MAX_PAIRING_CHAINS];
     for (idx, &cand) in tuple.iter().enumerate() {
@@ -1138,7 +1171,7 @@ fn is_tuple_operon_proximal_for_strategy(
         return false;
     }
     let mut serials = [AccessionSerial {
-        namespace: AccessionSerialNamespace::FallbackRank,
+        namespace: AccessionSerialNamespace::RefSeqNp,
         serial: 0,
     }; MAX_PAIRING_CHAINS];
     for (idx, &cand) in tuple.iter().enumerate() {
@@ -1190,23 +1223,29 @@ pub fn collect_paired_species_summary_and_taxa_from_hits<S: VaultStorage>(
     }
     let (winning, ambiguous, max_subset_chains_paired) =
         intersect_species_paralog_tuples(&per_chain_tax_csr, meta_index, num_chains, strategy);
+    let pvtax = meta_index.taxonomy().map(std::sync::Arc::as_ref);
     let cap = MAX_COLABFOLD_MSA_ROWS as usize;
     let paired_species_count = (winning.species.len() + ambiguous.species.len()).min(cap);
     let mut operon_pair_count = 0usize;
     let mut paired_tax_ids = Vec::with_capacity(paired_species_count);
     for sp in winning.species.iter().take(cap) {
         paired_tax_ids.push(sp.tax_id);
-        if is_tuple_operon_proximal_for_strategy(
-            winning.tuple_slice(sp.tuple_idx),
-            strategy,
-            meta_index,
-        ) {
+        if classify_operon_taxonomy_eligibility(pvtax, sp.tax_id).is_eligible()
+            && is_tuple_operon_proximal_for_strategy(
+                winning.tuple_slice(sp.tuple_idx),
+                strategy,
+                meta_index,
+            )
+        {
             operon_pair_count += 1;
         }
     }
     let rem_cap = cap.saturating_sub(winning.species.len());
     for sp in ambiguous.species.iter().take(rem_cap) {
         paired_tax_ids.push(sp.tax_id);
+        if !classify_operon_taxonomy_eligibility(pvtax, sp.tax_id).is_eligible() {
+            continue;
+        }
         let range = ambiguous.tuple_range(sp.species_idx);
         if range.into_iter().any(|t_idx| {
             is_tuple_operon_proximal_for_strategy(
@@ -1340,6 +1379,73 @@ impl ChainCladeFilterCtx<'_> {
     }
 }
 
+struct SpeciesDispatchCtx<'a> {
+    meta_index: &'a pvault_storage::metadata::MetadataIndex,
+    pvtax: Option<&'a pvault_storage::taxonomy::TaxPvtaxView>,
+    strategy: ParalogPairingStrategy,
+}
+
+fn dispatch_species_paralog_pairing(
+    dispatch_ctx: &SpeciesDispatchCtx<'_>,
+    tax_id: TaxId,
+    chain_lists: &[&[ChainTaxCandidate]],
+    resolved_vecs: Option<&mut [Vec<ChainTaxCandidate>; MAX_PAIRING_CHAINS]>,
+    winning: &mut WinningParalogSet,
+    ambiguous: &mut AmbiguousSpeciesCsr,
+) {
+    let num_chains = chain_lists.len();
+    let operon_gate = classify_operon_taxonomy_eligibility(dispatch_ctx.pvtax, tax_id);
+    if operon_gate.is_eligible()
+        && let Some(vecs) = resolved_vecs
+    {
+        for (src, dst) in chain_lists.iter().zip(vecs.iter_mut()).take(num_chains) {
+            dst.clear();
+            dst.reserve(src.len());
+            for &cand in *src {
+                let resolved = resolve_candidate_operon_serial(dispatch_ctx.meta_index, cand);
+                let (operon_ns, acc_rank) = match resolved {
+                    Some(s) => (Some(s.namespace), s.serial),
+                    None => (None, 0),
+                };
+                dst.push(ChainTaxCandidate {
+                    operon_ns,
+                    acc_rank,
+                    ..cand
+                });
+            }
+        }
+        let active_refs: [&[ChainTaxCandidate]; MAX_PAIRING_CHAINS] =
+            core::array::from_fn(|i| vecs[i].as_slice());
+        append_species_paralog_candidates(
+            tax_id,
+            &active_refs[..num_chains],
+            SpeciesPairingCtx {
+                strategy: dispatch_ctx.strategy,
+                operon_gate,
+                lazy_meta: None,
+            },
+            winning,
+            ambiguous,
+        );
+    } else {
+        append_species_paralog_candidates(
+            tax_id,
+            chain_lists,
+            SpeciesPairingCtx {
+                strategy: if operon_gate.is_eligible() {
+                    dispatch_ctx.strategy
+                } else {
+                    ParalogPairingStrategy::BestIdentity
+                },
+                operon_gate,
+                lazy_meta: operon_gate.is_eligible().then_some(dispatch_ctx.meta_index),
+            },
+            winning,
+            ambiguous,
+        );
+    }
+}
+
 pub(super) fn intersect_species_paralog_tuples(
     per_chain_tax_csr: &[ChainTaxCsr],
     meta_index: &pvault_storage::metadata::MetadataIndex,
@@ -1363,6 +1469,11 @@ pub(super) fn intersect_species_paralog_tuples(
         has_any_dominant_depth: clade_profiles
             .iter()
             .any(ChainTaxonCladeProfile::has_dominant_depth),
+    };
+    let dispatch_ctx = SpeciesDispatchCtx {
+        meta_index,
+        pvtax,
+        strategy,
     };
     let candidate_species = collect_candidate_species_union(per_chain_tax_csr);
     let mut cursors = [0usize; MAX_PAIRING_CHAINS];
@@ -1401,45 +1512,14 @@ pub(super) fn intersect_species_paralog_tuples(
         if present_chains < num_chains {
             continue;
         }
-        if let Some(vecs) = resolved_vecs.as_mut() {
-            for c_idx in 0..num_chains {
-                let src = chain_lists[c_idx];
-                let dst = &mut vecs[c_idx];
-                dst.clear();
-                dst.reserve(src.len());
-                for &cand in src {
-                    let resolved = resolve_candidate_operon_serial(meta_index, cand);
-                    let (operon_ns, acc_rank) = match resolved {
-                        Some(s) => (Some(s.namespace), s.serial),
-                        None => (None, 0),
-                    };
-                    dst.push(ChainTaxCandidate {
-                        operon_ns,
-                        acc_rank,
-                        ..cand
-                    });
-                }
-            }
-            let active_refs: [&[ChainTaxCandidate]; MAX_PAIRING_CHAINS] =
-                core::array::from_fn(|i| vecs[i].as_slice());
-            append_species_paralog_candidates(
-                tax_id,
-                &active_refs[..num_chains],
-                strategy,
-                None,
-                &mut winning,
-                &mut ambiguous,
-            );
-        } else {
-            append_species_paralog_candidates(
-                tax_id,
-                &chain_lists[..num_chains],
-                strategy,
-                Some(meta_index),
-                &mut winning,
-                &mut ambiguous,
-            );
-        }
+        dispatch_species_paralog_pairing(
+            &dispatch_ctx,
+            tax_id,
+            &chain_lists[..num_chains],
+            resolved_vecs.as_mut(),
+            &mut winning,
+            &mut ambiguous,
+        );
     }
     let max_subset = if raw_max_subset >= 2 {
         u8::try_from(raw_max_subset).unwrap_or(u8::MAX)
@@ -1452,8 +1532,7 @@ pub(super) fn intersect_species_paralog_tuples(
 pub(super) fn append_species_paralog_candidates(
     tax_id: TaxId,
     chain_lists: &[&[ChainTaxCandidate]],
-    strategy: ParalogPairingStrategy,
-    lazy_meta: Option<&pvault_storage::metadata::MetadataIndex>,
+    ctx: SpeciesPairingCtx<'_>,
     winning: &mut WinningParalogSet,
     ambiguous: &mut AmbiguousSpeciesCsr,
 ) {
@@ -1468,7 +1547,9 @@ pub(super) fn append_species_paralog_candidates(
     }
     let num_chains = chain_lists.len();
 
-    if let ParalogPairingStrategy::OperonProximity { max_rank_delta } = strategy {
+    if ctx.operon_gate.is_eligible()
+        && let ParalogPairingStrategy::OperonProximity { max_rank_delta } = ctx.strategy
+    {
         let extracted = extract_disjoint_operon_tuples(
             tax_id,
             chain_lists,
@@ -1479,10 +1560,10 @@ pub(super) fn append_species_paralog_candidates(
         if extracted > 0 {
             return;
         }
-        // Fallback when a species has 0 operon-proximal pairs (e.g., eukaryotes).
+        // Fallback when a prokaryotic species has 0 operon-proximal pairs.
     }
 
-    let cand_tuples = enumerate_candidate_paralog_tuples(chain_lists, first_seed, lazy_meta);
+    let cand_tuples = enumerate_candidate_paralog_tuples(chain_lists, first_seed, ctx);
     match cand_tuples.as_slice() {
         [] => {}
         [(only_tup, mean_pct)] => {
@@ -1939,7 +2020,7 @@ fn extract_disjoint_operon_tuples(
 fn enumerate_candidate_paralog_tuples(
     chain_lists: &[&[ChainTaxCandidate]],
     first_seed: ChainTaxCandidate,
-    lazy_meta: Option<&pvault_storage::metadata::MetadataIndex>,
+    ctx: SpeciesPairingCtx<'_>,
 ) -> Vec<([ChainTaxCandidate; MAX_PAIRING_CHAINS], u8)> {
     let num_chains = chain_lists.len();
     let n_chains_u32 = u32::try_from(num_chains).unwrap_or(1).max(1);
@@ -1948,7 +2029,7 @@ fn enumerate_candidate_paralog_tuples(
 
     let mut primary = [first_seed; MAX_PAIRING_CHAINS];
     let Some(primary_sum) =
-        select_best_identity_paralog_tuple(chain_lists, &mut primary[..num_chains], lazy_meta)
+        select_best_identity_paralog_tuple(chain_lists, &mut primary[..num_chains], ctx)
     else {
         return out;
     };
@@ -2011,7 +2092,7 @@ fn enumerate_candidate_paralog_tuples(
 pub(super) fn append_winning_paralog_tuple(
     tax_id: TaxId,
     chain_lists: &[&[ChainTaxCandidate]],
-    strategy: ParalogPairingStrategy,
+    ctx: SpeciesPairingCtx<'_>,
     winning: &mut WinningParalogSet,
 ) {
     let Some(&first_list) = chain_lists.first() else {
@@ -2026,22 +2107,24 @@ pub(super) fn append_winning_paralog_tuple(
     let num_chains = chain_lists.len();
     let mut chosen = [first_seed; MAX_PAIRING_CHAINS];
 
-    let selected_sum_pct = match strategy {
+    let selected_sum_pct = match ctx.strategy {
         ParalogPairingStrategy::BestIdentity => {
-            select_best_identity_paralog_tuple(chain_lists, &mut chosen[..num_chains], None)
+            select_best_identity_paralog_tuple(chain_lists, &mut chosen[..num_chains], ctx)
         }
         ParalogPairingStrategy::OperonProximity { max_rank_delta } => {
-            let extracted = extract_disjoint_operon_tuples(
-                tax_id,
-                chain_lists,
-                max_rank_delta.get(),
-                first_seed,
-                winning,
-            );
-            if extracted > 0 {
-                return;
+            if ctx.operon_gate.is_eligible() {
+                let extracted = extract_disjoint_operon_tuples(
+                    tax_id,
+                    chain_lists,
+                    max_rank_delta.get(),
+                    first_seed,
+                    winning,
+                );
+                if extracted > 0 {
+                    return;
+                }
             }
-            select_best_identity_paralog_tuple(chain_lists, &mut chosen[..num_chains], None)
+            select_best_identity_paralog_tuple(chain_lists, &mut chosen[..num_chains], ctx)
         }
     };
 
@@ -2056,7 +2139,7 @@ fn select_chain_best_identity_candidate(
     list: &[ChainTaxCandidate],
     chosen_prefix: &[ChainTaxCandidate],
     prev_cand: Option<ChainTaxCandidate>,
-    lazy_meta: Option<&pvault_storage::metadata::MetadataIndex>,
+    ctx: SpeciesPairingCtx<'_>,
 ) -> Option<ChainTaxCandidate> {
     let mut max_pct = 0u8;
     let mut has_eligible = false;
@@ -2086,10 +2169,11 @@ fn select_chain_best_identity_candidate(
     if !has_eligible {
         return None;
     }
-    if tie_count <= 1 {
+    if tie_count <= 1 || !ctx.operon_gate.is_eligible() {
         return first_at_max;
     }
-    let Some(pr) = prev_cand.and_then(|pc| resolve_optional_operon_serial(pc, lazy_meta)) else {
+    let Some(pr) = prev_cand.and_then(|pc| resolve_optional_operon_serial(pc, ctx.lazy_meta))
+    else {
         return first_at_max;
     };
 
@@ -2102,10 +2186,10 @@ fn select_chain_best_identity_candidate(
                     .any(|assigned| assigned.seq_id == c.seq_id)
         })
         .min_by(|&a, &b| {
-            let dist_a = resolve_optional_operon_serial(a, lazy_meta)
+            let dist_a = resolve_optional_operon_serial(a, ctx.lazy_meta)
                 .and_then(|s| s.distance(pr))
                 .unwrap_or(u64::MAX);
-            let dist_b = resolve_optional_operon_serial(b, lazy_meta)
+            let dist_b = resolve_optional_operon_serial(b, ctx.lazy_meta)
                 .and_then(|s| s.distance(pr))
                 .unwrap_or(u64::MAX);
             dist_a
@@ -2117,13 +2201,13 @@ fn select_chain_best_identity_candidate(
 fn select_best_identity_paralog_tuple(
     chain_lists: &[&[ChainTaxCandidate]],
     chosen: &mut [ChainTaxCandidate],
-    lazy_meta: Option<&pvault_storage::metadata::MetadataIndex>,
+    ctx: SpeciesPairingCtx<'_>,
 ) -> Option<u32> {
     let mut sum_pct = 0u32;
     for (chain_idx, &list) in chain_lists.iter().enumerate() {
         let prev_cand = chain_idx.checked_sub(1).map(|i| chosen[i]);
         let best =
-            select_chain_best_identity_candidate(list, &chosen[..chain_idx], prev_cand, lazy_meta)?;
+            select_chain_best_identity_candidate(list, &chosen[..chain_idx], prev_cand, ctx)?;
         sum_pct += u32::from(best.pct_id);
         chosen[chain_idx] = best;
     }

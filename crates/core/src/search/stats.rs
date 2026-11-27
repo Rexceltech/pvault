@@ -145,6 +145,42 @@ pub struct KarlinAltschulStats {
     pub e_value: f64,
 }
 
+/// Finite-size edge-length adjustment parameters $(\alpha / \lambda, \beta)$ for the
+/// Altschul et al. (2001) / NCBI BLAST length-adjustment equation
+/// $\ell = (\alpha / \lambda) \ln(K m' n') + \beta$ (*NAR* 29:351-361, Table 4).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct AltschulEdgeCorrection {
+    /// Slope $\alpha / \lambda$ (`residues / nat`, strictly `> 0`; asymptotically $1 / H$).
+    pub alpha_over_lambda: f64,
+    /// Finite-size intercept $\beta$ (`residues`, e.g., `-30.0` for gapped BLOSUM62 `11/1`).
+    pub beta: f64,
+}
+
+impl AltschulEdgeCorrection {
+    /// Canonical Altschul et al. (2001) / NCBI `blast_stat.c` finite-size parameters for
+    /// gapped BLOSUM62 (`-11/-1`): $\alpha = 1.9$, $\lambda = 0.267$, $\beta = -30.0$.
+    pub const BLOSUM62_GAPPED: Self = Self {
+        alpha_over_lambda: 1.9 / 0.267,
+        beta: -30.0,
+    };
+
+    /// Asymptotic ungapped/zero-intercept edge correction ($\alpha / \lambda = 1 / H$, $\beta = 0.0$).
+    #[inline]
+    #[must_use]
+    pub const fn asymptotic(h: f64) -> Self {
+        Self {
+            alpha_over_lambda: 1.0 / h,
+            beta: 0.0,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    const fn is_valid(self) -> bool {
+        self.alpha_over_lambda.is_finite() && self.alpha_over_lambda > 0.0 && self.beta.is_finite()
+    }
+}
+
 /// Karlin-Altschul extreme-value distribution parameters `(\lambda, K, H)` coupled to a specific
 /// substitution matrix and affine gap penalty regime (`Altschul et al., 1997`; `Altschul & Gish, 1996`).
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -213,6 +249,22 @@ impl KarlinAltschulParams {
             }
         } else {
             Self::BLOSUM62_GAPPED
+        }
+    }
+
+    /// Returns the Altschul et al. (2001) finite-size edge correction coupled to this parameter set:
+    /// exact NCBI BLAST `BLOSUM62_GAPPED` (`alpha = 1.9, lambda = 0.267, beta = -30.0`, invariant
+    /// under uniform positive score scaling `for_joint_weights(w_1d, 0)`) for gapped BLOSUM62 `11/1`,
+    /// or asymptotic `(1 / H, 0.0)` for 3Di and custom EVD parameter sets.
+    #[inline]
+    #[must_use]
+    pub const fn edge_correction(self) -> AltschulEdgeCorrection {
+        if self.k.to_bits() == Self::BLOSUM62_GAPPED.k.to_bits()
+            && self.h.to_bits() == Self::BLOSUM62_GAPPED.h.to_bits()
+        {
+            AltschulEdgeCorrection::BLOSUM62_GAPPED
+        } else {
+            AltschulEdgeCorrection::asymptotic(self.h)
         }
     }
 }
@@ -379,46 +431,46 @@ impl Structural3DiRankKey {
 }
 
 /// Solves Altschul et al. (2001) self-consistent fixed-point edge adjustment
-/// $H \ell^* = \ln(K (m - \ell^*)(n - \ell^*))$ for $K m n > 1$ (returning $\ell^* = 0$ when
-/// $K m n \le 1$) and returns the provably strictly monotone effective pairwise search area
-/// $m_{\text{eff}} \cdot n_{\text{eff}} = (m - \ell^*)(n - \ell^*)$ (`INV-3DI-KA-PAIRWISE-LEN-NORM-1`).
+/// $\ell^* = (\alpha / \lambda) \ln(K (m - \ell^*)(n - \ell^*)) + \beta$ (returning $\ell^* = 0$
+/// when $(\alpha / \lambda) \ln(K m n) + \beta \le 0$) and returns the provably strictly monotone
+/// effective pairwise search area $m_{\text{eff}} \cdot n_{\text{eff}} = (m - \ell^*)(n - \ell^*)$
+/// (`INV-3DI-KA-PAIRWISE-LEN-NORM-1`).
 #[inline]
 #[must_use]
 fn altschul_2001_effective_pairwise_area(
     q_len: f64,
     t_len: f64,
     k_param: f64,
-    h_param: f64,
+    edge: AltschulEdgeCorrection,
 ) -> f64 {
     let kmn = k_param * q_len * t_len;
-    if !(kmn.is_finite() && kmn > 1.0 && h_param.is_finite() && h_param > 0.0) {
+    if !(kmn.is_finite() && kmn > 0.0 && edge.is_valid()) {
+        return (q_len * t_len).max(1.0);
+    }
+    let init = edge.alpha_over_lambda * kmn.ln() + edge.beta;
+    if !(init.is_finite() && init > 0.0) {
         return (q_len * t_len).max(1.0);
     }
     let l_min = q_len.min(t_len);
     let mut lo = 0.0f64;
     let mut hi = l_min;
-    let init = kmn.ln() / h_param;
-    let mut edge_len = if init > 0.0 && init < l_min {
-        init
-    } else {
-        0.5 * l_min
-    };
+    let mut edge_len = if init < l_min { init } else { 0.5 * l_min };
     for _ in 0..24 {
         let eff_q = q_len - edge_len;
         let eff_t = t_len - edge_len;
         let prod = k_param * eff_q * eff_t;
-        if prod <= 0.0 {
+        if !(prod.is_finite() && prod > 0.0) {
             hi = edge_len;
             edge_len = f64::midpoint(lo, hi);
             continue;
         }
-        let residual = h_param * edge_len - prod.ln();
+        let residual = edge_len - (edge.alpha_over_lambda * prod.ln() + edge.beta);
         if residual < 0.0 {
             lo = edge_len;
         } else {
             hi = edge_len;
         }
-        let deriv = h_param + 1.0 / eff_q + 1.0 / eff_t;
+        let deriv = 1.0 + edge.alpha_over_lambda * (1.0 / eff_q + 1.0 / eff_t);
         let newton = edge_len - residual / deriv;
         let next = if newton > lo && newton < hi {
             newton
@@ -458,7 +510,7 @@ pub fn compute_local_pairwise_karlin_altschul_stats(
     let m = f64::from(query_len.max(1));
     let n = f64::from(target_len.max(1));
     let n_seqs = (db_num_seqs.max(1)) as f64;
-    let eff_area = altschul_2001_effective_pairwise_area(m, n, params.k, params.h);
+    let eff_area = altschul_2001_effective_pairwise_area(m, n, params.k, params.edge_correction());
     let clamped_raw = f64::from(raw_score.max(0));
     let bit_score_f64 =
         ((params.lambda * clamped_raw - params.k.ln()) / core::f64::consts::LN_2).max(0.0);
@@ -500,7 +552,8 @@ pub fn min_local_pairwise_raw_score_for_e_value(
         let m = f64::from(query_len.max(1));
         let n = f64::from(target_len.max(1));
         let n_seqs = (db_num_seqs.max(1)) as f64;
-        let eff_area = altschul_2001_effective_pairwise_area(m, n, params.k, params.h);
+        let eff_area =
+            altschul_2001_effective_pairwise_area(m, n, params.k, params.edge_correction());
         let ratio = (n_seqs * eff_area) / max_e_value;
         if ratio.is_finite() && ratio > 1.0 {
             ratio.log2()
@@ -526,12 +579,14 @@ pub fn min_local_pairwise_raw_score_for_e_value(
     }
 }
 
-/// Solves the Altschul et al. (1997, 2001) / NCBI BLAST database-wide self-consistent edge-effect
-/// equation $H \ell = \ln\!\big(K (m - \ell)(N_{\text{db}} - N_{\text{seqs}} \ell)\big)$ on
-/// $\ell \in [0, L_{\max}]$, where $L_{\max}$ is the smaller root of
-/// $(m - \ell)(N_{\text{db}} - N_{\text{seqs}} \ell) = \max(m, N_{\text{db}})$, returning the
+/// Solves the Altschul et al. (2001) / NCBI `blast_stat.c` database-wide self-consistent
+/// finite-size edge-effect equation
+/// $\ell = (\alpha / \lambda) \ln\!\big(K (m - \ell)(N_{\text{db}} - N_{\text{seqs}} \ell)\big) + \beta$
+/// on $\ell \in [0, L_{\max}]$, where $L_{\max}$ is the smaller root of
+/// $(m - \ell)(N_{\text{db}} - N_{\text{seqs}} \ell) = \max(m, N_{\text{db}}, 1)$, returning the
 /// effective database search space $S_{\text{eff}} = (m - \ell)(N_{\text{db}} - N_{\text{seqs}} \ell)
-/// \ge \max(m, N_{\text{db}}) \ge 1.0$ (`INV-KA-DB-TARGET-INVARIANCE-1`).
+/// \ge \max(m, N_{\text{db}}, 1.0)$ with $m_{\text{eff}} \ge 1.0$ and $N_{\text{db,eff}} \ge 1.0$
+/// (`INV-KA-DB-TARGET-INVARIANCE-1`).
 #[inline]
 #[must_use]
 fn altschul_2001_effective_db_search_space(
@@ -539,14 +594,18 @@ fn altschul_2001_effective_db_search_space(
     n_db: f64,
     n_seqs: f64,
     k_param: f64,
-    h_param: f64,
+    edge: AltschulEdgeCorrection,
 ) -> f64 {
     let raw_space = (m * n_db).max(1.0);
-    if !(k_param.is_finite() && k_param > 0.0 && h_param.is_finite() && h_param > 0.0) {
+    if !(k_param.is_finite() && k_param > 0.0 && edge.is_valid()) {
         return raw_space;
     }
     let kmndb = k_param * m * n_db;
-    if !(kmndb.is_finite() && kmndb > 1.0) {
+    if !(kmndb.is_finite() && kmndb > 0.0) {
+        return raw_space;
+    }
+    let init = edge.alpha_over_lambda * kmndb.ln() + edge.beta;
+    if !(init.is_finite() && init > 0.0) {
         return raw_space;
     }
     let s_min = m.max(n_db).max(1.0);
@@ -563,18 +622,13 @@ fn altschul_2001_effective_db_search_space(
         return s_min;
     }
     let k_smin = k_param * s_min;
-    if k_smin > 0.0 && h_param * l_max <= k_smin.ln() {
+    if k_smin > 0.0 && l_max <= edge.alpha_over_lambda * k_smin.ln() + edge.beta {
         return s_min;
     }
 
     let mut lo = 0.0f64;
     let mut hi = l_max;
-    let init = kmndb.ln() / h_param;
-    let mut edge_l = if init > 0.0 && init < l_max {
-        init
-    } else {
-        0.5 * l_max
-    };
+    let mut edge_l = if init < l_max { init } else { 0.5 * l_max };
     for _ in 0..24 {
         let eff_m = m - edge_l;
         let eff_ndb = n_db - n_seqs * edge_l;
@@ -584,13 +638,13 @@ fn altschul_2001_effective_db_search_space(
             edge_l = f64::midpoint(lo, hi);
             continue;
         }
-        let residual = h_param * edge_l - prod.ln();
+        let residual = edge_l - (edge.alpha_over_lambda * prod.ln() + edge.beta);
         if residual < 0.0 {
             lo = edge_l;
         } else {
             hi = edge_l;
         }
-        let deriv = h_param + 1.0 / eff_m + n_seqs / eff_ndb;
+        let deriv = 1.0 + edge.alpha_over_lambda * (1.0 / eff_m + n_seqs / eff_ndb);
         let newton = edge_l - residual / deriv;
         let next = if newton > lo && newton < hi {
             newton
@@ -629,7 +683,7 @@ fn resolve_db_effective_search_space(
         let n_db = (db_total_residues as f64).max(n);
         (n_db, (n_db / n).max(1.0))
     };
-    altschul_2001_effective_db_search_space(m, n_db, n_seqs, params.k, params.h)
+    altschul_2001_effective_db_search_space(m, n_db, n_seqs, params.k, params.edge_correction())
 }
 
 /// Computes Karlin-Altschul `bit_score` and database-wide length-corrected `e_value` using explicit
@@ -947,25 +1001,27 @@ mod tests {
             assert_eq!(st.bit_score.to_bits(), ref_stats.bit_score.to_bits());
         }
 
-        // 2. Quantitative Altschul et al. (2001) / NCBI BLAST fixed-point parity:
-        //    m = 300, N_db = 1e8, N_seqs = 300_000, BLOSUM62 gapped (lambda=0.267, K=0.041, H=0.140).
-        //    Exact fixed point H * l = ln(K * (300 - l) * (1e8 - 300_000 * l)) solves to l* ≈ 140.82,
-        //    S_eff = (300 - l*)(1e8 - 300_000*l*) ≈ 9.19e9, bit_score(S=120) = (0.267*120 - ln(0.041))/ln(2) ≈ 50.831,
-        //    E = S_eff * 2^(-bit_score) ≈ 4.59e-6.
+        // 2. Quantitative Altschul et al. (2001) / NCBI `blast_stat.c` fixed-point parity:
+        //    m = 300, N_db = 1e8, N_seqs = 300_000, BLOSUM62 gapped 11/1
+        //    (lambda = 0.267, K = 0.041, H = 0.140, alpha = 1.9, beta = -30.0).
+        //    Exact fixed point l* = (1.9 / 0.267) * ln(0.041 * (300 - l*) * (1e8 - 300_000 * l*)) - 30.0
+        //    solves to l* ≈ 112.66, S_eff = (300 - l*)(1e8 - 300_000 * l*) ≈ 1.2403e10.
         let blast_ref =
             compute_karlin_altschul_stats_with_num_seqs(120, 300, 50, 100_000_000, 300_000);
         let expected_bits = (0.267_f64 * 120.0 - 0.041_f64.ln()) / core::f64::consts::LN_2;
         assert!((f64::from(blast_ref.bit_score) - expected_bits).abs() < 1e-4);
         let eff_space = blast_ref.e_value * expected_bits.exp2();
         assert!(
-            (eff_space - 9.19e9).abs() / 9.19e9 < 0.01,
-            "Expected Altschul (2001) effective DB search space ~9.19e9, got {eff_space:.4e}"
+            (eff_space - 1.2403e10).abs() / 1.2403e10 < 1e-3,
+            "Expected Altschul (2001) beta=-30 effective DB search space ~1.2403e10, got {eff_space:.4e}"
         );
 
-        // 3. Monotonicity across short-query floor (m=1..120 -> S_eff = N_db) and interior root (m >= 120):
-        //    never collapses to tiny S_eff and never dips with increasing query_len.
+        // 3. Monotonicity across short-query floor (m <= 84 -> S_eff = N_db), short-query escape
+        //    regime (m = 85, 90, 100 escaping the floor thanks to beta = -30), and interior root:
         let mut prev_e = 0.0f64;
-        for q_len in [1u16, 10, 20, 50, 100, 120, 150, 250, 500, 1000] {
+        for q_len in [
+            1u16, 10, 20, 50, 70, 80, 85, 90, 100, 120, 150, 250, 500, 1000,
+        ] {
             let st = compute_karlin_altschul_stats_with_num_seqs(120, q_len, 200, n_db, n_seqs);
             assert!(
                 st.e_value >= prev_e,
@@ -974,13 +1030,6 @@ mod tests {
             );
             prev_e = st.e_value;
         }
-        // Short query m = 20 against Swiss-Prot must clamp to S_eff == N_db (2e8), NOT collapse.
-        let short_q = compute_karlin_altschul_stats_with_num_seqs(120, 20, 200, n_db, n_seqs);
-        let short_eff = short_q.e_value * expected_bits.exp2();
-        assert!(
-            (short_eff - (n_db as f64)).abs() / (n_db as f64) < 1e-9,
-            "Short query must floor at S_eff == N_db ({n_db}), got {short_eff:.4e}"
-        );
 
         // 4. Exact integer inverse verification for min_raw_score_for_e_value_with_num_seqs across regimes
         //    including pathological db_num_seqs > db_total_residues.
@@ -1011,6 +1060,66 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn db_edge_correction_altschul_2001_beta_minus_30_short_query_and_scale_invariance() {
+        use super::{
+            AltschulEdgeCorrection, KarlinAltschulParams,
+            compute_karlin_altschul_stats_with_num_seqs,
+        };
+
+        let n_db = 200_000_000u64;
+        let n_seqs = 570_000u64; // Swiss-Prot scale (~351 aa mean length)
+        let expected_bits = (0.267_f64 * 120.0 - 0.041_f64.ln()) / core::f64::consts::LN_2;
+
+        // Queries m = 20, 70, 80 (< m_crit ≈ 84.6 against Swiss-Prot N_db=2e8) floor safely at S_eff == N_db
+        for &floor_m in &[20u16, 70, 80] {
+            let sq = compute_karlin_altschul_stats_with_num_seqs(120, floor_m, 200, n_db, n_seqs);
+            let s_eff = sq.e_value * expected_bits.exp2();
+            assert!(
+                (s_eff - (n_db as f64)).abs() / (n_db as f64) < 1e-9,
+                "Short query m={floor_m} must floor at S_eff == N_db ({n_db}), got {s_eff:.4e}"
+            );
+        }
+
+        // Short queries m = 85, 90, 100 escape the floor cleanly under beta = -30 (m=100 -> ~8.91e8)
+        for &esc_m in &[85u16, 90, 100] {
+            let sq = compute_karlin_altschul_stats_with_num_seqs(120, esc_m, 200, n_db, n_seqs);
+            let s_eff = sq.e_value * expected_bits.exp2();
+            assert!(
+                s_eff > (n_db as f64),
+                "Short query m={esc_m} must escape N_db floor under beta=-30, got {s_eff:.4e}"
+            );
+        }
+        let q100 = compute_karlin_altschul_stats_with_num_seqs(120, 100, 200, n_db, n_seqs);
+        let eff_100 = q100.e_value * expected_bits.exp2();
+        assert!(
+            (eff_100 - 8.9095e8).abs() / 8.9095e8 < 1e-3,
+            "Expected m=100 Swiss-Prot effective search space ~8.91e8, got {eff_100:.4e}"
+        );
+
+        // Small-search-space regime where (alpha/lambda)*ln(K*m*N_db) + beta <= 0 -> l* = 0, S_eff = m*N_db
+        let small_st = compute_karlin_altschul_stats_with_num_seqs(40, 20, 50, 50, 1);
+        let small_bits = (0.267_f64 * 40.0 - 0.041_f64.ln()) / core::f64::consts::LN_2;
+        let small_eff = small_st.e_value * small_bits.exp2();
+        assert!(
+            (small_eff - 1000.0).abs() < 1e-6,
+            "Tiny DB with (alpha/lambda)*ln(K*m*N_db)+beta <= 0 must yield l*=0 (S_eff=1000), got {small_eff}"
+        );
+
+        // Scale invariance: for_joint_weights(2, 0) retains identical BLOSUM62_GAPPED edge correction
+        let scaled_params = KarlinAltschulParams::for_joint_weights(2, 0);
+        assert_eq!(
+            scaled_params.edge_correction(),
+            AltschulEdgeCorrection::BLOSUM62_GAPPED
+        );
+        assert_eq!(
+            KarlinAltschulParams::JOINT_3DI_1D_GAPPED
+                .edge_correction()
+                .beta,
+            0.0
+        );
     }
 
     #[test]
