@@ -1059,3 +1059,112 @@ fn test_wave2_pr6_mcp_dna_remote_disabled_handle_spill_under_16k() -> anyhow::Re
     }
     Ok(())
 }
+
+#[test]
+fn test_wave2_pr6_mcp_dna_summary_drilldown_uses_actual_chain_id_for_mixed_multimer()
+-> anyhow::Result<()> {
+    use pvault_core::dna::{
+        DnaCodonHost, DnaOptimizeConfig, DnaOptimizeInput, optimize_coding_dna,
+    };
+    use pvault_core::types::Residue;
+
+    let tmp = tempfile::tempdir()?;
+    let ubq = "MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG";
+    let (mut server, _seq0) = build_wave4_mcp_server(tmp.path(), ubq)?;
+
+    // Chain 1 is protein-only; Chain 2 is a large coding DNA chain (> 16 KiB) with emit_dna=false
+    // so dna.chains contains ONLY chain_id=2!
+    let long_protein = ubq.repeat(75); // 5,700 aa -> 17,103 bp CDS (forces summary spill)
+    let long_res: Vec<Residue> = long_protein
+        .bytes()
+        .filter_map(Residue::from_ascii)
+        .collect();
+    let long_dna = optimize_coding_dna(&DnaOptimizeInput {
+        protein_residues: &long_res,
+        original_cds_dna: None,
+        wt_protein_residues: None,
+        config: DnaOptimizeConfig {
+            host: DnaCodonHost::EColiK12,
+            ..DnaOptimizeConfig::default()
+        },
+    })
+    .map_err(|e| anyhow::anyhow!("{e}"))?
+    .optimized_dna
+    .expect("long dna");
+
+    let mixed_fasta = format!(">Chain1_Protein\n{ubq}\n>Chain2_CodingDna\n{long_dna}");
+    let call_raw = server.handle_jsonrpc(JsonRpcRequest {
+        jsonrpc: "2.0".to_owned(),
+        id: json!(705),
+        method: "tools/call".to_owned(),
+        params: json!({
+            "name": "pvault_evaluate_construct",
+            "arguments": {
+                "construct_seq": mixed_fasta,
+                "host": "e_coli",
+                "dna_input_mode": "longest_orf",
+                "emit_dna": false
+            }
+        }),
+    })?;
+    assert!(call_raw.len() < pvault_mcp::MAX_MCP_RESPONSE_BYTES);
+    let call_rpc: Value = serde_json::from_str(&call_raw)?;
+    let payload: Value = call_rpc["result"]
+        .get("structuredContent")
+        .cloned()
+        .unwrap_or_else(|| {
+            serde_json::from_str(
+                call_rpc["result"]["content"][0]["text"]
+                    .as_str()
+                    .expect("content text"),
+            )
+            .expect("parse text")
+        });
+    let handle = payload["report_handle"]
+        .as_str()
+        .expect("mixed DNA audit registers report_handle");
+
+    let sum_uri = format!("pvault://audit/@{handle}/dna?format=json&section=summary");
+    let sum_raw = server.handle_jsonrpc(JsonRpcRequest {
+        jsonrpc: "2.0".to_owned(),
+        id: json!(706),
+        method: "resources/read".to_owned(),
+        params: json!({ "uri": sum_uri }),
+    })?;
+    assert!(sum_raw.len() < pvault_mcp::MAX_MCP_RESPONSE_BYTES);
+    let sum_rpc: Value = serde_json::from_str(&sum_raw)?;
+    let sum_text = sum_rpc["result"]["contents"][0]["text"]
+        .as_str()
+        .expect("summary text");
+    let sum_json: Value = serde_json::from_str(sum_text)?;
+    let uris = sum_json["drilldown_uris"]
+        .as_array()
+        .expect("spilled summary must include drilldown_uris");
+    let seq_uri = uris[0].as_str().expect("seq drilldown uri");
+    assert!(
+        seq_uri.contains("chain_id=2"),
+        "Mixed multimer summary drilldown_uris must target chain_id=2 (actual DNA chain), got: {uris:?}"
+    );
+    assert!(
+        !seq_uri.contains("chain_id=1"),
+        "Must not emit broken chain_id=1 URI for protein-only chain 1: {uris:?}"
+    );
+
+    // Following the emitted drilldown URI must succeed!
+    let drill_raw = server.handle_jsonrpc(JsonRpcRequest {
+        jsonrpc: "2.0".to_owned(),
+        id: json!(707),
+        method: "resources/read".to_owned(),
+        params: json!({ "uri": seq_uri }),
+    })?;
+    let drill_rpc: Value = serde_json::from_str(&drill_raw)?;
+    assert!(
+        drill_rpc.get("error").is_none(),
+        "Following emitted drilldown URI {seq_uri} failed: {drill_rpc}"
+    );
+
+    if let Some(rp) = payload["report_path"].as_str() {
+        let _ = std::fs::remove_file(rp);
+    }
+    Ok(())
+}

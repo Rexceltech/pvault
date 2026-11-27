@@ -892,7 +892,9 @@ fn read_audit_dna_summary(
             opt.dna_spilled = true;
         }
     }
-    let cid = filter_chain.unwrap_or(1);
+    let cid = filter_chain
+        .or_else(|| filtered.chains.first().map(|c| c.chain_id))
+        .unwrap_or(1);
     let drilldown_uris = json!([
         format!(
             "pvault://audit/@{}/dna?chain_id={cid}&section=seq&offset=0",

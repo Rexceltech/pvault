@@ -669,9 +669,14 @@ impl<'a> OptimizerState<'a> {
             let chosen = choose_initial_codon(res, host, top_c, &dna, total_gc, ideal_gc);
             let bytes = decode_codon(chosen);
             if chosen != top_c {
+                let detail = if i == 0 && host.default_transl_table().is_alt_start_codon(top_c) {
+                    "Avoided bacterial alternative start codon (GTG/TTG) at position 1".to_owned()
+                } else {
+                    "Balanced local GC/homopolymer during initialization".to_owned()
+                };
                 notes[i] = Some(CodonEditNote {
                     reason: DnaEditReason::SynthesisHazard,
-                    detail: "Balanced local GC/homopolymer during initialization".to_owned(),
+                    detail,
                 });
             }
             codons.push(chosen);
@@ -687,6 +692,11 @@ impl<'a> OptimizerState<'a> {
             host,
             enzymes,
         })
+    }
+
+    #[inline]
+    fn is_codon_permitted_at(&self, idx: usize, cand: u8) -> bool {
+        !(idx == 0 && self.host.default_transl_table().is_alt_start_codon(cand))
     }
 
     #[inline]
@@ -832,7 +842,7 @@ impl<'a> OptimizerState<'a> {
             let orig = self.codons[idx];
             let orig_pen = self.local_hazard_penalty(idx);
             for &cand in synonymous_codons_for_residue(self.residues[idx]) {
-                if cand == orig {
+                if cand == orig || !self.is_codon_permitted_at(idx, cand) {
                     continue;
                 }
                 let w = self.host.weight_q10000(cand);
@@ -905,7 +915,7 @@ impl<'a> OptimizerState<'a> {
                 let orig_gc = i32::from(codon_gc_count(orig));
                 let orig_pen = self.local_hazard_penalty(idx);
                 for &cand in synonymous_codons_for_residue(self.residues[idx]) {
-                    if cand == orig {
+                    if cand == orig || !self.is_codon_permitted_at(idx, cand) {
                         continue;
                     }
                     let delta_gc = (i32::from(codon_gc_count(cand)) - orig_gc) * i32::from(dir);
@@ -987,7 +997,7 @@ impl<'a> OptimizerState<'a> {
                     let orig = self.codons[idx];
                     let orig_pen = self.local_hazard_penalty(idx);
                     for &cand in synonymous_codons_for_residue(self.residues[idx]) {
-                        if cand == orig {
+                        if cand == orig || !self.is_codon_permitted_at(idx, cand) {
                             continue;
                         }
                         let w = self.host.weight_q10000(cand);
@@ -1093,10 +1103,15 @@ fn choose_initial_codon(
         return top_c;
     }
     let cur_len = prefix_dna.len();
-    let mut best_c = top_c;
+    let is_codon0 = cur_len == 0;
+    let transl_table = host.default_transl_table();
+    let mut best_c: Option<u8> = None;
     let mut best_score = f32::NEG_INFINITY;
 
     for &cand in syns {
+        if is_codon0 && transl_table.is_alt_start_codon(cand) {
+            continue;
+        }
         let w_q = host.weight_q10000(cand);
         if w_q < 3_000 {
             continue;
@@ -1125,10 +1140,16 @@ fn choose_initial_codon(
         let score = f32::from(w_q) * 1e-4 - homopolymer_pen - gc_pen;
         if score > best_score {
             best_score = score;
-            best_c = cand;
+            best_c = Some(cand);
         }
     }
-    best_c
+    best_c.unwrap_or_else(|| {
+        syns.iter()
+            .copied()
+            .filter(|&c| !(is_codon0 && transl_table.is_alt_start_codon(c)))
+            .max_by_key(|&c| host.weight_q10000(c))
+            .unwrap_or(top_c)
+    })
 }
 
 #[inline]

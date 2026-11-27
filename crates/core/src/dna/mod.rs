@@ -526,4 +526,57 @@ mod tests {
         let fna = format_dna_fasta(&[rec]);
         assert!(fna.starts_with('>'));
     }
+
+    #[test]
+    fn test_r2_bacterial11_val1_and_leu1_forbid_alt_start_and_preserve_bijection() {
+        for seq_str in [
+            "VKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGK",
+            "LKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGK",
+            "V",
+            "L",
+        ] {
+            let residues = parse_aa(seq_str);
+            let res = optimize_coding_dna(&DnaOptimizeInput {
+                protein_residues: &residues,
+                original_cds_dna: None,
+                wt_protein_residues: None,
+                config: DnaOptimizeConfig {
+                    host: DnaCodonHost::EColiK12,
+                    ..DnaOptimizeConfig::default()
+                },
+            })
+            .expect("optimize V/L-initial for EColiK12");
+            let dna = res.optimized_dna.as_deref().expect("dna");
+            assert!(
+                !dna.starts_with("GTG") && !dna.starts_with("TTG"),
+                "EColiK12 codon 0 must never emit bacterial alt-start GTG/TTG for {seq_str}: got {}",
+                &dna[..3]
+            );
+            let roundtrip = translate_frame1(dna.as_bytes(), DnaTranslTable::Bacterial11)
+                .expect("roundtrip under Bacterial11");
+            assert_eq!(
+                roundtrip.residues, residues,
+                "INV-DNA-CODON-OPT-1 round-trip bijection failed for {seq_str}"
+            );
+            assert!(
+                !roundtrip.metadata.alt_start_used,
+                "Non-Met1 construct must not trigger alt_start_used"
+            );
+            // Verify Val1/Leu1 codon 0 is counted in CAI (not excluded as Met1)
+            if seq_str.len() == 1 {
+                assert!(
+                    res.after_qc.cai > 0.5 && res.after_qc.cai <= 1.0,
+                    "Single-residue {seq_str} CAI must reflect its codon weight, got {}",
+                    res.after_qc.cai
+                );
+                if seq_str == "V" {
+                    assert!(
+                        res.after_qc.cai < 0.99,
+                        "Non-GTG Val1 in E. coli must not be excluded as Met1 (CAI=1.0), got {}",
+                        res.after_qc.cai
+                    );
+                }
+            }
+        }
+    }
 }
