@@ -1050,7 +1050,7 @@ fn pr4_req5_genbank_uniprot_numbered_blocks_info_and_line_aware_prose_guard() {
     let parsed_gb = parse_audit_chains_tolerant(genbank_raw);
     assert_eq!(parsed_gb.chains.len(), 1);
     assert_eq!(parsed_gb.chains[0].residues.len(), 180);
-    assert_eq!(parsed_gb.chains[0].header, "101");
+    assert_eq!(parsed_gb.chains[0].header, "query_1");
     assert!(
         !parsed_gb
             .issues
@@ -1063,8 +1063,9 @@ fn pr4_req5_genbank_uniprot_numbered_blocks_info_and_line_aware_prose_guard() {
         parsed_gb.issues.iter().any(|i| {
             i.code == AuditDiagnosticCode::NonIupacCharactersStripped
                 && i.severity == AuditIssueSeverity::Info
+                && i.message.contains("from chain 'query_1'")
         }),
-        "Clean GenBank numbered block must emit Info normalization note: {:?}",
+        "Clean GenBank numbered block must emit Info normalization note naming 'query_1': {:?}",
         parsed_gb.issues
     );
 
@@ -1104,6 +1105,7 @@ VTTFSYGVQC FSRYPDHMKQ HDFFKSAMPE GYVQERTIFF KDDGNYKTRA EVKFEGDTLV 120";
     let parsed_5aa = parse_audit_chains_tolerant(five_aa_blocks);
     assert_eq!(parsed_5aa.chains.len(), 1);
     assert_eq!(parsed_5aa.chains[0].residues.len(), 40);
+    assert_eq!(parsed_5aa.chains[0].header, "query_1");
     assert!(
         !parsed_5aa
             .issues
@@ -1112,6 +1114,66 @@ VTTFSYGVQC FSRYPDHMKQ HDFFKSAMPE GYVQERTIFF KDDGNYKTRA EVKFEGDTLV 120";
         "Uniform 5-aa lowercase numbered blocks must produce zero warnings: {:?}",
         parsed_5aa.issues
     );
+}
+
+#[test]
+fn pr1_headerless_default_chain_names_unpinned_and_preserve_explicit_headers() {
+    // 1. Headerless GenBank block starting at residue 101 must default to 'query_1' (never '101')
+    let gb_101 = "\
+      101 mskgeelftg vvpilveldg dvnghkfsvs gegegdatyg kltlkfictt gklpvpwptl\n\
+      161 vttfsygvqc fsrypdhmkq hdffksampe gyvqertiff kddgnyktra evkfegdtlv";
+    let parsed_101 = parse_audit_chains_tolerant(gb_101);
+    assert_eq!(parsed_101.chains.len(), 1);
+    assert_eq!(parsed_101.chains[0].residues.len(), 120);
+    assert_eq!(parsed_101.chains[0].header, "query_1");
+    assert!(
+        parsed_101.issues.iter().any(|i| {
+            i.code == AuditDiagnosticCode::NonIupacCharactersStripped
+                && i.severity == AuditIssueSeverity::Info
+                && i.message.contains("from chain 'query_1'")
+                && !i.message.contains("from chain '101'")
+        }),
+        "Info normalization note must cite 'query_1', got {:?}",
+        parsed_101.issues
+    );
+    assert!(
+        !parsed_101
+            .issues
+            .iter()
+            .any(|i| i.severity >= AuditIssueSeverity::Warning),
+        "Headerless 101-indexed GenBank block must produce zero warnings: {:?}",
+        parsed_101.issues
+    );
+
+    // 2. Raw colon-delimited multi-chain and empty FASTA headers default to query_1, query_2
+    let raw_multi = parse_audit_chains_tolerant("MKTAYIAKQR:QISFVKSHFS");
+    assert_eq!(raw_multi.chains.len(), 2);
+    assert_eq!(raw_multi.chains[0].header, "query_1");
+    assert_eq!(raw_multi.chains[1].header, "query_2");
+
+    let empty_fasta = parse_audit_chains_tolerant(">\nMKTAYIAKQR\n>\nQISFVKSHFS");
+    assert_eq!(empty_fasta.chains.len(), 2);
+    assert_eq!(empty_fasta.chains[0].header, "query_1");
+    assert_eq!(empty_fasta.chains[1].header, "query_2");
+
+    // 3. Explicit FASTA >headers (including numeric >101) are preserved verbatim
+    let explicit_101 = parse_audit_chains_tolerant(">101\nMKTAYIAKQR");
+    assert_eq!(explicit_101.chains.len(), 1);
+    assert_eq!(explicit_101.chains[0].header, "101");
+
+    let explicit_gb = parse_audit_chains_tolerant(&format!(">GFP_genbank\n{gb_101}"));
+    assert_eq!(explicit_gb.chains.len(), 1);
+    assert_eq!(explicit_gb.chains[0].header, "GFP_genbank");
+
+    // 4. Synthetic default headers MUST classify as HeaderTemplatePin::Unpinned (never ExplicitChainOrPdb)
+    for idx in 1..=crate::MAX_AUDIT_CHAINS {
+        let hdr = format!("query_{idx}");
+        assert_eq!(
+            crate::chain_eval::HeaderTemplatePin::classify(&hdr).0,
+            crate::chain_eval::HeaderTemplatePin::Unpinned,
+            "Default synthetic header '{hdr}' must never trigger ExplicitChainOrPdb pinning"
+        );
+    }
 }
 
 #[test]

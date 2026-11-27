@@ -688,7 +688,12 @@ pub struct EvaluateConstructParams {
     #[cfg_attr(feature = "schema", schemars(schema_with = "schema_expression_host"))]
     pub host: Option<String>,
     #[serde(default)]
-    #[cfg_attr(feature = "schema", schemars(description = "Cols (2..=64)."))]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(
+            description = "1D APC-MI active-col cap (2..=64, def 48); deep-MSA Potts expands up to 256 across apc_background_corrected & contact3d_gated (contact3d_gated filters pairs <=12A)."
+        )
+    )]
     pub max_active_cols: Option<usize>,
     #[serde(default)]
     #[cfg_attr(feature = "schema", schemars(description = "Top-k (1..=64)."))]
