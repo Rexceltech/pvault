@@ -15,9 +15,10 @@ pub mod viewport;
 pub use conservation::{
     CladeConservationProfile, ColumnConservationStats, ColumnEpistasisCoupling,
     ColumnEpistasisReport, ConstructBatchRankEntry, ConstructFitnessSummary, DEFAULT_DMS_TOP_K,
-    DmsCoordinateFrame, DmsDoubleMutantEntry, DmsSingleMutantEntry, FoldabilityTier,
-    MAX_CONSTRUCT_BATCH_SIZE, MAX_CONSTRUCT_SEQ_LEN, MAX_DMS_WINDOW_COLS,
+    DmsCoordinateFrame, DmsDoubleMutantEntry, DmsSingleMutantEntry, EkebergWeightingResult,
+    FoldabilityTier, MAX_CONSTRUCT_BATCH_SIZE, MAX_CONSTRUCT_SEQ_LEN, MAX_DMS_WINDOW_COLS,
     MIN_VIOLATION_NON_GAP_COUNT, MutationalEffectClass, VaultConservationExt, WindowedDmsReport,
+    compute_ekeberg_weights_and_neff,
 };
 pub use epistasis::{
     DEFAULT_EPISTASIS_CONTACT_CUTOFF_A, EpistasisGatingMode, HoistedClusterEpistasisTable,

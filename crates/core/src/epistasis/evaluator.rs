@@ -4968,19 +4968,80 @@ impl HoistedWtEpistasisContext {
 
     /// Prepares a hoisted WT Potts Hamiltonian context for `O(1)` single-mutant $\Delta H$ and
     /// `O(d * R)` multi-mutant $\Delta J$ / $\Delta H$ scoring when `table.potts_model()` is solved.
+    ///
+    /// Calibrates [`HoistedPottsWtContext::delta_j_scale`] once in $O(20 K)$ via single-pass `f64`
+    /// Welford centered standard deviation matching WT-relative total table scores (`dms_delta_e` in
+    /// bits) against unshrunk full Potts single-mutant shifts (`single_delta_h_nats * LOG2_E`),
+    /// preserving `INV-MSA-POOL-QUALITY-1` monotonic depth shrinkage (`INV-POTTS-FIDELITY-5`).
     #[must_use]
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        reason = "Shared pair count <= 256 * 19 = 4864 fits losslessly in f64; bounded scale ratio in [0.1, 4.0] fits in f32"
+    )]
     pub fn prepare_potts_wt_context(
         &self,
         table: &HoistedClusterEpistasisTable,
     ) -> Option<HoistedPottsWtContext> {
-        table
-            .potts_model()
-            .map(|m| m.prepare_wt_context(&self.wt_at_col))
+        let model = table.potts_model()?;
+        let mut potts_wt = model.prepare_wt_context(&self.wt_at_col);
+        if potts_wt.capability() != super::PottsModelCapability::GenerativeFitnessAndContacts {
+            return Some(potts_wt);
+        }
+
+        let mut count = 0usize;
+        let mut mean_t = 0.0f64;
+        let mut m2_t = 0.0f64;
+        let mut mean_p = 0.0f64;
+        let mut m2_p = 0.0f64;
+        for &col_u16 in model.active_cols() {
+            let col = usize::from(col_u16);
+            let Some(wt_res) = self.wt_at_col.get(col).copied().flatten() else {
+                continue;
+            };
+            let Some(wt_idx) = super::canonical_aa_index(wt_res) else {
+                continue;
+            };
+            let Some(table_row) = table.dms_delta_e.get(col) else {
+                continue;
+            };
+            let wt_table = table_row[wt_idx];
+            if !wt_table.is_finite() {
+                continue;
+            }
+            for (aa_idx, &mut_res) in Residue::ALL[..20].iter().enumerate() {
+                if aa_idx == wt_idx {
+                    continue;
+                }
+                let t_val = f64::from(table_row[aa_idx] - wt_table);
+                let p_val = f64::from(potts_wt.single_delta_h_nats(model, col, mut_res))
+                    * core::f64::consts::LOG2_E;
+                if t_val.is_finite() && p_val.is_finite() {
+                    count += 1;
+                    let n_f = count as f64;
+                    let dt = t_val - mean_t;
+                    mean_t += dt / n_f;
+                    m2_t += dt * (t_val - mean_t);
+                    let dp = p_val - mean_p;
+                    mean_p += dp / n_f;
+                    m2_p += dp * (p_val - mean_p);
+                }
+            }
+        }
+        if count >= 20 {
+            let n_f = count as f64;
+            let sigma_t = (m2_t / n_f).sqrt();
+            let sigma_p = (m2_p / n_f).sqrt();
+            if sigma_t.is_finite() && sigma_p.is_finite() && sigma_t >= 1e-6 && sigma_p >= 1e-6 {
+                potts_wt = potts_wt.with_delta_j_scale((sigma_t / sigma_p) as f32);
+            }
+        }
+        Some(potts_wt)
     }
 
-    /// Evaluates full Potts `Delta H` (bits) and multi-mutant pairwise `Delta J` (bits)
-    /// (explicitly converted from `nats` via `LOG2_E`) for `muts` (`(wt_pos_0based, mut_aa)`)
-    /// relative to the hoisted WT construct.
+    /// Evaluates full Potts `Delta H` (bits) and variance-matched multi-mutant pairwise `Delta J`
+    /// (bits, scaled by [`HoistedPottsWtContext::delta_j_scale`]) for `muts` (`(wt_pos_0based,
+    /// mut_aa)`) relative to the hoisted WT construct.
     #[must_use]
     pub fn evaluate_wt_potts_delta_bits(
         &self,
@@ -5009,7 +5070,13 @@ impl HoistedWtEpistasisContext {
         if col_muts.is_empty() {
             return (0.0, 0.0);
         }
-        let delta_j_bits = model.shrunk_multi_mutant_delta_j_bits(&col_muts);
+        let raw_delta_j_bits = model.shrunk_multi_mutant_delta_j_bits(&col_muts);
+        let scaled_delta_j = raw_delta_j_bits * potts_wt.delta_j_scale();
+        let delta_j_bits = if scaled_delta_j.is_finite() {
+            scaled_delta_j
+        } else {
+            0.0
+        };
         let delta_h_bits = potts_wt.shrunk_delta_h_bits_from_col_mutations(model, &col_muts);
         (delta_h_bits, delta_j_bits)
     }

@@ -22,7 +22,8 @@ use super::{
     FLAT_MSA_GAP_BYTE, MAX_EPISTASIS_SAMPLED_ROWS, MIN_EPISTASIS_PAIRWISE_NEFF,
     NON_GAP_BITMASK_SLOT, canonical_aa_index,
 };
-use crate::simd::count_pairwise_mismatches_and_shared;
+use crate::blosum::BLOSUM62_CONDITIONAL_PROBS;
+use crate::simd::{count_pairwise_mismatches_and_shared, ekeberg_pair_ge_80pct};
 use crate::types::{CentroidCol0, CentroidColSpan1, Residue};
 
 /// Potts state alphabet cardinality ($q = 21$: 20 canonical amino acids + gap reference state `20`).
@@ -88,9 +89,26 @@ const POTTS_CHOLESKY_PIVOT_EPS: f64 = 1e-10;
 pub const PLMDCA_LAMBDA_H: f64 = 0.01;
 
 /// Canonical Hopf et al. (2017) *Nat. Biotechnol.* 35:128 (`EVmutation` / `plmc`) per-neighbor `L2`
-/// coupling regularization coefficient (`lambda_J = 0.10 * (K - 1)` on `||J||_F^2`, exact equivalent
-/// of `plmc`'s `0.5 * lambda_e * ||J||_F^2` with `lambda_e = 0.2 * (K - 1)`).
+/// coupling regularization coefficient (`lambda_J = 0.10 * (K - 1)` at canonical `M_eff = 200.0`,
+/// exact equivalent of `plmc`'s `0.5 * lambda_e * ||J||_F^2` with `lambda_e = 0.2 * (K - 1)`).
 pub const PLMDCA_LAMBDA_J_PER_COL: f64 = 0.10;
+
+/// Lower clamp on the `M_eff`-aware `lambda_J` score-noise multiplier `sqrt(M_eff / 200.0)`
+/// (`INV-POTTS-FIDELITY-5`, Negahban et al. 2012).
+pub const PLMDCA_LAMBDA_J_NEFF_SCALE_MIN: f64 = 0.5;
+
+/// Upper clamp on the `M_eff`-aware `lambda_J` score-noise multiplier `sqrt(M_eff / 200.0)`
+/// (`INV-POTTS-FIDELITY-5`, Negahban et al. 2012).
+pub const PLMDCA_LAMBDA_J_NEFF_SCALE_MAX: f64 = 2.5;
+
+/// Lower bound on variance-matched multi-mutant pairwise `Delta J` calibration (`INV-POTTS-FIDELITY-5`).
+pub const POTTS_DELTA_J_SCALE_MIN: f32 = 0.1;
+
+/// Upper bound on variance-matched multi-mutant pairwise `Delta J` calibration (`INV-POTTS-FIDELITY-5`).
+pub const POTTS_DELTA_J_SCALE_MAX: f32 = 4.0;
+
+/// L1-resident tile length (`256` `f32`s = `1 KiB`) for compact 2-pass Byrd–Nocedal–Schnabel L-BFGS.
+const PLM_LBFGS_TILE: usize = 256;
 
 /// L-BFGS history window (`m = 5` curvature pairs, Nocedal 1980).
 const PLMDCA_LBFGS_HISTORY: usize = 5;
@@ -456,6 +474,10 @@ pub struct HoistedPottsWtContext {
     single_field_delta_nats: Vec<[f32; POTTS_NON_GAP_STATES]>,
     /// Precomputed single-mutant full-Potts Hamiltonian shifts `Delta H_single(u: wt -> a)` in `nats`.
     single_delta_h_nats: Vec<[f32; POTTS_NON_GAP_STATES]>,
+    /// Variance-matched multi-mutant pairwise `Delta J` scale factor (`[0.1, 4.0]`, default `1.0`)
+    /// aligning Potts bit-scale variance to the enclosing table's WT-relative total landscape
+    /// (`INV-POTTS-FIDELITY-5`).
+    delta_j_scale: f32,
 }
 
 /// Outcome of a bounded Potts direct-coupling solve enforcing the strict bijection
@@ -1050,6 +1072,7 @@ impl PottsDirectCouplingModel {
             wt_state,
             single_field_delta_nats,
             single_delta_h_nats,
+            delta_j_scale: 1.0,
         }
     }
 
@@ -1161,6 +1184,33 @@ impl HoistedPottsWtContext {
     #[must_use]
     pub const fn capability(&self) -> PottsModelCapability {
         self.capability
+    }
+
+    /// Returns the variance-matched multi-mutant pairwise `Delta J` scale factor (`[0.1, 4.0]`,
+    /// default `1.0`; `INV-POTTS-FIDELITY-5`).
+    #[inline]
+    #[must_use]
+    pub const fn delta_j_scale(&self) -> f32 {
+        self.delta_j_scale
+    }
+
+    /// Returns a copy of `self` with an explicit sanitized variance-matched `delta_j_scale`
+    /// clamped into `[0.1, 4.0]` (failing closed to `1.0` for non-finite or non-positive inputs).
+    #[inline]
+    #[must_use]
+    pub const fn with_delta_j_scale(mut self, scale: f32) -> Self {
+        self.delta_j_scale = if scale.is_finite() && scale > 0.0 {
+            if scale < POTTS_DELTA_J_SCALE_MIN {
+                POTTS_DELTA_J_SCALE_MIN
+            } else if scale > POTTS_DELTA_J_SCALE_MAX {
+                POTTS_DELTA_J_SCALE_MAX
+            } else {
+                scale
+            }
+        } else {
+            1.0
+        };
+        self
     }
 
     /// Returns the hoisted single-mutant Potts Hamiltonian shift $\Delta H_{\text{single}}(col: w \to m)$
@@ -1693,11 +1743,7 @@ fn coalesce_and_weight_active_rows(
                 continue;
             }
             let row_v = &unique_rows[v * k..(v + 1) * k];
-            let (mismatches, shared) =
-                count_pairwise_mismatches_and_shared(row_u, row_v, FLAT_MSA_GAP_BYTE);
-            let matches = shared.saturating_sub(mismatches);
-            let union_ng = ng_u.saturating_add(ng_v).saturating_sub(shared);
-            if union_ng > 0 && matches.saturating_mul(5) >= union_ng.saturating_mul(4) {
+            if ekeberg_pair_ge_80pct(row_u, row_v, ng_u, ng_v) {
                 neighbor_counts[u] = neighbor_counts[u].saturating_add(mults[v]);
                 neighbor_counts[v] = neighbor_counts[v].saturating_add(mult_u);
             }
@@ -2675,9 +2721,21 @@ fn solve_dual_woodbury(
     })
 }
 
-/// Fast-path residual table capacity (`1024 * 24 * 4 B = 96 KiB <= per-core L2`, indexed via
-/// `r & 1023` for zero-bounds-check feature-outer backward accumulation).
+/// Fast-path residual table capacity (`1024 * 24 * 4 B = 96 KiB <= per-core L2`, tiled into
+/// two `512`-row (`32–48 KiB`) L1d-resident slices for zero-bounds-check backward accumulation).
 const PLM_FAST_RESIDUAL_ROWS: usize = 1024;
+
+/// L1d-resident backward residual row-tile height (`512 * 16 * 4 B = 32 KiB <= 48 KiB L1d`).
+const PLM_BWD_ROW_TILE: usize = 512;
+
+/// Number of `512`-row tiles covering `PLM_FAST_RESIDUAL_ROWS` (`2`).
+const PLM_BWD_NUM_TILES: usize = PLM_FAST_RESIDUAL_ROWS / PLM_BWD_ROW_TILE;
+
+/// L1d-resident forward pass row-tile height (`64 * 24 * 4 B = 6 KiB`).
+const PLM_FWD_ROW_TILE: usize = 64;
+
+/// L1d-resident forward pass column-block width (`32` cols * ~16 feats * 64 B ≈ `32 KiB <= L1d`).
+const PLM_FWD_COL_BLOCK: usize = 32;
 
 /// Fast-path feature-vector capacity (`8192 > 1 + 256 * 21 = 5377`, indexed via `f1 & 8191` for
 /// zero-bounds-check register-resident row-major forward accumulation under `unsafe_code = "deny"`).
@@ -2692,8 +2750,12 @@ const fn padded_plm_width(c_i: usize) -> usize {
         4
     } else if c_i <= 8 {
         8
+    } else if c_i <= 12 {
+        12
     } else if c_i <= 16 {
         16
+    } else if c_i <= 20 {
+        20
     } else {
         PLM_MAX_PADDED_WIDTH
     }
@@ -2717,11 +2779,14 @@ struct PlmFeatureTable {
     /// Multiplicity per compacted class `[col][class]` (`1` for observed, `unobs_count` for shared unobserved).
     col_class_mults: Vec<[u8; POTTS_ALPHABET_Q]>,
     /// Row-major `m_unique * k` 1-based feature indices (`1 + f`, `<= 5,377 < 8,192`) enabling
-    /// zero-store, register-resident row-major forward passes over lexicographically sorted rows.
+    /// zero-store, L1d-column-blocked forward passes over lexicographically sorted rows.
     row_feats_plus1: Vec<u16>,
     /// Feature-outer backward CSR offsets (`len == total_feats + 1`).
     feat_offsets: Vec<u32>,
-    /// Feature-outer backward global row indices (`len == m_unique * k`).
+    /// Per-feature `512`-row tile boundaries `[b0, b1, b2]` into `feat_rows` for
+    /// L1d-resident (`32–48 KiB`) tiled backward `SpMM` when `m_unique <= 1024`.
+    feat_tile_bounds: Vec<[u32; PLM_BWD_NUM_TILES + 1]>,
+    /// Feature-outer backward global row indices (`len == m_unique * k`, ascending per feature).
     feat_rows: Vec<u16>,
     /// Row-major `m_unique * k` target classes (`row_targets[r * k + site]`) matching row-major
     /// forward evaluation with contiguous cache access.
@@ -2731,6 +2796,7 @@ struct PlmFeatureTable {
 struct PlmBuiltCsrs {
     row_feats_plus1: Vec<u16>,
     feat_offsets: Vec<u32>,
+    feat_tile_bounds: Vec<[u32; PLM_BWD_NUM_TILES + 1]>,
     feat_rows: Vec<u16>,
     row_targets: Vec<u8>,
 }
@@ -2782,9 +2848,33 @@ fn build_plm_csrs(
         }
     }
 
+    let mut feat_tile_bounds = vec![[0u32; PLM_BWD_NUM_TILES + 1]; next_feat];
+    for f in 0..next_feat {
+        let start = feat_offsets[f] as usize;
+        let end = feat_offsets[f + 1] as usize;
+        let mut bounds = [0u32; PLM_BWD_NUM_TILES + 1];
+        bounds[0] = feat_offsets[f];
+        let mut cursor = start;
+        for (tile, bound_slot) in bounds
+            .iter_mut()
+            .enumerate()
+            .take(PLM_BWD_NUM_TILES)
+            .skip(1)
+        {
+            let threshold = (tile * PLM_BWD_ROW_TILE) as u16;
+            while cursor < end && feat_rows[cursor] < threshold {
+                cursor += 1;
+            }
+            *bound_slot = cursor as u32;
+        }
+        bounds[PLM_BWD_NUM_TILES] = feat_offsets[f + 1];
+        feat_tile_bounds[f] = bounds;
+    }
+
     PlmBuiltCsrs {
         row_feats_plus1,
         feat_offsets,
+        feat_tile_bounds,
         feat_rows,
         row_targets,
     }
@@ -2864,6 +2954,7 @@ impl PlmFeatureTable {
             col_class_mults,
             row_feats_plus1: csrs.row_feats_plus1,
             feat_offsets: csrs.feat_offsets,
+            feat_tile_bounds: csrs.feat_tile_bounds,
             feat_rows: csrs.feat_rows,
             row_targets: csrs.row_targets,
         })
@@ -2895,24 +2986,23 @@ struct PlmSiteEvalCtx<'a> {
 }
 
 /// Reusable per-worker mixed-precision flat-1D scratch arena eliminating per-site L-BFGS heap
-/// allocations and keeping forward/backward `SpMM` vectors L1d/L2-resident (`f32` vectors + `f64`
-/// softmax/objective/curvature scalars; `INV-PLMDCA-SIMD-TILE-SCRATCH-2`).
+/// allocations with tightened compile-time SIMD widths `W in {4, 8, 12, 16, 20, 24}`,
+/// dir-free Armijo midpoint halving (`x_next = 0.5 * (x + x_next)`), and block-quantized `i16`
+/// (`256`-float tiles + `f32` per-tile scales) L-BFGS history (`INV-PLMDCA-COMPACT-LBFGS-3`).
 struct PlmWorkerScratch {
     x: Vec<f32>,
     x_next: Vec<f32>,
     grad: Vec<f32>,
     g_next: Vec<f32>,
-    dir: Vec<f32>,
-    /// Compact `f32` flat 1D L-BFGS step history (`PLMDCA_LBFGS_HISTORY * dim`).
-    s_hist: Vec<f32>,
-    /// Compact `f32` flat 1D L-BFGS gradient-diff history (`PLMDCA_LBFGS_HISTORY * dim`).
-    y_hist: Vec<f32>,
-    rho_hist: [f64; PLMDCA_LBFGS_HISTORY],
-    /// Cached Barzilai-Borwein initial Hessian scaling `sy / yy` per history slot,
-    /// avoiding 2 full-vector `dot` passes on every L-BFGS direction step.
-    gamma_hist: [f64; PLMDCA_LBFGS_HISTORY],
-    /// L2-resident `f32` softmax residual buffer (`max(m_unique, 1024) * W`, `<= 96 KiB`) shared
-    /// between objective-only Armijo checks and the single post-acceptance feature-outer backward pass.
+    /// Block-quantized `i16` L-BFGS step history (`PLMDCA_LBFGS_HISTORY * max_slot_tiles * 256`).
+    s_hist_q: Vec<i16>,
+    /// Per-`256`-element-tile `f32` dequantization scales for `s_hist_q`.
+    s_hist_scales: Vec<f32>,
+    /// Block-quantized `i16` L-BFGS gradient-diff history (`PLMDCA_LBFGS_HISTORY * max_slot_tiles * 256`).
+    y_hist_q: Vec<i16>,
+    /// Per-`256`-element-tile `f32` dequantization scales for `y_hist_q`.
+    y_hist_scales: Vec<f32>,
+    /// L2-resident `f32` softmax residual buffer (`max(m_unique, 1024) * W`, `<= 96 KiB`).
     res_buf: Vec<f32>,
     /// Accumulated local-field data gradient for the current trial (`c_i..W == 0.0`).
     g_h: [f64; PLM_MAX_PADDED_WIDTH],
@@ -2921,31 +3011,76 @@ struct PlmWorkerScratch {
 impl PlmWorkerScratch {
     fn new(table: &PlmFeatureTable) -> Self {
         let feat_slots = (1 + table.total_feats).max(PLM_FAST_FEAT_SLOTS);
-        let x_cap = feat_slots.saturating_mul(table.max_padded_width);
         let max_dim = (1 + table.total_feats).saturating_mul(table.max_padded_width);
-        let hist_cap = PLMDCA_LBFGS_HISTORY.saturating_mul(max_dim);
+        let max_padded_dim = max_dim.next_multiple_of(PLM_LBFGS_TILE);
+        let x_cap = feat_slots
+            .saturating_mul(table.max_padded_width)
+            .max(max_padded_dim);
+        let max_slot_tiles = max_padded_dim / PLM_LBFGS_TILE;
+        let hist_scales_cap = PLMDCA_LBFGS_HISTORY.saturating_mul(max_slot_tiles);
+        let hist_q_cap = hist_scales_cap.saturating_mul(PLM_LBFGS_TILE);
         let res_rows = table.m_unique.max(PLM_FAST_RESIDUAL_ROWS);
         Self {
             x: vec![0.0f32; x_cap],
             x_next: vec![0.0f32; x_cap],
-            grad: vec![0.0f32; max_dim],
-            g_next: vec![0.0f32; max_dim],
-            dir: vec![0.0f32; max_dim],
-            s_hist: vec![0.0f32; hist_cap],
-            y_hist: vec![0.0f32; hist_cap],
-            rho_hist: [0.0f64; PLMDCA_LBFGS_HISTORY],
-            gamma_hist: [1.0f64; PLMDCA_LBFGS_HISTORY],
+            grad: vec![0.0f32; max_padded_dim],
+            g_next: vec![0.0f32; max_padded_dim],
+            s_hist_q: vec![0i16; hist_q_cap],
+            s_hist_scales: vec![0.0f32; hist_scales_cap],
+            y_hist_q: vec![0i16; hist_q_cap],
+            y_hist_scales: vec![0.0f32; hist_scales_cap],
             res_buf: vec![0.0f32; res_rows.saturating_mul(table.max_padded_width)],
             g_h: [0.0f64; PLM_MAX_PADDED_WIDTH],
         }
     }
 }
 
+/// Symmetric per-tile `f32 -> i16` block quantizer (`15`-bit mantissa, `~1.5e-5` relative error),
+/// writing directly into the destination `i16` history tile with zero intermediate copies.
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Values are explicitly clamped to [-32767.0, 32767.0] before round_ties_even() as i16"
+)]
+fn quantize_lbfgs_block256(src: &[f32; PLM_LBFGS_TILE], dst: &mut [i16; PLM_LBFGS_TILE]) -> f32 {
+    let mut m0 = [0.0f32; 8];
+    let mut m1 = [0.0f32; 8];
+    for c in src.as_chunks::<16>().0 {
+        for i in 0..8 {
+            m0[i] = m0[i].max(c[i].abs());
+            m1[i] = m1[i].max(c[8 + i].abs());
+        }
+    }
+    let mut max_abs = 0.0f32;
+    for i in 0..8 {
+        max_abs = max_abs.max(m0[i].max(m1[i]));
+    }
+    if !max_abs.is_finite() || max_abs <= 1e-30 {
+        dst.fill(0);
+        return 0.0;
+    }
+    let scale = max_abs * (1.0 / 32_767.0);
+    let inv_scale = 32_767.0 / max_abs;
+    let s16 = src.as_chunks::<16>().0;
+    let d16 = dst.as_chunks_mut::<16>().0;
+    for (sc, dc) in s16.iter().zip(d16.iter_mut()) {
+        for i in 0..8 {
+            dc[i] = (sc[i] * inv_scale)
+                .clamp(-32_767.0, 32_767.0)
+                .round_ties_even() as i16;
+            dc[8 + i] = (sc[8 + i] * inv_scale)
+                .clamp(-32_767.0, 32_767.0)
+                .round_ties_even() as i16;
+        }
+    }
+    scale
+}
+
 /// Fused 16-wide AVX2 `sum(a * a)` accumulated in `f64` every 256 elements.
 #[inline]
 fn norm_sq_f32(a: &[f32]) -> f64 {
     let mut total = 0.0f64;
-    let (blocks, tail) = a.as_chunks::<256>();
+    let (blocks, tail) = a.as_chunks::<PLM_LBFGS_TILE>();
     for b in blocks {
         let mut s0 = [0.0f32; 8];
         let mut s1 = [0.0f32; 8];
@@ -2965,139 +3100,22 @@ fn norm_sq_f32(a: &[f32]) -> f64 {
     total
 }
 
-/// Fused 16-wide AVX2 `dir += scale * src_a` and `dot(dir, src_b)` in a single memory pass,
-/// halving L-BFGS two-loop cache traffic while accumulating partial sums in `f64` every 256 elements.
+/// Fused 16-wide AVX2 Armijo midpoint halving `x_next = 0.5 * (x + x_next)` and `sum(x_next^2)`
+/// in a single memory pass, eliminating any persistent `dir` vector from `PlmWorkerScratch`.
 #[inline]
-fn axpy_and_dot_f32(dir: &mut [f32], src_a: &[f32], scale: f32, src_b: &[f32]) -> f64 {
+fn halve_trial_step_and_norm_sq_f32(x_next: &mut [f32], x: &[f32]) -> f64 {
     let mut total = 0.0f64;
-    let (d_blocks, d_tail) = dir.as_chunks_mut::<256>();
-    let (a_blocks, a_tail) = src_a.as_chunks::<256>();
-    let (b_blocks, b_tail) = src_b.as_chunks::<256>();
-    for ((db, ab), bb) in d_blocks
-        .iter_mut()
-        .zip(a_blocks.iter())
-        .zip(b_blocks.iter())
-    {
-        let mut s0 = [0.0f32; 8];
-        let mut s1 = [0.0f32; 8];
-        let d16 = db.as_chunks_mut::<16>().0;
-        let a16 = ab.as_chunks::<16>().0;
-        let b16 = bb.as_chunks::<16>().0;
-        for ((dc, ac), bc) in d16.iter_mut().zip(a16.iter()).zip(b16.iter()) {
-            for i in 0..8 {
-                let v0 = scale.mul_add(ac[i], dc[i]);
-                let v1 = scale.mul_add(ac[8 + i], dc[8 + i]);
-                dc[i] = v0;
-                dc[8 + i] = v1;
-                s0[i] = v0.mul_add(bc[i], s0[i]);
-                s1[i] = v1.mul_add(bc[8 + i], s1[i]);
-            }
-        }
-        for i in 0..8 {
-            total += f64::from(s0[i]) + f64::from(s1[i]);
-        }
-    }
-    for ((dv, &av), &bv) in d_tail.iter_mut().zip(a_tail.iter()).zip(b_tail.iter()) {
-        let v = scale.mul_add(av, *dv);
-        *dv = v;
-        total += f64::from(v) * f64::from(bv);
-    }
-    total
-}
-
-/// Fused 16-wide AVX2 `dir *= scale` and `dot(dir, src_b)` in a single memory pass.
-#[inline]
-fn scale_and_dot_f32(dir: &mut [f32], scale: f32, src_b: &[f32]) -> f64 {
-    let mut total = 0.0f64;
-    let (d_blocks, d_tail) = dir.as_chunks_mut::<256>();
-    let (b_blocks, b_tail) = src_b.as_chunks::<256>();
-    for (db, bb) in d_blocks.iter_mut().zip(b_blocks.iter()) {
-        let mut s0 = [0.0f32; 8];
-        let mut s1 = [0.0f32; 8];
-        let d16 = db.as_chunks_mut::<16>().0;
-        let b16 = bb.as_chunks::<16>().0;
-        for (dc, bc) in d16.iter_mut().zip(b16.iter()) {
-            for i in 0..8 {
-                let v0 = dc[i] * scale;
-                let v1 = dc[8 + i] * scale;
-                dc[i] = v0;
-                dc[8 + i] = v1;
-                s0[i] = v0.mul_add(bc[i], s0[i]);
-                s1[i] = v1.mul_add(bc[8 + i], s1[i]);
-            }
-        }
-        for i in 0..8 {
-            total += f64::from(s0[i]) + f64::from(s1[i]);
-        }
-    }
-    for (dv, &bv) in d_tail.iter_mut().zip(b_tail.iter()) {
-        let v = *dv * scale;
-        *dv = v;
-        total += f64::from(v) * f64::from(bv);
-    }
-    total
-}
-
-/// Fused 16-wide AVX2 `dir = -grad` and `dot(dir, src_b)` in a single memory pass.
-#[inline]
-fn neg_copy_and_dot_f32(dir: &mut [f32], grad: &[f32], src_b: &[f32]) -> f64 {
-    let mut total = 0.0f64;
-    let (d_blocks, d_tail) = dir.as_chunks_mut::<256>();
-    let (g_blocks, g_tail) = grad.as_chunks::<256>();
-    let (b_blocks, b_tail) = src_b.as_chunks::<256>();
-    for ((db, gb), bb) in d_blocks
-        .iter_mut()
-        .zip(g_blocks.iter())
-        .zip(b_blocks.iter())
-    {
-        let mut s0 = [0.0f32; 8];
-        let mut s1 = [0.0f32; 8];
-        let d16 = db.as_chunks_mut::<16>().0;
-        let g16 = gb.as_chunks::<16>().0;
-        let b16 = bb.as_chunks::<16>().0;
-        for ((dc, gc), bc) in d16.iter_mut().zip(g16.iter()).zip(b16.iter()) {
-            for i in 0..8 {
-                let v0 = -gc[i];
-                let v1 = -gc[8 + i];
-                dc[i] = v0;
-                dc[8 + i] = v1;
-                s0[i] = v0.mul_add(bc[i], s0[i]);
-                s1[i] = v1.mul_add(bc[8 + i], s1[i]);
-            }
-        }
-        for i in 0..8 {
-            total += f64::from(s0[i]) + f64::from(s1[i]);
-        }
-    }
-    for ((dv, &gv), &bv) in d_tail.iter_mut().zip(g_tail.iter()).zip(b_tail.iter()) {
-        let v = -gv;
-        *dv = v;
-        total += f64::from(v) * f64::from(bv);
-    }
-    total
-}
-
-/// Fused 16-wide AVX2 `dst = x + step * dir` and `sum(dst * dst)` in a single memory pass.
-#[inline]
-fn trial_step_and_norm_sq_f32(dst: &mut [f32], x: &[f32], dir: &[f32], step: f32) -> f64 {
-    let mut total = 0.0f64;
-    let (o_blocks, o_tail) = dst.as_chunks_mut::<256>();
-    let (x_blocks, x_tail) = x.as_chunks::<256>();
-    let (d_blocks, d_tail) = dir.as_chunks::<256>();
-    for ((ob, xb), db) in o_blocks
-        .iter_mut()
-        .zip(x_blocks.iter())
-        .zip(d_blocks.iter())
-    {
+    let (o_blocks, o_tail) = x_next.as_chunks_mut::<PLM_LBFGS_TILE>();
+    let (x_blocks, x_tail) = x.as_chunks::<PLM_LBFGS_TILE>();
+    for (ob, xb) in o_blocks.iter_mut().zip(x_blocks.iter()) {
         let mut s0 = [0.0f32; 8];
         let mut s1 = [0.0f32; 8];
         let o16 = ob.as_chunks_mut::<16>().0;
         let x16 = xb.as_chunks::<16>().0;
-        let d16 = db.as_chunks::<16>().0;
-        for ((oc, xc), dc) in o16.iter_mut().zip(x16.iter()).zip(d16.iter()) {
+        for (oc, xc) in o16.iter_mut().zip(x16.iter()) {
             for i in 0..8 {
-                let v0 = step.mul_add(dc[i], xc[i]);
-                let v1 = step.mul_add(dc[8 + i], xc[8 + i]);
+                let v0 = 0.5f32.mul_add(oc[i], 0.5 * xc[i]);
+                let v1 = 0.5f32.mul_add(oc[8 + i], 0.5 * xc[8 + i]);
                 oc[i] = v0;
                 oc[8 + i] = v1;
                 s0[i] = v0.mul_add(v0, s0[i]);
@@ -3108,29 +3126,259 @@ fn trial_step_and_norm_sq_f32(dst: &mut [f32], x: &[f32], dir: &[f32], step: f32
             total += f64::from(s0[i]) + f64::from(s1[i]);
         }
     }
-    for ((ov, &xv), &dv) in o_tail.iter_mut().zip(x_tail.iter()).zip(d_tail.iter()) {
-        let v = step.mul_add(dv, xv);
+    for (ov, &xv) in o_tail.iter_mut().zip(x_tail.iter()) {
+        let v = 0.5f32.mul_add(*ov, 0.5 * xv);
         *ov = v;
         total += f64::from(v) * f64::from(v);
     }
     total
 }
 
-/// Active-site L-BFGS curvature ring-buffer indices backed by flat 1D `f32` `PlmWorkerScratch` slabs
-/// with exact `f64` curvature scalars and fused `axpy+dot` passes.
-struct FlatLbfgsRing {
-    dim: usize,
+/// Scalar coefficients for one L1-tiled compact Byrd–Nocedal–Schnabel L-BFGS direction pass:
+/// `dir = -gamma * grad + sum_p (cs[p] * s[ord[p]] + cy[p] * y[ord[p]])`.
+struct LbfgsDirectionCoeffs {
+    gamma: f32,
+    ord: [usize; PLMDCA_LBFGS_HISTORY],
+    cs: [f32; PLMDCA_LBFGS_HISTORY],
+    cy: [f32; PLMDCA_LBFGS_HISTORY],
     len: usize,
-    head: usize,
+    dg: f64,
 }
 
-impl FlatLbfgsRing {
+/// Stack-resident `f64` Gram matrices and gradient dot products for 2-pass compact
+/// Byrd–Nocedal–Schnabel (1994) L-BFGS (`m <= 5`, `680 B` stack state) backed by block-quantized
+/// `i16` history tiles with zero-bounds-check 16-wide AVX2 passes and fused Trial #0
+/// (`INV-PLMDCA-COMPACT-LBFGS-3`).
+struct CompactLbfgsHistory {
+    len: usize,
+    head: usize,
+    g_ss: [[f64; PLMDCA_LBFGS_HISTORY]; PLMDCA_LBFGS_HISTORY],
+    g_sy: [[f64; PLMDCA_LBFGS_HISTORY]; PLMDCA_LBFGS_HISTORY],
+    g_yy: [[f64; PLMDCA_LBFGS_HISTORY]; PLMDCA_LBFGS_HISTORY],
+    u_grad: [f64; PLMDCA_LBFGS_HISTORY],
+    v_grad: [f64; PLMDCA_LBFGS_HISTORY],
+    rho: [f64; PLMDCA_LBFGS_HISTORY],
+    gamma: [f64; PLMDCA_LBFGS_HISTORY],
+}
+
+/// Per-pair cross-Gram and next-gradient accumulators for one surviving history slot during Pass B.
+#[derive(Copy, Clone, Default)]
+struct LbfgsCrossSlotDots {
+    s_new_s_old: f64,
+    s_new_y_old: f64,
+    y_new_s_old: f64,
+    y_new_y_old: f64,
+    u_old_next: f64,
+    v_old_next: f64,
+}
+
+/// New-pair curvature and next-gradient dot products accumulated across L1 tiles in Pass B.
+#[derive(Copy, Clone, Default)]
+struct LbfgsNewPairDots {
+    sy: f64,
+    ss: f64,
+    yy: f64,
+    u_new: f64,
+    v_new: f64,
+}
+
+#[inline]
+fn accumulate_lbfgs_block256_step(
+    x_blk: &[f32; PLM_LBFGS_TILE],
+    xn_blk: &[f32; PLM_LBFGS_TILE],
+    g_blk: &[f32; PLM_LBFGS_TILE],
+    gn_blk: &[f32; PLM_LBFGS_TILE],
+    s_dst: &mut [f32; PLM_LBFGS_TILE],
+    y_dst: &mut [f32; PLM_LBFGS_TILE],
+) -> LbfgsNewPairDots {
+    let mut b_sy0 = [0.0f32; 8];
+    let mut b_sy1 = [0.0f32; 8];
+    let mut b_ss0 = [0.0f32; 8];
+    let mut b_ss1 = [0.0f32; 8];
+    let mut b_yy0 = [0.0f32; 8];
+    let mut b_yy1 = [0.0f32; 8];
+    let mut b_un0 = [0.0f32; 8];
+    let mut b_un1 = [0.0f32; 8];
+    let mut b_vn0 = [0.0f32; 8];
+    let mut b_vn1 = [0.0f32; 8];
+
+    let x16 = x_blk.as_chunks::<16>().0;
+    let xn16 = xn_blk.as_chunks::<16>().0;
+    let g16 = g_blk.as_chunks::<16>().0;
+    let gn16 = gn_blk.as_chunks::<16>().0;
+    let s16 = s_dst.as_chunks_mut::<16>().0;
+    let y16 = y_dst.as_chunks_mut::<16>().0;
+
+    for (((((xc, xnc), gc), gnc), sc), yc) in x16
+        .iter()
+        .zip(xn16.iter())
+        .zip(g16.iter())
+        .zip(gn16.iter())
+        .zip(s16.iter_mut())
+        .zip(y16.iter_mut())
+    {
+        for i in 0..8 {
+            let ds0 = xnc[i] - xc[i];
+            let ds1 = xnc[8 + i] - xc[8 + i];
+            let dy0 = gnc[i] - gc[i];
+            let dy1 = gnc[8 + i] - gc[8 + i];
+            let gn0 = gnc[i];
+            let gn1 = gnc[8 + i];
+            sc[i] = ds0;
+            sc[8 + i] = ds1;
+            yc[i] = dy0;
+            yc[8 + i] = dy1;
+            b_sy0[i] = ds0.mul_add(dy0, b_sy0[i]);
+            b_sy1[i] = ds1.mul_add(dy1, b_sy1[i]);
+            b_ss0[i] = ds0.mul_add(ds0, b_ss0[i]);
+            b_ss1[i] = ds1.mul_add(ds1, b_ss1[i]);
+            b_yy0[i] = dy0.mul_add(dy0, b_yy0[i]);
+            b_yy1[i] = dy1.mul_add(dy1, b_yy1[i]);
+            b_un0[i] = ds0.mul_add(gn0, b_un0[i]);
+            b_un1[i] = ds1.mul_add(gn1, b_un1[i]);
+            b_vn0[i] = dy0.mul_add(gn0, b_vn0[i]);
+            b_vn1[i] = dy1.mul_add(gn1, b_vn1[i]);
+        }
+    }
+
+    let mut out = LbfgsNewPairDots::default();
+    for i in 0..8 {
+        out.sy += f64::from(b_sy0[i]) + f64::from(b_sy1[i]);
+        out.ss += f64::from(b_ss0[i]) + f64::from(b_ss1[i]);
+        out.yy += f64::from(b_yy0[i]) + f64::from(b_yy1[i]);
+        out.u_new += f64::from(b_un0[i]) + f64::from(b_un1[i]);
+        out.v_new += f64::from(b_vn0[i]) + f64::from(b_vn1[i]);
+    }
+    out
+}
+
+/// Borrowed block-quantized `i16` `(s, y)` history tile and per-tile `f64` dequantization scales.
+struct QuantizedLbfgsPairTile<'a> {
+    s_q: &'a [i16; PLM_LBFGS_TILE],
+    s_scale: f64,
+    y_q: &'a [i16; PLM_LBFGS_TILE],
+    y_scale: f64,
+}
+
+/// Accumulates cross-Gram and next-gradient dot products against one block-quantized `i16`
+/// surviving history tile (`512 B` per vector), deferring `s_scale` / `y_scale` multiplication
+/// outside the 256-element SIMD loop (zero extra inner-loop multiplications).
+#[inline]
+fn accumulate_lbfgs_block256_cross_q16(
+    s_new: &[f32; PLM_LBFGS_TILE],
+    y_new: &[f32; PLM_LBFGS_TILE],
+    gn_blk: &[f32; PLM_LBFGS_TILE],
+    old_tile: &QuantizedLbfgsPairTile<'_>,
+    acc: &mut LbfgsCrossSlotDots,
+) {
+    let mut b_ss0 = [0.0f32; 8];
+    let mut b_ss1 = [0.0f32; 8];
+    let mut b_sy0 = [0.0f32; 8];
+    let mut b_sy1 = [0.0f32; 8];
+    let mut b_ys0 = [0.0f32; 8];
+    let mut b_ys1 = [0.0f32; 8];
+    let mut b_yy0 = [0.0f32; 8];
+    let mut b_yy1 = [0.0f32; 8];
+    let mut b_ug0 = [0.0f32; 8];
+    let mut b_ug1 = [0.0f32; 8];
+    let mut b_vg0 = [0.0f32; 8];
+    let mut b_vg1 = [0.0f32; 8];
+
+    let sn16 = s_new.as_chunks::<16>().0;
+    let yn16 = y_new.as_chunks::<16>().0;
+    let gn16 = gn_blk.as_chunks::<16>().0;
+    let so16 = old_tile.s_q.as_chunks::<16>().0;
+    let yo16 = old_tile.y_q.as_chunks::<16>().0;
+
+    for ((((sn, yn), gn), so), yo) in sn16
+        .iter()
+        .zip(yn16.iter())
+        .zip(gn16.iter())
+        .zip(so16.iter())
+        .zip(yo16.iter())
+    {
+        for i in 0..8 {
+            let sn0 = sn[i];
+            let sn1 = sn[8 + i];
+            let yn0 = yn[i];
+            let yn1 = yn[8 + i];
+            let gn0 = gn[i];
+            let gn1 = gn[8 + i];
+            let so0 = f32::from(so[i]);
+            let so1 = f32::from(so[8 + i]);
+            let yo0 = f32::from(yo[i]);
+            let yo1 = f32::from(yo[8 + i]);
+            b_ss0[i] = sn0.mul_add(so0, b_ss0[i]);
+            b_ss1[i] = sn1.mul_add(so1, b_ss1[i]);
+            b_sy0[i] = sn0.mul_add(yo0, b_sy0[i]);
+            b_sy1[i] = sn1.mul_add(yo1, b_sy1[i]);
+            b_ys0[i] = yn0.mul_add(so0, b_ys0[i]);
+            b_ys1[i] = yn1.mul_add(so1, b_ys1[i]);
+            b_yy0[i] = yn0.mul_add(yo0, b_yy0[i]);
+            b_yy1[i] = yn1.mul_add(yo1, b_yy1[i]);
+            b_ug0[i] = so0.mul_add(gn0, b_ug0[i]);
+            b_ug1[i] = so1.mul_add(gn1, b_ug1[i]);
+            b_vg0[i] = yo0.mul_add(gn0, b_vg0[i]);
+            b_vg1[i] = yo1.mul_add(gn1, b_vg1[i]);
+        }
+    }
+    let mut sum_ss = 0.0f64;
+    let mut sum_sy = 0.0f64;
+    let mut sum_ys = 0.0f64;
+    let mut sum_yy = 0.0f64;
+    let mut sum_ug = 0.0f64;
+    let mut sum_vg = 0.0f64;
+    for i in 0..8 {
+        sum_ss += f64::from(b_ss0[i]) + f64::from(b_ss1[i]);
+        sum_sy += f64::from(b_sy0[i]) + f64::from(b_sy1[i]);
+        sum_ys += f64::from(b_ys0[i]) + f64::from(b_ys1[i]);
+        sum_yy += f64::from(b_yy0[i]) + f64::from(b_yy1[i]);
+        sum_ug += f64::from(b_ug0[i]) + f64::from(b_ug1[i]);
+        sum_vg += f64::from(b_vg0[i]) + f64::from(b_vg1[i]);
+    }
+    acc.s_new_s_old += sum_ss * old_tile.s_scale;
+    acc.s_new_y_old += sum_sy * old_tile.y_scale;
+    acc.y_new_s_old += sum_ys * old_tile.s_scale;
+    acc.y_new_y_old += sum_yy * old_tile.y_scale;
+    acc.u_old_next += sum_ug * old_tile.s_scale;
+    acc.v_old_next += sum_vg * old_tile.y_scale;
+}
+
+#[inline]
+fn add_scaled_pair_block256_q16(
+    dir_blk: &mut [f32; PLM_LBFGS_TILE],
+    s_q: &[i16; PLM_LBFGS_TILE],
+    y_q: &[i16; PLM_LBFGS_TILE],
+    eff_cs: f32,
+    eff_cy: f32,
+) {
+    let d16 = dir_blk.as_chunks_mut::<16>().0;
+    let s16 = s_q.as_chunks::<16>().0;
+    let y16 = y_q.as_chunks::<16>().0;
+    for ((dc, sc), yc) in d16.iter_mut().zip(s16.iter()).zip(y16.iter()) {
+        for i in 0..8 {
+            dc[i] = eff_cy.mul_add(f32::from(yc[i]), eff_cs.mul_add(f32::from(sc[i]), dc[i]));
+            dc[8 + i] = eff_cy.mul_add(
+                f32::from(yc[8 + i]),
+                eff_cs.mul_add(f32::from(sc[8 + i]), dc[8 + i]),
+            );
+        }
+    }
+}
+
+impl CompactLbfgsHistory {
     #[inline]
-    const fn new(dim: usize) -> Self {
+    const fn new() -> Self {
         Self {
-            dim,
             len: 0,
             head: 0,
+            g_ss: [[0.0; PLMDCA_LBFGS_HISTORY]; PLMDCA_LBFGS_HISTORY],
+            g_sy: [[0.0; PLMDCA_LBFGS_HISTORY]; PLMDCA_LBFGS_HISTORY],
+            g_yy: [[0.0; PLMDCA_LBFGS_HISTORY]; PLMDCA_LBFGS_HISTORY],
+            u_grad: [0.0; PLMDCA_LBFGS_HISTORY],
+            v_grad: [0.0; PLMDCA_LBFGS_HISTORY],
+            rho: [0.0; PLMDCA_LBFGS_HISTORY],
+            gamma: [1.0; PLMDCA_LBFGS_HISTORY],
         }
     }
 
@@ -3139,167 +3387,328 @@ impl FlatLbfgsRing {
         self.len = 0;
     }
 
-    /// Computes L-BFGS descent direction `dir[..dim]` AND returns `dg = dot(dir, grad)` directly
-    /// using fused `axpy + dot` passes and cached `gamma_hist` (`~50%` fewer memory passes).
+    /// Evaluates the exact Nocedal two-loop L-BFGS recursion strictly on the stack `f64` Gram
+    /// matrices (`< 50 ns`), returning compact linear-combination coefficients and `dg = dir . grad`.
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "L-BFGS vector axpy updates use AVX2 f32 while alpha/beta/gamma/rho/dg scalars accumulate in f64"
+        reason = "Exact f64 two-loop coefficients are cast to f32 for the L1-tiled AVX2 direction combine"
     )]
-    fn compute_direction_and_dg(
-        &self,
-        grad: &[f32],
-        scratch_s: &[f32],
-        scratch_y: &[f32],
-        rho_hist: &[f64; PLMDCA_LBFGS_HISTORY],
-        gamma_hist: &[f64; PLMDCA_LBFGS_HISTORY],
-        dir: &mut [f32],
-    ) -> f64 {
-        let dim = self.dim;
-        if self.len == 0 {
-            return neg_copy_and_dot_f32(&mut dir[..dim], &grad[..dim], &grad[..dim]);
+    fn compute_direction_coeffs(&self, g_norm_sq: f64) -> Option<LbfgsDirectionCoeffs> {
+        let m = self.len;
+        if m == 0 {
+            return None;
+        }
+        let mut ord = [0usize; PLMDCA_LBFGS_HISTORY];
+        for (p, slot) in ord.iter_mut().enumerate().take(m) {
+            *slot = (self.head + PLMDCA_LBFGS_HISTORY - m + p) % PLMDCA_LBFGS_HISTORY;
         }
 
-        let mut alpha_buf = [0.0f64; PLMDCA_LBFGS_HISTORY];
-        let newest = (self.head + PLMDCA_LBFGS_HISTORY - 1) % PLMDCA_LBFGS_HISTORY;
-        let mut s_dot_dir = neg_copy_and_dot_f32(
-            &mut dir[..dim],
-            &grad[..dim],
-            &scratch_s[newest * dim..(newest + 1) * dim],
-        );
-
-        for (back, alpha_slot) in alpha_buf.iter_mut().enumerate().take(self.len) {
-            let slot = (self.head + PLMDCA_LBFGS_HISTORY - 1 - back) % PLMDCA_LBFGS_HISTORY;
-            let a = rho_hist[slot] * s_dot_dir;
-            *alpha_slot = a;
-            let neg_a = (-a) as f32;
-            let y_vec = &scratch_y[slot * dim..(slot + 1) * dim];
-            if back + 1 < self.len {
-                let next_slot =
-                    (self.head + PLMDCA_LBFGS_HISTORY - 2 - back) % PLMDCA_LBFGS_HISTORY;
-                let s_next = &scratch_s[next_slot * dim..(next_slot + 1) * dim];
-                s_dot_dir = axpy_and_dot_f32(&mut dir[..dim], y_vec, neg_a, s_next);
-            } else {
-                for (d, &yv) in dir[..dim].iter_mut().zip(y_vec.iter()) {
-                    *d = neg_a.mul_add(yv, *d);
-                }
+        let mut alpha = [0.0f64; PLMDCA_LBFGS_HISTORY];
+        let mut cy64 = [0.0f64; PLMDCA_LBFGS_HISTORY];
+        for p in (0..m).rev() {
+            let a = ord[p];
+            let mut s_dot_q = -self.u_grad[a];
+            for j in (p + 1)..m {
+                s_dot_q += cy64[j] * self.g_sy[a][ord[j]];
             }
+            let ap = self.rho[a] * s_dot_q;
+            alpha[p] = ap;
+            cy64[p] = -ap;
         }
 
-        let gamma = gamma_hist[newest] as f32;
-        let oldest = (self.head + PLMDCA_LBFGS_HISTORY - self.len) % PLMDCA_LBFGS_HISTORY;
-        let mut y_dot_dir = scale_and_dot_f32(
-            &mut dir[..dim],
+        let newest = ord[m - 1];
+        let gamma64 = self.gamma[newest];
+        for slot in cy64.iter_mut().take(m) {
+            *slot *= gamma64;
+        }
+
+        let mut cs64 = [0.0f64; PLMDCA_LBFGS_HISTORY];
+        for p in 0..m {
+            let a = ord[p];
+            let mut y_dot_r = -gamma64 * self.v_grad[a];
+            for j in 0..m {
+                y_dot_r += cy64[j] * self.g_yy[a][ord[j]];
+            }
+            for j in 0..p {
+                y_dot_r += cs64[j] * self.g_sy[ord[j]][a];
+            }
+            let beta = self.rho[a] * y_dot_r;
+            cs64[p] = alpha[p] - beta;
+        }
+
+        let mut dg = -gamma64 * g_norm_sq;
+        for p in 0..m {
+            let a = ord[p];
+            dg += cs64[p] * self.u_grad[a] + cy64[p] * self.v_grad[a];
+        }
+        if !dg.is_finite() || dg >= 0.0 {
+            return None;
+        }
+
+        let gamma = gamma64 as f32;
+        if !gamma.is_finite() {
+            return None;
+        }
+        let mut cs = [0.0f32; PLMDCA_LBFGS_HISTORY];
+        let mut cy = [0.0f32; PLMDCA_LBFGS_HISTORY];
+        for p in 0..m {
+            let cs_p = cs64[p] as f32;
+            let cy_p = cy64[p] as f32;
+            if !cs_p.is_finite() || !cy_p.is_finite() {
+                return None;
+            }
+            cs[p] = cs_p;
+            cy[p] = cy_p;
+        }
+        Some(LbfgsDirectionCoeffs {
             gamma,
-            &scratch_y[oldest * dim..(oldest + 1) * dim],
-        );
-
-        let mut dg = 0.0f64;
-        for fwd in (0..self.len).rev() {
-            let slot = (self.head + PLMDCA_LBFGS_HISTORY - 1 - fwd) % PLMDCA_LBFGS_HISTORY;
-            let beta = rho_hist[slot] * y_dot_dir;
-            let coeff = (alpha_buf[fwd] - beta) as f32;
-            let s_vec = &scratch_s[slot * dim..(slot + 1) * dim];
-            if fwd > 0 {
-                let next_slot = (self.head + PLMDCA_LBFGS_HISTORY - fwd) % PLMDCA_LBFGS_HISTORY;
-                let y_next = &scratch_y[next_slot * dim..(next_slot + 1) * dim];
-                y_dot_dir = axpy_and_dot_f32(&mut dir[..dim], s_vec, coeff, y_next);
-            } else {
-                dg = axpy_and_dot_f32(&mut dir[..dim], s_vec, coeff, &grad[..dim]);
-            }
-        }
-        dg
+            ord,
+            cs,
+            cy,
+            len: m,
+            dg,
+        })
     }
 
-    fn push_pair(
-        &mut self,
-        x: &[f32],
-        x_next: &[f32],
-        grad: &[f32],
-        g_next: &[f32],
+    /// Pass A (dir-free): computes Trial #0 `scratch.x_next[..padded_dim] = x + step * dir`
+    /// directly via a `1 KiB` L1d-resident stack tile (zero DRAM writes to a persistent `dir`
+    /// buffer) over block-quantized `i16` history, returning `||x_next||^2`.
+    fn compute_first_trial(
+        coeffs: &LbfgsDirectionCoeffs,
         scratch: &mut PlmWorkerScratch,
-    ) {
-        let dim = self.dim;
-        let slot = self.head;
-        let s_vec = &mut scratch.s_hist[slot * dim..(slot + 1) * dim];
-        let y_vec = &mut scratch.y_hist[slot * dim..(slot + 1) * dim];
-        let mut sy = 0.0f64;
-        let mut ss = 0.0f64;
-        let mut yy = 0.0f64;
+        n_tiles: usize,
+        initial_step: f32,
+    ) -> f64 {
+        let neg_gamma = -coeffs.gamma;
+        let padded_dim = n_tiles * PLM_LBFGS_TILE;
+        let mut total_norm_sq = 0.0f64;
 
-        let (sb_all, s_tail) = s_vec.as_chunks_mut::<256>();
-        let (yb_all, y_tail) = y_vec.as_chunks_mut::<256>();
-        let (xb_all, x_tail) = x.as_chunks::<256>();
-        let (xnb_all, xn_tail) = x_next.as_chunks::<256>();
-        let (gb_all, g_tail) = grad.as_chunks::<256>();
-        let (gnb_all, gn_tail) = g_next.as_chunks::<256>();
+        let g_blocks = scratch.grad[..padded_dim].as_chunks::<PLM_LBFGS_TILE>().0;
+        let x_blocks = scratch.x[..padded_dim].as_chunks::<PLM_LBFGS_TILE>().0;
+        let xn_blocks = scratch.x_next[..padded_dim]
+            .as_chunks_mut::<PLM_LBFGS_TILE>()
+            .0;
+        let sq_blocks = scratch.s_hist_q.as_chunks::<PLM_LBFGS_TILE>().0;
+        let yq_blocks = scratch.y_hist_q.as_chunks::<PLM_LBFGS_TILE>().0;
 
-        for (((((sb, yb), xb), xnb), gb), gnb) in sb_all
-            .iter_mut()
-            .zip(yb_all.iter_mut())
-            .zip(xb_all.iter())
-            .zip(xnb_all.iter())
-            .zip(gb_all.iter())
-            .zip(gnb_all.iter())
-        {
-            let mut b_sy = [0.0f32; 8];
-            let mut b_ss = [0.0f32; 8];
-            let mut b_yy = [0.0f32; 8];
-            let s8 = sb.as_chunks_mut::<8>().0;
-            let y8 = yb.as_chunks_mut::<8>().0;
-            let x8 = xb.as_chunks::<8>().0;
-            let xn8 = xnb.as_chunks::<8>().0;
-            let g8 = gb.as_chunks::<8>().0;
-            let gn8 = gnb.as_chunks::<8>().0;
-            for (((((sc, yc), xc), xnc), gc), gnc) in s8
+        let mut dir_tile = [0.0f32; PLM_LBFGS_TILE];
+        for b_idx in 0..n_tiles {
+            let gb = &g_blocks[b_idx];
+            for (dc, gc) in dir_tile
+                .as_chunks_mut::<16>()
+                .0
                 .iter_mut()
-                .zip(y8.iter_mut())
-                .zip(x8.iter())
-                .zip(xn8.iter())
-                .zip(g8.iter())
-                .zip(gn8.iter())
+                .zip(gb.as_chunks::<16>().0.iter())
             {
                 for i in 0..8 {
-                    let ds = xnc[i] - xc[i];
-                    let dy = gnc[i] - gc[i];
-                    sc[i] = ds;
-                    yc[i] = dy;
-                    b_sy[i] = ds.mul_add(dy, b_sy[i]);
-                    b_ss[i] = ds.mul_add(ds, b_ss[i]);
-                    b_yy[i] = dy.mul_add(dy, b_yy[i]);
+                    dc[i] = neg_gamma * gc[i];
+                    dc[8 + i] = neg_gamma * gc[8 + i];
+                }
+            }
+            for p in 0..coeffs.len {
+                let t_idx = coeffs.ord[p] * n_tiles + b_idx;
+                let eff_cs = coeffs.cs[p] * scratch.s_hist_scales[t_idx];
+                let eff_cy = coeffs.cy[p] * scratch.y_hist_scales[t_idx];
+                add_scaled_pair_block256_q16(
+                    &mut dir_tile,
+                    &sq_blocks[t_idx],
+                    &yq_blocks[t_idx],
+                    eff_cs,
+                    eff_cy,
+                );
+            }
+            let mut s0 = [0.0f32; 8];
+            let mut s1 = [0.0f32; 8];
+            for ((xnc, xc), dc) in xn_blocks[b_idx]
+                .as_chunks_mut::<16>()
+                .0
+                .iter_mut()
+                .zip(x_blocks[b_idx].as_chunks::<16>().0.iter())
+                .zip(dir_tile.as_chunks::<16>().0.iter())
+            {
+                for i in 0..8 {
+                    let v0 = initial_step.mul_add(dc[i], xc[i]);
+                    let v1 = initial_step.mul_add(dc[8 + i], xc[8 + i]);
+                    xnc[i] = v0;
+                    xnc[8 + i] = v1;
+                    s0[i] = v0.mul_add(v0, s0[i]);
+                    s1[i] = v1.mul_add(v1, s1[i]);
                 }
             }
             for i in 0..8 {
-                sy += f64::from(b_sy[i]);
-                ss += f64::from(b_ss[i]);
-                yy += f64::from(b_yy[i]);
+                total_norm_sq += f64::from(s0[i]) + f64::from(s1[i]);
             }
         }
-        for i in 0..s_tail.len() {
-            let ds = xn_tail[i] - x_tail[i];
-            let dy = gn_tail[i] - g_tail[i];
-            s_tail[i] = ds;
-            y_tail[i] = dy;
-            let ds64 = f64::from(ds);
-            let dy64 = f64::from(dy);
-            sy += ds64 * dy64;
-            ss += ds64 * ds64;
-            yy += dy64 * dy64;
+        total_norm_sq
+    }
+
+    /// Pass B: quantizes `s_new = x_next - x` and `y_new = g_next - grad` directly into
+    /// `write_slot = self.head` (`i16` + `f32` per-tile scale, zero `memcpy`), updates the `f64`
+    /// Gram row/column against surviving `i16` history tiles, and computes next-step `(u_grad, v_grad)`.
+    fn push_pair_and_update_gram(&mut self, n_tiles: usize, scratch: &mut PlmWorkerScratch) {
+        let write_slot = self.head;
+        let w_tile_base = write_slot * n_tiles;
+        let mut other_slots = [0usize; PLMDCA_LBFGS_HISTORY];
+        let mut n_other = 0usize;
+        for p in 0..self.len {
+            let slot = (self.head + PLMDCA_LBFGS_HISTORY - self.len + p) % PLMDCA_LBFGS_HISTORY;
+            if slot != write_slot {
+                other_slots[n_other] = slot;
+                n_other += 1;
+            }
         }
 
-        let curv_floor = 1e-12 * ss.sqrt() * yy.sqrt();
-        if sy.is_finite() && sy > curv_floor {
-            scratch.rho_hist[slot] = 1.0 / sy;
-            scratch.gamma_hist[slot] = if yy > 1e-24 { sy / yy } else { 1.0 };
+        let padded_dim = n_tiles * PLM_LBFGS_TILE;
+        let mut new_dots = LbfgsNewPairDots::default();
+        let mut cross_dots = [LbfgsCrossSlotDots::default(); PLMDCA_LBFGS_HISTORY];
+        let mut s_tile = [0.0f32; PLM_LBFGS_TILE];
+        let mut y_tile = [0.0f32; PLM_LBFGS_TILE];
+
+        let x_blocks = scratch.x[..padded_dim].as_chunks::<PLM_LBFGS_TILE>().0;
+        let xn_blocks = scratch.x_next[..padded_dim].as_chunks::<PLM_LBFGS_TILE>().0;
+        let g_blocks = scratch.grad[..padded_dim].as_chunks::<PLM_LBFGS_TILE>().0;
+        let gn_blocks = scratch.g_next[..padded_dim].as_chunks::<PLM_LBFGS_TILE>().0;
+        let sq_blocks = scratch.s_hist_q.as_chunks_mut::<PLM_LBFGS_TILE>().0;
+        let yq_blocks = scratch.y_hist_q.as_chunks_mut::<PLM_LBFGS_TILE>().0;
+
+        for b_idx in 0..n_tiles {
+            let td = accumulate_lbfgs_block256_step(
+                &x_blocks[b_idx],
+                &xn_blocks[b_idx],
+                &g_blocks[b_idx],
+                &gn_blocks[b_idx],
+                &mut s_tile,
+                &mut y_tile,
+            );
+            new_dots.sy += td.sy;
+            new_dots.ss += td.ss;
+            new_dots.yy += td.yy;
+            new_dots.u_new += td.u_new;
+            new_dots.v_new += td.v_new;
+
+            let w_t = w_tile_base + b_idx;
+            scratch.s_hist_scales[w_t] = quantize_lbfgs_block256(&s_tile, &mut sq_blocks[w_t]);
+            scratch.y_hist_scales[w_t] = quantize_lbfgs_block256(&y_tile, &mut yq_blocks[w_t]);
+
+            for idx in 0..n_other {
+                let o_t = other_slots[idx] * n_tiles + b_idx;
+                let old_tile = QuantizedLbfgsPairTile {
+                    s_q: &sq_blocks[o_t],
+                    s_scale: f64::from(scratch.s_hist_scales[o_t]),
+                    y_q: &yq_blocks[o_t],
+                    y_scale: f64::from(scratch.y_hist_scales[o_t]),
+                };
+                accumulate_lbfgs_block256_cross_q16(
+                    &s_tile,
+                    &y_tile,
+                    &gn_blocks[b_idx],
+                    &old_tile,
+                    &mut cross_dots[idx],
+                );
+            }
+        }
+
+        self.commit_gram_update(
+            write_slot,
+            &other_slots[..n_other],
+            &cross_dots[..n_other],
+            new_dots,
+        );
+    }
+
+    fn commit_gram_update(
+        &mut self,
+        write_slot: usize,
+        other_slots: &[usize],
+        cross_dots: &[LbfgsCrossSlotDots],
+        new_dots: LbfgsNewPairDots,
+    ) {
+        for (&slot, &cd) in other_slots.iter().zip(cross_dots.iter()) {
+            self.u_grad[slot] = cd.u_old_next;
+            self.v_grad[slot] = cd.v_old_next;
+        }
+        let curv_floor = 1e-12 * new_dots.ss.sqrt() * new_dots.yy.sqrt();
+        if new_dots.sy.is_finite() && new_dots.sy > curv_floor {
+            self.g_ss[write_slot][write_slot] = new_dots.ss;
+            self.g_sy[write_slot][write_slot] = new_dots.sy;
+            self.g_yy[write_slot][write_slot] = new_dots.yy;
+            self.u_grad[write_slot] = new_dots.u_new;
+            self.v_grad[write_slot] = new_dots.v_new;
+            self.rho[write_slot] = 1.0 / new_dots.sy;
+            self.gamma[write_slot] = if new_dots.yy > 1e-24 {
+                new_dots.sy / new_dots.yy
+            } else {
+                1.0
+            };
+            for (&slot, &cd) in other_slots.iter().zip(cross_dots.iter()) {
+                self.g_ss[write_slot][slot] = cd.s_new_s_old;
+                self.g_ss[slot][write_slot] = cd.s_new_s_old;
+                self.g_sy[write_slot][slot] = cd.s_new_y_old;
+                self.g_sy[slot][write_slot] = cd.y_new_s_old;
+                self.g_yy[write_slot][slot] = cd.y_new_y_old;
+                self.g_yy[slot][write_slot] = cd.y_new_y_old;
+            }
             self.head = (self.head + 1) % PLMDCA_LBFGS_HISTORY;
             if self.len < PLMDCA_LBFGS_HISTORY {
                 self.len += 1;
             }
+        } else if self.len == PLMDCA_LBFGS_HISTORY {
+            self.len = PLMDCA_LBFGS_HISTORY - 1;
         }
     }
 }
 
-/// Computes exact `f64` softmax negative log-pseudolikelihood contribution + `f32` residual row
-/// from register-resident `logit_row: &[f32; W]` (`0` intermediate logit-slab memory traffic).
+/// Branchless 4-wide AVX2-vectorizable `exp(u)` for non-positive inputs `u <= 0.0` using
+/// exact 42-bit Cody–Waite range reduction and degree-10 Taylor polynomial on `|r| <= ln(2)/2`
+/// (`max_rel_err < 3e-13` across `[-708.0, 0.0]`, zero `libm` calls, zero `unsafe`).
+#[inline]
+fn fast_exp_f64_nonpos_4(u: [f64; 4]) -> [f64; 4] {
+    const INV_LN2: f64 = core::f64::consts::LOG2_E;
+    // Top 42 significand bits of ln(2) (`0x3fe6_2e42_fefa_3800`) so `k * LN2_HI` is exact for |k| <= 1024.
+    const LN2_HI: f64 = f64::from_bits(0x3fe6_2e42_fefa_3800);
+    const LN2_LO: f64 = 5.497_923_018_708_371e-14;
+    // `1.5 * 2^52 + 1023.0` rounds `xc * INV_LN2` ties-to-even and places biased exponent `k + 1023` in low 12 bits.
+    const MAGIC_BIAS: f64 = 6_755_399_441_055_744.0 + 1023.0;
+    const C10: f64 = 1.0 / 3_628_800.0;
+    const C9: f64 = 1.0 / 362_880.0;
+    const C8: f64 = 1.0 / 40_320.0;
+    const C7: f64 = 1.0 / 5_040.0;
+    const C6: f64 = 1.0 / 720.0;
+    const C5: f64 = 1.0 / 120.0;
+    const C4: f64 = 1.0 / 24.0;
+    const C3: f64 = 1.0 / 6.0;
+    const C2: f64 = 0.5;
+
+    let mut out = [0.0f64; 4];
+    for i in 0..4 {
+        // NaN-preserving lower clamp (`f64::max` uses IEEE maxNum and would hide NaN as -708.0).
+        let xc = if u[i] < -708.0 { -708.0 } else { u[i] };
+        let ms = xc.mul_add(INV_LN2, MAGIC_BIAS);
+        let k = ms - MAGIC_BIAS;
+        let r = (-k).mul_add(LN2_LO, (-k).mul_add(LN2_HI, xc));
+        // Estrin's scheme evaluates degree-10 Taylor polynomial in 4 FMA latency stages (vs 10 Horner).
+        let r2 = r * r;
+        let r4 = r2 * r2;
+        let r8 = r4 * r4;
+        let p01 = r + 1.0;
+        let p23 = C3.mul_add(r, C2);
+        let p45 = C5.mul_add(r, C4);
+        let p67 = C7.mul_add(r, C6);
+        let p89 = C9.mul_add(r, C8);
+        let p03 = p23.mul_add(r2, p01);
+        let p47 = p67.mul_add(r2, p45);
+        let p8a = C10.mul_add(r2, p89);
+        let p07 = p47.mul_add(r4, p03);
+        let p = p8a.mul_add(r8, p07);
+        let pow2k = f64::from_bits(ms.to_bits() << 52);
+        out[i] = p * pow2k;
+    }
+    out
+}
+
+/// Computes `f64` softmax negative log-pseudolikelihood contribution (`< 3e-13` rel err via
+/// 4-wide AVX2 Cody–Waite `fast_exp_f64_nonpos_4`) + `f32` residual row from register-resident
+/// `logit_row: &[f32; W]` (`0` intermediate logit-slab memory traffic).
 #[inline]
 #[expect(
     clippy::cast_possible_truncation,
@@ -3315,7 +3724,7 @@ fn plm_row_softmax_and_residual<const W: usize>(
 ) -> Option<f64> {
     let c_i = ctx.c_i;
     let w_m = ctx.raw_weights[m];
-    let mut scaled_s = [0.0f64; POTTS_ALPHABET_Q];
+    let mut scaled_s = [0.0f64; W];
 
     let mut max_s = f64::NEG_INFINITY;
     for c in 0..c_i {
@@ -3330,10 +3739,22 @@ fn plm_row_softmax_and_residual<const W: usize>(
     }
     let z_target = scaled_s[target_c] - ctx.ln_mu[target_c];
 
+    // Fill unused padded lanes `c_i..W` with `max_s` so `u = 0.0` stays branchless & finite in 4-wide chunks.
+    for slot in &mut scaled_s[c_i..W] {
+        *slot = max_s;
+    }
+    for chunk in scaled_s.as_chunks_mut::<4>().0 {
+        let u = [
+            chunk[0] - max_s,
+            chunk[1] - max_s,
+            chunk[2] - max_s,
+            chunk[3] - max_s,
+        ];
+        *chunk = fast_exp_f64_nonpos_4(u);
+    }
+
     let mut sum_exp = 0.0f64;
-    for slot in scaled_s.iter_mut().take(c_i) {
-        let e = (*slot - max_s).exp();
-        *slot = e;
+    for &e in &scaled_s[..c_i] {
         sum_exp += e;
     }
     if !sum_exp.is_finite() || sum_exp <= 0.0 {
@@ -3358,10 +3779,94 @@ fn plm_row_softmax_and_residual<const W: usize>(
     Some(row_obj)
 }
 
-/// Register-resident zero-store 2-row-paired AVX2 forward pass + `f64` softmax & `L2` objective
-/// (`x_8192` fast path eliminates per-posting bounds checks under `unsafe_code = "deny"`,
-/// interleaves `acc0`/`acc1` to break the 3-cycle `vaddps` latency chain, and reuses L1d lines
-/// across adjacent lexicographically-sorted rows; `INV-PLMDCA-SIMD-TILE-SCRATCH-2`).
+/// Accumulates one L1d-resident column block `c0..c1` (`<= 32` columns, `~28 KiB` of `x_8192`)
+/// across a `<= 64`-row `logits_tile` using 4-row-unrolled AVX2 loops (`W <= 16`, `<= 8` YMM
+/// accumulators) or 2-row-paired loops (`W > 16`), preserving exact left-to-right column order.
+#[inline]
+fn accumulate_fwd_col_range<const W: usize>(
+    x_8192: &[[f32; W]; PLM_FAST_FEAT_SLOTS],
+    row_feats_plus1: &[u16],
+    k: usize,
+    tile_start: usize,
+    c0: usize,
+    c1: usize,
+    logits_tile: &mut [[f32; W]],
+) {
+    if c0 >= c1 {
+        return;
+    }
+    let mut processed = 0usize;
+    if W <= 16 {
+        let (quads, _) = logits_tile.as_chunks_mut::<4>();
+        for (q_idx, [row0, row1, row2, row3]) in quads.iter_mut().enumerate() {
+            let r_base0 = (tile_start + q_idx * 4) * k;
+            let rf0 = &row_feats_plus1[r_base0 + c0..r_base0 + c1];
+            let rf1 = &row_feats_plus1[r_base0 + k + c0..r_base0 + k + c1];
+            let rf2 = &row_feats_plus1[r_base0 + 2 * k + c0..r_base0 + 2 * k + c1];
+            let rf3 = &row_feats_plus1[r_base0 + 3 * k + c0..r_base0 + 3 * k + c1];
+            let mut acc0 = *row0;
+            let mut acc1 = *row1;
+            let mut acc2 = *row2;
+            let mut acc3 = *row3;
+            for (((&f0, &f1), &f2), &f3) in
+                rf0.iter().zip(rf1.iter()).zip(rf2.iter()).zip(rf3.iter())
+            {
+                let xf0 = &x_8192[usize::from(f0) & (PLM_FAST_FEAT_SLOTS - 1)];
+                let xf1 = &x_8192[usize::from(f1) & (PLM_FAST_FEAT_SLOTS - 1)];
+                let xf2 = &x_8192[usize::from(f2) & (PLM_FAST_FEAT_SLOTS - 1)];
+                let xf3 = &x_8192[usize::from(f3) & (PLM_FAST_FEAT_SLOTS - 1)];
+                for c in 0..W {
+                    acc0[c] += xf0[c];
+                    acc1[c] += xf1[c];
+                    acc2[c] += xf2[c];
+                    acc3[c] += xf3[c];
+                }
+            }
+            *row0 = acc0;
+            *row1 = acc1;
+            *row2 = acc2;
+            *row3 = acc3;
+        }
+        processed = quads.len() * 4;
+    }
+
+    let (pairs, rem) = logits_tile[processed..].as_chunks_mut::<2>();
+    for (p_idx, [row0, row1]) in pairs.iter_mut().enumerate() {
+        let r_base0 = (tile_start + processed + p_idx * 2) * k;
+        let r_base1 = r_base0 + k;
+        let rf0 = &row_feats_plus1[r_base0 + c0..r_base0 + c1];
+        let rf1 = &row_feats_plus1[r_base1 + c0..r_base1 + c1];
+        let mut acc0 = *row0;
+        let mut acc1 = *row1;
+        for (&f0, &f1) in rf0.iter().zip(rf1.iter()) {
+            let xf0 = &x_8192[usize::from(f0) & (PLM_FAST_FEAT_SLOTS - 1)];
+            let xf1 = &x_8192[usize::from(f1) & (PLM_FAST_FEAT_SLOTS - 1)];
+            for c in 0..W {
+                acc0[c] += xf0[c];
+            }
+            for c in 0..W {
+                acc1[c] += xf1[c];
+            }
+        }
+        *row0 = acc0;
+        *row1 = acc1;
+    }
+    if let Some(last_row) = rem.first_mut() {
+        let r_base = (tile_start + processed + pairs.len() * 2) * k;
+        let rf = &row_feats_plus1[r_base + c0..r_base + c1];
+        let mut acc = *last_row;
+        for &f1 in rf {
+            let xf = &x_8192[usize::from(f1) & (PLM_FAST_FEAT_SLOTS - 1)];
+            for c in 0..W {
+                acc[c] += xf[c];
+            }
+        }
+        *last_row = acc;
+    }
+}
+
+/// Column-blocked (`32` cols), row-tiled (`64` rows) L1d-resident 2-row-paired AVX2 forward pass
+/// + vectorized `f64` softmax & `L2` objective (`INV-PLMDCA-SIMD-TILE-SCRATCH-2`).
 fn eval_plm_site_obj_and_residuals<const W: usize>(
     ctx: &PlmSiteEvalCtx<'_>,
     x: &[f32],
@@ -3383,60 +3888,62 @@ fn eval_plm_site_obj_and_residuals<const W: usize>(
         && let Ok(x_8192) =
             <&[[f32; W]; PLM_FAST_FEAT_SLOTS]>::try_from(&x_chunks[..PLM_FAST_FEAT_SLOTS])
     {
-        let (res_pairs, res_rem) = res_chunks[..m_unique].as_chunks_mut::<2>();
-        for (pair_idx, [res_row0, res_row1]) in res_pairs.iter_mut().enumerate() {
-            let m0 = pair_idx * 2;
-            let m1 = m0 + 1;
-            let r_base0 = m0 * k;
-            let r_base1 = m1 * k;
-            let rf0 = &ctx.table.row_feats_plus1[r_base0..r_base0 + k];
-            let rf1 = &ctx.table.row_feats_plus1[r_base1..r_base1 + k];
-            let mut acc0 = x_h;
-            let mut acc1 = x_h;
-            for (&f0, &f1) in rf0[..site].iter().zip(rf1[..site].iter()) {
-                let xf0 = &x_8192[usize::from(f0) & (PLM_FAST_FEAT_SLOTS - 1)];
-                let xf1 = &x_8192[usize::from(f1) & (PLM_FAST_FEAT_SLOTS - 1)];
-                for c in 0..W {
-                    acc0[c] += xf0[c];
+        let mut logits_tile = [[0.0f32; W]; PLM_FWD_ROW_TILE];
+        let mut tile_start = 0usize;
+        while tile_start < m_unique {
+            let tile_len = (m_unique - tile_start).min(PLM_FWD_ROW_TILE);
+            let active_logits = &mut logits_tile[..tile_len];
+            active_logits.fill(x_h);
+
+            let mut c0 = 0usize;
+            while c0 < k {
+                let c1 = (c0 + PLM_FWD_COL_BLOCK).min(k);
+                if site >= c0 && site < c1 {
+                    accumulate_fwd_col_range::<W>(
+                        x_8192,
+                        &ctx.table.row_feats_plus1,
+                        k,
+                        tile_start,
+                        c0,
+                        site,
+                        active_logits,
+                    );
+                    accumulate_fwd_col_range::<W>(
+                        x_8192,
+                        &ctx.table.row_feats_plus1,
+                        k,
+                        tile_start,
+                        site + 1,
+                        c1,
+                        active_logits,
+                    );
+                } else {
+                    accumulate_fwd_col_range::<W>(
+                        x_8192,
+                        &ctx.table.row_feats_plus1,
+                        k,
+                        tile_start,
+                        c0,
+                        c1,
+                        active_logits,
+                    );
                 }
-                for c in 0..W {
-                    acc1[c] += xf1[c];
-                }
+                c0 = c1;
             }
-            for (&f0, &f1) in rf0[site + 1..].iter().zip(rf1[site + 1..].iter()) {
-                let xf0 = &x_8192[usize::from(f0) & (PLM_FAST_FEAT_SLOTS - 1)];
-                let xf1 = &x_8192[usize::from(f1) & (PLM_FAST_FEAT_SLOTS - 1)];
-                for c in 0..W {
-                    acc0[c] += xf0[c];
-                }
-                for c in 0..W {
-                    acc1[c] += xf1[c];
-                }
+
+            for (local_r, logit_row) in active_logits.iter().enumerate() {
+                let m = tile_start + local_r;
+                let tc = usize::from(ctx.table.row_targets[m * k + site]);
+                obj += plm_row_softmax_and_residual::<W>(
+                    ctx,
+                    m,
+                    tc,
+                    logit_row,
+                    &mut res_chunks[m],
+                    g_h,
+                )?;
             }
-            let tc0 = usize::from(ctx.table.row_targets[r_base0 + site]);
-            let tc1 = usize::from(ctx.table.row_targets[r_base1 + site]);
-            obj += plm_row_softmax_and_residual::<W>(ctx, m0, tc0, &acc0, res_row0, g_h)?;
-            obj += plm_row_softmax_and_residual::<W>(ctx, m1, tc1, &acc1, res_row1, g_h)?;
-        }
-        if let Some(res_last) = res_rem.first_mut() {
-            let m = m_unique - 1;
-            let r_base = m * k;
-            let r_feats = &ctx.table.row_feats_plus1[r_base..r_base + k];
-            let mut acc = x_h;
-            for &f1 in &r_feats[..site] {
-                let xf = &x_8192[usize::from(f1) & (PLM_FAST_FEAT_SLOTS - 1)];
-                for c in 0..W {
-                    acc[c] += xf[c];
-                }
-            }
-            for &f1 in &r_feats[site + 1..] {
-                let xf = &x_8192[usize::from(f1) & (PLM_FAST_FEAT_SLOTS - 1)];
-                for c in 0..W {
-                    acc[c] += xf[c];
-                }
-            }
-            let tc = usize::from(ctx.table.row_targets[r_base + site]);
-            obj += plm_row_softmax_and_residual::<W>(ctx, m, tc, &acc, res_last, g_h)?;
+            tile_start += tile_len;
         }
     } else {
         for (m, res_row) in res_chunks.iter_mut().enumerate().take(m_unique) {
@@ -3463,11 +3970,46 @@ fn eval_plm_site_obj_and_residuals<const W: usize>(
     obj.is_finite().then_some(obj)
 }
 
-/// Zero-bounds-check L2-resident feature-outer backward pass (`m_unique <= 1024`), writing
-/// each `grad_chunks[1 + f]` once in pure 256-bit AVX2 `f32` (`3` `%ymm` registers, zero stack
-/// spills and zero scalar lane shuffles for `W = 24`).
+/// 4x-unrolled 2-accumulator L1d-resident (`32–48 KiB`) backward gather for one feature's
+/// `512`-row residual slice (`res_tile[r & 511]`, zero bounds checks, broken `vaddps` dependency chain).
 #[inline]
-fn plm_backward_range_1024<const W: usize>(
+fn sum_bwd_tile_512<const W: usize>(
+    res_tile: &[[f32; W]; PLM_BWD_ROW_TILE],
+    rows: &[u16],
+) -> [f32; W] {
+    let mut acc0 = [0.0f32; W];
+    let mut acc1 = [0.0f32; W];
+    let (quads, rem) = rows.as_chunks::<4>();
+    for &[r0, r1, r2, r3] in quads {
+        let a0 = &res_tile[usize::from(r0) & (PLM_BWD_ROW_TILE - 1)];
+        let a1 = &res_tile[usize::from(r1) & (PLM_BWD_ROW_TILE - 1)];
+        let a2 = &res_tile[usize::from(r2) & (PLM_BWD_ROW_TILE - 1)];
+        let a3 = &res_tile[usize::from(r3) & (PLM_BWD_ROW_TILE - 1)];
+        for c in 0..W {
+            acc0[c] += a0[c];
+            acc1[c] += a1[c];
+        }
+        for c in 0..W {
+            acc0[c] += a2[c];
+            acc1[c] += a3[c];
+        }
+    }
+    for &r_u16 in rem {
+        let row = &res_tile[usize::from(r_u16) & (PLM_BWD_ROW_TILE - 1)];
+        for c in 0..W {
+            acc0[c] += row[c];
+        }
+    }
+    for c in 0..W {
+        acc0[c] += acc1[c];
+    }
+    acc0
+}
+
+/// Row-tiled (`512`-row L1d-resident) zero-bounds-check feature-outer backward `SpMM` for
+/// `m_unique <= 1024`, writing `grad_chunks[1 + f]` across `1..=2` row tiles so every residual
+/// gather hits L1d (`<= 48 KiB`).
+fn plm_backward_range_tiled_1024<const W: usize>(
     table: &PlmFeatureTable,
     res_1024: &[[f32; W]; PLM_FAST_RESIDUAL_ROWS],
     x_chunks: &[[f32; W]],
@@ -3475,20 +4017,75 @@ fn plm_backward_range_1024<const W: usize>(
     feat_range: core::ops::Range<usize>,
     grad_chunks: &mut [[f32; W]],
 ) {
-    for f in feat_range {
-        let r0 = table.feat_offsets[f] as usize;
-        let r1 = table.feat_offsets[f + 1] as usize;
-        let mut acc = [0.0f32; W];
-        for &r_u16 in &table.feat_rows[r0..r1] {
-            let row = &res_1024[usize::from(r_u16) & (PLM_FAST_RESIDUAL_ROWS - 1)];
+    if feat_range.is_empty() {
+        return;
+    }
+    let n_tiles = table
+        .m_unique
+        .div_ceil(PLM_BWD_ROW_TILE)
+        .clamp(1, PLM_BWD_NUM_TILES);
+    let res_tiles = res_1024.as_chunks::<PLM_BWD_ROW_TILE>().0;
+
+    if n_tiles == 1 {
+        let res_tile = &res_tiles[0];
+        for f in feat_range {
+            let bounds = table.feat_tile_bounds[f];
+            let acc = sum_bwd_tile_512::<W>(
+                res_tile,
+                &table.feat_rows[bounds[0] as usize..bounds[1] as usize],
+            );
+            let xv = &x_chunks[1 + f];
+            let gv = &mut grad_chunks[1 + f];
             for c in 0..W {
-                acc[c] += row[c];
+                gv[c] = two_lj.mul_add(xv[c], acc[c]);
             }
         }
+        return;
+    }
+
+    // Tile 0: write directly (no read of grad_chunks)
+    {
+        let res_tile = &res_tiles[0];
+        for f in feat_range.clone() {
+            let bounds = table.feat_tile_bounds[f];
+            grad_chunks[1 + f] = sum_bwd_tile_512::<W>(
+                res_tile,
+                &table.feat_rows[bounds[0] as usize..bounds[1] as usize],
+            );
+        }
+    }
+    // Middle tiles (empty when PLM_BWD_NUM_TILES == 2): accumulate in place
+    for tile in 1..(n_tiles - 1) {
+        let res_tile = &res_tiles[tile];
+        for f in feat_range.clone() {
+            let bounds = table.feat_tile_bounds[f];
+            let r0 = bounds[tile] as usize;
+            let r1 = bounds[tile + 1] as usize;
+            if r0 < r1 {
+                let acc = sum_bwd_tile_512::<W>(res_tile, &table.feat_rows[r0..r1]);
+                let gv = &mut grad_chunks[1 + f];
+                for c in 0..W {
+                    gv[c] += acc[c];
+                }
+            }
+        }
+    }
+    // Final tile: accumulate + fold `2 * lambda_j * x` in a single pass
+    let last_tile = n_tiles - 1;
+    let res_tile = &res_tiles[last_tile];
+    for f in feat_range {
+        let bounds = table.feat_tile_bounds[f];
+        let r0 = bounds[last_tile] as usize;
+        let r1 = bounds[last_tile + 1] as usize;
+        let acc = if r0 < r1 {
+            sum_bwd_tile_512::<W>(res_tile, &table.feat_rows[r0..r1])
+        } else {
+            [0.0f32; W]
+        };
         let xv = &x_chunks[1 + f];
         let gv = &mut grad_chunks[1 + f];
         for c in 0..W {
-            gv[c] = two_lj * xv[c] + acc[c];
+            gv[c] = two_lj.mul_add(xv[c], gv[c] + acc[c]);
         }
     }
 }
@@ -3516,14 +4113,13 @@ fn plm_backward_range_general<const W: usize>(
         let xv = &x_chunks[1 + f];
         let gv = &mut grad_chunks[1 + f];
         for c in 0..W {
-            gv[c] = two_lj * xv[c] + acc[c];
+            gv[c] = two_lj.mul_add(xv[c], acc[c]);
         }
     }
 }
 
 /// Computes the analytical gradient from L2-resident cached `f32` residuals in `res_buf`
-/// using single-write feature-outer `SpMM` and returns `||grad||^2` in `f64`
-/// (`INV-PLMDCA-SIMD-TILE-SCRATCH-2`).
+/// using L1d-row-tiled feature-outer `SpMM` and returns `||grad||^2` in `f64`.
 #[expect(
     clippy::cast_possible_truncation,
     reason = "Gradient components are stored in AVX2 f32 while local-field g_h accumulates in f64"
@@ -3533,13 +4129,14 @@ fn plm_site_backward_from_residuals<const W: usize>(
     x: &[f32],
     res_buf: &[f32],
     g_h: &[f64; PLM_MAX_PADDED_WIDTH],
+    dim: usize,
     grad: &mut [f32],
 ) -> f64 {
     let total_feats = ctx.table.total_feats;
     let two_lh = 2.0 * ctx.lambda_h;
     let two_lj = (2.0 * ctx.lambda_j) as f32;
-    let x_chunks = x.as_chunks::<W>().0;
-    let grad_chunks = grad.as_chunks_mut::<W>().0;
+    let x_chunks = x[..dim].as_chunks::<W>().0;
+    let grad_chunks = grad[..dim].as_chunks_mut::<W>().0;
 
     for c in 0..ctx.c_i {
         grad_chunks[0][c] = (g_h[c] + two_lh * f64::from(x_chunks[0][c])) as f32;
@@ -3556,7 +4153,7 @@ fn plm_site_backward_from_residuals<const W: usize>(
         && let Ok(res_1024) =
             <&[[f32; W]; PLM_FAST_RESIDUAL_ROWS]>::try_from(&res_chunks[..PLM_FAST_RESIDUAL_ROWS])
     {
-        plm_backward_range_1024::<W>(
+        plm_backward_range_tiled_1024::<W>(
             ctx.table,
             res_1024,
             x_chunks,
@@ -3564,7 +4161,7 @@ fn plm_site_backward_from_residuals<const W: usize>(
             0..ctx.f_start,
             grad_chunks,
         );
-        plm_backward_range_1024::<W>(
+        plm_backward_range_tiled_1024::<W>(
             ctx.table,
             res_1024,
             x_chunks,
@@ -3590,10 +4187,11 @@ fn plm_site_backward_from_residuals<const W: usize>(
             grad_chunks,
         );
     }
+    grad[dim..].fill(0.0);
     norm_sq_f32(grad)
 }
 
-/// Initializes local fields `x[0..c_i]` at the regularized 21-state empirical log-frequencies
+/// Initializes local fields `x[0..c_i]` at regularized 21-state empirical log-frequencies
 /// (centered to zero sum, tail lanes `c_i..W` strictly `0.0`) and returns `||h||^2`.
 #[expect(
     clippy::cast_possible_truncation,
@@ -3635,43 +4233,52 @@ fn init_plm_site_fields(
     h_sq
 }
 
-/// Bundled current-point state for one objective-only Armijo backtracking line search.
-struct PlmLineSearchInput<'a> {
-    x: &'a [f32],
-    dir: &'a [f32],
+/// Initial state for an Armijo backtracking line search step with fused Trial #0.
+struct ArmijoTrialInit {
     obj: f64,
     dg: f64,
     initial_step: f64,
+    first_trial_norm_sq: f64,
+    dim: usize,
+    padded_dim: usize,
 }
 
-/// Performs one objective-only Armijo backtracking line search along descent direction `dir`,
-/// running zero backward passes on rejected steps and returning `(next_obj, next_g_norm_sq)`
-/// directly from cached `res_buf` residuals on the accepted step (`INV-PLMDCA-SIMD-TILE-SCRATCH-2`).
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "Armijo trial step updates AVX2 f32 parameter vector while objective and Armijo test stay in f64"
-)]
+/// Evaluates objective-only Armijo backtracking line search using fused Trial #0 already computed
+/// in `scratch.x_next` and dir-free midpoint halving `x_next = 0.5 * (x + x_next)` on rejected
+/// trials `1..12`, returning `(next_obj, next_g_norm_sq)`.
 fn plm_armijo_line_search<const W: usize>(
     ctx: &PlmSiteEvalCtx<'_>,
-    input: &PlmLineSearchInput<'_>,
+    init: &ArmijoTrialInit,
     scratch: &mut PlmWorkerScratch,
-    dim: usize,
 ) -> Option<(f64, f64)> {
-    let mut step = input.initial_step;
-    for _trial in 0..12 {
-        let step_f32 = step as f32;
-        let mut h_sq = 0.0f64;
-        for c in 0..W {
-            let v = step_f32.mul_add(input.dir[c], input.x[c]);
-            scratch.x_next[c] = v;
-            h_sq += f64::from(v) * f64::from(v);
-        }
-        let j_sq = trial_step_and_norm_sq_f32(
-            &mut scratch.x_next[W..dim],
-            &input.x[W..dim],
-            &input.dir[W..dim],
-            step_f32,
-        );
+    let mut step = init.initial_step;
+    for trial in 0..12 {
+        let (h_sq, j_sq) = if trial == 0 {
+            let mut h_s = 0.0f64;
+            for c in 0..W {
+                let v = f64::from(scratch.x_next[c]);
+                h_s += v * v;
+            }
+            if !h_s.is_finite() || !init.first_trial_norm_sq.is_finite() {
+                return None;
+            }
+            (h_s, (init.first_trial_norm_sq - h_s).max(0.0))
+        } else {
+            let mut h_s = 0.0f64;
+            for c in 0..W {
+                let v = 0.5f32.mul_add(scratch.x_next[c], 0.5 * scratch.x[c]);
+                scratch.x_next[c] = v;
+                h_s += f64::from(v) * f64::from(v);
+            }
+            let j_s = halve_trial_step_and_norm_sq_f32(
+                &mut scratch.x_next[W..init.padded_dim],
+                &scratch.x[W..init.padded_dim],
+            );
+            if !h_s.is_finite() || !j_s.is_finite() {
+                return None;
+            }
+            (h_s, j_s)
+        };
         let reg_penalty = ctx.lambda_h * h_sq + ctx.lambda_j * j_sq;
         if let Some(cand_obj) = eval_plm_site_obj_and_residuals::<W>(
             ctx,
@@ -3679,14 +4286,15 @@ fn plm_armijo_line_search<const W: usize>(
             reg_penalty,
             &mut scratch.res_buf,
             &mut scratch.g_h,
-        ) && cand_obj <= input.obj + 1e-4 * step * input.dg
+        ) && cand_obj <= init.obj + 1e-4 * step * init.dg
         {
             let g_norm_sq = plm_site_backward_from_residuals::<W>(
                 ctx,
-                &scratch.x_next[..dim],
+                &scratch.x_next[..init.dim],
                 &scratch.res_buf,
                 &scratch.g_h,
-                &mut scratch.g_next[..dim],
+                init.dim,
+                &mut scratch.g_next[..init.padded_dim],
             );
             return Some((cand_obj, g_norm_sq));
         }
@@ -3695,52 +4303,82 @@ fn plm_armijo_line_search<const W: usize>(
     None
 }
 
-/// Computes L-BFGS two-loop descent direction `scratch.dir[..dim]` (falling back to steepest
-/// descent when curvature breaks down) and returns `(dg, initial_step)`.
-fn lbfgs_prepare_descent_step(
-    history: &mut FlatLbfgsRing,
+/// Computes fused Trial #0 `scratch.x_next[..padded_dim] = x + initial_step * dir` in one
+/// L1-tiled 16-wide AVX2 pass without writing a persistent `dir` vector, returning
+/// `(dg, initial_step, first_trial_norm_sq)`.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Initial step size fits cleanly in f32 for fused Trial #0 computation"
+)]
+fn lbfgs_prepare_descent_and_trial0(
+    history: &mut CompactLbfgsHistory,
     scratch: &mut PlmWorkerScratch,
-    dim: usize,
+    n_tiles: usize,
     g_norm_sq: f64,
-) -> Option<(f64, f64)> {
-    let mut dg = history.compute_direction_and_dg(
-        &scratch.grad[..dim],
-        &scratch.s_hist,
-        &scratch.y_hist,
-        &scratch.rho_hist,
-        &scratch.gamma_hist,
-        &mut scratch.dir[..dim],
-    );
-    if !dg.is_finite() || dg >= 0.0 {
-        history.clear();
-        for (d, &g) in scratch.dir[..dim]
-            .iter_mut()
-            .zip(scratch.grad[..dim].iter())
-        {
-            *d = -g;
-        }
-        dg = -g_norm_sq;
-        if !dg.is_finite() || dg >= 0.0 {
-            return None;
+) -> Option<(f64, f64, f64)> {
+    if let Some(coeffs) = history.compute_direction_coeffs(g_norm_sq) {
+        let norm_sq = CompactLbfgsHistory::compute_first_trial(&coeffs, scratch, n_tiles, 1.0);
+        if norm_sq.is_finite() {
+            return Some((coeffs.dg, 1.0, norm_sq));
         }
     }
-    let initial_step = if history.len == 0 {
-        let d_norm = g_norm_sq.sqrt();
-        if d_norm > 1.0 { 1.0 / d_norm } else { 1.0 }
-    } else {
-        1.0
-    };
-    Some((dg, initial_step))
+
+    history.clear();
+    let dg = -g_norm_sq;
+    if !dg.is_finite() || dg >= 0.0 {
+        return None;
+    }
+    let d_norm = g_norm_sq.sqrt();
+    let initial_step = if d_norm > 1.0 { 1.0 / d_norm } else { 1.0 };
+    let neg_step = -(initial_step as f32);
+    let padded_dim = n_tiles * PLM_LBFGS_TILE;
+    let mut norm_sq = 0.0f64;
+    let g_blocks = scratch.grad[..padded_dim].as_chunks::<PLM_LBFGS_TILE>().0;
+    let x_blocks = scratch.x[..padded_dim].as_chunks::<PLM_LBFGS_TILE>().0;
+    let xn_blocks = scratch.x_next[..padded_dim]
+        .as_chunks_mut::<PLM_LBFGS_TILE>()
+        .0;
+    for ((gb, xb), xnb) in g_blocks
+        .iter()
+        .zip(x_blocks.iter())
+        .zip(xn_blocks.iter_mut())
+    {
+        let mut s0 = [0.0f32; 8];
+        let mut s1 = [0.0f32; 8];
+        for ((gc, xc), xnc) in gb
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .zip(xb.as_chunks::<16>().0.iter())
+            .zip(xnb.as_chunks_mut::<16>().0.iter_mut())
+        {
+            for i in 0..8 {
+                let v0 = neg_step.mul_add(gc[i], xc[i]);
+                let v1 = neg_step.mul_add(gc[8 + i], xc[8 + i]);
+                xnc[i] = v0;
+                xnc[8 + i] = v1;
+                s0[i] = v0.mul_add(v0, s0[i]);
+                s1[i] = v1.mul_add(v1, s1[i]);
+            }
+        }
+        for i in 0..8 {
+            norm_sq += f64::from(s0[i]) + f64::from(s1[i]);
+        }
+    }
+    norm_sq.is_finite().then_some((dg, initial_step, norm_sq))
 }
 
-/// Solves one independent site `i` subproblem at compile-time padded stride `W in {4, 8, 16, 24}`
-/// reusing `scratch` (`0` per-site L-BFGS heap allocations).
+/// Solves one independent site `i` subproblem at compile-time stride `W in {4, 8, 12, 16, 20, 24}`
+/// reusing `scratch` with 2-pass block-quantized `i16` L1-tiled Byrd–Nocedal–Schnabel L-BFGS
+/// (`INV-PLMDCA-COMPACT-LBFGS-3`).
 fn lbfgs_solve_plm_site_width<const W: usize>(
     ctx: &PlmSiteEvalCtx<'_>,
     scratch: &mut PlmWorkerScratch,
 ) -> Option<SitePlmSolution> {
     let dim = (1 + ctx.table.total_feats) * W;
-    scratch.x[..dim].fill(0.0);
+    let n_tiles = dim.div_ceil(PLM_LBFGS_TILE);
+    let padded_dim = n_tiles * PLM_LBFGS_TILE;
+    scratch.x[..padded_dim].fill(0.0);
     let h0_sq = init_plm_site_fields(
         ctx.table,
         ctx.raw_weights,
@@ -3761,7 +4399,8 @@ fn lbfgs_solve_plm_site_width<const W: usize>(
         &scratch.x[..dim],
         &scratch.res_buf,
         &scratch.g_h,
-        &mut scratch.grad[..dim],
+        dim,
+        &mut scratch.grad[..padded_dim],
     );
 
     let g0_norm = g_norm_sq.sqrt();
@@ -3775,48 +4414,30 @@ fn lbfgs_solve_plm_site_width<const W: usize>(
         ));
     }
 
-    let mut history = FlatLbfgsRing::new(dim);
+    let mut history = CompactLbfgsHistory::new();
     for _iter in 0..PLMDCA_MAX_LBFGS_ITERS {
-        let Some((dg, initial_step)) =
-            lbfgs_prepare_descent_step(&mut history, scratch, dim, g_norm_sq)
+        let Some((dg, initial_step, first_norm_sq)) =
+            lbfgs_prepare_descent_and_trial0(&mut history, scratch, n_tiles, g_norm_sq)
         else {
             break;
         };
-        let x_cur = core::mem::take(&mut scratch.x);
-        let dir_cur = core::mem::take(&mut scratch.dir);
-        let next_step = plm_armijo_line_search::<W>(
-            ctx,
-            &PlmLineSearchInput {
-                x: &x_cur[..dim],
-                dir: &dir_cur[..dim],
-                obj,
-                dg,
-                initial_step,
-            },
-            scratch,
+        let armijo_init = ArmijoTrialInit {
+            obj,
+            dg,
+            initial_step,
+            first_trial_norm_sq: first_norm_sq,
             dim,
-        );
-        scratch.x = x_cur;
-        scratch.dir = dir_cur;
-        let Some((next_obj, next_g_norm_sq)) = next_step else {
+            padded_dim,
+        };
+        let Some((next_obj, next_g_norm_sq)) =
+            plm_armijo_line_search::<W>(ctx, &armijo_init, scratch)
+        else {
             break;
         };
 
-        let x_cur = core::mem::take(&mut scratch.x);
-        let x_nxt = core::mem::take(&mut scratch.x_next);
-        let g_cur = core::mem::take(&mut scratch.grad);
-        let g_nxt = core::mem::take(&mut scratch.g_next);
-        history.push_pair(
-            &x_cur[..dim],
-            &x_nxt[..dim],
-            &g_cur[..dim],
-            &g_nxt[..dim],
-            scratch,
-        );
-        scratch.x = x_nxt;
-        scratch.x_next = x_cur;
-        scratch.grad = g_nxt;
-        scratch.g_next = g_cur;
+        history.push_pair_and_update_gram(n_tiles, scratch);
+        core::mem::swap(&mut scratch.x, &mut scratch.x_next);
+        core::mem::swap(&mut scratch.grad, &mut scratch.g_next);
         obj = next_obj;
         g_norm_sq = next_g_norm_sq;
 
@@ -3837,7 +4458,7 @@ fn lbfgs_solve_plm_site_width<const W: usize>(
     ))
 }
 
-/// Dispatches site `i` to the exact compile-time padded SIMD width `W in {4, 8, 16, 24}`
+/// Dispatches site `i` to the exact compile-time SIMD width `W in {4, 8, 12, 16, 20, 24}`
 /// reusing the worker's `PlmWorkerScratch`.
 fn lbfgs_solve_plm_site(
     table: &PlmFeatureTable,
@@ -3874,7 +4495,9 @@ fn lbfgs_solve_plm_site(
     match padded_plm_width(c_i) {
         4 => lbfgs_solve_plm_site_width::<4>(&ctx, scratch),
         8 => lbfgs_solve_plm_site_width::<8>(&ctx, scratch),
+        12 => lbfgs_solve_plm_site_width::<12>(&ctx, scratch),
         16 => lbfgs_solve_plm_site_width::<16>(&ctx, scratch),
+        20 => lbfgs_solve_plm_site_width::<20>(&ctx, scratch),
         _ => lbfgs_solve_plm_site_width::<24>(&ctx, scratch),
     }
 }
@@ -4263,15 +4886,104 @@ fn project_and_pack_plm_pair(
     ))
 }
 
+/// Refines the shared unobserved canonical amino-acid local field in each active column using
+/// Henikoff & Henikoff (1996) BLOSUM62-Dirichlet conditional probabilities (`INV-POTTS-FIDELITY-5`).
+///
+/// Preserves:
+/// - Exact 21-state zero-sum gauge (`sum_{a=0..20} h_u(a) == 0`) via zero-mean centering strictly
+///   over the unobserved canonical AA set `U_u`.
+/// - Zero perturbation to observed amino-acid fields, gap field `20`, couplings `J_uv`, and `F_ij^APC`.
+/// - WT/dominant-residue dominance via bounded safety factor `s_u in [0, 1]`.
+/// - Clean no-op abstention when zero canonical AAs are observed, `|U_u| < 2`, or `q_u` is uniform.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Unobserved canonical amino acid count <= 20 fits losslessly in f64"
+)]
+fn apply_blosum62_unobserved_field_prior(
+    msa: &WeightedUniqueActiveMsa,
+    k: usize,
+    fields_21: &mut [[f64; POTTS_ALPHABET_Q]],
+) {
+    for (u, col_h) in fields_21.iter_mut().enumerate().take(k) {
+        let mut col_w = [0.0f64; POTTS_NON_GAP_STATES];
+        for (r, &w_r) in msa.raw_weights.iter().enumerate().take(msa.m_unique) {
+            let s = usize::from(msa.unique_rows[r * k + u]);
+            if s < POTTS_NON_GAP_STATES {
+                col_w[s] += w_r;
+            }
+        }
+        let w_sum: f64 = col_w.iter().copied().sum();
+        let obs_count = col_w.iter().filter(|&&w| w > 0.0).count();
+        let unobs_count = POTTS_NON_GAP_STATES - obs_count;
+        if !w_sum.is_finite() || w_sum <= 0.0 || obs_count == 0 || unobs_count < 2 {
+            continue;
+        }
+
+        let inv_w = 1.0 / w_sum;
+        let mut q_u = [0.0f64; POTTS_NON_GAP_STATES];
+        for (b, &cw) in col_w.iter().enumerate() {
+            if cw > 0.0 {
+                let fb = cw * inv_w;
+                let row = &BLOSUM62_CONDITIONAL_PROBS[b];
+                for (dst, &p_ab) in q_u.iter_mut().zip(row.iter()) {
+                    *dst += fb * f64::from(p_ab);
+                }
+            }
+        }
+
+        let mut ln_q = [0.0f64; POTTS_NON_GAP_STATES];
+        let mut sum_ln_q = 0.0f64;
+        let mut h_max_obs = f64::NEG_INFINITY;
+        let mut h_unobs = 0.0f64;
+        let mut saw_unobs = false;
+        for a in 0..POTTS_NON_GAP_STATES {
+            if col_w[a] > 0.0 {
+                h_max_obs = h_max_obs.max(col_h[a]);
+            } else {
+                let lq = q_u[a].max(1e-12).ln();
+                ln_q[a] = lq;
+                sum_ln_q += lq;
+                if !saw_unobs {
+                    h_unobs = col_h[a];
+                    saw_unobs = true;
+                }
+            }
+        }
+        let mean_ln_q = sum_ln_q / (unobs_count as f64);
+        let mut delta = [0.0f64; POTTS_NON_GAP_STATES];
+        let mut max_delta = 0.0f64;
+        for a in 0..POTTS_NON_GAP_STATES {
+            if col_w[a] <= 0.0 {
+                let d = ln_q[a] - mean_ln_q;
+                delta[a] = d;
+                if d > max_delta {
+                    max_delta = d;
+                }
+            }
+        }
+        if !max_delta.is_finite() || max_delta <= 1e-12 || !h_max_obs.is_finite() {
+            continue;
+        }
+        let margin = (h_max_obs - h_unobs).max(0.0);
+        let s_u = (0.5 * margin / max_delta).min(1.0);
+        for a in 0..POTTS_NON_GAP_STATES {
+            if col_w[a] <= 0.0 {
+                col_h[a] += s_u * delta[a];
+            }
+        }
+    }
+}
+
 /// Symmetrizes asymmetric `plmDCA` site solutions (`J_bar_uv = 0.5 * (J_uv^(u) + J_vu^(v)^T)`),
-/// projects onto the exact 21-state zero-sum gauge (`J_uv^ZS21`, `h_u^ZS21`),
-/// computes Ekeberg (2013) 20x20 non-gap Frobenius contact norms, and packs into flat 1D CSR
-/// [`PottsCouplingStorage::CompactUpperCsr`].
+/// projects onto the exact 21-state zero-sum gauge (`J_uv^ZS21`, `h_u^ZS21`), applies the
+/// BLOSUM62-Dirichlet unobserved-state local-field prior, computes Ekeberg (2013) 20x20 non-gap
+/// Frobenius contact norms, and packs into flat 1D CSR [`PottsCouplingStorage::CompactUpperCsr`].
 #[expect(
     clippy::cast_possible_truncation,
     reason = "CSR offsets <= 32640 * 441 = 14.4M fit cleanly in u32"
 )]
 fn symmetrize_and_gauge_plm_solution(
+    msa: &WeightedUniqueActiveMsa,
     table: &PlmFeatureTable,
     site_sols: &[SitePlmSolution],
 ) -> Option<RawPottsSolution> {
@@ -4316,16 +5028,21 @@ fn symmetrize_and_gauge_plm_solution(
         }
     }
 
+    for col_h in &mut fields_21 {
+        let mean_21 = col_h.iter().copied().sum::<f64>() * inv_q;
+        for slot in col_h.iter_mut() {
+            *slot -= mean_21;
+        }
+    }
+    apply_blosum62_unobserved_field_prior(msa, k, &mut fields_21);
+
     let mut fields_zs = Vec::with_capacity(k);
     let mut fields_gap_zs = Vec::with_capacity(k);
     for col_h in &fields_21 {
-        let mean_21 = col_h.iter().copied().sum::<f64>() * inv_q;
         let mut h20 = [0.0f64; POTTS_NON_GAP_STATES];
-        for (a, slot) in h20.iter_mut().enumerate().take(POTTS_NON_GAP_STATES) {
-            *slot = col_h[a] - mean_21;
-        }
+        h20.copy_from_slice(&col_h[..POTTS_NON_GAP_STATES]);
         fields_zs.push(h20);
-        fields_gap_zs.push(col_h[POTTS_NON_GAP_STATES] - mean_21);
+        fields_gap_zs.push(col_h[POTTS_NON_GAP_STATES]);
     }
 
     Some(RawPottsSolution {
@@ -4341,19 +5058,39 @@ fn symmetrize_and_gauge_plm_solution(
     })
 }
 
-/// Solves a canonical 21-state asymmetric `L2`-regularized pseudolikelihood Potts model
-/// (`plmDCA`, Ekeberg et al. 2013 *PRE* 87:012707; Hopf et al. 2017 *Nat. Biotechnol.* 35:128)
-/// with `lambda_h = 0.01` and `lambda_J = 0.01 * (K - 1)`.
+/// Computes `M_eff`-aware `L2` coupling regularization weight (`INV-POTTS-FIDELITY-5`,
+/// Negahban et al. 2012; Hopf et al. 2017):
+/// `lambda_J = 0.10 * (K - 1) * clamp(sqrt(M_eff / 200.0), 0.5, 2.5)`.
+#[inline]
 #[expect(
     clippy::cast_precision_loss,
     reason = "Active column count K <= 256 fits losslessly in f64"
 )]
+pub(super) fn plmdca_neff_scaled_lambda_j(k: usize, m_eff_active: f64) -> f64 {
+    let base = PLMDCA_LAMBDA_J_PER_COL * ((k.saturating_sub(1)) as f64);
+    let depth_scale = if m_eff_active.is_finite() && m_eff_active > 0.0 {
+        (m_eff_active / f64::from(EPISTATIC_NEFF_SHRINKAGE_HALF_SAT))
+            .sqrt()
+            .clamp(
+                PLMDCA_LAMBDA_J_NEFF_SCALE_MIN,
+                PLMDCA_LAMBDA_J_NEFF_SCALE_MAX,
+            )
+    } else {
+        1.0
+    };
+    base * depth_scale
+}
+
+/// Solves a canonical 21-state asymmetric `L2`-regularized pseudolikelihood Potts model
+/// (`plmDCA`, Ekeberg et al. 2013 *PRE* 87:012707; Hopf et al. 2017 *Nat. Biotechnol.* 35:128)
+/// with `lambda_h = 0.01` and `M_eff`-aware `lambda_J = 0.10 * (K - 1) * clamp(sqrt(M_eff / 200), 0.5, 2.5)`.
 fn solve_asymmetric_plmdca(msa: &WeightedUniqueActiveMsa, k: usize) -> Option<RawPottsSolution> {
     let table = PlmFeatureTable::build(msa, k)?;
     let lambda_h = PLMDCA_LAMBDA_H;
-    let lambda_j = PLMDCA_LAMBDA_J_PER_COL * ((k.saturating_sub(1)) as f64);
+    let m_eff_active: f64 = msa.raw_weights.iter().copied().sum();
+    let lambda_j = plmdca_neff_scaled_lambda_j(k, m_eff_active);
     let site_sols = solve_plm_sites_bounded_parallel(&table, &msa.raw_weights, lambda_h, lambda_j)?;
-    symmetrize_and_gauge_plm_solution(&table, &site_sols)
+    symmetrize_and_gauge_plm_solution(msa, &table, &site_sols)
 }
 
 /// Applies Dunn et al. (2008) APC correction to Frobenius norms (with `K == 2` guard) and packs
@@ -5534,5 +6271,324 @@ mod potts_unit_tests {
             solve_asymmetric_plmdca(&msa, k).is_none(),
             "solve_asymmetric_plmdca must fail closed cleanly on oversized unique-row MSAs"
         );
+    }
+
+    #[test]
+    fn test_plmdca_blosum62_unobserved_prior_ranking_zero_sum_dominance_and_100pct_gap_col() {
+        // Col 0: strongly conserved Leu/Ile (`L` and `I` observed; `V, M, F, P, D` unobserved).
+        // Col 1 & 2: polymorphic co-evolving sites.
+        // Col 3: 100%-gap explicit active column (verifies clean no-op abstention with zero NaN).
+        let n_rows = 160usize;
+        let c_len = 4usize;
+        let mut flat = vec![0u8; n_rows * c_len];
+        for r in 0..n_rows {
+            let row = &mut flat[r * c_len..(r + 1) * c_len];
+            row[0] = if r % 10 == 0 {
+                Residue::I.as_u8()
+            } else {
+                Residue::L.as_u8()
+            };
+            let pair_aa = u8::try_from(r % 4).expect("fits u8");
+            row[1] = pair_aa;
+            row[2] = if r % 8 == 0 {
+                (pair_aa + 1) % 4
+            } else {
+                pair_aa
+            };
+            row[3] = FLAT_MSA_GAP_BYTE;
+        }
+
+        let explicit_cols = [0u16, 1, 2, 3];
+        let model = solve_potts_from_active_cols_flat_msa(
+            &flat,
+            n_rows,
+            c_len,
+            160.0,
+            &explicit_cols,
+            PottsSolverConfig::default(),
+        )
+        .model
+        .expect("plmDCA solved with explicit 100%-gap col");
+
+        // 1. Exact 21-state zero-sum gauge across all columns including 100%-gap col 3
+        for u in 0..c_len {
+            let h21_sum: f32 =
+                model.fields_zs()[u].iter().copied().sum::<f32>() + model.field_gap_zs(u);
+            assert!(
+                h21_sum.abs() < 1e-4,
+                "21-state zero-sum violated at col {u}: {h21_sum}"
+            );
+            assert!(model.fields_zs()[u].iter().all(|v| v.is_finite()));
+        }
+
+        // 2. Unobserved biochemically conservative substitutions at Leu/Ile col 0 MUST outrank
+        // radical substitutions (breaking the flat unobserved tie!), while staying below dominant L.
+        let h_l = model.fields_zs()[0][Residue::L.as_usize()];
+        let h_v = model.fields_zs()[0][Residue::V.as_usize()];
+        let h_m = model.fields_zs()[0][Residue::M.as_usize()];
+        let h_p = model.fields_zs()[0][Residue::P.as_usize()];
+        let h_d = model.fields_zs()[0][Residue::D.as_usize()];
+        assert!(
+            h_v > h_p + 0.5 && h_m > h_d + 0.5,
+            "Unobserved conservative V/M must rank strictly above radical P/D at Leu/Ile site: h_v={h_v}, h_m={h_m}, h_p={h_p}, h_d={h_d}"
+        );
+        assert!(
+            h_l > h_v && h_l > h_m,
+            "Dominant observed Leu ({h_l}) must remain strictly above unobserved V ({h_v}) / M ({h_m})"
+        );
+    }
+
+    #[test]
+    fn test_plmdca_neff_scaled_lambda_j_monotonic_and_bounded() {
+        let k = 100usize;
+        let l_ref = plmdca_neff_scaled_lambda_j(k, 200.0);
+        assert!((l_ref - PLMDCA_LAMBDA_J_PER_COL * 99.0).abs() < 1e-12);
+
+        let l_low = plmdca_neff_scaled_lambda_j(k, 64.0);
+        let l_mid = plmdca_neff_scaled_lambda_j(k, 200.0);
+        let l_hi = plmdca_neff_scaled_lambda_j(k, 800.0);
+        assert!(l_low < l_mid && l_mid < l_hi);
+        // Per-sequence effective shrinkage lambda_J / M_eff must strictly decrease with depth
+        assert!((l_low / 64.0) > (l_mid / 200.0) && (l_mid / 200.0) > (l_hi / 800.0));
+        // Floor/ceiling clamps and non-finite fail-closed behavior
+        assert!((plmdca_neff_scaled_lambda_j(k, 1.0) - 0.5 * l_ref).abs() < 1e-12);
+        assert!((plmdca_neff_scaled_lambda_j(k, 1_000_000.0) - 2.5 * l_ref).abs() < 1e-12);
+        assert!((plmdca_neff_scaled_lambda_j(k, f64::NAN) - l_ref).abs() < 1e-12);
+    }
+
+    fn reference_nocedal_twoloop_dir(
+        grad: &[f32],
+        ref_s: &[Vec<f64>],
+        ref_y: &[Vec<f64>],
+    ) -> Vec<f64> {
+        let dim = grad.len();
+        let m = ref_s.len();
+        let mut q: Vec<f64> = grad.iter().map(|&g| -f64::from(g)).collect();
+        let mut alpha = vec![0.0f64; m];
+        let mut rho = vec![0.0f64; m];
+        for p in (0..m).rev() {
+            let sy: f64 = ref_s[p].iter().zip(&ref_y[p]).map(|(a, b)| a * b).sum();
+            rho[p] = 1.0 / sy;
+            let sq: f64 = ref_s[p].iter().zip(&q).map(|(a, b)| a * b).sum();
+            alpha[p] = rho[p] * sq;
+            for i in 0..dim {
+                q[i] -= alpha[p] * ref_y[p][i];
+            }
+        }
+        let sy_last: f64 = ref_s[m - 1]
+            .iter()
+            .zip(&ref_y[m - 1])
+            .map(|(a, b)| a * b)
+            .sum();
+        let yy_last: f64 = ref_y[m - 1].iter().map(|a| a * a).sum();
+        let gamma = sy_last / yy_last;
+        for v in &mut q {
+            *v *= gamma;
+        }
+        for p in 0..m {
+            let yr: f64 = ref_y[p].iter().zip(&q).map(|(a, b)| a * b).sum();
+            let beta = rho[p] * yr;
+            let coeff = alpha[p] - beta;
+            for i in 0..dim {
+                q[i] += coeff * ref_s[p][i];
+            }
+        }
+        q
+    }
+
+    #[test]
+    fn test_fast_exp_f64_nonpos_matches_libm_within_1e12() {
+        let mut max_rel_err = 0.0f64;
+        let mut idx = 0usize;
+        while idx <= 708_000 {
+            let u = [
+                -f64::from(u32::try_from(idx).unwrap_or(0)) * 1e-3,
+                -f64::from(u32::try_from((idx + 17).min(708_000)).unwrap_or(0)) * 1e-3,
+                -f64::from(u32::try_from((idx + 53).min(708_000)).unwrap_or(0)) * 1e-3,
+                -f64::from(u32::try_from((idx + 101).min(708_000)).unwrap_or(0)) * 1e-3,
+            ];
+            let got = fast_exp_f64_nonpos_4(u);
+            for lane in 0..4 {
+                let expected = u[lane].exp();
+                let rel = (got[lane] - expected).abs() / expected;
+                max_rel_err = max_rel_err.max(rel);
+            }
+            idx += 137;
+        }
+        assert!(
+            max_rel_err < 1e-12,
+            "fast_exp_f64_nonpos_4 max relative error {max_rel_err:.3e} exceeded 1e-12"
+        );
+        // Verify NaN propagates cleanly (never hidden as -708.0) while -Inf clamps cleanly
+        let edge = fast_exp_f64_nonpos_4([f64::NAN, 0.0, -1.0, f64::NEG_INFINITY]);
+        assert!(edge[0].is_nan(), "NaN lane must propagate as NaN");
+        assert!((edge[1] - 1.0).abs() < 1e-12);
+        assert!((edge[2] - (-1.0f64).exp()).abs() < 1e-12);
+        assert!(edge[3].is_finite() && edge[3] >= 0.0 && edge[3] < 1e-300);
+    }
+
+    #[test]
+    fn test_compact_lbfgs_nonfinite_coeffs_fallback_to_steepest_descent() {
+        let n_tiles = 1usize;
+        let padded_dim = PLM_LBFGS_TILE;
+        let mut scratch = PlmWorkerScratch {
+            x: vec![0.0f32; padded_dim],
+            x_next: vec![0.0f32; padded_dim],
+            grad: vec![0.5f32; padded_dim],
+            g_next: vec![0.0f32; padded_dim],
+            s_hist_q: vec![1i16; PLMDCA_LBFGS_HISTORY * padded_dim],
+            s_hist_scales: vec![1.0f32; PLMDCA_LBFGS_HISTORY * n_tiles],
+            y_hist_q: vec![1i16; PLMDCA_LBFGS_HISTORY * padded_dim],
+            y_hist_scales: vec![1.0f32; PLMDCA_LBFGS_HISTORY * n_tiles],
+            res_buf: Vec::new(),
+            g_h: [0.0f64; PLM_MAX_PADDED_WIDTH],
+        };
+        let g_norm_sq = norm_sq_f32(&scratch.grad);
+
+        // Case 1: f64 gamma exceeding f32::MAX overflows f32 cast -> must reject & reset to SD
+        let mut hist_overflow = CompactLbfgsHistory::new();
+        hist_overflow.len = 1;
+        hist_overflow.head = 1;
+        hist_overflow.rho[0] = 1.0;
+        hist_overflow.gamma[0] = 1e40; // > f32::MAX (~3.4e38)
+        hist_overflow.u_grad[0] = 1.0;
+        hist_overflow.v_grad[0] = 1.0;
+        hist_overflow.g_ss[0][0] = 1.0;
+        hist_overflow.g_sy[0][0] = 1.0;
+        hist_overflow.g_yy[0][0] = 1.0;
+        assert!(
+            hist_overflow.compute_direction_coeffs(g_norm_sq).is_none(),
+            "gamma > f32::MAX must fail closed in compute_direction_coeffs"
+        );
+        let (dg, step, norm_sq) =
+            lbfgs_prepare_descent_and_trial0(&mut hist_overflow, &mut scratch, n_tiles, g_norm_sq)
+                .expect("overflowing L-BFGS coeffs must fall back cleanly to steepest descent");
+        assert_eq!(hist_overflow.len, 0);
+        assert!(dg < 0.0 && step.is_finite() && norm_sq.is_finite());
+        assert!(scratch.x_next.iter().all(|v| v.is_finite()));
+
+        // Case 2: huge s_hist_scales causing norm_sq overflow in Trial #0 -> must fall back to SD
+        scratch.s_hist_scales[0] = 1e35;
+        let mut hist_scale_ovf = CompactLbfgsHistory::new();
+        hist_scale_ovf.len = 1;
+        hist_scale_ovf.head = 1;
+        hist_scale_ovf.rho[0] = 1.0;
+        hist_scale_ovf.gamma[0] = 1.0;
+        hist_scale_ovf.u_grad[0] = 1.0;
+        hist_scale_ovf.v_grad[0] = 1.0;
+        hist_scale_ovf.g_ss[0][0] = 1.0;
+        hist_scale_ovf.g_sy[0][0] = 1.0;
+        hist_scale_ovf.g_yy[0][0] = 1.0;
+        let (dg2, step2, norm_sq2) =
+            lbfgs_prepare_descent_and_trial0(&mut hist_scale_ovf, &mut scratch, n_tiles, g_norm_sq)
+                .expect("Trial #0 norm_sq overflow must fall back cleanly to steepest descent");
+        assert_eq!(hist_scale_ovf.len, 0);
+        assert!(dg2 < 0.0 && step2.is_finite() && norm_sq2.is_finite());
+        assert!(scratch.x_next.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Synthetic PRNG floats in [-1.0, 1.0] fit cleanly in f32"
+    )]
+    fn test_compact_lbfgs_matches_classic_twoloop_reference_and_handles_full_ring_reject() {
+        let dim = 313usize; // non-multiple of 16 and 256 to exercise zero-padded tile alignment
+        let n_tiles = dim.div_ceil(PLM_LBFGS_TILE);
+        let padded_dim = n_tiles * PLM_LBFGS_TILE;
+        let mut scratch = PlmWorkerScratch {
+            x: vec![0.0f32; padded_dim],
+            x_next: vec![0.0f32; padded_dim],
+            grad: vec![0.0f32; padded_dim],
+            g_next: vec![0.0f32; padded_dim],
+            s_hist_q: vec![0i16; PLMDCA_LBFGS_HISTORY * padded_dim],
+            s_hist_scales: vec![0.0f32; PLMDCA_LBFGS_HISTORY * n_tiles],
+            y_hist_q: vec![0i16; PLMDCA_LBFGS_HISTORY * padded_dim],
+            y_hist_scales: vec![0.0f32; PLMDCA_LBFGS_HISTORY * n_tiles],
+            res_buf: Vec::new(),
+            g_h: [0.0f64; PLM_MAX_PADDED_WIDTH],
+        };
+        let mut rng = SplitMix64(0x55AA_1234_9876_CAFE);
+        let mut hist = CompactLbfgsHistory::new();
+        let mut ref_s: Vec<Vec<f64>> = Vec::new();
+        let mut ref_y: Vec<Vec<f64>> = Vec::new();
+        let mut cur_dir = vec![0.0f32; dim];
+
+        for g in &mut scratch.grad[..dim] {
+            *g = (rng.next_f64() * 2.0 - 1.0) as f32;
+        }
+        for iter in 0..7usize {
+            let g_norm_sq = norm_sq_f32(&scratch.grad[..dim]);
+            let coeffs_opt = hist.compute_direction_coeffs(g_norm_sq);
+            if iter > 0 {
+                let coeffs = coeffs_opt.expect("positive definite L-BFGS coeffs");
+                let _ =
+                    CompactLbfgsHistory::compute_first_trial(&coeffs, &mut scratch, n_tiles, 1.0);
+                let expected = reference_nocedal_twoloop_dir(&scratch.grad[..dim], &ref_s, &ref_y);
+                let mut max_err = 0.0f64;
+                for i in 0..dim {
+                    let got_dir = scratch.x_next[i] - scratch.x[i];
+                    cur_dir[i] = got_dir;
+                    max_err = max_err.max((f64::from(got_dir) - expected[i]).abs());
+                }
+                assert!(
+                    max_err < 5e-4,
+                    "iter={iter}: compact q16 Gram L-BFGS diverged from classic two-loop by {max_err}"
+                );
+                assert!(
+                    scratch.x_next[dim..padded_dim].iter().all(|&v| v == 0.0),
+                    "Zero-padded L-BFGS tail lanes must remain strictly 0.0"
+                );
+                // Verify dir-free midpoint halving identity: `0.5 * (x + (x + d)) == x + 0.5 * d`
+                let _ = halve_trial_step_and_norm_sq_f32(&mut scratch.x_next, &scratch.x);
+                for (i, &d_i) in cur_dir.iter().enumerate() {
+                    let half_err = (scratch.x_next[i] - 0.5f32.mul_add(d_i, scratch.x[i])).abs();
+                    assert!(half_err < 1e-6, "midpoint halving error {half_err}");
+                }
+            } else {
+                for (d, &g) in cur_dir.iter_mut().zip(&scratch.grad[..dim]) {
+                    *d = -g;
+                }
+            }
+
+            let step = 0.25f32;
+            for (i, &d_i) in cur_dir.iter().enumerate() {
+                let ds = step * d_i;
+                let dy = 1.5 * ds + 0.05 * ((rng.next_f64() - 0.5) as f32);
+                scratch.x_next[i] = scratch.x[i] + ds;
+                scratch.g_next[i] = scratch.grad[i] + dy;
+            }
+            ref_s.push(cur_dir.iter().map(|&d| f64::from(step * d)).collect());
+            ref_y.push(
+                scratch.g_next[..dim]
+                    .iter()
+                    .zip(&scratch.grad[..dim])
+                    .map(|(&gn, &g)| f64::from(gn - g))
+                    .collect(),
+            );
+            if ref_s.len() > PLMDCA_LBFGS_HISTORY {
+                ref_s.remove(0);
+                ref_y.remove(0);
+            }
+            hist.push_pair_and_update_gram(n_tiles, &mut scratch);
+            core::mem::swap(&mut scratch.x, &mut scratch.x_next);
+            core::mem::swap(&mut scratch.grad, &mut scratch.g_next);
+        }
+
+        // Full-ring curvature rejection (`sy <= 0`) must evict only the oldest overwritten slot
+        assert_eq!(hist.len, PLMDCA_LBFGS_HISTORY);
+        for (i, &d_i) in cur_dir.iter().enumerate() {
+            scratch.x_next[i] = scratch.x[i] + 0.1 * d_i;
+            scratch.g_next[i] = scratch.grad[i] - d_i;
+        }
+        hist.push_pair_and_update_gram(n_tiles, &mut scratch);
+        core::mem::swap(&mut scratch.x, &mut scratch.x_next);
+        core::mem::swap(&mut scratch.grad, &mut scratch.g_next);
+        assert_eq!(hist.len, PLMDCA_LBFGS_HISTORY - 1);
+        let g_sq = norm_sq_f32(&scratch.grad[..dim]);
+        let post_reject = hist
+            .compute_direction_coeffs(g_sq)
+            .expect("surviving 4 pairs remain valid after full-ring reject");
+        assert!(post_reject.dg.is_finite() && post_reject.dg < 0.0);
     }
 }

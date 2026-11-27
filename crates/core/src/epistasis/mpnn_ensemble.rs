@@ -748,8 +748,10 @@ pub struct WtDeltaMpnnAblationScores {
 const _: () = assert!(core::mem::size_of::<WtDeltaMpnnAblationScores>() == 20);
 
 /// Recovers the exact table-level GEMME epistatic blend weight $w_{\text{epi}} \in [0.0, 0.50]$
-/// from a [`HoistedClusterEpistasisTable`] using quantile-matching sum conservation
-/// ($\sum \max(0, -\Delta E_{\text{epi}}) / (\sum \max(0, -\Delta E_{\text{indep}}) + \sum \max(0, -\Delta E_{\text{epi}}))$).
+/// from a [`HoistedClusterEpistasisTable`] using exact signed quantile-matching sum conservation
+/// ($\sum \Delta E_{\text{epi}} / (\sum \Delta E_{\text{indep}} + \sum \Delta E_{\text{epi}})$
+/// when both sums share non-zero sign, falling back to $\sum |\Delta E_{\text{epi}}| /
+/// (\sum |\Delta E_{\text{indep}}| + \sum |\Delta E_{\text{epi}}|)$ when signed sums cancel near zero).
 ///
 /// Returns `0.0` when `dms_delta_e_epistatic` is absent (`IndependentDirichlet`) or all-zero.
 #[must_use]
@@ -761,8 +763,10 @@ pub fn estimate_table_gemme_w_epi(table: &HoistedClusterEpistasisTable) -> f32 {
     if table.dms_delta_e_epistatic().is_empty() {
         return 0.0;
     }
-    let mut neg_indep = 0.0_f64;
-    let mut neg_epi = 0.0_f64;
+    let mut sum_indep = 0.0_f64;
+    let mut sum_epi = 0.0_f64;
+    let mut abs_indep = 0.0_f64;
+    let mut abs_epi = 0.0_f64;
     for (col_idx, &centroid_aa) in table.centroid_residues.iter().enumerate() {
         if canonical_aa_index(centroid_aa).is_none() {
             continue;
@@ -773,16 +777,32 @@ pub fn estimate_table_gemme_w_epi(table: &HoistedClusterEpistasisTable) -> f32 {
             }
             let (indep, epi) = table.site_delta_e_parts(col_idx, aa);
             if indep.is_finite() && epi.is_finite() {
-                neg_indep += f64::from((-indep).max(0.0));
-                neg_epi += f64::from((-epi).max(0.0));
+                let i64 = f64::from(indep);
+                let e64 = f64::from(epi);
+                sum_indep += i64;
+                sum_epi += e64;
+                abs_indep += i64.abs();
+                abs_epi += e64.abs();
             }
         }
     }
-    let denom = neg_indep + neg_epi;
-    if !denom.is_finite() || denom <= 1e-12 {
+    if abs_epi <= 1e-12 {
         return 0.0;
     }
-    ((neg_epi / denom) as f32).clamp(0.0, 0.50)
+    let signed_denom = sum_indep + sum_epi;
+    let ratio = if sum_indep * sum_epi > 0.0 && signed_denom.abs() > 1e-6 * (abs_indep + abs_epi) {
+        sum_epi / signed_denom
+    } else {
+        let abs_denom = abs_indep + abs_epi;
+        if !abs_denom.is_finite() || abs_denom <= 1e-12 {
+            return 0.0;
+        }
+        abs_epi / abs_denom
+    };
+    if !ratio.is_finite() {
+        return 0.0;
+    }
+    (ratio as f32).clamp(0.0, 0.50)
 }
 
 impl MpnnEnsembleScale {

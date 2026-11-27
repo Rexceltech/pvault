@@ -2365,7 +2365,7 @@ fn test_gemme_tjet_monotonicity_gapped_sibling_and_wt_identity() {
         for a in 0..20 {
             let sum = res.dms_delta_e_indep[c][a] + res.dms_delta_e_epistatic[c][a];
             assert!((res.dms_delta_e_combined[c][a] - sum).abs() < 1e-6);
-            assert!(res.dms_delta_e_epistatic[c][a] <= 0.0);
+            assert!(res.dms_delta_e_epistatic[c][a].is_finite());
             assert!(res.dms_delta_e_combined[c][a].is_finite());
         }
     }
@@ -5590,4 +5590,187 @@ fn crit06_estimate_table_gemme_w_epi_recovers_mixing_weight() {
         (est_w - 0.35).abs() < 1e-5,
         "Expected exact recovery w_epi=0.35, got {est_w}"
     );
+
+    // Verify signed GEMME landscape with positive consensus-reversion mutations also recovers w_epi
+    for c in 0..n_cols {
+        let wt_aa = gemme_table.centroid_residues[c];
+        for a in 0..20 {
+            if a == wt_aa.as_usize() {
+                continue;
+            }
+            let base = if a % 4 == 0 {
+                1.8
+            } else {
+                -2.4 - (a % 5) as f32 * 0.3
+            };
+            let indep_part = 0.70 * base;
+            let epi_part = 0.30 * base;
+            gemme_table.dms_delta_e[c][a] = indep_part + epi_part;
+            gemme_table.dms_delta_e_epistatic[c][a] = epi_part;
+        }
+    }
+    let est_signed = estimate_table_gemme_w_epi(&gemme_table);
+    assert!(
+        (est_signed - 0.30).abs() < 1e-5,
+        "Expected exact recovery w_epi=0.30 on signed GEMME landscape, got {est_signed}"
+    );
+}
+
+#[test]
+fn crit06_gemme_preserves_positive_tail_consensus_reversion_rank_resolution() {
+    // Query carries rare/sub-optimal residue `W` at cols 0 and 1 while homologs carry consensus
+    // `A` (in close homologs) and `V` (in distant homologs), producing positive `base_dms_delta_e`
+    // for consensus reversions alongside negative scores for deleterious substitutions.
+    let c_len = 24usize;
+    let mut centroid = vec![Residue::A; c_len];
+    centroid[0] = Residue::W;
+    centroid[1] = Residue::W;
+
+    let n_rows = 40usize;
+    let mut flat = vec![Residue::A.as_u8(); n_rows * c_len];
+    for r in 0..n_rows {
+        let row = &mut flat[r * c_len..(r + 1) * c_len];
+        // Close homologs (differ at 2 sites): consensus A at col 0 & 1
+        // Mid homologs (differ at 6 sites): V at col 0, A at col 1
+        // Distant homologs (differ at 12 sites): L at col 0, V at col 1
+        if r < 16 {
+            row[0] = Residue::A.as_u8();
+            row[1] = Residue::A.as_u8();
+            row[2 + (r % 4)] = Residue::G.as_u8();
+            row[6 + (r % 4)] = Residue::S.as_u8();
+        } else if r < 28 {
+            row[0] = Residue::V.as_u8();
+            row[1] = Residue::A.as_u8();
+            for (c, slot) in row.iter_mut().enumerate().take(8).skip(2) {
+                *slot = u8::try_from((c + r) % 6).expect("fits u8");
+            }
+        } else {
+            row[0] = Residue::L.as_u8();
+            row[1] = Residue::V.as_u8();
+            for (c, slot) in row.iter_mut().enumerate().take(14).skip(2) {
+                *slot = u8::try_from((c * 3 + r) % 8).expect("fits u8");
+            }
+        }
+    }
+
+    let base_dms = synthetic_dirichlet_for_flat_msa(&centroid, &flat, n_rows, 200.0);
+    // Confirm base_dms indeed has positive consensus reversions at col 0 (W->A, W->V)
+    assert!(base_dms[0][Residue::A.as_usize()] > 0.5);
+    assert!(base_dms[0][Residue::V.as_usize()] > 0.0);
+
+    let res = compute_gemme_epistasis_from_flat_msa(&centroid, &flat, n_rows, 200.0, &base_dms)
+        .expect("GEMME activates");
+
+    let epi_a = res.dms_delta_e_epistatic[0][Residue::A.as_usize()];
+    let epi_v = res.dms_delta_e_epistatic[0][Residue::V.as_usize()];
+    let epi_p = res.dms_delta_e_epistatic[0][Residue::P.as_usize()];
+    assert!(
+        epi_a > 0.0,
+        "Positive-tail consensus reversion W->A must retain strictly positive GEMME epistatic score (not clamped to 0.0), got {epi_a}"
+    );
+    assert!(
+        epi_a > epi_v && epi_v > epi_p,
+        "Signed GEMME epistatic scores must strictly preserve rank monotonicity across positive & negative tails: A={epi_a} > V={epi_v} > P={epi_p}"
+    );
+    // WT zero-point must remain strictly 0.0
+    assert_eq!(
+        res.dms_delta_e_epistatic[0][Residue::W.as_usize()].to_bits(),
+        0.0f32.to_bits()
+    );
+    assert_eq!(
+        res.dms_delta_e_combined[0][Residue::W.as_usize()].to_bits(),
+        0.0f32.to_bits()
+    );
+}
+
+#[test]
+fn potts_wt_context_calibrates_variance_matched_delta_j_scale_and_preserves_neff_monotonicity() {
+    let n_rows = 200usize;
+    let c_len = 8usize;
+    let mut flat = vec![0u8; n_rows * c_len];
+    for r in 0..n_rows {
+        let row = &mut flat[r * c_len..(r + 1) * c_len];
+        let pair_aa = if r % 2 == 0 {
+            Residue::A.as_u8()
+        } else {
+            Residue::C.as_u8()
+        };
+        row[0] = pair_aa;
+        row[1] = pair_aa;
+        for (c, slot) in row.iter_mut().enumerate().take(c_len).skip(2) {
+            *slot = u8::try_from((r + c * 3) % 6).expect("fits u8");
+        }
+    }
+    let centroid = vec![Residue::A; c_len];
+    let dms = synthetic_dirichlet_for_flat_msa(&centroid, &flat, n_rows, 200.0);
+    let mut col_masks = vec![[SampledRowBitmask::default(); 21]; c_len];
+    for r in 0..n_rows {
+        for c in 0..c_len {
+            let aa = usize::from(flat[r * c_len + c]);
+            col_masks[c][aa].set(r);
+            col_masks[c][NON_GAP_BITMASK_SLOT].set(r);
+        }
+    }
+    let report = ColumnEpistasisReport {
+        cluster_id: ClusterId::new(155).expect("nonzero"),
+        evaluated_seqs: u32::try_from(n_rows).expect("rows fit u32"),
+        active_columns: 8,
+        coordinate_frame: crate::epistasis::EpistasisCoordinateFrame::Centroid,
+        top_couplings: Vec::new(),
+    };
+    let base_table = HoistedClusterEpistasisTable::from_input(HoistedEpistasisBuildInput {
+        centroid_residues: centroid.clone(),
+        sampled_rows: u16::try_from(n_rows).expect("fits u16"),
+        effective_neff: 200.0,
+        col_residue_masks: col_masks,
+        dms_delta_e: dms,
+        ultraconserved_flags: vec![false; c_len],
+        dominant_residues: centroid.clone(),
+        epistasis_report: report,
+        apc_init: ApcMiInitMode::ComputeIfDeep,
+    });
+
+    // 1. Generative plmDCA calibrates a finite positive delta_j_scale in [0.1, 4.0], invariant to coupling_shrinkage
+    let t_lo = base_table
+        .clone()
+        .with_potts_from_flat_msa(&flat, n_rows, 8, PottsSolverConfig::default())
+        .with_effective_neff(80.0);
+    let t_hi = t_lo.clone().with_effective_neff(800.0);
+
+    let wt_lo = t_lo.prepare_wt_epistasis_context(&centroid);
+    let wt_hi = t_hi.prepare_wt_epistasis_context(&centroid);
+    let p_lo = wt_lo.prepare_potts_wt_context(&t_lo).expect("potts wt lo");
+    let p_hi = wt_hi.prepare_potts_wt_context(&t_hi).expect("potts wt hi");
+    assert!(
+        (POTTS_DELTA_J_SCALE_MIN..=POTTS_DELTA_J_SCALE_MAX).contains(&p_lo.delta_j_scale()),
+        "delta_j_scale out of bounds: {}",
+        p_lo.delta_j_scale()
+    );
+    assert!(
+        (p_lo.delta_j_scale() - p_hi.delta_j_scale()).abs() < 1e-6,
+        "delta_j_scale must be invariant to coupling_shrinkage w_J(Neff): lo={} vs hi={}",
+        p_lo.delta_j_scale(),
+        p_hi.delta_j_scale()
+    );
+    let muts = [(0usize, Residue::C), (1usize, Residue::C)];
+    let (_, dj_lo) = wt_lo.evaluate_wt_potts_delta_bits(&t_lo, &p_lo, &muts);
+    let (_, dj_hi) = wt_hi.evaluate_wt_potts_delta_bits(&t_hi, &p_hi, &muts);
+    assert!(
+        dj_hi.abs() > dj_lo.abs(),
+        "INV-MSA-POOL-QUALITY-1 monotonic depth shrinkage must hold: |dj(800)|={dj_hi} > |dj(80)|={dj_lo}"
+    );
+
+    // 2. ContactMfDca (ContactsOnly) fails closed to delta_j_scale == 1.0
+    let t_mf = base_table.with_potts_from_flat_msa(
+        &flat,
+        n_rows,
+        8,
+        PottsSolverConfig {
+            backend: PottsSolverBackend::ForceDualWoodbury,
+            ..PottsSolverConfig::default()
+        },
+    );
+    let wt_mf = t_mf.prepare_wt_epistasis_context(&centroid);
+    let p_mf = wt_mf.prepare_potts_wt_context(&t_mf).expect("mf wt");
+    assert_eq!(p_mf.delta_j_scale(), 1.0);
 }

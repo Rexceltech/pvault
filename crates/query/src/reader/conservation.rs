@@ -13,7 +13,6 @@ use pvault_core::types::{
 use pvault_storage::backend::VaultStorage;
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
-use std::collections::HashMap;
 
 /// Minimum observed non-gap residues required in a column before `ConstructViolation` is emitted.
 pub const MIN_VIOLATION_NON_GAP_COUNT: u32 = 5;
@@ -26,6 +25,15 @@ pub const NEFF_EKEBERG_IDENTITY_NUMERATOR: u32 = 4;
 pub const NEFF_EKEBERG_IDENTITY_DENOMINATOR: u32 = 5;
 
 /// Maximum strided MSA rows decoded in-pass for single-cluster Ekeberg (2013) `Neff` (`INV-S3A-5`).
+///
+/// Single-cluster conservation profiles (`conservation.rs`) cap strided sampling at `512` rows
+/// (`512 KiB` nominal L2 matrix budget via [`ekeberg_sample_cap_for_len`]), whereas pooled and
+/// hoisted epistasis tables (`epistasis.rs` / `epistasis_pool.rs`) sample up to
+/// `MAX_EPISTASIS_SAMPLED_ROWS = 1,024` rows (`1,024`-bit `SampledRowBitmask` ceiling; up to
+/// `2,048` rows internally during shallow multi-cluster pooling before 1,024-row stratification).
+/// Consequently, single-cluster `Neff` saturates smoothly at `<= 512` while hoisted/pooled `Neff`
+/// saturates at `<= 1,024` (or `<= 2,048` pre-stratification), which is well above both GEMME's
+/// `N_0 = 200` empirical-Bayes half-saturation depth and Potts's `MIN_POTTS_EFFECTIVE_NEFF = 64`.
 pub const NEFF_EKEBERG_MAX_SAMPLED_ROWS: usize = 512;
 
 /// Minimum strided row sample floor on very long centroids so small/medium clusters stay exact.
@@ -45,11 +53,30 @@ fn ekeberg_sample_cap_for_len(c_len: usize) -> usize {
         .clamp(NEFF_EKEBERG_MIN_SAMPLED_ROWS, NEFF_EKEBERG_MAX_SAMPLED_ROWS)
 }
 
+/// Unified output of Ekeberg et al. (2013) 80%-identity (`4/5`) symmetric non-gap Jaccard
+/// sequence reweighting (`INV-EKEBERG-UNIFIED-2`, `INV-S3A-5`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct EkebergWeightingResult {
+    /// Per-input-row inverse-neighbor weights (`w_s = 1 / m_s` for non-gap rows, `0.0` for all-gap rows).
+    pub weights: Vec<f32>,
+    /// Bit-exact `N!`-permutation-invariant effective depth `M_eff = sum(1 / m_s)` summed via
+    /// ascending-multiplicity histogram in `f64`.
+    pub neff: f32,
+}
+
 #[derive(Copy, Clone, Debug)]
 struct UniqueEkebergRow {
     row_offset: usize,
     non_gap_count: u32,
     multiplicity: u32,
+}
+
+const ALL_GAP_ROW_SENTINEL: u32 = u32::MAX;
+
+struct CoalescedEkebergMsa {
+    unique: Vec<UniqueEkebergRow>,
+    row_to_unique: Vec<u32>,
+    total_valid_rows: usize,
 }
 
 #[inline]
@@ -76,12 +103,19 @@ fn coalesce_unique_canonical_rows(
     flat_msa: &[u8],
     n_rows: usize,
     l_cols: usize,
-) -> (Vec<UniqueEkebergRow>, usize) {
+) -> CoalescedEkebergMsa {
     let mut unique: Vec<UniqueEkebergRow> = Vec::with_capacity(n_rows.min(64));
-    let mut buckets: HashMap<u64, Vec<usize>> = HashMap::with_capacity(n_rows.min(64));
+    let mut row_to_unique: Vec<u32> = vec![ALL_GAP_ROW_SENTINEL; n_rows];
+    // Flat open-addressed hash table + intrusive singly-linked chain over `unique` indices
+    // (zero jagged `Vec<Vec<_>>` heap allocations).
+    let bucket_count = n_rows.saturating_mul(2).max(16).next_power_of_two();
+    let bucket_mask = bucket_count - 1;
+    let mut bucket_heads: Vec<u32> = vec![ALL_GAP_ROW_SENTINEL; bucket_count];
+    let mut unique_hashes: Vec<u64> = Vec::with_capacity(n_rows.min(64));
+    let mut unique_next: Vec<u32> = Vec::with_capacity(n_rows.min(64));
     let mut total_valid_rows = 0usize;
 
-    for r in 0..n_rows {
+    for (r, row_slot) in row_to_unique.iter_mut().enumerate().take(n_rows) {
         let row_offset = r * l_cols;
         let row = &flat_msa[row_offset..row_offset + l_cols];
         let (hash, non_gap_count) = hash_canonical_row(row);
@@ -89,85 +123,47 @@ fn coalesce_unique_canonical_rows(
             continue;
         }
         total_valid_rows += 1;
-        let entry = buckets.entry(hash).or_default();
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "bucket_mask is power-of-two minus one (< 2^31); masking hash to usize index is lossless"
+        )]
+        let bucket = (hash as usize) & bucket_mask;
+        let mut cursor = bucket_heads[bucket];
         let mut matched_idx = None;
-        for &u_idx in entry.iter() {
+        while cursor != ALL_GAP_ROW_SENTINEL {
+            let u_idx = cursor as usize;
             let cand = unique[u_idx];
-            if cand.non_gap_count == non_gap_count
+            if unique_hashes[u_idx] == hash
+                && cand.non_gap_count == non_gap_count
                 && canonical_rows_equal(row, &flat_msa[cand.row_offset..cand.row_offset + l_cols])
             {
                 matched_idx = Some(u_idx);
                 break;
             }
+            cursor = unique_next[u_idx];
         }
         if let Some(u_idx) = matched_idx {
             unique[u_idx].multiplicity = unique[u_idx].multiplicity.saturating_add(1);
+            *row_slot = u32::try_from(u_idx).unwrap_or(ALL_GAP_ROW_SENTINEL);
         } else {
             let new_idx = unique.len();
+            let new_idx_u32 = u32::try_from(new_idx).unwrap_or(ALL_GAP_ROW_SENTINEL);
             unique.push(UniqueEkebergRow {
                 row_offset,
                 non_gap_count,
                 multiplicity: 1,
             });
-            entry.push(new_idx);
+            unique_hashes.push(hash);
+            unique_next.push(bucket_heads[bucket]);
+            bucket_heads[bucket] = new_idx_u32;
+            *row_slot = new_idx_u32;
         }
     }
-    (unique, total_valid_rows)
-}
-
-/// Exact early-exit test for symmetric non-gap Jaccard identity `matches / union >= 4/5` (`INV-S3A-5`).
-///
-/// Exact pruning proofs:
-/// - Reject: `U = M + D` and final `M <= u_min`, so `5*M >= 4*(M + D) <=> M >= 4*D`; hence
-///   `4 * D > u_min` makes reaching `>= 0.80` mathematically impossible.
-/// - Accept: `U = u_s + u_t - shared_both <= u_s + u_t - M_k`, so `5*M_k >= 4*(u_s + u_t - M_k)`
-///   `<=> 9*M_k >= 4*(u_s + u_t)` guarantees `5*M_final >= 4*U_final` regardless of remaining columns.
-#[inline]
-fn ekeberg_pair_ge_80pct(row_s: &[u8], row_t: &[u8], u_s: u32, u_t: u32) -> bool {
-    let u_min = u_s.min(u_t);
-    let accept_rhs = u_s
-        .saturating_add(u_t)
-        .saturating_mul(NEFF_EKEBERG_IDENTITY_NUMERATOR);
-    let mut matches = 0u32;
-    let mut disagreements = 0u32;
-    let (chunks_s, rem_s) = row_s.as_chunks::<8>();
-    let (chunks_t, rem_t) = row_t.as_chunks::<8>();
-
-    for (cs, ct) in chunks_s.iter().zip(chunks_t.iter()) {
-        for k in 0..8 {
-            let a = cs[k];
-            let b = ct[k];
-            let a_ok = a < EKEBERG_CANONICAL_AA_COUNT;
-            let b_ok = b < EKEBERG_CANONICAL_AA_COUNT;
-            if a_ok && b_ok && a == b {
-                matches += 1;
-            } else if a_ok || b_ok {
-                disagreements += 1;
-            }
-        }
-        if disagreements.saturating_mul(NEFF_EKEBERG_IDENTITY_NUMERATOR) > u_min {
-            return false;
-        }
-        if matches
-            .saturating_mul(NEFF_EKEBERG_IDENTITY_NUMERATOR + NEFF_EKEBERG_IDENTITY_DENOMINATOR)
-            >= accept_rhs
-        {
-            return true;
-        }
+    CoalescedEkebergMsa {
+        unique,
+        row_to_unique,
+        total_valid_rows,
     }
-    for (&a, &b) in rem_s.iter().zip(rem_t.iter()) {
-        let a_ok = a < EKEBERG_CANONICAL_AA_COUNT;
-        let b_ok = b < EKEBERG_CANONICAL_AA_COUNT;
-        if a_ok && b_ok && a == b {
-            matches += 1;
-        } else if a_ok || b_ok {
-            disagreements += 1;
-        }
-    }
-    let union = matches.saturating_add(disagreements);
-    union > 0
-        && matches.saturating_mul(NEFF_EKEBERG_IDENTITY_DENOMINATOR)
-            >= union.saturating_mul(NEFF_EKEBERG_IDENTITY_NUMERATOR)
 }
 
 fn compute_unique_row_neighbor_counts(
@@ -187,13 +183,13 @@ fn compute_unique_row_neighbor_counts(
             let u_t = row_v_meta.non_gap_count;
             let u_min = u_s.min(u_t);
             let u_max = u_s.max(u_t);
-            if u_min.saturating_mul(NEFF_EKEBERG_IDENTITY_DENOMINATOR)
-                < u_max.saturating_mul(NEFF_EKEBERG_IDENTITY_NUMERATOR)
+            if u64::from(u_min) * u64::from(NEFF_EKEBERG_IDENTITY_DENOMINATOR)
+                < u64::from(u_max) * u64::from(NEFF_EKEBERG_IDENTITY_NUMERATOR)
             {
                 continue;
             }
             let row_v = &flat_msa[row_v_meta.row_offset..row_v_meta.row_offset + l_cols];
-            if ekeberg_pair_ge_80pct(row_u, row_v, u_s, u_t) {
+            if pvault_core::simd::ekeberg_pair_ge_80pct(row_u, row_v, u_s, u_t) {
                 neighbors[u] = neighbors[u].saturating_add(row_v_meta.multiplicity);
                 neighbors[v] = neighbors[v].saturating_add(mult_u);
             }
@@ -228,28 +224,16 @@ fn compute_unique_row_neighbor_counts(
     }
 }
 
-/// Computes exact Ekeberg et al. (2013) *Physical Review E* 87(1), 012707 Eq. 5 effective
-/// sequence depth (`M_eff = sum(1 / m_s)`) at `80%` (`4/5`) symmetric non-gap Jaccard
-/// identity over a flat row-major `n_rows × l_cols` canonical AA matrix (`0..20` = canonical AA,
-/// `>= 20` = gap/non-canonical), with bit-exact `N!`-permutation invariance (`INV-S3A-5`).
-#[must_use]
 #[expect(
+    clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
-    reason = "Effective sequence count M_eff <= n_rows fits cleanly in finite f32"
+    reason = "Neighbor cardinalities m <= total_valid_rows fit losslessly in f64; M_eff <= n_rows fits cleanly in f32"
 )]
-pub fn compute_ekeberg_neff(flat_msa: &[u8], n_rows: usize, l_cols: usize) -> f32 {
-    if n_rows == 0 || l_cols == 0 || flat_msa.len() < n_rows.saturating_mul(l_cols) {
-        return 0.0;
-    }
-    let (unique, total_valid_rows) = coalesce_unique_canonical_rows(flat_msa, n_rows, l_cols);
-    if total_valid_rows == 0 {
-        return 0.0;
-    }
-    if unique.len() == 1 {
-        return 1.0;
-    }
-
-    let neighbors = compute_unique_row_neighbor_counts(flat_msa, l_cols, &unique);
+fn sum_neff_from_neighbor_histogram(
+    unique: &[UniqueEkebergRow],
+    neighbors: &[u32],
+    total_valid_rows: usize,
+) -> f32 {
     let mut count_by_m = vec![0u32; total_valid_rows + 1];
     for (row_meta, &m_u) in unique.iter().zip(neighbors.iter()) {
         let m_idx = usize::try_from(m_u)
@@ -261,16 +245,91 @@ pub fn compute_ekeberg_neff(flat_msa: &[u8], n_rows: usize, l_cols: usize) -> f3
     let mut m_eff = 0.0f64;
     for (m, &cnt) in count_by_m.iter().enumerate().skip(1) {
         if cnt > 0 {
-            #[expect(
-                clippy::cast_precision_loss,
-                reason = "Neighbor cardinality m <= n_rows fits losslessly in f64 mantissa"
-            )]
-            {
-                m_eff += f64::from(cnt) / (m as f64);
-            }
+            m_eff += f64::from(cnt) / (m as f64);
         }
     }
     m_eff as f32
+}
+
+/// Computes unified exact Ekeberg et al. (2013) *Physical Review E* 87(1), 012707 `80%` (`4/5`)
+/// symmetric non-gap Jaccard inverse-neighbor sequence weights (`weights[r] = 1 / m_r`, `0.0` for
+/// all-gap rows) and bit-exact `N!`-permutation-invariant effective depth `neff = sum(1 / m_r)`
+/// in a single coalesced upper-triangle SIMD pass (`INV-EKEBERG-UNIFIED-2`, `INV-S3A-5`).
+#[must_use]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Neighbor counts m_u <= n_rows fit cleanly in f32 for inverse-neighbor sequence weights"
+)]
+pub fn compute_ekeberg_weights_and_neff(
+    flat_msa: &[u8],
+    n_rows: usize,
+    l_cols: usize,
+) -> EkebergWeightingResult {
+    if n_rows == 0 || l_cols == 0 || flat_msa.len() < n_rows.saturating_mul(l_cols) {
+        return EkebergWeightingResult {
+            weights: Vec::new(),
+            neff: 0.0,
+        };
+    }
+    let coalesced = coalesce_unique_canonical_rows(flat_msa, n_rows, l_cols);
+    if coalesced.total_valid_rows == 0 {
+        return EkebergWeightingResult {
+            weights: vec![0.0f32; n_rows],
+            neff: 0.0,
+        };
+    }
+    if coalesced.unique.len() == 1 {
+        let w_valid = 1.0 / (coalesced.unique[0].multiplicity.max(1) as f32);
+        let weights = coalesced
+            .row_to_unique
+            .iter()
+            .map(|&u| {
+                if u == ALL_GAP_ROW_SENTINEL {
+                    0.0
+                } else {
+                    w_valid
+                }
+            })
+            .collect();
+        return EkebergWeightingResult { weights, neff: 1.0 };
+    }
+
+    let neighbors = compute_unique_row_neighbor_counts(flat_msa, l_cols, &coalesced.unique);
+    let neff =
+        sum_neff_from_neighbor_histogram(&coalesced.unique, &neighbors, coalesced.total_valid_rows);
+    let weights = coalesced
+        .row_to_unique
+        .iter()
+        .map(|&u| {
+            if u == ALL_GAP_ROW_SENTINEL {
+                0.0
+            } else {
+                1.0 / (neighbors[u as usize].max(1) as f32)
+            }
+        })
+        .collect();
+    EkebergWeightingResult { weights, neff }
+}
+
+/// Computes exact Ekeberg et al. (2013) *Physical Review E* 87(1), 012707 Eq. 5 effective
+/// sequence depth (`M_eff = sum(1 / m_s)`) at `80%` (`4/5`) symmetric non-gap Jaccard
+/// identity over a flat row-major `n_rows × l_cols` canonical AA matrix (`0..20` = canonical AA,
+/// `>= 20` = gap/non-canonical), with bit-exact `N!`-permutation invariance (`INV-S3A-5`).
+#[must_use]
+pub fn compute_ekeberg_neff(flat_msa: &[u8], n_rows: usize, l_cols: usize) -> f32 {
+    if n_rows == 0 || l_cols == 0 || flat_msa.len() < n_rows.saturating_mul(l_cols) {
+        return 0.0;
+    }
+    let coalesced = coalesce_unique_canonical_rows(flat_msa, n_rows, l_cols);
+    if coalesced.total_valid_rows == 0 {
+        return 0.0;
+    }
+    if coalesced.unique.len() == 1 {
+        return 1.0;
+    }
+
+    let neighbors = compute_unique_row_neighbor_counts(flat_msa, l_cols, &coalesced.unique);
+    sum_neff_from_neighbor_histogram(&coalesced.unique, &neighbors, coalesced.total_valid_rows)
 }
 
 /// Result of Ekeberg (2013) 80%-identity sequence reweighting over the strided sampled MSA rows,
@@ -294,26 +353,24 @@ fn compute_ekeberg_neff_and_weighted_columns(
         let per_sqrt = clamped_neff / (l_cols.max(1) as f32).sqrt();
         return (clamped_neff, per_sqrt, Vec::new());
     }
-    let (unique, total_valid_rows) = coalesce_unique_canonical_rows(flat_msa, n_rows, l_cols);
-    if total_valid_rows == 0 {
+    let coalesced = coalesce_unique_canonical_rows(flat_msa, n_rows, l_cols);
+    if coalesced.total_valid_rows == 0 {
         let clamped_neff = 1.0f32.clamp(1.0, matched_seq_count as f32);
         let per_sqrt = clamped_neff / (l_cols.max(1) as f32).sqrt();
         return (clamped_neff, per_sqrt, Vec::new());
     }
 
-    let neighbors = if unique.len() == 1 {
-        vec![unique[0].multiplicity.max(1)]
+    let neighbors = if coalesced.unique.len() == 1 {
+        vec![coalesced.unique[0].multiplicity.max(1)]
     } else {
-        compute_unique_row_neighbor_counts(flat_msa, l_cols, &unique)
+        compute_unique_row_neighbor_counts(flat_msa, l_cols, &coalesced.unique)
     };
 
-    let mut count_by_m = vec![0u32; total_valid_rows + 1];
     let mut col_weighted_f64 = vec![[0.0f64; 20]; l_cols];
-    for (row_meta, &m_u) in unique.iter().zip(neighbors.iter()) {
+    for (row_meta, &m_u) in coalesced.unique.iter().zip(neighbors.iter()) {
         let m_idx = usize::try_from(m_u)
-            .unwrap_or(total_valid_rows)
-            .clamp(1, total_valid_rows);
-        count_by_m[m_idx] = count_by_m[m_idx].saturating_add(row_meta.multiplicity);
+            .unwrap_or(coalesced.total_valid_rows)
+            .clamp(1, coalesced.total_valid_rows);
         let w_u = f64::from(row_meta.multiplicity) / (m_idx as f64);
         let row = &flat_msa[row_meta.row_offset..row_meta.row_offset + l_cols];
         for (c, &b) in row.iter().enumerate() {
@@ -323,13 +380,9 @@ fn compute_ekeberg_neff_and_weighted_columns(
         }
     }
 
-    let mut m_eff = 0.0f64;
-    for (m, &cnt) in count_by_m.iter().enumerate().skip(1) {
-        if cnt > 0 {
-            m_eff += f64::from(cnt) / (m as f64);
-        }
-    }
-    let clamped_neff = (m_eff as f32).clamp(1.0, matched_seq_count as f32);
+    let raw_neff =
+        sum_neff_from_neighbor_histogram(&coalesced.unique, &neighbors, coalesced.total_valid_rows);
+    let clamped_neff = raw_neff.clamp(1.0, matched_seq_count as f32);
     let per_sqrt = clamped_neff / (l_cols.max(1) as f32).sqrt();
 
     let col_weighted_f32: Vec<[f32; 20]> = col_weighted_f64
@@ -1450,5 +1503,112 @@ mod tests {
             col0.dms_delta_e[Residue::A.as_usize()]
         );
         Ok(())
+    }
+
+    #[test]
+    fn test_unified_ekeberg_weights_and_neff_mixed_clone_allgap_rayon_and_naive_parity() {
+        // 1. Mixed single unique clone + all-gap rows: fast path must assign 0.0 to all-gap rows
+        //    and 1 / m_valid to valid clones so sum(weights) == 1.0 == neff!
+        let l_cols = 48usize;
+        let clone = [2u8; 48];
+        let gap = [EKEBERG_CANONICAL_AA_COUNT; 48];
+        let mut mixed = Vec::new();
+        mixed.extend_from_slice(&clone);
+        mixed.extend_from_slice(&gap);
+        mixed.extend_from_slice(&clone);
+        mixed.extend_from_slice(&gap);
+        mixed.extend_from_slice(&clone);
+        let res_mixed = compute_ekeberg_weights_and_neff(&mixed, 5, l_cols);
+        assert_eq!(res_mixed.neff, 1.0);
+        assert_eq!(res_mixed.weights[1], 0.0);
+        assert_eq!(res_mixed.weights[3], 0.0);
+        for &r in &[0usize, 2, 4] {
+            assert!((res_mixed.weights[r] - (1.0 / 3.0)).abs() < 1e-6);
+        }
+        let sum_w: f32 = res_mixed.weights.iter().copied().sum();
+        assert!((sum_w - res_mixed.neff).abs() < 1e-6);
+
+        // 2. Rayon path (u_len >= 128) parity against naive O(N^2) scalar oracle + N! permutation invariance
+        let n_rows = 150usize;
+        let mut flat = vec![0u8; n_rows * l_cols];
+        for r in 0..n_rows {
+            let row = &mut flat[r * l_cols..(r + 1) * l_cols];
+            if r % 25 == 0 {
+                row.fill(200); // high-bit gap row -> weight 0.0
+                continue;
+            }
+            // Group 0..15 share identical copies (multiplicity > 1); others diverged
+            let seed = if r < 10 { 0usize } else { r };
+            for (c, slot) in row.iter_mut().enumerate() {
+                *slot = if (c + seed) % 11 == 0 {
+                    EKEBERG_CANONICAL_AA_COUNT
+                } else {
+                    u8::try_from((seed * 7 + c * 3) % 20).expect("fits u8")
+                };
+            }
+        }
+        let res = compute_ekeberg_weights_and_neff(&flat, n_rows, l_cols);
+        assert_eq!(res.weights.len(), n_rows);
+
+        // Naive O(N^2) reference
+        let mut naive_w = vec![0.0f32; n_rows];
+        for s in 0..n_rows {
+            let rs = &flat[s * l_cols..(s + 1) * l_cols];
+            let us = rs
+                .iter()
+                .filter(|&&b| b < EKEBERG_CANONICAL_AA_COUNT)
+                .count();
+            if us == 0 {
+                continue;
+            }
+            let mut m = 0u32;
+            for t in 0..n_rows {
+                let rt = &flat[t * l_cols..(t + 1) * l_cols];
+                let mut matches = 0usize;
+                let mut union = 0usize;
+                for (&a, &b) in rs.iter().zip(rt.iter()) {
+                    let ao = a < EKEBERG_CANONICAL_AA_COUNT;
+                    let bo = b < EKEBERG_CANONICAL_AA_COUNT;
+                    if ao || bo {
+                        union += 1;
+                        if ao && bo && a == b {
+                            matches += 1;
+                        }
+                    }
+                }
+                if union > 0 && matches * 5 >= union * 4 {
+                    m += 1;
+                }
+            }
+            #[expect(clippy::cast_precision_loss, reason = "m <= 150 fits exactly in f32")]
+            {
+                naive_w[s] = 1.0 / (m as f32);
+            }
+        }
+        for (r, &expected_w) in naive_w.iter().enumerate().take(n_rows) {
+            assert_eq!(
+                res.weights[r].to_bits(),
+                expected_w.to_bits(),
+                "row {r} weight mismatch vs naive oracle"
+            );
+        }
+        assert_eq!(
+            res.neff.to_bits(),
+            compute_ekeberg_neff(&flat, n_rows, l_cols).to_bits()
+        );
+
+        // Reverse permutation -> bit-exact neff and exact reversed weights
+        let mut rev = Vec::with_capacity(flat.len());
+        for r in (0..n_rows).rev() {
+            rev.extend_from_slice(&flat[r * l_cols..(r + 1) * l_cols]);
+        }
+        let res_rev = compute_ekeberg_weights_and_neff(&rev, n_rows, l_cols);
+        assert_eq!(res.neff.to_bits(), res_rev.neff.to_bits());
+        for r in 0..n_rows {
+            assert_eq!(
+                res.weights[r].to_bits(),
+                res_rev.weights[n_rows - 1 - r].to_bits()
+            );
+        }
     }
 }

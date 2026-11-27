@@ -10,7 +10,8 @@
 use crate::reader::VaultReader;
 use crate::reader::conservation::{
     CladeConservationProfile, ColumnConservationStats, FoldabilityTier,
-    compute_dirichlet_smoothed_entropy_bits_from_freqs, dominant_canonical_residue_from_freqs,
+    compute_dirichlet_smoothed_entropy_bits_from_freqs, compute_ekeberg_weights_and_neff,
+    dominant_canonical_residue_from_freqs,
 };
 use crate::reader::epistasis::{
     ColumnEpistasisReport, ColumnInsertionCounts, HoistedClusterEpistasisTable,
@@ -26,7 +27,6 @@ use pvault_core::types::{
     FrameProjection, LogoResidueCount, Residue, SeqId, SequenceDelta, VaultEntityKind,
 };
 use pvault_storage::backend::VaultStorage;
-use rayon::prelude::*;
 use roaring::RoaringBitmap;
 
 /// Shallow primary-cluster `Neff` gate below which multi-cluster match-column pooling activates.
@@ -177,102 +177,14 @@ pub struct PooledEpistasisResult {
 }
 
 /// Computes exact symmetric non-gap Jaccard Ekeberg (2013) sequence weights (`w_s = 1 / m_s`,
-/// `id(s, t) = matches(s, t) / union_non_gap(s, t) >= 0.80`, returning `0.0` when `union == 0`)
+/// `id(s, t) = matches(s, t) / union_non_gap(s, t) >= 0.80`, returning `0.0` for all-gap rows)
 /// over a flat row-major `n_rows × l_cols` canonical AA matrix (`0..20` = AA, `>= 20` = gap).
 ///
-/// Uses mathematically exact $O(1)$ non-gap count pruning (`5 * min(u_s, u_t) < 4 * max(u_s, u_t)`)
-/// and monotonic prefix disagreement early exit (`4 * D_k > min(u_s, u_t)`) in 8-byte chunks,
-/// parallelized deterministically via Rayon when `n_rows >= 128`.
+/// Delegates to the unified unique-row-coalesced upper-triangle SIMD kernel
+/// [`crate::reader::conservation::compute_ekeberg_weights_and_neff`] (`INV-EKEBERG-UNIFIED-2`).
 #[must_use]
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "Neighbor counts m_s <= 1024 fit exactly in f32 mantissa"
-)]
 pub fn compute_ekeberg_sequence_weights(flat_msa: &[u8], n_rows: usize, l_cols: usize) -> Vec<f32> {
-    if n_rows == 0 || l_cols == 0 || flat_msa.len() < n_rows.saturating_mul(l_cols) {
-        return Vec::new();
-    }
-    let non_gap_counts: Vec<u32> = (0..n_rows)
-        .map(|s| {
-            let row = &flat_msa[s * l_cols..(s + 1) * l_cols];
-            let mut cnt = 0u32;
-            for &b in row {
-                cnt += u32::from(b < FLAT_MSA_GAP_BYTE);
-            }
-            cnt
-        })
-        .collect();
-
-    let eval_row = |s: usize| -> f32 {
-        let row_s = &flat_msa[s * l_cols..(s + 1) * l_cols];
-        let u_s = non_gap_counts[s];
-        let mut neighbors = 1u32;
-        if u_s > 0 {
-            for t in 0..n_rows {
-                if t == s {
-                    continue;
-                }
-                let u_t = non_gap_counts[t];
-                let u_min = u_s.min(u_t);
-                let u_max = u_s.max(u_t);
-                // Exact upper bound: M <= u_min and U >= u_max => M/U <= u_min/u_max.
-                if u_min == 0 || u_min.saturating_mul(5) < u_max.saturating_mul(4) {
-                    continue;
-                }
-                let row_t = &flat_msa[t * l_cols..(t + 1) * l_cols];
-                if ekeberg_pair_ge_80pct(row_s, row_t, u_min) {
-                    neighbors += 1;
-                }
-            }
-        }
-        1.0 / (neighbors as f32)
-    };
-
-    if n_rows >= 128 {
-        (0..n_rows).into_par_iter().map(eval_row).collect()
-    } else {
-        (0..n_rows).map(eval_row).collect()
-    }
-}
-
-/// Exact early-exit test for `matches(row_s, row_t) / union_non_gap(row_s, row_t) >= 4/5`.
-///
-/// Because `U = M + D` and final `M <= u_min`, `5*M >= 4*(M + D) <=> M >= 4*D`, so the moment
-/// `4 * D > u_min`, reaching `>= 0.80` is mathematically impossible regardless of remaining columns.
-#[inline]
-fn ekeberg_pair_ge_80pct(row_s: &[u8], row_t: &[u8], u_min: u32) -> bool {
-    let mut matches = 0u32;
-    let mut disagreements = 0u32;
-    let (chunks_s, rem_s) = row_s.as_chunks::<8>();
-    let (chunks_t, rem_t) = row_t.as_chunks::<8>();
-
-    for (cs, ct) in chunks_s.iter().zip(chunks_t.iter()) {
-        for k in 0..8 {
-            let a = cs[k];
-            let b = ct[k];
-            let a_ok = a < FLAT_MSA_GAP_BYTE;
-            let b_ok = b < FLAT_MSA_GAP_BYTE;
-            if a_ok && b_ok && a == b {
-                matches += 1;
-            } else if a_ok || b_ok {
-                disagreements += 1;
-            }
-        }
-        if disagreements.saturating_mul(4) > u_min {
-            return false;
-        }
-    }
-    for (&a, &b) in rem_s.iter().zip(rem_t.iter()) {
-        let a_ok = a < FLAT_MSA_GAP_BYTE;
-        let b_ok = b < FLAT_MSA_GAP_BYTE;
-        if a_ok && b_ok && a == b {
-            matches += 1;
-        } else if a_ok || b_ok {
-            disagreements += 1;
-        }
-    }
-    let union = matches.saturating_add(disagreements);
-    union > 0 && matches.saturating_mul(5) >= union.saturating_mul(4)
+    compute_ekeberg_weights_and_neff(flat_msa, n_rows, l_cols).weights
 }
 
 /// Extracts aligned `(anchor_col_0based, centroid_col_0based)` pairs directly from a
@@ -1617,6 +1529,7 @@ struct PooledFinalizeSpec<'a> {
     anchor_residues: &'a [Residue],
     builder: &'a FlatMsaBuilder,
     ekeberg_weights: &'a [f32],
+    ekeberg_neff: f32,
     col_weights: &'a [f32],
     stratify_ref: &'a [u8],
     has_pinned_row0: bool,
@@ -1640,8 +1553,7 @@ fn finalize_pooled_profile_and_table(
     let n_rows = spec.builder.n_rows;
     let active_ekeberg = &spec.ekeberg_weights[..n_rows];
     let active_col_weights = &spec.col_weights[..n_rows];
-    let total_neff_ekeberg: f32 =
-        (active_ekeberg.iter().map(|&w| f64::from(w)).sum::<f64>() as f32).max(1.0);
+    let total_neff_ekeberg: f32 = spec.ekeberg_neff.max(1.0);
     let col_ctx = ColumnSummarizeCtx {
         flat_msa: &spec.builder.flat_msa,
         l_cols,
@@ -1994,9 +1906,9 @@ fn maybe_expand_with_pssm_pass2<S: VaultStorage>(
     plans: &mut Vec<PooledClusterPlan>,
     builder: &mut FlatMsaBuilder,
     pooled_cluster_count: &mut usize,
-    weights: &mut Vec<f32>,
+    ekeberg: &mut crate::reader::conservation::EkebergWeightingResult,
 ) -> PoolingPassOutcome {
-    let pass1_neff: f32 = weights.iter().copied().sum();
+    let pass1_neff = ekeberg.neff;
     if pass1_neff >= POOLED_EPISTASIS_PSSM_SECOND_PASS_NEFF_FLOOR {
         return PoolingPassOutcome::SufficientAfterPass1 { pass1_neff };
     }
@@ -2021,16 +1933,19 @@ fn maybe_expand_with_pssm_pass2<S: VaultStorage>(
     );
     *builder = b2;
     *pooled_cluster_count = c2;
-    *weights = if builder.n_rows > 0 && *pooled_cluster_count > 0 {
-        compute_ekeberg_sequence_weights(
+    *ekeberg = if builder.n_rows > 0 && *pooled_cluster_count > 0 {
+        compute_ekeberg_weights_and_neff(
             &builder.flat_msa,
             builder.n_rows,
             input.anchor_residues.len(),
         )
     } else {
-        Vec::new()
+        crate::reader::conservation::EkebergWeightingResult {
+            weights: Vec::new(),
+            neff: 0.0,
+        }
     };
-    let pass2_neff: f32 = weights.iter().copied().sum();
+    let pass2_neff = ekeberg.neff;
     PoolingPassOutcome::ExpandedWithPssmPass2 {
         pass1_neff,
         pass2_neff,
@@ -2072,10 +1987,13 @@ pub fn build_pooled_epistasis_table_with_env_vaults<S: VaultStorage>(
         )
     };
 
-    let mut weights = if builder.n_rows > 0 && pooled_cluster_count > 0 {
-        compute_ekeberg_sequence_weights(&builder.flat_msa, builder.n_rows, l_cols)
+    let mut ekeberg = if builder.n_rows > 0 && pooled_cluster_count > 0 {
+        compute_ekeberg_weights_and_neff(&builder.flat_msa, builder.n_rows, l_cols)
     } else {
-        Vec::new()
+        crate::reader::conservation::EkebergWeightingResult {
+            weights: Vec::new(),
+            neff: 0.0,
+        }
     };
 
     let _pass_outcome = maybe_expand_with_pssm_pass2(
@@ -2089,10 +2007,10 @@ pub fn build_pooled_epistasis_table_with_env_vaults<S: VaultStorage>(
         &mut plans,
         &mut builder,
         &mut pooled_cluster_count,
-        &mut weights,
+        &mut ekeberg,
     );
 
-    let primary_pooled_neff: f32 = weights.iter().copied().sum();
+    let primary_pooled_neff = ekeberg.neff;
     let mut first_env_cid: Option<ClusterId> = None;
     if primary_pooled_neff < POOLED_EPISTASIS_ENVDB_FEDERATION_NEFF_FLOOR
         && !env_vaults.is_empty()
@@ -2108,7 +2026,7 @@ pub fn build_pooled_epistasis_table_with_env_vaults<S: VaultStorage>(
         );
         first_env_cid = env_cid;
         if env_added_rows > 0 && builder.n_rows > 0 {
-            weights = compute_ekeberg_sequence_weights(&builder.flat_msa, builder.n_rows, l_cols);
+            ekeberg = compute_ekeberg_weights_and_neff(&builder.flat_msa, builder.n_rows, l_cols);
         }
     }
 
@@ -2130,8 +2048,9 @@ pub fn build_pooled_epistasis_table_with_env_vaults<S: VaultStorage>(
         cluster_id: report_cid,
         anchor_residues,
         builder: &builder,
-        ekeberg_weights: &weights,
-        col_weights: &weights,
+        ekeberg_weights: &ekeberg.weights,
+        ekeberg_neff: ekeberg.neff,
+        col_weights: &ekeberg.weights,
         stratify_ref: anchor_bytes,
         has_pinned_row0: true,
         total_cluster_seqs: total_seqs_u32,
@@ -2413,8 +2332,9 @@ pub fn build_subfamily_weighted_cluster_epistasis_table<S: VaultStorage>(
     }
 
     let n_rows = builder.n_rows;
-    let ekeberg_weights = compute_ekeberg_sequence_weights(&builder.flat_msa, n_rows, c_len);
-    let col_weights: Vec<f32> = ekeberg_weights
+    let ekeberg = compute_ekeberg_weights_and_neff(&builder.flat_msa, n_rows, c_len);
+    let col_weights: Vec<f32> = ekeberg
+        .weights
         .iter()
         .enumerate()
         .map(|(r, &w_ek)| {
@@ -2428,7 +2348,8 @@ pub fn build_subfamily_weighted_cluster_epistasis_table<S: VaultStorage>(
         cluster_id,
         anchor_residues: &profile.residues,
         builder: &builder,
-        ekeberg_weights: &ekeberg_weights,
+        ekeberg_weights: &ekeberg.weights,
+        ekeberg_neff: ekeberg.neff,
         col_weights: &col_weights,
         stratify_ref: &query_on_centroid,
         has_pinned_row0,
@@ -3210,14 +3131,15 @@ mod tests {
                     };
                     builder.push_row_with_insertions(&row, ins);
                 }
-                let weights =
-                    compute_ekeberg_sequence_weights(&builder.flat_msa, builder.n_rows, l_cols);
+                let ekeberg =
+                    compute_ekeberg_weights_and_neff(&builder.flat_msa, builder.n_rows, l_cols);
                 finalize_pooled_profile_and_table(PooledFinalizeSpec {
                     cluster_id: ClusterId::new(9).unwrap(),
                     anchor_residues: &anchor,
                     builder: &builder,
-                    ekeberg_weights: &weights,
-                    col_weights: &weights,
+                    ekeberg_weights: &ekeberg.weights,
+                    ekeberg_neff: ekeberg.neff,
+                    col_weights: &ekeberg.weights,
                     stratify_ref: anchor_bytes,
                     has_pinned_row0: true,
                     total_cluster_seqs: u32::try_from(builder.n_rows).expect("rows fit u32"),

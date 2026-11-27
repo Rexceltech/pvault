@@ -76,7 +76,8 @@ pub struct GemmeEpistasisResult {
     pub t_jet: Vec<f32>,
     /// Per-column calibrated GEMME independent mutational effect $\Delta E_{\text{indep}}(i, a)$.
     pub dms_delta_e_indep: Vec<[f32; 20]>,
-    /// Per-column quantile-matched GEMME global epistatic effect $\Delta E_{\text{epi}}(i, a) \le 0.0$.
+    /// Per-column signed quantile-matched GEMME global epistatic effect $\Delta E_{\text{epi}}(i, a)$
+    /// spanning both negative deleterious and positive consensus-reversion tails (`0.0` at WT).
     pub dms_delta_e_epistatic: Vec<[f32; 20]>,
     /// Per-column combined GEMME effect $\Delta E_{\text{total}}(i, a) = \Delta E_{\text{indep}} + \Delta E_{\text{epi}}$.
     pub dms_delta_e_combined: Vec<[f32; 20]>,
@@ -573,10 +574,12 @@ fn accumulate_subtree_trace(
         if observed_leaves <= 1 {
             continue;
         }
-        // Blend UPGMA divergence height with balanced-tree-equivalent Engelen et al. (2009)
-        // log2 clade-depth level (`(1 + log2(K)) / (1 + log2(N))`): exact `1.0` when 100%-conserved
-        // (ignoring 100%-gapped partial-length sibling clades), immune to caterpillar step stretching,
-        // and bounded away from `0.0` when a single close paralog diverges.
+        // Equal-weight 50/50 subtree trace blend (Engelen et al. 2009 `JET` + UPGMA branch height):
+        // combines normalized UPGMA divergence height (`conserved_height / max_observed_height`,
+        // sensitive to ancient deep-branch conservation) with balanced-tree-equivalent log2 clade
+        // depth (`(1 + log2(K)) / (1 + log2(N))`, invariant to caterpillar merge stretching and
+        // bounded away from `0.0` when a single close paralog diverges). Both terms equal `1.0`
+        // identically on 100%-conserved covered columns (ignoring 100%-gapped partial siblings).
         let height_trace = if max_observed_height > 1e-6 {
             (conserved_height / max_observed_height).clamp(0.0, 1.0)
         } else if !broken {
@@ -951,8 +954,10 @@ fn finalize_raw_epistatic_scores(
     (raw_epi, observed_landscape_frac)
 }
 
-/// Maps `raw_epi` onto the exact empirical non-positive bit-scale order statistics of `scaled_indep`
-/// strictly over `active_cols` with exact mid-rank tie averaging (Laine et al. 2019 Eq. 8).
+/// Maps `raw_epi` onto the exact signed empirical bit-scale order statistics of `scaled_indep`
+/// strictly over `active_cols` with exact mid-rank tie averaging (Laine et al. 2019 Eq. 8;
+/// `INV-GEMME-SIGNED-TAIL-4`), preserving positive-tail rank resolution on consensus-reversion
+/// substitutions while keeping WT identity strictly `0.0`.
 #[expect(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
@@ -966,7 +971,7 @@ fn quantile_match_epistatic_to_indep(
 ) -> Vec<[f32; 20]> {
     let c_len = q_norm.len();
     let total_entries = active_cols.len() * 19;
-    let mut neg_quantiles: Vec<f32> = Vec::with_capacity(total_entries);
+    let mut indep_quantiles: Vec<f32> = Vec::with_capacity(total_entries);
     let mut epi_ranked: Vec<(f32, usize, u8)> = Vec::with_capacity(total_entries);
 
     for &c in active_cols {
@@ -975,12 +980,13 @@ fn quantile_match_epistatic_to_indep(
             if a == q_aa {
                 continue;
             }
-            neg_quantiles.push(scaled_indep[c][a].min(0.0));
+            let q_val = scaled_indep[c][a];
+            indep_quantiles.push(if q_val.is_finite() { q_val } else { 0.0 });
             epi_ranked.push((raw_epi[c][a], c, u8::try_from(a).unwrap_or(0)));
         }
     }
 
-    neg_quantiles.sort_unstable_by(f32::total_cmp);
+    indep_quantiles.sort_unstable_by(f32::total_cmp);
     epi_ranked.sort_unstable_by(|lhs, rhs| {
         lhs.0
             .total_cmp(&rhs.0)
@@ -997,12 +1003,12 @@ fn quantile_match_epistatic_to_indep(
             end += 1;
         }
         let mut sum_q = 0.0f64;
-        for &q_val in &neg_quantiles[idx..end] {
+        for &q_val in &indep_quantiles[idx..end] {
             sum_q += f64::from(q_val);
         }
         let mean_q = (sum_q / ((end - idx) as f64)) as f32;
         for &(_, col, aa_u8) in &epi_ranked[idx..end] {
-            qnorm_epi[col][usize::from(aa_u8)] = mean_q.min(0.0);
+            qnorm_epi[col][usize::from(aa_u8)] = mean_q;
         }
         idx = end;
     }
