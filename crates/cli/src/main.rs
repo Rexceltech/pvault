@@ -653,7 +653,7 @@ pub(crate) struct AuditArgs {
     /// Optional 1-based inclusive span `START..END` (construct residues when `--construct-seq`/`--fasta` is given, else centroid columns; width <= 64) for windowed saturation mutagenesis (`RM-43`)
     #[arg(long)]
     pub(crate) dms_window: Option<String>,
-    /// Maximum information-content-sorted active alignment columns for APC epistasis (`2..=64`, default `48`)
+    /// Baseline 1D APC-MI active-column budget (`2..=64`, default `48`); deep-MSA (`Neff >= 64`) Potts direct-coupling expands `active_columns` up to `256` across both `apc_background_corrected` and `contact3d_gated` modes (with `contact3d_gated` filtering reported pairs to 3D Cα–Cα <= 12.0 Å contacts)
     #[arg(long)]
     pub(crate) max_active_cols: Option<usize>,
     /// Top-K coupled pairs or DMS mutants to report (`1..=64`, default `16`)

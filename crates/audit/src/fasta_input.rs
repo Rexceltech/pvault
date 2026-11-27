@@ -775,6 +775,11 @@ fn append_truncation_and_duplicate_diagnostics(
     }
 }
 
+#[inline]
+fn default_chain_header(idx0: usize) -> String {
+    format!("query_{}", idx0 + 1)
+}
+
 fn extract_raw_audit_records(trimmed: &str) -> Vec<RawAuditChainRecord> {
     let mut raw_records: Vec<RawAuditChainRecord> = Vec::new();
     if trimmed.trim_start().starts_with('>') {
@@ -795,12 +800,12 @@ fn extract_raw_audit_records(trimmed: &str) -> Vec<RawAuditChainRecord> {
                     });
                 }
                 let raw_trimmed = sanitize_glued_sv_suffix(hdr.trim());
+                let next_idx0 = raw_records.len();
                 let clean = raw_trimmed
                     .split_whitespace()
                     .next()
                     .filter(|s| !s.is_empty())
-                    .unwrap_or("101")
-                    .to_owned();
+                    .map_or_else(|| default_chain_header(next_idx0), str::to_owned);
                 let full_raw = if raw_trimmed.is_empty() {
                     clean.clone()
                 } else {
@@ -828,15 +833,16 @@ fn extract_raw_audit_records(trimmed: &str) -> Vec<RawAuditChainRecord> {
         // SYN-6: Reject whole-input prose/accessions or all-punctuation/non-alphabetic strings
         // prior to `:` splitting so inputs like `"!@#$:^&*()"`, `":::"`, or `{"seq": "MKTAY"}`
         // produce a single canonical validation error rather than N duplicated segment errors.
+        let default_hdr = default_chain_header(0);
         raw_records.push(RawAuditChainRecord {
             syntax: AuditInputSyntax::RawColonDelimited,
-            header: "101".to_owned(),
-            raw_header: "101".to_owned(),
+            header: default_hdr.clone(),
+            raw_header: default_hdr,
             raw_seq: trimmed.to_owned(),
         });
     } else {
         for (idx, part) in trimmed.split(':').enumerate() {
-            let id = format!("{}", 101 + idx);
+            let id = default_chain_header(idx);
             raw_records.push(RawAuditChainRecord {
                 syntax: AuditInputSyntax::RawColonDelimited,
                 header: id.clone(),

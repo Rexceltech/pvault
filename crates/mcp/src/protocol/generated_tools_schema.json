@@ -453,7 +453,7 @@
             "type": "string"
           },
           "max_active_cols": {
-            "description": "Cols (2..=64).",
+            "description": "1D APC-MI active-col cap (2..=64, def 48); deep-MSA Potts expands up to 256 across apc_background_corrected & contact3d_gated (contact3d_gated filters pairs <=12A).",
             "type": "integer"
           },
           "output_path": {
