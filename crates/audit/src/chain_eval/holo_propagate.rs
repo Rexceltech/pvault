@@ -42,11 +42,75 @@ pub(crate) const HOLO_CONSENSUS_MIN_EXP_ENTRIES: usize = 10;
 pub(crate) const HOLO_CONSENSUS_MIN_OCCUPANCY_PCT: usize = 10;
 
 /// Validated 3D biological cofactor entry pairing the canonical PDB ligand code with its optional
-/// expressed/construct-frame 1-based coordinating pocket span (`P1-5`).
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// expressed/construct-frame 1-based coordinating pocket span (`P1-5`) and optional internal
+/// Bayesian posterior carrier (`RM-128` Phase 2B).
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) struct VerifiedHoloCofactor {
     pub(crate) code: CofactorCode,
     pub(crate) binding_span: Option<pvault_core::types::ConstructSpan1>,
+    pub(crate) bayesian_posterior: Option<pvault_core::biophysics::CofactorBayesianPosterior>,
+}
+
+/// Deterministic merge precedence for two optional [`pvault_core::biophysics::CofactorBayesianPosterior`]
+/// records: prefers `Some` with higher `p_cofactor`, tie-breaking by richer `evidence_terms.len()`.
+#[inline]
+#[must_use]
+pub(crate) fn merge_cofactor_bayesian_posterior(
+    a: Option<pvault_core::biophysics::CofactorBayesianPosterior>,
+    b: Option<pvault_core::biophysics::CofactorBayesianPosterior>,
+) -> Option<pvault_core::biophysics::CofactorBayesianPosterior> {
+    match (a, b) {
+        (Some(pa), Some(pb)) => {
+            let b_better = pb.p_cofactor.total_cmp(&pa.p_cofactor).is_gt()
+                || (pb.p_cofactor.total_cmp(&pa.p_cofactor).is_eq()
+                    && pb.evidence_terms.len() > pa.evidence_terms.len());
+            Some(if b_better { pb } else { pa })
+        }
+        (Some(p), None) | (None, Some(p)) => Some(p),
+        (None, None) => None,
+    }
+}
+
+/// Inserts or merges `entry` into `dst` by exact `(code, binding_span)` identity, merging
+/// `bayesian_posterior` deterministically via [`merge_cofactor_bayesian_posterior`].
+pub(crate) fn upsert_verified_holo_cofactor_span(
+    dst: &mut Vec<VerifiedHoloCofactor>,
+    entry: VerifiedHoloCofactor,
+) {
+    if let Some(existing) = dst
+        .iter_mut()
+        .find(|e| e.code == entry.code && e.binding_span == entry.binding_span)
+    {
+        existing.bayesian_posterior = merge_cofactor_bayesian_posterior(
+            existing.bayesian_posterior,
+            entry.bayesian_posterior,
+        );
+    } else {
+        dst.push(entry);
+    }
+}
+
+/// Canonically sorts `spans` by `(code, binding_span)` and merge-deduplicates identical
+/// `(code, binding_span)` entries, retaining the strongest `bayesian_posterior`.
+pub(crate) fn sort_and_dedup_verified_holo_cofactors(spans: &mut Vec<VerifiedHoloCofactor>) {
+    spans.sort_unstable_by_key(|e| (e.code, e.binding_span));
+    let mut write = 0usize;
+    for read in 0..spans.len() {
+        let cur = spans[read];
+        if write > 0
+            && spans[write - 1].code == cur.code
+            && spans[write - 1].binding_span == cur.binding_span
+        {
+            spans[write - 1].bayesian_posterior = merge_cofactor_bayesian_posterior(
+                spans[write - 1].bayesian_posterior,
+                cur.bayesian_posterior,
+            );
+        } else {
+            spans[write] = cur;
+            write += 1;
+        }
+    }
+    spans.truncate(write);
 }
 
 impl VerifiedHoloCofactor {
@@ -68,6 +132,7 @@ impl VerifiedHoloCofactor {
         Self {
             code: self.code,
             binding_span,
+            bayesian_posterior: self.bayesian_posterior,
         }
     }
 
@@ -84,6 +149,7 @@ impl VerifiedHoloCofactor {
             return vec![Self {
                 code: self.code,
                 binding_span: None,
+                bayesian_posterior: self.bayesian_posterior,
             }];
         };
         let projected = map.project_local_span_to_construct_segments(local_span, max_len);
@@ -91,6 +157,7 @@ impl VerifiedHoloCofactor {
             return vec![Self {
                 code: self.code,
                 binding_span: None,
+                bayesian_posterior: self.bayesian_posterior,
             }];
         }
         projected
@@ -98,6 +165,7 @@ impl VerifiedHoloCofactor {
             .map(|sp| Self {
                 code: self.code,
                 binding_span: Some(sp),
+                bayesian_posterior: self.bayesian_posterior,
             })
             .collect()
     }
@@ -783,10 +851,9 @@ fn push_verified_cofactor_span(
     let entry = VerifiedHoloCofactor {
         code,
         binding_span: span,
+        bayesian_posterior: None,
     };
-    if !dst.contains(&entry) {
-        dst.push(entry);
-    }
+    upsert_verified_holo_cofactor_span(dst, entry);
 }
 
 fn evaluate_cofactors_against_clusters(
@@ -1043,14 +1110,17 @@ fn filter_codes_by_bayesian_cofactor_posterior(
     codes: &[CofactorCode],
     id_pct: f32,
     gate: &mut BayesianHoloGate<'_>,
-) -> Vec<CofactorCode> {
+) -> Vec<(
+    CofactorCode,
+    pvault_core::biophysics::CofactorBayesianPosterior,
+)> {
     use pvault_core::biophysics::{
         BayesianDecisionTier, CheckMyMetalGeometryGrade, CofactorBayesianInput,
         DecisionCostProfile, ExperimentalApoEvidence, PdbHoloHomologEvidence,
         fuse_cofactor_posterior,
     };
 
-    let mut kept: Vec<CofactorCode> = Vec::with_capacity(codes.len());
+    let mut kept = Vec::with_capacity(codes.len());
     for &code in codes {
         let (holo_hits, total_entries) = gate.p3d_opt.map_or((1u16, 1u16), |p3d| {
             gate.consensus_cache
@@ -1077,10 +1147,25 @@ fn filter_codes_by_bayesian_cofactor_posterior(
             cost_profile: DecisionCostProfile::LowCostInfoHint,
         });
         if posterior.tier != BayesianDecisionTier::ConfidentNegative {
-            kept.push(code);
+            kept.push((code, posterior));
         }
     }
     kept
+}
+
+fn stamp_bayesian_posteriors_on_spans(
+    spans: &mut [VerifiedHoloCofactor],
+    kept: &[(
+        CofactorCode,
+        pvault_core::biophysics::CofactorBayesianPosterior,
+    )],
+) {
+    for entry in spans {
+        if let Some((_, post)) = kept.iter().find(|(c, _)| *c == entry.code) {
+            entry.bayesian_posterior =
+                merge_cofactor_bayesian_posterior(entry.bayesian_posterior, Some(*post));
+        }
+    }
 }
 
 fn apply_bayesian_eval_filter(
@@ -1097,6 +1182,7 @@ fn apply_bayesian_eval_filter(
     }
     let kept = filter_codes_by_bayesian_cofactor_posterior(&eval.verified_cofactors, id_pct, gate);
     if kept.len() == eval.verified_cofactors.len() {
+        stamp_bayesian_posteriors_on_spans(&mut eval.verified_cofactor_spans, &kept);
         return;
     }
     // Re-evaluate cluster flags strictly on the Bayesian-retained subset BEFORE populating
@@ -1106,7 +1192,7 @@ fn apply_bayesian_eval_filter(
         .iter()
         .copied()
         .filter(|c| {
-            kept.contains(c)
+            kept.iter().any(|(kc, _)| kc == c)
                 || (is_propagated_template
                     && is_organic_non_heme_cofactor(*c)
                     && is_nucleoside_or_coenzyme_for_cation_support(*c)
@@ -1119,6 +1205,7 @@ fn apply_bayesian_eval_filter(
         is_propagated_template,
         gsh_guard,
     );
+    stamp_bayesian_posteriors_on_spans(&mut eval.verified_cofactor_spans, &kept);
 }
 
 fn populate_no_cluster_organic_cofactors(
@@ -1138,15 +1225,30 @@ fn populate_no_cluster_organic_cofactors(
         .filter(|&c| is_organic_non_heme_cofactor(c))
         .collect();
     organic.dedup();
-    if let Some(gate) = bayesian_gate
+    let kept_with_post: Vec<(
+        CofactorCode,
+        Option<pvault_core::biophysics::CofactorBayesianPosterior>,
+    )> = if let Some(gate) = bayesian_gate
         && !organic.is_empty()
     {
         let id_pct = projection_identity_pct(proj, template_slice, construct_residues);
-        organic = filter_codes_by_bayesian_cofactor_posterior(&organic, id_pct, gate);
-    }
-    for code in organic {
+        filter_codes_by_bayesian_cofactor_posterior(&organic, id_pct, gate)
+            .into_iter()
+            .map(|(c, p)| (c, Some(p)))
+            .collect()
+    } else {
+        organic.into_iter().map(|c| (c, None)).collect()
+    };
+    for (code, post) in kept_with_post {
         out.verified_cofactors.push(code);
-        push_verified_cofactor_span(&mut out.verified_cofactor_spans, code, None);
+        upsert_verified_holo_cofactor_span(
+            &mut out.verified_cofactor_spans,
+            VerifiedHoloCofactor {
+                code,
+                binding_span: None,
+                bayesian_posterior: post,
+            },
+        );
     }
 }
 
@@ -2410,9 +2512,7 @@ fn merge_direct_inhibitor_cofactors(
             }
         }
         for &entry in &direct.verified_cofactor_spans {
-            if !prop.verified_cofactor_spans.contains(&entry) {
-                prop.verified_cofactor_spans.push(entry);
-            }
+            upsert_verified_holo_cofactor_span(&mut prop.verified_cofactor_spans, entry);
         }
         for (dst, &src) in prop
             .cofactor_pocket_mask
@@ -2953,6 +3053,49 @@ fn merge_overlapping_binding_spans(
     }
 }
 
+fn absorb_lower_provenance_group_entries(
+    cofactors: &mut Vec<crate::dto::CofactorAnnotationDto>,
+    group: CanonicalCofactorGroup,
+    min_provenance: crate::dto::CofactorProvenance,
+    target_chain_ids: &mut Vec<u32>,
+    target_posterior: &mut Option<pvault_core::biophysics::CofactorBayesianPosterior>,
+) {
+    let mut absorbed_ids = Vec::new();
+    for e in cofactors.iter() {
+        if e.provenance < min_provenance
+            && canonical_cofactor_chemical_group(&e.label, e.cofactor_class) == Some(group)
+        {
+            absorbed_ids.extend_from_slice(&e.chain_ids);
+            *target_posterior =
+                merge_cofactor_bayesian_posterior(*target_posterior, e.bayesian_posterior);
+        }
+    }
+    merge_chain_ids_sorted(target_chain_ids, &absorbed_ids);
+    cofactors.retain(|e| {
+        !(e.provenance < min_provenance
+            && canonical_cofactor_chemical_group(&e.label, e.cofactor_class) == Some(group))
+    });
+}
+
+fn merge_equal_provenance_cofactor_entry(
+    existing: &mut crate::dto::CofactorAnnotationDto,
+    mut ann: crate::dto::CofactorAnnotationDto,
+) {
+    let merged_post =
+        merge_cofactor_bayesian_posterior(existing.bayesian_posterior, ann.bayesian_posterior);
+    if (ann.label.len(), ann.label.as_str()) < (existing.label.len(), existing.label.as_str()) {
+        merge_chain_ids_sorted(&mut ann.chain_ids, &existing.chain_ids);
+        ann.binding_span = merge_overlapping_binding_spans(ann.binding_span, existing.binding_span);
+        ann.bayesian_posterior = merged_post;
+        *existing = ann;
+    } else {
+        merge_chain_ids_sorted(&mut existing.chain_ids, &ann.chain_ids);
+        existing.binding_span =
+            merge_overlapping_binding_spans(existing.binding_span, ann.binding_span);
+        existing.bayesian_posterior = merged_post;
+    }
+}
+
 pub(crate) fn upsert_cofactor_annotation_canonical(
     cofactors: &mut Vec<crate::dto::CofactorAnnotationDto>,
     mut ann: crate::dto::CofactorAnnotationDto,
@@ -2977,6 +3120,10 @@ pub(crate) fn upsert_cofactor_annotation_canonical(
     });
     if let Some(existing_idx) = existing_idx_opt {
         merge_chain_ids_sorted(&mut cofactors[existing_idx].chain_ids, &ann.chain_ids);
+        cofactors[existing_idx].bayesian_posterior = merge_cofactor_bayesian_posterior(
+            cofactors[existing_idx].bayesian_posterior,
+            ann.bayesian_posterior,
+        );
         if ann.provenance > cofactors[existing_idx].provenance {
             let upgraded = ann.provenance;
             cofactors[existing_idx].provenance = upgraded;
@@ -2986,20 +3133,21 @@ pub(crate) fn upsert_cofactor_annotation_canonical(
             }
             if let Some(group) = group_opt {
                 let mut absorbed_ids = Vec::new();
-                for e in cofactors.iter() {
-                    if e.provenance < upgraded
-                        && canonical_cofactor_chemical_group(&e.label, e.cofactor_class)
-                            == Some(group)
-                    {
-                        absorbed_ids.extend_from_slice(&e.chain_ids);
-                    }
+                let mut absorbed_post = cofactors[existing_idx].bayesian_posterior;
+                absorb_lower_provenance_group_entries(
+                    cofactors,
+                    group,
+                    upgraded,
+                    &mut absorbed_ids,
+                    &mut absorbed_post,
+                );
+                if let Some(entry) = cofactors
+                    .iter_mut()
+                    .find(|e| e.label == ann.label && e.cofactor_class == ann.cofactor_class)
+                {
+                    merge_chain_ids_sorted(&mut entry.chain_ids, &absorbed_ids);
+                    entry.bayesian_posterior = absorbed_post;
                 }
-                merge_chain_ids_sorted(&mut cofactors[existing_idx].chain_ids, &absorbed_ids);
-                cofactors.retain(|e| {
-                    !(e.provenance < upgraded
-                        && canonical_cofactor_chemical_group(&e.label, e.cofactor_class)
-                            == Some(group))
-                });
             }
         } else if ann.provenance == cofactors[existing_idx].provenance {
             cofactors[existing_idx].binding_span = merge_overlapping_binding_spans(
@@ -3019,41 +3167,28 @@ pub(crate) fn upsert_cofactor_annotation_canonical(
             && canonical_cofactor_chemical_group(&e.label, e.cofactor_class) == Some(group)
         {
             merge_chain_ids_sorted(&mut e.chain_ids, &ann.chain_ids);
+            e.bayesian_posterior =
+                merge_cofactor_bayesian_posterior(e.bayesian_posterior, ann.bayesian_posterior);
             had_higher = true;
         }
     }
     if had_higher {
         return;
     }
-    let mut absorbed_ids = Vec::new();
-    for e in cofactors.iter() {
-        if e.provenance < ann.provenance
-            && canonical_cofactor_chemical_group(&e.label, e.cofactor_class) == Some(group)
-        {
-            absorbed_ids.extend_from_slice(&e.chain_ids);
-        }
-    }
-    merge_chain_ids_sorted(&mut ann.chain_ids, &absorbed_ids);
-    cofactors.retain(|e| {
-        !(e.provenance < ann.provenance
-            && canonical_cofactor_chemical_group(&e.label, e.cofactor_class) == Some(group))
-    });
+    absorb_lower_provenance_group_entries(
+        cofactors,
+        group,
+        ann.provenance,
+        &mut ann.chain_ids,
+        &mut ann.bayesian_posterior,
+    );
     if ann.provenance != crate::dto::CofactorProvenance::PdbHolo
         && let Some(existing) = cofactors.iter_mut().find(|e| {
             e.provenance == ann.provenance
                 && canonical_cofactor_chemical_group(&e.label, e.cofactor_class) == Some(group)
         })
     {
-        if (ann.label.len(), ann.label.as_str()) < (existing.label.len(), existing.label.as_str()) {
-            merge_chain_ids_sorted(&mut ann.chain_ids, &existing.chain_ids);
-            ann.binding_span =
-                merge_overlapping_binding_spans(ann.binding_span, existing.binding_span);
-            *existing = ann;
-        } else {
-            merge_chain_ids_sorted(&mut existing.chain_ids, &ann.chain_ids);
-            existing.binding_span =
-                merge_overlapping_binding_spans(existing.binding_span, ann.binding_span);
-        }
+        merge_equal_provenance_cofactor_entry(existing, ann);
         return;
     }
     cofactors.push(ann);
@@ -3069,6 +3204,7 @@ pub(crate) fn annotation_from_verified_3d_code(
     annotation_from_verified_3d_entry(VerifiedHoloCofactor {
         code,
         binding_span: None,
+        bayesian_posterior: None,
     })
 }
 
@@ -3088,6 +3224,7 @@ pub(crate) fn annotation_from_verified_3d_entry(
         verified_3d: provenance.is_verified_3d(),
         binding_span: entry.binding_span,
         chain_ids: Vec::new(),
+        bayesian_posterior: entry.bayesian_posterior,
     })
 }
 
@@ -3107,6 +3244,7 @@ pub(crate) fn annotation_from_cofactor_hint(
         verified_3d: provenance.is_verified_3d(),
         binding_span: None,
         chain_ids: Vec::new(),
+        bayesian_posterior: None,
     }
 }
 

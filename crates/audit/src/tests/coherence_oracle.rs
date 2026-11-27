@@ -1356,6 +1356,7 @@ fn rule17_violation_cofactor_contact_without_cofactor_positive_and_negative() {
         verified_3d: true,
         chain_ids: vec![1],
         binding_span: None,
+        bayesian_posterior: None,
     }];
     let mut rep = single_chain_report(ch);
     assert!(check_report_coherence(&rep).is_empty());

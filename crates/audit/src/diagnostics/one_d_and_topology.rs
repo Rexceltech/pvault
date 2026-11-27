@@ -22,7 +22,7 @@ use pvault_core::biophysics::{
     EffectiveExpressionHost, LinkerClass, MembraneNTermTopology, NglycOccupancyTier,
     TopologySpanKind,
 };
-use pvault_core::types::{Construct, ConstructPos1, ConstructSpan1, FrameMaskRef};
+use pvault_core::types::{ConstructPos1, ConstructSpan1};
 
 /// Emits an explicit `SELENOCYSTEINE_UGA_STOP_RISK` warning whenever a construct chain encodes
 /// one or more selenocysteine (`U`) residues, which require UGA stop-codon recoding (`SECIS`
@@ -1136,17 +1136,31 @@ fn append_chain_boundary_cap_diagnostic(
 }
 
 pub(super) fn append_chain_signal_and_tm_diagnostics(
-    chain: &ChainViabilityDto,
-    policy: AuditPolicyContext,
-    biology: ChainBiologyClass,
+    input: &super::ChainDiagnosticsInput<'_>,
     term_arch: &TerminalArchitecture<'_>,
-    crop_decision: &CropDecision,
-    quaternary_interface_mask: FrameMaskRef<'_, Construct>,
+    bayesian_evidence: &crate::chain_eval::ChainBayesianEvidence,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
+    let chain = input.chain;
+    let policy = input.policy;
+    let biology = input.biology;
+    let crop_decision = input.crop_decision;
+    let quaternary_interface_mask = input.quaternary_interface_mask;
     let intent = policy.intent;
-    term_arch.append_signal_peptide_diagnostics(chain, crop_decision, out);
-    append_chain_tm_diagnostics(chain, policy, biology, crop_decision, out);
+    term_arch.append_signal_peptide_diagnostics(
+        chain,
+        crop_decision,
+        bayesian_evidence.sp_vs_tm1.as_ref(),
+        out,
+    );
+    append_chain_tm_diagnostics(
+        chain,
+        policy,
+        biology,
+        crop_decision,
+        bayesian_evidence.strongest_tm_helix.as_ref(),
+        out,
+    );
     let Some(crop) = chain.soluble_core_crop.as_ref() else {
         return;
     };
@@ -1218,11 +1232,24 @@ const fn membrane_tm_confirmed_host_context(host: EffectiveExpressionHost) -> &'
     }
 }
 
+fn with_opt_tm_posterior(
+    item: ConstructDiagnosticItemDto,
+    tm_posterior: Option<&pvault_core::biophysics::TmHelixPosterior>,
+) -> ConstructDiagnosticItemDto {
+    match tm_posterior {
+        Some(post) => item.with_calibrated_evidence(
+            pvault_core::biophysics::project_tm_helix_diagnostic_evidence(post),
+        ),
+        None => item,
+    }
+}
+
 fn append_chain_tm_diagnostics(
     chain: &ChainViabilityDto,
     policy: AuditPolicyContext,
     biology: ChainBiologyClass,
     crop_decision: &CropDecision,
+    tm_posterior: Option<&pvault_core::biophysics::TmHelixPosterior>,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
     let intent = policy.intent;
@@ -1261,20 +1288,19 @@ fn append_chain_tm_diagnostics(
                     Some("membrane".to_owned()),
                 )
             };
-            out.push(
-                ConstructDiagnosticItemDto::for_chain(
-                    chain,
-                    ConstructDiagnosticSeverity::Error,
-                    cat,
-                    offending_tm_span,
-                    AuditDiagnosticCode::TmInCytosolic,
-                    format!(
-                        "{tm} α-helical transmembrane helix/helices detected (Hessa ΔG_app <= 0 kcal/mol) under Cytosolic expression intent."
-                    ),
-                )
-                .with_remediation(rem)
-                .with_opt_action(action_kind, action_payload),
-            );
+            let item = ConstructDiagnosticItemDto::for_chain(
+                chain,
+                ConstructDiagnosticSeverity::Error,
+                cat,
+                offending_tm_span,
+                AuditDiagnosticCode::TmInCytosolic,
+                format!(
+                    "{tm} α-helical transmembrane helix/helices detected (Hessa ΔG_app <= 0 kcal/mol) under Cytosolic expression intent."
+                ),
+            )
+            .with_remediation(rem)
+            .with_opt_action(action_kind, action_payload);
+            out.push(with_opt_tm_posterior(item, tm_posterior));
         }
         (ConstructCompartmentIntent::Secreted, tm) if tm >= 1 => {
             let rem = if can_crop_tm && preserves_native_sp {
@@ -1289,23 +1315,22 @@ fn append_chain_tm_diagnostics(
                 "Switch compartment intent to Membrane or truncate transmembrane anchor(s) to a soluble ectodomain."
                     .to_owned()
             };
-            out.push(
-                ConstructDiagnosticItemDto::for_chain(
-                    chain,
-                    ConstructDiagnosticSeverity::Warning,
-                    cat,
-                    offending_tm_span,
-                    AuditDiagnosticCode::TmAnchorInSecreted,
-                    format!(
-                        "{tm} mature-chain transmembrane anchor(s) detected under Secreted intent; construct will remain membrane-tethered."
-                    ),
-                )
-                .with_remediation(rem)
-                .with_opt_action(
-                    can_crop_tm.then_some(DiagnosticActionKind::CropCore),
-                    crop_payload,
+            let item = ConstructDiagnosticItemDto::for_chain(
+                chain,
+                ConstructDiagnosticSeverity::Warning,
+                cat,
+                offending_tm_span,
+                AuditDiagnosticCode::TmAnchorInSecreted,
+                format!(
+                    "{tm} mature-chain transmembrane anchor(s) detected under Secreted intent; construct will remain membrane-tethered."
                 ),
+            )
+            .with_remediation(rem)
+            .with_opt_action(
+                can_crop_tm.then_some(DiagnosticActionKind::CropCore),
+                crop_payload,
             );
+            out.push(with_opt_tm_posterior(item, tm_posterior));
         }
         (ConstructCompartmentIntent::Membrane, tm) if tm >= 1 => {
             let host_context = membrane_tm_confirmed_host_context(policy.effective_host);
@@ -2522,6 +2547,18 @@ fn append_active_nglyc_outcome(
         } else {
             String::new()
         };
+        let best_nglyc_site = confident_lumenal
+            .iter()
+            .copied()
+            .max_by(|a, b| {
+                a.posterior
+                    .p_glycosylated
+                    .total_cmp(&b.posterior.p_glycosylated)
+                    .then_with(|| b.span.start_1based().cmp(&a.span.start_1based()))
+            })
+            .unwrap_or(first_site);
+        let nglyc_ev =
+            pvault_core::biophysics::project_nglyc_diagnostic_evidence(&best_nglyc_site.posterior);
         out.push(
             ConstructDiagnosticItemDto::for_chain(
                 chain,
@@ -2536,7 +2573,8 @@ fn append_active_nglyc_outcome(
                     first_span.end_1based()
                 ),
             )
-            .with_remediation(remediation),
+            .with_remediation(remediation)
+            .with_calibrated_evidence(nglyc_ev),
         );
     } else if nglyc_sites
         .iter()
@@ -2884,6 +2922,7 @@ mod tests {
                 verified_3d: true,
                 binding_span: None,
                 chain_ids: Vec::new(),
+                bayesian_posterior: None,
             },
             crate::dto::CofactorAnnotationDto {
                 label: "STI".to_owned(),
@@ -2892,6 +2931,7 @@ mod tests {
                 verified_3d: true,
                 binding_span: None,
                 chain_ids: Vec::new(),
+                bayesian_posterior: None,
             },
         ];
         let mut out = Vec::new();

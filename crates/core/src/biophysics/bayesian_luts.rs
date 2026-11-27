@@ -115,3 +115,28 @@ pub(super) const COFACTOR_HOLO_MAX_LLR: f64 = 5.0;
 pub(super) const COFACTOR_APO_SCALE: f64 = -1.80;
 /// Lower cap (`-3.5` nats) on experimental-apo negative log-odds evidence.
 pub(super) const COFACTOR_APO_MIN_LLR: f64 = -3.5;
+
+/// Strict Option 1 held-out 10-bin ECE exposure ceiling (`INV-AUDIT-BAYESIAN-CALIBRATION-1`).
+pub const CALIBRATION_ECE_EXPOSURE_CEILING: f64 = 0.08;
+
+/// Empirical zero-leakage 5-fold cross-validated scalar temperature $T$ (`Guo et al., 2017`) and
+/// held-out calibration metrics (`2026-11-27-wave3-pr9-rm128-calibration.{json,md}`).
+pub(super) const CALIB_SP_VS_TM1_TEMP: f64 = 1.098_213;
+pub(super) const CALIB_SP_VS_TM1_OOF_ECE: f64 = 0.008_817;
+pub(super) const CALIB_SP_VS_TM1_OOF_BRIER: f64 = 0.027_727;
+
+pub(super) const CALIB_TM_HELIX_1D_TEMP: f64 = 1.566_174;
+pub(super) const CALIB_TM_HELIX_1D_OOF_ECE: f64 = 0.034_807;
+pub(super) const CALIB_TM_HELIX_1D_OOF_BRIER: f64 = 0.100_672;
+
+pub(super) const CALIB_SECRETED_NGLYC_TEMP: f64 = 4.008_563;
+pub(super) const CALIB_SECRETED_NGLYC_OOF_ECE: f64 = 0.088_271;
+pub(super) const CALIB_SECRETED_NGLYC_OOF_BRIER: f64 = 0.240_136;
+
+pub(super) const CALIB_COFACTOR_TEMP: f64 = 1.0;
+pub(super) const CALIB_COFACTOR_OOF_ECE: f64 = 1.0;
+pub(super) const CALIB_COFACTOR_OOF_BRIER: f64 = 1.0;
+
+pub(super) const CALIB_SP_CYS_TEMP: f64 = 1.0;
+pub(super) const CALIB_SP_CYS_OOF_ECE: f64 = 0.007_010;
+pub(super) const CALIB_SP_CYS_OOF_BRIER: f64 = 0.016_937;

@@ -639,6 +639,19 @@ impl From<CliAuditDetail> for pvault_audit::AuditDetailLevel {
     }
 }
 
+#[derive(Args, Debug, Default)]
+pub(crate) struct AuditOutputArgs {
+    /// Optional output path to write the full JSON construct audit & DMS landscape report
+    #[arg(short, long)]
+    pub(crate) output: Option<PathBuf>,
+    /// Emit structured JSON output
+    #[arg(long)]
+    pub(crate) json: bool,
+    /// Show per-issue Bayesian glass-box evidence terms under probabilistic diagnostics
+    #[arg(long)]
+    pub(crate) verbose: bool,
+}
+
 #[derive(Args, Debug)]
 pub(crate) struct AuditArgs {
     /// Path to the `.pvault` file
@@ -707,12 +720,8 @@ pub(crate) struct AuditArgs {
     /// Optional output path to write a Twist/IDT order-ready `.csv` file atomically (implies `--emit-dna`)
     #[arg(long)]
     pub(crate) emit_dna_csv: Option<PathBuf>,
-    /// Optional output path to write the full JSON construct audit & DMS landscape report
-    #[arg(short, long)]
-    pub(crate) output: Option<PathBuf>,
-    /// Emit structured JSON output
-    #[arg(long)]
-    pub(crate) json: bool,
+    #[command(flatten)]
+    pub(crate) output_opts: AuditOutputArgs,
 }
 
 impl InspectArgs {

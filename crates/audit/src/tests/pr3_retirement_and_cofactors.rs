@@ -580,6 +580,7 @@ fn pr3_cofactor_pocket_mask_protects_pross_without_inflating_interface_count_and
 
             chain_ids: Vec::new(),
             binding_span: None,
+            bayesian_posterior: None,
         },
         CofactorAnnotationDto {
             label: "UPG".to_owned(),
@@ -589,6 +590,7 @@ fn pr3_cofactor_pocket_mask_protects_pross_without_inflating_interface_count_and
 
             chain_ids: Vec::new(),
             binding_span: None,
+            bayesian_posterior: None,
         },
     ];
     let mut out_diags = Vec::new();
@@ -1160,27 +1162,30 @@ fn req2_terminal_15aa_ssot_afdb_and_pdb_seqres_and_soluble_core_crop_available()
 fn req3_small_molecule_ligand_routing_pocket_protection_and_non_leaky_provenance() {
     use crate::dto::CofactorProvenance;
 
+    let mk = |label: &str, cofactor_class, provenance, verified_3d| CofactorAnnotationDto {
+        label: label.to_owned(),
+        cofactor_class,
+        provenance,
+        verified_3d,
+        chain_ids: Vec::new(),
+        binding_span: None,
+        bayesian_posterior: None,
+    };
     let seq = parse_res(&"A".repeat(60));
     let mut ch_otsa = super::fixtures::make_minimal_chain_dto(&seq);
     ch_otsa.cofactors = vec![
-        CofactorAnnotationDto {
-            label: "UDP".to_owned(),
-            cofactor_class: CofactorClass::ReversibleCatalyticSubstrate,
-            provenance: CofactorProvenance::PdbHolo,
-            verified_3d: true,
-
-            chain_ids: Vec::new(),
-            binding_span: None,
-        },
-        CofactorAnnotationDto {
-            label: "VDO".to_owned(),
-            cofactor_class: CofactorClass::SmallMoleculeLigandOrInhibitor,
-            provenance: CofactorProvenance::PdbHolo,
-            verified_3d: true,
-
-            chain_ids: Vec::new(),
-            binding_span: None,
-        },
+        mk(
+            "UDP",
+            CofactorClass::ReversibleCatalyticSubstrate,
+            CofactorProvenance::PdbHolo,
+            true,
+        ),
+        mk(
+            "VDO",
+            CofactorClass::SmallMoleculeLigandOrInhibitor,
+            CofactorProvenance::PdbHolo,
+            true,
+        ),
     ];
     let mut otsa_diags = Vec::new();
     let otsa_cofs =
@@ -1207,15 +1212,12 @@ fn req3_small_molecule_ligand_routing_pocket_protection_and_non_leaky_provenance
 
     // Inhibitor-only emits neutral COFACTOR_SMALL_MOLECULE_LIGAND_NOTE
     let mut ch_inh = super::fixtures::make_minimal_chain_dto(&seq);
-    ch_inh.cofactors = vec![CofactorAnnotationDto {
-        label: "STI".to_owned(),
-        cofactor_class: CofactorClass::SmallMoleculeLigandOrInhibitor,
-        provenance: CofactorProvenance::PdbHolo,
-        verified_3d: true,
-
-        chain_ids: Vec::new(),
-        binding_span: None,
-    }];
+    ch_inh.cofactors = vec![mk(
+        "STI",
+        CofactorClass::SmallMoleculeLigandOrInhibitor,
+        CofactorProvenance::PdbHolo,
+        true,
+    )];
     let mut inh_diags = Vec::new();
     let _ =
         crate::AuditSvc::<LocalMmapStorage>::collect_complex_cofactors(&[ch_inh], &mut inh_diags);
@@ -1234,25 +1236,19 @@ fn req3_small_molecule_ligand_routing_pocket_protection_and_non_leaky_provenance
 
     // Non-leaky wording: 1D prosthetic motif on Chain 1 + 3D holo substrate on Chain 2 MUST NOT call Chain 1 verified
     let mut ch_motif = super::fixtures::make_minimal_chain_dto(&seq);
-    ch_motif.cofactors = vec![CofactorAnnotationDto {
-        label: "GATA / FCS-Like C4 Zinc Finger".to_owned(),
-        cofactor_class: CofactorClass::ProstheticMetalOrRedox,
-        provenance: CofactorProvenance::Motif1d,
-        verified_3d: false,
-
-        chain_ids: Vec::new(),
-        binding_span: None,
-    }];
+    ch_motif.cofactors = vec![mk(
+        "GATA / FCS-Like C4 Zinc Finger",
+        CofactorClass::ProstheticMetalOrRedox,
+        CofactorProvenance::Motif1d,
+        false,
+    )];
     let mut ch_holo_sub = super::fixtures::make_minimal_chain_dto(&seq);
-    ch_holo_sub.cofactors = vec![CofactorAnnotationDto {
-        label: "ATP".to_owned(),
-        cofactor_class: CofactorClass::ReversibleCatalyticSubstrate,
-        provenance: CofactorProvenance::PdbHolo,
-        verified_3d: true,
-
-        chain_ids: Vec::new(),
-        binding_span: None,
-    }];
+    ch_holo_sub.cofactors = vec![mk(
+        "ATP",
+        CofactorClass::ReversibleCatalyticSubstrate,
+        CofactorProvenance::PdbHolo,
+        true,
+    )];
     let mut leak_diags = Vec::new();
     let _ = crate::AuditSvc::<LocalMmapStorage>::collect_complex_cofactors(
         &[ch_motif, ch_holo_sub],
@@ -1283,6 +1279,7 @@ fn req3_small_molecule_motif1d_never_claims_3d_pocket_protection() {
 
         chain_ids: Vec::new(),
         binding_span: None,
+        bayesian_posterior: None,
     }];
     let mut ec_diags = Vec::new();
     let _ = crate::AuditSvc::<LocalMmapStorage>::collect_complex_cofactors(&[ch_ec], &mut ec_diags);
@@ -1527,6 +1524,7 @@ fn eb_pfam_active_ccd_parity() {
             verified_3d: false,
             chain_ids: Vec::new(),
             binding_span: None,
+            bayesian_posterior: None,
         }];
         let holo = annotation_from_verified_3d_code(code).expect("holo ann");
         upsert_cofactor_annotation_canonical(&mut cofs, holo);

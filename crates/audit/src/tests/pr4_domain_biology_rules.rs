@@ -783,6 +783,7 @@ fn make_gr_fixture() -> (
         verified_3d: true,
         binding_span: Some(cspan(30, 90)),
         chain_ids: vec![1],
+        bayesian_posterior: None,
     };
     let nad_cof = CofactorAnnotationDto {
         label: "NAP".to_owned(),
@@ -791,6 +792,7 @@ fn make_gr_fixture() -> (
         verified_3d: true,
         binding_span: Some(cspan(30, 90)),
         chain_ids: vec![1],
+        bayesian_posterior: None,
     };
     (gr_seq, gr_surf, fad_cof, nad_cof)
 }
@@ -951,6 +953,7 @@ fn pr4_req4_pure_antibody_substrate_gate_ssot_and_chimera_controls() {
         verified_3d: true,
         binding_span: Some(cspan(10, 40)),
         chain_ids: vec![1],
+        bayesian_posterior: None,
     };
     let drug_ann = CofactorAnnotationDto {
         label: "VDO".to_owned(),
@@ -959,6 +962,7 @@ fn pr4_req4_pure_antibody_substrate_gate_ssot_and_chimera_controls() {
         verified_3d: true,
         binding_span: Some(cspan(50, 80)),
         chain_ids: vec![1],
+        bayesian_posterior: None,
     };
     let ab_bio = ChainBiologyClass {
         topology: ChainTopologyClass::Globular,

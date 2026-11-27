@@ -39,6 +39,8 @@ fn mk_issue(
         remediation: remediation.map(str::to_owned),
         action_kind: None,
         action_payload: None,
+        posterior_probability: None,
+        evidence_terms: Vec::new(),
     }
 }
 
@@ -339,6 +341,7 @@ fn rm144_standard_wire_ndegron_compaction_and_homomer_buffer_cofactor_hygiene() 
         verified_3d: false,
         binding_span: None,
         chain_ids: vec![1],
+        bayesian_posterior: None,
     };
     let mut diags_fes_mam = Vec::new();
     crate::AuditSvc::<'_, pvault_storage::backend::LocalMmapStorage>::emit_classified_cofactor_diagnostics_with_host(

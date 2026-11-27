@@ -849,9 +849,10 @@ fn pr1_req4_sterically_filtered_nglyc_info_diagnostic_bounds_and_host_gates() {
                 raw_has_native_leading_sp: false,
                 suite_flags: AuditSuiteRequestFlags::default(),
             },
-            ChainSupplementalDiagInputs {
+            &ChainSupplementalDiagInputs {
                 pyrrolysine_positions: &[],
                 sterically_filtered_nglyc_sites: &many_filtered,
+                bayesian_evidence: crate::chain_eval::ChainBayesianEvidence::default(),
             },
         )
     };

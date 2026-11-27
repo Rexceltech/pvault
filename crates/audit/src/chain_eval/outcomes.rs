@@ -28,6 +28,19 @@ use pvault_core::epistasis::ConstructFitnessSummary;
 use pvault_core::types::{CofactorClass, ConstructPos1, ConstructSpan1, Residue};
 use pvault_query::service::ConstructRescueReportDto;
 
+/// Stack-`Copy` per-chain Bayesian glass-box posterior evidence carrier threaded from
+/// `chain_eval/` into `diagnostics/` (`RM-128` Phase 2B, `INV-AUDIT-BAYESIAN-CALIBRATION-1`).
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub(crate) struct ChainBayesianEvidence {
+    /// Probabilistic `SP-vs-TM1` posterior strictly when evaluated under `Predicted` provenance
+    /// without upstream deterministic `.pdom`/3D-disulfide or cytoplasmic SP retraction (`None` for
+    /// `Curated` or retracted SPs).
+    pub(crate) sp_vs_tm1: Option<pvault_core::biophysics::NTermSpVsTm1Posterior>,
+    /// Strongest retained transmembrane helix posterior on this chain (incorporating Hessa
+    /// `ΔG_app`, multi-pass cooperative stabilization, and any 3D lipid-belt/globular-domain terms).
+    pub(crate) strongest_tm_helix: Option<pvault_core::biophysics::TmHelixPosterior>,
+}
+
 /// Closed 1-byte classification of why soluble-core cropping trimmed terminal overhang(s)
 /// (`INV-W3-1`).
 #[repr(u8)]

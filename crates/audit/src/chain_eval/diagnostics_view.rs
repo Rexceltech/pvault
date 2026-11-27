@@ -263,6 +263,7 @@ struct ChainEvoFinalizeMeta<'a> {
     liability_motifs: &'a [StructuredLiabilityMotif],
     biology: ChainBiologyClass,
     copy_stoichiometry: super::ChainCopyStoichiometry,
+    bayesian_evidence: super::ChainBayesianEvidence,
 }
 
 /// Evaluates the Hebditch et al. (2017) `Protein-Sol` cytosolic *E. coli* solubility score
@@ -1177,6 +1178,7 @@ pub(super) fn assemble_and_finalize_chain_viability(
         copy_stoichiometry: super::ChainCopyStoichiometry::from_is_multi_copy(
             input.is_multi_copy_expressed_class,
         ),
+        bayesian_evidence: parts.bayesian_evidence,
     };
     let diags = attach_variants_and_finalize_diagnostics(
         &mut dto,
@@ -2059,9 +2061,10 @@ fn build_mature_raw_chain_diagnostics(
                 has_dms_span: query.dms_span.is_some(),
             },
         },
-        ChainSupplementalDiagInputs {
+        &ChainSupplementalDiagInputs {
             pyrrolysine_positions: &pyrrolysine_positions,
             sterically_filtered_nglyc_sites: nglyc.sterically_filtered_nglyc_sites,
+            bayesian_evidence: evo_meta.bayesian_evidence,
         },
     )
 }
@@ -2409,9 +2412,21 @@ fn emit_cropped_core_diagnostics(
                 has_dms_span: ctx.query.dms_span.is_some(),
             },
         },
-        ChainSupplementalDiagInputs {
+        &ChainSupplementalDiagInputs {
             pyrrolysine_positions: ctx.cropped_pyl_positions,
             sterically_filtered_nglyc_sites: ctx.cropped_sterically_filtered_nglyc,
+            bayesian_evidence: super::ChainBayesianEvidence {
+                sp_vs_tm1: if ctx.rec_span.start_1based() == 1 {
+                    ctx.evo_meta.bayesian_evidence.sp_vs_tm1
+                } else {
+                    None
+                },
+                strongest_tm_helix: if cropped_view.tm_helices > 0 {
+                    ctx.evo_meta.bayesian_evidence.strongest_tm_helix
+                } else {
+                    None
+                },
+            },
         },
     )
 }
@@ -3115,6 +3130,7 @@ mod wave3b_dssp_boundary_tests {
             liability_motifs: &[],
             biology: ChainBiologyClass::default(),
             copy_stoichiometry: crate::chain_eval::ChainCopyStoichiometry::SingleCopy,
+            bayesian_evidence: crate::chain_eval::ChainBayesianEvidence::default(),
         }
     }
 

@@ -106,8 +106,11 @@ fn default_audit_args(vault: PathBuf) -> crate::AuditArgs {
         avoid_enzymes: None,
         emit_dna_gb: None,
         emit_dna_csv: None,
-        output: None,
-        json: true,
+        output_opts: crate::AuditOutputArgs {
+            output: None,
+            json: true,
+            verbose: false,
+        },
     }
 }
 

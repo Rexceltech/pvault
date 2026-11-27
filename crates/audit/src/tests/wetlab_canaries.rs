@@ -676,6 +676,8 @@ fn canary_wire_adt_types_and_complex_chain_ids() {
         remediation: Some("Use pH 8.5".to_owned()),
         action_kind: Some(DiagnosticActionKind::CropCore),
         action_payload: Some("1:50".to_owned()),
+        posterior_probability: None,
+        evidence_terms: Vec::new(),
     };
     assert_eq!(diag.code.as_str(), "COMPLEX_BUFFER_PH_CONFLICT");
     assert_eq!(
