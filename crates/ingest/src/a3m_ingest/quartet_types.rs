@@ -6,6 +6,7 @@ use super::{
     DEFAULT_MAX_IN_MEMORY_ARENA_BYTES, has_ext_ci, open_buffered_stream, pack_residues_5bit,
     packed_5bit_byte_len, parse_ascii_u32, trim_ascii_slice, unpack_residues_5bit,
 };
+use core::cell::Cell;
 use core::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 use memmap2::{Advice, Mmap};
 use pvault_core::types::{
@@ -17,7 +18,6 @@ use std::fs::File;
 use std::io::{BufRead, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Maximum canonical IUPAC residue length (`65,535` = `u16::MAX`) representable in a `.pvault`
 /// (`PVAULT30`) `RawSeqEntry`, `CompactDeltaOp`, and 1-based [`AccessionRange`](pvault_storage::metadata::accession::AccessionRange).
@@ -26,25 +26,73 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// skipped across `InMemoryQuartetCorpus`, `DirectFfindexCorpus`, and `UnifiedSpool` without aborting ingestion.
 pub const MAX_QUARTET_SEQ_LEN: usize = u16::MAX as usize;
 
-static LAST_QUARTET_OVERSIZE_SKIPPED: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    static LAST_QUARTET_OVERSIZE_SKIPPED: Cell<u64> = const { Cell::new(0) };
+}
 
 /// Returns the number of oversize (`> 65,535` canonical residues) quartet sequences skipped
-/// by the most recently completed quartet ingestion run in this process.
+/// by the most recently completed quartet ingestion run on the calling thread
+/// (`INV-INGEST-QUARTET-THREAD-ISOLATION-1`).
 #[inline]
 #[must_use]
 pub fn last_quartet_oversize_skipped_count() -> u64 {
-    LAST_QUARTET_OVERSIZE_SKIPPED.load(Ordering::Acquire)
+    LAST_QUARTET_OVERSIZE_SKIPPED.with(Cell::get)
 }
 
-/// Records the completed quartet run's skipped-oversize sequence count and emits a single
-/// summary diagnostic line to `stderr` when `skipped_oversize > 0`.
+/// Records the completed quartet run's skipped-oversize sequence count on the calling thread and
+/// emits a single summary diagnostic line to `stderr` when `skipped_oversize > 0`.
 #[inline]
 pub(crate) fn record_quartet_oversize_skipped_summary(skipped_oversize: u64) {
-    LAST_QUARTET_OVERSIZE_SKIPPED.store(skipped_oversize, Ordering::Release);
+    LAST_QUARTET_OVERSIZE_SKIPPED.with(|cell| cell.set(skipped_oversize));
     if skipped_oversize > 0 {
         eprintln!(
             "[pvault-ingest] quartet ingest skipped {skipped_oversize} sequence(s) exceeding {MAX_QUARTET_SEQ_LEN} canonical residues"
         );
+    }
+}
+
+/// Shared process-wide test synchronization lock guarding the global
+/// `pvault_storage::spool::evict_consumed_source_files_enabled()` flag across all `a3m_ingest`
+/// unit test modules (`INV-INGEST-QUARTET-THREAD-ISOLATION-1`).
+///
+/// Lock hierarchy: always acquire this lock **outer** to `GLOBAL_UNIPROT_REF_INGEST_TEST_LOCK`.
+#[cfg(test)]
+static GLOBAL_EVICT_SOURCE_TEST_RWLOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// Acquires a shared read guard guaranteeing `evict_consumed_source_files_enabled()` remains
+/// `false` while non-evicting quartet unit tests execute concurrently.
+#[cfg(test)]
+pub(super) fn evict_source_test_read_guard() -> std::sync::RwLockReadGuard<'static, ()> {
+    GLOBAL_EVICT_SOURCE_TEST_RWLOCK
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Exclusive RAII guard enabling `evict_consumed_source_files` for a single eviction test while
+/// holding the write lock, resetting the flag to `false` strictly before releasing the lock even
+/// on panic unwind (`INV-INGEST-QUARTET-THREAD-ISOLATION-1`).
+#[cfg(test)]
+pub(super) struct EvictSourceTestWriteGuard {
+    _write_guard: std::sync::RwLockWriteGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl EvictSourceTestWriteGuard {
+    pub(super) fn enable() -> Self {
+        let write_guard = GLOBAL_EVICT_SOURCE_TEST_RWLOCK
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pvault_storage::spool::set_evict_consumed_source_files(true);
+        Self {
+            _write_guard: write_guard,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for EvictSourceTestWriteGuard {
+    fn drop(&mut self) {
+        pvault_storage::spool::set_evict_consumed_source_files(false);
     }
 }
 

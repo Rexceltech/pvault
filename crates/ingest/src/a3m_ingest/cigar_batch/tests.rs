@@ -144,9 +144,11 @@ fn write_test_ffindex(
 fn test_exprofile_ffindex_quartet_in_memory_and_bucket_spool_bijection() -> anyhow::Result<()> {
     use crate::a3m_ingest::{
         ColabFoldQuartetLayout, IngestFormat, IngestSource,
-        parse_colabfold_tsv_quartet_with_limits, quartet_types::resolve_colabfold_tsv_quartet,
+        parse_colabfold_tsv_quartet_with_limits,
+        quartet_types::{evict_source_test_read_guard, resolve_colabfold_tsv_quartet},
     };
 
+    let _evict_read_guard = evict_source_test_read_guard();
     let dir = tempfile::tempdir()?;
     write_test_ffindex(
         dir.path(),
