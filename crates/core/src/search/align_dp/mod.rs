@@ -213,6 +213,8 @@ pub struct AlignerScratch {
     pub(super) h_row_i16: Vec<i16>,
     pub(super) f_row_i16: Vec<i16>,
     pub(super) simd_rows_i16: Vec<crate::simd::PrecomputedSimdRowI16>,
+    pub(super) striped_h_i32: Vec<crate::simd::SimdVecI32>,
+    pub(super) striped_e_i32: Vec<crate::simd::SimdVecI32>,
     pub(super) trace: Vec<u8>,
     pub(super) comp_bias: Vec<i8>,
     pub(super) corridor_h: Vec<i32>,
@@ -444,6 +446,8 @@ impl AlignerScratch {
             h_row_i16: Vec::new(),
             f_row_i16: Vec::new(),
             simd_rows_i16: Vec::new(),
+            striped_h_i32: Vec::new(),
+            striped_e_i32: Vec::new(),
             trace: Vec::new(),
             comp_bias: Vec::new(),
             corridor_h: Vec::new(),
@@ -465,6 +469,8 @@ impl AlignerScratch {
             h_row_i16: Vec::with_capacity(stride),
             f_row_i16: Vec::with_capacity(stride),
             simd_rows_i16: Vec::with_capacity(max_query_len),
+            striped_h_i32: Vec::new(),
+            striped_e_i32: Vec::new(),
             trace: Vec::with_capacity((max_query_len + 1) * stride),
             comp_bias: Vec::with_capacity(max_query_len),
             corridor_h: Vec::new(),
@@ -485,6 +491,8 @@ impl AlignerScratch {
         clear_and_trim_vec(&mut self.h_row_i16, MAX_TLS_ROW_CAP);
         clear_and_trim_vec(&mut self.f_row_i16, MAX_TLS_ROW_CAP);
         clear_and_trim_vec(&mut self.simd_rows_i16, MAX_TLS_ROW_CAP);
+        clear_and_trim_vec(&mut self.striped_h_i32, MAX_TLS_ROW_CAP / 8);
+        clear_and_trim_vec(&mut self.striped_e_i32, MAX_TLS_ROW_CAP / 8);
         clear_and_trim_vec(&mut self.trace, MAX_TLS_TRACE_CAP);
         clear_and_trim_vec(&mut self.comp_bias, MAX_TLS_ROW_CAP);
         clear_and_trim_vec(&mut self.corridor_h, MAX_TLS_ROW_CAP);

@@ -1246,12 +1246,18 @@ impl PrecomputedSimdRowI16 {
 
     #[inline]
     #[must_use]
-    const fn sub_score(&self, aa: usize) -> i16 {
+    pub(super) const fn sub_score_i8(&self, aa: usize) -> i8 {
         if aa < 16 {
-            self.lut_lo[aa] as i16
+            self.lut_lo[aa]
         } else {
-            self.lut_hi[aa - 16] as i16
+            self.lut_hi[aa - 16]
         }
+    }
+
+    #[inline]
+    #[must_use]
+    const fn sub_score(&self, aa: usize) -> i16 {
+        self.sub_score_i8(aa) as i16
     }
 }
 
@@ -3621,6 +3627,13 @@ impl SimdBitmaskCounter16 {
 
 #[cfg(test)]
 mod tests;
+
+pub mod i32_long;
+pub use i32_long::{
+    MAX_STRIPED_I32_GAP_MAGNITUDE, MAX_STRIPED_I32_QUERY_LEN, NEG_INF_I32, PAD_SENTINEL_I32,
+    SimdVecI32, StripedProfileI32, SubStripeI8, score_striped_i32_scalar, score_striped_i32_simd,
+    score_uniform_i32_matrix_scalar, score_uniform_i32_matrix_simd,
+};
 
 pub mod joint_local_sw;
 pub use joint_local_sw::{

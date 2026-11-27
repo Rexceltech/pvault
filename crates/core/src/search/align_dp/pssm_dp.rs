@@ -14,8 +14,9 @@ use super::{
 use crate::blosum::{BLOSUM62_BG_PROBS, BLOSUM62_SCORES};
 use crate::search::stats::{CompositionBiasMode, ScoringMode, compute_local_composition_bias};
 use crate::simd::{
-    MAX_I16_SCORE_ONLY_DP_LEN, NEG_INF_I16, PrecomputedSimdRowI16, StripedPssmProfileI16,
-    score_striped_pssm_i16_simd, score_uniform_i16_matrix_simd, select_max_i32,
+    MAX_I16_SCORE_ONLY_DP_LEN, NEG_INF_I16, PrecomputedSimdRowI16, StripedProfileI32,
+    StripedPssmProfileI16, score_striped_i32_simd, score_striped_pssm_i16_simd,
+    score_uniform_i16_matrix_simd, score_uniform_i32_matrix_simd, select_max_i32,
 };
 use crate::types::{Construct, DeltaOp, EntropyBin, ModelAtom, Residue, SequenceDelta};
 use std::sync::{LazyLock, OnceLock};
@@ -650,6 +651,8 @@ pub struct QueryPssmProfile {
     score_scale_q10: u16,
     striped_unbiased: OnceLock<Option<StripedPssmProfileI16>>,
     striped_local_bias: OnceLock<Option<StripedPssmProfileI16>>,
+    striped_i32_unbiased: OnceLock<Option<StripedProfileI32>>,
+    striped_i32_local_bias: OnceLock<Option<StripedProfileI32>>,
     simd_rows_unbiased: Vec<PrecomputedSimdRowI16>,
     simd_rows_local_bias: Vec<PrecomputedSimdRowI16>,
 }
@@ -794,6 +797,8 @@ impl QueryPssmProfile {
             score_scale_q10,
             striped_unbiased: OnceLock::new(),
             striped_local_bias: OnceLock::new(),
+            striped_i32_unbiased: OnceLock::new(),
+            striped_i32_local_bias: OnceLock::new(),
             simd_rows_unbiased,
             simd_rows_local_bias,
         }
@@ -807,6 +812,16 @@ impl QueryPssmProfile {
             })
             .collect();
         StripedPssmProfileI16::try_new(&self.rows, comp_bias, &gap_pairs)
+    }
+
+    fn build_striped_profile_i32(&self, comp_bias: &[i8]) -> Option<StripedProfileI32> {
+        let gap_pairs: Vec<(i32, i32)> = (0..self.rows.len())
+            .map(|q_idx| {
+                let col_gap = self.col_gap_penalty(q_idx);
+                (i32::from(col_gap.gap_open), i32::from(col_gap.gap_ext))
+            })
+            .collect();
+        StripedProfileI32::try_new(&self.rows, comp_bias, &gap_pairs)
     }
 
     /// Extracts a contiguous `[start..end)` query-column sub-window of this PSSM profile
@@ -998,6 +1013,26 @@ impl QueryPssmProfile {
     pub fn striped_local_bias(&self) -> Option<&StripedPssmProfileI16> {
         self.striped_local_bias
             .get_or_init(|| self.build_striped_profile(&self.local_comp_bias))
+            .as_ref()
+    }
+
+    /// Returns the lazily initialized unbiased 32-bit `i32` vertical Farrar striped SIMD profile
+    /// for `> MAX_I16_SCORE_ONLY_DP_LEN` scoring (`INV-SIMD-DP-I32-LONG-1`).
+    #[inline]
+    #[must_use]
+    pub fn striped_i32_unbiased(&self) -> Option<&StripedProfileI32> {
+        self.striped_i32_unbiased
+            .get_or_init(|| self.build_striped_profile_i32(&[]))
+            .as_ref()
+    }
+
+    /// Returns the lazily initialized `LocalSlidingWindow20`-biased 32-bit `i32` vertical Farrar
+    /// striped SIMD profile for `> MAX_I16_SCORE_ONLY_DP_LEN` scoring (`INV-SIMD-DP-I32-LONG-1`).
+    #[inline]
+    #[must_use]
+    pub fn striped_i32_local_bias(&self) -> Option<&StripedProfileI32> {
+        self.striped_i32_local_bias
+            .get_or_init(|| self.build_striped_profile_i32(&self.local_comp_bias))
             .as_ref()
     }
 
@@ -1499,6 +1534,100 @@ fn score_pass1_pssm_uniform_i16(
 }
 
 #[inline]
+fn score_pass1_pssm_uniform_i32(
+    query: &[Residue],
+    pssm: &QueryPssmProfile,
+    centroid: &[Residue],
+    precomputed_comp_bias: Option<&[i8]>,
+    scratch: &mut AlignerScratch,
+) -> Option<i32> {
+    let query_len = query.len();
+    let centroid_len = centroid.len();
+    let comp_bias: &[i8] = precomputed_comp_bias.unwrap_or(&scratch.comp_bias);
+
+    let is_unbiased = comp_bias.is_empty();
+    let is_local_bias = !is_unbiased
+        && (core::ptr::eq(comp_bias.as_ptr(), pssm.local_comp_bias().as_ptr())
+            || comp_bias == pssm.local_comp_bias());
+
+    if is_unbiased
+        && let Some(striped) = pssm.striped_i32_unbiased()
+        && striped.query_len() == query_len
+    {
+        return Some(score_striped_i32_simd(
+            striped,
+            centroid,
+            &mut scratch.striped_h_i32,
+            &mut scratch.striped_e_i32,
+        ));
+    }
+    if is_local_bias
+        && let Some(striped) = pssm.striped_i32_local_bias()
+        && striped.query_len() == query_len
+    {
+        return Some(score_striped_i32_simd(
+            striped,
+            centroid,
+            &mut scratch.striped_h_i32,
+            &mut scratch.striped_e_i32,
+        ));
+    }
+
+    let stride = centroid_len + 1;
+    let padded_stride = stride + 8;
+    scratch.h_row.clear();
+    scratch.h_row.resize(padded_stride, NEG_INF);
+    scratch.f_row.clear();
+    scratch.f_row.resize(padded_stride, NEG_INF);
+
+    if is_unbiased && pssm.simd_rows_unbiased().len() == query_len {
+        let h_row = &mut scratch.h_row[..padded_stride];
+        let f_row = &mut scratch.f_row[..padded_stride];
+        init_score_only_first_row(&mut h_row[..stride], centroid_len);
+        return Some(score_uniform_i32_matrix_simd(
+            pssm.simd_rows_unbiased(),
+            centroid,
+            h_row,
+            f_row,
+        ));
+    }
+    if is_local_bias && pssm.simd_rows_local_bias().len() == query_len {
+        let h_row = &mut scratch.h_row[..padded_stride];
+        let f_row = &mut scratch.f_row[..padded_stride];
+        init_score_only_first_row(&mut h_row[..stride], centroid_len);
+        return Some(score_uniform_i32_matrix_simd(
+            pssm.simd_rows_local_bias(),
+            centroid,
+            h_row,
+            f_row,
+        ));
+    }
+
+    scratch.simd_rows_i16.clear();
+    scratch.simd_rows_i16.reserve(query_len);
+    for q_idx in 0..query_len {
+        let q_bias = comp_bias.get(q_idx).copied().unwrap_or(0);
+        let col_gap = pssm.col_gap_penalty(q_idx);
+        let row = PrecomputedSimdRowI16::try_from_row(
+            pssm.row(q_idx),
+            q_bias,
+            i16::from(col_gap.gap_open),
+            i16::from(col_gap.gap_ext),
+        )?;
+        scratch.simd_rows_i16.push(row);
+    }
+    let h_row = &mut scratch.h_row[..padded_stride];
+    let f_row = &mut scratch.f_row[..padded_stride];
+    init_score_only_first_row(&mut h_row[..stride], centroid_len);
+    Some(score_uniform_i32_matrix_simd(
+        &scratch.simd_rows_i16[..query_len],
+        centroid,
+        h_row,
+        f_row,
+    ))
+}
+
+#[inline]
 fn score_pass1_pssm_with_options(
     query: &[Residue],
     pssm: &QueryPssmProfile,
@@ -1511,6 +1640,11 @@ fn score_pass1_pssm_with_options(
     if query_len.max(centroid_len) <= MAX_I16_SCORE_ONLY_DP_LEN
         && let Some(score) =
             score_pass1_pssm_uniform_i16(query, pssm, centroid, precomputed_comp_bias, scratch)
+    {
+        return score;
+    }
+    if let Some(score) =
+        score_pass1_pssm_uniform_i32(query, pssm, centroid, precomputed_comp_bias, scratch)
     {
         return score;
     }
@@ -3210,5 +3344,85 @@ mod tests {
             .is_none(),
             "Poly-X self-alignment must score <= 0 and be rejected by Local SW"
         );
+    }
+
+    #[test]
+    fn score_pass1_pssm_i32_simd_matches_full_traceback_above_1024aa() {
+        let mut scratch = AlignerScratch::new();
+        let make_seq = |len: usize, seed: usize| -> Vec<Residue> {
+            (0..len)
+                .map(|i| Residue::ALL[(i * 11 + seed * 23 + (i >> 3)) % 20])
+                .collect()
+        };
+        for &(q_len, c_len) in &[(1_025usize, 1_025usize), (2_048, 257), (3_144, 129)] {
+            let query = make_seq(q_len, 5);
+            let mut target = make_seq(c_len, 9);
+            let shared = q_len.min(c_len).min(110);
+            target[5..5 + shared].copy_from_slice(&query[40..40 + shared]);
+            target[12] = Residue::X;
+            target[13] = Residue::U;
+
+            let mut pssm = QueryPssmProfile::from_query_blosum62_prior(&query);
+            for (idx, cg) in pssm.col_gaps.iter_mut().enumerate() {
+                if idx % 7 == 0 {
+                    *cg = QueryColGapPenalty {
+                        gap_open: -14,
+                        gap_ext: -2,
+                    };
+                }
+            }
+
+            let full_unbiased = super::align_pssm_with_trace_into_scratch_with_options(
+                &query,
+                &pssm,
+                &target,
+                Some(&[]),
+                &mut scratch,
+            );
+            let p1_unbiased =
+                score_pass1_pssm_with_options(&query, &pssm, &target, Some(&[]), &mut scratch);
+            assert_eq!(
+                p1_unbiased, full_unbiased.score,
+                "unbiased PSSM Pass-1 i32 SIMD drift at ({q_len}, {c_len})"
+            );
+
+            let bias = pssm.local_comp_bias().to_vec();
+            let full_biased = super::align_pssm_with_trace_into_scratch_with_options(
+                &query,
+                &pssm,
+                &target,
+                Some(&bias),
+                &mut scratch,
+            );
+            let p1_biased =
+                score_pass1_pssm_with_options(&query, &pssm, &target, Some(&bias), &mut scratch);
+            assert_eq!(
+                p1_biased, full_biased.score,
+                "biased PSSM Pass-1 i32 SIMD drift at ({q_len}, {c_len})"
+            );
+
+            // Custom bias distinct from `pssm.local_comp_bias()` exercises `score_uniform_i32_matrix_simd`
+            let custom_bias: Vec<i8> = (0..q_len)
+                .map(|i| if i % 3 == 0 { -2 } else { 1 })
+                .collect();
+            let full_custom = super::align_pssm_with_trace_into_scratch_with_options(
+                &query,
+                &pssm,
+                &target,
+                Some(&custom_bias),
+                &mut scratch,
+            );
+            let p1_custom = score_pass1_pssm_with_options(
+                &query,
+                &pssm,
+                &target,
+                Some(&custom_bias),
+                &mut scratch,
+            );
+            assert_eq!(
+                p1_custom, full_custom.score,
+                "custom-biased PSSM Pass-1 i32 SIMD drift at ({q_len}, {c_len})"
+            );
+        }
     }
 }

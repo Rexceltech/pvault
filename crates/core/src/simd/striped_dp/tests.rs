@@ -120,3 +120,209 @@ fn precomputed_simd_row_i16_try_from_row_rejects_i8_overflow() {
     scores[0] = -120;
     assert!(PrecomputedSimdRowI16::try_from_row(&scores, -10, -11, -1).is_none());
 }
+
+fn step_row_by_row_scalar_reference(
+    raw_rows: &[[i8; Residue::COUNT]],
+    comp_bias: &[i8],
+    col_gaps: &[(i32, i32)],
+    centroid: &[Residue],
+) -> i32 {
+    let q_len = raw_rows.len();
+    let c_len = centroid.len();
+    if q_len == 0 || c_len == 0 {
+        return 0;
+    }
+    let mut h_row = vec![0i32; c_len + 1];
+    h_row[c_len] = NEG_INF_I32;
+    let mut f_row = vec![NEG_INF_I32; c_len + 1];
+    let inner_len = c_len - 1;
+
+    for q_idx in 0..q_len {
+        let is_last_q = q_idx + 1 == q_len;
+        let (go, ge) = col_gaps[q_idx];
+        let (e_open, e_ext) = if is_last_q { (0, 0) } else { (go, ge) };
+        let prev_h_diag = h_row[0];
+        h_row[0] = if is_last_q { NEG_INF_I32 } else { 0 };
+        f_row[0] = NEG_INF_I32;
+        let mut st = ScoreOnlySimdRowState {
+            prev_h_diag,
+            e_val: NEG_INF_I32,
+            h_left: h_row[0],
+            h_row: &mut h_row,
+            f_row: &mut f_row,
+        };
+        let params = ScoreOnlySimdRowParams {
+            scores_q: &raw_rows[q_idx],
+            q_bias: comp_bias.get(q_idx).copied().unwrap_or(0),
+            gap_open: go,
+            gap_ext: ge,
+            e_open,
+            e_ext,
+            neg_inf: NEG_INF_I32,
+        };
+        step_score_only_row_uniform_scalar(&centroid[..inner_len], params, &mut st);
+        let sub_last =
+            i32::from(raw_rows[q_idx][centroid[inner_len].as_usize()]) + i32::from(params.q_bias);
+        let h_up = st.h_row[c_len];
+        let f_curr = select_max_i32(st.f_row[c_len], h_up);
+        st.f_row[c_len] = f_curr;
+        let e_curr = select_max_i32(st.e_val + e_ext, st.h_left + e_open + e_ext);
+        let diag = st.prev_h_diag + sub_last;
+        st.h_row[c_len] = select_max_i32(select_max_i32(diag, f_curr), e_curr);
+    }
+    h_row[c_len].max(0)
+}
+
+#[test]
+fn i32_long_matrix_and_striped_match_scalar_across_tails_and_extremes() {
+    let mut v_h = Vec::new();
+    let mut v_e = Vec::new();
+    for centroid_len in [1usize, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 65] {
+        let centroid: Vec<Residue> = (0..centroid_len)
+            .map(|i| Residue::ALL[(i * 7 + 3) % Residue::COUNT])
+            .collect();
+        for query_len in [1usize, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 65] {
+            let mut raw_rows = Vec::with_capacity(query_len);
+            let mut comp_bias = Vec::with_capacity(query_len);
+            let mut col_gaps = Vec::with_capacity(query_len);
+            let mut row_major = Vec::with_capacity(query_len);
+            for q in 0..query_len {
+                let mut scores = [0i8; Residue::COUNT];
+                for (aa, slot) in scores.iter_mut().enumerate() {
+                    *slot = i8::try_from((q * 13 + aa * 7) % 19).unwrap_or(0) - 8;
+                }
+                let bias = i8::try_from(q % 7).unwrap_or(0) - 3;
+                let (go, ge) = match q % 4 {
+                    0 => (-11i32, -1i32),
+                    1 => (-25i32, -3i32),
+                    2 => (0i32, 0i32),
+                    _ => (-100i32, -20i32),
+                };
+                raw_rows.push(scores);
+                comp_bias.push(bias);
+                col_gaps.push((go, ge));
+                row_major.push(
+                    PrecomputedSimdRowI16::try_from_row(
+                        &scores,
+                        bias,
+                        i16::try_from(go).expect("go fits i16"),
+                        i16::try_from(ge).expect("ge fits i16"),
+                    )
+                    .expect("row fits i8"),
+                );
+            }
+
+            let ref_score =
+                step_row_by_row_scalar_reference(&raw_rows, &comp_bias, &col_gaps, &centroid);
+
+            let mut h_sc = vec![0i32; centroid_len + 9];
+            h_sc[centroid_len] = NEG_INF_I32;
+            let mut f_sc = vec![NEG_INF_I32; centroid_len + 9];
+            let mat_scalar =
+                score_uniform_i32_matrix_scalar(&row_major, &centroid, &mut h_sc, &mut f_sc);
+            assert_eq!(
+                mat_scalar, ref_score,
+                "matrix_scalar q={query_len} c={centroid_len}"
+            );
+
+            let mut h_sm = vec![0i32; centroid_len + 9];
+            h_sm[centroid_len] = NEG_INF_I32;
+            let mut f_sm = vec![NEG_INF_I32; centroid_len + 9];
+            let mat_simd =
+                score_uniform_i32_matrix_simd(&row_major, &centroid, &mut h_sm, &mut f_sm);
+            assert_eq!(
+                mat_simd, ref_score,
+                "matrix_simd q={query_len} c={centroid_len}"
+            );
+
+            let profile = StripedProfileI32::try_new(&raw_rows, &comp_bias, &col_gaps)
+                .expect("valid striped i32 profile");
+            let st_scalar = score_striped_i32_scalar(&profile, &centroid, &mut v_h, &mut v_e);
+            let st_simd = score_striped_i32_simd(&profile, &centroid, &mut v_h, &mut v_e);
+            assert_eq!(
+                st_scalar, ref_score,
+                "striped_scalar q={query_len} c={centroid_len}"
+            );
+            assert_eq!(
+                st_simd, ref_score,
+                "striped_simd q={query_len} c={centroid_len}"
+            );
+        }
+    }
+}
+
+#[test]
+fn i32_long_kernels_exact_parity_at_1025_2048_3144_4096_and_16384_no_overflow() {
+    let make_seq = |len: usize, seed: usize| -> Vec<Residue> {
+        (0..len)
+            .map(|i| Residue::ALL[(i * 17 + seed * 31 + (i >> 3)) % Residue::COUNT])
+            .collect()
+    };
+    let mut v_h = Vec::new();
+    let mut v_e = Vec::new();
+
+    for &(q_len, c_len) in &[
+        (1_025usize, 1_025usize),
+        (1_027, 1_031),
+        (2_048, 2_048),
+        (3_144, 1_029),
+        (1_029, 3_144),
+        (4_096, 513),
+    ] {
+        let query = make_seq(q_len, 1);
+        let mut centroid = make_seq(c_len, 2);
+        // Embed a conserved shared block with non-canonical X/U residues to exercise positive paths
+        let shared = q_len.min(c_len).min(240);
+        centroid[..shared].copy_from_slice(&query[..shared]);
+        centroid[17] = Residue::X;
+        centroid[19] = Residue::U;
+
+        let raw_rows: Vec<[i8; Residue::COUNT]> = query
+            .iter()
+            .map(|&r| crate::blosum::BLOSUM62_SCORES[r.as_usize()])
+            .collect();
+        let comp_bias: Vec<i8> = (0..q_len)
+            .map(|i| i8::try_from(i % 5).unwrap_or(0) - 2)
+            .collect();
+        let col_gaps = vec![(-11i32, -1i32); q_len];
+        let row_major: Vec<PrecomputedSimdRowI16> = raw_rows
+            .iter()
+            .zip(&comp_bias)
+            .map(|(r, &b)| PrecomputedSimdRowI16::try_from_row(r, b, -11, -1).expect("fits i8"))
+            .collect();
+
+        let ref_score =
+            step_row_by_row_scalar_reference(&raw_rows, &comp_bias, &col_gaps, &centroid);
+
+        let mut h_sm = vec![0i32; c_len + 9];
+        h_sm[c_len] = NEG_INF_I32;
+        let mut f_sm = vec![NEG_INF_I32; c_len + 9];
+        let mat_simd = score_uniform_i32_matrix_simd(&row_major, &centroid, &mut h_sm, &mut f_sm);
+        assert_eq!(
+            mat_simd, ref_score,
+            "matrix_simd mismatch at ({q_len}, {c_len})"
+        );
+
+        let profile = StripedProfileI32::try_new_uniform_blosum62(&query, &comp_bias, -11, -1)
+            .expect("striped profile");
+        let st_simd = score_striped_i32_simd(&profile, &centroid, &mut v_h, &mut v_e);
+        assert_eq!(
+            st_simd, ref_score,
+            "striped_simd mismatch at ({q_len}, {c_len})"
+        );
+    }
+
+    // 16,384 aa zero-overflow boundary verification (identical W = +11/res => 16,384 * 11 = 180,224)
+    let poly_w = vec![Residue::W; 16_384];
+    let profile_16k =
+        StripedProfileI32::try_new_uniform_blosum62(&poly_w, &[], -11, -1).expect("16k profile");
+    let score_16k_vs_64 = score_striped_i32_simd(&profile_16k, &poly_w[..64], &mut v_h, &mut v_e);
+    assert_eq!(score_16k_vs_64, 64 * 11);
+
+    // Out-of-range gaps and i8 bias overflow cleanly return None (triggering safe scalar fallback)
+    let mut extreme_row = [0i8; Residue::COUNT];
+    extreme_row[0] = 125;
+    assert!(StripedProfileI32::try_new(&[extreme_row], &[10], &[(-11, -1)]).is_none());
+    assert!(StripedProfileI32::try_new(&[[0i8; Residue::COUNT]], &[0], &[(-2_000, -1)]).is_none());
+    assert!(StripedProfileI32::try_new(&[[0i8; Residue::COUNT]], &[0], &[(1, -1)]).is_none());
+}

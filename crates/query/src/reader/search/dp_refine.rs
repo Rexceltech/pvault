@@ -20,6 +20,7 @@ use pvault_core::search::{
     PssmAlignmentOptions, PssmProjectedMemberSlab, PssmProjectedRowMeta, PssmSeedCentroid,
     QueryKmerScorer, QueryPssmProfile, SYNCMER_BYPASS_QUERY_LEN, SeqAlignmentOptions,
     align_pssm_to_scratch_target_with_score_floor, align_query_to_scratch_target_with_score_floor,
+    align_query_to_scratch_target_with_striped_profile,
     compute_karlin_altschul_stats_with_num_seqs, homolog_centroid_len_bounds,
     with_tls_aligner_scratch,
 };
@@ -880,7 +881,7 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
         }
         let ent_bins = self.unpack_centroid_entropy(c_idx, meta.centroid_len as usize);
         let min_score = self.min_pass1_score_for_len(meta.centroid_len);
-        let aln = align_query_to_scratch_target_with_score_floor(
+        let aln = align_query_to_scratch_target_with_striped_profile(
             self.query,
             SeqAlignmentOptions {
                 min_pct_id: self.params.min_pct_id,
@@ -890,6 +891,7 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
                 centroid_entropy_bins: ent_bins.as_deref(),
                 precomputed_comp_bias: self.precomputed_comp_bias(),
             },
+            self.hoisted_query_striped_i32(),
             scratch,
         )?;
         self.finalize_hit(c_idx, meta, &aln, ent_bins.as_deref())
@@ -908,7 +910,7 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
         let c_len = meta.centroid_len as usize;
         let ent_bins = self.unpack_centroid_entropy(c_idx, c_len);
         let min_score = self.min_pass1_score_for_len(meta.centroid_len);
-        let Some(aln) = align_query_to_scratch_target_with_score_floor(
+        let Some(aln) = align_query_to_scratch_target_with_striped_profile(
             self.query,
             SeqAlignmentOptions {
                 min_pct_id: self.params.min_pct_id,
@@ -918,6 +920,7 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
                 centroid_entropy_bins: ent_bins.as_deref(),
                 precomputed_comp_bias: self.precomputed_comp_bias(),
             },
+            self.hoisted_query_striped_i32(),
             scratch,
         ) else {
             return;

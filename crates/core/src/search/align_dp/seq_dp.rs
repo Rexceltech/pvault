@@ -12,7 +12,8 @@ use super::{
 use crate::blosum::BLOSUM62_SCORES;
 use crate::search::stats::{CompositionBiasMode, ScoringMode, compute_local_composition_bias};
 use crate::simd::{
-    MAX_I16_SCORE_ONLY_DP_LEN, NEG_INF_I16, PrecomputedSimdRowI16, score_uniform_i16_matrix_simd,
+    MAX_I16_SCORE_ONLY_DP_LEN, NEG_INF_I16, PrecomputedSimdRowI16, StripedProfileI32,
+    score_striped_i32_simd, score_uniform_i16_matrix_simd, score_uniform_i32_matrix_simd,
 };
 use crate::types::{EntropyBin, Residue};
 
@@ -64,6 +65,17 @@ pub fn align_query_to_centroid_with_seq_options(
     opts: SeqAlignmentOptions<'_>,
     scratch: &mut AlignerScratch,
 ) -> Option<CentroidAlignment> {
+    align_query_to_centroid_with_seq_options_and_profile(query, centroid, opts, None, scratch)
+}
+
+#[inline]
+fn align_query_to_centroid_with_seq_options_and_profile(
+    query: &[Residue],
+    centroid: &[Residue],
+    opts: SeqAlignmentOptions<'_>,
+    striped_i32: Option<&StripedProfileI32>,
+    scratch: &mut AlignerScratch,
+) -> Option<CentroidAlignment> {
     let query_len = query.len();
     let centroid_len = centroid.len();
     if query_len == 0 || centroid_len == 0 {
@@ -84,8 +96,13 @@ pub fn align_query_to_centroid_with_seq_options(
     let ScoringMode::StandardBlosum62 = opts.scoring_mode;
 
     if opts.min_score > i32::MIN {
-        let end_score =
-            score_pass1_seq_with_options(query, centroid, opts.precomputed_comp_bias, scratch);
+        let end_score = score_pass1_seq_with_options_and_profile(
+            query,
+            centroid,
+            opts.precomputed_comp_bias,
+            striped_i32,
+            scratch,
+        );
         if end_score < opts.min_score {
             return None;
         }
@@ -123,8 +140,27 @@ pub fn align_query_to_scratch_target_with_score_floor(
     opts: SeqAlignmentOptions<'_>,
     scratch: &mut AlignerScratch,
 ) -> Option<CentroidAlignment> {
+    align_query_to_scratch_target_with_striped_profile(query, opts, None, scratch)
+}
+
+/// Aligns `query` against `scratch.target_aa` with explicit [`SeqAlignmentOptions`] and an
+/// optional hoisted [`StripedProfileI32`] for `> MAX_I16_SCORE_ONLY_DP_LEN` Pass-1 score gating
+/// (`INV-SIMD-DP-I32-LONG-1`).
+#[must_use]
+pub fn align_query_to_scratch_target_with_striped_profile(
+    query: &[Residue],
+    opts: SeqAlignmentOptions<'_>,
+    striped_i32: Option<&StripedProfileI32>,
+    scratch: &mut AlignerScratch,
+) -> Option<CentroidAlignment> {
     let target_aa = core::mem::take(&mut scratch.target_aa);
-    let res = align_query_to_centroid_with_seq_options(query, &target_aa, opts, scratch);
+    let res = align_query_to_centroid_with_seq_options_and_profile(
+        query,
+        &target_aa,
+        opts,
+        striped_i32,
+        scratch,
+    );
     scratch.target_aa = target_aa;
     res
 }
@@ -351,10 +387,77 @@ fn score_pass1_seq_uniform_i16(
 }
 
 #[inline]
-fn score_pass1_seq_with_options(
+fn score_pass1_seq_uniform_i32(
     query: &[Residue],
     centroid: &[Residue],
     precomputed_comp_bias: Option<&[i8]>,
+    striped_i32: Option<&StripedProfileI32>,
+    scratch: &mut AlignerScratch,
+) -> Option<i32> {
+    let query_len = query.len();
+    let centroid_len = centroid.len();
+    if let Some(profile) = striped_i32
+        && profile.query_len() == query_len
+    {
+        return Some(score_striped_i32_simd(
+            profile,
+            centroid,
+            &mut scratch.striped_h_i32,
+            &mut scratch.striped_e_i32,
+        ));
+    }
+
+    let comp_bias: &[i8] = precomputed_comp_bias.unwrap_or(&scratch.comp_bias);
+    if query_len > MAX_I16_SCORE_ONLY_DP_LEN
+        && centroid_len >= 64
+        && let Some(profile) =
+            StripedProfileI32::try_new_uniform_blosum62(query, comp_bias, GAP_OPEN, GAP_EXTEND)
+    {
+        return Some(score_striped_i32_simd(
+            &profile,
+            centroid,
+            &mut scratch.striped_h_i32,
+            &mut scratch.striped_e_i32,
+        ));
+    }
+
+    let stride = centroid_len + 1;
+    let padded_stride = stride + 8;
+    scratch.h_row.clear();
+    scratch.h_row.resize(padded_stride, NEG_INF);
+    scratch.f_row.clear();
+    scratch.f_row.resize(padded_stride, NEG_INF);
+
+    scratch.simd_rows_i16.clear();
+    scratch.simd_rows_i16.reserve(query_len);
+    for (q_idx, &q_res) in query.iter().take(query_len).enumerate() {
+        let q_bias = comp_bias.get(q_idx).copied().unwrap_or(0);
+        let row = PrecomputedSimdRowI16::try_from_row(
+            &BLOSUM62_SCORES[q_res.as_usize()],
+            q_bias,
+            GAP_OPEN_I16,
+            GAP_EXTEND_I16,
+        )?;
+        scratch.simd_rows_i16.push(row);
+    }
+
+    let h_row = &mut scratch.h_row[..padded_stride];
+    let f_row = &mut scratch.f_row[..padded_stride];
+    init_score_only_first_row(&mut h_row[..stride], centroid_len);
+    Some(score_uniform_i32_matrix_simd(
+        &scratch.simd_rows_i16[..query_len],
+        centroid,
+        h_row,
+        f_row,
+    ))
+}
+
+#[inline]
+fn score_pass1_seq_with_options_and_profile(
+    query: &[Residue],
+    centroid: &[Residue],
+    precomputed_comp_bias: Option<&[i8]>,
+    striped_i32: Option<&StripedProfileI32>,
     scratch: &mut AlignerScratch,
 ) -> i32 {
     let query_len = query.len();
@@ -362,6 +465,11 @@ fn score_pass1_seq_with_options(
     if query_len.max(centroid_len) <= MAX_I16_SCORE_ONLY_DP_LEN
         && let Some(score) =
             score_pass1_seq_uniform_i16(query, centroid, precomputed_comp_bias, scratch)
+    {
+        return score;
+    }
+    if let Some(score) =
+        score_pass1_seq_uniform_i32(query, centroid, precomputed_comp_bias, striped_i32, scratch)
     {
         return score;
     }
@@ -615,5 +723,78 @@ mod tests {
         assert_eq!(pass1_pct, usize::from(mixed_aln.pct_id_aligned));
         assert_eq!(mixed_aln.pct_id_aligned, 50);
         assert_eq!(mixed_aln.compute_core_pct_id(&mixed, &conserved), 50);
+    }
+
+    #[test]
+    fn score_pass1_seq_i32_simd_matches_full_traceback_above_1024aa() {
+        let mut scratch = AlignerScratch::new();
+        let make_seq = |len: usize, seed: usize| -> Vec<Residue> {
+            (0..len)
+                .map(|i| Residue::ALL[(i * 19 + seed * 13 + (i >> 2)) % Residue::COUNT])
+                .collect()
+        };
+        for &(q_len, c_len) in &[
+            (1_025usize, 1_025usize),
+            (2_048, 300),
+            (300, 2_048),
+            (3_144, 160),
+        ] {
+            let query = make_seq(q_len, 3);
+            let mut centroid = make_seq(c_len, 7);
+            let shared = q_len.min(c_len).min(120);
+            centroid[10..10 + shared].copy_from_slice(&query[25..25 + shared]);
+            centroid[20] = Residue::X;
+            centroid[21] = Residue::U;
+
+            let full_unbiased =
+                align_with_trace_untrimmed_reference(&query, &centroid, &mut scratch);
+            let p1_unbiased = score_pass1_seq_with_options_and_profile(
+                &query,
+                &centroid,
+                None,
+                None,
+                &mut scratch,
+            );
+            assert_eq!(
+                p1_unbiased, full_unbiased.score,
+                "unbiased Pass-1 i32 SIMD drift at ({q_len}, {c_len})"
+            );
+
+            let profile =
+                StripedProfileI32::try_new_uniform_blosum62(&query, &[], GAP_OPEN, GAP_EXTEND)
+                    .expect("striped profile");
+            let p1_hoisted = score_pass1_seq_with_options_and_profile(
+                &query,
+                &centroid,
+                None,
+                Some(&profile),
+                &mut scratch,
+            );
+            assert_eq!(
+                p1_hoisted, full_unbiased.score,
+                "hoisted Pass-1 i32 SIMD drift at ({q_len}, {c_len})"
+            );
+
+            // Also verify LocalSlidingWindow20 composition-biased parity
+            let mut bias = Vec::new();
+            compute_local_composition_bias(&query, &mut bias);
+            let full_biased = align_with_trace_into_scratch_with_options(
+                &query,
+                &centroid,
+                Some(&bias),
+                &mut scratch,
+            );
+            let p1_biased = score_pass1_seq_with_options_and_profile(
+                &query,
+                &centroid,
+                Some(&bias),
+                None,
+                &mut scratch,
+            );
+            assert_eq!(
+                p1_biased, full_biased.score,
+                "biased Pass-1 i32 SIMD drift at ({q_len}, {c_len})"
+            );
+        }
     }
 }

@@ -42,6 +42,7 @@ mod wave2a_nglyc_tm_corrob;
 mod wave2b_dual_track_templates;
 mod wave2b_holo_consensus_and_biomt;
 mod wave3_adts;
+mod wave3_pr8_longseq_dp;
 mod wave3a_epistasis_dms_batch;
 mod wave3b_dssp_truncation_indels;
 mod wave4a_verdicts_and_depth;

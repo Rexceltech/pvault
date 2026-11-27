@@ -23,6 +23,7 @@ use pvault_core::search::{
     ScoringMode, compute_local_composition_bias, homolog_centroid_len_bounds,
     min_raw_score_for_e_value_with_num_seqs,
 };
+use pvault_core::simd::{MAX_I16_SCORE_ONLY_DP_LEN, StripedProfileI32};
 use pvault_core::types::{
     CentroidColSpan1, ClusterId, ConstructSpan1, EntropyBin, RawClusterMeta, Residue, SeqId,
     SequenceDelta, Span1,
@@ -30,10 +31,68 @@ use pvault_core::types::{
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::reader::VaultReader;
 use roaring::RoaringBitmap;
+use std::sync::OnceLock;
 
 pub(super) const SHORTLIST_CAP_SINGLE_PASS: usize = 256;
 pub(super) const SHORTLIST_CAP_TWO_PASS: usize = 4_096;
 pub(super) const SHORTLIST_CAP_SPARSE_QUERY: usize = 8_192;
+pub(super) const GIANT_QUERY_DP_LEN_THRESHOLD: usize = 2_048;
+pub(super) const ULTRA_GIANT_QUERY_DP_LEN_THRESHOLD: usize = 4_096;
+pub(super) const SHORTLIST_CAP_GIANT_PASS1: usize = 512;
+pub(super) const SHORTLIST_CAP_GIANT_SPARSE_PASS2: usize = 1_024;
+pub(super) const SHORTLIST_CAP_ULTRA_GIANT_PASS1: usize = 256;
+pub(super) const SHORTLIST_CAP_ULTRA_GIANT_SPARSE_PASS2: usize = 512;
+
+/// Closed length-tier ADT bounding Pass-1 and Pass-2 DP shortlist budgets on giant (`> 2,048 aa`)
+/// queries while preserving `<= 2,048 aa` sensitivity unchanged (`INV-GIANT-QUERY-CAP-4`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum GiantQueryBudgetTier {
+    StandardLe2048 = 0,
+    Long2049To4096 = 1,
+    UltraLongGt4096 = 2,
+}
+
+impl GiantQueryBudgetTier {
+    #[inline]
+    #[must_use]
+    pub const fn from_query_len(query_len: usize) -> Self {
+        if query_len <= GIANT_QUERY_DP_LEN_THRESHOLD {
+            Self::StandardLe2048
+        } else if query_len <= ULTRA_GIANT_QUERY_DP_LEN_THRESHOLD {
+            Self::Long2049To4096
+        } else {
+            Self::UltraLongGt4096
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn pass1_cap(self, pass_mode: HomologSearchPassMode) -> usize {
+        match pass_mode {
+            HomologSearchPassMode::SinglePassFast => SHORTLIST_CAP_SINGLE_PASS,
+            HomologSearchPassMode::TwoPassAdaptive
+            | HomologSearchPassMode::TwoPassForced
+            | HomologSearchPassMode::ThreePassIterative => match self {
+                Self::StandardLe2048 => SHORTLIST_CAP_TWO_PASS,
+                Self::Long2049To4096 => SHORTLIST_CAP_GIANT_PASS1,
+                Self::UltraLongGt4096 => SHORTLIST_CAP_ULTRA_GIANT_PASS1,
+            },
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn pass2_sparse_cap(self, pass_mode: HomologSearchPassMode) -> usize {
+        let base = self.pass1_cap(pass_mode);
+        let sparse = match self {
+            Self::StandardLe2048 => SHORTLIST_CAP_SPARSE_QUERY,
+            Self::Long2049To4096 => SHORTLIST_CAP_GIANT_SPARSE_PASS2,
+            Self::UltraLongGt4096 => SHORTLIST_CAP_ULTRA_GIANT_SPARSE_PASS2,
+        };
+        if base > sparse { base } else { sparse }
+    }
+}
 pub(super) const SPARSE_PASS1_HIT_THRESHOLD: usize = 128;
 pub(super) const MAX_PASS1_PROFILE_POOL: usize = 512;
 pub(super) const MAX_PASS1_PROFILE_SEEDS: usize = 64;
@@ -302,6 +361,7 @@ pub(super) struct HomologSearchContext<'a, S: VaultStorage> {
     pub(super) db_total_residues: u64,
     pub(super) db_num_seqs: u64,
     pub(super) query_comp_bias: Vec<i8>,
+    pub(super) query_striped_i32: OnceLock<Option<StripedProfileI32>>,
 }
 
 impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
@@ -343,7 +403,23 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
             db_total_residues,
             db_num_seqs,
             query_comp_bias,
+            query_striped_i32: OnceLock::new(),
         }
+    }
+
+    /// Returns a lazily hoisted [`StripedProfileI32`] for `> MAX_I16_SCORE_ONLY_DP_LEN` queries
+    /// shared immutably across all Pass-1 Rayon worker threads (`INV-SIMD-DP-I32-LONG-1`).
+    #[inline]
+    pub(super) fn hoisted_query_striped_i32(&self) -> Option<&StripedProfileI32> {
+        if self.query.len() <= MAX_I16_SCORE_ONLY_DP_LEN {
+            return None;
+        }
+        self.query_striped_i32
+            .get_or_init(|| {
+                let bias = self.precomputed_comp_bias().unwrap_or(&[]);
+                StripedProfileI32::try_new_uniform_blosum62(self.query, bias, -11, -1)
+            })
+            .as_ref()
     }
 
     #[inline]
@@ -473,13 +549,18 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
     }
 
     #[inline]
+    pub(super) const fn budget_tier(&self) -> GiantQueryBudgetTier {
+        GiantQueryBudgetTier::from_query_len(self.query.len())
+    }
+
+    #[inline]
     pub(super) const fn shortlist_cap(&self) -> usize {
-        match self.params.pass_mode {
-            HomologSearchPassMode::SinglePassFast => SHORTLIST_CAP_SINGLE_PASS,
-            HomologSearchPassMode::TwoPassAdaptive
-            | HomologSearchPassMode::TwoPassForced
-            | HomologSearchPassMode::ThreePassIterative => SHORTLIST_CAP_TWO_PASS,
-        }
+        self.budget_tier().pass1_cap(self.params.pass_mode)
+    }
+
+    #[inline]
+    pub(super) const fn pass2_sparse_shortlist_cap(&self) -> usize {
+        self.budget_tier().pass2_sparse_cap(self.params.pass_mode)
     }
 }
 
