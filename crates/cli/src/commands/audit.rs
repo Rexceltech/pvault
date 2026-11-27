@@ -15,7 +15,7 @@ pub(crate) fn cmd_audit(
 ) -> anyhow::Result<()> {
     let (resolved_cid, report, val) =
         build_cli_audit_report_and_json(args, explicit_p3d, explicit_mpnn_dir)?;
-    if args.json {
+    if args.output_opts.json {
         println!("{}", serde_json::to_string_pretty(&val)?);
         return Ok(());
     }
@@ -73,7 +73,7 @@ pub(super) fn build_cli_audit_report_and_json(
     let effective_fasta = raw_fasta_or_seq.as_deref().unwrap_or("");
 
     let inline_top_k = args.top_k;
-    let dms_top_k = (args.output.is_some() && dms_span.is_some())
+    let dms_top_k = (args.output_opts.output.is_some() && dms_span.is_some())
         .then_some(usize::from(MAX_DMS_WINDOW_COLS) * 19);
 
     let detail: pvault_audit::AuditDetailLevel = args.detail.into();
@@ -129,7 +129,7 @@ pub(super) fn build_cli_audit_report_and_json(
         &audit_report,
         sanitized_vault,
         resolved_cid,
-        args.output.as_deref(),
+        args.output_opts.output.as_deref(),
     )?;
     Ok((resolved_cid, audit_report, val))
 }
@@ -482,11 +482,27 @@ fn resolve_chain_header(chains: &[ChainViabilityDto], chain_id: u32) -> &str {
         .map_or("-", |c| c.header.as_str())
 }
 
+fn format_posterior_badge(prob: Option<f32>) -> String {
+    match prob {
+        Some(p) if p.is_finite() => {
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "clamped finite probability in [0.0, 1.0] * 100.0 rounded fits exactly in u8 (0..=100)"
+            )]
+            let pct = (p.clamp(0.0, 1.0) * 100.0).round() as u8;
+            format!(" ({pct}%)")
+        }
+        _ => String::new(),
+    }
+}
+
 fn append_issue_lines_text(
     out: &mut String,
     heading: &str,
     issues: &[pvault_audit::AuditIssueDto],
     chains: &[ChainViabilityDto],
+    verbose: bool,
 ) {
     use std::fmt::Write as _;
 
@@ -506,12 +522,23 @@ fn append_issue_lines_text(
         } else {
             String::new()
         };
+        let conf_badge = format_posterior_badge(d.posterior_probability);
         let _ = writeln!(
             out,
-            "    [{sev:<7}] ({cat:<9}) {chain_prefix}{}: {}",
+            "    [{sev:<7}] ({cat:<9}) {chain_prefix}{}{conf_badge}: {}",
             d.code.as_str(),
             d.message
         );
+        if verbose && !d.evidence_terms.is_empty() {
+            let _ = writeln!(out, "              Evidence:");
+            for term in &d.evidence_terms {
+                let _ = writeln!(
+                    out,
+                    "                - {} ({:+.2} log-odds): {}",
+                    term.source, term.delta_log_odds, term.detail
+                );
+            }
+        }
         if let Some(ref rem) = d.remediation {
             let _ = writeln!(out, "              Remediation: {rem}");
         }
@@ -602,6 +629,7 @@ pub(super) fn format_audit_construct_text(
         "Pre-Flight Issues",
         &report.issues,
         &report.chains,
+        args.output_opts.verbose,
     );
     append_checks_summary_text(
         &mut out,
@@ -615,6 +643,7 @@ pub(super) fn format_audit_construct_text(
             "Post-Crop Preview Issues",
             &pc.issues,
             &report.chains,
+            args.output_opts.verbose,
         );
         if !pc.resolved_codes.is_empty() {
             let _ = writeln!(out, "  Post-Crop Resolved Issues:");
@@ -631,36 +660,7 @@ pub(super) fn format_audit_construct_text(
         );
     }
     append_report_cofactors_text(&mut out, &report.cofactors);
-    if !report.shared_pdb_assemblies.is_empty() {
-        let _ = writeln!(
-            out,
-            "  Shared PDB Assemblies ({}):",
-            report.shared_pdb_assemblies.len()
-        );
-        for asm in &report.shared_pdb_assemblies {
-            let mappings_str = asm
-                .subunit_mappings
-                .iter()
-                .map(|m| {
-                    format!(
-                        "Chain #{}->{}_{} (id={}%, cov={}%, TM={:.2})",
-                        m.query_chain_id,
-                        asm.pdb_id,
-                        m.pdb_chain,
-                        m.pct_id_1d,
-                        m.cov_query,
-                        m.tm_score
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            let _ = writeln!(
-                out,
-                "    - {} [max_id={}%, max_cov={}%, max_TM={:.2}]: {mappings_str}",
-                asm.pdb_id, asm.max_pct_id_1d, asm.max_cov_query, asm.max_tm_score
-            );
-        }
-    }
+    append_shared_pdb_assemblies_text(&mut out, &report.shared_pdb_assemblies);
     for ch in &report.chains {
         append_audit_chain_text(&mut out, ch, n_chains > 1);
     }
@@ -669,6 +669,40 @@ pub(super) fn format_audit_construct_text(
     }
     append_batch_and_dms_audit_text(&mut out, args.top_k.max(1), report);
     out
+}
+
+fn append_shared_pdb_assemblies_text(
+    out: &mut String,
+    shared_pdb_assemblies: &[pvault_audit::SharedPdbAssemblyDto],
+) {
+    use std::fmt::Write as _;
+
+    if shared_pdb_assemblies.is_empty() {
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "  Shared PDB Assemblies ({}):",
+        shared_pdb_assemblies.len()
+    );
+    for asm in shared_pdb_assemblies {
+        let mappings_str = asm
+            .subunit_mappings
+            .iter()
+            .map(|m| {
+                format!(
+                    "Chain #{}->{}_{} (id={}%, cov={}%, TM={:.2})",
+                    m.query_chain_id, asm.pdb_id, m.pdb_chain, m.pct_id_1d, m.cov_query, m.tm_score
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(
+            out,
+            "    - {} [max_id={}%, max_cov={}%, max_TM={:.2}]: {mappings_str}",
+            asm.pdb_id, asm.max_pct_id_1d, asm.max_cov_query, asm.max_tm_score
+        );
+    }
 }
 
 fn append_dna_audit_text(out: &mut String, dna_sec: &pvault_audit::ConstructDnaReportDto) {
@@ -1348,9 +1382,87 @@ mod tests {
             avoid_enzymes: None,
             emit_dna_gb: None,
             emit_dna_csv: None,
-            output: None,
-            json: false,
+            output_opts: crate::AuditOutputArgs {
+                output: None,
+                json: false,
+                verbose: false,
+            },
         }
+    }
+
+    #[test]
+    fn format_audit_text_renders_posterior_badge_and_verbose_evidence_ledger() {
+        let mut args = make_minimal_audit_args();
+        let prob_issue = AuditIssueDto::for_chain(
+            1,
+            AuditIssueSeverity::Warning,
+            ConstructDiagnosticCategory::TopologyAndIntent,
+            None,
+            AuditDiagnosticCode::TmInCytosolic,
+            "1 predicted transmembrane helix detected.".to_owned(),
+        )
+        .with_calibrated_evidence(pvault_core::biophysics::CalibratedDiagnosticEvidence {
+            posterior_probability: Some(0.94),
+            evidence_terms: vec![
+                pvault_core::biophysics::DiagnosticEvidenceTermDto {
+                    source: "hessa_dg_app".to_owned(),
+                    delta_log_odds: 3.12,
+                    detail: "Hessa apparent membrane insertion dG".to_owned(),
+                },
+                pvault_core::biophysics::DiagnosticEvidenceTermDto {
+                    source: "prior".to_owned(),
+                    delta_log_odds: -0.37,
+                    detail: "Baseline TM prior".to_owned(),
+                },
+            ],
+        });
+        let det_issue = AuditIssueDto::for_chain(
+            1,
+            AuditIssueSeverity::Error,
+            ConstructDiagnosticCategory::InputValidation,
+            None,
+            AuditDiagnosticCode::InternalStopCodon,
+            "Internal stop codon '*' found.".to_owned(),
+        );
+        let report = ConstructAuditReportDto {
+            status: ConstructPreFlightStatus::Error,
+            error_count: 1,
+            warning_count: 1,
+            issues: vec![det_issue, prob_issue],
+            ..ConstructAuditReportDto::default()
+        };
+
+        let compact = format_audit_construct_text(&args, None, &report);
+        assert!(compact.contains("TM_IN_CYTOSOLIC (94%):"));
+        assert!(compact.contains("INTERNAL_STOP_CODON:"));
+        assert!(!compact.contains("INTERNAL_STOP_CODON ("));
+        assert!(!compact.contains("hessa_dg_app"));
+
+        args.output_opts.verbose = true;
+        let verbose = format_audit_construct_text(&args, None, &report);
+        assert!(verbose.contains("TM_IN_CYTOSOLIC (94%):"));
+        assert!(verbose.contains("Evidence:"));
+        assert!(
+            verbose.contains("hessa_dg_app (+3.12 log-odds): Hessa apparent membrane insertion dG")
+        );
+        assert!(verbose.contains("prior (-0.37 log-odds): Baseline TM prior"));
+
+        // Verify JSON wire omission on deterministic issues and full fields on probabilistic issues
+        let json_val = serde_json::to_value(&report).expect("serialize report");
+        let issues_arr = json_val["issues"].as_array().expect("issues array");
+        assert!(issues_arr[0].get("posterior_probability").is_none());
+        assert!(issues_arr[0].get("evidence_terms").is_none());
+        let prob = issues_arr[1]["posterior_probability"]
+            .as_f64()
+            .expect("posterior_probability float");
+        assert!((prob - 0.94).abs() < 1e-6, "prob={prob}");
+        assert_eq!(
+            issues_arr[1]["evidence_terms"]
+                .as_array()
+                .expect("evidence_terms")
+                .len(),
+            2
+        );
     }
 
     #[test]

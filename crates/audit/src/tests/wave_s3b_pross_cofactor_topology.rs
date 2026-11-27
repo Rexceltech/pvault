@@ -327,6 +327,7 @@ fn s3b_domak_long_coil_connector_and_multimer_0_disulfide_abstention() {
 
         chain_ids: Vec::new(),
         binding_span: None,
+        bayesian_posterior: None,
     };
     assert_eq!(cpos(1).get(), 1);
 }

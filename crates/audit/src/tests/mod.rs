@@ -42,6 +42,7 @@ mod wave2a_nglyc_tm_corrob;
 mod wave2b_dual_track_templates;
 mod wave2b_holo_consensus_and_biomt;
 mod wave3_adts;
+mod wave3_pr9_rm128_glassbox;
 mod wave3a_epistasis_dms_batch;
 mod wave3b_dssp_truncation_indels;
 mod wave4a_verdicts_and_depth;
@@ -193,6 +194,8 @@ fn reconstruct_slice_diagnostics(
             remediation: issue.remediation.clone(),
             action_kind: issue.action_kind,
             action_payload: issue.action_payload.clone(),
+            posterior_probability: issue.posterior_probability,
+            evidence_terms: issue.evidence_terms.clone(),
         });
     }
     for &code in &checks.passed {
@@ -208,6 +211,8 @@ fn reconstruct_slice_diagnostics(
             remediation: None,
             action_kind: None,
             action_payload: None,
+            posterior_probability: None,
+            evidence_terms: Vec::new(),
         });
     }
     for entry in &checks.chain_passed {
@@ -224,6 +229,8 @@ fn reconstruct_slice_diagnostics(
                 remediation: None,
                 action_kind: None,
                 action_payload: None,
+                posterior_probability: None,
+                evidence_terms: Vec::new(),
             });
         }
     }
@@ -240,6 +247,8 @@ fn reconstruct_slice_diagnostics(
             remediation: None,
             action_kind: None,
             action_payload: None,
+            posterior_probability: None,
+            evidence_terms: Vec::new(),
         });
     }
     out

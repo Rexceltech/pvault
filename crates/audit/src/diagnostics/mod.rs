@@ -152,18 +152,19 @@ pub(super) struct ChainDiagnosticsInput<'a> {
 }
 
 /// Supplemental per-chain slices threaded alongside [`ChainDiagnosticsInput`] without altering
-/// its struct layout across unit-test fixtures (`INV-PR1-NGLYC-STERIC-RECONCILE-4`).
+/// its struct layout across unit-test fixtures (`INV-PR1-NGLYC-STERIC-RECONCILE-4`, `RM-128` Phase 2B).
 #[derive(Copy, Clone, Default)]
 pub(super) struct ChainSupplementalDiagInputs<'a> {
     pub(super) pyrrolysine_positions: &'a [ConstructPos1],
     pub(super) sterically_filtered_nglyc_sites: &'a [StericallyFilteredNglycSite],
+    pub(super) bayesian_evidence: crate::chain_eval::ChainBayesianEvidence,
 }
 
 #[cfg(test)]
 pub(super) fn build_single_chain_diagnostics(
     input: &ChainDiagnosticsInput<'_>,
 ) -> Vec<ConstructDiagnosticItemDto> {
-    build_single_chain_diagnostics_with_extras(input, ChainSupplementalDiagInputs::default())
+    build_single_chain_diagnostics_with_extras(input, &ChainSupplementalDiagInputs::default())
 }
 
 #[cfg(test)]
@@ -173,16 +174,17 @@ pub(super) fn build_single_chain_diagnostics_with_pyrrolysine(
 ) -> Vec<ConstructDiagnosticItemDto> {
     build_single_chain_diagnostics_with_extras(
         input,
-        ChainSupplementalDiagInputs {
+        &ChainSupplementalDiagInputs {
             pyrrolysine_positions,
             sterically_filtered_nglyc_sites: &[],
+            bayesian_evidence: crate::chain_eval::ChainBayesianEvidence::default(),
         },
     )
 }
 
 pub(super) fn build_single_chain_diagnostics_with_extras(
     input: &ChainDiagnosticsInput<'_>,
-    extras: ChainSupplementalDiagInputs<'_>,
+    extras: &ChainSupplementalDiagInputs<'_>,
 ) -> Vec<ConstructDiagnosticItemDto> {
     let term_arch = TerminalArchitecture::from_chain(
         input.chain,
@@ -211,15 +213,7 @@ pub(super) fn build_single_chain_diagnostics_with_extras(
         &mut out,
     );
     append_chain_linker_diagnostics(input.chain, input.linker_eval, &mut out);
-    append_chain_signal_and_tm_diagnostics(
-        input.chain,
-        input.policy,
-        input.biology,
-        &term_arch,
-        input.crop_decision,
-        input.quaternary_interface_mask,
-        &mut out,
-    );
+    append_chain_signal_and_tm_diagnostics(input, &term_arch, &extras.bayesian_evidence, &mut out);
     append_chain_disorder_and_gravy_diagnostics(
         input.chain,
         input.policy,
@@ -328,7 +322,7 @@ pub(super) fn test_stub_chain(chain_id: u32, header: &str, seq_len: usize) -> Ch
 /// Cohesive output of [`dedup_post_crop_against_raw`] separating delta-only post-crop diagnostic
 /// rows from the sorted, deduplicated list of raw `Error`/`Warning`/`Info` codes completely
 /// resolved on the cropped slice (`INV-PR3-RW19-POST-CROP-DELTA-10`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct PostCropDedupResult {
     pub(crate) diagnostics: Vec<ConstructDiagnosticItemDto>,
     pub(crate) resolved_codes: Vec<AuditDiagnosticCode>,
@@ -344,6 +338,19 @@ const fn is_issue_severity(sev: ConstructDiagnosticSeverity) -> bool {
     )
 }
 
+#[inline]
+fn canonical_f32_bits(v: f32) -> u32 {
+    if v.is_nan() {
+        u32::MAX
+    } else if v == 0.0 {
+        0.0_f32.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+type EvidenceTermKey<'a> = Option<(&'a str, u32, &'a str)>;
+
 type IssueSemanticKey<'a> = (
     ConstructDiagnosticSeverity,
     u8,
@@ -352,10 +359,21 @@ type IssueSemanticKey<'a> = (
     Option<&'a str>,
     Option<&'static str>,
     Option<&'a str>,
+    Option<u32>,
+    [EvidenceTermKey<'a>; pvault_core::biophysics::MAX_DIAGNOSTIC_EVIDENCE_TERMS],
 );
 
 #[inline]
 fn issue_semantic_key(d: &ConstructDiagnosticItemDto) -> IssueSemanticKey<'_> {
+    let mut terms_key: [EvidenceTermKey<'_>;
+        pvault_core::biophysics::MAX_DIAGNOSTIC_EVIDENCE_TERMS] = [None; 4];
+    for (slot, term) in terms_key.iter_mut().zip(d.evidence_terms.iter()) {
+        *slot = Some((
+            term.source.as_str(),
+            canonical_f32_bits(term.delta_log_odds),
+            term.detail.as_str(),
+        ));
+    }
     (
         d.severity,
         d.category as u8,
@@ -364,6 +382,8 @@ fn issue_semantic_key(d: &ConstructDiagnosticItemDto) -> IssueSemanticKey<'_> {
         d.remediation.as_deref(),
         d.action_kind.map(DiagnosticActionKind::as_str),
         d.action_payload.as_deref(),
+        d.posterior_probability.map(canonical_f32_bits),
+        terms_key,
     )
 }
 

@@ -1536,12 +1536,14 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             Vec::with_capacity(holo.verified_cofactor_spans.len());
         for entry in holo.verified_cofactor_spans {
             for projected in entry.project_with_map(residue_map, full_len) {
-                if !construct_verified_cofactor_spans.contains(&projected) {
-                    construct_verified_cofactor_spans.push(projected);
-                }
-                if !acc.verified_3d_cofactor_spans.contains(&projected) {
-                    acc.verified_3d_cofactor_spans.push(projected);
-                }
+                crate::chain_eval::holo_propagate::upsert_verified_holo_cofactor_span(
+                    &mut construct_verified_cofactor_spans,
+                    projected,
+                );
+                crate::chain_eval::holo_propagate::upsert_verified_holo_cofactor_span(
+                    &mut acc.verified_3d_cofactor_spans,
+                    projected,
+                );
             }
         }
         residue_map.scatter_local_mask_to_construct(
@@ -1970,8 +1972,9 @@ fn finalize_composite_domain_accumulators(
     }
     acc.verified_3d_cofactors.sort_unstable();
     acc.verified_3d_cofactors.dedup();
-    acc.verified_3d_cofactor_spans.sort_unstable();
-    acc.verified_3d_cofactor_spans.dedup();
+    crate::chain_eval::holo_propagate::sort_and_dedup_verified_holo_cofactors(
+        &mut acc.verified_3d_cofactor_spans,
+    );
     acc.raw_tail_exposed_free_cysteines
         .sort_unstable_by_key(|c| c.residue_1based);
     acc.disulfide_bonded_cys_1based.sort_unstable();

@@ -1272,6 +1272,7 @@ fn append_bayesian_pdom_cofactors(
                 verified_3d: false,
                 chain_ids: Vec::new(),
                 binding_span: None,
+                bayesian_posterior: Some(posterior),
             },
         );
     }

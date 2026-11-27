@@ -254,6 +254,7 @@ fn pass1_p1_5_cofactor_binding_span_disjoint_pockets_and_complex_clear() {
         verified_3d: true,
         binding_span: Some(cspan(720, 855)),
         chain_ids: Vec::new(),
+        bayesian_posterior: None,
     };
     let mg_ecto = CofactorAnnotationDto {
         binding_span: Some(cspan(120, 180)),

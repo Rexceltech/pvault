@@ -11,6 +11,7 @@ pub(crate) use self::interfaces::AssemblyInterfaceMaskInput;
 pub(crate) use self::templates::HeaderTemplatePin;
 pub(super) use self::tm_3d_bayes::{
     ChainLoopSidednessInput, evaluate_chain_tm_loop_sidedness_posteriors,
+    evaluate_strongest_retained_tm_helix_posterior,
 };
 #[cfg(test)]
 pub(crate) use self::tm_3d_bayes::{

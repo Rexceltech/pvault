@@ -714,6 +714,7 @@ fn w1b_req3_canonical_cofactor_dedup_verified_wording_and_crm1_nes_gating() {
 
         chain_ids: Vec::new(),
         binding_span: None,
+        bayesian_posterior: None,
     };
     let pdb_hem = CofactorAnnotationDto {
         label: "HEM".to_owned(),
@@ -723,6 +724,7 @@ fn w1b_req3_canonical_cofactor_dedup_verified_wording_and_crm1_nes_gating() {
 
         chain_ids: Vec::new(),
         binding_span: None,
+        bayesian_posterior: None,
     };
     let pdb_hec = CofactorAnnotationDto {
         label: "HEC".to_owned(),
@@ -732,6 +734,7 @@ fn w1b_req3_canonical_cofactor_dedup_verified_wording_and_crm1_nes_gating() {
 
         chain_ids: Vec::new(),
         binding_span: None,
+        bayesian_posterior: None,
     };
     let mut order_a = Vec::new();
     upsert_cofactor_annotation_canonical(&mut order_a, motif_heme.clone());
@@ -757,6 +760,7 @@ fn w1b_req3_canonical_cofactor_dedup_verified_wording_and_crm1_nes_gating() {
 
         chain_ids: Vec::new(),
         binding_span: None,
+        bayesian_posterior: None,
     };
     let zn_m2 = CofactorAnnotationDto {
         label: "Zn2+".to_owned(),
@@ -766,6 +770,7 @@ fn w1b_req3_canonical_cofactor_dedup_verified_wording_and_crm1_nes_gating() {
 
         chain_ids: Vec::new(),
         binding_span: None,
+        bayesian_posterior: None,
     };
     let zn_g3d = CofactorAnnotationDto {
         label: "Zn2+ / structural metal".to_owned(),
@@ -775,6 +780,7 @@ fn w1b_req3_canonical_cofactor_dedup_verified_wording_and_crm1_nes_gating() {
 
         chain_ids: Vec::new(),
         binding_span: None,
+        bayesian_posterior: None,
     };
     let mut zn_fwd = Vec::new();
     for a in [zn_m1.clone(), zn_m2.clone(), zn_g3d.clone()] {
@@ -801,6 +807,7 @@ fn w1b_req3_rule3_equal_provenance_dedup_and_heteronuclear_mofes() {
 
         chain_ids: Vec::new(),
         binding_span: None,
+        bayesian_posterior: None,
     };
     let heme_long = CofactorAnnotationDto {
         label: "Cytochrome c Heme-Binding CxxCH".to_owned(),
@@ -810,6 +817,7 @@ fn w1b_req3_rule3_equal_provenance_dedup_and_heteronuclear_mofes() {
 
         chain_ids: Vec::new(),
         binding_span: None,
+        bayesian_posterior: None,
     };
     let mut h_fwd = Vec::new();
     upsert_cofactor_annotation_canonical(&mut h_fwd, heme_short.clone());
@@ -828,6 +836,7 @@ fn w1b_req3_rule3_equal_provenance_dedup_and_heteronuclear_mofes() {
 
         chain_ids: Vec::new(),
         binding_span: None,
+        bayesian_posterior: None,
     };
     let nifq_mo_fes = CofactorAnnotationDto {
         label: "NifQ [Mo-3Fe-4S] Cofactor Cluster".to_owned(),
@@ -837,6 +846,7 @@ fn w1b_req3_rule3_equal_provenance_dedup_and_heteronuclear_mofes() {
 
         chain_ids: Vec::new(),
         binding_span: None,
+        bayesian_posterior: None,
     };
     let mut mofes_fwd = Vec::new();
     upsert_cofactor_annotation_canonical(&mut mofes_fwd, fes_rad_sam.clone());
@@ -860,6 +870,7 @@ fn w1b_req3_unverified_1d_cofactor_wording() {
 
         chain_ids: Vec::new(),
         binding_span: None,
+        bayesian_posterior: None,
     };
 
     // 4. Unverified 1D cofactor bucket MUST NOT claim "verified"

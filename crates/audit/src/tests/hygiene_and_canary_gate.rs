@@ -437,7 +437,7 @@ fn rw15_cytosolic_omp_skips_protein_sol_and_reconciles_sp_remediation_to_membran
         true,
     );
     let mut sp_diags = Vec::new();
-    term_arch.append_signal_peptide_diagnostics(&ch, &CropDecision::NotNeeded, &mut sp_diags);
+    term_arch.append_signal_peptide_diagnostics(&ch, &CropDecision::NotNeeded, None, &mut sp_diags);
     let sp_warn = sp_diags
         .iter()
         .find(|d| d.code == AuditDiagnosticCode::SignalPeptideInCytosolic)

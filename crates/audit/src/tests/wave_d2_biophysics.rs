@@ -503,6 +503,7 @@ fn d2_r1_soft_thiolate_cage_rejects_cdp_and_accepts_copper_and_fe2() {
 
             chain_ids: Vec::new(),
             binding_span: None,
+            bayesian_posterior: None,
         }];
         chain.surface_audit = Some(ChainSurfaceAuditDto {
             max_sap_8a: 0.3,

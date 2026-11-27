@@ -420,7 +420,7 @@ impl CofactorProvenance {
 }
 
 /// Structured biological cofactor annotation synced across all 4 surfaces (CLI, MCP, Python SDK, REST/Web).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CofactorAnnotationDto {
     pub label: String,
@@ -436,6 +436,32 @@ pub struct CofactorAnnotationDto {
     /// [`ConstructAuditReportDto::cofactors`]; omitted (`0 B`) on per-chain [`ChainViabilityDto::cofactors`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chain_ids: Vec<u32>,
+    /// Internal glass-box Bayesian posterior carrier (`RM-128` Phase 2B; never serialized on wire).
+    #[serde(skip)]
+    #[cfg_attr(feature = "schema", schemars(skip))]
+    pub(crate) bayesian_posterior: Option<pvault_core::biophysics::CofactorBayesianPosterior>,
+}
+
+impl CofactorAnnotationDto {
+    /// Constructs a [`CofactorAnnotationDto`] with empty `binding_span`, empty `chain_ids`, and
+    /// no internal Bayesian posterior carrier.
+    #[must_use]
+    pub fn new(
+        label: impl Into<String>,
+        cofactor_class: CofactorClass,
+        provenance: CofactorProvenance,
+        verified_3d: bool,
+    ) -> Self {
+        Self {
+            label: label.into(),
+            cofactor_class,
+            provenance,
+            verified_3d,
+            binding_span: None,
+            chain_ids: Vec::new(),
+            bayesian_posterior: None,
+        }
+    }
 }
 
 /// Typed point substitution applied to a synthesized construct variant, strictly anchored in
@@ -900,7 +926,7 @@ pub struct SharedPdbAssemblyDto {
 ///
 /// Redundant chain headers are omitted; consumers resolve `header` via `chain_id` lookup into
 /// [`ConstructAuditReportDto::chains`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct AuditIssueDto {
     pub severity: AuditIssueSeverity,
@@ -921,6 +947,15 @@ pub struct AuditIssueDto {
     pub action_kind: Option<DiagnosticActionKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action_payload: Option<String>,
+    /// Empirically calibrated posterior probability in `[0.0, 1.0]` for probabilistic diagnostics
+    /// passing `INV-AUDIT-BAYESIAN-CALIBRATION-1` (strictly omitted on deterministic checks and
+    /// Option 1 abstained models).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub posterior_probability: Option<f32>,
+    /// Compact glass-box additive log-odds evidence ledger (`1..=4` terms) for probabilistic
+    /// diagnostics (`RM-128` Phase 2B; strictly empty/omitted on deterministic checks).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence_terms: Vec<pvault_core::biophysics::DiagnosticEvidenceTermDto>,
 }
 
 impl AuditIssueDto {
@@ -954,6 +989,8 @@ impl AuditIssueDto {
             remediation: None,
             action_kind: None,
             action_payload: None,
+            posterior_probability: None,
+            evidence_terms: Vec::new(),
         }
     }
 
@@ -977,6 +1014,8 @@ impl AuditIssueDto {
             remediation: None,
             action_kind: None,
             action_payload: None,
+            posterior_probability: None,
+            evidence_terms: Vec::new(),
         }
     }
 
@@ -1009,6 +1048,18 @@ impl AuditIssueDto {
         self
     }
 
+    /// Attaches calibrated glass-box posterior probability and `<= 4` evidence terms.
+    #[inline]
+    #[must_use]
+    pub fn with_calibrated_evidence(
+        mut self,
+        evidence: pvault_core::biophysics::CalibratedDiagnosticEvidence,
+    ) -> Self {
+        self.posterior_probability = evidence.posterior_probability;
+        self.evidence_terms = evidence.evidence_terms;
+        self
+    }
+
     /// Converts back into an internal [`ConstructDiagnosticItemDto`] for engine merging.
     #[must_use]
     pub(crate) fn into_raw_diagnostic(self) -> ConstructDiagnosticItemDto {
@@ -1024,6 +1075,8 @@ impl AuditIssueDto {
             remediation: self.remediation,
             action_kind: self.action_kind,
             action_payload: self.action_payload,
+            posterior_probability: self.posterior_probability,
+            evidence_terms: self.evidence_terms,
         }
     }
 }
@@ -1147,7 +1200,7 @@ impl AuditChecksSummaryDto {
 
 /// Post-crop soluble-core evaluation delta emitted on [`ConstructAuditReportDto::post_crop`]
 /// when at least one chain has a recommended soluble-core crop (`INV-AUDIT-CHECKS-ISSUES-2`).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PostCropDeltaDto {
     /// Active `Error`/`Warning`/`Info` delta issues on the cropped slice (changed or newly
@@ -1182,7 +1235,7 @@ impl PostCropDeltaDto {
 
 /// Internal engine diagnostic builder record partitioned during report finalization into
 /// [`AuditIssueDto`] (`Error`/`Warning`/`Info`) and [`AuditChecksSummaryDto`] (`Pass`/`Skipped`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ConstructDiagnosticItemDto {
     pub severity: ConstructDiagnosticSeverity,
     pub category: ConstructDiagnosticCategory,
@@ -1195,6 +1248,8 @@ pub(crate) struct ConstructDiagnosticItemDto {
     pub remediation: Option<String>,
     pub action_kind: Option<DiagnosticActionKind>,
     pub action_payload: Option<String>,
+    pub posterior_probability: Option<f32>,
+    pub evidence_terms: Vec<pvault_core::biophysics::DiagnosticEvidenceTermDto>,
 }
 
 impl ConstructDiagnosticItemDto {
@@ -1221,6 +1276,8 @@ impl ConstructDiagnosticItemDto {
             remediation: None,
             action_kind: None,
             action_payload: None,
+            posterior_probability: None,
+            evidence_terms: Vec::new(),
         }
     }
 
@@ -1245,7 +1302,21 @@ impl ConstructDiagnosticItemDto {
             remediation: None,
             action_kind: None,
             action_payload: None,
+            posterior_probability: None,
+            evidence_terms: Vec::new(),
         }
+    }
+
+    /// Attaches calibrated glass-box posterior probability and `<= 4` evidence terms (`RM-128` Phase 2B).
+    #[inline]
+    #[must_use]
+    pub(crate) fn with_calibrated_evidence(
+        mut self,
+        evidence: pvault_core::biophysics::CalibratedDiagnosticEvidence,
+    ) -> Self {
+        self.posterior_probability = evidence.posterior_probability;
+        self.evidence_terms = evidence.evidence_terms;
+        self
     }
 
     /// Attaches normalized (non-zero, ascending, deduplicated) 1-based chain IDs referenced by

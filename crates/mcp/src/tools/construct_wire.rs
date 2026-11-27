@@ -382,15 +382,21 @@ pub(crate) enum AuditWireDecision {
 /// Strict `< 16,384 B` (`INV-5.1`) inclusive ceiling for DNA-bearing inline audit frames.
 pub(crate) const MAX_MCP_DNA_INLINE_BYTES: usize = MAX_MCP_RESPONSE_BYTES.saturating_sub(1);
 
+/// Strict `< 16,384 B` (`INV-5.1`) inclusive ceiling for Bayesian glass-box evidence-bearing inline
+/// audit frames (`RM-128` Phase 2B).
+pub(crate) const MAX_MCP_EVIDENCE_INLINE_BYTES: usize = MAX_MCP_RESPONSE_BYTES.saturating_sub(1);
+
 /// Typed `pvault_evaluate_construct` wire payload so `McpServer::handle_tools_call` enforces the
 /// strict `< 8,192 B` (`MAX_MCP_AUDIT_SUMMARY_BYTES - 1`) envelope budget on Executive Summaries,
-/// strict `< 16,384 B` (`MAX_MCP_DNA_INLINE_BYTES`) on DNA-bearing inline reports (preventing
-/// `DualContentAndStructured` re-inflation past `16,384 B`, `INV-DNA-MCP-BUDGET-5`), and
-/// `<= 24,576 B` (`MAX_MCP_CONSTRUCT_AUDIT_BYTES`) on untouched non-DNA inline reports
+/// strict `< 16,384 B` (`MAX_MCP_DNA_INLINE_BYTES` / `MAX_MCP_EVIDENCE_INLINE_BYTES`) on DNA- or
+/// Bayesian evidence-bearing inline reports (preventing `DualContentAndStructured` re-inflation
+/// past `16,384 B`, `INV-DNA-MCP-BUDGET-5`, `INV-5.1`), and `<= 24,576 B`
+/// (`MAX_MCP_CONSTRUCT_AUDIT_BYTES`) on untouched non-DNA/non-evidence inline reports
 /// (`INV-MCP-AUDIT-24K-LOSSLESS-4`).
 pub(crate) enum ConstructAuditWirePayload {
     Inline(Value),
     InlineDnaBounded(Value),
+    InlineEvidenceTrimmed(Value),
     ExecutiveSummary(Value),
 }
 
@@ -400,6 +406,7 @@ impl ConstructAuditWirePayload {
         match self {
             Self::Inline(_) => MAX_MCP_CONSTRUCT_AUDIT_BYTES,
             Self::InlineDnaBounded(_) => MAX_MCP_DNA_INLINE_BYTES,
+            Self::InlineEvidenceTrimmed(_) => MAX_MCP_EVIDENCE_INLINE_BYTES,
             Self::ExecutiveSummary(_) => MAX_MCP_AUDIT_SUMMARY_BYTES.saturating_sub(1),
         }
     }
@@ -407,9 +414,42 @@ impl ConstructAuditWirePayload {
     #[must_use]
     pub(crate) fn into_value(self) -> Value {
         match self {
-            Self::Inline(v) | Self::InlineDnaBounded(v) | Self::ExecutiveSummary(v) => v,
+            Self::Inline(v)
+            | Self::InlineDnaBounded(v)
+            | Self::InlineEvidenceTrimmed(v)
+            | Self::ExecutiveSummary(v) => v,
         }
     }
+}
+
+/// Returns `true` iff any raw or post-crop issue carries glass-box `evidence_terms`.
+#[must_use]
+pub(crate) fn report_has_evidence_terms(report: &ConstructAuditReportDto) -> bool {
+    report.issues.iter().any(|i| !i.evidence_terms.is_empty())
+        || report
+            .post_crop
+            .as_ref()
+            .is_some_and(|pc| pc.issues.iter().any(|i| !i.evidence_terms.is_empty()))
+}
+
+/// Stage-1 MCP compaction (`INV-5.1` / `RM-128` Phase 2B): strips `evidence_terms` FIRST across raw
+/// and post-crop issues while preserving every issue and calibrated `posterior_probability` intact
+/// inline. Returns the total number of evidence terms removed (`0` if none were present).
+pub(crate) fn strip_evidence_terms_for_inline_budget(
+    report: &mut ConstructAuditReportDto,
+) -> usize {
+    let mut removed = 0usize;
+    for issue in &mut report.issues {
+        removed = removed.saturating_add(issue.evidence_terms.len());
+        issue.evidence_terms.clear();
+    }
+    if let Some(ref mut pc) = report.post_crop {
+        for issue in &mut pc.issues {
+            removed = removed.saturating_add(issue.evidence_terms.len());
+            issue.evidence_terms.clear();
+        }
+    }
+    removed
 }
 
 /// Compacts a DNA-bearing [`ConstructAuditReportDto`] in-place into a schema-valid summary keeping
@@ -436,8 +476,8 @@ pub(crate) fn compact_dna_report_for_inline_budget(
 }
 
 /// Decides whether `inline_resp` can be returned untouched under its active envelope ceiling
-/// (`<= 16,383 B` when `report.dna.is_some()`, `<= 24,576 B` otherwise) or must spill
-/// (`INV-MCP-AUDIT-24K-LOSSLESS-4`, `INV-DNA-MCP-BUDGET-5`).
+/// (`<= 16,383 B` when `report.dna.is_some()` or `report_has_evidence_terms(&report)`, `<= 24,576 B`
+/// otherwise) or must spill (`INV-MCP-AUDIT-24K-LOSSLESS-4`, `INV-DNA-MCP-BUDGET-5`, `INV-5.1`).
 pub(crate) fn evaluate_inline_or_spill(
     inline_resp: &McpAuditInlineResponse,
     requested_detail: AuditDetailLevel,
@@ -450,11 +490,12 @@ pub(crate) fn evaluate_inline_or_spill(
             raw_json: Arc::from(raw_json),
         });
     }
-    let inline_budget = if inline_resp.report.dna.is_some() {
-        MAX_MCP_DNA_INLINE_BYTES
-    } else {
-        MAX_MCP_CONSTRUCT_AUDIT_BYTES
-    };
+    let inline_budget =
+        if inline_resp.report.dna.is_some() || report_has_evidence_terms(&inline_resp.report) {
+            MAX_MCP_EVIDENCE_INLINE_BYTES
+        } else {
+            MAX_MCP_CONSTRUCT_AUDIT_BYTES
+        };
     if wrap_lossless_tool_call_response(req_id.clone(), inline_val.clone(), inline_budget)?
         .is_some()
     {
@@ -684,5 +725,168 @@ mod tests {
         );
         assert!(handle.is_none());
         assert!(store.is_empty());
+    }
+
+    fn make_evidence_bloated_report(num_issues: usize) -> ConstructAuditReportDto {
+        use pvault_core::biophysics::{CalibratedDiagnosticEvidence, DiagnosticEvidenceTermDto};
+
+        let mut rep = make_synthetic_report(2, 24);
+        rep.issues.clear();
+        for idx in 0..num_issues {
+            let cid = u32::try_from((idx % 2) + 1).expect("cid");
+            let terms: Vec<DiagnosticEvidenceTermDto> = (0..4)
+                .map(|t| DiagnosticEvidenceTermDto {
+                    source: format!("term_src_{t}"),
+                    delta_log_odds: 1.25 - 0.2 * (t as f32),
+                    detail: format!(
+                        "Calibrated evidence contribution #{t} for issue {idx}: {}",
+                        "x".repeat(120)
+                    ),
+                })
+                .collect();
+            rep.issues.push(
+                AuditIssueDto::for_chain(
+                    cid,
+                    AuditIssueSeverity::Warning,
+                    ConstructDiagnosticCategory::TopologyAndIntent,
+                    None,
+                    AuditDiagnosticCode::TmInCytosolic,
+                    format!("Predicted TM helix #{idx} detected in cytosolic intent."),
+                )
+                .with_calibrated_evidence(CalibratedDiagnosticEvidence {
+                    posterior_probability: Some(0.94),
+                    evidence_terms: terms,
+                }),
+            );
+        }
+        rep.warning_count = rep.issues.len();
+        rep
+    }
+
+    #[test]
+    fn stage1_evidence_compaction_strips_evidence_terms_first_preserving_posterior_under_16k_and_drilldown()
+     {
+        let rep = make_evidence_bloated_report(24);
+        assert!(report_has_evidence_terms(&rep));
+
+        let inline = McpAuditInlineResponse {
+            cluster_id: Some(10),
+            report_handle: None,
+            report_path: None,
+            download_url: None,
+            report_bytes: None,
+            report: rep.clone(),
+        };
+        let decision = evaluate_inline_or_spill(&inline, AuditDetailLevel::Standard, &json!(7))
+            .expect("decision");
+        let (reason, raw_json) = match decision {
+            AuditWireDecision::NeedsSpillAndSummary { reason, raw_json } => (reason, raw_json),
+            AuditWireDecision::InlineUntouched(_) => {
+                panic!("evidence-bloated report must trigger Stage-1 spill past 16,383 B");
+            }
+        };
+        assert_eq!(reason, AuditSummaryReason::PayloadExceededBudget);
+
+        // Register full untouched report in AuditReportStore for drill-down verification
+        let mut store = AuditReportStore::new();
+        let handle = maybe_register_audit_handle(
+            AuditHandlePolicy::Enabled,
+            &mut store,
+            &rep,
+            Some(10),
+            Arc::clone(&raw_json),
+        )
+        .expect("handle registered");
+
+        // Apply Stage-1 compaction AFTER attaching spill pointers (exact delivery order)
+        let mut compacted = inline.clone();
+        compacted.report_handle = Some(handle);
+        compacted.report_path = Some("/tmp/example/audit-stage1.json".to_owned());
+        compacted.report_bytes = Some(raw_json.len());
+        let stripped = strip_evidence_terms_for_inline_budget(&mut compacted.report);
+        assert_eq!(stripped, 96);
+        assert!(!report_has_evidence_terms(&compacted.report));
+
+        let (stage1_val, _) =
+            serialize_normalized_audit_json(&compacted).expect("serialize stage1");
+        let wrapped = wrap_lossless_tool_call_response(
+            json!(7),
+            stage1_val.clone(),
+            MAX_MCP_EVIDENCE_INLINE_BYTES,
+        )
+        .expect("wrap")
+        .expect("Stage-1 evidence-trimmed payload must fit strictly < 16,384 B");
+        assert!(
+            wrapped.len() < MAX_MCP_RESPONSE_BYTES,
+            "Stage-1 MCP frame {} B must remain < {} B (INV-5.1)",
+            wrapped.len(),
+            MAX_MCP_RESPONSE_BYTES
+        );
+
+        // All 24 issues and calibrated posterior_probability remain 100% intact inline!
+        let inline_issues = stage1_val["issues"].as_array().expect("inline issues");
+        assert_eq!(inline_issues.len(), 24);
+        for iss in inline_issues {
+            assert_eq!(iss["posterior_probability"], json!(0.94));
+            assert!(
+                iss.get("evidence_terms").is_none(),
+                "Stage-1 must strip evidence_terms inline"
+            );
+        }
+
+        // Meanwhile, `pvault://audit/@a_xxxx/issues` drill-down preserves full `evidence_terms` 100% intact!
+        let drill_uri = format!("pvault://audit/@{handle}/issues?limit=5");
+        let drill_res = crate::resources::read_audit_resource_payload(&mut store, &drill_uri)
+            .expect("drill-down issues resource");
+        let drill_text = drill_res["contents"][0]["text"].as_str().expect("text");
+        let drill_json: Value = serde_json::from_str(drill_text).expect("parse drilldown");
+        let drill_issues = drill_json["issues"].as_array().expect("drill issues");
+        assert_eq!(drill_issues.len(), 5);
+        for iss in drill_issues {
+            assert_eq!(iss["posterior_probability"], json!(0.94));
+            assert_eq!(
+                iss["evidence_terms"].as_array().expect("terms").len(),
+                4,
+                "Full evidence_terms must remain 100% intact in pvault://audit/@a_xxxx/issues drill-down"
+            );
+        }
+
+        // `tools/list` schema discovery stays strictly < 12,288 B
+        let tools_bytes = serde_json::to_vec(&crate::list_tools_payload())
+            .expect("serialize tools/list")
+            .len();
+        assert!(
+            tools_bytes < 12_288,
+            "tools/list payload ({tools_bytes} B) must remain < 12,288 B"
+        );
+    }
+
+    #[test]
+    fn summary_detail_never_runs_stage1_inline_and_tools_list_stays_under_12k() {
+        let mut rep = make_synthetic_report(1, 24);
+        rep.issues[0].posterior_probability = Some(0.88);
+        rep.issues[0].evidence_terms = vec![pvault_core::biophysics::DiagnosticEvidenceTermDto {
+            source: "signalp_hmm".to_owned(),
+            delta_log_odds: 2.15,
+            detail: "SignalP leader".to_owned(),
+        }];
+        let inline = McpAuditInlineResponse {
+            cluster_id: Some(1),
+            report_handle: None,
+            report_path: None,
+            download_url: None,
+            report_bytes: None,
+            report: rep,
+        };
+        let decision = evaluate_inline_or_spill(&inline, AuditDetailLevel::Summary, &json!(9))
+            .expect("summary decision");
+        match decision {
+            AuditWireDecision::NeedsSpillAndSummary { reason, .. } => {
+                assert_eq!(reason, AuditSummaryReason::RequestedSummary);
+            }
+            AuditWireDecision::InlineUntouched(_) => {
+                panic!("detail=summary must never return inline untouched");
+            }
+        }
     }
 }

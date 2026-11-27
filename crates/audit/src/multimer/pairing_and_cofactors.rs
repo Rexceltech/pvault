@@ -804,73 +804,89 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             } else {
                 "Supplement expression media with bioavailable iron/cysteine, maintain reducing/anaerobic purification conditions (1-5 mM TCEP/DTT, degassed buffers), and avoid oxidizing secretory compartments to protect O2-labile Fe-S clusters."
             };
-            diagnostics.push(
-                ConstructDiagnosticItemDto::for_complex(
-                    ConstructDiagnosticSeverity::Warning,
-                    ConstructDiagnosticCategory::ChemicalLiability,
-                    AuditDiagnosticCode::FeSClusterO2LabileWarn,
-                    format!(
-                        "O2-labile iron-sulfur / Radical SAM prosthetic cofactor(s) detected: {}.",
-                        buckets.fes_labels.join(", ")
-                    ),
-                )
-                .with_chain_ids(buckets.fes_chain_ids.clone())
-                .with_remediation(fes_remediation),
-            );
+            let mut item = ConstructDiagnosticItemDto::for_complex(
+                ConstructDiagnosticSeverity::Warning,
+                ConstructDiagnosticCategory::ChemicalLiability,
+                AuditDiagnosticCode::FeSClusterO2LabileWarn,
+                format!(
+                    "O2-labile iron-sulfur / Radical SAM prosthetic cofactor(s) detected: {}.",
+                    buckets.fes_labels.join(", ")
+                ),
+            )
+            .with_chain_ids(buckets.fes_chain_ids.clone())
+            .with_remediation(fes_remediation);
+            if let Some(post) = buckets.fes_posterior {
+                item = item.with_calibrated_evidence(
+                    pvault_core::biophysics::project_cofactor_diagnostic_evidence(&post),
+                );
+            }
+            diagnostics.push(item);
         }
         if !buckets.prosthetic.is_empty() {
             let message = buckets.prosthetic.format_message(
                 "Structurally coordinated prosthetic metal / redox cofactor(s) verified",
                 "Prosthetic metal / redox cofactor candidate(s) detected (1D motif/Pfam, unverified in 3D)",
             );
-            diagnostics.push(
-                ConstructDiagnosticItemDto::for_complex(
-                    ConstructDiagnosticSeverity::Info,
-                    ConstructDiagnosticCategory::ChemicalLiability,
-                    AuditDiagnosticCode::CofactorSupplementationHint,
-                    message,
-                )
-                .with_chain_ids(buckets.prosthetic.chain_ids.clone())
-                .with_remediation(
-                    "Supplement expression media and lysis/purification buffers with the required prosthetic metal ions or tight redox cofactors (omit EDTA for metalloproteins).",
-                ),
+            let mut item = ConstructDiagnosticItemDto::for_complex(
+                ConstructDiagnosticSeverity::Info,
+                ConstructDiagnosticCategory::ChemicalLiability,
+                AuditDiagnosticCode::CofactorSupplementationHint,
+                message,
+            )
+            .with_chain_ids(buckets.prosthetic.chain_ids.clone())
+            .with_remediation(
+                "Supplement expression media and lysis/purification buffers with the required prosthetic metal ions or tight redox cofactors (omit EDTA for metalloproteins).",
             );
+            if let Some(post) = buckets.prosthetic.best_posterior {
+                item = item.with_calibrated_evidence(
+                    pvault_core::biophysics::project_cofactor_diagnostic_evidence(&post),
+                );
+            }
+            diagnostics.push(item);
         }
         if !buckets.folding.is_empty() {
             let message = buckets.folding.format_message(
                 "3D-verified folding-essential ligand(s) detected",
                 "Folding-essential ligand candidate(s) detected (1D motif/Pfam, unverified in 3D)",
             );
-            diagnostics.push(
-                ConstructDiagnosticItemDto::for_complex(
-                    ConstructDiagnosticSeverity::Info,
-                    ConstructDiagnosticCategory::ChemicalLiability,
-                    AuditDiagnosticCode::CofactorBufferStabilityHint,
-                    message,
-                )
-                .with_chain_ids(buckets.folding.chain_ids.clone())
-                .with_remediation(
-                    "Include required fold-stabilizing divalent cations (e.g., 1-5 mM Mg2+/Mn2+/Ca2+, omitting EDTA) or tight nucleotide stabilizers (e.g., GDP/GTP) in lysis and purification buffers.",
-                ),
+            let mut item = ConstructDiagnosticItemDto::for_complex(
+                ConstructDiagnosticSeverity::Info,
+                ConstructDiagnosticCategory::ChemicalLiability,
+                AuditDiagnosticCode::CofactorBufferStabilityHint,
+                message,
+            )
+            .with_chain_ids(buckets.folding.chain_ids.clone())
+            .with_remediation(
+                "Include required fold-stabilizing divalent cations (e.g., 1-5 mM Mg2+/Mn2+/Ca2+, omitting EDTA) or tight nucleotide stabilizers (e.g., GDP/GTP) in lysis and purification buffers.",
             );
+            if let Some(post) = buckets.folding.best_posterior {
+                item = item.with_calibrated_evidence(
+                    pvault_core::biophysics::project_cofactor_diagnostic_evidence(&post),
+                );
+            }
+            diagnostics.push(item);
         }
         if !buckets.substrate.is_empty() {
             let message = buckets.substrate.format_message(
                 "3D-observed reversible catalytic substrate / co-substrate(s)",
                 "Reversible catalytic substrate / co-substrate motif(s) (unverified in 3D)",
             );
-            diagnostics.push(
-                ConstructDiagnosticItemDto::for_complex(
-                    ConstructDiagnosticSeverity::Info,
-                    ConstructDiagnosticCategory::ChemicalLiability,
-                    AuditDiagnosticCode::CofactorSubstrateNote,
-                    message,
-                )
-                .with_chain_ids(buckets.substrate.chain_ids.clone())
-                .with_remediation(
-                    "Assay and co-crystallization reference only; reversible catalytic substrates do NOT require expression-media supplementation.",
-                ),
+            let mut item = ConstructDiagnosticItemDto::for_complex(
+                ConstructDiagnosticSeverity::Info,
+                ConstructDiagnosticCategory::ChemicalLiability,
+                AuditDiagnosticCode::CofactorSubstrateNote,
+                message,
+            )
+            .with_chain_ids(buckets.substrate.chain_ids.clone())
+            .with_remediation(
+                "Assay and co-crystallization reference only; reversible catalytic substrates do NOT require expression-media supplementation.",
             );
+            if let Some(post) = buckets.substrate.best_posterior {
+                item = item.with_calibrated_evidence(
+                    pvault_core::biophysics::project_cofactor_diagnostic_evidence(&post),
+                );
+            }
+            diagnostics.push(item);
         }
         if buckets.has_only_small_molecule_ligands() {
             emit_small_molecule_ligand_diagnostic(&buckets.small_molecule, diagnostics);
@@ -944,6 +960,33 @@ struct CofactorClassBucket<'a> {
     verified_labels: Vec<&'a str>,
     candidate_labels: Vec<&'a str>,
     chain_ids: Vec<u32>,
+    best_posterior: Option<pvault_core::biophysics::CofactorBayesianPosterior>,
+    best_posterior_label: Option<&'a str>,
+}
+
+fn select_stronger_cofactor_posterior<'a>(
+    cur_post: &mut Option<pvault_core::biophysics::CofactorBayesianPosterior>,
+    cur_label: &mut Option<&'a str>,
+    cand_post: Option<pvault_core::biophysics::CofactorBayesianPosterior>,
+    cand_label: &'a str,
+) {
+    let Some(pb) = cand_post else {
+        return;
+    };
+    let replace = match (*cur_post, *cur_label) {
+        (None, _) => true,
+        (Some(pa), Some(la)) => {
+            pb.p_cofactor.total_cmp(&pa.p_cofactor).is_gt()
+                || (pb.p_cofactor.total_cmp(&pa.p_cofactor).is_eq()
+                    && (pb.evidence_terms.len() > pa.evidence_terms.len()
+                        || (pb.evidence_terms.len() == pa.evidence_terms.len() && cand_label < la)))
+        }
+        (Some(pa), None) => pb.p_cofactor.total_cmp(&pa.p_cofactor).is_ge(),
+    };
+    if replace {
+        *cur_post = Some(pb);
+        *cur_label = Some(cand_label);
+    }
 }
 
 fn extend_unique_sorted_chain_ids(dst: &mut Vec<u32>, src: &[u32]) {
@@ -957,13 +1000,25 @@ fn extend_unique_sorted_chain_ids(dst: &mut Vec<u32>, src: &[u32]) {
 
 impl<'a> CofactorClassBucket<'a> {
     #[inline]
-    fn push(&mut self, label: &'a str, verified_3d: bool, chain_ids: &[u32]) {
+    fn push(
+        &mut self,
+        label: &'a str,
+        verified_3d: bool,
+        chain_ids: &[u32],
+        posterior: Option<pvault_core::biophysics::CofactorBayesianPosterior>,
+    ) {
         if verified_3d {
             self.verified_labels.push(label);
         } else {
             self.candidate_labels.push(label);
         }
         extend_unique_sorted_chain_ids(&mut self.chain_ids, chain_ids);
+        select_stronger_cofactor_posterior(
+            &mut self.best_posterior,
+            &mut self.best_posterior_label,
+            posterior,
+            label,
+        );
     }
 
     #[inline]
@@ -992,6 +1047,8 @@ impl<'a> CofactorClassBucket<'a> {
 struct ClassifiedCofactorBuckets<'a> {
     fes_labels: Vec<&'a str>,
     fes_chain_ids: Vec<u32>,
+    fes_posterior: Option<pvault_core::biophysics::CofactorBayesianPosterior>,
+    fes_posterior_label: Option<&'a str>,
     prosthetic: CofactorClassBucket<'a>,
     folding: CofactorClassBucket<'a>,
     substrate: CofactorClassBucket<'a>,
@@ -1058,21 +1115,40 @@ fn partition_cofactor_buckets(
                 if is_o2_labile_fes_hint(&ann.label) {
                     b.fes_labels.push(&ann.label);
                     extend_unique_sorted_chain_ids(&mut b.fes_chain_ids, &ann.chain_ids);
+                    select_stronger_cofactor_posterior(
+                        &mut b.fes_posterior,
+                        &mut b.fes_posterior_label,
+                        ann.bayesian_posterior,
+                        &ann.label,
+                    );
                 } else {
-                    b.prosthetic
-                        .push(&ann.label, ann.verified_3d, &ann.chain_ids);
+                    b.prosthetic.push(
+                        &ann.label,
+                        ann.verified_3d,
+                        &ann.chain_ids,
+                        ann.bayesian_posterior,
+                    );
                 }
             }
             CofactorClass::FoldingEssentialLigand => {
-                b.folding.push(&ann.label, ann.verified_3d, &ann.chain_ids);
+                b.folding.push(
+                    &ann.label,
+                    ann.verified_3d,
+                    &ann.chain_ids,
+                    ann.bayesian_posterior,
+                );
             }
             CofactorClass::ReversibleCatalyticSubstrate => {
-                b.substrate
-                    .push(&ann.label, ann.verified_3d, &ann.chain_ids);
+                b.substrate.push(
+                    &ann.label,
+                    ann.verified_3d,
+                    &ann.chain_ids,
+                    ann.bayesian_posterior,
+                );
             }
             CofactorClass::SmallMoleculeLigandOrInhibitor => {
                 b.small_molecule
-                    .push(&ann.label, ann.verified_3d, &ann.chain_ids);
+                    .push(&ann.label, ann.verified_3d, &ann.chain_ids, None);
             }
         }
     }

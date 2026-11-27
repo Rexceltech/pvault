@@ -1138,6 +1138,8 @@ fn pr3_req5_coherence_rule31_catches_mpnn_centroid_hopf_leaks_with_zero_fpr() {
         remediation: None,
         action_kind: None,
         action_payload: None,
+        posterior_probability: None,
+        evidence_terms: Vec::new(),
     });
     assert!(
         !check_report_coherence(&clean_rep)
@@ -1163,6 +1165,8 @@ fn pr3_req5_coherence_rule31_catches_mpnn_centroid_hopf_leaks_with_zero_fpr() {
             remediation: None,
             action_kind: None,
             action_payload: None,
+            posterior_probability: None,
+            evidence_terms: Vec::new(),
         });
         assert!(
             check_report_coherence(&bad_rep)

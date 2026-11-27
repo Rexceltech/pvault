@@ -260,6 +260,8 @@ fn construct_audit_domain_adts_preserve_snake_case_wire_representation() {
             remediation: None,
             action_kind: Some(action),
             action_payload: None,
+            posterior_probability: None,
+            evidence_terms: Vec::new(),
         };
         assert_eq!(
             diag.action_kind.map(DiagnosticActionKind::as_str),

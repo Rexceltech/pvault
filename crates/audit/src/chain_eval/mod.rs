@@ -56,15 +56,15 @@ pub(super) use self::motifs::{
     ContextualMotifContext, PartitionedChainMotifs, partition_chain_motifs,
     partition_chain_motifs_with_posteriors, scan_sequence_motifs_with_projected_3di,
 };
+pub(crate) use self::outcomes::{
+    ChainBayesianEvidence, CladeEvalOutcome, CropDecision, DeepCladeEvidence, DomainCompleteness,
+    FitnessEvalOutcome, FitnessVerdict, InterchainDisulfideCoverage, LinkerEvalOutcome,
+    ProssDeepCladeEvidence, RescueReportMeta, RescueTrackOutcome, ShallowCladeReason,
+    SolubleCropAbstentionReason, SurfaceCysEval, SurfaceCysEvalContext,
+};
 #[cfg(test)]
 pub(crate) use self::outcomes::{
     CladeAlignmentStats, CropAbstentionReason, CropReason, ReferenceAnchor,
-};
-pub(crate) use self::outcomes::{
-    CladeEvalOutcome, CropDecision, DeepCladeEvidence, DomainCompleteness, FitnessEvalOutcome,
-    FitnessVerdict, InterchainDisulfideCoverage, LinkerEvalOutcome, ProssDeepCladeEvidence,
-    RescueReportMeta, RescueTrackOutcome, ShallowCladeReason, SolubleCropAbstentionReason,
-    SurfaceCysEval, SurfaceCysEvalContext,
 };
 pub(crate) use self::spine::{AssemblyInterfaceMaskInput, HeaderTemplatePin};
 #[cfg(test)]
@@ -378,6 +378,7 @@ pub(super) struct ChainViabilityBuildParts<'a> {
     pub(super) epistasis: Option<ColumnEpistasisReport>,
     pub(super) cleavage_opts: CleavageEvalOptions,
     pub(super) biology: ChainBiologyClass,
+    pub(super) bayesian_evidence: ChainBayesianEvidence,
     pub(super) quaternary_interface_mask: Cow<'a, [bool]>,
     pub(super) cofactor_pocket_mask: Cow<'a, [bool]>,
 }
@@ -1490,6 +1491,7 @@ struct FinalExpressedChainAssembly {
     expressed_cleavage_opts: CleavageEvalOptions,
     raw_membrane_n_term_topology: pvault_core::biophysics::MembraneNTermTopology,
     loop_sidedness_posteriors: Vec<pvault_core::biophysics::LoopSidednessPosterior>,
+    bayesian_evidence: ChainBayesianEvidence,
     buf_state: ChainNeffAndBufferState,
     evo_crop: EvaluatedChainEvoCrop3d,
 }
@@ -1732,6 +1734,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 resolved_sp,
                 raw_expressed_sp_override,
             );
+        let pre_rebase_tm_posterior = spine::evaluate_strongest_retained_tm_helix_posterior(
+            &input.chain.residues,
+            &evo_crop.soluble_core_crop.topology_spans,
+            &rescued_tm_spans,
+            &pre_domak_pdom,
+            input.spine,
+        );
         let domains_state = self.evaluate_and_rebase_bifurcated_cargo_phase(
             &BifurcatedCargoPhaseInput {
                 input,
@@ -1756,6 +1765,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             &mut bio,
             &mut resolved_sp,
         );
+        let sp_vs_tm1_posterior = resolve_probabilistic_sp_vs_tm1_evidence(input, resolved_sp);
+        let bayesian_evidence = ChainBayesianEvidence {
+            sp_vs_tm1: sp_vs_tm1_posterior,
+            strongest_tm_helix: (bio.tm_helices > 0)
+                .then_some(pre_rebase_tm_posterior)
+                .flatten(),
+        };
         let mut buf_state = self.evaluate_chain_neff_and_buffer_state(
             input,
             target_cid,
@@ -1783,6 +1799,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 expressed_cleavage_opts,
                 raw_membrane_n_term_topology,
                 loop_sidedness_posteriors,
+                bayesian_evidence,
                 buf_state,
                 evo_crop,
             },
@@ -1957,6 +1974,33 @@ struct PhaseCResolvedExtras {
     cleared_cofactor_pocket_mask: bool,
 }
 
+fn resolve_expressed_cofactor_masks<'a>(
+    input: &'a SingleChainAuditInput<'_>,
+    assembly: &FinalExpressedChainAssembly,
+    cleared_cofactor_pocket_mask: bool,
+) -> (std::borrow::Cow<'a, [bool]>, Option<Vec<bool>>) {
+    if cleared_cofactor_pocket_mask {
+        return (
+            std::borrow::Cow::Owned(vec![false; input.expressed_chain.residues.len()]),
+            None,
+        );
+    }
+    let expanded_spine = assembly
+        .frame
+        .expand_frame_mask(input.spine.cofactor_pocket_mask.as_ref());
+    let model_pocket_slice = assembly
+        .evo_crop
+        .evo_3d
+        .structural_model
+        .cofactor_pocket_mask
+        .as_bool_slice();
+    let expressed = extract_active_expressed_cofactor_mask(
+        (!model_pocket_slice.is_empty()).then_some(model_pocket_slice),
+        expanded_spine.as_ref(),
+    );
+    (expanded_spine, expressed)
+}
+
 fn finalize_expressed_chain_output(
     input: &SingleChainAuditInput<'_>,
     assembly: FinalExpressedChainAssembly,
@@ -1986,27 +2030,8 @@ fn finalize_expressed_chain_output(
         assembly.frame.is_bifurcated(),
         input.builtin_fusion,
     );
-    let expanded_spine_cofactor_mask = if extras.cleared_cofactor_pocket_mask {
-        std::borrow::Cow::Owned(vec![false; input.expressed_chain.residues.len()])
-    } else {
-        assembly
-            .frame
-            .expand_frame_mask(input.spine.cofactor_pocket_mask.as_ref())
-    };
-    let model_pocket_slice = assembly
-        .evo_crop
-        .evo_3d
-        .structural_model
-        .cofactor_pocket_mask
-        .as_bool_slice();
-    let expressed_cofactor_pocket_mask = if extras.cleared_cofactor_pocket_mask {
-        None
-    } else {
-        extract_active_expressed_cofactor_mask(
-            (!model_pocket_slice.is_empty()).then_some(model_pocket_slice),
-            expanded_spine_cofactor_mask.as_ref(),
-        )
-    };
+    let (expanded_spine_cofactor_mask, expressed_cofactor_pocket_mask) =
+        resolve_expressed_cofactor_masks(input, &assembly, extras.cleared_cofactor_pocket_mask);
     let (mut chain_dto, mut chain_diags) = assemble_and_finalize_chain_viability(
         ChainViabilityBuildParts {
             input,
@@ -2034,6 +2059,7 @@ fn finalize_expressed_chain_output(
             epistasis,
             cleavage_opts: assembly.expressed_cleavage_opts,
             biology: extras.biology,
+            bayesian_evidence: assembly.bayesian_evidence,
             quaternary_interface_mask: assembly
                 .frame
                 .expand_frame_mask(input.spine.quaternary_interface_mask.as_ref()),
@@ -2267,11 +2293,62 @@ fn is_expressed_pos_unmodeled_in_3d(
     proj.construct_to_atom_usize(cargo_q0).is_none()
 }
 
+/// Resolves the probabilistic `SP-vs-TM1` posterior strictly for `Predicted` (non-curated,
+/// non-retracted) signal-peptide evaluations (`INV-AUDIT-BAYESIAN-CALIBRATION-1`).
+fn resolve_probabilistic_sp_vs_tm1_evidence(
+    input: &SingleChainAuditInput<'_>,
+    resolved_sp: ResolvedSignalPeptide,
+) -> Option<pvault_core::biophysics::NTermSpVsTm1Posterior> {
+    if !input.execution_mode.is_valid_protein()
+        || resolved_sp.provenance() == Some(SignalPeptideProvenance::Curated)
+        || resolved_sp.is_suppressed_cytoplasmic()
+    {
+        return None;
+    }
+    let (hmm_resolved, _, sp_post) =
+        pvault_core::biophysics::resolve_signal_peptide_posterior_residues(
+            input.expressed_chain.as_polypeptide_slice(),
+            SignalPeptideOverride::Predicted,
+        );
+    let sp_retracted_or_blocked = !resolved_sp.is_active()
+        && (hmm_resolved.has_signal_peptide
+            || sp_post.p_sp >= pvault_core::biophysics::CHOW_LOW_COST_INFO_POSITIVE_MIN);
+    if sp_retracted_or_blocked {
+        None
+    } else {
+        Some(sp_post)
+    }
+}
+
+#[derive(Copy, Clone, Default)]
+struct SpCysSliceCounts {
+    high_sp_cys: usize,
+    ambig_sp_cys: usize,
+    /// Highest `p_cleaved` strictly in `(0.20, 0.50)` (tie-break lowest `pos1`).
+    best_ambig: Option<(u16, f32)>,
+    /// Highest `p_cleaved` strictly in `(0.0, 0.20]` (tie-break lowest `pos1`).
+    best_low_pos: Option<(u16, f32)>,
+}
+
+#[inline]
+fn update_best_sp_cys_candidate(slot: &mut Option<(u16, f32)>, pos1: u16, p_cleaved: f32) {
+    let replace = match *slot {
+        None => true,
+        Some((cur_pos, cur_p)) => {
+            p_cleaved.total_cmp(&cur_p).is_gt()
+                || (p_cleaved.total_cmp(&cur_p).is_eq() && pos1 < cur_pos)
+        }
+    };
+    if replace {
+        *slot = Some((pos1, p_cleaved));
+    }
+}
+
 fn count_posterior_sp_unmodeled_cys_in_slice(
     ctx: &SpCysSliceCalibrationCtx<'_>,
     slice_start1: u16,
     slice_end1: u16,
-) -> (usize, usize) {
+) -> SpCysSliceCounts {
     let residues = &ctx.input.expressed_chain.residues;
     let active_sp_end1 = ctx
         .resolved_sp
@@ -2296,11 +2373,10 @@ fn count_posterior_sp_unmodeled_cys_in_slice(
         .max(active_sp_end1.saturating_add(1));
     let eff_end1 = slice_end1.min(mature_end1);
     if eff_start1 > eff_end1 {
-        return (0, 0);
+        return SpCysSliceCounts::default();
     }
 
-    let mut high_sp_cys = 0usize;
-    let mut ambig_sp_cys = 0usize;
+    let mut counts = SpCysSliceCounts::default();
     for pos1 in eff_start1..=eff_end1 {
         let idx0 = usize::from(pos1 - 1);
         if residues.get(idx0).copied() != Some(Residue::C) {
@@ -2327,12 +2403,17 @@ fn count_posterior_sp_unmodeled_cys_in_slice(
             ctx.sp_post,
         );
         if p_cleaved >= pvault_core::biophysics::CHOW_LOW_COST_INFO_POSITIVE_MIN {
-            high_sp_cys += 1;
+            counts.high_sp_cys += 1;
         } else if p_cleaved > pvault_core::biophysics::CHOW_CONFIDENT_NEGATIVE_MAX {
-            ambig_sp_cys += 1;
+            counts.ambig_sp_cys += 1;
+            if pos1 <= 64 {
+                update_best_sp_cys_candidate(&mut counts.best_ambig, pos1, p_cleaved);
+            }
+        } else if p_cleaved > 0.0 && pos1 <= 64 {
+            update_best_sp_cys_candidate(&mut counts.best_low_pos, pos1, p_cleaved);
         }
     }
-    (high_sp_cys, ambig_sp_cys)
+    counts
 }
 
 fn apply_sp_cys_calibration_to_slice(
@@ -2347,8 +2428,9 @@ fn apply_sp_cys_calibration_to_slice(
     else {
         return false;
     };
-    let (high_sp_cys, ambig_sp_cys) =
-        count_posterior_sp_unmodeled_cys_in_slice(ctx, slice_start1, slice_end1);
+    let counts = count_posterior_sp_unmodeled_cys_in_slice(ctx, slice_start1, slice_end1);
+    let high_sp_cys = counts.high_sp_cys;
+    let ambig_sp_cys = counts.ambig_sp_cys;
     if high_sp_cys % 2 == 1 {
         diags.remove(odd_idx);
         if let Some(surf) = ctx.chain_dto.surface_audit.as_ref() {
@@ -2406,13 +2488,37 @@ fn apply_sp_cys_calibration_to_slice(
         }
         return true;
     }
+    let is_probabilistic_sp = ctx.resolved_sp.provenance()
+        != Some(SignalPeptideProvenance::Curated)
+        && !ctx.resolved_sp.is_suppressed_cytoplasmic();
     if high_sp_cys == 0 && ambig_sp_cys % 2 == 1 {
         let diag = &mut diags[odd_idx];
         diag.severity = ConstructDiagnosticSeverity::Info;
         diag.message.push_str(
             " [Softened to Info: unmodeled N-terminal cysteine lies in the SignalP-HMM cleavage uncertainty band (0.20 < P_cleaved < 0.50).]",
         );
+        if is_probabilistic_sp && let Some((pos1, p_cleaved)) = counts.best_ambig {
+            let ev = pvault_core::biophysics::project_sp_cys_retained_diagnostic_evidence(
+                ctx.sp_post,
+                p_cleaved,
+                pos1,
+            );
+            diag.posterior_probability = ev.posterior_probability;
+            diag.evidence_terms = ev.evidence_terms;
+        }
         return true;
+    }
+    if is_probabilistic_sp
+        && let Some((pos1, p_cleaved)) = counts.best_ambig.or(counts.best_low_pos)
+    {
+        let ev = pvault_core::biophysics::project_sp_cys_retained_diagnostic_evidence(
+            ctx.sp_post,
+            p_cleaved,
+            pos1,
+        );
+        let diag = &mut diags[odd_idx];
+        diag.posterior_probability = ev.posterior_probability;
+        diag.evidence_terms = ev.evidence_terms;
     }
     false
 }

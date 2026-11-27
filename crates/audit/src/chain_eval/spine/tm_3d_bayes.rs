@@ -1349,6 +1349,62 @@ pub(in crate::chain_eval) fn evaluate_chain_tm_loop_sidedness_posteriors(
     (fusion.loops, n_term_topo)
 }
 
+/// Evaluates the strongest retained [`pvault_core::biophysics::TmHelixPosterior`] across active
+/// `TransmembraneHelix` spans in `topology_spans` (using unclamped Hessa `ΔG_app`, actual 3D
+/// lipid-belt/slab evidence, and globular domain context) for glass-box diagnostic attribution
+/// (`RM-128` Phase 2B, `INV-AUDIT-BAYESIAN-CALIBRATION-1`).
+#[must_use]
+pub(in crate::chain_eval) fn evaluate_strongest_retained_tm_helix_posterior(
+    residues: &[Residue],
+    topology_spans: &[pvault_core::biophysics::TopologySpanDto],
+    rescued_tm_spans: &[[u16; 2]],
+    pre_domak_pdom: &crate::linkers_orthologs::PreDomakPdomResult,
+    spine: &PrecomputedChainSpine,
+) -> Option<pvault_core::biophysics::TmHelixPosterior> {
+    use pvault_core::biophysics::{
+        DecisionCostProfile, TmHelixEvidenceInput, TmInsertionContext,
+        fuse_single_tm_helix_posterior,
+    };
+
+    let mut tm_spans: Vec<pvault_core::biophysics::TopologySpanDto> = topology_spans
+        .iter()
+        .copied()
+        .filter(|s| s.kind == TopologySpanKind::TransmembraneHelix)
+        .collect();
+    if tm_spans.is_empty() {
+        return None;
+    }
+    tm_spans.sort_by_key(|s| (s.span.start_1based(), s.span.end_1based()));
+    let insertion_context = if tm_spans.len() >= 2 {
+        TmInsertionContext::MultiPassCooperative
+    } else {
+        TmInsertionContext::Standalone
+    };
+    let tm_3d_cache = Tm3dChainEvalCache::build(residues, &tm_spans, spine);
+    let mut best: Option<pvault_core::biophysics::TmHelixPosterior> = None;
+    for (i, &span) in tm_spans.iter().enumerate() {
+        let slab_3d = classify_tm_helix_3d_slab_evidence(i, rescued_tm_spans, &tm_3d_cache);
+        let domain_context =
+            classify_tm_helix_domain_context(i, slab_3d, pre_domak_pdom, spine, &tm_3d_cache);
+        let post = fuse_single_tm_helix_posterior(
+            TmHelixEvidenceInput {
+                hessa_dg_kcal: -span.peak_score,
+                domain_context,
+                slab_3d,
+                insertion_context,
+            },
+            DecisionCostProfile::HighFpCostWarningOrCrop,
+        );
+        if best
+            .as_ref()
+            .is_none_or(|cur| post.p_tm.total_cmp(&cur.p_tm).is_gt())
+        {
+            best = Some(post);
+        }
+    }
+    best
+}
+
 pub(crate) fn apply_3d_tm_corroboration_and_globular_filter(
     construct_slice: PolypeptideSlice<'_>,
     intent: ConstructCompartmentIntent,

@@ -1725,6 +1725,8 @@ pub(crate) fn partition_raw_diagnostics(
                 remediation: diag.remediation,
                 action_kind: diag.action_kind,
                 action_payload: diag.action_payload,
+                posterior_probability: diag.posterior_probability,
+                evidence_terms: diag.evidence_terms,
             });
         } else {
             match diag.severity {

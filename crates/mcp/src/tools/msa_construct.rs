@@ -2,9 +2,10 @@
 
 use super::construct_wire::{
     AuditSpillPointers, AuditWireDecision, ConstructAuditWirePayload, MAX_MCP_DNA_INLINE_BYTES,
-    McpAuditInlineResponse, build_executive_summary_under_budget,
+    MAX_MCP_EVIDENCE_INLINE_BYTES, McpAuditInlineResponse, build_executive_summary_under_budget,
     compact_dna_report_for_inline_budget, evaluate_inline_or_spill, maybe_register_audit_handle,
-    serialize_normalized_audit_json, write_atomic_audit_report_file,
+    report_has_evidence_terms, serialize_normalized_audit_json,
+    strip_evidence_terms_for_inline_budget, write_atomic_audit_report_file,
 };
 use super::parse_subsampling_mode;
 use crate::McpServer;
@@ -515,6 +516,7 @@ impl<S: VaultStorage> McpServer<S> {
         req_id: &Value,
     ) -> anyhow::Result<ConstructAuditWirePayload> {
         let has_dna = report.dna.is_some();
+        let has_evidence_terms = report_has_evidence_terms(&report);
         let mut inline_resp = McpAuditInlineResponse {
             cluster_id: resolved_cid,
             report_handle: None,
@@ -541,6 +543,8 @@ impl<S: VaultStorage> McpServer<S> {
             AuditWireDecision::InlineUntouched(val) => {
                 if has_dna {
                     Ok(ConstructAuditWirePayload::InlineDnaBounded(val))
+                } else if has_evidence_terms {
+                    Ok(ConstructAuditWirePayload::InlineEvidenceTrimmed(val))
                 } else {
                     Ok(ConstructAuditWirePayload::Inline(val))
                 }
@@ -565,38 +569,27 @@ impl<S: VaultStorage> McpServer<S> {
                     resolved_cid,
                     canonical_raw,
                 );
-                // INV-DNA-MCP-BUDGET-5: When DNA pushed an otherwise standard/full audit over
-                // `16,383 B`, try a lossless spill-before-compact inline response keeping compact
-                // DNA QC + primers inline + `report_path`/`download_url` + `pvault://audit/@a_xxxx/dna`.
-                if has_dna && requested_detail != pvault_audit::AuditDetailLevel::Summary {
-                    let dna_uri = report_handle.map(|h| format!("pvault://audit/@{h}/dna"));
-                    let mut compacted = inline_resp.clone();
-                    compacted.report_handle = report_handle;
-                    compacted.report_path.clone_from(&report_path);
-                    compacted.download_url.clone_from(&download_url);
-                    compacted.report_bytes = Some(report_bytes);
-                    compact_dna_report_for_inline_budget(&mut compacted.report, dna_uri);
-                    let (compact_val, _) = serialize_normalized_audit_json(&compacted)?;
-                    if wrap_lossless_tool_call_response(
-                        req_id.clone(),
-                        compact_val.clone(),
-                        MAX_MCP_DNA_INLINE_BYTES,
+                let spill = AuditSpillPointers {
+                    report_handle,
+                    report_path,
+                    download_url,
+                    report_bytes,
+                };
+                if requested_detail != pvault_audit::AuditDetailLevel::Summary
+                    && let Some(compacted_payload) = try_stage1_and_stage2_inline_compaction(
+                        &inline_resp,
+                        &spill,
+                        has_dna,
+                        req_id,
                     )?
-                    .is_some()
-                    {
-                        return Ok(ConstructAuditWirePayload::InlineDnaBounded(compact_val));
-                    }
+                {
+                    return Ok(compacted_payload);
                 }
                 let summary_val = build_executive_summary_under_budget(
                     &inline_resp.report,
                     resolved_cid,
                     reason,
-                    AuditSpillPointers {
-                        report_handle,
-                        report_path,
-                        download_url,
-                        report_bytes,
-                    },
+                    spill,
                     req_id,
                 )?;
                 Ok(ConstructAuditWirePayload::ExecutiveSummary(summary_val))
@@ -760,6 +753,61 @@ impl<S: VaultStorage> McpServer<S> {
             "Must provide cluster_id, family_name, construct_seq, fasta_query, construct_seqs, or a single-cluster WHERE filter"
         )
     }
+}
+
+fn try_stage1_and_stage2_inline_compaction(
+    inline_resp: &McpAuditInlineResponse,
+    spill: &AuditSpillPointers,
+    has_dna: bool,
+    req_id: &Value,
+) -> anyhow::Result<Option<ConstructAuditWirePayload>> {
+    let mut compacted = inline_resp.clone();
+    compacted.report_handle = spill.report_handle;
+    compacted.report_path.clone_from(&spill.report_path);
+    compacted.download_url.clone_from(&spill.download_url);
+    compacted.report_bytes = Some(spill.report_bytes);
+
+    // Stage-1 (`INV-5.1` / `RM-128` Phase 2B): strip `evidence_terms` FIRST while keeping every
+    // issue and calibrated `posterior_probability` intact inline. Full `evidence_terms` stay 100%
+    // intact in the spilled report and `pvault://audit/@a_xxxx/{issues,post_crop}` drill-down.
+    if strip_evidence_terms_for_inline_budget(&mut compacted.report) > 0 {
+        let (stage1_val, _) = serialize_normalized_audit_json(&compacted)?;
+        if wrap_lossless_tool_call_response(
+            req_id.clone(),
+            stage1_val.clone(),
+            MAX_MCP_EVIDENCE_INLINE_BYTES,
+        )?
+        .is_some()
+        {
+            return Ok(Some(if has_dna {
+                ConstructAuditWirePayload::InlineDnaBounded(stage1_val)
+            } else {
+                ConstructAuditWirePayload::InlineEvidenceTrimmed(stage1_val)
+            }));
+        }
+    }
+
+    // Stage-2 (`INV-DNA-MCP-BUDGET-5`): when DNA is present and the report still exceeds
+    // `16,383 B`, compact bulky DNA strings/edits ON TOP OF `compacted`.
+    if has_dna {
+        let dna_uri = spill
+            .report_handle
+            .map(|h| format!("pvault://audit/@{h}/dna"));
+        compact_dna_report_for_inline_budget(&mut compacted.report, dna_uri);
+        let (compact_val, _) = serialize_normalized_audit_json(&compacted)?;
+        if wrap_lossless_tool_call_response(
+            req_id.clone(),
+            compact_val.clone(),
+            MAX_MCP_DNA_INLINE_BYTES,
+        )?
+        .is_some()
+        {
+            return Ok(Some(ConstructAuditWirePayload::InlineDnaBounded(
+                compact_val,
+            )));
+        }
+    }
+    Ok(None)
 }
 
 fn extract_clean_first_batch_seq(batch: Option<&[String]>) -> anyhow::Result<Option<String>> {

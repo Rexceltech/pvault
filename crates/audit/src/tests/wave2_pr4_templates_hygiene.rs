@@ -897,6 +897,8 @@ fn wave2_pr4_req3a_coherence_rule32_catches_hinge_cys_scrubbed_violation() {
         remediation: Some("Submit full native IgG H2L2 stoichiometry (2x heavy chain + 2x light chain) to audit physiological HC-HC hinge disulfide pairing rather than mutating native hinge cysteines to Ser/Ala.".to_owned()),
         action_kind: None,
         action_payload: None,
+        posterior_probability: None,
+        evidence_terms: Vec::new(),
     };
     let bad_report = make_minimal_report(bad_chain, vec![hinge_issue], ExpressionHost::Mammalian);
     let violations = check_report_coherence(&bad_report);
@@ -996,6 +998,8 @@ fn wave2_pr4_req3b_missing_initiator_met_n_degron_reconciliation_and_coherence_r
                         remediation: d.remediation,
                         action_kind: d.action_kind,
                         action_payload: d.action_payload,
+                        posterior_probability: d.posterior_probability,
+                        evidence_terms: d.evidence_terms,
                     })
                 })
                 .collect();
@@ -1034,6 +1038,8 @@ fn wave2_pr4_req3b_coherence_rule33_catches_sumo_contradiction() {
             ),
             action_kind: None,
             action_payload: None,
+            posterior_probability: None,
+            evidence_terms: Vec::new(),
         }],
         ExpressionHost::EColi,
     );

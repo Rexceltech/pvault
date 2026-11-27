@@ -1022,6 +1022,8 @@ fn wave4b_4_homomer_buffer_remediation_never_advises_splitting_subcomplexes() {
         span: None,
         action_kind: None,
         action_payload: None,
+        posterior_probability: None,
+        evidence_terms: Vec::new(),
     }];
     let mut post_crop_diags = Vec::new();
     evaluate_complex_colysis_ph_diagnostics(
@@ -1099,6 +1101,8 @@ fn wave4b_4_hba_hbb_typed_narrow_window_cross_reference() {
         span: None,
         action_kind: None,
         action_payload: None,
+        posterior_probability: None,
+        evidence_terms: Vec::new(),
     }];
     reconcile_chain_isoelectric_cross_refs(
         &mut synth_diags,
