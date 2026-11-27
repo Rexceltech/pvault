@@ -10,14 +10,15 @@ use super::stockholm_gap::{
     extract_stockholm_non_gap_positions, extract_stockholm_non_gap_positions_scalar,
 };
 use super::striped_dp::{
-    JointLocalSwScratch, JointLocalSwSimdParams, NEG_INF_I16, PrecomputedSimdRowI16,
+    JointLocalSwScratch, JointLocalSwSimdParams, NEG_INF_I16, NEG_INF_I32, PrecomputedSimdRowI16,
     ScoreOnlySimdRowParams, ScoreOnlySimdRowParamsI16, ScoreOnlySimdRowState,
-    ScoreOnlySimdRowStateI16, SimdBitmaskCounter16, StripedPssmProfileI16,
-    score_local_sw_joint_1d_3di_simd, score_local_sw_joint_i32_scalar,
-    score_striped_pssm_i16_scalar, score_striped_pssm_i16_simd, score_uniform_i16_matrix_scalar,
-    score_uniform_i16_matrix_simd, step_score_only_row_uniform_i16_scalar,
-    step_score_only_row_uniform_i16_simd, step_score_only_row_uniform_scalar,
-    step_score_only_row_uniform_simd,
+    ScoreOnlySimdRowStateI16, SimdBitmaskCounter16, StripedProfileI32, StripedPssmProfileI16,
+    score_local_sw_joint_1d_3di_simd, score_local_sw_joint_i32_scalar, score_striped_i32_scalar,
+    score_striped_i32_simd, score_striped_pssm_i16_scalar, score_striped_pssm_i16_simd,
+    score_uniform_i16_matrix_scalar, score_uniform_i16_matrix_simd,
+    score_uniform_i32_matrix_scalar, score_uniform_i32_matrix_simd,
+    step_score_only_row_uniform_i16_scalar, step_score_only_row_uniform_i16_simd,
+    step_score_only_row_uniform_scalar, step_score_only_row_uniform_simd,
 };
 use super::swar_pack::{unpack_5bit_to_u8, unpack_5bit_to_u8_scalar};
 use crate::blosum::FOLDSEEK_3DI_SCORES;
@@ -227,6 +228,34 @@ proptest! {
         let pssm_simd = score_striped_pssm_i16_simd(&profile, &centroid);
         let pssm_scalar = score_striped_pssm_i16_scalar(&profile, &centroid);
         prop_assert_eq!(pssm_simd, pssm_scalar);
+
+        // 3. Uniform i32 matrix SIMD vs scalar (matches i16 on short lengths)
+        let mut h32_simd = vec![0i32; c + 9];
+        h32_simd[c] = NEG_INF_I32;
+        let mut f32_simd = vec![NEG_INF_I32; c + 9];
+        let mut h32_scalar = vec![0i32; c + 9];
+        h32_scalar[c] = NEG_INF_I32;
+        let mut f32_scalar = vec![NEG_INF_I32; c + 9];
+        let mat32_simd =
+            score_uniform_i32_matrix_simd(&rows_i16, &centroid, &mut h32_simd, &mut f32_simd);
+        let mat32_scalar =
+            score_uniform_i32_matrix_scalar(&rows_i16, &centroid, &mut h32_scalar, &mut f32_scalar);
+        prop_assert_eq!(mat32_simd, mat32_scalar);
+        prop_assert_eq!(mat32_simd, scalar_score);
+
+        // 4. Striped i32 SIMD vs scalar (matches i16 striped PSSM on short lengths)
+        let gaps_i32: Vec<(i32, i32)> = raw_gaps[..q]
+            .iter()
+            .map(|&(go, ge)| (i32::from(go), i32::from(ge)))
+            .collect();
+        let profile32 = StripedProfileI32::try_new(&raw_rows[..q], &raw_bias[..q], &gaps_i32)
+            .expect("valid i32 striped profile");
+        let mut vh = Vec::new();
+        let mut ve = Vec::new();
+        let st32_simd = score_striped_i32_simd(&profile32, &centroid, &mut vh, &mut ve);
+        let st32_scalar = score_striped_i32_scalar(&profile32, &centroid, &mut vh, &mut ve);
+        prop_assert_eq!(st32_simd, st32_scalar);
+        prop_assert_eq!(st32_simd, pssm_scalar);
     }
 
     #[test]

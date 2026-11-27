@@ -406,6 +406,80 @@ const PASS2_MAX_DOMAIN_E_VALUE: f64 = 1.0e-3;
 /// itself covers at least `PASS2_MIN_DOMAIN_CROP_ALIGNED_COLS` (`45 aa`).
 const PASS2_MIN_DOMAIN_TARGET_COV: u8 = 50;
 const PASS2_MIN_DOMAIN_CROP_ALIGNED_COLS: usize = 45;
+const GIANT_QUERY_PASS2_GUARD_LEN: usize = 2_048;
+const ULTRA_GIANT_QUERY_PASS2_GUARD_LEN: usize = 8_192;
+
+/// Closed length-tier policy governing bounded Pass-2 uncovered-segment enrichment on giant
+/// (`> 2,048 aa`) constructs (`INV-GIANT-PASS2-ZERO-HIT-GUARD-5`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AuditPass2FlankPolicy {
+    StandardLe2048 = 0,
+    Giant2049To8192 = 1,
+    UltraGiantGt8192 = 2,
+}
+
+impl AuditPass2FlankPolicy {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn from_query_len(query_len: usize) -> Self {
+        if query_len <= GIANT_QUERY_PASS2_GUARD_LEN {
+            Self::StandardLe2048
+        } else if query_len <= ULTRA_GIANT_QUERY_PASS2_GUARD_LEN {
+            Self::Giant2049To8192
+        } else {
+            Self::UltraGiantGt8192
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn requires_significant_pass1_hit(self) -> bool {
+        !matches!(self, Self::StandardLe2048)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn max_secondary_flanks(self) -> usize {
+        match self {
+            Self::StandardLe2048 => 3,
+            Self::Giant2049To8192 => 2,
+            Self::UltraGiantGt8192 => 1,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn effective_segment_pass_mode(
+        self,
+        seg_len: usize,
+        caller_mode: HomologSearchPassMode,
+    ) -> HomologSearchPassMode {
+        if matches!(self, Self::StandardLe2048) || seg_len <= GIANT_QUERY_PASS2_GUARD_LEN {
+            caller_mode
+        } else if matches!(caller_mode, HomologSearchPassMode::TwoPassAdaptive) {
+            HomologSearchPassMode::SinglePassFast
+        } else {
+            caller_mode
+        }
+    }
+}
+
+/// Returns `true` iff `matched` contains at least one statistically significant Pass-1 homolog
+/// hit (`bit_score >= 30.0`, `e_value <= 1e-3`, both finite) qualifying a giant (`> 2,048 aa`)
+/// construct for bounded Pass-2 uncovered-flank enrichment (`INV-GIANT-PASS2-ZERO-HIT-GUARD-5`).
+#[inline]
+#[must_use]
+pub(crate) fn has_significant_pass1_hit(
+    matched: &[pvault_query::reader::TransitiveClusterHit],
+) -> bool {
+    matched.iter().any(|h| {
+        h.bit_score.is_finite()
+            && h.bit_score >= PASS2_MIN_DOMAIN_BIT_SCORE
+            && h.e_value.is_finite()
+            && h.e_value <= PASS2_MAX_DOMAIN_E_VALUE
+    })
+}
 
 /// Query-length-only Karlin-Altschul $E$-value rescaling from an already-calibrated `bit_score`
 /// $S'$ (`Karlin & Altschul 1990`; `Altschul et al. 1997`), preserving `1D-12`
@@ -2582,8 +2656,10 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
 
     /// Bounded iterative Pass-2 sub-segment cluster search over uncovered `>= 45 aa` globular
     /// flanks left by Pass-1 non-overlapping cover (`INV-W2A-COVER-INTERVALS-1`,
-    /// `INV-W2A-PASS2-BOUNDED-2`, `P0-4`): hard-capped at `<= 3` secondary flanks per chain,
-    /// tracking visited flanks monotonically and skipping 1D low-complexity/IDR or SP/TM overhangs.
+    /// `INV-W2A-PASS2-BOUNDED-2`, `INV-GIANT-PASS2-ZERO-HIT-GUARD-5`, `P0-4`): hard-capped at
+    /// `<= 3` secondary flanks (`<= 2` for `2,049..=8,192 aa`, `<= 1` for `> 8,192 aa`), skipping
+    /// all secondary searches on giant (`> 2,048 aa`) queries when Pass 1 returned zero
+    /// significant hits, and skipping 1D low-complexity/IDR or SP/TM overhangs.
     fn enrich_uncovered_domain_segments_pass2(
         self,
         residues: &[Residue],
@@ -2591,7 +2667,11 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         candidate_seqs: Option<&RoaringBitmap>,
         matched: &mut Vec<pvault_query::reader::TransitiveClusterHit>,
     ) {
-        const MAX_ITERATIVE_SECONDARY_FLANKS: usize = 3;
+        let flank_policy = AuditPass2FlankPolicy::from_query_len(residues.len());
+        if flank_policy.requires_significant_pass1_hit() && !has_significant_pass1_hit(matched) {
+            return;
+        }
+        let max_secondary_flanks = flank_policy.max_secondary_flanks();
         let Some(Pass1CoverUncoveredPlan {
             cover_indices,
             cover_topologies,
@@ -2621,11 +2701,10 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 .map(|(&idx, topo)| (matched[idx].cluster_id, topo))
                 .collect();
         let mut accepted_pass2: Vec<pvault_query::reader::TransitiveClusterHit> = Vec::new();
-        let mut visited_flanks: Vec<(usize, usize)> =
-            Vec::with_capacity(MAX_ITERATIVE_SECONDARY_FLANKS);
+        let mut visited_flanks: Vec<(usize, usize)> = Vec::with_capacity(max_secondary_flanks);
         let mut flanks_searched = 0usize;
 
-        while flanks_searched < MAX_ITERATIVE_SECONDARY_FLANKS {
+        while flanks_searched < max_secondary_flanks {
             let current_uncovered = if flanks_searched == 0 {
                 initial_uncovered.clone()
             } else {
@@ -2636,7 +2715,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                     &cover_refs,
                     residues.len(),
                     45,
-                    MAX_ITERATIVE_SECONDARY_FLANKS,
+                    max_secondary_flanks,
                 )
             };
             let Some((seg_s0, seg_e0)) = current_uncovered.into_iter().find(|&(s0, e0)| {
@@ -2650,10 +2729,11 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             let Some(seg) = residues.get(seg_s0..seg_e0) else {
                 continue;
             };
+            let seg_pass_mode = flank_policy.effective_segment_pass_mode(seg.len(), pass_mode);
             let seg_hits = self.reader().search_audit_homologous_clusters(
                 seg,
                 None,
-                pass_mode,
+                seg_pass_mode,
                 candidate_seqs,
             );
             let mut seg_kept = 0usize;

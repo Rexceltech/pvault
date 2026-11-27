@@ -23,13 +23,17 @@ use pvault_core::packed::{
 };
 use pvault_core::prosite::{PrositePattern, scan_sequence_motifs};
 use pvault_core::search::{
-    AlignerScratch, QueryKmerScorer, QueryPssmProfile, align_joint_1d_3di_into_scratch,
-    align_query_to_centroid, align_query_to_centroid_with_threshold,
+    AlignerScratch, CompositionBiasMode, PssmAlignmentOptions, QueryKmerScorer, QueryPssmProfile,
+    ScoringMode, SeqAlignmentOptions, align_joint_1d_3di_into_scratch,
+    align_pssm_to_centroid_with_score_floor, align_query_to_centroid,
+    align_query_to_centroid_with_seq_options, align_query_to_centroid_with_threshold,
     score_joint_1d_3di_into_scratch,
 };
 use pvault_core::simd::{
+    NEG_INF_I32, PrecomputedSimdRowI16, SimdVecI32, StripedProfileI32,
     count_pairwise_mismatches_and_shared, eval_u8_range_mask64, extend_residues_ascii_upper,
-    first_mismatch_offset, max_u16_64, minmax_raw_seq_biophys,
+    first_mismatch_offset, max_u16_64, minmax_raw_seq_biophys, score_striped_i32_simd,
+    score_uniform_i32_matrix_simd,
 };
 use pvault_core::types::{
     BIOPHYS_ZONE_U8_COLUMN_COUNT, BiophysicsColumnId, CURRENT_BIOPHYS_ALGO_FINGERPRINT, ClusterId,
@@ -386,6 +390,7 @@ fn bench_sw_dp_and_delta(
         });
     });
 
+    register_long_seq_dp_benches(group);
     register_joint_dp_benches(group);
 
     group.bench_function("compose_delta_single_member", |b| {
@@ -399,6 +404,149 @@ fn bench_sw_dp_and_delta(
             )
             .expect("compose_delta");
             black_box(d.ops.len())
+        });
+    });
+}
+
+fn bench_deterministic_seq(len: usize, mut rng: u64) -> Vec<Residue> {
+    let canonical = &Residue::ALL[..20];
+    (0..len)
+        .map(|_| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let idx = usize::try_from(rng % 20).expect("mod 20 fits usize");
+            canonical[idx]
+        })
+        .collect()
+}
+
+fn register_long_seq_dp_benches(
+    group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
+) {
+    let q_2048 = bench_deterministic_seq(2_048, 0xA1B2_C3D4_E5F6_0718);
+    let t_2048 = bench_deterministic_seq(2_048, 0x9182_7364_5546_3728);
+
+    group.bench_function("sw_dp_pass1_score_only_384aa_i16", |b| {
+        let fix = core_fixtures();
+        let mut scratch = AlignerScratch::new();
+        let opts = SeqAlignmentOptions {
+            min_pct_id: 20,
+            min_score: 50_000,
+            comp_bias: CompositionBiasMode::Disabled,
+            scoring_mode: ScoringMode::StandardBlosum62,
+            centroid_entropy_bins: None,
+            precomputed_comp_bias: None,
+        };
+        b.iter(|| {
+            let res = align_query_to_centroid_with_seq_options(
+                black_box(&fix.distant_query),
+                black_box(&fix.centroid_residues),
+                opts,
+                &mut scratch,
+            );
+            black_box(res.is_some())
+        });
+    });
+
+    group.bench_function("sw_dp_pass1_score_only_2048aa_seq", |b| {
+        let mut scratch = AlignerScratch::new();
+        let opts = SeqAlignmentOptions {
+            min_pct_id: 20,
+            min_score: 500_000,
+            comp_bias: CompositionBiasMode::Disabled,
+            scoring_mode: ScoringMode::StandardBlosum62,
+            centroid_entropy_bins: None,
+            precomputed_comp_bias: None,
+        };
+        b.iter(|| {
+            let res = align_query_to_centroid_with_seq_options(
+                black_box(&q_2048),
+                black_box(&t_2048),
+                opts,
+                &mut scratch,
+            );
+            black_box(res.is_some())
+        });
+    });
+
+    group.bench_function("sw_dp_pass1_score_only_2048aa_pssm", |b| {
+        let pssm = QueryPssmProfile::from_query_blosum62_prior(&q_2048);
+        let mut scratch = AlignerScratch::new();
+        let opts = PssmAlignmentOptions {
+            min_pct_id: 20,
+            comp_bias: CompositionBiasMode::LocalSlidingWindow20,
+            scoring_mode: ScoringMode::StandardBlosum62,
+            centroid_entropy_bins: None,
+        };
+        let _ = align_pssm_to_centroid_with_score_floor(
+            &q_2048,
+            &pssm,
+            &t_2048,
+            opts,
+            500_000,
+            None,
+            &mut scratch,
+        );
+        b.iter(|| {
+            let res = align_pssm_to_centroid_with_score_floor(
+                black_box(&q_2048),
+                black_box(&pssm),
+                black_box(&t_2048),
+                opts,
+                500_000,
+                None,
+                &mut scratch,
+            );
+            black_box(res.is_some())
+        });
+    });
+
+    register_long_seq_dp_kernel_benches(group, &q_2048, &t_2048);
+}
+
+fn register_long_seq_dp_kernel_benches(
+    group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
+    q_2048: &[Residue],
+    t_2048: &[Residue],
+) {
+    group.bench_function("sw_dp_pass1_score_only_2048aa_matrix_i32", |b| {
+        let rows: Vec<PrecomputedSimdRowI16> = q_2048
+            .iter()
+            .map(|&r| {
+                PrecomputedSimdRowI16::from_row(
+                    &pvault_core::blosum::BLOSUM62_SCORES[r.as_usize()],
+                    0,
+                    -11,
+                    -1,
+                )
+            })
+            .collect();
+        let mut h_row = vec![0i32; t_2048.len() + 9];
+        let mut f_row = vec![NEG_INF_I32; t_2048.len() + 9];
+        b.iter(|| {
+            h_row[..t_2048.len()].fill(0);
+            h_row[t_2048.len()] = NEG_INF_I32;
+            f_row.fill(NEG_INF_I32);
+            let s = score_uniform_i32_matrix_simd(
+                black_box(&rows),
+                black_box(t_2048),
+                &mut h_row,
+                &mut f_row,
+            );
+            black_box(s)
+        });
+    });
+
+    group.bench_function("sw_dp_pass1_score_only_2048aa_striped_i32", |b| {
+        let profile = StripedProfileI32::try_new_uniform_blosum62(q_2048, &[], -11, -1)
+            .expect("2048aa striped i32 profile");
+        let mut v_h: Vec<SimdVecI32> = Vec::with_capacity(profile.num_segs());
+        let mut v_e: Vec<SimdVecI32> = Vec::with_capacity(profile.num_segs());
+        b.iter(|| {
+            let s =
+                score_striped_i32_simd(black_box(&profile), black_box(t_2048), &mut v_h, &mut v_e);
+            black_box(s)
         });
     });
 }
@@ -591,7 +739,8 @@ fn register_raw_seq_biophys_mixed_bench(
                     rng ^= rng << 13;
                     rng ^= rng >> 7;
                     rng ^= rng << 17;
-                    canonical[(rng as usize) % 20]
+                    let idx = usize::try_from(rng % 20).expect("mod 20 fits usize");
+                    canonical[idx]
                 })
                 .collect();
             let kind = idx % 10;

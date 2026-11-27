@@ -5,8 +5,8 @@ use super::{
     HomologSearchContext, MAX_PASS1_PROFILE_POOL, MAX_PASS1_PROFILE_SEEDS,
     MAX_PASS2_COHORT_BUCKETS, MAX_PASS2_COHORT_SIZE, MAX_PASS2_KMER_SCORERS,
     MAX_PASS2_STAGE1_CANDIDATES, MAX_PASS2_SYNCMER_SEEDS, PackedClusterVote,
-    SHORTLIST_CAP_SINGLE_PASS, SHORTLIST_CAP_SPARSE_QUERY, SPARSE_PASS1_HIT_THRESHOLD,
-    SeedCentroidEntry, Stage0ClusterCandidate, TransitiveClusterHit, select_strided_indices,
+    SHORTLIST_CAP_SINGLE_PASS, SPARSE_PASS1_HIT_THRESHOLD, SeedCentroidEntry,
+    Stage0ClusterCandidate, TransitiveClusterHit, select_strided_indices,
 };
 use pvault_core::packed::{packed_5bit_byte_len, unpack_residues_5bit_into};
 use pvault_core::search::{
@@ -431,7 +431,7 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
         let total_clusters = view.num_clusters();
         let candidate_seqs = self.params.candidate_seqs;
         let shortlist_cap = if shortlist_spec.tier.is_sparse() {
-            self.shortlist_cap().max(SHORTLIST_CAP_SPARSE_QUERY)
+            self.pass2_sparse_shortlist_cap()
         } else if shortlist_spec.tier.is_pass3_dense() {
             (self.shortlist_cap() / 2).max(SHORTLIST_CAP_SINGLE_PASS)
         } else {
