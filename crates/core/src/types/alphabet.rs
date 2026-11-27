@@ -217,6 +217,14 @@ pub enum State3Di {
 impl State3Di {
     pub const COUNT: usize = 21;
 
+    /// Canonical Foldseek 20-state 3Di uppercase ASCII letters (`S0..=S19` -> `ACDEFGHIKLMNPQRSTVWY`).
+    /// `State3Di::Unknown` (`20`) maps to `b'X'`. Non-Foldseek letters (`B, J, O, U, Z`) are invalid.
+    pub const CANONICAL_ASCII: [u8; 20] = *b"ACDEFGHIKLMNPQRSTVWY";
+
+    /// 21-entry constant lookup table mapping `State3Di` discriminants (`0..=20`) to uppercase
+    /// canonical Foldseek ASCII bytes (`ACDEFGHIKLMNPQRSTVWY` + `X` for `Unknown`).
+    pub const ASCII_UPPER_LUT: [u8; 21] = *b"ACDEFGHIKLMNPQRSTVWYX";
+
     pub const ALL: [State3Di; 21] = [
         State3Di::S0,
         State3Di::S1,
@@ -270,12 +278,14 @@ impl State3Di {
 
     #[inline]
     #[must_use]
+    pub const fn to_ascii_upper(self) -> u8 {
+        Self::ASCII_UPPER_LUT[self as usize]
+    }
+
+    #[inline]
+    #[must_use]
     pub const fn to_ascii_char(self) -> char {
-        const LUT: [char; 21] = [
-            'A', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'K', 'L', 'M', 'N', 'P', 'Q', 'R', 'S', 'T',
-            'V', 'W', 'Y', 'X',
-        ];
-        LUT[self as usize]
+        self.to_ascii_upper() as char
     }
 
     #[inline]
@@ -412,9 +422,25 @@ const _: () = {
     }
     let mut s = 0usize;
     while s < State3Di::COUNT {
-        assert!(State3Di::ALL[s] as usize == s);
+        let st = State3Di::ALL[s];
+        assert!(st as usize == s);
+        let ascii = st.to_ascii_upper();
+        assert!(matches!(State3Di::from_ascii(ascii), Some(parsed) if parsed as u8 == st as u8));
+        assert!(
+            matches!(State3Di::from_ascii(ascii.to_ascii_lowercase()), Some(parsed) if parsed as u8 == st as u8)
+        );
+        if s < 20 {
+            assert!(ascii == State3Di::CANONICAL_ASCII[s]);
+        } else {
+            assert!(ascii == b'X');
+        }
         s += 1;
     }
+    assert!(State3Di::from_ascii(b'B').is_none());
+    assert!(State3Di::from_ascii(b'J').is_none());
+    assert!(State3Di::from_ascii(b'O').is_none());
+    assert!(State3Di::from_ascii(b'U').is_none());
+    assert!(State3Di::from_ascii(b'Z').is_none());
     let mut k = 0usize;
     while k < SubRank::COUNT {
         assert!(SubRank::ALL[k] as usize == k);

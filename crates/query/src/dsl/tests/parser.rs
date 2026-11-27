@@ -214,6 +214,8 @@ fn test_dsl_parser_bounds_and_errors() {
     assert!(FilterExpr::parse("motif >= 'C-x-C'").is_err());
     assert!(FilterExpr::parse("motif = 10..20").is_err());
     assert!(FilterExpr::parse("motif_3di = 'U-V-W'").is_err());
+    assert!(FilterExpr::parse("motif_3di = 'B-J-O-Z'").is_err());
+    assert!(FilterExpr::parse("motif_3di = 'V-W-Y'").is_ok());
     assert!(FilterExpr::parse("hinge_residues = -1").is_err());
     assert!(FilterExpr::parse("hinge_rmsd = -0.5").is_err());
     assert!(FilterExpr::parse("n_term_gravy(7) >= 1.0").is_err());

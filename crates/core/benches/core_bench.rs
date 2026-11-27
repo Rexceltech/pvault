@@ -685,7 +685,7 @@ fn register_terminal_biophysics_benches(
                     pvault_core::types::SequenceTermini::BOTH_INTACT,
                 );
                 acc_gravy += m.gravy;
-                acc_charge += m.net_charge_ph7;
+                acc_charge += m.net_charge_ph74;
             }
             black_box((acc_gravy, acc_charge))
         });
@@ -705,7 +705,7 @@ fn register_terminal_biophysics_benches(
                     pvault_core::types::SequenceTermini::BOTH_INTACT,
                 );
                 acc_gravy += m.gravy;
-                acc_charge += m.net_charge_ph7;
+                acc_charge += m.net_charge_ph74;
             }
             black_box((acc_gravy, acc_charge))
         });

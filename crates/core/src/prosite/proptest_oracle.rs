@@ -482,13 +482,13 @@ fn synthesize_matching_seq(
 
 fn arb_3di_pattern_str() -> impl Strategy<Value = String> {
     let sym = prop_oneof![
-        4 => (0u8..20).prop_map(|i| ((b'A' + i) as char).to_string()),
-        2 => prop::collection::vec(0u8..20, 1..=4).prop_map(|v| {
-            let s: String = v.into_iter().map(|i| (b'A' + i) as char).collect();
+        4 => (0usize..20).prop_map(|i| (State3Di::CANONICAL_ASCII[i] as char).to_string()),
+        2 => prop::collection::vec(0usize..20, 1..=4).prop_map(|v| {
+            let s: String = v.into_iter().map(|i| State3Di::CANONICAL_ASCII[i] as char).collect();
             format!("[{s}]")
         }),
-        1 => prop::collection::vec(0u8..20, 1..=4).prop_map(|v| {
-            let s: String = v.into_iter().map(|i| (b'A' + i) as char).collect();
+        1 => prop::collection::vec(0usize..20, 1..=4).prop_map(|v| {
+            let s: String = v.into_iter().map(|i| State3Di::CANONICAL_ASCII[i] as char).collect();
             format!("{{{s}}}")
         }),
         1 => Just("x".to_owned()),
@@ -638,21 +638,21 @@ proptest! {
         toks_3di in prop::collection::vec(
             (
                 prop_oneof![
-                    Just("[ABC]"),
+                    Just("[ACD]"),
+                    Just("[EF]"),
+                    Just("[GH]"),
+                    Just("[IKL]"),
+                    Just("[MNP]"),
+                    Just("[QR]"),
+                    Just("[ST]"),
+                    Just("[VWY]"),
                     Just("[DE]"),
                     Just("[FG]"),
-                    Just("[HIJ]"),
-                    Just("[KLM]"),
-                    Just("[NO]"),
-                    Just("[PQ]"),
-                    Just("[RST]"),
-                    Just("[CD]"),
-                    Just("[EF]"),
                     Just("A"),
                     Just("K"),
                     Just("R"),
                     Just("x"),
-                    Just("{DEFGHIJKLMNOPQRST}"),
+                    Just("{EFGHIKLMNPQRSTVWY}"),
                 ],
                 prop_oneof![
                     6 => Just((1u8, 1u8)),
@@ -957,13 +957,27 @@ fn parse_aa(s: &str) -> Vec<Residue> {
 
 #[test]
 fn test_plan_review_adversarial_counterexamples_soundness() {
-    // 1. Non-canonical U(11) bridging counterexample: `I(4)-U(11)-I(4)` must NOT falsely imply SP/TM
+    // 1. Non-canonical bridging counterexample: `I(4)-X(11)-I(4)` and `I(4)-O(11)-I(4)` must NOT
+    // falsely imply SP/TM (and `I(4)-U(11)-I(4)` stays conservative for legacy `.pvault` parity
+    // while live `U` matches `C` in Hessa ΔG_app).
+    let pat_x = PrositePattern::compile("I(4)-X(11)-I(4)").expect("compile");
+    assert!(!pat_x.composition_bounds().implies_sp_or_tm());
+    let seq_x = parse_aa("IIIIXXXXXXXXXXXIIIIRRRRRRRRRRRRRRRRRRR");
+    let slice_x = PolypeptideSlice::with_termini(&seq_x, SequenceTermini::NONE);
+    assert!(pat_x.is_match(slice_x));
+    assert_eq!(RawSeqBiophys::from_polypeptide(slice_x).topology_q, 0);
+
     let pat_u = PrositePattern::compile("I(4)-U(11)-I(4)").expect("compile");
     assert!(!pat_u.composition_bounds().implies_sp_or_tm());
     let seq_u = parse_aa("IIIIUUUUUUUUUUUIIIIRRRRRRRRRRRRRRRRRRR");
+    let seq_c = parse_aa("IIIICCCCCCCCCCCIIIIRRRRRRRRRRRRRRRRRRR");
     let slice_u = PolypeptideSlice::with_termini(&seq_u, SequenceTermini::NONE);
+    let slice_c = PolypeptideSlice::with_termini(&seq_c, SequenceTermini::NONE);
     assert!(pat_u.is_match(slice_u));
-    assert_eq!(RawSeqBiophys::from_polypeptide(slice_u).topology_q, 0);
+    assert_eq!(
+        RawSeqBiophys::from_polypeptide(slice_u).topology_q,
+        RawSeqBiophys::from_polypeptide(slice_c).topology_q
+    );
 
     // 2. Post-SP_SCAN_WINDOW (48) soundness: under SP_SCAN_WINDOW = 48, `M-K-A(32)-L(19)`
     // only skips 34 < 48 mandatory positions, so a predicted SP ending at pos 48 can overlap L(19).
@@ -1093,19 +1107,20 @@ fn test_tier1a_murphy_and_3di_syncmer_collapse_determinism() {
         murphy_mixed.strict_syncmer_anchors().is_empty(),
         "multi-Murphy [LIVMF] must NOT falsely collapse into a single Murphy group"
     );
-    // 3Di single-group classes (`A..=T` -> S0..=S19): `[ABC]`=ExtBackward(0), `[DE]`=ExtMidBack(1),
-    // `[FG]`=ExtMidFwd(2), `[HIJ]`=ExtForward(3), `[KLM]`=HelixBackward(4), `[NO]`=HelixMidBack(5),
-    // `[PQ]`=HelixMidFwd(6), `[RST]`=HelixForward(7). Placing `[ABC]-[ABC]` (`hash = 0`) at `t = 2`
-    // guarantees an open syncmer; `x` (admits Unknown) and `[CD]` (multi-group) must break runs.
+    // 3Di single-group classes (Foldseek `ACDEFGHIKLMNPQRSTVWY` -> S0..=S19):
+    // `[ACD]`=ExtBackward(0), `[EF]`=ExtMidBack(1), `[GH]`=ExtMidFwd(2), `[IKL]`=ExtForward(3),
+    // `[MNP]`=HelixBackward(4), `[QR]`=HelixMidBack(5), `[ST]`=HelixMidFwd(6), `[VWY]`=HelixForward(7).
+    // Placing `[ACD]-[ACD]` (`hash = 0`) at `t = 2` guarantees an open syncmer; `x` (admits Unknown)
+    // and `[DE]` (multi-group) must break runs.
     let three_di_ok =
-        PrositePattern::compile_3di("[DE]-[FG]-[ABC]-[ABC]-[HIJ]-[KLM]-[NO]").expect("3di ok");
+        PrositePattern::compile_3di("[EF]-[GH]-[ACD]-[ACD]-[IKL]-[MNP]-[QR]").expect("3di ok");
     assert_eq!(
         three_di_ok.strict_syncmer_anchors().len(),
         1,
         "single-Structural3DiGroup 3Di classes must yield strict 3Di syncmer anchor"
     );
     let three_di_neg =
-        PrositePattern::compile_3di("[DE]-[FG]-{DEFGHIJKLMNOPQRST}-[ABC]-[HIJ]-[KLM]-[NO]")
+        PrositePattern::compile_3di("[EF]-[GH]-{EFGHIKLMNPQRSTVWY}-[ACD]-[IKL]-[MNP]-[QR]")
             .expect("3di negation");
     assert_eq!(
         three_di_neg.strict_syncmer_anchors(),
@@ -1113,16 +1128,16 @@ fn test_tier1a_murphy_and_3di_syncmer_collapse_determinism() {
         "3Di negation leaving a single Structural3DiGroup must collapse identically"
     );
     let three_di_unk =
-        PrositePattern::compile_3di("[DE]-[FG]-[ABC]-x-[HIJ]-[KLM]-[NO]").expect("3di unk");
+        PrositePattern::compile_3di("[EF]-[GH]-[ACD]-x-[IKL]-[MNP]-[QR]").expect("3di unk");
     assert!(
         three_di_unk.strict_syncmer_anchors().is_empty(),
         "3Di wildcard 'x' (admitting Unknown) must break strict syncmer run"
     );
     let three_di_multi =
-        PrositePattern::compile_3di("[DE]-[FG]-[ABC]-[CD]-[HIJ]-[KLM]-[NO]").expect("3di multi");
+        PrositePattern::compile_3di("[EF]-[GH]-[ACD]-[DE]-[IKL]-[MNP]-[QR]").expect("3di multi");
     assert!(
         three_di_multi.strict_syncmer_anchors().is_empty(),
-        "3Di multi-group class [CD] must break strict syncmer run"
+        "3Di multi-group class [DE] must break strict syncmer run"
     );
 }
 

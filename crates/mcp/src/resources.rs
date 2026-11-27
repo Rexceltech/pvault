@@ -115,7 +115,7 @@ pub fn list_resources_payload() -> Value {
                 "uri": "pvault://schema/prosite-and-3di",
                 "name": "PROSITE Pattern Syntax & Foldseek 3Di Structural Alphabet",
                 "mimeType": "application/json",
-                "description": "Authoritative PROSITE/ELM pattern token syntax ([ABC], {DEF}, x(n,m), <, >) and the 20-state Foldseek 3Di structural alphabet (A..=T) mapped to 3D backbone geometry."
+                "description": "Authoritative PROSITE/ELM pattern token syntax ([ABC], {DEF}, x(n,m), <, >) and the 20-state Foldseek 3Di structural alphabet (ACDEFGHIKLMNPQRSTVWY; unknown X) mapped to 3D backbone geometry."
             },
             {
                 "uri": "pvault://schema/sort-and-projections",
@@ -1443,7 +1443,7 @@ fn read_where_dsl_tier(tier_str: &str) -> anyhow::Result<Value> {
                 { "name": "cofactor", "scale": "PDB het_id", "desc": "Bound ligand/metal code (ZN, MG, MN, FE, SF4, HEM, ATP, NAD, FAD, PLP)", "example": "cofactor = 'ZN'" },
                 { "name": "helix_pct / sheet_pct / coil_pct", "scale": "0.0..100.0", "desc": "DSSP secondary structure percentages", "example": "helix_pct >= 50.0 AND coil_pct <= 25.0" },
                 { "name": "conformations / hinge_residues / hinge_rmsd", "scale": "u32 / u32 / Angstroms", "desc": "Multi-conformer ensemble count and conformational hinge metrics", "example": "conformations >= 2 AND hinge_rmsd >= 1.8" },
-                { "name": "motif_3di", "scale": "3Di pattern or @3di_<id>", "desc": "Foldseek 20-state (A..=T) structural motif", "example": "motif_3di = '@3di_rossmann_bab'" },
+                { "name": "motif_3di", "scale": "3Di pattern or @3di_<id>", "desc": "Foldseek 20-state (ACDEFGHIKLMNPQRSTVWY; unknown X) structural motif", "example": "motif_3di = '@3di_rossmann_bab'" },
                 { "name": "triad", "scale": "3D constellation (Cβ–Cβ Å)", "desc": "Pairwise Cβ–Cβ distance constraints (default Cβ; ':ca' for Cα; '#1..#9' role sigils for homotypic repeats); wrap coupled 3D terms in chain(...)", "example": "chain(plddt >= 80.0 AND triad = 'C#1-C#2:3.0..6.8, C#1-H:3.0..6.8')" }
             ]
         }),
@@ -1463,28 +1463,28 @@ fn read_prosite_and_3di_schema() -> Value {
                 { "token": "< or ^", "meaning": "N-terminal anchor" },
                 { "token": "> or $", "meaning": "C-terminal anchor" }
             ],
-            "anti_hallucination_note": "Never use PCRE '.*' or '+' quantifiers; use 'x(min,max)' instead. For motif_3di, only letters A..=T (plus wildcard x) are valid."
+            "anti_hallucination_note": "Never use PCRE '.*' or '+' quantifiers; use 'x(min,max)' instead. For motif_3di, only canonical Foldseek 20-state letters ACDEFGHIKLMNPQRSTVWY (plus wildcard x or .) are valid; B, J, O, U, Z are invalid."
         },
-        "foldseek_3di_alphabet_a_to_t": {
-            "valid_letters": "A B C D E F G H I J K L M N O P Q R S T (20 states; U, V, W, Y, Z are INVALID in 3Di)",
+        "foldseek_3di_alphabet": {
+            "valid_letters": "A C D E F G H I K L M N P Q R S T V W Y (20 canonical Foldseek states; X = unknown/unmodeled; B, J, O, U, Z are INVALID in 3Di)",
             "geometric_groups": {
                 "alpha_helical_core": [
-                    "L (buried/packed alpha-helix core)",
-                    "R (canonical alpha-helix core)",
-                    "N (abundant exposed/rod alpha-helix)",
-                    "K, H, O, T (helical caps and curved/kinked helices)"
+                    "N (buried/packed alpha-helix core)",
+                    "V (canonical alpha-helix core)",
+                    "Q (abundant exposed/rod alpha-helix)",
+                    "M, I, R, Y (helical caps and curved/kinked helices)"
                 ],
                 "beta_strand_sheet": [
-                    "J (primary beta-strand core)",
-                    "E (canonical extended beta-sheet core)",
-                    "B (buried beta-strand)",
-                    "D (antiparallel/twisted beta-sheet core)"
+                    "L (primary beta-strand core)",
+                    "F (canonical extended beta-sheet core)",
+                    "C (buried beta-strand)",
+                    "E (antiparallel/twisted beta-sheet core)"
                 ],
                 "turns_loops_and_coils": [
-                    "I (flexible loop and coil-rich segments)",
-                    "C (extended coil / edge beta-strand)",
-                    "G (turn/loop transitions)",
-                    "A, F, M, P, Q, S (tertiary turn, cap, and packing microstates)"
+                    "K (flexible loop and coil-rich segments)",
+                    "D (extended coil / edge beta-strand)",
+                    "H (turn/loop transitions)",
+                    "A, G, P, S, T, W (tertiary turn, cap, and packing microstates)"
                 ]
             },
             "curated_3di_handles": [
@@ -1828,9 +1828,20 @@ mod tests {
     #[test]
     fn test_documented_curated_3di_handles_resolve_and_compile() {
         let schema = read_prosite_and_3di_schema();
-        let handles = schema["foldseek_3di_alphabet_a_to_t"]["curated_3di_handles"]
+        let handles = schema["foldseek_3di_alphabet"]["curated_3di_handles"]
             .as_array()
             .expect("curated_3di_handles array");
+        let valid_letters = schema["foldseek_3di_alphabet"]["valid_letters"]
+            .as_str()
+            .expect("valid_letters str");
+        assert!(valid_letters.contains("A C D E F G H I K L M N P Q R S T V W Y"));
+        assert!(valid_letters.contains("B, J, O, U, Z are INVALID"));
+        let serialized = serde_json::to_string(&schema).expect("serialize prosite-and-3di schema");
+        assert!(
+            serialized.len() < 16_384,
+            "MCP INV-5.1 ceiling exceeded: {} bytes",
+            serialized.len()
+        );
         assert_eq!(handles.len(), 6);
         for entry in handles {
             let handle = entry.as_str().expect("handle str");

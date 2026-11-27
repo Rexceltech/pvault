@@ -1623,7 +1623,7 @@ mod tests {
         use pvault_storage::spool::SectionPayload;
         use pvault_storage::syncmer_index::{SyncmerIndexSink, SyncmerIndexView};
 
-        let pat = crate::prosite::PrositePattern::compile_3di("A-B-C-D-E-F-G-H-I-J-K-L-M-N")
+        let pat = crate::prosite::PrositePattern::compile_3di("A-C-D-E-F-G-H-I-K-L-M-N-P-Q")
             .expect("valid 14-state 3Di motif");
         assert!(
             !pat.strict_syncmer_anchors().is_empty(),
@@ -1632,15 +1632,15 @@ mod tests {
 
         let chain0: Vec<State3Di> = b"AAAAAAAAAAAAAAAAAAAA"
             .iter()
-            .filter_map(|&b| State3Di::from_u8(b - b'A'))
+            .filter_map(|&b| State3Di::from_ascii(b))
             .collect();
-        let chain1: Vec<State3Di> = b"TTTABCDEFGHIJKLMNTTT"
+        let chain1: Vec<State3Di> = b"YYYACDEFGHIKLMNPQYYY"
             .iter()
-            .filter_map(|&b| State3Di::from_u8(b - b'A'))
+            .filter_map(|&b| State3Di::from_ascii(b))
             .collect();
-        let chain2: Vec<State3Di> = b"TTTTTTTTTTTTTTTTTTTT"
+        let chain2: Vec<State3Di> = b"YYYYYYYYYYYYYYYYYYYY"
             .iter()
-            .filter_map(|&b| State3Di::from_u8(b - b'A'))
+            .filter_map(|&b| State3Di::from_ascii(b))
             .collect();
         assert!(pat.is_match_3di(&chain1));
 

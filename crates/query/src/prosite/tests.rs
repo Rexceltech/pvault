@@ -13,17 +13,17 @@ fn full(s: &[Residue]) -> PolypeptideSlice<'_> {
 
 #[test]
 fn test_compile_and_match_packed_3di() {
-    let pat = PrositePattern::compile_3di("A-[BD]-x(2,4)-{P}-T").expect("valid 3Di pattern");
+    let pat = PrositePattern::compile_3di("A-[CE]-x(2,4)-{S}-Y").expect("valid 3Di pattern");
     let states = [
         State3Di::S2,
         State3Di::S2,
         State3Di::S0,  // A
-        State3Di::S3,  // D (matches [BD])
+        State3Di::S3,  // E (matches [CE])
         State3Di::S5,  // x1
         State3Di::S6,  // x2
         State3Di::S7,  // x3
-        State3Di::S1,  // B (matches {P}, since P is S15)
-        State3Di::S19, // T
+        State3Di::S1,  // C (matches {S}, since S is S15)
+        State3Di::S19, // Y
         State3Di::S0,
         State3Di::S0,
         State3Di::S0,
@@ -35,12 +35,13 @@ fn test_compile_and_match_packed_3di() {
     assert!(pat.is_match_packed_3di(&packed, states.len()));
 
     let mut bad_states = states;
-    bad_states[7] = State3Di::S15;
+    bad_states[7] = State3Di::S15; // S
     let bad_packed = pack_3di_5bit(&bad_states);
     assert!(!pat.is_match_3di(&bad_states));
     assert!(!pat.is_match_packed_3di(&bad_packed, bad_states.len()));
 
-    for invalid in ["U-A-B", "A-[UV]-C", "A-{W}-D", "A-Y-B", "A-Z-B"] {
+    // Non-Foldseek letters (B, J, O, U, Z) must be rejected cleanly
+    for invalid in ["B-A-C", "A-[JU]-C", "A-{O}-D", "A-Z-C", "U-A-C"] {
         assert!(
             PrositePattern::compile_3di(invalid).is_err(),
             "expected '{invalid}' to be rejected"
