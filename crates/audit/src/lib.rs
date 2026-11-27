@@ -13,6 +13,7 @@ mod coherence;
 mod composite_3d;
 mod crop_3d;
 mod diagnostics;
+mod dna;
 mod domak_3d;
 mod dto;
 mod fasta_input;
@@ -37,6 +38,7 @@ pub use chain_eval::outcomes::{
 };
 pub use coherence::{CoherenceViolation, CoherenceViolationKind, check_report_coherence};
 pub use diagnostics::AuditDiagnosticCode;
+pub use dna::{ChainDnaReportDto, ConstructDnaReportDto};
 pub use domak_3d::{Domak3dInput, segment_domains_domak_3d};
 pub use dto::{
     AuditChecksSummaryDto, AuditDetailLevel, AuditIssueDto, AuditIssueSeverity, AuditPolicyContext,
@@ -44,13 +46,15 @@ pub use dto::{
     CofactorAnnotationDto, CofactorProvenance, ComplexViabilityReportDto, ConstructAuditDefaults,
     ConstructAuditQuery, ConstructAuditReportDto, ConstructColumnViolationDto, ConstructDefectKind,
     ConstructDomainSource, ConstructDomainSpanDto, ConstructNoveltyStatus,
-    ConstructTemplateMutationDto, DEFAULT_MAX_ACTIVE_COLS, DiagnosticActionKind,
+    ConstructTemplateMutationDto, DEFAULT_MAX_ACTIVE_COLS, DiagnosticActionKind, DnaEmitMode,
     DomainAttributionDto, EpistasisResolutionInput, OrthologBackupDto, PdbSubunitMappingDto,
     PostCropDeltaDto, ProjectedDomainTemplateDto, SharedPdbAssemblyDto, SkippedCheckDto,
     SynthesizedConstructVariantDto, VariantMutationDto, VaultLabel, opt_structure_source_wire,
 };
 pub use fasta_input::{
-    MAX_AUDIT_CHAINS, MAX_AUDIT_RESIDUES, TolerantParsedChains, parse_audit_chains_tolerant,
+    ChainDnaTranslationRecord, MAX_AUDIT_CHAINS, MAX_AUDIT_RESIDUES, MAX_DNA_INPUT_BP_PER_CHAIN,
+    MAX_DNA_INPUT_TOTAL_BP, TolerantParsedChains, parse_audit_chains_tolerant,
+    parse_audit_chains_tolerant_with_dna,
 };
 pub use multimer::is_o2_labile_fes_hint;
 pub use pvault_core::types::CofactorClass;
@@ -1009,6 +1013,25 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         )
     }
 
+    fn validate_dna_and_parse_chains(
+        query: &ConstructAuditQuery<'_>,
+        empty_entry_issues: Vec<AuditIssueDto>,
+    ) -> anyhow::Result<TolerantParsedChains> {
+        if query.emit_dna.is_enabled() || query.avoid_enzymes.is_some() {
+            pvault_core::dna::resolve_avoid_enzymes(query.avoid_enzymes)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+        }
+        let transl_table =
+            pvault_core::dna::DnaTranslTable::from_effective_host(query.policy().effective_host);
+        let mut parsed = parse_audit_chains_tolerant_with_dna(
+            query.fasta_or_seq,
+            query.dna_input_mode,
+            transl_table,
+        );
+        parsed.issues.extend(empty_entry_issues);
+        Ok(parsed)
+    }
+
     /// Executes the unified fast pre-flight Construct Audit (`INV-AUDIT-NO-A3M-1`) without
     /// synthesizing `.a3m` member strings, environmental MSA expansions, `.cif` coordinates, or `.tar.gz` archives.
     pub(crate) fn audit_construct(
@@ -1022,8 +1045,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         } = validate_batch_and_dms_request(query)?;
         let raw_parents = self.resolve_explicit_parent_chains(query)?;
         let raw_is_empty = query.fasta_or_seq.trim().is_empty();
-        let mut parsed = parse_audit_chains_tolerant(query.fasta_or_seq);
-        parsed.issues.extend(empty_entry_issues);
+        let mut parsed = Self::validate_dna_and_parse_chains(query, empty_entry_issues)?;
         let mut explicit_cid = match query.cluster_selector {
             Some(sel) => Some(self.reader().resolve_cluster(sel)?),
             None => None,
@@ -1084,21 +1106,19 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             effective_query.pass_mode,
             effective_query.candidate_seqs,
         )?;
-        let primary_clusters = search_outcome.clusters;
-        let exact_member_anchors = search_outcome.exact_member_anchors;
         let per_chain_hits =
-            self.collect_audit_p3d_novelty_hits(&prepared, &cargo_chains, &primary_clusters);
+            self.collect_audit_p3d_novelty_hits(&prepared, &cargo_chains, &search_outcome.clusters);
         let paired_with_taxa = self.compute_audit_multimer_pairing(
             &cargo_chains,
             &chain_modes,
-            &primary_clusters,
+            &search_outcome.clusters,
             effective_query.pairing_strategy,
         );
 
-        self.build_construct_audit_report_core(AuditCoreRequest {
+        let mut report = self.build_construct_audit_report_core(AuditCoreRequest {
             prepared: &prepared,
-            primary_clusters: &primary_clusters,
-            exact_member_anchors: &exact_member_anchors,
+            primary_clusters: &search_outcome.clusters,
+            exact_member_anchors: &search_outcome.exact_member_anchors,
             resolved_parents: &resolved_parents,
             primary_bundles: &[],
             per_chain_hits: &per_chain_hits,
@@ -1109,7 +1129,14 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             seeded_unique_member_sid,
             seeded_from_parent,
             extra_input_issues: &parsed.issues,
-        })
+        })?;
+        report.dna = dna::build_construct_dna_report(
+            &effective_query,
+            &prepared,
+            &report.chains,
+            &parsed.dna_translations,
+        )?;
+        Ok(report)
     }
 
     fn classify_audit_chain_modes(
@@ -4411,6 +4438,7 @@ fn assemble_and_finalize_audit_report(
         chains: parts.chains,
         batch_leaderboard: parts.batch_dms.batch_leaderboard,
         dms_window: parts.batch_dms.dms_window,
+        dna: None,
     };
     finalize_normalized_report(&mut report, query.detail, query.include_curves);
     report

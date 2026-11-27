@@ -564,6 +564,9 @@ fn build_audit_query<'a>(fasta_or_seq: &'a str, vault_name: &'a str) -> Construc
         include_curves: false,
         batch_construct_seqs: None,
         dms_span: None,
+        dna_input_mode: pvault_core::dna::DnaInputMode::Off,
+        emit_dna: pvault_audit::DnaEmitMode::Off,
+        avoid_enzymes: None,
     }
 }
 

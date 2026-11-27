@@ -348,6 +348,27 @@ impl From<CliExpressionHost> for pvault_core::biophysics::ExpressionHost {
     }
 }
 
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub(crate) enum CliDnaInputMode {
+    #[default]
+    #[value(name = "off")]
+    Off,
+    #[value(name = "longest_orf")]
+    LongestOrf,
+    #[value(name = "frame1")]
+    Frame1,
+}
+
+impl From<CliDnaInputMode> for pvault_core::dna::DnaInputMode {
+    fn from(m: CliDnaInputMode) -> Self {
+        match m {
+            CliDnaInputMode::Off => Self::Off,
+            CliDnaInputMode::LongestOrf => Self::LongestOrf,
+            CliDnaInputMode::Frame1 => Self::Frame1,
+        }
+    }
+}
+
 #[derive(Parser, Debug)]
 #[command(
     name = "pvault",
@@ -671,6 +692,21 @@ pub(crate) struct AuditArgs {
     /// Include 17-point pH 5.5..=9.5 titration curves (`charge_curve_ph55_95`, default `false` unless `--detail full`; accepts `--include-curves[=true|false]`)
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     pub(crate) include_curves: Option<bool>,
+    /// Coding DNA/RNA input translation policy (`off`, `longest_orf`, or `frame1`; default `off`)
+    #[arg(long, value_enum, ignore_case = true, default_value_t = CliDnaInputMode::Off)]
+    pub(crate) dna_input_mode: CliDnaInputMode,
+    /// Opt-in synthesis-ready synonymous codon optimization, Twist/IDT QC, glass-box edits, and PCR primers
+    #[arg(long)]
+    pub(crate) emit_dna: bool,
+    /// Optional comma-separated restriction enzymes or 4..=12 bp ACGT motifs to avoid when `--emit-dna` is enabled (defaults to BsaI,BsmBI,BbsI,EcoRI,NdeI,XhoI,BamHI,HindIII)
+    #[arg(long, value_delimiter = ',')]
+    pub(crate) avoid_enzymes: Option<Vec<String>>,
+    /// Optional output path to write a Benchling/`SnapGene`-compatible `GenBank` (`.gb`) file atomically (implies `--emit-dna`)
+    #[arg(long)]
+    pub(crate) emit_dna_gb: Option<PathBuf>,
+    /// Optional output path to write a Twist/IDT order-ready `.csv` file atomically (implies `--emit-dna`)
+    #[arg(long)]
+    pub(crate) emit_dna_csv: Option<PathBuf>,
     /// Optional output path to write the full JSON construct audit & DMS landscape report
     #[arg(short, long)]
     pub(crate) output: Option<PathBuf>,

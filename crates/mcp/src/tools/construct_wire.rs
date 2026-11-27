@@ -11,8 +11,8 @@
 //!   `< MAX_MCP_AUDIT_SUMMARY_BYTES` (`< 8,192 B`) [`McpAuditExecutiveSummaryResponse`] inline.
 
 use crate::compaction::{
-    MAX_MCP_AUDIT_SUMMARY_BYTES, MAX_MCP_CONSTRUCT_AUDIT_BYTES, normalize_mcp_json_floats,
-    wrap_lossless_tool_call_response,
+    MAX_MCP_AUDIT_SUMMARY_BYTES, MAX_MCP_CONSTRUCT_AUDIT_BYTES, MAX_MCP_RESPONSE_BYTES,
+    normalize_mcp_json_floats, wrap_lossless_tool_call_response,
 };
 use crate::handle_store::{AuditHandlePolicy, AuditReportHandleId};
 use pvault_audit::{
@@ -91,7 +91,11 @@ pub(crate) struct McpAuditInlineResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) cluster_id: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) report_handle: Option<AuditReportHandleId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) report_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) download_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) report_bytes: Option<usize>,
     #[serde(flatten)]
@@ -142,6 +146,7 @@ pub(crate) struct AuditSpillPointers {
 pub(crate) fn build_audit_drilldown_uris(
     handle: AuditReportHandleId,
     has_post_crop: bool,
+    has_dna: bool,
 ) -> Vec<String> {
     let mut uris = vec![
         format!("pvault://audit/@{handle}/chain/{{chain_id}}"),
@@ -150,6 +155,9 @@ pub(crate) fn build_audit_drilldown_uris(
     ];
     if has_post_crop {
         uris.push(format!("pvault://audit/@{handle}/post_crop"));
+    }
+    if has_dna {
+        uris.push(format!("pvault://audit/@{handle}/dna"));
     }
     uris.push(format!("pvault://audit/@{handle}/raw"));
     uris
@@ -242,7 +250,7 @@ pub(crate) fn build_executive_summary_under_budget(
 ) -> anyhow::Result<Value> {
     let drilldown_uris = spill
         .report_handle
-        .map(|h| build_audit_drilldown_uris(h, report.post_crop.is_some()))
+        .map(|h| build_audit_drilldown_uris(h, report.post_crop.is_some(), report.dna.is_some()))
         .unwrap_or_default();
     let mut summary = McpAuditExecutiveSummaryResponse {
         vault: report.vault.clone(),
@@ -371,12 +379,18 @@ pub(crate) enum AuditWireDecision {
     },
 }
 
+/// Strict `< 16,384 B` (`INV-5.1`) inclusive ceiling for DNA-bearing inline audit frames.
+pub(crate) const MAX_MCP_DNA_INLINE_BYTES: usize = MAX_MCP_RESPONSE_BYTES.saturating_sub(1);
+
 /// Typed `pvault_evaluate_construct` wire payload so `McpServer::handle_tools_call` enforces the
-/// strict `< 8,192 B` (`MAX_MCP_AUDIT_SUMMARY_BYTES - 1`) envelope budget on Executive Summaries
-/// vs. `<= 24,576 B` (`MAX_MCP_CONSTRUCT_AUDIT_BYTES`) on untouched inline reports
+/// strict `< 8,192 B` (`MAX_MCP_AUDIT_SUMMARY_BYTES - 1`) envelope budget on Executive Summaries,
+/// strict `< 16,384 B` (`MAX_MCP_DNA_INLINE_BYTES`) on DNA-bearing inline reports (preventing
+/// `DualContentAndStructured` re-inflation past `16,384 B`, `INV-DNA-MCP-BUDGET-5`), and
+/// `<= 24,576 B` (`MAX_MCP_CONSTRUCT_AUDIT_BYTES`) on untouched non-DNA inline reports
 /// (`INV-MCP-AUDIT-24K-LOSSLESS-4`).
 pub(crate) enum ConstructAuditWirePayload {
     Inline(Value),
+    InlineDnaBounded(Value),
     ExecutiveSummary(Value),
 }
 
@@ -385,6 +399,7 @@ impl ConstructAuditWirePayload {
     pub(crate) const fn max_envelope_bytes(&self) -> usize {
         match self {
             Self::Inline(_) => MAX_MCP_CONSTRUCT_AUDIT_BYTES,
+            Self::InlineDnaBounded(_) => MAX_MCP_DNA_INLINE_BYTES,
             Self::ExecutiveSummary(_) => MAX_MCP_AUDIT_SUMMARY_BYTES.saturating_sub(1),
         }
     }
@@ -392,13 +407,37 @@ impl ConstructAuditWirePayload {
     #[must_use]
     pub(crate) fn into_value(self) -> Value {
         match self {
-            Self::Inline(v) | Self::ExecutiveSummary(v) => v,
+            Self::Inline(v) | Self::InlineDnaBounded(v) | Self::ExecutiveSummary(v) => v,
         }
     }
 }
 
-/// Decides whether `inline_resp` can be returned untouched `<= 24,576 B` or must spill to an
-/// Executive Summary (`INV-MCP-AUDIT-24K-LOSSLESS-4`).
+/// Compacts a DNA-bearing [`ConstructAuditReportDto`] in-place into a schema-valid summary keeping
+/// QC metrics, primers, `length_bp`, and `edits_total_count` inline while clearing bulky raw DNA
+/// strings and `edits[]` after lossless persistence (`INV-DNA-MCP-BUDGET-5`).
+pub(crate) fn compact_dna_report_for_inline_budget(
+    report: &mut ConstructAuditReportDto,
+    dna_resource_uri: Option<String>,
+) {
+    let Some(ref mut dna_sec) = report.dna else {
+        return;
+    };
+    dna_sec.dna_resource_uri = dna_resource_uri;
+    for ch in &mut dna_sec.chains {
+        if let Some(ref mut tr) = ch.translation {
+            tr.original_cds_dna = None;
+        }
+        if let Some(ref mut opt) = ch.optimization {
+            opt.optimized_dna = None;
+            opt.edits.clear();
+            opt.dna_spilled = true;
+        }
+    }
+}
+
+/// Decides whether `inline_resp` can be returned untouched under its active envelope ceiling
+/// (`<= 16,383 B` when `report.dna.is_some()`, `<= 24,576 B` otherwise) or must spill
+/// (`INV-MCP-AUDIT-24K-LOSSLESS-4`, `INV-DNA-MCP-BUDGET-5`).
 pub(crate) fn evaluate_inline_or_spill(
     inline_resp: &McpAuditInlineResponse,
     requested_detail: AuditDetailLevel,
@@ -411,12 +450,13 @@ pub(crate) fn evaluate_inline_or_spill(
             raw_json: Arc::from(raw_json),
         });
     }
-    if wrap_lossless_tool_call_response(
-        req_id.clone(),
-        inline_val.clone(),
-        MAX_MCP_CONSTRUCT_AUDIT_BYTES,
-    )?
-    .is_some()
+    let inline_budget = if inline_resp.report.dna.is_some() {
+        MAX_MCP_DNA_INLINE_BYTES
+    } else {
+        MAX_MCP_CONSTRUCT_AUDIT_BYTES
+    };
+    if wrap_lossless_tool_call_response(req_id.clone(), inline_val.clone(), inline_budget)?
+        .is_some()
     {
         return Ok(AuditWireDecision::InlineUntouched(inline_val));
     }
@@ -543,6 +583,7 @@ mod tests {
             chains,
             batch_leaderboard: None,
             dms_window: None,
+            dna: None,
         }
     }
 
@@ -551,7 +592,9 @@ mod tests {
         let rep = make_synthetic_report(2, 32);
         let inline = McpAuditInlineResponse {
             cluster_id: Some(10),
+            report_handle: None,
             report_path: None,
+            download_url: None,
             report_bytes: None,
             report: rep,
         };
@@ -578,7 +621,9 @@ mod tests {
         let rep = make_synthetic_report(16, 2_000);
         let inline = McpAuditInlineResponse {
             cluster_id: None,
+            report_handle: None,
             report_path: None,
+            download_url: None,
             report_bytes: None,
             report: rep.clone(),
         };

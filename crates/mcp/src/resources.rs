@@ -199,6 +199,12 @@ pub fn list_resource_templates_payload() -> Value {
                 "description": "Read post-crop delta issues, checks, and per-chain crop/buffer summaries from {handle}."
             },
             {
+                "uriTemplate": "pvault://audit/{handle}/dna",
+                "name": "Audit DNA Sequences, Edits & Exports",
+                "mimeType": "application/json",
+                "description": "Read byte-paginated DNA, edits, or .fna/.gb/.csv exports (?chain_id, ?format, ?section, ?offset, ?limit) from {handle}."
+            },
+            {
                 "uriTemplate": "pvault://audit/{handle}/raw",
                 "name": "Audit Raw JSON Slice",
                 "mimeType": "application/json",
@@ -278,6 +284,15 @@ fn fits_audit_resource_budget(uri: &str, payload_json: &Value) -> anyhow::Result
     Ok(
         encoded_len.saturating_add(AUDIT_RESOURCE_ENVELOPE_RESERVE_BYTES)
             <= MAX_MCP_CONSTRUCT_AUDIT_BYTES,
+    )
+}
+
+fn fits_dna_resource_budget(uri: &str, payload_json: &Value) -> anyhow::Result<bool> {
+    let wrapped = wrap_audit_resource_contents(uri, payload_json)?;
+    let encoded_len = serde_json::to_string(&wrapped)?.len();
+    Ok(
+        encoded_len.saturating_add(AUDIT_RESOURCE_ENVELOPE_RESERVE_BYTES)
+            < crate::MAX_MCP_RESPONSE_BYTES,
     )
 }
 
@@ -636,6 +651,359 @@ fn read_audit_post_crop_view(stored: &StoredAuditReport, uri: &str) -> anyhow::R
     wrap_audit_resource_contents(uri, &payload)
 }
 
+fn slice_utf8_chunk_under_budget<F>(
+    raw: &str,
+    offset_req: usize,
+    limit_req: usize,
+    uri: &str,
+    build_payload: F,
+) -> anyhow::Result<Value>
+where
+    F: Fn(&str, usize, usize, bool, Option<usize>) -> Value,
+{
+    let total_bytes = raw.len();
+    let mut offset = offset_req.min(total_bytes);
+    while offset > 0 && !raw.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    let requested_limit = limit_req.clamp(1, DEFAULT_AUDIT_RAW_SLICE_LIMIT);
+    let min_end = if offset < total_bytes {
+        let mut e = offset + 1;
+        while e < total_bytes && !raw.is_char_boundary(e) {
+            e += 1;
+        }
+        e
+    } else {
+        offset
+    };
+    let mut end = offset.saturating_add(requested_limit).min(total_bytes);
+    while end > min_end && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    end = end.max(min_end);
+
+    loop {
+        let chunk = &raw[offset..end];
+        let has_more = end < total_bytes;
+        let payload = build_payload(
+            chunk,
+            offset,
+            total_bytes,
+            has_more,
+            has_more.then_some(end),
+        );
+        if fits_dna_resource_budget(uri, &payload)? || end <= min_end {
+            return wrap_audit_resource_contents(uri, &payload);
+        }
+        let half = (end - offset) / 2;
+        end = (offset + half).max(min_end);
+        while end > min_end && !raw.is_char_boundary(end) {
+            end -= 1;
+        }
+    }
+}
+
+fn render_stored_dna_export_text(
+    dna_sec: &pvault_audit::ConstructDnaReportDto,
+    filter_chain: Option<u32>,
+    format: &str,
+) -> anyhow::Result<String> {
+    use pvault_core::dna::{
+        DnaExportRecord, format_dna_fasta, format_dna_genbank, format_dna_twist_idt_csv,
+        translate_frame1,
+    };
+
+    let mut prots = Vec::new();
+    let mut selected = Vec::new();
+    for ch in &dna_sec.chains {
+        if filter_chain.is_some_and(|want| want != ch.chain_id) {
+            continue;
+        }
+        let Some(ref opt) = ch.optimization else {
+            continue;
+        };
+        let Some(dna_str) = opt.optimized_dna.as_deref() else {
+            continue;
+        };
+        let prot = translate_frame1(dna_str.as_bytes(), opt.transl_table)
+            .map(|tr| tr.residues.iter().map(|r| r.to_char()).collect::<String>())
+            .unwrap_or_default();
+        prots.push(prot);
+        selected.push((ch, opt, dna_str));
+    }
+    anyhow::ensure!(
+        !selected.is_empty(),
+        "No codon-optimized DNA available for the requested chain_id"
+    );
+    let records: Vec<DnaExportRecord<'_>> = selected
+        .iter()
+        .enumerate()
+        .map(|(i, &(ch, opt, dna_str))| DnaExportRecord {
+            name: ch.header.as_str(),
+            dna: dna_str,
+            protein_translation: prots[i].as_str(),
+            host: opt.host,
+            transl_table: opt.transl_table,
+            cai: opt.after_qc.cai,
+            gc_pct: opt.after_qc.gc_pct,
+            synthesis_ready: opt.after_qc.twist_idt_ready,
+            features: &[],
+        })
+        .collect();
+    Ok(match format {
+        "fna" | "fasta" => format_dna_fasta(&records),
+        "gb" | "genbank" => {
+            let mut combined = String::new();
+            for rec in &records {
+                combined.push_str(&format_dna_genbank(rec));
+            }
+            combined
+        }
+        "csv" => format_dna_twist_idt_csv(&records),
+        other => anyhow::bail!(
+            "Unsupported DNA export format '{other}'; expected 'json', 'fna', 'gb', or 'csv'"
+        ),
+    })
+}
+
+fn read_audit_dna_edits_page(
+    stored: &StoredAuditReport,
+    uri: &str,
+    dna_sec: &pvault_audit::ConstructDnaReportDto,
+    filter_chain: Option<u32>,
+    query: &str,
+) -> anyhow::Result<Value> {
+    let offset = parse_query_usize(query, "offset")?.unwrap_or(0);
+    let mut limit = parse_query_usize(query, "limit")?
+        .unwrap_or(DEFAULT_AUDIT_PAGE_LIMIT)
+        .clamp(1, 200);
+    let mut all_edits = Vec::new();
+    for ch in &dna_sec.chains {
+        if filter_chain.is_some_and(|want| want != ch.chain_id) {
+            continue;
+        }
+        if let Some(ref opt) = ch.optimization {
+            for e in &opt.edits {
+                all_edits.push(json!({
+                    "chain_id": ch.chain_id,
+                    "edit": e,
+                }));
+            }
+        }
+    }
+    let total_count = all_edits.len();
+    let start = offset.min(total_count);
+    loop {
+        let end = start.saturating_add(limit).min(total_count);
+        let slice = &all_edits[start..end];
+        let has_more = end < total_count;
+        let mut payload = json!({
+            "handle": stored.handle_id.to_string(),
+            "section": "edits",
+            "total_count": total_count,
+            "offset": start,
+            "returned_count": slice.len(),
+            "has_more": has_more,
+            "edits": slice,
+        });
+        if has_more {
+            payload["next_offset"] = json!(end);
+        }
+        if fits_dna_resource_budget(uri, &payload)? || limit <= 1 {
+            return wrap_audit_resource_contents(uri, &payload);
+        }
+        limit = (limit / 2).max(1);
+    }
+}
+
+fn read_audit_dna_seq_chunk(
+    stored: &StoredAuditReport,
+    uri: &str,
+    dna_sec: &pvault_audit::ConstructDnaReportDto,
+    filter_chain: Option<u32>,
+    offset: usize,
+    limit: usize,
+) -> anyhow::Result<Value> {
+    let target = dna_sec
+        .chains
+        .iter()
+        .find(|c| filter_chain.is_none_or(|want| want == c.chain_id))
+        .ok_or_else(|| anyhow::anyhow!("Requested chain_id not found in DNA section"))?;
+    let raw_seq = target
+        .optimization
+        .as_ref()
+        .and_then(|o| o.optimized_dna.as_deref())
+        .or_else(|| {
+            target
+                .translation
+                .as_ref()
+                .and_then(|t| t.original_cds_dna.as_deref())
+        })
+        .unwrap_or("");
+    slice_utf8_chunk_under_budget(
+        raw_seq,
+        offset,
+        limit,
+        uri,
+        |chunk, off, total, has_more, next_off| {
+            let mut p = json!({
+                "handle": stored.handle_id.to_string(),
+                "chain_id": target.chain_id,
+                "header": target.header,
+                "section": "seq",
+                "offset": off,
+                "returned_bytes": chunk.len(),
+                "total_bytes": total,
+                "has_more": has_more,
+                "chunk": chunk,
+            });
+            if let Some(nxt) = next_off {
+                p["next_offset"] = json!(nxt);
+            }
+            p
+        },
+    )
+}
+
+fn read_audit_dna_summary(
+    stored: &StoredAuditReport,
+    uri: &str,
+    mut filtered: pvault_audit::ConstructDnaReportDto,
+    filter_chain: Option<u32>,
+) -> anyhow::Result<Value> {
+    if let Some(want) = filter_chain {
+        filtered.chains.retain(|c| c.chain_id == want);
+    }
+    let full_payload = json!({
+        "handle": stored.handle_id.to_string(),
+        "section": "summary",
+        "dna": filtered,
+    });
+    if fits_dna_resource_budget(uri, &full_payload)? {
+        return wrap_audit_resource_contents(uri, &full_payload);
+    }
+    for ch in &mut filtered.chains {
+        if let Some(ref mut tr) = ch.translation {
+            tr.original_cds_dna = None;
+        }
+        if let Some(ref mut opt) = ch.optimization {
+            opt.optimized_dna = None;
+            opt.edits.clear();
+            opt.dna_spilled = true;
+        }
+    }
+    let cid = filter_chain
+        .or_else(|| filtered.chains.first().map(|c| c.chain_id))
+        .unwrap_or(1);
+    let drilldown_uris = json!([
+        format!(
+            "pvault://audit/@{}/dna?chain_id={cid}&section=seq&offset=0",
+            stored.handle_id
+        ),
+        format!(
+            "pvault://audit/@{}/dna?chain_id={cid}&section=edits&offset=0",
+            stored.handle_id
+        ),
+        format!(
+            "pvault://audit/@{}/dna?chain_id={cid}&format=gb&offset=0",
+            stored.handle_id
+        ),
+        format!(
+            "pvault://audit/@{}/dna?chain_id={cid}&format=csv&offset=0",
+            stored.handle_id
+        ),
+    ]);
+    let mut omitted_chains_count = 0usize;
+    let mut primers_stripped = false;
+    loop {
+        let mut compact = json!({
+            "handle": stored.handle_id.to_string(),
+            "section": "summary",
+            "dna": filtered,
+            "drilldown_uris": drilldown_uris,
+        });
+        if omitted_chains_count > 0 {
+            compact["omitted_chains_count"] = json!(omitted_chains_count);
+        }
+        if fits_dna_resource_budget(uri, &compact)? {
+            return wrap_audit_resource_contents(uri, &compact);
+        }
+        if !primers_stripped {
+            for ch in &mut filtered.chains {
+                if let Some(ref mut opt) = ch.optimization {
+                    opt.forward_primer = None;
+                    opt.reverse_primer = None;
+                }
+            }
+            primers_stripped = true;
+            continue;
+        }
+        if filtered.chains.pop().is_some() {
+            omitted_chains_count += 1;
+            continue;
+        }
+        return wrap_audit_resource_contents(uri, &compact);
+    }
+}
+
+fn read_audit_dna_view(
+    stored: &StoredAuditReport,
+    uri: &str,
+    query: &str,
+) -> anyhow::Result<Value> {
+    let filter_chain = parse_query_u32(query, "chain_id")?;
+    let format =
+        parse_query_str(query, "format").map_or_else(|| "json".to_owned(), str::to_ascii_lowercase);
+    let section = parse_query_str(query, "section")
+        .map_or_else(|| "summary".to_owned(), str::to_ascii_lowercase);
+    let offset = parse_query_usize(query, "offset")?.unwrap_or(0);
+    let limit = parse_query_usize(query, "limit")?.unwrap_or(DEFAULT_AUDIT_RAW_SLICE_LIMIT);
+
+    let doc: Value = serde_json::from_str(&stored.raw_json)?;
+    let Some(dna_val) = doc.get("dna") else {
+        anyhow::bail!(
+            "Audit handle @{} has no DNA section (re-run with emit_dna=true or dna_input_mode != off)",
+            stored.handle_id
+        );
+    };
+    let dna_sec: pvault_audit::ConstructDnaReportDto = serde_json::from_value(dna_val.clone())?;
+
+    if format != "json" {
+        let exported = render_stored_dna_export_text(&dna_sec, filter_chain, &format)?;
+        return slice_utf8_chunk_under_budget(
+            &exported,
+            offset,
+            limit,
+            uri,
+            |chunk, off, total, has_more, next_off| {
+                let mut p = json!({
+                    "handle": stored.handle_id.to_string(),
+                    "chain_id": filter_chain,
+                    "format": format,
+                    "offset": off,
+                    "returned_bytes": chunk.len(),
+                    "total_bytes": total,
+                    "has_more": has_more,
+                    "chunk": chunk,
+                });
+                if let Some(nxt) = next_off {
+                    p["next_offset"] = json!(nxt);
+                }
+                p
+            },
+        );
+    }
+
+    match section.as_str() {
+        "edits" => read_audit_dna_edits_page(stored, uri, &dna_sec, filter_chain, query),
+        "seq" => read_audit_dna_seq_chunk(stored, uri, &dna_sec, filter_chain, offset, limit),
+        "summary" => read_audit_dna_summary(stored, uri, dna_sec, filter_chain),
+        other => {
+            anyhow::bail!("Invalid DNA section '{other}'; expected 'summary', 'seq', or 'edits'")
+        }
+    }
+}
+
 /// Resolves a session-scoped Construct Audit drill-down URI (`pvault://audit/{handle}/*`)
 /// against `store`, strictly enforcing `<= MAX_MCP_CONSTRUCT_AUDIT_BYTES` (`24,576 B`).
 pub fn read_audit_resource_payload(
@@ -671,9 +1039,10 @@ pub fn read_audit_resource_payload(
             "variants" => read_audit_variants_view(&stored, uri, query),
             "issues" | "diagnostics" => read_audit_issues_view(&stored, uri, query),
             "post_crop" => read_audit_post_crop_view(&stored, uri),
+            "dna" => read_audit_dna_view(&stored, uri, query),
             "raw" => read_audit_raw_slice(&stored, uri, query),
             other => anyhow::bail!(
-                "Unknown audit resource sub-path '{other}'. Supported: chain/<chain_id>, variants, issues, diagnostics, post_crop, raw"
+                "Unknown audit resource sub-path '{other}'. Supported: chain/<chain_id>, variants, issues, diagnostics, post_crop, dna, raw"
             ),
         }
     }
@@ -1304,7 +1673,7 @@ mod tests {
             .as_array()
             .expect("resourceTemplates array")
             .clone();
-        assert_eq!(templates.len(), 10);
+        assert_eq!(templates.len(), 11);
         for tmpl in &templates {
             let uri_tmpl = tmpl["uriTemplate"].as_str().expect("uriTemplate");
             assert!(

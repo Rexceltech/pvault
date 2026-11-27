@@ -34,6 +34,7 @@ mod wave1b_topology_cofactors_rescue;
 mod wave1c_fitness_epistasis_compaction;
 mod wave2_pr4_templates_hygiene;
 mod wave2_pr5_tm_3d_lipid_belt;
+mod wave2_pr6_rm143_dna_io;
 mod wave2a_fusion_cargo_bifurcation;
 mod wave2a_multidomain_cover;
 mod wave2a_nglyc_tm_corrob;

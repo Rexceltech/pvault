@@ -106,6 +106,9 @@ fn test_backup_ortholog_integrity_excludes_domain_slices_and_fragments() {
             include_curves: false,
             batch_construct_seqs: None,
             dms_span: None,
+            dna_input_mode: pvault_core::dna::DnaInputMode::Off,
+            emit_dna: pvault_audit::DnaEmitMode::Off,
+            avoid_enzymes: None,
         })
         .unwrap();
     assert!(
@@ -133,6 +136,9 @@ fn test_backup_ortholog_integrity_excludes_domain_slices_and_fragments() {
             include_curves: false,
             batch_construct_seqs: None,
             dms_span: None,
+            dna_input_mode: pvault_core::dna::DnaInputMode::Off,
+            emit_dna: pvault_audit::DnaEmitMode::Off,
+            avoid_enzymes: None,
         })
         .unwrap();
     assert!(!audit_full.chains[0].backup_orthologs.is_empty());

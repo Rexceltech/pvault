@@ -1,17 +1,20 @@
 //! Monomer/Multimer MSA Materialization and Unified Canonical Construct Audit MCP Tools.
 
 use super::construct_wire::{
-    AuditSpillPointers, AuditWireDecision, ConstructAuditWirePayload, McpAuditInlineResponse,
-    build_executive_summary_under_budget, evaluate_inline_or_spill, maybe_register_audit_handle,
+    AuditSpillPointers, AuditWireDecision, ConstructAuditWirePayload, MAX_MCP_DNA_INLINE_BYTES,
+    McpAuditInlineResponse, build_executive_summary_under_budget,
+    compact_dna_report_for_inline_budget, evaluate_inline_or_spill, maybe_register_audit_handle,
     serialize_normalized_audit_json, write_atomic_audit_report_file,
 };
 use super::parse_subsampling_mode;
 use crate::McpServer;
+use crate::compaction::wrap_lossless_tool_call_response;
 use crate::protocol::{
     EvaluateConstructParams, MaterializeMsaParams, McpHeaderFormat, MsaSynthesisRequest,
 };
 use pvault_audit::{
-    ConstructAuditQuery, ConstructAuditReportDto, VaultAuditExt, parse_audit_chains_tolerant,
+    ConstructAuditQuery, ConstructAuditReportDto, VaultAuditExt,
+    parse_audit_chains_tolerant_with_dna,
 };
 use pvault_core::search::HomologSearchPassMode;
 use pvault_core::types::{
@@ -49,6 +52,9 @@ struct EvaluateTargetSpec<'a> {
     params: &'a EvaluateConstructParams,
     selector: &'a AuditRequestSelector,
     fasta_or_seq: &'a str,
+    /// Translated protein sequence hint for multi-vault Syncmer routing when `dna_input_mode != Off`
+    /// (`INV-DNA-PRE-RESIDUE-STAGE-3`).
+    translated_seq_hint: Option<String>,
     chain_count: usize,
     has_suite_req: bool,
 }
@@ -408,15 +414,28 @@ impl<S: VaultStorage> McpServer<S> {
             parse_audit_request_selector(params.cluster_id, params.family_name.as_deref())?;
         let intent = params.resolve_intent()?;
         let host = params.resolve_host()?;
+        let dna_input_mode = params.resolve_dna_input_mode()?;
+        let effective_host = host.resolve_effective(intent);
+        let transl_table = pvault_core::dna::DnaTranslTable::from_effective_host(effective_host);
         let validated_batch_seqs = params.validate_construct_seqs()?;
-        let fasta_or_seq = params.resolve_fasta_or_seq()?;
+        let fasta_or_seq = params.resolve_fasta_or_seq_with_dna(dna_input_mode, transl_table)?;
         let max_active_cols = params.resolve_max_active_cols()?;
         let inline_top_k = params.resolve_top_k()?;
         let include_epistasis = params.resolve_include_epistasis(fasta_or_seq);
-        let chain_count = if fasta_or_seq.is_empty() {
-            0
+        let (chain_count, translated_seq_hint) = if fasta_or_seq.is_empty() {
+            (0, None)
         } else {
-            parse_audit_chains_tolerant(fasta_or_seq).chains.len()
+            let parsed =
+                parse_audit_chains_tolerant_with_dna(fasta_or_seq, dna_input_mode, transl_table);
+            let hint = (!parsed.dna_translations.is_empty())
+                .then(|| {
+                    parsed
+                        .chains
+                        .first()
+                        .map(|c| c.residues.iter().map(|r| r.to_char()).collect::<String>())
+                })
+                .flatten();
+            (parsed.chains.len(), hint)
         };
         let has_batch = validated_batch_seqs.is_some();
         let has_dms = params.scan_mutagenesis_span.is_some();
@@ -425,6 +444,7 @@ impl<S: VaultStorage> McpServer<S> {
             params: &params,
             selector: &selector,
             fasta_or_seq,
+            translated_seq_hint,
             chain_count,
             has_suite_req: has_batch || has_dms,
         })?;
@@ -471,6 +491,9 @@ impl<S: VaultStorage> McpServer<S> {
             dms_span: params
                 .scan_mutagenesis_span
                 .map(pvault_core::types::MutagenesisSpanInput::span),
+            dna_input_mode,
+            emit_dna: pvault_audit::DnaEmitMode::from_bool(params.emit_dna),
+            avoid_enzymes: params.avoid_enzymes.as_deref(),
         })?;
 
         let resolved_cid = infer_mcp_cluster_id(target.explicit_cid, &report);
@@ -491,9 +514,12 @@ impl<S: VaultStorage> McpServer<S> {
         requested_detail: pvault_audit::AuditDetailLevel,
         req_id: &Value,
     ) -> anyhow::Result<ConstructAuditWirePayload> {
+        let has_dna = report.dna.is_some();
         let mut inline_resp = McpAuditInlineResponse {
             cluster_id: resolved_cid,
+            report_handle: None,
             report_path: None,
+            download_url: None,
             report_bytes: None,
             report,
         };
@@ -512,7 +538,13 @@ impl<S: VaultStorage> McpServer<S> {
         }
 
         match evaluate_inline_or_spill(&inline_resp, requested_detail, req_id)? {
-            AuditWireDecision::InlineUntouched(val) => Ok(ConstructAuditWirePayload::Inline(val)),
+            AuditWireDecision::InlineUntouched(val) => {
+                if has_dna {
+                    Ok(ConstructAuditWirePayload::InlineDnaBounded(val))
+                } else {
+                    Ok(ConstructAuditWirePayload::Inline(val))
+                }
+            }
             AuditWireDecision::NeedsSpillAndSummary { reason, raw_json } => {
                 let canonical_raw = pre_written_json.unwrap_or(raw_json);
                 let report_bytes = canonical_raw.len();
@@ -533,6 +565,28 @@ impl<S: VaultStorage> McpServer<S> {
                     resolved_cid,
                     canonical_raw,
                 );
+                // INV-DNA-MCP-BUDGET-5: When DNA pushed an otherwise standard/full audit over
+                // `16,383 B`, try a lossless spill-before-compact inline response keeping compact
+                // DNA QC + primers inline + `report_path`/`download_url` + `pvault://audit/@a_xxxx/dna`.
+                if has_dna && requested_detail != pvault_audit::AuditDetailLevel::Summary {
+                    let dna_uri = report_handle.map(|h| format!("pvault://audit/@{h}/dna"));
+                    let mut compacted = inline_resp.clone();
+                    compacted.report_handle = report_handle;
+                    compacted.report_path.clone_from(&report_path);
+                    compacted.download_url.clone_from(&download_url);
+                    compacted.report_bytes = Some(report_bytes);
+                    compact_dna_report_for_inline_budget(&mut compacted.report, dna_uri);
+                    let (compact_val, _) = serialize_normalized_audit_json(&compacted)?;
+                    if wrap_lossless_tool_call_response(
+                        req_id.clone(),
+                        compact_val.clone(),
+                        MAX_MCP_DNA_INLINE_BYTES,
+                    )?
+                    .is_some()
+                    {
+                        return Ok(ConstructAuditWirePayload::InlineDnaBounded(compact_val));
+                    }
+                }
                 let summary_val = build_executive_summary_under_budget(
                     &inline_resp.report,
                     resolved_cid,
@@ -633,8 +687,10 @@ impl<S: VaultStorage> McpServer<S> {
             .as_deref()
             .is_some_and(|s| !s.trim().is_empty());
         let clean_batch_seed = extract_clean_first_batch_seq(params.construct_seqs.as_deref())?;
-        let seq_hint = (!spec.fasta_or_seq.is_empty())
-            .then_some(spec.fasta_or_seq)
+        let seq_hint = spec
+            .translated_seq_hint
+            .as_deref()
+            .or_else(|| (!spec.fasta_or_seq.is_empty()).then_some(spec.fasta_or_seq))
             .or(clean_batch_seed.as_deref());
 
         match spec.selector {

@@ -104,6 +104,9 @@ const EXPECTED_TOOL_SCHEMAS: &[(&str, &[&str])] = &[
             "include_curves",
             "max_active_cols",
             "top_k",
+            "dna_input_mode",
+            "emit_dna",
+            "avoid_enzymes",
         ],
     ),
 ];

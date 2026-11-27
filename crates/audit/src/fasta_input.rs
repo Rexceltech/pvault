@@ -19,11 +19,28 @@ pub const MAX_AUDIT_CHAINS: usize = 16;
 /// Maximum total amino-acid residues supported across all chains in a single Construct Audit request (`16,384`).
 pub const MAX_AUDIT_RESIDUES: usize = 16_384;
 
-/// Parsed multi-chain FASTA / raw amino-acid result alongside non-fatal input validation issues.
+/// Maximum cleaned nucleotide bases accepted per chain prior to ORF/Frame1 translation
+/// (`16,384 aa * 3 + 3 bp stop = 49,155 bp`; `INV-DNA-PRE-RESIDUE-STAGE-3`).
+pub const MAX_DNA_INPUT_BP_PER_CHAIN: usize = MAX_AUDIT_RESIDUES * 3 + 3;
+
+/// Maximum cumulative cleaned nucleotide bases accepted across all chains prior to ORF scanning
+/// (`256 KiB`; `INV-DNA-PRE-RESIDUE-STAGE-3`).
+pub const MAX_DNA_INPUT_TOTAL_BP: usize = 256 * 1024;
+
+/// Per-chain DNA translation record produced in the pre-residue stage (`INV-DNA-PRE-RESIDUE-STAGE-3`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChainDnaTranslationRecord {
+    pub chain_id: u32,
+    pub metadata: pvault_core::dna::DnaTranslationMetadataDto,
+}
+
+/// Parsed multi-chain FASTA / raw amino-acid result alongside non-fatal input validation issues
+/// and optional pre-residue DNA translation records.
 #[derive(Clone, Debug)]
 pub struct TolerantParsedChains {
     pub chains: Vec<ParsedFastaChain>,
     pub issues: Vec<AuditIssueDto>,
+    pub dna_translations: Vec<ChainDnaTranslationRecord>,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -661,6 +678,22 @@ fn strip_leading_and_inline_comment_lines(normalized: &str) -> String {
 /// (`INV-PR3-SYN1-COMMENT-AND-ACCESSION-1`).
 #[must_use]
 pub fn parse_audit_chains_tolerant(raw_q: &str) -> TolerantParsedChains {
+    parse_audit_chains_tolerant_with_dna(
+        raw_q,
+        pvault_core::dna::DnaInputMode::Off,
+        pvault_core::dna::DnaTranslTable::Standard1,
+    )
+}
+
+/// Tolerantly parses multi-chain FASTA / raw sequences with an optional pre-residue DNA
+/// ORF/Frame1 translation stage executing **prior to** `Residue::from_ascii` mapping and the
+/// `MAX_AUDIT_RESIDUES = 16,384 aa` protein cap (`INV-DNA-PRE-RESIDUE-STAGE-3`).
+#[must_use]
+pub fn parse_audit_chains_tolerant_with_dna(
+    raw_q: &str,
+    dna_mode: pvault_core::dna::DnaInputMode,
+    transl_table: pvault_core::dna::DnaTranslTable,
+) -> TolerantParsedChains {
     let normalized = pvault_core::epistasis::unescape_literal_whitespace(raw_q);
     let cleaned = strip_leading_and_inline_comment_lines(&normalized);
     let trimmed = cleaned.trim();
@@ -678,6 +711,7 @@ pub fn parse_audit_chains_tolerant(raw_q: &str) -> TolerantParsedChains {
                     "Paste one or more protein sequences in FASTA or raw amino acid format.",
                 ),
             ],
+            dna_translations: Vec::new(),
         };
     }
 
@@ -685,7 +719,9 @@ pub fn parse_audit_chains_tolerant(raw_q: &str) -> TolerantParsedChains {
     let raw_chain_count = raw_records.len();
     let mut chains: Vec<ParsedFastaChain> = Vec::new();
     let mut issues = Vec::new();
+    let mut dna_translations = Vec::new();
     let mut total_residues = 0usize;
+    let mut remaining_dna_bp = MAX_DNA_INPUT_TOTAL_BP;
     let mut residue_budget_truncated = false;
 
     for (idx, record) in raw_records.into_iter().take(MAX_AUDIT_CHAINS).enumerate() {
@@ -701,9 +737,23 @@ pub fn parse_audit_chains_tolerant(raw_q: &str) -> TolerantParsedChains {
             break;
         }
         let next_chain_id = u32::try_from(chains.len() + 1).unwrap_or(1);
-        let Some(mut residues) =
+        let dna_translated = try_translate_raw_record_as_dna(
+            next_chain_id,
+            &record,
+            dna_mode,
+            transl_table,
+            &mut remaining_dna_bp,
+            &mut issues,
+        );
+        let Some(mut residues) = (if let Some((tr_residues, tr_meta)) = dna_translated {
+            dna_translations.push(ChainDnaTranslationRecord {
+                chain_id: next_chain_id,
+                metadata: tr_meta,
+            });
+            Some(tr_residues)
+        } else {
             parse_single_audit_chain_record(idx, next_chain_id, &record, &mut issues)
-        else {
+        }) else {
             continue;
         };
         if residues.len() > rem {
@@ -727,7 +777,189 @@ pub fn parse_audit_chains_tolerant(raw_q: &str) -> TolerantParsedChains {
         &mut issues,
     );
 
-    TolerantParsedChains { chains, issues }
+    TolerantParsedChains {
+        chains,
+        issues,
+        dna_translations,
+    }
+}
+
+/// Pre-residue DNA detection and ORF/Frame1 translation stage (`INV-DNA-PRE-RESIDUE-STAGE-3`).
+fn try_translate_raw_record_as_dna(
+    chain_id_1based: u32,
+    record: &RawAuditChainRecord,
+    dna_mode: pvault_core::dna::DnaInputMode,
+    transl_table: pvault_core::dna::DnaTranslTable,
+    remaining_dna_bp: &mut usize,
+    issues: &mut Vec<AuditIssueDto>,
+) -> Option<(Vec<Residue>, pvault_core::dna::DnaTranslationMetadataDto)> {
+    use pvault_core::dna::{
+        DnaInputMode, clean_nucleotide_bases, translate_frame1, translate_longest_orf,
+    };
+
+    if dna_mode == DnaInputMode::Off || *remaining_dna_bp < 3 {
+        return None;
+    }
+    if classify_invalid_sequence_input(&record.raw_seq, Some(record.syntax)).is_some() {
+        return None;
+    }
+
+    let bp_cap = MAX_DNA_INPUT_BP_PER_CHAIN.min(*remaining_dna_bp);
+    let (cleaned, had_non_iupac, saw_canonical) = clean_nucleotide_bases(&record.raw_seq, bp_cap);
+    if cleaned.len() < 3 || !saw_canonical {
+        return None;
+    }
+
+    let translated = match dna_mode {
+        DnaInputMode::Off => return None,
+        DnaInputMode::Frame1 => {
+            // Explicit Frame1 bypasses `evaluate_nucleotide_like_sequence` so short (< 15 bp)
+            // or low-entropy coding DNA translates directly, while chains containing strict
+            // protein-only letters (`E,F,I,L,P,Q`) pass through to the protein parser.
+            if had_non_iupac {
+                return None;
+            }
+            translate_frame1(&cleaned, transl_table)?
+        }
+        DnaInputMode::LongestOrf => {
+            if had_non_iupac {
+                return None;
+            }
+            let probe: Vec<Residue> = cleaned
+                .iter()
+                .map(|&b| match b {
+                    b'A' => Residue::A,
+                    b'C' => Residue::C,
+                    b'G' => Residue::G,
+                    b'T' => Residue::T,
+                    b'N' => Residue::N,
+                    _ => Residue::X,
+                })
+                .collect();
+            pvault_core::biophysics::evaluate_nucleotide_like_sequence(&probe)?;
+            // If nucleotide-like with zero start-initiated ORFs across all 6 frames, return
+            // `None` so caller fails closed into `NUCLEOTIDE_LIKE_SEQUENCE`.
+            translate_longest_orf(&cleaned, transl_table)?
+        }
+    };
+
+    *remaining_dna_bp = remaining_dna_bp.saturating_sub(cleaned.len());
+    append_translated_dna_anomaly_diagnostics(
+        chain_id_1based,
+        record.header.as_str(),
+        &translated,
+        issues,
+    );
+    Some((translated.residues, translated.metadata))
+}
+
+fn append_translated_dna_anomaly_diagnostics(
+    chain_id_1based: u32,
+    hdr: &str,
+    translated: &pvault_core::dna::TranslatedDnaOrf,
+    issues: &mut Vec<AuditIssueDto>,
+) {
+    let mut stats = ParsedChainAnomalyStats::new();
+    for &stop_pos1 in &translated.internal_stop_positions1 {
+        stats.record_internal_stops(1, stop_pos1);
+    }
+    for (idx, &res) in translated.residues.iter().enumerate() {
+        if res.is_canonical() {
+            stats.canonical_20_count += 1;
+        }
+        if res == Residue::X {
+            let pos1 = u16::try_from(idx + 1).unwrap_or(u16::MAX);
+            stats.record_ambiguous(b'X', pos1);
+        }
+    }
+    // Check internal stops, excessive/partial ambiguity, and ultra-short peptides, but do NOT
+    // re-run `NUCLEOTIDE_LIKE_SEQUENCE` on the already-translated polypeptide.
+    let residues_len = translated.residues.len();
+    if stats.internal_stop_count > 0 {
+        let pos_span = stats
+            .first_internal_stop_pos1
+            .and_then(|p| pvault_core::types::ConstructSpan1::from_raw_1based(p, p));
+        let positions = stats.internal_stop_positions_label();
+        issues.push(
+            AuditIssueDto::for_chain(
+                chain_id_1based,
+                AuditIssueSeverity::Error,
+                ConstructDiagnosticCategory::InputValidation,
+                pos_span,
+                AuditDiagnosticCode::InternalStopCodon,
+                format!(
+                    "Detected {} internal stop codon ('*') in translated DNA chain '{hdr}' at residue position(s) {positions}; stripped '*' to continue evaluating downstream sequence.",
+                    stats.internal_stop_count
+                ),
+            )
+            .with_remediation(
+                "Remove internal stop codons (premature translation termination / frameshift) or switch to Longest ORF mode.",
+            ),
+        );
+    }
+    let is_excessively_ambiguous = stats.ambiguous_count.saturating_mul(2) > residues_len
+        || (residues_len >= MIN_CANONICAL_RESIDUES_WHEN_AMBIGUOUS
+            && stats.ambiguous_count > 0
+            && stats.canonical_20_count < MIN_CANONICAL_RESIDUES_WHEN_AMBIGUOUS);
+    if is_excessively_ambiguous {
+        issues.push(
+            AuditIssueDto::for_chain(
+                chain_id_1based,
+                AuditIssueSeverity::Error,
+                ConstructDiagnosticCategory::InputValidation,
+                pvault_core::types::ConstructSpan1::from_raw_1based(
+                    1,
+                    u16::try_from(residues_len).unwrap_or(u16::MAX),
+                ),
+                AuditDiagnosticCode::AmbiguousResidueSequence,
+                format!(
+                    "Translated DNA chain '{hdr}' contains excessive ambiguous codons ({}/{residues_len} X; {} canonical amino acid(s)) and cannot be reliably audited.",
+                    stats.ambiguous_count, stats.canonical_20_count
+                ),
+            )
+            .with_remediation(
+                "Resolve ambiguous IUPAC bases (N/R/Y/...) in the coding DNA before auditing.",
+            ),
+        );
+    } else if stats.ambiguous_count > 0 {
+        let pos_span = stats
+            .first_ambiguous_pos1
+            .and_then(|p| pvault_core::types::ConstructSpan1::from_raw_1based(p, p));
+        issues.push(
+            AuditIssueDto::for_chain(
+                chain_id_1based,
+                AuditIssueSeverity::Warning,
+                ConstructDiagnosticCategory::InputValidation,
+                pos_span,
+                AuditDiagnosticCode::AmbiguousResidueDetected,
+                format!(
+                    "Detected {} ambiguous codon(s) translating to X in chain '{hdr}' (first at residue {}); resolve degenerate bases before cloning.",
+                    stats.ambiguous_count,
+                    stats.first_ambiguous_pos1.unwrap_or(1)
+                ),
+            )
+            .with_remediation("Resolve ambiguous DNA bases (N/R/Y/...) to A/C/G/T."),
+        );
+    } else if (1..MIN_PROTEIN_AUDIT_PEPTIDE_LEN).contains(&residues_len) {
+        issues.push(
+            AuditIssueDto::for_chain(
+                chain_id_1based,
+                AuditIssueSeverity::Warning,
+                ConstructDiagnosticCategory::InputValidation,
+                pvault_core::types::ConstructSpan1::from_raw_1based(
+                    1,
+                    u16::try_from(residues_len).unwrap_or(u16::MAX),
+                ),
+                AuditDiagnosticCode::TooShortPeptide,
+                format!(
+                    "Translated DNA chain '{hdr}' is an ultra-short peptide ({residues_len} aa < {MIN_PROTEIN_AUDIT_PEPTIDE_LEN} aa minimum); globular folding, topology, hydropathy, isoelectric buffer, and homology audits skipped."
+                ),
+            )
+            .with_remediation(
+                "Supply a full-length coding sequence (>= 30 bp / >= 10 aa) to evaluate globular biophysics and homology.",
+            ),
+        );
+    }
 }
 
 fn append_truncation_and_duplicate_diagnostics(
@@ -1387,6 +1619,7 @@ pub(super) fn finalize_empty_audit_report(
         chains: Vec::new(),
         batch_leaderboard: None,
         dms_window: None,
+        dna: None,
     };
     recompute_normalized_report_counts_and_sort(&mut rep);
     rep

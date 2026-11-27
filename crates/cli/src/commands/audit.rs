@@ -97,6 +97,7 @@ pub(super) fn build_cli_audit_report_and_json(
             has_explicit_parent: parent_opt.is_some(),
         },
     );
+    let emit_dna = args.emit_dna || args.emit_dna_gb.is_some() || args.emit_dna_csv.is_some();
     let audit_report = service.audit_construct(&ConstructAuditQuery {
         fasta_or_seq: effective_fasta,
         vault_name: sanitized_vault.as_deref(),
@@ -116,7 +117,12 @@ pub(super) fn build_cli_audit_report_and_json(
         include_curves,
         batch_construct_seqs: batch_seqs.as_deref(),
         dms_span,
+        dna_input_mode: args.dna_input_mode.into(),
+        emit_dna: pvault_audit::DnaEmitMode::from_bool(emit_dna),
+        avoid_enzymes: args.avoid_enzymes.as_deref(),
     })?;
+
+    write_optional_cli_dna_exports(args, &audit_report)?;
 
     let resolved_cid = infer_cli_audit_cluster_id(explicit_cid, &audit_report);
     let val = finalize_cli_audit_json(
@@ -126,6 +132,156 @@ pub(super) fn build_cli_audit_report_and_json(
         args.output.as_deref(),
     )?;
     Ok((resolved_cid, audit_report, val))
+}
+
+fn write_atomic_text_file(target_path: &std::path::Path, content: &str) -> anyhow::Result<()> {
+    if let Some(parent) = target_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file_name = target_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("pvault_dna_export");
+    let tmp_name = format!(".tmp.{file_name}.{}", std::process::id());
+    let tmp_path = target_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map_or_else(
+            || std::path::PathBuf::from(&tmp_name),
+            |p| p.join(&tmp_name),
+        );
+    std::fs::write(&tmp_path, content.as_bytes())?;
+    if let Err(err) = std::fs::rename(&tmp_path, target_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+fn build_cli_dna_export_records<'a>(
+    report: &'a ConstructAuditReportDto,
+    feature_storage: &'a mut Vec<Vec<pvault_core::dna::GenBankFeatureAnnotation>>,
+    prot_storage: &'a mut Vec<String>,
+) -> Vec<pvault_core::dna::DnaExportRecord<'a>> {
+    use pvault_core::dna::{DnaExportRecord, GenBankFeatureAnnotation, translate_frame1};
+
+    let Some(ref dna_sec) = report.dna else {
+        return Vec::new();
+    };
+    feature_storage.clear();
+    prot_storage.clear();
+    for ch_dna in &dna_sec.chains {
+        let Some(ref opt) = ch_dna.optimization else {
+            continue;
+        };
+        let Some(dna_str) = opt.optimized_dna.as_deref() else {
+            continue;
+        };
+        let prot = translate_frame1(dna_str.as_bytes(), opt.transl_table)
+            .map(|tr| tr.residues.iter().map(|r| r.to_char()).collect::<String>())
+            .unwrap_or_default();
+        prot_storage.push(prot);
+
+        let mut feats = Vec::new();
+        if let Some(chain_meta) = report.chains.iter().find(|c| c.chain_id == ch_dna.chain_id) {
+            for dom in &chain_meta.domains {
+                let s = u32::from(dom.span.start_1based().saturating_sub(1)) * 3 + 1;
+                let e = u32::from(dom.span.end_1based()) * 3;
+                feats.push(GenBankFeatureAnnotation {
+                    label: dom.label.clone(),
+                    feature_key: "misc_feature".to_owned(),
+                    start_bp1: s,
+                    end_bp1: e,
+                    note: Some("Domain span".to_owned()),
+                });
+            }
+            if let Some(ref cp) = chain_meta.cleavage_profile {
+                for tag in &cp.detected_tags {
+                    let s = u32::from(tag.span.start_1based().saturating_sub(1)) * 3 + 1;
+                    let e = u32::from(tag.span.end_1based()) * 3;
+                    feats.push(GenBankFeatureAnnotation {
+                        label: format!("{:?} ({:?})", tag.kind, tag.terminus),
+                        feature_key: "misc_feature".to_owned(),
+                        start_bp1: s,
+                        end_bp1: e,
+                        note: Some("Terminal engineering tag".to_owned()),
+                    });
+                }
+            }
+        }
+        for edit in &opt.edits {
+            if matches!(
+                edit.reason,
+                pvault_core::dna::DnaEditReason::RestrictionSite
+                    | pvault_core::dna::DnaEditReason::CrypticRbsOrSplice
+                    | pvault_core::dna::DnaEditReason::RescueMutation
+            ) {
+                let s = u32::from(edit.codon_pos1.saturating_sub(1)) * 3 + 1;
+                feats.push(GenBankFeatureAnnotation {
+                    label: format!("codon_{}", edit.codon_pos1),
+                    feature_key: "misc_feature".to_owned(),
+                    start_bp1: s,
+                    end_bp1: s + 2,
+                    note: Some(edit.detail.clone()),
+                });
+            }
+        }
+        feature_storage.push(feats);
+    }
+
+    let mut out = Vec::with_capacity(prot_storage.len());
+    let mut store_idx = 0usize;
+    for ch_dna in &dna_sec.chains {
+        let Some(ref opt) = ch_dna.optimization else {
+            continue;
+        };
+        let Some(dna_str) = opt.optimized_dna.as_deref() else {
+            continue;
+        };
+        out.push(DnaExportRecord {
+            name: ch_dna.header.as_str(),
+            dna: dna_str,
+            protein_translation: prot_storage[store_idx].as_str(),
+            host: opt.host,
+            transl_table: opt.transl_table,
+            cai: opt.after_qc.cai,
+            gc_pct: opt.after_qc.gc_pct,
+            synthesis_ready: opt.after_qc.twist_idt_ready,
+            features: feature_storage[store_idx].as_slice(),
+        });
+        store_idx += 1;
+    }
+    out
+}
+
+fn write_optional_cli_dna_exports(
+    args: &crate::AuditArgs,
+    report: &ConstructAuditReportDto,
+) -> anyhow::Result<()> {
+    if args.emit_dna_gb.is_none() && args.emit_dna_csv.is_none() {
+        return Ok(());
+    }
+    let mut feature_storage = Vec::new();
+    let mut prot_storage = Vec::new();
+    let records = build_cli_dna_export_records(report, &mut feature_storage, &mut prot_storage);
+    anyhow::ensure!(
+        !records.is_empty(),
+        "No valid codon-optimized DNA chains available to export"
+    );
+    if let Some(ref gb_path) = args.emit_dna_gb {
+        let mut combined = String::new();
+        for rec in &records {
+            combined.push_str(&pvault_core::dna::format_dna_genbank(rec));
+        }
+        write_atomic_text_file(gb_path, &combined)?;
+    }
+    if let Some(ref csv_path) = args.emit_dna_csv {
+        let csv = pvault_core::dna::format_dna_twist_idt_csv(&records);
+        write_atomic_text_file(csv_path, &csv)?;
+    }
+    Ok(())
 }
 
 fn finalize_cli_audit_json(
@@ -508,8 +664,55 @@ pub(super) fn format_audit_construct_text(
     for ch in &report.chains {
         append_audit_chain_text(&mut out, ch, n_chains > 1);
     }
+    if let Some(ref dna_sec) = report.dna {
+        append_dna_audit_text(&mut out, dna_sec);
+    }
     append_batch_and_dms_audit_text(&mut out, args.top_k.max(1), report);
     out
+}
+
+fn append_dna_audit_text(out: &mut String, dna_sec: &pvault_audit::ConstructDnaReportDto) {
+    use std::fmt::Write as _;
+
+    let _ = writeln!(
+        out,
+        "  DNA I/O & Codon Optimization (input_mode={}):",
+        dna_sec.input_mode.as_str()
+    );
+    for ch in &dna_sec.chains {
+        if let Some(ref tr) = ch.translation {
+            let _ = writeln!(
+                out,
+                "    - Chain #{} ({}): translated frame {:+} (transl_table={}, CDS bp {}..={}, alt_start={})",
+                ch.chain_id,
+                ch.header,
+                tr.frame,
+                tr.transl_table.ncbi_id(),
+                tr.cds_bp_span.start_bp1,
+                tr.cds_bp_span.end_bp1,
+                tr.alt_start_used
+            );
+        }
+        if let Some(ref opt) = ch.optimization {
+            let _ = writeln!(
+                out,
+                "      Optimized DNA ({}, {} bp): CAI={:.3}, GC={:.1}% (50bp {:.1}..{:.1}%), stalls={}, RE={}, cryptic={}, homopol={}, Twist/IDT={}",
+                opt.host.display_label(),
+                opt.length_bp,
+                opt.after_qc.cai,
+                opt.after_qc.gc_pct,
+                opt.after_qc.min_window_gc_pct,
+                opt.after_qc.max_window_gc_pct,
+                opt.after_qc.rare_codon_stalls,
+                opt.after_qc.restriction_hits,
+                opt.after_qc.cryptic_motif_hits,
+                opt.after_qc.homopolymer_runs,
+                opt.after_qc.twist_idt_ready
+            );
+        } else if let Some(ref reason) = ch.skipped_reason {
+            let _ = writeln!(out, "      DNA skipped: {reason}");
+        }
+    }
 }
 
 fn append_report_cofactors_text(
@@ -1140,6 +1343,11 @@ mod tests {
             include_rescue: false,
             detail: crate::CliAuditDetail::Standard,
             include_curves: None,
+            dna_input_mode: crate::CliDnaInputMode::Off,
+            emit_dna: false,
+            avoid_enzymes: None,
+            emit_dna_gb: None,
+            emit_dna_csv: None,
             output: None,
             json: false,
         }
