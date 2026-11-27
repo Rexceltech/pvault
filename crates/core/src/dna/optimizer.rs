@@ -13,6 +13,7 @@ use super::transl_tables::{
 };
 use crate::types::Residue;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
 /// Maximum protein residues supported by the codon optimizer (`16,384 aa` = `49,152 bp` CDS).
 pub const MAX_DNA_OPTIMIZE_AA: usize = 16_384;
@@ -303,6 +304,10 @@ struct CrypticHit {
 
 /// Scans `dna` for host-aware cryptic regulatory motifs in a single linear pass (`O(L)`).
 ///
+/// Advances by `1 bp` while suppressing strict sub-matches of `AGGAGG` (`GGAGG` preceded by `A`,
+/// `AGGAG` followed by `G`) so overlapping distinct motifs (e.g. `GGAGGAGG` or eukaryotic
+/// splice-acceptor + splice-donor / poly-A overlaps) are all detected (`INV-DNA-OVERLAPPING-SCAN-3`).
+///
 /// - Prokaryotic (`EColiK12`): internal Shine-Dalgarno RBS (`AGGAGG`, `GGAGG`, `AGGAG`) and
 ///   canonical `-10`/`-35` promoter hexamers (`TATAAT`, `TTGACA`).
 /// - Eukaryotic: canonical cryptic splice donor (`[AC]AGGT[AG]AGT`), cryptic poly-Y splice
@@ -310,17 +315,16 @@ struct CrypticHit {
 fn for_each_cryptic_motif(dna: &[u8], host: DnaCodonHost, mut emit: impl FnMut(CrypticHit)) {
     let n = dna.len();
     if host.is_prokaryotic() {
-        let mut i = 0usize;
-        while i + 5 <= n {
+        for i in 0..n.saturating_sub(4) {
             let hit = if i + 6 <= n && &dna[i..i + 6] == b"AGGAGG" {
                 Some((6, "cryptic Shine-Dalgarno (AGGAGG)"))
             } else if i + 6 <= n && &dna[i..i + 6] == b"TATAAT" {
                 Some((6, "cryptic -10 promoter (TATAAT)"))
             } else if i + 6 <= n && &dna[i..i + 6] == b"TTGACA" {
                 Some((6, "cryptic -35 promoter (TTGACA)"))
-            } else if &dna[i..i + 5] == b"GGAGG" {
+            } else if &dna[i..i + 5] == b"GGAGG" && (i == 0 || dna[i - 1] != b'A') {
                 Some((5, "cryptic Shine-Dalgarno (GGAGG)"))
-            } else if &dna[i..i + 5] == b"AGGAG" {
+            } else if &dna[i..i + 5] == b"AGGAG" && (i + 5 == n || dna[i + 5] != b'G') {
                 Some((5, "cryptic Shine-Dalgarno (AGGAG)"))
             } else {
                 None
@@ -331,14 +335,10 @@ fn for_each_cryptic_motif(dna: &[u8], host: DnaCodonHost, mut emit: impl FnMut(C
                     len_bp,
                     label,
                 });
-                i += len_bp;
-            } else {
-                i += 1;
             }
         }
     } else {
-        let mut i = 0usize;
-        while i + 6 <= n {
+        for i in 0..n.saturating_sub(5) {
             let hit = if &dna[i..i + 6] == b"AATAAA" {
                 Some((6, "premature poly-A (AATAAA)"))
             } else if &dna[i..i + 6] == b"ATTAAA" {
@@ -356,9 +356,6 @@ fn for_each_cryptic_motif(dna: &[u8], host: DnaCodonHost, mut emit: impl FnMut(C
                     len_bp,
                     label,
                 });
-                i += len_bp;
-            } else {
-                i += 1;
             }
         }
     }
@@ -392,12 +389,15 @@ fn is_splice_donor_9mer(w: &[u8]) -> bool {
 #[inline]
 fn is_splice_acceptor_10mer(w: &[u8]) -> bool {
     w[..6].iter().all(|&b| b == b'C' || b == b'T')
+        && matches!(w[6], b'A' | b'C' | b'G' | b'T')
         && matches!(w[7], b'C' | b'T')
         && w[8] == b'A'
         && w[9] == b'G'
 }
 
-/// Counts exact restriction-site occurrences (forward or revcomp) across `dna`.
+/// Counts exact restriction-site occurrences (forward or revcomp) across `dna` at 1-bp stride so
+/// overlapping sites (e.g. `SapI` `GAAGAGCTCTTC`, `NotI` `GCGGCCGCGGCCGC`) are all detected
+/// identically to [`OptimizerState::local_hazard_penalty`] (`INV-DNA-OVERLAPPING-SCAN-3`).
 fn find_restriction_hits(dna: &[u8], enzymes: &[RestrictionSiteSpec]) -> Vec<(usize, usize)> {
     let mut hits = Vec::new();
     for (e_idx, spec) in enzymes.iter().enumerate() {
@@ -405,13 +405,9 @@ fn find_restriction_hits(dna: &[u8], enzymes: &[RestrictionSiteSpec]) -> Vec<(us
         if mlen == 0 || mlen > dna.len() {
             continue;
         }
-        let mut pos = 0usize;
-        while pos + mlen <= dna.len() {
+        for pos in 0..=(dna.len() - mlen) {
             if spec.matches_at(dna, pos) {
                 hits.push((pos, e_idx));
-                pos += mlen;
-            } else {
-                pos += 1;
             }
         }
     }
@@ -577,7 +573,24 @@ fn compute_gc_window_stats(dna: &[u8]) -> (f32, f32, f32) {
     (gc_pct, (min_gc as f32) * scale, (max_gc as f32) * scale)
 }
 
-/// Evaluates full DNA synthesis & expression quality metrics on an uppercase ACGT coding sequence.
+/// Normalizes nucleotide bytes to uppercase DNA (`U/u -> T`) with a zero-allocation fast path
+/// when `dna` is already uppercase without `U` (`INV-DNA-CASE-RNA-NORM-4`).
+fn normalize_dna_upper_cow(dna: &[u8]) -> Cow<'_, [u8]> {
+    if dna.iter().any(|&b| b.is_ascii_lowercase() || b == b'U') {
+        Cow::Owned(
+            dna.iter()
+                .map(|&b| {
+                    let up = b.to_ascii_uppercase();
+                    if up == b'U' { b'T' } else { up }
+                })
+                .collect(),
+        )
+    } else {
+        Cow::Borrowed(dna)
+    }
+}
+
+/// Evaluates full DNA synthesis & expression quality metrics on a coding DNA/RNA sequence.
 #[must_use]
 pub fn evaluate_dna_qc(
     dna: &[u8],
@@ -585,6 +598,8 @@ pub fn evaluate_dna_qc(
     transl_table: DnaTranslTable,
     enzymes: &[RestrictionSiteSpec],
 ) -> DnaQcMetricsDto {
+    let norm = normalize_dna_upper_cow(dna);
+    let dna = norm.as_ref();
     let n_codons = dna.len() / 3;
     let mut codons = Vec::with_capacity(n_codons);
     let mut rare_codon_stalls = 0u16;
@@ -647,13 +662,11 @@ struct OptimizerState<'a> {
 }
 
 impl<'a> OptimizerState<'a> {
-    fn initialize(
-        residues: &'a [Residue],
-        host: DnaCodonHost,
-        enzymes: &'a [RestrictionSiteSpec],
-    ) -> Result<Self, String> {
+    fn initialize(residues: &'a [Residue], cfg: &'a DnaOptimizeConfig) -> Result<Self, String> {
+        let host = cfg.host;
+        let stop_extra = if cfg.include_stop_codon { 3 } else { 0 };
         let mut codons = Vec::with_capacity(residues.len());
-        let mut dna = Vec::with_capacity(residues.len() * 3);
+        let mut dna = Vec::with_capacity(residues.len() * 3 + stop_extra);
         let mut notes = vec![None; residues.len()];
         let (_, ideal_gc, _) = host.target_gc_band();
         let mut total_gc = 0usize;
@@ -684,13 +697,19 @@ impl<'a> OptimizerState<'a> {
             total_gc += usize::from(codon_gc_count(chosen));
         }
 
+        // Append immutable terminal stop codon before repair passes and QC (`INV-DNA-STOP-JUNCTION-QC-2`)
+        // so stop-junction homopolymers, restriction sites, and repeats are repaired and audited cleanly.
+        if cfg.include_stop_codon {
+            dna.extend_from_slice(&decode_codon(host.preferred_stop_codon()));
+        }
+
         Ok(Self {
             residues,
             codons,
             dna,
             notes,
             host,
-            enzymes,
+            enzymes: &cfg.avoid_enzymes,
         })
     }
 
@@ -833,9 +852,9 @@ impl<'a> OptimizerState<'a> {
             }
         }
 
-        let c_start = span_start / 3;
-        let c_end = ((span_start + span_len).saturating_sub(1) / 3)
-            .min(self.codons.len().saturating_sub(1));
+        let last_codon_idx = self.codons.len().saturating_sub(1);
+        let c_start = (span_start / 3).min(last_codon_idx);
+        let c_end = ((span_start + span_len).saturating_sub(1) / 3).min(last_codon_idx);
         let mut best: Option<RepairCandidate> = None;
 
         for idx in c_start..=c_end {
@@ -906,19 +925,23 @@ impl<'a> OptimizerState<'a> {
                 win_start += 1;
                 continue;
             };
-            let c_start = win_start / 3;
-            let c_end =
-                ((win_start + LOCAL_GC_WINDOW_BP - 1) / 3).min(self.codons.len().saturating_sub(1));
+            let last_codon_idx = self.codons.len().saturating_sub(1);
+            let win_end = win_start + LOCAL_GC_WINDOW_BP;
+            let c_start = (win_start / 3).min(last_codon_idx);
+            let c_end = ((win_end - 1) / 3).min(last_codon_idx);
             let mut best: Option<(i32, usize, u8)> = None;
             for idx in c_start..=c_end {
                 let orig = self.codons[idx];
-                let orig_gc = i32::from(codon_gc_count(orig));
                 let orig_pen = self.local_hazard_penalty(idx);
                 for &cand in synonymous_codons_for_residue(self.residues[idx]) {
                     if cand == orig || !self.is_codon_permitted_at(idx, cand) {
                         continue;
                     }
-                    let delta_gc = (i32::from(codon_gc_count(cand)) - orig_gc) * i32::from(dir);
+                    // Compute GC delta strictly over bases inside `[win_start, win_end)` so
+                    // split boundary codons never mutate an out-of-window wobble base
+                    // (`INV-DNA-WINDOW-CLIP-1`).
+                    let delta_gc = window_codon_gc_delta(orig, cand, idx * 3, win_start, win_end)
+                        * i32::from(dir);
                     if delta_gc <= 0 {
                         continue;
                     }
@@ -989,10 +1012,10 @@ impl<'a> OptimizerState<'a> {
             }
             let mut candidates: [(u16, usize, u8); 16] = [(0, 0, 0); 16];
             let mut n_cand = 0usize;
+            let last_codon_idx = self.codons.len().saturating_sub(1);
             for copy_start in [pos2, first_pos] {
-                let c_start = copy_start / 3;
-                let c_end = ((copy_start + DIRECT_REPEAT_MIN_LEN - 1) / 3)
-                    .min(self.codons.len().saturating_sub(1));
+                let c_start = (copy_start / 3).min(last_codon_idx);
+                let c_end = ((copy_start + DIRECT_REPEAT_MIN_LEN - 1) / 3).min(last_codon_idx);
                 for idx in c_start..=c_end {
                     let orig = self.codons[idx];
                     let orig_pen = self.local_hazard_penalty(idx);
@@ -1005,7 +1028,14 @@ impl<'a> OptimizerState<'a> {
                             continue;
                         }
                         self.set_codon(idx, cand, None);
-                        if self.local_hazard_penalty(idx) <= orig_pen && n_cand < candidates.len() {
+                        // Require the substitution to strictly break the 10-bp repeat so split
+                        // boundary codons never admit out-of-window wobble no-ops (`INV-DNA-WINDOW-CLIP-1`).
+                        let breaks_repeat = self.dna[first_pos..first_pos + DIRECT_REPEAT_MIN_LEN]
+                            != self.dna[pos2..pos2 + DIRECT_REPEAT_MIN_LEN];
+                        if breaks_repeat
+                            && self.local_hazard_penalty(idx) <= orig_pen
+                            && n_cand < candidates.len()
+                        {
                             candidates[n_cand] = (w, idx, cand);
                             n_cand += 1;
                         }
@@ -1150,6 +1180,39 @@ fn choose_initial_codon(
             .max_by_key(|&c| host.weight_q10000(c))
             .unwrap_or(top_c)
     })
+}
+
+/// Computes the signed GC-base count change (`-3..=+3`) from substituting `orig -> cand` at
+/// `codon_base_start`, clipped strictly to the base positions intersecting `[win_start, win_end)`
+/// (`INV-DNA-WINDOW-CLIP-1`).
+#[inline]
+fn window_codon_gc_delta(
+    orig: u8,
+    cand: u8,
+    codon_base_start: usize,
+    win_start: usize,
+    win_end: usize,
+) -> i32 {
+    let lo = win_start.saturating_sub(codon_base_start).min(3);
+    let hi = win_end
+        .min(codon_base_start + 3)
+        .saturating_sub(codon_base_start)
+        .min(3);
+    if lo >= hi {
+        return 0;
+    }
+    let orig_b = decode_codon(orig);
+    let cand_b = decode_codon(cand);
+    let mut delta = 0i32;
+    for k in lo..hi {
+        if matches!(cand_b[k], b'G' | b'C') {
+            delta += 1;
+        }
+        if matches!(orig_b[k], b'G' | b'C') {
+            delta -= 1;
+        }
+    }
+    delta
 }
 
 #[inline]
@@ -1391,8 +1454,7 @@ pub fn optimize_coding_dna(
 
     let cfg = &input.config;
     let transl_table = cfg.host.default_transl_table();
-    let mut state =
-        OptimizerState::initialize(input.protein_residues, cfg.host, &cfg.avoid_enzymes)?;
+    let mut state = OptimizerState::initialize(input.protein_residues, cfg)?;
     state.run_repair_passes();
 
     // Parse optional original CDS DNA strictly when its length matches `3 * protein_residues.len()`.
@@ -1427,11 +1489,7 @@ pub fn optimize_coding_dna(
     );
     let edits_total_count = u32::try_from(edits.len()).unwrap_or(u32::MAX);
 
-    let mut final_dna_bytes = state.dna;
-    if cfg.include_stop_codon {
-        final_dna_bytes.extend_from_slice(&decode_codon(cfg.host.preferred_stop_codon()));
-    }
-    let optimized_dna = String::from_utf8(final_dna_bytes)
+    let optimized_dna = String::from_utf8(state.dna)
         .map_err(|e| format!("Internal UTF-8 DNA encoding error: {e}"))?;
     let length_bp = optimized_dna.len();
 

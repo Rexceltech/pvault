@@ -879,3 +879,58 @@ fn wave2_pr5_corpus_anti_overfitting_generalization_solenoids_1tm_multipass_and_
         );
     }
 }
+
+#[test]
+fn wave2_pr5_collinear_glycine_peripheral_amphipathic_and_nan_pdom_fail_closed() {
+    // 1. Collinear Glycine Cα backbone inside hydrophilic solenoid (degenerate Cα bisector ->
+    //    full-sphere CN fallback) classifies BuriedInHydrophilicGlobularShell with zero NaN.
+    let (mut col_seq, mut col_atoms, col_tms) = build_buried_solenoid_fixture(1);
+    for (k, slot) in col_seq[90..111].iter_mut().enumerate() {
+        *slot = Residue::G;
+        #[expect(clippy::cast_precision_loss, reason = "k < 21 exact in f32")]
+        let z = (k as f32) * 1.5;
+        col_atoms[90 + k] = mk_atom_with_cb([0.0, 0.0, z], [0.0, 0.0, 0.0]);
+        col_atoms[90 + k].cb = [f32::NAN; 3];
+    }
+    let col_spine = spine_with_primary_and_afdb(
+        col_seq.len(),
+        Some((col_seq.clone(), col_atoms, identity_proj(col_seq.len()))),
+        None,
+    );
+    let col_cache = Tm3dChainEvalCache::build(&col_seq, &col_tms, &col_spine);
+    assert_eq!(
+        col_cache.resolved_env(0),
+        TmSpan3dEnvironment::BuriedInHydrophilicGlobularShell,
+        "Collinear Glycine core must fall back cleanly to full-sphere CN"
+    );
+
+    // 2. Peripheral amphipathic helix on a soluble globule surface: hydrophobic residues (L) point
+    //    inward toward hydrophilic globule packing; solvent-exposed outward face is polar (E/K) ->
+    //    lacks hydrophobic lipid belt -> BuriedInHydrophilicGlobularShell.
+    let (mut amph_seq, mut amph_atoms, amph_tms) = build_buried_solenoid_fixture(1);
+    for k in 0..21 {
+        let q0 = 90 + k;
+        #[expect(clippy::cast_precision_loss, reason = "k < 21 exact in f32")]
+        let z = (k as f32) * 1.5;
+        if k % 2 == 0 {
+            // Outward solvent-exposed face: polar Glu pointing radially away from globule (+Y)
+            amph_seq[q0] = Residue::E;
+            amph_atoms[q0] = mk_atom_with_cb([0.0, 12.5, z], [0.0, 1.0, 0.0]);
+        } else {
+            // Inward face packed against globule core: hydrophobic Leu pointing inward (-Y)
+            amph_seq[q0] = Residue::L;
+            amph_atoms[q0] = mk_atom_with_cb([0.0, 8.5, z], [0.0, -1.0, 0.0]);
+        }
+    }
+    let amph_spine = spine_with_primary_and_afdb(
+        amph_seq.len(),
+        Some((amph_seq.clone(), amph_atoms, identity_proj(amph_seq.len()))),
+        None,
+    );
+    let amph_cache = Tm3dChainEvalCache::build(&amph_seq, &amph_tms, &amph_spine);
+    assert_eq!(
+        amph_cache.resolved_env(0),
+        TmSpan3dEnvironment::BuriedInHydrophilicGlobularShell,
+        "Peripheral amphipathic helix with polar exposed face must not mimic a lipid belt"
+    );
+}

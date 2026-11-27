@@ -637,4 +637,341 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn test_audit_ncbi_tables_1_and_11_all_64_codons_and_15_iupac_complements() {
+        // Official NCBI Taxonomy Genetic Code Table 1 & 11 (64 codons in TCAG order)
+        let ncbi_ref = *b"FFLLSSSSYY**CC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG";
+        assert_eq!(TRANSL_TABLE_1, ncbi_ref);
+        assert_eq!(TRANSL_TABLE_11, ncbi_ref);
+        for idx in 0u8..64 {
+            let trip = decode_codon(idx);
+            assert_eq!(encode_codon(trip[0], trip[1], trip[2]), Some(idx));
+            let expected_aa = ncbi_ref[usize::from(idx)];
+            assert_eq!(
+                DnaTranslTable::Standard1.translate_idx(idx, false),
+                expected_aa
+            );
+            assert_eq!(
+                DnaTranslTable::Bacterial11.translate_idx(idx, false),
+                expected_aa
+            );
+            // Only ATG initiates Standard1; ATG/GTG/TTG initiate Bacterial11
+            assert_eq!(
+                DnaTranslTable::Standard1.is_start_codon(idx),
+                idx == CODON_IDX_ATG
+            );
+            assert_eq!(
+                DnaTranslTable::Bacterial11.is_start_codon(idx),
+                idx == CODON_IDX_ATG || idx == CODON_IDX_GTG || idx == CODON_IDX_TTG
+            );
+        }
+        // All 15 IUPAC nucleotide codes + RNA U complementation
+        let pairs = [
+            (b'A', b'T'),
+            (b'T', b'A'),
+            (b'U', b'A'),
+            (b'C', b'G'),
+            (b'G', b'C'),
+            (b'R', b'Y'),
+            (b'Y', b'R'),
+            (b'S', b'S'),
+            (b'W', b'W'),
+            (b'K', b'M'),
+            (b'M', b'K'),
+            (b'B', b'V'),
+            (b'V', b'B'),
+            (b'D', b'H'),
+            (b'H', b'D'),
+            (b'N', b'N'),
+        ];
+        for (src, dst) in pairs {
+            assert_eq!(complement_ascii_base(src), dst);
+            assert_eq!(complement_ascii_base(src.to_ascii_lowercase()), dst);
+        }
+    }
+
+    #[test]
+    fn test_audit_cocoputs_six_hosts_normalization_and_cai_sharp_li_oracle() {
+        for host in DnaCodonHost::ALL {
+            let freqs = COCOPUTS_FREQ_Q10[host.table_idx()];
+            // Per-AA synonymous probability sums to 1.0 and max weight equals 1.0
+            for &res in &Residue::ALL[..20] {
+                let syns = synonymous_codons_for_residue(res);
+                let aa_sum: f64 = syns.iter().map(|&c| f64::from(freqs[usize::from(c)])).sum();
+                assert!(aa_sum > 0.0);
+                let norm_sum: f64 = syns
+                    .iter()
+                    .map(|&c| f64::from(freqs[usize::from(c)]) / aa_sum)
+                    .sum();
+                assert!((norm_sum - 1.0).abs() < 1e-12);
+                let max_w = syns
+                    .iter()
+                    .map(|&c| host.weight_q10000(c))
+                    .max()
+                    .unwrap_or(0);
+                assert_eq!(max_w, 10_000);
+            }
+        }
+        // Exact Sharp & Li (1987) geometric mean excluding Met (ATG), Trp (TGG), and stop (TAA)
+        // Sequence: ATG (M, skip) + TGG (W, skip) + GCT (A) + GAT (D) + TAA (stop, skip)
+        let gct = encode_codon(b'G', b'C', b'T').expect("GCT");
+        let gat = encode_codon(b'G', b'A', b'T').expect("GAT");
+        let host = DnaCodonHost::EColiK12;
+        let expected = (host.weight(gct) * host.weight(gat)).sqrt();
+        let actual = f64::from(compute_cai_dna_str(
+            "ATGTGGgctgatTAA",
+            host,
+            DnaTranslTable::Bacterial11,
+        ));
+        assert!(
+            (actual - expected).abs() < 1e-5,
+            "CAI mismatch: got {actual}, expected {expected}"
+        );
+        // Met/Trp-only coding sequence has L_deg == 0 -> CAI == 1.0
+        assert!(
+            (compute_cai_dna_str("ATGTGGATGTGG", host, DnaTranslTable::Standard1) - 1.0).abs()
+                < 1e-6
+        );
+    }
+
+    #[test]
+    fn test_audit_santalucia_sign_guard_and_rna_lowercase_primer_orf_qc_normalization() {
+        // Monotonicity in [Na+] and physical negative-Kelvin rejection under extreme salt
+        let seq = b"ATGCAGATCTTCGTGAAGAC";
+        let tm_low = santalucia_1998_tm_c(seq, 0.010, DEFAULT_PRIMER_CONC_MOLAR).expect("10mM");
+        let tm_hi = santalucia_1998_tm_c(seq, 0.200, DEFAULT_PRIMER_CONC_MOLAR).expect("200mM");
+        assert!(tm_hi > tm_low, "Higher [Na+] must increase Tm");
+        assert!(
+            santalucia_1998_tm_c(seq, 1e100, DEFAULT_PRIMER_CONC_MOLAR).is_none(),
+            "Extreme unphysical salt pushing dS_eff >= 0 must return None, not negative Kelvin"
+        );
+
+        // Lowercase RNA starting with "aug..." under GoldenGateBsaI must normalize to uppercase DNA
+        // BEFORE starts_with_atg check (single-Met 5'-AATG-3', never AATGATG, zero U bases).
+        let rna = "augcagaucuucgugaagacccugaccggcaagaccaucacccuggaaguggagccgagcgauaccaucgaaaacgugaaggcgaagauccaggacaaagaaggc";
+        let (fwd, rev) =
+            design_cloning_primers(rna, PrimerOverhangPreset::GoldenGateBsaI, None, None)
+                .expect("rna primers");
+        let fwd = fwd.expect("fwd");
+        let rev = rev.expect("rev");
+        assert!(fwd.full_seq.starts_with("GCTAGGTCTCAAATG"));
+        assert!(!fwd.full_seq.starts_with("GCTAGGTCTCAAATGATG"));
+        assert!(
+            fwd.annealing_seq
+                .bytes()
+                .all(|b| matches!(b, b'A' | b'C' | b'G' | b'T'))
+        );
+        assert!(
+            rev.annealing_seq
+                .bytes()
+                .all(|b| matches!(b, b'A' | b'C' | b'G' | b'T'))
+        );
+
+        // Direct translate_longest_orf / translate_frame1 / evaluate_dna_qc on lowercase RNA
+        let orf =
+            translate_longest_orf(b"augcagaucuucuaa", DnaTranslTable::Standard1).expect("orf");
+        assert_eq!(
+            orf.metadata.original_cds_dna.as_deref(),
+            Some("ATGCAGATCTTC")
+        );
+        let f1 = translate_frame1(b"augcagaucuucuaa", DnaTranslTable::Standard1).expect("f1");
+        assert_eq!(
+            f1.metadata.original_cds_dna.as_deref(),
+            Some("ATGCAGATCTTC")
+        );
+
+        let enzymes = default_restriction_sites();
+        let qc_lower = evaluate_dna_qc(
+            b"auggguCucaggguuu",
+            DnaCodonHost::EColiK12,
+            DnaTranslTable::Bacterial11,
+            &enzymes,
+        );
+        let qc_upper = evaluate_dna_qc(
+            b"ATGGGTCTCAGGGTTT",
+            DnaCodonHost::EColiK12,
+            DnaTranslTable::Bacterial11,
+            &enzymes,
+        );
+        assert_eq!(qc_lower, qc_upper);
+    }
+
+    #[test]
+    fn test_audit_overlapping_restriction_and_cryptic_motifs_and_splice_n_rejection() {
+        // SapI revcomp GAAGAGC (0..7) overlaps forward GCTCTTC (5..12) in GAAGAGCTCTTC
+        let sapis = resolve_avoid_enzymes(Some(&["SapI".to_owned(), "NotI".to_owned()]))
+            .expect("resolve SapI+NotI");
+        let qc_sapi = evaluate_dna_qc(
+            b"ATGGAAGAGCTCTTCGCT",
+            DnaCodonHost::EColiK12,
+            DnaTranslTable::Bacterial11,
+            &sapis,
+        );
+        assert_eq!(
+            qc_sapi.restriction_hits, 2,
+            "Both overlapping SapI strands must count"
+        );
+
+        // NotI GCGGCCGCGGCCGC has two overlapping 8-bp sites at 0..8 and 6..14
+        let qc_noti = evaluate_dna_qc(
+            b"ATGGCGGCCGCGGCCGCG",
+            DnaCodonHost::EColiK12,
+            DnaTranslTable::Bacterial11,
+            &sapis,
+        );
+        assert_eq!(
+            qc_noti.restriction_hits, 2,
+            "Both overlapping NotI sites must count"
+        );
+
+        // Prokaryotic GGAGGAGG has GGAGG (0..5) + AGGAGG (2..8), while plain AGGAGG has strictly 1
+        let qc_rbs1 = evaluate_dna_qc(
+            b"ATGAGGAGGGCT",
+            DnaCodonHost::EColiK12,
+            DnaTranslTable::Bacterial11,
+            &[],
+        );
+        assert_eq!(qc_rbs1.cryptic_motif_hits, 1);
+        let qc_rbs2 = evaluate_dna_qc(
+            b"ATGGGAGGAGGGCT",
+            DnaCodonHost::EColiK12,
+            DnaTranslTable::Bacterial11,
+            &[],
+        );
+        assert_eq!(qc_rbs2.cryptic_motif_hits, 2);
+
+        // Eukaryotic splice acceptor `TTTTTTCCAG` (0..10) overlapping splice donor `CAGGTAAGT`
+        // (7..16) across shared `CAG` must BOTH be detected (`INV-DNA-OVERLAPPING-SCAN-3`),
+        // and `N` at position 6 must NOT match splice acceptor.
+        let qc_euk_overlap = evaluate_dna_qc(
+            b"TTTTTTCCAGGTAAGT",
+            DnaCodonHost::Hek293,
+            DnaTranslTable::Standard1,
+            &[],
+        );
+        assert_eq!(
+            qc_euk_overlap.cryptic_motif_hits, 2,
+            "Overlapping splice acceptor (0..10) + splice donor (7..16) must both count"
+        );
+        let qc_euk_both = evaluate_dna_qc(
+            b"TTTTTTCTAGGTAGTAATAAA",
+            DnaCodonHost::Hek293,
+            DnaTranslTable::Standard1,
+            &[],
+        );
+        assert_eq!(
+            qc_euk_both.cryptic_motif_hits, 2,
+            "Splice acceptor (0..10) + poly-A (15..21) must both count"
+        );
+        let qc_euk_n = evaluate_dna_qc(
+            b"TTTTTTNCAG",
+            DnaCodonHost::Hek293,
+            DnaTranslTable::Standard1,
+            &[],
+        );
+        assert_eq!(
+            qc_euk_n.cryptic_motif_hits, 0,
+            "N at splice acceptor pos 6 must be rejected"
+        );
+    }
+
+    #[test]
+    fn test_audit_stop_codon_junction_homopolymer_and_restriction_site_avoidance() {
+        // 1. C-terminal PacI (`TTAATTAA`) spanning last two residues L-I + terminal stop `TAA`
+        let seq_li = parse_aa("MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGILI");
+        let paci = resolve_avoid_enzymes(Some(&["TTAATTAA".to_owned()])).expect("PacI");
+        let res = optimize_coding_dna(&DnaOptimizeInput {
+            protein_residues: &seq_li,
+            original_cds_dna: None,
+            wt_protein_residues: None,
+            config: DnaOptimizeConfig {
+                host: DnaCodonHost::SCerevisiae,
+                avoid_enzymes: paci.clone(),
+                include_stop_codon: true,
+                ..DnaOptimizeConfig::default()
+            },
+        })
+        .expect("opt PacI");
+        let dna = res.optimized_dna.as_deref().expect("dna");
+        assert!(dna.ends_with("TAA"));
+        assert!(
+            !dna.contains("TTAATTAA"),
+            "Stop-codon junction must never form forbidden PacI site: {dna}"
+        );
+        assert_eq!(
+            res.after_qc,
+            evaluate_dna_qc(
+                dna.as_bytes(),
+                DnaCodonHost::SCerevisiae,
+                DnaTranslTable::Standard1,
+                &paci
+            )
+        );
+
+        // 2. C-terminal F-F + stop TAA in yeast (where TTT is #1 Phe codon) must not create TTTTTT
+        let seq_ff = parse_aa("MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIFF");
+        let res_ff = optimize_coding_dna(&DnaOptimizeInput {
+            protein_residues: &seq_ff,
+            original_cds_dna: None,
+            wt_protein_residues: None,
+            config: DnaOptimizeConfig {
+                host: DnaCodonHost::SCerevisiae,
+                include_stop_codon: true,
+                ..DnaOptimizeConfig::default()
+            },
+        })
+        .expect("opt FF");
+        let dna_ff = res_ff.optimized_dna.as_deref().expect("dna_ff");
+        assert!(
+            !dna_ff.contains("TTTTTT"),
+            "Stop-codon junction must not form 6-bp TTTTTT homopolymer: {dna_ff}"
+        );
+        assert_eq!(res_ff.after_qc.homopolymer_runs, 0);
+    }
+
+    #[test]
+    fn test_audit_split_codon_gc_window_and_direct_repeat_repairs() {
+        // 1. High-GC 50-bp window spanning split trailing codon (50 % 3 == 2) in E. coli:
+        //    `ALVG` top codons (`GCG CTG GTG GGC` = 83% GC) have non-rare lower-GC synonyms
+        //    (`GCA CTT GTT GGT` = 50% GC) so repair MUST bring max 50-bp window GC <= 64%.
+        let high_gc_aa = parse_aa("MALVGAVLGALVGAVLGALVGAVLGALVG");
+        let res_gc = optimize_coding_dna(&DnaOptimizeInput {
+            protein_residues: &high_gc_aa,
+            original_cds_dna: None,
+            wt_protein_residues: None,
+            config: DnaOptimizeConfig {
+                host: DnaCodonHost::EColiK12,
+                ..DnaOptimizeConfig::default()
+            },
+        })
+        .expect("opt high GC");
+        assert!(
+            res_gc.after_qc.max_window_gc_pct <= 64.0,
+            "High-GC split-codon window must be actively lowered <= 64%: {:?}",
+            res_gc.after_qc
+        );
+
+        // 2. Split-codon 10-bp direct repeat (`copy_start % 3 == 0`, `10 % 3 == 1`):
+        //    `MWKG` encodes `ATG TGG AA[A/G] GG[C/T]` where `M-W` (6 bp) + `AA` (2 bp) + `G` (1 bp)
+        //    are invariant; `c_end` = Gly (`GGC -> GGT`, w=0.84) outranks Lys (`AAA -> AAG`, w=0.31)
+        //    but its wobble base lies OUTSIDE `[0..10)`. Optimizer MUST reject the out-of-window
+        //    Gly wobble no-op and mutate Lys inside the repeat (`INV-DNA-WINDOW-CLIP-1`).
+        let rep_aa = parse_aa("MWKGRTDYMWKGRT");
+        let res_rep = optimize_coding_dna(&DnaOptimizeInput {
+            protein_residues: &rep_aa,
+            original_cds_dna: None,
+            wt_protein_residues: None,
+            config: DnaOptimizeConfig {
+                host: DnaCodonHost::EColiK12,
+                ..DnaOptimizeConfig::default()
+            },
+        })
+        .expect("opt split repeat");
+        assert_eq!(
+            res_rep.after_qc.direct_repeat_hits, 0,
+            "Split-codon 10-bp direct repeat must be broken cleanly: {:?}",
+            res_rep.after_qc
+        );
+    }
 }

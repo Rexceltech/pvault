@@ -249,12 +249,14 @@ fn span_ca_end_to_end_vec_and_sq(coords: &[[f32; 3]]) -> Option<([f32; 3], f32)>
 }
 
 fn helix_axes_bilayer_aligned(v1: [f32; 3], sq1: f32, v2: [f32; 3], sq2: f32) -> bool {
-    const MIN_ABS_COS: f32 = 0.45;
-    if sq1 <= 0.0 || sq2 <= 0.0 {
+    const MIN_ABS_COS: f64 = 0.45;
+    if !sq1.is_finite() || !sq2.is_finite() || sq1 <= 0.0 || sq2 <= 0.0 {
         return false;
     }
-    let dot = v1[0] * v2[0] + v1[1] * v2[1] + v1[2] * v2[2];
-    (dot * dot) >= (MIN_ABS_COS * MIN_ABS_COS) * sq1 * sq2
+    let dot = f64::from(v1[0]) * f64::from(v2[0])
+        + f64::from(v1[1]) * f64::from(v2[1])
+        + f64::from(v1[2]) * f64::from(v2[2]);
+    dot.is_finite() && (dot * dot) >= (MIN_ABS_COS * MIN_ABS_COS) * f64::from(sq1) * f64::from(sq2)
 }
 
 /// White & Wimley (1999) / Hessa et al. (2007): hydrocarbon bilayer core (~30 Å); genuine spanning
@@ -868,7 +870,10 @@ impl<'a> Tm3dChainEvalCache<'a> {
 
     fn has_bilayer_bundle_partner_on_track(&self, env: &Tm3dTrackEnv, tm_idx: usize) -> bool {
         let sum_i = env.span_summaries[tm_idx];
-        if !sum_i.modeled_meets_70pct || sum_i.end_to_end_sq < MIN_BILAYER_SPAN_SQ {
+        if !sum_i.modeled_meets_70pct
+            || !sum_i.end_to_end_sq.is_finite()
+            || sum_i.end_to_end_sq < MIN_BILAYER_SPAN_SQ
+        {
             return false;
         }
         let coords_i = &env.span_ca_coords[sum_i.ca_start..sum_i.ca_end];
@@ -876,7 +881,10 @@ impl<'a> Tm3dChainEvalCache<'a> {
             if j == tm_idx || self.resolved_env(j).blocks_bundle_corroboration() {
                 continue;
             }
-            if !sum_j.modeled_meets_70pct || sum_j.end_to_end_sq < MIN_BILAYER_SPAN_SQ {
+            if !sum_j.modeled_meets_70pct
+                || !sum_j.end_to_end_sq.is_finite()
+                || sum_j.end_to_end_sq < MIN_BILAYER_SPAN_SQ
+            {
                 continue;
             }
             if helix_axes_bilayer_aligned(
@@ -956,11 +964,15 @@ fn pdom_span_is_modeled_globular_3d(
     let tm_e0 = usize::from(tm_span[1]);
     let dom_len = e0.saturating_sub(s0).max(1);
     for track in [primary, afdb].into_iter().flatten() {
+        let atoms0 = &track.p3d_ctx.atoms0;
         let mut modeled = 0usize;
         let mut n_flank_modeled = 0usize;
         let mut c_flank_modeled = 0usize;
         for q0 in s0..e0 {
-            if track.proj.construct_to_atom_usize(q0).is_some() {
+            if let Some(a_idx) = track.proj.construct_to_atom_usize(q0)
+                && let Some(atom) = atoms0.get(a_idx)
+                && atom.ca.iter().all(|c| c.is_finite())
+            {
                 modeled += 1;
                 if q0 < tm_s0 {
                     n_flank_modeled += 1;
@@ -1663,5 +1675,130 @@ mod commit6_bayesian_tm_tests {
         }];
         assert!(!span_transition_crosses_gap(18, 19, &trailing_gap));
         assert!(span_transition_crosses_gap(19, 20, &trailing_gap));
+    }
+
+    #[test]
+    fn helix_axes_bilayer_aligned_rejects_f32_squaring_overflow_and_inf_norms() {
+        // Orthogonal-ish large finite vectors (`~2e10 A`, |cos theta| ~ 0.0995 << 0.45):
+        // sq1, sq2, and dot are all finite f32s, yet `dot * dot` overflows f32::MAX (~3.4e38).
+        // Evaluating in f64 MUST return false (never Inf >= Inf == true).
+        let v1 = [2.0e10_f32, 0.0, 0.0];
+        let v2 = [2.0e9_f32, 2.0e10_f32, 0.0];
+        let sq1 = v1[0] * v1[0] + v1[1] * v1[1] + v1[2] * v1[2];
+        let sq2 = v2[0] * v2[0] + v2[1] * v2[1] + v2[2] * v2[2];
+        assert!(sq1.is_finite() && sq2.is_finite());
+        assert!(
+            !helix_axes_bilayer_aligned(v1, sq1, v2, sq2),
+            "Large finite orthogonal vectors must not overflow f32 into false alignment"
+        );
+
+        // Parallel large finite vectors (`~2e10 A`, |cos theta| == 1.0) still align cleanly in f64.
+        let v3 = [2.0e10_f32, 0.0, 0.0];
+        assert!(helix_axes_bilayer_aligned(v1, sq1, v3, sq1));
+
+        // Infinite squared norms (`1e20 A` coordinates) fail closed cleanly.
+        let v_inf = [1.0e20_f32, 0.0, 0.0];
+        let sq_inf = v_inf[0] * v_inf[0];
+        assert!(!sq_inf.is_finite());
+        assert!(!helix_axes_bilayer_aligned(v_inf, sq_inf, v_inf, sq_inf));
+        assert!(!helix_axes_bilayer_aligned(v1, f32::NAN, v3, sq1));
+    }
+
+    #[test]
+    fn pdom_span_is_modeled_globular_3d_rejects_nan_ca_coordinates() {
+        use crate::projection::AtomConstructProjection;
+        use pvault_3d::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms};
+        use pvault_core::types::{ConstructPos0, ModelAtomIdx0, P3dChainId, SequenceTermini};
+        use pvault_query::service::discovery::PrecomputedCluster3d;
+        use pvault_storage::p3d::{
+            EnsembleResolutionSource, ResolvedSequenceEnsemble3D, StoredEnsemble3D,
+        };
+        use std::sync::Arc;
+
+        let len = 220usize;
+        let seq = vec![Residue::A; len];
+        let valid_atoms: Vec<BackboneResidueAtoms> = (0..len)
+            .map(|i| {
+                #[expect(clippy::cast_precision_loss, reason = "i < 220 exact in f32")]
+                let x = (i as f32) * 3.8;
+                BackboneResidueAtoms {
+                    n: [x - 1.2, 0.0, 0.0],
+                    ca: [x, 0.0, 0.0],
+                    c: [x + 1.2, 0.0, 0.0],
+                    o: [x + 1.2, 1.2, 0.0],
+                    cb: [x, 1.5, 0.0],
+                }
+            })
+            .collect();
+        let mut frame0 = AnchoredTorsionFrame::from_cartesian(&seq, &valid_atoms, None)
+            .expect("valid cartesian frame");
+        frame0.quality_q = vec![88u8; len];
+        let mut nan_atoms = valid_atoms;
+        for atom in &mut nan_atoms {
+            atom.ca = [f32::NAN; 3];
+        }
+        let p3d = PrecomputedCluster3d {
+            rep_residues: seq.clone(),
+            resolved_3d: ResolvedSequenceEnsemble3D {
+                source: EnsembleResolutionSource::LinkedStructureVault {
+                    chain_id: P3dChainId::new(0).expect("chain_id"),
+                },
+                structure_source: Some(pvault_core::types::StructureSource::AlphaFold3),
+                license: None,
+                chain_residues: seq.clone(),
+                ensemble: StoredEnsemble3D {
+                    state0: frame0,
+                    variant_deltas: Vec::new(),
+                },
+                states_3di: None,
+                span: None,
+                full_chain_len: u16::try_from(len).ok(),
+                termini: SequenceTermini::BOTH_INTACT,
+                ref_segments: Vec::new(),
+                seqres_n_lead: 0,
+                seqres_c_tail: 0,
+                mean_plddt: Some(88),
+                mean_b_factor: None,
+                resolution_angstroms: None,
+                primary_accession: None,
+                secondary_accession: None,
+                bound_cofactors: Vec::new(),
+                cofactor_contact_positions: Vec::new(),
+            },
+            atoms0: nan_atoms,
+        };
+        let proj = AtomConstructProjection {
+            construct_to_atom: (0..len)
+                .map(|i| Some(ModelAtomIdx0::try_from_usize(i).expect("atom")))
+                .collect(),
+            atom_to_construct: (0..len)
+                .map(|i| Some(ConstructPos0::try_from_usize(i).expect("pos")))
+                .collect(),
+            is_identity: true,
+        };
+        let mut spine = PrecomputedChainSpine::empty_short_circuit(len);
+        spine.pre_resolved_3d = Some(Arc::new(p3d));
+        spine.core.projection = Some(proj);
+
+        assert!(
+            !pdom_span_is_modeled_globular_3d([10, 210], [80, 100], &spine),
+            "NaN Cα template must never count as modeled 3D globular context"
+        );
+        let pdom = PreDomakPdomResult {
+            spans: vec![LabeledDomainSpan {
+                span: [10, 210],
+                family_name: Some("PF99999".to_owned()),
+            }],
+            sea_spans: Vec::new(),
+            cofactors: Vec::new(),
+            family_summary: crate::linkers_orthologs::PdomFamilySummary::default(),
+        };
+        let tm = [mk_tm(80, 100, 1.0)];
+        let cache = Tm3dChainEvalCache::build(&seq, &tm, &spine);
+        assert_eq!(
+            classify_tm_helix_domain_context(0, Tm3dSlabEvidence::Unmodeled, &pdom, &spine, &cache),
+            TmHelixDomainContext::InsideGlobularPfam,
+            "NaN Cα template must stay InsideGlobularPfam, never InsidePfamAnd3dGlobular"
+        );
     }
 }
