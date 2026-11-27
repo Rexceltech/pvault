@@ -1291,7 +1291,105 @@ fn append_chain_fitness_track(
             ctx.has_dms_span,
             out,
         );
+        append_stability_function_tradeoff_diagnostic(
+            chain,
+            ctx.fitness_outcome,
+            ctx.clade_outcome,
+            out,
+        );
     }
+}
+
+/// Minimum positive apo-backbone `ProteinMPNN` ΔΔG threshold (`+0.5`) required to surface
+/// `INFO: STABILITY_FUNCTION_TRADEOFF` when an active escalated conservation violation is present
+/// (`INV-A3-TRADEOFF-DIAG-2`; Shoichet et al. 1995; Tokuriki & Tawfik 2009).
+const STABILITY_FUNCTION_TRADEOFF_MIN_DDG: f32 = 0.5;
+
+/// Closed unit-safe apo-backbone stabilization signal triggering `STABILITY_FUNCTION_TRADEOFF`.
+#[derive(Copy, Clone, Debug, PartialEq)]
+enum TradeoffStabilitySignal {
+    MpnnNats(f32),
+    Mpnn3dOnlyBits(f32),
+}
+
+impl TradeoffStabilitySignal {
+    #[inline]
+    fn from_summary(summary: &pvault_core::epistasis::ConstructFitnessSummary) -> Option<Self> {
+        if summary.mutated_positions == 0
+            || summary.fitness_source == Some(pvault_core::epistasis::FitnessSource::MsaOnly)
+        {
+            return None;
+        }
+        if let Some(ddg) = summary
+            .mpnn_3d_delta_e
+            .filter(|v| v.is_finite() && *v > STABILITY_FUNCTION_TRADEOFF_MIN_DDG)
+        {
+            return Some(Self::MpnnNats(ddg));
+        }
+        if summary.fitness_source == Some(pvault_core::epistasis::FitnessSource::Mpnn3dOnly)
+            && summary.delta_e_total.is_finite()
+            && summary.delta_e_total > STABILITY_FUNCTION_TRADEOFF_MIN_DDG
+        {
+            return Some(Self::Mpnn3dOnlyBits(summary.delta_e_total));
+        }
+        None
+    }
+
+    fn format_ddg(self) -> String {
+        match self {
+            Self::MpnnNats(v) => format!("{v:+.2} nats"),
+            Self::Mpnn3dOnlyBits(v) => format!("{v:+.2} bits"),
+        }
+    }
+}
+
+/// Emits `INFO: STABILITY_FUNCTION_TRADEOFF` whenever apo-backbone `ProteinMPNN` strongly favors
+/// a substitution (`> +0.5`) while evolutionary conservation simultaneously flags an active
+/// escalated `UltraconservedError` or `ConservativeWarning` (`INV-A3-TRADEOFF-DIAG-2`).
+pub(crate) fn append_stability_function_tradeoff_diagnostic(
+    chain: &ChainViabilityDto,
+    fitness: &FitnessEvalOutcome,
+    clade: &CladeEvalOutcome,
+    out: &mut Vec<ConstructDiagnosticItemDto>,
+) {
+    let FitnessEvalOutcome::Scored { summary, .. } = fitness else {
+        return;
+    };
+    let Some(signal) = TradeoffStabilitySignal::from_summary(summary) else {
+        return;
+    };
+    if !clade.has_escalated_conservation_violation() {
+        return;
+    }
+    let top_span = clade
+        .violations()
+        .iter()
+        .filter(|v| {
+            matches!(
+                v.severity_tier,
+                ViolationSeverityTier::UltraconservedError
+                    | ViolationSeverityTier::ConservativeWarning
+            )
+        })
+        .min_by(|a, b| cmp_violation_priority(a, b))
+        .and_then(|v| v.query_pos_1based)
+        .and_then(|pos| ConstructSpan1::try_new(pos, pos));
+    out.push(
+        ConstructDiagnosticItemDto::for_chain(
+            chain,
+            ConstructDiagnosticSeverity::Info,
+            ConstructDiagnosticCategory::EvolutionaryEpistasis,
+            top_span,
+            AuditDiagnosticCode::StabilityFunctionTradeoff,
+            format!(
+                "3D apo-backbone stability (ProteinMPNN ΔΔG = {}) favors this substitution, but evolutionary conservation flags an active-site / conserved-column violation — likely a stability–function tradeoff (catalytic or binding knockout) rather than a beneficial design (Shoichet et al. 1995; Tokuriki & Tawfik 2009).",
+                signal.format_ddg()
+            ),
+        )
+        .with_remediation(
+            "Verify catalytic or ligand-binding activity experimentally before retaining this substitution, or revert to the conserved wild-type residue.",
+        ),
+    );
 }
 
 /// Returns `true` when `vault_name` already targets `uniref30_2601` (ignoring whitespace,

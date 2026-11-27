@@ -937,6 +937,21 @@ impl CladeEvalOutcome {
         })
     }
 
+    /// Returns `true` iff any clade violation on this chain was escalated to
+    /// `UltraconservedError` or `ConservativeWarning` (including cofactor-contact violations,
+    /// excluding `CladeDivergenceInfo`; `INV-A3-TRADEOFF-DIAG-2`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn has_escalated_conservation_violation(&self) -> bool {
+        self.violations().iter().any(|v| {
+            matches!(
+                v.severity_tier,
+                pvault_query::reader::ViolationSeverityTier::UltraconservedError
+                    | pvault_query::reader::ViolationSeverityTier::ConservativeWarning
+            )
+        })
+    }
+
     /// Reconciles `cluster_homologs` against the chain's vault-wide `homolog_count`
     /// computed across matched clusters so `CLADE_CONSERVATION_SKIPPED` (including after a
     /// `CroppedCore` downgrade from low-diversity `Evaluated` to `ShallowClade`) never
