@@ -242,6 +242,7 @@ fn sprot_fixture() -> &'static SprotAuditFixture {
 struct U30AuditFixture {
     svc: VaultService<LocalMmapStorage>,
     short_monomer_fasta: String,
+    cah2_p00918_fasta: Option<String>,
     fab_1n8z_fasta: Option<String>,
     hb_a2b2_fasta: Option<String>,
 }
@@ -261,6 +262,9 @@ fn u30_fixture() -> &'static U30AuditFixture {
         let mut svc = VaultService::new(u30_reader).with_mpnn_models(Arc::new(
             pvault_query::service::MpnnModelSet::discover_optional(&data),
         ));
+        let mut cah2_p00918_fasta = lookup_sprot_sequence(svc.reader(), "UniRef100_P00918")
+            .or_else(|| lookup_sprot_sequence(svc.reader(), "P00918"))
+            .map(|seq| format!(">CAH2_P00918\n{seq}\n"));
         let mut fab_1n8z_fasta = None;
         let mut hb_a2b2_fasta = None;
         if let Some(p3d) = shared_p3d_reader() {
@@ -277,6 +281,10 @@ fn u30_fixture() -> &'static U30AuditFixture {
                     LocalMmapStorage::open(&sprot_path).expect("open sprot2503.pvault"),
                 )
                 .expect("read sprot2503.pvault");
+                if cah2_p00918_fasta.is_none() {
+                    cah2_p00918_fasta = lookup_sprot_sequence(&sp, "P00918")
+                        .map(|seq| format!(">CAH2_P00918\n{seq}\n"));
+                }
                 (
                     lookup_sprot_sequence(&sp, "P69905"),
                     lookup_sprot_sequence(&sp, "P68871"),
@@ -303,6 +311,7 @@ fn u30_fixture() -> &'static U30AuditFixture {
         U30AuditFixture {
             svc,
             short_monomer_fasta,
+            cah2_p00918_fasta,
             fab_1n8z_fasta,
             hb_a2b2_fasta,
         }
@@ -465,6 +474,25 @@ fn bench_u30_audit(c: &mut Criterion, data: &Path) {
 
     if !data.join("structures.p3d").exists() {
         return;
+    }
+    if let Some(cah2_fasta) = u30_fixture().cah2_p00918_fasta.as_deref() {
+        let mut mono_grp = c.benchmark_group("u30_monomer_audit");
+        mono_grp
+            .sample_size(10)
+            .warm_up_time(Duration::from_secs(2))
+            .measurement_time(Duration::from_secs(8));
+        mono_grp.bench_function("cah2_p00918_default", |b| {
+            let fx = u30_fixture();
+            let q = ConstructAuditQuery::new(cah2_fasta).with_vault_name("uniref30_2601");
+            run_query_iter(b, &fx.svc, &q);
+        });
+        mono_grp.bench_function("cah2_p00918_parent", |b| {
+            let fx = u30_fixture();
+            let mut q = ConstructAuditQuery::new(cah2_fasta).with_vault_name("uniref30_2601");
+            q.parent = Some("P00918");
+            run_query_iter(b, &fx.svc, &q);
+        });
+        mono_grp.finish();
     }
     let mut multimer_grp = c.benchmark_group("u30_multimer_audit");
     multimer_grp

@@ -300,6 +300,30 @@ impl PottsSolverRegime {
     }
 }
 
+/// Closed 1-byte Potts direct-coupling solve policy for hoisted/pooled epistasis table construction
+/// (`INV-PLMDCA-LAZY-GATE-1`).
+///
+/// Decouples fast `CladeConservationProfile` + `GEMME` + bitmask `MI_APC` construction from
+/// heavy generative `plmDCA` so default construct audits that abstain from mutational `ΔE` scoring
+/// pay zero `plmDCA` overhead while preserving 100% bit-identical outputs whenever generative
+/// `plmDCA` is required.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PottsSolvePolicy {
+    /// Solve full 21-state generative asymmetric $L_2$-regularized `plmDCA` (`PottsSolverBackend::Auto`).
+    #[default]
+    GenerativePlmDca = 1,
+    /// Solve lightweight contact-only Gaussian/mean-field `DualWoodbury` (`ContactMfDca`) for
+    /// direct-coupling `top_couplings` ranking without generative `plmDCA`.
+    ContactMfDcaOnly = 2,
+    /// Skip Potts direct-coupling inference completely (retaining `CladeConservationProfile`,
+    /// `GEMME` `dms_delta_e` / `col_t_jet`, `col_residue_masks`, and bitmask `MI_APC`).
+    Skip = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<PottsSolvePolicy>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<PottsSolvePolicy>>() == 1);
+
 /// Solver estimator & linear-algebra backend dispatch policy (`1 byte`, non-zero niche).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -2651,11 +2675,37 @@ fn solve_dual_woodbury(
     })
 }
 
-/// Compact 21-state feature & target-class CSR index for exact isometric `L2`-regularized `plmDCA`.
+/// Fast-path residual table capacity (`1024 * 24 * 4 B = 96 KiB <= per-core L2`, indexed via
+/// `r & 1023` for zero-bounds-check feature-outer backward accumulation).
+const PLM_FAST_RESIDUAL_ROWS: usize = 1024;
+
+/// Fast-path feature-vector capacity (`8192 > 1 + 256 * 21 = 5377`, indexed via `f1 & 8191` for
+/// zero-bounds-check register-resident row-major forward accumulation under `unsafe_code = "deny"`).
+const PLM_FAST_FEAT_SLOTS: usize = 8192;
+
+/// Maximum compile-time padded `f32` lane stride (`24` = 3× AVX2 `f32x8` / 6× SIMD128 `f32x4`).
+const PLM_MAX_PADDED_WIDTH: usize = 24;
+
+#[inline]
+const fn padded_plm_width(c_i: usize) -> usize {
+    if c_i <= 4 {
+        4
+    } else if c_i <= 8 {
+        8
+    } else if c_i <= 16 {
+        16
+    } else {
+        PLM_MAX_PADDED_WIDTH
+    }
+}
+
+/// Compact 21-state row-major forward + feature-outer backward CSR index for exact isometric
+/// `L2`-regularized `plmDCA` (`INV-PLMDCA-SIMD-TILE-SCRATCH-2`).
 struct PlmFeatureTable {
     k: usize,
     m_unique: usize,
     total_feats: usize,
+    max_padded_width: usize,
     /// Prefix offsets `col_feat_offsets[col]..col_feat_offsets[col + 1]` into `0..total_feats`.
     col_feat_offsets: Vec<usize>,
     /// Flat `[col * 21 + state] -> compacted_class` (`0..col_classes[col]`).
@@ -2666,21 +2716,95 @@ struct PlmFeatureTable {
     col_obs_counts: Vec<u8>,
     /// Multiplicity per compacted class `[col][class]` (`1` for observed, `unobs_count` for shared unobserved).
     col_class_mults: Vec<[u8; POTTS_ALPHABET_Q]>,
-    /// Feature-major CSR offsets `feat_row_offsets[f]..feat_row_offsets[f + 1]` into `feat_rows`.
-    feat_row_offsets: Vec<u32>,
-    /// Feature-major CSR row indices (`len == m_unique * k`) enabling register-resident `x_f` / `g_f`.
-    feat_rows: Vec<u32>,
-    /// Column-major `k * m_unique` target classes (`col_targets[site * m_unique + m]`).
-    col_targets: Vec<u8>,
+    /// Row-major `m_unique * k` 1-based feature indices (`1 + f`, `<= 5,377 < 8,192`) enabling
+    /// zero-store, register-resident row-major forward passes over lexicographically sorted rows.
+    row_feats_plus1: Vec<u16>,
+    /// Feature-outer backward CSR offsets (`len == total_feats + 1`).
+    feat_offsets: Vec<u32>,
+    /// Feature-outer backward global row indices (`len == m_unique * k`).
+    feat_rows: Vec<u16>,
+    /// Row-major `m_unique * k` target classes (`row_targets[r * k + site]`) matching row-major
+    /// forward evaluation with contiguous cache access.
+    row_targets: Vec<u8>,
+}
+
+struct PlmBuiltCsrs {
+    row_feats_plus1: Vec<u16>,
+    feat_offsets: Vec<u32>,
+    feat_rows: Vec<u16>,
+    row_targets: Vec<u8>,
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Caller PlmFeatureTable::build enforces 1 <= k <= MAX_POTTS_ACTIVE_COLS (256) and 1 <= m_unique <= u16::MAX (65535), so 1 + total_feats <= 5377 < u16::MAX, r fits in u16, and m_unique * k <= 16_776_960 < u32::MAX"
+)]
+fn build_plm_csrs(
+    msa: &WeightedUniqueActiveMsa,
+    k: usize,
+    next_feat: usize,
+    state_to_class: &[u8],
+    state_to_feat: &[u16],
+) -> PlmBuiltCsrs {
+    let m_unique = msa.m_unique;
+    let total_entries = m_unique.saturating_mul(k);
+    let mut feat_counts = vec![0u32; next_feat];
+    let mut row_feats_plus1 = Vec::with_capacity(total_entries);
+    let mut row_targets = Vec::with_capacity(total_entries);
+    for r in 0..m_unique {
+        let row = &msa.unique_rows[r * k..(r + 1) * k];
+        for (col, &raw_s) in row.iter().enumerate() {
+            let s = usize::from(raw_s.min(FLAT_MSA_GAP_BYTE));
+            let f = usize::from(state_to_feat[col * POTTS_ALPHABET_Q + s]);
+            feat_counts[f] += 1;
+            row_feats_plus1.push((1 + f) as u16);
+            row_targets.push(state_to_class[col * POTTS_ALPHABET_Q + s]);
+        }
+    }
+
+    let mut feat_offsets = Vec::with_capacity(next_feat + 1);
+    feat_offsets.push(0u32);
+    let mut b_acc = 0u32;
+    for &cnt in &feat_counts {
+        b_acc += cnt;
+        feat_offsets.push(b_acc);
+    }
+    let mut feat_write_pos = feat_offsets[..next_feat].to_vec();
+    let mut feat_rows = vec![0u16; b_acc as usize];
+    for r in 0..m_unique {
+        let r_u16 = r as u16;
+        let rf = &row_feats_plus1[r * k..(r + 1) * k];
+        for &f1 in rf {
+            let f = usize::from(f1) - 1;
+            let dst = feat_write_pos[f] as usize;
+            feat_rows[dst] = r_u16;
+            feat_write_pos[f] = (dst + 1) as u32;
+        }
+    }
+
+    PlmBuiltCsrs {
+        row_feats_plus1,
+        feat_offsets,
+        feat_rows,
+        row_targets,
+    }
 }
 
 impl PlmFeatureTable {
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "K <= 256 implies total_feats <= 5376 < u16::MAX, m_unique * k fits in u32, and classes <= 21 fit in u8"
+        reason = "Enforces 1 <= k <= MAX_POTTS_ACTIVE_COLS (256) and 1 <= m_unique <= u16::MAX (65535), so total_feats <= 5376 < u16::MAX and classes <= 21 fit in u8"
     )]
-    fn build(msa: &WeightedUniqueActiveMsa, k: usize) -> Self {
+    fn build(msa: &WeightedUniqueActiveMsa, k: usize) -> Option<Self> {
         let m_unique = msa.m_unique;
+        if k == 0
+            || k > MAX_POTTS_ACTIVE_COLS
+            || m_unique == 0
+            || m_unique > usize::from(u16::MAX)
+            || msa.unique_rows.len() < m_unique.saturating_mul(k)
+        {
+            return None;
+        }
         let mut col_feat_offsets = Vec::with_capacity(k + 1);
         let mut state_to_class = vec![0u8; k * POTTS_ALPHABET_Q];
         let mut col_classes = Vec::with_capacity(k);
@@ -2690,6 +2814,7 @@ impl PlmFeatureTable {
         col_feat_offsets.push(0);
 
         let mut next_feat = 0usize;
+        let mut max_c_i = 1usize;
         for col in 0..k {
             let mut seen = [false; POTTS_ALPHABET_Q];
             for r in 0..m_unique {
@@ -2719,56 +2844,29 @@ impl PlmFeatureTable {
             } else {
                 obs_n
             };
+            max_c_i = max_c_i.max(usize::from(n_cls));
             col_obs_counts.push(obs_n);
             col_classes.push(n_cls);
             col_feat_offsets.push(next_feat);
         }
 
-        let mut feat_counts = vec![0u32; next_feat];
-        let mut col_targets = vec![0u8; k * m_unique];
-        for r in 0..m_unique {
-            let row = &msa.unique_rows[r * k..(r + 1) * k];
-            for (col, &raw_s) in row.iter().enumerate() {
-                let s = usize::from(raw_s.min(FLAT_MSA_GAP_BYTE));
-                let f = usize::from(state_to_feat[col * POTTS_ALPHABET_Q + s]);
-                feat_counts[f] += 1;
-                col_targets[col * m_unique + r] = state_to_class[col * POTTS_ALPHABET_Q + s];
-            }
-        }
+        let csrs = build_plm_csrs(msa, k, next_feat, &state_to_class, &state_to_feat);
 
-        let mut feat_row_offsets = Vec::with_capacity(next_feat + 1);
-        feat_row_offsets.push(0u32);
-        let mut acc = 0u32;
-        for &cnt in &feat_counts {
-            acc += cnt;
-            feat_row_offsets.push(acc);
-        }
-        let mut write_pos = feat_row_offsets[..next_feat].to_vec();
-        let mut feat_rows = vec![0u32; acc as usize];
-        for r in 0..m_unique {
-            let row = &msa.unique_rows[r * k..(r + 1) * k];
-            for (col, &raw_s) in row.iter().enumerate() {
-                let s = usize::from(raw_s.min(FLAT_MSA_GAP_BYTE));
-                let f = usize::from(state_to_feat[col * POTTS_ALPHABET_Q + s]);
-                let dst = write_pos[f] as usize;
-                feat_rows[dst] = r as u32;
-                write_pos[f] = (dst + 1) as u32;
-            }
-        }
-
-        Self {
+        Some(Self {
             k,
             m_unique,
             total_feats: next_feat,
+            max_padded_width: padded_plm_width(max_c_i),
             col_feat_offsets,
             state_to_class,
             col_classes,
             col_obs_counts,
             col_class_mults,
-            feat_row_offsets,
-            feat_rows,
-            col_targets,
-        }
+            row_feats_plus1: csrs.row_feats_plus1,
+            feat_offsets: csrs.feat_offsets,
+            feat_rows: csrs.feat_rows,
+            row_targets: csrs.row_targets,
+        })
     }
 }
 
@@ -2796,225 +2894,724 @@ struct PlmSiteEvalCtx<'a> {
     ln_mu: [f64; POTTS_ALPHABET_Q],
 }
 
-fn plm_csr_forward_range(
-    table: &PlmFeatureTable,
-    x: &[f64],
-    c_i: usize,
-    feat_range: core::ops::Range<usize>,
-    logits_buf: &mut [f64],
-) {
-    let mut xf = [0.0f64; POTTS_ALPHABET_Q];
-    for f in feat_range {
-        let base = (1 + f) * c_i;
-        xf[..c_i].copy_from_slice(&x[base..base + c_i]);
-        let r0 = table.feat_row_offsets[f] as usize;
-        let r1 = table.feat_row_offsets[f + 1] as usize;
-        for &m_u32 in &table.feat_rows[r0..r1] {
-            let row = &mut logits_buf[(m_u32 as usize) * c_i..((m_u32 as usize) + 1) * c_i];
-            for c in 0..c_i {
-                row[c] += xf[c];
+/// Reusable per-worker mixed-precision flat-1D scratch arena eliminating per-site L-BFGS heap
+/// allocations and keeping forward/backward `SpMM` vectors L1d/L2-resident (`f32` vectors + `f64`
+/// softmax/objective/curvature scalars; `INV-PLMDCA-SIMD-TILE-SCRATCH-2`).
+struct PlmWorkerScratch {
+    x: Vec<f32>,
+    x_next: Vec<f32>,
+    grad: Vec<f32>,
+    g_next: Vec<f32>,
+    dir: Vec<f32>,
+    /// Compact `f32` flat 1D L-BFGS step history (`PLMDCA_LBFGS_HISTORY * dim`).
+    s_hist: Vec<f32>,
+    /// Compact `f32` flat 1D L-BFGS gradient-diff history (`PLMDCA_LBFGS_HISTORY * dim`).
+    y_hist: Vec<f32>,
+    rho_hist: [f64; PLMDCA_LBFGS_HISTORY],
+    /// Cached Barzilai-Borwein initial Hessian scaling `sy / yy` per history slot,
+    /// avoiding 2 full-vector `dot` passes on every L-BFGS direction step.
+    gamma_hist: [f64; PLMDCA_LBFGS_HISTORY],
+    /// L2-resident `f32` softmax residual buffer (`max(m_unique, 1024) * W`, `<= 96 KiB`) shared
+    /// between objective-only Armijo checks and the single post-acceptance feature-outer backward pass.
+    res_buf: Vec<f32>,
+    /// Accumulated local-field data gradient for the current trial (`c_i..W == 0.0`).
+    g_h: [f64; PLM_MAX_PADDED_WIDTH],
+}
+
+impl PlmWorkerScratch {
+    fn new(table: &PlmFeatureTable) -> Self {
+        let feat_slots = (1 + table.total_feats).max(PLM_FAST_FEAT_SLOTS);
+        let x_cap = feat_slots.saturating_mul(table.max_padded_width);
+        let max_dim = (1 + table.total_feats).saturating_mul(table.max_padded_width);
+        let hist_cap = PLMDCA_LBFGS_HISTORY.saturating_mul(max_dim);
+        let res_rows = table.m_unique.max(PLM_FAST_RESIDUAL_ROWS);
+        Self {
+            x: vec![0.0f32; x_cap],
+            x_next: vec![0.0f32; x_cap],
+            grad: vec![0.0f32; max_dim],
+            g_next: vec![0.0f32; max_dim],
+            dir: vec![0.0f32; max_dim],
+            s_hist: vec![0.0f32; hist_cap],
+            y_hist: vec![0.0f32; hist_cap],
+            rho_hist: [0.0f64; PLMDCA_LBFGS_HISTORY],
+            gamma_hist: [1.0f64; PLMDCA_LBFGS_HISTORY],
+            res_buf: vec![0.0f32; res_rows.saturating_mul(table.max_padded_width)],
+            g_h: [0.0f64; PLM_MAX_PADDED_WIDTH],
+        }
+    }
+}
+
+/// Fused 16-wide AVX2 `sum(a * a)` accumulated in `f64` every 256 elements.
+#[inline]
+fn norm_sq_f32(a: &[f32]) -> f64 {
+    let mut total = 0.0f64;
+    let (blocks, tail) = a.as_chunks::<256>();
+    for b in blocks {
+        let mut s0 = [0.0f32; 8];
+        let mut s1 = [0.0f32; 8];
+        for c in b.as_chunks::<16>().0 {
+            for i in 0..8 {
+                s0[i] = c[i].mul_add(c[i], s0[i]);
+                s1[i] = c[8 + i].mul_add(c[8 + i], s1[i]);
+            }
+        }
+        for i in 0..8 {
+            total += f64::from(s0[i]) + f64::from(s1[i]);
+        }
+    }
+    for &v in tail {
+        total += f64::from(v) * f64::from(v);
+    }
+    total
+}
+
+/// Fused 16-wide AVX2 `dir += scale * src_a` and `dot(dir, src_b)` in a single memory pass,
+/// halving L-BFGS two-loop cache traffic while accumulating partial sums in `f64` every 256 elements.
+#[inline]
+fn axpy_and_dot_f32(dir: &mut [f32], src_a: &[f32], scale: f32, src_b: &[f32]) -> f64 {
+    let mut total = 0.0f64;
+    let (d_blocks, d_tail) = dir.as_chunks_mut::<256>();
+    let (a_blocks, a_tail) = src_a.as_chunks::<256>();
+    let (b_blocks, b_tail) = src_b.as_chunks::<256>();
+    for ((db, ab), bb) in d_blocks
+        .iter_mut()
+        .zip(a_blocks.iter())
+        .zip(b_blocks.iter())
+    {
+        let mut s0 = [0.0f32; 8];
+        let mut s1 = [0.0f32; 8];
+        let d16 = db.as_chunks_mut::<16>().0;
+        let a16 = ab.as_chunks::<16>().0;
+        let b16 = bb.as_chunks::<16>().0;
+        for ((dc, ac), bc) in d16.iter_mut().zip(a16.iter()).zip(b16.iter()) {
+            for i in 0..8 {
+                let v0 = scale.mul_add(ac[i], dc[i]);
+                let v1 = scale.mul_add(ac[8 + i], dc[8 + i]);
+                dc[i] = v0;
+                dc[8 + i] = v1;
+                s0[i] = v0.mul_add(bc[i], s0[i]);
+                s1[i] = v1.mul_add(bc[8 + i], s1[i]);
+            }
+        }
+        for i in 0..8 {
+            total += f64::from(s0[i]) + f64::from(s1[i]);
+        }
+    }
+    for ((dv, &av), &bv) in d_tail.iter_mut().zip(a_tail.iter()).zip(b_tail.iter()) {
+        let v = scale.mul_add(av, *dv);
+        *dv = v;
+        total += f64::from(v) * f64::from(bv);
+    }
+    total
+}
+
+/// Fused 16-wide AVX2 `dir *= scale` and `dot(dir, src_b)` in a single memory pass.
+#[inline]
+fn scale_and_dot_f32(dir: &mut [f32], scale: f32, src_b: &[f32]) -> f64 {
+    let mut total = 0.0f64;
+    let (d_blocks, d_tail) = dir.as_chunks_mut::<256>();
+    let (b_blocks, b_tail) = src_b.as_chunks::<256>();
+    for (db, bb) in d_blocks.iter_mut().zip(b_blocks.iter()) {
+        let mut s0 = [0.0f32; 8];
+        let mut s1 = [0.0f32; 8];
+        let d16 = db.as_chunks_mut::<16>().0;
+        let b16 = bb.as_chunks::<16>().0;
+        for (dc, bc) in d16.iter_mut().zip(b16.iter()) {
+            for i in 0..8 {
+                let v0 = dc[i] * scale;
+                let v1 = dc[8 + i] * scale;
+                dc[i] = v0;
+                dc[8 + i] = v1;
+                s0[i] = v0.mul_add(bc[i], s0[i]);
+                s1[i] = v1.mul_add(bc[8 + i], s1[i]);
+            }
+        }
+        for i in 0..8 {
+            total += f64::from(s0[i]) + f64::from(s1[i]);
+        }
+    }
+    for (dv, &bv) in d_tail.iter_mut().zip(b_tail.iter()) {
+        let v = *dv * scale;
+        *dv = v;
+        total += f64::from(v) * f64::from(bv);
+    }
+    total
+}
+
+/// Fused 16-wide AVX2 `dir = -grad` and `dot(dir, src_b)` in a single memory pass.
+#[inline]
+fn neg_copy_and_dot_f32(dir: &mut [f32], grad: &[f32], src_b: &[f32]) -> f64 {
+    let mut total = 0.0f64;
+    let (d_blocks, d_tail) = dir.as_chunks_mut::<256>();
+    let (g_blocks, g_tail) = grad.as_chunks::<256>();
+    let (b_blocks, b_tail) = src_b.as_chunks::<256>();
+    for ((db, gb), bb) in d_blocks
+        .iter_mut()
+        .zip(g_blocks.iter())
+        .zip(b_blocks.iter())
+    {
+        let mut s0 = [0.0f32; 8];
+        let mut s1 = [0.0f32; 8];
+        let d16 = db.as_chunks_mut::<16>().0;
+        let g16 = gb.as_chunks::<16>().0;
+        let b16 = bb.as_chunks::<16>().0;
+        for ((dc, gc), bc) in d16.iter_mut().zip(g16.iter()).zip(b16.iter()) {
+            for i in 0..8 {
+                let v0 = -gc[i];
+                let v1 = -gc[8 + i];
+                dc[i] = v0;
+                dc[8 + i] = v1;
+                s0[i] = v0.mul_add(bc[i], s0[i]);
+                s1[i] = v1.mul_add(bc[8 + i], s1[i]);
+            }
+        }
+        for i in 0..8 {
+            total += f64::from(s0[i]) + f64::from(s1[i]);
+        }
+    }
+    for ((dv, &gv), &bv) in d_tail.iter_mut().zip(g_tail.iter()).zip(b_tail.iter()) {
+        let v = -gv;
+        *dv = v;
+        total += f64::from(v) * f64::from(bv);
+    }
+    total
+}
+
+/// Fused 16-wide AVX2 `dst = x + step * dir` and `sum(dst * dst)` in a single memory pass.
+#[inline]
+fn trial_step_and_norm_sq_f32(dst: &mut [f32], x: &[f32], dir: &[f32], step: f32) -> f64 {
+    let mut total = 0.0f64;
+    let (o_blocks, o_tail) = dst.as_chunks_mut::<256>();
+    let (x_blocks, x_tail) = x.as_chunks::<256>();
+    let (d_blocks, d_tail) = dir.as_chunks::<256>();
+    for ((ob, xb), db) in o_blocks
+        .iter_mut()
+        .zip(x_blocks.iter())
+        .zip(d_blocks.iter())
+    {
+        let mut s0 = [0.0f32; 8];
+        let mut s1 = [0.0f32; 8];
+        let o16 = ob.as_chunks_mut::<16>().0;
+        let x16 = xb.as_chunks::<16>().0;
+        let d16 = db.as_chunks::<16>().0;
+        for ((oc, xc), dc) in o16.iter_mut().zip(x16.iter()).zip(d16.iter()) {
+            for i in 0..8 {
+                let v0 = step.mul_add(dc[i], xc[i]);
+                let v1 = step.mul_add(dc[8 + i], xc[8 + i]);
+                oc[i] = v0;
+                oc[8 + i] = v1;
+                s0[i] = v0.mul_add(v0, s0[i]);
+                s1[i] = v1.mul_add(v1, s1[i]);
+            }
+        }
+        for i in 0..8 {
+            total += f64::from(s0[i]) + f64::from(s1[i]);
+        }
+    }
+    for ((ov, &xv), &dv) in o_tail.iter_mut().zip(x_tail.iter()).zip(d_tail.iter()) {
+        let v = step.mul_add(dv, xv);
+        *ov = v;
+        total += f64::from(v) * f64::from(v);
+    }
+    total
+}
+
+/// Active-site L-BFGS curvature ring-buffer indices backed by flat 1D `f32` `PlmWorkerScratch` slabs
+/// with exact `f64` curvature scalars and fused `axpy+dot` passes.
+struct FlatLbfgsRing {
+    dim: usize,
+    len: usize,
+    head: usize,
+}
+
+impl FlatLbfgsRing {
+    #[inline]
+    const fn new(dim: usize) -> Self {
+        Self {
+            dim,
+            len: 0,
+            head: 0,
+        }
+    }
+
+    #[inline]
+    const fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    /// Computes L-BFGS descent direction `dir[..dim]` AND returns `dg = dot(dir, grad)` directly
+    /// using fused `axpy + dot` passes and cached `gamma_hist` (`~50%` fewer memory passes).
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "L-BFGS vector axpy updates use AVX2 f32 while alpha/beta/gamma/rho/dg scalars accumulate in f64"
+    )]
+    fn compute_direction_and_dg(
+        &self,
+        grad: &[f32],
+        scratch_s: &[f32],
+        scratch_y: &[f32],
+        rho_hist: &[f64; PLMDCA_LBFGS_HISTORY],
+        gamma_hist: &[f64; PLMDCA_LBFGS_HISTORY],
+        dir: &mut [f32],
+    ) -> f64 {
+        let dim = self.dim;
+        if self.len == 0 {
+            return neg_copy_and_dot_f32(&mut dir[..dim], &grad[..dim], &grad[..dim]);
+        }
+
+        let mut alpha_buf = [0.0f64; PLMDCA_LBFGS_HISTORY];
+        let newest = (self.head + PLMDCA_LBFGS_HISTORY - 1) % PLMDCA_LBFGS_HISTORY;
+        let mut s_dot_dir = neg_copy_and_dot_f32(
+            &mut dir[..dim],
+            &grad[..dim],
+            &scratch_s[newest * dim..(newest + 1) * dim],
+        );
+
+        for (back, alpha_slot) in alpha_buf.iter_mut().enumerate().take(self.len) {
+            let slot = (self.head + PLMDCA_LBFGS_HISTORY - 1 - back) % PLMDCA_LBFGS_HISTORY;
+            let a = rho_hist[slot] * s_dot_dir;
+            *alpha_slot = a;
+            let neg_a = (-a) as f32;
+            let y_vec = &scratch_y[slot * dim..(slot + 1) * dim];
+            if back + 1 < self.len {
+                let next_slot =
+                    (self.head + PLMDCA_LBFGS_HISTORY - 2 - back) % PLMDCA_LBFGS_HISTORY;
+                let s_next = &scratch_s[next_slot * dim..(next_slot + 1) * dim];
+                s_dot_dir = axpy_and_dot_f32(&mut dir[..dim], y_vec, neg_a, s_next);
+            } else {
+                for (d, &yv) in dir[..dim].iter_mut().zip(y_vec.iter()) {
+                    *d = neg_a.mul_add(yv, *d);
+                }
+            }
+        }
+
+        let gamma = gamma_hist[newest] as f32;
+        let oldest = (self.head + PLMDCA_LBFGS_HISTORY - self.len) % PLMDCA_LBFGS_HISTORY;
+        let mut y_dot_dir = scale_and_dot_f32(
+            &mut dir[..dim],
+            gamma,
+            &scratch_y[oldest * dim..(oldest + 1) * dim],
+        );
+
+        let mut dg = 0.0f64;
+        for fwd in (0..self.len).rev() {
+            let slot = (self.head + PLMDCA_LBFGS_HISTORY - 1 - fwd) % PLMDCA_LBFGS_HISTORY;
+            let beta = rho_hist[slot] * y_dot_dir;
+            let coeff = (alpha_buf[fwd] - beta) as f32;
+            let s_vec = &scratch_s[slot * dim..(slot + 1) * dim];
+            if fwd > 0 {
+                let next_slot = (self.head + PLMDCA_LBFGS_HISTORY - fwd) % PLMDCA_LBFGS_HISTORY;
+                let y_next = &scratch_y[next_slot * dim..(next_slot + 1) * dim];
+                y_dot_dir = axpy_and_dot_f32(&mut dir[..dim], s_vec, coeff, y_next);
+            } else {
+                dg = axpy_and_dot_f32(&mut dir[..dim], s_vec, coeff, &grad[..dim]);
+            }
+        }
+        dg
+    }
+
+    fn push_pair(
+        &mut self,
+        x: &[f32],
+        x_next: &[f32],
+        grad: &[f32],
+        g_next: &[f32],
+        scratch: &mut PlmWorkerScratch,
+    ) {
+        let dim = self.dim;
+        let slot = self.head;
+        let s_vec = &mut scratch.s_hist[slot * dim..(slot + 1) * dim];
+        let y_vec = &mut scratch.y_hist[slot * dim..(slot + 1) * dim];
+        let mut sy = 0.0f64;
+        let mut ss = 0.0f64;
+        let mut yy = 0.0f64;
+
+        let (sb_all, s_tail) = s_vec.as_chunks_mut::<256>();
+        let (yb_all, y_tail) = y_vec.as_chunks_mut::<256>();
+        let (xb_all, x_tail) = x.as_chunks::<256>();
+        let (xnb_all, xn_tail) = x_next.as_chunks::<256>();
+        let (gb_all, g_tail) = grad.as_chunks::<256>();
+        let (gnb_all, gn_tail) = g_next.as_chunks::<256>();
+
+        for (((((sb, yb), xb), xnb), gb), gnb) in sb_all
+            .iter_mut()
+            .zip(yb_all.iter_mut())
+            .zip(xb_all.iter())
+            .zip(xnb_all.iter())
+            .zip(gb_all.iter())
+            .zip(gnb_all.iter())
+        {
+            let mut b_sy = [0.0f32; 8];
+            let mut b_ss = [0.0f32; 8];
+            let mut b_yy = [0.0f32; 8];
+            let s8 = sb.as_chunks_mut::<8>().0;
+            let y8 = yb.as_chunks_mut::<8>().0;
+            let x8 = xb.as_chunks::<8>().0;
+            let xn8 = xnb.as_chunks::<8>().0;
+            let g8 = gb.as_chunks::<8>().0;
+            let gn8 = gnb.as_chunks::<8>().0;
+            for (((((sc, yc), xc), xnc), gc), gnc) in s8
+                .iter_mut()
+                .zip(y8.iter_mut())
+                .zip(x8.iter())
+                .zip(xn8.iter())
+                .zip(g8.iter())
+                .zip(gn8.iter())
+            {
+                for i in 0..8 {
+                    let ds = xnc[i] - xc[i];
+                    let dy = gnc[i] - gc[i];
+                    sc[i] = ds;
+                    yc[i] = dy;
+                    b_sy[i] = ds.mul_add(dy, b_sy[i]);
+                    b_ss[i] = ds.mul_add(ds, b_ss[i]);
+                    b_yy[i] = dy.mul_add(dy, b_yy[i]);
+                }
+            }
+            for i in 0..8 {
+                sy += f64::from(b_sy[i]);
+                ss += f64::from(b_ss[i]);
+                yy += f64::from(b_yy[i]);
+            }
+        }
+        for i in 0..s_tail.len() {
+            let ds = xn_tail[i] - x_tail[i];
+            let dy = gn_tail[i] - g_tail[i];
+            s_tail[i] = ds;
+            y_tail[i] = dy;
+            let ds64 = f64::from(ds);
+            let dy64 = f64::from(dy);
+            sy += ds64 * dy64;
+            ss += ds64 * ds64;
+            yy += dy64 * dy64;
+        }
+
+        let curv_floor = 1e-12 * ss.sqrt() * yy.sqrt();
+        if sy.is_finite() && sy > curv_floor {
+            scratch.rho_hist[slot] = 1.0 / sy;
+            scratch.gamma_hist[slot] = if yy > 1e-24 { sy / yy } else { 1.0 };
+            self.head = (self.head + 1) % PLMDCA_LBFGS_HISTORY;
+            if self.len < PLMDCA_LBFGS_HISTORY {
+                self.len += 1;
             }
         }
     }
 }
 
-fn plm_csr_backward_range(
-    table: &PlmFeatureTable,
-    x: &[f64],
-    res_buf: &[f64],
-    c_i: usize,
-    lambda_j: f64,
-    feat_range: core::ops::Range<usize>,
-    grad: &mut [f64],
-) -> f64 {
-    let two_lj = 2.0 * lambda_j;
-    let mut reg_obj = 0.0f64;
-    let mut acc = [0.0f64; POTTS_ALPHABET_Q];
-    for f in feat_range {
-        acc[..c_i].fill(0.0);
-        let r0 = table.feat_row_offsets[f] as usize;
-        let r1 = table.feat_row_offsets[f + 1] as usize;
-        for &m_u32 in &table.feat_rows[r0..r1] {
-            let row = &res_buf[(m_u32 as usize) * c_i..((m_u32 as usize) + 1) * c_i];
-            for c in 0..c_i {
-                acc[c] += row[c];
-            }
-        }
-        let base = (1 + f) * c_i;
-        let x_slice = &x[base..base + c_i];
-        let g_slice = &mut grad[base..base + c_i];
-        for c in 0..c_i {
-            let xv = x_slice[c];
-            reg_obj += lambda_j * xv * xv;
-            g_slice[c] = acc[c] + two_lj * xv;
-        }
-    }
-    reg_obj
-}
-
-/// Evaluates exact weighted softmax negative log-pseudolikelihood + `L2` regularization and exact
-/// analytical gradient in Euclidean isometric coordinates (`x_c = sqrt(mu_c) * theta_c`),
-/// using feature-major CSR passes so `x_f` and `g_f` remain register-resident.
-fn eval_plm_site_obj_grad(
+/// Computes exact `f64` softmax negative log-pseudolikelihood contribution + `f32` residual row
+/// from register-resident `logit_row: &[f32; W]` (`0` intermediate logit-slab memory traffic).
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Softmax residuals feed L2-resident f32 backward SpMM while objective & g_h accumulate in exact f64"
+)]
+fn plm_row_softmax_and_residual<const W: usize>(
     ctx: &PlmSiteEvalCtx<'_>,
-    x: &[f64],
-    grad: &mut [f64],
-    logits_buf: &mut [f64],
+    m: usize,
+    target_c: usize,
+    logit_row: &[f32; W],
+    res_row: &mut [f32; W],
+    g_h: &mut [f64; PLM_MAX_PADDED_WIDTH],
 ) -> Option<f64> {
     let c_i = ctx.c_i;
-    let m_unique = ctx.table.m_unique;
-    let x_h = &x[..c_i];
-    for row in logits_buf.chunks_exact_mut(c_i).take(m_unique) {
-        row.copy_from_slice(x_h);
-    }
-
-    plm_csr_forward_range(ctx.table, x, c_i, 0..ctx.f_start, logits_buf);
-    plm_csr_forward_range(
-        ctx.table,
-        x,
-        c_i,
-        ctx.f_end..ctx.table.total_feats,
-        logits_buf,
-    );
-
-    let targets = &ctx.table.col_targets[ctx.site * m_unique..(ctx.site + 1) * m_unique];
-    let mut obj = 0.0f64;
-    let mut g_h = [0.0f64; POTTS_ALPHABET_Q];
+    let w_m = ctx.raw_weights[m];
     let mut scaled_s = [0.0f64; POTTS_ALPHABET_Q];
 
-    for m in 0..m_unique {
-        let w_m = ctx.raw_weights[m];
-        let target_c = usize::from(targets[m]);
-        let row = &mut logits_buf[m * c_i..(m + 1) * c_i];
-
-        let mut max_s = f64::NEG_INFINITY;
-        for c in 0..c_i {
-            let z_c = row[c] * ctx.inv_sqrt_mu[c];
-            row[c] = z_c;
-            let s_c = z_c + ctx.ln_mu[c];
-            scaled_s[c] = s_c;
-            if s_c > max_s {
-                max_s = s_c;
-            }
-        }
-        if !max_s.is_finite() {
-            return None;
-        }
-        let mut sum_exp = 0.0f64;
-        for slot in scaled_s.iter_mut().take(c_i) {
-            let e = (*slot - max_s).exp();
-            *slot = e;
-            sum_exp += e;
-        }
-        if !sum_exp.is_finite() || sum_exp <= 0.0 {
-            return None;
-        }
-        let log_z = max_s + sum_exp.ln();
-        let inv_z = 1.0 / sum_exp;
-        obj += w_m * (log_z - row[target_c]);
-
-        for c in 0..c_i {
-            let prob_c = scaled_s[c] * inv_z;
-            let diff = if c == target_c { prob_c - 1.0 } else { prob_c };
-            let r_c = w_m * diff * ctx.inv_sqrt_mu[c];
-            row[c] = r_c;
-            g_h[c] += r_c;
-        }
-    }
-
-    let two_lh = 2.0 * ctx.lambda_h;
+    let mut max_s = f64::NEG_INFINITY;
     for c in 0..c_i {
-        let xv = x_h[c];
-        obj += ctx.lambda_h * xv * xv;
-        grad[c] = g_h[c] + two_lh * xv;
+        let s_c = f64::from(logit_row[c]).mul_add(ctx.inv_sqrt_mu[c], ctx.ln_mu[c]);
+        scaled_s[c] = s_c;
+        if s_c > max_s {
+            max_s = s_c;
+        }
     }
-    grad[(1 + ctx.f_start) * c_i..(1 + ctx.f_end) * c_i].fill(0.0);
-    obj += plm_csr_backward_range(
-        ctx.table,
-        x,
-        logits_buf,
-        c_i,
-        ctx.lambda_j,
-        0..ctx.f_start,
-        grad,
-    );
-    obj += plm_csr_backward_range(
-        ctx.table,
-        x,
-        logits_buf,
-        c_i,
-        ctx.lambda_j,
-        ctx.f_end..ctx.table.total_feats,
-        grad,
-    );
+    if !max_s.is_finite() {
+        return None;
+    }
+    let z_target = scaled_s[target_c] - ctx.ln_mu[target_c];
+
+    let mut sum_exp = 0.0f64;
+    for slot in scaled_s.iter_mut().take(c_i) {
+        let e = (*slot - max_s).exp();
+        *slot = e;
+        sum_exp += e;
+    }
+    if !sum_exp.is_finite() || sum_exp <= 0.0 {
+        return None;
+    }
+    let log_z = max_s + sum_exp.ln();
+    let w_over_z = w_m / sum_exp;
+    let row_obj = w_m * (log_z - z_target);
+
+    for c in 0..c_i {
+        let r_c = scaled_s[c] * w_over_z * ctx.inv_sqrt_mu[c];
+        res_row[c] = r_c as f32;
+        g_h[c] += r_c;
+    }
+    let target_sub = w_m * ctx.inv_sqrt_mu[target_c];
+    let r_target = scaled_s[target_c].mul_add(w_over_z, -w_m) * ctx.inv_sqrt_mu[target_c];
+    res_row[target_c] = r_target as f32;
+    g_h[target_c] -= target_sub;
+    for slot in &mut res_row[c_i..W] {
+        *slot = 0.0;
+    }
+    Some(row_obj)
+}
+
+/// Register-resident zero-store 2-row-paired AVX2 forward pass + `f64` softmax & `L2` objective
+/// (`x_8192` fast path eliminates per-posting bounds checks under `unsafe_code = "deny"`,
+/// interleaves `acc0`/`acc1` to break the 3-cycle `vaddps` latency chain, and reuses L1d lines
+/// across adjacent lexicographically-sorted rows; `INV-PLMDCA-SIMD-TILE-SCRATCH-2`).
+fn eval_plm_site_obj_and_residuals<const W: usize>(
+    ctx: &PlmSiteEvalCtx<'_>,
+    x: &[f32],
+    reg_penalty: f64,
+    res_buf: &mut [f32],
+    g_h: &mut [f64; PLM_MAX_PADDED_WIDTH],
+) -> Option<f64> {
+    let k = ctx.table.k;
+    let site = ctx.site;
+    let m_unique = ctx.table.m_unique;
+    let total_feats = ctx.table.total_feats;
+    let x_chunks = x.as_chunks::<W>().0;
+    let x_h = x_chunks[0];
+    let res_chunks = res_buf.as_chunks_mut::<W>().0;
+    g_h[..W].fill(0.0);
+
+    let mut obj = reg_penalty;
+    if total_feats < PLM_FAST_FEAT_SLOTS
+        && let Ok(x_8192) =
+            <&[[f32; W]; PLM_FAST_FEAT_SLOTS]>::try_from(&x_chunks[..PLM_FAST_FEAT_SLOTS])
+    {
+        let (res_pairs, res_rem) = res_chunks[..m_unique].as_chunks_mut::<2>();
+        for (pair_idx, [res_row0, res_row1]) in res_pairs.iter_mut().enumerate() {
+            let m0 = pair_idx * 2;
+            let m1 = m0 + 1;
+            let r_base0 = m0 * k;
+            let r_base1 = m1 * k;
+            let rf0 = &ctx.table.row_feats_plus1[r_base0..r_base0 + k];
+            let rf1 = &ctx.table.row_feats_plus1[r_base1..r_base1 + k];
+            let mut acc0 = x_h;
+            let mut acc1 = x_h;
+            for (&f0, &f1) in rf0[..site].iter().zip(rf1[..site].iter()) {
+                let xf0 = &x_8192[usize::from(f0) & (PLM_FAST_FEAT_SLOTS - 1)];
+                let xf1 = &x_8192[usize::from(f1) & (PLM_FAST_FEAT_SLOTS - 1)];
+                for c in 0..W {
+                    acc0[c] += xf0[c];
+                }
+                for c in 0..W {
+                    acc1[c] += xf1[c];
+                }
+            }
+            for (&f0, &f1) in rf0[site + 1..].iter().zip(rf1[site + 1..].iter()) {
+                let xf0 = &x_8192[usize::from(f0) & (PLM_FAST_FEAT_SLOTS - 1)];
+                let xf1 = &x_8192[usize::from(f1) & (PLM_FAST_FEAT_SLOTS - 1)];
+                for c in 0..W {
+                    acc0[c] += xf0[c];
+                }
+                for c in 0..W {
+                    acc1[c] += xf1[c];
+                }
+            }
+            let tc0 = usize::from(ctx.table.row_targets[r_base0 + site]);
+            let tc1 = usize::from(ctx.table.row_targets[r_base1 + site]);
+            obj += plm_row_softmax_and_residual::<W>(ctx, m0, tc0, &acc0, res_row0, g_h)?;
+            obj += plm_row_softmax_and_residual::<W>(ctx, m1, tc1, &acc1, res_row1, g_h)?;
+        }
+        if let Some(res_last) = res_rem.first_mut() {
+            let m = m_unique - 1;
+            let r_base = m * k;
+            let r_feats = &ctx.table.row_feats_plus1[r_base..r_base + k];
+            let mut acc = x_h;
+            for &f1 in &r_feats[..site] {
+                let xf = &x_8192[usize::from(f1) & (PLM_FAST_FEAT_SLOTS - 1)];
+                for c in 0..W {
+                    acc[c] += xf[c];
+                }
+            }
+            for &f1 in &r_feats[site + 1..] {
+                let xf = &x_8192[usize::from(f1) & (PLM_FAST_FEAT_SLOTS - 1)];
+                for c in 0..W {
+                    acc[c] += xf[c];
+                }
+            }
+            let tc = usize::from(ctx.table.row_targets[r_base + site]);
+            obj += plm_row_softmax_and_residual::<W>(ctx, m, tc, &acc, res_last, g_h)?;
+        }
+    } else {
+        for (m, res_row) in res_chunks.iter_mut().enumerate().take(m_unique) {
+            let r_base = m * k;
+            let r_feats = &ctx.table.row_feats_plus1[r_base..r_base + k];
+            let mut acc = x_h;
+            for &f1 in &r_feats[..site] {
+                let xf = &x_chunks[usize::from(f1)];
+                for c in 0..W {
+                    acc[c] += xf[c];
+                }
+            }
+            for &f1 in &r_feats[site + 1..] {
+                let xf = &x_chunks[usize::from(f1)];
+                for c in 0..W {
+                    acc[c] += xf[c];
+                }
+            }
+            let target_c = usize::from(ctx.table.row_targets[r_base + site]);
+            obj += plm_row_softmax_and_residual::<W>(ctx, m, target_c, &acc, res_row, g_h)?;
+        }
+    }
 
     obj.is_finite().then_some(obj)
 }
 
-/// Nocedal (1980) two-loop recursion computing the L-BFGS quasi-Newton search direction `dir`.
-fn lbfgs_two_loop_direction(
-    grad: &[f64],
-    s_hist: &[Vec<f64>],
-    y_hist: &[Vec<f64>],
-    rho_hist: &[f64],
-    hist_len: usize,
-    hist_head: usize,
-    dir: &mut [f64],
+/// Zero-bounds-check L2-resident feature-outer backward pass (`m_unique <= 1024`), writing
+/// each `grad_chunks[1 + f]` once in pure 256-bit AVX2 `f32` (`3` `%ymm` registers, zero stack
+/// spills and zero scalar lane shuffles for `W = 24`).
+#[inline]
+fn plm_backward_range_1024<const W: usize>(
+    table: &PlmFeatureTable,
+    res_1024: &[[f32; W]; PLM_FAST_RESIDUAL_ROWS],
+    x_chunks: &[[f32; W]],
+    two_lj: f32,
+    feat_range: core::ops::Range<usize>,
+    grad_chunks: &mut [[f32; W]],
 ) {
-    let dim = grad.len();
-    for (d, &g) in dir.iter_mut().zip(grad.iter()) {
-        *d = -g;
-    }
-    if hist_len == 0 {
-        return;
-    }
-
-    let mut alpha_buf = [0.0f64; PLMDCA_LBFGS_HISTORY];
-    for (back, alpha_slot) in alpha_buf.iter_mut().enumerate().take(hist_len) {
-        let slot = (hist_head + PLMDCA_LBFGS_HISTORY - 1 - back) % PLMDCA_LBFGS_HISTORY;
-        let a = rho_hist[slot] * dot_f64(&s_hist[slot], dir);
-        *alpha_slot = a;
-        let y_vec = &y_hist[slot];
-        for i in 0..dim {
-            dir[i] -= a * y_vec[i];
+    for f in feat_range {
+        let r0 = table.feat_offsets[f] as usize;
+        let r1 = table.feat_offsets[f + 1] as usize;
+        let mut acc = [0.0f32; W];
+        for &r_u16 in &table.feat_rows[r0..r1] {
+            let row = &res_1024[usize::from(r_u16) & (PLM_FAST_RESIDUAL_ROWS - 1)];
+            for c in 0..W {
+                acc[c] += row[c];
+            }
         }
-    }
-
-    let newest = (hist_head + PLMDCA_LBFGS_HISTORY - 1) % PLMDCA_LBFGS_HISTORY;
-    let yy = dot_f64(&y_hist[newest], &y_hist[newest]);
-    let sy = dot_f64(&s_hist[newest], &y_hist[newest]);
-    if yy > 1e-24 && sy > 0.0 {
-        let gamma = sy / yy;
-        for d in dir.iter_mut() {
-            *d *= gamma;
-        }
-    }
-
-    for fwd in (0..hist_len).rev() {
-        let slot = (hist_head + PLMDCA_LBFGS_HISTORY - 1 - fwd) % PLMDCA_LBFGS_HISTORY;
-        let beta = rho_hist[slot] * dot_f64(&y_hist[slot], dir);
-        let coeff = alpha_buf[fwd] - beta;
-        let s_vec = &s_hist[slot];
-        for i in 0..dim {
-            dir[i] += coeff * s_vec[i];
+        let xv = &x_chunks[1 + f];
+        let gv = &mut grad_chunks[1 + f];
+        for c in 0..W {
+            gv[c] = two_lj * xv[c] + acc[c];
         }
     }
 }
 
+/// General feature-outer backward accumulation fallback when `m_unique > 1024`.
+#[inline]
+fn plm_backward_range_general<const W: usize>(
+    table: &PlmFeatureTable,
+    res_chunks: &[[f32; W]],
+    x_chunks: &[[f32; W]],
+    two_lj: f32,
+    feat_range: core::ops::Range<usize>,
+    grad_chunks: &mut [[f32; W]],
+) {
+    for f in feat_range {
+        let r0 = table.feat_offsets[f] as usize;
+        let r1 = table.feat_offsets[f + 1] as usize;
+        let mut acc = [0.0f32; W];
+        for &r_u16 in &table.feat_rows[r0..r1] {
+            let row = &res_chunks[usize::from(r_u16)];
+            for c in 0..W {
+                acc[c] += row[c];
+            }
+        }
+        let xv = &x_chunks[1 + f];
+        let gv = &mut grad_chunks[1 + f];
+        for c in 0..W {
+            gv[c] = two_lj * xv[c] + acc[c];
+        }
+    }
+}
+
+/// Computes the analytical gradient from L2-resident cached `f32` residuals in `res_buf`
+/// using single-write feature-outer `SpMM` and returns `||grad||^2` in `f64`
+/// (`INV-PLMDCA-SIMD-TILE-SCRATCH-2`).
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Gradient components are stored in AVX2 f32 while local-field g_h accumulates in f64"
+)]
+fn plm_site_backward_from_residuals<const W: usize>(
+    ctx: &PlmSiteEvalCtx<'_>,
+    x: &[f32],
+    res_buf: &[f32],
+    g_h: &[f64; PLM_MAX_PADDED_WIDTH],
+    grad: &mut [f32],
+) -> f64 {
+    let total_feats = ctx.table.total_feats;
+    let two_lh = 2.0 * ctx.lambda_h;
+    let two_lj = (2.0 * ctx.lambda_j) as f32;
+    let x_chunks = x.as_chunks::<W>().0;
+    let grad_chunks = grad.as_chunks_mut::<W>().0;
+
+    for c in 0..ctx.c_i {
+        grad_chunks[0][c] = (g_h[c] + two_lh * f64::from(x_chunks[0][c])) as f32;
+    }
+    for slot in &mut grad_chunks[0][ctx.c_i..W] {
+        *slot = 0.0;
+    }
+    for gv in &mut grad_chunks[(1 + ctx.f_start)..=ctx.f_end] {
+        *gv = [0.0f32; W];
+    }
+
+    let res_chunks = res_buf.as_chunks::<W>().0;
+    if ctx.table.m_unique <= PLM_FAST_RESIDUAL_ROWS
+        && let Ok(res_1024) =
+            <&[[f32; W]; PLM_FAST_RESIDUAL_ROWS]>::try_from(&res_chunks[..PLM_FAST_RESIDUAL_ROWS])
+    {
+        plm_backward_range_1024::<W>(
+            ctx.table,
+            res_1024,
+            x_chunks,
+            two_lj,
+            0..ctx.f_start,
+            grad_chunks,
+        );
+        plm_backward_range_1024::<W>(
+            ctx.table,
+            res_1024,
+            x_chunks,
+            two_lj,
+            ctx.f_end..total_feats,
+            grad_chunks,
+        );
+    } else {
+        plm_backward_range_general::<W>(
+            ctx.table,
+            res_chunks,
+            x_chunks,
+            two_lj,
+            0..ctx.f_start,
+            grad_chunks,
+        );
+        plm_backward_range_general::<W>(
+            ctx.table,
+            res_chunks,
+            x_chunks,
+            two_lj,
+            ctx.f_end..total_feats,
+            grad_chunks,
+        );
+    }
+    norm_sq_f32(grad)
+}
+
 /// Initializes local fields `x[0..c_i]` at the regularized 21-state empirical log-frequencies
-/// (centered to zero sum) to warm-start L-BFGS near the independent-site optimum.
+/// (centered to zero sum, tail lanes `c_i..W` strictly `0.0`) and returns `||h||^2`.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Warm-start local fields are computed in exact f64 and stored into AVX2 f32 parameter vector"
+)]
 fn init_plm_site_fields(
     table: &PlmFeatureTable,
     raw_weights: &[f64],
     site: usize,
     c_i: usize,
-    x: &mut [f64],
-) {
+    x: &mut [f32],
+) -> f64 {
+    let k = table.k;
     let mut cls_w = [0.0f64; POTTS_ALPHABET_Q];
     let mut total_w = 0.0f64;
-    let targets = &table.col_targets[site * table.m_unique..(site + 1) * table.m_unique];
-    for (&w_m, &tc) in raw_weights.iter().zip(targets.iter()) {
-        cls_w[usize::from(tc)] += w_m;
+    for (m, &w_m) in raw_weights.iter().enumerate().take(table.m_unique) {
+        let tc = usize::from(table.row_targets[m * k + site]);
+        cls_w[tc] += w_m;
         total_w += w_m;
     }
     let pseudo = 1e-3 * total_w.max(1.0) / (POTTS_ALPHABET_Q as f64);
@@ -3028,116 +3625,227 @@ fn init_plm_site_fields(
         mean_21 += mu * lf;
     }
     mean_21 /= POTTS_ALPHABET_Q as f64;
+    let mut h_sq = 0.0f64;
     for c in 0..c_i {
         let mu = f64::from(table.col_class_mults[site][c]);
-        x[c] = (log_f[c] - mean_21) * mu.sqrt();
+        let v = ((log_f[c] - mean_21) * mu.sqrt()) as f32;
+        x[c] = v;
+        h_sq += f64::from(v) * f64::from(v);
     }
+    h_sq
 }
 
-/// Bundled current-point state for one Armijo backtracking line-search trial.
+/// Bundled current-point state for one objective-only Armijo backtracking line search.
 struct PlmLineSearchInput<'a> {
-    x: &'a [f64],
-    dir: &'a [f64],
+    x: &'a [f32],
+    dir: &'a [f32],
     obj: f64,
     dg: f64,
     initial_step: f64,
 }
 
-/// Performs one Armijo backtracking line-search trial loop along descent direction `dir`,
-/// writing the accepted `(x_next, g_next)` and returning `Some(next_obj)`.
-fn plm_armijo_line_search(
+/// Performs one objective-only Armijo backtracking line search along descent direction `dir`,
+/// running zero backward passes on rejected steps and returning `(next_obj, next_g_norm_sq)`
+/// directly from cached `res_buf` residuals on the accepted step (`INV-PLMDCA-SIMD-TILE-SCRATCH-2`).
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Armijo trial step updates AVX2 f32 parameter vector while objective and Armijo test stay in f64"
+)]
+fn plm_armijo_line_search<const W: usize>(
     ctx: &PlmSiteEvalCtx<'_>,
     input: &PlmLineSearchInput<'_>,
-    x_next: &mut [f64],
-    g_next: &mut [f64],
-    logits_buf: &mut [f64],
-) -> Option<f64> {
+    scratch: &mut PlmWorkerScratch,
+    dim: usize,
+) -> Option<(f64, f64)> {
     let mut step = input.initial_step;
     for _trial in 0..12 {
-        for ((dst, &xv), &dv) in x_next.iter_mut().zip(input.x.iter()).zip(input.dir.iter()) {
-            *dst = xv + step * dv;
+        let step_f32 = step as f32;
+        let mut h_sq = 0.0f64;
+        for c in 0..W {
+            let v = step_f32.mul_add(input.dir[c], input.x[c]);
+            scratch.x_next[c] = v;
+            h_sq += f64::from(v) * f64::from(v);
         }
-        if let Some(cand_obj) = eval_plm_site_obj_grad(ctx, x_next, g_next, logits_buf)
-            && cand_obj <= input.obj + 1e-4 * step * input.dg
+        let j_sq = trial_step_and_norm_sq_f32(
+            &mut scratch.x_next[W..dim],
+            &input.x[W..dim],
+            &input.dir[W..dim],
+            step_f32,
+        );
+        let reg_penalty = ctx.lambda_h * h_sq + ctx.lambda_j * j_sq;
+        if let Some(cand_obj) = eval_plm_site_obj_and_residuals::<W>(
+            ctx,
+            &scratch.x_next,
+            reg_penalty,
+            &mut scratch.res_buf,
+            &mut scratch.g_h,
+        ) && cand_obj <= input.obj + 1e-4 * step * input.dg
         {
-            return Some(cand_obj);
+            let g_norm_sq = plm_site_backward_from_residuals::<W>(
+                ctx,
+                &scratch.x_next[..dim],
+                &scratch.res_buf,
+                &scratch.g_h,
+                &mut scratch.g_next[..dim],
+            );
+            return Some((cand_obj, g_norm_sq));
         }
         step *= 0.5;
     }
     None
 }
 
-/// Cohesive L-BFGS curvature ring buffer (`m = PLMDCA_LBFGS_HISTORY`, Nocedal 1980).
-struct LbfgsHistory {
-    s_hist: Vec<Vec<f64>>,
-    y_hist: Vec<Vec<f64>>,
-    rho_hist: [f64; PLMDCA_LBFGS_HISTORY],
-    len: usize,
-    head: usize,
-}
-
-impl LbfgsHistory {
-    fn new(dim: usize) -> Self {
-        Self {
-            s_hist: vec![vec![0.0f64; dim]; PLMDCA_LBFGS_HISTORY],
-            y_hist: vec![vec![0.0f64; dim]; PLMDCA_LBFGS_HISTORY],
-            rho_hist: [0.0f64; PLMDCA_LBFGS_HISTORY],
-            len: 0,
-            head: 0,
+/// Computes L-BFGS two-loop descent direction `scratch.dir[..dim]` (falling back to steepest
+/// descent when curvature breaks down) and returns `(dg, initial_step)`.
+fn lbfgs_prepare_descent_step(
+    history: &mut FlatLbfgsRing,
+    scratch: &mut PlmWorkerScratch,
+    dim: usize,
+    g_norm_sq: f64,
+) -> Option<(f64, f64)> {
+    let mut dg = history.compute_direction_and_dg(
+        &scratch.grad[..dim],
+        &scratch.s_hist,
+        &scratch.y_hist,
+        &scratch.rho_hist,
+        &scratch.gamma_hist,
+        &mut scratch.dir[..dim],
+    );
+    if !dg.is_finite() || dg >= 0.0 {
+        history.clear();
+        for (d, &g) in scratch.dir[..dim]
+            .iter_mut()
+            .zip(scratch.grad[..dim].iter())
+        {
+            *d = -g;
+        }
+        dg = -g_norm_sq;
+        if !dg.is_finite() || dg >= 0.0 {
+            return None;
         }
     }
+    let initial_step = if history.len == 0 {
+        let d_norm = g_norm_sq.sqrt();
+        if d_norm > 1.0 { 1.0 / d_norm } else { 1.0 }
+    } else {
+        1.0
+    };
+    Some((dg, initial_step))
+}
 
-    fn clear(&mut self) {
-        self.len = 0;
+/// Solves one independent site `i` subproblem at compile-time padded stride `W in {4, 8, 16, 24}`
+/// reusing `scratch` (`0` per-site L-BFGS heap allocations).
+fn lbfgs_solve_plm_site_width<const W: usize>(
+    ctx: &PlmSiteEvalCtx<'_>,
+    scratch: &mut PlmWorkerScratch,
+) -> Option<SitePlmSolution> {
+    let dim = (1 + ctx.table.total_feats) * W;
+    scratch.x[..dim].fill(0.0);
+    let h0_sq = init_plm_site_fields(
+        ctx.table,
+        ctx.raw_weights,
+        ctx.site,
+        ctx.c_i,
+        &mut scratch.x[..dim],
+    );
+
+    let mut obj = eval_plm_site_obj_and_residuals::<W>(
+        ctx,
+        &scratch.x,
+        ctx.lambda_h * h0_sq,
+        &mut scratch.res_buf,
+        &mut scratch.g_h,
+    )?;
+    let mut g_norm_sq = plm_site_backward_from_residuals::<W>(
+        ctx,
+        &scratch.x[..dim],
+        &scratch.res_buf,
+        &scratch.g_h,
+        &mut scratch.grad[..dim],
+    );
+
+    let g0_norm = g_norm_sq.sqrt();
+    let tol = PLMDCA_GRAD_TOL * g0_norm.max(1.0);
+    if g0_norm <= tol {
+        return Some(unpack_site_plm_solution::<W>(
+            &scratch.x[..dim],
+            &ctx.inv_sqrt_mu,
+            ctx.c_i,
+            ctx.table.total_feats,
+        ));
     }
 
-    fn compute_direction(&self, grad: &[f64], dir: &mut [f64]) {
-        lbfgs_two_loop_direction(
-            grad,
-            &self.s_hist,
-            &self.y_hist,
-            &self.rho_hist,
-            self.len,
-            self.head,
-            dir,
+    let mut history = FlatLbfgsRing::new(dim);
+    for _iter in 0..PLMDCA_MAX_LBFGS_ITERS {
+        let Some((dg, initial_step)) =
+            lbfgs_prepare_descent_step(&mut history, scratch, dim, g_norm_sq)
+        else {
+            break;
+        };
+        let x_cur = core::mem::take(&mut scratch.x);
+        let dir_cur = core::mem::take(&mut scratch.dir);
+        let next_step = plm_armijo_line_search::<W>(
+            ctx,
+            &PlmLineSearchInput {
+                x: &x_cur[..dim],
+                dir: &dir_cur[..dim],
+                obj,
+                dg,
+                initial_step,
+            },
+            scratch,
+            dim,
         );
+        scratch.x = x_cur;
+        scratch.dir = dir_cur;
+        let Some((next_obj, next_g_norm_sq)) = next_step else {
+            break;
+        };
+
+        let x_cur = core::mem::take(&mut scratch.x);
+        let x_nxt = core::mem::take(&mut scratch.x_next);
+        let g_cur = core::mem::take(&mut scratch.grad);
+        let g_nxt = core::mem::take(&mut scratch.g_next);
+        history.push_pair(
+            &x_cur[..dim],
+            &x_nxt[..dim],
+            &g_cur[..dim],
+            &g_nxt[..dim],
+            scratch,
+        );
+        scratch.x = x_nxt;
+        scratch.x_next = x_cur;
+        scratch.grad = g_nxt;
+        scratch.g_next = g_cur;
+        obj = next_obj;
+        g_norm_sq = next_g_norm_sq;
+
+        let g_norm = g_norm_sq.sqrt();
+        if !g_norm.is_finite() {
+            return None;
+        }
+        if g_norm <= tol {
+            break;
+        }
     }
 
-    fn push_pair(&mut self, x: &[f64], x_next: &[f64], grad: &[f64], g_next: &[f64]) {
-        let mut sy = 0.0f64;
-        let mut ss = 0.0f64;
-        let mut yy = 0.0f64;
-        let slot = self.head;
-        let s_vec = &mut self.s_hist[slot];
-        let y_vec = &mut self.y_hist[slot];
-        for i in 0..x.len() {
-            let ds = x_next[i] - x[i];
-            let dy = g_next[i] - grad[i];
-            s_vec[i] = ds;
-            y_vec[i] = dy;
-            sy += ds * dy;
-            ss += ds * ds;
-            yy += dy * dy;
-        }
-        let curv_floor = 1e-12 * ss.sqrt() * yy.sqrt();
-        if sy.is_finite() && sy > curv_floor {
-            self.rho_hist[slot] = 1.0 / sy;
-            self.head = (self.head + 1) % PLMDCA_LBFGS_HISTORY;
-            if self.len < PLMDCA_LBFGS_HISTORY {
-                self.len += 1;
-            }
-        }
-    }
+    Some(unpack_site_plm_solution::<W>(
+        &scratch.x[..dim],
+        &ctx.inv_sqrt_mu,
+        ctx.c_i,
+        ctx.table.total_feats,
+    ))
 }
 
-/// Solves one independent site `i` subproblem via deterministic isometric L-BFGS with Armijo
-/// backtracking line search and strict curvature / finiteness guards.
+/// Dispatches site `i` to the exact compile-time padded SIMD width `W in {4, 8, 16, 24}`
+/// reusing the worker's `PlmWorkerScratch`.
 fn lbfgs_solve_plm_site(
     table: &PlmFeatureTable,
     raw_weights: &[f64],
     site: usize,
     lambda_h: f64,
     lambda_j: f64,
+    scratch: &mut PlmWorkerScratch,
 ) -> Option<SitePlmSolution> {
     let c_i = usize::from(table.col_classes[site]);
     if c_i == 0 || c_i > POTTS_ALPHABET_Q {
@@ -3163,132 +3871,51 @@ fn lbfgs_solve_plm_site(
         ln_mu,
     };
 
-    let dim = (1 + table.total_feats) * c_i;
-    let mut x = vec![0.0f64; dim];
-    init_plm_site_fields(table, raw_weights, site, c_i, &mut x);
-
-    let mut grad = vec![0.0f64; dim];
-    let mut logits_buf = vec![0.0f64; table.m_unique * c_i];
-    let mut obj = eval_plm_site_obj_grad(&ctx, &x, &mut grad, &mut logits_buf)?;
-    let g0_norm = dot_f64(&grad, &grad).sqrt();
-    let tol = PLMDCA_GRAD_TOL * g0_norm.max(1.0);
-    if g0_norm <= tol {
-        return Some(unpack_site_plm_solution(
-            &x,
-            &inv_sqrt_mu,
-            c_i,
-            table.total_feats,
-        ));
+    match padded_plm_width(c_i) {
+        4 => lbfgs_solve_plm_site_width::<4>(&ctx, scratch),
+        8 => lbfgs_solve_plm_site_width::<8>(&ctx, scratch),
+        16 => lbfgs_solve_plm_site_width::<16>(&ctx, scratch),
+        _ => lbfgs_solve_plm_site_width::<24>(&ctx, scratch),
     }
-
-    let mut x_next = vec![0.0f64; dim];
-    let mut g_next = vec![0.0f64; dim];
-    let mut dir = vec![0.0f64; dim];
-    let mut history = LbfgsHistory::new(dim);
-
-    for _iter in 0..PLMDCA_MAX_LBFGS_ITERS {
-        history.compute_direction(&grad, &mut dir);
-        let mut dg = dot_f64(&dir, &grad);
-        if !dg.is_finite() || dg >= 0.0 {
-            history.clear();
-            for (d, &g) in dir.iter_mut().zip(grad.iter()) {
-                *d = -g;
-            }
-            dg = -dot_f64(&grad, &grad);
-            if !dg.is_finite() || dg >= 0.0 {
-                break;
-            }
-        }
-
-        let initial_step = if history.len == 0 {
-            let d_norm = dot_f64(&dir, &dir).sqrt();
-            if d_norm > 1.0 { 1.0 / d_norm } else { 1.0 }
-        } else {
-            1.0
-        };
-        let Some(next_obj) = plm_armijo_line_search(
-            &ctx,
-            &PlmLineSearchInput {
-                x: &x,
-                dir: &dir,
-                obj,
-                dg,
-                initial_step,
-            },
-            &mut x_next,
-            &mut g_next,
-            &mut logits_buf,
-        ) else {
-            break;
-        };
-
-        history.push_pair(&x, &x_next, &grad, &g_next);
-        core::mem::swap(&mut x, &mut x_next);
-        core::mem::swap(&mut grad, &mut g_next);
-        obj = next_obj;
-        let g_norm = dot_f64(&grad, &grad).sqrt();
-        if !g_norm.is_finite() {
-            return None;
-        }
-        if g_norm <= tol {
-            break;
-        }
-    }
-
-    Some(unpack_site_plm_solution(
-        &x,
-        &inv_sqrt_mu,
-        c_i,
-        table.total_feats,
-    ))
 }
 
-fn unpack_site_plm_solution(
-    x: &[f64],
+fn unpack_site_plm_solution<const W: usize>(
+    x: &[f32],
     inv_sqrt_mu: &[f64; POTTS_ALPHABET_Q],
     c_i: usize,
     total_feats: usize,
 ) -> SitePlmSolution {
     let mut h_cls = [0.0f64; POTTS_ALPHABET_Q];
     for c in 0..c_i {
-        h_cls[c] = x[c] * inv_sqrt_mu[c];
+        h_cls[c] = f64::from(x[c]) * inv_sqrt_mu[c];
     }
     let mut j_flat = vec![0.0f64; total_feats * c_i];
     for feat in 0..total_feats {
-        let src_base = (1 + feat) * c_i;
+        let src_base = (1 + feat) * W;
         let dst_base = feat * c_i;
         for c in 0..c_i {
-            j_flat[dst_base + c] = x[src_base + c] * inv_sqrt_mu[c];
+            j_flat[dst_base + c] = f64::from(x[src_base + c]) * inv_sqrt_mu[c];
         }
     }
     SitePlmSolution { h_cls, j_flat, c_i }
 }
 
 /// Process-wide global helper-thread counter preventing quadratic OS thread storms under
-/// concurrent server requests or nested `rayon::par_iter()` loops (`INV-3`).
+/// concurrent server requests or nested `rayon::par_iter()` loops (`INV-PLMDCA-LPT-THREADS-3`).
 #[cfg(not(target_arch = "wasm32"))]
 static ACTIVE_PLMDCA_HELPERS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+/// Returns the authoritative live `plmDCA` helper-thread budget derived dynamically from
+/// `rayon::current_num_threads()` (honoring CLI `--threads N`, `init_rayon_pool`,
+/// `RAYON_NUM_THREADS`, `pvault.toml`, and scoped `rayon::ThreadPool::install`;
+/// `INV-PLMDCA-LPT-THREADS-3`).
 #[cfg(not(target_arch = "wasm32"))]
-fn max_global_plmdca_helpers() -> usize {
-    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *CAP.get_or_init(|| {
-        let env_threads = std::env::var("PVAULT_THREADS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .or_else(|| {
-                std::env::var("RAYON_NUM_THREADS")
-                    .ok()
-                    .and_then(|v| v.parse::<usize>().ok())
-            });
-        let total = env_threads
-            .unwrap_or_else(|| {
-                std::thread::available_parallelism().map_or(1, core::num::NonZeroUsize::get)
-            })
-            .clamp(1, PLMDCA_MAX_GLOBAL_WORKERS);
-        total.saturating_sub(1)
-    })
+#[inline]
+fn live_plmdca_helper_budget() -> usize {
+    rayon::current_num_threads()
+        .clamp(1, PLMDCA_MAX_GLOBAL_WORKERS)
+        .saturating_sub(1)
 }
 
 /// Panic-safe RAII permit reserving `granted` process-wide `plmDCA` helper-thread slots.
@@ -3299,9 +3926,8 @@ struct PlmDcaWorkerPermit {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl PlmDcaWorkerPermit {
-    fn acquire(desired: usize) -> Self {
+    fn acquire(desired: usize, cap: usize) -> Self {
         use std::sync::atomic::Ordering;
-        let cap = max_global_plmdca_helpers();
         if desired == 0 || cap == 0 {
             return Self { granted: 0 };
         }
@@ -3344,9 +3970,36 @@ impl Drop for PlmDcaWorkerPermit {
     }
 }
 
-/// Solves all `K` independent `plmDCA` site subproblems deterministically with bounded global
-/// helper-thread concurrency on native targets (and graceful `EAGAIN` inline fallback) or
-/// sequentially on `wasm32`.
+/// Drains LPT-ordered site indices using a single reusable `PlmWorkerScratch`, returning all
+/// solved `(site, SitePlmSolution)` pairs for this worker (or `None` on numerical failure).
+#[cfg(not(target_arch = "wasm32"))]
+fn drain_plm_worker_sites(
+    table: &PlmFeatureTable,
+    raw_weights: &[f64],
+    dispatch_order: &[usize],
+    next_idx: &std::sync::atomic::AtomicUsize,
+    lambda_h: f64,
+    lambda_j: f64,
+) -> Option<Vec<(usize, SitePlmSolution)>> {
+    use std::sync::atomic::Ordering;
+    let k = dispatch_order.len();
+    let mut scratch = PlmWorkerScratch::new(table);
+    let mut local_out = Vec::new();
+    loop {
+        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+        if idx >= k {
+            break;
+        }
+        let site = dispatch_order[idx];
+        let sol = lbfgs_solve_plm_site(table, raw_weights, site, lambda_h, lambda_j, &mut scratch)?;
+        local_out.push((site, sol));
+    }
+    Some(local_out)
+}
+
+/// Solves all `K` independent `plmDCA` site subproblems deterministically via LPT descending-`c_i`
+/// scheduling, reusable per-worker `PlmWorkerScratch`, and live `rayon::current_num_threads()`
+/// concurrency budgeting (`INV-PLMDCA-LPT-THREADS-3`), or sequentially on `wasm32`.
 fn solve_plm_sites_bounded_parallel(
     table: &PlmFeatureTable,
     raw_weights: &[f64],
@@ -3356,75 +4009,84 @@ fn solve_plm_sites_bounded_parallel(
     let k = table.k;
     #[cfg(not(target_arch = "wasm32"))]
     {
-        use std::sync::Mutex;
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::atomic::AtomicUsize;
 
         let work_units = k.saturating_mul(table.m_unique);
+        let cap = live_plmdca_helper_budget();
         let desired_helpers = if k >= 8 && work_units >= 1024 {
-            (k - 1).min(max_global_plmdca_helpers())
+            (k - 1).min(cap)
         } else {
             0
         };
-        let mut permit = PlmDcaWorkerPermit::acquire(desired_helpers);
+        let mut permit = PlmDcaWorkerPermit::acquire(desired_helpers, cap);
         if permit.granted > 0 {
-            let next_site = AtomicUsize::new(0);
-            let slots: Vec<Mutex<Option<SitePlmSolution>>> =
-                (0..k).map(|_| Mutex::new(None)).collect();
-            let slots_ref = &slots;
-            let next_ref = &next_site;
+            let mut dispatch_order: Vec<usize> = (0..k).collect();
+            dispatch_order.sort_unstable_by(|&a, &b| {
+                table.col_classes[b]
+                    .cmp(&table.col_classes[a])
+                    .then_with(|| a.cmp(&b))
+            });
+            let next_idx = AtomicUsize::new(0);
+            let dispatch_ref = dispatch_order.as_slice();
+            let next_ref = &next_idx;
 
-            std::thread::scope(|scope| {
+            let (caller_res, worker_results) = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(permit.granted);
                 let mut failed_spawns = 0usize;
                 for _ in 0..permit.granted {
                     let spawned = std::thread::Builder::new()
                         .name("pvault-plmdca".to_owned())
                         .spawn_scoped(scope, move || {
-                            loop {
-                                let site = next_ref.fetch_add(1, Ordering::Relaxed);
-                                if site >= k {
-                                    break;
-                                }
-                                let sol = lbfgs_solve_plm_site(
-                                    table,
-                                    raw_weights,
-                                    site,
-                                    lambda_h,
-                                    lambda_j,
-                                );
-                                if let Ok(mut guard) = slots_ref[site].lock() {
-                                    *guard = sol;
-                                }
-                            }
+                            drain_plm_worker_sites(
+                                table,
+                                raw_weights,
+                                dispatch_ref,
+                                next_ref,
+                                lambda_h,
+                                lambda_j,
+                            )
                         });
-                    if spawned.is_err() {
-                        failed_spawns += 1;
+                    match spawned {
+                        Ok(h) => handles.push(h),
+                        Err(_) => failed_spawns += 1,
                     }
                 }
                 if failed_spawns > 0 {
                     permit.release_unused(failed_spawns);
                 }
-                // Caller thread cooperatively executes remaining sites (and handles 100% inline on EAGAIN).
-                loop {
-                    let site = next_ref.fetch_add(1, Ordering::Relaxed);
-                    if site >= k {
-                        break;
-                    }
-                    let sol = lbfgs_solve_plm_site(table, raw_weights, site, lambda_h, lambda_j);
-                    if let Ok(mut guard) = slots_ref[site].lock() {
-                        *guard = sol;
-                    }
+                let caller = drain_plm_worker_sites(
+                    table,
+                    raw_weights,
+                    dispatch_ref,
+                    next_ref,
+                    lambda_h,
+                    lambda_j,
+                );
+                let mut joined = Vec::with_capacity(handles.len());
+                for h in handles {
+                    joined.push(h.join().ok().flatten());
                 }
+                (caller, joined)
             });
 
+            let mut slots: Vec<Option<SitePlmSolution>> = (0..k).map(|_| None).collect();
+            for (site, sol) in caller_res? {
+                slots[site] = Some(sol);
+            }
+            for worker_batch in worker_results {
+                for (site, sol) in worker_batch? {
+                    slots[site] = Some(sol);
+                }
+            }
             let mut out = Vec::with_capacity(k);
             for slot in slots {
-                let sol = slot.into_inner().ok().flatten()?;
-                out.push(sol);
+                out.push(slot?);
             }
             return Some(out);
         }
     }
 
+    let mut scratch = PlmWorkerScratch::new(table);
     let mut out = Vec::with_capacity(k);
     for site in 0..k {
         out.push(lbfgs_solve_plm_site(
@@ -3433,6 +4095,7 @@ fn solve_plm_sites_bounded_parallel(
             site,
             lambda_h,
             lambda_j,
+            &mut scratch,
         )?);
     }
     Some(out)
@@ -3686,7 +4349,7 @@ fn symmetrize_and_gauge_plm_solution(
     reason = "Active column count K <= 256 fits losslessly in f64"
 )]
 fn solve_asymmetric_plmdca(msa: &WeightedUniqueActiveMsa, k: usize) -> Option<RawPottsSolution> {
-    let table = PlmFeatureTable::build(msa, k);
+    let table = PlmFeatureTable::build(msa, k)?;
     let lambda_h = PLMDCA_LAMBDA_H;
     let lambda_j = PLMDCA_LAMBDA_J_PER_COL * ((k.saturating_sub(1)) as f64);
     let site_sols = solve_plm_sites_bounded_parallel(&table, &msa.raw_weights, lambda_h, lambda_j)?;
@@ -4797,5 +5460,79 @@ mod potts_unit_tests {
                 "d={d}: Dual delta_h ({dh_dual}) diverged from Primal ({dh_primal})"
             );
         }
+    }
+
+    #[test]
+    fn test_potts_solve_policy_niche_and_default() {
+        assert_eq!(core::mem::size_of::<PottsSolvePolicy>(), 1);
+        assert_eq!(core::mem::size_of::<Option<PottsSolvePolicy>>(), 1);
+        assert_eq!(
+            PottsSolvePolicy::default(),
+            PottsSolvePolicy::GenerativePlmDca
+        );
+    }
+
+    #[test]
+    fn test_plmdca_row_tiling_boundaries_and_thread_count_determinism() {
+        for n_rows in [128usize, 255, 256, 257, 512] {
+            let c_len = 12usize;
+            let mut flat = build_markov_chain_msa(n_rows, c_len, 0xCAFE_BABE ^ (n_rows as u64));
+            for r in 0..n_rows {
+                if r % 5 == 0 {
+                    flat[r * c_len + 3] = FLAT_MSA_GAP_BYTE;
+                }
+            }
+            let cfg = PottsSolverConfig::default();
+            let pool1 = rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .expect("1-thread rayon pool");
+            let pool4 = rayon::ThreadPoolBuilder::new()
+                .num_threads(4)
+                .build()
+                .expect("4-thread rayon pool");
+
+            let out1 =
+                pool1.install(|| solve_potts_from_flat_msa(&flat, n_rows, c_len, 128.0, cfg));
+            let out4 =
+                pool4.install(|| solve_potts_from_flat_msa(&flat, n_rows, c_len, 128.0, cfg));
+            assert_eq!(out1.regime, PottsSolverRegime::AsymmetricPlmDca);
+            assert_eq!(out4.regime, PottsSolverRegime::AsymmetricPlmDca);
+            let m1 = out1.model.expect("1-thread plmDCA model");
+            let m4 = out4.model.expect("4-thread plmDCA model");
+            assert_eq!(
+                m1, m4,
+                "plmDCA model must be bit-identical across 1 vs 4 Rayon threads at M={n_rows}"
+            );
+            // Verify 21-state zero-sum gauge across all columns
+            for u in 0..c_len {
+                let h_sum: f32 =
+                    m1.fields_zs()[u].iter().copied().sum::<f32>() + m1.field_gap_zs(u);
+                assert!(
+                    h_sum.abs() < 1e-4,
+                    "M={n_rows} col {u} zero-sum field drift: {h_sum}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_plm_feature_table_fails_closed_above_u16_max_unique_rows() {
+        let oversized_rows = usize::from(u16::MAX) + 1;
+        let k = 2usize;
+        let msa = WeightedUniqueActiveMsa {
+            unique_rows: vec![0u8; oversized_rows * k],
+            norm_weights: vec![1.0f64 / 65_536.0; oversized_rows],
+            raw_weights: vec![1.0f64; oversized_rows],
+            m_unique: oversized_rows,
+        };
+        assert!(
+            PlmFeatureTable::build(&msa, k).is_none(),
+            "PlmFeatureTable::build must fail closed when m_unique > u16::MAX instead of wrapping u16 row indices"
+        );
+        assert!(
+            solve_asymmetric_plmdca(&msa, k).is_none(),
+            "solve_asymmetric_plmdca must fail closed cleanly on oversized unique-row MSAs"
+        );
     }
 }

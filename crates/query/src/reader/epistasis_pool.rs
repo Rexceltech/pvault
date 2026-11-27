@@ -145,6 +145,9 @@ pub struct PooledEpistasisParams<'a> {
     pub apc_init: pvault_core::epistasis::ApcMiInitMode,
     /// Domain-scoped Potts column selection policy (`FullOccupancyFiltered` by default).
     pub potts_column_scope: pvault_core::epistasis::PottsColumnScope,
+    /// Potts direct-coupling solve policy (`GenerativePlmDca` by default; `pvault-audit` uses
+    /// `Skip` / `ContactMfDcaOnly` on abstaining paths under `INV-PLMDCA-LAZY-GATE-1`).
+    pub potts_policy: pvault_core::epistasis::PottsSolvePolicy,
 }
 
 impl Default for PooledEpistasisParams<'_> {
@@ -159,6 +162,7 @@ impl Default for PooledEpistasisParams<'_> {
             top_k: 16,
             apc_init: pvault_core::epistasis::ApcMiInitMode::ComputeIfDeep,
             potts_column_scope: pvault_core::epistasis::PottsColumnScope::FullOccupancyFiltered,
+            potts_policy: pvault_core::epistasis::PottsSolvePolicy::GenerativePlmDca,
         }
     }
 }
@@ -1621,6 +1625,7 @@ struct PooledFinalizeSpec<'a> {
     top_k: usize,
     apc_init: pvault_core::epistasis::ApcMiInitMode,
     potts_column_scope: pvault_core::epistasis::PottsColumnScope,
+    potts_policy: pvault_core::epistasis::PottsSolvePolicy,
 }
 
 #[expect(
@@ -1717,21 +1722,57 @@ fn finalize_pooled_profile_and_table(
     )
     .with_column_insertion_counts(col_ins_counts)
     .with_gemme_from_flat_msa(&spec.builder.flat_msa, n_rows);
-    let hoisted = if total_neff_ekeberg >= pvault_core::epistasis::MIN_EPISTASIS_PAIRWISE_NEFF {
-        hoisted.with_potts_from_flat_msa(
-            bitmask_slab,
-            sampled_rows,
-            spec.top_k,
-            pvault_core::epistasis::PottsSolverConfig {
-                column_scope: spec.potts_column_scope,
-                ..pvault_core::epistasis::PottsSolverConfig::default()
-            },
-        )
-    } else {
-        hoisted
-    };
+    let hoisted = apply_pooled_potts_policy(
+        hoisted,
+        bitmask_slab,
+        sampled_rows,
+        total_neff_ekeberg,
+        spec.top_k,
+        spec.potts_column_scope,
+        spec.potts_policy,
+    );
 
     (clade_profile, hoisted)
+}
+
+/// Applies `potts_policy` to a finalized pooled `HoistedClusterEpistasisTable` without altering
+/// GEMME or clade conservation (`INV-PLMDCA-LAZY-GATE-1`).
+fn apply_pooled_potts_policy(
+    hoisted: HoistedClusterEpistasisTable,
+    bitmask_slab: &[u8],
+    sampled_rows: usize,
+    total_neff_ekeberg: f32,
+    top_k: usize,
+    column_scope: pvault_core::epistasis::PottsColumnScope,
+    potts_policy: pvault_core::epistasis::PottsSolvePolicy,
+) -> HoistedClusterEpistasisTable {
+    if total_neff_ekeberg < pvault_core::epistasis::MIN_EPISTASIS_PAIRWISE_NEFF {
+        return hoisted;
+    }
+    match potts_policy {
+        pvault_core::epistasis::PottsSolvePolicy::Skip => hoisted,
+        pvault_core::epistasis::PottsSolvePolicy::ContactMfDcaOnly => hoisted
+            .with_potts_from_flat_msa(
+                bitmask_slab,
+                sampled_rows,
+                top_k,
+                pvault_core::epistasis::PottsSolverConfig {
+                    backend: pvault_core::epistasis::PottsSolverBackend::ForceDualWoodbury,
+                    column_scope,
+                    ..pvault_core::epistasis::PottsSolverConfig::default()
+                },
+            ),
+        pvault_core::epistasis::PottsSolvePolicy::GenerativePlmDca => hoisted
+            .with_potts_from_flat_msa(
+                bitmask_slab,
+                sampled_rows,
+                top_k,
+                pvault_core::epistasis::PottsSolverConfig {
+                    column_scope,
+                    ..pvault_core::epistasis::PottsSolverConfig::default()
+                },
+            ),
+    }
 }
 
 fn materialize_pooled_msa_with_builder<S: VaultStorage>(
@@ -1799,6 +1840,7 @@ fn collect_env_vault_plans<S: VaultStorage>(
         top_k: params.top_k,
         apc_init: params.apc_init,
         potts_column_scope: params.potts_column_scope,
+        potts_policy: params.potts_policy,
     };
     let (plans, _, _) = collect_pass1_pooled_plans(env_reader, anchor_residues, &env_params);
     plans
@@ -2097,6 +2139,7 @@ pub fn build_pooled_epistasis_table_with_env_vaults<S: VaultStorage>(
         top_k: params.top_k,
         apc_init: params.apc_init,
         potts_column_scope: params.potts_column_scope,
+        potts_policy: params.potts_policy,
     });
 
     Ok(Some(PooledEpistasisResult {
@@ -2394,6 +2437,7 @@ pub fn build_subfamily_weighted_cluster_epistasis_table<S: VaultStorage>(
         top_k: params.top_k,
         apc_init: params.apc_init,
         potts_column_scope: params.potts_column_scope,
+        potts_policy: params.potts_policy,
     });
 
     Ok(Some(PooledEpistasisResult {
@@ -3182,6 +3226,7 @@ mod tests {
                     apc_init: pvault_core::epistasis::ApcMiInitMode::ComputeIfDeep,
                     potts_column_scope:
                         pvault_core::epistasis::PottsColumnScope::FullOccupancyFiltered,
+                    potts_policy: pvault_core::epistasis::PottsSolvePolicy::GenerativePlmDca,
                 })
             };
 

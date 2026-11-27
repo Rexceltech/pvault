@@ -119,6 +119,7 @@ fn pr5_conserved_warning_caps_beneficial_effect_class_to_nearly_neutral() {
         parent_denom: 0,
         parent_scored_cols: 0,
         parent_scored_span: None,
+        parent_m1_exempt: false,
     };
 
     let capped = build_multidomain_fitness_outcome(mk_input(true));

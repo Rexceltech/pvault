@@ -14,7 +14,8 @@ use pvault_core::delta::compose_delta;
 use pvault_core::epistasis::{
     ApcMiInitMode, BatchEvalOptions, BatchParentPolicy, ColumnEpistasisReport,
     DEFAULT_EPISTASIS_CONTACT_CUTOFF_A, EpistasisCoordinateFrame, HoistedClusterEpistasisTable,
-    HoistedColumn3dContacts, HoistedEpistasisBuildInput, NON_GAP_BITMASK_SLOT, SampledRowBitmask,
+    HoistedColumn3dContacts, HoistedEpistasisBuildInput, NON_GAP_BITMASK_SLOT, PottsSolverConfig,
+    SampledRowBitmask, solve_potts_from_flat_msa,
 };
 use pvault_core::packed::{
     count_conserved_entropy_2bit, pack_entropy_2bit, pack_residues_5bit, pack_residues_5bit_into,
@@ -1059,12 +1060,65 @@ fn bench_epistasis_batch(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_epistasis_plmdca(c: &mut Criterion) {
+    let mut group = c.benchmark_group("core_epistasis_plmdca");
+    group.sample_size(10);
+    group.warm_up_time(Duration::from_secs(1));
+    group.measurement_time(Duration::from_secs(5));
+
+    // Representative UniRef30 256x4 pooled MSA workload: M = 1,024 diverse rows, K = 256 columns
+    // with ~14 active classes/column and realistic gap occupancy (~10%).
+    let n_rows = 1_024usize;
+    let c_len = 256usize;
+    let mut flat_msa = vec![0u8; n_rows * c_len];
+    let mut state = 0x517C_C1B7_2722_0A95_u64;
+    let mut next_u64 = || -> u64 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for r in 0..n_rows {
+        let base = r * c_len;
+        for col in 0..c_len {
+            let draw = next_u64();
+            let val = if draw % 10 == 0 {
+                20u8 // gap
+            } else if col % 4 == 0 && col > 0 {
+                (flat_msa[base + col - 4].min(19) + u8::try_from(draw % 5).unwrap_or(0)) % 20
+            } else {
+                u8::try_from(draw % 14).unwrap_or(0)
+            };
+            flat_msa[base + col] = val;
+        }
+    }
+    group.throughput(Throughput::Elements((n_rows * c_len) as u64));
+    group.bench_function("plmdca_m1024_k256", |b| {
+        let cfg = PottsSolverConfig::default();
+        b.iter(|| {
+            let out = solve_potts_from_flat_msa(
+                black_box(&flat_msa),
+                n_rows,
+                c_len,
+                256.0,
+                black_box(cfg),
+            );
+            black_box((
+                out.regime,
+                out.model.as_ref().map(|m| m.active_cols().len()),
+            ))
+        });
+    });
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_packed_and_simd,
     bench_search_and_alignment,
     bench_biophysics,
     bench_epistasis_contacts,
-    bench_epistasis_batch
+    bench_epistasis_batch,
+    bench_epistasis_plmdca
 );
 criterion_main!(benches);

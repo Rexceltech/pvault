@@ -472,6 +472,7 @@ struct GlocalMpnnParentSlice<'a> {
     parent_sub: &'a [Residue],
     overlaid_parent: Vec<Residue>,
     ref_to_atom: Vec<Option<usize>>,
+    initiator_m1_exemption: super::domain_cover::InitiatorMet1Exemption,
 }
 
 #[expect(
@@ -554,26 +555,28 @@ fn restrict_parent_slice_to_3d_domain<'a>(
         parent_sub,
         overlaid_parent,
         ref_to_atom: narrowed_ref_to_atom,
+        initiator_m1_exemption: super::domain_cover::InitiatorMet1Exemption::None,
     })
 }
 
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "Protein chain lengths <= 16,384 fit losslessly in f32 mantissa"
-)]
-fn extract_glocal_mpnn_explicit_parent_slice<'a>(
-    mature: &'a [Residue],
-    p_res: &'a [Residue],
-    p3d: &PrecomputedCluster3d,
-    active_3d: &[Residue],
-) -> Option<GlocalMpnnParentSlice<'a>> {
-    if mature.is_empty() || p_res.is_empty() {
-        return None;
-    }
-    let proj = FrameProjection::<Construct, Construct>::build(mature, p_res);
+struct GlocalParentBounds {
+    first_q: usize,
+    last_q: usize,
+    first_p: usize,
+    last_p: usize,
+    aligned_cols: usize,
+    exact_matches: usize,
+}
+
+fn scan_glocal_explicit_parent_bounds(
+    mature: &[Residue],
+    p_res: &[Residue],
+    proj: &FrameProjection<Construct, Construct>,
+    start_qi: usize,
+) -> Option<GlocalParentBounds> {
     let (mut aligned_cols, mut exact_matches) = (0usize, 0usize);
     let (mut first_q, mut last_q, mut first_p, mut last_p) = (None, 0usize, None, 0usize);
-    for (qi, &q_aa) in mature.iter().enumerate() {
+    for (qi, &q_aa) in mature.iter().enumerate().skip(start_qi) {
         if let Some(p0) = proj.project_raw_0based(qi) {
             let pi = p0.as_usize();
             if let Some(&p_aa) = p_res.get(pi) {
@@ -588,16 +591,51 @@ fn extract_glocal_mpnn_explicit_parent_slice<'a>(
             }
         }
     }
-    let (Some(fq), Some(fp)) = (first_q, first_p) else {
+    Some(GlocalParentBounds {
+        first_q: first_q?,
+        last_q,
+        first_p: first_p?,
+        last_p,
+        aligned_cols,
+        exact_matches,
+    })
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Protein chain lengths <= 16,384 fit losslessly in f32 mantissa"
+)]
+fn extract_glocal_mpnn_explicit_parent_slice<'a>(
+    mature: &'a [Residue],
+    p_res: &'a [Residue],
+    p3d: &PrecomputedCluster3d,
+    active_3d: &[Residue],
+    mature_start_offset0: usize,
+) -> Option<GlocalMpnnParentSlice<'a>> {
+    if mature.is_empty() || p_res.is_empty() {
         return None;
-    };
-    let aligned_pct_id = (exact_matches as f32) * 100.0 / (aligned_cols as f32);
-    if aligned_cols < MIN_EXPLICIT_PARENT_HOMOLOGY_COLS
+    }
+    let proj = FrameProjection::<Construct, Construct>::build(mature, p_res);
+    let initiator_m1_exemption = super::domain_cover::detect_synthetic_initiator_m1_from_projection(
+        mature,
+        p_res,
+        &proj,
+        mature_start_offset0 == 0,
+    );
+    let bounds = scan_glocal_explicit_parent_bounds(
+        mature,
+        p_res,
+        &proj,
+        usize::from(initiator_m1_exemption.is_exempt()),
+    )?;
+    let aligned_pct_id = (bounds.exact_matches as f32) * 100.0 / (bounds.aligned_cols as f32);
+    if bounds.aligned_cols < MIN_EXPLICIT_PARENT_HOMOLOGY_COLS
         || aligned_pct_id < MIN_EXPLICIT_PARENT_HOMOLOGY_PCT_ID
     {
         return None;
     }
-    let q_lo = if fq >= GLOCAL_OVERHANG_TRIM_LEN {
+    let (fq, last_q, fp, last_p) = (bounds.first_q, bounds.last_q, bounds.first_p, bounds.last_p);
+    let q_lo = if initiator_m1_exemption.is_exempt() || fq >= GLOCAL_OVERHANG_TRIM_LEN {
         fq
     } else {
         0
@@ -608,7 +646,7 @@ fn extract_glocal_mpnn_explicit_parent_slice<'a>(
     } else {
         mature.len() - 1
     };
-    let p_lo_pre = if fp >= GLOCAL_OVERHANG_TRIM_LEN {
+    let p_lo_pre = if initiator_m1_exemption.is_exempt() || fp >= GLOCAL_OVERHANG_TRIM_LEN {
         fp
     } else {
         0
@@ -650,7 +688,11 @@ fn extract_glocal_mpnn_explicit_parent_slice<'a>(
             active_3d,
             (q_lo, q_hi, p_lo),
             &ref_to_atom,
-        );
+        )
+        .map(|mut s| {
+            s.initiator_m1_exemption = initiator_m1_exemption;
+            s
+        });
     }
     Some(GlocalMpnnParentSlice {
         q_lo,
@@ -659,6 +701,7 @@ fn extract_glocal_mpnn_explicit_parent_slice<'a>(
         parent_sub,
         overlaid_parent,
         ref_to_atom,
+        initiator_m1_exemption,
     })
 }
 
@@ -677,6 +720,7 @@ fn evaluate_mpnn_3d_only_with_explicit_parent(
         &parent.residues,
         inp.p3d,
         active_3d,
+        inp.mature_start_offset0,
     )?;
     let ddg_out =
         cache.eval_protein_mpnn(Some(inp.mpnn_models), inp.p3d, &slice.overlaid_parent)?;
@@ -738,12 +782,16 @@ fn evaluate_mpnn_3d_only_with_explicit_parent(
     res.summary.fitness_scope = Some(fitness_scope);
     res.summary.unscored_out_of_domain_positions = match fitness_scope {
         pvault_core::epistasis::FitnessScope::DomainScoped { scored_span, .. } => {
-            super::domain_cover::collect_unscored_out_of_domain_positions_raw(
+            let mut unscored = super::domain_cover::collect_unscored_out_of_domain_positions_raw(
                 inp.mature_residues,
                 inp.mature_start_offset0,
                 &parent.residues,
                 scored_span,
-            )
+            );
+            if slice.initiator_m1_exemption.is_exempt() {
+                unscored.retain(|p| p.get() != 1);
+            }
+            unscored
         }
         pvault_core::epistasis::FitnessScope::WholeCargo => Vec::new(),
     };
