@@ -1,6 +1,9 @@
 //! Structural Template Resolution, Quaternary Complex Boosting & `.cif` Emission (`pvault_query::service::colabfold::templates`).
 
 use super::super::VaultService;
+use super::template_resolver::{
+    SeqHashProbePolicy, UniqueSeqCandidateBuffer, extend_buf_with_seq_hash_candidates,
+};
 use super::{
     ChainStructuralHitCsr, ChainTemplateArtifacts, MAX_COLABFOLD_CIF_TEMPLATES_PER_CHAIN,
     MAX_COLABFOLD_M8_HITS_PER_CHAIN, MAX_DIRECT_MEMBER_TEMPLATE_PROBES,
@@ -22,8 +25,7 @@ use pvault_3d::export::{
 };
 use pvault_3d::nerf::AnchoredTorsionFrame;
 use pvault_core::types::{
-    P3dChainId, Residue, SeqHash64, SoaStructure3dView, StructureSource,
-    decode_modality_scalar_quality,
+    P3dChainId, Residue, SeqHash64, StructureSource, decode_modality_scalar_quality,
 };
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::{
@@ -693,92 +695,6 @@ fn resolve_with_experimental_fallback(
     hits
 }
 
-pub(super) struct UniqueSeqCandidateBuffer<'a> {
-    chains: &'a [pvault_core::types::RawP3dChainEntry],
-    chain_soa: Option<&'a SoaStructure3dView<'a>>,
-    source_filter: P3dSourceFilter,
-    capacity: usize,
-    primary: Vec<P3dChainId>,
-    seen_cids: HashSet<P3dChainId>,
-    /// Maps `(seq_hash64, span_len)` -> `(primary_slot_idx, resolution_hundredths_nulls_last)` so
-    /// higher-resolution identical-sequence structures (e.g., `1M40_A` 0.85 Å over `1ERO_A` 2.10 Å)
-    /// deterministically win the primary slot in O(1) without extra NW alignments.
-    seen_seq_slots: std::collections::HashMap<(u64, u16), (usize, u16)>,
-    overflow: Vec<P3dChainId>,
-}
-
-impl<'a> UniqueSeqCandidateBuffer<'a> {
-    pub(super) fn new(
-        chains: &'a [pvault_core::types::RawP3dChainEntry],
-        chain_soa: Option<&'a SoaStructure3dView<'a>>,
-        source_filter: P3dSourceFilter,
-        capacity: usize,
-    ) -> Self {
-        Self {
-            chains,
-            chain_soa,
-            source_filter,
-            capacity,
-            primary: Vec::with_capacity(capacity),
-            seen_cids: HashSet::with_capacity(capacity.saturating_mul(2)),
-            seen_seq_slots: std::collections::HashMap::with_capacity(capacity),
-            overflow: Vec::new(),
-        }
-    }
-
-    pub(super) fn push(&mut self, cid: P3dChainId) {
-        let c_idx = cid.get() as usize;
-        if let Some(soa) = self.chain_soa
-            && !self.source_filter.accepts(soa.source(c_idx))
-        {
-            return;
-        }
-        if !self.seen_cids.insert(cid) {
-            return;
-        }
-        let res_h = self.chain_soa.and_then(|soa| soa.resolution(c_idx)).map_or(
-            u16::MAX,
-            pvault_core::types::ExperimentalResolution::hundredths,
-        );
-        if let Some(entry) = self.chains.get(c_idx) {
-            let key = (entry.seq_hash64, entry.span_len);
-            if let Some((slot_idx, best_res_h)) = self.seen_seq_slots.get_mut(&key) {
-                if res_h < *best_res_h
-                    || (res_h == *best_res_h && cid.get() < self.primary[*slot_idx].get())
-                {
-                    let displaced = core::mem::replace(&mut self.primary[*slot_idx], cid);
-                    *best_res_h = res_h;
-                    if self.overflow.len() < self.capacity {
-                        self.overflow.push(displaced);
-                    }
-                } else if self.overflow.len() < self.capacity {
-                    self.overflow.push(cid);
-                }
-                return;
-            }
-            self.seen_seq_slots.insert(key, (self.primary.len(), res_h));
-        }
-        self.primary.push(cid);
-    }
-
-    fn extend(&mut self, cids: impl IntoIterator<Item = P3dChainId>) {
-        for cid in cids {
-            self.push(cid);
-        }
-    }
-
-    pub(super) fn finalize(mut self, max_candidates: usize) -> Vec<P3dChainId> {
-        for cid in self.overflow {
-            if self.primary.len() >= max_candidates {
-                break;
-            }
-            self.primary.push(cid);
-        }
-        self.primary.truncate(max_candidates);
-        self.primary
-    }
-}
-
 const MAX_DISTINCT_HEADER_SEQ_CHECKS: usize = 16;
 
 fn header_chain_matches_query_sequence(
@@ -820,7 +736,7 @@ pub(super) fn extend_verified_header_accession_candidates(
     cids: impl IntoIterator<Item = P3dChainId>,
     buf: &mut UniqueSeqCandidateBuffer<'_>,
 ) {
-    if query_residues.is_empty() || buf.primary.len() >= max_direct_candidates {
+    if query_residues.is_empty() || buf.primary_len() >= max_direct_candidates {
         return;
     }
     let min_aligned = (query_residues.len() / 5).max(1);
@@ -830,23 +746,21 @@ pub(super) fn extend_verified_header_accession_candidates(
     let mut distinct_checked = 0usize;
 
     for cid in cids {
-        if buf.primary.len() >= max_direct_candidates {
+        if buf.primary_len() >= max_direct_candidates {
             break;
         }
         let c_idx = cid.get() as usize;
-        if let Some(soa) = buf.chain_soa
-            && !buf.source_filter.accepts(soa.source(c_idx))
-        {
+        if !buf.accepts_chain_index(c_idx) {
             continue;
         }
-        let Some(entry) = buf.chains.get(c_idx) else {
+        let Some(entry) = buf.chain_entry(c_idx) else {
             continue;
         };
         if usize::from(entry.span_len) < min_aligned {
             continue;
         }
         let key = (entry.seq_hash64, entry.span_len);
-        if buf.seen_seq_slots.contains_key(&key) {
+        if buf.contains_seq_key(key) {
             buf.push(cid);
             continue;
         }
@@ -1025,10 +939,13 @@ impl<S: VaultStorage> VaultService<S> {
         let query_len_u16 = u16::try_from(query_residues.len()).unwrap_or(u16::MAX);
         let min_template_len = (query_len_u16 / 5).max(1);
 
-        buf.extend(
-            p3d.resolve_join(CrossTableJoinKey::BySeqHash(SeqHash64::compute(
-                query_residues,
-            ))),
+        extend_buf_with_seq_hash_candidates(
+            p3d,
+            query_residues,
+            SeqHashProbePolicy::RawAndSpMature {
+                sp_cleavage_override: None,
+            },
+            &mut buf,
         );
         let q_min_len = if q_id.contains('/') {
             query_len_u16
@@ -1062,7 +979,7 @@ impl<S: VaultStorage> VaultService<S> {
         if let Some(bundle) = msa_bundle {
             let view = self.reader.index_view();
             for c_hit in &bundle.matched_clusters {
-                if buf.primary.len() >= max_direct_candidates {
+                if buf.primary_len() >= max_direct_candidates {
                     break;
                 }
                 if let Ok(c_acc) = self.reader.metadata().get_accession(c_hit.centroid_seq_id) {
@@ -1081,7 +998,7 @@ impl<S: VaultStorage> VaultService<S> {
                 .iter_rows()
                 .take(MAX_DIRECT_MEMBER_TEMPLATE_PROBES)
             {
-                if buf.primary.len() >= max_direct_candidates {
+                if buf.primary_len() >= max_direct_candidates {
                     break;
                 }
                 let row_min_len = if hdr.contains('/') {
@@ -1137,7 +1054,7 @@ impl<S: VaultStorage> VaultService<S> {
             .iter()
             .take(MAX_P3DJOIN_CLUSTER_PROBES)
         {
-            if buf.primary.len() >= max_direct_candidates {
+            if buf.primary_len() >= max_direct_candidates {
                 break;
             }
             if !join_idx.clusters_with_3d.contains(c_hit.cluster_id.get()) {
@@ -1147,12 +1064,12 @@ impl<S: VaultStorage> VaultService<S> {
             if use_cluster_pdb_csr {
                 for entry in join_idx.cluster_pdb_entries(c_hit.cluster_id) {
                     if let Some(cid) = P3dChainId::new(entry.chain_id) {
-                        let before = buf.primary.len();
+                        let before = buf.primary_len();
                         buf.push(cid);
-                        if buf.primary.len() > before {
+                        if buf.primary_len() > before {
                             added += 1;
                             if added >= MAX_P3DJOIN_CHAINS_PER_CLUSTER
-                                || buf.primary.len() >= max_direct_candidates
+                                || buf.primary_len() >= max_direct_candidates
                             {
                                 break;
                             }
@@ -1169,12 +1086,12 @@ impl<S: VaultStorage> VaultService<S> {
                     if entry.pvault_seq_id >= range.end {
                         break;
                     }
-                    let before = buf.primary.len();
+                    let before = buf.primary_len();
                     buf.push(entry.chain_id);
-                    if buf.primary.len() > before {
+                    if buf.primary_len() > before {
                         added += 1;
                         if added >= MAX_P3DJOIN_CHAINS_PER_CLUSTER
-                            || buf.primary.len() >= max_direct_candidates
+                            || buf.primary_len() >= max_direct_candidates
                         {
                             break;
                         }
@@ -1761,27 +1678,14 @@ impl<S: VaultStorage> VaultService<S> {
         );
         let query_len_u16 = u16::try_from(query_residues.len()).unwrap_or(u16::MAX);
         let min_template_len = (query_len_u16 / 5).max(1);
-        buf.extend(
-            p3d.resolve_join(CrossTableJoinKey::BySeqHash(SeqHash64::compute(
-                query_residues,
-            ))),
+        extend_buf_with_seq_hash_candidates(
+            p3d,
+            query_residues,
+            SeqHashProbePolicy::RawAndSpMature {
+                sp_cleavage_override: None,
+            },
+            &mut buf,
         );
-        // Secreted experimental PDB structures (clinical Fabs, mAbs, cytokines, ectodomains) are
-        // crystallized as mature chains without their N-terminal signal peptide; probe the exact
-        // O(1) post-SP mature hash so SP-prepended constructs recover 100%-ID experimental PDBs
-        // (e.g. IgK-Trastuzumab Fab -> 1N8Z_A/B) instead of lower-ID germline .p3djoin hits.
-        if let Some(sp_pos) = pvault_core::biophysics::signal_peptide_cleavage_pos(
-            pvault_core::types::PolypeptideSlice::full_length(query_residues),
-        ) {
-            let cut = usize::from(sp_pos);
-            if cut > 0 && cut.saturating_add(16) <= query_residues.len() {
-                buf.extend(
-                    p3d.resolve_join(CrossTableJoinKey::BySeqHash(SeqHash64::compute(
-                        &query_residues[cut..],
-                    ))),
-                );
-            }
-        }
         buf.extend(p3d.query_1d_syncmer_candidates(
             query_residues,
             source_filter,
@@ -1801,7 +1705,7 @@ impl<S: VaultStorage> VaultService<S> {
         );
         let view = self.reader.index_view();
         for (idx, c_hit) in matched_clusters.iter().take(8).enumerate() {
-            if buf.primary.len() >= max_direct_candidates {
+            if buf.primary_len() >= max_direct_candidates {
                 break;
             }
             if let Some(p3d_entry) = self.resolve_p3d_chain_for_seq(c_hit.centroid_seq_id) {

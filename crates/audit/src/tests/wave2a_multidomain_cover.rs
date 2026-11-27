@@ -700,6 +700,7 @@ fn eval_composite_with_poisoned_spine(
             cleavage_opts: CleavageEvalOptions::default(),
             antibody_ig_v: false,
             topology_class: crate::chain_eval::ChainTopologyClass::Globular,
+            labeled_domains: &[],
         },
     )
 }

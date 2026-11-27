@@ -604,6 +604,70 @@ fn append_single_linker_diagnostic(
     }
 }
 
+/// Returns `true` iff `ch` is one of the 13 canonical Varshavsky (2024) primary/secondary/tertiary
+/// Arg/N-degron destabilizing N-terminal residues (`R, K, H, L, F, W, Y, I, D, E, N, Q, C`).
+#[inline]
+const fn is_varshavsky_arg_n_degron_char(ch: char) -> bool {
+    matches!(
+        ch,
+        'R' | 'K' | 'H' | 'L' | 'F' | 'W' | 'Y' | 'I' | 'D' | 'E' | 'N' | 'Q' | 'C'
+    )
+}
+
+/// Returns `true` iff bare initiator `Met1` prepending remains destabilizing in eukaryotes
+/// (retaining `Met-Phi`/`Met-basic` or undergoing `MAP` excision to re-expose `Cys`/`Gly` or
+/// `Pro`; `INV-MISSING-MET-NDEGRON-RECONCILE-4`).
+#[inline]
+const fn is_eukaryotic_bare_met_destabilized(
+    first_res: char,
+    nd: Option<&pvault_core::biophysics::NDegronAuditDto>,
+) -> bool {
+    if matches!(
+        first_res,
+        'R' | 'K' | 'L' | 'F' | 'W' | 'Y' | 'I' | 'C' | 'P'
+    ) {
+        return true;
+    }
+    match nd {
+        Some(n) => {
+            n.is_p1_prime_proline_degron()
+                || n.is_p2_prime_proline_degron()
+                || n.is_glycine_n_degron()
+        }
+        None => false,
+    }
+}
+
+fn format_missing_initiator_met_remediation(
+    first_res: char,
+    nd: Option<&pvault_core::biophysics::NDegronAuditDto>,
+    host: EffectiveExpressionHost,
+) -> &'static str {
+    let host_destabilizing = nd.is_some_and(|n| n.is_direct_destabilizing_for_host(host));
+    let arg_or_pro = is_varshavsky_arg_n_degron_char(first_res) || first_res == 'P';
+    if host.is_ecoli() {
+        if first_res == 'P' {
+            "Prepend Met-Ala (or subclone behind an N-terminal His6-TEV vector tag with a 2-aa Gly-Ser spacer, ENLYFQ|GS, since P1'=Pro sterically blocks flush cleavage) before direct E. coli cytosolic translation."
+        } else if arg_or_pro || host_destabilizing {
+            "Prepend initiator Met1 (or subclone behind an N-terminal cleavable His6-TEV vector tag leaving a benign Gly/Ser P1' spacer rather than flush tag cleavage) before direct E. coli cytosolic translation."
+        } else {
+            "Prepend initiator Met1 (or subclone behind an N-terminal His6-TEV / His6-SUMO vector tag) before direct E. coli cytosolic translation."
+        }
+    } else if first_res == 'P'
+        || nd.is_some_and(pvault_core::biophysics::NDegronAuditDto::is_p1_prime_proline_degron)
+    {
+        "Prepend Met-Ala-Ala with a Kozak consensus context (or subclone behind a cleavable eukaryotic TEV expression vector tag with a 2-aa Gly-Ser spacer, ENLYFQ|GS, to avoid steric cleavage block and eukaryotic GID4 Pro/N-degron recognition) before direct cytosolic translation."
+    } else if nd.is_some_and(pvault_core::biophysics::NDegronAuditDto::is_p2_prime_proline_degron) {
+        "Prepend Met-Ala with a Kozak consensus context (or subclone behind a cleavable eukaryotic TEV expression vector tag leaving a stabilizing Ser/Ala P1' spacer, ENLYFQ|S, rather than flush tag cleavage) before direct cytosolic translation."
+    } else if is_eukaryotic_bare_met_destabilized(first_res, nd) {
+        "Prepend NatA-stabilized Met-Ala or Met-Ser with a Kozak consensus context (or subclone behind a cleavable eukaryotic TEV expression vector tag leaving a stabilizing Ser/Ala P1' spacer, ENLYFQ|S, rather than flush tag cleavage) before direct cytosolic translation."
+    } else if arg_or_pro || host_destabilizing {
+        "Prepend initiator Met1 with a Kozak consensus context (or subclone behind a cleavable eukaryotic TEV expression vector tag leaving a stabilizing Ser/Ala P1' spacer, ENLYFQ|S, rather than flush tag cleavage) before direct cytosolic translation."
+    } else {
+        "Prepend initiator Met1 with a Kozak consensus context (or subclone behind a cleavable eukaryotic expression vector tag) before direct cytosolic translation."
+    }
+}
+
 pub(super) fn append_chain_nterm_and_cap_diagnostics(
     chain: &ChainViabilityDto,
     term_arch: &TerminalArchitecture<'_>,
@@ -631,11 +695,11 @@ pub(super) fn append_chain_nterm_and_cap_diagnostics(
     if missing_met {
         let start_1b = cp.mature_span.map_or(1, |s| s.start_1based());
         let met_span = ConstructSpan1::from_raw_1based(start_1b, start_1b);
-        let met_remediation = if policy.effective_host.is_ecoli() {
-            "Prepend initiator Met1 (or subclone behind an N-terminal His6-TEV / His6-SUMO vector tag) before direct E. coli cytosolic translation."
-        } else {
-            "Prepend initiator Met1 with a Kozak consensus context (or subclone behind a cleavable eukaryotic expression vector tag) before direct cytosolic translation."
-        };
+        let met_remediation = format_missing_initiator_met_remediation(
+            first_res,
+            cp.mature_n_degron.as_ref(),
+            policy.effective_host,
+        );
         out.push(
             ConstructDiagnosticItemDto::for_chain(
                 chain,

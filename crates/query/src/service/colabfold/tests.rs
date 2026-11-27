@@ -1,7 +1,8 @@
 use super::super::VaultService;
+use super::template_resolver::UniqueSeqCandidateBuffer;
 use super::templates::{
     ColabFoldTemplateBundleState, PendingMmcifChainSlice, ProjectedQuery3DiSeed,
-    UniqueSeqCandidateBuffer, coalesce_pending_cif_slices, template_hit_composite_score,
+    coalesce_pending_cif_slices, template_hit_composite_score,
 };
 use super::*;
 use crate::colabfold::{ColabFoldSearchMode, ColabFoldTemplateMode};
@@ -789,7 +790,8 @@ fn colabfold_tarball_batch_py_simulation_paired_only_and_zero_nul_in_standalone_
 
 #[test]
 fn test_spoofed_header_accession_rejected_while_homologous_header_admitted() {
-    use super::templates::{UniqueSeqCandidateBuffer, extend_verified_header_accession_candidates};
+    use super::template_resolver::UniqueSeqCandidateBuffer;
+    use super::templates::extend_verified_header_accession_candidates;
     use pvault_core::types::StructureSource;
     use pvault_storage::p3d::{P3dSourceFilter, StructureVaultReader, StructureVaultWriter};
 

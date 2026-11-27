@@ -1,6 +1,7 @@
 //! `ColabFold` Archive Synthesis (`pvault_query::service::colabfold`).
 
 mod orchestrate;
+pub mod template_resolver;
 mod templates;
 
 #[cfg(test)]

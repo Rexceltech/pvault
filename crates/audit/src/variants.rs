@@ -1,11 +1,12 @@
 //! `RM-116` Synthesized Construct Variant Panel Compiler
 //! (`pvault_query::service::audit::variants`).
 
-use super::chain_eval::CropDecision;
+use super::chain_eval::{CropDecision, IgBiologyClass};
 use super::crop_3d::{crop_decision_variant_span, resolve_intent_crop_decision};
 #[cfg(test)]
 use super::dto::ChainViabilityDto;
 use super::dto::{ChainSurfaceAuditDto, SynthesizedConstructVariantDto, VariantMutationDto};
+use super::surface_and_rescue::PutativeConservedDisulfidePair;
 use pvault_core::biophysics::{
     AaComposition, BiophysicsSummaryDto, BufferZoneVerdict, ConstructCompartmentIntent,
     SolubleCoreCropDto, classify_buffer_zone_ph74,
@@ -228,10 +229,21 @@ impl VariantColloidalGate {
     }
 }
 
+/// Internal biological cysteine-protection context excluding native `FullIgHeavy` core-hinge
+/// `C-x(2)-C` disulfides (`INV-HINGE-CYS-SCRUB-EXCLUSION-3`) and putative conserved disulfides on
+/// lower-resolution/homolog templates (`INV-3D-PUTATIVE-CONSERVED-DISULFIDE-LOWRES-2`) from
+/// mutagenic `cys_scrubbed` variants.
+#[derive(Copy, Clone, Debug, Default)]
+pub(crate) struct VariantProtectedCys<'a> {
+    pub(crate) ig_class: IgBiologyClass,
+    pub(crate) putative_lowres_conserved_disulfides: &'a [PutativeConservedDisulfidePair],
+}
+
 fn collect_gated_cys_scrub_candidates(
     ctx: &VariantSynthesisContext<'_>,
     surf: &ChainSurfaceAuditDto,
     allowed_span: ConstructSpan1,
+    protected_cys: VariantProtectedCys<'_>,
 ) -> Vec<ConstructPos1> {
     let mut ranked: Vec<(u8, f32, ConstructPos1)> = Vec::new();
     for cys in &surf.exposed_free_cysteines {
@@ -249,6 +261,15 @@ fn collect_gated_cys_scrub_candidates(
                 .metal_coordinated_residues
                 .binary_search(&cys.residue_1based)
                 .is_ok()
+            || (protected_cys.ig_class.is_full_ig_heavy()
+                && crate::linkers_orthologs::is_igg_core_hinge_cys(
+                    ctx.raw_residues,
+                    cys.residue_1based,
+                ))
+            || protected_cys
+                .putative_lowres_conserved_disulfides
+                .iter()
+                .any(|pair| pair.contains(cys.residue_1based))
         {
             continue;
         }
@@ -327,6 +348,17 @@ pub fn synthesize_variant_panel_from_components(
 pub fn synthesize_variant_panel_with_context(
     ctx: &VariantSynthesisContext<'_>,
 ) -> Vec<SynthesizedConstructVariantDto> {
+    synthesize_variant_panel_with_protected_cys(ctx, VariantProtectedCys::default())
+}
+
+/// Internal entry point honoring [`VariantProtectedCys`] (native `IgG` core-hinge cysteines and
+/// low-resolution putative conserved disulfide pairs; `INV-HINGE-CYS-SCRUB-EXCLUSION-3`,
+/// `INV-3D-PUTATIVE-CONSERVED-DISULFIDE-LOWRES-2`).
+#[must_use]
+pub(crate) fn synthesize_variant_panel_with_protected_cys(
+    ctx: &VariantSynthesisContext<'_>,
+    protected_cys: VariantProtectedCys<'_>,
+) -> Vec<SynthesizedConstructVariantDto> {
     let raw_residues = ctx.raw_residues;
     if raw_residues.is_empty() {
         return Vec::new();
@@ -355,7 +387,7 @@ pub fn synthesize_variant_panel_with_context(
     if !ctx.include_mutagenic_rescue {
         return panel;
     }
-    append_cys_scrubbed_variant(ctx, colloidal_gate, wt_gravy, &mut panel);
+    append_cys_scrubbed_variant(ctx, colloidal_gate, wt_gravy, protected_cys, &mut panel);
 
     if let Some(rescue) = ctx.construct_rescue {
         append_pross_and_serp_variants(
@@ -462,6 +494,7 @@ fn append_cys_scrubbed_variant(
     ctx: &VariantSynthesisContext<'_>,
     colloidal_gate: VariantColloidalGate,
     wt_gravy: f32,
+    protected_cys: VariantProtectedCys<'_>,
     panel: &mut Vec<SynthesizedConstructVariantDto>,
 ) {
     let base = colloidal_gate.base;
@@ -471,7 +504,8 @@ fn append_cys_scrubbed_variant(
     if surf.exposed_free_cysteines.is_empty() {
         return;
     }
-    let chosen_positions = collect_gated_cys_scrub_candidates(ctx, surf, base.mature_biophys_span);
+    let chosen_positions =
+        collect_gated_cys_scrub_candidates(ctx, surf, base.mature_biophys_span, protected_cys);
     if chosen_positions.is_empty() {
         return;
     }

@@ -32,6 +32,7 @@ mod wave1a_hygiene_and_batch;
 mod wave1b_pdom_novelty_and_hygiene;
 mod wave1b_topology_cofactors_rescue;
 mod wave1c_fitness_epistasis_compaction;
+mod wave2_pr4_templates_hygiene;
 mod wave2a_fusion_cargo_bifurcation;
 mod wave2a_multidomain_cover;
 mod wave2a_nglyc_tm_corrob;
@@ -94,6 +95,7 @@ fn category_for_code(code: crate::AuditDiagnosticCode) -> ConstructDiagnosticCat
         | C::DisulfideInCytosolic
         | C::ExposedFreeCysteine3d
         | C::OddCysteineCountSecreted
+        | C::PutativeConservedDisulfideLowres
         | C::Surface3dAndCysPass
         | C::Surface3dSkipped => ConstructDiagnosticCategory::SurfaceAndDisulfide,
         C::BufferSolubilityPh74Pass

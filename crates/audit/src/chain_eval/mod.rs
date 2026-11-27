@@ -691,6 +691,7 @@ struct SingleTemplateSurface3dArgs<'a> {
     crop_3d_ctx: ChainEvoCrop3dContext,
     hoisted: Option<&'a HoistedClusterEpistasisTable>,
     cleavage_opts: CleavageEvalOptions,
+    labeled_domains: &'a [crate::linkers_orthologs::LabeledDomainSpan],
     mpnn_models: Option<&'a pvault_query::service::MpnnModelSet>,
 }
 
@@ -706,6 +707,7 @@ fn evaluate_single_template_3d_surface_and_rescue<S: VaultStorage>(
         crop_3d_ctx,
         hoisted,
         cleavage_opts,
+        labeled_domains,
         mpnn_models,
     } = *args;
     let chain_slice = input.chain.as_polypeptide_slice();
@@ -730,6 +732,7 @@ fn evaluate_single_template_3d_surface_and_rescue<S: VaultStorage>(
             quaternary_interface_mask: spine.quaternary_interface_mask.as_ref(),
             interchain_disulfide_mask: spine.interchain_disulfide_mask.as_ref(),
             msa_conservation,
+            labeled_domains,
             cleavage_opts,
         },
     );
@@ -2939,6 +2942,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     cleavage_opts: args.cleavage_opts,
                     antibody_ig_v: crop_3d_ctx.ig_class.is_antibody_ig_v(),
                     topology_class: crop_3d_ctx.topology_class,
+                    labeled_domains: &domain_arch.pre_domak_pdom().spans,
                 },
             );
             apply_composite_domain_3d_outcome(evo_3d, composite);
@@ -2971,6 +2975,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     crop_3d_ctx: *crop_3d_ctx,
                     hoisted: stage3.hoisted,
                     cleavage_opts: args.cleavage_opts,
+                    labeled_domains: &domain_arch.pre_domak_pdom().spans,
                     mpnn_models: self.mpnn_models(),
                 },
                 mpnn_cache,

@@ -1072,20 +1072,24 @@ fn match_protease_at(
     None
 }
 
-#[derive(Copy, Clone)]
-struct BlockedProteaseCandidate {
-    label: &'static str,
-    motif_start: usize,
-    core_len: usize,
-    motif_end: usize,
-    p1_prime: Residue,
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BlockedProteaseCandidate {
+    pub(crate) label: &'static str,
+    pub(crate) motif_start: usize,
+    pub(crate) core_len: usize,
+    pub(crate) motif_end: usize,
+    pub(crate) p1_prime: Residue,
 }
 
 impl BlockedProteaseCandidate {
-    fn to_status(self) -> Option<ProteaseSiteStatus> {
+    pub(crate) fn motif_span(self) -> Option<ConstructSpan1> {
         let s1 = u16::try_from(self.motif_start.saturating_add(1)).ok()?;
         let e1 = u16::try_from(self.motif_start.saturating_add(self.core_len)).ok()?;
-        let motif_span = ConstructSpan1::from_raw_1based(s1, e1)?;
+        ConstructSpan1::from_raw_1based(s1, e1)
+    }
+
+    fn to_status(self) -> Option<ProteaseSiteStatus> {
+        let motif_span = self.motif_span()?;
         Some(ProteaseSiteStatus::Blocked {
             label: self.label,
             motif_span,
@@ -1094,10 +1098,11 @@ impl BlockedProteaseCandidate {
     }
 }
 
-/// Matches strictly canonical `P1' == Pro` steric protease blocks (`ENLYFQ|P`, `LEVLFQ|P`
-/// missing `G` per Cordingley et al. 1990, `IEGR|P`, `IDGR|P`, `DDDDK|P` outside `FLAG`,
-/// `WELQ|P`) at `0`-based index `pos` (`INV-SEAM-4`).
-fn match_blocked_protease_at(
+/// Matches canonical `P1' == Pro` steric protease blocks (`ENLYFQ|P`, `LEVLFQ|P`, `IEGR|P`,
+/// `IDGR|P`, `DDDDK|P` outside `FLAG`, `WELQ|P`) AND non-canonical HRV-3C `LEVLFQ|XP` where
+/// `P1' != Gly` precedes `P2' == Pro` (e.g., `LEVLFQ|AP`; Cordingley et al. 1990 *J. Biol. Chem.*
+/// 265:9062-9065) at `0`-based index `pos` (`INV-SEAM-4`, `INV-HRV3C-NONCANONICAL-P1P2-BLOCK-5`).
+pub(crate) fn match_blocked_protease_at(
     residues: &[Residue],
     pos: usize,
     allow_welqut: bool,
@@ -1112,14 +1117,27 @@ fn match_blocked_protease_at(
             p1_prime: Residue::P,
         });
     }
-    if matches_prefix(rem, &HRV3C_CORE) && rem.get(6) == Some(&Residue::P) {
-        return Some(BlockedProteaseCandidate {
-            label: "HRV-3C (LEVLFQ↓GP)",
-            motif_start: pos,
-            core_len: 6,
-            motif_end: pos + 7,
-            p1_prime: Residue::P,
-        });
+    if matches_prefix(rem, &HRV3C_CORE) {
+        if rem.get(6) == Some(&Residue::P) {
+            return Some(BlockedProteaseCandidate {
+                label: "HRV-3C (LEVLFQ↓GP)",
+                motif_start: pos,
+                core_len: 6,
+                motif_end: pos + 7,
+                p1_prime: Residue::P,
+            });
+        }
+        if let (Some(&p1_prime), Some(&Residue::P)) = (rem.get(6), rem.get(7))
+            && p1_prime != Residue::G
+        {
+            return Some(BlockedProteaseCandidate {
+                label: "HRV-3C (LEVLFQ↓GP)",
+                motif_start: pos,
+                core_len: 6,
+                motif_end: pos + 8,
+                p1_prime,
+            });
+        }
     }
     if rem.len() >= 5
         && rem[0] == Residue::I
@@ -1710,7 +1728,26 @@ mod tests {
         assert_eq!(c_lbl, "HRV-3C (LEVLFQ↓GP)");
         assert_eq!(c_p1p, Residue::P);
 
-        // Canonical HRV-3C (LEVLFQ|GP) remains Cleavable; non-canonical LEVLFQ|A remains None
+        // Non-canonical HRV-3C LEVLFQ|AP (P1'=Ala before P2'=Pro, Cordingley et al. 1990) is Blocked
+        // at both termini while canonical LEVLFQ|GP stays Cleavable and LEVLFQ|AD... stays None.
+        let n_ap_str = format!("MGSSHHHHHHSSGLEVLFQAP{cargo}");
+        let n_ap: Vec<Residue> = n_ap_str.bytes().filter_map(Residue::from_ascii).collect();
+        let n_ap_scan = scan_terminal_engineering_cassettes(&n_ap, None);
+        assert!(n_ap_scan.n_protease.is_blocked());
+        let (ap_lbl, ap_span, ap_p1p) = n_ap_scan.n_protease.blocked().expect("blocked LEVLFQ|AP");
+        assert_eq!(ap_lbl, "HRV-3C (LEVLFQ↓GP)");
+        assert_eq!(ap_span, ConstructSpan1::from_raw_1based(14, 19).unwrap());
+        assert_eq!(ap_p1p, Residue::A);
+
+        let c_ap_str = format!("{cargo}GGSLEVLFQAPHHHHHH");
+        let c_ap: Vec<Residue> = c_ap_str.bytes().filter_map(Residue::from_ascii).collect();
+        let c_ap_scan = scan_terminal_engineering_cassettes(&c_ap, None);
+        assert!(c_ap_scan.c_protease.is_blocked());
+        let (cap_lbl, _, cap_p1p) = c_ap_scan.c_protease.blocked().expect("blocked C LEVLFQ|AP");
+        assert_eq!(cap_lbl, "HRV-3C (LEVLFQ↓GP)");
+        assert_eq!(cap_p1p, Residue::A);
+
+        // Canonical HRV-3C (LEVLFQ|GP) remains Cleavable; non-canonical LEVLFQ|AD... remains None
         let ok_str = format!("MGSSHHHHHHSSGLEVLFQGP{cargo}");
         let ok_res: Vec<Residue> = ok_str.bytes().filter_map(Residue::from_ascii).collect();
         let ok_scan = scan_terminal_engineering_cassettes(&ok_res, None);

@@ -1201,6 +1201,12 @@ pub(crate) struct SurfaceCysEvalContext<'a> {
     pub(crate) ig_class: super::biology::IgBiologyClass,
     pub(crate) copy_stoichiometry: super::biology::ChainCopyStoichiometry,
     pub(crate) expressed_residues: &'a [Residue],
+    pub(crate) putative_lowres_conserved_disulfides:
+        &'a [crate::surface_and_rescue::PutativeConservedDisulfidePair],
+    /// Active 1-based slice bounds (`None` on full-length raw views; `Some(rec_span)` on
+    /// `post_crop` views) used to filter `putative_lowres_conserved_disulfides` strictly to
+    /// pairs whose both endpoints reside within the active slice.
+    pub(crate) active_slice_span: Option<ConstructSpan1>,
 }
 
 /// Single-authority 3D surface & cysteine redox evaluation outcome (`INV-W0-4`,
@@ -1220,6 +1226,14 @@ pub(crate) enum SurfaceCysEval {
         actionable_exposed_free_cys: Vec<pvault_3d::ExposedFreeCysDto>,
         actionable_exposed_free_cys_total_count: u16,
         suppressed_exposed_free_cys_count: u16,
+        /// Unique `ExposedFreeThiol` endpoints suppressed by `putative_lowres_conserved_disulfides`
+        /// (strictly disjoint from `suppressed_exposed_free_cys_count` membrane suppression; `0`
+        /// under `Membrane` intent; `1` for Exposed+Buried, `2` for Exposed+Exposed).
+        putative_disulfide_suppressed_exposed_count: u16,
+        /// Putative conserved intrachain disulfide pairs in the active slice on lower-resolution
+        /// (`> 2.2 Å`) or homolog (`< 98%` ID) templates (`INV-3D-PUTATIVE-CONSERVED-DISULFIDE-LOWRES-2`).
+        putative_lowres_conserved_disulfides:
+            Vec<crate::surface_and_rescue::PutativeConservedDisulfidePair>,
         /// Subset of `actionable_exposed_free_cys` matching canonical `IgG` core-hinge `C-x(2)-C`
         /// HC–HC disulfide positions on a single-copy `FullIgHeavy` (`H1`/`H1L1`) submission.
         unpaired_igg_hinge_cys: Vec<ConstructPos1>,
@@ -1373,6 +1387,81 @@ fn collect_unpaired_igg_hinge_cys(
         .collect()
 }
 
+struct PartitionedExposedFreeCys {
+    actionable: Vec<pvault_3d::ExposedFreeCysDto>,
+    actionable_total_count: u16,
+    suppressed_count: u16,
+    putative_suppressed_count: u16,
+    active_putative: Vec<crate::surface_and_rescue::PutativeConservedDisulfidePair>,
+}
+
+fn partition_exposed_free_cys(
+    s: &ChainSurfaceAuditDto,
+    ctx: &SurfaceCysEvalContext<'_>,
+) -> PartitionedExposedFreeCys {
+    let total_exposed = s
+        .exposed_free_cysteines_total_count
+        .max(u16::try_from(s.exposed_free_cysteines.len()).unwrap_or(u16::MAX));
+    if ctx.intent == ConstructCompartmentIntent::Membrane {
+        // Under Membrane intent all `total_exposed` Cys are already membrane-suppressed;
+        // keep `putative_suppressed_count = 0` so handshake-lemma parity never double-counts
+        // suppressed endpoints (`INV-3D-PUTATIVE-CONSERVED-DISULFIDE-LOWRES-2`).
+        return PartitionedExposedFreeCys {
+            actionable: Vec::new(),
+            actionable_total_count: 0,
+            suppressed_count: total_exposed,
+            putative_suppressed_count: 0,
+            active_putative: Vec::new(),
+        };
+    }
+    let active_putative: Vec<crate::surface_and_rescue::PutativeConservedDisulfidePair> = ctx
+        .putative_lowres_conserved_disulfides
+        .iter()
+        .copied()
+        .filter(|pair| {
+            ctx.active_slice_span.is_none_or(|span| {
+                span.contains(pair.res_i_1based) && span.contains(pair.res_j_1based)
+            })
+        })
+        .collect();
+    let mut putative_exposed_endpoints: Vec<ConstructPos1> =
+        Vec::with_capacity(active_putative.len().saturating_mul(2));
+    for pair in &active_putative {
+        if pair.res_i_exposed {
+            putative_exposed_endpoints.push(pair.res_i_1based);
+        }
+        if pair.res_j_exposed {
+            putative_exposed_endpoints.push(pair.res_j_1based);
+        }
+    }
+    putative_exposed_endpoints.sort_unstable();
+    putative_exposed_endpoints.dedup();
+    let putative_suppressed_exposed = u16::try_from(putative_exposed_endpoints.len())
+        .unwrap_or(u16::MAX)
+        .min(total_exposed);
+    let actionable: Vec<pvault_3d::ExposedFreeCysDto> = s
+        .exposed_free_cysteines
+        .iter()
+        .copied()
+        .filter(|c| {
+            !active_putative
+                .iter()
+                .any(|pair| pair.contains(c.residue_1based))
+        })
+        .collect();
+    let filtered_len_u16 = u16::try_from(actionable.len()).unwrap_or(u16::MAX);
+    let actionable_total_count = total_exposed
+        .saturating_sub(putative_suppressed_exposed)
+        .max(filtered_len_u16);
+    PartitionedExposedFreeCys {
+        actionable,
+        actionable_total_count,
+        suppressed_count: 0,
+        putative_suppressed_count: total_exposed.saturating_sub(actionable_total_count),
+        active_putative,
+    }
+}
+
 impl SurfaceCysEval {
     /// Derives [`Self`] in expressed coordinates from the active `surface_audit` and cohesive
     /// [`SurfaceCysEvalContext`] (`RW-3`, `RW-7`).
@@ -1384,20 +1473,8 @@ impl SurfaceCysEval {
         let Some(s) = surf else {
             return Self::Skipped;
         };
-        let total_exposed = s
-            .exposed_free_cysteines_total_count
-            .max(u16::try_from(s.exposed_free_cysteines.len()).unwrap_or(u16::MAX));
-        let (
-            actionable_exposed_free_cys,
-            actionable_exposed_free_cys_total_count,
-            suppressed_exposed_free_cys_count,
-        ) = if ctx.intent == ConstructCompartmentIntent::Membrane {
-            (Vec::new(), 0, total_exposed)
-        } else {
-            (s.exposed_free_cysteines.clone(), total_exposed, 0)
-        };
-        let unpaired_igg_hinge_cys =
-            collect_unpaired_igg_hinge_cys(&actionable_exposed_free_cys, ctx);
+        let exposed = partition_exposed_free_cys(s, ctx);
+        let unpaired_igg_hinge_cys = collect_unpaired_igg_hinge_cys(&exposed.actionable, ctx);
         let pairs_len_u16 = u16::try_from(s.disulfide_pairs.len()).unwrap_or(u16::MAX);
         let disulfide_pairs_total_count = s.disulfide_pairs_total_count.max(pairs_len_u16);
         let has_flavin = has_flavin_prosthetic_cofactor(ctx.cofactors);
@@ -1446,9 +1523,11 @@ impl SurfaceCysEval {
             && !has_fes
             && !has_soft_thiolate_metal_cage(ctx.cofactors, s);
         Self::Audited {
-            actionable_exposed_free_cys,
-            actionable_exposed_free_cys_total_count,
-            suppressed_exposed_free_cys_count,
+            actionable_exposed_free_cys: exposed.actionable,
+            actionable_exposed_free_cys_total_count: exposed.actionable_total_count,
+            suppressed_exposed_free_cys_count: exposed.suppressed_count,
+            putative_disulfide_suppressed_exposed_count: exposed.putative_suppressed_count,
+            putative_lowres_conserved_disulfides: exposed.active_putative,
             unpaired_igg_hinge_cys,
             disulfide_pairs_total_count,
             structural_disulfide_pairs_count,
@@ -1480,6 +1559,8 @@ impl SurfaceCysEval {
                 ig_class: super::biology::IgBiologyClass::None,
                 copy_stoichiometry: super::biology::ChainCopyStoichiometry::SingleCopy,
                 expressed_residues: &[],
+                putative_lowres_conserved_disulfides: &[],
+                active_slice_span: None,
             },
         )
     }

@@ -14,17 +14,19 @@ use crate::chain_eval::frames::{
     ResolvedTemplateCatalog, is_low_complexity_sequence,
     is_unmodeled_or_low_complexity_p3d_chain_with_table,
 };
-use pvault_core::types::{P3dChainId, RawChainAssemblyMeta, SeqHash64, SeqId, StructureSource};
+use pvault_core::types::{P3dChainId, RawChainAssemblyMeta, SeqId, StructureSource};
 use pvault_query::colabfold::ParsedFastaChain;
-use pvault_query::reader::{StructureVaultSearchExt, VaultSearchExt};
+use pvault_query::reader::StructureVaultSearchExt;
+use pvault_query::service::colabfold::template_resolver::{
+    P1dFallbackSpec, SeqHashProbePolicy, for_each_p1d_hit_with_seq_hash_siblings,
+    for_each_seq_hash_p3d_candidate, search_p1d_homolog_cids,
+};
 use pvault_query::service::colabfold::{
     ChainClusterHitCsr, ChainStructuralHitCsr, hit_raw_accession_source, passes_template_hit_gate,
     split_colabfold_template_and_chain,
 };
 use pvault_storage::backend::VaultStorage;
-use pvault_storage::p3d::{
-    CrossTableJoinKey, LocalP3dMmapStorage, P3dStructuralSearchHitDto, StructureVaultReader,
-};
+use pvault_storage::p3d::{LocalP3dMmapStorage, P3dStructuralSearchHitDto, StructureVaultReader};
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 
@@ -67,7 +69,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             return;
         }
 
-        let mut class_pdb_maps: Vec<BTreeMap<[u8; 4], P3dChainId>> = classes
+        let mut class_ranked_maps: Vec<BTreeMap<[u8; 4], (ClassPdbRepRank, P3dChainId)>> = classes
             .iter()
             .map(|c_indices| {
                 collect_class_experimental_pdb_map(
@@ -81,18 +83,31 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             })
             .collect();
 
-        // INV-D3-P1D-MULTIMER-FALLBACK-2: zero-overhead fast path; fall back to `.p3d.p1d`
-        // sequence homology + `BySeqHash` expansion strictly when `.p3djoin` + direct hits
-        // yield 0 shared experimental PDB stems (e.g., humanized/engineered antibodies or
-        // synthetic binders whose chains do not share a single UniProt cluster).
+        // INV-TEMPLATE-UNIFIED-RESOLVER-1 / INV-D3-P1D-MULTIMER-FALLBACK-2: single-pass bounded
+        // `.p3d.p1d` fallback — zero overhead on solved/exact complexes where `per_chain_hits` or
+        // exact rank-0 `BySeqHash`/95%-ID stems already cover all equivalence classes with distinct
+        // `P3dChainId`s, while still rescuing novel and point-mutated SP-prepended heteromers in
+        // ONE pass (retiring the legacy second-chance `.p3d.p1d` refinement block).
         let needs_p1d_fallback = if classes.len() >= 2 {
-            !has_any_shared_pdb_stem(&class_pdb_maps)
+            !has_any_shared_pdb_stem(&class_ranked_maps)
+                || (!has_already_solved_exact_shared_stem_in_hits(p3d, &classes, per_chain_hits)
+                    && !has_all_class_distinct_rank0_stem(&class_ranked_maps))
         } else {
-            class_pdb_maps.first().is_some_and(BTreeMap::is_empty)
+            class_ranked_maps.first().is_some_and(BTreeMap::is_empty)
         };
         if needs_p1d_fallback {
-            augment_class_pdb_maps_with_p1d_fallback(p3d, chains, &classes, &mut class_pdb_maps);
+            augment_class_pdb_maps_with_p1d_fallback(p3d, chains, &classes, &mut class_ranked_maps);
         }
+
+        let class_pdb_maps: Vec<BTreeMap<[u8; 4], P3dChainId>> = class_ranked_maps
+            .into_iter()
+            .map(|ranked| {
+                ranked
+                    .into_iter()
+                    .map(|(pdb_id, (_, cid))| (pdb_id, cid))
+                    .collect()
+            })
+            .collect();
 
         let existing_cids_per_class =
             collect_common_existing_cids_per_class(&classes, per_chain_hits);
@@ -116,27 +131,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             &proposed_cids,
             per_chain_hits,
         );
-
-        // Second-chance bounded `.p3d.p1d` refinement for mutated SP-prepended heteromers (e.g.,
-        // point-mutated humanized Fabs on germline Swiss-Prot): only runs when `.p3djoin` found
-        // shared stems yet evaluated hits still lack a >= 95%-ID solved shared co-complex.
-        if classes.len() >= 2
-            && !needs_p1d_fallback
-            && !has_already_solved_exact_shared_stem_in_hits(p3d, &classes, per_chain_hits)
-        {
-            augment_class_pdb_maps_with_p1d_fallback(p3d, chains, &classes, &mut class_pdb_maps);
-            let refreshed_existing =
-                collect_common_existing_cids_per_class(&classes, per_chain_hits);
-            let p1d_proposals =
-                select_heteromer_augment_cids(p3d, &classes, &class_pdb_maps, &refreshed_existing);
-            let _ = evaluate_and_merge_class_proposals_by_exact_cargo(
-                p3d,
-                chains,
-                &classes,
-                &p1d_proposals,
-                per_chain_hits,
-            );
-        }
     }
 
     /// Unions experimental `.p3d` templates resolved in Phase A (`ResolvedTemplateCatalog`) into
@@ -204,12 +198,12 @@ pub(super) fn parse_experimental_pdb_id_4(raw_acc: &str, chain_id: u32) -> Optio
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct ClassPdbRepRank {
-    cluster_rank: u16,
-    inv_in_assembly1: core::cmp::Reverse<bool>,
-    inv_span_len: core::cmp::Reverse<u16>,
-    resolution_nulls_last: u16,
-    chain_id: u32,
+pub(crate) struct ClassPdbRepRank {
+    pub(crate) cluster_rank: u16,
+    pub(crate) inv_in_assembly1: core::cmp::Reverse<bool>,
+    pub(crate) inv_span_len: core::cmp::Reverse<u16>,
+    pub(crate) resolution_nulls_last: u16,
+    pub(crate) chain_id: u32,
 }
 
 fn upsert_class_pdb_rep(
@@ -262,45 +256,44 @@ fn collect_class_experimental_pdb_map<S: VaultStorage>(
     chain_indices: &[usize],
     primary_clusters: &ChainClusterHitCsr,
     per_chain_hits: &ChainStructuralHitCsr,
-) -> BTreeMap<[u8; 4], P3dChainId> {
+) -> BTreeMap<[u8; 4], (ClassPdbRepRank, P3dChainId)> {
     let packed_table = p3d.packed_residue_table();
     let mut ranked: BTreeMap<[u8; 4], (ClassPdbRepRank, P3dChainId)> = BTreeMap::new();
-    let mut seen_hashes: BTreeSet<u64> = BTreeSet::new();
     for &c_idx in chain_indices {
         for hit in per_chain_hits.hits_for_chain(c_idx) {
             if let Some(cid) = P3dChainId::new(hit.chain_id)
                 && let Some(pdb_id) =
                     parse_experimental_pdb_id_4(hit_raw_accession_source(hit), hit.chain_id)
             {
-                upsert_class_pdb_rep(p3d, packed_table.as_ref(), &mut ranked, pdb_id, cid, 0);
+                // INV-TEMPLATE-UNIFIED-RESOLVER-1: restrict `cluster_rank == 0` strictly to
+                // exact/solved (`>= 95% ID, >= 90% cov`) direct hits so `< 95%`-ID homologs
+                // (rank 1) never falsely short-circuit bounded `.p3d.p1d` fallback.
+                let hit_rank = u16::from(!(hit.pct_id_1d >= 95 && hit.cov_query >= 90));
+                upsert_class_pdb_rep(
+                    p3d,
+                    packed_table.as_ref(),
+                    &mut ranked,
+                    pdb_id,
+                    cid,
+                    hit_rank,
+                );
             }
         }
-        let probe_seq_hash =
-            |residues: &[pvault_core::types::Residue],
-             seen: &mut BTreeSet<u64>,
-             out: &mut BTreeMap<[u8; 4], (ClassPdbRepRank, P3dChainId)>| {
-                let q_hash = SeqHash64::compute(residues);
-                if seen.insert(q_hash.get()) {
-                    for cid in p3d.resolve_join(CrossTableJoinKey::BySeqHash(q_hash)) {
-                        if let Some(sid) = SeqId::new(cid.get())
-                            && let Ok(acc) = p3d.metadata().get_accession(sid)
-                            && let Some(pdb_id) = parse_experimental_pdb_id_4(&acc, cid.get())
-                        {
-                            upsert_class_pdb_rep(p3d, packed_table.as_ref(), out, pdb_id, cid, 0);
-                        }
-                    }
+        for_each_seq_hash_p3d_candidate(
+            p3d,
+            &chains[c_idx].residues,
+            SeqHashProbePolicy::RawAndSpMature {
+                sp_cleavage_override: None,
+            },
+            |cid| {
+                if let Some(sid) = SeqId::new(cid.get())
+                    && let Ok(acc) = p3d.metadata().get_accession(sid)
+                    && let Some(pdb_id) = parse_experimental_pdb_id_4(&acc, cid.get())
+                {
+                    upsert_class_pdb_rep(p3d, packed_table.as_ref(), &mut ranked, pdb_id, cid, 0);
                 }
-            };
-        let residues = &chains[c_idx].residues;
-        probe_seq_hash(residues, &mut seen_hashes, &mut ranked);
-        if let Some(sp_pos) = pvault_core::biophysics::signal_peptide_cleavage_pos(
-            pvault_core::types::PolypeptideSlice::full_length(residues),
-        ) {
-            let cut = usize::from(sp_pos);
-            if cut > 0 && cut.saturating_add(16) <= residues.len() {
-                probe_seq_hash(&residues[cut..], &mut seen_hashes, &mut ranked);
-            }
-        }
+            },
+        );
     }
     for &c_idx in chain_indices {
         for (rank_idx, hit) in primary_clusters
@@ -314,7 +307,7 @@ fn collect_class_experimental_pdb_map<S: VaultStorage>(
             if !admitted {
                 continue;
             }
-            let c_rank = u16::try_from(rank_idx.saturating_add(1)).unwrap_or(u16::MAX);
+            let c_rank = u16::try_from(rank_idx.saturating_add(2)).unwrap_or(u16::MAX);
             for raw_entry in svc.cluster_pdb_entries(hit.cluster_id) {
                 if let Some(cid) = raw_entry.chain_id() {
                     upsert_class_pdb_rep(
@@ -330,12 +323,9 @@ fn collect_class_experimental_pdb_map<S: VaultStorage>(
         }
     }
     ranked
-        .into_iter()
-        .map(|(pdb_id, (_, cid))| (pdb_id, cid))
-        .collect()
 }
 
-fn has_any_shared_pdb_stem(class_pdb_maps: &[BTreeMap<[u8; 4], P3dChainId>]) -> bool {
+fn has_any_shared_pdb_stem<V>(class_pdb_maps: &[BTreeMap<[u8; 4], V>]) -> bool {
     let mut seen_once: BTreeSet<[u8; 4]> = BTreeSet::new();
     for map in class_pdb_maps {
         for &pdb_id in map.keys() {
@@ -347,6 +337,46 @@ fn has_any_shared_pdb_stem(class_pdb_maps: &[BTreeMap<[u8; 4], P3dChainId>]) -> 
     false
 }
 
+/// Returns `true` iff `class_ranked_maps` (`len >= 2`) contains at least one experimental PDB
+/// stem present at `cluster_rank == 0` (exact `BySeqHash` or `>= 95% ID / >= 90% cov` direct hit)
+/// in **every** equivalence class with `>= class_ranked_maps.len()` distinct `P3dChainId`s across
+/// classes (`INV-TEMPLATE-UNIFIED-RESOLVER-1`).
+pub(crate) fn has_all_class_distinct_rank0_stem(
+    class_ranked_maps: &[BTreeMap<[u8; 4], (ClassPdbRepRank, P3dChainId)>],
+) -> bool {
+    if class_ranked_maps.len() < 2 {
+        return false;
+    }
+    let mut shared: Option<BTreeSet<[u8; 4]>> = None;
+    let mut stem_distinct_cids: BTreeMap<[u8; 4], BTreeSet<u32>> = BTreeMap::new();
+    for ranked in class_ranked_maps {
+        let mut cls_rank0: BTreeSet<[u8; 4]> = BTreeSet::new();
+        for (&pdb_id, &(rank, cid)) in ranked {
+            if rank.cluster_rank == 0 {
+                cls_rank0.insert(pdb_id);
+                stem_distinct_cids
+                    .entry(pdb_id)
+                    .or_default()
+                    .insert(cid.get());
+            }
+        }
+        shared = Some(match shared {
+            None => cls_rank0,
+            Some(prev) => prev.intersection(&cls_rank0).copied().collect(),
+        });
+        if shared.as_ref().is_none_or(BTreeSet::is_empty) {
+            return false;
+        }
+    }
+    shared.is_some_and(|stems| {
+        stems.iter().any(|pdb_id| {
+            stem_distinct_cids
+                .get(pdb_id)
+                .is_some_and(|cids| cids.len() >= class_ranked_maps.len())
+        })
+    })
+}
+
 /// Collects up to `MAX_P1D_FALLBACK_STEMS_PER_HIT` distinct experimental wwPDB stems from a
 /// `.p3d.p1d` hit and its `INV-P1D-COALIGNED-DEDUP-3` `BySeqHash` identical-sequence siblings,
 /// filtering out AFDB/ESM models before applying the distinct-stem cap.
@@ -356,7 +386,7 @@ fn collect_experimental_stems_for_p1d_hit(
     hit_cid: P3dChainId,
 ) -> BTreeMap<[u8; 4], (ClassPdbRepRank, P3dChainId)> {
     let mut hit_stems: BTreeMap<[u8; 4], (ClassPdbRepRank, P3dChainId)> = BTreeMap::new();
-    let mut consider_cid = |cid: P3dChainId| {
+    for_each_p1d_hit_with_seq_hash_siblings(p3d, hit_cid, |cid| {
         let Some(sid) = SeqId::new(cid.get()) else {
             return;
         };
@@ -370,18 +400,7 @@ fn collect_experimental_stems_for_p1d_hit(
             return;
         }
         upsert_class_pdb_rep(p3d, packed_table, &mut hit_stems, pdb_id, cid, 0);
-    };
-
-    consider_cid(hit_cid);
-    if let Some(entry) = p3d.index_view().chain_entry(hit_cid)
-        && let Some(seq_hash) = SeqHash64::from_raw(entry.seq_hash64)
-    {
-        for sib_cid in p3d.resolve_join(CrossTableJoinKey::BySeqHash(seq_hash)) {
-            if sib_cid != hit_cid {
-                consider_cid(sib_cid);
-            }
-        }
-    }
+    });
     hit_stems
 }
 
@@ -389,10 +408,9 @@ fn augment_class_pdb_maps_with_p1d_fallback(
     p3d: &StructureVaultReader<LocalP3dMmapStorage>,
     chains: &[ParsedFastaChain],
     classes: &[Vec<usize>],
-    class_pdb_maps: &mut [BTreeMap<[u8; 4], P3dChainId>],
+    class_ranked_maps: &mut [BTreeMap<[u8; 4], (ClassPdbRepRank, P3dChainId)>],
 ) {
-    let p1d = p3d.companion_p1d();
-    if p1d.index_view().syncmer_index().is_none() {
+    if p3d.companion_p1d().index_view().syncmer_index().is_none() {
         return;
     }
     let packed_table = p3d.packed_residue_table();
@@ -410,37 +428,21 @@ fn augment_class_pdb_maps_with_p1d_fallback(
         }) else {
             continue;
         };
-        let mut hits: Vec<_> = p1d
-            .search_homologous_clusters(&chains[rep_idx].residues, 40, None)
-            .into_iter()
-            .filter(|h| h.pct_id_to_query >= 40 && h.cov_query >= 40)
-            .collect();
-        if hits.is_empty() {
+        let hit_cids =
+            search_p1d_homolog_cids(p3d, &chains[rep_idx].residues, P1dFallbackSpec::default());
+        if hit_cids.is_empty() {
             continue;
         }
-        hits.sort_unstable_by(|a, b| {
-            b.pct_id_to_query
-                .cmp(&a.pct_id_to_query)
-                .then_with(|| b.cov_query.cmp(&a.cov_query))
-                .then_with(|| b.alignment_score.cmp(&a.alignment_score))
-                .then_with(|| a.centroid_seq_id.cmp(&b.centroid_seq_id))
-        });
 
-        let mut ranked: BTreeMap<[u8; 4], (ClassPdbRepRank, P3dChainId)> = BTreeMap::new();
-        for (&pdb_id, &cid) in &class_pdb_maps[u] {
-            upsert_class_pdb_rep(p3d, packed_table.as_ref(), &mut ranked, pdb_id, cid, 0);
-        }
+        let ranked = &mut class_ranked_maps[u];
         let mut experimental_hits_used = 0usize;
         let mut added_from_p1d = 0usize;
-        for hit in hits {
+        for hit_cid in hit_cids {
             if experimental_hits_used >= MAX_P1D_FALLBACK_HITS_PER_CLASS
                 || added_from_p1d >= MAX_P1D_FALLBACK_STEMS_PER_CLASS
             {
                 break;
             }
-            let Some(hit_cid) = P3dChainId::new(hit.centroid_seq_id.get()) else {
-                continue;
-            };
             let hit_stems =
                 collect_experimental_stems_for_p1d_hit(p3d, packed_table.as_ref(), hit_cid);
             if hit_stems.is_empty() {
@@ -448,29 +450,19 @@ fn augment_class_pdb_maps_with_p1d_fallback(
                 continue;
             }
             experimental_hits_used += 1;
-            let hit_rank = u16::try_from(experimental_hits_used).unwrap_or(u16::MAX);
+            let hit_rank =
+                u16::try_from(experimental_hits_used.saturating_add(1)).unwrap_or(u16::MAX);
             for (pdb_id, (_, cid)) in hit_stems {
                 let is_new = !ranked.contains_key(&pdb_id);
                 if is_new && added_from_p1d >= MAX_P1D_FALLBACK_STEMS_PER_CLASS {
                     break;
                 }
-                upsert_class_pdb_rep(
-                    p3d,
-                    packed_table.as_ref(),
-                    &mut ranked,
-                    pdb_id,
-                    cid,
-                    hit_rank,
-                );
+                upsert_class_pdb_rep(p3d, packed_table.as_ref(), ranked, pdb_id, cid, hit_rank);
                 if is_new && ranked.contains_key(&pdb_id) {
                     added_from_p1d += 1;
                 }
             }
         }
-        class_pdb_maps[u] = ranked
-            .into_iter()
-            .map(|(pdb_id, (_, cid))| (pdb_id, cid))
-            .collect();
     }
 }
 

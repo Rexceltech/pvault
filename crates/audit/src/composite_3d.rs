@@ -85,6 +85,7 @@ pub(crate) struct CompositeDomain3dEvalInput<'a> {
     pub(crate) cleavage_opts: CleavageEvalOptions,
     pub(crate) antibody_ig_v: bool,
     pub(crate) topology_class: crate::chain_eval::ChainTopologyClass,
+    pub(crate) labeled_domains: &'a [crate::linkers_orthologs::LabeledDomainSpan],
 }
 
 pub(crate) struct AdmittedDomainTemplate<'a> {
@@ -1224,6 +1225,7 @@ struct CompositeWindowEvalShared<'a> {
     full_topo_mask: &'a [bool],
     full_dipole_mask: &'a [bool],
     full_sp_tm_mask: &'a [bool],
+    labeled_domains: &'a [crate::linkers_orthologs::LabeledDomainSpan],
     bounds: ChainSpanBounds,
     parent_redox_ctx: crate::chain_eval::holo_propagate::SecretoryRedoxContext,
     collect_raw_tail: bool,
@@ -1245,6 +1247,8 @@ pub(crate) struct CompositeWindowAccumulators {
     pub(crate) raw_tail_buried_free_cysteines_count: u16,
     pub(crate) disulfide_bonded_cys_1based: Vec<ConstructPos1>,
     pub(crate) redox_occupied_cys_1based: Vec<ConstructPos1>,
+    pub(crate) putative_lowres_conserved_disulfides:
+        Vec<crate::surface_and_rescue::PutativeConservedDisulfidePair>,
 }
 
 fn merge_domain_completeness(
@@ -1621,8 +1625,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             acc,
         );
 
-        let (per_res, summary, atom_topo_mask, disulfide_untrusted_mask) =
-            run_composite_window_hse_sap(&dom, win_slice, shared, &win_holo);
+        let CompositeWindowHseOutput {
+            per_res,
+            summary,
+            atom_topo_mask,
+            atom_iface_mask,
+            disulfide_untrusted_mask,
+        } = run_composite_window_hse_sap(&dom, win_slice, shared, &win_holo);
 
         accumulate_window_cys_and_tail(
             &dom,
@@ -1630,6 +1639,30 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             &per_res,
             disulfide_untrusted_mask.as_deref(),
             acc,
+        );
+        let win_msa_ctx = dom.cached_evo.and_then(|evo| {
+            evo.aligned_win_cols
+                .as_deref()
+                .map(|cols| MsaAtomConservationCtx {
+                    clade_profile: &evo.clade_profile,
+                    aligned_query_cols: cols,
+                })
+        });
+        acc.putative_lowres_conserved_disulfides.extend(
+            crate::surface_and_rescue::detect_putative_lowres_conserved_disulfides(
+                &crate::surface_and_rescue::PutativeLowResDisulfideInput {
+                    p3d_ctx: p3d,
+                    local_residues: win_slice,
+                    proj: &dom.proj,
+                    per_res: &per_res,
+                    atom_topo_mask: atom_topo_mask.as_bool_slice(),
+                    atom_interface_mask: atom_iface_mask.as_bool_slice(),
+                    disulfide_register_untrusted_mask: disulfide_untrusted_mask.as_deref(),
+                    msa_conservation: win_msa_ctx,
+                    labeled_domains: shared.labeled_domains,
+                    residue_map: Some(&dom.residue_map),
+                },
+            ),
         );
         acc.disulfide_bonded_cys_1based.extend(
             collect_untruncated_3d_disulfide_bonded_cys_with_map(
@@ -1842,6 +1875,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             full_topo_mask: &full_topo_mask,
             full_dipole_mask: &full_dipole_mask,
             full_sp_tm_mask: &full_sp_tm_mask,
+            labeled_domains: inp.labeled_domains,
             bounds,
             parent_redox_ctx:
                 crate::chain_eval::holo_propagate::SecretoryRedoxContext::from_has_signal_peptide(
@@ -1897,6 +1931,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             vetted_cofactor_contacts: acc.vetted_cofactor_contacts,
             disulfide_bonded_cys_1based: acc.disulfide_bonded_cys_1based,
             redox_occupied_cys_1based: acc.redox_occupied_cys_1based,
+            putative_lowres_conserved_disulfides: acc.putative_lowres_conserved_disulfides,
             has_full_cov_exp_pdb,
             has_full_cov_resolved_exp_pdb,
             domain_completeness: acc.domain_completeness,
@@ -1943,6 +1978,17 @@ fn finalize_composite_domain_accumulators(
     acc.disulfide_bonded_cys_1based.dedup();
     acc.redox_occupied_cys_1based.sort_unstable();
     acc.redox_occupied_cys_1based.dedup();
+    crate::surface_and_rescue::dedup_putative_lowres_conserved_disulfides(
+        &mut acc.putative_lowres_conserved_disulfides,
+    );
+}
+
+struct CompositeWindowHseOutput {
+    per_res: Vec<pvault_3d::ResidueSpatialHotspot>,
+    summary: pvault_3d::SpatialConservationSummaryDto<ModelAtom>,
+    atom_topo_mask: FrameMask<ModelAtom>,
+    atom_iface_mask: FrameMask<ModelAtom>,
+    disulfide_untrusted_mask: Option<Vec<bool>>,
 }
 
 fn run_composite_window_hse_sap(
@@ -1950,12 +1996,7 @@ fn run_composite_window_hse_sap(
     win_slice: &[Residue],
     shared: &CompositeWindowEvalShared<'_>,
     win_holo: &WindowHoloVetting,
-) -> (
-    Vec<pvault_3d::ResidueSpatialHotspot>,
-    pvault_3d::SpatialConservationSummaryDto<ModelAtom>,
-    FrameMask<ModelAtom>,
-    Option<Vec<bool>>,
-) {
+) -> CompositeWindowHseOutput {
     let p3d = dom.p3d.as_ref();
     let disulfide_untrusted_mask = dom.proj.build_disulfide_register_untrusted_atom_mask(
         p3d,
@@ -2029,7 +2070,13 @@ fn run_composite_window_hse_sap(
             apo_metal_trilateration_mode: apo_mode,
             disulfide_register_untrusted_mask: disulfide_untrusted_mask.as_deref(),
         });
-    (per_res, summary, atom_topo_mask, disulfide_untrusted_mask)
+    CompositeWindowHseOutput {
+        per_res,
+        summary,
+        atom_topo_mask,
+        atom_iface_mask,
+        disulfide_untrusted_mask,
+    }
 }
 
 type CompositeRescueTrackTriple = (

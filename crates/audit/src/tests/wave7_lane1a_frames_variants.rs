@@ -970,6 +970,7 @@ fn lane1a_5b_composite_multidomain_omp_abstains_early_without_pross_scoring() {
                 cleavage_opts: CleavageEvalOptions::default(),
                 antibody_ig_v: false,
                 topology_class: ChainTopologyClass::OuterMembraneBetaBarrel,
+                labeled_domains: &[],
             },
         );
         assert_eq!(

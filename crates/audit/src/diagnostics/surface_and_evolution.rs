@@ -260,6 +260,9 @@ fn format_free_cys_preview(
     total_free: usize,
 ) -> String {
     let shown = exposed_free_cys.len().min(4);
+    if shown == 0 {
+        return String::new();
+    }
     let preview = exposed_free_cys
         .iter()
         .take(shown)
@@ -268,10 +271,8 @@ fn format_free_cys_preview(
         .join(", ");
     if total_free > shown {
         format!(" [{preview} (+{} more)]", total_free - shown)
-    } else if !preview.is_empty() {
-        format!(" [{preview}]")
     } else {
-        String::new()
+        format!(" [{preview}]")
     }
 }
 
@@ -600,9 +601,12 @@ fn append_exposed_free_cys_diagnostic(
     intent: ConstructCompartmentIntent,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) -> bool {
-    let Some(first) = exposed_free_cys.first() else {
+    if counts.exposed_free_total == 0 {
         return false;
-    };
+    }
+    let span = exposed_free_cys
+        .first()
+        .and_then(|first| ConstructSpan1::try_new(first.residue_1based, first.residue_1based));
     let preview_clause = format_free_cys_preview(exposed_free_cys, counts.exposed_free_total);
     let metal_clause = if counts.metal_coordinated_cys > 0 {
         format!(", {} metal-coordinated Cys", counts.metal_coordinated_cys)
@@ -684,12 +688,43 @@ fn append_exposed_free_cys_diagnostic(
             chain,
             severity,
             ConstructDiagnosticCategory::SurfaceAndDisulfide,
-            ConstructSpan1::try_new(first.residue_1based, first.residue_1based),
+            span,
             AuditDiagnosticCode::ExposedFreeCysteine3d,
             message,
         )
         .with_remediation(remediation),
     );
+    true
+}
+
+fn append_putative_lowres_conserved_disulfide_diagnostics(
+    chain: &ChainViabilityDto,
+    putative_pairs: &[crate::surface_and_rescue::PutativeConservedDisulfidePair],
+    out: &mut Vec<ConstructDiagnosticItemDto>,
+) -> bool {
+    if putative_pairs.is_empty() {
+        return false;
+    }
+    for &pair in putative_pairs {
+        let span = ConstructSpan1::try_new(pair.res_i_1based, pair.res_j_1based);
+        out.push(
+            ConstructDiagnosticItemDto::for_chain(
+                chain,
+                ConstructDiagnosticSeverity::Info,
+                ConstructDiagnosticCategory::SurfaceAndDisulfide,
+                span,
+                AuditDiagnosticCode::PutativeConservedDisulfideLowres,
+                format!(
+                    "Conserved Cys pair Cys{}-Cys{} sits at disulfide-compatible spacing (Cα–Cα = {:.1} Å, Cβ–Cβ = {:.1} Å) in a lower-resolution/homolog template; likely a native intrachain disulfide (not fabricated into covalent disulfide_pairs).",
+                    pair.res_i_1based, pair.res_j_1based, pair.ca_dist_a, pair.cb_dist_a,
+                ),
+            )
+            .with_remediation(format!(
+                "Conserved Cys pair (Cys{}-Cys{}) sits at disulfide-compatible spacing (Cα–Cα = {:.1} Å) in a lower-resolution/homolog template; likely a native intrachain disulfide — verify against a higher-resolution structure rather than mutating to Ser/Ala.",
+                pair.res_i_1based, pair.res_j_1based, pair.ca_dist_a,
+            )),
+        );
+    }
     true
 }
 
@@ -771,6 +806,8 @@ fn append_chain_3d_surface_diagnostics(
         actionable_exposed_free_cys,
         actionable_exposed_free_cys_total_count,
         suppressed_exposed_free_cys_count,
+        putative_disulfide_suppressed_exposed_count,
+        putative_lowres_conserved_disulfides,
         unpaired_igg_hinge_cys,
         disulfide_pairs_total_count,
         structural_disulfide_pairs_count,
@@ -792,6 +829,7 @@ fn append_chain_3d_surface_diagnostics(
     let actionable_free_total = usize::from(*actionable_exposed_free_cys_total_count)
         .max(actionable_exposed_free_cys.len());
     let suppressed_free_total = usize::from(*suppressed_exposed_free_cys_count);
+    let putative_suppressed_total = usize::from(*putative_disulfide_suppressed_exposed_count);
     let actionable_counts = SurfaceCysCounts {
         disulfide_pairs_total: total_ss,
         interchain_disulfide_cys: interchain_ss_cys,
@@ -805,6 +843,11 @@ fn append_chain_3d_surface_diagnostics(
         unpaired_igg_hinge_cys,
         actionable_counts,
         intent,
+        out,
+    );
+    let putative_diag = append_putative_lowres_conserved_disulfide_diagnostics(
+        chain,
+        putative_lowres_conserved_disulfides,
         out,
     );
     if *disulfide_in_cytosolic_actionable {
@@ -821,7 +864,9 @@ fn append_chain_3d_surface_diagnostics(
     let unmodeled_odd_cys_warn = append_unmodeled_odd_cys_secreted_diagnostic(
         chain,
         SurfaceCysCounts {
-            exposed_free_total: actionable_free_total.saturating_add(suppressed_free_total),
+            exposed_free_total: actionable_free_total
+                .saturating_add(suppressed_free_total)
+                .saturating_add(putative_suppressed_total),
             ..actionable_counts
         },
         intent,
@@ -829,7 +874,8 @@ fn append_chain_3d_surface_diagnostics(
         out,
     );
     append_multidomain_composite_projection_info(chain, chain.surface_audit.as_ref(), out);
-    if !(cys_diag || *disulfide_in_cytosolic_actionable || unmodeled_odd_cys_warn) {
+    if !(cys_diag || putative_diag || *disulfide_in_cytosolic_actionable || unmodeled_odd_cys_warn)
+    {
         append_surface_3d_pass_or_multimer_skipped(
             chain,
             actionable_counts,

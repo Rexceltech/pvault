@@ -64,6 +64,30 @@ pub(crate) struct MsaAtomConservationCtx<'a> {
     pub(crate) aligned_query_cols: &'a [Option<CentroidCol0>],
 }
 
+/// Putative conserved intrachain disulfide pair detected on a lower-resolution (`> 2.2 Å`) or
+/// homolog (`< 98%` ID) 3D template (`INV-3D-PUTATIVE-CONSERVED-DISULFIDE-LOWRES-2`).
+///
+/// Never fabricated into `ChainSurfaceAuditDto::disulfide_pairs` or `non_titratable_cys_masked`;
+/// used strictly to suppress false-positive `EXPOSED_FREE_CYSTEINE_3D` / `cys_scrubbed` mutations
+/// and emit `Info: PUTATIVE_CONSERVED_DISULFIDE_LOWRES`.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub(crate) struct PutativeConservedDisulfidePair {
+    pub(crate) res_i_1based: ConstructPos1,
+    pub(crate) res_j_1based: ConstructPos1,
+    pub(crate) ca_dist_a: f32,
+    pub(crate) cb_dist_a: f32,
+    pub(crate) res_i_exposed: bool,
+    pub(crate) res_j_exposed: bool,
+}
+
+impl PutativeConservedDisulfidePair {
+    #[inline]
+    #[must_use]
+    pub(crate) fn contains(self, pos: ConstructPos1) -> bool {
+        self.res_i_1based == pos || self.res_j_1based == pos
+    }
+}
+
 /// Cohesive parameter descriptor for [`crate::AuditSvc::compute_chain_3d_surface_and_contacts_with_input`].
 #[derive(Copy, Clone)]
 pub(crate) struct Chain3dSurfaceEvalInput<'a> {
@@ -75,6 +99,7 @@ pub(crate) struct Chain3dSurfaceEvalInput<'a> {
     pub(crate) quaternary_interface_mask: FrameMaskRef<'a, Construct>,
     pub(crate) interchain_disulfide_mask: FrameMaskRef<'a, Construct>,
     pub(crate) msa_conservation: Option<MsaAtomConservationCtx<'a>>,
+    pub(crate) labeled_domains: &'a [crate::linkers_orthologs::LabeledDomainSpan],
     pub(crate) cleavage_opts: CleavageEvalOptions,
 }
 
@@ -137,6 +162,9 @@ pub(crate) struct Chain3dSurfaceAndContacts {
     /// Untruncated eval-frame 1-based `Cys` coordinates classified as `DisulfideBridged` or
     /// `MetalCoordinated` in `per_res` (`INV-1.3`, `INV-COF-REDOX-RECONCILE-4`).
     pub(crate) redox_occupied_cys_1based: Vec<ConstructPos1>,
+    /// Putative conserved intrachain disulfide pairs on lower-resolution/homolog templates
+    /// (`INV-3D-PUTATIVE-CONSERVED-DISULFIDE-LOWRES-2`).
+    pub(crate) putative_lowres_conserved_disulfides: Vec<PutativeConservedDisulfidePair>,
     pub(crate) cached_active_hse: Option<Vec<pvault_3d::ResidueSpatialHotspot>>,
     pub(crate) construct_topo_mask: FrameMask<Construct>,
     pub(crate) atom_topo_mask: FrameMask<ModelAtom>,
@@ -1815,6 +1843,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             quaternary_interface_mask: FrameMaskRef::new(quaternary_interface_mask),
             interchain_disulfide_mask: FrameMaskRef::new(&[]),
             msa_conservation: None,
+            labeled_domains: &[],
             cleavage_opts: CleavageEvalOptions {
                 sp_override: spine_core.sp_override,
                 ..CleavageEvalOptions::default()
@@ -1828,26 +1857,23 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let Some(p3d_ctx) = eval_in.precomputed_3d else {
             return Chain3dSurfaceAndContacts::default();
         };
-        let construct_slice = eval_in.construct_slice;
-        let intent = eval_in.intent;
-        let spine_core = eval_in.spine_core;
-        let active_crop = eval_in.active_crop;
-        let quaternary_interface_mask = eval_in.quaternary_interface_mask;
-        let construct_residues = construct_slice.residues();
+        let construct_residues = eval_in.construct_slice.residues();
         let atoms0 = &p3d_ctx.atoms0;
-        let proj = spine_core
+        let proj = eval_in
+            .spine_core
             .projection
             .clone()
             .unwrap_or_else(|| AtomConstructProjection::build(p3d_ctx, construct_residues));
         if !proj.has_sufficient_surface_3d_coverage(p3d_ctx, construct_residues) {
             return Chain3dSurfaceAndContacts::default();
         }
-        let (construct_topo_vec, construct_dipole_vec) = active_crop
-            .build_compartment_surface_and_dipole_masks(construct_residues.len(), intent);
+        let (construct_topo_vec, construct_dipole_vec) = eval_in
+            .active_crop
+            .build_compartment_surface_and_dipole_masks(construct_residues.len(), eval_in.intent);
         let construct_topo_mask = FrameMask::<Construct>::from_vec(construct_topo_vec);
         let construct_dipole_mask = FrameMask::<Construct>::from_vec(construct_dipole_vec);
         let atom_interface_mask =
-            proj.project_construct_mask_to_atoms(quaternary_interface_mask, false);
+            proj.project_construct_mask_to_atoms(eval_in.quaternary_interface_mask, false);
         let atom_interchain_ss_mask = (!eval_in.interchain_disulfide_mask.is_empty()).then(|| {
             proj.project_construct_mask_to_atoms(eval_in.interchain_disulfide_mask, false)
         });
@@ -1856,16 +1882,15 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let atom_dipole_mask =
             proj.project_construct_mask_to_atoms(construct_dipole_mask.as_ref(), true);
 
-        let seq_for_audit: &[Residue] = spine_core
+        let seq_for_audit: &[Residue] = eval_in
+            .spine_core
             .owned_atom_seq
             .as_deref()
             .unwrap_or(construct_residues);
-
-        let motif_metal_mask = (!spine_core.motif_metal_ligand_mask.is_empty())
-            .then_some(spine_core.motif_metal_ligand_mask.as_slice());
-        let motif_binuclear_mask = (!spine_core.motif_binuclear_ligand_mask.is_empty())
-            .then_some(spine_core.motif_binuclear_ligand_mask.as_slice());
-
+        let motif_metal_mask = (!eval_in.spine_core.motif_metal_ligand_mask.is_empty())
+            .then_some(eval_in.spine_core.motif_metal_ligand_mask.as_slice());
+        let motif_binuclear_mask = (!eval_in.spine_core.motif_binuclear_ligand_mask.is_empty())
+            .then_some(eval_in.spine_core.motif_binuclear_ligand_mask.as_slice());
         let msa_cys_his_freqs = eval_in.msa_conservation.and_then(|msa| {
             project_msa_cys_his_freq_to_atoms(msa, &proj, seq_for_audit, atoms0.len())
         });
@@ -1877,9 +1902,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     cys_his_freq_per_atom: freqs,
                 })
         });
-
-        let gap_runs = p3d_ctx.resolved_3d.ensemble.state0.gap_runs.as_slice();
-        let native_res = (!proj.is_identity).then_some(p3d_ctx.active_3d_residues());
         let disulfide_register_untrusted =
             proj.build_disulfide_register_untrusted_atom_mask(p3d_ctx, construct_residues, None);
         let apo_mode = pvault_3d::hse::ApoMetalTrilaterationMode::from_experimental_and_cofactors(
@@ -1901,10 +1923,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             dipole_exclude_mask: Some(atom_dipole_mask.as_bool_slice()),
             motif_metal_ligand_mask: motif_metal_mask,
             motif_binuclear_ligand_mask: motif_binuclear_mask,
-            polymer_gap_runs: gap_runs,
+            polymer_gap_runs: p3d_ctx.resolved_3d.ensemble.state0.gap_runs.as_slice(),
             coord_mode: pvault_3d::HseCoordinateMode::DenseModelAtom1Based,
             chi_frame: Some(&p3d_ctx.resolved_3d.ensemble.state0),
-            native_residues: native_res,
+            native_residues: (!proj.is_identity).then_some(p3d_ctx.active_3d_residues()),
             msa_metal_ligand_conservation,
             interchain_disulfide_mask: atom_interchain_ss_mask
                 .as_ref()
@@ -1912,6 +1934,15 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             disulfide_register_untrusted_mask: disulfide_register_untrusted.as_deref(),
             apo_metal_trilateration_mode: apo_mode,
         });
+        let putative_lowres_conserved_disulfides = detect_putative_lowres_for_single_chain(
+            eval_in,
+            p3d_ctx,
+            &proj,
+            &per_res,
+            atom_topo_mask.as_bool_slice(),
+            atom_interface_mask.as_bool_slice(),
+            disulfide_register_untrusted.as_deref(),
+        );
         finalize_cys_tail_and_surface_assembly(
             eval_in,
             p3d_ctx,
@@ -1919,8 +1950,279 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             (per_res, s),
             disulfide_register_untrusted.as_deref(),
             (construct_topo_mask, atom_topo_mask),
+            putative_lowres_conserved_disulfides,
         )
     }
+}
+
+fn detect_putative_lowres_for_single_chain(
+    eval_in: &Chain3dSurfaceEvalInput<'_>,
+    p3d_ctx: &PrecomputedCluster3d,
+    proj: &AtomConstructProjection,
+    per_res: &[pvault_3d::ResidueSpatialHotspot],
+    atom_topo_mask: &[bool],
+    atom_interface_mask: &[bool],
+    disulfide_register_untrusted_mask: Option<&[bool]>,
+) -> Vec<PutativeConservedDisulfidePair> {
+    detect_putative_lowres_conserved_disulfides(&PutativeLowResDisulfideInput {
+        p3d_ctx,
+        local_residues: eval_in.construct_slice.residues(),
+        proj,
+        per_res,
+        atom_topo_mask,
+        atom_interface_mask,
+        disulfide_register_untrusted_mask,
+        msa_conservation: eval_in.msa_conservation,
+        labeled_domains: eval_in.labeled_domains,
+        residue_map: None,
+    })
+}
+
+/// Cohesive input descriptor for [`detect_putative_lowres_conserved_disulfides`]
+/// (`INV-3D-PUTATIVE-CONSERVED-DISULFIDE-LOWRES-2`).
+pub(crate) struct PutativeLowResDisulfideInput<'a> {
+    pub(crate) p3d_ctx: &'a PrecomputedCluster3d,
+    pub(crate) local_residues: &'a [Residue],
+    pub(crate) proj: &'a AtomConstructProjection,
+    pub(crate) per_res: &'a [pvault_3d::ResidueSpatialHotspot],
+    pub(crate) atom_topo_mask: &'a [bool],
+    pub(crate) atom_interface_mask: &'a [bool],
+    pub(crate) disulfide_register_untrusted_mask: Option<&'a [bool]>,
+    pub(crate) msa_conservation: Option<MsaAtomConservationCtx<'a>>,
+    pub(crate) labeled_domains: &'a [crate::linkers_orthologs::LabeledDomainSpan],
+    pub(crate) residue_map: Option<&'a DomainResidueMap>,
+}
+
+const LOWRES_DISULFIDE_MIN_RESOLUTION_A: f32 = 2.2;
+const LOWRES_DISULFIDE_MAX_EXACT_PCT_ID: u8 = 98;
+const PUTATIVE_DISULFIDE_CA_CUTOFF_SQ: f32 = 7.5 * 7.5;
+const PUTATIVE_DISULFIDE_CB_CUTOFF_SQ: f32 = 6.0 * 6.0;
+const PUTATIVE_DISULFIDE_MIN_SEQ_SEP: u16 = 4;
+const PUTATIVE_DISULFIDE_IG_MIN_SEQ_SEP: u16 = 40;
+const PUTATIVE_DISULFIDE_MIN_CLADE_CYS_FREQ: f32 = 0.95;
+const PUTATIVE_DISULFIDE_MIN_CLADE_OCC: f32 = 0.50;
+const PUTATIVE_DISULFIDE_MIN_NON_GAP_COUNT: u32 = 5;
+
+struct EligiblePutativeCys {
+    pos1: ConstructPos1,
+    ca: [f32; 3],
+    cb: [f32; 3],
+    is_exposed: bool,
+    is_clade_conserved: bool,
+}
+
+#[inline]
+fn dist_sq_finite_3d(a: [f32; 3], b: [f32; 3]) -> Option<f32> {
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    let dz = a[2] - b[2];
+    let sq = dx * dx + dy * dy + dz * dz;
+    sq.is_finite().then_some(sq)
+}
+
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "clamped non-negative distance in [0.0, 100.0] A scaled by 1000 fits losslessly in u32"
+)]
+fn dist_milli_u32(dist_a: f32) -> u32 {
+    (dist_a.clamp(0.0, 100.0) * 1000.0).round() as u32
+}
+
+#[inline]
+fn share_same_ig_v_or_c1_domain(
+    labeled_domains: &[crate::linkers_orthologs::LabeledDomainSpan],
+    pos_i: ConstructPos1,
+    pos_j: ConstructPos1,
+) -> bool {
+    let pi = pos_i.get();
+    let pj = pos_j.get();
+    labeled_domains.iter().any(|dom| {
+        dom.family_name
+            .as_deref()
+            .is_some_and(crate::linkers_orthologs::is_ig_v_or_c1_pfam_family_name)
+            && pi >= dom.span[0]
+            && pi <= dom.span[1]
+            && pj >= dom.span[0]
+            && pj <= dom.span[1]
+    })
+}
+
+fn is_deeply_conserved_clade_cys(
+    msa_opt: Option<MsaAtomConservationCtx<'_>>,
+    local_q: usize,
+) -> bool {
+    let Some(msa) = msa_opt else {
+        return false;
+    };
+    let neff = msa.clade_profile.neff;
+    if !neff.is_finite() || neff < CLADE_MIN_NEFF {
+        return false;
+    }
+    let Some(c0) = msa.aligned_query_cols.get(local_q).copied().flatten() else {
+        return false;
+    };
+    let Some(col) = msa.clade_profile.columns.get(c0.as_usize()) else {
+        return false;
+    };
+    col.non_gap_count >= PUTATIVE_DISULFIDE_MIN_NON_GAP_COUNT
+        && col.occupancy.is_finite()
+        && col.occupancy >= PUTATIVE_DISULFIDE_MIN_CLADE_OCC
+        && col.aa_frequencies[Residue::C.as_usize()] >= PUTATIVE_DISULFIDE_MIN_CLADE_CYS_FREQ
+}
+
+fn collect_eligible_putative_cys(
+    inp: &PutativeLowResDisulfideInput<'_>,
+) -> Vec<EligiblePutativeCys> {
+    let atoms = &inp.p3d_ctx.atoms0;
+    let mut eligible: Vec<EligiblePutativeCys> = Vec::new();
+    for (local_q, &res) in inp.local_residues.iter().enumerate() {
+        if res != Residue::C {
+            continue;
+        }
+        let Some(a_idx) = inp.proj.construct_to_atom_usize(local_q) else {
+            continue;
+        };
+        let (Some(atom), Some(spot)) = (atoms.get(a_idx), inp.per_res.get(a_idx)) else {
+            continue;
+        };
+        if inp.atom_topo_mask.get(a_idx).copied().unwrap_or(false)
+            || inp.atom_interface_mask.get(a_idx).copied().unwrap_or(false)
+            || inp
+                .disulfide_register_untrusted_mask
+                .and_then(|m| m.get(a_idx).copied())
+                .unwrap_or(false)
+        {
+            continue;
+        }
+        let is_exposed = match spot.cys_redox_state {
+            Some(pvault_3d::CysRedoxState::ExposedFreeThiol) => true,
+            Some(pvault_3d::CysRedoxState::BuriedFreeThiol) => false,
+            _ => continue,
+        };
+        let Some(pos1) = inp.residue_map.map_or_else(
+            || ConstructPos1::try_from_usize(local_q.saturating_add(1)),
+            |rm| rm.local_to_construct1(local_q),
+        ) else {
+            continue;
+        };
+        let ca = atom.ca;
+        let cb = pvault_3d::state3di::resolve_residue_cb(atom);
+        if !ca.iter().all(|v| v.is_finite()) || !cb.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        eligible.push(EligiblePutativeCys {
+            pos1,
+            ca,
+            cb,
+            is_exposed,
+            is_clade_conserved: is_deeply_conserved_clade_cys(inp.msa_conservation, local_q),
+        });
+    }
+    eligible
+}
+
+/// Deterministically resolves putative conserved intrachain disulfide pairs on lower-resolution
+/// (`> 2.2 Å`) or homolog (`< 98%` ID) templates without fabricating covalent bonds in
+/// `disulfide_pairs` (`INV-3D-PUTATIVE-CONSERVED-DISULFIDE-LOWRES-2`; Petersen et al. 1999
+/// *Protein Eng.* 12:535-548; Weik et al. 2000 *PNAS* 97:623-628).
+#[must_use]
+pub(crate) fn detect_putative_lowres_conserved_disulfides(
+    inp: &PutativeLowResDisulfideInput<'_>,
+) -> Vec<PutativeConservedDisulfidePair> {
+    let cov = inp.proj.projected_identity_and_coverage(
+        inp.p3d_ctx.active_3d_residues(),
+        inp.local_residues,
+        0,
+    );
+    let is_lowres = inp
+        .p3d_ctx
+        .resolved_3d
+        .resolution_angstroms
+        .is_some_and(|r| r.is_finite() && r > LOWRES_DISULFIDE_MIN_RESOLUTION_A);
+    let is_homolog = cov.pct_id_1d < LOWRES_DISULFIDE_MAX_EXACT_PCT_ID;
+    if !(is_lowres || is_homolog) {
+        return Vec::new();
+    }
+
+    let eligible = collect_eligible_putative_cys(inp);
+    if eligible.len() < 2 {
+        return Vec::new();
+    }
+
+    let mut candidates: Vec<PutativeConservedDisulfidePair> = Vec::new();
+    for i in 0..eligible.len() {
+        for j in (i + 1)..eligible.len() {
+            let (a, b) = if eligible[i].pos1 < eligible[j].pos1 {
+                (&eligible[i], &eligible[j])
+            } else {
+                (&eligible[j], &eligible[i])
+            };
+            if !(a.is_exposed || b.is_exposed) {
+                continue;
+            }
+            let sep = b.pos1.get().saturating_sub(a.pos1.get());
+            if sep < PUTATIVE_DISULFIDE_MIN_SEQ_SEP {
+                continue;
+            }
+            let (Some(ca_sq), Some(cb_sq)) =
+                (dist_sq_finite_3d(a.ca, b.ca), dist_sq_finite_3d(a.cb, b.cb))
+            else {
+                continue;
+            };
+            if ca_sq > PUTATIVE_DISULFIDE_CA_CUTOFF_SQ && cb_sq > PUTATIVE_DISULFIDE_CB_CUTOFF_SQ {
+                continue;
+            }
+            let conserved_pair = (a.is_clade_conserved && b.is_clade_conserved)
+                || (sep >= PUTATIVE_DISULFIDE_IG_MIN_SEQ_SEP
+                    && share_same_ig_v_or_c1_domain(inp.labeled_domains, a.pos1, b.pos1));
+            if !conserved_pair {
+                continue;
+            }
+            candidates.push(PutativeConservedDisulfidePair {
+                res_i_1based: a.pos1,
+                res_j_1based: b.pos1,
+                ca_dist_a: ca_sq.sqrt(),
+                cb_dist_a: cb_sq.sqrt(),
+                res_i_exposed: a.is_exposed,
+                res_j_exposed: b.is_exposed,
+            });
+        }
+    }
+    dedup_putative_lowres_conserved_disulfides(&mut candidates);
+    candidates
+}
+
+/// Deterministically selects a 1-to-1 non-overlapping set of putative conserved disulfide pairs
+/// ordered by ascending `(ca_dist_milli, cb_dist_milli, res_i_1based, res_j_1based)`, then sorts
+/// the retained pairs by `(res_i_1based, res_j_1based)` (`INV-3D-PUTATIVE-CONSERVED-DISULFIDE-LOWRES-2`).
+pub(crate) fn dedup_putative_lowres_conserved_disulfides(
+    pairs: &mut Vec<PutativeConservedDisulfidePair>,
+) {
+    if pairs.is_empty() {
+        return;
+    }
+    pairs.sort_unstable_by_key(|p| {
+        (
+            dist_milli_u32(p.ca_dist_a),
+            dist_milli_u32(p.cb_dist_a),
+            p.res_i_1based,
+            p.res_j_1based,
+        )
+    });
+    let mut used: Vec<ConstructPos1> = Vec::with_capacity(pairs.len().saturating_mul(2));
+    let mut retained: Vec<PutativeConservedDisulfidePair> = Vec::with_capacity(pairs.len());
+    for pair in pairs.drain(..) {
+        if used.contains(&pair.res_i_1based) || used.contains(&pair.res_j_1based) {
+            continue;
+        }
+        used.push(pair.res_i_1based);
+        used.push(pair.res_j_1based);
+        retained.push(pair);
+    }
+    retained.sort_unstable_by_key(|p| (p.res_i_1based, p.res_j_1based));
+    *pairs = retained;
 }
 
 fn finalize_cys_tail_and_surface_assembly(
@@ -1933,6 +2235,7 @@ fn finalize_cys_tail_and_surface_assembly(
     ),
     disulfide_register_untrusted_mask: Option<&[bool]>,
     (construct_topo_mask, atom_topo_mask): (FrameMask<Construct>, FrameMask<ModelAtom>),
+    putative_lowres_conserved_disulfides: Vec<PutativeConservedDisulfidePair>,
 ) -> Chain3dSurfaceAndContacts {
     let raw_non_titratable_cys_masked = count_non_titratable_cys_in_mature_slice(
         eval_in.construct_slice,
@@ -1996,6 +2299,7 @@ fn finalize_cys_tail_and_surface_assembly(
         raw_tail_buried_free_cysteines_count,
         construct_topo_mask,
         atom_topo_mask,
+        putative_lowres_conserved_disulfides,
     })
 }
 
@@ -2012,6 +2316,7 @@ struct SurfaceAssemblyInputs<'a> {
     raw_tail_buried_free_cysteines_count: u16,
     construct_topo_mask: FrameMask<Construct>,
     atom_topo_mask: FrameMask<ModelAtom>,
+    putative_lowres_conserved_disulfides: Vec<PutativeConservedDisulfidePair>,
 }
 
 /// Collects untruncated 1-based construct coordinates of every `Cys` classified as
@@ -2095,6 +2400,7 @@ fn assemble_chain_3d_surface_and_contacts(
         raw_tail_buried_free_cysteines_count,
         construct_topo_mask,
         atom_topo_mask,
+        putative_lowres_conserved_disulfides,
     } = inputs;
     let disulfide_bonded_cys_1based = collect_untruncated_3d_disulfide_bonded_cys_with_map(
         construct_residues,
@@ -2121,6 +2427,7 @@ fn assemble_chain_3d_surface_and_contacts(
         raw_tail_buried_free_cysteines_count,
         disulfide_bonded_cys_1based,
         redox_occupied_cys_1based,
+        putative_lowres_conserved_disulfides,
         cached_active_hse: Some(per_res),
         construct_topo_mask,
         atom_topo_mask,

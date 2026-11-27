@@ -1059,7 +1059,10 @@ fn pr2_pdom_sumo_ggp_and_downstream_tev_superseding() {
     .expect(".pdom SUMO GG|P must return blocked LargeFusionTagHit");
     assert!(matches!(
         hit_blk.cleavage_status,
-        LargeFusionCleavageStatus::BlockedProP1Prime { .. }
+        LargeFusionCleavageStatus::BlockedProtease {
+            p1_prime: pvault_core::types::Residue::P,
+            ..
+        }
     ));
 
     let linker_20 = "GSGSGSGSGSGSGSGSGSGS";

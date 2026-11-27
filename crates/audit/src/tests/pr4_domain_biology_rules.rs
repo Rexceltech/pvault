@@ -400,6 +400,8 @@ fn eval_full_igg4_surface(
             ig_class: IgBiologyClass::FullIgHeavy,
             copy_stoichiometry,
             expressed_residues: full_igg4,
+            putative_lowres_conserved_disulfides: &[],
+            active_slice_span: None,
         },
     );
     run_surface_diag_fixture(&chain, ConstructCompartmentIntent::Secreted, biology, &eval)
@@ -809,6 +811,8 @@ fn eval_cytosolic_disulfide(
             ig_class: IgBiologyClass::None,
             copy_stoichiometry: ChainCopyStoichiometry::SingleCopy,
             expressed_residues: seq,
+            putative_lowres_conserved_disulfides: &[],
+            active_slice_span: None,
         },
     );
     run_surface_diag_fixture(
