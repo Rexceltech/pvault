@@ -610,15 +610,21 @@ pub fn evaluate_cleavage_and_mature_profile_with_sp(
     evaluate_cleavage_and_mature_profile_with_sp_and_masked_cys(polypeptide, intent, sp_override, 0)
 }
 
-/// Closed cleavage status of a detected N-terminal large fusion tag (`RW-1`).
+/// Closed cleavage status of a detected N-terminal large fusion tag (`RW-1`,
+/// `INV-HRV3C-NONCANONICAL-P1P2-BLOCK-5`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum LargeFusionCleavageStatus {
     /// Active site-specific protease cut at `LargeFusionTagHit::scissile_cut`.
     #[default]
     Cleavable,
-    /// Sterically blocked (`P1' == Pro`) cleavage site (e.g., SUMO `GG|P`): tag remains
-    /// covalently attached (`mature_start` unchanged) and emits `BLOCKED_PROTEASE_CLEAVAGE_SITE`.
-    BlockedProP1Prime { motif_span: ConstructSpan1 },
+    /// Sterically blocked or impaired cleavage site (`P1' == Pro` such as SUMO `GG|P` / TEV
+    /// `ENLYFQ|P` / HRV-3C `LEVLFQ|P`, or non-canonical HRV-3C `LEVLFQ|XP` with `X != G` and
+    /// `P2' == Pro` such as `LEVLFQ|AP`): tag remains covalently attached (`mature_start`
+    /// unchanged) and emits `BLOCKED_PROTEASE_CLEAVAGE_SITE`.
+    BlockedProtease {
+        motif_span: ConstructSpan1,
+        p1_prime: crate::types::Residue,
+    },
 }
 
 /// Verified `.pdom`- or built-in-backed N-terminal large solubility fusion tag (`SUMO`, `MBP`, or
@@ -647,7 +653,7 @@ impl LargeFusionTagHit {
     pub const fn is_blocked(self) -> bool {
         matches!(
             self.cleavage_status,
-            LargeFusionCleavageStatus::BlockedProP1Prime { .. }
+            LargeFusionCleavageStatus::BlockedProtease { .. }
         )
     }
 }
@@ -787,17 +793,23 @@ impl CleavageEvalOptions {
                 LargeFusionCleavageStatus::Cleavable => (crop_s0 < hit.scissile_cut
                     && hit.scissile_cut < crop_e0)
                     .then_some(LargeFusionCleavageStatus::Cleavable)?,
-                LargeFusionCleavageStatus::BlockedProP1Prime { motif_span } => {
+                LargeFusionCleavageStatus::BlockedProtease {
+                    motif_span,
+                    p1_prime,
+                } => {
                     let ms0 = usize::from(motif_span.start_1based().saturating_sub(1));
-                    let p1_prime_idx0 = usize::from(motif_span.end_1based());
-                    if crop_s0 > ms0 || p1_prime_idx0 >= crop_e0 {
+                    let required_end = hit
+                        .motif_recognition_end
+                        .max(usize::from(motif_span.end_1based()).saturating_add(1));
+                    if crop_s0 > ms0 || required_end > crop_e0 {
                         return None;
                     }
                     let rebased_ms1 = motif_span.start_1based().saturating_sub(shift);
                     let rebased_me1 = motif_span.end_1based().saturating_sub(shift);
                     let rebased_motif = ConstructSpan1::from_raw_1based(rebased_ms1, rebased_me1)?;
-                    LargeFusionCleavageStatus::BlockedProP1Prime {
+                    LargeFusionCleavageStatus::BlockedProtease {
                         motif_span: rebased_motif,
+                        p1_prime,
                     }
                 }
             };
@@ -948,7 +960,7 @@ fn insert_n_term_large_fusion_tag_if_absent(
 fn collect_blocked_protease_sites(
     n_protease: super::cassette::ProteaseSiteStatus,
     c_protease: super::cassette::ProteaseSiteStatus,
-    blocked_large_n_fusion: Option<(&'static str, ConstructSpan1)>,
+    blocked_large_n_fusion: Option<(&'static str, ConstructSpan1, crate::types::Residue)>,
     cleavage_pos_1based: Option<u16>,
 ) -> Vec<BlockedProteaseSiteDto> {
     let mut blocked_protease_sites = Vec::new();
@@ -964,7 +976,7 @@ fn collect_blocked_protease_sites(
             });
         }
     }
-    if let Some((label, motif_span)) = blocked_large_n_fusion {
+    if let Some((label, motif_span, p1_prime)) = blocked_large_n_fusion {
         let superseded = cleavage_pos_1based
             .is_some_and(|cut| usize::from(cut) > usize::from(motif_span.end_1based()));
         if !superseded
@@ -976,7 +988,7 @@ fn collect_blocked_protease_sites(
                 label: label.to_owned(),
                 terminus: TagTerminus::NTerm,
                 motif_span,
-                p1_prime: crate::types::Residue::P,
+                p1_prime,
             });
         }
     }
@@ -997,7 +1009,7 @@ struct NTermCleavageState {
     n_prot_label: Option<&'static str>,
     n_cleavage_mechanism: CleavageMechanism,
     large_n_core_end: usize,
-    blocked_large_n_fusion: Option<(&'static str, ConstructSpan1)>,
+    blocked_large_n_fusion: Option<(&'static str, ConstructSpan1, crate::types::Residue)>,
 }
 
 #[expect(
@@ -1030,8 +1042,11 @@ fn apply_large_n_fusion_to_bounds(
             }
             state.large_n_core_end = hit.motif_recognition_end.min(seq_len);
         }
-        LargeFusionCleavageStatus::BlockedProP1Prime { motif_span } => {
-            state.blocked_large_n_fusion = Some((hit.protease_label, motif_span));
+        LargeFusionCleavageStatus::BlockedProtease {
+            motif_span,
+            p1_prime,
+        } => {
+            state.blocked_large_n_fusion = Some((hit.protease_label, motif_span, p1_prime));
         }
     }
 }
@@ -1190,7 +1205,7 @@ pub fn evaluate_cleavage_and_mature_profile_with_options(
         LocalizedSignalPeptide::Absent
     };
     let effective_large_n_fusion = options.large_n_fusion_tag.or_else(|| {
-        super::fusion_tags::detect_blocked_builtin_sumo_site(clamped_poly, options.sp_override)
+        super::fusion_tags::detect_blocked_builtin_fusion_site(clamped_poly, options.sp_override)
     });
     let bounds = resolve_cleavage_and_core_bounds(
         seq_len,

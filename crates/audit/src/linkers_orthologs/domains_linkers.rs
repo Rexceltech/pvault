@@ -857,8 +857,11 @@ fn resolve_large_fusion_cut_for_kind(
                 Some(Ulp1SumoSite::BlockedProP1Prime { cut, motif_span }) => Some((
                     "Ulp1 (SUMO GG↓X)",
                     cut,
-                    cut,
-                    LargeFusionCleavageStatus::BlockedProP1Prime { motif_span },
+                    cut.saturating_add(1).min(residues.len()),
+                    LargeFusionCleavageStatus::BlockedProtease {
+                        motif_span,
+                        p1_prime: Residue::P,
+                    },
                 )),
                 _ => None,
             }
@@ -1037,6 +1040,22 @@ fn is_ig_c1_set_pfam_family_name(name: &str) -> bool {
     let trimmed = name.trim();
     matches_ig_c1_set_token(trimmed)
         || extract_parenthesized_token(trimmed).is_some_and(matches_ig_c1_set_token)
+}
+
+/// Returns `true` iff `name` matches an authoritative canonical Ig-fold V-set (`PF07686`) or
+/// C1-set (`PF07654`) Pfam family accession or short ID (`INV-3D-PUTATIVE-CONSERVED-DISULFIDE-LOWRES-2`).
+#[inline]
+pub(crate) fn is_ig_v_or_c1_pfam_family_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if matches_ig_v_set_token(trimmed) || matches_ig_c1_set_token(trimmed) {
+        return true;
+    }
+    trimmed
+        .split(|c: char| c.is_ascii_whitespace() || matches!(c, '(' | ')' | ',' | ';'))
+        .any(|tok| !tok.is_empty() && (matches_ig_v_set_token(tok) || matches_ig_c1_set_token(tok)))
 }
 
 /// Returns `true` iff `name` matches an authoritative Pfam immunoglobulin family accession

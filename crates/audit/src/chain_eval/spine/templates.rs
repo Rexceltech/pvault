@@ -14,10 +14,11 @@ use pvault_core::biophysics::{
     evaluate_cleavage_and_mature_profile_with_options, resolve_signal_peptide_residues,
     signal_peptide_cleavage_pos,
 };
-use pvault_core::types::{
-    Construct, P3dChainId, PolypeptideSlice, Residue, SeqHash64, StructureSource,
-};
+use pvault_core::types::{Construct, P3dChainId, PolypeptideSlice, Residue, StructureSource};
 use pvault_query::service::VaultService;
+use pvault_query::service::colabfold::template_resolver::{
+    SeqHashProbePolicy, for_each_seq_hash_p3d_candidate,
+};
 use pvault_query::service::discovery::PrecomputedCluster3d;
 use pvault_query::service::structure3d::{AfdbDisorderRankKey, TemplateRankKey};
 use pvault_storage::backend::VaultStorage;
@@ -575,7 +576,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let mut unverified: Vec<RankedExpCandidate> = Vec::new();
 
         self.collect_join_and_hit_exp_candidates(
-            &p3d_view,
+            p3d,
             spec,
             incumbent_cid,
             structural_hits,
@@ -620,15 +621,35 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
 
     fn collect_join_and_hit_exp_candidates(
         self,
-        p3d_view: &pvault_storage::p3d::P3dPinnedIndexView<'_>,
+        p3d: &StructureVaultReader<LocalP3dMmapStorage>,
         spec: &DualTrackTemplateResolveSpec<'_>,
         incumbent_cid: Option<P3dChainId>,
         structural_hits: &[P3dStructuralSearchHitDto],
         (construct_len, sp_cleavage_pos): (usize, usize),
         certified: &mut Vec<RankedExpCandidate>,
     ) {
+        let p3d_view = p3d.index_view();
         let soa = p3d_view.soa_3d();
         let chains = p3d_view.chains();
+        // INV-TEMPLATE-UNIFIED-RESOLVER-1: probe exact raw + SP-stripped mature `BySeqHash`
+        // candidates via the single canonical resolver before `.p3djoin` / Stage-5 hits.
+        for_each_seq_hash_p3d_candidate(
+            p3d,
+            spec.construct_slice.residues(),
+            SeqHashProbePolicy::RawAndSpMature {
+                sp_cleavage_override: (sp_cleavage_pos > 0).then_some(sp_cleavage_pos),
+            },
+            |cid| {
+                push_ranked_exp_cid(
+                    certified,
+                    &p3d_view,
+                    incumbent_cid,
+                    cid,
+                    (100, None, None),
+                    (construct_len, sp_cleavage_pos),
+                );
+            },
+        );
         if let Some(join_idx) = self.p3d_join_bitmaps() {
             let mut entries = Vec::new();
             let sids = [
@@ -657,7 +678,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                         );
                     push_ranked_exp_cid(
                         certified,
-                        p3d_view,
+                        &p3d_view,
                         incumbent_cid,
                         e.chain_id,
                         (est_id, Some(est_cov), Some(est_cov_target)),
@@ -683,9 +704,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             let eff_cov =
                 structural_hit_effective_cov_pct(hit, construct_len, sp_cleavage_pos, true);
             let sort_key =
-                TemplateRankKey::from_structural_hit(hit, Some(p3d_view), eff_cov, hit.cov_target);
+                TemplateRankKey::from_structural_hit(hit, Some(&p3d_view), eff_cov, hit.cov_target);
             let lb_key =
-                build_p3d_chain_lower_bound_key(cid, p3d_view, construct_len, sp_cleavage_pos);
+                build_p3d_chain_lower_bound_key(cid, &p3d_view, construct_len, sp_cleavage_pos);
             certified.push(RankedExpCandidate {
                 cid,
                 sort_key,
@@ -767,9 +788,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             }
         };
 
-        for cid in p3d.resolve_join(CrossTableJoinKey::BySeqHash(SeqHash64::compute(residues))) {
+        for_each_seq_hash_p3d_candidate(p3d, residues, SeqHashProbePolicy::RawOnly, |cid| {
             push_pred_cid(cid);
-        }
+        });
         if let Some(join_idx) = self.p3d_join_bitmaps() {
             let mut entries = Vec::new();
             let sids = [

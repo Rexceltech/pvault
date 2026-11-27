@@ -11,6 +11,8 @@ pub use pairing_and_cofactors::is_o2_labile_fes_hint;
 pub(crate) use pairing_and_cofactors::{
     ChainConflictCompartment, classify_chain_conflict_compartment,
 };
+#[cfg(test)]
+pub(crate) use templates::{ClassPdbRepRank, has_all_class_distinct_rank0_stem};
 pub(crate) use templates::{
     is_solved_experimental_hit, multimer_hits_already_have_exact_shared_stem,
 };

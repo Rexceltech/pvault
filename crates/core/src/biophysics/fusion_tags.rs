@@ -14,8 +14,9 @@
 //! 3. `>= 30 aa` of cassette-free non-tag biological cargo remaining after cleavage.
 
 use super::cassette::{
-    ProteaseCutHit, TagTerminus, TerminalTagKind, match_fusion_protease_at,
-    scan_terminal_engineering_cassettes, scan_terminal_tag_only_bounds,
+    BlockedProteaseCandidate, ProteaseCutHit, TagTerminus, TerminalTagKind,
+    match_blocked_protease_at, match_fusion_protease_at, scan_terminal_engineering_cassettes,
+    scan_terminal_tag_only_bounds,
 };
 use super::composition::{SignalPeptideOverride, resolve_signal_peptide_residues};
 use super::developability::{LargeFusionCleavageStatus, LargeFusionTagHit};
@@ -1162,15 +1163,75 @@ fn find_blocked_ulp1_sumo_site(
     None
 }
 
-/// Vault-independent built-in detector for an N-terminal SUMO fusion tag whose canonical Ulp1
-/// `[QET][ITVA]GG↓X` cleavage site is sterically blocked by `P1' == Pro` (`GG|P`, `RW-1`),
-/// with no superseding downstream site-specific protease and `>= 30 aa` downstream cargo.
+fn find_blocked_n_junction_protease(
+    residues: &[Residue],
+    tag_end_0based: usize,
+) -> Option<BlockedProteaseCandidate> {
+    let scan_end = tag_end_0based
+        .saturating_add(MAX_FUSION_LINKER_GAP)
+        .min(residues.len());
+    for pos in tag_end_0based..scan_end {
+        if let Some(blk) = match_blocked_protease_at(residues, pos, true)
+            && blk.motif_end <= residues.len()
+        {
+            return Some(blk);
+        }
+    }
+    None
+}
+
+struct BlockedJunctionMatch {
+    protease_label: &'static str,
+    scissile_cut: usize,
+    motif_recognition_end: usize,
+    motif_span: ConstructSpan1,
+    p1_prime: Residue,
+    is_ulp1_sumo: bool,
+}
+
+fn find_blocked_n_junction_match(
+    residues: &[Residue],
+    kind: BuiltInFusionTagKind,
+    tag_end_0based: usize,
+    ref_len: usize,
+    ref_end_0based: usize,
+) -> Option<BlockedJunctionMatch> {
+    if kind == BuiltInFusionTagKind::Sumo
+        && let Some((gg_end, motif_span)) =
+            find_blocked_ulp1_sumo_site(residues, tag_end_0based, ref_len, ref_end_0based)
+    {
+        return Some(BlockedJunctionMatch {
+            protease_label: "Ulp1 (SUMO GG↓X)",
+            scissile_cut: gg_end,
+            motif_recognition_end: gg_end.saturating_add(1).min(residues.len()),
+            motif_span,
+            p1_prime: Residue::P,
+            is_ulp1_sumo: true,
+        });
+    }
+    let blk = find_blocked_n_junction_protease(residues, tag_end_0based)?;
+    let motif_span = blk.motif_span()?;
+    Some(BlockedJunctionMatch {
+        protease_label: blk.label,
+        scissile_cut: blk.motif_start + blk.core_len,
+        motif_recognition_end: blk.motif_end,
+        motif_span,
+        p1_prime: blk.p1_prime,
+        is_ulp1_sumo: false,
+    })
+}
+
+/// Vault-independent built-in detector for an N-terminal large solubility/purification fusion
+/// tag whose junction protease cleavage site is sterically blocked (`Ulp1 GG|P`, `TEV ENLYFQ|P`,
+/// `HRV-3C LEVLFQ|P`, or non-canonical `HRV-3C LEVLFQ|XP` with `X != G` and `P2' == P` such as
+/// `LEVLFQ|AP`; `RW-1`, `INV-HRV3C-NONCANONICAL-P1P2-BLOCK-5`), with no superseding downstream
+/// cleavable site-specific protease and `>= 30 aa` downstream cargo.
 #[must_use]
 #[expect(
     clippy::cast_possible_truncation,
     reason = "Construct coordinates are clamped to <= u16::MAX before ConstructSpan1 construction"
 )]
-pub fn detect_blocked_builtin_sumo_site(
+pub fn detect_blocked_builtin_fusion_site(
     construct_slice: PolypeptideSlice<'_>,
     sp_override: SignalPeptideOverride,
 ) -> Option<LargeFusionTagHit> {
@@ -1187,9 +1248,6 @@ pub fn detect_blocked_builtin_sumo_site(
     let mut best: Option<(usize, u8, LargeFusionTagHit)> = None;
     for cand in candidates {
         let kind = index.ref_kinds[cand.ref_idx];
-        if kind != BuiltInFusionTagKind::Sumo {
-            continue;
-        }
         let ref_seq = index.ref_slice(cand.ref_idx);
         let query_sub = &residues[cand.subwin_start..cand.subwin_end];
         let Some(aln) = align_banded_local_sw(ref_seq, query_sub, cand.d_sub) else {
@@ -1201,38 +1259,50 @@ pub fn detect_blocked_builtin_sumo_site(
             continue;
         }
         // Symmetry with `.pdom` path: if any cleavable Ulp1 or downstream protease supersedes
-        // the junction within `MAX_FUSION_LINKER_GAP`, do not report a blocked SUMO site.
+        // the junction within `MAX_FUSION_LINKER_GAP`, do not report a blocked fusion site.
         if find_n_junction_protease(residues, kind, tag_end_0, ref_seq.len(), aln.ref_end_0based)
             .is_some()
         {
             continue;
         }
-        let Some((gg_end, motif_span)) =
-            find_blocked_ulp1_sumo_site(residues, tag_end_0, ref_seq.len(), aln.ref_end_0based)
-        else {
+        let Some(m) = find_blocked_n_junction_match(
+            residues,
+            kind,
+            tag_end_0,
+            ref_seq.len(),
+            aln.ref_end_0based,
+        ) else {
             continue;
         };
-        let c_excl = if anchors.c_anchor_start >= gg_end {
+        let c_excl = if anchors.c_anchor_start >= m.motif_recognition_end {
             anchors.c_anchor_start
         } else {
             anchors.c_tag_only_start
         };
-        if c_excl.saturating_sub(gg_end) < MIN_CARGO_AA {
+        if c_excl.saturating_sub(m.scissile_cut) < MIN_CARGO_AA {
             continue;
         }
+        let tag_span_end = if m.is_ulp1_sumo {
+            m.scissile_cut
+        } else {
+            tag_end_0
+        };
         let Some(tag_span) =
-            ConstructSpan1::from_raw_1based((tag_start_0 + 1) as u16, gg_end as u16)
+            ConstructSpan1::from_raw_1based((tag_start_0 + 1) as u16, tag_span_end as u16)
         else {
             continue;
         };
         let ref_aligned_len = aln.ref_end_0based.saturating_sub(aln.ref_start_0based);
         let hit = LargeFusionTagHit {
-            kind: TerminalTagKind::Sumo,
+            kind: kind.to_terminal_tag_kind(),
             tag_span,
-            protease_label: "Ulp1 (SUMO GG↓X)",
-            scissile_cut: gg_end,
-            motif_recognition_end: gg_end,
-            cleavage_status: LargeFusionCleavageStatus::BlockedProP1Prime { motif_span },
+            protease_label: m.protease_label,
+            scissile_cut: m.scissile_cut,
+            motif_recognition_end: m.motif_recognition_end,
+            cleavage_status: LargeFusionCleavageStatus::BlockedProtease {
+                motif_span: m.motif_span,
+                p1_prime: m.p1_prime,
+            },
         };
         if best.as_ref().is_none_or(|(prev_len, prev_id, _)| {
             (ref_aligned_len, aln.identity_pct) > (*prev_len, *prev_id)

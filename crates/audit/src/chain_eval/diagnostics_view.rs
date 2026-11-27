@@ -27,7 +27,9 @@ use crate::rescue::{
     evaluate_standalone_3d_rescue_without_cluster_with_abstention,
 };
 use crate::surface_and_rescue::Chain3dSurfaceAndContacts;
-use crate::variants::{VariantSynthesisContext, synthesize_variant_panel_with_context};
+use crate::variants::{
+    VariantProtectedCys, VariantSynthesisContext, synthesize_variant_panel_with_protected_cys,
+};
 use pvault_3d::dssp::{DsspAssignment, compute_dssp_secondary_structure_with_gaps};
 use pvault_3d::nerf::{BackboneResidueAtoms, PEPTIDE_BREAK_C_N_DIST_SQ_MAX};
 use pvault_3d::state3di::{CA_BLOCK_LEN, CaBlockAabb};
@@ -256,6 +258,8 @@ struct ChainEvoFinalizeMeta<'a> {
     cropped_non_titratable_cys_masked: u16,
     raw_tail_exposed_free_cysteines: &'a [pvault_3d::ExposedFreeCysDto],
     raw_tail_buried_free_cysteines_count: u16,
+    putative_lowres_conserved_disulfides:
+        &'a [crate::surface_and_rescue::PutativeConservedDisulfidePair],
     liability_motifs: &'a [StructuredLiabilityMotif],
     biology: ChainBiologyClass,
     copy_stoichiometry: super::ChainCopyStoichiometry,
@@ -1167,6 +1171,7 @@ pub(super) fn assemble_and_finalize_chain_viability(
         cropped_non_titratable_cys_masked: model.cropped_non_titratable_cys_masked,
         raw_tail_exposed_free_cysteines: &model.raw_tail_exposed_free_cysteines,
         raw_tail_buried_free_cysteines_count: model.raw_tail_buried_free_cysteines_count,
+        putative_lowres_conserved_disulfides: &model.putative_lowres_conserved_disulfides,
         liability_motifs: &parts.liability_motifs,
         biology: parts.biology,
         copy_stoichiometry: super::ChainCopyStoichiometry::from_is_multi_copy(
@@ -1647,6 +1652,7 @@ fn build_single_template_structural_model(
         vetted_cofactor_contacts: spine.vetted_cofactor_contacts.clone(),
         disulfide_bonded_cys_1based,
         redox_occupied_cys_1based,
+        putative_lowres_conserved_disulfides: surf_ctx.putative_lowres_conserved_disulfides,
         has_full_cov_exp_pdb,
         has_full_cov_resolved_exp_pdb,
         domain_completeness: surf_ctx.domain_completeness,
@@ -1762,25 +1768,31 @@ fn resolve_raw_crop_and_variants(
             .then_some(cp.mature_span)
             .flatten()
     });
-    let recommended_variants = synthesize_variant_panel_with_context(&VariantSynthesisContext {
-        header: &chain_dto.header,
-        raw_residues: expressed_poly.residues(),
-        raw_termini: expressed_poly.termini(),
-        intent: query.intent,
-        soluble_core_crop: raw_crop,
-        crop_decision: &crop_decision,
-        surface_audit: chain_dto.surface_audit.as_ref(),
-        construct_rescue: chain_dto.construct_rescue.as_ref(),
-        clade_profile: evo_meta.clade_profile,
-        aligned_query_cols: evo_meta.aligned_query_cols,
-        quaternary_interface_mask: iface_mask_ref,
-        cofactor_pocket_mask: pocket_mask_ref,
-        include_mutagenic_rescue: query.include_rescue,
-        raw_non_titratable_cys_masked: evo_meta.raw_non_titratable_cys_masked,
-        cropped_non_titratable_cys_masked: evo_meta.cropped_non_titratable_cys_masked,
-        authoritative_baseline_verdict,
-        cleaved_mature_span,
-    });
+    let recommended_variants = synthesize_variant_panel_with_protected_cys(
+        &VariantSynthesisContext {
+            header: &chain_dto.header,
+            raw_residues: expressed_poly.residues(),
+            raw_termini: expressed_poly.termini(),
+            intent: query.intent,
+            soluble_core_crop: raw_crop,
+            crop_decision: &crop_decision,
+            surface_audit: chain_dto.surface_audit.as_ref(),
+            construct_rescue: chain_dto.construct_rescue.as_ref(),
+            clade_profile: evo_meta.clade_profile,
+            aligned_query_cols: evo_meta.aligned_query_cols,
+            quaternary_interface_mask: iface_mask_ref,
+            cofactor_pocket_mask: pocket_mask_ref,
+            include_mutagenic_rescue: query.include_rescue,
+            raw_non_titratable_cys_masked: evo_meta.raw_non_titratable_cys_masked,
+            cropped_non_titratable_cys_masked: evo_meta.cropped_non_titratable_cys_masked,
+            authoritative_baseline_verdict,
+            cleaved_mature_span,
+        },
+        VariantProtectedCys {
+            ig_class: evo_meta.biology.ig_class,
+            putative_lowres_conserved_disulfides: evo_meta.putative_lowres_conserved_disulfides,
+        },
+    );
     Some(RawCropAndVariants {
         crop_decision,
         is_unpartitionable_multipass,
@@ -2011,6 +2023,8 @@ fn build_mature_raw_chain_diagnostics(
             ig_class: evo_meta.biology.ig_class,
             copy_stoichiometry: evo_meta.copy_stoichiometry,
             expressed_residues: expressed_poly.residues(),
+            putative_lowres_conserved_disulfides: evo_meta.putative_lowres_conserved_disulfides,
+            active_slice_span: None,
         },
     );
 
@@ -2356,6 +2370,8 @@ fn emit_cropped_core_diagnostics(
             ig_class: cropped_biology.ig_class,
             copy_stoichiometry: ctx.evo_meta.copy_stoichiometry,
             expressed_residues: ctx.expressed_residues,
+            putative_lowres_conserved_disulfides: ctx.evo_meta.putative_lowres_conserved_disulfides,
+            active_slice_span: Some(ctx.rec_span),
         },
     );
     let cropped_linker_eval = LinkerEvalOutcome::from_domains_and_linkers(
@@ -3095,6 +3111,7 @@ mod wave3b_dssp_boundary_tests {
             cropped_non_titratable_cys_masked: 0,
             raw_tail_exposed_free_cysteines: &[],
             raw_tail_buried_free_cysteines_count: 0,
+            putative_lowres_conserved_disulfides: &[],
             liability_motifs: &[],
             biology: ChainBiologyClass::default(),
             copy_stoichiometry: crate::chain_eval::ChainCopyStoichiometry::SingleCopy,

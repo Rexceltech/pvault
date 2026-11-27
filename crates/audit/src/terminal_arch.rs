@@ -104,7 +104,8 @@ impl<'a> TerminalArchitecture<'a> {
     }
 
     /// Emits `BLOCKED_PROTEASE_CLEAVAGE_SITE` (`Warning`) for every un-superseded `P1' == Pro`
-    /// blocked terminal protease site (`P1-4`).
+    /// or non-canonical HRV-3C `LEVLFQ|XP` (`P1' != Gly`, `P2' == Pro`) blocked terminal protease
+    /// site (`P1-4`, `INV-HRV3C-NONCANONICAL-P1P2-BLOCK-5`).
     pub(crate) fn append_blocked_protease_diagnostics(
         &self,
         chain: &ChainViabilityDto,
@@ -122,6 +123,29 @@ impl<'a> TerminalArchitecture<'a> {
             let e1 = site.motif_span.end_1based();
             let p1_pos = e1.saturating_add(1);
             let p1_ch = site.p1_prime.to_char();
+            let (message, remediation) = if site.p1_prime == pvault_core::types::Residue::P {
+                (
+                    format!(
+                        "{term_label} {} recognition site ({s1}..={e1}) is sterically blocked by '{p1_ch}' at P1' (position {p1_pos}); tag will not cleave cleanly and remains covalently attached.",
+                        site.label,
+                    ),
+                    format!(
+                        "Avoid Pro at P1' (position {p1_pos}) immediately downstream of {} by inserting a Gly or Ser spacer (e.g., G/S/GS) between the cleavage motif and the target insert.",
+                        site.label,
+                    ),
+                )
+            } else {
+                let p2_pos = e1.saturating_add(2);
+                (
+                    format!(
+                        "{term_label} {} recognition site ({s1}..={e1}) carries non-canonical '{p1_ch}P' at P1'/P2' (positions {p1_pos}..={p2_pos}, missing mandatory P1' Gly before Pro; Cordingley et al., 1990); PreScission/HRV-3C cleavage is severely impaired and tag remains covalently attached.",
+                        site.label,
+                    ),
+                    format!(
+                        "Restore canonical P1' Gly (LEVLFQ|GP) at position {p1_pos} or switch to a TEV protease site (ENLYFQ|G or ENLYFQ|S) for efficient cleavage.",
+                    ),
+                )
+            };
             out.push(
                 ConstructDiagnosticItemDto::for_chain(
                     chain,
@@ -129,15 +153,9 @@ impl<'a> TerminalArchitecture<'a> {
                     ConstructDiagnosticCategory::CleavageAndTermini,
                     Some(site.motif_span),
                     AuditDiagnosticCode::BlockedProteaseCleavageSite,
-                    format!(
-                        "{term_label} {} recognition site ({s1}..={e1}) is sterically blocked by '{p1_ch}' at P1' (position {p1_pos}); tag will not cleave cleanly and remains covalently attached.",
-                        site.label,
-                    ),
+                    message,
                 )
-                .with_remediation(format!(
-                    "Avoid Pro at P1' (position {p1_pos}) immediately downstream of {} by inserting a Gly or Ser spacer (e.g., G/S/GS) between the cleavage motif and the target insert.",
-                    site.label,
-                )),
+                .with_remediation(remediation),
             );
         }
     }

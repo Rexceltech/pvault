@@ -573,6 +573,11 @@ pub(crate) struct ChainStructuralModel {
     /// Untruncated sorted, deduplicated 1-based construct coordinates of every Cys proven
     /// covalently disulfide-bridged or 3D metal-coordinated (`INV-COF-SSOT-REDOX-3`).
     pub(crate) redox_occupied_cys_1based: Vec<ConstructPos1>,
+    /// Putative conserved intrachain disulfide pairs detected on lower-resolution (`> 2.2 Å`) or
+    /// homolog (`< 98%` ID) templates (`INV-3D-PUTATIVE-CONSERVED-DISULFIDE-LOWRES-2`). Never
+    /// fabricated into `surface_audit.disulfide_pairs` or `non_titratable_cys_masked`.
+    pub(crate) putative_lowres_conserved_disulfides:
+        Vec<crate::surface_and_rescue::PutativeConservedDisulfidePair>,
     /// `true` iff the authoritative 3D structural model provides full (`>= 70%`) experimental PDB
     /// coverage without requiring `resolution_angstroms.is_some()` (preserving NMR parity).
     pub(crate) has_full_cov_exp_pdb: bool,
@@ -727,6 +732,22 @@ impl ChainStructuralModel {
             .copied()
             .filter_map(|p| shift_pos1(p, offset0, max_len))
             .collect();
+        self.putative_lowres_conserved_disulfides
+            .retain_mut(|pair| {
+                let (Some(ri), Some(rj)) = (
+                    shift_pos1(pair.res_i_1based, offset0, max_len),
+                    shift_pos1(pair.res_j_1based, offset0, max_len),
+                ) else {
+                    return false;
+                };
+                if ri < rj {
+                    pair.res_i_1based = ri;
+                    pair.res_j_1based = rj;
+                    true
+                } else {
+                    false
+                }
+            });
         self.rebase_cofactor_pocket_mask(offset0, max_len);
     }
 

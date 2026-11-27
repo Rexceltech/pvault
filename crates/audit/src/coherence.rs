@@ -150,6 +150,15 @@ pub enum CoherenceViolationKind {
     /// falsely cited `"cluster centroid"` or `"Hopf et al., 2017"` instead of `"3D template"` /
     /// `"Dauparas et al., 2022; ProteinMPNN"`.
     Mpnn3dOnlyClusterCentroidProse = 31,
+    /// `COH-HINGE-CYS-SCRUB-1` (`INV-HINGE-CYS-SCRUB-EXCLUSION-3`): `cys_scrubbed` synthesized
+    /// variant mutated a native `IgG` core-hinge `C-x(2)-C` cysteine on a chain whose
+    /// `EXPOSED_FREE_CYSTEINE_3D` diagnostic explicitly protected native hinge cysteines.
+    CysScrubbedMutatesProtectedHingeCys = 32,
+    /// `COH-MISSING-MET-SUMO-1` (`INV-MISSING-MET-NDEGRON-RECONCILE-4`): `MISSING_INITIATOR_MET`
+    /// recommended flush `SUMO` cleavage (contradicting `N_DEGRON_HALF_LIFE_RISK` `"avoid flush
+    /// Ulp1/SUMO"` or Arg/N-degron/Pro destabilization), or recommended bare initiator `Met1` on
+    /// an eukaryotic-destabilized (`R,K,L,F,W,Y,I,C,G,P`) insert.
+    MissingMetSumoNDegronContradiction = 33,
 }
 
 const _: () = assert!(core::mem::size_of::<CoherenceViolationKind>() == 1);
@@ -210,6 +219,8 @@ pub fn check_report_coherence(report: &ConstructAuditReportDto) -> Vec<Coherence
     check_no_local_filesystem_path_in_prose(report, &mut violations);
     check_signal_peptidase_tag_spacer_contradiction(report, &mut violations);
     check_mpnn_3d_only_cluster_centroid_prose(report, &mut violations);
+    check_cys_scrubbed_mutates_protected_hinge_cys(report, &mut violations);
+    check_missing_met_sumo_n_degron_contradiction(report, &mut violations);
     violations
 }
 
@@ -2814,5 +2825,202 @@ fn check_mpnn_3d_only_cluster_centroid_prose(
     );
     if let Some(ref pc) = report.post_crop {
         check_mpnn_3d_only_prose_in_scope(report, &pc.issues, &pc.checks.skipped, "post_crop", out);
+    }
+}
+
+fn parse_cys_positions_in_brackets_after(text: &str, anchor: &str) -> Vec<ConstructPos1> {
+    let lower = text.to_ascii_lowercase();
+    let Some(anchor_idx) = lower.find(anchor) else {
+        return Vec::new();
+    };
+    let tail = &text[anchor_idx..];
+    let Some(open) = tail.find('[') else {
+        return Vec::new();
+    };
+    let rest = &tail[open + 1..];
+    let Some(close) = rest.find(']') else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for tok in rest[..close].split(',') {
+        let trimmed = tok.trim();
+        if let Some(num_str) = trimmed.strip_prefix("Cys")
+            && let Ok(raw) = num_str.parse::<u16>()
+            && let Some(pos) = ConstructPos1::new(raw)
+        {
+            out.push(pos);
+        }
+    }
+    out
+}
+
+fn reconstruct_wt_residues_from_variant(
+    variant: &SynthesizedConstructVariantDto,
+) -> Option<Vec<Residue>> {
+    let seq = variant.sequence.as_deref()?;
+    let mut residues: Vec<Residue> = seq
+        .bytes()
+        .map(Residue::from_ascii)
+        .collect::<Option<Vec<_>>>()?;
+    let s1 = variant.crop_span.start_1based();
+    for m in &variant.mutations_applied {
+        if let Some(rel0) = m.expressed_pos.get().checked_sub(s1)
+            && let Some(slot) = residues.get_mut(usize::from(rel0))
+        {
+            *slot = m.wt;
+        }
+    }
+    Some(residues)
+}
+
+/// Rule 32 (`COH-HINGE-CYS-SCRUB-1`, `INV-HINGE-CYS-SCRUB-EXCLUSION-3`): `cys_scrubbed` variants
+/// must never mutate a native `IgG` core-hinge `C-x(2)-C` cysteine protected by
+/// `EXPOSED_FREE_CYSTEINE_3D` remediation.
+fn check_cys_scrubbed_mutates_protected_hinge_cys(
+    report: &ConstructAuditReportDto,
+    out: &mut Vec<CoherenceViolation>,
+) {
+    for chain in &report.chains {
+        let Some(cys_var) = chain
+            .recommended_variants
+            .iter()
+            .find(|v| v.variant_id == "cys_scrubbed")
+        else {
+            continue;
+        };
+        let mut protected_hinge: Vec<ConstructPos1> = Vec::new();
+        let mut has_hinge_protection_issue = false;
+        for issue in &report.issues {
+            if issue.chain_id != Some(chain.chain_id)
+                || issue.code != AuditDiagnosticCode::ExposedFreeCysteine3d
+            {
+                continue;
+            }
+            let rem = issue.remediation.as_deref().unwrap_or("");
+            if contains_ascii_ci(rem, "hinge")
+                && (contains_ascii_ci(rem, "rather than mutating")
+                    || contains_ascii_ci(rem, "do not mutate"))
+            {
+                has_hinge_protection_issue = true;
+                protected_hinge.extend(parse_cys_positions_in_brackets_after(
+                    &issue.message,
+                    "hinge",
+                ));
+                protected_hinge.extend(parse_cys_positions_in_brackets_after(rem, "hinge"));
+            }
+        }
+        let wt_full = (cys_var.crop_span.start_1based() == 1)
+            .then(|| reconstruct_wt_residues_from_variant(cys_var))
+            .flatten();
+        for m in &cys_var.mutations_applied {
+            let matches_listed_hinge = protected_hinge.contains(&m.expressed_pos);
+            let matches_seq_hinge = has_hinge_protection_issue
+                && wt_full.as_deref().is_some_and(|wt| {
+                    crate::linkers_orthologs::is_igg_core_hinge_cys(wt, m.expressed_pos)
+                });
+            if matches_listed_hinge || matches_seq_hinge {
+                out.push(CoherenceViolation::new(
+                    CoherenceViolationKind::CysScrubbedMutatesProtectedHingeCys,
+                    Some(chain.chain_id),
+                    format!(
+                        "Chain #{} cys_scrubbed variant mutates protected native IgG hinge cysteine {}{}{}",
+                        chain.chain_id,
+                        m.wt.to_char(),
+                        m.expressed_pos,
+                        m.alt.to_char(),
+                    ),
+                ));
+            }
+        }
+    }
+}
+
+fn check_missing_met_n_degron_in_scope(
+    report: &ConstructAuditReportDto,
+    issues: &[AuditIssueDto],
+    scope: &str,
+    out: &mut Vec<CoherenceViolation>,
+) {
+    let effective_host = report.host.resolve_effective(report.intent);
+    for issue in issues {
+        if issue.code != AuditDiagnosticCode::MissingInitiatorMet {
+            continue;
+        }
+        let Some(cid) = issue.chain_id else {
+            continue;
+        };
+        let rem = issue.remediation.as_deref().unwrap_or("");
+        let recommends_sumo = contains_ascii_ci(rem, "sumo")
+            && !contains_ascii_ci(rem, "avoid")
+            && !contains_ascii_ci(rem, "rather than");
+        let n_degron_forbids_sumo = issues.iter().any(|other| {
+            other.chain_id == Some(cid)
+                && other.code == AuditDiagnosticCode::NDegronHalfLifeRisk
+                && (contains_ascii_ci(&other.message, "sumo")
+                    || other
+                        .remediation
+                        .as_deref()
+                        .is_some_and(|r| contains_ascii_ci(r, "sumo")))
+                && (contains_ascii_ci(&other.message, "avoid")
+                    || other
+                        .remediation
+                        .as_deref()
+                        .is_some_and(|r| contains_ascii_ci(r, "avoid")))
+        });
+        let chain = find_chain(report, cid);
+        let nd = chain
+            .and_then(|c| c.cleavage_profile.as_ref())
+            .and_then(|cp| cp.mature_n_degron.as_ref());
+        let first_res = nd.map(|n| n.first_residue).or_else(|| {
+            chain
+                .and_then(|c| c.cleavage_profile.as_ref())
+                .map(|cp| cp.neo_n_terminus)
+        });
+        let is_arg_or_pro = first_res.is_some_and(|ch| {
+            matches!(
+                ch,
+                'R' | 'K' | 'H' | 'L' | 'F' | 'W' | 'Y' | 'I' | 'D' | 'E' | 'N' | 'Q' | 'C' | 'P'
+            )
+        });
+        let host_destab = nd.is_some_and(|n| n.is_direct_destabilizing_for_host(effective_host));
+        if recommends_sumo && (n_degron_forbids_sumo || is_arg_or_pro || host_destab) {
+            out.push(CoherenceViolation::new(
+                CoherenceViolationKind::MissingMetSumoNDegronContradiction,
+                Some(cid),
+                format!(
+                    "{scope} Chain #{cid} MISSING_INITIATOR_MET recommends flush SUMO on destabilizing/blocked N-terminus ({first_res:?}): '{rem}'",
+                ),
+            ));
+        }
+        let euk_bare_met_destab = !effective_host.is_ecoli()
+            && (first_res.is_some_and(|ch| {
+                matches!(ch, 'R' | 'K' | 'L' | 'F' | 'W' | 'Y' | 'I' | 'C' | 'P')
+            }) || nd.is_some_and(|n| {
+                n.is_p1_prime_proline_degron()
+                    || n.is_p2_prime_proline_degron()
+                    || n.is_glycine_n_degron()
+            }));
+        if euk_bare_met_destab && contains_ascii_ci(rem, "prepend initiator met1") {
+            out.push(CoherenceViolation::new(
+                CoherenceViolationKind::MissingMetSumoNDegronContradiction,
+                Some(cid),
+                format!(
+                    "{scope} Chain #{cid} MISSING_INITIATOR_MET advises bare initiator Met1 on eukaryotic-destabilized N-terminus ({first_res:?}): '{rem}'",
+                ),
+            ));
+        }
+    }
+}
+
+/// Rule 33 (`COH-MISSING-MET-SUMO-1`, `INV-MISSING-MET-NDEGRON-RECONCILE-4`): `MISSING_INITIATOR_MET`
+/// must never recommend flush `SUMO` on Arg/N-degron, `P1'=Pro`, or `N_DEGRON_HALF_LIFE_RISK`
+/// chains, nor recommend bare initiator `Met1` on eukaryotic-destabilized N-termini.
+fn check_missing_met_sumo_n_degron_contradiction(
+    report: &ConstructAuditReportDto,
+    out: &mut Vec<CoherenceViolation>,
+) {
+    check_missing_met_n_degron_in_scope(report, &report.issues, "report", out);
+    if let Some(ref pc) = report.post_crop {
+        check_missing_met_n_degron_in_scope(report, &pc.issues, "post_crop", out);
     }
 }

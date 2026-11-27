@@ -2258,16 +2258,17 @@ fn pr2_rw8_cleavage_mechanism_sp1_blocked_tev_and_crop_rebase() {
         CleavageMechanism::EndogenousSignalPeptidase
     );
 
-    // 3. for_cropped_slice rebases and drops BlockedProP1Prime accurately
+    // 3. for_cropped_slice rebases and drops BlockedProtease accurately (including P2'=Pro bounds)
     let blk_opts = CleavageEvalOptions {
         large_n_fusion_tag: Some(LargeFusionTagHit {
             kind: super::super::TerminalTagKind::Sumo,
             tag_span: ConstructSpan1::from_raw_1based(11, 108).unwrap(),
             protease_label: "Ulp1 (SUMO GG↓X)",
             scissile_cut: 108,
-            motif_recognition_end: 108,
-            cleavage_status: LargeFusionCleavageStatus::BlockedProP1Prime {
+            motif_recognition_end: 109,
+            cleavage_status: LargeFusionCleavageStatus::BlockedProtease {
                 motif_span: ConstructSpan1::from_raw_1based(105, 108).unwrap(),
+                p1_prime: Residue::P,
             },
         }),
         ..CleavageEvalOptions::default()
@@ -2275,10 +2276,45 @@ fn pr2_rw8_cleavage_mechanism_sp1_blocked_tev_and_crop_rebase() {
     let kept = blk_opts.for_cropped_slice(10, 260, 260, 0);
     assert_eq!(
         kept.large_n_fusion_tag.map(|h| h.cleavage_status),
-        Some(LargeFusionCleavageStatus::BlockedProP1Prime {
+        Some(LargeFusionCleavageStatus::BlockedProtease {
             motif_span: ConstructSpan1::from_raw_1based(95, 98).unwrap(),
+            p1_prime: Residue::P,
         })
     );
     let dropped = blk_opts.for_cropped_slice(108, 260, 260, 0);
     assert!(dropped.large_n_fusion_tag.is_none());
+
+    // Non-canonical HRV-3C LEVLFQ|AP (P1'=A at 0-based 224, P2'=P at 0-based 225, recognition_end=226):
+    // a C-terminal crop cutting between A and P (crop_e0 = 225) must drop the Blocked status.
+    let hrv_ap_opts = CleavageEvalOptions {
+        large_n_fusion_tag: Some(LargeFusionTagHit {
+            kind: super::super::TerminalTagKind::Gst,
+            tag_span: ConstructSpan1::from_raw_1based(1, 218).unwrap(),
+            protease_label: "HRV-3C (LEVLFQ↓GP)",
+            scissile_cut: 224,
+            motif_recognition_end: 226,
+            cleavage_status: LargeFusionCleavageStatus::BlockedProtease {
+                motif_span: ConstructSpan1::from_raw_1based(219, 224).unwrap(),
+                p1_prime: Residue::A,
+            },
+        }),
+        ..CleavageEvalOptions::default()
+    };
+    assert!(
+        hrv_ap_opts
+            .for_cropped_slice(0, 225, 300, 0)
+            .large_n_fusion_tag
+            .is_none(),
+        "C-terminal crop excising P2'=Pro on LEVLFQ|AP must drop BlockedProtease"
+    );
+    assert_eq!(
+        hrv_ap_opts
+            .for_cropped_slice(0, 226, 300, 0)
+            .large_n_fusion_tag
+            .map(|h| h.cleavage_status),
+        Some(LargeFusionCleavageStatus::BlockedProtease {
+            motif_span: ConstructSpan1::from_raw_1based(219, 224).unwrap(),
+            p1_prime: Residue::A,
+        })
+    );
 }
