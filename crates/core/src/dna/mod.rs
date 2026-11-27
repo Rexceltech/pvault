@@ -579,4 +579,62 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn test_r3_genbank_qualifier_wrapping_boundary_lengths_preserve_closing_quote_and_80_cols() {
+        for aa_len in [1usize, 44, 45, 46, 102, 103, 104, 161] {
+            let protein = "M".to_owned() + &"A".repeat(aa_len - 1);
+            let dna = "ATG".to_owned() + &"GCG".repeat(aa_len - 1) + "TAA";
+            let rec = DnaExportRecord {
+                name: "WRAP_TEST",
+                dna: &dna,
+                protein_translation: &protein,
+                host: DnaCodonHost::EColiK12,
+                transl_table: DnaTranslTable::Bacterial11,
+                cai: 1.0,
+                gc_pct: 66.0,
+                synthesis_ready: true,
+                features: &[],
+            };
+            let gb = format_dna_genbank(&rec);
+            let trans_lines: Vec<&str> = gb
+                .lines()
+                .skip_while(|l| !l.contains("/translation=\""))
+                .take_while(|l| l.starts_with("                     "))
+                .collect();
+            assert!(
+                !trans_lines.is_empty(),
+                "aa_len={aa_len}: missing /translation qualifier"
+            );
+            let joined = trans_lines.join("");
+            let quote_count = joined.bytes().filter(|&b| b == b'"').count();
+            assert_eq!(
+                quote_count, 2,
+                "aa_len={aa_len}: /translation qualifier must have balanced quotes (got {quote_count}): {trans_lines:?}"
+            );
+            assert!(
+                trans_lines.last().is_some_and(|l| l.ends_with('"')),
+                "aa_len={aa_len}: final /translation line must end with '\"': {trans_lines:?}"
+            );
+            for line in &trans_lines {
+                assert!(
+                    line.len() <= 80,
+                    "aa_len={aa_len}: line exceeded 80 columns ({}): {line:?}",
+                    line.len()
+                );
+            }
+            // Verify extracted translation matches exact protein
+            let extracted: String = trans_lines
+                .iter()
+                .map(|l| l.trim())
+                .collect::<String>()
+                .trim_start_matches("/translation=\"")
+                .trim_end_matches('"')
+                .to_owned();
+            assert_eq!(
+                extracted, protein,
+                "aa_len={aa_len}: wrapped GenBank /translation mismatch"
+            );
+        }
+    }
 }

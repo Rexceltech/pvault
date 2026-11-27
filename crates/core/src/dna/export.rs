@@ -243,7 +243,7 @@ fn write_wrapped_gb_qualifier(out: &mut String, key: &str, value: &str) {
         let _ = writeln!(out, "{prefix}{value}\"");
         return;
     }
-    let split = first_room.min(chars.len());
+    let split = first_room.min(chars.len().saturating_sub(1));
     let head: String = chars[..split].iter().collect();
     let _ = writeln!(out, "{prefix}{head}");
     let mut offset = split;
