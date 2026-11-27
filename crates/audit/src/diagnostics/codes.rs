@@ -112,19 +112,20 @@ pub enum AuditDiagnosticCode {
     SolubleCoreCropAvailable = 94,
     SolubleCoreCropSkipped = 95,
     SolubleOrthologRescueAvailable = 96,
-    Surface3dAndCysPass = 97,
-    Surface3dSkipped = 98,
-    TerminalBoundaryCap = 99,
-    TerminalBoundaryCapPass = 100,
-    TerminalBoundaryCapSkipped = 101,
-    TmAnchorInSecreted = 102,
-    TmInCytosolic = 103,
-    TmTopologyConfirmed = 104,
-    TooShortPeptide = 105,
-    TruncatedGlobularDomain = 106,
-    UltraconservedViolation = 107,
-    UnauditedUnalignedSegment = 108,
-    WhereFilterEmpty = 109,
+    StabilityFunctionTradeoff = 97,
+    Surface3dAndCysPass = 98,
+    Surface3dSkipped = 99,
+    TerminalBoundaryCap = 100,
+    TerminalBoundaryCapPass = 101,
+    TerminalBoundaryCapSkipped = 102,
+    TmAnchorInSecreted = 103,
+    TmInCytosolic = 104,
+    TmTopologyConfirmed = 105,
+    TooShortPeptide = 106,
+    TruncatedGlobularDomain = 107,
+    UltraconservedViolation = 108,
+    UnauditedUnalignedSegment = 109,
+    WhereFilterEmpty = 110,
 }
 
 const _: () = assert!(core::mem::size_of::<AuditDiagnosticCode>() == 1);
@@ -133,7 +134,7 @@ const _: () = assert!(core::mem::size_of::<Option<AuditDiagnosticCode>>() == 1);
 impl AuditDiagnosticCode {
     /// Complete ordered table of every [`AuditDiagnosticCode`] variant aligned 1-to-1 with its
     /// `#[repr(u8)]` discriminant and [`Self::WIRE_NAMES`].
-    pub const ALL: [Self; 110] = [
+    pub const ALL: [Self; 111] = [
         Self::AlignmentGapsStripped,
         Self::AmbiguousResidueDetected,
         Self::AmbiguousResidueSequence,
@@ -231,6 +232,7 @@ impl AuditDiagnosticCode {
         Self::SolubleCoreCropAvailable,
         Self::SolubleCoreCropSkipped,
         Self::SolubleOrthologRescueAvailable,
+        Self::StabilityFunctionTradeoff,
         Self::Surface3dAndCysPass,
         Self::Surface3dSkipped,
         Self::TerminalBoundaryCap,
@@ -247,7 +249,7 @@ impl AuditDiagnosticCode {
     ];
 
     /// Strictly sorted canonical wire JSON `code` strings indexed by `AuditDiagnosticCode as usize`.
-    pub const WIRE_NAMES: [&'static str; 110] = [
+    pub const WIRE_NAMES: [&'static str; 111] = [
         "ALIGNMENT_GAPS_STRIPPED",
         "AMBIGUOUS_RESIDUE_DETECTED",
         "AMBIGUOUS_RESIDUE_SEQUENCE",
@@ -345,6 +347,7 @@ impl AuditDiagnosticCode {
         "SOLUBLE_CORE_CROP_AVAILABLE",
         "SOLUBLE_CORE_CROP_SKIPPED",
         "SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE",
+        "STABILITY_FUNCTION_TRADEOFF",
         "SURFACE_3D_AND_CYS_PASS",
         "SURFACE_3D_SKIPPED",
         "TERMINAL_BOUNDARY_CAP",

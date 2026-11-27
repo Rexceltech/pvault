@@ -677,6 +677,44 @@ pub(super) fn compute_pairwise_residual_adjust(
     -mean_mapped_w * mapped_pair_frac * pairwise_residual
 }
 
+/// Stack-`Copy` per-column baseline coefficients hoisted once per cluster column (`16 B`,
+/// `INV-DMS-ADAPTIVE-MSA-MPNN-1`, `INV-A3-ASYMMETRIC-STABILITY-FUNCTION-1`).
+///
+/// Captures the symmetric `RSALOR + ESCOTT` fusion weights (`msa_eff`, `w_mpnn`), `RSALOR`
+/// solvent-accessibility retention (`rsalor_rho`), and depth-weighted effective site conservation
+/// (`c_eff`) so batch and windowed DMS loops evaluate `A3` asymmetric positive-`ddg` fusion with
+/// zero per-variant `exp()` or `burial_fraction()` recomputation.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct SiteFusionBaseline {
+    pub msa_eff: f32,
+    pub w_mpnn: f32,
+    pub rsalor_rho: f32,
+    pub c_eff: f32,
+}
+
+const _: () = assert!(core::mem::size_of::<SiteFusionBaseline>() == 16);
+
+/// Stack-`Copy` per-substitution `A3` asymmetric stability–function fusion terms (`20 B`,
+/// `INV-A3-ASYMMETRIC-STABILITY-FUNCTION-1`; Shoichet et al. 1995; Tokuriki & Tawfik 2009).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct AsymmetricFusionTerms {
+    pub msa_eff_indep: f32,
+    pub msa_eff_epi: f32,
+    pub msa_eff_rebal: f32,
+    pub w_eff: f32,
+    pub ddg_eff: f32,
+}
+
+const _: () = assert!(core::mem::size_of::<AsymmetricFusionTerms>() == 20);
+
+/// Minimum empirical `sigma_mpnn` scale floor (`1e-3` nats) for `A3` Boltzmann folding-plateau
+/// saturation `ddg_eff = s * ddg / (s + ddg)` (`INV-A3-ASYMMETRIC-STABILITY-FUNCTION-1`).
+const A3_SIGMA_MPNN_MIN_NATS: f32 = 1e-3;
+
+/// Upper finite clamp (`1e6` nats) on `sigma_mpnn` ensuring `s + ddg` never overflows to `Inf`
+/// for finite `ddg` values.
+const A3_SIGMA_MPNN_MAX_NATS: f32 = 1e6;
+
 /// Confidence-weighted Notin et al. (2023) scale-equalizing ratio $\alpha = \sigma_{\text{MSA}} / \sigma_{\text{MPNN}}$
 /// paired with chain-level [`MsaFusionContext`] (`INV-MPNN-WAVE2-ENSEMBLE-MATH-4`,
 /// `INV-DMS-ADAPTIVE-MSA-MPNN-1`).
@@ -820,6 +858,40 @@ impl MpnnEnsembleScale {
         )
     }
 
+    /// Evaluates the per-column [`SiteFusionBaseline`] (`msa_eff`, `w_mpnn`, `rsalor_rho`, `c_eff`)
+    /// once per alignment column (`INV-DMS-ADAPTIVE-MSA-MPNN-1`,
+    /// `INV-A3-ASYMMETRIC-STABILITY-FUNCTION-1`).
+    #[inline]
+    #[must_use]
+    pub fn site_fusion_baseline(
+        self,
+        site: Option<SiteFusionReliability>,
+        col_conservation: f32,
+    ) -> SiteFusionBaseline {
+        if let Some(s) = site {
+            let w_mpnn =
+                adaptive_mpnn_weight_with_conservation(self.msa_context, s, col_conservation);
+            let rsalor_rho = s.rsalor_msa_scale(self.msa_context, col_conservation);
+            let c_eff = s.effective_conservation_with_patch(self.msa_context, col_conservation);
+            SiteFusionBaseline {
+                msa_eff: (1.0 - w_mpnn) * rsalor_rho,
+                w_mpnn,
+                rsalor_rho,
+                c_eff,
+            }
+        } else {
+            let w_mpnn = adaptive_mpnn_weight(self.msa_context, SiteFusionReliability::NEUTRAL);
+            let c_eff = SiteFusionReliability::NEUTRAL
+                .effective_conservation_with_patch(self.msa_context, col_conservation);
+            SiteFusionBaseline {
+                msa_eff: 1.0 - w_mpnn,
+                w_mpnn,
+                rsalor_rho: 1.0,
+                c_eff,
+            }
+        }
+    }
+
     /// Evaluates the effective `(msa_eff, w_mpnn)` fusion coefficients for `site` and normalized
     /// column Shannon conservation `col_conservation` (`RSALOR` Tsishyn et al. 2025 + `ESCOTT`
     /// Tekpinar et al. 2024 + Bayesian precision weighting, `INV-DMS-ADAPTIVE-MSA-MPNN-1`):
@@ -832,21 +904,94 @@ impl MpnnEnsembleScale {
         site: Option<SiteFusionReliability>,
         col_conservation: f32,
     ) -> (f32, f32) {
-        if let Some(s) = site {
-            let w = adaptive_mpnn_weight_with_conservation(self.msa_context, s, col_conservation);
-            let rho = s.rsalor_msa_scale(self.msa_context, col_conservation);
-            ((1.0 - w) * rho, w)
-        } else {
-            let w = adaptive_mpnn_weight(self.msa_context, SiteFusionReliability::NEUTRAL);
-            (1.0 - w, w)
+        let base = self.site_fusion_baseline(site, col_conservation);
+        (base.msa_eff, base.w_mpnn)
+    }
+
+    /// Evaluates the canonical `A3` Boltzmann folding-plateau + $C^0$ conservation-rebalanced
+    /// fusion terms from a pre-hoisted [`SiteFusionBaseline`] (`INV-A3-ASYMMETRIC-STABILITY-FUNCTION-1`;
+    /// Shoichet et al. 1995 *PNAS*; Tokuriki & Tawfik 2009 *Nature*):
+    /// - `ddg <= 0.0` (or non-finite): returns `(base.msa_eff, base.msa_eff, base.msa_eff, base.w_mpnn, ddg)`
+    ///   bit-identically untouched (full AND-gate structural collapse detection).
+    /// - `ddg > 0.0` (apo-fold stabilizing): applies Boltzmann plateau saturation
+    ///   `sat = ddg / (s + ddg)`, `ddg_eff = s * sat`, conservation conflict damping
+    ///   `gamma = clamp(c_eff * sat, 0, 1)`, `w_eff = w_mpnn * (1 - gamma)`, and component-wise
+    ///   sign-gated rebalancing `m_rebal = (1 - w_eff) * rsalor_rho` strictly on negative
+    ///   evolutionary terms (`msa_indep < 0.0`, `msa_epi < 0.0`), preserving global $C^0$
+    ///   continuity at `ddg = 0`, `msa_indep = 0`, and `msa_epi = 0`.
+    #[inline]
+    #[must_use]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Empirical sigma_mpnn is bounded to finite [1e-3, 1e6] nats and fits cleanly in IEEE-754 f32"
+    )]
+    pub fn asymmetric_terms_from_baseline(
+        self,
+        base: SiteFusionBaseline,
+        msa_indep: f32,
+        msa_epi: f32,
+        ddg: f32,
+    ) -> AsymmetricFusionTerms {
+        if !ddg.is_finite() || ddg <= 0.0 {
+            return AsymmetricFusionTerms {
+                msa_eff_indep: base.msa_eff,
+                msa_eff_epi: base.msa_eff,
+                msa_eff_rebal: base.msa_eff,
+                w_eff: base.w_mpnn,
+                ddg_eff: ddg,
+            };
         }
+        let s = if self.sigma_mpnn.is_finite() {
+            (self.sigma_mpnn as f32).clamp(A3_SIGMA_MPNN_MIN_NATS, A3_SIGMA_MPNN_MAX_NATS)
+        } else {
+            1.0
+        };
+        let sat = ddg / (s + ddg);
+        let ddg_eff = s * sat;
+        let gamma = (base.c_eff * sat).clamp(0.0, 1.0);
+        let w_eff = base.w_mpnn * (1.0 - gamma);
+        let msa_eff_rebal = (1.0 - w_eff) * base.rsalor_rho;
+        let msa_eff_indep = if msa_indep < 0.0 {
+            msa_eff_rebal
+        } else {
+            base.msa_eff
+        };
+        let msa_eff_epi = if msa_epi < 0.0 {
+            msa_eff_rebal
+        } else {
+            base.msa_eff
+        };
+        AsymmetricFusionTerms {
+            msa_eff_indep,
+            msa_eff_epi,
+            msa_eff_rebal,
+            w_eff,
+            ddg_eff,
+        }
+    }
+
+    /// Canonical SSOT helper returning `(msa_eff, w_eff, ddg_eff)` for a single substitution's
+    /// independent evolutionary score `msa_indep` and apo-backbone `ProteinMPNN` `ddg`
+    /// (`INV-A3-ASYMMETRIC-STABILITY-FUNCTION-1`).
+    #[inline]
+    #[must_use]
+    pub fn asymmetric_site_fusion_terms(
+        self,
+        site: Option<SiteFusionReliability>,
+        col_conservation: f32,
+        msa_indep: f32,
+        ddg: f32,
+    ) -> (f32, f32, f32) {
+        let base = self.site_fusion_baseline(site, col_conservation);
+        let terms = self.asymmetric_terms_from_baseline(base, msa_indep, 0.0, ddg);
+        (terms.msa_eff_indep, terms.w_eff, terms.ddg_eff)
     }
 
     /// Combines a single substitution's `(msa_indep, msa_epi)` with optional finite `mpnn_ddg_nats`,
     /// per-site [`SiteFusionReliability`], and normalized column conservation `col_conservation`
-    /// (`INV-DMS-ADAPTIVE-MSA-MPNN-1`).
+    /// (`INV-DMS-ADAPTIVE-MSA-MPNN-1`, `INV-A3-ASYMMETRIC-STABILITY-FUNCTION-1`).
     ///
-    /// - Mapped finite 3D: `(msa_eff * msa_indep + w * alpha * ddg, msa_eff * msa_epi)`.
+    /// - Mapped finite 3D: `(msa_eff_indep * msa_indep + w_eff * alpha * ddg_eff, msa_eff_epi * msa_epi)`.
     /// - Unmodeled or non-finite 3D: `(msa_indep, msa_epi)` untouched.
     #[inline]
     #[must_use]
@@ -860,10 +1005,11 @@ impl MpnnEnsembleScale {
     ) -> (f32, f32) {
         match mpnn_ddg_nats {
             Some(ddg) if ddg.is_finite() => {
-                let (msa_eff, w) = self.site_fusion_coeffs(site, col_conservation);
+                let base = self.site_fusion_baseline(site, col_conservation);
+                let terms = self.asymmetric_terms_from_baseline(base, msa_indep, msa_epi, ddg);
                 (
-                    msa_eff * msa_indep + w * (self.alpha * ddg),
-                    msa_eff * msa_epi,
+                    terms.msa_eff_indep * msa_indep + terms.w_eff * (self.alpha * terms.ddg_eff),
+                    terms.msa_eff_epi * msa_epi,
                 )
             }
             _ => (msa_indep, msa_epi),
@@ -1000,7 +1146,8 @@ pub fn apply_msa_plus_mpnn_to_construct_fitness(
     let mut sum_all_site_epi = 0.0_f32;
     let mut total_sub_sites = 0usize;
     let mut mapped_sub_sites = 0usize;
-    let mut sum_mapped_w = 0.0_f32;
+    let mut sum_mapped_w_base = 0.0_f32;
+    let mut sum_mapped_w_rebal = 0.0_f32;
     let mut raw_mpnn_nats = 0.0_f32;
 
     for (r_idx, &ref_aa) in ref_residues.iter().enumerate() {
@@ -1039,17 +1186,25 @@ pub fn apply_msa_plus_mpnn_to_construct_fitness(
                     .atom_reliability
                     .and_then(|rel| rel.get(atom_idx).copied());
                 let col_cons = table.column_conservation(col_idx);
-                let (msa_eff, w) = scale.site_fusion_coeffs(site_rel, col_cons);
+                let base = scale.site_fusion_baseline(site_rel, col_cons);
+                let terms = scale.asymmetric_terms_from_baseline(base, site_indep, site_epi, ddg);
                 mapped_sub_sites += 1;
-                sum_mapped_w += 1.0 - msa_eff;
+                sum_mapped_w_base += 1.0 - base.msa_eff;
+                sum_mapped_w_rebal += 1.0 - terms.msa_eff_rebal;
                 raw_mpnn_nats += ddg;
-                indep_adjust += (msa_eff - 1.0) * site_indep + w * (scale.alpha * ddg);
-                epi_site_adjust += (msa_eff - 1.0) * site_epi;
+                indep_adjust += (terms.msa_eff_indep - 1.0) * site_indep
+                    + terms.w_eff * (scale.alpha * terms.ddg_eff);
+                epi_site_adjust += (terms.msa_eff_epi - 1.0) * site_epi;
             }
         }
     }
 
     let pairwise_residual = msa_summary.delta_e_epistatic - sum_all_site_epi;
+    let sum_mapped_w = if pairwise_residual < 0.0 {
+        sum_mapped_w_rebal
+    } else {
+        sum_mapped_w_base
+    };
     let pairwise_adjust = compute_pairwise_residual_adjust(
         pairwise_residual,
         total_sub_sites,

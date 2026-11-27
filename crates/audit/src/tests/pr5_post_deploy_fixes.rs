@@ -255,3 +255,252 @@ fn pr5_internal_buried_ss_core_deletion_triggers_truncated_fold_while_intact_pas
         "Distant <85%-ID homolog template must NOT trigger internal single-element TruncatedFold"
     );
 }
+
+fn mk_tradeoff_test_chain(header: &str) -> crate::dto::ChainViabilityDto {
+    crate::dto::ChainViabilityDto {
+        chain_id: 1,
+        identical_to_chain_id: None,
+        header: header.to_owned(),
+        seq_len: 306,
+        matched_accession: None,
+        matched_seq_id: None,
+        cluster_id: None,
+        family_name: None,
+        primary_template: None,
+        neff: Some(45.0),
+        homolog_count: 120,
+        has_signal_peptide: false,
+        signal_peptide_provenance: None,
+        signal_peptide_cleavage_pos: None,
+        tm_helices: 0,
+        coiled_coils: 0,
+        longest_idr: 0,
+        max_hydro_19: Some(0.5),
+        gravy: Some(0.0),
+        cys_count: 6,
+        aliphatic_index: Some(80.0),
+        net_charge_ph74: Some(-2.0),
+        protein_sol_score: None,
+        status: pvault_core::biophysics::ConstructPreFlightStatus::Pass,
+        liability_motifs: Vec::new(),
+        compartment_hints: Vec::new(),
+        cofactors: Vec::new(),
+        backup_orthologs: Vec::new(),
+        cleavage_profile: None,
+        buffer_audit: None,
+        cropped_buffer_audit: None,
+        boundary_cap_audit: None,
+        soluble_core_crop: None,
+        domains: Vec::new(),
+        template_mutations: Vec::new(),
+        putative_nglyc_positions: Vec::new(),
+        inter_domain_linkers: Vec::new(),
+        recommended_variants: Vec::new(),
+        violations: Vec::new(),
+        construct_fitness: None,
+        surface_audit: None,
+        construct_rescue: None,
+        epistasis_gating_mode: None,
+        epistasis: None,
+    }
+}
+
+fn mk_scored_tradeoff_fitness(
+    mutated_positions: u16,
+    source: FitnessSource,
+    mpnn_3d_delta_e: Option<f32>,
+    delta_e_total: f32,
+    verdict: crate::chain_eval::outcomes::FitnessVerdict,
+) -> crate::chain_eval::outcomes::FitnessEvalOutcome {
+    use crate::chain_eval::outcomes::{FitnessEvalOutcome, ReferenceAnchor};
+    let reference = if source == FitnessSource::Mpnn3dOnly {
+        ReferenceAnchor::StructureTemplate {
+            template_acc: Some("6LU7_A".to_owned()),
+            explicit_cluster: false,
+        }
+    } else {
+        ReferenceAnchor::ExplicitParent {
+            label: "6LU7_A".to_owned(),
+        }
+    };
+    FitnessEvalOutcome::Scored {
+        summary: Box::new(ConstructFitnessSummary {
+            mutated_positions,
+            delta_e_indep: delta_e_total,
+            delta_e_epistatic: 0.0,
+            delta_e_total,
+            effect_class: Some(MutationalEffectClass::NearlyNeutral),
+            reference_accession: Some("6LU7_A".to_owned()),
+            reference_pct_id: 99.7,
+            mpnn_3d_delta_e,
+            fitness_source: Some(source),
+            fitness_scope: None,
+            unscored_out_of_domain_positions: Vec::new(),
+        }),
+        verdict,
+        reference,
+        aligned_cols_in_mature: 306,
+    }
+}
+
+#[test]
+fn stability_function_tradeoff_emits_for_msa_plus_mpnn_and_mpnn_3d_only_conflicts() {
+    use crate::chain_eval::outcomes::FitnessVerdict;
+    use crate::diagnostics::AuditDiagnosticCode;
+    use crate::diagnostics::surface_and_evolution::append_stability_function_tradeoff_diagnostic;
+    use crate::dto::ConstructDiagnosticItemDto;
+    use pvault_core::biophysics::{ConstructDiagnosticCategory, ConstructDiagnosticSeverity};
+
+    let chain = mk_tradeoff_test_chain("Mpro_C145A");
+    let stats = CladeAlignmentStats {
+        aligned_cols: 300,
+        aligned_pct_id: 99.7,
+        cluster_homologs: 120,
+        aligned_homologs: 120,
+        aligned_neff: 45.0,
+    };
+    let mut viol_c145a = mk_cofactor_violation(ViolationSeverityTier::ConservativeWarning);
+    viol_c145a.query_pos_1based = ConstructPos1::new(145);
+    let clade_warn = CladeEvalOutcome::from_alignment(stats, vec![viol_c145a.clone()]);
+    let mut viol_ultra = viol_c145a;
+    viol_ultra.severity_tier = ViolationSeverityTier::UltraconservedError;
+    let clade_err = CladeEvalOutcome::from_alignment(stats, vec![viol_ultra]);
+
+    // 1. MsaPlusMpnn3d + ConservativeWarning (Mpro C145A shallow UniRef30 regime).
+    let fit_msa_mpnn = mk_scored_tradeoff_fitness(
+        1,
+        FitnessSource::MsaPlusMpnn3d,
+        Some(1.57),
+        -0.25,
+        FitnessVerdict::NeutralOrBeneficial,
+    );
+    let mut diags: Vec<ConstructDiagnosticItemDto> = Vec::new();
+    append_stability_function_tradeoff_diagnostic(&chain, &fit_msa_mpnn, &clade_warn, &mut diags);
+    assert_eq!(diags.len(), 1);
+    let item = &diags[0];
+    assert_eq!(item.code, AuditDiagnosticCode::StabilityFunctionTradeoff);
+    assert_eq!(item.severity, ConstructDiagnosticSeverity::Info);
+    assert_eq!(
+        item.category,
+        ConstructDiagnosticCategory::EvolutionaryEpistasis
+    );
+    assert_eq!(
+        item.span.map(|s| (s.start_1based(), s.end_1based())),
+        Some((145, 145))
+    );
+    assert!(item.message.contains("+1.57 nats"));
+    assert!(item.message.contains("Shoichet et al. 1995"));
+    assert!(item.message.contains("Tokuriki & Tawfik 2009"));
+
+    // 2. Mpnn3dOnly + UltraconservedError (Mpro C145A sprot2503 shallow regime).
+    let fit_mpnn_only = mk_scored_tradeoff_fitness(
+        1,
+        FitnessSource::Mpnn3dOnly,
+        Some(1.29),
+        1.86,
+        FitnessVerdict::DeleteriousWarning,
+    );
+    diags.clear();
+    append_stability_function_tradeoff_diagnostic(&chain, &fit_mpnn_only, &clade_err, &mut diags);
+    assert_eq!(diags.len(), 1);
+    assert_eq!(
+        diags[0].code,
+        AuditDiagnosticCode::StabilityFunctionTradeoff
+    );
+    assert!(diags[0].message.contains("+1.29 nats"));
+
+    // 3. Mpnn3dOnly where mpnn_3d_delta_e is 0.40 nats (<= 0.5) but delta_e_total = 0.58 bits (> 0.5).
+    let fit_mpnn_bits = mk_scored_tradeoff_fitness(
+        1,
+        FitnessSource::Mpnn3dOnly,
+        Some(0.40),
+        0.58,
+        FitnessVerdict::NeutralOrBeneficial,
+    );
+    diags.clear();
+    append_stability_function_tradeoff_diagnostic(&chain, &fit_mpnn_bits, &clade_warn, &mut diags);
+    assert_eq!(diags.len(), 1);
+    assert!(diags[0].message.contains("+0.58 bits"));
+}
+
+#[test]
+fn stability_function_tradeoff_abstains_on_wt_non_conflicting_msa_only_and_clade_divergence_info() {
+    use crate::chain_eval::outcomes::FitnessVerdict;
+    use crate::diagnostics::surface_and_evolution::append_stability_function_tradeoff_diagnostic;
+    use crate::dto::ConstructDiagnosticItemDto;
+
+    let chain = mk_tradeoff_test_chain("WT");
+    let stats = CladeAlignmentStats {
+        aligned_cols: 300,
+        aligned_pct_id: 100.0,
+        cluster_homologs: 120,
+        aligned_homologs: 120,
+        aligned_neff: 45.0,
+    };
+    let clade_clean = CladeEvalOutcome::from_alignment(stats, Vec::new());
+    let clade_info_only = CladeEvalOutcome::from_alignment(
+        stats,
+        vec![mk_cofactor_violation(
+            ViolationSeverityTier::CladeDivergenceInfo,
+        )],
+    );
+    let clade_warn = CladeEvalOutcome::from_alignment(
+        stats,
+        vec![mk_cofactor_violation(
+            ViolationSeverityTier::ConservativeWarning,
+        )],
+    );
+
+    let mk_fit = |mutated: u16, source: FitnessSource, mpnn: Option<f32>, total: f32| {
+        mk_scored_tradeoff_fitness(
+            mutated,
+            source,
+            mpnn,
+            total,
+            FitnessVerdict::NeutralOrBeneficial,
+        )
+    };
+
+    let cases = [
+        // (a) WT (0 mutations, delta_e == 0)
+        (
+            mk_fit(0, FitnessSource::MsaPlusMpnn3d, Some(0.0), 0.0),
+            &clade_warn,
+        ),
+        // (b) Non-conflicting stabilizing mutation (0 violations)
+        (
+            mk_fit(1, FitnessSource::MsaPlusMpnn3d, Some(1.80), 1.20),
+            &clade_clean,
+        ),
+        // (c) CladeDivergenceInfo-only ortholog (not escalated)
+        (
+            mk_fit(1, FitnessSource::MsaPlusMpnn3d, Some(1.80), 1.20),
+            &clade_info_only,
+        ),
+        // (d) MsaOnly chain (no 3D ProteinMPNN signal)
+        (mk_fit(1, FitnessSource::MsaOnly, None, 1.50), &clade_warn),
+        // (e) Destabilizing or sub-threshold ProteinMPNN (<= 0.5)
+        (
+            mk_fit(1, FitnessSource::MsaPlusMpnn3d, Some(0.50), -1.0),
+            &clade_warn,
+        ),
+        (
+            mk_fit(1, FitnessSource::MsaPlusMpnn3d, Some(-1.40), -2.5),
+            &clade_warn,
+        ),
+        // (f) Non-finite scores fail closed
+        (
+            mk_fit(1, FitnessSource::Mpnn3dOnly, Some(f32::NAN), f32::INFINITY),
+            &clade_warn,
+        ),
+    ];
+
+    for (idx, (fit, clade)) in cases.iter().enumerate() {
+        let mut diags: Vec<ConstructDiagnosticItemDto> = Vec::new();
+        append_stability_function_tradeoff_diagnostic(&chain, fit, clade, &mut diags);
+        assert!(
+            diags.is_empty(),
+            "Case #{idx} must NOT emit STABILITY_FUNCTION_TRADEOFF, got {diags:?}"
+        );
+    }
+}

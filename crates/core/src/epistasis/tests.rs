@@ -4870,3 +4870,593 @@ fn rm156_column_patch_conservation_uniform_occupancy_gate_and_t_jet_projection()
     );
     assert_eq!(table.column_patch_conservation(1), None);
 }
+
+fn build_a3_test_scale(eff_neff: f32, wt_id_frac: f32, sigma_mpnn: f32) -> MpnnEnsembleScale {
+    MpnnEnsembleScale {
+        sigma_msa: 2.4,
+        sigma_mpnn: f64::from(sigma_mpnn),
+        alpha: 2.4_f32 / sigma_mpnn,
+        shared_pairs: 200,
+        mapped_positions: 100,
+        total_aligned_positions: 100,
+        msa_context: MsaFusionContext::new_sanitized(eff_neff, wt_id_frac),
+    }
+}
+
+#[test]
+fn a3_negative_and_neutral_ddg_bit_identical_to_symmetric_blend() {
+    let scale = build_a3_test_scale(200.0, 0.95, 1.5);
+    let sites = [
+        None,
+        Some(SiteFusionReliability::NEUTRAL),
+        Some(SiteFusionReliability {
+            hse_up: 18,
+            confidence: SiteStructuralConfidence::ExperimentalOrdered,
+            membrane: SiteMembraneContext::Soluble,
+            circular_variance: OptionalUnitQ8::from_unit_f32(0.90),
+            patch_conservation: OptionalUnitQ8::from_unit_f32(0.95),
+        }),
+        Some(SiteFusionReliability {
+            hse_up: 2,
+            confidence: SiteStructuralConfidence::PredictedPlddt(88),
+            membrane: SiteMembraneContext::Soluble,
+            circular_variance: OptionalUnitQ8::from_unit_f32(0.30),
+            patch_conservation: OptionalUnitQ8::NONE,
+        }),
+    ];
+    for site in sites {
+        for &cons in &[0.0_f32, 0.5, 0.95] {
+            let (sym_msa, sym_w) = scale.site_fusion_coeffs(site, cons);
+            for &ddg in &[-5.0_f32, -1.25, -1e-6, 0.0] {
+                for &msa_indep in &[-4.0_f32, 0.0, 2.5] {
+                    for &msa_epi in &[-1.5_f32, 0.0, 0.8] {
+                        let (m_eff, w_eff, ddg_eff) =
+                            scale.asymmetric_site_fusion_terms(site, cons, msa_indep, ddg);
+                        assert_eq!(m_eff.to_bits(), sym_msa.to_bits());
+                        assert_eq!(w_eff.to_bits(), sym_w.to_bits());
+                        assert_eq!(ddg_eff.to_bits(), ddg.to_bits());
+                        let (ci, ce) =
+                            scale.combine_single_site(msa_indep, msa_epi, Some(ddg), site, cons);
+                        let expected_i = sym_msa * msa_indep + sym_w * (scale.alpha * ddg);
+                        let expected_e = sym_msa * msa_epi;
+                        assert_eq!(ci.to_bits(), expected_i.to_bits());
+                        assert_eq!(ce.to_bits(), expected_e.to_bits());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a3_c0_continuity_at_ddg_zero_msa_zero_and_pairwise_residual() {
+    let scale = build_a3_test_scale(250.0, 1.0, 1.4);
+    let cleft_site = SiteFusionReliability {
+        hse_up: 16,
+        confidence: SiteStructuralConfidence::ExperimentalOrdered,
+        membrane: SiteMembraneContext::Soluble,
+        circular_variance: OptionalUnitQ8::from_unit_f32(0.85),
+        patch_conservation: OptionalUnitQ8::from_unit_f32(0.92),
+    };
+    let cleft = Some(cleft_site);
+    let eps = 1e-5_f32;
+
+    // 1. C^0 continuity across ddg = 0 for negative, zero, and positive evolutionary deltas.
+    for &msa_indep in &[-3.0_f32, 0.0, 1.5] {
+        for &msa_epi in &[-2.0_f32, 0.0, 0.75] {
+            let (li, le) = scale.combine_single_site(msa_indep, msa_epi, Some(-eps), cleft, 0.90);
+            let (zi, ze) = scale.combine_single_site(msa_indep, msa_epi, Some(0.0), cleft, 0.90);
+            let (ri, re) = scale.combine_single_site(msa_indep, msa_epi, Some(eps), cleft, 0.90);
+            assert!((li - zi).abs() < 1e-4 && (ri - zi).abs() < 1e-4);
+            assert!((le - ze).abs() < 1e-4 && (re - ze).abs() < 1e-4);
+        }
+    }
+
+    // 2. C^0 continuity across msa_indep = 0 (with non-zero msa_epi) and across msa_epi = 0.
+    for &msa_epi in &[-2.5_f32, 0.0, 1.25] {
+        let (li, le) = scale.combine_single_site(-eps, msa_epi, Some(2.0), cleft, 0.90);
+        let (zi, ze) = scale.combine_single_site(0.0, msa_epi, Some(2.0), cleft, 0.90);
+        let (ri, re) = scale.combine_single_site(eps, msa_epi, Some(2.0), cleft, 0.90);
+        assert!((li - zi).abs() < 1e-4 && (ri - zi).abs() < 1e-4);
+        assert_eq!(le.to_bits(), ze.to_bits());
+        assert_eq!(re.to_bits(), ze.to_bits());
+    }
+    for &msa_indep in &[-2.5_f32, 0.0, 1.25] {
+        let (li, le) = scale.combine_single_site(msa_indep, -eps, Some(2.0), cleft, 0.90);
+        let (zi, ze) = scale.combine_single_site(msa_indep, 0.0, Some(2.0), cleft, 0.90);
+        let (ri, re) = scale.combine_single_site(msa_indep, eps, Some(2.0), cleft, 0.90);
+        assert_eq!(li.to_bits(), zi.to_bits());
+        assert_eq!(ri.to_bits(), zi.to_bits());
+        assert!((le - ze).abs() < 1e-4 && (re - ze).abs() < 1e-4);
+    }
+
+    // 3. Multi-mutation pairwise_residual C^0 continuity across site_epi = ±eps and residual = ±eps.
+    let n = 8usize;
+    let (mut table, centroid, mut mpnn) = build_rm153_synthetic_fixture(n);
+    for row in &mut mpnn {
+        row[Residue::W.as_usize()] = 1.8;
+    }
+    let mapping: Vec<Option<usize>> = (0..n).map(Some).collect();
+    let rel = vec![cleft_site; n];
+    let mut query = centroid.clone();
+    query[2] = Residue::W;
+    query[5] = Residue::W;
+    let eval_with = |tbl: &HoistedClusterEpistasisTable, res: f32| {
+        let (s2i, s2e) = tbl.site_delta_e_parts(2, Residue::W);
+        let (s5i, s5e) = tbl.site_delta_e_parts(5, Residue::W);
+        let summary = ConstructFitnessSummary {
+            mutated_positions: 2,
+            delta_e_indep: s2i + s5i,
+            delta_e_epistatic: s2e + s5e + res,
+            delta_e_total: s2i + s5i + s2e + s5e + res,
+            effect_class: Some(MutationalEffectClass::NearlyNeutral),
+            reference_accession: None,
+            reference_pct_id: 75.0,
+            mpnn_3d_delta_e: None,
+            fitness_source: Some(FitnessSource::MsaOnly),
+            fitness_scope: None,
+            unscored_out_of_domain_positions: Vec::new(),
+        };
+        apply_msa_plus_mpnn_to_construct_fitness(&MsaMpnnConstructInput {
+            table: tbl,
+            scale,
+            msa_summary: &summary,
+            query_residues: &query,
+            ref_residues: &centroid,
+            ref_to_col: &mapping,
+            ref_to_mpnn_atom: &mapping,
+            mpnn_ddg_nats: &mpnn,
+            atom_reliability: Some(&rel),
+        })
+    };
+    table.dms_delta_e_epistatic = vec![[0.0; 20]; n];
+    table.dms_delta_e_epistatic[2][Residue::W.as_usize()] = -eps;
+    let fit_epi_neg = eval_with(&table, -1.5);
+    table.dms_delta_e_epistatic[2][Residue::W.as_usize()] = eps;
+    let fit_epi_pos = eval_with(&table, -1.5);
+    assert!(
+        (fit_epi_pos.delta_e_epistatic - fit_epi_neg.delta_e_epistatic).abs() < 1e-4,
+        "Non-zero pairwise_residual must remain C^0-continuous across site_epi = 0: neg={} pos={}",
+        fit_epi_neg.delta_e_epistatic,
+        fit_epi_pos.delta_e_epistatic
+    );
+    let fit_res_neg = eval_with(&table, -eps);
+    let fit_res_pos = eval_with(&table, eps);
+    assert!(
+        (fit_res_pos.delta_e_epistatic - fit_res_neg.delta_e_epistatic).abs() < 1e-4,
+        "Pairwise residual adjustment must remain C^0-continuous across residual = 0"
+    );
+    assert_eq!(
+        fit_res_pos.delta_e_total,
+        fit_res_pos.delta_e_indep + fit_res_pos.delta_e_epistatic
+    );
+}
+
+#[test]
+fn a3_monotonicity_wt_zero_point_and_conserved_cleft_suppression() {
+    let scale = build_a3_test_scale(300.0, 1.0, 1.5);
+    let cleft = SiteFusionReliability {
+        hse_up: 18,
+        confidence: SiteStructuralConfidence::ExperimentalOrdered,
+        membrane: SiteMembraneContext::Soluble,
+        circular_variance: OptionalUnitQ8::from_unit_f32(0.90),
+        patch_conservation: OptionalUnitQ8::from_unit_f32(0.90),
+    };
+    let variable = SiteFusionReliability {
+        hse_up: 18,
+        confidence: SiteStructuralConfidence::ExperimentalOrdered,
+        membrane: SiteMembraneContext::Soluble,
+        circular_variance: OptionalUnitQ8::from_unit_f32(0.90),
+        patch_conservation: OptionalUnitQ8::NONE,
+    };
+
+    // 1. Exact WT zero-point.
+    assert_eq!(
+        scale.combine_single_site(0.0, 0.0, Some(0.0), Some(cleft), 0.95),
+        (0.0, 0.0)
+    );
+
+    // 2. Global monotonicity in msa_indep and msa_epi across (-inf, +inf) even with ddg > 0.
+    let mut prev_i = f32::NEG_INFINITY;
+    for step in -60..=40 {
+        let msa_i = (step as f32) * 0.1;
+        let (ci, _) = scale.combine_single_site(msa_i, -1.0, Some(1.57), Some(cleft), 0.90);
+        assert!(
+            ci >= prev_i,
+            "Monotonicity in msa_indep violated at {msa_i}: {ci} < {prev_i}"
+        );
+        prev_i = ci;
+    }
+    let mut prev_e = f32::NEG_INFINITY;
+    for step in -60..=40 {
+        let msa_e = (step as f32) * 0.1;
+        let (_, ce) = scale.combine_single_site(-2.0, msa_e, Some(1.57), Some(cleft), 0.90);
+        assert!(
+            ce >= prev_e,
+            "Monotonicity in msa_epi violated at {msa_e}: {ce} < {prev_e}"
+        );
+        prev_e = ce;
+    }
+
+    // 3. Monotonicity in ddg across [-6, +10] when c_eff == 0, with Boltzmann plateau < sigma_mpnn.
+    let mut prev_var = f32::NEG_INFINITY;
+    for step in -60..=100 {
+        let ddg = (step as f32) * 0.1;
+        let (ci, _) = scale.combine_single_site(-1.0, 0.0, Some(ddg), Some(variable), 0.0);
+        assert!(
+            ci >= prev_var,
+            "Monotonicity in ddg violated at c_eff=0, ddg={ddg}: {ci} < {prev_var}"
+        );
+        if ddg > 0.0 {
+            let (_, _, ddg_eff) =
+                scale.asymmetric_site_fusion_terms(Some(variable), 0.0, -1.0, ddg);
+            assert!(ddg_eff > 0.0 && f64::from(ddg_eff) < scale.sigma_mpnn);
+        }
+        prev_var = ci;
+    }
+
+    // 4. Positive MPNN suppression at conserved catalytic cleft (beta_eff ~ 0.9, c_eff ~ 0.8):
+    //    symmetric linear blend flips a negative catalytic penalty toward neutral/positive, whereas
+    //    A3 suppresses apo-MPNN and rebalances weight back to evolution so fused score stays strongly negative.
+    let (sym_msa, sym_w) = scale.site_fusion_coeffs(Some(cleft), 0.90);
+    let msa_indep = -2.2_f32;
+    let ddg_c145a = 1.57_f32;
+    let sym_score = sym_msa * msa_indep + sym_w * (scale.alpha * ddg_c145a);
+    let (a3_score, _) =
+        scale.combine_single_site(msa_indep, 0.0, Some(ddg_c145a), Some(cleft), 0.90);
+    assert!(
+        a3_score < sym_score - 0.5 && a3_score < -1.0,
+        "A3 must strongly suppress positive apo-MPNN at a conserved catalytic cleft: a3={a3_score:.3}, sym={sym_score:.3}"
+    );
+
+    // 5. Higher conservation monotonically suppresses positive-MPNN fused score when msa_indep < 0.
+    let mut prev_cons_score = f32::INFINITY;
+    for step in 0..=10 {
+        let cons = (step as f32) * 0.1;
+        let (ci, _) = scale.combine_single_site(-2.0, 0.0, Some(2.0), Some(variable), cons);
+        assert!(
+            ci <= prev_cons_score + 1e-6,
+            "Higher conservation must not increase positive-MPNN score: cons={cons}, ci={ci}, prev={prev_cons_score}"
+        );
+        prev_cons_score = ci;
+    }
+}
+
+struct A3ParityFixture {
+    table: HoistedClusterEpistasisTable,
+    centroid: Vec<Residue>,
+    mpnn: Vec<[f32; 20]>,
+    mapping: Vec<Option<usize>>,
+    rel: Vec<SiteFusionReliability>,
+    scale: MpnnEnsembleScale,
+}
+
+fn build_a3_parity_fixture(n: usize) -> A3ParityFixture {
+    let (mut table, centroid, mut mpnn) = build_rm153_synthetic_fixture(n);
+    table.dms_delta_e_epistatic = vec![[0.0; 20]; n];
+    for (c, &cent_aa) in centroid.iter().enumerate() {
+        for (a, slot) in table.dms_delta_e_epistatic[c].iter_mut().enumerate() {
+            if a != cent_aa.as_usize() {
+                *slot = if c == 6 { -0.75 } else { 0.35 };
+            }
+        }
+    }
+    mpnn[6][Residue::W.as_usize()] = 1.65;
+    mpnn[7][Residue::W.as_usize()] = -2.10;
+    mpnn[8][centroid[8].as_usize()] = 1.40;
+    let mapping: Vec<Option<usize>> = (0..n).map(Some).collect();
+    let rel = build_rm153_leading_zero_reliability(n);
+    let scale = MpnnEnsembleScale::compute_from_input(&MpnnScaleInput {
+        table: &table,
+        ref_residues: &centroid,
+        ref_to_col: &mapping,
+        ref_to_mpnn_atom: &mapping,
+        mpnn_ddg_nats: &mpnn,
+        atom_reliability: Some(&rel),
+    })
+    .expect("valid scale");
+    A3ParityFixture {
+        table,
+        centroid,
+        mpnn,
+        mapping,
+        rel,
+        scale,
+    }
+}
+
+#[test]
+fn a3_cross_surface_four_way_parity_wt_eq_centroid() {
+    let fx = build_a3_parity_fixture(12);
+    let batch_ctx = BatchMpnnContext {
+        scale: fx.scale,
+        col_to_mpnn_atom: &fx.mapping,
+        ddg_log_odds: &fx.mpnn,
+        atom_reliability: Some(&fx.rel),
+    };
+
+    // WT == centroid parity on BOTH ddg > 0 (pos0=6) and ddg < 0 (pos0=7).
+    for pos0 in [6usize, 7usize] {
+        let pos1 = u16::try_from(pos0 + 1).expect("pos1");
+        let alt = Residue::W;
+        let mut query = fx.centroid.clone();
+        query[pos0] = alt;
+        let wt_ctx = fx.table.prepare_wt_epistasis_context(&fx.centroid);
+        let (mi, me) = fx.table.site_delta_e_parts(pos0, alt);
+        let (wi, we) = fx.table.site_delta_e_parts(pos0, fx.centroid[pos0]);
+        let (c_ind, c_epi) = fx.scale.combine_single_site(
+            mi - wi,
+            me - we,
+            Some(fx.mpnn[pos0][alt.as_usize()]),
+            Some(fx.rel[pos0]),
+            fx.table.column_conservation(pos0),
+        );
+        let (wt_i, wt_e, _) = fx.scale.combine_wt_delta_mutations(
+            &WtDeltaMpnnInput {
+                table: &fx.table,
+                wt_ctx: &wt_ctx,
+                wt_residues: &fx.centroid,
+                ref_to_mpnn_atom: &fx.mapping,
+                mpnn_ddg_nats: &fx.mpnn,
+                atom_reliability: Some(&fx.rel),
+            },
+            &[(pos0, alt)],
+        );
+        let msa_sum = fx
+            .table
+            .evaluate_construct_relative_to_parent_glocal(&query, &fx.centroid);
+        let fit_ens = apply_msa_plus_mpnn_to_construct_fitness(&MsaMpnnConstructInput {
+            table: &fx.table,
+            scale: fx.scale,
+            msa_summary: &msa_sum,
+            query_residues: &query,
+            ref_residues: &fx.centroid,
+            ref_to_col: &fx.mapping,
+            ref_to_mpnn_atom: &fx.mapping,
+            mpnn_ddg_nats: &fx.mpnn,
+            atom_reliability: Some(&fx.rel),
+        });
+        assert_eq!(
+            fit_ens.delta_e_total,
+            fit_ens.delta_e_indep + fit_ens.delta_e_epistatic
+        );
+        let cand_str: String = query.iter().map(|r| r.to_char()).collect();
+        let ranked = fx
+            .table
+            .evaluate_construct_batch_with_options(
+                &[cand_str],
+                BatchEvalOptions {
+                    parent_policy: BatchParentPolicy::ForcedVariantParent(&fx.centroid),
+                    reference_envelope: None,
+                    mpnn_context: Some(batch_ctx),
+                    indel_3d_context: None,
+                    parent_folded_core_cols: None,
+                },
+            )
+            .expect("batch");
+        let dms_rep = fx
+            .table
+            .scan_windowed_dms_with_options(
+                Some(&fx.centroid),
+                pos1,
+                pos1,
+                20,
+                None,
+                Some(batch_ctx),
+            )
+            .expect("dms");
+        let dms_entry = dms_rep
+            .top_single_mutants
+            .iter()
+            .find(|e| e.mut_aa == 'W')
+            .expect("W entry");
+        let expected = c_ind + c_epi;
+        assert!(((wt_i + wt_e) - expected).abs() < 1e-5);
+        assert!((fit_ens.delta_e_total - expected).abs() < 1e-5);
+        assert!((ranked[0].composite_score - expected).abs() < 1e-5);
+        assert!((dms_entry.composite_score - expected).abs() < 1e-5);
+    }
+}
+
+#[test]
+fn a3_cross_surface_parent_anchored_parity_wt_ne_centroid() {
+    let fx = build_a3_parity_fixture(12);
+    // WT != centroid parent-anchored batch parity on a consensus reversion
+    // (E(parent) < E(cand) <= E(centroid) with ddg > 0).
+    let mut parent_wt = fx.centroid.clone();
+    let alt_parent_aa = if fx.centroid[8] == Residue::V {
+        Residue::D
+    } else {
+        Residue::V
+    };
+    parent_wt[8] = alt_parent_aa;
+    let mut mpnn_parent = fx.mpnn.clone();
+    mpnn_parent[8][alt_parent_aa.as_usize()] = 0.0;
+    mpnn_parent[8][fx.centroid[8].as_usize()] = 1.40;
+    let batch_ctx_p = BatchMpnnContext {
+        scale: fx.scale,
+        col_to_mpnn_atom: &fx.mapping,
+        ddg_log_odds: &mpnn_parent,
+        atom_reliability: Some(&fx.rel),
+    };
+    let mut reversion_cand = parent_wt.clone();
+    reversion_cand[8] = fx.centroid[8];
+    let (ci, ce) = fx.table.site_delta_e_parts(8, reversion_cand[8]);
+    let (pi, pe) = fx.table.site_delta_e_parts(8, parent_wt[8]);
+    let (exp_i, exp_e) = fx.scale.combine_single_site(
+        ci - pi,
+        ce - pe,
+        Some(mpnn_parent[8][reversion_cand[8].as_usize()]),
+        Some(fx.rel[8]),
+        fx.table.column_conservation(8),
+    );
+    let rev_str: String = reversion_cand.iter().map(|r| r.to_char()).collect();
+    let parent_str: String = parent_wt.iter().map(|r| r.to_char()).collect();
+    let ranked_p = fx
+        .table
+        .evaluate_construct_batch_with_options(
+            &[parent_str, rev_str],
+            BatchEvalOptions {
+                parent_policy: BatchParentPolicy::ForcedVariantParent(&parent_wt),
+                reference_envelope: None,
+                mpnn_context: Some(batch_ctx_p),
+                indel_3d_context: None,
+                parent_folded_core_cols: None,
+            },
+        )
+        .expect("wt!=centroid batch");
+    let wt_entry = ranked_p
+        .iter()
+        .find(|e| e.construct_idx == 0)
+        .expect("wt row");
+    let rev_entry = ranked_p
+        .iter()
+        .find(|e| e.construct_idx == 1)
+        .expect("reversion row");
+    assert!(
+        wt_entry.composite_score.abs() < 1e-5,
+        "WT != centroid parent itself must score 0.0, got {}",
+        wt_entry.composite_score
+    );
+    assert!(
+        (rev_entry.composite_score - (exp_i + exp_e)).abs() < 1e-5,
+        "WT != centroid consensus reversion must match combine_single_site: batch={}, expected={}",
+        rev_entry.composite_score,
+        exp_i + exp_e
+    );
+    let dms_p = fx
+        .table
+        .scan_windowed_dms_with_options(Some(&parent_wt), 9, 9, 20, None, Some(batch_ctx_p))
+        .expect("dms wt!=centroid");
+    let dms_rev = dms_p
+        .top_single_mutants
+        .iter()
+        .find(|e| e.mut_aa == fx.centroid[8].to_char())
+        .expect("reversion dms entry");
+    assert!(
+        (dms_rev.composite_score - (exp_i + exp_e)).abs() < 1e-5,
+        "DMS single must match combine_single_site on WT != centroid: dms={}, expected={}",
+        dms_rev.composite_score,
+        exp_i + exp_e
+    );
+}
+
+fn build_coupled_pair_masks_64(
+    centroid: &[Residue],
+    col_a: usize,
+    mut_a: Residue,
+    col_b: usize,
+    mut_b: Residue,
+) -> Vec<[SampledRowBitmask; 21]> {
+    let mut masks = vec![[SampledRowBitmask::default(); 21]; centroid.len()];
+    for (c, &wt_aa) in centroid.iter().enumerate() {
+        for r in 0..64 {
+            let aa = if c == col_a && r >= 32 {
+                mut_a
+            } else if c == col_b && r >= 32 {
+                mut_b
+            } else if c < 3 && ((r >> c) & 1) != 0 {
+                Residue::ALL[(wt_aa.as_usize() + c + 1) % 20]
+            } else {
+                wt_aa
+            };
+            masks[c][aa.as_usize()].set(r);
+            masks[c][NON_GAP_BITMASK_SLOT].set(r);
+        }
+    }
+    masks
+}
+
+#[test]
+fn a3_dms_coupled_double_opposite_sign_matches_single_sum() {
+    let n = 12usize;
+    let (table, centroid, mut mpnn) = build_rm153_synthetic_fixture(n);
+    let (col_a, col_b) = (4usize, 10usize);
+    let mut_a = if centroid[col_a] == Residue::W {
+        Residue::F
+    } else {
+        Residue::W
+    };
+    let mut_b = if centroid[col_b] == Residue::Y {
+        Residue::H
+    } else {
+        Residue::Y
+    };
+    let masks = build_coupled_pair_masks_64(&centroid, col_a, mut_a, col_b, mut_b);
+    let mut dms_delta_e = table.dms_delta_e.clone();
+    dms_delta_e[col_a][mut_a.as_usize()] = -1.2;
+    dms_delta_e[col_b][mut_b.as_usize()] = 0.6;
+    let mut dms_epi = vec![[0.0; 20]; n];
+    // Opposite-sign (indep, epi) at BOTH sites:
+    // col_a: total = -1.2, epi = +0.5 => indep = -1.7 (< 0), epi = +0.5 (> 0)
+    // col_b: total = +0.6, epi = -0.8 => indep = +1.4 (> 0), epi = -0.8 (< 0)
+    dms_epi[col_a][mut_a.as_usize()] = 0.5;
+    dms_epi[col_b][mut_b.as_usize()] = -0.8;
+
+    let report = ColumnEpistasisReport {
+        cluster_id: ClusterId::new(1).expect("cid"),
+        evaluated_seqs: 64,
+        active_columns: 12,
+        coordinate_frame: EpistasisCoordinateFrame::Centroid,
+        top_couplings: Vec::new(),
+    };
+    let mut coupled_table = HoistedClusterEpistasisTable::from_input(HoistedEpistasisBuildInput {
+        centroid_residues: centroid.clone(),
+        sampled_rows: 64,
+        effective_neff: 80.0,
+        col_residue_masks: masks,
+        dms_delta_e,
+        ultraconserved_flags: vec![false; n],
+        dominant_residues: centroid.clone(),
+        epistasis_report: report,
+        apc_init: ApcMiInitMode::ComputeIfDeep,
+    });
+    coupled_table.dms_delta_e_epistatic = dms_epi;
+
+    mpnn[col_a][mut_a.as_usize()] = 1.75;
+    mpnn[col_b][mut_b.as_usize()] = 1.50;
+    let mapping: Vec<Option<usize>> = (0..n).map(Some).collect();
+    let rel = build_rm153_leading_zero_reliability(n);
+    let scale = MpnnEnsembleScale::compute_from_input(&MpnnScaleInput {
+        table: &coupled_table,
+        ref_residues: &centroid,
+        ref_to_col: &mapping,
+        ref_to_mpnn_atom: &mapping,
+        mpnn_ddg_nats: &mpnn,
+        atom_reliability: Some(&rel),
+    })
+    .expect("valid scale");
+    let batch_ctx = BatchMpnnContext {
+        scale,
+        col_to_mpnn_atom: &mapping,
+        ddg_log_odds: &mpnn,
+        atom_reliability: Some(&rel),
+    };
+
+    let rep = coupled_table
+        .scan_windowed_dms_with_options(Some(&centroid), 5, 11, 200, None, Some(batch_ctx))
+        .expect("dms coupled");
+    let s_a = rep
+        .top_single_mutants
+        .iter()
+        .find(|e| e.construct_pos.map(ConstructPos1::get) == Some(5) && e.mut_aa == mut_a.to_char())
+        .expect("single a");
+    let s_b = rep
+        .top_single_mutants
+        .iter()
+        .find(|e| {
+            e.construct_pos.map(ConstructPos1::get) == Some(11) && e.mut_aa == mut_b.to_char()
+        })
+        .expect("single b");
+    let dbl = rep
+        .top_double_mutants
+        .iter()
+        .find(|d| d.mut_i == mut_a.to_char() && d.mut_j == mut_b.to_char())
+        .expect("coupled double (a, b)");
+    let expected_sum = s_a.composite_score + s_b.composite_score;
+    assert!(
+        (dbl.delta_log_odds - expected_sum).abs() < 1e-5,
+        "Coupled double single-site baseline must match sum of DMS singles under opposite-sign (indep, epi): dbl={}, expected={expected_sum}",
+        dbl.delta_log_odds
+    );
+}
