@@ -401,13 +401,17 @@ impl MsaMetalLigandConservation<'_> {
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ApoMetalTrilaterationMode {
-    /// Active on predicted structures (AFDB/ESMFold) and experimental apo structures lacking
-    /// observed non-glycan biological `PV3DCOF1` ligands.
+    /// Active on predicted structures (AFDB/ESMFold) and experimental structures lacking observed
+    /// metal/metalloporphyrin/Fe-S `PV3DCOF1` cofactors (including apo crystals and crystals
+    /// containing only non-metal organic cofactors such as `FAD`, `PLP`, `TPP`, `NAD`, or glycans).
     #[default]
     Enabled = 1,
-    /// Active on experimental structures carrying observed non-glycan biological `PV3DCOF1`
-    /// ligands (e.g., P450cam `2CPP` with `HEM` and zero crystallographic `ZN`). Suppresses
-    /// speculative Steps 3a–3d while preserving Step 1a/1b holo masks and Step 2a/2b disulfides.
+    /// Active on experimental structures carrying an observed metal, metalloporphyrin heme, or
+    /// polynuclear Fe-S `PV3DCOF1` cofactor (e.g., P450cam `2CPP` with `HEM`, or partial-holo
+    /// zinc proteins with one bound `ZN` and one apo Zn finger). Suppresses speculative Step 3b
+    /// (3-ligand cliques) while preserving Step 1a/1b holo masks, Step 2a/2b disulfides, and
+    /// high-specificity Step 3a (4-ligand tetrahedral cliques) + Step 3c/3d (dense thiolate cages)
+    /// on unmasked cysteines.
     DisabledExperimentalHolo = 2,
 }
 
@@ -418,23 +422,27 @@ impl ApoMetalTrilaterationMode {
     /// Derives the canonical trilateration policy from experimental provenance and `PV3DCOF1`
     /// `bound_cofactors`.
     ///
-    /// Disables speculative apo metal-shell trilateration (`Steps 3a–3b`) strictly on experimental
-    /// structures carrying an observed `ProstheticMetalOrRedox` holo cofactor (`HEM`, `HEC`, `FES`,
-    /// `SF4`, `ZN`, `FE`, `CU`, `MN`, `CO`, `NI`, `MO`, etc., e.g. P450cam `2CPP`), while keeping
-    /// apo-metal experimental crystals (including glycosylated or nucleotide-only crystals lacking
-    /// observed prosthetic/metal ligands) and predicted AFDB structures eligible.
+    /// Activates [`Self::DisabledExperimentalHolo`] strictly on experimental structures carrying an
+    /// observed **metal, metalloporphyrin heme, or polynuclear Fe-S** holo cofactor
+    /// (`is_porphyrin_heme() || is_polynuclear_fe_s_cluster() || is_structural_transition_metal()`,
+    /// i.e. `HEM`/`HEC`/`FES`/`SF4`/`F3S`/`ZN`/`FE`/`FE2`/`CU`/`CU1`/`CUA`/`CO`/`3CO`/`CD`/`HG`/`MO`/`W`/`V`),
+    /// while keeping non-metal organic cofactor crystals (`FAD`, `FMN`, `PLP`, `TPP`, `BTN`, `PQQ`,
+    /// `H4B`, `NAD`, `NAG`), hard alkaline-earth/non-thiolate ions (`CA`, `MG`, `MN`, `MN3`),
+    /// crystallization artifacts (`NI`), apo crystals, and predicted AFDB structures in
+    /// [`Self::Enabled`].
     #[inline]
     #[must_use]
     pub fn from_experimental_and_cofactors(
         is_experimental: bool,
         bound_cofactors: &[CofactorCode],
     ) -> Self {
-        let has_prosthetic_holo = is_experimental
+        let has_metal_holo = is_experimental
             && bound_cofactors.iter().any(|c| {
-                c.classify_cofactor()
-                    == Some(pvault_core::types::CofactorClass::ProstheticMetalOrRedox)
+                c.is_porphyrin_heme()
+                    || c.is_polynuclear_fe_s_cluster()
+                    || c.is_structural_transition_metal()
             });
-        if has_prosthetic_holo {
+        if has_metal_holo {
             Self::DisabledExperimentalHolo
         } else {
             Self::Enabled

@@ -2088,3 +2088,199 @@ fn rm156_experimental_long_coil_modality_and_mobile_precedence() {
             .all(|s| s.confidence == SiteStructuralConfidence::PredictedPlddt(85))
     );
 }
+
+#[test]
+fn test_pross_structural_proline_exclusion_and_mode_b_shallow_veto() {
+    use pvault_core::epistasis::OptionalUnitQ8;
+
+    // 1. Structural Proline exclusion: exposed WT Proline at SAP >= 1.25 is excluded.
+    let pro_spots = vec![
+        make_mpnn_test_spot(0, 3, 1.45),
+        make_mpnn_test_spot(1, 3, 1.45),
+    ];
+    let pro_p0 = ResidueEvolutionaryPrior {
+        construct_pos: pvault_core::types::ConstructPos1::try_from_usize(1),
+        wt_residue: Residue::P,
+        aa_log2_odds: [2.0; 20],
+        aa_freq_pct: [30; 20],
+        shannon_entropy_bits: 2.5,
+        occupancy: 0.95,
+        has_msa_coverage: true,
+        ..ResidueEvolutionaryPrior::default()
+    };
+    let mut leu_p1 = pro_p0;
+    leu_p1.construct_pos = pvault_core::types::ConstructPos1::try_from_usize(2);
+    leu_p1.wt_residue = Residue::L;
+    let mode_a_pro = propose_pross_surface_rescue_ranked(&pro_spots, &[pro_p0, leu_p1]);
+    assert_eq!(mode_a_pro.len(), 1);
+    assert_eq!(mode_a_pro[0].position_1based.get(), 2);
+    assert_eq!(mode_a_pro[0].wt_aa, 'L');
+
+    // 2. Mode B evolutionary conservation guard at lowered Neff >= 2.0 floor:
+    //    - idx 0: H = 0.30 (ultraconserved) -> vetoed
+    //    - idx 1: t_jet = 0.85 (>= 0.80 JET top-20%) -> vetoed
+    //    - idx 2: pure orphan (has_msa_coverage = false) -> admitted
+    let mode_b_spots = vec![
+        make_mpnn_test_spot(0, 4, 1.15),
+        make_mpnn_test_spot(1, 4, 1.15),
+        make_mpnn_test_spot(2, 4, 1.15),
+    ];
+    let mode_b_priors_shallow = vec![
+        ResidueEvolutionaryPrior {
+            construct_pos: pvault_core::types::ConstructPos1::try_from_usize(10),
+            wt_residue: Residue::L,
+            has_msa_coverage: true,
+            occupancy: 0.80,
+            shannon_entropy_bits: 0.30,
+            ..ResidueEvolutionaryPrior::default()
+        },
+        ResidueEvolutionaryPrior {
+            construct_pos: pvault_core::types::ConstructPos1::try_from_usize(11),
+            wt_residue: Residue::L,
+            has_msa_coverage: true,
+            occupancy: 0.80,
+            shannon_entropy_bits: 1.80,
+            t_jet: OptionalUnitQ8::from_unit_f32(0.85),
+            ..ResidueEvolutionaryPrior::default()
+        },
+        ResidueEvolutionaryPrior {
+            construct_pos: pvault_core::types::ConstructPos1::try_from_usize(12),
+            wt_residue: Residue::L,
+            has_msa_coverage: false,
+            ..ResidueEvolutionaryPrior::default()
+        },
+    ];
+    let mut ddg_shallow = vec![[-1.0_f32; 20]; 3];
+    for row in &mut ddg_shallow {
+        row[Residue::E.as_usize()] = 1.50;
+    }
+    let plddt3 = [90u8; 3];
+    let res_shallow = propose_pross_surface_rescue_ranked_with_options(
+        &mode_b_spots,
+        &mode_b_priors_shallow,
+        ProssRescueOptions {
+            backbone_filter: ProssBackboneFilter::Unconstrained,
+            quality_track: PerResidue3dQuality::PredictedPlddt(&plddt3),
+            mpnn_guidance: Some(ProssMpnnGuidance::Mpnn3dOnly {
+                ddg_log_odds: &ddg_shallow,
+                clade_neff: 3.0,
+            }),
+        },
+    );
+    assert_eq!(res_shallow.len(), 1);
+    assert_eq!(res_shallow[0].position_1based.get(), 12);
+}
+
+#[test]
+fn test_pross_mode_b_moderate_conservation_compat() {
+    // Mode B moderate conservation (Neff = 10.0, H = 0.90 <= 1.20):
+    // - finite aa_log2_odds: Glu (-0.5) vetoed, Gln (+0.4) admitted
+    // - production projection.rs sentinel aa_log2_odds == f32::NEG_INFINITY:
+    //   Glu (aa_freq_pct = 2 < 5) vetoed, Gln (aa_freq_pct = 12 >= 5) admitted
+    let mod_spots = vec![
+        make_mpnn_test_spot(0, 4, 1.15),
+        make_mpnn_test_spot(1, 4, 1.15),
+    ];
+    let mut mod_p0 = ResidueEvolutionaryPrior {
+        construct_pos: pvault_core::types::ConstructPos1::try_from_usize(20),
+        wt_residue: Residue::L,
+        has_msa_coverage: true,
+        occupancy: 0.85,
+        shannon_entropy_bits: 0.90,
+        aa_log2_odds: [-2.0; 20],
+        aa_freq_pct: [0; 20],
+        ..ResidueEvolutionaryPrior::default()
+    };
+    mod_p0.aa_log2_odds[Residue::E.as_usize()] = -0.5;
+    mod_p0.aa_log2_odds[Residue::Q.as_usize()] = 0.4;
+    let mut mod_p1 = ResidueEvolutionaryPrior {
+        construct_pos: pvault_core::types::ConstructPos1::try_from_usize(21),
+        wt_residue: Residue::L,
+        has_msa_coverage: true,
+        occupancy: 0.85,
+        shannon_entropy_bits: 0.90,
+        aa_log2_odds: [f32::NEG_INFINITY; 20],
+        aa_freq_pct: [0; 20],
+        ..ResidueEvolutionaryPrior::default()
+    };
+    mod_p1.aa_freq_pct[Residue::E.as_usize()] = 2;
+    mod_p1.aa_freq_pct[Residue::Q.as_usize()] = 12;
+    let mut ddg_mod = vec![[-1.0_f32; 20]; 2];
+    for row in &mut ddg_mod {
+        row[Residue::E.as_usize()] = 2.00;
+        row[Residue::Q.as_usize()] = 1.40;
+    }
+    let plddt2 = [90u8; 2];
+    let res_mod = propose_pross_surface_rescue_ranked_with_options(
+        &mod_spots,
+        &[mod_p0, mod_p1],
+        ProssRescueOptions {
+            backbone_filter: ProssBackboneFilter::Unconstrained,
+            quality_track: PerResidue3dQuality::PredictedPlddt(&plddt2),
+            mpnn_guidance: Some(ProssMpnnGuidance::Mpnn3dOnly {
+                ddg_log_odds: &ddg_mod,
+                clade_neff: 10.0,
+            }),
+        },
+    );
+    assert_eq!(res_mod.len(), 2);
+    assert!(
+        res_mod.iter().all(|m| m.target_aa == 'Q'),
+        "Moderately conserved Mode B sites must reject incompatible Glu and pick compatible Gln: {res_mod:?}"
+    );
+}
+
+#[test]
+fn test_pross_multi_site_same_sign_electrostatic_clash() {
+    // Multi-site same-sign electrostatic clash check (<= 4.0 A):
+    let clash_atoms = vec![
+        mk_test_ca_atom([0.0, 0.0, 0.0]),
+        mk_test_ca_atom([3.5, 0.0, 0.0]),
+        mk_test_ca_atom([3.5, 0.5, 0.0]),
+        mk_test_ca_atom([3.0, -0.5, 0.0]),
+        mk_test_ca_atom([12.0, 0.0, 0.0]),
+    ];
+    let clash_spots = vec![
+        make_mpnn_test_spot(0, 2, 1.50),
+        make_mpnn_test_spot(1, 3, 1.40),
+        make_mpnn_test_spot(2, 4, 1.35),
+        make_mpnn_test_spot(3, 5, 1.30),
+        make_mpnn_test_spot(4, 6, 1.25),
+    ];
+    let mk_target_prior = |pos1: usize, target: Residue| {
+        let mut p = ResidueEvolutionaryPrior {
+            construct_pos: pvault_core::types::ConstructPos1::try_from_usize(pos1),
+            wt_residue: Residue::L,
+            aa_log2_odds: [-2.0; 20],
+            aa_freq_pct: [0; 20],
+            shannon_entropy_bits: 2.5,
+            occupancy: 0.95,
+            has_msa_coverage: true,
+            ..ResidueEvolutionaryPrior::default()
+        };
+        p.aa_log2_odds[target.as_usize()] = 2.0;
+        p.aa_freq_pct[target.as_usize()] = 30;
+        p
+    };
+    let clash_priors = vec![
+        mk_target_prior(1, Residue::E),
+        mk_target_prior(2, Residue::D),
+        mk_target_prior(3, Residue::K),
+        mk_target_prior(4, Residue::Q),
+        mk_target_prior(5, Residue::E),
+    ];
+    let res_clash = propose_pross_surface_rescue_ranked_with_filter(
+        &clash_spots,
+        &clash_priors,
+        ProssBackboneFilter::BackboneAtoms {
+            atoms: &clash_atoms,
+            gap_runs: &[],
+        },
+    );
+    let kept_pos: Vec<u16> = res_clash.iter().map(|m| m.position_1based.get()).collect();
+    assert_eq!(
+        kept_pos,
+        vec![1, 5, 3, 4],
+        "Same-sign L2D within 3.5 A of L1E must be suppressed while distant E, opposite-sign K, and neutral Q survive in delta-SAP rank order: {res_clash:?}"
+    );
+}

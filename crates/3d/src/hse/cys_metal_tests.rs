@@ -689,37 +689,129 @@ fn d3_1_interchain_disulfide_exclude_mask_mutated_partner_and_audit() {
 }
 
 #[test]
-fn test_s3b_apo_trilateration_mode_and_metallothionein_3d_thiolate_cage() {
+fn test_f2_from_experimental_and_cofactors_metal_only_predicate() {
     use pvault_core::types::CofactorCode;
 
-    let hem = CofactorCode::from_ascii_trimmed("HEM").expect("HEM");
-    let nag = CofactorCode::from_ascii_trimmed("NAG").expect("NAG");
-    let nad = CofactorCode::from_ascii_trimmed("NAD").expect("NAD");
+    for raw in ["HEM", "ZN", "SF4"] {
+        let metal = CofactorCode::from_ascii_trimmed(raw).expect("metal");
+        assert_eq!(
+            ApoMetalTrilaterationMode::from_experimental_and_cofactors(true, &[metal]),
+            ApoMetalTrilaterationMode::DisabledExperimentalHolo,
+            "Experimental metal/heme/Fe-S cofactor {metal} must activate DisabledExperimentalHolo"
+        );
+        assert_eq!(
+            ApoMetalTrilaterationMode::from_experimental_and_cofactors(false, &[metal]),
+            ApoMetalTrilaterationMode::Enabled,
+            "Predicted structure with {metal} must stay Enabled"
+        );
+    }
+    for raw in [
+        "NAG", "NAD", "FAD", "PLP", "TPP", "BTN", "PQQ", "H4B", "MN", "NI",
+    ] {
+        let non_metal = CofactorCode::from_ascii_trimmed(raw).expect("non-metal");
+        assert_eq!(
+            ApoMetalTrilaterationMode::from_experimental_and_cofactors(true, &[non_metal]),
+            ApoMetalTrilaterationMode::Enabled,
+            "Non-metal/hard/artifact cofactor {non_metal} must NOT disable apo metal-Cys protection"
+        );
+    }
+}
+
+#[test]
+fn test_f2_organic_cofactor_and_partial_holo_2zn_metal_cys_protection() {
+    use pvault_core::types::CofactorCode;
+
+    let fad = CofactorCode::from_ascii_trimmed("FAD").expect("FAD");
+    let plp = CofactorCode::from_ascii_trimmed("PLP").expect("PLP");
+    let zn = CofactorCode::from_ascii_trimmed("ZN").expect("ZN");
+    let (seq, atoms, frame, cys_idxs) = build_tetrahedral_c4_zn_fixture();
+
+    // 1. FAD/PLP-bound experimental protein with an apo tetrahedral Zn finger stays Enabled
+    //    and protects all 4 metal-coordinating cysteines.
+    let organic_mode =
+        ApoMetalTrilaterationMode::from_experimental_and_cofactors(true, &[fad, plp]);
+    assert_eq!(organic_mode, ApoMetalTrilaterationMode::Enabled);
+    let (_, sum_organic) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&seq),
+        chi_frame: Some(&frame),
+        apo_metal_trilateration_mode: organic_mode,
+        ..HseSapInput::new(&atoms)
+    });
     assert_eq!(
-        ApoMetalTrilaterationMode::from_experimental_and_cofactors(true, &[hem]),
-        ApoMetalTrilaterationMode::DisabledExperimentalHolo
-    );
-    assert_eq!(
-        ApoMetalTrilaterationMode::from_experimental_and_cofactors(false, &[hem]),
-        ApoMetalTrilaterationMode::Enabled
-    );
-    assert_eq!(
-        ApoMetalTrilaterationMode::from_experimental_and_cofactors(true, &[nag, nad]),
-        ApoMetalTrilaterationMode::Enabled
+        sum_organic.metal_coordinated_cysteines_count, 4,
+        "FAD/PLP-bound protein with apo tetrahedral Zn finger must protect all 4 Cys"
     );
 
-    // 1. DisabledExperimentalHolo suppresses apo tetrahedral Zn2+ trilateration (e.g., P450cam 2CPP)
-    //    while preserving Step 2b Cbeta-fallback disulfides.
-    let (seq, atoms, frame, _cys_idxs) = build_tetrahedral_c4_zn_fixture();
-    let (_, sum_disabled) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
-        residues: Some(&seq),
+    // 2. Partial-holo 2-Zn metalloprotein: Site 1 explicitly masked by bound ZN
+    //    (motif_metal_ligand_mask), Site 2 unmasked apo tetrahedral Zn site shifted by +30 A.
+    let mut partial_seq = seq.clone();
+    partial_seq.extend_from_slice(&seq);
+    let mut partial_atoms = atoms.clone();
+    for atom in &atoms {
+        let mut shifted = *atom;
+        for pt in [
+            &mut shifted.n,
+            &mut shifted.ca,
+            &mut shifted.c,
+            &mut shifted.o,
+            &mut shifted.cb,
+        ] {
+            pt[0] += 30.0;
+        }
+        partial_atoms.push(shifted);
+    }
+    let mut site1_mask = vec![false; partial_seq.len()];
+    for &idx in &cys_idxs {
+        site1_mask[idx] = true;
+    }
+    let partial_mode = ApoMetalTrilaterationMode::from_experimental_and_cofactors(true, &[zn]);
+    assert_eq!(
+        partial_mode,
+        ApoMetalTrilaterationMode::DisabledExperimentalHolo
+    );
+    let (_, sum_partial_bb) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&partial_seq),
+        motif_metal_ligand_mask: Some(&site1_mask),
+        apo_metal_trilateration_mode: partial_mode,
+        ..HseSapInput::new(&partial_atoms)
+    });
+    assert_eq!(
+        sum_partial_bb.metal_coordinated_cysteines_count, 8,
+        "Backbone-only partial-holo 2-Zn metalloprotein must protect both bound Site 1 and apo Site 2"
+    );
+    assert_eq!(
+        sum_partial_bb.disulfide_pairs_total_count, 0,
+        "Step 3a must execute before Step 2b so Cbeta-fallback disulfides never steal apo Site 2 Cys"
+    );
+}
+
+#[test]
+fn test_s3b_apo_trilateration_mode_and_metallothionein_3d_thiolate_cage() {
+    // 1. DisabledExperimentalHolo suppresses speculative 3-ligand cliques (Step 3b) while
+    //    preserving unmasked 4-ligand SG-verified tetrahedral Zn fingers (Step 3a).
+    let (seq, atoms, frame, cys_idxs) = build_tetrahedral_c4_zn_fixture();
+    let mut seq_3lig = seq.clone();
+    seq_3lig[cys_idxs[3]] = Residue::A;
+    let (_, sum_3lig_disabled) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&seq_3lig),
         chi_frame: Some(&frame),
         apo_metal_trilateration_mode: ApoMetalTrilaterationMode::DisabledExperimentalHolo,
         ..HseSapInput::new(&atoms)
     });
     assert_eq!(
-        sum_disabled.metal_coordinated_cysteines_count, 0,
-        "DisabledExperimentalHolo must suppress speculative apo Zn2+ trilateration"
+        sum_3lig_disabled.metal_coordinated_cysteines_count, 0,
+        "DisabledExperimentalHolo must suppress speculative 3-ligand cliques (Step 3b)"
+    );
+    let (_, sum_4lig_disabled_chi) =
+        compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+            residues: Some(&seq),
+            chi_frame: Some(&frame),
+            apo_metal_trilateration_mode: ApoMetalTrilaterationMode::DisabledExperimentalHolo,
+            ..HseSapInput::new(&atoms)
+        });
+    assert_eq!(
+        sum_4lig_disabled_chi.metal_coordinated_cysteines_count, 4,
+        "Unmasked 4-ligand SG-verified tetrahedral Zn finger must remain protected under DisabledExperimentalHolo"
     );
 
     // 2. Human MT2A compact 3D thiolate cage (20 Cys): all 20 classified as MetalCoordinated,

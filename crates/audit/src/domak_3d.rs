@@ -75,7 +75,9 @@ const INTERNAL_CORE_DEL_MIN_TEMPLATE_ID_PCT: usize = 85;
 struct MappedGlobularAtom {
     ca: [f32; 3],
     construct_pos1: ConstructPos1,
+    polymer_pos1: u32,
     ss: SecondaryStructure,
+    preceded_by_gap: bool,
 }
 
 impl MappedGlobularAtom {
@@ -142,6 +144,7 @@ pub(super) fn segment_construct_domains_domak_3d(
 struct TemplateGlobularAtom {
     ca: [f32; 3],
     template_pos1: ConstructPos1,
+    polymer_pos1: u32,
     ss: SecondaryStructure,
     construct_pos0: Option<ConstructPos0>,
     preceded_by_gap: bool,
@@ -158,9 +161,37 @@ impl TemplateGlobularAtom {
         MappedGlobularAtom {
             ca: self.ca,
             construct_pos1: self.template_pos1,
+            polymer_pos1: self.polymer_pos1,
             ss: self.ss,
+            preceded_by_gap: self.preceded_by_gap,
         }
     }
+}
+
+/// Advances a monotonic cursor over canonicalized `gaps` to `a_idx`, accumulating cumulative
+/// `gap_len` into `cum_gap` (in `u32` so extreme gap sums never saturate at `u16::MAX`) and
+/// returning `(polymer_pos1, preceded_by_gap)`.
+#[inline]
+fn advance_polymer_pos1(
+    gaps: &[PolymerGapRun],
+    gap_cursor: &mut usize,
+    cum_gap: &mut u32,
+    a_idx: usize,
+) -> (u32, bool) {
+    while *gap_cursor < gaps.len() && usize::from(gaps[*gap_cursor].atom_idx) < a_idx {
+        *cum_gap = cum_gap.saturating_add(u32::from(gaps[*gap_cursor].missing_residues));
+        *gap_cursor += 1;
+    }
+    let mut preceded_by_gap = false;
+    while *gap_cursor < gaps.len() && usize::from(gaps[*gap_cursor].atom_idx) == a_idx {
+        *cum_gap = cum_gap.saturating_add(u32::from(gaps[*gap_cursor].missing_residues));
+        preceded_by_gap = true;
+        *gap_cursor += 1;
+    }
+    let polymer_pos1 = u32::try_from(a_idx.saturating_add(1))
+        .unwrap_or(u32::MAX)
+        .saturating_add(*cum_gap);
+    (polymer_pos1, preceded_by_gap)
 }
 
 struct CollectedTemplateGlobularAtoms {
@@ -199,9 +230,6 @@ fn prescan_template_globular_atoms(
             cur_missing_run = 0;
             continue;
         }
-        if gap_here {
-            cur_missing_run = 0;
-        }
         let mapped_c0 = input
             .atom_to_construct
             .get(a_idx)
@@ -217,8 +245,9 @@ fn prescan_template_globular_atoms(
                     mapped_id_exact += 1;
                 }
             }
-            if !gap_here
-                && cur_missing_run >= INTERNAL_CORE_DEL_MIN_MISSING_ATOMS
+            // Allow a flanking crystal gap immediately after the excised run (at this retained
+            // closing anchor), while internal gaps inside the missing run are still broken below.
+            if cur_missing_run >= INTERNAL_CORE_DEL_MIN_MISSING_ATOMS
                 && retained_before_run >= INTERNAL_CORE_DEL_MIN_FLANK_RETAINED
             {
                 pending_internal_run = pending_internal_run.max(cur_missing_run);
@@ -233,6 +262,9 @@ fn prescan_template_globular_atoms(
                 }
             }
         } else {
+            if gap_here {
+                cur_missing_run = 0;
+            }
             if cur_missing_run == 0 {
                 retained_before_run = retained_count;
             }
@@ -287,7 +319,11 @@ fn collect_template_globular_atoms(input: &Domak3dInput<'_>) -> CollectedTemplat
 
     let dssp = compute_dssp_secondary_structure_with_gaps(atoms, input.residues, gaps);
     let mut out = Vec::with_capacity(total_glob);
+    let mut gap_cursor = 0usize;
+    let mut cum_gap = 0u32;
     for (a_idx, atom) in atoms.iter().enumerate() {
+        let (polymer_pos1, preceded_by_gap) =
+            advance_polymer_pos1(gaps, &mut gap_cursor, &mut cum_gap, a_idx);
         if !atom.ca.iter().all(|c| c.is_finite())
             || !quality.is_globular_structured_at(exp_z.as_deref(), a_idx)
         {
@@ -310,9 +346,10 @@ fn collect_template_globular_atoms(input: &Domak3dInput<'_>) -> CollectedTemplat
         out.push(TemplateGlobularAtom {
             ca: atom.ca,
             template_pos1: tpos1,
+            polymer_pos1,
             ss,
             construct_pos0,
-            preceded_by_gap: has_gap_run_at_slice(gaps, a_idx),
+            preceded_by_gap,
         });
     }
     CollectedTemplateGlobularAtoms {
@@ -489,24 +526,39 @@ fn excised_domain_severs_internal_buried_ss_core(
         ) else {
             continue;
         };
-        if dom_atoms[run_lo].preceded_by_gap
-            || dom_atoms[run_hi].preceded_by_gap
-            || dom_atoms[run_lo].template_pos1.get()
-                != dom_atoms[run_lo - 1].template_pos1.get() + 1
+        if dom_atoms[run_lo].template_pos1.get() != dom_atoms[run_lo - 1].template_pos1.get() + 1
             || dom_atoms[run_hi].template_pos1.get()
                 != dom_atoms[run_hi - 1].template_pos1.get() + 1
             || q_next.as_usize() <= q_prev.as_usize()
         {
             continue;
         }
-        let t_span = usize::from(
+        let t_atom_span = usize::from(
             dom_atoms[run_hi]
                 .template_pos1
                 .get()
                 .saturating_sub(dom_atoms[run_lo - 1].template_pos1.get()),
         );
+        let t_polymer_span = usize::try_from(
+            dom_atoms[run_hi]
+                .polymer_pos1
+                .saturating_sub(dom_atoms[run_lo - 1].polymer_pos1),
+        )
+        .unwrap_or(usize::MAX);
+        let flanking_gap_len = t_polymer_span.saturating_sub(t_atom_span);
         let q_span = q_next.as_usize() - q_prev.as_usize();
-        if t_span < q_span.saturating_add(INTERNAL_CORE_DEL_MIN_MISSING_ATOMS) {
+        // Two-regime dimensionally homogeneous net-deletion bound:
+        // - Small flanking crystal gap (< 8 aa): polymer span detects genuine core deletions even
+        //   when the construct retains the flanking loop, while never false-positiving on a deleted
+        //   small gap next to a same-length divergent strand (t_polymer_span - q_span == G < 8).
+        // - Large flanking crystal gap (>= 8 aa): conservative atom-span bound prevents false
+        //   positives on deleted large crystal gaps while still catching joint gap + core excisions.
+        let effective_t_span = if flanking_gap_len < INTERNAL_CORE_DEL_MIN_MISSING_ATOMS {
+            t_polymer_span
+        } else {
+            t_atom_span
+        };
+        if effective_t_span < q_span.saturating_add(INTERNAL_CORE_DEL_MIN_MISSING_ATOMS) {
             continue;
         }
         let ret_before = dom_atoms[dom_lo..run_lo]
@@ -546,7 +598,10 @@ fn excised_domain_severs_multiple_ss_elements(domain_atoms: &[TemplateGlobularAt
     let mut missing_ss_elements = 0usize;
     let mut run_ss: Option<SecondaryStructure> = None;
     let mut run_len = 0usize;
+    let mut prev_tpos1: Option<u16> = None;
     for atom in domain_atoms {
+        let contiguous_from_prev = !atom.preceded_by_gap
+            && prev_tpos1.is_some_and(|p| atom.template_pos1.get() == p.saturating_add(1));
         let is_ss = matches!(
             atom.ss,
             SecondaryStructure::Helix | SecondaryStructure::Sheet
@@ -556,7 +611,7 @@ fn excised_domain_severs_multiple_ss_elements(domain_atoms: &[TemplateGlobularAt
             missing_ss_residues += 1;
         }
         match (run_ss, cur_ss) {
-            (Some(prev), Some(cur)) if prev == cur => {
+            (Some(prev), Some(cur)) if prev == cur && contiguous_from_prev => {
                 run_len += 1;
             }
             (_, cur) => {
@@ -567,6 +622,7 @@ fn excised_domain_severs_multiple_ss_elements(domain_atoms: &[TemplateGlobularAt
                 run_len = usize::from(cur.is_some());
             }
         }
+        prev_tpos1 = Some(atom.template_pos1.get());
     }
     if run_len >= SS_CORE_SEVERANCE_MIN_ELEMENT_LEN {
         missing_ss_elements += 1;
@@ -694,7 +750,11 @@ fn collect_mapped_globular_atoms(input: &Domak3dInput<'_>) -> Vec<MappedGlobular
 
     let mut out = Vec::with_capacity(n_atoms);
     let mut prev_c1 = 0u16;
+    let mut gap_cursor = 0usize;
+    let mut cum_gap = 0u32;
     for (a_idx, atom) in atoms.iter().enumerate() {
+        let (polymer_pos1, preceded_by_gap) =
+            advance_polymer_pos1(gaps, &mut gap_cursor, &mut cum_gap, a_idx);
         if !atom.ca.iter().all(|c| c.is_finite())
             || !quality.is_globular_structured_at(exp_z.as_deref(), a_idx)
         {
@@ -727,7 +787,9 @@ fn collect_mapped_globular_atoms(input: &Domak3dInput<'_>) -> Vec<MappedGlobular
         out.push(MappedGlobularAtom {
             ca: atom.ca,
             construct_pos1: c1,
+            polymer_pos1,
             ss,
+            preceded_by_gap,
         });
     }
     out
@@ -745,12 +807,12 @@ fn record_domak_pair(
     if dist_sq(mapped[i].ca, mapped[j].ca) <= cutoff_sq {
         coord_8a[i] = coord_8a[i].saturating_add(1);
         coord_8a[j] = coord_8a[j].saturating_add(1);
-        let pos_sep = usize::from(
+        let pos_sep = usize::try_from(
             mapped[j]
-                .construct_pos1
-                .get()
-                .saturating_sub(mapped[i].construct_pos1.get()),
-        );
+                .polymer_pos1
+                .saturating_sub(mapped[i].polymer_pos1),
+        )
+        .unwrap_or(usize::MAX);
         if pos_sep >= DOMAK_MIN_SEQ_SEP {
             contact_pairs.push((i, j));
         }
@@ -799,7 +861,9 @@ fn cut_slices_contiguous_dssp_sse(mapped: &[MappedGlobularAtom], cut_abs: usize)
     }
     let left = mapped[cut_abs - 1];
     let right = mapped[cut_abs];
-    right.construct_pos1.get() == left.construct_pos1.get().saturating_add(1)
+    !right.preceded_by_gap
+        && right.polymer_pos1 == left.polymer_pos1.saturating_add(1)
+        && right.construct_pos1.get() == left.construct_pos1.get().saturating_add(1)
         && left.is_ss_core()
         && left.ss == right.ss
 }
@@ -1053,7 +1117,9 @@ mod tests {
         MappedGlobularAtom {
             ca,
             construct_pos1: ConstructPos1::new(pos1).expect("pos1 > 0"),
+            polymer_pos1: u32::from(pos1),
             ss,
+            preceded_by_gap: false,
         }
     }
 
@@ -1144,5 +1210,132 @@ mod tests {
         let (coord_8a, pairs) = compute_domak_contact_pairs_and_coord(&mapped);
         assert_eq!(coord_8a, vec![2, 2, 2]);
         assert_eq!(pairs, vec![(0, 2)]);
+    }
+
+    #[test]
+    fn test_domak_polymer_gap_preserves_long_range_contacts_and_splits_distinct_helices() {
+        // Two 60-aa helices separated by a 6-aa crystal polymer gap between idx 59 and idx 60.
+        // Without gap-aware polymer_pos1 / preceded_by_gap:
+        //   (1) cut at 60 would be blocked as one continuous Helix-Helix SSE,
+        //   (2) a contact across the gap (idx 58 -> idx 60, atom sep = 2, polymer sep = 8 >= 5)
+        //       would be dropped.
+        let mut mapped: Vec<MappedGlobularAtom> = (0..120)
+            .map(|i| {
+                let is_right = i >= 60;
+                let polymer_pos1 =
+                    u32::try_from(i + 1).expect("u32") + if is_right { 6 } else { 0 };
+                MappedGlobularAtom {
+                    ca: [0.0, 0.0, 0.0],
+                    construct_pos1: ConstructPos1::new(u16::try_from(i + 1).expect("u16"))
+                        .expect("pos1 > 0"),
+                    polymer_pos1,
+                    ss: SecondaryStructure::Helix,
+                    preceded_by_gap: i == 60,
+                }
+            })
+            .collect();
+        // Verify cross-gap contact (idx 58 <-> idx 60) is retained because polymer_pos1 sep = 8 >= 5.
+        let (_, gap_pairs) = compute_domak_contact_pairs_and_coord(&mapped[58..61]);
+        assert!(
+            gap_pairs.contains(&(0, 2)),
+            "Contact spanning a 6-aa crystal gap (atom sep 2, polymer sep 8) must be retained: {gap_pairs:?}"
+        );
+        // Verify cut at 60 is NOT falsely blocked as a single contiguous DSSP helix.
+        assert!(
+            !cut_slices_contiguous_dssp_sse(&mapped, 60),
+            "Polymer gap between two distinct helices must allow a DOMAK boundary cut"
+        );
+        // While an interior cut at 30 inside Helix 1 IS still blocked.
+        assert!(cut_slices_contiguous_dssp_sse(&mapped, 30));
+
+        // Build intra-helix contacts for Helix 1 (0..60) and Helix 2 (60..120) -> splits cleanly at 60.
+        let mut pairs = Vec::new();
+        for base in [0usize, 60] {
+            for i in base..(base + 60) {
+                for j in (i + 5)..(base + 60).min(i + 12) {
+                    pairs.push((i, j));
+                }
+            }
+        }
+        assert_eq!(select_recursive_domak_cuts(&mapped, &pairs), vec![60]);
+
+        // Extreme cumulative gap sums > u16::MAX must never saturate polymer_pos1 in u32.
+        let big_gaps = [
+            PolymerGapRun {
+                atom_idx: 1,
+                missing_residues: u16::MAX,
+            },
+            PolymerGapRun {
+                atom_idx: 2,
+                missing_residues: u16::MAX,
+            },
+        ];
+        let mut cursor = 0usize;
+        let mut cum_gap = 0u32;
+        let (p0, g0) = advance_polymer_pos1(&big_gaps, &mut cursor, &mut cum_gap, 0);
+        let (p1, g1) = advance_polymer_pos1(&big_gaps, &mut cursor, &mut cum_gap, 1);
+        let (p2, g2) = advance_polymer_pos1(&big_gaps, &mut cursor, &mut cum_gap, 2);
+        assert_eq!((p0, g0), (1, false));
+        assert_eq!((p1, g1), (2 + u32::from(u16::MAX), true));
+        assert_eq!((p2, g2), (3 + 2 * u32::from(u16::MAX), true));
+        assert!(p2 - p1 > 5);
+
+        // Also ensure construct-inserted linker (construct_pos1 jump > 1 on contiguous template
+        // polymer_pos1) remains splittable in segment_domains_domak_3d.
+        mapped[30].construct_pos1 = ConstructPos1::new(40).expect("pos1 > 0");
+        assert!(!cut_slices_contiguous_dssp_sse(&mapped, 30));
+    }
+
+    #[test]
+    fn test_domak_gap_adjacent_internal_buried_ss_core_two_regime_bounds() {
+        // Helper building a 60-atom domain with an interior 10-atom buried Sheet run (atoms 25..35)
+        // flanked by 25 retained atoms on each side and 24 broken native contacts.
+        let build_case = |gap_at_run_lo: u32, q_span_across_run: usize| -> Option<u32> {
+            let mut dom_atoms = Vec::with_capacity(60);
+            for i in 0..60usize {
+                let cum_gap = if i >= 25 { gap_at_run_lo } else { 0 };
+                let construct_pos0 = if i < 25 {
+                    ConstructPos0::try_from_usize(i)
+                } else if i >= 35 {
+                    ConstructPos0::try_from_usize(24 + q_span_across_run + (i - 35))
+                } else {
+                    None
+                };
+                dom_atoms.push(TemplateGlobularAtom {
+                    ca: [0.0, 0.0, 0.0],
+                    template_pos1: ConstructPos1::try_from_usize(i + 1).expect("pos1"),
+                    polymer_pos1: u32::try_from(i + 1).expect("u32") + cum_gap,
+                    ss: SecondaryStructure::Sheet,
+                    construct_pos0,
+                    preceded_by_gap: i == 25 && gap_at_run_lo > 0,
+                });
+            }
+            let mut pairs = Vec::new();
+            // 24 contacts linking the excised 10-aa core run (25..35) to retained flanks
+            for k in 0..10usize {
+                pairs.push((10 + k, 25 + k));
+                pairs.push((25 + k, 40 + k));
+            }
+            for k in 0..4usize {
+                pairs.push((5 + k, 25 + k));
+            }
+            excised_domain_severs_internal_buried_ss_core(&dom_atoms, 0, 60, &pairs)
+        };
+
+        // 1. Small flanking crystal gap (G = 4 < 8) retained in construct (q_span = G + 1 = 5),
+        //    10-aa buried core strand deleted (t_polymer_span = 15 >= 5 + 8 = 13) -> DETECTED!
+        assert_eq!(build_case(4, 5), Some(24));
+
+        // 2. Small flanking crystal gap (G = 4 < 8) deleted next to same-length divergent 10-aa
+        //    strand (q_span = 11, t_polymer_span = 15 < 11 + 8 = 19) -> REJECTED (zero FP)!
+        assert_eq!(build_case(4, 11), None);
+
+        // 3. Large flanking crystal gap (G = 12 >= 8) deleted next to same-length divergent 10-aa
+        //    strand (q_span = 11, conservative t_atom_span = 11 < 11 + 8 = 19) -> REJECTED (zero FP)!
+        assert_eq!(build_case(12, 11), None);
+
+        // 4. Large flanking crystal gap (G = 12 >= 8) with joint gap + 10-aa buried core excision
+        //    (q_span = 1, conservative t_atom_span = 11 >= 1 + 8 = 9) -> DETECTED!
+        assert_eq!(build_case(12, 1), Some(24));
     }
 }

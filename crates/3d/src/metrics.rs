@@ -661,11 +661,17 @@ pub fn compute_ca_lddt_normalized(
     }
 
     let mut query_to_target = vec![u32::MAX; l_ref];
+    let mut target_used = vec![false; l_tgt];
     for &(qp, tp) in aligned_pairs {
         let q_idx = usize::from(qp);
         let t_idx = usize::from(tp);
-        if q_idx < l_ref && t_idx < l_tgt {
+        if q_idx < l_ref
+            && t_idx < l_tgt
+            && query_to_target[q_idx] == u32::MAX
+            && !target_used[t_idx]
+        {
             query_to_target[q_idx] = u32::from(tp);
+            target_used[t_idx] = true;
         }
     }
 
@@ -1701,5 +1707,52 @@ mod tests {
         let report = compute_kabsch_tm_score(&chain_a, &chain_b);
         assert_eq!(report.rotation, UnitQuaternion::IDENTITY);
         assert!(report.rotation.components().iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn test_f9_ca_lddt_normalized_deduplicates_duplicate_target_and_query_indices() {
+        let chain = build_synthetic_chain(12, 1);
+        // Construct an alignment where t_idx = 4 is duplicated across q_idx = 4 and q_idx = 5,
+        // and q_idx = 2 is duplicated with two different target indices (first-wins must keep (2, 2)).
+        let raw_pairs: Vec<(u16, u16)> = vec![
+            (0, 0),
+            (1, 1),
+            (2, 2),
+            (2, 9),
+            (3, 3),
+            (4, 4),
+            (5, 4),
+            (6, 6),
+            (7, 7),
+        ];
+        let canonical_injective_pairs: Vec<(u16, u16)> =
+            vec![(0, 0), (1, 1), (2, 2), (3, 3), (4, 4), (6, 6), (7, 7)];
+
+        let rep_raw =
+            compute_ca_lddt_normalized(&chain, &chain, &raw_pairs, LddtInclusionRadius::default());
+        let rep_inj = compute_ca_lddt_normalized(
+            &chain,
+            &chain,
+            &canonical_injective_pairs,
+            LddtInclusionRadius::default(),
+        );
+        assert_eq!(
+            rep_raw.global_lddt.to_bits(),
+            rep_inj.global_lddt.to_bits(),
+            "Duplicate q_idx/t_idx pairs must deduplicate bit-identically to the first-wins injective map"
+        );
+        assert_eq!(rep_raw.per_residue_lddt, rep_inj.per_residue_lddt);
+        assert_eq!(
+            rep_raw.per_residue_lddt[5], 0.0,
+            "Rejected duplicate t_idx=4 on q_idx=5 must remain unaligned (0.0 per-residue lDDT)"
+        );
+
+        // Degenerate all-duplicate target alignment (every q_idx mapped to t_idx = 0): only q_idx=0
+        // is admitted, so zero aligned-aligned pairs exist and global_lddt must be 0.0 (never inflated).
+        let collapsed: Vec<(u16, u16)> = (0..12).map(|q| (q, 0)).collect();
+        let rep_collapsed =
+            compute_ca_lddt_normalized(&chain, &chain, &collapsed, LddtInclusionRadius::default());
+        assert_eq!(rep_collapsed.global_lddt, 0.0);
+        assert!(rep_collapsed.per_residue_lddt.iter().all(|&s| s == 0.0));
     }
 }
