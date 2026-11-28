@@ -15,6 +15,7 @@ use crate::nerf::{BackboneResidueAtoms, PolymerGapRun};
 use core::fmt;
 use pvault_core::types::Residue;
 
+pub use crate::mpnn::features::dauparas_virtual_cb;
 pub use crate::mpnn::format::{
     AlignedWeightsBuf, DecLayerWeights, EncLayerWeights, LayerNormWeights, LinearWeights,
     MpnnConfig, MpnnDtype, MpnnFormatError, MpnnModelKind, MpnnWeightsProof, MpnnWeightsView,
@@ -27,7 +28,7 @@ pub use crate::mpnn::scoring::{
     canonical_tied_decoding_order, encode_backbone, encode_backbone_with_scratch, forward_causal,
     forward_causal_from_encoded, score_sequence_causal_multi_order,
     score_sequence_causal_multi_order_from_encoded, score_single_mutants_tied_ddg,
-    score_single_mutants_tied_ddg_from_encoded, unconditional_probs,
+    score_single_mutants_tied_ddg_from_encoded, tied_tree_bits, unconditional_probs,
     unconditional_probs_from_encoded,
 };
 

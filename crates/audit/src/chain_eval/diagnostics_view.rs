@@ -1495,7 +1495,7 @@ pub(super) fn finalize_chain_evo_3d_surface_and_rescue<S: VaultStorage>(
                     mpnn_models,
                 },
                 (8, 4),
-                Some(mpnn_cache),
+                mpnn_cache,
             )
         } else {
             evaluate_standalone_3d_rescue_without_cluster_with_abstention(
@@ -1511,7 +1511,7 @@ pub(super) fn finalize_chain_evo_3d_surface_and_rescue<S: VaultStorage>(
                     cofactor_pocket_mask: cofactor_pocket_mask.as_bool_slice(),
                     mpnn_models,
                 },
-                Some(mpnn_cache),
+                mpnn_cache,
             )
         };
         (

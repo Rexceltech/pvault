@@ -281,13 +281,14 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         Option<ProssRescueAbstention>,
         Option<SerpRescueAbstention>,
     ) {
+        let mut mpnn_cache = crate::chain_eval::mpnn::ChainMpnnCache::default();
         Self::evaluate_construct_rescue_report_with_3d_and_cache(
             construct_slice,
             clade_profile,
             hoisted,
             ctx_3d,
             caps,
-            None,
+            &mut mpnn_cache,
         )
     }
 
@@ -297,7 +298,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         hoisted: &HoistedClusterEpistasisTable,
         ctx_3d: &RescueEval3dContext<'_>,
         caps: (usize, usize),
-        mpnn_cache: Option<&mut crate::chain_eval::mpnn::ChainMpnnCache>,
+        mpnn_cache: &mut crate::chain_eval::mpnn::ChainMpnnCache,
     ) -> (
         ConstructRescueReportDto,
         Option<ProssRescueAbstention>,
@@ -1011,23 +1012,16 @@ fn eval_rescue_mpnn_ddg_for_priors(
     p3d_ctx: &PrecomputedCluster3d,
     priors: &[pvault_3d::ResidueEvolutionaryPrior],
     mpnn_models: Option<&pvault_query::service::MpnnModelSet>,
-    mpnn_cache: Option<&mut crate::chain_eval::mpnn::ChainMpnnCache>,
+    mpnn_cache: &mut crate::chain_eval::mpnn::ChainMpnnCache,
 ) -> Option<std::sync::Arc<pvault_3d::mpnn::MpnnTiedDdgOutput>> {
     let models = mpnn_models?;
     if p3d_ctx.atoms0.len() > pvault_3d::mpnn::MAX_MPNN_RESIDUES {
         return None;
     }
     let overlaid_q = crate::chain_eval::mpnn::overlay_priors_onto_p3d_template(p3d_ctx, priors)?;
-    if let Some(cache) = mpnn_cache {
-        cache
-            .eval_rescue_mpnn(Some(models), p3d_ctx, &overlaid_q)
-            .map(|(out, _)| out)
-    } else {
-        let mut local_cache = crate::chain_eval::mpnn::ChainMpnnCache::default();
-        local_cache
-            .eval_rescue_mpnn(Some(models), p3d_ctx, &overlaid_q)
-            .map(|(out, _)| out)
-    }
+    mpnn_cache
+        .eval_rescue_mpnn(Some(models), p3d_ctx, &overlaid_q)
+        .map(|(out, _)| out)
 }
 
 fn finalize_pross_colloidal_candidates(
@@ -1131,7 +1125,7 @@ fn check_pross_applicability_abstention(
 
 fn evaluate_pross_with_depth_gate(
     inp: &ProssDepthGateInput<'_>,
-    mpnn_cache: Option<&mut crate::chain_eval::mpnn::ChainMpnnCache>,
+    mpnn_cache: &mut crate::chain_eval::mpnn::ChainMpnnCache,
 ) -> (
     Vec<pvault_3d::ProssRescueMutationDto>,
     Option<pvault_3d::ProssRescueSource>,
@@ -1255,6 +1249,7 @@ pub(crate) fn evaluate_standalone_3d_rescue_without_cluster(
     quaternary_interface_mask: &[bool],
     cofactor_pocket_mask: &[bool],
 ) -> ConstructRescueReportDto {
+    let mut mpnn_cache = crate::chain_eval::mpnn::ChainMpnnCache::default();
     evaluate_standalone_3d_rescue_without_cluster_with_abstention(
         &StandaloneRescueInput {
             construct_residues,
@@ -1268,7 +1263,7 @@ pub(crate) fn evaluate_standalone_3d_rescue_without_cluster(
             cofactor_pocket_mask,
             mpnn_models: None,
         },
-        None,
+        &mut mpnn_cache,
     )
     .0
 }
@@ -1318,7 +1313,7 @@ fn try_evaluate_orphan_mpnn_pross(
     inp: &StandaloneRescueInput<'_>,
     serp_abstention: Option<SerpRescueAbstention>,
     serp_clause: &str,
-    mpnn_cache: Option<&mut crate::chain_eval::mpnn::ChainMpnnCache>,
+    mpnn_cache: &mut crate::chain_eval::mpnn::ChainMpnnCache,
 ) -> Option<ProssDepthGateOutcome> {
     if inp.topology_class.is_outer_membrane_beta_barrel()
         || inp.antibody_ig_v
@@ -1371,7 +1366,7 @@ fn try_evaluate_orphan_mpnn_pross(
 
 pub(crate) fn evaluate_standalone_3d_rescue_without_cluster_with_abstention(
     inp: &StandaloneRescueInput<'_>,
-    mpnn_cache: Option<&mut crate::chain_eval::mpnn::ChainMpnnCache>,
+    mpnn_cache: &mut crate::chain_eval::mpnn::ChainMpnnCache,
 ) -> (
     ConstructRescueReportDto,
     Option<ProssRescueAbstention>,
