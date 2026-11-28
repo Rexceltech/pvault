@@ -1,0 +1,1054 @@
+//! Dual-mode `ProteinGym`-compatible zero-shot DMS & Clinical variant scoring engine
+//! (`pvault_query::dms_scoring`).
+//!
+//! Supports two complementary evaluation modes sharing the exact same internal epistasis,
+//! `ProteinMPNN` 3D inverse-folding, and `Indel3dContext` physics kernels:
+//! - **Standalone (`--mode standalone`)**: consumes pre-built `.a2m`/`.a3m` alignments and
+//!   standalone `.pdb`/`.cif` (or optional `.p3d`) structures for apples-to-apples benchmark parity.
+//! - **Vault (`--mode vault`)**: retrieves homologs and 3D structures live from `.pvault` + `.p3d`
+//!   vaults with zero pre-built MSAs or PDBs for end-to-end production assessment.
+
+pub mod a2m;
+pub mod backbone;
+pub mod scorers;
+
+pub use a2m::{A2mColumnWindow, parse_a2m_file, parse_a2m_reader};
+pub use backbone::{
+    PdbSourcePolicy, ResolvedBackbone, ResolvedIndel3dBundle, WtMpnnDdgContext,
+    build_3d_contacts_from_backbone, build_indel_3d_bundle_from_backbone,
+    compute_wt_mpnn_context_from_backbone, load_standalone_pdb_backbone,
+    resolve_p3d_backbone_for_seq,
+};
+pub use scorers::{
+    SubstitutionEngine, SubstitutionVariantScore, find_indel_edit_span, parse_csv_line,
+    parse_mutant_spec, score_indel_sequences_dual, score_indel_sequences_with_evaluator,
+    seq_str_to_residues, slice_variant_to_window, sum_mpnn_ddg_bits, write_score_csv_row,
+};
+
+use crate::reader::epistasis_pool::{
+    POOLED_EPISTASIS_DOMAIN_FALLBACK_MIN_PCT_ID, POOLED_EPISTASIS_MAX_QUERY_LEN,
+    POOLED_EPISTASIS_SHALLOW_NEFF_THRESHOLD, PooledEpistasisParams, admits_domain_fallback_hit,
+    build_epistasis_table_from_external_flat_msa, build_pooled_epistasis_table_with_env_vaults,
+    build_subfamily_weighted_cluster_epistasis_table,
+};
+use crate::reader::{VaultConservationExt, VaultEpistasisExt, VaultSearchExt};
+use crate::service::MpnnModelSet;
+use pvault_3d::mpnn::MAX_MPNN_RESIDUES;
+use pvault_core::epistasis::{
+    HoistedClusterEpistasisTable, MAX_CONSTRUCT_SEQ_LEN, MpnnEnsembleScale, MpnnScaleInput,
+};
+use pvault_core::types::{ClusterId, Residue};
+use pvault_storage::backend::LocalMmapStorage;
+use pvault_storage::p3d::backend::LocalP3dMmapStorage;
+use pvault_storage::p3d::reader::StructureVaultReader;
+use pvault_storage::reader::VaultReader;
+use rayon::prelude::*;
+use serde::Serialize;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+/// Closed 2-variant benchmark execution mode.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum DmsScoringMode {
+    /// Apples-to-apples external `.a2m` MSA + standalone `.pdb`/`.cif` (or optional `.p3d`).
+    Standalone = 1,
+    /// End-to-end live `.pvault` + `.p3d` retrieval with zero pre-built MSAs or PDBs.
+    Vault = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<DmsScoringMode>>() == 1);
+
+/// Closed 4-variant zero-shot benchmark track discriminator.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum DmsTrackKind {
+    DmsSubstitutions = 1,
+    DmsIndels = 2,
+    ClinicalSubstitutions = 3,
+    ClinicalIndels = 4,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<DmsTrackKind>>() == 1);
+
+impl DmsTrackKind {
+    #[inline]
+    #[must_use]
+    pub const fn is_indel(self) -> bool {
+        matches!(self, Self::DmsIndels | Self::ClinicalIndels)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn key_column_name(self) -> &'static str {
+        if self.is_indel() {
+            "mutated_sequence"
+        } else {
+            "mutant"
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DmsSubstitutions => "dms-subs",
+            Self::DmsIndels => "dms-indels",
+            Self::ClinicalSubstitutions => "clinical-subs",
+            Self::ClinicalIndels => "clinical-indels",
+        }
+    }
+}
+
+/// Vault and model weight handles shared read-only across Rayon worker threads.
+#[derive(Default)]
+pub struct DmsVaultBundle {
+    pub primary_vault: Option<Arc<VaultReader<LocalMmapStorage>>>,
+    pub fallback_vault: Option<Arc<VaultReader<LocalMmapStorage>>>,
+    pub pfam_vault: Option<Arc<VaultReader<LocalMmapStorage>>>,
+    pub env_vault: Option<Arc<VaultReader<LocalMmapStorage>>>,
+    pub p3d: Option<Arc<StructureVaultReader<LocalP3dMmapStorage>>>,
+    pub mpnn_models: Option<Arc<MpnnModelSet>>,
+}
+
+/// Configuration for [`run_dms_scoring_benchmark`].
+#[derive(Clone, Debug)]
+pub struct DmsScoreConfig {
+    pub mode: DmsScoringMode,
+    pub track: DmsTrackKind,
+    pub reference_csv: PathBuf,
+    pub assays_dir: PathBuf,
+    pub out_dir: PathBuf,
+    pub msa_dir: Option<PathBuf>,
+    pub pdb_dir: Option<PathBuf>,
+    pub pdb_source: PdbSourcePolicy,
+    pub score_column: String,
+    pub msa_only_column: String,
+    pub limit: Option<usize>,
+    pub dms_id_filter: Option<String>,
+}
+
+/// Per-assay execution diagnostics emitted in [`DmsScoringSummary`].
+#[derive(Clone, Debug, Serialize)]
+pub struct AssayScoringDiag {
+    pub dms_id: String,
+    pub variants_written: usize,
+    pub used_msa: bool,
+    pub used_3d_contacts: bool,
+    pub used_mpnn_or_indel_3d: bool,
+    pub fallback_variants: usize,
+    pub effective_neff: f32,
+}
+
+/// Aggregate summary returned by [`run_dms_scoring_benchmark`].
+#[derive(Clone, Debug, Serialize)]
+pub struct DmsScoringSummary {
+    pub mode: String,
+    pub track: String,
+    pub assays_total: usize,
+    pub assays_scored: usize,
+    pub assays_missing_csv: usize,
+    pub assays_with_msa: usize,
+    pub assays_with_3d: usize,
+    pub total_variants_written: usize,
+    pub total_fallback_variants: usize,
+    pub elapsed_secs: f64,
+}
+
+/// Parsed manifest row from a `ProteinGym` reference CSV.
+#[derive(Clone, Debug)]
+struct ManifestEntry {
+    dms_id: String,
+    dms_filename: String,
+    target_seq: String,
+    uniprot_id: Option<String>,
+    msa_filename: Option<String>,
+    msa_start_1based: Option<usize>,
+    msa_end_1based: Option<usize>,
+    pdb_file: Option<String>,
+    mutated_seq_col_override: Option<String>,
+}
+
+fn parse_optional_usize_field(raw: Option<&str>) -> Option<usize> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(v) = trimmed.parse::<usize>() {
+        return Some(v);
+    }
+    let f = trimmed.parse::<f64>().ok()?;
+    if f.is_finite() && (0.0..=1e9).contains(&f) {
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "Bounded non-negative coordinate <= 1e9 fits in usize"
+        )]
+        return Some(f.round() as usize);
+    }
+    None
+}
+
+fn parse_manifest_csv(path: &Path) -> anyhow::Result<Vec<ManifestEntry>> {
+    let text = fs::read_to_string(path)?;
+    let mut lines = text.lines();
+    let header_line = lines
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("Reference CSV '{}' is empty", path.display()))?;
+    let cols = parse_csv_line(header_line);
+    let idx = |name: &str| cols.iter().position(|c| c.trim() == name);
+    let i_id = idx("DMS_id")
+        .ok_or_else(|| anyhow::anyhow!("Missing DMS_id column in '{}'", path.display()))?;
+    let i_file = idx("DMS_filename")
+        .ok_or_else(|| anyhow::anyhow!("Missing DMS_filename column in '{}'", path.display()))?;
+    let i_seq = idx("target_seq")
+        .ok_or_else(|| anyhow::anyhow!("Missing target_seq column in '{}'", path.display()))?;
+    let i_uniprot = idx("UniProt_ID");
+    let i_msa = idx("MSA_filename");
+    let i_msa_start = idx("MSA_start");
+    let i_msa_end = idx("MSA_end");
+    let i_pdb = idx("pdb_file");
+    let i_mut_col = idx("mutated_sequence_column");
+
+    let mut entries = Vec::new();
+    for line in lines {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let f = parse_csv_line(line);
+        let get_nonempty = |opt_i: Option<usize>| {
+            opt_i
+                .and_then(|i| f.get(i))
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        let (Some(dms_id), Some(dms_filename), Some(target_seq)) = (
+            get_nonempty(Some(i_id)),
+            get_nonempty(Some(i_file)),
+            get_nonempty(Some(i_seq)),
+        ) else {
+            continue;
+        };
+        entries.push(ManifestEntry {
+            dms_id,
+            dms_filename,
+            target_seq,
+            uniprot_id: get_nonempty(i_uniprot),
+            msa_filename: get_nonempty(i_msa),
+            msa_start_1based: parse_optional_usize_field(
+                i_msa_start.and_then(|i| f.get(i)).map(String::as_str),
+            ),
+            msa_end_1based: parse_optional_usize_field(
+                i_msa_end.and_then(|i| f.get(i)).map(String::as_str),
+            ),
+            pdb_file: get_nonempty(i_pdb),
+            mutated_seq_col_override: get_nonempty(i_mut_col),
+        });
+    }
+    Ok(entries)
+}
+
+fn resolve_existing_file(dir: &Path, filename: &str) -> Option<PathBuf> {
+    let direct = dir.join(filename);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let gz = dir.join(format!("{filename}.gz"));
+    if gz.is_file() {
+        return Some(gz);
+    }
+    None
+}
+
+fn resolve_vault_epistasis_table(
+    vaults: &DmsVaultBundle,
+    wt: &[Residue],
+) -> Option<HoistedClusterEpistasisTable> {
+    if wt.is_empty() || wt.len() > POOLED_EPISTASIS_MAX_QUERY_LEN {
+        return None;
+    }
+    let mut selected: Option<(&VaultReader<LocalMmapStorage>, ClusterId)> = None;
+    for vault_opt in [
+        vaults.primary_vault.as_deref(),
+        vaults.fallback_vault.as_deref(),
+    ] {
+        let Some(vault) = vault_opt else {
+            continue;
+        };
+        let hits = vault.search_homologous_clusters(wt, 30, None);
+        if let Some(best) = hits.into_iter().max_by_key(|h| h.alignment_score) {
+            selected = Some((vault, best.cluster_id));
+            break;
+        }
+    }
+
+    let mut table_opt: Option<HoistedClusterEpistasisTable> = None;
+    let mut effective_neff = 0.0f32;
+    if let Some((vault, cid)) = selected
+        && let Ok(primary_clade) = vault.compute_filtered_column_profile(cid, None)
+    {
+        let primary_neff = primary_clade.neff;
+        effective_neff = primary_neff;
+        let env_arr: [&VaultReader<LocalMmapStorage>; 1];
+        let env_slice: &[&VaultReader<LocalMmapStorage>] = match vaults.env_vault.as_deref() {
+            Some(env) => {
+                env_arr = [env];
+                &env_arr
+            }
+            None => &[],
+        };
+        let pooled_table = if primary_neff < POOLED_EPISTASIS_SHALLOW_NEFF_THRESHOLD {
+            let params = PooledEpistasisParams {
+                primary_cluster_id: Some(cid),
+                ..PooledEpistasisParams::default()
+            };
+            build_pooled_epistasis_table_with_env_vaults(vault, env_slice, wt, &params)
+                .ok()
+                .flatten()
+                .filter(|p| p.clade_profile.neff > primary_neff)
+                .map(|p| {
+                    effective_neff = p.clade_profile.neff;
+                    p.hoisted
+                })
+        } else {
+            None
+        };
+        table_opt = pooled_table.or_else(|| {
+            vault
+                .build_hoisted_epistasis_table(cid, &primary_clade, None, None)
+                .ok()
+        });
+    }
+
+    if effective_neff < 15.0
+        && let Some(pfam) = vaults.pfam_vault.as_deref()
+        && let Some(best_pfam) = pfam
+            .search_homologous_clusters(wt, POOLED_EPISTASIS_DOMAIN_FALLBACK_MIN_PCT_ID, None)
+            .into_iter()
+            .filter(admits_domain_fallback_hit)
+            .max_by_key(|h| h.alignment_score)
+        && let Ok(Some(pfam_res)) = build_subfamily_weighted_cluster_epistasis_table(
+            pfam,
+            wt,
+            best_pfam.cluster_id,
+            &PooledEpistasisParams::default(),
+        )
+        && pfam_res.clade_profile.neff > effective_neff
+    {
+        table_opt = Some(pfam_res.hoisted);
+    }
+
+    table_opt
+}
+
+fn resolve_standalone_msa_table(
+    msa_dir: &Path,
+    entry: &ManifestEntry,
+    wt: &[Residue],
+    window_override: Option<(usize, usize)>,
+) -> Option<HoistedClusterEpistasisTable> {
+    let msa_name = entry.msa_filename.as_deref()?;
+    let msa_path = resolve_existing_file(msa_dir, msa_name)?;
+    let raw_start0 = entry
+        .msa_start_1based
+        .unwrap_or(1)
+        .saturating_sub(1)
+        .min(wt.len());
+    let raw_end0 = entry
+        .msa_end_1based
+        .unwrap_or(wt.len())
+        .min(wt.len())
+        .max(raw_start0);
+    let msa_span_len = raw_end0.saturating_sub(raw_start0);
+    if msa_span_len == 0 {
+        return None;
+    }
+
+    let (anchor_start0, anchor_end0, col_win) = if let Some((ws, we)) = window_override {
+        let clamped_s = ws.max(raw_start0).min(raw_end0);
+        let clamped_e = we.min(raw_end0).max(clamped_s);
+        let rel_s = clamped_s - raw_start0;
+        let rel_e = clamped_e - raw_start0;
+        if rel_e == rel_s || rel_e - rel_s > POOLED_EPISTASIS_MAX_QUERY_LEN {
+            return None;
+        }
+        (
+            clamped_s,
+            clamped_e,
+            A2mColumnWindow {
+                start_col: rel_s,
+                end_col: rel_e,
+            },
+        )
+    } else {
+        if msa_span_len > POOLED_EPISTASIS_MAX_QUERY_LEN {
+            return None;
+        }
+        (
+            raw_start0,
+            raw_end0,
+            A2mColumnWindow {
+                start_col: 0,
+                end_col: msa_span_len,
+            },
+        )
+    };
+
+    let anchor_slice = &wt[anchor_start0..anchor_end0];
+    let flat_msa = parse_a2m_file(&msa_path, anchor_slice, col_win).ok()?;
+    if flat_msa.n_rows < 2 {
+        return None;
+    }
+    let res =
+        build_epistasis_table_from_external_flat_msa(flat_msa, &PooledEpistasisParams::default())?;
+    Some(res.hoisted)
+}
+
+fn resolve_assay_backbone(
+    cfg: &DmsScoreConfig,
+    vaults: &DmsVaultBundle,
+    entry: &ManifestEntry,
+    wt: &[Residue],
+    max_residues: usize,
+) -> Option<(ResolvedBackbone, bool)> {
+    if cfg.mode == DmsScoringMode::Standalone
+        && let Some(pdb_dir) = cfg.pdb_dir.as_deref()
+    {
+        let candidate_names: [Option<String>; 3] = [
+            entry.pdb_file.clone(),
+            entry.uniprot_id.as_ref().map(|u| format!("{u}.pdb")),
+            Some(format!("{}.pdb", entry.dms_id)),
+        ];
+        for name in candidate_names.into_iter().flatten() {
+            if let Some(pdb_path) = resolve_existing_file(pdb_dir, &name)
+                && let Some(bb) = load_standalone_pdb_backbone(&pdb_path, cfg.pdb_source)
+                && bb.residues.len() <= max_residues
+            {
+                return Some((bb, true));
+            }
+        }
+    }
+    if let Some(p3d) = vaults.p3d.as_deref()
+        && let Some(bb) = resolve_p3d_backbone_for_seq(p3d, wt, max_residues)
+    {
+        return Some((bb, false));
+    }
+    None
+}
+
+fn stream_substitution_csv(
+    cfg: &DmsScoreConfig,
+    wt: &[Residue],
+    engine: &SubstitutionEngine<'_>,
+    in_csv: &Path,
+    out_csv: &Path,
+) -> anyhow::Result<(usize, usize)> {
+    let file = File::open(in_csv)?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut line = String::new();
+    anyhow::ensure!(
+        reader.read_line(&mut line)? > 0,
+        "Empty assay CSV '{}'",
+        in_csv.display()
+    );
+    let header = parse_csv_line(&line);
+    let i_mut = header
+        .iter()
+        .position(|c| c.trim() == "mutant")
+        .ok_or_else(|| anyhow::anyhow!("Missing 'mutant' column in '{}'", in_csv.display()))?;
+
+    let mut out = BufWriter::with_capacity(64 * 1024, File::create(out_csv)?);
+    writeln!(out, "mutant,{},{}", cfg.score_column, cfg.msa_only_column)?;
+
+    let mut variants_written = 0usize;
+    let mut fallback_variants = 0usize;
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+        let fields = parse_csv_line(&line);
+        let Some(raw_mut) = fields.get(i_mut).map(|s| s.trim()) else {
+            continue;
+        };
+        if raw_mut.is_empty() {
+            continue;
+        }
+        let scored = if let Some((muts, blosum_delta)) = parse_mutant_spec(raw_mut, wt) {
+            engine.score_variant(wt, &muts, blosum_delta)
+        } else {
+            SubstitutionVariantScore {
+                joint: 0.0,
+                msa_only: 0.0,
+                used_fallback: true,
+            }
+        };
+        if scored.used_fallback {
+            fallback_variants += 1;
+        }
+        write_score_csv_row(&mut out, raw_mut, scored.joint, scored.msa_only)?;
+        variants_written += 1;
+    }
+    out.flush()?;
+    Ok((variants_written, fallback_variants))
+}
+
+fn score_substitution_assay(
+    cfg: &DmsScoreConfig,
+    vaults: &DmsVaultBundle,
+    entry: &ManifestEntry,
+    in_csv: &Path,
+    out_csv: &Path,
+) -> anyhow::Result<AssayScoringDiag> {
+    let wt = seq_str_to_residues(&entry.target_seq);
+    let mut table_opt = match cfg.mode {
+        DmsScoringMode::Standalone => cfg
+            .msa_dir
+            .as_deref()
+            .and_then(|d| resolve_standalone_msa_table(d, entry, &wt, None)),
+        DmsScoringMode::Vault => resolve_vault_epistasis_table(vaults, &wt),
+    };
+    let backbone_opt = resolve_assay_backbone(cfg, vaults, entry, &wt, MAX_CONSTRUCT_SEQ_LEN);
+
+    let mut used_3d_contacts = false;
+    if let Some((bb, _)) = backbone_opt.as_ref()
+        && let Some(table) = table_opt.take()
+    {
+        if let Some(contacts) = build_3d_contacts_from_backbone(bb, &table.centroid_residues) {
+            table_opt = Some(table.with_contacts_3d(Some(contacts)));
+            used_3d_contacts = true;
+        } else {
+            table_opt = Some(table);
+        }
+    }
+
+    let wt_ctx_opt = table_opt
+        .as_ref()
+        .map(|t| t.prepare_wt_epistasis_context(&wt));
+    let wt_to_col_opt: Option<Vec<Option<usize>>> = wt_ctx_opt
+        .as_ref()
+        .map(|ctx| (0..wt.len()).map(|p| ctx.construct_pos_to_col(p)).collect());
+
+    let mpnn_weights = vaults
+        .mpnn_models
+        .as_deref()
+        .and_then(MpnnModelSet::protein_mpnn);
+    let mpnn_ctx_opt = backbone_opt.as_ref().and_then(|(bb, is_standalone_pdb)| {
+        let weights = mpnn_weights?;
+        if bb.residues.len() > MAX_MPNN_RESIDUES {
+            return None;
+        }
+        let msa_patch = table_opt.as_ref().zip(wt_to_col_opt.as_deref());
+        compute_wt_mpnn_context_from_backbone(bb, weights, &wt, msa_patch, *is_standalone_pdb)
+    });
+
+    let mpnn_scale_opt = match (
+        table_opt.as_ref(),
+        wt_to_col_opt.as_deref(),
+        mpnn_ctx_opt.as_ref(),
+    ) {
+        (Some(table), Some(wt_to_col), Some(mpnn)) => {
+            MpnnEnsembleScale::compute_from_input(&MpnnScaleInput {
+                table,
+                ref_residues: &wt,
+                ref_to_col: wt_to_col,
+                ref_to_mpnn_atom: &mpnn.wt_to_atom,
+                mpnn_ddg_nats: &mpnn.ddg_log_odds,
+                atom_reliability: Some(&mpnn.atom_reliability),
+            })
+        }
+        _ => None,
+    };
+
+    let engine = match (
+        table_opt.as_ref(),
+        wt_ctx_opt.as_ref(),
+        mpnn_ctx_opt.as_ref(),
+        mpnn_scale_opt,
+    ) {
+        (Some(table), Some(wt_ctx), Some(mpnn), Some(scale)) => SubstitutionEngine::MsaPlusMpnn3d {
+            table,
+            wt_ctx,
+            mpnn,
+            scale,
+        },
+        (Some(table), Some(wt_ctx), _, _) => SubstitutionEngine::MsaOnly { table, wt_ctx },
+        (None, _, Some(mpnn), _) => SubstitutionEngine::Mpnn3dOnly { mpnn },
+        _ => SubstitutionEngine::BlosumFallback,
+    };
+
+    let used_mpnn = matches!(
+        engine,
+        SubstitutionEngine::MsaPlusMpnn3d { .. } | SubstitutionEngine::Mpnn3dOnly { .. }
+    );
+    let (variants_written, fallback_variants) =
+        stream_substitution_csv(cfg, &wt, &engine, in_csv, out_csv)?;
+
+    Ok(AssayScoringDiag {
+        dms_id: entry.dms_id.clone(),
+        variants_written,
+        used_msa: table_opt.is_some(),
+        used_3d_contacts,
+        used_mpnn_or_indel_3d: used_mpnn,
+        fallback_variants,
+        effective_neff: table_opt.as_ref().map_or(0.0, |t| t.effective_neff),
+    })
+}
+
+fn read_indel_variant_sequences(
+    in_csv: &Path,
+    col_override: Option<&str>,
+) -> anyhow::Result<Vec<String>> {
+    let file = File::open(in_csv)?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut line = String::new();
+    anyhow::ensure!(
+        reader.read_line(&mut line)? > 0,
+        "Empty indel CSV '{}'",
+        in_csv.display()
+    );
+    let header = parse_csv_line(&line);
+    let target_col = col_override.unwrap_or("mutated_sequence");
+    let i_seq = header
+        .iter()
+        .position(|c| c.trim() == target_col)
+        .or_else(|| header.iter().position(|c| c.trim() == "mutated_sequence"))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Missing '{target_col}' / 'mutated_sequence' column in '{}'",
+                in_csv.display()
+            )
+        })?;
+    let mut seqs = Vec::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+        let fields = parse_csv_line(&line);
+        if let Some(seq) = fields.get(i_seq).map(|s| s.trim())
+            && !seq.is_empty()
+        {
+            seqs.push(seq.to_owned());
+        }
+    }
+    Ok(seqs)
+}
+
+/// Partitions variants of a giant protein (`wt.len() > POOLED_EPISTASIS_MAX_QUERY_LEN`) into
+/// `<= POOLED_EPISTASIS_MAX_QUERY_LEN` windows centered on their edit positions.
+fn build_giant_protein_windows(
+    wt_str: &str,
+    mut_seqs: &[String],
+) -> Vec<((usize, usize), Vec<usize>)> {
+    let wt_len = wt_str.len();
+    let max_win = POOLED_EPISTASIS_MAX_QUERY_LEN;
+    let half = max_win / 2;
+    let mut windows: Vec<((usize, usize), Vec<usize>)> = Vec::new();
+    for (idx, seq) in mut_seqs.iter().enumerate() {
+        let (es, ee) = find_indel_edit_span(wt_str, seq);
+        let pad = 64usize;
+        let need_s = es.saturating_sub(pad);
+        let need_e = (ee + pad).min(wt_len);
+        if let Some((_, members)) = windows
+            .iter_mut()
+            .find(|((ws, we), _)| *ws <= need_s && need_e <= *we)
+        {
+            members.push(idx);
+            continue;
+        }
+        let center = usize::midpoint(es, ee);
+        let mut ws = center.saturating_sub(half);
+        let mut we = (ws + max_win).min(wt_len);
+        if we - ws < max_win && wt_len >= max_win {
+            ws = we - max_win;
+        }
+        we = we.max(need_e).min(wt_len);
+        if we - ws > max_win {
+            ws = we - max_win;
+        }
+        windows.push(((ws, we), vec![idx]));
+    }
+    windows
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Protein sequence length differences <= 16384 fit losslessly in f64"
+)]
+fn score_giant_indel_assay(
+    cfg: &DmsScoreConfig,
+    vaults: &DmsVaultBundle,
+    entry: &ManifestEntry,
+    wt: &[Residue],
+    mut_seqs: &[String],
+) -> (Vec<f64>, Vec<f64>, bool, f32, usize) {
+    let mut joint_all = vec![f64::NAN; mut_seqs.len()];
+    let mut msa_all = vec![f64::NAN; mut_seqs.len()];
+    let mut any_msa = false;
+    let mut max_neff = 0.0f32;
+
+    let windows = build_giant_protein_windows(&entry.target_seq, mut_seqs);
+    for ((ws, we), member_indices) in windows {
+        let win_wt = &wt[ws..we];
+        let table_opt = match cfg.mode {
+            DmsScoringMode::Standalone => cfg
+                .msa_dir
+                .as_deref()
+                .and_then(|d| resolve_standalone_msa_table(d, entry, wt, Some((ws, we)))),
+            DmsScoringMode::Vault => resolve_vault_epistasis_table(vaults, win_wt),
+        };
+        let Some(table) = table_opt else {
+            continue;
+        };
+        any_msa = true;
+        max_neff = max_neff.max(table.effective_neff);
+        let mut sliced_seqs = Vec::with_capacity(member_indices.len());
+        let mut sliced_orig = Vec::with_capacity(member_indices.len());
+        for &orig_i in &member_indices {
+            if let Some(sub) = slice_variant_to_window(&entry.target_seq, &mut_seqs[orig_i], ws, we)
+            {
+                sliced_seqs.push(sub);
+                sliced_orig.push(orig_i);
+            }
+        }
+        if sliced_seqs.is_empty() {
+            continue;
+        }
+        let (j_scores, m_scores) = score_indel_sequences_dual(&table, win_wt, None, &sliced_seqs);
+        for ((&orig_i, &jv), &mv) in sliced_orig.iter().zip(j_scores.iter()).zip(m_scores.iter()) {
+            joint_all[orig_i] = jv;
+            msa_all[orig_i] = mv;
+        }
+    }
+
+    let mut fallbacks = 0usize;
+    for i in 0..mut_seqs.len() {
+        if !joint_all[i].is_finite() {
+            let fb = -(mut_seqs[i].len().abs_diff(wt.len()) as f64);
+            joint_all[i] = fb;
+            msa_all[i] = fb;
+            fallbacks += 1;
+        }
+    }
+    (joint_all, msa_all, any_msa, max_neff, fallbacks)
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Protein sequence length differences <= 16384 fit losslessly in f64"
+)]
+fn score_indel_assay(
+    cfg: &DmsScoreConfig,
+    vaults: &DmsVaultBundle,
+    entry: &ManifestEntry,
+    in_csv: &Path,
+    out_csv: &Path,
+) -> anyhow::Result<AssayScoringDiag> {
+    let wt = seq_str_to_residues(&entry.target_seq);
+    let mut_seqs = read_indel_variant_sequences(in_csv, entry.mutated_seq_col_override.as_deref())?;
+
+    let (joint_scores, msa_scores, used_msa, used_3d_contacts, used_indel_3d, neff, fallbacks) =
+        if wt.len() > POOLED_EPISTASIS_MAX_QUERY_LEN {
+            let (j, m, any_msa, max_neff, fb) =
+                score_giant_indel_assay(cfg, vaults, entry, &wt, &mut_seqs);
+            (j, m, any_msa, false, false, max_neff, fb)
+        } else {
+            let mut table_opt = match cfg.mode {
+                DmsScoringMode::Standalone => cfg
+                    .msa_dir
+                    .as_deref()
+                    .and_then(|d| resolve_standalone_msa_table(d, entry, &wt, None)),
+                DmsScoringMode::Vault => resolve_vault_epistasis_table(vaults, &wt),
+            };
+            let backbone_opt =
+                resolve_assay_backbone(cfg, vaults, entry, &wt, MAX_CONSTRUCT_SEQ_LEN);
+            let mut used_contacts = false;
+            if let Some((bb, _)) = backbone_opt.as_ref()
+                && let Some(table) = table_opt.take()
+            {
+                if let Some(contacts) =
+                    build_3d_contacts_from_backbone(bb, &table.centroid_residues)
+                {
+                    table_opt = Some(table.with_contacts_3d(Some(contacts)));
+                    used_contacts = true;
+                } else {
+                    table_opt = Some(table);
+                }
+            }
+            if let Some(table) = table_opt.as_ref() {
+                let mpnn_weights = vaults
+                    .mpnn_models
+                    .as_deref()
+                    .and_then(MpnnModelSet::protein_mpnn)
+                    .map(Arc::as_ref);
+                let indel_3d = backbone_opt.as_ref().and_then(|(bb, is_standalone)| {
+                    build_indel_3d_bundle_from_backbone(
+                        bb,
+                        table,
+                        &wt,
+                        mpnn_weights,
+                        *is_standalone,
+                    )
+                });
+                let used_3d = indel_3d.is_some();
+                let (j, m) = score_indel_sequences_dual(table, &wt, indel_3d.as_ref(), &mut_seqs);
+                (j, m, true, used_contacts, used_3d, table.effective_neff, 0)
+            } else {
+                let fb: Vec<f64> = mut_seqs
+                    .iter()
+                    .map(|s| -(s.len().abs_diff(wt.len()) as f64))
+                    .collect();
+                let n_fb = fb.len();
+                (fb.clone(), fb, false, false, false, 0.0, n_fb)
+            }
+        };
+
+    let mut out = BufWriter::with_capacity(64 * 1024, File::create(out_csv)?);
+    writeln!(
+        out,
+        "mutated_sequence,{},{}",
+        cfg.score_column, cfg.msa_only_column
+    )?;
+    for ((seq, &jv), &mv) in mut_seqs
+        .iter()
+        .zip(joint_scores.iter())
+        .zip(msa_scores.iter())
+    {
+        write_score_csv_row(&mut out, seq, jv, mv)?;
+    }
+    out.flush()?;
+
+    Ok(AssayScoringDiag {
+        dms_id: entry.dms_id.clone(),
+        variants_written: mut_seqs.len(),
+        used_msa,
+        used_3d_contacts,
+        used_mpnn_or_indel_3d: used_indel_3d,
+        fallback_variants: fallbacks,
+        effective_neff: neff,
+    })
+}
+
+/// Runs the configured zero-shot DMS or Clinical benchmark across all assays in `cfg.reference_csv`,
+/// emitting one `<DMS_id>.csv` score file per assay into `cfg.out_dir`.
+pub fn run_dms_scoring_benchmark(
+    cfg: &DmsScoreConfig,
+    vaults: &DmsVaultBundle,
+) -> anyhow::Result<DmsScoringSummary> {
+    let t0 = Instant::now();
+    fs::create_dir_all(&cfg.out_dir)?;
+    let mut entries = parse_manifest_csv(&cfg.reference_csv)?;
+    if let Some(ref filter) = cfg.dms_id_filter {
+        entries.retain(|e| e.dms_id == *filter);
+    }
+    if let Some(lim) = cfg.limit {
+        entries.truncate(lim);
+    }
+    let assays_total = entries.len();
+
+    let results: Vec<anyhow::Result<Option<AssayScoringDiag>>> = entries
+        .par_iter()
+        .map(|entry| {
+            let in_csv = cfg.assays_dir.join(&entry.dms_filename);
+            if !in_csv.is_file() {
+                return Ok(None);
+            }
+            let out_csv = cfg.out_dir.join(format!("{}.csv", entry.dms_id));
+            let diag = if cfg.track.is_indel() {
+                score_indel_assay(cfg, vaults, entry, &in_csv, &out_csv)?
+            } else {
+                score_substitution_assay(cfg, vaults, entry, &in_csv, &out_csv)?
+            };
+            Ok(Some(diag))
+        })
+        .collect();
+
+    let mut assays_scored = 0usize;
+    let mut assays_missing_csv = 0usize;
+    let mut assays_with_msa = 0usize;
+    let mut assays_with_3d = 0usize;
+    let mut total_variants_written = 0usize;
+    let mut total_fallback_variants = 0usize;
+
+    for r in results {
+        match r? {
+            Some(d) => {
+                assays_scored += 1;
+                if d.used_msa {
+                    assays_with_msa += 1;
+                }
+                if d.used_3d_contacts || d.used_mpnn_or_indel_3d {
+                    assays_with_3d += 1;
+                }
+                total_variants_written += d.variants_written;
+                total_fallback_variants += d.fallback_variants;
+            }
+            None => {
+                assays_missing_csv += 1;
+            }
+        }
+    }
+
+    Ok(DmsScoringSummary {
+        mode: match cfg.mode {
+            DmsScoringMode::Standalone => "standalone".to_owned(),
+            DmsScoringMode::Vault => "vault".to_owned(),
+        },
+        track: cfg.track.as_str().to_owned(),
+        assays_total,
+        assays_scored,
+        assays_missing_csv,
+        assays_with_msa,
+        assays_with_3d,
+        total_variants_written,
+        total_fallback_variants,
+        elapsed_secs: t0.elapsed().as_secs_f64(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reader::epistasis_pool::FLAT_MSA_GAP_BYTE;
+    use std::io::Cursor;
+
+    #[test]
+    fn parse_a2m_preserves_fixed_width_lowercase_focus_off_columns() {
+        // Matches EVcouplings / ProteinGym `.a2m` convention: rec0 has lowercase focus-off
+        // columns and homologs have `.` or lowercase residues at those exact column indices.
+        let anchor = seq_str_to_residues("MSIQHFRVAL");
+        let a2m = ">BLAT/1-10\nmsiqHFRVAL\n>h1\n..aqHFRV-L\n>h2\n....HFRVAI\n";
+        let win = A2mColumnWindow {
+            start_col: 0,
+            end_col: anchor.len(),
+        };
+        let mat = parse_a2m_reader(Cursor::new(a2m.as_bytes()), &anchor, win)
+            .expect("fixed-width a2m parse succeeds");
+        assert_eq!(mat.n_rows, 3);
+        let has_aligned_h1 = (1..mat.n_rows).any(|r| {
+            let row = &mat.flat_msa[r * anchor.len()..(r + 1) * anchor.len()];
+            row[0] == FLAT_MSA_GAP_BYTE
+                && row[1] == FLAT_MSA_GAP_BYTE
+                && row[2] == Residue::A.as_u8()
+                && row[3] == Residue::Q.as_u8()
+                && row[4] == Residue::H.as_u8()
+                && row[8] == FLAT_MSA_GAP_BYTE
+                && row[9] == Residue::L.as_u8()
+        });
+        assert!(has_aligned_h1, "h1 must stay in exact column register");
+    }
+
+    #[test]
+    fn parse_a3m_extracts_match_cols_and_lowercase_insertions() {
+        let anchor = seq_str_to_residues("ACDEFGHIKLM");
+        let a3m = ">anchor\nACDEFGHIKLM\n>homolog1\nACaaDEF-HIKbbLM\n>homolog2\nACDEFGHIKLM\n";
+        let win = A2mColumnWindow {
+            start_col: 0,
+            end_col: anchor.len(),
+        };
+        let mat = parse_a2m_reader(Cursor::new(a3m.as_bytes()), &anchor, win)
+            .expect("a3m parse succeeds");
+        assert_eq!(mat.n_rows, 3);
+        assert_eq!(mat.flat_msa.len(), 3 * anchor.len());
+        assert_eq!(mat.flat_msa[0], Residue::A.as_u8());
+        assert!(mat.row_ins_events.contains(&(1u16, 2u32)));
+        assert!(mat.row_ins_events.contains(&(8u16, 2u32)));
+        let has_gap_at_col5 =
+            (1..mat.n_rows).any(|r| mat.flat_msa[r * anchor.len() + 5] == FLAT_MSA_GAP_BYTE);
+        assert!(has_gap_at_col5);
+    }
+
+    #[test]
+    fn build_external_epistasis_table_scores_conserved_vs_variable_sites() {
+        let anchor = seq_str_to_residues("ACDEFGHIKLMNPQRSTVWY");
+        let mut a2m = String::from(">wt\nACDEFGHIKLMNPQRSTVWY\n");
+        let alts = [
+            "ACDEFGHIKLMNPQRSTVWY",
+            "ACDEFGHIKLMNPQRSTVWV",
+            "ACDEFGHIKLMNPQRSTVWI",
+            "ACDEFGHIKLMNPQRSTVWL",
+            "ACDEFGHIKLMNPQRSTVWF",
+            "ACDEFGHIKLMNPQRSTVWA",
+            "ACDEFGHIKLMNPQRSTVWG",
+            "ACDEFGHIKLMNPQRSTVWS",
+            "ACDEFGHIKLMNPQRSTVWT",
+            "ACDEFGHIKLMNPQRSTVWN",
+        ];
+        for (i, s) in alts.iter().enumerate() {
+            use std::fmt::Write as _;
+            let _ = writeln!(a2m, ">h{i}\n{s}");
+        }
+        let win = A2mColumnWindow {
+            start_col: 0,
+            end_col: anchor.len(),
+        };
+        let mat = parse_a2m_reader(Cursor::new(a2m.as_bytes()), &anchor, win)
+            .expect("a2m parse succeeds");
+        let res =
+            build_epistasis_table_from_external_flat_msa(mat, &PooledEpistasisParams::default())
+                .expect("epistasis table builds");
+        let wt_ctx = res.hoisted.prepare_wt_epistasis_context(&anchor);
+        let engine = SubstitutionEngine::MsaOnly {
+            table: &res.hoisted,
+            wt_ctx: &wt_ctx,
+        };
+        let (mut_conserved, bl_c) = parse_mutant_spec("A1W", &anchor).expect("parse A1W");
+        let (mut_variable, bl_v) = parse_mutant_spec("Y20V", &anchor).expect("parse Y20V");
+        let sc_c = engine.score_variant(&anchor, &mut_conserved, bl_c);
+        let sc_v = engine.score_variant(&anchor, &mut_variable, bl_v);
+        assert!(sc_c.joint.is_finite() && sc_v.joint.is_finite());
+        assert!(
+            sc_v.joint > sc_c.joint,
+            "variable site Y20V ({}) should score fitter than conserved site A1W ({})",
+            sc_v.joint,
+            sc_c.joint
+        );
+    }
+
+    #[test]
+    fn find_indel_edit_span_and_window_slice_roundtrip() {
+        let wt = "MAAAAAAAAAACDEFGHIKLMNNNNNNNNNN";
+        let mut_del = "MAAAAAAAAAACDFGHIKLMNNNNNNNNNN";
+        let (es, ee) = find_indel_edit_span(wt, mut_del);
+        assert_eq!((es, ee), (13, 14));
+        let sub = slice_variant_to_window(wt, mut_del, 5, 25).expect("window slice");
+        assert_eq!(sub, "AAAAAACDFGHIKLMNNNN");
+    }
+
+    #[test]
+    fn parse_a2m_two_tier_preserves_shallow_twilight_rows_and_prioritizes_orthologs() {
+        let anchor = seq_str_to_residues("ACDEFGHIKLMNPQRSTVWY");
+        // One standard ortholog (100% cov, 95% id) and one twilight fragment (30% cov, 10% id).
+        let a2m = ">wt\nACDEFGHIKLMNPQRSTVWY\n>ortholog\nACDEFGHIKLMNPQRSTVWA\n>frag\nWWWWWW--------------\n";
+        let win = A2mColumnWindow {
+            start_col: 0,
+            end_col: anchor.len(),
+        };
+        let mat = parse_a2m_reader(Cursor::new(a2m.as_bytes()), &anchor, win)
+            .expect("two-tier shallow a2m parse succeeds");
+        // On shallow MSAs (< 4096), both Tier 1 ortholog and Tier 2 twilight backfill are kept.
+        assert_eq!(mat.n_rows, 3);
+        // Row 1 must be the Tier 1 ortholog (ordered before Tier 2 backfill).
+        assert_eq!(mat.flat_msa[anchor.len()], Residue::A.as_u8());
+        assert_eq!(mat.flat_msa[2 * anchor.len()], Residue::W.as_u8());
+    }
+
+    #[test]
+    fn parse_optional_usize_handles_float_manifest_coords() {
+        assert_eq!(parse_optional_usize_field(Some("1.0")), Some(1));
+        assert_eq!(parse_optional_usize_field(Some("421.0")), Some(421));
+        assert_eq!(parse_optional_usize_field(Some("281")), Some(281));
+        assert_eq!(parse_optional_usize_field(Some("")), None);
+    }
+}

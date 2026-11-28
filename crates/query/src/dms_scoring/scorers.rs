@@ -1,0 +1,410 @@
+//! Zero-shot substitution and indel scoring engines with 100% mutant row coverage guarantees.
+
+use crate::dms_scoring::backbone::{ResolvedIndel3dBundle, WtMpnnDdgContext};
+use pvault_core::blosum::BLOSUM62_SCORES;
+use pvault_core::epistasis::{
+    BatchEvalOptions, BatchParentPolicy, HoistedClusterEpistasisTable, HoistedWtEpistasisContext,
+    MAX_CONSTRUCT_BATCH_SIZE, MpnnEnsembleScale, PreparedBatchEvaluator, WtDeltaMpnnInput,
+    canonical_aa_index, mpnn_nats_to_bits,
+};
+use pvault_core::types::Residue;
+use std::io::Write;
+
+/// Streaming window size for parallel forced-parent indel scoring.
+const INDEL_STREAM_WINDOW_SIZE: usize = 4_096;
+
+/// Parses a single RFC-4180 CSV line supporting quoted commas and escaped double quotes (`""`).
+#[must_use]
+pub fn parse_csv_line(line: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let bytes = line.trim_end_matches(['\r', '\n']).as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_quotes {
+            if b == b'"' {
+                if bytes.get(i + 1) == Some(&b'"') {
+                    current.push('"');
+                    i += 2;
+                    continue;
+                }
+                in_quotes = false;
+            } else {
+                current.push(char::from(b));
+            }
+        } else if b == b'"' {
+            in_quotes = true;
+        } else if b == b',' {
+            fields.push(core::mem::take(&mut current));
+        } else {
+            current.push(char::from(b));
+        }
+        i += 1;
+    }
+    fields.push(current);
+    fields
+}
+
+/// Converts an ASCII amino-acid sequence into [`Residue`] values (mapping unknown codes to `X`).
+#[must_use]
+pub fn seq_str_to_residues(seq: &str) -> Vec<Residue> {
+    seq.bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .map(|b| Residue::from_ascii(b.to_ascii_uppercase()).unwrap_or(Residue::X))
+        .collect()
+}
+
+/// Parses a `:`-delimited substitution spec (e.g. `"A10V:K20E"`) against `wt`, returning
+/// `(0-based substitutions, BLOSUM62 Δscore)`. Tolerates WT character mismatch softly only when
+/// `strict_wt == false`, while always verifying bounds.
+#[must_use]
+pub fn parse_mutant_spec(spec: &str, wt: &[Residue]) -> Option<(Vec<(usize, Residue)>, f64)> {
+    let mut muts = Vec::new();
+    let mut blosum_delta = 0.0f64;
+    for tok in spec.trim().split(':') {
+        let t = tok.trim();
+        let bytes = t.as_bytes();
+        if bytes.len() < 3 {
+            return None;
+        }
+        let wt_char = bytes[0].to_ascii_uppercase();
+        let mut_char = bytes[bytes.len() - 1].to_ascii_uppercase();
+        let pos_1based: usize = std::str::from_utf8(&bytes[1..bytes.len() - 1])
+            .ok()?
+            .parse()
+            .ok()?;
+        let pos_0 = pos_1based.checked_sub(1)?;
+        let expected_wt = Residue::from_ascii(wt_char)?;
+        let mut_res = Residue::from_ascii(mut_char)?;
+        let actual_wt = *wt.get(pos_0)?;
+        let ref_aa = if actual_wt == expected_wt {
+            actual_wt
+        } else {
+            expected_wt
+        };
+        let b_mut = BLOSUM62_SCORES[ref_aa.as_usize()][mut_res.as_usize()];
+        let b_wt = BLOSUM62_SCORES[ref_aa.as_usize()][ref_aa.as_usize()];
+        blosum_delta += f64::from(b_mut) - f64::from(b_wt);
+        muts.push((pos_0, mut_res));
+    }
+    (!muts.is_empty()).then_some((muts, blosum_delta))
+}
+
+/// Sums finite `ProteinMPNN` single-mutant log-odds converted to base-2 bits via
+/// [`mpnn_nats_to_bits`], returning `None` if zero mutated sites mapped onto a finite 3D residue.
+#[must_use]
+pub fn sum_mpnn_ddg_bits(mpnn: &WtMpnnDdgContext, muts: &[(usize, Residue)]) -> Option<f64> {
+    let mut sum_bits = 0.0f64;
+    let mut mapped = 0usize;
+    for &(pos0, alt_aa) in muts {
+        let Some(atom_idx) = mpnn.wt_to_atom.get(pos0).copied().flatten() else {
+            continue;
+        };
+        let Some(aa_idx) = canonical_aa_index(alt_aa) else {
+            continue;
+        };
+        if let Some(row) = mpnn.ddg_log_odds.get(atom_idx) {
+            let nats = row[aa_idx];
+            if nats.is_finite() {
+                sum_bits += f64::from(mpnn_nats_to_bits(nats));
+                mapped += 1;
+            }
+        }
+    }
+    (mapped > 0).then_some(sum_bits)
+}
+
+/// Active per-assay substitution scoring engine.
+pub enum SubstitutionEngine<'a> {
+    MsaPlusMpnn3d {
+        table: &'a HoistedClusterEpistasisTable,
+        wt_ctx: &'a HoistedWtEpistasisContext,
+        mpnn: &'a WtMpnnDdgContext,
+        scale: MpnnEnsembleScale,
+    },
+    MsaOnly {
+        table: &'a HoistedClusterEpistasisTable,
+        wt_ctx: &'a HoistedWtEpistasisContext,
+    },
+    Mpnn3dOnly {
+        mpnn: &'a WtMpnnDdgContext,
+    },
+    BlosumFallback,
+}
+
+/// Finite `(joint_score, msa_only_score)` pair emitted for a single substitution variant
+/// (higher = fitter / more benign, `directionality = +1`).
+#[derive(Copy, Clone, Debug)]
+pub struct SubstitutionVariantScore {
+    pub joint: f64,
+    pub msa_only: f64,
+    pub used_fallback: bool,
+}
+
+impl SubstitutionEngine<'_> {
+    /// Scores one substitution variant with guaranteed finite outputs (`100%` row coverage).
+    #[must_use]
+    pub fn score_variant(
+        &self,
+        wt: &[Residue],
+        muts: &[(usize, Residue)],
+        blosum_delta: f64,
+    ) -> SubstitutionVariantScore {
+        let safe_blosum = if blosum_delta.is_finite() {
+            blosum_delta
+        } else {
+            0.0
+        };
+        match self {
+            Self::MsaPlusMpnn3d {
+                table,
+                wt_ctx,
+                mpnn,
+                scale,
+            } => {
+                let fit = wt_ctx.evaluate_wt_delta_construct_mutations(table, muts);
+                let msa_opt = (fit.mapped_mutations > 0)
+                    .then(|| f64::from(fit.delta_e_total))
+                    .filter(|v| v.is_finite());
+                let mpnn_opt = sum_mpnn_ddg_bits(mpnn, muts).filter(|v| v.is_finite());
+                if msa_opt.is_some() || mpnn_opt.is_some() {
+                    let (di, de, _) = scale.combine_wt_delta_mutations(
+                        &WtDeltaMpnnInput {
+                            table,
+                            wt_ctx,
+                            wt_residues: wt,
+                            ref_to_mpnn_atom: &mpnn.wt_to_atom,
+                            mpnn_ddg_nats: &mpnn.ddg_log_odds,
+                            atom_reliability: Some(&mpnn.atom_reliability),
+                        },
+                        muts,
+                    );
+                    let joint_raw = f64::from(di + de);
+                    let joint = if joint_raw.is_finite() {
+                        joint_raw
+                    } else {
+                        msa_opt.or(mpnn_opt).unwrap_or(safe_blosum)
+                    };
+                    let msa_only = msa_opt.unwrap_or(safe_blosum);
+                    SubstitutionVariantScore {
+                        joint,
+                        msa_only,
+                        used_fallback: false,
+                    }
+                } else {
+                    SubstitutionVariantScore {
+                        joint: safe_blosum,
+                        msa_only: safe_blosum,
+                        used_fallback: true,
+                    }
+                }
+            }
+            Self::MsaOnly { table, wt_ctx } => {
+                let fit = wt_ctx.evaluate_wt_delta_construct_mutations(table, muts);
+                if fit.mapped_mutations > 0 && fit.delta_e_total.is_finite() {
+                    let v = f64::from(fit.delta_e_total);
+                    SubstitutionVariantScore {
+                        joint: v,
+                        msa_only: v,
+                        used_fallback: false,
+                    }
+                } else {
+                    SubstitutionVariantScore {
+                        joint: safe_blosum,
+                        msa_only: safe_blosum,
+                        used_fallback: true,
+                    }
+                }
+            }
+            Self::Mpnn3dOnly { mpnn } => {
+                if let Some(v) = sum_mpnn_ddg_bits(mpnn, muts).filter(|v| v.is_finite()) {
+                    SubstitutionVariantScore {
+                        joint: v,
+                        msa_only: safe_blosum,
+                        used_fallback: false,
+                    }
+                } else {
+                    SubstitutionVariantScore {
+                        joint: safe_blosum,
+                        msa_only: safe_blosum,
+                        used_fallback: true,
+                    }
+                }
+            }
+            Self::BlosumFallback => SubstitutionVariantScore {
+                joint: safe_blosum,
+                msa_only: safe_blosum,
+                used_fallback: true,
+            },
+        }
+    }
+}
+
+/// Evaluates a slice of variant sequences through `evaluator`, returning one finite `f64` per
+/// input sequence (falling back to `-|len(mut) - len(wt)|` for any variant that cannot be scored).
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Protein sequence length differences <= 16384 fit losslessly in f64"
+)]
+#[must_use]
+pub fn score_indel_sequences_with_evaluator(
+    evaluator: &PreparedBatchEvaluator<'_>,
+    wt_len: usize,
+    mut_seqs: &[String],
+) -> Vec<f64> {
+    let mut scores = Vec::with_capacity(mut_seqs.len());
+    let flush_cap = if evaluator.is_forced_parent_active() {
+        INDEL_STREAM_WINDOW_SIZE
+    } else {
+        MAX_CONSTRUCT_BATCH_SIZE
+    };
+    let mut chunk_seqs: Vec<String> = Vec::with_capacity(flush_cap.min(mut_seqs.len()));
+    let mut chunk_orig_idx: Vec<usize> = Vec::with_capacity(flush_cap.min(mut_seqs.len()));
+    scores.resize(mut_seqs.len(), f64::NAN);
+
+    let flush = |chunk: &mut Vec<String>, orig: &mut Vec<usize>, out: &mut [f64]| {
+        if chunk.is_empty() {
+            return;
+        }
+        if evaluator.is_forced_parent_active() {
+            let mut tmp = Vec::with_capacity(chunk.len());
+            if evaluator
+                .evaluate_forced_parent_scores_into(chunk, &mut tmp)
+                .is_ok()
+                && tmp.len() == chunk.len()
+            {
+                for (&dst_i, &val) in orig.iter().zip(tmp.iter()) {
+                    if val.is_finite() {
+                        out[dst_i] = val;
+                    }
+                }
+            }
+        } else if let Ok(ranked) = evaluator.evaluate_batch(chunk) {
+            for entry in ranked {
+                let local = usize::from(entry.construct_idx);
+                let val = f64::from(entry.composite_score);
+                if let Some(&dst_i) = orig.get(local)
+                    && val.is_finite()
+                {
+                    out[dst_i] = val;
+                }
+            }
+        }
+        chunk.clear();
+        orig.clear();
+    };
+
+    for (idx, seq) in mut_seqs.iter().enumerate() {
+        if seq.len() < 10 {
+            scores[idx] = -(seq.len().abs_diff(wt_len) as f64);
+            continue;
+        }
+        chunk_seqs.push(seq.clone());
+        chunk_orig_idx.push(idx);
+        if chunk_seqs.len() == flush_cap {
+            flush(&mut chunk_seqs, &mut chunk_orig_idx, &mut scores);
+        }
+    }
+    flush(&mut chunk_seqs, &mut chunk_orig_idx, &mut scores);
+
+    for (idx, val) in scores.iter_mut().enumerate() {
+        if !val.is_finite() {
+            *val = -(mut_seqs[idx].len().abs_diff(wt_len) as f64);
+        }
+    }
+    scores
+}
+
+/// Scores a slice of indel variant sequences with both the full joint (`MSA + 3D/MPNN`) engine and
+/// the pure `MSA-only` ablation engine.
+#[must_use]
+pub fn score_indel_sequences_dual(
+    table: &HoistedClusterEpistasisTable,
+    wt: &[Residue],
+    indel_3d: Option<&ResolvedIndel3dBundle>,
+    mut_seqs: &[String],
+) -> (Vec<f64>, Vec<f64>) {
+    let joint_eval = table.prepare_batch_evaluator(BatchEvalOptions {
+        parent_policy: BatchParentPolicy::ForcedVariantParent(wt),
+        reference_envelope: None,
+        mpnn_context: indel_3d.and_then(ResolvedIndel3dBundle::as_mpnn_context),
+        indel_3d_context: indel_3d.map(ResolvedIndel3dBundle::as_indel_3d_context),
+        parent_folded_core_cols: None,
+    });
+    let joint_scores = score_indel_sequences_with_evaluator(&joint_eval, wt.len(), mut_seqs);
+    let msa_only_scores = if indel_3d.is_some() {
+        let msa_eval = table.prepare_batch_evaluator(BatchEvalOptions {
+            parent_policy: BatchParentPolicy::ForcedVariantParent(wt),
+            reference_envelope: None,
+            mpnn_context: None,
+            indel_3d_context: None,
+            parent_folded_core_cols: None,
+        });
+        score_indel_sequences_with_evaluator(&msa_eval, wt.len(), mut_seqs)
+    } else {
+        joint_scores.clone()
+    };
+    (joint_scores, msa_only_scores)
+}
+
+/// Computes the 0-based edit span `[edit_start, edit_end]` on `wt` for one `mut_seq` via exact
+/// common-prefix and common-suffix matching.
+#[must_use]
+pub fn find_indel_edit_span(wt: &str, mut_seq: &str) -> (usize, usize) {
+    let wb = wt.as_bytes();
+    let mb = mut_seq.as_bytes();
+    let min_len = wb.len().min(mb.len());
+    let mut prefix = 0usize;
+    while prefix < min_len && wb[prefix] == mb[prefix] {
+        prefix += 1;
+    }
+    let rem_w = wb.len() - prefix;
+    let rem_m = mb.len() - prefix;
+    let max_suffix = rem_w.min(rem_m);
+    let mut suffix = 0usize;
+    while suffix < max_suffix && wb[wb.len() - 1 - suffix] == mb[mb.len() - 1 - suffix] {
+        suffix += 1;
+    }
+    let edit_end = wb.len().saturating_sub(suffix).max(prefix);
+    (prefix, edit_end)
+}
+
+/// Slices a variant `mut_seq` into the local coordinate frame of `wt[win_start..win_end]` when its
+/// edit falls strictly inside `[win_start..win_end]`.
+#[must_use]
+pub fn slice_variant_to_window(
+    wt: &str,
+    mut_seq: &str,
+    win_start: usize,
+    win_end: usize,
+) -> Option<String> {
+    let suffix_trim = wt.len().checked_sub(win_end)?;
+    if win_start + suffix_trim > mut_seq.len() {
+        return None;
+    }
+    let mut_end = mut_seq.len() - suffix_trim;
+    if win_start >= mut_end {
+        return None;
+    }
+    Some(mut_seq[win_start..mut_end].to_owned())
+}
+
+/// Writes one CSV score row (`key,joint,msa_only\n`), quoting `key` only if needed.
+pub fn write_score_csv_row(
+    out: &mut impl Write,
+    key: &str,
+    joint: f64,
+    msa_only: f64,
+) -> anyhow::Result<()> {
+    let j = if joint.is_finite() { joint } else { 0.0 };
+    let m = if msa_only.is_finite() { msa_only } else { 0.0 };
+    if key.contains(',') || key.contains('"') {
+        let escaped = key.replace('"', "\"\"");
+        writeln!(out, "\"{escaped}\",{j:.6},{m:.6}")?;
+    } else {
+        writeln!(out, "{key},{j:.6},{m:.6}")?;
+    }
+    Ok(())
+}

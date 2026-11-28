@@ -6,7 +6,8 @@ mod commands_search;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use commands::{
     cmd_asr, cmd_audit, cmd_export_pdb, cmd_ingest, cmd_ingest_3d, cmd_ingest_taxonomy,
-    cmd_inspect, cmd_lookup, cmd_merge_3d, cmd_msa, cmd_query, cmd_refresh_pdom, cmd_train_3di,
+    cmd_inspect, cmd_lookup, cmd_merge_3d, cmd_msa, cmd_query, cmd_refresh_pdom, cmd_score_dms,
+    cmd_train_3di,
 };
 use commands_search::{cmd_colabfold, cmd_measure_3d, cmd_search, cmd_serve_mcp};
 use pvault_core::biophysics::ConstructCompartmentIntent;
@@ -1059,6 +1060,128 @@ impl RefreshPdomArgs {
     }
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+pub(crate) enum CliDmsMode {
+    #[value(name = "standalone")]
+    Standalone,
+    #[value(name = "vault")]
+    Vault,
+}
+
+impl From<CliDmsMode> for pvault_query::dms_scoring::DmsScoringMode {
+    fn from(m: CliDmsMode) -> Self {
+        match m {
+            CliDmsMode::Standalone => Self::Standalone,
+            CliDmsMode::Vault => Self::Vault,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+pub(crate) enum CliDmsTrack {
+    #[value(name = "dms-subs", alias = "dms_subs")]
+    DmsSubs,
+    #[value(name = "dms-indels", alias = "dms_indels")]
+    DmsIndels,
+    #[value(name = "clinical-subs", alias = "clinical_subs")]
+    ClinicalSubs,
+    #[value(name = "clinical-indels", alias = "clinical_indels")]
+    ClinicalIndels,
+}
+
+impl From<CliDmsTrack> for pvault_query::dms_scoring::DmsTrackKind {
+    fn from(t: CliDmsTrack) -> Self {
+        match t {
+            CliDmsTrack::DmsSubs => Self::DmsSubstitutions,
+            CliDmsTrack::DmsIndels => Self::DmsIndels,
+            CliDmsTrack::ClinicalSubs => Self::ClinicalSubstitutions,
+            CliDmsTrack::ClinicalIndels => Self::ClinicalIndels,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub(crate) enum CliPdbSourcePolicy {
+    #[default]
+    #[value(name = "auto")]
+    Auto,
+    #[value(name = "predicted")]
+    Predicted,
+    #[value(name = "experimental")]
+    Experimental,
+}
+
+impl From<CliPdbSourcePolicy> for pvault_query::dms_scoring::PdbSourcePolicy {
+    fn from(p: CliPdbSourcePolicy) -> Self {
+        match p {
+            CliPdbSourcePolicy::Auto => Self::Auto,
+            CliPdbSourcePolicy::Predicted => Self::Predicted,
+            CliPdbSourcePolicy::Experimental => Self::Experimental,
+        }
+    }
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct ScoreDmsArgs {
+    /// Evaluation mode (`standalone` = external `.a2m` + `.pdb`, `vault` = live `.pvault` + `.p3d`)
+    #[arg(long, value_enum)]
+    pub(crate) mode: CliDmsMode,
+    /// Benchmark track (`dms-subs`, `dms-indels`, `clinical-subs`, or `clinical-indels`)
+    #[arg(long, value_enum)]
+    pub(crate) track: CliDmsTrack,
+    /// Path to the `ProteinGym` reference manifest CSV (`DMS_substitutions.csv`, etc.)
+    #[arg(long)]
+    pub(crate) reference: PathBuf,
+    /// Directory containing per-assay input CSV files
+    #[arg(long)]
+    pub(crate) assays_dir: PathBuf,
+    /// Output directory where `<DMS_id>.csv` score files will be written
+    #[arg(long)]
+    pub(crate) out_dir: PathBuf,
+    /// Directory containing `.a2m` / `.a3m` MSA files (required for `--mode standalone`)
+    #[arg(long)]
+    pub(crate) msa_dir: Option<PathBuf>,
+    /// Optional directory containing standalone `.pdb` / `.cif` files (for `--mode standalone`)
+    #[arg(long)]
+    pub(crate) pdb_dir: Option<PathBuf>,
+    /// B-factor interpretation policy for standalone `.pdb` files (`auto`, `predicted`, `experimental`)
+    #[arg(long, value_enum, default_value_t = CliPdbSourcePolicy::Auto)]
+    pub(crate) pdb_source: CliPdbSourcePolicy,
+    /// Primary `.pvault` path (e.g. `uniref30_2601.pvault`, for `--mode vault`)
+    #[arg(long)]
+    pub(crate) vault: Option<PathBuf>,
+    /// Optional secondary reviewed `.pvault` fallback (e.g. `sprot2503.pvault`)
+    #[arg(long)]
+    pub(crate) sprot_vault: Option<PathBuf>,
+    /// Optional domain-family `.pvault` fallback (e.g. `pfam_a.pvault`)
+    #[arg(long)]
+    pub(crate) pfam_vault: Option<PathBuf>,
+    /// Optional auxiliary environmental `.pvault` for shallow-MSA federation
+    #[arg(long)]
+    pub(crate) env_vault: Option<PathBuf>,
+    /// Optional `.p3d` structure vault override (also usable on clinical tracks in standalone mode)
+    #[arg(long = "p3d-vault")]
+    pub(crate) p3d_override: Option<PathBuf>,
+    /// Optional `.pvmpnn` weights directory override
+    #[arg(long = "mpnn-weights")]
+    pub(crate) mpnn_weights: Option<PathBuf>,
+    /// Output column name for the full joint model score
+    #[arg(long, default_value = "pvault_score")]
+    pub(crate) score_column: String,
+    /// Output column name for the MSA-only ablation score
+    #[arg(long, default_value = "pvault_msa_only")]
+    pub(crate) msa_only_column: String,
+    /// Optional maximum number of assays to score (for smoke testing)
+    #[arg(long)]
+    pub(crate) limit: Option<usize>,
+    /// Optional single `DMS_id` filter
+    #[arg(long)]
+    pub(crate) dms_id: Option<String>,
+    /// Emit structured JSON summary
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Ingest Stockholm (`.sto`/`.gz`), `.a3m` / `.a3m.tar.gz`, `MMseqs2` `ffindex`/`ffdata`, `FASTA + --clusters-tsv`, or `ColabFold` `.tsv` into a `.pvault` database
@@ -1104,6 +1227,9 @@ enum Commands {
     /// Train the 18-feature chiral 4D VQ-VAE `State3Di-v2` structural alphabet encoder and log-odds substitution matrix
     #[command(name = "train-3di", visible_alias = "train3di")]
     Train3di(Train3diArgs),
+    /// Score `ProteinGym`-compatible DMS or clinical substitution/indel manifests in standalone (`.a2m`/`.pdb`) or live vault mode
+    #[command(name = "score-dms", visible_alias = "score_dms")]
+    ScoreDms(ScoreDmsArgs),
 }
 
 fn main() -> anyhow::Result<()> {
@@ -1148,6 +1274,7 @@ fn main() -> anyhow::Result<()> {
         Commands::Colabfold(ref args) => cmd_colabfold(args, explicit_p3d),
         Commands::ServeMcp(ref args) => cmd_serve_mcp(args, explicit_p3d, explicit_mpnn_dir),
         Commands::Train3di(ref args) => cmd_train_3di(args),
+        Commands::ScoreDms(ref args) => cmd_score_dms(args, explicit_p3d, explicit_mpnn_dir),
     }
 }
 

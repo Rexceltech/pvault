@@ -7,6 +7,7 @@ mod ingest_3d;
 mod ingest_preflight;
 mod inspect;
 pub(crate) mod query;
+mod score_dms;
 #[cfg(test)]
 mod tests;
 
@@ -16,6 +17,7 @@ pub(crate) use self::ingest::{cmd_ingest, cmd_ingest_taxonomy, cmd_refresh_pdom}
 pub(crate) use self::ingest_3d::{cmd_export_pdb, cmd_ingest_3d, cmd_merge_3d, cmd_train_3di};
 pub(crate) use self::inspect::cmd_inspect;
 pub(crate) use self::query::cmd_query;
+pub(crate) use self::score_dms::cmd_score_dms;
 
 use crate::ProvenanceCliOpts;
 use pvault_core::types::{DatasetProvenance, OwnedLicensePolicy, ProvenancePreset};

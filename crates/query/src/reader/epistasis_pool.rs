@@ -2132,6 +2132,83 @@ pub fn build_pooled_epistasis_table_with_env_vaults<S: VaultStorage>(
     }))
 }
 
+/// Owned external pre-aligned flat `N × L` canonical AA matrix (`0..20` = AA, `20` = gap) and
+/// CSR per-row insertion events feeding [`build_epistasis_table_from_external_flat_msa`].
+#[derive(Clone, Debug)]
+pub struct ExternalFlatMsaMatrix {
+    /// Anchor wild-type residues defining the `L` match columns (`1..=POOLED_EPISTASIS_MAX_QUERY_LEN`).
+    pub anchor_residues: Vec<Residue>,
+    /// Row-major `n_rows × anchor_residues.len()` matrix (`row 0` is the pinned anchor sequence).
+    pub flat_msa: Vec<u8>,
+    /// Number of aligned rows (`flat_msa.len() == n_rows * anchor_residues.len()`).
+    pub n_rows: usize,
+    /// Flat 1D CSR per-row insertion offsets (`len() == n_rows + 1`).
+    pub row_ins_offsets: Vec<u32>,
+    /// Flat 1D CSR per-row insertion events `(col_u16, total_len)` sorted ascending by `col_u16`.
+    pub row_ins_events: Vec<(u16, u32)>,
+}
+
+/// Builds a [`CladeConservationProfile`] and [`HoistedClusterEpistasisTable`] directly from an
+/// external pre-aligned [`ExternalFlatMsaMatrix`] (e.g., a standalone `.a2m`/`.a3m` MSA), running
+/// the exact same extended-pool row compaction, Ekeberg (2013) sequence weighting, `<= 1,024`-row
+/// identity-stratified `SampledRowBitmask` construction, GEMME, and Potts pipeline as vault pooling.
+#[must_use]
+pub fn build_epistasis_table_from_external_flat_msa(
+    msa: ExternalFlatMsaMatrix,
+    params: &PooledEpistasisParams<'_>,
+) -> Option<PooledEpistasisResult> {
+    let l_cols = msa.anchor_residues.len();
+    if l_cols == 0
+        || l_cols > POOLED_EPISTASIS_MAX_QUERY_LEN
+        || msa.n_rows == 0
+        || msa.flat_msa.len() != msa.n_rows.saturating_mul(l_cols)
+        || msa.row_ins_offsets.len() != msa.n_rows.saturating_add(1)
+    {
+        return None;
+    }
+    let ext_max = extended_pool_max_rows(l_cols);
+    let mut builder = FlatMsaBuilder {
+        l_cols,
+        quota_policy: ClusterQuotaPolicy::extended_from_params(params.max_seqs_per_cluster),
+        max_total_rows: ext_max,
+        entity_kind: VaultEntityKind::FullLengthProtein,
+        flat_msa: msa.flat_msa,
+        row_ins_offsets: msa.row_ins_offsets,
+        row_ins_events: msa.row_ins_events,
+        n_rows: msa.n_rows,
+    };
+    let anchor_bytes = pvault_core::simd::residue_slice_as_u8(&msa.anchor_residues);
+    if builder.n_rows > ext_max {
+        builder.compact_to_target_rows(anchor_bytes, true, ext_max);
+    }
+    let ekeberg = compute_ekeberg_weights_and_neff(&builder.flat_msa, builder.n_rows, l_cols);
+    let report_cid = params.primary_cluster_id.or_else(|| ClusterId::new(0))?;
+    let n_rows = builder.n_rows;
+    let total_seqs_u32 = u32::try_from(n_rows).unwrap_or(u32::MAX);
+    let (clade_profile, hoisted) = finalize_pooled_profile_and_table(PooledFinalizeSpec {
+        cluster_id: report_cid,
+        anchor_residues: &msa.anchor_residues,
+        builder: &builder,
+        ekeberg_weights: &ekeberg.weights,
+        ekeberg_neff: ekeberg.neff,
+        col_weights: &ekeberg.weights,
+        stratify_ref: anchor_bytes,
+        has_pinned_row0: true,
+        total_cluster_seqs: total_seqs_u32,
+        max_active_cols: params.max_active_cols,
+        top_k: params.top_k,
+        apc_init: params.apc_init,
+        potts_column_scope: params.potts_column_scope,
+        potts_policy: params.potts_policy,
+    });
+    Some(PooledEpistasisResult {
+        clade_profile,
+        hoisted,
+        pooled_cluster_count: 1,
+        pooled_raw_seqs: n_rows,
+    })
+}
+
 fn select_fallback_cluster_member_ids(
     meta: &pvault_core::types::RawClusterMeta,
     filtered_seqs: Option<&RoaringBitmap>,
