@@ -1183,6 +1183,327 @@ struct EvaluatedBatchParent {
     at_col: Vec<Option<Residue>>,
     raw_indep: f32,
     raw_epistatic: f32,
+    mpnn_raw_nats: Option<f32>,
+}
+
+/// Closed 1-byte policy controlling homology floors for parent-mediated batch projection
+/// (`INV-3`: identical identity and coverage floors across both the `O(L)` zero-DP fast-path
+/// and the general indel-safe `cand <-> parent` path).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ParentMediatedProjectionMode {
+    /// Used by `ForcedVariantParent` and `ParentAnchored` top-defect re-anchoring (`>= 75%`
+    /// aligned-pair identity to parent, permitting large engineered truncations/indels).
+    StrictParentAnchored = 1,
+    /// Used by `ContextualParent` and `Auto` (`>= 90%` aligned-pair identity to parent,
+    /// cleanly falling back to direct centroid alignment for divergent natural orthologs).
+    ContextualOrAuto = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<ParentMediatedProjectionMode>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<ParentMediatedProjectionMode>>() == 1);
+
+impl ParentMediatedProjectionMode {
+    #[inline]
+    #[must_use]
+    pub const fn min_pair_id_pct(self) -> f32 {
+        match self {
+            Self::StrictParentAnchored => 75.0,
+            Self::ContextualOrAuto => MIN_BATCH_PARENT_IDENTITY_PCT,
+        }
+    }
+}
+
+/// Fixed parent-to-centroid column map hoisted once per batch evaluator so `ParentAnchored`
+/// candidates project strictly through the parent's alignment frame instead of independently
+/// re-aligning to a diverged cluster centroid (`INV-3`).
+#[derive(Clone, Debug)]
+pub struct ParentCentroidProjection {
+    parent_slice: Vec<Residue>,
+    parent_pairs: Vec<(u16, u16)>,
+    parent_to_col: Vec<Option<u16>>,
+    is_one_to_one_to_centroid: bool,
+}
+
+impl ParentCentroidProjection {
+    /// Builds a [`Self`] from already-computed monotonic `(p_idx, c_idx)` pairs for `parent_slice`.
+    #[must_use]
+    pub fn from_pairs(
+        parent_slice: &[Residue],
+        c_len: usize,
+        pairs: &[(u16, u16)],
+    ) -> Option<Self> {
+        if parent_slice.is_empty() || c_len == 0 || pairs.is_empty() {
+            return None;
+        }
+        let mut parent_to_col = vec![None; parent_slice.len()];
+        let mut parent_pairs = Vec::with_capacity(pairs.len());
+        let mut one_to_one = parent_slice.len() == c_len && pairs.len() == c_len;
+        for (idx, &(p_u16, c_u16)) in pairs.iter().enumerate() {
+            let p_idx = usize::from(p_u16);
+            let c_idx = usize::from(c_u16);
+            if p_idx < parent_slice.len() && c_idx < c_len {
+                parent_to_col[p_idx] = Some(c_u16);
+                parent_pairs.push((p_u16, c_u16));
+                if one_to_one && (p_idx != idx || c_idx != idx) {
+                    one_to_one = false;
+                }
+            } else {
+                one_to_one = false;
+            }
+        }
+        if parent_pairs.is_empty() {
+            return None;
+        }
+        Some(Self {
+            parent_slice: parent_slice.to_vec(),
+            parent_pairs,
+            parent_to_col,
+            is_one_to_one_to_centroid: one_to_one,
+        })
+    }
+
+    /// Builds a [`Self`] from `pairs` when non-empty, or a `1:1` prefix mapping when `pairs` is
+    /// empty (matching the `ExactIdentity`/`UngappedSubstitutions` fast-path of `scan_construct_mutations_into_scratch`).
+    #[must_use]
+    pub fn from_pairs_or_one_to_one(
+        parent_slice: &[Residue],
+        c_len: usize,
+        pairs: &[(u16, u16)],
+    ) -> Option<Self> {
+        if pairs.is_empty() {
+            let n = parent_slice.len().min(c_len);
+            let one_to_one: Vec<(u16, u16)> = (0..n)
+                .filter_map(|i| u16::try_from(i).ok().map(|v| (v, v)))
+                .collect();
+            Self::from_pairs(parent_slice, c_len, &one_to_one)
+        } else {
+            Self::from_pairs(parent_slice, c_len, pairs)
+        }
+    }
+
+    /// Builds a [`Self`] directly by aligning cassette-stripped `parent_slice` onto `centroid`.
+    #[must_use]
+    pub fn build(parent_slice: &[Residue], centroid: &[Residue]) -> Option<Self> {
+        let c_len = centroid.len();
+        if parent_slice.is_empty() || c_len == 0 {
+            return None;
+        }
+        let mut pairs = Vec::with_capacity(parent_slice.len().min(c_len));
+        match classify_pre_gotoh_projection(parent_slice, centroid) {
+            Some(
+                PreGotohProjectionKind::ExactIdentity
+                | PreGotohProjectionKind::UngappedSubstitutions,
+            ) => {
+                let n = parent_slice.len().min(c_len);
+                for idx in 0..n {
+                    if let Ok(i_u16) = u16::try_from(idx) {
+                        pairs.push((i_u16, i_u16));
+                    }
+                }
+            }
+            Some(PreGotohProjectionKind::UniqueSubstring {
+                src_start,
+                dst_start,
+                len,
+            }) => {
+                for off in 0..len {
+                    if let (Ok(p_u16), Ok(c_u16)) = (
+                        u16::try_from(src_start + off),
+                        u16::try_from(dst_start + off),
+                    ) {
+                        pairs.push((p_u16, c_u16));
+                    }
+                }
+            }
+            None => {
+                let mut aligner = AlignerScratch::new();
+                align_query_to_centroid_pairs_into(
+                    parent_slice,
+                    centroid,
+                    None,
+                    &mut aligner,
+                    &mut pairs,
+                );
+            }
+        }
+        Self::from_pairs(parent_slice, c_len, &pairs)
+    }
+
+    /// Returns the forward-order monotonic `(p_idx, c_idx)` aligned pairs for the parent.
+    #[inline]
+    #[must_use]
+    pub fn parent_pairs(&self) -> &[(u16, u16)] {
+        &self.parent_pairs
+    }
+
+    /// Returns the cassette-stripped parent residue slice backing this projection.
+    #[inline]
+    #[must_use]
+    pub fn parent_slice(&self) -> &[Residue] {
+        &self.parent_slice
+    }
+}
+
+/// Cohesive parameters for [`project_candidate_via_parent_to_centroid_pairs_into`].
+#[derive(Copy, Clone)]
+pub struct ParentMediatedProjectionRequest<'a> {
+    pub cand_slice: &'a [Residue],
+    pub parent: &'a ParentCentroidProjection,
+    pub mode: ParentMediatedProjectionMode,
+    pub min_aligned_cols: u16,
+}
+
+/// Outcome of [`project_candidate_via_parent_to_centroid_pairs_into`].
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ParentMediatedProjectionOutcome {
+    /// Candidate failed homology or coverage floors; caller should fall back to direct
+    /// `cand <-> centroid` alignment.
+    FallbackToDirectCentroid = 0,
+    /// Candidate projected cleanly onto `parent_to_col` via Path 1 (`O(L)` zero-DP fast-path)
+    /// and the parent itself maps 1:1 onto the centroid (`cand_idx == col_idx`).
+    ProjectedOneToOneToCentroid = 1,
+    /// Candidate projected cleanly onto `parent_to_col` into `out_pairs` (Path 1 or Path 2).
+    ProjectedIntoPairs = 2,
+}
+
+fn try_project_via_parent_fast_path(
+    req: ParentMediatedProjectionRequest<'_>,
+    out_pairs: &mut Vec<(u16, u16)>,
+) -> Option<ParentMediatedProjectionOutcome> {
+    let cand_slice = req.cand_slice;
+    let parent_slice = &req.parent.parent_slice;
+    if cand_slice.len() != parent_slice.len() {
+        return None;
+    }
+    let min_cols = usize::from(req.min_aligned_cols);
+    let min_id_pct = req.mode.min_pair_id_pct();
+    let exact = match classify_pre_gotoh_projection(cand_slice, parent_slice) {
+        Some(PreGotohProjectionKind::ExactIdentity) => cand_slice.len(),
+        Some(PreGotohProjectionKind::UngappedSubstitutions) => cand_slice
+            .iter()
+            .zip(parent_slice.iter())
+            .filter(|&(a, b)| a == b)
+            .count(),
+        Some(PreGotohProjectionKind::UniqueSubstring { .. }) | None => return None,
+    };
+    if pct_id_from_counts(exact, cand_slice.len()) < min_id_pct
+        || req.parent.parent_pairs.len() < min_cols
+    {
+        return Some(ParentMediatedProjectionOutcome::FallbackToDirectCentroid);
+    }
+    if req.parent.is_one_to_one_to_centroid {
+        return Some(ParentMediatedProjectionOutcome::ProjectedOneToOneToCentroid);
+    }
+    out_pairs.clear();
+    out_pairs.extend_from_slice(&req.parent.parent_pairs);
+    Some(ParentMediatedProjectionOutcome::ProjectedIntoPairs)
+}
+
+fn compose_cand_parent_pairs_onto_centroid(
+    parent_to_col: &[Option<u16>],
+    cand_parent_pairs: &[(u16, u16)],
+    mapped_to_centroid: usize,
+    out_pairs: &mut Vec<(u16, u16)>,
+) -> ParentMediatedProjectionOutcome {
+    out_pairs.clear();
+    out_pairs.reserve(mapped_to_centroid);
+    let mut prev_mapped: Option<(u16, u16, u16)> = None;
+    for &(q_u16, p_u16) in cand_parent_pairs {
+        let Some(c_u16) = parent_to_col.get(usize::from(p_u16)).copied().flatten() else {
+            continue;
+        };
+        if let Some((prev_q, prev_p, prev_c)) = prev_mapped
+            && p_u16 == prev_p.saturating_add(1)
+            && c_u16 > prev_c.saturating_add(1)
+        {
+            let gap_q = q_u16.saturating_sub(prev_q.saturating_add(1));
+            let gap_c = c_u16.saturating_sub(prev_c.saturating_add(1));
+            if gap_q > 0 && gap_q == gap_c {
+                for off in 1..=gap_q {
+                    out_pairs.push((prev_q.saturating_add(off), prev_c.saturating_add(off)));
+                }
+            }
+        }
+        out_pairs.push((q_u16, c_u16));
+        prev_mapped = Some((q_u16, p_u16, c_u16));
+    }
+    if out_pairs.is_empty() {
+        ParentMediatedProjectionOutcome::FallbackToDirectCentroid
+    } else {
+        ParentMediatedProjectionOutcome::ProjectedIntoPairs
+    }
+}
+
+/// Projects `req.cand_slice` onto the cluster centroid strictly through `req.parent`'s fixed
+/// `parent -> centroid` map using the dual-path kernel (`INV-3`):
+/// 1. `O(L)` zero-DP fast-path for BLOSUM62-certified `ExactIdentity` / `UngappedSubstitutions`
+///    satisfying `mode.min_pair_id_pct()` and `min_aligned_cols`.
+/// 2. General indel-safe path aligning `cand_slice <-> parent_slice` directly and composing
+///    `(q, p) -> (q, parent_to_col[p])` (with exact-length restoration filling) under the exact
+///    same identity and coverage floors.
+pub fn project_candidate_via_parent_to_centroid_pairs_into(
+    req: ParentMediatedProjectionRequest<'_>,
+    aligner: &mut AlignerScratch,
+    cand_parent_pairs_buf: &mut Vec<(u16, u16)>,
+    out_pairs: &mut Vec<(u16, u16)>,
+) -> ParentMediatedProjectionOutcome {
+    let cand_slice = req.cand_slice;
+    let parent_slice = &req.parent.parent_slice;
+    if cand_slice.is_empty() || parent_slice.is_empty() {
+        return ParentMediatedProjectionOutcome::FallbackToDirectCentroid;
+    }
+    // Path 1: O(L) zero-DP fast-path with uniform identity & coverage floors.
+    if let Some(outcome) = try_project_via_parent_fast_path(req, out_pairs) {
+        return outcome;
+    }
+
+    // Path 2: General indel-safe direct `cand <-> parent` alignment composed onto `parent_to_col`.
+    align_query_to_centroid_pairs_into(
+        cand_slice,
+        parent_slice,
+        None,
+        aligner,
+        cand_parent_pairs_buf,
+    );
+    if cand_parent_pairs_buf.is_empty() {
+        return ParentMediatedProjectionOutcome::FallbackToDirectCentroid;
+    }
+    let mut exact_matches = 0usize;
+    let mut mapped_to_centroid = 0usize;
+    for &(q_u16, p_u16) in cand_parent_pairs_buf.iter() {
+        let q_idx = usize::from(q_u16);
+        let p_idx = usize::from(p_u16);
+        if cand_slice
+            .get(q_idx)
+            .zip(parent_slice.get(p_idx))
+            .is_some_and(|(a, b)| a == b)
+        {
+            exact_matches += 1;
+        }
+        if req
+            .parent
+            .parent_to_col
+            .get(p_idx)
+            .copied()
+            .flatten()
+            .is_some()
+        {
+            mapped_to_centroid += 1;
+        }
+    }
+    if pct_id_from_counts(exact_matches, cand_parent_pairs_buf.len()) < req.mode.min_pair_id_pct()
+        || mapped_to_centroid < usize::from(req.min_aligned_cols)
+    {
+        return ParentMediatedProjectionOutcome::FallbackToDirectCentroid;
+    }
+    compose_cand_parent_pairs_onto_centroid(
+        &req.parent.parent_to_col,
+        cand_parent_pairs_buf,
+        mapped_to_centroid,
+        out_pairs,
+    )
 }
 
 /// Closed batch outlier tier guaranteeing strict leaderboard ordering (`P1-8`):
@@ -1221,6 +1542,7 @@ pub struct BatchEvalScratch {
     aligner: AlignerScratch,
     residues_buf: Vec<Residue>,
     pairs_buf: Vec<(u16, u16)>,
+    cand_parent_pairs_buf: Vec<(u16, u16)>,
     at_col_buf: Vec<Option<Residue>>,
     pos_at_col_buf: Vec<Option<ConstructPos1>>,
     insertions_buf: Vec<IndelRunSpan>,
@@ -1235,6 +1557,7 @@ impl BatchEvalScratch {
             aligner: AlignerScratch::new(),
             residues_buf: Vec::new(),
             pairs_buf: Vec::new(),
+            cand_parent_pairs_buf: Vec::new(),
             at_col_buf: Vec::new(),
             pos_at_col_buf: Vec::new(),
             insertions_buf: Vec::new(),
@@ -1255,6 +1578,7 @@ pub struct PreparedBatchEvaluator<'a> {
     deletion_policy: BatchDeletionPolicy,
     min_aligned_cols: u16,
     validated_parent: Option<EvaluatedBatchParent>,
+    parent_projection: Option<ParentCentroidProjection>,
     parent_raw_residues: Option<&'a [Residue]>,
     parent_stripped: Option<TerminalCassetteStripResult<'a>>,
     parent_gotoh_cache: Option<ParentGotohCheckpointCache>,
@@ -1278,15 +1602,30 @@ impl PreparedBatchEvaluator<'_> {
     }
 
     #[inline]
+    fn projection_mode(&self) -> ParentMediatedProjectionMode {
+        match self.effective_policy {
+            BatchParentPolicy::ForcedVariantParent(_) => {
+                ParentMediatedProjectionMode::StrictParentAnchored
+            }
+            BatchParentPolicy::ContextualParent(_) | BatchParentPolicy::Auto => {
+                ParentMediatedProjectionMode::ContextualOrAuto
+            }
+        }
+    }
+
+    #[inline]
     fn candidate_eval_ctx<'b>(
         &'b self,
         batch_parent_cache: Option<&'b ParentGotohCheckpointCache>,
+        auto_parent_projection: Option<&'b ParentCentroidProjection>,
     ) -> BatchCandidateEvalCtx<'b> {
         BatchCandidateEvalCtx {
             scope: self.scope,
             deletion_policy: self.deletion_policy,
             min_aligned_cols: self.min_aligned_cols,
             validated_parent: self.validated_parent.as_ref(),
+            parent_projection: self.parent_projection.as_ref().or(auto_parent_projection),
+            projection_mode: self.projection_mode(),
             parent_raw_residues: self.parent_raw_residues,
             parent_stripped: self.parent_stripped,
             parent_gotoh_cache: self.parent_gotoh_cache.as_ref().or(batch_parent_cache),
@@ -1318,28 +1657,32 @@ impl PreparedBatchEvaluator<'_> {
             );
         }
 
+        // Unified `Auto` anchor hoisting (`len >= 2`, decoupled from the `>= 8` Gotoh checkpoint
+        // cache heuristic): selects the exact first non-empty entry matching
+        // `resolve_batch_mode_and_anchor` / `resolve_authoritative_batch_parent` (`INV-3`).
+        let auto_parent_projection =
+            if self.parent_projection.is_none() && construct_seqs.len() >= 2 {
+                self.table
+                    .resolve_auto_batch_parent_projection(construct_seqs, self.min_aligned_cols)
+            } else {
+                None
+            };
+
         // For Auto batches of >= 8 constructs without an explicit parent cache, hoist candidate 0's
-        // Gotoh checkpoints once so variant panels submitted under BatchParentPolicy::Auto also hit Regime 2.
+        // Gotoh checkpoints once so divergent ortholog panels submitted under Auto still hit Regime 2.
         let auto_parent_cache = if self.parent_gotoh_cache.is_none() && construct_seqs.len() >= 8 {
-            let mut tmp_res = Vec::new();
-            parse_labeled_construct_sequence_tolerant_into(&construct_seqs[0], 0, &mut tmp_res)
-                .ok()
-                .filter(|_| {
-                    !tmp_res.is_empty()
-                        && crate::biophysics::evaluate_nucleotide_like_sequence(&tmp_res).is_none()
-                })
-                .and_then(|_| {
-                    let stripped = strip_non_homologous_terminal_cassette_detailed(
-                        &tmp_res,
-                        &self.table.centroid_residues,
-                    );
-                    ParentGotohCheckpointCache::build(stripped.slice, &self.table.centroid_residues)
-                })
+            auto_parent_projection.as_ref().and_then(|proj| {
+                ParentGotohCheckpointCache::build(
+                    proj.parent_slice(),
+                    &self.table.centroid_residues,
+                )
+            })
         } else {
             None
         };
 
-        let batch_ctx = self.candidate_eval_ctx(auto_parent_cache.as_ref());
+        let batch_ctx =
+            self.candidate_eval_ctx(auto_parent_cache.as_ref(), auto_parent_projection.as_ref());
         let raw_candidates = self.evaluate_raw_candidates(construct_seqs, &batch_ctx)?;
 
         let parent_ref = self.validated_parent.as_ref();
@@ -1399,8 +1742,12 @@ impl PreparedBatchEvaluator<'_> {
         if seqs.is_empty() {
             return Ok(());
         }
-        let anchor = (parent.raw_indep, parent.raw_epistatic);
-        let ctx = self.candidate_eval_ctx(None);
+        let anchor = BatchScoreAnchor {
+            indep: parent.raw_indep,
+            epistatic: parent.raw_epistatic,
+            mpnn_raw_nats: parent.mpnn_raw_nats,
+        };
+        let ctx = self.candidate_eval_ctx(None, None);
 
         #[cfg(not(target_arch = "wasm32"))]
         let chunk_scores: Vec<f64> = if seqs.len() >= PARALLEL_BATCH_THRESHOLD {
@@ -1450,7 +1797,7 @@ impl PreparedBatchEvaluator<'_> {
         idx: usize,
         raw_entry: &str,
         ctx: &BatchCandidateEvalCtx<'_>,
-        anchor: (f32, f32),
+        anchor: BatchScoreAnchor,
         scratch: &mut BatchEvalScratch,
     ) -> anyhow::Result<f64> {
         let _ = parse_labeled_construct_sequence_tolerant_into(
@@ -1463,16 +1810,17 @@ impl PreparedBatchEvaluator<'_> {
             .table
             .evaluate_batch_candidate_core(&residues, ctx, scratch);
         scratch.residues_buf = residues;
-        let positive_outlier_anchor = (anchor.0 + anchor.1 > 0.0).then_some(anchor);
-        let (indep, epi, _) = compute_anchored_delta_scores(
-            outcome.outlier_class,
-            outcome.raw_indep,
-            outcome.raw_epistatic,
-            BatchRankingMode::ParentAnchored,
-            Some(anchor),
+        let positive_outlier_anchor = (anchor.indep + anchor.epistatic > 0.0).then_some(anchor);
+        let anchored = compute_anchored_delta_scores(AnchoredDeltaScoreInput {
+            outlier_class: outcome.outlier_class,
+            raw_indep: outcome.raw_indep,
+            raw_epistatic: outcome.raw_epistatic,
+            cand_mpnn_raw_nats: outcome.mpnn_raw_nats,
+            ranking_mode: BatchRankingMode::ParentAnchored,
+            anchor: Some(anchor),
             positive_outlier_anchor,
-        );
-        Ok(f64::from(indep + epi))
+        });
+        Ok(f64::from(anchored.indep + anchored.epistatic))
     }
 
     #[expect(
@@ -1530,6 +1878,7 @@ impl PreparedBatchEvaluator<'_> {
 /// Cohesive resolved parent state returned by [`HoistedClusterEpistasisTable::resolve_batch_parent_and_envelope`].
 struct ResolvedBatchParent<'a> {
     validated_parent: Option<EvaluatedBatchParent>,
+    parent_projection: Option<ParentCentroidProjection>,
     parent_raw_residues: Option<&'a [Residue]>,
     parent_stripped: Option<TerminalCassetteStripResult<'a>>,
     effective_policy: BatchParentPolicy<'a>,
@@ -1544,6 +1893,9 @@ struct ScratchMutationScanParams<'a> {
     deletion_policy: BatchDeletionPolicy,
     initiator_norm: InitiatorMetNormalization,
     parent_cache: Option<&'a ParentGotohCheckpointCache>,
+    parent_projection: Option<&'a ParentCentroidProjection>,
+    projection_mode: ParentMediatedProjectionMode,
+    min_aligned_cols: u16,
     parent_at_col: Option<&'a [Option<Residue>]>,
     indel_3d_context: Option<Indel3dContext<'a>>,
     use_self_as_parent_ref: bool,
@@ -1578,6 +1930,8 @@ struct BatchCandidateEvalCtx<'a> {
     deletion_policy: BatchDeletionPolicy,
     min_aligned_cols: u16,
     validated_parent: Option<&'a EvaluatedBatchParent>,
+    parent_projection: Option<&'a ParentCentroidProjection>,
+    projection_mode: ParentMediatedProjectionMode,
     parent_raw_residues: Option<&'a [Residue]>,
     parent_stripped: Option<TerminalCassetteStripResult<'a>>,
     parent_gotoh_cache: Option<&'a ParentGotohCheckpointCache>,
@@ -2838,6 +3192,7 @@ impl HoistedClusterEpistasisTable {
             .map(|mpnn| self.hoist_batch_mpnn_col_coeffs(mpnn));
         let ResolvedBatchParent {
             validated_parent,
+            parent_projection,
             parent_raw_residues,
             parent_stripped,
             effective_policy,
@@ -2881,6 +3236,7 @@ impl HoistedClusterEpistasisTable {
             deletion_policy,
             min_aligned_cols,
             validated_parent,
+            parent_projection,
             parent_raw_residues,
             parent_stripped,
             parent_gotoh_cache,
@@ -2935,6 +3291,66 @@ impl HoistedClusterEpistasisTable {
         out
     }
 
+    /// Selects the canonical `BatchParentPolicy::Auto` anchor matching
+    /// `resolve_batch_mode_and_anchor` (first non-`EmptySequence` entry iff non-`NucleotideLike`
+    /// and clade-valid against the centroid), returning its raw residues and hoisted
+    /// [`ParentCentroidProjection`] (`INV-3`).
+    #[must_use]
+    pub fn resolve_auto_batch_parent_with_raw(
+        &self,
+        construct_seqs: &[String],
+        min_aligned_cols: u16,
+    ) -> Option<(Vec<Residue>, ParentCentroidProjection)> {
+        let c_len = self.centroid_residues.len();
+        if c_len == 0 {
+            return None;
+        }
+        let mut res = Vec::new();
+        for (idx, raw_entry) in construct_seqs.iter().enumerate() {
+            if parse_labeled_construct_sequence_tolerant_into(raw_entry, idx, &mut res).is_err() {
+                continue;
+            }
+            if res.is_empty() {
+                continue;
+            }
+            if crate::biophysics::evaluate_nucleotide_like_sequence(&res).is_some() {
+                return None;
+            }
+            let stripped =
+                strip_non_homologous_terminal_cassette_detailed(&res, &self.centroid_residues);
+            let proj = ParentCentroidProjection::build(stripped.slice, &self.centroid_residues)?;
+            let aligned_cols = proj.parent_pairs().len();
+            if aligned_cols < usize::from(min_aligned_cols) {
+                return None;
+            }
+            let exact = proj
+                .parent_pairs()
+                .iter()
+                .filter(|&&(p, c)| {
+                    stripped
+                        .slice
+                        .get(usize::from(p))
+                        .zip(self.centroid_residues.get(usize::from(c)))
+                        .is_some_and(|(a, b)| a == b)
+                })
+                .count();
+            if pct_id_from_counts(exact, aligned_cols) < MIN_BATCH_CLADE_HOMOLOGY_PCT {
+                return None;
+            }
+            return Some((res, proj));
+        }
+        None
+    }
+
+    fn resolve_auto_batch_parent_projection(
+        &self,
+        construct_seqs: &[String],
+        min_aligned_cols: u16,
+    ) -> Option<ParentCentroidProjection> {
+        self.resolve_auto_batch_parent_with_raw(construct_seqs, min_aligned_cols)
+            .map(|(_, proj)| proj)
+    }
+
     fn resolve_batch_parent_and_envelope<'a>(
         &self,
         opts: BatchEvalOptions<'a>,
@@ -2945,6 +3361,7 @@ impl HoistedClusterEpistasisTable {
             BatchParentPolicy::Auto => {
                 return ResolvedBatchParent {
                     validated_parent: None,
+                    parent_projection: None,
                     parent_raw_residues: None,
                     parent_stripped: None,
                     effective_policy: BatchParentPolicy::Auto,
@@ -2982,6 +3399,9 @@ impl HoistedClusterEpistasisTable {
                 deletion_policy,
                 initiator_norm,
                 parent_cache: None,
+                parent_projection: None,
+                projection_mode: ParentMediatedProjectionMode::ContextualOrAuto,
+                min_aligned_cols: min_aligned_cols_global,
                 parent_at_col: None,
                 indel_3d_context: opts.indel_3d_context,
                 use_self_as_parent_ref: true,
@@ -2996,15 +3416,21 @@ impl HoistedClusterEpistasisTable {
             // truncation decoys cannot evade Global Durbin deletion penalties, and fall back to Auto.
             return ResolvedBatchParent {
                 validated_parent: None,
+                parent_projection: None,
                 parent_raw_residues: None,
                 parent_stripped: None,
                 effective_policy: BatchParentPolicy::Auto,
                 effective_env: None,
             };
         }
-        let (raw_indep, raw_epistatic) = match opts.mpnn_context {
+        let parent_projection = ParentCentroidProjection::from_pairs_or_one_to_one(
+            stripped.slice,
+            self.centroid_residues.len(),
+            &scratch.pairs_buf,
+        );
+        let (raw_indep, raw_epistatic, mpnn_raw_nats) = match opts.mpnn_context {
             Some(mpnn) => {
-                let (ai, ae, _) =
+                let (ai, ae, nats) =
                     self.adjust_batch_scores_with_mpnn_hoisted(BatchMpnnAdjustInput {
                         at_col: &at_col,
                         parent_at_col: Some(&at_col),
@@ -3013,16 +3439,18 @@ impl HoistedClusterEpistasisTable {
                         mpnn,
                         hoisted_coeffs: hoisted_mpnn_coeffs,
                     });
-                (ai, ae)
+                (ai, ae, nats.is_finite().then_some(nats))
             }
-            None => (scan.delta_e_indep, scan.delta_e_epistatic),
+            None => (scan.delta_e_indep, scan.delta_e_epistatic, None),
         };
         ResolvedBatchParent {
             validated_parent: Some(EvaluatedBatchParent {
                 at_col,
                 raw_indep,
                 raw_epistatic,
+                mpnn_raw_nats,
             }),
+            parent_projection,
             parent_raw_residues: Some(parent_residues),
             parent_stripped: Some(stripped),
             effective_policy: opts.parent_policy,
@@ -3057,6 +3485,7 @@ impl HoistedClusterEpistasisTable {
         let mut epi_site_adjust = 0.0_f32;
         let mut sum_all_site_epi = 0.0_f32;
         let mut mpnn_raw_nats = 0.0_f32;
+        let mut mpnn_poisoned = false;
         let mut total_sub_sites = 0usize;
         let mut mapped_sub_sites = 0usize;
         let mut sum_mapped_w_base = 0.0_f32;
@@ -3091,7 +3520,11 @@ impl HoistedClusterEpistasisTable {
                 && let Some(row) = inp.mpnn.ddg_log_odds.get(atom_idx)
             {
                 let ddg = row[alt_idx];
-                if !ddg.is_finite() || (!is_canonical_sub && !is_ref_sub && ddg == 0.0) {
+                if !ddg.is_finite() {
+                    mpnn_poisoned = true;
+                    continue;
+                }
+                if !is_canonical_sub && !is_ref_sub && ddg == 0.0 {
                     continue;
                 }
                 let base = if let Some(b) = inp
@@ -3139,7 +3572,11 @@ impl HoistedClusterEpistasisTable {
         (
             inp.raw_indep + indep_adjust,
             inp.raw_epistatic + epi_site_adjust + pairwise_adjust,
-            mpnn_raw_nats,
+            if mpnn_poisoned {
+                f32::NAN
+            } else {
+                mpnn_raw_nats
+            },
         )
     }
 
@@ -3190,6 +3627,9 @@ impl HoistedClusterEpistasisTable {
                 deletion_policy: ctx.deletion_policy,
                 initiator_norm,
                 parent_cache: ctx.parent_gotoh_cache,
+                parent_projection: ctx.parent_projection,
+                projection_mode: ctx.projection_mode,
+                min_aligned_cols: ctx.min_aligned_cols,
                 parent_at_col: ctx.validated_parent.map(|p| p.at_col.as_slice()),
                 indel_3d_context: ctx.indel_3d_context,
                 use_self_as_parent_ref: false,
@@ -3224,7 +3664,7 @@ impl HoistedClusterEpistasisTable {
                 mpnn,
                 hoisted_coeffs: ctx.hoisted_mpnn_coeffs,
             });
-            (ai, ae, Some(nats))
+            (ai, ae, nats.is_finite().then_some(nats))
         } else {
             (scan.delta_e_indep, scan.delta_e_epistatic, None)
         };
@@ -3489,38 +3929,42 @@ impl HoistedClusterEpistasisTable {
         }
     }
 
-    fn scan_construct_mutations_into_scratch(
+    fn exact_identity_scan(c_len: usize) -> MutatedSitesScan {
+        let exact_len = u16::try_from(c_len).unwrap_or(u16::MAX);
+        MutatedSitesScan {
+            sites: Vec::new(),
+            total_mutated_positions: 0,
+            internal_indel_positions: 0,
+            aligned_positions: exact_len,
+            exact_matches: exact_len,
+            delta_e_indep: 0.0,
+            delta_e_epistatic: 0.0,
+            ultraconserved_violations: 0,
+            worst_single: None,
+            worst_indel: None,
+        }
+    }
+
+    /// Populates `scratch.pairs_buf` via direct `construct <-> centroid` alignment, returning
+    /// `Some(scan)` when the 1:1 fast-path short-circuits pair materialization.
+    fn project_direct_to_centroid_into_scratch(
         &self,
         construct_residues: &[Residue],
         params: ScratchMutationScanParams<'_>,
         scratch: &mut BatchEvalScratch,
-    ) -> MutatedSitesScan {
+    ) -> Option<MutatedSitesScan> {
         let c_len = self.centroid_residues.len();
-        // Preserve FrameProjection::build's exact pre-Gotoh cascade (ExactIdentity including
-        // Residue::X centroids -> UngappedSubstitutions -> UniqueSubstring -> Gotoh DP).
         match classify_pre_gotoh_projection(construct_residues, &self.centroid_residues) {
             Some(PreGotohProjectionKind::ExactIdentity) => {
                 Self::fill_one_to_one_at_col(construct_residues, c_len, &mut scratch.at_col_buf);
-                let exact_len = u16::try_from(c_len).unwrap_or(u16::MAX);
-                return MutatedSitesScan {
-                    sites: Vec::new(),
-                    total_mutated_positions: 0,
-                    internal_indel_positions: 0,
-                    aligned_positions: exact_len,
-                    exact_matches: exact_len,
-                    delta_e_indep: 0.0,
-                    delta_e_epistatic: 0.0,
-                    ultraconserved_violations: 0,
-                    worst_single: None,
-                    worst_indel: None,
-                };
+                Some(Self::exact_identity_scan(c_len))
             }
             Some(PreGotohProjectionKind::UngappedSubstitutions) => {
                 Self::fill_one_to_one_at_col(construct_residues, c_len, &mut scratch.at_col_buf);
-                return self.scan_one_to_one_substitutions(
+                Some(self.scan_one_to_one_substitutions(
                     construct_residues,
                     params.construct_offset_0based,
-                );
+                ))
             }
             Some(PreGotohProjectionKind::UniqueSubstring {
                 src_start,
@@ -3537,6 +3981,7 @@ impl HoistedClusterEpistasisTable {
                         scratch.pairs_buf.push((q_u16, c_u16));
                     }
                 }
+                None
             }
             None => {
                 align_query_to_centroid_pairs_into(
@@ -3546,7 +3991,56 @@ impl HoistedClusterEpistasisTable {
                     &mut scratch.aligner,
                     &mut scratch.pairs_buf,
                 );
+                None
             }
+        }
+    }
+
+    fn scan_construct_mutations_into_scratch(
+        &self,
+        construct_residues: &[Residue],
+        params: ScratchMutationScanParams<'_>,
+        scratch: &mut BatchEvalScratch,
+    ) -> MutatedSitesScan {
+        let c_len = self.centroid_residues.len();
+        let mut projected_via_parent = false;
+        if let Some(parent_proj) = params.parent_projection {
+            match project_candidate_via_parent_to_centroid_pairs_into(
+                ParentMediatedProjectionRequest {
+                    cand_slice: construct_residues,
+                    parent: parent_proj,
+                    mode: params.projection_mode,
+                    min_aligned_cols: params.min_aligned_cols,
+                },
+                &mut scratch.aligner,
+                &mut scratch.cand_parent_pairs_buf,
+                &mut scratch.pairs_buf,
+            ) {
+                ParentMediatedProjectionOutcome::ProjectedOneToOneToCentroid => {
+                    Self::fill_one_to_one_at_col(
+                        construct_residues,
+                        c_len,
+                        &mut scratch.at_col_buf,
+                    );
+                    if construct_residues == self.centroid_residues.as_slice() {
+                        return Self::exact_identity_scan(c_len);
+                    }
+                    return self.scan_one_to_one_substitutions(
+                        construct_residues,
+                        params.construct_offset_0based,
+                    );
+                }
+                ParentMediatedProjectionOutcome::ProjectedIntoPairs => {
+                    projected_via_parent = true;
+                }
+                ParentMediatedProjectionOutcome::FallbackToDirectCentroid => {}
+            }
+        }
+        if !projected_via_parent
+            && let Some(fast_scan) =
+                self.project_direct_to_centroid_into_scratch(construct_residues, params, scratch)
+        {
+            return fast_scan;
         }
 
         fill_projected_columns_and_insertions_from_pairs(
@@ -5358,7 +5852,14 @@ fn shared_and_internal_pairwise_identity_pct(a: &[Option<Residue>], b: &[Option<
     pct_id_from_counts(shared_matches, internal_union)
 }
 
-fn aligned_median_anchor(candidates: &[EvaluatedBatchCandidate]) -> Option<(f32, f32)> {
+#[derive(Copy, Clone, Debug)]
+struct BatchScoreAnchor {
+    indep: f32,
+    epistatic: f32,
+    mpnn_raw_nats: Option<f32>,
+}
+
+fn aligned_median_anchor(candidates: &[EvaluatedBatchCandidate]) -> Option<BatchScoreAnchor> {
     let mut aligned: Vec<(f32, f32, f32, u16)> = candidates
         .iter()
         .filter(|c| !c.is_unaligned_outlier)
@@ -5376,14 +5877,39 @@ fn aligned_median_anchor(candidates: &[EvaluatedBatchCandidate]) -> Option<(f32,
     }
     aligned.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.3.cmp(&b.3)));
     let mid = aligned.len() / 2;
-    if aligned.len() % 2 == 1 {
-        Some((aligned[mid].1, aligned[mid].2))
+    let (indep, epistatic) = if aligned.len() % 2 == 1 {
+        (aligned[mid].1, aligned[mid].2)
     } else {
-        Some((
+        (
             f32::midpoint(aligned[mid - 1].1, aligned[mid].1),
             f32::midpoint(aligned[mid - 1].2, aligned[mid].2),
-        ))
-    }
+        )
+    };
+    let mpnn_raw_nats = {
+        let mut nats: Option<Vec<f32>> = candidates
+            .iter()
+            .filter(|c| !c.is_unaligned_outlier)
+            .map(|c| c.mpnn_raw_nats.filter(|v| v.is_finite()))
+            .collect();
+        nats.as_mut().and_then(|vals| {
+            if vals.is_empty() {
+                return None;
+            }
+            vals.sort_by(f32::total_cmp);
+            let m = vals.len() / 2;
+            let med = if vals.len() % 2 == 1 {
+                vals[m]
+            } else {
+                f32::midpoint(vals[m - 1], vals[m])
+            };
+            med.is_finite().then_some(med)
+        })
+    };
+    Some(BatchScoreAnchor {
+        indep,
+        epistatic,
+        mpnn_raw_nats,
+    })
 }
 
 fn count_parent_relative_mutated_sites(
@@ -5412,7 +5938,7 @@ fn count_parent_relative_mutated_sites(
 
 struct ResolvedBatchAnchor {
     ranking_mode: BatchRankingMode,
-    anchor: Option<(f32, f32)>,
+    anchor: Option<BatchScoreAnchor>,
     parent_at_col: Option<Vec<Option<Residue>>>,
 }
 
@@ -5429,7 +5955,11 @@ fn resolve_batch_mode_and_anchor(
         return match (policy, validated_parent) {
             (BatchParentPolicy::ForcedVariantParent(_), Some(parent)) => ResolvedBatchAnchor {
                 ranking_mode: BatchRankingMode::ParentAnchored,
-                anchor: Some((parent.raw_indep, parent.raw_epistatic)),
+                anchor: Some(BatchScoreAnchor {
+                    indep: parent.raw_indep,
+                    epistatic: parent.raw_epistatic,
+                    mpnn_raw_nats: parent.mpnn_raw_nats,
+                }),
                 parent_at_col: Some(parent.at_col.clone()),
             },
             _ => ResolvedBatchAnchor {
@@ -5443,7 +5973,11 @@ fn resolve_batch_mode_and_anchor(
     match (policy, validated_parent) {
         (BatchParentPolicy::ForcedVariantParent(_), Some(parent)) => ResolvedBatchAnchor {
             ranking_mode: BatchRankingMode::ParentAnchored,
-            anchor: Some((parent.raw_indep, parent.raw_epistatic)),
+            anchor: Some(BatchScoreAnchor {
+                indep: parent.raw_indep,
+                epistatic: parent.raw_epistatic,
+                mpnn_raw_nats: parent.mpnn_raw_nats,
+            }),
             parent_at_col: Some(parent.at_col.clone()),
         },
         (BatchParentPolicy::ContextualParent(_), Some(parent)) => {
@@ -5457,7 +5991,11 @@ fn resolve_batch_mode_and_anchor(
             if all_near_parent {
                 ResolvedBatchAnchor {
                     ranking_mode: BatchRankingMode::ParentAnchored,
-                    anchor: Some((parent.raw_indep, parent.raw_epistatic)),
+                    anchor: Some(BatchScoreAnchor {
+                        indep: parent.raw_indep,
+                        epistatic: parent.raw_epistatic,
+                        mpnn_raw_nats: parent.mpnn_raw_nats,
+                    }),
                     parent_at_col: Some(parent.at_col.clone()),
                 }
             } else {
@@ -5485,7 +6023,11 @@ fn resolve_batch_mode_and_anchor(
                 if all_near_first {
                     return ResolvedBatchAnchor {
                         ranking_mode: BatchRankingMode::ParentAnchored,
-                        anchor: Some((first.raw_indep, first.raw_epistatic)),
+                        anchor: Some(BatchScoreAnchor {
+                            indep: first.raw_indep,
+                            epistatic: first.raw_epistatic,
+                            mpnn_raw_nats: first.mpnn_raw_nats,
+                        }),
                         parent_at_col: Some(first.at_col.clone()),
                     };
                 }
@@ -5499,53 +6041,97 @@ fn resolve_batch_mode_and_anchor(
     }
 }
 
-#[inline]
-fn compute_anchored_delta_scores(
+#[derive(Copy, Clone)]
+struct AnchoredDeltaScoreInput {
     outlier_class: BatchOutlierClass,
     raw_indep: f32,
     raw_epistatic: f32,
+    cand_mpnn_raw_nats: Option<f32>,
     ranking_mode: BatchRankingMode,
-    anchor: Option<(f32, f32)>,
-    positive_outlier_anchor: Option<(f32, f32)>,
-) -> (f32, f32, Option<MutationalEffectClass>) {
-    if outlier_class.is_degenerate_zero_score() {
-        (0.0, 0.0, None)
-    } else if outlier_class.is_outlier() {
-        let (ai, ae) = positive_outlier_anchor.unwrap_or((0.0, 0.0));
-        (raw_indep - ai, raw_epistatic - ae, None)
+    anchor: Option<BatchScoreAnchor>,
+    positive_outlier_anchor: Option<BatchScoreAnchor>,
+}
+
+#[derive(Copy, Clone)]
+struct AnchoredDeltaScoreOutput {
+    indep: f32,
+    epistatic: f32,
+    effect_class: Option<MutationalEffectClass>,
+    mpnn_3d_delta_e: Option<f32>,
+}
+
+#[inline]
+fn subtract_finite_mpnn_nats(cand_nats: Option<f32>, anchor_nats: Option<f32>) -> Option<f32> {
+    let raw = cand_nats.filter(|v| v.is_finite())?;
+    let anc = anchor_nats.filter(|v| v.is_finite())?;
+    let diff = raw - anc;
+    if !diff.is_finite() {
+        return None;
+    }
+    Some(if diff == 0.0 { 0.0 } else { diff })
+}
+
+#[inline]
+fn compute_anchored_delta_scores(inp: AnchoredDeltaScoreInput) -> AnchoredDeltaScoreOutput {
+    if inp.outlier_class.is_degenerate_zero_score() {
+        AnchoredDeltaScoreOutput {
+            indep: 0.0,
+            epistatic: 0.0,
+            effect_class: None,
+            mpnn_3d_delta_e: None,
+        }
+    } else if inp.outlier_class.is_outlier() {
+        let (ai, ae) = inp
+            .positive_outlier_anchor
+            .map_or((0.0, 0.0), |a| (a.indep, a.epistatic));
+        AnchoredDeltaScoreOutput {
+            indep: inp.raw_indep - ai,
+            epistatic: inp.raw_epistatic - ae,
+            effect_class: None,
+            mpnn_3d_delta_e: None,
+        }
     } else {
-        let (ai, ae) = anchor.unwrap_or((0.0, 0.0));
-        let indep = raw_indep - ai;
-        let epi = raw_epistatic - ae;
-        let total = indep + epi;
-        let cls = match ranking_mode {
+        let (ai, ae, anchor_mpnn) = inp.anchor.map_or((0.0, 0.0, None), |a| {
+            (a.indep, a.epistatic, a.mpnn_raw_nats)
+        });
+        let indep = inp.raw_indep - ai;
+        let epistatic = inp.raw_epistatic - ae;
+        let total = indep + epistatic;
+        let effect_class = match inp.ranking_mode {
             BatchRankingMode::ParentAnchored => Some(MutationalEffectClass::from_delta_e(total)),
             BatchRankingMode::DivergentOrtholog => None,
         };
-        (indep, epi, cls)
+        let mpnn_3d_delta_e = subtract_finite_mpnn_nats(inp.cand_mpnn_raw_nats, anchor_mpnn);
+        AnchoredDeltaScoreOutput {
+            indep,
+            epistatic,
+            effect_class,
+            mpnn_3d_delta_e,
+        }
     }
 }
 
 fn build_ranked_batch_entries(
     candidates: Vec<EvaluatedBatchCandidate>,
     ranking_mode: BatchRankingMode,
-    anchor: Option<(f32, f32)>,
+    anchor: Option<BatchScoreAnchor>,
     parent_at_col: Option<&[Option<Residue>]>,
     batch_fitness_source: FitnessSource,
 ) -> Vec<(BatchOutlierClass, ConstructBatchRankEntry)> {
-    let positive_outlier_anchor = anchor.filter(|&(ai, ae)| ai + ae > 0.0);
+    let positive_outlier_anchor = anchor.filter(|a| a.indep + a.epistatic > 0.0);
     candidates
         .into_iter()
         .map(|cand| {
-            let (delta_log_odds, epistatic_penalty, effect_class) = compute_anchored_delta_scores(
-                cand.outlier_class,
-                cand.raw_indep,
-                cand.raw_epistatic,
+            let anchored = compute_anchored_delta_scores(AnchoredDeltaScoreInput {
+                outlier_class: cand.outlier_class,
+                raw_indep: cand.raw_indep,
+                raw_epistatic: cand.raw_epistatic,
+                cand_mpnn_raw_nats: cand.mpnn_raw_nats,
                 ranking_mode,
                 anchor,
                 positive_outlier_anchor,
-            );
-            let composite_score = delta_log_odds + epistatic_penalty;
+            });
+            let composite_score = anchored.indep + anchored.epistatic;
             let mutated_sites = if !cand.is_unaligned_outlier
                 && ranking_mode == BatchRankingMode::ParentAnchored
                 && let Some(p_cols) = parent_at_col
@@ -5563,14 +6149,14 @@ fn build_ranked_batch_entries(
                     construct_label: cand.construct_label,
                     mutated_sites,
                     composite_score,
-                    delta_log_odds,
-                    epistatic_penalty,
+                    delta_log_odds: anchored.indep,
+                    epistatic_penalty: anchored.epistatic,
                     ultraconserved_violations: cand.ultraconserved_violations,
-                    effect_class,
+                    effect_class: anchored.effect_class,
                     is_unaligned_outlier: cand.is_unaligned_outlier,
                     ranking_mode,
                     top_defect: cand.top_defect,
-                    mpnn_3d_delta_e: cand.mpnn_raw_nats,
+                    mpnn_3d_delta_e: anchored.mpnn_3d_delta_e,
                     fitness_source,
                 },
             )

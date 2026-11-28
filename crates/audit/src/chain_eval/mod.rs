@@ -34,17 +34,18 @@ pub(super) use self::diagnostics_view::{
 #[cfg(test)]
 pub(super) use self::domain_cover::MultiDomainFitnessAccumulator;
 #[cfg(test)]
+pub(crate) use self::domain_cover::collect_unscored_out_of_domain_positions;
+#[cfg(test)]
 pub(crate) use self::domain_cover::{
     AlignedQueryBlock, CachedDomainTableEntry, DomainScopedFitnessGuards, DomainTableCacheRequest,
     FitnessScopeCandidate, InitiatorMet1Exemption, MultiDomainFitnessInput, SegmentPass2PolicyCtx,
     aligned_intervals_from_cols, aligned_intervals_from_cols_with_map,
-    build_multidomain_fitness_outcome, collect_unscored_out_of_domain_positions,
-    compute_aligned_span_and_unaudited_segments, compute_domain_cover_windows,
-    compute_mature_scored_span_and_count, detect_synthetic_initiator_m1_vs_ref,
-    find_uncovered_domain_segments, initial_primary_pool_pass2_policy,
-    is_segment_non_globular_idr_or_sp_overhang, pre_reduce_multidomain_cluster_plans,
-    resolve_fitness_scope, resolve_segment_pool_pass2_policy, select_non_overlapping_domain_cover,
-    strip_micro_islands_fixed_point,
+    build_multidomain_fitness_outcome, compute_aligned_span_and_unaudited_segments,
+    compute_domain_cover_windows, compute_mature_scored_span_and_count,
+    detect_synthetic_initiator_m1_vs_ref, find_uncovered_domain_segments,
+    initial_primary_pool_pass2_policy, is_segment_non_globular_idr_or_sp_overhang,
+    pre_reduce_multidomain_cluster_plans, resolve_fitness_scope, resolve_segment_pool_pass2_policy,
+    select_non_overlapping_domain_cover, strip_micro_islands_fixed_point,
 };
 pub(crate) use self::domain_cover::{
     CachedDomainEvoEntry, DomainCoverSegment, compute_domain_cover_topologies,
@@ -3826,6 +3827,44 @@ fn append_dms_window_abstention_diagnostics(
         }
         .with_remediation(
             "Shift scan_mutagenesis_span onto the aligned mature domain core (see cleavage_profile.mature_span or domains[]).",
+        );
+        out.push(diag);
+    } else if dms.top_single_mutants.is_empty() {
+        let msg = if dms.locked_columns_count > 0 && dms.mutable_columns_count == 0 {
+            format!(
+                "Windowed in-silico DMS ({}..={}) evaluated 0 single mutants: all {} aligned column(s) in the requested window are locked/ultraconserved or cofactor-protected ({}/{} locked).",
+                span.start_1based(),
+                span.end_1based(),
+                dms.window_cols,
+                dms.locked_columns_count,
+                dms.window_cols
+            )
+        } else {
+            format!(
+                "Windowed in-silico DMS ({}..={}) evaluated 0 scoreable single mutants across {} aligned window column(s).",
+                span.start_1based(),
+                span.end_1based(),
+                dms.window_cols
+            )
+        };
+        let diag = match primary_chain {
+            Some(ch) => ConstructDiagnosticItemDto::for_chain(
+                ch,
+                ConstructDiagnosticSeverity::Skipped,
+                cat,
+                Some(span),
+                AuditDiagnosticCode::DmsSkipped,
+                msg,
+            ),
+            None => ConstructDiagnosticItemDto::for_complex(
+                ConstructDiagnosticSeverity::Skipped,
+                cat,
+                AuditDiagnosticCode::DmsSkipped,
+                msg,
+            ),
+        }
+        .with_remediation(
+            "Widen or shift scan_mutagenesis_span to include mutable (non-ultraconserved, non-cofactor-locked) positions.",
         );
         out.push(diag);
     } else if include_epistasis && dms.evaluated_double_mutants == 0 {

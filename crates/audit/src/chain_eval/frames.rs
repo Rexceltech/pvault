@@ -982,20 +982,30 @@ impl CargoToExpressedFrame {
     }
 
     fn rebase_fitness_outcome(self, fitness: &mut super::outcomes::FitnessEvalOutcome) {
-        if let super::outcomes::FitnessEvalOutcome::Scored {
-            ref mut summary, ..
-        } = *fitness
-        {
-            if let Some(pvault_core::epistasis::FitnessScope::DomainScoped {
-                ref mut scored_span,
+        match *fitness {
+            super::outcomes::FitnessEvalOutcome::Scored {
+                ref mut summary, ..
+            } => {
+                if let Some(pvault_core::epistasis::FitnessScope::DomainScoped {
+                    ref mut scored_span,
+                    ..
+                }) = summary.fitness_scope
+                {
+                    *scored_span = self.shift_span(*scored_span);
+                }
+                for pos in &mut summary.unscored_out_of_domain_positions {
+                    *pos = self.shift_pos(*pos);
+                }
+            }
+            super::outcomes::FitnessEvalOutcome::AbstainedParentMutationsOutsideDomain {
+                ref mut unscored_positions,
                 ..
-            }) = summary.fitness_scope
-            {
-                *scored_span = self.shift_span(*scored_span);
+            } => {
+                for pos in unscored_positions {
+                    *pos = self.shift_pos(*pos);
+                }
             }
-            for pos in &mut summary.unscored_out_of_domain_positions {
-                *pos = self.shift_pos(*pos);
-            }
+            _ => {}
         }
     }
 

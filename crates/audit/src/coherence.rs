@@ -164,6 +164,16 @@ pub enum CoherenceViolationKind {
     /// back to `mature_span` or `1..=seq_len`), indicating pre-cleavage affinity tag or protease
     /// scar leakage (`DDDDK`, `IEGR`, `TEV`, `HRV-3C`, `Thrombin`, `SUMO`).
     ViolationOutsideTargetCore = 34,
+    /// `COH-FITNESS-UNSCORED-ZERO-1` (`INV-1`): `construct_fitness` reported non-empty
+    /// `unscored_out_of_domain_positions` while either `mutated_positions == 0` or every reported
+    /// mutation lay in `unscored_out_of_domain_positions` with `|delta_e_total| <= 1e-5` and a
+    /// non-abstained `nearly_neutral` / `None` verdict instead of delegating to 3D `Mpnn3dOnly` or
+    /// abstaining with `PARENT_MUTATIONS_OUTSIDE_SCORED_DOMAIN`.
+    AllParentMutationsUnscoredZeroDeltaE = 35,
+    /// `COH-BATCH-WT-MPNN-ZERO-2` (`INV-2`): `batch_leaderboard` emitted a non-outlier
+    /// `BatchRankingMode::ParentAnchored` entry with `mutated_sites == 0` (exact WT match) whose
+    /// `mpnn_3d_delta_e` was non-finite or exceeded `1e-4` in magnitude (unanchored raw nats leak).
+    BatchWtMpnnNotZero = 36,
 }
 
 const _: () = assert!(core::mem::size_of::<CoherenceViolationKind>() == 1);
@@ -189,16 +199,16 @@ impl CoherenceViolation {
     }
 }
 
-/// Audits `report` against all 34 cross-diagnostic coherence invariants in a pure, zero-I/O pass.
+/// Audits `report` against all 36 cross-diagnostic coherence invariants in a pure, zero-I/O pass.
 #[must_use]
 pub fn check_report_coherence(report: &ConstructAuditReportDto) -> Vec<CoherenceViolation> {
     check_report_coherence_for_pin(report, crate::ClusterPin::None)
 }
 
-/// Audits `report` against all 34 cross-diagnostic coherence invariants honoring explicit user
+/// Audits `report` against all 36 cross-diagnostic coherence invariants honoring explicit user
 /// `--cluster-id`/`--family` pin provenance (`INV-SEAM-COH-HOOK-1`, `INV-SEAM-PIN-2`): exempts
 /// Rule 27 (`SolvedPdbTemplateDrift`) strictly when `cluster_pin.is_user_explicit()` on a monomer,
-/// while enforcing all 34 rules unconditionally on `ClusterPin::None` and
+/// while enforcing all 36 rules unconditionally on `ClusterPin::None` and
 /// `ClusterPin::AutoSeededForSuite(_)`.
 #[must_use]
 pub fn check_report_coherence_for_pin(
@@ -240,6 +250,8 @@ pub fn check_report_coherence_for_pin(
     check_cys_scrubbed_mutates_protected_hinge_cys(report, &mut violations);
     check_missing_met_sumo_n_degron_contradiction(report, &mut violations);
     check_violations_within_target_core(report, &mut violations);
+    check_all_parent_mutations_unscored_zero_delta_e(report, &mut violations);
+    check_batch_wt_mpnn_not_zero(report, &mut violations);
     violations
 }
 
@@ -3121,6 +3133,81 @@ fn check_violations_within_target_core(
                     ),
                 ));
             }
+        }
+    }
+}
+
+/// Rule 35 (`COH-FITNESS-UNSCORED-ZERO-1`, `INV-1`): Rejects any chain reporting non-empty
+/// `unscored_out_of_domain_positions` while either `mutated_positions == 0` or every reported
+/// mutation lies in `unscored_out_of_domain_positions` with `|delta_e_total| <= 1e-5` and a
+/// non-abstained `NearlyNeutral` / `None` verdict.
+fn check_all_parent_mutations_unscored_zero_delta_e(
+    report: &ConstructAuditReportDto,
+    out: &mut Vec<CoherenceViolation>,
+) {
+    for chain in &report.chains {
+        if chain.identical_to_chain_id.is_some() {
+            continue;
+        }
+        let Some(fit) = chain.construct_fitness.as_ref() else {
+            continue;
+        };
+        if fit.unscored_out_of_domain_positions.is_empty() {
+            continue;
+        }
+        let zero_scored_zero_delta = fit.mutated_positions == 0
+            || (fit.unscored_out_of_domain_positions.len() >= usize::from(fit.mutated_positions)
+                && fit.delta_e_total.is_finite()
+                && fit.delta_e_total.abs() <= 1e-5
+                && matches!(
+                    fit.effect_class,
+                    Some(pvault_core::epistasis::MutationalEffectClass::NearlyNeutral) | None
+                ));
+        if zero_scored_zero_delta {
+            out.push(CoherenceViolation::new(
+                CoherenceViolationKind::AllParentMutationsUnscoredZeroDeltaE,
+                Some(chain.chain_id),
+                format!(
+                    "Chain #{} reported non-abstained construct_fitness (mutated_positions={}, delta_e_total={:.4}, effect_class={:?}) despite all {} mutation(s) falling in unscored_out_of_domain_positions",
+                    chain.chain_id,
+                    fit.mutated_positions,
+                    fit.delta_e_total,
+                    fit.effect_class,
+                    fit.unscored_out_of_domain_positions.len()
+                ),
+            ));
+        }
+    }
+}
+
+/// Rule 36 (`COH-BATCH-WT-MPNN-ZERO-2`, `INV-2`): In `BatchRankingMode::ParentAnchored`, every
+/// aligned candidate with `mutated_sites == 0` (exact WT match) reporting `Some(mpnn_3d_delta_e)`
+/// must satisfy `mpnn_3d_delta_e.is_finite() && mpnn_3d_delta_e.abs() <= 1e-4`.
+fn check_batch_wt_mpnn_not_zero(
+    report: &ConstructAuditReportDto,
+    out: &mut Vec<CoherenceViolation>,
+) {
+    let Some(entries) = report.batch_leaderboard.as_deref() else {
+        return;
+    };
+    for entry in entries {
+        if entry.is_unaligned_outlier
+            || entry.ranking_mode != pvault_core::epistasis::BatchRankingMode::ParentAnchored
+            || entry.mutated_sites != 0
+        {
+            continue;
+        }
+        if let Some(mpnn_val) = entry.mpnn_3d_delta_e
+            && (!mpnn_val.is_finite() || mpnn_val.abs() > 1e-4)
+        {
+            out.push(CoherenceViolation::new(
+                CoherenceViolationKind::BatchWtMpnnNotZero,
+                None,
+                format!(
+                    "ParentAnchored batch entry '{}' (idx={}, mutated_sites=0) reported unanchored mpnn_3d_delta_e={mpnn_val} (|val| > 1e-4)",
+                    entry.construct_label, entry.construct_idx
+                ),
+            ));
         }
     }
 }

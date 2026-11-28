@@ -1091,36 +1091,69 @@ fn has_well_covered_annotated_domain_multidomain(
         })
 }
 
-/// Computes sorted, deduplicated 1-based eval-frame residue positions where `mature` differs from
-/// `parent_residues` strictly outside `scored_span`, capped at `MAX_UNSCORED_OUT_OF_DOMAIN_POSITIONS`
-/// (`INV-PR4-FITNESS-SCOPE-1`).
-pub(crate) fn collect_unscored_out_of_domain_positions(
-    mature: TargetCoreView<'_>,
-    parent_residues: &[Residue],
-    scored_span: ConstructSpan1,
-) -> Vec<ConstructPos1> {
-    let mat_s0 = mature.bounds_0based().0;
-    collect_unscored_out_of_domain_positions_raw(
-        mature.residues(),
-        mat_s0,
-        parent_residues,
-        scored_span,
-    )
+/// Single-pass partition of query-vs-parent mutations (substitutions and internal indels)
+/// relative to an actual aligned `scored_span` (`INV-1`).
+#[derive(Clone, Debug, Default)]
+pub(super) struct ParentDomainMutationPartition {
+    pub(super) unscored_positions: Vec<ConstructPos1>,
+    pub(super) in_domain_mutations: u16,
+    pub(super) total_unscored_mutations: u16,
 }
 
-pub(super) fn collect_unscored_out_of_domain_positions_raw(
+/// Closed outcome of unifying parent-domain mutation coverage across Mode-1 (`domain_cover.rs`)
+/// and Mode-2 (`mpnn.rs`) (`INV-1`).
+#[derive(Clone, Debug)]
+pub(super) enum ParentDomainMutationScope {
+    Scored {
+        effective_scope: FitnessScope,
+        unscored_positions: Vec<ConstructPos1>,
+        min_total_mutated_positions: u16,
+    },
+    AllMutationsOutsideScoredDomain {
+        unscored_positions: Vec<ConstructPos1>,
+    },
+}
+
+/// Cohesive inputs for [`finalize_parent_domain_mutation_scope`].
+pub(super) struct ParentDomainScopeInput<'a> {
+    pub(super) mature_residues: &'a [Residue],
+    pub(super) mature_start_offset0: usize,
+    pub(super) parent_residues: &'a [Residue],
+    pub(super) fitness_scope: FitnessScope,
+    pub(super) actual_scored_span: Option<ConstructSpan1>,
+    pub(super) scored_cols: usize,
+    pub(super) m1_exempt: InitiatorMet1Exemption,
+    pub(super) summary_mutated_positions: u16,
+    pub(super) summary_delta_e_total: f32,
+}
+
+fn push_unscored_pos(out: &mut Vec<ConstructPos1>, pos1: ConstructPos1) {
+    if out.len() < MAX_UNSCORED_OUT_OF_DOMAIN_POSITIONS {
+        out.push(pos1);
+    }
+}
+
+pub(super) fn partition_parent_mutations_by_scored_span(
     mature_res: &[Residue],
     mat_s0: usize,
     parent_residues: &[Residue],
     scored_span: ConstructSpan1,
-) -> Vec<ConstructPos1> {
+    m1_exempt: InitiatorMet1Exemption,
+) -> ParentDomainMutationPartition {
     if mature_res.is_empty() || parent_residues.is_empty() || mature_res == parent_residues {
-        return Vec::new();
+        return ParentDomainMutationPartition::default();
     }
     let sc_start = scored_span.start_1based();
     let sc_end = scored_span.end_1based();
-    let mut out = Vec::new();
-    if mature_res.len() == parent_residues.len() {
+    let proj = FrameProjection::<Construct, pvault_core::types::CentroidCol>::build(
+        mature_res,
+        parent_residues,
+    );
+    let mut unscored_positions = Vec::new();
+    let mut in_domain_mutations = 0u16;
+    let mut total_unscored_mutations = 0u16;
+
+    if mature_res.len() == parent_residues.len() && proj.is_one_to_one() {
         for (m_idx, (&q_aa, &p_aa)) in mature_res.iter().zip(parent_residues.iter()).enumerate() {
             if q_aa == p_aa || !q_aa.is_canonical() || !p_aa.is_canonical() {
                 continue;
@@ -1130,50 +1163,183 @@ pub(super) fn collect_unscored_out_of_domain_positions_raw(
             else {
                 continue;
             };
-            if pos1.get() < sc_start || pos1.get() > sc_end {
-                out.push(pos1);
-                if out.len() >= MAX_UNSCORED_OUT_OF_DOMAIN_POSITIONS {
-                    break;
-                }
+            if m1_exempt.is_exempt() && pos1.get() == 1 {
+                continue;
+            }
+            if pos1.get() >= sc_start && pos1.get() <= sc_end {
+                in_domain_mutations = in_domain_mutations.saturating_add(1);
+            } else {
+                total_unscored_mutations = total_unscored_mutations.saturating_add(1);
+                push_unscored_pos(&mut unscored_positions, pos1);
             }
         }
     } else {
-        let proj = FrameProjection::<Construct, pvault_core::types::CentroidCol>::build(
-            mature_res,
-            parent_residues,
-        );
+        let mut prev_mapped: Option<(u16, usize)> = None;
         for (m_idx, &q_aa) in mature_res.iter().enumerate() {
-            if !q_aa.is_canonical() {
-                continue;
-            }
-            let Some(p_idx) = proj
-                .project_raw_0based(m_idx)
-                .map(pvault_core::types::Pos0::as_usize)
-            else {
-                continue;
-            };
-            let Some(&p_aa) = parent_residues.get(p_idx) else {
-                continue;
-            };
-            if q_aa == p_aa || !p_aa.is_canonical() {
-                continue;
-            }
             let Some(pos1) =
                 ConstructPos1::try_from_usize(mat_s0.saturating_add(m_idx).saturating_add(1))
             else {
                 continue;
             };
-            if pos1.get() < sc_start || pos1.get() > sc_end {
-                out.push(pos1);
-                if out.len() >= MAX_UNSCORED_OUT_OF_DOMAIN_POSITIONS {
-                    break;
+            if m1_exempt.is_exempt() && pos1.get() == 1 {
+                continue;
+            }
+            let pos_raw = pos1.get();
+            let Some(p_idx) = proj
+                .project_raw_0based(m_idx)
+                .map(pvault_core::types::Pos0::as_usize)
+            else {
+                if pos_raw >= sc_start && pos_raw <= sc_end {
+                    in_domain_mutations = in_domain_mutations.saturating_add(1);
                 }
+                continue;
+            };
+            if let Some((prev_pos_raw, prev_p)) = prev_mapped
+                && p_idx > prev_p + 1
+                && prev_pos_raw <= sc_end
+                && pos_raw >= sc_start
+            {
+                let del_len = u16::try_from(p_idx - prev_p - 1).unwrap_or(u16::MAX);
+                in_domain_mutations = in_domain_mutations.saturating_add(del_len);
+            }
+            prev_mapped = Some((pos_raw, p_idx));
+            let Some(&p_aa) = parent_residues.get(p_idx) else {
+                continue;
+            };
+            if q_aa == p_aa || !q_aa.is_canonical() || !p_aa.is_canonical() {
+                continue;
+            }
+            if pos_raw >= sc_start && pos_raw <= sc_end {
+                in_domain_mutations = in_domain_mutations.saturating_add(1);
+            } else {
+                total_unscored_mutations = total_unscored_mutations.saturating_add(1);
+                push_unscored_pos(&mut unscored_positions, pos1);
             }
         }
     }
-    out.sort_unstable();
-    out.dedup();
-    out
+    unscored_positions.sort_unstable();
+    unscored_positions.dedup();
+    ParentDomainMutationPartition {
+        unscored_positions,
+        in_domain_mutations,
+        total_unscored_mutations,
+    }
+}
+
+/// Canonical unified Mode-1 / Mode-2 parent-anchored mutation finalizer (`INV-1`).
+///
+/// Evaluates query-vs-parent mutations against the actual aligned `scored_span` across both
+/// `WholeCargo` and `DomainScoped` candidate scopes, abstaining cleanly when 100% of parent
+/// mutations fall outside `scored_span` and harmonizing `FitnessScope` + `mutated_positions`
+/// when both in-domain and out-of-domain mutations coexist (satisfying Rules 23 and 35).
+pub(super) fn finalize_parent_domain_mutation_scope(
+    inp: &ParentDomainScopeInput<'_>,
+) -> ParentDomainMutationScope {
+    let span_opt = match inp.fitness_scope {
+        FitnessScope::DomainScoped { scored_span, .. } => Some(scored_span),
+        FitnessScope::WholeCargo => inp.actual_scored_span,
+    };
+    let Some(scored_span) = span_opt else {
+        return ParentDomainMutationScope::Scored {
+            effective_scope: inp.fitness_scope,
+            unscored_positions: Vec::new(),
+            min_total_mutated_positions: inp.summary_mutated_positions,
+        };
+    };
+    let part = partition_parent_mutations_by_scored_span(
+        inp.mature_residues,
+        inp.mature_start_offset0,
+        inp.parent_residues,
+        scored_span,
+        inp.m1_exempt,
+    );
+    if part.unscored_positions.is_empty() {
+        return ParentDomainMutationScope::Scored {
+            effective_scope: inp.fitness_scope,
+            unscored_positions: Vec::new(),
+            min_total_mutated_positions: inp.summary_mutated_positions,
+        };
+    }
+    let has_in_domain_signal = part.in_domain_mutations > 0
+        || (inp.summary_delta_e_total.is_finite() && inp.summary_delta_e_total.abs() > 1e-5);
+    if !has_in_domain_signal {
+        return ParentDomainMutationScope::AllMutationsOutsideScoredDomain {
+            unscored_positions: part.unscored_positions,
+        };
+    }
+    let effective_scope = match inp.fitness_scope {
+        FitnessScope::DomainScoped { .. } => inp.fitness_scope,
+        FitnessScope::WholeCargo => {
+            let cov = ((aligned_coverage_pct(inp.scored_cols, inp.mature_residues.len())
+                .clamp(0.1, 100.0))
+                * 10.0)
+                .round()
+                / 10.0;
+            FitnessScope::DomainScoped {
+                scored_span,
+                cargo_coverage_pct: cov,
+            }
+        }
+    };
+    let unscored_floor = u16::try_from(part.unscored_positions.len())
+        .unwrap_or(u16::MAX)
+        .saturating_add(1);
+    let min_total_mutated_positions = inp
+        .summary_mutated_positions
+        .max(
+            part.in_domain_mutations
+                .saturating_add(part.total_unscored_mutations),
+        )
+        .max(unscored_floor);
+    ParentDomainMutationScope::Scored {
+        effective_scope,
+        unscored_positions: part.unscored_positions,
+        min_total_mutated_positions,
+    }
+}
+
+fn apply_parent_domain_scope_to_summary(
+    summary: &mut ConstructFitnessSummary,
+    inp: &ParentDomainScopeInput<'_>,
+    anchor: &ReferenceAnchor,
+) -> Result<FitnessScope, FitnessEvalOutcome> {
+    match finalize_parent_domain_mutation_scope(inp) {
+        ParentDomainMutationScope::AllMutationsOutsideScoredDomain { unscored_positions } => {
+            Err(FitnessEvalOutcome::AbstainedParentMutationsOutsideDomain {
+                unscored_positions,
+                reference: anchor.clone(),
+            })
+        }
+        ParentDomainMutationScope::Scored {
+            effective_scope,
+            unscored_positions,
+            min_total_mutated_positions,
+        } => {
+            summary.fitness_scope = Some(effective_scope);
+            summary.unscored_out_of_domain_positions = unscored_positions;
+            summary.mutated_positions = summary.mutated_positions.max(min_total_mutated_positions);
+            Ok(effective_scope)
+        }
+    }
+}
+
+/// Computes sorted, deduplicated 1-based eval-frame residue positions where `mature` differs from
+/// `parent_residues` strictly outside `scored_span`, capped at `MAX_UNSCORED_OUT_OF_DOMAIN_POSITIONS`
+/// (`INV-PR4-FITNESS-SCOPE-1`).
+#[cfg(test)]
+pub(crate) fn collect_unscored_out_of_domain_positions(
+    mature: TargetCoreView<'_>,
+    parent_residues: &[Residue],
+    scored_span: ConstructSpan1,
+) -> Vec<ConstructPos1> {
+    partition_parent_mutations_by_scored_span(
+        mature.residues(),
+        mature.bounds_0based().0,
+        parent_residues,
+        scored_span,
+        InitiatorMet1Exemption::None,
+    )
+    .unscored_positions
 }
 
 /// Minimum solid-block length (`15 aa`) below which isolated SW micro-islands flanked by large
@@ -2112,18 +2278,32 @@ fn build_multidomain_explicit_parent_fitness_outcome(
     let mut summary = inp.acc_fitness.summary.clone();
     summary.reference_accession = Some(parent.label.clone());
     summary.reference_pct_id = (parent_pct_id * 10.0).round() / 10.0;
-    summary.fitness_scope = Some(fitness_scope);
-    summary.unscored_out_of_domain_positions = match (fitness_scope, inp.mature_view) {
-        (FitnessScope::DomainScoped { scored_span, .. }, Some(mature)) => {
-            let mut unscored =
-                collect_unscored_out_of_domain_positions(mature, &parent.residues, scored_span);
-            if inp.parent_m1_exempt {
-                unscored.retain(|p| p.get() != 1);
-            }
-            unscored
+    if let Some(mature) = inp.mature_view {
+        let m1_exempt = if inp.parent_m1_exempt {
+            InitiatorMet1Exemption::ExemptLeadingMet1
+        } else {
+            InitiatorMet1Exemption::None
+        };
+        let scope_inp = ParentDomainScopeInput {
+            mature_residues: mature.residues(),
+            mature_start_offset0: mature.bounds_0based().0,
+            parent_residues: &parent.residues,
+            fitness_scope,
+            actual_scored_span: inp.parent_scored_span,
+            scored_cols: inp.parent_scored_cols,
+            m1_exempt,
+            summary_mutated_positions: summary.mutated_positions,
+            summary_delta_e_total: summary.delta_e_total,
+        };
+        if let Err(abstained) =
+            apply_parent_domain_scope_to_summary(&mut summary, &scope_inp, &anchor)
+        {
+            return abstained;
         }
-        _ => Vec::new(),
-    };
+    } else {
+        summary.fitness_scope = Some(fitness_scope);
+        summary.unscored_out_of_domain_positions.clear();
+    }
     apply_explicit_parent_fitness_lockstep(&mut summary, inp.unanchored_guard);
     let aligned_u16 = u16::try_from(inp.parent_scored_cols).unwrap_or(u16::MAX);
     FitnessEvalOutcome::scored_with_aligned_cols(summary, anchor, aligned_u16)
@@ -2538,23 +2718,26 @@ fn needs_3d_indel_context(
     parent.is_some_and(|p| !is_ungapped_1to1(p))
 }
 
-fn collect_scoped_unscored_positions(
-    fitness_scope: FitnessScope,
-    mature: TargetCoreView<'_>,
-    parent_residues: &[Residue],
-    m1_exempt: InitiatorMet1Exemption,
-) -> Vec<ConstructPos1> {
-    match fitness_scope {
-        FitnessScope::DomainScoped { scored_span, .. } => {
-            let mut unscored =
-                collect_unscored_out_of_domain_positions(mature, parent_residues, scored_span);
-            if m1_exempt.is_exempt() {
-                unscored.retain(|p| p.get() != 1);
-            }
-            unscored
-        }
-        FitnessScope::WholeCargo => Vec::new(),
+fn maybe_prepare_single_indel_3d_bundle(
+    inp: &SingleChainFitnessInput<'_>,
+    query_sub: &[Residue],
+    parent_opt: Option<&[Residue]>,
+    parent_for_bundle: &[Residue],
+    mpnn_cache: &mut super::mpnn::ChainMpnnCache,
+) -> Option<super::mpnn::PreparedIndel3dBundle> {
+    if !needs_3d_indel_context(query_sub, parent_opt, &inp.hoisted.centroid_residues) {
+        return None;
     }
+    inp.p3d_opt.and_then(|p3d| {
+        super::mpnn::prepare_indel_3d_bundle(
+            inp.hoisted,
+            parent_for_bundle,
+            p3d,
+            inp.mpnn_models,
+            inp.include_epistasis,
+            mpnn_cache,
+        )
+    })
 }
 
 fn evaluate_and_finalize_non_exact_single_fitness(
@@ -2600,25 +2783,13 @@ fn evaluate_and_finalize_non_exact_single_fitness(
     } else {
         false
     };
-    let needs_indel_3d = needs_3d_indel_context(
+    let indel_3d_bundle = maybe_prepare_single_indel_3d_bundle(
+        inp,
         eval_mature,
         pref.use_parent_member.then_some(pref.parent_residues),
-        &inp.hoisted.centroid_residues,
+        pref.parent_residues,
+        mpnn_cache,
     );
-    let indel_3d_bundle = if needs_indel_3d {
-        inp.p3d_opt.and_then(|p3d| {
-            super::mpnn::prepare_indel_3d_bundle(
-                inp.hoisted,
-                pref.parent_residues,
-                p3d,
-                inp.mpnn_models,
-                inp.include_epistasis,
-                mpnn_cache,
-            )
-        })
-    } else {
-        None
-    };
     let indel_3d_ctx = indel_3d_bundle
         .as_ref()
         .map(super::mpnn::PreparedIndel3dBundle::as_context);
@@ -2642,9 +2813,21 @@ fn evaluate_and_finalize_non_exact_single_fitness(
     {
         fit = ens;
     }
-    fit.fitness_scope = Some(fitness_scope);
-    fit.unscored_out_of_domain_positions =
-        collect_scoped_unscored_positions(fitness_scope, mature, pref.parent_residues, m1_exempt);
+    let scope_inp = ParentDomainScopeInput {
+        mature_residues: mature.residues(),
+        mature_start_offset0: mature.bounds_0based().0,
+        parent_residues: pref.parent_residues,
+        fitness_scope,
+        actual_scored_span: inp.scored_span,
+        scored_cols: inp.mature_aligned_cols,
+        m1_exempt,
+        summary_mutated_positions: fit.mutated_positions,
+        summary_delta_e_total: fit.delta_e_total,
+    };
+    if let Err(abstained) = apply_parent_domain_scope_to_summary(&mut fit, &scope_inp, &pref.anchor)
+    {
+        return abstained;
+    }
     let effective_guard = FitnessUnanchoredGuard {
         has_unanchored_ultraconserved_deletion: has_core_del,
         violation_cap,
@@ -2717,22 +2900,13 @@ fn resolve_explicit_parent_single_chain_fitness_outcome(
             reference: anchor,
         };
     };
-    let needs_indel_3d =
-        needs_3d_indel_context(mature_sub, Some(parent_sub), &inp.hoisted.centroid_residues);
-    let indel_3d_bundle = if needs_indel_3d {
-        inp.p3d_opt.and_then(|p3d| {
-            super::mpnn::prepare_indel_3d_bundle(
-                inp.hoisted,
-                parent_sub,
-                p3d,
-                inp.mpnn_models,
-                inp.include_epistasis,
-                mpnn_cache,
-            )
-        })
-    } else {
-        None
-    };
+    let indel_3d_bundle = maybe_prepare_single_indel_3d_bundle(
+        inp,
+        mature_sub,
+        Some(parent_sub),
+        parent_sub,
+        mpnn_cache,
+    );
     let indel_3d_ctx = indel_3d_bundle
         .as_ref()
         .map(super::mpnn::PreparedIndel3dBundle::as_context);
@@ -2746,19 +2920,23 @@ fn resolve_explicit_parent_single_chain_fitness_outcome(
         fit = ens;
         fit.reference_accession = Some(parent.label.clone());
     }
-    fit.fitness_scope = Some(fitness_scope);
-    fit.unscored_out_of_domain_positions = match fitness_scope {
-        FitnessScope::DomainScoped { scored_span, .. } => {
-            let mut unscored =
-                collect_unscored_out_of_domain_positions(mature, &parent.residues, scored_span);
-            if aln.initiator_m1_exemption.is_exempt() {
-                unscored.retain(|p| p.get() != 1);
-            }
-            unscored
-        }
-        FitnessScope::WholeCargo => Vec::new(),
+    let scope_inp = ParentDomainScopeInput {
+        mature_residues: mature.residues(),
+        mature_start_offset0: mat_s0,
+        parent_residues: &parent.residues,
+        fitness_scope,
+        actual_scored_span: parent_scored_span,
+        scored_cols: parent_scored_cols,
+        m1_exempt: aln.initiator_m1_exemption,
+        summary_mutated_positions: fit.mutated_positions,
+        summary_delta_e_total: fit.delta_e_total,
     };
-    let scoped_guard = build_scoped_explicit_parent_guard(inp.violations, fitness_scope);
+    let effective_scope = match apply_parent_domain_scope_to_summary(&mut fit, &scope_inp, &anchor)
+    {
+        Ok(scope) => scope,
+        Err(abstained) => return abstained,
+    };
+    let scoped_guard = build_scoped_explicit_parent_guard(inp.violations, effective_scope);
     apply_explicit_parent_fitness_lockstep(&mut fit, scoped_guard);
     let aligned_u16 = u16::try_from(parent_scored_cols).unwrap_or(u16::MAX);
     FitnessEvalOutcome::scored_with_aligned_cols(fit, anchor, aligned_u16)
@@ -3404,14 +3582,34 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         format!("cluster_{}", cluster_id.get())
     }
 
+    fn build_multidomain_fitness_guard(
+        phase_ctx: &MultidomainPhaseBInput<'_>,
+        state: &MultiDomainEvalState,
+    ) -> FitnessUnanchoredGuard {
+        if phase_ctx.eval_in.explicit_parent.is_some() {
+            FitnessUnanchoredGuard {
+                anchoring: FitnessAnchoringMode::ExplicitParent,
+                violation_cap: state.parent_guard_flags.violation_cap,
+                has_unanchored_impossible_site: false,
+                has_unanchored_ultraconserved_deletion: state
+                    .parent_guard_flags
+                    .has_ultraconserved_deletion,
+            }
+        } else {
+            FitnessUnanchoredGuard::from_violations(
+                phase_ctx.has_explicit_reference_parent,
+                state.any_unanchored_impossible_site,
+                &state.merged_violations,
+            )
+        }
+    }
+
     fn finalize_multidomain_state_outcome(
         self,
-        eval_in: &CladeEpistasisEvalInput<'_>,
-        arch: &ChainDomainArchitecture<'_>,
-        target_core: Option<TargetCoreView<'_>>,
-        mature_bounds: Option<(usize, usize)>,
+        phase_ctx: &MultidomainPhaseBInput<'_>,
         mature_len: usize,
         mut state: MultiDomainEvalState,
+        mpnn_cache: &mut super::mpnn::ChainMpnnCache,
     ) -> (
         ChainEvolutionaryAnd3dExtras,
         Option<(
@@ -3420,12 +3618,16 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             HoistedClusterEpistasisTable,
         )>,
     ) {
+        let (eval_in, arch, target_core, mature_bounds) = (
+            phase_ctx.eval_in,
+            phase_ctx.arch,
+            phase_ctx.target_core,
+            phase_ctx.mature_bounds,
+        );
         let (chain, query) = (eval_in.chain, eval_in.query);
         let is_empty_where = query
             .candidate_seqs
             .is_some_and(roaring::RoaringBitmap::is_empty);
-        let has_explicit_reference_parent =
-            query.cluster_selector.is_some() || eval_in.explicit_parent.is_some();
         let aligned_pct_id = aligned_identity_pct_from_counts(state.total_exact, state.total_denom);
         let covered_intervals: Vec<(usize, usize)> = state
             .domain_evo_cache
@@ -3453,22 +3655,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             .domain_cover()
             .first()
             .and_then(|hit| self.lookup_cluster_centroid_accession(hit.cluster_id));
-        let fitness_guard = if eval_in.explicit_parent.is_some() {
-            FitnessUnanchoredGuard {
-                anchoring: FitnessAnchoringMode::ExplicitParent,
-                violation_cap: state.parent_guard_flags.violation_cap,
-                has_unanchored_impossible_site: false,
-                has_unanchored_ultraconserved_deletion: state
-                    .parent_guard_flags
-                    .has_ultraconserved_deletion,
-            }
-        } else {
-            FitnessUnanchoredGuard::from_violations(
-                has_explicit_reference_parent,
-                state.any_unanchored_impossible_site,
-                &state.merged_violations,
-            )
-        };
+        let fitness_guard = Self::build_multidomain_fitness_guard(phase_ctx, &state);
         let raw_fitness_outcome = build_multidomain_fitness_outcome(MultiDomainFitnessInput {
             any_evaluated: state.any_evaluated,
             max_domain_neff: state.max_domain_neff,
@@ -3498,7 +3685,21 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             aligned_span_val,
             unaudited_val,
         );
-        let fitness_outcome = clade_outcome.reconcile_msa_fitness(raw_fitness_outcome);
+        let msa_fitness = clade_outcome.reconcile_msa_fitness(raw_fitness_outcome);
+        let fitness_outcome = apply_mpnn_3d_fallback(
+            msa_fitness,
+            is_empty_where,
+            true,
+            &Mpnn3dFallbackArgs {
+                include_epistasis: query.include_epistasis,
+                target_core,
+                p3d_opt: eval_in.pre_resolved_3d,
+                mpnn_models: self.mpnn_models(),
+                explicit_cluster_selector: query.cluster_selector.is_some(),
+                explicit_parent: eval_in.explicit_parent,
+            },
+            mpnn_cache,
+        );
         finalize_multidomain_evo_extras(
             state.any_evaluated,
             clade_outcome,
@@ -3662,14 +3863,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             mpnn_cache,
         );
 
-        self.finalize_multidomain_state_outcome(
-            eval_in,
-            arch,
-            target_core,
-            mature_bounds,
-            mature_len,
-            state,
-        )
+        self.finalize_multidomain_state_outcome(&phase_ctx, mature_len, state, mpnn_cache)
     }
 
     fn lookup_cluster_centroid_accession(self, cluster_id: ClusterId) -> Option<String> {
@@ -3788,6 +3982,48 @@ fn maybe_eval_mpnn_3d_only(
     )
 }
 
+fn apply_mpnn_3d_fallback(
+    msa_fitness: FitnessEvalOutcome,
+    is_empty_where: bool,
+    outside_domain_only: bool,
+    fallback: &Mpnn3dFallbackArgs<'_>,
+    mpnn_cache: &mut super::mpnn::ChainMpnnCache,
+) -> FitnessEvalOutcome {
+    if is_empty_where {
+        return msa_fitness;
+    }
+    let is_parent_outside = matches!(
+        msa_fitness,
+        FitnessEvalOutcome::AbstainedParentMutationsOutsideDomain { .. }
+    );
+    let eligible = if outside_domain_only {
+        is_parent_outside
+    } else {
+        is_parent_outside
+            || matches!(
+                msa_fitness,
+                FitnessEvalOutcome::AbstainedShallowClade { .. }
+                    | FitnessEvalOutcome::AbstainedLowIdentity { .. }
+                    | FitnessEvalOutcome::AbstainedLowCoverage { .. }
+                    | FitnessEvalOutcome::NotApplicable
+            )
+    };
+    if !eligible {
+        return msa_fitness;
+    }
+    let mpnn_candidate = maybe_eval_mpnn_3d_only(fallback, mpnn_cache);
+    if is_parent_outside {
+        // Mode-scoped acceptance: accept 3D fallback over `AbstainedParentMutationsOutsideDomain`
+        // strictly when 3D actually scored; otherwise retain the specific outside-domain abstention.
+        mpnn_candidate
+            .filter(|out| out.scored().is_some())
+            .unwrap_or(msa_fitness)
+    } else {
+        // Preserve existing propagation of non-Scored 3D abstentions (`INV-PR3-WT-MPNN-ZERO-FPR-2`).
+        mpnn_candidate.unwrap_or(msa_fitness)
+    }
+}
+
 fn build_single_chain_clade_outcome(
     inp: &SingleChainCladeOutcomeInput<'_>,
     violations: Vec<ConstructColumnViolationDto>,
@@ -3868,29 +4104,20 @@ fn build_single_chain_clade_outcome(
         *unaudited_segments = unaudited_val;
     }
     let msa_fitness = outcome.reconcile_msa_fitness(raw_fitness_outcome);
-    let need_mpnn_fallback = matches!(
+    let mut final_fitness = apply_mpnn_3d_fallback(
         msa_fitness,
-        FitnessEvalOutcome::AbstainedShallowClade { .. }
-            | FitnessEvalOutcome::AbstainedLowIdentity { .. }
-            | FitnessEvalOutcome::AbstainedLowCoverage { .. }
-            | FitnessEvalOutcome::NotApplicable
-    ) && !matches!(outcome, CladeEvalOutcome::EmptyWhereFilter);
-    let mut final_fitness = if need_mpnn_fallback {
-        maybe_eval_mpnn_3d_only(
-            &Mpnn3dFallbackArgs {
-                include_epistasis: inp.include_epistasis,
-                target_core: inp.target_core,
-                p3d_opt: inp.p3d_opt,
-                mpnn_models: inp.mpnn_models,
-                explicit_cluster_selector: inp.explicit_cluster_selector,
-                explicit_parent: inp.explicit_parent,
-            },
-            mpnn_cache,
-        )
-        .unwrap_or(msa_fitness)
-    } else {
-        msa_fitness
-    };
+        matches!(outcome, CladeEvalOutcome::EmptyWhereFilter),
+        false,
+        &Mpnn3dFallbackArgs {
+            include_epistasis: inp.include_epistasis,
+            target_core: inp.target_core,
+            p3d_opt: inp.p3d_opt,
+            mpnn_models: inp.mpnn_models,
+            explicit_cluster_selector: inp.explicit_cluster_selector,
+            explicit_parent: inp.explicit_parent,
+        },
+        mpnn_cache,
+    );
     apply_clade_violation_cap_to_fitness_outcome(&mut final_fitness, outcome.violations());
     (outcome, final_fitness)
 }

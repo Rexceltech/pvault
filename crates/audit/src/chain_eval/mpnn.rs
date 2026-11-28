@@ -1059,7 +1059,6 @@ fn has_modeled_3d_parent_mutation(
 
 struct GlocalMpnnParentSlice<'a> {
     q_lo: usize,
-    q_hi: usize,
     mature_sub: &'a [Residue],
     parent_sub: &'a [Residue],
     overlaid_parent: Vec<Residue>,
@@ -1142,7 +1141,6 @@ fn restrict_parent_slice_to_3d_domain<'a>(
     }
     Some(GlocalMpnnParentSlice {
         q_lo: new_q_lo,
-        q_hi: lq_m,
         mature_sub: &mature[new_q_lo..=lq_m],
         parent_sub,
         overlaid_parent,
@@ -1288,13 +1286,51 @@ fn extract_glocal_mpnn_explicit_parent_slice<'a>(
     }
     Some(GlocalMpnnParentSlice {
         q_lo,
-        q_hi,
         mature_sub,
         parent_sub,
         overlaid_parent,
         ref_to_atom,
         initiator_m1_exemption,
     })
+}
+
+fn compute_modeled_3d_parent_span_and_cols(
+    slice: &GlocalMpnnParentSlice<'_>,
+    mature_start_offset0: usize,
+) -> (usize, Option<ConstructSpan1>) {
+    let proj = FrameProjection::<Construct, Construct>::build(slice.mature_sub, slice.parent_sub);
+    let mut modeled_cols = 0usize;
+    let mut first_q: Option<usize> = None;
+    let mut last_q = 0usize;
+    for qi in 0..slice.mature_sub.len() {
+        let Some(p0) = proj.project_raw_0based(qi) else {
+            continue;
+        };
+        let pi = p0.as_usize();
+        if slice.ref_to_atom.get(pi).copied().flatten().is_some() {
+            modeled_cols = modeled_cols.saturating_add(1);
+            first_q.get_or_insert(qi);
+            last_q = qi;
+        }
+    }
+    let modeled_span = first_q.and_then(|fq| {
+        let s1 = u16::try_from(
+            mature_start_offset0
+                .saturating_add(slice.q_lo)
+                .saturating_add(fq)
+                .saturating_add(1),
+        )
+        .ok()?;
+        let e1 = u16::try_from(
+            mature_start_offset0
+                .saturating_add(slice.q_lo)
+                .saturating_add(last_q)
+                .saturating_add(1),
+        )
+        .ok()?;
+        ConstructSpan1::from_raw_1based(s1, e1)
+    });
+    (modeled_cols, modeled_span)
 }
 
 #[expect(
@@ -1344,20 +1380,10 @@ fn evaluate_mpnn_3d_only_with_explicit_parent(
     {
         return None;
     }
-    let span_s1 = u16::try_from(
-        inp.mature_start_offset0
-            .saturating_add(slice.q_lo)
-            .saturating_add(1),
-    )
-    .unwrap_or(u16::MAX);
-    let span_e1 = u16::try_from(
-        inp.mature_start_offset0
-            .saturating_add(slice.q_hi)
-            .saturating_add(1),
-    )
-    .unwrap_or(u16::MAX);
-    let scored_span = ConstructSpan1::from_raw_1based(span_s1, span_e1);
-    let parent_scored_cols = usize::from(res.aligned_positions).min(slice.mature_sub.len());
+    // INV-1: Bind Mode-2 actual scored span and column count strictly to 3D-modeled residues
+    // (`slice.ref_to_atom[pi].is_some()`) rather than the query-to-parent slice envelope.
+    let (parent_scored_cols, scored_span) =
+        compute_modeled_3d_parent_span_and_cols(&slice, inp.mature_start_offset0);
     let Some(fitness_scope) = super::domain_cover::resolve_explicit_parent_fitness_scope(
         inp.mature_residues.len(),
         parent_scored_cols,
@@ -1371,26 +1397,36 @@ fn evaluate_mpnn_3d_only_with_explicit_parent(
             reference: anchor,
         });
     };
-    res.summary.fitness_scope = Some(fitness_scope);
-    res.summary.unscored_out_of_domain_positions = match fitness_scope {
-        pvault_core::epistasis::FitnessScope::DomainScoped { scored_span, .. } => {
-            let mut unscored = super::domain_cover::collect_unscored_out_of_domain_positions_raw(
-                inp.mature_residues,
-                inp.mature_start_offset0,
-                &parent.residues,
-                scored_span,
-            );
-            if slice.initiator_m1_exemption.is_exempt() {
-                unscored.retain(|p| p.get() != 1);
-            }
-            unscored
+    match super::domain_cover::finalize_parent_domain_mutation_scope(
+        &super::domain_cover::ParentDomainScopeInput {
+            mature_residues: inp.mature_residues,
+            mature_start_offset0: inp.mature_start_offset0,
+            parent_residues: &parent.residues,
+            fitness_scope,
+            actual_scored_span: scored_span,
+            scored_cols: parent_scored_cols,
+            m1_exempt: slice.initiator_m1_exemption,
+            summary_mutated_positions: res.summary.mutated_positions,
+            summary_delta_e_total: res.summary.delta_e_total,
+        },
+    ) {
+        super::domain_cover::ParentDomainMutationScope::AllMutationsOutsideScoredDomain {
+            ..
+        } => {
+            return None;
         }
-        pvault_core::epistasis::FitnessScope::WholeCargo => Vec::new(),
-    };
-    if res.summary.mutated_positions == 0
-        && !res.summary.unscored_out_of_domain_positions.is_empty()
-    {
-        return None;
+        super::domain_cover::ParentDomainMutationScope::Scored {
+            effective_scope,
+            unscored_positions,
+            min_total_mutated_positions,
+        } => {
+            res.summary.fitness_scope = Some(effective_scope);
+            res.summary.unscored_out_of_domain_positions = unscored_positions;
+            res.summary.mutated_positions = res
+                .summary
+                .mutated_positions
+                .max(min_total_mutated_positions);
+        }
     }
     res.summary.fitness_source = Some(FitnessSource::Mpnn3dOnly);
     if res.summary.mutated_positions == 0
@@ -1399,10 +1435,11 @@ fn evaluate_mpnn_3d_only_with_explicit_parent(
     {
         res.summary.effect_class = Some(MutationalEffectClass::NearlyNeutral);
     }
+    let modeled_aligned_u16 = u16::try_from(parent_scored_cols).unwrap_or(u16::MAX);
     Some(FitnessEvalOutcome::scored_with_aligned_cols(
         res.summary,
         anchor,
-        res.aligned_positions,
+        modeled_aligned_u16,
     ))
 }
 
