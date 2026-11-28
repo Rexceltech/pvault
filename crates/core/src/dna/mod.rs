@@ -11,8 +11,9 @@ pub mod primers;
 pub mod transl_tables;
 
 pub use codon_tables::{
-    COCOPUTS_FREQ_Q10, COCOPUTS_WEIGHTS_Q10000, DnaCodonHost, RARE_CODON_WEIGHT_Q10000,
-    TOP_CODON_BY_HOST_AA, compute_cai_dna_str, compute_cai_from_codons,
+    CAI_WEIGHTS_Q10000, COCOPUTS_FREQ_Q10, COCOPUTS_WEIGHTS_Q10000, CaiReferenceBasis,
+    DnaCodonHost, HEG_WEIGHTS_Q10000, RARE_CODON_WEIGHT_Q10000, TOP_CODON_BY_HOST_AA,
+    compute_cai_dna_str, compute_cai_from_codons,
 };
 pub use export::{
     DnaExportRecord, GenBankFeatureAnnotation, escape_csv_cell_safe, format_dna_fasta,
@@ -26,14 +27,15 @@ pub use optimizer::{
     optimize_coding_dna, resolve_avoid_enzymes,
 };
 pub use orf::{
-    DnaBpSpan1, DnaTranslationMetadataDto, TranslatedDnaOrf, clean_nucleotide_bases,
-    reverse_complement_bytes, translate_frame1, translate_longest_orf,
+    DnaBpSpan1, DnaTranslationMetadataDto, PrematureStopTruncation, TranslatedDnaOrf,
+    clean_nucleotide_bases, reverse_complement_bytes, translate_frame1, translate_longest_orf,
 };
 pub use primers::{
-    CloningPrimerDto, DEFAULT_NA_MOLAR, DEFAULT_PRIMER_CONC_MOLAR, MAX_CUSTOM_OVERHANG_LEN,
-    MAX_PRIMER_LEN, MIN_PRIMER_LEN, PrimerDirection, PrimerOverhangPreset, SANTALUCIA_NN_DH_Q10,
-    SANTALUCIA_NN_DS_Q10, TARGET_PRIMER_TM_C, design_cloning_primers, santalucia_1998_tm_c,
-    validate_custom_overhang,
+    CloningPrimerDto, DEFAULT_NA_MOLAR, DEFAULT_PCR_MG_MOLAR, DEFAULT_PRIMER_CONC_MOLAR,
+    DuplexAnnealingMode, MAX_CUSTOM_OVERHANG_LEN, MAX_PRIMER_LEN, MIN_PRIMER_LEN,
+    PcrBufferConditions, PrimerDirection, PrimerOverhangPreset, SANTALUCIA_NN_DH_Q10,
+    SANTALUCIA_NN_DS_Q10, TARGET_PRIMER_TM_C, design_cloning_primers, owczarzy_2008_tm_c,
+    santalucia_1998_tm_c, validate_custom_overhang,
 };
 pub use transl_tables::{
     AA_SYNONYM_COUNT, AA_SYNONYMOUS_CODONS, BASE_DEC_LUT, BASE_ENC_LUT, CODON_IDX_ATG,
@@ -54,6 +56,8 @@ const DNA_RODATA_LUT_TOTAL_BYTES: usize = core::mem::size_of_val(&BASE_ENC_LUT)
     + core::mem::size_of_val(&AA_SYNONYM_COUNT)
     + core::mem::size_of_val(&COCOPUTS_FREQ_Q10)
     + core::mem::size_of_val(&COCOPUTS_WEIGHTS_Q10000)
+    + core::mem::size_of_val(&HEG_WEIGHTS_Q10000)
+    + core::mem::size_of_val(&CAI_WEIGHTS_Q10000)
     + core::mem::size_of_val(&TOP_CODON_BY_HOST_AA)
     + core::mem::size_of_val(&SANTALUCIA_NN_DH_Q10)
     + core::mem::size_of_val(&SANTALUCIA_NN_DS_Q10);
@@ -562,7 +566,9 @@ mod tests {
                 !roundtrip.metadata.alt_start_used,
                 "Non-Met1 construct must not trigger alt_start_used"
             );
-            // Verify Val1/Leu1 codon 0 is counted in CAI (not excluded as Met1)
+            // Verify Val1/Leu1 codon 0 is counted in CAI (not excluded as Met1).
+            // Under Sharp & Li (1987) HEG E. coli weights, Val1 selects GTT (w = 1.000) and Leu1
+            // selects CTG (w = 1.000), neither of which is an alt-start (GTG/TTG).
             if seq_str.len() == 1 {
                 assert!(
                     res.after_qc.cai > 0.5 && res.after_qc.cai <= 1.0,
@@ -571,9 +577,9 @@ mod tests {
                 );
                 if seq_str == "V" {
                     assert!(
-                        res.after_qc.cai < 0.99,
-                        "Non-GTG Val1 in E. coli must not be excluded as Met1 (CAI=1.0), got {}",
-                        res.after_qc.cai
+                        dna.starts_with("GTT"),
+                        "Sharp & Li (1987) HEG E. coli Val1 must select GTT (w=1.0), got {}",
+                        &dna[..3]
                     );
                 }
             }
@@ -932,25 +938,26 @@ mod tests {
 
     #[test]
     fn test_audit_split_codon_gc_window_and_direct_repeat_repairs() {
-        // 1. High-GC 50-bp window spanning split trailing codon (50 % 3 == 2) in E. coli:
-        //    `ALVG` top codons (`GCG CTG GTG GGC` = 83% GC) have non-rare lower-GC synonyms
-        //    (`GCA CTT GTT GGT` = 50% GC) so repair MUST bring max 50-bp window GC <= 64%.
+        // 1. High-GC 50-bp window spanning split trailing codon (50 % 3 == 2) across both
+        //    E. coli K-12 (HEG) and HEK293 (CoCoPUTs): repair MUST bring max 50-bp window GC <= 64%.
         let high_gc_aa = parse_aa("MALVGAVLGALVGAVLGALVGAVLGALVG");
-        let res_gc = optimize_coding_dna(&DnaOptimizeInput {
-            protein_residues: &high_gc_aa,
-            original_cds_dna: None,
-            wt_protein_residues: None,
-            config: DnaOptimizeConfig {
-                host: DnaCodonHost::EColiK12,
-                ..DnaOptimizeConfig::default()
-            },
-        })
-        .expect("opt high GC");
-        assert!(
-            res_gc.after_qc.max_window_gc_pct <= 64.0,
-            "High-GC split-codon window must be actively lowered <= 64%: {:?}",
-            res_gc.after_qc
-        );
+        for host in [DnaCodonHost::EColiK12, DnaCodonHost::Hek293] {
+            let res_gc = optimize_coding_dna(&DnaOptimizeInput {
+                protein_residues: &high_gc_aa,
+                original_cds_dna: None,
+                wt_protein_residues: None,
+                config: DnaOptimizeConfig {
+                    host,
+                    ..DnaOptimizeConfig::default()
+                },
+            })
+            .expect("opt high GC");
+            assert!(
+                res_gc.after_qc.max_window_gc_pct <= 64.0,
+                "High-GC split-codon window for {host:?} must be actively lowered <= 64%: {:?}",
+                res_gc.after_qc
+            );
+        }
 
         // 2. Split-codon 10-bp direct repeat (`copy_start % 3 == 0`, `10 % 3 == 1`):
         //    `MWKG` encodes `ATG TGG AA[A/G] GG[C/T]` where `M-W` (6 bp) + `AA` (2 bp) + `G` (1 bp)
@@ -972,6 +979,280 @@ mod tests {
             res_rep.after_qc.direct_repeat_hits, 0,
             "Split-codon 10-bp direct repeat must be broken cleanly: {:?}",
             res_rep.after_qc
+        );
+    }
+
+    #[test]
+    fn test_wave1_pr2_pet_plasmid_canonical_orf_ranking_and_premature_stop_tracking() {
+        // 1. Realistic pET-style plasmid: a 60-aa complete forward ATG...TAA CDS embedded in a
+        //    backbone carrying a longer (110-aa) unterminated antisense TTG shadow ORF (frame -1).
+        let real_cds = format!("ATG{}TAA", "GCTCTGATC".repeat(19)); // 58 aa complete forward ATG
+        // Antisense TTG shadow: revcomp of 110 sense codons starting with TTG (no stop on rev strand)
+        let rev_shadow = format!("TTG{}", "GCTCTGATC".repeat(109));
+        let shadow_fwd = String::from_utf8(reverse_complement_bytes(rev_shadow.as_bytes()))
+            .expect("valid ascii");
+        // Prefix shadow_fwd at 5' end so on the reverse strand it runs off to the 3' end (unterminated!)
+        let pet_plasmid = format!("{shadow_fwd}TAGTAG{real_cds}TAG");
+        let orf = translate_longest_orf(pet_plasmid.as_bytes(), DnaTranslTable::Bacterial11)
+            .expect("plasmid ORF");
+        assert!(
+            orf.metadata.frame > 0,
+            "Complete forward ATG CDS must outrank longer unterminated antisense TTG shadow (got frame {})",
+            orf.metadata.frame
+        );
+        assert!(!orf.metadata.alt_start_used);
+        assert_eq!(orf.residues.len(), 58);
+        assert!(
+            orf.premature_stop_truncation.is_none(),
+            "Plasmid backbone upstream stops must NOT false-positive premature stop truncation"
+        );
+
+        // 2. Upstream in-frame TTG in 5' MCS before real ATG under Bacterial11 must still discover
+        //    the canonical nested ATG ORF in a single O(N) pass.
+        let mcs_nested = format!("TTGGCTCTGATG{}TAA", "GCTCTGATC".repeat(15));
+        let nested_orf =
+            translate_longest_orf(mcs_nested.as_bytes(), DnaTranslTable::Bacterial11).expect("orf");
+        assert!(!nested_orf.metadata.alt_start_used);
+        assert_eq!(nested_orf.metadata.cds_bp_span.start_bp1, 10);
+        assert_eq!(nested_orf.residues.len(), 46);
+
+        // 3. Legitimate reverse-complemented 60-aa full CDS with a short accidental 10-aa forward
+        //    ATG...TAA must still resolve to the 60-aa reverse-complement CDS.
+        let big_fwd = format!("ATG{}TAA", "GCTCTGATC".repeat(19));
+        let mut rc_with_noise =
+            String::from_utf8(reverse_complement_bytes(big_fwd.as_bytes())).expect("revcomp");
+        rc_with_noise.push_str("ATGGCAGCAACAGCAACAGCAACAGCAGCATAA"); // 10-aa forward noise
+        let rc_orf = translate_longest_orf(rc_with_noise.as_bytes(), DnaTranslTable::Standard1)
+            .expect("rc full CDS");
+        assert!(rc_orf.metadata.frame < 0);
+        assert_eq!(rc_orf.residues.len(), 58);
+
+        // 4. Legitimate 3'-runoff partial forward ATG amplicon (60 aa, no stop) with a tiny 6-aa
+        //    complete ATG...TAA in another frame must still resolve to the 60-aa partial amplicon.
+        let partial_amp = format!("ATG{}", "GCTCTGATC".repeat(19));
+        let part_orf = translate_longest_orf(partial_amp.as_bytes(), DnaTranslTable::Standard1)
+            .expect("partial amplicon");
+        assert_eq!(part_orf.metadata.frame, 1);
+        assert_eq!(part_orf.residues.len(), 58);
+
+        // 5. R8_04 Branch A: early premature internal stop at codon 10 shifting to downstream GTG/ATG
+        let r8_04_shift = format!(
+            "ATG{}TAA{}ATG{}TAA",
+            "GCTCTGATC".repeat(3),  // 9 sense codons -> stop at codon 11
+            "GCTCTG",               // 2 codons
+            "GCTCTGATC".repeat(25)  // 75 codons downstream ATG
+        );
+        let shift_orf = translate_longest_orf(r8_04_shift.as_bytes(), DnaTranslTable::Bacterial11)
+            .expect("shifted ORF");
+        let trunc = shift_orf
+            .premature_stop_truncation
+            .expect("must detect upstream premature internal stop");
+        assert!(trunc.shifted_to_downstream_orf);
+        assert_eq!(trunc.stop_codon_pos1, 11);
+        assert_eq!(trunc.stop_count, 1);
+        assert_eq!(shift_orf.metadata.internal_stop_count, 1);
+
+        // 6. R8_04 Branch B: late premature internal stop in a stop-terminated CDS (with 6-bp Kozak
+        //    leader) where the upstream fragment wins, followed by >= 10 sense codons + native TAA.
+        let r8_04_late = format!(
+            "GCCACCATG{}TAG{}TAA",
+            "GCTCTGATC".repeat(20), // 60 sense codons
+            "GCTCTGATC".repeat(5),  // 15 uninterrupted sense codons + terminal TAA
+        );
+        let late_orf =
+            translate_longest_orf(r8_04_late.as_bytes(), DnaTranslTable::Standard1).expect("late");
+        let trunc_late = late_orf
+            .premature_stop_truncation
+            .expect("must detect late premature stop before native terminal TAA");
+        assert!(!trunc_late.shifted_to_downstream_orf);
+        assert_eq!(trunc_late.stop_codon_pos1, 62);
+        assert_eq!(late_orf.metadata.internal_stop_count, 1);
+    }
+
+    #[test]
+    fn test_wave1_pr2_sharp_li_1987_heg_vs_cocoputs_gcai_and_table_normalization() {
+        // 1. Verify HEG vs CoCoPUTs basis classification
+        for heg_host in [
+            DnaCodonHost::EColiK12,
+            DnaCodonHost::SCerevisiae,
+            DnaCodonHost::PPastoris,
+        ] {
+            assert_eq!(
+                heg_host.cai_reference_basis(),
+                CaiReferenceBasis::HighlyExpressedGenes
+            );
+        }
+        for gcai_host in [DnaCodonHost::Hek293, DnaCodonHost::Cho, DnaCodonHost::Sf9] {
+            assert_eq!(
+                gcai_host.cai_reference_basis(),
+                CaiReferenceBasis::WholeGenomeCocoputs
+            );
+        }
+
+        // 2. Every row of COCOPUTS_FREQ_Q10 sums to exactly 10,000 (fixing Cho 10,108 & Sf9 10,234)
+        for host in DnaCodonHost::ALL {
+            let sum: u32 = COCOPUTS_FREQ_Q10[host.table_idx()]
+                .iter()
+                .map(|&v| u32::from(v))
+                .sum();
+            assert_eq!(
+                sum, 10_000,
+                "COCOPUTS_FREQ_Q10[{host:?}] must sum to 10,000"
+            );
+        }
+
+        // 3. Verify all 18 degenerate optimal codons in E. coli K-12 match Sharp & Li (1987) Table 1
+        let ecoli_expected = [
+            (Residue::A, "GCT"),
+            (Residue::R, "CGT"),
+            (Residue::N, "AAC"),
+            (Residue::D, "GAC"),
+            (Residue::C, "TGC"),
+            (Residue::Q, "CAG"),
+            (Residue::E, "GAA"),
+            (Residue::G, "GGT"),
+            (Residue::H, "CAC"),
+            (Residue::I, "ATC"),
+            (Residue::L, "CTG"),
+            (Residue::K, "AAA"),
+            (Residue::F, "TTC"),
+            (Residue::P, "CCG"),
+            (Residue::S, "TCT"),
+            (Residue::T, "ACC"),
+            (Residue::Y, "TAC"),
+            (Residue::V, "GTT"),
+        ];
+        for (res, expected_codon) in ecoli_expected {
+            let top = DnaCodonHost::EColiK12
+                .top_codon_for_residue(res)
+                .expect("top codon");
+            assert_eq!(
+                codon_str(top),
+                expected_codon,
+                "E. coli HEG optimal codon mismatch for {res:?}"
+            );
+        }
+
+        // 4. Verify key S. cerevisiae (Sharp & Li 1987) and P. pastoris GS115 HEG optimal codons
+        for (host, res, expected_codon) in [
+            (DnaCodonHost::SCerevisiae, Residue::A, "GCT"),
+            (DnaCodonHost::SCerevisiae, Residue::F, "TTC"),
+            (DnaCodonHost::SCerevisiae, Residue::E, "GAA"),
+            (DnaCodonHost::PPastoris, Residue::F, "TTC"),
+            (DnaCodonHost::PPastoris, Residue::G, "GGT"),
+            (DnaCodonHost::PPastoris, Residue::E, "GAG"),
+        ] {
+            let top = host.top_codon_for_residue(res).expect("top");
+            assert_eq!(codon_str(top), expected_codon);
+        }
+    }
+
+    #[test]
+    fn test_wave1_pr2_owczarzy_2008_tm_oracles_and_heteroduplex_symmetry() {
+        // 1. Exact Biopython MeltingTemp.Tm_NN(myseq, saltcorr=7) reference oracles (+/- 0.05 C)
+        //    myseq = "CGTTCCAAAGATGTGGGCATGAGCTTAC", dnac1=25 nM, dnac2=25 nM -> k = 12.5 nM
+        let myseq = b"CGTTCCAAAGATGTGGGCATGAGCTTAC";
+        let buf_mon = PcrBufferConditions {
+            monovalent_molar: 0.050,
+            mg_molar: 0.0,
+            dntps_molar: 0.0,
+            primer_conc_molar: 25e-9,
+            template_conc_molar: 25e-9,
+            mode: DuplexAnnealingMode::HeteroduplexExcessPrimer,
+        };
+        let tm_r1 = owczarzy_2008_tm_c(myseq, buf_mon).expect("R < 0.22");
+        assert!(
+            (tm_r1 - 59.78).abs() < 0.05,
+            "Owczarzy Regime 1 (R < 0.22) oracle mismatch: got {tm_r1:.2}, expected 59.78"
+        );
+
+        let buf_mixed = PcrBufferConditions {
+            monovalent_molar: 0.055, // 50 mM Na+ + 0.5 * 10 mM Tris
+            mg_molar: 0.0015,
+            dntps_molar: 0.0,
+            primer_conc_molar: 25e-9,
+            template_conc_molar: 25e-9,
+            mode: DuplexAnnealingMode::HeteroduplexExcessPrimer,
+        };
+        let tm_r2 = owczarzy_2008_tm_c(myseq, buf_mixed).expect("0.22 <= R < 6.0");
+        assert!(
+            (tm_r2 - 66.81).abs() < 0.05,
+            "Owczarzy Regime 2 (0.22 <= R < 6.0) oracle mismatch: got {tm_r2:.2}, expected 66.81"
+        );
+
+        let buf_dntp = PcrBufferConditions {
+            dntps_molar: 0.0006,
+            ..buf_mixed
+        };
+        let tm_dntp = owczarzy_2008_tm_c(myseq, buf_dntp).expect("Mg:dNTP chelation");
+        assert!(
+            (tm_dntp - 66.04).abs() < 0.05,
+            "von Ahsen (2001) + Owczarzy (2008) chelation oracle mismatch: got {tm_dntp:.2}, expected 66.04"
+        );
+
+        // Regime 3 (R >= 6.0, pure divalent Mg2+ / low monovalent) + monotonicity in [Mg2+]
+        let buf_mg_lo = PcrBufferConditions {
+            monovalent_molar: 0.0,
+            mg_molar: 0.001,
+            dntps_molar: 0.0,
+            primer_conc_molar: 250e-9,
+            template_conc_molar: 0.0,
+            mode: DuplexAnnealingMode::HeteroduplexExcessPrimer,
+        };
+        let buf_mg_hi = PcrBufferConditions {
+            mg_molar: 0.005,
+            ..buf_mg_lo
+        };
+        let tm_mg_lo = owczarzy_2008_tm_c(myseq, buf_mg_lo).expect("pure Mg lo");
+        let tm_mg_hi = owczarzy_2008_tm_c(myseq, buf_mg_hi).expect("pure Mg hi");
+        assert!(
+            tm_mg_hi > tm_mg_lo,
+            "Higher [Mg2+] must strictly increase Tm ({tm_mg_lo:.2} vs {tm_mg_hi:.2})"
+        );
+
+        // Citardauq stability under extreme excess dNTPs (must stay finite & monotonic, never NaN/0)
+        let buf_excess_dntp = PcrBufferConditions {
+            dntps_molar: 0.050, // 50 mM dNTPs >> 1.5 mM Mg2+
+            ..buf_mixed
+        };
+        let tm_excess = owczarzy_2008_tm_c(myseq, buf_excess_dntp).expect("excess dNTPs");
+        assert!(tm_excess < tm_dntp && tm_excess > 55.0);
+
+        // 2. Palindromic primer in HeteroduplexExcessPrimer mode must NOT get a homoduplex
+        //    symmetry penalty/jump (unlike HomoduplexSelfComp).
+        let pal = b"GCTAGCTAGCTAGCTAGC";
+        let tm_het = owczarzy_2008_tm_c(pal, PcrBufferConditions::DEFAULT_PCR).expect("het pal");
+        let tm_hom = owczarzy_2008_tm_c(
+            pal,
+            PcrBufferConditions {
+                mode: DuplexAnnealingMode::HomoduplexSelfComp,
+                ..PcrBufferConditions::DEFAULT_PCR
+            },
+        )
+        .expect("hom pal");
+        // Homoduplex applies dS_sym = -1.4 cal/(mol*K) with same k = C_primer -> strictly lower Tm
+        assert!(
+            (tm_het - tm_hom).abs() > 0.5 && tm_het > tm_hom,
+            "Heteroduplex palindromic primer must omit homoduplex dS_sym=-1.4 (het={tm_het:.2}, hom={tm_hom:.2})"
+        );
+
+        // 3. Standard PCR primer design produces realistic shorter primers (~18-22 bp vs 24-28 bp old)
+        let cds = "ATGCAGATCTTCGTGAAGACCCTGACCGGCAAGACCATCACCCTGGAAGTGGAGCCGAGCGATACCATCGAAAACGTGAAGGCGAAGATCCAGGACAAAGAAGGC";
+        let (fwd, rev) =
+            design_cloning_primers(cds, PrimerOverhangPreset::None, None, None).expect("primers");
+        let fwd = fwd.expect("fwd");
+        let rev = rev.expect("rev");
+        assert!(
+            (18..=22).contains(&fwd.annealing_length_bp),
+            "Expected realistic 18..=22 bp PCR forward primer under Mg2+ Owczarzy model, got {} bp (Tm={:.1} C)",
+            fwd.annealing_length_bp,
+            fwd.tm_c
+        );
+        assert!(
+            (18..=22).contains(&rev.annealing_length_bp),
+            "Expected realistic 18..=22 bp PCR reverse primer under Mg2+ Owczarzy model, got {} bp (Tm={:.1} C)",
+            rev.annealing_length_bp,
+            rev.tm_c
         );
     }
 }

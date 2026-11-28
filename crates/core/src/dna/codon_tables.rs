@@ -1,9 +1,20 @@
-//! Published `CoCoPUTs` Host Codon-Usage Tables (Alexaki et al. 2019, *J. Mol. Biol.*) &
-//! Sharp & Li (1987) Codon Adaptation Index (`CAI`) Evaluator (`pvault_core::dna::codon_tables`).
+//! Sharp & Li (1987) Highly Expressed Gene (`HEG`) CAI Tables, Published `CoCoPUTs` Whole-Genome
+//! Host Codon-Usage Tables (Alexaki et al. 2019, *J. Mol. Biol.*), and Codon Adaptation Index
+//! (`CAI`) Evaluator (`pvault_core::dna::codon_tables`).
 //!
-//! All 6 host frequency and relative-adaptiveness tables are packed in `.rodata` (`1,536 B` total)
-//! with compile-time verification that every sense codon has strictly positive weight `w_i > 0`
-//! (`INV-DNA-CODON-OPT-1`, `INV-DNA-SCI-FIDELITY-4`).
+//! Host reference-set basis (`INV-DNA-SCI-FIDELITY-4`):
+//! - **High translational-selection microbial hosts (`EColiK12`, `SCerevisiae`, `PPastoris`)**:
+//!   use canonical Highly Expressed Gene (`HEG`) relative adaptiveness weights (`HEG_WEIGHTS_Q10000`,
+//!   Sharp & Li 1987 Table 1 for *E. coli* K-12 and *S. cerevisiae*; NCBI `RefSeq` *Komagataella
+//!   phaffii* GS115 `GCF_000027005.1` 93-gene cytosolic ribosomal/EF HEG set, De Schutter et al.
+//!   2009, for *P. pastoris*).
+//! - **Mammalian & insect hosts (`Hek293`, `Cho`, `Sf9`)**: use whole-genome `CoCoPUTs` gCAI
+//!   weights (`COCOPUTS_WEIGHTS_Q10000`), standard where weak translational selection makes
+//!   genome-wide usage the appropriate reference (no fabricated mammalian HEG tables).
+//!
+//! All frequency and weight tables remain packed in `.rodata` well under the `< 4 KiB` ceiling
+//! with compile-time verification that every `COCOPUTS_FREQ_Q10` row sums to `10_000` and every
+//! sense codon has strictly positive weight `1 <= w_q10000 <= 10_000` (`INV-DNA-CODON-OPT-1`).
 
 use super::transl_tables::{
     AA_SYNONYM_COUNT, AA_SYNONYMOUS_CODONS, CODON_IDX_ATG, CODON_IDX_TAA, CODON_IDX_TGA,
@@ -16,6 +27,20 @@ use serde::{Deserialize, Serialize};
 
 /// Rare-codon relative adaptiveness threshold (`w_i < 0.20`, i.e. `w_q10000 < 2000`).
 pub const RARE_CODON_WEIGHT_Q10000: u16 = 2_000;
+
+/// Closed 1-byte reference-set provenance distinguishing canonical Sharp & Li (1987) Highly
+/// Expressed Gene (`HEG`) CAI from whole-genome `CoCoPUTs` gCAI (`size_of::<Option<Self>>() == 1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum CaiReferenceBasis {
+    /// Canonical Highly Expressed Gene (`HEG`) reference set (`EColiK12`, `SCerevisiae`, `PPastoris`).
+    HighlyExpressedGenes = 1,
+    /// Whole-genome `CoCoPUTs` genomic CAI (`gCAI`) reference set (`Hek293`, `Cho`, `Sf9`).
+    WholeGenomeCocoputs = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<CaiReferenceBasis>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<CaiReferenceBasis>>() == 1);
 
 /// Closed 1-byte expression host codon-usage table selector (`size_of::<Option<Self>>() == 1`).
 #[repr(u8)]
@@ -159,14 +184,30 @@ impl DnaCodonHost {
         }
     }
 
-    /// Relative adaptiveness `w_i * 10_000` (`1..=10_000` for sense codons, `0` for stops).
+    /// Returns the reference-set basis (`HighlyExpressedGenes` vs. `WholeGenomeCocoputs`) used
+    /// for [`Self::weight_q10000`], [`Self::top_codon_for_residue`], CAI scoring, and codon
+    /// optimization.
+    #[inline]
+    #[must_use]
+    pub const fn cai_reference_basis(self) -> CaiReferenceBasis {
+        match self {
+            Self::EColiK12 | Self::SCerevisiae | Self::PPastoris => {
+                CaiReferenceBasis::HighlyExpressedGenes
+            }
+            Self::Hek293 | Self::Cho | Self::Sf9 => CaiReferenceBasis::WholeGenomeCocoputs,
+        }
+    }
+
+    /// Relative adaptiveness `w_i * 10_000` (`1..=10_000` for sense codons, `0` for stops) from
+    /// [`CAI_WEIGHTS_Q10000`] (canonical HEG CAI for `EColiK12`/`SCerevisiae`/`PPastoris`;
+    /// whole-genome `CoCoPUTs` gCAI for `Hek293`/`Cho`/`Sf9`).
     #[inline]
     #[must_use]
     pub const fn weight_q10000(self, codon_idx: u8) -> u16 {
         if codon_idx >= 64 {
             return 0;
         }
-        COCOPUTS_WEIGHTS_Q10000[self.table_idx()][codon_idx as usize]
+        CAI_WEIGHTS_Q10000[self.table_idx()][codon_idx as usize]
     }
 
     /// Relative adaptiveness `w_i` in `(0.0, 1.0]` for sense codons (`0.0` for stops).
@@ -228,13 +269,13 @@ pub const COCOPUTS_FREQ_Q10: [[u16; 64]; 6] = [
         322, 191, 395, 178, // GAT GAC GAA GAG
         248, 296, 80, 111, // GGT GGC GGA GGG
     ],
-    // 1: Homo sapiens / HEK293 (CoCoPUTs TaxID 9606)
+    // 1: Homo sapiens / HEK293 (CoCoPUTs TaxID 9606; normalized to exact sum 10,000)
     [
         176, 203, 77, 129, // TTT TTC TTA TTG
         152, 177, 122, 44, // TCT TCC TCA TCG
         122, 153, 10, 8, // TAT TAC TAA TAG
         106, 126, 16, 132, // TGT TGC TGA TGG
-        132, 196, 72, 396, // CTT CTC CTA CTG
+        132, 196, 72, 395, // CTT CTC CTA CTG
         175, 198, 169, 69, // CCT CCC CCA CCG
         109, 151, 123, 342, // CAT CAC CAA CAG
         45, 104, 62, 114, // CGT CGC CGA CGG
@@ -244,48 +285,48 @@ pub const COCOPUTS_FREQ_Q10: [[u16; 64]; 6] = [
         121, 195, 122, 120, // AGT AGC AGA AGG
         110, 145, 71, 281, // GTT GTC GTA GTG
         184, 277, 158, 74, // GCT GCC GCA GCG
-        218, 251, 290, 396, // GAT GAC GAA GAG
+        218, 251, 290, 395, // GAT GAC GAA GAG
         108, 222, 165, 165, // GGT GGC GGA GGG
     ],
-    // 2: Cricetulus griseus / CHO (CoCoPUTs TaxID 10029)
+    // 2: Cricetulus griseus / CHO (CoCoPUTs TaxID 10029; normalized from 10,108 to exact sum 10,000)
     [
-        192, 206, 65, 136, // TTT TTC TTA TTG
-        158, 176, 112, 41, // TCT TCC TCA TCG
-        126, 160, 8, 6, // TAT TAC TAA TAG
-        104, 122, 15, 128, // TGT TGC TGA TGG
-        132, 196, 71, 405, // CTT CTC CTA CTG
-        179, 193, 168, 60, // CCT CCC CCA CCG
-        104, 149, 115, 345, // CAT CAC CAA CAG
-        52, 99, 66, 113, // CGT CGC CGA CGG
-        169, 226, 69, 228, // ATT ATC ATA ATG
-        136, 196, 153, 56, // ACT ACC ACA ACG
-        170, 199, 241, 346, // AAT AAC AAA AAG
-        122, 188, 116, 115, // AGT AGC AGA AGG
-        113, 153, 74, 294, // GTT GTC GTA GTG
-        201, 267, 162, 65, // GCT GCC GCA GCG
-        228, 262, 283, 408, // GAT GAC GAA GAG
-        118, 223, 168, 157, // GGT GGC GGA GGG
+        190, 204, 64, 135, // TTT TTC TTA TTG
+        156, 174, 111, 41, // TCT TCC TCA TCG
+        125, 158, 8, 6, // TAT TAC TAA TAG
+        103, 121, 15, 127, // TGT TGC TGA TGG
+        131, 194, 70, 401, // CTT CTC CTA CTG
+        177, 191, 166, 59, // CCT CCC CCA CCG
+        103, 147, 114, 341, // CAT CAC CAA CAG
+        51, 98, 65, 112, // CGT CGC CGA CGG
+        167, 224, 68, 226, // ATT ATC ATA ATG
+        134, 194, 151, 55, // ACT ACC ACA ACG
+        168, 197, 238, 342, // AAT AAC AAA AAG
+        121, 186, 115, 114, // AGT AGC AGA AGG
+        112, 151, 73, 291, // GTT GTC GTA GTG
+        199, 264, 160, 64, // GCT GCC GCA GCG
+        226, 259, 280, 404, // GAT GAC GAA GAG
+        117, 221, 166, 155, // GGT GGC GGA GGG
     ],
-    // 3: Spodoptera frugiperda / Sf9 (CoCoPUTs TaxID 7108)
+    // 3: Spodoptera frugiperda / Sf9 (CoCoPUTs TaxID 7108; normalized from 10,234 to exact sum 10,000)
     [
-        164, 228, 92, 156, // TTT TTC TTA TTG
-        122, 156, 114, 78, // TCT TCC TCA TCG
-        138, 186, 14, 7, // TAT TAC TAA TAG
-        94, 128, 11, 124, // TGT TGC TGA TGG
-        136, 172, 94, 268, // CTT CTC CTA CTG
-        142, 162, 152, 86, // CCT CCC CCA CCG
-        108, 146, 164, 224, // CAT CAC CAA CAG
-        126, 148, 72, 66, // CGT CGC CGA CGG
-        206, 254, 108, 242, // ATT ATC ATA ATG
-        146, 186, 152, 84, // ACT ACC ACA ACG
-        196, 248, 274, 342, // AAT AAC AAA AAG
-        112, 148, 134, 86, // AGT AGC AGA AGG
-        166, 178, 112, 224, // GTT GTC GTA GTG
-        214, 248, 168, 96, // GCT GCC GCA GCG
-        274, 248, 326, 318, // GAT GAC GAA GAG
-        192, 214, 176, 84, // GGT GGC GGA GGG
+        160, 223, 90, 152, // TTT TTC TTA TTG
+        119, 152, 111, 76, // TCT TCC TCA TCG
+        135, 182, 14, 7, // TAT TAC TAA TAG
+        92, 125, 11, 121, // TGT TGC TGA TGG
+        133, 168, 92, 262, // CTT CTC CTA CTG
+        139, 158, 149, 84, // CCT CCC CCA CCG
+        106, 143, 160, 219, // CAT CAC CAA CAG
+        123, 145, 70, 64, // CGT CGC CGA CGG
+        201, 248, 106, 236, // ATT ATC ATA ATG
+        143, 182, 149, 82, // ACT ACC ACA ACG
+        191, 242, 268, 334, // AAT AAC AAA AAG
+        109, 145, 131, 84, // AGT AGC AGA AGG
+        162, 174, 109, 219, // GTT GTC GTA GTG
+        209, 242, 164, 94, // GCT GCC GCA GCG
+        268, 242, 319, 311, // GAT GAC GAA GAG
+        188, 209, 172, 82, // GGT GGC GGA GGG
     ],
-    // 4: Saccharomyces cerevisiae S288C (CoCoPUTs TaxID 559292)
+    // 4: Saccharomyces cerevisiae S288C (CoCoPUTs TaxID 559292; normalized to exact sum 10,000)
     [
         261, 184, 262, 272, // TTT TTC TTA TTG
         235, 142, 187, 86, // TCT TCC TCA TCG
@@ -297,16 +338,16 @@ pub const COCOPUTS_FREQ_Q10: [[u16; 64]; 6] = [
         64, 26, 30, 17, // CGT CGC CGA CGG
         301, 172, 178, 209, // ATT ATC ATA ATG
         203, 127, 178, 80, // ACT ACC ACA ACG
-        357, 248, 419, 308, // AAT AAC AAA AAG
+        356, 248, 418, 307, // AAT AAC AAA AAG
         142, 98, 213, 92, // AGT AGC AGA AGG
         221, 118, 118, 108, // GTT GTC GTA GTG
         212, 126, 162, 62, // GCT GCC GCA GCG
-        376, 202, 456, 192, // GAT GAC GAA GAG
+        375, 202, 455, 192, // GAT GAC GAA GAG
         239, 98, 109, 60, // GGT GGC GGA GGG
     ],
-    // 5: Komagataella phaffii / Pichia pastoris (CoCoPUTs TaxID 644223)
+    // 5: Komagataella phaffii / Pichia pastoris (CoCoPUTs TaxID 644223; normalized to exact sum 10,000)
     [
-        241, 206, 156, 315, // TTT TTC TTA TTG
+        241, 206, 156, 316, // TTT TTC TTA TTG
         244, 165, 152, 74, // TCT TCC TCA TCG
         160, 181, 11, 7, // TAT TAC TAA TAG
         77, 44, 8, 103, // TGT TGC TGA TGG
@@ -314,19 +355,20 @@ pub const COCOPUTS_FREQ_Q10: [[u16; 64]; 6] = [
         158, 68, 189, 39, // CCT CCC CCA CCG
         118, 91, 254, 163, // CAT CAC CAA CAG
         69, 22, 42, 19, // CGT CGC CGA CGG
-        311, 194, 111, 187, // ATT ATC ATA ATG
+        312, 194, 111, 187, // ATT ATC ATA ATG
         224, 145, 138, 60, // ACT ACC ACA ACG
-        251, 249, 299, 338, // AAT AAC AAA AAG
+        251, 249, 300, 339, // AAT AAC AAA AAG
         125, 76, 201, 66, // AGT AGC AGA AGG
         269, 149, 99, 123, // GTT GTC GTA GTG
-        289, 166, 151, 39, // GCT GCC GCA GCG
-        357, 259, 374, 290, // GAT GAC GAA GAG
+        290, 166, 151, 39, // GCT GCC GCA GCG
+        358, 259, 375, 291, // GAT GAC GAA GAG
         255, 81, 191, 58, // GGT GGC GGA GGG
     ],
 ];
 
-/// Sharp & Li (1987) relative adaptiveness weights `w_i = round(10_000 * f_i / max_syn_f)`
-/// derived at compile time directly from [`COCOPUTS_FREQ_Q10`] (`768 B` `.rodata`).
+/// Whole-genome `CoCoPUTs` genomic relative adaptiveness weights (`gCAI`,
+/// `w_i = round(10_000 * f_i / max_syn_f)`) derived at compile time from [`COCOPUTS_FREQ_Q10`]
+/// (`768 B` `.rodata`). Used directly for mammalian/insect hosts (`Hek293`, `Cho`, `Sf9`).
 pub const COCOPUTS_WEIGHTS_Q10000: [[u16; 64]; 6] = {
     let mut weights = [[0u16; 64]; 6];
     let mut h = 0usize;
@@ -364,7 +406,90 @@ pub const COCOPUTS_WEIGHTS_Q10000: [[u16; 64]; 6] = {
     weights
 };
 
-/// Precomputed top-scoring synonymous 6-bit codon per `(host, canonical_aa)` (`120 B` `.rodata`).
+/// Canonical Highly Expressed Gene (`HEG`) relative adaptiveness weights (`w_i * 10_000`, `384 B`
+/// `.rodata`) in NCBI TCAG order for the 3 high-translational-selection microbial hosts:
+///
+/// 0. `EColiK12`: verbatim Sharp & Li (1987) Table 1 (*Nucleic Acids Res.* 15:1281–1295; 27 very
+///    highly expressed *E. coli* genes, matching `codonW.h` / `seqinr::caitab$ec`).
+/// 1. `SCerevisiae`: verbatim Sharp & Li (1987) Table 1 / Sharp & Cowe (1991) (24 highly expressed
+///    *S. cerevisiae* genes, matching `codonW.h` / `seqinr::caitab$sc`).
+/// 2. `PPastoris`: NCBI `RefSeq` *Komagataella phaffii* GS115 (`GCF_000027005.1`, De Schutter et al.
+///    2009) 93-gene cytosolic ribosomal protein + translation elongation factor HEG set (17,134
+///    sense codons; all 61 sense codons observed with count >= 3).
+pub const HEG_WEIGHTS_Q10000: [[u16; 64]; 3] = [
+    // 0: E. coli K-12 (Sharp & Li 1987 Table 1)
+    [
+        2_960, 10_000, 200, 200, // TTT TTC TTA TTG
+        10_000, 7_440, 770, 170, // TCT TCC TCA TCG
+        2_390, 10_000, 0, 0, // TAT TAC TAA TAG
+        5_000, 10_000, 0, 10_000, // TGT TGC TGA TGG
+        420, 370, 70, 10_000, // CTT CTC CTA CTG
+        700, 120, 1_350, 10_000, // CCT CCC CCA CCG
+        2_910, 10_000, 1_240, 10_000, // CAT CAC CAA CAG
+        10_000, 3_560, 40, 40, // CGT CGC CGA CGG
+        1_850, 10_000, 30, 10_000, // ATT ATC ATA ATG
+        9_650, 10_000, 760, 990, // ACT ACC ACA ACG
+        510, 10_000, 10_000, 2_530, // AAT AAC AAA AAG
+        850, 4_100, 40, 20, // AGT AGC AGA AGG
+        10_000, 660, 4_950, 2_210, // GTT GTC GTA GTG
+        10_000, 1_220, 5_860, 4_240, // GCT GCC GCA GCG
+        4_340, 10_000, 10_000, 2_590, // GAT GAC GAA GAG
+        10_000, 7_240, 100, 190, // GGT GGC GGA GGG
+    ],
+    // 1: S. cerevisiae (Sharp & Li 1987 Table 1 / Sharp & Cowe 1991)
+    [
+        1_130, 10_000, 1_170, 10_000, // TTT TTC TTA TTG
+        10_000, 6_930, 360, 50, // TCT TCC TCA TCG
+        710, 10_000, 0, 0, // TAT TAC TAA TAG
+        10_000, 770, 0, 10_000, // TGT TGC TGA TGG
+        60, 30, 390, 30, // CTT CTC CTA CTG
+        470, 90, 10_000, 20, // CCT CCC CCA CCG
+        2_450, 10_000, 10_000, 70, // CAT CAC CAA CAG
+        1_370, 20, 20, 20, // CGT CGC CGA CGG
+        8_230, 10_000, 30, 10_000, // ATT ATC ATA ATG
+        9_210, 10_000, 120, 60, // ACT ACC ACA ACG
+        530, 10_000, 1_350, 10_000, // AAT AAC AAA AAG
+        210, 310, 10_000, 30, // AGT AGC AGA AGG
+        10_000, 8_310, 20, 180, // GTT GTC GTA GTG
+        10_000, 3_160, 150, 10, // GCT GCC GCA GCG
+        5_540, 10_000, 10_000, 160, // GAT GAC GAA GAG
+        10_000, 200, 20, 40, // GGT GGC GGA GGG
+    ],
+    // 2: K. phaffii / P. pastoris GS115 (GCF_000027005.1 93-gene cytosolic ribosomal/EF HEG set)
+    [
+        4_936, 10_000, 1_893, 10_000, // TTT TTC TTA TTG
+        10_000, 8_520, 2_265, 650, // TCT TCC TCA TCG
+        2_143, 10_000, 0, 0, // TAT TAC TAA TAG
+        10_000, 5_208, 0, 10_000, // TGT TGC TGA TGG
+        2_663, 1_287, 858, 3_432, // CTT CTC CTA CTG
+        5_377, 955, 10_000, 302, // CCT CCC CCA CCG
+        3_741, 10_000, 10_000, 5_230, // CAT CAC CAA CAG
+        2_767, 190, 180, 32, // CGT CGC CGA CGG
+        9_182, 10_000, 679, 10_000, // ATT ATC ATA ATG
+        9_633, 10_000, 1_907, 391, // ACT ACC ACA ACG
+        2_216, 10_000, 2_293, 10_000, // AAT AAC AAA AAG
+        2_085, 1_099, 10_000, 412, // AGT AGC AGA AGG
+        10_000, 7_064, 1_131, 1_498, // GTT GTC GTA GTG
+        10_000, 6_051, 1_114, 152, // GCT GCC GCA GCG
+        7_160, 10_000, 5_901, 10_000, // GAT GAC GAA GAG
+        10_000, 726, 3_001, 197, // GGT GGC GGA GGG
+    ],
+];
+
+/// Active CAI relative adaptiveness weights (`w_i * 10_000`, `768 B` `.rodata`) for all 6 hosts:
+/// - `EColiK12` (0), `SCerevisiae` (4), `PPastoris` (5): canonical [`HEG_WEIGHTS_Q10000`] (HEG CAI)
+/// - `Hek293` (1), `Cho` (2), `Sf9` (3): whole-genome [`COCOPUTS_WEIGHTS_Q10000`] (`CoCoPUTs` gCAI)
+pub const CAI_WEIGHTS_Q10000: [[u16; 64]; 6] = [
+    HEG_WEIGHTS_Q10000[0],
+    COCOPUTS_WEIGHTS_Q10000[1],
+    COCOPUTS_WEIGHTS_Q10000[2],
+    COCOPUTS_WEIGHTS_Q10000[3],
+    HEG_WEIGHTS_Q10000[1],
+    HEG_WEIGHTS_Q10000[2],
+];
+
+/// Precomputed top-scoring synonymous 6-bit codon per `(host, canonical_aa)` derived from
+/// [`CAI_WEIGHTS_Q10000`] (`120 B` `.rodata`).
 pub const TOP_CODON_BY_HOST_AA: [[u8; 20]; 6] = {
     let mut top = [[0u8; 20]; 6];
     let mut h = 0usize;
@@ -373,13 +498,13 @@ pub const TOP_CODON_BY_HOST_AA: [[u8; 20]; 6] = {
         while aa < 20 {
             let n = AA_SYNONYM_COUNT[aa] as usize;
             let mut best_c = AA_SYNONYMOUS_CODONS[aa][0];
-            let mut best_f = COCOPUTS_FREQ_Q10[h][best_c as usize];
+            let mut best_w = CAI_WEIGHTS_Q10000[h][best_c as usize];
             let mut k = 1usize;
             while k < n {
                 let c = AA_SYNONYMOUS_CODONS[aa][k];
-                let f = COCOPUTS_FREQ_Q10[h][c as usize];
-                if f > best_f {
-                    best_f = f;
+                let w = CAI_WEIGHTS_Q10000[h][c as usize];
+                if w > best_w {
+                    best_w = w;
                     best_c = c;
                 }
                 k += 1;
@@ -392,27 +517,35 @@ pub const TOP_CODON_BY_HOST_AA: [[u8; 20]; 6] = {
     top
 };
 
-// Compile-time invariants (`INV-DNA-SCI-FIDELITY-4`):
-// 1. Every one of the 61 sense codons has strictly positive weight `w_q10000 > 0` across all 6 hosts
-//    so `ln(w_k)` is unconditionally finite.
-// 2. Every canonical amino acid has at least one codon with `w_q10000 == 10_000`.
+// Compile-time invariants (`INV-DNA-SCI-FIDELITY-4`, `INV-DNA-CAI-TABLE-TOTALITY`):
+// 1. Every row of `COCOPUTS_FREQ_Q10` sums to exactly `10_000` (`1,000.0` per 1,000 codons).
+// 2. Every one of the 61 sense codons has strictly positive weight `1 <= w_q10000 <= 10_000`
+//    across all 6 hosts in both `COCOPUTS_WEIGHTS_Q10000` and `CAI_WEIGHTS_Q10000` so `ln(w_k)`
+//    is unconditionally finite, and all 3 stop codons have `w_q10000 == 0`.
+// 3. Every canonical amino acid has `TOP_CODON_BY_HOST_AA[h][aa]` with `CAI_WEIGHTS_Q10000 == 10_000`.
 const _: () = {
     let mut h = 0usize;
     while h < 6 {
+        let mut freq_sum = 0u32;
         let mut c = 0usize;
         while c < 64 {
+            freq_sum += COCOPUTS_FREQ_Q10[h][c] as u32;
             if TRANSL_TABLE_1[c] == CODON_STOP_BYTE {
                 assert!(COCOPUTS_WEIGHTS_Q10000[h][c] == 0);
+                assert!(CAI_WEIGHTS_Q10000[h][c] == 0);
             } else {
                 assert!(COCOPUTS_WEIGHTS_Q10000[h][c] > 0);
                 assert!(COCOPUTS_WEIGHTS_Q10000[h][c] <= 10_000);
+                assert!(CAI_WEIGHTS_Q10000[h][c] > 0);
+                assert!(CAI_WEIGHTS_Q10000[h][c] <= 10_000);
             }
             c += 1;
         }
+        assert!(freq_sum == 10_000);
         let mut aa = 0usize;
         while aa < 20 {
             let best_c = TOP_CODON_BY_HOST_AA[h][aa] as usize;
-            assert!(COCOPUTS_WEIGHTS_Q10000[h][best_c] == 10_000);
+            assert!(CAI_WEIGHTS_Q10000[h][best_c] == 10_000);
             assert!(canonical_aa_index_const(TRANSL_TABLE_1[best_c]) == aa);
             aa += 1;
         }

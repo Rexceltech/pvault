@@ -5,12 +5,19 @@
 
 use crate::chain_eval::ChainAuditExecutionMode;
 use crate::chain_eval::frames::PreparedChain;
-use crate::dto::{ChainViabilityDto, ConstructAuditQuery};
-use crate::fasta_input::ChainDnaTranslationRecord;
-use pvault_core::dna::{
-    DnaCodonHost, DnaInputMode, DnaOptimizationResultDto, DnaOptimizeConfig, DnaOptimizeInput,
-    DnaTranslationMetadataDto, optimize_coding_dna, resolve_avoid_enzymes,
+use crate::diagnostics::AuditDiagnosticCode;
+use crate::dto::{
+    AuditIssueDto, AuditIssueSeverity, ChainViabilityDto, ConstructAuditQuery,
+    ConstructAuditReportDto,
 };
+use crate::fasta_input::{ChainDnaTranslationRecord, recompute_normalized_report_counts_and_sort};
+use pvault_core::biophysics::ConstructDiagnosticCategory;
+use pvault_core::dna::{
+    DnaCodonHost, DnaEditReason, DnaInputMode, DnaOptimizationResultDto, DnaOptimizeConfig,
+    DnaOptimizeInput, DnaQcMetricsDto, DnaTranslationMetadataDto, optimize_coding_dna,
+    resolve_avoid_enzymes,
+};
+use pvault_core::types::ConstructSpan1;
 use serde::{Deserialize, Serialize};
 
 /// Per-chain DNA ORF translation provenance and/or synthesis-ready codon-optimization report.
@@ -136,4 +143,117 @@ pub(crate) fn build_construct_dna_report(
         chains: out_chains,
         dna_resource_uri: None,
     }))
+}
+
+fn summarize_unresolved_dna_hazards(qc: &DnaQcMetricsDto) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if qc.restriction_hits > 0 {
+        parts.push(format!(
+            "{} forbidden restriction site(s)",
+            qc.restriction_hits
+        ));
+    }
+    if qc.cryptic_motif_hits > 0 {
+        parts.push(format!(
+            "{} cryptic regulatory motif(s)",
+            qc.cryptic_motif_hits
+        ));
+    }
+    if qc.homopolymer_runs > 0 {
+        parts.push(format!("{} >=6 bp homopolymer run(s)", qc.homopolymer_runs));
+    }
+    if qc.direct_repeat_hits > 0 {
+        parts.push(format!(
+            "{} >=10 bp direct repeat(s)",
+            qc.direct_repeat_hits
+        ));
+    }
+    if !(25.0..=65.0).contains(&qc.gc_pct)
+        || qc.min_window_gc_pct < 25.0
+        || qc.max_window_gc_pct > 65.0
+    {
+        parts.push(format!(
+            "GC outside Twist/IDT 25-65% bounds (overall {:.1}%, 50-bp window {:.1}%-{:.1}%)",
+            qc.gc_pct, qc.min_window_gc_pct, qc.max_window_gc_pct
+        ));
+    }
+    if parts.is_empty() {
+        "synthesis QC failed".to_owned()
+    } else {
+        parts.join("; ")
+    }
+}
+
+/// Surfaces unresolved DNA synthesis / restriction-site hazards (`!after_qc.twist_idt_ready` or
+/// `after_qc.restriction_hits > 0`) as `Warning` [`AuditDiagnosticCode::DnaSynthesisHazardUnresolved`]
+/// issues covering both each representative chain and any sequence-identical homomer copies reusing
+/// its DNA (`INV-DNA-SYNTHESIS-ISSUE-SYNC`).
+#[must_use]
+pub(crate) fn collect_dna_synthesis_hazard_issues(
+    dna_report: &ConstructDnaReportDto,
+    report_chains: &[ChainViabilityDto],
+) -> Vec<AuditIssueDto> {
+    let mut issues = Vec::new();
+    for ch in &dna_report.chains {
+        let Some(ref opt) = ch.optimization else {
+            continue;
+        };
+        if opt.after_qc.twist_idt_ready && opt.after_qc.restriction_hits == 0 {
+            continue;
+        }
+        let summary = summarize_unresolved_dna_hazards(&opt.after_qc);
+        let span = opt
+            .edits
+            .iter()
+            .find(|e| e.reason == DnaEditReason::UnresolvedHazard)
+            .and_then(|e| ConstructSpan1::from_raw_1based(e.codon_pos1, e.codon_pos1));
+        let mut issue = AuditIssueDto::for_chain(
+            ch.chain_id,
+            AuditIssueSeverity::Warning,
+            ConstructDiagnosticCategory::InputValidation,
+            span,
+            AuditDiagnosticCode::DnaSynthesisHazardUnresolved,
+            format!(
+                "Codon-optimized DNA for chain '{}' ({}) has unresolved synthesis hazards: {summary}.",
+                ch.header,
+                opt.host.display_label()
+            ),
+        )
+        .with_remediation(
+            "Inspect dna.chains[].optimization.edits (reason='unresolved_hazard'), relax the restriction enzyme list, or break unavoidable repeats/GC extremes via conservative coding-region edits before ordering gene synthesis.",
+        );
+        let homomer_copies: Vec<u32> = report_chains
+            .iter()
+            .filter(|c| c.identical_to_chain_id == Some(ch.chain_id))
+            .map(|c| c.chain_id)
+            .collect();
+        if !homomer_copies.is_empty() {
+            let mut affected = Vec::with_capacity(homomer_copies.len() + 1);
+            affected.push(ch.chain_id);
+            affected.extend(homomer_copies);
+            issue = issue.with_chain_ids(affected);
+        }
+        issues.push(issue);
+    }
+    issues
+}
+
+/// Attaches the optional [`ConstructDnaReportDto`] onto `report` and surfaces any unresolved DNA
+/// synthesis hazards (`DnaSynthesisHazardUnresolved`) into `report.issues` with atomic
+/// count/status recomputation (`INV-DNA-SYNTHESIS-ISSUE-SYNC`).
+pub(crate) fn attach_construct_dna_report_and_hazards(
+    report: &mut ConstructAuditReportDto,
+    query: &ConstructAuditQuery<'_>,
+    prepared: &[PreparedChain],
+    translations: &[ChainDnaTranslationRecord],
+) -> anyhow::Result<()> {
+    report.dna = build_construct_dna_report(query, prepared, &report.chains, translations)?;
+    if let Some(ref dna_report) = report.dna {
+        let dna_issues = collect_dna_synthesis_hazard_issues(dna_report, &report.chains);
+        if !dna_issues.is_empty() {
+            report.issues.extend(dna_issues);
+            recompute_normalized_report_counts_and_sort(report);
+        }
+    }
+    Ok(())
 }

@@ -934,10 +934,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             seeded_from_parent,
             extra_input_issues: &parsed.issues,
         })?;
-        report.dna = dna::build_construct_dna_report(
+        dna::attach_construct_dna_report_and_hazards(
+            &mut report,
             &effective_query,
             &prepared,
-            &report.chains,
             &parsed.dna_translations,
         )?;
         assert_stage5_report_coherence(&report, cluster_pin, "audit_construct_final");

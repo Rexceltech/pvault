@@ -993,11 +993,43 @@ impl<'a> OptimizerState<'a> {
         changed
     }
 
+    /// Returns `true` iff every 50-bp sliding window overlapping codon `idx` remains within
+    /// Twist/IDT local GC bounds (`13..=32` GC bases, i.e. `26%..=64%`).
+    fn codon_keeps_local_gc_windows_in_bounds(&self, idx: usize) -> bool {
+        let n = self.dna.len();
+        if n < LOCAL_GC_WINDOW_BP {
+            return true;
+        }
+        let base = idx * 3;
+        let first_start = (base + 3).saturating_sub(LOCAL_GC_WINDOW_BP);
+        let last_start = base.min(n - LOCAL_GC_WINDOW_BP);
+        let mut win_gc = self.dna[first_start..first_start + LOCAL_GC_WINDOW_BP]
+            .iter()
+            .filter(|&&b| b == b'G' || b == b'C')
+            .count();
+        if !(13..=32).contains(&win_gc) {
+            return false;
+        }
+        for s in (first_start + 1)..=last_start {
+            if matches!(self.dna[s + LOCAL_GC_WINDOW_BP - 1], b'G' | b'C') {
+                win_gc += 1;
+            }
+            if matches!(self.dna[s - 1], b'G' | b'C') {
+                win_gc -= 1;
+            }
+            if !(13..=32).contains(&win_gc) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Breaks exact `>= 10 bp` direct repeats by mutating a synonymous codon inside either copy.
     ///
-    /// Uses a deterministic `(pos2, pass_idx)` candidate diversity offset across top non-rare
-    /// synonyms so multi-copy tandem repeats diversify immediately instead of oscillating between
-    /// the same two codons across passes.
+    /// Prioritizes substitutions that keep overlapping 50-bp GC windows within Twist/IDT bounds
+    /// (`26%..=64%`) and uses a deterministic `(pos2, pass_idx)` diversity offset across top
+    /// non-rare synonyms so multi-copy tandem repeats diversify without oscillating against
+    /// [`Self::repair_extreme_gc_windows`].
     fn repair_direct_repeats(&mut self, pass_idx: usize) -> bool {
         let repeats = find_direct_repeats_10bp(&self.dna);
         if repeats.is_empty() {
@@ -1010,7 +1042,7 @@ impl<'a> OptimizerState<'a> {
             {
                 continue;
             }
-            let mut candidates: [(u16, usize, u8); 16] = [(0, 0, 0); 16];
+            let mut candidates: [(bool, u16, usize, u8); 16] = [(false, 0, 0, 0); 16];
             let mut n_cand = 0usize;
             let last_codon_idx = self.codons.len().saturating_sub(1);
             for copy_start in [pos2, first_pos] {
@@ -1036,7 +1068,8 @@ impl<'a> OptimizerState<'a> {
                             && self.local_hazard_penalty(idx) <= orig_pen
                             && n_cand < candidates.len()
                         {
-                            candidates[n_cand] = (w, idx, cand);
+                            let gc_safe = self.codon_keeps_local_gc_windows_in_bounds(idx);
+                            candidates[n_cand] = (gc_safe, w, idx, cand);
                             n_cand += 1;
                         }
                     }
@@ -1047,10 +1080,13 @@ impl<'a> OptimizerState<'a> {
                 }
             }
             if n_cand > 0 {
-                candidates[..n_cand].sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-                let top_k = n_cand.min(4);
+                candidates[..n_cand]
+                    .sort_unstable_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
+                let gc_safe_cnt = candidates[..n_cand].iter().filter(|c| c.0).count();
+                let pool_len = if gc_safe_cnt > 0 { gc_safe_cnt } else { n_cand };
+                let top_k = pool_len.min(4);
                 let pick = ((pos2 / 3).wrapping_mul(7).wrapping_add(pass_idx)) % top_k;
-                let (_, idx, cand) = candidates[pick];
+                let (_, _, idx, cand) = candidates[pick];
                 self.set_codon(
                     idx,
                     cand,
@@ -1434,7 +1470,8 @@ fn push_unresolved_span(
 }
 
 /// Runs deterministic multi-objective synonymous codon optimization, Twist/IDT synthesis QC,
-/// glass-box edit annotation, and `SantaLucia` (1998) PCR cloning primer design (`INV-DNA-CODON-OPT-1`).
+/// glass-box edit annotation, and `Owczarzy` (2008) / `SantaLucia` (1998) PCR cloning primer
+/// design (`INV-DNA-CODON-OPT-1`).
 ///
 /// # Errors
 /// Fails closed if `protein_residues` is empty, exceeds `16,384 aa`, contains non-canonical

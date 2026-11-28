@@ -46,6 +46,25 @@ pub struct DnaTranslationMetadataDto {
     pub trailing_partial_bases: u8,
 }
 
+/// Structured metadata emitted by [`translate_longest_orf`] when an in-frame canonical `ATG`
+/// coding sequence is truncated by a premature internal stop codon (`R8_04`).
+///
+/// Carried internally on [`TranslatedDnaOrf`] (non-wire) so `pvault-audit` can emit
+/// `AuditDiagnosticCode::InternalStopCodon` without mutating the `DnaTranslationMetadataDto`
+/// 4-surface JSON Schema (`INV-SCHEMA-IDL-1`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct PrematureStopTruncation {
+    /// 1-based forward-strand nucleotide coordinate of the first premature stop codon's first base.
+    pub stop_bp1: u32,
+    /// 1-based codon index of the first premature stop codon within the interrupted reading frame.
+    pub stop_codon_pos1: u16,
+    /// Number of premature internal stop codons encountered in the interrupted reading frame.
+    pub stop_count: u16,
+    /// `true` iff `longest_orf` shifted to a downstream start codon after the premature stop;
+    /// `false` iff the truncated upstream ORF won despite an uninterrupted in-frame continuation.
+    pub shifted_to_downstream_orf: bool,
+}
+
 /// Translated polypeptide alongside its [`DnaTranslationMetadataDto`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TranslatedDnaOrf {
@@ -54,6 +73,9 @@ pub struct TranslatedDnaOrf {
     /// 1-based residue positions immediately following stripped internal stop codons (for `Frame1`
     /// `INTERNAL_STOP_CODON` reporting).
     pub internal_stop_positions1: Vec<u16>,
+    /// Present when `translate_longest_orf` detected an upstream or late premature internal stop
+    /// codon truncating a forward `ATG`-initiated coding sequence (`R8_04`).
+    pub premature_stop_truncation: Option<PrematureStopTruncation>,
 }
 
 #[inline]
@@ -135,6 +157,64 @@ pub fn reverse_complement_bytes(dna: &[u8]) -> Vec<u8> {
         .collect()
 }
 
+/// Maximum 5' stop-free leader length (`bp`) before a forward canonical `ATG` considered a
+/// direct coding-sequence submission for premature internal-stop truncation detection (`R8_04`).
+const MAX_CDS_LEADER_BP: usize = 15;
+/// Maximum number of in-frame upstream stops tolerated before a downstream ORF shift (`R8_04`)
+/// so multi-kb plasmid backbones with dozens of random stops never false-positive.
+const MAX_UPSTREAM_PREMATURE_STOPS: usize = 3;
+/// Minimum uninterrupted in-frame sense codons downstream of an internal stop (after stripping
+/// trailing native terminal stop(s)) to classify an upstream-winning CDS as prematurely truncated.
+const MIN_DOWNSTREAM_CONTINUATION_CODONS: usize = 10;
+
+/// Closed 1-byte biological quality tier across `(has_terminal_stop, is_canonical_atg, is_forward)`.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum OrfStrandClass {
+    PartialRevAltStart = 0,
+    PartialFwdAltStart = 1,
+    CompleteRevAltStart = 2,
+    PartialRevAtg = 3,
+    CompleteFwdAltStart = 4,
+    PartialFwdAtg = 5,
+    CompleteRevAtg = 6,
+    CompleteFwdAtg = 7,
+}
+
+impl OrfStrandClass {
+    #[inline]
+    const fn classify(has_terminal_stop: bool, is_canonical_atg: bool, is_forward: bool) -> Self {
+        match (has_terminal_stop, is_canonical_atg, is_forward) {
+            (true, true, true) => Self::CompleteFwdAtg,
+            (true, true, false) => Self::CompleteRevAtg,
+            (false, true, true) => Self::PartialFwdAtg,
+            (true, false, true) => Self::CompleteFwdAltStart,
+            (false, true, false) => Self::PartialRevAtg,
+            (true, false, false) => Self::CompleteRevAltStart,
+            (false, false, true) => Self::PartialFwdAltStart,
+            (false, false, false) => Self::PartialRevAltStart,
+        }
+    }
+
+    /// Exact integer length multiplier yielding a strictly transitive, cycle-free total order that
+    /// ranks complete forward canonical `ATG` CDSs decisively ahead of unterminated or antisense
+    /// alt-start (`TTG`/`GTG`) plasmid shadows while preserving legitimate reverse-complement full
+    /// CDSs and partial 3'-runoff amplicons.
+    #[inline]
+    const fn length_weight(self) -> u64 {
+        match self {
+            Self::CompleteFwdAtg => 100,
+            Self::CompleteRevAtg => 50,
+            Self::PartialFwdAtg => 30,
+            Self::CompleteFwdAltStart => 25,
+            Self::PartialRevAtg => 15,
+            Self::CompleteRevAltStart => 10,
+            Self::PartialFwdAltStart => 8,
+            Self::PartialRevAltStart => 4,
+        }
+    }
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 struct OrfCandidate {
     aa_len: usize,
@@ -146,24 +226,51 @@ struct OrfCandidate {
 }
 
 impl OrfCandidate {
+    #[inline]
+    const fn is_forward(self) -> bool {
+        self.frame_rank < 3
+    }
+
+    #[inline]
+    fn weighted_score(self) -> u64 {
+        let cls = OrfStrandClass::classify(
+            self.has_terminal_stop,
+            self.is_canonical_atg,
+            self.is_forward(),
+        );
+        let len_u64 = u64::try_from(self.aa_len).unwrap_or(u64::MAX);
+        len_u64.saturating_mul(cls.length_weight())
+    }
+
     /// Strict canonical total order (`INV-DNA-SCI-FIDELITY-4`):
-    /// `aa_len` desc -> `has_terminal_stop` desc -> `is_canonical_atg` desc ->
-    /// `frame_rank` asc (`+1 > +2 > +3 > -1 > -2 > -3`) -> `start_offset0` asc.
+    /// `weighted_score` desc -> `has_terminal_stop` desc -> `is_canonical_atg` desc ->
+    /// `is_forward` desc -> `aa_len` desc -> `frame_rank` asc (`+1..+3, -1..-3`) -> `start_offset0` asc.
     #[inline]
     fn is_better_than(self, other: Self) -> bool {
         (
-            self.aa_len,
+            self.weighted_score(),
             self.has_terminal_stop,
             self.is_canonical_atg,
+            self.is_forward(),
+            self.aa_len,
             core::cmp::Reverse(self.frame_rank),
             core::cmp::Reverse(self.start_offset0),
         ) > (
-            other.aa_len,
+            other.weighted_score(),
             other.has_terminal_stop,
             other.is_canonical_atg,
+            other.is_forward(),
+            other.aa_len,
             core::cmp::Reverse(other.frame_rank),
             core::cmp::Reverse(other.start_offset0),
         )
+    }
+}
+
+#[inline]
+fn consider_candidate(cand: OrfCandidate, best: &mut Option<OrfCandidate>) {
+    if cand.aa_len >= 1 && best.is_none_or(|prev| cand.is_better_than(prev)) {
+        *best = Some(cand);
     }
 }
 
@@ -175,38 +282,58 @@ fn scan_strand_orfs(
 ) {
     let n = strand.len();
     for offset in 0..3usize {
+        let frame_rank = base_frame_rank + u8::try_from(offset).unwrap_or(0);
         let mut pos = offset;
         while pos + 3 <= n {
             if let Some(c0) = encode_codon(strand[pos], strand[pos + 1], strand[pos + 2])
                 && table.is_start_codon(c0)
             {
+                let is_alt = table.is_alt_start_codon(c0);
                 let mut end = pos + 3;
                 let mut has_stop = false;
+                let mut first_nested_atg: Option<usize> = None;
                 while end + 3 <= n {
-                    if let Some(c) = encode_codon(strand[end], strand[end + 1], strand[end + 2])
-                        && is_stop_codon(c)
-                    {
-                        has_stop = true;
-                        break;
+                    if let Some(c) = encode_codon(strand[end], strand[end + 1], strand[end + 2]) {
+                        if is_stop_codon(c) {
+                            has_stop = true;
+                            break;
+                        }
+                        if is_alt
+                            && first_nested_atg.is_none()
+                            && c == super::transl_tables::CODON_IDX_ATG
+                        {
+                            first_nested_atg = Some(end);
+                        }
                     }
                     end += 3;
                 }
-                let aa_len = (end - pos) / 3;
-                if aa_len >= 1 {
-                    let cand = OrfCandidate {
-                        aa_len,
+                consider_candidate(
+                    OrfCandidate {
+                        aa_len: (end - pos) / 3,
                         has_terminal_stop: has_stop,
-                        is_canonical_atg: !table.is_alt_start_codon(c0),
-                        frame_rank: base_frame_rank + u8::try_from(offset).unwrap_or(0),
+                        is_canonical_atg: !is_alt,
+                        frame_rank,
                         start_offset0: pos,
-                        alt_start_used: table.is_alt_start_codon(c0),
-                    };
-                    if best.is_none_or(|prev| cand.is_better_than(prev)) {
-                        *best = Some(cand);
-                    }
+                        alt_start_used: is_alt,
+                    },
+                    best,
+                );
+                // If an upstream alt-start (GTG/TTG) enclosed a canonical ATG before the stop,
+                // evaluate that first nested canonical ATG in the same O(N) pass so upstream
+                // 5' UTR / MCS GTG/TTG triplets never shadow the real ATG CDS.
+                if let Some(atg_pos) = first_nested_atg {
+                    consider_candidate(
+                        OrfCandidate {
+                            aa_len: (end - atg_pos) / 3,
+                            has_terminal_stop: has_stop,
+                            is_canonical_atg: true,
+                            frame_rank,
+                            start_offset0: atg_pos,
+                            alt_start_used: false,
+                        },
+                        best,
+                    );
                 }
-                // Advance past the stop (if found) or end of frame because any nested start
-                // inside this same stop-bounded span is strictly shorter.
                 pos = if has_stop { end + 3 } else { n };
                 continue;
             }
@@ -215,10 +342,144 @@ fn scan_strand_orfs(
     }
 }
 
-/// Finds and translates the longest start-initiated ORF across all 6 reading frames
+/// Finds the first stop-free canonical `ATG` at byte offset `<= MAX_CDS_LEADER_BP` in forward frame
+/// `frame_offset` (`0, 1, 2`). Returns `None` if a stop codon precedes the first `ATG` or no `ATG`
+/// occurs within the leader window.
+fn find_leading_forward_atg(dna: &[u8], frame_offset: usize) -> Option<usize> {
+    let mut pos = frame_offset;
+    while pos + 3 <= dna.len() && pos <= MAX_CDS_LEADER_BP {
+        if let Some(c) = encode_codon(dna[pos], dna[pos + 1], dna[pos + 2]) {
+            if is_stop_codon(c) {
+                return None;
+            }
+            if c == super::transl_tables::CODON_IDX_ATG {
+                return Some(pos);
+            }
+        }
+        pos += 3;
+    }
+    None
+}
+
+/// Strips `0..=2` trailing partial bases and any trailing native terminal stop codon(s) at the 3'
+/// end of forward frame `frame_offset`, returning the exclusive byte offset of the last sense codon.
+fn frame_effective_end_bp0(dna: &[u8], frame_offset: usize) -> usize {
+    if dna.len() < frame_offset + 3 {
+        return frame_offset;
+    }
+    let mut end = frame_offset + ((dna.len() - frame_offset) / 3) * 3;
+    while end >= frame_offset + 3 {
+        let base = end - 3;
+        if let Some(c) = encode_codon(dna[base], dna[base + 1], dna[base + 2])
+            && is_stop_codon(c)
+        {
+            end = base;
+        } else {
+            break;
+        }
+    }
+    end
+}
+
+/// Detects whether a forward `ATG`-initiated coding sequence (`first_atg <= MAX_CDS_LEADER_BP`)
+/// suffered premature internal-stop truncation (`R8_04`):
+/// - Branch A (`shifted_to_downstream_orf = true`): winner is a downstream ORF in the same forward
+///   frame separated from the leading `ATG` by `1..=3` in-frame stops.
+/// - Branch B (`shifted_to_downstream_orf = false`): leading `ATG` hits an internal stop followed
+///   by `>= 10` uninterrupted sense codons up to the 3' terminal-stop-stripped end of the frame.
+fn detect_premature_stop_truncation(
+    dna: &[u8],
+    winner: OrfCandidate,
+) -> Option<PrematureStopTruncation> {
+    // Branch A: winner shifted downstream within its own forward reading frame.
+    if winner.is_forward() {
+        let frame_offset = usize::from(winner.frame_rank);
+        if let Some(first_atg) = find_leading_forward_atg(dna, frame_offset)
+            && first_atg < winner.start_offset0
+        {
+            let mut first_stop_bp0: Option<usize> = None;
+            let mut stop_count = 0usize;
+            let mut pos = first_atg + 3;
+            while pos + 3 <= winner.start_offset0 {
+                if let Some(c) = encode_codon(dna[pos], dna[pos + 1], dna[pos + 2])
+                    && is_stop_codon(c)
+                {
+                    if first_stop_bp0.is_none() {
+                        first_stop_bp0 = Some(pos);
+                    }
+                    stop_count += 1;
+                }
+                pos += 3;
+            }
+            if let Some(s_bp0) = first_stop_bp0
+                && (1..=MAX_UPSTREAM_PREMATURE_STOPS).contains(&stop_count)
+            {
+                return Some(PrematureStopTruncation {
+                    stop_bp1: u32::try_from(s_bp0 + 1).unwrap_or(u32::MAX),
+                    stop_codon_pos1: u16::try_from((s_bp0 - first_atg) / 3 + 1).unwrap_or(u16::MAX),
+                    stop_count: u16::try_from(stop_count).unwrap_or(u16::MAX),
+                    shifted_to_downstream_orf: true,
+                });
+            }
+        }
+    }
+
+    // Branch B: leading forward ATG truncated early while >= 10 uninterrupted in-frame sense
+    // codons continue to the 3' terminal-stop-stripped end of that reading frame.
+    let candidate_frames: [usize; 2] = if winner.is_forward() {
+        [usize::from(winner.frame_rank), 0]
+    } else {
+        [0, 0]
+    };
+    let n_frames = if winner.is_forward() && winner.frame_rank != 0 {
+        2
+    } else {
+        1
+    };
+    for &frame_offset in &candidate_frames[..n_frames] {
+        let Some(first_atg) = find_leading_forward_atg(dna, frame_offset) else {
+            continue;
+        };
+        let eff_end = frame_effective_end_bp0(dna, frame_offset);
+        if eff_end <= first_atg + 3 {
+            continue;
+        }
+        let mut first_stop_bp0: Option<usize> = None;
+        let mut stop_count = 0usize;
+        let mut pos = first_atg + 3;
+        while pos + 3 <= eff_end {
+            if let Some(c) = encode_codon(dna[pos], dna[pos + 1], dna[pos + 2])
+                && is_stop_codon(c)
+            {
+                if first_stop_bp0.is_none() {
+                    first_stop_bp0 = Some(pos);
+                }
+                stop_count += 1;
+            }
+            pos += 3;
+        }
+        if stop_count == 1
+            && let Some(s_bp0) = first_stop_bp0
+            && (eff_end - (s_bp0 + 3)) / 3 >= MIN_DOWNSTREAM_CONTINUATION_CODONS
+        {
+            return Some(PrematureStopTruncation {
+                stop_bp1: u32::try_from(s_bp0 + 1).unwrap_or(u32::MAX),
+                stop_codon_pos1: u16::try_from((s_bp0 - first_atg) / 3 + 1).unwrap_or(u16::MAX),
+                stop_count: 1,
+                shifted_to_downstream_orf: false,
+            });
+        }
+    }
+    None
+}
+
+/// Finds and translates the highest-confidence start-initiated ORF across all 6 reading frames
 /// (`+1, +2, +3, -1, -2, -3`) on cleaned uppercase DNA bytes (`U` normalized to `T`).
 ///
-/// Accepts both stop-terminated ORFs and 3'-run-off CDS amplicons without a terminal stop codon.
+/// Ranks complete stop-terminated forward canonical `ATG` ORFs decisively ahead of unterminated
+/// or antisense alt-start (`GTG`/`TTG`) plasmid shadow ORFs while still supporting legitimate
+/// reverse-complement full CDSs and 3'-runoff partial amplicons. Detects upstream/late premature
+/// internal stops in forward `ATG`-initiated CDSs (`PrematureStopTruncation`).
 /// Returns `None` if no start-initiated ORF (`>= 1` codon) exists across any of the 6 frames.
 #[must_use]
 pub fn translate_longest_orf(dna: &[u8], table: DnaTranslTable) -> Option<TranslatedDnaOrf> {
@@ -231,6 +492,7 @@ pub fn translate_longest_orf(dna: &[u8], table: DnaTranslTable) -> Option<Transl
     scan_strand_orfs(&rev, table, 3, &mut best);
 
     let winner = best?;
+    let premature_stop_truncation = detect_premature_stop_truncation(dna, winner);
     let is_rev = winner.frame_rank >= 3;
     let strand = if is_rev { &rev } else { dna };
     let cds_bp_len = winner.aa_len * 3;
@@ -276,10 +538,11 @@ pub fn translate_longest_orf(dna: &[u8], table: DnaTranslTable) -> Option<Transl
             cds_bp_span: DnaBpSpan1 { start_bp1, end_bp1 },
             original_cds_dna,
             alt_start_used: winner.alt_start_used,
-            internal_stop_count: 0,
+            internal_stop_count: premature_stop_truncation.map_or(0, |t| t.stop_count),
             trailing_partial_bases: 0,
         },
         internal_stop_positions1: Vec::new(),
+        premature_stop_truncation,
     })
 }
 
@@ -352,5 +615,6 @@ pub fn translate_frame1(dna: &[u8], table: DnaTranslTable) -> Option<TranslatedD
             trailing_partial_bases,
         },
         internal_stop_positions1,
+        premature_stop_truncation: None,
     })
 }

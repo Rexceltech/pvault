@@ -874,11 +874,12 @@ fn read_audit_dna_summary(
     if let Some(want) = filter_chain {
         filtered.chains.retain(|c| c.chain_id == want);
     }
-    let full_payload = json!({
+    let mut full_payload = json!({
         "handle": stored.handle_id.to_string(),
-        "section": "summary",
+        "section": "dna",
         "dna": filtered,
     });
+    crate::compaction::normalize_mcp_json_floats(&mut full_payload);
     if fits_dna_resource_budget(uri, &full_payload)? {
         return wrap_audit_resource_contents(uri, &full_payload);
     }
@@ -918,13 +919,14 @@ fn read_audit_dna_summary(
     loop {
         let mut compact = json!({
             "handle": stored.handle_id.to_string(),
-            "section": "summary",
+            "section": "dna",
             "dna": filtered,
             "drilldown_uris": drilldown_uris,
         });
         if omitted_chains_count > 0 {
             compact["omitted_chains_count"] = json!(omitted_chains_count);
         }
+        crate::compaction::normalize_mcp_json_floats(&mut compact);
         if fits_dna_resource_budget(uri, &compact)? {
             return wrap_audit_resource_contents(uri, &compact);
         }
@@ -954,8 +956,8 @@ fn read_audit_dna_view(
     let filter_chain = parse_query_u32(query, "chain_id")?;
     let format =
         parse_query_str(query, "format").map_or_else(|| "json".to_owned(), str::to_ascii_lowercase);
-    let section = parse_query_str(query, "section")
-        .map_or_else(|| "summary".to_owned(), str::to_ascii_lowercase);
+    let section =
+        parse_query_str(query, "section").map_or_else(|| "dna".to_owned(), str::to_ascii_lowercase);
     let offset = parse_query_usize(query, "offset")?.unwrap_or(0);
     let limit = parse_query_usize(query, "limit")?.unwrap_or(DEFAULT_AUDIT_RAW_SLICE_LIMIT);
 
@@ -997,9 +999,11 @@ fn read_audit_dna_view(
     match section.as_str() {
         "edits" => read_audit_dna_edits_page(stored, uri, &dna_sec, filter_chain, query),
         "seq" => read_audit_dna_seq_chunk(stored, uri, &dna_sec, filter_chain, offset, limit),
-        "summary" => read_audit_dna_summary(stored, uri, dna_sec, filter_chain),
+        "dna" | "summary" => read_audit_dna_summary(stored, uri, dna_sec, filter_chain),
         other => {
-            anyhow::bail!("Invalid DNA section '{other}'; expected 'summary', 'seq', or 'edits'")
+            anyhow::bail!(
+                "Invalid DNA section '{other}'; expected 'dna', 'summary', 'seq', or 'edits'"
+            )
         }
     }
 }
@@ -1917,5 +1921,95 @@ mod tests {
             offset = next;
         }
         assert_eq!(rebuilt, raw_payload);
+    }
+
+    #[test]
+    fn test_wave1_pr2_audit_dna_resource_section_and_clean_float_rounding() {
+        let mut store = AuditReportStore::new();
+        // Deliberately embed IEEE-754 f32->f64 widening candidates (0.55f32 -> 0.550000011920929,
+        // 60.2f32 -> 60.20000076293945, 51.3f32 -> 51.29999923706055) via ConstructDnaReportDto.
+        let dna = pvault_audit::ConstructDnaReportDto {
+            input_mode: pvault_core::dna::DnaInputMode::LongestOrf,
+            dna_resource_uri: None,
+            chains: vec![pvault_audit::ChainDnaReportDto {
+                chain_id: 2,
+                header: "DNA_ROUNDING_TEST".to_owned(),
+                translation: None,
+                optimization: Some(pvault_core::dna::DnaOptimizationResultDto {
+                    host: pvault_core::dna::DnaCodonHost::EColiK12,
+                    transl_table: pvault_core::dna::DnaTranslTable::Bacterial11,
+                    optimized_dna: Some("ATGCAGATCTTCGTGAAGACCCTGACCGGCTAA".to_owned()),
+                    length_bp: 33,
+                    includes_stop_codon: true,
+                    dna_spilled: false,
+                    before_qc: None,
+                    after_qc: pvault_core::dna::DnaQcMetricsDto {
+                        cai: 0.55f32,
+                        gc_pct: 51.3f32,
+                        min_window_gc_pct: 48.2f32,
+                        max_window_gc_pct: 54.6f32,
+                        rare_codon_stalls: 0,
+                        restriction_hits: 0,
+                        cryptic_motif_hits: 0,
+                        homopolymer_runs: 0,
+                        direct_repeat_hits: 0,
+                        five_prime_hairpin_stem_bp: 3,
+                        twist_idt_ready: true,
+                    },
+                    edits_total_count: 0,
+                    edits: Vec::new(),
+                    forward_primer: Some(pvault_core::dna::CloningPrimerDto {
+                        direction: pvault_core::dna::PrimerDirection::Forward,
+                        annealing_seq: "ATGCAGATCTTCGTGAAGAC".to_owned(),
+                        overhang_seq: String::new(),
+                        full_seq: "ATGCAGATCTTCGTGAAGAC".to_owned(),
+                        length_bp: 20,
+                        annealing_length_bp: 20,
+                        tm_c: 60.2f32,
+                        gc_pct: 45.0f32,
+                    }),
+                    reverse_primer: None,
+                }),
+                skipped_reason: None,
+            }],
+        };
+        let raw_doc = serde_json::to_string(&json!({ "dna": dna })).expect("serialize raw");
+        let handle = store
+            .insert(
+                Some("sprot2503".to_owned()),
+                None,
+                2,
+                "pass".to_owned(),
+                std::sync::Arc::from(raw_doc),
+            )
+            .expect("insert handle");
+
+        for uri in [
+            format!("pvault://audit/@{handle}/dna"),
+            format!("pvault://audit/@{handle}/dna?section=dna"),
+            format!("pvault://audit/@{handle}/dna?section=summary"),
+        ] {
+            let resp = read_audit_resource_payload(&mut store, &uri).expect("read dna resource");
+            let frame_len = serde_json::to_string(&resp).expect("json").len();
+            assert!(
+                frame_len < crate::MAX_MCP_RESPONSE_BYTES,
+                "DNA resource {uri} exceeded INV-5.1 16 KiB ceiling: {frame_len} B"
+            );
+            let text = resp["contents"][0]["text"].as_str().expect("text json");
+            assert!(
+                !text.contains("0.5500000") && !text.contains("60.200000"),
+                "Unrounded f32->f64 widening tail leaked in {uri}: {text}"
+            );
+            let parsed: Value = serde_json::from_str(text).expect("parse dna json");
+            assert_eq!(parsed["section"], json!("dna"));
+            assert_eq!(
+                parsed["dna"]["chains"][0]["optimization"]["after_qc"]["cai"],
+                json!(0.55)
+            );
+            assert_eq!(
+                parsed["dna"]["chains"][0]["optimization"]["forward_primer"]["tm_c"],
+                json!(60.2)
+            );
+        }
     }
 }

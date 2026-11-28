@@ -130,16 +130,25 @@ fn wave2_pr6_pre_residue_stage_handles_large_cds_rna_and_short_frame1() {
     );
     assert_eq!(parsed_f1.dna_translations.len(), 1);
 
-    // 4. Real protein sequence under LongestOrf passes through untouched with 0 DNA translations
+    // 4. Real protein sequence under explicit LongestOrf fails closed with INVALID_SEQUENCE_INPUT
+    //    (zero implicit fallback to protein mode; INV-DNA-FAIL-CLOSED-1).
     let protein = ">Ubiquitin_WT\nMQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG";
     let parsed_prot = parse_audit_chains_tolerant_with_dna(
         protein,
         DnaInputMode::LongestOrf,
         DnaTranslTable::Standard1,
     );
-    assert_eq!(parsed_prot.chains.len(), 1);
-    assert_eq!(parsed_prot.chains[0].residues.len(), 76);
+    assert!(
+        parsed_prot.chains.is_empty(),
+        "Explicit LongestOrf must fail closed on protein amino-acid letters (got {} chains)",
+        parsed_prot.chains.len()
+    );
     assert!(parsed_prot.dna_translations.is_empty());
+    assert!(
+        parsed_prot.issues.iter().any(|i| {
+            i.code == AuditDiagnosticCode::InvalidSequenceInput && i.chain_id.is_none()
+        })
+    );
 
     // 5. Invalid custom enzyme fails closed
     let (_tmp, svc, _) = build_polymorphic_audit_test_service();
