@@ -800,6 +800,41 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         self.audit_construct_with_cluster_pin(query, ClusterPin::None)
     }
 
+    fn resolve_initial_cluster_pin(
+        self,
+        query_selector: Option<pvault_query::reader::ClusterSelector<'_>>,
+        initial_pin: ClusterPin,
+    ) -> anyhow::Result<ClusterPin> {
+        if let Some(sel) = query_selector {
+            return Ok(ClusterPin::UserExplicit(
+                self.reader().resolve_cluster(sel)?,
+            ));
+        }
+        if let Some(cid) = initial_pin.cluster_id() {
+            let _ = self
+                .reader()
+                .resolve_cluster(pvault_query::reader::ClusterSelector::ById(cid))?;
+        }
+        Ok(initial_pin)
+    }
+
+    fn build_effective_audit_query<'q>(
+        query: &ConstructAuditQuery<'q>,
+        sanitized_vault: Option<&'q str>,
+        cluster_pin: ClusterPin,
+        candidate_seqs: Option<&'q RoaringBitmap>,
+    ) -> ConstructAuditQuery<'q> {
+        let mut effective = query.clone();
+        effective.vault_name = sanitized_vault;
+        effective.candidate_seqs = candidate_seqs;
+        if effective.cluster_selector.is_none()
+            && let Some(cid) = cluster_pin.user_explicit_id()
+        {
+            effective.cluster_selector = Some(pvault_query::reader::ClusterSelector::ById(cid));
+        }
+        effective
+    }
+
     /// Executes the unified fast pre-flight Construct Audit with explicit [`ClusterPin`]
     /// provenance (`INV-SEAM-PIN-2`, `INV-SEAM-COHERENCE-HOOK-1`).
     pub(crate) fn audit_construct_with_cluster_pin(
@@ -815,10 +850,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let raw_parents = self.resolve_explicit_parent_chains(query)?;
         let raw_is_empty = query.fasta_or_seq.trim().is_empty();
         let mut parsed = Self::validate_dna_and_parse_chains(query, empty_entry_issues)?;
-        let mut cluster_pin = match query.cluster_selector {
-            Some(sel) => ClusterPin::UserExplicit(self.reader().resolve_cluster(sel)?),
-            None => initial_pin,
-        };
+        let mut cluster_pin =
+            self.resolve_initial_cluster_pin(query.cluster_selector, initial_pin)?;
         let mut seeded_unique_member_sid: Option<SeqId> = None;
         let mut seeded_from_parent = false;
 
@@ -847,11 +880,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             );
         }
 
-        let mut effective_query = query.clone();
-        effective_query.vault_name = sanitized_vault.as_deref();
-        if seeded_unique_member_sid.is_some() {
-            effective_query.candidate_seqs = self.universe_mask();
-        }
+        let effective_query = Self::build_effective_audit_query(
+            query,
+            sanitized_vault.as_deref(),
+            cluster_pin,
+            seeded_unique_member_sid.map_or(query.candidate_seqs, |_| self.0.universe_mask()),
+        );
         let chain_modes = self.classify_audit_chain_modes(
             &parsed,
             cluster_pin,

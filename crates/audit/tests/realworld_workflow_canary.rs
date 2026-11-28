@@ -292,11 +292,52 @@ fn canary_monomer_dms_batch_parent_and_explicit_pin_no_solved_pdb_drift() {
     assert_promoted_clean_template(&rep_parent_dms, "2FOU_A", "parent + DMS");
 
     // 6. Explicit user `--cluster-id` pin remains valid under `check_report_coherence_for_pin`
+    //    and matches direct `ClusterPin::UserExplicit(cid)` invocation with `cluster_selector: None`.
     let mut explicit_q = ConstructAuditQuery::new(&wt_fasta);
     explicit_q.cluster_selector = Some(ClusterSelector::ById(cid));
     let rep_explicit = svc.audit_construct(&explicit_q).expect("explicit pin");
     assert!(
         check_report_coherence_for_pin(&rep_explicit, ClusterPin::UserExplicit(cid)).is_empty()
+    );
+    assert_user_explicit_pin_parity_and_bounds(&svc, &wt_fasta, cid, &rep_explicit);
+}
+
+fn assert_user_explicit_pin_parity_and_bounds(
+    svc: &VaultService<LocalMmapStorage>,
+    wt_fasta: &str,
+    cid: ClusterId,
+    rep_explicit: &pvault_audit::ConstructAuditReportDto,
+) {
+    let rep_explicit_via_pin = svc
+        .audit_construct_with_cluster_pin(
+            &ConstructAuditQuery::new(wt_fasta),
+            ClusterPin::UserExplicit(cid),
+        )
+        .expect("explicit pin via trait param");
+    assert_eq!(
+        rep_explicit_via_pin.chains[0].surface_audit, rep_explicit.chains[0].surface_audit,
+        "UserExplicit pin via audit_construct_with_cluster_pin must match query.cluster_selector"
+    );
+    assert_eq!(
+        rep_explicit_via_pin.chains[0].construct_fitness, rep_explicit.chains[0].construct_fitness,
+        "UserExplicit pin must synchronize downstream explicit_cluster_selector gates"
+    );
+    let oob_cid = ClusterId::new(999_999).expect("oob cid");
+    assert!(
+        svc.audit_construct_with_cluster_pin(
+            &ConstructAuditQuery::new(wt_fasta),
+            ClusterPin::UserExplicit(oob_cid),
+        )
+        .is_err(),
+        "Out-of-bounds UserExplicit ClusterPin must fail closed with Err"
+    );
+    assert!(
+        svc.audit_construct_with_cluster_pin(
+            &ConstructAuditQuery::new(wt_fasta),
+            ClusterPin::AutoSeededForSuite(oob_cid),
+        )
+        .is_err(),
+        "Out-of-bounds AutoSeededForSuite ClusterPin must fail closed with Err"
     );
 }
 
