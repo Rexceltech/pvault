@@ -650,6 +650,10 @@ fn rw20_coherence_rules_23_and_24_detect_every_invalid_scope_and_attribution() {
 
     // Valid DomainScoped + valid non-primary attribution -> 0 violations
     rep.chains[0].construct_fitness = Some(ConstructFitnessSummary {
+        mutated_positions: 3,
+        delta_e_indep: -2.4,
+        delta_e_total: -2.4,
+        effect_class: Some(pvault_core::epistasis::MutationalEffectClass::Destabilizing),
         fitness_scope: Some(FitnessScope::DomainScoped {
             scored_span: cspan(94, 292),
             cargo_coverage_pct: 60.8,

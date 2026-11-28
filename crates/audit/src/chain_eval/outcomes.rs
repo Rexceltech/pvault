@@ -549,6 +549,13 @@ pub(crate) enum FitnessEvalOutcome {
         aligned_pct_id: f32,
         reference: ReferenceAnchor,
     },
+    /// All parent-relative mutations lie strictly outside the aligned MSA / 3D scored span
+    /// (zero scored in-domain mutations), so emitting `ΔE = 0.0 / nearly_neutral` would be
+    /// misleading (`INV-1`, `COH-FITNESS-UNSCORED-ZERO-1`).
+    AbstainedParentMutationsOutsideDomain {
+        unscored_positions: Vec<ConstructPos1>,
+        reference: ReferenceAnchor,
+    },
     #[default]
     NotApplicable,
 }
@@ -618,6 +625,7 @@ impl FitnessEvalOutcome {
             | Self::AbstainedLowCoverage { .. }
             | Self::AbstainedShallowClade { .. }
             | Self::AbstainedUnanchoredOrtholog { .. }
+            | Self::AbstainedParentMutationsOutsideDomain { .. }
             | Self::NotApplicable => None,
         }
     }
@@ -636,7 +644,8 @@ impl FitnessEvalOutcome {
             }
             Self::AbstainedLowIdentity { reference, .. }
             | Self::AbstainedLowCoverage { reference, .. }
-            | Self::AbstainedUnanchoredOrtholog { reference, .. } => {
+            | Self::AbstainedUnanchoredOrtholog { reference, .. }
+            | Self::AbstainedParentMutationsOutsideDomain { reference, .. } => {
                 reference.is_structure_template()
             }
             Self::AbstainedShallowClade { .. } | Self::NotApplicable => false,
@@ -673,6 +682,30 @@ impl FitnessEvalOutcome {
     /// internal gaps or leaking excised `unscored_out_of_domain_positions` (`INV-PR4-FITNESS-SCOPE-1`).
     #[must_use]
     pub(crate) fn for_cropped_span(&self, rec_span: ConstructSpan1) -> Self {
+        if let Self::AbstainedParentMutationsOutsideDomain {
+            unscored_positions,
+            reference,
+        } = self
+        {
+            let rs = rec_span.start_1based();
+            let re = rec_span.end_1based();
+            let retained: Vec<ConstructPos1> = unscored_positions
+                .iter()
+                .copied()
+                .filter(|p| {
+                    let v = p.get();
+                    v >= rs && v <= re
+                })
+                .collect();
+            return if retained.is_empty() {
+                Self::NotApplicable
+            } else {
+                Self::AbstainedParentMutationsOutsideDomain {
+                    unscored_positions: retained,
+                    reference: reference.clone(),
+                }
+            };
+        }
         let Self::Scored {
             summary,
             verdict,

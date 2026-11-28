@@ -1505,7 +1505,8 @@ pub fn evaluate_mpnn_3d_only_construct_with_options(
                 .then(|| MutationalEffectClass::from_delta_e(delta_e_total)),
             reference_accession,
             reference_pct_id,
-            mpnn_3d_delta_e: Some(scored.raw_mpnn_nats),
+            mpnn_3d_delta_e: (scored.mpnn_nats_finite && scored.raw_mpnn_nats.is_finite())
+                .then_some(scored.raw_mpnn_nats),
             fitness_source: Some(FitnessSource::Mpnn3dOnly),
             fitness_scope: None,
             unscored_out_of_domain_positions: Vec::new(),
@@ -1528,6 +1529,7 @@ struct Mpnn3dScoringContext<'a> {
 
 struct Mpnn3dCandidateScore {
     raw_mpnn_nats: f32,
+    mpnn_nats_finite: bool,
     indel_bits: f32,
     worst_buried_core_site_bits: Option<f32>,
     top_defect: String,
@@ -1716,6 +1718,7 @@ fn score_aligned_candidate_mpnn_3d_only(
     let mpnn_ddg_nats = ctx.mpnn_ddg_nats;
     let buried_core_atom_mask = ctx.buried_core_atom_mask;
     let (mut raw_mpnn_nats, mut indel_bits) = (0.0_f32, 0.0_f32);
+    let mut mpnn_nats_finite = true;
     let (mut worst_buried_core_site_bits, mut worst_sub, mut worst_indel) = (None, None, None);
     let (mut prev, mut first_r, mut last_r) = (None, None, None);
 
@@ -1766,6 +1769,8 @@ fn score_aligned_candidate_mpnn_3d_only(
                     q_aa.to_char()
                 );
                 update_worst_defect(&mut worst_sub, (bits, desc));
+            } else {
+                mpnn_nats_finite = false;
             }
         }
     }
@@ -1788,6 +1793,7 @@ fn score_aligned_candidate_mpnn_3d_only(
 
     Mpnn3dCandidateScore {
         raw_mpnn_nats,
+        mpnn_nats_finite,
         indel_bits,
         worst_buried_core_site_bits,
         top_defect,
@@ -1913,7 +1919,8 @@ fn score_single_mpnn_batch_entry(
         construct_label: label,
         mutated_sites: pair_id.total_mutated_positions,
         raw_bits: mpnn_nats_to_bits(scored.raw_mpnn_nats) + scored.indel_bits,
-        raw_mpnn_nats: Some(scored.raw_mpnn_nats),
+        raw_mpnn_nats: (scored.mpnn_nats_finite && scored.raw_mpnn_nats.is_finite())
+            .then_some(scored.raw_mpnn_nats),
         pct_id_to_ref: pct_id,
         outlier_rank: 0,
         top_defect: scored.top_defect,
@@ -1937,7 +1944,39 @@ pub fn evaluate_mpnn_3d_only_batch(
     )
 }
 
-fn resolve_mpnn_batch_mode_and_anchor(raw_cands: &[RawMpnnBatchCand]) -> (BatchRankingMode, f32) {
+#[derive(Copy, Clone, Debug)]
+struct MpnnBatchAnchor {
+    ranking_mode: BatchRankingMode,
+    bits_anchor: f32,
+    mpnn_nats_anchor: Option<f32>,
+}
+
+fn median_sorted_f32(mut vals: Vec<f32>) -> Option<f32> {
+    if vals.is_empty() {
+        return None;
+    }
+    vals.sort_by(f32::total_cmp);
+    let mid = vals.len() / 2;
+    let med = if vals.len() % 2 == 1 {
+        vals[mid]
+    } else {
+        f32::midpoint(vals[mid - 1], vals[mid])
+    };
+    med.is_finite().then_some(med)
+}
+
+#[inline]
+fn anchor_mpnn_nats(cand_nats: Option<f32>, anchor_nats: Option<f32>) -> Option<f32> {
+    let raw = cand_nats.filter(|v| v.is_finite())?;
+    let anc = anchor_nats.filter(|v| v.is_finite())?;
+    let diff = raw - anc;
+    if !diff.is_finite() {
+        return None;
+    }
+    Some(if diff == 0.0 { 0.0 } else { diff })
+}
+
+fn resolve_mpnn_batch_mode_and_anchor(raw_cands: &[RawMpnnBatchCand]) -> MpnnBatchAnchor {
     let aligned_scores: Vec<f32> = raw_cands
         .iter()
         .filter(|c| c.outlier_rank == 0)
@@ -1952,20 +1991,26 @@ fn resolve_mpnn_batch_mode_and_anchor(raw_cands: &[RawMpnnBatchCand]) -> (BatchR
     } else {
         BatchRankingMode::DivergentOrtholog
     };
-    let median_anchor =
-        if ranking_mode == BatchRankingMode::DivergentOrtholog && !aligned_scores.is_empty() {
-            let mut sorted = aligned_scores;
-            sorted.sort_by(f32::total_cmp);
-            let mid = sorted.len() / 2;
-            if sorted.len() % 2 == 1 {
-                sorted[mid]
-            } else {
-                f32::midpoint(sorted[mid - 1], sorted[mid])
-            }
-        } else {
-            0.0
-        };
-    (ranking_mode, median_anchor)
+    if ranking_mode == BatchRankingMode::DivergentOrtholog && !aligned_scores.is_empty() {
+        let bits_anchor = median_sorted_f32(aligned_scores).unwrap_or(0.0);
+        let aligned_nats: Option<Vec<f32>> = raw_cands
+            .iter()
+            .filter(|c| c.outlier_rank == 0)
+            .map(|c| c.raw_mpnn_nats.filter(|v| v.is_finite()))
+            .collect();
+        let mpnn_nats_anchor = aligned_nats.and_then(median_sorted_f32);
+        MpnnBatchAnchor {
+            ranking_mode,
+            bits_anchor,
+            mpnn_nats_anchor,
+        }
+    } else {
+        MpnnBatchAnchor {
+            ranking_mode,
+            bits_anchor: 0.0,
+            mpnn_nats_anchor: Some(0.0),
+        }
+    }
 }
 
 /// Evaluates `1..=128` batch candidate constructs under orphan `Mpnn3dOnly` scoring with optional
@@ -2045,7 +2090,7 @@ pub fn evaluate_mpnn_3d_only_batch_with_3d_options(
         )?);
     }
 
-    let (ranking_mode, median_anchor) = resolve_mpnn_batch_mode_and_anchor(&raw_cands);
+    let anchor = resolve_mpnn_batch_mode_and_anchor(&raw_cands);
 
     let mut ranked: Vec<(u8, ConstructBatchRankEntry)> = raw_cands
         .into_iter()
@@ -2054,12 +2099,19 @@ pub fn evaluate_mpnn_3d_only_batch_with_3d_options(
             let score = if is_outlier {
                 c.raw_bits
             } else {
-                c.raw_bits - median_anchor
+                let s = c.raw_bits - anchor.bits_anchor;
+                if s == 0.0 { 0.0 } else { s }
             };
-            let effect_class = if !is_outlier && ranking_mode == BatchRankingMode::ParentAnchored {
-                Some(MutationalEffectClass::from_delta_e(score))
-            } else {
+            let effect_class =
+                if !is_outlier && anchor.ranking_mode == BatchRankingMode::ParentAnchored {
+                    Some(MutationalEffectClass::from_delta_e(score))
+                } else {
+                    None
+                };
+            let mpnn_3d_delta_e = if is_outlier {
                 None
+            } else {
+                anchor_mpnn_nats(c.raw_mpnn_nats, anchor.mpnn_nats_anchor)
             };
             (
                 c.outlier_rank,
@@ -2074,9 +2126,9 @@ pub fn evaluate_mpnn_3d_only_batch_with_3d_options(
                     ultraconserved_violations: 0,
                     effect_class,
                     is_unaligned_outlier: is_outlier,
-                    ranking_mode,
+                    ranking_mode: anchor.ranking_mode,
                     top_defect: c.top_defect,
-                    mpnn_3d_delta_e: c.raw_mpnn_nats,
+                    mpnn_3d_delta_e,
                     fitness_source: (!is_outlier).then_some(FitnessSource::Mpnn3dOnly),
                 },
             )

@@ -1581,6 +1581,102 @@ fn append_destabilizing_fitness_warning(
     );
 }
 
+fn append_parent_mutations_outside_domain_diagnostic(
+    chain: &ChainViabilityDto,
+    unscored_positions: &[ConstructPos1],
+    reference: &crate::chain_eval::outcomes::ReferenceAnchor,
+    out: &mut Vec<ConstructDiagnosticItemDto>,
+) {
+    let ref_label = reference.format_score_reference_label();
+    let preview = unscored_positions
+        .iter()
+        .take(4)
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let extra = unscored_positions.len().saturating_sub(4);
+    let pos_clause = if extra > 0 {
+        format!("aa {preview} (+{extra} more)")
+    } else if !preview.is_empty() {
+        format!("aa {preview}")
+    } else {
+        "outside the scored domain".to_owned()
+    };
+    let scoring_subject = if reference.is_structure_template() {
+        "3D structural ΔE fitness scoring (Dauparas et al., 2022; ProteinMPNN)"
+    } else {
+        "Mutational ΔE fitness scoring"
+    };
+    out.push(
+        ConstructDiagnosticItemDto::for_chain(
+            chain,
+            ConstructDiagnosticSeverity::Skipped,
+            ConstructDiagnosticCategory::EvolutionaryEpistasis,
+            None,
+            AuditDiagnosticCode::ParentMutationsOutsideScoredDomain,
+            format!(
+                "{scoring_subject} abstained: all {} mutation(s) relative to {ref_label} ({pos_clause}) lie strictly outside the scored alignment/template domain (0 scored in-domain mutations; zero ΔE is omitted rather than falsely reported as nearly neutral).",
+                unscored_positions.len()
+            ),
+        )
+        .with_remediation(
+            "Audit against a deeper sequence vault covering the mutated terminus/domain (e.g., uniref30_2601) or provide a full-length 3D structure template covering the mutated site(s).",
+        ),
+    );
+}
+
+#[derive(Copy, Clone)]
+struct UnanchoredSkipHints {
+    has_confirmed_active_site_defect: bool,
+    has_batch_construct_seqs: bool,
+    has_dms_span: bool,
+}
+
+fn append_unanchored_ortholog_fitness_skipped(
+    chain: &ChainViabilityDto,
+    aligned_pct_id: f32,
+    reference: &crate::chain_eval::outcomes::ReferenceAnchor,
+    hints: UnanchoredSkipHints,
+    out: &mut Vec<ConstructDiagnosticItemDto>,
+) {
+    let ref_label = reference.format_score_reference_label();
+    let relation = if aligned_pct_id >= 99.95 {
+        format!("aligns to auto-matched {ref_label} (100.0% aligned identity)")
+    } else {
+        format!("differs from auto-matched {ref_label} ({aligned_pct_id:.1}% identity)")
+    };
+    let mut hint_opts: Vec<&'static str> = vec!["--parent", "--cluster-id", "--family"];
+    if !hints.has_batch_construct_seqs {
+        hint_opts.push("construct_seqs");
+    }
+    if !hints.has_dms_span {
+        hint_opts.push("scan_mutagenesis_span");
+    }
+    let last = hint_opts.pop().unwrap_or("--family");
+    let hint_list = format!("{}, or {last}", hint_opts.join(", "));
+    let msg = if reference.is_structure_template() {
+        format!(
+            "3D structural ΔE fitness scoring (Dauparas et al., 2022; ProteinMPNN) abstained: unanchored query {relation}; template differences are not scored as engineered mutations unless an explicit reference parent is supplied (use {hint_list})."
+        )
+    } else if hints.has_confirmed_active_site_defect {
+        format!(
+            "Mutational ΔE fitness scoring abstained: unanchored query {relation}; confirmed active-site or cofactor-contact violation(s) are reported separately above, while full mutational ΔE requires an explicit reference parent or cluster (use {hint_list})."
+        )
+    } else {
+        format!(
+            "Mutational ΔE fitness scoring abstained: unanchored query {relation} without confirmed active-site or buried-core defect; raw ortholog-to-centroid ΔE is omitted unless an explicit reference parent or cluster is supplied (use {hint_list})."
+        )
+    };
+    out.push(ConstructDiagnosticItemDto::for_chain(
+        chain,
+        ConstructDiagnosticSeverity::Skipped,
+        ConstructDiagnosticCategory::EvolutionaryEpistasis,
+        None,
+        AuditDiagnosticCode::EpistasisFitnessSkipped,
+        msg,
+    ));
+}
+
 fn append_fitness_outcome_diagnostic(
     chain: &ChainViabilityDto,
     fitness: &FitnessEvalOutcome,
@@ -1645,42 +1741,28 @@ fn append_fitness_outcome_diagnostic(
             aligned_pct_id,
             reference,
         } => {
-            let ref_label = reference.format_score_reference_label();
-            let relation = if *aligned_pct_id >= 99.95 {
-                format!("aligns to auto-matched {ref_label} (100.0% aligned identity)")
-            } else {
-                format!("differs from auto-matched {ref_label} ({aligned_pct_id:.1}% identity)")
-            };
-            let mut hint_opts: Vec<&'static str> = vec!["--parent", "--cluster-id", "--family"];
-            if !has_batch_construct_seqs {
-                hint_opts.push("construct_seqs");
-            }
-            if !has_dms_span {
-                hint_opts.push("scan_mutagenesis_span");
-            }
-            let last = hint_opts.pop().unwrap_or("--family");
-            let hint_list = format!("{}, or {last}", hint_opts.join(", "));
-            let msg = if reference.is_structure_template() {
-                format!(
-                    "3D structural ΔE fitness scoring (Dauparas et al., 2022; ProteinMPNN) abstained: unanchored query {relation}; template differences are not scored as engineered mutations unless an explicit reference parent is supplied (use {hint_list})."
-                )
-            } else if has_confirmed_active_site_defect {
-                format!(
-                    "Mutational ΔE fitness scoring abstained: unanchored query {relation}; confirmed active-site or cofactor-contact violation(s) are reported separately above, while full mutational ΔE requires an explicit reference parent or cluster (use {hint_list})."
-                )
-            } else {
-                format!(
-                    "Mutational ΔE fitness scoring abstained: unanchored query {relation} without confirmed active-site or buried-core defect; raw ortholog-to-centroid ΔE is omitted unless an explicit reference parent or cluster is supplied (use {hint_list})."
-                )
-            };
-            out.push(ConstructDiagnosticItemDto::for_chain(
+            append_unanchored_ortholog_fitness_skipped(
                 chain,
-                ConstructDiagnosticSeverity::Skipped,
-                cat,
-                None,
-                AuditDiagnosticCode::EpistasisFitnessSkipped,
-                msg,
-            ));
+                *aligned_pct_id,
+                reference,
+                UnanchoredSkipHints {
+                    has_confirmed_active_site_defect,
+                    has_batch_construct_seqs,
+                    has_dms_span,
+                },
+                out,
+            );
+        }
+        FitnessEvalOutcome::AbstainedParentMutationsOutsideDomain {
+            unscored_positions,
+            reference,
+        } => {
+            append_parent_mutations_outside_domain_diagnostic(
+                chain,
+                unscored_positions,
+                reference,
+                out,
+            );
         }
     }
 }

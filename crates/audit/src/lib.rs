@@ -114,9 +114,7 @@ use pvault_core::epistasis::{
 use pvault_core::search::HomologSearchPassMode;
 #[cfg(test)]
 use pvault_core::types::ConstructSpan1;
-use pvault_core::types::{
-    CentroidCol, ClusterId, Construct, ConstructPos1, FrameProjection, Residue, SeqId, TaxId,
-};
+use pvault_core::types::{ClusterId, ConstructPos1, Residue, SeqId, TaxId};
 use pvault_query::StructureVaultSearchExt;
 use pvault_query::colabfold::{
     ColabFoldEnvMode, ColabFoldSearchMode, ColabFoldTemplateMode, MultimerChainTaxInput,
@@ -2565,60 +2563,47 @@ fn batch_construct_pos1_from_offset(offset0: usize, q_idx: usize) -> Option<Cons
         .and_then(ConstructPos1::new)
 }
 
-fn project_batch_seq_onto_centroid(
-    h_table: &HoistedClusterEpistasisTable,
-    raw_residues: &[Residue],
+fn build_batch_seq_projection_from_pairs(
+    centroid: &[Residue],
+    scored_slice: &[Residue],
+    cassette_offset: usize,
+    stripped_n_cassette: bool,
+    pairs: &[(u16, u16)],
 ) -> BatchSeqProjection {
-    let centroid = &h_table.centroid_residues;
     let c_len = centroid.len();
-    let stripped = strip_non_homologous_terminal_cassette_detailed(raw_residues, centroid);
-    let scored_slice = stripped.slice;
-    let cassette_offset = stripped.offset0;
-    let proj = FrameProjection::<Construct, CentroidCol>::build(scored_slice, centroid);
     let mut at_col = vec![None; c_len];
     let mut pos_at_col = vec![None; c_len];
     let mut insertions = Vec::new();
     let mut insertions_by_span = std::collections::BTreeMap::new();
     let mut aligned_positions = 0u16;
     let mut exact_matches = 0u16;
+    let mut prev_aligned: Option<(usize, usize)> = None;
 
-    if proj.is_one_to_one() {
-        let n = c_len.min(scored_slice.len());
-        for c_idx in 0..n {
-            let aa = scored_slice[c_idx];
-            at_col[c_idx] = Some(aa);
-            pos_at_col[c_idx] = batch_construct_pos1_from_offset(cassette_offset, c_idx);
-            aligned_positions = aligned_positions.saturating_add(1);
-            if aa == centroid[c_idx] {
-                exact_matches = exact_matches.saturating_add(1);
+    for &(q_u16, c_u16) in pairs {
+        let q_idx = usize::from(q_u16);
+        let c_idx = usize::from(c_u16);
+        if c_idx >= c_len {
+            continue;
+        }
+        let Some(&aa) = scored_slice.get(q_idx) else {
+            continue;
+        };
+        at_col[c_idx] = Some(aa);
+        pos_at_col[c_idx] = batch_construct_pos1_from_offset(cassette_offset, q_idx);
+        aligned_positions = aligned_positions.saturating_add(1);
+        if aa == centroid[c_idx] {
+            exact_matches = exact_matches.saturating_add(1);
+        }
+        if let Some((prev_q, prev_c)) = prev_aligned {
+            let gap_q = q_idx.saturating_sub(prev_q + 1);
+            if gap_q > 0 {
+                let ins_len = u16::try_from(gap_q).unwrap_or(u16::MAX);
+                let after_pos = batch_construct_pos1_from_offset(cassette_offset, prev_q);
+                insertions.push((prev_c, c_idx, ins_len, after_pos));
+                insertions_by_span.insert((prev_c, c_idx), ins_len);
             }
         }
-    } else {
-        let mut prev_aligned: Option<(usize, usize)> = None;
-        for c_idx in 0..c_len {
-            if let Some(q_pos) = proj.project_back_raw_0based(c_idx) {
-                let q_idx = q_pos.as_usize();
-                if let Some(&aa) = scored_slice.get(q_idx) {
-                    at_col[c_idx] = Some(aa);
-                    pos_at_col[c_idx] = batch_construct_pos1_from_offset(cassette_offset, q_idx);
-                    aligned_positions = aligned_positions.saturating_add(1);
-                    if aa == centroid[c_idx] {
-                        exact_matches = exact_matches.saturating_add(1);
-                    }
-                    if let Some((prev_q, prev_c)) = prev_aligned {
-                        let gap_q = q_idx.saturating_sub(prev_q + 1);
-                        if gap_q > 0 {
-                            let ins_len = u16::try_from(gap_q).unwrap_or(u16::MAX);
-                            let after_pos =
-                                batch_construct_pos1_from_offset(cassette_offset, prev_q);
-                            insertions.push((prev_c, c_idx, ins_len, after_pos));
-                            insertions_by_span.insert((prev_c, c_idx), ins_len);
-                        }
-                    }
-                    prev_aligned = Some((q_idx, c_idx));
-                }
-            }
-        }
+        prev_aligned = Some((q_idx, c_idx));
     }
     BatchSeqProjection {
         at_col,
@@ -2628,7 +2613,96 @@ fn project_batch_seq_onto_centroid(
         aligned_positions,
         exact_matches,
         cassette_offset,
-        stripped_n_cassette: stripped.stripped_n_cassette,
+        stripped_n_cassette,
+    }
+}
+
+fn project_batch_seq_onto_centroid(
+    h_table: &HoistedClusterEpistasisTable,
+    raw_residues: &[Residue],
+) -> BatchSeqProjection {
+    let centroid = &h_table.centroid_residues;
+    let stripped = strip_non_homologous_terminal_cassette_detailed(raw_residues, centroid);
+    let Some(parent_proj) =
+        pvault_core::epistasis::ParentCentroidProjection::build(stripped.slice, centroid)
+    else {
+        return BatchSeqProjection {
+            at_col: vec![None; centroid.len()],
+            pos_at_col: vec![None; centroid.len()],
+            insertions: Vec::new(),
+            insertions_by_span: std::collections::BTreeMap::new(),
+            aligned_positions: 0,
+            exact_matches: 0,
+            cassette_offset: stripped.offset0,
+            stripped_n_cassette: stripped.stripped_n_cassette,
+        };
+    };
+    build_batch_seq_projection_from_pairs(
+        centroid,
+        stripped.slice,
+        stripped.offset0,
+        stripped.stripped_n_cassette,
+        parent_proj.parent_pairs(),
+    )
+}
+
+fn project_batch_cand_via_parent_onto_centroid(
+    h_table: &HoistedClusterEpistasisTable,
+    raw_residues: &[Residue],
+    parent_map: &pvault_core::epistasis::ParentCentroidProjection,
+    min_aligned_cols: u16,
+    scratch: &mut ParentReanchorScratch,
+) -> BatchSeqProjection {
+    let centroid = &h_table.centroid_residues;
+    let stripped = strip_non_homologous_terminal_cassette_detailed(raw_residues, centroid);
+    match pvault_core::epistasis::project_candidate_via_parent_to_centroid_pairs_into(
+        pvault_core::epistasis::ParentMediatedProjectionRequest {
+            cand_slice: stripped.slice,
+            parent: parent_map,
+            mode: pvault_core::epistasis::ParentMediatedProjectionMode::StrictParentAnchored,
+            min_aligned_cols,
+        },
+        &mut scratch.aligner,
+        &mut scratch.cand_parent_pairs,
+        &mut scratch.out_pairs,
+    ) {
+        pvault_core::epistasis::ParentMediatedProjectionOutcome::ProjectedOneToOneToCentroid => {
+            build_batch_seq_projection_from_pairs(
+                centroid,
+                stripped.slice,
+                stripped.offset0,
+                stripped.stripped_n_cassette,
+                parent_map.parent_pairs(),
+            )
+        }
+        pvault_core::epistasis::ParentMediatedProjectionOutcome::ProjectedIntoPairs => {
+            build_batch_seq_projection_from_pairs(
+                centroid,
+                stripped.slice,
+                stripped.offset0,
+                stripped.stripped_n_cassette,
+                &scratch.out_pairs,
+            )
+        }
+        pvault_core::epistasis::ParentMediatedProjectionOutcome::FallbackToDirectCentroid => {
+            project_batch_seq_onto_centroid(h_table, raw_residues)
+        }
+    }
+}
+
+struct ParentReanchorScratch {
+    aligner: pvault_core::search::AlignerScratch,
+    cand_parent_pairs: Vec<(u16, u16)>,
+    out_pairs: Vec<(u16, u16)>,
+}
+
+impl ParentReanchorScratch {
+    fn new() -> Self {
+        Self {
+            aligner: pvault_core::search::AlignerScratch::new(),
+            cand_parent_pairs: Vec::new(),
+            out_pairs: Vec::new(),
+        }
     }
 }
 
@@ -2905,34 +2979,50 @@ fn resolve_authoritative_batch_parent(
     h_table: &HoistedClusterEpistasisTable,
     explicit_primary_cargo: Option<&[Residue]>,
     batch_seqs: &[String],
-) -> Option<BatchSeqProjection> {
-    let c_len = h_table.centroid_residues.len();
+) -> Option<(
+    BatchSeqProjection,
+    pvault_core::epistasis::ParentCentroidProjection,
+    u16,
+)> {
+    let centroid = &h_table.centroid_residues;
+    let c_len = centroid.len();
     if c_len == 0 {
         return None;
     }
     let min_aligned_cols = u16::try_from((c_len / 4).clamp(1, 20)).unwrap_or(20);
-    let centroid_aa0 = h_table.centroid_residues.first().copied();
+    let centroid_aa0 = centroid.first().copied();
     if let Some(explicit_res) = explicit_primary_cargo {
-        let mut proj = project_batch_seq_onto_centroid(h_table, explicit_res);
-        proj.normalize_stripped_initiator_met(0, centroid_aa0);
-        if proj.aligned_positions >= min_aligned_cols
-            && proj.aligned_pct_id() >= MIN_BATCH_PARENT_CLADE_BRIDGE_PCT
+        let stripped = strip_non_homologous_terminal_cassette_detailed(explicit_res, centroid);
+        if let Some(parent_map) =
+            pvault_core::epistasis::ParentCentroidProjection::build(stripped.slice, centroid)
         {
-            return Some(proj);
+            let mut proj = build_batch_seq_projection_from_pairs(
+                centroid,
+                stripped.slice,
+                stripped.offset0,
+                stripped.stripped_n_cassette,
+                parent_map.parent_pairs(),
+            );
+            proj.normalize_stripped_initiator_met(0, centroid_aa0);
+            if proj.aligned_positions >= min_aligned_cols
+                && proj.aligned_pct_id() >= MIN_BATCH_PARENT_CLADE_BRIDGE_PCT
+            {
+                return Some((proj, parent_map, min_aligned_cols));
+            }
         }
     }
-    for (idx, raw) in batch_seqs.iter().enumerate() {
-        let Ok((_, first_res)) = parse_labeled_construct_sequence_tolerant(raw, idx) else {
-            continue;
-        };
-        if first_res.is_empty() {
-            continue;
-        }
-        let mut proj = project_batch_seq_onto_centroid(h_table, &first_res);
-        proj.normalize_stripped_initiator_met(0, centroid_aa0);
-        return (proj.aligned_positions > 0).then_some(proj);
-    }
-    None
+    let (raw_auto, parent_map) =
+        h_table.resolve_auto_batch_parent_with_raw(batch_seqs, min_aligned_cols)?;
+    let stripped = strip_non_homologous_terminal_cassette_detailed(&raw_auto, centroid);
+    let mut proj = build_batch_seq_projection_from_pairs(
+        centroid,
+        stripped.slice,
+        stripped.offset0,
+        stripped.stripped_n_cassette,
+        parent_map.parent_pairs(),
+    );
+    proj.normalize_stripped_initiator_met(0, centroid_aa0);
+    (proj.aligned_positions > 0).then_some((proj, parent_map, min_aligned_cols))
 }
 
 /// Constructs a tag-masked [`chain_eval::DmsConstructFrame`] in expressed 1-based coordinates by
@@ -3015,7 +3105,7 @@ fn reanchor_parent_anchored_top_defects(
     {
         return;
     }
-    let Some(parent) =
+    let Some((parent, parent_map, min_aligned_cols)) =
         resolve_authoritative_batch_parent(h_table, explicit_primary_cargo, batch_seqs)
     else {
         return;
@@ -3028,6 +3118,7 @@ fn reanchor_parent_anchored_top_defects(
     let deletion_policy = BatchDeletionPolicy {
         parent_folded_core_cols,
     };
+    let mut scratch = ParentReanchorScratch::new();
     for entry in entries {
         if entry.is_unaligned_outlier
             || entry.ranking_mode != BatchRankingMode::ParentAnchored
@@ -3045,7 +3136,13 @@ fn reanchor_parent_anchored_top_defects(
         if cand_res.is_empty() {
             continue;
         }
-        let mut cand = project_batch_seq_onto_centroid(h_table, &cand_res);
+        let mut cand = project_batch_cand_via_parent_onto_centroid(
+            h_table,
+            &cand_res,
+            &parent_map,
+            min_aligned_cols,
+            &mut scratch,
+        );
         cand.normalize_stripped_initiator_met(initiator_col, ref_initiator_aa);
         entry.top_defect = compute_parent_relative_top_defect(
             h_table,
