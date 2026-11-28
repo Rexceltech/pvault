@@ -13,7 +13,7 @@
 //! 3. [`fuse_nglyc_site_occupancy`]: Gavel & von Heijne (1990) `N-X-T`/`N-X-S` prior +
 //!    Shakin-Eshleman (1996) / Shrimal (2013) kinetics + Petrescu (2004) 3D `HSE-up` burial LLR +
 //!    exact product law against upstream $P(\text{lumenal})$.
-//! 4. [`fuse_cofactor_posterior`]: Empirical Bayes `UniProtKB×Pfam` prior + `CheckMyMetal` 3D
+//! 4. [`fuse_cofactor_posterior`]: Empirical Bayes `UniProtKB×Pfam` prior + apo donor-shell 3D
 //!    coordination geometry + `pdb_holo` homolog consensus + experimental-apo negative evidence.
 
 use super::bayesian_luts::{
@@ -23,16 +23,16 @@ use super::bayesian_luts::{
     CALIB_SP_CYS_OOF_ECE, CALIB_SP_CYS_TEMP, CALIB_SP_VS_TM1_OOF_BRIER, CALIB_SP_VS_TM1_OOF_ECE,
     CALIB_SP_VS_TM1_TEMP, CALIB_TM_HELIX_1D_OOF_BRIER, CALIB_TM_HELIX_1D_OOF_ECE,
     CALIB_TM_HELIX_1D_TEMP, COFACTOR_APO_MIN_LLR, COFACTOR_APO_SCALE, COFACTOR_BASE_PRIOR_PROB,
-    COFACTOR_CMM_CANONICAL_LLR, COFACTOR_CMM_PARTIAL_LLR, COFACTOR_CMM_REJECTED_LLR,
-    COFACTOR_HOLO_MAX_LLR, COFACTOR_HOLO_SCALE, CURATED_SP_NEG_LLR, CURATED_SP_POS_LLR,
-    CURATED_SP_POS_TM1_PENALTY_LLR, HESSA_TM1_DAMPING_LAMBDA, HESSA_TM1_LLR_CLAMP,
-    LOOP0_SP_ESCAPE_EPS, NGLYC_3D_COIL_LLR, NGLYC_3D_CORE_LLR, NGLYC_3D_SS_FLANK_LLR,
-    NGLYC_3D_SS_WITHIN_LLR, NGLYC_HSE_UP_LLR_32, NGLYC_NXS_PRIOR_LLR, NGLYC_NXT_PRIOR_LLR,
-    NGLYC_SHAKIN_ESHLEMAN_X_LLR, NGLYC_SHRIMAL_CTERM_NXS_LLR, TM_3D_SLAB_CORROBORATED_LLR,
-    TM_3D_SLAB_DISPROVED_LLR, TM_DOMAIN_GLOBULAR_3D_LLR, TM_DOMAIN_GLOBULAR_BOTH_LLR,
-    TM_DOMAIN_GLOBULAR_PFAM_LLR, TM_HESSA_LLR_CLAMP, TM_MULTIPASS_COOP_LLR,
-    TYPE_IV_TAIL_ANCHOR_LLR, VON_HEIJNE_KR_LN_NON, VON_HEIJNE_KR_LN_POS,
-    VON_HEIJNE_KR_LOOP_LLR_CLAMP,
+    COFACTOR_DONOR_SHELL_CANONICAL_LLR, COFACTOR_DONOR_SHELL_PARTIAL_LLR,
+    COFACTOR_DONOR_SHELL_REJECTED_LLR, COFACTOR_HOLO_MAX_LLR, COFACTOR_HOLO_SCALE,
+    CURATED_SP_NEG_LLR, CURATED_SP_POS_LLR, CURATED_SP_POS_TM1_PENALTY_LLR,
+    HESSA_TM1_DAMPING_LAMBDA, HESSA_TM1_LLR_CLAMP, LOOP0_SP_ESCAPE_EPS, NGLYC_3D_COIL_LLR,
+    NGLYC_3D_CORE_LLR, NGLYC_3D_SS_FLANK_LLR, NGLYC_3D_SS_WITHIN_LLR, NGLYC_HSE_UP_LLR_32,
+    NGLYC_NXS_PRIOR_LLR, NGLYC_NXT_PRIOR_LLR, NGLYC_SHAKIN_ESHLEMAN_X_LLR,
+    NGLYC_SHRIMAL_CTERM_NXS_LLR, TM_3D_SLAB_CORROBORATED_LLR, TM_3D_SLAB_DISPROVED_LLR,
+    TM_DOMAIN_GLOBULAR_3D_LLR, TM_DOMAIN_GLOBULAR_BOTH_LLR, TM_DOMAIN_GLOBULAR_PFAM_LLR,
+    TM_HESSA_LLR_CLAMP, TM_MULTIPASS_COOP_LLR, TYPE_IV_TAIL_ANCHOR_LLR, VON_HEIJNE_KR_LN_NON,
+    VON_HEIJNE_KR_LN_POS, VON_HEIJNE_KR_LOOP_LLR_CLAMP,
 };
 pub use super::bayesian_luts::{
     CALIBRATION_ECE_EXPOSURE_CEILING, CHOW_CONFIDENT_NEGATIVE_MAX, CHOW_HIGH_FP_POSITIVE_MIN,
@@ -118,7 +118,7 @@ pub enum EvidenceTermKind {
     Nglyc3dDisulfideProximity = 19,
     InvalidSequonMotif = 20,
     PfamEmpiricalBayesPrior = 21,
-    CheckMyMetal3dGeometry = 22,
+    ApoDonorShell3dGeometry = 22,
     PdbHoloHomologEvidence = 23,
     ExperimentalApoNegativeEvidence = 24,
 }
@@ -425,11 +425,12 @@ pub struct NglycBayesianPosterior {
     pub ost_evidence_terms: EvidenceTrail,
 }
 
-/// Closed 1-byte `CheckMyMetal` (Zheng 2014 / Gucwa 2024) 3D coordination geometry grade
-/// (`Option<Self>` is 1 byte).
+/// Closed 1-byte apo donor-shell 3D metal coordination geometry grade (Harding 2004;
+/// Andreini et al. 2008; `.p3d` backbone+sidechain compactness and burial without `HETATM` metal
+/// coordinates; `Option<Self>` is 1 byte).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub enum CheckMyMetalGeometryGrade {
+pub enum ApoDonorShellGeometryGrade {
     #[default]
     Unavailable = 1,
     RejectedStericOrArtifact = 2,
@@ -437,8 +438,8 @@ pub enum CheckMyMetalGeometryGrade {
     CanonicalVetted = 4,
 }
 
-const _: () = assert!(core::mem::size_of::<CheckMyMetalGeometryGrade>() == 1);
-const _: () = assert!(core::mem::size_of::<Option<CheckMyMetalGeometryGrade>>() == 1);
+const _: () = assert!(core::mem::size_of::<ApoDonorShellGeometryGrade>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<ApoDonorShellGeometryGrade>>() == 1);
 
 /// Experimentally resolved holo-PDB homolog evidence for [`fuse_cofactor_posterior`].
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
@@ -458,7 +459,7 @@ pub struct ExperimentalApoEvidence {
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct CofactorBayesianInput {
     pub pfam_eb_prior: Option<f32>,
-    pub cmm_geometry: CheckMyMetalGeometryGrade,
+    pub donor_shell_geometry: ApoDonorShellGeometryGrade,
     pub pdb_holo: PdbHoloHomologEvidence,
     pub experimental_apo: ExperimentalApoEvidence,
     pub cost_profile: DecisionCostProfile,
@@ -1060,7 +1061,7 @@ fn identity_confidence_weight(max_seq_identity_pct: f32) -> f64 {
     frac * frac
 }
 
-/// Fuses Empirical Bayes `UniProtKB×Pfam` prior, `CheckMyMetal` 3D coordination geometry,
+/// Fuses Empirical Bayes `UniProtKB×Pfam` prior, apo donor-shell 3D coordination geometry,
 /// experimentally resolved `pdb_holo` homolog evidence, and negative experimental-apo evidence.
 #[must_use]
 pub fn fuse_cofactor_posterior(input: CofactorBayesianInput) -> CofactorBayesianPosterior {
@@ -1079,15 +1080,15 @@ pub fn fuse_cofactor_posterior(input: CofactorBayesianInput) -> CofactorBayesian
     trail.push(prior_kind, prior_llr);
     let mut log_odds = prior_llr;
 
-    let cmm_llr = match input.cmm_geometry {
-        CheckMyMetalGeometryGrade::Unavailable => 0.0,
-        CheckMyMetalGeometryGrade::RejectedStericOrArtifact => COFACTOR_CMM_REJECTED_LLR,
-        CheckMyMetalGeometryGrade::PartialCoordination => COFACTOR_CMM_PARTIAL_LLR,
-        CheckMyMetalGeometryGrade::CanonicalVetted => COFACTOR_CMM_CANONICAL_LLR,
+    let donor_shell_llr = match input.donor_shell_geometry {
+        ApoDonorShellGeometryGrade::Unavailable => 0.0,
+        ApoDonorShellGeometryGrade::RejectedStericOrArtifact => COFACTOR_DONOR_SHELL_REJECTED_LLR,
+        ApoDonorShellGeometryGrade::PartialCoordination => COFACTOR_DONOR_SHELL_PARTIAL_LLR,
+        ApoDonorShellGeometryGrade::CanonicalVetted => COFACTOR_DONOR_SHELL_CANONICAL_LLR,
     };
-    if cmm_llr != 0.0 {
-        trail.push(EvidenceTermKind::CheckMyMetal3dGeometry, cmm_llr);
-        log_odds += cmm_llr;
+    if donor_shell_llr != 0.0 {
+        trail.push(EvidenceTermKind::ApoDonorShell3dGeometry, donor_shell_llr);
+        log_odds += donor_shell_llr;
     }
 
     if input.pdb_holo.holo_hit_count > 0 {
@@ -1421,9 +1422,10 @@ const fn evidence_kind_wire_source_and_detail(
         EvidenceTermKind::PfamEmpiricalBayesPrior => {
             ("pfam_eb_prior", "Empirical Bayes Pfam cofactor prior")
         }
-        EvidenceTermKind::CheckMyMetal3dGeometry => {
-            ("cmm_3d_geometry", "CheckMyMetal 3D coordination geometry")
-        }
+        EvidenceTermKind::ApoDonorShell3dGeometry => (
+            "apo_donor_shell_3d_geometry",
+            "Apo donor-shell 3D coordination geometry",
+        ),
         EvidenceTermKind::PdbHoloHomologEvidence => {
             ("pdb_holo", "3D experimental holo-PDB homolog evidence")
         }
@@ -2143,10 +2145,10 @@ mod tests {
 
     #[test]
     fn fuse_cofactor_additivity_monotonicity_apo_suppression_and_nan_fallback() {
-        // 1. High Pfam EB + CheckMyMetal + holo PDBs -> ConfidentPositive
+        // 1. High Pfam EB + apo donor-shell geometry + holo PDBs -> ConfidentPositive
         let holo = fuse_cofactor_posterior(CofactorBayesianInput {
             pfam_eb_prior: Some(0.92),
-            cmm_geometry: CheckMyMetalGeometryGrade::CanonicalVetted,
+            donor_shell_geometry: ApoDonorShellGeometryGrade::CanonicalVetted,
             pdb_holo: PdbHoloHomologEvidence {
                 holo_hit_count: 3,
                 max_seq_identity_pct: 95.0,
@@ -2160,7 +2162,7 @@ mod tests {
         // 2. Monotonicity: increasing apo_hit_count decreases p_cofactor; increasing holo increases it
         let apo0 = fuse_cofactor_posterior(CofactorBayesianInput {
             pfam_eb_prior: Some(0.80),
-            cmm_geometry: CheckMyMetalGeometryGrade::Unavailable,
+            donor_shell_geometry: ApoDonorShellGeometryGrade::Unavailable,
             pdb_holo: PdbHoloHomologEvidence::default(),
             experimental_apo: ExperimentalApoEvidence {
                 apo_hit_count: 0,
@@ -2170,7 +2172,7 @@ mod tests {
         });
         let apo5 = fuse_cofactor_posterior(CofactorBayesianInput {
             pfam_eb_prior: Some(0.80),
-            cmm_geometry: CheckMyMetalGeometryGrade::Unavailable,
+            donor_shell_geometry: ApoDonorShellGeometryGrade::Unavailable,
             pdb_holo: PdbHoloHomologEvidence::default(),
             experimental_apo: ExperimentalApoEvidence {
                 apo_hit_count: 5,
@@ -2188,7 +2190,7 @@ mod tests {
         ] {
             let base = fuse_cofactor_posterior(CofactorBayesianInput {
                 pfam_eb_prior: None,
-                cmm_geometry: CheckMyMetalGeometryGrade::Unavailable,
+                donor_shell_geometry: ApoDonorShellGeometryGrade::Unavailable,
                 pdb_holo: PdbHoloHomologEvidence {
                     holo_hit_count: 2,
                     max_seq_identity_pct: f32::NAN,
@@ -2201,7 +2203,7 @@ mod tests {
             });
             let nan_prior = fuse_cofactor_posterior(CofactorBayesianInput {
                 pfam_eb_prior: Some(f32::NAN),
-                cmm_geometry: CheckMyMetalGeometryGrade::Unavailable,
+                donor_shell_geometry: ApoDonorShellGeometryGrade::Unavailable,
                 pdb_holo: PdbHoloHomologEvidence {
                     holo_hit_count: 2,
                     max_seq_identity_pct: f32::NAN,
@@ -2396,7 +2398,7 @@ mod tests {
 
         let cof = fuse_cofactor_posterior(CofactorBayesianInput {
             pfam_eb_prior: Some(0.90),
-            cmm_geometry: CheckMyMetalGeometryGrade::CanonicalVetted,
+            donor_shell_geometry: ApoDonorShellGeometryGrade::CanonicalVetted,
             pdb_holo: PdbHoloHomologEvidence {
                 holo_hit_count: 3,
                 max_seq_identity_pct: 92.0,

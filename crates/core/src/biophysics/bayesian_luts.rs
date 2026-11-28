@@ -101,12 +101,12 @@ pub(super) const NGLYC_HSE_UP_LLR_32: [f32; 32] = [
 
 /// Baseline proteome obligate enzymatic cofactor prior when no Pfam EB match exists.
 pub(super) const COFACTOR_BASE_PRIOR_PROB: f64 = 0.08;
-/// `CheckMyMetal` (Zheng 2014 / Gucwa 2024) rejected steric/artifact coordination LLR.
-pub(super) const COFACTOR_CMM_REJECTED_LLR: f64 = -2.50;
-/// `CheckMyMetal` partial conserved coordination geometry LLR.
-pub(super) const COFACTOR_CMM_PARTIAL_LLR: f64 = 1.50;
-/// `CheckMyMetal` canonical vetted coordination geometry LLR.
-pub(super) const COFACTOR_CMM_CANONICAL_LLR: f64 = 3.50;
+/// Apo donor-shell 3D coordination geometry rejected steric/artifact LLR.
+pub(super) const COFACTOR_DONOR_SHELL_REJECTED_LLR: f64 = -2.50;
+/// Apo donor-shell 3D coordination geometry partial conserved shell LLR.
+pub(super) const COFACTOR_DONOR_SHELL_PARTIAL_LLR: f64 = 1.50;
+/// Apo donor-shell 3D coordination geometry canonical vetted shell LLR.
+pub(super) const COFACTOR_DONOR_SHELL_CANONICAL_LLR: f64 = 3.50;
 /// Sublinear `pdb_holo` homolog evidence log-odds scale factor.
 pub(super) const COFACTOR_HOLO_SCALE: f64 = 2.60;
 /// Upper cap (`+5.0` nats) on `pdb_holo` homolog log-odds evidence.

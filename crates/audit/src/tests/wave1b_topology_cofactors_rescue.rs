@@ -663,7 +663,6 @@ fn w1b_req3_heme_c_cxxch_gating_and_oracle19_apo_preservation() {
         projection: None,
         states_3di: None,
         refuted_3d_metal_spans: &[],
-        verified_3d_hx3h_spans: &[],
         metal_coordinated_residues: &[],
         disulfide_bonded_residues: &[],
         redox_occupied_cys_1based: &[],

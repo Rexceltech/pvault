@@ -19,7 +19,7 @@ use super::CofactorClass;
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CofactorEvidenceClass {
-    /// Experimentally resolved `PV3DCOF1` holo ligand vetted by `CheckMyMetal` geometry & cross-PDB consensus.
+    /// Experimentally resolved `PV3DCOF1` holo ligand vetted by apo donor-shell coordination geometry & cross-PDB consensus.
     PdbHoloVerified = 1,
     /// 3D coordination geometry verified directly on template coordinates (`>= 2` Cys or verified clique).
     Geometry3dConserved = 2,

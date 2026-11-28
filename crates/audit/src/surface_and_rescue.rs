@@ -254,6 +254,7 @@ pub(crate) struct PrecomputedChainSpineCore {
     pub(crate) motif_metal_ligand_mask: Vec<bool>,
     pub(crate) motif_binuclear_ligand_mask: Vec<bool>,
     pub(crate) refuted_3d_metal_spans: Vec<(&'static str, [u16; 2])>,
+    #[cfg(test)]
     pub(crate) verified_3d_hx3h_spans: Vec<[u16; 2]>,
     pub(crate) anchors: Vec<ProtectedCoreAnchor>,
     pub(crate) soluble_core_crop: SolubleCoreCropDto,
@@ -264,6 +265,7 @@ struct SpineMetalDisulfidePrep {
     motif_metal_ligand_mask: Vec<bool>,
     motif_binuclear_ligand_mask: Vec<bool>,
     refuted_3d_metal_spans: Vec<(&'static str, [u16; 2])>,
+    #[cfg(test)]
     verified_3d_hx3h_spans: Vec<[u16; 2]>,
     anchors: Vec<ProtectedCoreAnchor>,
 }
@@ -369,6 +371,7 @@ fn detect_spine_sg_disulfides_and_corroborate_apo_metals(
             &mut Hx3hCorroborationOut {
                 sg_disulfide_cys_mask: &sg_disulfide_cys_mask,
                 motif_metal_ligand_mask: &mut prep.motif_metal_ligand_mask,
+                #[cfg(test)]
                 verified_3d_hx3h_spans: &mut prep.verified_3d_hx3h_spans,
                 anchors: &mut prep.anchors,
             },
@@ -384,6 +387,7 @@ fn collect_3d_spine_metal_and_disulfide_masks(
         motif_metal_ligand_mask: vec![false; atoms0.len()],
         motif_binuclear_ligand_mask: vec![false; atoms0.len()],
         refuted_3d_metal_spans: Vec::new(),
+        #[cfg(test)]
         verified_3d_hx3h_spans: Vec::new(),
         anchors: Vec::with_capacity(inp.metal_spans.len() + 4),
     };
@@ -469,6 +473,7 @@ impl PrecomputedChainSpineCore {
             motif_metal_ligand_mask: Vec::new(),
             motif_binuclear_ligand_mask: Vec::new(),
             refuted_3d_metal_spans: Vec::new(),
+            #[cfg(test)]
             verified_3d_hx3h_spans: Vec::new(),
             anchors: Vec::new(),
             soluble_core_crop: pvault_core::biophysics::compute_soluble_core_crop(
@@ -512,6 +517,7 @@ impl PrecomputedChainSpineCore {
             motif_metal_ligand_mask: Vec::new(),
             motif_binuclear_ligand_mask: Vec::new(),
             refuted_3d_metal_spans: Vec::new(),
+            #[cfg(test)]
             verified_3d_hx3h_spans: Vec::new(),
             anchors,
             soluble_core_crop,
@@ -608,6 +614,7 @@ impl PrecomputedChainSpineCore {
             motif_metal_ligand_mask,
             motif_binuclear_ligand_mask,
             refuted_3d_metal_spans,
+            #[cfg(test)]
             verified_3d_hx3h_spans,
             anchors,
         } = collect_3d_spine_metal_and_disulfide_masks(&SpineMetalDisulfideInput {
@@ -660,6 +667,7 @@ impl PrecomputedChainSpineCore {
             motif_metal_ligand_mask,
             motif_binuclear_ligand_mask,
             refuted_3d_metal_spans,
+            #[cfg(test)]
             verified_3d_hx3h_spans,
             anchors,
             soluble_core_crop,
@@ -1006,6 +1014,7 @@ pub(crate) fn build_spine_crop_with_3d_tm_guard(
 struct Hx3hCorroborationOut<'a> {
     sg_disulfide_cys_mask: &'a [bool],
     motif_metal_ligand_mask: &'a mut [bool],
+    #[cfg(test)]
     verified_3d_hx3h_spans: &'a mut Vec<[u16; 2]>,
     anchors: &'a mut Vec<ProtectedCoreAnchor>,
 }
@@ -1079,6 +1088,7 @@ fn corroborate_3d_hx3h_metal_spans(
             }
         }
         let e_1b = s_1b.saturating_add(4);
+        #[cfg(test)]
         out.verified_3d_hx3h_spans.push([s_1b, e_1b]);
         let make_anchor = |s: u16, e: u16| {
             if is_exp_non_metal {
@@ -1964,6 +1974,14 @@ fn detect_putative_lowres_for_single_chain(
     atom_interface_mask: &[bool],
     disulfide_register_untrusted_mask: Option<&[bool]>,
 ) -> Vec<PutativeConservedDisulfidePair> {
+    let has_signal_peptide = eval_in.active_crop.signal_peptide_cleavage_pos.is_some()
+        || matches!(
+            eval_in.cleavage_opts.sp_override,
+            SignalPeptideOverride::Curated {
+                has_signal_peptide: true,
+                ..
+            }
+        );
     detect_putative_lowres_conserved_disulfides(&PutativeLowResDisulfideInput {
         p3d_ctx,
         local_residues: eval_in.construct_slice.residues(),
@@ -1975,6 +1993,8 @@ fn detect_putative_lowres_for_single_chain(
         msa_conservation: eval_in.msa_conservation,
         labeled_domains: eval_in.labeled_domains,
         residue_map: None,
+        intent: eval_in.intent,
+        has_signal_peptide,
     })
 }
 
@@ -1991,6 +2011,8 @@ pub(crate) struct PutativeLowResDisulfideInput<'a> {
     pub(crate) msa_conservation: Option<MsaAtomConservationCtx<'a>>,
     pub(crate) labeled_domains: &'a [crate::linkers_orthologs::LabeledDomainSpan],
     pub(crate) residue_map: Option<&'a DomainResidueMap>,
+    pub(crate) intent: ConstructCompartmentIntent,
+    pub(crate) has_signal_peptide: bool,
 }
 
 const LOWRES_DISULFIDE_MIN_RESOLUTION_A: f32 = 2.2;
@@ -2171,12 +2193,22 @@ pub(crate) fn detect_putative_lowres_conserved_disulfides(
             else {
                 continue;
             };
-            if ca_sq > PUTATIVE_DISULFIDE_CA_CUTOFF_SQ && cb_sq > PUTATIVE_DISULFIDE_CB_CUTOFF_SQ {
+            if ca_sq > PUTATIVE_DISULFIDE_CA_CUTOFF_SQ || cb_sq > PUTATIVE_DISULFIDE_CB_CUTOFF_SQ {
                 continue;
             }
-            let conserved_pair = (a.is_clade_conserved && b.is_clade_conserved)
-                || (sep >= PUTATIVE_DISULFIDE_IG_MIN_SEQ_SEP
-                    && share_same_ig_v_or_c1_domain(inp.labeled_domains, a.pos1, b.pos1));
+            let in_same_ig_domain = sep >= PUTATIVE_DISULFIDE_IG_MIN_SEQ_SEP
+                && share_same_ig_v_or_c1_domain(inp.labeled_domains, a.pos1, b.pos1);
+            // Under reducing Cytosolic intent without a native signal peptide, restrict putative
+            // low-res disulfide suppression strictly to canonical Ig V/C1-set domains so cytosolic
+            // proteins (e.g. p53) never have free cysteines falsely suppressed as disulfides.
+            if inp.intent == ConstructCompartmentIntent::Cytosolic
+                && !inp.has_signal_peptide
+                && !in_same_ig_domain
+            {
+                continue;
+            }
+            let conserved_pair =
+                (a.is_clade_conserved && b.is_clade_conserved) || in_same_ig_domain;
             if !conserved_pair {
                 continue;
             }

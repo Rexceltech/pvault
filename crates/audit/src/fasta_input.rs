@@ -770,6 +770,11 @@ pub fn parse_audit_chains_tolerant_with_dna(
         });
     }
 
+    append_post_parse_multimer_and_short_peptide_diagnostics(
+        &chains,
+        &dna_translations,
+        &mut issues,
+    );
     append_truncation_diagnostics(raw_chain_count, residue_budget_truncated, &mut issues);
 
     TolerantParsedChains {
@@ -1161,9 +1166,111 @@ impl ParsedChainAnomalyStats {
     }
 }
 
-/// Minimum residue length (`10 aa`) for globular protein folding, topology, hydropathy, and
-/// isoelectric buffer auditing (`INV-P2-7-ULTRA-SHORT-PEPTIDE`).
+/// Minimum residue length (`10 aa`) for standalone globular protein folding, topology, hydropathy,
+/// and isoelectric buffer auditing (`INV-P2-7-ULTRA-SHORT-PEPTIDE`).
 pub(crate) const MIN_PROTEIN_AUDIT_PEPTIDE_LEN: usize = 10;
+
+/// Minimum residue length (`7 aa`) for peptide ligands (e.g., MHC class-I 8–9 mer epitopes)
+/// admitted inside multi-chain submissions alongside at least one valid `>= 10 aa` partner protein.
+pub(crate) const MIN_MULTIMER_PEPTIDE_LIGAND_LEN: usize = 7;
+
+fn chain_has_issue_code(
+    issues: &[AuditIssueDto],
+    chain_id_1based: u32,
+    code: AuditDiagnosticCode,
+) -> bool {
+    issues
+        .iter()
+        .any(|d| d.chain_id == Some(chain_id_1based) && d.code == code)
+}
+
+fn append_post_parse_multimer_and_short_peptide_diagnostics(
+    chains: &[ParsedFastaChain],
+    dna_translations: &[ChainDnaTranslationRecord],
+    issues: &mut Vec<AuditIssueDto>,
+) {
+    // 1. Permutation-invariant multimer peptide admission (7..=9 aa, e.g. pMHC 9-mer `GILGFVFTL`):
+    //    requires at least one valid (non-short-circuited) partner protein of length >= 10 aa.
+    //    Skips DNA-translated chains (handled in `append_translated_dna_anomaly_diagnostics`) and
+    //    chains already carrying `AmbiguousResidueSequence` or `TooShortPeptide`.
+    let has_valid_globular_partner = chains.len() >= 2
+        && chains.iter().enumerate().any(|(idx, ch)| {
+            let cid = u32::try_from(idx + 1).unwrap_or(1);
+            ch.residues.len() >= MIN_PROTEIN_AUDIT_PEPTIDE_LEN
+                && !chain_has_issue_code(issues, cid, AuditDiagnosticCode::AmbiguousResidueSequence)
+                && !chain_has_issue_code(issues, cid, AuditDiagnosticCode::NucleotideLikeSequence)
+        });
+    for (idx, ch) in chains.iter().enumerate() {
+        let cid = u32::try_from(idx + 1).unwrap_or(1);
+        let len = ch.residues.len();
+        if !(1..MIN_PROTEIN_AUDIT_PEPTIDE_LEN).contains(&len) {
+            continue;
+        }
+        let is_admitted_multimer_ligand =
+            has_valid_globular_partner && len >= MIN_MULTIMER_PEPTIDE_LIGAND_LEN;
+        if is_admitted_multimer_ligand {
+            continue;
+        }
+        let is_dna_chain = dna_translations.iter().any(|r| r.chain_id == cid);
+        if is_dna_chain
+            || chain_has_issue_code(issues, cid, AuditDiagnosticCode::TooShortPeptide)
+            || chain_has_issue_code(issues, cid, AuditDiagnosticCode::AmbiguousResidueSequence)
+        {
+            continue;
+        }
+        let hdr = ch.header.as_str();
+        issues.push(
+            AuditIssueDto::for_chain(
+                cid,
+                AuditIssueSeverity::Warning,
+                ConstructDiagnosticCategory::InputValidation,
+                pvault_core::types::ConstructSpan1::from_raw_1based(
+                    1,
+                    u16::try_from(len).unwrap_or(u16::MAX),
+                ),
+                AuditDiagnosticCode::TooShortPeptide,
+                format!(
+                    "Chain '{hdr}' is an ultra-short peptide ({len} aa < {MIN_PROTEIN_AUDIT_PEPTIDE_LEN} aa minimum); globular folding, topology, hydropathy, isoelectric buffer, and homology audits skipped."
+                ),
+            )
+            .with_remediation(
+                "Supply the full-length protein or a construct of at least 10 residues to evaluate globular biophysics, expression topology, and homology.",
+            ),
+        );
+    }
+
+    // 2. Duplicate non-identical FASTA chain header warning (`DUPLICATE_CHAIN_HEADER`):
+    //    homomer copies with identical sequences are allowed silently; distinct sequences sharing
+    //    an identical header label emit a Warning on each conflicting duplicate chain.
+    if chains.len() >= 2 {
+        for j in 1..chains.len() {
+            let hdr_j = chains[j].header.as_str();
+            let conflict_first = (0..j)
+                .find(|&i| chains[i].header == hdr_j && chains[i].residues != chains[j].residues);
+            if let Some(first_idx) = conflict_first {
+                let first_cid = u32::try_from(first_idx + 1).unwrap_or(1);
+                let dup_cid = u32::try_from(j + 1).unwrap_or(1);
+                issues.push(
+                    AuditIssueDto::for_chain(
+                        dup_cid,
+                        AuditIssueSeverity::Warning,
+                        ConstructDiagnosticCategory::InputValidation,
+                        None,
+                        AuditDiagnosticCode::DuplicateChainHeader,
+                        format!(
+                            "Duplicate FASTA header '{hdr_j}' on chain #{dup_cid} ({} aa) conflicts with non-identical chain #{first_cid} ({} aa).",
+                            chains[j].residues.len(),
+                            chains[first_idx].residues.len(),
+                        ),
+                    )
+                    .with_remediation(format!(
+                        "Assign distinct FASTA headers (e.g. '>{hdr_j}_1' and '>{hdr_j}_2') to non-identical chains in multi-chain submissions."
+                    )),
+                );
+            }
+        }
+    }
+}
 
 fn append_parsed_chain_anomaly_diagnostics(
     chain_id_1based: u32,
@@ -1254,43 +1361,16 @@ fn append_parsed_chain_sequence_anomalies(
             ),
         );
     }
-    append_short_peptide_and_nucleotide_anomalies(
-        chain_id_1based,
-        hdr,
-        residues,
-        is_excessively_ambiguous,
-        issues,
-    );
+    append_nucleotide_like_anomaly(chain_id_1based, hdr, residues, issues);
 }
 
-fn append_short_peptide_and_nucleotide_anomalies(
+fn append_nucleotide_like_anomaly(
     chain_id_1based: u32,
     hdr: &str,
     residues: &[Residue],
-    is_excessively_ambiguous: bool,
     issues: &mut Vec<AuditIssueDto>,
 ) {
     let residues_len = residues.len();
-    if !is_excessively_ambiguous && (1..MIN_PROTEIN_AUDIT_PEPTIDE_LEN).contains(&residues_len) {
-        issues.push(
-            AuditIssueDto::for_chain(
-                chain_id_1based,
-                AuditIssueSeverity::Warning,
-                ConstructDiagnosticCategory::InputValidation,
-                pvault_core::types::ConstructSpan1::from_raw_1based(
-                    1,
-                    u16::try_from(residues_len).unwrap_or(u16::MAX),
-                ),
-                AuditDiagnosticCode::TooShortPeptide,
-                format!(
-                    "Chain '{hdr}' is an ultra-short peptide ({residues_len} aa < {MIN_PROTEIN_AUDIT_PEPTIDE_LEN} aa minimum); globular folding, topology, hydropathy, isoelectric buffer, and homology audits skipped."
-                ),
-            )
-            .with_remediation(
-                "Supply the full-length protein or a construct of at least 10 residues to evaluate globular biophysics, expression topology, and homology.",
-            ),
-        );
-    }
     if let Some(ev) = pvault_core::biophysics::evaluate_nucleotide_like_sequence(residues) {
         issues.push(
             AuditIssueDto::for_chain(

@@ -253,7 +253,7 @@ pub static CURATED_MOTIFS: [CuratedMotifEntry; 90] = [
         name: "GATA / FCS-Like C4 Zinc Finger",
         pattern: "C-x(1,2)-C-x(15,24)-C-x(2,4)-C",
         prosite_accession: None,
-        description: "GATA, FCS-like (FLZ/DUF581), and canonical C2-C2 tetrahedral Cys4 zinc finger motif",
+        description: "GATA, FCS-like (FLZ/DUF581), and canonical C2-C2 tetrahedral Cys4 zinc finger motif (requires Pfam or 3D corroboration in construct audit)",
     },
     CuratedMotifEntry {
         id: "nuclear_receptor_c4",
@@ -261,7 +261,7 @@ pub static CURATED_MOTIFS: [CuratedMotifEntry; 90] = [
         name: "Nuclear Hormone Receptor C4 Finger",
         pattern: "C-x(2)-C-x(13)-C-x(2)-C",
         prosite_accession: None,
-        description: "Steroid/nuclear receptor DNA-binding domain P-box C4 zinc finger",
+        description: "Steroid/nuclear receptor DNA-binding domain P-box C4 zinc finger (requires Pfam or 3D corroboration in construct audit)",
     },
     CuratedMotifEntry {
         id: "rossmann_gxggxg",
@@ -309,7 +309,7 @@ pub static CURATED_MOTIFS: [CuratedMotifEntry; 90] = [
         name: "Helical i,i+4 Divalent Metal HxxxH",
         pattern: "H-x(3)-H",
         prosite_accession: None,
-        description: "Alpha-helical i,i+4 bidentate His-x(3)-His Zn2+/Ni2+/Cu2+ binding site",
+        description: "Alpha-helical i,i+4 bidentate His-x(3)-His Zn2+/Ni2+/Cu2+ query pattern (retired from automatic construct-audit cofactor emission)",
     },
     CuratedMotifEntry {
         id: "n_glycosylation",

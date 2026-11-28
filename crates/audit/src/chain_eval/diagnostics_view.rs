@@ -325,13 +325,74 @@ fn build_one_d_diagnostics_context(
         let h = super::frames::shannon_sequence_entropy_bits(view.residues()) as f32;
         Some(h)
     });
+    let aromatic_homopolymer_span = mature_view.and_then(|view| {
+        let local_span = find_extreme_aromatic_homopolymer_tract(view.residues())?;
+        let offset = view.expressed_span().start_1based().saturating_sub(1);
+        local_span.checked_shift(offset)
+    });
     OneDDiagnosticsContext {
         mature_post_sp_gravy,
         protein_sol_outcome,
         poly_gln_amyloid_span,
         complex_buffer_directive: None,
         shannon_entropy_bits,
+        aromatic_homopolymer_span,
     }
+}
+
+/// Minimum contiguous identical aromatic (`W`/`F`/`Y`) homopolymer run length triggering the
+/// aromatic insolubility guard (`>= 12 aa`; immune to negative Kyte–Doolittle GRAVY on Trp/Tyr).
+const EXTREME_IDENTICAL_AROMATIC_RUN_MIN: usize = 12;
+/// Minimum contiguous mixed `[FWY]`-only aromatic tract length triggering the aromatic insolubility
+/// guard (`>= 15 aa`).
+const EXTREME_MIXED_AROMATIC_RUN_MIN: usize = 15;
+
+/// Single-pass $O(L)$ scanner for extreme contiguous aromatic (`W`/`F`/`Y`) homopolymer or
+/// `[FWY]`-only tracts inside mature cargo (`>= 12` identical `W`/`F`/`Y` or `>= 15` mixed `[FWY]`).
+fn find_extreme_aromatic_homopolymer_tract(residues: &[Residue]) -> Option<ConstructSpan1> {
+    let mut best: Option<(usize, usize)> = None;
+    let mut mixed_start = 0usize;
+    let mut mixed_len = 0usize;
+    let mut same_res: Option<Residue> = None;
+    let mut same_start = 0usize;
+    let mut same_len = 0usize;
+
+    let mut consider = |start0: usize, len: usize| {
+        if best.is_none_or(|(bs, bl)| len > bl || (len == bl && start0 < bs)) {
+            best = Some((start0, len));
+        }
+    };
+
+    for (idx, &res) in residues.iter().enumerate() {
+        if matches!(res, Residue::W | Residue::F | Residue::Y) {
+            if mixed_len == 0 {
+                mixed_start = idx;
+            }
+            mixed_len += 1;
+            if mixed_len >= EXTREME_MIXED_AROMATIC_RUN_MIN {
+                consider(mixed_start, mixed_len);
+            }
+            if same_res == Some(res) {
+                same_len += 1;
+            } else {
+                same_res = Some(res);
+                same_start = idx;
+                same_len = 1;
+            }
+            if same_len >= EXTREME_IDENTICAL_AROMATIC_RUN_MIN {
+                consider(same_start, same_len);
+            }
+        } else {
+            mixed_len = 0;
+            same_res = None;
+            same_len = 0;
+        }
+    }
+
+    let (start0, len) = best?;
+    let s1 = u16::try_from(start0.saturating_add(1)).ok()?;
+    let e1 = u16::try_from(start0.saturating_add(len)).ok()?;
+    ConstructSpan1::from_raw_1based(s1, e1)
 }
 
 /// Minimum aligned residue pairs (`30`) and `>= 40%` 1D identity required before trusting a
