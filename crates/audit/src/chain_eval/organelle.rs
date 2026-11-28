@@ -38,6 +38,7 @@ use pvault_core::biophysics::{
 };
 use pvault_core::types::{
     ConstructPos1, ConstructSpan1, Residue, StructureSource, canonicalize_polymer_gap_runs,
+    decode_predicted_plddt_q,
 };
 use pvault_query::service::discovery::PrecomputedCluster3d;
 
@@ -550,7 +551,8 @@ fn is_overhang_covered_by_folded_domain(
         return true;
     }
 
-    // 2. High-confidence AFDB folded-domain veto (>= 50% of overhang residues with pLDDT >= 70)
+    // 2. High-confidence AFDB folded-domain veto (>= 50% of overhang residues with decoded pLDDT >= 70;
+    //    `UNANNOTATED_PLDDT_SENTINEL = 255` decodes to `None` and NEVER vetoes).
     if let Some(track) = afdb_track
         && let PerResidue3dQuality::PredictedPlddt(plddt_slice) = track.p3d.quality_track()
     {
@@ -559,7 +561,11 @@ fn is_overhang_covered_by_folded_domain(
         for q_exp in overhang_s0..overhang_e0 {
             if let Some(q_cargo) = q_exp.checked_sub(offset0)
                 && let Some(atom_idx) = track.projection.construct_to_atom_usize(q_cargo)
-                && plddt_slice.get(atom_idx).is_some_and(|&v| v >= 70)
+                && plddt_slice
+                    .get(atom_idx)
+                    .copied()
+                    .and_then(decode_predicted_plddt_q)
+                    .is_some_and(|p| p >= 70)
             {
                 high_plddt += 1;
             }
@@ -765,7 +771,7 @@ fn try_detect_n_terminal_transit_peptide(
         super::biology::ResolvedSignalPeptide::Active {
             cleavage_pos: sp_pos,
             provenance: pvault_core::biophysics::SignalPeptideProvenance::Predicted,
-        } if pvault_core::biophysics::detect_canonical_expression_leader(
+        } if pvault_core::biophysics::detect_canonical_expression_leader_with_core(
             inp.expressed_residues,
         )
         .is_none()
@@ -1022,6 +1028,87 @@ mod tests {
         assert_eq!(
             select_c_most_boundary(&ba).map(|s| s.template_accession.as_str()),
             Some("1AAA_A")
+        );
+    }
+
+    fn make_synthetic_afdb_track(res: &[Residue], quality_q: Vec<u8>) -> AfdbDisorderTrack {
+        let n = res.len();
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "test synthetic chain length <= 100 fits losslessly in f32"
+        )]
+        let atoms0: Vec<pvault_3d::nerf::BackboneResidueAtoms> = (0..n)
+            .map(|i| {
+                let x = (i as f32) * 3.8;
+                pvault_3d::nerf::BackboneResidueAtoms {
+                    n: [x - 1.2, 0.0, 0.0],
+                    ca: [x, 0.0, 0.0],
+                    c: [x + 1.2, 0.0, 0.0],
+                    o: [x + 1.2, 1.2, 0.0],
+                    cb: [x, -1.5, 0.0],
+                }
+            })
+            .collect();
+        let mut state0 = pvault_3d::nerf::AnchoredTorsionFrame::from_cartesian(res, &atoms0, None)
+            .expect("valid synthetic frame");
+        state0.quality_q = quality_q;
+        let p3d = PrecomputedCluster3d {
+            rep_residues: res.to_vec(),
+            resolved_3d: pvault_storage::p3d::ResolvedSequenceEnsemble3D {
+                source: pvault_storage::p3d::EnsembleResolutionSource::LinkedStructureVault {
+                    chain_id: pvault_core::types::P3dChainId::new(0).expect("valid P3dChainId"),
+                },
+                structure_source: Some(StructureSource::AfdbSwissProt),
+                license: None,
+                chain_residues: res.to_vec(),
+                ensemble: pvault_storage::p3d::StoredEnsemble3D {
+                    state0,
+                    variant_deltas: Vec::new(),
+                },
+                states_3di: None,
+                span: None,
+                full_chain_len: u16::try_from(n).ok(),
+                termini: pvault_core::types::SequenceTermini::BOTH_INTACT,
+                ref_segments: Vec::new(),
+                seqres_n_lead: 0,
+                seqres_c_tail: 0,
+                mean_plddt: None,
+                mean_b_factor: None,
+                resolution_angstroms: None,
+                primary_accession: Some("AF-TEST-F1".to_owned()),
+                secondary_accession: None,
+                bound_cofactors: Vec::new(),
+                cofactor_contact_positions: Vec::new(),
+            },
+            atoms0,
+        };
+        let proj = AtomConstructProjection::build(&p3d, res);
+        AfdbDisorderTrack {
+            p3d: std::sync::Arc::new(p3d),
+            projection: proj,
+        }
+    }
+
+    #[test]
+    fn afdb_unannotated_plddt_sentinel_does_not_veto_overhang_while_high_plddt_does() {
+        let seq_str = "MLSRAVCGTSRQLAPVLGYLGSRQKHSLPDLPYDYGALEPHINAQIMQLHHSKHHAAYVNNLNVTEEKYQEALAKGDVTAQIALQPALK";
+        let res = parse_res(seq_str);
+        let n = res.len();
+        let frame = CargoToExpressedFrame::from_fusion(None, n);
+
+        let sentinel_track = make_synthetic_afdb_track(
+            &res,
+            vec![pvault_core::types::UNANNOTATED_PLDDT_SENTINEL; n],
+        );
+        assert!(
+            !is_overhang_covered_by_folded_domain(0, 24, &[], Some(&sentinel_track), frame),
+            "UNANNOTATED_PLDDT_SENTINEL (255) must decode to None and never veto valid MTS overhang"
+        );
+
+        let folded_track = make_synthetic_afdb_track(&res, vec![85u8; n]);
+        assert!(
+            is_overhang_covered_by_folded_domain(0, 24, &[], Some(&folded_track), frame),
+            "valid AFDB pLDDT 85 (>= 70) across overhang must trigger folded-domain veto"
         );
     }
 }

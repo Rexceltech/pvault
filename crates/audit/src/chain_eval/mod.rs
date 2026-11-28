@@ -984,8 +984,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             resolved_sp.effective_sp_override(ctx.raw_expressed_sp_override);
 
         let clamp_outcome =
-            if pvault_core::biophysics::detect_canonical_expression_leader(cargo_slice.residues())
-                .is_some()
+            if pvault_core::biophysics::detect_canonical_expression_leader_with_core(
+                cargo_slice.residues(),
+            )
+            .is_some()
             {
                 super::crop_3d::PredictedSpClampOutcome::Unchanged
             } else {
@@ -2318,7 +2320,7 @@ fn resolve_probabilistic_sp_vs_tm1_evidence(
     if !input.execution_mode.is_valid_protein()
         || resolved_sp.provenance() == Some(SignalPeptideProvenance::Curated)
         || resolved_sp.is_suppressed_cytoplasmic()
-        || pvault_core::biophysics::detect_canonical_expression_leader(
+        || pvault_core::biophysics::detect_canonical_expression_leader_with_core(
             &input.expressed_chain.residues,
         )
         .is_some()

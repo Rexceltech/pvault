@@ -627,17 +627,59 @@ pub fn detect_canonical_expression_leader(
 
 /// Returns `Some(cleavage_end_0based)` iff `residues` begins with a recombinant *S. cerevisiae*
 /// `MFα1` prepro secretion leader fused to non-native cargo (not starting with the native α-factor
-/// pheromone repeat `WHWLQLKPGQPMY`) with `>= MIN_MATURE_CORE_LEN` (`30 aa`) of downstream cargo.
+/// Closed classification of a canonical recombinant expression leader prefix check against the
+/// [`MIN_MATURE_CORE_LEN`] (`12 aa`) post-cleavage mature-cargo requirement (`INV-2`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum CanonicalLeaderCoreMatch {
+    /// Prefix does not match any canonical recombinant expression leader; fall through to SignalP-HMM.
+    NotMatched,
+    /// Prefix matches a canonical leader with `>= MIN_MATURE_CORE_LEN` downstream cargo residues.
+    MatchedWithCore(CanonicalExpressionLeaderHit),
+    /// Prefix is a bare or short-cargo (`< MIN_MATURE_CORE_LEN`) canonical leader; suppress SP
+    /// cleavage without falling through to partial internal SignalP-HMM cuts.
+    MatchedBareWithoutCore,
+}
+
+#[inline]
+fn classify_canonical_expression_leader(residues: &[Residue]) -> CanonicalLeaderCoreMatch {
+    match detect_canonical_expression_leader(residues) {
+        None => CanonicalLeaderCoreMatch::NotMatched,
+        Some(hit) => {
+            if residues.len().saturating_sub(usize::from(hit.cleavage_end)) >= MIN_MATURE_CORE_LEN {
+                CanonicalLeaderCoreMatch::MatchedWithCore(hit)
+            } else {
+                CanonicalLeaderCoreMatch::MatchedBareWithoutCore
+            }
+        }
+    }
+}
+
+/// Detects a canonical recombinant expression leader (`gp67`, honeybee melittin, `IgK`, `pelB`,
+/// `OmpA`, or yeast `MFα` prepro) strictly when at least [`MIN_MATURE_CORE_LEN`] (`12 aa`) of
+/// downstream mature cargo remains after cleavage (`INV-2`).
+#[must_use]
+pub fn detect_canonical_expression_leader_with_core(
+    residues: &[Residue],
+) -> Option<CanonicalExpressionLeaderHit> {
+    match classify_canonical_expression_leader(residues) {
+        CanonicalLeaderCoreMatch::MatchedWithCore(hit) => Some(hit),
+        CanonicalLeaderCoreMatch::NotMatched | CanonicalLeaderCoreMatch::MatchedBareWithoutCore => {
+            None
+        }
+    }
+}
+
+/// Returns the 0-based mature cargo start offset (`85` or `89` aa) strictly when `residues`
+/// carries a recombinant (non-native) *S. cerevisiae* `MFα` prepro leader (not followed by the
+/// native `MFα1` pheromone repeat `WHWLQLKPGQPMY`) with `>= MIN_MATURE_CORE_LEN` (`12 aa`) of
+/// downstream cargo.
 #[must_use]
 pub fn recombinant_mf_alpha_cargo_strip_offset(residues: &[Residue]) -> Option<usize> {
-    let hit = detect_canonical_expression_leader(residues)?;
+    let hit = detect_canonical_expression_leader_with_core(residues)?;
     if hit.kind != ExpressionLeaderKind::YeastMfAlphaPrepro {
         return None;
     }
     let off = usize::from(hit.cleavage_end);
-    if residues.len().saturating_sub(off) < MIN_MATURE_CORE_LEN {
-        return None;
-    }
     if matches_prefix(&residues[off..], &NATIVE_MF_ALPHA_PHEROMONE_REPEAT) {
         return None;
     }
@@ -663,8 +705,10 @@ pub fn resolve_construct_sp_cleavage_end(
     {
         return None;
     }
-    if let Some(leader) = detect_canonical_expression_leader(slice.residues()) {
-        return Some(leader.cleavage_end);
+    match classify_canonical_expression_leader(slice.residues()) {
+        CanonicalLeaderCoreMatch::MatchedWithCore(leader) => return Some(leader.cleavage_end),
+        CanonicalLeaderCoreMatch::MatchedBareWithoutCore => return None,
+        CanonicalLeaderCoreMatch::NotMatched => {}
     }
     let resolved = resolve_signal_peptide_residues(slice, sp_override);
     (resolved.cleavage_end > 0).then_some(resolved.cleavage_end)
@@ -689,8 +733,13 @@ pub fn has_construct_signal_peptide(
     {
         return false;
     }
-    detect_canonical_expression_leader(slice.residues()).is_some()
-        || resolve_signal_peptide_residues(slice, sp_override).has_signal_peptide
+    match classify_canonical_expression_leader(slice.residues()) {
+        CanonicalLeaderCoreMatch::MatchedWithCore(_) => true,
+        CanonicalLeaderCoreMatch::MatchedBareWithoutCore => false,
+        CanonicalLeaderCoreMatch::NotMatched => {
+            resolve_signal_peptide_residues(slice, sp_override).has_signal_peptide
+        }
+    }
 }
 
 /// Closed 1-byte terminal placement tag for [`DetectedTerminalTagDto`] and [`BlockedProteaseSiteDto`]
@@ -1946,6 +1995,41 @@ pub(crate) fn scan_terminal_tag_only_bounds(
     }
 }
 
+fn resolve_post_tag_sp_cleavage_end(
+    clamped_slice: &[Residue],
+    n_tag_core_s0: usize,
+    sp_override: SignalPeptideOverride,
+    sp_clamp: PredictedSpClampPolicy,
+) -> Option<u16> {
+    if let SignalPeptideOverride::Curated {
+        has_signal_peptide: true,
+        cleavage_end: Some(ce),
+    } = sp_override
+        && usize::from(ce.get()) > n_tag_core_s0
+    {
+        return Some(ce.get());
+    }
+    let suffix = &clamped_slice[n_tag_core_s0..];
+    match classify_canonical_expression_leader(suffix) {
+        CanonicalLeaderCoreMatch::MatchedWithCore(leader) => (sp_clamp
+            != PredictedSpClampPolicy::Retracted)
+            .then(|| {
+                u16::try_from(n_tag_core_s0.saturating_add(usize::from(leader.cleavage_end))).ok()
+            })
+            .flatten(),
+        CanonicalLeaderCoreMatch::MatchedBareWithoutCore => None,
+        CanonicalLeaderCoreMatch::NotMatched => {
+            signal_peptide_cleavage_pos_raw(suffix).and_then(|rel| {
+                let full_end =
+                    u16::try_from(n_tag_core_s0.saturating_add(usize::from(rel))).ok()?;
+                sp_clamp
+                    .apply_to_cleavage_end(sp_override, full_end)
+                    .filter(|&clamped| usize::from(clamped) > n_tag_core_s0)
+            })
+        }
+    }
+}
+
 /// Single-source tag-aware N-terminal signal-peptide localization + terminal engineering cassette
 /// scan shared across [`super::composition::compute_soluble_core_crop_with_anchors_and_sp`] and
 /// [`super::developability::evaluate_cleavage_and_mature_profile_with_options`] (`INV-SEAM-4`).
@@ -1973,16 +2057,22 @@ pub fn localize_tag_aware_signal_peptide(
                 ..
             }
         );
-    let canonical_outer_leader = allow_leader
-        .then(|| detect_canonical_expression_leader(clamped_slice))
-        .flatten();
-    let outer_sp = if let Some(leader) = canonical_outer_leader {
-        (sp_clamp != PredictedSpClampPolicy::Retracted).then_some(leader.cleavage_end)
-    } else {
+    let resolve_hmm_outer_sp = || {
         slice.subslice(0..seq_len).and_then(|sub| {
             let resolved = resolve_signal_peptide_residues(sub, sp_override);
             sp_clamp.apply_to_cleavage_end(sp_override, resolved.cleavage_end)
         })
+    };
+    let outer_sp = if allow_leader {
+        match classify_canonical_expression_leader(clamped_slice) {
+            CanonicalLeaderCoreMatch::MatchedWithCore(leader) => {
+                (sp_clamp != PredictedSpClampPolicy::Retracted).then_some(leader.cleavage_end)
+            }
+            CanonicalLeaderCoreMatch::MatchedBareWithoutCore => None,
+            CanonicalLeaderCoreMatch::NotMatched => resolve_hmm_outer_sp(),
+        }
+    } else {
+        resolve_hmm_outer_sp()
     };
 
     let tag_first =
@@ -1995,35 +2085,8 @@ pub fn localize_tag_aware_signal_peptide(
             .any(|t| t.terminus == TagTerminus::NTerm && t.kind.is_affinity_or_epitope_tag());
 
     if has_leading_n_tag && allow_leader {
-        let post_tag_sp_end = match sp_override {
-            SignalPeptideOverride::Curated {
-                has_signal_peptide: true,
-                cleavage_end: Some(ce),
-            } if usize::from(ce.get()) > n_tag_core_s0 => Some(ce.get()),
-            _ => detect_canonical_expression_leader(&clamped_slice[n_tag_core_s0..])
-                .and_then(|leader| {
-                    if sp_clamp == PredictedSpClampPolicy::Retracted {
-                        None
-                    } else {
-                        u16::try_from(
-                            n_tag_core_s0.saturating_add(usize::from(leader.cleavage_end)),
-                        )
-                        .ok()
-                    }
-                })
-                .or_else(|| {
-                    signal_peptide_cleavage_pos_raw(&clamped_slice[n_tag_core_s0..]).and_then(
-                        |rel| {
-                            let full_end =
-                                u16::try_from(n_tag_core_s0.saturating_add(usize::from(rel)))
-                                    .ok()?;
-                            sp_clamp
-                                .apply_to_cleavage_end(sp_override, full_end)
-                                .filter(|&clamped| usize::from(clamped) > n_tag_core_s0)
-                        },
-                    )
-                }),
-        };
+        let post_tag_sp_end =
+            resolve_post_tag_sp_cleavage_end(clamped_slice, n_tag_core_s0, sp_override, sp_clamp);
         if let Some(sp_end) = post_tag_sp_end
             && let Some(tag_end) = ConstructPos1::try_from_usize(n_tag_core_s0)
             && let Some(sp_span) =
@@ -2485,5 +2548,54 @@ mod tests {
         let mfa_scan = scan_terminal_engineering_cassettes(&mfa_tag_res, Some(89));
         assert!(mfa_scan.n_protease.is_cleavable());
         assert_eq!(mfa_scan.n_synthetic_end, 89 + 16);
+    }
+
+    #[test]
+    fn bare_and_short_cargo_canonical_leaders_respect_min_mature_core_len() {
+        let cases = [
+            ("bare_gp67_38aa", "MLLVNQSHQGFNKEHTSKMVSAIVLYVLLAAAAHSAFA"),
+            (
+                "gp67_plus_5aa_43aa",
+                "MLLVNQSHQGFNKEHTSKMVSAIVLYVLLAAAAHSAFAGGSGG",
+            ),
+            (
+                "bare_mfa_89aa",
+                "MRFPSIFTAVLFAASSALAAPVNTTTEDETAQIPAEAVIGYSDLEGDFDVAVLPFSNSTNNGLLFINTTIASIAAKEEGVSLEKREAEA",
+            ),
+            (
+                "bare_his6_gp67_51aa",
+                "MGSSHHHHHHSSGMLLVNQSHQGFNKEHTSKMVSAIVLYVLLAAAAHSAFA",
+            ),
+        ];
+        for (label, seq) in cases {
+            let res: Vec<Residue> = seq.bytes().filter_map(Residue::from_ascii).collect();
+            let poly = PolypeptideSlice::full_length(&res);
+            assert!(
+                detect_canonical_expression_leader_with_core(&res).is_none(),
+                "[{label}] must not pass MIN_MATURE_CORE_LEN guard"
+            );
+            // All four bare/short-cargo canonical leaders must emit None/false/Absent uniformly
+            // across SP consumers without falling through to partial internal SignalP-HMM cuts.
+            assert_eq!(
+                resolve_construct_sp_cleavage_end(poly, SignalPeptideOverride::Predicted),
+                None,
+                "[{label}] expected None SP cleavage end"
+            );
+            assert!(
+                !has_construct_signal_peptide(poly, SignalPeptideOverride::Predicted),
+                "[{label}] expected has_construct_signal_peptide == false"
+            );
+            let (loc, _) = localize_tag_aware_signal_peptide(
+                poly,
+                SignalPeptideOverride::Predicted,
+                PredictedSpClampPolicy::Unclamped,
+                ExtremeCTagPolicy::Detect,
+            );
+            assert_eq!(
+                loc,
+                LocalizedSignalPeptide::Absent,
+                "[{label}] expected LocalizedSignalPeptide::Absent"
+            );
+        }
     }
 }

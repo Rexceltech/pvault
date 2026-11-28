@@ -575,17 +575,18 @@ fn rebase_sp_override_and_clamp_for_core(
     });
     let raw_outer_sp =
         super::super::resolve_construct_sp_cleavage_end(polypeptide, sp_override).unwrap_or(0);
-    let outer_sp_end = if super::super::detect_canonical_expression_leader(polypeptide.residues())
-        .is_some()
-        && raw_outer_sp > 0
-        && sp_clamp != super::PredictedSpClampPolicy::Retracted
-    {
-        raw_outer_sp
-    } else {
-        sp_clamp
-            .apply_to_cleavage_end(sp_override, raw_outer_sp)
-            .unwrap_or(0)
-    };
+    let outer_sp_end =
+        if super::super::detect_canonical_expression_leader_with_core(polypeptide.residues())
+            .is_some()
+            && raw_outer_sp > 0
+            && sp_clamp != super::PredictedSpClampPolicy::Retracted
+        {
+            raw_outer_sp
+        } else {
+            sp_clamp
+                .apply_to_cleavage_end(sp_override, raw_outer_sp)
+                .unwrap_or(0)
+        };
     let sp_already_stripped =
         stripped_upstream_sp || (outer_sp_end > 0 && usize::from(outer_sp_end) <= core_s0);
     if sp_already_stripped {
@@ -686,7 +687,8 @@ pub fn evaluate_terminal_boundary_caps_with_sp_and_clamp(
         .then(|| {
             polypeptide.subslice(0..seq_len).and_then(|sub| {
                 let raw_sp = super::super::resolve_construct_sp_cleavage_end(sub, sp_override)?;
-                if super::super::detect_canonical_expression_leader(sub.residues()).is_some()
+                if super::super::detect_canonical_expression_leader_with_core(sub.residues())
+                    .is_some()
                     && sp_clamp != super::PredictedSpClampPolicy::Retracted
                 {
                     Some(usize::from(raw_sp))
