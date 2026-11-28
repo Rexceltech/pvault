@@ -25,8 +25,8 @@ use crate::prosite::PrositePattern;
 use crate::reader::{
     AncestralNodeReconstruction, AsrSubstitutionModel, CentroidProfile, ClusterSelector,
     ColumnConstraint, ColumnEpistasisReport, DEFAULT_EPISTASIS_CONTACT_CUTOFF_A,
-    EpistasisGatingMode, HoistedColumn3dContacts, HomologSearchParams, LookupQuery,
-    POOLED_EPISTASIS_SHALLOW_NEFF_THRESHOLD, PooledEpistasisParams, PrositeScanMode,
+    EpistasisGatingMode, EpistasisPoolPass2Policy, HoistedColumn3dContacts, HomologSearchParams,
+    LookupQuery, POOLED_EPISTASIS_SHALLOW_NEFF_THRESHOLD, PooledEpistasisParams, PrositeScanMode,
     ProteinDomainArchitecture, TreeAlgorithm, TreeBuildQuery, TreeLeafLimit, TreeNodeId,
     VaultConservationExt, VaultEpistasisExt, VaultLookupExt, VaultSearchExt, VaultTreeExt,
     build_pooled_epistasis_table_with_env_vaults,
@@ -73,6 +73,32 @@ pub fn project_chain_ca_coords_onto_anchor(
         })
         .collect();
     Some(col_ca)
+}
+
+/// Cohesive options bundle for [`VaultService::build_hoisted_epistasis_table_with_options`]
+/// (`INV-PLMDCA-LAZY-GATE-1`, `INV-POOL-PASS2-POLICY-1`).
+#[derive(Copy, Clone)]
+pub struct HoistedEpistasisBuildOptions<'a> {
+    pub filtered_seqs: Option<&'a RoaringBitmap>,
+    pub max_active_cols: usize,
+    pub top_k: usize,
+    pub precomputed_3d: Option<&'a PrecomputedCluster3d>,
+    pub potts_policy: pvault_core::epistasis::PottsSolvePolicy,
+    pub pass2_policy: EpistasisPoolPass2Policy,
+}
+
+impl Default for HoistedEpistasisBuildOptions<'_> {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            filtered_seqs: None,
+            max_active_cols: 32,
+            top_k: 16,
+            precomputed_3d: None,
+            potts_policy: pvault_core::epistasis::PottsSolvePolicy::GenerativePlmDca,
+            pass2_policy: EpistasisPoolPass2Policy::FullAdaptive,
+        }
+    }
 }
 
 /// Resolves the highest-priority `.p3d` structure matching `anchor_residues` — first by exact
@@ -837,56 +863,57 @@ impl<S: VaultStorage> VaultService<S> {
         crate::reader::CladeConservationProfile,
         crate::reader::HoistedClusterEpistasisTable,
     )> {
-        self.build_hoisted_epistasis_table_with_clade_3d_and_potts_policy(
+        self.build_hoisted_epistasis_table_with_options(
             cluster_id,
-            filtered_seqs,
-            max_active_cols,
-            top_k,
-            precomputed_3d,
-            pvault_core::epistasis::PottsSolvePolicy::GenerativePlmDca,
+            HoistedEpistasisBuildOptions {
+                filtered_seqs,
+                max_active_cols,
+                top_k,
+                precomputed_3d,
+                ..HoistedEpistasisBuildOptions::default()
+            },
         )
     }
 
-    /// Builds a clade profile and hoisted epistasis table with an explicit [`PottsSolvePolicy`]
-    /// (`INV-PLMDCA-LAZY-GATE-1`).
-    pub fn build_hoisted_epistasis_table_with_clade_3d_and_potts_policy(
+    /// Builds a clade profile and hoisted epistasis table with cohesive
+    /// [`HoistedEpistasisBuildOptions`] (`INV-PLMDCA-LAZY-GATE-1`, `INV-POOL-PASS2-POLICY-1`).
+    pub fn build_hoisted_epistasis_table_with_options(
         &self,
         cluster_id: ClusterId,
-        filtered_seqs: Option<&RoaringBitmap>,
-        max_active_cols: usize,
-        top_k: usize,
-        precomputed_3d: Option<&PrecomputedCluster3d>,
-        potts_policy: pvault_core::epistasis::PottsSolvePolicy,
+        options: HoistedEpistasisBuildOptions<'_>,
     ) -> anyhow::Result<(
         crate::reader::CladeConservationProfile,
         crate::reader::HoistedClusterEpistasisTable,
     )> {
         let mut clade = self
             .reader
-            .compute_filtered_column_profile(cluster_id, filtered_seqs)?;
-        let candidate_top_k = if precomputed_3d.is_some() || self.structure_vault.is_some() {
-            top_k.saturating_mul(8).max(64)
+            .compute_filtered_column_profile(cluster_id, options.filtered_seqs)?;
+        let candidate_top_k = if options.precomputed_3d.is_some() || self.structure_vault.is_some()
+        {
+            options.top_k.saturating_mul(8).max(64)
         } else {
-            top_k
+            options.top_k
         };
 
         // Shallow-cluster gate (`INV-PERF-APC-1`): attempt pooling BEFORE building the primary
         // hoisted table so shallow clusters (`neff < 100.0`) do not build & discard a primary table.
         let mut hoisted_opt: Option<crate::reader::HoistedClusterEpistasisTable> = None;
         if clade.neff < POOLED_EPISTASIS_SHALLOW_NEFF_THRESHOLD {
-            let scoped_filter: Option<RoaringBitmap> = match (filtered_seqs, self.universe_mask()) {
-                (Some(f), Some(u)) => Some(f & u),
-                (Some(f), None) => Some(f.clone()),
-                (None, Some(u)) => Some(u.clone()),
-                (None, None) => None,
-            };
+            let scoped_filter: Option<RoaringBitmap> =
+                match (options.filtered_seqs, self.universe_mask()) {
+                    (Some(f), Some(u)) => Some(f & u),
+                    (Some(f), None) => Some(f.clone()),
+                    (None, Some(u)) => Some(u.clone()),
+                    (None, None) => None,
+                };
             let pool_params = PooledEpistasisParams {
                 primary_cluster_id: Some(cluster_id),
                 filtered_seqs: scoped_filter.as_ref(),
-                max_active_cols,
+                max_active_cols: options.max_active_cols,
                 top_k: candidate_top_k,
                 apc_init: pvault_core::epistasis::ApcMiInitMode::DeferUntilGatingResolved,
-                potts_policy,
+                potts_policy: options.potts_policy,
+                pass2_policy: options.pass2_policy,
                 ..PooledEpistasisParams::default()
             };
             let env_refs: Vec<&crate::reader::VaultReader<S>> =
@@ -911,18 +938,22 @@ impl<S: VaultStorage> VaultService<S> {
                     crate::reader::HoistedTableBuildSpec {
                         cluster_id,
                         clade_profile: &clade,
-                        filtered_seqs,
+                        filtered_seqs: options.filtered_seqs,
                         epistasis_report: None,
-                        max_active_cols,
+                        max_active_cols: options.max_active_cols,
                         top_k: candidate_top_k,
                         apc_init: pvault_core::epistasis::ApcMiInitMode::DeferUntilGatingResolved,
                     },
                     pvault_core::epistasis::PottsColumnScope::FullOccupancyFiltered,
-                    potts_policy,
+                    options.potts_policy,
                 )?,
         };
 
-        self.finalize_hoisted_3d_gating_and_apc(&mut hoisted, top_k, precomputed_3d);
+        self.finalize_hoisted_3d_gating_and_apc(
+            &mut hoisted,
+            options.top_k,
+            options.precomputed_3d,
+        );
         Ok((clade, hoisted))
     }
 

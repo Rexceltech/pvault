@@ -13,10 +13,14 @@ use crate::chain_eval::mpnn::{
     ChainMpnnCache, Mpnn3dOnlyEvalInput, try_evaluate_mpnn_3d_only_fitness_outcome,
 };
 use crate::chain_eval::{
-    FitnessEvalOutcome, InitiatorMet1Exemption, detect_synthetic_initiator_m1_vs_ref,
+    CachedDomainTableEntry, DomainCoverSegment, DomainTableCacheRequest, FitnessEvalOutcome,
+    InitiatorMet1Exemption, SegmentPass2PolicyCtx, detect_synthetic_initiator_m1_vs_ref,
+    initial_primary_pool_pass2_policy, is_segment_non_globular_idr_or_sp_overhang,
+    pre_reduce_multidomain_cluster_plans, resolve_segment_pool_pass2_policy,
 };
 use crate::diagnostics::AuditDiagnosticCode;
 use crate::dto::{ResolvedParentChain, ResolvedParentSource};
+use crate::structural_model::{DomainResidueMap, DomainTopologySpan};
 use crate::{ConstructAuditQuery, VaultAuditExt};
 use pvault_3d::mpnn::{
     MPNN_VOCAB_SIZE, MpnnConfig, MpnnModelKind, format::canonical_tensor_lengths,
@@ -32,8 +36,10 @@ use pvault_core::types::{
     SequenceTermini, StructureSource, TaxId, TopologyMode,
 };
 use pvault_ingest::parse_stockholm_stream;
-use pvault_query::service::discovery::PrecomputedCluster3d;
-use pvault_query::service::{MpnnModelSet, PROTEIN_MPNN_WEIGHTS_FILENAME, VaultService};
+use pvault_query::service::discovery::{HoistedEpistasisBuildOptions, PrecomputedCluster3d};
+use pvault_query::service::{
+    EpistasisPoolPass2Policy, MpnnModelSet, PROTEIN_MPNN_WEIGHTS_FILENAME, VaultService,
+};
 use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::p3d::{
     EnsembleResolutionSource, LocalP3dMmapStorage, P3dChainInput, ResolvedSequenceEnsemble3D,
@@ -234,33 +240,39 @@ fn test_lazy_plmdca_policy_skip_mfdca_and_lossless_upgrade_with_3d_parity() {
     let cid_deep = ClusterId::new(0).expect("cid 0");
 
     let (clade_skip, mut tbl_skip) = svc
-        .build_hoisted_epistasis_table_with_clade_3d_and_potts_policy(
+        .build_hoisted_epistasis_table_with_options(
             cid_deep,
-            None,
-            48,
-            16,
-            Some(&p3d),
-            PottsSolvePolicy::Skip,
+            HoistedEpistasisBuildOptions {
+                max_active_cols: 48,
+                top_k: 16,
+                precomputed_3d: Some(&p3d),
+                potts_policy: PottsSolvePolicy::Skip,
+                ..HoistedEpistasisBuildOptions::default()
+            },
         )
         .expect("skip build");
     let (clade_mfdca, mut tbl_mfdca) = svc
-        .build_hoisted_epistasis_table_with_clade_3d_and_potts_policy(
+        .build_hoisted_epistasis_table_with_options(
             cid_deep,
-            None,
-            48,
-            16,
-            Some(&p3d),
-            PottsSolvePolicy::ContactMfDcaOnly,
+            HoistedEpistasisBuildOptions {
+                max_active_cols: 48,
+                top_k: 16,
+                precomputed_3d: Some(&p3d),
+                potts_policy: PottsSolvePolicy::ContactMfDcaOnly,
+                ..HoistedEpistasisBuildOptions::default()
+            },
         )
         .expect("mfdca build");
     let (clade_eager, tbl_eager) = svc
-        .build_hoisted_epistasis_table_with_clade_3d_and_potts_policy(
+        .build_hoisted_epistasis_table_with_options(
             cid_deep,
-            None,
-            48,
-            16,
-            Some(&p3d),
-            PottsSolvePolicy::GenerativePlmDca,
+            HoistedEpistasisBuildOptions {
+                max_active_cols: 48,
+                top_k: 16,
+                precomputed_3d: Some(&p3d),
+                potts_policy: PottsSolvePolicy::GenerativePlmDca,
+                ..HoistedEpistasisBuildOptions::default()
+            },
         )
         .expect("eager plmdca build");
 
@@ -324,13 +336,15 @@ fn test_lazy_plmdca_shallow_upgrade_abstains_without_dropping_3d_gating() {
     let svc = build_service(dir.path(), &sto, Vec::new(), None);
     let cid_shallow = ClusterId::new(0).expect("cid 0");
     let (_clade_sh, mut tbl_shallow) = svc
-        .build_hoisted_epistasis_table_with_clade_3d_and_potts_policy(
+        .build_hoisted_epistasis_table_with_options(
             cid_shallow,
-            None,
-            48,
-            16,
-            Some(&p3d),
-            PottsSolvePolicy::Skip,
+            HoistedEpistasisBuildOptions {
+                max_active_cols: 48,
+                top_k: 16,
+                precomputed_3d: Some(&p3d),
+                potts_policy: PottsSolvePolicy::Skip,
+                ..HoistedEpistasisBuildOptions::default()
+            },
         )
         .expect("shallow build");
     assert_eq!(tbl_shallow.gating_mode, EpistasisGatingMode::Contact3dGated);
@@ -714,5 +728,315 @@ fn test_synthetic_m1_negative_controls_anchor_precedence_and_multidomain_clade()
             .iter()
             .any(|v| v.query_pos_1based.is_some_and(|p| p.get() == 1)),
         "multi-domain clade M+domain1 must exempt synthetic M1 at position 1"
+    );
+}
+
+#[test]
+fn test_pool_pass2_policy_matrix_and_lazy_topo() {
+    let seq = make_diverse_seq(180, 0x7777_8888);
+    let residues = parse_res(&seq);
+    let fasta = format!(">POLY\n{seq}\n");
+    let parent = ResolvedParentChain {
+        label: "PARENT".to_owned(),
+        residues: residues.clone(),
+        source: ResolvedParentSource::P3dTemplate {
+            chain_id: P3dChainId::new(0).expect("p3d cid"),
+            accession: "PARENT".to_owned(),
+        },
+    };
+    let map_long = DomainResidueMap::contiguous(60, 140);
+    let map_short = DomainResidueMap::contiguous(0, 35);
+    let map_tag_only = DomainResidueMap::contiguous(0, 50);
+
+    // 1. Default pre-flight audit -> Pass1Only for primary & secondary; lazy topo never computed.
+    let q_def = ConstructAuditQuery::new(&fasta);
+    let ctx_def = SegmentPass2PolicyCtx {
+        chain_residues: &residues,
+        query: &q_def,
+        explicit_parent: None,
+        mature_bounds: Some((0, 180)),
+    };
+    let mut lazy_topo = None;
+    assert_eq!(
+        initial_primary_pool_pass2_policy(&q_def, None),
+        EpistasisPoolPass2Policy::Pass1Only
+    );
+    assert_eq!(
+        resolve_segment_pool_pass2_policy(&ctx_def, &map_long, true, &mut lazy_topo),
+        EpistasisPoolPass2Policy::Pass1Only
+    );
+    assert_eq!(
+        resolve_segment_pool_pass2_policy(&ctx_def, &map_long, false, &mut lazy_topo),
+        EpistasisPoolPass2Policy::Pass1Only
+    );
+    assert!(
+        lazy_topo.is_none(),
+        "default pre-flight audit must never compute topology spans"
+    );
+
+    // 2. Batch/DMS-only -> FullAdaptive on primary, Pass1Only on secondary; lazy topo never computed.
+    let mut q_dms = ConstructAuditQuery::new(&fasta);
+    q_dms.dms_span = ConstructSpan1::from_raw_1based(1, 10);
+    let ctx_dms = SegmentPass2PolicyCtx {
+        chain_residues: &residues,
+        query: &q_dms,
+        explicit_parent: None,
+        mature_bounds: Some((0, 180)),
+    };
+    assert_eq!(
+        resolve_segment_pool_pass2_policy(&ctx_dms, &map_long, true, &mut lazy_topo),
+        EpistasisPoolPass2Policy::FullAdaptive
+    );
+    assert_eq!(
+        resolve_segment_pool_pass2_policy(&ctx_dms, &map_long, false, &mut lazy_topo),
+        EpistasisPoolPass2Policy::Pass1Only
+    );
+    assert!(lazy_topo.is_none());
+
+    // 3. Deep audit (include_epistasis / explicit_parent): short & non-mature skip Pass-2 without
+    //    computing topo; >= 45 aa mature globular secondary computes lazy topo once -> FullAdaptive.
+    let mut q_epi = ConstructAuditQuery::new(&fasta);
+    q_epi.include_epistasis = true;
+    let ctx_epi = SegmentPass2PolicyCtx {
+        chain_residues: &residues,
+        query: &q_epi,
+        explicit_parent: Some(&parent),
+        mature_bounds: Some((45, 180)),
+    };
+    assert_eq!(
+        resolve_segment_pool_pass2_policy(&ctx_epi, &map_short, false, &mut lazy_topo),
+        EpistasisPoolPass2Policy::Pass1Only
+    );
+    assert_eq!(
+        resolve_segment_pool_pass2_policy(&ctx_epi, &map_tag_only, false, &mut lazy_topo),
+        EpistasisPoolPass2Policy::Pass1Only
+    );
+    assert!(lazy_topo.is_none());
+    assert_eq!(
+        resolve_segment_pool_pass2_policy(&ctx_epi, &map_long, false, &mut lazy_topo),
+        EpistasisPoolPass2Policy::FullAdaptive
+    );
+    assert!(lazy_topo.is_some());
+}
+
+#[test]
+fn test_pool_pass2_idr_sp_interval_union_and_tm_preservation() {
+    let residues = parse_res(&make_diverse_seq(120, 0x7777_8888));
+    let map_55 = DomainResidueMap::contiguous(0, 55);
+    let make_topo = |kind, s1, e1, peak_score| pvault_core::biophysics::TopologySpanDto {
+        kind,
+        span: ConstructSpan1::from_raw_1based(s1, e1).expect("span"),
+        peak_score,
+        provenance: None,
+        oligomer_state: None,
+        heptad_stutters: None,
+    };
+    let sp_span = make_topo(
+        pvault_core::biophysics::TopologySpanKind::SignalPeptide,
+        1,
+        22,
+        0.9,
+    );
+    let idr_overlap = make_topo(
+        pvault_core::biophysics::TopologySpanKind::LowComplexityIdr,
+        1,
+        22,
+        0.9,
+    );
+    let tm_full = make_topo(
+        pvault_core::biophysics::TopologySpanKind::TransmembraneHelix,
+        1,
+        55,
+        0.95,
+    );
+    // Raw sum = 22 + 22 = 44/55 = 80% >= 70%, but true set-union = 22/55 = 40% < 70%.
+    assert!(
+        !is_segment_non_globular_idr_or_sp_overhang(&residues, &map_55, &[sp_span, idr_overlap]),
+        "overlapping SP+IDR spans must use exact interval union (40% < 70%), not raw sum (80%)"
+    );
+    assert!(
+        !is_segment_non_globular_idr_or_sp_overhang(&residues, &map_55, &[idr_overlap, sp_span]),
+        "interval-union coverage must be invariant to topology_spans order"
+    );
+    assert!(
+        !is_segment_non_globular_idr_or_sp_overhang(&residues, &map_55, &[tm_full]),
+        "TransmembraneHelix must NOT be downgraded to Pass1Only (preserves CFTR/ABCA4/EGFR/ADRB2)"
+    );
+    let idr_dominant = make_topo(
+        pvault_core::biophysics::TopologySpanKind::LowComplexityIdr,
+        1,
+        45,
+        0.95,
+    );
+    assert!(is_segment_non_globular_idr_or_sp_overhang(
+        &residues,
+        &map_55,
+        &[idr_dominant]
+    ));
+}
+
+#[test]
+fn test_pool_pass2_pre_reduction_permutation_invariance() {
+    fn mk_seg<'a>(
+        hit: &'a pvault_query::reader::TransitiveClusterHit,
+        s0: usize,
+        e0: usize,
+        lbl: &str,
+    ) -> DomainCoverSegment<'a> {
+        DomainCoverSegment {
+            hit,
+            topology: DomainTopologySpan::Contiguous(hit.query_span),
+            residue_map: DomainResidueMap::contiguous(s0, e0),
+            is_primary: false,
+            label: lbl.to_owned(),
+        }
+    }
+
+    let seq = make_diverse_seq(200, 0x5555_6666);
+    let residues = parse_res(&seq);
+    let fasta = format!(">REPEAT\n{seq}\n");
+    let mut q_epi = ConstructAuditQuery::new(&fasta);
+    q_epi.include_epistasis = true;
+    let ctx = SegmentPass2PolicyCtx {
+        chain_residues: &residues,
+        query: &q_epi,
+        explicit_parent: None,
+        mature_bounds: Some((0, 200)),
+    };
+    let cid_shared = ClusterId::new(7).expect("cid 7");
+    let make_hit = |cid: ClusterId, s1: u16, e1: u16| {
+        let span_len = e1 - s1 + 1;
+        pvault_query::reader::TransitiveClusterHit {
+            cluster_id: cid,
+            centroid_seq_id: pvault_core::types::SeqId::new(1).expect("sid"),
+            alignment_score: 100,
+            bit_score: 60.0,
+            e_value: 1e-12,
+            pct_id_to_query: 80,
+            pct_id_aligned: 80,
+            core_pct_id: 80,
+            cov_query: 40,
+            cov_target: 90,
+            query_span: ConstructSpan1::from_raw_1based(s1, e1).expect("span"),
+            centroid_span: pvault_core::types::CentroidColSpan1::from_raw_1based(1, span_len)
+                .expect("cspan"),
+            centroid_len: span_len,
+            member_count: 10,
+            aln_len: u32::from(span_len),
+            matches_1d: span_len,
+            mismatches_1d: 0,
+            gap_opens: 0,
+            cigar: format!("{span_len}="),
+            query_to_centroid: pvault_core::types::SequenceDelta {
+                start_pos: 0,
+                ops: Vec::new(),
+            },
+        }
+    };
+    let hit_short = make_hit(cid_shared, 1, 30);
+    let hit_long = make_hit(cid_shared, 61, 140);
+    let plans_short_first = pre_reduce_multidomain_cluster_plans(
+        &ctx,
+        true,
+        &[
+            mk_seg(&hit_short, 0, 30, "SHORT"),
+            mk_seg(&hit_long, 60, 140, "LONG"),
+        ],
+    );
+    let plans_long_first = pre_reduce_multidomain_cluster_plans(
+        &ctx,
+        true,
+        &[
+            mk_seg(&hit_long, 60, 140, "LONG"),
+            mk_seg(&hit_short, 0, 30, "SHORT"),
+        ],
+    );
+    assert_eq!(plans_short_first.len(), 1);
+    assert_eq!(plans_short_first, plans_long_first);
+    assert_eq!(
+        plans_short_first[0].pass2_policy,
+        EpistasisPoolPass2Policy::FullAdaptive
+    );
+}
+
+#[test]
+fn test_ensure_domain_table_cached_defensive_three_field_lattice_join() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let centroid = make_diverse_seq(96, 0x1010_2020);
+    let centroid_res = parse_res(&centroid);
+    let fasta = format!(">CACHE\n{centroid}\n");
+    let mut q_epi = ConstructAuditQuery::new(&fasta);
+    q_epi.include_epistasis = true;
+    let sto = build_deep_plmdca_stockholm("CACHE_DOM", "PF99009", &centroid, &[15, 30, 45], 110);
+    let p3d = build_precomputed_p3d("CACHE_DOM_CENTROID", &centroid_res);
+    let svc = build_service(dir.path(), &sto, Vec::new(), None);
+    let cid = ClusterId::new(0).expect("cid 0");
+    let audit_svc = crate::AuditSvc(&svc);
+    let mut cache: Vec<CachedDomainTableEntry> = Vec::new();
+
+    let idx0 = audit_svc
+        .ensure_domain_table_cached(
+            &mut cache,
+            &DomainTableCacheRequest {
+                cluster_id: cid,
+                query: &q_epi,
+                pre_resolved_3d: Some(&p3d),
+                use_primary_3d: false,
+                potts_policy: PottsSolvePolicy::Skip,
+                pass2_policy: EpistasisPoolPass2Policy::Pass1Only,
+            },
+        )
+        .expect("initial cache entry");
+    assert_eq!(idx0, 0);
+    assert!(!cache[0].use_primary_3d);
+    assert_eq!(cache[0].potts_policy, PottsSolvePolicy::Skip);
+    assert_eq!(cache[0].pass2_policy, EpistasisPoolPass2Policy::Pass1Only);
+
+    let idx1 = audit_svc
+        .ensure_domain_table_cached(
+            &mut cache,
+            &DomainTableCacheRequest {
+                cluster_id: cid,
+                query: &q_epi,
+                pre_resolved_3d: Some(&p3d),
+                use_primary_3d: true,
+                potts_policy: PottsSolvePolicy::ContactMfDcaOnly,
+                pass2_policy: EpistasisPoolPass2Policy::FullAdaptive,
+            },
+        )
+        .expect("upgraded cache entry");
+    assert_eq!(idx1, 0);
+    assert_eq!(cache.len(), 1);
+    assert!(cache[0].use_primary_3d);
+    assert_eq!(cache[0].potts_policy, PottsSolvePolicy::ContactMfDcaOnly);
+    assert_eq!(
+        cache[0].pass2_policy,
+        EpistasisPoolPass2Policy::FullAdaptive
+    );
+    assert_eq!(
+        cache[0].hoisted.potts_regime(),
+        PottsSolverRegime::DualWoodbury
+    );
+
+    let idx2 = audit_svc
+        .ensure_domain_table_cached(
+            &mut cache,
+            &DomainTableCacheRequest {
+                cluster_id: cid,
+                query: &q_epi,
+                pre_resolved_3d: Some(&p3d),
+                use_primary_3d: false,
+                potts_policy: PottsSolvePolicy::Skip,
+                pass2_policy: EpistasisPoolPass2Policy::Pass1Only,
+            },
+        )
+        .expect("weaker request served from upgraded cache");
+    assert_eq!(idx2, 0);
+    assert_eq!(cache.len(), 1);
+    assert!(cache[0].use_primary_3d);
+    assert_eq!(cache[0].potts_policy, PottsSolvePolicy::ContactMfDcaOnly);
+    assert_eq!(
+        cache[0].pass2_policy,
+        EpistasisPoolPass2Policy::FullAdaptive
     );
 }

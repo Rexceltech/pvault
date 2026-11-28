@@ -29,7 +29,8 @@ pub use crate::dsl::{
 };
 pub use crate::prosite::MatchedCatalogMotifDto;
 pub use crate::reader::{
-    P3dSearchFilterCtx, PrositeScanMode, Structural3DiSearchParams, ViolationSeverityTier,
+    EpistasisPoolPass2Policy, P3dSearchFilterCtx, PrositeScanMode, Structural3DiSearchParams,
+    ViolationSeverityTier,
 };
 pub use catalog::{
     AuditRequestSelector, ResolvedVaultTargets, VaultCatalog, VaultGroup, VaultProvenancePolicy,
@@ -38,16 +39,16 @@ pub use catalog::{
 pub use colabfold::{ColabFoldArchiveBundle, ColabFoldAuditContext, ColabFoldSynthesisOptions};
 pub use discovery::{
     CrossVaultDedupSet, EvaluatedFederatedVaults, FederatedClusterFilterPageRequest,
-    encode_cluster_centroid_fasta, federated_evaluate_vault_bitmaps_with_summary,
-    federated_explain_filter_metadata, federated_explain_filter_metadata_with_mode,
-    federated_export_filtered_cluster_fasta, federated_export_filtered_fasta,
-    federated_filter_clusters_with_summary, federated_filter_metadata_with_summary,
-    federated_lookup, federated_materialize_cluster_page_from_bitmaps,
-    federated_materialize_filtered_cluster_page, federated_materialize_filtered_seq_page,
-    federated_materialize_seq_page_from_bitmaps, federated_resolve_domain_architecture,
-    federated_search_3di_by_query_str, federated_search_3di_with_params,
-    federated_search_3di_with_resolution_siblings, federated_search_homologs,
-    federated_search_prosite, project_chain_ca_coords_onto_anchor,
+    HoistedEpistasisBuildOptions, encode_cluster_centroid_fasta,
+    federated_evaluate_vault_bitmaps_with_summary, federated_explain_filter_metadata,
+    federated_explain_filter_metadata_with_mode, federated_export_filtered_cluster_fasta,
+    federated_export_filtered_fasta, federated_filter_clusters_with_summary,
+    federated_filter_metadata_with_summary, federated_lookup,
+    federated_materialize_cluster_page_from_bitmaps, federated_materialize_filtered_cluster_page,
+    federated_materialize_filtered_seq_page, federated_materialize_seq_page_from_bitmaps,
+    federated_resolve_domain_architecture, federated_search_3di_by_query_str,
+    federated_search_3di_with_params, federated_search_3di_with_resolution_siblings,
+    federated_search_homologs, federated_search_prosite, project_chain_ca_coords_onto_anchor,
     resolve_aligned_ca_coords_from_p3d, validate_cluster_sort_window,
 };
 pub use dto::{

@@ -35,7 +35,8 @@ use pvault_query::reader::{
     evaluate_construct_domain_violations_with_3d_core,
     project_model_atom_contacts_to_centroid_cols, project_model_atom_core_states_to_centroid_cols,
 };
-use pvault_query::service::discovery::PrecomputedCluster3d;
+use pvault_query::service::EpistasisPoolPass2Policy;
+use pvault_query::service::discovery::{HoistedEpistasisBuildOptions, PrecomputedCluster3d};
 use pvault_storage::backend::VaultStorage;
 
 const MIN_PARENT_FITNESS_IDENTITY_PCT: f32 = 90.0;
@@ -649,6 +650,259 @@ const fn initial_potts_solve_policy(
         return PottsSolvePolicy::ContactMfDcaOnly;
     }
     PottsSolvePolicy::Skip
+}
+
+#[inline]
+const fn potts_policy_rank(policy: PottsSolvePolicy) -> u8 {
+    match policy {
+        PottsSolvePolicy::Skip => 0,
+        PottsSolvePolicy::ContactMfDcaOnly => 1,
+        PottsSolvePolicy::GenerativePlmDca => 2,
+    }
+}
+
+/// Returns the lattice supremum under `Skip < ContactMfDcaOnly < GenerativePlmDca`.
+#[inline]
+pub(crate) const fn join_potts_policy(
+    a: PottsSolvePolicy,
+    b: PottsSolvePolicy,
+) -> PottsSolvePolicy {
+    if potts_policy_rank(a) >= potts_policy_rank(b) {
+        a
+    } else {
+        b
+    }
+}
+
+#[inline]
+const fn potts_policy_satisfies(cached: PottsSolvePolicy, required: PottsSolvePolicy) -> bool {
+    potts_policy_rank(cached) >= potts_policy_rank(required)
+}
+
+/// Computes the exact set-union length of `TopologySpanKind::LowComplexityIdr` and
+/// `TopologySpanKind::SignalPeptide` spans clipped to `[seg_s0, seg_e0)` (explicitly excluding
+/// `TransmembraneHelix` so folded transmembrane domains preserve `FullAdaptive` Pass-2 pooling;
+/// `INV-POOL-PASS2-POLICY-1`).
+///
+/// Sorts and merges clipped intervals so overlapping `SignalPeptide` + `LowComplexityIdr` spans
+/// are never double-counted and the result is strictly in `[0, seg_e0 - seg_s0]` and invariant
+/// to `topology_spans` order.
+fn idr_or_sp_union_coverage_len(
+    seg_s0: usize,
+    seg_e0: usize,
+    topology_spans: &[pvault_core::biophysics::TopologySpanDto],
+) -> usize {
+    let mut clipped: Vec<(usize, usize)> = Vec::new();
+    for ts in topology_spans {
+        if !matches!(
+            ts.kind,
+            pvault_core::biophysics::TopologySpanKind::LowComplexityIdr
+                | pvault_core::biophysics::TopologySpanKind::SignalPeptide
+        ) {
+            continue;
+        }
+        let ts_s0 = usize::from(ts.span.start_1based().saturating_sub(1));
+        let ts_e0 = usize::from(ts.span.end_1based());
+        let ov_s = seg_s0.max(ts_s0);
+        let ov_e = seg_e0.min(ts_e0);
+        if ov_e > ov_s {
+            clipped.push((ov_s, ov_e));
+        }
+    }
+    if clipped.is_empty() {
+        return 0;
+    }
+    clipped.sort_unstable_by_key(|&(s, e)| (s, e));
+    let mut covered = 0usize;
+    let mut cur_s = clipped[0].0;
+    let mut cur_e = clipped[0].1;
+    for &(s, e) in &clipped[1..] {
+        if s <= cur_e {
+            cur_e = cur_e.max(e);
+        } else {
+            covered = covered.saturating_add(cur_e.saturating_sub(cur_s));
+            cur_s = s;
+            cur_e = e;
+        }
+    }
+    covered.saturating_add(cur_e.saturating_sub(cur_s))
+}
+
+fn is_subsegment_non_globular_idr_or_sp(
+    residues: &[Residue],
+    seg_s0: usize,
+    seg_e0: usize,
+    topology_spans: &[pvault_core::biophysics::TopologySpanDto],
+) -> bool {
+    let seg_len = seg_e0.saturating_sub(seg_s0);
+    if seg_len == 0 || seg_e0 > residues.len() {
+        return true;
+    }
+    if pvault_core::biophysics::is_extreme_low_complexity_homopolymer(&residues[seg_s0..seg_e0]) {
+        return true;
+    }
+    let union_covered = idr_or_sp_union_coverage_len(seg_s0, seg_e0, topology_spans);
+    union_covered.saturating_mul(10) >= seg_len.saturating_mul(7)
+}
+
+/// Returns `true` iff every contiguous sub-segment of `residue_map` is predominantly (`>= 70%`
+/// exact interval-union coverage) `LowComplexityIdr` / `SignalPeptide` or an extreme homopolymer
+/// (`INV-POOL-PASS2-POLICY-1`). Explicitly excludes `TransmembraneHelix` so folded multi-pass
+/// transmembrane domains retain `FullAdaptive` Pass-2 pooling.
+pub(crate) fn is_segment_non_globular_idr_or_sp_overhang(
+    residues: &[Residue],
+    residue_map: &DomainResidueMap,
+    topology_spans: &[pvault_core::biophysics::TopologySpanDto],
+) -> bool {
+    let segs = residue_map.segments();
+    if segs.is_empty() {
+        return true;
+    }
+    segs.iter().all(|s| {
+        is_subsegment_non_globular_idr_or_sp(
+            residues,
+            s.construct_start0,
+            s.construct_end0(),
+            topology_spans,
+        )
+    })
+}
+
+#[inline]
+fn mature_overlap_len(residue_map: &DomainResidueMap, mature_bounds: (usize, usize)) -> usize {
+    let (mat_s0, mat_e0) = mature_bounds;
+    residue_map
+        .segments()
+        .iter()
+        .map(|s| {
+            s.construct_end0()
+                .min(mat_e0)
+                .saturating_sub(s.construct_start0.max(mat_s0))
+        })
+        .sum()
+}
+
+/// Resolves the [`EpistasisPoolPass2Policy`] for a primary chain or single-chain audit
+/// (`INV-POOL-PASS2-POLICY-1`).
+#[inline]
+pub(crate) const fn initial_primary_pool_pass2_policy(
+    query: &ConstructAuditQuery<'_>,
+    explicit_parent: Option<&ResolvedParentChain>,
+) -> EpistasisPoolPass2Policy {
+    if query.include_epistasis
+        || query.include_rescue
+        || explicit_parent.is_some()
+        || query.cluster_selector.is_some()
+        || query.batch_construct_seqs.is_some()
+        || query.dms_span.is_some()
+    {
+        EpistasisPoolPass2Policy::FullAdaptive
+    } else {
+        EpistasisPoolPass2Policy::Pass1Only
+    }
+}
+
+/// Cohesive chain-level context for resolving per-segment [`EpistasisPoolPass2Policy`]
+/// and pre-reducing per-`ClusterId` build plans (`INV-POOL-PASS2-POLICY-1`,
+/// `INV-POOL-PASS2-PRE-REDUCE-5`).
+pub(crate) struct SegmentPass2PolicyCtx<'a> {
+    pub(crate) chain_residues: &'a [Residue],
+    pub(crate) query: &'a ConstructAuditQuery<'a>,
+    pub(crate) explicit_parent: Option<&'a ResolvedParentChain>,
+    pub(crate) mature_bounds: Option<(usize, usize)>,
+}
+
+/// Resolves the [`EpistasisPoolPass2Policy`] for a multi-domain cover segment, lazily computing
+/// 1D `topology_spans` at most once per chain strictly when a secondary segment passes both deep
+/// audit flags and `>= 45 aa` total/mature length gates (`INV-POOL-PASS2-POLICY-1`,
+/// `INV-POOL-PASS2-LAZY-TOPO-2`).
+pub(crate) fn resolve_segment_pool_pass2_policy(
+    ctx: &SegmentPass2PolicyCtx<'_>,
+    residue_map: &DomainResidueMap,
+    is_primary: bool,
+    lazy_topo_spans: &mut Option<Vec<pvault_core::biophysics::TopologySpanDto>>,
+) -> EpistasisPoolPass2Policy {
+    if is_primary {
+        return initial_primary_pool_pass2_policy(ctx.query, ctx.explicit_parent);
+    }
+    let deep_secondary_requested = ctx.query.include_epistasis
+        || ctx.query.include_rescue
+        || ctx.explicit_parent.is_some()
+        || ctx.query.cluster_selector.is_some();
+    if !deep_secondary_requested {
+        return EpistasisPoolPass2Policy::Pass1Only;
+    }
+    if residue_map.domain_len() < MIN_UNCOVERED_DOMAIN_SEGMENT_LEN {
+        return EpistasisPoolPass2Policy::Pass1Only;
+    }
+    if let Some(mb) = ctx.mature_bounds
+        && mature_overlap_len(residue_map, mb) < MIN_UNCOVERED_DOMAIN_SEGMENT_LEN
+    {
+        return EpistasisPoolPass2Policy::Pass1Only;
+    }
+    let topo_spans = lazy_topo_spans.get_or_insert_with(|| {
+        pvault_core::biophysics::compute_soluble_core_crop(
+            pvault_core::types::PolypeptideSlice::full_length(ctx.chain_residues),
+        )
+        .topology_spans
+    });
+    if is_segment_non_globular_idr_or_sp_overhang(ctx.chain_residues, residue_map, topo_spans) {
+        EpistasisPoolPass2Policy::Pass1Only
+    } else {
+        EpistasisPoolPass2Policy::FullAdaptive
+    }
+}
+
+/// Pre-reduced per-`ClusterId` 3-field build supremum across all non-empty segments of a chain
+/// (`INV-POOL-PASS2-PRE-REDUCE-5`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PreReducedClusterBuildPlan {
+    pub(crate) cluster_id: ClusterId,
+    pub(crate) pass2_policy: EpistasisPoolPass2Policy,
+    pub(crate) potts_policy: PottsSolvePolicy,
+    pub(crate) use_primary_3d: bool,
+}
+
+/// Pre-reduces the exact per-`ClusterId` 3-field lattice supremum (`max(pass2_policy)`,
+/// `max(potts_policy)`, `any(use_primary_3d)`) across all non-empty `segments` in a single
+/// $O(K)$ pass (`K <= 8`) strictly before Phase A violation collection (`INV-POOL-PASS2-PRE-REDUCE-5`).
+pub(crate) fn pre_reduce_multidomain_cluster_plans(
+    ctx: &SegmentPass2PolicyCtx<'_>,
+    has_primary_3d: bool,
+    segments: &[DomainCoverSegment<'_>],
+) -> Vec<PreReducedClusterBuildPlan> {
+    let mut plans: Vec<PreReducedClusterBuildPlan> = Vec::with_capacity(segments.len());
+    let mut lazy_topo_spans: Option<Vec<pvault_core::biophysics::TopologySpanDto>> = None;
+    for seg in segments {
+        if seg.residue_map.is_empty() {
+            continue;
+        }
+        let pass2_policy = resolve_segment_pool_pass2_policy(
+            ctx,
+            &seg.residue_map,
+            seg.is_primary,
+            &mut lazy_topo_spans,
+        );
+        let potts_policy =
+            initial_potts_solve_policy(ctx.query, ctx.explicit_parent, seg.is_primary);
+        let use_primary_3d = seg.is_primary && has_primary_3d;
+        if let Some(existing) = plans
+            .iter_mut()
+            .find(|p| p.cluster_id == seg.hit.cluster_id)
+        {
+            existing.pass2_policy = existing.pass2_policy.join(pass2_policy);
+            existing.potts_policy = join_potts_policy(existing.potts_policy, potts_policy);
+            existing.use_primary_3d |= use_primary_3d;
+        } else {
+            plans.push(PreReducedClusterBuildPlan {
+                cluster_id: seg.hit.cluster_id,
+                pass2_policy,
+                potts_policy,
+                use_primary_3d,
+            });
+        }
+    }
+    plans
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -3322,11 +3576,23 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     }
 }
 
-struct CachedDomainTableEntry {
-    cluster_id: ClusterId,
-    clade_profile: CladeConservationProfile,
-    hoisted: HoistedClusterEpistasisTable,
-    use_primary_3d: bool,
+pub(crate) struct CachedDomainTableEntry {
+    pub(crate) cluster_id: ClusterId,
+    pub(crate) clade_profile: CladeConservationProfile,
+    pub(crate) hoisted: HoistedClusterEpistasisTable,
+    pub(crate) use_primary_3d: bool,
+    pub(crate) potts_policy: PottsSolvePolicy,
+    pub(crate) pass2_policy: EpistasisPoolPass2Policy,
+}
+
+/// Cohesive request bundle for [`AuditSvc::ensure_domain_table_cached`].
+pub(crate) struct DomainTableCacheRequest<'a> {
+    pub(crate) cluster_id: ClusterId,
+    pub(crate) query: &'a ConstructAuditQuery<'a>,
+    pub(crate) pre_resolved_3d: Option<&'a PrecomputedCluster3d>,
+    pub(crate) use_primary_3d: bool,
+    pub(crate) potts_policy: PottsSolvePolicy,
+    pub(crate) pass2_policy: EpistasisPoolPass2Policy,
 }
 
 struct PendingMultidomainWindow {
@@ -3585,6 +3851,99 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         )
     }
 
+    fn evaluate_multidomain_phase_a_windows(
+        self,
+        phase_b: &MultidomainPhaseBInput<'_>,
+        table_cache: &mut Vec<CachedDomainTableEntry>,
+        state: &mut MultiDomainEvalState,
+    ) -> Vec<PendingMultidomainWindow> {
+        let eval_in = phase_b.eval_in;
+        let (chain, query) = (eval_in.chain, eval_in.query);
+        let mpnn_models = self.mpnn_models();
+        let segments = phase_b.arch.segments();
+        let mut pending_windows: Vec<PendingMultidomainWindow> = Vec::with_capacity(segments.len());
+
+        // Pre-reduce per-`ClusterId` 3-field policy supremum before Phase A so every `ClusterId`
+        // is built once at its final supremum prior to any violation evaluation
+        // (`INV-POOL-PASS2-PRE-REDUCE-5`, `INV-POOL-PASS2-LAZY-TOPO-2`).
+        let cluster_plans = pre_reduce_multidomain_cluster_plans(
+            &SegmentPass2PolicyCtx {
+                chain_residues: &chain.residues,
+                query,
+                explicit_parent: eval_in.explicit_parent,
+                mature_bounds: phase_b.mature_bounds,
+            },
+            eval_in.pre_resolved_3d.is_some(),
+            segments,
+        );
+
+        for (seg_idx, seg) in segments.iter().enumerate() {
+            if seg.residue_map.is_empty() {
+                continue;
+            }
+            let p3d_opt = seg.is_primary.then_some(eval_in.pre_resolved_3d).flatten();
+            let plan = cluster_plans
+                .iter()
+                .find(|p| p.cluster_id == seg.hit.cluster_id)
+                .copied()
+                .unwrap_or(PreReducedClusterBuildPlan {
+                    cluster_id: seg.hit.cluster_id,
+                    pass2_policy: initial_primary_pool_pass2_policy(query, eval_in.explicit_parent),
+                    potts_policy: initial_potts_solve_policy(
+                        query,
+                        eval_in.explicit_parent,
+                        seg.is_primary,
+                    ),
+                    use_primary_3d: p3d_opt.is_some(),
+                });
+            let Some(cache_idx) = self.ensure_domain_table_cached(
+                table_cache,
+                &DomainTableCacheRequest {
+                    cluster_id: plan.cluster_id,
+                    query,
+                    pre_resolved_3d: eval_in.pre_resolved_3d,
+                    use_primary_3d: plan.use_primary_3d,
+                    potts_policy: plan.potts_policy,
+                    pass2_policy: plan.pass2_policy,
+                },
+            ) else {
+                if let Some(mb) = phase_b.mature_bounds
+                    && mature_overlap_len(&seg.residue_map, mb) >= MIN_UNCOVERED_DOMAIN_SEGMENT_LEN
+                {
+                    state.scope_guards.excluded_globular_domain = true;
+                }
+                continue;
+            };
+            let entry = &table_cache[cache_idx];
+            let win_cols_opt = self.collect_multidomain_window_violations(
+                state,
+                &MultidomainWindowEvalInput {
+                    chain,
+                    mature_bounds: phase_b.mature_bounds,
+                    cluster_id: seg.hit.cluster_id,
+                    residue_map: &seg.residue_map,
+                    is_primary: seg.is_primary,
+                    domain_attribution: phase_b.arch.attribution_for_segment(seg),
+                    clade_profile: &entry.clade_profile,
+                    hoisted: &entry.hoisted,
+                    p3d_opt,
+                    vetted_contacts: eval_in.vetted_contacts,
+                    vetted_primary_atom_contacts: eval_in.vetted_primary_atom_contacts,
+                    has_explicit_reference_parent: phase_b.has_explicit_reference_parent,
+                    explicit_parent: eval_in.explicit_parent,
+                    include_epistasis: query.include_epistasis,
+                    mpnn_models,
+                },
+            );
+            pending_windows.push(PendingMultidomainWindow {
+                seg_idx,
+                cache_idx,
+                win_cols_opt,
+            });
+        }
+        pending_windows
+    }
+
     pub(super) fn resolve_multidomain_clade_and_epistasis(
         self,
         eval_in: &CladeEpistasisEvalInput<'_>,
@@ -3600,7 +3959,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     ) {
         let chain = eval_in.chain;
         let query = eval_in.query;
-        let mpnn_models = self.mpnn_models();
         // INV-D1-DMS-PARENT-1 / INV-PR3-PARENT-EXACT-DIFF-5: only `--cluster-id`/`--family`
         // anchors globally across all windows; `explicit_parent` anchors strictly per-window when
         // the window satisfies the parent homology floor.
@@ -3609,82 +3967,26 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             resolve_mature_cargo_view_for_fitness(chain, query.intent, eval_in.cleavage_opts);
         let mature_bounds = mature_bounds_0based(mature_view);
         let mature_len = mature_view.map_or(0, MatureCargoView::len);
-        let segments = arch.segments();
-        let mut table_cache: Vec<CachedDomainTableEntry> = Vec::with_capacity(segments.len());
-        let mut pending_windows: Vec<PendingMultidomainWindow> = Vec::with_capacity(segments.len());
+        let phase_ctx = MultidomainPhaseBInput {
+            eval_in,
+            arch,
+            mature_bounds,
+            has_explicit_reference_parent,
+        };
+        let mut table_cache: Vec<CachedDomainTableEntry> =
+            Vec::with_capacity(arch.segments().len());
         let mut state = MultiDomainEvalState::default();
 
-        // Phase A (`INV-PLMDCA-LAZY-GATE-1`): build per-domain clade profiles & collect column
-        // violations across all segments under the lazy initial `PottsSolvePolicy`.
-        for (seg_idx, seg) in segments.iter().enumerate() {
-            if seg.residue_map.is_empty() {
-                continue;
-            }
-            let p3d_opt = seg.is_primary.then_some(eval_in.pre_resolved_3d).flatten();
-            let potts_policy =
-                initial_potts_solve_policy(query, eval_in.explicit_parent, seg.is_primary);
-            let Some(cache_idx) = self.ensure_domain_table_cached(
-                &mut table_cache,
-                seg.hit.cluster_id,
-                query,
-                p3d_opt,
-                potts_policy,
-            ) else {
-                if let Some((mat_s0, mat_e0)) = mature_bounds {
-                    let mat_ov: usize = seg
-                        .residue_map
-                        .segments()
-                        .iter()
-                        .map(|s| {
-                            s.construct_end0()
-                                .min(mat_e0)
-                                .saturating_sub(s.construct_start0.max(mat_s0))
-                        })
-                        .sum();
-                    if mat_ov >= MIN_UNCOVERED_DOMAIN_SEGMENT_LEN {
-                        state.scope_guards.excluded_globular_domain = true;
-                    }
-                }
-                continue;
-            };
-            let entry = &table_cache[cache_idx];
-            let win_cols_opt = self.collect_multidomain_window_violations(
-                &mut state,
-                &MultidomainWindowEvalInput {
-                    chain,
-                    mature_bounds,
-                    cluster_id: seg.hit.cluster_id,
-                    residue_map: &seg.residue_map,
-                    is_primary: seg.is_primary,
-                    domain_attribution: arch.attribution_for_segment(seg),
-                    clade_profile: &entry.clade_profile,
-                    hoisted: &entry.hoisted,
-                    p3d_opt,
-                    vetted_contacts: eval_in.vetted_contacts,
-                    vetted_primary_atom_contacts: eval_in.vetted_primary_atom_contacts,
-                    has_explicit_reference_parent,
-                    explicit_parent: eval_in.explicit_parent,
-                    include_epistasis: query.include_epistasis,
-                    mpnn_models,
-                },
-            );
-            pending_windows.push(PendingMultidomainWindow {
-                seg_idx,
-                cache_idx,
-                win_cols_opt,
-            });
-        }
+        // Phase A (`INV-PLMDCA-LAZY-GATE-1`, `INV-POOL-PASS2-POLICY-1`): pre-reduce per-cluster
+        // build supremum, build per-domain clade profiles, and collect column violations.
+        let pending_windows =
+            self.evaluate_multidomain_phase_a_windows(&phase_ctx, &mut table_cache, &mut state);
 
         // Phase B (`INV-PLMDCA-LAZY-GATE-1`): upgrade participating domains to generative `plmDCA`
         // preserving each domain's original `precomputed_3d` scope strictly when multi-domain
         // mutational fitness will actually score (Conditions (a)-(d)).
         self.finalize_multidomain_windows_phase_b(
-            &MultidomainPhaseBInput {
-                eval_in,
-                arch,
-                mature_bounds,
-                has_explicit_reference_parent,
-            },
+            &phase_ctx,
             &mut table_cache,
             pending_windows,
             &mut state,
@@ -3707,34 +4009,60 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         self.reader().metadata().get_accession(centroid_sid).ok()
     }
 
-    fn ensure_domain_table_cached(
+    pub(crate) fn ensure_domain_table_cached(
         self,
         table_cache: &mut Vec<CachedDomainTableEntry>,
-        cluster_id: ClusterId,
-        query: &ConstructAuditQuery<'_>,
-        p3d_opt: Option<&PrecomputedCluster3d>,
-        potts_policy: PottsSolvePolicy,
+        req: &DomainTableCacheRequest<'_>,
     ) -> Option<usize> {
-        if let Some(pos) = table_cache.iter().position(|e| e.cluster_id == cluster_id) {
-            return Some(pos);
-        }
+        let req_use_primary_3d = req.use_primary_3d && req.pre_resolved_3d.is_some();
+        let existing_pos = table_cache
+            .iter()
+            .position(|e| e.cluster_id == req.cluster_id);
+        let (target_pass2, target_potts, target_use_3d) = if let Some(pos) = existing_pos {
+            let entry = &table_cache[pos];
+            if entry.pass2_policy.satisfies(req.pass2_policy)
+                && potts_policy_satisfies(entry.potts_policy, req.potts_policy)
+                && (!req_use_primary_3d || entry.use_primary_3d)
+            {
+                return Some(pos);
+            }
+            (
+                entry.pass2_policy.join(req.pass2_policy),
+                join_potts_policy(entry.potts_policy, req.potts_policy),
+                entry.use_primary_3d || req_use_primary_3d,
+            )
+        } else {
+            (req.pass2_policy, req.potts_policy, req_use_primary_3d)
+        };
+        let effective_p3d = target_use_3d.then_some(req.pre_resolved_3d).flatten();
         let (prof, h) = self
-            .build_hoisted_epistasis_table_with_clade_3d_and_potts_policy(
-                cluster_id,
-                query.candidate_seqs,
-                query.max_active_cols.clamp(2, 64),
-                query.top_k.clamp(1, 32),
-                p3d_opt,
-                potts_policy,
+            .build_hoisted_epistasis_table_with_options(
+                req.cluster_id,
+                HoistedEpistasisBuildOptions {
+                    filtered_seqs: req.query.candidate_seqs,
+                    max_active_cols: req.query.max_active_cols.clamp(2, 64),
+                    top_k: req.query.top_k.clamp(1, 32),
+                    precomputed_3d: effective_p3d,
+                    potts_policy: target_potts,
+                    pass2_policy: target_pass2,
+                },
             )
             .ok()?;
-        table_cache.push(CachedDomainTableEntry {
-            cluster_id,
+        let new_entry = CachedDomainTableEntry {
+            cluster_id: req.cluster_id,
             clade_profile: prof,
             hoisted: h,
-            use_primary_3d: p3d_opt.is_some(),
-        });
-        Some(table_cache.len() - 1)
+            use_primary_3d: effective_p3d.is_some(),
+            potts_policy: target_potts,
+            pass2_policy: target_pass2,
+        };
+        if let Some(pos) = existing_pos {
+            table_cache[pos] = new_entry;
+            Some(pos)
+        } else {
+            table_cache.push(new_entry);
+            Some(table_cache.len() - 1)
+        }
     }
 }
 
@@ -4246,14 +4574,18 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let mature_view =
             resolve_mature_cargo_view_for_fitness(chain, query.intent, eval_in.cleavage_opts);
         let potts_policy = initial_potts_solve_policy(query, eval_in.explicit_parent, true);
+        let pass2_policy = initial_primary_pool_pass2_policy(query, eval_in.explicit_parent);
         let loaded = arch.primary_cluster_id().and_then(|cid| {
-            self.build_hoisted_epistasis_table_with_clade_3d_and_potts_policy(
+            self.build_hoisted_epistasis_table_with_options(
                 cid,
-                query.candidate_seqs,
-                query.max_active_cols.clamp(2, 64),
-                query.top_k.clamp(1, 32),
-                pre_resolved_3d,
-                potts_policy,
+                HoistedEpistasisBuildOptions {
+                    filtered_seqs: query.candidate_seqs,
+                    max_active_cols: query.max_active_cols.clamp(2, 64),
+                    top_k: query.top_k.clamp(1, 32),
+                    precomputed_3d: pre_resolved_3d,
+                    potts_policy,
+                    pass2_policy,
+                },
             )
             .ok()
             .map(|(clade_profile, hoisted)| (cid, clade_profile, hoisted))

@@ -136,6 +136,50 @@ pub const POOLED_EPISTASIS_MAX_QUERY_LEN: usize = 4_096;
 /// canonically owned by `pvault-core::epistasis`.
 pub use pvault_core::epistasis::FLAT_MSA_GAP_BYTE;
 
+/// Closed 1-byte policy governing conditional Pass-2 `QueryPssmProfile` expansion inside
+/// [`build_pooled_epistasis_table_with_env_vaults`] (`INV-POOL-PASS2-POLICY-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum EpistasisPoolPass2Policy {
+    /// Full adaptive Pass-2 `QueryPssmProfile` expansion whenever Pass-1 pooled
+    /// `Neff < POOLED_EPISTASIS_PSSM_SECOND_PASS_NEFF_FLOOR` (`150.0`). Default for standalone
+    /// pooling callers, `include_epistasis`, `include_rescue`, explicit `parent`/`cluster_selector`,
+    /// and batch/DMS primary domains.
+    #[default]
+    FullAdaptive = 0,
+    /// Pass-1-only multi-cluster pooling (`SinglePassFast`, up to `512` clusters / `2,048` rows,
+    /// Ekeberg weighting, GEMME, and conditional `env_vaults` federation) with `0` Pass-2 PSSM
+    /// profile searches. Used on default pre-flight audits and non-globular/short secondary
+    /// domain-cover fragments.
+    Pass1Only = 1,
+}
+
+const _: () = assert!(core::mem::size_of::<EpistasisPoolPass2Policy>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<EpistasisPoolPass2Policy>>() == 1);
+
+impl EpistasisPoolPass2Policy {
+    /// Returns the lattice supremum under `Pass1Only < FullAdaptive`.
+    #[inline]
+    #[must_use]
+    pub const fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::FullAdaptive, _) | (_, Self::FullAdaptive) => Self::FullAdaptive,
+            (Self::Pass1Only, Self::Pass1Only) => Self::Pass1Only,
+        }
+    }
+
+    /// Returns `true` iff a table built under `self` satisfies a request for `required`
+    /// under `Pass1Only < FullAdaptive`.
+    #[inline]
+    #[must_use]
+    pub const fn satisfies(self, required: Self) -> bool {
+        matches!(
+            (self, required),
+            (Self::FullAdaptive, _) | (Self::Pass1Only, Self::Pass1Only)
+        )
+    }
+}
+
 /// Parameters controlling direct zero-`.a3m` multi-cluster match-column pooling.
 #[derive(Clone, Debug)]
 pub struct PooledEpistasisParams<'a> {
@@ -154,6 +198,10 @@ pub struct PooledEpistasisParams<'a> {
     /// Potts direct-coupling solve policy (`GenerativePlmDca` by default; `pvault-audit` uses
     /// `Skip` / `ContactMfDcaOnly` on abstaining paths under `INV-PLMDCA-LAZY-GATE-1`).
     pub potts_policy: pvault_core::epistasis::PottsSolvePolicy,
+    /// Conditional Pass-2 `QueryPssmProfile` search expansion policy (`FullAdaptive` by default;
+    /// `pvault-audit` uses `Pass1Only` on default pre-flight audits and non-globular/short
+    /// secondary domain-cover fragments under `INV-POOL-PASS2-POLICY-1`).
+    pub pass2_policy: EpistasisPoolPass2Policy,
 }
 
 impl Default for PooledEpistasisParams<'_> {
@@ -169,6 +217,7 @@ impl Default for PooledEpistasisParams<'_> {
             apc_init: pvault_core::epistasis::ApcMiInitMode::ComputeIfDeep,
             potts_column_scope: pvault_core::epistasis::PottsColumnScope::FullOccupancyFiltered,
             potts_policy: pvault_core::epistasis::PottsSolvePolicy::GenerativePlmDca,
+            pass2_policy: EpistasisPoolPass2Policy::FullAdaptive,
         }
     }
 }
@@ -552,6 +601,9 @@ impl ClusterQuotaPolicy {
 /// Closed outcome ADT of conditional Pass-1 / Pass-2 `QueryPssmProfile` pooling orchestration.
 #[derive(Copy, Clone, Debug, PartialEq)]
 enum PoolingPassOutcome {
+    SkippedByPolicy {
+        pass1_neff: f32,
+    },
     SufficientAfterPass1 {
         pass1_neff: f32,
     },
@@ -1759,6 +1811,7 @@ fn collect_env_vault_plans<S: VaultStorage>(
         apc_init: params.apc_init,
         potts_column_scope: params.potts_column_scope,
         potts_policy: params.potts_policy,
+        pass2_policy: params.pass2_policy,
     };
     let (plans, _, _) = collect_pass1_pooled_plans(env_reader, anchor_residues, &env_params);
     plans
@@ -1915,6 +1968,10 @@ fn maybe_expand_with_pssm_pass2<S: VaultStorage>(
     ekeberg: &mut crate::reader::conservation::EkebergWeightingResult,
 ) -> PoolingPassOutcome {
     let pass1_neff = ekeberg.neff;
+    // Checked strictly before `pass1_neff >= floor` so `Pass1Only` fails closed even on NaN `Neff`.
+    if input.params.pass2_policy == EpistasisPoolPass2Policy::Pass1Only {
+        return PoolingPassOutcome::SkippedByPolicy { pass1_neff };
+    }
     if pass1_neff >= POOLED_EPISTASIS_PSSM_SECOND_PASS_NEFF_FLOOR {
         return PoolingPassOutcome::SufficientAfterPass1 { pass1_neff };
     }
@@ -3203,5 +3260,196 @@ mod tests {
             decoded.column_insertion_counts(),
             tbl_fwd.column_insertion_counts()
         );
+    }
+
+    #[test]
+    fn test_epistasis_pool_pass2_policy_niche_lattice_and_fail_closed_nan() {
+        assert_eq!(core::mem::size_of::<EpistasisPoolPass2Policy>(), 1);
+        assert_eq!(core::mem::size_of::<Option<EpistasisPoolPass2Policy>>(), 1);
+        assert_eq!(
+            PooledEpistasisParams::default().pass2_policy,
+            EpistasisPoolPass2Policy::FullAdaptive
+        );
+        assert_eq!(
+            EpistasisPoolPass2Policy::Pass1Only.join(EpistasisPoolPass2Policy::Pass1Only),
+            EpistasisPoolPass2Policy::Pass1Only
+        );
+        assert_eq!(
+            EpistasisPoolPass2Policy::Pass1Only.join(EpistasisPoolPass2Policy::FullAdaptive),
+            EpistasisPoolPass2Policy::FullAdaptive
+        );
+        assert_eq!(
+            EpistasisPoolPass2Policy::FullAdaptive.join(EpistasisPoolPass2Policy::Pass1Only),
+            EpistasisPoolPass2Policy::FullAdaptive
+        );
+        assert!(
+            EpistasisPoolPass2Policy::FullAdaptive.satisfies(EpistasisPoolPass2Policy::Pass1Only)
+        );
+        assert!(
+            EpistasisPoolPass2Policy::FullAdaptive
+                .satisfies(EpistasisPoolPass2Policy::FullAdaptive)
+        );
+        assert!(EpistasisPoolPass2Policy::Pass1Only.satisfies(EpistasisPoolPass2Policy::Pass1Only));
+        assert!(
+            !EpistasisPoolPass2Policy::Pass1Only.satisfies(EpistasisPoolPass2Policy::FullAdaptive)
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let anchor_str = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRQQIAAALEHHHHHH";
+        let sto = format!(
+            "# STOCKHOLM 1.0\n#=GF ID P2_UNIT\n#=GF AC PF99881\nA1/1-92 {anchor_str}\n//\n"
+        );
+        let vault_path = dir.path().join("p2_unit.pvault");
+        let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))
+            .expect("parse");
+        writer.finish(&vault_path).expect("finish");
+        let reader =
+            VaultReader::open(LocalMmapStorage::open(&vault_path).expect("open")).expect("reader");
+        let anchor = residues_from_str(anchor_str);
+        let params = PooledEpistasisParams {
+            pass2_policy: EpistasisPoolPass2Policy::Pass1Only,
+            ..PooledEpistasisParams::default()
+        };
+        let mut seen_cids = Vec::new();
+        let mut plans = Vec::new();
+        let mut builder = FlatMsaBuilder::new(
+            anchor.len(),
+            ClusterQuotaPolicy::from_params(params.max_seqs_per_cluster),
+            reader.entity_kind(),
+        );
+        let mut pooled_clusters = 0usize;
+        let mut ekeberg = crate::reader::conservation::EkebergWeightingResult {
+            weights: Vec::new(),
+            neff: f32::NAN,
+        };
+        let outcome = maybe_expand_with_pssm_pass2(
+            &Pass2ExpandInput {
+                reader: &reader,
+                anchor_residues: &anchor,
+                params: &params,
+                pass1_hits: &[],
+            },
+            &mut seen_cids,
+            &mut plans,
+            &mut builder,
+            &mut pooled_clusters,
+            &mut ekeberg,
+        );
+        assert!(
+            matches!(outcome, PoolingPassOutcome::SkippedByPolicy { pass1_neff } if pass1_neff.is_nan()),
+            "Pass1Only must fail closed to SkippedByPolicy even when pass1_neff is NaN"
+        );
+    }
+
+    #[test]
+    fn test_epistasis_pool_pass1_only_skips_pass2_twilight_but_preserves_pass1_tenant_and_envdb()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let base = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRQQIAAALEHHHHHH";
+        let mut hop1_bytes = base.as_bytes().to_vec();
+        // ~75% identical to base: directly recalled by Pass-1 syncmers.
+        for i in (0..hop1_bytes.len()).step_by(4) {
+            hop1_bytes[i] = if hop1_bytes[i] == b'V' { b'I' } else { b'V' };
+        }
+        let hop1 = std::str::from_utf8(&hop1_bytes)?.to_owned();
+        // ~40% identical to base with all 15-mer syncmers disrupted (every 3rd residue mutated
+        // conservatively), while sharing homologous profile columns with base + hop1.
+        let mut twilight_bytes = base.as_bytes().to_vec();
+        for (i, slot) in twilight_bytes.iter_mut().enumerate() {
+            if i % 3 == 0 {
+                *slot = match *slot {
+                    b'A' => b'S',
+                    b'I' | b'L' | b'V' => b'M',
+                    b'K' | b'R' => b'Q',
+                    b'D' | b'E' => b'N',
+                    b'F' | b'Y' | b'W' => b'H',
+                    _ => b'A',
+                };
+            }
+        }
+        let twilight = std::str::from_utf8(&twilight_bytes)?.to_owned();
+
+        let sto_primary = format!(
+            "# STOCKHOLM 1.0\n#=GF ID P_BASE\n#=GF AC PF99882\nBASE/1-92 {base}\n//\n\
+             # STOCKHOLM 1.0\n#=GF ID P_HOP1\n#=GF AC PF99883\nHOP1/1-92 {hop1}\n//\n\
+             # STOCKHOLM 1.0\n#=GF ID P_TWILIGHT\n#=GF AC PF99884\nTWIL/1-92 {twilight}\n//\n"
+        );
+        let sto_env =
+            format!("# STOCKHOLM 1.0\n#=GF ID E_HOP1\n#=GF AC PF99885\nEHOP1/1-92 {hop1}\n//\n");
+        let build_vault =
+            |name: &str, sto: &str| -> anyhow::Result<VaultReader<LocalMmapStorage>> {
+                let p = dir.path().join(name);
+                let mut w = VaultWriter::new(TopologyMode::Monolithic);
+                parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| w.add_cluster(c))?;
+                w.finish(&p)?;
+                VaultReader::open(LocalMmapStorage::open(&p)?)
+            };
+        let r_primary = build_vault("p2_primary.pvault", &sto_primary)?;
+        let r_env = build_vault("p2_env.pvault", &sto_env)?;
+        let anchor = residues_from_str(base);
+        let primary_cid = ClusterId::new(0).expect("cid 0");
+
+        let res_pass1 = build_pooled_epistasis_table_with_env_vaults(
+            &r_primary,
+            &[],
+            &anchor,
+            &PooledEpistasisParams {
+                primary_cluster_id: Some(primary_cid),
+                pass2_policy: EpistasisPoolPass2Policy::Pass1Only,
+                ..PooledEpistasisParams::default()
+            },
+        )?
+        .expect("pass1_only result");
+        let res_full = build_pooled_epistasis_table_with_env_vaults(
+            &r_primary,
+            &[],
+            &anchor,
+            &PooledEpistasisParams {
+                primary_cluster_id: Some(primary_cid),
+                pass2_policy: EpistasisPoolPass2Policy::FullAdaptive,
+                ..PooledEpistasisParams::default()
+            },
+        )?
+        .expect("full_adaptive result");
+
+        // Pass1Only retains Pass-1 multi-cluster pooling (>= 2 clusters: base + hop1) and never
+        // exceeds FullAdaptive cluster count (which can additionally pull twilight hits via Pass-2).
+        assert!(res_pass1.pooled_cluster_count >= 2);
+        assert!(res_full.pooled_cluster_count >= res_pass1.pooled_cluster_count);
+        assert!(res_full.clade_profile.neff + 1e-5 >= res_pass1.clade_profile.neff);
+
+        // Pass1Only preserves conditional env_vaults federation when filtered_seqs is None.
+        let res_pass1_env = build_pooled_epistasis_table_with_env_vaults(
+            &r_primary,
+            &[&r_env],
+            &anchor,
+            &PooledEpistasisParams {
+                primary_cluster_id: Some(primary_cid),
+                pass2_policy: EpistasisPoolPass2Policy::Pass1Only,
+                ..PooledEpistasisParams::default()
+            },
+        )?
+        .expect("pass1_only env federated result");
+        assert!(res_pass1_env.pooled_cluster_count > res_pass1.pooled_cluster_count);
+
+        // Pass1Only strictly preserves tenant filtered_seqs isolation (blocking env_vaults too).
+        let p_sid = r_primary.cluster_meta(primary_cid).unwrap().first_seq_id;
+        let mut tenant_bm = RoaringBitmap::new();
+        tenant_bm.insert(p_sid);
+        let res_tenant = build_pooled_epistasis_table_with_env_vaults(
+            &r_primary,
+            &[&r_env],
+            &anchor,
+            &PooledEpistasisParams {
+                primary_cluster_id: Some(primary_cid),
+                filtered_seqs: Some(&tenant_bm),
+                pass2_policy: EpistasisPoolPass2Policy::Pass1Only,
+                ..PooledEpistasisParams::default()
+            },
+        )?
+        .expect("pass1_only tenant isolated result");
+        assert_eq!(res_tenant.pooled_cluster_count, 1);
+        Ok(())
     }
 }
