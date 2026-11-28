@@ -179,9 +179,22 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let raw = soa.raw_seq_biophys(anchor.seq_id.get() as usize);
         let sp_flag = unpack_topology_sp(raw.topology_q);
         let stored_tm = unpack_topology_tm(raw.topology_q);
-        // Cargo-frame SP override is strictly cargo-invariant because `cargo_chain` begins at
-        // native cargo residue 1 regardless of any stripped N-terminal cassette.
-        let cargo_sp_override = SignalPeptideOverride::curated_flag(sp_flag);
+        // Cargo-frame SP override stays `Predicted` when an unstripped exogenous canonical vector
+        // leader (`gp67`/`melittin`/`IgK`/`pelB`/`OmpA`) was matched via `NTermCassetteShifted`
+        // while still present at `cargo_chain[0..cleavage_end]` (`cassette_strip_kind == None | CTermOnly`),
+        // preventing cytoplasmic cargo `FT SIGNAL = false` from suppressing Stage-5 `eff_cov` and
+        // Stage-1 secretory holo redox gating (`INV-2`).
+        let unstripped_n_leader_shift = anchor.match_frame
+            == ExactMemberMatchFrame::NTermCassetteShifted
+            && matches!(
+                cassette_strip_kind,
+                CassetteStripKind::None | CassetteStripKind::CTermOnly
+            );
+        let cargo_sp_override = if unstripped_n_leader_shift {
+            SignalPeptideOverride::Predicted
+        } else {
+            SignalPeptideOverride::curated_flag(sp_flag)
+        };
         let (eval_sp_override, eval_curated_stored_tm) = match anchor.match_frame {
             ExactMemberMatchFrame::FullLengthVerbatim
             | ExactMemberMatchFrame::CTermCassetteStripped => (

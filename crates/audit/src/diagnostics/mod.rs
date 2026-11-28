@@ -19,8 +19,8 @@ pub(super) use surface_and_evolution::{
 use super::chain_eval::{
     ChainAuditExecutionMode, ChainBiologyClass, CladeEvalOutcome, ClassifiedNglycSite,
     ComplexStoichiometryKind, CropDecision, DomainCompleteness, FitnessEvalOutcome,
-    LinkerEvalOutcome, RescueTrackOutcome, StericallyFilteredNglycSite, StructuredLiabilityMotif,
-    SurfaceCysEval,
+    LinkerEvalOutcome, OrganelleTargetingOutcome, RescueTrackOutcome, StericallyFilteredNglycSite,
+    StructuredLiabilityMotif, SurfaceCysEval,
 };
 use super::dto::{
     AuditPolicyContext, ChainViabilityDto, ConstructDiagnosticItemDto, DiagnosticActionKind,
@@ -31,8 +31,9 @@ use complex_buffer::ComplexBufferDirective;
 use one_d_and_topology::{
     append_chain_buffer_and_chemical_diagnostics, append_chain_cleavage_tag_diagnostics,
     append_chain_disorder_and_gravy_diagnostics, append_chain_linker_diagnostics,
-    append_chain_nterm_and_cap_diagnostics, append_chain_pyrrolysine_diagnostic,
-    append_chain_selenocysteine_diagnostic, append_chain_signal_and_tm_diagnostics,
+    append_chain_nterm_and_cap_diagnostics, append_chain_organelle_targeting_diagnostic,
+    append_chain_pyrrolysine_diagnostic, append_chain_selenocysteine_diagnostic,
+    append_chain_signal_and_tm_diagnostics,
 };
 use pvault_core::biophysics::{
     ConstructDiagnosticCategory, ConstructDiagnosticSeverity, MembraneNTermTopology,
@@ -162,6 +163,7 @@ pub(super) struct ChainSupplementalDiagInputs<'a> {
     pub(super) pyrrolysine_positions: &'a [ConstructPos1],
     pub(super) sterically_filtered_nglyc_sites: &'a [StericallyFilteredNglycSite],
     pub(super) bayesian_evidence: crate::chain_eval::ChainBayesianEvidence,
+    pub(super) organelle_outcome: OrganelleTargetingOutcome,
 }
 
 #[cfg(test)]
@@ -182,6 +184,7 @@ pub(super) fn build_single_chain_diagnostics_with_pyrrolysine(
             pyrrolysine_positions,
             sterically_filtered_nglyc_sites: &[],
             bayesian_evidence: crate::chain_eval::ChainBayesianEvidence::default(),
+            organelle_outcome: OrganelleTargetingOutcome::NotApplicable,
         },
     )
 }
@@ -218,6 +221,12 @@ pub(super) fn build_single_chain_diagnostics_with_extras(
     );
     append_chain_linker_diagnostics(input.chain, input.linker_eval, &mut out);
     append_chain_signal_and_tm_diagnostics(input, &term_arch, &extras.bayesian_evidence, &mut out);
+    append_chain_organelle_targeting_diagnostic(
+        input.chain,
+        input.policy,
+        extras.organelle_outcome,
+        &mut out,
+    );
     append_chain_disorder_and_gravy_diagnostics(
         input.chain,
         input.policy,

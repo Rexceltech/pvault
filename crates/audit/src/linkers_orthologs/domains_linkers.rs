@@ -900,9 +900,8 @@ pub(crate) fn detect_deterministic_large_n_fusion_tag(
     if residues.len() < 80 || pdom_spans.is_empty() {
         return None;
     }
-    let resolved_sp =
-        pvault_core::biophysics::resolve_signal_peptide_residues(construct_slice, sp_override);
-    let outer_sp = (resolved_sp.cleavage_end > 0).then_some(resolved_sp.cleavage_end);
+    let outer_sp =
+        pvault_core::biophysics::resolve_construct_sp_cleavage_end(construct_slice, sp_override);
     let cassette = pvault_core::biophysics::scan_terminal_engineering_cassettes(residues, outer_sp);
     let n_cassette_end = cassette
         .n_synthetic_end

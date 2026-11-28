@@ -8,7 +8,8 @@ use super::{
 use crate::TagCassetteOutcome;
 use crate::chain_eval::{
     ChainBiologyClass, ChainTopologyClass, ClassifiedNglycSite, ComplexStoichiometryKind,
-    CropDecision, LinkerEvalOutcome, StructuredLiabilityMotif,
+    CropDecision, LinkerEvalOutcome, NglycSiteRole, OrganelleTargetingAbstention,
+    OrganelleTargetingKind, OrganelleTargetingOutcome, StructuredLiabilityMotif,
 };
 use crate::crop_3d::{crop_decision_variant_span, is_unpartitionable_multipass_tm_in_cytosolic};
 use crate::dto::{
@@ -2619,6 +2620,227 @@ fn append_cytosolic_protein_sol_diagnostics(
     }
 }
 
+/// Emits either a strictly 3D-overhang-corroborated organelle targeting / GPI-anchor maturation
+/// advisory (`AuditDiagnosticCode::OrganelleTargetingSignalDetected`) or an explicit
+/// `INV-SCI-EXTERNAL-ORACLE-1` `Skipped` abstention record when no qualifying experimental 3D
+/// mature-structure reference is present (`INV-4`).
+pub(super) fn append_chain_organelle_targeting_diagnostic(
+    chain: &ChainViabilityDto,
+    policy: AuditPolicyContext,
+    outcome: OrganelleTargetingOutcome,
+    out: &mut Vec<ConstructDiagnosticItemDto>,
+) {
+    let cat = ConstructDiagnosticCategory::TopologyAndIntent;
+    match outcome {
+        OrganelleTargetingOutcome::NotApplicable | OrganelleTargetingOutcome::NoneDetected => {}
+        OrganelleTargetingOutcome::Skipped(
+            OrganelleTargetingAbstention::NoExperimental3dReference,
+        ) => {
+            out.push(ConstructDiagnosticItemDto::for_chain(
+                chain,
+                ConstructDiagnosticSeverity::Skipped,
+                cat,
+                None,
+                AuditDiagnosticCode::OrganelleTargetingSignalDetected,
+                "Organelle/GPI overhang check skipped: no experimental PDB 3D reference (>=80% id, >=40 aa).".to_owned(),
+            ));
+        }
+        OrganelleTargetingOutcome::Detected {
+            kind,
+            overhang_span,
+            mature_boundary_1based,
+            template_pct_id,
+        } => {
+            let s = overhang_span.start_1based();
+            let e = overhang_span.end_1based();
+            let len = overhang_span.len_u16();
+            let bound = mature_boundary_1based.get();
+            let (severity, msg, rem) = match kind {
+                OrganelleTargetingKind::MitochondrialTargetingSequence => (
+                    ConstructDiagnosticSeverity::Warning,
+                    format!(
+                        "3D-overhang-corroborated N-terminal {} detected at aa {s}..={e} ({len} aa upstream of mature experimental PDB start at residue {bound}, {template_pct_id}% identity); uncleaved amphipathic Arg-rich MTS peptides are not processed in recombinant expression and degrade yield/solubility.",
+                        kind.display_label()
+                    ),
+                    format!(
+                        "Truncate the N-terminal mitochondrial targeting sequence (aa {s}..={e}) and initiate expression at mature residue {bound} (prepend initiator Met for cytosolic expression) to match the processed mature 3D fold."
+                    ),
+                ),
+                OrganelleTargetingKind::ChloroplastTransitPeptide => (
+                    ConstructDiagnosticSeverity::Warning,
+                    format!(
+                        "3D-overhang-corroborated N-terminal {} detected at aa {s}..={e} ({len} aa upstream of mature experimental PDB start at residue {bound}, {template_pct_id}% identity); uncleaved Ser/Thr-rich basic CTP transit peptides are not processed in recombinant expression.",
+                        kind.display_label()
+                    ),
+                    format!(
+                        "Truncate the N-terminal chloroplast transit peptide (aa {s}..={e}) and initiate expression at mature residue {bound} (prepend initiator Met for cytosolic expression) to match the processed mature 3D fold."
+                    ),
+                ),
+                OrganelleTargetingKind::GpiAnchorPropeptide => {
+                    if policy.intent == ConstructCompartmentIntent::Membrane {
+                        (
+                            ConstructDiagnosticSeverity::Info,
+                            format!(
+                                "3D-overhang-corroborated {} detected at aa {s}..={e} ({len} aa downstream of mature experimental PDB C-terminus at residue {bound}, {template_pct_id}% identity); eukaryotic GPI transamidase cleaves at the ω-site and attaches a plasma-membrane lipid anchor.",
+                                kind.display_label()
+                            ),
+                            format!(
+                                "Retain the C-terminal GPI-anchor propeptide (aa {s}..={e}) if native eukaryotic plasma-membrane GPI tethering is intended; otherwise truncate at mature residue {bound} to produce a soluble ectodomain."
+                            ),
+                        )
+                    } else {
+                        (
+                            ConstructDiagnosticSeverity::Warning,
+                            format!(
+                                "3D-overhang-corroborated {} detected at aa {s}..={e} ({len} aa downstream of mature experimental PDB C-terminus at residue {bound}, {template_pct_id}% identity); retained C-terminal hydrophobic GPI propeptides tether secreted proteins to the membrane or drive aggregation in soluble expression.",
+                                kind.display_label()
+                            ),
+                            format!(
+                                "Truncate the C-terminal GPI-anchor propeptide (aa {s}..={e}) at mature residue {bound} to express a soluble mature ectodomain without hydrophobic membrane-anchor tethering."
+                            ),
+                        )
+                    }
+                }
+            };
+            out.push(
+                ConstructDiagnosticItemDto::for_chain(
+                    chain,
+                    severity,
+                    cat,
+                    Some(overhang_span),
+                    AuditDiagnosticCode::OrganelleTargetingSignalDetected,
+                    msg,
+                )
+                .with_remediation(rem),
+            );
+        }
+    }
+}
+
+fn append_fc_n297_only_nglyc_diagnostic(
+    chain: &ChainViabilityDto,
+    fc_sites: &[&ClassifiedNglycSite],
+    intent_label: &str,
+    out: &mut Vec<ConstructDiagnosticItemDto>,
+) {
+    let Some(&first_fc) = fc_sites.first() else {
+        return;
+    };
+    let first_span = first_fc.span;
+    let best_site = fc_sites
+        .iter()
+        .copied()
+        .max_by(|a, b| {
+            a.posterior
+                .p_glycosylated
+                .total_cmp(&b.posterior.p_glycosylated)
+                .then_with(|| b.span.start_1based().cmp(&a.span.start_1based()))
+        })
+        .unwrap_or(first_fc);
+    let nglyc_ev = pvault_core::biophysics::project_nglyc_diagnostic_evidence(&best_site.posterior);
+    out.push(
+        ConstructDiagnosticItemDto::for_chain(
+            chain,
+            ConstructDiagnosticSeverity::Info,
+            ConstructDiagnosticCategory::ChemicalLiability,
+            Some(first_span),
+            AuditDiagnosticCode::SecretedNGlycosylation,
+            format!(
+                "Conserved IgG Fc CH2 N297 N-linked glycosylation sequon active under {intent_label} expression intent ({}..={}): this canonical CH2 glycan stabilizes Fc domain conformation and governs FcγR/C1q effector function (Edelman 1969; Krapp et al., 2003; Jefferis 2009).",
+                first_span.start_1based(),
+                first_span.end_1based(),
+            ),
+        )
+        .with_remediation(
+            "Retain the conserved IgG Fc CH2 N297 sequon for standard mammalian expression and native Fc stability/effector function; mutate (N297A/N297Q/N297G) or use GnTI-/EndoH enzymatic deglycosylation only if an aglycosylated effector-silent Fc or crystallography-grade glycan homogeneity is explicitly desired.",
+        )
+        .with_calibrated_evidence(nglyc_ev),
+    );
+}
+
+fn append_standard_nglyc_diagnostic(
+    chain: &ChainViabilityDto,
+    standard_sites: &[&ClassifiedNglycSite],
+    fc_n297_sites: &[&ClassifiedNglycSite],
+    sequon_desc: &str,
+    intent_label: &str,
+    remediation: &str,
+    out: &mut Vec<ConstructDiagnosticItemDto>,
+) {
+    use pvault_core::biophysics::BayesianDecisionTier;
+
+    let Some(&first_site) = standard_sites.first() else {
+        return;
+    };
+    let first_span = first_site.span;
+    let has_high_posterior = standard_sites
+        .iter()
+        .any(|s| s.posterior.tier == BayesianDecisionTier::ConfidentPositive);
+    let severity = if has_high_posterior {
+        ConstructDiagnosticSeverity::Warning
+    } else {
+        ConstructDiagnosticSeverity::Info
+    };
+    let high_cnt = standard_sites
+        .iter()
+        .filter(|s| s.tier == NglycOccupancyTier::HighOccupancy)
+        .count();
+    let reduced_cnt = standard_sites
+        .iter()
+        .filter(|s| s.tier == NglycOccupancyTier::ReducedOccupancy)
+        .count();
+    let tier_note = if reduced_cnt > 0 {
+        format!(" [{high_cnt} high-occupancy, {reduced_cnt} reduced-occupancy OST tier]")
+    } else {
+        String::new()
+    };
+    let fc_note = if let Some(&fc) = fc_n297_sites.first() {
+        format!(
+            " (plus conserved IgG Fc CH2 N297 at {}..={}, which stabilizes CH2 and governs FcγR/C1q effector function)",
+            fc.span.start_1based(),
+            fc.span.end_1based(),
+        )
+    } else {
+        String::new()
+    };
+    let combined_rem = if fc_n297_sites.is_empty() {
+        remediation.to_owned()
+    } else {
+        format!(
+            "{remediation} Retain the conserved IgG Fc CH2 N297 site for native Fc stability and effector function unless an aglycosylated effector-silent Fc (N297A/N297Q/N297G) is explicitly desired."
+        )
+    };
+    let best_nglyc_site = standard_sites
+        .iter()
+        .copied()
+        .max_by(|a, b| {
+            a.posterior
+                .p_glycosylated
+                .total_cmp(&b.posterior.p_glycosylated)
+                .then_with(|| b.span.start_1based().cmp(&a.span.start_1based()))
+        })
+        .unwrap_or(first_site);
+    let nglyc_ev =
+        pvault_core::biophysics::project_nglyc_diagnostic_evidence(&best_nglyc_site.posterior);
+    out.push(
+        ConstructDiagnosticItemDto::for_chain(
+            chain,
+            severity,
+            ConstructDiagnosticCategory::ChemicalLiability,
+            Some(first_span),
+            AuditDiagnosticCode::SecretedNGlycosylation,
+            format!(
+                "{} {sequon_desc} active under {intent_label} expression intent (first at {}..={}){tier_note}{fc_note}.",
+                standard_sites.len(),
+                first_span.start_1based(),
+                first_span.end_1based()
+            ),
+        )
+        .with_remediation(combined_rem)
+        .with_calibrated_evidence(nglyc_ev),
+    );
+}
+
 fn append_active_nglyc_outcome(
     chain: &ChainViabilityDto,
     nglyc_sites: &[ClassifiedNglycSite],
@@ -2638,58 +2860,28 @@ fn append_active_nglyc_outcome(
         .iter()
         .filter(|s| s.loop_sidedness_tier == BayesianDecisionTier::ConfidentPositive)
         .collect();
-    if let Some(&first_site) = confident_lumenal.first() {
-        let first_span = first_site.span;
-        let has_high_posterior = confident_lumenal
-            .iter()
-            .any(|s| s.posterior.tier == BayesianDecisionTier::ConfidentPositive);
-        let severity = if has_high_posterior {
-            ConstructDiagnosticSeverity::Warning
+    if !confident_lumenal.is_empty() {
+        let mut fc_n297_sites: Vec<&ClassifiedNglycSite> = Vec::new();
+        let mut standard_sites: Vec<&ClassifiedNglycSite> = Vec::new();
+        for &site in &confident_lumenal {
+            match site.role {
+                NglycSiteRole::ConservedIgGFcCh2N297 => fc_n297_sites.push(site),
+                NglycSiteRole::Standard => standard_sites.push(site),
+            }
+        }
+        if standard_sites.is_empty() {
+            append_fc_n297_only_nglyc_diagnostic(chain, &fc_n297_sites, intent_label, out);
         } else {
-            ConstructDiagnosticSeverity::Info
-        };
-        let high_cnt = confident_lumenal
-            .iter()
-            .filter(|s| s.tier == NglycOccupancyTier::HighOccupancy)
-            .count();
-        let reduced_cnt = confident_lumenal
-            .iter()
-            .filter(|s| s.tier == NglycOccupancyTier::ReducedOccupancy)
-            .count();
-        let tier_note = if reduced_cnt > 0 {
-            format!(" [{high_cnt} high-occupancy, {reduced_cnt} reduced-occupancy OST tier]")
-        } else {
-            String::new()
-        };
-        let best_nglyc_site = confident_lumenal
-            .iter()
-            .copied()
-            .max_by(|a, b| {
-                a.posterior
-                    .p_glycosylated
-                    .total_cmp(&b.posterior.p_glycosylated)
-                    .then_with(|| b.span.start_1based().cmp(&a.span.start_1based()))
-            })
-            .unwrap_or(first_site);
-        let nglyc_ev =
-            pvault_core::biophysics::project_nglyc_diagnostic_evidence(&best_nglyc_site.posterior);
-        out.push(
-            ConstructDiagnosticItemDto::for_chain(
+            append_standard_nglyc_diagnostic(
                 chain,
-                severity,
-                ConstructDiagnosticCategory::ChemicalLiability,
-                Some(first_span),
-                AuditDiagnosticCode::SecretedNGlycosylation,
-                format!(
-                    "{} {sequon_desc} active under {intent_label} expression intent (first at {}..={}){tier_note}.",
-                    confident_lumenal.len(),
-                    first_span.start_1based(),
-                    first_span.end_1based()
-                ),
-            )
-            .with_remediation(remediation)
-            .with_calibrated_evidence(nglyc_ev),
-        );
+                &standard_sites,
+                &fc_n297_sites,
+                sequon_desc,
+                intent_label,
+                remediation,
+                out,
+            );
+        }
     } else if nglyc_sites
         .iter()
         .any(|s| s.loop_sidedness_tier == BayesianDecisionTier::AmbiguousAbstain)

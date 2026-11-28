@@ -9,6 +9,7 @@ pub(crate) mod frames;
 pub(crate) mod holo_propagate;
 mod motifs;
 pub(crate) mod mpnn;
+pub(crate) mod organelle;
 pub(crate) mod outcomes;
 mod spine;
 #[cfg(test)]
@@ -57,12 +58,15 @@ pub(crate) use self::frames::MatureCargoView;
 #[cfg(test)]
 pub(super) use self::motifs::NglycStericFilterReason;
 pub(super) use self::motifs::{
-    ClassifiedNglycSite, StericallyFilteredNglycSite, StructuredLiabilityMotif,
+    ClassifiedNglycSite, NglycSiteRole, StericallyFilteredNglycSite, StructuredLiabilityMotif,
 };
 #[cfg(test)]
 pub(super) use self::motifs::{
     ContextualMotifContext, PartitionedChainMotifs, partition_chain_motifs,
     partition_chain_motifs_with_posteriors, scan_sequence_motifs_with_projected_3di,
+};
+pub(crate) use self::organelle::{
+    OrganelleTargetingAbstention, OrganelleTargetingKind, OrganelleTargetingOutcome,
 };
 pub(crate) use self::outcomes::{
     ChainBayesianEvidence, CladeEvalOutcome, CropDecision, DeepCladeEvidence, DomainCompleteness,
@@ -387,6 +391,7 @@ pub(super) struct ChainViabilityBuildParts<'a> {
     pub(super) cleavage_opts: CleavageEvalOptions,
     pub(super) biology: ChainBiologyClass,
     pub(super) bayesian_evidence: ChainBayesianEvidence,
+    pub(super) organelle_outcome: OrganelleTargetingOutcome,
     pub(super) quaternary_interface_mask: Cow<'a, [bool]>,
     pub(super) cofactor_pocket_mask: Cow<'a, [bool]>,
 }
@@ -978,13 +983,20 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let effective_expressed_sp_override =
             resolved_sp.effective_sp_override(ctx.raw_expressed_sp_override);
 
-        let clamp_outcome = evaluate_chain_predicted_sp_clamp(
-            frame,
-            *resolved_sp,
-            cargo_slice.len(),
-            &pre_domak_pdom.spans,
-            spine,
-        );
+        let clamp_outcome =
+            if pvault_core::biophysics::detect_canonical_expression_leader(cargo_slice.residues())
+                .is_some()
+            {
+                super::crop_3d::PredictedSpClampOutcome::Unchanged
+            } else {
+                evaluate_chain_predicted_sp_clamp(
+                    frame,
+                    *resolved_sp,
+                    cargo_slice.len(),
+                    &pre_domak_pdom.spans,
+                    spine,
+                )
+            };
         let clamp_policy = match clamp_outcome {
             super::crop_3d::PredictedSpClampOutcome::Unchanged => PredictedSpClampPolicy::Unclamped,
             super::crop_3d::PredictedSpClampOutcome::Clamped {
@@ -1148,6 +1160,9 @@ fn reconcile_clamped_sp_outcome(
         }
         super::crop_3d::PredictedSpClampOutcome::Unchanged => {
             if !frame.is_shifted() && !resolved_sp.is_suppressed_cytoplasmic() {
+                if base_crop.signal_peptide_cleavage_pos.is_some() {
+                    bio.has_signal_peptide = true;
+                }
                 *resolved_sp = ResolvedSignalPeptide::from_raw_flags(
                     bio.has_signal_peptide,
                     base_crop.signal_peptide_cleavage_pos,
@@ -1557,34 +1572,21 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             );
         let mut cargo_bio_for_motifs = *args.bio;
         cargo_bio_for_motifs.has_signal_peptide = args.effective_has_sp;
-        let (mut domains_and_linkers, mut motifs) = Self::evaluate_chain_domains_and_motifs(
-            &ChainDomainMotifEvalInput {
-                input: args.input,
-                annotations: args.annotations,
-                bio: &cargo_bio_for_motifs,
-                soluble_core_crop: &evo_crop.soluble_core_crop,
-                cleavage_profile: &cargo_bounds_cp,
-                evo_3d: &evo_crop.evo_3d,
-                raw_membrane_n_term_topology: args.raw_membrane_n_term_topology,
-                loop_sidedness_posteriors: args.loop_sidedness_posteriors,
-            },
-            pre_domak_pdom,
-            raw_cofactor_hints,
-        );
-        let header_cue =
-            (!args.input.is_multi_copy_expressed_class).then_some(args.input.chain.header.as_str());
-        let ig_cues = [
-            header_cue,
-            args.annotations.family_name.as_deref(),
-            args.annotations.matched_accession.as_deref(),
-        ];
-        let ig_class = classify_ig_biology_class(&IgClassifyInput {
-            pdom_summary: domains_and_linkers.pdom_summary,
-            domains: &domains_and_linkers.domains,
-            matched_motifs: &args.input.spine.matched_motifs,
-            residues: &args.input.chain.residues,
-            annotation_cues: &ig_cues,
-        });
+        let (mut domains_and_linkers, mut motifs, ig_class) =
+            Self::evaluate_chain_domains_and_motifs(
+                &ChainDomainMotifEvalInput {
+                    input: args.input,
+                    annotations: args.annotations,
+                    bio: &cargo_bio_for_motifs,
+                    soluble_core_crop: &evo_crop.soluble_core_crop,
+                    cleavage_profile: &cargo_bounds_cp,
+                    evo_3d: &evo_crop.evo_3d,
+                    raw_membrane_n_term_topology: args.raw_membrane_n_term_topology,
+                    loop_sidedness_posteriors: args.loop_sidedness_posteriors,
+                },
+                pre_domak_pdom,
+                raw_cofactor_hints,
+            );
         let cargo_sp_len = evo_crop
             .soluble_core_crop
             .signal_peptide_cleavage_pos
@@ -1661,25 +1663,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 pre_domak_pdom,
                 raw_cofactor_hints,
             } => {
-                let (dl, m) = Self::evaluate_chain_domains_and_motifs(
+                let (dl, m, ig_class) = Self::evaluate_chain_domains_and_motifs(
                     args,
                     pre_domak_pdom,
                     raw_cofactor_hints,
                 );
-                let header_cue = (!args.input.is_multi_copy_expressed_class)
-                    .then_some(args.input.chain.header.as_str());
-                let ig_cues = [
-                    header_cue,
-                    args.annotations.family_name.as_deref(),
-                    args.annotations.matched_accession.as_deref(),
-                ];
-                let ig_class = classify_ig_biology_class(&IgClassifyInput {
-                    pdom_summary: dl.pdom_summary,
-                    domains: &dl.domains,
-                    matched_motifs: &args.input.spine.matched_motifs,
-                    residues: &args.input.chain.residues,
-                    annotation_cues: &ig_cues,
-                });
                 let sp_len = args
                     .soluble_core_crop
                     .signal_peptide_cleavage_pos
@@ -2044,6 +2032,21 @@ fn finalize_expressed_chain_output(
     );
     let (expanded_spine_cofactor_mask, expressed_cofactor_pocket_mask) =
         resolve_expressed_cofactor_masks(input, &assembly, extras.cleared_cofactor_pocket_mask);
+    let organelle_outcome =
+        organelle::evaluate_corroborated_organelle_targeting(&organelle::OrganelleEvalInput {
+            execution_mode: input.execution_mode,
+            expressed_residues: &input.expressed_chain.residues,
+            intent: input.query.intent,
+            biology: extras.biology,
+            cleavage_profile: &assembly.buf_state.cleavage_profile,
+            builtin_fusion: input.builtin_fusion,
+            frame: assembly.frame,
+            structural_model: &assembly.evo_crop.evo_3d.structural_model,
+            spine_projection: input.spine.core.projection.as_ref(),
+            afdb_disorder_track: input.spine.core.afdb_disorder_track.as_ref(),
+            domains: &extras.domains,
+            compartment_hints: &assembly.annotations.compartment_hints,
+        });
     let (mut chain_dto, mut chain_diags) = assemble_and_finalize_chain_viability(
         ChainViabilityBuildParts {
             input,
@@ -2072,6 +2075,7 @@ fn finalize_expressed_chain_output(
             cleavage_opts: assembly.expressed_cleavage_opts,
             biology: extras.biology,
             bayesian_evidence: assembly.bayesian_evidence,
+            organelle_outcome,
             quaternary_interface_mask: assembly
                 .frame
                 .expand_frame_mask(input.spine.quaternary_interface_mask.as_ref()),
@@ -2314,6 +2318,10 @@ fn resolve_probabilistic_sp_vs_tm1_evidence(
     if !input.execution_mode.is_valid_protein()
         || resolved_sp.provenance() == Some(SignalPeptideProvenance::Curated)
         || resolved_sp.is_suppressed_cytoplasmic()
+        || pvault_core::biophysics::detect_canonical_expression_leader(
+            &input.expressed_chain.residues,
+        )
+        .is_some()
     {
         return None;
     }
@@ -2866,6 +2874,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     ) -> (
         super::linkers_orthologs::ChainDomainsAndLinkers,
         motifs::PartitionedChainMotifs,
+        IgBiologyClass,
     ) {
         let mut domains_and_linkers = Self::finalize_chain_domains_and_linkers(
             args.input.chain,
@@ -2891,6 +2900,20 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 &mut domains_and_linkers,
             );
         }
+        let header_cue =
+            (!args.input.is_multi_copy_expressed_class).then_some(args.input.chain.header.as_str());
+        let ig_cues = [
+            header_cue,
+            args.annotations.family_name.as_deref(),
+            args.annotations.matched_accession.as_deref(),
+        ];
+        let ig_class = classify_ig_biology_class(&IgClassifyInput {
+            pdom_summary: domains_and_linkers.pdom_summary,
+            domains: &domains_and_linkers.domains,
+            matched_motifs: &args.input.spine.matched_motifs,
+            residues: &args.input.chain.residues,
+            annotation_cues: &ig_cues,
+        });
         let pdom_ig_spans: Vec<pvault_core::types::ConstructSpan1> = domains_and_linkers
             .domains
             .iter()
@@ -2923,9 +2946,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 pdom_znf_spans: &pdom_znf_spans,
                 pdom_cofactors: &domains_and_linkers.pdom_cofactors,
                 has_cytochrome_c_pdom: domains_and_linkers.pdom_summary.has_cytochrome_c_domain(),
+                ig_class,
             },
         );
-        (domains_and_linkers, motifs)
+        (domains_and_linkers, motifs, ig_class)
     }
 
     fn resolve_chain_backup_orthologs_and_ctx(

@@ -264,6 +264,7 @@ struct ChainEvoFinalizeMeta<'a> {
     biology: ChainBiologyClass,
     copy_stoichiometry: super::ChainCopyStoichiometry,
     bayesian_evidence: super::ChainBayesianEvidence,
+    organelle_outcome: super::OrganelleTargetingOutcome,
 }
 
 /// Evaluates the Hebditch et al. (2017) `Protein-Sol` cytosolic *E. coli* solubility score
@@ -1240,6 +1241,7 @@ pub(super) fn assemble_and_finalize_chain_viability(
             input.is_multi_copy_expressed_class,
         ),
         bayesian_evidence: parts.bayesian_evidence,
+        organelle_outcome: parts.organelle_outcome,
     };
     let diags = attach_variants_and_finalize_diagnostics(
         &mut dto,
@@ -2126,6 +2128,7 @@ fn build_mature_raw_chain_diagnostics(
             pyrrolysine_positions: &pyrrolysine_positions,
             sterically_filtered_nglyc_sites: nglyc.sterically_filtered_nglyc_sites,
             bayesian_evidence: evo_meta.bayesian_evidence,
+            organelle_outcome: evo_meta.organelle_outcome,
         },
     )
 }
@@ -2488,6 +2491,10 @@ fn emit_cropped_core_diagnostics(
                     None
                 },
             },
+            organelle_outcome: ctx
+                .evo_meta
+                .organelle_outcome
+                .for_cropped_span(ctx.rec_span),
         },
     )
 }
@@ -3194,6 +3201,7 @@ mod wave3b_dssp_boundary_tests {
             biology: ChainBiologyClass::default(),
             copy_stoichiometry: crate::chain_eval::ChainCopyStoichiometry::SingleCopy,
             bayesian_evidence: crate::chain_eval::ChainBayesianEvidence::default(),
+            organelle_outcome: crate::chain_eval::OrganelleTargetingOutcome::NotApplicable,
         }
     }
 

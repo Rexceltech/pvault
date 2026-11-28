@@ -37,7 +37,7 @@ use crate::ExactMemberAnchor;
 use crate::surface_and_rescue::{
     AfdbDisorderTrack, DualTrackTemplateResolveSpec, PrecomputedChainSpineCore, SpineCoreBuildSpec,
 };
-use pvault_core::biophysics::{SignalPeptideOverride, resolve_signal_peptide_residues};
+use pvault_core::biophysics::{SignalPeptideOverride, has_construct_signal_peptide};
 use pvault_core::types::{ClusterId, Construct, FrameMask, P3dChainId};
 use pvault_query::colabfold::ParsedFastaChain;
 use pvault_query::reader::search::TransitiveClusterHit;
@@ -171,6 +171,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         self,
         spec: &FreshChainSpineBuildSpec<'_>,
         cargo_sp_override: SignalPeptideOverride,
+        eval_sp_override: SignalPeptideOverride,
         pre_resolved_3d: Option<&PrecomputedCluster3d>,
         afdb_p3d: Option<&PrecomputedCluster3d>,
     ) -> SpineHoloEvalResult {
@@ -184,14 +185,18 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             self.structure_vault().map(std::sync::Arc::as_ref),
             spec.structural_hits,
         );
-        // INV-CMM-3 + INV-W4C-CARGO-NORM-1: derive Stage-1 secretory redox context strictly in the
-        // cargo frame via boolean `has_signal_peptide` (honoring unlocalized curated SPs and
-        // ensuring N-terminal expression cassettes never perturb GSH redox-adduct gating).
-        let cargo_has_sp = resolve_signal_peptide_residues(
+        // INV-CMM-3 + INV-W4C-CARGO-NORM-1 + INV-AUDIT-PARITY-3: derive Stage-1 secretory redox
+        // context using boolean `has_construct_signal_peptide` (honoring unlocalized curated SPs
+        // AND all 6 canonical recombinant leaders, including stripped leading secretory leaders on
+        // `eval_chain` when `cargo_offset0 > 0`, while keeping `His6-TEV-Cargo` cytosolic).
+        let cargo_has_sp = has_construct_signal_peptide(
             spec.cargo_chain.as_polypeptide_slice(),
             cargo_sp_override,
-        )
-        .has_signal_peptide;
+        ) || (cargo_offset0 > 0
+            && has_construct_signal_peptide(
+                spec.eval_chain.as_polypeptide_slice(),
+                eval_sp_override,
+            ));
         let redox_ctx =
             super::holo_propagate::SecretoryRedoxContext::from_has_signal_peptide(cargo_has_sp);
         let holo = self.resolve_validated_chain_holo_cofactors(
@@ -269,6 +274,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let holo = self.resolve_spine_holo_in_eval_frame(
             spec,
             resolved.cargo_sp_override,
+            resolved.eval_sp_override,
             resolved.primary_3d.as_deref(),
             afdb_disorder_track.as_ref().map(|t| t.p3d.as_ref()),
         );

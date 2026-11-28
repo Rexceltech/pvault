@@ -20,12 +20,16 @@ use crate::sibling_assembly::{SequenceEquivalencePartition, SubunitEquivalencePa
 use crate::structural_model;
 use crate::{MAX_AUDIT_RESIDUES, TolerantParsedChains};
 use pvault_core::biophysics::MIN_MATURE_CORE_LEN;
-use pvault_core::search::HomologSearchPassMode;
+use pvault_core::blosum::{BLOSUM62_BG_PROBS, BLOSUM62_SCORES};
+use pvault_core::search::{
+    HomologSearchPassMode, KarlinAltschulParams, compute_karlin_altschul_stats_with_num_seqs,
+    compute_local_composition_bias,
+};
 use pvault_core::types::{
-    ClusterId, ConstructSpan1, ReferenceAccessionTier, Residue, SeqHash64, SeqId,
+    ClusterId, ConstructSpan1, DeltaOp, ReferenceAccessionTier, Residue, SeqHash64, SeqId,
 };
 use pvault_query::colabfold::{ParsedFastaChain, lookup_header_accession_seq_id};
-use pvault_query::reader::{VaultLookupExt, VaultSearchExt};
+use pvault_query::reader::{CentroidProfile, VaultLookupExt, VaultSearchExt};
 use pvault_query::service::colabfold::ChainClusterHitCsr;
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::CrossTableJoinKey;
@@ -191,6 +195,336 @@ const FRAGMENT_GUARD_COV_LOSS_PP: u8 = 10;
 const FRAGMENT_GUARD_ID_LOSS_PP: u8 = 15;
 const FRAGMENT_GUARD_EXACT_MIN_COV: u8 = 80;
 const FRAGMENT_GUARD_SYNCMER_INTACT_COV: u8 = 85;
+
+/// Minimum canonical aligned substitution columns (`Match | Substitute`) required to evaluate
+/// composition-based statistics (`INV-5`).
+const CBS_MIN_ALIGNED_SUB_COLS: usize = 15;
+/// High-identity unconditional exemption floor (`>= 70%`) for CBS homolog admission (`INV-5`).
+const CBS_EXEMPT_HIGH_ID_PCT: u8 = 70;
+/// Minimum compositional score inflation (`half-bit raw/col`) to trigger CBS gating (`INV-5`).
+const CBS_TRIGGER_DELTA_MU_MIN: f64 = 0.40;
+/// Shannon entropy trigger ceiling (`bits`, Wootton & Federhen 1993) for CBS gating.
+const CBS_TRIGGER_ENTROPY_MAX_BITS: f64 = 3.45;
+/// Top-4 amino acid cumulative fraction trigger floor for CBS gating.
+const CBS_TRIGGER_TOP4_MIN_FRAC: f64 = 0.58;
+/// Minimum composition-adjusted bit score (`bits`) for biased alignment admission.
+const CBS_MIN_BIT_SCORE: f64 = 30.0;
+/// Maximum database-wide composition-adjusted E-value (`Altschul et al. 2001`) for biased admission.
+const CBS_MAX_E_VALUE: f64 = 1.0e-3;
+/// Severe compositional skew Shannon entropy ceiling (`bits`) triggering secondary $\kappa_{\text{id}}$ check.
+const CBS_SEVERE_ENTROPY_MAX_BITS: f64 = 3.25;
+/// Severe compositional skew top-4 fraction floor triggering secondary $\kappa_{\text{id}}$ check.
+const CBS_SEVERE_TOP4_MIN_FRAC: f64 = 0.60;
+/// Bit-score ceiling (`bits`) below which severely skewed alignments require $\kappa_{\text{id}} \ge 0.20$.
+const CBS_SEVERE_BIT_SCORE_MIN: f64 = 35.0;
+/// Minimum Cohen's $\kappa_{\text{id}}$ identity excess over compositional chance on marginal severely skewed hits.
+const CBS_SEVERE_MIN_ID_KAPPA: f64 = 0.20;
+
+/// Exact half-bit BLOSUM62 background pair expectation
+/// $\mu_{\text{bg}} = \sum_{a,b < 20} \tilde{p}_{\text{bg},a} \tilde{p}_{\text{bg},b} S_{\text{B62}}(a,b) \approx -0.9957$
+/// computed at compile time directly from `BLOSUM62_BG_PROBS` (renormalized to 1.0) and `BLOSUM62_SCORES`.
+const fn compute_blosum62_bg_pair_mu() -> f64 {
+    let mut sum_p = 0.0_f64;
+    let mut i = 0usize;
+    while i < 20 {
+        sum_p += BLOSUM62_BG_PROBS[i] as f64;
+        i += 1;
+    }
+    let inv_p = 1.0_f64 / sum_p;
+    let mut mu = 0.0_f64;
+    let mut a = 0usize;
+    while a < 20 {
+        let pa = (BLOSUM62_BG_PROBS[a] as f64) * inv_p;
+        let mut b = 0usize;
+        while b < 20 {
+            let pb = (BLOSUM62_BG_PROBS[b] as f64) * inv_p;
+            mu += pa * pb * (BLOSUM62_SCORES[a][b] as f64);
+            b += 1;
+        }
+        a += 1;
+    }
+    mu
+}
+
+const BLOSUM62_BG_PAIR_MU: f64 = compute_blosum62_bg_pair_mu();
+
+/// Closed 1-byte rejection reason for audit-seam Composition-Based Statistics (CBS) homolog
+/// admission gating (`INV-5`, `size_of::<CbsRejectionReason>() == 1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum CbsRejectionReason {
+    /// Composition-adjusted bit score $S'_{\text{cbs}} < 30.0\text{ bits}$ or database-wide
+    /// Altschul (2001) $E_{\text{cbs}} > 10^{-3}$ on a compositionally biased alignment.
+    CompositionInflatedScore = 1,
+    /// Severe compositional skew ($H_{\min} < 3.25\text{ bits}$ or $f_{\text{top4,max}} \ge 0.60$)
+    /// with both marginal $S'_{\text{cbs}} < 35.0\text{ bits}$ and insufficient composition-corrected
+    /// identity excess (Cohen's $\kappa_{\text{id}} < 0.20$).
+    LowEntropyInsufficientIdentityExcess = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<CbsRejectionReason>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<CbsRejectionReason>>() == 1);
+
+/// Stack-only diagnostic summary of a single alignment's Composition-Based Statistics evaluation
+/// (`INV-5`), preserving exact half-bit BLOSUM62 scale, aligned-substitution-column counts, and
+/// `LocalSlidingWindow20` residual deduplication.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub(crate) struct CbsAlignmentEval {
+    pub(crate) aligned_sub_cols: usize,
+    pub(crate) query_entropy_bits: f64,
+    pub(crate) target_entropy_bits: f64,
+    pub(crate) query_top4_frac: f64,
+    pub(crate) target_top4_frac: f64,
+    pub(crate) mu_comp: f64,
+    pub(crate) delta_mu_bias: f64,
+    pub(crate) local_bias_deducted_mean: f64,
+    pub(crate) delta_mu_residual: f64,
+    pub(crate) cbs_bit_score: f64,
+    pub(crate) cbs_e_value: f64,
+    pub(crate) id_kappa: f64,
+}
+
+fn shannon_entropy_and_top4_frac(probs: &[f64; 20]) -> (f64, f64) {
+    let mut h = 0.0_f64;
+    let mut top4 = [0.0_f64; 4];
+    for &p in probs {
+        if p > 0.0 {
+            h -= p * p.log2();
+        }
+        if p > top4[3] {
+            top4[3] = p;
+            let mut idx = 3usize;
+            while idx > 0 && top4[idx] > top4[idx - 1] {
+                top4.swap(idx, idx - 1);
+                idx -= 1;
+            }
+        }
+    }
+    (h, top4[0] + top4[1] + top4[2] + top4[3])
+}
+
+/// Evaluates target-length-invariant database-wide Altschul (2001) $E_{\text{cbs}}$ directly via
+/// canonical [`compute_karlin_altschul_stats_with_num_seqs`] (`INV-KA-DB-TARGET-INVARIANCE-1`).
+#[must_use]
+pub(crate) fn compute_cbs_database_e_value(
+    cbs_bit_score: f64,
+    full_query_len: u16,
+    target_len: u16,
+    db_total_residues: u64,
+    db_num_seqs: u64,
+) -> f64 {
+    if !cbs_bit_score.is_finite() {
+        return f64::INFINITY;
+    }
+    let params = KarlinAltschulParams::BLOSUM62_GAPPED;
+    let zero_stats = compute_karlin_altschul_stats_with_num_seqs(
+        0,
+        full_query_len,
+        target_len,
+        db_total_residues,
+        db_num_seqs,
+    );
+    // At raw_score == 0: zero_stats.e_value == eff_space * 2^(-(-ln(K)/ln(2))) == eff_space * K.
+    let eff_space = zero_stats.e_value / params.k;
+    (eff_space * (-cbs_bit_score).exp2()).clamp(0.0, 1.0e300)
+}
+
+struct CbsAlignedSubTallies {
+    q_counts: [u32; 20],
+    t_counts: [u32; 20],
+    aligned_sub_cols: usize,
+    exact_canon_matches: usize,
+    local_bias_abs_sum: u64,
+}
+
+fn accumulate_cbs_aligned_sub_columns(
+    query_residues: &[Residue],
+    query_comp_bias: &[i8],
+    centroid_residues: &[Residue],
+    delta: &pvault_core::types::SequenceDelta,
+) -> CbsAlignedSubTallies {
+    let mut tallies = CbsAlignedSubTallies {
+        q_counts: [0u32; 20],
+        t_counts: [0u32; 20],
+        aligned_sub_cols: 0,
+        exact_canon_matches: 0,
+        local_bias_abs_sum: 0,
+    };
+    let mut record_run = |q_start: usize, t_start: usize, n: usize| {
+        for k in 0..n {
+            if let (Some(&qr), Some(&tr)) = (
+                query_residues.get(q_start + k),
+                centroid_residues.get(t_start + k),
+            ) {
+                let qi = qr.as_usize();
+                let ti = tr.as_usize();
+                if qi < 20 && ti < 20 {
+                    tallies.q_counts[qi] += 1;
+                    tallies.t_counts[ti] += 1;
+                    tallies.aligned_sub_cols += 1;
+                    if qi == ti {
+                        tallies.exact_canon_matches += 1;
+                    }
+                    let bias_abs = query_comp_bias
+                        .get(q_start + k)
+                        .copied()
+                        .unwrap_or(0)
+                        .unsigned_abs();
+                    tallies.local_bias_abs_sum += u64::from(bias_abs);
+                }
+            }
+        }
+    };
+    let mut q_pos = usize::from(delta.start_pos);
+    let mut t_pos = 0usize;
+    for op in &delta.ops {
+        match op {
+            DeltaOp::Match { len } => {
+                let n = usize::from(len.get());
+                record_run(q_pos, t_pos, n);
+                q_pos = q_pos.saturating_add(n);
+                t_pos = t_pos.saturating_add(n);
+            }
+            DeltaOp::Substitute { ranks } => {
+                let n = ranks.len();
+                record_run(q_pos, t_pos, n);
+                q_pos = q_pos.saturating_add(n);
+                t_pos = t_pos.saturating_add(n);
+            }
+            DeltaOp::Insert { residues } => {
+                t_pos = t_pos.saturating_add(residues.len());
+            }
+            DeltaOp::Delete { len } => {
+                q_pos = q_pos.saturating_add(usize::from(len.get()));
+            }
+        }
+    }
+    tallies
+}
+
+/// Evaluates residual aligned-substitution-column Composition-Based Statistics (Yu & Altschul 2005;
+/// Altschul et al. 2001, 2005; Wootton & Federhen 1993) for a single cluster hit (`INV-5`).
+///
+/// Walks `hit.query_to_centroid.ops` strictly over `DeltaOp::Match | DeltaOp::Substitute` columns
+/// so histograms, `mu_comp`, and pre-deducted `LocalSlidingWindow20` `mean(|delta_Q|)`
+/// share exact 1-to-1 domain parity with `seq_dp.rs`/`pssm_dp.rs` and exhibit strict indel invariance.
+#[must_use]
+pub(crate) fn evaluate_alignment_cbs(
+    query_residues: &[Residue],
+    query_comp_bias: &[i8],
+    centroid_residues: &[Residue],
+    hit: &pvault_query::reader::TransitiveClusterHit,
+    full_query_len: u16,
+    db_space: (u64, u64),
+) -> Option<CbsAlignmentEval> {
+    if !hit.bit_score.is_finite() || !hit.e_value.is_finite() {
+        return None;
+    }
+    let tallies = accumulate_cbs_aligned_sub_columns(
+        query_residues,
+        query_comp_bias,
+        centroid_residues,
+        &hit.query_to_centroid,
+    );
+    let aligned_sub_cols = tallies.aligned_sub_cols;
+    if aligned_sub_cols < CBS_MIN_ALIGNED_SUB_COLS {
+        return None;
+    }
+
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "aligned_sub_cols <= MAX_AUDIT_RESIDUES (16,384) and local_bias_abs_sum <= 6 * 16,384, exact in f64"
+    )]
+    let (n_cols_f, local_bias_deducted_mean, exact_f) = (
+        aligned_sub_cols as f64,
+        (tallies.local_bias_abs_sum as f64) / (aligned_sub_cols as f64),
+        tallies.exact_canon_matches as f64,
+    );
+    let inv_n = 1.0_f64 / n_cols_f;
+
+    let mut p_q = [0.0_f64; 20];
+    let mut p_t = [0.0_f64; 20];
+    for a in 0..20 {
+        p_q[a] = f64::from(tallies.q_counts[a]) * inv_n;
+        p_t[a] = f64::from(tallies.t_counts[a]) * inv_n;
+    }
+    let (query_entropy_bits, query_top4_frac) = shannon_entropy_and_top4_frac(&p_q);
+    let (target_entropy_bits, target_top4_frac) = shannon_entropy_and_top4_frac(&p_t);
+
+    let mut mu_comp = 0.0_f64;
+    let mut p_id_comp = 0.0_f64;
+    for a in 0..20 {
+        let pa = p_q[a];
+        if pa == 0.0 {
+            continue;
+        }
+        p_id_comp += pa * p_t[a];
+        let row = &BLOSUM62_SCORES[a];
+        for b in 0..20 {
+            let pb = p_t[b];
+            if pb > 0.0 {
+                mu_comp += pa * pb * f64::from(row[b]);
+            }
+        }
+    }
+
+    let delta_mu_bias = (mu_comp - BLOSUM62_BG_PAIR_MU).max(0.0);
+    let delta_mu_residual = (delta_mu_bias - local_bias_deducted_mean).max(0.0);
+    let lambda_b62 = KarlinAltschulParams::BLOSUM62_GAPPED.lambda;
+    let delta_bits_residual = (lambda_b62 / core::f64::consts::LN_2) * n_cols_f * delta_mu_residual;
+    let cbs_bit_score = f64::from(hit.bit_score) - delta_bits_residual;
+    let cbs_e_value = compute_cbs_database_e_value(
+        cbs_bit_score,
+        full_query_len,
+        hit.centroid_len,
+        db_space.0,
+        db_space.1,
+    );
+    let p_id_obs = exact_f * inv_n;
+    let id_kappa = (p_id_obs - p_id_comp) / (1.0_f64 - p_id_comp).max(1.0e-6);
+
+    Some(CbsAlignmentEval {
+        aligned_sub_cols,
+        query_entropy_bits,
+        target_entropy_bits,
+        query_top4_frac,
+        target_top4_frac,
+        mu_comp,
+        delta_mu_bias,
+        local_bias_deducted_mean,
+        delta_mu_residual,
+        cbs_bit_score,
+        cbs_e_value,
+        id_kappa,
+    })
+}
+
+/// Applies the `INV-5` compositional-bias admission decision to an evaluated alignment.
+#[inline]
+#[must_use]
+pub(crate) fn classify_cbs_rejection(eval: &CbsAlignmentEval) -> Option<CbsRejectionReason> {
+    let biased = eval.delta_mu_bias >= CBS_TRIGGER_DELTA_MU_MIN
+        && (eval.query_entropy_bits < CBS_TRIGGER_ENTROPY_MAX_BITS
+            || eval.target_entropy_bits < CBS_TRIGGER_ENTROPY_MAX_BITS
+            || eval.query_top4_frac >= CBS_TRIGGER_TOP4_MIN_FRAC
+            || eval.target_top4_frac >= CBS_TRIGGER_TOP4_MIN_FRAC);
+    if !biased {
+        return None;
+    }
+    if eval.cbs_bit_score < CBS_MIN_BIT_SCORE || eval.cbs_e_value > CBS_MAX_E_VALUE {
+        return Some(CbsRejectionReason::CompositionInflatedScore);
+    }
+    let severe_skew = eval.query_entropy_bits.min(eval.target_entropy_bits)
+        < CBS_SEVERE_ENTROPY_MAX_BITS
+        || eval.query_top4_frac.max(eval.target_top4_frac) >= CBS_SEVERE_TOP4_MIN_FRAC;
+    if severe_skew
+        && eval.cbs_bit_score < CBS_SEVERE_BIT_SCORE_MIN
+        && eval.id_kappa < CBS_SEVERE_MIN_ID_KAPPA
+    {
+        return Some(CbsRejectionReason::LowEntropyInsufficientIdentityExcess);
+    }
+    None
+}
 
 /// Closed length-tier policy governing bounded Pass-2 uncovered-segment enrichment on giant
 /// (`> 2,048 aa`) constructs (`INV-GIANT-PASS2-ZERO-HIT-GUARD-5`).
@@ -633,12 +967,13 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 std::collections::BTreeMap::new();
             for (cand_idx, cand) in sampled.iter().enumerate() {
                 let norm_res = normalize_sequence_for_batch_seeding(&cand.residues);
-                let hits = self.reader().search_audit_homologous_clusters(
+                let mut hits = self.reader().search_audit_homologous_clusters(
                     norm_res,
                     None,
                     pass_mode,
                     query.candidate_seqs,
                 );
+                self.filter_cbs_spurious_cluster_hits(norm_res, None, None, None, &mut hits);
                 let Some(top) = hits.first() else {
                     continue;
                 };
@@ -957,6 +1292,39 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 ));
             }
         }
+        // INV-2: When an exogenous canonical recombinant expression leader (gp67, melittin, IgK,
+        // pelB, OmpA, yeast MFα prepro) sits at the N-terminus, probe the leader-stripped cargo
+        // strictly AFTER verbatim probing and strictly tagged as `NTermCassetteShifted` so native
+        // wild-type OmpA (`P0A910`) and MFα1 (`P01149`) match `FullLengthVerbatim` first while
+        // exogenous fusions (`gp67-CAH2`, `IgK-GFP`) resolve their cargo cluster without poisoning
+        // `eval_sp_override` / `cargo_sp_override`.
+        if let Some(leader_hit) =
+            pvault_core::biophysics::detect_canonical_expression_leader(residues)
+        {
+            let lead_end = usize::from(leader_hit.cleavage_end);
+            if lead_end > 0
+                && lead_end < residues.len()
+                && residues.len().saturating_sub(lead_end) >= MIN_MATURE_CORE_LEN
+            {
+                let post_leader = &residues[lead_end..];
+                if !variants
+                    .iter()
+                    .any(|(_, seq)| seq.as_slice() == post_leader)
+                {
+                    variants.push((
+                        ExactMemberMatchFrame::NTermCassetteShifted,
+                        post_leader.to_vec(),
+                    ));
+                    if post_leader.contains(&Residue::U) {
+                        let ux: Vec<Residue> = post_leader
+                            .iter()
+                            .map(|&r| if r == Residue::U { Residue::X } else { r })
+                            .collect();
+                        variants.push((ExactMemberMatchFrame::NTermCassetteShifted, ux));
+                    }
+                }
+            }
+        }
         variants
     }
 
@@ -1151,6 +1519,65 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         }
     }
 
+    fn resolve_audit_db_search_space(self) -> (u64, u64) {
+        let view = self.reader().index_view();
+        let db_num_seqs = (view.num_clusters() as u64).max(1);
+        let actual_residues = (view.centroid_arena().len() as u64).saturating_mul(8) / 5;
+        (actual_residues.max(db_num_seqs), db_num_seqs)
+    }
+
+    /// Filters composition-inflated spurious cluster hits at the audit admission seam (`INV-5`),
+    /// reusing a single [`CentroidProfile`] and once-per-chain `LocalSlidingWindow20` scratch buffer.
+    fn filter_cbs_spurious_cluster_hits(
+        self,
+        residues: &[Residue],
+        search_forced_cid: Option<ClusterId>,
+        promote_primary_cid: Option<ClusterId>,
+        exact_anchor_cid: Option<ClusterId>,
+        matched: &mut Vec<pvault_query::reader::TransitiveClusterHit>,
+    ) {
+        if search_forced_cid.is_some()
+            || matched.is_empty()
+            || residues.len() < CBS_MIN_ALIGNED_SUB_COLS
+        {
+            return;
+        }
+        let db_space = self.resolve_audit_db_search_space();
+        let full_q_len = u16::try_from(residues.len()).unwrap_or(u16::MAX);
+        let mut comp_bias_scratch: Vec<i8> = Vec::with_capacity(residues.len());
+        compute_local_composition_bias(residues, &mut comp_bias_scratch);
+        let mut centroid_profile = CentroidProfile {
+            residues: Vec::new(),
+            entropy_bins: Vec::new(),
+        };
+        let reader = self.reader();
+        matched.retain(|hit| {
+            if hit.pct_id_aligned >= CBS_EXEMPT_HIGH_ID_PCT
+                || promote_primary_cid == Some(hit.cluster_id)
+                || exact_anchor_cid == Some(hit.cluster_id)
+            {
+                return true;
+            }
+            if reader
+                .unpack_centroid_profile_into(hit.cluster_id, &mut centroid_profile)
+                .is_err()
+            {
+                return true;
+            }
+            let Some(eval) = evaluate_alignment_cbs(
+                residues,
+                &comp_bias_scratch,
+                &centroid_profile.residues,
+                hit,
+                full_q_len,
+                db_space,
+            ) else {
+                return true;
+            };
+            classify_cbs_rejection(&eval).is_none()
+        });
+    }
+
     pub(crate) fn search_single_audit_chain_clusters(
         self,
         residues: &[Residue],
@@ -1175,6 +1602,16 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         if exact_found.is_none() {
             exact_found = self.probe_exact_member_stage2(&matched, &probe_variants, candidate_seqs);
         }
+
+        // INV-5: Reject composition-inflated spurious homolog hits before cluster stabilization
+        // and Pass-2 uncovered-flank enrichment while unconditionally exempting pinned/exact anchors.
+        self.filter_cbs_spurious_cluster_hits(
+            residues,
+            search_forced_cid,
+            promote_primary_cid,
+            exact_found.map(|(cid, _)| cid),
+            &mut matched,
+        );
 
         if let Some(p_cid) = promote_primary_cid {
             if let Some(pos) = matched.iter().position(|h| h.cluster_id == p_cid) {
@@ -1409,6 +1846,80 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         best
     }
 
+    fn is_pass2_hit_cbs_rejected(
+        self,
+        seg: &[Residue],
+        seg_comp_bias: &[i8],
+        sh: &pvault_query::reader::TransitiveClusterHit,
+        full_q_len: u16,
+        db_space: (u64, u64),
+        centroid_profile: &mut CentroidProfile,
+    ) -> bool {
+        sh.pct_id_aligned < CBS_EXEMPT_HIGH_ID_PCT
+            && self
+                .reader()
+                .unpack_centroid_profile_into(sh.cluster_id, centroid_profile)
+                .is_ok()
+            && evaluate_alignment_cbs(
+                seg,
+                seg_comp_bias,
+                &centroid_profile.residues,
+                sh,
+                full_q_len,
+                db_space,
+            )
+            .is_some_and(|eval| classify_cbs_rejection(&eval).is_some())
+    }
+
+    fn collect_pass2_segment_hits(
+        self,
+        seg: (&[Residue], usize, usize),
+        db_space: (u64, u64),
+        pass1_cover_topologies: &[(ClusterId, structural_model::DomainTopologySpan)],
+        seg_hits: Vec<pvault_query::reader::TransitiveClusterHit>,
+        scratch: &mut (
+            Vec<i8>,
+            CentroidProfile,
+            Vec<pvault_query::reader::TransitiveClusterHit>,
+        ),
+    ) {
+        let (seg_res, seg_s0, full_len) = seg;
+        let (seg_comp_bias, centroid_profile, accepted_pass2) = scratch;
+        let full_q_len = u16::try_from(full_len).unwrap_or(u16::MAX);
+        compute_local_composition_bias(seg_res, seg_comp_bias);
+        let mut seg_kept = 0usize;
+        for sh in seg_hits {
+            if seg_kept >= PASS2_MAX_HITS_PER_SEGMENT {
+                break;
+            }
+            if self.is_pass2_hit_cbs_rejected(
+                seg_res,
+                seg_comp_bias,
+                &sh,
+                full_q_len,
+                db_space,
+                centroid_profile,
+            ) {
+                continue;
+            }
+            let Some(rebased) = rebase_and_gate_pass2_hit(sh, seg_s0, full_len, db_space) else {
+                continue;
+            };
+            let cand_topo = chain_eval::extract_effective_domain_topology(&rebased, full_len);
+            if overlaps_pass1_cover_or_accepted(
+                &rebased,
+                &cand_topo,
+                pass1_cover_topologies,
+                accepted_pass2,
+                full_len,
+            ) {
+                continue;
+            }
+            accepted_pass2.push(rebased);
+            seg_kept += 1;
+        }
+    }
+
     /// Bounded iterative Pass-2 sub-segment cluster search over uncovered `>= 45 aa` globular
     /// flanks left by Pass-1 non-overlapping cover (`INV-W2A-COVER-INTERVALS-1`,
     /// `INV-W2A-PASS2-BOUNDED-2`, `INV-GIANT-PASS2-ZERO-HIT-GUARD-5`, `P0-4`): hard-capped at
@@ -1444,18 +1955,21 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         }) {
             return;
         }
-        let view = self.reader().index_view();
-        let db_num_seqs = (view.num_clusters() as u64).max(1);
-        let actual_residues = (view.centroid_arena().len() as u64).saturating_mul(8) / 5;
-        let db_space = (actual_residues.max(db_num_seqs), db_num_seqs);
-
+        let db_space = self.resolve_audit_db_search_space();
         let pass1_cover_topologies: Vec<(ClusterId, structural_model::DomainTopologySpan)> =
             cover_indices
                 .iter()
                 .zip(cover_topologies)
                 .map(|(&idx, topo)| (matched[idx].cluster_id, topo))
                 .collect();
-        let mut accepted_pass2: Vec<pvault_query::reader::TransitiveClusterHit> = Vec::new();
+        let mut scratch = (
+            Vec::new(),
+            CentroidProfile {
+                residues: Vec::new(),
+                entropy_bins: Vec::new(),
+            },
+            Vec::new(),
+        );
         let mut visited_flanks: Vec<(usize, usize)> = Vec::with_capacity(max_secondary_flanks);
         let mut flanks_searched = 0usize;
 
@@ -1465,7 +1979,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             } else {
                 let mut cover_refs: Vec<&pvault_query::reader::TransitiveClusterHit> =
                     cover_indices.iter().map(|&idx| &matched[idx]).collect();
-                cover_refs.extend(accepted_pass2.iter());
+                cover_refs.extend(scratch.2.iter());
                 Self::find_uncovered_domain_segments_from_cover(
                     &cover_refs,
                     residues.len(),
@@ -1491,32 +2005,16 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 seg_pass_mode,
                 candidate_seqs,
             );
-            let mut seg_kept = 0usize;
-            for sh in seg_hits {
-                if seg_kept >= PASS2_MAX_HITS_PER_SEGMENT {
-                    break;
-                }
-                let Some(rebased) = rebase_and_gate_pass2_hit(sh, seg_s0, residues.len(), db_space)
-                else {
-                    continue;
-                };
-                let cand_topo =
-                    chain_eval::extract_effective_domain_topology(&rebased, residues.len());
-                if overlaps_pass1_cover_or_accepted(
-                    &rebased,
-                    &cand_topo,
-                    &pass1_cover_topologies,
-                    &accepted_pass2,
-                    residues.len(),
-                ) {
-                    continue;
-                }
-                accepted_pass2.push(rebased);
-                seg_kept += 1;
-            }
+            self.collect_pass2_segment_hits(
+                (seg, seg_s0, residues.len()),
+                db_space,
+                &pass1_cover_topologies,
+                seg_hits,
+                &mut scratch,
+            );
         }
-        if !accepted_pass2.is_empty() {
-            merge_pass2_domain_hits(matched, &cover_indices, accepted_pass2);
+        if !scratch.2.is_empty() {
+            merge_pass2_domain_hits(matched, &cover_indices, scratch.2);
         }
     }
 
@@ -1849,6 +2347,213 @@ mod tests {
             AuditSvc(&svc)
                 .probe_exact_member_stage1c_p3d_bridge(&mut_variants, None)
                 .is_none()
+        );
+    }
+
+    fn parse_res_test(s: &str) -> Vec<Residue> {
+        s.bytes().filter_map(Residue::from_ascii).collect()
+    }
+
+    fn make_synthetic_hit(
+        cluster_id: u32,
+        ops: Vec<DeltaOp>,
+        bit_score: f32,
+        e_value: f64,
+        pct_id_aligned: u8,
+        centroid_len: u16,
+    ) -> pvault_query::reader::TransitiveClusterHit {
+        pvault_query::reader::TransitiveClusterHit {
+            cluster_id: ClusterId::new(cluster_id).expect("cid"),
+            centroid_seq_id: SeqId::new(1).expect("sid"),
+            centroid_len,
+            member_count: 10,
+            alignment_score: 100,
+            bit_score,
+            e_value,
+            aln_len: u32::from(centroid_len),
+            matches_1d: centroid_len / 3,
+            mismatches_1d: centroid_len / 2,
+            gap_opens: 0,
+            cigar: String::new(),
+            cov_query: 80,
+            cov_target: 80,
+            pct_id_aligned,
+            pct_id_to_query: pct_id_aligned,
+            core_pct_id: pct_id_aligned,
+            query_span: ConstructSpan1::from_raw_1based(1, centroid_len.max(1)).expect("span"),
+            centroid_span: pvault_core::types::CentroidColSpan1::from_raw_1based(
+                1,
+                centroid_len.max(1),
+            )
+            .expect("cspan"),
+            query_to_centroid: pvault_core::types::SequenceDelta { start_pos: 0, ops },
+        }
+    }
+
+    #[test]
+    fn cbs_half_bit_mu_bg_exact_and_db_evalue_target_length_invariant() {
+        assert!(
+            (BLOSUM62_BG_PAIR_MU - (-0.9957)).abs() < 0.01,
+            "BLOSUM62 half-bit background expectation must be ~ -0.9957, got {BLOSUM62_BG_PAIR_MU}"
+        );
+        let e_short = compute_cbs_database_e_value(32.0, 120, 60, 50_000_000, 150_000);
+        let e_long = compute_cbs_database_e_value(32.0, 120, 1_500, 50_000_000, 150_000);
+        assert!(
+            (e_short - e_long).abs() <= 1.0e-12 * e_short.max(1.0),
+            "Database-wide CBS E-value must be invariant to target_len: short={e_short} long={e_long}"
+        );
+    }
+
+    #[test]
+    fn cbs_indel_invariance_and_score_monotonicity() {
+        use core::num::NonZeroU16;
+        use pvault_core::types::SubRank;
+
+        let de_novo_helix = parse_res_test(&"ELEAKLAEKEAKLAEKEAKL".repeat(4));
+        let unrelated_cc = parse_res_test(&"EAELKAAKELEKAAKELEKA".repeat(4));
+        let mut comp_bias = Vec::new();
+        compute_local_composition_bias(&de_novo_helix, &mut comp_bias);
+
+        let sub_ops = vec![DeltaOp::Substitute {
+            ranks: vec![SubRank::from_u8(1).expect("rank"); 80],
+        }];
+        let hit_no_gap = make_synthetic_hit(1, sub_ops, 33.0, 1.0e-4, 25, 80);
+        let eval_no_gap = evaluate_alignment_cbs(
+            &de_novo_helix,
+            &comp_bias,
+            &unrelated_cc,
+            &hit_no_gap,
+            80,
+            (50_000_000, 150_000),
+        )
+        .expect("cbs eval");
+        assert_eq!(eval_no_gap.aligned_sub_cols, 80);
+        assert!(eval_no_gap.query_entropy_bits < 2.2);
+        assert!(eval_no_gap.query_top4_frac > 0.99);
+        assert!(
+            classify_cbs_rejection(&eval_no_gap).is_some(),
+            "Composition-inflated de novo helical hit must be rejected: {eval_no_gap:?}"
+        );
+
+        let mut gapped_q = Vec::new();
+        gapped_q.extend_from_slice(&de_novo_helix[..40]);
+        gapped_q.extend_from_slice(&parse_res_test("WWWWWW"));
+        gapped_q.extend_from_slice(&de_novo_helix[40..]);
+        let mut gapped_t = Vec::new();
+        gapped_t.extend_from_slice(&unrelated_cc[..40]);
+        gapped_t.extend_from_slice(&parse_res_test("CCCCCC"));
+        gapped_t.extend_from_slice(&unrelated_cc[40..]);
+        let mut gapped_bias = Vec::new();
+        gapped_bias.extend_from_slice(&comp_bias[..40]);
+        gapped_bias.extend_from_slice(&[-6i8; 6]);
+        gapped_bias.extend_from_slice(&comp_bias[40..]);
+        let gapped_ops = vec![
+            DeltaOp::Substitute {
+                ranks: vec![SubRank::from_u8(1).expect("rank"); 40],
+            },
+            DeltaOp::Delete {
+                len: NonZeroU16::new(6).expect("6"),
+            },
+            DeltaOp::Insert {
+                residues: parse_res_test("CCCCCC"),
+            },
+            DeltaOp::Substitute {
+                ranks: vec![SubRank::from_u8(1).expect("rank"); 40],
+            },
+        ];
+        let hit_gapped = make_synthetic_hit(1, gapped_ops, 33.0, 1.0e-4, 25, 86);
+        let eval_gapped = evaluate_alignment_cbs(
+            &gapped_q,
+            &gapped_bias,
+            &gapped_t,
+            &hit_gapped,
+            80,
+            (50_000_000, 150_000),
+        )
+        .expect("gapped cbs eval");
+        assert_eq!(eval_gapped.aligned_sub_cols, eval_no_gap.aligned_sub_cols);
+        assert!(
+            (eval_gapped.mu_comp - eval_no_gap.mu_comp).abs() < 1e-12
+                && (eval_gapped.local_bias_deducted_mean - eval_no_gap.local_bias_deducted_mean)
+                    .abs()
+                    < 1e-12
+                && (eval_gapped.cbs_bit_score - eval_no_gap.cbs_bit_score).abs() < 1e-12,
+            "Indel insertion must leave CBS aligned-column quantities invariant"
+        );
+
+        let hit_higher = make_synthetic_hit(
+            1,
+            vec![DeltaOp::Substitute {
+                ranks: vec![SubRank::from_u8(1).expect("rank"); 80],
+            }],
+            45.0,
+            1.0e-8,
+            25,
+            80,
+        );
+        let eval_higher = evaluate_alignment_cbs(
+            &de_novo_helix,
+            &comp_bias,
+            &unrelated_cc,
+            &hit_higher,
+            80,
+            (50_000_000, 150_000),
+        )
+        .expect("higher eval");
+        assert!(eval_higher.cbs_bit_score > eval_no_gap.cbs_bit_score);
+        assert!(eval_higher.cbs_e_value < eval_no_gap.cbs_e_value);
+    }
+
+    #[test]
+    fn cbs_admits_natural_coiled_coil_without_double_penalization() {
+        use core::num::NonZeroU16;
+
+        let nat_cc = parse_res_test(concat!(
+            "MDAIKKKMQMLKLDKENALDRAEQAEADKKAAEDRSKQLEDELVSLQKKLKGTEDELDKYSEALKDAQEKLELAEKKATD",
+            "AEADVASLNRRIQLVEEELDRAQERLATALQKLEEAEKAADESERGMKVIESRAQKDEEKMEIQEIQLKEAKHIAEDADR"
+        ));
+        let mut nat_bias = Vec::new();
+        compute_local_composition_bias(&nat_cc, &mut nat_bias);
+        let nat_hit = make_synthetic_hit(
+            2,
+            vec![DeltaOp::Match {
+                len: NonZeroU16::new(u16::try_from(nat_cc.len()).expect("len")).expect("nz"),
+            }],
+            180.0,
+            1.0e-45,
+            65,
+            u16::try_from(nat_cc.len()).expect("len"),
+        );
+        let nat_eval = evaluate_alignment_cbs(
+            &nat_cc,
+            &nat_bias,
+            &nat_cc,
+            &nat_hit,
+            u16::try_from(nat_cc.len()).expect("len"),
+            (50_000_000, 150_000),
+        )
+        .expect("nat eval");
+        assert!(
+            classify_cbs_rejection(&nat_eval).is_none(),
+            "Natural coiled-coil homolog must remain admitted: {nat_eval:?}"
+        );
+    }
+
+    #[test]
+    fn build_exact_probe_variants_keeps_verbatim_first_and_tags_leader_stripped_shifted() {
+        let cargo =
+            "SHHWGYGKHNGPEHWHKDFPIAKGERQSPVDIDTHTAKYDPSLKPLSVSYDQATSLRILNNGHAFNVEFDDSQDKAVLK";
+        let gp67_cargo = format!("MLLVNQSHQGFNKEHTSKMVSAIVLYVLLAAAAHSAFA{cargo}");
+        let res = parse_res_test(&gp67_cargo);
+        let variants = AuditSvc::<LocalMmapStorage>::build_exact_probe_variants(&res, false);
+        assert_eq!(variants[0].0, ExactMemberMatchFrame::FullLengthVerbatim);
+        assert_eq!(variants[0].1, res);
+        let expected_cargo = parse_res_test(cargo);
+        assert!(
+            variants.iter().any(|(frame, seq)| {
+                *frame == ExactMemberMatchFrame::NTermCassetteShifted && *seq == expected_cargo
+            }),
+            "Leader-stripped cargo probe must be tagged strictly as NTermCassetteShifted"
         );
     }
 }

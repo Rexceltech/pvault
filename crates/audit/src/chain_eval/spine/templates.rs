@@ -11,8 +11,7 @@ use crate::surface_and_rescue::{
 use pvault_3d::PerResidue3dQuality;
 use pvault_core::biophysics::{
     CleavageEvalOptions, ConstructCompartmentIntent, SignalPeptideOverride,
-    evaluate_cleavage_and_mature_profile_with_options, resolve_signal_peptide_residues,
-    signal_peptide_cleavage_pos,
+    evaluate_cleavage_and_mature_profile_with_options,
 };
 use pvault_core::types::{Construct, P3dChainId, PolypeptideSlice, Residue, StructureSource};
 use pvault_query::service::VaultService;
@@ -105,9 +104,10 @@ pub(super) fn resolve_cassette_aware_sp_cleavage_pos(
     {
         return 0;
     }
-    let resolved_sp = resolve_signal_peptide_residues(construct_slice, sp_override);
-    if resolved_sp.has_signal_peptide && resolved_sp.cleavage_end > 0 {
-        return usize::from(resolved_sp.cleavage_end);
+    if let Some(sp_end) =
+        pvault_core::biophysics::resolve_construct_sp_cleavage_end(construct_slice, sp_override)
+    {
+        return usize::from(sp_end);
     }
     let cleavage = evaluate_cleavage_and_mature_profile_with_options(
         construct_slice,
@@ -125,9 +125,10 @@ pub(super) fn resolve_cassette_aware_sp_cleavage_pos(
     if core_s0 == 0 || core_s0 >= residues.len() {
         return 0;
     }
-    let Some(sp_rel) =
-        signal_peptide_cleavage_pos(PolypeptideSlice::full_length(&residues[core_s0..]))
-    else {
+    let Some(sp_rel) = pvault_core::biophysics::resolve_construct_sp_cleavage_end(
+        PolypeptideSlice::full_length(&residues[core_s0..]),
+        SignalPeptideOverride::Predicted,
+    ) else {
         return 0;
     };
     core_s0

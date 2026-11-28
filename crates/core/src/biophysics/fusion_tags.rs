@@ -15,10 +15,10 @@
 
 use super::cassette::{
     BlockedProteaseCandidate, ProteaseCutHit, TagTerminus, TerminalTagKind,
-    match_blocked_protease_at, match_fusion_protease_at, scan_terminal_engineering_cassettes,
-    scan_terminal_tag_only_bounds,
+    match_blocked_protease_at, match_fusion_protease_at, resolve_construct_sp_cleavage_end,
+    scan_terminal_engineering_cassettes, scan_terminal_tag_only_bounds,
 };
-use super::composition::{SignalPeptideOverride, resolve_signal_peptide_residues};
+use super::composition::SignalPeptideOverride;
 use super::developability::{LargeFusionCleavageStatus, LargeFusionTagHit};
 use crate::blosum::BLOSUM62_SCORES;
 use crate::types::{ConstructSpan1, PolypeptideSlice, Residue};
@@ -456,8 +456,7 @@ fn compute_fusion_anchors(
 ) -> FusionAnchors {
     let residues = construct_slice.residues();
     let seq_len = residues.len();
-    let resolved_sp = resolve_signal_peptide_residues(construct_slice, sp_override);
-    let outer_sp_opt = (resolved_sp.cleavage_end > 0).then_some(resolved_sp.cleavage_end);
+    let outer_sp_opt = resolve_construct_sp_cleavage_end(construct_slice, sp_override);
     let outer_sp = usize::from(outer_sp_opt.unwrap_or(0)).min(seq_len);
 
     let cassette = scan_terminal_engineering_cassettes(residues, outer_sp_opt);

@@ -1686,11 +1686,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             return build_no_3d_cluster_construct_audit(req, construct_slice);
         };
         let p3d_ctx = p3d_ctx_arc.as_ref();
-        let has_sp = pvault_core::biophysics::resolve_signal_peptide_residues(
+        let has_sp = pvault_core::biophysics::has_construct_signal_peptide(
             construct_slice,
             SignalPeptideOverride::Predicted,
-        )
-        .has_signal_peptide;
+        );
         let redox_ctx =
             crate::chain_eval::holo_propagate::SecretoryRedoxContext::from_has_signal_peptide(
                 has_sp,

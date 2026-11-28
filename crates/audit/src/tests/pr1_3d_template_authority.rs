@@ -877,7 +877,7 @@ fn pr1_req4_sterically_filtered_nglyc_info_diagnostic_bounds_and_host_gates() {
             &ChainSupplementalDiagInputs {
                 pyrrolysine_positions: &[],
                 sterically_filtered_nglyc_sites: &many_filtered,
-                bayesian_evidence: crate::chain_eval::ChainBayesianEvidence::default(),
+                ..ChainSupplementalDiagInputs::default()
             },
         )
     };

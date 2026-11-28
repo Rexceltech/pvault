@@ -239,15 +239,32 @@ impl StructuredLiabilityMotif {
     }
 }
 
+/// Closed 1-byte biological role classification for an active ER-lumenal `N-{P}-[ST]-{P}`
+/// glycosylation sequon (`INV-3`, `size_of::<NglycSiteRole>() == 1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum NglycSiteRole {
+    /// Ordinary accessible ER-lumenal `N-{P}-[ST]-{P}` sequon.
+    #[default]
+    Standard = 0,
+    /// Strictly conserved IgG1/2/3/4 Fc CH2 domain `N297` sequon double-keyed by canonical
+    /// `E-[EDQ]-Q-[YF]-N-[ST]-T-[YF]-R` consensus and Ig/C1-set/Fc structural or domain authority.
+    ConservedIgGFcCh2N297 = 1,
+}
+
+const _: () = assert!(core::mem::size_of::<NglycSiteRole>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<NglycSiteRole>>() == 1);
+
 /// Classified canonical `N-{P}-[ST]-{P}` glycosylation site carrying its published ER OST
-/// occupancy tier (`INV-W2A-NGLYC-OST-6`) and closed-form Bayesian posterior
-/// (`fuse_nglyc_site_occupancy`).
+/// occupancy tier (`INV-W2A-NGLYC-OST-6`), closed-form Bayesian posterior
+/// (`fuse_nglyc_site_occupancy`), and biological role (`NglycSiteRole`).
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) struct ClassifiedNglycSite {
     pub(crate) span: ConstructSpan1,
     pub(crate) tier: NglycOccupancyTier,
     pub(crate) posterior: pvault_core::biophysics::NglycBayesianPosterior,
     pub(crate) loop_sidedness_tier: pvault_core::biophysics::BayesianDecisionTier,
+    pub(crate) role: NglycSiteRole,
 }
 
 impl ClassifiedNglycSite {
@@ -269,6 +286,7 @@ impl ClassifiedNglycSite {
             tier: NglycOccupancyTier::HighOccupancy,
             posterior,
             loop_sidedness_tier: pvault_core::biophysics::BayesianDecisionTier::ConfidentPositive,
+            role: NglycSiteRole::Standard,
         }
     }
 }
@@ -508,6 +526,7 @@ struct SpineMotifPartitionSpec<'a> {
     pdom_znf_spans: &'a [ConstructSpan1],
     pdom_cofactors: &'a [&'static PfamObligateCofactor],
     has_cytochrome_c_pdom: bool,
+    ig_class: super::biology::IgBiologyClass,
 }
 
 fn partition_spine_chain_motifs(spec: &SpineMotifPartitionSpec<'_>) -> PartitionedChainMotifs {
@@ -562,6 +581,7 @@ fn partition_spine_chain_motifs(spec: &SpineMotifPartitionSpec<'_>) -> Partition
             structural_model: Some(spec.structural_model),
             pdom_ig_spans: spec.pdom_ig_spans,
             pdom_znf_spans: spec.pdom_znf_spans,
+            ig_class: spec.ig_class,
         },
     );
     if spec.verified_3d_cofactor_spans.is_empty() {
@@ -588,6 +608,7 @@ pub(super) struct MotifMergePdomInputs<'a> {
     pub(super) pdom_znf_spans: &'a [ConstructSpan1],
     pub(super) pdom_cofactors: &'a [&'static PfamObligateCofactor],
     pub(super) has_cytochrome_c_pdom: bool,
+    pub(super) ig_class: super::biology::IgBiologyClass,
 }
 
 pub(super) fn partition_and_merge_chain_motifs(
@@ -631,6 +652,7 @@ pub(super) fn partition_and_merge_chain_motifs(
         pdom_znf_spans: pdom.pdom_znf_spans,
         pdom_cofactors: pdom.pdom_cofactors,
         has_cytochrome_c_pdom: pdom.has_cytochrome_c_pdom,
+        ig_class: pdom.ig_class,
     });
     merge_extra_cofactors(
         &mut motifs.cofactors,
@@ -891,10 +913,73 @@ struct NglycSequonScanEnv<'a> {
     ctx: &'a ContextualMotifContext<'a>,
     loop_sidedness_posteriors: &'a [pvault_core::biophysics::LoopSidednessPosterior],
     structural_model: Option<&'a ChainStructuralModel>,
+    pdom_ig_spans: &'a [ConstructSpan1],
+    ig_class: super::biology::IgBiologyClass,
     tm_spans: &'a [(u16, u16)],
     cargo_c_end_1based: u16,
     sorted_ss_u16: &'a [u16],
     canon_gaps: &'a [pvault_3d::PolymerGapRun],
+}
+
+/// Returns `true` iff `residues` at 0-based `asn_q0` matches the strictly conserved IgG1/2/3/4
+/// Fc CH2 `N297` flanking consensus `E-[EDQ]-Q-[YF]-N-[ST]-T-[YF]-R` (EU `293..=301`).
+#[inline]
+#[must_use]
+fn matches_igg_fc_ch2_n297_consensus(residues: &[Residue], asn_q0: usize) -> bool {
+    if asn_q0 < 4 || asn_q0 + 4 >= residues.len() {
+        return false;
+    }
+    residues[asn_q0 - 4] == Residue::E
+        && matches!(residues[asn_q0 - 3], Residue::E | Residue::D | Residue::Q)
+        && residues[asn_q0 - 2] == Residue::Q
+        && matches!(residues[asn_q0 - 1], Residue::Y | Residue::F)
+        && residues[asn_q0] == Residue::N
+        && matches!(residues[asn_q0 + 1], Residue::S | Residue::T)
+        && residues[asn_q0 + 2] == Residue::T
+        && matches!(residues[asn_q0 + 3], Residue::Y | Residue::F)
+        && residues[asn_q0 + 4] == Residue::R
+}
+
+/// Returns `true` iff `asn_pos_1based` has authoritative Ig / C1-set / Fc corroboration via
+/// `IgBiologyClass`, overlapping `.pdom` Ig/C1-set domain, or canonical 3D CH2 intrachain
+/// disulfide bracketing (`C261–C321`, `50 <= c_j - c_i <= 70` spanning `asn_pos_1based`, `INV-3`).
+fn has_igg_fc_ch2_corroboration(env: &NglycSequonScanEnv<'_>, asn_pos_1based: u16) -> bool {
+    if env.ig_class != super::biology::IgBiologyClass::None {
+        return true;
+    }
+    if env
+        .pdom_ig_spans
+        .iter()
+        .any(|sp| asn_pos_1based >= sp.start_1based() && asn_pos_1based <= sp.end_1based())
+    {
+        return true;
+    }
+    if let Some(surf) = env.structural_model.and_then(|m| m.surface_audit.as_ref()) {
+        let has_ch2_bracket = surf.disulfide_pairs.iter().any(|pair| {
+            let ci = pair.res_i_1based.get();
+            let cj = pair.res_j_1based.get();
+            let sep = cj.saturating_sub(ci);
+            ci < asn_pos_1based && asn_pos_1based < cj && (50..=70).contains(&sep)
+        });
+        if has_ch2_bracket {
+            return true;
+        }
+    }
+    false
+}
+
+fn classify_nglyc_site_role(
+    env: &NglycSequonScanEnv<'_>,
+    asn_q0: usize,
+    asn_pos_1based: u16,
+) -> NglycSiteRole {
+    if matches_igg_fc_ch2_n297_consensus(env.ctx.construct_slice.residues(), asn_q0)
+        && has_igg_fc_ch2_corroboration(env, asn_pos_1based)
+    {
+        NglycSiteRole::ConservedIgGFcCh2N297
+    } else {
+        NglycSiteRole::Standard
+    }
 }
 
 fn evaluate_single_nglyc_sequon(
@@ -974,18 +1059,20 @@ fn evaluate_single_nglyc_sequon(
         p_lumenal,
         cost_profile: DecisionCostProfile::LowCostInfoHint,
     });
+    let role = classify_nglyc_site_role(env, asn_q0, start_1based);
     sites.push(ClassifiedNglycSite {
         span: cand_span,
         tier,
         posterior,
         loop_sidedness_tier,
+        role,
     });
 }
 
 fn scan_classified_nglyc_sites(
     ctx: &ContextualMotifContext<'_>,
     loop_sidedness_posteriors: &[pvault_core::biophysics::LoopSidednessPosterior],
-    structural_model: Option<&ChainStructuralModel>,
+    extras: MotifStructuralExtras<'_>,
 ) -> (Vec<ClassifiedNglycSite>, Vec<StericallyFilteredNglycSite>) {
     let residues = ctx.construct_slice.residues();
     let (mature_s0, mature_e0) =
@@ -1010,7 +1097,9 @@ fn scan_classified_nglyc_sites(
     let env = NglycSequonScanEnv {
         ctx,
         loop_sidedness_posteriors,
-        structural_model,
+        structural_model: extras.structural_model,
+        pdom_ig_spans: extras.pdom_ig_spans,
+        ig_class: extras.ig_class,
         tm_spans: &tm_spans,
         cargo_c_end_1based,
         sorted_ss_u16: &sorted_ss_u16,
@@ -1507,6 +1596,7 @@ pub(crate) struct MotifStructuralExtras<'a> {
     pub(crate) structural_model: Option<&'a ChainStructuralModel>,
     pub(crate) pdom_ig_spans: &'a [ConstructSpan1],
     pub(crate) pdom_znf_spans: &'a [ConstructSpan1],
+    pub(crate) ig_class: super::biology::IgBiologyClass,
 }
 
 #[cfg(test)]
@@ -1571,7 +1661,7 @@ pub(crate) fn partition_chain_motifs_with_posteriors_and_extras(
     let seg_low_complexity_cargo =
         is_extreme_low_complexity_homopolymer(resolve_seg_cargo_slice(ctx));
     let (nglyc_sites, sterically_filtered_nglyc_sites) =
-        scan_classified_nglyc_sites(ctx, loop_sidedness_posteriors, extras.structural_model);
+        scan_classified_nglyc_sites(ctx, loop_sidedness_posteriors, extras);
     let mut ploop_spans: Vec<[u16; 2]> = Vec::new();
     let mut dssp_states: Option<Vec<pvault_core::types::SecondaryStructure>> = None;
 

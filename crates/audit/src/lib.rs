@@ -102,7 +102,6 @@ use pvault_core::biophysics::{
     BuiltInFusionTagHit, ConstructDiagnosticCategory, ConstructDiagnosticSeverity,
     ConstructPreFlightStatus, ExtremeCTagPolicy, MIN_MATURE_CORE_LEN, SignalPeptideOverride,
     detect_builtin_fusion_tag, scan_terminal_engineering_cassettes_with_policy,
-    signal_peptide_cleavage_pos,
 };
 use pvault_core::epistasis::{
     BatchDeletionPolicy, BatchRankingMode, ConstructBatchRankEntry, HMM_PRIOR_II, HMM_PRIOR_IM,
@@ -1086,43 +1085,40 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         }
     }
 
-    fn prepare_single_chain_for_audit(
+    fn resolve_eval_chain_search_cargo_bounds(
         self,
-        chain: &ParsedFastaChain,
-        mode: ChainAuditExecutionMode,
+        eval_chain: &ParsedFastaChain,
         forced_cid: Option<ClusterId>,
         candidate_seqs: Option<&RoaringBitmap>,
-    ) -> anyhow::Result<PreparedChain> {
-        if chain.residues.is_empty() {
-            anyhow::bail!("Query sequence cannot be empty");
-        }
-        if chain.residues.len() > MAX_AUDIT_RESIDUES {
-            anyhow::bail!(
-                "Query length ({}) exceeds maximum ({MAX_AUDIT_RESIDUES})",
-                chain.residues.len()
-            );
-        }
-        if !mode.is_valid_protein() {
-            return Ok(PreparedChain::from_raw(chain.clone(), mode));
-        }
-        let (eval_chain, builtin_fusion) = Self::resolve_builtin_fusion_eval_chain(chain);
+    ) -> (usize, usize, bool) {
         let eval_len = eval_chain.residues.len();
-        let outer_sp = eval_chain
-            .termini
-            .has_intact_n_term()
-            .then(|| signal_peptide_cleavage_pos(eval_chain.as_polypeptide_slice()))
+        let intact_n = eval_chain.termini.has_intact_n_term();
+        let outer_sp = intact_n
+            .then(|| {
+                pvault_core::biophysics::resolve_construct_sp_cleavage_end(
+                    eval_chain.as_polypeptide_slice(),
+                    SignalPeptideOverride::Predicted,
+                )
+            })
             .flatten();
+        let mf_alpha_strip_end = intact_n
+            .then(|| {
+                pvault_core::biophysics::recombinant_mf_alpha_cargo_strip_offset(
+                    &eval_chain.residues,
+                )
+            })
+            .flatten()
+            .unwrap_or(0);
         let has_terminal_epea = eval_chain.residues.ends_with(&EXTREME_CTAG_EPEA);
         let scan_with_epea = scan_terminal_engineering_cassettes_with_policy(
             &eval_chain.residues,
             outer_sp,
             ExtremeCTagPolicy::Detect,
         );
-        // P0-1: Strip BOTH cleavable and sterically blocked (`P1' == Pro`) terminal affinity/protease
-        // cassettes on `search_cargo` while leaving `expressed_chain`, `mature_span`, and
-        // `BLOCKED_PROTEASE_CLEAVAGE_SITE` untouched.
         let search_bounds = scan_with_epea.search_cargo_bounds(&eval_chain.residues);
-        let n_s0 = search_bounds.start.min(eval_len);
+        let n_s0 = search_bounds.start.max(mf_alpha_strip_end).min(eval_len);
+        let blocked_n_scar =
+            search_bounds.blocked_n_p1_prime_scar && search_bounds.start >= mf_alpha_strip_end;
         let c_e0_with_epea = search_bounds.end.min(eval_len).max(n_s0);
         let c_e0 = if has_terminal_epea
             && matches!(
@@ -1153,6 +1149,35 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         } else {
             c_e0_with_epea
         };
+        (n_s0, c_e0, blocked_n_scar)
+    }
+
+    fn prepare_single_chain_for_audit(
+        self,
+        chain: &ParsedFastaChain,
+        mode: ChainAuditExecutionMode,
+        forced_cid: Option<ClusterId>,
+        candidate_seqs: Option<&RoaringBitmap>,
+    ) -> anyhow::Result<PreparedChain> {
+        if chain.residues.is_empty() {
+            anyhow::bail!("Query sequence cannot be empty");
+        }
+        if chain.residues.len() > MAX_AUDIT_RESIDUES {
+            anyhow::bail!(
+                "Query length ({}) exceeds maximum ({MAX_AUDIT_RESIDUES})",
+                chain.residues.len()
+            );
+        }
+        if !mode.is_valid_protein() {
+            return Ok(PreparedChain::from_raw(chain.clone(), mode));
+        }
+        let (eval_chain, builtin_fusion) = Self::resolve_builtin_fusion_eval_chain(chain);
+        let eval_len = eval_chain.residues.len();
+        // P0-1: Strip BOTH cleavable and sterically blocked (`P1' == Pro`) terminal affinity/protease
+        // cassettes (plus recombinant non-native yeast MFα prepro leaders) on `search_cargo` while
+        // leaving `expressed_chain`, `mature_span`, and `BLOCKED_PROTEASE_CLEAVAGE_SITE` untouched.
+        let (n_s0, c_e0, blocked_n_scar) =
+            self.resolve_eval_chain_search_cargo_bounds(&eval_chain, forced_cid, candidate_seqs);
         let can_strip =
             (n_s0 > 0 || c_e0 < eval_len) && c_e0.saturating_sub(n_s0) >= MIN_MATURE_CORE_LEN;
         let (cargo_residues, cargo_offset_in_eval, cassette_strip_kind, blocked_n_p1_prime_scar) =
@@ -1161,7 +1186,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     eval_chain.residues[n_s0..c_e0].to_vec(),
                     u16::try_from(n_s0).unwrap_or(u16::MAX),
                     CassetteStripKind::from_flags(n_s0 > 0, c_e0 < eval_len),
-                    search_bounds.blocked_n_p1_prime_scar,
+                    blocked_n_scar,
                 )
             } else {
                 (

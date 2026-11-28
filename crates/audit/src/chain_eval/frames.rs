@@ -21,7 +21,7 @@ use pvault_core::biophysics::{
     MIN_MATURE_CORE_LEN, ProteaseCutHit, SignalPeptideOverride, SignalPeptideProvenance,
     SolubleCoreCropDto, TopologySpanDto, TopologySpanKind, detect_builtin_fusion_tag,
     peel_chained_n_terminal_protease, resolve_signal_peptide_residues,
-    scan_terminal_engineering_cassettes_with_policy, signal_peptide_cleavage_pos,
+    scan_terminal_engineering_cassettes_with_policy,
 };
 use pvault_core::types::{
     CentroidCol, CentroidCol0, ClusterId, Construct, ConstructPos1, ConstructSpan1, FrameMaskRef,
@@ -419,13 +419,18 @@ pub(crate) fn normalize_sequence_for_batch_seeding(residues: &[Residue]) -> &[Re
             sub = &residues[s0..e0];
         }
     }
-    let outer_sp = signal_peptide_cleavage_pos(PolypeptideSlice::full_length(sub));
+    let outer_sp = pvault_core::biophysics::resolve_construct_sp_cleavage_end(
+        PolypeptideSlice::full_length(sub),
+        SignalPeptideOverride::Predicted,
+    );
+    let mf_alpha_strip_end =
+        pvault_core::biophysics::recombinant_mf_alpha_cargo_strip_offset(sub).unwrap_or(0);
     let scan = scan_terminal_engineering_cassettes_with_policy(
         sub,
         outer_sp,
         ExtremeCTagPolicy::SuppressExactWildType,
     );
-    let s0 = scan.n_synthetic_end.min(sub.len());
+    let s0 = scan.n_synthetic_end.max(mf_alpha_strip_end).min(sub.len());
     let e0 = scan.c_synthetic_start.min(sub.len()).max(s0);
     if e0.saturating_sub(s0) >= MIN_MATURE_CORE_LEN {
         &sub[s0..e0]
