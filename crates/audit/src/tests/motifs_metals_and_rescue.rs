@@ -649,7 +649,7 @@ fn wave5_colysis_ph_demotes_chain_isoelectric_crash_with_typed_cross_ref() {
     let (_tmp, svc, _) = build_polymorphic_audit_test_service();
     let fasta_ph = concat!(
         ">acidic_subunit\nMDDDDDDDDEEEEEEEEACFGILMNPQSTVWY\n",
-        ">neutral_pi_subunit\nMKKKKRRRRDDDDEEEEHHHHACFGILMNPQSTVW\n"
+        ">neutral_pi_subunit\nMKKKKRRRRDDDDEEEEHHHHHHCFGILMNPQSTVW\n"
     );
     let rep_ph = svc
         .audit_construct(&ConstructAuditQuery::new(fasta_ph))
@@ -995,8 +995,8 @@ fn build_test_multimer_cytosolic_diags(
 
 #[test]
 fn wave5_monomer_and_multimer_1d_ph74_crash_parity_and_retired_pi3d_code() {
-    // Chain 0: 4 K + 4 D + 3 H (interleaved to avoid DDDDK enterokinase cleavage) -> 1D Bjellqvist pI ~ 7.04 right inside 7.40 ± 0.50 (in_precipitation_zone = true).
-    let fasta = ">sub_1d_crash\nMDKDKDKDKHHHAAGGSSAAGGSSAAGGSSAA\n>sub_acidic\nMDDDDDDDDEEEEEEEEACFGILMNPQSTVWY\n";
+    // Chain 0: 4 K + 4 D + 11 H (interleaved to avoid DDDDK enterokinase cleavage) -> 1D BjellqvistPi-v2 pI ~ 7.20 right inside 7.40 ± 0.50 (in_precipitation_zone = true).
+    let fasta = ">sub_1d_crash\nMDKDKDKDKHHHHHHHHHHHGGSSAAGGSSAA\n>sub_acidic\nMDDDDDDDDEEEEEEEEACFGILMNPQSTVWY\n";
     let (_tmp, svc, _) = build_polymorphic_audit_test_service();
     let rep = svc
         .audit_construct(&ConstructAuditQuery::new(fasta).with_include_curves(true))

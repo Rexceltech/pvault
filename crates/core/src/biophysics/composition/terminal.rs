@@ -1,16 +1,16 @@
 //! N- and C-terminal polypeptide sub-window biophysics and 64-bit associative SWAR LUT kernels.
 
 use super::super::{
-    KYTE_DOOLITTLE_TENTHS_32, Q74_ARG, Q74_ASP, Q74_C_TERM, Q74_CYS, Q74_GLU, Q74_HIS, Q74_LYS,
-    Q74_N_TERM, Q74_SEC, Q74_SIDECHAIN_32, Q74_TYR, Residue,
+    KYTE_DOOLITTLE_TENTHS_32, Q74_ARG, Q74_ASP, Q74_CYS, Q74_GLU, Q74_HIS, Q74_LYS, Q74_SEC,
+    Q74_SIDECHAIN_32, Q74_TYR, Residue, q74_c_term, q74_n_term,
 };
-use crate::packed::packed_5bit_byte_len;
+use crate::packed::{packed_5bit_byte_len, unpack_5bit_residue_at};
 use crate::types::SequenceTermini;
 use serde::{Deserialize, Serialize};
 
-/// Returns the Henderson-Hasselbalch partial electrostatic charge of `res` at physiological
-/// $\text{pH } 7.4$ (`[-1.9994, +1.5573]`), including optional N-terminal (`+0.5573`) and
-/// C-terminal (`-0.9999`) backbone group contributions and Selenocysteine (`U`, `pKa = 5.20`).
+/// Returns the `ExPASy` Bjellqvist (1993, 1994) Henderson-Hasselbalch partial electrostatic charge
+/// of `res` at physiological $\text{pH } 7.4$, including residue-specific N-terminal and
+/// C-terminal backbone group contributions and Selenocysteine (`U`, `pKa = 5.20`).
 #[inline]
 #[must_use]
 pub const fn residue_charge_ph74(res: Residue, is_n_term: bool, is_c_term: bool) -> f32 {
@@ -25,8 +25,16 @@ pub const fn residue_charge_ph74(res: Residue, is_n_term: bool, is_c_term: bool)
         Residue::Y => Q74_TYR,
         _ => 0.0,
     };
-    let n_q = if is_n_term { Q74_N_TERM } else { 0.0 };
-    let c_q = if is_c_term { Q74_C_TERM } else { 0.0 };
+    let n_q = if is_n_term {
+        q74_n_term(Some(res))
+    } else {
+        0.0
+    };
+    let c_q = if is_c_term {
+        q74_c_term(Some(res))
+    } else {
+        0.0
+    };
     sc + n_q + c_q
 }
 
@@ -128,7 +136,21 @@ pub fn eval_terminal_biophysics_packed(
         TerminusKind::CTerm => seq_len - w_len,
     };
     let acc = accum_terminal_window_packed(packed_seq, rel_start, w_len);
-    finalize_terminal_metrics(acc, w_len, rel_start, seq_len, termini)
+    let n_term_res = (rel_start == 0 && termini.has_intact_n_term())
+        .then(|| unpack_5bit_residue_at(packed_seq, 0))
+        .flatten();
+    let c_term_res = (rel_start + w_len == seq_len && termini.has_intact_c_term())
+        .then(|| unpack_5bit_residue_at(packed_seq, seq_len - 1))
+        .flatten();
+    finalize_terminal_metrics(TerminalFinalizeInput {
+        acc,
+        w_len,
+        rel_start,
+        slice_len: seq_len,
+        termini,
+        n_term_res,
+        c_term_res,
+    })
 }
 
 const TERMINAL_Q74_SCALE: f64 = 8_388_608.0; // 2^23
@@ -340,20 +362,27 @@ fn accum_terminal_window_packed(packed_seq: &[u8], abs_start: usize, w_len: usiz
     accum_terminal_window_general(packed_seq, byte_idx, bit_shift, w_len)
 }
 
-#[inline]
-fn finalize_terminal_metrics(
+#[derive(Copy, Clone, Debug)]
+struct TerminalFinalizeInput {
     acc: u64,
     w_len: usize,
     rel_start: usize,
     slice_len: usize,
     termini: SequenceTermini,
-) -> TerminalBiophysMetrics {
-    let term_charge = (if rel_start == 0 && termini.has_intact_n_term() {
-        f64::from(Q74_N_TERM)
+    n_term_res: Option<Residue>,
+    c_term_res: Option<Residue>,
+}
+
+#[inline]
+fn finalize_terminal_metrics(input: TerminalFinalizeInput) -> TerminalBiophysMetrics {
+    let term_charge = (if input.rel_start == 0 && input.termini.has_intact_n_term() {
+        f64::from(q74_n_term(input.n_term_res))
     } else {
         0.0
-    }) + (if rel_start + w_len == slice_len && termini.has_intact_c_term() {
-        f64::from(Q74_C_TERM)
+    }) + (if input.rel_start + input.w_len == input.slice_len
+        && input.termini.has_intact_c_term()
+    {
+        f64::from(q74_c_term(input.c_term_res))
     } else {
         0.0
     });
@@ -364,13 +393,13 @@ fn finalize_terminal_metrics(
         reason = "w_len <= 255 (from window_len: u8), so canon_count <= 255 fits in bits 48..56, kd_biased_sum <= 255 * 90 = 22_950 fits in bits 32..48 (u16/u32), q_biased_sum <= 255 * 16_777_084 = 4_278_156_420 < u32::MAX (bits 0..32), and bounded GRAVY/charge fit finite f32"
     )]
     let (gravy, net_charge_ph74) = {
-        let canon_count = (acc >> 48) as u8;
-        let kd_biased_sum = ((acc >> 32) & 0xFFFF) as u32;
+        let canon_count = (input.acc >> 48) as u8;
+        let kd_biased_sum = ((input.acc >> 32) & 0xFFFF) as u32;
         let (inv_denom, offset) = TERMINAL_GRAVY_AFFINE_F64_256[usize::from(canon_count)];
         let gravy = f64::from(kd_biased_sum).mul_add(inv_denom, offset) as f32;
-        let q_biased_sum = (acc & 0xFFFF_FFFF) as u32;
+        let q_biased_sum = (input.acc & 0xFFFF_FFFF) as u32;
         let sidechain_charge =
-            f64::from(q_biased_sum) * (1.0 / TERMINAL_Q74_SCALE) - (w_len as f64);
+            f64::from(q_biased_sum) * (1.0 / TERMINAL_Q74_SCALE) - (input.w_len as f64);
         let net_charge_ph74 = (term_charge + sidechain_charge) as f32;
         (gravy, net_charge_ph74)
     };
@@ -383,8 +412,8 @@ fn finalize_terminal_metrics(
 
 /// Evaluates exact Kyte-Doolittle `gravy` and physiological `net_charge_ph74` ($\text{pH } 7.4$)
 /// over the N- or C-terminal sub-window of a 5-bit packed sub-chain slice (`sub`) using
-/// bit-shifted 8-residue SWAR unpacking (`INV-SWAR-TERMINAL-BIOPHYS-2`), gating `Q74_N_TERM` /
-/// `Q74_C_TERM` on `termini`.
+/// bit-shifted 8-residue SWAR unpacking (`INV-SWAR-TERMINAL-BIOPHYS-2`), gating residue-specific
+/// Bjellqvist N/C-terminal charges on `termini`.
 #[inline]
 #[must_use]
 pub fn eval_terminal_biophysics_subwindow(
@@ -407,12 +436,27 @@ pub fn eval_terminal_biophysics_subwindow(
     };
     let abs_start = sub.start_0based + rel_start;
     let acc = accum_terminal_window_packed(sub.packed_seq, abs_start, w_len);
-    finalize_terminal_metrics(acc, w_len, rel_start, sub.slice_len, termini)
+    let n_term_res = (rel_start == 0 && termini.has_intact_n_term())
+        .then(|| unpack_5bit_residue_at(sub.packed_seq, sub.start_0based))
+        .flatten();
+    let c_term_res = (rel_start + w_len == sub.slice_len && termini.has_intact_c_term())
+        .then(|| unpack_5bit_residue_at(sub.packed_seq, sub.start_0based + sub.slice_len - 1))
+        .flatten();
+    finalize_terminal_metrics(TerminalFinalizeInput {
+        acc,
+        w_len,
+        rel_start,
+        slice_len: sub.slice_len,
+        termini,
+        n_term_res,
+        c_term_res,
+    })
 }
 
 /// Evaluates exact Kyte-Doolittle `gravy` and physiological `net_charge_ph74` ($\text{pH } 7.4$)
 /// over the N-terminal (`0..W`) or C-terminal (`(L - W)..L`) sub-window of an unpacked `Residue`
-/// slice (`INV-SWAR-TERMINAL-BIOPHYS-2`), gating `Q74_N_TERM` / `Q74_C_TERM` on `termini`.
+/// slice (`INV-SWAR-TERMINAL-BIOPHYS-2`), gating residue-specific Bjellqvist N/C-terminal charges
+/// on `termini`.
 #[inline]
 #[must_use]
 pub fn eval_terminal_biophysics_residues(
@@ -434,5 +478,13 @@ pub fn eval_terminal_biophysics_residues(
     for &r in &residues[rel_start..rel_start + w_len] {
         acc += TERMINAL_BIOPHYS_LUT_32[r.as_usize() & 0x1F];
     }
-    finalize_terminal_metrics(acc, w_len, rel_start, seq_len, termini)
+    finalize_terminal_metrics(TerminalFinalizeInput {
+        acc,
+        w_len,
+        rel_start,
+        slice_len: seq_len,
+        termini,
+        n_term_res: residues.first().copied(),
+        c_term_res: residues.last().copied(),
+    })
 }

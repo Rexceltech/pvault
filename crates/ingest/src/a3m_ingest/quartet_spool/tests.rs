@@ -794,8 +794,8 @@ fn assert_gpx1_vault_restored(
         "{label}: expected GPX1 mw_da ≈ 22088.17, got {mw_da}"
     );
     assert!(
-        (charge - (-2.49)).abs() < 0.05,
-        "{label}: expected GPX1 net_charge_ph74 ≈ -2.49, got {charge}"
+        (charge - (-2.77)).abs() < 0.05,
+        "{label}: expected GPX1 BjellqvistPi-v2 (Met1) net_charge_ph74 ≈ -2.77, got {charge}"
     );
     let expected_biophys = pvault_core::types::RawSeqBiophys::from_polypeptide(
         pvault_core::types::PolypeptideSlice::full_length(&seq),

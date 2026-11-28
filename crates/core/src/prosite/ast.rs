@@ -263,7 +263,10 @@ impl BranchElectrostaticBounds {
         counts[Residue::H.as_usize()] = u16::from(self.min_charge_base[6]);
         counts[Residue::K.as_usize()] = u16::from(self.min_charge_base[7]);
         counts[Residue::R.as_usize()] = u16::from(self.min_charge_base[8]);
-        let comp = AaComposition::from_raw_parts_with_sec(counts, sec_count, 0);
+        // Attach conservative minimum-charge termini (Thr N-term pKa=6.82, Default C-term pKa=3.55)
+        // so `Q_lo(pH) <= Q(s; pH)` pointwise across all pH in [0, 14] (`INV-MOTIF-BIOPHYS-TWO-SIDED-SOUNDNESS-3`).
+        let comp = AaComposition::from_raw_parts_with_sec(counts, sec_count, 0)
+            .with_termini(Some(Residue::T), None);
         let tot = u32::from(max_len);
         Some((
             quantize_net_charge_ph74_i8(&comp, tot),

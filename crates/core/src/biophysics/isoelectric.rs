@@ -1,22 +1,25 @@
 //! Isoelectric point (`pI`) Henderson-Hasselbalch cut-points and `RawSeqBiophys` quantization.
 
 use super::{
-    AaComposition, BIOPHYS_ZONE_U8_COLUMN_COUNT, HESSA_CORE_EXTRA_MCAL, HESSA_LEN_CORR_FLOOR_MCAL,
-    HESSA_MIN_DG_FLOOR_MCAL, HESSA_SHIFTED_FLOOR_32, HESSA_SHIFTED_FLOOR_OFFSET_MIN_MCAL,
-    HESSA_TM_INIT_THRESHOLD_MCAL, HessaTmGate, KYTE_DOOLITTLE_TENTHS_32, LazyLock, PKA_ARG,
-    PKA_ASP, PKA_C_TERM, PKA_CYS, PKA_GLU, PKA_HIS, PKA_LYS, PKA_N_TERM, PKA_SEC, PKA_TYR,
-    RawSeqBiophys, RawSeqEntry, Residue, TERMINAL_WATER_MASS_DA, max_hydropathy_window_19,
+    AaComposition, BIOPHYS_ZONE_U8_COLUMN_COUNT, C_TERM_PKA_COUNT, HESSA_CORE_EXTRA_MCAL,
+    HESSA_LEN_CORR_FLOOR_MCAL, HESSA_MIN_DG_FLOOR_MCAL, HESSA_SHIFTED_FLOOR_32,
+    HESSA_SHIFTED_FLOOR_OFFSET_MIN_MCAL, HESSA_TM_INIT_THRESHOLD_MCAL, HessaTmGate,
+    KYTE_DOOLITTLE_TENTHS_32, LazyLock, N_TERM_PKA_COUNT, PKA_ARG, PKA_ASP, PKA_C_TERM_LUT,
+    PKA_CYS, PKA_GLU, PKA_HIS, PKA_LYS, PKA_N_TERM_LUT, PKA_SEC, PKA_TYR, RawSeqBiophys,
+    RawSeqEntry, Residue, TERMINAL_WATER_MASS_DA, c_term_pka_slot, max_hydropathy_window_19,
+    n_term_pka_slot,
 };
 use crate::types::ClusterBiophysZone;
 
-/// Precomputed Henderson-Hasselbalch cut-point evaluator at a fixed `pH = 14 * k / 4096`.
+/// Precomputed Henderson-Hasselbalch cut-point evaluator at a fixed `pH = 14 * k / 4096`
+/// supporting `ExPASy` Bjellqvist (1993, 1994) 9-class N-terminal and 3-class C-terminal `pKa`
+/// (`112 B` per cut-point, `255 * 112 B = 28.56 KiB` L1d-resident `PI_QUANT_CUTPOINTS`).
 ///
 /// Evaluates `comp.net_charge_at_ph(ph) > 0.0` in $O(1)$ without transcendental `powf` calls:
 /// uses a fast 8-term FMA linear form when `|q_approx| > tol`, and falls back to the exact
 /// precomputed IEEE-754 division expression when `|q_approx| <= tol` for 100% bit-exact boundary parity.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct PiCutPoint {
-    pub(super) w_term: f32,
     pub(super) w_k: f32,
     pub(super) w_r: f32,
     pub(super) w_h: f32,
@@ -25,8 +28,8 @@ pub struct PiCutPoint {
     pub(super) w_u: f32,
     pub(super) w_c: f32,
     pub(super) w_y: f32,
-    pub(super) p_n_term: f32,
-    pub(super) q_c_term: f32,
+    pub(super) p_n_term: [f32; N_TERM_PKA_COUNT],
+    pub(super) q_c_term: [f32; C_TERM_PKA_COUNT],
     pub(super) d_k: f32,
     pub(super) d_r: f32,
     pub(super) d_h: f32,
@@ -37,11 +40,15 @@ pub struct PiCutPoint {
     pub(super) d_y: f32,
 }
 
+const _: () = assert!(core::mem::size_of::<PiCutPoint>() == 112);
+
 impl PiCutPoint {
     #[must_use]
     pub fn at_ph(ph: f32) -> Self {
-        let p_n_term = 1.0 / (1.0 + 10.0_f32.powf(ph - PKA_N_TERM));
-        let q_c_term = 1.0 / (1.0 + 10.0_f32.powf(PKA_C_TERM - ph));
+        let p_n_term =
+            core::array::from_fn(|i| 1.0 / (1.0 + 10.0_f32.powf(ph - PKA_N_TERM_LUT[i])));
+        let q_c_term =
+            core::array::from_fn(|j| 1.0 / (1.0 + 10.0_f32.powf(PKA_C_TERM_LUT[j] - ph)));
         let d_k = 1.0 + 10.0_f32.powf(ph - PKA_LYS);
         let d_r = 1.0 + 10.0_f32.powf(ph - PKA_ARG);
         let d_h = 1.0 + 10.0_f32.powf(ph - PKA_HIS);
@@ -51,7 +58,6 @@ impl PiCutPoint {
         let d_c = 1.0 + 10.0_f32.powf(PKA_CYS - ph);
         let d_y = 1.0 + 10.0_f32.powf(PKA_TYR - ph);
         Self {
-            w_term: p_n_term - q_c_term,
             w_k: 1.0 / d_k,
             w_r: 1.0 / d_r,
             w_h: 1.0 / d_h,
@@ -77,28 +83,28 @@ impl PiCutPoint {
     #[inline]
     #[must_use]
     pub fn is_net_charge_positive(&self, comp: &AaComposition) -> bool {
-        self.is_net_charge_positive_counts(&IonizableCountsF32::from_composition(comp))
+        self.is_net_charge_positive_counts(IonizableCountsF32::from_composition(comp))
     }
 
     #[inline]
-    pub(super) fn is_net_charge_positive_counts(&self, ion: &IonizableCountsF32) -> bool {
-        let q_approx = self.w_term
-            + ion.n_k * self.w_k
-            + ion.n_r * self.w_r
-            + ion.n_h * self.w_h
-            + ion.n_d * self.w_d
-            + ion.n_e * self.w_e
-            + ion.n_u * self.w_u
-            + ion.n_c * self.w_c
-            + ion.n_y * self.w_y;
+    pub(super) fn is_net_charge_positive_counts(&self, ion: IonizableCountsF32) -> bool {
+        let p_n = self.p_n_term[usize::from(ion.n_slot.min(8))];
+        let q_c = self.q_c_term[usize::from(ion.c_slot.min(2))];
+        // Pairwise reduction breaks the 8-deep serial FP dependency chain so dual FMA ports overlap;
+        // any result within `[-tol, +tol]` falls through to the exact IEEE-754 division path below.
+        let s0 = (p_n - q_c) + ion.n_k * self.w_k;
+        let s1 = ion.n_r * self.w_r + ion.n_h * self.w_h;
+        let s2 = ion.n_d * self.w_d + ion.n_e * self.w_e;
+        let s3 = ion.n_u * self.w_u + ion.n_c * self.w_c;
+        let q_approx = ((s0 + s1) + (s2 + s3)) + ion.n_y * self.w_y;
         if q_approx > ion.tol {
             return true;
         }
         if q_approx < -ion.tol {
             return false;
         }
-        let pos = self.p_n_term + ion.n_k / self.d_k + ion.n_r / self.d_r + ion.n_h / self.d_h;
-        let neg = self.q_c_term
+        let pos = p_n + ion.n_k / self.d_k + ion.n_r / self.d_r + ion.n_h / self.d_h;
+        let neg = q_c
             + ion.n_d / self.d_d
             + ion.n_e / self.d_e
             + ion.n_u / self.d_u
@@ -108,10 +114,12 @@ impl PiCutPoint {
     }
 }
 
-/// Pre-converted `f32` ionizable residue counts and numerical tolerance hoisted out of the
-/// 8-step `PI_QUANT_CUTPOINTS` binary search.
+/// Pre-converted `f32` ionizable residue counts, hoisted terminal `pKa` slots, and
+/// numerical tolerance hoisted out of `LinearPiPredicate` and `PI_QUANT_CUTPOINTS` scans.
 #[derive(Copy, Clone, Debug)]
 pub(super) struct IonizableCountsF32 {
+    pub(super) n_slot: u8,
+    pub(super) c_slot: u8,
     pub(super) n_k: f32,
     pub(super) n_r: f32,
     pub(super) n_h: f32,
@@ -126,6 +134,14 @@ pub(super) struct IonizableCountsF32 {
 impl IonizableCountsF32 {
     #[inline]
     pub(super) fn from_composition(comp: &AaComposition) -> Self {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "n_term_pka_slot returns 0..=8 and c_term_pka_slot returns 0..=2, both fit in u8"
+        )]
+        let (n_slot, c_slot) = (
+            n_term_pka_slot(comp.n_term) as u8,
+            c_term_pka_slot(comp.c_term) as u8,
+        );
         let n_k = f32::from(comp.counts[Residue::K.as_usize()]);
         let n_r = f32::from(comp.counts[Residue::R.as_usize()]);
         let n_h = f32::from(comp.counts[Residue::H.as_usize()]);
@@ -137,6 +153,8 @@ impl IonizableCountsF32 {
         let n_ion = n_k + n_r + n_h + n_d + n_e + n_u + n_c + n_y;
         let tol = 1e-4_f32.max(n_ion * 1e-5);
         Self {
+            n_slot,
+            c_slot,
             n_k,
             n_r,
             n_h,
@@ -161,14 +179,14 @@ pub(super) struct PiBinInterval {
 
 impl PiBinInterval {
     #[inline]
-    pub(super) fn matches_non_empty(&self, comp: &AaComposition) -> bool {
+    pub(super) fn matches_non_empty_counts(&self, ion: IonizableCountsF32) -> bool {
         if let Some(ref lo) = self.lower_cut
-            && !lo.is_net_charge_positive(comp)
+            && !lo.is_net_charge_positive_counts(ion)
         {
             return false;
         }
         if let Some(ref hi) = self.upper_cut
-            && hi.is_net_charge_positive(comp)
+            && hi.is_net_charge_positive_counts(ion)
         {
             return false;
         }
@@ -263,7 +281,13 @@ impl LinearPiPredicate {
         if self.all_non_empty_match {
             return true;
         }
-        self.intervals.iter().any(|iv| iv.matches_non_empty(comp))
+        let ion = IonizableCountsF32::from_composition(comp);
+        for iv in &self.intervals {
+            if iv.matches_non_empty_counts(ion) {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -294,7 +318,7 @@ pub fn quantize_pi_q_with_total(comp: &AaComposition, total_len: u32) -> u8 {
     let mut hi = 255usize;
     while lo < hi {
         let mid = usize::midpoint(lo, hi);
-        if cutpoints[mid].is_net_charge_positive_counts(&ion) {
+        if cutpoints[mid].is_net_charge_positive_counts(ion) {
             lo = mid + 1;
         } else {
             hi = mid;
@@ -367,6 +391,8 @@ fn scan_composition_short_le19(residues: &[Residue]) -> CompositionHydroScan {
             sec_count,
             pyl_count,
             non_canonical,
+            n_term: residues.first().copied(),
+            c_term: residues.last().copied(),
         },
         canon_len,
         max_hydro_19,
@@ -445,19 +471,19 @@ pub(super) fn scan_composition_hydro_and_tm_gate(residues: &[Residue]) -> Compos
             min_shifted_diff = diff;
         }
     }
-    let sec_count = bins[Residue::U.as_usize()];
-    let pyl_count = bins[Residue::O.as_usize()];
-    let non_canonical = bins[20] + bins[21] + bins[22] + bins[25];
+    let comp = AaComposition::from_bins_with_termini(
+        &bins,
+        residues.first().copied(),
+        residues.last().copied(),
+    );
     #[expect(
         clippy::cast_possible_truncation,
         reason = "residues.len() < u16::MAX fits in u32"
     )]
     let canon_len = (residues.len() as u32)
-        - u32::from(sec_count)
-        - u32::from(pyl_count)
-        - u32::from(non_canonical);
-    let mut counts = [0u16; 20];
-    counts.copy_from_slice(&bins[..20]);
+        - u32::from(comp.sec_count)
+        - u32::from(comp.pyl_count)
+        - u32::from(comp.non_canonical);
     #[expect(
         clippy::cast_precision_loss,
         reason = "max_sum_19 in [-855, 855] is exact in f32"
@@ -470,12 +496,7 @@ pub(super) fn scan_composition_hydro_and_tm_gate(residues: &[Residue]) -> Compos
             HessaTmGate::ProvenAbsent
         };
     CompositionHydroScan {
-        comp: AaComposition {
-            counts,
-            sec_count,
-            pyl_count,
-            non_canonical,
-        },
+        comp,
         canon_len,
         max_hydro_19,
         tm_gate,

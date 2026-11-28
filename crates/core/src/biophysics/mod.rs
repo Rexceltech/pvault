@@ -1,7 +1,8 @@
 //! Zero-Allocation 1D Protein Biophysical Property Algebra (`pvault_core::biophysics`).
 //!
-//! Computes exact sequence-level biophysical metrics directly from a 42-byte stack-allocated
-//! [`AaComposition`] (`[u16; 20]` canonical amino acid counts + `u16` non-canonical count):
+//! Computes exact sequence-level biophysical metrics directly from a 48-byte stack-allocated
+//! [`AaComposition`] (`[u16; 20]` canonical amino acid counts + `U`/`O`/non-canonical counts +
+//! 1-byte niche `n_term`/`c_term` terminal residues for `ExPASy` Bjellqvist 1993/1994 titration):
 //! - Isoelectric point (`pI`) via 12-step Henderson-Hasselbalch bisection ($\pm 0.0017\,\text{pH}$)
 //! - Net electrostatic charge at physiological $\text{pH } 7.4$ (precomputed partial-charge dot product)
 //! - Kyte-Doolittle (1982) Grand Average of Hydropathy (`GRAVY`)
@@ -398,10 +399,93 @@ static C_LOG2_C_LUT: LazyLock<[f32; C_LOG2_C_LUT_LEN]> = LazyLock::new(|| {
     })
 });
 
-// ExPASy ProtParam / Bjellqvist et al. (1993) pKa constants + Huber & Criddle (1967) Selenocysteine pKa = 5.20:
-// N-term = 7.50, C-term = 3.55, Asp = 4.05, Glu = 4.45, Sec(U) = 5.20, His = 5.98, Cys = 9.00, Tyr = 10.00, Lys = 10.00, Arg = 12.00
-pub(super) const PKA_N_TERM: f32 = 7.50;
-pub(super) const PKA_C_TERM: f32 = 3.55;
+// ExPASy ProtParam / Bjellqvist et al. (1993, 1994) residue-specific terminal & sidechain pKa constants
+// + Huber & Criddle (1967) Selenocysteine pKa = 5.20 (`BjellqvistPi-v2`):
+// N-term: Default = 7.50, Met = 7.00, Gly = 7.50, Ala = 7.59, Ser = 6.93, Thr = 6.82, Pro = 8.36, Val = 7.44, Glu = 7.70
+// C-term: Default = 3.55, Asp = 4.55, Glu = 4.75
+// Sidechains: Asp = 4.05, Glu = 4.45, Sec(U) = 5.20, His = 5.98, Cys = 9.00, Tyr = 10.00, Lys = 10.00, Arg = 12.00
+pub(super) const N_TERM_PKA_COUNT: usize = 9;
+pub(super) const C_TERM_PKA_COUNT: usize = 3;
+
+pub(super) const PKA_N_TERM_DEFAULT: f32 = 7.50;
+pub(super) const PKA_C_TERM_DEFAULT: f32 = 3.55;
+
+/// Bjellqvist (1993, 1994) / `ExPASy` `ProtParam` N-terminal `pKa` table indexed by [`n_term_pka_slot`]:
+/// `[Default (7.50), Met (7.00), Gly (7.50), Ala (7.59), Ser (6.93), Thr (6.82), Pro (8.36), Val (7.44), Glu (7.70)]`.
+pub(super) const PKA_N_TERM_LUT: [f32; N_TERM_PKA_COUNT] = [
+    PKA_N_TERM_DEFAULT, // 0: Default
+    7.00,               // 1: Met
+    7.50,               // 2: Gly
+    7.59,               // 3: Ala
+    6.93,               // 4: Ser
+    6.82,               // 5: Thr (global minimum N-term pKa)
+    8.36,               // 6: Pro (global maximum N-term pKa)
+    7.44,               // 7: Val
+    7.70,               // 8: Glu
+];
+
+/// Exact `f64` Bjellqvist (1993, 1994) N-terminal `pKa` table indexed by [`n_term_pka_slot`].
+pub(super) const PKA_N_TERM_F64_LUT: [f64; N_TERM_PKA_COUNT] =
+    [7.50, 7.00, 7.50, 7.59, 6.93, 6.82, 8.36, 7.44, 7.70];
+
+/// Bjellqvist (1993, 1994) / `ExPASy` `ProtParam` C-terminal `pKa` table indexed by [`c_term_pka_slot`]:
+/// `[Default (3.55), Asp (4.55), Glu (4.75)]`.
+pub(super) const PKA_C_TERM_LUT: [f32; C_TERM_PKA_COUNT] = [
+    PKA_C_TERM_DEFAULT, // 0: Default (global minimum C-term pKa, most negative charge)
+    4.55,               // 1: Asp
+    4.75,               // 2: Glu (global maximum C-term pKa, least negative charge)
+];
+
+/// Exact `f64` Bjellqvist (1993, 1994) C-terminal `pKa` table indexed by [`c_term_pka_slot`].
+pub(super) const PKA_C_TERM_F64_LUT: [f64; C_TERM_PKA_COUNT] = [3.55, 4.55, 4.75];
+
+/// Maps an optional N-terminal residue to its closed `0..9` Bjellqvist (1993, 1994) N-term `pKa` slot.
+///
+/// Using an explicit `match` lets LLVM statically prove `slot <= 8` at every `p_n_term[slot]`
+/// index site, eliminating runtime bounds-check branches in `PiCutPoint::is_net_charge_positive_counts`.
+#[inline]
+#[must_use]
+pub(super) const fn n_term_pka_slot(res: Option<Residue>) -> usize {
+    match res {
+        Some(Residue::M) => 1,
+        Some(Residue::G) => 2,
+        Some(Residue::A) => 3,
+        Some(Residue::S) => 4,
+        Some(Residue::T) => 5,
+        Some(Residue::P) => 6,
+        Some(Residue::V) => 7,
+        Some(Residue::E) => 8,
+        _ => 0,
+    }
+}
+
+/// Maps an optional C-terminal residue to its closed `0..3` Bjellqvist (1993, 1994) C-term `pKa` slot.
+#[inline]
+#[must_use]
+pub(super) const fn c_term_pka_slot(res: Option<Residue>) -> usize {
+    match res {
+        Some(Residue::D) => 1,
+        Some(Residue::E) => 2,
+        _ => 0,
+    }
+}
+
+/// Returns the Bjellqvist (1993, 1994) / `ExPASy` `ProtParam` N-terminal `pKa` for `res`
+/// (`7.50` default for unspecified/other/ambiguous residues).
+#[inline]
+#[must_use]
+pub const fn pka_n_term(res: Option<Residue>) -> f32 {
+    PKA_N_TERM_LUT[n_term_pka_slot(res)]
+}
+
+/// Returns the Bjellqvist (1993, 1994) / `ExPASy` `ProtParam` C-terminal `pKa` for `res`
+/// (`3.55` default for unspecified/other/ambiguous residues).
+#[inline]
+#[must_use]
+pub const fn pka_c_term(res: Option<Residue>) -> f32 {
+    PKA_C_TERM_LUT[c_term_pka_slot(res)]
+}
+
 pub(super) const PKA_ASP: f32 = 4.05;
 pub(super) const PKA_GLU: f32 = 4.45;
 pub(super) const PKA_SEC: f32 = 5.20;
@@ -414,8 +498,51 @@ pub(super) const PKA_ARG: f32 = 12.00;
 // Precomputed Henderson-Hasselbalch partial charges at physiological pH 7.4 (exact f64 -> f32):
 // Positive group: +1 / (1 + 10^(7.4 - pKa))
 // Negative group: -1 / (1 + 10^(pKa - 7.4))
-pub const Q74_N_TERM: f32 = 0.557_311_65; // 1 / (1 + 10^(7.4 - 7.50))
-pub const Q74_C_TERM: f32 = -0.999_858_74; // -1 / (1 + 10^(3.55 - 7.4))
+pub(super) const Q74_N_TERM_LUT: [f32; N_TERM_PKA_COUNT] = [
+    0.557_311_65, // 0: Default (pKa 7.50)
+    0.284_747_24, // 1: Met     (pKa 7.00)
+    0.557_311_65, // 2: Gly     (pKa 7.50)
+    0.607_661_07, // 3: Ala     (pKa 7.59)
+    0.253_087_07, // 4: Ser     (pKa 6.93)
+    0.208_251_16, // 5: Thr     (pKa 6.82, global minimum)
+    0.901_186_8,  // 6: Pro     (pKa 8.36, global maximum)
+    0.523_009_6,  // 7: Val     (pKa 7.44)
+    0.666_139_4,  // 8: Glu     (pKa 7.70)
+];
+
+pub(super) const Q74_C_TERM_LUT: [f32; C_TERM_PKA_COUNT] = [
+    -0.999_858_74, // 0: Default (pKa 3.55, global minimum / most negative)
+    -0.998_589_46, // 1: Asp     (pKa 4.55)
+    -0.997_766_26, // 2: Glu     (pKa 4.75, global maximum / least negative)
+];
+
+/// Default N-terminal partial charge at $\text{pH } 7.4$ (`pKa = 7.50`, non-special residues).
+pub const Q74_N_TERM: f32 = Q74_N_TERM_LUT[0];
+/// Minimum possible N-terminal partial charge at $\text{pH } 7.4$ (`Thr`, `pKa = 6.82`).
+pub const Q74_N_TERM_MIN: f32 = Q74_N_TERM_LUT[5];
+/// Maximum possible N-terminal partial charge at $\text{pH } 7.4$ (`Pro`, `pKa = 8.36`).
+pub const Q74_N_TERM_MAX: f32 = Q74_N_TERM_LUT[6];
+/// Default (and global minimum / most negative) C-terminal partial charge at $\text{pH } 7.4$ (`pKa = 3.55`).
+pub const Q74_C_TERM: f32 = Q74_C_TERM_LUT[0];
+/// Minimum (most negative) possible C-terminal partial charge at $\text{pH } 7.4$ (`Default`, `pKa = 3.55`).
+pub const Q74_C_TERM_MIN: f32 = Q74_C_TERM_LUT[0];
+/// Maximum (least negative) possible C-terminal partial charge at $\text{pH } 7.4$ (`Glu`, `pKa = 4.75`).
+pub const Q74_C_TERM_MAX: f32 = Q74_C_TERM_LUT[2];
+
+/// Returns the Bjellqvist (1993, 1994) N-terminal backbone partial charge at $\text{pH } 7.4$ for `res`.
+#[inline]
+#[must_use]
+pub const fn q74_n_term(res: Option<Residue>) -> f32 {
+    Q74_N_TERM_LUT[n_term_pka_slot(res)]
+}
+
+/// Returns the Bjellqvist (1993, 1994) C-terminal backbone partial charge at $\text{pH } 7.4$ for `res`.
+#[inline]
+#[must_use]
+pub const fn q74_c_term(res: Option<Residue>) -> f32 {
+    Q74_C_TERM_LUT[c_term_pka_slot(res)]
+}
+
 pub const Q74_LYS: f32 = 0.997_494_4; // 1 / (1 + 10^(7.4 - 10.00))
 pub const Q74_ARG: f32 = 0.999_974_9; // 1 / (1 + 10^(7.4 - 12.00))
 pub const Q74_HIS: f32 = 0.036_626_44; // 1 / (1 + 10^(7.4 - 5.98))

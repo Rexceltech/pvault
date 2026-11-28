@@ -494,7 +494,7 @@ fn w1b_req2_ig_v_detection_pross_abstention_shared_serp_colloidal_guard_and_none
 
     // 2. Shared ColloidalChargeGuard applied to SERp blocks basic-construct K->A patch that drops |Z_74| < 1.50
     let mut basic_seq = parse_res("MAAAAKAAAAKAAAAKAAAADAAAAEAAAAKAAAAKAAAAKAAAAEAAAADAAAA");
-    basic_seq.extend(parse_res("AAAAEAAAADAAAAKAAAAKAAAA"));
+    basic_seq.extend(parse_res("AAAAEAAAADAAAAKAAAAKAAAAKAAAA"));
     let wt_audit = pvault_core::biophysics::evaluate_isoelectric_buffer_audit(&basic_seq);
     assert!(
         !wt_audit.in_precipitation_zone && wt_audit.net_charge_ph74 > 1.5,

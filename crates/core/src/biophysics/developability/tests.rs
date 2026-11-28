@@ -473,7 +473,7 @@ fn test_wave5_complex_colysis_ph_window() {
     // & Case B (opposing subunits crashing across the entire [5.5, 9.0] pH range)
     let sub_crash74 = ComplexSubunitTitrationInput::from_mature_residues(
         0,
-        &parse_seq("MKKKKDDDDHHHHHHGGSSTTAALL"),
+        &parse_seq("MKKKKDDDDHHHHHHHGGSSTTAALL"),
         0,
     );
     let sub_basic = ComplexSubunitTitrationInput::from_mature_residues(

@@ -260,10 +260,12 @@ fn test_subwindow_unaligned_bit_shifts_and_truncated_inputs() {
 
 #[test]
 fn test_terminal_charge_terminus_intactness_gating_on_short_truncated_fragments() {
-    use super::super::{Q74_C_TERM, Q74_N_TERM};
-    // 19 neutral Alanines: sidechain charge is identically 0.0, isolating backbone termini charges.
+    use super::super::{q74_c_term, q74_n_term};
+    // 19 neutral Alanines: sidechain charge is identically 0.0, isolating BjellqvistPi-v2 Ala termini charges.
     let seq = parse_seq("AAAAAAAAAAAAAAAAAAA");
     assert_eq!(seq.len(), 19);
+    let q_n_ala = q74_n_term(Some(Residue::A));
+    let q_c_ala = q74_c_term(Some(Residue::A));
     let packed = pack_residues_5bit(&seq);
     let sub = PackedSubwindowSlice {
         packed_seq: &packed,
@@ -273,7 +275,7 @@ fn test_terminal_charge_terminus_intactness_gating_on_short_truncated_fragments(
     };
 
     // C-truncated fragment (`has_intact_n_term = true, has_intact_c_term = false`):
-    // `n_term_charge(18)` and `n_term_charge(19)` must both include ONLY `Q74_N_TERM` (+0.5573)
+    // `n_term_charge(18)` and `n_term_charge(19)` must both include ONLY `q74_n_term(Ala)` (+0.6077)
     // and never inject a phantom C-terminal `-0.9999` charge when W reaches len.
     let n_only = SequenceTermini::from_flags(true, false);
     for w in [18u8, 19, 24] {
@@ -282,7 +284,7 @@ fn test_terminal_charge_terminus_intactness_gating_on_short_truncated_fragments(
             eval_terminal_biophysics_packed(&packed, seq.len(), TerminusKind::NTerm, w, n_only);
         let m_sub = eval_terminal_biophysics_subwindow(sub, TerminusKind::NTerm, w, n_only);
         assert!(
-            (m_res.net_charge_ph74 - Q74_N_TERM).abs() < 1e-5,
+            (m_res.net_charge_ph74 - q_n_ala).abs() < 1e-5,
             "w={w}: {m_res:?}"
         );
         assert_eq!(
@@ -296,7 +298,7 @@ fn test_terminal_charge_terminus_intactness_gating_on_short_truncated_fragments(
     }
 
     // N-truncated fragment (`has_intact_n_term = false, has_intact_c_term = true`):
-    // `c_term_charge(18)` and `c_term_charge(19)` must both include ONLY `Q74_C_TERM` (-0.9999).
+    // `c_term_charge(18)` and `c_term_charge(19)` must both include ONLY `q74_c_term(Ala)` (-0.9999).
     let c_only = SequenceTermini::from_flags(false, true);
     for w in [18u8, 19, 24] {
         let m_res = eval_terminal_biophysics_residues(&seq, TerminusKind::CTerm, w, c_only);
@@ -304,7 +306,7 @@ fn test_terminal_charge_terminus_intactness_gating_on_short_truncated_fragments(
             eval_terminal_biophysics_packed(&packed, seq.len(), TerminusKind::CTerm, w, c_only);
         let m_sub = eval_terminal_biophysics_subwindow(sub, TerminusKind::CTerm, w, c_only);
         assert!(
-            (m_res.net_charge_ph74 - Q74_C_TERM).abs() < 1e-5,
+            (m_res.net_charge_ph74 - q_c_ala).abs() < 1e-5,
             "w={w}: {m_res:?}"
         );
         assert_eq!(
@@ -317,12 +319,12 @@ fn test_terminal_charge_terminus_intactness_gating_on_short_truncated_fragments(
         );
     }
 
-    // Both intact: W = 18 sees only its own terminus, W = 19 spans both termini (`Q74_N_TERM + Q74_C_TERM`).
+    // Both intact: W = 18 sees only its own terminus, W = 19 spans both termini (`q_n_ala + q_c_ala`).
     let both = SequenceTermini::BOTH_INTACT;
     let m18_n = eval_terminal_biophysics_residues(&seq, TerminusKind::NTerm, 18, both);
     let m19_n = eval_terminal_biophysics_residues(&seq, TerminusKind::NTerm, 19, both);
-    assert!((m18_n.net_charge_ph74 - Q74_N_TERM).abs() < 1e-5);
-    assert!((m19_n.net_charge_ph74 - (Q74_N_TERM + Q74_C_TERM)).abs() < 1e-5);
+    assert!((m18_n.net_charge_ph74 - q_n_ala).abs() < 1e-5);
+    assert!((m19_n.net_charge_ph74 - (q_n_ala + q_c_ala)).abs() < 1e-5);
 
     // Neither intact: backbone charge is 0.0 for all windows.
     let none = SequenceTermini::NONE;

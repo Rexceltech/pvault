@@ -2770,3 +2770,63 @@ fn test_wave3_cluster_id_desc_reverse_ordinal_and_streaming() -> anyhow::Result<
     assert_eq!(aborted, vec![expected_desc[0].0, expected_desc[1].0]);
     Ok(())
 }
+
+#[test]
+fn test_wave4b_bjellqvist_v2_pro_intact_c_terminal_soa_zero_fn() -> anyhow::Result<()> {
+    use crate::dsl::{FilterExpr, MetadataFilterSpec};
+    use pvault_core::biophysics::{
+        TerminalMetricKind, TerminusKind, eval_terminal_biophysics_residues,
+    };
+    use pvault_core::types::{EntropyBin, SequenceTermini, TaxId, TopologyMode};
+    use pvault_storage::writer::{IngestCluster, IngestMember, VaultWriter};
+
+    // Counterexample from BjellqvistPi-v2 plan review:
+    // N-truncated fragment (`INTACT_C`, `has_intact_n_term() == false`) starting with `Pro`
+    // (`Q74_N_TERM_MAX = +0.9012`, L=15 <= W=24): `c_term_charge(24)` omits N-term (+0.3618 <= 0.37),
+    // while Section 6 whole-chain `net_charge_ph74` includes Pro N-term (+1.2630 -> charge_q=+3 -> +1.50).
+    let pro_seq: Vec<Residue> = b"PKKDHHHHHHHHHHA"
+        .iter()
+        .map(|&b| Residue::from_ascii(b).unwrap())
+        .collect();
+    let expected_c_charge = eval_terminal_biophysics_residues(
+        &pro_seq,
+        TerminusKind::CTerm,
+        24,
+        SequenceTermini::INTACT_C,
+    )
+    .metric_value(TerminalMetricKind::NetChargePh74);
+    assert!(
+        expected_c_charge <= 0.37,
+        "test precondition: expected c_term_charge(24) <= 0.37, got {expected_c_charge}"
+    );
+
+    let tmp = tempfile::tempdir()?;
+    let vault_path = tmp.path().join("pro_intact_c.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    let mut member = IngestMember::centroid(
+        "PRO_FRAG_1".to_owned(),
+        "Pro N-truncated fragment".to_owned(),
+        TaxId::new(9606),
+        u16::try_from(pro_seq.len())?,
+    );
+    member.termini = SequenceTermini::INTACT_C;
+    writer.add_cluster(IngestCluster {
+        family_accession: "PF99991.1".to_owned(),
+        family_id_name: "PRO_INTACT_C".to_owned(),
+        col_entropy_bins: vec![EntropyBin::Conserved; pro_seq.len()],
+        centroid: pro_seq,
+        members: vec![member],
+    })?;
+    writer.finish(&vault_path)?;
+
+    let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&vault_path)?)?);
+    let service = VaultService::new(reader);
+    let rep = service.filter_metadata_with_summary(&MetadataFilterSpec::new(FilterExpr::parse(
+        "len <= 15 AND c_term_charge(24) <= 0.37",
+    )?))?;
+    assert!(
+        rep.bitmap.contains(0),
+        "DSL Section 6 SoA prefilter must NOT false-negative prune INTACT_C Pro-initiated sequence"
+    );
+    Ok(())
+}

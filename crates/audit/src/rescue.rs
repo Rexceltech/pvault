@@ -579,12 +579,50 @@ fn evaluate_bjellqvist_ph74_state(
     (crashes, pi, z74)
 }
 
-/// Shared stack-allocated Bjellqvist (1993) pH 7.40 colloidal charge guard applied cumulatively
+/// Cohesive slice-plus-origin frame enabling position-aware terminal `pKa` updates in
+/// [`ColloidalChargeGuard`] (`BjellqvistPi-v2`).
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct ColloidalSliceFrame<'a> {
+    pub(crate) residues: &'a [Residue],
+    pub(crate) start_1based: u16,
+}
+
+impl<'a> ColloidalSliceFrame<'a> {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn full(residues: &'a [Residue]) -> Self {
+        Self {
+            residues,
+            start_1based: 1,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn at(residues: &'a [Residue], start_1based: u16) -> Self {
+        Self {
+            residues,
+            start_1based,
+        }
+    }
+}
+
+/// Optional-position substitution entry evaluated by [`ColloidalChargeGuard`].
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct PositionedSub {
+    pub(crate) pos_1based: Option<u16>,
+    pub(crate) wt: Residue,
+    pub(crate) target: Residue,
+}
+
+/// Shared stack-allocated Bjellqvist (1993, 1994) pH 7.40 colloidal charge guard applied cumulatively
 /// across both `PROSS` point mutations and `SERp` crystallization patches (`Derewenda 2004`,
 /// `Goldschmidt 2007`, `Trevino 2007`; `INV-D2-PROSS-COLLOIDAL-GUARD-6`, `INV-W1B-COLLOIDAL-SHARED-6`).
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct ColloidalChargeGuard {
     cur_comp: pvault_core::biophysics::AaComposition,
+    slice_start_1based: u16,
+    slice_len: usize,
     masked_cys: u16,
     wt_crashes: bool,
     wt_verdict: pvault_core::biophysics::BufferZoneVerdict,
@@ -593,18 +631,28 @@ pub(crate) struct ColloidalChargeGuard {
 }
 
 impl ColloidalChargeGuard {
-    /// Initializes a guard from wild-type `wt_slice` and verified `masked_cys` count, returning
-    /// `None` on empty slices.
+    /// Initializes a guard from wild-type `wt_slice` (starting at 1-based position `1`) and
+    /// verified `masked_cys` count, returning `None` on empty slices.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn new(wt_slice: &[Residue], masked_cys: u16) -> Option<Self> {
-        if wt_slice.is_empty() {
+        Self::new_in_frame(ColloidalSliceFrame::full(wt_slice), masked_cys)
+    }
+
+    /// Initializes a position-aware guard from [`ColloidalSliceFrame`] and verified `masked_cys`,
+    /// returning `None` on empty slices.
+    #[must_use]
+    pub(crate) fn new_in_frame(frame: ColloidalSliceFrame<'_>, masked_cys: u16) -> Option<Self> {
+        if frame.residues.is_empty() {
             return None;
         }
-        let cur_comp = pvault_core::biophysics::AaComposition::from_residues(wt_slice);
+        let cur_comp = pvault_core::biophysics::AaComposition::from_residues(frame.residues);
         let (wt_crashes, wt_pi, wt_z74) = evaluate_bjellqvist_ph74_state(cur_comp, masked_cys);
         let wt_verdict = pvault_core::biophysics::classify_buffer_zone_ph74(wt_pi, wt_z74);
         Some(Self {
             cur_comp,
+            slice_start_1based: frame.start_1based,
+            slice_len: frame.residues.len(),
             masked_cys,
             wt_crashes,
             wt_verdict,
@@ -614,22 +662,27 @@ impl ColloidalChargeGuard {
     }
 
     /// Tentatively evaluates the combined effect of `subs` on a stack copy of `cur_comp` without
-    /// mutating state, returning `Some(next_comp)` iff the candidate neither:
-    /// 1. crosses a non-`IsoelectricCrash` baseline (`Safe` or `LowNetChargeOnly`) into
-    ///    `BufferZoneVerdict::IsoelectricCrash` (`|7.40 - pI| <= 0.50` or non-finite), nor
-    /// 2. pushes a pH 7.40-safe wild-type into the precipitation/low-charge zone, nor
-    /// 3. reduces `|Z(7.40)|` or `|pI - 7.40|` by `> 0.01` when wild-type already lies in the zone.
+    /// mutating state, updating N/C-terminal `pKa` via `with_substitution_at_pos` whenever
+    /// a mutation targets position `0` or `slice_len - 1`.
     #[must_use]
-    pub(crate) fn can_accept_substitutions(
+    pub(crate) fn can_accept_positioned_substitutions(
         &self,
-        subs: &[(Residue, Residue)],
+        subs: &[PositionedSub],
     ) -> Option<pvault_core::biophysics::AaComposition> {
         if subs.is_empty() {
             return None;
         }
-        let next_comp = subs
-            .iter()
-            .fold(self.cur_comp, |c, &(wt, tgt)| c.with_substitution(wt, tgt));
+        let next_comp = subs.iter().fold(self.cur_comp, |c, sub| {
+            if let Some(pos1) = sub.pos_1based
+                && let Some(rel0) = pos1.checked_sub(self.slice_start_1based)
+            {
+                let idx0 = usize::from(rel0);
+                if idx0 < self.slice_len {
+                    return c.with_substitution_at_pos(idx0, self.slice_len, sub.wt, sub.target);
+                }
+            }
+            c.with_substitution(sub.wt, sub.target)
+        });
         let (cand_crashes, cand_pi, cand_z74) =
             evaluate_bjellqvist_ph74_state(next_comp, self.masked_cys);
         let cand_verdict = pvault_core::biophysics::classify_buffer_zone_ph74(cand_pi, cand_z74);
@@ -649,10 +702,18 @@ impl ColloidalChargeGuard {
         self.cur_comp = next_comp;
     }
 
-    /// Atomically evaluates and commits `subs` on `cur_comp`.
+    /// Atomically evaluates and commits positionless `subs` on `cur_comp`.
     #[cfg(test)]
     pub(crate) fn try_accept_substitutions(&mut self, subs: &[(Residue, Residue)]) -> bool {
-        if let Some(next_comp) = self.can_accept_substitutions(subs) {
+        let positioned: Vec<PositionedSub> = subs
+            .iter()
+            .map(|&(wt, target)| PositionedSub {
+                pos_1based: None,
+                wt,
+                target,
+            })
+            .collect();
+        if let Some(next_comp) = self.can_accept_positioned_substitutions(&positioned) {
             self.commit_composition(next_comp);
             true
         } else {
@@ -693,26 +754,29 @@ pub(crate) struct DualSpanColloidalGuard {
 impl DualSpanColloidalGuard {
     #[must_use]
     pub(crate) fn new(
-        primary_slice: &[Residue],
-        secondary_slice: Option<&[Residue]>,
+        primary: ColloidalSliceFrame<'_>,
+        secondary: Option<ColloidalSliceFrame<'_>>,
         masked_cys: u16,
     ) -> Option<Self> {
-        let primary = ColloidalChargeGuard::new(primary_slice, masked_cys)?;
-        let secondary = match secondary_slice {
-            Some(sec) => Some(ColloidalChargeGuard::new(sec, masked_cys)?),
+        let primary_guard = ColloidalChargeGuard::new_in_frame(primary, masked_cys)?;
+        let secondary_guard = match secondary {
+            Some(sec) => Some(ColloidalChargeGuard::new_in_frame(sec, masked_cys)?),
             None => None,
         };
-        Some(Self { primary, secondary })
+        Some(Self {
+            primary: primary_guard,
+            secondary: secondary_guard,
+        })
     }
 
     /// Commits `subs` to all active frame guards if and only if EVERY active guard accepts them.
-    pub(crate) fn try_accept_substitutions(&mut self, subs: &[(Residue, Residue)]) -> bool {
-        let Some(next_primary) = self.primary.can_accept_substitutions(subs) else {
+    pub(crate) fn try_accept_positioned_substitutions(&mut self, subs: &[PositionedSub]) -> bool {
+        let Some(next_primary) = self.primary.can_accept_positioned_substitutions(subs) else {
             return false;
         };
         let next_secondary = match self.secondary.as_ref() {
             Some(sec) => {
-                let Some(next_sec) = sec.can_accept_substitutions(subs) else {
+                let Some(next_sec) = sec.can_accept_positioned_substitutions(subs) else {
                     return false;
                 };
                 Some(next_sec)
@@ -727,12 +791,12 @@ impl DualSpanColloidalGuard {
     }
 }
 
-/// Cumulatively filters ranked `PROSS` mutation candidates against Bjellqvist (1993) colloidal
-/// pH 7.40 precipitation/net-charge safety across `primary_slice` and optional `secondary_slice`
-/// in lockstep ($O(1)$ per candidate).
+/// Cumulatively filters ranked `PROSS` mutation candidates against Bjellqvist (1993, 1994) colloidal
+/// pH 7.40 precipitation/net-charge safety across `primary` and optional `secondary` frames
+/// in lockstep ($O(1)$ per candidate, terminal-position aware).
 pub(crate) fn filter_pross_proposals_colloidal_safe_dual(
-    primary_slice: &[Residue],
-    secondary_slice: Option<&[Residue]>,
+    primary: ColloidalSliceFrame<'_>,
+    secondary: Option<ColloidalSliceFrame<'_>>,
     masked_cys: u16,
     ranked_proposals: &[pvault_3d::ProssRescueMutationDto],
     max_mutations: usize,
@@ -740,8 +804,7 @@ pub(crate) fn filter_pross_proposals_colloidal_safe_dual(
     if ranked_proposals.is_empty() || max_mutations == 0 {
         return Vec::new();
     }
-    let Some(mut guard) = DualSpanColloidalGuard::new(primary_slice, secondary_slice, masked_cys)
-    else {
+    let Some(mut guard) = DualSpanColloidalGuard::new(primary, secondary, masked_cys) else {
         return Vec::new();
     };
     let mut accepted = Vec::with_capacity(max_mutations.min(ranked_proposals.len()));
@@ -756,14 +819,18 @@ pub(crate) fn filter_pross_proposals_colloidal_safe_dual(
         else {
             continue;
         };
-        if guard.try_accept_substitutions(&[(wt_res, tgt_res)]) {
+        if guard.try_accept_positioned_substitutions(&[PositionedSub {
+            pos_1based: Some(prop.position_1based.get()),
+            wt: wt_res,
+            target: tgt_res,
+        }]) {
             accepted.push(*prop);
         }
     }
     accepted
 }
 
-/// Cumulatively filters ranked `PROSS` mutation candidates against Bjellqvist (1993) colloidal
+/// Cumulatively filters ranked `PROSS` mutation candidates against Bjellqvist (1993, 1994) colloidal
 /// pH 7.40 precipitation/net-charge safety (`INV-D2-PROSS-COLLOIDAL-GUARD-6`,
 /// `INV-W1B-COLLOIDAL-SHARED-6`, `INV-PI-BINARY-CYS-MASK-1`) in $O(1)$ per candidate.
 pub(crate) fn filter_pross_proposals_colloidal_safe(
@@ -773,7 +840,7 @@ pub(crate) fn filter_pross_proposals_colloidal_safe(
     max_mutations: usize,
 ) -> Vec<pvault_3d::ProssRescueMutationDto> {
     filter_pross_proposals_colloidal_safe_dual(
-        wt_slice,
+        ColloidalSliceFrame::full(wt_slice),
         None,
         masked_cys,
         ranked_proposals,
@@ -783,8 +850,12 @@ pub(crate) fn filter_pross_proposals_colloidal_safe(
 
 fn parse_serp_patch_substitutions(
     patch: &pvault_3d::SerpPatchDto,
-) -> Option<([(Residue, Residue); 8], usize)> {
-    let mut subs = [(Residue::A, Residue::A); 8];
+) -> Option<([PositionedSub; 8], usize)> {
+    let mut subs = [PositionedSub {
+        pos_1based: None,
+        wt: Residue::A,
+        target: Residue::A,
+    }; 8];
     let mut count = 0usize;
     for raw in &patch.suggested_substitutions {
         let bytes = raw.as_bytes();
@@ -796,17 +867,22 @@ fn parse_serp_patch_substitutions(
         }
         let wt_res = Residue::from_ascii(bytes[0])?;
         let tgt_res = Residue::from_ascii(bytes[bytes.len() - 1])?;
-        subs[count] = (wt_res, tgt_res);
+        let pos_1based = raw[1..raw.len() - 1].parse::<u16>().ok();
+        subs[count] = PositionedSub {
+            pos_1based,
+            wt: wt_res,
+            target: tgt_res,
+        };
         count += 1;
     }
     (count > 0).then_some((subs, count))
 }
 
 /// Cumulatively filters ranked `SERp` crystallization patches through lockstep
-/// [`DualSpanColloidalGuard`] across `primary_slice` and optional `secondary_slice`.
+/// [`DualSpanColloidalGuard`] across `primary` and optional `secondary` frames.
 pub(crate) fn filter_serp_patches_colloidal_safe_dual(
-    primary_slice: &[Residue],
-    secondary_slice: Option<&[Residue]>,
+    primary: ColloidalSliceFrame<'_>,
+    secondary: Option<ColloidalSliceFrame<'_>>,
     masked_cys: u16,
     ranked_patches: &[pvault_3d::SerpPatchDto],
     max_patches: usize,
@@ -814,8 +890,7 @@ pub(crate) fn filter_serp_patches_colloidal_safe_dual(
     if ranked_patches.is_empty() || max_patches == 0 {
         return (Vec::new(), false);
     }
-    let Some(mut guard) = DualSpanColloidalGuard::new(primary_slice, secondary_slice, masked_cys)
-    else {
+    let Some(mut guard) = DualSpanColloidalGuard::new(primary, secondary, masked_cys) else {
         return (Vec::new(), false);
     };
     let mut accepted = Vec::with_capacity(max_patches.min(ranked_patches.len()));
@@ -824,7 +899,7 @@ pub(crate) fn filter_serp_patches_colloidal_safe_dual(
             break;
         }
         if let Some((subs, n)) = parse_serp_patch_substitutions(patch)
-            && guard.try_accept_substitutions(&subs[..n])
+            && guard.try_accept_positioned_substitutions(&subs[..n])
         {
             accepted.push(patch.clone());
         }
@@ -843,7 +918,13 @@ pub(crate) fn filter_serp_patches_colloidal_safe(
     ranked_patches: &[pvault_3d::SerpPatchDto],
     max_patches: usize,
 ) -> (Vec<pvault_3d::SerpPatchDto>, bool) {
-    filter_serp_patches_colloidal_safe_dual(wt_slice, None, masked_cys, ranked_patches, max_patches)
+    filter_serp_patches_colloidal_safe_dual(
+        ColloidalSliceFrame::full(wt_slice),
+        None,
+        masked_cys,
+        ranked_patches,
+        max_patches,
+    )
 }
 
 struct SerpGuardEvalInput<'a> {
@@ -1491,5 +1572,38 @@ mod serp_colloidal_order_tests {
             filtered.iter().any(|p| p.motif.contains("QQ")),
             "Colloidal-safe 5th-ranked QQ patch must survive after top-4 EEE patches are blocked: {filtered:?}"
         );
+    }
+
+    #[test]
+    fn colloidal_charge_guard_updates_terminal_pka_on_position_0_and_last_edits() {
+        // Construct starting at 1-based position 10 (cropped core slice) with Met at N-term and Leu at C-term.
+        let wt: Vec<Residue> = b"MKKKDDDDAAAAL"
+            .iter()
+            .map(|&b| Residue::from_ascii(b).unwrap())
+            .collect();
+        let guard = ColloidalChargeGuard::new_in_frame(ColloidalSliceFrame::at(&wt, 10), 0)
+            .expect("non-empty frame");
+        // Mutating pos 10 (N-term M -> P) and pos 22 (C-term L -> E) must yield exact AaComposition::from_residues parity.
+        let next = guard
+            .can_accept_positioned_substitutions(&[
+                PositionedSub {
+                    pos_1based: Some(10),
+                    wt: Residue::M,
+                    target: Residue::P,
+                },
+                PositionedSub {
+                    pos_1based: Some(22),
+                    wt: Residue::L,
+                    target: Residue::E,
+                },
+            ])
+            .expect("safe terminal edit");
+        let mut expected_seq = wt;
+        expected_seq[0] = Residue::P;
+        *expected_seq.last_mut().unwrap() = Residue::E;
+        let expected_comp = pvault_core::biophysics::AaComposition::from_residues(&expected_seq);
+        assert_eq!(next, expected_comp);
+        assert_eq!(next.n_term(), Some(Residue::P));
+        assert_eq!(next.c_term(), Some(Residue::E));
     }
 }

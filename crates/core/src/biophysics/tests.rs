@@ -1562,7 +1562,7 @@ fn test_wave6_black_mould_monotonic_curves_sulfonate_escapes_and_met1_guard() {
     assert_eq!(pi_78_tiny_buf.recommended_basic_buffer, None);
 
     let pi_78_seq = parse_seq(
-        "MKKKKKEEEECCCCTNGHILNPQSTVWAKKKKKEEEEECCCCTNGHILNPQSTVWAKKKKKEEEEECCCCTNGHHILNPQSTVWAA",
+        "GKKKKKEEEECCCCTNGHILNPQSTVWAKKKKKEEEEECCCCTNGHILNPQSTVWAKKKKKEEEEECCCCTNGHHILNPQSTVWAA",
     );
     let pi_78_buf = evaluate_isoelectric_buffer_audit(&pi_78_seq);
     assert!(
@@ -2862,4 +2862,126 @@ fn test_seg20_unknown_x_and_min_bits_peak_and_top_idp_unit_separation() {
         "SEG-20 poly-Q span peak_score must reflect minimum Shannon entropy (~0.0 bits), got {}",
         seg_prof.seg20_spans[0].peak_score
     );
+}
+
+#[test]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Bjellqvist partial charges lie in [-1.0, 1.0] and round to exact f32 constants"
+)]
+fn test_wave4b_bjellqvist_v2_q74_luts_and_edge_termini() {
+    for (slot, &pka_n) in super::PKA_N_TERM_F64_LUT.iter().enumerate() {
+        let expected = (1.0_f64 / (1.0 + 10.0_f64.powf(7.4 - pka_n))) as f32;
+        assert_eq!(
+            super::Q74_N_TERM_LUT[slot].to_bits(),
+            expected.to_bits(),
+            "Q74_N_TERM_LUT[{slot}] (pKa={pka_n}) mismatch"
+        );
+    }
+    for (slot, &pka_c) in super::PKA_C_TERM_F64_LUT.iter().enumerate() {
+        let expected = (-1.0_f64 / (1.0 + 10.0_f64.powf(pka_c - 7.4))) as f32;
+        assert_eq!(
+            super::Q74_C_TERM_LUT[slot].to_bits(),
+            expected.to_bits(),
+            "Q74_C_TERM_LUT[{slot}] (pKa={pka_c}) mismatch"
+        );
+    }
+    assert_eq!(AaComposition::from_residues(&[]).n_term(), None);
+    assert_eq!(AaComposition::from_residues(&[]).c_term(), None);
+    let single_p = AaComposition::from_residues(&[Residue::P]);
+    assert_eq!(single_p.n_term(), Some(Residue::P));
+    assert_eq!(single_p.c_term(), Some(Residue::P));
+    let mut_seq = [Residue::M, Residue::A, Residue::A, Residue::L];
+    let mut_comp = AaComposition::from_residues(&mut_seq)
+        .with_substitution_at_pos(0, 4, Residue::M, Residue::P)
+        .with_substitution_at_pos(3, 4, Residue::L, Residue::E);
+    assert_eq!(
+        mut_comp,
+        AaComposition::from_residues(&[Residue::P, Residue::A, Residue::A, Residue::E])
+    );
+}
+
+#[test]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Bounded polypeptide net charge fits finite IEEE-754 f32"
+)]
+fn test_wave4b_bjellqvist_v2_residue_specific_termini_all_27_pairs_and_cutpoints() {
+    use crate::packed::pack_residues_5bit;
+
+    let n_reps = [
+        Residue::L,
+        Residue::M,
+        Residue::G,
+        Residue::A,
+        Residue::S,
+        Residue::T,
+        Residue::P,
+        Residue::V,
+        Residue::E,
+    ];
+    let c_reps = [Residue::L, Residue::D, Residue::E];
+    let pred_mid = LinearPiPredicate::from_predicate(|pi| (4.5..=8.5).contains(&pi));
+
+    for &n_res in &n_reps {
+        for &c_res in &c_reps {
+            let seq = vec![
+                n_res,
+                Residue::A,
+                Residue::H,
+                Residue::K,
+                Residue::D,
+                Residue::C,
+                Residue::Y,
+                Residue::I,
+                c_res,
+            ];
+            let comp = AaComposition::from_residues(&seq);
+            assert_eq!(comp.n_term(), Some(n_res));
+            assert_eq!(comp.c_term(), Some(c_res));
+            let packed = pack_residues_5bit(&seq);
+            assert_eq!(AaComposition::from_packed_5bit(&packed, 9), Some(comp));
+            assert_eq!(scan_composition_and_hydro_w19(&seq).0, comp);
+
+            let z74_fast = comp.net_charge_ph74();
+            assert!((z74_fast - comp.net_charge_at_ph_f64(7.4) as f32).abs() <= 1e-5);
+            let curve = comp.compute_charge_curve_ph55_95_f64_including_termini();
+            for (k, &zk) in curve.iter().enumerate() {
+                let ph = 5.50_f64 + 0.25_f64 * f64::from(u8::try_from(k).unwrap());
+                assert!((zk - comp.net_charge_at_ph_f64(ph)).abs() < 1e-12);
+                if k > 0 {
+                    assert!(
+                        zk < curve[k - 1],
+                        "strict monotonicity violated at knot {k}"
+                    );
+                }
+            }
+            let pi = comp.isoelectric_point();
+            assert_eq!(pred_mid.matches(&comp), (4.5..=8.5).contains(&pi));
+            let pi_q = quantize_pi_q_with_total(&comp, 9);
+            if pi_q > 0 && pi_q < 255 {
+                let q_center = 2.00_f32 + 0.05_f32 * f32::from(pi_q);
+                assert!((pi - q_center).abs() <= 0.03);
+            }
+            let term_res = eval_terminal_biophysics_residues(
+                &seq,
+                TerminusKind::NTerm,
+                24,
+                SequenceTermini::BOTH_INTACT,
+            );
+            let term_pck = eval_terminal_biophysics_packed(
+                &packed,
+                seq.len(),
+                TerminusKind::NTerm,
+                24,
+                SequenceTermini::BOTH_INTACT,
+            );
+            assert!((term_res.net_charge_ph74 - z74_fast).abs() < 1e-4);
+            assert!((term_pck.net_charge_ph74 - z74_fast).abs() < 1e-4);
+            let (masked, cnt) = comp.without_titratable_cys(1);
+            assert_eq!(cnt, 1);
+            assert_eq!(masked.n_term(), Some(n_res));
+            assert_eq!(masked.c_term(), Some(c_res));
+        }
+    }
 }

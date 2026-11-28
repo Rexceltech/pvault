@@ -36,16 +36,21 @@ fn expasy_protparam_golden_reference_oracles() {
     let single_a = AaComposition::from_residues(&[Residue::A]);
     assert!((single_a.molecular_weight_da() - 89.09408).abs() < 1e-4);
 
-    // 2. Human Ubiquitin (P0CG48, 76 aa, 0 W, 1 Y, 0 C)
-    // ExPASy ProtParam: MW = 8564.84 Da, pI = 6.56, ext_280 = 1490 M^-1 cm^-1,
+    // 2. Human Ubiquitin (P0CG48, 76 aa, Met1, 0 W, 1 Y, 0 C)
+    // ExPASy ProtParam (Bjellqvist 1993/1994): MW = 8564.84 Da, pI = 6.56, ext_280 = 1490 M^-1 cm^-1,
     // GRAVY = -0.489, Aliphatic index = 100.00
     let ubiq_res =
         parse_seq(b"MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG");
     let ubiq_comp = AaComposition::from_residues(&ubiq_res);
     assert_eq!(ubiq_comp.total_len(), 76);
+    assert_eq!(ubiq_comp.n_term(), Some(Residue::M));
+    assert_eq!(ubiq_comp.c_term(), Some(Residue::G));
     assert!((ubiq_comp.molecular_weight_da() - 8564.84).abs() < 0.5);
     let ubiq_pi = ubiq_comp.isoelectric_point();
-    assert!((ubiq_pi - 6.79).abs() < 0.02);
+    assert!(
+        (ubiq_pi - 6.56).abs() < 0.01,
+        "Human Ubiquitin P0CG48 (Met1) must match ExPASy ProtParam pI = 6.56, got {ubiq_pi}"
+    );
     assert!(ubiq_comp.net_charge_at_ph(ubiq_pi).abs() < 0.02);
     assert_eq!(ubiq_comp.extinction_coeff_280_oxidized(), 1490);
     assert_eq!(ubiq_comp.extinction_coeff_280_reduced(), 1490);
@@ -53,12 +58,17 @@ fn expasy_protparam_golden_reference_oracles() {
     assert!((ubiq_comp.aliphatic_index() - 100.0).abs() < 0.1);
 
     // 3. Bovine Pancreatic Trypsin Inhibitor (BPTI, P00974 mature 58 aa: 0 W, 4 Y, 6 C -> 3 cystines)
-    // ExPASy ProtParam: MW = 6517.52 Da, ext_280 (oxidized) = 4*1490 + 3*125 = 6335,
+    // ExPASy ProtParam: MW = 6517.52 Da, pI = 9.24, ext_280 (oxidized) = 4*1490 + 3*125 = 6335,
     // ext_280 (reduced) = 4*1490 = 5960.
     let bpti_res = parse_seq(b"RPDFCLEPPYTGPCKARIIRYFYNAKAGLCQTFVYGGCRAKRNNFKSAEDCMRTCGGA");
     let bpti_comp = AaComposition::from_residues(&bpti_res);
     assert_eq!(bpti_comp.total_len(), 58);
     assert!((bpti_comp.molecular_weight_da() - 6517.52).abs() < 0.5);
+    assert!(
+        (bpti_comp.isoelectric_point() - 9.24).abs() < 0.01,
+        "BPTI P00974 must match ExPASy ProtParam pI = 9.24, got {}",
+        bpti_comp.isoelectric_point()
+    );
     assert_eq!(bpti_comp.extinction_coeff_280_oxidized(), 6335);
     assert_eq!(bpti_comp.extinction_coeff_280_reduced(), 5960);
     assert!(bpti_comp.uv280_extinction() > bpti_comp.abs_280_1g_per_l_reduced());
@@ -76,15 +86,71 @@ fn expasy_protparam_golden_reference_oracles() {
     assert_eq!(dev_cyt.mature_a280_molar, 5960);
 
     // 4. Hen Egg-White Lysozyme C mature chain (P00698, 129 aa: 6 W, 3 Y, 8 C -> 4 cystines)
-    // ExPASy ProtParam: ext_280 (oxidized) = 6*5500 + 3*1490 + 4*125 = 37970,
+    // ExPASy ProtParam: pI = 9.32, ext_280 (oxidized) = 6*5500 + 3*1490 + 4*125 = 37970,
     // ext_280 (reduced) = 6*5500 + 3*1490 = 37470.
     let lyso_res = parse_seq(
         b"KVFGRCELAAAMKRHGLDNYRGYSLGNWVCAAKFESNFNTQATNRNTDGSTDYGILQINSRWWCNDGRTPGSRNLCNIPCSALLSSDITASVNCAKKIVSDGNGMNAWVAWRNRCKGTDVQAWIRGCRL",
     );
     let lyso_comp = AaComposition::from_residues(&lyso_res);
     assert_eq!(lyso_comp.total_len(), 129);
+    assert!(
+        (lyso_comp.isoelectric_point() - 9.32).abs() < 0.01,
+        "Lysozyme P00698 must match ExPASy ProtParam pI = 9.32, got {}",
+        lyso_comp.isoelectric_point()
+    );
     assert_eq!(lyso_comp.extinction_coeff_280_oxidized(), 37970);
     assert_eq!(lyso_comp.extinction_coeff_280_reduced(), 37470);
+
+    // 5. ExPASy Bjellqvist (1994) residue-specific terminal pKa boundary tripeptides (`BjellqvistPi-v2`):
+    // Met-Ala-Asp (pKa_N=7.00, pKa_C=4.55 -> pI=4.30), Pro-Ala-Glu (pKa_N=8.36, pKa_C=4.75 -> pI=4.60),
+    // Thr-Ala-Leu (pKa_N=6.82, pKa_C=3.55 -> pI=5.185), plus Pro > Glu > Ala > Gly=Default > Val > Met > Ser > Thr ordering.
+    for (seq_bytes, expected_pi) in [
+        (&b"MAD"[..], 4.2981_f32),
+        (&b"PAE"[..], 4.5998_f32),
+        (&b"TAL"[..], 5.1850_f32),
+    ] {
+        let comp = AaComposition::from_residues(&parse_seq(seq_bytes));
+        let pi = comp.isoelectric_point();
+        assert!(
+            (pi - expected_pi).abs() < 0.01,
+            "{:?}: expected ExPASy pI {expected_pi:.4}, got {pi:.4}",
+            std::str::from_utf8(seq_bytes).unwrap()
+        );
+    }
+    let n_order = [
+        Residue::T,
+        Residue::S,
+        Residue::M,
+        Residue::V,
+        Residue::G,
+        Residue::A,
+        Residue::E,
+        Residue::P,
+    ];
+    let n_pis: Vec<f32> = n_order
+        .iter()
+        .map(|&n| {
+            // Avoid side-chain E confusion by keeping neutral interior/C-term and comparing Z(7.4)
+            let seq = [n, Residue::L, Residue::L];
+            AaComposition::from_residues(&seq).net_charge_ph74()
+        })
+        .collect();
+    // For non-ionizable side-chain N-term residues (T < S < M < V < G < A < P), Z(7.4) is strictly increasing:
+    assert!(n_pis[0] < n_pis[1]); // T < S
+    assert!(n_pis[1] < n_pis[2]); // S < M
+    assert!(n_pis[2] < n_pis[3]); // M < V
+    assert!(n_pis[3] < n_pis[4]); // V < G (7.50)
+    assert!(n_pis[4] < n_pis[5]); // G < A
+    assert!(n_pis[5] < n_pis[7]); // A < P
+    // C-term ordering at neutral N-term: Ala-Leu-Ala (pKa_C=3.55) < Ala-Leu-Asp (4.55) < Ala-Leu-Glu (4.75) in C-term pKa
+    let c_def = AaComposition::from_residues(&[Residue::L, Residue::L, Residue::L]);
+    let c_asp = AaComposition::from_residues(&[Residue::L, Residue::D, Residue::L]);
+    let c_asp_term = AaComposition::from_residues(&[Residue::L, Residue::L, Residue::D]);
+    let c_glu = AaComposition::from_residues(&[Residue::L, Residue::E, Residue::L]);
+    let c_glu_term = AaComposition::from_residues(&[Residue::L, Residue::L, Residue::E]);
+    assert!(c_asp_term.isoelectric_point() > c_asp.isoelectric_point());
+    assert!(c_glu_term.isoelectric_point() > c_glu.isoelectric_point());
+    assert!(c_def.isoelectric_point() > c_asp_term.isoelectric_point());
 }
 
 /// Golden Oracle `1D-01`: Midpoint peptide bond in 1D charge dipole must not receive

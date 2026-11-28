@@ -1547,7 +1547,7 @@ fn edge_case_1b_1c_surface_audit_raw_cys_alignment_and_cropped_complex_ph_sweep(
     // disordered tail (aa 81..=120, containing 1 exposed tail Cys at pos 100 and excess K/R so
     // raw pI falls inside the pH 7.40 precipitation crash zone while cropped core pI is safe ~5.1).
     let core80 = "MKTAYIAEQRQISFVESHFSRELEERLGLCEVQAPILSRVGDGTQDNLSGAEKAVQVEVKALPDAQFEVVESLAEWERQT";
-    let tail40 = "GGGSKKGSKGGGSGGGSGGCSKGGGSKGGSKGGGSKGGGS";
+    let tail40 = "GGGSKKGSKKGGSGGGSGGCSKGGGSKGGSKGGGSKGGGS";
     let chain1_seq = format!("{core80}{tail40}");
     assert_eq!(chain1_seq.len(), 120);
     // Chain 2: uncropped acidic partner (always safe at pH 7.40)

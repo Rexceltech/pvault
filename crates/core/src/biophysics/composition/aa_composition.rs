@@ -2,17 +2,17 @@
 //! Guruprasad (1990) dipeptide instability index, and molecular-weight length bounds.
 
 use super::super::{
-    BiophysicsSummaryDto, C_LOG2_C_LUT, C_LOG2_C_LUT_LEN, GURUPRASAD_DIWV_1990,
-    KYTE_DOOLITTLE_TENTHS, KYTE_DOOLITTLE_TENTHS_32, KYTE_DOOLITTLE_TM_WINDOW,
-    NON_CANONICAL_RESIDUE_MASS_DA, PKA_ARG, PKA_ASP, PKA_C_TERM, PKA_CYS, PKA_GLU, PKA_HIS,
-    PKA_LYS, PKA_N_TERM, PKA_SEC, PKA_TYR, PYRROLYSINE_RESIDUE_MASS_DA, Q74_ARG, Q74_ASP,
-    Q74_C_TERM, Q74_CYS, Q74_GLU, Q74_HIS, Q74_LYS, Q74_N_TERM, Q74_SEC, Q74_TYR,
-    RESIDUE_AVERAGE_MASS_DA, Residue, SELENOCYSTEINE_RESIDUE_MASS_DA, TERMINAL_WATER_MASS_DA,
-    packed_8x_5bit_has_lane_eq,
+    BiophysicsSummaryDto, C_LOG2_C_LUT, C_LOG2_C_LUT_LEN, C_TERM_PKA_COUNT, GURUPRASAD_DIWV_1990,
+    KYTE_DOOLITTLE_TENTHS, KYTE_DOOLITTLE_TENTHS_32, KYTE_DOOLITTLE_TM_WINDOW, N_TERM_PKA_COUNT,
+    NON_CANONICAL_RESIDUE_MASS_DA, PKA_ARG, PKA_ASP, PKA_C_TERM_F64_LUT, PKA_CYS, PKA_GLU, PKA_HIS,
+    PKA_LYS, PKA_N_TERM_F64_LUT, PKA_SEC, PKA_TYR, PYRROLYSINE_RESIDUE_MASS_DA, Q74_ARG, Q74_ASP,
+    Q74_CYS, Q74_GLU, Q74_HIS, Q74_LYS, Q74_SEC, Q74_TYR, RESIDUE_AVERAGE_MASS_DA, Residue,
+    SELENOCYSTEINE_RESIDUE_MASS_DA, TERMINAL_WATER_MASS_DA, c_term_pka_slot, n_term_pka_slot,
+    packed_8x_5bit_has_lane_eq, pka_c_term, pka_n_term, q74_c_term, q74_n_term,
 };
 use super::terminal::{unpack_tail_w40, visit_packed_5bit_codes};
 use super::topology::ConstructTopologyMetrics;
-use crate::packed::packed_5bit_byte_len;
+use crate::packed::{packed_5bit_byte_len, unpack_5bit_residue_at};
 
 const KD19_WINDOW_TENTHS_DENOM: f32 = 190.0;
 const _: () = assert!(KYTE_DOOLITTLE_TM_WINDOW * 10 == 190);
@@ -47,16 +47,21 @@ pub enum ExtinctionRedoxConvention {
 const _: () = assert!(core::mem::size_of::<ExtinctionRedoxConvention>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<ExtinctionRedoxConvention>>() == 1);
 
-/// Stack-allocated (`46 bytes`), zero-heap-allocation amino acid composition vector tracking
-/// canonical 20 AAs, Selenocysteine (`U`), Pyrrolysine (`O`), and generic non-canonical/ambiguous
-/// codes (`B, Z, J, X`).
+/// Stack-allocated (`48 bytes`), zero-heap-allocation amino acid composition vector tracking
+/// canonical 20 AAs, Selenocysteine (`U`), Pyrrolysine (`O`), generic non-canonical/ambiguous
+/// codes (`B, Z, J, X`), and 1-byte niche terminal residues (`n_term`, `c_term`) for `ExPASy`
+/// `ProtParam` / Bjellqvist (1993, 1994) residue-specific terminal `pKa` titration (`BjellqvistPi-v2`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct AaComposition {
     pub(in crate::biophysics) counts: [u16; 20],
     pub(in crate::biophysics) sec_count: u16,
     pub(in crate::biophysics) pyl_count: u16,
     pub(in crate::biophysics) non_canonical: u16,
+    pub(in crate::biophysics) n_term: Option<Residue>,
+    pub(in crate::biophysics) c_term: Option<Residue>,
 }
+
+const _: () = assert!(core::mem::size_of::<AaComposition>() == 48);
 
 impl AaComposition {
     pub const EMPTY: Self = Self {
@@ -64,9 +69,12 @@ impl AaComposition {
         sec_count: 0,
         pyl_count: 0,
         non_canonical: 0,
+        n_term: None,
+        c_term: None,
     };
 
-    /// Constructs an [`AaComposition`] directly from canonical 20-AA counts and a non-canonical count.
+    /// Constructs an [`AaComposition`] directly from canonical 20-AA counts and a non-canonical count
+    /// (with default unspecified termini `None` -> `pKa_N = 7.50`, `pKa_C = 3.55`).
     #[inline]
     #[must_use]
     pub const fn from_raw_parts(counts: [u16; 20], non_canonical: u16) -> Self {
@@ -75,11 +83,13 @@ impl AaComposition {
             sec_count: 0,
             pyl_count: 0,
             non_canonical,
+            n_term: None,
+            c_term: None,
         }
     }
 
     /// Constructs an [`AaComposition`] directly from canonical 20-AA counts, Selenocysteine (`U`) count,
-    /// and generic non-canonical count.
+    /// and generic non-canonical count (with default unspecified termini `None`).
     #[inline]
     #[must_use]
     pub const fn from_raw_parts_with_sec(
@@ -92,11 +102,13 @@ impl AaComposition {
             sec_count,
             pyl_count: 0,
             non_canonical,
+            n_term: None,
+            c_term: None,
         }
     }
 
     /// Constructs an [`AaComposition`] directly from canonical 20-AA counts, Selenocysteine (`U`) count,
-    /// Pyrrolysine (`O`) count, and generic non-canonical count.
+    /// Pyrrolysine (`O`) count, and generic non-canonical count (with default unspecified termini `None`).
     #[inline]
     #[must_use]
     pub const fn from_raw_parts_with_sec_pyl(
@@ -110,7 +122,40 @@ impl AaComposition {
             sec_count,
             pyl_count,
             non_canonical,
+            n_term: None,
+            c_term: None,
         }
+    }
+
+    /// Returns the tracked N-terminal residue (`None` if empty or unspecified).
+    #[inline]
+    #[must_use]
+    pub const fn n_term(&self) -> Option<Residue> {
+        self.n_term
+    }
+
+    /// Returns the tracked C-terminal residue (`None` if empty or unspecified).
+    #[inline]
+    #[must_use]
+    pub const fn c_term(&self) -> Option<Residue> {
+        self.c_term
+    }
+
+    /// Returns a copy of `self` with explicit terminal residues (`n_term`, `c_term`) set for
+    /// `ExPASy` Bjellqvist (1993, 1994) terminal `pKa` evaluation.
+    #[inline]
+    #[must_use]
+    pub const fn with_termini(mut self, n_term: Option<Residue>, c_term: Option<Residue>) -> Self {
+        self.n_term = n_term;
+        self.c_term = c_term;
+        self
+    }
+
+    /// Sets the tracked N-terminal and C-terminal residues in place (used by streaming delta decoders).
+    #[inline]
+    pub const fn set_termini(&mut self, n_term: Option<Residue>, c_term: Option<Residue>) {
+        self.n_term = n_term;
+        self.c_term = c_term;
     }
 
     /// Returns a new [`AaComposition`] with a single canonical substitution `wt -> target` applied
@@ -127,8 +172,46 @@ impl AaComposition {
         self
     }
 
+    /// Returns a new [`AaComposition`] with a position-aware canonical substitution `wt -> target`
+    /// at 0-based `pos_0based` inside a slice of length `seq_len`, updating `n_term` when
+    /// `pos_0based == 0` and `c_term` when `pos_0based + 1 == seq_len`.
     #[inline]
-    fn from_bins(bins: &[u16; 32]) -> Self {
+    #[must_use]
+    pub const fn with_substitution_at_pos(
+        mut self,
+        pos_0based: usize,
+        seq_len: usize,
+        wt: Residue,
+        target: Residue,
+    ) -> Self {
+        let wt_idx = wt.as_usize();
+        let tgt_idx = target.as_usize();
+        if wt_idx < 20 && tgt_idx < 20 && wt_idx != tgt_idx && self.counts[wt_idx] > 0 {
+            self.counts[wt_idx] -= 1;
+            self.counts[tgt_idx] = self.counts[tgt_idx].saturating_add(1);
+            if seq_len > 0 {
+                if pos_0based == 0 {
+                    self.n_term = Some(target);
+                }
+                if pos_0based + 1 == seq_len {
+                    self.c_term = Some(target);
+                }
+            }
+        }
+        self
+    }
+
+    #[inline]
+    pub(in crate::biophysics) fn from_bins_with_termini(
+        bins: &[u16; 32],
+        n_term: Option<Residue>,
+        c_term: Option<Residue>,
+    ) -> Self {
+        Self::from_bins(bins, n_term, c_term)
+    }
+
+    #[inline]
+    fn from_bins(bins: &[u16; 32], n_term: Option<Residue>, c_term: Option<Residue>) -> Self {
         let mut counts = [0u16; 20];
         counts.copy_from_slice(&bins[..20]);
         let sec_count = bins[Residue::U.as_usize()];
@@ -139,24 +222,31 @@ impl AaComposition {
             sec_count,
             pyl_count,
             non_canonical,
+            n_term,
+            c_term,
         }
     }
 
-    /// Builds an [`AaComposition`] in a single branchless linear pass over `residues`.
+    /// Builds an [`AaComposition`] in a single branchless linear pass over `residues`, recording
+    /// exact `(n_term, c_term)` terminal residues for `BjellqvistPi-v2`.
     #[inline]
     #[must_use]
     pub fn from_residues(residues: &[Residue]) -> Self {
+        let n_term = residues.first().copied();
+        let c_term = residues.last().copied();
         if u16::try_from(residues.len()).is_ok() {
             let mut bins = [0u16; 32];
             for &r in residues {
                 bins[r.as_usize() & 0x1F] += 1;
             }
-            return Self::from_bins(&bins);
+            return Self::from_bins(&bins, n_term, c_term);
         }
         let mut comp = Self::EMPTY;
         for &r in residues {
             comp.add_residue(r);
         }
+        comp.n_term = n_term;
+        comp.c_term = c_term;
         comp
     }
 
@@ -224,7 +314,16 @@ impl AaComposition {
             return None;
         }
 
-        Some(Self::from_bins(&bins))
+        let (n_term, c_term) = if len_usize == 0 {
+            (None, None)
+        } else {
+            (
+                unpack_5bit_residue_at(packed, 0),
+                unpack_5bit_residue_at(packed, len_usize - 1),
+            )
+        };
+
+        Some(Self::from_bins(&bins, n_term, c_term))
     }
 
     /// Increments counts from a validated 32-bin 5-bit code histogram (`bins[26..32] == 0`),
@@ -449,18 +548,20 @@ impl AaComposition {
         ]
     }
 
-    /// Computes backbone free-terminus (`N-term = 7.50`, `C-term = 3.55`) plus side-chain
-    /// Bjellqvist / Huber-Criddle (`U`, `pKa = 5.20`) Henderson-Hasselbalch net charge at `ph`.
+    /// Computes backbone free-terminus (`ExPASy` Bjellqvist 1993/1994 residue-specific `N-term` / `C-term`)
+    /// plus side-chain Bjellqvist / Huber-Criddle (`U`, `pKa = 5.20`) Henderson-Hasselbalch net charge at `ph`.
     #[inline]
     #[must_use]
     pub fn net_charge_at_ph_including_termini(&self, ph: f32) -> f32 {
         let [n_k, n_r, n_h, n_d, n_e, n_u, n_c, n_y] = self.titratable_counts_f32();
+        let pka_n = pka_n_term(self.n_term);
+        let pka_c = pka_c_term(self.c_term);
 
-        let pos = (1.0 / (1.0 + 10.0_f32.powf(ph - PKA_N_TERM)))
+        let pos = (1.0 / (1.0 + 10.0_f32.powf(ph - pka_n)))
             + n_k / (1.0 + 10.0_f32.powf(ph - PKA_LYS))
             + n_r / (1.0 + 10.0_f32.powf(ph - PKA_ARG))
             + n_h / (1.0 + 10.0_f32.powf(ph - PKA_HIS));
-        let neg = (1.0 / (1.0 + 10.0_f32.powf(PKA_C_TERM - ph)))
+        let neg = (1.0 / (1.0 + 10.0_f32.powf(pka_c - ph)))
             + n_d / (1.0 + 10.0_f32.powf(PKA_ASP - ph))
             + n_e / (1.0 + 10.0_f32.powf(PKA_GLU - ph))
             + n_u / (1.0 + 10.0_f32.powf(PKA_SEC - ph))
@@ -469,8 +570,9 @@ impl AaComposition {
         pos - neg
     }
 
-    /// Computes exact IEEE-754 `f64` Bjellqvist + Huber-Criddle (`U`, `pKa = 5.20`) Henderson-Hasselbalch
-    /// net electrostatic charge at `ph`, always including free N-terminus (`pKa = 7.50`) and C-terminus (`pKa = 3.55`).
+    /// Computes exact IEEE-754 `f64` Bjellqvist (1993, 1994) + Huber-Criddle (`U`, `pKa = 5.20`)
+    /// Henderson-Hasselbalch net electrostatic charge at `ph`, always including residue-specific
+    /// free N-terminus and C-terminus `pKa`.
     ///
     /// Uses the exact identities `10^(pH - pKa) = 10^pH * 10^(-pKa)` and
     /// `10^(pKa - pH) = 10^pKa * 10^(-pH)` to replace 10 transcendental `powf` evaluations
@@ -491,16 +593,33 @@ impl AaComposition {
         ten_ph: f64,
         inv_ten_ph: f64,
     ) -> f64 {
-        const INV_TEN_N_TERM: f64 = 3.162_277_660_168_379e-8; // 10^-7.50
+        const INV_TEN_N_TERM: [f64; N_TERM_PKA_COUNT] = [
+            3.162_277_660_168_379e-8, // 0: Default 10^-7.50
+            1.0e-7,                   // 1: Met     10^-7.00
+            3.162_277_660_168_379e-8, // 2: Gly     10^-7.50
+            2.570_395_782_768_865e-8, // 3: Ala     10^-7.59
+            1.174_897_554_939_53e-7,  // 4: Ser     10^-6.93
+            1.513_561_248_436_207e-7, // 5: Thr     10^-6.82
+            4.365_158_322_401_665e-9, // 6: Pro     10^-8.36
+            3.630_780_547_701_01e-8,  // 7: Val     10^-7.44
+            1.995_262_314_968_879e-8, // 8: Glu     10^-7.70
+        ];
         const INV_TEN_LYS: f64 = 1.0e-10; // 10^-10.00
         const INV_TEN_ARG: f64 = 1.0e-12; // 10^-12.00
         const INV_TEN_HIS: f64 = 1.047_128_548_050_899_6e-6; // 10^-5.98
-        const TEN_C_TERM: f64 = 3.548_133_892_335_755e3; // 10^3.55
+        const TEN_C_TERM: [f64; C_TERM_PKA_COUNT] = [
+            3.548_133_892_335_753e3, // 0: Default 10^3.55
+            3.548_133_892_335_753e4, // 1: Asp     10^4.55
+            5.623_413_251_903_491e4, // 2: Glu     10^4.75
+        ];
         const TEN_ASP: f64 = 1.122_018_454_301_963_3e4; // 10^4.05
         const TEN_GLU: f64 = 2.818_382_931_264_455e4; // 10^4.45
         const TEN_SEC: f64 = 1.584_893_192_461_114e5; // 10^5.20
         const TEN_CYS: f64 = 1.0e9; // 10^9.00
         const TEN_TYR: f64 = 1.0e10; // 10^10.00
+
+        let inv_ten_n = INV_TEN_N_TERM[n_term_pka_slot(self.n_term)];
+        let ten_c = TEN_C_TERM[c_term_pka_slot(self.c_term)];
 
         let n_k = f64::from(self.counts[Residue::K.as_usize()]);
         let n_r = f64::from(self.counts[Residue::R.as_usize()]);
@@ -511,11 +630,11 @@ impl AaComposition {
         let n_c = f64::from(self.counts[Residue::C.as_usize()]);
         let n_y = f64::from(self.counts[Residue::Y.as_usize()]);
 
-        let pos = (1.0 / (1.0 + ten_ph * INV_TEN_N_TERM))
+        let pos = (1.0 / (1.0 + ten_ph * inv_ten_n))
             + n_k / (1.0 + ten_ph * INV_TEN_LYS)
             + n_r / (1.0 + ten_ph * INV_TEN_ARG)
             + n_h / (1.0 + ten_ph * INV_TEN_HIS);
-        let neg = (1.0 / (1.0 + inv_ten_ph * TEN_C_TERM))
+        let neg = (1.0 / (1.0 + inv_ten_ph * ten_c))
             + n_d / (1.0 + inv_ten_ph * TEN_ASP)
             + n_e / (1.0 + inv_ten_ph * TEN_GLU)
             + n_u / (1.0 + inv_ten_ph * TEN_SEC)
@@ -535,12 +654,18 @@ impl AaComposition {
         self.net_charge_at_ph_f64_including_termini(ph)
     }
 
-    /// Evaluates the 17-knot exact `f64` Bjellqvist + Huber-Criddle (`U`) Henderson-Hasselbalch net
-    /// charge across `pH 5.50..=9.50` (`step = 0.25 pH`, `k in 0..17`), always including free
-    /// N/C-termini (`7.50` / `3.55`) via a precomputed `[[f64; 10]; 17]` knot-weight table.
+    /// Evaluates the 17-knot exact `f64` Bjellqvist (1993, 1994) + Huber-Criddle (`U`)
+    /// Henderson-Hasselbalch net charge across `pH 5.50..=9.50` (`step = 0.25 pH`, `k in 0..17`),
+    /// always including residue-specific free N/C-termini via a precomputed knot-weight table
+    /// (`0` runtime `powf` calls).
     #[must_use]
     pub fn compute_charge_curve_ph55_95_f64_including_termini(&self) -> [f64; 17] {
-        static KNOT_WEIGHTS: std::sync::LazyLock<[[f64; 10]; 17]> =
+        struct KnotWeights {
+            n_term: [f64; N_TERM_PKA_COUNT],
+            c_term: [f64; C_TERM_PKA_COUNT],
+            sidechain: [f64; 8],
+        }
+        static KNOT_WEIGHTS: std::sync::LazyLock<[KnotWeights; 17]> =
             std::sync::LazyLock::new(|| {
                 core::array::from_fn(|k| {
                     #[expect(
@@ -548,21 +673,29 @@ impl AaComposition {
                         reason = "k in 0..17 is exact in IEEE-754 f64"
                     )]
                     let ph_k = 5.50_f64 + 0.25_f64 * (k as f64);
-                    [
-                        1.0 / (1.0 + 10.0_f64.powf(ph_k - 7.50)),
-                        1.0 / (1.0 + 10.0_f64.powf(ph_k - 10.00)),
-                        1.0 / (1.0 + 10.0_f64.powf(ph_k - 12.00)),
-                        1.0 / (1.0 + 10.0_f64.powf(ph_k - 5.98)),
-                        1.0 / (1.0 + 10.0_f64.powf(3.55 - ph_k)),
-                        1.0 / (1.0 + 10.0_f64.powf(4.05 - ph_k)),
-                        1.0 / (1.0 + 10.0_f64.powf(4.45 - ph_k)),
-                        1.0 / (1.0 + 10.0_f64.powf(9.00 - ph_k)),
-                        1.0 / (1.0 + 10.0_f64.powf(10.00 - ph_k)),
-                        1.0 / (1.0 + 10.0_f64.powf(5.20 - ph_k)),
-                    ]
+                    KnotWeights {
+                        n_term: core::array::from_fn(|i| {
+                            1.0 / (1.0 + 10.0_f64.powf(ph_k - PKA_N_TERM_F64_LUT[i]))
+                        }),
+                        c_term: core::array::from_fn(|j| {
+                            1.0 / (1.0 + 10.0_f64.powf(PKA_C_TERM_F64_LUT[j] - ph_k))
+                        }),
+                        sidechain: [
+                            1.0 / (1.0 + 10.0_f64.powf(ph_k - 10.00)),
+                            1.0 / (1.0 + 10.0_f64.powf(ph_k - 12.00)),
+                            1.0 / (1.0 + 10.0_f64.powf(ph_k - 5.98)),
+                            1.0 / (1.0 + 10.0_f64.powf(4.05 - ph_k)),
+                            1.0 / (1.0 + 10.0_f64.powf(4.45 - ph_k)),
+                            1.0 / (1.0 + 10.0_f64.powf(9.00 - ph_k)),
+                            1.0 / (1.0 + 10.0_f64.powf(10.00 - ph_k)),
+                            1.0 / (1.0 + 10.0_f64.powf(5.20 - ph_k)),
+                        ],
+                    }
                 })
             });
 
+        let n_slot = n_term_pka_slot(self.n_term);
+        let c_slot = c_term_pka_slot(self.c_term);
         let n_k = f64::from(self.counts[Residue::K.as_usize()]);
         let n_r = f64::from(self.counts[Residue::R.as_usize()]);
         let n_h = f64::from(self.counts[Residue::H.as_usize()]);
@@ -575,8 +708,10 @@ impl AaComposition {
 
         core::array::from_fn(|k| {
             let w = &weights[k];
-            let pos = w[0] + n_k * w[1] + n_r * w[2] + n_h * w[3];
-            let neg = w[4] + n_d * w[5] + n_e * w[6] + n_c * w[7] + n_y * w[8] + n_u * w[9];
+            let s = &w.sidechain;
+            let pos = w.n_term[n_slot] + n_k * s[0] + n_r * s[1] + n_h * s[2];
+            let neg =
+                w.c_term[c_slot] + n_d * s[3] + n_e * s[4] + n_c * s[5] + n_y * s[6] + n_u * s[7];
             pos - neg
         })
     }
@@ -660,8 +795,16 @@ impl AaComposition {
         }
         let [n_k, n_r, n_h, n_d, n_e, n_u, n_c, n_y] = self.titratable_counts_f32();
 
-        let n_term = if include_n_term { Q74_N_TERM } else { 0.0 };
-        let c_term = if include_c_term { Q74_C_TERM } else { 0.0 };
+        let n_term = if include_n_term {
+            q74_n_term(self.n_term)
+        } else {
+            0.0
+        };
+        let c_term = if include_c_term {
+            q74_c_term(self.c_term)
+        } else {
+            0.0
+        };
 
         n_term
             + c_term

@@ -2,7 +2,7 @@
 
 use crate::biophysics::{
     AaComposition, KYTE_DOOLITTLE_TENTHS, MAX_TERMINAL_WINDOW_LEN, MIN_TERMINAL_WINDOW_LEN,
-    Q74_ASP, Q74_C_TERM, Q74_N_TERM, RESIDUE_MASS_TENTHS_CEIL, RESIDUE_MASS_TENTHS_FLOOR,
+    Q74_ASP, Q74_C_TERM_MIN, Q74_N_TERM_MIN, RESIDUE_MASS_TENTHS_CEIL, RESIDUE_MASS_TENTHS_FLOOR,
     TerminalMetricKind, TerminusKind, quantize_hydropathy_i8, quantize_net_charge_ph74_i8,
     quantize_pi_q_with_total, quantize_u8_sign_preserving, residue_charge_ph74,
 };

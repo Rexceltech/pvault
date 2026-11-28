@@ -26,21 +26,19 @@ pub const NEFF_EKEBERG_IDENTITY_DENOMINATOR: u32 = 5;
 
 /// Maximum strided MSA rows decoded in-pass for single-cluster Ekeberg (2013) `Neff` (`INV-S3A-5`).
 ///
-/// Single-cluster conservation profiles (`conservation.rs`) cap strided sampling at `512` rows
-/// (`512 KiB` nominal L2 matrix budget via [`ekeberg_sample_cap_for_len`]), whereas pooled and
-/// hoisted epistasis tables (`epistasis.rs` / `epistasis_pool.rs`) sample up to
-/// `MAX_EPISTASIS_SAMPLED_ROWS = 1,024` rows (`1,024`-bit `SampledRowBitmask` ceiling; up to
-/// `2,048` rows internally during shallow multi-cluster pooling before 1,024-row stratification).
-/// Consequently, single-cluster `Neff` saturates smoothly at `<= 512` while hoisted/pooled `Neff`
-/// saturates at `<= 1,024` (or `<= 2,048` pre-stratification), which is well above both GEMME's
-/// `N_0 = 200` empirical-Bayes half-saturation depth and Potts's `MIN_POTTS_EFFECTIVE_NEFF = 64`.
-pub const NEFF_EKEBERG_MAX_SAMPLED_ROWS: usize = 512;
+/// Single-cluster conservation profiles (`conservation.rs`) cap strided sampling at `1,024` rows
+/// (`1 MiB` nominal L2 matrix budget via [`ekeberg_sample_cap_for_len`], matching hoisted
+/// `MAX_EPISTASIS_SAMPLED_ROWS = 1,024` so genuinely deep primary clusters accurately clear
+/// `POOLED_EPISTASIS_SHALLOW_NEFF_THRESHOLD = 100.0` without redundant pooling), whereas pooled
+/// epistasis tables (`epistasis_pool.rs`) accumulate up to `2,048` Pass-1 / `4,096` extended rows
+/// for linear column conservation and GEMME before exact `<= 1,024`-row bitmask stratification.
+pub const NEFF_EKEBERG_MAX_SAMPLED_ROWS: usize = 1_024;
 
 /// Minimum strided row sample floor on very long centroids so small/medium clusters stay exact.
 pub const NEFF_EKEBERG_MIN_SAMPLED_ROWS: usize = 128;
 
-/// Nominal L2-resident flat matrix byte budget (`512 KiB`) bounding single-cluster `Neff` work.
-pub const NEFF_EKEBERG_MATRIX_BUDGET_BYTES: usize = 524_288;
+/// Nominal L2-resident flat matrix byte budget (`1 MiB`) bounding single-cluster `Neff` work.
+pub const NEFF_EKEBERG_MATRIX_BUDGET_BYTES: usize = 1_048_576;
 
 /// Canonical gap / non-canonical sentinel boundary (`0..20` = canonical AA, `>= 20` = gap/ambiguous).
 const EKEBERG_CANONICAL_AA_COUNT: u8 = 20;
@@ -337,7 +335,7 @@ pub fn compute_ekeberg_neff(flat_msa: &[u8], n_rows: usize, l_cols: usize) -> f3
 #[expect(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
-    reason = "Sampled counts <= 512 and cluster lengths fit cleanly in f32/f64"
+    reason = "Sampled counts <= 1024 and cluster lengths fit cleanly in f32/f64"
 )]
 fn compute_ekeberg_neff_and_weighted_columns(
     flat_msa: &[u8],

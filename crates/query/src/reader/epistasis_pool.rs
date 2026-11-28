@@ -33,18 +33,19 @@ use roaring::RoaringBitmap;
 /// Deep primary clusters (`primary_neff >= 100.0`) are never pooled.
 pub const POOLED_EPISTASIS_SHALLOW_NEFF_THRESHOLD: f32 = 100.0;
 
-/// Maximum number of homologous clusters pooled into a single `FlatMsaMatrix` (`256 x 4 = 1,024`).
-pub const POOLED_EPISTASIS_MAX_CLUSTERS: usize = 256;
+/// Maximum number of homologous clusters pooled into a single `FlatMsaMatrix` (`<= 512` clusters
+/// across Pass-1 + conditional Pass-2 PSSM expansion).
+pub const POOLED_EPISTASIS_MAX_CLUSTERS: usize = 512;
 
-/// Default diverse members sampled per homologous cluster (`256 x 4 = 1,024` total cap; expands
-/// adaptively up to `32` per cluster when fewer than `256` clusters match).
+/// Default diverse members sampled per homologous cluster (expands adaptively up to `32` in
+/// Pass-1 / `48` in extended pools when fewer clusters match).
 pub const POOLED_EPISTASIS_MAX_SEQS_PER_CLUSTER: usize = 4;
 
 /// Maximum adaptive per-cluster cap when fewer than `POOLED_EPISTASIS_MAX_CLUSTERS` match.
-const POOLED_EPISTASIS_ADAPTIVE_CLUSTER_CEILING: usize = 24;
+const POOLED_EPISTASIS_ADAPTIVE_CLUSTER_CEILING: usize = 32;
 
-/// Expanded adaptive per-cluster cap used during shallow/medium extended-pool scaling (`<= 2,048` rows).
-const POOLED_EPISTASIS_EXTENDED_CLUSTER_CEILING: usize = 32;
+/// Expanded adaptive per-cluster cap used during shallow/medium extended-pool scaling (`<= 4,096` rows).
+const POOLED_EPISTASIS_EXTENDED_CLUSTER_CEILING: usize = 48;
 
 /// Pooled Pass-1 `Neff` threshold below which conditional Pass-2 `QueryPssmProfile` search activates
 /// (`0 ms` Pass-2 overhead whenever Pass-1 already achieves `Neff >= 150.0`).
@@ -109,18 +110,23 @@ pub const POOLED_EPISTASIS_HIGH_CONF_BITS_PER_COL: f64 = 0.50;
 /// Minimum aligned columns required for a `DomainSlice` cluster hit to contribute to a pooled MSA.
 pub const POOLED_EPISTASIS_MIN_DOMAIN_ALIGNED_COLS: usize = 30;
 
-/// Flat 1D matrix byte budget (`4 MiB`) enabling full `1,024`-row pooling up to `L = 4,096`.
-pub const POOLED_EPISTASIS_MATRIX_BUDGET_BYTES: usize = 4 * 1024 * 1024;
+/// Flat 1D matrix byte budget (`8 MiB`) enabling `2,048`-row Pass-1 pooling up to `L = 4,096`.
+pub const POOLED_EPISTASIS_MATRIX_BUDGET_BYTES: usize = 8 * 1024 * 1024;
 
-/// Extended internal flat 1D matrix byte budget (`8 MiB`) enabling `2,048`-row shallow/medium
+/// Pass-1 pooling row ceiling (`2,048` rows) feeding linear column conservation and GEMME before
+/// exact intrinsic stratification to [`MAX_EPISTASIS_SAMPLED_ROWS`] (`1,024`) for `SampledRowBitmask`,
+/// Potts, and `PVEP` v5 (`INV-MSA-POOL-QUALITY-1`).
+pub const POOLED_EPISTASIS_PASS1_MAX_ROWS: usize = 2_048;
+
+/// Extended internal flat 1D matrix byte budget (`16 MiB`) enabling `4,096`-row shallow/medium
 /// accumulation up to `L = 4,096` before exact `<= 1,024`-row bitmask stratification
 /// (`INV-MSA-POOL-QUALITY-1`).
-pub const POOLED_EPISTASIS_EXTENDED_MATRIX_BUDGET_BYTES: usize = 8 * 1024 * 1024;
+pub const POOLED_EPISTASIS_EXTENDED_MATRIX_BUDGET_BYTES: usize = 16 * 1024 * 1024;
 
-/// Extended internal shallow/medium pooling row ceiling (`2,048` rows) feeding column conservation
+/// Extended internal shallow/medium pooling row ceiling (`4,096` rows) feeding column conservation
 /// and GEMME before exact intrinsic stratification to [`MAX_EPISTASIS_SAMPLED_ROWS`] (`1,024`)
-/// for `SampledRowBitmask` and `PVEP` v5 (`INV-MSA-POOL-QUALITY-1`).
-pub const POOLED_EPISTASIS_EXTENDED_POOL_MAX_ROWS: usize = 2_048;
+/// for `SampledRowBitmask`, Potts, and `PVEP` v5 (`INV-MSA-POOL-QUALITY-1`).
+pub const POOLED_EPISTASIS_EXTENDED_POOL_MAX_ROWS: usize = 4_096;
 
 /// Maximum anchor sequence length eligible for direct multi-cluster match-column pooling
 /// (matching `MAX_COLABFOLD_QUERY_RESIDUES = 4,096`).
@@ -1006,7 +1012,7 @@ struct FlatMsaBuilder {
 impl FlatMsaBuilder {
     fn new(l_cols: usize, quota_policy: ClusterQuotaPolicy, entity_kind: VaultEntityKind) -> Self {
         let max_total_rows = (POOLED_EPISTASIS_MATRIX_BUDGET_BYTES / l_cols.max(1))
-            .clamp(128, MAX_EPISTASIS_SAMPLED_ROWS);
+            .clamp(128, POOLED_EPISTASIS_PASS1_MAX_ROWS);
         Self::new_with_row_cap(l_cols, max_total_rows, quota_policy, entity_kind)
     }
 
@@ -1544,7 +1550,7 @@ struct PooledFinalizeSpec<'a> {
 #[expect(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
-    reason = "Pooled MSA row count <= 2048, sampled_rows <= 1024, and column length <= 4096 fit cleanly in f32/u16/u32"
+    reason = "Pooled MSA row count <= 4096, sampled_rows <= 1024, and column length <= 4096 fit cleanly in f32/u16/u32"
 )]
 fn finalize_pooled_profile_and_table(
     spec: PooledFinalizeSpec<'_>,
@@ -2738,18 +2744,24 @@ mod tests {
     #[test]
     fn test_pooled_epistasis_scaling_constants_trap_a_insertions_and_trap_b_smoothed_entropy()
     -> anyhow::Result<()> {
-        assert_eq!(POOLED_EPISTASIS_MAX_CLUSTERS, 256);
+        assert_eq!(POOLED_EPISTASIS_MAX_CLUSTERS, 512);
         assert_eq!(POOLED_EPISTASIS_MAX_SEQS_PER_CLUSTER, 4);
-        assert_eq!(POOLED_EPISTASIS_MATRIX_BUDGET_BYTES, 4 * 1024 * 1024);
+        assert_eq!(POOLED_EPISTASIS_MATRIX_BUDGET_BYTES, 8 * 1024 * 1024);
+        assert_eq!(POOLED_EPISTASIS_PASS1_MAX_ROWS, 2_048);
+        assert_eq!(POOLED_EPISTASIS_EXTENDED_POOL_MAX_ROWS, 4_096);
+        assert_eq!(
+            POOLED_EPISTASIS_EXTENDED_MATRIX_BUDGET_BYTES,
+            16 * 1024 * 1024
+        );
         assert!((POOLED_EPISTASIS_SHALLOW_NEFF_THRESHOLD - 100.0).abs() < 1e-6);
 
-        // Long protein L = 1,500 must preserve full 1,024-row cap under the 4 MiB budget.
+        // Long protein L = 1,500 must preserve full 2,048-row Pass-1 cap under the 8 MiB budget.
         let long_builder = FlatMsaBuilder::new(
             1_500,
             ClusterQuotaPolicy::from_params(POOLED_EPISTASIS_MAX_SEQS_PER_CLUSTER),
             VaultEntityKind::FullLengthProtein,
         );
-        assert_eq!(long_builder.max_total_rows, MAX_EPISTASIS_SAMPLED_ROWS);
+        assert_eq!(long_builder.max_total_rows, POOLED_EPISTASIS_PASS1_MAX_ROWS);
 
         // Build a 2-cluster vault where Cluster 1 members carry an internal 3-aa insertion after
         // anchor column 19 (Trap A) while column 0 is invariant 'A' (Trap B smoothed entropy > 0).

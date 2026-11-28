@@ -3,9 +3,9 @@
 use super::{
     AaComposition, BranchElectrostaticBounds, KYTE_DOOLITTLE_TENTHS, MAX_MOTIF_BRANCHES,
     MotifCompositionBounds, MotifQuantifier, MotifSyntaxDialect, MotifTopologyImplication,
-    ParsedMotifToken, PrositeBranch, Q74_ASP, Q74_C_TERM, Q74_N_TERM, RESIDUE_MASS_TENTHS_CEIL,
-    RESIDUE_MASS_TENTHS_FLOOR, Residue, State3Di, TerminalAnchorSpec, TerminusKind,
-    quantize_hydropathy_i8, quantize_net_charge_ph74_i8, quantize_pi_q_with_total,
+    ParsedMotifToken, PrositeBranch, Q74_ASP, Q74_C_TERM_MIN, Q74_N_TERM_MIN,
+    RESIDUE_MASS_TENTHS_CEIL, RESIDUE_MASS_TENTHS_FLOOR, Residue, State3Di, TerminalAnchorSpec,
+    TerminusKind, quantize_hydropathy_i8, quantize_net_charge_ph74_i8, quantize_pi_q_with_total,
     residue_charge_ph74,
 };
 
@@ -1105,7 +1105,10 @@ pub(super) fn compute_branch_electrostatic_bounds(
     }
 
     let (both_termini_max_charge_q, both_termini_max_pi_q) = if is_both_termini && hi_tot > 0 {
-        let hi_comp = AaComposition::from_raw_parts_with_sec(hi_counts, hi_sec_count, 0);
+        // Attach conservative maximum-charge termini (Pro N-term pKa=8.36, Glu C-term pKa=4.75)
+        // so `Q_hi(pH) >= Q(s; pH)` pointwise across all pH in [0, 14] (`INV-MOTIF-BIOPHYS-TWO-SIDED-SOUNDNESS-3`).
+        let hi_comp = AaComposition::from_raw_parts_with_sec(hi_counts, hi_sec_count, 0)
+            .with_termini(Some(Residue::P), Some(Residue::E));
         (
             Some(quantize_net_charge_ph74_i8(&hi_comp, hi_tot)),
             Some(quantize_pi_q_with_total(&hi_comp, hi_tot)),
@@ -1322,13 +1325,23 @@ pub(super) fn branch_terminal_lower_bounds(
         let term_backbone_q = match terminus {
             TerminusKind::NTerm => {
                 let can_include_c_term = w_eff < w_usize || branch.fwd.min_len <= w_usize;
-                Q74_N_TERM + if can_include_c_term { Q74_C_TERM } else { 0.0 }
+                Q74_N_TERM_MIN
+                    + if can_include_c_term {
+                        Q74_C_TERM_MIN
+                    } else {
+                        0.0
+                    }
             }
             TerminusKind::CTerm => {
                 let must_include_n_term = w_eff < w_usize
                     || (branch.anchors == TerminalAnchorSpec::BothTermini
                         && branch.fwd.len <= w_usize);
-                Q74_C_TERM + if must_include_n_term { Q74_N_TERM } else { 0.0 }
+                Q74_C_TERM_MIN
+                    + if must_include_n_term {
+                        Q74_N_TERM_MIN
+                    } else {
+                        0.0
+                    }
             }
         };
         let worst_charge = term_backbone_q + sc_charge_sum + unc_f32 * Q74_ASP;

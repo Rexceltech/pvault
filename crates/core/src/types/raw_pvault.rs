@@ -1168,10 +1168,11 @@ const fn fnv1a_64_const(bytes: &[u8]) -> u64 {
 /// Canonical version-descriptor string enumerating all active Section 6 (`SoaBiophysIndex`)
 /// biophysical predictor algorithms and overflow schema (`INV-SECTION6-BIOPHYS-PROVENANCE-1`).
 ///
-/// Any algorithmic change to Hessa TM, Lupas MTIDK coiled-coil, SEG IDR, von Heijne SP,
-/// Kyte-Doolittle hydropathy, Bjellqvist pI, or `PVOVF1` MUST bump the corresponding version token
-/// so [`CURRENT_BIOPHYS_ALGO_FINGERPRINT`] invalidates stale on-disk `.pvault` / `.p3d.p1d` files.
-pub const CURRENT_BIOPHYS_ALGO_SPEC: &str = "Hessa2007-v1|LupasMTIDK-DualWin-v2|SegIdr-v1|VonHeijneSP-v2|KyteDoolittle-v1|BjellqvistPi-v1|Pvovf1-v1";
+/// Any algorithmic change to Hessa TM, MARCOIL-64 MRF-HMM coiled-coil, SEG IDR, von Heijne SP,
+/// Kyte-Doolittle hydropathy, Bjellqvist (1993/1994) residue-specific terminal pI, or `PVOVF1`
+/// MUST bump the corresponding version token so [`CURRENT_BIOPHYS_ALGO_FINGERPRINT`] invalidates
+/// stale on-disk `.pvault` / `.p3d.p1d` files.
+pub const CURRENT_BIOPHYS_ALGO_SPEC: &str = "Hessa2007-v1|Marcoil64MrfHmm-v1|SegIdr-v1|VonHeijneSP-v2|KyteDoolittle-v1|BjellqvistPi-v2|Pvovf1-v1";
 
 /// Deterministic non-zero 64-bit FNV-1a provenance fingerprint stamped into
 /// [`RawSoaBiophysHeader::biophys_algo_fingerprint`] and verified fail-closed on vault open

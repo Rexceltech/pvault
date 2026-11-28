@@ -1287,12 +1287,14 @@ fn test_dsl_audit_h5_termini_and_h7_quoted_whitespace() -> anyhow::Result<()> {
         ),
         ctrunc_bm
     );
+    // Under BjellqvistPi-v2 (`Met1` pKa_N = 7.00), intact N-term without C-term yields +0.2847
+    // (>= 0.25), whereas intact C-term would drop it to -0.715 and missing N-term would be 0.0.
     assert_eq!(
-        eval_v("accession = 'CTRUNC19_TEST' AND n_term_charge(18) >= 0.5"),
+        eval_v("accession = 'CTRUNC19_TEST' AND n_term_charge(18) >= 0.25"),
         ctrunc_bm
     );
     assert_eq!(
-        eval_v("accession = 'CTRUNC19_TEST' AND n_term_charge(19) >= 0.5"),
+        eval_v("accession = 'CTRUNC19_TEST' AND n_term_charge(19) >= 0.25"),
         ctrunc_bm
     );
 
@@ -1323,8 +1325,8 @@ fn test_dsl_audit_h5_termini_and_h7_quoted_whitespace() -> anyhow::Result<()> {
                 .expect(q)
         };
         let len_le19 = eval_fp("len <= 19");
-        let nterm_fused = eval_fp("len <= 19 AND n_term_charge(19) >= 0.5");
-        let nterm_unfused = &len_le19 & &eval_fp("n_term_charge(19) >= 0.5");
+        let nterm_fused = eval_fp("len <= 19 AND n_term_charge(19) >= 0.25");
+        let nterm_unfused = &len_le19 & &eval_fp("n_term_charge(19) >= 0.25");
         assert_eq!(nterm_fused, nterm_unfused, "NTerm SoA parity ({fp:?})");
         assert!(
             ctrunc_bm.is_subset(&nterm_fused),

@@ -11,6 +11,7 @@ use pvault_core::biophysics::AaComposition;
 use pvault_core::blosum::{decode_sub_rank, decode_sub_rank_ascii_upper};
 use pvault_core::packed::{
     accumulate_packed_5bit_into_aa_composition, append_unpacked_residues_5bit_into,
+    unpack_5bit_residue_at,
 };
 use pvault_core::types::{
     AlignedCoreSpan, CentroidColSpan0, DeltaOp, EmittedRowSpan, EntropyBin, InsertJunction,
@@ -1074,6 +1075,8 @@ pub fn decode_record_to_centroid_columns_with_lut_into(
 struct AaCompositionVisitor<'a> {
     centroid: &'a [Residue],
     comp: AaComposition,
+    first_core: Option<Residue>,
+    last_core: Option<Residue>,
 }
 
 impl DeltaOpVisitor for AaCompositionVisitor<'_> {
@@ -1103,22 +1106,37 @@ impl DeltaOpVisitor for AaCompositionVisitor<'_> {
         run_len: usize,
         centroid: &[Residue],
     ) -> anyhow::Result<()> {
-        if c_pos.saturating_add(run_len) > centroid.len() {
+        let end = c_pos.saturating_add(run_len);
+        if end > centroid.len() {
             anyhow::bail!("Match out of bounds in AaCompositionVisitor");
+        }
+        if run_len > 0 {
+            if self.first_core.is_none() {
+                self.first_core = Some(centroid[c_pos]);
+            }
+            self.last_core = Some(centroid[end - 1]);
         }
         Ok(())
     }
 
     #[inline]
     fn on_sub_step(&mut self, _col: usize, ref_aa: Residue, rank: SubRank) -> anyhow::Result<()> {
-        self.comp
-            .apply_substitution(ref_aa, decode_sub_rank(ref_aa, rank));
+        let sub_aa = decode_sub_rank(ref_aa, rank);
+        self.comp.apply_substitution(ref_aa, sub_aa);
+        if self.first_core.is_none() {
+            self.first_core = Some(sub_aa);
+        }
+        self.last_core = Some(sub_aa);
         Ok(())
     }
 
     #[inline]
     fn on_ins_step(&mut self, _c_pos: usize, ins_aa: Residue) -> anyhow::Result<()> {
         self.comp.add_residue(ins_aa);
+        if self.first_core.is_none() {
+            self.first_core = Some(ins_aa);
+        }
+        self.last_core = Some(ins_aa);
         Ok(())
     }
 
@@ -1166,7 +1184,9 @@ pub fn decode_record_to_aa_composition(
     decode_record_to_aa_composition_with_lut(&ctx, centroid_comp, record)
 }
 
-/// Reconstructs a full-length member's 1D [`AaComposition`] using precomputed $O(1)$ 12-bit rANS LUTs.
+/// Reconstructs a full-length member's 1D [`AaComposition`] using precomputed $O(1)$ 12-bit rANS LUTs,
+/// tracking exact first/last emitted terminal residues across `[n_prefix ++ core_delta ++ c_suffix]`
+/// for 100% `BjellqvistPi-v2` parity with full-sequence decoding.
 pub fn decode_record_to_aa_composition_with_lut(
     ctx: &DeltaDecodeContext<'_>,
     centroid_comp: AaComposition,
@@ -1174,25 +1194,40 @@ pub fn decode_record_to_aa_composition_with_lut(
 ) -> anyhow::Result<AaComposition> {
     let frame = MemberFrameView::parse_unbounded(record)?;
     let mut comp = centroid_comp;
-    if !accumulate_packed_5bit_into_aa_composition(
-        frame.n_prefix_5bit,
-        usize::from(frame.n_prefix_len),
-        &mut comp,
-    ) {
+    let n_prefix_len = usize::from(frame.n_prefix_len);
+    let c_suffix_len = usize::from(frame.c_suffix_len);
+    if !accumulate_packed_5bit_into_aa_composition(frame.n_prefix_5bit, n_prefix_len, &mut comp) {
         anyhow::bail!("Invalid 5-bit residue in PVPACK11 n_prefix_5bit");
     }
-    if !accumulate_packed_5bit_into_aa_composition(
-        frame.c_suffix_5bit,
-        usize::from(frame.c_suffix_len),
-        &mut comp,
-    ) {
+    if !accumulate_packed_5bit_into_aa_composition(frame.c_suffix_5bit, c_suffix_len, &mut comp) {
         anyhow::bail!("Invalid 5-bit residue in PVPACK11 c_suffix_5bit");
     }
+    let (n_prefix_first, n_prefix_last) = if n_prefix_len > 0 {
+        (
+            unpack_5bit_residue_at(frame.n_prefix_5bit, 0),
+            unpack_5bit_residue_at(frame.n_prefix_5bit, n_prefix_len - 1),
+        )
+    } else {
+        (None, None)
+    };
+    let (c_suffix_first, c_suffix_last) = if c_suffix_len > 0 {
+        (
+            unpack_5bit_residue_at(frame.c_suffix_5bit, 0),
+            unpack_5bit_residue_at(frame.c_suffix_5bit, c_suffix_len - 1),
+        )
+    } else {
+        (None, None)
+    };
     let mut visitor = AaCompositionVisitor {
         centroid: ctx.centroid,
         comp,
+        first_core: None,
+        last_core: None,
     };
     drive_rans_delta_visitor(ctx, frame.core_delta, &mut visitor)?;
+    let final_n_term = n_prefix_first.or(visitor.first_core).or(c_suffix_first);
+    let final_c_term = c_suffix_last.or(visitor.last_core).or(n_prefix_last);
+    visitor.comp.set_termini(final_n_term, final_c_term);
     Ok(visitor.comp)
 }
 
@@ -2232,5 +2267,82 @@ mod tests {
         assert_eq!(visitor.resolve_sub_ref(1, &centroid).unwrap(), Residue::C);
         assert!(visitor.resolve_sub_ref(2, &centroid).is_err());
         assert!(visitor.resolve_sub_ref(100, &centroid).is_err());
+    }
+
+    #[test]
+    fn aa_composition_visitor_tracks_exact_termini_across_overhangs_deletes_and_empty_core()
+    -> anyhow::Result<()> {
+        use crate::delta_codec::{DeltaDecodeContext, encode_member_frame, resolve_decode_luts};
+        use crate::tables::FrozenStaticCdfTables;
+        use Residue::{A, C, D, E, G, K, M, P, T};
+        type TerminiCase<'a> = (&'a [Residue], &'a [Residue], u16, Vec<DeltaOp>, u16);
+
+        let tables = FrozenStaticCdfTables::default_biological();
+        let luts = resolve_decode_luts(&tables);
+        let centroid = vec![A, C, D, E, G, K];
+        let bins = vec![EntropyBin::Conserved; centroid.len()];
+        let centroid_comp = AaComposition::from_residues(&centroid);
+        let ctx = DeltaDecodeContext::new(&tables, &luts, &centroid, &bins, 85);
+
+        let cases: &[TerminiCase<'_>] = &[
+            (&[P, A, E], &[], 0, vec![], 3),
+            (&[], &[T, G, D], 0, vec![], 3),
+            (&[M], &[E], 2, vec![], 2),
+            (
+                &[],
+                &[],
+                1,
+                vec![
+                    DeltaOp::Insert { residues: vec![P] },
+                    DeltaOp::Match {
+                        len: NonZeroU16::new(2).unwrap(),
+                    },
+                    DeltaOp::Delete {
+                        len: NonZeroU16::new(1).unwrap(),
+                    },
+                    DeltaOp::Substitute {
+                        ranks: vec![SubRank::R0],
+                    },
+                ],
+                4,
+            ),
+            (
+                &[T],
+                &[D],
+                1,
+                vec![DeltaOp::Match {
+                    len: NonZeroU16::new(3).unwrap(),
+                }],
+                5,
+            ),
+            (&[], &[], 0, vec![], 0),
+        ];
+
+        for (n_prefix, c_suffix, start_pos, ops, expected_len) in cases {
+            let delta = SequenceDelta {
+                start_pos: *start_pos,
+                ops: ops.clone(),
+            };
+            let frame_bytes =
+                encode_member_frame(&tables, &centroid, &bins, 85, n_prefix, c_suffix, &delta)?;
+            let mut full_seq = Vec::new();
+            let _ = decode_record_to_sequence_and_span_with_lut_into(
+                &ctx,
+                &frame_bytes,
+                *expected_len,
+                &mut full_seq,
+            )?;
+            let via_visitor =
+                decode_record_to_aa_composition_with_lut(&ctx, centroid_comp, &frame_bytes)?;
+            let via_full = AaComposition::from_residues(&full_seq);
+            assert_eq!(via_visitor, via_full);
+            assert_eq!(via_visitor.n_term(), full_seq.first().copied());
+            assert_eq!(via_visitor.c_term(), full_seq.last().copied());
+            assert_eq!(
+                via_visitor.isoelectric_point().to_bits(),
+                via_full.isoelectric_point().to_bits()
+            );
+        }
+        Ok(())
     }
 }

@@ -287,6 +287,28 @@ pub fn append_unpacked_residues_5bit_into(
     true
 }
 
+/// Extracts a single 5-bit packed [`Residue`] at 0-based index `pos` in $O(1)$ without unpacking.
+/// Returns `None` if `packed` is too short for `pos + 1` residues or the 5-bit code is invalid (`26..=31`).
+#[inline]
+#[must_use]
+pub fn unpack_5bit_residue_at(packed: &[u8], pos: usize) -> Option<Residue> {
+    let bit_pos = pos.checked_mul(5)?;
+    let byte_idx = bit_pos >> 3;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "masked with 7, so bit_shift is strictly in 0..=7"
+    )]
+    let bit_shift = (bit_pos & 7) as u32;
+    let b0 = u16::from(*packed.get(byte_idx)?);
+    let b1 = if bit_shift > 3 {
+        u16::from(*packed.get(byte_idx + 1)?)
+    } else {
+        0
+    };
+    let code = (((b0 | (b1 << 8)) >> bit_shift) & 0x1F) as u8;
+    Residue::from_u5(code)
+}
+
 /// Validates and accumulates `len` 5-bit packed residues from `packed` into an [`crate::biophysics::AaComposition`]
 /// (`0` heap allocations, `INV-PVPACK-OVERHANG-1`). Returns `false` if `packed` is shorter than
 /// `packed_5bit_byte_len(len)` or contains any invalid 5-bit residue code (`26..=31`).
