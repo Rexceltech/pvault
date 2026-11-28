@@ -21,6 +21,10 @@
 //!   `T_JET == 1.0` on 100%-conserved covered columns and `0.0` on zero-homolog overhangs.
 //! - `INV-GEMME-MIN-DIST-AND-COMBINE-5`: $O(N \cdot L)$ single-pass $d_{\min}$ accumulation and
 //!   active-site quantile-matched rank-normalized combination calibrated to canonical bit scale.
+//! - `INV-GEMME-DEFF-MONOTONE-6` & `INV-GEMME-DEFF-CONTINUOUS-7`: Right-censored dead-zone convex
+//!   L-estimator `d_eff(d1, d2)` guaranteeing exact IEEE-754 `f32` homolog-addition and coordinate
+//!   monotonicity, global 1-Lipschitz C^0 continuity, exact diagonal identity `d_eff(d, d) == d`,
+//!   and bounded singleton regularization on `[d1, max(d1, 1.0)]`.
 
 use super::msa_mi::SampledRowBitmask;
 use super::{FLAT_MSA_GAP_BYTE, MAX_EPISTASIS_SAMPLED_ROWS, canonical_aa_index};
@@ -767,11 +771,44 @@ fn compute_calibrated_indep_landscape(
     Some(scaled)
 }
 
-/// Outlier-robust 2nd-minimum gap threshold for Laine et al. (2019, MBE 36:2604) `d_min` guard.
-/// When the closest homolog carrying mutation `a` is an isolated outlier separated from the
-/// second-closest homolog by more than `0.05` normalized evolutionary distance (`~5 / L_eff`),
-/// GEMME substitutes the second-smallest distance to suppress single-sequence alignment artifacts.
+/// Dead-zone gap tolerance `tau` for the monotone right-censored 2nd-minimum GEMME distance
+/// regularizer (`INV-GEMME-DEFF-MONOTONE-6`, Laine et al. 2019 *MBE* 36:2604).
+/// Corroborated homolog pairs with `d2_tilde - d1 <= tau` incur zero regularization penalty.
 const GEMME_SECOND_MIN_OUTLIER_GAP: f32 = 0.05;
+
+/// Convex shrinkage weight `alpha` in `(0, 1]` applied to excess second-minimum distance
+/// `max(0, d2_tilde - d1 - tau)` in [`effective_gemme_min_dist`].
+const GEMME_SECOND_MIN_SHRINKAGE_ALPHA: f32 = 0.50;
+
+/// Evaluates the continuous, IEEE-754-monotone right-censored L-estimator `d_eff(d1, d2)` over the
+/// first two evolutionary distance order statistics (`INV-GEMME-DEFF-MONOTONE-6`,
+/// `INV-GEMME-DEFF-CONTINUOUS-7`).
+///
+/// For finite `d1 >= 0` and `d2` in `[d1, +inf]` (where `d2 = +inf` denotes a singleton
+/// observation), defines `d_ceil = max(d1, 1.0)`, `d2_tilde = clamp(d2, d1, d_ceil)` (or `d_ceil`
+/// when `d2` is non-finite), and:
+/// `d_eff(d1, d2) = clamp(max(d1, (1 - alpha) * d1 + alpha * (d2_tilde - tau)), d1, d2_tilde)`.
+///
+/// Expressing the affine branch as `(1 - alpha) * d1 + alpha * (d2_tilde - tau)` rather than
+/// `d1 + alpha * (d2_tilde - d1 - tau)` avoids subtraction cancellation in `d1`, preserving exact
+/// non-decreasing monotonicity in both arguments under IEEE-754 `f32` rounding.
+#[inline]
+fn effective_gemme_min_dist(d1: f32, d2: f32) -> f32 {
+    if !d1.is_finite() {
+        return d1;
+    }
+    let d1_clean = if d1 <= 0.0 { 0.0 } else { d1 };
+    let d_ceil = d1_clean.max(1.0);
+    let d2_tilde = if d2.is_finite() {
+        d2.clamp(d1_clean, d_ceil)
+    } else {
+        d_ceil
+    };
+    let one_minus_alpha = 1.0 - GEMME_SECOND_MIN_SHRINKAGE_ALPHA;
+    let shrunk = one_minus_alpha * d1_clean
+        + GEMME_SECOND_MIN_SHRINKAGE_ALPHA * (d2_tilde - GEMME_SECOND_MIN_OUTLIER_GAP);
+    d1_clean.max(shrunk).clamp(d1_clean, d2_tilde)
+}
 
 /// Minimum globally aligned (`>= 50%` active-column coverage) homolog rows required before global
 /// sequence-distance epistasis contributes non-zero weight (Laine et al. 2019 50%-gap filter).
@@ -919,11 +956,7 @@ fn finalize_raw_epistatic_scores(
                 continue;
             }
             let d2 = min_dist_2[c][a];
-            let d_eff = if d2.is_finite() && (d2 - d1) > GEMME_SECOND_MIN_OUTLIER_GAP {
-                d2
-            } else {
-                d1
-            };
+            let d_eff = effective_gemme_min_dist(d1, d2);
             eff_dist[c][a] = d_eff;
             observed_non_wt += 1;
             if d_eff > d_max {
@@ -1014,4 +1047,276 @@ fn quantile_match_epistatic_to_indep(
     }
 
     qnorm_epi
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_monotonicity_grid() -> Vec<f32> {
+        let mut vals = Vec::with_capacity(140);
+        for i in 0..=100u16 {
+            vals.push(f32::from(i) * 0.01);
+        }
+        for &extra in &[
+            0.0001_f32,
+            0.001,
+            0.0199,
+            0.02,
+            0.0201,
+            0.0499,
+            0.05,
+            0.0501,
+            0.0699,
+            0.07,
+            0.0701,
+            0.5999,
+            0.60,
+            0.6001,
+            0.9499,
+            0.95,
+            0.9501,
+            0.9999,
+            1.0_f32.next_up(),
+            1.25,
+            2.0,
+        ] {
+            vals.push(extra);
+        }
+        vals.sort_by(f32::total_cmp);
+        vals.dedup();
+        vals
+    }
+
+    #[test]
+    fn effective_gemme_min_dist_dense_grid_and_ulp_monotonicity() {
+        let grid = build_monotonicity_grid();
+        for (i, &d1) in grid.iter().enumerate() {
+            let d_inf = effective_gemme_min_dist(d1, f32::INFINITY);
+            assert!(
+                d_inf.is_finite(),
+                "singleton d_eff must be finite for d1={d1}"
+            );
+            assert!(
+                d_inf >= d1 && d_inf <= d1.max(1.0),
+                "singleton d_eff={d_inf} out of [{d1}, {}]",
+                d1.max(1.0)
+            );
+            let mut prev_d2_val = d1;
+            for &d2 in &grid[i..] {
+                let val = effective_gemme_min_dist(d1, d2);
+                assert!(val.is_finite(), "d_eff must be finite for ({d1}, {d2})");
+                assert!(
+                    val >= d1 && val <= d1.max(1.0),
+                    "d_eff({d1}, {d2})={val} outside [{d1}, {}]",
+                    d1.max(1.0)
+                );
+                assert!(
+                    val >= prev_d2_val,
+                    "non-monotone in d2 at d1={d1}, d2={d2}: {val} < {prev_d2_val}"
+                );
+                assert!(
+                    val <= d_inf,
+                    "homolog addition increased d_eff: d_eff({d1}, {d2})={val} > d_eff({d1}, inf)={d_inf}"
+                );
+                prev_d2_val = val;
+
+                // ULP-level monotonicity in both coordinates
+                let d1_up = d1.next_up();
+                if d1_up <= d2 {
+                    let v_d1_up = effective_gemme_min_dist(d1_up, d2);
+                    assert!(
+                        v_d1_up >= val,
+                        "ULP regression in d1 at ({d1}, {d2}): {v_d1_up} < {val}"
+                    );
+                }
+                let d2_up = d2.next_up();
+                let v_d2_up = effective_gemme_min_dist(d1, d2_up);
+                assert!(
+                    v_d2_up >= val,
+                    "ULP regression in d2 at ({d1}, {d2}): {v_d2_up} < {val}"
+                );
+            }
+        }
+
+        // Fixed d2, increasing d1 <= d2 (including d2 = +inf)
+        let mut d2_candidates = grid.clone();
+        d2_candidates.push(f32::INFINITY);
+        for &d2 in &d2_candidates {
+            let mut prev = 0.0_f32;
+            for &d1 in &grid {
+                if d1 > d2 {
+                    break;
+                }
+                let val = effective_gemme_min_dist(d1, d2);
+                assert!(
+                    val >= prev,
+                    "non-monotone in d1 at fixed d2={d2}: d1={d1} gave {val} < {prev}"
+                );
+                prev = val;
+            }
+        }
+    }
+
+    #[test]
+    fn effective_gemme_min_dist_continuity_and_lipschitz_bound() {
+        let delta = 1e-4_f32;
+        let eps = 1e-5_f32;
+        for &d1 in &[0.0_f32, 0.02, 0.15, 0.50, 0.90, 0.98] {
+            let mut prev = effective_gemme_min_dist(d1, d1);
+            let mut step = 1u32;
+            loop {
+                let d2 = d1 + f32::from(u16::try_from(step).expect("step fits u16")) * delta;
+                let cur = effective_gemme_min_dist(d1, d2);
+                let jump = cur - prev;
+                assert!(
+                    jump >= 0.0 && jump <= GEMME_SECOND_MIN_SHRINKAGE_ALPHA * delta + eps,
+                    "discontinuity or Lipschitz violation in d2 at d1={d1}, d2={d2}: jump={jump}"
+                );
+                prev = cur;
+                if d2 >= 1.05 {
+                    break;
+                }
+                step += 1;
+            }
+            // Right-censoring continuity at d2 = 1.0 -> +inf
+            assert_eq!(
+                effective_gemme_min_dist(d1, 1.0).to_bits(),
+                effective_gemme_min_dist(d1, f32::INFINITY).to_bits(),
+                "d_eff must saturate continuously at d2 = 1.0 for d1={d1}"
+            );
+        }
+
+        // 1-Lipschitz continuity in d1 at fixed d2 (including former gap threshold and singleton)
+        for &d2 in &[0.05_f32, 0.10, 0.60, 1.0, f32::INFINITY] {
+            let upper = if d2.is_finite() { d2 } else { 1.05 };
+            let mut prev = effective_gemme_min_dist(0.0, d2);
+            let mut step = 1u32;
+            loop {
+                let d1 = f32::from(u16::try_from(step).expect("step fits u16")) * delta;
+                if d1 > upper {
+                    break;
+                }
+                let cur = effective_gemme_min_dist(d1, d2);
+                let jump = cur - prev;
+                assert!(
+                    jump >= 0.0 && jump <= delta + eps,
+                    "discontinuity or 1-Lipschitz violation in d1 at d1={d1}, d2={d2}: jump={jump}"
+                );
+                prev = cur;
+                step += 1;
+            }
+        }
+    }
+
+    #[test]
+    fn effective_gemme_min_dist_diagonal_singleton_and_defensive_bounds() {
+        for &d in &[0.0_f32, 0.01, 0.02, 0.05, 0.25, 0.60, 1.0, 1.75, f32::MAX] {
+            let diag = effective_gemme_min_dist(d, d);
+            assert_eq!(
+                diag.to_bits(),
+                d.to_bits(),
+                "exact diagonal identity violated for d={d}: got {diag}"
+            );
+        }
+
+        // Singleton artifact (0.02, +inf) must be regularized >= supported (0.02, 0.60) > corroborated (0.02, 0.05)
+        let d_corr = effective_gemme_min_dist(0.02, 0.05);
+        let d_supp = effective_gemme_min_dist(0.02, 0.60);
+        let d_sing = effective_gemme_min_dist(0.02, f32::INFINITY);
+        assert_eq!(d_corr.to_bits(), 0.02_f32.to_bits());
+        assert!(
+            d_sing >= d_supp && d_supp > d_corr,
+            "expected singleton ({d_sing}) >= supported ({d_supp}) > corroborated ({d_corr})"
+        );
+
+        // Defensive edge-case handling
+        assert_eq!(
+            effective_gemme_min_dist(-0.0, 0.0).to_bits(),
+            0.0_f32.to_bits()
+        );
+        assert_eq!(
+            effective_gemme_min_dist(-0.5, -0.2).to_bits(),
+            0.0_f32.to_bits()
+        );
+        assert_eq!(
+            effective_gemme_min_dist(0.4, 0.1).to_bits(),
+            0.4_f32.to_bits()
+        );
+        assert_eq!(
+            effective_gemme_min_dist(0.2, f32::NAN).to_bits(),
+            effective_gemme_min_dist(0.2, f32::INFINITY).to_bits()
+        );
+        assert_eq!(
+            effective_gemme_min_dist(0.2, f32::NEG_INFINITY).to_bits(),
+            effective_gemme_min_dist(0.2, f32::INFINITY).to_bits()
+        );
+        assert!(!effective_gemme_min_dist(f32::INFINITY, f32::INFINITY).is_finite());
+        assert!(effective_gemme_min_dist(f32::NAN, 0.5).is_nan());
+    }
+
+    #[test]
+    fn finalize_raw_epistatic_scores_homolog_addition_monotonicity_and_eq5_eq6_order() {
+        let q_norm = [0u8, 1u8];
+        let t_jet = [0.80_f32, 0.50_f32];
+        let active_cols = [0usize, 1usize];
+
+        let mut min_d1 = [[f32::INFINITY; 20]; 2];
+        let mut min_d2 = [[f32::INFINITY; 20]; 2];
+        min_d1[0][0] = 0.0;
+        min_d2[0][0] = 0.0;
+        min_d1[1][1] = 0.0;
+        min_d2[1][1] = 0.0;
+
+        // Col 0 mutations:
+        // aa=1: corroborated close pair (0.02, 0.05)
+        min_d1[0][1] = 0.02;
+        min_d2[0][1] = 0.05;
+        // aa=2: supported close+distant pair (0.02, 0.60)
+        min_d1[0][2] = 0.02;
+        min_d2[0][2] = 0.60;
+        // aa=3: singleton artifact (0.02, +inf)
+        min_d1[0][3] = 0.02;
+        min_d2[0][3] = f32::INFINITY;
+        // aa=4: extreme singleton at d1 = 1.0 (must still beat unobserved aa=5)
+        min_d1[0][4] = 1.0;
+        min_d2[0][4] = f32::INFINITY;
+
+        let (raw_base, _) =
+            finalize_raw_epistatic_scores(&q_norm, &t_jet, &active_cols, &min_d1, &min_d2);
+        assert_eq!(raw_base[0][0], 0.0);
+        assert!(
+            raw_base[0][3] <= raw_base[0][2] && raw_base[0][2] < raw_base[0][1],
+            "singleton ({}) must score <= supported ({}) < corroborated ({})",
+            raw_base[0][3],
+            raw_base[0][2],
+            raw_base[0][1]
+        );
+        assert!(
+            raw_base[0][4] > raw_base[0][5],
+            "observed extreme singleton ({}) must strictly beat Eq.6 unobserved ({})",
+            raw_base[0][4],
+            raw_base[0][5]
+        );
+
+        // Adding a second homolog at any d_new in [0, 1] carrying singleton aa=3 must NEVER decrease raw_epi[0][3]
+        for &d_new in &[0.0_f32, 0.01, 0.02, 0.05, 0.07, 0.25, 0.60, 0.99, 1.0] {
+            let mut d1_after = min_d1;
+            let mut d2_after = min_d2;
+            if d_new < d1_after[0][3] {
+                d2_after[0][3] = d1_after[0][3];
+                d1_after[0][3] = d_new;
+            } else if d_new < d2_after[0][3] {
+                d2_after[0][3] = d_new;
+            }
+            let (raw_after, _) =
+                finalize_raw_epistatic_scores(&q_norm, &t_jet, &active_cols, &d1_after, &d2_after);
+            assert!(
+                raw_after[0][3] >= raw_base[0][3],
+                "adding homolog at d_new={d_new} penalized aa=3: {} < {}",
+                raw_after[0][3],
+                raw_base[0][3]
+            );
+        }
+    }
 }
