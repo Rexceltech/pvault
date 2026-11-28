@@ -854,6 +854,7 @@ fn lane1a_5a_omp_beta_barrel_pross_abstention_and_coherence_rule3() {
         Some(ProssRescueAbstention::OuterMembraneBetaBarrel)
     );
 
+    let mut mpnn_cache = crate::chain_eval::mpnn::ChainMpnnCache::default();
     let (rep_orphan, orphan_pross_abs, _) =
         evaluate_standalone_3d_rescue_without_cluster_with_abstention(
             &StandaloneRescueInput {
@@ -868,7 +869,7 @@ fn lane1a_5a_omp_beta_barrel_pross_abstention_and_coherence_rule3() {
                 cofactor_pocket_mask: &[],
                 mpnn_models: None,
             },
-            None,
+            &mut mpnn_cache,
         );
     assert!(rep_orphan.pross_rescue_mutations.is_empty());
     assert_eq!(

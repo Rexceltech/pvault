@@ -6,14 +6,11 @@
 //! factoring), and `PVMPNN01` v2 zero-copy `[N/16][K][16]` + `[N%16][K]` BLIS panel streaming
 //! with L1D-resident `MC=36 x KC=128 x NR=16` blocking.
 
-use crate::mpnn::format::{DecLayerWeights, EncLayerWeights, LayerNormWeights, LinearWeights};
+use crate::mpnn::format::{EncLayerWeights, LayerNormWeights, LinearWeights};
 
-/// Residue tile width for L2-cache-resident edge-MLP streaming (`B_q <= 16`).
-pub(crate) const EDGE_TILE_RESIDUES: usize = 16;
-
-/// Upper bound (`4,194,304` `f32` = `16 MiB`) for hoisting `W1_edge * h_E` across multi-level
-/// tied-ddG or multi-order causal decoding; larger chains stream `W1_edge * h_E` per `B_q` tile.
-pub(crate) const MAX_HOISTED_W1_E_FLOATS: usize = 4_194_304;
+/// Residue tile width for L2-cache-resident edge-MLP streaming (`B_q <= 8`, `8 * 48 = 384 = 64 * 6`
+/// exact `6x16` microkernel tiles; `w1_e_tile + tile_a + tile_b + W2 + W3 ~= 716 KiB < 1 MiB` L2).
+pub(crate) const EDGE_TILE_RESIDUES: usize = 8;
 
 /// Canonical Dauparas `EncLayer` / `DecLayer` neighbor-sum divisor (`scale = 30.0`).
 pub(crate) const MPNN_MESSAGE_SCALE: f32 = 30.0;
@@ -21,8 +18,29 @@ pub(crate) const MPNN_MESSAGE_SCALE: f32 = 30.0;
 /// Canonical `PyTorch` `nn.LayerNorm` epsilon (`1e-5`).
 const LAYER_NORM_EPS: f32 = 1e-5;
 
+/// L1D-resident panel group width (`2` panels × `8 KiB` = `16 KiB` + `3 KiB` `x6` + `0.75 KiB`
+/// `out` = `19.75 KiB << 32 KiB` L1D): exact divisor of `N/16 = 8` (`D = 128`) and `N/16 = 32`
+/// (`D_ff = 512`), loads every `W` panel ONCE per `k0` block, and reuses `x6` across a branchless
+/// pair of `6x16` microkernels with zero L1D set-associativity conflict misses
+/// (`INV-MPNN-GEMM-MC-2`).
+const GEMM_NC_PANELS: usize = 2;
+
 /// L1D-resident inner depth block (`KC = 128`; `128 * 16 * 4 B = 8 KiB` for pre-packed `W` panel).
 const GEMM_KC: usize = 128;
+
+/// L2-resident FFN row tile (`144 = 24 * 6`; `144 * 512 * 4 B = 295 KiB` `ffn_hidden` +
+/// `74 KiB` `dh` + `256 KiB` weights = `625 KiB < 1 MiB` L2 across all `L <= 2,048`).
+const FFN_TILE_ROWS: usize = 144;
+
+/// Precomputed per-edge tied-decoder tree metadata for a single residue tile `q0..q1`
+/// (`<= 384 * 8 B = 3 KiB` L1D-resident at `B_q = 8, K = 48`).
+#[derive(Copy, Clone, Debug, Default)]
+pub(crate) struct TiedTileEdgeMeta {
+    pub(crate) nbr_idx: u32,
+    pub(crate) pair_lv: u16,
+    pub(crate) p_lt_q: u8,
+    pub(crate) _pad: u8,
+}
 
 /// Reusable flat 1D scratch workspace eliminating hot-loop heap allocations across MPNN passes.
 #[derive(Clone, Debug, Default)]
@@ -37,6 +55,8 @@ pub struct MpnnScratch {
     pub(crate) tile_a: Vec<f32>,
     pub(crate) tile_b: Vec<f32>,
     pub(crate) tile_c: Vec<f32>,
+    pub(crate) w1_e_tile: Vec<f32>,
+    pub(crate) tied_edge_meta: Vec<TiedTileEdgeMeta>,
     pub(crate) node_self: Vec<f32>,
     pub(crate) node_nbr: Vec<f32>,
     pub(crate) node_seq: Vec<f32>,
@@ -44,7 +64,6 @@ pub struct MpnnScratch {
     pub(crate) dh: Vec<f32>,
     pub(crate) ffn_hidden: Vec<f32>,
     pub(crate) h_s: Vec<f32>,
-    pub(crate) w1_e_cache: Vec<f32>,
     pub(crate) h_v_levels_prev: Vec<f32>,
     pub(crate) h_v_levels_cur: Vec<f32>,
     pub(crate) dh_levels: Vec<f32>,
@@ -323,29 +342,6 @@ pub(crate) fn add_self_nbr_in_place(dst: &mut [f32], a: &[f32], b: &[f32]) {
     }
 }
 
-/// 8-wide chunked `dst[i] += a[i] + b[i] + c[i]`.
-#[inline]
-pub(crate) fn add_self_nbr_seq_in_place(dst: &mut [f32], a: &[f32], b: &[f32], c: &[f32]) {
-    let (dc, dr) = dst.as_chunks_mut::<8>();
-    let (ac, ar) = a.as_chunks::<8>();
-    let (bc, br) = b.as_chunks::<8>();
-    let (cc, cr) = c.as_chunks::<8>();
-    let n8 = dc.len().min(ac.len()).min(bc.len()).min(cc.len());
-    for (((dv, av), bv), cv) in dc[..n8]
-        .iter_mut()
-        .zip(&ac[..n8])
-        .zip(&bc[..n8])
-        .zip(&cc[..n8])
-    {
-        for i in 0..8 {
-            dv[i] += av[i] + bv[i] + cv[i];
-        }
-    }
-    for (((dv, &av), &bv), &cv) in dr.iter_mut().zip(ar).zip(br).zip(cr) {
-        *dv += av + bv + cv;
-    }
-}
-
 /// Zero-`memcpy` fused 8-wide `dst[i] = base[i] + a[i] + b[i]` (eliminates `w1_e_cache` copy).
 #[inline]
 pub(crate) fn write_fused_w1_e_add2(dst: &mut [f32], base: &[f32], a: &[f32], b: &[f32]) {
@@ -583,9 +579,221 @@ fn dot_1x1(x0: &[f32], w0: &[f32]) -> f32 {
     r
 }
 
+#[derive(Copy, Clone)]
+struct GemmPanelGroupSpec {
+    rows: usize,
+    k0: usize,
+    kb: usize,
+    n_blk0: usize,
+    n_blk1: usize,
+    load_out: bool,
+}
+
+#[inline]
+fn load_panel_group_biases(
+    bias: Option<&[f32]>,
+    n_blk0: usize,
+    group_len: usize,
+    load_out: bool,
+) -> (bool, [[f32; 16]; GEMM_NC_PANELS]) {
+    let mut out = [[0.0_f32; 16]; GEMM_NC_PANELS];
+    if load_out {
+        return (false, out);
+    }
+    let Some(b) = bias else {
+        return (false, out);
+    };
+    for (p, dst) in out.iter_mut().enumerate().take(group_len) {
+        let n0 = (n_blk0 + p) * 16;
+        dst.copy_from_slice(&b[n0..n0 + 16]);
+    }
+    (true, out)
+}
+
+#[inline]
+fn matmul_panel_pair_k128(
+    x: &[f32],
+    w: PackedWeights<'_>,
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+    spec: GemmPanelGroupSpec,
+) {
+    let n_out = w.out_dim;
+    let n0_a = spec.n_blk0 * 16;
+    let n0_b = n0_a + 16;
+    let (Ok(panel_a), Ok(panel_b)) = (
+        <&[[f32; 16]; GEMM_KC]>::try_from(w.panel_slice(spec.n_blk0, 0, GEMM_KC)),
+        <&[[f32; 16]; GEMM_KC]>::try_from(w.panel_slice(spec.n_blk0 + 1, 0, GEMM_KC)),
+    ) else {
+        return;
+    };
+    let (has_bias, biases) = load_panel_group_biases(bias, spec.n_blk0, 2, spec.load_out);
+    let bias_a = has_bias.then_some(&biases[0]);
+    let bias_b = has_bias.then_some(&biases[1]);
+
+    let x_rows_128 = x[..spec.rows * GEMM_KC].as_chunks::<GEMM_KC>().0;
+    let mut m = 0;
+    while m + 6 <= spec.rows {
+        if let Ok(x6) = <&[[f32; GEMM_KC]; 6]>::try_from(&x_rows_128[m..m + 6]) {
+            gemm_kernel_6x16_k128(
+                x6,
+                panel_a,
+                out,
+                GemmTileCoord {
+                    x_k_in: GEMM_KC,
+                    k0: 0,
+                    out_stride: n_out,
+                    n0: n0_a,
+                    m0: m,
+                    load_out: spec.load_out,
+                },
+                bias_a,
+            );
+            gemm_kernel_6x16_k128(
+                x6,
+                panel_b,
+                out,
+                GemmTileCoord {
+                    x_k_in: GEMM_KC,
+                    k0: 0,
+                    out_stride: n_out,
+                    n0: n0_b,
+                    m0: m,
+                    load_out: spec.load_out,
+                },
+                bias_b,
+            );
+        }
+        m += 6;
+    }
+    while m < spec.rows {
+        let x_row = &x_rows_128[m];
+        let off_a = m * n_out + n0_a;
+        gemm_kernel_1x16(
+            x_row,
+            panel_a,
+            &mut out[off_a..off_a + 16],
+            bias_a,
+            spec.load_out,
+        );
+        let off_b = m * n_out + n0_b;
+        gemm_kernel_1x16(
+            x_row,
+            panel_b,
+            &mut out[off_b..off_b + 16],
+            bias_b,
+            spec.load_out,
+        );
+        m += 1;
+    }
+}
+
+#[inline]
+fn matmul_panel_group_k128(
+    x: &[f32],
+    w: PackedWeights<'_>,
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+    spec: GemmPanelGroupSpec,
+) {
+    if spec.n_blk1 - spec.n_blk0 == 2 {
+        matmul_panel_pair_k128(x, w, bias, out, spec);
+        return;
+    }
+    let n_out = w.out_dim;
+    let n0 = spec.n_blk0 * 16;
+    let Ok(panel_128) = <&[[f32; 16]; GEMM_KC]>::try_from(w.panel_slice(spec.n_blk0, 0, GEMM_KC))
+    else {
+        return;
+    };
+    let (has_bias, biases) = load_panel_group_biases(bias, spec.n_blk0, 1, spec.load_out);
+    let pass_bias = has_bias.then_some(&biases[0]);
+
+    let x_rows_128 = x[..spec.rows * GEMM_KC].as_chunks::<GEMM_KC>().0;
+    let mut m = 0;
+    while m + 6 <= spec.rows {
+        if let Ok(x6) = <&[[f32; GEMM_KC]; 6]>::try_from(&x_rows_128[m..m + 6]) {
+            gemm_kernel_6x16_k128(
+                x6,
+                panel_128,
+                out,
+                GemmTileCoord {
+                    x_k_in: GEMM_KC,
+                    k0: 0,
+                    out_stride: n_out,
+                    n0,
+                    m0: m,
+                    load_out: spec.load_out,
+                },
+                pass_bias,
+            );
+        }
+        m += 6;
+    }
+    while m < spec.rows {
+        let x_row = &x_rows_128[m];
+        let out_slice = &mut out[m * n_out + n0..m * n_out + n0 + 16];
+        gemm_kernel_1x16(x_row, panel_128, out_slice, pass_bias, spec.load_out);
+        m += 1;
+    }
+}
+
+#[inline]
+fn matmul_panel_group_generic(
+    x: &[f32],
+    w: PackedWeights<'_>,
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+    spec: GemmPanelGroupSpec,
+) {
+    let n_out = w.out_dim;
+    let k_in = w.in_dim;
+    let group_len = spec.n_blk1 - spec.n_blk0;
+    let (has_bias, biases) = load_panel_group_biases(bias, spec.n_blk0, group_len, spec.load_out);
+
+    let mut panels: [&[[f32; 16]]; GEMM_NC_PANELS] = [&[]; GEMM_NC_PANELS];
+    for (p, slot) in panels.iter_mut().enumerate().take(group_len) {
+        *slot = w.panel_slice(spec.n_blk0 + p, spec.k0, spec.kb);
+    }
+
+    let mut m = 0;
+    while m + 6 <= spec.rows {
+        for p in 0..group_len {
+            let n0 = (spec.n_blk0 + p) * 16;
+            let pass_bias = has_bias.then_some(&biases[p]);
+            gemm_kernel_6x16(
+                x,
+                panels[p],
+                out,
+                GemmTileCoord {
+                    x_k_in: k_in,
+                    k0: spec.k0,
+                    out_stride: n_out,
+                    n0,
+                    m0: m,
+                    load_out: spec.load_out,
+                },
+                pass_bias,
+            );
+        }
+        m += 6;
+    }
+    while m < spec.rows {
+        let x_row = &x[m * k_in + spec.k0..m * k_in + spec.k0 + spec.kb];
+        for p in 0..group_len {
+            let n0 = (spec.n_blk0 + p) * 16;
+            let pass_bias = has_bias.then_some(&biases[p]);
+            let out_slice = &mut out[m * n_out + n0..m * n_out + n0 + 16];
+            gemm_kernel_1x16(x_row, panels[p], out_slice, pass_bias, spec.load_out);
+        }
+        m += 1;
+    }
+}
+
 /// Computes batched `out[m, n] = (accumulate ? out[m, n] : bias[n]) + dot(x[m], w[n])` directly
-/// over zero-copy pre-packed `[N/16][K][16]` BLIS panels (`8 KiB` `KC=128` panels pinned in L1D,
-/// zero runtime weight packing, zero stack panel zeroing).
+/// over zero-copy pre-packed `[N/16][K][16]` BLIS panels using L1D-resident `NC=3`-panel grouping
+/// (`24 KiB W + 3 KiB x6 < 32 KiB L1D`, `INV-MPNN-GEMM-MC-2`), zero runtime weight packing, and
+/// exact row-major tail handling.
 pub(crate) fn matmul_nt_packed(
     x: &[f32],
     w: PackedWeights<'_>,
@@ -599,71 +807,28 @@ pub(crate) fn matmul_nt_packed(
     let num_panels = n_out / 16;
     let n_blocks16 = num_panels * 16;
 
-    for n_blk in 0..num_panels {
-        let n0 = n_blk * 16;
-        let b16 = if accumulate {
-            None
-        } else {
-            bias.map(|b| {
-                let mut arr = [0.0_f32; 16];
-                arr.copy_from_slice(&b[n0..n0 + 16]);
-                arr
-            })
-        };
+    if num_panels > 0 && rows > 0 && k_in > 0 {
         let mut k0 = 0;
         while k0 < k_in {
             let kb = (k_in - k0).min(GEMM_KC);
-            let panel = w.panel_slice(n_blk, k0, kb);
             let load_out = accumulate || k0 > 0;
-            let pass_bias = if k0 == 0 { b16.as_ref() } else { None };
-            let mut m = 0;
-            if k_in == GEMM_KC
-                && let Ok(panel_128) = <&[[f32; 16]; GEMM_KC]>::try_from(panel)
-            {
-                let x_rows_128 = x[..rows * GEMM_KC].as_chunks::<GEMM_KC>().0;
-                while m + 6 <= rows {
-                    if let Ok(x6) = <&[[f32; GEMM_KC]; 6]>::try_from(&x_rows_128[m..m + 6]) {
-                        gemm_kernel_6x16_k128(
-                            x6,
-                            panel_128,
-                            out,
-                            GemmTileCoord {
-                                x_k_in: GEMM_KC,
-                                k0: 0,
-                                out_stride: n_out,
-                                n0,
-                                m0: m,
-                                load_out,
-                            },
-                            pass_bias,
-                        );
-                    }
-                    m += 6;
+            let mut n_blk0 = 0;
+            while n_blk0 < num_panels {
+                let n_blk1 = (n_blk0 + GEMM_NC_PANELS).min(num_panels);
+                let spec = GemmPanelGroupSpec {
+                    rows,
+                    k0,
+                    kb,
+                    n_blk0,
+                    n_blk1,
+                    load_out,
+                };
+                if k_in == GEMM_KC && kb == GEMM_KC {
+                    matmul_panel_group_k128(x, w, bias, out, spec);
+                } else {
+                    matmul_panel_group_generic(x, w, bias, out, spec);
                 }
-            } else {
-                while m + 6 <= rows {
-                    gemm_kernel_6x16(
-                        x,
-                        panel,
-                        out,
-                        GemmTileCoord {
-                            x_k_in: k_in,
-                            k0,
-                            out_stride: n_out,
-                            n0,
-                            m0: m,
-                            load_out,
-                        },
-                        pass_bias,
-                    );
-                    m += 6;
-                }
-            }
-            while m < rows {
-                let x_row = &x[m * k_in + k0..m * k_in + k0 + kb];
-                let out_slice = &mut out[m * n_out + n0..m * n_out + n0 + 16];
-                gemm_kernel_1x16(x_row, panel, out_slice, pass_bias, load_out);
-                m += 1;
+                n_blk0 = n_blk1;
             }
             k0 += kb;
         }
@@ -687,8 +852,9 @@ pub(crate) fn matmul_nt_packed(
     }
 }
 
-/// Applies `PositionWiseFeedForward`: `W_out(GELU(W_in(h_v)))` over `len` nodes, adding residual
-/// into `h_v` and normalizing via `norm2`.
+/// Applies `PositionWiseFeedForward`: `W_out(GELU(W_in(h_v)))` over `len` nodes in L2-resident
+/// `FFN_TILE_ROWS = 144` chunks (`INV-MPNN-GEMM-MC-2`), adding residual into `h_v` and normalizing
+/// via `norm2`.
 pub(crate) fn apply_ffn_and_norm2(
     h_v: &mut [f32],
     dense_in: &LinearWeights<'_>,
@@ -698,43 +864,87 @@ pub(crate) fn apply_ffn_and_norm2(
     ffn_hidden: &mut Vec<f32>,
     dh: &mut Vec<f32>,
 ) {
+    if len == 0 {
+        return;
+    }
     let d = dense_in.in_dim;
     let d_ff = dense_in.out_dim;
-    ffn_hidden.resize(len * d_ff, 0.0);
-    dh.resize(len * d, 0.0);
+    let max_chunk = FFN_TILE_ROWS.min(len);
+    ffn_hidden.resize(max_chunk * d_ff, 0.0);
+    dh.resize(max_chunk * d, 0.0);
 
-    matmul_nt_packed(
-        h_v,
-        PackedWeights::full(dense_in),
-        dense_in.bias,
-        &mut ffn_hidden[..len * d_ff],
-        len,
-        false,
-    );
-    gelu_in_place(&mut ffn_hidden[..len * d_ff]);
-    matmul_nt_packed(
-        &ffn_hidden[..len * d_ff],
-        PackedWeights::full(dense_out),
-        dense_out.bias,
-        &mut dh[..len * d],
-        len,
-        false,
-    );
-    for i in 0..len {
-        let hv_i = &mut h_v[i * d..(i + 1) * d];
-        let dh_i = &dh[i * d..(i + 1) * d];
-        add_and_layer_norm_in_place(hv_i, dh_i, norm2);
+    let mut r0 = 0;
+    while r0 < len {
+        let r1 = (r0 + FFN_TILE_ROWS).min(len);
+        let chunk = r1 - r0;
+        let hv_chunk = &mut h_v[r0 * d..r1 * d];
+        matmul_nt_packed(
+            hv_chunk,
+            PackedWeights::full(dense_in),
+            dense_in.bias,
+            &mut ffn_hidden[..chunk * d_ff],
+            chunk,
+            false,
+        );
+        gelu_in_place(&mut ffn_hidden[..chunk * d_ff]);
+        matmul_nt_packed(
+            &ffn_hidden[..chunk * d_ff],
+            PackedWeights::full(dense_out),
+            dense_out.bias,
+            &mut dh[..chunk * d],
+            chunk,
+            false,
+        );
+        for i in 0..chunk {
+            let hv_i = &mut hv_chunk[i * d..(i + 1) * d];
+            let dh_i = &dh[i * d..(i + 1) * d];
+            add_and_layer_norm_in_place(hv_i, dh_i, norm2);
+        }
+        r0 = r1;
     }
 }
 
-/// Runs one edge-MLP tile (`tile_edges` rows): `GELU(tile_a) -> W2 -> GELU -> W3 -> tile_c`.
+/// Runs one edge-MLP tile (`tile_edges` rows) in-place via ping-pong `tile_io <-> tile_hidden`:
+/// `GELU(tile_io) -> W2 -> tile_hidden -> GELU -> W3 -> tile_io`, eliminating a 3rd tile buffer.
 #[inline]
-pub(crate) fn run_edge_mlp_tail(
+pub(crate) fn run_edge_mlp_tail_in_place(
+    w2: &LinearWeights<'_>,
+    w3: &LinearWeights<'_>,
+    tile_io: &mut [f32],
+    tile_hidden: &mut [f32],
+    tile_edges: usize,
+) {
+    let d = w2.out_dim;
+    let total = tile_edges * d;
+    gelu_in_place(&mut tile_io[..total]);
+    matmul_nt_packed(
+        &tile_io[..total],
+        PackedWeights::full(w2),
+        w2.bias,
+        &mut tile_hidden[..total],
+        tile_edges,
+        false,
+    );
+    gelu_in_place(&mut tile_hidden[..total]);
+    matmul_nt_packed(
+        &tile_hidden[..total],
+        PackedWeights::full(w3),
+        w3.bias,
+        &mut tile_io[..total],
+        tile_edges,
+        false,
+    );
+}
+
+/// Runs one edge-MLP tile (`tile_edges` rows) writing final output into a separate `tile_out`
+/// buffer (used by Layer-0 tied-ddG Pass 1 so `msg0_fw` remains intact alongside Pass 2 `msg0_bw`).
+#[inline]
+pub(crate) fn run_edge_mlp_tail_into(
     w2: &LinearWeights<'_>,
     w3: &LinearWeights<'_>,
     tile_a: &mut [f32],
     tile_b: &mut [f32],
-    tile_c: &mut [f32],
+    tile_out: &mut [f32],
     tile_edges: usize,
 ) {
     let d = w2.out_dim;
@@ -753,7 +963,7 @@ pub(crate) fn run_edge_mlp_tail(
         &tile_b[..total],
         PackedWeights::full(w3),
         w3.bias,
-        &mut tile_c[..total],
+        &mut tile_out[..total],
         tile_edges,
         false,
     );
@@ -790,7 +1000,6 @@ fn run_encoder_node_update(
     let max_tile_edges = EDGE_TILE_RESIDUES.min(len) * k_eff;
     scratch.tile_a.resize(max_tile_edges * d, 0.0);
     scratch.tile_b.resize(max_tile_edges * d, 0.0);
-    scratch.tile_c.resize(max_tile_edges * d, 0.0);
 
     matmul_nt_packed(
         h_v,
@@ -837,12 +1046,11 @@ fn run_encoder_node_update(
             }
         }
 
-        run_edge_mlp_tail(
+        run_edge_mlp_tail_in_place(
             &layer.w2,
             &layer.w3,
             &mut scratch.tile_a,
             &mut scratch.tile_b,
-            &mut scratch.tile_c,
             tile_edges,
         );
 
@@ -851,7 +1059,7 @@ fn run_encoder_node_update(
             dh_q.fill(0.0);
             for k in 0..k_eff {
                 let msg =
-                    &scratch.tile_c[((q - q0) * k_eff + k) * d..((q - q0) * k_eff + k + 1) * d];
+                    &scratch.tile_a[((q - q0) * k_eff + k) * d..((q - q0) * k_eff + k + 1) * d];
                 accum_vec_in_place(dh_q, msg);
             }
             let hv_q = &mut h_v[q * d..(q + 1) * d];
@@ -925,47 +1133,21 @@ fn run_encoder_edge_update(
             }
         }
 
-        run_edge_mlp_tail(
+        run_edge_mlp_tail_in_place(
             &layer.w12,
             &layer.w13,
             &mut scratch.tile_a,
             &mut scratch.tile_b,
-            &mut scratch.tile_c,
             tile_edges,
         );
 
         for e in 0..tile_edges {
             let he_e = &mut he_tile[e * d..(e + 1) * d];
-            let msg_e = &scratch.tile_c[e * d..(e + 1) * d];
+            let msg_e = &scratch.tile_a[e * d..(e + 1) * d];
             add_and_layer_norm_in_place(he_e, msg_e, &layer.norm3);
         }
         q0 = q1;
     }
-}
-
-/// Optionally caches `W1[:, D..2*D] * h_E` for a decoder layer when `L * K * D <= 16 MiB`.
-pub(crate) fn maybe_cache_decoder_w1_e(
-    layer: &DecLayerWeights<'_>,
-    h_e: &[f32],
-    len: usize,
-    k_eff: usize,
-    cache_out: &mut Vec<f32>,
-) -> bool {
-    let d = layer.w1.out_dim;
-    let total = len * k_eff * d;
-    if total > MAX_HOISTED_W1_E_FLOATS {
-        return false;
-    }
-    cache_out.resize(total, 0.0);
-    matmul_nt_packed(
-        h_e,
-        PackedWeights::col_block(&layer.w1, d, d),
-        None,
-        &mut cache_out[..total],
-        len * k_eff,
-        false,
-    );
-    true
 }
 
 #[cfg(test)]
@@ -983,6 +1165,9 @@ mod tests {
             (7, 21, 32, 48, 16),
             (37, 32, 131, 135, 3),
             (73, 37, 128, 384, 128),
+            (36, 128, 128, 128, 0),
+            (37, 128, 128, 128, 0),
+            (150, 133, 512, 512, 0),
         ] {
             let x: Vec<f32> = (0..rows * in_dim)
                 .map(|i| ((i * 7 + 3) % 19) as f32 * 0.1 - 0.9)
@@ -1129,5 +1314,79 @@ mod tests {
         let lp = log_softmax_21(&logits);
         let prob_sum: f32 = lp.iter().map(|v| v.exp()).sum();
         assert!((prob_sum - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn apply_ffn_and_norm2_tiled_matches_single_row_reference() {
+        let len = FFN_TILE_ROWS * 2 + 17;
+        let d = 16;
+        let d_ff = 32;
+        let w_in_rm: Vec<f32> = (0..d_ff * d)
+            .map(|i| ((i * 5 + 1) % 17) as f32 * 0.04 - 0.3)
+            .collect();
+        let w_out_rm: Vec<f32> = (0..d * d_ff)
+            .map(|i| ((i * 7 + 3) % 19) as f32 * 0.03 - 0.25)
+            .collect();
+        let b_in: Vec<f32> = (0..d_ff).map(|i| i as f32 * 0.01 - 0.1).collect();
+        let b_out: Vec<f32> = (0..d).map(|i| i as f32 * 0.02 - 0.15).collect();
+        let mut p_in = Vec::new();
+        pack_linear_row_major(&w_in_rm, d_ff, d, &mut p_in);
+        let mut p_out = Vec::new();
+        pack_linear_row_major(&w_out_rm, d, d_ff, &mut p_out);
+        let dense_in = LinearWeights {
+            panels: bytemuck::cast_slice(&p_in),
+            tail: &[],
+            bias: Some(&b_in),
+            out_dim: d_ff,
+            in_dim: d,
+        };
+        let dense_out = LinearWeights {
+            panels: bytemuck::cast_slice(&p_out),
+            tail: &[],
+            bias: Some(&b_out),
+            out_dim: d,
+            in_dim: d_ff,
+        };
+        let gamma = vec![1.05_f32; d];
+        let beta = vec![-0.05_f32; d];
+        let norm2 = LayerNormWeights {
+            weight: &gamma,
+            bias: &beta,
+        };
+        let h_init: Vec<f32> = (0..len * d).map(|i| (i as f32 * 0.13).sin()).collect();
+        let mut h_tiled = h_init.clone();
+        let mut ffn_h = Vec::new();
+        let mut dh = Vec::new();
+        apply_ffn_and_norm2(
+            &mut h_tiled,
+            &dense_in,
+            &dense_out,
+            &norm2,
+            len,
+            &mut ffn_h,
+            &mut dh,
+        );
+        assert_eq!(ffn_h.len(), FFN_TILE_ROWS * d_ff);
+        for row in [0usize, FFN_TILE_ROWS - 1, FFN_TILE_ROWS, len - 1] {
+            let mut single = h_init[row * d..(row + 1) * d].to_vec();
+            let mut f_s = Vec::new();
+            let mut d_s = Vec::new();
+            apply_ffn_and_norm2(
+                &mut single,
+                &dense_in,
+                &dense_out,
+                &norm2,
+                1,
+                &mut f_s,
+                &mut d_s,
+            );
+            for j in 0..d {
+                assert_eq!(
+                    h_tiled[row * d + j].to_bits(),
+                    single[j].to_bits(),
+                    "tiled FFN diverged at row={row}, j={j}"
+                );
+            }
+        }
     }
 }

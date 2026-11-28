@@ -13,8 +13,11 @@ use pvault_3d::indel_3d::{
 };
 use pvault_3d::mpnn::{
     MAX_MPNN_RESIDUES, MpnnBackboneInput, MpnnEncodedBackbone, MpnnModelKind, MpnnScratch,
-    MpnnTiedDdgOutput, encode_backbone_with_scratch, score_single_mutants_tied_ddg_from_encoded,
+    MpnnTiedDdgOutput, dauparas_virtual_cb, encode_backbone_with_scratch,
+    score_single_mutants_tied_ddg_from_encoded, tied_tree_bits,
 };
+use pvault_3d::nerf::BackboneResidueAtoms;
+use pvault_3d::state3di::{CA_BLOCK_LEN, CaBlockAabb};
 use pvault_3d::{
     PerResidue3dQuality, ResidueEvolutionaryPrior, SURFACE_LIABILITY_HSE_UP_MAX,
     compute_experimental_bfactor_z_scores, compute_spatial_conservation_and_hse,
@@ -27,7 +30,10 @@ use pvault_core::epistasis::{
     evaluate_mpnn_3d_only_construct_with_options, project_seq_mask_to_atoms,
     project_table_patch_conservation_to_atoms,
 };
-use pvault_core::types::{Construct, ConstructSpan1, FrameProjection, ModelAtom, Residue};
+use pvault_core::types::{
+    Construct, ConstructSpan1, FrameProjection, ModelAtom, PolymerGapRun, Residue,
+    canonicalize_polymer_gap_runs,
+};
 use pvault_query::service::discovery::PrecomputedCluster3d;
 use pvault_query::service::{MappedMpnnWeights, MpnnModelSet};
 use std::sync::Arc;
@@ -38,41 +44,519 @@ const MIN_MPNN_3D_ONLY_IDENTITY_PCT: f32 = 90.0;
 /// Minimum mature-cargo coverage (`75.0%`) required for single-construct `Mpnn3dOnly` scoring.
 const MIN_MPNN_3D_ONLY_COVERAGE_FRAC: f32 = 0.75;
 
-#[derive(Default)]
-struct ModelBackboneCache {
-    p3d_ptr: usize,
-    encoded: Option<Arc<MpnnEncodedBackbone>>,
+/// Maximum cached encoded backbones per model family (`ProteinMPNN` / `SolubleMPNN`).
+const MAX_CACHED_BACKBONE_SLOTS: usize = 2;
+
+/// Combined `h_e` float budget across both `protein` and `soluble` slots
+/// (`2 * 2,048 * 48 * 128 = 25,165,824` floats = `96.0 MiB` exact; `INV-MPNN-WAVE2-BOUNDED-MEM-3`).
+const MAX_COMBINED_CACHED_HE_FLOATS: usize = 2 * MAX_MPNN_RESIDUES * 48 * 128;
+
+/// Maximum cached conditioning sequences per cached backbone entry.
+const MAX_CACHED_SEQS_PER_BACKBONE: usize = 8;
+
+/// Minimum 3D separation (`15.0 Å`) required between every excised atom and every retained core
+/// atom (checked on both `C_alpha` and Dauparas virtual `C_beta`) before a cropped sub-slice may
+/// reuse cached MPNN state (`INV-MPNN-CROP-ISOLATION-6`).
+const MPNN_CROP_ISOLATION_CUTOFF_A: f32 = 15.0;
+const MPNN_CROP_ISOLATION_CUTOFF_SQ_A2: f32 =
+    MPNN_CROP_ISOLATION_CUTOFF_A * MPNN_CROP_ISOLATION_CUTOFF_A;
+const MPNN_CROP_AABB_PRUNE_SQ_A2: f32 = 225.001;
+
+#[inline]
+const fn mix_splitmix64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+fn normalize_f32_bits(v: f32) -> u32 {
+    if v == 0.0 {
+        0.0_f32.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+#[inline]
+fn is_finite_xyz(p: [f32; 3]) -> bool {
+    p[0].is_finite() && p[1].is_finite() && p[2].is_finite()
+}
+
+#[inline]
+fn xyz_dist_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    let dz = a[2] - b[2];
+    dx * dx + dy * dy + dz * dz
+}
+
+struct Digest128 {
+    lo: u64,
+    hi: u64,
+}
+
+impl Digest128 {
+    #[inline]
+    const fn new(domain: u64) -> Self {
+        Self {
+            lo: mix_splitmix64(domain ^ 0x243f_6a88_85a3_08d3),
+            hi: mix_splitmix64(domain ^ 0x1319_8a2e_0370_7344),
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, v: u64) {
+        self.lo = mix_splitmix64(self.lo ^ v.wrapping_add(0x9e37_79b9_7f4a_7c15));
+        self.hi = mix_splitmix64(self.hi.rotate_left(17) ^ v.wrapping_mul(0xd6e8_feb8_6659_fd93));
+    }
+
+    #[inline]
+    fn write_xyz_norm(&mut self, p: [f32; 3]) {
+        let a = u64::from(normalize_f32_bits(p[0]));
+        let b = u64::from(normalize_f32_bits(p[1]));
+        let c = u64::from(normalize_f32_bits(p[2]));
+        self.write_u64(a | (b << 32));
+        self.write_u64(c);
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        self.write_u64(bytes.len() as u64);
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &c in chunks {
+            self.write_u64(u64::from_le_bytes(c));
+        }
+        if !rem.is_empty() {
+            let mut tail = [0u8; 8];
+            tail[..rem.len()].copy_from_slice(rem);
+            self.write_u64(u64::from_le_bytes(tail));
+        }
+    }
+
+    #[inline]
+    const fn finish(self) -> (u64, u64) {
+        (self.lo, self.hi)
+    }
+}
+
+/// Content-addressed identity key for a sequence- and quality-independent `(N, Ca, C, O)` backbone
+/// + canonical `PolymerGapRun` list (`INV-MPNN-CACHE-IDENTITY-5`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+struct BackboneIdentityKey {
+    atom_len: u32,
+    gap_run_count: u16,
+    _pad: u16,
+    hash_lo: u64,
+    hash_hi: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<BackboneIdentityKey>() == 24);
+
+impl BackboneIdentityKey {
+    fn from_atoms_and_gaps(atoms: &[BackboneResidueAtoms], canon_gaps: &[PolymerGapRun]) -> Self {
+        let mut h = Digest128::new(0x4d50_4e4e_4242_0001);
+        h.write_u64(atoms.len() as u64);
+        h.write_u64(canon_gaps.len() as u64);
+        for atom in atoms {
+            h.write_xyz_norm(atom.n);
+            h.write_xyz_norm(atom.ca);
+            h.write_xyz_norm(atom.c);
+            h.write_xyz_norm(atom.o);
+        }
+        for run in canon_gaps {
+            let packed = (u64::from(run.atom_idx) << 32) | u64::from(run.missing_residues);
+            h.write_u64(packed);
+        }
+        let (hash_lo, hash_hi) = h.finish();
+        Self {
+            atom_len: u32::try_from(atoms.len()).unwrap_or(u32::MAX),
+            gap_run_count: u16::try_from(canon_gaps.len()).unwrap_or(u16::MAX),
+            _pad: 0,
+            hash_lo,
+            hash_hi,
+        }
+    }
+}
+
+/// Content-addressed key for `base_indel_3d_geom`, extending [`BackboneIdentityKey`] with
+/// `active_3d_residues()` (required because Kabsch–Sander DSSP excludes Proline amide H).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+struct IndelGeomCacheKey {
+    backbone: BackboneIdentityKey,
+    seq_hash_lo: u64,
+    seq_hash_hi: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<IndelGeomCacheKey>() == 40);
+
+impl IndelGeomCacheKey {
+    fn from_p3d(p3d: &PrecomputedCluster3d) -> Self {
+        let canon_gaps = canonicalize_polymer_gap_runs(
+            &p3d.resolved_3d.ensemble.state0.gap_runs,
+            p3d.atoms0.len(),
+        );
+        let backbone = BackboneIdentityKey::from_atoms_and_gaps(&p3d.atoms0, &canon_gaps);
+        let active_res = p3d.active_3d_residues();
+        let mut h = Digest128::new(0x494e_4445_4c33_0002);
+        h.write_u64(active_res.len() as u64);
+        for &r in active_res {
+            h.write_u64(u64::from(r as u8));
+        }
+        let (seq_hash_lo, seq_hash_hi) = h.finish();
+        Self {
+            backbone,
+            seq_hash_lo,
+            seq_hash_hi,
+        }
+    }
+}
+
+/// Content-addressed key for `base_atom_reliability`, extending [`IndelGeomCacheKey`] with
+/// normalized `atoms0[..].cb` (used by `HSE-up`) and `quality_track()` modality + bytes.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+struct AtomReliabilityCacheKey {
+    indel: IndelGeomCacheKey,
+    cb_hash_lo: u64,
+    cb_hash_hi: u64,
+    qual_hash_lo: u64,
+    qual_hash_hi: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<AtomReliabilityCacheKey>() == 72);
+
+impl AtomReliabilityCacheKey {
+    fn from_p3d(p3d: &PrecomputedCluster3d) -> Self {
+        let indel = IndelGeomCacheKey::from_p3d(p3d);
+        let mut cb_h = Digest128::new(0x4342_5859_5a00_0003);
+        cb_h.write_u64(p3d.atoms0.len() as u64);
+        for atom in &p3d.atoms0 {
+            cb_h.write_xyz_norm(atom.cb);
+        }
+        let (cb_hash_lo, cb_hash_hi) = cb_h.finish();
+
+        let mut q_h = Digest128::new(0x5155_414c_5452_0004);
+        match p3d.quality_track() {
+            PerResidue3dQuality::Unannotated => {
+                q_h.write_u64(0);
+            }
+            PerResidue3dQuality::PredictedPlddt(qs) => {
+                q_h.write_u64(1);
+                q_h.write_bytes(qs);
+            }
+            PerResidue3dQuality::ExperimentalHalfBFactor(qs) => {
+                q_h.write_u64(2);
+                q_h.write_bytes(qs);
+            }
+        }
+        let (qual_hash_lo, qual_hash_hi) = q_h.finish();
+        Self {
+            indel,
+            cb_hash_lo,
+            cb_hash_hi,
+            qual_hash_lo,
+            qual_hash_hi,
+        }
+    }
+}
+
+#[inline]
+fn xyz_norm_eq(a: [f32; 3], b: [f32; 3]) -> bool {
+    normalize_f32_bits(a[0]) == normalize_f32_bits(b[0])
+        && normalize_f32_bits(a[1]) == normalize_f32_bits(b[1])
+        && normalize_f32_bits(a[2]) == normalize_f32_bits(b[2])
+}
+
+#[inline]
+fn atoms_ncaco_norm_eq(a: &BackboneResidueAtoms, b: &BackboneResidueAtoms) -> bool {
+    xyz_norm_eq(a.n, b.n)
+        && xyz_norm_eq(a.ca, b.ca)
+        && xyz_norm_eq(a.c, b.c)
+        && xyz_norm_eq(a.o, b.o)
+}
+
+fn atoms_slice_ncaco_norm_eq(a: &[BackboneResidueAtoms], b: &[BackboneResidueAtoms]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| atoms_ncaco_norm_eq(x, y))
+}
+
+/// Fail-closed pre-validation matching `pvault_3d::mpnn::features::validate_and_build_indices`
+/// strictly before canonicalization or cache probing (`INV-MPNN-CACHE-IDENTITY-5`).
+fn validate_backbone_atoms_and_gaps(
+    atoms: &[BackboneResidueAtoms],
+    raw_gap_runs: &[PolymerGapRun],
+) -> bool {
+    let len = atoms.len();
+    if len == 0 || len > MAX_MPNN_RESIDUES {
+        return false;
+    }
+    for run in raw_gap_runs {
+        let idx = usize::from(run.atom_idx);
+        if idx == 0 || idx >= len {
+            return false;
+        }
+    }
+    atoms.iter().all(|a| {
+        is_finite_xyz(a.n) && is_finite_xyz(a.ca) && is_finite_xyz(a.c) && is_finite_xyz(a.o)
+    })
+}
+
+/// Returns `true` iff the interior gaps of `full_canon_gaps` within `start..end` (rebased by
+/// `-start`) match `crop_canon_gaps` exactly.
+fn interior_gaps_match(
+    full_canon_gaps: &[PolymerGapRun],
+    start: usize,
+    end: usize,
+    crop_canon_gaps: &[PolymerGapRun],
+) -> bool {
+    let mut interior = full_canon_gaps.iter().filter(|run| {
+        let idx = usize::from(run.atom_idx);
+        idx > start && idx < end
+    });
+    for expected in crop_canon_gaps {
+        let Some(actual) = interior.next() else {
+            return false;
+        };
+        if usize::from(actual.atom_idx) - start != usize::from(expected.atom_idx)
+            || actual.missing_residues != expected.missing_residues
+        {
+            return false;
+        }
+    }
+    interior.next().is_none()
+}
+
+fn point_is_isolated_from_blocks(
+    pt: [f32; 3],
+    core_pts: impl Fn(usize) -> [f32; 3],
+    core_len: usize,
+    blocks: &[CaBlockAabb],
+) -> bool {
+    for (b_idx, block) in blocks.iter().enumerate() {
+        let min_d2 = block.min_dist_sq_to_point(pt);
+        if !min_d2.is_finite() || min_d2 <= MPNN_CROP_AABB_PRUNE_SQ_A2 {
+            let j_lo = b_idx * CA_BLOCK_LEN;
+            let j_hi = (j_lo + CA_BLOCK_LEN).min(core_len);
+            for j in j_lo..j_hi {
+                let d2 = xyz_dist_sq(pt, core_pts(j));
+                if !d2.is_finite() || d2 <= MPNN_CROP_ISOLATION_CUTOFF_SQ_A2 {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Returns `true` iff every excised residue in `[0..start) ∪ [end..full_atoms.len())` is strictly
+/// farther than `15.0 Å` from every retained core residue in `start..end` on BOTH `C_alpha` and
+/// Dauparas virtual `C_beta` coordinates, failing closed on any non-finite coordinate or distance
+/// (`INV-MPNN-CROP-ISOLATION-6`).
+fn is_cropped_slice_3d_isolated(
+    full_atoms: &[BackboneResidueAtoms],
+    start: usize,
+    end: usize,
+) -> bool {
+    if start >= end || end > full_atoms.len() {
+        return false;
+    }
+    let core = &full_atoms[start..end];
+    let mut core_cb = Vec::with_capacity(core.len());
+    for atom in core {
+        let cb = dauparas_virtual_cb(atom);
+        if !is_finite_xyz(atom.ca) || !is_finite_xyz(cb) {
+            return false;
+        }
+        core_cb.push(cb);
+    }
+    let core_ca_blocks = CaBlockAabb::from_points_with(core, |a| a.ca);
+    let core_cb_blocks = CaBlockAabb::from_points_with(&core_cb, |&p| p);
+    let excised = full_atoms[..start].iter().chain(&full_atoms[end..]);
+    for atom in excised {
+        let t_ca = atom.ca;
+        let t_cb = dauparas_virtual_cb(atom);
+        if !is_finite_xyz(t_ca) || !is_finite_xyz(t_cb) {
+            return false;
+        }
+        if !point_is_isolated_from_blocks(t_ca, |j| core[j].ca, core.len(), &core_ca_blocks) {
+            return false;
+        }
+        if !point_is_isolated_from_blocks(t_cb, |j| core_cb[j], core_cb.len(), &core_cb_blocks) {
+            return false;
+        }
+    }
+    true
+}
+
+struct CachedBackboneEntry {
+    identity: BackboneIdentityKey,
+    atoms: Vec<BackboneResidueAtoms>,
+    gap_runs: Vec<PolymerGapRun>,
+    encoded: Arc<MpnnEncodedBackbone>,
     ddg_by_seq: Vec<(Vec<Residue>, Arc<MpnnTiedDdgOutput>)>,
 }
 
-/// Per-chain, per-model MPNN inference cache (`INV-MPNN-WAVE2-BOUNDED-MEM-3`).
+impl CachedBackboneEntry {
+    #[inline]
+    fn he_floats(&self) -> usize {
+        self.encoded.h_e().len()
+    }
+
+    fn matches_backbone(
+        &self,
+        identity: BackboneIdentityKey,
+        atoms: &[BackboneResidueAtoms],
+        canon_gaps: &[PolymerGapRun],
+    ) -> bool {
+        self.identity == identity
+            && self.gap_runs.as_slice() == canon_gaps
+            && atoms_slice_ncaco_norm_eq(&self.atoms, atoms)
+    }
+
+    fn push_ddg(&mut self, conditioning_residues: &[Residue], out: Arc<MpnnTiedDdgOutput>) {
+        if let Some((_, existing)) = self
+            .ddg_by_seq
+            .iter_mut()
+            .find(|(seq, _)| seq.as_slice() == conditioning_residues)
+        {
+            *existing = out;
+            return;
+        }
+        if self.ddg_by_seq.len() >= MAX_CACHED_SEQS_PER_BACKBONE {
+            self.ddg_by_seq.remove(0);
+        }
+        self.ddg_by_seq.push((conditioning_residues.to_vec(), out));
+    }
+}
+
+#[derive(Default)]
+struct ModelBackboneCache {
+    entries: Vec<CachedBackboneEntry>,
+}
+
+impl ModelBackboneCache {
+    fn total_he_floats(&self) -> usize {
+        self.entries
+            .iter()
+            .map(CachedBackboneEntry::he_floats)
+            .sum()
+    }
+
+    fn find_exact(
+        &self,
+        identity: BackboneIdentityKey,
+        atoms: &[BackboneResidueAtoms],
+        canon_gaps: &[PolymerGapRun],
+    ) -> Option<usize> {
+        self.entries
+            .iter()
+            .rposition(|e| e.matches_backbone(identity, atoms, canon_gaps))
+    }
+
+    fn find_isolated_crop_plan(
+        &self,
+        atoms: &[BackboneResidueAtoms],
+        canon_gaps: &[PolymerGapRun],
+        conditioning_residues: &[Residue],
+    ) -> Option<IsolatedCropReusePlan> {
+        let crop_len = atoms.len();
+        if crop_len == 0 {
+            return None;
+        }
+        let first_atom = &atoms[0];
+        let last_atom = &atoms[crop_len - 1];
+        for (source_idx, entry) in self.entries.iter().enumerate().rev() {
+            if crop_len >= entry.atoms.len() {
+                continue;
+            }
+            let max_start = entry.atoms.len() - crop_len;
+            for start in 0..=max_start {
+                let end = start + crop_len;
+                if !atoms_ncaco_norm_eq(&entry.atoms[start], first_atom)
+                    || !atoms_ncaco_norm_eq(&entry.atoms[end - 1], last_atom)
+                    || !atoms_slice_ncaco_norm_eq(&entry.atoms[start..end], atoms)
+                    || !interior_gaps_match(&entry.gap_runs, start, end, canon_gaps)
+                {
+                    continue;
+                }
+                if !is_cropped_slice_3d_isolated(&entry.atoms, start, end)
+                    || !entry.encoded.is_range_knn_isolated(start, end)
+                {
+                    continue;
+                }
+                let b_crop = tied_tree_bits(crop_len);
+                let subtree_aligned = (start & ((1usize << b_crop) - 1)) == 0;
+                if subtree_aligned
+                    && let Some((_, full_ddg)) = entry
+                        .ddg_by_seq
+                        .iter()
+                        .find(|(seq, _)| &seq[start..end] == conditioning_residues)
+                {
+                    return Some(IsolatedCropReusePlan::DirectTiedDdgSlice(Arc::new(
+                        MpnnTiedDdgOutput {
+                            log_probs: full_ddg.log_probs[start..end].to_vec(),
+                            ddg_log_odds: full_ddg.ddg_log_odds[start..end].to_vec(),
+                            wt_tokens: full_ddg.wt_tokens[start..end].to_vec(),
+                        },
+                    )));
+                }
+                return Some(IsolatedCropReusePlan::SlicedEncodedBackbone {
+                    source_idx,
+                    start,
+                    end,
+                });
+            }
+        }
+        None
+    }
+}
+
+/// Closed dispatch plan for referentially transparent isolated-crop MPNN reuse
+/// (`INV-MPNN-CROP-ISOLATION-6`).
+enum IsolatedCropReusePlan {
+    /// Subtree-aligned (`(start & ((1 << tied_tree_bits(end - start)) - 1)) == 0`) isolated crop
+    /// with identical conditioning sequence slice: slices cached `MpnnTiedDdgOutput` directly.
+    DirectTiedDdgSlice(Arc<MpnnTiedDdgOutput>),
+    /// Unaligned isolated crop or fresh conditioning sequence: reuses `MpnnEncodedBackbone` via
+    /// `slice_isolated` and runs the tied decoder for exact `0.0 ULP` cold-vs-warm parity.
+    SlicedEncodedBackbone {
+        source_idx: usize,
+        start: usize,
+        end: usize,
+    },
+}
+
+/// Per-chain, per-model MPNN inference cache (`INV-MPNN-WAVE2-BOUNDED-MEM-3`,
+/// `INV-MPNN-CACHE-IDENTITY-5`, `INV-MPNN-CROP-ISOLATION-6`).
 ///
-/// Encodes each `(model_kind, PrecomputedCluster3d)` backbone at most once and caches Dutton
-/// (2024) single-mutant `tied_ddg` outputs keyed by exact conditioning sequence (`P_overlaid` for
-/// single-construct fitness vs. `Q_overlaid` for batch, DMS, and PROSS), sharing `ProteinMPNN`
-/// entries automatically when `SolubleMPNN` falls back to `ProteinMPNN`.
+/// Keys cached backbones by content-addressed [`BackboneIdentityKey`] (verified by exact
+/// normalized coordinate and canonical `gap_runs` equality), enforces a combined `<= 96.0 MiB`
+/// `h_e` pre-allocation budget across `protein + soluble`, caches Dutton (2024) single-mutant
+/// `tied_ddg` outputs per conditioning sequence, and supports referentially transparent
+/// `15.0 Å` dual-AABB (`C_alpha` + Dauparas virtual `C_beta`) + `k`-NN-guarded cropped-slice reuse.
 #[derive(Default)]
 pub(crate) struct ChainMpnnCache {
     protein: ModelBackboneCache,
     soluble: ModelBackboneCache,
     scratch: MpnnScratch,
-    base_rel_p3d_ptr: usize,
+    base_rel_key: Option<AtomReliabilityCacheKey>,
     base_atom_reliability: Vec<SiteFusionReliability>,
-    base_indel_geom_p3d_ptr: usize,
+    base_indel_geom_key: Option<IndelGeomCacheKey>,
     base_indel_3d_geom: Vec<BaseIndel3dAtomGeom>,
 }
 
 impl ChainMpnnCache {
     /// Returns cached template-invariant [`BaseIndel3dAtomGeom`] (`ca_xyz`, `u32` `chain_seg_id`,
-    /// break-aware Kabsch–Sander DSSP `IndelSsClass`) for `p3d`, computed at most once per `p3d`.
+    /// break-aware Kabsch–Sander DSSP `IndelSsClass`) for `p3d`, keyed by [`IndelGeomCacheKey`].
     pub(crate) fn base_indel_3d_geom(
         &mut self,
         p3d: &PrecomputedCluster3d,
     ) -> &[BaseIndel3dAtomGeom] {
-        let ptr = std::ptr::from_ref(p3d) as usize;
-        if self.base_indel_geom_p3d_ptr != ptr || self.base_indel_3d_geom.len() != p3d.atoms0.len()
+        let key = IndelGeomCacheKey::from_p3d(p3d);
+        if self.base_indel_geom_key != Some(key)
+            || self.base_indel_3d_geom.len() != p3d.atoms0.len()
         {
-            self.base_indel_geom_p3d_ptr = ptr;
+            self.base_indel_geom_key = Some(key);
             self.base_indel_3d_geom = build_base_indel_3d_geom(
                 &p3d.atoms0,
                 Some(p3d.active_3d_residues()),
@@ -96,15 +580,14 @@ impl ChainMpnnCache {
     }
 
     /// Returns cached `(hse_up, circular_variance, SiteStructuralConfidence)` per-atom base
-    /// reliability for `p3d` (`SiteMembraneContext::Soluble`), recomputing fused `HSE-up`/`CV_i`
-    /// and experimental native-template DSSP coil runs at most once per `p3d`.
+    /// reliability for `p3d` (`SiteMembraneContext::Soluble`), keyed by [`AtomReliabilityCacheKey`].
     pub(crate) fn base_atom_reliability(
         &mut self,
         p3d: &PrecomputedCluster3d,
     ) -> &[SiteFusionReliability] {
-        let ptr = std::ptr::from_ref(p3d) as usize;
-        if self.base_rel_p3d_ptr != ptr || self.base_atom_reliability.len() != p3d.atoms0.len() {
-            self.base_rel_p3d_ptr = ptr;
+        let key = AtomReliabilityCacheKey::from_p3d(p3d);
+        if self.base_rel_key != Some(key) || self.base_atom_reliability.len() != p3d.atoms0.len() {
+            self.base_rel_key = Some(key);
             self.base_atom_reliability =
                 build_site_fusion_reliability_track(&SiteFusionTrackInput {
                     atoms: &p3d.atoms0,
@@ -154,11 +637,71 @@ impl ChainMpnnCache {
         }
     }
 
+    fn combined_he_floats(&self) -> usize {
+        self.protein.total_he_floats() + self.soluble.total_he_floats()
+    }
+
+    /// Unified pre-allocation eviction enforcing `target.entries.len() < MAX_CACHED_BACKBONE_SLOTS`
+    /// and `combined_he_floats + incoming_he_floats <= MAX_COMBINED_CACHED_HE_FLOATS` strictly
+    /// before allocating any new `MpnnEncodedBackbone` (`encode_backbone_with_scratch` OR
+    /// `slice_isolated`), preserving an optional `protected_idx` inside the target slot.
+    fn evict_before_backbone_alloc(
+        &mut self,
+        target_kind: MpnnModelKind,
+        incoming_he_floats: usize,
+        mut protected_idx: Option<usize>,
+    ) -> Option<usize> {
+        let is_soluble = matches!(target_kind, MpnnModelKind::SolubleMpnn);
+        loop {
+            let combined = self.combined_he_floats();
+            let target_len = if is_soluble {
+                self.soluble.entries.len()
+            } else {
+                self.protein.entries.len()
+            };
+            let over_slots = target_len >= MAX_CACHED_BACKBONE_SLOTS;
+            let over_budget =
+                combined.saturating_add(incoming_he_floats) > MAX_COMBINED_CACHED_HE_FLOATS;
+            if !over_slots && !over_budget {
+                break;
+            }
+            let target = if is_soluble {
+                &mut self.soluble
+            } else {
+                &mut self.protein
+            };
+            if let Some(evict_idx) = (0..target.entries.len()).find(|&i| Some(i) != protected_idx) {
+                target.entries.remove(evict_idx);
+                if let Some(pi) = &mut protected_idx
+                    && evict_idx < *pi
+                {
+                    *pi -= 1;
+                }
+                continue;
+            }
+            if !over_budget {
+                break;
+            }
+            let sibling = if is_soluble {
+                &mut self.protein
+            } else {
+                &mut self.soluble
+            };
+            if !sibling.entries.is_empty() {
+                sibling.entries.remove(0);
+                continue;
+            }
+            break;
+        }
+        protected_idx
+    }
+
     /// Evaluates or fetches cached Dutton (2024) `score_single_mutants_tied_ddg` conditioned on
     /// `conditioning_residues` (`len == p3d.atoms0.len()`) over `p3d` using `weights`.
     ///
-    /// Fails closed to `None` when `p3d.atoms0.is_empty()`, `p3d.atoms0.len() > MAX_MPNN_RESIDUES`,
-    /// `conditioning_residues.len() != p3d.atoms0.len()`, or inference returns an error.
+    /// Fails closed to `None` when `p3d.atoms0` is empty, exceeds `MAX_MPNN_RESIDUES`, has
+    /// non-finite `(n, ca, c, o)` coordinates, has an out-of-bounds `PolymerGapRun`, has
+    /// mismatched `conditioning_residues.len()`, or inference returns an error.
     pub(crate) fn get_or_eval_tied_ddg(
         &mut self,
         weights: &MappedMpnnWeights,
@@ -166,45 +709,90 @@ impl ChainMpnnCache {
         conditioning_residues: &[Residue],
     ) -> Option<Arc<MpnnTiedDdgOutput>> {
         let atoms = &p3d.atoms0;
-        if atoms.is_empty()
-            || atoms.len() > MAX_MPNN_RESIDUES
-            || conditioning_residues.len() != atoms.len()
+        let raw_gaps = &p3d.resolved_3d.ensemble.state0.gap_runs;
+        if conditioning_residues.len() != atoms.len()
+            || !validate_backbone_atoms_and_gaps(atoms, raw_gaps)
         {
             return None;
         }
+        let canon_gaps = canonicalize_polymer_gap_runs(raw_gaps, atoms.len());
+        let identity = BackboneIdentityKey::from_atoms_and_gaps(atoms, &canon_gaps);
         let kind = weights.model_kind();
-        let p3d_ptr = std::ptr::from_ref(p3d) as usize;
 
-        {
-            let slot = self.slot_mut(kind);
-            if slot.p3d_ptr != p3d_ptr {
-                slot.p3d_ptr = p3d_ptr;
-                slot.encoded = None;
-                slot.ddg_by_seq.clear();
-            } else if let Some((_, cached)) = slot
+        if let Some(entry_idx) = self.slot_mut(kind).find_exact(identity, atoms, &canon_gaps) {
+            if let Some((_, cached)) = self.slot_mut(kind).entries[entry_idx]
                 .ddg_by_seq
                 .iter()
                 .find(|(seq, _)| seq.as_slice() == conditioning_residues)
             {
                 return Some(Arc::clone(cached));
             }
+            let view = weights.view().ok()?;
+            let encoded = Arc::clone(&self.slot_mut(kind).entries[entry_idx].encoded);
+            let out = Arc::new(
+                score_single_mutants_tied_ddg_from_encoded(
+                    &view,
+                    &encoded,
+                    conditioning_residues,
+                    &mut self.scratch,
+                )
+                .ok()?,
+            );
+            self.slot_mut(kind).entries[entry_idx]
+                .push_ddg(conditioning_residues, Arc::clone(&out));
+            return Some(out);
+        }
+
+        if let Some(plan) =
+            self.slot_mut(kind)
+                .find_isolated_crop_plan(atoms, &canon_gaps, conditioning_residues)
+        {
+            match plan {
+                IsolatedCropReusePlan::DirectTiedDdgSlice(sliced_ddg) => return Some(sliced_ddg),
+                IsolatedCropReusePlan::SlicedEncodedBackbone {
+                    source_idx,
+                    start,
+                    end,
+                } => {
+                    let view = weights.view().ok()?;
+                    let incoming_he = {
+                        let src_enc = &self.slot_mut(kind).entries[source_idx].encoded;
+                        (end - start) * src_enc.k_eff() * src_enc.hidden_dim()
+                    };
+                    let updated_src =
+                        self.evict_before_backbone_alloc(kind, incoming_he, Some(source_idx))?;
+                    let sliced_opt = self.slot_mut(kind).entries[updated_src]
+                        .encoded
+                        .slice_isolated(start, end);
+                    if let Some(sliced_enc) = sliced_opt {
+                        let out = Arc::new(
+                            score_single_mutants_tied_ddg_from_encoded(
+                                &view,
+                                &sliced_enc,
+                                conditioning_residues,
+                                &mut self.scratch,
+                            )
+                            .ok()?,
+                        );
+                        self.slot_mut(kind).entries.push(CachedBackboneEntry {
+                            identity,
+                            atoms: atoms.clone(),
+                            gap_runs: canon_gaps.into_owned(),
+                            encoded: Arc::new(sliced_enc),
+                            ddg_by_seq: vec![(conditioning_residues.to_vec(), Arc::clone(&out))],
+                        });
+                        return Some(out);
+                    }
+                }
+            }
         }
 
         let view = weights.view().ok()?;
-        let encoded = {
-            let slot_encoded = self.slot_mut(kind).encoded.as_ref().map(Arc::clone);
-            if let Some(enc) = slot_encoded {
-                enc
-            } else {
-                let bb = MpnnBackboneInput::single_chain(atoms)
-                    .with_gap_runs(&p3d.resolved_3d.ensemble.state0.gap_runs);
-                let enc =
-                    Arc::new(encode_backbone_with_scratch(&view, &bb, &mut self.scratch).ok()?);
-                self.slot_mut(kind).encoded = Some(Arc::clone(&enc));
-                enc
-            }
-        };
-
+        let cfg = view.config();
+        let incoming_he = atoms.len() * cfg.k_neighbors.min(atoms.len()) * cfg.hidden_dim;
+        self.evict_before_backbone_alloc(kind, incoming_he, None);
+        let bb = MpnnBackboneInput::single_chain(atoms).with_gap_runs(raw_gaps);
+        let encoded = Arc::new(encode_backbone_with_scratch(&view, &bb, &mut self.scratch).ok()?);
         let out = Arc::new(
             score_single_mutants_tied_ddg_from_encoded(
                 &view,
@@ -214,9 +802,13 @@ impl ChainMpnnCache {
             )
             .ok()?,
         );
-        self.slot_mut(kind)
-            .ddg_by_seq
-            .push((conditioning_residues.to_vec(), Arc::clone(&out)));
+        self.slot_mut(kind).entries.push(CachedBackboneEntry {
+            identity,
+            atoms: atoms.clone(),
+            gap_runs: canon_gaps.into_owned(),
+            encoded,
+            ddg_by_seq: vec![(conditioning_residues.to_vec(), Arc::clone(&out))],
+        });
         Some(out)
     }
 
@@ -1080,4 +1672,638 @@ pub(crate) fn prepare_batch_mpnn_bundle(
         atom_reliability,
         indel_3d_sites,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pvault_3d::mpnn::format::canonical_tensor_lengths;
+    use pvault_3d::mpnn::{MPNN_VOCAB_SIZE, MpnnConfig, serialize_mpnn_weights};
+    use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
+    use pvault_core::types::{CanonicalSpan0, P3dChainId, SequenceTermini, StructureSource};
+    use pvault_query::service::{PROTEIN_MPNN_WEIGHTS_FILENAME, SOLUBLE_MPNN_WEIGHTS_FILENAME};
+    use pvault_storage::p3d::{
+        EnsembleResolutionSource, ResolvedSequenceEnsemble3D, StoredEnsemble3D,
+    };
+    use std::f32::consts::PI;
+
+    fn parse_seq(s: &str) -> Vec<Residue> {
+        s.bytes().filter_map(Residue::from_ascii).collect()
+    }
+
+    fn write_tiny_deterministic_pvmpnn(path: &std::path::Path, kind: MpnnModelKind, seed: u64) {
+        let cfg = MpnnConfig {
+            hidden_dim: 16,
+            num_enc_layers: 1,
+            num_dec_layers: 2,
+            k_neighbors: 4,
+            num_rbf: 2,
+            max_rel_pos: 4,
+            pos_emb_dim: 16,
+            vocab_size: MPNN_VOCAB_SIZE,
+        };
+        let lens = canonical_tensor_lengths(cfg);
+        let mut st = seed ^ 0x9e37_79b9_7f4a_7c15;
+        let owned: Vec<Vec<f32>> = lens
+            .iter()
+            .map(|&n| {
+                (0..n)
+                    .map(|_| {
+                        st = mix_splitmix64(st.wrapping_add(1));
+                        let u = ((st >> 40) as f32) / ((1u32 << 24) as f32);
+                        (u - 0.5) * 0.2
+                    })
+                    .collect()
+            })
+            .collect();
+        let refs: Vec<&[f32]> = owned.iter().map(Vec::as_slice).collect();
+        let buf =
+            serialize_mpnn_weights(cfg, kind, &refs, "MIT License (test)").expect("serialize");
+        std::fs::write(path, buf.as_bytes()).expect("write pvmpnn");
+    }
+
+    fn load_tiny_models(dir: &std::path::Path) -> MpnnModelSet {
+        write_tiny_deterministic_pvmpnn(
+            &dir.join(PROTEIN_MPNN_WEIGHTS_FILENAME),
+            MpnnModelKind::ProteinMpnn,
+            11,
+        );
+        write_tiny_deterministic_pvmpnn(
+            &dir.join(SOLUBLE_MPNN_WEIGHTS_FILENAME),
+            MpnnModelKind::SolubleMpnn,
+            29,
+        );
+        MpnnModelSet::discover_from_dir_strict(dir).expect("discover")
+    }
+
+    fn translate_atom(a: BackboneResidueAtoms, shift: [f32; 3]) -> BackboneResidueAtoms {
+        let add = |p: [f32; 3]| [p[0] + shift[0], p[1] + shift[1], p[2] + shift[2]];
+        BackboneResidueAtoms {
+            n: add(a.n),
+            ca: add(a.ca),
+            c: add(a.c),
+            o: add(a.o),
+            cb: add(a.cb),
+        }
+    }
+
+    fn make_p3d_from_atoms(
+        seq: &[Residue],
+        atoms: Vec<BackboneResidueAtoms>,
+        gap_runs: Vec<PolymerGapRun>,
+        source: StructureSource,
+        quality_q: Vec<u8>,
+    ) -> PrecomputedCluster3d {
+        let mut frame0 =
+            AnchoredTorsionFrame::from_cartesian(seq, &atoms, None).unwrap_or_else(|_| {
+                let deg = PI / 180.0;
+                let ideal = synthesize_ideal_backbone(
+                    seq,
+                    &vec![(-60.0 * deg, -45.0 * deg, PI); seq.len()],
+                );
+                AnchoredTorsionFrame::from_cartesian(seq, &ideal, None).expect("fallback frame")
+            });
+        frame0.gap_runs = gap_runs;
+        frame0.quality_q = quality_q;
+        PrecomputedCluster3d {
+            rep_residues: seq.to_vec(),
+            resolved_3d: ResolvedSequenceEnsemble3D {
+                source: EnsembleResolutionSource::LinkedStructureVault {
+                    chain_id: P3dChainId::new(0).expect("cid"),
+                },
+                structure_source: Some(source),
+                license: None,
+                chain_residues: seq.to_vec(),
+                ensemble: StoredEnsemble3D {
+                    state0: frame0,
+                    variant_deltas: Vec::new(),
+                },
+                states_3di: None,
+                span: CanonicalSpan0::from_raw(0, u16::try_from(seq.len()).expect("len")),
+                full_chain_len: u16::try_from(seq.len()).ok(),
+                termini: SequenceTermini::BOTH_INTACT,
+                ref_segments: Vec::new(),
+                seqres_n_lead: 0,
+                seqres_c_tail: 0,
+                mean_plddt: Some(90),
+                mean_b_factor: None,
+                resolution_angstroms: None,
+                primary_accession: Some("TEST_P3D".to_owned()),
+                secondary_accession: None,
+                bound_cofactors: Vec::new(),
+                cofactor_contact_positions: Vec::new(),
+            },
+            atoms0: atoms,
+        }
+    }
+
+    fn make_helix_atoms(seq: &[Residue]) -> Vec<BackboneResidueAtoms> {
+        let deg = PI / 180.0;
+        synthesize_ideal_backbone(seq, &vec![(-60.0 * deg, -45.0 * deg, PI); seq.len()])
+    }
+
+    fn assert_tied_ddg_bitwise_eq(a: &MpnnTiedDdgOutput, b: &MpnnTiedDdgOutput) {
+        assert_eq!(a.wt_tokens, b.wt_tokens);
+        assert_eq!(a.log_probs.len(), b.log_probs.len());
+        assert_eq!(a.ddg_log_odds.len(), b.ddg_log_odds.len());
+        for (i, (la, lb)) in a.log_probs.iter().zip(&b.log_probs).enumerate() {
+            for c in 0..MPNN_VOCAB_SIZE {
+                assert_eq!(
+                    la[c].to_bits(),
+                    lb[c].to_bits(),
+                    "log_probs bitwise mismatch at pos={i} tok={c}: {} vs {}",
+                    la[c],
+                    lb[c]
+                );
+            }
+        }
+        for (i, (da, db)) in a.ddg_log_odds.iter().zip(&b.ddg_log_odds).enumerate() {
+            for c in 0..20 {
+                assert_eq!(
+                    da[c].to_bits(),
+                    db[c].to_bits(),
+                    "ddg_log_odds bitwise mismatch at pos={i} aa={c}: {} vs {}",
+                    da[c],
+                    db[c]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn backbone_identity_hits_across_distinct_wrappers_and_reuses_encoded_for_new_seq() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let models = load_tiny_models(tmp.path());
+        let weights = models.protein_mpnn().expect("protein");
+
+        let seq1 = parse_seq("MKTAYIAKQRQISFVK");
+        let mut seq2 = seq1.clone();
+        seq2[4] = Residue::W;
+        let atoms = make_helix_atoms(&seq1);
+
+        let p3d_a = make_p3d_from_atoms(
+            &seq1,
+            atoms.clone(),
+            Vec::new(),
+            StructureSource::AlphaFold3,
+            vec![92; seq1.len()],
+        );
+        let p3d_b = make_p3d_from_atoms(
+            &seq1,
+            atoms,
+            Vec::new(),
+            StructureSource::AlphaFold3,
+            vec![92; seq1.len()],
+        );
+        assert_ne!(std::ptr::from_ref(&p3d_a), std::ptr::from_ref(&p3d_b));
+
+        let mut cache = ChainMpnnCache::default();
+        let out_a = cache
+            .get_or_eval_tied_ddg(weights, &p3d_a, &seq1)
+            .expect("first eval");
+        let enc_ptr = Arc::clone(&cache.protein.entries[0].encoded);
+
+        let out_b = cache
+            .get_or_eval_tied_ddg(weights, &p3d_b, &seq1)
+            .expect("second wrapper hit");
+        assert!(
+            Arc::ptr_eq(&out_a, &out_b),
+            "distinct wrappers with identical backbone must hit cached Arc<MpnnTiedDdgOutput>"
+        );
+        assert_eq!(cache.protein.entries.len(), 1);
+
+        let out_seq2 = cache
+            .get_or_eval_tied_ddg(weights, &p3d_b, &seq2)
+            .expect("same backbone new seq");
+        assert!(
+            Arc::ptr_eq(&enc_ptr, &cache.protein.entries[0].encoded),
+            "same backbone + new conditioning sequence must reuse encoded Arc"
+        );
+        assert_eq!(cache.protein.entries.len(), 1);
+        assert_eq!(cache.protein.entries[0].ddg_by_seq.len(), 2);
+
+        let mut cold_cache = ChainMpnnCache::default();
+        let cold_seq2 = cold_cache
+            .get_or_eval_tied_ddg(weights, &p3d_b, &seq2)
+            .expect("cold eval");
+        assert_tied_ddg_bitwise_eq(&out_seq2, &cold_seq2);
+    }
+
+    #[test]
+    fn pre_lookup_validation_fails_closed_on_oob_gap_or_nan_even_when_warm() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let models = load_tiny_models(tmp.path());
+        let weights = models.protein_mpnn().expect("protein");
+
+        let seq = parse_seq("MKTAYIAKQRQISFVK");
+        let atoms = make_helix_atoms(&seq);
+        let valid_p3d = make_p3d_from_atoms(
+            &seq,
+            atoms.clone(),
+            Vec::new(),
+            StructureSource::AlphaFold3,
+            vec![92; seq.len()],
+        );
+        let mut cache = ChainMpnnCache::default();
+        assert!(
+            cache
+                .get_or_eval_tied_ddg(weights, &valid_p3d, &seq)
+                .is_some()
+        );
+
+        let oob_zero_p3d = make_p3d_from_atoms(
+            &seq,
+            atoms.clone(),
+            vec![PolymerGapRun::new(0, 2)],
+            StructureSource::AlphaFold3,
+            vec![92; seq.len()],
+        );
+        assert!(
+            cache
+                .get_or_eval_tied_ddg(weights, &oob_zero_p3d, &seq)
+                .is_none(),
+            "atom_idx == 0 must fail closed even when clean backbone is warm"
+        );
+
+        let oob_end_p3d = make_p3d_from_atoms(
+            &seq,
+            atoms.clone(),
+            vec![PolymerGapRun::new(
+                u16::try_from(seq.len()).expect("u16"),
+                1,
+            )],
+            StructureSource::AlphaFold3,
+            vec![92; seq.len()],
+        );
+        assert!(
+            cache
+                .get_or_eval_tied_ddg(weights, &oob_end_p3d, &seq)
+                .is_none(),
+            "atom_idx >= len must fail closed even when clean backbone is warm"
+        );
+
+        let mut nan_atoms = atoms;
+        nan_atoms[3].ca[1] = f32::NAN;
+        let nan_p3d = make_p3d_from_atoms(
+            &seq,
+            nan_atoms,
+            Vec::new(),
+            StructureSource::AlphaFold3,
+            vec![92; seq.len()],
+        );
+        assert!(
+            cache
+                .get_or_eval_tied_ddg(weights, &nan_p3d, &seq)
+                .is_none(),
+            "non-finite coordinates must fail closed before cache lookup"
+        );
+    }
+
+    #[test]
+    fn reliability_and_indel_geom_keys_isolate_cb_quality_and_active_residues() {
+        let seq_a = parse_seq("AAAAAAAAAAAAAAAAAAAA");
+        let mut seq_pro = seq_a.clone();
+        seq_pro[8] = Residue::P;
+        seq_pro[9] = Residue::P;
+        let atoms_a = make_helix_atoms(&seq_a);
+        let mut atoms_cb_flipped = atoms_a.clone();
+        for a in &mut atoms_cb_flipped {
+            a.cb = [
+                2.0 * a.ca[0] - a.cb[0],
+                2.0 * a.ca[1] - a.cb[1],
+                2.0 * a.ca[2] - a.cb[2],
+            ];
+        }
+
+        let p3d_base = make_p3d_from_atoms(
+            &seq_a,
+            atoms_a.clone(),
+            Vec::new(),
+            StructureSource::AlphaFold3,
+            vec![95; seq_a.len()],
+        );
+        let p3d_pro = make_p3d_from_atoms(
+            &seq_pro,
+            atoms_a.clone(),
+            Vec::new(),
+            StructureSource::AlphaFold3,
+            vec![95; seq_a.len()],
+        );
+        let p3d_cb = make_p3d_from_atoms(
+            &seq_a,
+            atoms_cb_flipped,
+            Vec::new(),
+            StructureSource::AlphaFold3,
+            vec![95; seq_a.len()],
+        );
+        let p3d_low_q = make_p3d_from_atoms(
+            &seq_a,
+            atoms_a.clone(),
+            Vec::new(),
+            StructureSource::AlphaFold3,
+            vec![40; seq_a.len()],
+        );
+        let p3d_exp = make_p3d_from_atoms(
+            &seq_a,
+            atoms_a,
+            Vec::new(),
+            StructureSource::WwPdb,
+            vec![40; seq_a.len()],
+        );
+
+        assert_ne!(
+            IndelGeomCacheKey::from_p3d(&p3d_base),
+            IndelGeomCacheKey::from_p3d(&p3d_pro)
+        );
+        assert_ne!(
+            AtomReliabilityCacheKey::from_p3d(&p3d_base),
+            AtomReliabilityCacheKey::from_p3d(&p3d_cb)
+        );
+        assert_ne!(
+            AtomReliabilityCacheKey::from_p3d(&p3d_base),
+            AtomReliabilityCacheKey::from_p3d(&p3d_low_q)
+        );
+        assert_ne!(
+            AtomReliabilityCacheKey::from_p3d(&p3d_low_q),
+            AtomReliabilityCacheKey::from_p3d(&p3d_exp)
+        );
+
+        let mut cache = ChainMpnnCache::default();
+        let rel_base = cache.base_atom_reliability(&p3d_base).to_vec();
+        let rel_low_q = cache.base_atom_reliability(&p3d_low_q).to_vec();
+        assert_ne!(
+            rel_base[10].confidence, rel_low_q[10].confidence,
+            "quality_track change must invalidate base_atom_reliability"
+        );
+    }
+
+    #[test]
+    fn isolated_crops_match_cold_cache_bitwise_and_respect_subtree_alignment() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let models = load_tiny_models(tmp.path());
+        let weights = models.protein_mpnn().expect("protein");
+
+        // Build 3 spatially isolated segments (> 100 Å apart):
+        // [0..3] N-tail at x = -200, [3..11] core (len=8) at origin, [11..16] C-tail at x = +200.
+        let n_seq = parse_seq("AAA");
+        let core_seq = parse_seq("MKTAYIAK");
+        let c_seq = parse_seq("GGGGG");
+        let mut full_seq = Vec::new();
+        full_seq.extend_from_slice(&n_seq);
+        full_seq.extend_from_slice(&core_seq);
+        full_seq.extend_from_slice(&c_seq);
+
+        let n_atoms: Vec<_> = make_helix_atoms(&n_seq)
+            .into_iter()
+            .map(|a| translate_atom(a, [-200.0, 0.0, 0.0]))
+            .collect();
+        let core_atoms = make_helix_atoms(&core_seq);
+        let c_atoms: Vec<_> = make_helix_atoms(&c_seq)
+            .into_iter()
+            .map(|a| translate_atom(a, [200.0, 0.0, 0.0]))
+            .collect();
+
+        // Case A: Subtree-aligned C-terminal crop (`s == 0`, core at 0..8, excised tail at 8..13).
+        let mut c_crop_full_seq = core_seq.clone();
+        c_crop_full_seq.extend_from_slice(&c_seq);
+        let mut c_crop_full_atoms = core_atoms.clone();
+        c_crop_full_atoms.extend_from_slice(&c_atoms);
+        let p3d_full_c = make_p3d_from_atoms(
+            &c_crop_full_seq,
+            c_crop_full_atoms,
+            Vec::new(),
+            StructureSource::AlphaFold3,
+            vec![92; c_crop_full_seq.len()],
+        );
+        let p3d_core = make_p3d_from_atoms(
+            &core_seq,
+            core_atoms.clone(),
+            Vec::new(),
+            StructureSource::AlphaFold3,
+            vec![92; core_seq.len()],
+        );
+
+        let mut warm_c = ChainMpnnCache::default();
+        assert!(
+            warm_c
+                .get_or_eval_tied_ddg(weights, &p3d_full_c, &c_crop_full_seq)
+                .is_some()
+        );
+        assert_eq!(warm_c.protein.entries.len(), 1);
+        let warm_c_core = warm_c
+            .get_or_eval_tied_ddg(weights, &p3d_core, &core_seq)
+            .expect("DirectTiedDdgSlice");
+        assert_eq!(
+            warm_c.protein.entries.len(),
+            1,
+            "DirectTiedDdgSlice must NOT allocate a second cached encoded backbone"
+        );
+        let mut cold = ChainMpnnCache::default();
+        let cold_core = cold
+            .get_or_eval_tied_ddg(weights, &p3d_core, &core_seq)
+            .expect("cold core");
+        assert_tied_ddg_bitwise_eq(&warm_c_core, &cold_core);
+
+        // Case B: Unaligned N+C crop (`s = 3`, core at 3..11; `3 & 7 != 0`) -> SlicedEncodedBackbone.
+        let mut full_atoms = n_atoms;
+        full_atoms.extend_from_slice(&core_atoms);
+        full_atoms.extend_from_slice(&c_atoms);
+        let p3d_full_nc = make_p3d_from_atoms(
+            &full_seq,
+            full_atoms,
+            Vec::new(),
+            StructureSource::AlphaFold3,
+            vec![92; full_seq.len()],
+        );
+        let mut warm_nc = ChainMpnnCache::default();
+        assert!(
+            warm_nc
+                .get_or_eval_tied_ddg(weights, &p3d_full_nc, &full_seq)
+                .is_some()
+        );
+        let warm_nc_core = warm_nc
+            .get_or_eval_tied_ddg(weights, &p3d_core, &core_seq)
+            .expect("SlicedEncodedBackbone");
+        assert_eq!(
+            warm_nc.protein.entries.len(),
+            2,
+            "unaligned isolated crop caches sliced encoded entry for O(1) subsequent hits"
+        );
+        assert_tied_ddg_bitwise_eq(&warm_nc_core, &cold_core);
+
+        let warm_nc_core_repeat = warm_nc
+            .get_or_eval_tied_ddg(weights, &p3d_core, &core_seq)
+            .expect("exact hit on cached sliced entry");
+        assert!(Arc::ptr_eq(&warm_nc_core, &warm_nc_core_repeat));
+    }
+
+    #[test]
+    fn crop_isolation_rejects_covalent_cb_only_and_non_finite_contacts() {
+        let seq = parse_seq("MKTAYIAKQRQISFVK");
+        let atoms = make_helix_atoms(&seq);
+        // Contiguous helix cut has covalent d(Ca, Ca) ~= 3.8 Å <= 15.0 Å -> must reject.
+        assert!(!is_cropped_slice_3d_isolated(&atoms, 0, 8));
+
+        // Construct a 2-residue pair where d(Ca, Ca) = 16.0 Å (> 15.0 Å) but their Dauparas
+        // virtual C_beta vectors point toward each other so d(Cb_virt, Cb_virt) <= 15.0 Å!
+        let base_atom = atoms[0];
+        let base_cb = dauparas_virtual_cb(&base_atom);
+        let dir = [
+            base_cb[0] - base_atom.ca[0],
+            base_cb[1] - base_atom.ca[1],
+            base_cb[2] - base_atom.ca[2],
+        ];
+        let dir_norm = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+        let u = [dir[0] / dir_norm, dir[1] / dir_norm, dir[2] / dir_norm];
+        // Reflect `base_atom` through the midpoint M = ca + 8.0 * u so the mirror residue's
+        // virtual C_beta points back toward `base_atom` (wait: reflection flips handedness of
+        // cross(b, c), so rotate 180 deg around an axis perpendicular to u instead!).
+        let perp = if u[0].abs() < 0.9 {
+            let p = [0.0, -u[2], u[1]];
+            let n = (p[1] * p[1] + p[2] * p[2]).sqrt();
+            [0.0, p[1] / n, p[2] / n]
+        } else {
+            let p = [-u[2], 0.0, u[0]];
+            let n = (p[0] * p[0] + p[2] * p[2]).sqrt();
+            [p[0] / n, 0.0, p[2] / n]
+        };
+        let rot180_around_perp = |p: [f32; 3]| -> [f32; 3] {
+            let rel = [
+                p[0] - base_atom.ca[0],
+                p[1] - base_atom.ca[1],
+                p[2] - base_atom.ca[2],
+            ];
+            let dot = rel[0] * perp[0] + rel[1] * perp[1] + rel[2] * perp[2];
+            // R_180(v) = 2*(v.a)*a - v, then shift by 16.0 * u.
+            [
+                base_atom.ca[0] + (2.0 * dot * perp[0] - rel[0]) + 16.0 * u[0],
+                base_atom.ca[1] + (2.0 * dot * perp[1] - rel[1]) + 16.0 * u[1],
+                base_atom.ca[2] + (2.0 * dot * perp[2] - rel[2]) + 16.0 * u[2],
+            ]
+        };
+        let facing_atom = BackboneResidueAtoms {
+            n: rot180_around_perp(base_atom.n),
+            ca: rot180_around_perp(base_atom.ca),
+            c: rot180_around_perp(base_atom.c),
+            o: rot180_around_perp(base_atom.o),
+            cb: rot180_around_perp(base_atom.cb),
+        };
+        let ca_d = xyz_dist_sq(base_atom.ca, facing_atom.ca).sqrt();
+        let cb_d = xyz_dist_sq(
+            dauparas_virtual_cb(&base_atom),
+            dauparas_virtual_cb(&facing_atom),
+        )
+        .sqrt();
+        assert!(ca_d > 15.5, "expected d(Ca, Ca) > 15.5 Å, got {ca_d}");
+        assert!(
+            cb_d < 14.5,
+            "expected d(Cb_virt, Cb_virt) < 14.5 Å, got {cb_d}"
+        );
+        assert!(
+            !is_cropped_slice_3d_isolated(&[base_atom, facing_atom], 0, 1),
+            "dual-AABB guard must reject d(Cb_virt, Cb_virt) <= 15.0 Å even when d(Ca, Ca) > 15.0 Å"
+        );
+
+        // Huge finite coordinates that overflow `cross(b, c)` in `dauparas_virtual_cb` -> fail closed.
+        let huge_atom = BackboneResidueAtoms {
+            n: [1.0e20, 0.0, 0.0],
+            ca: [0.0, 0.0, 0.0],
+            c: [0.0, 1.0e20, 0.0],
+            o: [0.0, 1.0e20, 1.0],
+            cb: [0.0, 0.0, 0.0],
+        };
+        let far_normal = translate_atom(base_atom, [500.0, 0.0, 0.0]);
+        assert!(
+            !is_cropped_slice_3d_isolated(&[huge_atom, far_normal], 0, 1),
+            "overflowed core virtual Cb must fail closed"
+        );
+        assert!(
+            !is_cropped_slice_3d_isolated(&[far_normal, huge_atom], 0, 1),
+            "overflowed excised virtual Cb must fail closed"
+        );
+    }
+
+    #[test]
+    fn combined_he_budget_and_pre_allocation_eviction_preserve_protected_source() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let models = load_tiny_models(tmp.path());
+        let p_weights = models.protein_mpnn().expect("protein");
+        let s_weights = models.soluble_mpnn().expect("soluble");
+
+        let seq_a = parse_seq("MKTAYIAKQRQI");
+        let seq_b = parse_seq("ACDEFGHIKLMN");
+        let seq_c = parse_seq("PQRSTVWYACDE");
+        let p3d_a = make_p3d_from_atoms(
+            &seq_a,
+            make_helix_atoms(&seq_a),
+            Vec::new(),
+            StructureSource::AlphaFold3,
+            vec![92; seq_a.len()],
+        );
+        let p3d_b = make_p3d_from_atoms(
+            &seq_b,
+            make_helix_atoms(&seq_b)
+                .into_iter()
+                .map(|a| translate_atom(a, [50.0, 0.0, 0.0]))
+                .collect(),
+            Vec::new(),
+            StructureSource::AlphaFold3,
+            vec![92; seq_b.len()],
+        );
+        let p3d_c = make_p3d_from_atoms(
+            &seq_c,
+            make_helix_atoms(&seq_c)
+                .into_iter()
+                .map(|a| translate_atom(a, [100.0, 0.0, 0.0]))
+                .collect(),
+            Vec::new(),
+            StructureSource::AlphaFold3,
+            vec![92; seq_c.len()],
+        );
+
+        let mut cache = ChainMpnnCache::default();
+        assert!(
+            cache
+                .get_or_eval_tied_ddg(p_weights, &p3d_a, &seq_a)
+                .is_some()
+        );
+        assert!(
+            cache
+                .get_or_eval_tied_ddg(p_weights, &p3d_b, &seq_b)
+                .is_some()
+        );
+        assert!(
+            cache
+                .get_or_eval_tied_ddg(s_weights, &p3d_a, &seq_a)
+                .is_some()
+        );
+        assert_eq!(cache.protein.entries.len(), MAX_CACHED_BACKBONE_SLOTS);
+        assert_eq!(cache.soluble.entries.len(), 1);
+
+        // Inserting a 3rd distinct backbone into `protein` pre-evicts oldest (`seq_a`) so len stays <= 2.
+        assert!(
+            cache
+                .get_or_eval_tied_ddg(p_weights, &p3d_c, &seq_c)
+                .is_some()
+        );
+        assert_eq!(cache.protein.entries.len(), MAX_CACHED_BACKBONE_SLOTS);
+        assert!(cache.combined_he_floats() <= MAX_COMBINED_CACHED_HE_FLOATS);
+
+        // Requesting an incoming allocation that fills the combined budget while protecting index 1
+        // in `protein` MUST evict index 0 (shifting protected 1 -> 0) and sibling `soluble[0]`.
+        let protected_enc = Arc::clone(&cache.protein.entries[1].encoded);
+        let prot_he = protected_enc.h_e().len();
+        let incoming_budget_test = MAX_COMBINED_CACHED_HE_FLOATS - prot_he;
+        let updated_idx = cache
+            .evict_before_backbone_alloc(MpnnModelKind::ProteinMpnn, incoming_budget_test, Some(1))
+            .expect("protected index preserved");
+        assert_eq!(updated_idx, 0);
+        assert_eq!(cache.protein.entries.len(), 1);
+        assert_eq!(cache.soluble.entries.len(), 0);
+        assert!(Arc::ptr_eq(
+            &protected_enc,
+            &cache.protein.entries[updated_idx].encoded
+        ));
+        assert!(cache.combined_he_floats() + incoming_budget_test <= MAX_COMBINED_CACHED_HE_FLOATS);
+    }
 }
