@@ -81,13 +81,13 @@ struct FreshChainSpineBuildSpec<'a> {
     cargo_offset_in_eval: u16,
     cassette_strip_kind: CassetteStripKind,
     execution_mode: ChainAuditExecutionMode,
-    forced_cid: Option<ClusterId>,
+    cluster_pin: crate::ClusterPin,
     target_cid: Option<ClusterId>,
     top_cluster_hit: Option<&'a TransitiveClusterHit>,
     exact_member_anchor: Option<ExactMemberAnchor>,
     structural_hits: &'a [P3dStructuralSearchHitDto],
     catalog_entry: Option<&'a ResolvedChainTemplateEntry>,
-    solved_targets: &'a [SolvedTemplatePromotionTarget<'a>],
+    solved_targets: &'a [SolvedTemplatePromotionTarget],
 }
 
 /// Cohesive cargo- and eval-frame template + signal-peptide resolution bundle returned by
@@ -370,7 +370,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         asm_input: &AssemblyInterfaceMaskInput<'_>,
         primary_clusters: &ChainClusterHitCsr,
         exact_member_anchors: &[Option<ExactMemberAnchor>],
-        explicit_cid: Option<ClusterId>,
+        cluster_pin: crate::ClusterPin,
     ) -> Vec<PrecomputedChainSpine> {
         #[derive(Copy, Clone, PartialEq, Eq)]
         struct SpineClassKey {
@@ -382,7 +382,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
 
         let n = asm_input.prepared.len();
         let is_monomer = n == 1;
-        let solved_targets = extract_solved_promotion_targets(asm_input);
+        let solved_targets = extract_solved_promotion_targets(
+            asm_input,
+            self.structure_vault().map(std::sync::Arc::as_ref),
+        );
         let mut p3d_cache = seed_phase_c_p3d_cache(asm_input.template_catalog);
         let mut spine_slots: Vec<Option<PrecomputedChainSpine>> = (0..n).map(|_| None).collect();
 
@@ -397,8 +400,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     spine_slots[idx] = Some(PrecomputedChainSpine::empty_short_circuit(eval_len));
                     continue;
                 }
-                let forced_cid = (idx == 0 && is_monomer).then_some(explicit_cid).flatten();
-                let target_cid = forced_cid.or_else(|| {
+                let chain_pin = cluster_pin.for_chain(idx, is_monomer);
+                let target_cid = chain_pin.cluster_id().or_else(|| {
                     primary_clusters
                         .hits_for_chain(idx)
                         .first()
@@ -431,7 +434,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                         cargo_offset_in_eval: prep.cargo_offset_in_eval,
                         cassette_strip_kind: prep.cassette_strip_kind,
                         execution_mode: prep.execution_mode,
-                        forced_cid,
+                        cluster_pin: chain_pin,
                         target_cid,
                         top_cluster_hit: primary_clusters.hits_for_chain(idx).first(),
                         exact_member_anchor: exact_member_anchors.get(idx).copied().flatten(),

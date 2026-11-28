@@ -2,6 +2,7 @@
 //! (`pvault_query::service::audit::chain_eval`).
 
 pub(crate) mod biology;
+mod clade_violations;
 mod diagnostics_view;
 mod domain_cover;
 pub(crate) mod frames;
@@ -21,6 +22,11 @@ pub(crate) use self::biology::{
     ResolvedSignalPeptide,
 };
 #[cfg(test)]
+pub(crate) use self::clade_violations::{
+    FitnessAnchoringMode, FitnessUnanchoredGuard, FitnessViolationSeverityCap,
+    build_buried_structured_core_centroid_states, has_high_confidence_core_deletion,
+};
+#[cfg(test)]
 pub(super) use self::diagnostics_view::{
     count_post_sp_mature_cysteines, evaluate_mature_buffer_and_boundary_caps_with_crop,
     filter_liability_motifs_to_bounds,
@@ -30,14 +36,12 @@ pub(super) use self::domain_cover::MultiDomainFitnessAccumulator;
 #[cfg(test)]
 pub(crate) use self::domain_cover::{
     AlignedQueryBlock, CachedDomainTableEntry, DomainScopedFitnessGuards, DomainTableCacheRequest,
-    FitnessAnchoringMode, FitnessScopeCandidate, FitnessUnanchoredGuard,
-    FitnessViolationSeverityCap, InitiatorMet1Exemption, MultiDomainFitnessInput,
-    SegmentPass2PolicyCtx, aligned_intervals_from_cols, aligned_intervals_from_cols_with_map,
-    build_buried_structured_core_centroid_states, build_multidomain_fitness_outcome,
-    collect_unscored_out_of_domain_positions, compute_aligned_span_and_unaudited_segments,
-    compute_domain_cover_windows, compute_mature_scored_span_and_count,
-    detect_synthetic_initiator_m1_vs_ref, find_uncovered_domain_segments,
-    has_high_confidence_core_deletion, initial_primary_pool_pass2_policy,
+    FitnessScopeCandidate, InitiatorMet1Exemption, MultiDomainFitnessInput, SegmentPass2PolicyCtx,
+    aligned_intervals_from_cols, aligned_intervals_from_cols_with_map,
+    build_multidomain_fitness_outcome, collect_unscored_out_of_domain_positions,
+    compute_aligned_span_and_unaudited_segments, compute_domain_cover_windows,
+    compute_mature_scored_span_and_count, detect_synthetic_initiator_m1_vs_ref,
+    find_uncovered_domain_segments, initial_primary_pool_pass2_policy,
     is_segment_non_globular_idr_or_sp_overhang, pre_reduce_multidomain_cluster_plans,
     resolve_fitness_scope, resolve_segment_pool_pass2_policy, select_non_overlapping_domain_cover,
     strip_micro_islands_fixed_point,
@@ -286,7 +290,7 @@ pub(crate) struct SingleChainAuditInput<'a> {
     pub(super) explicit_parent: Option<&'a crate::dto::ResolvedParentChain>,
     pub(super) bundle_opt: Option<&'a SynthesizedMsaBundle>,
     pub(super) query: &'a ConstructAuditQuery<'a>,
-    pub(super) forced_cid: Option<ClusterId>,
+    pub(super) cluster_pin: crate::ClusterPin,
     pub(super) seeded_unique_member_sid: Option<SeqId>,
     pub(super) spine: &'a PrecomputedChainSpine,
     pub(super) is_multi_copy_expressed_class: bool,
@@ -495,6 +499,7 @@ struct SingleChainPostCropState {
     annotations: ChainVaultAnnotations,
     raw_cofactor_hints: Vec<String>,
     pre_domak_pdom: PreDomakPdomResult,
+    cargo_cleavage_opts: CleavageEvalOptions,
     expressed_cleavage_opts: CleavageEvalOptions,
     rescued_tm_spans: Vec<[u16; 2]>,
     evo_crop: EvaluatedChainEvoCrop3d,
@@ -1173,7 +1178,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             merge_reviewed_hint_compartments(&hint.compartment_hints, &mut annotations);
         }
         let target_cid = input
-            .forced_cid
+            .cluster_pin
+            .cluster_id()
             .or_else(|| annotations.cluster_id.and_then(ClusterId::new));
         let (resolved_sp, bio) = self.resolve_upstream_signal_peptide_and_bio(
             input,
@@ -1271,7 +1277,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             &mut annotations,
         );
         let target_cid = input
-            .forced_cid
+            .cluster_pin
+            .cluster_id()
             .or_else(|| annotations.cluster_id.and_then(ClusterId::new));
         self.finalize_single_chain_after_evo_crop(
             input,
@@ -1286,6 +1293,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 annotations,
                 raw_cofactor_hints,
                 pre_domak_pdom: domain_arch.into_pre_domak_pdom(),
+                cargo_cleavage_opts,
                 expressed_cleavage_opts,
                 rescued_tm_spans,
                 evo_crop,
@@ -1325,7 +1333,7 @@ fn clear_unanchored_unaligned_annotations(
     clade_outcome: &CladeEvalOutcome,
     annotations: &mut ChainVaultAnnotations,
 ) {
-    let is_explicitly_anchored = input.forced_cid.is_some()
+    let is_explicitly_anchored = input.cluster_pin.is_pinned()
         || input.exact_member_anchor.is_some()
         || input.seeded_unique_member_sid.is_some();
     if !is_explicitly_anchored
@@ -1434,7 +1442,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             || self.has_conserved_native_cterm_epea(
                 &input.chain.residues,
                 top_hit,
-                input.forced_cid,
+                input.cluster_pin.cluster_id(),
             )
     }
 
@@ -1521,6 +1529,7 @@ struct BifurcatedCargoPhaseInput<'a> {
     frame: CargoToExpressedFrame,
     expressed_sp_ctx: Option<&'a ExpressedSpContext>,
     effective_has_sp: bool,
+    cargo_cleavage_opts: CleavageEvalOptions,
     raw_membrane_n_term_topology: pvault_core::biophysics::MembraneNTermTopology,
     loop_sidedness_posteriors: &'a [pvault_core::biophysics::LoopSidednessPosterior],
 }
@@ -1539,15 +1548,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 raw_cofactor_hints,
             };
         }
-        let cargo_len_u16 = u16::try_from(args.input.chain.residues.len())
-            .unwrap_or(u16::MAX)
-            .max(1);
-        let cargo_full_span = ConstructSpan1::from_raw_1based(1, cargo_len_u16);
-        let cargo_bounds_cp = CleavageMatureProfileDto {
-            mature_span: cargo_full_span,
-            target_core_span: cargo_full_span,
-            ..CleavageMatureProfileDto::default()
-        };
+        let cargo_bounds_cp =
+            pvault_core::biophysics::evaluate_cleavage_and_mature_profile_with_options(
+                args.input.chain.as_polypeptide_slice(),
+                args.input.query.intent,
+                args.cargo_cleavage_opts,
+            );
         let mut cargo_bio_for_motifs = *args.bio;
         cargo_bio_for_motifs.has_signal_peptide = args.effective_has_sp;
         let (mut domains_and_linkers, mut motifs) = Self::evaluate_chain_domains_and_motifs(
@@ -1722,6 +1728,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             annotations,
             raw_cofactor_hints,
             pre_domak_pdom,
+            cargo_cleavage_opts,
             expressed_cleavage_opts,
             rescued_tm_spans,
             mut evo_crop,
@@ -1753,6 +1760,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 frame,
                 expressed_sp_ctx: expressed_sp_ctx.as_ref(),
                 effective_has_sp,
+                cargo_cleavage_opts,
                 raw_membrane_n_term_topology,
                 loop_sidedness_posteriors: &loop_sidedness_posteriors,
             },
@@ -2896,7 +2904,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         ChainVaultAnnotations,
         Vec<String>,
     ) {
-        let domain_cover = if input.forced_cid.is_some() {
+        let domain_cover = if input.cluster_pin.is_pinned() {
             Vec::new()
         } else {
             select_non_overlapping_domain_cover(input.cluster_hits, input.chain.residues.len())
@@ -2906,9 +2914,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             &crate::linkers_orthologs::VaultAnnotationLookupSpec {
                 chain: input.chain,
                 top_hit: input.cluster_hits.first(),
-                forced_cid: input.forced_cid,
+                cluster_pin: input.cluster_pin,
                 seeded_unique_member_sid: input.seeded_unique_member_sid,
-                exact_member_sid: input.exact_member_anchor.map(|a| a.seq_id),
+                exact_member_anchor: input.exact_member_anchor,
                 header_agnostic: input.is_multi_copy_expressed_class,
             },
             &mut raw_cofactor_hints,
@@ -2918,9 +2926,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 &crate::linkers_orthologs::VaultAnnotationLookupSpec {
                     chain: input.chain,
                     top_hit: Some(sec_hit),
-                    forced_cid: None,
+                    cluster_pin: crate::ClusterPin::None,
                     seeded_unique_member_sid: None,
-                    exact_member_sid: None,
+                    exact_member_anchor: None,
                     header_agnostic: input.is_multi_copy_expressed_class,
                 },
                 &mut raw_cofactor_hints,
@@ -2953,6 +2961,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let evo_in = domain_cover::CladeEpistasisEvalInput {
             chain,
             query,
+            cluster_pin: input.cluster_pin,
             explicit_parent: input.explicit_parent,
             exact_member_anchor: input.exact_member_anchor,
             pre_resolved_3d,

@@ -7,7 +7,7 @@
 //!   stamping and diagnostic prose surfacing.
 //! - `INV-PR4-COHERENCE-5`: Pure zero-I/O coherence Rules 23 & 24.
 
-use crate::chain_eval::frames::{CargoToExpressedFrame, ExpressedPolypeptide, MatureCargoView};
+use crate::chain_eval::frames::{CargoToExpressedFrame, ExpressedPolypeptide};
 use crate::chain_eval::{
     CladeEvalOutcome, FitnessEvalOutcome, FitnessScopeCandidate, ReferenceAnchor,
     aligned_intervals_from_cols, collect_unscored_out_of_domain_positions,
@@ -353,15 +353,16 @@ fn rw12_small_tag_mat_s0_offset_and_bifurcated_fusion_rebasing() {
         ConstructCompartmentIntent::Cytosolic,
         CleavageEvalOptions::default(),
     );
-    let mature = MatureCargoView::target_core_from_cleavage_profile(expressed, &cp)
-        .expect("mature view after His6-TEV");
-    let mat_s0 = usize::from(mature.expressed_span().start_1based() - 1);
+    let target_core =
+        crate::chain_eval::frames::TargetCoreView::from_cleavage_profile(expressed, &cp)
+            .expect("target core view after His6-TEV");
+    let mat_s0 = usize::from(target_core.target_core_span().start_1based() - 1);
     assert!(mat_s0 >= 14, "expected small N-tag offset, got {mat_s0}");
     let prefix_len = "MGHHHHHHENLYFQGS".len();
     let scored_start1 = u16::try_from(prefix_len + 55 + 1).expect("u16");
     let scored_end1 = u16::try_from(prefix_len + 55 + 66).expect("u16");
     let scored_span = cspan(scored_start1, scored_end1);
-    let unscored = collect_unscored_out_of_domain_positions(mature, &parent_res, scored_span);
+    let unscored = collect_unscored_out_of_domain_positions(target_core, &parent_res, scored_span);
     // `mut_mature_bytes[4]` sits at 0-based `prefix_len + 4` -> 1-based `prefix_len + 5 == 21`
     let expected_pos1 = u16::try_from(prefix_len + 5).expect("u16");
     assert_eq!(

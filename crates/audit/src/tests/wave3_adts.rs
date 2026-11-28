@@ -129,6 +129,34 @@ fn wave3_audit_diagnostic_code_exhaustive_bijection_and_presence_only_pass() {
 }
 
 #[test]
+fn wave0_seam_adts_and_diagnostic_code_deltas() {
+    assert_eq!(
+        AuditDiagnosticCode::from_str_token("DUPLICATE_CHAIN_SEQUENCE"),
+        None,
+        "DUPLICATE_CHAIN_SEQUENCE must be retired"
+    );
+    for expected in [
+        "DNA_SYNTHESIS_HAZARD_UNRESOLVED",
+        "DUPLICATE_CHAIN_HEADER",
+        "LOW_COMPLEXITY_HOMOPOLYMER",
+        "ORGANELLE_TARGETING_SIGNAL_DETECTED",
+        "PARENT_MUTATIONS_OUTSIDE_SCORED_DOMAIN",
+    ] {
+        assert!(
+            AuditDiagnosticCode::from_str_token(expected).is_some(),
+            "new AuditDiagnosticCode '{expected}' must resolve cleanly"
+        );
+    }
+    assert_eq!(core::mem::size_of::<crate::ClusterPin>(), 8);
+    assert_eq!(core::mem::size_of::<Option<crate::ClusterPin>>(), 8);
+    assert_eq!(core::mem::size_of::<crate::ExactAnchorClusterScope>(), 1);
+    assert_eq!(
+        core::mem::size_of::<Option<crate::ExactAnchorClusterScope>>(),
+        1
+    );
+}
+
+#[test]
 fn wave3_complex_buffer_outcome_codes_and_early_exit() {
     assert_eq!(core::mem::size_of::<ComplexBufferOutcome>(), 1);
     assert_eq!(core::mem::size_of::<Option<ComplexBufferOutcome>>(), 1);

@@ -63,7 +63,7 @@ struct EvaluateTargetSpec<'a> {
 struct ResolvedEvaluateTarget<S: VaultStorage> {
     vault_name: String,
     svc: VaultService<S>,
-    explicit_cid: Option<ClusterId>,
+    cluster_pin: pvault_audit::ClusterPin,
     where_bm: Option<RoaringBitmap>,
 }
 
@@ -423,21 +423,8 @@ impl<S: VaultStorage> McpServer<S> {
         let max_active_cols = params.resolve_max_active_cols()?;
         let inline_top_k = params.resolve_top_k()?;
         let include_epistasis = params.resolve_include_epistasis(fasta_or_seq);
-        let (chain_count, translated_seq_hint) = if fasta_or_seq.is_empty() {
-            (0, None)
-        } else {
-            let parsed =
-                parse_audit_chains_tolerant_with_dna(fasta_or_seq, dna_input_mode, transl_table);
-            let hint = (!parsed.dna_translations.is_empty())
-                .then(|| {
-                    parsed
-                        .chains
-                        .first()
-                        .map(|c| c.residues.iter().map(|r| r.to_char()).collect::<String>())
-                })
-                .flatten();
-            (parsed.chains.len(), hint)
-        };
+        let (chain_count, translated_seq_hint) =
+            parse_chain_count_and_dna_hint(fasta_or_seq, dna_input_mode, transl_table);
         let has_batch = validated_batch_seqs.is_some();
         let has_dms = params.scan_mutagenesis_span.is_some();
 
@@ -471,33 +458,39 @@ impl<S: VaultStorage> McpServer<S> {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let report = target.svc.audit_construct(&ConstructAuditQuery {
-            fasta_or_seq,
-            vault_name: Some(target.vault_name.as_str()),
-            cluster_selector: target.explicit_cid.map(ClusterSelector::ById),
-            parent: parent_opt,
-            candidate_seqs: target.where_bm.as_ref(),
-            intent,
-            host,
-            pairing_strategy: params.resolve_pairing_strategy(),
-            pass_mode: HomologSearchPassMode::TwoPassAdaptive,
-            max_active_cols,
-            top_k: inline_top_k,
-            dms_top_k,
-            include_epistasis,
-            include_rescue: params.include_rescue,
-            detail: engine_detail,
-            include_curves,
-            batch_construct_seqs: validated_batch_seqs,
-            dms_span: params
-                .scan_mutagenesis_span
-                .map(pvault_core::types::MutagenesisSpanInput::span),
-            dna_input_mode,
-            emit_dna: pvault_audit::DnaEmitMode::from_bool(params.emit_dna),
-            avoid_enzymes: params.avoid_enzymes.as_deref(),
-        })?;
+        let report = target.svc.audit_construct_with_cluster_pin(
+            &ConstructAuditQuery {
+                fasta_or_seq,
+                vault_name: Some(target.vault_name.as_str()),
+                cluster_selector: target
+                    .cluster_pin
+                    .user_explicit_id()
+                    .map(ClusterSelector::ById),
+                parent: parent_opt,
+                candidate_seqs: target.where_bm.as_ref(),
+                intent,
+                host,
+                pairing_strategy: params.resolve_pairing_strategy(),
+                pass_mode: HomologSearchPassMode::TwoPassAdaptive,
+                max_active_cols,
+                top_k: inline_top_k,
+                dms_top_k,
+                include_epistasis,
+                include_rescue: params.include_rescue,
+                detail: engine_detail,
+                include_curves,
+                batch_construct_seqs: validated_batch_seqs,
+                dms_span: params
+                    .scan_mutagenesis_span
+                    .map(pvault_core::types::MutagenesisSpanInput::span),
+                dna_input_mode,
+                emit_dna: pvault_audit::DnaEmitMode::from_bool(params.emit_dna),
+                avoid_enzymes: params.avoid_enzymes.as_deref(),
+            },
+            target.cluster_pin,
+        )?;
 
-        let resolved_cid = infer_mcp_cluster_id(target.explicit_cid, &report);
+        let resolved_cid = infer_mcp_cluster_id(target.cluster_pin.cluster_id(), &report);
         self.finalize_evaluate_construct_delivery(
             report,
             resolved_cid,
@@ -619,7 +612,7 @@ impl<S: VaultStorage> McpServer<S> {
         Ok(ResolvedEvaluateTarget {
             vault_name,
             svc,
-            explicit_cid: Some(resolved_cid),
+            cluster_pin: pvault_audit::ClusterPin::UserExplicit(resolved_cid),
             where_bm,
         })
     }
@@ -647,7 +640,11 @@ impl<S: VaultStorage> McpServer<S> {
                     return Ok(ResolvedEvaluateTarget {
                         vault_name,
                         svc,
-                        explicit_cid: spec.has_suite_req.then_some(cid),
+                        cluster_pin: if spec.has_suite_req {
+                            pvault_audit::ClusterPin::AutoSeededForSuite(cid)
+                        } else {
+                            pvault_audit::ClusterPin::None
+                        },
                         where_bm: None,
                     });
                 }
@@ -665,7 +662,7 @@ impl<S: VaultStorage> McpServer<S> {
         Ok(ResolvedEvaluateTarget {
             vault_name,
             svc,
-            explicit_cid: None,
+            cluster_pin: pvault_audit::ClusterPin::None,
             where_bm: None,
         })
     }
@@ -717,15 +714,18 @@ impl<S: VaultStorage> McpServer<S> {
                 &svc,
                 Some(vault_name.as_str()),
             )?;
-            let explicit_cid = if spec.chain_count < 2 && seq_hint.is_none() {
-                infer_where_explicit_cid(svc.reader(), where_bm.as_ref())?
+            let cluster_pin = if spec.chain_count < 2 && seq_hint.is_none() {
+                infer_where_explicit_cid(svc.reader(), where_bm.as_ref())?.map_or(
+                    pvault_audit::ClusterPin::None,
+                    pvault_audit::ClusterPin::AutoSeededForSuite,
+                )
             } else {
-                None
+                pvault_audit::ClusterPin::None
             };
             return Ok(ResolvedEvaluateTarget {
                 vault_name,
                 svc,
-                explicit_cid,
+                cluster_pin,
                 where_bm,
             });
         }
@@ -744,7 +744,7 @@ impl<S: VaultStorage> McpServer<S> {
             return Ok(ResolvedEvaluateTarget {
                 vault_name,
                 svc,
-                explicit_cid: None,
+                cluster_pin: pvault_audit::ClusterPin::None,
                 where_bm: None,
             });
         }
@@ -839,6 +839,26 @@ fn extract_clean_first_batch_seq(batch: Option<&[String]>) -> anyhow::Result<Opt
         }
     }
     Ok(None)
+}
+
+fn parse_chain_count_and_dna_hint(
+    fasta_or_seq: &str,
+    dna_input_mode: pvault_core::dna::DnaInputMode,
+    transl_table: pvault_core::dna::DnaTranslTable,
+) -> (usize, Option<String>) {
+    if fasta_or_seq.is_empty() {
+        return (0, None);
+    }
+    let parsed = parse_audit_chains_tolerant_with_dna(fasta_or_seq, dna_input_mode, transl_table);
+    let hint = (!parsed.dna_translations.is_empty())
+        .then(|| {
+            parsed
+                .chains
+                .first()
+                .map(|c| c.residues.iter().map(|r| r.to_char()).collect::<String>())
+        })
+        .flatten();
+    (parsed.chains.len(), hint)
 }
 
 fn infer_where_explicit_cid<S: VaultStorage>(

@@ -2742,7 +2742,7 @@ mod wave3b_dssp_boundary_tests {
             exact_member_anchor: None,
             bundle_opt: None,
             query,
-            forced_cid: None,
+            cluster_pin: crate::ClusterPin::None,
             seeded_unique_member_sid: None,
             spine,
             is_multi_copy_expressed_class: false,
@@ -2922,6 +2922,7 @@ mod wave3b_dssp_boundary_tests {
         input_wt.exact_member_anchor = Some(crate::ExactMemberAnchor {
             seq_id: pvault_core::types::SeqId::new(1).expect("sid"),
             match_frame: crate::ExactMemberMatchFrame::NTermCassetteShifted,
+            scope: crate::ExactAnchorClusterScope::InPrimaryCluster,
         });
         let mut ctx_wt = DsspChainBoundaryCtx::try_build(&input_wt, (20, expressed_wt.len()), None)
             .expect("wt ctx");
@@ -2970,6 +2971,7 @@ mod wave3b_dssp_boundary_tests {
         input_cf.exact_member_anchor = Some(crate::ExactMemberAnchor {
             seq_id: pvault_core::types::SeqId::new(1).expect("sid"),
             match_frame: crate::ExactMemberMatchFrame::CTermCassetteStripped,
+            scope: crate::ExactAnchorClusterScope::InPrimaryCluster,
         });
         let mut ctx_cf = DsspChainBoundaryCtx::try_build(&input_cf, (0, 40), None).expect("cf ctx");
         let cropped_cf_cp = CleavageMatureProfileDto {

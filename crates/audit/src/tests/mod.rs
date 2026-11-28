@@ -79,6 +79,7 @@ fn category_for_code(code: crate::AuditDiagnosticCode) -> ConstructDiagnosticCat
         | C::EvolutionaryFitnessDestabilizing
         | C::BatchHeterogeneousFamiliesWarn
         | C::BatchRankingSkipped
+        | C::ParentMutationsOutsideScoredDomain
         | C::ProssRescueNoneNeeded
         | C::ProssRescueSkipped
         | C::ProssSerpRescueNoneNeeded
@@ -144,7 +145,8 @@ fn category_for_code(code: crate::AuditDiagnosticCode) -> ConstructDiagnosticCat
         | C::AmbiguousResidueDetected
         | C::AmbiguousResidueSequence
         | C::AuditInputTruncatedWarn
-        | C::DuplicateChainSequence
+        | C::DnaSynthesisHazardUnresolved
+        | C::DuplicateChainHeader
         | C::EmptySequence
         | C::FastaColonSeparatorIgnored
         | C::InternalStopCodon

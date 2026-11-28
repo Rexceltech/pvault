@@ -689,7 +689,7 @@ fn wave4c_req2_unified_template_catalog_monomer_multimer_and_coverage_pct() {
         .search_audit_chain_clusters(
             &parsed_mono.chains,
             &[],
-            None,
+            ClusterPin::None,
             None,
             query_mono.pass_mode,
             None,
@@ -725,7 +725,7 @@ fn wave4c_req2_unified_template_catalog_monomer_multimer_and_coverage_pct() {
             paired_msa: None,
             precomputed_paired: None,
             query: &query_mono,
-            explicit_cid: None,
+            cluster_pin: ClusterPin::None,
             seeded_unique_member_sid: None,
             resolved_parents: &[],
             seeded_from_parent: false,
@@ -828,7 +828,14 @@ fn wave4c_req2_unified_template_catalog_multimer_1n8z_permutation_invariance() {
         let parsed = parse_audit_chains_tolerant(&fasta);
         let q = ConstructAuditQuery::new(&fasta);
         let search = crate::AuditSvc(&svc_multi)
-            .search_audit_chain_clusters(&parsed.chains, &[], None, None, q.pass_mode, None)
+            .search_audit_chain_clusters(
+                &parsed.chains,
+                &[],
+                ClusterPin::None,
+                None,
+                q.pass_mode,
+                None,
+            )
             .expect("search multi");
         let mut stale = ChainStructuralHitCsr::with_chain_capacity(2);
         stale.push_chain_hits(vec![hit0]);
@@ -855,7 +862,7 @@ fn wave4c_req2_unified_template_catalog_multimer_1n8z_permutation_invariance() {
                 paired_msa: None,
                 precomputed_paired: None,
                 query: &q,
-                explicit_cid: None,
+                cluster_pin: ClusterPin::None,
                 seeded_unique_member_sid: None,
                 resolved_parents: &[],
                 seeded_from_parent: false,
@@ -1071,7 +1078,14 @@ fn resolve_catalog_primary_accs(
         crate::sibling_assembly::SequenceEquivalencePartition::from_parsed_chains(&cargo_chains);
     let q = ConstructAuditQuery::new(fasta);
     let search = crate::AuditSvc(svc)
-        .search_audit_chain_clusters(&cargo_chains, &[], None, None, q.pass_mode, None)
+        .search_audit_chain_clusters(
+            &cargo_chains,
+            &[],
+            ClusterPin::None,
+            None,
+            q.pass_mode,
+            None,
+        )
         .expect("search");
     let mut hits = ChainStructuralHitCsr::with_chain_capacity(cargo_chains.len());
     for _ in 0..cargo_chains.len() {
@@ -1085,7 +1099,7 @@ fn resolve_catalog_primary_accs(
             primary_clusters: &search.clusters,
             exact_member_anchors: &search.exact_member_anchors,
             per_chain_hits: &hits,
-            explicit_cid: None,
+            cluster_pin: ClusterPin::None,
         },
     );
     catalog
@@ -1219,7 +1233,14 @@ fn wave4c_r1_heteromer_separate_monomer_hits_still_discovers_cocomplex_1n8z() {
     let parsed = parse_audit_chains_tolerant(&fasta);
     let q = ConstructAuditQuery::new(&fasta);
     let search = crate::AuditSvc(&svc)
-        .search_audit_chain_clusters(&parsed.chains, &[], None, None, q.pass_mode, None)
+        .search_audit_chain_clusters(
+            &parsed.chains,
+            &[],
+            ClusterPin::None,
+            None,
+            q.pass_mode,
+            None,
+        )
         .expect("search");
     let mut monomer_only_hits = ChainStructuralHitCsr::with_chain_capacity(2);
     monomer_only_hits.push_chain_hits(vec![mk_homolog_hit(
@@ -1250,7 +1271,7 @@ fn wave4c_r1_heteromer_separate_monomer_hits_still_discovers_cocomplex_1n8z() {
             paired_msa: None,
             precomputed_paired: None,
             query: &q,
-            explicit_cid: None,
+            cluster_pin: ClusterPin::None,
             seeded_unique_member_sid: None,
             resolved_parents: &[],
             seeded_from_parent: false,
@@ -1367,7 +1388,14 @@ fn wave4c_r1_afdb_primary_monomer_with_homolog_hit_promotes_catalog_pdb() {
     let parsed = parse_audit_chains_tolerant(&fasta);
     let q = ConstructAuditQuery::new(&fasta);
     let search = crate::AuditSvc(&svc)
-        .search_audit_chain_clusters(&parsed.chains, &[], None, None, q.pass_mode, None)
+        .search_audit_chain_clusters(
+            &parsed.chains,
+            &[],
+            ClusterPin::None,
+            None,
+            q.pass_mode,
+            None,
+        )
         .expect("search");
     let mut stale_hits = ChainStructuralHitCsr::with_chain_capacity(1);
     stale_hits.push_chain_hits(vec![mk_homolog_hit(cid_3vs2, "3VS2_A", 62, 90, 110, 0.80)]);
@@ -1393,7 +1421,7 @@ fn wave4c_r1_afdb_primary_monomer_with_homolog_hit_promotes_catalog_pdb() {
             paired_msa: None,
             precomputed_paired: None,
             query: &q,
-            explicit_cid: None,
+            cluster_pin: ClusterPin::None,
             seeded_unique_member_sid: None,
             resolved_parents: &[],
             seeded_from_parent: false,
@@ -1511,7 +1539,14 @@ fn wave4c_r2_homodimer_and_close_paralog_monomer_hit_still_discover_dimers() {
         let parsed = parse_audit_chains_tolerant(&fasta);
         let q = ConstructAuditQuery::new(&fasta);
         let search = crate::AuditSvc(&svc)
-            .search_audit_chain_clusters(&parsed.chains, &[], None, None, q.pass_mode, None)
+            .search_audit_chain_clusters(
+                &parsed.chains,
+                &[],
+                ClusterPin::None,
+                None,
+                q.pass_mode,
+                None,
+            )
             .expect("search");
         let mut mono_only_hits = ChainStructuralHitCsr::with_chain_capacity(2);
         mono_only_hits.push_chain_hits(vec![mk_homolog_hit(
@@ -1547,7 +1582,7 @@ fn wave4c_r2_homodimer_and_close_paralog_monomer_hit_still_discover_dimers() {
                 paired_msa: None,
                 precomputed_paired: None,
                 query: &q,
-                explicit_cid: None,
+                cluster_pin: ClusterPin::None,
                 seeded_unique_member_sid: None,
                 resolved_parents: &[],
                 seeded_from_parent: false,
@@ -1578,7 +1613,14 @@ fn run_core_audit_with_hits(
     let parsed = parse_audit_chains_tolerant(fasta);
     let q = ConstructAuditQuery::new(fasta);
     let search = crate::AuditSvc(svc)
-        .search_audit_chain_clusters(&parsed.chains, &[], None, None, q.pass_mode, None)
+        .search_audit_chain_clusters(
+            &parsed.chains,
+            &[],
+            ClusterPin::None,
+            None,
+            q.pass_mode,
+            None,
+        )
         .expect("search");
     let prepared: Vec<_> = parsed
         .chains
@@ -1602,7 +1644,7 @@ fn run_core_audit_with_hits(
             paired_msa: None,
             precomputed_paired: None,
             query: &q,
-            explicit_cid: None,
+            cluster_pin: ClusterPin::None,
             seeded_unique_member_sid: None,
             resolved_parents: &[],
             seeded_from_parent: false,

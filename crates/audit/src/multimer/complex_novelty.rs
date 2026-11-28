@@ -40,7 +40,7 @@ struct MonomerNoveltyRank {
 /// while preserving upstream identity/coverage order among high-resolution (`<= 2.50 Å`) hits,
 /// so Stage-5 novelty and Phase C 3D surface evaluation lock onto the same crystallographic
 /// authority.
-fn rank_monomer_pdb_novelty_hit_indices(
+pub(crate) fn rank_monomer_pdb_novelty_hit_indices(
     hits: &[P3dStructuralSearchHitDto],
     p3d_opt: Option<&StructureVaultReader<LocalP3dMmapStorage>>,
     query_low_complexity: bool,

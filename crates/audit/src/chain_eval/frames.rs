@@ -321,7 +321,7 @@ pub(crate) struct TemplateCatalogBuildInput<'a> {
     pub(crate) primary_clusters: &'a ChainClusterHitCsr,
     pub(crate) exact_member_anchors: &'a [Option<ExactMemberAnchor>],
     pub(crate) per_chain_hits: &'a ChainStructuralHitCsr,
-    pub(crate) explicit_cid: Option<ClusterId>,
+    pub(crate) cluster_pin: crate::ClusterPin,
 }
 
 /// Expands a cargo-frame boolean mask into a containing `eval_chain` mask of length `eval_len` at
@@ -576,22 +576,6 @@ impl<'a> MatureCargoView<'a> {
         Self::from_span(expressed, cleavage.mature_span?)
     }
 
-    /// Derives the scar-free biological target-core view (`cleavage.target_core_span`, falling
-    /// back to `cleavage.mature_span`) for evolutionary parent matching and fitness scoring so
-    /// N/C affinity tags and 1–2 aa protease cleavage scars (`G`/`S`/`GP`/`GS`/`-ENLYFQ`) stay
-    /// invariant with the untagged wild-type cargo (`INV-W1C-1`, `INV-W4C-CARGO-NORM-1`).
-    #[must_use]
-    pub(crate) fn target_core_from_cleavage_profile(
-        expressed: ExpressedPolypeptide<'a>,
-        cleavage: &CleavageMatureProfileDto,
-    ) -> Option<Self> {
-        if expressed.is_empty() || cleavage.mature_len == 0 {
-            return None;
-        }
-        let raw_span = cleavage.target_core_span.or(cleavage.mature_span)?;
-        Self::from_span(expressed, raw_span)
-    }
-
     #[inline]
     #[must_use]
     pub(crate) const fn expressed_span(self) -> ConstructSpan1 {
@@ -639,6 +623,120 @@ impl<'a> MatureCargoView<'a> {
         };
         let rel_trim = sp_end0.saturating_sub(mat_s0).min(self.len());
         &self.slice().residues()[rel_trim..]
+    }
+}
+
+/// Compile-time-distinct zero-copy view of the post-cleavage, scar-stripped biological target core
+/// (`cleavage.target_core_span`, falling back to `cleavage.mature_span`, `INV-SEAM-TARGET-CORE-5`).
+///
+/// Enforces at compile time that clade conservation, column-violation scanning, and evolutionary
+/// fitness scoring never accidentally consume uncleaved N/C affinity tags or 1–2 aa protease
+/// cleavage scars (`DDDDK`, `IEGR`, `TEV`, `HRV-3C`, `Thrombin`, `SUMO`).
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct TargetCoreView<'a> {
+    target_core_span: ConstructSpan1,
+    slice: PolypeptideSlice<'a>,
+}
+
+impl<'a> TargetCoreView<'a> {
+    fn from_span(expressed: ExpressedPolypeptide<'a>, raw_span: ConstructSpan1) -> Option<Self> {
+        let exp_len = expressed.len();
+        let s0 = usize::from(raw_span.start_1based().saturating_sub(1)).min(exp_len);
+        let e0 = usize::from(raw_span.end_1based()).min(exp_len).max(s0);
+        if e0 <= s0 {
+            return None;
+        }
+        let slice = expressed.subslice(s0..e0)?;
+        let start1 = u16::try_from(s0.saturating_add(1)).ok()?;
+        let end1 = u16::try_from(e0).ok()?;
+        let target_core_span = ConstructSpan1::from_raw_1based(start1, end1)?;
+        Some(Self {
+            target_core_span,
+            slice,
+        })
+    }
+
+    /// Derives the scar-free biological target-core view from `expressed` and `cleavage`
+    /// (`cleavage.target_core_span`, falling back to `cleavage.mature_span`).
+    #[must_use]
+    pub(crate) fn from_cleavage_profile(
+        expressed: ExpressedPolypeptide<'a>,
+        cleavage: &CleavageMatureProfileDto,
+    ) -> Option<Self> {
+        if expressed.is_empty() || cleavage.mature_len == 0 {
+            return None;
+        }
+        let raw_span = cleavage.target_core_span.or(cleavage.mature_span)?;
+        Self::from_span(expressed, raw_span)
+    }
+
+    /// Fallback constructor spanning the entire non-empty `expressed` polypeptide (`1..=L_exp`)
+    /// when no cleavage trimming occurred.
+    #[must_use]
+    pub(crate) fn full_expressed(expressed: ExpressedPolypeptide<'a>) -> Option<Self> {
+        if expressed.is_empty() {
+            return None;
+        }
+        let end1 = u16::try_from(expressed.len()).ok()?;
+        let span = ConstructSpan1::from_raw_1based(1, end1)?;
+        Self::from_span(expressed, span)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) const fn target_core_span(self) -> ConstructSpan1 {
+        self.target_core_span
+    }
+
+    /// Returns the 0-based half-open `[start0, end0)` bounds inside the parent construct frame.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn bounds_0based(self) -> (usize, usize) {
+        (
+            self.target_core_span.start_1based().saturating_sub(1) as usize,
+            self.target_core_span.end_1based() as usize,
+        )
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn residues(self) -> &'a [Residue] {
+        self.slice.residues()
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn len(self) -> usize {
+        self.slice.len()
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn starts_at_origin(self) -> bool {
+        self.target_core_span.start_1based() == 1
+    }
+
+    /// Builds a flat contiguous [`crate::structural_model::DomainResidueMap`] mapping local
+    /// `0..self.len()` indices to construct-frame 0-based coordinates.
+    #[inline]
+    #[must_use]
+    pub(crate) fn to_residue_map(self) -> crate::structural_model::DomainResidueMap {
+        let (s0, e0) = self.bounds_0based();
+        crate::structural_model::DomainResidueMap::contiguous(s0, e0)
+    }
+
+    /// Intersects an arbitrary domain cover [`crate::structural_model::DomainResidueMap`] with
+    /// this scar-free target-core span (`INV-SEAM-TARGET-CORE-5`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn clamp_domain_map(
+        self,
+        map: &crate::structural_model::DomainResidueMap,
+        seq_len: usize,
+    ) -> crate::structural_model::DomainResidueMap {
+        let (s0, e0) = self.bounds_0based();
+        map.clamp_to_range_0based(s0, e0, seq_len)
     }
 }
 

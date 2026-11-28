@@ -6,6 +6,7 @@ use super::templates::{
     resolve_cassette_aware_sp_cleavage_pos, validate_afdb_disorder_candidate_arc,
 };
 use super::{FreshChainSpineBuildSpec, ResolvedSpineTemplatesAndSp};
+use crate::ExactAnchorClusterScope;
 use crate::ExactMemberAnchor;
 use crate::ExactMemberMatchFrame;
 use crate::chain_eval::ChainAuditExecutionMode;
@@ -37,18 +38,42 @@ use std::collections::BTreeMap;
 /// (`primary_exp_cid` unconditionally reserved in slot 0, `INV-W4C-TEMPLATE-CATALOG-3`).
 const MAX_CATALOG_EXP_CIDS_PER_CHAIN: usize = 16;
 
-/// Winning Stage-5 `AlreadySolved` experimental `.p3d` chain candidate for Phase C template
-/// reconciliation (`INV-PR1-TEMPLATE-AUTHORITY-1`).
-#[derive(Copy, Clone, Debug)]
-pub(super) struct SolvedTemplatePromotionTarget<'a> {
-    pub(super) source_cid: P3dChainId,
-    pub(super) pdb_id: &'a str,
+/// Provenance of a Phase C solved experimental `.p3d` promotion target
+/// (`INV-PR1-TEMPLATE-AUTHORITY-1`, `INV-SEAM-NOVELCOMPLEX-SOLVED-3`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum SolvedPromotionOrigin {
+    /// Derived from Stage-5 `AlreadySolved` `top_asm.subunit_mappings` (enforces full Rule 27 authority).
+    SharedAssembly = 1,
+    /// Derived per chain in a `NovelComplex` multimer from `per_chain_hits` ranked via monomer
+    /// solved-PDB criteria (promotes strictly on higher 1D identity or equal-identity coverage win).
+    PerChainMonomerFallback = 2,
 }
 
-/// Evaluated Stage-5 `AlreadySolved` experimental candidate selected across a `cargo_partition`
+const _: () = assert!(core::mem::size_of::<SolvedPromotionOrigin>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<SolvedPromotionOrigin>>() == 1);
+
+/// Winning Stage-5 experimental `.p3d` chain candidate for Phase C template reconciliation
+/// (`INV-PR1-TEMPLATE-AUTHORITY-1`, `INV-SEAM-NOVELCOMPLEX-SOLVED-3`).
+#[derive(Copy, Clone, Debug)]
+pub(super) struct SolvedTemplatePromotionTarget {
+    pub(super) source_cid: P3dChainId,
+    pub(super) pdb_id: [u8; 4],
+    pub(super) origin: SolvedPromotionOrigin,
+}
+
+impl SolvedTemplatePromotionTarget {
+    #[inline]
+    #[must_use]
+    pub(super) fn pdb_id_str(&self) -> &str {
+        core::str::from_utf8(&self.pdb_id).unwrap_or("")
+    }
+}
+
+/// Evaluated Stage-5 solved experimental candidate selected across a `cargo_partition`
 /// equivalence class (`INV-PR1-TEMPLATE-AUTHORITY-1`, `INV-SEAM-5`).
-struct BestSolvedPromotionCandidate<'a> {
-    target: SolvedTemplatePromotionTarget<'a>,
+struct BestSolvedPromotionCandidate {
+    target: SolvedTemplatePromotionTarget,
     arc: std::sync::Arc<PrecomputedCluster3d>,
     eff_cov: u8,
     pct_id_1d: u8,
@@ -133,6 +158,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     seq_id,
                     match_frame: cassette_strip_kind
                         .compose_exact_match_frame(ExactMemberMatchFrame::FullLengthVerbatim),
+                    scope: ExactAnchorClusterScope::InPrimaryCluster,
                 })
         });
         let Some(anchor) = anchor else {
@@ -175,50 +201,110 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     }
 }
 
-pub(super) fn extract_solved_promotion_targets<'a>(
-    asm_input: &'a AssemblyInterfaceMaskInput<'a>,
-) -> Vec<Option<SolvedTemplatePromotionTarget<'a>>> {
+#[inline]
+fn parse_pdb_id_4_upper(raw: &str) -> Option<[u8; 4]> {
+    let b = raw.as_bytes();
+    if b.len() != 4 || !b.iter().all(u8::is_ascii_alphanumeric) {
+        return None;
+    }
+    Some([
+        b[0].to_ascii_uppercase(),
+        b[1].to_ascii_uppercase(),
+        b[2].to_ascii_uppercase(),
+        b[3].to_ascii_uppercase(),
+    ])
+}
+
+pub(super) fn extract_solved_promotion_targets(
+    asm_input: &AssemblyInterfaceMaskInput<'_>,
+    p3d_opt: Option<&StructureVaultReader<LocalP3dMmapStorage>>,
+) -> Vec<Option<SolvedTemplatePromotionTarget>> {
     let n = asm_input.prepared.len();
     let mut targets = vec![None; n];
-    if asm_input.novelty_status != ConstructNoveltyStatus::AlreadySolved {
+    if asm_input.novelty_status == ConstructNoveltyStatus::AlreadySolved {
+        let Some(top_asm) = asm_input.shared_pdb_assemblies.first() else {
+            return targets;
+        };
+        let Some(pdb_id) = parse_pdb_id_4_upper(&top_asm.pdb_id) else {
+            return targets;
+        };
+        for mapping in &top_asm.subunit_mappings {
+            let Some(q_idx) = mapping
+                .query_chain_id
+                .checked_sub(1)
+                .and_then(|v| usize::try_from(v).ok())
+            else {
+                continue;
+            };
+            if q_idx >= n {
+                continue;
+            }
+            if let Some(&resolved) = asm_input
+                .resolved_assembly_chains
+                .get(&(top_asm.pdb_id.clone(), mapping.pdb_chain.clone()))
+            {
+                targets[q_idx] = Some(SolvedTemplatePromotionTarget {
+                    source_cid: resolved.source_cid,
+                    pdb_id,
+                    origin: SolvedPromotionOrigin::SharedAssembly,
+                });
+            }
+        }
         return targets;
     }
-    let Some(top_asm) = asm_input.shared_pdb_assemblies.first() else {
-        return targets;
-    };
-    for mapping in &top_asm.subunit_mappings {
-        let Some(q_idx) = mapping
-            .query_chain_id
-            .checked_sub(1)
-            .and_then(|v| usize::try_from(v).ok())
-        else {
-            continue;
-        };
-        if q_idx >= n {
-            continue;
-        }
-        if let Some(&resolved) = asm_input
-            .resolved_assembly_chains
-            .get(&(top_asm.pdb_id.clone(), mapping.pdb_chain.clone()))
-        {
-            targets[q_idx] = Some(SolvedTemplatePromotionTarget {
-                source_cid: resolved.source_cid,
-                pdb_id: top_asm.pdb_id.as_str(),
-            });
+
+    // INV-SEAM-NOVELCOMPLEX-SOLVED-3: in `NovelComplex` multimers (`n >= 2`), each valid chain
+    // independently extracts its top monomer `AlreadySolved`-grade experimental PDB target so a
+    // solved subunit (e.g. WT CAH2 `2FOU_A`) does not drift to a mutant homolog crystal (`4YWP_A`).
+    if asm_input.novelty_status == ConstructNoveltyStatus::NovelComplex && n >= 2 {
+        for (idx, prep) in asm_input.prepared.iter().enumerate() {
+            if prep.execution_mode != ChainAuditExecutionMode::FullProtein {
+                continue;
+            }
+            let query_low_complexity = is_low_complexity_sequence(&prep.cargo_chain.residues);
+            let hits = asm_input.per_chain_hits.hits_for_chain(idx);
+            let ranked = crate::multimer::rank_monomer_pdb_novelty_hit_indices(
+                hits,
+                p3d_opt,
+                query_low_complexity,
+            );
+            for orig_idx in ranked {
+                let hit = &hits[orig_idx];
+                if hit.pct_id_1d < 85 || hit.cov_query < 80 {
+                    continue;
+                }
+                let raw_acc = pvault_query::service::colabfold::hit_raw_accession_source(hit);
+                let norm_stem = pvault_query::service::colabfold::normalize_colabfold_template_id(
+                    raw_acc,
+                    hit.chain_id,
+                );
+                let (Some(source_cid), Some(pdb_id)) = (
+                    P3dChainId::new(hit.chain_id),
+                    parse_pdb_id_4_upper(&norm_stem),
+                ) else {
+                    continue;
+                };
+                targets[idx] = Some(SolvedTemplatePromotionTarget {
+                    source_cid,
+                    pdb_id,
+                    origin: SolvedPromotionOrigin::PerChainMonomerFallback,
+                });
+                break;
+            }
         }
     }
     targets
 }
 
-/// Pools all unique Stage-5 `AlreadySolved` promotion candidates mapped to any member of a
+/// Pools all unique Stage-5 solved promotion candidates mapped to any member of a
 /// `cargo_partition` equivalence class in deterministic ascending `P3dChainId` order so homomer
 /// ASU density asymmetries and differently-tagged same-cargo copies remain strictly
 /// permutation-invariant (`INV-PR1-TEMPLATE-AUTHORITY-1`, `INV-SEAM-5`).
-pub(super) fn pool_class_solved_targets<'a>(
+pub(super) fn pool_class_solved_targets(
     member_indices: &[usize],
-    per_chain_targets: &[Option<SolvedTemplatePromotionTarget<'a>>],
-) -> Vec<SolvedTemplatePromotionTarget<'a>> {
-    let mut pooled: Vec<SolvedTemplatePromotionTarget<'a>> = member_indices
+    per_chain_targets: &[Option<SolvedTemplatePromotionTarget>],
+) -> Vec<SolvedTemplatePromotionTarget> {
+    let mut pooled: Vec<SolvedTemplatePromotionTarget> = member_indices
         .iter()
         .filter_map(|&idx| per_chain_targets.get(idx).copied().flatten())
         .collect();
@@ -553,10 +639,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 Self::group_catalog_members_by_exact_cargo(&active_members, input.prepared)
             {
                 let rep_prep = &input.prepared[sub_rep_idx];
-                let forced_cid = (sub_rep_idx == 0 && is_monomer)
-                    .then_some(input.explicit_cid)
-                    .flatten();
-                let target_cid = forced_cid.or_else(|| {
+                let pinned_cid = input
+                    .cluster_pin
+                    .for_chain(sub_rep_idx, is_monomer)
+                    .cluster_id();
+                let target_cid = pinned_cid.or_else(|| {
                     input
                         .primary_clusters
                         .hits_for_chain(sub_rep_idx)
@@ -637,14 +724,14 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         Some(arc)
     }
 
-    fn select_best_solved_promotion_candidate<'a>(
+    fn select_best_solved_promotion_candidate(
         self,
-        targets: &[SolvedTemplatePromotionTarget<'a>],
+        targets: &[SolvedTemplatePromotionTarget],
         cargo_residues: &[Residue],
         sp_cleavage_pos: usize,
         p3d_cache: &mut BTreeMap<P3dChainId, std::sync::Arc<PrecomputedCluster3d>>,
-    ) -> Option<BestSolvedPromotionCandidate<'a>> {
-        let mut best: Option<BestSolvedPromotionCandidate<'a>> = None;
+    ) -> Option<BestSolvedPromotionCandidate> {
+        let mut best: Option<BestSolvedPromotionCandidate> = None;
         for &target in targets {
             let Some(arc) = self.load_cached_valid_p3d_arc(target.source_cid, p3d_cache) else {
                 continue;
@@ -689,18 +776,19 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     }
 
     /// Reconciles Phase A's independently ranked `primary_3d` against the class-pooled Stage-5
-    /// `AlreadySolved` assembly/monomer candidates BEFORE NeRF-decoding surface, disulfides, and
-    /// holo cofactors (`INV-PR1-TEMPLATE-AUTHORITY-1`). Preserves explicit `--cluster-id`,
-    /// explicit FASTA header pins (`AF-*`, `XXXX_Y`, `chain_<id>`), and AFDB dual-track disorder
-    /// handling, while ensuring permutation invariance across homomer ASU density asymmetries and
-    /// differently-tagged copies of the same cargo.
+    /// `AlreadySolved` assembly/monomer candidates (and `NovelComplex` per-chain solved fallbacks)
+    /// BEFORE NeRF-decoding surface, disulfides, and holo cofactors (`INV-PR1-TEMPLATE-AUTHORITY-1`,
+    /// `INV-SEAM-PIN-2`, `INV-SEAM-NOVELCOMPLEX-SOLVED-3`). Preserves explicit user `--cluster-id`
+    /// (`ClusterPin::UserExplicit`), explicit FASTA header pins (`AF-*`, `XXXX_Y`, `chain_<id>`),
+    /// and AFDB dual-track disorder handling, while allowing `ClusterPin::AutoSeededForSuite` to
+    /// reconcile cleanly without `COH-SOLVED-PDB-DRIFT-1`.
     pub(super) fn reconcile_solved_primary_template(
         self,
         spec: &FreshChainSpineBuildSpec<'_>,
         resolved: &mut ResolvedSpineTemplatesAndSp,
         p3d_cache: &mut BTreeMap<P3dChainId, std::sync::Arc<PrecomputedCluster3d>>,
     ) {
-        if spec.solved_targets.is_empty() || spec.forced_cid.is_some() {
+        if spec.solved_targets.is_empty() || spec.cluster_pin.is_user_explicit() {
             return;
         }
         if !spec.header_agnostic
@@ -755,19 +843,30 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             }
             Some(inc) => {
                 let inc_proj = AtomConstructProjection::<Construct>::build(inc, cargo_residues);
-                let inc_eff_cov = inc_proj
-                    .projected_identity_and_coverage(
-                        inc.active_3d_residues(),
-                        cargo_residues,
-                        sp_cleavage_pos,
-                    )
-                    .effective_cov_pct(true);
-                if precomputed_template_matches_pdb_id(inc, best.target.pdb_id) {
-                    best.eff_cov > inc_eff_cov
-                } else {
-                    best.eff_cov
-                        .saturating_add(SOLVED_TEMPLATE_PROMOTION_COV_TOLERANCE_PCT)
-                        >= inc_eff_cov
+                let inc_cov = inc_proj.projected_identity_and_coverage(
+                    inc.active_3d_residues(),
+                    cargo_residues,
+                    sp_cleavage_pos,
+                );
+                let inc_eff_cov = inc_cov.effective_cov_pct(true);
+                match best.target.origin {
+                    SolvedPromotionOrigin::SharedAssembly => {
+                        if precomputed_template_matches_pdb_id(inc, best.target.pdb_id_str()) {
+                            best.eff_cov > inc_eff_cov
+                        } else {
+                            best.eff_cov
+                                .saturating_add(SOLVED_TEMPLATE_PROMOTION_COV_TOLERANCE_PCT)
+                                >= inc_eff_cov
+                        }
+                    }
+                    SolvedPromotionOrigin::PerChainMonomerFallback => {
+                        let cov_ok = best
+                            .eff_cov
+                            .saturating_add(SOLVED_TEMPLATE_PROMOTION_COV_TOLERANCE_PCT)
+                            >= inc_eff_cov;
+                        (best.pct_id_1d > inc_cov.pct_id_1d && cov_ok)
+                            || (best.pct_id_1d == inc_cov.pct_id_1d && best.eff_cov > inc_eff_cov)
+                    }
                 }
             }
         };

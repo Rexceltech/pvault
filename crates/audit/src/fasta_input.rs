@@ -770,12 +770,7 @@ pub fn parse_audit_chains_tolerant_with_dna(
         });
     }
 
-    append_truncation_and_duplicate_diagnostics(
-        raw_chain_count,
-        residue_budget_truncated,
-        &chains,
-        &mut issues,
-    );
+    append_truncation_diagnostics(raw_chain_count, residue_budget_truncated, &mut issues);
 
     TolerantParsedChains {
         chains,
@@ -962,10 +957,9 @@ fn append_translated_dna_anomaly_diagnostics(
     }
 }
 
-fn append_truncation_and_duplicate_diagnostics(
+fn append_truncation_diagnostics(
     raw_chain_count: usize,
     residue_budget_truncated: bool,
-    chains: &[ParsedFastaChain],
     issues: &mut Vec<AuditIssueDto>,
 ) {
     if raw_chain_count > MAX_AUDIT_CHAINS || residue_budget_truncated {
@@ -982,28 +976,6 @@ fn append_truncation_and_duplicate_diagnostics(
                 "Split giant hetero-oligomeric assemblies into sub-complexes of <= 16 chains and <= 16,384 aa.",
             ),
         );
-    }
-    for (j, cj) in chains.iter().enumerate() {
-        if let Some((i, ci)) = chains[..j]
-            .iter()
-            .enumerate()
-            .find(|(_, prev)| prev.residues == cj.residues)
-        {
-            let cj_id = u32::try_from(j + 1).unwrap_or(1);
-            let rep_id = i + 1;
-            issues.push(AuditIssueDto::for_chain(
-                cj_id,
-                AuditIssueSeverity::Info,
-                ConstructDiagnosticCategory::InputValidation,
-                None,
-                AuditDiagnosticCode::DuplicateChainSequence,
-                format!(
-                    "Chain #{cj_id} ('{}') is sequence-identical to Chain #{rep_id} ('{}'); auditing as homo-oligomeric subunit stoichiometry (monomer diagnostics inherited from Chain #{rep_id}).",
-                    cj.header,
-                    ci.header
-                ),
-            ));
-        }
     }
 }
 

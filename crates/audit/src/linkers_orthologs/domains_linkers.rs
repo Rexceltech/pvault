@@ -3470,9 +3470,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
 pub(crate) struct VaultAnnotationLookupSpec<'a> {
     pub(crate) chain: &'a ParsedFastaChain,
     pub(crate) top_hit: Option<&'a TransitiveClusterHit>,
-    pub(crate) forced_cid: Option<ClusterId>,
+    pub(crate) cluster_pin: crate::ClusterPin,
     pub(crate) seeded_unique_member_sid: Option<SeqId>,
-    pub(crate) exact_member_sid: Option<SeqId>,
+    pub(crate) exact_member_anchor: Option<crate::ExactMemberAnchor>,
     pub(crate) header_agnostic: bool,
 }
 
@@ -3484,9 +3484,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     ) -> ChainVaultAnnotations {
         let chain = spec.chain;
         let top_hit = spec.top_hit;
-        let forced_cid = spec.forced_cid;
+        let cluster_pin = spec.cluster_pin;
+        let forced_cid = cluster_pin.cluster_id();
         let seeded_unique_member_sid = spec.seeded_unique_member_sid;
-        let exact_member_sid = spec.exact_member_sid;
+        let exact_member_anchor = spec.exact_member_anchor;
         let header_agnostic = spec.header_agnostic;
         let meta = self.reader().metadata();
         let mut matched_accession = None;
@@ -3503,7 +3504,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         // from stamping a `cluster_id` / `matched_accession`.
         let top_hit_accepted = top_hit.filter(|hit| {
             let is_anchored = forced_cid.is_some()
-                || exact_member_sid.is_some()
+                || exact_member_anchor.is_some()
                 || seeded_unique_member_sid.is_some();
             if is_anchored {
                 return true;
@@ -3519,8 +3520,14 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             let member_sid = seeded_unique_member_sid
                 .filter(|&sid| index_view.cluster_id_for_seq(sid) == Some(hit.cluster_id))
                 .or_else(|| {
-                    exact_member_sid
-                        .filter(|&sid| index_view.cluster_id_for_seq(sid) == Some(hit.cluster_id))
+                    exact_member_anchor.and_then(|anchor| {
+                        let in_cluster =
+                            index_view.cluster_id_for_seq(anchor.seq_id) == Some(hit.cluster_id);
+                        let guarded_wt = anchor.scope
+                            == crate::ExactAnchorClusterScope::CrossClusterFragmentGuarded
+                            && !cluster_pin.is_user_explicit();
+                        (in_cluster || guarded_wt).then_some(anchor.seq_id)
+                    })
                 })
                 .or_else(|| {
                     (!header_agnostic)

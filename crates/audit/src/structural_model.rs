@@ -360,6 +360,61 @@ impl DomainResidueMap {
         None
     }
 
+    /// Intersects every segment in this map with the 0-based half-open construct range
+    /// `[range_start0, range_end0)` (`INV-SEAM-TARGET-CORE-5`).
+    #[must_use]
+    pub(crate) fn clamp_to_range_0based(
+        &self,
+        range_start0: usize,
+        range_end0: usize,
+        seq_len: usize,
+    ) -> Self {
+        let clamped_s0 = range_start0.min(seq_len);
+        let clamped_e0 = range_end0.min(seq_len).max(clamped_s0);
+        if clamped_e0 <= clamped_s0 || self.segments.is_empty() {
+            return Self {
+                segments: Vec::new(),
+                domain_len: 0,
+            };
+        }
+        let mut raw: Vec<(usize, usize)> = Vec::with_capacity(self.segments.len());
+        for seg in &self.segments {
+            let s0 = seg.construct_start0.max(clamped_s0);
+            let e0 = seg.construct_end0().min(clamped_e0);
+            if e0 > s0 {
+                raw.push((s0, e0));
+            }
+        }
+        Self::from_segments_0based(&raw, seq_len)
+    }
+
+    /// Projects per-local-residue aligned centroid columns from `self`'s local coordinate frame
+    /// into `target`'s local coordinate frame via exact `construct0` bijection (`None` outside
+    /// `self`'s covered positions, `INV-SEAM-TARGET-CORE-5`).
+    #[must_use]
+    pub(crate) fn project_cols_into(
+        &self,
+        local_cols: &[Option<pvault_core::types::CentroidCol0>],
+        target: &Self,
+    ) -> Vec<Option<pvault_core::types::CentroidCol0>> {
+        debug_assert_eq!(local_cols.len(), self.domain_len);
+        if self == target {
+            return local_cols.to_vec();
+        }
+        let mut projected = vec![None; target.domain_len];
+        for (rel_i, &col_opt) in local_cols.iter().enumerate() {
+            if col_opt.is_some()
+                && let Some(q0) = self.local_to_construct0(rel_i)
+                && let Some(target_local) = target.construct0_to_local(q0)
+                && let Some(slot) = projected.get_mut(target_local)
+            {
+                *slot = col_opt;
+            }
+        }
+        debug_assert_eq!(projected.len(), target.domain_len);
+        projected
+    }
+
     /// Returns the half-open `[seg_local_s0, seg_local_e0)` domain-local segment bounds containing
     /// `local0` (`None` if `local0 >= self.domain_len`).
     #[inline]

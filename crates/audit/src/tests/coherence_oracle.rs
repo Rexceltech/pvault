@@ -1374,3 +1374,107 @@ fn rule17_violation_cofactor_contact_without_cofactor_positive_and_negative() {
         CoherenceViolationKind::ViolationCofactorContactWithoutCofactor
     );
 }
+
+#[test]
+fn rule34_violation_outside_target_core_positive_and_negative() {
+    use crate::dto::{ConstructColumnViolationDto, ConstructDefectKind};
+    use pvault_core::types::CentroidCol1;
+    use pvault_query::reader::ViolationSeverityTier;
+
+    let mk_viol = |qpos: u16| ConstructColumnViolationDto {
+        centroid_col_1based: CentroidCol1::new(10).expect("col"),
+        conserved_residue: "G".to_owned(),
+        shannon_entropy_bits: 0.2,
+        clade_occupancy: 0.99,
+        in_cofactor_contact: false,
+        defect_kind: ConstructDefectKind::Substituted,
+        query_pos_1based: ConstructPos1::new(qpos),
+        actual_residue: Some("A".to_owned()),
+        severity_tier: ViolationSeverityTier::UltraconservedError,
+        domain_attribution: None,
+    };
+
+    let mut ch = minimal_chain(1);
+    ch.cleavage_profile.as_mut().expect("cp").target_core_span = Some(span(21, 110));
+
+    // Inside target_core_span (21..=110) -> clean.
+    ch.violations = vec![mk_viol(21), mk_viol(110)];
+    assert!(check_report_coherence(&single_chain_report(ch.clone())).is_empty());
+
+    // Pre-cleavage scar at pos 20 -> ViolationOutsideTargetCore.
+    ch.violations = vec![mk_viol(20)];
+    let v_pre = check_report_coherence(&single_chain_report(ch.clone()));
+    assert_eq!(v_pre.len(), 1);
+    assert_eq!(
+        v_pre[0].kind,
+        CoherenceViolationKind::ViolationOutsideTargetCore
+    );
+    assert_eq!(v_pre[0].chain_id, Some(1));
+
+    // C-terminal post-cleavage residue at pos 111 -> ViolationOutsideTargetCore.
+    ch.violations = vec![mk_viol(111)];
+    let v_post = check_report_coherence(&single_chain_report(ch));
+    assert_eq!(v_post.len(), 1);
+    assert_eq!(
+        v_post[0].kind,
+        CoherenceViolationKind::ViolationOutsideTargetCore
+    );
+}
+
+#[test]
+fn rule27_cluster_pin_exemption_only_for_user_explicit_monomer() {
+    use crate::dto::{ChainSurfaceAuditDto, ConstructNoveltyStatus};
+    use pvault_core::types::{ClusterId, StructureSource};
+
+    let mut ch = minimal_chain(1);
+    ch.header = "CAH2_WT".to_owned();
+    ch.primary_template = Some("4YWP_A".to_owned());
+    ch.surface_audit = Some(ChainSurfaceAuditDto {
+        template_accession: Some("4YWP_A".to_owned()),
+        template_source: Some(StructureSource::WwPdb),
+        ..ChainSurfaceAuditDto::default()
+    });
+    let rep = ConstructAuditReportDto {
+        intent: ConstructCompartmentIntent::Cytosolic,
+        novelty_status: ConstructNoveltyStatus::AlreadySolved,
+        shared_pdb_assemblies: vec![SharedPdbAssemblyDto {
+            pdb_id: "2FOU".to_owned(),
+            subunit_mappings: vec![PdbSubunitMappingDto {
+                query_chain_id: 1,
+                pdb_chain: "A".to_owned(),
+                template_accession: "2FOU_A".to_owned(),
+                pct_id_1d: 100,
+                cov_query: 100,
+                tm_score: 0.99,
+            }],
+            max_pct_id_1d: 100,
+            max_cov_query: 100,
+            max_tm_score: 0.99,
+        }],
+        chains: vec![ch],
+        ..ConstructAuditReportDto::default()
+    };
+    let cid = ClusterId::new(1).expect("cid");
+
+    // Unpinned and AutoSeededForSuite MUST flag Rule 27 (SolvedPdbTemplateDrift).
+    let v_none = check_report_coherence_for_pin(&rep, crate::ClusterPin::None);
+    assert_eq!(v_none.len(), 1);
+    assert_eq!(
+        v_none[0].kind,
+        CoherenceViolationKind::SolvedPdbTemplateDrift
+    );
+
+    let v_suite = check_report_coherence_for_pin(&rep, crate::ClusterPin::AutoSeededForSuite(cid));
+    assert_eq!(v_suite.len(), 1);
+    assert_eq!(
+        v_suite[0].kind,
+        CoherenceViolationKind::SolvedPdbTemplateDrift
+    );
+
+    // UserExplicit on a monomer intentionally overrides PDB promotion -> exempt from Rule 27.
+    let v_user = check_report_coherence_for_pin(&rep, crate::ClusterPin::UserExplicit(cid));
+    assert!(
+        v_user.is_empty(),
+        "UserExplicit monomer pin must exempt Rule 27 (got {v_user:?})"
+    );
+}

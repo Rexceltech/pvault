@@ -159,6 +159,11 @@ pub enum CoherenceViolationKind {
     /// Ulp1/SUMO"` or Arg/N-degron/Pro destabilization), or recommended bare initiator `Met1` on
     /// an eukaryotic-destabilized (`R,K,L,F,W,Y,I,C,G,P`) insert.
     MissingMetSumoNDegronContradiction = 33,
+    /// `COH-VIOLATION-TARGET-CORE-1` (`INV-SEAM-TARGET-CORE-5`): `violations[]` reported a
+    /// `query_pos_1based` strictly outside the chain's scar-stripped `target_core_span` (falling
+    /// back to `mature_span` or `1..=seq_len`), indicating pre-cleavage affinity tag or protease
+    /// scar leakage (`DDDDK`, `IEGR`, `TEV`, `HRV-3C`, `Thrombin`, `SUMO`).
+    ViolationOutsideTargetCore = 34,
 }
 
 const _: () = assert!(core::mem::size_of::<CoherenceViolationKind>() == 1);
@@ -184,9 +189,22 @@ impl CoherenceViolation {
     }
 }
 
-/// Audits `report` against all 31 cross-diagnostic coherence invariants in a pure, zero-I/O pass.
+/// Audits `report` against all 34 cross-diagnostic coherence invariants in a pure, zero-I/O pass.
 #[must_use]
 pub fn check_report_coherence(report: &ConstructAuditReportDto) -> Vec<CoherenceViolation> {
+    check_report_coherence_for_pin(report, crate::ClusterPin::None)
+}
+
+/// Audits `report` against all 34 cross-diagnostic coherence invariants honoring explicit user
+/// `--cluster-id`/`--family` pin provenance (`INV-SEAM-COH-HOOK-1`, `INV-SEAM-PIN-2`): exempts
+/// Rule 27 (`SolvedPdbTemplateDrift`) strictly when `cluster_pin.is_user_explicit()` on a monomer,
+/// while enforcing all 34 rules unconditionally on `ClusterPin::None` and
+/// `ClusterPin::AutoSeededForSuite(_)`.
+#[must_use]
+pub fn check_report_coherence_for_pin(
+    report: &ConstructAuditReportDto,
+    cluster_pin: crate::ClusterPin,
+) -> Vec<CoherenceViolation> {
     let mut violations = Vec::new();
     check_retained_affinity_tag_only_signal_peptide(report, &mut violations);
     check_compartment_conflict_with_verified_co_complex(report, &mut violations);
@@ -214,13 +232,14 @@ pub fn check_report_coherence(report: &ConstructAuditReportDto) -> Vec<Coherence
     check_violation_domain_attribution_invariants(report, &mut violations);
     check_projected_domains_invariants(report, &mut violations);
     check_composite_3d_surface_consistency(report, &mut violations);
-    check_solved_pdb_template_drift(report, &mut violations);
+    check_solved_pdb_template_drift(report, cluster_pin, &mut violations);
     check_nglyc_motif_steric_contradiction(report, &mut violations);
     check_no_local_filesystem_path_in_prose(report, &mut violations);
     check_signal_peptidase_tag_spacer_contradiction(report, &mut violations);
     check_mpnn_3d_only_cluster_centroid_prose(report, &mut violations);
     check_cys_scrubbed_mutates_protected_hinge_cys(report, &mut violations);
     check_missing_met_sumo_n_degron_contradiction(report, &mut violations);
+    check_violations_within_target_core(report, &mut violations);
     violations
 }
 
@@ -921,6 +940,8 @@ fn check_crop_bisects_intact_domain(
     report: &ConstructAuditReportDto,
     out: &mut Vec<CoherenceViolation>,
 ) {
+    use pvault_core::biophysics::{DisorderSpanProvenance, TopologySpanKind};
+
     for chain in &report.chains {
         if chain.identical_to_chain_id.is_some() {
             continue;
@@ -944,20 +965,51 @@ fn check_crop_bisects_intact_domain(
             let is_whole_precursor_pdom = dom.source == ConstructDomainSource::PfamPdom
                 && dom_start == 1
                 && usize::from(dom_end) >= chain.seq_len;
-            let effective_dom_start = if is_whole_precursor_pdom {
+            // Full-precursor domains (both `PfamPdom` and `Domak3d` AFDB models) include the
+            // N-terminal signal peptide (`1..=sp_pos`); trimming the signal peptide is never
+            // globular domain bisection (`INV-W1B-SP-CLAMP-1`).
+            let mut effective_dom_start = if is_whole_precursor_pdom
+                || (dom_start == 1 && sp_pos.is_some_and(|p| p.get() < rec_start))
+            {
                 sp_pos.map_or(dom_start, |p| p.get().saturating_add(1))
             } else {
                 dom_start
             };
-            if effective_dom_start > dom_end {
+            let mut effective_dom_end = dom_end;
+            // Excising terminal transmembrane anchors or 3D-confirmed (`pLDDT < 50`) disordered
+            // tails included inside a full-length family/precursor domain envelope is legitimate
+            // ectodomain/IDR trimming, not globular fold bisection.
+            for topo in &crop.topology_spans {
+                let s = topo.span.start_1based();
+                let e = topo.span.end_1based();
+                if topo.kind == TopologySpanKind::TransmembraneHelix {
+                    if s > rec_end && s <= effective_dom_end {
+                        effective_dom_end = s.saturating_sub(1);
+                    }
+                    if e < rec_start && e >= effective_dom_start {
+                        effective_dom_start = e.saturating_add(1);
+                    }
+                } else if topo.kind == TopologySpanKind::LowComplexityIdr
+                    && topo.provenance == Some(DisorderSpanProvenance::Confirmed3d)
+                {
+                    if s <= effective_dom_start && e >= effective_dom_start {
+                        effective_dom_start =
+                            effective_dom_start.max(e.saturating_add(1).min(rec_start));
+                    }
+                    if e >= effective_dom_end && s <= effective_dom_end {
+                        effective_dom_end = effective_dom_end.min(s.saturating_sub(1).max(rec_end));
+                    }
+                }
+            }
+            if effective_dom_start > effective_dom_end {
                 continue;
             }
             // Disjoint excluded domains are removed intact rather than bisected.
-            if rec_end < effective_dom_start || rec_start > dom_end {
+            if rec_end < effective_dom_start || rec_start > effective_dom_end {
                 continue;
             }
             let excised_n = rec_start.saturating_sub(effective_dom_start);
-            let excised_c = dom_end.saturating_sub(rec_end);
+            let excised_c = effective_dom_end.saturating_sub(rec_end);
             if excised_n >= CROP_DOMAIN_BISECTION_MIN_EXCISED_AA
                 || excised_c >= CROP_DOMAIN_BISECTION_MIN_EXCISED_AA
             {
@@ -965,7 +1017,7 @@ fn check_crop_bisects_intact_domain(
                     CoherenceViolationKind::CropBisectsIntactDomain,
                     Some(chain.chain_id),
                     format!(
-                        "Chain #{} soluble_core_crop ({rec_start}..={rec_end}) bisects domain '{}' ({dom_start}..={dom_end}, effective_start={effective_dom_start}) excising N={excised_n} aa / C={excised_c} aa",
+                        "Chain #{} soluble_core_crop ({rec_start}..={rec_end}) bisects domain '{}' ({dom_start}..={dom_end}, effective_start={effective_dom_start}, effective_end={effective_dom_end}) excising N={excised_n} aa / C={excised_c} aa",
                         chain.chain_id, dom.label
                     ),
                 ));
@@ -2357,9 +2409,13 @@ fn rule27_exempted_by_coverage_deficit(
 /// by a shared-`mature_len` coverage deficit.
 fn check_solved_pdb_template_drift(
     report: &ConstructAuditReportDto,
+    cluster_pin: crate::ClusterPin,
     out: &mut Vec<CoherenceViolation>,
 ) {
     if report.novelty_status != ConstructNoveltyStatus::AlreadySolved {
+        return;
+    }
+    if cluster_pin.is_user_explicit() && report.chains.len() == 1 {
         return;
     }
     let Some(top_asm) = report.shared_pdb_assemblies.first() else {
@@ -3022,5 +3078,49 @@ fn check_missing_met_sumo_n_degron_contradiction(
     check_missing_met_n_degron_in_scope(report, &report.issues, "report", out);
     if let Some(ref pc) = report.post_crop {
         check_missing_met_n_degron_in_scope(report, &pc.issues, "post_crop", out);
+    }
+}
+
+/// Rule 34 (`COH-VIOLATION-TARGET-CORE-1`, `INV-SEAM-TARGET-CORE-5`): Every `violations[]` entry
+/// with a concrete `query_pos_1based` must lie strictly inside the chain's scar-stripped
+/// `target_core_span` (falling back to `mature_span` or `1..=seq_len`), ensuring pre-cleavage
+/// tags and protease scars never leak into clade conservation violations.
+fn check_violations_within_target_core(
+    report: &ConstructAuditReportDto,
+    out: &mut Vec<CoherenceViolation>,
+) {
+    for chain in &report.chains {
+        if chain.identical_to_chain_id.is_some() || chain.violations.is_empty() {
+            continue;
+        }
+        let target_span = chain
+            .cleavage_profile
+            .as_ref()
+            .and_then(|cp| cp.target_core_span.or(cp.mature_span))
+            .or_else(|| {
+                let end1 = u16::try_from(chain.seq_len).ok()?;
+                ConstructSpan1::from_raw_1based(1, end1)
+            });
+        let Some(target_span) = target_span else {
+            continue;
+        };
+        for v in &chain.violations {
+            if let Some(qpos) = v.query_pos_1based
+                && is_outside_span(qpos, target_span)
+            {
+                out.push(CoherenceViolation::new(
+                    CoherenceViolationKind::ViolationOutsideTargetCore,
+                    Some(chain.chain_id),
+                    format!(
+                        "Chain #{} violation at query_pos_1based={} (MSA col {}) lies outside target_core_span {}..={}",
+                        chain.chain_id,
+                        qpos.get(),
+                        v.centroid_col_1based.get(),
+                        target_span.start_1based(),
+                        target_span.end_1based()
+                    ),
+                ));
+            }
+        }
     }
 }

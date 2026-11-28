@@ -451,30 +451,17 @@ fn phase_a_alpha6_homomer_partial_template_mask_propagation_coevolution_skip_and
             "Duplicate Chain #{} must inherit Warning status from Chain #1",
             ch.chain_id
         );
-        let non_dup_diags: Vec<_> = rep
+        let dup_chain_diags: Vec<_> = rep
             .all_diagnostics()
             .into_iter()
-            .filter(|d| {
-                d.chain_id == Some(ch.chain_id) && d.code.as_str() != "DUPLICATE_CHAIN_SEQUENCE"
-            })
+            .filter(|d| d.chain_id == Some(ch.chain_id))
             .collect();
         assert!(
-            non_dup_diags.is_empty(),
-            "Symmetric duplicate Chain #{} must emit zero cloned monomer diagnostics, got: {non_dup_diags:?}",
+            dup_chain_diags.is_empty(),
+            "Symmetric duplicate Chain #{} must emit zero cloned monomer or duplicate-chain diagnostics, got: {dup_chain_diags:?}",
             ch.chain_id
         );
     }
-    let dup_diags: Vec<_> = rep
-        .all_diagnostics()
-        .into_iter()
-        .filter(|d| d.code.as_str() == "DUPLICATE_CHAIN_SEQUENCE")
-        .collect();
-    assert_eq!(dup_diags.len(), 5);
-    assert!(
-        dup_diags[0].message.contains("inherited from Chain #1"),
-        "DUPLICATE_CHAIN_SEQUENCE must note monomer diagnostic inheritance: {}",
-        dup_diags[0].message
-    );
 }
 
 #[test]
@@ -591,7 +578,7 @@ fn build_phase_a_homomer_class_test_report(
         .search_audit_chain_clusters(
             &parsed.chains,
             &[],
-            None,
+            ClusterPin::None,
             None,
             query.pass_mode,
             query.candidate_seqs,
@@ -612,7 +599,7 @@ fn build_phase_a_homomer_class_test_report(
         },
         &primary_clusters.clusters,
         &primary_clusters.exact_member_anchors,
-        None,
+        ClusterPin::None,
     );
     for sp in &mut spines {
         sp.quaternary_interface_mask.as_bool_mut_slice()[14] = true;
@@ -629,7 +616,7 @@ fn build_phase_a_homomer_class_test_report(
         paired_msa: None,
         precomputed_paired: None,
         query: &query,
-        explicit_cid: None,
+        cluster_pin: ClusterPin::None,
         seeded_unique_member_sid: None,
         resolved_parents: &[],
         seeded_from_parent: false,
@@ -877,7 +864,7 @@ fn eval_test_spines(
         .search_audit_chain_clusters(
             &parsed.chains,
             &[],
-            None,
+            ClusterPin::None,
             None,
             pvault_core::search::HomologSearchPassMode::TwoPassAdaptive,
             None,
@@ -898,7 +885,7 @@ fn eval_test_spines(
         },
         &primary_clusters.clusters,
         &primary_clusters.exact_member_anchors,
-        None,
+        ClusterPin::None,
     );
     let accs = spines
         .iter()

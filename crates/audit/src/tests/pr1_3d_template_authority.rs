@@ -367,18 +367,18 @@ fn run_core_audit(
     fasta: &str,
     intent: ConstructCompartmentIntent,
     per_chain_hits: &ChainStructuralHitCsr,
-    explicit_cid: Option<pvault_core::types::ClusterId>,
+    cluster_pin: ClusterPin,
 ) -> ConstructAuditReportDto {
     let parsed = parse_audit_chains_tolerant(fasta);
     let mut q = ConstructAuditQuery::new(fasta);
     q.intent = intent;
     let modes = vec![ChainAuditExecutionMode::FullProtein; parsed.chains.len()];
     let prepared = crate::AuditSvc(svc)
-        .prepare_chains_for_audit(&parsed.chains, &modes, explicit_cid, None)
+        .prepare_chains_for_audit(&parsed.chains, &modes, cluster_pin, None)
         .expect("prepare");
     let cargo_chains: Vec<_> = prepared.iter().map(|p| p.cargo_chain.clone()).collect();
     let search = crate::AuditSvc(svc)
-        .search_audit_chain_clusters(&cargo_chains, &[], explicit_cid, None, q.pass_mode, None)
+        .search_audit_chain_clusters(&cargo_chains, &[], cluster_pin, None, q.pass_mode, None)
         .expect("search");
     crate::AuditSvc(svc)
         .build_construct_audit_report_core(crate::AuditCoreRequest {
@@ -391,7 +391,7 @@ fn run_core_audit(
             paired_msa: None,
             precomputed_paired: None,
             query: &q,
-            explicit_cid,
+            cluster_pin,
             seeded_unique_member_sid: None,
             resolved_parents: &[],
             seeded_from_parent: false,
@@ -549,7 +549,7 @@ fn pr1_req1_multimer_already_solved_promotes_cocomplex_template_and_interchain_d
         &fasta,
         ConstructCompartmentIntent::Secreted,
         &hits,
-        None,
+        ClusterPin::None,
     );
 
     assert_eq!(rep.novelty_status, ConstructNoveltyStatus::AlreadySolved);
@@ -591,7 +591,7 @@ fn pr1_req1_monomer_already_solved_promotes_exact_template_and_preserves_pins() 
         &fasta,
         ConstructCompartmentIntent::Cytosolic,
         &hits,
-        None,
+        ClusterPin::None,
     );
 
     assert_eq!(rep.novelty_status, ConstructNoveltyStatus::AlreadySolved);
@@ -625,7 +625,7 @@ fn pr1_req1_monomer_already_solved_promotes_exact_template_and_preserves_pins() 
         &pinned_fasta,
         ConstructCompartmentIntent::Cytosolic,
         &hits,
-        None,
+        ClusterPin::None,
     );
     assert_eq!(
         rep_pinned.chains[0]
@@ -646,7 +646,7 @@ fn pr1_req1_monomer_already_solved_promotes_exact_template_and_preserves_pins() 
         &fasta,
         ConstructCompartmentIntent::Cytosolic,
         &hits,
-        Some(forced_cid),
+        ClusterPin::UserExplicit(forced_cid),
     );
     assert_eq!(
         rep_forced.chains[0]
@@ -656,6 +656,32 @@ fn pr1_req1_monomer_already_solved_promotes_exact_template_and_preserves_pins() 
         Some("6Y0E_B"),
         "Explicit --cluster-id must preserve Phase A cluster-forced template authority"
     );
+    assert!(
+        check_report_coherence_for_pin(&rep_forced, ClusterPin::UserExplicit(forced_cid))
+            .is_empty(),
+        "UserExplicit --cluster-id must satisfy check_report_coherence_for_pin"
+    );
+
+    // AutoSeededForSuite MUST NOT block solved-PDB template reconciliation (`COH-SOLVED-PDB-DRIFT-1`).
+    let rep_suite = run_core_audit(
+        &svc,
+        &fasta,
+        ConstructCompartmentIntent::Cytosolic,
+        &hits,
+        ClusterPin::AutoSeededForSuite(forced_cid),
+    );
+    assert_eq!(
+        rep_suite.chains[0]
+            .surface_audit
+            .as_ref()
+            .and_then(|s| s.template_accession.as_deref()),
+        rep.chains[0]
+            .surface_audit
+            .as_ref()
+            .and_then(|s| s.template_accession.as_deref()),
+        "AutoSeededForSuite must promote solved WT PDB identically to unpinned evaluation"
+    );
+    assert!(check_report_coherence(&rep_suite).is_empty());
 }
 
 #[test]
@@ -1134,7 +1160,7 @@ fn pr1_req1_homomer_asymmetric_asu_promotes_complete_copy_and_is_permutation_inv
             &fasta,
             ConstructCompartmentIntent::Secreted,
             &hits,
-            None,
+            ClusterPin::None,
         );
         assert_eq!(rep.novelty_status, ConstructNoveltyStatus::AlreadySolved);
         assert_eq!(
@@ -1178,7 +1204,7 @@ fn pr1_req1_same_cargo_differently_tagged_copies_share_solved_target_permutation
             &fasta,
             ConstructCompartmentIntent::Secreted,
             &hits,
-            None,
+            ClusterPin::None,
         );
         assert_eq!(
             rep.novelty_status,

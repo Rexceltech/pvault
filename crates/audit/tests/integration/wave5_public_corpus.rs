@@ -149,9 +149,13 @@ fn wave5_public_otsa_and_neoga_nif_abdenq_golden_guardrails() {
         "OtsA must emit only the experimentally corroborated Protein-Sol Warning: {:?}",
         rep_otsa.issues
     );
+    assert_eq!(rep_otsa.chains[1].identical_to_chain_id, Some(1));
     assert!(
-        rep_otsa.info_count > 0,
-        "Actionable hygiene/template hints must emit as Info"
+        !rep_otsa
+            .issues
+            .iter()
+            .any(|d| d.code.as_str() == "DUPLICATE_CHAIN_SEQUENCE"),
+        "DUPLICATE_CHAIN_SEQUENCE must remain retired on OtsA homodimer"
     );
     assert!(rep_otsa.chains.iter().all(|c| c.construct_rescue.is_none()));
 
