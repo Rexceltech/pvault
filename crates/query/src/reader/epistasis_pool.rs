@@ -1581,6 +1581,22 @@ fn populate_bitmasks_from_flat_msa(
     col_residue_masks
 }
 
+/// Closed 1-byte policy governing how GEMME ($T_{\text{JET}}$ + `PE_Ind`/`PE_Epi`) is computed
+/// inside [`finalize_pooled_profile_and_table`] (`INV-GEMME-STREAMING-20K-11`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum GemmeBuildPolicy {
+    /// Compute canonical GEMME directly over the finalized pooled flat MSA using `AlignedDomainColumns`.
+    FromFlatMsaAlignedDomain = 1,
+    /// Compute canonical GEMME directly over the finalized pooled flat MSA using `FullQuery`.
+    FromFlatMsaFullQuery = 2,
+    /// Defer GEMME attachment to caller (e.g. Mode A `20,000`-row streaming via `GemmeStreamingStats`).
+    DeferredToCaller = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<GemmeBuildPolicy>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<GemmeBuildPolicy>>() == 1);
+
 #[derive(Copy, Clone)]
 struct PooledFinalizeSpec<'a> {
     cluster_id: ClusterId,
@@ -1597,6 +1613,7 @@ struct PooledFinalizeSpec<'a> {
     apc_init: pvault_core::epistasis::ApcMiInitMode,
     potts_column_scope: pvault_core::epistasis::PottsColumnScope,
     potts_policy: pvault_core::epistasis::PottsSolvePolicy,
+    gemme_policy: GemmeBuildPolicy,
 }
 
 #[expect(
@@ -1690,8 +1707,9 @@ fn finalize_pooled_profile_and_table(
             apc_init: spec.apc_init,
         },
     )
-    .with_column_insertion_counts(col_ins_counts)
-    .with_gemme_from_flat_msa(&spec.builder.flat_msa, n_rows);
+    .with_column_insertion_counts(col_ins_counts);
+    let hoisted =
+        apply_pooled_gemme_policy(hoisted, &spec.builder.flat_msa, n_rows, spec.gemme_policy);
     let hoisted = apply_pooled_potts_policy(
         hoisted,
         bitmask_slab,
@@ -1703,6 +1721,28 @@ fn finalize_pooled_profile_and_table(
     );
 
     (clade_profile, hoisted)
+}
+
+/// Applies `gemme_policy` to a finalized pooled `HoistedClusterEpistasisTable`.
+fn apply_pooled_gemme_policy(
+    hoisted: HoistedClusterEpistasisTable,
+    flat_msa: &[u8],
+    n_rows: usize,
+    gemme_policy: GemmeBuildPolicy,
+) -> HoistedClusterEpistasisTable {
+    match gemme_policy {
+        GemmeBuildPolicy::FromFlatMsaAlignedDomain => hoisted.with_gemme_from_flat_msa_with_scope(
+            flat_msa,
+            n_rows,
+            pvault_core::epistasis::GemmeDistanceScope::AlignedDomainColumns,
+        ),
+        GemmeBuildPolicy::FromFlatMsaFullQuery => hoisted.with_gemme_from_flat_msa_with_scope(
+            flat_msa,
+            n_rows,
+            pvault_core::epistasis::GemmeDistanceScope::FullQuery,
+        ),
+        GemmeBuildPolicy::DeferredToCaller => hoisted,
+    }
 }
 
 /// Applies `potts_policy` to a finalized pooled `HoistedClusterEpistasisTable` without altering
@@ -2122,6 +2162,7 @@ pub fn build_pooled_epistasis_table_with_env_vaults<S: VaultStorage>(
         apc_init: params.apc_init,
         potts_column_scope: params.potts_column_scope,
         potts_policy: params.potts_policy,
+        gemme_policy: GemmeBuildPolicy::FromFlatMsaAlignedDomain,
     });
 
     Ok(Some(PooledEpistasisResult {
@@ -2157,6 +2198,71 @@ pub fn build_epistasis_table_from_external_flat_msa(
     msa: ExternalFlatMsaMatrix,
     params: &PooledEpistasisParams<'_>,
 ) -> Option<PooledEpistasisResult> {
+    build_epistasis_table_from_external_flat_msa_with_scope(
+        msa,
+        params,
+        pvault_core::epistasis::GemmeDistanceScope::AlignedDomainColumns,
+    )
+}
+
+/// Builds a [`PooledEpistasisResult`] from an external pre-aligned [`ExternalFlatMsaMatrix`]
+/// using an explicit [`pvault_core::epistasis::GemmeDistanceScope`].
+#[must_use]
+pub fn build_epistasis_table_from_external_flat_msa_with_scope(
+    msa: ExternalFlatMsaMatrix,
+    params: &PooledEpistasisParams<'_>,
+    distance_scope: pvault_core::epistasis::GemmeDistanceScope,
+) -> Option<PooledEpistasisResult> {
+    let gemme_policy = match distance_scope {
+        pvault_core::epistasis::GemmeDistanceScope::AlignedDomainColumns => {
+            GemmeBuildPolicy::FromFlatMsaAlignedDomain
+        }
+        pvault_core::epistasis::GemmeDistanceScope::FullQuery => {
+            GemmeBuildPolicy::FromFlatMsaFullQuery
+        }
+    };
+    build_external_flat_msa_inner(
+        msa,
+        params,
+        gemme_policy,
+        None::<(
+            pvault_core::epistasis::GemmeDistanceScope,
+            fn(&mut pvault_core::epistasis::GemmeStreamingStats),
+        )>,
+    )
+}
+
+/// Builds a [`PooledEpistasisResult`] from an external pre-aligned [`ExternalFlatMsaMatrix`]
+/// where `T_JET` is built from `msa` (`<= 4,096` rows) and `PE_Ind`/`PE_Epi` are streamed via
+/// `stream_rows` into a bounded [`pvault_core::epistasis::GemmeStreamingStats`] accumulator
+/// (`INV-GEMME-STREAMING-20K-11`, zero extra `flat_msa` clone).
+#[must_use]
+pub fn build_epistasis_table_from_external_flat_msa_with_gemme_stream<F>(
+    msa: ExternalFlatMsaMatrix,
+    params: &PooledEpistasisParams<'_>,
+    distance_scope: pvault_core::epistasis::GemmeDistanceScope,
+    stream_rows: F,
+) -> Option<PooledEpistasisResult>
+where
+    F: FnOnce(&mut pvault_core::epistasis::GemmeStreamingStats),
+{
+    build_external_flat_msa_inner(
+        msa,
+        params,
+        GemmeBuildPolicy::DeferredToCaller,
+        Some((distance_scope, stream_rows)),
+    )
+}
+
+fn build_external_flat_msa_inner<F>(
+    msa: ExternalFlatMsaMatrix,
+    params: &PooledEpistasisParams<'_>,
+    gemme_policy: GemmeBuildPolicy,
+    stream_spec: Option<(pvault_core::epistasis::GemmeDistanceScope, F)>,
+) -> Option<PooledEpistasisResult>
+where
+    F: FnOnce(&mut pvault_core::epistasis::GemmeStreamingStats),
+{
     let l_cols = msa.anchor_residues.len();
     if l_cols == 0
         || l_cols > POOLED_EPISTASIS_MAX_QUERY_LEN
@@ -2185,7 +2291,7 @@ pub fn build_epistasis_table_from_external_flat_msa(
     let report_cid = params.primary_cluster_id.or_else(|| ClusterId::new(0))?;
     let n_rows = builder.n_rows;
     let total_seqs_u32 = u32::try_from(n_rows).unwrap_or(u32::MAX);
-    let (clade_profile, hoisted) = finalize_pooled_profile_and_table(PooledFinalizeSpec {
+    let (clade_profile, mut hoisted) = finalize_pooled_profile_and_table(PooledFinalizeSpec {
         cluster_id: report_cid,
         anchor_residues: &msa.anchor_residues,
         builder: &builder,
@@ -2200,7 +2306,23 @@ pub fn build_epistasis_table_from_external_flat_msa(
         apc_init: params.apc_init,
         potts_column_scope: params.potts_column_scope,
         potts_policy: params.potts_policy,
+        gemme_policy,
     });
+    if let Some((scope, stream_fn)) = stream_spec
+        && let Some(mut stats) = pvault_core::epistasis::prepare_gemme_streaming_stats(
+            &msa.anchor_residues,
+            &builder.flat_msa,
+            n_rows,
+            clade_profile.neff,
+            scope,
+            pvault_core::epistasis::GemmeSelfCopyPolicy::AlreadyExcludedByCaller,
+        )
+    {
+        stream_fn(&mut stats);
+        if let Some(gemme) = stats.finish() {
+            hoisted = hoisted.with_gemme_result(gemme);
+        }
+    }
     Some(PooledEpistasisResult {
         clade_profile,
         hoisted,
@@ -2499,6 +2621,7 @@ pub fn build_subfamily_weighted_cluster_epistasis_table<S: VaultStorage>(
         apc_init: params.apc_init,
         potts_column_scope: params.potts_column_scope,
         potts_policy: params.potts_policy,
+        gemme_policy: GemmeBuildPolicy::FromFlatMsaAlignedDomain,
     });
 
     Ok(Some(PooledEpistasisResult {
@@ -3295,6 +3418,7 @@ mod tests {
                     potts_column_scope:
                         pvault_core::epistasis::PottsColumnScope::FullOccupancyFiltered,
                     potts_policy: pvault_core::epistasis::PottsSolvePolicy::GenerativePlmDca,
+                    gemme_policy: GemmeBuildPolicy::FromFlatMsaAlignedDomain,
                 })
             };
 

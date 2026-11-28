@@ -12,7 +12,11 @@ pub mod a2m;
 pub mod backbone;
 pub mod scorers;
 
-pub use a2m::{A2mColumnWindow, parse_a2m_file, parse_a2m_reader};
+pub use a2m::{
+    A2mColumnWindow, ParsedA2mSummary, parse_a2m_file, parse_a2m_file_with_summary,
+    parse_a2m_reader, parse_a2m_reader_with_summary, stream_a2m_file_into_gemme_stats,
+    stream_a2m_reader_into_gemme_stats,
+};
 pub use backbone::{
     PdbSourcePolicy, ResolvedBackbone, ResolvedIndel3dBundle, WtMpnnDdgContext,
     build_3d_contacts_from_backbone, build_indel_3d_bundle_from_backbone,
@@ -28,14 +32,19 @@ pub use scorers::{
 use crate::reader::epistasis_pool::{
     POOLED_EPISTASIS_DOMAIN_FALLBACK_MIN_PCT_ID, POOLED_EPISTASIS_MAX_QUERY_LEN,
     POOLED_EPISTASIS_SHALLOW_NEFF_THRESHOLD, PooledEpistasisParams, admits_domain_fallback_hit,
-    build_epistasis_table_from_external_flat_msa, build_pooled_epistasis_table_with_env_vaults,
-    build_subfamily_weighted_cluster_epistasis_table,
+    build_epistasis_table_from_external_flat_msa_with_gemme_stream,
+    build_epistasis_table_from_external_flat_msa_with_scope,
+    build_pooled_epistasis_table_with_env_vaults, build_subfamily_weighted_cluster_epistasis_table,
 };
-use crate::reader::{VaultConservationExt, VaultEpistasisExt, VaultSearchExt};
+use crate::reader::{
+    HoistedTableBuildSpec, VaultConservationExt, VaultEpistasisExt, VaultSearchExt,
+};
 use crate::service::MpnnModelSet;
 use pvault_3d::mpnn::MAX_MPNN_RESIDUES;
 use pvault_core::epistasis::{
-    HoistedClusterEpistasisTable, MAX_CONSTRUCT_SEQ_LEN, MpnnEnsembleScale, MpnnScaleInput,
+    ApcMiInitMode, GemmeDistanceScope, HoistedClusterEpistasisTable, MAX_CONSTRUCT_SEQ_LEN,
+    MAX_GEMME_STREAMING_ROWS, MpnnEnsembleScale, MpnnScaleInput, PottsColumnScope,
+    PottsSolvePolicy,
 };
 use pvault_core::types::{ClusterId, Residue};
 use pvault_storage::backend::LocalMmapStorage;
@@ -304,6 +313,7 @@ fn resolve_vault_epistasis_table(
         let pooled_table = if primary_neff < POOLED_EPISTASIS_SHALLOW_NEFF_THRESHOLD {
             let params = PooledEpistasisParams {
                 primary_cluster_id: Some(cid),
+                potts_policy: PottsSolvePolicy::Skip,
                 ..PooledEpistasisParams::default()
             };
             build_pooled_epistasis_table_with_env_vaults(vault, env_slice, wt, &params)
@@ -319,7 +329,19 @@ fn resolve_vault_epistasis_table(
         };
         table_opt = pooled_table.or_else(|| {
             vault
-                .build_hoisted_epistasis_table(cid, &primary_clade, None, None)
+                .build_hoisted_epistasis_table_with_potts_policy(
+                    HoistedTableBuildSpec {
+                        cluster_id: cid,
+                        clade_profile: &primary_clade,
+                        filtered_seqs: None,
+                        epistasis_report: None,
+                        max_active_cols: 32,
+                        top_k: 16,
+                        apc_init: ApcMiInitMode::ComputeIfDeep,
+                    },
+                    PottsColumnScope::FullOccupancyFiltered,
+                    PottsSolvePolicy::Skip,
+                )
                 .ok()
         });
     }
@@ -335,7 +357,10 @@ fn resolve_vault_epistasis_table(
             pfam,
             wt,
             best_pfam.cluster_id,
-            &PooledEpistasisParams::default(),
+            &PooledEpistasisParams {
+                potts_policy: PottsSolvePolicy::Skip,
+                ..PooledEpistasisParams::default()
+            },
         )
         && pfam_res.clade_profile.neff > effective_neff
     {
@@ -399,12 +424,37 @@ fn resolve_standalone_msa_table(
     };
 
     let anchor_slice = &wt[anchor_start0..anchor_end0];
-    let flat_msa = parse_a2m_file(&msa_path, anchor_slice, col_win).ok()?;
-    if flat_msa.n_rows < 2 {
+    let summary = parse_a2m_file_with_summary(&msa_path, anchor_slice, col_win).ok()?;
+    if summary.matrix.n_rows < 2 {
         return None;
     }
-    let res =
-        build_epistasis_table_from_external_flat_msa(flat_msa, &PooledEpistasisParams::default())?;
+    let skip_potts_params = PooledEpistasisParams {
+        potts_policy: PottsSolvePolicy::Skip,
+        ..PooledEpistasisParams::default()
+    };
+    let retained_homologs = summary.matrix.n_rows.saturating_sub(1);
+    let res = if summary.total_passing_homologs <= retained_homologs {
+        build_epistasis_table_from_external_flat_msa_with_scope(
+            summary.matrix,
+            &skip_potts_params,
+            GemmeDistanceScope::FullQuery,
+        )?
+    } else {
+        build_epistasis_table_from_external_flat_msa_with_gemme_stream(
+            summary.matrix,
+            &skip_potts_params,
+            GemmeDistanceScope::FullQuery,
+            |stats| {
+                let _ = stream_a2m_file_into_gemme_stats(
+                    &msa_path,
+                    col_win,
+                    summary.total_passing_homologs,
+                    MAX_GEMME_STREAMING_ROWS,
+                    stats,
+                );
+            },
+        )?
+    };
     Some(res.hoisted)
 }
 
@@ -995,9 +1045,11 @@ mod tests {
         };
         let mat = parse_a2m_reader(Cursor::new(a2m.as_bytes()), &anchor, win)
             .expect("a2m parse succeeds");
-        let res =
-            build_epistasis_table_from_external_flat_msa(mat, &PooledEpistasisParams::default())
-                .expect("epistasis table builds");
+        let res = crate::reader::epistasis_pool::build_epistasis_table_from_external_flat_msa(
+            mat,
+            &PooledEpistasisParams::default(),
+        )
+        .expect("epistasis table builds");
         let wt_ctx = res.hoisted.prepare_wt_epistasis_context(&anchor);
         let engine = SubstitutionEngine::MsaOnly {
             table: &res.hoisted,
@@ -1027,21 +1079,125 @@ mod tests {
     }
 
     #[test]
-    fn parse_a2m_two_tier_preserves_shallow_twilight_rows_and_prioritizes_orthologs() {
+    fn parse_a2m_uniformly_retains_sub25_pct_id_rows_and_tracks_passing_count() {
         let anchor = seq_str_to_residues("ACDEFGHIKLMNPQRSTVWY");
-        // One standard ortholog (100% cov, 95% id) and one twilight fragment (30% cov, 10% id).
-        let a2m = ">wt\nACDEFGHIKLMNPQRSTVWY\n>ortholog\nACDEFGHIKLMNPQRSTVWA\n>frag\nWWWWWW--------------\n";
+        // One high-id ortholog (100% cov, 95% id), one divergent <25% ID homolog (100% cov, 10% id),
+        // one twilight fragment (30% cov, 0% id), and one ultra-short <25% cov fragment (rejected).
+        let a2m = ">wt\nACDEFGHIKLMNPQRSTVWY\n\
+                   >ortholog\nACDEFGHIKLMNPQRSTVWA\n\
+                   >divergent\nACWWWWWWWWWWWWWWWWWW\n\
+                   >frag30\nWWWWWW--------------\n\
+                   >frag15\nWWW-----------------\n";
         let win = A2mColumnWindow {
             start_col: 0,
             end_col: anchor.len(),
         };
-        let mat = parse_a2m_reader(Cursor::new(a2m.as_bytes()), &anchor, win)
-            .expect("two-tier shallow a2m parse succeeds");
-        // On shallow MSAs (< 4096), both Tier 1 ortholog and Tier 2 twilight backfill are kept.
-        assert_eq!(mat.n_rows, 3);
-        // Row 1 must be the Tier 1 ortholog (ordered before Tier 2 backfill).
-        assert_eq!(mat.flat_msa[anchor.len()], Residue::A.as_u8());
-        assert_eq!(mat.flat_msa[2 * anchor.len()], Residue::W.as_u8());
+        let summary = parse_a2m_reader_with_summary(Cursor::new(a2m.as_bytes()), &anchor, win)
+            .expect("uniform a2m parse succeeds");
+        assert_eq!(summary.total_passing_homologs, 3);
+        // Row 0 = anchor + 3 passing homologs (<25% cov frag15 rejected, <25% ID rows retained).
+        assert_eq!(summary.matrix.n_rows, 4);
+        let has_divergent = (1..summary.matrix.n_rows).any(|r| {
+            let row = &summary.matrix.flat_msa[r * anchor.len()..(r + 1) * anchor.len()];
+            row[0] == Residue::A.as_u8()
+                && row[2] == Residue::W.as_u8()
+                && row[19] == Residue::W.as_u8()
+        });
+        assert!(
+            has_divergent,
+            "<25% ID divergent homolog must be retained uniformly"
+        );
+    }
+
+    #[test]
+    fn a2m_streaming_matches_in_memory_gemme_bit_identically_and_skips_potts() {
+        use std::fmt::Write as _;
+        let anchor = seq_str_to_residues("ACDEFGHIKLMNPQRSTVWYACDE");
+        let mut a2m = String::from(">wt\nACDEFGHIKLMNPQRSTVWYACDE\n");
+        let base_bytes = b"ACDEFGHIKLMNPQRSTVWYACDE";
+        let aa_ascii = b"ACDEFGHIKLMNPQRSTVWY";
+        for i in 0..80usize {
+            let mut row = *base_bytes;
+            // Create diverse sequences so Ekeberg Neff >= 64 (would normally trigger plmDCA)
+            for k in 2..16 {
+                if (i + k) % 3 == 0 {
+                    row[k] = aa_ascii[(i * 7 + k * 5) % 20];
+                }
+            }
+            let seq = std::str::from_utf8(&row).expect("ascii");
+            let _ = writeln!(a2m, ">h{i}\n{seq}");
+        }
+        let win = A2mColumnWindow {
+            start_col: 0,
+            end_col: anchor.len(),
+        };
+        let summary = parse_a2m_reader_with_summary(Cursor::new(a2m.as_bytes()), &anchor, win)
+            .expect("a2m summary");
+        let skip_params = PooledEpistasisParams {
+            potts_policy: PottsSolvePolicy::Skip,
+            ..PooledEpistasisParams::default()
+        };
+        let direct = build_epistasis_table_from_external_flat_msa_with_scope(
+            summary.matrix.clone(),
+            &skip_params,
+            GemmeDistanceScope::FullQuery,
+        )
+        .expect("direct table");
+        assert!(
+            direct.hoisted.potts_model().is_none(),
+            "PottsSolvePolicy::Skip must leave potts_model None in dms_scoring"
+        );
+
+        let streamed = build_epistasis_table_from_external_flat_msa_with_gemme_stream(
+            summary.matrix,
+            &skip_params,
+            GemmeDistanceScope::FullQuery,
+            |stats| {
+                let n = stream_a2m_reader_into_gemme_stats(
+                    Cursor::new(a2m.as_bytes()),
+                    win,
+                    summary.total_passing_homologs,
+                    MAX_GEMME_STREAMING_ROWS,
+                    stats,
+                )
+                .expect("stream succeeds");
+                assert_eq!(n, 80);
+            },
+        )
+        .expect("streamed table");
+        assert!(streamed.hoisted.potts_model().is_none());
+        assert_eq!(direct.hoisted.dms_delta_e, streamed.hoisted.dms_delta_e);
+        assert_eq!(
+            direct.hoisted.dms_delta_e_epistatic(),
+            streamed.hoisted.dms_delta_e_epistatic()
+        );
+    }
+
+    #[test]
+    fn bresenham_stride_selects_exact_count_and_includes_index_zero() {
+        for &(total, cap) in &[
+            (10, 3),
+            (10, 10),
+            (10, 1),
+            (50_000, 20_000),
+            (20_001, 20_000),
+        ] {
+            let mut count = 0usize;
+            for i in 0..total {
+                if a2m::bresenham_stride_selects(i, total, cap) {
+                    if count == 0 {
+                        assert_eq!(i, 0, "Bresenham stride must always select index 0");
+                    }
+                    count += 1;
+                }
+            }
+            assert_eq!(
+                count,
+                total.min(cap),
+                "Bresenham stride selected {count} instead of {} for total={total}, cap={cap}",
+                total.min(cap)
+            );
+        }
     }
 
     #[test]

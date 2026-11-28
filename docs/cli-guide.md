@@ -204,4 +204,37 @@ pvault serve-mcp \
   --p3d structures.p3d
 ```
 
+---
+
+## 8. Zero-Shot DMS & Clinical Variant Scoring (`score-dms`)
+
+Evaluate ProteinGym-compatible deep mutational scanning (DMS) or clinical substitution/indel manifests in either standalone `.a2m`/`.pdb` mode or live `.pvault`/`.p3d` vault mode:
+
+```bash
+# Mode A: Standalone external .a2m/.a3m MSAs + AlphaFold/PDB structures + ProteinMPNN
+pvault score-dms \
+  --mode standalone \
+  --track dms-subs \
+  --reference DMS_substitutions.csv \
+  --assays-dir assays/ \
+  --msa-dir DMS_msa_files/ \
+  --pdb-dir structures/ \
+  --pdb-source predicted \
+  --mpnn-weights mpnn/ \
+  --out-dir scores_standalone/
+
+# Mode B: Live vault evaluation (zero pre-built MSAs or .pdb files)
+pvault score-dms \
+  --mode vault \
+  --track dms-subs \
+  --reference DMS_substitutions.csv \
+  --assays-dir assays/ \
+  --vault uniref30.pvault \
+  --sprot-vault sprot.pvault \
+  --pfam-vault pfam_a.pvault \
+  --p3d-vault structures.p3d \
+  --mpnn-weights mpnn/ \
+  --out-dir scores_vault/
+```
+
 For ingestion and training subcommands (`ingest`, `ingest-taxonomy`, `ingest-3d`, `merge-3d`, and `train-3di`), see [**Ingestion & Dataset Setup (`ingestion.md`)**](ingestion.md).

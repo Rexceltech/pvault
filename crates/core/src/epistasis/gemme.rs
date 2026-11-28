@@ -5,26 +5,28 @@
 //! - Engelen, S., Trojan, L. A., Sacquin-Mora, S., Lavery, R., & Carbone, A. (2009).
 //!   *Joint Evolutionary Trees: A Large-Scale Method To Predict Protein Interfaces Based
 //!   on Sequence Sampling.* `PLoS` Comput. Biol. 5(1):e1000267.
+//! - Li, T., Fan, K., Wang, J., & Wang, W. (2003).
+//!   *Reduction of protein sequence complexity by residue grouping (`LW-I-7`).*
+//!   Protein Eng. 16(5):323–330.
 //! - Laine, E., Karami, Y., & Carbone, A. (2019).
 //!   *GEMME: A Simple and Fast Global Epistatic Model Predicting Mutational Effects.*
 //!   Mol. Biol. Evol. 36(11):2604–2619 (Eqs. 1–8).
 //!
 //! Enforces:
-//! - `INV-GEMME-DEPTH-GATE-1`: Graceful fallback to `IndependentDirichlet` on shallow/singleton
-//!   or shape-mismatched MSAs.
-//! - `INV-GEMME-CANONICAL-NORM-2`: Upfront canonical byte clamping (`0..20` AA, `20` gap) before
-//!   deduplication, hashing, overlap filtering, and SIMD pairwise distance evaluation.
-//! - `INV-GEMME-PERMUTATION-INVARIANT-3`: Exact $N!$-row permutation invariance via multiplicity-based
-//!   single self-copy removal, canonical intrinsic ordering, deterministic UPGMA tie-breaking, and
-//!   mid-rank tie averaging.
-//! - `INV-GEMME-TJET-MONOTONIC-4`: Observed-clade gapped-sibling normalization guaranteeing exact
-//!   `T_JET == 1.0` on 100%-conserved covered columns and `0.0` on zero-homolog overhangs.
-//! - `INV-GEMME-MIN-DIST-AND-COMBINE-5`: $O(N \cdot L)$ single-pass $d_{\min}$ accumulation and
-//!   active-site quantile-matched rank-normalized combination calibrated to canonical bit scale.
-//! - `INV-GEMME-DEFF-MONOTONE-6` & `INV-GEMME-DEFF-CONTINUOUS-7`: Right-censored dead-zone convex
-//!   L-estimator `d_eff(d1, d2)` guaranteeing exact IEEE-754 `f32` homolog-addition and coordinate
-//!   monotonicity, global 1-Lipschitz C^0 continuity, exact diagonal identity `d_eff(d, d) == d`,
-//!   and bounded singleton regularization on `[d1, max(d1, 1.0)]`.
+//! - `INV-GEMME-ALLSUBTREE-TJET-8`: Progressive coverage (`80% -> 70% -> 60% -> 50% -> 25%` +
+//!   multi-domain fallback), 4-bin Engelen (2009) identity stratification (`20–39%`, `40–59%`,
+//!   `60–79%`, `80–98%`), up to `12` L1-resident `<= 33`-leaf UPGMA trees (`< 6 KiB` working set),
+//!   gap-breaks-consensus bottom-up `[u8; 65]` propagation, and branchless `u128` internal-subtree
+//!   + branching-node discrete-level top-down cut.
+//! - `INV-GEMME-CANONICAL-EQ2-8-9`: Laine (2019) Eqs. 2–8 exact base-2 bit formulation with
+//!   trace-squared evolutionary distance `D_evol = sum T_JET^2 * I[s_c != q_c]`, length-homogeneous PR 4B
+//!   monotone right-censored `d_eff` ($\tau = 0.05 \cdot S_{\text{total}}, \alpha = 0.50$),
+//!   20-AA `PE_Epi`, 7-class `LW-I-7` `PE_Ind`, and Eq. 8 linear `0.40 / 0.60` combination.
+//! - `INV-GEMME-VIRAL-ACTIVATION-10`: Decoupled activation `effective_neff >= 4.0 || n_unique >= 16`.
+//! - `INV-GEMME-STREAMING-20K-11`: Bounded `O(20 * L)` single-pass [`GemmeStreamingStats`]
+//!   accumulator scaling up to `20,000` rows with explicit [`GemmeSelfCopyPolicy`].
+//! - `INV-GEMME-DEFF-MONOTONE-6` & `INV-GEMME-DEFF-CONTINUOUS-7`: IEEE-754 `f32` monotone,
+//!   1-Lipschitz $C^0$-continuous right-censored L-estimator `d_eff(d1, d2)`.
 
 use super::msa_mi::SampledRowBitmask;
 use super::{FLAT_MSA_GAP_BYTE, MAX_EPISTASIS_SAMPLED_ROWS, canonical_aa_index};
@@ -34,203 +36,653 @@ use crate::types::Residue;
 /// Minimum sampled MSA rows required before GEMME $T_{\text{JET}}$ + minimum-distance epistasis activates.
 pub const MIN_GEMME_SAMPLED_ROWS: usize = 8;
 
-/// Minimum effective MSA depth ($N_{\text{eff}}$) required before GEMME activates (`INV-GEMME-DEPTH-GATE-1`).
+/// Minimum effective MSA depth ($N_{\text{eff}}$) required for depth-based GEMME activation
+/// (`INV-GEMME-VIRAL-ACTIVATION-10`).
 pub const MIN_GEMME_EFFECTIVE_NEFF: f32 = 4.0;
 
-/// Maximum canonical unique homologs pooled across stratified Joint Evolutionary Trees.
-pub const MAX_GEMME_TREE_POOL: usize = 256;
+/// Minimum unique non-query homologs overriding Ekeberg-80% $N_{\text{eff}}$ collapse on
+/// ultra-conserved viral clades (`INV-GEMME-VIRAL-ACTIVATION-10`).
+pub const MIN_GEMME_UNIQUE_HOMOLOGS_OVERRIDE: usize = 16;
 
-/// Maximum number of stratified Joint Evolutionary Trees averaged for $T_{\text{JET}}$.
-pub const MAX_GEMME_SUBTREES: usize = 8;
+/// Maximum number of stratified Joint Evolutionary Trees averaged for $T_{\text{JET}}$
+/// (`INV-GEMME-ALLSUBTREE-TJET-8`).
+pub const MAX_GEMME_SUBTREES: usize = 12;
 
-/// Maximum non-query homolog leaves per sub-tree (`1` query + `32` homologs = `33` leaves <= `64` mask bits).
+/// Maximum non-query homolog leaves per sub-tree (`1` query + `32` homologs = `33` leaves).
 pub const MAX_GEMME_SUBTREE_NON_QUERY: usize = 32;
 
-/// Maximum total leaves per sub-tree (`query + MAX_GEMME_SUBTREE_NON_QUERY`).
+/// Maximum rows streamed through [`GemmeStreamingStats`] (`INV-GEMME-STREAMING-20K-11`).
+pub const MAX_GEMME_STREAMING_ROWS: usize = 20_000;
+
+/// Number of classes in the Li–Wang–Wang (2003) / Laine et al. (2019) `LW-I-7` reduced alphabet.
+pub const LW7_CLASS_COUNT: usize = 7;
+
+/// Maximum total leaves per sub-tree (`query + MAX_GEMME_SUBTREE_NON_QUERY = 33`).
 const MAX_SUBTREE_LEAVES: usize = 1 + MAX_GEMME_SUBTREE_NON_QUERY;
 
-/// Maximum total UPGMA nodes per sub-tree (`2 * MAX_SUBTREE_LEAVES - 1 = 65`).
+/// Maximum total UPGMA nodes per sub-tree (`2 * MAX_SUBTREE_LEAVES - 1 = 65 <= 128`).
 const MAX_SUBTREE_NODES: usize = 2 * MAX_SUBTREE_LEAVES - 1;
 
-/// Minimum column non-gap occupancy (`20%`) for full un-damped $T_{\text{JET}}$ weight (GEMME 80%-gap rule).
-const GEMME_FULL_OCCUPANCY_FLOOR: f32 = 0.20;
+/// Consensus sentinel denoting a gapped leaf or heterogeneous internal UPGMA node.
+const CONS_MIXED: u8 = 255;
 
-/// Closed, niche-optimized evolutionary distance scope for GEMME $d_{\min}$ epistasis
+/// Progressive query-coverage thresholds (`%`) swept until `>= 100` unique homologs qualify.
+const PROGRESSIVE_COV_THRESHOLDS_PCT: [usize; 5] = [80, 70, 60, 50, 25];
+
+/// Target unique homolog pool size for progressive coverage filtering (`INV-GEMME-ALLSUBTREE-TJET-8`).
+const PROGRESSIVE_COV_TARGET_UNIQUE: usize = 100;
+
+/// Canonical Laine et al. (2019) Eq. 8 linear epistatic mixing weight ($\alpha = 0.60$).
+const GEMME_EQ8_EPI_WEIGHT: f32 = 0.60;
+
+/// Canonical Laine et al. (2019) Eq. 8 linear independent mixing weight ($1 - \alpha = 0.40$).
+const GEMME_EQ8_INDEP_WEIGHT: f32 = 0.40;
+
+/// Relative dead-zone gap tolerance $\tau_{\text{rel}} = 0.05$ for the length-homogeneous
+/// right-censored 2nd-minimum GEMME distance regularizer (`INV-GEMME-DEFF-MONOTONE-6`).
+const GEMME_SECOND_MIN_OUTLIER_GAP: f32 = 0.05;
+
+/// Convex shrinkage weight `alpha = 0.50` applied to excess second-minimum distance
+/// `max(0, d2_tilde - d1 - tau)` in [`effective_gemme_min_dist_with_params`].
+const GEMME_SECOND_MIN_SHRINKAGE_ALPHA: f32 = 0.50;
+
+/// Minimum qualifying rows passing the coverage filter required before `PE_Epi` activates.
+const MIN_GEMME_GLOBAL_COV_ROWS: usize = 4;
+
+/// Equal-height tie tolerance for UPGMA dendrogram level grouping (`INV-GEMME-ALLSUBTREE-TJET-8`).
+const UPGMA_HEIGHT_TIE_EPS: f32 = 1e-7;
+
+/// Canonical Li–Wang–Wang (2003) / Laine et al. (2019) `LW-I-7` reduced alphabet lookup table
+/// indexed by canonical [`Residue`] (`0..20`):
+/// - `0`: Aromatic `{F, W, Y, H}`
+/// - `1`: Aliphatic hydrophobic `{I, L, M, V}`
+/// - `2`: Small neutral/hydroxyl `{C, A, S, T}`
+/// - `3`: Glycine `{G}`
+/// - `4`: Proline `{P}`
+/// - `5`: Polar/acidic `{N, Q, D, E}`
+/// - `6`: Basic `{R, K}`
+const LW7_CLASS_LUT: [u8; 20] = [
+    2, // A (0) -> CAST
+    2, // C (1) -> CAST
+    5, // D (2) -> NQDE
+    5, // E (3) -> NQDE
+    0, // F (4) -> FWYH
+    3, // G (5) -> G
+    0, // H (6) -> FWYH
+    1, // I (7) -> ILMV
+    6, // K (8) -> RK
+    1, // L (9) -> ILMV
+    1, // M (10) -> ILMV
+    5, // N (11) -> NQDE
+    4, // P (12) -> P
+    5, // Q (13) -> NQDE
+    6, // R (14) -> RK
+    2, // S (15) -> CAST
+    2, // T (16) -> CAST
+    1, // V (17) -> ILMV
+    0, // W (18) -> FWYH
+    0, // Y (19) -> FWYH
+];
+
+/// Returns the `LW-I-7` reduced alphabet class (`0..7`) for canonical amino-acid index `aa_idx < 20`.
+#[inline]
+#[must_use]
+pub const fn lw7_class_for_aa(aa_idx: usize) -> Option<usize> {
+    if aa_idx < 20 {
+        Some(LW7_CLASS_LUT[aa_idx] as usize)
+    } else {
+        None
+    }
+}
+
+/// Closed, niche-optimized evolutionary distance scope for GEMME $D_{\text{evol}}$ epistasis
 /// (`1 byte`, non-zero niche; Laine et al. 2019 *MBE* 36:2604).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum GemmeDistanceScope {
-    /// Evaluate trace-weighted evolutionary distance strictly over mutually aligned non-gap
-    /// active columns (`A(q, s) = {c in active_cols : s_c < 20}`), guarded by a minimum
-    /// aligned-column floor so partial-domain homologs retain true domain divergence while
-    /// tiny fragments cannot yield spurious `d ~ 0`.
+    /// Evaluate trace-squared evolutionary distance over mutually aligned non-gap active columns
+    /// with empirical-Bayes missing-span shrinkage (`gamma = 0.25`, `d0 = 0.50`) scaled into
+    /// `D_evol` units (`sum T_JET^2`). Reduces identically to `FullQuery` on
+    /// 100%-covered rows while rescuing partial-domain homologs on multi-domain vault pools.
     #[default]
     AlignedDomainColumns = 1,
-    /// Legacy full-query denominator (counting unaligned flanking gaps as full mismatches).
+    /// Canonical Laine et al. (2019) Eq. 3 full-query `D_evol(q, s) = sum_c T_JET(c)^2 * I[s_c != q_c]`
+    /// counting gaps as mismatches.
     FullQuery = 2,
 }
 
 const _: () = assert!(core::mem::size_of::<GemmeDistanceScope>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<GemmeDistanceScope>>() == 1);
 
+/// Closed, niche-optimized query self-copy handling policy for [`GemmeStreamingStats`]
+/// (`1 byte`, non-zero niche; `INV-GEMME-STREAMING-20K-11`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum GemmeSelfCopyPolicy {
+    /// Input stream may include the query/anchor as a row (e.g., row 0 of a raw `flat_msa`):
+    /// skip at most one row matching `q_norm` across all `c_len` normalized columns.
+    #[default]
+    SkipAtMostOneExactFullRow = 1,
+    /// Caller already excluded the query/anchor row (e.g., `.a2m` records `1..`, pre-stripped
+    /// `homolog_msa`, or Mode B single-cluster streaming skipping `ClusterMemberRole::Centroid`):
+    /// retain every pushed row verbatim without stripping duplicate homologs.
+    AlreadyExcludedByCaller = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<GemmeSelfCopyPolicy>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<GemmeSelfCopyPolicy>>() == 1);
+
 /// Output of clean-room GEMME hoisting (`t_jet` conservation + decomposed & combined bit-scale landscapes).
 #[derive(Clone, Debug, PartialEq)]
 pub struct GemmeEpistasisResult {
     /// Per-column Joint Evolutionary Trace conservation $T_{\text{JET}}(i) \in [0.0, 1.0]$.
     pub t_jet: Vec<f32>,
-    /// Per-column calibrated GEMME independent mutational effect $\Delta E_{\text{indep}}(i, a)$.
+    /// Per-column GEMME independent mutational effect $0.40 \cdot T_{\text{JET}}(i) \cdot \text{PE}_{\text{Ind}}(i, a)$.
     pub dms_delta_e_indep: Vec<[f32; 20]>,
-    /// Per-column signed quantile-matched GEMME global epistatic effect $\Delta E_{\text{epi}}(i, a)$
-    /// spanning both negative deleterious and positive consensus-reversion tails (`0.0` at WT).
+    /// Per-column GEMME global epistatic effect $0.60 \cdot T_{\text{JET}}(i) \cdot \text{PE}_{\text{Epi}}(i, a)$ (`<= 0.0`, `0.0` at WT).
     pub dms_delta_e_epistatic: Vec<[f32; 20]>,
     /// Per-column combined GEMME effect $\Delta E_{\text{total}}(i, a) = \Delta E_{\text{indep}} + \Delta E_{\text{epi}}$.
     pub dms_delta_e_combined: Vec<[f32; 20]>,
 }
 
+/// Bounded `O(20 * L)` single-pass streaming accumulator for canonical Laine et al. (2019) Eqs. 2–8
+/// `PE_Ind` (`LW-I-7`) and `PE_Epi` (20-AA $D_{\text{evol}}$) up to [`MAX_GEMME_STREAMING_ROWS`]
+/// (`20,000`) rows (`INV-GEMME-STREAMING-20K-11`).
+///
+/// Exact memory footprint: `203 B/col` (`~61 KiB` at `L = 300`, `~203 KiB` at `L = 1,024`,
+/// `~812 KiB` worst-case at `L = 4,096`) with zero `N × L` matrix storage and exact `f32` precision.
+#[derive(Clone, Debug)]
+pub struct GemmeStreamingStats {
+    c_len: usize,
+    q_norm: Vec<u8>,
+    t_jet: Vec<f32>,
+    t_jet_sq: Vec<f32>,
+    active_cols: Vec<u16>,
+    sum_active_t_jet_sq: f64,
+    min_overlap: usize,
+    min_aligned_non_gap: usize,
+    distance_scope: GemmeDistanceScope,
+    self_copy_policy: GemmeSelfCopyPolicy,
+    skipped_one_self: bool,
+    n_qualifying_rows: usize,
+    lw7_counts: Vec<[u32; LW7_CLASS_COUNT]>,
+    col_non_gap: Vec<u32>,
+    min_dist_1: Vec<[f32; 20]>,
+    min_dist_2: Vec<[f32; 20]>,
+}
+
 /// Canonical unique homolog entry sorted by intrinsic query-divergence order (`INV-GEMME-PERMUTATION-INVARIANT-3`).
 #[derive(Copy, Clone, Debug)]
 struct CanonicalHomologKey {
-    /// Index into `normalized_msa` (`row_idx * c_len .. (row_idx + 1) * c_len`).
+    /// Index into `homolog_msa` (`row_idx * c_len .. (row_idx + 1) * c_len`).
     row_idx: usize,
     /// Quantized Hamming mismatch ratio to query (`round(p * 1_000_000)`).
     dist_q: u32,
-    /// FNV-1a 64-bit hash over the normalized `L`-byte row slice.
+    /// Mutually aligned non-gap column count against `q_norm`.
+    shared_q: u32,
+    /// Mismatch count over `shared_q` columns against `q_norm`.
+    mismatches_q: u32,
+    /// FNV-1a 64-bit hash over covered columns of the normalized `L`-byte row slice.
     row_hash: u64,
 }
 
-/// Normalized, overlap-filtered, self-copy-deduplicated MSA workspace for GEMME computation.
+/// Normalized, overlap-filtered, self-copy-deduplicated MSA workspace for `T_JET` tree construction.
 struct PreparedGemmeMsa {
     c_len: usize,
     q_norm: Vec<u8>,
     /// Contiguous row-major normalized homolog matrix (`n_homologs * c_len`), excluding at most one exact copy of `q_norm`.
     homolog_msa: Vec<u8>,
     n_homologs: usize,
+    /// Count of query columns covered by at least one non-gap homolog.
+    covered_q_cols: usize,
     /// Per-column non-gap occupancy strictly over `homolog_msa` (`0.0..=1.0`).
     col_non_gap_occ: Vec<f32>,
     /// Canonically sorted unique homolog indices into `homolog_msa`.
     unique_homologs: Vec<CanonicalHomologKey>,
 }
 
-/// Computes clean-room GEMME ($T_{\text{JET}}$ + $\Delta E_{\text{indep}}$ + $\Delta E_{\text{epi}}$)
-/// directly from a row-major `n_rows × L` MSA matrix (`0..20` canonical AA, `>= 20` normalized to gap)
-/// using the canonical [`GemmeDistanceScope::AlignedDomainColumns`] distance scope.
+/// Equal-height group descriptor in [`CompactUpgmaTree`].
+#[derive(Copy, Clone, Debug, Default)]
+struct HeightGroup {
+    start: u8,
+    end: u8,
+    height: f32,
+}
+
+/// Compact L1-resident (`< 6 KiB`) deterministic UPGMA tree (`<= 33` leaves, `<= 65` nodes).
+struct CompactUpgmaTree {
+    m: usize,
+    n_nodes: usize,
+    root: usize,
+    root_height: f32,
+    majority_node_mask: u128,
+    left: [u8; MAX_SUBTREE_NODES],
+    right: [u8; MAX_SUBTREE_NODES],
+    internal_desc: [u8; MAX_GEMME_SUBTREE_NON_QUERY],
+    height_groups: [HeightGroup; MAX_GEMME_SUBTREE_NON_QUERY],
+    n_groups: usize,
+}
+
+/// Sentinel denoting a column outside a partial-domain homolog's aligned span under
+/// [`GemmeDistanceScope::AlignedDomainColumns`] (unobserved flanking domain, not an internal gap).
+const CONS_UNOBSERVED: u8 = 254;
+
+/// Minimum trace weight floor applied strictly in Eq. 8 when multiplying `PE_Ind` / `PE_Epi`
+/// on covered hypervariable columns (`occ > 0`, `t_jet == 0`), matching Engelen (2009) leaf-level
+/// trace (`1 / 33`) so variable sites preserve intra-column substitution rank order without
+/// distorting `T_JET(c)^2` weights in `D_evol`.
+const GEMME_EQ8_TRACE_FLOOR: f32 = 1.0 / (MAX_SUBTREE_LEAVES as f32);
+
+impl GemmeStreamingStats {
+    /// Constructs a [`Self`] from precomputed `q_norm` and `t_jet`, initializing query self-counts
+    /// once on active columns (`q_norm[c] < 20 && col_non_gap_occ[c] > 0.0 && t_jet[c] > 0.0`).
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "c_len <= u16::MAX is enforced upfront before casting column indices to u16"
+    )]
+    fn from_t_jet(
+        q_norm: Vec<u8>,
+        col_non_gap_occ: &[f32],
+        t_jet: Vec<f32>,
+        distance_scope: GemmeDistanceScope,
+        self_copy_policy: GemmeSelfCopyPolicy,
+    ) -> Option<Self> {
+        let c_len = q_norm.len();
+        if c_len < 2
+            || c_len > usize::from(u16::MAX)
+            || t_jet.len() != c_len
+            || col_non_gap_occ.len() != c_len
+        {
+            return None;
+        }
+        let mut t_jet_sq = vec![0.0f32; c_len];
+        let mut active_cols = Vec::with_capacity(c_len);
+        let mut sum_active_t_jet_sq = 0.0f64;
+        for c in 0..c_len {
+            let t = t_jet[c];
+            if q_norm[c] < FLAT_MSA_GAP_BYTE && col_non_gap_occ[c] > 0.0 && t.is_finite() {
+                let t_eff = t.clamp(0.0, 1.0).max(GEMME_EQ8_TRACE_FLOOR);
+                let t2 = t_eff * t_eff;
+                t_jet_sq[c] = t2;
+                active_cols.push(c as u16);
+                sum_active_t_jet_sq += f64::from(t2);
+            }
+        }
+        if active_cols.is_empty() || !sum_active_t_jet_sq.is_finite() || sum_active_t_jet_sq <= 1e-6
+        {
+            return None;
+        }
+
+        let n_active = active_cols.len();
+        let min_overlap = (n_active / 4).clamp(1, 15);
+        let min_aligned_non_gap = match distance_scope {
+            GemmeDistanceScope::AlignedDomainColumns => (n_active / 5)
+                .clamp(15, 30)
+                .min(n_active.div_ceil(2))
+                .max(1),
+            GemmeDistanceScope::FullQuery => n_active.div_ceil(4).max(1),
+        };
+
+        let mut lw7_counts = vec![[0u32; LW7_CLASS_COUNT]; c_len];
+        let mut col_non_gap = vec![0u32; c_len];
+        let mut min_dist_1 = vec![[f32::INFINITY; 20]; c_len];
+        let mut min_dist_2 = vec![[f32::INFINITY; 20]; c_len];
+        for &c_u16 in &active_cols {
+            let c = usize::from(c_u16);
+            let q_aa = usize::from(q_norm[c]);
+            lw7_counts[c][usize::from(LW7_CLASS_LUT[q_aa])] = 1;
+            col_non_gap[c] = 1;
+            min_dist_1[c][q_aa] = 0.0;
+            min_dist_2[c][q_aa] = 0.0;
+        }
+
+        Some(Self {
+            c_len,
+            q_norm,
+            t_jet,
+            t_jet_sq,
+            active_cols,
+            sum_active_t_jet_sq,
+            min_overlap,
+            min_aligned_non_gap,
+            distance_scope,
+            self_copy_policy,
+            skipped_one_self: false,
+            n_qualifying_rows: 0,
+            lw7_counts,
+            col_non_gap,
+            min_dist_1,
+            min_dist_2,
+        })
+    }
+
+    /// Returns the precomputed per-column $T_{\text{JET}}(c) \in [0.0, 1.0]$ slice.
+    #[inline]
+    #[must_use]
+    pub fn t_jet(&self) -> &[f32] {
+        &self.t_jet
+    }
+
+    /// Returns the number of active columns (`q_c < 20 && occ_c > 0 && T_JET(c) > 0`).
+    #[inline]
+    #[must_use]
+    pub fn active_col_count(&self) -> usize {
+        self.active_cols.len()
+    }
+
+    /// Streams one canonical/raw aligned row (`len() == c_len`) into `LW-I-7` column counts and
+    /// 20-AA `(min_dist_1, min_dist_2)` order statistics in a single $O(L)$ pass.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "D_evol in [0, sum_active_t_jet_sq] is bounded and finite in IEEE-754 f32"
+    )]
+    pub fn push_row(&mut self, raw_row: &[u8]) {
+        if raw_row.len() != self.c_len {
+            return;
+        }
+        if self.self_copy_policy == GemmeSelfCopyPolicy::SkipAtMostOneExactFullRow
+            && !self.skipped_one_self
+            && raw_row
+                .iter()
+                .zip(self.q_norm.iter())
+                .all(|(&b, &q)| normalize_aa_byte(b) == q)
+        {
+            self.skipped_one_self = true;
+            return;
+        }
+
+        let mut row_non_gap = 0usize;
+        let mut aligned_t2 = 0.0f64;
+        let mut matched_t2 = 0.0f64;
+        for &c_u16 in &self.active_cols {
+            let c = usize::from(c_u16);
+            let b = normalize_aa_byte(raw_row[c]);
+            if b < FLAT_MSA_GAP_BYTE {
+                let t2 = f64::from(self.t_jet_sq[c]);
+                row_non_gap += 1;
+                aligned_t2 += t2;
+                if b == self.q_norm[c] {
+                    matched_t2 += t2;
+                }
+            }
+        }
+        if row_non_gap < self.min_overlap {
+            return;
+        }
+
+        for &c_u16 in &self.active_cols {
+            let c = usize::from(c_u16);
+            let b = normalize_aa_byte(raw_row[c]);
+            if b < FLAT_MSA_GAP_BYTE {
+                let cls = usize::from(LW7_CLASS_LUT[usize::from(b)]);
+                self.lw7_counts[c][cls] = self.lw7_counts[c][cls].saturating_add(1);
+                self.col_non_gap[c] = self.col_non_gap[c].saturating_add(1);
+            }
+        }
+
+        if row_non_gap < self.min_aligned_non_gap {
+            return;
+        }
+        let d_s_f64 = match self.distance_scope {
+            GemmeDistanceScope::FullQuery => (self.sum_active_t_jet_sq - matched_t2).max(0.0),
+            GemmeDistanceScope::AlignedDomainColumns => {
+                if !aligned_t2.is_finite() || aligned_t2 <= 1e-6 {
+                    return;
+                }
+                let missing_t2 = (self.sum_active_t_jet_sq - aligned_t2).max(0.0);
+                let mismatched_t2 = (aligned_t2 - matched_t2).max(0.0);
+                let prior_w = 0.25 * missing_t2;
+                let p_adj = (mismatched_t2 + prior_w * 0.50) / (aligned_t2 + prior_w);
+                (p_adj * self.sum_active_t_jet_sq).clamp(0.0, self.sum_active_t_jet_sq)
+            }
+        };
+        if !d_s_f64.is_finite() {
+            return;
+        }
+        self.n_qualifying_rows += 1;
+        let d_s = d_s_f64 as f32;
+        for &c_u16 in &self.active_cols {
+            let c = usize::from(c_u16);
+            let s_aa = usize::from(normalize_aa_byte(raw_row[c]));
+            if s_aa < 20 {
+                if d_s < self.min_dist_1[c][s_aa] {
+                    self.min_dist_2[c][s_aa] = self.min_dist_1[c][s_aa];
+                    self.min_dist_1[c][s_aa] = d_s;
+                } else if d_s < self.min_dist_2[c][s_aa] {
+                    self.min_dist_2[c][s_aa] = d_s;
+                }
+            }
+        }
+    }
+
+    /// Finalizes accumulated `LW-I-7` counts and `(min_dist_1, min_dist_2)` into a canonical
+    /// Laine et al. (2019) Eqs. 2–8 [`GemmeEpistasisResult`] on base-2 bit scale.
+    #[must_use]
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        reason = "max_col_ng <= 20001 and LW-I-7 counts <= 20001 fit losslessly in f32 mantissa; sum_active_t_jet_sq fits in f32"
+    )]
+    pub fn finish(self) -> Option<GemmeEpistasisResult> {
+        let max_col_ng = self
+            .active_cols
+            .iter()
+            .map(|&c| self.col_non_gap[usize::from(c)])
+            .max()
+            .unwrap_or(0);
+        if max_col_ng < 2 {
+            return None;
+        }
+        let log2_max_ng = (max_col_ng as f32).log2();
+        let has_epi = self.n_qualifying_rows >= MIN_GEMME_GLOBAL_COV_ROWS;
+        let d_ceil = (self.sum_active_t_jet_sq as f32).max(1e-6);
+        let tau = GEMME_SECOND_MIN_OUTLIER_GAP * d_ceil;
+
+        let mut eff_dist = if has_epi {
+            vec![[f32::INFINITY; 20]; self.c_len]
+        } else {
+            Vec::new()
+        };
+        let mut d_max = 0.0f32;
+        if has_epi {
+            for &c_u16 in &self.active_cols {
+                let c = usize::from(c_u16);
+                let q_aa = usize::from(self.q_norm[c]);
+                let eff_row = &mut eff_dist[c];
+                let d1_row = &self.min_dist_1[c];
+                let d2_row = &self.min_dist_2[c];
+                for (a, eff_slot) in eff_row.iter_mut().enumerate() {
+                    if a == q_aa {
+                        *eff_slot = 0.0;
+                        continue;
+                    }
+                    let d1 = d1_row[a];
+                    if !d1.is_finite() {
+                        continue;
+                    }
+                    let d_eff = effective_gemme_min_dist_with_params(d1, d2_row[a], d_ceil, tau);
+                    *eff_slot = d_eff;
+                    if d_eff > d_max {
+                        d_max = d_eff;
+                    }
+                }
+            }
+        }
+        let d_max_safe = if d_max > 1e-6 { d_max } else { d_ceil };
+        let (w_indep, w_epi) = if has_epi {
+            (GEMME_EQ8_INDEP_WEIGHT, GEMME_EQ8_EPI_WEIGHT)
+        } else {
+            (1.0, 0.0)
+        };
+
+        let mut dms_delta_e_indep = vec![[0.0f32; 20]; self.c_len];
+        let mut dms_delta_e_epistatic = vec![[0.0f32; 20]; self.c_len];
+        let mut dms_delta_e_combined = vec![[0.0f32; 20]; self.c_len];
+        for &c_u16 in &self.active_cols {
+            let c = usize::from(c_u16);
+            let q_aa = usize::from(self.q_norm[c]);
+            let t_c = self.t_jet[c].max(GEMME_EQ8_TRACE_FLOOR);
+            let wt_lw7_cnt = self.lw7_counts[c][usize::from(LW7_CLASS_LUT[q_aa])].max(1) as f32;
+            for a in 0..20 {
+                if a == q_aa {
+                    continue;
+                }
+                let mut_lw7_cnt = self.lw7_counts[c][usize::from(LW7_CLASS_LUT[a])].max(1) as f32;
+                let pe_ind = (mut_lw7_cnt / wt_lw7_cnt).log2();
+                let pe_epi = if has_epi {
+                    let d_eff = eff_dist[c][a];
+                    if d_eff.is_finite() {
+                        -(d_eff / d_max_safe).min(1.0) * log2_max_ng
+                    } else {
+                        -log2_max_ng
+                    }
+                } else {
+                    0.0
+                };
+                let indep = w_indep * t_c * pe_ind;
+                let epi = w_epi * t_c * pe_epi;
+                let total = indep + epi;
+                if indep.is_finite() && epi.is_finite() && total.is_finite() {
+                    dms_delta_e_indep[c][a] = indep;
+                    dms_delta_e_epistatic[c][a] = epi;
+                    dms_delta_e_combined[c][a] = total;
+                }
+            }
+        }
+
+        Some(GemmeEpistasisResult {
+            t_jet: self.t_jet,
+            dms_delta_e_indep,
+            dms_delta_e_epistatic,
+            dms_delta_e_combined,
+        })
+    }
+}
+
+/// Evaluates whether GEMME activation preconditions hold before preparing the normalized MSA
+/// (`INV-GEMME-VIRAL-ACTIVATION-10`).
+#[inline]
+fn passes_pre_prepare_activation_gate(c_len: usize, n_rows: usize, effective_neff: f32) -> bool {
+    c_len >= 2
+        && u16::try_from(c_len).is_ok()
+        && n_rows >= MIN_GEMME_SAMPLED_ROWS
+        && effective_neff.is_finite()
+        && (effective_neff >= MIN_GEMME_EFFECTIVE_NEFF
+            || n_rows >= MIN_GEMME_UNIQUE_HOMOLOGS_OVERRIDE)
+}
+
+/// Evaluates the exact post-deduplication GEMME activation gate (`INV-GEMME-VIRAL-ACTIVATION-10`):
+/// activates iff `effective_neff >= 4.0 || n_unique_non_query_homologs >= 16` (with `>= 2` unique
+/// homologs always required).
+#[inline]
+fn passes_post_dedup_activation_gate(effective_neff: f32, n_unique_homologs: usize) -> bool {
+    n_unique_homologs >= 2
+        && (effective_neff >= MIN_GEMME_EFFECTIVE_NEFF
+            || n_unique_homologs >= MIN_GEMME_UNIQUE_HOMOLOGS_OVERRIDE)
+}
+
+/// Builds canonical Engelen (2009) all-subtree $T_{\text{JET}}$ from a bounded `pool_flat_msa`
+/// (`<= 4,096` rows) and returns an initialized [`GemmeStreamingStats`] ready to stream up to
+/// [`MAX_GEMME_STREAMING_ROWS`] (`20,000`) rows (`INV-GEMME-STREAMING-20K-11`).
 ///
-/// Returns `None` (clean abstention to [`super::EpistaticFitnessModel::IndependentDirichlet`]) when
-/// `INV-GEMME-DEPTH-GATE-1` preconditions are not met or the landscape has zero variance.
+/// Returns `None` when activation preconditions (`INV-GEMME-VIRAL-ACTIVATION-10`) or shape
+/// invariants fail.
+#[must_use]
+pub fn prepare_gemme_streaming_stats(
+    centroid_residues: &[Residue],
+    pool_flat_msa: &[u8],
+    pool_n_rows: usize,
+    effective_neff: f32,
+    distance_scope: GemmeDistanceScope,
+    self_copy_policy: GemmeSelfCopyPolicy,
+) -> Option<GemmeStreamingStats> {
+    let c_len = centroid_residues.len();
+    if !passes_pre_prepare_activation_gate(c_len, pool_n_rows, effective_neff)
+        || pool_n_rows.checked_mul(c_len) != Some(pool_flat_msa.len())
+    {
+        return None;
+    }
+    let msa = prepare_normalized_gemme_msa(centroid_residues, pool_flat_msa, pool_n_rows)?;
+    if !passes_post_dedup_activation_gate(effective_neff, msa.unique_homologs.len()) {
+        return None;
+    }
+    let t_jet = compute_joint_evolutionary_trace(&msa, distance_scope);
+    GemmeStreamingStats::from_t_jet(
+        msa.q_norm,
+        &msa.col_non_gap_occ,
+        t_jet,
+        distance_scope,
+        self_copy_policy,
+    )
+}
+
+/// Computes canonical clean-room GEMME ($T_{\text{JET}}$ + `LW-I-7` $\Delta E_{\text{indep}}$ +
+/// 20-AA $D_{\text{evol}}$ $\Delta E_{\text{epi}}$) from a row-major `n_rows × L` flat MSA matrix
+/// using [`GemmeDistanceScope::AlignedDomainColumns`].
 #[must_use]
 pub fn compute_gemme_epistasis_from_flat_msa(
     centroid_residues: &[Residue],
     flat_msa: &[u8],
     n_rows: usize,
     effective_neff: f32,
-    base_dms_delta_e: &[[f32; 20]],
 ) -> Option<GemmeEpistasisResult> {
     compute_gemme_epistasis_from_flat_msa_with_scope(
         centroid_residues,
         flat_msa,
         n_rows,
         effective_neff,
-        base_dms_delta_e,
         GemmeDistanceScope::AlignedDomainColumns,
     )
 }
 
-/// Computes clean-room GEMME with an explicit [`GemmeDistanceScope`] controlling whether
-/// evolutionary distance $d(q, s)$ normalizes over mutually aligned domain columns or full query.
+/// Computes canonical clean-room GEMME with an explicit [`GemmeDistanceScope`] controlling whether
+/// evolutionary distance $D_{\text{evol}}(q, s)$ normalizes over mutually aligned domain columns
+/// or full query.
 #[must_use]
 pub fn compute_gemme_epistasis_from_flat_msa_with_scope(
     centroid_residues: &[Residue],
     flat_msa: &[u8],
     n_rows: usize,
     effective_neff: f32,
-    base_dms_delta_e: &[[f32; 20]],
     distance_scope: GemmeDistanceScope,
 ) -> Option<GemmeEpistasisResult> {
     let c_len = centroid_residues.len();
-    if c_len < 2
-        || n_rows < MIN_GEMME_SAMPLED_ROWS
-        || !effective_neff.is_finite()
-        || effective_neff < MIN_GEMME_EFFECTIVE_NEFF
-        || base_dms_delta_e.len() != c_len
+    if !passes_pre_prepare_activation_gate(c_len, n_rows, effective_neff)
         || n_rows.checked_mul(c_len) != Some(flat_msa.len())
     {
         return None;
     }
-
     let msa = prepare_normalized_gemme_msa(centroid_residues, flat_msa, n_rows)?;
-    let t_jet = compute_joint_evolutionary_trace(&msa);
-    let active_cols: Vec<usize> = (0..c_len)
-        .filter(|&c| {
-            msa.q_norm[c] < FLAT_MSA_GAP_BYTE && msa.col_non_gap_occ[c] > 0.0 && t_jet[c] > 0.0
-        })
-        .collect();
-    if active_cols.is_empty() {
+    if !passes_post_dedup_activation_gate(effective_neff, msa.unique_homologs.len()) {
         return None;
     }
-
-    let scaled_indep =
-        compute_calibrated_indep_landscape(&msa.q_norm, &t_jet, base_dms_delta_e, &active_cols)?;
-    let (raw_epi, epi_info_coverage) =
-        compute_raw_epistatic_min_dist(&msa, &t_jet, &active_cols, distance_scope);
-    let qnorm_epi =
-        quantile_match_epistatic_to_indep(&msa.q_norm, &scaled_indep, &raw_epi, &active_cols);
-
-    // Information-coverage & empirical-Bayes depth-calibrated GEMME combination weight
-    // (`w_indep + w_epi == 1.0`, `INV-MSA-POOL-QUALITY-1`):
-    // Modulates Laine et al. (2019) Eq. 8 (`0.50`) by joint empirical coverage AND smooth
-    // James-Stein depth shrinkage `w_depth(Neff) = Neff / (Neff + 200.0)` so shallow/medium
-    // MSAs shrink noisy finite-sample `d_min` variance toward `T_JET`-weighted independent
-    // log-odds while deep families converge smoothly to full global epistatic weight.
-    let w_depth = super::potts::epistatic_neff_shrinkage_weight(effective_neff);
-    let w_epi = (0.50 * epi_info_coverage * w_depth).clamp(0.0, 0.50);
-    let w_indep = 1.0 - w_epi;
-
-    let mut dms_delta_e_indep = vec![[0.0f32; 20]; c_len];
-    let mut dms_delta_e_epistatic = vec![[0.0f32; 20]; c_len];
-    let mut dms_delta_e_combined = vec![[0.0f32; 20]; c_len];
-    for &c in &active_cols {
-        let q_aa = usize::from(msa.q_norm[c]);
-        for a in 0..20 {
-            if a == q_aa {
-                continue;
-            }
-            let indep = w_indep * scaled_indep[c][a];
-            let epi = w_epi * qnorm_epi[c][a];
-            let total = indep + epi;
-            if indep.is_finite() && epi.is_finite() && total.is_finite() {
-                dms_delta_e_indep[c][a] = indep;
-                dms_delta_e_epistatic[c][a] = epi;
-                dms_delta_e_combined[c][a] = total;
-            }
-        }
-    }
-
-    Some(GemmeEpistasisResult {
+    let t_jet = compute_joint_evolutionary_trace(&msa, distance_scope);
+    let mut stats = GemmeStreamingStats::from_t_jet(
+        msa.q_norm,
+        &msa.col_non_gap_occ,
         t_jet,
-        dms_delta_e_indep,
-        dms_delta_e_epistatic,
-        dms_delta_e_combined,
-    })
+        distance_scope,
+        GemmeSelfCopyPolicy::AlreadyExcludedByCaller,
+    )?;
+    for r in 0..msa.n_homologs {
+        stats.push_row(&msa.homolog_msa[r * c_len..(r + 1) * c_len]);
+    }
+    stats.finish()
 }
 
-/// Computes clean-room GEMME by unpacking `col_residue_masks` into a canonical row-major `flat_msa`
-/// (`O(N * L)` via `trailing_zeros`) and delegating to [`compute_gemme_epistasis_from_flat_msa`].
+/// Computes canonical clean-room GEMME by unpacking `col_residue_masks` into a canonical row-major
+/// `flat_msa` (`O(N * L)` via `trailing_zeros`) and delegating to [`compute_gemme_epistasis_from_flat_msa`].
 #[must_use]
 pub fn compute_gemme_epistasis_from_bitmasks(
     centroid_residues: &[Residue],
     col_residue_masks: &[[SampledRowBitmask; 21]],
     sampled_rows: usize,
     effective_neff: f32,
-    base_dms_delta_e: &[[f32; 20]],
 ) -> Option<GemmeEpistasisResult> {
     let c_len = centroid_residues.len();
     let n_rows = sampled_rows.min(MAX_EPISTASIS_SAMPLED_ROWS);
-    if c_len < 2
-        || n_rows < MIN_GEMME_SAMPLED_ROWS
-        || !effective_neff.is_finite()
-        || effective_neff < MIN_GEMME_EFFECTIVE_NEFF
+    if !passes_pre_prepare_activation_gate(c_len, n_rows, effective_neff)
         || col_residue_masks.len() != c_len
-        || base_dms_delta_e.len() != c_len
     {
         return None;
     }
@@ -256,13 +708,7 @@ pub fn compute_gemme_epistasis_from_bitmasks(
         }
     }
 
-    compute_gemme_epistasis_from_flat_msa(
-        centroid_residues,
-        &flat_msa,
-        n_rows,
-        effective_neff,
-        base_dms_delta_e,
-    )
+    compute_gemme_epistasis_from_flat_msa(centroid_residues, &flat_msa, n_rows, effective_neff)
 }
 
 #[inline]
@@ -291,7 +737,7 @@ fn quantize_p_dist(mismatches: u32, shared: u32) -> u32 {
 
 #[expect(
     clippy::cast_precision_loss,
-    reason = "Column non-gap counts and homolog counts <= 1024 fit losslessly in f32 mantissa"
+    reason = "Column non-gap counts and homolog counts <= 4096 fit losslessly in f32 mantissa"
 )]
 fn prepare_normalized_gemme_msa(
     centroid_residues: &[Residue],
@@ -346,12 +792,23 @@ fn prepare_normalized_gemme_msa(
         raw_keys.push(CanonicalHomologKey {
             row_idx: homolog_idx,
             dist_q,
+            shared_q: shared,
+            mismatches_q: mismatches,
             row_hash: 0,
         });
     }
 
     let n_homologs = raw_keys.len();
     if n_homologs < 2 {
+        return None;
+    }
+
+    let covered_q_cols = q_norm
+        .iter()
+        .zip(col_non_gap_counts.iter())
+        .filter(|&(&q, &cnt)| q < FLAT_MSA_GAP_BYTE && cnt > 0)
+        .count();
+    if covered_q_cols == 0 {
         return None;
     }
 
@@ -371,6 +828,7 @@ fn prepare_normalized_gemme_msa(
         q_norm,
         homolog_msa,
         n_homologs,
+        covered_q_cols,
         col_non_gap_occ,
         unique_homologs,
     })
@@ -425,85 +883,223 @@ fn canonicalize_and_dedup_homolog_keys(
     unique_homologs
 }
 
-/// Computes $T_{\text{JET}}(i) \in [0.0, 1.0]$ across up to `MAX_GEMME_SUBTREES` (`8`) stratified
-/// Joint Evolutionary Trees (`INV-GEMME-TJET-MONOTONIC-4`).
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "Participating tree counts <= 8 fit losslessly in f32 mantissa"
-)]
-fn compute_joint_evolutionary_trace(msa: &PreparedGemmeMsa) -> Vec<f32> {
-    let n_unique = msa.unique_homologs.len();
-    let pool_n = n_unique.min(MAX_GEMME_TREE_POOL);
-    let mut pool_rows: Vec<usize> = Vec::with_capacity(pool_n);
-    for s in 0..pool_n {
-        let idx = (s * n_unique) / pool_n;
-        pool_rows.push(msa.unique_homologs[idx].row_idx);
-    }
-
-    let n_trees = if pool_n < 14 {
-        1
-    } else {
-        (pool_n / 7).clamp(1, MAX_GEMME_SUBTREES)
+/// Progressive coverage (`80% -> 70% -> 60% -> 50% -> 25%` + multi-domain `< 25%` fallback)
+/// and identity filtering (`< 98%` preferred, falling back to `< 100%` and all unique rows)
+/// for Engelen (2009) `T_JET` (`INV-GEMME-ALLSUBTREE-TJET-8`).
+fn select_progressive_tjet_candidates(
+    msa: &PreparedGemmeMsa,
+    distance_scope: GemmeDistanceScope,
+) -> Vec<CanonicalHomologKey> {
+    let min_fallback_floor = match distance_scope {
+        GemmeDistanceScope::AlignedDomainColumns => PROGRESSIVE_COV_TARGET_UNIQUE,
+        GemmeDistanceScope::FullQuery => 2,
+    };
+    let collect_with_id_gate = |id_gate: fn(&CanonicalHomologKey) -> bool| {
+        let mut best: Vec<CanonicalHomologKey> = Vec::new();
+        for &cov_pct in &PROGRESSIVE_COV_THRESHOLDS_PCT {
+            best.clear();
+            let min_shared_100 = msa.covered_q_cols.saturating_mul(cov_pct);
+            for &key in &msa.unique_homologs {
+                if id_gate(&key) && (key.shared_q as usize).saturating_mul(100) >= min_shared_100 {
+                    best.push(key);
+                }
+            }
+            if best.len() >= PROGRESSIVE_COV_TARGET_UNIQUE {
+                return best;
+            }
+        }
+        // Multi-domain partial-coverage fallback: retain all `min_overlap`-admitted homologs
+        // matching `id_gate` when fewer than `min_fallback_floor` sequences reached 25% of
+        // `covered_q_cols` (e.g., 34-aa WW-domain hits on 504-aa YAP1 or 100-aa RING hits on BRCA1).
+        if best.len() < min_fallback_floor {
+            best.clear();
+            for &key in &msa.unique_homologs {
+                if id_gate(&key) {
+                    best.push(key);
+                }
+            }
+        }
+        best
     };
 
-    let mut dist_slab = vec![0.0f32; MAX_SUBTREE_NODES * MAX_SUBTREE_NODES];
+    let min_preferred = msa
+        .unique_homologs
+        .len()
+        .clamp(2, MIN_GEMME_UNIQUE_HOMOLOGS_OVERRIDE);
+    let lt_98 =
+        collect_with_id_gate(|k| k.mismatches_q.saturating_mul(100) > k.shared_q.saturating_mul(2));
+    if lt_98.len() >= min_preferred {
+        return lt_98;
+    }
+    let lt_100 = collect_with_id_gate(|k| k.mismatches_q > 0);
+    if lt_100.len() >= 2 {
+        return lt_100;
+    }
+    msa.unique_homologs.clone()
+}
+
+/// Partitions `candidates` into the 4 canonical Engelen (2009) identity bins:
+/// `0: 20–39%`, `1: 40–59%`, `2: 60–79%`, `3: 80–98%` (with `< 20%` backfilled into Bin 0 when
+/// needed and `>= 98%` fallback rows placed in Bin 3).
+fn stratify_into_engelen_bins(candidates: &[CanonicalHomologKey]) -> [Vec<(usize, usize)>; 4] {
+    let mut bins: [Vec<(usize, usize)>; 4] = Default::default();
+    let mut below_20: Vec<(usize, usize)> = Vec::new();
+    for (canon_idx, key) in candidates.iter().enumerate() {
+        let entry = (key.row_idx, 1 + canon_idx);
+        let id_q = 1_000_000u32.saturating_sub(key.dist_q);
+        if id_q < 200_000 {
+            below_20.push(entry);
+        } else if id_q < 400_000 {
+            bins[0].push(entry);
+        } else if id_q < 600_000 {
+            bins[1].push(entry);
+        } else if id_q < 800_000 {
+            bins[2].push(entry);
+        } else {
+            bins[3].push(entry);
+        }
+    }
+    let core_total: usize = bins.iter().map(Vec::len).sum();
+    if core_total < MIN_GEMME_UNIQUE_HOMOLOGS_OVERRIDE || bins[0].is_empty() {
+        bins[0].extend(below_20);
+        bins[0].sort_unstable_by_key(|&(_, rank)| rank);
+    }
+    bins
+}
+
+/// Computes water-filled per-bin quotas summing to `<= MAX_GEMME_SUBTREE_NON_QUERY` (`32`).
+fn compute_bin_quotas(bins: &[Vec<(usize, usize)>; 4]) -> [usize; 4] {
+    let mut quotas = [0usize; 4];
+    let mut remaining = MAX_GEMME_SUBTREE_NON_QUERY;
+    loop {
+        let active_bins = (0..4).filter(|&b| quotas[b] < bins[b].len()).count();
+        if active_bins == 0 || remaining == 0 {
+            break;
+        }
+        let share = (remaining / active_bins).max(1);
+        let mut progress = 0usize;
+        for b in 0..4 {
+            if remaining == 0 {
+                break;
+            }
+            let avail = bins[b].len().saturating_sub(quotas[b]);
+            let take = avail.min(share).min(remaining);
+            quotas[b] += take;
+            remaining -= take;
+            progress += take;
+        }
+        if progress == 0 {
+            break;
+        }
+    }
+    quotas
+}
+
+/// Draws `quotas[b]` strictly distinct, permutation-invariant homologs per identity bin for `tree_k`.
+fn fill_subtree_homologs_for_tree(
+    bins: &[Vec<(usize, usize)>; 4],
+    quotas: &[usize; 4],
+    tree_k: usize,
+    n_trees: usize,
+    out: &mut Vec<(usize, usize)>,
+) {
+    out.clear();
+    for b in 0..4 {
+        let q = quotas[b];
+        let bin = &bins[b];
+        let n = bin.len();
+        if q == 0 || n == 0 {
+            continue;
+        }
+        if n >= q.saturating_mul(n_trees) {
+            let total_slots = q * n_trees;
+            for s in 0..q {
+                let slot = s * n_trees + tree_k;
+                let idx = (slot * n) / total_slots;
+                out.push(bin[idx]);
+            }
+        } else {
+            let start = (tree_k * n) / n_trees;
+            for s in 0..q {
+                let idx = (start + (s * n) / q) % n;
+                out.push(bin[idx]);
+            }
+        }
+    }
+}
+
+/// Computes canonical Engelen (2009) all-subtree $T_{\text{JET}}(i) \in [0.0, 1.0]$ across up to
+/// [`MAX_GEMME_SUBTREES`] (`12`) 4-bin-stratified Joint Evolutionary Trees (`INV-GEMME-ALLSUBTREE-TJET-8`).
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Tree counts <= 12 fit losslessly in f32 mantissa"
+)]
+fn compute_joint_evolutionary_trace(
+    msa: &PreparedGemmeMsa,
+    distance_scope: GemmeDistanceScope,
+) -> Vec<f32> {
+    let candidates = select_progressive_tjet_candidates(msa, distance_scope);
+    if candidates.is_empty() {
+        return vec![0.0f32; msa.c_len];
+    }
+    let bins = stratify_into_engelen_bins(&candidates);
+    let pool_n: usize = bins.iter().map(Vec::len).sum();
+    if pool_n == 0 {
+        return vec![0.0f32; msa.c_len];
+    }
+    let quotas = compute_bin_quotas(&bins);
+    let n_trees = if pool_n <= MAX_GEMME_SUBTREE_NON_QUERY {
+        1
+    } else {
+        (pool_n / 16).clamp(2, MAX_GEMME_SUBTREES)
+    };
+
+    let mut dist_buf = [0.0f32; MAX_SUBTREE_LEAVES * MAX_SUBTREE_LEAVES];
     let mut trace_sum = vec![0.0f32; msa.c_len];
-    let mut trace_trees = vec![0u32; msa.c_len];
     let mut subtree_homologs: Vec<(usize, usize)> = Vec::with_capacity(MAX_GEMME_SUBTREE_NON_QUERY);
+    let mut trees_built = 0u32;
 
     for tree_k in 0..n_trees {
-        subtree_homologs.clear();
-        let mut idx = tree_k;
-        while idx < pool_n && subtree_homologs.len() < MAX_GEMME_SUBTREE_NON_QUERY {
-            // Canonical rank = `1 + idx` (strictly greater than query rank `0`).
-            subtree_homologs.push((pool_rows[idx], 1 + idx));
-            idx += n_trees;
-        }
+        fill_subtree_homologs_for_tree(&bins, &quotas, tree_k, n_trees, &mut subtree_homologs);
         if subtree_homologs.is_empty() {
             continue;
         }
-        accumulate_subtree_trace(
+        let tree = build_compact_upgma_tree(msa, &subtree_homologs, &mut dist_buf);
+        accumulate_all_subtree_trace(
             msa,
             &subtree_homologs,
-            &mut dist_slab,
+            &tree,
+            distance_scope,
             &mut trace_sum,
-            &mut trace_trees,
         );
+        trees_built += 1;
     }
 
     let mut t_jet = vec![0.0f32; msa.c_len];
+    if trees_built == 0 {
+        return t_jet;
+    }
+    let inv_trees = 1.0 / (trees_built as f32);
     for c in 0..msa.c_len {
-        if msa.q_norm[c] >= FLAT_MSA_GAP_BYTE || trace_trees[c] == 0 {
+        if msa.q_norm[c] >= FLAT_MSA_GAP_BYTE || msa.col_non_gap_occ[c] <= 0.0 {
             continue;
         }
-        let occ = msa.col_non_gap_occ[c];
-        if occ <= 0.0 {
-            continue;
-        }
-        let occ_factor = (occ / GEMME_FULL_OCCUPANCY_FLOOR).clamp(0.0, 1.0);
-        let mean_trace = trace_sum[c] / (trace_trees[c] as f32);
-        t_jet[c] = (occ_factor * mean_trace).clamp(0.0, 1.0);
+        t_jet[c] = (trace_sum[c] * inv_trees).clamp(0.0, 1.0);
     }
     t_jet
 }
 
-/// Runs compact L1-resident UPGMA (`<= 33` leaves) on one stratified sub-tree and accumulates
-/// observed-clade normalized trace levels into `(trace_sum, trace_trees)`.
 #[expect(
     clippy::cast_precision_loss,
-    reason = "Leaf counts <= 33 and merge step counts <= 32 fit losslessly in f32 mantissa"
+    reason = "Sequence length and shared non-gap counts fit in f32 mantissa"
 )]
-fn accumulate_subtree_trace(
+fn fill_subtree_pairwise_distances(
     msa: &PreparedGemmeMsa,
     subtree_homologs: &[(usize, usize)],
-    dist_slab: &mut [f32],
-    trace_sum: &mut [f32],
-    trace_trees: &mut [u32],
+    m: usize,
+    dist_buf: &mut [f32; MAX_SUBTREE_LEAVES * MAX_SUBTREE_LEAVES],
 ) {
-    let m = 1 + subtree_homologs.len();
-    let stride = 2 * m - 1;
     let c_len = msa.c_len;
-
     let leaf_slice = |leaf_idx: usize| -> &[u8] {
         if leaf_idx == 0 {
             &msa.q_norm
@@ -512,541 +1108,382 @@ fn accumulate_subtree_trace(
             &msa.homolog_msa[row_idx * c_len..(row_idx + 1) * c_len]
         }
     };
-
     for i in 0..m {
-        dist_slab[i * stride + i] = 0.0;
+        dist_buf[i * m + i] = 0.0;
         let row_i = leaf_slice(i);
         for j in (i + 1)..m {
-            let row_j = leaf_slice(j);
             let (mismatches, shared) =
-                count_pairwise_mismatches_and_shared(row_i, row_j, FLAT_MSA_GAP_BYTE);
+                count_pairwise_mismatches_and_shared(row_i, leaf_slice(j), FLAT_MSA_GAP_BYTE);
             let d = if shared == 0 {
                 1.0f32
             } else {
                 ((mismatches as f32) / (shared as f32)).clamp(0.0, 1.0)
             };
-            dist_slab[i * stride + j] = d;
-            dist_slab[j * stride + i] = d;
+            dist_buf[i * m + j] = d;
+            dist_buf[j * m + i] = d;
         }
-    }
-
-    let (query_merges, merge_count) =
-        run_upgma_query_merges(subtree_homologs, dist_slab, m, stride);
-
-    for c in 0..c_len {
-        let q_aa = msa.q_norm[c];
-        if q_aa >= FLAT_MSA_GAP_BYTE {
-            continue;
-        }
-        // Start at the query leaf itself (`1` observed, `1` conserved).
-        let mut observed_leaves = 1u32;
-        let mut conserved_leaves = 1u32;
-        let mut max_observed_height = 0.0f32;
-        let mut conserved_height = 0.0f32;
-        let mut broken = false;
-
-        for &(sib_mask, merge_height) in &query_merges[..merge_count] {
-            let mut non_gap_in_sib = 0u32;
-            let mut mismatch_in_sib = false;
-            let mut mask = sib_mask;
-            while mask != 0 {
-                let leaf_idx = mask.trailing_zeros() as usize;
-                mask &= mask - 1;
-                let aa = leaf_slice(leaf_idx)[c];
-                if aa < FLAT_MSA_GAP_BYTE {
-                    non_gap_in_sib += 1;
-                    if aa != q_aa {
-                        mismatch_in_sib = true;
-                    }
-                }
-            }
-            if non_gap_in_sib == 0 {
-                continue;
-            }
-            observed_leaves += non_gap_in_sib;
-            max_observed_height = merge_height;
-            if !broken {
-                if mismatch_in_sib {
-                    broken = true;
-                } else {
-                    conserved_leaves += non_gap_in_sib;
-                    conserved_height = merge_height;
-                }
-            }
-        }
-
-        if observed_leaves <= 1 {
-            continue;
-        }
-        // Equal-weight 50/50 subtree trace blend (Engelen et al. 2009 `JET` + UPGMA branch height):
-        // combines normalized UPGMA divergence height (`conserved_height / max_observed_height`,
-        // sensitive to ancient deep-branch conservation) with balanced-tree-equivalent log2 clade
-        // depth (`(1 + log2(K)) / (1 + log2(N))`, invariant to caterpillar merge stretching and
-        // bounded away from `0.0` when a single close paralog diverges). Both terms equal `1.0`
-        // identically on 100%-conserved covered columns (ignoring 100%-gapped partial siblings).
-        let height_trace = if max_observed_height > 1e-6 {
-            (conserved_height / max_observed_height).clamp(0.0, 1.0)
-        } else if !broken {
-            1.0
-        } else {
-            0.0
-        };
-        let log2_clade_trace = ((1.0 + (conserved_leaves as f32).log2())
-            / (1.0 + (observed_leaves as f32).log2()))
-        .clamp(0.0, 1.0);
-        let t_k = (0.5 * height_trace + 0.5 * log2_clade_trace).clamp(0.0, 1.0);
-        trace_sum[c] += t_k;
-        trace_trees[c] += 1;
     }
 }
 
-/// Executes deterministic UPGMA over `m <= 33` leaves (`0` = query) and returns the ordered list of
-/// `(sibling_leaf_bitmask, merge_height)` merges along the query-to-root path.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "Quantized UPGMA distances in [0.0, 1.0] scaled by 1e6 fit losslessly in u32"
+)]
+fn find_best_upgma_merge_pair(
+    dist_buf: &[f32; MAX_SUBTREE_LEAVES * MAX_SUBTREE_LEAVES],
+    active_nodes: &[u8; MAX_SUBTREE_LEAVES],
+    min_canon_rank: &[usize; MAX_SUBTREE_NODES],
+    active_len: usize,
+    m: usize,
+) -> (usize, usize) {
+    let mut best_a = 0usize;
+    let mut best_b = 1usize;
+    let mut best_key = (u32::MAX, usize::MAX, usize::MAX);
+    for a in 0..active_len {
+        let rank_u = min_canon_rank[usize::from(active_nodes[a])];
+        for b in (a + 1)..active_len {
+            let d_ab = dist_buf[a * m + b].clamp(0.0, 1.0);
+            let d_q = (f64::from(d_ab) * 1_000_000.0).round() as u32;
+            let rank_v = min_canon_rank[usize::from(active_nodes[b])];
+            let (lo_r, hi_r) = if rank_u <= rank_v {
+                (rank_u, rank_v)
+            } else {
+                (rank_v, rank_u)
+            };
+            let key = (d_q, lo_r, hi_r);
+            if key < best_key {
+                best_key = key;
+                best_a = a;
+                best_b = b;
+            }
+        }
+    }
+    (best_a, best_b)
+}
+
+/// Builds a compact L1-resident (`< 6 KiB`) deterministic UPGMA tree over `m <= 33` leaves
+/// (`leaf 0` = query) using in-place `33 × 33` active-slot compaction.
 #[expect(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "m <= 33 cluster sizes fit in f32; quantized UPGMA distances in [0, 1] scaled by 1e6 fit in u32"
+    reason = "m <= 33 and n_nodes <= 65 fit losslessly in u8/f32"
 )]
-fn run_upgma_query_merges(
+fn build_compact_upgma_tree(
+    msa: &PreparedGemmeMsa,
     subtree_homologs: &[(usize, usize)],
-    dist_slab: &mut [f32],
-    m: usize,
-    stride: usize,
-) -> ([(u64, f32); MAX_GEMME_SUBTREE_NON_QUERY], usize) {
-    let mut active = [0usize; MAX_SUBTREE_LEAVES];
+    dist_buf: &mut [f32; MAX_SUBTREE_LEAVES * MAX_SUBTREE_LEAVES],
+) -> CompactUpgmaTree {
+    let m = 1 + subtree_homologs.len();
+    fill_subtree_pairwise_distances(msa, subtree_homologs, m, dist_buf);
+
+    let mut active_nodes = [0u8; MAX_SUBTREE_LEAVES];
     let mut active_len = m;
     let mut cluster_size = [0u32; MAX_SUBTREE_NODES];
-    let mut cluster_mask = [0u64; MAX_SUBTREE_NODES];
     let mut min_canon_rank = [usize::MAX; MAX_SUBTREE_NODES];
+    let mut left = [0u8; MAX_SUBTREE_NODES];
+    let mut right = [0u8; MAX_SUBTREE_NODES];
+    let mut merge_height = [0.0f32; MAX_SUBTREE_NODES];
 
     for i in 0..m {
-        active[i] = i;
+        active_nodes[i] = i as u8;
         cluster_size[i] = 1;
-        cluster_mask[i] = 1u64 << i;
         min_canon_rank[i] = if i == 0 { 0 } else { subtree_homologs[i - 1].1 };
     }
 
-    let mut query_merges = [(0u64, 0.0f32); MAX_GEMME_SUBTREE_NON_QUERY];
-    let mut merge_count = 0usize;
     let mut next_node = m;
-
     while active_len > 1 {
-        let mut best_a = 0usize;
-        let mut best_b = 1usize;
-        let mut best_key = (u32::MAX, usize::MAX, usize::MAX);
-
-        for a_idx in 0..active_len {
-            let u = active[a_idx];
-            let rank_u = min_canon_rank[u];
-            for (b_idx, &v) in active.iter().enumerate().take(active_len).skip(a_idx + 1) {
-                let d_uv = dist_slab[u * stride + v].clamp(0.0, 1.0);
-                let d_q = (f64::from(d_uv) * 1_000_000.0).round() as u32;
-                let rank_v = min_canon_rank[v];
-                let (lo_r, hi_r) = if rank_u <= rank_v {
-                    (rank_u, rank_v)
-                } else {
-                    (rank_v, rank_u)
-                };
-                let key = (d_q, lo_r, hi_r);
-                if key < best_key {
-                    best_key = key;
-                    best_a = a_idx;
-                    best_b = b_idx;
-                }
-            }
-        }
-
-        let u = active[best_a];
-        let v = active[best_b];
-        let merge_height = (0.5 * dist_slab[u * stride + v]).clamp(0.0, 0.5);
-        let mask_u = cluster_mask[u];
-        let mask_v = cluster_mask[v];
-        if (mask_u & 1) != 0 && merge_count < MAX_GEMME_SUBTREE_NON_QUERY {
-            query_merges[merge_count] = (mask_v, merge_height);
-            merge_count += 1;
-        } else if (mask_v & 1) != 0 && merge_count < MAX_GEMME_SUBTREE_NON_QUERY {
-            query_merges[merge_count] = (mask_u, merge_height);
-            merge_count += 1;
-        }
-
+        let (best_a, best_b) =
+            find_best_upgma_merge_pair(dist_buf, &active_nodes, &min_canon_rank, active_len, m);
+        let u = usize::from(active_nodes[best_a]);
+        let v = usize::from(active_nodes[best_b]);
         let w = next_node;
         next_node += 1;
+
+        let raw_h = (0.5 * dist_buf[best_a * m + best_b]).clamp(0.0, 0.5);
+        merge_height[w] = raw_h.max(merge_height[u]).max(merge_height[v]);
+        left[w] = u as u8;
+        right[w] = v as u8;
         let sz_u = cluster_size[u];
         let sz_v = cluster_size[v];
         let sz_w = sz_u + sz_v;
         cluster_size[w] = sz_w;
-        cluster_mask[w] = mask_u | mask_v;
         min_canon_rank[w] = min_canon_rank[u].min(min_canon_rank[v]);
 
         let inv_w = 1.0 / (sz_w as f32);
         let w_u = (sz_u as f32) * inv_w;
         let w_v = (sz_v as f32) * inv_w;
-
-        // Replace `best_a` with `w`, compact `best_b` out.
-        active[best_a] = w;
-        active_len -= 1;
-        for shift in best_b..active_len {
-            active[shift] = active[shift + 1];
-        }
-
-        dist_slab[w * stride + w] = 0.0;
-        for &k in &active[..active_len] {
-            if k == w {
+        for k in 0..active_len {
+            if k == best_a || k == best_b {
                 continue;
             }
             let d_wk =
-                (w_u * dist_slab[u * stride + k] + w_v * dist_slab[v * stride + k]).clamp(0.0, 1.0);
-            dist_slab[w * stride + k] = d_wk;
-            dist_slab[k * stride + w] = d_wk;
+                (w_u * dist_buf[best_a * m + k] + w_v * dist_buf[best_b * m + k]).clamp(0.0, 1.0);
+            dist_buf[best_a * m + k] = d_wk;
+            dist_buf[k * m + best_a] = d_wk;
         }
+        dist_buf[best_a * m + best_a] = 0.0;
+        active_nodes[best_a] = w as u8;
+
+        // Compact active slot `best_b` by swapping with `last = active_len - 1`.
+        let last = active_len - 1;
+        if best_b != last {
+            active_nodes[best_b] = active_nodes[last];
+            for k in 0..last {
+                if k == best_b {
+                    continue;
+                }
+                let d_lk = dist_buf[last * m + k];
+                dist_buf[best_b * m + k] = d_lk;
+                dist_buf[k * m + best_b] = d_lk;
+            }
+            dist_buf[best_b * m + best_b] = 0.0;
+        }
+        active_len = last;
     }
 
-    (query_merges, merge_count)
+    finalize_upgma_height_groups(m, next_node, left, right, &cluster_size, &merge_height)
 }
 
-/// Computes $T_{\text{JET}}$-weighted independent log-odds calibrated to the RMS bit-scale of
-/// `base_dms_delta_e` strictly over `active_cols` (Laine et al. 2019 Eq. 2).
 #[expect(
-    clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
-    reason = "Active entry count M <= 19 * 65535 fits losslessly in f64; final f32 calibration is bounded"
+    reason = "Node count <= 65 and internal node count <= 32 fit losslessly in u8"
 )]
-fn compute_calibrated_indep_landscape(
-    q_norm: &[u8],
-    t_jet: &[f32],
-    base_dms_delta_e: &[[f32; 20]],
-    active_cols: &[usize],
-) -> Option<Vec<[f32; 20]>> {
-    let c_len = q_norm.len();
-    let mut sum_sq_dir = 0.0f64;
-    let mut sum_sq_indep = 0.0f64;
-    let mut count = 0usize;
+fn finalize_upgma_height_groups(
+    m: usize,
+    n_nodes: usize,
+    left: [u8; MAX_SUBTREE_NODES],
+    right: [u8; MAX_SUBTREE_NODES],
+    cluster_size: &[u32; MAX_SUBTREE_NODES],
+    merge_height: &[f32; MAX_SUBTREE_NODES],
+) -> CompactUpgmaTree {
+    let n_internal = n_nodes.saturating_sub(m);
+    let mut internal_desc = [0u8; MAX_GEMME_SUBTREE_NON_QUERY];
+    let mut majority_node_mask = 0u128;
+    let m_u32 = m as u32;
+    for (i, slot) in internal_desc.iter_mut().take(n_internal).enumerate() {
+        let u = m + i;
+        *slot = u as u8;
+        if cluster_size[u].saturating_mul(2) > m_u32 {
+            majority_node_mask |= 1u128 << u;
+        }
+    }
+    // Sort by (descending merge_height, descending node_id): UPGMA parent IDs strictly exceed
+    // child IDs, guaranteeing parent-before-child ordering across equal-height ties.
+    internal_desc[..n_internal].sort_unstable_by(|&a, &b| {
+        merge_height[usize::from(b)]
+            .total_cmp(&merge_height[usize::from(a)])
+            .then_with(|| b.cmp(&a))
+    });
 
-    for &c in active_cols {
-        let q_aa = usize::from(q_norm[c]);
-        let t_c = f64::from(t_jet[c]);
-        let base_row = &base_dms_delta_e[c];
-        for (a, &raw_dir) in base_row.iter().enumerate() {
-            if a == q_aa {
-                continue;
-            }
-            let dir_val = if raw_dir.is_finite() {
-                f64::from(raw_dir)
+    let mut height_groups = [HeightGroup::default(); MAX_GEMME_SUBTREE_NON_QUERY];
+    let mut n_groups = 0usize;
+    let mut idx = 0usize;
+    while idx < n_internal {
+        let base_h = merge_height[usize::from(internal_desc[idx])];
+        let mut end = idx + 1;
+        while end < n_internal
+            && (base_h - merge_height[usize::from(internal_desc[end])]).abs()
+                <= UPGMA_HEIGHT_TIE_EPS
+        {
+            end += 1;
+        }
+        height_groups[n_groups] = HeightGroup {
+            start: idx as u8,
+            end: end as u8,
+            height: base_h,
+        };
+        n_groups += 1;
+        idx = end;
+    }
+
+    let root = n_nodes.saturating_sub(1);
+    CompactUpgmaTree {
+        m,
+        n_nodes,
+        root,
+        root_height: merge_height[root],
+        majority_node_mask,
+        left,
+        right,
+        internal_desc,
+        height_groups,
+        n_groups,
+    }
+}
+
+/// Evaluates top-down branchless `u128` Engelen (2009) all-subtree continuous
+/// `merge_height / root_height` trace for a single column given its bottom-up
+/// `internal_conserved_mask`.
+#[inline]
+fn evaluate_tree_column_trace(tree: &CompactUpgmaTree, internal_conserved_mask: u128) -> f32 {
+    let root_bit = 1u128 << tree.root;
+    let root_h = tree.root_height;
+    if (internal_conserved_mask & root_bit) != 0 {
+        return 1.0;
+    }
+    if internal_conserved_mask == 0 || root_h <= 1e-6 {
+        return 0.0;
+    }
+    let mut active_mask = root_bit;
+    let mut best_h = 0.0f32;
+    for (g, group) in tree.height_groups[..tree.n_groups].iter().enumerate() {
+        let s = usize::from(group.start);
+        let e = usize::from(group.end);
+        for &u_u8 in &tree.internal_desc[s..e] {
+            let u = usize::from(u_u8);
+            active_mask =
+                (active_mask & !(1u128 << u)) | (1u128 << tree.left[u]) | (1u128 << tree.right[u]);
+        }
+        let conserved_active = active_mask & internal_conserved_mask;
+        if conserved_active.count_ones() >= 2 || (conserved_active & tree.majority_node_mask) != 0 {
+            best_h = if g + 1 < tree.n_groups {
+                tree.height_groups[g + 1].height
             } else {
                 0.0
             };
-            let indep_val = t_c * dir_val;
-            sum_sq_dir += dir_val * dir_val;
-            sum_sq_indep += indep_val * indep_val;
-            count += 1;
+            break;
         }
     }
-
-    if count == 0 {
-        return None;
-    }
-    let rms_dir = (sum_sq_dir / (count as f64)).sqrt();
-    let rms_indep = (sum_sq_indep / (count as f64)).sqrt();
-    if !rms_dir.is_finite() || !rms_indep.is_finite() || rms_dir <= 1e-6 || rms_indep <= 1e-6 {
-        return None;
-    }
-    let scale = (rms_dir / rms_indep) as f32;
-
-    let mut scaled = vec![[0.0f32; 20]; c_len];
-    for &c in active_cols {
-        let q_aa = usize::from(q_norm[c]);
-        let factor = t_jet[c] * scale;
-        let base_row = &base_dms_delta_e[c];
-        for (a, &raw_dir) in base_row.iter().enumerate() {
-            if a == q_aa || !raw_dir.is_finite() {
-                continue;
-            }
-            let v = raw_dir * factor;
-            if v.is_finite() {
-                scaled[c][a] = v;
-            }
-        }
-    }
-    Some(scaled)
+    (best_h / root_h).clamp(0.0, 1.0)
 }
 
-/// Dead-zone gap tolerance `tau` for the monotone right-censored 2nd-minimum GEMME distance
-/// regularizer (`INV-GEMME-DEFF-MONOTONE-6`, Laine et al. 2019 *MBE* 36:2604).
-/// Corroborated homolog pairs with `d2_tilde - d1 <= tau` incur zero regularization penalty.
-const GEMME_SECOND_MIN_OUTLIER_GAP: f32 = 0.05;
+/// Evaluates bottom-up gap-breaks-consensus and top-down branchless `u128` Engelen (2009)
+/// all-subtree continuous `merge_height / root_height` trace across all covered query columns.
+///
+/// Under [`GemmeDistanceScope::FullQuery`], every gap breaks consensus (`CONS_MIXED = 255`).
+/// Under [`GemmeDistanceScope::AlignedDomainColumns`], internal gaps inside a homolog's aligned
+/// span `[first_non_gap..=last_non_gap]` break consensus while unaligned flanking domains
+/// (`CONS_UNOBSERVED = 254`) abstain cleanly so partial-domain hits on multi-domain queries
+/// (e.g. YAP1 WW or BRCA1 RING) preserve true domain conservation.
+fn accumulate_all_subtree_trace(
+    msa: &PreparedGemmeMsa,
+    subtree_homologs: &[(usize, usize)],
+    tree: &CompactUpgmaTree,
+    distance_scope: GemmeDistanceScope,
+    trace_sum: &mut [f32],
+) {
+    let c_len = msa.c_len;
+    let m = tree.m;
+    let mut cons = [CONS_MIXED; MAX_SUBTREE_NODES];
+    let mut obs_cnt = [0u8; MAX_SUBTREE_NODES];
 
-/// Convex shrinkage weight `alpha` in `(0, 1]` applied to excess second-minimum distance
-/// `max(0, d2_tilde - d1 - tau)` in [`effective_gemme_min_dist`].
-const GEMME_SECOND_MIN_SHRINKAGE_ALPHA: f32 = 0.50;
+    let mut leaf_spans = [(0usize, 0usize); MAX_GEMME_SUBTREE_NON_QUERY];
+    if distance_scope == GemmeDistanceScope::AlignedDomainColumns {
+        for (i, &(row_idx, _)) in subtree_homologs.iter().enumerate() {
+            let row = &msa.homolog_msa[row_idx * c_len..(row_idx + 1) * c_len];
+            let first = row
+                .iter()
+                .position(|&b| b < FLAT_MSA_GAP_BYTE)
+                .unwrap_or(c_len);
+            let last = row
+                .iter()
+                .rposition(|&b| b < FLAT_MSA_GAP_BYTE)
+                .unwrap_or(0);
+            leaf_spans[i] = (first, last);
+        }
+    }
 
-/// Evaluates the continuous, IEEE-754-monotone right-censored L-estimator `d_eff(d1, d2)` over the
-/// first two evolutionary distance order statistics (`INV-GEMME-DEFF-MONOTONE-6`,
+    for (c, sum_slot) in trace_sum.iter_mut().enumerate().take(c_len) {
+        let q_aa = msa.q_norm[c];
+        if q_aa >= FLAT_MSA_GAP_BYTE || msa.col_non_gap_occ[c] <= 0.0 {
+            continue;
+        }
+        cons[0] = q_aa;
+        obs_cnt[0] = 1;
+        for (i, &(row_idx, _)) in subtree_homologs.iter().enumerate() {
+            let aa = msa.homolog_msa[row_idx * c_len + c];
+            if aa < FLAT_MSA_GAP_BYTE {
+                cons[1 + i] = aa;
+                obs_cnt[1 + i] = 1;
+            } else if distance_scope == GemmeDistanceScope::AlignedDomainColumns {
+                let (first, last) = leaf_spans[i];
+                if c < first || c > last {
+                    cons[1 + i] = CONS_UNOBSERVED;
+                    obs_cnt[1 + i] = 0;
+                } else {
+                    cons[1 + i] = CONS_MIXED;
+                    obs_cnt[1 + i] = 1;
+                }
+            } else {
+                cons[1 + i] = CONS_MIXED;
+                obs_cnt[1 + i] = 1;
+            }
+        }
+
+        let mut internal_conserved_mask = 0u128;
+        for u in m..tree.n_nodes {
+            let l = usize::from(tree.left[u]);
+            let r = usize::from(tree.right[u]);
+            let cl = cons[l];
+            let cr = cons[r];
+            let oc = obs_cnt[l].saturating_add(obs_cnt[r]);
+            obs_cnt[u] = oc;
+            let merged = if cl == CONS_UNOBSERVED {
+                cr
+            } else if cr == CONS_UNOBSERVED || (cl < FLAT_MSA_GAP_BYTE && cl == cr) {
+                cl
+            } else {
+                CONS_MIXED
+            };
+            cons[u] = merged;
+            if merged < FLAT_MSA_GAP_BYTE && oc >= 2 {
+                internal_conserved_mask |= 1u128 << u;
+            }
+        }
+
+        *sum_slot += evaluate_tree_column_trace(tree, internal_conserved_mask);
+    }
+}
+
+/// Evaluates the continuous, IEEE-754-monotone right-censored L-estimator `d_eff(d1, d2; d_ceil, tau)`
+/// over the first two evolutionary distance order statistics (`INV-GEMME-DEFF-MONOTONE-6`,
 /// `INV-GEMME-DEFF-CONTINUOUS-7`).
 ///
-/// For finite `d1 >= 0` and `d2` in `[d1, +inf]` (where `d2 = +inf` denotes a singleton
-/// observation), defines `d_ceil = max(d1, 1.0)`, `d2_tilde = clamp(d2, d1, d_ceil)` (or `d_ceil`
-/// when `d2` is non-finite), and:
-/// `d_eff(d1, d2) = clamp(max(d1, (1 - alpha) * d1 + alpha * (d2_tilde - tau)), d1, d2_tilde)`.
+/// For finite `d1 >= 0`, `d2` in `[d1, +inf]` (with `d2 = +inf` denoting a singleton observation),
+/// ceiling `d_ceil >= 0`, and dead-zone tolerance `tau >= 0`:
+/// - `d_upper = max(d1, d_ceil)`
+/// - `d2_tilde = clamp(d2, d1, d_upper)` (or `d_upper` when `d2` is non-finite)
+/// - `d_eff = clamp(max(d1, (1 - alpha) * d1 + alpha * (d2_tilde - tau)), d1, d2_tilde)`
 ///
-/// Expressing the affine branch as `(1 - alpha) * d1 + alpha * (d2_tilde - tau)` rather than
-/// `d1 + alpha * (d2_tilde - d1 - tau)` avoids subtraction cancellation in `d1`, preserving exact
-/// non-decreasing monotonicity in both arguments under IEEE-754 `f32` rounding.
+/// Expressing the affine branch as `(1 - alpha) * d1 + alpha * (d2_tilde - tau)` avoids subtraction
+/// cancellation in `d1`, preserving exact non-decreasing monotonicity in both arguments under
+/// IEEE-754 `f32` rounding and exact degree-1 homogeneity when `tau = 0.05 * d_ceil`.
 #[inline]
-fn effective_gemme_min_dist(d1: f32, d2: f32) -> f32 {
+#[must_use]
+pub fn effective_gemme_min_dist_with_params(d1: f32, d2: f32, d_ceil: f32, tau: f32) -> f32 {
     if !d1.is_finite() {
         return d1;
     }
     let d1_clean = if d1 <= 0.0 { 0.0 } else { d1 };
-    let d_ceil = d1_clean.max(1.0);
-    let d2_tilde = if d2.is_finite() {
-        d2.clamp(d1_clean, d_ceil)
-    } else {
+    let ceil_clean = if d_ceil.is_finite() && d_ceil > 0.0 {
         d_ceil
-    };
-    let one_minus_alpha = 1.0 - GEMME_SECOND_MIN_SHRINKAGE_ALPHA;
-    let shrunk = one_minus_alpha * d1_clean
-        + GEMME_SECOND_MIN_SHRINKAGE_ALPHA * (d2_tilde - GEMME_SECOND_MIN_OUTLIER_GAP);
-    d1_clean.max(shrunk).clamp(d1_clean, d2_tilde)
-}
-
-/// Minimum globally aligned (`>= 50%` active-column coverage) homolog rows required before global
-/// sequence-distance epistasis contributes non-zero weight (Laine et al. 2019 50%-gap filter).
-const MIN_GEMME_GLOBAL_COV_ROWS: usize = 4;
-
-/// Computes Laine et al. (2019) Eqs. 3–6 raw epistatic minimum-evolutionary-distance score in a
-/// single $O(N \cdot L)$ pass over qualifying homolog rows under `distance_scope`, returning
-/// `(raw_epi, epi_info_coverage)`.
-///
-/// Under [`GemmeDistanceScope::AlignedDomainColumns`] (default), trace-weighted evolutionary
-/// distance evaluates strictly over mutually aligned non-gap active columns (`A(q, s)`) with a
-/// minimum aligned-column floor `(active_cols.len() / 5).clamp(15, 30).min(active_cols.len().div_ceil(2))`,
-/// preserving true domain divergence for partial-domain homologs on multi-domain queries while
-/// rejecting tiny fragments.
-/// - Observed `a != q_i`: `E_raw(i, a) = -d_eff(i, a) in [-d_max, 0.0]` (Eq. 5).
-/// - Unobserved `a != q_i`: `E_raw(i, a) = -(d_max + T_JET(i)) < -d_max` (Eq. 6), strictly worse
-///   than every observed substitution across the protein and ordered by site conservation `T_JET(i)`.
-#[expect(
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    reason = "Active column/homolog totals fit losslessly in f64; normalized ratios in [0, 1] fit in f32"
-)]
-fn compute_raw_epistatic_min_dist(
-    msa: &PreparedGemmeMsa,
-    t_jet: &[f32],
-    active_cols: &[usize],
-    distance_scope: GemmeDistanceScope,
-) -> (Vec<[f32; 20]>, f32) {
-    let c_len = msa.c_len;
-    let mut min_dist_1 = vec![[f32::INFINITY; 20]; c_len];
-    let mut min_dist_2 = vec![[f32::INFINITY; 20]; c_len];
-    let mut total_active_t_jet = 0.0f64;
-    for &c in active_cols {
-        let q_aa = usize::from(msa.q_norm[c]);
-        min_dist_1[c][q_aa] = 0.0;
-        min_dist_2[c][q_aa] = 0.0;
-        total_active_t_jet += f64::from(t_jet[c]);
-    }
-    if !total_active_t_jet.is_finite() || total_active_t_jet <= 1e-6 {
-        return (vec![[0.0f32; 20]; c_len], 0.0);
-    }
-
-    let min_aligned_non_gap = match distance_scope {
-        GemmeDistanceScope::AlignedDomainColumns => active_cols
-            .len()
-            .div_ceil(2)
-            .min((active_cols.len() / 4).max(40))
-            .max(1),
-        GemmeDistanceScope::FullQuery => active_cols.len().div_ceil(2),
-    };
-    let mut n_qualifying_rows = 0usize;
-    let mut sum_qualifying_tjet_cov = 0.0f64;
-    for r in 0..msa.n_homologs {
-        let row = &msa.homolog_msa[r * c_len..(r + 1) * c_len];
-        let mut row_non_gap = 0usize;
-        let mut aligned_t_jet = 0.0f64;
-        let mut matched_t_jet = 0.0f64;
-        for &c in active_cols {
-            let s_aa = row[c];
-            if s_aa < FLAT_MSA_GAP_BYTE {
-                let tc = f64::from(t_jet[c]);
-                row_non_gap += 1;
-                aligned_t_jet += tc;
-                if s_aa == msa.q_norm[c] {
-                    matched_t_jet += tc;
-                }
-            }
-        }
-        if row_non_gap < min_aligned_non_gap {
-            continue;
-        }
-        let d_s_f64 = match distance_scope {
-            GemmeDistanceScope::AlignedDomainColumns => {
-                if !aligned_t_jet.is_finite() || aligned_t_jet <= 1e-6 {
-                    continue;
-                }
-                // Empirical-Bayes missing-span shrinkage (`gamma = 0.25`, neutral background
-                // `d_0 = 0.50`): exact `1 - M/A` on full-length alignments (`A == T`), while
-                // damping high-variance short partial-domain fragments without applying FullQuery's
-                // 100% mismatch penalty to unaligned flanking domains.
-                let missing_t_jet = (total_active_t_jet - aligned_t_jet).max(0.0);
-                let mismatched_t_jet = (aligned_t_jet - matched_t_jet).max(0.0);
-                let prior_w = 0.25 * missing_t_jet;
-                (mismatched_t_jet + prior_w * 0.50) / (aligned_t_jet + prior_w)
-            }
-            GemmeDistanceScope::FullQuery => 1.0 - (matched_t_jet / total_active_t_jet),
-        };
-        n_qualifying_rows += 1;
-        sum_qualifying_tjet_cov += (aligned_t_jet / total_active_t_jet).clamp(0.0, 1.0);
-        let d_s = d_s_f64.clamp(0.0, 1.0) as f32;
-        for &c in active_cols {
-            let s_aa = usize::from(row[c]);
-            if s_aa < 20 {
-                if d_s < min_dist_1[c][s_aa] {
-                    min_dist_2[c][s_aa] = min_dist_1[c][s_aa];
-                    min_dist_1[c][s_aa] = d_s;
-                } else if d_s < min_dist_2[c][s_aa] {
-                    min_dist_2[c][s_aa] = d_s;
-                }
-            }
-        }
-    }
-
-    if n_qualifying_rows < MIN_GEMME_GLOBAL_COV_ROWS {
-        return (vec![[0.0f32; 20]; c_len], 0.0);
-    }
-    let aligned_cov_frac = match distance_scope {
-        GemmeDistanceScope::AlignedDomainColumns => {
-            (sum_qualifying_tjet_cov / (msa.n_homologs as f64)).clamp(0.0, 1.0)
-        }
-        GemmeDistanceScope::FullQuery => {
-            ((n_qualifying_rows as f64) / (msa.n_homologs as f64)).clamp(0.0, 1.0)
-        }
-    };
-    let (raw_epi, observed_landscape_frac) =
-        finalize_raw_epistatic_scores(&msa.q_norm, t_jet, active_cols, &min_dist_1, &min_dist_2);
-    let epi_info_coverage = (aligned_cov_frac * observed_landscape_frac).clamp(0.0, 1.0) as f32;
-    (raw_epi, epi_info_coverage)
-}
-
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "Observed/total active non-WT entry counts <= 19 * 65535 fit losslessly in f64"
-)]
-fn finalize_raw_epistatic_scores(
-    q_norm: &[u8],
-    t_jet: &[f32],
-    active_cols: &[usize],
-    min_dist_1: &[[f32; 20]],
-    min_dist_2: &[[f32; 20]],
-) -> (Vec<[f32; 20]>, f64) {
-    let c_len = q_norm.len();
-    let mut eff_dist = vec![[f32::INFINITY; 20]; c_len];
-    let mut d_max = 0.25f32;
-    let mut observed_non_wt = 0usize;
-    for &c in active_cols {
-        let q_aa = usize::from(q_norm[c]);
-        for a in 0..20 {
-            if a == q_aa {
-                eff_dist[c][a] = 0.0;
-                continue;
-            }
-            let d1 = min_dist_1[c][a];
-            if !d1.is_finite() {
-                continue;
-            }
-            let d2 = min_dist_2[c][a];
-            let d_eff = effective_gemme_min_dist(d1, d2);
-            eff_dist[c][a] = d_eff;
-            observed_non_wt += 1;
-            if d_eff > d_max {
-                d_max = d_eff;
-            }
-        }
-    }
-    d_max = d_max.clamp(0.25, 1.0);
-
-    let mut raw_epi = vec![[0.0f32; 20]; c_len];
-    for &c in active_cols {
-        let q_aa = usize::from(q_norm[c]);
-        let unobs_penalty = -(d_max + t_jet[c]);
-        for a in 0..20 {
-            if a == q_aa {
-                continue;
-            }
-            let d = eff_dist[c][a];
-            raw_epi[c][a] = if d.is_finite() { -d } else { unobs_penalty };
-        }
-    }
-    let total_non_wt = active_cols.len() * 19;
-    let observed_landscape_frac = if total_non_wt > 0 {
-        ((observed_non_wt as f64) / (total_non_wt as f64)).clamp(0.0, 1.0)
     } else {
         0.0
     };
-    (raw_epi, observed_landscape_frac)
+    let tau_clean = if tau.is_finite() && tau > 0.0 {
+        tau
+    } else {
+        0.0
+    };
+    let d_upper = d1_clean.max(ceil_clean);
+    let d2_tilde = if d2.is_finite() {
+        d2.clamp(d1_clean, d_upper)
+    } else {
+        d_upper
+    };
+    let one_minus_alpha = 1.0 - GEMME_SECOND_MIN_SHRINKAGE_ALPHA;
+    let shrunk =
+        one_minus_alpha * d1_clean + GEMME_SECOND_MIN_SHRINKAGE_ALPHA * (d2_tilde - tau_clean);
+    d1_clean.max(shrunk).clamp(d1_clean, d2_tilde)
 }
 
-/// Maps `raw_epi` onto the exact signed empirical bit-scale order statistics of `scaled_indep`
-/// strictly over `active_cols` with exact mid-rank tie averaging (Laine et al. 2019 Eq. 8;
-/// `INV-GEMME-SIGNED-TAIL-4`), preserving positive-tail rank resolution on consensus-reversion
-/// substitutions while keeping WT identity strictly `0.0`.
-#[expect(
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    reason = "Tie group sizes <= 19 * 65535 fit losslessly in f64; final bit-scale value fits in f32"
-)]
-fn quantile_match_epistatic_to_indep(
-    q_norm: &[u8],
-    scaled_indep: &[[f32; 20]],
-    raw_epi: &[[f32; 20]],
-    active_cols: &[usize],
-) -> Vec<[f32; 20]> {
-    let c_len = q_norm.len();
-    let total_entries = active_cols.len() * 19;
-    let mut indep_quantiles: Vec<f32> = Vec::with_capacity(total_entries);
-    let mut epi_ranked: Vec<(f32, usize, u8)> = Vec::with_capacity(total_entries);
-
-    for &c in active_cols {
-        let q_aa = usize::from(q_norm[c]);
-        for a in 0..20 {
-            if a == q_aa {
-                continue;
-            }
-            let q_val = scaled_indep[c][a];
-            indep_quantiles.push(if q_val.is_finite() { q_val } else { 0.0 });
-            epi_ranked.push((raw_epi[c][a], c, u8::try_from(a).unwrap_or(0)));
-        }
-    }
-
-    indep_quantiles.sort_unstable_by(f32::total_cmp);
-    epi_ranked.sort_unstable_by(|lhs, rhs| {
-        lhs.0
-            .total_cmp(&rhs.0)
-            .then_with(|| lhs.1.cmp(&rhs.1))
-            .then_with(|| lhs.2.cmp(&rhs.2))
-    });
-
-    let mut qnorm_epi = vec![[0.0f32; 20]; c_len];
-    let mut idx = 0usize;
-    while idx < epi_ranked.len() {
-        let key_val = epi_ranked[idx].0;
-        let mut end = idx + 1;
-        while end < epi_ranked.len() && (epi_ranked[end].0 - key_val).abs() <= 1e-7 {
-            end += 1;
-        }
-        let mut sum_q = 0.0f64;
-        for &q_val in &indep_quantiles[idx..end] {
-            sum_q += f64::from(q_val);
-        }
-        let mean_q = (sum_q / ((end - idx) as f64)) as f32;
-        for &(_, col, aa_u8) in &epi_ranked[idx..end] {
-            qnorm_epi[col][usize::from(aa_u8)] = mean_q;
-        }
-        idx = end;
-    }
-
-    qnorm_epi
+/// Unit-scale (`d_ceil = 1.0`, `tau = 0.05`) right-censored L-estimator `d_eff(d1, d2)`
+/// (`INV-GEMME-DEFF-MONOTONE-6`, `INV-GEMME-DEFF-CONTINUOUS-7`).
+#[inline]
+#[cfg(test)]
+fn effective_gemme_min_dist(d1: f32, d2: f32) -> f32 {
+    effective_gemme_min_dist_with_params(d1, d2, 1.0, GEMME_SECOND_MIN_OUTLIER_GAP)
 }
 
 #[cfg(test)]
@@ -1086,6 +1523,34 @@ mod tests {
         vals.sort_by(f32::total_cmp);
         vals.dedup();
         vals
+    }
+
+    #[test]
+    fn lw7_reduced_alphabet_is_exact_disjoint_partition() {
+        let mut counts = [0usize; LW7_CLASS_COUNT];
+        for aa in 0..20 {
+            let cls = lw7_class_for_aa(aa).expect("canonical AA maps to LW-I-7");
+            counts[cls] += 1;
+        }
+        assert!(lw7_class_for_aa(20).is_none());
+        // FWYH(4), ILMV(4), CAST(4), G(1), P(1), NQDE(4), RK(2)
+        assert_eq!(counts, [4, 4, 4, 1, 1, 4, 2]);
+        assert_eq!(
+            lw7_class_for_aa(Residue::I.as_usize()),
+            lw7_class_for_aa(Residue::V.as_usize())
+        );
+        assert_eq!(
+            lw7_class_for_aa(Residue::D.as_usize()),
+            lw7_class_for_aa(Residue::E.as_usize())
+        );
+        assert_eq!(
+            lw7_class_for_aa(Residue::K.as_usize()),
+            lw7_class_for_aa(Residue::R.as_usize())
+        );
+        assert_ne!(
+            lw7_class_for_aa(Residue::G.as_usize()),
+            lw7_class_for_aa(Residue::P.as_usize())
+        );
     }
 
     #[test]
@@ -1159,6 +1624,56 @@ mod tests {
     }
 
     #[test]
+    fn effective_gemme_min_dist_degree1_scale_homogeneity_and_short_domain_singleton() {
+        // Verify exact degree-1 scale homogeneity across short domains (S = 3.5 < 5.0),
+        // standard proteins (S = 100.0 -> tau = 5.0), and multidomain proteins (S = 800.0).
+        let grid = build_monotonicity_grid();
+        for &s_total in &[3.5_f32, 12.0, 100.0, 800.0] {
+            let tau = GEMME_SECOND_MIN_OUTLIER_GAP * s_total;
+            // Short-domain singleton regularization must NEVER collapse to d1
+            let d_sing =
+                effective_gemme_min_dist_with_params(0.02 * s_total, f32::INFINITY, s_total, tau);
+            assert!(
+                d_sing > 0.40 * s_total,
+                "singleton regularization collapsed at S={s_total}: got {d_sing}"
+            );
+            for (i, &u1) in grid.iter().enumerate() {
+                if u1 > 1.0 {
+                    break;
+                }
+                let d1 = u1 * s_total;
+                let base_inf = effective_gemme_min_dist(u1, f32::INFINITY);
+                let scaled_inf =
+                    effective_gemme_min_dist_with_params(d1, f32::INFINITY, s_total, tau);
+                assert!(
+                    (scaled_inf / s_total - base_inf).abs() < 1e-5,
+                    "scale homogeneity broken for singleton u1={u1}, S={s_total}"
+                );
+                let mut prev = d1;
+                for &u2 in &grid[i..] {
+                    if u2 > 1.0 {
+                        break;
+                    }
+                    let d2 = u2 * s_total;
+                    let base = effective_gemme_min_dist(u1, u2);
+                    let scaled = effective_gemme_min_dist_with_params(d1, d2, s_total, tau);
+                    assert!(
+                        scaled >= prev && scaled <= scaled_inf,
+                        "monotonicity violated at S={s_total}, d1={d1}, d2={d2}"
+                    );
+                    assert!(
+                        (scaled / s_total - base).abs() < 1e-5,
+                        "degree-1 homogeneity violated at S={s_total}, ({u1}, {u2}): {} vs {}",
+                        scaled / s_total,
+                        base
+                    );
+                    prev = scaled;
+                }
+            }
+        }
+    }
+
+    #[test]
     fn effective_gemme_min_dist_continuity_and_lipschitz_bound() {
         let delta = 1e-4_f32;
         let eps = 1e-5_f32;
@@ -1179,7 +1694,6 @@ mod tests {
                 }
                 step += 1;
             }
-            // Right-censoring continuity at d2 = 1.0 -> +inf
             assert_eq!(
                 effective_gemme_min_dist(d1, 1.0).to_bits(),
                 effective_gemme_min_dist(d1, f32::INFINITY).to_bits(),
@@ -1187,7 +1701,6 @@ mod tests {
             );
         }
 
-        // 1-Lipschitz continuity in d1 at fixed d2 (including former gap threshold and singleton)
         for &d2 in &[0.05_f32, 0.10, 0.60, 1.0, f32::INFINITY] {
             let upper = if d2.is_finite() { d2 } else { 1.05 };
             let mut prev = effective_gemme_min_dist(0.0, d2);
@@ -1220,7 +1733,6 @@ mod tests {
             );
         }
 
-        // Singleton artifact (0.02, +inf) must be regularized >= supported (0.02, 0.60) > corroborated (0.02, 0.05)
         let d_corr = effective_gemme_min_dist(0.02, 0.05);
         let d_supp = effective_gemme_min_dist(0.02, 0.60);
         let d_sing = effective_gemme_min_dist(0.02, f32::INFINITY);
@@ -1230,7 +1742,6 @@ mod tests {
             "expected singleton ({d_sing}) >= supported ({d_supp}) > corroborated ({d_corr})"
         );
 
-        // Defensive edge-case handling
         assert_eq!(
             effective_gemme_min_dist(-0.0, 0.0).to_bits(),
             0.0_f32.to_bits()
@@ -1256,67 +1767,277 @@ mod tests {
     }
 
     #[test]
-    fn finalize_raw_epistatic_scores_homolog_addition_monotonicity_and_eq5_eq6_order() {
-        let q_norm = [0u8, 1u8];
-        let t_jet = [0.80_f32, 0.50_f32];
-        let active_cols = [0usize, 1usize];
+    fn all_subtree_tjet_caterpillar_outgroup_and_hypervariable_anti_inflation() {
+        // Construct a 12-leaf tree directly via MSA:
+        // - col 0: 100% universally conserved `A` -> T_JET == 1.0
+        // - col 1: two tight conserved subfamilies merging at root -> l = 2
+        // - col 2: 11-leaf conserved caterpillar + 1 divergent outgroup leaf -> l = 3
+        // - col 3: 11-leaf conserved caterpillar + 1 gapped outgroup leaf -> l = 3 (identical to col 2)
+        // - col 4: hypervariable across 10 ingroup leaves + 2-leaf conserved outgroup pair + peeled singleton
+        //          -> must NOT inflate via singleton leaves (T_JET <= 0.25)
+        // - col 5: 100% variable across every pair -> T_JET == 0.0
+        let c_len = 24usize;
+        let centroid: Vec<Residue> = (0..c_len).map(|i| Residue::ALL[i % 20]).collect();
+        let base: Vec<u8> = centroid.iter().map(|r| r.as_u8()).collect();
 
-        let mut min_d1 = [[f32::INFINITY; 20]; 2];
-        let mut min_d2 = [[f32::INFINITY; 20]; 2];
-        min_d1[0][0] = 0.0;
-        min_d2[0][0] = 0.0;
-        min_d1[1][1] = 0.0;
-        min_d2[1][1] = 0.0;
+        // Build 12 sequences (query + 11 homologs) with clear tree topology:
+        // Ingroup (10 seqs: query + 9 close/mid homologs) vs tight 2-seq distant outgroup pair.
+        let mut flat = Vec::new();
+        // Query (leaf 0)
+        let mut q = base.clone();
+        q[0] = 0;
+        q[1] = 0;
+        q[2] = 0;
+        q[3] = 0;
+        q[4] = 0;
+        q[5] = 0;
+        let centroid: Vec<Residue> = q.iter().map(|&b| Residue::ALL[usize::from(b)]).collect();
+        flat.extend_from_slice(&q);
 
-        // Col 0 mutations:
-        // aa=1: corroborated close pair (0.02, 0.05)
-        min_d1[0][1] = 0.02;
-        min_d2[0][1] = 0.05;
-        // aa=2: supported close+distant pair (0.02, 0.60)
-        min_d1[0][2] = 0.02;
-        min_d2[0][2] = 0.60;
-        // aa=3: singleton artifact (0.02, +inf)
-        min_d1[0][3] = 0.02;
-        min_d2[0][3] = f32::INFINITY;
-        // aa=4: extreme singleton at d1 = 1.0 (must still beat unobserved aa=5)
-        min_d1[0][4] = 1.0;
-        min_d2[0][4] = f32::INFINITY;
-
-        let (raw_base, _) =
-            finalize_raw_epistatic_scores(&q_norm, &t_jet, &active_cols, &min_d1, &min_d2);
-        assert_eq!(raw_base[0][0], 0.0);
-        assert!(
-            raw_base[0][3] <= raw_base[0][2] && raw_base[0][2] < raw_base[0][1],
-            "singleton ({}) must score <= supported ({}) < corroborated ({})",
-            raw_base[0][3],
-            raw_base[0][2],
-            raw_base[0][1]
-        );
-        assert!(
-            raw_base[0][4] > raw_base[0][5],
-            "observed extreme singleton ({}) must strictly beat Eq.6 unobserved ({})",
-            raw_base[0][4],
-            raw_base[0][5]
-        );
-
-        // Adding a second homolog at any d_new in [0, 1] carrying singleton aa=3 must NEVER decrease raw_epi[0][3]
-        for &d_new in &[0.0_f32, 0.01, 0.02, 0.05, 0.07, 0.25, 0.60, 0.99, 1.0] {
-            let mut d1_after = min_d1;
-            let mut d2_after = min_d2;
-            if d_new < d1_after[0][3] {
-                d2_after[0][3] = d1_after[0][3];
-                d1_after[0][3] = d_new;
-            } else if d_new < d2_after[0][3] {
-                d2_after[0][3] = d_new;
+        // 8 close ingroup homologs (differ gradually in cols 6..14 to form caterpillar)
+        for i in 1..=8usize {
+            let mut r = q.clone();
+            for k in 0..i {
+                r[6 + k] = (q[6 + k] + 1) % 20;
             }
-            let (raw_after, _) =
-                finalize_raw_epistatic_scores(&q_norm, &t_jet, &active_cols, &d1_after, &d2_after);
-            assert!(
-                raw_after[0][3] >= raw_base[0][3],
-                "adding homolog at d_new={d_new} penalized aa=3: {} < {}",
-                raw_after[0][3],
-                raw_base[0][3]
-            );
+            r[4] = u8::try_from(i % 19 + 1).expect("fits u8");
+            r[5] = u8::try_from((i * 3) % 19 + 1).expect("fits u8");
+            flat.extend_from_slice(&r);
         }
+        // 1 peeled-off mid-distant ingroup singleton (col 2/3 still A, col 4/5 distinct)
+        {
+            let mut r = q.clone();
+            for k in 6..17 {
+                r[k] = (q[k] + 2) % 20;
+            }
+            r[4] = 17;
+            r[5] = 18;
+            flat.extend_from_slice(&r);
+        }
+        // 2 tight distant outgroup leaves (very close to each other: differ at only 1 col,
+        // both far from ingroup across cols 6..23; share col 1 = 1 and col 4 = 19!)
+        for o in 0..2usize {
+            let mut r = q.clone();
+            for k in 6..24 {
+                r[k] = (q[k] + 7) % 20;
+            }
+            if o == 1 {
+                r[23] = (r[23] + 1) % 20;
+                // Only 1 outgroup leaf diverges at col 2 and is gapped at col 3 -> 11/12 conserved caterpillar!
+                r[2] = 5;
+                r[3] = FLAT_MSA_GAP_BYTE;
+                r[5] = 15;
+            } else {
+                r[5] = 14;
+            }
+            r[1] = 1;
+            r[4] = 19;
+            flat.extend_from_slice(&r);
+        }
+
+        let n_rows = flat.len() / c_len;
+        let msa = prepare_normalized_gemme_msa(&centroid, &flat, n_rows).expect("prepared msa");
+        let t_jet = compute_joint_evolutionary_trace(&msa, GemmeDistanceScope::FullQuery);
+
+        assert!(
+            (t_jet[0] - 1.0).abs() < 1e-6,
+            "100% universally conserved col 0 must be 1.0, got {}",
+            t_jet[0]
+        );
+        assert!(
+            t_jet[1] > 0.50 && t_jet[1] < 1.0,
+            "deep two-subfamily split col 1 must be in (0.5, 1.0), got {}",
+            t_jet[1]
+        );
+        assert!(
+            t_jet[2] > 0.0 && t_jet[2] < 1.0,
+            "conserved caterpillar + 1 divergent leaf col 2 must NOT collapse to 0.0, got {}",
+            t_jet[2]
+        );
+        assert_eq!(
+            t_jet[2].to_bits(),
+            t_jet[3].to_bits(),
+            "caterpillar + 1 divergent leaf ({}) and + 1 gapped leaf ({}) must score identically",
+            t_jet[2],
+            t_jet[3]
+        );
+        assert!(
+            t_jet[4] <= 0.25 && t_jet[4] < t_jet[1],
+            "hypervariable ingroup + 2-leaf conserved outgroup pair col 4 must NOT inflate via peeled singleton: got {} (col 1 = {})",
+            t_jet[4],
+            t_jet[1]
+        );
+        assert_eq!(
+            t_jet[5].to_bits(),
+            0.0_f32.to_bits(),
+            "100% unconserved col 5 must be 0.0, got {}",
+            t_jet[5]
+        );
+    }
+
+    #[test]
+    fn viral_clade_activates_at_neff_1_while_sparse_clade_abstains() {
+        let c_len = 50usize;
+        let centroid: Vec<Residue> = (0..c_len).map(|i| Residue::ALL[i % 20]).collect();
+        let base: Vec<u8> = centroid.iter().map(|r| r.as_u8()).collect();
+
+        // 32 distinct ultra-conserved viral homologs at 94-98% ID (1..3 mutations each -> Ekeberg-80% Neff == 1.0)
+        let mut flat = Vec::with_capacity(33 * c_len);
+        flat.extend_from_slice(&base);
+        for i in 0..32usize {
+            let mut row = base.clone();
+            let p1 = 10 + (i % 30);
+            row[p1] = (row[p1] + 1 + u8::try_from(i % 3).expect("fits")) % 20;
+            if i >= 16 {
+                let p2 = 15 + (i % 25);
+                row[p2] = (row[p2] + 2) % 20;
+            }
+            flat.extend_from_slice(&row);
+        }
+        // Ekeberg-80% Neff == 1.0, but 32 >= 16 unique homologs -> GEMME activates cleanly!
+        let res = compute_gemme_epistasis_from_flat_msa(&centroid, &flat, 33, 1.0)
+            .expect("viral clade with 32 unique homologs at Neff=1.0 must activate GEMME");
+        assert!((res.t_jet[0] - 1.0).abs() < 1e-6);
+        assert!(res.dms_delta_e_combined[0][1] < -1.0);
+
+        // Truly sparse clade (10 unique homologs < 16 at Neff=1.0) must still abstain cleanly!
+        let sparse_rows = 11usize;
+        assert!(
+            compute_gemme_epistasis_from_flat_msa(
+                &centroid,
+                &flat[..sparse_rows * c_len],
+                sparse_rows,
+                1.0
+            )
+            .is_none(),
+            "sparse clade (< 16 unique homologs, Neff < 4.0) must abstain"
+        );
+    }
+
+    #[test]
+    fn streaming_stats_matches_flat_msa_bit_identically_under_both_self_copy_policies() {
+        let c_len = 24usize;
+        let centroid: Vec<Residue> = (0..c_len).map(|i| Residue::ALL[i % 20]).collect();
+        let base: Vec<u8> = centroid.iter().map(|r| r.as_u8()).collect();
+
+        let mut flat = Vec::new();
+        flat.extend_from_slice(&base); // row 0: query
+        flat.extend_from_slice(&base); // row 1: genuine duplicate homolog identical to query
+        for i in 0..24usize {
+            let mut row = base.clone();
+            row[2] = (base[2] + 1 + u8::try_from(i % 5).expect("fits")) % 20;
+            row[4 + (i % 10)] = (base[4 + (i % 10)] + 2 + u8::try_from(i % 4).expect("fits")) % 20;
+            flat.extend_from_slice(&row);
+        }
+        let n_rows = flat.len() / c_len;
+
+        for scope in [
+            GemmeDistanceScope::AlignedDomainColumns,
+            GemmeDistanceScope::FullQuery,
+        ] {
+            let direct = compute_gemme_epistasis_from_flat_msa_with_scope(
+                &centroid, &flat, n_rows, 20.0, scope,
+            )
+            .expect("direct gemme");
+
+            // Policy 1: feed all rows including row 0 with SkipAtMostOneExactFullRow
+            let mut stats_skip = prepare_gemme_streaming_stats(
+                &centroid,
+                &flat,
+                n_rows,
+                20.0,
+                scope,
+                GemmeSelfCopyPolicy::SkipAtMostOneExactFullRow,
+            )
+            .expect("streaming skip");
+            for r in 0..n_rows {
+                stats_skip.push_row(&flat[r * c_len..(r + 1) * c_len]);
+            }
+            let res_skip = stats_skip.finish().expect("finish skip");
+
+            // Policy 2: caller skips row 0, feeds rows 1.. (including duplicate row 1!) with AlreadyExcludedByCaller
+            let mut stats_excl = prepare_gemme_streaming_stats(
+                &centroid,
+                &flat,
+                n_rows,
+                20.0,
+                scope,
+                GemmeSelfCopyPolicy::AlreadyExcludedByCaller,
+            )
+            .expect("streaming excl");
+            for r in 1..n_rows {
+                stats_excl.push_row(&flat[r * c_len..(r + 1) * c_len]);
+            }
+            let res_excl = stats_excl.finish().expect("finish excl");
+
+            assert_eq!(direct, res_skip);
+            assert_eq!(direct, res_excl);
+        }
+    }
+
+    #[test]
+    fn gap_breaks_consensus_inside_20_to_98_bin_and_multidomain_fallback_activates() {
+        // Part 1: Gapped clade at ~65% ID breaks root consensus at col 0 (< 1.0) while col 1 == 1.0.
+        let c_len = 24usize;
+        let centroid: Vec<Residue> = (0..c_len).map(|i| Residue::ALL[i % 20]).collect();
+        let base: Vec<u8> = centroid.iter().map(|r| r.as_u8()).collect();
+        let mut flat = Vec::new();
+        flat.extend_from_slice(&base);
+        for i in 0..16usize {
+            let mut row = base.clone();
+            if i < 10 {
+                // Non-gapped clade (~80% ID): shared clade signature at cols 4..6 + per-seq diversity
+                row[4] = (base[4] + 1) % 20;
+                row[5] = (base[5] + 1) % 20;
+                row[6 + (i % 4)] =
+                    (base[6 + (i % 4)] + 1 + u8::try_from(i / 4).expect("fits")) % 20;
+            } else {
+                // Separate gapped clade (~62% ID): distinct clade signature at cols 10..18 + internal gap at col 2
+                row[2] = FLAT_MSA_GAP_BYTE;
+                for k in 10..18 {
+                    row[k] = (base[k] + 5) % 20;
+                }
+                row[18 + (i % 4)] =
+                    (base[18 + (i % 4)] + 1 + u8::try_from(i - 10).expect("fits")) % 20;
+            }
+            flat.extend_from_slice(&row);
+        }
+        let res = compute_gemme_epistasis_from_flat_msa(&centroid, &flat, 17, 12.0)
+            .expect("GEMME activates");
+        assert!(
+            res.t_jet[2] > 0.0 && res.t_jet[2] < 1.0,
+            "internal gapped 65%-ID clade must break root consensus at col 2: got {}",
+            res.t_jet[2]
+        );
+        assert!(
+            (res.t_jet[1] - 1.0).abs() < 1e-6,
+            "universally occupied conserved col 1 must be 1.0, got {}",
+            res.t_jet[1]
+        );
+
+        // Part 2: Multi-domain partial-coverage fallback (< 25% of covered_q_cols, above min_overlap=15)
+        let long_len = 100usize;
+        let long_cent: Vec<Residue> = (0..long_len).map(|i| Residue::ALL[i % 20]).collect();
+        let long_base: Vec<u8> = long_cent.iter().map(|r| r.as_u8()).collect();
+        let mut md_flat = Vec::new();
+        md_flat.extend_from_slice(&long_base);
+        // 5 domain slices × 4 homologs each = 20 homologs, each covering 20/100 = 20% < 25%
+        for dom in 0..5usize {
+            let start = dom * 20;
+            for j in 0..4usize {
+                let mut row = vec![FLAT_MSA_GAP_BYTE; long_len];
+                row[start..start + 20].copy_from_slice(&long_base[start..start + 20]);
+                row[start + 5 + j] =
+                    (long_base[start + 5 + j] + 1 + u8::try_from(j).expect("fits")) % 20;
+                md_flat.extend_from_slice(&row);
+            }
+        }
+        let md_res = compute_gemme_epistasis_from_flat_msa(&long_cent, &md_flat, 21, 12.0).expect(
+            "multi-domain <25% coverage fallback must activate GEMME instead of abstaining",
+        );
+        assert!(
+            md_res.t_jet.iter().any(|&t| t > 0.0),
+            "multi-domain fallback must yield non-zero T_JET"
+        );
     }
 }

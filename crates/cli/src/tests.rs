@@ -247,7 +247,7 @@ fn test_all_cli_subcommands_documented_in_oss_docs() {
             "CLI subcommand '{name}' is missing from both pvault/docs/cli-guide.md and pvault/docs/ingestion.md (INV-DOC-SURFACE-SYNC-5)"
         );
     }
-    assert_eq!(count, 17, "Expected 17 canonical pvault CLI subcommands");
+    assert_eq!(count, 18, "Expected 18 canonical pvault CLI subcommands");
 
     for flag in ["--include-rescue", "--rescue"] {
         let parsed = Cli::try_parse_from([

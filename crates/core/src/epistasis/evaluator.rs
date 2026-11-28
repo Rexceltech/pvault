@@ -1,7 +1,10 @@
 //! Hoisted Cluster Epistasis Evaluation, Construct Batch Ranking, and Windowed In-Silico DMS.
 
 use super::contacts_csr::{EpistasisGatingMode, HoistedColumn3dContacts};
-use super::gemme::{compute_gemme_epistasis_from_bitmasks, compute_gemme_epistasis_from_flat_msa};
+use super::gemme::{
+    GemmeDistanceScope, GemmeEpistasisResult, compute_gemme_epistasis_from_bitmasks,
+    compute_gemme_epistasis_from_flat_msa_with_scope,
+};
 use super::indel_3d::{
     DeletionScoreRequest, Indel3dContext, InsertionScoreRequest,
     score_deletion_run_boltzmann_with_3d, score_insertion_run_boltzmann_with_3d,
@@ -2396,18 +2399,17 @@ impl HoistedClusterEpistasisTable {
         &self.dms_delta_e_epistatic
     }
 
-    /// Atomically upgrades this table to [`EpistaticFitnessModel::GemmeTraceAndMinDist`] using
-    /// a row-major `n_rows × L` flat MSA when `INV-GEMME-DEPTH-GATE-1` preconditions hold;
-    /// otherwise preserves [`EpistaticFitnessModel::IndependentDirichlet`] unchanged.
+    /// Atomically attaches a precomputed [`GemmeEpistasisResult`] (e.g., from bounded `20,000`-row
+    /// [`super::gemme::GemmeStreamingStats`]), upgrading this table to
+    /// [`EpistaticFitnessModel::GemmeTraceAndMinDist`] when column shapes match.
     #[must_use]
-    pub fn with_gemme_from_flat_msa(mut self, flat_msa: &[u8], n_rows: usize) -> Self {
-        if let Some(gemme) = compute_gemme_epistasis_from_flat_msa(
-            &self.centroid_residues,
-            flat_msa,
-            n_rows,
-            self.effective_neff,
-            &self.dms_delta_e,
-        ) {
+    pub fn with_gemme_result(mut self, gemme: GemmeEpistasisResult) -> Self {
+        let c_len = self.centroid_residues.len();
+        if c_len >= 2
+            && gemme.t_jet.len() == c_len
+            && gemme.dms_delta_e_combined.len() == c_len
+            && gemme.dms_delta_e_epistatic.len() == c_len
+        {
             self.fitness_model = EpistaticFitnessModel::GemmeTraceAndMinDist;
             self.dms_delta_e = gemme.dms_delta_e_combined;
             self.dms_delta_e_epistatic = gemme.dms_delta_e_epistatic;
@@ -2416,23 +2418,55 @@ impl HoistedClusterEpistasisTable {
         self
     }
 
-    /// Atomically upgrades this table to [`EpistaticFitnessModel::GemmeTraceAndMinDist`] by
-    /// unpacking its hoisted `col_residue_masks` when `INV-GEMME-DEPTH-GATE-1` preconditions hold.
+    /// Atomically upgrades this table to [`EpistaticFitnessModel::GemmeTraceAndMinDist`] using
+    /// a row-major `n_rows × L` flat MSA under [`GemmeDistanceScope::AlignedDomainColumns`]
+    /// when `INV-GEMME-VIRAL-ACTIVATION-10` preconditions hold; otherwise preserves
+    /// [`EpistaticFitnessModel::IndependentDirichlet`] unchanged.
     #[must_use]
-    pub fn with_gemme_from_bitmasks(mut self) -> Self {
+    pub fn with_gemme_from_flat_msa(self, flat_msa: &[u8], n_rows: usize) -> Self {
+        self.with_gemme_from_flat_msa_with_scope(
+            flat_msa,
+            n_rows,
+            GemmeDistanceScope::AlignedDomainColumns,
+        )
+    }
+
+    /// Atomically upgrades this table to [`EpistaticFitnessModel::GemmeTraceAndMinDist`] using
+    /// a row-major `n_rows × L` flat MSA with an explicit [`GemmeDistanceScope`].
+    #[must_use]
+    pub fn with_gemme_from_flat_msa_with_scope(
+        self,
+        flat_msa: &[u8],
+        n_rows: usize,
+        distance_scope: GemmeDistanceScope,
+    ) -> Self {
+        if let Some(gemme) = compute_gemme_epistasis_from_flat_msa_with_scope(
+            &self.centroid_residues,
+            flat_msa,
+            n_rows,
+            self.effective_neff,
+            distance_scope,
+        ) {
+            self.with_gemme_result(gemme)
+        } else {
+            self
+        }
+    }
+
+    /// Atomically upgrades this table to [`EpistaticFitnessModel::GemmeTraceAndMinDist`] by
+    /// unpacking its hoisted `col_residue_masks` when `INV-GEMME-VIRAL-ACTIVATION-10` holds.
+    #[must_use]
+    pub fn with_gemme_from_bitmasks(self) -> Self {
         if let Some(gemme) = compute_gemme_epistasis_from_bitmasks(
             &self.centroid_residues,
             &self.col_residue_masks,
             usize::from(self.sampled_rows),
             self.effective_neff,
-            &self.dms_delta_e,
         ) {
-            self.fitness_model = EpistaticFitnessModel::GemmeTraceAndMinDist;
-            self.dms_delta_e = gemme.dms_delta_e_combined;
-            self.dms_delta_e_epistatic = gemme.dms_delta_e_epistatic;
-            self.col_t_jet = gemme.t_jet;
+            self.with_gemme_result(gemme)
+        } else {
+            self
         }
-        self
     }
 
     /// Returns the hoisted `GEMME` / `JET` evolutionary trace conservation $T_{\text{JET}}(c) \in [0, 1]$

@@ -401,7 +401,7 @@ fn build_hoisted_epistasis_table_inner<S: VaultStorage>(
         .collect();
 
     let mut col_residue_masks = vec![[SampledRowBitmask::default(); 21]; c_len];
-    let (sampled_rows, col_ins_counts, flat_msa) = populate_sampled_column_bitmasks(
+    let mut pop = populate_sampled_column_bitmasks(
         reader,
         spec.cluster_id,
         &profile,
@@ -415,7 +415,7 @@ fn build_hoisted_epistasis_table_inner<S: VaultStorage>(
             spec.cluster_id,
             spec.clade_profile,
             &col_residue_masks,
-            sampled_rows,
+            pop.sampled_rows,
             spec.max_active_cols,
             spec.top_k,
         )
@@ -423,8 +423,8 @@ fn build_hoisted_epistasis_table_inner<S: VaultStorage>(
 
     let table = HoistedClusterEpistasisTable::from_input(
         pvault_core::epistasis::HoistedEpistasisBuildInput {
-            centroid_residues: profile.residues,
-            sampled_rows: sampled_rows as u16,
+            centroid_residues: profile.residues.clone(),
+            sampled_rows: pop.sampled_rows as u16,
             effective_neff: spec.clade_profile.neff,
             col_residue_masks,
             dms_delta_e,
@@ -434,22 +434,26 @@ fn build_hoisted_epistasis_table_inner<S: VaultStorage>(
             apc_init: spec.apc_init,
         },
     )
-    .with_column_insertion_counts(col_ins_counts);
+    .with_column_insertion_counts(core::mem::take(&mut pop.col_ins_counts));
 
-    let table = if flat_msa.is_empty() || spec.clade_profile.neff < MIN_EPISTASIS_PAIRWISE_NEFF {
-        if flat_msa.is_empty() {
-            table
-        } else {
-            table.with_gemme_from_flat_msa(&flat_msa, sampled_rows)
-        }
+    let table = attach_cluster_gemme(
+        table,
+        reader,
+        spec.cluster_id,
+        &profile,
+        spec.filtered_seqs,
+        &pop,
+    );
+    let table = if pop.flat_msa.is_empty() || spec.clade_profile.neff < MIN_EPISTASIS_PAIRWISE_NEFF
+    {
+        table
     } else {
-        let table = table.with_gemme_from_flat_msa(&flat_msa, sampled_rows);
         match potts_policy {
             pvault_core::epistasis::PottsSolvePolicy::Skip => table,
             pvault_core::epistasis::PottsSolvePolicy::ContactMfDcaOnly => table
                 .with_potts_from_flat_msa(
-                    &flat_msa,
-                    sampled_rows,
+                    &pop.flat_msa,
+                    pop.sampled_rows,
                     spec.top_k,
                     PottsSolverConfig {
                         backend: pvault_core::epistasis::PottsSolverBackend::ForceDualWoodbury,
@@ -459,8 +463,8 @@ fn build_hoisted_epistasis_table_inner<S: VaultStorage>(
                 ),
             pvault_core::epistasis::PottsSolvePolicy::GenerativePlmDca => table
                 .with_potts_from_flat_msa(
-                    &flat_msa,
-                    sampled_rows,
+                    &pop.flat_msa,
+                    pop.sampled_rows,
                     spec.top_k,
                     PottsSolverConfig {
                         column_scope: potts_scope,
@@ -472,34 +476,188 @@ fn build_hoisted_epistasis_table_inner<S: VaultStorage>(
     Ok(table)
 }
 
+/// Cohesive output of single-pass bitmask + `T_JET` pool population in [`populate_sampled_column_bitmasks`].
+#[derive(Default)]
+struct SampledBitmaskPopulation {
+    sampled_rows: usize,
+    col_ins_counts: Vec<ColumnInsertionCounts>,
+    flat_msa: Vec<u8>,
+    total_eligible_members: usize,
+    centroid_included: bool,
+    block_bytes: bytes::Bytes,
+}
+
+/// Attaches canonical GEMME to a single-cluster table, streaming up to [`MAX_GEMME_STREAMING_ROWS`]
+/// (`20,000`) diverse cluster members from zero-copy `mmap` `block_bytes` when eligible members
+/// exceed [`MAX_EPISTASIS_SAMPLED_ROWS`] (`1,024`) while keeping `SampledRowBitmask <= 1,024`
+/// (`INV-GEMME-STREAMING-20K-11`).
+fn attach_cluster_gemme<S: VaultStorage>(
+    table: HoistedClusterEpistasisTable,
+    reader: &VaultReader<S>,
+    cluster_id: ClusterId,
+    profile: &pvault_storage::reader::CentroidProfile,
+    filtered_seqs: Option<&RoaringBitmap>,
+    pop: &SampledBitmaskPopulation,
+) -> HoistedClusterEpistasisTable {
+    if pop.flat_msa.is_empty() {
+        return table;
+    }
+    let c_len = profile.residues.len();
+    if pop.total_eligible_members <= MAX_EPISTASIS_SAMPLED_ROWS {
+        let self_policy = if pop.centroid_included {
+            GemmeSelfCopyPolicy::SkipAtMostOneExactFullRow
+        } else {
+            GemmeSelfCopyPolicy::AlreadyExcludedByCaller
+        };
+        let Some(mut stats) = prepare_gemme_streaming_stats(
+            &profile.residues,
+            &pop.flat_msa,
+            pop.sampled_rows,
+            table.effective_neff,
+            GemmeDistanceScope::AlignedDomainColumns,
+            self_policy,
+        ) else {
+            return table;
+        };
+        for r in 0..pop.sampled_rows {
+            stats.push_row(&pop.flat_msa[r * c_len..(r + 1) * c_len]);
+        }
+        return match stats.finish() {
+            Some(gemme) => table.with_gemme_result(gemme),
+            None => table,
+        };
+    }
+
+    let Some(mut stats) = prepare_gemme_streaming_stats(
+        &profile.residues,
+        &pop.flat_msa,
+        pop.sampled_rows,
+        table.effective_neff,
+        GemmeDistanceScope::AlignedDomainColumns,
+        GemmeSelfCopyPolicy::AlreadyExcludedByCaller,
+    ) else {
+        return table;
+    };
+    stream_cluster_members_into_gemme_stats(
+        reader,
+        cluster_id,
+        profile,
+        filtered_seqs,
+        &pop.block_bytes,
+        pop.total_eligible_members,
+        &mut stats,
+    );
+    match stats.finish() {
+        Some(gemme) => table.with_gemme_result(gemme),
+        None => table,
+    }
+}
+
+/// Exact overflow-free `u64` Bresenham striding predicate selecting `cap` evenly spaced indices
+/// (always including `idx == 0`) from `total` items in $O(1)$ memory (`INV-GEMME-STREAMING-20K-11`).
+#[inline]
+const fn bresenham_selects(idx: usize, total: usize, cap: usize) -> bool {
+    if total <= cap {
+        return true;
+    }
+    if idx == 0 {
+        return true;
+    }
+    let cur = ((idx as u64).saturating_mul(cap as u64)) / (total as u64);
+    let prev = (((idx - 1) as u64).saturating_mul(cap as u64)) / (total as u64);
+    cur > prev
+}
+
+/// Streams up to [`MAX_GEMME_STREAMING_ROWS`] (`20,000`) strided non-centroid members of
+/// `cluster_id` directly from `block_bytes` into `stats` using a single `c_len`-byte buffer.
+fn stream_cluster_members_into_gemme_stats<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    cluster_id: ClusterId,
+    profile: &pvault_storage::reader::CentroidProfile,
+    filtered_seqs: Option<&RoaringBitmap>,
+    block_bytes: &[u8],
+    total_eligible: usize,
+    stats: &mut GemmeStreamingStats,
+) {
+    let view = reader.index_view();
+    let Some(meta) = view.cluster_meta(cluster_id) else {
+        return;
+    };
+    let seq_range = meta.seq_id_range();
+    let tables = &view.header().global_rans_cdfs;
+    let luts = reader.decode_luts();
+    let mut col_bytes_buf = vec![CENTROID_GAP_BYTE; profile.residues.len()];
+
+    let mut decode_and_push = |raw_id: u32| {
+        let Some((entry, role)) =
+            SeqId::new(raw_id).and_then(|sid| view.resolve_cluster_member(cluster_id, &meta, sid))
+        else {
+            return;
+        };
+        if let ClusterMemberRole::DeltaRecord { .. } = role {
+            let ctx = DeltaDecodeContext {
+                tables,
+                luts,
+                centroid: &profile.residues,
+                col_entropy_bins: &profile.entropy_bins,
+                pct_id_to_centroid: entry.pct_id_to_centroid,
+            };
+            if let Some(rec) = role.slice_from_block(block_bytes)
+                && decode_record_to_centroid_columns_with_lut_into(&ctx, rec, &mut col_bytes_buf)
+                    .is_ok()
+            {
+                stats.push_row(&col_bytes_buf);
+            }
+        }
+    };
+
+    if let Some(bm) = filtered_seqs {
+        for (idx, raw_id) in bm.range(seq_range).enumerate() {
+            if bresenham_selects(idx, total_eligible, MAX_GEMME_STREAMING_ROWS) {
+                decode_and_push(raw_id);
+            }
+        }
+    } else {
+        let member_count = seq_range.len();
+        let stream_n = member_count.min(MAX_GEMME_STREAMING_ROWS);
+        for s in 0..stream_n {
+            let off_u64 = ((s as u64).saturating_mul(member_count as u64)) / (stream_n as u64);
+            let off = u32::try_from(off_u64).unwrap_or(0);
+            decode_and_push(seq_range.start.saturating_add(off));
+        }
+    }
+}
+
 /// Samples up to [`MAX_EPISTASIS_SAMPLED_ROWS`] (`1,024`) sequence IDs across `seq_range`
-/// using deterministic even striding `(0..sample_n).map(|s| (s * member_count) / sample_n)`.
+/// using deterministic even striding, returning `(sampled_ids, total_eligible_members)`.
 fn sample_strided_cluster_seq_ids(
     seq_range: core::ops::Range<u32>,
     filtered_seqs: Option<&RoaringBitmap>,
-) -> Vec<u32> {
+) -> (Vec<u32>, usize) {
     if let Some(bm) = filtered_seqs {
         let all: Vec<u32> = bm.range(seq_range).collect();
         let member_count = all.len();
         if member_count <= MAX_EPISTASIS_SAMPLED_ROWS {
-            return all;
+            return (all, member_count);
         }
         let sample_n = MAX_EPISTASIS_SAMPLED_ROWS;
-        (0..sample_n)
+        let ids = (0..sample_n)
             .map(|s| all[(s * member_count) / sample_n])
-            .collect()
+            .collect();
+        (ids, member_count)
     } else {
         let member_count = seq_range.len();
         if member_count <= MAX_EPISTASIS_SAMPLED_ROWS {
-            return seq_range.collect();
+            return (seq_range.collect(), member_count);
         }
         let sample_n = MAX_EPISTASIS_SAMPLED_ROWS;
-        (0..sample_n)
+        let ids = (0..sample_n)
             .map(|s| {
                 let offset = u32::try_from((s * member_count) / sample_n).unwrap_or(0);
                 seq_range.start + offset
             })
-            .collect()
+            .collect();
+        (ids, member_count)
     }
 }
 
@@ -698,23 +856,23 @@ fn populate_sampled_column_bitmasks<S: VaultStorage>(
     filtered_seqs: Option<&RoaringBitmap>,
     effective_neff: f32,
     col_residue_masks: &mut [[SampledRowBitmask; 21]],
-) -> (usize, Vec<ColumnInsertionCounts>, Vec<u8>) {
+) -> SampledBitmaskPopulation {
     let c_len = profile.residues.len();
     let mut sampled_rows = 0usize;
     if c_len == 0 {
-        return (0, Vec::new(), Vec::new());
+        return SampledBitmaskPopulation::default();
     }
     let Some(meta) = reader.cluster_meta(cluster_id) else {
-        return (0, Vec::new(), Vec::new());
+        return SampledBitmaskPopulation::default();
     };
     if meta.member_count <= 1 {
-        return (0, Vec::new(), Vec::new());
+        return SampledBitmaskPopulation::default();
     }
     let Some(extent) = meta.delta_extent() else {
-        return (0, Vec::new(), Vec::new());
+        return SampledBitmaskPopulation::default();
     };
     let Ok(block_bytes) = reader.storage().fetch_extent(extent) else {
-        return (0, Vec::new(), Vec::new());
+        return SampledBitmaskPopulation::default();
     };
 
     let view = reader.index_view();
@@ -724,10 +882,12 @@ fn populate_sampled_column_bitmasks<S: VaultStorage>(
     let mut col_ins_counts = vec![ColumnInsertionCounts::default(); c_len];
     let mut pending_ins: Vec<(usize, u32)> = Vec::new();
     let mut committed_ins: Vec<(usize, u32)> = Vec::new();
-    let sampled_ids = sample_strided_cluster_seq_ids(meta.seq_id_range(), filtered_seqs);
+    let (sampled_ids, total_eligible_members) =
+        sample_strided_cluster_seq_ids(meta.seq_id_range(), filtered_seqs);
     let capture_flat_msa = c_len >= 2
         && effective_neff.is_finite()
-        && effective_neff >= MIN_GEMME_EFFECTIVE_NEFF
+        && (effective_neff >= MIN_GEMME_EFFECTIVE_NEFF
+            || sampled_ids.len() >= MIN_GEMME_UNIQUE_HOMOLOGS_OVERRIDE)
         && sampled_ids.len() >= MIN_GEMME_SAMPLED_ROWS;
     let mut flat_msa = if capture_flat_msa {
         Vec::with_capacity(sampled_ids.len().min(MAX_EPISTASIS_SAMPLED_ROWS) * c_len)
@@ -735,6 +895,7 @@ fn populate_sampled_column_bitmasks<S: VaultStorage>(
         Vec::new()
     };
     let centroid_bytes = pvault_core::simd::residue_slice_as_u8(&profile.residues);
+    let mut centroid_included = false;
 
     for raw_id in sampled_ids {
         if sampled_rows >= MAX_EPISTASIS_SAMPLED_ROWS {
@@ -749,6 +910,7 @@ fn populate_sampled_column_bitmasks<S: VaultStorage>(
         match role {
             ClusterMemberRole::Centroid => {
                 record_sampled_row_bytes(centroid_bytes, sampled_rows, col_residue_masks, flat_opt);
+                centroid_included = true;
                 sampled_rows += 1;
             }
             ClusterMemberRole::DeltaRecord { .. } => {
@@ -785,7 +947,14 @@ fn populate_sampled_column_bitmasks<S: VaultStorage>(
             }
         }
     }
-    (sampled_rows, col_ins_counts, flat_msa)
+    SampledBitmaskPopulation {
+        sampled_rows,
+        col_ins_counts,
+        flat_msa,
+        total_eligible_members,
+        centroid_included,
+        block_bytes,
+    }
 }
 
 struct SinglePassEpistasisCtx<'a> {
@@ -1656,7 +1825,7 @@ mod tests {
             .cluster_meta(cid)
             .ok_or_else(|| anyhow::anyhow!("missing meta"))?;
         let profile = reader.unpack_centroid_profile(cid)?;
-        let sampled_ids = sample_strided_cluster_seq_ids(meta.seq_id_range(), filter);
+        let (sampled_ids, _) = sample_strided_cluster_seq_ids(meta.seq_id_range(), filter);
         let block_bytes = if meta.member_count > 1 {
             reader
                 .storage()
@@ -1830,6 +1999,106 @@ mod tests {
         assert!(
             recomputed_top2.contains(&(0, 5)) && recomputed_top2.contains(&(5, 10)),
             "recompute_epistasis_report must preserve Potts top-2 direct contacts, got {recomputed_top2:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_viral_single_cluster_activates_gemme_and_deep_cluster_streams_over_1024()
+    -> anyhow::Result<()> {
+        // 1. Ultra-conserved viral single cluster (32 distinct homologs at ~94% ID -> Ekeberg Neff == 1.0)
+        let mut sto_viral =
+            String::from("# STOCKHOLM 1.0\n#=GF ID ViralCluster\n#=GF AC PF90301.1\n");
+        let base = *b"ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIKL";
+        let alphabet = *b"ACDEFGHIKLMNPQRSTVWY";
+        let _ = writeln!(sto_viral, "WT {}", std::str::from_utf8(&base)?);
+        for i in 0..32usize {
+            let mut row = base;
+            row[10 + (i % 30)] = alphabet[(i + 3) % 20];
+            if i >= 16 {
+                row[15 + (i % 25)] = alphabet[(i + 7) % 20];
+            }
+            let _ = writeln!(sto_viral, "V{i:03} {}", std::str::from_utf8(&row)?);
+        }
+        sto_viral.push_str("//\n");
+
+        let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(sto_viral.as_bytes()), |c| writer.add_cluster(c))?;
+        let tmp = tempfile::tempdir()?;
+        let viral_path = tmp.path().join("viral.pvault");
+        writer.finish(&viral_path)?;
+        let reader = VaultReader::open(LocalMmapStorage::open(&viral_path)?)?;
+        let cid = ClusterId::new(0).ok_or_else(|| anyhow::anyhow!("cid0"))?;
+        let clade = reader.compute_filtered_column_profile(cid, None)?;
+        assert!(
+            clade.neff < MIN_GEMME_EFFECTIVE_NEFF,
+            "viral clade must have Ekeberg Neff < 4.0, got {}",
+            clade.neff
+        );
+        let hoisted = reader.build_hoisted_epistasis_table(cid, &clade, None, None)?;
+        assert_eq!(
+            hoisted.fitness_model(),
+            EpistaticFitnessModel::GemmeTraceAndMinDist,
+            "viral single cluster with >= 16 unique homologs must activate GEMME"
+        );
+
+        // 2. Deep single cluster (1,200 members > MAX_EPISTASIS_SAMPLED_ROWS = 1,024):
+        //    bitmasks stay capped at 1,024 while GemmeStreamingStats sees all 1,200 members!
+        let mut sto_deep =
+            String::from("# STOCKHOLM 1.0\n#=GF ID DeepCluster\n#=GF AC PF90302.1\n");
+        let deep_base = *b"ACDEFGHIKLMNPQRSTVWY";
+        let _ = writeln!(sto_deep, "WT {}", std::str::from_utf8(&deep_base)?);
+        for i in 1..1200usize {
+            let mut row = deep_base;
+            if i == 6 || i == 13 || i == 20 {
+                // Close single-mutant homologs placed at indices skipped by 1024-row striding
+                // (s * 1200 / 1024 jumps 5->7, 12->14, 19->21).
+                row[1] = b'W';
+            } else {
+                // Span 2..=8 mutations across diverse columns so d_max >> T_JET(1)^2.
+                let n_mut = 2 + (i % 7);
+                for m in 0..n_mut {
+                    let pos = 3 + ((i + m * 3) % 17);
+                    row[pos] = alphabet[(i * 7 + m * 5) % 20];
+                }
+            }
+            let _ = writeln!(sto_deep, "D{i:04} {}", std::str::from_utf8(&row)?);
+        }
+        sto_deep.push_str("//\n");
+        let mut w_deep = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(sto_deep.as_bytes()), |c| w_deep.add_cluster(c))?;
+        let deep_path = tmp.path().join("deep.pvault");
+        w_deep.finish(&deep_path)?;
+        let deep_reader = VaultReader::open(LocalMmapStorage::open(&deep_path)?)?;
+        let deep_clade = deep_reader.compute_filtered_column_profile(cid, None)?;
+        let deep_table = deep_reader.build_hoisted_epistasis_table_with_potts_policy(
+            HoistedTableBuildSpec {
+                cluster_id: cid,
+                clade_profile: &deep_clade,
+                filtered_seqs: None,
+                epistasis_report: None,
+                max_active_cols: 32,
+                top_k: 16,
+                apc_init: ApcMiInitMode::ComputeIfDeep,
+            },
+            PottsColumnScope::FullOccupancyFiltered,
+            PottsSolvePolicy::Skip,
+        )?;
+        assert_eq!(
+            usize::from(deep_table.sampled_rows),
+            MAX_EPISTASIS_SAMPLED_ROWS
+        );
+        assert_eq!(
+            deep_table.fitness_model(),
+            EpistaticFitnessModel::GemmeTraceAndMinDist
+        );
+        assert!(deep_table.potts_model().is_none());
+        // Mutation W at col 1 (only in rows 1101..=1103) must beat unobserved P at col 1
+        let epi_w = deep_table.dms_delta_e_epistatic()[1][Residue::W.as_usize()];
+        let epi_p = deep_table.dms_delta_e_epistatic()[1][Residue::P.as_usize()];
+        assert!(
+            epi_w > epi_p,
+            "20k streaming must observe rare W ({epi_w}) strictly above unobserved P ({epi_p})"
         );
         Ok(())
     }

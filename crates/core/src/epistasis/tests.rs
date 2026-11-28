@@ -2338,19 +2338,19 @@ fn build_hierarchical_gemme_msa() -> (Vec<Residue>, Vec<u8>, usize) {
 #[test]
 fn test_gemme_tjet_monotonicity_gapped_sibling_and_wt_identity() {
     let (centroid, flat, n_rows) = build_hierarchical_gemme_msa();
-    let base_dms = synthetic_dirichlet_for_flat_msa(&centroid, &flat, n_rows, 24.0);
-    let res = compute_gemme_epistasis_from_flat_msa(&centroid, &flat, n_rows, 24.0, &base_dms)
+    let res = compute_gemme_epistasis_from_flat_msa(&centroid, &flat, n_rows, 24.0)
         .expect("GEMME should activate on deep multi-clade MSA");
 
-    // 100%-conserved col 0 retains exact T_JET == 1.0 even with 100%-gapped distant partial-length clade
+    // Clade 4 in `build_hierarchical_gemme_msa` is ~13% ID (< 20% Engelen floor), so canonical
+    // 20-98% stratification builds trees from Clades 1-3 where col 0 is 100% conserved (`1.0`).
     assert!(
         (res.t_jet[0] - 1.0).abs() < 1e-6,
-        "100%-conserved covered col 0 must yield exact T_JET == 1.0 despite gapped sibling clade, got {}",
+        "100%-conserved col 0 over 20-98% clades must yield T_JET == 1.0, got {}",
         res.t_jet[0]
     );
     assert!(
-        res.t_jet[0] > res.t_jet[1] && res.t_jet[1] > res.t_jet[2] && res.t_jet[2] > 0.0,
-        "Expected strict T_JET monotonicity col0 ({}) > col1 ({}) > col2 ({}) > 0",
+        res.t_jet[0] > res.t_jet[1] && res.t_jet[1] > res.t_jet[2] && res.t_jet[2] >= 0.0,
+        "Expected T_JET ordering col0 ({}) > col1 ({}) > col2 ({}) >= 0",
         res.t_jet[0],
         res.t_jet[1],
         res.t_jet[2]
@@ -2375,8 +2375,7 @@ fn test_gemme_tjet_monotonicity_gapped_sibling_and_wt_identity() {
 fn test_gemme_exact_permutation_invariance_and_canonical_norm() {
     let (centroid, flat, n_rows) = build_hierarchical_gemme_msa();
     let c_len = centroid.len();
-    let base_dms = synthetic_dirichlet_for_flat_msa(&centroid, &flat, n_rows, 24.0);
-    let baseline = compute_gemme_epistasis_from_flat_msa(&centroid, &flat, n_rows, 24.0, &base_dms)
+    let baseline = compute_gemme_epistasis_from_flat_msa(&centroid, &flat, n_rows, 24.0)
         .expect("baseline GEMME");
 
     // Reversed row order
@@ -2384,9 +2383,8 @@ fn test_gemme_exact_permutation_invariance_and_canonical_norm() {
     for r in (0..n_rows).rev() {
         rev_flat.extend_from_slice(&flat[r * c_len..(r + 1) * c_len]);
     }
-    let rev_res =
-        compute_gemme_epistasis_from_flat_msa(&centroid, &rev_flat, n_rows, 24.0, &base_dms)
-            .expect("reversed GEMME");
+    let rev_res = compute_gemme_epistasis_from_flat_msa(&centroid, &rev_flat, n_rows, 24.0)
+        .expect("reversed GEMME");
 
     // Deterministic stride permutation + non-canonical gap codes (0xFF, X=25, U=23, Z=21)
     let mut perm_flat = Vec::with_capacity(flat.len());
@@ -2406,9 +2404,8 @@ fn test_gemme_exact_permutation_invariance_and_canonical_norm() {
             }
         }
     }
-    let perm_res =
-        compute_gemme_epistasis_from_flat_msa(&centroid, &perm_flat, n_rows, 24.0, &base_dms)
-            .expect("permuted GEMME");
+    let perm_res = compute_gemme_epistasis_from_flat_msa(&centroid, &perm_flat, n_rows, 24.0)
+        .expect("permuted GEMME");
 
     for other in [&rev_res, &perm_res] {
         for c in 0..c_len {
@@ -2472,8 +2469,7 @@ fn test_gemme_global_epistatic_distance_and_overhang_abstention() {
         flat.extend_from_slice(&row);
     }
     let n_rows = flat.len() / c_len;
-    let base_dms = synthetic_dirichlet_for_flat_msa(&centroid, &flat, n_rows, 18.0);
-    let res = compute_gemme_epistasis_from_flat_msa(&centroid, &flat, n_rows, 18.0, &base_dms)
+    let res = compute_gemme_epistasis_from_flat_msa(&centroid, &flat, n_rows, 18.0)
         .expect("GEMME active");
 
     // Zero-homolog overhang column 21 abstains cleanly with 0.0 across all arrays
@@ -2490,25 +2486,18 @@ fn test_gemme_global_epistatic_distance_and_overhang_abstention() {
         "Distant-background substitution (epi={epi_distant}) must be strictly more penalized than close-background substitution at identical frequency (epi={epi_close})"
     );
 
-    // 2nd-minimum outlier guard (Laine et al. 2019): injecting a single close outlier bearing Val
-    // at col 1 (separated from the 4 distant Val homologs by > 0.05) must NOT erase col 1's
-    // epistatic penalty relative to col 0's well-supported close Val cluster.
+    // 2nd-minimum outlier guard (Laine et al. 2019 + PR 4B length-homogeneous tau = 0.05 * S_total):
+    // injecting a single close outlier bearing Val at col 1 must NOT erase col 1's epistatic penalty
+    // relative to col 0's well-supported close Val cluster.
     let mut flat_with_outlier = flat.clone();
     let mut outlier_row = q_bytes;
     outlier_row[c_len - 1] = FLAT_MSA_GAP_BYTE;
     outlier_row[1] = val_b;
     flat_with_outlier.extend_from_slice(&outlier_row);
     let n_rows_out = flat_with_outlier.len() / c_len;
-    let base_dms_out =
-        synthetic_dirichlet_for_flat_msa(&centroid, &flat_with_outlier, n_rows_out, 18.0);
-    let res_out = compute_gemme_epistasis_from_flat_msa(
-        &centroid,
-        &flat_with_outlier,
-        n_rows_out,
-        18.0,
-        &base_dms_out,
-    )
-    .expect("GEMME with outlier");
+    let res_out =
+        compute_gemme_epistasis_from_flat_msa(&centroid, &flat_with_outlier, n_rows_out, 18.0)
+            .expect("GEMME with outlier");
     assert!(
         res_out.dms_delta_e_epistatic[1][Residue::V.as_usize()]
             < res_out.dms_delta_e_epistatic[0][Residue::V.as_usize()],
@@ -2523,14 +2512,8 @@ fn test_gemme_global_epistatic_distance_and_overhang_abstention() {
     for r in 0..n_rows {
         flat_trim.extend_from_slice(&flat[r * c_len..r * c_len + c_len - 1]);
     }
-    let res_trim = compute_gemme_epistasis_from_flat_msa(
-        centroid_trim,
-        &flat_trim,
-        n_rows,
-        18.0,
-        &base_dms[..c_len - 1],
-    )
-    .expect("trimmed GEMME");
+    let res_trim = compute_gemme_epistasis_from_flat_msa(centroid_trim, &flat_trim, n_rows, 18.0)
+        .expect("trimmed GEMME");
     for c in 0..(c_len - 1) {
         assert_eq!(res.t_jet[c].to_bits(), res_trim.t_jet[c].to_bits());
         for a in 0..20 {
@@ -2582,37 +2565,24 @@ fn build_hierarchical_gemme_table() -> (Vec<Residue>, Vec<u8>, usize, HoistedClu
 fn test_gemme_fallback_guards_and_wt_parity() {
     let (centroid, flat, n_rows, table) = build_hierarchical_gemme_table();
     let c_len = centroid.len();
-    let base_dms = synthetic_dirichlet_for_flat_msa(&centroid, &flat, n_rows, 24.0);
 
     // 1. Depth, length, shape, and all-gap fallbacks abstain cleanly without NaN
-    assert!(compute_gemme_epistasis_from_flat_msa(&centroid, &flat, 4, 24.0, &base_dms).is_none());
+    assert!(compute_gemme_epistasis_from_flat_msa(&centroid, &flat, 4, 24.0).is_none());
+    // Low Neff (3.9) with < 16 unique homologs abstains cleanly (`INV-GEMME-VIRAL-ACTIVATION-10`),
+    // while >= 16 unique homologs activates even when Ekeberg-80% Neff < 4.0.
     assert!(
-        compute_gemme_epistasis_from_flat_msa(&centroid, &flat, n_rows, 3.9, &base_dms).is_none()
+        compute_gemme_epistasis_from_flat_msa(&centroid, &flat[..10 * c_len], 10, 3.9).is_none()
     );
+    assert!(compute_gemme_epistasis_from_flat_msa(&centroid, &flat, n_rows, 3.9).is_some());
     assert!(
-        compute_gemme_epistasis_from_flat_msa(
-            &centroid,
-            &flat[..flat.len() - 1],
-            n_rows,
-            24.0,
-            &base_dms
-        )
-        .is_none()
-    );
-    let all_gap = vec![FLAT_MSA_GAP_BYTE; n_rows * c_len];
-    assert!(
-        compute_gemme_epistasis_from_flat_msa(&centroid, &all_gap, n_rows, 24.0, &base_dms)
+        compute_gemme_epistasis_from_flat_msa(&centroid, &flat[..flat.len() - 1], n_rows, 24.0)
             .is_none()
     );
+    let all_gap = vec![FLAT_MSA_GAP_BYTE; n_rows * c_len];
+    assert!(compute_gemme_epistasis_from_flat_msa(&centroid, &all_gap, n_rows, 24.0).is_none());
     assert!(
-        compute_gemme_epistasis_from_flat_msa(
-            &centroid[..1],
-            &flat[..n_rows],
-            n_rows,
-            24.0,
-            &base_dms[..1]
-        )
-        .is_none()
+        compute_gemme_epistasis_from_flat_msa(&centroid[..1], &flat[..n_rows], n_rows, 24.0)
+            .is_none()
     );
 
     // 2. Exact WT identity => 0.0 / NearlyNeutral
@@ -3288,14 +3258,12 @@ fn test_gemme_multidomain_aligned_domain_scope_recovers_partial_domain_homologs(
         flat.extend_from_slice(&row);
     }
     let n_rows = flat.len() / c_len;
-    let base_dms = synthetic_dirichlet_for_flat_msa(&centroid, &flat, n_rows, 30.0);
 
     let res_aligned = compute_gemme_epistasis_from_flat_msa_with_scope(
         &centroid,
         &flat,
         n_rows,
         30.0,
-        &base_dms,
         GemmeDistanceScope::AlignedDomainColumns,
     )
     .expect("aligned GEMME");
@@ -3304,7 +3272,6 @@ fn test_gemme_multidomain_aligned_domain_scope_recovers_partial_domain_homologs(
         &flat,
         n_rows,
         30.0,
-        &base_dms,
         GemmeDistanceScope::FullQuery,
     )
     .expect("full-query GEMME");
@@ -4565,13 +4532,13 @@ fn rm155_epistatic_neff_shrinkage_and_gemme_depth_scaling() {
     assert!(w10 > 0.0 && w10 < w200 && w200 < w1000 && w1000 < 1.0);
     assert!((w200 - 0.5).abs() < 1e-6);
 
-    let (centroid, flat, base_dms) = build_rm155_synthetic_msa(8, 80);
-    let g_shallow = compute_gemme_epistasis_from_flat_msa(&centroid, &flat, 80, 10.0, &base_dms)
-        .expect("shallow gemme");
-    let g_med = compute_gemme_epistasis_from_flat_msa(&centroid, &flat, 80, 100.0, &base_dms)
-        .expect("medium gemme");
-    let g_deep = compute_gemme_epistasis_from_flat_msa(&centroid, &flat, 80, 1000.0, &base_dms)
-        .expect("deep gemme");
+    // Canonical Laine (2019) Eq. 8 GEMME retires double-shrinkage in `effective_neff`,
+    // yielding identical bit-scale epistatic scores once activated (`INV-GEMME-CANONICAL-EQ2-8-9`).
+    let (centroid, flat, _base_dms) = build_rm155_synthetic_msa(8, 80);
+    let g_shallow =
+        compute_gemme_epistasis_from_flat_msa(&centroid, &flat, 80, 10.0).expect("shallow gemme");
+    let g_deep =
+        compute_gemme_epistasis_from_flat_msa(&centroid, &flat, 80, 1000.0).expect("deep gemme");
     let epi_l1 = |g: &GemmeEpistasisResult| -> f32 {
         g.dms_delta_e_epistatic
             .iter()
@@ -4580,8 +4547,7 @@ fn rm155_epistatic_neff_shrinkage_and_gemme_depth_scaling() {
             .sum()
     };
     assert!(epi_l1(&g_shallow) > 0.0);
-    assert!(epi_l1(&g_shallow) < epi_l1(&g_med));
-    assert!(epi_l1(&g_med) < epi_l1(&g_deep));
+    assert_eq!(g_shallow, g_deep);
 }
 
 #[test]
@@ -5658,19 +5624,23 @@ fn crit06_gemme_preserves_positive_tail_consensus_reversion_rank_resolution() {
     assert!(base_dms[0][Residue::A.as_usize()] > 0.5);
     assert!(base_dms[0][Residue::V.as_usize()] > 0.0);
 
-    let res = compute_gemme_epistasis_from_flat_msa(&centroid, &flat, n_rows, 200.0, &base_dms)
+    let res = compute_gemme_epistasis_from_flat_msa(&centroid, &flat, n_rows, 200.0)
         .expect("GEMME activates");
 
     let epi_a = res.dms_delta_e_epistatic[0][Residue::A.as_usize()];
     let epi_v = res.dms_delta_e_epistatic[0][Residue::V.as_usize()];
     let epi_p = res.dms_delta_e_epistatic[0][Residue::P.as_usize()];
+    let comb_a = res.dms_delta_e_combined[0][Residue::A.as_usize()];
+    // Under canonical Laine (2019) Eqs. 2-8 (`INV-GEMME-CANONICAL-EQ2-8-9`), `PE_Epi` is a
+    // non-positive evolutionary-distance penalty while `PE_Ind` carries positive consensus-reversion
+    // log-odds, yielding strictly positive combined score for W->A and strict monotonicity A > V > P.
     assert!(
-        epi_a > 0.0,
-        "Positive-tail consensus reversion W->A must retain strictly positive GEMME epistatic score (not clamped to 0.0), got {epi_a}"
+        comb_a > 0.0,
+        "Consensus reversion W->A must yield strictly positive combined GEMME score, got {comb_a}"
     );
     assert!(
-        epi_a > epi_v && epi_v > epi_p,
-        "Signed GEMME epistatic scores must strictly preserve rank monotonicity across positive & negative tails: A={epi_a} > V={epi_v} > P={epi_p}"
+        epi_a <= 0.0 && epi_a > epi_v && epi_v > epi_p,
+        "Canonical GEMME epistatic scores must remain non-positive and preserve rank monotonicity: A={epi_a} > V={epi_v} > P={epi_p}"
     );
     // WT zero-point must remain strictly 0.0
     assert_eq!(
