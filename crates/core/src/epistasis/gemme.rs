@@ -313,8 +313,9 @@ impl GemmeStreamingStats {
             return None;
         }
 
+        let q_non_gap = q_norm.iter().filter(|&&b| b < FLAT_MSA_GAP_BYTE).count();
         let n_active = active_cols.len();
-        let min_overlap = (n_active / 4).clamp(1, 15);
+        let min_overlap = (q_non_gap / 4).clamp(1, 15);
         let min_aligned_non_gap = match distance_scope {
             GemmeDistanceScope::AlignedDomainColumns => (n_active / 5)
                 .clamp(15, 30)
@@ -2039,5 +2040,61 @@ mod tests {
             md_res.t_jet.iter().any(|&t| t > 0.0),
             "multi-domain fallback must yield non-zero T_JET"
         );
+    }
+
+    #[test]
+    fn streaming_parity_with_uncovered_overhangs_and_short_partial_rows() {
+        // Query length = 80 (`q_non_gap = 80 -> min_overlap = 15`), but only 20 columns [20..40)
+        // are covered by homologs (`n_active = 20`, where `n_active / 4 = 5 != 15`).
+        // Inject short partial rows covering only 10 residues (`5 <= 10 < 15`) and verify exact
+        // `0.0 ULP` bit-for-bit parity between direct flat-MSA and streaming `push_row`.
+        let c_len = 80usize;
+        let centroid: Vec<Residue> = (0..c_len).map(|i| Residue::ALL[i % 20]).collect();
+        let base: Vec<u8> = centroid.iter().map(|r| r.as_u8()).collect();
+
+        let mut flat = Vec::new();
+        flat.extend_from_slice(&base); // row 0: query
+        for i in 0..20usize {
+            let mut row = vec![FLAT_MSA_GAP_BYTE; c_len];
+            row[20..40].copy_from_slice(&base[20..40]);
+            let mut_col = 22 + (i % 16);
+            row[mut_col] = (base[mut_col] + 1 + u8::try_from(i % 4).expect("fits")) % 20;
+            flat.extend_from_slice(&row);
+        }
+        // Short partial fragments (`row_non_gap = 10 < min_overlap = 15`) carrying distinct residues
+        for i in 0..6usize {
+            let mut frag = vec![FLAT_MSA_GAP_BYTE; c_len];
+            frag[20..30].copy_from_slice(&base[20..30]);
+            frag[21] = (base[21] + 9 + u8::try_from(i % 3).expect("fits")) % 20;
+            flat.extend_from_slice(&frag);
+        }
+        let n_rows = flat.len() / c_len;
+
+        for scope in [
+            GemmeDistanceScope::AlignedDomainColumns,
+            GemmeDistanceScope::FullQuery,
+        ] {
+            let direct = compute_gemme_epistasis_from_flat_msa_with_scope(
+                &centroid, &flat, n_rows, 20.0, scope,
+            )
+            .expect("direct gemme");
+            let mut stats = prepare_gemme_streaming_stats(
+                &centroid,
+                &flat,
+                n_rows,
+                20.0,
+                scope,
+                GemmeSelfCopyPolicy::SkipAtMostOneExactFullRow,
+            )
+            .expect("streaming stats");
+            for r in 0..n_rows {
+                stats.push_row(&flat[r * c_len..(r + 1) * c_len]);
+            }
+            let streamed = stats.finish().expect("finish streamed");
+            assert_eq!(
+                direct, streamed,
+                "streaming must match direct flat-MSA bit-identically on uncovered overhang MSA ({scope:?})"
+            );
+        }
     }
 }
