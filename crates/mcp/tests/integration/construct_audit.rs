@@ -1072,8 +1072,10 @@ fn test_wave2_pr6_mcp_dna_summary_drilldown_uses_actual_chain_id_for_mixed_multi
     let ubq = "MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG";
     let (mut server, _seq0) = build_wave4_mcp_server(tmp.path(), ubq)?;
 
-    // Chain 1 is protein-only; Chain 2 is a large coding DNA chain (> 16 KiB) with emit_dna=false
-    // so dna.chains contains ONLY chain_id=2!
+    // Chain 1 is a short valid CDS; Chain 2 is a large coding DNA chain (> 16 KiB) with
+    // dna_input_mode="longest_orf" and emit_dna=false. Querying `?chain_id=2` verifies
+    // drilldown_uris target actual chain_id=2 (never hardcoding chain_id=1) and emit section="dna".
+    let short_cds = "ATGCAGATCTTCGTGAAGACCCTGACCGGCTAA";
     let long_protein = ubq.repeat(75); // 5,700 aa -> 17,103 bp CDS (forces summary spill)
     let long_res: Vec<Residue> = long_protein
         .bytes()
@@ -1092,7 +1094,7 @@ fn test_wave2_pr6_mcp_dna_summary_drilldown_uses_actual_chain_id_for_mixed_multi
     .optimized_dna
     .expect("long dna");
 
-    let mixed_fasta = format!(">Chain1_Protein\n{ubq}\n>Chain2_CodingDna\n{long_dna}");
+    let mixed_fasta = format!(">Chain1_ShortCds\n{short_cds}\n>Chain2_CodingDna\n{long_dna}");
     let call_raw = server.handle_jsonrpc(JsonRpcRequest {
         jsonrpc: "2.0".to_owned(),
         id: json!(705),
@@ -1124,7 +1126,7 @@ fn test_wave2_pr6_mcp_dna_summary_drilldown_uses_actual_chain_id_for_mixed_multi
         .as_str()
         .expect("mixed DNA audit registers report_handle");
 
-    let sum_uri = format!("pvault://audit/@{handle}/dna?format=json&section=summary");
+    let sum_uri = format!("pvault://audit/@{handle}/dna?format=json&section=dna&chain_id=2");
     let sum_raw = server.handle_jsonrpc(JsonRpcRequest {
         jsonrpc: "2.0".to_owned(),
         id: json!(706),
@@ -1137,17 +1139,18 @@ fn test_wave2_pr6_mcp_dna_summary_drilldown_uses_actual_chain_id_for_mixed_multi
         .as_str()
         .expect("summary text");
     let sum_json: Value = serde_json::from_str(sum_text)?;
+    assert_eq!(sum_json["section"], json!("dna"));
     let uris = sum_json["drilldown_uris"]
         .as_array()
         .expect("spilled summary must include drilldown_uris");
     let seq_uri = uris[0].as_str().expect("seq drilldown uri");
     assert!(
         seq_uri.contains("chain_id=2"),
-        "Mixed multimer summary drilldown_uris must target chain_id=2 (actual DNA chain), got: {uris:?}"
+        "DNA summary drilldown_uris must target chain_id=2, got: {uris:?}"
     );
     assert!(
         !seq_uri.contains("chain_id=1"),
-        "Must not emit broken chain_id=1 URI for protein-only chain 1: {uris:?}"
+        "Must not hardcode chain_id=1 URI when chain_id=2 was requested: {uris:?}"
     );
 
     // Following the emitted drilldown URI must succeed!

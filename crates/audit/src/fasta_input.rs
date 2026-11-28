@@ -737,7 +737,8 @@ pub fn parse_audit_chains_tolerant_with_dna(
             break;
         }
         let next_chain_id = u32::try_from(chains.len() + 1).unwrap_or(1);
-        let dna_translated = try_translate_raw_record_as_dna(
+        let dna_outcome = try_translate_raw_record_as_dna(
+            idx,
             next_chain_id,
             &record,
             dna_mode,
@@ -745,14 +746,18 @@ pub fn parse_audit_chains_tolerant_with_dna(
             &mut remaining_dna_bp,
             &mut issues,
         );
-        let Some(mut residues) = (if let Some((tr_residues, tr_meta)) = dna_translated {
-            dna_translations.push(ChainDnaTranslationRecord {
-                chain_id: next_chain_id,
-                metadata: tr_meta,
-            });
-            Some(tr_residues)
-        } else {
-            parse_single_audit_chain_record(idx, next_chain_id, &record, &mut issues)
+        let Some(mut residues) = (match dna_outcome {
+            DnaIntakeOutcome::Translated(tr) => {
+                dna_translations.push(ChainDnaTranslationRecord {
+                    chain_id: next_chain_id,
+                    metadata: tr.metadata,
+                });
+                Some(tr.residues)
+            }
+            DnaIntakeOutcome::RejectedFailClosed => None,
+            DnaIntakeOutcome::ProteinModeOff => {
+                parse_single_audit_chain_record(idx, next_chain_id, &record, &mut issues)
+            }
         }) else {
             continue;
         };
@@ -779,62 +784,208 @@ pub fn parse_audit_chains_tolerant_with_dna(
     }
 }
 
+/// Closed pre-residue DNA intake outcome (`INV-DNA-PRE-RESIDUE-STAGE-3`, `INV-DNA-FAIL-CLOSED-1`).
+///
+/// Guarantees zero implicit fallback to protein parsing when explicit `dna_input_mode`
+/// (`LongestOrf` or `Frame1`) receives unambiguous protein amino-acid letters, low-entropy
+/// nucleotide repeats, or non-coding DNA with zero valid ORFs.
+enum DnaIntakeOutcome {
+    /// `dna_input_mode == DnaInputMode::Off`: delegate to standard protein FASTA intake.
+    ProteinModeOff,
+    /// Valid DNA translated into protein residues and structured translation metadata.
+    Translated(pvault_core::dna::TranslatedDnaOrf),
+    /// Explicit DNA mode rejected invalid input with a complex-scoped (`chain_id: None`)
+    /// `INVALID_SEQUENCE_INPUT` diagnostic; caller MUST skip this record without falling back.
+    RejectedFailClosed,
+}
+
+/// Minimum cleaned nucleotide length (`15 bp` = 5 codons) above which 1- or 2-base low-entropy
+/// nucleotide repeats (`H <= 1.0` bit, e.g. `CGC*60`, `AT*80`, poly-`G`) fail closed in explicit
+/// DNA intake modes.
+const MIN_DNA_ENTROPY_GATE_BP: usize = 15;
+
+/// Computes 4-state canonical nucleotide (`A, C, G, T`) Shannon entropy in bits (`0.0..=2.0`).
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Cleaned DNA length is capped at 49,155 bp and converts losslessly to f64"
+)]
+fn dna_shannon_entropy_bits(cleaned: &[u8]) -> f64 {
+    let mut counts = [0usize; 4];
+    for &b in cleaned {
+        match b {
+            b'A' => counts[0] += 1,
+            b'C' => counts[1] += 1,
+            b'G' => counts[2] += 1,
+            b'T' => counts[3] += 1,
+            _ => {}
+        }
+    }
+    let total: usize = counts.iter().sum();
+    if total == 0 {
+        return 0.0;
+    }
+    let inv_total = 1.0 / (total as f64);
+    let mut h = 0.0f64;
+    for cnt in counts {
+        if cnt > 0 {
+            let p = (cnt as f64) * inv_total;
+            h -= p * p.log2();
+        }
+    }
+    h
+}
+
+/// Emits a complex-scoped (`chain_id: None`) fail-closed `INVALID_SEQUENCE_INPUT` diagnostic for
+/// an explicit DNA-mode rejection so skipped records never produce dangling or colliding chain IDs.
+fn push_dna_fail_closed_issue(
+    raw_record_idx: usize,
+    hdr: &str,
+    dna_mode: pvault_core::dna::DnaInputMode,
+    reason: &str,
+    remediation: &str,
+    issues: &mut Vec<AuditIssueDto>,
+) {
+    let seg_num = raw_record_idx + 1;
+    let mode_tok = dna_mode.as_str();
+    issues.push(
+        AuditIssueDto::for_complex(
+            AuditIssueSeverity::Error,
+            ConstructDiagnosticCategory::InputValidation,
+            AuditDiagnosticCode::InvalidSequenceInput,
+            format!(
+                "Explicit DNA input mode ('{mode_tok}') rejected input segment #{seg_num} ('{hdr}'): {reason}"
+            ),
+        )
+        .with_remediation(remediation),
+    );
+}
+
+/// Validates raw explicit-DNA input pre-residue (rejecting prose/accessions, exhausted bp budget,
+/// non-IUPAC protein letters, `< 3 bp` / zero canonical bases, and low-entropy repeats `H <= 1.0`
+/// bit) and returns cleaned uppercase ACGTN DNA bytes, or `None` after emitting a complex-scoped
+/// `INVALID_SEQUENCE_INPUT` diagnostic.
+fn validate_and_clean_explicit_dna(
+    raw_record_idx: usize,
+    record: &RawAuditChainRecord,
+    dna_mode: pvault_core::dna::DnaInputMode,
+    remaining_dna_bp: usize,
+    issues: &mut Vec<AuditIssueDto>,
+) -> Option<Vec<u8>> {
+    if let Some(rejection) = classify_invalid_sequence_input(&record.raw_seq, Some(record.syntax)) {
+        push_invalid_sequence_input_issue(raw_record_idx, &record.raw_seq, rejection, issues);
+        return None;
+    }
+    if remaining_dna_bp < 3 {
+        push_dna_fail_closed_issue(
+            raw_record_idx,
+            record.header.as_str(),
+            dna_mode,
+            "construct DNA base-pair intake budget (262,144 bp) was exhausted before this chain.",
+            "Split multi-chain plasmid/CDS submissions into smaller batches within the 262,144 bp ceiling.",
+            issues,
+        );
+        return None;
+    }
+
+    let bp_cap = MAX_DNA_INPUT_BP_PER_CHAIN.min(remaining_dna_bp);
+    let (cleaned, had_non_iupac, saw_canonical) =
+        pvault_core::dna::clean_nucleotide_bases(&record.raw_seq, bp_cap);
+    if had_non_iupac {
+        push_dna_fail_closed_issue(
+            raw_record_idx,
+            record.header.as_str(),
+            dna_mode,
+            "input contains non-IUPAC nucleotide characters (e.g. protein amino-acid letters E/F/I/L/P/Q); refusing implicit protein fallback.",
+            "Use dna_input_mode='off' for protein amino-acid sequences, or supply a valid IUPAC DNA/RNA coding sequence (A/C/G/T/U).",
+            issues,
+        );
+        return None;
+    }
+    if cleaned.len() < 3 || !saw_canonical {
+        push_dna_fail_closed_issue(
+            raw_record_idx,
+            record.header.as_str(),
+            dna_mode,
+            "input contains fewer than 3 canonical DNA/RNA bases (A/C/G/T/U).",
+            "Supply at least one valid DNA/RNA coding triplet (>= 3 canonical A/C/G/T/U bases) or switch dna_input_mode to 'off'.",
+            issues,
+        );
+        return None;
+    }
+    if cleaned.len() >= MIN_DNA_ENTROPY_GATE_BP {
+        let entropy = dna_shannon_entropy_bits(&cleaned);
+        if entropy <= 1.0 {
+            push_dna_fail_closed_issue(
+                raw_record_idx,
+                record.header.as_str(),
+                dna_mode,
+                &format!(
+                    "low-entropy repetitive nucleotide sequence ({} bp, H = {entropy:.2} <= 1.00 bits) is non-coding and cannot be audited as a protein construct.",
+                    cleaned.len()
+                ),
+                "Supply a real coding DNA sequence (CDS) with >= 3 distinct bases (H > 1.00 bits) or switch dna_input_mode to 'off'.",
+                issues,
+            );
+            return None;
+        }
+    }
+    Some(cleaned)
+}
+
 /// Pre-residue DNA detection and ORF/Frame1 translation stage (`INV-DNA-PRE-RESIDUE-STAGE-3`).
 fn try_translate_raw_record_as_dna(
+    raw_record_idx: usize,
     chain_id_1based: u32,
     record: &RawAuditChainRecord,
     dna_mode: pvault_core::dna::DnaInputMode,
     transl_table: pvault_core::dna::DnaTranslTable,
     remaining_dna_bp: &mut usize,
     issues: &mut Vec<AuditIssueDto>,
-) -> Option<(Vec<Residue>, pvault_core::dna::DnaTranslationMetadataDto)> {
-    use pvault_core::dna::{
-        DnaInputMode, clean_nucleotide_bases, translate_frame1, translate_longest_orf,
+) -> DnaIntakeOutcome {
+    use pvault_core::dna::{DnaInputMode, translate_frame1, translate_longest_orf};
+
+    if dna_mode == DnaInputMode::Off {
+        return DnaIntakeOutcome::ProteinModeOff;
+    }
+    let Some(cleaned) = validate_and_clean_explicit_dna(
+        raw_record_idx,
+        record,
+        dna_mode,
+        *remaining_dna_bp,
+        issues,
+    ) else {
+        return DnaIntakeOutcome::RejectedFailClosed;
     };
 
-    if dna_mode == DnaInputMode::Off || *remaining_dna_bp < 3 {
-        return None;
-    }
-    if classify_invalid_sequence_input(&record.raw_seq, Some(record.syntax)).is_some() {
-        return None;
-    }
-
-    let bp_cap = MAX_DNA_INPUT_BP_PER_CHAIN.min(*remaining_dna_bp);
-    let (cleaned, had_non_iupac, saw_canonical) = clean_nucleotide_bases(&record.raw_seq, bp_cap);
-    if cleaned.len() < 3 || !saw_canonical {
-        return None;
-    }
-
     let translated = match dna_mode {
-        DnaInputMode::Off => return None,
+        DnaInputMode::Off => return DnaIntakeOutcome::ProteinModeOff,
         DnaInputMode::Frame1 => {
-            // Explicit Frame1 bypasses `evaluate_nucleotide_like_sequence` so short (< 15 bp)
-            // or low-entropy coding DNA translates directly, while chains containing strict
-            // protein-only letters (`E,F,I,L,P,Q`) pass through to the protein parser.
-            if had_non_iupac {
-                return None;
-            }
-            translate_frame1(&cleaned, transl_table)?
+            let Some(orf) = translate_frame1(&cleaned, transl_table) else {
+                push_dna_fail_closed_issue(
+                    raw_record_idx,
+                    record.header.as_str(),
+                    dna_mode,
+                    "Frame +1 translation produced zero sense amino-acid codons (all stop codons).",
+                    "Verify the coding frame or supply a valid protein-coding DNA sequence.",
+                    issues,
+                );
+                return DnaIntakeOutcome::RejectedFailClosed;
+            };
+            orf
         }
         DnaInputMode::LongestOrf => {
-            if had_non_iupac {
-                return None;
-            }
-            let probe: Vec<Residue> = cleaned
-                .iter()
-                .map(|&b| match b {
-                    b'A' => Residue::A,
-                    b'C' => Residue::C,
-                    b'G' => Residue::G,
-                    b'T' => Residue::T,
-                    b'N' => Residue::N,
-                    _ => Residue::X,
-                })
-                .collect();
-            pvault_core::biophysics::evaluate_nucleotide_like_sequence(&probe)?;
-            // If nucleotide-like with zero start-initiated ORFs across all 6 frames, return
-            // `None` so caller fails closed into `NUCLEOTIDE_LIKE_SEQUENCE`.
-            translate_longest_orf(&cleaned, transl_table)?
+            let Some(orf) = translate_longest_orf(&cleaned, transl_table) else {
+                push_dna_fail_closed_issue(
+                    raw_record_idx,
+                    record.header.as_str(),
+                    dna_mode,
+                    "no valid start-initiated open reading frame (ORF) was found across all 6 reading frames.",
+                    "Supply a DNA sequence containing a valid start codon (ATG, or GTG/TTG under Bacterial11), or use dna_input_mode='frame1' for a headless CDS fragment.",
+                    issues,
+                );
+                return DnaIntakeOutcome::RejectedFailClosed;
+            };
+            orf
         }
     };
 
@@ -845,15 +996,55 @@ fn try_translate_raw_record_as_dna(
         &translated,
         issues,
     );
-    Some((translated.residues, translated.metadata))
+    DnaIntakeOutcome::Translated(translated)
 }
 
-fn append_translated_dna_anomaly_diagnostics(
+fn push_premature_stop_truncation_warning(
     chain_id_1based: u32,
     hdr: &str,
     translated: &pvault_core::dna::TranslatedDnaOrf,
+    trunc: pvault_core::dna::PrematureStopTruncation,
     issues: &mut Vec<AuditIssueDto>,
 ) {
+    let residues_len = translated.residues.len();
+    let span_pos1 = trunc
+        .stop_codon_pos1
+        .clamp(1, u16::try_from(residues_len.max(1)).unwrap_or(u16::MAX));
+    let pos_span = pvault_core::types::ConstructSpan1::from_raw_1based(span_pos1, span_pos1);
+    let detail = if trunc.shifted_to_downstream_orf {
+        format!(
+            "Detected {} upstream premature internal stop codon ('*') in forward coding DNA chain '{hdr}' (first at bp {}, codon {}); longest_orf shifted downstream to bp {}..={} (frame {:+}) instead of translating from the original start codon.",
+            trunc.stop_count,
+            trunc.stop_bp1,
+            trunc.stop_codon_pos1,
+            translated.metadata.cds_bp_span.start_bp1,
+            translated.metadata.cds_bp_span.end_bp1,
+            translated.metadata.frame,
+        )
+    } else {
+        format!(
+            "Detected premature internal stop codon ('*') in forward coding DNA chain '{hdr}' at bp {} (codon {}), truncating the translated ORF ({residues_len} aa) before an uninterrupted downstream coding continuation.",
+            trunc.stop_bp1, trunc.stop_codon_pos1,
+        )
+    };
+    issues.push(
+        AuditIssueDto::for_chain(
+            chain_id_1based,
+            AuditIssueSeverity::Warning,
+            ConstructDiagnosticCategory::InputValidation,
+            pos_span,
+            AuditDiagnosticCode::InternalStopCodon,
+            detail,
+        )
+        .with_remediation(
+            "Inspect the premature stop codon for nonsense/frameshift mutations, repair the coding sequence, or re-run in dna_input_mode='frame1' to view all in-frame stops.",
+        ),
+    );
+}
+
+fn collect_translated_dna_anomaly_stats(
+    translated: &pvault_core::dna::TranslatedDnaOrf,
+) -> ParsedChainAnomalyStats {
     let mut stats = ParsedChainAnomalyStats::new();
     for &stop_pos1 in &translated.internal_stop_positions1 {
         stats.record_internal_stops(1, stop_pos1);
@@ -867,10 +1058,23 @@ fn append_translated_dna_anomaly_diagnostics(
             stats.record_ambiguous(b'X', pos1);
         }
     }
-    // Check internal stops, excessive/partial ambiguity, and ultra-short peptides, but do NOT
-    // re-run `NUCLEOTIDE_LIKE_SEQUENCE` on the already-translated polypeptide.
+    stats
+}
+
+fn append_translated_dna_anomaly_diagnostics(
+    chain_id_1based: u32,
+    hdr: &str,
+    translated: &pvault_core::dna::TranslatedDnaOrf,
+    issues: &mut Vec<AuditIssueDto>,
+) {
+    let stats = collect_translated_dna_anomaly_stats(translated);
+    // Check internal stops (both Frame1 stripped stops and LongestOrf premature stop truncation),
+    // excessive/partial ambiguity, and ultra-short peptides, without re-running
+    // `NUCLEOTIDE_LIKE_SEQUENCE` on the already-translated polypeptide.
     let residues_len = translated.residues.len();
-    if stats.internal_stop_count > 0 {
+    if let Some(trunc) = translated.premature_stop_truncation {
+        push_premature_stop_truncation_warning(chain_id_1based, hdr, translated, trunc, issues);
+    } else if stats.internal_stop_count > 0 {
         let pos_span = stats
             .first_internal_stop_pos1
             .and_then(|p| pvault_core::types::ConstructSpan1::from_raw_1based(p, p));
@@ -1311,7 +1515,47 @@ fn append_short_peptide_and_nucleotide_anomalies(
                 "Translate the nucleotide coding sequence (CDS) into protein amino acids before auditing.",
             ),
         );
+    } else if is_pure_cpg_microsatellite_dna_repeat(residues) {
+        issues.push(
+            AuditIssueDto::for_chain(
+                chain_id_1based,
+                AuditIssueSeverity::Error,
+                ConstructDiagnosticCategory::InputValidation,
+                pvault_core::types::ConstructSpan1::from_raw_1based(
+                    1,
+                    u16::try_from(residues_len).unwrap_or(u16::MAX),
+                ),
+                AuditDiagnosticCode::NucleotideLikeSequence,
+                format!(
+                    "Chain '{hdr}' is a pure 2-base C/G nucleotide repeat ({residues_len}/{residues_len} C/G characters; non-protein CpG/GC microsatellite) and cannot be audited as a Cys/Gly protein."
+                ),
+            )
+            .with_remediation(
+                "Supply a real protein amino-acid sequence or a coding DNA sequence (CDS) rather than a low-entropy C/G nucleotide repeat.",
+            ),
+        );
     }
+}
+
+/// Detects pure 2-base CpG/GC DNA microsatellite repeats (`CGC*60`, `CG*80`, `len >= 30`,
+/// 100% `{C, G}` with both `C >= 25%` and `G >= 25%`, `>= 10` of each) that bypass the
+/// `H > 1.0` bit gate in `evaluate_nucleotide_like_sequence` while preserving 1-letter
+/// homopolymers (`poly_c`, `poly_g`) and legitimate `Ala-Gly` protein repeats (`AG*50`).
+fn is_pure_cpg_microsatellite_dna_repeat(residues: &[Residue]) -> bool {
+    let n = residues.len();
+    if n < 30 {
+        return false;
+    }
+    let mut c_cnt = 0usize;
+    let mut g_cnt = 0usize;
+    for &r in residues {
+        match r {
+            Residue::C => c_cnt += 1,
+            Residue::G => g_cnt += 1,
+            _ => return false,
+        }
+    }
+    c_cnt >= 10 && g_cnt >= 10 && c_cnt.saturating_mul(4) >= n && g_cnt.saturating_mul(4) >= n
 }
 
 fn append_parsed_chain_formatting_anomalies(
