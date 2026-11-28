@@ -5744,3 +5744,116 @@ fn potts_wt_context_calibrates_variance_matched_delta_j_scale_and_preserves_neff
     let p_mf = wt_mf.prepare_potts_wt_context(&t_mf).expect("mf wt");
     assert_eq!(p_mf.delta_j_scale(), 1.0);
 }
+
+#[test]
+fn canonical_gemme_all_column_epistasis_preserves_close_consensus_reversion_and_vetoes_distant_clade()
+ {
+    // Build a 32-column MSA where WT at col 0 has rare residue `P` (12), close homologs
+    // (1..2 mutations, ~94% ID) overwhelmingly carry consensus `A` (0), and a distant clade
+    // (16 mutations, ~50% ID, >= 10% frequency) carries incompatible `W` (18).
+    let c_len = 32usize;
+    let mut centroid: Vec<Residue> = (0..c_len).map(|i| Residue::ALL[i % 20]).collect();
+    centroid[0] = Residue::P;
+    let base: Vec<u8> = centroid.iter().map(|r| r.as_u8()).collect();
+
+    let mut flat = Vec::new();
+    flat.extend_from_slice(&base); // row 0: query (`P` at col 0)
+    // 10 close homologs sharing WT `P` at col 0 (`count_wt = 11`)
+    for i in 0..10usize {
+        let mut r = base.clone();
+        let p = 10 + (i % 10);
+        r[p] = (base[p] + 1 + u8::try_from(i % 2).expect("fits")) % 20;
+        flat.extend_from_slice(&r);
+    }
+    // 22 homologs carrying consensus reversion `A` at col 0 (`count_A = 22 > count_wt`):
+    // 4 very close homologs (small `d_eff`) + 18 mid-divergent homologs spanning 2 sub-branches
+    // so `T_JET(0)` is substantial (~0.35..0.60).
+    for i in 0..22usize {
+        let mut r = base.clone();
+        r[0] = Residue::A.as_u8();
+        if i < 4 {
+            r[10 + i] = (base[10 + i] + 1) % 20;
+        } else if i < 13 {
+            for k in 4..10 {
+                r[k] = (base[k] + 2) % 20;
+            }
+            r[10 + (i % 6)] = (base[10 + (i % 6)] + 1 + u8::try_from(i / 8).expect("fits")) % 20;
+        } else {
+            for k in 4..12 {
+                r[k] = (base[k] + 3) % 20;
+            }
+            r[12 + (i % 6)] = (base[12 + (i % 6)] + 1 + u8::try_from(i / 15).expect("fits")) % 20;
+        }
+        flat.extend_from_slice(&r);
+    }
+    // 6 distant homologs (~50% ID, > 15% frequency): coherent distant clade carrying incompatible `W`
+    for i in 0..6usize {
+        let mut r = base.clone();
+        r[0] = Residue::W.as_u8();
+        for k in 12..28 {
+            r[k] = (base[k] + 5) % 20;
+        }
+        r[28 + (i % 4)] = (base[28 + (i % 4)] + 1 + u8::try_from(i / 4).expect("fits")) % 20;
+        flat.extend_from_slice(&r);
+    }
+    let n_rows = flat.len() / c_len;
+    let mut col_masks = vec![[SampledRowBitmask::default(); 21]; c_len];
+    for r in 0..n_rows {
+        let word = r >> 6;
+        let bit = 1u64 << (r & 63);
+        for c in 0..c_len {
+            let aa = usize::from(flat[r * c_len + c]);
+            col_masks[c][aa].0[word] |= bit;
+            col_masks[c][NON_GAP_BITMASK_SLOT].0[word] |= bit;
+        }
+    }
+    let table = HoistedClusterEpistasisTable::from_input(HoistedEpistasisBuildInput {
+        centroid_residues: centroid.clone(),
+        sampled_rows: u16::try_from(n_rows).expect("fits u16"),
+        effective_neff: 30.0,
+        col_residue_masks: col_masks,
+        dms_delta_e: vec![[0.0f32; 20]; c_len],
+        ultraconserved_flags: vec![false; c_len],
+        dominant_residues: centroid.clone(),
+        epistasis_report: ColumnEpistasisReport {
+            cluster_id: ClusterId::new(156).expect("nonzero"),
+            evaluated_seqs: u32::try_from(n_rows).expect("rows fit u32"),
+            active_columns: 8,
+            coordinate_frame: crate::epistasis::EpistasisCoordinateFrame::Centroid,
+            top_couplings: Vec::new(),
+        },
+        apc_init: ApcMiInitMode::ComputeIfDeep,
+    })
+    .with_gemme_from_flat_msa(&flat, n_rows);
+    assert_eq!(
+        table.fitness_model(),
+        EpistaticFitnessModel::GemmeTraceAndMinDist
+    );
+
+    let scores = table.evaluate_all_column_epistasis_for_construct(&centroid);
+    let score_a = scores[0][Residue::A.as_usize()];
+    let score_w = scores[0][Residue::W.as_usize()];
+    assert!(
+        score_a >= 0.0,
+        "frequent close-homolog consensus reversion P->A must stay >= 0.0 (never vetoed by < -0.25): got {score_a}"
+    );
+    assert!(
+        score_w < -0.25,
+        "frequent distant-clade incompatible substitution P->W must be vetoed (< -0.25): got {score_w}"
+    );
+
+    // Rebasing check when construct != centroid (`construct[0] = W`, centroid `[0] = P`):
+    // reverting `W -> A` must be strictly positive while `W -> W` is exact 0.0.
+    let mut alt_construct = centroid.clone();
+    alt_construct[0] = Residue::W;
+    let rebased = table.evaluate_all_column_epistasis_for_construct(&alt_construct);
+    assert_eq!(
+        rebased[0][Residue::W.as_usize()].to_bits(),
+        0.0f32.to_bits()
+    );
+    assert!(
+        rebased[0][Residue::A.as_usize()] > 0.0,
+        "rebased W->A reversion must be strictly positive, got {}",
+        rebased[0][Residue::A.as_usize()]
+    );
+}

@@ -3167,18 +3167,58 @@ impl HoistedClusterEpistasisTable {
         self.site_delta_e_parts(col_idx, cand_aa).1
     }
 
-    /// Returns per-column global epistatic mutational effects (`[0.0; 20]` per column under
-    /// `IndependentDirichlet`; hoisted GEMME $\Delta E_{\text{epi}}$ table under `GemmeTraceAndMinDist`).
+    /// Returns per-column signed net GEMME acceptability deltas for construct-level mutation
+    /// gating (`[0.0; 20]` per column under `IndependentDirichlet`; signed canonical Eq. 8
+    /// combined GEMME `dms_delta_e`, rebased per aligned column to `construct_residues`, under
+    /// `GemmeTraceAndMinDist`).
+    ///
+    /// Rebasing the signed combined GEMME landscape (`0.40 * T_JET * PE_Ind + 0.60 * T_JET * PE_Epi`)
+    /// preserves positive/neutral acceptability (`>= -0.25`) on close-homolog consensus reversions
+    /// while vetoing (`< -0.25`) frequent mutations observed only in epistatically incompatible
+    /// distant clades, without mutating raw non-positive `dms_delta_e_epistatic()` or `PVEP` v5.
     #[must_use]
     pub fn evaluate_all_column_epistasis_for_construct(
         &self,
-        _construct_residues: &[Residue],
+        construct_residues: &[Residue],
     ) -> Vec<[f32; 20]> {
-        if self.dms_delta_e_epistatic.len() == self.centroid_residues.len() {
-            self.dms_delta_e_epistatic.clone()
-        } else {
-            vec![[0.0f32; 20]; self.centroid_residues.len()]
+        let c_len = self.centroid_residues.len();
+        if self.fitness_model != EpistaticFitnessModel::GemmeTraceAndMinDist
+            || self.dms_delta_e.len() != c_len
+        {
+            return vec![[0.0f32; 20]; c_len];
         }
+        let mut out = self.dms_delta_e.clone();
+        if construct_residues.is_empty() || construct_residues == self.centroid_residues.as_slice()
+        {
+            return out;
+        }
+        let proj = FrameProjection::<Construct, CentroidCol>::build(
+            construct_residues,
+            &self.centroid_residues,
+        );
+        for (c_col, row) in out.iter_mut().enumerate() {
+            let Some(q_pos) = proj.project_back_raw_0based(c_col) else {
+                continue;
+            };
+            let Some(wt_idx) = construct_residues
+                .get(q_pos.as_usize())
+                .copied()
+                .and_then(canonical_aa_index)
+            else {
+                continue;
+            };
+            let wt_val = row[wt_idx];
+            if !wt_val.is_finite() || wt_val == 0.0 {
+                continue;
+            }
+            for slot in row.iter_mut() {
+                if slot.is_finite() {
+                    *slot -= wt_val;
+                }
+            }
+            row[wt_idx] = 0.0;
+        }
+        out
     }
 
     /// Scores a batch of `1..=128` candidate construct sequences against the hoisted table in a single pass
