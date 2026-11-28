@@ -315,14 +315,18 @@ fn wave3_hx3h_bare_helix_vs_third_ligand_3d_gate() {
         Some(&site_p3d),
     );
     assert!(
-        site_m
-            .cofactors
-            .iter()
-            .any(|h| h.label.to_ascii_lowercase().contains("metal")
-                && h.provenance == crate::dto::CofactorProvenance::Geometry3d
-                && !h.verified_3d),
-        "3-ligand H-x(3)-H + sequence-distant Glu15 within 4.5 A must emit Geometry3d cofactor with verified_3d == false: {:?}",
+        site_m.cofactors.is_empty(),
+        "Retired his_metal_hx3h must NOT emit automatic cofactor annotations (rely on 3D holo/apo donor-shell or Pfam): {:?}",
         site_m.cofactors
+    );
+    let spine = crate::surface_and_rescue::PrecomputedChainSpineCore::build(
+        pvault_core::types::PolypeptideSlice::full_length(&site_hx3h),
+        Some(&site_p3d),
+    );
+    assert_eq!(
+        spine.verified_3d_hx3h_spans,
+        vec![[4, 8]],
+        "3D spine anchor corroboration for 3-ligand H-x(3)-H + Glu15 remains intact"
     );
 }
 
@@ -1439,7 +1443,6 @@ fn batch5b_structured_liability_motif_crop_and_protease_span() {
             projection: None,
             states_3di: None,
             refuted_3d_metal_spans: &[],
-            verified_3d_hx3h_spans: &[],
             metal_coordinated_residues: &[],
             disulfide_bonded_residues: &[],
             redox_occupied_cys_1based: &[],
@@ -1456,7 +1459,7 @@ fn batch5b_structured_liability_motif_crop_and_protease_span() {
         motifs
             .liability_motifs
             .iter()
-            .any(|m| m.is_endogenous_protease() && m.span == Some(cspan(11, 15))),
+            .any(|m| m.is_actionable_endogenous_protease() && m.span == Some(cspan(11, 15))),
         "SEA motif span must be carried structurally: {:?}",
         motifs.liability_motifs
     );

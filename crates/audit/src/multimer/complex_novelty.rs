@@ -162,6 +162,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             &sub_hits,
             p3d_opt,
             Some(&orig_chain_ids),
+            parsed_chains.len(),
         )
     }
 
@@ -170,11 +171,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         per_chain_hits: &pvault_query::service::colabfold::ChainStructuralHitCsr,
         p3d_opt: Option<&StructureVaultReader<LocalP3dMmapStorage>>,
     ) -> PdbNoveltyEvaluation {
+        let total_submitted_chains = parsed_chains.len().max(per_chain_hits.num_chains());
         Self::evaluate_stage5_pdb_novelty_with_chain_ids(
             parsed_chains,
             per_chain_hits,
             p3d_opt,
             None,
+            total_submitted_chains,
         )
     }
 
@@ -183,8 +186,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         per_chain_hits: &pvault_query::service::colabfold::ChainStructuralHitCsr,
         p3d_opt: Option<&StructureVaultReader<LocalP3dMmapStorage>>,
         orig_chain_ids: Option<&[u32]>,
+        total_submitted_chains: usize,
     ) -> PdbNoveltyEvaluation {
         let num_chains = parsed_chains.len().max(per_chain_hits.num_chains());
+        let submitted_total = total_submitted_chains.max(num_chains);
         if num_chains <= 1 {
             let monomer_chain_id = resolve_orig_chain_id(orig_chain_ids, 0);
             return Self::evaluate_monomer_pdb_novelty(
@@ -192,6 +197,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 per_chain_hits.hits_for_chain(0),
                 p3d_opt,
                 monomer_chain_id,
+                submitted_total,
             );
         }
         let BipartiteAssembliesOutcome {
@@ -224,11 +230,18 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             {
                 let id_prefix = if min_pct_id_1d == 100 { "" } else { ">= " };
                 let cov_prefix = if min_cov_query == 100 { "" } else { ">= " };
+                let span_clause = if num_chains == submitted_total {
+                    format!("all {num_chains} chains")
+                } else {
+                    format!(
+                        "all {num_chains} valid protein chains ({num_chains}/{submitted_total} submitted chains)"
+                    )
+                };
                 PdbNoveltyEvaluation {
                     novelty_status: ConstructNoveltyStatus::AlreadySolved,
                     novelty_note: format!(
-                        "Experimental PDB co-complex {} already spans all {} chains at {id_prefix}{min_pct_id_1d}% sequence identity ({cov_prefix}{min_cov_query}% query coverage).",
-                        top.pdb_id, num_chains
+                        "Experimental PDB co-complex {} already spans {span_clause} at {id_prefix}{min_pct_id_1d}% sequence identity ({cov_prefix}{min_cov_query}% query coverage).",
+                        top.pdb_id
                     ),
                     shared_pdb_assemblies: shared,
                     resolved_assembly_chains,
@@ -236,14 +249,21 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     monomer_assembly_diagnostics: Vec::new(),
                 }
             } else {
+                let denom_clause = if num_chains == submitted_total {
+                    format!("{}/{num_chains} chains", top.subunit_mappings.len())
+                } else {
+                    format!(
+                        "{}/{num_chains} valid protein chains ({}/{submitted_total} submitted chains)",
+                        top.subunit_mappings.len(),
+                        top.subunit_mappings.len()
+                    )
+                };
                 PdbNoveltyEvaluation {
                     novelty_status: ConstructNoveltyStatus::HomologComplexKnown,
                     novelty_note: format!(
-                        "{} homologous multi-chain PDB complex(es) found (top: {} spanning {}/{} chains at {}% max identity, {}% query coverage).",
+                        "{} homologous multi-chain PDB complex(es) found (top: {} spanning {denom_clause} at {}% max identity, {}% query coverage).",
                         shared.len(),
                         top.pdb_id,
-                        top.subunit_mappings.len(),
-                        num_chains,
                         top.max_pct_id_1d,
                         top.max_cov_query
                     ),
@@ -274,6 +294,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         top_hit_cid: Option<P3dChainId>,
         p3d_opt: Option<&StructureVaultReader<LocalP3dMmapStorage>>,
         monomer_chain_id: u32,
+        total_submitted_chains: usize,
     ) -> PdbNoveltyEvaluation {
         let Some(top) = assemblies.first() else {
             return PdbNoveltyEvaluation {
@@ -296,10 +317,17 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             )
             .into_iter()
             .collect();
-            let novelty_note = format!(
-                "Experimental PDB structure {} already covers monomer at {}% sequence identity ({}% query coverage).",
-                top.pdb_id, top.max_pct_id_1d, top.max_cov_query
-            );
+            let novelty_note = if total_submitted_chains > 1 {
+                format!(
+                    "Experimental PDB structure {} already covers the 1 valid protein chain (1/{total_submitted_chains} submitted chains) at {}% sequence identity ({}% query coverage).",
+                    top.pdb_id, top.max_pct_id_1d, top.max_cov_query
+                )
+            } else {
+                format!(
+                    "Experimental PDB structure {} already covers monomer at {}% sequence identity ({}% query coverage).",
+                    top.pdb_id, top.max_pct_id_1d, top.max_cov_query
+                )
+            };
             return PdbNoveltyEvaluation {
                 novelty_status: ConstructNoveltyStatus::AlreadySolved,
                 novelty_note,
@@ -335,6 +363,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         hits: &[P3dStructuralSearchHitDto],
         p3d_opt: Option<&StructureVaultReader<LocalP3dMmapStorage>>,
         monomer_chain_id: u32,
+        total_submitted_chains: usize,
     ) -> PdbNoveltyEvaluation {
         let query_low_complexity = parsed_chains
             .first()
@@ -394,6 +423,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             top_hit_cid,
             p3d_opt,
             monomer_chain_id,
+            total_submitted_chains,
         )
     }
 }

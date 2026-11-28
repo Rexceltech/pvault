@@ -18,7 +18,7 @@ use crate::{
     CofactorProvenance, ConstructAuditQuery, VaultAuditExt,
 };
 use pvault_core::biophysics::{
-    CheckMyMetalGeometryGrade, CofactorBayesianInput, ConstructCompartmentIntent,
+    ApoDonorShellGeometryGrade, CofactorBayesianInput, ConstructCompartmentIntent,
     DecisionCostProfile, ExperimentalApoEvidence, ExpressionHost, MAX_DIAGNOSTIC_EVIDENCE_TERMS,
     PdbHoloHomologEvidence, SignalPeptideProvenance, fuse_cofactor_posterior,
 };
@@ -254,7 +254,7 @@ fn cofactor_fusion_abstains_posterior_while_surfacing_evidence_terms_and_ligand_
         .collect();
     let post = fuse_cofactor_posterior(CofactorBayesianInput {
         pfam_eb_prior: Some(0.92),
-        cmm_geometry: CheckMyMetalGeometryGrade::CanonicalVetted,
+        donor_shell_geometry: ApoDonorShellGeometryGrade::CanonicalVetted,
         pdb_holo: PdbHoloHomologEvidence {
             holo_hit_count: 3,
             max_seq_identity_pct: 95.0,

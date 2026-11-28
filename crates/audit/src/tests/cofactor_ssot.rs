@@ -159,7 +159,7 @@ fn rw2_pocket_deletion_preserves_in_cofactor_contact_via_vetted_primary_atom_con
 
     // 60-aa domain with a 4-ligand tetrahedral ZN coordination sphere (His at 10, 14, 26, 30) on
     // primary_3d so deleting H14 leaves 3 intact query donors (`>= 3`), keeping ZN vetted under
-    // CheckMyMetal while proving `VettedPrimaryAtomContacts` preserves `in_cofactor_contact=true`
+    // apo donor-shell geometry while proving `VettedPrimaryAtomContacts` preserves `in_cofactor_contact=true`
     // for the deleted direct-primary pocket residue!
     let mut base_bytes = *b"MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK";
     base_bytes[10] = b'H';
@@ -251,7 +251,6 @@ fn make_redox_motif_ctx<'a>(
         projection: None,
         states_3di: None,
         refuted_3d_metal_spans: &[],
-        verified_3d_hx3h_spans: &[],
         metal_coordinated_residues: &[],
         disulfide_bonded_residues: &[],
         redox_occupied_cys_1based: occ,

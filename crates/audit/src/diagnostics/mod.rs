@@ -113,6 +113,10 @@ pub(crate) struct OneDDiagnosticsContext {
     /// Exact Wootton–Federhen (1993) 26-symbol Shannon sequence entropy (bits) of the active
     /// mature slice across all expression intents (`INV-S3A-SYN-GUARDS-8`).
     pub(crate) shannon_entropy_bits: Option<f32>,
+    /// Full-length expressed 1-based span of an extreme contiguous aromatic homopolymer / `[FWY]`
+    /// insolubility tract (`>= 12` identical `W`/`F`/`Y` or `>= 15` contiguous `[FWY]`-only) inside
+    /// mature cargo (catches poly-Trp `W*60` / embedded aromatic runs despite negative Kyte-Doolittle GRAVY).
+    pub(crate) aromatic_homopolymer_span: Option<ConstructSpan1>,
 }
 
 /// Suite-level optional request flags forwarded into per-chain diagnostic hint gating (`P2`).

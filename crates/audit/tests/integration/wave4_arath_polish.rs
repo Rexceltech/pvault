@@ -641,11 +641,39 @@ fn wave4_unmodeled_partial_p3d_template_preserves_unrefuted_znf_anchor_and_cofac
     );
     p3d_writer.finish(&p3d_path).unwrap();
 
+    let pfam_path = dir.path().join("pfam_flz.pvault");
+    let mut pfam_w = VaultWriter::new(TopologyMode::Monolithic)
+        .with_entity_kind(pvault_core::types::VaultEntityKind::DomainSlice)
+        .with_spool_dir(dir.path());
+    let flz_dom = parse_aa(&FLZ1_SEQ[94..140]);
+    pfam_w
+        .add_cluster_with_tiers(
+            pvault_storage::writer::IngestCluster {
+                family_accession: "PF04570.1".to_owned(),
+                family_id_name: "zf-FCS".to_owned(),
+                centroid: flz_dom.clone(),
+                col_entropy_bins: vec![pvault_core::types::EntropyBin::Conserved; flz_dom.len()],
+                members: vec![pvault_storage::writer::IngestMember::centroid(
+                    "Q9FGQ9/95-140".to_owned(),
+                    "zf-FCS".to_owned(),
+                    TaxId::new(3702),
+                    u16::try_from(flz_dom.len()).unwrap(),
+                )],
+            },
+            &[1u8],
+        )
+        .unwrap();
+    pfam_w.finish(&pfam_path).unwrap();
+    let pfam_reader =
+        Arc::new(VaultReader::open(LocalMmapStorage::open(&pfam_path).unwrap()).unwrap());
+
     let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&vault_path).unwrap()).unwrap());
     let p3d_reader = Arc::new(
         StructureVaultReader::open(LocalP3dMmapStorage::open(&p3d_path).unwrap()).unwrap(),
     );
-    let svc = VaultService::new(reader).with_structure_vault(p3d_reader);
+    let svc = VaultService::new(reader)
+        .with_structure_vault(p3d_reader)
+        .with_domain_vaults(vec![pfam_reader]);
 
     let fasta = format!(">sp|Q9FGQ9|FLZ1_ARATH\n{FLZ1_SEQ}\n");
     let mut q = ConstructAuditQuery::new(&fasta);

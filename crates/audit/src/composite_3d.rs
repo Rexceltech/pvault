@@ -1227,6 +1227,8 @@ struct CompositeWindowEvalShared<'a> {
     full_sp_tm_mask: &'a [bool],
     labeled_domains: &'a [crate::linkers_orthologs::LabeledDomainSpan],
     bounds: ChainSpanBounds,
+    intent: ConstructCompartmentIntent,
+    parent_has_signal_peptide: bool,
     parent_redox_ctx: crate::chain_eval::holo_propagate::SecretoryRedoxContext,
     collect_raw_tail: bool,
 }
@@ -1663,6 +1665,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     msa_conservation: win_msa_ctx,
                     labeled_domains: shared.labeled_domains,
                     residue_map: Some(&dom.residue_map),
+                    intent: shared.intent,
+                    has_signal_peptide: shared.parent_has_signal_peptide,
                 },
             ),
         );
@@ -1879,6 +1883,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             full_sp_tm_mask: &full_sp_tm_mask,
             labeled_domains: inp.labeled_domains,
             bounds,
+            intent: inp.query.intent,
+            parent_has_signal_peptide: parent_has_sp,
             parent_redox_ctx:
                 crate::chain_eval::holo_propagate::SecretoryRedoxContext::from_has_signal_peptide(
                     parent_has_sp,

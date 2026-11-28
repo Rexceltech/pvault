@@ -137,8 +137,13 @@ pub fn interpolate_charge_curve_at_grid(curve: &[f32; 17], m: usize) -> f64 {
 }
 
 #[inline]
+fn is_zero_f32(z: f32) -> bool {
+    z.to_bits().trailing_zeros() >= 31
+}
+
+#[inline]
 fn is_zero_charge_curve(curve: &[f32; 17]) -> bool {
-    curve.iter().all(|&z| z.to_bits().trailing_zeros() >= 31)
+    curve.iter().all(|&z| is_zero_f32(z))
 }
 
 #[inline]
@@ -188,13 +193,23 @@ impl IsoelectricBufferAuditDto {
     }
 
     /// Returns `true` iff this audit represents a degenerate zero-length ($L = 0$) polypeptide slice
-    /// or has no attached titration curve.
+    /// or default empty record. Remains invariant under [`Self::strip_titration_curves`] (`M1`):
+    /// any non-empty polypeptide ($L \ge 1$) has both N- and C-terminal titratable groups
+    /// ($Z(\text{pH } 6.0) - Z(\text{pH } 8.5) > 0.85$), so scalar charges cannot all vanish, and
+    /// non-finite `active_pi` or scalar charges fail closed (`false`).
     #[inline]
     #[must_use]
     pub fn is_empty_slice(&self) -> bool {
-        self.charge_curve_ph55_95
-            .as_ref()
-            .is_none_or(is_zero_charge_curve)
+        match self.charge_curve_ph55_95.as_ref() {
+            Some(curve) => is_zero_charge_curve(curve),
+            None => {
+                self.active_pi.is_finite()
+                    && is_zero_f32(self.charge_mes_ph60)
+                    && is_zero_f32(self.net_charge_ph74)
+                    && is_zero_f32(self.charge_epps_ph85)
+                    && !self.in_precipitation_zone
+            }
+        }
     }
 
     /// Evaluates the 1D Bjellqvist (binary Cys-masked) precipitation predicate at grid index `m`
@@ -954,5 +969,55 @@ mod buffer_zone_verdict_tests {
             half_masked.in_precipitation_zone,
             half_masked.crashes_1d_at_ph74()
         );
+    }
+
+    #[test]
+    fn strip_titration_curves_preserves_crashes_1d_at_ph74_and_fails_closed_on_nan() {
+        // 1. Populated crashing polypeptide (`pI ~ 7.4` / low `|Z(7.4)|`) stays crashing after stripping curves.
+        let crash_seq: Vec<Residue> = b"AAAAAAAAAAAAKDKDKDKDAAAAAAAAAAAA"
+            .iter()
+            .filter_map(|&b| Residue::from_ascii(b))
+            .collect();
+        let mut crash_dto = evaluate_isoelectric_buffer_audit(&crash_seq);
+        assert!(crash_dto.crashes_1d_at_ph74());
+        assert!(!crash_dto.is_empty_slice());
+        let before_crash = crash_dto.crashes_1d_at_ph74();
+        crash_dto.strip_titration_curves();
+        assert!(crash_dto.charge_curve_ph55_95.is_none());
+        assert!(!crash_dto.is_empty_slice());
+        assert_eq!(crash_dto.crashes_1d_at_ph74(), before_crash);
+        assert!(crash_dto.crashes_1d_at_ph74());
+
+        // 2. Populated safe acidic polypeptide stays safe and non-empty after stripping curves.
+        let safe_seq: Vec<Residue> = b"DDDDDDDDDDDDAAAAAAAAAAAAAAAAAAAA"
+            .iter()
+            .filter_map(|&b| Residue::from_ascii(b))
+            .collect();
+        let mut safe_dto = evaluate_isoelectric_buffer_audit(&safe_seq);
+        assert!(!safe_dto.crashes_1d_at_ph74());
+        assert!(!safe_dto.is_empty_slice());
+        safe_dto.strip_titration_curves();
+        assert!(!safe_dto.is_empty_slice());
+        assert!(!safe_dto.crashes_1d_at_ph74());
+
+        // 3. Empty slice and Default::default() remain empty and non-crashing before & after stripping.
+        let mut empty_dto = evaluate_isoelectric_buffer_audit(&[]);
+        assert!(empty_dto.is_empty_slice());
+        assert!(!empty_dto.crashes_1d_at_ph74());
+        empty_dto.strip_titration_curves();
+        assert!(empty_dto.is_empty_slice());
+        assert!(!empty_dto.crashes_1d_at_ph74());
+
+        let def_dto = IsoelectricBufferAuditDto::default();
+        assert!(def_dto.is_empty_slice());
+        assert!(!def_dto.crashes_1d_at_ph74());
+
+        // 4. Corrupted stripped DTO with non-finite active_pi must fail closed (not empty, crashes = true).
+        let nan_pi_dto = IsoelectricBufferAuditDto {
+            active_pi: f32::NAN,
+            ..IsoelectricBufferAuditDto::default()
+        };
+        assert!(!nan_pi_dto.is_empty_slice());
+        assert!(nan_pi_dto.crashes_1d_at_ph74());
     }
 }

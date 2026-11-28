@@ -220,17 +220,18 @@ fn make_synthetic_p3d_with_two_cys_at_distance(
     let angles = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); len];
     let mut atoms0: Vec<BackboneResidueAtoms> =
         synthesize_ideal_backbone(&template_residues, &angles);
-    // Position Cys_i at origin and Cys_j at `(ca_dist_a, 0, 0)` with divergent Cβ (> 6.5 Å) so we
-    // explicitly verify the Cα–Cα <= 7.5 Å branch without triggering strict covalent S-S (< 6.5 Å).
+    // Position Cys_i at origin and Cys_j at `(ca_dist_a, 0, 0)` with inward stereochemically
+    // compatible Cβ (`cb_dist = ca_dist_a - 2.0 = 5.0 Å <= 6.0 Å`) so both Cα–Cα <= 7.5 Å and
+    // Cβ–Cβ <= 6.0 Å hold without triggering strict covalent backbone S-S (`<= 4.5 Å`).
     atoms0[cys_i].ca = [0.0, 0.0, 0.0];
     atoms0[cys_i].n = [-1.45, 0.0, 0.0];
     atoms0[cys_i].c = [0.5, 1.4, 0.0];
-    atoms0[cys_i].cb = [0.0, -1.5, -1.0];
+    atoms0[cys_i].cb = [1.0, 0.0, 0.0];
 
     atoms0[cys_j].ca = [ca_dist_a, 0.0, 0.0];
     atoms0[cys_j].n = [ca_dist_a + 1.45, 0.0, 0.0];
     atoms0[cys_j].c = [ca_dist_a - 0.5, 1.4, 0.0];
-    atoms0[cys_j].cb = [ca_dist_a, 1.5, 1.0];
+    atoms0[cys_j].cb = [ca_dist_a - 1.0, 0.0, 0.0];
 
     let state0 =
         pvault_3d::nerf::AnchoredTorsionFrame::from_cartesian(&template_residues, &atoms0, None)
@@ -421,12 +422,11 @@ fn wave2_pr4_req2_lowres_conserved_disulfide_guard_positive_negative_rebase_and_
     let iface_mask = vec![false; len];
     let per_res = make_per_res_spots(len, &[cys_i, cys_j], &[]);
 
-    // 1. Positive: 3.0 A low-res template + deep clade (Neff = 25.0, non_gap = 20, cys = 98%)
     let lowres_p3d =
         make_synthetic_p3d_with_two_cys_at_distance(len, cys_i, cys_j, 7.0, Some(3.0), seq.clone());
     let proj = AtomConstructProjection::build(&lowres_p3d, &seq);
     let (deep_prof, aligned_cols) = make_clade_profile(len, 25.0, &[cys_i, cys_j], 20);
-    let pairs = detect_putative_lowres_conserved_disulfides(&PutativeLowResDisulfideInput {
+    let mut base_in = PutativeLowResDisulfideInput {
         p3d_ctx: &lowres_p3d,
         local_residues: &seq,
         proj: &proj,
@@ -440,7 +440,12 @@ fn wave2_pr4_req2_lowres_conserved_disulfide_guard_positive_negative_rebase_and_
         }),
         labeled_domains: &[],
         residue_map: None,
-    });
+        intent: ConstructCompartmentIntent::Secreted,
+        has_signal_peptide: true,
+    };
+
+    // 1. Positive: 3.0 A low-res template + deep clade (Neff = 25.0, non_gap = 20, cys = 98%)
+    let pairs = detect_putative_lowres_conserved_disulfides(&base_in);
     assert_eq!(pairs.len(), 1);
     assert_eq!(pairs[0].res_i_1based, cpos(23));
     assert_eq!(pairs[0].res_j_1based, cpos(88));
@@ -451,61 +456,37 @@ fn wave2_pr4_req2_lowres_conserved_disulfide_guard_positive_negative_rebase_and_
         span: [1, 108],
         family_name: Some("PF07686 (V-set)".to_owned()),
     }];
-    let ig_pairs = detect_putative_lowres_conserved_disulfides(&PutativeLowResDisulfideInput {
-        p3d_ctx: &lowres_p3d,
-        local_residues: &seq,
-        proj: &proj,
-        per_res: &per_res,
-        atom_topo_mask: &topo_mask,
-        atom_interface_mask: &iface_mask,
-        disulfide_register_untrusted_mask: None,
-        msa_conservation: None,
-        labeled_domains: &ig_dom,
-        residue_map: None,
-    });
-    assert_eq!(ig_pairs.len(), 1);
+    base_in.msa_conservation = None;
+    base_in.labeled_domains = &ig_dom;
+    assert_eq!(
+        detect_putative_lowres_conserved_disulfides(&base_in).len(),
+        1
+    );
 
     // 3. Negative (abstention): high-res exact crystal (1.8 A, 100% ID) MUST abstain!
     let hires_p3d =
         make_synthetic_p3d_with_two_cys_at_distance(len, cys_i, cys_j, 7.0, Some(1.8), seq.clone());
     let hires_proj = AtomConstructProjection::build(&hires_p3d, &seq);
+    base_in.p3d_ctx = &hires_p3d;
+    base_in.proj = &hires_proj;
+    base_in.msa_conservation = Some(MsaAtomConservationCtx {
+        clade_profile: &deep_prof,
+        aligned_query_cols: &aligned_cols,
+    });
     assert!(
-        detect_putative_lowres_conserved_disulfides(&PutativeLowResDisulfideInput {
-            p3d_ctx: &hires_p3d,
-            local_residues: &seq,
-            proj: &hires_proj,
-            per_res: &per_res,
-            atom_topo_mask: &topo_mask,
-            atom_interface_mask: &iface_mask,
-            disulfide_register_untrusted_mask: None,
-            msa_conservation: Some(MsaAtomConservationCtx {
-                clade_profile: &deep_prof,
-                aligned_query_cols: &aligned_cols,
-            }),
-            labeled_domains: &ig_dom,
-            residue_map: None,
-        })
-        .is_empty(),
+        detect_putative_lowres_conserved_disulfides(&base_in).is_empty(),
         "High-res exact crystal (1.8 A, 100% ID) must NEVER suppress genuine exposed free Cys"
     );
 
     // 4. Negative (abstention): shallow redundant clade (non_gap=5, Neff=1.5 < 5.0) MUST abstain!
     let (shallow_prof, shallow_cols) = make_clade_profile(len, 1.5, &[cys_i, cys_j], 5);
-    let mut base_in = PutativeLowResDisulfideInput {
-        p3d_ctx: &lowres_p3d,
-        local_residues: &seq,
-        proj: &proj,
-        per_res: &per_res,
-        atom_topo_mask: &topo_mask,
-        atom_interface_mask: &iface_mask,
-        disulfide_register_untrusted_mask: None,
-        msa_conservation: Some(MsaAtomConservationCtx {
-            clade_profile: &shallow_prof,
-            aligned_query_cols: &shallow_cols,
-        }),
-        labeled_domains: &[],
-        residue_map: None,
-    };
+    base_in.p3d_ctx = &lowres_p3d;
+    base_in.proj = &proj;
+    base_in.labeled_domains = &[];
+    base_in.msa_conservation = Some(MsaAtomConservationCtx {
+        clade_profile: &shallow_prof,
+        aligned_query_cols: &shallow_cols,
+    });
     assert!(
         detect_putative_lowres_conserved_disulfides(&base_in).is_empty(),
         "Shallow clade (Neff=1.5 < CLADE_MIN_NEFF=5.0) must fail closed"

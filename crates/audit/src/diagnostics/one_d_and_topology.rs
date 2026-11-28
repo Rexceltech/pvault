@@ -290,13 +290,17 @@ fn append_endogenous_protease_liability_diagnostics(
     liability_motifs: &[StructuredLiabilityMotif],
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
-    let endogenous_hits: Vec<&StructuredLiabilityMotif> = liability_motifs
+    let actionable_hits: Vec<&StructuredLiabilityMotif> = liability_motifs
         .iter()
-        .filter(|m| m.is_endogenous_protease())
+        .filter(|m| m.is_actionable_endogenous_protease())
         .collect();
-    if !endogenous_hits.is_empty() {
-        let first_span = endogenous_hits.iter().find_map(|m| m.span);
-        let summary = endogenous_hits
+    let folded_or_buried_hits: Vec<&StructuredLiabilityMotif> = liability_motifs
+        .iter()
+        .filter(|m| m.is_folded_or_buried_furin())
+        .collect();
+    if !actionable_hits.is_empty() {
+        let first_span = actionable_hits.iter().find_map(|m| m.span);
+        let summary = actionable_hits
             .iter()
             .map(|m| m.display.as_str())
             .collect::<Vec<_>>()
@@ -310,11 +314,34 @@ fn append_endogenous_protease_liability_diagnostics(
                 AuditDiagnosticCode::EndogenousProteaseCleavageSite,
                 format!(
                     "{} internal protease/autoproteolytic processing motif(s) detected: {summary}.",
-                    endogenous_hits.len()
+                    actionable_hits.len()
                 ),
             )
             .with_remediation(
                 "Verify whether internal proprotein cleavage (e.g., Furin R-X-[KR]-R or SEA-domain Gly|Ser autoproteolysis) is desired or mutate the cleavage motif for single-chain integrity.",
+            ),
+        );
+    } else if !folded_or_buried_hits.is_empty() {
+        let first_span = folded_or_buried_hits.iter().find_map(|m| m.span);
+        let summary = folded_or_buried_hits
+            .iter()
+            .map(|m| m.display.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push(
+            ConstructDiagnosticItemDto::for_chain(
+                chain,
+                ConstructDiagnosticSeverity::Info,
+                ConstructDiagnosticCategory::CleavageAndTermini,
+                first_span,
+                AuditDiagnosticCode::EndogenousProteaseCleavageSite,
+                format!(
+                    "{} dibasic Furin motif(s) detected inside a folded Ig/Fab domain or buried 3D core (low proteolytic accessibility): {summary}.",
+                    folded_or_buried_hits.len()
+                ),
+            )
+            .with_remediation(
+                "No mutation required if the native folded Ig/Fab or buried 3D domain remains intact; monitor intact-mass LC-MS only if clipping is observed in secretory expression.",
             ),
         );
     }
@@ -1739,10 +1766,95 @@ fn build_long_disordered_segment_diagnostic(
     .with_opt_action(action_kind, action_payload)
 }
 
+fn is_high_aromatic_molar_absorptivity(chain: &ChainViabilityDto) -> bool {
+    let Some(cp) = chain.cleavage_profile.as_ref() else {
+        return false;
+    };
+    let len = usize::from(cp.mature_len).max(chain.seq_len);
+    len > 0 && usize::try_from(cp.mature_a280_molar).unwrap_or(0) >= len.saturating_mul(1200)
+}
+
+/// Single-authority mature-frame homopolymer & aromatic insolubility guard executing across ALL
+/// expression intents (`Cytosolic`, `Secreted`, `Membrane`). Returns `true` iff
+/// `LOW_COMPLEXITY_HOMOPOLYMER` was emitted (which also suppresses `GlobularOrderAndHydropathyPass`).
+fn append_low_complexity_homopolymer_diagnostic(
+    chain: &ChainViabilityDto,
+    one_d_ctx: OneDDiagnosticsContext,
+    out: &mut Vec<ConstructDiagnosticItemDto>,
+) -> bool {
+    let floor = pvault_core::biophysics::SEG_APPLICABILITY_MIN_ENTROPY_BITS;
+    if let Some(low_h) = super::LowComplexityEntropyEvidence::resolve(chain, one_d_ctx) {
+        let is_aromatic = one_d_ctx.aromatic_homopolymer_span.is_some()
+            || is_high_aromatic_molar_absorptivity(chain);
+        let entropy_clause = match low_h {
+            super::LowComplexityEntropyEvidence::Exact {
+                shannon_entropy_bits,
+            } => format!(
+                "Wootton–Federhen 20-AA Shannon entropy H = {shannon_entropy_bits:.2} bits < {floor:.2} bits"
+            ),
+            super::LowComplexityEntropyEvidence::ProvenCysHomopolymerBound => format!(
+                "Wootton–Federhen 20-AA Shannon entropy upper bound H < {floor:.2} bits from Cys-dominated homopolymer composition"
+            ),
+        };
+        let (msg, rem) = if is_aromatic {
+            (
+                format!(
+                    "Extreme low-complexity aromatic homopolymer detected ({entropy_clause}; GRAVY = {:+.2}): poly-Trp/Tyr/Phe repeats drive severe π-stacking aggregation and insolubility despite negative Kyte–Doolittle GRAVY.",
+                    chain.gravy.unwrap_or(0.0)
+                ),
+                "Replace or interrupt the extreme aromatic homopolymer tract before recombinant expression; Kyte–Doolittle GRAVY underestimates aromatic insolubility.",
+            )
+        } else {
+            (
+                format!(
+                    "Extreme low-complexity/homopolymer composition detected ({entropy_clause}; {} aa): non-globular repeat sequence with severe synthesis, misfolding, or precipitation risk.",
+                    chain.seq_len
+                ),
+                "Verify the input sequence is a genuine target polypeptide rather than a synthetic homopolymer or degenerate repeat tract before expression.",
+            )
+        };
+        out.push(
+            ConstructDiagnosticItemDto::for_chain(
+                chain,
+                ConstructDiagnosticSeverity::Warning,
+                ConstructDiagnosticCategory::TopologyAndIntent,
+                one_d_ctx.aromatic_homopolymer_span,
+                AuditDiagnosticCode::LowComplexityHomopolymer,
+                msg,
+            )
+            .with_remediation(rem),
+        );
+        return true;
+    }
+    if let Some(span) = one_d_ctx.aromatic_homopolymer_span {
+        out.push(
+            ConstructDiagnosticItemDto::for_chain(
+                chain,
+                ConstructDiagnosticSeverity::Warning,
+                ConstructDiagnosticCategory::TopologyAndIntent,
+                Some(span),
+                AuditDiagnosticCode::LowComplexityHomopolymer,
+                format!(
+                    "Extreme aromatic homopolymer tract detected at aa {}..={} ({} aa of contiguous F/W/Y): severe π-stacking aggregation and inclusion-body insolubility risk despite negative Kyte–Doolittle GRAVY on Trp/Tyr.",
+                    span.start_1based(),
+                    span.end_1based(),
+                    span.len_u16(),
+                ),
+            )
+            .with_remediation(
+                "Truncate or interrupt the contiguous aromatic (F/W/Y) repeat tract or verify construct boundaries before recombinant expression.",
+            ),
+        );
+        return true;
+    }
+    false
+}
+
 fn append_chain_gravy_diagnostic(
     chain: &ChainViabilityDto,
     policy: AuditPolicyContext,
     one_d_ctx: OneDDiagnosticsContext,
+    is_low_complexity_homopolymer: bool,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
     let intent = policy.intent;
@@ -1806,7 +1918,7 @@ fn append_chain_gravy_diagnostic(
             )
             .with_remediation(rem),
         );
-    } else if chain.longest_idr < 50 {
+    } else if chain.longest_idr < 50 && !is_low_complexity_homopolymer {
         out.push(make_chain_pass_diagnostic(
             chain,
             ConstructDiagnosticCategory::TopologyAndIntent,
@@ -1963,7 +2075,9 @@ pub(super) fn append_chain_disorder_and_gravy_diagnostics(
             is_cropped_slice,
         ));
     }
-    append_chain_gravy_diagnostic(chain, policy, one_d_ctx, out);
+    let is_low_complexity_homopolymer =
+        append_low_complexity_homopolymer_diagnostic(chain, one_d_ctx, out);
+    append_chain_gravy_diagnostic(chain, policy, one_d_ctx, is_low_complexity_homopolymer, out);
     if !is_cropped_slice {
         append_soluble_core_crop_available_diagnostic(chain, intent, crop_decision, out);
     }

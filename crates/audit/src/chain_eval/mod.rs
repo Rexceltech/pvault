@@ -2806,6 +2806,58 @@ fn project_chain_epistasis_for_frame(
     })
 }
 
+/// Returns `true` iff a `.pdom` domain label represents a canonical immunoglobulin-fold Pfam
+/// family (`PF07686` V-set, `PF07654` C1-set, or `PF00047` ig).
+fn is_ig_pfam_domain_label(label: &str) -> bool {
+    if crate::linkers_orthologs::is_ig_v_or_c1_pfam_family_name(label) {
+        return true;
+    }
+    label
+        .split(|c: char| c.is_ascii_whitespace() || matches!(c, '(' | ')' | ',' | ';'))
+        .any(|tok| {
+            let base = tok.split('.').next().unwrap_or(tok);
+            base.eq_ignore_ascii_case("PF00047") || tok.eq_ignore_ascii_case("ig")
+        })
+}
+
+/// Returns `true` iff a `.pdom` domain label represents a canonical zinc-finger Pfam family
+/// (e.g. `PF00320` `GATA`, `PF00105` `zf-C4`, `PF00096` `zf-C2H2`, `PF00097` `zf-C3HC4`,
+/// `PF00642` `zf-CCCH`), explicitly excluding `PF14260`/`zf-C4pol` (`4Fe-4S`).
+fn is_znf_pfam_domain_label(label: &str) -> bool {
+    let mut matched = false;
+    for tok in label.split(|c: char| c.is_ascii_whitespace() || matches!(c, '(' | ')' | ',' | ';'))
+    {
+        if tok.is_empty() {
+            continue;
+        }
+        let base = tok.split('.').next().unwrap_or(tok);
+        if base.eq_ignore_ascii_case("PF14260") || tok.eq_ignore_ascii_case("zf-C4pol") {
+            return false;
+        }
+        if base.eq_ignore_ascii_case("PF00320")
+            || base.eq_ignore_ascii_case("PF00105")
+            || base.eq_ignore_ascii_case("PF00096")
+            || base.eq_ignore_ascii_case("PF00097")
+            || base.eq_ignore_ascii_case("PF00642")
+            || base.eq_ignore_ascii_case("PF00641")
+            || base.eq_ignore_ascii_case("PF00098")
+            || base.eq_ignore_ascii_case("PF00628")
+            || base.eq_ignore_ascii_case("PF00412")
+            || base.eq_ignore_ascii_case("PF01363")
+            || base.eq_ignore_ascii_case("PF02891")
+            || base.eq_ignore_ascii_case("PF00569")
+            || base.eq_ignore_ascii_case("PF02135")
+            || base.eq_ignore_ascii_case("PF01530")
+            || base.eq_ignore_ascii_case("PF04570")
+            || tok.eq_ignore_ascii_case("GATA")
+            || tok.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("zf-"))
+        {
+            matched = true;
+        }
+    }
+    matched
+}
+
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     fn evaluate_chain_domains_and_motifs(
         args: &ChainDomainMotifEvalInput<'_>,
@@ -2839,6 +2891,24 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 &mut domains_and_linkers,
             );
         }
+        let pdom_ig_spans: Vec<pvault_core::types::ConstructSpan1> = domains_and_linkers
+            .domains
+            .iter()
+            .filter(|d| {
+                d.source == crate::dto::ConstructDomainSource::PfamPdom
+                    && is_ig_pfam_domain_label(&d.label)
+            })
+            .map(|d| d.span)
+            .collect();
+        let pdom_znf_spans: Vec<pvault_core::types::ConstructSpan1> = domains_and_linkers
+            .domains
+            .iter()
+            .filter(|d| {
+                d.source == crate::dto::ConstructDomainSource::PfamPdom
+                    && is_znf_pfam_domain_label(&d.label)
+            })
+            .map(|d| d.span)
+            .collect();
         let motifs = partition_and_merge_chain_motifs(
             args.input,
             args.bio,
@@ -2849,6 +2919,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 raw_membrane_n_term_topology: args.raw_membrane_n_term_topology,
                 loop_sidedness_posteriors: args.loop_sidedness_posteriors,
                 pdom_sea_spans: &domains_and_linkers.pdom_sea_spans,
+                pdom_ig_spans: &pdom_ig_spans,
+                pdom_znf_spans: &pdom_znf_spans,
                 pdom_cofactors: &domains_and_linkers.pdom_cofactors,
                 has_cytochrome_c_pdom: domains_and_linkers.pdom_summary.has_cytochrome_c_domain(),
             },

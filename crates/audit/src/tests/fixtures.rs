@@ -671,7 +671,6 @@ pub(super) fn scan_and_partition_chain_motifs(
         projection: spine_core.projection.as_ref(),
         states_3di: states_3di_slice,
         refuted_3d_metal_spans: &spine_core.refuted_3d_metal_spans,
-        verified_3d_hx3h_spans: &spine_core.verified_3d_hx3h_spans,
         metal_coordinated_residues: &[],
         disulfide_bonded_residues: &[],
         redox_occupied_cys_1based: &[],

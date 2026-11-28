@@ -925,7 +925,6 @@ fn wave4b_3_secreted_type1_tm_nglyc_and_cys_parity_exclude_cytoplasmic_tail() {
         projection: None,
         states_3di: None,
         refuted_3d_metal_spans: &[],
-        verified_3d_hx3h_spans: &[],
         metal_coordinated_residues: &[],
         disulfide_bonded_residues: &[],
         redox_occupied_cys_1based: &[],
