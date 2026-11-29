@@ -2953,7 +2953,7 @@ fn check_cys_scrubbed_mutates_protected_hinge_cys(
             continue;
         };
         let mut protected_positions: Vec<ConstructPos1> = Vec::new();
-        let mut has_protected_cys_issue = false;
+        let mut has_hinge_protection_issue = false;
         for issue in &report.issues {
             if issue.chain_id != Some(chain.chain_id)
                 || issue.code != AuditDiagnosticCode::ExposedFreeCysteine3d
@@ -2961,14 +2961,17 @@ fn check_cys_scrubbed_mutates_protected_hinge_cys(
                 continue;
             }
             let rem = issue.remediation.as_deref().unwrap_or("");
-            let is_protected_rem = (contains_ascii_ci(rem, "hinge")
-                || contains_ascii_ci(rem, "ig-constant")
-                || contains_ascii_ci(rem, "low-plddt")
-                || contains_ascii_ci(rem, "protected monomeric"))
-                && (contains_ascii_ci(rem, "rather than mutating")
-                    || contains_ascii_ci(rem, "do not mutate"));
+            let has_no_mutate = contains_ascii_ci(rem, "rather than mutating")
+                || contains_ascii_ci(rem, "do not mutate");
+            if has_no_mutate && contains_ascii_ci(rem, "hinge") {
+                has_hinge_protection_issue = true;
+            }
+            let is_protected_rem = has_no_mutate
+                && (contains_ascii_ci(rem, "hinge")
+                    || contains_ascii_ci(rem, "ig-constant")
+                    || contains_ascii_ci(rem, "low-plddt")
+                    || contains_ascii_ci(rem, "protected monomeric"));
             if is_protected_rem {
-                has_protected_cys_issue = true;
                 for anchor in ["hinge", "ig-constant", "low-plddt", "monomeric"] {
                     protected_positions.extend(parse_cys_positions_in_brackets_after(
                         &issue.message,
@@ -2984,22 +2987,38 @@ fn check_cys_scrubbed_mutates_protected_hinge_cys(
             .filter(|d| crate::chain_eval::is_ig_c1_set_domain_label(&d.label))
             .map(|d| d.span)
             .collect();
-        let is_secreted_monomeric_template = report.intent
-            == pvault_core::biophysics::ConstructCompartmentIntent::Secreted
-            && chain.surface_audit.as_ref().is_some_and(|s| {
-                s.template_source.is_none_or(|src| !src.is_experimental())
-                    || report.chains.len() == 1
-            });
+        let pos_is_secreted_monomeric = |pos: ConstructPos1| -> bool {
+            if report.intent != pvault_core::biophysics::ConstructCompartmentIntent::Secreted {
+                return false;
+            }
+            let Some(s) = chain.surface_audit.as_ref() else {
+                return false;
+            };
+            if report.chains.len() == 1 {
+                return true;
+            }
+            if !s.projected_domains.is_empty() {
+                return s
+                    .projected_domains
+                    .iter()
+                    .find(|seg| seg.query_span.contains(pos))
+                    .is_none_or(|seg| {
+                        seg.template_source.is_none_or(|src| !src.is_experimental())
+                    });
+            }
+            s.template_source.is_none_or(|src| !src.is_experimental())
+        };
         let wt_full = (cys_var.crop_span.start_1based() == 1)
             .then(|| reconstruct_wt_residues_from_variant(cys_var))
             .flatten();
         for m in &cys_var.mutations_applied {
             let matches_listed = protected_positions.contains(&m.expressed_pos);
-            let matches_ig_hinge = (has_protected_cys_issue || is_secreted_monomeric_template)
+            let is_monomeric_pos = pos_is_secreted_monomeric(m.expressed_pos);
+            let matches_ig_hinge = (has_hinge_protection_issue || is_monomeric_pos)
                 && wt_full.as_deref().is_some_and(|wt| {
                     crate::chain_eval::is_cppcp_or_igg_hinge_cys(wt, m.expressed_pos)
                 });
-            let matches_ig_constant = (has_protected_cys_issue || is_secreted_monomeric_template)
+            let matches_ig_constant = is_monomeric_pos
                 && crate::chain_eval::is_in_ig_constant_or_tail(&ig_c1_spans, m.expressed_pos);
             if matches_listed || matches_ig_hinge || matches_ig_constant {
                 out.push(CoherenceViolation::new(

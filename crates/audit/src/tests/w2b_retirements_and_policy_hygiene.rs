@@ -32,8 +32,9 @@ use super::super::diagnostics::{
     build_single_chain_diagnostics,
 };
 use super::super::dto::{
-    AuditPolicyContext, ChainSurfaceAuditDto, ConstructColumnViolationDto, ConstructDefectKind,
-    ConstructDomainSource, ConstructDomainSpanDto, SynthesizedConstructVariantDto,
+    AuditIssueDto, AuditIssueSeverity, AuditPolicyContext, ChainSurfaceAuditDto,
+    ConstructColumnViolationDto, ConstructDefectKind, ConstructDomainSource,
+    ConstructDomainSpanDto, ProjectedDomainTemplateDto, SynthesizedConstructVariantDto,
     VariantMutationDto,
 };
 use super::super::variants::{
@@ -506,6 +507,179 @@ fn w2b_inv1_rw1_coherence_rule32_multicopy_pf07654() {
             .iter()
             .any(|v| v.kind == CoherenceViolationKind::CysScrubbedMutatesProtectedHingeCys)
     );
+}
+
+fn make_cys_scrubbed_variant(
+    wt_seq: &[Residue],
+    mut_pos: ConstructPos1,
+) -> SynthesizedConstructVariantDto {
+    let mut mut_seq = wt_seq.to_vec();
+    mut_seq[mut_pos.to_0based().as_usize()] = Residue::S;
+    let seq_str: String = mut_seq.iter().map(|r| r.to_char()).collect();
+    let end = u16::try_from(wt_seq.len()).expect("len fits u16");
+    SynthesizedConstructVariantDto {
+        variant_id: "cys_scrubbed".to_owned(),
+        label: "cys_scrubbed".to_owned(),
+        rationale: "test".to_owned(),
+        crop_span: cspan(1, end),
+        mature_span: Some(cspan(1, end)),
+        mutations_applied: vec![VariantMutationDto {
+            expressed_pos: mut_pos,
+            wt: Residue::C,
+            alt: Residue::S,
+        }],
+        mutation_count: 1,
+        predicted_delta_sap_8a: 0.0,
+        mw_da: 35_000.0,
+        isoelectric_point: 7.0,
+        net_charge_ph74: -2.0,
+        gravy: -0.5,
+        delta_gravy: 0.0,
+        remaining_exposed_free_cys: 2,
+        sequence: Some(seq_str),
+        fasta_snippet: None,
+    }
+}
+
+#[test]
+fn w2b_inv1_rw1_coherence_rule32_h1l1_cocomplex_ch1() {
+    let (mut seq, c1_span, _, hinge_c226) = make_igg_hc_with_hinge_and_c1();
+    let ch1_eng_c180 = cpos(180);
+    seq[ch1_eng_c180.to_0based().as_usize()] = Residue::C;
+    let mut lc = make_minimal_chain_dto(&seq[..120]);
+    lc.chain_id = 2;
+
+    let mut h1 = make_minimal_chain_dto(&seq);
+    h1.domains = vec![ConstructDomainSpanDto {
+        span: c1_span,
+        label: "PF07654.22 (C1-set)".to_owned(),
+        source: ConstructDomainSource::PfamPdom,
+    }];
+    h1.surface_audit = Some(ChainSurfaceAuditDto {
+        template_source: Some(StructureSource::WwPdb),
+        ..ChainSurfaceAuditDto::default()
+    });
+    h1.recommended_variants = vec![make_cys_scrubbed_variant(&seq, ch1_eng_c180)];
+    let mut hinge_issue = AuditIssueDto::for_chain(
+        h1.chain_id,
+        AuditIssueSeverity::Warning,
+        ConstructDiagnosticCategory::SurfaceAndDisulfide,
+        None,
+        AuditDiagnosticCode::ExposedFreeCysteine3d,
+        "Verified exposed free Cys180; protected IgG hinge [Cys226, Cys229].".to_owned(),
+    );
+    hinge_issue.remediation =
+        Some("Mutate verified Cys180 -> Ser/Ala; do not mutate hinge [Cys226, Cys229].".to_owned());
+    let h1l1_ok = ConstructAuditReportDto {
+        intent: ConstructCompartmentIntent::Secreted,
+        chains: vec![h1.clone(), lc.clone()],
+        issues: vec![hinge_issue.clone()],
+        ..ConstructAuditReportDto::default()
+    };
+    assert!(
+        !check_report_coherence(&h1l1_ok)
+            .iter()
+            .any(|v| v.kind == CoherenceViolationKind::CysScrubbedMutatesProtectedHingeCys),
+        "H1L1 co-complex CH1 verified mutation must not trigger false Rule 32 violation"
+    );
+    let mut h1_bad_hinge = h1;
+    h1_bad_hinge.recommended_variants = vec![make_cys_scrubbed_variant(&seq, hinge_c226)];
+    let h1l1_bad = ConstructAuditReportDto {
+        intent: ConstructCompartmentIntent::Secreted,
+        chains: vec![h1_bad_hinge, lc],
+        issues: vec![hinge_issue],
+        ..ConstructAuditReportDto::default()
+    };
+    assert!(
+        check_report_coherence(&h1l1_bad)
+            .iter()
+            .any(|v| v.kind == CoherenceViolationKind::CysScrubbedMutatesProtectedHingeCys),
+        "H1L1 hinge Cys mutation must still trigger Rule 32"
+    );
+}
+
+#[test]
+fn w2b_inv1_rw1_coherence_rule32_composite_h2l2_cocomplex_ch1() {
+    let (mut seq, c1_span, _, hinge_c226) = make_igg_hc_with_hinge_and_c1();
+    let ch1_eng_c180 = cpos(180);
+    let fc_c260 = cpos(260);
+    seq[ch1_eng_c180.to_0based().as_usize()] = Residue::C;
+    seq[fc_c260.to_0based().as_usize()] = Residue::C;
+    let mut lc = make_minimal_chain_dto(&seq[..120]);
+    lc.chain_id = 2;
+
+    let mut comp = make_minimal_chain_dto(&seq);
+    comp.domains = vec![
+        ConstructDomainSpanDto {
+            span: c1_span,
+            label: "PF07654.22 (C1-set)".to_owned(),
+            source: ConstructDomainSource::PfamPdom,
+        },
+        ConstructDomainSpanDto {
+            span: cspan(240, 310),
+            label: "PF07654.22 (C1-set)".to_owned(),
+            source: ConstructDomainSource::PfamPdom,
+        },
+    ];
+    comp.surface_audit = Some(ChainSurfaceAuditDto {
+        template_source: Some(StructureSource::AlphaFold3),
+        projected_domains: vec![
+            ProjectedDomainTemplateDto {
+                query_span: cspan(1, 222),
+                template_accession: "1N8Z_B".to_owned(),
+                template_source: Some(StructureSource::WwPdb),
+                identity_pct: 99,
+                mapped_residues: 222,
+            },
+            ProjectedDomainTemplateDto {
+                query_span: cspan(230, 320),
+                template_accession: "AF-P01857-F1".to_owned(),
+                template_source: Some(StructureSource::AlphaFold3),
+                identity_pct: 98,
+                mapped_residues: 91,
+            },
+        ],
+        ..ChainSurfaceAuditDto::default()
+    });
+    let mut comp_issue = AuditIssueDto::for_chain(
+        comp.chain_id,
+        AuditIssueSeverity::Warning,
+        ConstructDiagnosticCategory::SurfaceAndDisulfide,
+        None,
+        AuditDiagnosticCode::ExposedFreeCysteine3d,
+        "Verified exposed free Cys180; protected monomeric [Cys260].".to_owned(),
+    );
+    comp_issue.remediation = Some(
+        "Mutate verified Cys180 -> Ser/Ala; do not mutate protected monomeric [Cys260].".to_owned(),
+    );
+    comp.recommended_variants = vec![make_cys_scrubbed_variant(&seq, ch1_eng_c180)];
+    let h2l2_ok = ConstructAuditReportDto {
+        intent: ConstructCompartmentIntent::Secreted,
+        chains: vec![comp.clone(), lc.clone()],
+        issues: vec![comp_issue],
+        ..ConstructAuditReportDto::default()
+    };
+    assert!(
+        !check_report_coherence(&h2l2_ok)
+            .iter()
+            .any(|v| v.kind == CoherenceViolationKind::CysScrubbedMutatesProtectedHingeCys),
+        "Composite H2L2 co-complex Fab CH1 mutation must not trigger false Rule 32 violation"
+    );
+    for bad_pos in [fc_c260, hinge_c226] {
+        let mut comp_bad = comp.clone();
+        comp_bad.recommended_variants = vec![make_cys_scrubbed_variant(&seq, bad_pos)];
+        let rep_bad = ConstructAuditReportDto {
+            intent: ConstructCompartmentIntent::Secreted,
+            chains: vec![comp_bad, lc.clone()],
+            ..ConstructAuditReportDto::default()
+        };
+        assert!(
+            check_report_coherence(&rep_bad)
+                .iter()
+                .any(|v| v.kind == CoherenceViolationKind::CysScrubbedMutatesProtectedHingeCys),
+            "Composite H2L2 monomeric/unmodeled Cys{bad_pos} mutation must still trigger Rule 32"
+        );
+    }
 }
 
 fn build_spike_like_cterm_tm(kr_n: usize, kr_c: usize) -> (Vec<Residue>, Vec<TopologySpanDto>) {
