@@ -7,23 +7,23 @@
 //!   (`EpistasisGatingMode::ApcBackgroundCorrected`).
 //! - `INV-MUTATED-SITES-RANKED-512`: Evaluates up to `512` mutated positions per construct, ranking by
 //!   descending $|\Delta E_{\text{indep}}|$ when $> 512$.
-//! - `INV-WIRE-PVEP-SPARSE-1`: Naturally aligned descending-alignment binary wire format (`PVEP`, version `5`, `56 B` header).
+//! - `INV-WIRE-PVEP-SPARSE-1`: Naturally aligned descending-alignment binary wire format (`PVEP`, version `6`, `56 B` header).
 
 /// Binary wire magic for [`HoistedClusterEpistasisTable`] (`"PVEP"`, `INV-WIRE-PVEP-SPARSE-1`).
 pub const WIRE_MAGIC_EPISTASIS: [u8; 4] = *b"PVEP";
 
-/// Binary wire format version (`5`) for `PVEP` payloads (`INV-WIRE-PVEP-SPARSE-1`).
-pub const WIRE_VERSION_EPISTASIS: u8 = 5;
+/// Binary wire format version (`6`) for `PVEP` payloads (`INV-WIRE-PVEP-SPARSE-1`).
+pub const WIRE_VERSION_EPISTASIS: u8 = 6;
 
-/// Fixed byte length of the `PVEP` v5 binary wire header (`56 bytes`, naturally 8-byte aligned).
+/// Fixed byte length of the `PVEP` v6 binary wire header (`56 bytes`, naturally 8-byte aligned).
 pub const PVEP_HEADER_BYTES: usize = 56;
 
 /// Header flag bit (`0x01`) indicating presence of the `c_len * 20 * 4 B` `dms_delta_e_epistatic`
-/// section immediately following `dms_delta_e` in a `PVEP` v5 payload.
+/// section immediately following `dms_delta_e` in a `PVEP` v6 payload.
 pub const PVEP_FLAG_HAS_EPISTATIC_DMS: u8 = 0x01;
 
 /// Header flag bit (`0x02`) indicating presence of the `4 B` `potts_pseudocount_lambda` (`f32`)
-/// and `n_potts_cols * 2 B` `potts_active_cols` (`[u16]`) sections in a `PVEP` v5 payload.
+/// and `n_potts_cols * 2 B` `potts_active_cols` (`[u16]`) sections in a `PVEP` v6 payload.
 pub const PVEP_FLAG_HAS_POTTS_ACTIVE_COLS: u8 = 0x02;
 
 /// Canonical gap sentinel byte (`20`) used across flat row-major MSA buffers
@@ -105,25 +105,19 @@ pub enum EpistaticFitnessModel {
     IndependentDirichlet = 1,
     /// Clean-room GEMME $T_{\text{JET}}$ + global minimum-evolutionary-distance epistasis (Laine et al. 2019).
     GemmeTraceAndMinDist = 2,
-    /// Reserved discriminant for Potts / `mfDCA` / `plmDCA` direct coupling inference.
-    PottsDirectCoupling = 3,
-    /// Reserved discriminant for combined GEMME + Potts ensemble.
-    GemmePlusPottsEnsemble = 4,
 }
 
 const _: () = assert!(core::mem::size_of::<EpistaticFitnessModel>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<EpistaticFitnessModel>>() == 1);
 
 impl EpistaticFitnessModel {
-    /// Decodes a `PVEP` wire discriminant byte (`1..=4`) fail-closed.
+    /// Decodes a `PVEP` v6 wire discriminant byte (`1..=2`) fail-closed.
     #[inline]
     #[must_use]
     pub const fn from_u8(v: u8) -> Option<Self> {
         match v {
             1 => Some(Self::IndependentDirichlet),
             2 => Some(Self::GemmeTraceAndMinDist),
-            3 => Some(Self::PottsDirectCoupling),
-            4 => Some(Self::GemmePlusPottsEnsemble),
             _ => None,
         }
     }
@@ -135,8 +129,6 @@ impl EpistaticFitnessModel {
         match self {
             Self::IndependentDirichlet => "independent_dirichlet",
             Self::GemmeTraceAndMinDist => "gemme_trace_and_min_dist",
-            Self::PottsDirectCoupling => "potts_direct_coupling",
-            Self::GemmePlusPottsEnsemble => "gemme_plus_potts_ensemble",
         }
     }
 }

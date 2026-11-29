@@ -375,11 +375,17 @@ pub(crate) fn cmd_inspect(
                 || args.batch_fasta.is_some()
                 || args.dms_window.is_some();
             if needs_hoisted {
-                let hoisted = service.build_hoisted_epistasis_table(
+                let potts_policy = if args.epistasis || args.dms_window.is_some() {
+                    pvault_core::epistasis::PottsSolvePolicy::ContactMfDcaOnly
+                } else {
+                    pvault_core::epistasis::PottsSolvePolicy::Skip
+                };
+                let hoisted = service.build_hoisted_epistasis_table_with_policy(
                     ClusterSelector::ById(cid),
                     None,
                     64,
                     16,
+                    potts_policy,
                 )?;
                 if args.epistasis {
                     val["epistasis"] = serde_json::to_value(&hoisted.epistasis_report)?;

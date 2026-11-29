@@ -1636,7 +1636,7 @@ fn read_scientific_accuracy_guide() -> Value {
             "cofactors_3d_vs_apo": "3D-backed BioLiP2 holo-ligands: 91.0% prec, 95.3% rec, F1=0.931, 9.4% FPR. Apo/no-3D Pfam-EB + curated PROSITE: 93.9% prec, 71.9% rec, F1=0.814, 4.7% FPR — apo absence never rules out binding.",
             "sap_8a": "Exposure-weighted Black & Mould surface hydrophobic triage (PROSS/SERp ranking; rho=0.316 vs Jain 2017 mAb HIC). Not a standalone mAb HIC/viscosity/developability classifier.",
             "domak_3d": "Contiguous single-cut domain boundaries only (MCC=0.505, 3.9% oversplit FPR); low 22.6% recall on discontinuous/inserted domains.",
-            "evolution_and_indels": "Demand-gated CPU GEMME + plmDCA Potts + Durbin HMM ensembled with ProteinMPNN 3D tied_ddg (fitness_source: msa_only | mpnn_3d_only | msa_plus_mpnn_3d; <=2,048 aa) & SolubleMPNN PROSS rescue (pross_rescue_source). Abstains on missing 3D+MSA.",
+            "evolution_and_indels": "Demand-gated CPU GEMME + Durbin HMM ensembled with ProteinMPNN 3D tied_ddg (fitness_source: msa_only | mpnn_3d_only | msa_plus_mpnn_3d; <=2,048 aa), closed-form mfDCA direct contacts, & SolubleMPNN PROSS rescue (pross_rescue_source). Abstains on missing 3D+MSA.",
             "n_degron": "Warning strictly on cleaved cytosolic neo-N-termini; intact Met1 is Info-only (Timms GPS rho=0.284, AUROC=0.682, MCC=0.216; 0% secreted FPR).",
             "state3di_v2": "CATH-S40 structural-search ROC1: Superfamily=0.730, Family=1.000, distant Fold=0.094."
         },

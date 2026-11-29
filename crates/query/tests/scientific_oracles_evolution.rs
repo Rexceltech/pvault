@@ -1279,49 +1279,6 @@ fn sample_categorical_20(probs: &[f64; 20], rng: &mut u64) -> usize {
     19
 }
 
-fn average_ranks(values: &[f64]) -> Vec<f64> {
-    let mut order: Vec<usize> = (0..values.len()).collect();
-    order.sort_by(|&a, &b| values[a].total_cmp(&values[b]));
-    let mut ranks = vec![0.0_f64; values.len()];
-    let mut i = 0;
-    while i < order.len() {
-        let mut j = i + 1;
-        while j < order.len() && (values[order[j]] - values[order[i]]).abs() <= 1e-12 {
-            j += 1;
-        }
-        let avg_rank = 0.5 * ((i + j - 1) as f64);
-        for &idx in &order[i..j] {
-            ranks[idx] = avg_rank;
-        }
-        i = j;
-    }
-    ranks
-}
-
-fn spearman_rank_corr(xs: &[f64], ys: &[f64]) -> f64 {
-    assert_eq!(xs.len(), ys.len());
-    let rx = average_ranks(xs);
-    let ry = average_ranks(ys);
-    let n = rx.len() as f64;
-    let mx = rx.iter().sum::<f64>() / n;
-    let my = ry.iter().sum::<f64>() / n;
-    let mut num = 0.0_f64;
-    let mut dx2 = 0.0_f64;
-    let mut dy2 = 0.0_f64;
-    for (&a, &b) in rx.iter().zip(&ry) {
-        let da = a - mx;
-        let db = b - my;
-        num += da * db;
-        dx2 += da * da;
-        dy2 += db * db;
-    }
-    if dx2 <= 0.0 || dy2 <= 0.0 {
-        0.0
-    } else {
-        num / (dx2 * dy2).sqrt()
-    }
-}
-
 fn build_synthetic_k200_potts_msa() -> (Vec<u8>, Vec<Residue>, usize, usize) {
     const K: usize = 200;
     const N: usize = 320;
@@ -1377,105 +1334,51 @@ fn build_synthetic_k200_potts_msa() -> (Vec<u8>, Vec<Residue>, usize, usize) {
 }
 
 #[test]
-fn test_lane3_dark_oracle_1_potts_k200_conserved_vs_variable_monotonicity() {
-    use pvault_core::epistasis::{
-        PottsEstimatorKind, PottsModelCapability, PottsSolverBackend, PottsSolverConfig,
-        PottsSolverRegime, solve_potts_from_flat_msa,
-    };
+fn test_lane3_dark_oracle_1_potts_k200_dual_woodbury_contacts_and_zero_sum_gauge() {
+    use pvault_core::epistasis::{PottsSolverConfig, PottsSolverRegime, solve_potts_from_flat_msa};
 
-    let (flat, wt_res, n_rows, k_cols) = build_synthetic_k200_potts_msa();
+    let (flat, _wt_res, n_rows, k_cols) = build_synthetic_k200_potts_msa();
 
-    // 1. Default Auto solver MUST select canonical AsymmetricPlmDca and eliminate Plefka inversion.
-    let plm_out =
+    // 1. Default Auto solver MUST dispatch to DualWoodbury for K=200 (> 64) and recover all 5
+    //    embedded charge-swap direct-coupling pairs (40,41)..(48,49) in top-5 F_ij^APC.
+    let mfdca_out =
         solve_potts_from_flat_msa(&flat, n_rows, k_cols, 200.0, PottsSolverConfig::default());
-    assert_eq!(plm_out.regime, PottsSolverRegime::AsymmetricPlmDca);
-    let model = plm_out
+    assert_eq!(mfdca_out.regime, PottsSolverRegime::DualWoodbury);
+    let model = mfdca_out
         .model
-        .expect("plmDCA must solve on K=200, N=320 MSA");
-    assert_eq!(model.estimator_kind(), PottsEstimatorKind::GenerativePlmDca);
-    assert_eq!(
-        model.capability(),
-        PottsModelCapability::GenerativeFitnessAndContacts
-    );
+        .expect("DualWoodbury mfDCA must solve on K=200, N=320 MSA");
+    assert_eq!(model.active_cols().len(), k_cols);
 
-    let wt_opt: Vec<Option<Residue>> = wt_res.iter().copied().map(Some).collect();
-    let wt_ctx = model.prepare_wt_context(&wt_opt);
-    assert_eq!(
-        wt_ctx.capability(),
-        PottsModelCapability::GenerativeFitnessAndContacts
-    );
-
-    // Compute per-site Shannon entropy and mean non-WT single-mutant Delta H.
-    let mut neg_entropy = Vec::with_capacity(k_cols);
-    let mut neg_mean_dh = Vec::with_capacity(k_cols);
-    let mut mean_dh_per_col = Vec::with_capacity(k_cols);
-    for c in 0..k_cols {
-        let mut counts = [0u32; 20];
-        for r in 0..n_rows {
-            counts[usize::from(flat[r * k_cols + c])] += 1;
-        }
-        let mut h_bits = 0.0_f64;
-        for &cnt in &counts {
-            if cnt > 0 {
-                let p = f64::from(cnt) / (n_rows as f64);
-                h_bits -= p * p.log2();
-            }
-        }
-        let w = wt_res[c].as_usize();
-        let mut sum_dh = 0.0_f64;
-        for a in 0..20 {
-            if a != w {
-                sum_dh += f64::from(wt_ctx.single_delta_h_nats(&model, c, Residue::ALL[a]));
-            }
-        }
-        let mean_dh = sum_dh / 19.0;
-        neg_entropy.push(-h_bits);
-        neg_mean_dh.push(-mean_dh);
-        mean_dh_per_col.push(mean_dh);
+    let top5 = model.top_direct_couplings(1, 5);
+    assert_eq!(top5.len(), 5);
+    let top5_pairs: Vec<(usize, usize)> = top5
+        .iter()
+        .map(|p| (p.col_i.as_usize(), p.col_j.as_usize()))
+        .collect();
+    for p in 0..5 {
+        let expected = (40 + 2 * p, 40 + 2 * p + 1);
+        assert!(
+            top5_pairs.contains(&expected),
+            "Embedded direct contact {expected:?} missing from K=200 DualWoodbury top-5: {top5_pairs:?}"
+        );
     }
 
-    let conserved_mean: f64 = mean_dh_per_col[..40].iter().sum::<f64>() / 40.0;
-    let moderate_mean: f64 = mean_dh_per_col[40..120].iter().sum::<f64>() / 80.0;
-    let variable_mean: f64 = mean_dh_per_col[120..200].iter().sum::<f64>() / 80.0;
-    assert!(
-        conserved_mean < moderate_mean && moderate_mean < variable_mean,
-        "Plefka inversion must be eliminated at K=200: conserved={conserved_mean:.3}, moderate={moderate_mean:.3}, variable={variable_mean:.3}"
-    );
-    assert!(
-        conserved_mean < -1.0 && variable_mean > -2.5,
-        "Expected conserved_mean < -1.0 and variable_mean > -2.5, got conserved={conserved_mean:.3}, variable={variable_mean:.3}"
-    );
-    let rho = spearman_rank_corr(&neg_entropy, &neg_mean_dh);
-    assert!(
-        rho > 0.85,
-        "Expected Spearman(-H_i, -mean_DeltaH_i) > 0.85 at K=200, got {rho:.4}"
-    );
-
-    // 2. Contact-only mfDCA (ForceDualWoodbury) MUST declare ContactsOnly and abstain on Delta H.
-    let mfdca_out = solve_potts_from_flat_msa(
-        &flat,
-        n_rows,
-        k_cols,
-        200.0,
-        PottsSolverConfig {
-            backend: PottsSolverBackend::ForceDualWoodbury,
-            ..PottsSolverConfig::default()
-        },
-    );
-    let mfdca = mfdca_out.model.expect("ForceDualWoodbury model");
-    assert_eq!(mfdca.estimator_kind(), PottsEstimatorKind::ContactMfDca);
-    assert_eq!(mfdca.capability(), PottsModelCapability::ContactsOnly);
-    let mfdca_ctx = mfdca.prepare_wt_context(&wt_opt);
-    assert_eq!(mfdca_ctx.capability(), PottsModelCapability::ContactsOnly);
-    for c in 0..k_cols {
-        for &res in &Residue::ALL {
-            assert_eq!(
-                mfdca_ctx.single_delta_h_nats(&mfdca, c, res),
-                0.0,
-                "ContactMfDca MUST abstain (0.0) on generative mutational Delta H"
-            );
-        }
+    // 2. Verify zero-sum field gauge and compensatory charge-swap double-mutant cycle sign on (40, 41).
+    for col in [0usize, 40, 41, 150] {
+        let h_sum: f32 = model.fields_zs()[col].iter().copied().sum();
+        assert!(
+            h_sum.abs() < 1e-4,
+            "Zero-sum field gauge drifted at col {col}: {h_sum}"
+        );
     }
+    let dj_comp =
+        model.double_mutant_cycle_delta_j(40, Residue::D, Residue::K, 41, Residue::K, Residue::D);
+    let dj_rep =
+        model.double_mutant_cycle_delta_j(40, Residue::D, Residue::K, 41, Residue::K, Residue::E);
+    assert!(
+        dj_comp > 0.0 && dj_comp > dj_rep,
+        "Charge-swap compensatory cycle D/K -> K/D ({dj_comp:.4}) must be positive and exceed repulsive ({dj_rep:.4})"
+    );
 }
 
 fn build_bimodal_iso_identity_afcluster_seqs() -> (String, Vec<(String, String)>) {

@@ -95,7 +95,7 @@ impl Default for HoistedEpistasisBuildOptions<'_> {
             max_active_cols: 32,
             top_k: 16,
             precomputed_3d: None,
-            potts_policy: pvault_core::epistasis::PottsSolvePolicy::GenerativePlmDca,
+            potts_policy: pvault_core::epistasis::PottsSolvePolicy::ContactMfDcaOnly,
             pass2_policy: EpistasisPoolPass2Policy::FullAdaptive,
         }
     }
@@ -820,36 +820,42 @@ impl<S: VaultStorage> VaultService<S> {
         crate::reader::CladeConservationProfile,
         crate::reader::HoistedClusterEpistasisTable,
     )> {
-        let (clade, hoisted, _) = self.build_hoisted_epistasis_table_with_clade_and_3d(
+        self.build_hoisted_epistasis_table_with_clade_and_policy(
             selector,
             filtered_seqs,
             max_active_cols,
             top_k,
-        )?;
-        Ok((clade, hoisted))
+            pvault_core::epistasis::PottsSolvePolicy::ContactMfDcaOnly,
+        )
     }
 
-    pub(crate) fn build_hoisted_epistasis_table_with_clade_and_3d(
+    /// Builds a cache-resident [`crate::reader::HoistedClusterEpistasisTable`] alongside its
+    /// [`crate::reader::CladeConservationProfile`] with an explicit [`pvault_core::epistasis::PottsSolvePolicy`],
+    /// preserving cluster-linked `.p3d` template resolution (`INV-PLMDCA-LAZY-GATE-1`).
+    pub fn build_hoisted_epistasis_table_with_clade_and_policy(
         &self,
         selector: ClusterSelector<'_>,
         filtered_seqs: Option<&RoaringBitmap>,
         max_active_cols: usize,
         top_k: usize,
+        potts_policy: pvault_core::epistasis::PottsSolvePolicy,
     ) -> anyhow::Result<(
         crate::reader::CladeConservationProfile,
         crate::reader::HoistedClusterEpistasisTable,
-        Option<PrecomputedCluster3d>,
     )> {
         let cluster_id = self.reader.resolve_cluster(selector)?;
         let precomputed_3d = self.resolve_precomputed_cluster_3d(cluster_id);
-        let (clade, hoisted) = self.build_hoisted_epistasis_table_with_clade_and_given_3d(
+        self.build_hoisted_epistasis_table_with_options(
             cluster_id,
-            filtered_seqs,
-            max_active_cols,
-            top_k,
-            precomputed_3d.as_ref(),
-        )?;
-        Ok((clade, hoisted, precomputed_3d))
+            HoistedEpistasisBuildOptions {
+                filtered_seqs,
+                max_active_cols,
+                top_k,
+                precomputed_3d: precomputed_3d.as_ref(),
+                potts_policy,
+                ..HoistedEpistasisBuildOptions::default()
+            },
+        )
     }
 
     pub fn build_hoisted_epistasis_table_with_clade_and_given_3d(
@@ -955,29 +961,6 @@ impl<S: VaultStorage> VaultService<S> {
             options.precomputed_3d,
         );
         Ok((clade, hoisted))
-    }
-
-    /// Lazily upgrades a previously built [`HoistedClusterEpistasisTable`] (`Skip` or
-    /// `ContactMfDcaOnly`) to full generative 21-state `AsymmetricPlmDca`, atomically resetting
-    /// pre-upgrade 3D/APC gating state strictly upon solved `plmDCA` and executing the exact
-    /// canonical 3D distance annotation, contact-gating, APC background, and `top_k` truncation
-    /// sequence (`INV-PLMDCA-LAZY-GATE-1`).
-    pub fn upgrade_hoisted_table_to_plmdca_with_3d(
-        &self,
-        hoisted: &mut crate::reader::HoistedClusterEpistasisTable,
-        top_k: usize,
-        precomputed_3d: Option<&PrecomputedCluster3d>,
-    ) -> bool {
-        let candidate_top_k = if precomputed_3d.is_some() || self.structure_vault.is_some() {
-            top_k.saturating_mul(8).max(64)
-        } else {
-            top_k
-        };
-        if !hoisted.try_upgrade_potts_from_bitmasks_for_lazy_plmdca(candidate_top_k) {
-            return false;
-        }
-        self.finalize_hoisted_3d_gating_and_apc(hoisted, top_k, precomputed_3d);
-        true
     }
 
     fn finalize_hoisted_3d_gating_and_apc(
@@ -1294,7 +1277,7 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     /// Builds a cache-resident [`crate::reader::HoistedClusterEpistasisTable`] for `selector`
-    /// in a single pass over up to `256` sampled rows (`RM-43`).
+    /// in a single pass over up to `1,024` sampled rows (`RM-43`).
     pub fn build_hoisted_epistasis_table(
         &self,
         selector: ClusterSelector<'_>,
@@ -1307,6 +1290,26 @@ impl<S: VaultStorage> VaultService<S> {
             filtered_seqs,
             max_active_cols,
             top_k,
+        )?;
+        Ok(hoisted)
+    }
+
+    /// Builds a cache-resident [`crate::reader::HoistedClusterEpistasisTable`] for `selector`
+    /// with an explicit [`pvault_core::epistasis::PottsSolvePolicy`] (`INV-PLMDCA-LAZY-GATE-1`).
+    pub fn build_hoisted_epistasis_table_with_policy(
+        &self,
+        selector: ClusterSelector<'_>,
+        filtered_seqs: Option<&RoaringBitmap>,
+        max_active_cols: usize,
+        top_k: usize,
+        potts_policy: pvault_core::epistasis::PottsSolvePolicy,
+    ) -> anyhow::Result<crate::reader::HoistedClusterEpistasisTable> {
+        let (_, hoisted) = self.build_hoisted_epistasis_table_with_clade_and_policy(
+            selector,
+            filtered_seqs,
+            max_active_cols,
+            top_k,
+            potts_policy,
         )?;
         Ok(hoisted)
     }

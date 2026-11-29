@@ -15,8 +15,9 @@ use crate::chain_eval::mpnn::{
 use crate::chain_eval::{
     CachedDomainTableEntry, DomainCoverSegment, DomainTableCacheRequest, FitnessEvalOutcome,
     InitiatorMet1Exemption, SegmentPass2PolicyCtx, detect_synthetic_initiator_m1_vs_ref,
-    initial_primary_pool_pass2_policy, is_segment_non_globular_idr_or_sp_overhang,
-    pre_reduce_multidomain_cluster_plans, resolve_segment_pool_pass2_policy,
+    initial_potts_solve_policy, initial_primary_pool_pass2_policy,
+    is_segment_non_globular_idr_or_sp_overhang, pre_reduce_multidomain_cluster_plans,
+    resolve_segment_pool_pass2_policy,
 };
 use crate::diagnostics::AuditDiagnosticCode;
 use crate::dto::{ResolvedParentChain, ResolvedParentSource};
@@ -230,7 +231,7 @@ fn build_service(
 }
 
 #[test]
-fn test_lazy_plmdca_policy_skip_mfdca_and_lossless_upgrade_with_3d_parity() {
+fn test_potts_policy_skip_vs_contact_mfdca_and_3d_contact_preservation() {
     let dir = tempfile::tempdir().expect("tempdir");
     let centroid = make_diverse_seq(96, 0x1010_2020);
     let centroid_res = parse_res(&centroid);
@@ -239,7 +240,7 @@ fn test_lazy_plmdca_policy_skip_mfdca_and_lossless_upgrade_with_3d_parity() {
     let svc = build_service(dir.path(), &sto, Vec::new(), None);
     let cid_deep = ClusterId::new(0).expect("cid 0");
 
-    let (clade_skip, mut tbl_skip) = svc
+    let (clade_skip, tbl_skip) = svc
         .build_hoisted_epistasis_table_with_options(
             cid_deep,
             HoistedEpistasisBuildOptions {
@@ -251,7 +252,7 @@ fn test_lazy_plmdca_policy_skip_mfdca_and_lossless_upgrade_with_3d_parity() {
             },
         )
         .expect("skip build");
-    let (clade_mfdca, mut tbl_mfdca) = svc
+    let (clade_mfdca, tbl_mfdca) = svc
         .build_hoisted_epistasis_table_with_options(
             cid_deep,
             HoistedEpistasisBuildOptions {
@@ -263,93 +264,96 @@ fn test_lazy_plmdca_policy_skip_mfdca_and_lossless_upgrade_with_3d_parity() {
             },
         )
         .expect("mfdca build");
-    let (clade_eager, tbl_eager) = svc
-        .build_hoisted_epistasis_table_with_options(
-            cid_deep,
-            HoistedEpistasisBuildOptions {
-                max_active_cols: 48,
-                top_k: 16,
-                precomputed_3d: Some(&p3d),
-                potts_policy: PottsSolvePolicy::GenerativePlmDca,
-                ..HoistedEpistasisBuildOptions::default()
-            },
-        )
-        .expect("eager plmdca build");
 
     assert!(
-        clade_eager.neff >= 64.0,
+        clade_mfdca.neff >= 64.0,
         "fixture must exceed Neff>=64 threshold, got {}",
-        clade_eager.neff
+        clade_mfdca.neff
     );
-    assert_eq!(clade_skip.neff, clade_eager.neff);
-    assert_eq!(clade_mfdca.neff, clade_eager.neff);
+    assert_eq!(clade_skip.neff, clade_mfdca.neff);
     assert!(tbl_skip.potts_model().is_none());
     assert_eq!(tbl_mfdca.potts_regime(), PottsSolverRegime::DualWoodbury);
+    assert_eq!(tbl_skip.gating_mode, EpistasisGatingMode::Contact3dGated);
+    assert_eq!(tbl_mfdca.gating_mode, EpistasisGatingMode::Contact3dGated);
     assert_eq!(
-        tbl_eager.potts_regime(),
-        PottsSolverRegime::AsymmetricPlmDca
+        tbl_skip.dms_delta_e, tbl_mfdca.dms_delta_e,
+        "Skip vs ContactMfDcaOnly must produce 0.0 ULP bit-identical GEMME/indep DMS matrices"
     );
-    assert_eq!(tbl_eager.gating_mode, EpistasisGatingMode::Contact3dGated);
+    assert_eq!(
+        tbl_skip.dms_delta_e_epistatic(),
+        tbl_mfdca.dms_delta_e_epistatic(),
+        "Skip vs ContactMfDcaOnly must produce 0.0 ULP bit-identical GEMME epistatic matrices"
+    );
     assert!(
         !tbl_mfdca.epistasis_report.top_couplings.is_empty(),
-        "ContactMfDcaOnly must still surface direct contacts for unanchored include_epistasis"
-    );
-
-    // Lossless lazy upgrade from both Skip and ContactMfDcaOnly must match eager plmDCA bit-for-bit,
-    // including 3D distance annotations and gating mode!
-    assert!(svc.upgrade_hoisted_table_to_plmdca_with_3d(&mut tbl_skip, 16, Some(&p3d)));
-    assert!(svc.upgrade_hoisted_table_to_plmdca_with_3d(&mut tbl_mfdca, 16, Some(&p3d)));
-    assert_eq!(tbl_skip.potts_regime(), PottsSolverRegime::AsymmetricPlmDca);
-    assert_eq!(
-        tbl_mfdca.potts_regime(),
-        PottsSolverRegime::AsymmetricPlmDca
-    );
-    assert_eq!(tbl_skip.gating_mode, tbl_eager.gating_mode);
-    assert_eq!(tbl_mfdca.gating_mode, tbl_eager.gating_mode);
-    assert_eq!(tbl_skip.potts_model(), tbl_eager.potts_model());
-    assert_eq!(tbl_mfdca.potts_model(), tbl_eager.potts_model());
-    assert_eq!(
-        tbl_skip.epistasis_report.top_couplings,
-        tbl_eager.epistasis_report.top_couplings
-    );
-    assert_eq!(
-        tbl_mfdca.epistasis_report.top_couplings,
-        tbl_eager.epistasis_report.top_couplings
+        "ContactMfDcaOnly must surface direct contacts for include_epistasis/dms_span"
     );
     assert!(
-        tbl_skip
+        tbl_mfdca
             .epistasis_report
             .top_couplings
             .iter()
             .any(|c| c.distance_angstroms.is_some()),
-        "lazy upgrade with 3D must preserve distance_angstroms"
+        "ContactMfDcaOnly with 3D must preserve distance_angstroms"
     );
 }
 
 #[test]
-fn test_lazy_plmdca_shallow_upgrade_abstains_without_dropping_3d_gating() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let centroid = make_diverse_seq(96, 0x1010_2020);
-    let centroid_res = parse_res(&centroid);
-    let sto = build_deep_plmdca_stockholm("SHALLOW_DOM", "PF99002", &centroid, &[15, 30], 8);
-    let p3d = build_precomputed_p3d("SHALLOW_DOM_CENTROID", &centroid_res);
-    let svc = build_service(dir.path(), &sto, Vec::new(), None);
-    let cid_shallow = ClusterId::new(0).expect("cid 0");
-    let (_clade_sh, mut tbl_shallow) = svc
-        .build_hoisted_epistasis_table_with_options(
-            cid_shallow,
-            HoistedEpistasisBuildOptions {
-                max_active_cols: 48,
-                top_k: 16,
-                precomputed_3d: Some(&p3d),
-                potts_policy: PottsSolvePolicy::Skip,
-                ..HoistedEpistasisBuildOptions::default()
-            },
-        )
-        .expect("shallow build");
-    assert_eq!(tbl_shallow.gating_mode, EpistasisGatingMode::Contact3dGated);
-    assert!(!tbl_shallow.try_upgrade_potts_from_bitmasks_for_lazy_plmdca(16));
-    assert_eq!(tbl_shallow.gating_mode, EpistasisGatingMode::Contact3dGated);
+fn test_initial_potts_solve_policy_routes_only_primary_epistasis_and_dms_to_mfdca() {
+    let fasta = ">Q\nACDEFGHIKLMNPQRSTVWY\n";
+    let base = ConstructAuditQuery::new(fasta);
+    assert_eq!(
+        initial_potts_solve_policy(&base, true),
+        PottsSolvePolicy::Skip
+    );
+    assert_eq!(
+        initial_potts_solve_policy(&base, false),
+        PottsSolvePolicy::Skip
+    );
+
+    let mut q_cid = ConstructAuditQuery::new(fasta);
+    q_cid.cluster_selector = Some(pvault_query::reader::ClusterSelector::ByFamily("PF99101"));
+    assert_eq!(
+        initial_potts_solve_policy(&q_cid, true),
+        PottsSolvePolicy::Skip
+    );
+
+    let mut q_rescue = ConstructAuditQuery::new(fasta);
+    q_rescue.include_rescue = true;
+    assert_eq!(
+        initial_potts_solve_policy(&q_rescue, true),
+        PottsSolvePolicy::Skip
+    );
+
+    let batch = vec![fasta.to_owned()];
+    let mut q_batch = ConstructAuditQuery::new(fasta);
+    q_batch.batch_construct_seqs = Some(&batch);
+    assert_eq!(
+        initial_potts_solve_policy(&q_batch, true),
+        PottsSolvePolicy::Skip
+    );
+
+    let mut q_epi = ConstructAuditQuery::new(fasta);
+    q_epi.include_epistasis = true;
+    assert_eq!(
+        initial_potts_solve_policy(&q_epi, true),
+        PottsSolvePolicy::ContactMfDcaOnly
+    );
+    assert_eq!(
+        initial_potts_solve_policy(&q_epi, false),
+        PottsSolvePolicy::Skip
+    );
+
+    let mut q_dms = ConstructAuditQuery::new(fasta);
+    q_dms.dms_span = ConstructSpan1::from_raw_1based(1, 10);
+    assert_eq!(
+        initial_potts_solve_policy(&q_dms, true),
+        PottsSolvePolicy::ContactMfDcaOnly
+    );
+    assert_eq!(
+        initial_potts_solve_policy(&q_dms, false),
+        PottsSolvePolicy::Skip
+    );
 }
 
 #[test]

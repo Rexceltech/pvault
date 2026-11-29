@@ -114,8 +114,7 @@ impl HoistedClusterEpistasisTable {
                 neff_clean,
             );
         let has_potts_cols = !potts_active_cols.is_empty();
-        let fitness_model =
-            self.resolve_encodable_fitness_model(c_len, has_epistatic_dms, has_potts_cols);
+        let fitness_model = self.resolve_encodable_fitness_model(c_len, has_epistatic_dms);
         let flags = (u8::from(has_epistatic_dms) * PVEP_FLAG_HAS_EPISTATIC_DMS)
             | (u8::from(has_potts_cols) * PVEP_FLAG_HAS_POTTS_ACTIVE_COLS);
 
@@ -194,7 +193,6 @@ impl HoistedClusterEpistasisTable {
         &self,
         c_len: usize,
         has_epistatic_dms: bool,
-        has_potts_cols: bool,
     ) -> EpistaticFitnessModel {
         match self.fitness_model {
             EpistaticFitnessModel::IndependentDirichlet => {
@@ -202,22 +200,6 @@ impl HoistedClusterEpistasisTable {
             }
             EpistaticFitnessModel::GemmeTraceAndMinDist => {
                 if c_len >= 2 && has_epistatic_dms {
-                    EpistaticFitnessModel::GemmeTraceAndMinDist
-                } else {
-                    EpistaticFitnessModel::IndependentDirichlet
-                }
-            }
-            EpistaticFitnessModel::PottsDirectCoupling => {
-                if c_len >= 2 && !has_epistatic_dms && has_potts_cols {
-                    EpistaticFitnessModel::PottsDirectCoupling
-                } else {
-                    EpistaticFitnessModel::IndependentDirichlet
-                }
-            }
-            EpistaticFitnessModel::GemmePlusPottsEnsemble => {
-                if c_len >= 2 && has_epistatic_dms && has_potts_cols {
-                    EpistaticFitnessModel::GemmePlusPottsEnsemble
-                } else if c_len >= 2 && has_epistatic_dms {
                     EpistaticFitnessModel::GemmeTraceAndMinDist
                 } else {
                     EpistaticFitnessModel::IndependentDirichlet
@@ -603,7 +585,7 @@ fn validate_pvep_state_machine(hdr: &ParsedPvepHeader) -> anyhow::Result<()> {
     if hdr.has_potts_cols {
         if !hdr.potts_regime.is_solved() {
             anyhow::bail!(
-                "PVEP has_potts_cols requires solved potts_regime (4, 5, or 6), got {:?}",
+                "PVEP has_potts_cols requires solved potts_regime (4 or 5), got {:?}",
                 hdr.potts_regime
             );
         }
@@ -661,24 +643,8 @@ fn validate_pvep_state_machine(hdr: &ParsedPvepHeader) -> anyhow::Result<()> {
                 hdr.has_epistatic_dms
             );
         }
-        EpistaticFitnessModel::PottsDirectCoupling
-            if hdr.c_len < 2 || hdr.has_epistatic_dms || !hdr.has_potts_cols =>
-        {
-            anyhow::bail!(
-                "PVEP PottsDirectCoupling requires c_len >= 2, !has_epistatic_dms, and has_potts_cols"
-            );
-        }
-        EpistaticFitnessModel::GemmePlusPottsEnsemble
-            if hdr.c_len < 2 || !hdr.has_epistatic_dms || !hdr.has_potts_cols =>
-        {
-            anyhow::bail!(
-                "PVEP GemmePlusPottsEnsemble requires c_len >= 2, has_epistatic_dms, and has_potts_cols"
-            );
-        }
         EpistaticFitnessModel::IndependentDirichlet
-        | EpistaticFitnessModel::GemmeTraceAndMinDist
-        | EpistaticFitnessModel::PottsDirectCoupling
-        | EpistaticFitnessModel::GemmePlusPottsEnsemble => Ok(()),
+        | EpistaticFitnessModel::GemmeTraceAndMinDist => Ok(()),
     }
 }
 
@@ -813,7 +779,7 @@ fn parse_pvep_header(bytes: &[u8]) -> anyhow::Result<ParsedPvepHeader> {
     let potts_regime = PottsSolverRegime::from_u8(bytes[48])
         .ok_or_else(|| anyhow::anyhow!("Invalid PVEP potts_regime discriminant {}", bytes[48]))?;
     if bytes[49..PVEP_HEADER_BYTES].iter().any(|&b| b != 0) {
-        anyhow::bail!("PVEP v5 reserved header bytes 49..56 must be zero");
+        anyhow::bail!("PVEP v6 reserved header bytes 49..56 must be zero");
     }
     let has_epistatic_dms = (flags & PVEP_FLAG_HAS_EPISTATIC_DMS) != 0;
     let has_potts_cols = (flags & PVEP_FLAG_HAS_POTTS_ACTIVE_COLS) != 0;

@@ -293,7 +293,19 @@ impl<S: VaultStorage> VaultEpistasisExt<S> for VaultReader<S> {
         clade_profile: &CladeConservationProfile,
         construct_residues: &[Residue],
     ) -> anyhow::Result<ConstructFitnessSummary> {
-        let hoisted = self.build_hoisted_epistasis_table(cluster_id, clade_profile, None, None)?;
+        let hoisted = self.build_hoisted_epistasis_table_with_potts_policy(
+            HoistedTableBuildSpec {
+                cluster_id,
+                clade_profile,
+                filtered_seqs: None,
+                epistasis_report: None,
+                max_active_cols: 32,
+                top_k: 16,
+                apc_init: pvault_core::epistasis::ApcMiInitMode::ComputeIfDeep,
+            },
+            PottsColumnScope::FullOccupancyFiltered,
+            pvault_core::epistasis::PottsSolvePolicy::Skip,
+        )?;
         Ok(hoisted.evaluate_construct_residues(construct_residues))
     }
 
@@ -342,7 +354,7 @@ impl<S: VaultStorage> VaultEpistasisExt<S> for VaultReader<S> {
             self,
             spec,
             PottsColumnScope::FullOccupancyFiltered,
-            pvault_core::epistasis::PottsSolvePolicy::GenerativePlmDca,
+            pvault_core::epistasis::PottsSolvePolicy::ContactMfDcaOnly,
         )
     }
 
@@ -355,7 +367,7 @@ impl<S: VaultStorage> VaultEpistasisExt<S> for VaultReader<S> {
             self,
             spec,
             potts_scope,
-            pvault_core::epistasis::PottsSolvePolicy::GenerativePlmDca,
+            pvault_core::epistasis::PottsSolvePolicy::ContactMfDcaOnly,
         )
     }
 
@@ -451,17 +463,6 @@ fn build_hoisted_epistasis_table_inner<S: VaultStorage>(
         match potts_policy {
             pvault_core::epistasis::PottsSolvePolicy::Skip => table,
             pvault_core::epistasis::PottsSolvePolicy::ContactMfDcaOnly => table
-                .with_potts_from_flat_msa(
-                    &pop.flat_msa,
-                    pop.sampled_rows,
-                    spec.top_k,
-                    PottsSolverConfig {
-                        backend: pvault_core::epistasis::PottsSolverBackend::ForceDualWoodbury,
-                        column_scope: potts_scope,
-                        ..PottsSolverConfig::default()
-                    },
-                ),
-            pvault_core::epistasis::PottsSolvePolicy::GenerativePlmDca => table
                 .with_potts_from_flat_msa(
                     &pop.flat_msa,
                     pop.sampled_rows,

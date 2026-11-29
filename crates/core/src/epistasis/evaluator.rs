@@ -23,9 +23,9 @@ use super::msa_mi::{
 };
 use super::parsers::{format_top_defect, parse_labeled_construct_sequence_tolerant_into};
 use super::potts::{
-    HoistedPottsWtContext, MAX_POTTS_ACTIVE_COLS, PottsColumnScope, PottsDirectCouplingModel,
-    PottsDirectCouplingPair, PottsSolveOutcome, PottsSolverBackend, PottsSolverConfig,
-    PottsSolverRegime, solve_potts_from_bitmasks, solve_potts_from_flat_msa,
+    MAX_POTTS_ACTIVE_COLS, PottsColumnScope, PottsDirectCouplingModel, PottsDirectCouplingPair,
+    PottsSolveOutcome, PottsSolverBackend, PottsSolverConfig, PottsSolverRegime,
+    solve_potts_from_bitmasks, solve_potts_from_flat_msa,
 };
 use super::{
     DEFAULT_DMS_TOP_K, EPISTASIS_MARGINAL_SUPPORT_KAPPA, EPISTASIS_PMI_CONTINUITY_TAU,
@@ -2167,7 +2167,7 @@ impl HoistedClusterEpistasisTable {
     }
 
     /// Returns the solved zero-sum-gauge [`PottsDirectCouplingModel`], lazily reconstructing from
-    /// active-column bitmasks on first access when decoded via `PVEP` v5 (`DeferredFromWire`).
+    /// active-column bitmasks on first access when decoded via `PVEP` v6 (`DeferredFromWire`).
     #[must_use]
     pub fn potts_model(&self) -> Option<&PottsDirectCouplingModel> {
         match &self.potts_state {
@@ -2180,7 +2180,11 @@ impl HoistedClusterEpistasisTable {
                             PottsSolverBackend::ForcePrimalCholesky
                         }
                         PottsSolverRegime::DualWoodbury => PottsSolverBackend::ForceDualWoodbury,
-                        _ => PottsSolverBackend::Auto,
+                        PottsSolverRegime::AbstainedLowNeff
+                        | PottsSolverRegime::AbstainedTooManyActiveCols
+                        | PottsSolverRegime::AbstainedSingular => {
+                            return PottsSolveOutcome::abstained(deferred.regime);
+                        }
                     };
                     solve_potts_from_bitmasks(
                         &self.col_residue_masks,
@@ -2277,40 +2281,6 @@ impl HoistedClusterEpistasisTable {
         );
         self.apply_potts_solve_outcome(outcome, top_k_budget);
         self
-    }
-
-    /// Lazily upgrades this hoisted table to generative 21-state `AsymmetricPlmDca` directly
-    /// from its lossless `col_residue_masks` (`INV-PLMDCA-LAZY-GATE-1`).
-    ///
-    /// Returns `true` iff a fresh `AsymmetricPlmDca` model solved cleanly and atomically reset
-    /// pre-upgrade 3D/APC gating state (`gating_mode = ApcBackgroundCorrected`, `contacts_3d = None`,
-    /// cleared `apc_background`, and freshly ranked `top_couplings` with zero stale pre-upgrade
-    /// `distance_angstroms`), ready for the caller's canonical 3D annotation & contact-gating pass.
-    /// Returns `false` leaving `self` completely untouched if already solved as `AsymmetricPlmDca`,
-    /// below `MIN_EPISTASIS_PAIRWISE_NEFF`, or if `plmDCA` abstains.
-    pub fn try_upgrade_potts_from_bitmasks_for_lazy_plmdca(&mut self, top_k_budget: usize) -> bool {
-        if self.effective_neff < MIN_EPISTASIS_PAIRWISE_NEFF
-            || self.potts_regime() == PottsSolverRegime::AsymmetricPlmDca
-        {
-            return false;
-        }
-        let outcome = solve_potts_from_bitmasks(
-            &self.col_residue_masks,
-            usize::from(self.sampled_rows),
-            self.effective_neff,
-            None,
-            PottsSolverConfig::default(),
-        );
-        let Some(model) = outcome.model else {
-            return false;
-        };
-        self.gating_mode = EpistasisGatingMode::ApcBackgroundCorrected;
-        self.contacts_3d = None;
-        self.clear_apc_background();
-        self.epistasis_report.top_couplings.clear();
-        self.potts_state = PottsTableState::Solved(Box::new(model));
-        self.upgrade_epistasis_report_with_potts(top_k_budget);
-        true
     }
 
     fn apply_potts_solve_outcome(&mut self, outcome: PottsSolveOutcome, top_k_budget: usize) {
@@ -2652,15 +2622,6 @@ impl HoistedClusterEpistasisTable {
         self.effective_neff = sanitize_effective_neff(effective_neff);
         if self.effective_neff < MIN_EPISTASIS_PAIRWISE_NEFF {
             self.potts_state = PottsTableState::Abstained(PottsSolverRegime::AbstainedLowNeff);
-            self.fitness_model = match self.fitness_model {
-                EpistaticFitnessModel::PottsDirectCoupling => {
-                    EpistaticFitnessModel::IndependentDirichlet
-                }
-                EpistaticFitnessModel::GemmePlusPottsEnsemble => {
-                    EpistaticFitnessModel::GemmeTraceAndMinDist
-                }
-                other => other,
-            };
         } else {
             match &mut self.potts_state {
                 PottsTableState::Solved(model) => {
@@ -5532,121 +5493,6 @@ impl HoistedWtEpistasisContext {
     #[must_use]
     pub fn construct_pos_to_col(&self, pos_0based: usize) -> Option<usize> {
         self.construct_to_col.get(pos_0based).copied().flatten()
-    }
-
-    /// Prepares a hoisted WT Potts Hamiltonian context for `O(1)` single-mutant $\Delta H$ and
-    /// `O(d * R)` multi-mutant $\Delta J$ / $\Delta H$ scoring when `table.potts_model()` is solved.
-    ///
-    /// Calibrates [`HoistedPottsWtContext::delta_j_scale`] once in $O(20 K)$ via single-pass `f64`
-    /// Welford centered standard deviation matching WT-relative total table scores (`dms_delta_e` in
-    /// bits) against unshrunk full Potts single-mutant shifts (`single_delta_h_nats * LOG2_E`),
-    /// preserving `INV-MSA-POOL-QUALITY-1` monotonic depth shrinkage (`INV-POTTS-FIDELITY-5`).
-    #[must_use]
-    #[expect(
-        clippy::cast_precision_loss,
-        clippy::cast_possible_truncation,
-        reason = "Shared pair count <= 256 * 19 = 4864 fits losslessly in f64; bounded scale ratio in [0.1, 4.0] fits in f32"
-    )]
-    pub fn prepare_potts_wt_context(
-        &self,
-        table: &HoistedClusterEpistasisTable,
-    ) -> Option<HoistedPottsWtContext> {
-        let model = table.potts_model()?;
-        let mut potts_wt = model.prepare_wt_context(&self.wt_at_col);
-        if potts_wt.capability() != super::PottsModelCapability::GenerativeFitnessAndContacts {
-            return Some(potts_wt);
-        }
-
-        let mut count = 0usize;
-        let mut mean_t = 0.0f64;
-        let mut m2_t = 0.0f64;
-        let mut mean_p = 0.0f64;
-        let mut m2_p = 0.0f64;
-        for &col_u16 in model.active_cols() {
-            let col = usize::from(col_u16);
-            let Some(wt_res) = self.wt_at_col.get(col).copied().flatten() else {
-                continue;
-            };
-            let Some(wt_idx) = super::canonical_aa_index(wt_res) else {
-                continue;
-            };
-            let Some(table_row) = table.dms_delta_e.get(col) else {
-                continue;
-            };
-            let wt_table = table_row[wt_idx];
-            if !wt_table.is_finite() {
-                continue;
-            }
-            for (aa_idx, &mut_res) in Residue::ALL[..20].iter().enumerate() {
-                if aa_idx == wt_idx {
-                    continue;
-                }
-                let t_val = f64::from(table_row[aa_idx] - wt_table);
-                let p_val = f64::from(potts_wt.single_delta_h_nats(model, col, mut_res))
-                    * core::f64::consts::LOG2_E;
-                if t_val.is_finite() && p_val.is_finite() {
-                    count += 1;
-                    let n_f = count as f64;
-                    let dt = t_val - mean_t;
-                    mean_t += dt / n_f;
-                    m2_t += dt * (t_val - mean_t);
-                    let dp = p_val - mean_p;
-                    mean_p += dp / n_f;
-                    m2_p += dp * (p_val - mean_p);
-                }
-            }
-        }
-        if count >= 20 {
-            let n_f = count as f64;
-            let sigma_t = (m2_t / n_f).sqrt();
-            let sigma_p = (m2_p / n_f).sqrt();
-            if sigma_t.is_finite() && sigma_p.is_finite() && sigma_t >= 1e-6 && sigma_p >= 1e-6 {
-                potts_wt = potts_wt.with_delta_j_scale((sigma_t / sigma_p) as f32);
-            }
-        }
-        Some(potts_wt)
-    }
-
-    /// Evaluates full Potts `Delta H` (bits) and variance-matched multi-mutant pairwise `Delta J`
-    /// (bits, scaled by [`HoistedPottsWtContext::delta_j_scale`]) for `muts` (`(wt_pos_0based,
-    /// mut_aa)`) relative to the hoisted WT construct.
-    #[must_use]
-    pub fn evaluate_wt_potts_delta_bits(
-        &self,
-        table: &HoistedClusterEpistasisTable,
-        potts_wt: &HoistedPottsWtContext,
-        muts: &[(usize, Residue)],
-    ) -> (f32, f32) {
-        let Some(model) = table.potts_model() else {
-            return (0.0, 0.0);
-        };
-        let mut col_muts: Vec<(usize, Residue, Residue)> = Vec::with_capacity(muts.len());
-        for &(pos_0based, mut_aa) in muts {
-            let Some(col_idx) = self.construct_pos_to_col(pos_0based) else {
-                continue;
-            };
-            let Some(wt_aa) = self.wt_at_col.get(col_idx).copied().flatten() else {
-                continue;
-            };
-            if let Some(existing) = col_muts.iter_mut().find(|(c, _, _)| *c == col_idx) {
-                existing.2 = mut_aa;
-            } else {
-                col_muts.push((col_idx, wt_aa, mut_aa));
-            }
-        }
-        col_muts.retain(|&(_, wt_aa, mut_aa)| wt_aa != mut_aa);
-        if col_muts.is_empty() {
-            return (0.0, 0.0);
-        }
-        let raw_delta_j_bits = model.shrunk_multi_mutant_delta_j_bits(&col_muts);
-        let scaled_delta_j = raw_delta_j_bits * potts_wt.delta_j_scale();
-        let delta_j_bits = if scaled_delta_j.is_finite() {
-            scaled_delta_j
-        } else {
-            0.0
-        };
-        let delta_h_bits = potts_wt.shrunk_delta_h_bits_from_col_mutations(model, &col_muts);
-        (delta_h_bits, delta_j_bits)
     }
 
     /// Evaluates `muts` (`(wt_pos_0based, mut_aa)`) relative to the hoisted WT construct in $O(d)$

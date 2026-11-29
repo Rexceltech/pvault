@@ -23,8 +23,7 @@ use pvault_core::biophysics::{
 };
 use pvault_core::epistasis::{
     ColumnEpistasisReport, ConstructFitnessSummary, EpistasisGatingMode, FitnessScope,
-    GLOCAL_MIN_DOMAIN_LEN, MIN_EPISTASIS_PAIRWISE_NEFF, MutationalEffectClass,
-    PairwiseIndelIdentity, PottsSolvePolicy, PottsSolverRegime,
+    GLOCAL_MIN_DOMAIN_LEN, MutationalEffectClass, PairwiseIndelIdentity, PottsSolvePolicy,
     compute_pairwise_indel_consistent_identity,
 };
 use pvault_core::types::{
@@ -644,51 +643,21 @@ pub(super) fn drop_leading_residue_from_map(
     DomainResidueMap::from_segments_0based(&shifted_segs, seq_len)
 }
 
-/// Resolves the initial [`PottsSolvePolicy`] for a chain or domain before violation/fitness
-/// evaluation (`INV-PLMDCA-LAZY-GATE-1`).
+/// Resolves the [`PottsSolvePolicy`] for a chain or domain (`INV-PLMDCA-LAZY-GATE-1`).
+///
+/// Only primary domains requesting direct-contact co-evolution (`include_epistasis`) or windowed
+/// DMS (`dms_span`) solve fast closed-form `ContactMfDcaOnly`; all fitness-only, rescue, batch,
+/// and non-primary domain paths use `Skip`.
 #[inline]
-const fn initial_potts_solve_policy(
+pub(crate) const fn initial_potts_solve_policy(
     query: &ConstructAuditQuery<'_>,
-    explicit_parent: Option<&ResolvedParentChain>,
     is_primary_domain: bool,
 ) -> PottsSolvePolicy {
-    if explicit_parent.is_some() || query.cluster_selector.is_some() || query.include_rescue {
-        return PottsSolvePolicy::GenerativePlmDca;
-    }
-    if is_primary_domain && (query.batch_construct_seqs.is_some() || query.dms_span.is_some()) {
-        return PottsSolvePolicy::GenerativePlmDca;
-    }
-    if is_primary_domain && query.include_epistasis {
-        return PottsSolvePolicy::ContactMfDcaOnly;
-    }
-    PottsSolvePolicy::Skip
-}
-
-#[inline]
-const fn potts_policy_rank(policy: PottsSolvePolicy) -> u8 {
-    match policy {
-        PottsSolvePolicy::Skip => 0,
-        PottsSolvePolicy::ContactMfDcaOnly => 1,
-        PottsSolvePolicy::GenerativePlmDca => 2,
-    }
-}
-
-/// Returns the lattice supremum under `Skip < ContactMfDcaOnly < GenerativePlmDca`.
-#[inline]
-pub(crate) const fn join_potts_policy(
-    a: PottsSolvePolicy,
-    b: PottsSolvePolicy,
-) -> PottsSolvePolicy {
-    if potts_policy_rank(a) >= potts_policy_rank(b) {
-        a
+    if is_primary_domain && (query.include_epistasis || query.dms_span.is_some()) {
+        PottsSolvePolicy::ContactMfDcaOnly
     } else {
-        b
+        PottsSolvePolicy::Skip
     }
-}
-
-#[inline]
-const fn potts_policy_satisfies(cached: PottsSolvePolicy, required: PottsSolvePolicy) -> bool {
-    potts_policy_rank(cached) >= potts_policy_rank(required)
 }
 
 /// Computes the exact set-union length of `TopologySpanKind::LowComplexityIdr` and
@@ -895,15 +864,14 @@ pub(crate) fn pre_reduce_multidomain_cluster_plans(
             seg.is_primary,
             &mut lazy_topo_spans,
         );
-        let potts_policy =
-            initial_potts_solve_policy(ctx.query, ctx.explicit_parent, seg.is_primary);
+        let potts_policy = initial_potts_solve_policy(ctx.query, seg.is_primary);
         let use_primary_3d = seg.is_primary && has_primary_3d;
         if let Some(existing) = plans
             .iter_mut()
             .find(|p| p.cluster_id == seg.hit.cluster_id)
         {
             existing.pass2_policy = existing.pass2_policy.join(pass2_policy);
-            existing.potts_policy = join_potts_policy(existing.potts_policy, potts_policy);
+            existing.potts_policy = existing.potts_policy.join(potts_policy);
             existing.use_primary_3d |= use_primary_3d;
         } else {
             plans.push(PreReducedClusterBuildPlan {
@@ -3340,23 +3308,11 @@ struct MultidomainPhaseBInput<'a> {
     has_explicit_reference_parent: bool,
 }
 
-struct SingleChainLazyUpgradeCtx<'a> {
-    eval_in: &'a CladeEpistasisEvalInput<'a>,
-    explicit_cluster_selector: bool,
-    target_core: Option<TargetCoreView<'a>>,
-    mature_starts_at_pos0: bool,
-    parent_match: &'a ClusterParentMatch,
-    clade_profile: &'a CladeConservationProfile,
-    violations: &'a [ConstructColumnViolationDto],
-    unanchored_guard: FitnessUnanchoredGuard,
-    hoisted: &'a mut HoistedClusterEpistasisTable,
-}
-
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     fn finalize_multidomain_windows_phase_b(
         self,
         phase_b: &MultidomainPhaseBInput<'_>,
-        table_cache: &mut [CachedDomainTableEntry],
+        table_cache: &[CachedDomainTableEntry],
         pending_windows: Vec<PendingMultidomainWindow>,
         state: &mut MultiDomainEvalState,
         mpnn_cache: &mut super::mpnn::ChainMpnnCache,
@@ -3373,21 +3329,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             || FitnessViolationSeverityCap::from_violations(&state.merged_violations)
                 == FitnessViolationSeverityCap::UltraconservedError
             || has_high_confidence_core_deletion(&state.merged_violations, anchoring);
-
-        if will_score_fitness {
-            let top_k = query.top_k.clamp(1, 32);
-            for entry in table_cache.iter_mut() {
-                let entry_p3d = entry
-                    .use_primary_3d
-                    .then_some(eval_in.pre_resolved_3d)
-                    .flatten();
-                let _ = self.upgrade_hoisted_table_to_plmdca_with_3d(
-                    &mut entry.hoisted,
-                    top_k,
-                    entry_p3d,
-                );
-            }
-        }
 
         for pending in pending_windows {
             let seg = &segments[pending.seg_idx];
@@ -3452,59 +3393,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     chain.residues.len(),
                 ));
             }
-        }
-    }
-
-    fn maybe_lazy_upgrade_single_chain_plmdca(self, ctx: &mut SingleChainLazyUpgradeCtx<'_>) {
-        if ctx.hoisted.potts_regime() == PottsSolverRegime::AsymmetricPlmDca
-            || ctx.hoisted.effective_neff < MIN_EPISTASIS_PAIRWISE_NEFF
-            || ctx.eval_in.explicit_parent.is_some()
-            || ctx.explicit_cluster_selector
-            || ctx.parent_match.is_exact()
-        {
-            return;
-        }
-        let Some(mature) = ctx.target_core else {
-            return;
-        };
-        let has_violation_escalation = FitnessViolationSeverityCap::from_violations(ctx.violations)
-            == FitnessViolationSeverityCap::UltraconservedError
-            || has_high_confidence_core_deletion(ctx.violations, ctx.unanchored_guard.anchoring)
-            || ctx.unanchored_guard.has_unanchored_impossible_site;
-        let has_radical_core =
-            !has_violation_escalation && ctx.eval_in.pre_resolved_3d.is_some() && {
-                let parent_res = match ctx.parent_match {
-                    ClusterParentMatch::HighIdentityMember { residues, .. } => residues.as_slice(),
-                    ClusterParentMatch::CentroidOnly { .. }
-                    | ClusterParentMatch::ExactMember { .. } => {
-                        ctx.hoisted.centroid_residues.as_slice()
-                    }
-                };
-                let eval_mature = if detect_synthetic_initiator_m1_vs_ref(
-                    mature.residues(),
-                    parent_res,
-                    ctx.mature_starts_at_pos0,
-                )
-                .is_exempt()
-                {
-                    &mature.residues()[1..]
-                } else {
-                    mature.residues()
-                };
-                has_parent_relative_radical_buried_core_mutation(&RadicalBuriedCoreCheck {
-                    mature_residues: eval_mature,
-                    parent_residues: parent_res,
-                    clade_profile: ctx.clade_profile,
-                    hoisted: ctx.hoisted,
-                    p3d_opt: ctx.eval_in.pre_resolved_3d,
-                })
-            };
-        if has_violation_escalation || has_radical_core {
-            let _ = self.upgrade_hoisted_table_to_plmdca_with_3d(
-                ctx.hoisted,
-                ctx.eval_in.query.top_k.clamp(1, 32),
-                ctx.eval_in.pre_resolved_3d,
-            );
         }
     }
 }
@@ -3751,11 +3639,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 .unwrap_or(PreReducedClusterBuildPlan {
                     cluster_id: seg.hit.cluster_id,
                     pass2_policy: initial_primary_pool_pass2_policy(query, eval_in.explicit_parent),
-                    potts_policy: initial_potts_solve_policy(
-                        query,
-                        eval_in.explicit_parent,
-                        seg.is_primary,
-                    ),
+                    potts_policy: initial_potts_solve_policy(query, seg.is_primary),
                     use_primary_3d: p3d_opt.is_some(),
                 });
             let Some(cache_idx) = self.ensure_domain_table_cached(
@@ -3852,12 +3736,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let pending_windows =
             self.evaluate_multidomain_phase_a_windows(&phase_ctx, &mut table_cache, &mut state);
 
-        // Phase B (`INV-PLMDCA-LAZY-GATE-1`): upgrade participating domains to generative `plmDCA`
-        // preserving each domain's original `precomputed_3d` scope strictly when multi-domain
-        // mutational fitness will actually score (Conditions (a)-(d)).
+        // Phase B: score multi-domain mutational fitness or record mature coverage.
         self.finalize_multidomain_windows_phase_b(
             &phase_ctx,
-            &mut table_cache,
+            &table_cache,
             pending_windows,
             &mut state,
             mpnn_cache,
@@ -3884,14 +3766,14 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let (target_pass2, target_potts, target_use_3d) = if let Some(pos) = existing_pos {
             let entry = &table_cache[pos];
             if entry.pass2_policy.satisfies(req.pass2_policy)
-                && potts_policy_satisfies(entry.potts_policy, req.potts_policy)
+                && entry.potts_policy.satisfies(req.potts_policy)
                 && (!req_use_primary_3d || entry.use_primary_3d)
             {
                 return Some(pos);
             }
             (
                 entry.pass2_policy.join(req.pass2_policy),
-                join_potts_policy(entry.potts_policy, req.potts_policy),
+                entry.potts_policy.join(req.potts_policy),
                 entry.use_primary_3d || req_use_primary_3d,
             )
         } else {
@@ -4459,7 +4341,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             .is_some_and(roaring::RoaringBitmap::is_empty);
         let target_core =
             resolve_target_core_view_for_fitness(chain, query.intent, eval_in.cleavage_opts);
-        let potts_policy = initial_potts_solve_policy(query, eval_in.explicit_parent, true);
+        let potts_policy = initial_potts_solve_policy(query, true);
         let pass2_policy = initial_primary_pool_pass2_policy(query, eval_in.explicit_parent);
         let loaded = arch.primary_cluster_id().and_then(|cid| {
             self.build_hoisted_epistasis_table_with_options(
@@ -4578,13 +4460,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let ResolvedClusterEpistasis {
             cid,
             clade_profile,
-            mut hoisted,
+            hoisted,
             target_core,
             is_empty_where,
         } = resolved;
         let (chain, query, pre_resolved_3d) =
             (eval_in.chain, eval_in.query, eval_in.pre_resolved_3d);
-        let mature_starts_at_pos0 = target_core.is_none_or(TargetCoreView::starts_at_origin);
         let explicit_cluster_selector = query.cluster_selector.is_some();
         let (parent_match, violations, aligned_query_cols, has_unanchored_impossible_site) = self
             .resolve_single_chain_parent_and_violations(
@@ -4600,17 +4481,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             has_unanchored_impossible_site,
             &violations,
         );
-        self.maybe_lazy_upgrade_single_chain_plmdca(&mut SingleChainLazyUpgradeCtx {
-            eval_in,
-            explicit_cluster_selector,
-            target_core,
-            mature_starts_at_pos0,
-            parent_match: &parent_match,
-            clade_profile: &clade_profile,
-            violations: &violations,
-            unanchored_guard,
-            hoisted: &mut hoisted,
-        });
         let (clade_outcome, fitness_outcome) = build_single_chain_clade_outcome(
             &SingleChainCladeOutcomeInput {
                 chain,

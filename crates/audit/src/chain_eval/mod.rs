@@ -44,9 +44,10 @@ pub(crate) use self::domain_cover::{
     build_multidomain_fitness_outcome, compute_aligned_span_and_unaudited_segments,
     compute_domain_cover_windows, compute_mature_scored_span_and_count,
     detect_synthetic_initiator_m1_vs_ref, find_uncovered_domain_segments,
-    initial_primary_pool_pass2_policy, is_segment_non_globular_idr_or_sp_overhang,
-    pre_reduce_multidomain_cluster_plans, resolve_fitness_scope, resolve_segment_pool_pass2_policy,
-    select_non_overlapping_domain_cover, strip_micro_islands_fixed_point,
+    initial_potts_solve_policy, initial_primary_pool_pass2_policy,
+    is_segment_non_globular_idr_or_sp_overhang, pre_reduce_multidomain_cluster_plans,
+    resolve_fitness_scope, resolve_segment_pool_pass2_policy, select_non_overlapping_domain_cover,
+    strip_micro_islands_fixed_point,
 };
 pub(crate) use self::domain_cover::{
     CachedDomainEvoEntry, DomainCoverSegment, compute_domain_cover_topologies,

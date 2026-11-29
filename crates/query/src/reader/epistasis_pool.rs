@@ -195,8 +195,8 @@ pub struct PooledEpistasisParams<'a> {
     pub apc_init: pvault_core::epistasis::ApcMiInitMode,
     /// Domain-scoped Potts column selection policy (`FullOccupancyFiltered` by default).
     pub potts_column_scope: pvault_core::epistasis::PottsColumnScope,
-    /// Potts direct-coupling solve policy (`GenerativePlmDca` by default; `pvault-audit` uses
-    /// `Skip` / `ContactMfDcaOnly` on abstaining paths under `INV-PLMDCA-LAZY-GATE-1`).
+    /// Potts direct-coupling solve policy (`ContactMfDcaOnly` by default; `pvault-audit`,
+    /// `dms_scoring`, and fitness-only callers pass `Skip` under `INV-PLMDCA-LAZY-GATE-1`).
     pub potts_policy: pvault_core::epistasis::PottsSolvePolicy,
     /// Conditional Pass-2 `QueryPssmProfile` search expansion policy (`FullAdaptive` by default;
     /// `pvault-audit` uses `Pass1Only` on default pre-flight audits and non-globular/short
@@ -216,7 +216,7 @@ impl Default for PooledEpistasisParams<'_> {
             top_k: 16,
             apc_init: pvault_core::epistasis::ApcMiInitMode::ComputeIfDeep,
             potts_column_scope: pvault_core::epistasis::PottsColumnScope::FullOccupancyFiltered,
-            potts_policy: pvault_core::epistasis::PottsSolvePolicy::GenerativePlmDca,
+            potts_policy: pvault_core::epistasis::PottsSolvePolicy::ContactMfDcaOnly,
             pass2_policy: EpistasisPoolPass2Policy::FullAdaptive,
         }
     }
@@ -1762,17 +1762,6 @@ fn apply_pooled_potts_policy(
     match potts_policy {
         pvault_core::epistasis::PottsSolvePolicy::Skip => hoisted,
         pvault_core::epistasis::PottsSolvePolicy::ContactMfDcaOnly => hoisted
-            .with_potts_from_flat_msa(
-                bitmask_slab,
-                sampled_rows,
-                top_k,
-                pvault_core::epistasis::PottsSolverConfig {
-                    backend: pvault_core::epistasis::PottsSolverBackend::ForceDualWoodbury,
-                    column_scope,
-                    ..pvault_core::epistasis::PottsSolverConfig::default()
-                },
-            ),
-        pvault_core::epistasis::PottsSolvePolicy::GenerativePlmDca => hoisted
             .with_potts_from_flat_msa(
                 bitmask_slab,
                 sampled_rows,
@@ -3417,7 +3406,7 @@ mod tests {
                     apc_init: pvault_core::epistasis::ApcMiInitMode::ComputeIfDeep,
                     potts_column_scope:
                         pvault_core::epistasis::PottsColumnScope::FullOccupancyFiltered,
-                    potts_policy: pvault_core::epistasis::PottsSolvePolicy::GenerativePlmDca,
+                    potts_policy: pvault_core::epistasis::PottsSolvePolicy::ContactMfDcaOnly,
                     gemme_policy: GemmeBuildPolicy::FromFlatMsaAlignedDomain,
                 })
             };

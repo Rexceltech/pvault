@@ -2821,28 +2821,7 @@ fn test_potts_hoisted_table_bitmask_parity_and_contact_upgrade_both_apc_modes() 
 }
 
 #[test]
-fn test_pvep_v5_asymmetric_plmdca_roundtrip_and_lazy_decode() {
-    let (_c_hi, flat_hi, base_hi) =
-        build_potts_markov_hoisted_table(80, 128.0, ApcMiInitMode::ComputeIfDeep);
-    let plm = base_hi.with_potts_from_flat_msa(&flat_hi, 80, 16, PottsSolverConfig::default());
-    assert_eq!(plm.potts_regime(), PottsSolverRegime::AsymmetricPlmDca);
-    let wire_plm = plm.encode_wire_bytes();
-    assert_eq!(wire_plm[48], PottsSolverRegime::AsymmetricPlmDca as u8);
-    let dec_plm =
-        HoistedClusterEpistasisTable::decode_wire_bytes(&wire_plm).expect("decode plmDCA");
-    assert_eq!(dec_plm.potts_regime(), PottsSolverRegime::AsymmetricPlmDca);
-    assert_eq!(dec_plm, plm);
-    assert_eq!(
-        dec_plm
-            .potts_model()
-            .expect("lazy plmDCA resolved")
-            .estimator_kind(),
-        PottsEstimatorKind::GenerativePlmDca
-    );
-}
-
-#[test]
-fn test_pvep_v4_potts_roundtrip_and_lazy_decode() {
+fn test_pvep_v6_potts_roundtrip_and_lazy_decode() {
     // 1. Round-trip for AbstainedLowNeff, ForcePrimalCholesky (even when R < 2/3 D), and DualWoodbury (lambda=0.8)
     let (_c_low, flat_low, base_low) =
         build_potts_markov_hoisted_table(80, 32.0, ApcMiInitMode::ComputeIfDeep);
@@ -3037,10 +3016,21 @@ fn test_pvep_v4_potts_fail_closed_guards() {
         "Overlapping AA bitmasks on active column must fail closed at decode_wire_bytes"
     );
 
-    // (i) fitness_model = PottsDirectCoupling with Abstained regime must fail closed
-    let mut bad_fm = wire_abstained;
-    bad_fm[46] = EpistaticFitnessModel::PottsDirectCoupling as u8;
-    assert!(HoistedClusterEpistasisTable::decode_wire_bytes(&bad_fm).is_err());
+    // (i) Legacy PVEP v5 version, retired fitness_model discriminants (3, 4), and retired
+    //     potts_regime discriminant (6 = AsymmetricPlmDca) must fail closed in PVEP v6.
+    let mut bad_v5 = wire_abstained.clone();
+    bad_v5[4] = 5;
+    assert!(HoistedClusterEpistasisTable::decode_wire_bytes(&bad_v5).is_err());
+
+    for retired_fm in [3u8, 4u8] {
+        let mut bad_fm = wire_abstained.clone();
+        bad_fm[46] = retired_fm;
+        assert!(HoistedClusterEpistasisTable::decode_wire_bytes(&bad_fm).is_err());
+    }
+
+    let mut bad_retired_plm = wire_abstained;
+    bad_retired_plm[48] = 6;
+    assert!(HoistedClusterEpistasisTable::decode_wire_bytes(&bad_retired_plm).is_err());
     let _ = (dual, base_hi);
 }
 
@@ -3185,7 +3175,7 @@ fn test_pvep_v5_potts_k256_roundtrip_and_primal_cap_fail_closed() {
             ..PottsSolverConfig::default()
         },
     );
-    assert_eq!(table.potts_regime(), PottsSolverRegime::AsymmetricPlmDca);
+    assert_eq!(table.potts_regime(), PottsSolverRegime::DualWoodbury);
     assert_eq!(
         table.potts_model().expect("solved").active_cols().len(),
         MAX_POTTS_ACTIVE_COLS
@@ -3194,7 +3184,7 @@ fn test_pvep_v5_potts_k256_roundtrip_and_primal_cap_fail_closed() {
     assert_eq!(u16::from_le_bytes([wire[44], wire[45]]), 256);
     assert_eq!(&wire[49..56], &[0u8; 7]);
     let decoded =
-        HoistedClusterEpistasisTable::decode_wire_bytes(&wire).expect("decode PVEP v5 K=256");
+        HoistedClusterEpistasisTable::decode_wire_bytes(&wire).expect("decode PVEP v6 K=256");
     assert_eq!(decoded, table);
     assert_eq!(
         decoded
@@ -4585,28 +4575,13 @@ fn rm155_potts_coupling_shrinkage_with_effective_neff_and_pvep_roundtrip() {
 
     let potts_80 = table_80.potts_model().expect("solved potts at neff=80");
     assert!((potts_80.coupling_shrinkage() - epistatic_neff_shrinkage_weight(80.0)).abs() < 1e-6);
-    let wt_ctx_80 = table_80.prepare_wt_epistasis_context(&centroid);
-    let potts_wt_80 = wt_ctx_80
-        .prepare_potts_wt_context(&table_80)
-        .expect("potts wt ctx 80");
-    let (_, dj_80) = wt_ctx_80.evaluate_wt_potts_delta_bits(
-        &table_80,
-        &potts_wt_80,
-        &[(0, Residue::C), (1, Residue::C)],
-    );
+    let muts = [(0, Residue::A, Residue::C), (1, Residue::A, Residue::C)];
+    let dj_80 = potts_80.shrunk_multi_mutant_delta_j_bits(&muts);
 
     let table_800 = table_80.clone().with_effective_neff(800.0);
     let potts_800 = table_800.potts_model().expect("solved potts at neff=800");
     assert!((potts_800.coupling_shrinkage() - epistatic_neff_shrinkage_weight(800.0)).abs() < 1e-6);
-    let wt_ctx_800 = table_800.prepare_wt_epistasis_context(&centroid);
-    let potts_wt_800 = wt_ctx_800
-        .prepare_potts_wt_context(&table_800)
-        .expect("potts wt ctx 800");
-    let (_, dj_800) = wt_ctx_800.evaluate_wt_potts_delta_bits(
-        &table_800,
-        &potts_wt_800,
-        &[(0, Residue::C), (1, Residue::C)],
-    );
+    let dj_800 = potts_800.shrunk_multi_mutant_delta_j_bits(&muts);
     assert!(
         dj_800.abs() >= dj_80.abs(),
         "deeper neff must shrink pairwise ΔJ less: |{dj_800}| vs |{dj_80}|"
@@ -5651,98 +5626,6 @@ fn crit06_gemme_preserves_positive_tail_consensus_reversion_rank_resolution() {
         res.dms_delta_e_combined[0][Residue::W.as_usize()].to_bits(),
         0.0f32.to_bits()
     );
-}
-
-#[test]
-fn potts_wt_context_calibrates_variance_matched_delta_j_scale_and_preserves_neff_monotonicity() {
-    let n_rows = 200usize;
-    let c_len = 8usize;
-    let mut flat = vec![0u8; n_rows * c_len];
-    for r in 0..n_rows {
-        let row = &mut flat[r * c_len..(r + 1) * c_len];
-        let pair_aa = if r % 2 == 0 {
-            Residue::A.as_u8()
-        } else {
-            Residue::C.as_u8()
-        };
-        row[0] = pair_aa;
-        row[1] = pair_aa;
-        for (c, slot) in row.iter_mut().enumerate().take(c_len).skip(2) {
-            *slot = u8::try_from((r + c * 3) % 6).expect("fits u8");
-        }
-    }
-    let centroid = vec![Residue::A; c_len];
-    let dms = synthetic_dirichlet_for_flat_msa(&centroid, &flat, n_rows, 200.0);
-    let mut col_masks = vec![[SampledRowBitmask::default(); 21]; c_len];
-    for r in 0..n_rows {
-        for c in 0..c_len {
-            let aa = usize::from(flat[r * c_len + c]);
-            col_masks[c][aa].set(r);
-            col_masks[c][NON_GAP_BITMASK_SLOT].set(r);
-        }
-    }
-    let report = ColumnEpistasisReport {
-        cluster_id: ClusterId::new(155).expect("nonzero"),
-        evaluated_seqs: u32::try_from(n_rows).expect("rows fit u32"),
-        active_columns: 8,
-        coordinate_frame: crate::epistasis::EpistasisCoordinateFrame::Centroid,
-        top_couplings: Vec::new(),
-    };
-    let base_table = HoistedClusterEpistasisTable::from_input(HoistedEpistasisBuildInput {
-        centroid_residues: centroid.clone(),
-        sampled_rows: u16::try_from(n_rows).expect("fits u16"),
-        effective_neff: 200.0,
-        col_residue_masks: col_masks,
-        dms_delta_e: dms,
-        ultraconserved_flags: vec![false; c_len],
-        dominant_residues: centroid.clone(),
-        epistasis_report: report,
-        apc_init: ApcMiInitMode::ComputeIfDeep,
-    });
-
-    // 1. Generative plmDCA calibrates a finite positive delta_j_scale in [0.1, 4.0], invariant to coupling_shrinkage
-    let t_lo = base_table
-        .clone()
-        .with_potts_from_flat_msa(&flat, n_rows, 8, PottsSolverConfig::default())
-        .with_effective_neff(80.0);
-    let t_hi = t_lo.clone().with_effective_neff(800.0);
-
-    let wt_lo = t_lo.prepare_wt_epistasis_context(&centroid);
-    let wt_hi = t_hi.prepare_wt_epistasis_context(&centroid);
-    let p_lo = wt_lo.prepare_potts_wt_context(&t_lo).expect("potts wt lo");
-    let p_hi = wt_hi.prepare_potts_wt_context(&t_hi).expect("potts wt hi");
-    assert!(
-        (POTTS_DELTA_J_SCALE_MIN..=POTTS_DELTA_J_SCALE_MAX).contains(&p_lo.delta_j_scale()),
-        "delta_j_scale out of bounds: {}",
-        p_lo.delta_j_scale()
-    );
-    assert!(
-        (p_lo.delta_j_scale() - p_hi.delta_j_scale()).abs() < 1e-6,
-        "delta_j_scale must be invariant to coupling_shrinkage w_J(Neff): lo={} vs hi={}",
-        p_lo.delta_j_scale(),
-        p_hi.delta_j_scale()
-    );
-    let muts = [(0usize, Residue::C), (1usize, Residue::C)];
-    let (_, dj_lo) = wt_lo.evaluate_wt_potts_delta_bits(&t_lo, &p_lo, &muts);
-    let (_, dj_hi) = wt_hi.evaluate_wt_potts_delta_bits(&t_hi, &p_hi, &muts);
-    assert!(
-        dj_hi.abs() > dj_lo.abs(),
-        "INV-MSA-POOL-QUALITY-1 monotonic depth shrinkage must hold: |dj(800)|={dj_hi} > |dj(80)|={dj_lo}"
-    );
-
-    // 2. ContactMfDca (ContactsOnly) fails closed to delta_j_scale == 1.0
-    let t_mf = base_table.with_potts_from_flat_msa(
-        &flat,
-        n_rows,
-        8,
-        PottsSolverConfig {
-            backend: PottsSolverBackend::ForceDualWoodbury,
-            ..PottsSolverConfig::default()
-        },
-    );
-    let wt_mf = t_mf.prepare_wt_epistasis_context(&centroid);
-    let p_mf = wt_mf.prepare_potts_wt_context(&t_mf).expect("mf wt");
-    assert_eq!(p_mf.delta_j_scale(), 1.0);
 }
 
 #[test]
