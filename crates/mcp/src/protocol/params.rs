@@ -887,11 +887,14 @@ impl EvaluateConstructParams {
                 .as_deref()
                 .is_some_and(|s| !s.trim().is_empty());
         let target = pvault_audit::AuditTargetKind::classify(
-            !fasta_or_seq.trim().is_empty(),
+            !pvault_core::epistasis::trim_bom_and_whitespace(fasta_or_seq).is_empty(),
             has_batch_or_dms,
             has_cluster_or_where,
         );
-        let has_explicit_parent = self.parent.as_deref().is_some_and(|s| !s.trim().is_empty());
+        let has_explicit_parent = self
+            .parent
+            .as_deref()
+            .is_some_and(|s| !pvault_core::epistasis::trim_bom_and_whitespace(s).is_empty());
         pvault_audit::ConstructAuditDefaults::resolve_include_epistasis(
             pvault_audit::EpistasisResolutionInput {
                 explicit_include_epistasis: self.include_epistasis,

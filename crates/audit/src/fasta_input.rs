@@ -1277,7 +1277,8 @@ fn extract_raw_audit_records(trimmed: &str) -> Vec<RawAuditChainRecord> {
                         raw_seq: std::mem::take(&mut cur_seq),
                     });
                 }
-                let raw_trimmed = sanitize_glued_sv_suffix(hdr.trim());
+                let raw_trimmed =
+                    sanitize_glued_sv_suffix(pvault_core::epistasis::trim_bom_and_whitespace(hdr));
                 let next_idx0 = raw_records.len();
                 let clean = raw_trimmed
                     .split_whitespace()

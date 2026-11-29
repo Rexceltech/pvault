@@ -737,7 +737,7 @@ impl<S: VaultStorage> McpServer<S> {
         let has_parent = params
             .parent
             .as_deref()
-            .is_some_and(|s| !s.trim().is_empty());
+            .is_some_and(|s| !pvault_core::epistasis::trim_bom_and_whitespace(s).is_empty());
         if has_parent && spec.has_suite_req {
             let (vault_name, svc) =
                 self.resolve_smart_primary_vault(params.vault.as_deref(), None, None)?;
@@ -997,6 +997,18 @@ mod pass1_batch_tests {
         assert!(
             bom_batch_params.validate_construct_seqs().is_err(),
             "BOM-only batch item must be rejected as empty"
+        );
+
+        let plain_seq = "MNIFEMLRIDEGLRLKIYKDTEGYYTIGIG";
+        let no_parent_params = EvaluateConstructParams::default();
+        let bom_parent_params = EvaluateConstructParams {
+            parent: Some("\u{feff}  \u{feff}".to_owned()),
+            ..EvaluateConstructParams::default()
+        };
+        assert_eq!(
+            bom_parent_params.resolve_include_epistasis(plain_seq),
+            no_parent_params.resolve_include_epistasis(plain_seq),
+            "BOM-only parent must not escalate include_epistasis via has_explicit_parent"
         );
     }
 

@@ -106,6 +106,7 @@ fn syn1_utf8_bom_fasta_and_parent_parity() {
 
     let plain_fasta = format!(">α-CAH2 🧪\n{CANONICAL_CAH2_260}\n");
     let bom_fasta = format!("\u{feff}>α-CAH2 🧪\n{CANONICAL_CAH2_260}\n");
+    let after_gt_bom_fasta = format!(">\u{feff}α-CAH2 🧪\n{CANONICAL_CAH2_260}\n");
     let multi_bom_fasta = format!("  \u{feff}\u{feff} >α-CAH2 🧪\n\u{feff}{CANONICAL_CAH2_260}\n");
 
     let rep_plain = svc
@@ -114,11 +115,18 @@ fn syn1_utf8_bom_fasta_and_parent_parity() {
     let rep_bom = svc
         .audit_construct(&ConstructAuditQuery::new(&bom_fasta))
         .expect("BOM CAH2 audit");
+    let rep_after_gt_bom = svc
+        .audit_construct(&ConstructAuditQuery::new(&after_gt_bom_fasta))
+        .expect("post-> BOM CAH2 audit");
     let rep_multi = svc
         .audit_construct(&ConstructAuditQuery::new(&multi_bom_fasta))
         .expect("multi-BOM CAH2 audit");
 
-    for (tag, rep) in [("single BOM", &rep_bom), ("multi BOM", &rep_multi)] {
+    for (tag, rep) in [
+        ("single BOM", &rep_bom),
+        ("post-> BOM", &rep_after_gt_bom),
+        ("multi BOM", &rep_multi),
+    ] {
         assert_eq!(rep.chains.len(), 1, "{tag}: expected 1 chain");
         assert_eq!(
             rep.chains[0].seq_len, 260,
@@ -500,6 +508,46 @@ fn syn6_explicit_tag_dms_window_escalates_to_warning() {
             .iter()
             .any(|i| i.code == AuditDiagnosticCode::DmsWindowUnaligned)
     );
+}
+
+#[test]
+fn syn6_short_motif_overlap_unrelated_parent_emits_truthful_overlap_warning() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // Vault only contains TrxA so the GFP-motif chimera is an orphan (`NoCluster`).
+    let sto_trxa =
+        build_deep_cluster_sto("TRXA_FAM", "P0AA25", TRXA_108, &[31, 32, 33, 34, 35], 24);
+    let svc = build_sto_vault_service(tmp.path(), &sto_trxa);
+
+    // 15-aa identical shared epitope embedded between strongly negatively scoring flanks so
+    // glocal/local alignment matches ONLY the 15-aa motif (`aligned == 15 < 25`, `pct_id == 100%`).
+    let shared_motif = "WKHDPYFTNMGQRLV";
+    let flank_q = "WWWWWWWWWW".repeat(8);
+    let flank_p = "DDDDDDDDDD".repeat(9);
+    let orphan_query = format!(">CHIMERA_Q\n{flank_q}{shared_motif}{flank_q}\n");
+    let unrelated_parent = format!(">UNREL_P\n{flank_p}{shared_motif}{flank_p}\n");
+
+    let mut q = ConstructAuditQuery::new(&orphan_query);
+    q.parent = Some(&unrelated_parent);
+    let rep = svc.audit_construct(&q).expect("short motif overlap audit");
+    let warn = rep
+        .issues
+        .iter()
+        .find(|i| {
+            i.code == AuditDiagnosticCode::EpistasisFitnessSkipped
+                && i.severity == AuditIssueSeverity::Warning
+        })
+        .expect("short-motif unrelated parent must emit Warning EpistasisFitnessSkipped");
+    assert!(
+        warn.message.contains("homologous alignment overlap"),
+        "coverage-failure warning must report overlap insufficiency, got: {}",
+        warn.message
+    );
+    assert!(
+        !warn.message.contains("< 90.0%"),
+        "coverage-failure warning must never emit contradictory '< 90.0%' when local identity >= 90%: {}",
+        warn.message
+    );
+    assert!(check_report_coherence(&rep).is_empty());
 }
 
 #[test]

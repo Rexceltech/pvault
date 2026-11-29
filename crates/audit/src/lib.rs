@@ -3566,9 +3566,21 @@ fn escalate_explicit_parent_mismatch_on_rep_diags(
     } else {
         format!("parent '{parent_label}'")
     };
-    let msg = format!(
-        "Mutational ΔE fitness scoring abstained: aligned identity to {ref_desc} is {pct_id:.1}% (< 90.0% parent-reference threshold; explicit --parent does not share sufficient homology with the submitted construct)."
-    );
+    let msg = if has_adequate_cov {
+        format!(
+            "Mutational ΔE fitness scoring abstained: aligned identity to {ref_desc} is {pct_id:.1}% (< 90.0% parent-reference threshold; explicit --parent does not share sufficient homology with the submitted construct)."
+        )
+    } else {
+        let cov_pct = if min_len == 0 {
+            0.0
+        } else {
+            f32::from(u16::try_from(aligned).unwrap_or(u16::MAX)) * 100.0
+                / f32::from(u16::try_from(min_len).unwrap_or(u16::MAX))
+        };
+        format!(
+            "Mutational ΔE fitness scoring abstained: homologous alignment overlap to {ref_desc} covers only {aligned}/{min_len} aa ({cov_pct:.1}%, below the 50.0% / {min_aligned_cols}-aa parent-homology overlap floor; aligned identity {pct_id:.1}%)."
+        )
+    };
     upsert_fallback_explicit_parent_mismatch_warning(rep_dto, raw_diags, &msg);
     if !post_crop_diags.is_empty() {
         upsert_fallback_explicit_parent_mismatch_warning(rep_dto, post_crop_diags, &msg);
