@@ -2685,11 +2685,8 @@ mod rm162_tests {
     #[test]
     fn msa_fusion_context_from_table_viral_rescue_and_parity() {
         // 1. IndependentDirichlet preserves 0.0 ULP parity.
-        let t_indep = dummy_table_with_model(
-            2.0,
-            1024,
-            EpistaticFitnessModel::IndependentDirichlet,
-        );
+        let t_indep =
+            dummy_table_with_model(2.0, 1024, EpistaticFitnessModel::IndependentDirichlet);
         let ctx_indep = MsaFusionContext::from_table(&t_indep, 1.0);
         assert_eq!(ctx_indep.eff_neff.to_bits(), 2.0_f32.to_bits());
 
