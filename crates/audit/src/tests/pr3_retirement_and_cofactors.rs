@@ -1740,3 +1740,125 @@ fn cmm3_stage1_gsh_guard_cassette_invariance_and_unlocalized_curated_sp() {
         rep_tagged.cofactors
     );
 }
+
+#[test]
+fn rw3_feo_excluded_and_cytochrome_bd_hdd_axial_glu_accepted() {
+    use crate::is_o2_labile_fes_hint;
+
+    assert!(!is_o2_labile_fes_hint("FEO"));
+    assert!(is_o2_labile_fes_hint("SF4"));
+    assert!(is_o2_labile_fes_hint("F3S"));
+    assert!(is_o2_labile_fes_hint("FES"));
+    assert!(is_o2_labile_fes_hint("CLF"));
+
+    let mut heme_seq = vec![Residue::A; 40];
+    heme_seq[10] = Residue::E;
+    heme_seq[12] = Residue::Q;
+    heme_seq[14] = Residue::V;
+    heme_seq[16] = Residue::I;
+    let heme_atoms = compact_bundle_atoms(&heme_seq);
+    let mut p3d = build_synthetic_precomputed_3d(&heme_seq, heme_atoms, None);
+    p3d.resolved_3d.bound_cofactors = vec![CofactorCode::from_ascii_const(b"HDD")];
+    p3d.resolved_3d.cofactor_contact_positions = vec![10, 12, 14, 16];
+    let hdd_res = validate_holo_chain_cofactors(&p3d, &heme_seq, false);
+    assert!(
+        hdd_res
+            .verified_cofactors
+            .iter()
+            .any(|c| c.as_str() == "HDD"),
+        "Cytochrome bd heme d (HDD) with axial Glu must pass holo validation: {:?}",
+        hdd_res.verified_cofactors
+    );
+}
+
+#[test]
+fn rw3_3cys_4fe4s_recovery_cys_masking_and_4cys_strictness() {
+    use pvault_core::types::{
+        LIGAND_FLAG_COORD_VALENCE_VERIFIED, P3dLigandContactInput, RawLigandChemistryDesc,
+    };
+
+    let mut tpl_seq = parse_res(&KRAS_188[..60]);
+    for r in &mut tpl_seq {
+        if *r == Residue::C {
+            *r = Residue::A;
+        }
+    }
+    tpl_seq[10] = Residue::C;
+    tpl_seq[20] = Residue::C;
+    tpl_seq[30] = Residue::C;
+    tpl_seq[35] = Residue::C;
+    let mut atoms = compact_bundle_atoms(&tpl_seq);
+    atoms[10] = place_atom_with_cb([0.0, 0.0, 0.0]);
+    atoms[20] = place_atom_with_cb([12.5, 0.0, 0.0]);
+    atoms[30] = place_atom_with_cb([6.2, 11.2, 0.0]);
+    atoms[35] = place_atom_with_cb([6.2, 4.0, 9.0]);
+
+    let tpl_str: String = tpl_seq
+        .iter()
+        .map(|r| char::from(r.to_ascii_upper()))
+        .collect();
+    let mut q_3cys = tpl_seq.clone();
+    q_3cys[35] = Residue::S;
+    let q_str: String = q_3cys
+        .iter()
+        .map(|r| char::from(r.to_ascii_upper()))
+        .collect();
+
+    let run_sf4 = |cys_donors: u8| {
+        let tmp = tempfile::tempdir().expect("tmp sf4");
+        let sto = format!("# STOCKHOLM 1.0\n#=GF ID AconTest\nACON_TPL {tpl_str}\n//\n");
+        let pv_path = tmp.path().join("acon.pvault");
+        let mut vw = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| vw.add_cluster(c)).expect("sto");
+        vw.finish(&pv_path).expect("pv");
+        let reader = Arc::new(
+            VaultReader::open(LocalMmapStorage::open(&pv_path).expect("mmap")).expect("open"),
+        );
+        let p3d_path = tmp.path().join("acon.p3d");
+        let mut pw = StructureVaultWriter::new();
+        let mut ch = make_experimental_pdb_chain(
+            &tpl_seq,
+            &atoms,
+            Vec::new(),
+            u16::try_from(tpl_seq.len()).expect("len"),
+        );
+        ch.accession = "2B3X_A".to_owned();
+        ch.secondary_accession = Some("ACON_TPL".to_owned());
+        pw.add_chain_with_ligand_contacts(
+            ch,
+            vec![P3dLigandContactInput {
+                code: CofactorCode::from_ascii_const(b"SF4"),
+                chemistry: RawLigandChemistryDesc {
+                    donor_atom_count: cys_donors,
+                    cys_donors,
+                    his_asp_glu_donors: 0,
+                    min_dist_tenth_a: 23,
+                    flags: LIGAND_FLAG_COORD_VALENCE_VERIFIED,
+                    reserved: 0,
+                },
+                contact_positions: vec![10, 20, 30, 35],
+            }],
+        )
+        .expect("add sf4");
+        pw.finish(&p3d_path).expect("p3d");
+        let p3d = Arc::new(
+            StructureVaultReader::open(LocalP3dMmapStorage::open(&p3d_path).expect("p3d mmap"))
+                .expect("p3d open"),
+        );
+        let svc = VaultService::new(reader).with_structure_vault(p3d);
+        svc.audit_construct(&ConstructAuditQuery::new(&format!(">Q_SF4\n{q_str}")))
+            .expect("audit sf4")
+    };
+
+    let rep_3cys = run_sf4(3);
+    assert!(
+        rep_3cys
+            .cofactors
+            .iter()
+            .any(|c| c.label == "SF4" && c.verified_3d),
+        "3-Cys [4Fe-4S] must recover SF4 even with >10.5A Cβ and mutated bystander Cys: {:?}",
+        rep_3cys.cofactors
+    );
+    assert!(rep_3cys.has_code(AuditDiagnosticCode::FeSClusterO2LabileWarn));
+    assert!(!run_sf4(4).cofactors.iter().any(|c| c.label == "SF4"));
+}

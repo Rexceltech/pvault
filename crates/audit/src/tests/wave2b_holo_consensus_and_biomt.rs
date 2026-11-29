@@ -1132,3 +1132,131 @@ fn unannotated_legacy_pdb_per_chain_eids_collapse_to_single_entry_below_ten() {
         rep.cofactors
     );
 }
+
+fn build_metal_consensus_p3d(path: &Path, seq: &str) -> StructureVaultReader {
+    use pvault_core::types::{
+        LIGAND_FLAG_COORD_VALENCE_VERIFIED, P3dLigandContactInput, RawLigandChemistryDesc,
+    };
+
+    let chem = |don, cys, hde, min_d, flags| RawLigandChemistryDesc {
+        donor_atom_count: don,
+        cys_donors: cys,
+        his_asp_glu_donors: hde,
+        min_dist_tenth_a: min_d,
+        flags,
+        reserved: 0,
+    };
+    let mut pw = StructureVaultWriter::new();
+    let mk = |acc: &str, sec: &str| build_compact_zn_entry(acc, Some(sec), seq, 1.80).chain;
+
+    pw.add_chain_with_ligand_contacts(
+        mk("1ZV0_A", "P9M001"),
+        vec![P3dLigandContactInput {
+            code: CofactorCode::from_ascii_const(b"ZN"),
+            chemistry: chem(4, 2, 2, 22, LIGAND_FLAG_COORD_VALENCE_VERIFIED),
+            contact_positions: vec![5, 7, 9, 11],
+        }],
+    )
+    .expect("valid zn");
+    for idx in 1..=5u32 {
+        pw.add_chain_with_ligand_contacts(
+            mk(&format!("1ZS{idx}_A"), "P9M001"),
+            vec![P3dLigandContactInput {
+                code: CofactorCode::from_ascii_const(b"ZN"),
+                chemistry: chem(2, 0, 1, 25, 0),
+                contact_positions: vec![5, 7, 9, 11],
+            }],
+        )
+        .expect("salt zn");
+    }
+    for idx in 0..6u32 {
+        pw.add_chain(plain_exp_entry(&format!("1ZA{idx}_A"), Some("P9M001"), seq, 0, 1.9).chain)
+            .expect("apo");
+    }
+
+    let atp_chem = chem(8, 0, 2, 27, 0);
+    let co_mg = chem(1, 0, 1, 21, 0);
+    pw.add_chain_with_ligand_contacts(
+        mk("2MG0_A", "P9M002"),
+        vec![
+            P3dLigandContactInput {
+                code: CofactorCode::from_ascii_const(b"ATP"),
+                chemistry: atp_chem,
+                contact_positions: vec![5, 7, 9],
+            },
+            P3dLigandContactInput {
+                code: CofactorCode::from_ascii_const(b"MG"),
+                chemistry: co_mg,
+                contact_positions: vec![5, 7],
+            },
+        ],
+    )
+    .expect("co-assisted mg");
+    for idx in 1..=9u32 {
+        pw.add_chain_with_ligand_contacts(
+            mk(&format!("2MD{idx}_A"), "P9M002"),
+            vec![
+                P3dLigandContactInput {
+                    code: CofactorCode::from_ascii_const(b"ATP"),
+                    chemistry: atp_chem,
+                    contact_positions: vec![40, 41, 42],
+                },
+                P3dLigandContactInput {
+                    code: CofactorCode::from_ascii_const(b"MG"),
+                    chemistry: co_mg,
+                    contact_positions: vec![5, 7],
+                },
+            ],
+        )
+        .expect("disjoint mg");
+    }
+    pw.finish(path).expect("finish");
+    StructureVaultReader::open(LocalP3dMmapStorage::open(path).expect("mmap")).expect("open")
+}
+
+#[test]
+fn pv3dcof2_monoatomic_metal_consensus_valence_and_coassisted_overlap_guard() {
+    use crate::chain_eval::holo_propagate::AccessionHoloConsensusCache;
+
+    let seq = "MKTAYCHCHAHCHSFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEV";
+    let tmp = tempfile::tempdir().expect("tmp metal consensus");
+    let p3d = build_metal_consensus_p3d(&tmp.path().join("metal_cons.p3d"), seq);
+    let span = CanonicalDomainSpan {
+        start: 0,
+        len: u16::try_from(seq.len()).expect("len"),
+    };
+    let zn = CofactorCode::from_ascii_const(b"ZN");
+    let mg = CofactorCode::from_ascii_const(b"MG");
+
+    let mut dummy = super::fixtures::build_synthetic_precomputed_3d(
+        &parse_res(seq),
+        synthesize_compact_globular_backbone(&parse_res(seq)),
+        None,
+    );
+    dummy.resolved_3d.secondary_accession = Some("P9M001".to_owned());
+    let mut cache1 = AccessionHoloConsensusCache::new(Some(&dummy), None);
+    assert_eq!(
+        cache1.count_group_occupancy_for_span(&p3d, span, zn),
+        (1, 12)
+    );
+    assert!(
+        !cache1
+            .build_span_consensus_for_codes(&p3d, span, &[zn])
+            .admits_code(zn),
+        "1/12 valid ZN (excluding 5 crystal-salt ZN) must be suppressed"
+    );
+
+    dummy.resolved_3d.secondary_accession = Some("P9M002".to_owned());
+    let mut cache2 = AccessionHoloConsensusCache::new(Some(&dummy), None);
+    assert_eq!(
+        cache2.count_group_occupancy_for_span(&p3d, span, mg),
+        (1, 10),
+        "Disjoint ATP+MG crystal-salt entries must not count toward MG occupancy"
+    );
+    assert!(
+        cache2
+            .build_span_consensus_for_codes(&p3d, span, &[mg])
+            .admits_code(mg),
+        "1/10 (10%) overlapping MG must pass"
+    );
+}
