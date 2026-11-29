@@ -27,9 +27,10 @@ use crate::reader::{
     ColumnConstraint, ColumnEpistasisReport, DEFAULT_EPISTASIS_CONTACT_CUTOFF_A,
     EpistasisGatingMode, EpistasisPoolPass2Policy, HoistedColumn3dContacts, HomologSearchParams,
     LookupQuery, POOLED_EPISTASIS_SHALLOW_NEFF_THRESHOLD, PooledEpistasisParams, PrositeScanMode,
-    ProteinDomainArchitecture, TreeAlgorithm, TreeBuildQuery, TreeLeafLimit, TreeNodeId,
+    ProteinDomainArchitecture, Query3dEvidenceSource, StructuralMsaAugConfig,
+    StructuralMsaAugInput, TreeAlgorithm, TreeBuildQuery, TreeLeafLimit, TreeNodeId,
     VaultConservationExt, VaultEpistasisExt, VaultLookupExt, VaultSearchExt, VaultTreeExt,
-    build_pooled_epistasis_table_with_env_vaults,
+    build_pooled_epistasis_table_with_env_and_3di,
 };
 use crate::service::{
     HomologClusterHitDto, HomologSearchDto, LookupEnrichment, MetadataFilterSpec,
@@ -895,6 +896,33 @@ impl<S: VaultStorage> VaultService<S> {
         )
     }
 
+    fn query_3d_source_from_precomputed(
+        precomputed_3d: Option<&PrecomputedCluster3d>,
+    ) -> Query3dEvidenceSource<'_> {
+        match precomputed_3d {
+            Some(pre) => {
+                Query3dEvidenceSource::Precomputed(crate::reader::Query3dStructureEvidence {
+                    residues: std::borrow::Cow::Borrowed(pre.active_3d_residues()),
+                    atoms0: std::borrow::Cow::Borrowed(&pre.atoms0),
+                    gap_runs: std::borrow::Cow::Borrowed(&pre.resolved_3d.ensemble.state0.gap_runs),
+                    quality_q: std::borrow::Cow::Borrowed(
+                        &pre.resolved_3d.ensemble.state0.quality_q,
+                    ),
+                    is_experimental: pre
+                        .resolved_3d
+                        .structure_source
+                        .is_some_and(pvault_core::types::StructureSource::is_experimental),
+                    precomputed_3di: pre
+                        .resolved_3d
+                        .states_3di
+                        .as_deref()
+                        .map(std::borrow::Cow::Borrowed),
+                })
+            }
+            None => Query3dEvidenceSource::LazyResolveFromP3d,
+        }
+    }
+
     /// Builds a clade profile and hoisted epistasis table with cohesive
     /// [`HoistedEpistasisBuildOptions`] (`INV-PLMDCA-LAZY-GATE-1`, `INV-POOL-PASS2-POLICY-1`).
     pub fn build_hoisted_epistasis_table_with_options(
@@ -918,6 +946,7 @@ impl<S: VaultStorage> VaultService<S> {
         // Shallow-cluster gate (`INV-PERF-APC-1`): attempt pooling BEFORE building the primary
         // hoisted table so shallow clusters (`neff < 100.0`) do not build & discard a primary table.
         let mut hoisted_opt: Option<crate::reader::HoistedClusterEpistasisTable> = None;
+        let mut pooled_3d_ca: Option<Vec<Option<[f32; 3]>>> = None;
         if clade.neff < POOLED_EPISTASIS_SHALLOW_NEFF_THRESHOLD {
             let scoped_filter: Option<RoaringBitmap> =
                 match (options.filtered_seqs, self.universe_mask()) {
@@ -938,16 +967,30 @@ impl<S: VaultStorage> VaultService<S> {
             };
             let env_refs: Vec<&crate::reader::VaultReader<S>> =
                 self.env_vaults.iter().map(std::sync::Arc::as_ref).collect();
-            if let Ok(Some(pooled)) = build_pooled_epistasis_table_with_env_vaults(
+            // Match `INV-POOL-PASS2-POLICY-1` (`FullAdaptive` only): fast `Pass1Only` pre-flight
+            // audits skip multi-stage 3Di retrieval (`0.00 ms` overhead), while `FullAdaptive`
+            // audits, DMS, and rescue paths run conditional `RM-161` strictly when `seq_neff < 30`.
+            let struct_aug = (options.pass2_policy
+                == crate::reader::EpistasisPoolPass2Policy::FullAdaptive)
+                .then_some(self.structure_vault.as_deref())
+                .flatten()
+                .map(|p3d| StructuralMsaAugInput {
+                    p3d,
+                    query_3d: Self::query_3d_source_from_precomputed(options.precomputed_3d),
+                    config: StructuralMsaAugConfig::default(),
+                });
+            if let Ok(Some(pooled)) = build_pooled_epistasis_table_with_env_and_3di(
                 &self.reader,
                 &env_refs,
                 &clade.centroid_residues,
                 &pool_params,
-            ) && pooled.pooled_cluster_count > 1
+                struct_aug.as_ref(),
+            ) && (pooled.pooled_cluster_count > 1 || pooled.structural_aug.added_rows() > 0)
                 && pooled.clade_profile.neff > clade.neff
             {
                 clade = pooled.clade_profile;
                 hoisted_opt = Some(pooled.hoisted);
+                pooled_3d_ca = pooled.resolved_3d_ca_coords;
             }
         }
         let mut hoisted = match hoisted_opt {
@@ -973,6 +1016,7 @@ impl<S: VaultStorage> VaultService<S> {
             &mut hoisted,
             options.top_k,
             options.precomputed_3d,
+            pooled_3d_ca,
         );
         Ok((clade, hoisted))
     }
@@ -982,11 +1026,13 @@ impl<S: VaultStorage> VaultService<S> {
         hoisted: &mut crate::reader::HoistedClusterEpistasisTable,
         top_k: usize,
         precomputed_3d: Option<&PrecomputedCluster3d>,
+        pooled_3d_ca: Option<Vec<Option<[f32; 3]>>>,
     ) {
         let ca_coords = precomputed_3d
             .and_then(|p3d_ctx| {
                 Self::extract_centroid_ca_coords_from_3d(p3d_ctx, &hoisted.centroid_residues)
             })
+            .or(pooled_3d_ca)
             .or_else(|| {
                 self.structure_vault.as_deref().and_then(|p3d| {
                     resolve_aligned_ca_coords_from_p3d(p3d, &hoisted.centroid_residues)
@@ -1032,18 +1078,30 @@ impl<S: VaultStorage> VaultService<S> {
         };
         let env_refs: Vec<&crate::reader::VaultReader<S>> =
             self.env_vaults.iter().map(std::sync::Arc::as_ref).collect();
-        let Some(mut pooled) = build_pooled_epistasis_table_with_env_vaults(
+        let struct_aug = self
+            .structure_vault
+            .as_deref()
+            .map(|p3d| StructuralMsaAugInput {
+                p3d,
+                query_3d: Query3dEvidenceSource::LazyResolveFromP3d,
+                config: StructuralMsaAugConfig::default(),
+            });
+        let Some(mut pooled) = build_pooled_epistasis_table_with_env_and_3di(
             &self.reader,
             &env_refs,
             anchor_residues,
             &pool_params,
+            struct_aug.as_ref(),
         )?
         else {
             return Ok(None);
         };
-        if let Some(p3d) = self.structure_vault.as_deref()
-            && let Some(ca_coords) = resolve_aligned_ca_coords_from_p3d(p3d, anchor_residues)
-        {
+        let ca_coords = pooled.resolved_3d_ca_coords.clone().or_else(|| {
+            self.structure_vault
+                .as_deref()
+                .and_then(|p3d| resolve_aligned_ca_coords_from_p3d(p3d, anchor_residues))
+        });
+        if let Some(ca_coords) = ca_coords {
             Self::annotate_coupling_3d_distances(&mut pooled.hoisted.epistasis_report, &ca_coords);
             Self::apply_3d_contact_gating_or_fallback(&mut pooled.hoisted, &ca_coords);
         }
@@ -1606,5 +1664,100 @@ impl<S: VaultStorage> VaultService<S> {
                 }
             })
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod rm161_service_tests {
+    use super::*;
+    use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
+    use pvault_3d::state3di::extract_3di_sequence_with_gaps;
+    use pvault_core::epistasis::PottsSolvePolicy;
+    use pvault_core::types::{CanonicalSpan0, Residue, StructureSource, TaxId, TopologyMode};
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::p3d::{
+        LocalP3dMmapStorage, P3dChainInput, StructureVaultReader, StructureVaultWriter,
+    };
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::f32::consts::PI;
+    use std::io::Cursor;
+    use std::sync::Arc;
+
+    #[test]
+    fn test_rm161_vault_service_adopts_single_cluster_structural_augmentation() -> anyhow::Result<()>
+    {
+        let query_str = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSG";
+        let remote1_str = "LRSVYVTNKKDITFLKTHYTRKMDDRIGMIDIQTPVLTRIGNGTRENMTQ";
+        let remote2_str = "IRTLWLAQRRDVTYVRANWSKPLEEKVGVVDLQSPLMTRVSEGSQEQLTA";
+        let to_res =
+            |s: &str| -> Vec<Residue> { s.bytes().filter_map(Residue::from_ascii).collect() };
+        let anchor = to_res(query_str);
+        let remote1 = to_res(remote1_str);
+        let remote2 = to_res(remote2_str);
+
+        // Single-cluster shallow `.pvault` (`Neff == 1.0`).
+        let dir = tempfile::tempdir()?;
+        let vpath = dir.path().join("single_shallow.pvault");
+        let sto =
+            format!("# STOCKHOLM 1.0\n#=GF ID FAM0\n#=GF AC PF00001\nQ0/1-50 {query_str}\n//\n");
+        let mut vw = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| vw.add_cluster(c))?;
+        vw.finish(&vpath)?;
+        let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&vpath)?)?);
+
+        // Synthetic `.p3d` containing anchor + 2 distinct remote fold-pure structural homologs.
+        let angles = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); anchor.len()];
+        let atoms = synthesize_ideal_backbone(&anchor, &angles);
+        let states_3di = extract_3di_sequence_with_gaps(&atoms, &[]);
+        let p3d_path = dir.path().join("rm161_service.p3d");
+        let mut pw = StructureVaultWriter::new();
+        for (acc, seq) in [("Q0", &anchor), ("REM1", &remote1), ("REM2", &remote2)] {
+            let frame = AnchoredTorsionFrame::from_cartesian(seq, &atoms, None)?;
+            pw.add_chain(P3dChainInput {
+                accession: acc.to_owned(),
+                secondary_accession: None,
+                description: format!("service test {acc}"),
+                tax_id: TaxId::new(9606),
+                residues: seq.clone(),
+                span: CanonicalSpan0::from_raw(0, u16::try_from(seq.len())?)
+                    .ok_or_else(|| anyhow::anyhow!("invalid span"))?,
+                resolution: None,
+                source: StructureSource::WwPdb,
+                col0_quality_q: 95,
+                col1_worst_quality_q: 95,
+                states_3di: states_3di.clone(),
+                state0_frame: frame,
+                variants: Vec::new(),
+                bound_cofactors: Vec::new(),
+                cofactor_contact_positions: Vec::new(),
+            })?;
+        }
+        pw.finish(&p3d_path)?;
+        let p3d = Arc::new(StructureVaultReader::open(LocalP3dMmapStorage::open(
+            &p3d_path,
+        )?)?);
+
+        let svc = VaultService::new(reader).with_structure_vault(p3d);
+        let cid = ClusterId::new(0).ok_or_else(|| anyhow::anyhow!("cid 0"))?;
+        let (clade, table) = svc.build_hoisted_epistasis_table_with_options(
+            cid,
+            HoistedEpistasisBuildOptions {
+                potts_policy: PottsSolvePolicy::Skip,
+                ..HoistedEpistasisBuildOptions::default()
+            },
+        )?;
+        assert!(
+            clade.neff > 1.35 && table.effective_neff > 1.35,
+            "VaultService must adopt single-cluster RM-161 structural augmentation (got clade={}, table={})",
+            clade.neff,
+            table.effective_neff
+        );
+        assert!(
+            table.contacts_3d.is_some(),
+            "VaultService must attach reused 3D contacts from resolved_3d_ca_coords"
+        );
+        Ok(())
     }
 }

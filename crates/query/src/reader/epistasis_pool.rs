@@ -19,6 +19,10 @@ use crate::reader::epistasis::{
     compute_epistasis_report_from_bitmasks, decode_record_cols_and_insertions,
 };
 use crate::reader::search::{HomologSearchParams, TransitiveClusterHit, VaultSearchExt};
+use crate::reader::structural_msa_aug::{
+    STRUCTURAL_ORPHAN_MIN_HOMOLOG_ROWS, StructuralAugmentationOutcome, StructuralMsaAugInput,
+    retrieve_structural_msa_homologs,
+};
 use pvault_codec::delta_codec::{CENTROID_GAP_BYTE, DeltaDecodeContext};
 use pvault_core::blosum::blosum62_dirichlet_column_delta_e;
 use pvault_core::search::{CompositionBiasMode, EValueThreshold, HomologSearchPassMode};
@@ -312,6 +316,11 @@ pub struct PooledEpistasisResult {
     pub hoisted: HoistedClusterEpistasisTable,
     pub pooled_cluster_count: usize,
     pub pooled_raw_seqs: usize,
+    /// Outcome of optional `RM-161` `State3Di` structural-homolog shallow-MSA augmentation.
+    pub structural_aug: StructuralAugmentationOutcome,
+    /// Optional anchor-aligned $C_\alpha$ coordinates resolved during `RM-161` lazy `.p3d`
+    /// lookup (reused by `VaultService` to avoid duplicate `.p3d` reads on shallow families).
+    pub resolved_3d_ca_coords: Option<Vec<Option<[f32; 3]>>>,
 }
 
 /// Computes exact symmetric non-gap Jaccard Ekeberg (2013) sequence weights (`w_s = 1 / m_s`,
@@ -620,14 +629,15 @@ fn non_gap_identity_to_ref(row: &[u8], reference: &[u8]) -> f32 {
 }
 
 /// Closed coverage-symmetry tier for a pooled homologous cluster (`MMseqs2 cov_mode = 0` vs `1`,
-/// plus `StandardZone` `ExcisedDomainContained`, `INV-POOL-EXCISED-DOMAIN-CONTAINMENT-1`).
+/// `INV-POOL-EXCISED-DOMAIN-CONTAINMENT-1`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum ClusterOrthologTier {
-    /// Primary cluster, `StandardZone` (`>= 25%` ID) bidirectional full-length ortholog, or
-    /// `StandardZone` `ExcisedDomainContained` (`cov_query >= 70%`) multi-domain host ortholog.
+    /// Primary cluster or `StandardZone` (`>= 25%` ID) bidirectional full-length ortholog
+    /// (`cov_query >= 50% && cov_target >= 50%`).
     BidirectionalOrtholog,
-    /// Non-contained asymmetric / partial-domain hit or twilight-zone (`15..25%` ID) hit.
-    /// Strictly bounded by per-cluster cap (`<= 32` Pass-1 / `<= 48` Extended) in water-filling.
+    /// Asymmetric / partial-domain hit (including `ExcisedDomainContained` multi-domain hosts) or
+    /// twilight-zone (`15..25%` ID) hit. Strictly bounded by per-cluster cap (`<= 32` Pass-1 /
+    /// `<= 48` Extended) in water-filling.
     AsymmetricDomainHit,
 }
 
@@ -1747,7 +1757,11 @@ fn summarize_pooled_column(
     }
 
     let col_dms = blosum62_dirichlet_column_delta_e(&aa_frequencies, m_eff_i_weighted, anchor_aa);
-    let occupancy = (m_eff_i_ekeberg / ctx.total_neff_ekeberg).clamp(0.0, 1.0);
+    let occupancy = if ctx.total_neff_ekeberg > 0.0 {
+        (m_eff_i_ekeberg / ctx.total_neff_ekeberg).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let info_content_bits = if m_eff_i_weighted > 0.0 {
         (occupancy * (max_entropy_bits - entropy).max(0.0)).max(0.0)
     } else {
@@ -1839,7 +1853,11 @@ struct PooledFinalizeSpec<'a> {
     anchor_residues: &'a [Residue],
     builder: &'a FlatMsaBuilder,
     ekeberg_weights: &'a [f32],
+    /// Exact `sum(w_ek)` used strictly as the matched occupancy denominator (`m_eff_i_ekeberg / ekeberg_neff`).
     ekeberg_neff: f32,
+    /// Reported effective sequence depth (`sum(w_col)` when structural downweighting is active,
+    /// equal to `ekeberg_neff` on unweighted sequence pools; `INV-3DI-STRUCTURAL-MSA-AUG-1`).
+    reported_effective_neff: f32,
     col_weights: &'a [f32],
     stratify_ref: &'a [u8],
     has_pinned_row0: bool,
@@ -1855,7 +1873,7 @@ struct PooledFinalizeSpec<'a> {
 #[expect(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
-    reason = "Pooled MSA row count <= 4096, sampled_rows <= 1024, and column length <= 4096 fit cleanly in f32/u16/u32"
+    reason = "Pooled MSA row count <= 4224, sampled_rows <= 1024, and column length <= 4096 fit cleanly in f32/u16/u32"
 )]
 fn finalize_pooled_profile_and_table(
     spec: PooledFinalizeSpec<'_>,
@@ -1864,7 +1882,8 @@ fn finalize_pooled_profile_and_table(
     let n_rows = spec.builder.n_rows;
     let active_ekeberg = &spec.ekeberg_weights[..n_rows];
     let active_col_weights = &spec.col_weights[..n_rows];
-    let total_neff_ekeberg: f32 = spec.ekeberg_neff.max(1.0);
+    let total_neff_ekeberg: f32 = spec.ekeberg_neff;
+    let reported_neff: f32 = spec.reported_effective_neff.max(1.0);
     let col_ctx = ColumnSummarizeCtx {
         flat_msa: &spec.builder.flat_msa,
         l_cols,
@@ -1910,14 +1929,14 @@ fn finalize_pooled_profile_and_table(
     let bitmask_slab: &[u8] = packed_slab_opt.as_deref().unwrap_or(&spec.builder.flat_msa);
     let col_residue_masks = populate_bitmasks_from_flat_msa(bitmask_slab, sampled_rows, l_cols);
 
-    let neff_per_sqrt_len = total_neff_ekeberg / (l_cols.max(1) as f32).sqrt();
+    let neff_per_sqrt_len = reported_neff / (l_cols.max(1) as f32).sqrt();
     let clade_profile = CladeConservationProfile {
         cluster_id: spec.cluster_id,
         matched_seq_count: n_rows as u32,
         total_cluster_seqs: spec.total_cluster_seqs,
-        neff: total_neff_ekeberg,
+        neff: reported_neff,
         neff_per_sqrt_len,
-        foldability_tier: FoldabilityTier::from_neff(total_neff_ekeberg),
+        foldability_tier: FoldabilityTier::from_neff(reported_neff),
         centroid_residues: spec.anchor_residues.to_vec(),
         columns,
     };
@@ -1934,7 +1953,7 @@ fn finalize_pooled_profile_and_table(
         pvault_core::epistasis::HoistedEpistasisBuildInput {
             centroid_residues: spec.anchor_residues.to_vec(),
             sampled_rows: sampled_rows as u16,
-            effective_neff: total_neff_ekeberg,
+            effective_neff: reported_neff,
             col_residue_masks,
             dms_delta_e,
             ultraconserved_flags,
@@ -1950,7 +1969,7 @@ fn finalize_pooled_profile_and_table(
         hoisted,
         bitmask_slab,
         sampled_rows,
-        total_neff_ekeberg,
+        reported_neff,
         spec.top_k,
         spec.potts_column_scope,
         spec.potts_policy,
@@ -2296,7 +2315,7 @@ fn maybe_expand_excised_domain_hosts<S: VaultStorage>(
         return (ExcisedDomainSearchOutcome::NotApplicable, None);
     };
     let pass1_neff = state.ekeberg.neff;
-    if pass1_neff.is_finite() && pass1_neff >= POOLED_EPISTASIS_EXCISED_PASS1B_NEFF_FLOOR {
+    if !pass1_neff.is_finite() || pass1_neff >= POOLED_EPISTASIS_EXCISED_PASS1B_NEFF_FLOOR {
         return (
             ExcisedDomainSearchOutcome::SufficientAfterStandardPass1 { pass1_neff },
             None,
@@ -2467,27 +2486,231 @@ fn init_pass1_sequence_pool_state<S: VaultStorage>(
     state
 }
 
-/// Builds a direct zero-`.a3m` multi-cluster match-column pooled [`CladeConservationProfile`]
-/// and [`HoistedClusterEpistasisTable`] with conditional excised-domain multi-domain host
-/// containment (`INV-POOL-EXCISED-DOMAIN-CONTAINMENT-1`), shallow-MSA depth scaling (`<= 4,096`
-/// internal rows), and conditional auxiliary `env_vaults` federation strictly when primary pooled
-/// `Neff < 30.0` and `filtered_seqs.is_none()` (`INV-MSA-POOL-QUALITY-1`).
-pub fn build_pooled_epistasis_table_with_env_vaults<S: VaultStorage>(
+struct StructuralFusionApplied {
+    ekeberg: crate::reader::conservation::EkebergWeightingResult,
+    col_weights: Vec<f32>,
+    reported_effective_neff: f32,
+    outcome: StructuralAugmentationOutcome,
+    resolved_3d_ca_coords: Option<Vec<Option<[f32; 3]>>>,
+    added_structural_rows: usize,
+}
+
+/// Shared non-destructive `FlatMsaBuilder` structural-homolog fusion step invoked identically by
+/// Mode B (`StagedSequencePool::finalize_with_optional_3di`) and Mode A (`build_external_flat_msa_inner`)
+/// (`INV-3DI-STRUCTURAL-MSA-AUG-1`).
+fn apply_structural_msa_augmentation_to_builder<S: VaultStorage>(
+    anchor_residues: &[Residue],
+    builder: &mut FlatMsaBuilder,
+    mut ekeberg: crate::reader::conservation::EkebergWeightingResult,
+    is_tenant_filtered: bool,
+    struct_aug: Option<&StructuralMsaAugInput<'_, S>>,
+) -> StructuralFusionApplied {
+    let Some(aug_input) = struct_aug else {
+        let reported_effective_neff = ekeberg.neff;
+        let col_weights = ekeberg.weights.clone();
+        return StructuralFusionApplied {
+            ekeberg,
+            col_weights,
+            reported_effective_neff,
+            outcome: StructuralAugmentationOutcome::NotRequested,
+            resolved_3d_ca_coords: None,
+            added_structural_rows: 0,
+        };
+    };
+
+    let l_cols = anchor_residues.len();
+    let seq_row_count = builder.n_rows;
+    let pre_neff = ekeberg.neff;
+    let retrieval = retrieve_structural_msa_homologs(
+        anchor_residues,
+        &builder.flat_msa,
+        seq_row_count,
+        pre_neff,
+        is_tenant_filtered,
+        aug_input,
+    );
+    let min_rows_needed = if seq_row_count == 0 {
+        STRUCTURAL_ORPHAN_MIN_HOMOLOG_ROWS
+    } else {
+        1
+    };
+    if retrieval.rows.n_rows < min_rows_needed {
+        let outcome = if retrieval.rows.n_rows > 0 {
+            StructuralAugmentationOutcome::NoFoldPureHomologsFound
+        } else {
+            retrieval.outcome
+        };
+        let col_weights = ekeberg.weights.clone();
+        return StructuralFusionApplied {
+            ekeberg,
+            col_weights,
+            reported_effective_neff: pre_neff,
+            outcome,
+            resolved_3d_ca_coords: retrieval.resolved_3d_ca_coords,
+            added_structural_rows: 0,
+        };
+    }
+
+    // Non-destructive headroom cap: `<= extended_pool_max_rows(l_cols) + max_augmented_rows`
+    // (`<= 4,224` rows, worst-case `<= 8.25 MiB` at `l_cols <= 2,048`) with zero sequence eviction.
+    let headroom_cap =
+        extended_pool_max_rows(l_cols).saturating_add(aug_input.config.max_augmented_rows);
+    if builder.max_total_rows < headroom_cap {
+        builder.max_total_rows = headroom_cap;
+    }
+    if builder.n_rows == 0 {
+        builder.push_anchor_row(anchor_residues);
+    }
+    let pinned_seq_rows = builder.n_rows;
+    let mut added_rows = 0usize;
+    let mut added_mults = Vec::with_capacity(retrieval.rows.n_rows);
+    for r in 0..retrieval.rows.n_rows {
+        if builder.n_rows >= builder.max_total_rows {
+            break;
+        }
+        let row = &retrieval.rows.flat_aa[r * l_cols..(r + 1) * l_cols];
+        builder.push_row_with_insertions(row, &[]);
+        added_mults.push(retrieval.rows.weight_multipliers[r]);
+        added_rows += 1;
+    }
+
+    ekeberg = compute_ekeberg_weights_and_neff(&builder.flat_msa, builder.n_rows, l_cols);
+    let mut col_weights = Vec::with_capacity(builder.n_rows);
+    for (r, &w_ek) in ekeberg.weights.iter().enumerate() {
+        let mult = if r < pinned_seq_rows {
+            1.0
+        } else {
+            added_mults
+                .get(r - pinned_seq_rows)
+                .copied()
+                .unwrap_or(0.20)
+        };
+        col_weights.push(w_ek * mult);
+    }
+    let reported_effective_neff: f32 = col_weights.iter().copied().sum();
+    let mean_tm_score = match retrieval.outcome {
+        StructuralAugmentationOutcome::Augmented { mean_tm_score, .. } => mean_tm_score,
+        _ => 0.50,
+    };
+    StructuralFusionApplied {
+        ekeberg,
+        col_weights,
+        reported_effective_neff,
+        outcome: StructuralAugmentationOutcome::Augmented {
+            pre_neff,
+            post_neff: reported_effective_neff,
+            added_rows,
+            mean_tm_score,
+        },
+        resolved_3d_ca_coords: retrieval.resolved_3d_ca_coords,
+        added_structural_rows: added_rows,
+    }
+}
+
+/// Staged sequence-only pooled MSA prior to optional `pfam_a` comparison and conditional `RM-161`
+/// `State3Di` structural-homolog augmentation (`INV-3DI-STRUCTURAL-MSA-AUG-1`).
+pub struct StagedSequencePool<'a> {
+    anchor_residues: &'a [Residue],
+    params: &'a PooledEpistasisParams<'a>,
+    report_cid: Option<ClusterId>,
+    builder: FlatMsaBuilder,
+    pooled_cluster_count: usize,
+    ekeberg: crate::reader::conservation::EkebergWeightingResult,
+}
+
+impl StagedSequencePool<'_> {
+    /// Returns the sequence-only Ekeberg `Neff` before any `pfam_a` fallback or `RM-161` 3Di step.
+    #[inline]
+    #[must_use]
+    pub const fn seq_neff(&self) -> f32 {
+        self.ekeberg.neff
+    }
+
+    /// Returns the number of sequence clusters pooled before finalization.
+    #[inline]
+    #[must_use]
+    pub const fn pooled_cluster_count(&self) -> usize {
+        self.pooled_cluster_count
+    }
+
+    /// Finalizes the staged sequence pool into a [`PooledEpistasisResult`], conditionally applying
+    /// `RM-161` `State3Di` structural-homolog augmentation strictly when `self.seq_neff() < 30.0`
+    /// and `struct_aug` is `Some`. Supports zero-sequence orphan admission when `>= 2` non-self,
+    /// fold-pure structural homologs are found (`ClusterId(0)` fallback).
+    pub fn finalize_with_optional_3di<S: VaultStorage>(
+        mut self,
+        struct_aug: Option<&StructuralMsaAugInput<'_, S>>,
+    ) -> anyhow::Result<Option<PooledEpistasisResult>> {
+        let is_tenant_filtered = self.params.filtered_seqs.is_some();
+        let fused = apply_structural_msa_augmentation_to_builder(
+            self.anchor_residues,
+            &mut self.builder,
+            self.ekeberg,
+            is_tenant_filtered,
+            struct_aug,
+        );
+        let has_struct_rescue = fused.added_structural_rows >= STRUCTURAL_ORPHAN_MIN_HOMOLOG_ROWS;
+        let report_cid = self
+            .report_cid
+            .or_else(|| has_struct_rescue.then(|| ClusterId::new(0)).flatten());
+        let Some(report_cid) = report_cid else {
+            return Ok(None);
+        };
+        if self.builder.n_rows == 0
+            || (self.pooled_cluster_count == 0 && fused.added_structural_rows == 0)
+        {
+            return Ok(None);
+        }
+
+        let n_rows = self.builder.n_rows;
+        let anchor_bytes = pvault_core::simd::residue_slice_as_u8(self.anchor_residues);
+        let total_seqs_u32 = u32::try_from(n_rows).unwrap_or(u32::MAX);
+        let (clade_profile, hoisted) = finalize_pooled_profile_and_table(PooledFinalizeSpec {
+            cluster_id: report_cid,
+            anchor_residues: self.anchor_residues,
+            builder: &self.builder,
+            ekeberg_weights: &fused.ekeberg.weights,
+            ekeberg_neff: fused.ekeberg.neff,
+            reported_effective_neff: fused.reported_effective_neff,
+            col_weights: &fused.col_weights,
+            stratify_ref: anchor_bytes,
+            has_pinned_row0: true,
+            total_cluster_seqs: total_seqs_u32,
+            max_active_cols: self.params.max_active_cols,
+            top_k: self.params.top_k,
+            apc_init: self.params.apc_init,
+            potts_column_scope: self.params.potts_column_scope,
+            potts_policy: self.params.potts_policy,
+            gemme_policy: GemmeBuildPolicy::FromFlatMsaAlignedDomain,
+        });
+
+        Ok(Some(PooledEpistasisResult {
+            clade_profile,
+            hoisted,
+            pooled_cluster_count: self.pooled_cluster_count,
+            pooled_raw_seqs: n_rows,
+            structural_aug: fused.outcome,
+            resolved_3d_ca_coords: fused.resolved_3d_ca_coords,
+        }))
+    }
+}
+
+/// Runs the full sequence-only multi-cluster pooling pipeline (Pass-1, Pass-2 PSSM, conditional
+/// excised-domain host containment, conditional sparse-clade top-up, and conditional `env_vaults`
+/// federation) and returns a [`StagedSequencePool`] ready for optional `pfam_a` comparison and
+/// `RM-161` `State3Di` finalization (`INV-3DI-STRUCTURAL-MSA-AUG-1`).
+pub fn stage_pooled_sequence_msa_with_env_vaults<'a, S: VaultStorage>(
     reader: &VaultReader<S>,
     env_vaults: &[&VaultReader<S>],
-    anchor_residues: &[Residue],
-    params: &PooledEpistasisParams<'_>,
-) -> anyhow::Result<Option<PooledEpistasisResult>> {
+    anchor_residues: &'a [Residue],
+    params: &'a PooledEpistasisParams<'a>,
+) -> Option<StagedSequencePool<'a>> {
     let l_cols = anchor_residues.len();
     if l_cols == 0 || l_cols > POOLED_EPISTASIS_MAX_QUERY_LEN {
-        return Ok(None);
+        return None;
     }
 
     let mut state = init_pass1_sequence_pool_state(reader, anchor_residues, params);
-
-    // Exhaust native `2 * L` sequence search (Pass-1 + Pass-2 PSSM) BEFORE widening to
-    // multi-domain host containment (`<= 4,096 aa`), so native short proteins (`ILF3`, `FECA`,
-    // `F7YBW8`, `A0A247D711`) that reach `Neff >= 15.0` natively incur zero host dilution.
     let _pass_outcome =
         maybe_expand_with_pssm_pass2(reader, anchor_residues, params, None, &mut state);
 
@@ -2529,52 +2752,60 @@ pub fn build_pooled_epistasis_table_with_env_vaults<S: VaultStorage>(
         }
     }
 
-    let SequencePoolState {
-        plans,
-        builder,
-        pooled_cluster_count,
-        ekeberg,
-        ..
-    } = state;
-
     let report_cid = params
         .primary_cluster_id
-        .or_else(|| plans.first().map(|p| p.cluster_id))
+        .or_else(|| state.plans.first().map(|p| p.cluster_id))
         .or(first_env_cid);
-    let Some(report_cid) = report_cid else {
+
+    Some(StagedSequencePool {
+        anchor_residues,
+        params,
+        report_cid,
+        builder: state.builder,
+        pooled_cluster_count: state.pooled_cluster_count,
+        ekeberg: state.ekeberg,
+    })
+}
+
+/// Builds a direct zero-`.a3m` multi-cluster match-column pooled [`CladeConservationProfile`]
+/// and [`HoistedClusterEpistasisTable`] with conditional excised-domain multi-domain host
+/// containment (`INV-POOL-EXCISED-DOMAIN-CONTAINMENT-1`), shallow-MSA depth scaling (`<= 4,096`
+/// internal rows), conditional auxiliary `env_vaults` federation (`INV-MSA-POOL-QUALITY-1`),
+/// and optional `RM-161` `State3Di` structural-homolog shallow-MSA augmentation
+/// (`INV-3DI-STRUCTURAL-MSA-AUG-1`).
+pub fn build_pooled_epistasis_table_with_env_and_3di<S: VaultStorage, P: VaultStorage>(
+    reader: &VaultReader<S>,
+    env_vaults: &[&VaultReader<S>],
+    anchor_residues: &[Residue],
+    params: &PooledEpistasisParams<'_>,
+    struct_aug: Option<&StructuralMsaAugInput<'_, P>>,
+) -> anyhow::Result<Option<PooledEpistasisResult>> {
+    let Some(staged) =
+        stage_pooled_sequence_msa_with_env_vaults(reader, env_vaults, anchor_residues, params)
+    else {
         return Ok(None);
     };
-    if builder.n_rows == 0 || pooled_cluster_count == 0 {
-        return Ok(None);
-    }
+    staged.finalize_with_optional_3di(struct_aug)
+}
 
-    let n_rows = builder.n_rows;
-    let anchor_bytes = pvault_core::simd::residue_slice_as_u8(anchor_residues);
-    let total_seqs_u32 = u32::try_from(n_rows).unwrap_or(u32::MAX);
-    let (clade_profile, hoisted) = finalize_pooled_profile_and_table(PooledFinalizeSpec {
-        cluster_id: report_cid,
+/// Builds a direct zero-`.a3m` multi-cluster match-column pooled [`CladeConservationProfile`]
+/// and [`HoistedClusterEpistasisTable`] with conditional excised-domain multi-domain host
+/// containment (`INV-POOL-EXCISED-DOMAIN-CONTAINMENT-1`), shallow-MSA depth scaling (`<= 4,096`
+/// internal rows), and conditional auxiliary `env_vaults` federation strictly when primary pooled
+/// `Neff < 30.0` and `filtered_seqs.is_none()` (`INV-MSA-POOL-QUALITY-1`).
+pub fn build_pooled_epistasis_table_with_env_vaults<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    env_vaults: &[&VaultReader<S>],
+    anchor_residues: &[Residue],
+    params: &PooledEpistasisParams<'_>,
+) -> anyhow::Result<Option<PooledEpistasisResult>> {
+    build_pooled_epistasis_table_with_env_and_3di::<S, S>(
+        reader,
+        env_vaults,
         anchor_residues,
-        builder: &builder,
-        ekeberg_weights: &ekeberg.weights,
-        ekeberg_neff: ekeberg.neff,
-        col_weights: &ekeberg.weights,
-        stratify_ref: anchor_bytes,
-        has_pinned_row0: true,
-        total_cluster_seqs: total_seqs_u32,
-        max_active_cols: params.max_active_cols,
-        top_k: params.top_k,
-        apc_init: params.apc_init,
-        potts_column_scope: params.potts_column_scope,
-        potts_policy: params.potts_policy,
-        gemme_policy: GemmeBuildPolicy::FromFlatMsaAlignedDomain,
-    });
-
-    Ok(Some(PooledEpistasisResult {
-        clade_profile,
-        hoisted,
-        pooled_cluster_count,
-        pooled_raw_seqs: n_rows,
-    }))
+        params,
+        None,
+    )
 }
 
 /// Owned external pre-aligned flat `N × L` canonical AA matrix (`0..20` = AA, `20` = gap) and
@@ -2625,6 +2856,36 @@ pub fn build_epistasis_table_from_external_flat_msa_with_scope(
             GemmeBuildPolicy::FromFlatMsaFullQuery
         }
     };
+    build_external_flat_msa_inner::<_, pvault_storage::backend::LocalMmapStorage>(
+        msa,
+        params,
+        gemme_policy,
+        None::<(
+            pvault_core::epistasis::GemmeDistanceScope,
+            fn(&mut pvault_core::epistasis::GemmeStreamingStats),
+        )>,
+        None,
+    )
+}
+
+/// Builds a [`PooledEpistasisResult`] from an external pre-aligned [`ExternalFlatMsaMatrix`]
+/// using an explicit [`pvault_core::epistasis::GemmeDistanceScope`] and optional `RM-161`
+/// `State3Di` structural-homolog shallow-MSA augmentation (`INV-3DI-STRUCTURAL-MSA-AUG-1`).
+#[must_use]
+pub fn build_epistasis_table_from_external_flat_msa_with_3di<S: VaultStorage>(
+    msa: ExternalFlatMsaMatrix,
+    params: &PooledEpistasisParams<'_>,
+    distance_scope: pvault_core::epistasis::GemmeDistanceScope,
+    struct_aug: Option<&StructuralMsaAugInput<'_, S>>,
+) -> Option<PooledEpistasisResult> {
+    let gemme_policy = match distance_scope {
+        pvault_core::epistasis::GemmeDistanceScope::AlignedDomainColumns => {
+            GemmeBuildPolicy::FromFlatMsaAlignedDomain
+        }
+        pvault_core::epistasis::GemmeDistanceScope::FullQuery => {
+            GemmeBuildPolicy::FromFlatMsaFullQuery
+        }
+    };
     build_external_flat_msa_inner(
         msa,
         params,
@@ -2633,6 +2894,7 @@ pub fn build_epistasis_table_from_external_flat_msa_with_scope(
             pvault_core::epistasis::GemmeDistanceScope,
             fn(&mut pvault_core::epistasis::GemmeStreamingStats),
         )>,
+        struct_aug,
     )
 }
 
@@ -2650,19 +2912,45 @@ pub fn build_epistasis_table_from_external_flat_msa_with_gemme_stream<F>(
 where
     F: FnOnce(&mut pvault_core::epistasis::GemmeStreamingStats),
 {
+    build_external_flat_msa_inner::<F, pvault_storage::backend::LocalMmapStorage>(
+        msa,
+        params,
+        GemmeBuildPolicy::DeferredToCaller,
+        Some((distance_scope, stream_rows)),
+        None,
+    )
+}
+
+/// Builds a streaming-GEMME [`PooledEpistasisResult`] from an external [`ExternalFlatMsaMatrix`]
+/// with optional `RM-161` `State3Di` structural-homolog shallow-MSA augmentation, streaming any
+/// appended structural rows into `GemmeStreamingStats` alongside `stream_rows` for exact parity
+/// (`INV-3DI-STRUCTURAL-MSA-AUG-1`, `INV-GEMME-STREAMING-20K-11`).
+#[must_use]
+pub fn build_epistasis_table_from_external_flat_msa_with_gemme_stream_and_3di<F, S: VaultStorage>(
+    msa: ExternalFlatMsaMatrix,
+    params: &PooledEpistasisParams<'_>,
+    distance_scope: pvault_core::epistasis::GemmeDistanceScope,
+    stream_rows: F,
+    struct_aug: Option<&StructuralMsaAugInput<'_, S>>,
+) -> Option<PooledEpistasisResult>
+where
+    F: FnOnce(&mut pvault_core::epistasis::GemmeStreamingStats),
+{
     build_external_flat_msa_inner(
         msa,
         params,
         GemmeBuildPolicy::DeferredToCaller,
         Some((distance_scope, stream_rows)),
+        struct_aug,
     )
 }
 
-fn build_external_flat_msa_inner<F>(
+fn build_external_flat_msa_inner<F, S: VaultStorage>(
     msa: ExternalFlatMsaMatrix,
     params: &PooledEpistasisParams<'_>,
     gemme_policy: GemmeBuildPolicy,
     stream_spec: Option<(pvault_core::epistasis::GemmeDistanceScope, F)>,
+    struct_aug: Option<&StructuralMsaAugInput<'_, S>>,
 ) -> Option<PooledEpistasisResult>
 where
     F: FnOnce(&mut pvault_core::epistasis::GemmeStreamingStats),
@@ -2691,7 +2979,15 @@ where
     if builder.n_rows > ext_max {
         builder.compact_to_target_rows(anchor_bytes, true, ext_max);
     }
-    let ekeberg = compute_ekeberg_weights_and_neff(&builder.flat_msa, builder.n_rows, l_cols);
+    let seq_row_count = builder.n_rows;
+    let ekeberg = compute_ekeberg_weights_and_neff(&builder.flat_msa, seq_row_count, l_cols);
+    let fused = apply_structural_msa_augmentation_to_builder(
+        &msa.anchor_residues,
+        &mut builder,
+        ekeberg,
+        params.filtered_seqs.is_some(),
+        struct_aug,
+    );
     let report_cid = params.primary_cluster_id.or_else(|| ClusterId::new(0))?;
     let n_rows = builder.n_rows;
     let total_seqs_u32 = u32::try_from(n_rows).unwrap_or(u32::MAX);
@@ -2699,9 +2995,10 @@ where
         cluster_id: report_cid,
         anchor_residues: &msa.anchor_residues,
         builder: &builder,
-        ekeberg_weights: &ekeberg.weights,
-        ekeberg_neff: ekeberg.neff,
-        col_weights: &ekeberg.weights,
+        ekeberg_weights: &fused.ekeberg.weights,
+        ekeberg_neff: fused.ekeberg.neff,
+        reported_effective_neff: fused.reported_effective_neff,
+        col_weights: &fused.col_weights,
         stratify_ref: anchor_bytes,
         has_pinned_row0: true,
         total_cluster_seqs: total_seqs_u32,
@@ -2723,6 +3020,11 @@ where
         )
     {
         stream_fn(&mut stats);
+        // Mode A streaming GEMME parity: stream any RM-161 structural rows appended beyond
+        // `seq_row_count` into `GemmeStreamingStats` so T_JET, PE_Ind, and PE_Epi match.
+        for r in seq_row_count..n_rows {
+            stats.push_row(&builder.flat_msa[r * l_cols..(r + 1) * l_cols]);
+        }
         if let Some(gemme) = stats.finish() {
             hoisted = hoisted.with_gemme_result(gemme);
         }
@@ -2732,6 +3034,8 @@ where
         hoisted,
         pooled_cluster_count: 1,
         pooled_raw_seqs: n_rows,
+        structural_aug: fused.outcome,
+        resolved_3d_ca_coords: fused.resolved_3d_ca_coords,
     })
 }
 
@@ -3016,6 +3320,7 @@ pub fn build_subfamily_weighted_cluster_epistasis_table<S: VaultStorage>(
         builder: &builder,
         ekeberg_weights: &ekeberg.weights,
         ekeberg_neff: ekeberg.neff,
+        reported_effective_neff: ekeberg.neff,
         col_weights: &col_weights,
         stratify_ref: &query_on_centroid,
         has_pinned_row0,
@@ -3033,6 +3338,8 @@ pub fn build_subfamily_weighted_cluster_epistasis_table<S: VaultStorage>(
         hoisted,
         pooled_cluster_count: 1,
         pooled_raw_seqs: n_rows,
+        structural_aug: StructuralAugmentationOutcome::NotRequested,
+        resolved_3d_ca_coords: None,
     }))
 }
 
@@ -3812,6 +4119,7 @@ mod tests {
                     builder: &builder,
                     ekeberg_weights: &ekeberg.weights,
                     ekeberg_neff: ekeberg.neff,
+                    reported_effective_neff: ekeberg.neff,
                     col_weights: &ekeberg.weights,
                     stratify_ref: anchor_bytes,
                     has_pinned_row0: true,
@@ -4300,6 +4608,243 @@ mod tests {
             res.clade_profile.neff >= 3.0,
             "expected recovered Neff >= 3.0, got {}",
             res.clade_profile.neff
+        );
+        Ok(())
+    }
+
+    fn build_rm161_test_p3d_with_two_remote_homologs(
+        anchor: &[Residue],
+        remote1: &[Residue],
+        remote2: &[Residue],
+    ) -> anyhow::Result<(
+        tempfile::TempDir,
+        pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
+        Vec<pvault_3d::nerf::BackboneResidueAtoms>,
+    )> {
+        use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
+        use pvault_3d::state3di::extract_3di_sequence_with_gaps;
+        use pvault_core::types::{CanonicalSpan0, StructureSource, TaxId};
+        use pvault_storage::p3d::{
+            LocalP3dMmapStorage, P3dChainInput, StructureVaultReader, StructureVaultWriter,
+        };
+        use std::f32::consts::PI;
+
+        let angles = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); anchor.len()];
+        let atoms = synthesize_ideal_backbone(anchor, &angles);
+        let states_3di = extract_3di_sequence_with_gaps(&atoms, &[]);
+
+        let dir = tempfile::tempdir()?;
+        let p3d_path = dir.path().join("rm161_pool.p3d");
+        let mut writer = StructureVaultWriter::new();
+        for (acc, seq) in [("ANCHOR", anchor), ("REM1", remote1), ("REM2", remote2)] {
+            let frame = AnchoredTorsionFrame::from_cartesian(seq, &atoms, None)?;
+            writer.add_chain(P3dChainInput {
+                accession: acc.to_owned(),
+                secondary_accession: None,
+                description: format!("rm161 {acc}"),
+                tax_id: TaxId::new(9606),
+                residues: seq.to_vec(),
+                span: CanonicalSpan0::from_raw(0, u16::try_from(seq.len())?)
+                    .ok_or_else(|| anyhow::anyhow!("invalid span"))?,
+                resolution: None,
+                source: StructureSource::WwPdb,
+                col0_quality_q: 95,
+                col1_worst_quality_q: 95,
+                states_3di: states_3di.clone(),
+                state0_frame: frame,
+                variants: Vec::new(),
+                bound_cofactors: Vec::new(),
+                cofactor_contact_positions: Vec::new(),
+            })?;
+        }
+        writer.finish(&p3d_path)?;
+        let reader = StructureVaultReader::open(LocalP3dMmapStorage::open(&p3d_path)?)?;
+        Ok((dir, reader, atoms))
+    }
+
+    #[test]
+    fn test_rm161_saturated_headroom_zero_ulp_invariance_and_homogeneous_occupancy()
+    -> anyhow::Result<()> {
+        use crate::reader::structural_msa_aug::{
+            Query3dEvidenceSource, Query3dStructureEvidence, StructuralMsaAugConfig,
+            StructuralMsaAugInput,
+        };
+        use std::borrow::Cow;
+
+        let anchor = residues_from_str("MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSG");
+        let remote1 = residues_from_str("LRSVYVTNKKDITFLKTHYTRKMDDRIGMIDIQTPVLTRIGNGTRENMTQ");
+        let remote2 = residues_from_str("IRTLWLAQRRDVTYVRANWSKPLEEKVGVVDLQSPLMTRVSEGSQEQLTA");
+        let l_cols = anchor.len();
+        let (_dir, p3d, atoms) =
+            build_rm161_test_p3d_with_two_remote_homologs(&anchor, &remote1, &remote2)?;
+
+        // Saturated 4,096-row viral-like MSA (`>= 96%` identical -> `Neff == 1.0 < 30.0`).
+        let n_seq = extended_pool_max_rows(l_cols);
+        let anchor_bytes = pvault_core::simd::residue_slice_as_u8(&anchor);
+        let mut flat_msa = Vec::with_capacity(n_seq * l_cols);
+        flat_msa.extend_from_slice(anchor_bytes);
+        for r in 1..n_seq {
+            let mut row = anchor_bytes.to_vec();
+            row[r % l_cols] = (row[r % l_cols] + 1) % 20;
+            flat_msa.extend_from_slice(&row);
+        }
+        let pre_ek = compute_ekeberg_weights_and_neff(&flat_msa, n_seq, l_cols);
+        assert!((pre_ek.neff - 1.0).abs() < 1e-4);
+
+        let msa = ExternalFlatMsaMatrix {
+            anchor_residues: anchor.clone(),
+            flat_msa,
+            n_rows: n_seq,
+            row_ins_offsets: vec![0u32; n_seq + 1],
+            row_ins_events: Vec::new(),
+        };
+        let aug_input = StructuralMsaAugInput {
+            p3d: &p3d,
+            query_3d: Query3dEvidenceSource::Precomputed(Query3dStructureEvidence {
+                residues: Cow::Borrowed(&anchor),
+                atoms0: Cow::Borrowed(&atoms),
+                gap_runs: Cow::Borrowed(&[]),
+                quality_q: Cow::Borrowed(&[]),
+                is_experimental: true,
+                precomputed_3di: None,
+            }),
+            config: StructuralMsaAugConfig::default(),
+        };
+        let params = PooledEpistasisParams {
+            potts_policy: pvault_core::epistasis::PottsSolvePolicy::Skip,
+            ..PooledEpistasisParams::default()
+        };
+        let res = build_epistasis_table_from_external_flat_msa_with_3di(
+            msa,
+            &params,
+            pvault_core::epistasis::GemmeDistanceScope::FullQuery,
+            Some(&aug_input),
+        )
+        .expect("RM-161 saturated headroom build must succeed");
+
+        assert_eq!(
+            res.pooled_raw_seqs,
+            n_seq + 2,
+            "Headroom cap must append both structural rows without evicting any sequence rows"
+        );
+        assert!(matches!(
+            res.structural_aug,
+            StructuralAugmentationOutcome::Augmented { added_rows: 2, .. }
+        ));
+        assert!(
+            (res.hoisted.effective_neff - res.clade_profile.neff).abs() < 1e-6,
+            "clade_profile.neff and hoisted.effective_neff must match downweighted Neff"
+        );
+        // 1.0 sequence Neff + 2 downweighted structural rows (each in [0.20, 0.50]).
+        assert!(
+            res.clade_profile.neff > 1.35 && res.clade_profile.neff <= 2.05,
+            "Unexpected downweighted reported_effective_neff: {}",
+            res.clade_profile.neff
+        );
+        for col in &res.clade_profile.columns {
+            assert!(
+                (0.0..=1.0).contains(&col.occupancy),
+                "Occupancy must be dimensionally homogeneous in [0, 1], got {}",
+                col.occupancy
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_rm161_zero_sequence_orphan_rescue_and_mode_a_streaming_gemme_parity()
+    -> anyhow::Result<()> {
+        use crate::reader::structural_msa_aug::{
+            Query3dEvidenceSource, Query3dStructureEvidence, StructuralMsaAugConfig,
+            StructuralMsaAugInput,
+        };
+        use std::borrow::Cow;
+        use std::io::Cursor;
+
+        let anchor = residues_from_str("MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSG");
+        let remote1 = residues_from_str("LRSVYVTNKKDITFLKTHYTRKMDDRIGMIDIQTPVLTRIGNGTRENMTQ");
+        let remote2 = residues_from_str("IRTLWLAQRRDVTYVRANWSKPLEEKVGVVDLQSPLMTRVSEGSQEQLTA");
+        let (_dir, p3d, atoms) =
+            build_rm161_test_p3d_with_two_remote_homologs(&anchor, &remote1, &remote2)?;
+
+        // 1. Zero-sequence orphan rescue via `.pvault` with only an unrelated decoy cluster.
+        let vdir = tempfile::tempdir()?;
+        let vpath = vdir.path().join("decoy.pvault");
+        let sto =
+            "# STOCKHOLM 1.0\n#=GF ID DEC\n#=GF AC PF99999\nD1/1-20 WWWWWWWWWWWWWWWWWWWW\n//\n";
+        let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+        writer.finish(&vpath)?;
+        let reader = VaultReader::open(LocalMmapStorage::open(&vpath)?)?;
+
+        let aug_input = StructuralMsaAugInput {
+            p3d: &p3d,
+            query_3d: Query3dEvidenceSource::Precomputed(Query3dStructureEvidence {
+                residues: Cow::Borrowed(&anchor),
+                atoms0: Cow::Borrowed(&atoms),
+                gap_runs: Cow::Borrowed(&[]),
+                quality_q: Cow::Borrowed(&[]),
+                is_experimental: true,
+                precomputed_3di: None,
+            }),
+            config: StructuralMsaAugConfig::default(),
+        };
+        let params = PooledEpistasisParams {
+            potts_policy: pvault_core::epistasis::PottsSolvePolicy::Skip,
+            ..PooledEpistasisParams::default()
+        };
+        let orphan = build_pooled_epistasis_table_with_env_and_3di(
+            &reader,
+            &[],
+            &anchor,
+            &params,
+            Some(&aug_input),
+        )?
+        .expect("Zero-sequence orphan with >= 2 fold-pure 3Di homologs must be rescued");
+        assert_eq!(orphan.pooled_cluster_count, 0);
+        assert_eq!(orphan.pooled_raw_seqs, 3);
+        assert_eq!(orphan.structural_aug.added_rows(), 2);
+
+        // 2. Mode A in-memory vs streaming GEMME exact parity under RM-161 augmentation.
+        let l_cols = anchor.len();
+        let anchor_bytes = pvault_core::simd::residue_slice_as_u8(&anchor);
+        let mut seq2 = anchor_bytes.to_vec();
+        seq2[5] = (seq2[5] + 3) % 20;
+        let mut flat = Vec::with_capacity(2 * l_cols);
+        flat.extend_from_slice(anchor_bytes);
+        flat.extend_from_slice(&seq2);
+        let msa_direct = ExternalFlatMsaMatrix {
+            anchor_residues: anchor.clone(),
+            flat_msa: flat.clone(),
+            n_rows: 2,
+            row_ins_offsets: vec![0, 0, 0],
+            row_ins_events: Vec::new(),
+        };
+        let msa_stream = msa_direct.clone();
+        let direct = build_epistasis_table_from_external_flat_msa_with_3di(
+            msa_direct,
+            &params,
+            pvault_core::epistasis::GemmeDistanceScope::FullQuery,
+            Some(&aug_input),
+        )
+        .expect("direct Mode A + RM-161");
+        let streamed = build_epistasis_table_from_external_flat_msa_with_gemme_stream_and_3di(
+            msa_stream,
+            &params,
+            pvault_core::epistasis::GemmeDistanceScope::FullQuery,
+            |stats| {
+                stats.push_row(&seq2);
+            },
+            Some(&aug_input),
+        )
+        .expect("streamed Mode A + RM-161");
+
+        assert_eq!(direct.structural_aug.added_rows(), 2);
+        assert_eq!(streamed.structural_aug.added_rows(), 2);
+        assert_eq!(direct.hoisted.dms_delta_e, streamed.hoisted.dms_delta_e);
+        assert_eq!(
+            direct.hoisted.dms_delta_e_epistatic(),
+            streamed.hoisted.dms_delta_e_epistatic()
         );
         Ok(())
     }

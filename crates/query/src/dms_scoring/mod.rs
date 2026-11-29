@@ -33,10 +33,14 @@ use crate::reader::epistasis_pool::{
     ExcisedHostSearchPolicy, POOLED_EPISTASIS_CONTAINED_MIN_QUERY_COV_PCT,
     POOLED_EPISTASIS_DOMAIN_FALLBACK_MIN_PCT_ID, POOLED_EPISTASIS_EXCISED_PASS1B_NEFF_FLOOR,
     POOLED_EPISTASIS_MAX_QUERY_LEN, POOLED_EPISTASIS_SHALLOW_NEFF_THRESHOLD, PooledEpistasisParams,
-    admits_domain_fallback_hit, build_epistasis_table_from_external_flat_msa_with_gemme_stream,
-    build_epistasis_table_from_external_flat_msa_with_scope,
-    build_pooled_epistasis_table_with_env_vaults, build_subfamily_weighted_cluster_epistasis_table,
-    excised_domain_host_bounds,
+    StagedSequencePool, admits_domain_fallback_hit,
+    build_epistasis_table_from_external_flat_msa_with_3di,
+    build_epistasis_table_from_external_flat_msa_with_gemme_stream_and_3di,
+    build_subfamily_weighted_cluster_epistasis_table, excised_domain_host_bounds,
+    stage_pooled_sequence_msa_with_env_vaults,
+};
+use crate::reader::structural_msa_aug::{
+    Query3dEvidenceSource, Query3dStructureEvidence, StructuralMsaAugConfig, StructuralMsaAugInput,
 };
 use crate::reader::{
     HoistedTableBuildSpec, HomologSearchParams, VaultConservationExt, VaultEpistasisExt,
@@ -58,6 +62,7 @@ use pvault_storage::p3d::reader::StructureVaultReader;
 use pvault_storage::reader::VaultReader;
 use rayon::prelude::*;
 use serde::Serialize;
+use std::borrow::Cow;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -379,57 +384,127 @@ fn build_unpooled_skip_potts_table(
         .ok()
 }
 
-fn try_pfam_and_excised_fallbacks(
+fn build_structural_aug_input<'a>(
+    p3d: &'a StructureVaultReader<LocalP3dMmapStorage>,
+    bb: &'a ResolvedBackbone,
+) -> StructuralMsaAugInput<'a, LocalP3dMmapStorage> {
+    StructuralMsaAugInput {
+        p3d,
+        query_3d: Query3dEvidenceSource::Precomputed(Query3dStructureEvidence {
+            residues: Cow::Borrowed(&bb.residues),
+            atoms0: Cow::Borrowed(&bb.atoms0),
+            gap_runs: Cow::Borrowed(&bb.gap_runs),
+            quality_q: Cow::Borrowed(&bb.quality_q),
+            is_experimental: bb.is_experimental,
+            precomputed_3di: None,
+        }),
+        config: StructuralMsaAugConfig::default(),
+    }
+}
+
+fn try_pfam_fallback_table(
     vaults: &DmsVaultBundle,
     wt: &[Residue],
-    env_slice: &[&VaultReader<LocalMmapStorage>],
-    selected: Option<(&VaultReader<LocalMmapStorage>, ClusterId)>,
     curated_pfam_cid: Option<ClusterId>,
-    effective_neff: &mut f32,
-    table_opt: &mut Option<HoistedClusterEpistasisTable>,
-) {
-    if *effective_neff < POOLED_EPISTASIS_EXCISED_PASS1B_NEFF_FLOOR
-        && let Some(pfam) = vaults.pfam_vault.as_deref()
-        && let Some(best_pfam_cid) =
-            curated_pfam_cid.or_else(|| search_best_pfam_fallback_cluster(pfam, wt))
-        && let Ok(Some(pfam_res)) = build_subfamily_weighted_cluster_epistasis_table(
-            pfam,
-            wt,
-            best_pfam_cid,
-            &PooledEpistasisParams {
-                potts_policy: PottsSolvePolicy::Skip,
-                ..PooledEpistasisParams::default()
-            },
-        )
-        && pfam_res.clade_profile.neff > *effective_neff
-    {
-        *effective_neff = pfam_res.clade_profile.neff;
-        *table_opt = Some(pfam_res.hoisted);
+    current_neff: f32,
+) -> Option<(f32, HoistedClusterEpistasisTable)> {
+    if current_neff >= POOLED_EPISTASIS_EXCISED_PASS1B_NEFF_FLOOR {
+        return None;
     }
-
-    if curated_pfam_cid.is_some()
-        && *effective_neff < POOLED_EPISTASIS_EXCISED_PASS1B_NEFF_FLOOR
-        && let Some((vault, cid)) = selected
-    {
-        let params = PooledEpistasisParams {
-            primary_cluster_id: Some(cid),
+    let pfam = vaults.pfam_vault.as_deref()?;
+    let best_pfam_cid = curated_pfam_cid.or_else(|| search_best_pfam_fallback_cluster(pfam, wt))?;
+    let pfam_res = build_subfamily_weighted_cluster_epistasis_table(
+        pfam,
+        wt,
+        best_pfam_cid,
+        &PooledEpistasisParams {
             potts_policy: PottsSolvePolicy::Skip,
-            excised_host_policy: ExcisedHostSearchPolicy::ExpandIfShallow,
             ..PooledEpistasisParams::default()
-        };
-        if let Ok(Some(pooled)) =
-            build_pooled_epistasis_table_with_env_vaults(vault, env_slice, wt, &params)
-            && pooled.clade_profile.neff > *effective_neff
+        },
+    )
+    .ok()??;
+    (pfam_res.clade_profile.neff > current_neff)
+        .then_some((pfam_res.clade_profile.neff, pfam_res.hoisted))
+}
+
+fn stage_unmatched_vault_sequence_pool<'a>(
+    vaults: &DmsVaultBundle,
+    env_slice: &[&VaultReader<LocalMmapStorage>],
+    wt: &'a [Residue],
+    params: &'a PooledEpistasisParams<'a>,
+) -> Option<StagedSequencePool<'a>> {
+    let mut empty_fallback: Option<StagedSequencePool<'a>> = None;
+    for vault in [
+        vaults.primary_vault.as_deref(),
+        vaults.fallback_vault.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(staged) =
+            stage_pooled_sequence_msa_with_env_vaults(vault, env_slice, wt, params)
         {
-            *effective_neff = pooled.clade_profile.neff;
-            *table_opt = Some(pooled.hoisted);
+            if staged.pooled_cluster_count() > 0 {
+                return Some(staged);
+            }
+            if empty_fallback.is_none() {
+                empty_fallback = Some(staged);
+            }
         }
+    }
+    empty_fallback
+}
+
+fn stage_vault_sequence_pool<'a>(
+    vaults: &'a DmsVaultBundle,
+    env_slice: &[&VaultReader<LocalMmapStorage>],
+    wt: &'a [Residue],
+    selected: Option<(&'a VaultReader<LocalMmapStorage>, ClusterId)>,
+    has_primary_clade: bool,
+    params: &'a PooledEpistasisParams<'a>,
+) -> Option<StagedSequencePool<'a>> {
+    match (selected, has_primary_clade) {
+        (Some((vault, _)), true) => {
+            stage_pooled_sequence_msa_with_env_vaults(vault, env_slice, wt, params)
+        }
+        _ => stage_unmatched_vault_sequence_pool(vaults, env_slice, wt, params),
+    }
+}
+
+fn finalize_vault_epistasis_candidates(
+    staged: Option<StagedSequencePool<'_>>,
+    pfam_winner: Option<HoistedClusterEpistasisTable>,
+    seq_neff: f32,
+    selected: Option<(&VaultReader<LocalMmapStorage>, ClusterId)>,
+    primary_clade: Option<&crate::reader::CladeConservationProfile>,
+    struct_aug: Option<&StructuralMsaAugInput<'_, LocalP3dMmapStorage>>,
+) -> Option<HoistedClusterEpistasisTable> {
+    if pfam_winner.is_some() && seq_neff >= POOLED_EPISTASIS_SHALLOW_NEFF_THRESHOLD {
+        return pfam_winner;
+    }
+    let finalized = staged.and_then(|s| s.finalize_with_optional_3di(struct_aug).ok().flatten());
+    if let Some(pfam_table) = pfam_winner {
+        return match finalized {
+            Some(res) if res.clade_profile.neff > seq_neff => Some(res.hoisted),
+            _ => Some(pfam_table),
+        };
+    }
+    let primary_neff = primary_clade.map_or(0.0, |c| c.neff);
+    if let Some(res) = finalized
+        && (primary_clade.is_none() || res.clade_profile.neff > primary_neff)
+    {
+        return Some(res.hoisted);
+    }
+    match (selected, primary_clade) {
+        (Some((vault, cid)), Some(clade)) => build_unpooled_skip_potts_table(vault, cid, clade),
+        _ => None,
     }
 }
 
 fn resolve_vault_epistasis_table(
     vaults: &DmsVaultBundle,
     wt: &[Residue],
+    struct_aug: Option<&StructuralMsaAugInput<'_, LocalP3dMmapStorage>>,
 ) -> Option<HoistedClusterEpistasisTable> {
     if wt.is_empty() || wt.len() > POOLED_EPISTASIS_MAX_QUERY_LEN {
         return None;
@@ -458,67 +533,77 @@ fn resolve_vault_epistasis_table(
         ExcisedHostSearchPolicy::ExpandIfShallow
     };
 
-    let mut table_opt: Option<HoistedClusterEpistasisTable> = None;
-    let mut effective_neff = 0.0f32;
-    if let Some((vault, cid)) = selected
-        && let Ok(primary_clade) = vault.compute_filtered_column_profile(cid, None)
+    let primary_clade =
+        selected.and_then(|(vault, cid)| vault.compute_filtered_column_profile(cid, None).ok());
+    if let (Some((vault, cid)), Some(clade)) = (selected, primary_clade.as_ref())
+        && clade.neff >= POOLED_EPISTASIS_SHALLOW_NEFF_THRESHOLD
     {
-        let primary_neff = primary_clade.neff;
-        effective_neff = primary_neff;
-        let pooled_table = (primary_neff < POOLED_EPISTASIS_SHALLOW_NEFF_THRESHOLD)
-            .then(|| {
-                let params = PooledEpistasisParams {
-                    primary_cluster_id: Some(cid),
-                    potts_policy: PottsSolvePolicy::Skip,
-                    excised_host_policy,
-                    ..PooledEpistasisParams::default()
-                };
-                build_pooled_epistasis_table_with_env_vaults(vault, env_slice, wt, &params)
-                    .ok()
-                    .flatten()
-                    .filter(|p| p.clade_profile.neff > primary_neff)
-                    .map(|p| {
-                        effective_neff = p.clade_profile.neff;
-                        p.hoisted
-                    })
-            })
-            .flatten();
-        table_opt =
-            pooled_table.or_else(|| build_unpooled_skip_potts_table(vault, cid, &primary_clade));
-    } else {
-        let params = PooledEpistasisParams {
-            primary_cluster_id: None,
-            potts_policy: PottsSolvePolicy::Skip,
-            excised_host_policy,
-            ..PooledEpistasisParams::default()
-        };
-        for vault in [
-            vaults.primary_vault.as_deref(),
-            vaults.fallback_vault.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if let Ok(Some(pooled)) =
-                build_pooled_epistasis_table_with_env_vaults(vault, env_slice, wt, &params)
-            {
-                effective_neff = pooled.clade_profile.neff;
-                table_opt = Some(pooled.hoisted);
-                break;
-            }
-        }
+        return build_unpooled_skip_potts_table(vault, cid, clade);
     }
 
-    try_pfam_and_excised_fallbacks(
+    let primary_neff = primary_clade.as_ref().map_or(0.0, |c| c.neff);
+    let base_params = PooledEpistasisParams {
+        primary_cluster_id: primary_clade
+            .as_ref()
+            .and_then(|_| selected.map(|(_, cid)| cid)),
+        potts_policy: PottsSolvePolicy::Skip,
+        excised_host_policy,
+        ..PooledEpistasisParams::default()
+    };
+    let exp_params = PooledEpistasisParams {
+        primary_cluster_id: base_params.primary_cluster_id,
+        potts_policy: PottsSolvePolicy::Skip,
+        excised_host_policy: ExcisedHostSearchPolicy::ExpandIfShallow,
+        ..PooledEpistasisParams::default()
+    };
+
+    let mut staged = stage_vault_sequence_pool(
         vaults,
-        wt,
         env_slice,
+        wt,
         selected,
-        curated_pfam_cid,
-        &mut effective_neff,
-        &mut table_opt,
+        primary_clade.is_some(),
+        &base_params,
     );
-    table_opt
+
+    // Strict sequence-before-structure ordering (`INV-3DI-STRUCTURAL-MSA-AUG-1`):
+    // exhaust `pfam_a` and conditional excised-host expansion BEFORE invoking `RM-161` 3Di.
+    let mut seq_neff = staged
+        .as_ref()
+        .map_or(primary_neff, |s| s.seq_neff().max(primary_neff));
+    let mut pfam_winner: Option<HoistedClusterEpistasisTable> = None;
+    if let Some((pfam_neff, pfam_table)) =
+        try_pfam_fallback_table(vaults, wt, curated_pfam_cid, seq_neff)
+    {
+        seq_neff = pfam_neff;
+        pfam_winner = Some(pfam_table);
+    }
+
+    if curated_pfam_cid.is_some()
+        && seq_neff < POOLED_EPISTASIS_EXCISED_PASS1B_NEFF_FLOOR
+        && let Some(staged_exp) = stage_vault_sequence_pool(
+            vaults,
+            env_slice,
+            wt,
+            selected,
+            primary_clade.is_some(),
+            &exp_params,
+        )
+        && staged_exp.seq_neff() > seq_neff
+    {
+        seq_neff = staged_exp.seq_neff();
+        pfam_winner = None;
+        staged = Some(staged_exp);
+    }
+
+    finalize_vault_epistasis_candidates(
+        staged,
+        pfam_winner,
+        seq_neff,
+        selected,
+        primary_clade.as_ref(),
+        struct_aug,
+    )
 }
 
 fn resolve_standalone_msa_table(
@@ -526,6 +611,7 @@ fn resolve_standalone_msa_table(
     entry: &ManifestEntry,
     wt: &[Residue],
     window_override: Option<(usize, usize)>,
+    struct_aug: Option<&StructuralMsaAugInput<'_, LocalP3dMmapStorage>>,
 ) -> Option<HoistedClusterEpistasisTable> {
     let msa_name = entry.msa_filename.as_deref()?;
     let msa_path = resolve_existing_file(msa_dir, msa_name)?;
@@ -576,7 +662,7 @@ fn resolve_standalone_msa_table(
 
     let anchor_slice = &wt[anchor_start0..anchor_end0];
     let summary = parse_a2m_file_with_summary(&msa_path, anchor_slice, col_win).ok()?;
-    if summary.matrix.n_rows < 2 {
+    if summary.matrix.n_rows == 0 || (summary.matrix.n_rows < 2 && struct_aug.is_none()) {
         return None;
     }
     let skip_potts_params = PooledEpistasisParams {
@@ -585,13 +671,14 @@ fn resolve_standalone_msa_table(
     };
     let retained_homologs = summary.matrix.n_rows.saturating_sub(1);
     let res = if summary.total_passing_homologs <= retained_homologs {
-        build_epistasis_table_from_external_flat_msa_with_scope(
+        build_epistasis_table_from_external_flat_msa_with_3di(
             summary.matrix,
             &skip_potts_params,
             GemmeDistanceScope::FullQuery,
+            struct_aug,
         )?
     } else {
-        build_epistasis_table_from_external_flat_msa_with_gemme_stream(
+        build_epistasis_table_from_external_flat_msa_with_gemme_stream_and_3di(
             summary.matrix,
             &skip_potts_params,
             GemmeDistanceScope::FullQuery,
@@ -604,9 +691,10 @@ fn resolve_standalone_msa_table(
                     stats,
                 );
             },
+            struct_aug,
         )?
     };
-    Some(res.hoisted)
+    (res.pooled_raw_seqs >= 2).then_some(res.hoisted)
 }
 
 /// Slices a reconstructed [`ResolvedBackbone`] to the half-open residue interval `[s0..e0)`,
@@ -670,7 +758,7 @@ pub fn slice_resolved_backbone_span(
 
 /// Resolves the best `.p3d` backbone chain (`<= max_residues`) for `wt`, falling back on short
 /// excised domains (`wt.len() <= POOLED_EPISTASIS_EXCISED_MAX_QUERY_LEN`) to multi-domain host
-/// containment search (`cov_query >= 70%`, `pct_id_aligned >= 50%`) and exact sub-domain span
+/// containment search (`cov_query >= 75%`, `pct_id_aligned >= 50%`) and exact sub-domain span
 /// slicing (`INV-POOL-EXCISED-DOMAIN-CONTAINMENT-1`).
 #[must_use]
 pub fn resolve_p3d_backbone_with_excised_slicing(
@@ -826,6 +914,27 @@ fn stream_substitution_csv(
     Ok((variants_written, fallback_variants))
 }
 
+fn resolve_substitution_or_indel_table(
+    cfg: &DmsScoreConfig,
+    vaults: &DmsVaultBundle,
+    entry: &ManifestEntry,
+    wt: &[Residue],
+    backbone_opt: Option<&(ResolvedBackbone, bool)>,
+) -> Option<HoistedClusterEpistasisTable> {
+    let struct_aug = vaults
+        .p3d
+        .as_deref()
+        .zip(backbone_opt.map(|(bb, _)| bb))
+        .map(|(p3d, bb)| build_structural_aug_input(p3d, bb));
+    match cfg.mode {
+        DmsScoringMode::Standalone => cfg
+            .msa_dir
+            .as_deref()
+            .and_then(|d| resolve_standalone_msa_table(d, entry, wt, None, struct_aug.as_ref())),
+        DmsScoringMode::Vault => resolve_vault_epistasis_table(vaults, wt, struct_aug.as_ref()),
+    }
+}
+
 fn score_substitution_assay(
     cfg: &DmsScoreConfig,
     vaults: &DmsVaultBundle,
@@ -834,14 +943,9 @@ fn score_substitution_assay(
     out_csv: &Path,
 ) -> anyhow::Result<AssayScoringDiag> {
     let wt = seq_str_to_residues(&entry.target_seq);
-    let mut table_opt = match cfg.mode {
-        DmsScoringMode::Standalone => cfg
-            .msa_dir
-            .as_deref()
-            .and_then(|d| resolve_standalone_msa_table(d, entry, &wt, None)),
-        DmsScoringMode::Vault => resolve_vault_epistasis_table(vaults, &wt),
-    };
     let backbone_opt = resolve_assay_backbone(cfg, vaults, entry, &wt, MAX_CONSTRUCT_SEQ_LEN);
+    let mut table_opt =
+        resolve_substitution_or_indel_table(cfg, vaults, entry, &wt, backbone_opt.as_ref());
 
     let mut used_3d_contacts = false;
     if let Some((bb, _)) = backbone_opt.as_ref()
@@ -1031,8 +1135,8 @@ fn score_giant_indel_assay(
             DmsScoringMode::Standalone => cfg
                 .msa_dir
                 .as_deref()
-                .and_then(|d| resolve_standalone_msa_table(d, entry, wt, Some((ws, we)))),
-            DmsScoringMode::Vault => resolve_vault_epistasis_table(vaults, win_wt),
+                .and_then(|d| resolve_standalone_msa_table(d, entry, wt, Some((ws, we)), None)),
+            DmsScoringMode::Vault => resolve_vault_epistasis_table(vaults, win_wt, None),
         };
         let Some(table) = table_opt else {
             continue;
@@ -1090,15 +1194,10 @@ fn score_indel_assay(
                 score_giant_indel_assay(cfg, vaults, entry, &wt, &mut_seqs);
             (j, m, any_msa, false, false, max_neff, fb)
         } else {
-            let mut table_opt = match cfg.mode {
-                DmsScoringMode::Standalone => cfg
-                    .msa_dir
-                    .as_deref()
-                    .and_then(|d| resolve_standalone_msa_table(d, entry, &wt, None)),
-                DmsScoringMode::Vault => resolve_vault_epistasis_table(vaults, &wt),
-            };
             let backbone_opt =
                 resolve_assay_backbone(cfg, vaults, entry, &wt, MAX_CONSTRUCT_SEQ_LEN);
+            let mut table_opt =
+                resolve_substitution_or_indel_table(cfg, vaults, entry, &wt, backbone_opt.as_ref());
             let mut used_contacts = false;
             if let Some((bb, _)) = backbone_opt.as_ref()
                 && let Some(table) = table_opt.take()
@@ -1246,7 +1345,10 @@ pub fn run_dms_scoring_benchmark(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::reader::epistasis_pool::FLAT_MSA_GAP_BYTE;
+    use crate::reader::epistasis_pool::{
+        FLAT_MSA_GAP_BYTE, build_epistasis_table_from_external_flat_msa_with_gemme_stream,
+        build_epistasis_table_from_external_flat_msa_with_scope,
+    };
     use std::io::Cursor;
 
     #[test]
