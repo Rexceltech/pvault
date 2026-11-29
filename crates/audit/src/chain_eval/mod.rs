@@ -904,7 +904,21 @@ pub(crate) fn apply_secreted_type1_cterm_tm_orientation(
     }
     let (loop_n, loop_c) =
         count_single_tm_flanking_kr(spec.cargo_residues, tm.span, spec.cargo_sp_end0);
-    if loop_c.flanking_kr_count < loop_n.flanking_kr_count {
+    // Allow C-terminal cytosolic tails (<= 60 aa) whose proximal 15-aa flank is occupied by a
+    // juxtamembrane S-palmitoylation Cys cluster (e.g., viral Type-I spikes like SARS-CoV-2
+    // P0DTC2: N-15 K+R=2, C-15 K+R=1, full 37-aa C-tail K+R=4) to satisfy the K+R tie/surplus
+    // check while still preserving true Type-IV tail-anchored negatives where the full tail has
+    // fewer K+R than the N-terminal flank.
+    let tm_e0 = usize::from(tm.span.end_1based()).min(seq_len);
+    let c_tail_end = tm_e0.saturating_add(60).min(seq_len);
+    let c_tail_kr = u16::try_from(
+        spec.cargo_residues[tm_e0..c_tail_end]
+            .iter()
+            .filter(|&&r| matches!(r, Residue::K | Residue::R))
+            .count(),
+    )
+    .unwrap_or(u16::MAX);
+    if loop_c.flanking_kr_count < loop_n.flanking_kr_count && c_tail_kr < loop_n.flanking_kr_count {
         return (base_loops, base_n_term_topo);
     }
     let slab_3d = if spec
