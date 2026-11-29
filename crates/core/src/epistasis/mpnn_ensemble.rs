@@ -555,8 +555,8 @@ impl MsaFusionContext {
     /// Constructs [`Self`] from a [`HoistedClusterEpistasisTable`], accounting for
     /// `INV-GEMME-VIRAL-ACTIVATION-10` rescued conserved/viral clades where Ekeberg-80%
     /// `effective_neff` collapses despite deep GEMME-active homolog support (`sampled_rows`),
-    /// while preserving `0.0 ULP` parity on `IndependentDirichlet`, `PottsDirectCoupling`, and
-    /// deep diverse MSAs (`INV-MPNN-SITE-GATE-MULTINOISE-1`).
+    /// while preserving `0.0 ULP` parity on `IndependentDirichlet` and deep diverse MSAs
+    /// (`INV-MPNN-SITE-GATE-MULTINOISE-1`).
     #[inline]
     #[must_use]
     pub fn from_table(table: &HoistedClusterEpistasisTable, wt_id_frac: f32) -> Self {
@@ -566,10 +566,8 @@ impl MsaFusionContext {
             0.0
         };
         let fusion_neff = match table.fitness_model() {
-            EpistaticFitnessModel::IndependentDirichlet
-            | EpistaticFitnessModel::PottsDirectCoupling => clean_neff,
-            EpistaticFitnessModel::GemmeTraceAndMinDist
-            | EpistaticFitnessModel::GemmePlusPottsEnsemble => {
+            EpistaticFitnessModel::IndependentDirichlet => clean_neff,
+            EpistaticFitnessModel::GemmeTraceAndMinDist => {
                 let clade_support =
                     ADAPTIVE_FUSION_VIRAL_CLADE_SQRT_SCALE * f32::from(table.sampled_rows).sqrt();
                 clean_neff.max(clade_support)
@@ -2686,15 +2684,14 @@ mod rm162_tests {
 
     #[test]
     fn msa_fusion_context_from_table_viral_rescue_and_parity() {
-        // 1. IndependentDirichlet and PottsDirectCoupling preserve 0.0 ULP parity.
-        for model in [
+        // 1. IndependentDirichlet preserves 0.0 ULP parity.
+        let t_indep = dummy_table_with_model(
+            2.0,
+            1024,
             EpistaticFitnessModel::IndependentDirichlet,
-            EpistaticFitnessModel::PottsDirectCoupling,
-        ] {
-            let t = dummy_table_with_model(2.0, 1024, model);
-            let ctx = MsaFusionContext::from_table(&t, 1.0);
-            assert_eq!(ctx.eff_neff.to_bits(), 2.0_f32.to_bits());
-        }
+        );
+        let ctx_indep = MsaFusionContext::from_table(&t_indep, 1.0);
+        assert_eq!(ctx_indep.eff_neff.to_bits(), 2.0_f32.to_bits());
 
         // 2. Deep diverse GEMME MSA where eff_neff >= sqrt(sampled_rows) stays 0.0 ULP unchanged.
         let t_gfp = dummy_table_with_model(30.9, 185, EpistaticFitnessModel::GemmeTraceAndMinDist);
@@ -2703,7 +2700,7 @@ mod rm162_tests {
             30.9_f32.to_bits()
         );
         let t_deep =
-            dummy_table_with_model(380.0, 1024, EpistaticFitnessModel::GemmePlusPottsEnsemble);
+            dummy_table_with_model(380.0, 1024, EpistaticFitnessModel::GemmeTraceAndMinDist);
         assert_eq!(
             MsaFusionContext::from_table(&t_deep, 1.0)
                 .eff_neff
