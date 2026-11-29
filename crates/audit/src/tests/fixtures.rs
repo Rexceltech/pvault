@@ -3,10 +3,11 @@ use super::super::surface_and_rescue::build_single_sequence_clade_and_hoisted;
 use super::super::*;
 use pvault_core::biophysics::ConstructCompartmentIntent;
 use pvault_core::types::{
-    CanonicalSpan0, CentroidCol0, ClusterId, ConstructPos1, ConstructSpan1, Residue, TopologyMode,
+    CanonicalSpan0, CentroidCol0, ClusterId, ConstructPos1, Residue, TopologyMode,
 };
 use pvault_query::reader::VaultReader;
 use pvault_storage::backend::LocalMmapStorage;
+use pvault_storage::p3d::P3dStructuralSearchHitDto;
 use pvault_storage::writer::VaultWriter;
 use pvault_test_utils::parse_stockholm_stream;
 use std::io::Cursor;
@@ -767,4 +768,1182 @@ pub(super) fn evaluate_mature_buffer_and_boundary_caps(
         boundary_cap_audit,
         soluble_core_crop,
     )
+}
+
+// =============================================================================
+// Unified Test Fixtures, Builders & Canonical Protein Sequences (PR 5A)
+// =============================================================================
+
+pub(super) const CANONICAL_EGFP: &str = concat!(
+    "MVSKGEELFTGVVPILVELDGDVNGHKFSVSGEGEGDATYGKLTLKFICTTGKLPVPWPTLVTTLTYGVQCFSRYPDHMK",
+    "QHDFFKSAMPEGYVQERTIFFKDDGNYKTRAEVKFEGDTLVNRIELKGIDFKEDGNILGHKLEYNYNSHNVYIMADKQKN",
+    "GIKVNFKIRHNIEDGSVQLADHYQQNTPIGDGPVLLPDNHYLSTQSALSKDPNEKRDHMVLLEFVTAAGITLGMDELYK"
+);
+pub(super) const CANONICAL_T4L: &str = concat!(
+    "MNIFEMLRIDEGLRLKIYKDTEGYYTIGIGHLLTKSPSLNAAKSELDKAIGRNTNGVITKDEAEKLFNQDVDAAVRGILR",
+    "NAKLKPVYDSLDAVRRAALINMVFQMGETGVAGFTNSLRMLQQKRWDEAAVNLAKSRWYNQTPNRAKRVITTFRTGTWDA",
+    "YKNL"
+);
+pub(super) const CANONICAL_MBP: &str = concat!(
+    "KIEEGKLVIWINGDKGYNGLAEVGKKFEKDTGIKVTVEHPDKLEEKFPQVAATGDGPDIIFWAHDRFGGYAQSGLLAEIT",
+    "PDKAFQDKLYPFTWDAVRYNGKLIAYPIAVEALSLIYNKDLLPNPPKTWEEIPALDKELKAKGKSALMFNLQEPYFTWPL",
+    "IAADGGYAFKYENGKYDIKDVGVDNAGAKAGLTFLVDLIKNKHMNADTDYSIAEAAFNKGETAMTINGPWAWSNIDTSKV",
+    "NYGVTVLPTFKGQPSKPFVGVLSAGINAASPNKELAKEFLENYLLTDEGLEAVNKDKPLGAVALKSYEEELAKDPRIAAT",
+    "MENAQKGEIMPNIPQMSAFWYAVRTAVINAASGRQTVDEALKDAQTRITK"
+);
+pub(super) const CANONICAL_GST: &str = concat!(
+    "MSPILGYWKIKGLVQPTRLLLEYLEEKYEEHLYERDEGDKWRNKKFELGLEFPNLPYYIDGDVKLTQSMAIIRYIADKHN",
+    "MLGGCPKERAEISMLEGAVLDIRYGVSRIAYSKDFETLKVDFLSKLPEMLKMFEDRLCHKTYLNGDHVTHPDFMLYDALD",
+    "VVLYMDPMCLDAFPKLVCFKKRIEAIPQIDKYLKSSKYIAWPLQGWQATFGGGDHPPK"
+);
+pub(super) const CANONICAL_SUMO: &str = concat!(
+    "MSDSEVNQEAKPEVKPEVKPETHINLKVSDGSSEIFFKIKKTTPLRRLMEAFAKRQGKEMDSLRFLYDGIRIQADQTPED",
+    "LDMEDNDIIEAHREQIGG"
+);
+pub(super) const SYUA_HUMAN_WT: &str = concat!(
+    "MDVFMKGLSKAKEGVVAAAEKTKQGVAEAAGKTKEGVLYVGSKTKEGVVHGVATVAEKTKEQVTNVGGAVVTGVTAVAQK",
+    "TVEGAGSIAAATGFVKKDQLGKNEEGAPQEGILEDMPVDPDNEAYEMPSEEGYQDYEPEA"
+);
+pub(super) const P04002_ANTIFREEZE: &str =
+    "MALSLFTVGQLIFLFWTMRITEASPDPAAKAAPAAAAAPAAAAPAAAAPAAAATAAAATAAAATAAAATAAAATAAAKAA";
+pub(super) const CANONICAL_CAH2_260: &str = concat!(
+    "MSHHWGYGKHNGPEHWHKDFPIAKGERQSPVDIDTHTAKYDPSLKPLSVSYDQATSLRILNNGHAFNVEFDDSQDKAVLK",
+    "GGPLDGTYRLIQFHFHWGSLDGQGSEHTVDKKKYAAELHLVHWNTKYGDFGKAVQQPDGLAVLGIFLKVGSAKPGLQKVV",
+    "DVLDSIKTKGKSADFTNFDPRGLLPESLDYWTYPGSLTTPPLLECVTWIVLKEPISVSSEQVLKFRKLNFNGEGEPEELM",
+    "VDNWRPAQPLKNRQIKASFK"
+);
+pub(super) const INS_HUMAN_110: &str = concat!(
+    "MALWMRLLPLLALLALWGPDPAAAFVNQHLCGSHLVEALYLVCGERGFFYTPKTRREAEDLQVGQVELGGGPGAGSLQPL",
+    "ALEGSLQKRGIVEQCCTSICSLYQLENYCN"
+);
+pub(super) const KRAS_188: &str = concat!(
+    "MTEYKLVVVGAGGVGKSALTIQLIQNHFVDEYDPTIEDSYRKQVVIDGETCLLDILDTAGQEEYSAMRDQYMRTGEGFLC",
+    "VFAINNTKSFEDIHQYREQIKRVKDSDDVPMVLVGNKCDLPSRTVDTKQAQDLARSYGIPFIETSAKTRQGVDDAFYTLV",
+    "REIRKHKEKMSKDGKKKKKKSKTKCVIM"
+);
+pub(super) const TRASTUZUMAB_VH: &str = concat!(
+    "EVQLVESGGGLVQPGGSLRLSCAASGFNIKDTYIHWVRQAPGKGLEWVARIYPTNGYTRYADSVKGRFTISADTSKNTAY",
+    "LQMNSLRAEDTAVYYCSRWGGDGFYAMDYWGQGTLVTVSS"
+);
+pub(super) const TRASTUZUMAB_VL: &str = concat!(
+    "DIQMTQSPSSLSASVGDRVTITCRASQDVNTAVAWYQQKPGKAPKLLIYSASFLYSGVPSRFSGSRSGTDFTLTISSLQP",
+    "EDFATYYCQQHYTTPPTFGQGTKVEIK"
+);
+pub(super) const CAMELID_VHH: &str = concat!(
+    "QVQLVESGGGLVQAGGSLRLSCAASGRTFSSYAMGWFRQAPGKEREFVAAISWSGGSTYYADSVKGRFTISRDNAKNTVY",
+    "LQMNSLKPEDTAVYYCAADRGSYYSDYWGQGTQVTVSS"
+);
+pub(super) const LYSC_HUMAN_SEQ: &str = concat!(
+    "MKALIVLGLVLLSVTVQGKVFERCELARTLKRLGMDGYRGISLANWMCLAKWESGYNTRATNYNAGDRSTDYGIFQINSR",
+    "YWCNDGKTPGAVNACHLSCSALLQDNIADAVACAKRVVRDPQGIRAWVAWRNRCQNRDVRQYVQGCGV"
+);
+pub(super) const UBQ_SEQ: &str =
+    "MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG";
+pub(super) const HBA_SEQ: &str = concat!(
+    "VLSPADKTNVKAAWGKVGAHAGEYGAEALERMFLSFPTTKTYFPHFDLSHGSAQVKGHGKKVADALTNAVAHVDDMPNAL",
+    "SALSDLHAHKLRVDPVNFKLLSHCLLVTLAAHLPAEFTPAVHASLDKFLASVSTVLTSKYR"
+);
+pub(super) const HBB_SEQ: &str = concat!(
+    "VHLTPEEKSAVTALWGKVNVDEVGGEALGRLLVVYPWTQRFFESFGDLSTPDAVMGNPKVKAHGKKVLGAFSDGLAHLDN",
+    "LKGTFATLSELHCDKLHVDPENFRLLGNVLVCVLAHHFGKEFTPPVQAAYQKVVAGVANALAHKYH"
+);
+
+pub(super) fn parse_res(seq: &str) -> Vec<Residue> {
+    seq.bytes().filter_map(Residue::from_ascii).collect()
+}
+
+pub(super) fn nz16(v: u16) -> core::num::NonZeroU16 {
+    core::num::NonZeroU16::new(v).expect("non-zero u16")
+}
+
+pub(super) fn mutate_ascii(base: &str, subs: &[(usize, u8)]) -> String {
+    let mut bytes = base.as_bytes().to_vec();
+    for &(idx0, aa) in subs {
+        bytes[idx0] = aa;
+    }
+    String::from_utf8(bytes).expect("ascii aa")
+}
+
+pub(super) fn topo_span(
+    kind: pvault_core::biophysics::TopologySpanKind,
+    s: u16,
+    e: u16,
+    peak_score: f32,
+) -> pvault_core::biophysics::TopologySpanDto {
+    pvault_core::biophysics::TopologySpanDto {
+        kind,
+        span: cspan(s, e),
+        peak_score,
+        provenance: None,
+        oligomer_state: None,
+        heptad_stutters: None,
+    }
+}
+
+pub(super) fn empty_crop_dto() -> pvault_core::biophysics::SolubleCoreCropDto {
+    pvault_core::biophysics::SolubleCoreCropDto {
+        recommended_span: None,
+        crop_applied: false,
+        trimmed_n_term_residues: 0,
+        trimmed_c_term_residues: 0,
+        signal_peptide_cleavage_pos: None,
+        topology_spans: Vec::new(),
+        rationale: Vec::new(),
+        removed_functional_motifs: Vec::new(),
+    }
+}
+
+pub(super) fn make_minimal_report(chains: Vec<ChainViabilityDto>) -> ConstructAuditReportDto {
+    ConstructAuditReportDto {
+        vault: None,
+        status: ConstructPreFlightStatus::Pass,
+        error_count: 0,
+        warning_count: 0,
+        info_count: 0,
+        skipped_count: 0,
+        pass_count: 0,
+        intent: ConstructCompartmentIntent::Cytosolic,
+        host: pvault_core::biophysics::ExpressionHost::Auto,
+        novelty_status: ConstructNoveltyStatus::None,
+        paired_species_count: 0,
+        operon_pair_count: 0,
+        compartment_conflict: false,
+        compartment_summary: String::new(),
+        cofactors: Vec::new(),
+        shared_pdb_assemblies: Vec::new(),
+        issues: Vec::new(),
+        checks: AuditChecksSummaryDto::default(),
+        post_crop: None,
+        chains,
+        batch_leaderboard: None,
+        dms_window: None,
+        dna: None,
+    }
+}
+
+pub(super) fn shift_atoms(
+    atoms: &[pvault_3d::nerf::BackboneResidueAtoms],
+    dx: [f32; 3],
+) -> Vec<pvault_3d::nerf::BackboneResidueAtoms> {
+    atoms
+        .iter()
+        .map(|a| pvault_3d::nerf::BackboneResidueAtoms {
+            n: [a.n[0] + dx[0], a.n[1] + dx[1], a.n[2] + dx[2]],
+            ca: [a.ca[0] + dx[0], a.ca[1] + dx[1], a.ca[2] + dx[2]],
+            c: [a.c[0] + dx[0], a.c[1] + dx[1], a.c[2] + dx[2]],
+            o: [a.o[0] + dx[0], a.o[1] + dx[1], a.o[2] + dx[2]],
+            cb: [a.cb[0] + dx[0], a.cb[1] + dx[1], a.cb[2] + dx[2]],
+        })
+        .collect()
+}
+
+pub(super) fn write_tiny_mpnn_model(
+    dir: &std::path::Path,
+) -> Arc<pvault_query::service::MpnnModelSet> {
+    use pvault_3d::mpnn::{
+        MPNN_VOCAB_SIZE, MpnnConfig, MpnnModelKind, format::canonical_tensor_lengths,
+        serialize_mpnn_weights,
+    };
+    let mpnn_dir = dir.join("mpnn");
+    std::fs::create_dir_all(&mpnn_dir).expect("mkdir mpnn");
+    let cfg = MpnnConfig {
+        hidden_dim: 16,
+        num_enc_layers: 1,
+        num_dec_layers: 1,
+        k_neighbors: 4,
+        num_rbf: 2,
+        max_rel_pos: 4,
+        pos_emb_dim: 16,
+        vocab_size: MPNN_VOCAB_SIZE,
+    };
+    let lens = canonical_tensor_lengths(cfg);
+    let owned: Vec<Vec<f32>> = lens.iter().map(|&n| vec![0.01_f32; n]).collect();
+    let refs: Vec<&[f32]> = owned.iter().map(Vec::as_slice).collect();
+    let buf = serialize_mpnn_weights(cfg, MpnnModelKind::ProteinMpnn, &refs, "MIT License (test)")
+        .expect("serialize pvmpnn");
+    std::fs::write(
+        mpnn_dir.join(pvault_query::service::PROTEIN_MPNN_WEIGHTS_FILENAME),
+        buf.as_bytes(),
+    )
+    .expect("write pvmpnn");
+    Arc::new(
+        pvault_query::service::MpnnModelSet::discover_from_dir_strict(&mpnn_dir)
+            .expect("discover mpnn"),
+    )
+}
+
+pub(super) fn make_deep_cluster_sto(
+    fam_id: &str,
+    centroid_acc: &str,
+    centroid_seq: &str,
+    protected_cols0: &[usize],
+) -> String {
+    use std::fmt::Write as _;
+    let mut sto = format!("# STOCKHOLM 1.0\n#=GF ID {fam_id}\n");
+    let _ = writeln!(sto, "{centroid_acc} {centroid_seq}");
+    let alts = b"ASTNQDEKRV";
+    let base = centroid_seq.as_bytes();
+    for row in 1..=24usize {
+        let mut s = base.to_vec();
+        for (col, slot) in s.iter_mut().enumerate() {
+            if *slot == b'C' || protected_cols0.contains(&col) {
+                continue;
+            }
+            if (col + row * 3) % 4 == 0 {
+                let cand = alts[(col + row) % alts.len()];
+                if cand != *slot {
+                    *slot = cand;
+                }
+            }
+        }
+        let s_str = String::from_utf8(s).expect("ascii");
+        let _ = writeln!(sto, "{fam_id}_HOM_{row:02} {s_str}");
+    }
+    sto.push_str("//\n");
+    sto
+}
+
+pub(super) enum TestBackboneGeometry {
+    IdealHelix,
+    CompactGlobular,
+    CustomAtoms(Vec<pvault_3d::nerf::BackboneResidueAtoms>),
+}
+
+pub(super) struct TestP3dChainSpec {
+    accession: String,
+    secondary_accession: Option<String>,
+    description: String,
+    tax_id: u32,
+    residues: Vec<Residue>,
+    span: Option<CanonicalSpan0>,
+    resolution_a: Option<f32>,
+    source: pvault_core::types::StructureSource,
+    geometry: TestBackboneGeometry,
+    quality_q: u8,
+    quality_vec: Option<Vec<u8>>,
+    bound_cofactors: Vec<pvault_core::types::CofactorCode>,
+    cofactor_contact_positions: Vec<u16>,
+}
+
+impl TestP3dChainSpec {
+    pub(super) fn new(accession: &str, seq: &str) -> Self {
+        Self {
+            accession: accession.to_owned(),
+            secondary_accession: None,
+            description: format!("Synthetic {accession}"),
+            tax_id: 9606,
+            residues: parse_res(seq),
+            span: None,
+            resolution_a: Some(1.8),
+            source: pvault_core::types::StructureSource::WwPdb,
+            geometry: TestBackboneGeometry::CompactGlobular,
+            quality_q: 20,
+            quality_vec: None,
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+        }
+    }
+
+    pub(super) fn afdb(accession: &str, seq: &str) -> Self {
+        Self {
+            resolution_a: None,
+            source: pvault_core::types::StructureSource::AfdbSwissProt,
+            quality_q: 88,
+            ..Self::new(accession, seq)
+        }
+    }
+
+    pub(super) fn secondary(mut self, acc: &str) -> Self {
+        self.secondary_accession = Some(acc.to_owned());
+        self
+    }
+
+    pub(super) fn description(mut self, desc: &str) -> Self {
+        self.description = desc.to_owned();
+        self
+    }
+
+    pub(super) fn tax_id(mut self, id: u32) -> Self {
+        self.tax_id = id;
+        self
+    }
+
+    pub(super) fn resolution(mut self, r: f32) -> Self {
+        self.resolution_a = Some(r);
+        self
+    }
+
+    pub(super) fn no_resolution(mut self) -> Self {
+        self.resolution_a = None;
+        self
+    }
+
+    pub(super) fn source(mut self, src: pvault_core::types::StructureSource) -> Self {
+        self.source = src;
+        self
+    }
+
+    pub(super) fn geometry(mut self, geom: TestBackboneGeometry) -> Self {
+        self.geometry = geom;
+        self
+    }
+
+    pub(super) fn quality(mut self, q: u8) -> Self {
+        self.quality_q = q;
+        self
+    }
+
+    pub(super) fn quality_vec(mut self, qv: Vec<u8>) -> Self {
+        self.quality_vec = Some(qv);
+        self
+    }
+
+    pub(super) fn span(mut self, start0: u16, len: u16) -> Self {
+        self.span = CanonicalSpan0::from_raw(start0, len);
+        self
+    }
+
+    pub(super) fn cofactors(
+        mut self,
+        cofactors: Vec<pvault_core::types::CofactorCode>,
+        contacts: Vec<u16>,
+    ) -> Self {
+        self.bound_cofactors = cofactors;
+        self.cofactor_contact_positions = contacts;
+        self
+    }
+
+    pub(super) fn build(self) -> pvault_storage::p3d::P3dChainInput {
+        let atoms = match self.geometry {
+            TestBackboneGeometry::IdealHelix => {
+                let pi = std::f32::consts::PI;
+                let angles =
+                    vec![(-57.0_f32.to_radians(), -47.0_f32.to_radians(), pi); self.residues.len()];
+                pvault_3d::nerf::synthesize_ideal_backbone(&self.residues, &angles)
+            }
+            TestBackboneGeometry::CompactGlobular => {
+                synthesize_compact_globular_backbone(&self.residues)
+            }
+            TestBackboneGeometry::CustomAtoms(a) => a,
+        };
+        let mut frame =
+            pvault_3d::nerf::AnchoredTorsionFrame::from_cartesian(&self.residues, &atoms, None)
+                .expect("valid cartesian frame");
+        let qv = self
+            .quality_vec
+            .unwrap_or_else(|| vec![self.quality_q; self.residues.len()]);
+        let worst_q = qv.iter().copied().min().unwrap_or(self.quality_q);
+        frame.quality_q = qv;
+        let len_u16 = u16::try_from(self.residues.len()).expect("len u16");
+        pvault_storage::p3d::P3dChainInput {
+            accession: self.accession,
+            secondary_accession: self.secondary_accession,
+            description: self.description,
+            tax_id: pvault_core::types::TaxId::new(self.tax_id),
+            residues: self.residues,
+            span: self
+                .span
+                .unwrap_or_else(|| CanonicalSpan0::from_raw(0, len_u16).expect("span")),
+            resolution: self
+                .resolution_a
+                .and_then(pvault_core::types::ExperimentalResolution::from_angstroms),
+            source: self.source,
+            col0_quality_q: self.quality_q,
+            col1_worst_quality_q: worst_q,
+            states_3di: pvault_3d::state3di::extract_3di_sequence(&atoms),
+            state0_frame: frame,
+            variants: Vec::new(),
+            bound_cofactors: self.bound_cofactors,
+            cofactor_contact_positions: self.cofactor_contact_positions,
+        }
+    }
+}
+
+pub(super) struct TestVaultHandle {
+    pub(super) _tmp: tempfile::TempDir,
+    pub(super) service: VaultService<LocalMmapStorage>,
+}
+
+impl std::ops::Deref for TestVaultHandle {
+    type Target = VaultService<LocalMmapStorage>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.service
+    }
+}
+
+pub(super) struct TestVaultBuilder {
+    sto_chunks: Vec<String>,
+    p3d_chains: Vec<pvault_storage::p3d::P3dChainInput>,
+    prewarm_p3d_join: bool,
+}
+
+impl TestVaultBuilder {
+    pub(super) fn new() -> Self {
+        Self {
+            sto_chunks: Vec::new(),
+            p3d_chains: Vec::new(),
+            prewarm_p3d_join: true,
+        }
+    }
+
+    pub(super) fn stockholm(mut self, sto: impl Into<String>) -> Self {
+        self.sto_chunks.push(sto.into());
+        self
+    }
+
+    pub(super) fn single_seq_cluster(mut self, fam_id: &str, acc: &str, seq: &str) -> Self {
+        self.sto_chunks.push(format!(
+            "# STOCKHOLM 1.0\n#=GF ID {fam_id}\n{acc} {seq}\n//\n"
+        ));
+        self
+    }
+
+    pub(super) fn cluster_with_members(mut self, fam_id: &str, members: &[(&str, &str)]) -> Self {
+        use std::fmt::Write as _;
+        let mut sto = format!("# STOCKHOLM 1.0\n#=GF ID {fam_id}\n");
+        for &(acc, seq) in members {
+            let _ = writeln!(sto, "{acc} {seq}");
+        }
+        sto.push_str("//\n");
+        self.sto_chunks.push(sto);
+        self
+    }
+
+    pub(super) fn deep_cluster(
+        mut self,
+        fam_id: &str,
+        centroid_acc: &str,
+        centroid_seq: &str,
+        protected_cols0: &[usize],
+    ) -> Self {
+        self.sto_chunks.push(make_deep_cluster_sto(
+            fam_id,
+            centroid_acc,
+            centroid_seq,
+            protected_cols0,
+        ));
+        self
+    }
+
+    pub(super) fn p3d_chain(mut self, chain: pvault_storage::p3d::P3dChainInput) -> Self {
+        self.p3d_chains.push(chain);
+        self
+    }
+
+    pub(super) fn p3d_chains(
+        mut self,
+        chains: impl IntoIterator<Item = pvault_storage::p3d::P3dChainInput>,
+    ) -> Self {
+        self.p3d_chains.extend(chains);
+        self
+    }
+
+    pub(super) fn build(self) -> TestVaultHandle {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sto = self.sto_chunks.concat();
+        let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+        if !sto.is_empty() {
+            parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))
+                .expect("parse stockholm");
+        }
+        let vault_path = tmp.path().join("test.pvault");
+        writer.finish(&vault_path).expect("finish vault");
+        let reader = Arc::new(
+            VaultReader::open(LocalMmapStorage::open(&vault_path).expect("open mmap"))
+                .expect("open reader"),
+        );
+        let service = if self.p3d_chains.is_empty() {
+            VaultService::new(reader)
+        } else {
+            let p3d_path = tmp.path().join("test.p3d");
+            let mut p3d_w = pvault_storage::p3d::StructureVaultWriter::new();
+            for ch in self.p3d_chains {
+                p3d_w.add_chain(ch).expect("add p3d chain");
+            }
+            p3d_w.finish(&p3d_path).expect("finish p3d");
+            let p3d = Arc::new(
+                pvault_storage::p3d::StructureVaultReader::open(
+                    pvault_storage::p3d::LocalP3dMmapStorage::open(&p3d_path)
+                        .expect("open p3d mmap"),
+                )
+                .expect("open p3d"),
+            );
+            let svc = VaultService::new(reader).with_structure_vault(p3d);
+            if self.prewarm_p3d_join {
+                svc.prewarm_p3d_join_index();
+            }
+            svc
+        };
+        TestVaultHandle { _tmp: tmp, service }
+    }
+}
+
+pub(super) fn has_code(diags: &[ConstructDiagnosticItemDto], code: AuditDiagnosticCode) -> bool {
+    diags.iter().any(|d| d.code == code)
+}
+
+pub(super) fn find_code(
+    diags: &[ConstructDiagnosticItemDto],
+    code: AuditDiagnosticCode,
+) -> Option<&ConstructDiagnosticItemDto> {
+    diags.iter().find(|d| d.code == code)
+}
+
+pub(super) fn assert_has_code(
+    diags: &[ConstructDiagnosticItemDto],
+    code: AuditDiagnosticCode,
+    ctx: &str,
+) {
+    assert!(
+        has_code(diags, code),
+        "{ctx}: expected diagnostic {} in {:?}",
+        code.as_str(),
+        diags.iter().map(|d| d.code.as_str()).collect::<Vec<_>>()
+    );
+}
+
+pub(super) fn assert_no_code(
+    diags: &[ConstructDiagnosticItemDto],
+    code: AuditDiagnosticCode,
+    ctx: &str,
+) {
+    assert!(
+        !has_code(diags, code),
+        "{ctx}: unexpected diagnostic {} in {:?}",
+        code.as_str(),
+        diags.iter().map(|d| d.code.as_str()).collect::<Vec<_>>()
+    );
+}
+
+pub(super) fn assert_coherent(rep: &ConstructAuditReportDto, ctx: &str) {
+    let violations = check_report_coherence(rep);
+    assert!(
+        violations.is_empty(),
+        "{ctx}: coherence violations: {violations:?}"
+    );
+}
+
+pub(super) fn has_issue_sev(
+    issues: &[AuditIssueDto],
+    code: AuditDiagnosticCode,
+    sev: AuditIssueSeverity,
+) -> bool {
+    issues.iter().any(|i| i.code == code && i.severity == sev)
+}
+
+pub(super) fn make_pdb_hit(chain_id: u32, acc: &str, len: u16) -> P3dStructuralSearchHitDto {
+    let l = len.max(1);
+    P3dStructuralSearchHitDto {
+        chain_id,
+        accession: acc.to_owned(),
+        secondary_accession: Some(acc.to_owned()),
+        description: "desc".to_owned(),
+        tax_id: None,
+        span_len: l,
+        mean_plddt: None,
+        mean_b_factor: Some(18.0),
+        resolution_angstroms: Some(2.0),
+        source: "wwpdb".to_owned(),
+        license: String::new(),
+        alignment_score: 500,
+        bit_score: 240.0,
+        e_value: 1e-40,
+        pct_id_1d: 100,
+        pct_id_3di: 95,
+        cov_query: 100,
+        cov_target: 100,
+        query_span: cspan(1, l),
+        target_span: pvault_core::types::ModelAtomSpan1::from_raw_1based(1, l).expect("span"),
+        aln_len: u32::from(l),
+        matches_1d: l,
+        mismatches_1d: 0,
+        gap_opens: 0,
+        cigar: format!("{l}M"),
+        tm_score: 0.95,
+        superposed_rmsd_angstroms: Some(0.5),
+        lddt: Some(0.95),
+        fold_similarity_class: "same_fold".to_owned(),
+    }
+}
+
+pub(super) fn default_stub_chain(header: &str, seq_len: usize) -> ChainViabilityDto {
+    ChainViabilityDto {
+        chain_id: 1,
+        identical_to_chain_id: None,
+        header: header.to_owned(),
+        seq_len,
+        matched_accession: None,
+        matched_seq_id: None,
+        cluster_id: None,
+        family_name: None,
+        primary_template: None,
+        neff: None,
+        homolog_count: 0,
+        has_signal_peptide: false,
+        signal_peptide_provenance: None,
+        signal_peptide_cleavage_pos: None,
+        tm_helices: 0,
+        coiled_coils: 0,
+        longest_idr: 0,
+        max_hydro_19: None,
+        gravy: None,
+        cys_count: 0,
+        aliphatic_index: None,
+        net_charge_ph74: None,
+        protein_sol_score: None,
+        status: ConstructPreFlightStatus::Pass,
+        liability_motifs: Vec::new(),
+        compartment_hints: Vec::new(),
+        cofactors: Vec::new(),
+        backup_orthologs: Vec::new(),
+        cleavage_profile: None,
+        buffer_audit: None,
+        cropped_buffer_audit: None,
+        boundary_cap_audit: None,
+        soluble_core_crop: None,
+        domains: Vec::new(),
+        template_mutations: Vec::new(),
+        putative_nglyc_positions: Vec::new(),
+        inter_domain_linkers: Vec::new(),
+        recommended_variants: Vec::new(),
+        violations: Vec::new(),
+        construct_fitness: None,
+        surface_audit: None,
+        construct_rescue: None,
+        epistasis_gating_mode: None,
+        epistasis: None,
+    }
+}
+
+pub(super) fn default_surface_audit() -> ChainSurfaceAuditDto {
+    ChainSurfaceAuditDto {
+        max_sap_8a: 0.0,
+        folded_surface_residues_count: 0,
+        disulfide_pairs: Vec::new(),
+        disulfide_pairs_total_count: 0,
+        interchain_disulfide_cysteines_count: 0,
+        exposed_free_cysteines: Vec::new(),
+        exposed_free_cysteines_total_count: 0,
+        buried_free_cysteines_count: 0,
+        metal_coordinated_cysteines_count: 0,
+        metal_coordinated_residues: Vec::new(),
+        protected_interface_residues_count: 0,
+        template_accession: None,
+        template_source: None,
+        template_coverage_pct: None,
+        projected_domains: Vec::new(),
+    }
+}
+
+pub(super) fn open_sto_vault(sto: &str) -> TestVaultHandle {
+    TestVaultBuilder::new().stockholm(sto).build()
+}
+
+pub(super) fn open_sto_p3d_vault_unwarmed(
+    sto: &str,
+    p3d_chains: Vec<pvault_storage::p3d::P3dChainInput>,
+) -> TestVaultHandle {
+    let mut b = TestVaultBuilder::new()
+        .stockholm(sto)
+        .p3d_chains(p3d_chains);
+    b.prewarm_p3d_join = false;
+    b.build()
+}
+
+pub(super) fn assert_has_issue(
+    rep: &ConstructAuditReportDto,
+    code: AuditDiagnosticCode,
+    ctx: &str,
+) {
+    assert!(
+        rep.issues.iter().any(|i| i.code == code),
+        "{ctx}: expected issue {} in {:?}",
+        code.as_str(),
+        rep.issues
+            .iter()
+            .map(|i| i.code.as_str())
+            .collect::<Vec<_>>()
+    );
+}
+
+pub(super) fn assert_no_issue(rep: &ConstructAuditReportDto, code: AuditDiagnosticCode, ctx: &str) {
+    assert!(
+        !rep.issues.iter().any(|i| i.code == code),
+        "{ctx}: unexpected issue {} in {:?}",
+        code.as_str(),
+        rep.issues
+            .iter()
+            .map(|i| i.code.as_str())
+            .collect::<Vec<_>>()
+    );
+}
+
+pub(super) fn has_code_str(diags: &[ConstructDiagnosticItemDto], code: &str) -> bool {
+    diags.iter().any(|d| d.code.as_str() == code)
+}
+
+pub(super) fn assert_has_code_str(diags: &[ConstructDiagnosticItemDto], code: &str, ctx: &str) {
+    assert!(
+        has_code_str(diags, code),
+        "{ctx}: expected diagnostic {code} in {:?}",
+        diags.iter().map(|d| d.code.as_str()).collect::<Vec<_>>()
+    );
+}
+
+pub(super) fn assert_no_code_str(diags: &[ConstructDiagnosticItemDto], code: &str, ctx: &str) {
+    assert!(
+        !has_code_str(diags, code),
+        "{ctx}: unexpected diagnostic {code} in {:?}",
+        diags.iter().map(|d| d.code.as_str()).collect::<Vec<_>>()
+    );
+}
+
+pub(super) fn audit_fasta(
+    svc: &VaultService<LocalMmapStorage>,
+    fasta: &str,
+) -> ConstructAuditReportDto {
+    svc.audit_construct(&ConstructAuditQuery::new(fasta))
+        .expect("audit_construct")
+}
+
+pub(super) fn audit_with_intent(
+    svc: &VaultService<LocalMmapStorage>,
+    fasta: &str,
+    intent: ConstructCompartmentIntent,
+) -> ConstructAuditReportDto {
+    let mut q = ConstructAuditQuery::new(fasta);
+    q.intent = intent;
+    svc.audit_construct(&q).expect("audit_construct")
+}
+
+pub(super) fn default_transitive_hit(
+    cluster_id: u32,
+    len: u16,
+) -> pvault_query::reader::TransitiveClusterHit {
+    let l = len.max(1);
+    pvault_query::reader::TransitiveClusterHit {
+        cluster_id: ClusterId::new(cluster_id).expect("cid"),
+        centroid_seq_id: pvault_core::types::SeqId::new(1).expect("sid"),
+        centroid_len: l,
+        member_count: 10,
+        alignment_score: 500,
+        bit_score: 200.0,
+        e_value: 1e-30,
+        aln_len: u32::from(l),
+        matches_1d: l,
+        mismatches_1d: 0,
+        gap_opens: 0,
+        cigar: format!("{l}M"),
+        cov_query: 100,
+        cov_target: 100,
+        pct_id_aligned: 100,
+        pct_id_to_query: 100,
+        core_pct_id: 100,
+        query_span: cspan(1, l),
+        centroid_span: pvault_core::types::CentroidColSpan1::from_raw_1based(1, l).expect("cspan"),
+        query_to_centroid: pvault_core::types::SequenceDelta {
+            start_pos: 0,
+            ops: vec![pvault_core::types::DeltaOp::Match { len: nz16(l) }],
+        },
+    }
+}
+
+pub(super) fn build_service_in_dir(
+    dir: &std::path::Path,
+    sto: &str,
+    p3d_chains: Vec<pvault_storage::p3d::P3dChainInput>,
+    prewarm: bool,
+) -> VaultService<LocalMmapStorage> {
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))
+        .expect("parse stockholm");
+    let vault_path = dir.join("test.pvault");
+    writer.finish(&vault_path).expect("finish vault");
+    let reader = Arc::new(
+        VaultReader::open(LocalMmapStorage::open(&vault_path).expect("open mmap"))
+            .expect("open reader"),
+    );
+    if p3d_chains.is_empty() {
+        return VaultService::new(reader);
+    }
+    let p3d_path = dir.join("test.p3d");
+    let mut p3d_w = pvault_storage::p3d::StructureVaultWriter::new();
+    for ch in p3d_chains {
+        p3d_w.add_chain(ch).expect("add p3d chain");
+    }
+    p3d_w.finish(&p3d_path).expect("finish p3d");
+    let p3d = Arc::new(
+        pvault_storage::p3d::StructureVaultReader::open(
+            pvault_storage::p3d::LocalP3dMmapStorage::open(&p3d_path).expect("open p3d mmap"),
+        )
+        .expect("open p3d"),
+    );
+    let svc = VaultService::new(reader).with_structure_vault(p3d);
+    if prewarm {
+        svc.prewarm_p3d_join_index();
+    }
+    svc
+}
+
+pub(super) fn default_motif_ctx(
+    construct_slice: pvault_core::types::PolypeptideSlice<'_>,
+    intent: ConstructCompartmentIntent,
+) -> super::super::chain_eval::ContextualMotifContext<'_> {
+    super::super::chain_eval::ContextualMotifContext {
+        construct_slice,
+        intent,
+        has_signal_peptide: false,
+        sp_cleavage_pos: None,
+        tm_helices: 0,
+        target_core_bounds: None,
+        mature_span: None,
+        topology_spans: &[],
+        atoms0: None,
+        gap_runs: &[],
+        projection: None,
+        states_3di: None,
+        refuted_3d_metal_spans: &[],
+        metal_coordinated_residues: &[],
+        disulfide_bonded_residues: &[],
+        redox_occupied_cys_1based: &[],
+        has_full_cov_exp_pdb: false,
+        verified_3d_cofactors: &[],
+        pdom_sea_spans: &[],
+        pdom_cofactors: &[],
+        has_cytochrome_c_pdom: false,
+        raw_membrane_n_term_topology: pvault_core::biophysics::MembraneNTermTopology::Indeterminate,
+    }
+}
+
+pub(super) fn has_code_sev(
+    diags: &[ConstructDiagnosticItemDto],
+    code: AuditDiagnosticCode,
+    sev: ConstructDiagnosticSeverity,
+) -> bool {
+    diags.iter().any(|d| d.code == code && d.severity == sev)
+}
+
+pub(super) fn assert_has_code_sev(
+    diags: &[ConstructDiagnosticItemDto],
+    code: AuditDiagnosticCode,
+    sev: ConstructDiagnosticSeverity,
+    ctx: &str,
+) {
+    assert!(
+        has_code_sev(diags, code, sev),
+        "{ctx}: expected ({}, {sev:?}) in {:?}",
+        code.as_str(),
+        diags
+            .iter()
+            .map(|d| (d.code.as_str(), d.severity))
+            .collect::<Vec<_>>()
+    );
+}
+
+pub(super) struct TestDiagFixtureSpec<'a> {
+    pub(super) chain: &'a ChainViabilityDto,
+    pub(super) slice_kind: SliceKind,
+    pub(super) vault_name: Option<&'a str>,
+    pub(super) execution_mode: crate::chain_eval::ChainAuditExecutionMode,
+    pub(super) intent: ConstructCompartmentIntent,
+    pub(super) host: pvault_core::biophysics::ExpressionHost,
+    pub(super) include_rescue: bool,
+    pub(super) stoichiometry: crate::chain_eval::ComplexStoichiometryKind,
+    pub(super) ortholog_ctx: crate::diagnostics::OrthologComplexContext,
+    pub(super) suite_flags: crate::diagnostics::AuditSuiteRequestFlags,
+    pub(super) biology: Option<crate::chain_eval::ChainBiologyClass>,
+    pub(super) one_d_ctx: crate::diagnostics::OneDDiagnosticsContext,
+    pub(super) post_sp_cys_count: Option<u16>,
+    pub(super) raw_membrane_n_term_topology: pvault_core::biophysics::MembraneNTermTopology,
+    pub(super) liability_motifs: &'a [super::super::chain_eval::StructuredLiabilityMotif],
+    pub(super) nglyc_sites: Vec<crate::chain_eval::ClassifiedNglycSite>,
+    pub(super) selenocysteine_positions: &'a [ConstructPos1],
+    pub(super) pyrrolysine_positions: &'a [ConstructPos1],
+    pub(super) quaternary_interface_mask: &'a [bool],
+    pub(super) bayesian_evidence: crate::chain_eval::ChainBayesianEvidence,
+    pub(super) organelle_outcome: crate::chain_eval::OrganelleTargetingOutcome,
+    pub(super) clade_outcome: Option<crate::chain_eval::CladeEvalOutcome>,
+    pub(super) fitness_outcome: Option<crate::chain_eval::FitnessEvalOutcome>,
+    pub(super) pross_outcome: Option<
+        crate::chain_eval::RescueTrackOutcome<
+            pvault_3d::ProssRescueMutationDto,
+            crate::surface_and_rescue::ProssRescueAbstention,
+        >,
+    >,
+    pub(super) serp_outcome: Option<
+        crate::chain_eval::RescueTrackOutcome<
+            pvault_3d::SerpPatchDto,
+            crate::surface_and_rescue::SerpRescueAbstention,
+        >,
+    >,
+    pub(super) surface_cys_eval: Option<crate::chain_eval::SurfaceCysEval>,
+    pub(super) domain_completeness: crate::chain_eval::DomainCompleteness,
+    pub(super) linker_eval: Option<crate::chain_eval::LinkerEvalOutcome>,
+    pub(super) crop_decision: Option<crate::chain_eval::outcomes::CropDecision>,
+}
+
+impl<'a> TestDiagFixtureSpec<'a> {
+    pub(super) fn new(chain: &'a ChainViabilityDto) -> Self {
+        Self {
+            chain,
+            slice_kind: SliceKind::FullConstruct,
+            vault_name: None,
+            execution_mode: crate::chain_eval::ChainAuditExecutionMode::FullProtein,
+            intent: ConstructCompartmentIntent::Cytosolic,
+            host: pvault_core::biophysics::ExpressionHost::Auto,
+            include_rescue: false,
+            stoichiometry: crate::chain_eval::ComplexStoichiometryKind::Monomer,
+            ortholog_ctx: crate::diagnostics::OrthologComplexContext::MonomerOrHomomer,
+            suite_flags: crate::diagnostics::AuditSuiteRequestFlags::default(),
+            biology: None,
+            one_d_ctx: crate::diagnostics::OneDDiagnosticsContext::default(),
+            post_sp_cys_count: None,
+            raw_membrane_n_term_topology:
+                pvault_core::biophysics::MembraneNTermTopology::Indeterminate,
+            liability_motifs: &[],
+            nglyc_sites: Vec::new(),
+            selenocysteine_positions: &[],
+            pyrrolysine_positions: &[],
+            quaternary_interface_mask: &[],
+            bayesian_evidence: crate::chain_eval::ChainBayesianEvidence::default(),
+            organelle_outcome: crate::chain_eval::OrganelleTargetingOutcome::NotApplicable,
+            clade_outcome: None,
+            fitness_outcome: None,
+            pross_outcome: None,
+            serp_outcome: None,
+            surface_cys_eval: None,
+            domain_completeness: crate::chain_eval::DomainCompleteness::NotApplicable,
+            linker_eval: None,
+            crop_decision: None,
+        }
+    }
+
+    pub(super) fn intent(mut self, intent: ConstructCompartmentIntent) -> Self {
+        self.intent = intent;
+        self
+    }
+
+    pub(super) fn host(mut self, host: pvault_core::biophysics::ExpressionHost) -> Self {
+        self.host = host;
+        self
+    }
+
+    pub(super) fn include_rescue(mut self, yes: bool) -> Self {
+        self.include_rescue = yes;
+        self
+    }
+
+    pub(super) fn pyrrolysine(mut self, pos: &'a [ConstructPos1]) -> Self {
+        self.pyrrolysine_positions = pos;
+        self
+    }
+
+    pub(super) fn slice_kind(mut self, kind: SliceKind) -> Self {
+        self.slice_kind = kind;
+        self
+    }
+
+    pub(super) fn vault_name(mut self, name: Option<&'a str>) -> Self {
+        self.vault_name = name;
+        self
+    }
+
+    pub(super) fn execution_mode(
+        mut self,
+        mode: crate::chain_eval::ChainAuditExecutionMode,
+    ) -> Self {
+        self.execution_mode = mode;
+        self
+    }
+
+    pub(super) fn stoichiometry(
+        mut self,
+        stoich: crate::chain_eval::ComplexStoichiometryKind,
+    ) -> Self {
+        self.stoichiometry = stoich;
+        self
+    }
+
+    pub(super) fn ortholog_ctx(mut self, ctx: crate::diagnostics::OrthologComplexContext) -> Self {
+        self.ortholog_ctx = ctx;
+        self
+    }
+
+    pub(super) fn suite_flags(mut self, flags: crate::diagnostics::AuditSuiteRequestFlags) -> Self {
+        self.suite_flags = flags;
+        self
+    }
+
+    pub(super) fn biology(mut self, bio: crate::chain_eval::ChainBiologyClass) -> Self {
+        self.biology = Some(bio);
+        self
+    }
+
+    pub(super) fn one_d_ctx(mut self, ctx: crate::diagnostics::OneDDiagnosticsContext) -> Self {
+        self.one_d_ctx = ctx;
+        self
+    }
+
+    pub(super) fn post_sp_cys(mut self, c: u16) -> Self {
+        self.post_sp_cys_count = Some(c);
+        self
+    }
+
+    pub(super) fn raw_membrane_topo(
+        mut self,
+        topo: pvault_core::biophysics::MembraneNTermTopology,
+    ) -> Self {
+        self.raw_membrane_n_term_topology = topo;
+        self
+    }
+
+    pub(super) fn nglyc_sites(
+        mut self,
+        sites: Vec<crate::chain_eval::ClassifiedNglycSite>,
+    ) -> Self {
+        self.nglyc_sites = sites;
+        self
+    }
+
+    pub(super) fn clade(mut self, c: crate::chain_eval::CladeEvalOutcome) -> Self {
+        self.clade_outcome = Some(c);
+        self
+    }
+
+    pub(super) fn fitness(mut self, f: crate::chain_eval::FitnessEvalOutcome) -> Self {
+        self.fitness_outcome = Some(f);
+        self
+    }
+
+    pub(super) fn pross(
+        mut self,
+        p: crate::chain_eval::RescueTrackOutcome<
+            pvault_3d::ProssRescueMutationDto,
+            crate::surface_and_rescue::ProssRescueAbstention,
+        >,
+    ) -> Self {
+        self.pross_outcome = Some(p);
+        self
+    }
+
+    pub(super) fn serp(
+        mut self,
+        s: crate::chain_eval::RescueTrackOutcome<
+            pvault_3d::SerpPatchDto,
+            crate::surface_and_rescue::SerpRescueAbstention,
+        >,
+    ) -> Self {
+        self.serp_outcome = Some(s);
+        self
+    }
+
+    pub(super) fn surface_cys(mut self, sc: crate::chain_eval::SurfaceCysEval) -> Self {
+        self.surface_cys_eval = Some(sc);
+        self
+    }
+
+    pub(super) fn domain_completeness(mut self, dc: crate::chain_eval::DomainCompleteness) -> Self {
+        self.domain_completeness = dc;
+        self
+    }
+
+    pub(super) fn linker(mut self, l: crate::chain_eval::LinkerEvalOutcome) -> Self {
+        self.linker_eval = Some(l);
+        self
+    }
+
+    pub(super) fn crop_decision(mut self, cd: crate::chain_eval::outcomes::CropDecision) -> Self {
+        self.crop_decision = Some(cd);
+        self
+    }
+
+    pub(super) fn emit(self) -> Vec<ConstructDiagnosticItemDto> {
+        let (def_clade, def_fit) = derive_test_clade_and_fitness(self.chain);
+        let clade = self.clade_outcome.unwrap_or(def_clade);
+        let fitness = self.fitness_outcome.unwrap_or(def_fit);
+        let (def_pross, def_serp) = if !self.include_rescue {
+            (
+                crate::chain_eval::RescueTrackOutcome::NotRequested,
+                crate::chain_eval::RescueTrackOutcome::NotRequested,
+            )
+        } else if self.chain.surface_audit.is_none() {
+            (
+                crate::chain_eval::RescueTrackOutcome::Skipped(
+                    crate::surface_and_rescue::ProssRescueAbstention::NoLinked3d,
+                ),
+                crate::chain_eval::RescueTrackOutcome::Skipped(
+                    crate::surface_and_rescue::SerpRescueAbstention::NoLinked3d,
+                ),
+            )
+        } else if let Some(ref rescue) = self.chain.construct_rescue {
+            (
+                crate::chain_eval::RescueTrackOutcome::from_proposals(
+                    rescue.pross_rescue_mutations.clone(),
+                ),
+                crate::chain_eval::RescueTrackOutcome::from_proposals(rescue.serp_patches.clone()),
+            )
+        } else {
+            (
+                crate::chain_eval::RescueTrackOutcome::NoneNeeded,
+                crate::chain_eval::RescueTrackOutcome::NoneNeeded,
+            )
+        };
+        let pross = self.pross_outcome.unwrap_or(def_pross);
+        let serp = self.serp_outcome.unwrap_or(def_serp);
+        let surface_cys = self.surface_cys_eval.unwrap_or_else(|| {
+            crate::chain_eval::SurfaceCysEval::from_surface_audit(
+                self.chain.surface_audit.as_ref(),
+                self.intent,
+                &self.chain.cofactors,
+            )
+        });
+        let linker = self.linker_eval.unwrap_or_else(|| {
+            crate::chain_eval::LinkerEvalOutcome::from_domains_and_linkers(
+                &self.chain.domains,
+                self.chain.inter_domain_linkers.clone(),
+            )
+        });
+        let crop_dec = self.crop_decision.unwrap_or_else(|| {
+            crate::crop_3d::resolve_intent_crop_decision(self.chain.crop(), self.intent, None, None)
+        });
+        emit_slice_diagnostics(&AuditedSlice {
+            chain: self.chain,
+            slice_kind: self.slice_kind,
+            vault_name: self.vault_name,
+            execution_mode: self.execution_mode,
+            policy: crate::AuditPolicyContext::new(
+                self.intent,
+                self.host,
+                self.include_rescue,
+                false,
+            ),
+            stoichiometry: self.stoichiometry,
+            ortholog_ctx: self.ortholog_ctx,
+            suite_flags: self.suite_flags,
+            biology: self
+                .biology
+                .unwrap_or_else(|| derive_test_biology_class(self.chain)),
+            one_d_ctx: self.one_d_ctx,
+            post_sp_cys_count: self.post_sp_cys_count.unwrap_or(self.chain.cys_count),
+            raw_membrane_n_term_topology: self.raw_membrane_n_term_topology,
+            liability_motifs: self.liability_motifs,
+            nglyc_sites: &self.nglyc_sites,
+            selenocysteine_positions: self.selenocysteine_positions,
+            pyrrolysine_positions: self.pyrrolysine_positions,
+            quaternary_interface_mask: pvault_core::types::FrameMaskRef::new(
+                self.quaternary_interface_mask,
+            ),
+            bayesian_evidence: self.bayesian_evidence,
+            organelle_outcome: self.organelle_outcome,
+            clade_outcome: &clade,
+            fitness_outcome: &fitness,
+            pross_outcome: &pross,
+            serp_outcome: &serp,
+            surface_cys_eval: &surface_cys,
+            domain_completeness: self.domain_completeness,
+            linker_eval: &linker,
+            crop_decision: &crop_dec,
+        })
+    }
 }

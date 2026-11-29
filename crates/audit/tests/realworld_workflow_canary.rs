@@ -23,13 +23,19 @@
 use pvault_3d::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms, synthesize_ideal_backbone};
 use pvault_3d::state3di::extract_3di_sequence;
 use pvault_audit::{
-    AuditDiagnosticCode, ClusterPin, ConstructAuditQuery, ConstructNoveltyStatus, VaultAuditExt,
-    check_report_coherence, check_report_coherence_for_pin,
+    AuditDetailLevel, AuditDiagnosticCode, AuditIssueSeverity, ClusterPin, ConstructAuditQuery,
+    ConstructNoveltyStatus, DnaEmitMode, VaultAuditExt, check_report_coherence,
+    check_report_coherence_for_pin, parse_audit_chains_tolerant,
 };
-use pvault_core::biophysics::ConstructCompartmentIntent;
+use pvault_core::biophysics::{
+    ConstructCompartmentIntent, ConstructPreFlightStatus, ExpressionHost,
+};
+use pvault_core::dna::DnaInputMode;
+use pvault_core::epistasis::parse_batch_fasta_constructs;
 use pvault_core::types::{
-    CanonicalSpan0, ClusterId, ConstructSpan1, ExperimentalResolution, Residue, StructureSource,
-    TaxId, TopologyMode,
+    CanonicalSpan0, ClusterId, CofactorCode, ConstructSpan1, ExperimentalResolution,
+    LIGAND_FLAG_COORD_VALENCE_VERIFIED, P3dLigandContactInput, RawLigandChemistryDesc, Residue,
+    StructureSource, TaxId, TopologyMode,
 };
 use pvault_query::reader::{ClusterSelector, VaultReader};
 use pvault_query::service::VaultService;
@@ -644,4 +650,609 @@ fn canary_fragment_centroid_guard_preserves_intact_homolog_cluster_and_wt_identi
         "Fragment-guarded report coherence failed: {:?}",
         check_report_coherence(&rep)
     );
+}
+
+// =============================================================================
+// Permanent Stress-Test Regression Canaries (RW-1..RW-14, SYN-1..SYN-6)
+// =============================================================================
+
+fn build_service_with_ligands(
+    dir: &Path,
+    sto: &str,
+    chains_with_ligs: Vec<(P3dChainInput, Vec<P3dLigandContactInput>)>,
+) -> VaultService<LocalMmapStorage> {
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))
+        .expect("parse stockholm");
+    let vault_path = dir.join("lig_canary.pvault");
+    writer.finish(&vault_path).expect("finish pv");
+    let reader = Arc::new(
+        VaultReader::open(LocalMmapStorage::open(&vault_path).expect("open mmap"))
+            .expect("open reader"),
+    );
+    let p3d_path = dir.join("lig_canary.p3d");
+    let mut p3d_writer = StructureVaultWriter::new();
+    for (ch, ligs) in chains_with_ligs {
+        p3d_writer
+            .add_chain_with_ligand_contacts(ch, ligs)
+            .expect("add p3d chain with ligs");
+    }
+    p3d_writer.finish(&p3d_path).expect("finish p3d");
+    let p3d = Arc::new(
+        StructureVaultReader::open(LocalP3dMmapStorage::open(&p3d_path).expect("open p3d mmap"))
+            .expect("open p3d"),
+    );
+    let svc = VaultService::new(reader).with_structure_vault(p3d);
+    svc.prewarm_p3d_join_index();
+    svc
+}
+
+fn place_atom_cb(cb: [f32; 3]) -> BackboneResidueAtoms {
+    BackboneResidueAtoms {
+        n: [cb[0] - 1.2, cb[1] - 1.0, cb[2]],
+        ca: [cb[0], cb[1] - 1.5, cb[2]],
+        c: [cb[0] + 1.2, cb[1] - 1.0, cb[2]],
+        o: [cb[0] + 1.6, cb[1] - 0.2, cb[2]],
+        cb,
+    }
+}
+
+/// `RW-1` (Trastuzumab secreted-monomer `IgG` hinge/CH1 Cys protection & `cys_scrubbed`),
+/// `RW-2` (`eGFP–CAH2` mirror symmetry), and `RW-12` (`CladeEvalOutcome` finite `neff > 0`).
+#[test]
+fn canary_rw1_rw2_rw12_secreted_antibody_chimera_mirror_and_clade_neff() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // Trastuzumab VH + CH1 + IgG1 core hinge (`EPKSCDKTHTCPPCP`) for RW-1 secreted monomer check.
+    let trast_hc = concat!(
+        "EVQLVESGGGLVQPGGSLRLSCAASGFNIKDTYIHWVRQAPGKGLEWVARIYPTNGYTRYADSVKGRFTISADTSKNTAY",
+        "LQMNSLRAEDTAVYYCSRWGGDGFYAMDYWGQGTLVTVSSASTKGPSVFPLAPSSKSTSGGTAALGCLVKDYFPEPVTVS",
+        "WNSGALTSGVHTFPAVLQSSGLYSLSSVVTVPSSSLGTQTYICNVNHKPSNTKVDKKVEPKSCDKTHTCPPCPAPELLGG"
+    );
+    let egfp = concat!(
+        "MVSKGEELFTGVVPILVELDGDVNGHKFSVSGEGEGDATYGKLTLKFICTTGKLPVPWPTLVTTLTYGVQCFSRYPDHMK",
+        "QHDFFKSAMPEGYVQERTIFFKDDGNYKTRAEVKFEGDTLVNRIELKGIDFKEDGNILGHKLEYNYNSHNVYIMADKQKN",
+        "GIKVNFKIRHNIEDGSVQLADHYQQNTPIGDGPVLLPDNHYLSTQSALSKDPNEKRDHMVLLEFVTAAGITLGMDELYK"
+    );
+    let sto = format!(
+        "{}{}{}",
+        build_deep_stockholm_cluster("CAH2_FAM", "P00918", CAH2_WT_259, &[89, 90]),
+        build_deep_stockholm_cluster("GFP_FAM", "P42212", egfp, &[64, 65, 66]),
+        build_deep_stockholm_cluster("IGG_HC_FAM", "P01857", trast_hc, &[21, 95, 143, 199]),
+    );
+    let svc = build_service(
+        tmp.path(),
+        &sto,
+        vec![
+            make_experimental_p3d_chain("2FOU_A", Some("P00918"), CAH2_WT_259, 1.8),
+            make_experimental_p3d_chain("1GFL_A", Some("P42212"), egfp, 1.9),
+            make_experimental_p3d_chain("1N8Z_B", Some("P01857"), trast_hc, 2.0),
+        ],
+    );
+
+    // 1. RW-1: Secreted Trastuzumab HC monomer with rescue enabled passes coherence and never
+    //    scrubs hinge (`C-x(2)-C`) or CH1 Cys in `cys_scrubbed`.
+    let trast_fa = format!(">Trast_HC\n{trast_hc}\n");
+    let mut q_hc = ConstructAuditQuery::new(&trast_fa);
+    q_hc.intent = ConstructCompartmentIntent::Secreted;
+    q_hc.include_rescue = true;
+    let rep_hc = svc.audit_construct(&q_hc).expect("trast hc");
+    assert!(
+        check_report_coherence(&rep_hc).is_empty(),
+        "RW-1 coherence failed: {:?}",
+        check_report_coherence(&rep_hc)
+    );
+    let hinge_cys_1b: Vec<u16> = trast_hc
+        .bytes()
+        .enumerate()
+        .filter_map(|(i, b)| (b == b'C' && i >= 215).then_some(u16::try_from(i + 1).expect("pos")))
+        .collect();
+    if let Some(scrub) = rep_hc.chains[0]
+        .recommended_variants
+        .iter()
+        .find(|v| v.variant_id == "cys_scrubbed")
+    {
+        for m in &scrub.mutations_applied {
+            assert!(
+                !hinge_cys_1b.contains(&m.expressed_pos.get()),
+                "RW-1: cys_scrubbed must never scrub IgG hinge/interchain Cys at {}",
+                m.expressed_pos.get()
+            );
+        }
+    }
+
+    // 2. RW-2: eGFP-(GGGGS)3-CAH2 vs CAH2-(GGGGS)3-eGFP mirror symmetry.
+    let fwd = format!(">EGFP_CAH2\n{egfp}GGGGSGGGGSGGGGS{CAH2_WT_259}\n");
+    let rev = format!(">CAH2_EGFP\n{CAH2_WT_259}GGGGSGGGGSGGGGS{egfp}\n");
+    let rep_fwd = svc
+        .audit_construct(&ConstructAuditQuery::new(&fwd))
+        .expect("fwd chimera");
+    let rep_rev = svc
+        .audit_construct(&ConstructAuditQuery::new(&rev))
+        .expect("rev chimera");
+    assert_eq!(
+        rep_fwd.chains[0].domains.len(),
+        rep_rev.chains[0].domains.len(),
+        "RW-2: mirror chimeras must detect identical domain count"
+    );
+    assert!(rep_fwd.chains[0].domains.len() >= 2);
+    assert!(check_report_coherence(&rep_fwd).is_empty());
+    assert!(check_report_coherence(&rep_rev).is_empty());
+
+    // 3. RW-12: Audited deep clade always surfaces finite `neff > 0.0` (verified on a diverse
+    //    ~75%-id clade so Henikoff Meff > 1.5).
+    let mut div_sto = format!("# STOCKHOLM 1.0\n#=GF ID DIV_IGG\nP01857 {trast_hc}\n");
+    let alts = b"ASTNQDEKRV";
+    for row in 1..=20usize {
+        let mut s = trast_hc.as_bytes().to_vec();
+        for (col, slot) in s.iter_mut().enumerate() {
+            if *slot != b'C' && (col + row * 3) % 4 == 0 {
+                let c = alts[(col + row) % alts.len()];
+                if c != *slot {
+                    *slot = c;
+                }
+            }
+        }
+        let _ = writeln!(
+            div_sto,
+            "IGG_DIV_{row:02} {}",
+            std::str::from_utf8(&s).expect("ascii")
+        );
+    }
+    div_sto.push_str("//\n");
+    let tmp_div = tempfile::tempdir().expect("tmp div");
+    let svc_div = build_service(tmp_div.path(), &div_sto, Vec::new());
+    let rep_div = svc_div
+        .audit_construct(&ConstructAuditQuery::new(&trast_fa))
+        .expect("rw12 div");
+    let neff = rep_div.chains[0].neff.expect("audited clade neff");
+    assert!(
+        neff.is_finite() && neff > 1.5,
+        "RW-12: audited deep clade neff must be finite > 1.5, got {neff}"
+    );
+}
+
+fn make_lig_p3d_chain(
+    acc: &str,
+    sec: &str,
+    seq: &str,
+    overrides: &[(usize, [f32; 3])],
+    cofactors: Vec<CofactorCode>,
+    contacts: Vec<u16>,
+) -> P3dChainInput {
+    let res = parse_res(seq);
+    let mut atoms = synthesize_compact_globular_backbone(&res);
+    for &(idx, cb) in overrides {
+        atoms[idx] = place_atom_cb(cb);
+    }
+    let mut frame = AnchoredTorsionFrame::from_cartesian(&res, &atoms, None).expect("frame");
+    frame.quality_q = vec![20u8; res.len()];
+    let len_u16 = u16::try_from(res.len()).expect("len u16");
+    P3dChainInput {
+        accession: acc.to_owned(),
+        secondary_accession: Some(sec.to_owned()),
+        description: format!("{acc} ligand fixture"),
+        tax_id: TaxId::new(9606),
+        residues: res,
+        span: CanonicalSpan0::from_raw(0, len_u16).expect("span"),
+        resolution: ExperimentalResolution::from_angstroms(1.8),
+        source: StructureSource::WwPdb,
+        col0_quality_q: 20,
+        col1_worst_quality_q: 20,
+        states_3di: extract_3di_sequence(&atoms),
+        state0_frame: frame,
+        variants: Vec::new(),
+        bound_cofactors: cofactors,
+        cofactor_contact_positions: contacts,
+    }
+}
+
+/// `RW-3`: 3-Cys `[4Fe-4S]` Aconitase recovery & Cys masking via `PV3DCOF2`.
+#[test]
+fn canary_rw3_pv3dcof2_3cys_4fe4s_aconitase() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut acon_bytes = *b"MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK";
+    for idx in [10usize, 20, 30] {
+        acon_bytes[idx] = b'C';
+    }
+    let acon_seq = std::str::from_utf8(&acon_bytes).expect("ascii");
+    let acon_p3d = make_lig_p3d_chain(
+        "7ACN_A",
+        "ACON_WT",
+        acon_seq,
+        &[
+            (10, [0.0, 0.0, 0.0]),
+            (20, [12.5, 0.0, 0.0]),
+            (30, [6.2, 11.2, 0.0]),
+        ],
+        vec![CofactorCode::from_ascii_const(b"SF4")],
+        vec![10, 20, 30],
+    );
+    let acon_ligs = vec![P3dLigandContactInput {
+        code: CofactorCode::from_ascii_const(b"SF4"),
+        chemistry: RawLigandChemistryDesc {
+            donor_atom_count: 3,
+            cys_donors: 3,
+            his_asp_glu_donors: 0,
+            min_dist_tenth_a: 23,
+            flags: LIGAND_FLAG_COORD_VALENCE_VERIFIED,
+            reserved: 0,
+        },
+        contact_positions: vec![10, 20, 30],
+    }];
+    let sto = format!("# STOCKHOLM 1.0\n#=GF ID AconFam\nACON_WT {acon_seq}\n//\n");
+    let svc = build_service_with_ligands(tmp.path(), &sto, vec![(acon_p3d, acon_ligs)]);
+
+    let rep_acon = svc
+        .audit_construct(&ConstructAuditQuery::new(&format!(">ACON\n{acon_seq}\n")))
+        .expect("acon audit");
+    assert!(
+        rep_acon.chains[0]
+            .cofactors
+            .iter()
+            .any(|c| c.label.contains("4Fe-4S") || c.label.contains("SF4")),
+        "RW-3: 3-Cys [4Fe-4S] must be recovered: {:?}",
+        rep_acon.chains[0].cofactors
+    );
+    assert_eq!(
+        rep_acon.chains[0]
+            .surface_audit
+            .as_ref()
+            .expect("surface")
+            .metal_coordinated_cysteines_count,
+        3,
+        "RW-3: all 3 coordinating Cys must be masked"
+    );
+    assert!(check_report_coherence(&rep_acon).is_empty());
+}
+
+fn make_lig_contact(
+    code: CofactorCode,
+    donors: (u8, u8, u8),
+    min_dist_tenth_a: u8,
+    flags: u16,
+    contact_positions: Vec<u16>,
+) -> P3dLigandContactInput {
+    P3dLigandContactInput {
+        code,
+        chemistry: RawLigandChemistryDesc {
+            donor_atom_count: donors.0,
+            cys_donors: donors.1,
+            his_asp_glu_donors: donors.2,
+            min_dist_tenth_a,
+            flags,
+            reserved: 0,
+        },
+        contact_positions,
+    }
+}
+
+/// `RW-7`: CAH2 separate `ZN`/`B22` spans & ABL1 1-donor crystal-salt `ZN` rejection.
+#[test]
+fn canary_rw7_pv3dcof2_cah2_separate_spans_and_abl1_crystal_salt() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut cah2_60 = *b"SHHWGYGKHNGPEHWHKDFPIAKGERQSPVDIDTHTAKYDPSLKPLSVSYDQATSLRILN";
+    for idx in [20usize, 24, 30] {
+        cah2_60[idx] = b'H';
+    }
+    let cah2_60_s = std::str::from_utf8(&cah2_60).expect("ascii");
+    let (b22, zn_code) = (
+        CofactorCode::from_ascii_const(b"B22"),
+        CofactorCode::from_ascii_const(b"ZN"),
+    );
+    let cah2_p3d = make_lig_p3d_chain(
+        "2FOU_A",
+        "CAH2_60",
+        cah2_60_s,
+        &[
+            (4, [0.5, 0.0, 0.0]),
+            (20, [0.0, 0.0, 0.0]),
+            (22, [1.5, 0.5, 0.0]),
+            (24, [2.5, 0.0, 0.0]),
+            (30, [1.2, 2.2, 0.0]),
+            (32, [2.0, 1.5, 0.0]),
+        ],
+        vec![b22, zn_code],
+        vec![4, 20, 22, 24, 30, 32],
+    );
+    let cah2_ligs = vec![
+        make_lig_contact(b22, (4, 0, 1), 25, 0, vec![4, 22, 32]),
+        make_lig_contact(
+            zn_code,
+            (3, 0, 3),
+            21,
+            LIGAND_FLAG_COORD_VALENCE_VERIFIED,
+            vec![20, 24, 30],
+        ),
+    ];
+    let abl1_seq = "GVEGQTYEVQKLGGGQYGEVYEGVWKKYSLTVAVKTLKEDTMEVEEFLKEAAVMKEIKHP";
+    let abl1_p3d = make_lig_p3d_chain("2HYY_A", "ABL1_60", abl1_seq, &[], vec![zn_code], vec![15]);
+    let abl1_ligs = vec![make_lig_contact(zn_code, (1, 0, 1), 22, 0, vec![15])];
+
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID Cah2Fam\nCAH2_60 {cah2_60_s}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID Abl1Fam\nABL1_60 {abl1_seq}\n//\n"
+    );
+    let svc = build_service_with_ligands(
+        tmp.path(),
+        &sto,
+        vec![(cah2_p3d, cah2_ligs), (abl1_p3d, abl1_ligs)],
+    );
+
+    let rep_cah2 = svc
+        .audit_construct(&ConstructAuditQuery::new(&format!(">CAH2\n{cah2_60_s}\n")))
+        .expect("cah2 pv3dcof2");
+    let zn = rep_cah2.chains[0]
+        .cofactors
+        .iter()
+        .find(|c| c.label.contains("Zn") || c.label.contains("ZN"))
+        .expect("CAH2 ZN cofactor");
+    assert_eq!(
+        zn.binding_span,
+        ConstructSpan1::from_raw_1based(21, 31),
+        "RW-7: CAH2 ZN binding_span must stay 21..=31 isolated from B22"
+    );
+    assert!(check_report_coherence(&rep_cah2).is_empty());
+
+    let rep_abl1 = svc
+        .audit_construct(&ConstructAuditQuery::new(&format!(">ABL1\n{abl1_seq}\n")))
+        .expect("abl1 salt");
+    assert!(
+        !rep_abl1.chains[0]
+            .cofactors
+            .iter()
+            .any(|c| c.label.contains("Zn") || c.label.contains("ZN")),
+        "RW-7: 1-donor crystal-salt ZN on ABL1 must be rejected: {:?}",
+        rep_abl1.chains[0].cofactors
+    );
+    assert!(check_report_coherence(&rep_abl1).is_empty());
+}
+
+/// `RW-4` (`P0DTC2` Spike palmitoylated C-tail `<= 60 aa` `K+R` 22 N-glyc),
+/// `RW-6` (P53 single-pass `resolved_3d_mask` crop), and
+/// `RW-11` (`ORPHAN_UNVERIFIED_NOVEL_FOLD`).
+#[test]
+fn canary_rw4_rw6_rw11_spike_ctail_p53_crop_and_orphan_novel_fold() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // RW-4: Secreted Type-I C-term TM spike-like ectodomain with 22 N-glyc motifs + palmitoylated <=60aa C-tail
+    let mut ecto = String::from(SIGNAL_PEPTIDE_20);
+    for i in 0..22 {
+        ecto.push_str(if i % 2 == 0 {
+            "NETVKLSDAGPQR"
+        } else {
+            "NGSVTLDEKGPQA"
+        });
+    }
+    let tm_helix = "WYIWLGFIAGLIAIVMVTIML";
+    let palmitoyl_ctail = "CCMTSCCSCLKGCCSCGSCCKFDEDDSEPVLKGVKLHYT"; // 39 aa <= 60 aa, Cys/K+R rich
+    let spike_like = format!("{ecto}{tm_helix}{palmitoyl_ctail}");
+
+    // RW-6: P53-like disordered N/C tails (pLDDT 32) flanking compact folded core (pLDDT 88)
+    let idr_n = "MEEPQSDPSVEPPLSQETFSDLWKLLPENNVLSPLPSQAMDDLMLSPDDIEQWFTEDPGP"; // 60 aa
+    let idr_c = "KLMFKTEGPDSDGEYFTLQIRGRERFEMFRELNEALELKDAQAGKEPGGSRAHSSHLKSK"; // 60 aa
+    let p53_like = format!("{idr_n}{PARTNER_GLOB_140}{idr_c}");
+    let p53_res = parse_res(&p53_like);
+    let p53_atoms = synthesize_compact_globular_backbone(&p53_res);
+    let mut p53_frame =
+        AnchoredTorsionFrame::from_cartesian(&p53_res, &p53_atoms, None).expect("p53 frame");
+    p53_frame.quality_q = (0..p53_res.len())
+        .map(|i| if (60..200).contains(&i) { 88 } else { 32 })
+        .collect();
+    let p53_afdb = P3dChainInput {
+        accession: "AF-P04637-F1".to_owned(),
+        secondary_accession: Some("P04637".to_owned()),
+        description: "P53 AFDB".to_owned(),
+        tax_id: TaxId::new(9606),
+        residues: p53_res,
+        span: CanonicalSpan0::from_raw(0, 260).expect("span"),
+        resolution: None,
+        source: StructureSource::AfdbSwissProt,
+        col0_quality_q: 88,
+        col1_worst_quality_q: 32,
+        states_3di: extract_3di_sequence(&p53_atoms),
+        state0_frame: p53_frame,
+        variants: Vec::new(),
+        bound_cofactors: Vec::new(),
+        cofactor_contact_positions: Vec::new(),
+    };
+
+    let sto = build_deep_stockholm_cluster("P53_FAM", "P04637", &p53_like, &[100, 101]);
+    let svc = build_service(tmp.path(), &sto, vec![p53_afdb]);
+
+    // 1. RW-4: Spike-like Type-I C-term TM secreted audit retains lumenal N-glycs & passes coherence
+    let spike_fa = format!(">P0DTC2_LIKE\n{spike_like}\n");
+    let mut q_spike = ConstructAuditQuery::new(&spike_fa);
+    q_spike.intent = ConstructCompartmentIntent::Secreted;
+    let rep_spike = svc.audit_construct(&q_spike).expect("spike");
+    assert!(
+        rep_spike.chains[0].putative_nglyc_positions.len() >= 18,
+        "RW-4: secreted spike-like ectodomain must keep lumenal N-glyc sites (got {})",
+        rep_spike.chains[0].putative_nglyc_positions.len()
+    );
+    assert!(check_report_coherence(&rep_spike).is_empty());
+
+    // 2. RW-6: P53 single-pass crop trims disordered tails & keeps folded core intact
+    let rep_p53 = svc
+        .audit_construct(&ConstructAuditQuery::new(&format!(">P53\n{p53_like}\n")))
+        .expect("p53");
+    let crop = rep_p53.chains[0]
+        .soluble_core_crop
+        .as_ref()
+        .expect("p53 crop");
+    assert!(crop.crop_applied, "RW-6: P53 disordered tails must crop");
+    let span = crop.recommended_span.expect("crop span");
+    assert!(span.start_1based() >= 50 && span.end_1based() <= 215);
+    assert!(check_report_coherence(&rep_p53).is_empty());
+
+    // 3. RW-11: Long orphan emits ORPHAN_UNVERIFIED_NOVEL_FOLD, short peptide does not
+    let rep_orphan = svc
+        .audit_construct(&ConstructAuditQuery::new(&format!(
+            ">ORPHAN_CAH2\n{CAH2_WT_259}\n"
+        )))
+        .expect("orphan");
+    assert!(
+        rep_orphan.has_issue_code(AuditDiagnosticCode::OrphanUnverifiedNovelFold),
+        "RW-11: long orphan must emit ORPHAN_UNVERIFIED_NOVEL_FOLD"
+    );
+    let rep_short = svc
+        .audit_construct(&ConstructAuditQuery::new(">SHORT7\nMDYKDDD\n"))
+        .expect("short");
+    assert!(
+        !rep_short.has_issue_code(AuditDiagnosticCode::OrphanUnverifiedNovelFold),
+        "RW-11: short peptide must not emit ORPHAN_UNVERIFIED_NOVEL_FOLD"
+    );
+}
+
+/// `RW-5a/b` (SpCas9-length zero direct repeats + joint cloning primers `|ΔTm| <= 2.5 °C`)
+/// and `RW-14` (`Summary` DNA compaction).
+#[test]
+fn canary_rw5_rw14_spcas9_repeats_primers_and_summary_dna_compaction() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sto = build_deep_stockholm_cluster("CAH2_FAM", "P00918", CAH2_WT_259, &[89, 90, 91, 93]);
+    let svc = build_service(
+        tmp.path(),
+        &sto,
+        vec![make_experimental_p3d_chain(
+            "2FOU_A",
+            Some("P00918"),
+            CAH2_WT_259,
+            1.8,
+        )],
+    );
+
+    let mut cas9_like = String::with_capacity(600);
+    let aa = b"ACDEFGHIKLMNPQRSTVWY";
+    let mut x = 0x9E37_79B9_7F4A_7C15_u64;
+    cas9_like.push('M');
+    for _ in 1..600 {
+        x = x
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        cas9_like.push(char::from(aa[usize::try_from((x >> 33) % 20).expect("20")]));
+    }
+    let cas9_fa = format!(">SpCas9_like\n{cas9_like}\n");
+    let mut q_dna = ConstructAuditQuery::new(&cas9_fa)
+        .with_host(ExpressionHost::EColi)
+        .with_emit_dna(true);
+    q_dna.detail = AuditDetailLevel::Standard;
+    let rep_dna = svc.audit_construct(&q_dna).expect("rw5 dna");
+    let opt = rep_dna.dna.as_ref().expect("dna").chains[0]
+        .optimization
+        .as_ref()
+        .expect("opt");
+    assert_eq!(
+        opt.after_qc.direct_repeat_hits, 0,
+        "RW-5a: optimized non-repetitive CDS must have 0 direct repeat hits"
+    );
+    let fwd = opt.forward_primer.as_ref().expect("fwd primer");
+    let rev = opt.reverse_primer.as_ref().expect("rev primer");
+    assert!(
+        (fwd.tm_c - rev.tm_c).abs() <= 2.51,
+        "RW-5b: joint cloning primers must satisfy |ΔTm| <= 2.5 °C (fwd={}, rev={})",
+        fwd.tm_c,
+        rev.tm_c
+    );
+
+    let mut q_sum = ConstructAuditQuery::new(&cas9_fa).with_emit_dna(true);
+    q_sum.detail = AuditDetailLevel::Summary;
+    q_sum.dna_input_mode = DnaInputMode::Off;
+    q_sum.emit_dna = DnaEmitMode::from_bool(true);
+    let rep_sum = svc.audit_construct(&q_sum).expect("rw14 summary");
+    let sum_opt = rep_sum.dna.as_ref().expect("sum dna").chains[0]
+        .optimization
+        .as_ref()
+        .expect("sum opt");
+    assert!(sum_opt.dna_spilled && sum_opt.optimized_dna.is_none() && sum_opt.edits.is_empty());
+    assert_eq!(sum_opt.after_qc, opt.after_qc);
+    assert!(check_report_coherence(&rep_sum).is_empty());
+}
+
+/// `RW-8` (explicit `--parent` hint suppression) and `SYN-1`/`SYN-2`/`SYN-3` (`BATCH06`)/`SYN-6`
+/// ingress & warning escalation canaries.
+#[test]
+fn canary_rw8_syn1_syn2_syn3_syn6_ingress_batch06_and_parent_warnings() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sto = build_deep_stockholm_cluster("CAH2_FAM", "P00918", CAH2_WT_259, &[89, 90, 91, 93]);
+    let svc = build_service(
+        tmp.path(),
+        &sto,
+        vec![make_experimental_p3d_chain(
+            "2FOU_A",
+            Some("P00918"),
+            CAH2_WT_259,
+            1.8,
+        )],
+    );
+
+    // 1. SYN-1: UTF-8 BOM FASTA matches plain FASTA identically
+    let plain_fa = format!(">CAH2\n{CAH2_WT_259}\n");
+    let bom_fa = format!("\u{feff}>CAH2\n{CAH2_WT_259}\n");
+    let rep_plain = svc
+        .audit_construct(&ConstructAuditQuery::new(&plain_fa))
+        .expect("plain");
+    let rep_bom = svc
+        .audit_construct(&ConstructAuditQuery::new(&bom_fa))
+        .expect("bom");
+    assert_eq!(rep_bom.chains[0].header, rep_plain.chains[0].header);
+    assert_eq!(rep_bom.chains[0].seq_len, rep_plain.chains[0].seq_len);
+    assert_eq!(rep_bom.status, rep_plain.status);
+    assert_eq!(rep_bom.issues, rep_plain.issues);
+
+    // 2. SYN-2: 3-letter IUPAC fails closed with INVALID_SEQUENCE_INPUT Error
+    let p_three = parse_audit_chains_tolerant("Met-Ser-His-His-Trp-Gly-Tyr-Gly");
+    assert!(p_three.chains.is_empty());
+    assert!(p_three.issues.iter().any(|i| {
+        i.code == AuditDiagnosticCode::InvalidSequenceInput
+            && i.severity == AuditIssueSeverity::Error
+    }));
+
+    // 3. SYN-3 (`BATCH06`): mixed 6-entry batch ranks valid entries first, outliers last
+    let cah2_mut = mutate_ascii(CAH2_WT_259, &[(90, b'R')]);
+    let batch06 = format!(
+        "\u{feff}>empty\n>prose\nhello world protein\n>acc\nP00918\n>three\nMet-Ser-His-His-Trp-Gly\n>cah2_wt\n{CAH2_WT_259}\n>cah2_i91r\n{cah2_mut}\n"
+    );
+    let entries = parse_batch_fasta_constructs(&batch06).expect("batch06");
+    let mut q_b = ConstructAuditQuery::new("");
+    q_b.batch_construct_seqs = Some(&entries);
+    let rep_b = svc.audit_construct(&q_b).expect("batch06 audit");
+    let lb = rep_b.batch_leaderboard.as_ref().expect("lb");
+    assert_eq!(lb.len(), 6);
+    assert!(!lb[0].is_unaligned_outlier && !lb[1].is_unaligned_outlier);
+    assert!(lb[2..].iter().all(|r| r.is_unaligned_outlier));
+    assert!(check_report_coherence(&rep_b).is_empty());
+
+    // 4. RW-8 & SYN-6: explicit homologous `--parent` suppresses contradictory pass-parent hint;
+    //    explicit unrelated `--parent` and tag-only `--dms-window` escalate to Warning.
+    let hom_p_fa = format!(">CAH2_I91R\n{cah2_mut}\n");
+    let mut q_hom_p = ConstructAuditQuery::new(&hom_p_fa);
+    q_hom_p.parent = Some(&plain_fa);
+    let rep_hom_p = svc.audit_construct(&q_hom_p).expect("rw8 parent");
+    assert!(
+        !rep_hom_p.issues.iter().any(|i| i
+            .remediation
+            .as_deref()
+            .is_some_and(|r| r.contains("--parent"))),
+        "RW-8: explicit --parent must suppress contradictory 'pass --parent' hint"
+    );
+    assert!(check_report_coherence(&rep_hom_p).is_empty());
+
+    let mut q_unrel_p = ConstructAuditQuery::new(&plain_fa);
+    let unrel_p = format!(">PARTNER\n{PARTNER_GLOB_140}\n");
+    q_unrel_p.parent = Some(&unrel_p);
+    let rep_unrel_p = svc.audit_construct(&q_unrel_p).expect("syn6 unrel parent");
+    assert_eq!(rep_unrel_p.status, ConstructPreFlightStatus::Warning);
+    assert!(rep_unrel_p.issues.iter().any(|i| {
+        i.code == AuditDiagnosticCode::EpistasisFitnessSkipped
+            && i.severity == AuditIssueSeverity::Warning
+    }));
+
+    let tag_dms_fa = format!(">TAGGED\n{HIS6_TEV_PREFIX}{CAH2_WT_259}\n");
+    let mut q_tag_dms = ConstructAuditQuery::new(&tag_dms_fa);
+    q_tag_dms.dms_span = ConstructSpan1::from_raw_1based(1, 20);
+    let rep_tag_dms = svc.audit_construct(&q_tag_dms).expect("syn6 tag dms");
+    assert!(rep_tag_dms.issues.iter().any(|i| {
+        i.code == AuditDiagnosticCode::DmsWindowUnaligned
+            && i.severity == AuditIssueSeverity::Warning
+    }));
+    assert!(check_report_coherence(&rep_tag_dms).is_empty());
 }
