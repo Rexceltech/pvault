@@ -28,6 +28,7 @@ mod rm145_mpnn_wave2;
 mod surface_and_rescue_tests;
 mod tag_frame_ssot;
 mod w1b_ingress_bom_3letter_batch;
+mod w2b_retirements_and_policy_hygiene;
 mod wave0_adts;
 mod wave1a_hygiene_and_batch;
 mod wave1b_pdom_novelty_and_hygiene;
@@ -95,8 +96,8 @@ fn category_for_code(code: crate::AuditDiagnosticCode) -> ConstructDiagnosticCat
         | C::FeSClusterO2LabileWarn
         | C::SecretedNGlycosylation
         | C::SecretedNglycPass
-        | C::SecretedNglycSkipped
-        | C::SecretedNglycStericallyFiltered => ConstructDiagnosticCategory::ChemicalLiability,
+        | C::SecretedNglycSkipped => ConstructDiagnosticCategory::ChemicalLiability,
+        C::OrphanUnverifiedNovelFold => ConstructDiagnosticCategory::StructuralNovelty,
         C::Cysteine1dCountPass
         | C::CysteineRedoxRisk
         | C::DisulfideInCytosolic

@@ -1732,11 +1732,7 @@ fn check_ecoli_secreted_nglyc_and_mammalian_leaks(
     ] {
         if report.intent != pvault_core::biophysics::ConstructCompartmentIntent::Cytosolic {
             for diag in issues {
-                if matches!(
-                    diag.code,
-                    AuditDiagnosticCode::SecretedNGlycosylation
-                        | AuditDiagnosticCode::SecretedNglycStericallyFiltered
-                ) {
+                if diag.code == AuditDiagnosticCode::SecretedNGlycosylation {
                     out.push(CoherenceViolation::new(
                         CoherenceViolationKind::EcoliSecretedEukaryoticNglyc,
                         diag.chain_id,
@@ -2942,8 +2938,8 @@ fn reconstruct_wt_residues_from_variant(
 }
 
 /// Rule 32 (`COH-HINGE-CYS-SCRUB-1`, `INV-HINGE-CYS-SCRUB-EXCLUSION-3`): `cys_scrubbed` variants
-/// must never mutate a native `IgG` core-hinge `C-x(2)-C` cysteine protected by
-/// `EXPOSED_FREE_CYSTEINE_3D` remediation.
+/// must never mutate a native `IgG` core-hinge (`C-x(2)-C` / `CPPCP`), `PF07654` Ig-constant, or
+/// low-pLDDT monomeric cysteine protected by `EXPOSED_FREE_CYSTEINE_3D` (`RW-1` / `INV-1`).
 fn check_cys_scrubbed_mutates_protected_hinge_cys(
     report: &ConstructAuditReportDto,
     out: &mut Vec<CoherenceViolation>,
@@ -2956,7 +2952,7 @@ fn check_cys_scrubbed_mutates_protected_hinge_cys(
         else {
             continue;
         };
-        let mut protected_hinge: Vec<ConstructPos1> = Vec::new();
+        let mut protected_positions: Vec<ConstructPos1> = Vec::new();
         let mut has_hinge_protection_issue = false;
         for issue in &report.issues {
             if issue.chain_id != Some(chain.chain_id)
@@ -2965,33 +2961,71 @@ fn check_cys_scrubbed_mutates_protected_hinge_cys(
                 continue;
             }
             let rem = issue.remediation.as_deref().unwrap_or("");
-            if contains_ascii_ci(rem, "hinge")
-                && (contains_ascii_ci(rem, "rather than mutating")
-                    || contains_ascii_ci(rem, "do not mutate"))
-            {
+            let has_no_mutate = contains_ascii_ci(rem, "rather than mutating")
+                || contains_ascii_ci(rem, "do not mutate");
+            if has_no_mutate && contains_ascii_ci(rem, "hinge") {
                 has_hinge_protection_issue = true;
-                protected_hinge.extend(parse_cys_positions_in_brackets_after(
-                    &issue.message,
-                    "hinge",
-                ));
-                protected_hinge.extend(parse_cys_positions_in_brackets_after(rem, "hinge"));
+            }
+            let is_protected_rem = has_no_mutate
+                && (contains_ascii_ci(rem, "hinge")
+                    || contains_ascii_ci(rem, "ig-constant")
+                    || contains_ascii_ci(rem, "low-plddt")
+                    || contains_ascii_ci(rem, "protected monomeric"));
+            if is_protected_rem {
+                for anchor in ["hinge", "ig-constant", "low-plddt", "monomeric"] {
+                    protected_positions.extend(parse_cys_positions_in_brackets_after(
+                        &issue.message,
+                        anchor,
+                    ));
+                    protected_positions.extend(parse_cys_positions_in_brackets_after(rem, anchor));
+                }
             }
         }
+        let ig_c1_spans: Vec<pvault_core::types::ConstructSpan1> = chain
+            .domains
+            .iter()
+            .filter(|d| crate::chain_eval::is_ig_c1_set_domain_label(&d.label))
+            .map(|d| d.span)
+            .collect();
+        let pos_is_secreted_monomeric = |pos: ConstructPos1| -> bool {
+            if report.intent != pvault_core::biophysics::ConstructCompartmentIntent::Secreted {
+                return false;
+            }
+            let Some(s) = chain.surface_audit.as_ref() else {
+                return false;
+            };
+            if report.chains.len() == 1 {
+                return true;
+            }
+            if !s.projected_domains.is_empty() {
+                return s
+                    .projected_domains
+                    .iter()
+                    .find(|seg| seg.query_span.contains(pos))
+                    .is_none_or(|seg| {
+                        seg.template_source.is_none_or(|src| !src.is_experimental())
+                    });
+            }
+            s.template_source.is_none_or(|src| !src.is_experimental())
+        };
         let wt_full = (cys_var.crop_span.start_1based() == 1)
             .then(|| reconstruct_wt_residues_from_variant(cys_var))
             .flatten();
         for m in &cys_var.mutations_applied {
-            let matches_listed_hinge = protected_hinge.contains(&m.expressed_pos);
-            let matches_seq_hinge = has_hinge_protection_issue
+            let matches_listed = protected_positions.contains(&m.expressed_pos);
+            let is_monomeric_pos = pos_is_secreted_monomeric(m.expressed_pos);
+            let matches_ig_hinge = (has_hinge_protection_issue || is_monomeric_pos)
                 && wt_full.as_deref().is_some_and(|wt| {
-                    crate::linkers_orthologs::is_igg_core_hinge_cys(wt, m.expressed_pos)
+                    crate::chain_eval::is_cppcp_or_igg_hinge_cys(wt, m.expressed_pos)
                 });
-            if matches_listed_hinge || matches_seq_hinge {
+            let matches_ig_constant = is_monomeric_pos
+                && crate::chain_eval::is_in_ig_constant_or_tail(&ig_c1_spans, m.expressed_pos);
+            if matches_listed || matches_ig_hinge || matches_ig_constant {
                 out.push(CoherenceViolation::new(
                     CoherenceViolationKind::CysScrubbedMutatesProtectedHingeCys,
                     Some(chain.chain_id),
                     format!(
-                        "Chain #{} cys_scrubbed variant mutates protected native IgG hinge cysteine {}{}{}",
+                        "Chain #{} cys_scrubbed variant mutates protected secreted monomeric/Ig cysteine {}{}{}",
                         chain.chain_id,
                         m.wt.to_char(),
                         m.expressed_pos,

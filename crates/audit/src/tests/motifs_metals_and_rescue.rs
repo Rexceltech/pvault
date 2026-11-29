@@ -244,7 +244,7 @@ fn wave3_contextual_motifs_sea_ploop_nglyc_and_deamidation_warn_code() {
         flz1_diags_sec
             .iter()
             .any(|d| d.code.as_str() == "SECRETED_N_GLYCOSYLATION"
-                && d.severity == ConstructDiagnosticSeverity::Warning)
+                && d.severity == ConstructDiagnosticSeverity::Info)
     );
 }
 
@@ -539,10 +539,11 @@ fn wave5_compartment_proteases_1d_hx3h_pruning_and_radical_sam_fes() {
         None,
     );
     assert!(
-        !m_cyto.liability_motifs.iter().any(|s| {
-            s.display.contains("furin_dibasic") || s.display.contains("sea_autoproteolysis")
-        }),
-        "Cytosolic enzyme must suppress furin and bare 3-mer GTS SEA false positives: {:?}",
+        !m_cyto
+            .liability_motifs
+            .iter()
+            .any(|s| s.display.contains("sea_autoproteolysis")),
+        "Cytosolic enzyme must suppress bare 3-mer GTS SEA false positives: {:?}",
         m_cyto.liability_motifs
     );
     assert!(
@@ -1613,11 +1614,11 @@ fn test_wave_a1_furin_secreted_only_and_selenocysteine() {
     q_sec.intent = ConstructCompartmentIntent::Secreted;
     let rep_sec = svc.audit_construct(&q_sec).expect("audit furin secreted");
     assert!(
-        rep_sec.all_diagnostics().iter().any(|d| {
-            d.code.as_str() == "ENDOGENOUS_PROTEASE_CLEAVAGE_SITE"
-                && d.severity == ConstructDiagnosticSeverity::Warning
-        }),
-        "Furin R-x-[RK]-R-{{P}} must warn under Secreted intent: {:?}",
+        !rep_sec
+            .all_diagnostics()
+            .iter()
+            .any(|d| d.code.as_str() == "ENDOGENOUS_PROTEASE_CLEAVAGE_SITE"),
+        "Retired @furin_dibasic must never emit ENDOGENOUS_PROTEASE_CLEAVAGE_SITE under Secreted intent: {:?}",
         rep_sec.all_diagnostics()
     );
     let mut q_pro = ConstructAuditQuery::new(furin_pro);

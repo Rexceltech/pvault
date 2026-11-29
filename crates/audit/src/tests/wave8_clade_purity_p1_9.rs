@@ -925,10 +925,11 @@ fn commit11_p1_9_deep_same_clade_heteromer_preserves_paired_species() {
 
     let reader_same = build_vault_reader(tmp.path(), "same_clade_6", &sto_same, Some(pvtax));
     let svc_same = VaultService::new(reader_same);
+    let same_fasta = format!(">A\n{chain_a_liable}\n>B\n{SEQ_C_CHORDATA}\n");
+    let mut q_same = ConstructAuditQuery::new(&same_fasta);
+    q_same.include_rescue = true;
     let rep_same = svc_same
-        .audit_construct(&ConstructAuditQuery::new(&format!(
-            ">A\n{chain_a_liable}\n>B\n{SEQ_C_CHORDATA}\n"
-        )))
+        .audit_construct(&q_same)
         .expect("audit same clade 6");
     assert_eq!(
         rep_same.paired_species_count, 6,

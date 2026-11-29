@@ -364,23 +364,23 @@ fn rule3_pross_pass_on_membrane_omp_covers_pass_info_and_active_mutations() {
 }
 
 #[test]
-fn rule4_uncaught_internal_tag_protease_ignores_unrelated_endogenous_furin() {
+fn rule4_uncaught_internal_tag_protease_ignores_unrelated_endogenous_sea() {
     let mut chain = minimal_chain(1);
     chain.cleavage_profile.as_mut().expect("cp").protease_site = Some("TEV (ENLYFQ↓X)".to_owned());
     chain.liability_motifs = vec![
         "@tev_protease (TEV Protease Cleavage Site [62..=68])".to_owned(),
-        "@furin_dibasic (Furin Dibasic Cleavage Site [88..=91])".to_owned(),
+        "@sea_autoproteolysis (SEA-Domain Autoproteolysis [88..=92])".to_owned(),
     ];
     let mut rep = single_chain_report(chain);
     push_chain_pass(&mut rep, 1, AuditDiagnosticCode::CleavableTagDetected);
-    // Unrelated Furin endogenous protease warning must NOT mask uncaught internal TEV site!
+    // Unrelated SEA endogenous autoproteolysis warning must NOT mask uncaught internal TEV site!
     rep.issues.push(AuditIssueDto::for_chain(
         1,
         AuditIssueSeverity::Warning,
         ConstructDiagnosticCategory::CleavageAndTermini,
-        Some(span(88, 91)),
+        Some(span(88, 92)),
         AuditDiagnosticCode::EndogenousProteaseCleavageSite,
-        "1 internal protease/autoproteolytic processing motif(s) detected: @furin_dibasic (Furin Dibasic [88..=91])."
+        "1 internal autoproteolytic processing motif(s) detected: @sea_autoproteolysis (SEA-Domain Autoproteolysis [88..=92])."
             .to_owned(),
     ));
     let v = check_report_coherence(&rep);

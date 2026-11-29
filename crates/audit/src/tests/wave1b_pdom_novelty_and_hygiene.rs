@@ -601,7 +601,10 @@ fn wave1b_req2_end_to_end_ig_veto_preserves_fabi_orthologs() -> anyhow::Result<(
     let svc = VaultService::new(Arc::new(VaultReader::open(LocalMmapStorage::open(
         &v_path,
     )?)?));
-    let rep_vh = svc.audit_construct(&ConstructAuditQuery::new(&format!(">VH\n{vh_wt_str}")))?;
+    let vh_fasta = format!(">VH\n{vh_wt_str}");
+    let mut q_vh = ConstructAuditQuery::new(&vh_fasta);
+    q_vh.include_rescue = true;
+    let rep_vh = svc.audit_construct(&q_vh)?;
     assert!(
         rep_vh.chains[0].backup_orthologs.is_empty(),
         "IMGT V-domain triad must veto backup ortholog collection on VH: {:?}",
@@ -615,9 +618,10 @@ fn wave1b_req2_end_to_end_ig_veto_preserves_fabi_orthologs() -> anyhow::Result<(
         "SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE must be suppressed on VH"
     );
 
-    let rep_fabi = svc.audit_construct(&ConstructAuditQuery::new(&format!(
-        ">FabI_enzyme\n{fabi_wt}"
-    )))?;
+    let fabi_fasta = format!(">FabI_enzyme\n{fabi_wt}");
+    let mut q_fabi = ConstructAuditQuery::new(&fabi_fasta);
+    q_fabi.include_rescue = true;
+    let rep_fabi = svc.audit_construct(&q_fabi)?;
     assert!(
         !rep_fabi.chains[0].backup_orthologs.is_empty(),
         "Non-Ig FabI enzyme must preserve backup ortholog rescue"

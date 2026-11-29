@@ -455,7 +455,7 @@ fn canary_req2_non_fc_warning_and_ecoli_skip() {
         .iter()
         .find(|i| i.code == AuditDiagnosticCode::SecretedNGlycosylation)
         .expect("non-Fc sequon must emit SECRETED_N_GLYCOSYLATION");
-    assert_eq!(non_fc_nglyc.severity, AuditIssueSeverity::Warning);
+    assert_eq!(non_fc_nglyc.severity, AuditIssueSeverity::Info);
 
     let rep_ecoli = svc
         .audit_construct(&make_query(

@@ -1125,11 +1125,13 @@ fn wave4b_4_hba_hbb_typed_narrow_window_cross_reference() {
 
 #[test]
 fn wave4b_5_sumo_ulp1_retired_seg_gate_homopolymers_and_poly_gln_rebased_warning() {
-    // 1. @sumo_ulp1_gg is retired (CURATED_MOTIFS.len() == 90) and internal [LV]-x-G-G never fires.
-    assert_eq!(CURATED_MOTIFS.len(), 90);
+    // 1. @sumo_ulp1_gg and @furin_dibasic are retired (CURATED_MOTIFS.len() == 89).
+    assert_eq!(CURATED_MOTIFS.len(), 89);
     assert!(
-        !CURATED_MOTIFS.iter().any(|m| m.id == "sumo_ulp1_gg"),
-        "sumo_ulp1_gg must be retired from CURATED_MOTIFS"
+        !CURATED_MOTIFS
+            .iter()
+            .any(|m| m.id == "sumo_ulp1_gg" || m.id == "furin_dibasic"),
+        "sumo_ulp1_gg and furin_dibasic must be retired from CURATED_MOTIFS"
     );
     let ins_res = parse_res(INS_HUMAN_SEQ);
     let ins_motifs = scan_sequence_motifs(PolypeptideSlice::full_length(&ins_res), None, false);

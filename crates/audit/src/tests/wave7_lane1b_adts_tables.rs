@@ -715,7 +715,7 @@ fn lane1b_req6_omp_text_and_mkflvllfnq_low_charge_routing() {
     );
     assert!(!no_tm.message.contains("are not detected"));
 
-    // Short hydrophobic peptide MKFLVLLFNQ (pI ~8.75, Z ~+0.55) -> Warning LOW_NET_CHARGE_PH74
+    // Short hydrophobic peptide MKFLVLLFNQ (pI ~8.75, Z ~+0.55) -> Info LOW_NET_CHARGE_PH74 (`INV-5`)
     let pep = parse_residues("MKFLVLLFNQ");
     let ch_pep = make_minimal_chain_dto(&pep);
     assert!(ch_pep.buf().active_pi > 7.90);
@@ -731,7 +731,7 @@ fn lane1b_req6_omp_text_and_mkflvllfnq_low_charge_routing() {
         .iter()
         .find(|d| d.code == AuditDiagnosticCode::LowNetChargePh74)
         .expect("MKFLVLLFNQ must emit LOW_NET_CHARGE_PH74");
-    assert_eq!(pep_buf.severity, ConstructDiagnosticSeverity::Warning);
+    assert_eq!(pep_buf.severity, ConstructDiagnosticSeverity::Info);
     assert!(!pep_buf.message.contains("Isoelectric precipitation zone"));
     assert!(
         !diags_pep
@@ -766,7 +766,7 @@ fn lane1b_req6_buffer_zone_verdict_symmetry_boundaries_and_multimer_reconciliati
         .iter()
         .find(|d| d.code == AuditDiagnosticCode::IsoelectricCrashPh74)
         .expect("active_pi == 7.90_f32 on non-empty curve must emit ISOELECTRIC_CRASH_PH74");
-    assert_eq!(crash_790.severity, ConstructDiagnosticSeverity::Warning);
+    assert_eq!(crash_790.severity, ConstructDiagnosticSeverity::Info);
     assert!(crash_790.message.contains("|7.40 - pI| <= 0.50"));
 
     // 2. Empty slice (active_pi == 7.0, is_empty_slice == true, in_precip == false) -> PASS
@@ -785,7 +785,7 @@ fn lane1b_req6_buffer_zone_verdict_symmetry_boundaries_and_multimer_reconciliati
             .any(|d| d.code == AuditDiagnosticCode::BufferSolubilityPh74Pass)
     );
 
-    // 3. 2dp rounding boundary (in_precip == true, pI = 6.50, Z = -1.50) -> LOW_NET_CHARGE_PH74 (never PASS)
+    // 3. 2dp rounding boundary (in_precip == true, pI = 6.50, Z = -1.50) -> Info LOW_NET_CHARGE_PH74 (never PASS)
     let mut ch_round = make_minimal_chain_dto(&soluble);
     ch_round.buffer_audit = Some(IsoelectricBufferAuditDto {
         in_precipitation_zone: true,
@@ -803,7 +803,7 @@ fn lane1b_req6_buffer_zone_verdict_symmetry_boundaries_and_multimer_reconciliati
     );
     assert!(diags_round.iter().any(|d| {
         d.code == AuditDiagnosticCode::LowNetChargePh74
-            && d.severity == ConstructDiagnosticSeverity::Warning
+            && d.severity == ConstructDiagnosticSeverity::Info
     }));
     assert!(
         !diags_round

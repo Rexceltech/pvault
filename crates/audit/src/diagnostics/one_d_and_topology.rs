@@ -295,10 +295,6 @@ fn append_endogenous_protease_liability_diagnostics(
         .iter()
         .filter(|m| m.is_actionable_endogenous_protease())
         .collect();
-    let folded_or_buried_hits: Vec<&StructuredLiabilityMotif> = liability_motifs
-        .iter()
-        .filter(|m| m.is_folded_or_buried_furin())
-        .collect();
     if !actionable_hits.is_empty() {
         let first_span = actionable_hits.iter().find_map(|m| m.span);
         let summary = actionable_hits
@@ -314,35 +310,12 @@ fn append_endogenous_protease_liability_diagnostics(
                 first_span,
                 AuditDiagnosticCode::EndogenousProteaseCleavageSite,
                 format!(
-                    "{} internal protease/autoproteolytic processing motif(s) detected: {summary}.",
+                    "{} internal autoproteolytic processing motif(s) detected: {summary}.",
                     actionable_hits.len()
                 ),
             )
             .with_remediation(
-                "Verify whether internal proprotein cleavage (e.g., Furin R-X-[KR]-R or SEA-domain Gly|Ser autoproteolysis) is desired or mutate the cleavage motif for single-chain integrity.",
-            ),
-        );
-    } else if !folded_or_buried_hits.is_empty() {
-        let first_span = folded_or_buried_hits.iter().find_map(|m| m.span);
-        let summary = folded_or_buried_hits
-            .iter()
-            .map(|m| m.display.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        out.push(
-            ConstructDiagnosticItemDto::for_chain(
-                chain,
-                ConstructDiagnosticSeverity::Info,
-                ConstructDiagnosticCategory::CleavageAndTermini,
-                first_span,
-                AuditDiagnosticCode::EndogenousProteaseCleavageSite,
-                format!(
-                    "{} dibasic Furin motif(s) detected inside a folded Ig/Fab domain or buried 3D core (low proteolytic accessibility): {summary}.",
-                    folded_or_buried_hits.len()
-                ),
-            )
-            .with_remediation(
-                "No mutation required if the native folded Ig/Fab or buried 3D domain remains intact; monitor intact-mass LC-MS only if clipping is observed in secretory expression.",
+                "Verify whether internal SEA-domain Gly|Ser autoproteolysis is desired or mutate the cleavage motif for single-chain integrity.",
             ),
         );
     }
@@ -2113,24 +2086,49 @@ fn format_buffer_escape_remediation(
 
 const MULTIMER_PI_MONOMER_NOTE_SEP: &str = " Monomer note: ";
 
+/// Reflection-symmetric extreme pH 7.40 isoelectric crash threshold (`INV-5`):
+/// `|pI - 7.40| <= 0.30` (with `+1e-5` tolerance so IEEE-754 `7.10_f32` and `7.70_f32` classify
+/// identically) AND `|Z(pH 7.40)| < 1.0`. Non-finite `(active_pi, net_charge_ph74)` fails closed.
+#[inline]
+fn is_extreme_ph74_isoelectric_crash(
+    buf: &pvault_core::biophysics::IsoelectricBufferAuditDto,
+) -> bool {
+    if !buf.active_pi.is_finite() || !buf.net_charge_ph74.is_finite() {
+        return true;
+    }
+    (f64::from(buf.active_pi) - 7.40_f64).abs() <= 0.30_f64 + 1e-5
+        && f64::from(buf.net_charge_ph74.abs()) < 1.0_f64
+}
+
+fn format_ph74_buffer_remediation(
+    buf: &pvault_core::biophysics::IsoelectricBufferAuditDto,
+    stoichiometry: ComplexStoichiometryKind,
+    complex_directive: Option<ComplexBufferDirective>,
+) -> String {
+    let esc = format_buffer_escape_remediation(buf);
+    if stoichiometry.is_multimer() {
+        let directive = complex_directive.unwrap_or(ComplexBufferDirective::NoJointSafeWindow);
+        format!(
+            "{}{MULTIMER_PI_MONOMER_NOTE_SEP}{esc}",
+            directive.format_inline_supersede_clause()
+        )
+    } else {
+        esc
+    }
+}
+
 fn resolve_isoelectric_crash_severity_and_remediation(
     buf: &pvault_core::biophysics::IsoelectricBufferAuditDto,
     stoichiometry: ComplexStoichiometryKind,
     complex_directive: Option<ComplexBufferDirective>,
 ) -> (ConstructDiagnosticSeverity, String) {
-    let esc = format_buffer_escape_remediation(buf);
-    if stoichiometry.is_multimer() {
-        let directive = complex_directive.unwrap_or(ComplexBufferDirective::NoJointSafeWindow);
-        (
-            ConstructDiagnosticSeverity::Info,
-            format!(
-                "{}{MULTIMER_PI_MONOMER_NOTE_SEP}{esc}",
-                directive.format_inline_supersede_clause()
-            ),
-        )
+    let rem = format_ph74_buffer_remediation(buf, stoichiometry, complex_directive);
+    let sev = if !stoichiometry.is_multimer() && is_extreme_ph74_isoelectric_crash(buf) {
+        ConstructDiagnosticSeverity::Warning
     } else {
-        (ConstructDiagnosticSeverity::Warning, esc)
-    }
+        ConstructDiagnosticSeverity::Info
+    };
+    (sev, rem)
 }
 
 /// Reconciles already-emitted chain-level multimer `ISOELECTRIC_CRASH_PH74` / `LOW_NET_CHARGE_PH74`
@@ -2268,20 +2266,17 @@ fn append_chain_ph74_buffer_diagnostic(
                     ),
                 );
             } else {
-                let (sev, rem) = resolve_isoelectric_crash_severity_and_remediation(
-                    buf,
-                    stoichiometry,
-                    complex_buffer_directive,
-                );
+                let rem =
+                    format_ph74_buffer_remediation(buf, stoichiometry, complex_buffer_directive);
                 out.push(
                     ConstructDiagnosticItemDto::for_chain(
                         chain,
-                        sev,
+                        ConstructDiagnosticSeverity::Info,
                         ConstructDiagnosticCategory::BufferAndIsoelectric,
                         None,
                         AuditDiagnosticCode::LowNetChargePh74,
                         format!(
-                            "Low net charge at pH 7.40: active pI = {:.2}{cys_note} clears pH 7.40 by > 0.50, but net charge Z(pH 7.40) = {:+.2} (|Z| < 1.50 low net electrostatic repulsion risks aggregation during IMAC/lysis).",
+                            "Low net charge at pH 7.40: active pI = {:.2}{cys_note} clears pH 7.40 by > 0.50, but net charge Z(pH 7.40) = {:+.2} (|Z| < 1.50 low net electrostatic repulsion; select buffer pH or salt to avoid aggregation during IMAC/lysis).",
                             buf.active_pi, buf.net_charge_ph74
                         ),
                     )
@@ -2758,34 +2753,26 @@ fn append_fc_n297_only_nglyc_diagnostic(
     );
 }
 
-fn append_standard_nglyc_diagnostic(
-    chain: &ChainViabilityDto,
-    standard_sites: &[&ClassifiedNglycSite],
-    fc_n297_sites: &[&ClassifiedNglycSite],
-    sequon_desc: &str,
-    intent_label: &str,
-    remediation: &str,
-    out: &mut Vec<ConstructDiagnosticItemDto>,
-) {
-    use pvault_core::biophysics::BayesianDecisionTier;
+struct NglycDiagnosticEmitCtx<'a> {
+    fab_var_sites: &'a [&'a ClassifiedNglycSite],
+    standard_sites: &'a [&'a ClassifiedNglycSite],
+    fc_n297_sites: &'a [&'a ClassifiedNglycSite],
+    sequon_desc: &'a str,
+    intent: ConstructCompartmentIntent,
+    remediation: &'a str,
+}
 
-    let Some(&first_site) = standard_sites.first() else {
-        return;
-    };
-    let first_span = first_site.span;
-    let has_high_posterior = standard_sites
-        .iter()
-        .any(|s| s.posterior.tier == BayesianDecisionTier::ConfidentPositive);
-    let severity = if has_high_posterior {
-        ConstructDiagnosticSeverity::Warning
-    } else {
-        ConstructDiagnosticSeverity::Info
-    };
-    let high_cnt = standard_sites
+fn format_nglyc_message_and_remediation(
+    ctx: &NglycDiagnosticEmitCtx<'_>,
+    active_sites: &[&ClassifiedNglycSite],
+    first_span: ConstructSpan1,
+    is_fab_warning: bool,
+) -> (String, String) {
+    let high_cnt = active_sites
         .iter()
         .filter(|s| s.tier == NglycOccupancyTier::HighOccupancy)
         .count();
-    let reduced_cnt = standard_sites
+    let reduced_cnt = active_sites
         .iter()
         .filter(|s| s.tier == NglycOccupancyTier::ReducedOccupancy)
         .count();
@@ -2794,7 +2781,7 @@ fn append_standard_nglyc_diagnostic(
     } else {
         String::new()
     };
-    let fc_note = if let Some(&fc) = fc_n297_sites.first() {
+    let fc_note = if let Some(&fc) = ctx.fc_n297_sites.first() {
         format!(
             " (plus conserved IgG Fc CH2 N297 at {}..={}, which stabilizes CH2 and governs FcγR/C1q effector function)",
             fc.span.start_1based(),
@@ -2803,14 +2790,81 @@ fn append_standard_nglyc_diagnostic(
     } else {
         String::new()
     };
-    let combined_rem = if fc_n297_sites.is_empty() {
-        remediation.to_owned()
+    let intent_label = match ctx.intent {
+        ConstructCompartmentIntent::Secreted => "Secreted",
+        ConstructCompartmentIntent::Membrane => "Membrane",
+        ConstructCompartmentIntent::Cytosolic => "Cytosolic",
+    };
+    let message = if is_fab_warning {
+        let extra_std_note = if ctx.standard_sites.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " plus {} non-variable-domain sequon(s)",
+                ctx.standard_sites.len()
+            )
+        };
+        format!(
+            "{} Ig Fab variable-domain {} active under {intent_label} expression intent (first Fab variable sequon at {}..={}){extra_std_note}{tier_note}{fc_note}; Fab variable-domain N-glycans can sterically occlude antigen binding or introduce charge/mass heterogeneity.",
+            ctx.fab_var_sites.len(),
+            ctx.sequon_desc,
+            first_span.start_1based(),
+            first_span.end_1based(),
+        )
     } else {
         format!(
-            "{remediation} Retain the conserved IgG Fc CH2 N297 site for native Fc stability and effector function unless an aglycosylated effector-silent Fc (N297A/N297Q/N297G) is explicitly desired."
+            "{} {} PTM inventory site(s) active under {intent_label} expression intent (first at {}..={}){tier_note}{fc_note}.",
+            active_sites.len(),
+            ctx.sequon_desc,
+            first_span.start_1based(),
+            first_span.end_1based(),
         )
     };
-    let best_nglyc_site = standard_sites
+    let base_rem = if is_fab_warning {
+        "Audit whether Fab variable-domain N-glycosylation occludes the paratope or causes lot heterogeneity; mutate the variable-domain sequon (N->Q or S/T->A) if aglycosylated Fab binding homogeneity is required."
+    } else {
+        ctx.remediation
+    };
+    let combined_rem = if ctx.fc_n297_sites.is_empty() {
+        base_rem.to_owned()
+    } else {
+        format!(
+            "{base_rem} Retain the conserved IgG Fc CH2 N297 site for native Fc stability and effector function unless an aglycosylated effector-silent Fc (N297A/N297Q/N297G) is explicitly desired."
+        )
+    };
+    (message, combined_rem)
+}
+
+fn append_standard_or_fab_nglyc_diagnostic(
+    chain: &ChainViabilityDto,
+    ctx: &NglycDiagnosticEmitCtx<'_>,
+    out: &mut Vec<ConstructDiagnosticItemDto>,
+) {
+    let is_fab_warning =
+        ctx.intent == ConstructCompartmentIntent::Secreted && !ctx.fab_var_sites.is_empty();
+    let active_sites: Vec<&ClassifiedNglycSite> = ctx
+        .fab_var_sites
+        .iter()
+        .chain(ctx.standard_sites.iter())
+        .copied()
+        .collect();
+    let Some(&first_site) = active_sites.first() else {
+        return;
+    };
+    let first_span = first_site.span;
+    let severity = if is_fab_warning {
+        ConstructDiagnosticSeverity::Warning
+    } else {
+        ConstructDiagnosticSeverity::Info
+    };
+    let (message, combined_rem) =
+        format_nglyc_message_and_remediation(ctx, &active_sites, first_span, is_fab_warning);
+    let best_pool = if is_fab_warning {
+        ctx.fab_var_sites
+    } else {
+        active_sites.as_slice()
+    };
+    let best_nglyc_site = best_pool
         .iter()
         .copied()
         .max_by(|a, b| {
@@ -2829,12 +2883,7 @@ fn append_standard_nglyc_diagnostic(
             ConstructDiagnosticCategory::ChemicalLiability,
             Some(first_span),
             AuditDiagnosticCode::SecretedNGlycosylation,
-            format!(
-                "{} {sequon_desc} active under {intent_label} expression intent (first at {}..={}){tier_note}{fc_note}.",
-                standard_sites.len(),
-                first_span.start_1based(),
-                first_span.end_1based()
-            ),
+            message,
         )
         .with_remediation(combined_rem)
         .with_calibrated_evidence(nglyc_ev),
@@ -2845,12 +2894,17 @@ fn append_active_nglyc_outcome(
     chain: &ChainViabilityDto,
     nglyc_sites: &[ClassifiedNglycSite],
     tm_gated: bool,
-    intent_label: &str,
+    intent: ConstructCompartmentIntent,
     remediation: &str,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
     use pvault_core::biophysics::BayesianDecisionTier;
 
+    let intent_label = match intent {
+        ConstructCompartmentIntent::Secreted => "Secreted",
+        ConstructCompartmentIntent::Membrane => "Membrane",
+        ConstructCompartmentIntent::Cytosolic => "Cytosolic",
+    };
     let sequon_desc = if tm_gated {
         "lumenal/extracellular N-linked glycosylation sequon(s) (N-{P}-[ST]-{P}, >= 14 aa N-flank / >= 12 aa C-flank from TM boundaries)"
     } else {
@@ -2862,23 +2916,28 @@ fn append_active_nglyc_outcome(
         .collect();
     if !confident_lumenal.is_empty() {
         let mut fc_n297_sites: Vec<&ClassifiedNglycSite> = Vec::new();
+        let mut fab_var_sites: Vec<&ClassifiedNglycSite> = Vec::new();
         let mut standard_sites: Vec<&ClassifiedNglycSite> = Vec::new();
         for &site in &confident_lumenal {
             match site.role {
                 NglycSiteRole::ConservedIgGFcCh2N297 => fc_n297_sites.push(site),
+                NglycSiteRole::IgFabVariableDomain => fab_var_sites.push(site),
                 NglycSiteRole::Standard => standard_sites.push(site),
             }
         }
-        if standard_sites.is_empty() {
+        if fab_var_sites.is_empty() && standard_sites.is_empty() {
             append_fc_n297_only_nglyc_diagnostic(chain, &fc_n297_sites, intent_label, out);
         } else {
-            append_standard_nglyc_diagnostic(
+            append_standard_or_fab_nglyc_diagnostic(
                 chain,
-                &standard_sites,
-                &fc_n297_sites,
-                sequon_desc,
-                intent_label,
-                remediation,
+                &NglycDiagnosticEmitCtx {
+                    fab_var_sites: &fab_var_sites,
+                    standard_sites: &standard_sites,
+                    fc_n297_sites: &fc_n297_sites,
+                    sequon_desc,
+                    intent,
+                    remediation,
+                },
                 out,
             );
         }
@@ -3014,7 +3073,7 @@ fn append_secreted_nglyc_diagnostics(
                     chain,
                     nglyc_sites,
                     chain.tm_helices > 0,
-                    "Secreted",
+                    intent,
                     secreted_nglyc_remediation(intent, policy.effective_host),
                     out,
                 );
@@ -3038,7 +3097,7 @@ fn append_secreted_nglyc_diagnostics(
                     chain,
                     nglyc_sites,
                     true,
-                    "Membrane",
+                    intent,
                     secreted_nglyc_remediation(intent, policy.effective_host),
                     out,
                 );

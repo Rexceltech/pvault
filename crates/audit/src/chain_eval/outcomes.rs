@@ -652,6 +652,23 @@ impl FitnessEvalOutcome {
         }
     }
 
+    /// Returns `true` iff this fitness outcome is anchored to an explicit user-supplied parent
+    /// sequence (`RW-8` / `INV-3`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_explicit_parent_anchored(&self) -> bool {
+        match self {
+            Self::Scored { reference, .. }
+            | Self::AbstainedLowIdentity { reference, .. }
+            | Self::AbstainedLowCoverage { reference, .. }
+            | Self::AbstainedUnanchoredOrtholog { reference, .. }
+            | Self::AbstainedParentMutationsOutsideDomain { reference, .. } => {
+                matches!(reference, ReferenceAnchor::ExplicitParent { .. })
+            }
+            Self::AbstainedShallowClade { .. } | Self::NotApplicable => false,
+        }
+    }
+
     /// Projects [`Self`] onto a `CroppedCore` span (`rec_span`), degrading non-`Mpnn3dOnly`
     /// outcomes lockstep to [`Self::AbstainedShallowClade`] whenever the cropped clade degraded to
     /// [`CladeEvalOutcome::ShallowClade`].
@@ -1237,8 +1254,53 @@ impl InterchainDisulfideCoverage {
     }
 }
 
+/// Closed 1-byte classifier of why a solvent-exposed free cysteine is protected under the
+/// universal secreted-monomer cysteine invariant (`RW-1`, `size_of::<Option<Self>>() == 1`),
+/// preventing `Cys -> Ser/Ala` mutation advice and `cys_scrubbed` mutations regardless of
+/// `SingleCopy` vs `MultiCopy`.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum MonomericSecretedCysGuardReason {
+    /// Single-copy `FullIgHeavy` (`H1` / `H1L1`) canonical core-hinge `C-x(2)-C` HC–HC disulfide
+    /// cysteine (advises full `H2L2` stoichiometry submission instead of `Ser/Ala` mutation).
+    IgGCoreHingeSingleCopy = 1,
+    /// `Secreted`-intent cysteine on a monomeric template residing in an Ig-constant fold
+    /// (`PF07654` / `C1-set` + `<= 8 aa` C-terminal interchain tail) or `IgG` hinge motif
+    /// (`CPPCP` / `is_igg_core_hinge_cys`), regardless of `SingleCopy` vs `MultiCopy`.
+    IgConstantOrHingeMonomeric = 2,
+    /// `Secreted`-intent cysteine on a monomeric predicted template whose modeled residue has
+    /// decoded `pLDDT < 70` (low-confidence flexible/interchain loop).
+    LowPlddtLoopMonomeric = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<MonomericSecretedCysGuardReason>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<MonomericSecretedCysGuardReason>>() == 1);
+
+/// Protected solvent-exposed cysteine entry paired with its closed [`MonomericSecretedCysGuardReason`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ProtectedMonomericSecretedCys {
+    pub(crate) pos: ConstructPos1,
+    pub(crate) reason: MonomericSecretedCysGuardReason,
+}
+
+/// Closed 1-byte guard governing `ODD_CYSTEINE_COUNT_SECRETED` remediation when unmodeled
+/// secreted cysteines reside on a monomeric template (`RW-1`, `size_of::<Option<Self>>() == 1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum UnmodeledSecretedCysGuard {
+    /// Standard unmodeled secreted cysteine parity warning.
+    #[default]
+    None = 0,
+    /// Unmodeled secreted cysteine(s) on a monomeric Ig-constant/hinge or unmodeled-loop template:
+    /// emit `Info` quaternary/loop verification guidance rather than `Cys -> Ser/Ala` mutation.
+    MonomericIgOrUnmodeledLoop = 1,
+}
+
+const _: () = assert!(core::mem::size_of::<UnmodeledSecretedCysGuard>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<UnmodeledSecretedCysGuard>>() == 1);
+
 /// Cohesive borrowed input context for [`SurfaceCysEval::from_surface_audit_with_context`]
-/// (`RW-3`, `RW-7`), avoiding positional multi-argument / multi-boolean proliferation.
+/// (`RW-1`, `RW-3`, `RW-7`), avoiding positional multi-argument / multi-boolean proliferation.
 #[derive(Copy, Clone)]
 pub(crate) struct SurfaceCysEvalContext<'a> {
     pub(crate) intent: ConstructCompartmentIntent,
@@ -1253,17 +1315,29 @@ pub(crate) struct SurfaceCysEvalContext<'a> {
     /// `post_crop` views) used to filter `putative_lowres_conserved_disulfides` strictly to
     /// pairs whose both endpoints reside within the active slice.
     pub(crate) active_slice_span: Option<ConstructSpan1>,
+    /// Sorted 1-based exposed free Cys positions modeled on a monomeric domain/template (used on
+    /// composite chains where one sibling domain is co-complex experimental while another is
+    /// monomeric; when `interchain_disulfide_coverage != CoComplexEvaluated`, all positions are
+    /// monomeric automatically).
+    pub(crate) monomeric_exposed_cys_1based: &'a [ConstructPos1],
+    /// Sorted 1-based exposed free Cys positions whose modeled predicted-template residue has
+    /// decoded `pLDDT < 70` (`RW-1`).
+    pub(crate) low_plddt_exposed_cys_1based: &'a [ConstructPos1],
+    /// Sorted `PF07654` / `C1-set` Ig-constant domain spans on this chain (`RW-1`).
+    pub(crate) ig_constant_spans: &'a [ConstructSpan1],
+    /// Monomeric-template unmodeled-loop/Ig-constant guard for `ODD_CYSTEINE_COUNT_SECRETED` (`RW-1`).
+    pub(crate) unmodeled_secreted_cys_guard: UnmodeledSecretedCysGuard,
 }
 
 /// Single-authority 3D surface & cysteine redox evaluation outcome (`INV-W0-4`,
 /// `INV-D2-DISULFIDE-METAL-PRECEDENCE-1`, `INV-S3B-DOMAK-FURIN-LINKER-MULTIMER-4`,
-/// `RW-3`, `RW-7`).
+/// `RW-1`, `RW-3`, `RW-7`).
 ///
 /// Separates actionable exposed free cysteines from membrane/intent-suppressed exposed free
-/// cysteines, tags single-copy `FullIgHeavy` core-hinge `C-x(2)-C` cysteines for `H2L2`
-/// stoichiometry remediation, and precomputes cytosolic disulfide actionability (exempting
-/// `C-x-x-C` thioredoxin/Grx and flavoprotein `C-x(4)-C` oxidoreductase catalytic dithiols)
-/// strictly outside `diagnostics/`.
+/// cysteines, tags universal secreted-monomer protected cysteines (low-pLDDT `< 70` loop,
+/// `PF07654` Ig-constant/tail, or `CPPCP`/`IgG` hinge across `SingleCopy` and `MultiCopy`) so
+/// neither diagnostics nor `cys_scrubbed` advise `Cys -> Ser/Ala`, and precomputes cytosolic
+/// disulfide actionability strictly outside `diagnostics/`.
 #[derive(Clone, Debug, Default)]
 pub(crate) enum SurfaceCysEval {
     #[default]
@@ -1280,9 +1354,12 @@ pub(crate) enum SurfaceCysEval {
         /// (`> 2.2 Å`) or homolog (`< 98%` ID) templates (`INV-3D-PUTATIVE-CONSERVED-DISULFIDE-LOWRES-2`).
         putative_lowres_conserved_disulfides:
             Vec<crate::surface_and_rescue::PutativeConservedDisulfidePair>,
-        /// Subset of `actionable_exposed_free_cys` matching canonical `IgG` core-hinge `C-x(2)-C`
-        /// HC–HC disulfide positions on a single-copy `FullIgHeavy` (`H1`/`H1L1`) submission.
-        unpaired_igg_hinge_cys: Vec<ConstructPos1>,
+        /// Subset of `actionable_exposed_free_cys` protected from `Cys -> Ser/Ala` mutation under
+        /// `RW-1` (monomeric low-pLDDT `< 70` loops, Ig-constant `PF07654` + tail, and `IgG` hinge
+        /// `CPPCP` across both `SingleCopy` and `MultiCopy`).
+        protected_monomeric_secreted_cys: Vec<ProtectedMonomericSecretedCys>,
+        /// Monomeric-template unmodeled-loop/Ig-constant guard for `ODD_CYSTEINE_COUNT_SECRETED`.
+        unmodeled_secreted_cys_guard: UnmodeledSecretedCysGuard,
         disulfide_pairs_total_count: u16,
         /// Structural intra-chain disulfide pairs (excluding catalytic `C-x-x-C` and verified
         /// flavoprotein `C-x(4)-C` dithiols), plus any untruncated overflow beyond the 16-entry
@@ -1411,26 +1488,95 @@ fn resolve_pair_disulfide_redox_context(
     }
 }
 
-fn collect_unpaired_igg_hinge_cys(
+/// Maximum C-terminal overhang past a `PF07654` (`C1-set`) Pfam domain span that still encompasses
+/// canonical Ig CL/CH1 interchain disulfide cysteines (e.g., kappa `GEC214`, lambda `PTECS`, CH1
+/// `SCDKTHTC`).
+const IG_CONSTANT_CTERM_INTERCHAIN_TAIL_AA: u16 = 8;
+
+/// Returns `true` iff `pos_1based` is a cysteine inside a canonical `CPPCP` `IgG` hinge pentapeptide
+/// (covers shorter Fc+hinge constructs below the `350 aa` full-IgG length floor of
+/// `is_igg_core_hinge_cys`) or matches [`crate::linkers_orthologs::is_igg_core_hinge_cys`].
+#[must_use]
+pub(crate) fn is_cppcp_or_igg_hinge_cys(residues: &[Residue], pos_1based: ConstructPos1) -> bool {
+    if crate::linkers_orthologs::is_igg_core_hinge_cys(residues, pos_1based) {
+        return true;
+    }
+    let idx = usize::from(pos_1based.get().saturating_sub(1));
+    if residues.get(idx).copied() != Some(Residue::C) {
+        return false;
+    }
+    let is_first_c = residues.get(idx..idx.saturating_add(5))
+        == Some(&[Residue::C, Residue::P, Residue::P, Residue::C, Residue::P]);
+    let is_second_c = idx >= 3
+        && residues.get(idx - 3..idx.saturating_add(2))
+            == Some(&[Residue::C, Residue::P, Residue::P, Residue::C, Residue::P]);
+    is_first_c || is_second_c
+}
+
+/// Returns `true` iff `pos_1based` falls within a `PF07654` (`C1-set`) Ig-constant domain span or
+/// its `<= 8 aa` C-terminal interchain disulfide tail (`RW-1`).
+#[inline]
+#[must_use]
+pub(crate) fn is_in_ig_constant_or_tail(
+    ig_constant_spans: &[ConstructSpan1],
+    pos_1based: ConstructPos1,
+) -> bool {
+    let p = pos_1based.get();
+    ig_constant_spans.iter().any(|sp| {
+        p >= sp.start_1based()
+            && p <= sp
+                .end_1based()
+                .saturating_add(IG_CONSTANT_CTERM_INTERCHAIN_TAIL_AA)
+    })
+}
+
+fn collect_protected_monomeric_secreted_cys(
     actionable_exposed_free_cys: &[pvault_3d::ExposedFreeCysDto],
     ctx: &SurfaceCysEvalContext<'_>,
-) -> Vec<ConstructPos1> {
-    if !ctx.ig_class.is_full_ig_heavy()
-        || ctx.copy_stoichiometry != super::biology::ChainCopyStoichiometry::SingleCopy
-        || ctx.intent == ConstructCompartmentIntent::Membrane
-    {
+) -> Vec<ProtectedMonomericSecretedCys> {
+    if ctx.intent == ConstructCompartmentIntent::Membrane {
         return Vec::new();
     }
-    actionable_exposed_free_cys
-        .iter()
-        .filter(|c| {
-            crate::linkers_orthologs::is_igg_core_hinge_cys(
-                ctx.expressed_residues,
-                c.residue_1based,
-            )
-        })
-        .map(|c| c.residue_1based)
-        .collect()
+    let single_copy_full_hc = ctx.ig_class.is_full_ig_heavy()
+        && ctx.copy_stoichiometry == super::biology::ChainCopyStoichiometry::SingleCopy;
+    let whole_chain_monomeric =
+        ctx.interchain_disulfide_coverage != InterchainDisulfideCoverage::CoComplexEvaluated;
+
+    let mut protected = Vec::new();
+    for c in actionable_exposed_free_cys {
+        let pos = c.residue_1based;
+        if single_copy_full_hc
+            && crate::linkers_orthologs::is_igg_core_hinge_cys(ctx.expressed_residues, pos)
+        {
+            protected.push(ProtectedMonomericSecretedCys {
+                pos,
+                reason: MonomericSecretedCysGuardReason::IgGCoreHingeSingleCopy,
+            });
+            continue;
+        }
+        if ctx.intent != ConstructCompartmentIntent::Secreted {
+            continue;
+        }
+        let is_monomeric =
+            whole_chain_monomeric || ctx.monomeric_exposed_cys_1based.binary_search(&pos).is_ok();
+        if !is_monomeric {
+            continue;
+        }
+        if is_cppcp_or_igg_hinge_cys(ctx.expressed_residues, pos)
+            || is_in_ig_constant_or_tail(ctx.ig_constant_spans, pos)
+        {
+            protected.push(ProtectedMonomericSecretedCys {
+                pos,
+                reason: MonomericSecretedCysGuardReason::IgConstantOrHingeMonomeric,
+            });
+        } else if ctx.low_plddt_exposed_cys_1based.binary_search(&pos).is_ok() {
+            protected.push(ProtectedMonomericSecretedCys {
+                pos,
+                reason: MonomericSecretedCysGuardReason::LowPlddtLoopMonomeric,
+            });
+        }
+    }
+    protected
 }
 
 struct PartitionedExposedFreeCys {
@@ -1520,7 +1666,8 @@ impl SurfaceCysEval {
             return Self::Skipped;
         };
         let exposed = partition_exposed_free_cys(s, ctx);
-        let unpaired_igg_hinge_cys = collect_unpaired_igg_hinge_cys(&exposed.actionable, ctx);
+        let protected_monomeric_secreted_cys =
+            collect_protected_monomeric_secreted_cys(&exposed.actionable, ctx);
         let pairs_len_u16 = u16::try_from(s.disulfide_pairs.len()).unwrap_or(u16::MAX);
         let disulfide_pairs_total_count = s.disulfide_pairs_total_count.max(pairs_len_u16);
         let has_flavin = has_flavin_prosthetic_cofactor(ctx.cofactors);
@@ -1574,7 +1721,8 @@ impl SurfaceCysEval {
             suppressed_exposed_free_cys_count: exposed.suppressed_count,
             putative_disulfide_suppressed_exposed_count: exposed.putative_suppressed_count,
             putative_lowres_conserved_disulfides: exposed.active_putative,
-            unpaired_igg_hinge_cys,
+            protected_monomeric_secreted_cys,
+            unmodeled_secreted_cys_guard: ctx.unmodeled_secreted_cys_guard,
             disulfide_pairs_total_count,
             structural_disulfide_pairs_count,
             catalytic_cxxc_pairs_count,
@@ -1607,6 +1755,10 @@ impl SurfaceCysEval {
                 expressed_residues: &[],
                 putative_lowres_conserved_disulfides: &[],
                 active_slice_span: None,
+                monomeric_exposed_cys_1based: &[],
+                low_plddt_exposed_cys_1based: &[],
+                ig_constant_spans: &[],
+                unmodeled_secreted_cys_guard: UnmodeledSecretedCysGuard::None,
             },
         )
     }

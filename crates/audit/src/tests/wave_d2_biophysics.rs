@@ -450,7 +450,7 @@ fn d2_9_and_d2_10_type1_crop_orientation_and_omp_beta_barrel_wording() {
         "Cytosolic Type-I crop must select post-TM1 intracellular core: {sp_cyto:?}"
     );
 
-    // 4. Outer-membrane beta-barrel backup ortholog wording (INV-D2-OUTER-MEMBRANE-BETA-BARREL-10)
+    // 4. Outer-membrane beta-barrels are uniformly excluded from soluble ortholog rescue (`INV-6`).
     let mut chain = make_minimal_chain_dto(&type1);
     chain.tm_helices = 0;
     chain.compartment_hints = vec!["outer_membrane".to_owned()];
@@ -474,14 +474,11 @@ fn d2_9_and_d2_10_type1_crop_orientation_and_omp_beta_barrel_wording() {
         &[],
         &[],
     );
-    let ortho_diag = diags
-        .iter()
-        .find(|d| d.code.as_str() == "SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE")
-        .expect("SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE must emit");
     assert!(
-        ortho_diag.message.contains("beta-barrel") || ortho_diag.message.contains("β-barrel"),
-        "Outer-membrane beta-barrel backup ortholog must use OMP wording instead of alpha-helical TM wording: {}",
-        ortho_diag.message
+        !diags
+            .iter()
+            .any(|d| d.code.as_str() == "SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE"),
+        "Outer-membrane beta-barrels must never emit SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE: {diags:?}"
     );
 }
 

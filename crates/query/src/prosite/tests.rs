@@ -524,7 +524,7 @@ fn test_named_motif_catalog_totality_and_resolution() {
     };
     use super::catalog_data::{CURATED_MOTIFS, PROSITE_BY_ID_INDEX, PROSITE_MOTIFS};
 
-    assert!(CURATED_MOTIFS.len() >= 90);
+    assert_eq!(CURATED_MOTIFS.len(), 89);
     assert_eq!(PROSITE_MOTIFS.len(), 1304);
     assert_eq!(PROSITE_BY_ID_INDEX.len(), PROSITE_MOTIFS.len());
 

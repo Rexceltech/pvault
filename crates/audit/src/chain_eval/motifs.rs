@@ -10,15 +10,12 @@ use crate::projection::AtomConstructProjection;
 use crate::structural_model::ChainStructuralModel;
 use pvault_core::biophysics::{
     BiophysicsSummaryDto, CleavageMatureProfileDto, ConstructCompartmentIntent,
-    MembraneNTermTopology, NGLYC_DEEP_BURIAL_HSE_UP_MAX, NGLYC_MODERATE_BURIAL_HSE_UP_MAX,
-    Nglyc3dDisulfideProximity, Nglyc3dLocalFold, Nglyc3dStericEvidence, NglycOccupancyTier,
-    NglycOstSiteInput, SolubleCoreCropDto, TopologySpanDto, TopologySpanKind,
-    classify_nglyc_disulfide_proximity, classify_nglyc_ost_site,
+    MembraneNTermTopology, Nglyc3dStericEvidence, NglycOccupancyTier, NglycOstSiteInput,
+    SolubleCoreCropDto, TopologySpanDto, TopologySpanKind, classify_nglyc_ost_site,
     is_extreme_low_complexity_homopolymer, is_within_tm_clearance_1based,
 };
 use pvault_core::types::{
     CofactorCode, ConstructPos1, ConstructSpan1, PfamObligateCofactor, PolypeptideSlice, Residue,
-    canonicalize_polymer_gap_runs,
 };
 use pvault_query::service::discovery::PrecomputedCluster3d;
 
@@ -28,17 +25,14 @@ use pvault_query::service::discovery::PrecomputedCluster3d;
 pub(crate) enum ProteaseLiabilityKind {
     /// Non-protease construct liability motif.
     None = 1,
-    /// Endogenous host/autoproteolytic processing motif (`@furin_dibasic`, `@sea_autoproteolysis`)
-    /// at an exposed/actionable site (`Warning`).
-    EndogenousFurinOrSea = 2,
+    /// Endogenous autoproteolytic processing motif (`@sea_autoproteolysis`) at an exposed site (`Warning`).
+    EndogenousSea = 2,
     /// Engineered TEV protease site (`@tev_protease`).
     TagProteaseTev = 3,
     /// Engineered HRV-3C / `PreScission` protease site (`@hrv3c_prescission`, `@hrv3c_protease`).
     TagProteaseHrv3c = 4,
     /// Engineered Thrombin protease site (`@thrombin_site`, `@thrombin`).
     TagProteaseThrombin = 5,
-    /// `@furin_dibasic` motif inside a folded Ig/Fab domain or buried 3D scissile-bond core (`Info`).
-    EndogenousFurinFoldedOrBuried = 6,
 }
 
 const _: () = assert!(core::mem::size_of::<ProteaseLiabilityKind>() == 1);
@@ -83,10 +77,8 @@ impl ActiveTagProtease {
 impl ProteaseLiabilityKind {
     #[inline]
     fn from_handle_tag(handle_tag: &str) -> Self {
-        if handle_tag.eq_ignore_ascii_case("furin_dibasic")
-            || handle_tag.eq_ignore_ascii_case("sea_autoproteolysis")
-        {
-            Self::EndogenousFurinOrSea
+        if handle_tag.eq_ignore_ascii_case("sea_autoproteolysis") {
+            Self::EndogenousSea
         } else if handle_tag.eq_ignore_ascii_case("tev_protease") {
             Self::TagProteaseTev
         } else if handle_tag.eq_ignore_ascii_case("hrv3c_prescission")
@@ -108,7 +100,7 @@ impl ProteaseLiabilityKind {
             Self::TagProteaseTev => Some(ActiveTagProtease::Tev),
             Self::TagProteaseHrv3c => Some(ActiveTagProtease::Hrv3c),
             Self::TagProteaseThrombin => Some(ActiveTagProtease::Thrombin),
-            Self::None | Self::EndogenousFurinOrSea | Self::EndogenousFurinFoldedOrBuried => None,
+            Self::None | Self::EndogenousSea => None,
         }
     }
 }
@@ -176,17 +168,6 @@ impl StructuredLiabilityMotif {
         }
     }
 
-    pub(crate) fn from_parts_with_kind(
-        handle_tag: &str,
-        name: &str,
-        span: Option<ConstructSpan1>,
-        protease_kind: ProteaseLiabilityKind,
-    ) -> Self {
-        let mut out = Self::from_parts(handle_tag, name, span);
-        out.protease_kind = protease_kind;
-        out
-    }
-
     /// Returns `true` iff this motif is a redox-sensitive `@free_dithiol_cx2c` (`CxxC`) hit.
     #[inline]
     #[must_use]
@@ -194,26 +175,12 @@ impl StructuredLiabilityMotif {
         self.free_dithiol_cx2c
     }
 
-    /// Returns `true` iff this motif is an actionable endogenous host/autoproteolytic site
-    /// (exposed `@furin_dibasic` or `@sea_autoproteolysis`, emitting `Warning`).
+    /// Returns `true` iff this motif is an actionable endogenous autoproteolytic site
+    /// (`@sea_autoproteolysis`, emitting `Warning`).
     #[inline]
     #[must_use]
     pub(crate) const fn is_actionable_endogenous_protease(&self) -> bool {
-        matches!(
-            self.protease_kind,
-            ProteaseLiabilityKind::EndogenousFurinOrSea
-        )
-    }
-
-    /// Returns `true` iff this motif is a folded Ig/Fab or buried 3D-core `@furin_dibasic` site
-    /// demoted to `Info`.
-    #[inline]
-    #[must_use]
-    pub(crate) const fn is_folded_or_buried_furin(&self) -> bool {
-        matches!(
-            self.protease_kind,
-            ProteaseLiabilityKind::EndogenousFurinFoldedOrBuried
-        )
+        matches!(self.protease_kind, ProteaseLiabilityKind::EndogenousSea)
     }
 
     /// Returns the colliding active tag protease label (`"TEV"`, `"HRV-3C"`, or `"Thrombin"`)
@@ -244,20 +211,24 @@ impl StructuredLiabilityMotif {
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) enum NglycSiteRole {
-    /// Ordinary accessible ER-lumenal `N-{P}-[ST]-{P}` sequon.
+    /// Ordinary accessible ER-lumenal `N-{P}-[ST]-{P}` sequon (`Info` PTM inventory).
     #[default]
     Standard = 0,
     /// Strictly conserved IgG1/2/3/4 Fc CH2 domain `N297` sequon double-keyed by canonical
-    /// `E-[EDQ]-Q-[YF]-N-[ST]-T-[YF]-R` consensus and Ig/C1-set/Fc structural or domain authority.
+    /// `E-[EDQ]-Q-[YF]-N-[ST]-T-[YF]-R` consensus and Ig/C1-set/Fc structural or domain authority
+    /// (`Info` PTM inventory).
     ConservedIgGFcCh2N297 = 1,
+    /// Secreted Ig Fab variable-domain sequon on an antibody V-domain chain (`Warning`: Fab
+    /// antigen-binding / glycan heterogeneity liability).
+    IgFabVariableDomain = 2,
 }
 
 const _: () = assert!(core::mem::size_of::<NglycSiteRole>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<NglycSiteRole>>() == 1);
 
-/// Classified canonical `N-{P}-[ST]-{P}` glycosylation site carrying its published ER OST
-/// occupancy tier (`INV-W2A-NGLYC-OST-6`), closed-form Bayesian posterior
-/// (`fuse_nglyc_site_occupancy`), and biological role (`NglycSiteRole`).
+/// Classified canonical `N-{P}-[ST]-{P}` glycosylation site carrying its published 1D ER OST
+/// occupancy tier, closed-form Bayesian posterior (`fuse_nglyc_site_occupancy`), and biological
+/// role (`NglycSiteRole`).
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) struct ClassifiedNglycSite {
     pub(crate) span: ConstructSpan1,
@@ -291,58 +262,10 @@ impl ClassifiedNglycSite {
     }
 }
 
-/// Closed 1-byte classifier of the exact peer-reviewed branch of `classify_nglyc_ost_site` that
-/// sterically/kinetically cleared a confirmed ER-lumenal `N-{P}-[ST]-{P}` sequon
-/// (`INV-PR1-NGLYC-STERIC-RECONCILE-4`, `size_of::<Option<Self>>() == 1`).
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum NglycStericFilterReason {
-    /// Deep 3D steric burial (`HSE-up > 12`, Petrescu et al. 2004).
-    Deep3dBurial = 1,
-    /// Moderate 3D burial (`HSE-up > 8`) compounded with C-terminal `N-X-S <= 60 aa`
-    /// (Shrimal et al. 2013) or within-sequon covalent `N-C-S` disulfide (Allen et al. 1995).
-    ModerateBurialWithCtermOrDisulfide = 2,
-    /// C-terminal `N-X-S <= 60 aa` (Shrimal et al. 2013) compounded with inhibitory
-    /// `+1 ∈ {W, D, E, L}` (Shakin-Eshleman et al. 1996) or within-sequon `N-C-S` disulfide
-    /// (Allen et al. 1995).
-    CtermNxsWithInhibitoryXOrDisulfide = 3,
-}
-
-const _: () = assert!(core::mem::size_of::<NglycStericFilterReason>() == 1);
-const _: () = assert!(core::mem::size_of::<Option<NglycStericFilterReason>>() == 1);
-
-impl NglycStericFilterReason {
-    #[inline]
-    #[must_use]
-    pub(crate) const fn label(self) -> &'static str {
-        match self {
-            Self::Deep3dBurial => "deep 3D steric burial",
-            Self::ModerateBurialWithCtermOrDisulfide => {
-                "moderate 3D burial + C-term N-X-S or tripeptide disulfide"
-            }
-            Self::CtermNxsWithInhibitoryXOrDisulfide => {
-                "C-term N-X-S + inhibitory +1 residue or tripeptide disulfide"
-            }
-        }
-    }
-}
-
-/// Confirmed ER-lumenal 1D `N-{P}-[ST]-{P}` sequon cleared by 3D OST steric/kinetic gating
-/// (`NglycOccupancyTier::StericallyOccludedOrInhibited`, `INV-PR1-NGLYC-STERIC-RECONCILE-4`).
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) struct StericallyFilteredNglycSite {
-    pub(crate) span: ConstructSpan1,
-    pub(crate) hse_up: u8,
-    pub(crate) local_fold: Nglyc3dLocalFold,
-    pub(crate) disulfide_proximity: Nglyc3dDisulfideProximity,
-    pub(crate) reason: NglycStericFilterReason,
-}
-
 pub(crate) struct PartitionedChainMotifs {
     pub(crate) liability_motifs: Vec<StructuredLiabilityMotif>,
     pub(crate) cofactors: Vec<CofactorAnnotationDto>,
     pub(crate) nglyc_sites: Vec<ClassifiedNglycSite>,
-    pub(crate) sterically_filtered_nglyc_sites: Vec<StericallyFilteredNglycSite>,
 }
 
 pub(crate) struct ContextualMotifContext<'a> {
@@ -523,6 +446,8 @@ struct SpineMotifPartitionSpec<'a> {
     redox_occupied_cys_1based: &'a [ConstructPos1],
     pdom_sea_spans: &'a [ConstructSpan1],
     pdom_ig_spans: &'a [ConstructSpan1],
+    pdom_v_set_spans: &'a [ConstructSpan1],
+    pdom_c1_set_spans: &'a [ConstructSpan1],
     pdom_znf_spans: &'a [ConstructSpan1],
     pdom_cofactors: &'a [&'static PfamObligateCofactor],
     has_cytochrome_c_pdom: bool,
@@ -580,6 +505,8 @@ fn partition_spine_chain_motifs(spec: &SpineMotifPartitionSpec<'_>) -> Partition
         MotifStructuralExtras {
             structural_model: Some(spec.structural_model),
             pdom_ig_spans: spec.pdom_ig_spans,
+            pdom_v_set_spans: spec.pdom_v_set_spans,
+            pdom_c1_set_spans: spec.pdom_c1_set_spans,
             pdom_znf_spans: spec.pdom_znf_spans,
             ig_class: spec.ig_class,
         },
@@ -605,6 +532,8 @@ pub(super) struct MotifMergePdomInputs<'a> {
     pub(super) loop_sidedness_posteriors: &'a [pvault_core::biophysics::LoopSidednessPosterior],
     pub(super) pdom_sea_spans: &'a [ConstructSpan1],
     pub(super) pdom_ig_spans: &'a [ConstructSpan1],
+    pub(super) pdom_v_set_spans: &'a [ConstructSpan1],
+    pub(super) pdom_c1_set_spans: &'a [ConstructSpan1],
     pub(super) pdom_znf_spans: &'a [ConstructSpan1],
     pub(super) pdom_cofactors: &'a [&'static PfamObligateCofactor],
     pub(super) has_cytochrome_c_pdom: bool,
@@ -649,6 +578,8 @@ pub(super) fn partition_and_merge_chain_motifs(
         redox_occupied_cys_1based: &model.redox_occupied_cys_1based,
         pdom_sea_spans: pdom.pdom_sea_spans,
         pdom_ig_spans: pdom.pdom_ig_spans,
+        pdom_v_set_spans: pdom.pdom_v_set_spans,
+        pdom_c1_set_spans: pdom.pdom_c1_set_spans,
         pdom_znf_spans: pdom.pdom_znf_spans,
         pdom_cofactors: pdom.pdom_cofactors,
         has_cytochrome_c_pdom: pdom.has_cytochrome_c_pdom,
@@ -755,114 +686,6 @@ pub(super) fn is_position_lumenal_extracellular(
     }
 }
 
-/// Evaluates single-residue outward upper-hemisphere $10.0\text{ \AA}$ `HSE-up` (Hamelryck 2005)
-/// directly on `atoms` for one modeled sequon `Asn` (`O(N)`, zero heap allocation).
-fn compute_single_residue_hse_up(
-    atoms: &[pvault_3d::nerf::BackboneResidueAtoms],
-    a_idx: usize,
-) -> Option<u8> {
-    let ca_i = atoms.get(a_idx)?.ca;
-    if !ca_i.iter().all(|c| c.is_finite()) {
-        return None;
-    }
-    let u_i = pvault_3d::hse::compute_outward_sidechain_unit_vector(atoms, a_idx);
-    if !u_i.iter().all(|c| c.is_finite()) {
-        return None;
-    }
-    let mut up = 0u8;
-    for (j, atom_j) in atoms.iter().enumerate() {
-        if j == a_idx {
-            continue;
-        }
-        let ca_j = atom_j.ca;
-        if !ca_j.iter().all(|c| c.is_finite()) {
-            continue;
-        }
-        let dx = ca_j[0] - ca_i[0];
-        let dy = ca_j[1] - ca_i[1];
-        let dz = ca_j[2] - ca_i[2];
-        if dx * dx + dy * dy + dz * dz <= 100.0 && dx * u_i[0] + dy * u_i[1] + dz * u_i[2] >= 0.0 {
-            up = up.saturating_add(1);
-        }
-    }
-    Some(up)
-}
-
-fn resolve_sequon_3d_steric_evidence(
-    ctx: &ContextualMotifContext<'_>,
-    structural_model: Option<&ChainStructuralModel>,
-    asn_q0: usize,
-    asn_pos_1based: u16,
-    sorted_disulfide_u16: &[u16],
-    canon_gaps: &[pvault_3d::PolymerGapRun],
-) -> Nglyc3dStericEvidence {
-    if let Some(model) = structural_model
-        && !model.domains.is_empty()
-    {
-        let Some((dom, local_q0)) = model.resolve_domain_at_construct0(asn_q0) else {
-            return Nglyc3dStericEvidence::Unmodeled1d;
-        };
-        let Some(a_idx) = dom.projection.construct_to_atom_usize(local_q0) else {
-            return Nglyc3dStericEvidence::Unmodeled1d;
-        };
-        let atoms = dom.template.atoms0.as_slice();
-        let Some(hse_up) = dom
-            .per_res_hse
-            .get(a_idx)
-            .map(|s| s.hse_up)
-            .or_else(|| compute_single_residue_hse_up(atoms, a_idx))
-        else {
-            return Nglyc3dStericEvidence::Unmodeled1d;
-        };
-        let dom_canon_gaps = canonicalize_polymer_gap_runs(
-            dom.template.resolved_3d.ensemble.state0.gap_runs.as_slice(),
-            atoms.len(),
-        );
-        let local_fold =
-            if pvault_3d::hse::is_helical_or_sheet_core_with_gaps(atoms, a_idx, &dom_canon_gaps) {
-                Nglyc3dLocalFold::SecondaryStructureCore
-            } else {
-                Nglyc3dLocalFold::CoilOrTurn
-            };
-        let disulfide_proximity =
-            classify_nglyc_disulfide_proximity(asn_pos_1based, sorted_disulfide_u16);
-        return Nglyc3dStericEvidence::Modeled3d {
-            hse_up,
-            local_fold,
-            disulfide_proximity,
-        };
-    }
-
-    let Some(atoms) = ctx.atoms0 else {
-        return Nglyc3dStericEvidence::Unmodeled1d;
-    };
-    let seq_len = ctx.construct_slice.residues().len();
-    let a_idx = if let Some(proj) = ctx.projection {
-        proj.construct_to_atom_usize(asn_q0)
-    } else {
-        (atoms.len() == seq_len).then_some(asn_q0)
-    };
-    let Some(a_idx) = a_idx else {
-        return Nglyc3dStericEvidence::Unmodeled1d;
-    };
-    let Some(hse_up) = compute_single_residue_hse_up(atoms, a_idx) else {
-        return Nglyc3dStericEvidence::Unmodeled1d;
-    };
-    let local_fold = if pvault_3d::hse::is_helical_or_sheet_core_with_gaps(atoms, a_idx, canon_gaps)
-    {
-        Nglyc3dLocalFold::SecondaryStructureCore
-    } else {
-        Nglyc3dLocalFold::CoilOrTurn
-    };
-    let disulfide_proximity =
-        classify_nglyc_disulfide_proximity(asn_pos_1based, sorted_disulfide_u16);
-    Nglyc3dStericEvidence::Modeled3d {
-        hse_up,
-        local_fold,
-        disulfide_proximity,
-    }
-}
-
 fn resolve_nglyc_loop_sidedness(
     ctx: &ContextualMotifContext<'_>,
     start_1based: u16,
@@ -899,26 +722,17 @@ fn resolve_nglyc_loop_sidedness(
     }
 }
 
-fn classify_nglyc_steric_filter_reason(hse_up: u8) -> NglycStericFilterReason {
-    if hse_up > NGLYC_DEEP_BURIAL_HSE_UP_MAX {
-        NglycStericFilterReason::Deep3dBurial
-    } else if hse_up > NGLYC_MODERATE_BURIAL_HSE_UP_MAX {
-        NglycStericFilterReason::ModerateBurialWithCtermOrDisulfide
-    } else {
-        NglycStericFilterReason::CtermNxsWithInhibitoryXOrDisulfide
-    }
-}
-
 struct NglycSequonScanEnv<'a> {
     ctx: &'a ContextualMotifContext<'a>,
     loop_sidedness_posteriors: &'a [pvault_core::biophysics::LoopSidednessPosterior],
     structural_model: Option<&'a ChainStructuralModel>,
     pdom_ig_spans: &'a [ConstructSpan1],
+    pdom_v_set_spans: &'a [ConstructSpan1],
+    pdom_c1_set_spans: &'a [ConstructSpan1],
+    imgt_v_windows: &'a [ConstructSpan1],
     ig_class: super::biology::IgBiologyClass,
     tm_spans: &'a [(u16, u16)],
     cargo_c_end_1based: u16,
-    sorted_ss_u16: &'a [u16],
-    canon_gaps: &'a [pvault_3d::PolymerGapRun],
 }
 
 /// Returns `true` iff `residues` at 0-based `asn_q0` matches the strictly conserved IgG1/2/3/4
@@ -968,18 +782,90 @@ fn has_igg_fc_ch2_corroboration(env: &NglycSequonScanEnv<'_>, asn_pos_1based: u1
     false
 }
 
+/// Expands IMGT V-domain framework triad spans (`Cys23..=Y[YF]C104`) to cover full FR1 (`-24 aa`
+/// upstream) and full VH/VL CDR3+FR4 (`+40 aa` downstream or canonical `[WF]-G-x-G` FR4 J-segment
+/// anchor `+10 aa`), strictly clamped before any downstream `PF07654` (`C1-set`) constant domain.
+fn expand_imgt_v_domain_windows(
+    residues: &[Residue],
+    triad_spans: &[ConstructSpan1],
+    pdom_c1_set_spans: &[ConstructSpan1],
+) -> Vec<ConstructSpan1> {
+    const IMGT_FR1_UPSTREAM_AA: u16 = 24;
+    const IMGT_CDR3_FR4_MAX_DOWNSTREAM_AA: u16 = 40;
+    const IMGT_FR4_TAIL_AFTER_ANCHOR_AA: usize = 10;
+
+    let seq_len = u16::try_from(residues.len()).unwrap_or(u16::MAX);
+    if seq_len == 0 {
+        return Vec::new();
+    }
+    let mut windows = Vec::with_capacity(triad_spans.len());
+    for &triad in triad_spans {
+        let start1 = triad
+            .start_1based()
+            .saturating_sub(IMGT_FR1_UPSTREAM_AA)
+            .max(1);
+        let c104_1 = triad.end_1based();
+        let default_end1 = c104_1
+            .saturating_add(IMGT_CDR3_FR4_MAX_DOWNSTREAM_AA)
+            .min(seq_len);
+        let scan_s0 = usize::from(c104_1).min(residues.len());
+        let scan_e0 = usize::from(default_end1).min(residues.len());
+        let mut end1 = default_end1;
+        if scan_e0 >= scan_s0.saturating_add(4) {
+            for idx in scan_s0..=(scan_e0 - 4) {
+                if matches!(residues[idx], Residue::W | Residue::F)
+                    && residues[idx + 1] == Residue::G
+                    && residues[idx + 3] == Residue::G
+                {
+                    let fr4_end0 = idx
+                        .saturating_add(IMGT_FR4_TAIL_AFTER_ANCHOR_AA)
+                        .saturating_add(1)
+                        .min(residues.len());
+                    end1 = u16::try_from(fr4_end0).unwrap_or(seq_len).min(seq_len);
+                    break;
+                }
+            }
+        }
+        // Clamp strictly before the earliest downstream PF07654 (C1-set) constant domain.
+        for c1 in pdom_c1_set_spans {
+            if c1.start_1based() > c104_1 {
+                end1 = end1.min(c1.start_1based().saturating_sub(1));
+            }
+        }
+        if let Some(sp) = ConstructSpan1::from_raw_1based(start1, end1.max(c104_1)) {
+            windows.push(sp);
+        }
+    }
+    windows
+}
+
 fn classify_nglyc_site_role(
     env: &NglycSequonScanEnv<'_>,
     asn_q0: usize,
-    asn_pos_1based: u16,
+    cand_span: ConstructSpan1,
 ) -> NglycSiteRole {
+    let asn_pos_1based = cand_span.start_1based();
     if matches_igg_fc_ch2_n297_consensus(env.ctx.construct_slice.residues(), asn_q0)
         && has_igg_fc_ch2_corroboration(env, asn_pos_1based)
     {
-        NglycSiteRole::ConservedIgGFcCh2N297
-    } else {
-        NglycSiteRole::Standard
+        return NglycSiteRole::ConservedIgGFcCh2N297;
     }
+    // Strictly require Secreted intent AND explicit antibody V-domain authority so non-antibody
+    // PF07686 (V-set) immune receptors (PD-1, PD-L1, CTLA-4, CD4, SIRPα) stay at Info.
+    let has_antibody_v_authority =
+        env.ig_class.is_canonical_antibody_format() || !env.imgt_v_windows.is_empty();
+    if env.ctx.intent == ConstructCompartmentIntent::Secreted
+        && has_antibody_v_authority
+        && !env
+            .pdom_c1_set_spans
+            .iter()
+            .any(|c1| c1.overlaps(cand_span))
+        && (env.pdom_v_set_spans.iter().any(|v| v.overlaps(cand_span))
+            || env.imgt_v_windows.iter().any(|v| v.overlaps(cand_span)))
+    {
+        return NglycSiteRole::IgFabVariableDomain;
+    }
+    NglycSiteRole::Standard
 }
 
 fn evaluate_single_nglyc_sequon(
@@ -988,7 +874,6 @@ fn evaluate_single_nglyc_sequon(
     x_res: Residue,
     st_res: Residue,
     sites: &mut Vec<ClassifiedNglycSite>,
-    sterically_filtered: &mut Vec<StericallyFilteredNglycSite>,
 ) {
     use pvault_core::biophysics::{
         BayesianDecisionTier, DecisionCostProfile, NglycBayesianInput, fuse_nglyc_site_occupancy,
@@ -1018,48 +903,22 @@ fn evaluate_single_nglyc_sequon(
     if loop_sidedness_tier == BayesianDecisionTier::ConfidentNegative {
         return;
     }
-    let steric_3d = resolve_sequon_3d_steric_evidence(
-        env.ctx,
-        env.structural_model,
-        asn_q0,
-        start_1based,
-        env.sorted_ss_u16,
-        env.canon_gaps,
-    );
     let c_term_dist_aa = env.cargo_c_end_1based.saturating_sub(start_1based);
     let tier = classify_nglyc_ost_site(NglycOstSiteInput {
         x_res,
         st_res,
         c_term_dist_aa,
-        steric_3d,
+        steric_3d: Nglyc3dStericEvidence::Unmodeled1d,
     });
-    if !tier.is_ost_accessible() {
-        if loop_sidedness_tier == BayesianDecisionTier::ConfidentPositive
-            && let Nglyc3dStericEvidence::Modeled3d {
-                hse_up,
-                local_fold,
-                disulfide_proximity,
-            } = steric_3d
-        {
-            sterically_filtered.push(StericallyFilteredNglycSite {
-                span: cand_span,
-                hse_up,
-                local_fold,
-                disulfide_proximity,
-                reason: classify_nglyc_steric_filter_reason(hse_up),
-            });
-        }
-        return;
-    }
     let posterior = fuse_nglyc_site_occupancy(NglycBayesianInput {
         x_res,
         st_res,
         c_term_dist_aa,
-        steric_3d,
+        steric_3d: Nglyc3dStericEvidence::Unmodeled1d,
         p_lumenal,
         cost_profile: DecisionCostProfile::LowCostInfoHint,
     });
-    let role = classify_nglyc_site_role(env, asn_q0, start_1based);
+    let role = classify_nglyc_site_role(env, asn_q0, cand_span);
     sites.push(ClassifiedNglycSite {
         span: cand_span,
         tier,
@@ -1073,7 +932,8 @@ fn scan_classified_nglyc_sites(
     ctx: &ContextualMotifContext<'_>,
     loop_sidedness_posteriors: &[pvault_core::biophysics::LoopSidednessPosterior],
     extras: MotifStructuralExtras<'_>,
-) -> (Vec<ClassifiedNglycSite>, Vec<StericallyFilteredNglycSite>) {
+    imgt_v_windows: &[ConstructSpan1],
+) -> Vec<ClassifiedNglycSite> {
     let residues = ctx.construct_slice.residues();
     let (mature_s0, mature_e0) =
         resolve_mature_post_sp_slice_bounds(residues.len(), ctx.sp_cleavage_pos, ctx.mature_span);
@@ -1084,47 +944,30 @@ fn scan_classified_nglyc_sites(
         .target_core_bounds
         .or(ctx.mature_span)
         .map_or(seq_len_u16, |sp| sp.end_1based());
-    let mut sorted_ss_u16: Vec<u16> = ctx
-        .disulfide_bonded_residues
-        .iter()
-        .map(|p| p.get())
-        .collect();
-    sorted_ss_u16.sort_unstable();
-    sorted_ss_u16.dedup();
-    let canon_gaps = ctx
-        .atoms0
-        .map(|atoms| canonicalize_polymer_gap_runs(ctx.gap_runs, atoms.len()));
     let env = NglycSequonScanEnv {
         ctx,
         loop_sidedness_posteriors,
         structural_model: extras.structural_model,
         pdom_ig_spans: extras.pdom_ig_spans,
+        pdom_v_set_spans: extras.pdom_v_set_spans,
+        pdom_c1_set_spans: extras.pdom_c1_set_spans,
+        imgt_v_windows,
         ig_class: extras.ig_class,
         tm_spans: &tm_spans,
         cargo_c_end_1based,
-        sorted_ss_u16: &sorted_ss_u16,
-        canon_gaps: canon_gaps.as_deref().unwrap_or(&[]),
     };
 
     let mut sites = Vec::new();
-    let mut sterically_filtered = Vec::new();
     for (rel_i, w) in residues[mature_s0..mature_e0].windows(4).enumerate() {
         if w[0] == Residue::N
             && w[1] != Residue::P
             && matches!(w[2], Residue::S | Residue::T)
             && w[3] != Residue::P
         {
-            evaluate_single_nglyc_sequon(
-                &env,
-                mature_s0 + rel_i,
-                w[1],
-                w[2],
-                &mut sites,
-                &mut sterically_filtered,
-            );
+            evaluate_single_nglyc_sequon(&env, mature_s0 + rel_i, w[1], w[2], &mut sites);
         }
     }
-    (sites, sterically_filtered)
+    sites
 }
 
 /// Builds sorted 1-based `(start, end)` `TransmembraneHelix` intervals from `topology_spans`.
@@ -1174,134 +1017,6 @@ fn is_span_refuted_in_3d(
     refuted_3d_metal_spans
         .iter()
         .any(|&(rid, [rs, re])| rid == motif_id && rs <= start_pos && end_pos <= re)
-}
-
-/// Returns `true` iff a secreted Furin/PCSK cleavage span (`R-x-[KR]-R|X`) has its modeled
-/// scissile-bond residues (`P1` and `P1'`) confirmed inside rigid Kabsch–Sander DSSP secondary
-/// structure (`Helix | Sheet`), suppressing buried non-loop false positives while preserving
-/// unmodeled and coil/turn sites (`INV-2`).
-fn is_furin_cleavage_locked_in_dssp_core(
-    ctx: &ContextualMotifContext<'_>,
-    span: ConstructSpan1,
-    dssp_states: &mut Option<Vec<pvault_core::types::SecondaryStructure>>,
-) -> bool {
-    let Some(atoms) = ctx.atoms0 else {
-        return false;
-    };
-    let residues = ctx.construct_slice.residues();
-    let seq_len = residues.len();
-    let s0 = usize::from(span.start_1based().saturating_sub(1));
-    let span_len = usize::from(span.len_u16());
-    let p1_q0 = if span_len >= 4 {
-        s0 + 3
-    } else {
-        usize::from(span.end_1based().saturating_sub(1))
-    };
-    if p1_q0 >= seq_len {
-        return false;
-    }
-    let map_q_to_a = |q0: usize| -> Option<usize> {
-        if let Some(proj) = ctx.projection {
-            proj.construct_to_atom_usize(q0)
-        } else {
-            (atoms.len() == seq_len).then_some(q0)
-        }
-    };
-    let Some(a1) = map_q_to_a(p1_q0) else {
-        return false;
-    };
-    let a2_opt = if p1_q0 + 1 < seq_len {
-        let Some(a2) = map_q_to_a(p1_q0 + 1) else {
-            return false;
-        };
-        Some(a2)
-    } else {
-        None
-    };
-
-    let states = dssp_states.get_or_insert_with(|| {
-        let res_opt = (atoms.len() == seq_len && ctx.projection.is_none()).then_some(residues);
-        pvault_3d::dssp::compute_dssp_secondary_structure_with_gaps(atoms, res_opt, ctx.gap_runs)
-            .states
-    });
-    let is_core = |a_idx: usize| {
-        matches!(
-            states.get(a_idx).copied(),
-            Some(
-                pvault_core::types::SecondaryStructure::Helix
-                    | pvault_core::types::SecondaryStructure::Sheet
-            )
-        )
-    };
-    is_core(a1) && a2_opt.is_none_or(is_core)
-}
-
-/// Returns the modeled 3D `HSE-up` count at construct position `q0` (from composite `structural_model`
-/// when present, else single-template `ctx.atoms0`), returning `None` if unmodeled or non-finite.
-fn resolve_construct_pos_3d_hse_up(
-    ctx: &ContextualMotifContext<'_>,
-    structural_model: Option<&ChainStructuralModel>,
-    q0: usize,
-) -> Option<u8> {
-    if let Some(model) = structural_model
-        && !model.domains.is_empty()
-    {
-        let (dom, local_q0) = model.resolve_domain_at_construct0(q0)?;
-        let a_idx = dom.projection.construct_to_atom_usize(local_q0)?;
-        return dom
-            .per_res_hse
-            .get(a_idx)
-            .map(|s| s.hse_up)
-            .or_else(|| compute_single_residue_hse_up(dom.template.atoms0.as_slice(), a_idx));
-    }
-    let atoms = ctx.atoms0?;
-    let seq_len = ctx.construct_slice.residues().len();
-    let a_idx = if let Some(proj) = ctx.projection {
-        proj.construct_to_atom_usize(q0)?
-    } else {
-        (atoms.len() == seq_len).then_some(q0)?
-    };
-    compute_single_residue_hse_up(atoms, a_idx)
-}
-
-/// Returns `true` iff a `@furin_dibasic` scissile bond (`P1` Arg and existing `P1'`) is deeply
-/// buried in a folded 3D core (`HSE-up > SURFACE_LIABILITY_HSE_UP_MAX = 12`).
-///
-/// Strict fail-open parity with [`is_furin_cleavage_locked_in_dssp_core`]: whenever `P1'` exists
-/// in the construct sequence (`p1_q0 + 1 < seq_len`) and is unmodeled in 3D (missing density /
-/// flexible cleavage loop / domain boundary gap), returns `false` (exposed `Warning`). Only when
-/// `p1_q0 + 1 >= seq_len` is `P1'` vacuously satisfied.
-fn is_furin_scissile_bond_buried_in_3d(
-    ctx: &ContextualMotifContext<'_>,
-    structural_model: Option<&ChainStructuralModel>,
-    span: ConstructSpan1,
-) -> bool {
-    let seq_len = ctx.construct_slice.residues().len();
-    let s0 = usize::from(span.start_1based().saturating_sub(1));
-    let span_len = usize::from(span.len_u16());
-    let p1_q0 = if span_len >= 4 {
-        s0 + 3
-    } else {
-        usize::from(span.end_1based().saturating_sub(1))
-    };
-    if p1_q0 >= seq_len {
-        return false;
-    }
-    let Some(hse_p1) = resolve_construct_pos_3d_hse_up(ctx, structural_model, p1_q0) else {
-        return false;
-    };
-    if hse_p1 <= pvault_3d::SURFACE_LIABILITY_HSE_UP_MAX {
-        return false;
-    }
-    if p1_q0 + 1 < seq_len {
-        let Some(hse_p1_prime) = resolve_construct_pos_3d_hse_up(ctx, structural_model, p1_q0 + 1)
-        else {
-            return false;
-        };
-        hse_p1_prime > pvault_3d::SURFACE_LIABILITY_HSE_UP_MAX
-    } else {
-        true
-    }
 }
 
 /// Scans non-overlapping Lefranc et al. (2003) IMGT V-domain framework triad spans
@@ -1380,47 +1095,10 @@ fn collect_imgt_v_domain_triad_spans(residues: &[Residue]) -> Vec<ConstructSpan1
     out
 }
 
-/// Evaluates all in-core non-DSSP-locked `@furin_dibasic` spans with actionable-first precedence:
-/// returns `(span, EndogenousFurinOrSea)` if ANY span is exposed and outside folded Ig/Fab domains,
-/// else `(span, EndogenousFurinFoldedOrBuried)` if any folded/buried span exists, else `None`.
-fn select_furin_dibasic_span_and_kind(
-    spans: &[ConstructSpan1],
-    ctx: &ContextualMotifContext<'_>,
-    extras: MotifStructuralExtras<'_>,
-    imgt_v_spans: &[ConstructSpan1],
-    dssp_states: &mut Option<Vec<pvault_core::types::SecondaryStructure>>,
-) -> Option<(ConstructSpan1, ProteaseLiabilityKind)> {
-    let mut first_folded_or_buried: Option<ConstructSpan1> = None;
-    for &sp in spans {
-        let in_core = ctx.target_core_bounds.is_none_or(|core| {
-            sp.start_1based() >= core.start_1based() && sp.end_1based() <= core.end_1based()
-        });
-        if !in_core || is_furin_cleavage_locked_in_dssp_core(ctx, sp, dssp_states) {
-            continue;
-        }
-        let in_pfam_ig = extras.pdom_ig_spans.iter().any(|ig| ig.overlaps(sp));
-        let in_imgt_v = imgt_v_spans
-            .iter()
-            .any(|v| sp.start_1based() >= v.start_1based() && sp.end_1based() <= v.end_1based());
-        let buried_3d = is_furin_scissile_bond_buried_in_3d(ctx, extras.structural_model, sp);
-        if in_pfam_ig || in_imgt_v || buried_3d {
-            if first_folded_or_buried.is_none() {
-                first_folded_or_buried = Some(sp);
-            }
-        } else {
-            return Some((sp, ProteaseLiabilityKind::EndogenousFurinOrSea));
-        }
-    }
-    first_folded_or_buried.map(|sp| (sp, ProteaseLiabilityKind::EndogenousFurinFoldedOrBuried))
-}
-
 fn append_curated_liability_motifs(
     ctx: &ContextualMotifContext<'_>,
-    extras: MotifStructuralExtras<'_>,
-    imgt_v_spans: &[ConstructSpan1],
     active_metal_spans: &[pvault_core::prosite::StructuralMetalMotifSpan],
     nglyc_sites: &[ClassifiedNglycSite],
-    dssp_states: &mut Option<Vec<pvault_core::types::SecondaryStructure>>,
     liability_motifs: &mut Vec<StructuredLiabilityMotif>,
 ) {
     let purely_cytosolic = ctx.intent == ConstructCompartmentIntent::Cytosolic
@@ -1428,11 +1106,6 @@ fn append_curated_liability_motifs(
         && ctx.tm_helices == 0;
 
     for hit in pvault_core::prosite::scan_curated_construct_liability_motifs(ctx.construct_slice) {
-        if hit.motif_id == pvault_core::prosite::CuratedLiabilityMotifId::FurinDibasic
-            && ctx.intent != ConstructCompartmentIntent::Secreted
-        {
-            continue;
-        }
         if purely_cytosolic && hit.motif_id.is_secretory_compartment_only() {
             continue;
         }
@@ -1441,23 +1114,6 @@ fn append_curated_liability_motifs(
             .iter()
             .any(|m| m.display.starts_with(&prefix))
         {
-            continue;
-        }
-        if hit.motif_id == pvault_core::prosite::CuratedLiabilityMotifId::FurinDibasic {
-            if let Some((sp, kind)) = select_furin_dibasic_span_and_kind(
-                &hit.spans,
-                ctx,
-                extras,
-                imgt_v_spans,
-                dssp_states,
-            ) {
-                liability_motifs.push(StructuredLiabilityMotif::from_parts_with_kind(
-                    hit.motif_id.as_str(),
-                    hit.name,
-                    Some(sp),
-                    kind,
-                ));
-            }
             continue;
         }
         let chosen_span = hit.spans.iter().find(|&&sp| {
@@ -1595,6 +1251,8 @@ fn append_bayesian_pdom_cofactors(
 pub(crate) struct MotifStructuralExtras<'a> {
     pub(crate) structural_model: Option<&'a ChainStructuralModel>,
     pub(crate) pdom_ig_spans: &'a [ConstructSpan1],
+    pub(crate) pdom_v_set_spans: &'a [ConstructSpan1],
+    pub(crate) pdom_c1_set_spans: &'a [ConstructSpan1],
     pub(crate) pdom_znf_spans: &'a [ConstructSpan1],
     pub(crate) ig_class: super::biology::IgBiologyClass,
 }
@@ -1643,7 +1301,6 @@ fn collect_fe_s_motif_spans(
 struct CatalogMotifCollectEnv<'a> {
     ctx: &'a ContextualMotifContext<'a>,
     extras: MotifStructuralExtras<'a>,
-    imgt_v_spans: &'a [ConstructSpan1],
     fe_s_motif_spans: &'a [ConstructSpan1],
     seg_low_complexity_cargo: bool,
 }
@@ -1660,10 +1317,15 @@ pub(crate) fn partition_chain_motifs_with_posteriors_and_extras(
     let residues = ctx.construct_slice.residues();
     let seg_low_complexity_cargo =
         is_extreme_low_complexity_homopolymer(resolve_seg_cargo_slice(ctx));
-    let (nglyc_sites, sterically_filtered_nglyc_sites) =
-        scan_classified_nglyc_sites(ctx, loop_sidedness_posteriors, extras);
+    let imgt_v_windows = if ctx.intent == ConstructCompartmentIntent::Secreted {
+        let triads = collect_imgt_v_domain_triad_spans(residues);
+        expand_imgt_v_domain_windows(residues, &triads, extras.pdom_c1_set_spans)
+    } else {
+        Vec::new()
+    };
+    let nglyc_sites =
+        scan_classified_nglyc_sites(ctx, loop_sidedness_posteriors, extras, &imgt_v_windows);
     let mut ploop_spans: Vec<[u16; 2]> = Vec::new();
-    let mut dssp_states: Option<Vec<pvault_core::types::SecondaryStructure>> = None;
 
     let active_metal_spans: Vec<pvault_core::prosite::StructuralMetalMotifSpan> =
         pvault_core::prosite::extract_curated_structural_metal_clusters(residues)
@@ -1677,16 +1339,10 @@ pub(crate) fn partition_chain_motifs_with_posteriors_and_extras(
                 )
             })
             .collect();
-    let imgt_v_spans = if ctx.intent == ConstructCompartmentIntent::Secreted {
-        collect_imgt_v_domain_triad_spans(residues)
-    } else {
-        Vec::new()
-    };
     let fe_s_motif_spans = collect_fe_s_motif_spans(matched_motifs, &active_metal_spans);
     let env = CatalogMotifCollectEnv {
         ctx,
         extras,
-        imgt_v_spans: &imgt_v_spans,
         fe_s_motif_spans: &fe_s_motif_spans,
         seg_low_complexity_cargo,
     };
@@ -1695,7 +1351,6 @@ pub(crate) fn partition_chain_motifs_with_posteriors_and_extras(
         collect_matched_catalog_motif(
             m,
             &env,
-            &mut dssp_states,
             &mut ploop_spans,
             &mut liability_motifs,
             &mut cofactors,
@@ -1746,11 +1401,8 @@ pub(crate) fn partition_chain_motifs_with_posteriors_and_extras(
 
     append_curated_liability_motifs(
         ctx,
-        extras,
-        &imgt_v_spans,
         &active_metal_spans,
         &nglyc_sites,
-        &mut dssp_states,
         &mut liability_motifs,
     );
     append_sea_autoproteolysis_if_eligible(ctx, &ploop_spans, &mut liability_motifs);
@@ -1758,14 +1410,12 @@ pub(crate) fn partition_chain_motifs_with_posteriors_and_extras(
         liability_motifs,
         cofactors,
         nglyc_sites,
-        sterically_filtered_nglyc_sites,
     }
 }
 
 fn collect_matched_catalog_motif(
     m: &pvault_query::prosite::MatchedCatalogMotifDto,
     env: &CatalogMotifCollectEnv<'_>,
-    dssp_states: &mut Option<Vec<pvault_core::types::SecondaryStructure>>,
     ploop_spans: &mut Vec<[u16; 2]>,
     liability_motifs: &mut Vec<StructuredLiabilityMotif>,
     cofactors: &mut Vec<CofactorAnnotationDto>,
@@ -1781,33 +1431,12 @@ fn collect_matched_catalog_motif(
         pvault_query::prosite::MotifCategory::ConstructLiability
             | pvault_query::prosite::MotifCategory::ProteaseCleavage
     ) {
-        if m.id == "furin_dibasic" && ctx.intent != ConstructCompartmentIntent::Secreted {
-            return;
-        }
-        // Single `@free_dithiol_cx2c` and `@n_glycosylation` emitter (`INV-COF-SSOT-REDOX-3`,
-        // `INV-PR1-NGLYC-STERIC-RECONCILE-4`): defer both to `append_curated_liability_motifs` so
-        // 3D redox-occupied Cys filtering and 3D OST steric/sidedness gating apply uniformly.
+        // Single `@free_dithiol_cx2c` and `@n_glycosylation` emitter (`INV-COF-SSOT-REDOX-3`):
+        // defer both to `append_curated_liability_motifs`.
         if m.id == "free_dithiol_cx2c" || m.id == "n_glycosylation" {
             return;
         }
         let handle_tag = m.handle.strip_prefix('@').unwrap_or(m.handle.as_str());
-        if m.id == "furin_dibasic" {
-            if let Some((sp, kind)) = select_furin_dibasic_span_and_kind(
-                &m.spans,
-                ctx,
-                env.extras,
-                env.imgt_v_spans,
-                dssp_states,
-            ) {
-                liability_motifs.push(StructuredLiabilityMotif::from_parts_with_kind(
-                    handle_tag,
-                    &m.name,
-                    Some(sp),
-                    kind,
-                ));
-            }
-            return;
-        }
         let first_core_span = if m.spans.is_empty() {
             None
         } else {
@@ -2146,83 +1775,6 @@ mod tests {
         );
         assert_eq!(cyto_cofactors.len(), 1);
         assert_eq!(cyto_cofactors[0].provenance, CofactorProvenance::Geometry3d);
-    }
-
-    #[test]
-    fn test_furin_dibasic_dssp_loop_gate_suppresses_helix_and_preserves_coil_and_unmodeled() {
-        use core::f32::consts::PI;
-
-        fn make_ctx<'a>(
-            poly: PolypeptideSlice<'a>,
-            atoms0: Option<&'a [pvault_3d::nerf::BackboneResidueAtoms]>,
-        ) -> ContextualMotifContext<'a> {
-            ContextualMotifContext {
-                construct_slice: poly,
-                intent: ConstructCompartmentIntent::Secreted,
-                has_signal_peptide: false,
-                sp_cleavage_pos: None,
-                tm_helices: 0,
-                target_core_bounds: None,
-                mature_span: None,
-                topology_spans: &[],
-                atoms0,
-                gap_runs: &[],
-                projection: None,
-                states_3di: None,
-                refuted_3d_metal_spans: &[],
-                metal_coordinated_residues: &[],
-                disulfide_bonded_residues: &[],
-                redox_occupied_cys_1based: &[],
-                has_full_cov_exp_pdb: false,
-                verified_3d_cofactors: &[],
-                pdom_sea_spans: &[],
-                pdom_cofactors: &[],
-                has_cytochrome_c_pdom: false,
-                raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
-            }
-        }
-
-        // 16-aa sequence with R-A-K-R-S at positions 7..=11 (scissile bond R10|S11)
-        let seq: Vec<Residue> = b"AAAAAARAKRSAAAAA"
-            .iter()
-            .map(|&b| Residue::from_ascii(b).expect("valid aa"))
-            .collect();
-        let poly = PolypeptideSlice::full_length(&seq);
-
-        // 1. Unmodeled (no 3D atoms) -> Furin warning preserved
-        let unmodeled = partition_chain_motifs(&[], &make_ctx(poly, None));
-        assert!(
-            unmodeled
-                .liability_motifs
-                .iter()
-                .any(|m| m.display.contains("@furin_dibasic")),
-            "Unmodeled secreted Furin site must remain active"
-        );
-
-        // 2. Ideal alpha-helix across the entire 16-aa chain -> R10|S11 locked in DSSP Helix -> suppressed
-        let helix_angles = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); seq.len()];
-        let helix_atoms = pvault_3d::nerf::synthesize_ideal_backbone(&seq, &helix_angles);
-        let helical = partition_chain_motifs(&[], &make_ctx(poly, Some(&helix_atoms)));
-        assert!(
-            !helical
-                .liability_motifs
-                .iter()
-                .any(|m| m.display.contains("@furin_dibasic")),
-            "Furin site buried inside rigid DSSP alpha-helix must be suppressed: {:?}",
-            helical.liability_motifs
-        );
-
-        // 3. Extended coil/loop (no partner strand, no helix H-bonds) -> Furin warning preserved
-        let loop_angles = vec![(-75.0 * PI / 180.0, 145.0 * PI / 180.0, PI); seq.len()];
-        let loop_atoms = pvault_3d::nerf::synthesize_ideal_backbone(&seq, &loop_angles);
-        let coiled = partition_chain_motifs(&[], &make_ctx(poly, Some(&loop_atoms)));
-        assert!(
-            coiled
-                .liability_motifs
-                .iter()
-                .any(|m| m.display.contains("@furin_dibasic")),
-            "Furin site in exposed DSSP coil/loop must remain active"
-        );
     }
 
     #[test]

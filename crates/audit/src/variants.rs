@@ -230,13 +230,18 @@ impl VariantColloidalGate {
 }
 
 /// Internal biological cysteine-protection context excluding native `FullIgHeavy` core-hinge
-/// `C-x(2)-C` disulfides (`INV-HINGE-CYS-SCRUB-EXCLUSION-3`) and putative conserved disulfides on
-/// lower-resolution/homolog templates (`INV-3D-PUTATIVE-CONSERVED-DISULFIDE-LOWRES-2`) from
-/// mutagenic `cys_scrubbed` variants.
+/// `C-x(2)-C` disulfides (`INV-HINGE-CYS-SCRUB-EXCLUSION-3`), `RW-1` universal monomeric secreted
+/// protected cysteines (low-pLDDT `< 70` loop, `PF07654`/`C1-set` Ig-constant + tail, `CPPCP`
+/// hinge), and putative conserved disulfides on lower-resolution/homolog templates
+/// (`INV-3D-PUTATIVE-CONSERVED-DISULFIDE-LOWRES-2`) from mutagenic `cys_scrubbed` variants.
 #[derive(Copy, Clone, Debug, Default)]
 pub(crate) struct VariantProtectedCys<'a> {
     pub(crate) ig_class: IgBiologyClass,
     pub(crate) putative_lowres_conserved_disulfides: &'a [PutativeConservedDisulfidePair],
+    /// Sorted 1-based expressed positions protected under the universal secreted-monomer Cys
+    /// invariant (`RW-1`: monomeric low-pLDDT `< 70` loop, Ig-constant `PF07654` + tail, or `IgG`
+    /// hinge `CPPCP`, across both `SingleCopy` and `MultiCopy`).
+    pub(crate) monomeric_secreted_protected_cys: &'a [ConstructPos1],
 }
 
 fn collect_gated_cys_scrub_candidates(
@@ -266,6 +271,10 @@ fn collect_gated_cys_scrub_candidates(
                     ctx.raw_residues,
                     cys.residue_1based,
                 ))
+            || protected_cys
+                .monomeric_secreted_protected_cys
+                .binary_search(&cys.residue_1based)
+                .is_ok()
             || protected_cys
                 .putative_lowres_conserved_disulfides
                 .iter()

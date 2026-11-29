@@ -1091,9 +1091,6 @@ impl CargoToExpressedFrame {
         for site in &mut motifs.nglyc_sites {
             site.span = self.shift_span(site.span);
         }
-        for site in &mut motifs.sterically_filtered_nglyc_sites {
-            site.span = self.shift_span(site.span);
-        }
         for cof in &mut motifs.cofactors {
             cof.binding_span = cof.binding_span.map(|sp| self.shift_span(sp));
         }

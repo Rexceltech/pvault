@@ -86,7 +86,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         ctx: BackupOrthologQueryCtx<'_>,
     ) -> BackupOrthologCollection {
         let query_residues = query_slice.residues();
-        if top_hit.cov_query < 80
+        if ctx.query_is_omp_beta_barrel
+            || top_hit.cov_query < 80
             || query_residues.is_empty()
             || self.reader().entity_kind() != pvault_core::types::VaultEntityKind::FullLengthProtein
         {
@@ -138,8 +139,27 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             if !is_within_ortholog_mature_length_window(cand_mature_len, q_mature_len) {
                 continue;
             }
+            if is_same_species_truncated_candidate(
+                meta,
+                cand.sid,
+                ctx.query_tax_id,
+                cand_mature_len,
+                q_mature_len,
+            ) {
+                continue;
+            }
+            if let Ok((_, desc)) = meta.get_header(cand.sid)
+                && (header_indicates_fragment(&desc) || header_indicates_omp_beta_barrel(&desc))
+            {
+                continue;
+            }
+            if candidate_has_omp_beta_barrel_pdom(self.reader(), cand.sid) {
+                continue;
+            }
             let bio = BiophysicsSummaryDto::from_polypeptide(cand_poly);
-            if is_non_improving_backup_ortholog(ctx.q_bio, &bio) {
+            if is_pure_idp_candidate(&bio, cand_mature_len, seq_scratch.len())
+                || is_non_improving_backup_ortholog(ctx.q_bio, &bio)
+            {
                 continue;
             }
             let pct_id_to_query =
@@ -265,6 +285,125 @@ pub(crate) struct BackupOrthologQueryCtx<'a> {
     pub(crate) q_bio: &'a BiophysicsSummaryDto,
     pub(crate) q_mature_len: u32,
     pub(crate) paired_tax_ids: &'a [TaxId],
+    /// Verified same-protein species `TaxId` of the query (`Some` only on exact/near-exact anchors
+    /// `>= 98%` ID / `>= 90%` coverage; `None` on blind or remote queries so cross-species
+    /// centroids never falsely exclude valid orthologs).
+    pub(crate) query_tax_id: Option<TaxId>,
+    /// `true` iff the query chain itself is classified as an outer-membrane β-barrel (`OmpF`/`OmpA`),
+    /// suppressing soluble 0-TM backup ortholog recommendations uniformly.
+    pub(crate) query_is_omp_beta_barrel: bool,
+}
+
+/// Returns `true` iff `haystack` contains ASCII lowercase `word_lower` delimited by non-ASCII-alphanumeric
+/// boundaries (preventing substring collisions such as `"porin"` inside `"cyclosporin"` / `"nucleoporin"`).
+fn contains_ascii_word_ci(haystack: &str, word_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = word_lower.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return false;
+    }
+    for i in 0..=(h.len() - n.len()) {
+        let matches = h[i..i + n.len()]
+            .iter()
+            .zip(n.iter())
+            .all(|(&hb, &nb)| hb.to_ascii_lowercase() == nb);
+        if !matches {
+            continue;
+        }
+        let left_ok = i == 0 || !h[i - 1].is_ascii_alphanumeric();
+        let right_idx = i + n.len();
+        let right_ok = right_idx == h.len() || !h[right_idx].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` iff `desc` annotates a truncated fragment entry (e.g., `UniProt` `"(Fragment)"`).
+#[inline]
+#[must_use]
+pub(crate) fn header_indicates_fragment(desc: &str) -> bool {
+    contains_ascii_word_ci(desc, "fragment")
+}
+
+/// Returns `true` iff `desc` identifies an outer-membrane β-barrel / porin protein while avoiding
+/// false substring exclusions on soluble proteins (`"cyclosporin"`, `"nucleoporin"`).
+#[must_use]
+pub(crate) fn header_indicates_omp_beta_barrel(desc: &str) -> bool {
+    let lower = desc.to_ascii_lowercase();
+    if lower.contains("outer membrane")
+        || lower.contains("outer-membrane")
+        || lower.contains("beta-barrel")
+        || lower.contains("β-barrel")
+        || contains_ascii_word_ci(desc, "porin")
+    {
+        return true;
+    }
+    desc.split(|c: char| c.is_ascii_whitespace() || matches!(c, '(' | ')' | '[' | ']' | ',' | ';'))
+        .any(|tok| {
+            let trimmed = tok.trim();
+            !trimmed.is_empty() && pvault_core::types::is_pfam_outer_membrane_beta_barrel(trimmed)
+        })
+}
+
+/// Returns `true` iff candidate `sid` shares `query_tax_id` (verified same species) AND has a
+/// shorter mature length than `q_mature_len` (same-species truncated fragment / shorter isoform).
+fn is_same_species_truncated_candidate(
+    meta: &pvault_storage::metadata::MetadataIndex,
+    sid: SeqId,
+    query_tax_id: Option<TaxId>,
+    cand_mature_len: u32,
+    q_mature_len: u32,
+) -> bool {
+    let Some(q_tid) = query_tax_id else {
+        return false;
+    };
+    if cand_mature_len >= q_mature_len {
+        return false;
+    }
+    meta.species_tax_id_for_seq(sid)
+        .or_else(|| meta.seq_tax_id(sid))
+        == Some(q_tid)
+}
+
+/// Returns `true` iff candidate `bio` is a pure intrinsically disordered protein (`>= 70%`
+/// dimensionally homogeneous mature-to-mature SEG20 disorder fraction).
+#[inline]
+#[must_use]
+pub(crate) fn is_pure_idp_candidate(
+    bio: &BiophysicsSummaryDto,
+    cand_mature_len: u32,
+    raw_seq_len: usize,
+) -> bool {
+    let denom_len = if cand_mature_len > 0 {
+        u64::from(cand_mature_len)
+    } else {
+        u64::try_from(raw_seq_len).unwrap_or(u64::MAX)
+    };
+    denom_len > 0 && u64::from(bio.longest_idr).saturating_mul(10) >= denom_len.saturating_mul(7)
+}
+
+/// Checks optional `.pdom` CSR domain annotations for `sid` (failing open cleanly when no `.pdom`
+/// sidecar is attached) and returns `true` iff any family matches an outer-membrane β-barrel.
+fn candidate_has_omp_beta_barrel_pdom<S: VaultStorage>(
+    reader: &pvault_storage::reader::VaultReader<S>,
+    sid: SeqId,
+) -> bool {
+    if reader.domain_sidecar().is_none() {
+        return false;
+    }
+    let Some(loci) =
+        pvault_query::reader::lookup::collect_pdom_csr_loci_for_seq_id(reader, sid, None)
+    else {
+        return false;
+    };
+    let meta = reader.metadata();
+    loci.into_iter().any(|locus| {
+        pvault_core::types::FamilyId::new(locus.family_id)
+            .and_then(|fid| meta.family_name(fid))
+            .is_some_and(pvault_core::types::is_pfam_outer_membrane_beta_barrel)
+    })
 }
 
 #[derive(Default)]
