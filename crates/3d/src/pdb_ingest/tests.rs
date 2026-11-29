@@ -2507,3 +2507,522 @@ DBREF  9CHM A  263   265  UNP    P07550   ADRB2_HUMAN    263    265\n",
     );
     assert_ne!(segs[2].flags & REF_SEG_FLAG_PRIMARY_ACC, 0);
 }
+
+#[test]
+fn test_pv3dcof2_cah2_zn_b22_separate_spans_and_class_gated_flags() {
+    // CAH2-like chain:
+    // - Residues 1..3 (indices 0,1,2): 3 HIS residues coordinating ZN (101) at (0,0,0), with
+    //   HIS 1 NE2 at 1.98 Å (proving dative <=2.0 Å Zn-N bond does NOT set COVALENT_LINK!).
+    // - Residues 4..6 (indices 3,4,5): pocket around small-molecule B22 (102) at (30,0,0) (>4.5 Å
+    //   from ZN), including HIS 4 NE2, ASP 5 OD1, and GLU 6 OE1 within <=4.0 Å of B22
+    //   (proving B22 does NOT get COORD_VALENCE_VERIFIED despite >=3 donors & >=2 HIS/ASP/GLU!).
+    let cif = br"data_1CAH
+_entry.id 1CAH
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.B_iso_or_equiv
+_atom_site.auth_asym_id
+_atom_site.pdbx_PDB_model_num
+ATOM 1 N N . HIS A 1 ? 5.0 0.0 0.0 15.0 A 1
+ATOM 2 C CA . HIS A 1 ? 6.0 0.0 0.0 15.0 A 1
+ATOM 3 C C . HIS A 1 ? 6.5 1.4 0.0 15.0 A 1
+ATOM 4 N NE2 . HIS A 1 ? 1.98 0.0 0.0 15.0 A 1
+ATOM 5 N N . HIS A 2 ? 0.0 5.0 0.0 15.0 A 1
+ATOM 6 C CA . HIS A 2 ? 0.0 6.0 0.0 15.0 A 1
+ATOM 7 C C . HIS A 2 ? 1.4 6.5 0.0 15.0 A 1
+ATOM 8 N NE2 . HIS A 2 ? 0.0 2.10 0.0 15.0 A 1
+ATOM 9 N N . HIS A 3 ? 0.0 0.0 5.0 15.0 A 1
+ATOM 10 C CA . HIS A 3 ? 0.0 0.0 6.0 15.0 A 1
+ATOM 11 C C . HIS A 3 ? 1.4 0.0 6.5 15.0 A 1
+ATOM 12 N NE2 . HIS A 3 ? 0.0 0.0 2.15 15.0 A 1
+ATOM 13 N N . HIS A 4 ? 35.0 0.0 0.0 15.0 A 1
+ATOM 14 C CA . HIS A 4 ? 36.0 0.0 0.0 15.0 A 1
+ATOM 15 C C . HIS A 4 ? 36.5 1.4 0.0 15.0 A 1
+ATOM 16 N NE2 . HIS A 4 ? 33.1 0.0 0.0 15.0 A 1
+ATOM 17 N N . ASP A 5 ? 30.0 5.0 0.0 15.0 A 1
+ATOM 18 C CA . ASP A 5 ? 30.0 6.0 0.0 15.0 A 1
+ATOM 19 C C . ASP A 5 ? 31.4 6.5 0.0 15.0 A 1
+ATOM 20 O OD1 . ASP A 5 ? 30.0 3.2 0.0 15.0 A 1
+ATOM 21 N N . GLU A 6 ? 30.0 0.0 5.0 15.0 A 1
+ATOM 22 C CA . GLU A 6 ? 30.0 0.0 6.0 15.0 A 1
+ATOM 23 C C . GLU A 6 ? 31.4 0.0 6.5 15.0 A 1
+ATOM 24 O OE1 . GLU A 6 ? 30.0 0.0 3.3 15.0 A 1
+HETATM 25 ZN ZN . ZN B 101 ? 0.0 0.0 0.0 12.0 B 1
+HETATM 26 C C1 . B22 B 102 ? 30.0 0.0 0.0 18.0 B 1
+HETATM 27 N N1 . B22 B 102 ? 30.5 0.5 0.5 18.0 B 1
+";
+    let chains = parse_mmcif_bytes(cif, Some("1cah.cif")).expect("parse CAH2");
+    assert_eq!(chains.len(), 1);
+    let ch = &chains[0];
+    assert_eq!(ch.ligand_contacts.len(), 2);
+
+    let b22 = ch
+        .ligand_contacts
+        .iter()
+        .find(|l| l.code.as_str() == "B22")
+        .expect("B22 entry");
+    let zn = ch
+        .ligand_contacts
+        .iter()
+        .find(|l| l.code.as_str() == "ZN")
+        .expect("ZN entry");
+
+    assert_eq!(zn.contact_positions, vec![0, 1, 2]);
+    assert_eq!(b22.contact_positions, vec![3, 4, 5]);
+    assert_eq!(zn.chemistry.donor_atom_count, 3);
+    assert_eq!(zn.chemistry.cys_donors, 0);
+    assert_eq!(zn.chemistry.his_asp_glu_donors, 3);
+    assert_eq!(zn.chemistry.min_dist_tenth_a, 20);
+    assert!(zn.chemistry.is_coord_valence_verified());
+    assert!(
+        !zn.chemistry.is_covalent_link(),
+        "dative 1.98 Å Zn-His bond must never trigger organic COVALENT_LINK"
+    );
+    assert!(!zn.chemistry.is_interchain_bridge());
+
+    assert_eq!(b22.chemistry.donor_atom_count, 3);
+    assert_eq!(b22.chemistry.his_asp_glu_donors, 3);
+    assert!(
+        !b22.chemistry.is_coord_valence_verified(),
+        "4.0 Å organic ligand must never receive metal COORD_VALENCE_VERIFIED"
+    );
+    assert!(!b22.chemistry.is_covalent_link());
+}
+
+#[test]
+fn test_pv3dcof2_abl1_interchain_surface_zn() {
+    // ABL1-like 1-donor inter-chain crystal-packing ZN: 1 HIS on Chain A + 2 HIS on Chain B
+    // passes entry-wide INV-COFACTOR-VALENCE-28A; Chain A must record donor_atom_count == 1,
+    // !COORD_VALENCE_VERIFIED, and INTERCHAIN_BRIDGE.
+    let abl1_cif = br"data_1ABL
+_entry.id 1ABL
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.B_iso_or_equiv
+_atom_site.auth_asym_id
+_atom_site.pdbx_PDB_model_num
+ATOM 1 N N . HIS A 1 ? 5.0 0.0 0.0 20.0 A 1
+ATOM 2 C CA . HIS A 1 ? 6.0 0.0 0.0 20.0 A 1
+ATOM 3 C C . HIS A 1 ? 6.5 1.4 0.0 20.0 A 1
+ATOM 4 N NE2 . HIS A 1 ? 2.1 0.0 0.0 20.0 A 1
+ATOM 5 N N . ALA A 2 ? 10.0 0.0 0.0 20.0 A 1
+ATOM 6 C CA . ALA A 2 ? 11.4 0.0 0.0 20.0 A 1
+ATOM 7 C C . ALA A 2 ? 12.0 1.4 0.0 20.0 A 1
+ATOM 8 N N . HIS B 1 ? 0.0 5.0 0.0 20.0 B 1
+ATOM 9 C CA . HIS B 1 ? 0.0 6.0 0.0 20.0 B 1
+ATOM 10 C C . HIS B 1 ? 1.4 6.5 0.0 20.0 B 1
+ATOM 11 N NE2 . HIS B 1 ? 0.0 2.1 0.0 20.0 B 1
+ATOM 12 N N . HIS B 2 ? 0.0 0.0 5.0 20.0 B 1
+ATOM 13 C CA . HIS B 2 ? 0.0 0.0 6.0 20.0 B 1
+ATOM 14 C C . HIS B 2 ? 1.4 0.0 6.5 20.0 B 1
+ATOM 15 N NE2 . HIS B 2 ? 0.0 0.0 2.1 20.0 B 1
+HETATM 16 ZN ZN . ZN C 101 ? 0.0 0.0 0.0 25.0 C 1
+";
+    let abl_chains = parse_mmcif_bytes(abl1_cif, Some("1abl.cif")).expect("parse ABL1");
+    let ch_a = abl_chains
+        .iter()
+        .find(|c| c.chain_label == "A")
+        .expect("chain A");
+    assert_eq!(ch_a.ligand_contacts.len(), 1);
+    let zn_a = &ch_a.ligand_contacts[0];
+    assert_eq!(zn_a.code.as_str(), "ZN");
+    assert_eq!(zn_a.chemistry.donor_atom_count, 1);
+    assert_eq!(zn_a.chemistry.his_asp_glu_donors, 1);
+    assert!(!zn_a.chemistry.is_coord_valence_verified());
+    assert!(!zn_a.chemistry.is_qualifying_biological_metal());
+    assert!(zn_a.chemistry.is_interchain_bridge());
+    assert_eq!(zn_a.contact_positions, vec![0]);
+}
+
+#[test]
+fn test_pv3dcof2_adh1_multisite_permutation_invariance() {
+    // ADH1-like multi-site ZN chain:
+    // - Structural 4-Cys ZN (101) at (0,0,0): residues 0..4
+    // - Catalytic 3-His ZN (102) at (40,0,0): residues 4..7
+    // - Surface 1-His interchain crystal-salt ZN (103) at (80,0,0): residue 7 on Chain A + 2 HIS on Chain B
+    // Must preserve BOTH structural + catalytic contacts ([0,1,2,3,4,5,6]), exclude salt (7),
+    // and report uninflated 4-Cys winning-site chemistry regardless of HETATM row order.
+    let header_and_atoms = "\
+data_1ADH
+_entry.id 1ADH
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.B_iso_or_equiv
+_atom_site.auth_asym_id
+_atom_site.pdbx_PDB_model_num
+ATOM 1 N N . CYS A 1 ? 5.0 0.0 0.0 15.0 A 1
+ATOM 2 C CA . CYS A 1 ? 6.0 0.0 0.0 15.0 A 1
+ATOM 3 C C . CYS A 1 ? 6.5 1.4 0.0 15.0 A 1
+ATOM 4 S SG . CYS A 1 ? 2.3 0.0 0.0 15.0 A 1
+ATOM 5 N N . CYS A 2 ? -5.0 0.0 0.0 15.0 A 1
+ATOM 6 C CA . CYS A 2 ? -6.0 0.0 0.0 15.0 A 1
+ATOM 7 C C . CYS A 2 ? -6.5 1.4 0.0 15.0 A 1
+ATOM 8 S SG . CYS A 2 ? -2.3 0.0 0.0 15.0 A 1
+ATOM 9 N N . CYS A 3 ? 0.0 5.0 0.0 15.0 A 1
+ATOM 10 C CA . CYS A 3 ? 0.0 6.0 0.0 15.0 A 1
+ATOM 11 C C . CYS A 3 ? 1.4 6.5 0.0 15.0 A 1
+ATOM 12 S SG . CYS A 3 ? 0.0 2.3 0.0 15.0 A 1
+ATOM 13 N N . CYS A 4 ? 0.0 0.0 5.0 15.0 A 1
+ATOM 14 C CA . CYS A 4 ? 0.0 0.0 6.0 15.0 A 1
+ATOM 15 C C . CYS A 4 ? 1.4 0.0 6.5 15.0 A 1
+ATOM 16 S SG . CYS A 4 ? 0.0 0.0 2.3 15.0 A 1
+ATOM 17 N N . HIS A 5 ? 45.0 0.0 0.0 15.0 A 1
+ATOM 18 C CA . HIS A 5 ? 46.0 0.0 0.0 15.0 A 1
+ATOM 19 C C . HIS A 5 ? 46.5 1.4 0.0 15.0 A 1
+ATOM 20 N NE2 . HIS A 5 ? 42.1 0.0 0.0 15.0 A 1
+ATOM 21 N N . HIS A 6 ? 40.0 5.0 0.0 15.0 A 1
+ATOM 22 C CA . HIS A 6 ? 40.0 6.0 0.0 15.0 A 1
+ATOM 23 C C . HIS A 6 ? 41.4 6.5 0.0 15.0 A 1
+ATOM 24 N NE2 . HIS A 6 ? 40.0 2.1 0.0 15.0 A 1
+ATOM 25 N N . HIS A 7 ? 40.0 0.0 5.0 15.0 A 1
+ATOM 26 C CA . HIS A 7 ? 40.0 0.0 6.0 15.0 A 1
+ATOM 27 C C . HIS A 7 ? 41.4 0.0 6.5 15.0 A 1
+ATOM 28 N NE2 . HIS A 7 ? 40.0 0.0 2.1 15.0 A 1
+ATOM 29 N N . HIS A 8 ? 85.0 0.0 0.0 15.0 A 1
+ATOM 30 C CA . HIS A 8 ? 86.0 0.0 0.0 15.0 A 1
+ATOM 31 C C . HIS A 8 ? 86.5 1.4 0.0 15.0 A 1
+ATOM 32 N NE2 . HIS A 8 ? 82.1 0.0 0.0 15.0 A 1
+ATOM 33 N N . HIS B 1 ? 80.0 5.0 0.0 15.0 B 1
+ATOM 34 C CA . HIS B 1 ? 80.0 6.0 0.0 15.0 B 1
+ATOM 35 C C . HIS B 1 ? 81.4 6.5 0.0 15.0 B 1
+ATOM 36 N NE2 . HIS B 1 ? 80.0 2.1 0.0 15.0 B 1
+ATOM 37 N N . HIS B 2 ? 80.0 0.0 5.0 15.0 B 1
+ATOM 38 C CA . HIS B 2 ? 80.0 0.0 6.0 15.0 B 1
+ATOM 39 C C . HIS B 2 ? 81.4 0.0 6.5 15.0 B 1
+ATOM 40 N NE2 . HIS B 2 ? 80.0 0.0 2.1 15.0 B 1
+";
+    let het_fwd = "\
+HETATM 41 ZN ZN . ZN C 101 ? 0.0 0.0 0.0 12.0 C 1
+HETATM 42 ZN ZN . ZN C 102 ? 40.0 0.0 0.0 12.0 C 1
+HETATM 43 ZN ZN . ZN C 103 ? 80.0 0.0 0.0 25.0 C 1
+";
+    let het_rev = "\
+HETATM 43 ZN ZN . ZN C 103 ? 80.0 0.0 0.0 25.0 C 1
+HETATM 42 ZN ZN . ZN C 102 ? 40.0 0.0 0.0 12.0 C 1
+HETATM 41 ZN ZN . ZN C 101 ? 0.0 0.0 0.0 12.0 C 1
+";
+    for het_block in [het_fwd, het_rev] {
+        let full = format!("{header_and_atoms}{het_block}");
+        let chains = parse_mmcif_bytes(full.as_bytes(), Some("1adh.cif")).expect("parse ADH1");
+        let ch_a = chains
+            .iter()
+            .find(|c| c.chain_label == "A")
+            .expect("chain A");
+        assert_eq!(ch_a.ligand_contacts.len(), 1);
+        let zn = &ch_a.ligand_contacts[0];
+        assert_eq!(zn.code.as_str(), "ZN");
+        assert_eq!(zn.chemistry.donor_atom_count, 4);
+        assert_eq!(zn.chemistry.cys_donors, 4);
+        assert_eq!(zn.chemistry.his_asp_glu_donors, 0);
+        assert!(zn.chemistry.is_coord_valence_verified());
+        assert!(!zn.chemistry.is_interchain_bridge());
+        assert_eq!(
+            zn.contact_positions,
+            vec![0, 1, 2, 3, 4, 5, 6],
+            "Both authentic ZN pockets must be preserved while excluding 1-donor salt residue 7"
+        );
+    }
+}
+
+const PV3DCOF2_KINASE_MG_BASE_ATOMS: &str = "\
+data_1KIN
+_entry.id 1KIN
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.B_iso_or_equiv
+_atom_site.auth_asym_id
+_atom_site.pdbx_PDB_model_num
+ATOM 1 N N . ASP A 1 ? 5.0 0.0 0.0 15.0 A 1
+ATOM 2 C CA . ASP A 1 ? 6.0 0.0 0.0 15.0 A 1
+ATOM 3 C C . ASP A 1 ? 6.5 1.4 0.0 15.0 A 1
+ATOM 4 O OD1 . ASP A 1 ? 2.1 0.0 0.0 15.0 A 1
+ATOM 5 N N . SER A 2 ? 0.0 5.0 0.0 15.0 A 1
+ATOM 6 C CA . SER A 2 ? 0.0 6.0 0.0 15.0 A 1
+ATOM 7 C C . SER A 2 ? 1.4 6.5 0.0 15.0 A 1
+ATOM 8 O OG . SER A 2 ? 0.0 2.1 0.0 15.0 A 1
+ATOM 9 N N . ASP A 3 ? 30.0 0.0 0.0 15.0 A 1
+ATOM 10 C CA . ASP A 3 ? 31.0 0.0 0.0 15.0 A 1
+ATOM 11 C C . ASP A 3 ? 31.5 1.4 0.0 15.0 A 1
+ATOM 12 O OD1 . ASP A 3 ? 27.1 0.0 0.0 15.0 A 1
+ATOM 13 N N . GLU A 4 ? 25.0 5.0 0.0 15.0 A 1
+ATOM 14 C CA . GLU A 4 ? 25.0 6.0 0.0 15.0 A 1
+ATOM 15 C C . GLU A 4 ? 26.4 6.5 0.0 15.0 A 1
+ATOM 16 O OE1 . GLU A 4 ? 25.0 2.1 0.0 15.0 A 1
+ATOM 17 N N . HIS A 5 ? 65.0 0.0 0.0 15.0 A 1
+ATOM 18 C CA . HIS A 5 ? 66.0 0.0 0.0 15.0 A 1
+ATOM 19 C C . HIS A 5 ? 66.5 1.4 0.0 15.0 A 1
+ATOM 20 N NE2 . HIS A 5 ? 62.1 0.0 0.0 15.0 A 1
+ATOM 21 N N . ASP A 6 ? 60.0 5.0 0.0 15.0 A 1
+ATOM 22 C CA . ASP A 6 ? 60.0 6.0 0.0 15.0 A 1
+ATOM 23 C C . ASP A 6 ? 61.4 6.5 0.0 15.0 A 1
+ATOM 24 O OD1 . ASP A 6 ? 60.0 2.1 0.0 15.0 A 1
+ATOM 25 N N . GLU B 1 ? 60.0 0.0 5.0 15.0 B 1
+ATOM 26 C CA . GLU B 1 ? 60.0 0.0 6.0 15.0 B 1
+ATOM 27 C C . GLU B 1 ? 61.4 0.0 6.5 15.0 B 1
+ATOM 28 O OE1 . GLU B 1 ? 60.0 0.0 2.1 15.0 B 1
+ATOM 29 N N . ALA B 2 ? 60.0 0.0 10.0 15.0 B 1
+ATOM 30 C CA . ALA B 2 ? 61.4 0.0 10.0 15.0 B 1
+ATOM 31 C C . ALA B 2 ? 62.0 1.4 10.0 15.0 B 1
+";
+
+#[test]
+fn test_pv3dcof2_two_metal_mg_q_tier_monotonicity() {
+    let base_atoms = PV3DCOF2_KINASE_MG_BASE_ATOMS;
+    let het_q_vs_bridge_a = "\
+HETATM 32 MG MG . MG C 101 ? 0.0 0.0 0.0 15.0 C 1
+HETATM 33 O O1G . ATP C 201 ? 0.0 0.0 -2.1 15.0 C 1
+HETATM 34 MG MG . MG C 103 ? 60.0 0.0 0.0 15.0 C 1
+";
+    let het_q_vs_bridge_b = "\
+HETATM 34 MG MG . MG C 103 ? 60.0 0.0 0.0 15.0 C 1
+HETATM 33 O O1G . ATP C 201 ? 0.0 0.0 -2.1 15.0 C 1
+HETATM 32 MG MG . MG C 101 ? 0.0 0.0 0.0 15.0 C 1
+";
+    for het in [het_q_vs_bridge_a, het_q_vs_bridge_b] {
+        let cif = format!("{base_atoms}{het}");
+        let chains =
+            parse_mmcif_bytes(cif.as_bytes(), Some("1kin.cif")).expect("parse Q vs bridge");
+        let ch_a = chains
+            .iter()
+            .find(|c| c.chain_label == "A")
+            .expect("chain A");
+        let mg = ch_a
+            .ligand_contacts
+            .iter()
+            .find(|l| l.code.as_str() == "MG")
+            .expect("MG");
+        assert!(mg.chemistry.is_qualifying_biological_metal());
+        assert!(!mg.chemistry.is_interchain_bridge());
+        assert_eq!(mg.chemistry.donor_atom_count, 2);
+        assert_eq!(mg.chemistry.his_asp_glu_donors, 1);
+        assert_eq!(mg.contact_positions, vec![0, 1]);
+    }
+
+    let het_two_mg = "\
+HETATM 32 MG MG . MG C 101 ? 0.0 0.0 0.0 15.0 C 1
+HETATM 33 O O1G . ATP C 201 ? 0.0 0.0 -2.1 15.0 C 1
+HETATM 34 MG MG . MG C 102 ? 25.0 0.0 0.0 15.0 C 1
+HETATM 35 O O2G . ATP C 202 ? 25.0 0.0 -2.1 15.0 C 1
+HETATM 36 MG MG . MG C 103 ? 60.0 0.0 0.0 15.0 C 1
+";
+    let cif_two = format!("{base_atoms}{het_two_mg}");
+    let chains_two = parse_mmcif_bytes(cif_two.as_bytes(), Some("1kin2.cif")).expect("parse 2MG");
+    let ch_a2 = chains_two
+        .iter()
+        .find(|c| c.chain_label == "A")
+        .expect("chain A");
+    let mg2 = ch_a2
+        .ligand_contacts
+        .iter()
+        .find(|l| l.code.as_str() == "MG")
+        .expect("MG");
+    assert_eq!(mg2.chemistry.donor_atom_count, 2);
+    assert!(!mg2.chemistry.is_coord_valence_verified());
+    assert!(mg2.chemistry.is_qualifying_biological_metal());
+    assert_eq!(mg2.contact_positions, vec![0, 1, 2, 3]);
+}
+
+#[test]
+fn test_pv3dcof2_organic_multi_instance_ranking() {
+    // Buried intra-chain ATP pocket (4 contacts, Lys/Ser/backbone) must outrank
+    // an inter-chain crystal-contact ATP touching 2 Glu + 1 His at 3.5 Å.
+    let org_cif = br"data_1ATP
+_entry.id 1ATP
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.B_iso_or_equiv
+_atom_site.auth_asym_id
+_atom_site.pdbx_PDB_model_num
+ATOM 1 N N . LYS A 1 ? 3.0 0.0 0.0 15.0 A 1
+ATOM 2 C CA . LYS A 1 ? 4.0 0.0 0.0 15.0 A 1
+ATOM 3 C C . LYS A 1 ? 4.5 1.4 0.0 15.0 A 1
+ATOM 4 N NZ . LYS A 1 ? 2.8 0.0 0.0 15.0 A 1
+ATOM 5 N N . SER A 2 ? 0.0 3.0 0.0 15.0 A 1
+ATOM 6 C CA . SER A 2 ? 0.0 4.0 0.0 15.0 A 1
+ATOM 7 C C . SER A 2 ? 1.4 4.5 0.0 15.0 A 1
+ATOM 8 O OG . SER A 2 ? 0.0 2.9 0.0 15.0 A 1
+ATOM 9 N N . GLY A 3 ? 0.0 0.0 3.0 15.0 A 1
+ATOM 10 C CA . GLY A 3 ? 0.0 0.0 4.0 15.0 A 1
+ATOM 11 C C . GLY A 3 ? 1.4 0.0 4.5 15.0 A 1
+ATOM 12 N N . ALA A 4 ? -3.0 0.0 0.0 15.0 A 1
+ATOM 13 C CA . ALA A 4 ? -4.0 0.0 0.0 15.0 A 1
+ATOM 14 C C . ALA A 4 ? -4.5 1.4 0.0 15.0 A 1
+ATOM 15 N N . GLU A 5 ? 55.0 0.0 0.0 15.0 A 1
+ATOM 16 C CA . GLU A 5 ? 56.0 0.0 0.0 15.0 A 1
+ATOM 17 C C . GLU A 5 ? 56.5 1.4 0.0 15.0 A 1
+ATOM 18 O OE1 . GLU A 5 ? 53.5 0.0 0.0 15.0 A 1
+ATOM 19 N N . GLU A 6 ? 50.0 5.0 0.0 15.0 A 1
+ATOM 20 C CA . GLU A 6 ? 50.0 6.0 0.0 15.0 A 1
+ATOM 21 C C . GLU A 6 ? 51.4 6.5 0.0 15.0 A 1
+ATOM 22 O OE1 . GLU A 6 ? 50.0 3.5 0.0 15.0 A 1
+ATOM 23 N N . HIS A 7 ? 50.0 0.0 5.0 15.0 A 1
+ATOM 24 C CA . HIS A 7 ? 50.0 0.0 6.0 15.0 A 1
+ATOM 25 C C . HIS A 7 ? 51.4 0.0 6.5 15.0 A 1
+ATOM 26 N NE2 . HIS A 7 ? 50.0 0.0 3.5 15.0 A 1
+ATOM 27 N N . ALA B 1 ? 50.0 0.0 -3.0 15.0 B 1
+ATOM 28 C CA . ALA B 1 ? 50.0 0.0 -4.0 15.0 B 1
+ATOM 29 C C . ALA B 1 ? 51.4 0.0 -4.5 15.0 B 1
+ATOM 30 N N . ALA B 2 ? 50.0 0.0 -8.0 15.0 B 1
+ATOM 31 C CA . ALA B 2 ? 51.4 0.0 -8.0 15.0 B 1
+ATOM 32 C C . ALA B 2 ? 52.0 1.4 -8.0 15.0 B 1
+HETATM 33 C C1 . ATP C 101 ? 0.0 0.0 0.0 15.0 C 1
+HETATM 34 C C1 . ATP C 102 ? 50.0 0.0 0.0 25.0 C 1
+";
+    let org_chains = parse_mmcif_bytes(org_cif, Some("1atp.cif")).expect("parse 1ATP");
+    let ch_a = org_chains
+        .iter()
+        .find(|c| c.chain_label == "A")
+        .expect("chain A");
+    let atp = ch_a
+        .ligand_contacts
+        .iter()
+        .find(|l| l.code.as_str() == "ATP")
+        .expect("ATP");
+    assert!(!atp.chemistry.is_interchain_bridge());
+    assert!(atp.chemistry.has_backbone_donor());
+    assert_eq!(atp.contact_positions, vec![0, 1, 2, 3]);
+}
+
+#[test]
+fn test_pv3dcof2_aconitase_sf4_3cys_no_double_count_and_covalent_hec_pdb_parity() {
+    // 1. Aconitase-like 3-Cys [4Fe-4S] (SF4) with all 8 cluster atoms (4 FE + 4 S):
+    //    3 CYS SG atoms coordinate 3 FE corners within 2.3 Å; even if one SG sits within 2.8 Å
+    //    of multiple cluster atoms, each protein donor atom MUST be counted at most once!
+    let sf4_cif = br"data_1ACO
+_entry.id 1ACO
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.B_iso_or_equiv
+_atom_site.auth_asym_id
+_atom_site.pdbx_PDB_model_num
+ATOM 1 N N . CYS A 1 ? 6.0 1.0 1.0 15.0 A 1
+ATOM 2 C CA . CYS A 1 ? 7.0 1.0 1.0 15.0 A 1
+ATOM 3 C C . CYS A 1 ? 7.5 2.4 1.0 15.0 A 1
+ATOM 4 S SG . CYS A 1 ? 3.3 1.0 1.0 15.0 A 1
+ATOM 5 N N . CYS A 2 ? -6.0 -1.0 1.0 15.0 A 1
+ATOM 6 C CA . CYS A 2 ? -7.0 -1.0 1.0 15.0 A 1
+ATOM 7 C C . CYS A 2 ? -7.5 0.4 1.0 15.0 A 1
+ATOM 8 S SG . CYS A 2 ? -3.3 -1.0 1.0 15.0 A 1
+ATOM 9 N N . CYS A 3 ? 1.0 -6.0 -1.0 15.0 A 1
+ATOM 10 C CA . CYS A 3 ? 1.0 -7.0 -1.0 15.0 A 1
+ATOM 11 C C . CYS A 3 ? 2.4 -7.5 -1.0 15.0 A 1
+ATOM 12 S SG . CYS A 3 ? 1.0 -3.3 -1.0 15.0 A 1
+HETATM 13 FE FE1 . SF4 B 101 ? 1.0 1.0 1.0 12.0 B 1
+HETATM 14 FE FE2 . SF4 B 101 ? -1.0 -1.0 1.0 12.0 B 1
+HETATM 15 FE FE3 . SF4 B 101 ? 1.0 -1.0 -1.0 12.0 B 1
+HETATM 16 FE FE4 . SF4 B 101 ? -1.0 1.0 -1.0 12.0 B 1
+HETATM 17 S S1 . SF4 B 101 ? 1.1 1.1 -1.1 12.0 B 1
+HETATM 18 S S2 . SF4 B 101 ? -1.1 1.1 1.1 12.0 B 1
+HETATM 19 S S3 . SF4 B 101 ? 1.1 -1.1 1.1 12.0 B 1
+HETATM 20 S S4 . SF4 B 101 ? -1.1 -1.1 -1.1 12.0 B 1
+";
+    let chains = parse_mmcif_bytes(sf4_cif, Some("1aco.cif")).expect("parse 1ACO");
+    assert_eq!(chains.len(), 1);
+    let sf4 = chains[0]
+        .ligand_contacts
+        .iter()
+        .find(|l| l.code.as_str() == "SF4")
+        .expect("SF4");
+    assert_eq!(sf4.contact_positions, vec![0, 1, 2]);
+    assert_eq!(sf4.chemistry.donor_atom_count, 3);
+    assert_eq!(sf4.chemistry.cys_donors, 3);
+    assert_eq!(sf4.chemistry.his_asp_glu_donors, 0);
+    assert!(sf4.chemistry.is_coord_valence_verified());
+    assert!(!sf4.chemistry.is_covalent_link());
+
+    // 2. Legacy PDB parity: covalent heme HEC thioether (CYS SG -> HEC CAB at 1.81 Å) + backbone O donor
+    let pdb_hec = "\
+HEADER    CYTOCHROME C                            01-JAN-26   1CYC
+ATOM      1  N   CYS A   1       5.000   0.000   0.000  1.00 15.00           N
+ATOM      2  CA  CYS A   1       6.000   0.000   0.000  1.00 15.00           C
+ATOM      3  C   CYS A   1       6.500   1.400   0.000  1.00 15.00           C
+ATOM      4  O   CYS A   1       3.200   0.000   0.000  1.00 15.00           O
+ATOM      5  SG  CYS A   1       1.810   0.000   0.000  1.00 15.00           S
+ATOM      6  N   ALA A   2      12.000   0.000   0.000  1.00 15.00           N
+ATOM      7  CA  ALA A   2      13.400   0.000   0.000  1.00 15.00           C
+ATOM      8  C   ALA A   2      14.000   1.400   0.000  1.00 15.00           C
+TER
+HETATM    9  CAB HEC A 201       0.000   0.000   0.000  1.00 15.00           C
+END
+";
+    let hec_chains = parse_pdb_bytes(pdb_hec.as_bytes(), Some("1cyc.pdb")).expect("parse 1CYC");
+    assert_eq!(hec_chains.len(), 1);
+    let hec = hec_chains[0]
+        .ligand_contacts
+        .iter()
+        .find(|l| l.code.as_str() == "HEC")
+        .expect("HEC");
+    assert_eq!(hec.contact_positions, vec![0]);
+    assert_eq!(hec.chemistry.cys_donors, 1);
+    assert_eq!(hec.chemistry.donor_atom_count, 2); // SG (1.81 Å) + modeled backbone O (3.20 Å <= 4.0 Å)
+    assert_eq!(hec.chemistry.min_dist_tenth_a, 18);
+    assert!(hec.chemistry.has_backbone_donor());
+    assert!(hec.chemistry.is_covalent_link());
+    assert!(!hec.chemistry.is_coord_valence_verified());
+}

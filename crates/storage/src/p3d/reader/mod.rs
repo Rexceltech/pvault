@@ -27,9 +27,10 @@ use pvault_core::packed::{
     packed_5bit_byte_len, unpack_3di_5bit, unpack_residues_5bit, unpack_residues_5bit_into,
 };
 use pvault_core::types::{
-    ByteExtent, ClusterId, CofactorCode, ConformationStateRole, DatasetProvenance, P3dChainId,
-    ProvenanceView, RawAssemblyOp, RawChainAssemblyMeta, RawConformationEntry, RawP3dChainEntry,
-    RawRefSeqSegment, RefSegmentTarget, Residue, SectionKind, SeqId, State3Di, StructureSource,
+    ByteExtent, ChainLigandEntriesIter, ClusterId, CofactorCode, ConformationStateRole,
+    DatasetProvenance, LigandContactEntry, P3dChainId, P3dLigandContactInput, ProvenanceView,
+    RawAssemblyOp, RawChainAssemblyMeta, RawConformationEntry, RawP3dChainEntry, RawRefSeqSegment,
+    RefSegmentTarget, Residue, SectionKind, SeqId, State3Di, StructureSource,
     StructureSourceSummaryDto, decode_modality_scalar_quality,
 };
 use roaring::RoaringBitmap;
@@ -451,6 +452,26 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         bm
     }
 
+    /// Returns a zero-allocation iterator over all per-ligand [`LigandContactEntry`] records
+    /// bound by `chain_id` in Section 4 (`PV3DCOF2`, $O(\log N_{\text{contact}})$ lookup).
+    #[inline]
+    #[must_use]
+    pub fn chain_ligand_entries_iter(&self, chain_id: P3dChainId) -> ChainLigandEntriesIter<'_> {
+        self.index_view()
+            .soa_3d()
+            .chain_ligand_entries_iter(chain_id.get() as usize)
+    }
+
+    /// Returns all per-ligand [`LigandContactEntry`] records bound by `chain_id` in Section 4
+    /// (`PV3DCOF2`, $O(\log N_{\text{contact}})$ lookup).
+    #[inline]
+    #[must_use]
+    pub fn chain_ligand_entries(&self, chain_id: P3dChainId) -> Vec<LigandContactEntry<'_>> {
+        self.index_view()
+            .soa_3d()
+            .chain_ligand_entries(chain_id.get() as usize)
+    }
+
     /// Returns the sorted list of [`CofactorCode`]s bound by `chain_id` within `<= 4.5 Å` in $O(\log N_{\text{contact}})$ time.
     #[inline]
     #[must_use]
@@ -460,7 +481,8 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             .chain_cofactors(chain_id.get() as usize)
     }
 
-    /// Returns the zero-copy slice of 0-based residue positions in `chain_id` within `<= 4.5 Å` of any bound cofactor.
+    /// Returns the zero-copy slice of 0-based `ModelAtomIdx0` residue positions in `chain_id`
+    /// within `<= 4.5 Å` of bound cofactors (concatenated per-ligand slices).
     #[inline]
     #[must_use]
     pub fn chain_cofactor_contact_positions(&self, chain_id: P3dChainId) -> &[u16] {
@@ -821,7 +843,11 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         let (mean_plddt, mean_b_factor) = decode_modality_scalar_quality(source, col0_quality_q);
 
         let bound_cofactors = soa.chain_cofactors(c_idx);
-        let cofactor_contact_positions = soa.chain_cofactor_contact_positions(c_idx).to_vec();
+        let cofactor_contact_positions = soa.chain_cofactor_contact_positions_union(c_idx);
+        let ligand_contacts: Vec<P3dLigandContactInput> = soa
+            .chain_ligand_entries_iter(c_idx)
+            .map(P3dLigandContactInput::from_entry)
+            .collect();
 
         let polymer_span_len = ensemble.state0.polymer_span_len();
         let (seqres_full_len, seqres_n_lead, seqres_c_tail) =
@@ -878,6 +904,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             ensemble,
             bound_cofactors,
             cofactor_contact_positions,
+            ligand_contacts,
             ref_segments: soa.chain_ref_segments(c_idx).to_vec(),
         })
     }

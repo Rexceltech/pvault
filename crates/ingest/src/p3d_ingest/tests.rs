@@ -1825,3 +1825,176 @@ fn test_merge_p3d_vaults_recompute_3di_fails_loudly_on_corrupt_state0() {
         "unexpected error context: {err}"
     );
 }
+
+const PV3DCOF2_MERGE_CAH2_CIF: &str = "\
+data_1CAH
+_entry.id 1CAH
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.B_iso_or_equiv
+_atom_site.auth_asym_id
+_atom_site.pdbx_PDB_model_num
+ATOM 1 N N . HIS A 1 ? 5.0 0.0 0.0 15.0 A 1
+ATOM 2 C CA . HIS A 1 ? 6.0 0.0 0.0 15.0 A 1
+ATOM 3 C C . HIS A 1 ? 6.5 1.4 0.0 15.0 A 1
+ATOM 4 N NE2 . HIS A 1 ? 2.05 0.0 0.0 15.0 A 1
+ATOM 5 N N . HIS A 2 ? 0.0 5.0 0.0 15.0 A 1
+ATOM 6 C CA . HIS A 2 ? 0.0 6.0 0.0 15.0 A 1
+ATOM 7 C C . HIS A 2 ? 1.4 6.5 0.0 15.0 A 1
+ATOM 8 N NE2 . HIS A 2 ? 0.0 2.10 0.0 15.0 A 1
+ATOM 9 N N . HIS A 3 ? 0.0 0.0 5.0 15.0 A 1
+ATOM 10 C CA . HIS A 3 ? 0.0 0.0 6.0 15.0 A 1
+ATOM 11 C C . HIS A 3 ? 1.4 0.0 6.5 15.0 A 1
+ATOM 12 N NE2 . HIS A 3 ? 0.0 0.0 2.15 15.0 A 1
+ATOM 13 N N . ASP A 4 ? 35.0 0.0 0.0 15.0 A 1
+ATOM 14 C CA . ASP A 4 ? 36.0 0.0 0.0 15.0 A 1
+ATOM 15 C C . ASP A 4 ? 36.5 1.4 0.0 15.0 A 1
+ATOM 16 O OD1 . ASP A 4 ? 33.1 0.0 0.0 15.0 A 1
+ATOM 17 N N . GLU A 5 ? 30.0 5.0 0.0 15.0 A 1
+ATOM 18 C CA . GLU A 5 ? 30.0 6.0 0.0 15.0 A 1
+ATOM 19 C C . GLU A 5 ? 31.4 6.5 0.0 15.0 A 1
+ATOM 20 O OE1 . GLU A 5 ? 30.0 3.2 0.0 15.0 A 1
+HETATM 21 ZN ZN . ZN B 101 ? 0.0 0.0 0.0 12.0 B 1
+HETATM 22 C C1 . B22 B 102 ? 30.0 0.0 0.0 18.0 B 1
+";
+
+const PV3DCOF2_MERGE_SF4_CIF: &str = "\
+data_1ACO
+_entry.id 1ACO
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.B_iso_or_equiv
+_atom_site.auth_asym_id
+_atom_site.pdbx_PDB_model_num
+ATOM 1 N N . CYS A 1 ? 6.0 1.0 1.0 15.0 A 1
+ATOM 2 C CA . CYS A 1 ? 7.0 1.0 1.0 15.0 A 1
+ATOM 3 C C . CYS A 1 ? 7.5 2.4 1.0 15.0 A 1
+ATOM 4 S SG . CYS A 1 ? 3.3 1.0 1.0 15.0 A 1
+ATOM 5 N N . CYS A 2 ? -6.0 -1.0 1.0 15.0 A 1
+ATOM 6 C CA . CYS A 2 ? -7.0 -1.0 1.0 15.0 A 1
+ATOM 7 C C . CYS A 2 ? -7.5 0.4 1.0 15.0 A 1
+ATOM 8 S SG . CYS A 2 ? -3.3 -1.0 1.0 15.0 A 1
+ATOM 9 N N . CYS A 3 ? 1.0 -6.0 -1.0 15.0 A 1
+ATOM 10 C CA . CYS A 3 ? 1.0 -7.0 -1.0 15.0 A 1
+ATOM 11 C C . CYS A 3 ? 2.4 -7.5 -1.0 15.0 A 1
+ATOM 12 S SG . CYS A 3 ? 1.0 -3.3 -1.0 15.0 A 1
+HETATM 13 FE FE1 . SF4 B 101 ? 1.0 1.0 1.0 12.0 B 1
+HETATM 14 FE FE2 . SF4 B 101 ? -1.0 -1.0 1.0 12.0 B 1
+HETATM 15 FE FE3 . SF4 B 101 ? 1.0 -1.0 -1.0 12.0 B 1
+HETATM 16 FE FE4 . SF4 B 101 ? -1.0 1.0 -1.0 12.0 B 1
+HETATM 17 S S1 . SF4 B 101 ? 1.1 1.1 -1.1 12.0 B 1
+";
+
+const PV3DCOF2_MERGE_APO_CIF: &str = "\
+data_1APO
+_entry.id 1APO
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.B_iso_or_equiv
+_atom_site.auth_asym_id
+_atom_site.pdbx_PDB_model_num
+ATOM 1 N N . ALA A 1 ? 0.0 0.0 0.0 90.0 A 1
+ATOM 2 C CA . ALA A 1 ? 1.4 0.0 0.0 90.0 A 1
+ATOM 3 C C . ALA A 1 ? 2.0 1.4 0.0 90.0 A 1
+ATOM 4 N N . GLY A 2 ? 3.3 1.5 0.0 90.0 A 1
+ATOM 5 C CA . GLY A 2 ? 4.0 2.8 0.0 90.0 A 1
+ATOM 6 C C . GLY A 2 ? 5.5 2.7 0.0 90.0 A 1
+";
+
+#[test]
+fn test_mmcif_ingest_and_merge_3d_lossless_pv3dcof2_roundtrip() {
+    let dir = tempfile::tempdir().unwrap();
+    let shard1_dir = dir.path().join("shard1");
+    let shard2_dir = dir.path().join("shard2");
+    fs::create_dir_all(&shard1_dir).unwrap();
+    fs::create_dir_all(&shard2_dir).unwrap();
+
+    fs::write(shard1_dir.join("1cah.cif"), PV3DCOF2_MERGE_CAH2_CIF).unwrap();
+    fs::write(shard1_dir.join("1aco.cif"), PV3DCOF2_MERGE_SF4_CIF).unwrap();
+    fs::write(shard2_dir.join("1apo.cif"), PV3DCOF2_MERGE_APO_CIF).unwrap();
+
+    let shard1_p3d = dir.path().join("shard1.p3d");
+    let shard2_p3d = dir.path().join("shard2.p3d");
+    ingest_3d_path(&shard1_dir, &shard1_p3d, &P3dIngestOptions::default()).unwrap();
+    ingest_3d_path(&shard2_dir, &shard2_p3d, &P3dIngestOptions::default()).unwrap();
+
+    for (name, recompute_3di) in [
+        ("merged_zero_redecode.p3d", false),
+        ("merged_reencode.p3d", true),
+    ] {
+        let out_p3d = dir.path().join(name);
+        merge_p3d_vaults(
+            &[shard1_p3d.clone(), shard2_p3d.clone()],
+            &out_p3d,
+            &P3dIngestOptions {
+                recompute_3di,
+                ..P3dIngestOptions::default()
+            },
+        )
+        .unwrap();
+
+        let reader = StructureVaultReader::open_path(&out_p3d).unwrap();
+        let cah_cid = reader
+            .resolve_primary_chain_id_for_selector("1CAH_A")
+            .expect("1CAH_A");
+        let cah_entries = reader.chain_ligand_entries(cah_cid);
+        assert_eq!(cah_entries.len(), 2, "failed for {name}");
+        assert_eq!(cah_entries[0].code.as_str(), "B22");
+        assert_eq!(cah_entries[0].contact_positions, &[3, 4]);
+        assert!(!cah_entries[0].chemistry.is_coord_valence_verified());
+        assert_eq!(cah_entries[1].code.as_str(), "ZN");
+        assert_eq!(cah_entries[1].contact_positions, &[0, 1, 2]);
+        assert_eq!(cah_entries[1].chemistry.his_asp_glu_donors, 3);
+        assert_eq!(cah_entries[1].chemistry.donor_atom_count, 3);
+        assert!(cah_entries[1].chemistry.is_coord_valence_verified());
+
+        let aco_cid = reader
+            .resolve_primary_chain_id_for_selector("1ACO_A")
+            .expect("1ACO_A");
+        let aco_entries = reader.chain_ligand_entries(aco_cid);
+        assert_eq!(aco_entries.len(), 1, "failed for {name}");
+        assert_eq!(aco_entries[0].code.as_str(), "SF4");
+        assert_eq!(aco_entries[0].contact_positions, &[0, 1, 2]);
+        assert_eq!(aco_entries[0].chemistry.cys_donors, 3);
+        assert_eq!(aco_entries[0].chemistry.donor_atom_count, 3);
+        assert!(aco_entries[0].chemistry.is_coord_valence_verified());
+
+        let apo_cid = reader
+            .resolve_primary_chain_id_for_selector("1APO_A")
+            .expect("1APO_A");
+        assert!(reader.chain_ligand_entries(apo_cid).is_empty());
+    }
+}

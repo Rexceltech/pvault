@@ -13,15 +13,25 @@ use super::{ParsedConformationModel, ParsedStructureChain};
 use crate::math::dist_sq;
 use crate::nerf::{BackboneResidueAtoms, PEPTIDE_BREAK_C_N_DIST_SQ_MAX, PolymerGapRun};
 use pvault_core::types::{
-    COFACTOR_CONTACT_DIST_SQ_ANGSTROM, CofactorCode, MAX_COFACTORS_PER_CHAIN,
-    MAX_REF_SEGMENTS_PER_CHAIN, RawRefSeqSegment, Residue, elect_primary_ref_accession_flags,
-    polymer_sep_slice, validate_chain_ref_segments_bijection,
+    COFACTOR_CONTACT_DIST_SQ_ANGSTROM, CofactorCode, LIGAND_FLAG_COORD_VALENCE_VERIFIED,
+    LIGAND_FLAG_COVALENT_LINK, LIGAND_FLAG_HAS_BACKBONE_DONOR, LIGAND_FLAG_INTERCHAIN_BRIDGE,
+    LIGAND_MIN_DIST_UNKNOWN, LigandSiteRankKey, MAX_COFACTORS_PER_CHAIN,
+    MAX_REF_SEGMENTS_PER_CHAIN, P3dLigandContactInput, RawLigandChemistryDesc, RawRefSeqSegment,
+    Residue, elect_primary_ref_accession_flags, polymer_sep_slice,
+    validate_chain_ref_segments_bijection,
 };
 use std::collections::{HashMap, HashSet};
 
 /// Squared heavy-atom coordination sphere cutoff (`2.8 Å * 2.8 Å = 7.84 Å²`, Harding 2004/2006)
-/// for entry-wide Model-1 metal ion valence validation (`INV-COFACTOR-VALENCE-28A`).
+/// for entry-wide Model-1 metal ion valence validation (`INV-COFACTOR-VALENCE-28A`) and
+/// `PV3DCOF2` non-porphyrin metal/Fe-S first-shell donor counting (`INV-COF2-CHEM-SHELL-5`).
 const METAL_COORD_DIST_SQ_ANGSTROM: f32 = 7.84_f32;
+/// Squared heavy-atom donor shell cutoff (`4.0 Å * 4.0 Å = 16.0 Å²`) for porphyrins (`HEM`/`HEC`)
+/// and organic cofactors/ligands (`INV-COF2-CHEM-SHELL-5`).
+const ORGANIC_DONOR_DIST_SQ_ANGSTROM: f32 = 16.0_f32;
+/// Squared heavy-atom covalent linkage cutoff (`2.0 Å * 2.0 Å = 4.0 Å²`), gated strictly to
+/// `!code.is_non_porphyrin_metal_or_cluster()` (`INV-COF2-CHEM-SHELL-5`).
+const COVALENT_LINK_DIST_SQ_ANGSTROM: f32 = 4.0_f32;
 /// Coarse CA-to-metal prefilter radius squared (`10.5 Å * 10.5 Å = 110.25 Å²`, `INV-S1B-6`)
 /// strictly bounding Engh & Huber (1991) max sidechain reach (`Arg NH2 7.31 Å`, `Tyr OH 6.43 Å`,
 /// `Lys NZ 6.35 Å`) + `2.80 Å` coordination cutoff (`10.11 Å < 10.5 Å`).
@@ -29,9 +39,26 @@ const METAL_COORD_CA_COARSE_SQ: f32 = 10.5_f32 * 10.5_f32;
 /// Chain $C_\alpha$ AABB padding (`12.0 Å`, `INV-S1B-6`) strictly bounding Engh & Huber (1991)
 /// extended `Arg NH2` reach (`7.31 Å`) + `4.50 Å` cofactor contact cutoff (`11.81 Å < 12.0 Å`).
 const COFACTOR_AABB_MARGIN_A: f32 = 12.0_f32;
-/// Per-residue coarse $C_\alpha$-to-cofactor rejection radius squared (`12.0 Å * 12.0 Å = 144.0 Å²`,
-/// `INV-S1B-6`) matching [`COFACTOR_AABB_MARGIN_A`].
-const COFACTOR_CA_COARSE_SQ: f32 = COFACTOR_AABB_MARGIN_A * COFACTOR_AABB_MARGIN_A;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct LigandInstanceKey {
+    code: CofactorCode,
+    instance_key: u64,
+}
+
+struct InstanceChainEval {
+    key: LigandInstanceKey,
+    chemistry: RawLigandChemistryDesc,
+    contact_positions: Vec<u16>,
+}
+
+struct ResidueInstanceMetrics {
+    min_dist_sq: f32,
+    in_contact_45a: bool,
+    donor_atoms_hit: u8,
+    hit_backbone_donor: bool,
+    hit_sidechain_donor: bool,
+}
 
 #[derive(Default)]
 pub(super) struct ChainModelBuilder {
@@ -50,8 +77,7 @@ pub(super) struct FinalizedChainModel {
     pub(super) label_asym_ids: Vec<String>,
     pub(super) entity_id: String,
     pub(super) model: ParsedConformationModel,
-    pub(super) bound_cofactors: Vec<CofactorCode>,
-    pub(super) cofactor_contact_positions: Vec<u16>,
+    raw_ligand_evals: Vec<InstanceChainEval>,
     pub(super) ref_segments: Vec<RawRefSeqSegment>,
 }
 
@@ -242,14 +268,212 @@ fn derive_chain_seqres_metrics(
     }
 }
 
-fn compute_chain_cofactor_contacts(
+#[inline]
+fn min_dist_sq_to_instance(pt: [f32; 3], inst_atoms: &[HetatmHeavyAtom]) -> f32 {
+    let mut best = f32::INFINITY;
+    for het in inst_atoms {
+        let d2 = dist_sq(pt, het.xyz);
+        if d2 < best {
+            best = d2;
+        }
+    }
+    best
+}
+
+/// Evaluates a single residue's **modeled-only** heavy atoms (`N`, `CA`, `C`, modeled `O`,
+/// modeled `CB`, and coordinating sidechain `N/O/S`) against one contiguous ligand instance
+/// (`INV-COF2-CHEM-SHELL-5`). Each distinct protein heavy donor atom is counted at most once.
+fn eval_residue_against_instance(
+    acc: &ResidueAtomAccumulator,
+    inst_atoms: &[HetatmHeavyAtom],
+    shell_dist_sq: f32,
+) -> ResidueInstanceMetrics {
+    let mut min_d2 = f32::INFINITY;
+    let mut donor_atoms_hit = 0u8;
+    let mut hit_backbone_donor = false;
+    let mut hit_sidechain_donor = false;
+
+    let n_d2 = min_dist_sq_to_instance(acc.coords[BackboneAtomSlot::N as usize], inst_atoms);
+    if n_d2 < min_d2 {
+        min_d2 = n_d2;
+    }
+    if n_d2 <= shell_dist_sq {
+        donor_atoms_hit = donor_atoms_hit.saturating_add(1);
+        hit_backbone_donor = true;
+    }
+
+    let ca_d2 = min_dist_sq_to_instance(acc.coords[BackboneAtomSlot::Ca as usize], inst_atoms);
+    if ca_d2 < min_d2 {
+        min_d2 = ca_d2;
+    }
+    let c_d2 = min_dist_sq_to_instance(acc.coords[BackboneAtomSlot::C as usize], inst_atoms);
+    if c_d2 < min_d2 {
+        min_d2 = c_d2;
+    }
+
+    if (acc.present_mask & BackboneAtomSlot::O.bit()) != 0 {
+        let o_d2 = min_dist_sq_to_instance(acc.coords[BackboneAtomSlot::O as usize], inst_atoms);
+        if o_d2 < min_d2 {
+            min_d2 = o_d2;
+        }
+        if o_d2 <= shell_dist_sq {
+            donor_atoms_hit = donor_atoms_hit.saturating_add(1);
+            hit_backbone_donor = true;
+        }
+    }
+
+    if (acc.present_mask & BackboneAtomSlot::Cb.bit()) != 0 {
+        let cb_d2 = min_dist_sq_to_instance(acc.coords[BackboneAtomSlot::Cb as usize], inst_atoms);
+        if cb_d2 < min_d2 {
+            min_d2 = cb_d2;
+        }
+    }
+
+    for &sc_xyz in &acc.sidechain_coords[..usize::from(acc.sidechain_count)] {
+        let sc_d2 = min_dist_sq_to_instance(sc_xyz, inst_atoms);
+        if sc_d2 < min_d2 {
+            min_d2 = sc_d2;
+        }
+        if sc_d2 <= shell_dist_sq {
+            donor_atoms_hit = donor_atoms_hit.saturating_add(1);
+            hit_sidechain_donor = true;
+        }
+    }
+
+    ResidueInstanceMetrics {
+        min_dist_sq: min_d2,
+        in_contact_45a: min_d2 <= COFACTOR_CONTACT_DIST_SQ_ANGSTROM,
+        donor_atoms_hit,
+        hit_backbone_donor,
+        hit_sidechain_donor,
+    }
+}
+
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "finite sqrt(min_dist_sq) * 10.0 is clamped onto [0.0, 254.0] before u8 cast"
+)]
+fn quantize_min_dist_tenth_a(min_dist_sq: f32) -> u8 {
+    if min_dist_sq.is_finite() && min_dist_sq >= 0.0 {
+        (min_dist_sq.sqrt() * 10.0).round().clamp(0.0, 254.0) as u8
+    } else {
+        LIGAND_MIN_DIST_UNKNOWN
+    }
+}
+
+fn evaluate_single_ligand_instance(
+    accumulators: &[ResidueAtomAccumulator],
+    valid_indices: &[usize],
+    atoms: &[BackboneResidueAtoms],
+    inst_atoms: &[HetatmHeavyAtom],
+) -> Option<InstanceChainEval> {
+    let first = inst_atoms.first()?;
+    let code = first.code;
+    let mut inst_min = [f32::INFINITY; 3];
+    let mut inst_max = [f32::NEG_INFINITY; 3];
+    for het in inst_atoms {
+        for k in 0..3 {
+            if het.xyz[k] < inst_min[k] {
+                inst_min[k] = het.xyz[k];
+            }
+            if het.xyz[k] > inst_max[k] {
+                inst_max[k] = het.xyz[k];
+            }
+        }
+    }
+    let margin = COFACTOR_AABB_MARGIN_A;
+    let is_metal_or_cluster = code.is_non_porphyrin_metal_or_cluster();
+    let shell_dist_sq = if is_metal_or_cluster {
+        METAL_COORD_DIST_SQ_ANGSTROM
+    } else {
+        ORGANIC_DONOR_DIST_SQ_ANGSTROM
+    };
+
+    let mut contact_positions: Vec<u16> = Vec::new();
+    let mut donor_atom_count = 0u8;
+    let mut cys_donors = 0u8;
+    let mut his_asp_glu_donors = 0u8;
+    let mut has_backbone_donor = false;
+    let mut min_dist_sq = f32::INFINITY;
+
+    for (pos, (&acc_idx, bb)) in valid_indices.iter().zip(atoms.iter()).enumerate() {
+        let Ok(pos_u16) = u16::try_from(pos) else {
+            break;
+        };
+        if bb.ca[0] < inst_min[0] - margin
+            || bb.ca[0] > inst_max[0] + margin
+            || bb.ca[1] < inst_min[1] - margin
+            || bb.ca[1] > inst_max[1] + margin
+            || bb.ca[2] < inst_min[2] - margin
+            || bb.ca[2] > inst_max[2] + margin
+        {
+            continue;
+        }
+        let acc = &accumulators[acc_idx];
+        let m = eval_residue_against_instance(acc, inst_atoms, shell_dist_sq);
+        if !m.in_contact_45a {
+            continue;
+        }
+        contact_positions.push(pos_u16);
+        if m.min_dist_sq < min_dist_sq {
+            min_dist_sq = m.min_dist_sq;
+        }
+        donor_atom_count = donor_atom_count.saturating_add(m.donor_atoms_hit);
+        has_backbone_donor |= m.hit_backbone_donor;
+        if m.hit_sidechain_donor {
+            if acc.residue == Residue::C {
+                cys_donors = cys_donors.saturating_add(1);
+            } else if matches!(acc.residue, Residue::H | Residue::D | Residue::E) {
+                his_asp_glu_donors = his_asp_glu_donors.saturating_add(1);
+            }
+        }
+    }
+
+    if contact_positions.is_empty() {
+        return None;
+    }
+
+    let mut flags = 0u16;
+    if has_backbone_donor {
+        flags |= LIGAND_FLAG_HAS_BACKBONE_DONOR;
+    }
+    if is_metal_or_cluster
+        && donor_atom_count >= 3
+        && cys_donors.saturating_add(his_asp_glu_donors) >= 2
+    {
+        flags |= LIGAND_FLAG_COORD_VALENCE_VERIFIED;
+    }
+    if !is_metal_or_cluster && min_dist_sq <= COVALENT_LINK_DIST_SQ_ANGSTROM {
+        flags |= LIGAND_FLAG_COVALENT_LINK;
+    }
+
+    Some(InstanceChainEval {
+        key: LigandInstanceKey {
+            code,
+            instance_key: first.instance_key,
+        },
+        chemistry: RawLigandChemistryDesc {
+            donor_atom_count,
+            cys_donors,
+            his_asp_glu_donors,
+            min_dist_tenth_a: quantize_min_dist_tenth_a(min_dist_sq),
+            flags,
+            reserved: 0,
+        },
+        contact_positions,
+    })
+}
+
+fn compute_chain_raw_ligand_evals(
     accumulators: &[ResidueAtomAccumulator],
     valid_indices: &[usize],
     atoms: &[BackboneResidueAtoms],
     hetatm_atoms: &[HetatmHeavyAtom],
-) -> (Vec<CofactorCode>, Vec<u16>) {
+) -> Vec<InstanceChainEval> {
     if hetatm_atoms.is_empty() || valid_indices.is_empty() {
-        return (Vec::new(), Vec::new());
+        return Vec::new();
     }
 
     // Expand chain CA AABB by 12.0 Å (Engh & Huber extended Arg NH2 7.31 Å + 4.50 Å contact cutoff).
@@ -266,7 +490,7 @@ fn compute_chain_cofactor_contacts(
         }
     }
     let margin = COFACTOR_AABB_MARGIN_A;
-    let nearby_het: Vec<HetatmHeavyAtom> = hetatm_atoms
+    let mut nearby_het: Vec<HetatmHeavyAtom> = hetatm_atoms
         .iter()
         .copied()
         .filter(|h| {
@@ -279,47 +503,140 @@ fn compute_chain_cofactor_contacts(
         })
         .collect();
     if nearby_het.is_empty() {
-        return (Vec::new(), Vec::new());
+        return Vec::new();
     }
 
-    let mut bound_cofactors: Vec<CofactorCode> = Vec::new();
-    let mut contact_positions: Vec<u16> = Vec::new();
+    // Group nearby HETATM atoms into contiguous per-instance slices without jagged Vec<Vec<_>>.
+    nearby_het.sort_unstable_by_key(|h| (h.code, h.instance_key));
+    let mut evals = Vec::new();
+    let mut run_start = 0usize;
+    while run_start < nearby_het.len() {
+        let code = nearby_het[run_start].code;
+        let inst_key = nearby_het[run_start].instance_key;
+        let mut run_end = run_start + 1;
+        while run_end < nearby_het.len()
+            && nearby_het[run_end].code == code
+            && nearby_het[run_end].instance_key == inst_key
+        {
+            run_end += 1;
+        }
+        if let Some(ev) = evaluate_single_ligand_instance(
+            accumulators,
+            valid_indices,
+            atoms,
+            &nearby_het[run_start..run_end],
+        ) {
+            evals.push(ev);
+        }
+        run_start = run_end;
+    }
+    evals
+}
 
-    for (pos, (&acc_idx, bb)) in valid_indices.iter().zip(atoms.iter()).enumerate() {
-        let Ok(pos_u16) = u16::try_from(pos) else {
-            break;
-        };
-        let acc = &accumulators[acc_idx];
-        let sc_slice = &acc.sidechain_coords[..usize::from(acc.sidechain_count)];
-        let bb_coords = [bb.n, bb.ca, bb.c, bb.o, bb.cb];
-
-        let mut res_in_contact = false;
-        for het in &nearby_het {
-            // Fast 12.0 Å CA coarse rejection before testing up to 11 residue heavy atoms (`INV-S1B-6`)
-            if dist_sq(bb.ca, het.xyz) > COFACTOR_CA_COARSE_SQ {
-                continue;
-            }
-            let hit = bb_coords
-                .iter()
-                .chain(sc_slice.iter())
-                .any(|&pt| dist_sq(pt, het.xyz) <= COFACTOR_CONTACT_DIST_SQ_ANGSTROM);
-            if hit {
-                res_in_contact = true;
-                if !bound_cofactors.contains(&het.code)
-                    && bound_cofactors.len() < MAX_COFACTORS_PER_CHAIN
-                {
-                    bound_cofactors.push(het.code);
+/// Elects the single highest-valence winning instance for `RawLigandChemistryDesc` and constructs
+/// the monotone tier-filtered biological contact union across qualifying instances sharing `code`
+/// (`INV-COF2-PERMUTATION-INVARIANCE-4`).
+fn aggregate_code_instances(group: &[InstanceChainEval]) -> Option<P3dLigandContactInput> {
+    let winner = group.iter().max_by_key(|ev| {
+        LigandSiteRankKey::for_entry(
+            ev.key.code,
+            ev.chemistry,
+            ev.contact_positions.len(),
+            ev.key.instance_key,
+        )
+    })?;
+    let code = winner.key.code;
+    let mut contact_positions = if code.is_non_porphyrin_metal_or_cluster() {
+        if winner.chemistry.is_qualifying_biological_metal() {
+            let mut merged = Vec::new();
+            for ev in group {
+                if ev.chemistry.is_qualifying_biological_metal() {
+                    merged.extend_from_slice(&ev.contact_positions);
                 }
             }
+            merged
+        } else {
+            winner.contact_positions.clone()
         }
-        if res_in_contact {
-            contact_positions.push(pos_u16);
+    } else if !winner.chemistry.is_interchain_bridge() {
+        let mut merged = Vec::new();
+        for ev in group {
+            if !ev.chemistry.is_interchain_bridge() {
+                merged.extend_from_slice(&ev.contact_positions);
+            }
+        }
+        merged
+    } else {
+        winner.contact_positions.clone()
+    };
+    contact_positions.sort_unstable();
+    contact_positions.dedup();
+    Some(P3dLigandContactInput {
+        code,
+        chemistry: winner.chemistry,
+        contact_positions,
+    })
+}
+
+fn finalize_chain_ligand_contacts(
+    mut raw_evals: Vec<InstanceChainEval>,
+    instance_chain_counts: &HashMap<LigandInstanceKey, u32>,
+) -> (Vec<P3dLigandContactInput>, Vec<CofactorCode>, Vec<u16>) {
+    if raw_evals.is_empty() {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+    for ev in &mut raw_evals {
+        if instance_chain_counts.get(&ev.key).copied().unwrap_or(0) >= 2 {
+            ev.chemistry.flags |= LIGAND_FLAG_INTERCHAIN_BRIDGE;
         }
     }
+    raw_evals.sort_unstable_by_key(|ev| ev.key);
 
-    bound_cofactors.sort_unstable();
-    bound_cofactors.dedup();
-    (bound_cofactors, contact_positions)
+    let mut ligand_contacts: Vec<P3dLigandContactInput> = Vec::new();
+    let mut start = 0usize;
+    while start < raw_evals.len() {
+        let code = raw_evals[start].key.code;
+        let mut end = start + 1;
+        while end < raw_evals.len() && raw_evals[end].key.code == code {
+            end += 1;
+        }
+        if let Some(agg) = aggregate_code_instances(&raw_evals[start..end]) {
+            ligand_contacts.push(agg);
+        }
+        start = end;
+    }
+
+    if ligand_contacts.len() > MAX_COFACTORS_PER_CHAIN {
+        ligand_contacts.sort_unstable_by(|a, b| {
+            let key = |l: &P3dLigandContactInput| {
+                let bio = !l.code.is_non_biological_hetatm();
+                let qual = if l.code.is_non_porphyrin_metal_or_cluster() {
+                    l.chemistry.is_qualifying_biological_metal()
+                } else {
+                    !l.chemistry.is_interchain_bridge()
+                };
+                (
+                    core::cmp::Reverse(bio),
+                    core::cmp::Reverse(qual),
+                    core::cmp::Reverse(l.contact_positions.len()),
+                    core::cmp::Reverse(l.chemistry.donor_atom_count),
+                    l.code,
+                )
+            };
+            key(a).cmp(&key(b))
+        });
+        ligand_contacts.truncate(MAX_COFACTORS_PER_CHAIN);
+        ligand_contacts.sort_unstable_by_key(|l| l.code);
+    }
+
+    let bound_cofactors: Vec<CofactorCode> = ligand_contacts.iter().map(|l| l.code).collect();
+    let mut union_positions: Vec<u16> = Vec::new();
+    for l in &ligand_contacts {
+        union_positions.extend_from_slice(&l.contact_positions);
+    }
+    union_positions.sort_unstable();
+    union_positions.dedup();
+    (ligand_contacts, bound_cofactors, union_positions)
 }
 
 fn resolve_segment_poly_bounds(
@@ -658,15 +975,10 @@ impl ChainModelBuilder {
 
         let gap_runs = extract_polymer_gap_runs(&self.accumulators, &valid_indices, &atoms);
 
-        let (bound_cofactors, cofactor_contact_positions) = if self.model_num == 1 {
-            compute_chain_cofactor_contacts(
-                &self.accumulators,
-                &valid_indices,
-                &atoms,
-                hetatm_atoms,
-            )
+        let raw_ligand_evals = if self.model_num == 1 {
+            compute_chain_raw_ligand_evals(&self.accumulators, &valid_indices, &atoms, hetatm_atoms)
         } else {
-            (Vec::new(), Vec::new())
+            Vec::new()
         };
 
         let first_acc = &self.accumulators[valid_indices[0]];
@@ -703,8 +1015,7 @@ impl ChainModelBuilder {
                 has_explicit_db_align,
                 gap_runs,
             },
-            bound_cofactors,
-            cofactor_contact_positions,
+            raw_ligand_evals,
             ref_segments,
         })
     }
@@ -748,14 +1059,14 @@ struct ChainModelsAccum {
     label_asym_ids: Vec<String>,
     entity_id: String,
     models: Vec<ParsedConformationModel>,
-    bound_cofactors: Vec<CofactorCode>,
-    cofactor_contact_positions: Vec<u16>,
+    raw_ligand_evals: Vec<InstanceChainEval>,
     ref_segments: Vec<RawRefSeqSegment>,
 }
 
 fn finalize_parsed_structure_chain(
     entry: ChainModelsAccum,
     assembly1: super::assembly::ParsedChainAssembly1Info,
+    instance_chain_counts: &HashMap<LigandInstanceKey, u32>,
     meta: &ExtractedStructureMeta,
     file_name_hint: Option<&str>,
     num_chains: usize,
@@ -782,6 +1093,8 @@ fn finalize_parsed_structure_chain(
         chain_meta.full_chain_len,
         meta.seqres_residues_for_chain(&entry.chain_label),
     );
+    let (ligand_contacts, bound_cofactors, cofactor_contact_positions) =
+        finalize_chain_ligand_contacts(entry.raw_ligand_evals, instance_chain_counts);
     ParsedStructureChain {
         primary_accession,
         secondary_entry_code,
@@ -792,8 +1105,9 @@ fn finalize_parsed_structure_chain(
         source,
         resolution: chain_meta.resolution,
         models: entry.models,
-        bound_cofactors: entry.bound_cofactors,
-        cofactor_contact_positions: entry.cofactor_contact_positions,
+        bound_cofactors,
+        cofactor_contact_positions,
+        ligand_contacts,
         full_chain_len: chain_meta.full_chain_len,
         seqres_full_len,
         seqres_n_lead,
@@ -832,6 +1146,9 @@ pub(super) fn group_builders_into_chains(
                     entry.label_asym_ids.push(la);
                 }
             }
+            if entry.raw_ligand_evals.is_empty() && !fin.raw_ligand_evals.is_empty() {
+                entry.raw_ligand_evals = fin.raw_ligand_evals;
+            }
             // Only attach MODEL 2..M if residue count and sequence match MODEL 1
             if entry.models[0].residues == fin.model.residues {
                 entry.models.push(fin.model);
@@ -843,10 +1160,16 @@ pub(super) fn group_builders_into_chains(
                 label_asym_ids: fin.label_asym_ids,
                 entity_id: fin.entity_id,
                 models: vec![fin.model],
-                bound_cofactors: fin.bound_cofactors,
-                cofactor_contact_positions: fin.cofactor_contact_positions,
+                raw_ligand_evals: fin.raw_ligand_evals,
                 ref_segments: fin.ref_segments,
             });
+        }
+    }
+
+    let mut instance_chain_counts: HashMap<LigandInstanceKey, u32> = HashMap::new();
+    for entry in &models_by_chain {
+        for ev in &entry.raw_ligand_evals {
+            *instance_chain_counts.entry(ev.key).or_insert(0) += 1;
         }
     }
 
@@ -874,7 +1197,14 @@ pub(super) fn group_builders_into_chains(
         .into_iter()
         .zip(assembly_infos)
         .map(|(entry, assembly1)| {
-            finalize_parsed_structure_chain(entry, assembly1, meta, file_name_hint, num_chains)
+            finalize_parsed_structure_chain(
+                entry,
+                assembly1,
+                &instance_chain_counts,
+                meta,
+                file_name_hint,
+                num_chains,
+            )
         })
         .collect()
 }

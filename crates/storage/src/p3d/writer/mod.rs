@@ -32,19 +32,19 @@ use pvault_core::search::extract_open_syncmers_packed_3di_5bit;
 use pvault_core::types::{
     BiologicalContentAccumulator, BiologicalContentDigest, CanonicalSpan0, CofactorCode,
     DatasetProvenance, ExperimentalResolution, LicenseKind, MAX_ASSEMBLY1_OPS_PER_ENTRY,
-    P3D_NO_ASSEMBLY_ENTRY, P3D_SELF_SOURCE_CHAIN_ID, P3dSectionKind, PROVENANCE_BLOCK_OFFSET,
-    PV3D_ASSEMBLY_MAGIC, PV3D_COFACTOR_MAGIC, PV3D_GAP_MAGIC, PV3D_REF_SEG_MAGIC,
-    PV3D_SIDECAR_MAGIC, PV3D_SOA_MAGIC, PolymerGapRun, REF_SEG_FLAG_ALL_KNOWN, RawAssemblyOp,
-    RawAssemblyOpSubArenaHeader, RawChainAssemblyMeta, RawCofactorSubArenaHeader,
-    RawConformationEntry, RawP3dChainEntry, RawP3dColumnStats, RawPolymerGapSubArenaHeader,
-    RawProvenanceBlock, RawRefAccessionEntry, RawRefSeqSegment, RawRefSeqSegmentSubArenaHeader,
-    RawSectionDescriptor, RawSeqBiophys, RawSoaStructure3dHeader, Residue,
-    STATE3DI_CHECKPOINT_STRIDE, SectionKind, SeqHash64, SequenceTermini, ShardId, SidecarHeader,
-    SidecarKind, State3Di, Structure3dColumnId, StructureSource, TaxId, TopologyMode,
-    VaultEntityKind, aligned_p3d_u8_col_byte_len, aligned_p3d_u16_col_byte_len,
+    P3D_NO_ASSEMBLY_ENTRY, P3D_SELF_SOURCE_CHAIN_ID, P3dLigandContactInput, P3dSectionKind,
+    PROVENANCE_BLOCK_OFFSET, PV3D_ASSEMBLY_MAGIC, PV3D_COFACTOR_MAGIC, PV3D_GAP_MAGIC,
+    PV3D_REF_SEG_MAGIC, PV3D_SIDECAR_MAGIC, PV3D_SOA_MAGIC, PolymerGapRun, REF_SEG_FLAG_ALL_KNOWN,
+    RawAssemblyOp, RawAssemblyOpSubArenaHeader, RawChainAssemblyMeta, RawCofactorSubArenaHeader,
+    RawConformationEntry, RawLigandChemistryDesc, RawP3dChainEntry, RawP3dColumnStats,
+    RawPolymerGapSubArenaHeader, RawProvenanceBlock, RawRefAccessionEntry, RawRefSeqSegment,
+    RawRefSeqSegmentSubArenaHeader, RawSectionDescriptor, RawSeqBiophys, RawSoaStructure3dHeader,
+    Residue, STATE3DI_CHECKPOINT_STRIDE, SectionKind, SeqHash64, SequenceTermini, ShardId,
+    SidecarHeader, SidecarKind, State3Di, Structure3dColumnId, StructureSource, TaxId,
+    TopologyMode, VaultEntityKind, aligned_p3d_u8_col_byte_len, aligned_p3d_u16_col_byte_len,
     elect_primary_ref_accession_flags, expected_assembly_sub_arena_layout,
-    expected_ref_seq_sub_arena_layout, expected_soa_structure3d_byte_len,
-    validate_chain_ref_segments_bijection,
+    expected_cofactor_sub_arena_layout, expected_ref_seq_sub_arena_layout,
+    expected_soa_structure3d_byte_len, validate_chain_ref_segments_bijection,
 };
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
@@ -221,6 +221,10 @@ pub struct P3dChainCommon {
     pub residues: Vec<Residue>,
     pub bound_cofactors: Vec<CofactorCode>,
     pub cofactor_contact_positions: Vec<u16>,
+    /// Per-ligand contact & donor chemistry entries (`PV3DCOF2`; when empty on legacy test
+    /// inputs, `build_cofactor_sub_arena` synthesizes entries from `bound_cofactors` +
+    /// `cofactor_contact_positions` with `RawLigandChemistryDesc::UNKNOWN`).
+    pub ligand_contacts: Vec<P3dLigandContactInput>,
     pub gap_runs: Vec<PolymerGapRun>,
     pub assembly_meta: RawChainAssemblyMeta,
     pub assembly_entry_id: u32,
@@ -331,6 +335,14 @@ impl PreparedP3dChain {
     #[must_use]
     pub fn with_ref_segments(mut self, ref_segments: Vec<RawRefSeqSegment>) -> Self {
         self.common.ref_segments = ref_segments;
+        self
+    }
+
+    /// Attaches per-ligand contact & donor chemistry entries (`PV3DCOF2`).
+    #[inline]
+    #[must_use]
+    pub fn with_ligand_contacts(mut self, ligand_contacts: Vec<P3dLigandContactInput>) -> Self {
+        self.common.ligand_contacts = ligand_contacts;
         self
     }
 
@@ -922,6 +934,7 @@ impl StructureVaultWriter {
                 residues: chain.residues,
                 bound_cofactors: chain.bound_cofactors,
                 cofactor_contact_positions: chain.cofactor_contact_positions,
+                ligand_contacts: Vec::new(),
                 gap_runs,
                 assembly_meta: RawChainAssemblyMeta::EMPTY,
                 assembly_entry_id: P3D_NO_ASSEMBLY_ENTRY,
@@ -1028,10 +1041,65 @@ impl StructureVaultWriter {
         self.add_prepared_chain(prepared)
     }
 
+    pub fn add_chain_with_ligand_contacts(
+        &mut self,
+        chain: P3dChainInput,
+        ligand_contacts: Vec<P3dLigandContactInput>,
+    ) -> anyhow::Result<()> {
+        let prepared = Self::prepare_chain_input(chain)?.with_ligand_contacts(ligand_contacts);
+        self.add_prepared_chain(prepared)
+    }
+
+    /// Normalizes a staged chain's per-ligand contact list into strictly ascending unique
+    /// `CofactorCode` order with sanitized `RawLigandChemistryDesc` and strictly ascending unique
+    /// 0-based `ModelAtomIdx0` contact positions (`INV-COF2-ALIGN-1`, `INV-COF2-COORD-FRAME-3`).
+    fn normalize_chain_ligand_contacts(chain: &StagedP3dChain) -> Vec<P3dLigandContactInput> {
+        if !chain.ligand_contacts.is_empty() {
+            let mut entries = chain.ligand_contacts.clone();
+            entries.sort_unstable_by_key(|e| e.code);
+            let mut collapsed: Vec<P3dLigandContactInput> = Vec::with_capacity(entries.len());
+            let mut start = 0usize;
+            while start < entries.len() {
+                let code = entries[start].code;
+                let mut end = start + 1;
+                while end < entries.len() && entries[end].code == code {
+                    end += 1;
+                }
+                let best_idx = (start..end)
+                    .max_by_key(|&i| entries[i].collapse_rank_key())
+                    .unwrap_or(start);
+                let mut best = entries[best_idx].clone();
+                best.chemistry = best.chemistry.sanitized();
+                best.contact_positions.sort_unstable();
+                best.contact_positions.dedup();
+                collapsed.push(best);
+                start = end;
+            }
+            return collapsed;
+        }
+        if chain.bound_cofactors.is_empty() {
+            return Vec::new();
+        }
+        let mut dedup_codes = chain.bound_cofactors.clone();
+        dedup_codes.sort_unstable();
+        dedup_codes.dedup();
+        let mut dedup_pos = chain.cofactor_contact_positions.clone();
+        dedup_pos.sort_unstable();
+        dedup_pos.dedup();
+        dedup_codes
+            .into_iter()
+            .map(|code| P3dLigandContactInput {
+                code,
+                chemistry: RawLigandChemistryDesc::UNKNOWN,
+                contact_positions: dedup_pos.clone(),
+            })
+            .collect()
+    }
+
     fn build_cofactor_sub_arena(chains: &[StagedP3dChain]) -> anyhow::Result<Option<Vec<u8>>> {
         let has_any = chains
             .iter()
-            .any(|c| !c.bound_cofactors.is_empty() || !c.cofactor_contact_positions.is_empty());
+            .any(|c| !c.ligand_contacts.is_empty() || !c.bound_cofactors.is_empty());
         if !has_any {
             return Ok(None);
         }
@@ -1039,37 +1107,38 @@ impl StructureVaultWriter {
         let mut cofactor_map: BTreeMap<CofactorCode, RoaringBitmap> = BTreeMap::new();
         let mut contact_chain_ids: Vec<u32> = Vec::new();
         let mut chain_cofactor_offsets: Vec<u32> = vec![0];
-        let mut chain_pos_offsets: Vec<u32> = vec![0];
+        let mut ligand_pos_offsets: Vec<u32> = vec![0];
         let mut chain_cofactor_codes_temp: Vec<CofactorCode> = Vec::new();
-        let mut chain_contact_positions: Vec<u16> = Vec::new();
+        let mut ligand_chemistry_descs: Vec<RawLigandChemistryDesc> = Vec::new();
+        let mut ligand_contact_positions: Vec<u16> = Vec::new();
 
         for (c_idx, chain) in chains.iter().enumerate() {
-            if chain.bound_cofactors.is_empty() && chain.cofactor_contact_positions.is_empty() {
+            let normalized = Self::normalize_chain_ligand_contacts(chain);
+            if normalized.is_empty() {
                 continue;
             }
             let c_u32 = u32::try_from(c_idx)?;
             contact_chain_ids.push(c_u32);
-            let mut dedup_codes = chain.bound_cofactors.clone();
-            dedup_codes.sort_unstable();
-            dedup_codes.dedup();
-            for &code in &dedup_codes {
-                cofactor_map.entry(code).or_default().insert(c_u32);
-                chain_cofactor_codes_temp.push(code);
+            for entry in normalized {
+                cofactor_map.entry(entry.code).or_default().insert(c_u32);
+                chain_cofactor_codes_temp.push(entry.code);
+                ligand_chemistry_descs.push(entry.chemistry);
+                ligand_contact_positions.extend_from_slice(&entry.contact_positions);
+                ligand_pos_offsets.push(u32::try_from(ligand_contact_positions.len())?);
             }
-            let mut dedup_pos = chain.cofactor_contact_positions.clone();
-            dedup_pos.sort_unstable();
-            dedup_pos.dedup();
-            chain_contact_positions.extend_from_slice(&dedup_pos);
-
             chain_cofactor_offsets.push(u32::try_from(chain_cofactor_codes_temp.len())?);
-            chain_pos_offsets.push(u32::try_from(chain_contact_positions.len())?);
         }
 
-        if cofactor_map.is_empty() && contact_chain_ids.is_empty() {
+        if cofactor_map.is_empty() || contact_chain_ids.is_empty() {
             return Ok(None);
         }
 
         let cofactor_codes: Vec<CofactorCode> = cofactor_map.keys().copied().collect();
+        anyhow::ensure!(
+            cofactor_codes.len() <= usize::from(u16::MAX) + 1,
+            "PV3DCOF2 cofactor dictionary size ({}) exceeds u16 index limit (65536)",
+            cofactor_codes.len()
+        );
         let mut chain_cofactor_ids: Vec<u16> = Vec::with_capacity(chain_cofactor_codes_temp.len());
         for code in &chain_cofactor_codes_temp {
             let idx = cofactor_codes
@@ -1086,28 +1155,40 @@ impl StructureVaultWriter {
             cofactor_bitmap_offsets.push(u32::try_from(bitmap_arena.len())?);
         }
 
-        let hdr = RawCofactorSubArenaHeader {
+        let mut hdr = RawCofactorSubArenaHeader {
             magic: PV3D_COFACTOR_MAGIC,
             num_cofactors: u32::try_from(cofactor_codes.len())?,
             num_contact_chains: u32::try_from(contact_chain_ids.len())?,
             total_chain_cofactors: u32::try_from(chain_cofactor_ids.len())?,
-            total_contact_positions: u32::try_from(chain_contact_positions.len())?,
+            total_contact_positions: u32::try_from(ligand_contact_positions.len())?,
             bitmap_arena_byte_len: u32::try_from(bitmap_arena.len())?,
-            reserved: 0,
+            flags: 0,
+            padded_byte_len: 0,
+            reserved: [0; 3],
         };
+        let layout = expected_cofactor_sub_arena_layout(&hdr)
+            .ok_or_else(|| anyhow::anyhow!("PV3DCOF2 sub-arena byte length overflow"))?;
+        hdr.padded_byte_len = u64::try_from(layout.padded_byte_len)?;
 
-        let mut buf = Vec::new();
-        buf.extend_from_slice(bytemuck::bytes_of(&hdr));
-        buf.extend_from_slice(bytemuck::cast_slice(&cofactor_codes));
-        buf.extend_from_slice(bytemuck::cast_slice(&cofactor_bitmap_offsets));
-        buf.extend_from_slice(bytemuck::cast_slice(&contact_chain_ids));
-        buf.extend_from_slice(bytemuck::cast_slice(&chain_cofactor_offsets));
-        buf.extend_from_slice(bytemuck::cast_slice(&chain_pos_offsets));
-        buf.extend_from_slice(bytemuck::cast_slice(&chain_cofactor_ids));
-        buf.extend_from_slice(bytemuck::cast_slice(&chain_contact_positions));
-        buf.extend_from_slice(&bitmap_arena);
-        let aligned_len = align_up(buf.len(), CACHE_LINE_ALIGN);
-        buf.resize(aligned_len, 0);
+        let mut buf = vec![0u8; layout.padded_byte_len];
+        buf[..core::mem::size_of::<RawCofactorSubArenaHeader>()]
+            .copy_from_slice(bytemuck::bytes_of(&hdr));
+        buf[layout.codes.0..layout.codes.1].copy_from_slice(bytemuck::cast_slice(&cofactor_codes));
+        buf[layout.chemistry_descs.0..layout.chemistry_descs.1]
+            .copy_from_slice(bytemuck::cast_slice(&ligand_chemistry_descs));
+        buf[layout.bitmap_offsets.0..layout.bitmap_offsets.1]
+            .copy_from_slice(bytemuck::cast_slice(&cofactor_bitmap_offsets));
+        buf[layout.contact_chain_ids.0..layout.contact_chain_ids.1]
+            .copy_from_slice(bytemuck::cast_slice(&contact_chain_ids));
+        buf[layout.chain_cofactor_offsets.0..layout.chain_cofactor_offsets.1]
+            .copy_from_slice(bytemuck::cast_slice(&chain_cofactor_offsets));
+        buf[layout.ligand_pos_offsets.0..layout.ligand_pos_offsets.1]
+            .copy_from_slice(bytemuck::cast_slice(&ligand_pos_offsets));
+        buf[layout.chain_cofactor_ids.0..layout.chain_cofactor_ids.1]
+            .copy_from_slice(bytemuck::cast_slice(&chain_cofactor_ids));
+        buf[layout.ligand_contact_positions.0..layout.ligand_contact_positions.1]
+            .copy_from_slice(bytemuck::cast_slice(&ligand_contact_positions));
+        buf[layout.bitmap_arena.0..layout.bitmap_arena.1].copy_from_slice(&bitmap_arena);
         Ok(Some(buf))
     }
 

@@ -1,14 +1,16 @@
 //! Zero-Copy `.p3d` Section 4 `SoA` Views & Compiled 3D Predicates (`pvault_core::types::raw_p3d::soa_view`).
 
 use super::{
-    CofactorCode, ExperimentalResolution, MAX_ASSEMBLY1_OPS_PER_ENTRY, P3D_NO_ASSEMBLY_ENTRY,
-    PV3D_ASSEMBLY_MAGIC, PV3D_COFACTOR_MAGIC, PV3D_GAP_MAGIC, PV3D_REF_SEG_MAGIC, PV3D_SOA_MAGIC,
-    PolymerGapRun, RawAssemblyOp, RawAssemblyOpSubArenaHeader, RawChainAssemblyMeta,
-    RawCofactorSubArenaHeader, RawP3dColumnStats, RawPolymerGapSubArenaHeader, RawRefSeqSegment,
-    RawRefSeqSegmentSubArenaHeader, RawSoaStructure3dHeader, RefSegmentTarget, RefSeqSubArenaView,
-    Structure3dColumnId, aligned_p3d_u8_col_byte_len, decode_predicted_plddt_q,
-    dequantize_experimental_bfactor_half, effective_target_atom_len_for_segments,
-    expected_assembly_sub_arena_layout, expected_legacy_soa_structure3d_byte_len,
+    CofactorCode, CofactorSubArenaLayout, ExperimentalResolution, LigandContactEntry,
+    MAX_ASSEMBLY1_OPS_PER_ENTRY, P3D_NO_ASSEMBLY_ENTRY, PV3D_ASSEMBLY_MAGIC,
+    PV3D_COFACTOR_LEGACY_V1_MAGIC, PV3D_COFACTOR_MAGIC, PV3D_GAP_MAGIC, PV3D_REF_SEG_MAGIC,
+    PV3D_SOA_MAGIC, PolymerGapRun, RawAssemblyOp, RawAssemblyOpSubArenaHeader,
+    RawChainAssemblyMeta, RawCofactorSubArenaHeader, RawLigandChemistryDesc, RawP3dColumnStats,
+    RawPolymerGapSubArenaHeader, RawRefSeqSegment, RawRefSeqSegmentSubArenaHeader,
+    RawSoaStructure3dHeader, RefSegmentTarget, RefSeqSubArenaView, Structure3dColumnId,
+    aligned_p3d_u8_col_byte_len, decode_predicted_plddt_q, dequantize_experimental_bfactor_half,
+    effective_target_atom_len_for_segments, expected_assembly_sub_arena_layout,
+    expected_cofactor_sub_arena_layout, expected_legacy_soa_structure3d_byte_len,
     expected_soa_structure3d_byte_len, is_valid_soa_section4_tail_len,
 };
 use crate::types::ids::StructureSource;
@@ -544,17 +546,62 @@ impl CompiledStructure3dPredicate {
     }
 }
 
-/// Zero-copy view over the Section 4 Cofactor & Ligand Contact Sub-Arena (`PV3DCOF1`, `INV-P3D-COFACTOR-CONTACT-INDEX-4`).
+/// Zero-allocation exact-size iterator over a single chain's per-ligand `PV3DCOF2` entries
+/// in strictly ascending [`CofactorCode`] order (`INV-COF2-ALIGN-1`).
+#[derive(Clone, Debug, Default)]
+pub struct ChainLigandEntriesIter<'a> {
+    cofactor_codes: &'a [CofactorCode],
+    ids: &'a [u16],
+    descs: &'a [RawLigandChemistryDesc],
+    pos_offsets: &'a [u32],
+    positions: &'a [u16],
+    cursor: usize,
+}
+
+impl<'a> Iterator for ChainLigandEntriesIter<'a> {
+    type Item = LigandContactEntry<'a>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let i = self.cursor;
+        if i >= self.ids.len() {
+            return None;
+        }
+        self.cursor = i + 1;
+        let code = *self.cofactor_codes.get(usize::from(self.ids[i]))?;
+        let chemistry = self.descs[i];
+        let p_start = self.pos_offsets[i] as usize;
+        let p_end = self.pos_offsets[i + 1] as usize;
+        let contact_positions = self.positions.get(p_start..p_end).unwrap_or(&[]);
+        Some(LigandContactEntry {
+            code,
+            chemistry,
+            contact_positions,
+        })
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.ids.len().saturating_sub(self.cursor);
+        (rem, Some(rem))
+    }
+}
+
+impl ExactSizeIterator for ChainLigandEntriesIter<'_> {}
+impl core::iter::FusedIterator for ChainLigandEntriesIter<'_> {}
+
+/// Zero-copy view over the Section 4 Per-Ligand Contact & Donor Chemistry Sub-Arena (`PV3DCOF2`, `INV-COF2-ALIGN-1`).
 #[derive(Copy, Clone, Debug, Default)]
 pub struct CofactorSubArenaView<'a> {
     pub(super) present: bool,
     pub(super) cofactor_codes: &'a [CofactorCode],
+    ligand_chemistry_descs: &'a [RawLigandChemistryDesc],
     cofactor_bitmap_offsets: &'a [u32],
     pub(super) contact_chain_ids: &'a [u32],
     chain_cofactor_offsets: &'a [u32],
-    chain_pos_offsets: &'a [u32],
+    ligand_pos_offsets: &'a [u32],
     chain_cofactor_ids: &'a [u16],
-    chain_contact_positions: &'a [u16],
+    ligand_contact_positions: &'a [u16],
     cofactor_bitmap_arena: &'a [u8],
 }
 
@@ -565,17 +612,18 @@ impl<'a> CofactorSubArenaView<'a> {
         Self {
             present: false,
             cofactor_codes: &[],
+            ligand_chemistry_descs: &[],
             cofactor_bitmap_offsets: &[],
             contact_chain_ids: &[],
             chain_cofactor_offsets: &[],
-            chain_pos_offsets: &[],
+            ligand_pos_offsets: &[],
             chain_cofactor_ids: &[],
-            chain_contact_positions: &[],
+            ligand_contact_positions: &[],
             cofactor_bitmap_arena: &[],
         }
     }
 
-    fn take_pod_slice<T: bytemuck::Pod>(
+    pub(super) fn take_pod_slice<T: bytemuck::Pod>(
         sub_bytes: &'a [u8],
         cursor: &mut usize,
         count: usize,
@@ -592,47 +640,88 @@ impl<'a> CofactorSubArenaView<'a> {
         }
     }
 
+    fn cast_aligned_extent<T: bytemuck::Pod>(
+        sub_bytes: &'a [u8],
+        extent: (usize, usize),
+    ) -> Option<&'a [T]> {
+        let bytes = sub_bytes.get(extent.0..extent.1)?;
+        if bytes.is_empty() {
+            Some(&[])
+        } else {
+            bytemuck::try_cast_slice(bytes).ok()
+        }
+    }
+
+    fn all_alignment_padding_zero(sub_bytes: &[u8], layout: &CofactorSubArenaLayout) -> bool {
+        let gaps = [
+            (layout.codes.1, layout.chemistry_descs.0),
+            (layout.chemistry_descs.1, layout.bitmap_offsets.0),
+            (layout.bitmap_offsets.1, layout.contact_chain_ids.0),
+            (layout.contact_chain_ids.1, layout.chain_cofactor_offsets.0),
+            (layout.chain_cofactor_offsets.1, layout.ligand_pos_offsets.0),
+            (layout.ligand_pos_offsets.1, layout.chain_cofactor_ids.0),
+            (
+                layout.chain_cofactor_ids.1,
+                layout.ligand_contact_positions.0,
+            ),
+            (layout.ligand_contact_positions.1, layout.bitmap_arena.0),
+            (layout.bitmap_arena.1, layout.padded_byte_len),
+        ];
+        gaps.into_iter().all(|(s, e)| {
+            sub_bytes
+                .get(s..e)
+                .is_some_and(|sl| sl.iter().all(|&b| b == 0))
+        })
+    }
+
     fn slice_sub_arena(
         sub_bytes: &'a [u8],
-    ) -> Option<(Self, &'a RawCofactorSubArenaHeader, usize)> {
+    ) -> Option<(Self, &'a RawCofactorSubArenaHeader, CofactorSubArenaLayout)> {
         let hdr_size = core::mem::size_of::<RawCofactorSubArenaHeader>();
         let hdr: &RawCofactorSubArenaHeader =
             bytemuck::try_from_bytes(sub_bytes.get(..hdr_size)?).ok()?;
-        if hdr.magic != PV3D_COFACTOR_MAGIC {
+        if hdr.magic != PV3D_COFACTOR_MAGIC
+            || hdr.flags != 0
+            || hdr.reserved != [0; 3]
+            || (hdr.num_cofactors as usize) > usize::from(u16::MAX) + 1
+        {
             return None;
         }
 
-        let num_cofactors = hdr.num_cofactors as usize;
-        let num_contact_chains = hdr.num_contact_chains as usize;
-        let total_chain_cofactors = hdr.total_chain_cofactors as usize;
-        let total_contact_positions = hdr.total_contact_positions as usize;
-        let bitmap_arena_byte_len = hdr.bitmap_arena_byte_len as usize;
+        let layout = expected_cofactor_sub_arena_layout(hdr)?;
+        let padded_len = usize::try_from(hdr.padded_byte_len).ok()?;
+        if padded_len != layout.padded_byte_len
+            || !padded_len.is_multiple_of(64)
+            || sub_bytes.len() != padded_len
+        {
+            return None;
+        }
 
-        let mut cursor = hdr_size;
-        let cofactor_codes =
-            Self::take_pod_slice::<CofactorCode>(sub_bytes, &mut cursor, num_cofactors)?;
+        let cofactor_codes = Self::cast_aligned_extent::<CofactorCode>(sub_bytes, layout.codes)?;
+        let ligand_chemistry_descs =
+            Self::cast_aligned_extent::<RawLigandChemistryDesc>(sub_bytes, layout.chemistry_descs)?;
         let cofactor_bitmap_offsets =
-            Self::take_pod_slice::<u32>(sub_bytes, &mut cursor, num_cofactors.checked_add(1)?)?;
+            Self::cast_aligned_extent::<u32>(sub_bytes, layout.bitmap_offsets)?;
         let contact_chain_ids =
-            Self::take_pod_slice::<u32>(sub_bytes, &mut cursor, num_contact_chains)?;
-        let chain_cofactor_offsets = Self::take_pod_slice::<u32>(
-            sub_bytes,
-            &mut cursor,
-            num_contact_chains.checked_add(1)?,
-        )?;
-        let chain_pos_offsets = Self::take_pod_slice::<u32>(
-            sub_bytes,
-            &mut cursor,
-            num_contact_chains.checked_add(1)?,
-        )?;
+            Self::cast_aligned_extent::<u32>(sub_bytes, layout.contact_chain_ids)?;
+        let chain_cofactor_offsets =
+            Self::cast_aligned_extent::<u32>(sub_bytes, layout.chain_cofactor_offsets)?;
+        let ligand_pos_offsets =
+            Self::cast_aligned_extent::<u32>(sub_bytes, layout.ligand_pos_offsets)?;
         let chain_cofactor_ids =
-            Self::take_pod_slice::<u16>(sub_bytes, &mut cursor, total_chain_cofactors)?;
-        let chain_contact_positions =
-            Self::take_pod_slice::<u16>(sub_bytes, &mut cursor, total_contact_positions)?;
+            Self::cast_aligned_extent::<u16>(sub_bytes, layout.chain_cofactor_ids)?;
+        let ligand_contact_positions =
+            Self::cast_aligned_extent::<u16>(sub_bytes, layout.ligand_contact_positions)?;
         let cofactor_bitmap_arena =
-            Self::take_pod_slice::<u8>(sub_bytes, &mut cursor, bitmap_arena_byte_len)?;
-        let aligned_cursor = (cursor.checked_add(63)?) & !63;
-        if sub_bytes.len() != cursor && sub_bytes.len() != aligned_cursor {
+            Self::cast_aligned_extent::<u8>(sub_bytes, layout.bitmap_arena)?;
+
+        if cofactor_bitmap_offsets.first().copied() != Some(0)
+            || cofactor_bitmap_offsets.last().copied() != Some(hdr.bitmap_arena_byte_len)
+            || chain_cofactor_offsets.first().copied() != Some(0)
+            || chain_cofactor_offsets.last().copied() != Some(hdr.total_chain_cofactors)
+            || ligand_pos_offsets.first().copied() != Some(0)
+            || ligand_pos_offsets.last().copied() != Some(hdr.total_contact_positions)
+        {
             return None;
         }
 
@@ -640,26 +729,59 @@ impl<'a> CofactorSubArenaView<'a> {
             Self {
                 present: true,
                 cofactor_codes,
+                ligand_chemistry_descs,
                 cofactor_bitmap_offsets,
                 contact_chain_ids,
                 chain_cofactor_offsets,
-                chain_pos_offsets,
+                ligand_pos_offsets,
                 chain_cofactor_ids,
-                chain_contact_positions,
+                ligand_contact_positions,
                 cofactor_bitmap_arena,
             },
             hdr,
-            cursor,
+            layout,
         ))
     }
 
-    fn is_monotonic_offsets(offsets: &[u32], expected_total: u32) -> bool {
+    pub(super) fn is_monotonic_offsets(offsets: &[u32], expected_total: u32) -> bool {
         offsets.first().copied() == Some(0)
             && offsets.last().copied() == Some(expected_total)
             && offsets.windows(2).all(|w| w[0] <= w[1])
     }
 
-    /// Zero-copy $O(1)$ slice constructor over a pre-validated `PV3DCOF1` sub-arena (`INV-P3D-VALIDATED-VIEW-O1`).
+    fn validate_per_chain_and_ligand_order(&self, num_cofactors: usize) -> bool {
+        if self
+            .chain_cofactor_ids
+            .iter()
+            .any(|&cid| usize::from(cid) >= num_cofactors)
+        {
+            return false;
+        }
+        if !self.ligand_chemistry_descs.iter().all(|d| d.is_valid()) {
+            return false;
+        }
+        for w in self.chain_cofactor_offsets.windows(2) {
+            if w[0] >= w[1] {
+                return false;
+            }
+            let slice = &self.chain_cofactor_ids[w[0] as usize..w[1] as usize];
+            if !slice.windows(2).all(|pair| pair[0] < pair[1]) {
+                return false;
+            }
+        }
+        for w in self.ligand_pos_offsets.windows(2) {
+            if w[0] > w[1] {
+                return false;
+            }
+            let slice = &self.ligand_contact_positions[w[0] as usize..w[1] as usize];
+            if !slice.windows(2).all(|pair| pair[0] < pair[1]) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Zero-copy $O(1)$ slice constructor over a pre-validated `PV3DCOF2` sub-arena (`INV-P3D-VALIDATED-VIEW-O1`).
     #[inline]
     #[must_use]
     pub fn from_validated_sub_slice(
@@ -677,9 +799,10 @@ impl<'a> CofactorSubArenaView<'a> {
         Some(view)
     }
 
+    /// Full relational validator over a `PV3DCOF2` sub-arena (`INV-COF2-ALIGN-1`).
     #[must_use]
     pub fn from_sub_slice(sub_bytes: &'a [u8], expected_num_chains: usize) -> Option<Self> {
-        let (view, hdr, cursor) = Self::slice_sub_arena(sub_bytes)?;
+        let (view, hdr, layout) = Self::slice_sub_arena(sub_bytes)?;
         let num_cofactors = hdr.num_cofactors as usize;
         if !view.cofactor_codes.windows(2).all(|w| w[0] < w[1])
             || !Self::is_monotonic_offsets(view.cofactor_bitmap_offsets, hdr.bitmap_arena_byte_len)
@@ -689,19 +812,16 @@ impl<'a> CofactorSubArenaView<'a> {
                 .last()
                 .is_some_and(|&max_id| (max_id as usize) >= expected_num_chains)
             || !Self::is_monotonic_offsets(view.chain_cofactor_offsets, hdr.total_chain_cofactors)
-            || !Self::is_monotonic_offsets(view.chain_pos_offsets, hdr.total_contact_positions)
-            || view
-                .chain_cofactor_ids
-                .iter()
-                .any(|&cid| usize::from(cid) >= num_cofactors)
-            || !sub_bytes[cursor..].iter().all(|&b| b == 0)
+            || !Self::is_monotonic_offsets(view.ligand_pos_offsets, hdr.total_contact_positions)
+            || !view.validate_per_chain_and_ligand_order(num_cofactors)
+            || !Self::all_alignment_padding_zero(sub_bytes, &layout)
         {
             return None;
         }
         Some(view)
     }
 
-    /// Returns `true` iff a `PV3DCOF1` cofactor contact sub-arena is present in Section 4.
+    /// Returns `true` iff a `PV3DCOF2` cofactor contact sub-arena is present in Section 4.
     #[inline]
     #[must_use]
     pub const fn is_present(&self) -> bool {
@@ -713,6 +833,92 @@ impl<'a> CofactorSubArenaView<'a> {
     #[must_use]
     pub const fn num_contact_chains(&self) -> u64 {
         self.contact_chain_ids.len() as u64
+    }
+
+    /// Returns a zero-allocation iterator over all per-ligand [`LigandContactEntry`] records
+    /// for `chain_idx` in strictly ascending [`CofactorCode`] order ($O(\log N_{\text{contact}})$ lookup).
+    #[inline]
+    #[must_use]
+    pub fn chain_ligand_entries_iter(&self, chain_idx: usize) -> ChainLigandEntriesIter<'a> {
+        let Ok(chain_u32) = u32::try_from(chain_idx) else {
+            return ChainLigandEntriesIter::default();
+        };
+        let Ok(pos) = self.contact_chain_ids.binary_search(&chain_u32) else {
+            return ChainLigandEntriesIter::default();
+        };
+        let c_start = self.chain_cofactor_offsets[pos] as usize;
+        let c_end = self.chain_cofactor_offsets[pos + 1] as usize;
+        let (Some(ids), Some(descs), Some(pos_offsets)) = (
+            self.chain_cofactor_ids.get(c_start..c_end),
+            self.ligand_chemistry_descs.get(c_start..c_end),
+            self.ligand_pos_offsets.get(c_start..=c_end),
+        ) else {
+            return ChainLigandEntriesIter::default();
+        };
+        ChainLigandEntriesIter {
+            cofactor_codes: self.cofactor_codes,
+            ids,
+            descs,
+            pos_offsets,
+            positions: self.ligand_contact_positions,
+            cursor: 0,
+        }
+    }
+
+    /// Returns all per-ligand [`LigandContactEntry`] records for `chain_idx` ($O(\log N_{\text{contact}})$).
+    #[inline]
+    #[must_use]
+    pub fn chain_ligand_entries(&self, chain_idx: usize) -> Vec<LigandContactEntry<'a>> {
+        self.chain_ligand_entries_iter(chain_idx).collect()
+    }
+
+    /// Returns the sorted [`CofactorCode`]s bound within `<= 4.5 Å` of `chain_idx`.
+    #[inline]
+    #[must_use]
+    pub fn chain_cofactors(&self, chain_idx: usize) -> Vec<CofactorCode> {
+        self.chain_ligand_entries_iter(chain_idx)
+            .map(|e| e.code)
+            .collect()
+    }
+
+    /// Returns the zero-copy flat slice of 0-based `ModelAtomIdx0` contact positions concatenated
+    /// across all ligands bound to `chain_idx` ($O(\log N_{\text{contact}})$, zero allocation).
+    ///
+    /// For single-ligand chains this slice is strictly ascending and deduplicated; for multi-ligand
+    /// chains, call [`Self::chain_cofactor_contact_positions_union`] when a sorted deduplicated
+    /// chain-wide union is required.
+    #[inline]
+    #[must_use]
+    pub fn chain_cofactor_contact_positions(&self, chain_idx: usize) -> &'a [u16] {
+        let Ok(chain_u32) = u32::try_from(chain_idx) else {
+            return &[];
+        };
+        let Ok(pos) = self.contact_chain_ids.binary_search(&chain_u32) else {
+            return &[];
+        };
+        let c_start = self.chain_cofactor_offsets[pos] as usize;
+        let c_end = self.chain_cofactor_offsets[pos + 1] as usize;
+        let (Some(&p_start), Some(&p_end)) = (
+            self.ligand_pos_offsets.get(c_start),
+            self.ligand_pos_offsets.get(c_end),
+        ) else {
+            return &[];
+        };
+        self.ligand_contact_positions
+            .get(p_start as usize..p_end as usize)
+            .unwrap_or(&[])
+    }
+
+    /// Returns the strictly ascending, deduplicated chain-wide union of 0-based `ModelAtomIdx0`
+    /// residue positions within `<= 4.5 Å` of any bound ligand on `chain_idx`.
+    #[inline]
+    #[must_use]
+    pub fn chain_cofactor_contact_positions_union(&self, chain_idx: usize) -> Vec<u16> {
+        let raw = self.chain_cofactor_contact_positions(chain_idx);
+        let mut union = raw.to_vec();
+        union.sort_unstable();
+        union.dedup();
+        union
     }
 
     /// Looks up the serialized `RoaringBitmap` byte slice of `P3dChainId`s binding `cofactor` in $O(\log K)$ time.
@@ -1568,14 +1774,36 @@ impl<'a> SoaStructure3dView<'a> {
         self.polymer_gaps.gap_runs.get(start..end).unwrap_or(&[])
     }
 
-    /// Returns `true` when Section 4 contains a `PV3DCOF1` Cofactor & Ligand Contact Sub-Arena.
+    /// Returns `true` when Section 4 `metadata_arena` carries a retired legacy `PV3DCOF1` cofactor
+    /// sub-arena magic at `cofactor_arena_offset`, enabling fail-closed actionable `--raw-p3d`
+    /// rebuild errors in `P3dPinnedIndexView::parse_and_validate`.
+    #[inline]
+    #[must_use]
+    pub fn detect_legacy_cofactor_v1_magic(section_bytes: &[u8]) -> bool {
+        let hdr_size = core::mem::size_of::<RawSoaStructure3dHeader>();
+        let Some(hdr_bytes) = section_bytes.get(..hdr_size) else {
+            return false;
+        };
+        let Ok(hdr) = bytemuck::try_from_bytes::<RawSoaStructure3dHeader>(hdr_bytes) else {
+            return false;
+        };
+        if hdr.magic != PV3D_SOA_MAGIC || hdr.cofactor_arena_offset == 0 {
+            return false;
+        }
+        let off = hdr.cofactor_arena_offset as usize;
+        section_bytes
+            .get(off..off.saturating_add(8))
+            .is_some_and(|m| m == PV3D_COFACTOR_LEGACY_V1_MAGIC)
+    }
+
+    /// Returns `true` when Section 4 contains a `PV3DCOF2` Cofactor & Ligand Contact Sub-Arena.
     #[inline]
     #[must_use]
     pub const fn has_cofactor_sub_arena(&self) -> bool {
         self.cofactors.present
     }
 
-    /// Returns the zero-copy [`CofactorSubArenaView`] for Section 4 (`PV3DCOF1`).
+    /// Returns the zero-copy [`CofactorSubArenaView`] for Section 4 (`PV3DCOF2`).
     #[inline]
     #[must_use]
     pub const fn cofactor_sub_arena(&self) -> CofactorSubArenaView<'a> {
@@ -1603,37 +1831,44 @@ impl<'a> SoaStructure3dView<'a> {
         self.cofactors.cofactor_bitmap_bytes(cofactor)
     }
 
+    /// Returns a zero-allocation iterator over per-ligand [`LigandContactEntry`] records bound
+    /// within `<= 4.5 Å` of `chain_idx` in strictly ascending [`CofactorCode`] order.
+    #[inline]
+    #[must_use]
+    pub fn chain_ligand_entries_iter(&self, chain_idx: usize) -> ChainLigandEntriesIter<'a> {
+        self.cofactors.chain_ligand_entries_iter(chain_idx)
+    }
+
+    /// Returns all per-ligand [`LigandContactEntry`] records bound within `<= 4.5 Å` of `chain_idx`.
+    #[inline]
+    #[must_use]
+    pub fn chain_ligand_entries(&self, chain_idx: usize) -> Vec<LigandContactEntry<'a>> {
+        self.cofactors.chain_ligand_entries(chain_idx)
+    }
+
     /// Returns the sorted [`CofactorCode`]s bound within `<= 4.5 Å` of `chain_idx`.
     #[inline]
     #[must_use]
     pub fn chain_cofactors(&self, chain_idx: usize) -> Vec<CofactorCode> {
-        let Ok(chain_u32) = u32::try_from(chain_idx) else {
-            return Vec::new();
-        };
-        let Ok(pos) = self.cofactors.contact_chain_ids.binary_search(&chain_u32) else {
-            return Vec::new();
-        };
-        let start = self.cofactors.chain_cofactor_offsets[pos] as usize;
-        let end = self.cofactors.chain_cofactor_offsets[pos + 1] as usize;
-        self.cofactors.chain_cofactor_ids[start..end]
-            .iter()
-            .filter_map(|&cid| self.cofactors.cofactor_codes.get(usize::from(cid)).copied())
-            .collect()
+        self.cofactors.chain_cofactors(chain_idx)
     }
 
-    /// Returns the sorted 0-based chain residue positions within `<= 4.5 Å` of any bound cofactor in `chain_idx`.
+    /// Returns the zero-copy slice of 0-based `ModelAtomIdx0` residue positions within `<= 4.5 Å`
+    /// of bound cofactors on `chain_idx` (concatenated per-ligand slices; see
+    /// [`Self::chain_cofactor_contact_positions_union`] for a sorted deduplicated chain-wide union).
     #[inline]
     #[must_use]
     pub fn chain_cofactor_contact_positions(&self, chain_idx: usize) -> &'a [u16] {
-        let Ok(chain_u32) = u32::try_from(chain_idx) else {
-            return &[];
-        };
-        let Ok(pos) = self.cofactors.contact_chain_ids.binary_search(&chain_u32) else {
-            return &[];
-        };
-        let start = self.cofactors.chain_pos_offsets[pos] as usize;
-        let end = self.cofactors.chain_pos_offsets[pos + 1] as usize;
-        &self.cofactors.chain_contact_positions[start..end]
+        self.cofactors.chain_cofactor_contact_positions(chain_idx)
+    }
+
+    /// Returns the strictly ascending, deduplicated chain-wide union of 0-based `ModelAtomIdx0`
+    /// residue positions within `<= 4.5 Å` of any bound cofactor on `chain_idx`.
+    #[inline]
+    #[must_use]
+    pub fn chain_cofactor_contact_positions_union(&self, chain_idx: usize) -> Vec<u16> {
+        self.cofactors
+            .chain_cofactor_contact_positions_union(chain_idx)
     }
 
     #[inline]

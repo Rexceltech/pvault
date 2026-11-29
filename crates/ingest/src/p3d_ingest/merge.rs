@@ -145,6 +145,7 @@ fn prepare_multi_conf_merged_chain(
     let seqres_full_len = resolved.seqres_full_len;
     let seqres_n_lead = resolved.seqres_n_lead;
     let ref_segments = resolved.ref_segments;
+    let ligand_contacts = resolved.ligand_contacts;
     Ok(StructureVaultWriter::prepare_chain_input_with_license(
         P3dChainInput {
             accession: resolved.accession,
@@ -166,7 +167,8 @@ fn prepare_multi_conf_merged_chain(
         Some(license),
     )?
     .with_seqres_metrics(seqres_full_len, seqres_n_lead)
-    .with_ref_segments(ref_segments))
+    .with_ref_segments(ref_segments)
+    .with_ligand_contacts(ligand_contacts))
 }
 
 struct PreMergeChainState<'a> {
@@ -264,7 +266,11 @@ fn build_zero_redecode_merged_chain(
             packed_3di: packed_3di_slice.to_vec(),
             residues,
             bound_cofactors: soa.chain_cofactors(ctx.c_idx),
-            cofactor_contact_positions: soa.chain_cofactor_contact_positions(ctx.c_idx).to_vec(),
+            cofactor_contact_positions: soa.chain_cofactor_contact_positions_union(ctx.c_idx),
+            ligand_contacts: soa
+                .chain_ligand_entries_iter(ctx.c_idx)
+                .map(pvault_core::types::P3dLigandContactInput::from_entry)
+                .collect(),
             gap_runs: soa.chain_gap_runs(ctx.c_idx).to_vec(),
             assembly_meta: RawChainAssemblyMeta::EMPTY,
             assembly_entry_id: P3D_NO_ASSEMBLY_ENTRY,
