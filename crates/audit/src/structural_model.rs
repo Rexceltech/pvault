@@ -350,7 +350,7 @@ impl DomainResidueMap {
     pub(crate) fn construct0_to_local(&self, q0: usize) -> Option<usize> {
         if let [seg] = self.segments.as_slice() {
             return (q0 >= seg.construct_start0 && q0 < seg.construct_end0())
-                .then_some(q0 - seg.construct_start0);
+                .then(|| q0 - seg.construct_start0);
         }
         for seg in &self.segments {
             if q0 >= seg.construct_start0 && q0 < seg.construct_end0() {

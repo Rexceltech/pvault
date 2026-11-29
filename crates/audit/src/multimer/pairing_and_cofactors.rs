@@ -1454,15 +1454,24 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
 }
 
 /// Returns `true` when a cofactor label denotes an O2-labile Fe-S cluster that triggers
-/// `FE_S_CLUSTER_O2_LABILE_WARN` (`INV-SEAM-7` single source of truth).
+/// `FE_S_CLUSTER_O2_LABILE_WARN` (`INV-SEAM-7`, `INV-W2A-FES-3CYS-4` single source of truth).
+///
+/// Explicitly excludes aerobic mu-oxo-diiron (`FEO`, e.g. RNR R2 / hemerythrin / sMMO), which
+/// requires dioxygen rather than being O2-labile.
 #[inline]
 #[must_use]
 pub fn is_o2_labile_fes_hint(raw: &str) -> bool {
-    let lower = raw.to_ascii_lowercase();
+    let trimmed = raw.trim();
+    if let Some(code) = pvault_core::types::CofactorCode::from_ascii_trimmed(trimmed)
+        && code.is_polynuclear_fe_s_cluster()
+        && code.as_str() != "FEO"
+    {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
     lower.contains("radical sam")
         || lower.contains("4fe-4s")
         || lower.contains("3fe-4s")
         || lower.contains("2fe-2s")
         || lower.contains("rieske")
-        || matches!(raw.trim(), "SF4" | "F4S" | "FES" | "F3S")
 }
