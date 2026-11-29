@@ -1,0 +1,13 @@
+# cargo-nextest workspace configuration
+[profile.default]
+fail-fast = false
+status-level = "pass"
+final-status-level = "slow"
+slow-timeout = { period = "15s", terminate-after = 8 }
+
+# High-iteration property test profile
+[profile.deep]
+fail-fast = false
+status-level = "pass"
+final-status-level = "slow"
+slow-timeout = { period = "60s", terminate-after = 30 }

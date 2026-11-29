@@ -132,3 +132,36 @@ opt-level = 3
 
 [profile.dev.package.zlib-rs]
 opt-level = 3
+
+[profile.dev.package.proptest]
+opt-level = 2
+
+[profile.dev.package.serde]
+opt-level = 2
+
+[profile.dev.package.serde_json]
+opt-level = 2
+
+[profile.dev.package.roaring]
+opt-level = 2
+
+[profile.dev.package.lz4_flex]
+opt-level = 2
+
+[profile.dev.package.zstd]
+opt-level = 2
+
+[profile.dev.package.rand]
+opt-level = 2
+
+[profile.dev.package.rand_chacha]
+opt-level = 2
+
+[profile.dev.package.rand_xoshiro]
+opt-level = 2
+
+[profile.dev.package.crc32c]
+opt-level = 2
+
+[profile.dev.package.memchr]
+opt-level = 2
