@@ -686,6 +686,7 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
                 pass_mode: pvault_core::search::HomologSearchPassMode::TwoPassForced,
                 candidate_seqs: None,
                 external_seed_centroids: &[],
+                centroid_len_bounds_override: None,
             };
             let hits_a =
                 seed_reader.search_homologous_clusters_with_params(&large_cids[0].1, &params);

@@ -311,8 +311,15 @@ struct Stage1ScorerCtx<'a> {
     scorer_1d: Option<&'a QueryKmerScorer>,
     min_len: u16,
     max_len: u16,
+    shortlist_cap: usize,
     state3di_data: &'a [u8],
     aa_arena: &'a [u8],
+}
+
+#[derive(Copy, Clone, Default)]
+struct Stage1PrefilterOverrides {
+    max_len_override: Option<u16>,
+    shortlist_cap_override: Option<usize>,
 }
 
 impl Stage1ScorerCtx<'_> {
@@ -476,6 +483,90 @@ impl<'a> Query3dAtomsView<'a> {
     }
 }
 
+struct Stage2AlignRequest<'a> {
+    view: &'a P3dPinnedIndexView<'a>,
+    p1d_view: &'a PinnedIndexView<'a>,
+    prep: &'a PreparedStructuralQuery<'a>,
+    params: &'a Structural3DiSearchParams,
+    filter_ctx: P3dSearchFilterCtx<'a>,
+    cap_override: Option<usize>,
+}
+
+/// Cohesive Stage-0/1/2 `State3Di` retrieval spec for `RM-161` shallow-MSA augmentation
+/// (`INV-3DI-STRUCTURAL-MSA-AUG-1`).
+pub(crate) struct Stage2MsaAugSpec<'a> {
+    pub(crate) query_aa: &'a [Residue],
+    pub(crate) query_3di: &'a [State3Di],
+    pub(crate) min_query_cov_pct: u8,
+    pub(crate) max_e_value: f64,
+    pub(crate) max_len_override: Option<u16>,
+    pub(crate) stage2_cap: usize,
+}
+
+/// Runs Stage-0/1 Syncmer+k-mer prefiltering and Stage-2 joint `1D + 3Di` DP traceback
+/// (`w_1d = 1, w_3di = 2`, `dedup_by_protein = true`) against `p3d` without Stage-3 DTO assembly.
+pub(crate) fn collect_stage2_3di_candidates_for_msa_aug<S: VaultStorage>(
+    p3d: &StructureVaultReader<S>,
+    spec: &Stage2MsaAugSpec<'_>,
+) -> Vec<(usize, Joint3DiAlignment)> {
+    if spec.query_aa.is_empty()
+        || spec.query_aa.len() != spec.query_3di.len()
+        || spec.stage2_cap == 0
+    {
+        return Vec::new();
+    }
+    let view = p3d.index_view();
+    if view.chains().is_empty() {
+        return Vec::new();
+    }
+    let prep = PreparedStructuralQuery {
+        query_aa: Cow::Borrowed(spec.query_aa),
+        query_3di: Cow::Borrowed(spec.query_3di),
+        query_frame: None,
+        use_1d: true,
+        has_real_query_3di: true,
+        w_1d: 1,
+        w_3di: 2,
+    };
+    let limit = NonZeroU32::new(u32::try_from(spec.stage2_cap).unwrap_or(u32::MAX))
+        .unwrap_or(NonZeroU32::MIN);
+    let params = Structural3DiSearchParams {
+        min_pct_id: 0,
+        min_pct_id_3di: 0,
+        min_cov: spec.min_query_cov_pct,
+        max_e_value: Some(spec.max_e_value),
+        dedup_by_protein: true,
+        limit,
+    };
+    let filter_ctx = P3dSearchFilterCtx::default();
+    let p1d_view = p3d.companion_p1d().index_view();
+    let shortlist_cap = spec.stage2_cap.saturating_mul(4).clamp(128, 512);
+    let candidates = p3d.stage1_prefilter_3di_candidates(
+        &view,
+        &p1d_view,
+        &prep,
+        filter_ctx,
+        Stage1PrefilterOverrides {
+            max_len_override: spec.max_len_override,
+            shortlist_cap_override: Some(shortlist_cap),
+        },
+    );
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    p3d.stage2_align_shortlisted_candidates(
+        &Stage2AlignRequest {
+            view: &view,
+            p1d_view: &p1d_view,
+            prep: &prep,
+            params: &params,
+            filter_ctx,
+            cap_override: Some(spec.stage2_cap),
+        },
+        candidates,
+    )
+}
+
 trait StructureVaultSearchInternal {
     fn prepare_structural_query<'a>(
         &self,
@@ -494,6 +585,7 @@ trait StructureVaultSearchInternal {
         p1d_view: &PinnedIndexView<'_>,
         prep: &PreparedStructuralQuery<'_>,
         filter_ctx: P3dSearchFilterCtx<'_>,
+        overrides: Stage1PrefilterOverrides,
     ) -> Vec<usize>;
 
     fn resolve_chain_protein_key(
@@ -506,12 +598,8 @@ trait StructureVaultSearchInternal {
 
     fn stage2_align_shortlisted_candidates(
         &self,
-        view: &P3dPinnedIndexView<'_>,
-        p1d_view: &PinnedIndexView<'_>,
-        prep: &PreparedStructuralQuery<'_>,
+        req: &Stage2AlignRequest<'_>,
         candidates: Vec<usize>,
-        params: &Structural3DiSearchParams,
-        filter_ctx: P3dSearchFilterCtx<'_>,
     ) -> Vec<(usize, Joint3DiAlignment)>;
 
     fn trace_stage2_ranked_candidates(
@@ -550,7 +638,7 @@ fn stage1_scan_sparse_bitmap(
 ) -> Vec<usize> {
     let chains = ctx.view.chains();
     let soa = ctx.view.soa_3d();
-    let mut sel = pvault_core::sort::TopKU64Selector::with_capacity(SHORTLIST_CAP);
+    let mut sel = pvault_core::sort::TopKU64Selector::with_capacity(ctx.shortlist_cap);
     for raw_id in bm {
         let c_idx = raw_id as usize;
         let Some(entry) = chains.get(c_idx) else {
@@ -578,7 +666,7 @@ fn stage1_scan_parallel_chunks(ctx: &Stage1ScorerCtx<'_>, bypass_3di: bool) -> V
         .par_chunks(STATE3DI_CHECKPOINT_STRIDE)
         .enumerate()
         .fold(
-            || pvault_core::sort::TopKU64Selector::with_capacity(SHORTLIST_CAP),
+            || pvault_core::sort::TopKU64Selector::with_capacity(ctx.shortlist_cap),
             |mut sel, (cp_idx, chunk)| {
                 #[expect(
                     clippy::cast_possible_truncation,
@@ -613,7 +701,7 @@ fn stage1_scan_parallel_chunks(ctx: &Stage1ScorerCtx<'_>, bypass_3di: bool) -> V
             },
         )
         .reduce(
-            || pvault_core::sort::TopKU64Selector::with_capacity(SHORTLIST_CAP),
+            || pvault_core::sort::TopKU64Selector::with_capacity(ctx.shortlist_cap),
             pvault_core::sort::TopKU64Selector::merge,
         );
 
@@ -760,7 +848,7 @@ impl<S: VaultStorage> StructureVaultSearchInternal for StructureVaultReader<S> {
         let merged_sel = shortlist
             .par_chunks(64)
             .fold(
-                || pvault_core::sort::TopKU64Selector::with_capacity(SHORTLIST_CAP),
+                || pvault_core::sort::TopKU64Selector::with_capacity(ctx.shortlist_cap),
                 |mut sel, chunk| {
                     for &c_idx in chunk {
                         let Some(entry) = chains.get(c_idx) else {
@@ -781,7 +869,7 @@ impl<S: VaultStorage> StructureVaultSearchInternal for StructureVaultReader<S> {
                 },
             )
             .reduce(
-                || pvault_core::sort::TopKU64Selector::with_capacity(SHORTLIST_CAP),
+                || pvault_core::sort::TopKU64Selector::with_capacity(ctx.shortlist_cap),
                 pvault_core::sort::TopKU64Selector::merge,
             );
         let out = merged_sel.into_id_sorted_usize_vec();
@@ -794,14 +882,19 @@ impl<S: VaultStorage> StructureVaultSearchInternal for StructureVaultReader<S> {
         p1d_view: &PinnedIndexView<'_>,
         prep: &PreparedStructuralQuery<'_>,
         filter_ctx: P3dSearchFilterCtx<'_>,
+        overrides: Stage1PrefilterOverrides,
     ) -> Vec<usize> {
+        let shortlist_cap = overrides
+            .shortlist_cap_override
+            .unwrap_or(SHORTLIST_CAP)
+            .clamp(1, SHORTLIST_CAP);
         let chains = view.chains();
         let soa = view.soa_3d();
         if let Some(bm) = filter_ctx.candidate_chains {
             if bm.is_empty() {
                 return Vec::new();
             }
-            if bm.len() <= SHORTLIST_CAP as u64 {
+            if bm.len() <= shortlist_cap as u64 {
                 return bm
                     .iter()
                     .map(|raw_id| raw_id as usize)
@@ -812,7 +905,7 @@ impl<S: VaultStorage> StructureVaultSearchInternal for StructureVaultReader<S> {
                     .collect();
             }
         }
-        if chains.len() <= SHORTLIST_CAP {
+        if chains.len() <= shortlist_cap {
             return chains
                 .iter()
                 .enumerate()
@@ -839,7 +932,10 @@ impl<S: VaultStorage> StructureVaultSearchInternal for StructureVaultReader<S> {
                 Query3DiScorer::new(&prep.query_3di)
             }
         });
-        let (min_len, max_len) = homolog_centroid_len_bounds(query_len);
+        let (min_len, default_max_len) = homolog_centroid_len_bounds(query_len);
+        let max_len = overrides
+            .max_len_override
+            .map_or(default_max_len, |m| m.max(min_len));
         let scorer_3di_is_short_bypass = scorer_3di
             .as_ref()
             .is_some_and(|s| matches!(s, Query3DiScorer::ShortBypass { .. }));
@@ -860,6 +956,7 @@ impl<S: VaultStorage> StructureVaultSearchInternal for StructureVaultReader<S> {
             scorer_1d: scorer_1d.as_ref(),
             min_len,
             max_len,
+            shortlist_cap,
             state3di_data: view.state3di_data(),
             aa_arena: p1d_view.centroid_aa_arena(),
         };
@@ -911,13 +1008,15 @@ impl<S: VaultStorage> StructureVaultSearchInternal for StructureVaultReader<S> {
 
     fn stage2_align_shortlisted_candidates(
         &self,
-        view: &P3dPinnedIndexView<'_>,
-        p1d_view: &PinnedIndexView<'_>,
-        prep: &PreparedStructuralQuery<'_>,
+        req: &Stage2AlignRequest<'_>,
         candidates: Vec<usize>,
-        params: &Structural3DiSearchParams,
-        filter_ctx: P3dSearchFilterCtx<'_>,
     ) -> Vec<(usize, Joint3DiAlignment)> {
+        let view = req.view;
+        let p1d_view = req.p1d_view;
+        let prep = req.prep;
+        let params = req.params;
+        let filter_ctx = req.filter_ctx;
+        let cap_override = req.cap_override;
         let has_positive_cutoff = params.min_pct_id > 0
             || params.min_pct_id_3di > 0
             || params.min_cov > 0
@@ -976,7 +1075,8 @@ impl<S: VaultStorage> StructureVaultSearchInternal for StructureVaultReader<S> {
                 db_num_seqs,
                 params: ka_params,
             },
-            cap: compute_stage2_trace_cap(params, prep.query_frame.is_some()),
+            cap: cap_override
+                .unwrap_or_else(|| compute_stage2_trace_cap(params, prep.query_frame.is_some())),
             has_positive_cutoff,
         };
         self.trace_stage2_ranked_candidates(&trace_ctx, scored_candidates)
@@ -1432,12 +1532,26 @@ impl<S: VaultStorage> StructureVaultSearchExt for StructureVaultReader<S> {
         };
 
         let p1d_view = self.companion_p1d().index_view();
-        let candidates = self.stage1_prefilter_3di_candidates(&view, &p1d_view, &prep, filter_ctx);
+        let candidates = self.stage1_prefilter_3di_candidates(
+            &view,
+            &p1d_view,
+            &prep,
+            filter_ctx,
+            Stage1PrefilterOverrides::default(),
+        );
         if candidates.is_empty() {
             return Ok(Vec::new());
         }
         let stage2_hits = self.stage2_align_shortlisted_candidates(
-            &view, &p1d_view, &prep, candidates, params, filter_ctx,
+            &Stage2AlignRequest {
+                view: &view,
+                p1d_view: &p1d_view,
+                prep: &prep,
+                params,
+                filter_ctx,
+                cap_override: None,
+            },
+            candidates,
         );
         self.stage3_rank_and_assemble_hits(&view, &prep, None, stage2_hits, params, filter_ctx)
     }
@@ -1611,12 +1725,26 @@ impl<S: VaultStorage> StructureVaultProjectedSearchExt for StructureVaultReader<
             return Ok(Vec::new());
         };
         let p1d_view = self.companion_p1d().index_view();
-        let candidates = self.stage1_prefilter_3di_candidates(&view, &p1d_view, &prep, filter_ctx);
+        let candidates = self.stage1_prefilter_3di_candidates(
+            &view,
+            &p1d_view,
+            &prep,
+            filter_ctx,
+            Stage1PrefilterOverrides::default(),
+        );
         if candidates.is_empty() {
             return Ok(Vec::new());
         }
         let stage2_hits = self.stage2_align_shortlisted_candidates(
-            &view, &p1d_view, &prep, candidates, &params, filter_ctx,
+            &Stage2AlignRequest {
+                view: &view,
+                p1d_view: &p1d_view,
+                prep: &prep,
+                params: &params,
+                filter_ctx,
+                cap_override: None,
+            },
+            candidates,
         );
         self.stage3_rank_and_assemble_hits(
             &view,

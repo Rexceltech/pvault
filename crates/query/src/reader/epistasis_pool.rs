@@ -19,6 +19,10 @@ use crate::reader::epistasis::{
     compute_epistasis_report_from_bitmasks, decode_record_cols_and_insertions,
 };
 use crate::reader::search::{HomologSearchParams, TransitiveClusterHit, VaultSearchExt};
+use crate::reader::structural_msa_aug::{
+    STRUCTURAL_ORPHAN_MIN_HOMOLOG_ROWS, StructuralAugmentationOutcome, StructuralMsaAugInput,
+    retrieve_structural_msa_homologs,
+};
 use pvault_codec::delta_codec::{CENTROID_GAP_BYTE, DeltaDecodeContext};
 use pvault_core::blosum::blosum62_dirichlet_column_delta_e;
 use pvault_core::search::{CompositionBiasMode, EValueThreshold, HomologSearchPassMode};
@@ -110,6 +114,68 @@ pub const POOLED_EPISTASIS_HIGH_CONF_BITS_PER_COL: f64 = 0.50;
 /// Minimum aligned columns required for a `DomainSlice` cluster hit to contribute to a pooled MSA.
 pub const POOLED_EPISTASIS_MIN_DOMAIN_ALIGNED_COLS: usize = 30;
 
+/// Maximum excised-domain query length (`128 aa`) eligible for conditional multi-domain host
+/// containment retrieval (`centroid_len` up to [`POOLED_EPISTASIS_EXCISED_MAX_HOST_CENTROID_LEN`],
+/// `INV-POOL-EXCISED-DOMAIN-CONTAINMENT-1`). Full-length queries `> 128 aa` incur `0 ns` extra search.
+pub const POOLED_EPISTASIS_EXCISED_MAX_QUERY_LEN: usize = 128;
+
+/// Upper centroid length ceiling (`4,096 aa`) used during conditional excised-domain containment
+/// retrieval into `FullLengthProtein` vaults (`StripedProfileI32`-accelerated while excluding
+/// `10,000..45,000 aa` random $k$-mer sponges, `INV-POOL-EXCISED-DOMAIN-CONTAINMENT-1`).
+pub const POOLED_EPISTASIS_EXCISED_MAX_HOST_CENTROID_LEN: u16 = 4_096;
+
+/// Minimum query coverage (`75%`) required for an excised domain embedded inside a longer
+/// multi-domain host (`cov_target < 15%`) to be admitted under
+/// `HitAdmissionRegime::ExcisedDomainContained` (`INV-POOL-EXCISED-DOMAIN-CONTAINMENT-1`).
+pub const POOLED_EPISTASIS_CONTAINED_MIN_QUERY_COV_PCT: u8 = 75;
+
+/// Minimum single-sequence homology density (`0.45 bits/col`) required for `StandardZone`
+/// (`>= 25%` ID) `ExcisedDomainContained` multi-domain host hits (`cov_target < 15%`), filtering
+/// out low-complexity zinc-finger/HTH paralogs while admitting true excised-domain orthologs
+/// (`INV-POOL-EXCISED-DOMAIN-CONTAINMENT-1`).
+pub const POOLED_EPISTASIS_CONTAINED_MIN_BITS_PER_COL: f64 = 0.45;
+
+/// Maximum row count (`1,024`) below which a shallow (`Neff < 30.0`) `FullAdaptive` pool with a
+/// giant (`>= 500`-member) close (`>= 50%` ID) bidirectional cluster triggers sparse-clade
+/// ortholog top-up (rescuing collapsed viral clades such as `RDRP_I33A0`, `SPIKE_SARS2`, and
+/// `ZIKV` while leaving normal multi-cluster proteins and small PDB-enriched clusters untouched).
+const POOLED_EPISTASIS_SPARSE_CLADE_ROW_FLOOR: usize = 1_024;
+
+/// Elevated per-cluster ceiling (`512`) applied strictly to close (`>= 50%` ID) bidirectional
+/// ortholog clusters during sparse-clade top-up (`n_rows < 512 && neff < 30.0`); distant paralogs
+/// and asymmetric/contained hits remain strictly capped at `<= 32` / `<= 48`.
+const POOLED_EPISTASIS_SPARSE_CLADE_ORTHOLOG_CAP: usize = 512;
+
+/// Minimum aligned/query identity (`50%`) required for a bidirectional cluster to qualify for
+/// sparse-clade ortholog top-up.
+const POOLED_EPISTASIS_CLOSE_ORTHOLOG_MIN_PCT_ID: u8 = 50;
+
+/// Minimum member count (`500`) for a close (`>= 50%` ID) bidirectional mega-cluster (e.g.,
+/// `RDRP_I33A0` 26k, `SPIKE_SARS2` 1.8k, `ZIKV` 10k) to trigger shallow sparse-clade top-up
+/// (`n_rows < 512 && neff < 15.0`). Small PDB-enriched clusters (`<= 200` members such as
+/// SARS-CoV-2 `Mpro` cluster `508998`) keep the `<= 48`-row 90%-stratum outlier filter intact.
+const POOLED_EPISTASIS_SPARSE_CLADE_MIN_CLUSTER_MEMBERS: usize = 500;
+
+/// Shallow-family `Neff` ceiling (`15.0`, matching the canonical `pfam_a` excised-domain
+/// fallback floor) below which Pass-1b widens `centroid_len` up to
+/// [`POOLED_EPISTASIS_EXCISED_MAX_HOST_CENTROID_LEN`] (`4,096 aa`) for short excised domains
+/// (`<= 128 aa`), preventing distant multi-domain host paralogs from diluting short families
+/// that already achieve `Neff >= 15.0` within standard `2 * L` bounds
+/// (`INV-POOL-EXCISED-DOMAIN-CONTAINMENT-1`).
+pub const POOLED_EPISTASIS_EXCISED_PASS1B_NEFF_FLOOR: f32 = 15.0;
+
+/// Returns `(default_min, POOLED_EPISTASIS_EXCISED_MAX_HOST_CENTROID_LEN)` for short/excised
+/// queries (`1..=POOLED_EPISTASIS_EXCISED_MAX_QUERY_LEN`), or `None` for longer queries.
+#[inline]
+#[must_use]
+pub const fn excised_domain_host_bounds(query_len: usize) -> Option<(u16, u16)> {
+    if query_len == 0 || query_len > POOLED_EPISTASIS_EXCISED_MAX_QUERY_LEN {
+        return None;
+    }
+    let (default_min, _) = pvault_core::search::homolog_centroid_len_bounds(query_len);
+    Some((default_min, POOLED_EPISTASIS_EXCISED_MAX_HOST_CENTROID_LEN))
+}
+
 /// Flat 1D matrix byte budget (`8 MiB`) enabling `2,048`-row Pass-1 pooling up to `L = 4,096`.
 pub const POOLED_EPISTASIS_MATRIX_BUDGET_BYTES: usize = 8 * 1024 * 1024;
 
@@ -180,6 +246,24 @@ impl EpistasisPoolPass2Policy {
     }
 }
 
+/// Closed 1-byte policy controlling conditional excised-domain multi-domain host containment
+/// (`<= 4,096 aa`) when a short query (`<= 128 aa`) remains shallow (`Neff < 15.0`) after
+/// native `2 * L` Pass-1 + Pass-2 search (`INV-POOL-EXCISED-DOMAIN-CONTAINMENT-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum ExcisedHostSearchPolicy {
+    /// Expand into multi-domain hosts (`<= 4,096 aa`) when post-Pass-2 `Neff < 15.0`.
+    #[default]
+    ExpandIfShallow = 0,
+    /// Stay strictly within native `2 * L` centroid length bounds (used when a curated
+    /// full-domain `pfam_a` family already covers the excised domain, avoiding inter-domain
+    /// linker artifacts from full-length multi-domain hosts).
+    NativeLengthBoundsOnly = 1,
+}
+
+const _: () = assert!(core::mem::size_of::<ExcisedHostSearchPolicy>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<ExcisedHostSearchPolicy>>() == 1);
+
 /// Parameters controlling direct zero-`.a3m` multi-cluster match-column pooling.
 #[derive(Clone, Debug)]
 pub struct PooledEpistasisParams<'a> {
@@ -202,6 +286,8 @@ pub struct PooledEpistasisParams<'a> {
     /// `pvault-audit` uses `Pass1Only` on default pre-flight audits and non-globular/short
     /// secondary domain-cover fragments under `INV-POOL-PASS2-POLICY-1`).
     pub pass2_policy: EpistasisPoolPass2Policy,
+    /// Conditional excised-domain multi-domain host containment policy (`ExpandIfShallow` by default).
+    pub excised_host_policy: ExcisedHostSearchPolicy,
 }
 
 impl Default for PooledEpistasisParams<'_> {
@@ -218,6 +304,7 @@ impl Default for PooledEpistasisParams<'_> {
             potts_column_scope: pvault_core::epistasis::PottsColumnScope::FullOccupancyFiltered,
             potts_policy: pvault_core::epistasis::PottsSolvePolicy::ContactMfDcaOnly,
             pass2_policy: EpistasisPoolPass2Policy::FullAdaptive,
+            excised_host_policy: ExcisedHostSearchPolicy::ExpandIfShallow,
         }
     }
 }
@@ -229,6 +316,11 @@ pub struct PooledEpistasisResult {
     pub hoisted: HoistedClusterEpistasisTable,
     pub pooled_cluster_count: usize,
     pub pooled_raw_seqs: usize,
+    /// Outcome of optional `RM-161` `State3Di` structural-homolog shallow-MSA augmentation.
+    pub structural_aug: StructuralAugmentationOutcome,
+    /// Optional anchor-aligned $C_\alpha$ coordinates resolved during `RM-161` lazy `.p3d`
+    /// lookup (reused by `VaultService` to avoid duplicate `.p3d` reads on shallow families).
+    pub resolved_3d_ca_coords: Option<Vec<Option<[f32; 3]>>>,
 }
 
 /// Computes exact symmetric non-gap Jaccard Ekeberg (2013) sequence weights (`w_s = 1 / m_s`,
@@ -369,6 +461,19 @@ impl Default for PoolingParalogFilter {
     }
 }
 
+/// Closed 1-byte niche admission regime for `FullLengthProtein` pooled MSA hits
+/// (`INV-POOL-COMPBIAS-COVM1-1`, `INV-POOL-EXCISED-DOMAIN-CONTAINMENT-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum HitAdmissionRegime {
+    StandardBidirectional = 1,
+    StandardAsymmetricTarget = 2,
+    ReciprocalQueryCover = 3,
+    ExcisedDomainContained = 4,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<HitAdmissionRegime>>() == 1);
+
 impl PoolingParalogFilter {
     const DEFAULT: Self = Self {
         max_e_value: POOLED_EPISTASIS_TARGET_COV_MAX_EVALUE,
@@ -395,41 +500,72 @@ impl PoolingParalogFilter {
     }
 
     #[inline]
-    fn admits_full_length_hit(self, hit: &TransitiveClusterHit, band: HitIdentityBand) -> bool {
+    fn classify_full_length_hit(
+        self,
+        hit: &TransitiveClusterHit,
+        anchor_len: usize,
+        band: HitIdentityBand,
+    ) -> Option<HitAdmissionRegime> {
         let max_e = match band {
             HitIdentityBand::StandardZone => self.max_e_value,
             HitIdentityBand::TwilightZone => self.twilight_max_e_value,
         };
-        let Some(bits_per_col) = Self::validated_bits_per_col(hit, max_e) else {
-            return false;
-        };
+        let bits_per_col = Self::validated_bits_per_col(hit, max_e)?;
         let cov_q_ok = hit.cov_query >= POOLED_EPISTASIS_MIN_COVERAGE_PCT;
         let cov_t_ok = hit.cov_target >= POOLED_EPISTASIS_MIN_COVERAGE_PCT;
+        let min_contained_cols = POOLED_EPISTASIS_MIN_DOMAIN_ALIGNED_COLS.min(anchor_len);
+        let is_excised_contained = anchor_len <= POOLED_EPISTASIS_EXCISED_MAX_QUERY_LEN
+            && hit.cov_query >= POOLED_EPISTASIS_CONTAINED_MIN_QUERY_COV_PCT
+            && (hit.aln_len as usize) >= min_contained_cols
+            && bits_per_col >= POOLED_EPISTASIS_CONTAINED_MIN_BITS_PER_COL;
+
         if band == HitIdentityBand::TwilightZone {
             if bits_per_col < self.twilight_min_bits_per_col {
-                return false;
+                return None;
+            }
+            if cov_q_ok && cov_t_ok {
+                return Some(HitAdmissionRegime::StandardBidirectional);
             }
             if cov_t_ok {
-                return true;
+                return Some(HitAdmissionRegime::StandardAsymmetricTarget);
             }
-            return cov_q_ok
+            if cov_q_ok
                 && (hit.cov_target >= self.min_reciprocal_target_cov_pct
-                    || bits_per_col >= self.high_conf_bits_per_col);
+                    || bits_per_col >= self.high_conf_bits_per_col)
+            {
+                return Some(HitAdmissionRegime::ReciprocalQueryCover);
+            }
+            return None;
         }
+
         if cov_q_ok && cov_t_ok {
-            return bits_per_col >= self.bidir_min_bits_per_col;
+            return (bits_per_col >= self.bidir_min_bits_per_col)
+                .then_some(HitAdmissionRegime::StandardBidirectional);
         }
         if bits_per_col < self.asymmetric_min_bits_per_col {
-            return false;
+            return None;
         }
         if cov_t_ok {
-            return true;
+            return Some(HitAdmissionRegime::StandardAsymmetricTarget);
         }
-        if cov_q_ok {
-            return hit.cov_target >= self.min_reciprocal_target_cov_pct
-                || bits_per_col >= self.high_conf_bits_per_col;
+        if cov_q_ok
+            && (hit.cov_target >= self.min_reciprocal_target_cov_pct
+                || bits_per_col >= self.high_conf_bits_per_col)
+        {
+            return Some(HitAdmissionRegime::ReciprocalQueryCover);
         }
-        false
+        is_excised_contained.then_some(HitAdmissionRegime::ExcisedDomainContained)
+    }
+
+    #[inline]
+    fn admits_full_length_hit(
+        self,
+        hit: &TransitiveClusterHit,
+        anchor_len: usize,
+        band: HitIdentityBand,
+    ) -> bool {
+        self.classify_full_length_hit(hit, anchor_len, band)
+            .is_some()
     }
 
     #[inline]
@@ -492,27 +628,33 @@ fn non_gap_identity_to_ref(row: &[u8], reference: &[u8]) -> f32 {
     }
 }
 
-/// Closed coverage-symmetry tier for a pooled homologous cluster (`MMseqs2 cov_mode = 0` vs `1`).
+/// Closed coverage-symmetry tier for a pooled homologous cluster (`MMseqs2 cov_mode = 0` vs `1`,
+/// `INV-POOL-EXCISED-DOMAIN-CONTAINMENT-1`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum ClusterOrthologTier {
-    /// Primary cluster or bidirectional standard-zone (`>= 25%` ID) full-length ortholog.
+    /// Primary cluster or `StandardZone` (`>= 25%` ID) bidirectional full-length ortholog
+    /// (`cov_query >= 50% && cov_target >= 50%`).
     BidirectionalOrtholog,
-    /// Asymmetric / single-domain hit or twilight-zone (`15..25%` ID) cluster hit.
+    /// Asymmetric / partial-domain hit (including `ExcisedDomainContained` multi-domain hosts) or
+    /// twilight-zone (`15..25%` ID) hit. Strictly bounded by per-cluster cap (`<= 32` Pass-1 /
+    /// `<= 48` Extended) in water-filling.
     AsymmetricDomainHit,
 }
 
 impl ClusterOrthologTier {
     #[inline]
-    const fn from_hit(hit: &TransitiveClusterHit) -> Self {
+    const fn from_hit(hit: &TransitiveClusterHit, _anchor_len: usize) -> Self {
         let best_id = if hit.pct_id_to_query >= hit.pct_id_aligned {
             hit.pct_id_to_query
         } else {
             hit.pct_id_aligned
         };
-        if hit.cov_query >= POOLED_EPISTASIS_MIN_COVERAGE_PCT
-            && hit.cov_target >= POOLED_EPISTASIS_MIN_COVERAGE_PCT
-            && best_id >= POOLED_EPISTASIS_STANDARD_MIN_PCT_ID
-        {
+        if best_id < POOLED_EPISTASIS_STANDARD_MIN_PCT_ID {
+            return Self::AsymmetricDomainHit;
+        }
+        let is_bidir = hit.cov_query >= POOLED_EPISTASIS_MIN_COVERAGE_PCT
+            && hit.cov_target >= POOLED_EPISTASIS_MIN_COVERAGE_PCT;
+        if is_bidir {
             Self::BidirectionalOrtholog
         } else {
             Self::AsymmetricDomainHit
@@ -531,12 +673,14 @@ impl ClusterOrthologTier {
 /// Closed policy governing per-cluster member quota allocation within the row cap.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum ClusterQuotaPolicy {
-    /// Weighted water-filling across remaining clusters (`2x` weight for bidirectional full-length
-    /// orthologs vs `1x` for asymmetric or twilight hits; `4` per cluster at `256` bidirectional
-    /// clusters, expanding up to `24` standard / `32` extended when fewer clusters match).
+    /// Rank-priority breadth-first water-filling across remaining clusters (`2x` weight &
+    /// `min_per_cluster` floor for bidirectional full-length orthologs vs `1x` for asymmetric or
+    /// twilight hits; `max_per_cluster` = `32` Pass-1 / `48` Extended; `ortholog_max` elevated to
+    /// `512` strictly during shallow sparse-clade top-up when `n_rows < 512 && neff < 30.0`).
     AdaptiveBreadthFirst {
         min_per_cluster: usize,
         max_per_cluster: usize,
+        ortholog_max: usize,
     },
     /// Explicit caller-specified per-cluster cap.
     FixedPerCluster(usize),
@@ -549,6 +693,7 @@ impl ClusterQuotaPolicy {
             Self::AdaptiveBreadthFirst {
                 min_per_cluster: POOLED_EPISTASIS_MAX_SEQS_PER_CLUSTER,
                 max_per_cluster: POOLED_EPISTASIS_ADAPTIVE_CLUSTER_CEILING,
+                ortholog_max: POOLED_EPISTASIS_ADAPTIVE_CLUSTER_CEILING,
             }
         } else {
             Self::FixedPerCluster(max_seqs_per_cluster.max(1))
@@ -561,6 +706,20 @@ impl ClusterQuotaPolicy {
             Self::AdaptiveBreadthFirst {
                 min_per_cluster: POOLED_EPISTASIS_MAX_SEQS_PER_CLUSTER,
                 max_per_cluster: POOLED_EPISTASIS_EXTENDED_CLUSTER_CEILING,
+                ortholog_max: POOLED_EPISTASIS_EXTENDED_CLUSTER_CEILING,
+            }
+        } else {
+            Self::FixedPerCluster(max_seqs_per_cluster.max(1))
+        }
+    }
+
+    #[inline]
+    fn sparse_clade_topup_from_params(max_seqs_per_cluster: usize) -> Self {
+        if max_seqs_per_cluster == POOLED_EPISTASIS_MAX_SEQS_PER_CLUSTER {
+            Self::AdaptiveBreadthFirst {
+                min_per_cluster: POOLED_EPISTASIS_MAX_SEQS_PER_CLUSTER,
+                max_per_cluster: POOLED_EPISTASIS_EXTENDED_CLUSTER_CEILING,
+                ortholog_max: POOLED_EPISTASIS_SPARSE_CLADE_ORTHOLOG_CAP,
             }
         } else {
             Self::FixedPerCluster(max_seqs_per_cluster.max(1))
@@ -573,6 +732,7 @@ impl ClusterQuotaPolicy {
         remaining_budget: usize,
         remaining_weighted_plans: usize,
         tier: ClusterOrthologTier,
+        is_close_ortholog: bool,
     ) -> usize {
         if remaining_budget == 0 || remaining_weighted_plans == 0 {
             return 0;
@@ -581,21 +741,94 @@ impl ClusterQuotaPolicy {
             Self::AdaptiveBreadthFirst {
                 min_per_cluster,
                 max_per_cluster,
+                ortholog_max,
             } => {
                 let w = tier.waterfill_weight();
                 let min_q = match tier {
                     ClusterOrthologTier::BidirectionalOrtholog => min_per_cluster,
                     ClusterOrthologTier::AsymmetricDomainHit => (min_per_cluster / 2).max(2),
                 };
+                let upper =
+                    if tier == ClusterOrthologTier::BidirectionalOrtholog && is_close_ortholog {
+                        ortholog_max
+                    } else {
+                        max_per_cluster
+                    };
                 remaining_budget
                     .saturating_mul(w)
                     .div_ceil(remaining_weighted_plans)
-                    .clamp(min_q, max_per_cluster)
+                    .clamp(min_q, upper)
                     .min(remaining_budget)
             }
             Self::FixedPerCluster(cap) => cap.min(remaining_budget),
         }
     }
+}
+
+/// Computes capacity-aware, rank-priority per-cluster quotas: preserves exact rank-order
+/// breadth-first floors (`min_q = 4/2`, `max = 32/48`) on normal multi-cluster pools, and
+/// redistributes unused budget up to `ortholog_max` (`512`) strictly for close (`>= 50%` ID)
+/// `BidirectionalOrtholog` clusters during shallow sparse-clade top-up while keeping
+/// `AsymmetricDomainHit` and distant paralogs strictly capped at `<= 32` / `<= 48`
+/// (`INV-POOL-EXCISED-DOMAIN-CONTAINMENT-1`).
+fn compute_waterfill_cluster_quotas(
+    tiers: &[ClusterOrthologTier],
+    is_close_ortholog: &[bool],
+    effective_member_counts: &[usize],
+    budget: usize,
+    policy: ClusterQuotaPolicy,
+) -> Vec<usize> {
+    let k = tiers
+        .len()
+        .min(effective_member_counts.len())
+        .min(is_close_ortholog.len());
+    let mut quotas = vec![0usize; k];
+    if k == 0 || budget == 0 {
+        return quotas;
+    }
+    let mut rem_budget = budget;
+    let mut rem_weight: usize = (0..k).map(|i| tiers[i].waterfill_weight()).sum();
+    for i in 0..k {
+        if rem_budget == 0 || rem_weight == 0 {
+            break;
+        }
+        let q_policy =
+            policy.quota_for_cluster(rem_budget, rem_weight, tiers[i], is_close_ortholog[i]);
+        let q = q_policy.min(effective_member_counts[i]).min(rem_budget);
+        quotas[i] = q;
+        rem_budget = rem_budget.saturating_sub(q);
+        rem_weight = rem_weight.saturating_sub(tiers[i].waterfill_weight());
+    }
+    if let ClusterQuotaPolicy::AdaptiveBreadthFirst {
+        max_per_cluster,
+        ortholog_max,
+        ..
+    } = policy
+        && ortholog_max > max_per_cluster
+        && rem_budget > 0
+    {
+        for i in 0..k {
+            if rem_budget == 0 {
+                break;
+            }
+            if tiers[i] == ClusterOrthologTier::BidirectionalOrtholog && is_close_ortholog[i] {
+                let cap = effective_member_counts[i].min(ortholog_max);
+                let add = cap.saturating_sub(quotas[i]).min(rem_budget);
+                quotas[i] += add;
+                rem_budget -= add;
+            }
+        }
+    }
+    quotas
+}
+
+/// Closed outcome ADT of conditional excised-domain containment expansion into multi-domain hosts
+/// (`INV-POOL-EXCISED-DOMAIN-CONTAINMENT-1`).
+#[derive(Copy, Clone, Debug, PartialEq)]
+enum ExcisedDomainSearchOutcome {
+    NotApplicable,
+    SufficientAfterStandardPass1 { pass1_neff: f32 },
+    ExpandedMultiDomainHosts { added_clusters: usize },
 }
 
 /// Closed outcome ADT of conditional Pass-1 / Pass-2 `QueryPssmProfile` pooling orchestration.
@@ -649,7 +882,9 @@ impl PoolingCoveragePolicy {
                     && (band == HitIdentityBand::StandardZone
                         || paralog_filter.admits_domain_slice_twilight_hit(hit))
             }
-            Self::FullLengthOrTargetDomain => paralog_filter.admits_full_length_hit(hit, band),
+            Self::FullLengthOrTargetDomain => {
+                paralog_filter.admits_full_length_hit(hit, anchor_len, band)
+            }
         }
     }
 }
@@ -769,6 +1004,8 @@ struct PooledClusterPlan {
     cluster_id: ClusterId,
     aligned_pairs: Vec<(u16, u16)>,
     ortholog_tier: ClusterOrthologTier,
+    is_close_ortholog: bool,
+    member_count: u32,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -813,10 +1050,13 @@ fn append_hits_to_plans(
             continue;
         }
         seen_cids.push(hit.cluster_id.get());
+        let best_id = hit.pct_id_to_query.max(hit.pct_id_aligned);
         plans.push(PooledClusterPlan {
             cluster_id: hit.cluster_id,
             aligned_pairs: pairs,
-            ortholog_tier: ClusterOrthologTier::from_hit(hit),
+            ortholog_tier: ClusterOrthologTier::from_hit(hit, scope.anchor_len),
+            is_close_ortholog: best_id >= POOLED_EPISTASIS_CLOSE_ORTHOLOG_MIN_PCT_ID,
+            member_count: hit.member_count.max(1),
         });
         admitted_hits.push(hit.clone());
         added += 1;
@@ -828,6 +1068,7 @@ fn collect_pass1_pooled_plans<S: VaultStorage>(
     reader: &VaultReader<S>,
     anchor_residues: &[Residue],
     params: &PooledEpistasisParams<'_>,
+    centroid_len_bounds_override: Option<(u16, u16)>,
 ) -> (Vec<PooledClusterPlan>, Vec<u32>, Vec<TransitiveClusterHit>) {
     let search_params = HomologSearchParams {
         min_pct_id: params.min_centroid_pct_id,
@@ -836,6 +1077,7 @@ fn collect_pass1_pooled_plans<S: VaultStorage>(
         comp_bias: CompositionBiasMode::LocalSlidingWindow20,
         pass_mode: HomologSearchPassMode::SinglePassFast,
         candidate_seqs: params.filtered_seqs,
+        centroid_len_bounds_override,
         ..HomologSearchParams::default()
     };
     let hits = reader.search_homologous_clusters_with_params(anchor_residues, &search_params);
@@ -851,11 +1093,17 @@ fn collect_pass1_pooled_plans<S: VaultStorage>(
     {
         let pairs = aligned_pairs_from_frame_projection(anchor_residues, &profile.residues);
         if !pairs.is_empty() {
+            let member_count = reader
+                .index_view()
+                .cluster_meta(primary_cid)
+                .map_or(1, |m| m.member_count.max(1));
             seen_cids.push(primary_cid.get());
             plans.push(PooledClusterPlan {
                 cluster_id: primary_cid,
                 aligned_pairs: pairs,
                 ortholog_tier: ClusterOrthologTier::BidirectionalOrtholog,
+                is_close_ortholog: true,
+                member_count,
             });
         }
     }
@@ -877,7 +1125,7 @@ fn collect_pooled_cluster_plans<S: VaultStorage>(
     anchor_residues: &[Residue],
     params: &PooledEpistasisParams<'_>,
 ) -> Vec<PooledClusterPlan> {
-    collect_pass1_pooled_plans(reader, anchor_residues, params).0
+    collect_pass1_pooled_plans(reader, anchor_residues, params, None).0
 }
 
 fn expand_plans_with_pssm_pass2<S: VaultStorage>(
@@ -885,6 +1133,7 @@ fn expand_plans_with_pssm_pass2<S: VaultStorage>(
     anchor_residues: &[Residue],
     params: &PooledEpistasisParams<'_>,
     pass1_hits: &[TransitiveClusterHit],
+    centroid_len_bounds_override: Option<(u16, u16)>,
     seen_cids: &mut Vec<u32>,
     plans: &mut Vec<PooledClusterPlan>,
 ) -> usize {
@@ -906,6 +1155,7 @@ fn expand_plans_with_pssm_pass2<S: VaultStorage>(
         pass_mode,
         candidate_seqs: params.filtered_seqs,
         external_seed_centroids: &seeds,
+        centroid_len_bounds_override,
         ..HomologSearchParams::default()
     };
     let pass2_hits = reader.search_homologous_clusters_with_params(anchor_residues, &pass2_params);
@@ -1383,8 +1633,13 @@ impl FlatMsaBuilder {
         reader: &VaultReader<S>,
         plan: &PooledClusterPlan,
         filtered_seqs: Option<&RoaringBitmap>,
-        remaining_weighted_plans: usize,
+        quota: usize,
     ) -> usize {
+        let remaining_budget = self.max_total_rows.saturating_sub(self.n_rows);
+        let quota = quota.min(remaining_budget);
+        if quota == 0 {
+            return 0;
+        }
         let view = reader.index_view();
         let Some(meta) = view.cluster_meta(plan.cluster_id) else {
             return 0;
@@ -1394,15 +1649,6 @@ impl FlatMsaBuilder {
         };
         let c_len = profile.residues.len();
         if c_len == 0 {
-            return 0;
-        }
-        let remaining_budget = self.max_total_rows.saturating_sub(self.n_rows);
-        let quota = self.quota_policy.quota_for_cluster(
-            remaining_budget,
-            remaining_weighted_plans,
-            plan.ortholog_tier,
-        );
-        if quota == 0 {
             return 0;
         }
         let sampled_ids =
@@ -1511,7 +1757,11 @@ fn summarize_pooled_column(
     }
 
     let col_dms = blosum62_dirichlet_column_delta_e(&aa_frequencies, m_eff_i_weighted, anchor_aa);
-    let occupancy = (m_eff_i_ekeberg / ctx.total_neff_ekeberg).clamp(0.0, 1.0);
+    let occupancy = if ctx.total_neff_ekeberg > 0.0 {
+        (m_eff_i_ekeberg / ctx.total_neff_ekeberg).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let info_content_bits = if m_eff_i_weighted > 0.0 {
         (occupancy * (max_entropy_bits - entropy).max(0.0)).max(0.0)
     } else {
@@ -1603,7 +1853,11 @@ struct PooledFinalizeSpec<'a> {
     anchor_residues: &'a [Residue],
     builder: &'a FlatMsaBuilder,
     ekeberg_weights: &'a [f32],
+    /// Exact `sum(w_ek)` used strictly as the matched occupancy denominator (`m_eff_i_ekeberg / ekeberg_neff`).
     ekeberg_neff: f32,
+    /// Reported effective sequence depth (`sum(w_col)` when structural downweighting is active,
+    /// equal to `ekeberg_neff` on unweighted sequence pools; `INV-3DI-STRUCTURAL-MSA-AUG-1`).
+    reported_effective_neff: f32,
     col_weights: &'a [f32],
     stratify_ref: &'a [u8],
     has_pinned_row0: bool,
@@ -1619,7 +1873,7 @@ struct PooledFinalizeSpec<'a> {
 #[expect(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
-    reason = "Pooled MSA row count <= 4096, sampled_rows <= 1024, and column length <= 4096 fit cleanly in f32/u16/u32"
+    reason = "Pooled MSA row count <= 4224, sampled_rows <= 1024, and column length <= 4096 fit cleanly in f32/u16/u32"
 )]
 fn finalize_pooled_profile_and_table(
     spec: PooledFinalizeSpec<'_>,
@@ -1628,7 +1882,8 @@ fn finalize_pooled_profile_and_table(
     let n_rows = spec.builder.n_rows;
     let active_ekeberg = &spec.ekeberg_weights[..n_rows];
     let active_col_weights = &spec.col_weights[..n_rows];
-    let total_neff_ekeberg: f32 = spec.ekeberg_neff.max(1.0);
+    let total_neff_ekeberg: f32 = spec.ekeberg_neff;
+    let reported_neff: f32 = spec.reported_effective_neff.max(1.0);
     let col_ctx = ColumnSummarizeCtx {
         flat_msa: &spec.builder.flat_msa,
         l_cols,
@@ -1674,14 +1929,14 @@ fn finalize_pooled_profile_and_table(
     let bitmask_slab: &[u8] = packed_slab_opt.as_deref().unwrap_or(&spec.builder.flat_msa);
     let col_residue_masks = populate_bitmasks_from_flat_msa(bitmask_slab, sampled_rows, l_cols);
 
-    let neff_per_sqrt_len = total_neff_ekeberg / (l_cols.max(1) as f32).sqrt();
+    let neff_per_sqrt_len = reported_neff / (l_cols.max(1) as f32).sqrt();
     let clade_profile = CladeConservationProfile {
         cluster_id: spec.cluster_id,
         matched_seq_count: n_rows as u32,
         total_cluster_seqs: spec.total_cluster_seqs,
-        neff: total_neff_ekeberg,
+        neff: reported_neff,
         neff_per_sqrt_len,
-        foldability_tier: FoldabilityTier::from_neff(total_neff_ekeberg),
+        foldability_tier: FoldabilityTier::from_neff(reported_neff),
         centroid_residues: spec.anchor_residues.to_vec(),
         columns,
     };
@@ -1698,7 +1953,7 @@ fn finalize_pooled_profile_and_table(
         pvault_core::epistasis::HoistedEpistasisBuildInput {
             centroid_residues: spec.anchor_residues.to_vec(),
             sampled_rows: sampled_rows as u16,
-            effective_neff: total_neff_ekeberg,
+            effective_neff: reported_neff,
             col_residue_masks,
             dms_delta_e,
             ultraconserved_flags,
@@ -1714,7 +1969,7 @@ fn finalize_pooled_profile_and_table(
         hoisted,
         bitmask_slab,
         sampled_rows,
-        total_neff_ekeberg,
+        reported_neff,
         spec.top_k,
         spec.potts_column_scope,
         spec.potts_policy,
@@ -1774,6 +2029,26 @@ fn apply_pooled_potts_policy(
     }
 }
 
+fn resolve_plan_effective_member_counts<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    plans: &[PooledClusterPlan],
+    filtered_seqs: Option<&RoaringBitmap>,
+) -> Vec<usize> {
+    let view = reader.index_view();
+    plans
+        .iter()
+        .map(|p| {
+            if let Some(bm) = filtered_seqs {
+                view.cluster_meta(p.cluster_id).map_or(0, |meta| {
+                    usize::try_from(bm.range_cardinality(meta.seq_id_range())).unwrap_or(usize::MAX)
+                })
+            } else {
+                p.member_count as usize
+            }
+        })
+        .collect()
+}
+
 fn materialize_pooled_msa_with_builder<S: VaultStorage>(
     mut builder: FlatMsaBuilder,
     reader: &VaultReader<S>,
@@ -1782,19 +2057,25 @@ fn materialize_pooled_msa_with_builder<S: VaultStorage>(
     filtered_seqs: Option<&RoaringBitmap>,
 ) -> (FlatMsaBuilder, usize) {
     builder.push_anchor_row(anchor_residues);
+    let tiers: Vec<ClusterOrthologTier> = plans.iter().map(|p| p.ortholog_tier).collect();
+    let close_flags: Vec<bool> = plans.iter().map(|p| p.is_close_ortholog).collect();
+    let eff_counts = resolve_plan_effective_member_counts(reader, plans, filtered_seqs);
+    let budget = builder.max_total_rows.saturating_sub(builder.n_rows);
+    let quotas = compute_waterfill_cluster_quotas(
+        &tiers,
+        &close_flags,
+        &eff_counts,
+        budget,
+        builder.quota_policy,
+    );
     let mut pooled_cluster_count = 0usize;
-    let mut remaining_weight: usize = plans
-        .iter()
-        .map(|p| p.ortholog_tier.waterfill_weight())
-        .sum();
-    for plan in plans {
+    for (plan, quota) in plans.iter().zip(quotas) {
         if builder.n_rows >= builder.max_total_rows {
             break;
         }
-        if builder.append_cluster_rows(reader, plan, filtered_seqs, remaining_weight) > 0 {
+        if builder.append_cluster_rows(reader, plan, filtered_seqs, quota) > 0 {
             pooled_cluster_count += 1;
         }
-        remaining_weight = remaining_weight.saturating_sub(plan.ortholog_tier.waterfill_weight());
     }
     (builder, pooled_cluster_count)
 }
@@ -1828,6 +2109,7 @@ fn collect_env_vault_plans<S: VaultStorage>(
     env_reader: &VaultReader<S>,
     anchor_residues: &[Residue],
     params: &PooledEpistasisParams<'_>,
+    excised_bounds: Option<(u16, u16)>,
 ) -> Vec<PooledClusterPlan> {
     let env_params = PooledEpistasisParams {
         primary_cluster_id: None,
@@ -1841,8 +2123,14 @@ fn collect_env_vault_plans<S: VaultStorage>(
         potts_column_scope: params.potts_column_scope,
         potts_policy: params.potts_policy,
         pass2_policy: params.pass2_policy,
+        excised_host_policy: params.excised_host_policy,
     };
-    let (plans, _, _) = collect_pass1_pooled_plans(env_reader, anchor_residues, &env_params);
+    let effective_bounds = match env_reader.entity_kind() {
+        VaultEntityKind::FullLengthProtein => excised_bounds,
+        VaultEntityKind::DomainSlice => None,
+    };
+    let (plans, _, _) =
+        collect_pass1_pooled_plans(env_reader, anchor_residues, &env_params, effective_bounds);
     plans
 }
 
@@ -1853,17 +2141,24 @@ fn append_env_plans_into_builder<S: VaultStorage>(
     first_env_cid: &mut Option<ClusterId>,
 ) -> (usize, usize) {
     target.entity_kind = env_reader.entity_kind();
+    let tiers: Vec<ClusterOrthologTier> = env_plans.iter().map(|p| p.ortholog_tier).collect();
+    let close_flags: Vec<bool> = env_plans.iter().map(|p| p.is_close_ortholog).collect();
+    let eff_counts = resolve_plan_effective_member_counts(env_reader, env_plans, None);
+    let budget = target.max_total_rows.saturating_sub(target.n_rows);
+    let quotas = compute_waterfill_cluster_quotas(
+        &tiers,
+        &close_flags,
+        &eff_counts,
+        budget,
+        target.quota_policy,
+    );
     let mut added_clusters = 0usize;
     let mut added_rows = 0usize;
-    let mut remaining_weight: usize = env_plans
-        .iter()
-        .map(|p| p.ortholog_tier.waterfill_weight())
-        .sum();
-    for plan in env_plans {
+    for (plan, quota) in env_plans.iter().zip(quotas) {
         if target.n_rows >= target.max_total_rows {
             break;
         }
-        let n_added = target.append_cluster_rows(env_reader, plan, None, remaining_weight);
+        let n_added = target.append_cluster_rows(env_reader, plan, None, quota);
         if n_added > 0 {
             added_clusters += 1;
             added_rows += n_added;
@@ -1871,7 +2166,6 @@ fn append_env_plans_into_builder<S: VaultStorage>(
                 *first_env_cid = Some(plan.cluster_id);
             }
         }
-        remaining_weight = remaining_weight.saturating_sub(plan.ortholog_tier.waterfill_weight());
     }
     (added_clusters, added_rows)
 }
@@ -1884,6 +2178,7 @@ fn federate_env_vaults_non_destructively<S: VaultStorage>(
     env_vaults: &[&VaultReader<S>],
     anchor_residues: &[Residue],
     params: &PooledEpistasisParams<'_>,
+    excised_bounds: Option<(u16, u16)>,
     builder: &mut FlatMsaBuilder,
     pooled_cluster_count: &mut usize,
 ) -> (usize, Option<ClusterId>) {
@@ -1911,7 +2206,8 @@ fn federate_env_vaults_non_destructively<S: VaultStorage>(
                 continue;
             }
             seen_ptrs.push(core::ptr::from_ref(env_reader));
-            let env_plans = collect_env_vault_plans(env_reader, anchor_residues, params);
+            let env_plans =
+                collect_env_vault_plans(env_reader, anchor_residues, params, excised_bounds);
             if env_plans.is_empty() {
                 continue;
             }
@@ -1949,7 +2245,8 @@ fn federate_env_vaults_non_destructively<S: VaultStorage>(
             continue;
         }
         seen_ptrs.push(core::ptr::from_ref(env_reader));
-        let env_plans = collect_env_vault_plans(env_reader, anchor_residues, params);
+        let env_plans =
+            collect_env_vault_plans(env_reader, anchor_residues, params, excised_bounds);
         if env_plans.is_empty() {
             continue;
         }
@@ -1981,63 +2278,136 @@ pub fn build_pooled_epistasis_table<S: VaultStorage>(
     build_pooled_epistasis_table_with_env_vaults(reader, &[], anchor_residues, params)
 }
 
-struct Pass2ExpandInput<'a, S: VaultStorage> {
-    reader: &'a VaultReader<S>,
-    anchor_residues: &'a [Residue],
-    params: &'a PooledEpistasisParams<'a>,
-    pass1_hits: &'a [TransitiveClusterHit],
+struct SequencePoolState {
+    seen_cids: Vec<u32>,
+    plans: Vec<PooledClusterPlan>,
+    pass1_hits: Vec<TransitiveClusterHit>,
+    builder: FlatMsaBuilder,
+    pooled_cluster_count: usize,
+    ekeberg: crate::reader::conservation::EkebergWeightingResult,
+}
+
+impl SequencePoolState {
+    fn recompute_ekeberg(&mut self, l_cols: usize) {
+        self.ekeberg = if self.builder.n_rows > 0 && self.pooled_cluster_count > 0 {
+            compute_ekeberg_weights_and_neff(&self.builder.flat_msa, self.builder.n_rows, l_cols)
+        } else {
+            crate::reader::conservation::EkebergWeightingResult {
+                weights: Vec::new(),
+                neff: 0.0,
+            }
+        };
+    }
+}
+
+fn maybe_expand_excised_domain_hosts<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    anchor_residues: &[Residue],
+    params: &PooledEpistasisParams<'_>,
+    state: &mut SequencePoolState,
+) -> (ExcisedDomainSearchOutcome, Option<(u16, u16)>) {
+    if params.excised_host_policy == ExcisedHostSearchPolicy::NativeLengthBoundsOnly
+        || reader.entity_kind() != VaultEntityKind::FullLengthProtein
+    {
+        return (ExcisedDomainSearchOutcome::NotApplicable, None);
+    }
+    let Some(host_bounds) = excised_domain_host_bounds(anchor_residues.len()) else {
+        return (ExcisedDomainSearchOutcome::NotApplicable, None);
+    };
+    let pass1_neff = state.ekeberg.neff;
+    if !pass1_neff.is_finite() || pass1_neff >= POOLED_EPISTASIS_EXCISED_PASS1B_NEFF_FLOOR {
+        return (
+            ExcisedDomainSearchOutcome::SufficientAfterStandardPass1 { pass1_neff },
+            None,
+        );
+    }
+
+    let max_clusters = params.max_clusters.max(1);
+    let search_params = HomologSearchParams {
+        min_pct_id: params.min_centroid_pct_id,
+        min_cov: 0,
+        max_e_value: EValueThreshold::new(1e-2),
+        comp_bias: CompositionBiasMode::LocalSlidingWindow20,
+        pass_mode: HomologSearchPassMode::SinglePassFast,
+        candidate_seqs: params.filtered_seqs,
+        centroid_len_bounds_override: Some(host_bounds),
+        ..HomologSearchParams::default()
+    };
+    let host_hits = reader.search_homologous_clusters_with_params(anchor_residues, &search_params);
+    let scope = HitAdmissionScope {
+        entity_kind: reader.entity_kind(),
+        anchor_len: anchor_residues.len(),
+        min_pct_id: params.min_centroid_pct_id,
+        max_clusters,
+        paralog_filter: PoolingParalogFilter::DEFAULT,
+    };
+    let added_clusters = append_hits_to_plans(
+        &host_hits,
+        scope,
+        &mut state.seen_cids,
+        &mut state.plans,
+        &mut state.pass1_hits,
+    );
+    if added_clusters > 0 {
+        let quota_policy = ClusterQuotaPolicy::from_params(params.max_seqs_per_cluster);
+        let (b_exp, c_exp) = materialize_pooled_msa(
+            reader,
+            anchor_residues,
+            &state.plans,
+            quota_policy,
+            params.filtered_seqs,
+        );
+        state.builder = b_exp;
+        state.pooled_cluster_count = c_exp;
+        state.recompute_ekeberg(anchor_residues.len());
+    }
+    (
+        ExcisedDomainSearchOutcome::ExpandedMultiDomainHosts { added_clusters },
+        Some(host_bounds),
+    )
 }
 
 fn maybe_expand_with_pssm_pass2<S: VaultStorage>(
-    input: &Pass2ExpandInput<'_, S>,
-    seen_cids: &mut Vec<u32>,
-    plans: &mut Vec<PooledClusterPlan>,
-    builder: &mut FlatMsaBuilder,
-    pooled_cluster_count: &mut usize,
-    ekeberg: &mut crate::reader::conservation::EkebergWeightingResult,
+    reader: &VaultReader<S>,
+    anchor_residues: &[Residue],
+    params: &PooledEpistasisParams<'_>,
+    centroid_len_bounds_override: Option<(u16, u16)>,
+    state: &mut SequencePoolState,
 ) -> PoolingPassOutcome {
-    let pass1_neff = ekeberg.neff;
+    let pass1_neff = state.ekeberg.neff;
     // Checked strictly before `pass1_neff >= floor` so `Pass1Only` fails closed even on NaN `Neff`.
-    if input.params.pass2_policy == EpistasisPoolPass2Policy::Pass1Only {
+    if params.pass2_policy == EpistasisPoolPass2Policy::Pass1Only {
         return PoolingPassOutcome::SkippedByPolicy { pass1_neff };
     }
     if pass1_neff >= POOLED_EPISTASIS_PSSM_SECOND_PASS_NEFF_FLOOR {
         return PoolingPassOutcome::SufficientAfterPass1 { pass1_neff };
     }
     let added_clusters = expand_plans_with_pssm_pass2(
-        input.reader,
-        input.anchor_residues,
-        input.params,
-        input.pass1_hits,
-        seen_cids,
-        plans,
+        reader,
+        anchor_residues,
+        params,
+        &state.pass1_hits,
+        centroid_len_bounds_override,
+        &mut state.seen_cids,
+        &mut state.plans,
     );
-    if added_clusters == 0 && (builder.n_rows < builder.max_total_rows || plans.is_empty()) {
+    if added_clusters == 0
+        && (state.builder.n_rows < state.builder.max_total_rows || state.plans.is_empty())
+    {
         return PoolingPassOutcome::SufficientAfterPass1 { pass1_neff };
     }
-    let ext_quota = ClusterQuotaPolicy::extended_from_params(input.params.max_seqs_per_cluster);
+    let ext_quota = ClusterQuotaPolicy::extended_from_params(params.max_seqs_per_cluster);
     let (b2, c2) = materialize_pooled_msa_extended(
-        input.reader,
-        input.anchor_residues,
-        plans,
+        reader,
+        anchor_residues,
+        &state.plans,
         ext_quota,
-        input.params.filtered_seqs,
+        params.filtered_seqs,
     );
-    *builder = b2;
-    *pooled_cluster_count = c2;
-    *ekeberg = if builder.n_rows > 0 && *pooled_cluster_count > 0 {
-        compute_ekeberg_weights_and_neff(
-            &builder.flat_msa,
-            builder.n_rows,
-            input.anchor_residues.len(),
-        )
-    } else {
-        crate::reader::conservation::EkebergWeightingResult {
-            weights: Vec::new(),
-            neff: 0.0,
-        }
-    };
-    let pass2_neff = ekeberg.neff;
+    state.builder = b2;
+    state.pooled_cluster_count = c2;
+    state.recompute_ekeberg(anchor_residues.len());
+    let pass2_neff = state.ekeberg.neff;
     PoolingPassOutcome::ExpandedWithPssmPass2 {
         pass1_neff,
         pass2_neff,
@@ -2045,26 +2415,49 @@ fn maybe_expand_with_pssm_pass2<S: VaultStorage>(
     }
 }
 
-/// Builds a direct zero-`.a3m` multi-cluster match-column pooled [`CladeConservationProfile`]
-/// and [`HoistedClusterEpistasisTable`] with conditional shallow-MSA depth scaling (`<= 2,048`
-/// internal rows) and conditional auxiliary `env_vaults` federation strictly when primary pooled
-/// `Neff < 30.0` and `filtered_seqs.is_none()` (`INV-MSA-POOL-QUALITY-1`).
-pub fn build_pooled_epistasis_table_with_env_vaults<S: VaultStorage>(
+fn maybe_topup_sparse_clade_orthologs<S: VaultStorage>(
     reader: &VaultReader<S>,
-    env_vaults: &[&VaultReader<S>],
     anchor_residues: &[Residue],
     params: &PooledEpistasisParams<'_>,
-) -> anyhow::Result<Option<PooledEpistasisResult>> {
-    let l_cols = anchor_residues.len();
-    if l_cols == 0 || l_cols > POOLED_EPISTASIS_MAX_QUERY_LEN {
-        return Ok(None);
+    state: &mut SequencePoolState,
+) {
+    if params.pass2_policy != EpistasisPoolPass2Policy::FullAdaptive
+        || state.builder.n_rows >= POOLED_EPISTASIS_SPARSE_CLADE_ROW_FLOOR
+        || state.ekeberg.neff >= POOLED_EPISTASIS_ENVDB_FEDERATION_NEFF_FLOOR
+        || !state.plans.iter().any(|p| {
+            p.ortholog_tier == ClusterOrthologTier::BidirectionalOrtholog
+                && p.is_close_ortholog
+                && (p.member_count as usize) >= POOLED_EPISTASIS_SPARSE_CLADE_MIN_CLUSTER_MEMBERS
+        })
+    {
+        return;
     }
+    let topup_quota =
+        ClusterQuotaPolicy::sparse_clade_topup_from_params(params.max_seqs_per_cluster);
+    let (b_top, c_top) = materialize_pooled_msa_extended(
+        reader,
+        anchor_residues,
+        &state.plans,
+        topup_quota,
+        params.filtered_seqs,
+    );
+    if b_top.n_rows > state.builder.n_rows {
+        state.builder = b_top;
+        state.pooled_cluster_count = c_top;
+        state.recompute_ekeberg(anchor_residues.len());
+    }
+}
 
-    let (mut plans, mut seen_cids, pass1_hits) =
-        collect_pass1_pooled_plans(reader, anchor_residues, params);
+fn init_pass1_sequence_pool_state<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    anchor_residues: &[Residue],
+    params: &PooledEpistasisParams<'_>,
+) -> SequencePoolState {
+    let l_cols = anchor_residues.len();
+    let (plans, seen_cids, pass1_hits) =
+        collect_pass1_pooled_plans(reader, anchor_residues, params, None);
     let quota_policy = ClusterQuotaPolicy::from_params(params.max_seqs_per_cluster);
-
-    let (mut builder, mut pooled_cluster_count) = if plans.is_empty() {
+    let (builder, pooled_cluster_count) = if plans.is_empty() {
         (
             FlatMsaBuilder::new(l_cols, quota_policy, reader.entity_kind()),
             0usize,
@@ -2078,31 +2471,267 @@ pub fn build_pooled_epistasis_table_with_env_vaults<S: VaultStorage>(
             params.filtered_seqs,
         )
     };
-
-    let mut ekeberg = if builder.n_rows > 0 && pooled_cluster_count > 0 {
-        compute_ekeberg_weights_and_neff(&builder.flat_msa, builder.n_rows, l_cols)
-    } else {
-        crate::reader::conservation::EkebergWeightingResult {
+    let mut state = SequencePoolState {
+        seen_cids,
+        plans,
+        pass1_hits,
+        builder,
+        pooled_cluster_count,
+        ekeberg: crate::reader::conservation::EkebergWeightingResult {
             weights: Vec::new(),
             neff: 0.0,
-        }
+        },
+    };
+    state.recompute_ekeberg(l_cols);
+    state
+}
+
+struct StructuralFusionApplied {
+    ekeberg: crate::reader::conservation::EkebergWeightingResult,
+    col_weights: Vec<f32>,
+    reported_effective_neff: f32,
+    outcome: StructuralAugmentationOutcome,
+    resolved_3d_ca_coords: Option<Vec<Option<[f32; 3]>>>,
+    added_structural_rows: usize,
+}
+
+/// Shared non-destructive `FlatMsaBuilder` structural-homolog fusion step invoked identically by
+/// Mode B (`StagedSequencePool::finalize_with_optional_3di`) and Mode A (`build_external_flat_msa_inner`)
+/// (`INV-3DI-STRUCTURAL-MSA-AUG-1`).
+fn apply_structural_msa_augmentation_to_builder<S: VaultStorage>(
+    anchor_residues: &[Residue],
+    builder: &mut FlatMsaBuilder,
+    mut ekeberg: crate::reader::conservation::EkebergWeightingResult,
+    is_tenant_filtered: bool,
+    struct_aug: Option<&StructuralMsaAugInput<'_, S>>,
+) -> StructuralFusionApplied {
+    let Some(aug_input) = struct_aug else {
+        let reported_effective_neff = ekeberg.neff;
+        let col_weights = ekeberg.weights.clone();
+        return StructuralFusionApplied {
+            ekeberg,
+            col_weights,
+            reported_effective_neff,
+            outcome: StructuralAugmentationOutcome::NotRequested,
+            resolved_3d_ca_coords: None,
+            added_structural_rows: 0,
+        };
     };
 
-    let _pass_outcome = maybe_expand_with_pssm_pass2(
-        &Pass2ExpandInput {
+    let l_cols = anchor_residues.len();
+    let seq_row_count = builder.n_rows;
+    let pre_neff = ekeberg.neff;
+    let retrieval = retrieve_structural_msa_homologs(
+        anchor_residues,
+        &builder.flat_msa,
+        seq_row_count,
+        pre_neff,
+        is_tenant_filtered,
+        aug_input,
+    );
+    let min_rows_needed = if seq_row_count == 0 {
+        STRUCTURAL_ORPHAN_MIN_HOMOLOG_ROWS
+    } else {
+        1
+    };
+    if retrieval.rows.n_rows < min_rows_needed {
+        let outcome = if retrieval.rows.n_rows > 0 {
+            StructuralAugmentationOutcome::NoFoldPureHomologsFound
+        } else {
+            retrieval.outcome
+        };
+        let col_weights = ekeberg.weights.clone();
+        return StructuralFusionApplied {
+            ekeberg,
+            col_weights,
+            reported_effective_neff: pre_neff,
+            outcome,
+            resolved_3d_ca_coords: retrieval.resolved_3d_ca_coords,
+            added_structural_rows: 0,
+        };
+    }
+
+    // Non-destructive headroom cap: `<= extended_pool_max_rows(l_cols) + max_augmented_rows`
+    // (`<= 4,224` rows, worst-case `<= 8.25 MiB` at `l_cols <= 2,048`) with zero sequence eviction.
+    let headroom_cap =
+        extended_pool_max_rows(l_cols).saturating_add(aug_input.config.max_augmented_rows);
+    if builder.max_total_rows < headroom_cap {
+        builder.max_total_rows = headroom_cap;
+    }
+    if builder.n_rows == 0 {
+        builder.push_anchor_row(anchor_residues);
+    }
+    let pinned_seq_rows = builder.n_rows;
+    let mut added_rows = 0usize;
+    let mut added_mults = Vec::with_capacity(retrieval.rows.n_rows);
+    for r in 0..retrieval.rows.n_rows {
+        if builder.n_rows >= builder.max_total_rows {
+            break;
+        }
+        let row = &retrieval.rows.flat_aa[r * l_cols..(r + 1) * l_cols];
+        builder.push_row_with_insertions(row, &[]);
+        added_mults.push(retrieval.rows.weight_multipliers[r]);
+        added_rows += 1;
+    }
+
+    ekeberg = compute_ekeberg_weights_and_neff(&builder.flat_msa, builder.n_rows, l_cols);
+    let mut col_weights = Vec::with_capacity(builder.n_rows);
+    for (r, &w_ek) in ekeberg.weights.iter().enumerate() {
+        let mult = if r < pinned_seq_rows {
+            1.0
+        } else {
+            added_mults
+                .get(r - pinned_seq_rows)
+                .copied()
+                .unwrap_or(0.20)
+        };
+        col_weights.push(w_ek * mult);
+    }
+    let reported_effective_neff: f32 = col_weights.iter().copied().sum();
+    let mean_tm_score = match retrieval.outcome {
+        StructuralAugmentationOutcome::Augmented { mean_tm_score, .. } => mean_tm_score,
+        _ => 0.50,
+    };
+    StructuralFusionApplied {
+        ekeberg,
+        col_weights,
+        reported_effective_neff,
+        outcome: StructuralAugmentationOutcome::Augmented {
+            pre_neff,
+            post_neff: reported_effective_neff,
+            added_rows,
+            mean_tm_score,
+        },
+        resolved_3d_ca_coords: retrieval.resolved_3d_ca_coords,
+        added_structural_rows: added_rows,
+    }
+}
+
+/// Staged sequence-only pooled MSA prior to optional `pfam_a` comparison and conditional `RM-161`
+/// `State3Di` structural-homolog augmentation (`INV-3DI-STRUCTURAL-MSA-AUG-1`).
+pub struct StagedSequencePool<'a> {
+    anchor_residues: &'a [Residue],
+    params: &'a PooledEpistasisParams<'a>,
+    report_cid: Option<ClusterId>,
+    builder: FlatMsaBuilder,
+    pooled_cluster_count: usize,
+    ekeberg: crate::reader::conservation::EkebergWeightingResult,
+}
+
+impl StagedSequencePool<'_> {
+    /// Returns the sequence-only Ekeberg `Neff` before any `pfam_a` fallback or `RM-161` 3Di step.
+    #[inline]
+    #[must_use]
+    pub const fn seq_neff(&self) -> f32 {
+        self.ekeberg.neff
+    }
+
+    /// Returns the number of sequence clusters pooled before finalization.
+    #[inline]
+    #[must_use]
+    pub const fn pooled_cluster_count(&self) -> usize {
+        self.pooled_cluster_count
+    }
+
+    /// Finalizes the staged sequence pool into a [`PooledEpistasisResult`], conditionally applying
+    /// `RM-161` `State3Di` structural-homolog augmentation strictly when `self.seq_neff() < 30.0`
+    /// and `struct_aug` is `Some`. Supports zero-sequence orphan admission when `>= 2` non-self,
+    /// fold-pure structural homologs are found (`ClusterId(0)` fallback).
+    pub fn finalize_with_optional_3di<S: VaultStorage>(
+        mut self,
+        struct_aug: Option<&StructuralMsaAugInput<'_, S>>,
+    ) -> anyhow::Result<Option<PooledEpistasisResult>> {
+        let is_tenant_filtered = self.params.filtered_seqs.is_some();
+        let fused = apply_structural_msa_augmentation_to_builder(
+            self.anchor_residues,
+            &mut self.builder,
+            self.ekeberg,
+            is_tenant_filtered,
+            struct_aug,
+        );
+        let has_struct_rescue = fused.added_structural_rows >= STRUCTURAL_ORPHAN_MIN_HOMOLOG_ROWS;
+        let report_cid = self
+            .report_cid
+            .or_else(|| has_struct_rescue.then(|| ClusterId::new(0)).flatten());
+        let Some(report_cid) = report_cid else {
+            return Ok(None);
+        };
+        if self.builder.n_rows == 0
+            || (self.pooled_cluster_count == 0 && fused.added_structural_rows == 0)
+        {
+            return Ok(None);
+        }
+
+        let n_rows = self.builder.n_rows;
+        let anchor_bytes = pvault_core::simd::residue_slice_as_u8(self.anchor_residues);
+        let total_seqs_u32 = u32::try_from(n_rows).unwrap_or(u32::MAX);
+        let (clade_profile, hoisted) = finalize_pooled_profile_and_table(PooledFinalizeSpec {
+            cluster_id: report_cid,
+            anchor_residues: self.anchor_residues,
+            builder: &self.builder,
+            ekeberg_weights: &fused.ekeberg.weights,
+            ekeberg_neff: fused.ekeberg.neff,
+            reported_effective_neff: fused.reported_effective_neff,
+            col_weights: &fused.col_weights,
+            stratify_ref: anchor_bytes,
+            has_pinned_row0: true,
+            total_cluster_seqs: total_seqs_u32,
+            max_active_cols: self.params.max_active_cols,
+            top_k: self.params.top_k,
+            apc_init: self.params.apc_init,
+            potts_column_scope: self.params.potts_column_scope,
+            potts_policy: self.params.potts_policy,
+            gemme_policy: GemmeBuildPolicy::FromFlatMsaAlignedDomain,
+        });
+
+        Ok(Some(PooledEpistasisResult {
+            clade_profile,
+            hoisted,
+            pooled_cluster_count: self.pooled_cluster_count,
+            pooled_raw_seqs: n_rows,
+            structural_aug: fused.outcome,
+            resolved_3d_ca_coords: fused.resolved_3d_ca_coords,
+        }))
+    }
+}
+
+/// Runs the full sequence-only multi-cluster pooling pipeline (Pass-1, Pass-2 PSSM, conditional
+/// excised-domain host containment, conditional sparse-clade top-up, and conditional `env_vaults`
+/// federation) and returns a [`StagedSequencePool`] ready for optional `pfam_a` comparison and
+/// `RM-161` `State3Di` finalization (`INV-3DI-STRUCTURAL-MSA-AUG-1`).
+pub fn stage_pooled_sequence_msa_with_env_vaults<'a, S: VaultStorage>(
+    reader: &VaultReader<S>,
+    env_vaults: &[&VaultReader<S>],
+    anchor_residues: &'a [Residue],
+    params: &'a PooledEpistasisParams<'a>,
+) -> Option<StagedSequencePool<'a>> {
+    let l_cols = anchor_residues.len();
+    if l_cols == 0 || l_cols > POOLED_EPISTASIS_MAX_QUERY_LEN {
+        return None;
+    }
+
+    let mut state = init_pass1_sequence_pool_state(reader, anchor_residues, params);
+    let _pass_outcome =
+        maybe_expand_with_pssm_pass2(reader, anchor_residues, params, None, &mut state);
+
+    let (excised_outcome, excised_bounds) =
+        maybe_expand_excised_domain_hosts(reader, anchor_residues, params, &mut state);
+    if matches!(
+        excised_outcome,
+        ExcisedDomainSearchOutcome::ExpandedMultiDomainHosts { added_clusters } if added_clusters > 0
+    ) {
+        let _excised_pass2 = maybe_expand_with_pssm_pass2(
             reader,
             anchor_residues,
             params,
-            pass1_hits: &pass1_hits,
-        },
-        &mut seen_cids,
-        &mut plans,
-        &mut builder,
-        &mut pooled_cluster_count,
-        &mut ekeberg,
-    );
+            excised_bounds,
+            &mut state,
+        );
+    }
 
-    let primary_pooled_neff = ekeberg.neff;
+    maybe_topup_sparse_clade_orthologs(reader, anchor_residues, params, &mut state);
+
+    let primary_pooled_neff = state.ekeberg.neff;
     let mut first_env_cid: Option<ClusterId> = None;
     if primary_pooled_neff < POOLED_EPISTASIS_ENVDB_FEDERATION_NEFF_FLOOR
         && !env_vaults.is_empty()
@@ -2113,53 +2742,70 @@ pub fn build_pooled_epistasis_table_with_env_vaults<S: VaultStorage>(
             env_vaults,
             anchor_residues,
             params,
-            &mut builder,
-            &mut pooled_cluster_count,
+            excised_bounds,
+            &mut state.builder,
+            &mut state.pooled_cluster_count,
         );
         first_env_cid = env_cid;
-        if env_added_rows > 0 && builder.n_rows > 0 {
-            ekeberg = compute_ekeberg_weights_and_neff(&builder.flat_msa, builder.n_rows, l_cols);
+        if env_added_rows > 0 && state.builder.n_rows > 0 {
+            state.recompute_ekeberg(l_cols);
         }
     }
 
     let report_cid = params
         .primary_cluster_id
-        .or_else(|| plans.first().map(|p| p.cluster_id))
+        .or_else(|| state.plans.first().map(|p| p.cluster_id))
         .or(first_env_cid);
-    let Some(report_cid) = report_cid else {
+
+    Some(StagedSequencePool {
+        anchor_residues,
+        params,
+        report_cid,
+        builder: state.builder,
+        pooled_cluster_count: state.pooled_cluster_count,
+        ekeberg: state.ekeberg,
+    })
+}
+
+/// Builds a direct zero-`.a3m` multi-cluster match-column pooled [`CladeConservationProfile`]
+/// and [`HoistedClusterEpistasisTable`] with conditional excised-domain multi-domain host
+/// containment (`INV-POOL-EXCISED-DOMAIN-CONTAINMENT-1`), shallow-MSA depth scaling (`<= 4,096`
+/// internal rows), conditional auxiliary `env_vaults` federation (`INV-MSA-POOL-QUALITY-1`),
+/// and optional `RM-161` `State3Di` structural-homolog shallow-MSA augmentation
+/// (`INV-3DI-STRUCTURAL-MSA-AUG-1`).
+pub fn build_pooled_epistasis_table_with_env_and_3di<S: VaultStorage, P: VaultStorage>(
+    reader: &VaultReader<S>,
+    env_vaults: &[&VaultReader<S>],
+    anchor_residues: &[Residue],
+    params: &PooledEpistasisParams<'_>,
+    struct_aug: Option<&StructuralMsaAugInput<'_, P>>,
+) -> anyhow::Result<Option<PooledEpistasisResult>> {
+    let Some(staged) =
+        stage_pooled_sequence_msa_with_env_vaults(reader, env_vaults, anchor_residues, params)
+    else {
         return Ok(None);
     };
-    if builder.n_rows == 0 || pooled_cluster_count == 0 {
-        return Ok(None);
-    }
+    staged.finalize_with_optional_3di(struct_aug)
+}
 
-    let n_rows = builder.n_rows;
-    let anchor_bytes = pvault_core::simd::residue_slice_as_u8(anchor_residues);
-    let total_seqs_u32 = u32::try_from(n_rows).unwrap_or(u32::MAX);
-    let (clade_profile, hoisted) = finalize_pooled_profile_and_table(PooledFinalizeSpec {
-        cluster_id: report_cid,
+/// Builds a direct zero-`.a3m` multi-cluster match-column pooled [`CladeConservationProfile`]
+/// and [`HoistedClusterEpistasisTable`] with conditional excised-domain multi-domain host
+/// containment (`INV-POOL-EXCISED-DOMAIN-CONTAINMENT-1`), shallow-MSA depth scaling (`<= 4,096`
+/// internal rows), and conditional auxiliary `env_vaults` federation strictly when primary pooled
+/// `Neff < 30.0` and `filtered_seqs.is_none()` (`INV-MSA-POOL-QUALITY-1`).
+pub fn build_pooled_epistasis_table_with_env_vaults<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    env_vaults: &[&VaultReader<S>],
+    anchor_residues: &[Residue],
+    params: &PooledEpistasisParams<'_>,
+) -> anyhow::Result<Option<PooledEpistasisResult>> {
+    build_pooled_epistasis_table_with_env_and_3di::<S, S>(
+        reader,
+        env_vaults,
         anchor_residues,
-        builder: &builder,
-        ekeberg_weights: &ekeberg.weights,
-        ekeberg_neff: ekeberg.neff,
-        col_weights: &ekeberg.weights,
-        stratify_ref: anchor_bytes,
-        has_pinned_row0: true,
-        total_cluster_seqs: total_seqs_u32,
-        max_active_cols: params.max_active_cols,
-        top_k: params.top_k,
-        apc_init: params.apc_init,
-        potts_column_scope: params.potts_column_scope,
-        potts_policy: params.potts_policy,
-        gemme_policy: GemmeBuildPolicy::FromFlatMsaAlignedDomain,
-    });
-
-    Ok(Some(PooledEpistasisResult {
-        clade_profile,
-        hoisted,
-        pooled_cluster_count,
-        pooled_raw_seqs: n_rows,
-    }))
+        params,
+        None,
+    )
 }
 
 /// Owned external pre-aligned flat `N × L` canonical AA matrix (`0..20` = AA, `20` = gap) and
@@ -2210,6 +2856,36 @@ pub fn build_epistasis_table_from_external_flat_msa_with_scope(
             GemmeBuildPolicy::FromFlatMsaFullQuery
         }
     };
+    build_external_flat_msa_inner::<_, pvault_storage::backend::LocalMmapStorage>(
+        msa,
+        params,
+        gemme_policy,
+        None::<(
+            pvault_core::epistasis::GemmeDistanceScope,
+            fn(&mut pvault_core::epistasis::GemmeStreamingStats),
+        )>,
+        None,
+    )
+}
+
+/// Builds a [`PooledEpistasisResult`] from an external pre-aligned [`ExternalFlatMsaMatrix`]
+/// using an explicit [`pvault_core::epistasis::GemmeDistanceScope`] and optional `RM-161`
+/// `State3Di` structural-homolog shallow-MSA augmentation (`INV-3DI-STRUCTURAL-MSA-AUG-1`).
+#[must_use]
+pub fn build_epistasis_table_from_external_flat_msa_with_3di<S: VaultStorage>(
+    msa: ExternalFlatMsaMatrix,
+    params: &PooledEpistasisParams<'_>,
+    distance_scope: pvault_core::epistasis::GemmeDistanceScope,
+    struct_aug: Option<&StructuralMsaAugInput<'_, S>>,
+) -> Option<PooledEpistasisResult> {
+    let gemme_policy = match distance_scope {
+        pvault_core::epistasis::GemmeDistanceScope::AlignedDomainColumns => {
+            GemmeBuildPolicy::FromFlatMsaAlignedDomain
+        }
+        pvault_core::epistasis::GemmeDistanceScope::FullQuery => {
+            GemmeBuildPolicy::FromFlatMsaFullQuery
+        }
+    };
     build_external_flat_msa_inner(
         msa,
         params,
@@ -2218,6 +2894,7 @@ pub fn build_epistasis_table_from_external_flat_msa_with_scope(
             pvault_core::epistasis::GemmeDistanceScope,
             fn(&mut pvault_core::epistasis::GemmeStreamingStats),
         )>,
+        struct_aug,
     )
 }
 
@@ -2235,19 +2912,45 @@ pub fn build_epistasis_table_from_external_flat_msa_with_gemme_stream<F>(
 where
     F: FnOnce(&mut pvault_core::epistasis::GemmeStreamingStats),
 {
+    build_external_flat_msa_inner::<F, pvault_storage::backend::LocalMmapStorage>(
+        msa,
+        params,
+        GemmeBuildPolicy::DeferredToCaller,
+        Some((distance_scope, stream_rows)),
+        None,
+    )
+}
+
+/// Builds a streaming-GEMME [`PooledEpistasisResult`] from an external [`ExternalFlatMsaMatrix`]
+/// with optional `RM-161` `State3Di` structural-homolog shallow-MSA augmentation, streaming any
+/// appended structural rows into `GemmeStreamingStats` alongside `stream_rows` for exact parity
+/// (`INV-3DI-STRUCTURAL-MSA-AUG-1`, `INV-GEMME-STREAMING-20K-11`).
+#[must_use]
+pub fn build_epistasis_table_from_external_flat_msa_with_gemme_stream_and_3di<F, S: VaultStorage>(
+    msa: ExternalFlatMsaMatrix,
+    params: &PooledEpistasisParams<'_>,
+    distance_scope: pvault_core::epistasis::GemmeDistanceScope,
+    stream_rows: F,
+    struct_aug: Option<&StructuralMsaAugInput<'_, S>>,
+) -> Option<PooledEpistasisResult>
+where
+    F: FnOnce(&mut pvault_core::epistasis::GemmeStreamingStats),
+{
     build_external_flat_msa_inner(
         msa,
         params,
         GemmeBuildPolicy::DeferredToCaller,
         Some((distance_scope, stream_rows)),
+        struct_aug,
     )
 }
 
-fn build_external_flat_msa_inner<F>(
+fn build_external_flat_msa_inner<F, S: VaultStorage>(
     msa: ExternalFlatMsaMatrix,
     params: &PooledEpistasisParams<'_>,
     gemme_policy: GemmeBuildPolicy,
     stream_spec: Option<(pvault_core::epistasis::GemmeDistanceScope, F)>,
+    struct_aug: Option<&StructuralMsaAugInput<'_, S>>,
 ) -> Option<PooledEpistasisResult>
 where
     F: FnOnce(&mut pvault_core::epistasis::GemmeStreamingStats),
@@ -2276,7 +2979,15 @@ where
     if builder.n_rows > ext_max {
         builder.compact_to_target_rows(anchor_bytes, true, ext_max);
     }
-    let ekeberg = compute_ekeberg_weights_and_neff(&builder.flat_msa, builder.n_rows, l_cols);
+    let seq_row_count = builder.n_rows;
+    let ekeberg = compute_ekeberg_weights_and_neff(&builder.flat_msa, seq_row_count, l_cols);
+    let fused = apply_structural_msa_augmentation_to_builder(
+        &msa.anchor_residues,
+        &mut builder,
+        ekeberg,
+        params.filtered_seqs.is_some(),
+        struct_aug,
+    );
     let report_cid = params.primary_cluster_id.or_else(|| ClusterId::new(0))?;
     let n_rows = builder.n_rows;
     let total_seqs_u32 = u32::try_from(n_rows).unwrap_or(u32::MAX);
@@ -2284,9 +2995,10 @@ where
         cluster_id: report_cid,
         anchor_residues: &msa.anchor_residues,
         builder: &builder,
-        ekeberg_weights: &ekeberg.weights,
-        ekeberg_neff: ekeberg.neff,
-        col_weights: &ekeberg.weights,
+        ekeberg_weights: &fused.ekeberg.weights,
+        ekeberg_neff: fused.ekeberg.neff,
+        reported_effective_neff: fused.reported_effective_neff,
+        col_weights: &fused.col_weights,
         stratify_ref: anchor_bytes,
         has_pinned_row0: true,
         total_cluster_seqs: total_seqs_u32,
@@ -2308,6 +3020,11 @@ where
         )
     {
         stream_fn(&mut stats);
+        // Mode A streaming GEMME parity: stream any RM-161 structural rows appended beyond
+        // `seq_row_count` into `GemmeStreamingStats` so T_JET, PE_Ind, and PE_Epi match.
+        for r in seq_row_count..n_rows {
+            stats.push_row(&builder.flat_msa[r * l_cols..(r + 1) * l_cols]);
+        }
         if let Some(gemme) = stats.finish() {
             hoisted = hoisted.with_gemme_result(gemme);
         }
@@ -2317,6 +3034,8 @@ where
         hoisted,
         pooled_cluster_count: 1,
         pooled_raw_seqs: n_rows,
+        structural_aug: fused.outcome,
+        resolved_3d_ca_coords: fused.resolved_3d_ca_coords,
     })
 }
 
@@ -2601,6 +3320,7 @@ pub fn build_subfamily_weighted_cluster_epistasis_table<S: VaultStorage>(
         builder: &builder,
         ekeberg_weights: &ekeberg.weights,
         ekeberg_neff: ekeberg.neff,
+        reported_effective_neff: ekeberg.neff,
         col_weights: &col_weights,
         stratify_ref: &query_on_centroid,
         has_pinned_row0,
@@ -2618,6 +3338,8 @@ pub fn build_subfamily_weighted_cluster_epistasis_table<S: VaultStorage>(
         hoisted,
         pooled_cluster_count: 1,
         pooled_raw_seqs: n_rows,
+        structural_aug: StructuralAugmentationOutcome::NotRequested,
+        resolved_3d_ca_coords: None,
     }))
 }
 
@@ -3096,7 +3818,7 @@ mod tests {
             448
         ));
         assert_eq!(
-            ClusterOrthologTier::from_hit(&tw),
+            ClusterOrthologTier::from_hit(&tw, 100),
             ClusterOrthologTier::AsymmetricDomainHit
         );
 
@@ -3397,6 +4119,7 @@ mod tests {
                     builder: &builder,
                     ekeberg_weights: &ekeberg.weights,
                     ekeberg_neff: ekeberg.neff,
+                    reported_effective_neff: ekeberg.neff,
                     col_weights: &ekeberg.weights,
                     stratify_ref: anchor_bytes,
                     has_pinned_row0: true,
@@ -3501,31 +4224,22 @@ mod tests {
             pass2_policy: EpistasisPoolPass2Policy::Pass1Only,
             ..PooledEpistasisParams::default()
         };
-        let mut seen_cids = Vec::new();
-        let mut plans = Vec::new();
-        let mut builder = FlatMsaBuilder::new(
-            anchor.len(),
-            ClusterQuotaPolicy::from_params(params.max_seqs_per_cluster),
-            reader.entity_kind(),
-        );
-        let mut pooled_clusters = 0usize;
-        let mut ekeberg = crate::reader::conservation::EkebergWeightingResult {
-            weights: Vec::new(),
-            neff: f32::NAN,
-        };
-        let outcome = maybe_expand_with_pssm_pass2(
-            &Pass2ExpandInput {
-                reader: &reader,
-                anchor_residues: &anchor,
-                params: &params,
-                pass1_hits: &[],
+        let mut state = SequencePoolState {
+            seen_cids: Vec::new(),
+            plans: Vec::new(),
+            pass1_hits: Vec::new(),
+            builder: FlatMsaBuilder::new(
+                anchor.len(),
+                ClusterQuotaPolicy::from_params(params.max_seqs_per_cluster),
+                reader.entity_kind(),
+            ),
+            pooled_cluster_count: 0,
+            ekeberg: crate::reader::conservation::EkebergWeightingResult {
+                weights: Vec::new(),
+                neff: f32::NAN,
             },
-            &mut seen_cids,
-            &mut plans,
-            &mut builder,
-            &mut pooled_clusters,
-            &mut ekeberg,
-        );
+        };
+        let outcome = maybe_expand_with_pssm_pass2(&reader, &anchor, &params, None, &mut state);
         assert!(
             matches!(outcome, PoolingPassOutcome::SkippedByPolicy { pass1_neff } if pass1_neff.is_nan()),
             "Pass1Only must fail closed to SkippedByPolicy even when pass1_neff is NaN"
@@ -3640,6 +4354,498 @@ mod tests {
         )?
         .expect("pass1_only tenant isolated result");
         assert_eq!(res_tenant.pooled_cluster_count, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn test_excised_domain_containment_admission_and_ortholog_tier() {
+        let mk_hit =
+            |cov_q: u8, cov_t: u8, pct_id: u8, aln_len: u16, bits_per_col: f32, ev: f64| {
+                TransitiveClusterHit {
+                    cluster_id: ClusterId::new(1).expect("cid"),
+                    centroid_seq_id: SeqId::new(1).expect("sid"),
+                    alignment_score: 100,
+                    bit_score: bits_per_col * f32::from(aln_len),
+                    e_value: ev,
+                    pct_id_to_query: pct_id,
+                    pct_id_aligned: pct_id,
+                    core_pct_id: pct_id,
+                    cov_query: cov_q,
+                    cov_target: cov_t,
+                    query_span: pvault_core::types::ConstructSpan1::from_raw_1based(
+                        1,
+                        aln_len.max(1),
+                    )
+                    .expect("qspan"),
+                    centroid_span: pvault_core::types::CentroidColSpan1::from_raw_1based(
+                        100,
+                        100 + aln_len.max(1),
+                    )
+                    .expect("cspan"),
+                    centroid_len: 800,
+                    member_count: 10,
+                    aln_len: u32::from(aln_len),
+                    matches_1d: aln_len / 2,
+                    mismatches_1d: aln_len / 2,
+                    gap_opens: 0,
+                    cigar: String::new(),
+                    query_to_centroid: SequenceDelta {
+                        start_pos: 0,
+                        ops: Vec::new(),
+                    },
+                }
+            };
+
+        // 44-aa excised domain embedded inside an 800-aa host (cov_t = 5% < 15%, bits/col = 0.46 >= 0.45):
+        // MUST be admitted as StandardZone ExcisedDomainContained while staying capped as AsymmetricDomainHit.
+        let contained = mk_hit(95, 5, 35, 42, 0.46, 1e-6);
+        assert!(hit_passes_pooling_coverage(
+            &contained,
+            VaultEntityKind::FullLengthProtein,
+            44,
+        ));
+        assert_eq!(
+            ClusterOrthologTier::from_hit(&contained, 44),
+            ClusterOrthologTier::AsymmetricDomainHit
+        );
+
+        // Low-density 0.38 bits/col contained hit (< 0.45) is rejected to block zinc-finger/HTH paralog noise.
+        let low_density_contained = mk_hit(95, 5, 35, 42, 0.38, 1e-6);
+        assert!(!hit_passes_pooling_coverage(
+            &low_density_contained,
+            VaultEntityKind::FullLengthProtein,
+            44,
+        ));
+
+        // Partial 55%-query fragment inside 800-aa host (cov_t = 5%, bits/col = 0.46): MUST be rejected.
+        let partial_frag = mk_hit(55, 5, 35, 30, 0.46, 1e-6);
+        assert!(!hit_passes_pooling_coverage(
+            &partial_frag,
+            VaultEntityKind::FullLengthProtein,
+            60,
+        ));
+
+        // Twilight-zone (20% ID) low-target-coverage (5%) contained hit is rejected unless high-conf >= 0.50 bits/col.
+        let tw_low_density = mk_hit(90, 5, 20, 40, 0.46, 1e-6);
+        assert!(!hit_passes_pooling_coverage(
+            &tw_low_density,
+            VaultEntityKind::FullLengthProtein,
+            44,
+        ));
+        let tw_high_conf = mk_hit(90, 5, 20, 40, 0.55, 1e-6);
+        assert!(hit_passes_pooling_coverage(
+            &tw_high_conf,
+            VaultEntityKind::FullLengthProtein,
+            44,
+        ));
+        assert_eq!(
+            ClusterOrthologTier::from_hit(&tw_high_conf, 44),
+            ClusterOrthologTier::AsymmetricDomainHit
+        );
+        let tw_bad_ev = mk_hit(90, 5, 20, 40, 0.55, 1e-4);
+        assert!(!hit_passes_pooling_coverage(
+            &tw_bad_ev,
+            VaultEntityKind::FullLengthProtein,
+            44,
+        ));
+
+        // NaN / zero aln_len fail closed.
+        let nan_hit = mk_hit(95, 5, 35, 42, f32::NAN, 1e-6);
+        assert!(!hit_passes_pooling_coverage(
+            &nan_hit,
+            VaultEntityKind::FullLengthProtein,
+            44,
+        ));
+        let zero_aln = mk_hit(95, 5, 35, 0, 0.40, 1e-6);
+        assert!(!hit_passes_pooling_coverage(
+            &zero_aln,
+            VaultEntityKind::FullLengthProtein,
+            44,
+        ));
+    }
+
+    #[test]
+    fn test_waterfill_quotas_redistribute_to_orthologs_while_capping_asymmetric_paralogs() {
+        // 1. Sparse-clade top-up: one deep close BidirectionalOrtholog cluster (500 members) + 10
+        //    singletons: deep close ortholog absorbs surplus budget up to 512 instead of 32/48.
+        let mut tiers = vec![ClusterOrthologTier::BidirectionalOrtholog];
+        let mut close_flags = vec![true];
+        let mut counts = vec![500usize];
+        for _ in 0..10 {
+            tiers.push(ClusterOrthologTier::BidirectionalOrtholog);
+            close_flags.push(true);
+            counts.push(1);
+        }
+        let topup_pol = ClusterQuotaPolicy::sparse_clade_topup_from_params(
+            POOLED_EPISTASIS_MAX_SEQS_PER_CLUSTER,
+        );
+        let q = compute_waterfill_cluster_quotas(&tiers, &close_flags, &counts, 300, topup_pol);
+        assert!(
+            q[0] > POOLED_EPISTASIS_EXTENDED_CLUSTER_CEILING,
+            "deep close ortholog must exceed 48-row ceiling under sparse-clade top-up (got {})",
+            q[0]
+        );
+        assert!(q[1..].iter().all(|&x| x == 1));
+
+        // 2. Shallow ortholog (20 members) + giant TwilightZone/AsymmetricDomainHit (10,000 members):
+        //    asymmetric cluster MUST stay strictly capped at <= 32 (Pass-1) / <= 48 (Extended/TopUp).
+        let tiers_paralog = [
+            ClusterOrthologTier::BidirectionalOrtholog,
+            ClusterOrthologTier::AsymmetricDomainHit,
+        ];
+        let close_paralog = [true, false];
+        let counts_paralog = [20usize, 10_000usize];
+        let pass1_pol = ClusterQuotaPolicy::from_params(POOLED_EPISTASIS_MAX_SEQS_PER_CLUSTER);
+        let q_p1 = compute_waterfill_cluster_quotas(
+            &tiers_paralog,
+            &close_paralog,
+            &counts_paralog,
+            2_048,
+            pass1_pol,
+        );
+        assert_eq!(q_p1[0], 20);
+        assert_eq!(q_p1[1], POOLED_EPISTASIS_ADAPTIVE_CLUSTER_CEILING);
+
+        let ext_pol =
+            ClusterQuotaPolicy::extended_from_params(POOLED_EPISTASIS_MAX_SEQS_PER_CLUSTER);
+        let q_ext = compute_waterfill_cluster_quotas(
+            &tiers_paralog,
+            &close_paralog,
+            &counts_paralog,
+            4_096,
+            ext_pol,
+        );
+        assert_eq!(q_ext[0], 20);
+        assert_eq!(q_ext[1], POOLED_EPISTASIS_EXTENDED_CLUSTER_CEILING);
+
+        let q_top = compute_waterfill_cluster_quotas(
+            &tiers_paralog,
+            &close_paralog,
+            &counts_paralog,
+            4_096,
+            topup_pol,
+        );
+        assert_eq!(q_top[0], 20);
+        assert_eq!(q_top[1], POOLED_EPISTASIS_EXTENDED_CLUSTER_CEILING);
+
+        // 3. FixedPerCluster preserves exact cap.
+        let fixed_pol = ClusterQuotaPolicy::FixedPerCluster(5);
+        let q_fixed =
+            compute_waterfill_cluster_quotas(&tiers, &close_flags, &counts, 300, fixed_pol);
+        assert_eq!(q_fixed[0], 5);
+        assert!(q_fixed[1..].iter().all(|&x| x == 1));
+    }
+
+    #[test]
+    fn test_excised_domain_pass1b_recovers_multidomain_hosts_beyond_2x_len() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let domain = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSG"; // 50 aa
+        let left_flank = "ACDEFGHIKLMNPQRSTVWY".repeat(12); // 240 aa
+        let right_flank = "YWVTSRQPNMLKIHGFEDCA".repeat(12); // 240 aa
+
+        // Build 6 multi-domain host clusters (~530 aa >> 2 * 50 = 100 aa) embedding diverged
+        // homologs of `domain` at residues 240..290, plus 600 unrelated 20-aa decoy clusters so
+        // `total_clusters (606) > shortlist_cap (512)` exercises the production SyncmerIndex +
+        // centroid-length-bounds prefilter path rather than the small-vault full scan.
+        let mut sto = String::new();
+        for d in 0..600usize {
+            let aa = b"WWWWWWWWWWWWWWWWWWWW";
+            let decoy = std::str::from_utf8(aa)?;
+            writeln!(
+                sto,
+                "# STOCKHOLM 1.0\n#=GF ID DEC_{d}\n#=GF AC PF77{d:04}\nD{d}_1/1-20 {decoy}\n//"
+            )?;
+        }
+        for c in 0..6usize {
+            let mut dom_bytes = domain.as_bytes().to_vec();
+            // Introduce distinct ~22% divergence per cluster (<80% Ekeberg identity threshold) so
+            // each multi-domain host cluster contributes an independent Ekeberg effective sequence.
+            for k in 0..11usize {
+                let pos = (c * 7 + k * 4) % dom_bytes.len();
+                dom_bytes[pos] = match dom_bytes[pos] {
+                    b'A' => b'S',
+                    b'I' => b'L',
+                    b'K' => b'R',
+                    b'E' => b'D',
+                    _ => b'V',
+                };
+            }
+            let dom_str = std::str::from_utf8(&dom_bytes)?;
+            let host = format!("{left_flank}{dom_str}{right_flank}");
+            writeln!(
+                sto,
+                "# STOCKHOLM 1.0\n#=GF ID HOST_{c}\n#=GF AC PF8800{c}\nH{c}_1/1-{} {host}\n//",
+                host.len()
+            )?;
+        }
+
+        let vault_path = dir.path().join("multidomain_hosts.pvault");
+        let mut writer = VaultWriter::new(TopologyMode::Monolithic)
+            .with_entity_kind(VaultEntityKind::FullLengthProtein);
+        parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+        writer.finish(&vault_path)?;
+        let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
+        let anchor = residues_from_str(domain);
+
+        // Standard default search (2 * 50 = 100 aa ceiling) sees 0 hits.
+        assert!(
+            reader
+                .search_homologous_clusters(&anchor, 20, None)
+                .is_empty(),
+            "Standard 2*L bounds must remain unchanged and skip 530-aa hosts"
+        );
+
+        // Excised-domain pooling MUST recover the multi-domain host clusters via Pass-1b!
+        let res =
+            build_pooled_epistasis_table(&reader, &anchor, &PooledEpistasisParams::default())?
+                .expect("excised-domain Pass-1b must recover multi-domain hosts");
+        assert!(
+            res.pooled_cluster_count >= 4,
+            "expected >= 4 recovered multi-domain host clusters, got {}",
+            res.pooled_cluster_count
+        );
+        assert!(
+            res.clade_profile.neff >= 3.0,
+            "expected recovered Neff >= 3.0, got {}",
+            res.clade_profile.neff
+        );
+        Ok(())
+    }
+
+    fn build_rm161_test_p3d_with_two_remote_homologs(
+        anchor: &[Residue],
+        remote1: &[Residue],
+        remote2: &[Residue],
+    ) -> anyhow::Result<(
+        tempfile::TempDir,
+        pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
+        Vec<pvault_3d::nerf::BackboneResidueAtoms>,
+    )> {
+        use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
+        use pvault_3d::state3di::extract_3di_sequence_with_gaps;
+        use pvault_core::types::{CanonicalSpan0, StructureSource, TaxId};
+        use pvault_storage::p3d::{
+            LocalP3dMmapStorage, P3dChainInput, StructureVaultReader, StructureVaultWriter,
+        };
+        use std::f32::consts::PI;
+
+        let angles = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); anchor.len()];
+        let atoms = synthesize_ideal_backbone(anchor, &angles);
+        let states_3di = extract_3di_sequence_with_gaps(&atoms, &[]);
+
+        let dir = tempfile::tempdir()?;
+        let p3d_path = dir.path().join("rm161_pool.p3d");
+        let mut writer = StructureVaultWriter::new();
+        for (acc, seq) in [("ANCHOR", anchor), ("REM1", remote1), ("REM2", remote2)] {
+            let frame = AnchoredTorsionFrame::from_cartesian(seq, &atoms, None)?;
+            writer.add_chain(P3dChainInput {
+                accession: acc.to_owned(),
+                secondary_accession: None,
+                description: format!("rm161 {acc}"),
+                tax_id: TaxId::new(9606),
+                residues: seq.to_vec(),
+                span: CanonicalSpan0::from_raw(0, u16::try_from(seq.len())?)
+                    .ok_or_else(|| anyhow::anyhow!("invalid span"))?,
+                resolution: None,
+                source: StructureSource::WwPdb,
+                col0_quality_q: 95,
+                col1_worst_quality_q: 95,
+                states_3di: states_3di.clone(),
+                state0_frame: frame,
+                variants: Vec::new(),
+                bound_cofactors: Vec::new(),
+                cofactor_contact_positions: Vec::new(),
+            })?;
+        }
+        writer.finish(&p3d_path)?;
+        let reader = StructureVaultReader::open(LocalP3dMmapStorage::open(&p3d_path)?)?;
+        Ok((dir, reader, atoms))
+    }
+
+    #[test]
+    fn test_rm161_saturated_headroom_zero_ulp_invariance_and_homogeneous_occupancy()
+    -> anyhow::Result<()> {
+        use crate::reader::structural_msa_aug::{
+            Query3dEvidenceSource, Query3dStructureEvidence, StructuralMsaAugConfig,
+            StructuralMsaAugInput,
+        };
+        use std::borrow::Cow;
+
+        let anchor = residues_from_str("MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSG");
+        let remote1 = residues_from_str("LRSVYVTNKKDITFLKTHYTRKMDDRIGMIDIQTPVLTRIGNGTRENMTQ");
+        let remote2 = residues_from_str("IRTLWLAQRRDVTYVRANWSKPLEEKVGVVDLQSPLMTRVSEGSQEQLTA");
+        let l_cols = anchor.len();
+        let (_dir, p3d, atoms) =
+            build_rm161_test_p3d_with_two_remote_homologs(&anchor, &remote1, &remote2)?;
+
+        // Saturated 4,096-row viral-like MSA (`>= 96%` identical -> `Neff == 1.0 < 30.0`).
+        let n_seq = extended_pool_max_rows(l_cols);
+        let anchor_bytes = pvault_core::simd::residue_slice_as_u8(&anchor);
+        let mut flat_msa = Vec::with_capacity(n_seq * l_cols);
+        flat_msa.extend_from_slice(anchor_bytes);
+        for r in 1..n_seq {
+            let mut row = anchor_bytes.to_vec();
+            row[r % l_cols] = (row[r % l_cols] + 1) % 20;
+            flat_msa.extend_from_slice(&row);
+        }
+        let pre_ek = compute_ekeberg_weights_and_neff(&flat_msa, n_seq, l_cols);
+        assert!((pre_ek.neff - 1.0).abs() < 1e-4);
+
+        let msa = ExternalFlatMsaMatrix {
+            anchor_residues: anchor.clone(),
+            flat_msa,
+            n_rows: n_seq,
+            row_ins_offsets: vec![0u32; n_seq + 1],
+            row_ins_events: Vec::new(),
+        };
+        let aug_input = StructuralMsaAugInput {
+            p3d: &p3d,
+            query_3d: Query3dEvidenceSource::Precomputed(Query3dStructureEvidence {
+                residues: Cow::Borrowed(&anchor),
+                atoms0: Cow::Borrowed(&atoms),
+                gap_runs: Cow::Borrowed(&[]),
+                quality_q: Cow::Borrowed(&[]),
+                is_experimental: true,
+                precomputed_3di: None,
+            }),
+            config: StructuralMsaAugConfig::default(),
+        };
+        let params = PooledEpistasisParams {
+            potts_policy: pvault_core::epistasis::PottsSolvePolicy::Skip,
+            ..PooledEpistasisParams::default()
+        };
+        let res = build_epistasis_table_from_external_flat_msa_with_3di(
+            msa,
+            &params,
+            pvault_core::epistasis::GemmeDistanceScope::FullQuery,
+            Some(&aug_input),
+        )
+        .expect("RM-161 saturated headroom build must succeed");
+
+        assert_eq!(
+            res.pooled_raw_seqs,
+            n_seq + 2,
+            "Headroom cap must append both structural rows without evicting any sequence rows"
+        );
+        assert!(matches!(
+            res.structural_aug,
+            StructuralAugmentationOutcome::Augmented { added_rows: 2, .. }
+        ));
+        assert!(
+            (res.hoisted.effective_neff - res.clade_profile.neff).abs() < 1e-6,
+            "clade_profile.neff and hoisted.effective_neff must match downweighted Neff"
+        );
+        // 1.0 sequence Neff + 2 downweighted structural rows (each in [0.20, 0.50]).
+        assert!(
+            res.clade_profile.neff > 1.35 && res.clade_profile.neff <= 2.05,
+            "Unexpected downweighted reported_effective_neff: {}",
+            res.clade_profile.neff
+        );
+        for col in &res.clade_profile.columns {
+            assert!(
+                (0.0..=1.0).contains(&col.occupancy),
+                "Occupancy must be dimensionally homogeneous in [0, 1], got {}",
+                col.occupancy
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_rm161_zero_sequence_orphan_rescue_and_mode_a_streaming_gemme_parity()
+    -> anyhow::Result<()> {
+        use crate::reader::structural_msa_aug::{
+            Query3dEvidenceSource, Query3dStructureEvidence, StructuralMsaAugConfig,
+            StructuralMsaAugInput,
+        };
+        use std::borrow::Cow;
+        use std::io::Cursor;
+
+        let anchor = residues_from_str("MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSG");
+        let remote1 = residues_from_str("LRSVYVTNKKDITFLKTHYTRKMDDRIGMIDIQTPVLTRIGNGTRENMTQ");
+        let remote2 = residues_from_str("IRTLWLAQRRDVTYVRANWSKPLEEKVGVVDLQSPLMTRVSEGSQEQLTA");
+        let (_dir, p3d, atoms) =
+            build_rm161_test_p3d_with_two_remote_homologs(&anchor, &remote1, &remote2)?;
+
+        // 1. Zero-sequence orphan rescue via `.pvault` with only an unrelated decoy cluster.
+        let vdir = tempfile::tempdir()?;
+        let vpath = vdir.path().join("decoy.pvault");
+        let sto =
+            "# STOCKHOLM 1.0\n#=GF ID DEC\n#=GF AC PF99999\nD1/1-20 WWWWWWWWWWWWWWWWWWWW\n//\n";
+        let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+        writer.finish(&vpath)?;
+        let reader = VaultReader::open(LocalMmapStorage::open(&vpath)?)?;
+
+        let aug_input = StructuralMsaAugInput {
+            p3d: &p3d,
+            query_3d: Query3dEvidenceSource::Precomputed(Query3dStructureEvidence {
+                residues: Cow::Borrowed(&anchor),
+                atoms0: Cow::Borrowed(&atoms),
+                gap_runs: Cow::Borrowed(&[]),
+                quality_q: Cow::Borrowed(&[]),
+                is_experimental: true,
+                precomputed_3di: None,
+            }),
+            config: StructuralMsaAugConfig::default(),
+        };
+        let params = PooledEpistasisParams {
+            potts_policy: pvault_core::epistasis::PottsSolvePolicy::Skip,
+            ..PooledEpistasisParams::default()
+        };
+        let orphan = build_pooled_epistasis_table_with_env_and_3di(
+            &reader,
+            &[],
+            &anchor,
+            &params,
+            Some(&aug_input),
+        )?
+        .expect("Zero-sequence orphan with >= 2 fold-pure 3Di homologs must be rescued");
+        assert_eq!(orphan.pooled_cluster_count, 0);
+        assert_eq!(orphan.pooled_raw_seqs, 3);
+        assert_eq!(orphan.structural_aug.added_rows(), 2);
+
+        // 2. Mode A in-memory vs streaming GEMME exact parity under RM-161 augmentation.
+        let l_cols = anchor.len();
+        let anchor_bytes = pvault_core::simd::residue_slice_as_u8(&anchor);
+        let mut seq2 = anchor_bytes.to_vec();
+        seq2[5] = (seq2[5] + 3) % 20;
+        let mut flat = Vec::with_capacity(2 * l_cols);
+        flat.extend_from_slice(anchor_bytes);
+        flat.extend_from_slice(&seq2);
+        let msa_direct = ExternalFlatMsaMatrix {
+            anchor_residues: anchor.clone(),
+            flat_msa: flat.clone(),
+            n_rows: 2,
+            row_ins_offsets: vec![0, 0, 0],
+            row_ins_events: Vec::new(),
+        };
+        let msa_stream = msa_direct.clone();
+        let direct = build_epistasis_table_from_external_flat_msa_with_3di(
+            msa_direct,
+            &params,
+            pvault_core::epistasis::GemmeDistanceScope::FullQuery,
+            Some(&aug_input),
+        )
+        .expect("direct Mode A + RM-161");
+        let streamed = build_epistasis_table_from_external_flat_msa_with_gemme_stream_and_3di(
+            msa_stream,
+            &params,
+            pvault_core::epistasis::GemmeDistanceScope::FullQuery,
+            |stats| {
+                stats.push_row(&seq2);
+            },
+            Some(&aug_input),
+        )
+        .expect("streamed Mode A + RM-161");
+
+        assert_eq!(direct.structural_aug.added_rows(), 2);
+        assert_eq!(streamed.structural_aug.added_rows(), 2);
+        assert_eq!(direct.hoisted.dms_delta_e, streamed.hoisted.dms_delta_e);
+        assert_eq!(
+            direct.hoisted.dms_delta_e_epistatic(),
+            streamed.hoisted.dms_delta_e_epistatic()
+        );
         Ok(())
     }
 }

@@ -772,6 +772,7 @@ fn bench_vault_group_search_and_colabfold(c: &mut Criterion) {
         pass_mode: HomologSearchPassMode::TwoPassForced,
         candidate_seqs: None,
         external_seed_centroids: &[],
+        centroid_len_bounds_override: None,
     };
 
     let mut homolog_grp = c.benchmark_group("vg_homolog_search_syncmer_dp");

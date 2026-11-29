@@ -273,6 +273,7 @@ fn run_search_sequence(
         },
         candidate_seqs: None,
         external_seed_centroids: &[],
+        centroid_len_bounds_override: None,
     };
     let dto = group.search_homologs(
         query_seq,

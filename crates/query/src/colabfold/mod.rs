@@ -738,6 +738,7 @@ impl<S: VaultStorage> VaultColabFoldExt<S> for VaultReader<S> {
                 pass_mode: query.pass_mode,
                 candidate_seqs: None,
                 external_seed_centroids: query.external_seed_centroids,
+                centroid_len_bounds_override: None,
             },
         );
         matched_clusters.truncate(max_clusters_usize);

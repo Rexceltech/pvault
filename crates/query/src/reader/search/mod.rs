@@ -238,6 +238,27 @@ pub struct HomologSearchParams<'a> {
     pub pass_mode: HomologSearchPassMode,
     pub candidate_seqs: Option<&'a RoaringBitmap>,
     pub external_seed_centroids: &'a [SeedCentroidEntry],
+    /// Optional `(min_centroid_len, max_centroid_len)` override replacing default
+    /// [`homolog_centroid_len_bounds`] (`None` preserves exact `2 * query_len` bounds;
+    /// used for excised-domain containment search into multi-domain hosts,
+    /// `INV-POOL-EXCISED-DOMAIN-CONTAINMENT-1`).
+    pub centroid_len_bounds_override: Option<(u16, u16)>,
+}
+
+impl HomologSearchParams<'_> {
+    /// Returns sanitized `(min_centroid_len, max_centroid_len)` bounds for `query_len`,
+    /// honoring `centroid_len_bounds_override` when set.
+    #[inline]
+    #[must_use]
+    pub const fn resolved_centroid_len_bounds(&self, query_len: usize) -> (u16, u16) {
+        if let Some((min_len, max_len)) = self.centroid_len_bounds_override {
+            let lo = if min_len < 1 { 1 } else { min_len };
+            let hi = if max_len < lo { lo } else { max_len };
+            (lo, hi)
+        } else {
+            homolog_centroid_len_bounds(query_len)
+        }
+    }
 }
 
 impl Default for HomologSearchParams<'_> {
@@ -251,6 +272,7 @@ impl Default for HomologSearchParams<'_> {
             pass_mode: HomologSearchPassMode::SinglePassFast,
             candidate_seqs: None,
             external_seed_centroids: &[],
+            centroid_len_bounds_override: None,
         }
     }
 }
@@ -370,7 +392,7 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
         query: &'a [Residue],
         params: &'a HomologSearchParams<'a>,
     ) -> Self {
-        let bounds = homolog_centroid_len_bounds(query.len());
+        let bounds = params.resolved_centroid_len_bounds(query.len());
         Self::new_with_bounds_and_full_len(reader, query, params, bounds, query.len())
     }
 
@@ -620,6 +642,7 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
                 pass_mode: HomologSearchPassMode::SinglePassFast,
                 candidate_seqs,
                 external_seed_centroids: &[],
+                centroid_len_bounds_override: None,
             },
         )
     }
@@ -630,9 +653,14 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
         query: &[Residue],
         params: &HomologSearchParams<'_>,
     ) -> Vec<TransitiveClusterHit> {
-        let default_bounds = homolog_centroid_len_bounds(query.len());
-        let mut hits =
-            dp_refine::run_window_homolog_search(self, query, params, default_bounds, query.len());
+        let effective_bounds = params.resolved_centroid_len_bounds(query.len());
+        let mut hits = dp_refine::run_window_homolog_search(
+            self,
+            query,
+            params,
+            effective_bounds,
+            query.len(),
+        );
         let sub_params = HomologSearchParams {
             external_seed_centroids: &[],
             ..*params
@@ -641,7 +669,7 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
             Some(self),
             query,
             params,
-            default_bounds,
+            effective_bounds,
             dp_refine::HitRankingOrder::Standard,
             &mut hits,
             |sub_q, bounds| {
@@ -667,6 +695,7 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
             pass_mode,
             candidate_seqs,
             external_seed_centroids: &[],
+            centroid_len_bounds_override: None,
         };
         if let Some(cid) = explicit_cid {
             let ctx = HomologSearchContext::new(self, query, &params);
