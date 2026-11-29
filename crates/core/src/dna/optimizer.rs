@@ -21,8 +21,18 @@ pub const MAX_DNA_OPTIMIZE_AA: usize = 16_384;
 pub const LOCAL_GC_WINDOW_BP: usize = 50;
 /// Minimum homopolymer run length flagged as a synthesis hazard (`>= 6 bp`).
 pub const HOMOPOLYMER_HAZARD_LEN: usize = 6;
-/// Minimum exact direct-repeat length flagged as a synthesis hazard (`>= 10 bp`).
+/// Minimum exact direct-repeat length flagged as a local synthesis/slippage hazard (`>= 10 bp`).
 pub const DIRECT_REPEAT_MIN_LEN: usize = 10;
+/// Maximum start-to-start separation (`160 bp`) for Tier 1 local `>= 10 bp` direct repeats.
+pub const DIRECT_REPEAT_LOCAL_WINDOW_BP: usize = 160;
+/// Minimum exact direct-repeat length flagged globally as a mispriming/recombination hazard
+/// (`>= 18 bp`).
+pub const DIRECT_REPEAT_GLOBAL_MIN_LEN: usize = 18;
+/// Deduplication stride (`3 bp` = 1 codon) for coalescing 1-bp-shifted repeat hits within each tier.
+const DIRECT_REPEAT_DEDUP_STRIDE_BP: usize = 3;
+/// Maximum stack-allocated repair candidates for a single direct repeat
+/// (sized for full 7-codon 18-bp spans across both copies when `second_pos` lacks non-rare breaks).
+const MAX_REPEAT_REPAIR_CANDIDATES: usize = 64;
 /// 5' mRNA region length (`36 bp` = 12 codons) evaluated for hairpin relaxation (Kudla 2009).
 pub const FIVE_PRIME_REGION_BP: usize = 36;
 /// Hard cap on local constraint-repair passes (`INV-DNA-COMPLEXITY-2`).
@@ -184,7 +194,8 @@ pub struct DnaQcMetricsDto {
     pub cryptic_motif_hits: u16,
     /// Count of homopolymer runs of length `>= 6 bp`.
     pub homopolymer_runs: u16,
-    /// Count of exact direct repeats of length `>= 10 bp`.
+    /// Combined count of unresolved two-tier direct repeats: local (`>= 10 bp` within `<= 160 bp`)
+    /// plus global mispriming repeats (`>= 18 bp` anywhere in the CDS).
     pub direct_repeat_hits: u16,
     /// Longest self-complementary stem (`bp`, loop `3..=12 bp`) inside the first `36 bp` (5' mRNA).
     pub five_prime_hairpin_stem_bp: u8,
@@ -444,11 +455,240 @@ fn count_homopolymer_runs(dna: &[u8]) -> u32 {
     count
 }
 
-/// Finds exact non-overlapping direct repeats of length `>= DIRECT_REPEAT_MIN_LEN` (`10 bp`) in
-/// $O(L \log L)$ using a 20-bit packed rolling 10-mer index (`INV-DNA-COMPLEXITY-2`).
+/// Closed 1-byte direct-repeat severity tier (`size_of::<Option<Self>>() == 1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum DirectRepeatTier {
+    /// Exact `>= 10 bp` repeat whose two non-overlapping occurrences lie within `<= 160 bp`.
+    Local10Bp = 1,
+    /// Exact `>= 18 bp` repeat anywhere in the full CDS (mispriming / recombination hazard).
+    Global18Bp = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<DirectRepeatTier>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<DirectRepeatTier>>() == 1);
+
+impl DirectRepeatTier {
+    #[inline]
+    const fn repaired_detail(self) -> &'static str {
+        match self {
+            Self::Local10Bp => "Broke >=10 bp local direct repeat",
+            Self::Global18Bp => "Broke >=18 bp global direct repeat",
+        }
+    }
+
+    #[inline]
+    const fn unresolved_detail(self) -> &'static str {
+        match self {
+            Self::Local10Bp => "Unavoidable >=10 bp local direct repeat",
+            Self::Global18Bp => "Unavoidable >=18 bp global direct repeat",
+        }
+    }
+}
+
+/// Exact non-overlapping direct-repeat occurrence pair in either Tier 1 (`>= 10 bp`, `<= 160 bp`)
+/// or Tier 2 (`>= 18 bp`, global).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct DirectRepeatHit {
+    first_pos: usize,
+    second_pos: usize,
+    len_bp: usize,
+    tier: DirectRepeatTier,
+}
+
+/// Cohesive stack-allocated repair candidate for breaking a direct repeat via synonymous codon edit.
+#[derive(Copy, Clone, Debug, Default)]
+struct RepeatRepairCandidate {
+    non_rare: bool,
+    gc_safe: bool,
+    clears_local_subrepeats: bool,
+    weight_q10000: u16,
+    codon_idx: usize,
+    codon: u8,
+}
+
+/// Encodes an 8-bp ACGT suffix into a 16-bit packed key, returning `None` on non-ACGT bytes.
+#[inline]
+fn encode_suffix8_u16(slice: &[u8]) -> Option<u16> {
+    let mut packed = 0u16;
+    for &b in slice {
+        let code = encode_base(b)?;
+        packed = (packed << 2) | u16::from(code);
+    }
+    Some(packed)
+}
+
+/// Emits Tier 1 local `>= 10 bp` non-overlapping direct repeats (`10 <= pos2 - pos1 <= 160`)
+/// within a single equal-10-mer bucket in strictly $O(m)$ linear time via an advancing predecessor
+/// pointer.
+fn collect_bucket_local_10bp(bucket: &[(u32, u32)], out: &mut Vec<(usize, usize)>) {
+    let mut pred_idx = 0usize;
+    for cur_idx in 1..bucket.len() {
+        let pos_b = bucket[cur_idx].1 as usize;
+        while pred_idx + 1 < cur_idx
+            && (bucket[pred_idx + 1].1 as usize) + DIRECT_REPEAT_MIN_LEN <= pos_b
+        {
+            pred_idx += 1;
+        }
+        let pos_a = bucket[pred_idx].1 as usize;
+        if pos_b >= pos_a + DIRECT_REPEAT_MIN_LEN && pos_b - pos_a <= DIRECT_REPEAT_LOCAL_WINDOW_BP
+        {
+            out.push((pos_a, pos_b));
+        }
+    }
+}
+
+/// Emits Tier 2 global `>= 18 bp` non-overlapping direct repeats within a colliding 10-mer bucket.
 ///
-/// Returns `(first_pos_bp, second_pos_bp)` pairs for distinct repeat occurrences.
-fn find_direct_repeats_10bp(dna: &[u8]) -> Vec<(usize, usize)> {
+/// Uses an $O(1)$ zero-allocation suffix check for the dominant `bucket.len() == 2` case and a
+/// single reusable flat `Vec<(u16, u32)>` buffer for larger buckets (`INV-W1A-REPEAT-SINGLE-SORT-2`).
+fn collect_bucket_global_18bp(
+    dna: &[u8],
+    bucket: &[(u32, u32)],
+    suffix_buf: &mut Vec<(u16, u32)>,
+    out: &mut Vec<(usize, usize)>,
+) {
+    if dna.len() < DIRECT_REPEAT_GLOBAL_MIN_LEN * 2 {
+        return;
+    }
+    if bucket.len() == 2 {
+        let p0 = bucket[0].1 as usize;
+        let p1 = bucket[1].1 as usize;
+        if p1 >= p0 + DIRECT_REPEAT_GLOBAL_MIN_LEN
+            && p1 + DIRECT_REPEAT_GLOBAL_MIN_LEN <= dna.len()
+            && let (Some(s0), Some(s1)) = (
+                encode_suffix8_u16(
+                    &dna[p0 + DIRECT_REPEAT_MIN_LEN..p0 + DIRECT_REPEAT_GLOBAL_MIN_LEN],
+                ),
+                encode_suffix8_u16(
+                    &dna[p1 + DIRECT_REPEAT_MIN_LEN..p1 + DIRECT_REPEAT_GLOBAL_MIN_LEN],
+                ),
+            )
+            && s0 == s1
+        {
+            out.push((p0, p1));
+        }
+        return;
+    }
+
+    suffix_buf.clear();
+    for &(_, pos_u32) in bucket {
+        let pos = pos_u32 as usize;
+        if pos + DIRECT_REPEAT_GLOBAL_MIN_LEN <= dna.len()
+            && let Some(suf) = encode_suffix8_u16(
+                &dna[pos + DIRECT_REPEAT_MIN_LEN..pos + DIRECT_REPEAT_GLOBAL_MIN_LEN],
+            )
+        {
+            suffix_buf.push((suf, pos_u32));
+        }
+    }
+    if suffix_buf.len() < 2 {
+        return;
+    }
+    suffix_buf.sort_unstable();
+    let mut si = 0usize;
+    while si + 1 < suffix_buf.len() {
+        let skey = suffix_buf[si].0;
+        let mut sj = si + 1;
+        while sj < suffix_buf.len() && suffix_buf[sj].0 == skey {
+            sj += 1;
+        }
+        if sj - si >= 2 {
+            let run = &suffix_buf[si..sj];
+            let mut pred_idx = 0usize;
+            for cur_idx in 1..run.len() {
+                let pos_b = run[cur_idx].1 as usize;
+                while pred_idx + 1 < cur_idx
+                    && (run[pred_idx + 1].1 as usize) + DIRECT_REPEAT_GLOBAL_MIN_LEN <= pos_b
+                {
+                    pred_idx += 1;
+                }
+                let pos_a = run[pred_idx].1 as usize;
+                if pos_b >= pos_a + DIRECT_REPEAT_GLOBAL_MIN_LEN {
+                    out.push((pos_a, pos_b));
+                }
+            }
+        }
+        si = sj;
+    }
+}
+
+/// Sorts raw `(first_pos, second_pos)` pairs by `(second_pos, first_pos)` and deduplicates
+/// 1-bp-shifted windows separated by `< DIRECT_REPEAT_DEDUP_STRIDE_BP` (`3 bp`).
+fn dedup_repeat_pairs(
+    raw: &mut [(usize, usize)],
+    len_bp: usize,
+    tier: DirectRepeatTier,
+) -> Vec<DirectRepeatHit> {
+    raw.sort_unstable_by_key(|&(first_pos, second_pos)| (second_pos, first_pos));
+    let mut hits = Vec::with_capacity(raw.len());
+    let mut last_reported_pos2: Option<usize> = None;
+    for &(first_pos, second_pos) in raw.iter() {
+        if last_reported_pos2.is_none_or(|prev| second_pos >= prev + DIRECT_REPEAT_DEDUP_STRIDE_BP)
+        {
+            hits.push(DirectRepeatHit {
+                first_pos,
+                second_pos,
+                len_bp,
+                tier,
+            });
+            last_reported_pos2 = Some(second_pos);
+        }
+    }
+    hits
+}
+
+/// Merges deduplicated global `>= 18 bp` and local `>= 10 bp` hits in $O(G + L_{\text{hits}})$,
+/// suppressing local `10 bp` hits strictly subsumed inside an emitted global `18 bp` hit at the
+/// same offset (`<= 3` global candidates per local hit under the 3-bp stride).
+fn merge_two_tier_repeats(
+    global_hits: Vec<DirectRepeatHit>,
+    local_hits: Vec<DirectRepeatHit>,
+) -> Vec<DirectRepeatHit> {
+    if global_hits.is_empty() {
+        return local_hits;
+    }
+    if local_hits.is_empty() {
+        return global_hits;
+    }
+    let mut merged = Vec::with_capacity(global_hits.len() + local_hits.len());
+    merged.extend_from_slice(&global_hits);
+    let mut g_start = 0usize;
+    for lh in local_hits {
+        let local_end2 = lh.second_pos + DIRECT_REPEAT_MIN_LEN;
+        while g_start < global_hits.len()
+            && global_hits[g_start].second_pos + DIRECT_REPEAT_GLOBAL_MIN_LEN < local_end2
+        {
+            g_start += 1;
+        }
+        let mut subsumed = false;
+        let mut g_idx = g_start;
+        while g_idx < global_hits.len() && global_hits[g_idx].second_pos <= lh.second_pos {
+            let gh = global_hits[g_idx];
+            if gh.first_pos <= lh.first_pos
+                && lh.first_pos + DIRECT_REPEAT_MIN_LEN
+                    <= gh.first_pos + DIRECT_REPEAT_GLOBAL_MIN_LEN
+                && local_end2 <= gh.second_pos + DIRECT_REPEAT_GLOBAL_MIN_LEN
+                && (lh.second_pos - lh.first_pos) == (gh.second_pos - gh.first_pos)
+            {
+                subsumed = true;
+                break;
+            }
+            g_idx += 1;
+        }
+        if !subsumed {
+            merged.push(lh);
+        }
+    }
+    merged.sort_unstable_by_key(|h| (h.second_pos, h.first_pos, core::cmp::Reverse(h.tier)));
+    merged
+}
+
+/// Finds Twist/IDT-aligned two-tier exact non-overlapping direct repeats in $O(L \log L)$ using a
+/// single primary 20-bit rolling 10-mer sort (`INV-DNA-COMPLEXITY-2`, `INV-W1A-REPEAT-TWOTIER-1`):
+/// - Tier 1 (`Local10Bp`): exact `>= 10 bp` repeats within `<= 160 bp` separation.
+/// - Tier 2 (`Global18Bp`): exact `>= 18 bp` repeats anywhere in the full CDS.
+fn find_direct_repeats(dna: &[u8]) -> Vec<DirectRepeatHit> {
     if dna.len() < DIRECT_REPEAT_MIN_LEN * 2 {
         return Vec::new();
     }
@@ -470,33 +710,54 @@ fn find_direct_repeats_10bp(dna: &[u8]) -> Vec<(usize, usize)> {
         }
     }
     entries.sort_unstable();
-    let mut raw_repeats = Vec::new();
+
+    let mut raw_local = Vec::new();
+    let mut raw_global = Vec::new();
+    let mut suffix_buf = Vec::new();
     let mut i = 0usize;
     while i + 1 < entries.len() {
         let key = entries[i].0;
-        let first_pos = entries[i].1 as usize;
-        let mut last_key_pos = first_pos;
         let mut j = i + 1;
         while j < entries.len() && entries[j].0 == key {
-            let pos2 = entries[j].1 as usize;
-            if pos2 >= last_key_pos + DIRECT_REPEAT_MIN_LEN {
-                raw_repeats.push((first_pos, pos2));
-                last_key_pos = pos2;
-            }
             j += 1;
+        }
+        if j - i >= 2 {
+            let bucket = &entries[i..j];
+            collect_bucket_local_10bp(bucket, &mut raw_local);
+            collect_bucket_global_18bp(dna, bucket, &mut suffix_buf, &mut raw_global);
         }
         i = j;
     }
-    raw_repeats.sort_unstable_by_key(|&(first_pos, pos2)| (pos2, first_pos));
-    let mut repeats = Vec::with_capacity(raw_repeats.len());
-    let mut last_reported_pos2: Option<usize> = None;
-    for (first_pos, pos2) in raw_repeats {
-        if last_reported_pos2.is_none_or(|prev| pos2 >= prev + 3) {
-            repeats.push((first_pos, pos2));
-            last_reported_pos2 = Some(pos2);
+
+    let global_hits = dedup_repeat_pairs(
+        &mut raw_global,
+        DIRECT_REPEAT_GLOBAL_MIN_LEN,
+        DirectRepeatTier::Global18Bp,
+    );
+    let local_hits = dedup_repeat_pairs(
+        &mut raw_local,
+        DIRECT_REPEAT_MIN_LEN,
+        DirectRepeatTier::Local10Bp,
+    );
+    merge_two_tier_repeats(global_hits, local_hits)
+}
+
+/// Returns `true` iff no contiguous `>= DIRECT_REPEAT_MIN_LEN` (`10 bp`) matching run remains
+/// between `a` and `b` of equal length.
+#[inline]
+fn breaks_all_10bp_subrepeats(a: &[u8], b: &[u8]) -> bool {
+    let mut run = 0usize;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        if x == y {
+            run += 1;
+            if run >= DIRECT_REPEAT_MIN_LEN {
+                return false;
+            }
+        } else {
+            run = 0;
         }
     }
-    repeats
+    true
 }
 
 /// Evaluates the longest self-complementary reverse-complement stem (`bp`) inside the first
@@ -625,7 +886,7 @@ pub fn evaluate_dna_qc(
     let cryptic_motif_hits =
         u16::try_from(find_cryptic_motifs(dna, host).len()).unwrap_or(u16::MAX);
     let homopolymer_runs = u16::try_from(find_homopolymer_runs(dna).len()).unwrap_or(u16::MAX);
-    let direct_repeat_hits = u16::try_from(find_direct_repeats_10bp(dna).len()).unwrap_or(u16::MAX);
+    let direct_repeat_hits = u16::try_from(find_direct_repeats(dna).len()).unwrap_or(u16::MAX);
     let five_prime_hairpin_stem_bp = five_prime_max_hairpin_stem_bp(dna);
 
     let twist_idt_ready = restriction_hits == 0
@@ -1024,75 +1285,115 @@ impl<'a> OptimizerState<'a> {
         true
     }
 
-    /// Breaks exact `>= 10 bp` direct repeats by mutating a synonymous codon inside either copy.
+    /// Collects stack-allocated synonymous repair candidates capable of strictly breaking `hit`
+    /// without increasing local hazard penalties (`INV-DNA-WINDOW-CLIP-1`, `INV-W1A-REPEAT-REPAIR-3`).
+    fn collect_repeat_repair_candidates(
+        &mut self,
+        hit: DirectRepeatHit,
+    ) -> ([RepeatRepairCandidate; MAX_REPEAT_REPAIR_CANDIDATES], usize) {
+        let mut candidates = [RepeatRepairCandidate::default(); MAX_REPEAT_REPAIR_CANDIDATES];
+        let mut n_cand = 0usize;
+        let last_codon_idx = self.codons.len().saturating_sub(1);
+        for copy_start in [hit.second_pos, hit.first_pos] {
+            let c_start = (copy_start / 3).min(last_codon_idx);
+            let c_end = ((copy_start + hit.len_bp - 1) / 3).min(last_codon_idx);
+            for idx in c_start..=c_end {
+                let orig = self.codons[idx];
+                let orig_pen = self.local_hazard_penalty(idx);
+                for &cand in synonymous_codons_for_residue(self.residues[idx]) {
+                    if cand == orig || !self.is_codon_permitted_at(idx, cand) {
+                        continue;
+                    }
+                    let w = self.host.weight_q10000(cand);
+                    let non_rare = w >= RARE_CODON_WEIGHT_Q10000;
+                    self.set_codon(idx, cand, None);
+                    // Require the substitution to strictly break the full repeat span so split
+                    // boundary codons never admit out-of-window wobble no-ops (`INV-DNA-WINDOW-CLIP-1`).
+                    let lhs = &self.dna[hit.first_pos..hit.first_pos + hit.len_bp];
+                    let rhs = &self.dna[hit.second_pos..hit.second_pos + hit.len_bp];
+                    let breaks_repeat = lhs != rhs;
+                    if breaks_repeat
+                        && self.local_hazard_penalty(idx) <= orig_pen
+                        && n_cand < candidates.len()
+                    {
+                        let clears_local_subrepeats = hit.tier == DirectRepeatTier::Global18Bp
+                            && breaks_all_10bp_subrepeats(lhs, rhs);
+                        let gc_safe = self.codon_keeps_local_gc_windows_in_bounds(idx);
+                        candidates[n_cand] = RepeatRepairCandidate {
+                            non_rare,
+                            gc_safe,
+                            clears_local_subrepeats,
+                            weight_q10000: w,
+                            codon_idx: idx,
+                            codon: cand,
+                        };
+                        n_cand += 1;
+                    }
+                }
+                self.set_codon(idx, orig, None);
+            }
+            if candidates[..n_cand].iter().any(|c| c.non_rare) {
+                break;
+            }
+        }
+        (candidates, n_cand)
+    }
+
+    /// Breaks two-tier exact direct repeats (Tier 1 local `>= 10 bp` within `<= 160 bp`; Tier 2
+    /// global `>= 18 bp`) by mutating a synonymous codon inside either copy.
     ///
     /// Prioritizes substitutions that keep overlapping 50-bp GC windows within Twist/IDT bounds
-    /// (`26%..=64%`) and uses a deterministic `(pos2, pass_idx)` diversity offset across top
-    /// non-rare synonyms so multi-copy tandem repeats diversify without oscillating against
-    /// [`Self::repair_extreme_gc_windows`].
+    /// (`26%..=64%`), prefers central breaks on `18 bp` repeats that also clear all `10 bp` local
+    /// sub-repeats in one edit, and uses a deterministic `(second_pos, pass_idx)` diversity offset
+    /// across top non-rare synonyms so multi-copy tandem repeats diversify without oscillating
+    /// against [`Self::repair_extreme_gc_windows`].
     fn repair_direct_repeats(&mut self, pass_idx: usize) -> bool {
-        let repeats = find_direct_repeats_10bp(&self.dna);
+        let repeats = find_direct_repeats(&self.dna);
         if repeats.is_empty() {
             return false;
         }
         let mut changed = false;
-        for (first_pos, pos2) in repeats {
-            if self.dna[first_pos..first_pos + DIRECT_REPEAT_MIN_LEN]
-                != self.dna[pos2..pos2 + DIRECT_REPEAT_MIN_LEN]
+        for hit in repeats {
+            if self.dna[hit.first_pos..hit.first_pos + hit.len_bp]
+                != self.dna[hit.second_pos..hit.second_pos + hit.len_bp]
             {
                 continue;
             }
-            let mut candidates: [(bool, u16, usize, u8); 16] = [(false, 0, 0, 0); 16];
-            let mut n_cand = 0usize;
-            let last_codon_idx = self.codons.len().saturating_sub(1);
-            for copy_start in [pos2, first_pos] {
-                let c_start = (copy_start / 3).min(last_codon_idx);
-                let c_end = ((copy_start + DIRECT_REPEAT_MIN_LEN - 1) / 3).min(last_codon_idx);
-                for idx in c_start..=c_end {
-                    let orig = self.codons[idx];
-                    let orig_pen = self.local_hazard_penalty(idx);
-                    for &cand in synonymous_codons_for_residue(self.residues[idx]) {
-                        if cand == orig || !self.is_codon_permitted_at(idx, cand) {
-                            continue;
-                        }
-                        let w = self.host.weight_q10000(cand);
-                        if w < RARE_CODON_WEIGHT_Q10000 {
-                            continue;
-                        }
-                        self.set_codon(idx, cand, None);
-                        // Require the substitution to strictly break the 10-bp repeat so split
-                        // boundary codons never admit out-of-window wobble no-ops (`INV-DNA-WINDOW-CLIP-1`).
-                        let breaks_repeat = self.dna[first_pos..first_pos + DIRECT_REPEAT_MIN_LEN]
-                            != self.dna[pos2..pos2 + DIRECT_REPEAT_MIN_LEN];
-                        if breaks_repeat
-                            && self.local_hazard_penalty(idx) <= orig_pen
-                            && n_cand < candidates.len()
-                        {
-                            let gc_safe = self.codon_keeps_local_gc_windows_in_bounds(idx);
-                            candidates[n_cand] = (gc_safe, w, idx, cand);
-                            n_cand += 1;
-                        }
-                    }
-                    self.set_codon(idx, orig, None);
-                }
-                if n_cand > 0 {
-                    break;
-                }
-            }
+            let (mut candidates, n_cand) = self.collect_repeat_repair_candidates(hit);
             if n_cand > 0 {
-                candidates[..n_cand]
-                    .sort_unstable_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
-                let gc_safe_cnt = candidates[..n_cand].iter().filter(|c| c.0).count();
-                let pool_len = if gc_safe_cnt > 0 { gc_safe_cnt } else { n_cand };
-                let top_k = pool_len.min(4);
-                let pick = ((pos2 / 3).wrapping_mul(7).wrapping_add(pass_idx)) % top_k;
-                let (_, _, idx, cand) = candidates[pick];
+                candidates[..n_cand].sort_unstable_by(|a, b| {
+                    b.non_rare
+                        .cmp(&a.non_rare)
+                        .then(b.gc_safe.cmp(&a.gc_safe))
+                        .then(b.clears_local_subrepeats.cmp(&a.clears_local_subrepeats))
+                        .then(b.weight_q10000.cmp(&a.weight_q10000))
+                        .then(a.codon_idx.cmp(&b.codon_idx))
+                });
+                let non_rare_gc_cnt = candidates[..n_cand]
+                    .iter()
+                    .filter(|c| c.non_rare && c.gc_safe)
+                    .count();
+                let non_rare_cnt = candidates[..n_cand].iter().filter(|c| c.non_rare).count();
+                // Prefer non-rare synonyms with diversity across top_k <= 4; when no non-rare
+                // synonym can break the repeat (e.g. E. coli HEG `N-L-I` or `L-Q-N`), fall back
+                // deterministically to the single highest-weight synonym (`top_k = 1`, matching
+                // `try_repair_span`) so ultra-rare codons are never selected unnecessarily.
+                let pick = if non_rare_gc_cnt > 0 {
+                    let top_k = non_rare_gc_cnt.min(4);
+                    ((hit.second_pos / 3).wrapping_mul(7).wrapping_add(pass_idx)) % top_k
+                } else if non_rare_cnt > 0 {
+                    let top_k = non_rare_cnt.min(4);
+                    ((hit.second_pos / 3).wrapping_mul(7).wrapping_add(pass_idx)) % top_k
+                } else {
+                    0
+                };
+                let chosen = candidates[pick];
                 self.set_codon(
-                    idx,
-                    cand,
+                    chosen.codon_idx,
+                    chosen.codon,
                     Some(CodonEditNote {
                         reason: DnaEditReason::SynthesisHazard,
-                        detail: "Broke >=10 bp direct repeat".to_owned(),
+                        detail: hit.tier.repaired_detail().to_owned(),
                     }),
                 );
                 changed = true;
@@ -1402,12 +1703,12 @@ fn append_unresolved_hazard_spans(state: &OptimizerState<'_>, edits: &mut Vec<Dn
             edits,
         );
     }
-    for (_, pos2) in find_direct_repeats_10bp(&state.dna) {
-        let c_idx = (pos2 / 3).min(state.codons.len().saturating_sub(1));
+    for hit in find_direct_repeats(&state.dna) {
+        let c_idx = (hit.second_pos / 3).min(state.codons.len().saturating_sub(1));
         push_unresolved_span(
             state,
             c_idx,
-            "Unavoidable >=10 bp direct repeat".to_owned(),
+            hit.tier.unresolved_detail().to_owned(),
             &mut seen_unresolved,
             edits,
         );

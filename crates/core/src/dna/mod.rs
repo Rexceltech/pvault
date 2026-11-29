@@ -20,11 +20,12 @@ pub use export::{
     format_dna_genbank, format_dna_twist_idt_csv,
 };
 pub use optimizer::{
-    DEFAULT_AVOID_ENZYMES, DIRECT_REPEAT_MIN_LEN, DnaEditReason, DnaEditSpanDto,
-    DnaOptimizationResultDto, DnaOptimizeConfig, DnaOptimizeInput, DnaQcMetricsDto,
-    EXTRA_KNOWN_ENZYMES, FIVE_PRIME_REGION_BP, HOMOPOLYMER_HAZARD_LEN, LOCAL_GC_WINDOW_BP,
-    MAX_DNA_OPTIMIZE_AA, RestrictionSiteSpec, default_restriction_sites, evaluate_dna_qc,
-    optimize_coding_dna, resolve_avoid_enzymes,
+    DEFAULT_AVOID_ENZYMES, DIRECT_REPEAT_GLOBAL_MIN_LEN, DIRECT_REPEAT_LOCAL_WINDOW_BP,
+    DIRECT_REPEAT_MIN_LEN, DnaEditReason, DnaEditSpanDto, DnaOptimizationResultDto,
+    DnaOptimizeConfig, DnaOptimizeInput, DnaQcMetricsDto, EXTRA_KNOWN_ENZYMES,
+    FIVE_PRIME_REGION_BP, HOMOPOLYMER_HAZARD_LEN, LOCAL_GC_WINDOW_BP, MAX_DNA_OPTIMIZE_AA,
+    RestrictionSiteSpec, default_restriction_sites, evaluate_dna_qc, optimize_coding_dna,
+    resolve_avoid_enzymes,
 };
 pub use orf::{
     DnaBpSpan1, DnaTranslationMetadataDto, PrematureStopTruncation, TranslatedDnaOrf,
@@ -32,10 +33,10 @@ pub use orf::{
 };
 pub use primers::{
     CloningPrimerDto, DEFAULT_NA_MOLAR, DEFAULT_PCR_MG_MOLAR, DEFAULT_PRIMER_CONC_MOLAR,
-    DuplexAnnealingMode, MAX_CUSTOM_OVERHANG_LEN, MAX_PRIMER_LEN, MIN_PRIMER_LEN,
-    PcrBufferConditions, PrimerDirection, PrimerOverhangPreset, SANTALUCIA_NN_DH_Q10,
-    SANTALUCIA_NN_DS_Q10, TARGET_PRIMER_TM_C, design_cloning_primers, owczarzy_2008_tm_c,
-    santalucia_1998_tm_c, validate_custom_overhang,
+    DuplexAnnealingMode, MAX_CUSTOM_OVERHANG_LEN, MAX_PRIMER_LEN, MAX_PRIMER_TM_DIFF_C,
+    MIN_PRIMER_LEN, PcrBufferConditions, PrimerDirection, PrimerOverhangPreset,
+    SANTALUCIA_NN_DH_Q10, SANTALUCIA_NN_DS_Q10, TARGET_PRIMER_TM_C, design_cloning_primers,
+    owczarzy_2008_tm_c, santalucia_1998_tm_c, validate_custom_overhang,
 };
 pub use transl_tables::{
     AA_SYNONYM_COUNT, AA_SYNONYMOUS_CODONS, BASE_DEC_LUT, BASE_ENC_LUT, CODON_IDX_ATG,
@@ -1253,6 +1254,342 @@ mod tests {
             "Expected realistic 18..=22 bp PCR reverse primer under Mg2+ Owczarzy model, got {} bp (Tm={:.1} C)",
             rev.annealing_length_bp,
             rev.tm_c
+        );
+    }
+
+    /// Generates deterministic, non-repetitive ACGT spacer DNA of length `len` using a 32-bit
+    /// SplitMix-style mixer so random spacers never accidentally introduce spurious repeats.
+    fn make_non_repetitive_dna(len: usize, seed: u64) -> String {
+        let bases = *b"ACGT";
+        let mut s = seed;
+        let mut out = String::with_capacity(len);
+        for _ in 0..len {
+            s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = s;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            out.push(bases[usize::try_from(z & 3).unwrap_or(0)] as char);
+        }
+        out
+    }
+
+    #[test]
+    fn test_rw5a_spcas9_1368aa_non_repetitive_zero_direct_repeat_hits_and_ready() {
+        let spcas9_aa = "MDKKYSIGLDIGTNSVGWAVITDEYKVPSKKFKVLGNTDRHSIKKNLIGALLFDSGETAEATRLKRTARRRYTRRKNRICYLQEIFSNEMAKVDDSFFHRLEESFLVEEDKKHERHPIFGNIVDEVAYHEKYPTIYHLRKKLVDSTDKADLRLIYLALAHMIKFRGHFLIEGDLNPDNSDVDKLFIQLVQTYNQLFEENPINASGVDAKAILSARLSKSRRLENLIAQLPGEKKNGLFGNLIALSLGLTPNFKSNFDLAEDAKLQLSKDTYDDDLDNLLAQIGDQYADLFLAAKNLSDAILLSDILRVNTEITKAPLSASMIKRYDEHHQDLTLLKALVRQQLPEKYKEIFFDQSKNGYAGYIDGGASQEEFYKFIKPILEKMDGTEELLVKLNREDLLRKQRTFDNGSIPHQIHLGELHAILRRQEDFYPFLKDNREKIEKILTFRIPYYVGPLARGNSRFAWMTRKSEETITPWNFEEVVDKGASAQSFIERMTNFDKNLPNEKVLPKHSLLYEYFTVYNELTKVKYVTEGMRKPAFLSGEQKKAIVDLLFKTNRKVTVKQLKEDYFKKIECFDSVEISGVEDRFNASLGTYHDLLKIIKDKDFLDNEENEDILEDIVLTLTLFEDREMIEERLKTYAHLFDDKVMKQLKRRRYTGWGRLSRKLINGIRDKQSGKTILDFLKSDGFANRNFMQLIHDDSLTFKEDIQKAQVSGQGDSLHEHIANLAGSPAIKKGILQTVKVVDELVKVMGRHKPENIVIEMARENQTTQKGQKNSRERMKRIEEGIKELGSQILKEHPVENTQLQNEKLYLYYLQNGRDMYVDQELDINRLSDYDVDHIVPQSFLKDDSIDNKVLTRSDKNRGKSDNVPSEEVVKKMKNYWRQLLNAKLITQRKFDNLTKAERGGLSELDKAGFIKRQLVETRQITKHVAQILDSRMNTKYDENDKLIREVKVITLKSKLVSDFRKDFQFYKVREINNYHHAHDAYLNAVVGTALIKKYPKLESEFVYGDYKVYDVRKMIAKSEQEIGKATAKYFFYSNIMNFFKTEITLANGEIRKRPLIETNGETGEIVWDKGRDFATVRKVLSMPQVNIVKKTEVQTGGFSKESILPKRNSDKLIARKKDWDPKKYGGFDSPTVAYSVLVVAKVEKGKSKKLKSVKELLGITIMERSSFEKNPIDFLEAKGYKEVKKDLIIKLPKYSLFELENGRKRMLASAGELQKGNELALPSKYVNFLYLASHYEKLKGSPEDNEQKQLFVEQHKHYLDEIIEQISEFSKRVILADANLDKVLSAYNKHRDKPIREQAENIIHLFTLTNLGAPAAFKYFDTTIDRKRYTSTKEVLDATLIHQSITGLYETRIDLSQLGGD";
+        assert_eq!(spcas9_aa.len(), 1368);
+        let residues = parse_aa(spcas9_aa);
+
+        for host in [DnaCodonHost::EColiK12, DnaCodonHost::Hek293] {
+            let res = optimize_coding_dna(&DnaOptimizeInput {
+                protein_residues: &residues,
+                original_cds_dna: None,
+                wt_protein_residues: None,
+                config: DnaOptimizeConfig {
+                    host,
+                    ..DnaOptimizeConfig::default()
+                },
+            })
+            .expect("SpCas9 optimize");
+            let dna = res.optimized_dna.as_deref().expect("dna");
+            let rt =
+                translate_frame1(dna.as_bytes(), host.default_transl_table()).expect("roundtrip");
+            assert_eq!(rt.residues, residues, "AA bijection failed for {host:?}");
+            assert_eq!(
+                res.after_qc.direct_repeat_hits, 0,
+                "SpCas9 ({host:?}) must have 0 two-tier direct repeat hits: {:?}",
+                res.after_qc
+            );
+            assert!(
+                res.after_qc.twist_idt_ready,
+                "SpCas9 ({host:?}) must be Twist/IDT synthesis ready: {:?}",
+                res.after_qc
+            );
+            let fwd = res.forward_primer.as_ref().expect("fwd");
+            let rev = res.reverse_primer.as_ref().expect("rev");
+            assert!(
+                (fwd.tm_c - rev.tm_c).abs() <= 2.51,
+                "SpCas9 ({host:?}) primer Tm mismatch too wide: fwd={:.1} C, rev={:.1} C",
+                fwd.tm_c,
+                rev.tm_c
+            );
+        }
+    }
+
+    #[test]
+    fn test_rw5a_two_tier_direct_repeat_boundaries_and_subsumption() {
+        let rep10 = "ACGTAGTCAG";
+        let rep17 = "ACGTAGTCAGCTATGCA";
+        let rep18 = "ACGTAGTCAGCTATGCAG";
+        let spacer_150 = make_non_repetitive_dna(150, 0x1111);
+        let spacer_151 = make_non_repetitive_dna(151, 0x2222);
+        let spacer_400 = make_non_repetitive_dna(400, 0x3333);
+        let spacer_40 = make_non_repetitive_dna(40, 0x4444);
+
+        // 1. Local boundary: delta == 160 bp IS flagged; delta == 161 bp is NOT.
+        let qc_160 = evaluate_dna_qc(
+            format!("{rep10}{spacer_150}{rep10}").as_bytes(),
+            DnaCodonHost::EColiK12,
+            DnaTranslTable::Bacterial11,
+            &[],
+        );
+        assert!(
+            qc_160.direct_repeat_hits >= 1,
+            "Exact 10-bp repeat at delta=160 bp must be flagged: {qc_160:?}"
+        );
+        let qc_161 = evaluate_dna_qc(
+            format!("{rep10}{spacer_151}{rep10}").as_bytes(),
+            DnaCodonHost::EColiK12,
+            DnaTranslTable::Bacterial11,
+            &[],
+        );
+        assert_eq!(
+            qc_161.direct_repeat_hits, 0,
+            "Distant 10-bp repeat at delta=161 bp must NOT be flagged: {qc_161:?}"
+        );
+
+        // 2. Distant 17-bp repeat (> 160 bp) is NOT flagged; distant 18-bp repeat IS flagged.
+        let qc_dist17 = evaluate_dna_qc(
+            format!("{rep17}{spacer_400}{rep17}").as_bytes(),
+            DnaCodonHost::EColiK12,
+            DnaTranslTable::Bacterial11,
+            &[],
+        );
+        assert_eq!(qc_dist17.direct_repeat_hits, 0);
+        let qc_dist18 = evaluate_dna_qc(
+            format!("{rep18}{spacer_400}{rep18}").as_bytes(),
+            DnaCodonHost::EColiK12,
+            DnaTranslTable::Bacterial11,
+            &[],
+        );
+        assert_eq!(qc_dist18.direct_repeat_hits, 1);
+
+        // 3. Multi-occurrence (0, 500, 550): distant (0, 500) ignored, local (500, 550) detected.
+        let qc_triple = evaluate_dna_qc(
+            format!("{rep10}{spacer_400}{rep10}{spacer_40}{rep10}").as_bytes(),
+            DnaCodonHost::EColiK12,
+            DnaTranslTable::Bacterial11,
+            &[],
+        );
+        assert!(
+            qc_triple.direct_repeat_hits >= 1,
+            "Local pair (p1, p2) following a distant earlier p0 must still be detected: {qc_triple:?}"
+        );
+
+        // 4. Local 18-bp repeat subsumes its internal 10-bp sub-windows -> exact count == 1.
+        let qc_local18 = evaluate_dna_qc(
+            format!("{rep18}{spacer_40}{rep18}").as_bytes(),
+            DnaCodonHost::EColiK12,
+            DnaTranslTable::Bacterial11,
+            &[],
+        );
+        assert_eq!(
+            qc_local18.direct_repeat_hits, 1,
+            "Single local 18-bp repeat must subsume its internal 10-bp sub-windows: {qc_local18:?}"
+        );
+    }
+
+    #[test]
+    fn test_rw5a_two_tier_direct_repeat_repair_local_and_global() {
+        let motif_6aa = "VKLGTD"; // 18 bp coding motif
+        let mid_domain =
+            "MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG";
+        let distant_18bp_aa = parse_aa(&format!("M{motif_6aa}{mid_domain}{motif_6aa}A"));
+        let res_dist = optimize_coding_dna(&DnaOptimizeInput {
+            protein_residues: &distant_18bp_aa,
+            original_cds_dna: None,
+            wt_protein_residues: None,
+            config: DnaOptimizeConfig::default(),
+        })
+        .expect("opt distant 18-bp repeat");
+        assert_eq!(
+            res_dist.after_qc.direct_repeat_hits, 0,
+            "Distant 18-bp repeat must be broken via synonymous substitution: {:?}",
+            res_dist.after_qc
+        );
+        assert!(res_dist.after_qc.twist_idt_ready);
+
+        // Local 18-bp repeat (within 30 bp) breaks cleanly without leaving a residual 10-bp repeat.
+        let local_18bp_aa = parse_aa(&format!("M{motif_6aa}APEFQ{motif_6aa}K"));
+        let res_loc = optimize_coding_dna(&DnaOptimizeInput {
+            protein_residues: &local_18bp_aa,
+            original_cds_dna: None,
+            wt_protein_residues: None,
+            config: DnaOptimizeConfig::default(),
+        })
+        .expect("opt local 18-bp repeat");
+        assert_eq!(
+            res_loc.after_qc.direct_repeat_hits, 0,
+            "Local 18-bp repeat must be repaired with zero residual 10-bp sub-repeats: {:?}",
+            res_loc.after_qc
+        );
+    }
+
+    #[test]
+    fn test_rw5b_joint_primer_tm_pairing_gc_asymmetric_and_overhang_invariance() {
+        // 1. GC-asymmetric Trastuzumab IgG1 HC with murine IgK leader (AT-rich 5' + GC-rich 3' CH3).
+        let trastuzumab_igk_hc_cds = concat!(
+            "ATGGAGACAGACACACTCCTGTTATGGGTACTGCTGCTCTGGGTTCCAGGTTCCACTGGT",
+            "GAGGTGCAGCTGGTGGAGAGCGGCGGCGGCCTGGTGCAGCCCGGCGGCAGCCTGCGCCTG",
+            "TCCTGTGCCGCCAGCGGCTTCAACATCAAGGACACCTACATCCACTGGGTGCGCCAGGCG",
+            "CCGGGCAAGGGCCTGGAGTGGGTGGCCCGCATCTACCCCACCAACGGCTACACCCGCTAC",
+            "GTGCACGAGGCGCTGCACAACCACTACACCCAGAAGAGCCTGAGCCTGAGCCCCGGCAAGTGA"
+        );
+        let (f_trast, r_trast) = design_cloning_primers(
+            trastuzumab_igk_hc_cds,
+            PrimerOverhangPreset::None,
+            None,
+            None,
+        )
+        .expect("trastuzumab primers");
+        let f_trast = f_trast.expect("fwd");
+        let r_trast = r_trast.expect("rev");
+        assert!(
+            (f_trast.tm_c - r_trast.tm_c).abs() <= 2.51,
+            "GC-asymmetric Trastuzumab IgK-HC primers must pair within 2.5 C: fwd={:.1} C ({} bp), rev={:.1} C ({} bp)",
+            f_trast.tm_c,
+            f_trast.annealing_length_bp,
+            r_trast.tm_c,
+            r_trast.annealing_length_bp
+        );
+        assert!(trastuzumab_igk_hc_cds.starts_with(&f_trast.annealing_seq));
+        let rc_tail =
+            String::from_utf8(reverse_complement_bytes(trastuzumab_igk_hc_cds.as_bytes()))
+                .expect("rc");
+        assert!(rc_tail.starts_with(&r_trast.annealing_seq));
+        assert!(
+            (MIN_PRIMER_LEN..=MAX_PRIMER_LEN).contains(&(f_trast.annealing_length_bp as usize))
+        );
+        assert!(
+            (MIN_PRIMER_LEN..=MAX_PRIMER_LEN).contains(&(r_trast.annealing_length_bp as usize))
+        );
+
+        // Overhang invariance on the GC-asymmetric template
+        let (f_gg, r_gg) = design_cloning_primers(
+            trastuzumab_igk_hc_cds,
+            PrimerOverhangPreset::GoldenGateBsaI,
+            None,
+            None,
+        )
+        .expect("gg trastuzumab");
+        let f_gg = f_gg.expect("fwd gg");
+        let r_gg = r_gg.expect("rev gg");
+        assert_eq!(f_gg.annealing_seq, f_trast.annealing_seq);
+        assert_eq!(r_gg.annealing_seq, r_trast.annealing_seq);
+        assert!((f_gg.tm_c - f_trast.tm_c).abs() < 1e-5);
+        assert!((r_gg.tm_c - r_trast.tm_c).abs() < 1e-5);
+
+        // 2. HBB-like CDS pairs tightly <= 2.5 C
+        let hbb_aa = parse_aa(
+            "MVHLTPEEKSAVTALWGKVNVDEVGGEALGRLLVVYPWTQRFFESFGDLSTPDAVMGNPKVKAHGKKVLGAFSDGLAHLDNLKGTFATLSELHCDKLHVDPENFRLLGNVLVCVLAHHFGKEFTPPVQAAYQKVVAGVANALAHKYH",
+        );
+        let hbb_opt = optimize_coding_dna(&DnaOptimizeInput {
+            protein_residues: &hbb_aa,
+            original_cds_dna: None,
+            wt_protein_residues: None,
+            config: DnaOptimizeConfig {
+                host: DnaCodonHost::Hek293,
+                ..DnaOptimizeConfig::default()
+            },
+        })
+        .expect("hbb opt");
+        let hbb_f = hbb_opt.forward_primer.as_ref().expect("hbb fwd");
+        let hbb_r = hbb_opt.reverse_primer.as_ref().expect("hbb rev");
+        assert!(
+            (hbb_f.tm_c - hbb_r.tm_c).abs() <= 2.51,
+            "HBB primer Tm mismatch too wide: fwd={:.1} C, rev={:.1} C",
+            hbb_f.tm_c,
+            hbb_r.tm_c
+        );
+    }
+
+    #[test]
+    fn test_rw5b_joint_primer_dimer_avoidance_and_edge_cases() {
+        // 1. Pure non-palindromic 3' cross-dimer avoidance: 20-bp forward ends in `CGAACT`
+        //    while 20-bp reverse ends in `AGTTCG` (= revcomp of `CGAACT`).
+        let cross_dimer_cds = concat!(
+            "ATGCAGATCTTCGCCGAACT",
+            "ATCGTACGATCA",
+            "CTGACCGGCAAGACCATCACCCTGGAAGTGGAGCCGAGCGATACCATCGAAAACGTGAAG",
+            "TAGCTAGCTAGC",
+            "CGAACTTCGAAGATCCATGA"
+        );
+        let (f_dim, r_dim) =
+            design_cloning_primers(cross_dimer_cds, PrimerOverhangPreset::None, None, None)
+                .expect("cross-dimer trap");
+        let f_dim = f_dim.expect("fwd");
+        let r_dim = r_dim.expect("rev");
+        assert!(
+            !(f_dim.annealing_seq.ends_with("CGAACT") && r_dim.annealing_seq.ends_with("AGTTCG")),
+            "Joint primer selector must avoid 6-bp 3'-to-3' cross-dimer pair (got fwd={}, rev={})",
+            f_dim.annealing_seq,
+            r_dim.annealing_seq
+        );
+        assert!((f_dim.tm_c - r_dim.tm_c).abs() <= 2.51);
+
+        // 2. 3' self-dimer avoidance: 20-bp palindromic `CGTACG` 3' tail avoided
+        let self_dimer_cds = concat!(
+            "ATGCAGATCTTCGTCGTACG",
+            "ATCATCGTACGA",
+            "CTGACCGGCAAGACCATCACCCTGGAAGTGGAGCCGAGCGATACCATCGAAAACGTGAAG",
+            "CGTACGTCGAAGATCCATGA"
+        );
+        let (f_sdim, r_sdim) =
+            design_cloning_primers(self_dimer_cds, PrimerOverhangPreset::None, None, None)
+                .expect("self-dimer trap");
+        let f_sdim = f_sdim.expect("fwd");
+        let r_sdim = r_sdim.expect("rev");
+        assert!(
+            !f_sdim.annealing_seq.ends_with("CGTACG") && !r_sdim.annealing_seq.ends_with("CGTACG"),
+            "Joint primer selector must avoid 6-bp 3' self-dimer ends (got fwd={}, rev={})",
+            f_sdim.annealing_seq,
+            r_sdim.annealing_seq
+        );
+        assert!((f_sdim.tm_c - r_sdim.tm_c).abs() <= 2.51);
+
+        // 3. Edge lengths (0, 17, 18, 24, 32, 33 bp), single-end N fallback, and extreme GC skew
+        let sample = "ATGGAGACAGACACACTCCTGTTATGGGTACTGCTGCTCTGGGTTCCAGGTTCCACTGGT";
+        for short_len in [0usize, 17] {
+            assert_eq!(
+                design_cloning_primers(
+                    &sample[..short_len],
+                    PrimerOverhangPreset::None,
+                    None,
+                    None
+                )
+                .expect("short"),
+                (None, None)
+            );
+        }
+        for edge_len in [18usize, 24, 32, 33] {
+            let (fe, re) =
+                design_cloning_primers(&sample[..edge_len], PrimerOverhangPreset::None, None, None)
+                    .expect("edge");
+            let fe = fe.expect("edge fwd");
+            let re = re.expect("edge rev");
+            assert!(usize::from(fe.annealing_length_bp) <= edge_len.min(MAX_PRIMER_LEN));
+            assert!(usize::from(re.annealing_length_bp) <= edge_len.min(MAX_PRIMER_LEN));
+        }
+
+        let bad_3prime = format!("{}NNNNNNNNNNNNNNNNNNNN", &sample[..40]);
+        let (f_only, r_none) =
+            design_cloning_primers(&bad_3prime, PrimerOverhangPreset::None, None, None)
+                .expect("single-end fallback");
+        assert!(f_only.is_some());
+        assert!(r_none.is_none());
+
+        // Non-palindromic 100% AT 5' vs 100% GC 3' falls back cleanly to Tier 1 minimizing |dTm|
+        let extreme_cds = format!("{}{}", "AATAAT".repeat(8), "CCGCCG".repeat(8));
+        let (f_ext, r_ext) =
+            design_cloning_primers(&extreme_cds, PrimerOverhangPreset::None, None, None)
+                .expect("extreme fallback");
+        assert_eq!(
+            usize::from(f_ext.expect("ext fwd").annealing_length_bp),
+            MAX_PRIMER_LEN
+        );
+        assert_eq!(
+            usize::from(r_ext.expect("ext rev").annealing_length_bp),
+            MIN_PRIMER_LEN
         );
     }
 }

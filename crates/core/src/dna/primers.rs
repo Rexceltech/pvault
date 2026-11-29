@@ -19,12 +19,20 @@ use std::borrow::Cow;
 
 /// Minimum annealing primer length (`18 bp`).
 pub const MIN_PRIMER_LEN: usize = 18;
-/// Maximum annealing primer length (`30 bp`).
-pub const MAX_PRIMER_LEN: usize = 30;
+/// Maximum annealing primer length (`32 bp`).
+pub const MAX_PRIMER_LEN: usize = 32;
 /// Maximum permitted user-supplied custom Gibson overhang length (`60 bp`).
 pub const MAX_CUSTOM_OVERHANG_LEN: usize = 60;
 /// Target PCR annealing melting temperature (`60.0 °C`).
 pub const TARGET_PRIMER_TM_C: f64 = 60.0;
+/// Preferred maximum `|Tm_fwd - Tm_rev|` mismatch (`2.5 °C`) for joint primer pairing.
+pub const MAX_PRIMER_TM_DIFF_C: f64 = 2.5;
+/// Maximum candidate annealing lengths enumerated per primer end (`32 - 18 + 1 = 15`).
+const MAX_PRIMER_CANDIDATES: usize = MAX_PRIMER_LEN - MIN_PRIMER_LEN + 1;
+/// Minimum 3'-anchored contiguous complementary stem (`bp`) penalized for dimer/hairpin formation.
+const MIN_DIMER_PENALTY_STEM_BP: usize = 4;
+/// Minimum physically feasible ssDNA intramolecular hairpin loop length (`3 nt`).
+const MIN_HAIRPIN_LOOP_NT: usize = 3;
 /// Standard PCR monovalent cation molarity (`50 mM = 0.050 M` K+/Na+).
 pub const DEFAULT_NA_MOLAR: f64 = 0.050;
 /// Standard PCR free divalent magnesium molarity (`1.5 mM = 0.0015 M` free Mg2+).
@@ -213,7 +221,7 @@ impl Default for PcrBufferConditions {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CloningPrimerDto {
     pub direction: PrimerDirection,
-    /// Template-annealing 3' core (`18..=30 bp`, uppercase `A/C/G/T`).
+    /// Template-annealing 3' core (`18..=32 bp`, uppercase `A/C/G/T`).
     pub annealing_seq: String,
     /// Optional 5' Golden Gate or custom Gibson overhang (`""` when none).
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -560,62 +568,302 @@ fn resolve_overhangs(
     }
 }
 
+/// Stack-allocated annealing-core candidate (`18..=32 bp`) with precomputed `Owczarzy` (2008) `Tm`,
+/// GC%, single-primer quality penalty, and 2-bit TCAG base codes for zero-allocation complementarity
+/// screening (`INV-W1A-PRIMER-JOINT-4`).
+#[derive(Copy, Clone, Debug)]
+struct PrimerCandidate {
+    len: usize,
+    tm_c: f64,
+    gc_pct: f32,
+    single_penalty: f64,
+    codes: [u8; MAX_PRIMER_LEN],
+}
+
+impl PrimerCandidate {
+    const EMPTY: Self = Self {
+        len: 0,
+        tm_c: 0.0,
+        gc_pct: 0.0,
+        single_penalty: 0.0,
+        codes: [0xFF; MAX_PRIMER_LEN],
+    };
+
+    #[inline]
+    fn code_slice(&self) -> &[u8] {
+        &self.codes[..self.len]
+    }
+}
+
+/// Fixed-capacity stack list of valid annealing-core candidates for one primer end (`<= 15`).
+struct PrimerCandidateList {
+    items: [PrimerCandidate; MAX_PRIMER_CANDIDATES],
+    len: usize,
+}
+
+impl PrimerCandidateList {
+    const fn new() -> Self {
+        Self {
+            items: [PrimerCandidate::EMPTY; MAX_PRIMER_CANDIDATES],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, cand: PrimerCandidate) {
+        if self.len < MAX_PRIMER_CANDIDATES {
+            self.items[self.len] = cand;
+            self.len += 1;
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[PrimerCandidate] {
+        &self.items[..self.len]
+    }
+}
+
+/// Ranked joint `(fwd, rev)` candidate pair under tiered `|Tm_fwd - Tm_rev| <= 2.5 °C` preference.
+#[derive(Copy, Clone, Debug)]
+struct JointPrimerSelection {
+    within_tm_band: bool,
+    pair_score: f64,
+    tm_diff: f64,
+    fwd_idx: usize,
+    rev_idx: usize,
+}
+
+/// Computes the longest contiguous Watson-Crick complementary stem anchored at the 3' end of
+/// `primer_a` aligned antiparallel against `primer_b`, along with whether a `>= 4 bp` stem also
+/// pairs `primer_b`'s 3'-terminal base (extendable 3'-to-3' primer-dimer).
+fn max_3prime_duplex_stem(primer_a: &[u8], primer_b: &[u8]) -> (usize, bool) {
+    let la = primer_a.len();
+    let lb = primer_b.len();
+    let mut best_stem = 0usize;
+    let mut best_both_3p = false;
+    for j in 0..lb {
+        let max_k = la.min(lb - j);
+        let mut k = 0usize;
+        while k < max_k && primer_a[la - 1 - k] == complement_base_code(primer_b[j + k]) {
+            k += 1;
+        }
+        let both_3p = k >= MIN_DIMER_PENALTY_STEM_BP && j + k == lb;
+        if k > best_stem || (k == best_stem && both_3p) {
+            best_stem = k;
+            best_both_3p = both_3p;
+        }
+    }
+    (best_stem, best_both_3p)
+}
+
+/// Computes the longest intramolecular 3'-anchored hairpin stem (`loop >= 3 nt`) within `primer`.
+fn max_3prime_hairpin_stem(primer: &[u8]) -> usize {
+    let len = primer.len();
+    let mut best_stem = 0usize;
+    for i in 0..len {
+        let mut k = 0usize;
+        // Left base `i + k` and right base `len - 1 - k` must leave >= MIN_HAIRPIN_LOOP_NT bases
+        // strictly between them: `(len - 1 - k) - (i + k) - 1 >= 3` <=> `i + 2*k + 4 < len`.
+        while i + 2 * k + MIN_HAIRPIN_LOOP_NT + 1 < len
+            && primer[len - 1 - k] == complement_base_code(primer[i + k])
+        {
+            k += 1;
+        }
+        if k > best_stem {
+            best_stem = k;
+        }
+    }
+    best_stem
+}
+
+#[inline]
 #[expect(
     clippy::cast_precision_loss,
-    reason = "Primer length (18..=30 bp) converts losslessly to f32"
+    reason = "Complementarity stem lengths (4..=32 bp) convert losslessly to f64"
 )]
+fn stem_dimer_penalty(stem_bp: usize, both_3p_paired: bool) -> f64 {
+    if stem_bp < MIN_DIMER_PENALTY_STEM_BP {
+        return 0.0;
+    }
+    let excess = (stem_bp - MIN_DIMER_PENALTY_STEM_BP) as f64;
+    0.8 + 1.5 * excess + if both_3p_paired { 0.5 } else { 0.0 }
+}
+
+#[inline]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Hairpin stem lengths (4..=14 bp) convert losslessly to f64"
+)]
+fn hairpin_3prime_penalty(stem_bp: usize) -> f64 {
+    if stem_bp < MIN_DIMER_PENALTY_STEM_BP {
+        return 0.0;
+    }
+    0.6 * ((stem_bp - (MIN_DIMER_PENALTY_STEM_BP - 1)) as f64)
+}
+
+/// Symmetric 3'-anchored cross-dimer penalty between candidate forward and reverse annealing cores.
+#[inline]
+fn cross_dimer_3prime_penalty(fwd: &PrimerCandidate, rev: &PrimerCandidate) -> f64 {
+    let (f_stem, f_both) = max_3prime_duplex_stem(fwd.code_slice(), rev.code_slice());
+    let (r_stem, r_both) = max_3prime_duplex_stem(rev.code_slice(), fwd.code_slice());
+    let max_stem = f_stem.max(r_stem);
+    let both_3p = (f_stem == max_stem && f_both) || (r_stem == max_stem && r_both);
+    stem_dimer_penalty(max_stem, both_3p)
+}
+
+/// Computes single-primer quality adjustments (3' GC clamp, 40–60% GC band, 3' self-dimer, and
+/// 3' intramolecular hairpin) strictly on the annealing core.
+fn single_primer_quality_penalty(codes: &[u8], gc_pct: f32) -> f64 {
+    let len = codes.len();
+    let mut pen = 0.0f64;
+    // G(3) and C(1) both have bit 0 set (`code & 1 == 1`).
+    let last_gc = (codes[len - 1] & 1) == 1;
+    let last4_gc = codes[len - 4..].iter().filter(|&&c| (c & 1) == 1).count();
+    if last_gc && last4_gc <= 3 {
+        pen -= 0.35;
+    } else if last4_gc == 4 {
+        pen += 0.75;
+    }
+    if !(40.0..=60.0).contains(&gc_pct) {
+        pen += 0.25;
+    }
+    let (self_stem, self_both_3p) = max_3prime_duplex_stem(codes, codes);
+    pen += stem_dimer_penalty(self_stem, self_both_3p);
+    let hairpin_stem = max_3prime_hairpin_stem(codes);
+    pen += hairpin_3prime_penalty(hairpin_stem);
+    pen
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Primer length and GC count (0..=32 bp) convert losslessly to f32"
+)]
+fn enumerate_primer_candidates(template_5_to_3: &[u8]) -> PrimerCandidateList {
+    let mut list = PrimerCandidateList::new();
+    if template_5_to_3.len() < MIN_PRIMER_LEN {
+        return list;
+    }
+    let max_len = template_5_to_3.len().min(MAX_PRIMER_LEN);
+    let mut codes = [0xFFu8; MAX_PRIMER_LEN];
+    let mut gc_count = 0usize;
+    for (idx, &b) in template_5_to_3[..max_len].iter().enumerate() {
+        let Some(code) = encode_base(b) else {
+            break;
+        };
+        codes[idx] = code;
+        let len = idx + 1;
+        gc_count += usize::from((code & 1) == 1);
+        if len >= MIN_PRIMER_LEN {
+            let Some(tm_c) =
+                owczarzy_2008_tm_c(&template_5_to_3[..len], PcrBufferConditions::DEFAULT_PCR)
+            else {
+                continue;
+            };
+            let gc_pct = (gc_count as f32) * 100.0 / (len as f32);
+            let single_penalty = single_primer_quality_penalty(&codes[..len], gc_pct);
+            list.push(PrimerCandidate {
+                len,
+                tm_c,
+                gc_pct,
+                single_penalty,
+                codes,
+            });
+        }
+    }
+    list
+}
+
+/// Deterministic strict preference comparator for joint `(fwd, rev)` selections.
+fn is_better_joint_selection(
+    cand: JointPrimerSelection,
+    best: JointPrimerSelection,
+    fwd_cands: &[PrimerCandidate],
+    rev_cands: &[PrimerCandidate],
+) -> bool {
+    if cand.within_tm_band != best.within_tm_band {
+        return cand.within_tm_band;
+    }
+    if (cand.pair_score - best.pair_score).abs() > 1e-9 {
+        return cand.pair_score < best.pair_score;
+    }
+    let cand_key = (
+        cand.tm_diff.to_bits(),
+        fwd_cands[cand.fwd_idx].len + rev_cands[cand.rev_idx].len,
+        fwd_cands[cand.fwd_idx].len,
+        rev_cands[cand.rev_idx].len,
+    );
+    let best_key = (
+        best.tm_diff.to_bits(),
+        fwd_cands[best.fwd_idx].len + rev_cands[best.rev_idx].len,
+        fwd_cands[best.fwd_idx].len,
+        rev_cands[best.rev_idx].len,
+    );
+    cand_key < best_key
+}
+
+/// Selects the optimal joint `(fwd, rev)` annealing pair enforcing `|Tm_fwd - Tm_rev| <= 2.5 °C`
+/// whenever any feasible pair exists in `18..=32 bp` (`INV-W1A-PRIMER-JOINT-4`).
+fn select_joint_primer_pair(
+    fwd_cands: &PrimerCandidateList,
+    rev_cands: &PrimerCandidateList,
+) -> Option<(PrimerCandidate, PrimerCandidate)> {
+    let fwds = fwd_cands.as_slice();
+    let revs = rev_cands.as_slice();
+    let mut best: Option<JointPrimerSelection> = None;
+    for (fi, f) in fwds.iter().enumerate() {
+        for (ri, r) in revs.iter().enumerate() {
+            let tm_diff = (f.tm_c - r.tm_c).abs();
+            let mean_tm = f64::midpoint(f.tm_c, r.tm_c);
+            let within_tm_band = tm_diff <= MAX_PRIMER_TM_DIFF_C;
+            let cross_pen = cross_dimer_3prime_penalty(f, r);
+            let diff_weight = if within_tm_band { 1.0 } else { 2.0 };
+            let pair_score = diff_weight * tm_diff
+                + (mean_tm - TARGET_PRIMER_TM_C).abs()
+                + f.single_penalty
+                + r.single_penalty
+                + cross_pen;
+            let cand = JointPrimerSelection {
+                within_tm_band,
+                pair_score,
+                tm_diff,
+                fwd_idx: fi,
+                rev_idx: ri,
+            };
+            if best.is_none_or(|b| is_better_joint_selection(cand, b, fwds, revs)) {
+                best = Some(cand);
+            }
+        }
+    }
+    let chosen = best?;
+    Some((fwds[chosen.fwd_idx], revs[chosen.rev_idx]))
+}
+
+/// Single-end fallback used only when the opposite end has zero valid ACGT candidates.
+fn select_single_primer_fallback(cands: &PrimerCandidateList) -> Option<PrimerCandidate> {
+    let mut best: Option<(f64, PrimerCandidate)> = None;
+    for &c in cands.as_slice() {
+        let score = (c.tm_c - TARGET_PRIMER_TM_C).abs() + c.single_penalty;
+        if best.is_none_or(|(best_score, _)| score < best_score - 1e-9) {
+            best = Some((score, c));
+        }
+    }
+    best.map(|(_, c)| c)
+}
+
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "Validated Tm and GC% are finite bounded scalars"
+    reason = "Validated Owczarzy Tm and GC% are finite bounded scalars fitting cleanly in f32"
 )]
-fn select_best_annealing_primer(
+fn build_primer_dto(
     template_5_to_3: &[u8],
+    cand: PrimerCandidate,
     direction: PrimerDirection,
     overhang: String,
 ) -> Option<CloningPrimerDto> {
-    if template_5_to_3.len() < MIN_PRIMER_LEN {
-        return None;
-    }
-    let max_len = template_5_to_3.len().min(MAX_PRIMER_LEN);
-    let mut best: Option<(f64, usize, f64, f32)> = None;
-
-    for len in MIN_PRIMER_LEN..=max_len {
-        let cand = &template_5_to_3[..len];
-        let Some(tm) = owczarzy_2008_tm_c(cand, PcrBufferConditions::DEFAULT_PCR) else {
-            continue;
-        };
-        let gc_count = cand
-            .iter()
-            .filter(|&&b| matches!(b.to_ascii_uppercase(), b'G' | b'C'))
-            .count();
-        let gc_pct = (gc_count as f32) * 100.0 / (len as f32);
-
-        // Penalty = |Tm - 60 C| with gentle 3' GC-clamp preference and penalty against >= 4 GC run at 3'.
-        let mut score = (tm - TARGET_PRIMER_TM_C).abs();
-        let last_gc = matches!(cand[len - 1].to_ascii_uppercase(), b'G' | b'C');
-        let last4_gc = cand[len - 4..]
-            .iter()
-            .filter(|&&b| matches!(b.to_ascii_uppercase(), b'G' | b'C'))
-            .count();
-        if last_gc && last4_gc <= 3 {
-            score -= 0.35;
-        } else if last4_gc == 4 {
-            score += 0.75;
-        }
-        if !(40.0..=60.0).contains(&gc_pct) {
-            score += 0.25;
-        }
-        if best.is_none_or(|(best_score, _, _, _)| score < best_score - 1e-9) {
-            best = Some((score, len, tm, gc_pct));
-        }
-    }
-
-    let (_, best_len, best_tm, best_gc) = best?;
-    let annealing_seq = String::from_utf8(template_5_to_3[..best_len].to_vec()).ok()?;
+    let annealing_seq = String::from_utf8(template_5_to_3[..cand.len].to_vec()).ok()?;
     let full_seq = format!("{overhang}{annealing_seq}");
     let length_bp = u16::try_from(full_seq.len()).unwrap_or(u16::MAX);
-    let annealing_length_bp = u16::try_from(best_len).unwrap_or(u16::MAX);
-
+    let annealing_length_bp = u16::try_from(cand.len).unwrap_or(u16::MAX);
     Some(CloningPrimerDto {
         direction,
         annealing_seq,
@@ -623,8 +871,8 @@ fn select_best_annealing_primer(
         full_seq,
         length_bp,
         annealing_length_bp,
-        tm_c: (best_tm * 10.0).round() as f32 / 10.0,
-        gc_pct: (best_gc * 10.0).round() / 10.0,
+        tm_c: (cand.tm_c * 10.0).round() as f32 / 10.0,
+        gc_pct: (cand.gc_pct * 10.0).round() / 10.0,
     })
 }
 
@@ -645,9 +893,10 @@ fn normalize_template_dna_upper(raw: &[u8]) -> Cow<'_, [u8]> {
     }
 }
 
-/// Designs deterministic forward & reverse PCR cloning primers (`18..=30 bp`, `Tm ~ 60 °C`) for
-/// `dna` (`A/C/G/T`, case-insensitive, RNA `U` normalized to `T`) with optional Golden Gate or
-/// custom Gibson 5' overhangs.
+/// Designs deterministic jointly-paired forward & reverse PCR cloning primers (`18..=32 bp`,
+/// `|Tm_fwd - Tm_rev| <= 2.5 °C` whenever feasible, midpoint `Tm ~ 60 °C`) for `dna`
+/// (`A/C/G/T`, case-insensitive, RNA `U` normalized to `T`) with optional Golden Gate or custom
+/// Gibson 5' overhangs (`INV-W1A-PRIMER-JOINT-4`).
 ///
 /// Returns `(None, None)` cleanly when `dna.len() < 18` (`MIN_PRIMER_LEN`).
 ///
@@ -671,9 +920,20 @@ pub fn design_cloning_primers(
     if bytes.len() < MIN_PRIMER_LEN {
         return Ok((None, None));
     }
-    let fwd = select_best_annealing_primer(bytes, PrimerDirection::Forward, fwd_oh);
     let tail_start = bytes.len().saturating_sub(MAX_PRIMER_LEN);
     let rev_template = reverse_complement_bytes(&bytes[tail_start..]);
-    let rev = select_best_annealing_primer(&rev_template, PrimerDirection::Reverse, rev_oh);
+    let fwd_cands = enumerate_primer_candidates(bytes);
+    let rev_cands = enumerate_primer_candidates(&rev_template);
+
+    if let Some((fwd_cand, rev_cand)) = select_joint_primer_pair(&fwd_cands, &rev_cands) {
+        let fwd = build_primer_dto(bytes, fwd_cand, PrimerDirection::Forward, fwd_oh);
+        let rev = build_primer_dto(&rev_template, rev_cand, PrimerDirection::Reverse, rev_oh);
+        return Ok((fwd, rev));
+    }
+
+    let fwd = select_single_primer_fallback(&fwd_cands)
+        .and_then(|c| build_primer_dto(bytes, c, PrimerDirection::Forward, fwd_oh));
+    let rev = select_single_primer_fallback(&rev_cands)
+        .and_then(|c| build_primer_dto(&rev_template, c, PrimerDirection::Reverse, rev_oh));
     Ok((fwd, rev))
 }
