@@ -22,11 +22,11 @@ use pvault_core::packed::{
 };
 use pvault_core::prosite::{PrositePattern, scan_sequence_motifs};
 use pvault_core::search::{
-    AlignerScratch, CompositionBiasMode, PssmAlignmentOptions, QueryKmerScorer, QueryPssmProfile,
-    ScoringMode, SeqAlignmentOptions, align_joint_1d_3di_into_scratch,
-    align_pssm_to_centroid_with_score_floor, align_query_to_centroid,
-    align_query_to_centroid_with_seq_options, align_query_to_centroid_with_threshold,
-    score_joint_1d_3di_into_scratch,
+    AlignerScratch, CompositionBiasMode, Pssm3MerDiagonalPrefilter, PssmAlignmentOptions,
+    QueryKmerScorer, QueryPssmProfile, ScoringMode, SeqAlignmentOptions,
+    align_joint_1d_3di_into_scratch, align_pssm_to_centroid_with_score_floor,
+    align_query_to_centroid, align_query_to_centroid_with_seq_options,
+    align_query_to_centroid_with_threshold, score_joint_1d_3di_into_scratch,
 };
 use pvault_core::simd::{
     NEG_INF_I32, PrecomputedSimdRowI16, SimdVecI32, StripedProfileI32,
@@ -285,6 +285,19 @@ fn bench_search_and_alignment(c: &mut Criterion) {
                 }
             }
             black_box(hits)
+        });
+    });
+
+    group.bench_function("pssm_3mer_prefilter_1024_centroids", |b| {
+        let fix = core_fixtures();
+        let pssm = QueryPssmProfile::from_query_blosum62_prior(&fix.homolog_query);
+        let prefilter = Pssm3MerDiagonalPrefilter::build(&pssm);
+        b.iter(|| {
+            let mut sum = 0u64;
+            for (packed, len) in &fix.packed_corpus {
+                sum += u64::from(prefilter.score_packed_5bit(black_box(packed), *len));
+            }
+            black_box(sum)
         });
     });
 

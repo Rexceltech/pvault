@@ -3,17 +3,18 @@
 use super::dp_refine::{NarrowedClusterScan, classify_cluster_scan_scope};
 use super::{
     HomologSearchContext, MAX_PASS1_PROFILE_POOL, MAX_PASS1_PROFILE_SEEDS,
-    MAX_PASS2_COHORT_BUCKETS, MAX_PASS2_COHORT_SIZE, MAX_PASS2_KMER_SCORERS,
-    MAX_PASS2_STAGE1_CANDIDATES, MAX_PASS2_SYNCMER_SEEDS, PackedClusterVote,
-    SHORTLIST_CAP_SINGLE_PASS, SPARSE_PASS1_HIT_THRESHOLD, SeedCentroidEntry,
-    Stage0ClusterCandidate, TransitiveClusterHit, select_strided_indices,
+    MAX_PASS2_COHORT_BUCKETS, MAX_PASS2_COHORT_SIZE, MAX_PASS2_STAGE1_CANDIDATES,
+    MAX_PASS2_SYNCMER_SEEDS, PackedClusterVote, SHORTLIST_CAP_SINGLE_PASS,
+    SPARSE_PASS1_HIT_THRESHOLD, SeedCentroidEntry, Stage0ClusterCandidate, TransitiveClusterHit,
+    select_strided_indices,
 };
 use pvault_core::packed::{packed_5bit_byte_len, unpack_residues_5bit_into};
 use pvault_core::search::{
-    MultiQueryKmerScorer, PrefilterScore, PssmSyncmerExpansionConfig, QueryKmerScorer,
+    PrefilterScore, Pssm3MerDiagonalPrefilter, PssmSyncmerExpansionConfig, QueryKmerScorer,
     QueryPssmProfile, SyncmerBucketId, expand_pssm_open_syncmers, extract_open_syncmers_residues,
     homolog_centroid_len_bounds,
 };
+use pvault_core::simd::prefetch_read_l1;
 use pvault_core::types::{ClusterId, RawClusterMeta};
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::syncmer_index::{
@@ -73,6 +74,27 @@ impl ProfilePassTier {
     const fn is_pass3_dense(self) -> bool {
         matches!(self, Self::Pass3FrontierDense)
     }
+
+    /// Returns adaptive A1 consensus-anchored + query-anchored PSSM Open Syncmer expansion
+    /// budgets: tight on dense/standard families to preserve Stage-0 latency, widened strictly on
+    /// sparse twilight tiers (`Pass2Sparse`, `Pass3FrontierSparse`).
+    #[inline]
+    pub(super) const fn pssm_syncmer_expansion_config(self) -> PssmSyncmerExpansionConfig {
+        match self {
+            Self::Pass2Sparse | Self::Pass3FrontierSparse => PssmSyncmerExpansionConfig {
+                min_alt_log_odds: 1,
+                max_mutations_per_window: 6,
+                max_total_buckets: 512,
+            },
+            Self::Pass2Standard | Self::Pass3FrontierStandard | Self::Pass3FrontierDense => {
+                PssmSyncmerExpansionConfig {
+                    min_alt_log_odds: 2,
+                    max_mutations_per_window: 3,
+                    max_total_buckets: 256,
+                }
+            }
+        }
+    }
 }
 
 pub(super) struct CollectedPass2Seeds {
@@ -108,9 +130,9 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
             self.query,
             &prior_pssm,
             PssmSyncmerExpansionConfig {
-                min_alt_log_odds: 2,
-                max_mutations_per_window: 2,
-                max_total_buckets: 256,
+                min_alt_log_odds: 1,
+                max_mutations_per_window: 4,
+                max_total_buckets: 512,
             },
             &mut expanded_buckets,
         );
@@ -253,34 +275,15 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
         )
     }
 
-    fn build_pass2_multi_kmer_scorer(
-        &self,
-        seed_centroids: &[SeedCentroidEntry],
-        extra_native_seeds: &super::dp_refine::ExtraNativeMemberSeeds,
-    ) -> MultiQueryKmerScorer {
-        let kmer_indices = select_strided_indices(seed_centroids.len(), MAX_PASS2_KMER_SCORERS);
-        let extra_slots = MAX_PASS2_KMER_SCORERS.saturating_sub(kmer_indices.len());
-        let extra_indices = select_strided_indices(extra_native_seeds.count(), extra_slots);
-        let mut scorers = Vec::with_capacity(1 + kmer_indices.len() + extra_indices.len());
-        scorers.push(QueryKmerScorer::new(self.query));
-        for idx in kmer_indices {
-            scorers.push(QueryKmerScorer::new(&seed_centroids[idx].residues));
-        }
-        for idx in extra_indices {
-            scorers.push(QueryKmerScorer::new(extra_native_seeds.slice(idx)));
-        }
-        MultiQueryKmerScorer::from_scorers(&scorers)
-    }
-
     #[inline]
     #[expect(
         clippy::cast_possible_truncation,
         reason = "64-bit centroid_data_offset maps into 64-bit slice"
     )]
-    fn score_pass2_candidate_packed(
+    pub(super) fn score_pass2_candidate_packed(
         &self,
         arena: &[u8],
-        multi_scorer: &MultiQueryKmerScorer,
+        pssm_prefilter: &Pssm3MerDiagonalPrefilter,
         meta: &RawClusterMeta,
         cand: (u32, u8, TwilightAcceptancePolicy),
     ) -> Option<u64> {
@@ -292,24 +295,29 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
         let off = meta.centroid_data_offset as usize;
         let aa_bytes = packed_5bit_byte_len(len as usize);
         let slice = arena.get(off..off + aa_bytes)?;
-        let pssm_min_pct_id = self.pass2_min_pct_id();
-        let (accepted, mut best_score) =
-            multi_scorer.evaluate_packed_centroid(slice, len, pssm_min_pct_id);
-        if accepted {
-            best_score.best_diagonal_hits = best_score.best_diagonal_hits.max(1);
-            best_score.exact_3mer_hits = best_score
-                .exact_3mer_hits
-                .saturating_add(u16::from(stage0_votes.min(4)));
-        } else if stage0_votes >= 2
-            || matches!(policy, TwilightAcceptancePolicy::PssmShortlistFloor)
-        {
-            best_score = PrefilterScore {
+        let best_score = if pssm_prefilter.is_empty() {
+            PrefilterScore {
                 best_diagonal_hits: 0,
-                exact_3mer_hits: u16::from(stage0_votes.min(4)).max(1),
-            };
+                exact_3mer_hits: u16::from(stage0_votes.min(16)).max(1),
+            }
         } else {
-            return None;
-        }
+            let diag_score = pssm_prefilter.score_packed_5bit(slice, len);
+            if diag_score > 0 {
+                PrefilterScore {
+                    best_diagonal_hits: diag_score,
+                    exact_3mer_hits: u16::from(stage0_votes.min(16)),
+                }
+            } else if stage0_votes >= 2
+                || matches!(policy, TwilightAcceptancePolicy::PssmShortlistFloor)
+            {
+                PrefilterScore {
+                    best_diagonal_hits: 0,
+                    exact_3mer_hits: u16::from(stage0_votes.min(16)).max(1),
+                }
+            } else {
+                return None;
+            }
+        };
         Some(best_score.pack_desc_u64(c_idx))
     }
 
@@ -358,11 +366,7 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
         expand_pssm_open_syncmers(
             self.query,
             pssm,
-            PssmSyncmerExpansionConfig {
-                min_alt_log_odds: 2,
-                max_mutations_per_window: 3,
-                max_total_buckets: 384,
-            },
+            shortlist_spec.tier.pssm_syncmer_expansion_config(),
             &mut expanded_buckets,
         );
 
@@ -420,6 +424,57 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
 
     #[expect(
         clippy::cast_possible_truncation,
+        reason = "64-bit centroid_data_offset maps into 64-bit host slice"
+    )]
+    fn rank_pass2_syncmer_candidates(
+        &self,
+        view: &pvault_storage::format::PinnedIndexView<'_>,
+        cand_votes: &[Stage0ClusterCandidate],
+        pssm_prefilter: &Pssm3MerDiagonalPrefilter,
+        policy: TwilightAcceptancePolicy,
+        shortlist_cap: usize,
+    ) -> Vec<usize> {
+        let arena = view.centroid_arena();
+        let merged_sel = cand_votes
+            .par_chunks(256)
+            .fold(
+                || pvault_core::sort::TopKU64Selector::with_capacity(shortlist_cap),
+                |mut sel, chunk| {
+                    for (idx, cand) in chunk.iter().enumerate() {
+                        if let Some(pf_cand) = chunk.get(idx + 2)
+                            && let Some(pf_cid) = ClusterId::new(pf_cand.cluster_id)
+                            && let Some(pf_meta) = view.cluster_meta(pf_cid)
+                            && let Some(pf_slice) =
+                                arena.get(pf_meta.centroid_data_offset as usize..)
+                        {
+                            prefetch_read_l1(pf_slice);
+                        }
+                        let raw_cid = cand.cluster_id;
+                        let votes = cand.votes;
+                        if let Some(cid) = ClusterId::new(raw_cid)
+                            && let Some(meta) = view.cluster_meta(cid)
+                            && let Some(key) = self.score_pass2_candidate_packed(
+                                arena,
+                                pssm_prefilter,
+                                &meta,
+                                (raw_cid, votes, policy),
+                            )
+                        {
+                            sel.push_raw_u64(key);
+                        }
+                    }
+                    sel
+                },
+            )
+            .reduce(
+                || pvault_core::sort::TopKU64Selector::with_capacity(shortlist_cap),
+                pvault_core::sort::TopKU64Selector::merge,
+            );
+        merged_sel.into_id_sorted_usize_vec()
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
         reason = "c_idx fits in u32 ClusterId"
     )]
     pub(super) fn build_pass2_shortlist(
@@ -442,11 +497,7 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
             return self.collect_small_vault_pass2_shortlist(&view, seen_clusters);
         }
 
-        let arena = view.centroid_arena();
-        let multi_scorer = self.build_pass2_multi_kmer_scorer(
-            shortlist_spec.seed_centroids,
-            shortlist_spec.extra_native_seeds,
-        );
+        let pssm_prefilter = Pssm3MerDiagonalPrefilter::build(shortlist_spec.pssm);
         let policy = if shortlist_spec.tier.is_sparse() {
             TwilightAcceptancePolicy::PssmShortlistFloor
         } else {
@@ -460,33 +511,16 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
                 seen_clusters,
                 shortlist_spec,
             );
-            let merged_sel = cand_votes
-                .into_par_iter()
-                .fold(
-                    || pvault_core::sort::TopKU64Selector::with_capacity(shortlist_cap),
-                    |mut sel, cand| {
-                        let raw_cid = cand.cluster_id;
-                        let votes = cand.votes;
-                        if let Some(cid) = ClusterId::new(raw_cid)
-                            && let Some(meta) = view.cluster_meta(cid)
-                            && let Some(key) = self.score_pass2_candidate_packed(
-                                arena,
-                                &multi_scorer,
-                                &meta,
-                                (raw_cid, votes, policy),
-                            )
-                        {
-                            sel.push_raw_u64(key);
-                        }
-                        sel
-                    },
-                )
-                .reduce(
-                    || pvault_core::sort::TopKU64Selector::with_capacity(shortlist_cap),
-                    pvault_core::sort::TopKU64Selector::merge,
-                );
-            return merged_sel.into_id_sorted_usize_vec();
+            return self.rank_pass2_syncmer_candidates(
+                &view,
+                &cand_votes,
+                &pssm_prefilter,
+                policy,
+                shortlist_cap,
+            );
         }
+
+        let arena = view.centroid_arena();
 
         let scan_clusters: Vec<usize> =
             match classify_cluster_scan_scope(&view, candidate_seqs, SYNCMER_SHORTLIST_GATE) {
@@ -513,7 +547,7 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
                         }
                         if let Some(key) = self.score_pass2_candidate_packed(
                             arena,
-                            &multi_scorer,
+                            &pssm_prefilter,
                             &meta,
                             (raw_cid, 0, TwilightAcceptancePolicy::StrictKmerPrefilter),
                         ) {

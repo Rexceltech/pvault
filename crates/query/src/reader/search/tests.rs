@@ -999,3 +999,141 @@ fn local_sw_search_stops_cleanly_at_multidomain_partial_homolog_boundaries() -> 
     }
     Ok(())
 }
+
+#[test]
+fn pass2_sparse_tier_syncmer_budgets_widen_strictly_on_sparse_tiers() {
+    use super::prefilter::ProfilePassTier;
+
+    let sparse_p2 = ProfilePassTier::Pass2Sparse.pssm_syncmer_expansion_config();
+    let sparse_p3 = ProfilePassTier::Pass3FrontierSparse.pssm_syncmer_expansion_config();
+    let std_p2 = ProfilePassTier::Pass2Standard.pssm_syncmer_expansion_config();
+    let dense_p3 = ProfilePassTier::Pass3FrontierDense.pssm_syncmer_expansion_config();
+    assert_eq!(sparse_p2, sparse_p3);
+    assert_eq!(std_p2, dense_p3);
+    assert!(sparse_p2.max_total_buckets > std_p2.max_total_buckets);
+    assert!(sparse_p2.max_mutations_per_window > std_p2.max_mutations_per_window);
+    assert!(sparse_p2.min_alt_log_odds < std_p2.min_alt_log_odds);
+}
+
+fn pack_test_centroid_meta(
+    arena: &mut Vec<u8>,
+    seq: &[pvault_core::types::Residue],
+) -> pvault_core::types::RawClusterMeta {
+    use pvault_core::packed::pack_residues_5bit;
+
+    let mut meta: pvault_core::types::RawClusterMeta = bytemuck::Zeroable::zeroed();
+    meta.centroid_data_offset = arena.len() as u64;
+    meta.centroid_len = u16::try_from(seq.len()).expect("len fits u16");
+    arena.extend_from_slice(&pack_residues_5bit(seq));
+    meta
+}
+
+#[test]
+fn pass2_pssm_3mer_stage1_ranking_and_fail_closed_bounds() -> anyhow::Result<()> {
+    use super::prefilter::TwilightAcceptancePolicy;
+    use super::{HomologSearchContext, HomologSearchParams};
+    use pvault_core::search::{Pssm3MerDiagonalPrefilter, QueryPssmProfile};
+    use pvault_core::types::{Residue, TopologyMode};
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::io::Cursor;
+
+    let query_str =
+        "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRQ";
+    let query: Vec<Residue> = query_str
+        .bytes()
+        .map(|b| Residue::from_ascii(b).expect("valid aa"))
+        .collect();
+    let mut homolog = query.clone();
+    for (i, r) in homolog.iter_mut().enumerate() {
+        if i % 4 == 1 {
+            *r = Residue::ALL[(r.as_usize() + 3) % 20];
+        }
+    }
+    let zero_hit_decoy = vec![Residue::C; query.len()];
+    let unrelated: Vec<Residue> =
+        b"WWWWCCCCPPPPHHHHYYYYFFFFDDDDNNNNGGGGAAAAKKKKRRRRSSSSSTTTTLLLLVVVVIIIIMMMMWWWWCC"
+            .iter()
+            .map(|&b| Residue::from_ascii(b).expect("valid aa"))
+            .collect();
+
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID Seed\n#=GF AC PF93001.1\nSEED/1-{} {query_str}\n//\n",
+        query_str.len()
+    );
+    let tmp = tempfile::tempdir()?;
+    let vault_path = tmp.path().join("stage1_pssm_rank.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&vault_path)?;
+    let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
+    let params = HomologSearchParams::default();
+    let ctx = HomologSearchContext::new(&reader, &query, &params);
+    let prefilter =
+        Pssm3MerDiagonalPrefilter::build(&QueryPssmProfile::from_query_blosum62_prior(&query));
+
+    let mut arena = Vec::new();
+    let hom_meta = pack_test_centroid_meta(&mut arena, &homolog);
+    let zero_meta = pack_test_centroid_meta(&mut arena, &zero_hit_decoy);
+    let unrel_meta = pack_test_centroid_meta(&mut arena, &unrelated);
+
+    let score = |pf: &Pssm3MerDiagonalPrefilter,
+                 meta: &pvault_core::types::RawClusterMeta,
+                 cand: (u32, u8, TwilightAcceptancePolicy)| {
+        ctx.score_pass2_candidate_packed(&arena, pf, meta, cand)
+    };
+
+    let hom_key = score(
+        &prefilter,
+        &hom_meta,
+        (1, 1, TwilightAcceptancePolicy::StrictKmerPrefilter),
+    )
+    .expect("homolog must pass Stage-1 PSSM 3-mer prefilter");
+    assert!(
+        score(
+            &prefilter,
+            &zero_meta,
+            (2, 1, TwilightAcceptancePolicy::StrictKmerPrefilter),
+        )
+        .is_none()
+    );
+    let zero_floor_key = score(
+        &prefilter,
+        &zero_meta,
+        (2, 1, TwilightAcceptancePolicy::PssmShortlistFloor),
+    )
+    .expect("sparse floor keeps Stage-0 candidate");
+    assert!(hom_key < zero_floor_key);
+    if let Some(unrel_key) = score(
+        &prefilter,
+        &unrel_meta,
+        (3, 1, TwilightAcceptancePolicy::PssmShortlistFloor),
+    ) {
+        assert!(hom_key < unrel_key);
+    }
+
+    let empty_prefilter =
+        Pssm3MerDiagonalPrefilter::build(&QueryPssmProfile::from_query_blosum62_prior(&query[..2]));
+    assert!(empty_prefilter.is_empty());
+    assert!(
+        score(
+            &empty_prefilter,
+            &hom_meta,
+            (1, 2, TwilightAcceptancePolicy::StrictKmerPrefilter),
+        )
+        .is_some()
+    );
+    let mut bad_meta = hom_meta;
+    bad_meta.centroid_data_offset = (arena.len() as u64) + 64;
+    assert!(
+        score(
+            &empty_prefilter,
+            &bad_meta,
+            (1, 2, TwilightAcceptancePolicy::StrictKmerPrefilter),
+        )
+        .is_none()
+    );
+    Ok(())
+}

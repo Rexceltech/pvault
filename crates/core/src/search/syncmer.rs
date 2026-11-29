@@ -580,87 +580,338 @@ impl Default for PssmSyncmerExpansionConfig {
     }
 }
 
+/// Minimum composition-biased 7-mer PSSM log-odds sum (`14` half-bits = `2.0` half-bits/residue)
+/// required to emit a consensus or neighborhood Open Syncmer (`INV-CF-PSSM-SYNCMER-EXPANSION-1`).
+const MIN_PSSM_7MER_BIASED_SCORE: i16 = 14;
+/// Minimum distinct `MurphyGroup` classes in an expanded 7-mer (suppresses homopolymers and 2-group repeats).
+const MIN_PSSM_7MER_DISTINCT_GROUPS: u8 = 3;
+/// Maximum count of any single `MurphyGroup` in an expanded 7-mer (permits hydrophobic core motifs while suppressing low-complexity runs).
+const MAX_PSSM_7MER_DOMINANT_GROUP: u8 = 5;
+
 #[derive(Copy, Clone, Debug, Default)]
 struct AltGroupMutation {
     pos: u8,
     grp: u8,
-    score: i8,
+    delta: i16,
+    score: i16,
 }
 
-fn compute_column_murphy_group_scores(
-    query: &[Residue],
-    pssm: &QueryPssmProfile,
-    min_alt_log_odds: i8,
-) -> Vec<[i8; MurphyGroup::COUNT]> {
-    let q_len = query.len();
-    let mut col_grp_scores = vec![[i8::MIN; MurphyGroup::COUNT]; q_len];
-    for (q_idx, grp_scores) in col_grp_scores.iter_mut().enumerate() {
-        let wt_res = query[q_idx].as_usize();
-        let blosum_row = &crate::blosum::BLOSUM62_SCORES[wt_res];
-        let row = pssm.row(q_idx);
-        for &res in &Residue::ALL[0..20] {
-            let r_idx = res.as_usize();
-            let g = MurphyGroup::from_residue(res) as usize;
-            let pssm_sc = row[r_idx];
-            let base_sc = blosum_row[r_idx];
-            let sc = if pssm_sc > base_sc {
-                let gain = pssm_sc.saturating_sub(base_sc);
-                pssm_sc
-                    .max(min_alt_log_odds)
-                    .saturating_add(gain.saturating_mul(2))
-            } else {
-                pssm_sc
-            };
-            if sc > grp_scores[g] {
-                grp_scores[g] = sc;
-            }
+#[inline]
+fn window_passes_group8_complexity(
+    grps: [u8; 7],
+    min_distinct_groups: u8,
+    max_dominant_group_count: u8,
+) -> bool {
+    let mut counts = [0u8; 8];
+    let mut mask = 0u8;
+    let mut max_cnt = 0u8;
+    for g in grps {
+        let idx = usize::from(g & 7);
+        counts[idx] += 1;
+        mask |= 1u8 << (g & 7);
+        if counts[idx] > max_cnt {
+            max_cnt = counts[idx];
         }
     }
-    col_grp_scores
+    let distinct = u8::try_from(mask.count_ones()).unwrap_or(8);
+    distinct >= min_distinct_groups && max_cnt <= max_dominant_group_count
+}
+
+fn compute_column_murphy_profile(
+    query: &[Residue],
+    pssm: &QueryPssmProfile,
+) -> (Vec<[i16; MurphyGroup::COUNT]>, Vec<Option<u8>>) {
+    let q_len = query.len();
+    let comp_bias = pssm.local_comp_bias();
+    let mut col_grp_scores = vec![[i16::MIN; MurphyGroup::COUNT]; q_len];
+    let mut consensus_grps = vec![None; q_len];
+
+    for q_idx in 0..q_len {
+        if query[q_idx] == Residue::X {
+            continue;
+        }
+        let row = pssm.row(q_idx);
+        let qb = i16::from(comp_bias.get(q_idx).copied().unwrap_or(0));
+        let grp_scores = &mut col_grp_scores[q_idx];
+        let mut raw_max = i8::MIN;
+        for &res in &Residue::ALL[0..20] {
+            let r_idx = res.as_usize();
+            let raw_sc = row[r_idx];
+            if raw_sc > raw_max {
+                raw_max = raw_sc;
+            }
+            let g = MurphyGroup::from_residue(res) as usize;
+            let biased_sc = i16::from(raw_sc) + qb;
+            if biased_sc > grp_scores[g] {
+                grp_scores[g] = biased_sc;
+            }
+        }
+        if raw_max <= 0 {
+            continue;
+        }
+        let wt_grp = MurphyGroup::from_residue(query[q_idx]) as usize;
+        let mut best_grp = wt_grp;
+        let mut best_sc = grp_scores[wt_grp];
+        for (g, &sc) in grp_scores.iter().enumerate() {
+            if sc > best_sc {
+                best_sc = sc;
+                best_grp = g;
+            }
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "best_grp < MurphyGroup::COUNT (8) fits in u8"
+        )]
+        {
+            consensus_grps[q_idx] = Some(best_grp as u8);
+        }
+    }
+    (col_grp_scores, consensus_grps)
 }
 
 fn collect_window_alt_mutations(
     base_grps: [u8; 7],
-    win_col_scores: &[[i8; MurphyGroup::COUNT]],
-    min_alt_log_odds: i8,
-) -> ([AltGroupMutation; 6], usize) {
-    let mut alt_muts = [AltGroupMutation::default(); 6];
+    win_col_scores: &[[i16; MurphyGroup::COUNT]],
+    min_alt_log_odds: i16,
+) -> ([AltGroupMutation; 10], usize) {
+    let mut alt_muts = [AltGroupMutation::default(); 10];
     let mut alt_len = 0usize;
-    for (pos, &wt_grp) in base_grps.iter().enumerate() {
+    for (pos, &base_grp) in base_grps.iter().enumerate() {
         let grp_scores = &win_col_scores[pos];
+        let base_sc = grp_scores[usize::from(base_grp)];
         for (alt_grp, &sc) in grp_scores.iter().enumerate() {
-            if alt_grp != usize::from(wt_grp) && sc >= min_alt_log_odds {
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "pos < 7 and alt_grp < 8 fit in u8"
-                )]
-                let cand = AltGroupMutation {
-                    pos: pos as u8,
-                    grp: alt_grp as u8,
-                    score: sc,
-                };
-                if alt_len < alt_muts.len() {
-                    alt_muts[alt_len] = cand;
-                    alt_len += 1;
-                } else if let Some((min_idx, min_item)) = alt_muts
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, item)| item.score)
-                    && cand.score > min_item.score
-                {
-                    alt_muts[min_idx] = cand;
-                }
+            if alt_grp == usize::from(base_grp) || sc < min_alt_log_odds {
+                continue;
+            }
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "pos < 7 and alt_grp < 8 fit in u8"
+            )]
+            let cand = AltGroupMutation {
+                pos: pos as u8,
+                grp: alt_grp as u8,
+                delta: sc - base_sc,
+                score: sc,
+            };
+            if alt_len < alt_muts.len() {
+                alt_muts[alt_len] = cand;
+                alt_len += 1;
+            } else if let Some((min_idx, min_item)) =
+                alt_muts.iter().enumerate().min_by_key(|(_, item)| {
+                    (
+                        item.delta,
+                        item.score,
+                        core::cmp::Reverse((item.pos, item.grp)),
+                    )
+                })
+                && (cand.delta, cand.score) > (min_item.delta, min_item.score)
+            {
+                alt_muts[min_idx] = cand;
             }
         }
     }
-    alt_muts[..alt_len].sort_unstable_by_key(|a| core::cmp::Reverse(a.score));
+    alt_muts[..alt_len].sort_unstable_by(|a, b| {
+        b.delta
+            .cmp(&a.delta)
+            .then_with(|| b.score.cmp(&a.score))
+            .then_with(|| a.pos.cmp(&b.pos))
+            .then_with(|| a.grp.cmp(&b.grp))
+    });
     (alt_muts, alt_len)
 }
 
-/// Expands `query`'s Open Syncmer buckets with high-log-odds 1-step and 2-step [`MurphyGroup`]
-/// neighborhood mutations derived from `pssm` (`INV-CF-PSSM-SYNCMER-EXPANSION-1`).
+#[inline]
+fn record_window_hit(
+    win_hits: &mut [(i16, SyncmerBucketId); 48],
+    win_hit_len: &mut usize,
+    score: i16,
+    bucket: SyncmerBucketId,
+) {
+    if *win_hit_len < win_hits.len() {
+        win_hits[*win_hit_len] = (score, bucket);
+        *win_hit_len += 1;
+    } else if let Some((min_idx, min_item)) = win_hits
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, item)| (item.0, core::cmp::Reverse(item.1)))
+        && (score, core::cmp::Reverse(bucket)) > (min_item.0, core::cmp::Reverse(min_item.1))
+    {
+        win_hits[min_idx] = (score, bucket);
+    }
+}
+
+struct PssmWindowAnchor<'a> {
+    base_grps: [u8; 7],
+    win_col_scores: &'a [[i16; MurphyGroup::COUNT]],
+    min_alt_log_odds: i16,
+    include_self: bool,
+}
+
+fn expand_pssm_window_anchor(
+    anchor: &PssmWindowAnchor<'_>,
+    win_hits: &mut [(i16, SyncmerBucketId); 48],
+    win_hit_len: &mut usize,
+) {
+    let mut base_bits21 = 0u32;
+    let mut base_score = 0i16;
+    for (pos, &g) in anchor.base_grps.iter().enumerate() {
+        base_bits21 = (base_bits21 << 3) | u32::from(g);
+        base_score = base_score.saturating_add(anchor.win_col_scores[pos][usize::from(g)]);
+    }
+
+    if anchor.include_self
+        && base_score >= MIN_PSSM_7MER_BIASED_SCORE
+        && window_passes_group8_complexity(
+            anchor.base_grps,
+            MIN_PSSM_7MER_DISTINCT_GROUPS,
+            MAX_PSSM_7MER_DOMINANT_GROUP,
+        )
+        && let (Some(bucket), _, _) = classify_open_syncmer7(base_bits21)
+    {
+        record_window_hit(win_hits, win_hit_len, base_score, bucket);
+    }
+
+    let (alt_muts, alt_len) = collect_window_alt_mutations(
+        anchor.base_grps,
+        anchor.win_col_scores,
+        anchor.min_alt_log_odds,
+    );
+    if alt_len == 0 {
+        return;
+    }
+
+    // 1-step MurphyGroup substitutions
+    for m1 in &alt_muts[..alt_len] {
+        let sc1 = base_score.saturating_add(m1.delta);
+        if sc1 < MIN_PSSM_7MER_BIASED_SCORE {
+            continue;
+        }
+        let mut grps1 = anchor.base_grps;
+        grps1[usize::from(m1.pos)] = m1.grp;
+        if !window_passes_group8_complexity(
+            grps1,
+            MIN_PSSM_7MER_DISTINCT_GROUPS,
+            MAX_PSSM_7MER_DOMINANT_GROUP,
+        ) {
+            continue;
+        }
+        let shift1 = u32::from(6 - m1.pos) * 3;
+        let bits1 = (base_bits21 & !(0b111 << shift1)) | (u32::from(m1.grp) << shift1);
+        if let (Some(bucket), _, _) = classify_open_syncmer7(bits1) {
+            record_window_hit(win_hits, win_hit_len, sc1, bucket);
+        }
+    }
+
+    // 2-step MurphyGroup substitutions at distinct positions inside the 7-mer window
+    for i in 0..alt_len {
+        let m1 = alt_muts[i];
+        let sc1 = base_score.saturating_add(m1.delta);
+        let shift1 = u32::from(6 - m1.pos) * 3;
+        for m2 in &alt_muts[(i + 1)..alt_len] {
+            if m1.pos == m2.pos {
+                continue;
+            }
+            let sc2 = sc1.saturating_add(m2.delta);
+            if sc2 < MIN_PSSM_7MER_BIASED_SCORE {
+                continue;
+            }
+            let mut grps2 = anchor.base_grps;
+            grps2[usize::from(m1.pos)] = m1.grp;
+            grps2[usize::from(m2.pos)] = m2.grp;
+            if !window_passes_group8_complexity(
+                grps2,
+                MIN_PSSM_7MER_DISTINCT_GROUPS,
+                MAX_PSSM_7MER_DOMINANT_GROUP,
+            ) {
+                continue;
+            }
+            let shift2 = u32::from(6 - m2.pos) * 3;
+            let bits2 = (base_bits21 & !((0b111 << shift1) | (0b111 << shift2)))
+                | (u32::from(m1.grp) << shift1)
+                | (u32::from(m2.grp) << shift2);
+            if let (Some(bucket), _, _) = classify_open_syncmer7(bits2) {
+                record_window_hit(win_hits, win_hit_len, sc2, bucket);
+            }
+        }
+    }
+}
+
+struct PssmWindowInputs<'a> {
+    win_q: &'a [Residue],
+    win_cons: &'a [Option<u8>],
+    win_scores: &'a [[i16; MurphyGroup::COUNT]],
+    min_alt_log_odds: i16,
+    max_per_win: usize,
+}
+
+fn expand_single_pssm_window(
+    inputs: &PssmWindowInputs<'_>,
+    scored_candidates: &mut Vec<(i16, SyncmerBucketId)>,
+) {
+    if inputs.win_q.contains(&Residue::X) {
+        return;
+    }
+    let mut query_grps = [0u8; 7];
+    let mut cons_grps = [0u8; 7];
+    for offset in 0..Rolling2MerWindow::WINDOW {
+        query_grps[offset] = MurphyGroup::from_residue(inputs.win_q[offset]) as u8;
+        let Some(g) = inputs.win_cons[offset] else {
+            return;
+        };
+        cons_grps[offset] = g;
+    }
+
+    let mut win_hits: [(i16, SyncmerBucketId); 48] = [(0, SyncmerBucketId(0)); 48];
+    let mut win_hit_len = 0usize;
+
+    let cons_anchor = PssmWindowAnchor {
+        base_grps: cons_grps,
+        win_col_scores: inputs.win_scores,
+        min_alt_log_odds: inputs.min_alt_log_odds,
+        include_self: true,
+    };
+    expand_pssm_window_anchor(&cons_anchor, &mut win_hits, &mut win_hit_len);
+
+    if query_grps != cons_grps {
+        let query_anchor = PssmWindowAnchor {
+            base_grps: query_grps,
+            win_col_scores: inputs.win_scores,
+            min_alt_log_odds: inputs.min_alt_log_odds,
+            include_self: false,
+        };
+        expand_pssm_window_anchor(&query_anchor, &mut win_hits, &mut win_hit_len);
+    }
+
+    if win_hit_len == 0 {
+        return;
+    }
+    win_hits[..win_hit_len].sort_unstable_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)));
+    let mut dedup_len = 0usize;
+    for idx in 0..win_hit_len {
+        if dedup_len == 0 || win_hits[idx].1 != win_hits[dedup_len - 1].1 {
+            win_hits[dedup_len] = win_hits[idx];
+            dedup_len += 1;
+        }
+    }
+    win_hits[..dedup_len].sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    for &entry in win_hits[..dedup_len].iter().take(inputs.max_per_win) {
+        scored_candidates.push(entry);
+    }
+}
+
+/// Expands `query`'s Open Syncmer buckets with consensus-anchored and query-anchored
+/// [`MurphyGroup`] neighborhood syncmers scored by full 7-mer composition-biased PSSM log-odds
+/// (`INV-CF-PSSM-SYNCMER-EXPANSION-1`).
 ///
-/// The returned `out` buffer is sorted, deduplicated, and bounded by `cfg.max_total_buckets`.
+/// Guarantees:
+/// - Every exact query Open Syncmer from [`extract_open_syncmers_residues`] is preserved without
+///   truncation (`out.len() <= max_total.max(exact.len())`).
+/// - Both the PSSM consensus 7-mer (`0`-step, plus `1`- and `2`-step neighbors) and the query
+///   7-mer (`1`- and `2`-step neighbors when distinct from consensus) are evaluated using
+///   `pssm.local_comp_bias()` so diverged family motifs (`>= 3` mutations from `query`) are
+///   recalled while low-complexity windows are suppressed.
+/// - Neighbor candidates are deduplicated by `SyncmerBucketId` (retaining maximum 7-mer score)
+///   and filtered against exact buckets before applying `max_total_buckets`.
 pub fn expand_pssm_open_syncmers(
     query: &[Residue],
     pssm: &QueryPssmProfile,
@@ -672,84 +923,58 @@ pub fn expand_pssm_open_syncmers(
         return;
     }
 
-    let q_len = query.len();
-    let col_grp_scores = compute_column_murphy_group_scores(query, pssm, cfg.min_alt_log_odds);
     let max_per_win = cfg.max_mutations_per_window.min(16);
     let max_total = cfg.max_total_buckets.min(MAX_PSSM_EXPANDED_SYNCMER_BUCKETS);
-    let mut scored_candidates: Vec<(i16, SyncmerBucketId)> = Vec::new();
+    let neighbor_budget = max_total.saturating_sub(out.len());
+    if neighbor_budget == 0 || max_per_win == 0 {
+        return;
+    }
+
+    let q_len = query.len();
+    let (col_grp_scores, consensus_grps) = compute_column_murphy_profile(query, pssm);
+    let min_alt_log_odds = i16::from(cfg.min_alt_log_odds);
+    let mut scored_candidates: Vec<(i16, SyncmerBucketId)> =
+        Vec::with_capacity(q_len.saturating_mul(2).min(4_096));
 
     for q_start in 0..=(q_len - Rolling2MerWindow::WINDOW) {
-        if query[q_start..q_start + Rolling2MerWindow::WINDOW].contains(&Residue::X) {
+        let end = q_start + Rolling2MerWindow::WINDOW;
+        expand_single_pssm_window(
+            &PssmWindowInputs {
+                win_q: &query[q_start..end],
+                win_cons: &consensus_grps[q_start..end],
+                win_scores: &col_grp_scores[q_start..end],
+                min_alt_log_odds,
+                max_per_win,
+            },
+            &mut scored_candidates,
+        );
+    }
+
+    if scored_candidates.is_empty() {
+        return;
+    }
+
+    // Deduplicate globally retaining maximum 7-mer score per unique bucket, excluding exact seeds.
+    scored_candidates.sort_unstable_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)));
+    let mut unique_neighbors: Vec<(i16, SyncmerBucketId)> =
+        Vec::with_capacity(scored_candidates.len());
+    let mut prev_bucket: Option<SyncmerBucketId> = None;
+    for (score, bucket) in scored_candidates {
+        if prev_bucket == Some(bucket) {
             continue;
         }
-        let mut base_bits21 = 0u32;
-        let mut base_grps = [0u8; 7];
-        for (offset, slot) in base_grps.iter_mut().enumerate() {
-            let g = MurphyGroup::from_residue(query[q_start + offset]) as u8;
-            *slot = g;
-            base_bits21 = (base_bits21 << 3) | u32::from(g);
-        }
-
-        let (alt_muts, alt_len) = collect_window_alt_mutations(
-            base_grps,
-            &col_grp_scores[q_start..q_start + Rolling2MerWindow::WINDOW],
-            cfg.min_alt_log_odds,
-        );
-        let mut win_hits: [(i16, SyncmerBucketId); 24] = [(0, SyncmerBucketId(0)); 24];
-        let mut win_hit_len = 0usize;
-
-        // 1-step MurphyGroup substitutions
-        for m1 in &alt_muts[..alt_len] {
-            let shift1 = u32::from(6 - m1.pos) * 3;
-            let bits1 = (base_bits21 & !(0b111 << shift1)) | (u32::from(m1.grp) << shift1);
-            if let (Some(bucket), _, _) = classify_open_syncmer7(bits1)
-                && win_hit_len < win_hits.len()
-            {
-                win_hits[win_hit_len] = (i16::from(m1.score), bucket);
-                win_hit_len += 1;
-            }
-        }
-
-        // 2-step MurphyGroup substitutions at distinct positions inside the 7-mer window
-        for i in 0..alt_len {
-            for j in (i + 1)..alt_len {
-                let m1 = alt_muts[i];
-                let m2 = alt_muts[j];
-                if m1.pos == m2.pos {
-                    continue;
-                }
-                let shift1 = u32::from(6 - m1.pos) * 3;
-                let shift2 = u32::from(6 - m2.pos) * 3;
-                let bits2 = (base_bits21 & !((0b111 << shift1) | (0b111 << shift2)))
-                    | (u32::from(m1.grp) << shift1)
-                    | (u32::from(m2.grp) << shift2);
-                if let (Some(bucket), _, _) = classify_open_syncmer7(bits2)
-                    && win_hit_len < win_hits.len()
-                {
-                    win_hits[win_hit_len] = (i16::from(m1.score) + i16::from(m2.score), bucket);
-                    win_hit_len += 1;
-                }
-            }
-        }
-
-        win_hits[..win_hit_len].sort_unstable_by_key(|a| core::cmp::Reverse(a.0));
-        for &entry in win_hits[..win_hit_len].iter().take(max_per_win) {
-            scored_candidates.push(entry);
+        prev_bucket = Some(bucket);
+        if out.binary_search(&bucket).is_err() {
+            unique_neighbors.push((score, bucket));
         }
     }
 
-    scored_candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    for (_, bucket) in scored_candidates {
-        if out.len() >= max_total {
-            break;
-        }
+    unique_neighbors.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    out.reserve(neighbor_budget.min(unique_neighbors.len()));
+    for &(_, bucket) in unique_neighbors.iter().take(neighbor_budget) {
         out.push(bucket);
     }
     out.sort_unstable();
-    out.dedup();
-    if out.len() > max_total {
-        out.truncate(max_total);
-    }
 }
 
 // ============================================================================
@@ -879,19 +1104,7 @@ fn window_passes_3di_complexity(
     min_distinct_groups: u8,
     max_dominant_group_count: u8,
 ) -> bool {
-    let mut counts = [0u8; Structural3DiGroup::COUNT];
-    let mut mask = 0u8;
-    let mut max_cnt = 0u8;
-    for g in grps {
-        let idx = usize::from(g & 7);
-        counts[idx] += 1;
-        mask |= 1u8 << (g & 7);
-        if counts[idx] > max_cnt {
-            max_cnt = counts[idx];
-        }
-    }
-    let distinct = u8::try_from(mask.count_ones()).unwrap_or(8);
-    distinct >= min_distinct_groups && max_cnt <= max_dominant_group_count
+    window_passes_group8_complexity(grps, min_distinct_groups, max_dominant_group_count)
 }
 
 fn collect_window_3di_alt_mutations(
@@ -1475,6 +1688,163 @@ mod tests {
         assert!(
             out.is_empty(),
             "No 7-mer window spanning Residue::X may emit a syncmer: {out:?}"
+        );
+    }
+
+    #[test]
+    fn test_expand_pssm_open_syncmers_recalls_diverged_consensus_ge3_mutations() {
+        use crate::types::{DeltaOp, SequenceDelta};
+        use core::num::NonZeroU16;
+
+        // Build a 35-aa conserved family consensus sequence and locate a strict t=2 open syncmer
+        // window inside it, then mutate >= 4 distinct Murphy-8 groups inside that exact 7-mer in
+        // `query` so single-query 1/2-step expansion can never reach the family syncmer.
+        let consensus: Vec<Residue> = b"MNIFEMLRIDEGLRLKIYKDTEGYYTIGIGHLLTK"
+            .iter()
+            .filter_map(|&b| Residue::from_ascii(b))
+            .collect();
+        let (win_start, cons_bucket) = (0..=(consensus.len() - 7))
+            .find_map(|start| {
+                let mut bits21 = 0u32;
+                for &r in &consensus[start..start + 7] {
+                    bits21 = (bits21 << 3) | u32::from(MurphyGroup::from_residue(r) as u8);
+                }
+                let (sel, _, _) = classify_open_syncmer7(bits21);
+                sel.map(|b| (start, b))
+            })
+            .expect("consensus must contain at least one strict open syncmer");
+
+        let mut query = consensus.clone();
+        // Flip 4 positions inside [win_start..win_start+7] to a different Murphy-8 group.
+        let alt_for_group = |r: Residue| -> Residue {
+            match MurphyGroup::from_residue(r) {
+                MurphyGroup::Aliphatic => Residue::E,
+                MurphyGroup::Small => Residue::K,
+                MurphyGroup::Polar => Residue::F,
+                MurphyGroup::Aromatic => Residue::A,
+                MurphyGroup::AcidicAmide => Residue::I,
+                MurphyGroup::Basic => Residue::S,
+                MurphyGroup::Cysteine => Residue::P,
+                MurphyGroup::Proline => Residue::W,
+            }
+        };
+        let mut murphy_diffs = 0usize;
+        for offset in [0usize, 1, 4, 6] {
+            let orig = consensus[win_start + offset];
+            let repl = alt_for_group(orig);
+            assert_ne!(
+                MurphyGroup::from_residue(orig),
+                MurphyGroup::from_residue(repl)
+            );
+            query[win_start + offset] = repl;
+            murphy_diffs += 1;
+        }
+        assert!(murphy_diffs >= 3);
+
+        // Build a diverged family PSSM dominated by multiple distinct family members sharing the
+        // conserved motif at [win_start..win_start+7] while differing slightly outside the motif.
+        let delta = SequenceDelta {
+            start_pos: 0,
+            ops: vec![DeltaOp::Match {
+                len: NonZeroU16::new(query.len() as u16).expect("non-zero"),
+            }],
+        };
+        let mut fam_members: Vec<Vec<Residue>> = Vec::new();
+        for m in 0..8usize {
+            let mut seq = consensus.clone();
+            // Introduce flanking diversity outside the conserved motif so Henikoff/alpha_c weights
+            // are strongly informative at the conserved motif columns.
+            for (flank, slot) in seq.iter_mut().enumerate() {
+                if (flank < win_start || flank >= win_start + 7) && (flank + m) % 5 == 0 {
+                    *slot = Residue::ALL[(slot.as_usize() + m + 1) % 20];
+                }
+            }
+            fam_members.push(seq);
+        }
+        let pass1: Vec<(&[Residue], &SequenceDelta, u8)> = fam_members
+            .iter()
+            .map(|s| (s.as_slice(), &delta, 70u8))
+            .collect();
+        let pssm = QueryPssmProfile::from_pass1_centroids(&query, &pass1);
+
+        let mut query_exact = Vec::new();
+        extract_open_syncmers_residues(&query, &mut query_exact);
+        assert!(
+            query_exact.binary_search(&cons_bucket).is_err(),
+            "mutated query must not already contain the conserved family consensus bucket"
+        );
+
+        let mut expanded = Vec::new();
+        expand_pssm_open_syncmers(
+            &query,
+            &pssm,
+            PssmSyncmerExpansionConfig {
+                min_alt_log_odds: 1,
+                max_mutations_per_window: 4,
+                max_total_buckets: 256,
+            },
+            &mut expanded,
+        );
+        assert!(
+            expanded.binary_search(&cons_bucket).is_ok(),
+            "consensus-anchored expand_pssm_open_syncmers must recall family motif syncmer differing at >= 4 Murphy-8 positions"
+        );
+    }
+
+    #[test]
+    fn test_expand_pssm_open_syncmers_suppresses_low_complexity_and_preserves_exact() {
+        // 1. Poly-E homopolymer & 2-group low-complexity repeat emit 0 expanded neighbor buckets.
+        for low_comp in [
+            vec![Residue::E; 30],
+            (0..30)
+                .map(|i| if i % 2 == 0 { Residue::E } else { Residue::L })
+                .collect::<Vec<_>>(),
+        ] {
+            let pssm = QueryPssmProfile::from_query_blosum62_prior(&low_comp);
+            let mut exact = Vec::new();
+            extract_open_syncmers_residues(&low_comp, &mut exact);
+            let mut expanded = Vec::new();
+            expand_pssm_open_syncmers(
+                &low_comp,
+                &pssm,
+                PssmSyncmerExpansionConfig::default(),
+                &mut expanded,
+            );
+            assert_eq!(
+                expanded, exact,
+                "low-complexity query must emit 0 expanded neighbor buckets while preserving exact seeds"
+            );
+        }
+
+        // 2. Exact query seeds are never truncated even when max_total_buckets < exact.len().
+        let mut rng = 0x1234_5678_9ABC_DEF1u64;
+        let long_q: Vec<Residue> = (0..600)
+            .map(|_| {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                Residue::ALL[(rng as usize) % 20]
+            })
+            .collect();
+        let pssm = QueryPssmProfile::from_query_blosum62_prior(&long_q);
+        let mut exact = Vec::new();
+        extract_open_syncmers_residues(&long_q, &mut exact);
+        assert!(exact.len() > 32);
+
+        let mut expanded = Vec::new();
+        expand_pssm_open_syncmers(
+            &long_q,
+            &pssm,
+            PssmSyncmerExpansionConfig {
+                min_alt_log_odds: 1,
+                max_mutations_per_window: 4,
+                max_total_buckets: 16,
+            },
+            &mut expanded,
+        );
+        assert_eq!(
+            expanded, exact,
+            "exact query open syncmers must never be silently truncated"
         );
     }
 }

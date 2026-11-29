@@ -10,18 +10,18 @@ use pvault_3d::metrics::{
     compute_kabsch_tm_score_normalized,
 };
 use pvault_3d::nerf::BackboneResidueAtoms;
-use pvault_core::packed::{packed_5bit_byte_len, unpack_residue_at, unpack_residues_5bit_into};
+use pvault_core::packed::{packed_5bit_byte_len, unpack_residues_5bit_into};
 use pvault_core::search::{
     CompositionBiasMode, KarlinAltschulParams, KarlinAltschulStats, LocalCigarAlignment,
-    PssmLocalSwOptions, QueryPssmProfile, StripedLocalSwPssmI16,
+    Pssm3MerDiagonalPrefilter, PssmLocalSwOptions, QueryPssmProfile, StripedLocalSwPssmI16,
     align_pssm_local_sw_scratch_target_with_score_floor,
     compute_local_pairwise_karlin_altschul_stats, homolog_centroid_len_bounds,
     min_local_pairwise_raw_score_for_e_value, with_tls_aligner_scratch,
 };
-use pvault_core::simd::{max_u16_64, prefetch_read_l1, visit_packed_residue_blocks_5bit};
+use pvault_core::simd::prefetch_read_l1;
 use pvault_core::sort::TopKU64Selector;
 use pvault_core::types::{
-    ByteExtent, CentroidCol0, Construct, ModelAtom, P3dChainId, RawConformationEntry, Residue,
+    ByteExtent, Construct, ModelAtom, P3dChainId, RawConformationEntry, Residue,
     STATE3DI_CHECKPOINT_STRIDE,
 };
 use pvault_storage::backend::VaultStorage;
@@ -178,222 +178,6 @@ pub(crate) fn passes_pssm_sequence_only_template_gate(h: &P3dStructuralSearchHit
         return false;
     }
     h.cov_query >= 40 || (h.cov_target >= 70 && h.aln_len >= 40)
-}
-
-/// L1-resident (`31.25 KiB`) direct-mapped 2-slot MMseqs2-style PSSM 3-mer banded diagonal
-/// prefilter (Steinegger & Söding 2017, *Nat. Biotechnol.* 35:1026–1028; `INV-TEMPLATE-PSSM-P1D-PASS2`).
-///
-/// Indexes every canonical 20-AA 3-mer (`20^3 = 8,000`) whose biased position-specific PSSM
-/// log-odds sum `S(q, a0) + S(q+1, a1) + S(q+2, a2) >= T_3mer`, storing the top-2 `(score << 6) | q_band`
-/// postings directly in `lut[kmer]` with zero CSR indirection. Uses 8-residue diagonal bands
-/// (`pos >> 3`, `64` bins = `512`-residue wrap modulus) plus adjacent-band summation
-/// (`bins[d] + bins[(d+1)&63]`) so remote alignments with loop indels up to `±15` residues
-/// accumulate coherently into a single peak, normalized by exact LUT-derived length background.
-struct Pssm3MerDiagonalPrefilter {
-    /// Direct-mapped top-2 `(score_clamped << 6) | ((q_pos >> 3) & 63)` entries (`0` = empty).
-    lut: Box<[[u16; 2]]>,
-    /// LUT-derived background score per 256 target residues in a 2-band window (`1.05 * E[2-band/res]`).
-    bg_per_256_res: u32,
-}
-
-impl Pssm3MerDiagonalPrefilter {
-    const SPACE: usize = 8_000;
-    const MAX_COL_AAS: usize = 7;
-
-    #[expect(clippy::cast_possible_truncation, reason = "aa < 20 fits in u8")]
-    fn build_top_column_aas(
-        pssm: &QueryPssmProfile,
-    ) -> Vec<([(u8, i16); Self::MAX_COL_AAS], usize)> {
-        let q_len = pssm.len();
-        let comp_bias = pssm.local_comp_bias();
-        let mut col_top: Vec<([(u8, i16); Self::MAX_COL_AAS], usize)> = Vec::with_capacity(q_len);
-        for qi in 0..q_len {
-            let row = pssm.row(qi);
-            let qb = i16::from(comp_bias.get(qi).copied().unwrap_or(0));
-            let mut all_aa: [(u8, i16); 20] = [(0, i16::MIN); 20];
-            for (aa, slot) in all_aa.iter_mut().enumerate() {
-                *slot = (aa as u8, i16::from(row[aa]) + qb);
-            }
-            all_aa.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            let floor = (all_aa[0].1 - 7).max(-2);
-            let mut top = [(0u8, i16::MIN); Self::MAX_COL_AAS];
-            let mut n = 0usize;
-            for &(aa, sc) in all_aa.iter().take(Self::MAX_COL_AAS) {
-                if sc >= floor {
-                    top[n] = (aa, sc);
-                    n += 1;
-                }
-            }
-            col_top.push((top, n));
-        }
-        col_top
-    }
-
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "kmer < 8000, score clamped to 1..=255, and q_band < 64 fit in u16; bg_per_256_res <= 2000 fits in u32"
-    )]
-    fn build(pssm: &QueryPssmProfile) -> Self {
-        let mut lut = vec![[0u16; 2]; Self::SPACE].into_boxed_slice();
-        let q_len = pssm.len();
-        if q_len < 3 {
-            return Self {
-                lut,
-                bg_per_256_res: 0,
-            };
-        }
-
-        let threshold: i16 = if q_len < 80 {
-            10
-        } else if q_len > 300 {
-            13
-        } else {
-            11
-        };
-        let col_top = Self::build_top_column_aas(pssm);
-
-        for qi in 0..(q_len - 2) {
-            let (t0, n0) = col_top[qi];
-            let (t1, n1) = col_top[qi + 1];
-            let (t2, n2) = col_top[qi + 2];
-            if n0 == 0 || n1 == 0 || n2 == 0 {
-                continue;
-            }
-            let max1 = t1[0].1;
-            let max2 = t2[0].1;
-            let q_band = ((qi >> 3) & 63) as u16;
-            for &(a0, s0) in &t0[..n0] {
-                if s0 + max1 + max2 < threshold {
-                    break;
-                }
-                let base0 = usize::from(a0) * 400;
-                for &(a1, s1) in &t1[..n1] {
-                    if s0 + s1 + max2 < threshold {
-                        break;
-                    }
-                    let base01 = base0 + usize::from(a1) * 20;
-                    for &(a2, s2) in &t2[..n2] {
-                        let tot = s0 + s1 + s2;
-                        if tot < threshold {
-                            break;
-                        }
-                        let kmer = base01 + usize::from(a2);
-                        let packed = (tot.clamp(1, 255).cast_unsigned() << 6) | q_band;
-                        let slot = &mut lut[kmer];
-                        if packed > slot[0] {
-                            if (slot[0] & 63) != q_band {
-                                slot[1] = slot[0];
-                            }
-                            slot[0] = packed;
-                        } else if (slot[0] & 63) != q_band && packed > slot[1] {
-                            slot[1] = packed;
-                        }
-                    }
-                }
-            }
-        }
-
-        // Exact expected random 2-band score per 256 target residues:
-        // E[score/res in 2 of 64 bins] = (sum_lut_scores / 8000) * (2 / 64); scale by 1.05 * 256 ~= 269.
-        // 269 / (8000 * 32) ~= 1 / 950.
-        let mut total_lut_score: u64 = 0;
-        for pair in &lut {
-            total_lut_score += u64::from(pair[0] >> 6) + u64::from(pair[1] >> 6);
-        }
-        let bg_per_256_res = (total_lut_score / 950).max(16) as u32;
-
-        Self {
-            lut,
-            bg_per_256_res,
-        }
-    }
-
-    #[inline]
-    fn accumulate_3mer(&self, kmer: usize, t_band: usize, bins: &mut [u16; 64]) -> bool {
-        let pair = self.lut[kmer];
-        let p0 = pair[0];
-        if p0 != 0 {
-            let d0 = t_band.wrapping_sub(usize::from(p0 & 63)) & 63;
-            bins[d0] = bins[d0].saturating_add(p0 >> 6);
-            let p1 = pair[1];
-            if p1 != 0 {
-                let d1 = t_band.wrapping_sub(usize::from(p1 & 63)) & 63;
-                bins[d1] = bins[d1].saturating_add(p1 >> 6);
-            }
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Scores a 5-bit packed `.p3d.p1d` sequence directly from `mmap` with zero heap allocations,
-    /// returning length-adjusted indel-tolerant 2-band peak PSSM 3-mer diagonal score.
-    #[inline]
-    fn score_packed_5bit(&self, packed_aa: &[u8], len: u16) -> u16 {
-        if len < 3 {
-            return 0;
-        }
-        let mut bins = [0u16; 64];
-        let mut a0: usize = 0;
-        let mut a1: usize = 0;
-        let mut valid_run: u8 = 0;
-        let mut any_hit = false;
-
-        let tail_start = visit_packed_residue_blocks_5bit(packed_aa, len, |base, block| {
-            let b_usize = usize::from(base);
-            for (k, &res) in block.iter().enumerate() {
-                let code = res.as_usize();
-                if code < 20 {
-                    if valid_run >= 2 {
-                        let kmer = a0 * 400 + a1 * 20 + code;
-                        let t_band = (b_usize + k - 2) >> 3;
-                        if self.accumulate_3mer(kmer, t_band, &mut bins) {
-                            any_hit = true;
-                        }
-                    } else {
-                        valid_run += 1;
-                    }
-                    a0 = a1;
-                    a1 = code;
-                } else {
-                    valid_run = 0;
-                }
-            }
-        });
-        for t_idx in tail_start..len {
-            let Some(res) = CentroidCol0::new(t_idx).and_then(|p| unpack_residue_at(packed_aa, p))
-            else {
-                break;
-            };
-            let code = res.as_usize();
-            if code < 20 {
-                if valid_run >= 2 {
-                    let kmer = a0 * 400 + a1 * 20 + code;
-                    let t_band = (usize::from(t_idx) - 2) >> 3;
-                    if self.accumulate_3mer(kmer, t_band, &mut bins) {
-                        any_hit = true;
-                    }
-                } else {
-                    valid_run += 1;
-                }
-                a0 = a1;
-                a1 = code;
-            } else {
-                valid_run = 0;
-            }
-        }
-        if !any_hit {
-            return 0;
-        }
-
-        let mut adj = [0u16; 64];
-        for d in 0..64 {
-            adj[d] = bins[d].saturating_add(bins[(d + 1) & 63]);
-        }
-        let peak = max_u16_64(&adj);
-        let bg = u16::try_from((u32::from(len) * self.bg_per_256_res) >> 8).unwrap_or(u16::MAX);
-        peak.saturating_sub(bg)
-    }
 }
 
 fn select_protein_diverse_prefix<S: VaultStorage, T>(
@@ -995,4 +779,139 @@ pub(super) fn materialize_pssm_template_hits_impl<S: VaultStorage>(
         )
         .flatten()
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pvault_core::packed::pack_residues_5bit;
+
+    /// Reference scalar `RM-146` 3-mer banded diagonal scorer verifying exact `0.0 ULP` /
+    /// bit-identical template behavior after promoting `Pssm3MerDiagonalPrefilter` to `pvault-core`.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Test reference casts bounded AA/band/score indices matching RM-146"
+    )]
+    fn rm146_reference_score(pssm: &QueryPssmProfile, target: &[Residue]) -> u16 {
+        let q_len = pssm.len();
+        if q_len < 3 || target.len() < 3 {
+            return 0;
+        }
+        let threshold: i16 = if q_len < 80 {
+            10
+        } else if q_len > 300 {
+            13
+        } else {
+            11
+        };
+        let comp_bias = pssm.local_comp_bias();
+        let mut col_top: Vec<Vec<(u8, i16)>> = Vec::with_capacity(q_len);
+        for qi in 0..q_len {
+            let row = pssm.row(qi);
+            let qb = i16::from(comp_bias.get(qi).copied().unwrap_or(0));
+            let mut all_aa: Vec<(u8, i16)> = (0..20u8)
+                .map(|aa| (aa, i16::from(row[usize::from(aa)]) + qb))
+                .collect();
+            all_aa.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let floor = (all_aa[0].1 - 7).max(-2);
+            all_aa.truncate(7);
+            all_aa.retain(|&(_, sc)| sc >= floor);
+            col_top.push(all_aa);
+        }
+        let mut lut = vec![[0u16; 2]; 8_000];
+        for qi in 0..(q_len - 2) {
+            let q_band = ((qi >> 3) & 63) as u16;
+            for &(a0, s0) in &col_top[qi] {
+                for &(a1, s1) in &col_top[qi + 1] {
+                    for &(a2, s2) in &col_top[qi + 2] {
+                        let tot = s0 + s1 + s2;
+                        if tot < threshold {
+                            continue;
+                        }
+                        let kmer = usize::from(a0) * 400 + usize::from(a1) * 20 + usize::from(a2);
+                        let packed = (tot.clamp(1, 255).cast_unsigned() << 6) | q_band;
+                        let slot = &mut lut[kmer];
+                        if packed > slot[0] {
+                            if (slot[0] & 63) != q_band {
+                                slot[1] = slot[0];
+                            }
+                            slot[0] = packed;
+                        } else if (slot[0] & 63) != q_band && packed > slot[1] {
+                            slot[1] = packed;
+                        }
+                    }
+                }
+            }
+        }
+        let total_lut_score: u64 = lut
+            .iter()
+            .map(|p| u64::from(p[0] >> 6) + u64::from(p[1] >> 6))
+            .sum();
+        let bg_per_256 = (total_lut_score / 950).max(16) as u32;
+
+        let mut bins = [0u16; 64];
+        let mut any_hit = false;
+        for t in 0..(target.len() - 2) {
+            let (c0, c1, c2) = (
+                target[t].as_usize(),
+                target[t + 1].as_usize(),
+                target[t + 2].as_usize(),
+            );
+            if c0 >= 20 || c1 >= 20 || c2 >= 20 {
+                continue;
+            }
+            let pair = lut[c0 * 400 + c1 * 20 + c2];
+            if pair[0] != 0 {
+                any_hit = true;
+                let t_band = t >> 3;
+                let d0 = t_band.wrapping_sub(usize::from(pair[0] & 63)) & 63;
+                bins[d0] = bins[d0].saturating_add(pair[0] >> 6);
+                if pair[1] != 0 {
+                    let d1 = t_band.wrapping_sub(usize::from(pair[1] & 63)) & 63;
+                    bins[d1] = bins[d1].saturating_add(pair[1] >> 6);
+                }
+            }
+        }
+        if !any_hit {
+            return 0;
+        }
+        let peak = (0..64)
+            .map(|d| bins[d].saturating_add(bins[(d + 1) & 63]))
+            .max()
+            .unwrap_or(0);
+        let bg = u16::try_from(((target.len() as u32) * bg_per_256) >> 8).unwrap_or(u16::MAX);
+        peak.saturating_sub(bg)
+    }
+
+    #[test]
+    fn test_shared_pssm_3mer_prefilter_matches_rm146_template_scorer_bit_identically() {
+        let query: Vec<Residue> =
+            b"MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG"
+                .iter()
+                .filter_map(|&b| Residue::from_ascii(b))
+                .collect();
+        let pssm = QueryPssmProfile::from_query_blosum62_prior(&query);
+        let shared = Pssm3MerDiagonalPrefilter::build(&pssm);
+
+        let mut homolog = query.clone();
+        homolog[4] = Residue::I;
+        homolog[15] = Residue::D;
+        homolog[33] = Residue::X;
+        homolog.insert(40, Residue::G);
+        homolog.insert(41, Residue::S);
+
+        let unrelated: Vec<Residue> =
+            b"WWWWCCCCPPPPHHHHYYYYFFFFDDDDNNNNGGGGAAAAKKKKRRRRSSSSSTTTTLLLLVVVVIIIIMMMM"
+                .iter()
+                .filter_map(|&b| Residue::from_ascii(b))
+                .collect();
+
+        for target in [query.as_slice(), homolog.as_slice(), unrelated.as_slice()] {
+            let packed = pack_residues_5bit(target);
+            let len_u16 = u16::try_from(target.len()).expect("len fits u16");
+            let expected = rm146_reference_score(&pssm, target);
+            assert_eq!(shared.score_packed_5bit(&packed, len_u16), expected);
+            assert_eq!(shared.score_residues(target), expected);
+        }
+    }
 }

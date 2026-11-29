@@ -100,7 +100,6 @@ pub(super) const MAX_PASS2_SYNCMER_SEEDS: usize = 32;
 pub(super) const MAX_PASS2_COHORT_SIZE: usize = 8;
 pub(super) const MAX_PASS2_COHORT_BUCKETS: usize = 256;
 pub(super) const MAX_PASS2_STAGE1_CANDIDATES: usize = 131_072;
-pub(super) const MAX_PASS2_KMER_SCORERS: usize = 15;
 pub(super) const PASS2_TWILIGHT_MIN_PCT_ID: u8 = 10;
 pub(super) const PASS2_TWILIGHT_MIN_QUERY_COV: u8 = 40;
 pub(super) const PASS2_TWILIGHT_MIN_COV: u8 = 50;
