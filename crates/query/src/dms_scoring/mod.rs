@@ -30,23 +30,28 @@ pub use scorers::{
 };
 
 use crate::reader::epistasis_pool::{
-    POOLED_EPISTASIS_DOMAIN_FALLBACK_MIN_PCT_ID, POOLED_EPISTASIS_MAX_QUERY_LEN,
-    POOLED_EPISTASIS_SHALLOW_NEFF_THRESHOLD, PooledEpistasisParams, admits_domain_fallback_hit,
-    build_epistasis_table_from_external_flat_msa_with_gemme_stream,
+    ExcisedHostSearchPolicy, POOLED_EPISTASIS_CONTAINED_MIN_QUERY_COV_PCT,
+    POOLED_EPISTASIS_DOMAIN_FALLBACK_MIN_PCT_ID, POOLED_EPISTASIS_EXCISED_PASS1B_NEFF_FLOOR,
+    POOLED_EPISTASIS_MAX_QUERY_LEN, POOLED_EPISTASIS_SHALLOW_NEFF_THRESHOLD, PooledEpistasisParams,
+    admits_domain_fallback_hit, build_epistasis_table_from_external_flat_msa_with_gemme_stream,
     build_epistasis_table_from_external_flat_msa_with_scope,
     build_pooled_epistasis_table_with_env_vaults, build_subfamily_weighted_cluster_epistasis_table,
+    excised_domain_host_bounds,
 };
 use crate::reader::{
-    HoistedTableBuildSpec, VaultConservationExt, VaultEpistasisExt, VaultSearchExt,
+    HoistedTableBuildSpec, HomologSearchParams, VaultConservationExt, VaultEpistasisExt,
+    VaultSearchExt,
 };
 use crate::service::MpnnModelSet;
+use crate::service::structure3d::compute_pv3dasm2_oligomer_interface_mask;
 use pvault_3d::mpnn::MAX_MPNN_RESIDUES;
+use pvault_3d::nerf::PolymerGapRun;
 use pvault_core::epistasis::{
     ApcMiInitMode, GemmeDistanceScope, HoistedClusterEpistasisTable, MAX_CONSTRUCT_SEQ_LEN,
     MAX_GEMME_STREAMING_ROWS, MpnnEnsembleScale, MpnnScaleInput, PottsColumnScope,
     PottsSolvePolicy,
 };
-use pvault_core::types::{ClusterId, Residue};
+use pvault_core::types::{ClusterId, P3dChainId, Residue};
 use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::p3d::backend::LocalP3dMmapStorage;
 use pvault_storage::p3d::reader::StructureVaultReader;
@@ -273,6 +278,155 @@ fn resolve_existing_file(dir: &Path, filename: &str) -> Option<PathBuf> {
     None
 }
 
+/// Searches `pfam` (`VaultEntityKind::DomainSlice`) for the best `admits_domain_fallback_hit`
+/// cluster matching `wt`, falling back to excised-domain host bounds on short queries (`<= 128 aa`).
+#[must_use]
+pub fn search_best_pfam_fallback_cluster(
+    pfam: &VaultReader<LocalMmapStorage>,
+    wt: &[Residue],
+) -> Option<ClusterId> {
+    let best_std = pfam
+        .search_homologous_clusters(wt, POOLED_EPISTASIS_DOMAIN_FALLBACK_MIN_PCT_ID, None)
+        .into_iter()
+        .filter(admits_domain_fallback_hit)
+        .max_by_key(|h| h.alignment_score);
+    if let Some(hit) = best_std {
+        return Some(hit.cluster_id);
+    }
+    let host_bounds = excised_domain_host_bounds(wt.len())?;
+    let params = HomologSearchParams {
+        min_pct_id: POOLED_EPISTASIS_DOMAIN_FALLBACK_MIN_PCT_ID,
+        centroid_len_bounds_override: Some(host_bounds),
+        ..HomologSearchParams::default()
+    };
+    pfam.search_homologous_clusters_with_params(wt, &params)
+        .into_iter()
+        .filter(admits_domain_fallback_hit)
+        .max_by_key(|h| h.alignment_score)
+        .map(|h| h.cluster_id)
+}
+
+/// Returns `Some(cluster_id)` iff `pfam` (`VaultEntityKind::DomainSlice`) contains a high-identity
+/// curated full-domain family covering an excised query (`cov_target >= 80%`, `cov_query >= 70%`,
+/// `pct_id_aligned >= 40%`). Used strictly on shallow short domains (`<= 128 aa`) so curated
+/// Pfam domain alignments (with exact domain boundaries) take precedence over widening `uniref30`
+/// into multi-domain hosts with conserved inter-domain linkers.
+#[must_use]
+pub fn search_curated_pfam_domain_cluster(
+    pfam: &VaultReader<LocalMmapStorage>,
+    wt: &[Residue],
+) -> Option<ClusterId> {
+    let _host_bounds = excised_domain_host_bounds(wt.len())?;
+    pfam.search_homologous_clusters(wt, 40, None)
+        .into_iter()
+        .filter(|h| {
+            admits_domain_fallback_hit(h)
+                && h.cov_target >= 80
+                && h.cov_query >= 70
+                && h.pct_id_aligned >= 40
+        })
+        .max_by_key(|h| h.alignment_score)
+        .map(|h| h.cluster_id)
+}
+
+fn select_primary_vault_cluster<'a>(
+    vaults: &'a DmsVaultBundle,
+    wt: &[Residue],
+    is_excised_query: bool,
+) -> Option<(&'a VaultReader<LocalMmapStorage>, ClusterId)> {
+    for (idx, vault_opt) in [
+        vaults.primary_vault.as_deref(),
+        vaults.fallback_vault.as_deref(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let Some(vault) = vault_opt else {
+            continue;
+        };
+        let hits = vault.search_homologous_clusters(wt, 30, None);
+        if let Some(best) = hits.into_iter().max_by_key(|h| h.alignment_score) {
+            return Some((vault, best.cluster_id));
+        }
+        // On short excised domains (`<= 128 aa`), do not prematurely fall back from primary
+        // `uniref30` to tiny `sprot2503` when default `2*L` bounds skip multi-domain hosts.
+        if idx == 0 && is_excised_query {
+            break;
+        }
+    }
+    None
+}
+
+fn build_unpooled_skip_potts_table(
+    vault: &VaultReader<LocalMmapStorage>,
+    cid: ClusterId,
+    primary_clade: &crate::reader::CladeConservationProfile,
+) -> Option<HoistedClusterEpistasisTable> {
+    vault
+        .build_hoisted_epistasis_table_with_potts_policy(
+            HoistedTableBuildSpec {
+                cluster_id: cid,
+                clade_profile: primary_clade,
+                filtered_seqs: None,
+                epistasis_report: None,
+                max_active_cols: 32,
+                top_k: 16,
+                apc_init: ApcMiInitMode::ComputeIfDeep,
+            },
+            PottsColumnScope::FullOccupancyFiltered,
+            PottsSolvePolicy::Skip,
+        )
+        .ok()
+}
+
+fn try_pfam_and_excised_fallbacks(
+    vaults: &DmsVaultBundle,
+    wt: &[Residue],
+    env_slice: &[&VaultReader<LocalMmapStorage>],
+    selected: Option<(&VaultReader<LocalMmapStorage>, ClusterId)>,
+    curated_pfam_cid: Option<ClusterId>,
+    effective_neff: &mut f32,
+    table_opt: &mut Option<HoistedClusterEpistasisTable>,
+) {
+    if *effective_neff < POOLED_EPISTASIS_EXCISED_PASS1B_NEFF_FLOOR
+        && let Some(pfam) = vaults.pfam_vault.as_deref()
+        && let Some(best_pfam_cid) =
+            curated_pfam_cid.or_else(|| search_best_pfam_fallback_cluster(pfam, wt))
+        && let Ok(Some(pfam_res)) = build_subfamily_weighted_cluster_epistasis_table(
+            pfam,
+            wt,
+            best_pfam_cid,
+            &PooledEpistasisParams {
+                potts_policy: PottsSolvePolicy::Skip,
+                ..PooledEpistasisParams::default()
+            },
+        )
+        && pfam_res.clade_profile.neff > *effective_neff
+    {
+        *effective_neff = pfam_res.clade_profile.neff;
+        *table_opt = Some(pfam_res.hoisted);
+    }
+
+    if curated_pfam_cid.is_some()
+        && *effective_neff < POOLED_EPISTASIS_EXCISED_PASS1B_NEFF_FLOOR
+        && let Some((vault, cid)) = selected
+    {
+        let params = PooledEpistasisParams {
+            primary_cluster_id: Some(cid),
+            potts_policy: PottsSolvePolicy::Skip,
+            excised_host_policy: ExcisedHostSearchPolicy::ExpandIfShallow,
+            ..PooledEpistasisParams::default()
+        };
+        if let Ok(Some(pooled)) =
+            build_pooled_epistasis_table_with_env_vaults(vault, env_slice, wt, &params)
+            && pooled.clade_profile.neff > *effective_neff
+        {
+            *effective_neff = pooled.clade_profile.neff;
+            *table_opt = Some(pooled.hoisted);
+        }
+    }
+}
+
 fn resolve_vault_epistasis_table(
     vaults: &DmsVaultBundle,
     wt: &[Residue],
@@ -280,20 +434,29 @@ fn resolve_vault_epistasis_table(
     if wt.is_empty() || wt.len() > POOLED_EPISTASIS_MAX_QUERY_LEN {
         return None;
     }
-    let mut selected: Option<(&VaultReader<LocalMmapStorage>, ClusterId)> = None;
-    for vault_opt in [
-        vaults.primary_vault.as_deref(),
-        vaults.fallback_vault.as_deref(),
-    ] {
-        let Some(vault) = vault_opt else {
-            continue;
-        };
-        let hits = vault.search_homologous_clusters(wt, 30, None);
-        if let Some(best) = hits.into_iter().max_by_key(|h| h.alignment_score) {
-            selected = Some((vault, best.cluster_id));
-            break;
+    let is_excised_query = excised_domain_host_bounds(wt.len()).is_some();
+    let selected = select_primary_vault_cluster(vaults, wt, is_excised_query);
+    let env_arr: [&VaultReader<LocalMmapStorage>; 1];
+    let env_slice: &[&VaultReader<LocalMmapStorage>] = match vaults.env_vault.as_deref() {
+        Some(env) => {
+            env_arr = [env];
+            &env_arr
         }
-    }
+        None => &[],
+    };
+    let curated_pfam_cid = is_excised_query
+        .then(|| {
+            vaults
+                .pfam_vault
+                .as_deref()
+                .and_then(|pfam| search_curated_pfam_domain_cluster(pfam, wt))
+        })
+        .flatten();
+    let excised_host_policy = if curated_pfam_cid.is_some() {
+        ExcisedHostSearchPolicy::NativeLengthBoundsOnly
+    } else {
+        ExcisedHostSearchPolicy::ExpandIfShallow
+    };
 
     let mut table_opt: Option<HoistedClusterEpistasisTable> = None;
     let mut effective_neff = 0.0f32;
@@ -302,71 +465,59 @@ fn resolve_vault_epistasis_table(
     {
         let primary_neff = primary_clade.neff;
         effective_neff = primary_neff;
-        let env_arr: [&VaultReader<LocalMmapStorage>; 1];
-        let env_slice: &[&VaultReader<LocalMmapStorage>] = match vaults.env_vault.as_deref() {
-            Some(env) => {
-                env_arr = [env];
-                &env_arr
+        let pooled_table = (primary_neff < POOLED_EPISTASIS_SHALLOW_NEFF_THRESHOLD)
+            .then(|| {
+                let params = PooledEpistasisParams {
+                    primary_cluster_id: Some(cid),
+                    potts_policy: PottsSolvePolicy::Skip,
+                    excised_host_policy,
+                    ..PooledEpistasisParams::default()
+                };
+                build_pooled_epistasis_table_with_env_vaults(vault, env_slice, wt, &params)
+                    .ok()
+                    .flatten()
+                    .filter(|p| p.clade_profile.neff > primary_neff)
+                    .map(|p| {
+                        effective_neff = p.clade_profile.neff;
+                        p.hoisted
+                    })
+            })
+            .flatten();
+        table_opt =
+            pooled_table.or_else(|| build_unpooled_skip_potts_table(vault, cid, &primary_clade));
+    } else {
+        let params = PooledEpistasisParams {
+            primary_cluster_id: None,
+            potts_policy: PottsSolvePolicy::Skip,
+            excised_host_policy,
+            ..PooledEpistasisParams::default()
+        };
+        for vault in [
+            vaults.primary_vault.as_deref(),
+            vaults.fallback_vault.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Ok(Some(pooled)) =
+                build_pooled_epistasis_table_with_env_vaults(vault, env_slice, wt, &params)
+            {
+                effective_neff = pooled.clade_profile.neff;
+                table_opt = Some(pooled.hoisted);
+                break;
             }
-            None => &[],
-        };
-        let pooled_table = if primary_neff < POOLED_EPISTASIS_SHALLOW_NEFF_THRESHOLD {
-            let params = PooledEpistasisParams {
-                primary_cluster_id: Some(cid),
-                potts_policy: PottsSolvePolicy::Skip,
-                ..PooledEpistasisParams::default()
-            };
-            build_pooled_epistasis_table_with_env_vaults(vault, env_slice, wt, &params)
-                .ok()
-                .flatten()
-                .filter(|p| p.clade_profile.neff > primary_neff)
-                .map(|p| {
-                    effective_neff = p.clade_profile.neff;
-                    p.hoisted
-                })
-        } else {
-            None
-        };
-        table_opt = pooled_table.or_else(|| {
-            vault
-                .build_hoisted_epistasis_table_with_potts_policy(
-                    HoistedTableBuildSpec {
-                        cluster_id: cid,
-                        clade_profile: &primary_clade,
-                        filtered_seqs: None,
-                        epistasis_report: None,
-                        max_active_cols: 32,
-                        top_k: 16,
-                        apc_init: ApcMiInitMode::ComputeIfDeep,
-                    },
-                    PottsColumnScope::FullOccupancyFiltered,
-                    PottsSolvePolicy::Skip,
-                )
-                .ok()
-        });
+        }
     }
 
-    if effective_neff < 15.0
-        && let Some(pfam) = vaults.pfam_vault.as_deref()
-        && let Some(best_pfam) = pfam
-            .search_homologous_clusters(wt, POOLED_EPISTASIS_DOMAIN_FALLBACK_MIN_PCT_ID, None)
-            .into_iter()
-            .filter(admits_domain_fallback_hit)
-            .max_by_key(|h| h.alignment_score)
-        && let Ok(Some(pfam_res)) = build_subfamily_weighted_cluster_epistasis_table(
-            pfam,
-            wt,
-            best_pfam.cluster_id,
-            &PooledEpistasisParams {
-                potts_policy: PottsSolvePolicy::Skip,
-                ..PooledEpistasisParams::default()
-            },
-        )
-        && pfam_res.clade_profile.neff > effective_neff
-    {
-        table_opt = Some(pfam_res.hoisted);
-    }
-
+    try_pfam_and_excised_fallbacks(
+        vaults,
+        wt,
+        env_slice,
+        selected,
+        curated_pfam_cid,
+        &mut effective_neff,
+        &mut table_opt,
+    );
     table_opt
 }
 
@@ -458,6 +609,131 @@ fn resolve_standalone_msa_table(
     Some(res.hoisted)
 }
 
+/// Slices a reconstructed [`ResolvedBackbone`] to the half-open residue interval `[s0..e0)`,
+/// preserving canonical Solution NMR empty-`quality_q` elision, failing closed on malformed
+/// non-empty `quality_q` tracks, and rebasing strictly interior post-break
+/// [`PolymerGapRun::atom_idx`] indices (`s0 < atom_idx < e0` -> `atom_idx - s0`)
+/// (`INV-POOL-EXCISED-DOMAIN-CONTAINMENT-1`).
+#[must_use]
+pub fn slice_resolved_backbone_span(
+    bb: &ResolvedBackbone,
+    s0: usize,
+    e0: usize,
+    max_residues: usize,
+) -> Option<ResolvedBackbone> {
+    let n = bb.residues.len();
+    if bb.atoms0.len() != n || s0 >= e0 || e0 > n {
+        return None;
+    }
+    if !bb.quality_q.is_empty() && bb.quality_q.len() != n {
+        return None;
+    }
+    let slice_len = e0 - s0;
+    if slice_len < 10 || slice_len > max_residues {
+        return None;
+    }
+    let quality_q = if bb.quality_q.is_empty() {
+        Vec::new()
+    } else {
+        bb.quality_q[s0..e0].to_vec()
+    };
+    let oligomer_interface_mask = bb
+        .oligomer_interface_mask
+        .as_deref()
+        .filter(|mask| mask.len() == n)
+        .map(|mask| mask[s0..e0].to_vec());
+    let gap_runs: Vec<PolymerGapRun> = bb
+        .gap_runs
+        .iter()
+        .filter_map(|g| {
+            let idx = usize::from(g.atom_idx);
+            if idx > s0 && idx < e0 {
+                let rebased = u16::try_from(idx - s0).ok()?;
+                Some(PolymerGapRun {
+                    atom_idx: rebased,
+                    missing_residues: g.missing_residues,
+                })
+            } else {
+                None
+            }
+        })
+        .collect();
+    Some(ResolvedBackbone {
+        residues: bb.residues[s0..e0].to_vec(),
+        atoms0: bb.atoms0[s0..e0].to_vec(),
+        gap_runs,
+        is_experimental: bb.is_experimental,
+        quality_q,
+        oligomer_interface_mask,
+    })
+}
+
+/// Resolves the best `.p3d` backbone chain (`<= max_residues`) for `wt`, falling back on short
+/// excised domains (`wt.len() <= POOLED_EPISTASIS_EXCISED_MAX_QUERY_LEN`) to multi-domain host
+/// containment search (`cov_query >= 70%`, `pct_id_aligned >= 50%`) and exact sub-domain span
+/// slicing (`INV-POOL-EXCISED-DOMAIN-CONTAINMENT-1`).
+#[must_use]
+pub fn resolve_p3d_backbone_with_excised_slicing(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    wt: &[Residue],
+    max_residues: usize,
+) -> Option<ResolvedBackbone> {
+    if let Some(bb) = resolve_p3d_backbone_for_seq(p3d, wt, max_residues) {
+        return Some(bb);
+    }
+    let host_bounds = excised_domain_host_bounds(wt.len())?;
+    let search_params = HomologSearchParams {
+        min_pct_id: 40,
+        centroid_len_bounds_override: Some(host_bounds),
+        ..HomologSearchParams::default()
+    };
+    let mut hits = p3d
+        .companion_p1d()
+        .search_homologous_clusters_with_params(wt, &search_params);
+    hits.retain(|h| {
+        h.cov_query >= POOLED_EPISTASIS_CONTAINED_MIN_QUERY_COV_PCT && h.pct_id_aligned >= 50
+    });
+    hits.sort_by(|a, b| {
+        b.pct_id_aligned
+            .cmp(&a.pct_id_aligned)
+            .then_with(|| b.cov_query.cmp(&a.cov_query))
+            .then_with(|| b.alignment_score.cmp(&a.alignment_score))
+    });
+    for hit in hits.into_iter().take(4) {
+        let Some(cid) = P3dChainId::new(hit.cluster_id.get()) else {
+            continue;
+        };
+        let Ok(chain) = p3d.load_chain(cid) else {
+            continue;
+        };
+        // Verify exact `.p1d`-to-`.p3d` coordinate frame parity before interpreting `centroid_span`.
+        if usize::from(hit.centroid_len) != chain.residues.len() {
+            continue;
+        }
+        let Ok(atoms0) = chain.ensemble.state0.reconstruct_full(&chain.residues) else {
+            continue;
+        };
+        if atoms0.len() != chain.residues.len() {
+            continue;
+        }
+        let oligomer_interface_mask = compute_pv3dasm2_oligomer_interface_mask(p3d, cid, &atoms0);
+        let full_bb = ResolvedBackbone {
+            residues: chain.residues,
+            atoms0,
+            gap_runs: chain.ensemble.state0.gap_runs,
+            is_experimental: chain.source.is_experimental(),
+            quality_q: chain.ensemble.state0.quality_q,
+            oligomer_interface_mask,
+        };
+        let s0 = usize::from(hit.centroid_span.start_1based().saturating_sub(1));
+        let e0 = usize::from(hit.centroid_span.end_1based()).min(full_bb.residues.len());
+        if let Some(sliced) = slice_resolved_backbone_span(&full_bb, s0, e0, max_residues) {
+            return Some(sliced);
+        }
+    }
+    None
+}
+
 fn resolve_assay_backbone(
     cfg: &DmsScoreConfig,
     vaults: &DmsVaultBundle,
@@ -483,7 +759,7 @@ fn resolve_assay_backbone(
         }
     }
     if let Some(p3d) = vaults.p3d.as_deref()
-        && let Some(bb) = resolve_p3d_backbone_for_seq(p3d, wt, max_residues)
+        && let Some(bb) = resolve_p3d_backbone_with_excised_slicing(p3d, wt, max_residues)
     {
         return Some((bb, false));
     }
@@ -1206,5 +1482,101 @@ mod tests {
         assert_eq!(parse_optional_usize_field(Some("421.0")), Some(421));
         assert_eq!(parse_optional_usize_field(Some("281")), Some(281));
         assert_eq!(parse_optional_usize_field(Some("")), None);
+    }
+
+    #[test]
+    fn slice_resolved_backbone_span_enforces_nmr_quality_and_post_break_gap_runs() {
+        let n = 40usize;
+        let base_atoms = vec![
+            pvault_3d::nerf::BackboneResidueAtoms {
+                n: [0.0, 0.0, 0.0],
+                ca: [1.5, 0.0, 0.0],
+                c: [2.5, 1.0, 0.0],
+                o: [2.5, 2.2, 0.0],
+                cb: [1.5, -1.0, 0.0],
+            };
+            n
+        ];
+        let residues = vec![Residue::A; n];
+        // Post-break atom_idx values:
+        // - 10 == s0 -> boundary break BEFORE slice, MUST be dropped (would rebase to invalid 0)
+        // - 15 in (10, 30) -> interior break, MUST be retained and rebased to 5
+        // - 29 == e0 - 1 -> interior break before last residue, MUST be retained and rebased to 19
+        // - 30 == e0 -> break AFTER slice, MUST be dropped
+        let gap_runs = vec![
+            PolymerGapRun {
+                atom_idx: 10,
+                missing_residues: 2,
+            },
+            PolymerGapRun {
+                atom_idx: 15,
+                missing_residues: 3,
+            },
+            PolymerGapRun {
+                atom_idx: 29,
+                missing_residues: 1,
+            },
+            PolymerGapRun {
+                atom_idx: 30,
+                missing_residues: 4,
+            },
+        ];
+
+        // 1. Canonical Solution NMR elision (is_experimental=true, quality_q empty) preserved.
+        let nmr_bb = ResolvedBackbone {
+            residues: residues.clone(),
+            atoms0: base_atoms.clone(),
+            gap_runs: gap_runs.clone(),
+            is_experimental: true,
+            quality_q: Vec::new(),
+            oligomer_interface_mask: Some((0..n).map(|i| i % 2 == 0).collect()),
+        };
+        let sliced = slice_resolved_backbone_span(&nmr_bb, 10, 30, 64).expect("NMR slice succeeds");
+        assert_eq!(sliced.residues.len(), 20);
+        assert_eq!(sliced.atoms0.len(), 20);
+        assert!(sliced.quality_q.is_empty());
+        assert_eq!(
+            sliced.oligomer_interface_mask.as_deref().map(<[bool]>::len),
+            Some(20)
+        );
+        assert_eq!(
+            sliced.gap_runs,
+            vec![
+                PolymerGapRun {
+                    atom_idx: 5,
+                    missing_residues: 3,
+                },
+                PolymerGapRun {
+                    atom_idx: 19,
+                    missing_residues: 1,
+                },
+            ]
+        );
+
+        // 2. Non-empty quality_q sliced cleanly when len == n.
+        let pred_bb = ResolvedBackbone {
+            residues: residues.clone(),
+            atoms0: base_atoms.clone(),
+            gap_runs: Vec::new(),
+            is_experimental: false,
+            quality_q: (0..n).map(|i| u8::try_from(50 + i).unwrap_or(99)).collect(),
+            oligomer_interface_mask: None,
+        };
+        let sliced_pred =
+            slice_resolved_backbone_span(&pred_bb, 10, 30, 64).expect("predicted slice");
+        assert_eq!(sliced_pred.quality_q.len(), 20);
+        assert_eq!(sliced_pred.quality_q[0], 60);
+        assert_eq!(sliced_pred.quality_q[19], 79);
+
+        // 3. Malformed non-empty quality_q (0 < len != n) MUST fail closed (never degrade to NMR).
+        let malformed_bb = ResolvedBackbone {
+            residues,
+            atoms0: base_atoms,
+            gap_runs: Vec::new(),
+            is_experimental: true,
+            quality_q: vec![80; 12],
+            oligomer_interface_mask: None,
+        };
+        assert!(slice_resolved_backbone_span(&malformed_bb, 10, 30, 64).is_none());
     }
 }

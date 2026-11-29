@@ -761,6 +761,7 @@ pub(super) fn build_per_chain_tax_csrs_and_pssms<S: VaultStorage>(
                         pass_mode: query.pass_mode,
                         candidate_seqs: None,
                         external_seed_centroids: &[],
+                        centroid_len_bounds_override: None,
                     },
                 );
                 searched.truncate(max_clusters);

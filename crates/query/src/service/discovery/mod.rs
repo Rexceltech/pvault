@@ -134,6 +134,19 @@ pub fn resolve_aligned_ca_coords_from_p3d(
         .companion_p1d()
         .search_homologous_clusters(anchor_residues, 40, None);
     hits.retain(|h| h.cov_query >= 40 || h.aln_len >= 30);
+    if hits.is_empty()
+        && let Some(host_bounds) = crate::reader::excised_domain_host_bounds(anchor_residues.len())
+    {
+        let params = HomologSearchParams {
+            min_pct_id: 40,
+            centroid_len_bounds_override: Some(host_bounds),
+            ..HomologSearchParams::default()
+        };
+        hits = p3d
+            .companion_p1d()
+            .search_homologous_clusters_with_params(anchor_residues, &params);
+        hits.retain(|h| h.cov_query >= crate::reader::POOLED_EPISTASIS_CONTAINED_MIN_QUERY_COV_PCT);
+    }
     hits.sort_by(|a, b| {
         b.pct_id_to_query
             .cmp(&a.pct_id_to_query)
@@ -663,6 +676,7 @@ impl<S: VaultStorage> VaultService<S> {
             pass_mode: params.pass_mode,
             candidate_seqs: active_mask,
             external_seed_centroids: params.external_seed_centroids,
+            centroid_len_bounds_override: params.centroid_len_bounds_override,
         };
         let hits = self
             .reader
