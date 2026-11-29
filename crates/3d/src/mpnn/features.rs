@@ -13,10 +13,16 @@ use crate::mpnn::format::{MAX_MPNN_K_NEIGHBORS, MAX_MPNN_MAX_REL_POS, MpnnWeight
 use crate::mpnn::kernel::{
     MpnnScratch, PackedWeights, add_and_layer_norm_in_place, exp_neg_f32, matmul_nt_packed,
 };
-use crate::mpnn::{MpnnBackboneInput, MpnnInputError};
+use crate::mpnn::{
+    MEMBRANE_INTERFACE_FLANK_RESIDUES, MembraneResidueLabel, MpnnBackboneInput, MpnnInputError,
+};
 use crate::nerf::{BackboneResidueAtoms, canonicalize_polymer_gap_runs};
 use crate::state3di::{CA_BLOCK_LEN, CA_BLOCK_MIN_CHAIN_LEN, CaBlockAabb};
 use core::cmp::Ordering;
+use pvault_core::biophysics::{
+    TopologySpanKind, compute_soluble_core_crop_with_anchors, count_tm_helices_19,
+};
+use pvault_core::types::{PolypeptideSlice, Residue};
 use std::collections::BinaryHeap;
 
 /// Residue tile width for L2-cache-resident edge-feature projection (`B_q <= 16`).
@@ -60,6 +66,15 @@ pub(crate) fn validate_and_build_indices(
     let len = input.atoms.len();
     if len == 0 {
         return Err(MpnnInputError::EmptyBackbone);
+    }
+    if let Some(labels) = input.membrane_labels
+        && labels.len() != len
+    {
+        return Err(MpnnInputError::LengthMismatch {
+            field: "membrane_labels",
+            expected: len,
+            actual: labels.len(),
+        });
     }
     for (i, atom) in input.atoms.iter().enumerate() {
         if !(is_finite_xyz(atom.n)
@@ -348,6 +363,7 @@ pub struct PreparedBackboneFeatures {
     pub(crate) edge_idx: Vec<u32>,
     pub(crate) pos_buckets: Vec<u16>,
     pub(crate) pair_25_dist: Vec<f32>,
+    pub(crate) membrane_labels: Option<Vec<MembraneResidueLabel>>,
 }
 
 impl PreparedBackboneFeatures {
@@ -420,6 +436,96 @@ impl PreparedBackboneFeatures {
     pub fn pair_25_dist(&self) -> &[f32] {
         &self.pair_25_dist
     }
+
+    /// Optional per-residue membrane environment labels (`len == L`, `None` on non-TM chains).
+    #[inline]
+    #[must_use]
+    pub fn membrane_labels(&self) -> Option<&[MembraneResidueLabel]> {
+        self.membrane_labels.as_deref()
+    }
+}
+
+/// Canonical Single Source of Truth constructing per-atom 3-class [`MembraneResidueLabel`]s
+/// (`0 = Soluble`, `1 = Interface`, `2 = Buried`) for Dauparas et al. (2025) `MembraneMPNN`
+/// (`INV-MPNN-MEMBRANE-1`).
+///
+/// 1. Fast-exits `None` with zero heap allocations (`~1 µs`) whenever `count_tm_helices_19 == 0`.
+/// 2. Labels `MEMBRANE_INTERFACE_FLANK_RESIDUES = 4` residues flanking each Hessa et al. (2007)
+///    transmembrane $\alpha$-helix cap as [`MembraneResidueLabel::Interface`] (`~5.5–6.0 Å`
+///    phospholipid headgroup zone; White & Wimley 1999; Lomize et al. 2012), then labels every
+///    TM helix span as [`MembraneResidueLabel::Buried`] (`Buried > Interface > Soluble`).
+/// 3. Projects onto `0..n_atoms` via `ref_to_atom` and activates **iff** at least one modeled 3D
+///    atom is [`MembraneResidueLabel::Buried`] (preventing soluble ectodomain/kinase crystals of
+///    single-pass TM receptors from misrouting into all-`Soluble` `MembraneMPNN`).
+#[must_use]
+pub fn build_atom_membrane_labels(
+    ref_residues: &[Residue],
+    ref_to_atom: &[Option<usize>],
+    n_atoms: usize,
+) -> Option<Vec<MembraneResidueLabel>> {
+    if ref_residues.is_empty() || n_atoms == 0 {
+        return None;
+    }
+    let slice = PolypeptideSlice::full_length(ref_residues);
+    if count_tm_helices_19(slice) == 0 {
+        return None;
+    }
+    let crop = compute_soluble_core_crop_with_anchors(slice, &[]);
+    let seq_len = ref_residues.len();
+    let mut seq_labels = vec![MembraneResidueLabel::Soluble; seq_len];
+    let mut any_seq_tm = false;
+
+    // Pass 1: mark ±4 aa juxtamembrane headgroup interface flanks around every TM helix cap.
+    for ts in &crop.topology_spans {
+        if ts.kind != TopologySpanKind::TransmembraneHelix {
+            continue;
+        }
+        let s0 = usize::from(ts.span.start_1based().saturating_sub(1)).min(seq_len);
+        let e0 = usize::from(ts.span.end_1based()).min(seq_len);
+        if e0 <= s0 {
+            continue;
+        }
+        any_seq_tm = true;
+        let n_flank_start = s0.saturating_sub(MEMBRANE_INTERFACE_FLANK_RESIDUES);
+        seq_labels[n_flank_start..s0].fill(MembraneResidueLabel::Interface);
+        let c_flank_end = e0
+            .saturating_add(MEMBRANE_INTERFACE_FLANK_RESIDUES)
+            .min(seq_len);
+        seq_labels[e0..c_flank_end].fill(MembraneResidueLabel::Interface);
+    }
+    if !any_seq_tm {
+        return None;
+    }
+
+    // Pass 2: mark TM helix cores as Buried (strictly overriding Interface on short < 8 aa loops).
+    for ts in &crop.topology_spans {
+        if ts.kind != TopologySpanKind::TransmembraneHelix {
+            continue;
+        }
+        let s0 = usize::from(ts.span.start_1based().saturating_sub(1)).min(seq_len);
+        let e0 = usize::from(ts.span.end_1based()).min(seq_len);
+        if e0 > s0 {
+            seq_labels[s0..e0].fill(MembraneResidueLabel::Buried);
+        }
+    }
+
+    // Pass 3: project onto model atoms with Buried > Interface > Soluble precedence; require >= 1 Buried atom.
+    let mut atom_labels = vec![MembraneResidueLabel::Soluble; n_atoms];
+    let mut any_buried_atom = false;
+    for (r_idx, &label) in seq_labels.iter().enumerate() {
+        if label == MembraneResidueLabel::Soluble {
+            continue;
+        }
+        if let Some(atom_idx) = ref_to_atom.get(r_idx).copied().flatten()
+            && atom_idx < n_atoms
+        {
+            atom_labels[atom_idx] = atom_labels[atom_idx].join(label);
+            if label == MembraneResidueLabel::Buried {
+                any_buried_atom = true;
+            }
+        }
+    }
+    any_buried_atom.then_some(atom_labels)
 }
 
 #[inline]
@@ -529,6 +635,7 @@ pub fn prepare_backbone_features(
         edge_idx,
         pos_buckets,
         pair_25_dist,
+        membrane_labels: input.membrane_labels.map(<[MembraneResidueLabel]>::to_vec),
     })
 }
 
@@ -871,6 +978,82 @@ mod tests {
                 residue_idx: 4,
                 chain_id: 0
             })
+        );
+
+        // Mismatched membrane_labels slice length fails closed.
+        let bad_labels = [MembraneResidueLabel::Buried; 4];
+        assert_eq!(
+            validate_and_build_indices(
+                &MpnnBackboneInput::single_chain(&atoms).with_membrane_labels(&bad_labels),
+                &mut res_idx,
+                &mut chains
+            ),
+            Err(MpnnInputError::LengthMismatch {
+                field: "membrane_labels",
+                expected: 6,
+                actual: 4,
+            })
+        );
+    }
+
+    #[test]
+    fn build_atom_membrane_labels_precedence_and_unmodeled_gate() {
+        let parse =
+            |s: &str| -> Vec<Residue> { s.bytes().filter_map(Residue::from_ascii).collect() };
+        // 1. Soluble globular sequence -> None (zero-alloc fast path).
+        let soluble = parse("MKDKEEEKKKAAADDDQQRREEKKGGSSDDKKRRQQEEAA");
+        let id_map: Vec<Option<usize>> = (0..soluble.len()).map(Some).collect();
+        assert!(build_atom_membrane_labels(&soluble, &id_map, soluble.len()).is_none());
+
+        // 2. Single-pass TM protein with soluble flanks -> Buried core + ±4 aa Interface flanks.
+        let single_tm = parse("MKDKEEEKKKAAADDDQQRRIILLVVFFLLIIVVLLIIVVFFLLIIVVGGSSDDKKRRQQEEAA");
+        let full_map: Vec<Option<usize>> = (0..single_tm.len()).map(Some).collect();
+        let labels =
+            build_atom_membrane_labels(&single_tm, &full_map, single_tm.len()).expect("tm labels");
+        let first_buried = labels
+            .iter()
+            .position(|&l| l == MembraneResidueLabel::Buried)
+            .expect("buried core");
+        let last_buried = labels
+            .iter()
+            .rposition(|&l| l == MembraneResidueLabel::Buried)
+            .expect("last buried");
+        assert!(last_buried >= first_buried + 15);
+        for &flank in
+            &labels[first_buried.saturating_sub(MEMBRANE_INTERFACE_FLANK_RESIDUES)..first_buried]
+        {
+            assert_eq!(flank, MembraneResidueLabel::Interface);
+        }
+        for &flank in &labels[last_buried + 1
+            ..(last_buried + 1 + MEMBRANE_INTERFACE_FLANK_RESIDUES).min(labels.len())]
+        {
+            assert_eq!(flank, MembraneResidueLabel::Interface);
+        }
+        assert_eq!(labels[0], MembraneResidueLabel::Soluble);
+        assert_eq!(*labels.last().expect("last"), MembraneResidueLabel::Soluble);
+
+        // 3. Unmodeled-TM gate: crystal covering only soluble N-terminal ectodomain (zero Buried
+        //    mapped atoms) MUST return None so it stays on ProteinMPNN.
+        let mut ectodomain_only = vec![None; single_tm.len()];
+        for (i, slot) in ectodomain_only.iter_mut().enumerate().take(first_buried) {
+            *slot = Some(i);
+        }
+        assert!(build_atom_membrane_labels(&single_tm, &ectodomain_only, first_buried).is_none());
+
+        // 4. Short inter-helix loop (< 8 aa): Buried overrides Interface on adjacent TM cores.
+        let two_tm = parse(
+            "MKDKEEEKKKIILLVVFFLLIIVVLLIIVVFFLLIIVVKKRRIILLVVFFLLIIVVLLIIVVFFLLIIVVDDKKRRQQEE",
+        );
+        let two_map: Vec<Option<usize>> = (0..two_tm.len()).map(Some).collect();
+        let two_labels =
+            build_atom_membrane_labels(&two_tm, &two_map, two_tm.len()).expect("two tm");
+        let n_buried = two_labels
+            .iter()
+            .filter(|&&l| l == MembraneResidueLabel::Buried)
+            .count();
+        assert!(
+            n_buried >= 35,
+            "expected two buried TM cores, got {n_buried}"
         );
     }
 }

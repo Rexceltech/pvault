@@ -16,26 +16,29 @@ use core::fmt;
 use pvault_core::types::Residue;
 
 pub use crate::mpnn::features::{
-    PreparedBackboneFeatures, dauparas_virtual_cb, prepare_backbone_features,
+    PreparedBackboneFeatures, build_atom_membrane_labels, dauparas_virtual_cb,
+    prepare_backbone_features,
 };
 pub use crate::mpnn::format::{
     AlignedWeightsBuf, DecLayerWeights, EncLayerWeights, LayerNormWeights, LinearWeights,
-    MAX_MPNN_K_NEIGHBORS, MAX_MPNN_MAX_REL_POS, MpnnConfig, MpnnDtype, MpnnFormatError,
-    MpnnModelKind, MpnnWeightsProof, MpnnWeightsView, PVMPNN_ALIGN, PVMPNN_HEADER_BYTES,
-    PVMPNN_MAGIC, PVMPNN_VERSION, RawMpnnHeader, crc32c_castagnoli, serialize_mpnn_weights,
+    MAX_MPNN_K_NEIGHBORS, MAX_MPNN_MAX_REL_POS, MembraneNodeWeights, MpnnConfig, MpnnDtype,
+    MpnnFormatError, MpnnModelKind, MpnnWeightsProof, MpnnWeightsView, PVMPNN_ALIGN,
+    PVMPNN_HEADER_BYTES, PVMPNN_MAGIC, PVMPNN_VERSION, RawMpnnHeader,
+    canonical_tensor_lengths_for_kind, crc32c_castagnoli, serialize_mpnn_weights,
     validate_mpnn_bytes,
 };
 pub use crate::mpnn::kernel::MpnnScratch;
 pub use crate::mpnn::scoring::{
     DEFAULT_MULTINOISE_COMPANION_WEIGHT, DEFAULT_MULTINOISE_PRIMARY_WEIGHT, MpnnCausalOutput,
     MpnnEncodedBackbone, MpnnTiedDdgOutput, MpnnUnconditionalOutput, MpnnWeightedCheckpoint,
-    canonical_tied_decoding_order, combine_tied_ddg_outputs, encode_backbone,
-    encode_backbone_from_prepared, encode_backbone_with_scratch, forward_causal,
-    forward_causal_from_encoded, score_sequence_causal_multi_order,
-    score_sequence_causal_multi_order_from_encoded, score_single_mutants_tied_ddg,
-    score_single_mutants_tied_ddg_ensemble, score_single_mutants_tied_ddg_from_encoded,
-    score_single_mutants_tied_ddg_from_prepared, score_single_mutants_tied_ddg_weighted_ensemble,
-    tied_tree_bits, unconditional_probs, unconditional_probs_from_encoded,
+    canonical_tied_decoding_order, combine_per_site_membrane_and_soluble_tied_ddg,
+    combine_tied_ddg_outputs, encode_backbone, encode_backbone_from_prepared,
+    encode_backbone_with_scratch, forward_causal, forward_causal_from_encoded,
+    score_sequence_causal_multi_order, score_sequence_causal_multi_order_from_encoded,
+    score_single_mutants_tied_ddg, score_single_mutants_tied_ddg_ensemble,
+    score_single_mutants_tied_ddg_from_encoded, score_single_mutants_tied_ddg_from_prepared,
+    score_single_mutants_tied_ddg_weighted_ensemble, tied_tree_bits, unconditional_probs,
+    unconditional_probs_from_encoded,
 };
 
 /// Hard per-chain residue ceiling for `ProteinMPNN` / `SolubleMPNN` audit & rescue execution
@@ -49,6 +52,55 @@ pub const MPNN_ALPHABET: &[u8; 21] = b"ACDEFGHIKLMNPQRSTVWYX";
 pub const MPNN_CANONICAL_AA_COUNT: usize = 20;
 /// Total `ProteinMPNN` vocabulary size (`20` canonical + `1` unknown `'X'`).
 pub const MPNN_VOCAB_SIZE: usize = 21;
+
+/// Number of categorical per-residue membrane environment classes in Dauparas et al. (2025)
+/// `per_residue_label_membrane_mpnn` (`0 = Soluble`, `1 = Interface`, `2 = Buried`).
+pub const MEMBRANE_NUM_CLASSES: usize = 3;
+
+/// Number of juxtamembrane residues flanking each Hessa et al. (2007) TM helix cap labeled as
+/// [`MembraneResidueLabel::Interface`] (`4 aa` ≈ `5.5–6.0 Å` phospholipid headgroup interface zone;
+/// White & Wimley 1999; Lomize et al. 2012; `INV-MPNN-MEMBRANE-1`).
+pub const MEMBRANE_INTERFACE_FLANK_RESIDUES: usize = 4;
+
+/// Closed 3-variant per-residue transmembrane environment label for Dauparas et al. (2025)
+/// *Nature Methods* `per_residue_label_membrane_mpnn` (`INV-MPNN-MEMBRANE-1`).
+///
+/// Discriminants match `dauparas/LigandMPNN` `run.py` / `ProteinFeaturesMembrane(num_classes=3)`
+/// exact one-hot indices (`0 = Soluble/other`, `1 = Interface`, `2 = Buried`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MembraneResidueLabel {
+    /// Aqueous / soluble / non-membrane residue (class index `0`).
+    #[default]
+    Soluble = 0,
+    /// Membrane-water phospholipid headgroup interface residue (class index `1`).
+    Interface = 1,
+    /// Hydrophobic lipid-bilayer transmembrane core residue (class index `2`).
+    Buried = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<MembraneResidueLabel>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<MembraneResidueLabel>>() == 1);
+
+impl MembraneResidueLabel {
+    /// Returns the canonical `dauparas/LigandMPNN` one-hot class index in `0..3`.
+    #[inline]
+    #[must_use]
+    pub const fn as_usize(self) -> usize {
+        self as usize
+    }
+
+    /// Idempotent precedence join (`Buried > Interface > Soluble`).
+    #[inline]
+    #[must_use]
+    pub const fn join(self, other: Self) -> Self {
+        if (self as u8) >= (other as u8) {
+            self
+        } else {
+            other
+        }
+    }
+}
 
 // Compile-time bijection proof between `pvault_core::types::Residue` (0..=19) and `MPNN_ALPHABET`.
 const _: () = {
@@ -110,7 +162,7 @@ impl MpnnToken {
     }
 }
 
-/// Borrowed backbone geometry and polymer-indexing input for `ProteinMPNN` / `SolubleMPNN`.
+/// Borrowed backbone geometry and polymer-indexing input for `ProteinMPNN` / `SolubleMPNN` / `MembraneMPNN`.
 #[derive(Copy, Clone, Debug)]
 pub struct MpnnBackboneInput<'a> {
     /// Per-residue heavy backbone atoms (`N, Ca, C, O` are read; virtual `Cb` is computed via the
@@ -122,6 +174,10 @@ pub struct MpnnBackboneInput<'a> {
     pub chain_ids: Option<&'a [u16]>,
     /// Optional missing-density polymer gap runs advancing canonical intra-chain residue indices.
     pub gap_runs: &'a [PolymerGapRun],
+    /// Optional per-residue transmembrane environment labels (`len == atoms.len()`) for
+    /// [`MpnnModelKind::MembraneMpnn`] (`None` defaults every residue to
+    /// [`MembraneResidueLabel::Soluble`]; ignored with zero overhead on non-membrane models).
+    pub membrane_labels: Option<&'a [MembraneResidueLabel]>,
 }
 
 impl<'a> MpnnBackboneInput<'a> {
@@ -133,6 +189,7 @@ impl<'a> MpnnBackboneInput<'a> {
             atoms,
             chain_ids: None,
             gap_runs: &[],
+            membrane_labels: None,
         }
     }
 
@@ -149,6 +206,17 @@ impl<'a> MpnnBackboneInput<'a> {
     #[must_use]
     pub const fn with_gap_runs(mut self, gap_runs: &'a [PolymerGapRun]) -> Self {
         self.gap_runs = gap_runs;
+        self
+    }
+
+    /// Attaches per-residue membrane environment labels for [`MpnnModelKind::MembraneMpnn`].
+    #[inline]
+    #[must_use]
+    pub const fn with_membrane_labels(
+        mut self,
+        membrane_labels: &'a [MembraneResidueLabel],
+    ) -> Self {
+        self.membrane_labels = Some(membrane_labels);
         self
     }
 }

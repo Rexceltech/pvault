@@ -566,11 +566,10 @@ impl DeletionScoreRequest<'_> {
                     }
                     let beta = site.reliability.burial_fraction();
                     let vol = normalized_residue_volume(self.ref_res_at(col));
-                    let m_tm = if site.reliability.membrane.is_transmembrane() {
-                        INDEL_3D_TM_MPNN_ATTENUATION
-                    } else {
-                        1.0
-                    };
+                    let m_tm = site
+                        .reliability
+                        .membrane
+                        .tm_mpnn_attenuation_factor(INDEL_3D_TM_MPNN_ATTENUATION);
                     let m_iface = site
                         .reliability
                         .oligomer_interface_mpnn_scale(ctx.msa_context);
@@ -1028,11 +1027,10 @@ pub(super) fn score_mpnn_3d_deletion_run(req: &Mpnn3dDeletionRequest<'_>) -> (f3
                 }
                 let beta = site.reliability.burial_fraction();
                 let vol = normalized_residue_volume(req.ref_residues[r]);
-                let m_tm = if site.reliability.membrane.is_transmembrane() {
-                    INDEL_3D_TM_MPNN_ATTENUATION
-                } else {
-                    1.0
-                };
+                let m_tm = site
+                    .reliability
+                    .membrane
+                    .tm_mpnn_attenuation_factor(INDEL_3D_TM_MPNN_ATTENUATION);
                 let m_iface = site
                     .reliability
                     .oligomer_interface_mpnn_scale(MsaFusionContext::ZERO);

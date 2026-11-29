@@ -8,9 +8,12 @@
 
 use memmap2::Mmap;
 use pvault_3d::mpnn::{
-    MpnnConfig, MpnnFormatError, MpnnModelKind, MpnnWeightsProof, MpnnWeightsView,
-    validate_mpnn_bytes,
+    MembraneResidueLabel, MpnnBackboneInput, MpnnConfig, MpnnFormatError, MpnnModelKind,
+    MpnnScratch, MpnnSequenceInput, MpnnTiedDdgOutput, MpnnWeightsProof, MpnnWeightsView,
+    score_single_mutants_tied_ddg, validate_mpnn_bytes,
 };
+use pvault_core::epistasis::MpnnMembranePriorMode;
+use pvault_core::types::Residue;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -26,12 +29,17 @@ pub const PROTEIN_MPNN_002_WEIGHTS_FILENAME: &str = "proteinmpnn_v48_002.pvmpnn"
 /// Canonical filename for Goverde et al. (2024) `SolubleMPNN` (`soluble_v_48_020`) `PVMPNN01` weights.
 pub const SOLUBLE_MPNN_WEIGHTS_FILENAME: &str = "solublempnn_v48_020.pvmpnn";
 
+/// Canonical filename for Dauparas et al. (2025) *Nature Methods* `per_residue_label_membrane_mpnn`
+/// (`v_48_020`) `PVMPNN01` weights (`INV-MPNN-MEMBRANE-1`).
+pub const MEMBRANE_MPNN_WEIGHTS_FILENAME: &str = "membrane_mpnn_v48_020.pvmpnn";
+
 /// Environment variable overriding implicit `.pvmpnn` weight directory auto-discovery.
 pub const PVAULT_MPNN_DIR_ENV: &str = "PVAULT_MPNN_DIR";
 
 /// Zero-copy read-only `Arc<Mmap>` handle to a single validated `PVMPNN01` weight sidecar,
-/// optionally paired with a geometry-compatible multi-noise companion (`INV-MPNN-WAVE2-MMAP-1`,
-/// `INV-MPNN-SITE-GATE-MULTINOISE-1`).
+/// optionally paired with a geometry-compatible multi-noise companion (`v_48_002`) and/or
+/// transmembrane-conditioned `MembraneMPNN` specialist (`INV-MPNN-WAVE2-MMAP-1`,
+/// `INV-MPNN-SITE-GATE-MULTINOISE-1`, `INV-MPNN-MEMBRANE-1`).
 #[derive(Clone, Debug)]
 pub struct MappedMpnnWeights {
     mmap: Arc<Mmap>,
@@ -40,6 +48,7 @@ pub struct MappedMpnnWeights {
     config: MpnnConfig,
     source_path: PathBuf,
     companion: Option<Arc<Self>>,
+    membrane: Option<Arc<Self>>,
 }
 
 impl MappedMpnnWeights {
@@ -103,14 +112,25 @@ impl MappedMpnnWeights {
             config,
             source_path: path.to_path_buf(),
             companion: None,
+            membrane: None,
         })
     }
 
     /// Attaches a validated single-level multi-noise companion handle (e.g., `v_48_002` paired
-    /// alongside `v_48_020`), verifying non-recursive nesting and identical shared geometry
-    /// `(k_neighbors, max_rel_pos)` (`INV-MPNN-SITE-GATE-MULTINOISE-1`).
+    /// alongside `v_48_020`), verifying non-recursive nesting, matching non-membrane `model_kind`,
+    /// and identical shared geometry `(k_neighbors, max_rel_pos)` (`INV-MPNN-SITE-GATE-MULTINOISE-1`,
+    /// `INV-MPNN-MEMBRANE-1`).
     pub fn with_companion(mut self, companion: Arc<Self>) -> anyhow::Result<Self> {
-        if self.companion.is_some() || companion.companion.is_some() {
+        if self.kind == MpnnModelKind::MembraneMpnn || companion.kind != self.kind {
+            anyhow::bail!(
+                "Incompatible MPNN companion model_kind ({:?} paired onto {:?}) for '{}'",
+                companion.kind,
+                self.kind,
+                self.source_path.display()
+            );
+        }
+        if self.companion.is_some() || companion.companion.is_some() || companion.membrane.is_some()
+        {
             anyhow::bail!(
                 "Nested MPNN companion attachment rejected for '{}'",
                 self.source_path.display()
@@ -130,6 +150,41 @@ impl MappedMpnnWeights {
             );
         }
         self.companion = Some(companion);
+        Ok(self)
+    }
+
+    /// Attaches a validated transmembrane-conditioned [`MpnnModelKind::MembraneMpnn`] specialist
+    /// onto a [`MpnnModelKind::ProteinMpnn`] primary handle (may coexist with `companion`),
+    /// verifying single-level non-nesting and identical `(k_neighbors, max_rel_pos)`
+    /// (`INV-MPNN-MEMBRANE-1`).
+    pub fn with_membrane(mut self, membrane: Arc<Self>) -> anyhow::Result<Self> {
+        if self.kind != MpnnModelKind::ProteinMpnn || membrane.kind != MpnnModelKind::MembraneMpnn {
+            anyhow::bail!(
+                "PVMPNN01 membrane attachment requires ProteinMpnn primary + MembraneMpnn specialist (got {:?} + {:?})",
+                self.kind,
+                membrane.kind
+            );
+        }
+        if self.membrane.is_some() || membrane.companion.is_some() || membrane.membrane.is_some() {
+            anyhow::bail!(
+                "Nested MPNN membrane attachment rejected for '{}'",
+                self.source_path.display()
+            );
+        }
+        if self.config.k_neighbors != membrane.config.k_neighbors
+            || self.config.max_rel_pos != membrane.config.max_rel_pos
+        {
+            anyhow::bail!(
+                "PVMPNN01 membrane specialist '{}' geometry (k={}, max_rel_pos={}) disagrees with primary '{}' (k={}, max_rel_pos={})",
+                membrane.source_path.display(),
+                membrane.config.k_neighbors,
+                membrane.config.max_rel_pos,
+                self.source_path.display(),
+                self.config.k_neighbors,
+                self.config.max_rel_pos
+            );
+        }
+        self.membrane = Some(membrane);
         Ok(self)
     }
 
@@ -162,6 +217,20 @@ impl MappedMpnnWeights {
         self.companion.as_ref()
     }
 
+    /// Returns the attached transmembrane-conditioned `MembraneMPNN` specialist handle, if any.
+    #[inline]
+    #[must_use]
+    pub fn membrane(&self) -> Option<&Arc<Self>> {
+        self.membrane.as_ref()
+    }
+
+    /// Borrows a `< 1 µs` zero-copy [`MpnnWeightsView`] over the attached `MembraneMPNN`
+    /// specialist, or `Ok(None)` when no `MembraneMPNN` specialist is attached.
+    #[inline]
+    pub fn membrane_view(&self) -> Result<Option<MpnnWeightsView<'_>>, MpnnFormatError> {
+        self.membrane.as_deref().map(Self::primary_view).transpose()
+    }
+
     /// Returns the validated [`MpnnModelKind`].
     #[inline]
     #[must_use]
@@ -185,75 +254,77 @@ impl MappedMpnnWeights {
 }
 
 /// Container holding optional zero-copy `ProteinMPNN` (`v_48_020` + optional `v_48_002` multi-noise
-/// companion) and `SolubleMPNN` weight handles (`0 B` weight RAM and `is_empty() == true` when
-/// weights are not installed; `INV-MPNN-SITE-GATE-MULTINOISE-1`).
+/// companion), `MembraneMPNN` (`per_residue_label_membrane_mpnn_v_48_020`), and `SolubleMPNN`
+/// weight handles (`0 B` weight RAM and `is_empty() == true` when weights are not installed;
+/// `INV-MPNN-SITE-GATE-MULTINOISE-1`, `INV-MPNN-MEMBRANE-1`).
 #[derive(Clone, Debug, Default)]
 pub struct MpnnModelSet {
     protein_mpnn: Option<Arc<MappedMpnnWeights>>,
     protein_mpnn_002: Option<Arc<MappedMpnnWeights>>,
     soluble_mpnn: Option<Arc<MappedMpnnWeights>>,
+    membrane_mpnn: Option<Arc<MappedMpnnWeights>>,
 }
 
 impl MpnnModelSet {
-    /// Constructs a set from explicit optional primary `ProteinMPNN` and `SolubleMPNN` handles.
+    /// Constructs a set from explicit optional primary `ProteinMPNN` and `SolubleMPNN` handles,
+    /// extracting attached `companion()` and `membrane()` handles coherently from `protein_mpnn`.
     #[must_use]
     pub fn new(
         protein_mpnn: Option<Arc<MappedMpnnWeights>>,
         soluble_mpnn: Option<Arc<MappedMpnnWeights>>,
     ) -> Self {
         let protein_mpnn_002 = protein_mpnn.as_ref().and_then(|w| w.companion().cloned());
+        let membrane_mpnn = protein_mpnn.as_ref().and_then(|w| w.membrane().cloned());
         Self {
             protein_mpnn,
             protein_mpnn_002,
             soluble_mpnn,
+            membrane_mpnn,
         }
     }
 
-    /// Constructs a set from explicit `v_48_020`, optional `v_48_002`, and `SolubleMPNN` handles,
-    /// pairing `v_48_002` as companion on `v_48_020` when both are provided (or promoting standalone
-    /// `v_48_002` as primary when `v_48_020` is absent).
+    /// Constructs a set from explicit `v_48_020`, optional `v_48_002`, `SolubleMPNN`, and
+    /// `MembraneMPNN` handles, attaching both `v_48_002` (`companion`) and `MembraneMPNN`
+    /// (`membrane`) onto the primary `ProteinMPNN` handle before `Arc::new` (`INV-MPNN-MEMBRANE-1`).
     pub fn with_multi_noise(
         protein_020: Option<MappedMpnnWeights>,
         protein_002: Option<MappedMpnnWeights>,
         soluble_mpnn: Option<Arc<MappedMpnnWeights>>,
+        membrane_mpnn: Option<MappedMpnnWeights>,
     ) -> anyhow::Result<Self> {
-        match (protein_020, protein_002) {
+        let membrane_arc = membrane_mpnn.map(Arc::new);
+        let (primary_raw, protein_mpnn_002) = match (protein_020, protein_002) {
             (Some(w020), Some(w002)) => {
                 let comp = Arc::new(w002);
-                let paired = Arc::new(w020.with_companion(Arc::clone(&comp))?);
-                Ok(Self {
-                    protein_mpnn: Some(paired),
-                    protein_mpnn_002: Some(comp),
-                    soluble_mpnn,
-                })
+                let paired = w020.with_companion(Arc::clone(&comp))?;
+                (Some(paired), Some(comp))
             }
-            (Some(w020), None) => Ok(Self {
-                protein_mpnn: Some(Arc::new(w020)),
-                protein_mpnn_002: None,
-                soluble_mpnn,
-            }),
-            (None, Some(w002)) => Ok(Self {
-                protein_mpnn: Some(Arc::new(w002)),
-                protein_mpnn_002: None,
-                soluble_mpnn,
-            }),
-            (None, None) => Ok(Self {
-                protein_mpnn: None,
-                protein_mpnn_002: None,
-                soluble_mpnn,
-            }),
-        }
+            (Some(w020), None) => (Some(w020), None),
+            (None, Some(w002)) => (Some(w002), None),
+            (None, None) => (None, None),
+        };
+        let protein_mpnn = match (primary_raw, membrane_arc.as_ref()) {
+            (Some(prim), Some(mem)) => Some(Arc::new(prim.with_membrane(Arc::clone(mem))?)),
+            (Some(prim), None) => Some(Arc::new(prim)),
+            (None, _) => None,
+        };
+        Ok(Self {
+            protein_mpnn,
+            protein_mpnn_002,
+            soluble_mpnn,
+            membrane_mpnn: membrane_arc,
+        })
     }
 
-    /// Returns `true` iff neither `ProteinMPNN` nor `SolubleMPNN` is loaded.
+    /// Returns `true` iff none of `ProteinMPNN`, `SolubleMPNN`, or `MembraneMPNN` is loaded.
     #[inline]
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.protein_mpnn.is_none() && self.soluble_mpnn.is_none()
+        self.protein_mpnn.is_none() && self.soluble_mpnn.is_none() && self.membrane_mpnn.is_none()
     }
 
     /// Returns the mapped primary `ProteinMPNN` handle for fitness / batch / DMS scoring
-    /// (carrying the validated `v_48_002` companion when both checkpoints are installed).
+    /// (carrying validated `v_48_002` companion and `MembraneMPNN` specialist handles when installed).
     #[inline]
     #[must_use]
     pub fn protein_mpnn(&self) -> Option<&Arc<MappedMpnnWeights>> {
@@ -266,6 +337,13 @@ impl MpnnModelSet {
     #[must_use]
     pub fn protein_mpnn_002(&self) -> Option<&Arc<MappedMpnnWeights>> {
         self.protein_mpnn_002.as_ref()
+    }
+
+    /// Returns the mapped `MembraneMPNN` (`per_residue_label_membrane_mpnn_v_48_020`) handle if loaded.
+    #[inline]
+    #[must_use]
+    pub fn membrane_mpnn(&self) -> Option<&Arc<MappedMpnnWeights>> {
+        self.membrane_mpnn.as_ref()
     }
 
     /// Returns the number of active `ProteinMPNN` fitness checkpoints (`0`, `1`, or `2`).
@@ -287,7 +365,7 @@ impl MpnnModelSet {
     }
 
     /// Returns the preferred `PROSS` rescue model handle: `SolubleMPNN` when present, falling back
-    /// cleanly to `ProteinMPNN` when only `proteinmpnn_v48_020.pvmpnn` is installed.
+    /// cleanly to `ProteinMPNN` when only `proteinmpnn_v48_020.pvmpnn` is installed (never `MembraneMPNN`).
     #[inline]
     #[must_use]
     pub fn rescue_weights(&self) -> Option<(&Arc<MappedMpnnWeights>, MpnnModelKind)> {
@@ -301,11 +379,12 @@ impl MpnnModelSet {
     }
 
     /// Strict fail-closed loader for an explicit `--mpnn-dir <DIR>` CLI flag
-    /// (`INV-MPNN-WAVE2-MMAP-1`, `INV-MPNN-SITE-GATE-MULTINOISE-1`).
+    /// (`INV-MPNN-WAVE2-MMAP-1`, `INV-MPNN-SITE-GATE-MULTINOISE-1`, `INV-MPNN-MEMBRANE-1`).
     ///
     /// Fails closed if `dir` is not an existing directory, if any recognized `.pvmpnn` file in
     /// `dir` fails validation (corrupt, truncated, non-finite, wrong `MpnnModelKind`, or
-    /// geometry-incompatible `v_48_002`), OR if zero recognized `.pvmpnn` files exist in `dir`.
+    /// geometry-incompatible `v_48_002` / `membrane_mpnn_v48_020`), OR if zero recognized
+    /// `.pvmpnn` files exist in `dir`.
     pub fn discover_from_dir_strict(dir: &Path) -> anyhow::Result<Self> {
         if !dir.is_dir() {
             anyhow::bail!(
@@ -313,41 +392,32 @@ impl MpnnModelSet {
                 dir.display()
             );
         }
-        let protein_path = dir.join(PROTEIN_MPNN_WEIGHTS_FILENAME);
-        let protein_002_path = dir.join(PROTEIN_MPNN_002_WEIGHTS_FILENAME);
-        let soluble_path = dir.join(SOLUBLE_MPNN_WEIGHTS_FILENAME);
-        let protein_020 = if protein_path.exists() {
-            Some(MappedMpnnWeights::open_path(
-                &protein_path,
-                Some(MpnnModelKind::ProteinMpnn),
-            )?)
-        } else {
-            None
-        };
-        let protein_002 = if protein_002_path.exists() {
-            Some(MappedMpnnWeights::open_path(
-                &protein_002_path,
-                Some(MpnnModelKind::ProteinMpnn),
-            )?)
-        } else {
-            None
-        };
-        let soluble_mpnn = if soluble_path.exists() {
-            Some(Arc::new(MappedMpnnWeights::open_path(
-                &soluble_path,
-                Some(MpnnModelKind::SolubleMpnn),
-            )?))
-        } else {
-            None
-        };
-        let set = Self::with_multi_noise(protein_020, protein_002, soluble_mpnn)?;
+        let protein_020 = open_if_exists_strict(
+            &dir.join(PROTEIN_MPNN_WEIGHTS_FILENAME),
+            MpnnModelKind::ProteinMpnn,
+        )?;
+        let protein_002 = open_if_exists_strict(
+            &dir.join(PROTEIN_MPNN_002_WEIGHTS_FILENAME),
+            MpnnModelKind::ProteinMpnn,
+        )?;
+        let soluble_mpnn = open_if_exists_strict(
+            &dir.join(SOLUBLE_MPNN_WEIGHTS_FILENAME),
+            MpnnModelKind::SolubleMpnn,
+        )?
+        .map(Arc::new);
+        let membrane_mpnn = open_if_exists_strict(
+            &dir.join(MEMBRANE_MPNN_WEIGHTS_FILENAME),
+            MpnnModelKind::MembraneMpnn,
+        )?;
+        let set = Self::with_multi_noise(protein_020, protein_002, soluble_mpnn, membrane_mpnn)?;
         if set.is_empty() {
             anyhow::bail!(
-                "Explicit --mpnn-dir '{}' contains none of '{}', '{}', or '{}'",
+                "Explicit --mpnn-dir '{}' contains none of '{}', '{}', '{}', or '{}'",
                 dir.display(),
                 PROTEIN_MPNN_WEIGHTS_FILENAME,
                 PROTEIN_MPNN_002_WEIGHTS_FILENAME,
-                SOLUBLE_MPNN_WEIGHTS_FILENAME
+                SOLUBLE_MPNN_WEIGHTS_FILENAME,
+                MEMBRANE_MPNN_WEIGHTS_FILENAME
             );
         }
         Ok(set)
@@ -355,13 +425,13 @@ impl MpnnModelSet {
 
     /// Fail-open implicit auto-discovery probing `PVAULT_MPNN_DIR` (if set), `<base_dir>/mpnn/`,
     /// and `<base_dir>/` in precedence order (`INV-INGEST-OVER-STARTUP`,
-    /// `INV-MPNN-SITE-GATE-MULTINOISE-1`).
+    /// `INV-MPNN-SITE-GATE-MULTINOISE-1`, `INV-MPNN-MEMBRANE-1`).
     ///
-    /// Enforces same-directory pairing: once `proteinmpnn_v48_020.pvmpnn` is found in directory
-    /// `D`, `proteinmpnn_v48_002.pvmpnn` is probed strictly inside `D` (never cross-mixing an
-    /// override directory with a fallback directory). Missing files degrade silently to 1-checkpoint
-    /// mode or `None`; corrupt/incompatible files emit a single `eprintln!` diagnostic without
-    /// aborting startup.
+    /// Enforces strict same-directory pairing across the fitness bundle (`proteinmpnn_v48_020`,
+    /// `proteinmpnn_v48_002`, and `membrane_mpnn_v48_020`): once any fitness sidecar is found in
+    /// directory `D`, its companions are probed strictly inside `D` (never cross-mixing an
+    /// override directory with a fallback directory), and incompatible membrane sidecars are
+    /// dropped cleanly so `set.membrane_mpnn()` and `set.protein_mpnn().membrane()` never diverge.
     #[must_use]
     pub fn discover_optional(base_dir: &Path) -> Self {
         let mut candidate_dirs: Vec<PathBuf> = Vec::with_capacity(3);
@@ -373,31 +443,28 @@ impl MpnnModelSet {
 
         let mut protein_mpnn: Option<Arc<MappedMpnnWeights>> = None;
         let mut protein_mpnn_002: Option<Arc<MappedMpnnWeights>> = None;
+        let mut membrane_mpnn: Option<Arc<MappedMpnnWeights>> = None;
         let mut soluble_mpnn: Option<Arc<MappedMpnnWeights>> = None;
         for dir in &candidate_dirs {
             if !dir.is_dir() {
                 continue;
             }
-            if protein_mpnn.is_none() {
-                let (prim, comp) = discover_optional_protein_pair_in_dir(dir);
-                protein_mpnn = prim;
-                protein_mpnn_002 = comp;
+            if protein_mpnn.is_none() && membrane_mpnn.is_none() {
+                let bundle = discover_optional_fitness_bundle_in_dir(dir);
+                protein_mpnn = bundle.protein_mpnn;
+                protein_mpnn_002 = bundle.protein_mpnn_002;
+                membrane_mpnn = bundle.membrane_mpnn;
             }
             if soluble_mpnn.is_none() {
-                let p = dir.join(SOLUBLE_MPNN_WEIGHTS_FILENAME);
-                if p.is_file() {
-                    match MappedMpnnWeights::open_path(&p, Some(MpnnModelKind::SolubleMpnn)) {
-                        Ok(w) => soluble_mpnn = Some(Arc::new(w)),
-                        Err(err) => {
-                            eprintln!(
-                                "[pvault] warning: skipping invalid SolubleMPNN sidecar '{}': {err}",
-                                p.display()
-                            );
-                        }
-                    }
-                }
+                soluble_mpnn = open_optional_in_dir(
+                    dir,
+                    SOLUBLE_MPNN_WEIGHTS_FILENAME,
+                    MpnnModelKind::SolubleMpnn,
+                    "SolubleMPNN",
+                )
+                .map(Arc::new);
             }
-            if protein_mpnn.is_some() && soluble_mpnn.is_some() {
+            if (protein_mpnn.is_some() || membrane_mpnn.is_some()) && soluble_mpnn.is_some() {
                 break;
             }
         }
@@ -405,6 +472,7 @@ impl MpnnModelSet {
             protein_mpnn,
             protein_mpnn_002,
             soluble_mpnn,
+            membrane_mpnn,
         }
     }
 
@@ -429,88 +497,296 @@ impl MpnnModelSet {
     }
 }
 
-fn discover_optional_protein_pair_in_dir(
+struct DiscoveredFitnessBundle {
+    protein_mpnn: Option<Arc<MappedMpnnWeights>>,
+    protein_mpnn_002: Option<Arc<MappedMpnnWeights>>,
+    membrane_mpnn: Option<Arc<MappedMpnnWeights>>,
+}
+
+fn open_if_exists_strict(
+    path: &Path,
+    expected_kind: MpnnModelKind,
+) -> anyhow::Result<Option<MappedMpnnWeights>> {
+    if path.exists() {
+        Ok(Some(MappedMpnnWeights::open_path(
+            path,
+            Some(expected_kind),
+        )?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn open_optional_in_dir(
     dir: &Path,
-) -> (
-    Option<Arc<MappedMpnnWeights>>,
-    Option<Arc<MappedMpnnWeights>>,
-) {
-    let p020 = dir.join(PROTEIN_MPNN_WEIGHTS_FILENAME);
-    let w020 = if p020.is_file() {
-        match MappedMpnnWeights::open_path(&p020, Some(MpnnModelKind::ProteinMpnn)) {
-            Ok(w) => Some(w),
-            Err(err) => {
-                eprintln!(
-                    "[pvault] warning: skipping invalid ProteinMPNN sidecar '{}': {err}",
-                    p020.display()
-                );
-                None
-            }
+    filename: &str,
+    expected_kind: MpnnModelKind,
+    label: &str,
+) -> Option<MappedMpnnWeights> {
+    let path = dir.join(filename);
+    if !path.is_file() {
+        return None;
+    }
+    match MappedMpnnWeights::open_path(&path, Some(expected_kind)) {
+        Ok(w) => Some(w),
+        Err(err) => {
+            eprintln!(
+                "[pvault] warning: skipping invalid {label} sidecar '{}': {err}",
+                path.display()
+            );
+            None
         }
-    } else {
-        None
-    };
+    }
+}
 
-    let p002 = dir.join(PROTEIN_MPNN_002_WEIGHTS_FILENAME);
-    let w002 = if p002.is_file() {
-        match MappedMpnnWeights::open_path(&p002, Some(MpnnModelKind::ProteinMpnn)) {
-            Ok(w) => Some(w),
-            Err(err) => {
-                eprintln!(
-                    "[pvault] warning: skipping invalid ProteinMPNN v_48_002 sidecar '{}': {err}",
-                    p002.display()
-                );
-                None
-            }
-        }
-    } else {
-        None
-    };
+fn discover_optional_fitness_bundle_in_dir(dir: &Path) -> DiscoveredFitnessBundle {
+    let w020 = open_optional_in_dir(
+        dir,
+        PROTEIN_MPNN_WEIGHTS_FILENAME,
+        MpnnModelKind::ProteinMpnn,
+        "ProteinMPNN",
+    );
+    let w002 = open_optional_in_dir(
+        dir,
+        PROTEIN_MPNN_002_WEIGHTS_FILENAME,
+        MpnnModelKind::ProteinMpnn,
+        "ProteinMPNN v_48_002",
+    );
+    let w_mem = open_optional_in_dir(
+        dir,
+        MEMBRANE_MPNN_WEIGHTS_FILENAME,
+        MpnnModelKind::MembraneMpnn,
+        "MembraneMPNN",
+    );
 
-    match (w020, w002) {
+    let (primary_raw, protein_mpnn_002) = match (w020, w002) {
         (Some(prim), Some(comp)) => {
             let comp_arc = Arc::new(comp);
             match prim.clone().with_companion(Arc::clone(&comp_arc)) {
-                Ok(paired) => (Some(Arc::new(paired)), Some(comp_arc)),
+                Ok(paired) => (Some(paired), Some(comp_arc)),
                 Err(err) => {
                     eprintln!(
                         "[pvault] warning: skipping incompatible ProteinMPNN v_48_002 sidecar '{}': {err}",
-                        p002.display()
+                        dir.join(PROTEIN_MPNN_002_WEIGHTS_FILENAME).display()
                     );
-                    (Some(Arc::new(prim)), None)
+                    (Some(prim), None)
                 }
             }
         }
-        (Some(prim), None) => (Some(Arc::new(prim)), None),
-        (None, Some(comp)) => (Some(Arc::new(comp)), None),
+        (Some(prim), None) => (Some(prim), None),
+        (None, Some(comp)) => (Some(comp), None),
         (None, None) => (None, None),
+    };
+
+    match (primary_raw, w_mem) {
+        (Some(prim), Some(mem)) => {
+            let mem_arc = Arc::new(mem);
+            match prim.clone().with_membrane(Arc::clone(&mem_arc)) {
+                Ok(paired) => DiscoveredFitnessBundle {
+                    protein_mpnn: Some(Arc::new(paired)),
+                    protein_mpnn_002,
+                    membrane_mpnn: Some(mem_arc),
+                },
+                Err(err) => {
+                    eprintln!(
+                        "[pvault] warning: skipping incompatible MembraneMPNN sidecar '{}': {err}",
+                        dir.join(MEMBRANE_MPNN_WEIGHTS_FILENAME).display()
+                    );
+                    DiscoveredFitnessBundle {
+                        protein_mpnn: Some(Arc::new(prim)),
+                        protein_mpnn_002,
+                        membrane_mpnn: None,
+                    }
+                }
+            }
+        }
+        (Some(prim), None) => DiscoveredFitnessBundle {
+            protein_mpnn: Some(Arc::new(prim)),
+            protein_mpnn_002,
+            membrane_mpnn: None,
+        },
+        (None, Some(mem)) => DiscoveredFitnessBundle {
+            protein_mpnn: None,
+            protein_mpnn_002: None,
+            membrane_mpnn: Some(Arc::new(mem)),
+        },
+        (None, None) => DiscoveredFitnessBundle {
+            protein_mpnn: None,
+            protein_mpnn_002: None,
+            membrane_mpnn: None,
+        },
     }
+}
+
+/// Borrowed fitness-scoring MPNN weight pair routing transmembrane targets to `MembraneMPNN`
+/// and soluble targets strictly to `ProteinMPNN` (`INV-MPNN-MEMBRANE-1`).
+#[derive(Copy, Clone, Debug)]
+pub struct FitnessMpnnRoutingWeights<'a> {
+    pub protein: Option<&'a MappedMpnnWeights>,
+    pub membrane: Option<&'a MappedMpnnWeights>,
+}
+
+impl<'a> FitnessMpnnRoutingWeights<'a> {
+    /// Builds routing handles from a full [`MpnnModelSet`] (supports both paired and standalone
+    /// `MembraneMPNN`-only directories).
+    #[inline]
+    #[must_use]
+    pub fn from_model_set(models: &'a MpnnModelSet) -> Self {
+        Self {
+            protein: models.protein_mpnn().map(Arc::as_ref),
+            membrane: models.membrane_mpnn().map(Arc::as_ref),
+        }
+    }
+
+    /// Builds routing handles from a primary [`MappedMpnnWeights`] handle, resolving any attached
+    /// `membrane()` specialist automatically.
+    #[inline]
+    #[must_use]
+    pub fn from_protein_handle(protein: &'a MappedMpnnWeights) -> Self {
+        Self {
+            protein: Some(protein),
+            membrane: protein.membrane().map(Arc::as_ref),
+        }
+    }
+}
+
+fn score_protein_tied_ddg_from_prepared(
+    prot_w: &MappedMpnnWeights,
+    prepared: &pvault_3d::mpnn::PreparedBackboneFeatures,
+    overlaid_residues: &[Residue],
+    scratch: &mut MpnnScratch,
+) -> Option<MpnnTiedDdgOutput> {
+    let primary_view = prot_w.primary_view().ok()?;
+    let primary_out = pvault_3d::mpnn::score_single_mutants_tied_ddg_from_prepared(
+        &primary_view,
+        prepared,
+        overlaid_residues,
+        scratch,
+    )
+    .ok()?;
+    let Some(comp_view) = prot_w.companion().and_then(|c| c.primary_view().ok()) else {
+        return Some(primary_out);
+    };
+    let comp_out = pvault_3d::mpnn::score_single_mutants_tied_ddg_from_prepared(
+        &comp_view,
+        prepared,
+        overlaid_residues,
+        scratch,
+    )
+    .ok()?;
+    pvault_3d::mpnn::combine_tied_ddg_outputs(&[
+        (
+            &primary_out,
+            pvault_3d::mpnn::DEFAULT_MULTINOISE_PRIMARY_WEIGHT,
+        ),
+        (
+            &comp_out,
+            pvault_3d::mpnn::DEFAULT_MULTINOISE_COMPANION_WEIGHT,
+        ),
+    ])
+    .ok()
+}
+
+/// Canonical fail-closed fitness tied-ddG router shared across `dms_scoring::backbone` and
+/// external fitness-scoring callers (`INV-MPNN-MEMBRANE-1`).
+///
+/// - When `atom_membrane_labels` is `Some(labels)` and a validated [`MpnnModelKind::MembraneMpnn`]
+///   handle is resolved:
+///   - If a validated `ProteinMPNN` handle is also installed, extracts [`PreparedBackboneFeatures`]
+///     **once** and combines per biophysical residue environment (`Soluble -> 1.0 * ProteinMPNN`
+///     multi-noise ensemble; `Buried | Interface -> 0.5 * MembraneMPNN + 0.5 * ProteinMPNN`) via
+///     [`combine_per_site_membrane_and_soluble_tied_ddg`].
+///   - If only standalone `MembraneMPNN` is installed, evaluates `MembraneMPNN` in a single pass.
+///     Returns [`MpnnMembranePriorMode::MembraneConditioned`].
+/// - Otherwise evaluates strictly [`MpnnModelKind::ProteinMpnn`] (`v_48_020` + optional `v_48_002`),
+///   failing closed to `None` if absent or if a non-`ProteinMpnn` handle is passed for a soluble
+///   chain, and returns [`MpnnMembranePriorMode::AqueousFallback`].
+#[must_use]
+pub fn score_fitness_tied_ddg_with_membrane_routing(
+    weights: FitnessMpnnRoutingWeights<'_>,
+    backbone: &MpnnBackboneInput<'_>,
+    overlaid_residues: &[Residue],
+    atom_membrane_labels: Option<&[MembraneResidueLabel]>,
+    scratch: &mut MpnnScratch,
+) -> Option<(MpnnTiedDdgOutput, MpnnMembranePriorMode)> {
+    let effective_membrane = weights
+        .membrane
+        .or_else(|| weights.protein.and_then(|p| p.membrane().map(Arc::as_ref)));
+    if let (Some(labels), Some(mem_w)) = (atom_membrane_labels, effective_membrane)
+        && mem_w.model_kind() == MpnnModelKind::MembraneMpnn
+    {
+        let mem_view = mem_w.primary_view().ok()?;
+        let mem_bb = (*backbone).with_membrane_labels(labels);
+        let prot_opt = weights
+            .protein
+            .filter(|p| p.model_kind() == MpnnModelKind::ProteinMpnn);
+        if let Some(prot_w) = prot_opt {
+            let m_cfg = mem_view.config();
+            let p_cfg = prot_w.config();
+            let (mem_out, prot_out) = if m_cfg.k_neighbors == p_cfg.k_neighbors
+                && m_cfg.max_rel_pos == p_cfg.max_rel_pos
+            {
+                let prepared = pvault_3d::mpnn::prepare_backbone_features(
+                    &mem_bb,
+                    m_cfg.k_neighbors,
+                    m_cfg.max_rel_pos,
+                    scratch,
+                )
+                .ok()?;
+                let mem_out = pvault_3d::mpnn::score_single_mutants_tied_ddg_from_prepared(
+                    &mem_view,
+                    &prepared,
+                    overlaid_residues,
+                    scratch,
+                )
+                .ok()?;
+                let prot_out = score_protein_tied_ddg_from_prepared(
+                    prot_w,
+                    &prepared,
+                    overlaid_residues,
+                    scratch,
+                )?;
+                (mem_out, prot_out)
+            } else {
+                let mem_seq = MpnnSequenceInput::new(mem_bb, overlaid_residues);
+                let mem_out = score_single_mutants_tied_ddg(&mem_view, &mem_seq, scratch).ok()?;
+                let prot_view = prot_w.view().ok()?;
+                let prot_seq = MpnnSequenceInput::new(*backbone, overlaid_residues);
+                let prot_out =
+                    score_single_mutants_tied_ddg(&prot_view, &prot_seq, scratch).ok()?;
+                (mem_out, prot_out)
+            };
+            let combined = pvault_3d::mpnn::combine_per_site_membrane_and_soluble_tied_ddg(
+                &mem_out, &prot_out, labels,
+            )
+            .ok()?;
+            return Some((combined, MpnnMembranePriorMode::MembraneConditioned));
+        }
+
+        let seq_input = MpnnSequenceInput::new(mem_bb, overlaid_residues);
+        let out = score_single_mutants_tied_ddg(&mem_view, &seq_input, scratch).ok()?;
+        return Some((out, MpnnMembranePriorMode::MembraneConditioned));
+    }
+
+    let prot_w = weights.protein?;
+    if prot_w.model_kind() != MpnnModelKind::ProteinMpnn {
+        return None;
+    }
+    let view = prot_w.view().ok()?;
+    let seq_input = MpnnSequenceInput::new(*backbone, overlaid_residues);
+    let out = score_single_mutants_tied_ddg(&view, &seq_input, scratch).ok()?;
+    Some((out, MpnnMembranePriorMode::AqueousFallback))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use pvault_3d::mpnn::{
-        MPNN_VOCAB_SIZE, MpnnConfig, format::canonical_tensor_lengths, serialize_mpnn_weights,
+        MPNN_VOCAB_SIZE, MpnnConfig, canonical_tensor_lengths_for_kind, serialize_mpnn_weights,
     };
 
     fn write_tiny_pvmpnn(path: &Path, kind: MpnnModelKind) {
-        let cfg = MpnnConfig {
-            hidden_dim: 16,
-            pos_emb_dim: 16,
-            num_enc_layers: 1,
-            num_dec_layers: 1,
-            k_neighbors: 4,
-            num_rbf: 2,
-            max_rel_pos: 4,
-            vocab_size: MPNN_VOCAB_SIZE,
-        };
-        let lens = canonical_tensor_lengths(cfg);
-        let owned: Vec<Vec<f32>> = lens.iter().map(|&n| vec![0.01_f32; n]).collect();
-        let refs: Vec<&[f32]> = owned.iter().map(Vec::as_slice).collect();
-        let buf =
-            serialize_mpnn_weights(cfg, kind, &refs, "MIT License (test)").expect("serialize");
-        std::fs::write(path, buf.as_bytes()).expect("write pvmpnn");
+        write_tiny_pvmpnn_with_k(path, kind, 4);
     }
 
     #[test]
@@ -580,7 +856,7 @@ mod tests {
             max_rel_pos: 4,
             vocab_size: MPNN_VOCAB_SIZE,
         };
-        let lens = canonical_tensor_lengths(cfg);
+        let lens = canonical_tensor_lengths_for_kind(cfg, kind);
         let owned: Vec<Vec<f32>> = lens.iter().map(|&n| vec![0.02_f32; n]).collect();
         let refs: Vec<&[f32]> = owned.iter().map(Vec::as_slice).collect();
         let buf =
@@ -663,5 +939,116 @@ mod tests {
         let opt_mismatch = MpnnModelSet::discover_optional(tmp.path());
         assert_eq!(opt_mismatch.protein_mpnn_checkpoint_count(), 1);
         assert!(opt_mismatch.protein_mpnn_002().is_none());
+    }
+
+    #[test]
+    fn test_mpnn_model_set_membrane_discovery_coexistence_and_routing() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mpnn_dir = tmp.path().join("mpnn");
+        std::fs::create_dir_all(&mpnn_dir).expect("mkdir");
+
+        // 1. Standalone membrane_mpnn-only directory is valid, rescue_weights remains None.
+        write_tiny_pvmpnn_with_k(
+            &mpnn_dir.join(MEMBRANE_MPNN_WEIGHTS_FILENAME),
+            MpnnModelKind::MembraneMpnn,
+            4,
+        );
+        let mem_only = MpnnModelSet::discover_from_dir_strict(&mpnn_dir).expect("mem-only strict");
+        assert!(!mem_only.is_empty());
+        assert!(mem_only.protein_mpnn().is_none());
+        assert!(mem_only.membrane_mpnn().is_some());
+        assert!(mem_only.rescue_weights().is_none());
+
+        // 2. Simultaneous protein_020 + protein_002 + membrane_mpnn + soluble_mpnn in same dir.
+        write_tiny_pvmpnn_with_k(
+            &mpnn_dir.join(PROTEIN_MPNN_WEIGHTS_FILENAME),
+            MpnnModelKind::ProteinMpnn,
+            4,
+        );
+        write_tiny_pvmpnn_with_k(
+            &mpnn_dir.join(PROTEIN_MPNN_002_WEIGHTS_FILENAME),
+            MpnnModelKind::ProteinMpnn,
+            4,
+        );
+        write_tiny_pvmpnn_with_k(
+            &mpnn_dir.join(SOLUBLE_MPNN_WEIGHTS_FILENAME),
+            MpnnModelKind::SolubleMpnn,
+            4,
+        );
+        let full = MpnnModelSet::discover_from_dir_strict(&mpnn_dir).expect("full strict");
+        assert_eq!(full.protein_mpnn_checkpoint_count(), 2);
+        assert!(full.membrane_mpnn().is_some());
+        assert!(full.protein_mpnn().expect("prot").companion().is_some());
+        assert!(full.protein_mpnn().expect("prot").membrane().is_some());
+        assert_eq!(
+            full.rescue_weights().map(|(_, k)| k),
+            Some(MpnnModelKind::SolubleMpnn)
+        );
+        // MpnnModelSet::new preserves attached membrane() coherently.
+        let rebuilt = MpnnModelSet::new(full.protein_mpnn().cloned(), full.soluble_mpnn().cloned());
+        assert!(rebuilt.membrane_mpnn().is_some());
+        assert!(rebuilt.protein_mpnn_002().is_some());
+
+        // 3. Cross-kind attachment guards fail closed.
+        let sol = full.soluble_mpnn().expect("sol").as_ref().clone();
+        let mem = full.membrane_mpnn().expect("mem").clone();
+        assert!(sol.with_membrane(Arc::clone(&mem)).is_err());
+        assert!(
+            mem.as_ref()
+                .clone()
+                .with_companion(Arc::clone(&mem))
+                .is_err()
+        );
+
+        // 4. Geometry-mismatched membrane sidecar fails strict closed and clears both handles in
+        //    discover_optional so set.membrane_mpnn() and protein_mpnn.membrane() never split-brain.
+        write_tiny_pvmpnn_with_k(
+            &mpnn_dir.join(MEMBRANE_MPNN_WEIGHTS_FILENAME),
+            MpnnModelKind::MembraneMpnn,
+            8,
+        );
+        assert!(MpnnModelSet::discover_from_dir_strict(&mpnn_dir).is_err());
+        let opt_bad = MpnnModelSet::discover_optional(tmp.path());
+        assert!(opt_bad.membrane_mpnn().is_none());
+        assert!(opt_bad.protein_mpnn().expect("prot").membrane().is_none());
+
+        // 5. Same-directory pairing: membrane_mpnn in fallback base_dir must NOT pair with
+        //    protein_mpnn in higher-precedence <base_dir>/mpnn/.
+        std::fs::remove_file(mpnn_dir.join(MEMBRANE_MPNN_WEIGHTS_FILENAME)).expect("rm mem");
+        write_tiny_pvmpnn_with_k(
+            &tmp.path().join(MEMBRANE_MPNN_WEIGHTS_FILENAME),
+            MpnnModelKind::MembraneMpnn,
+            4,
+        );
+        let same_dir = MpnnModelSet::discover_optional(tmp.path());
+        assert!(same_dir.membrane_mpnn().is_none());
+        assert!(same_dir.protein_mpnn().expect("prot").membrane().is_none());
+    }
+
+    #[test]
+    fn test_fitness_routing_fails_closed_for_membrane_handle_on_soluble_chain() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mem_path = tmp.path().join(MEMBRANE_MPNN_WEIGHTS_FILENAME);
+        write_tiny_pvmpnn_with_k(&mem_path, MpnnModelKind::MembraneMpnn, 4);
+        let mem = MappedMpnnWeights::open_path(&mem_path, Some(MpnnModelKind::MembraneMpnn))
+            .expect("open mem");
+        let seq = [Residue::A; 6];
+        let angles = [(-1.05_f32, -0.78, core::f32::consts::PI); 6];
+        let atoms = pvault_3d::nerf::synthesize_ideal_backbone(&seq, &angles);
+        let bb = MpnnBackboneInput::single_chain(&atoms);
+        let mut scratch = MpnnScratch::new();
+        assert!(
+            score_fitness_tied_ddg_with_membrane_routing(
+                FitnessMpnnRoutingWeights {
+                    protein: Some(&mem),
+                    membrane: Some(&mem),
+                },
+                &bb,
+                &seq,
+                None,
+                &mut scratch,
+            )
+            .is_none()
+        );
     }
 }

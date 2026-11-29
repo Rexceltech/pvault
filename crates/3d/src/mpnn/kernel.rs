@@ -247,6 +247,26 @@ fn finish_layer_norm(x: &mut [f32], sum: f32, gamma: &[f32], beta: &[f32]) {
     }
 }
 
+/// Applies `LayerNorm(D, eps = 1e-5)` in-place over `x` using an 8-lane horizontal mean pass.
+#[inline]
+pub(crate) fn layer_norm_in_place(x: &mut [f32], norm: &LayerNormWeights<'_>) {
+    if x.is_empty() {
+        return;
+    }
+    let mut sum8 = [0.0_f32; 8];
+    let (xc, xr) = x.as_chunks::<8>();
+    for c in xc {
+        for i in 0..8 {
+            sum8[i] += c[i];
+        }
+    }
+    let mut sum = horizontal_sum_8(sum8);
+    for &v in xr {
+        sum += v;
+    }
+    finish_layer_norm(x, sum, norm.weight, norm.bias);
+}
+
 /// Fuses `x[i] += residual[i]` into the 8-lane mean-accumulation pass of `LayerNorm(x + residual)`.
 #[inline]
 pub(crate) fn add_and_layer_norm_in_place(

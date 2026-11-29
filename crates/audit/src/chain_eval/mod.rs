@@ -3609,18 +3609,26 @@ fn try_evaluate_orphan_mpnn_3d_batch_and_dms(
     else {
         return Ok(None);
     };
-    let Some(ddg_out) = handoff
-        .mpnn_cache
-        .eval_protein_mpnn(Some(models), p3d, &overlaid_ref)
-    else {
+    let atom_membrane_labels =
+        pvault_3d::mpnn::build_atom_membrane_labels(ref_residues, &ref_to_atom, p3d.atoms0.len());
+    let Some(eval) = handoff.mpnn_cache.eval_protein_mpnn(
+        Some(models),
+        p3d,
+        &overlaid_ref,
+        atom_membrane_labels.as_deref(),
+    ) else {
         return Ok(None);
     };
+    let ddg_out = eval.ddg;
 
     let buried_mask = mpnn::build_buried_core_atom_mask(p3d);
-    let atom_reliability =
-        handoff
-            .mpnn_cache
-            .build_atom_reliability_for_ref(p3d, ref_residues, &ref_to_atom, None);
+    let atom_reliability = handoff.mpnn_cache.build_atom_reliability_for_ref(
+        p3d,
+        ref_residues,
+        &ref_to_atom,
+        None,
+        eval.membrane_prior,
+    );
     let indel_3d_sites = handoff.mpnn_cache.finalize_indel_3d_sites(
         p3d,
         &atom_reliability,

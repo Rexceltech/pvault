@@ -2,8 +2,10 @@
 //! tied-ddG, 12.0 Å `Cα` contact prior, and `Indel3dContext` construction.
 
 use crate::reader::VaultSearchExt;
-use crate::service::MappedMpnnWeights;
 use crate::service::structure3d::compute_pv3dasm2_oligomer_interface_mask;
+use crate::service::{
+    FitnessMpnnRoutingWeights, MappedMpnnWeights, score_fitness_tied_ddg_with_membrane_routing,
+};
 use flate2::read::MultiGzDecoder;
 use pvault_3d::hse::{
     PerResidue3dQuality, SiteFusionTrackInput, build_site_fusion_reliability_track,
@@ -11,15 +13,15 @@ use pvault_3d::hse::{
 };
 use pvault_3d::indel_3d::{Indel3dProfileInput, build_indel_3d_atom_sites};
 use pvault_3d::mpnn::{
-    MAX_MPNN_RESIDUES, MpnnBackboneInput, MpnnScratch, MpnnSequenceInput,
-    score_single_mutants_tied_ddg,
+    MAX_MPNN_RESIDUES, MpnnBackboneInput, MpnnScratch, build_atom_membrane_labels,
 };
 use pvault_3d::nerf::{BackboneResidueAtoms, PolymerGapRun};
 use pvault_3d::pdb_ingest::{CompressionWrapping, parse_structure_bytes};
 use pvault_core::epistasis::{
     BatchMpnnContext, HoistedClusterEpistasisTable, HoistedColumn3dContacts, Indel3dAtomSite,
-    Indel3dContext, MpnnEnsembleScale, MpnnScaleInput, MsaFusionContext, SiteFusionReliability,
-    build_tm_helix_mask, project_seq_mask_to_atoms, project_table_patch_conservation_to_atoms,
+    Indel3dContext, MpnnEnsembleScale, MpnnMembranePriorMode, MpnnScaleInput, MsaFusionContext,
+    SiteFusionReliability, build_tm_helix_mask, project_seq_mask_to_atoms,
+    project_table_patch_conservation_to_atoms,
 };
 use pvault_core::types::{
     CentroidCol, Construct, FrameProjection, ModelAtom, P3dChainId, Pos0, Residue, SeqHash64,
@@ -261,6 +263,7 @@ fn build_atom_reliability_for_backbone(
     wt: &[Residue],
     wt_to_atom: &[Option<usize>],
     msa_patch: Option<(&HoistedClusterEpistasisTable, &[Option<usize>])>,
+    membrane_prior: MpnnMembranePriorMode,
 ) -> Vec<SiteFusionReliability> {
     let quality_track = PerResidue3dQuality::from_quality_q(bb.is_experimental, &bb.quality_q);
     let wt_tm_mask = build_tm_helix_mask(wt);
@@ -280,11 +283,16 @@ fn build_atom_reliability_for_backbone(
     if let Some(iface_mask) = bb.oligomer_interface_mask.as_deref() {
         overlay_oligomeric_interface_onto_reliability(iface_mask, &mut atom_reliability);
     }
+    if membrane_prior == MpnnMembranePriorMode::MembraneConditioned {
+        for slot in &mut atom_reliability {
+            slot.membrane = slot.membrane.with_membrane_mpnn_prior();
+        }
+    }
     atom_reliability
 }
 
-/// Computes WT-conditioned `ProteinMPNN` tied-ddG (`ddg_log_odds` in nats) and per-atom
-/// [`SiteFusionReliability`] from a [`ResolvedBackbone`].
+/// Computes WT-conditioned `ProteinMPNN` / `MembraneMPNN` tied-ddG (`ddg_log_odds` in nats) and
+/// per-atom [`SiteFusionReliability`] from a [`ResolvedBackbone`].
 ///
 /// When `allow_domain_substructure` is `true` (standalone domain `.pdb` paired to a full polyprotein
 /// `target_seq`), requires `>= 50%` coverage of `min(wt.len(), bb.residues.len())`; otherwise
@@ -321,12 +329,18 @@ pub fn compute_wt_mpnn_context_from_backbone(
     if mapped * 2 < min_denom || mapped < 10 {
         return None;
     }
-    let atom_reliability = build_atom_reliability_for_backbone(bb, wt, &wt_to_atom, msa_patch);
-    let view = weights.view().ok()?;
+    let atom_membrane_labels = build_atom_membrane_labels(wt, &wt_to_atom, bb.atoms0.len());
     let bb_input = MpnnBackboneInput::single_chain(&bb.atoms0).with_gap_runs(&bb.gap_runs);
-    let seq_input = MpnnSequenceInput::new(bb_input, &overlaid);
     let mut scratch = MpnnScratch::default();
-    let out = score_single_mutants_tied_ddg(&view, &seq_input, &mut scratch).ok()?;
+    let (out, membrane_prior) = score_fitness_tied_ddg_with_membrane_routing(
+        FitnessMpnnRoutingWeights::from_protein_handle(weights),
+        &bb_input,
+        &overlaid,
+        atom_membrane_labels.as_deref(),
+        &mut scratch,
+    )?;
+    let atom_reliability =
+        build_atom_reliability_for_backbone(bb, wt, &wt_to_atom, msa_patch, membrane_prior);
     Some(WtMpnnDdgContext {
         wt_to_atom,
         ddg_log_odds: out.ddg_log_odds,
@@ -398,21 +412,33 @@ pub fn build_indel_3d_bundle_from_backbone(
         (identical_cols as f32) / (aligned_cols as f32)
     };
     let msa_context = MsaFusionContext::from_table(table, wt_id_frac);
-    let atom_reliability =
-        build_atom_reliability_for_backbone(bb, wt, &wt_to_atom, Some((table, &wt_to_col)));
-
-    let mpnn_ddg_opt = mpnn_weights.and_then(|weights| {
-        if bb.residues.len() > MAX_MPNN_RESIDUES {
-            return None;
-        }
-        let view = weights.view().ok()?;
-        let bb_input = MpnnBackboneInput::single_chain(&bb.atoms0).with_gap_runs(&bb.gap_runs);
-        let seq_input = MpnnSequenceInput::new(bb_input, &overlaid);
-        let mut scratch = MpnnScratch::default();
-        score_single_mutants_tied_ddg(&view, &seq_input, &mut scratch)
-            .ok()
-            .map(|o| o.ddg_log_odds)
-    });
+    let atom_membrane_labels = build_atom_membrane_labels(wt, &wt_to_atom, bb.atoms0.len());
+    let (mpnn_ddg_opt, membrane_prior) = mpnn_weights
+        .and_then(|weights| {
+            if bb.residues.len() > MAX_MPNN_RESIDUES {
+                return None;
+            }
+            let bb_input = MpnnBackboneInput::single_chain(&bb.atoms0).with_gap_runs(&bb.gap_runs);
+            let mut scratch = MpnnScratch::default();
+            score_fitness_tied_ddg_with_membrane_routing(
+                FitnessMpnnRoutingWeights::from_protein_handle(weights),
+                &bb_input,
+                &overlaid,
+                atom_membrane_labels.as_deref(),
+                &mut scratch,
+            )
+        })
+        .map_or(
+            (None, MpnnMembranePriorMode::AqueousFallback),
+            |(o, mode)| (Some(o.ddg_log_odds), mode),
+        );
+    let atom_reliability = build_atom_reliability_for_backbone(
+        bb,
+        wt,
+        &wt_to_atom,
+        Some((table, &wt_to_col)),
+        membrane_prior,
+    );
 
     let indel_sites = build_indel_3d_atom_sites(&Indel3dProfileInput {
         atoms: &bb.atoms0,

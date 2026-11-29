@@ -258,35 +258,96 @@ impl SiteStructuralConfidence {
     }
 }
 
-/// Closed 4-variant orthogonal 2×2 per-residue membrane & `PV3DASM2` Biological Assembly 1 oligomeric
-/// interface context (`1 B`, `size_of::<Option<Self>>() == 1`, `INV-MPNN-SITE-GATE-MULTINOISE-1`).
+/// Closed 2-variant indicator of whether 3D inverse-folding scores on a chain came from aqueous
+/// `ProteinMPNN` (requiring the legacy `0.55×` lipid-mismatch attenuation on TM helices) or from
+/// transmembrane-conditioned `MembraneMPNN` (`1.0×` native lipid-bilayer prior; `INV-MPNN-MEMBRANE-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MpnnMembranePriorMode {
+    /// Aqueous `ProteinMPNN` (`v_48_020` / `v_48_002`) fallback: retains `0.55×` TM attenuation.
+    #[default]
+    AqueousFallback = 0,
+    /// Transmembrane-conditioned `MembraneMPNN` (`per_residue_label_membrane_mpnn`): removes
+    /// legacy `0.55×` aqueous-mismatch penalty on TM helices (`m_tm = 1.0`).
+    MembraneConditioned = 1,
+}
+
+const _: () = assert!(core::mem::size_of::<MpnnMembranePriorMode>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<MpnnMembranePriorMode>>() == 1);
+
+/// Closed 8-variant complete `2 × 2 × 2` Boolean lattice over per-residue transmembrane helix,
+/// `PV3DASM2` Biological Assembly 1 oligomeric interface, and [`MpnnMembranePriorMode`] context
+/// (`1 B`, `size_of::<Option<Self>>() == 1`, `INV-MPNN-SITE-GATE-MULTINOISE-1`, `INV-MPNN-MEMBRANE-1`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum SiteMembraneContext {
-    /// Aqueous globular/soluble residue or absent TM/interface annotations.
+    /// Aqueous globular/soluble residue scored under [`MpnnMembranePriorMode::AqueousFallback`].
     #[default]
     Soluble = 1,
-    /// Residue inside a Hessa et al. (2007) detected transmembrane $\alpha$-helix (non-interface).
+    /// Transmembrane $\alpha$-helix residue (non-interface) scored under aqueous `ProteinMPNN`
+    /// fallback (`m_tm = 0.55`).
     TransmembraneHelix = 2,
-    /// Aqueous soluble residue at a verified `PV3DASM2` Biological Assembly 1 inter-chain oligomeric
-    /// interface (`<= 8.0 Å` $C_\alpha$/$C_\beta$ partner contact).
+    /// Soluble residue at a verified `PV3DASM2` Biological Assembly 1 inter-chain oligomeric
+    /// interface (`<= 8.0 Å` $C_\alpha$/$C_\beta$ contact) under aqueous fallback.
     SolubleOligomerInterface = 3,
-    /// Transmembrane $\alpha$-helix residue at a verified `PV3DASM2` Biological Assembly 1 inter-chain
-    /// oligomeric interface (`<= 8.0 Å` $C_\alpha$/$C_\beta$ partner contact).
+    /// Transmembrane $\alpha$-helix residue at a verified `PV3DASM2` Biological Assembly 1
+    /// inter-chain oligomeric interface under aqueous fallback (`m_tm = 0.55`).
     TransmembraneOligomerInterface = 4,
+    /// Transmembrane $\alpha$-helix residue (non-interface) scored by transmembrane-conditioned
+    /// `MembraneMPNN` (`m_tm = 1.0`).
+    TransmembraneHelixMembraneMpnn = 5,
+    /// Transmembrane $\alpha$-helix residue at a verified `PV3DASM2` Biological Assembly 1
+    /// oligomeric interface scored by `MembraneMPNN` (`m_tm = 1.0`, retains `m_iface`).
+    TransmembraneOligomerInterfaceMembraneMpnn = 6,
+    /// Soluble/extracytoplasmic domain residue on a `MembraneMPNN`-scored chain (`m_tm = 1.0`).
+    SolubleMembraneMpnn = 7,
+    /// Soluble/extracytoplasmic domain residue at a verified `PV3DASM2` Biological Assembly 1
+    /// oligomeric interface on a `MembraneMPNN`-scored chain (`m_tm = 1.0`, retains `m_iface`).
+    SolubleOligomerInterfaceMembraneMpnn = 8,
 }
 
 const _: () = assert!(core::mem::size_of::<SiteMembraneContext>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<SiteMembraneContext>>() == 1);
 
 impl SiteMembraneContext {
+    /// Constructs a [`SiteMembraneContext`] directly from its 3 orthogonal Boolean lattice bits.
+    #[inline]
+    #[must_use]
+    pub const fn from_parts(
+        is_tm: bool,
+        is_oligomer_iface: bool,
+        prior_mode: MpnnMembranePriorMode,
+    ) -> Self {
+        match (is_tm, is_oligomer_iface, prior_mode) {
+            (false, false, MpnnMembranePriorMode::AqueousFallback) => Self::Soluble,
+            (true, false, MpnnMembranePriorMode::AqueousFallback) => Self::TransmembraneHelix,
+            (false, true, MpnnMembranePriorMode::AqueousFallback) => Self::SolubleOligomerInterface,
+            (true, true, MpnnMembranePriorMode::AqueousFallback) => {
+                Self::TransmembraneOligomerInterface
+            }
+            (true, false, MpnnMembranePriorMode::MembraneConditioned) => {
+                Self::TransmembraneHelixMembraneMpnn
+            }
+            (true, true, MpnnMembranePriorMode::MembraneConditioned) => {
+                Self::TransmembraneOligomerInterfaceMembraneMpnn
+            }
+            (false, false, MpnnMembranePriorMode::MembraneConditioned) => Self::SolubleMembraneMpnn,
+            (false, true, MpnnMembranePriorMode::MembraneConditioned) => {
+                Self::SolubleOligomerInterfaceMembraneMpnn
+            }
+        }
+    }
+
     /// Returns `true` iff this residue lies inside a detected transmembrane $\alpha$-helix.
     #[inline]
     #[must_use]
     pub const fn is_transmembrane(self) -> bool {
         matches!(
             self,
-            Self::TransmembraneHelix | Self::TransmembraneOligomerInterface
+            Self::TransmembraneHelix
+                | Self::TransmembraneOligomerInterface
+                | Self::TransmembraneHelixMembraneMpnn
+                | Self::TransmembraneOligomerInterfaceMembraneMpnn
         )
     }
 
@@ -296,34 +357,74 @@ impl SiteMembraneContext {
     pub const fn is_oligomer_interface(self) -> bool {
         matches!(
             self,
-            Self::SolubleOligomerInterface | Self::TransmembraneOligomerInterface
+            Self::SolubleOligomerInterface
+                | Self::TransmembraneOligomerInterface
+                | Self::TransmembraneOligomerInterfaceMembraneMpnn
+                | Self::SolubleOligomerInterfaceMembraneMpnn
         )
     }
 
-    /// Idempotent lattice join upgrading `self` with transmembrane $\alpha$-helix provenance
-    /// without clobbering any oligomeric interface flag.
+    /// Returns the inverse-folding membrane prior provenance for this site.
     #[inline]
     #[must_use]
-    pub const fn with_transmembrane(self) -> Self {
+    pub const fn prior_mode(self) -> MpnnMembranePriorMode {
         match self {
-            Self::Soluble | Self::TransmembraneHelix => Self::TransmembraneHelix,
-            Self::SolubleOligomerInterface | Self::TransmembraneOligomerInterface => {
-                Self::TransmembraneOligomerInterface
+            Self::Soluble
+            | Self::TransmembraneHelix
+            | Self::SolubleOligomerInterface
+            | Self::TransmembraneOligomerInterface => MpnnMembranePriorMode::AqueousFallback,
+            Self::TransmembraneHelixMembraneMpnn
+            | Self::TransmembraneOligomerInterfaceMembraneMpnn
+            | Self::SolubleMembraneMpnn
+            | Self::SolubleOligomerInterfaceMembraneMpnn => {
+                MpnnMembranePriorMode::MembraneConditioned
             }
         }
     }
 
-    /// Idempotent lattice join upgrading `self` with `PV3DASM2` Biological Assembly 1 oligomeric interface
-    /// provenance without clobbering any transmembrane $\alpha$-helix flag.
+    /// Single source of truth for the transmembrane MPNN attenuation multiplier
+    /// (`INV-MPNN-MEMBRANE-1`): returns `aqueous_attenuation` (`0.55`) iff the residue lies in a
+    /// TM helix scored under [`MpnnMembranePriorMode::AqueousFallback`], and `1.0` otherwise.
+    #[inline]
+    #[must_use]
+    pub const fn tm_mpnn_attenuation_factor(self, aqueous_attenuation: f32) -> f32 {
+        match self {
+            Self::TransmembraneHelix | Self::TransmembraneOligomerInterface => aqueous_attenuation,
+            Self::Soluble
+            | Self::SolubleOligomerInterface
+            | Self::TransmembraneHelixMembraneMpnn
+            | Self::TransmembraneOligomerInterfaceMembraneMpnn
+            | Self::SolubleMembraneMpnn
+            | Self::SolubleOligomerInterfaceMembraneMpnn => 1.0,
+        }
+    }
+
+    /// Idempotent lattice join upgrading `self` with transmembrane $\alpha$-helix provenance
+    /// without clobbering oligomeric-interface or `MembraneMPNN` prior bits.
+    #[inline]
+    #[must_use]
+    pub const fn with_transmembrane(self) -> Self {
+        Self::from_parts(true, self.is_oligomer_interface(), self.prior_mode())
+    }
+
+    /// Idempotent lattice join upgrading `self` with `PV3DASM2` Biological Assembly 1 oligomeric
+    /// interface provenance without clobbering transmembrane or `MembraneMPNN` prior bits.
     #[inline]
     #[must_use]
     pub const fn with_oligomer_interface(self) -> Self {
-        match self {
-            Self::Soluble | Self::SolubleOligomerInterface => Self::SolubleOligomerInterface,
-            Self::TransmembraneHelix | Self::TransmembraneOligomerInterface => {
-                Self::TransmembraneOligomerInterface
-            }
-        }
+        Self::from_parts(self.is_transmembrane(), true, self.prior_mode())
+    }
+
+    /// Idempotent lattice join upgrading `self` to [`MpnnMembranePriorMode::MembraneConditioned`]
+    /// without clobbering transmembrane or oligomeric-interface bits (`INV-MPNN-MEMBRANE-1`).
+    #[inline]
+    #[must_use]
+    pub const fn with_membrane_mpnn_prior(self) -> Self {
+        Self::from_parts(
+            self.is_transmembrane(),
+            self.is_oligomer_interface(),
+            MpnnMembranePriorMode::MembraneConditioned,
+        )
     }
 }
 
@@ -419,6 +520,14 @@ impl SiteFusionReliability {
         self
     }
 
+    /// Returns a copy of `self` upgraded to [`MpnnMembranePriorMode::MembraneConditioned`].
+    #[inline]
+    #[must_use]
+    pub const fn with_membrane_mpnn_prior(mut self) -> Self {
+        self.membrane = self.membrane.with_membrane_mpnn_prior();
+        self
+    }
+
     /// Evaluates the `RSALOR` (Tsishyn et al. 2025) + `ESCOTT` (Tekpinar et al. 2024)
     /// conservation-protected solvent-accessibility amplitude factor
     /// $\rho_{\text{RSALOR}} = 1 - \theta \cdot (1 - \beta_{\text{eff}}) \cdot (1 - C_{\text{eff}}) \in [1 - \theta, 1.0]$.
@@ -506,11 +615,9 @@ impl SiteFusionReliability {
         let beta = self.burial_fraction();
         let c_eff = self.effective_conservation_with_patch(msa, col_conservation);
         let psi_func = (1.0 - beta) * c_eff;
-        let m_tm = if self.membrane.is_transmembrane() {
-            ADAPTIVE_FUSION_TM_ATTENUATION
-        } else {
-            1.0
-        };
+        let m_tm = self
+            .membrane
+            .tm_mpnn_attenuation_factor(ADAPTIVE_FUSION_TM_ATTENUATION);
         let m_iface = self.oligomer_interface_mpnn_scale(msa);
         c_3d * self.burial_prior() * (1.0 - psi_func) * m_tm * m_iface
     }
@@ -2736,5 +2843,126 @@ mod rm162_tests {
                 dummy_table_with_model(bad_neff, 256, EpistaticFitnessModel::IndependentDirichlet);
             assert_eq!(MsaFusionContext::from_table(&t_indep, 1.0).eff_neff, 0.0);
         }
+    }
+
+    #[test]
+    fn site_membrane_context_8state_lattice_commutativity_and_membrane_mpnn_prior() {
+        assert_eq!(core::mem::size_of::<MpnnMembranePriorMode>(), 1);
+        assert_eq!(core::mem::size_of::<Option<MpnnMembranePriorMode>>(), 1);
+        assert_eq!(core::mem::size_of::<SiteMembraneContext>(), 1);
+        assert_eq!(core::mem::size_of::<Option<SiteMembraneContext>>(), 1);
+        assert_eq!(core::mem::size_of::<SiteFusionReliability>(), 6);
+
+        let all = [
+            SiteMembraneContext::Soluble,
+            SiteMembraneContext::TransmembraneHelix,
+            SiteMembraneContext::SolubleOligomerInterface,
+            SiteMembraneContext::TransmembraneOligomerInterface,
+            SiteMembraneContext::TransmembraneHelixMembraneMpnn,
+            SiteMembraneContext::TransmembraneOligomerInterfaceMembraneMpnn,
+            SiteMembraneContext::SolubleMembraneMpnn,
+            SiteMembraneContext::SolubleOligomerInterfaceMembraneMpnn,
+        ];
+
+        // Exhaustive 8-state round-trip, idempotence, and 3-way commutativity proof.
+        for &s in &all {
+            assert_eq!(
+                SiteMembraneContext::from_parts(
+                    s.is_transmembrane(),
+                    s.is_oligomer_interface(),
+                    s.prior_mode(),
+                ),
+                s
+            );
+            assert_eq!(
+                s.with_transmembrane().with_transmembrane(),
+                s.with_transmembrane()
+            );
+            assert_eq!(
+                s.with_oligomer_interface().with_oligomer_interface(),
+                s.with_oligomer_interface()
+            );
+            assert_eq!(
+                s.with_membrane_mpnn_prior().with_membrane_mpnn_prior(),
+                s.with_membrane_mpnn_prior()
+            );
+            // All 3 pairwise commutations across every state.
+            assert_eq!(
+                s.with_transmembrane().with_oligomer_interface(),
+                s.with_oligomer_interface().with_transmembrane()
+            );
+            assert_eq!(
+                s.with_transmembrane().with_membrane_mpnn_prior(),
+                s.with_membrane_mpnn_prior().with_transmembrane()
+            );
+            assert_eq!(
+                s.with_oligomer_interface().with_membrane_mpnn_prior(),
+                s.with_membrane_mpnn_prior().with_oligomer_interface()
+            );
+            // Expected TM attenuation factor: 0.55 iff TM && AqueousFallback, else 1.0.
+            let expected_m_tm = if s.is_transmembrane()
+                && s.prior_mode() == MpnnMembranePriorMode::AqueousFallback
+            {
+                ADAPTIVE_FUSION_TM_ATTENUATION
+            } else {
+                1.0
+            };
+            assert_eq!(
+                s.tm_mpnn_attenuation_factor(ADAPTIVE_FUSION_TM_ATTENUATION)
+                    .to_bits(),
+                expected_m_tm.to_bits()
+            );
+        }
+
+        // Verify structural_reliability removes 0.55x only under MembraneConditioned while
+        // preserving m_iface orthogonally on TM oligomer interfaces.
+    }
+
+    #[test]
+    fn site_membrane_context_membrane_mpnn_attenuation_removal() {
+        let msa = MsaFusionContext::new_sanitized(400.0, 1.0);
+        let base = SiteFusionReliability {
+            hse_up: 6,
+            confidence: SiteStructuralConfidence::ExperimentalOrdered,
+            membrane: SiteMembraneContext::Soluble,
+            circular_variance: OptionalUnitQ8::from_unit_f32(0.5),
+            patch_conservation: OptionalUnitQ8::NONE,
+        };
+        let r_sol = base.structural_reliability_with_conservation(msa, 0.2);
+        let tm_aq = SiteFusionReliability {
+            membrane: SiteMembraneContext::TransmembraneHelix,
+            ..base
+        };
+        let tm_mem = tm_aq.with_membrane_mpnn_prior();
+        assert_eq!(
+            tm_mem.membrane,
+            SiteMembraneContext::TransmembraneHelixMembraneMpnn
+        );
+        assert!(
+            (tm_aq.structural_reliability_with_conservation(msa, 0.2)
+                - r_sol * ADAPTIVE_FUSION_TM_ATTENUATION)
+                .abs()
+                < 1e-6
+        );
+        assert_eq!(
+            tm_mem
+                .structural_reliability_with_conservation(msa, 0.2)
+                .to_bits(),
+            r_sol.to_bits()
+        );
+
+        let tm_olig_mem = tm_mem.with_oligomer_interface();
+        assert_eq!(
+            tm_olig_mem.membrane,
+            SiteMembraneContext::TransmembraneOligomerInterfaceMembraneMpnn
+        );
+        let expected_m_iface = tm_olig_mem.oligomer_interface_mpnn_scale(msa);
+        assert!(expected_m_iface < 1.0);
+        assert!(
+            (tm_olig_mem.structural_reliability_with_conservation(msa, 0.2)
+                - r_sol * expected_m_iface)
+                .abs()
+                < 1e-6
+        );
     }
 }

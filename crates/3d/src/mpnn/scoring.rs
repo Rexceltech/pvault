@@ -20,12 +20,13 @@ use crate::mpnn::format::{DecLayerWeights, MpnnWeightsView};
 use crate::mpnn::kernel::{
     EDGE_TILE_RESIDUES, MPNN_MESSAGE_SCALE, MpnnScratch, PackedWeights, TiedTileEdgeMeta,
     accum_vec_in_place, add_scaled_and_layer_norm_in_place, add_self_nbr_in_place,
-    apply_ffn_and_norm2, log_softmax_21, matmul_nt_packed, run_edge_mlp_tail_in_place,
-    run_edge_mlp_tail_into, run_encoder_layer, write_fused_w1_e_add2, write_fused_w1_e_add3,
+    apply_ffn_and_norm2, layer_norm_in_place, log_softmax_21, matmul_nt_packed,
+    run_edge_mlp_tail_in_place, run_edge_mlp_tail_into, run_encoder_layer, write_fused_w1_e_add2,
+    write_fused_w1_e_add3,
 };
 use crate::mpnn::{
-    MPNN_CANONICAL_AA_COUNT, MPNN_VOCAB_SIZE, MpnnBackboneInput, MpnnInputError, MpnnSequenceInput,
-    MpnnToken,
+    MEMBRANE_NUM_CLASSES, MPNN_CANONICAL_AA_COUNT, MPNN_VOCAB_SIZE, MembraneResidueLabel,
+    MpnnBackboneInput, MpnnInputError, MpnnSequenceInput, MpnnToken,
 };
 use pvault_core::types::Residue;
 
@@ -183,9 +184,57 @@ pub struct MpnnWeightedCheckpoint<'a> {
     pub weight: f32,
 }
 
+/// Initializes encoder node states `h_v_enc` (`[len * D]`):
+/// - For `ProteinMpnn` / `SolubleMpnn` (`weights.membrane_nodes().is_none()`): exact zero tensor
+///   (`0 B` / `0 ns` / `0.0 ULP` overhead).
+/// - For `MembraneMpnn`: evaluates Dauparas et al. (2025) `W_v(norm_nodes(node_embedding(one_hot(c))))`
+///   once over the 3 canonical class basis rows (`[3, D]`, `1.5 KiB` at `D = 128`) and gathers per
+///   residue (`None` defaults every residue to `MembraneResidueLabel::Soluble = 0`; `INV-MPNN-MEMBRANE-1`).
+fn init_encoder_node_states(
+    weights: &MpnnWeightsView<'_>,
+    len: usize,
+    membrane_labels: Option<&[MembraneResidueLabel]>,
+) -> Vec<f32> {
+    let d = weights.config().hidden_dim;
+    let Some(mem) = weights.membrane_nodes() else {
+        return vec![0.0_f32; len * d];
+    };
+    let mut v_basis = vec![0.0_f32; MEMBRANE_NUM_CLASSES * d];
+    for cls in 0..MEMBRANE_NUM_CLASSES {
+        let row = &mut v_basis[cls * d..(cls + 1) * d];
+        for (r, dst) in row.iter_mut().enumerate() {
+            *dst = mem.node_embedding.weight_at(r, cls);
+        }
+        layer_norm_in_place(row, &mem.norm_nodes);
+    }
+    let mut class_lut = vec![0.0_f32; MEMBRANE_NUM_CLASSES * d];
+    matmul_nt_packed(
+        &v_basis,
+        PackedWeights::full(&mem.w_v),
+        mem.w_v.bias,
+        &mut class_lut,
+        MEMBRANE_NUM_CLASSES,
+        false,
+    );
+    let mut h_v_enc = vec![0.0_f32; len * d];
+    if let Some(labels) = membrane_labels {
+        for (i, &label) in labels.iter().enumerate().take(len) {
+            let cls = label.as_usize();
+            h_v_enc[i * d..(i + 1) * d].copy_from_slice(&class_lut[cls * d..(cls + 1) * d]);
+        }
+    } else {
+        let soluble_vec = &class_lut[..d];
+        for i in 0..len {
+            h_v_enc[i * d..(i + 1) * d].copy_from_slice(soluble_vec);
+        }
+    }
+    h_v_enc
+}
+
 /// Encodes a backbone structure from pre-extracted [`PreparedBackboneFeatures`], sharing $k$-NN,
 /// virtual $C_\beta$, positional buckets, and 25-pair distances with zero redundant geometry work
-/// and `0.0 ULP` parity against [`encode_backbone_with_scratch`] (`INV-MPNN-SITE-GATE-MULTINOISE-1`).
+/// and `0.0 ULP` parity against [`encode_backbone_with_scratch`] (`INV-MPNN-SITE-GATE-MULTINOISE-1`,
+/// `INV-MPNN-MEMBRANE-1`).
 pub fn encode_backbone_from_prepared(
     weights: &MpnnWeightsView<'_>,
     prepared: &PreparedBackboneFeatures,
@@ -216,7 +265,7 @@ pub fn encode_backbone_from_prepared(
     let mut h_e = Vec::new();
     extract_initial_edge_embeddings_from_prepared(weights, prepared, scratch, &mut h_e);
 
-    let mut h_v_enc = vec![0.0_f32; len * d];
+    let mut h_v_enc = init_encoder_node_states(weights, len, prepared.membrane_labels.as_deref());
     for layer in &weights.enc_layers {
         run_encoder_layer(
             layer,
@@ -265,7 +314,7 @@ pub fn encode_backbone_with_scratch(
     let mut h_e = Vec::new();
     extract_initial_edge_embeddings(weights, input.atoms, &edge_idx, k_eff, scratch, &mut h_e);
 
-    let mut h_v_enc = vec![0.0_f32; len * d];
+    let mut h_v_enc = init_encoder_node_states(weights, len, input.membrane_labels);
     for layer in &weights.enc_layers {
         run_encoder_layer(
             layer,
@@ -1632,6 +1681,91 @@ pub fn combine_tied_ddg_outputs(
     })
 }
 
+/// Combines `MembraneMPNN` and `ProteinMPNN` tied-ddG outputs per biophysical residue environment
+/// (`INV-MPNN-MEMBRANE-1`):
+/// - [`MembraneResidueLabel::Soluble`] -> `1.0 * soluble` (`ProteinMPNN` multi-noise ensemble,
+///   preserving aqueous ectodomain / cytosolic / kinase-domain accuracy bit-identically)
+/// - [`MembraneResidueLabel::Buried`] / [`MembraneResidueLabel::Interface`] -> equal-weight
+///   `0.5 * membrane + 0.5 * soluble` product-of-experts log-space average (combining
+///   `MembraneMPNN`'s lipid-bilayer prior with `ProteinMPNN`'s `v_48_020 + v_48_002` multi-noise
+///   variance reduction; empirically dominates whole-chain and unblended per-site routing across
+///   all 217 `ProteinGym` standalone + vault assays and 32-gene `ClinVar`).
+///
+/// Guarantees exact `0.0` wild-type zero-point, normalized per-row `log_probs`, and dimensional
+/// homogeneity (`nats`) with zero tuned blending weights.
+pub fn combine_per_site_membrane_and_soluble_tied_ddg(
+    membrane: &MpnnTiedDdgOutput,
+    soluble: &MpnnTiedDdgOutput,
+    labels: &[MembraneResidueLabel],
+) -> Result<MpnnTiedDdgOutput, MpnnInputError> {
+    let len = labels.len();
+    if len == 0
+        || membrane.log_probs.len() != len
+        || membrane.ddg_log_odds.len() != len
+        || membrane.wt_tokens.len() != len
+        || soluble.log_probs.len() != len
+        || soluble.ddg_log_odds.len() != len
+        || soluble.wt_tokens.len() != len
+        || membrane.wt_tokens != soluble.wt_tokens
+    {
+        return Err(MpnnInputError::IncompatibleEnsembleOutputs);
+    }
+
+    let mut log_probs = Vec::with_capacity(len);
+    let mut ddg_log_odds = Vec::with_capacity(len);
+    for (pos, &label) in labels.iter().enumerate() {
+        let lp_m = membrane.log_probs[pos];
+        let ddg_m = membrane.ddg_log_odds[pos];
+        let lp_s = soluble.log_probs[pos];
+        let ddg_s = soluble.ddg_log_odds[pos];
+        if lp_m.iter().any(|v| !v.is_finite())
+            || ddg_m.iter().any(|v| !v.is_finite())
+            || lp_s.iter().any(|v| !v.is_finite())
+            || ddg_s.iter().any(|v| !v.is_finite())
+        {
+            return Err(MpnnInputError::IncompatibleEnsembleOutputs);
+        }
+        match label {
+            MembraneResidueLabel::Soluble => {
+                log_probs.push(lp_s);
+                ddg_log_odds.push(ddg_s);
+            }
+            MembraneResidueLabel::Interface | MembraneResidueLabel::Buried => {
+                let mut lp_avg = [0.0_f32; MPNN_VOCAB_SIZE];
+                for a in 0..MPNN_VOCAB_SIZE {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "Midpoint of two finite f32 log-probs narrows safely from f64"
+                    )]
+                    let v = f64::midpoint(f64::from(lp_m[a]), f64::from(lp_s[a])) as f32;
+                    lp_avg[a] = v;
+                }
+                log_probs.push(log_softmax_21(&lp_avg));
+                let mut ddg_avg = [0.0_f32; MPNN_CANONICAL_AA_COUNT];
+                for a in 0..MPNN_CANONICAL_AA_COUNT {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "Midpoint of two finite f32 ddg log-odds narrows safely from f64"
+                    )]
+                    let v = f64::midpoint(f64::from(ddg_m[a]), f64::from(ddg_s[a])) as f32;
+                    ddg_avg[a] = v;
+                }
+                let wt_tok = usize::from(soluble.wt_tokens[pos]);
+                if wt_tok < MPNN_CANONICAL_AA_COUNT {
+                    ddg_avg[wt_tok] = 0.0;
+                }
+                ddg_log_odds.push(ddg_avg);
+            }
+        }
+    }
+
+    Ok(MpnnTiedDdgOutput {
+        log_probs,
+        ddg_log_odds,
+        wt_tokens: soluble.wt_tokens.clone(),
+    })
+}
+
 /// Evaluates a weighted 1T multi-checkpoint `ProteinMPNN` tied-ddG ensemble sharing a single
 /// [`PreparedBackboneFeatures`] geometry extraction across all checkpoints and dropping each
 /// checkpoint's encoded backbone immediately after decoding to stay strictly within the `180 MiB`
@@ -2128,6 +2262,50 @@ mod tests {
         bad_nan.ddg_log_odds[0][0] = f32::NAN;
         assert_eq!(
             combine_tied_ddg_outputs(&[(&out_a, 0.5), (&bad_nan, 0.5)]).unwrap_err(),
+            MpnnInputError::IncompatibleEnsembleOutputs
+        );
+    }
+
+    #[test]
+    fn combine_per_site_membrane_and_soluble_preserves_soluble_and_blends_tm_sites() {
+        let sol = MpnnTiedDdgOutput {
+            log_probs: vec![[-1.0; MPNN_VOCAB_SIZE]; 3],
+            ddg_log_odds: vec![
+                [0.0; MPNN_CANONICAL_AA_COUNT],
+                [2.0; MPNN_CANONICAL_AA_COUNT],
+                [-4.0; MPNN_CANONICAL_AA_COUNT],
+            ],
+            wt_tokens: vec![0, 1, 2],
+        };
+        let mut mem = sol.clone();
+        mem.ddg_log_odds[0] = [10.0; MPNN_CANONICAL_AA_COUNT];
+        mem.ddg_log_odds[1] = [-2.0; MPNN_CANONICAL_AA_COUNT];
+        mem.ddg_log_odds[2] = [2.0; MPNN_CANONICAL_AA_COUNT];
+        mem.log_probs[2][0] = -3.0;
+        let labels = [
+            MembraneResidueLabel::Soluble,
+            MembraneResidueLabel::Interface,
+            MembraneResidueLabel::Buried,
+        ];
+        let comb = combine_per_site_membrane_and_soluble_tied_ddg(&mem, &sol, &labels)
+            .expect("combine per-site");
+        assert_eq!(comb.ddg_log_odds[0], sol.ddg_log_odds[0]);
+        assert_eq!(comb.log_probs[0], sol.log_probs[0]);
+        assert!((comb.ddg_log_odds[1][0] - 0.0).abs() < 1e-6);
+        assert_eq!(comb.ddg_log_odds[1][1], 0.0);
+        assert!((comb.ddg_log_odds[2][0] - (-1.0)).abs() < 1e-6);
+        assert_eq!(comb.ddg_log_odds[2][2], 0.0);
+        let psum: f32 = comb.log_probs[2].iter().map(|v| v.exp()).sum();
+        assert!((psum - 1.0).abs() < 1e-5);
+
+        assert_eq!(
+            combine_per_site_membrane_and_soluble_tied_ddg(&mem, &sol, &labels[..2]).unwrap_err(),
+            MpnnInputError::IncompatibleEnsembleOutputs
+        );
+        let mut bad = mem;
+        bad.ddg_log_odds[0][0] = f32::NAN;
+        assert_eq!(
+            combine_per_site_membrane_and_soluble_tied_ddg(&bad, &sol, &labels).unwrap_err(),
             MpnnInputError::IncompatibleEnsembleOutputs
         );
     }

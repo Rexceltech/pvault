@@ -85,13 +85,15 @@ pub use crate::metrics::{
 pub use crate::morph::MorphSeamPolicy;
 use crate::morph::{InterpolationAlpha, morph_torsion_frames_to_cartesian};
 pub use crate::mpnn::{
-    AlignedWeightsBuf, MAX_MPNN_RESIDUES, MPNN_ALPHABET, MPNN_CANONICAL_AA_COUNT, MPNN_VOCAB_SIZE,
-    MpnnBackboneInput, MpnnCausalOutput, MpnnConfig, MpnnDtype, MpnnEncodedBackbone,
-    MpnnFormatError, MpnnInputError, MpnnModelKind, MpnnScratch, MpnnSequenceInput,
-    MpnnTiedDdgOutput, MpnnToken, MpnnUnconditionalOutput, MpnnWeightedCheckpoint,
-    MpnnWeightsProof, MpnnWeightsView, PVMPNN_ALIGN, PVMPNN_HEADER_BYTES, PVMPNN_MAGIC,
-    PVMPNN_VERSION, PreparedBackboneFeatures, RawMpnnHeader, combine_tied_ddg_outputs,
-    encode_backbone, encode_backbone_from_prepared, encode_backbone_with_scratch, forward_causal,
+    AlignedWeightsBuf, MAX_MPNN_RESIDUES, MEMBRANE_INTERFACE_FLANK_RESIDUES, MEMBRANE_NUM_CLASSES,
+    MPNN_ALPHABET, MPNN_CANONICAL_AA_COUNT, MPNN_VOCAB_SIZE, MembraneNodeWeights,
+    MembraneResidueLabel, MpnnBackboneInput, MpnnCausalOutput, MpnnConfig, MpnnDtype,
+    MpnnEncodedBackbone, MpnnFormatError, MpnnInputError, MpnnModelKind, MpnnScratch,
+    MpnnSequenceInput, MpnnTiedDdgOutput, MpnnToken, MpnnUnconditionalOutput,
+    MpnnWeightedCheckpoint, MpnnWeightsProof, MpnnWeightsView, PVMPNN_ALIGN, PVMPNN_HEADER_BYTES,
+    PVMPNN_MAGIC, PVMPNN_VERSION, PreparedBackboneFeatures, RawMpnnHeader,
+    build_atom_membrane_labels, combine_tied_ddg_outputs, encode_backbone,
+    encode_backbone_from_prepared, encode_backbone_with_scratch, forward_causal,
     forward_causal_from_encoded, prepare_backbone_features, score_sequence_causal_multi_order,
     score_sequence_causal_multi_order_from_encoded, score_single_mutants_tied_ddg,
     score_single_mutants_tied_ddg_ensemble, score_single_mutants_tied_ddg_from_encoded,

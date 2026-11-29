@@ -6,7 +6,7 @@
 //! Castagnoli CRC-32C checksums (`header_crc32c` + payload `crc32c`), UTF-8 MIT attribution, and
 //! weight finiteness in a single fail-closed pass.
 
-use crate::mpnn::{MPNN_VOCAB_SIZE, MpnnInputError};
+use crate::mpnn::{MEMBRANE_NUM_CLASSES, MPNN_VOCAB_SIZE, MpnnInputError};
 use core::fmt;
 
 /// 8-byte `PVMPNN01` sidecar magic.
@@ -66,12 +66,15 @@ pub fn crc32c_castagnoli(bytes: &[u8]) -> u32 {
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum MpnnModelKind {
-    /// Vanilla Dauparas et al. (2022) `ProteinMPNN` (`v_48_020`).
+    /// Vanilla Dauparas et al. (2022) `ProteinMPNN` (`v_48_020` / `v_48_002`).
     ProteinMpnn = 1,
     /// Goverde et al. (2024) / Dauparas `SolubleMPNN` (`soluble_v_48_020`).
     SolubleMpnn = 2,
     /// Reserved discriminant for Wave 3 thermodynamic $\Delta\Delta G$ readout head.
     ThermoDdgHead = 3,
+    /// Dauparas et al. (2025) *Nature Methods* `per_residue_label_membrane_mpnn` (`v_48_020`,
+    /// `INV-MPNN-MEMBRANE-1`).
+    MembraneMpnn = 4,
 }
 
 impl MpnnModelKind {
@@ -83,6 +86,7 @@ impl MpnnModelKind {
             1 => Some(Self::ProteinMpnn),
             2 => Some(Self::SolubleMpnn),
             3 => Some(Self::ThermoDdgHead),
+            4 => Some(Self::MembraneMpnn),
             _ => None,
         }
     }
@@ -166,6 +170,20 @@ impl MpnnConfig {
     #[must_use]
     pub const fn expected_tensor_count(&self) -> usize {
         10 + 22 * self.num_enc_layers + 14 * self.num_dec_layers
+    }
+
+    /// Expected total tensor count for a backbone model of `kind` (`118` for `ProteinMPNN` /
+    /// `SolubleMPNN`, `123` for `MembraneMPNN`, `None` for non-backbone `ThermoDdgHead`).
+    #[inline]
+    #[must_use]
+    pub const fn expected_tensor_count_for_kind(&self, kind: MpnnModelKind) -> Option<usize> {
+        match kind {
+            MpnnModelKind::ProteinMpnn | MpnnModelKind::SolubleMpnn => {
+                Some(self.expected_tensor_count())
+            }
+            MpnnModelKind::MembraneMpnn => Some(self.expected_tensor_count() + 5),
+            MpnnModelKind::ThermoDdgHead => None,
+        }
     }
 
     /// Number of positional buckets (`2 * max_rel_pos + 2`, last bucket = inter-chain).
@@ -398,6 +416,16 @@ pub struct DecLayerWeights<'a> {
     pub dense_out: LinearWeights<'a>,
 }
 
+/// Zero-copy per-residue membrane node-conditioning weights for Dauparas et al. (2025)
+/// `per_residue_label_membrane_mpnn` (`features.node_embedding`, `features.norm_nodes`, `W_v`;
+/// `INV-MPNN-MEMBRANE-1`).
+#[derive(Copy, Clone, Debug)]
+pub struct MembraneNodeWeights<'a> {
+    pub node_embedding: LinearWeights<'a>,
+    pub norm_nodes: LayerNormWeights<'a>,
+    pub w_v: LinearWeights<'a>,
+}
+
 /// Validated zero-copy view over a 64-byte-aligned `PVMPNN01` weight sidecar.
 #[derive(Clone, Debug)]
 pub struct MpnnWeightsView<'a> {
@@ -414,6 +442,8 @@ pub struct MpnnWeightsView<'a> {
     pub(crate) enc_layers: Vec<EncLayerWeights<'a>>,
     pub(crate) dec_layers: Vec<DecLayerWeights<'a>>,
     pub(crate) w_out: LinearWeights<'a>,
+    /// Present iff `model_kind == MpnnModelKind::MembraneMpnn` (`None` on `ProteinMpnn`/`SolubleMpnn`).
+    pub(crate) membrane_nodes: Option<MembraneNodeWeights<'a>>,
     companion: Option<Box<Self>>,
 }
 
@@ -648,8 +678,11 @@ fn validate_header_metadata(
         vocab_size: usize::from(header.vocab_size),
     };
     config.validate()?;
-    let expected_tensors = u16::try_from(config.expected_tensor_count())
-        .map_err(|_| MpnnFormatError::InvalidDimensions)?;
+    let expected_count = config
+        .expected_tensor_count_for_kind(model_kind)
+        .ok_or(MpnnFormatError::UnsupportedModelKindForBackbone(model_kind))?;
+    let expected_tensors =
+        u16::try_from(expected_count).map_err(|_| MpnnFormatError::InvalidDimensions)?;
     if header.tensor_count != expected_tensors {
         return Err(MpnnFormatError::TensorCountMismatch {
             expected: expected_tensors,
@@ -756,6 +789,18 @@ impl<'a> MpnnWeightsView<'a> {
             dec_layers.push(cursor.next_dec_layer(d)?);
         }
         let w_out = cursor.next_linear(config.vocab_size, d, true)?;
+        let membrane_nodes = if model_kind == MpnnModelKind::MembraneMpnn {
+            let node_embedding = cursor.next_linear(d, MEMBRANE_NUM_CLASSES, false)?;
+            let norm_nodes = cursor.next_layer_norm(d)?;
+            let w_v = cursor.next_linear(d, d, true)?;
+            Some(MembraneNodeWeights {
+                node_embedding,
+                norm_nodes,
+                w_v,
+            })
+        } else {
+            None
+        };
         let attribution = validate_attribution(bytes, header, cursor.offset)?;
 
         Ok(Self {
@@ -771,6 +816,7 @@ impl<'a> MpnnWeightsView<'a> {
             enc_layers,
             dec_layers,
             w_out,
+            membrane_nodes,
             companion: None,
         })
     }
@@ -815,10 +861,14 @@ impl<'a> MpnnWeightsView<'a> {
     }
 
     /// Attaches an optional single-level multi-noise companion checkpoint (e.g., `v_48_002`
-    /// paired alongside `v_48_020`) after verifying non-recursive attachment and identical shared
-    /// backbone geometry `(k_neighbors, max_rel_pos)` (`INV-MPNN-SITE-GATE-MULTINOISE-1`).
+    /// paired alongside `v_48_020`) after verifying non-recursive attachment, matching non-membrane
+    /// `model_kind` (forbidding cross-kind or `MembraneMpnn` companion blending), and identical
+    /// shared backbone geometry `(k_neighbors, max_rel_pos)` (`INV-MPNN-SITE-GATE-MULTINOISE-1`,
+    /// `INV-MPNN-MEMBRANE-1`).
     pub fn with_companion(mut self, companion: Self) -> Result<Self, MpnnInputError> {
-        if self.companion.is_some()
+        if self.model_kind == MpnnModelKind::MembraneMpnn
+            || companion.model_kind != self.model_kind
+            || self.companion.is_some()
             || companion.companion.is_some()
             || self.config.k_neighbors != companion.config.k_neighbors
             || self.config.max_rel_pos != companion.config.max_rel_pos
@@ -852,6 +902,7 @@ impl<'a> MpnnWeightsView<'a> {
             enc_layers: self.enc_layers.clone(),
             dec_layers: self.dec_layers.clone(),
             w_out: self.w_out,
+            membrane_nodes: self.membrane_nodes,
             companion: None,
         }
     }
@@ -939,13 +990,35 @@ impl<'a> MpnnWeightsView<'a> {
     pub const fn w_out(&self) -> LinearWeights<'a> {
         self.w_out
     }
+
+    /// Returns the validated `MembraneMPNN` node-conditioning zero-copy weights (`Some(_)` iff
+    /// `self.model_kind() == MpnnModelKind::MembraneMpnn`).
+    #[inline]
+    #[must_use]
+    pub const fn membrane_nodes(&self) -> Option<MembraneNodeWeights<'a>> {
+        self.membrane_nodes
+    }
 }
 
-/// Returns the canonical ordered element counts for every tensor in a `PVMPNN01` backbone model.
+/// Returns the canonical ordered element counts for every tensor in a `PVMPNN01` `ProteinMPNN` /
+/// `SolubleMPNN` backbone model.
 #[must_use]
 pub fn canonical_tensor_lengths(config: MpnnConfig) -> Vec<usize> {
+    canonical_tensor_lengths_for_kind(config, MpnnModelKind::ProteinMpnn)
+}
+
+/// Returns the canonical ordered element counts for every tensor in a `PVMPNN01` backbone model
+/// of `model_kind` (`118` tensors for `ProteinMpnn`/`SolubleMpnn`, `123` for `MembraneMpnn`).
+#[must_use]
+pub fn canonical_tensor_lengths_for_kind(
+    config: MpnnConfig,
+    model_kind: MpnnModelKind,
+) -> Vec<usize> {
     let d = config.hidden_dim;
-    let mut lens = Vec::with_capacity(config.expected_tensor_count());
+    let cap = config
+        .expected_tensor_count_for_kind(model_kind)
+        .unwrap_or_else(|| config.expected_tensor_count());
+    let mut lens = Vec::with_capacity(cap);
     lens.push(config.pos_emb_dim * config.pos_bucket_count());
     lens.push(config.pos_emb_dim);
     lens.push(d * config.edge_in_dim());
@@ -1000,14 +1073,23 @@ pub fn canonical_tensor_lengths(config: MpnnConfig) -> Vec<usize> {
     }
     lens.push(config.vocab_size * d);
     lens.push(config.vocab_size);
+    if model_kind == MpnnModelKind::MembraneMpnn {
+        lens.extend_from_slice(&[d * MEMBRANE_NUM_CLASSES, d, d, d * d, d]);
+    }
     lens
 }
 
 /// Canonical tensor packing metadata: `Some((out_dim, in_dim))` for linear weight matrices packed
 /// into `[out_dim/16][in_dim][16]` + `[out_dim%16][in_dim]`, or `None` for 1D vectors and `W_s`.
-fn canonical_linear_shapes(config: MpnnConfig) -> Vec<Option<(usize, usize)>> {
+fn canonical_linear_shapes_for_kind(
+    config: MpnnConfig,
+    model_kind: MpnnModelKind,
+) -> Vec<Option<(usize, usize)>> {
     let d = config.hidden_dim;
-    let mut shapes = Vec::with_capacity(config.expected_tensor_count());
+    let cap = config
+        .expected_tensor_count_for_kind(model_kind)
+        .unwrap_or_else(|| config.expected_tensor_count());
+    let mut shapes = Vec::with_capacity(cap);
     shapes.push(Some((config.pos_emb_dim, config.pos_bucket_count())));
     shapes.push(None);
     shapes.push(Some((d, config.edge_in_dim())));
@@ -1062,6 +1144,15 @@ fn canonical_linear_shapes(config: MpnnConfig) -> Vec<Option<(usize, usize)>> {
     }
     shapes.push(Some((config.vocab_size, d)));
     shapes.push(None);
+    if model_kind == MpnnModelKind::MembraneMpnn {
+        shapes.extend_from_slice(&[
+            Some((d, MEMBRANE_NUM_CLASSES)),
+            None,
+            None,
+            Some((d, d)),
+            None,
+        ]);
+    }
     shapes
 }
 
@@ -1104,8 +1195,8 @@ pub fn serialize_mpnn_weights(
     if attribution.trim().is_empty() {
         return Err(MpnnFormatError::InvalidAttribution);
     }
-    let expected_lens = canonical_tensor_lengths(config);
-    let linear_shapes = canonical_linear_shapes(config);
+    let expected_lens = canonical_tensor_lengths_for_kind(config, model_kind);
+    let linear_shapes = canonical_linear_shapes_for_kind(config, model_kind);
     if tensors.len() != expected_lens.len() {
         let expected =
             u16::try_from(expected_lens.len()).map_err(|_| MpnnFormatError::InvalidDimensions)?;
@@ -1447,5 +1538,69 @@ mod tests {
             MpnnWeightsView::from_validated_bytes(&buf.as_bytes()[..64], proof),
             Err(MpnnFormatError::PayloadLengthMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn membrane_mpnn_roundtrip_fail_closed_and_companion_kind_guards() {
+        let cfg = tiny_config();
+        let mem_lens = canonical_tensor_lengths_for_kind(cfg, MpnnModelKind::MembraneMpnn);
+        assert_eq!(mem_lens.len(), cfg.expected_tensor_count() + 5);
+        let owned: Vec<Vec<f32>> = mem_lens
+            .iter()
+            .enumerate()
+            .map(|(t, &n)| (0..n).map(|i| ((t + i) % 13) as f32 * 0.05 - 0.3).collect())
+            .collect();
+        let refs: Vec<&[f32]> = owned.iter().map(Vec::as_slice).collect();
+        let mem_buf = serialize_mpnn_weights(
+            cfg,
+            MpnnModelKind::MembraneMpnn,
+            &refs,
+            "MIT License (membrane test)",
+        )
+        .expect("serialize membrane");
+        let proof = validate_mpnn_bytes(mem_buf.as_bytes()).expect("validate membrane proof");
+        let mem_view = MpnnWeightsView::from_validated_bytes(mem_buf.as_bytes(), proof)
+            .expect("fast membrane view");
+        assert_eq!(mem_view.model_kind(), MpnnModelKind::MembraneMpnn);
+        let mn = mem_view.membrane_nodes().expect("membrane nodes present");
+        assert_eq!(mn.node_embedding.out_dim, cfg.hidden_dim);
+        assert_eq!(mn.node_embedding.in_dim, MEMBRANE_NUM_CLASSES);
+        assert_eq!(mn.w_v.out_dim, cfg.hidden_dim);
+        assert_eq!(mn.w_v.in_dim, cfg.hidden_dim);
+
+        // Wrong tensor count (118 tensors passed for MembraneMpnn) fails closed.
+        let prot_lens = canonical_tensor_lengths(cfg);
+        let prot_owned: Vec<Vec<f32>> = prot_lens.iter().map(|&n| vec![0.01_f32; n]).collect();
+        let prot_refs: Vec<&[f32]> = prot_owned.iter().map(Vec::as_slice).collect();
+        assert!(matches!(
+            serialize_mpnn_weights(cfg, MpnnModelKind::MembraneMpnn, &prot_refs, "MIT"),
+            Err(MpnnFormatError::TensorCountMismatch { .. })
+        ));
+
+        // Flipping header model_kind of a ProteinMpnn sidecar to MembraneMpnn fails closed with TensorCountMismatch.
+        let mut flipped = build_tiny_buf();
+        let mut hdr: RawMpnnHeader = *bytemuck::from_bytes(&flipped.as_bytes()[..64]);
+        hdr.model_kind = MpnnModelKind::MembraneMpnn as u8;
+        hdr.header_crc32c = hdr.compute_header_crc32c();
+        flipped.as_bytes_mut()[..64].copy_from_slice(bytemuck::bytes_of(&hdr));
+        assert!(matches!(
+            flipped.as_view(),
+            Err(MpnnFormatError::TensorCountMismatch { .. })
+        ));
+
+        // Cross-kind and MembraneMpnn companion attachments fail closed.
+        let prot_buf = build_tiny_buf();
+        let prot_view = prot_buf.as_view().expect("prot view");
+        assert_eq!(
+            prot_view
+                .clone()
+                .with_companion(mem_view.clone())
+                .unwrap_err(),
+            MpnnInputError::IncompatibleCompanion
+        );
+        assert_eq!(
+            mem_view.clone().with_companion(mem_view).unwrap_err(),
+            MpnnInputError::IncompatibleCompanion
+        );
     }
 }

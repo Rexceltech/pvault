@@ -7,10 +7,11 @@
 )]
 
 use pvault_3d::mpnn::{
-    AlignedWeightsBuf, MPNN_VOCAB_SIZE, MpnnBackboneInput, MpnnConfig, MpnnFormatError,
-    MpnnInputError, MpnnModelKind, MpnnScratch, MpnnSequenceInput, RawMpnnHeader,
-    canonical_tied_decoding_order, crc32c_castagnoli, encode_backbone_with_scratch, forward_causal,
-    forward_causal_from_encoded, score_sequence_causal_multi_order, score_single_mutants_tied_ddg,
+    AlignedWeightsBuf, MPNN_VOCAB_SIZE, MembraneResidueLabel, MpnnBackboneInput, MpnnConfig,
+    MpnnFormatError, MpnnInputError, MpnnModelKind, MpnnScratch, MpnnSequenceInput, RawMpnnHeader,
+    canonical_tied_decoding_order, crc32c_castagnoli, encode_backbone_from_prepared,
+    encode_backbone_with_scratch, forward_causal, forward_causal_from_encoded,
+    prepare_backbone_features, score_sequence_causal_multi_order, score_single_mutants_tied_ddg,
     score_single_mutants_tied_ddg_from_encoded, serialize_mpnn_weights, unconditional_probs,
 };
 use pvault_3d::nerf::{BackboneResidueAtoms, PolymerGapRun, synthesize_ideal_backbone};
@@ -174,12 +175,19 @@ fn max_abs_diff_checked(
 }
 
 fn resolve_optional_mpnn_weight(filename: &str) -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("PVAULT_MPNN_DIR") {
+        let env_path = Path::new(&dir).join(filename);
+        if env_path.is_file() {
+            return Some(env_path);
+        }
+    }
     let candidates = [
         Path::new("/build/data/mpnn").join(filename),
         Path::new("data/mpnn").join(filename),
         Path::new("../data/mpnn").join(filename),
         Path::new("../../data/mpnn").join(filename),
         Path::new("../../../data/mpnn").join(filename),
+        Path::new("../../../../../data/mpnn").join(filename),
     ];
     candidates.into_iter().find(|p| p.is_file())
 }
@@ -681,5 +689,183 @@ fn fail_closed_legacy_v1_and_k_eff_mismatch() {
             expected: 4,
             actual: 6,
         }
+    );
+}
+
+// Exact f64 NumPy dauparas/LigandMPNN reference log-probs on Case 2 with labels[i] = i % 3.
+const REF_MEMBRANE_UNCOND_0: [f32; 21] = [
+    -2.119_978_4,
+    -4.048_153,
+    -3.082_705_6,
+    -3.073_011_7,
+    -3.498_646_2,
+    -2.855_873,
+    -4.346_450_2,
+    -2.631_114_8,
+    -3.856_441,
+    -2.037_804_6,
+    -3.789_891,
+    -4.021_248,
+    -4.111_971,
+    -3.682_934_8,
+    -3.721_022_6,
+    -2.617_164_4,
+    -2.298_368_5,
+    -2.092_481_7,
+    -4.361_928_7,
+    -3.492_873_5,
+    -103.140_46,
+];
+const REF_MEMBRANE_TIED_5: [f32; 21] = [
+    -2.586_728_3,
+    -4.155_638_7,
+    -3.403_349,
+    -3.287_099_1,
+    -3.125_167_6,
+    -1.911_141_3,
+    -3.945_689_4,
+    -2.642_317_8,
+    -3.296_749,
+    -2.008_006_8,
+    -3.330_212,
+    -3.474_185,
+    -4.982_133_4,
+    -3.409_789_6,
+    -3.367_467_4,
+    -3.111_146_2,
+    -3.432_330_6,
+    -2.624_011_5,
+    -3.407_467_4,
+    -2.794_499,
+    -103.101_57,
+];
+const REF_MEMBRANE_CAUSAL_0: [f32; 21] = [
+    -2.690_243,
+    -3.976_865_7,
+    -2.673_388_5,
+    -2.689_666_5,
+    -3.406_713,
+    -3.289_830_5,
+    -3.871_895_6,
+    -2.846_977,
+    -3.054_566_5,
+    -2.305_840_7,
+    -3.863_659_7,
+    -3.418_251_6,
+    -3.952_846_2,
+    -3.121_466,
+    -3.277_538_8,
+    -2.452_833_7,
+    -2.414_527_2,
+    -2.349_707_3,
+    -4.143_575_7,
+    -3.246_585,
+    -102.973_305,
+];
+
+#[test]
+fn real_mit_membranempnn_reference_parity_and_label_sensitivity() {
+    let Some(path) = resolve_optional_mpnn_weight("membrane_mpnn_v48_020.pvmpnn") else {
+        eprintln!(
+            "[mpnn_parity] Optional weights membrane_mpnn_v48_020.pvmpnn not present; skipping."
+        );
+        return;
+    };
+    let raw = std::fs::read(&path).expect("read membrane_mpnn_v48_020.pvmpnn");
+    let aligned = AlignedWeightsBuf::from_slice(&raw);
+    let weights = aligned.as_view().expect("valid MembraneMpnn PVMPNN01");
+    assert_eq!(weights.model_kind(), MpnnModelKind::MembraneMpnn);
+    assert!(weights.membrane_nodes().is_some());
+    assert!(weights.attribution().contains("MIT License"));
+
+    let cases = parse_golden_cases();
+    let c2 = cases.iter().find(|c| c.case_id == 2).expect("case 2");
+    let labels: Vec<MembraneResidueLabel> = (0..c2.atoms.len())
+        .map(|i| match i % 3 {
+            0 => MembraneResidueLabel::Soluble,
+            1 => MembraneResidueLabel::Interface,
+            _ => MembraneResidueLabel::Buried,
+        })
+        .collect();
+    let bb = MpnnBackboneInput::single_chain(&c2.atoms)
+        .with_chain_ids(&c2.chain_ids)
+        .with_gap_runs(&c2.gap_runs)
+        .with_membrane_labels(&labels);
+    let seq_in = MpnnSequenceInput::new(bb, &c2.residues);
+    let mut scratch = MpnnScratch::new();
+
+    let uncond = unconditional_probs(&weights, &bb, &mut scratch).expect("uncond");
+    let causal = forward_causal(&weights, &seq_in, &c2.causal_order, &mut scratch).expect("causal");
+    let tied = score_single_mutants_tied_ddg(&weights, &seq_in, &mut scratch).expect("tied");
+    for a in 0..20 {
+        assert!((uncond.log_probs[0][a] - REF_MEMBRANE_UNCOND_0[a]).abs() < 1e-4);
+        assert!((causal.log_probs[0][a] - REF_MEMBRANE_CAUSAL_0[a]).abs() < 1e-4);
+        assert!((tied.log_probs[5][a] - REF_MEMBRANE_TIED_5[a]).abs() < 1e-4);
+    }
+
+    // PreparedBackboneFeatures encodes bit-identically (0.0 ULP) to cold encode_backbone_with_scratch.
+    let cfg = weights.config();
+    let prepared = prepare_backbone_features(&bb, cfg.k_neighbors, cfg.max_rel_pos, &mut scratch)
+        .expect("prepare");
+    let enc_cold = encode_backbone_with_scratch(&weights, &bb, &mut scratch).expect("enc cold");
+    let enc_prep =
+        encode_backbone_from_prepared(&weights, &prepared, &mut scratch).expect("enc prep");
+    assert_eq!(enc_cold.h_v_enc(), enc_prep.h_v_enc());
+
+    // None membrane_labels defaults bit-identically to all-Soluble (0).
+    let all_sol = vec![MembraneResidueLabel::Soluble; c2.atoms.len()];
+    let bb_none = MpnnBackboneInput::single_chain(&c2.atoms)
+        .with_chain_ids(&c2.chain_ids)
+        .with_gap_runs(&c2.gap_runs);
+    let bb_sol = bb_none.with_membrane_labels(&all_sol);
+    let u_none = unconditional_probs(&weights, &bb_none, &mut scratch).expect("u_none");
+    let u_sol = unconditional_probs(&weights, &bb_sol, &mut scratch).expect("u_sol");
+    assert_eq!(u_none.log_probs, u_sol.log_probs);
+}
+
+#[test]
+fn real_mit_membranempnn_biophysical_helix_label_sensitivity() {
+    let Some(path) = resolve_optional_mpnn_weight("membrane_mpnn_v48_020.pvmpnn") else {
+        return;
+    };
+    let raw = std::fs::read(&path).expect("read membrane_mpnn_v48_020.pvmpnn");
+    let aligned = AlignedWeightsBuf::from_slice(&raw);
+    let weights = aligned.as_view().expect("valid MembraneMpnn PVMPNN01");
+    let mut scratch = MpnnScratch::new();
+
+    // Biophysical label sensitivity on ideal 24-aa TM alpha-helix: Buried (2) strongly favors
+    // hydrophobic (A,F,I,L,V) over charged (D,E,K,R) relative to Soluble (0).
+    let helix_seq = [Residue::L; 24];
+    let helix_angles = [(-1.05_f32, -0.78, core::f32::consts::PI); 24];
+    let helix_atoms = synthesize_ideal_backbone(&helix_seq, &helix_angles);
+    let h_sol = vec![MembraneResidueLabel::Soluble; 24];
+    let h_bur = vec![MembraneResidueLabel::Buried; 24];
+    let out_sol = unconditional_probs(
+        &weights,
+        &MpnnBackboneInput::single_chain(&helix_atoms).with_membrane_labels(&h_sol),
+        &mut scratch,
+    )
+    .expect("helix sol");
+    let out_bur = unconditional_probs(
+        &weights,
+        &MpnnBackboneInput::single_chain(&helix_atoms).with_membrane_labels(&h_bur),
+        &mut scratch,
+    )
+    .expect("helix bur");
+    let hyd = [0usize, 4, 7, 9, 17];
+    let chg = [2usize, 3, 8, 14];
+    let bur_lp = &out_bur.log_probs;
+    let sol_lp = &out_sol.log_probs;
+    let d_hyd: f32 = (4..20)
+        .flat_map(|i| hyd.iter().map(move |&a| bur_lp[i][a] - sol_lp[i][a]))
+        .sum::<f32>()
+        / (16.0 * hyd.len() as f32);
+    let d_chg: f32 = (4..20)
+        .flat_map(|i| chg.iter().map(move |&a| bur_lp[i][a] - sol_lp[i][a]))
+        .sum::<f32>()
+        / (16.0 * chg.len() as f32);
+    assert!(
+        d_hyd > 0.2 && d_chg < -0.5,
+        "expected strong Buried hydrophobic shift (>+0.2) & charged suppression (<-0.5), got d_hyd={d_hyd:+.4}, d_chg={d_chg:+.4}"
     );
 }
