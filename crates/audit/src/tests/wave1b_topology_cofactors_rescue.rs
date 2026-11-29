@@ -998,7 +998,7 @@ fn w1b_req4_dlvo_buffer_calibration_narrow_colysis_window_and_ortholog_hygiene()
     );
 
     // Poorly soluble distant-pI low-charge chain (FLZ1-like, pI=6.56 clears pH 7.40 by > 0.50)
-    // stays Warning, routed accurately to LOW_NET_CHARGE_PH74 (not ISOELECTRIC_CRASH_PH74).
+    // is demoted to Info buffer-selection hint (`INV-5`), routed accurately to LOW_NET_CHARGE_PH74.
     let mut flz1_chain = ubq_chain;
     flz1_chain.protein_sol_score = Some(0.42);
     let diags_flz1 = build_single_chain_diagnostics(&default_diagnostics_input(
@@ -1011,9 +1011,10 @@ fn w1b_req4_dlvo_buffer_calibration_narrow_colysis_window_and_ortholog_hygiene()
     assert!(
         diags_flz1.iter().any(|d| {
             d.code.as_str() == "LOW_NET_CHARGE_PH74"
-                && d.severity == ConstructDiagnosticSeverity::Warning
+                && d.severity == ConstructDiagnosticSeverity::Info
+                && d.remediation.is_some()
         }),
-        "Poorly soluble distant-pI low-charge chain must emit Warning LOW_NET_CHARGE_PH74: {diags_flz1:?}"
+        "Poorly soluble distant-pI low-charge chain must emit Info LOW_NET_CHARGE_PH74 with buffer hint: {diags_flz1:?}"
     );
     assert!(
         !diags_flz1

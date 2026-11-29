@@ -721,9 +721,11 @@ fn w2a_nglyc_ost_3d_burial_untruncated_disulfide_nonfinite_abstention_and_ctag_i
         .iter()
         .map(|s| s.span.start_1based())
         .collect();
+    // 3D OST N-glyc steric burial filtering is retired (`INV-4`); all 1D sequons remain in
+    // `nglyc_sites` inventory while C-tag metamorphic invariance preserves N115 occupancy tier.
     assert!(active_starts.contains(&10));
-    assert!(!active_starts.contains(&35));
-    assert!(!active_starts.contains(&60));
+    assert!(active_starts.contains(&35));
+    assert!(active_starts.contains(&60));
     assert!(active_starts.contains(&85));
     let n115_tier = part
         .nglyc_sites

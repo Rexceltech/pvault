@@ -232,9 +232,10 @@ fn vault_ortholog_pipeline_rejects_non_improving_wt_scores_indel_query_id_and_su
     let svc_indel = VaultService::new(Arc::new(
         VaultReader::open(LocalMmapStorage::open(&indel_vault).expect("mmap")).expect("reader"),
     ));
-    let rep_indel = svc_indel
-        .audit_construct(&ConstructAuditQuery::new(&format!(">WT_CYS\n{wt_cys}\n")))
-        .expect("audit");
+    let indel_fasta = format!(">WT_CYS\n{wt_cys}\n");
+    let mut q_indel = ConstructAuditQuery::new(&indel_fasta);
+    q_indel.include_rescue = true;
+    let rep_indel = svc_indel.audit_construct(&q_indel).expect("audit");
     assert_eq!(rep_indel.chains[0].backup_orthologs.len(), 1);
     let top = &rep_indel.chains[0].backup_orthologs[0];
     assert_eq!(top.accession, "ORTH_INDEL");
@@ -351,9 +352,9 @@ fn heteromer_strain_normalized_paired_species_boost_and_interface_caution() {
     let svc = build_strain_normalized_heteromer_service(tmp.path(), chain_a, chain_b);
 
     let fasta = format!(">A\n{chain_a}\n>B\n{chain_b}\n");
-    let rep = svc
-        .audit_construct(&ConstructAuditQuery::new(&fasta))
-        .expect("heteromer audit");
+    let mut q_het = ConstructAuditQuery::new(&fasta);
+    q_het.include_rescue = true;
+    let rep = svc.audit_construct(&q_het).expect("heteromer audit");
     assert_eq!(rep.paired_species_count, 1);
     let top_a = rep.chains[0]
         .backup_orthologs
@@ -384,11 +385,10 @@ fn heteromer_strain_normalized_paired_species_boost_and_interface_caution() {
     );
 
     // Pure homomer (A + A) must NOT emit heteromer caution!
-    let hom_rep = svc
-        .audit_construct(&ConstructAuditQuery::new(&format!(
-            ">A1\n{chain_a}\n>A2\n{chain_a}\n"
-        )))
-        .expect("homomer audit");
+    let hom_fasta = format!(">A1\n{chain_a}\n>A2\n{chain_a}\n");
+    let mut q_hom = ConstructAuditQuery::new(&hom_fasta);
+    q_hom.include_rescue = true;
+    let hom_rep = svc.audit_construct(&q_hom).expect("homomer audit");
     let hom_diag = hom_rep
         .all_diagnostics()
         .into_iter()

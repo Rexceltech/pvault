@@ -6,7 +6,7 @@
 use super::catalog::{CuratedMotifEntry, MotifCategory, PrositeCatalogEntry};
 
 /// `90` curated biological, construct-engineering, cleavage, trafficking, `SLiM`, and 3Di motifs.
-pub static CURATED_MOTIFS: [CuratedMotifEntry; 90] = [
+pub static CURATED_MOTIFS: [CuratedMotifEntry; 89] = [
     CuratedMotifEntry {
         id: "walker_a",
         category: MotifCategory::Catalytic,
@@ -462,14 +462,6 @@ pub static CURATED_MOTIFS: [CuratedMotifEntry; 90] = [
         pattern: "L-P-x-T-G",
         prosite_accession: None,
         description: "S. aureus Sortase A LPxT^G site for site-specific C-terminal bioconjugation",
-    },
-    CuratedMotifEntry {
-        id: "furin_dibasic",
-        category: MotifCategory::ProteaseCleavage,
-        name: "Furin / Proprotein Convertase (RxK/RR-{P})",
-        pattern: "R-x-[RK]-R-{P}",
-        prosite_accession: None,
-        description: "Trans-Golgi furin/PCSK R-x-K/R-R^!P internal propeptide maturation site (Duckert et al. 2004)",
     },
     CuratedMotifEntry {
         id: "caspase3_devd",

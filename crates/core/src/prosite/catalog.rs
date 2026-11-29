@@ -1,7 +1,7 @@
 //! Zero-Allocation `.rodata` Named Motif Catalog (`@<motif>`, `INV-NAMED-MOTIF-CATALOG`).
 //!
 //! Provides $O(1)$ / $O(\log N)$ lookup and substring/fuzzy search across:
-//! - [`CURATED_MOTIFS`]: `90` curated biological, construct-liability, protease-cleavage,
+//! - [`CURATED_MOTIFS`]: `89` curated biological, construct-liability, protease-cleavage,
 //!   trafficking, `SLiM`, and 3Di structural motifs across 7 domain categories.
 //! - [`PROSITE_MOTIFS`]: all `1,304` `<= 64`-position official `ExPASy` `prosite.dat` `TYPE=PATTERN`
 //!   motifs, addressable by `@PSxxxxx` accession or `@<PROSITE_ID>`.
@@ -2020,7 +2020,7 @@ pub fn extract_curated_structural_metal_clusters(
 /// Detects the canonical `PF08892` `NifQ` `[Mo-3Fe-4S]` cluster-binding motif
 /// (`C-[DE]-x-[DE]-x-H-x(3,5)-C-x(13,24)-C` with $\ge 2$ molybdate-coordinating basic `R/K`
 /// residues in the C-terminal loop; Hernandez et al., *PNAS* 2008) without altering the
-/// fixed 90-entry `CURATED_MOTIFS` table (`INV-NAMED-MOTIF-CATALOG`).
+/// fixed 89-entry `CURATED_MOTIFS` table (`INV-NAMED-MOTIF-CATALOG`).
 fn append_nifq_mofes_raw_candidates(residues: &[Residue], out: &mut Vec<RawMetalCandidateSpan>) {
     let n = residues.len();
     if n < 24 {
@@ -2112,14 +2112,13 @@ pub enum CuratedLiabilityMotifId {
     FactorXaSite = 13,
     EnterokinaseSite = 14,
     SortaseLpxtg = 15,
-    FurinDibasic = 16,
-    Caspase3Devd = 17,
+    Caspase3Devd = 16,
 }
 
 const _: () = assert!(core::mem::size_of::<Option<CuratedLiabilityMotifId>>() == 1);
 
 impl CuratedLiabilityMotifId {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 16] = [
         Self::NLinkedGlycosylation,
         Self::IntegrinRgd,
         Self::FreeDithiolCx2c,
@@ -2135,7 +2134,6 @@ impl CuratedLiabilityMotifId {
         Self::FactorXaSite,
         Self::EnterokinaseSite,
         Self::SortaseLpxtg,
-        Self::FurinDibasic,
         Self::Caspase3Devd,
     ];
 
@@ -2158,7 +2156,6 @@ impl CuratedLiabilityMotifId {
             Self::FactorXaSite => "factor_xa_site",
             Self::EnterokinaseSite => "enterokinase_site",
             Self::SortaseLpxtg => "sortase_lpxtg",
-            Self::FurinDibasic => "furin_dibasic",
             Self::Caspase3Devd => "caspase3_devd",
         }
     }
@@ -2170,10 +2167,7 @@ impl CuratedLiabilityMotifId {
     pub const fn is_secretory_compartment_only(self) -> bool {
         matches!(
             self,
-            Self::NLinkedGlycosylation
-                | Self::IntegrinRgd
-                | Self::CTermLysClipping
-                | Self::FurinDibasic
+            Self::NLinkedGlycosylation | Self::IntegrinRgd | Self::CTermLysClipping
         )
     }
 }

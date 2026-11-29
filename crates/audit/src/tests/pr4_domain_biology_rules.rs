@@ -402,6 +402,10 @@ fn eval_full_igg4_surface(
             expressed_residues: full_igg4,
             putative_lowres_conserved_disulfides: &[],
             active_slice_span: None,
+            monomeric_exposed_cys_1based: &[],
+            low_plddt_exposed_cys_1based: &[],
+            ig_constant_spans: &[],
+            unmodeled_secreted_cys_guard: crate::chain_eval::UnmodeledSecretedCysGuard::None,
         },
     );
     run_surface_diag_fixture(&chain, ConstructCompartmentIntent::Secreted, biology, &eval)
@@ -815,6 +819,10 @@ fn eval_cytosolic_disulfide(
             expressed_residues: seq,
             putative_lowres_conserved_disulfides: &[],
             active_slice_span: None,
+            monomeric_exposed_cys_1based: &[],
+            low_plddt_exposed_cys_1based: &[],
+            ig_constant_spans: &[],
+            unmodeled_secreted_cys_guard: crate::chain_eval::UnmodeledSecretedCysGuard::None,
         },
     );
     run_surface_diag_fixture(

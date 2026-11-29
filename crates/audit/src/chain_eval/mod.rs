@@ -56,15 +56,11 @@ pub(crate) use self::domain_cover::{
 pub(crate) use self::frames::ExpressedPolypeptide;
 #[cfg(test)]
 pub(crate) use self::frames::MatureCargoView;
-#[cfg(test)]
-pub(super) use self::motifs::NglycStericFilterReason;
-pub(super) use self::motifs::{
-    ClassifiedNglycSite, NglycSiteRole, StericallyFilteredNglycSite, StructuredLiabilityMotif,
-};
+pub(super) use self::motifs::{ClassifiedNglycSite, NglycSiteRole, StructuredLiabilityMotif};
 #[cfg(test)]
 pub(super) use self::motifs::{
-    ContextualMotifContext, PartitionedChainMotifs, partition_chain_motifs,
-    partition_chain_motifs_with_posteriors, scan_sequence_motifs_with_projected_3di,
+    ContextualMotifContext, MotifStructuralExtras, PartitionedChainMotifs, partition_chain_motifs,
+    partition_chain_motifs_with_posteriors_and_extras, scan_sequence_motifs_with_projected_3di,
 };
 pub(crate) use self::organelle::{
     OrganelleTargetingAbstention, OrganelleTargetingKind, OrganelleTargetingOutcome,
@@ -72,8 +68,10 @@ pub(crate) use self::organelle::{
 pub(crate) use self::outcomes::{
     ChainBayesianEvidence, CladeEvalOutcome, CropDecision, DeepCladeEvidence, DomainCompleteness,
     FitnessEvalOutcome, FitnessVerdict, InterchainDisulfideCoverage, LinkerEvalOutcome,
-    ProssDeepCladeEvidence, RescueReportMeta, RescueTrackOutcome, ShallowCladeReason,
-    SolubleCropAbstentionReason, SurfaceCysEval, SurfaceCysEvalContext,
+    MonomericSecretedCysGuardReason, ProssDeepCladeEvidence, ProtectedMonomericSecretedCys,
+    RescueReportMeta, RescueTrackOutcome, ShallowCladeReason, SolubleCropAbstentionReason,
+    SurfaceCysEval, SurfaceCysEvalContext, UnmodeledSecretedCysGuard, is_cppcp_or_igg_hinge_cys,
+    is_in_ig_constant_or_tail,
 };
 #[cfg(test)]
 pub(crate) use self::outcomes::{
@@ -945,6 +943,154 @@ fn compute_cargo_local_sp_end0(
     }
 }
 
+/// Minimum fractional 1-based start (`> 70%`) of a single retained C-terminal TM anchor eligible
+/// for the `Secreted`-intent Type-I ectodomain orientation prior (`RW-4`, `INV-2`).
+const TYPE1_CTERM_TM_START_PCT_MIN: usize = 70;
+/// Von Heijne positive-inside flanking `K+R` window length (`15 aa`), matching `tm_3d_bayes.rs`.
+const TYPE1_KR_FLANK_WINDOW_AA: usize = 15;
+/// Calibrated Type-I secretory ectodomain N-out prior (`p = 0.95`) for `Secreted`-intent single
+/// C-terminal TM anchors lacking a detected `>= 15 aa` signal peptide (`RW-4`, `INV-2`).
+const TYPE1_SECRETED_CTERM_TM_SP_PRIOR: f32 = 0.95;
+
+/// Counts flanking `K+R` residues and window length in the 15-aa von Heijne positive-inside
+/// regions immediately N- and C-terminal to a single retained TM helix (`RW-4`, `INV-2`).
+fn count_single_tm_flanking_kr(
+    residues: &[Residue],
+    tm_span: pvault_core::types::ConstructSpan1,
+    sp_end0: usize,
+) -> (
+    pvault_core::biophysics::LoopEvidenceInput,
+    pvault_core::biophysics::LoopEvidenceInput,
+) {
+    let n = residues.len();
+    let tm_s0 = usize::from(tm_span.start_1based().saturating_sub(1)).min(n);
+    let tm_e0 = usize::from(tm_span.end_1based()).min(n);
+    let n_seg_start = sp_end0.min(tm_s0);
+    let n_win_start = tm_s0
+        .saturating_sub(TYPE1_KR_FLANK_WINDOW_AA)
+        .max(n_seg_start);
+    let kr_n = residues[n_win_start..tm_s0]
+        .iter()
+        .filter(|&&r| matches!(r, Residue::K | Residue::R))
+        .count();
+    let win_n = tm_s0 - n_win_start;
+
+    let c_win_end = tm_e0.saturating_add(TYPE1_KR_FLANK_WINDOW_AA).min(n);
+    let kr_c = residues[tm_e0..c_win_end]
+        .iter()
+        .filter(|&&r| matches!(r, Residue::K | Residue::R))
+        .count();
+    let win_c = c_win_end - tm_e0;
+
+    (
+        pvault_core::biophysics::LoopEvidenceInput {
+            flanking_kr_count: u16::try_from(kr_n).unwrap_or(u16::MAX),
+            flanking_window_len: u16::try_from(win_n).unwrap_or(u16::MAX),
+        },
+        pvault_core::biophysics::LoopEvidenceInput {
+            flanking_kr_count: u16::try_from(kr_c).unwrap_or(u16::MAX),
+            flanking_window_len: u16::try_from(win_c).unwrap_or(u16::MAX),
+        },
+    )
+}
+
+/// Cohesive input context for [`apply_secreted_type1_cterm_tm_orientation`] (`RW-4`, `INV-2`).
+pub(crate) struct Type1SecretedOrientationInput<'a> {
+    pub(crate) intent: ConstructCompartmentIntent,
+    pub(crate) resolved_sp: ResolvedSignalPeptide,
+    pub(crate) cargo_residues: &'a [Residue],
+    pub(crate) cargo_sp_end0: usize,
+    pub(crate) topology_spans: &'a [pvault_core::biophysics::TopologySpanDto],
+    pub(crate) rescued_tm_spans: &'a [[u16; 2]],
+}
+
+/// Applies the monotone `Secreted`-intent Type-I C-terminal TM orientation prior (`RW-4`, `INV-2`)
+/// via canonical [`pvault_core::biophysics::fuse_tm_helix_and_loop_sidedness`], leaving `Membrane`
+/// and `Cytosolic` intents, `SignalP-HMM min_len = 15`, and `kr_n > kr_c` orientations untouched.
+pub(crate) fn apply_secreted_type1_cterm_tm_orientation(
+    spec: &Type1SecretedOrientationInput<'_>,
+    base_loops: Vec<pvault_core::biophysics::LoopSidednessPosterior>,
+    base_n_term_topo: MembraneNTermTopology,
+) -> (
+    Vec<pvault_core::biophysics::LoopSidednessPosterior>,
+    MembraneNTermTopology,
+) {
+    use pvault_core::biophysics::{
+        BayesianDecisionTier, DecisionCostProfile, TailAnchoredPrior, Tm3dSlabEvidence,
+        TmHelixDomainContext, TmHelixEvidenceInput, TmInsertionContext, TmTopologyFusionInput,
+        fuse_tm_helix_and_loop_sidedness,
+    };
+
+    if spec.intent != ConstructCompartmentIntent::Secreted || spec.resolved_sp.is_active() {
+        return (base_loops, base_n_term_topo);
+    }
+    let seq_len = spec.cargo_residues.len();
+    if seq_len == 0 {
+        return (base_loops, base_n_term_topo);
+    }
+    let mut single_tm: Option<pvault_core::biophysics::TopologySpanDto> = None;
+    for &sp in spec.topology_spans {
+        if sp.kind == TopologySpanKind::TransmembraneHelix {
+            if single_tm.is_some() {
+                return (base_loops, base_n_term_topo);
+            }
+            single_tm = Some(sp);
+        }
+    }
+    let Some(tm) = single_tm else {
+        return (base_loops, base_n_term_topo);
+    };
+    if usize::from(tm.span.start_1based()).saturating_mul(100)
+        <= seq_len.saturating_mul(TYPE1_CTERM_TM_START_PCT_MIN)
+    {
+        return (base_loops, base_n_term_topo);
+    }
+    let (loop_n, loop_c) =
+        count_single_tm_flanking_kr(spec.cargo_residues, tm.span, spec.cargo_sp_end0);
+    if loop_c.flanking_kr_count < loop_n.flanking_kr_count {
+        return (base_loops, base_n_term_topo);
+    }
+    let slab_3d = if spec
+        .rescued_tm_spans
+        .iter()
+        .any(|&[rs, re]| rs == tm.span.start_1based() && re == tm.span.end_1based())
+    {
+        Tm3dSlabEvidence::CorroboratedByBundleSlab
+    } else {
+        Tm3dSlabEvidence::Unmodeled
+    };
+    let helix_input = [TmHelixEvidenceInput {
+        hessa_dg_kcal: (-tm.peak_score).min(0.0),
+        domain_context: TmHelixDomainContext::None,
+        slab_3d,
+        insertion_context: TmInsertionContext::Standalone,
+    }];
+    let loops_input = [loop_n, loop_c];
+    let override_fusion = fuse_tm_helix_and_loop_sidedness(&TmTopologyFusionInput {
+        helices: &helix_input,
+        loops: &loops_input,
+        sp_posterior: TYPE1_SECRETED_CTERM_TM_SP_PRIOR,
+        tail_anchored_prior: TailAnchoredPrior::None,
+        cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
+    });
+    let base_l0_llr = base_loops.first().map_or(f32::NEG_INFINITY, |l| l.log_odds);
+    let override_l0_llr = override_fusion
+        .loops
+        .first()
+        .map_or(f32::NEG_INFINITY, |l| l.log_odds);
+    if override_l0_llr < base_l0_llr {
+        return (base_loops, base_n_term_topo);
+    }
+    let n_term_topo = match override_fusion.loops.first().map(|l| l.tier) {
+        Some(BayesianDecisionTier::ConfidentPositive) => {
+            MembraneNTermTopology::LumenalOrPeriplasmicOutside
+        }
+        Some(BayesianDecisionTier::ConfidentNegative) => MembraneNTermTopology::CytosolicInside,
+        _ => MembraneNTermTopology::Indeterminate,
+    };
+    (override_fusion.loops, n_term_topo)
+}
+
 fn evaluate_loop_sidedness_for_chain(
     input: &SingleChainAuditInput<'_>,
     frame: CargoToExpressedFrame,
@@ -956,16 +1102,30 @@ fn evaluate_loop_sidedness_for_chain(
     Vec<pvault_core::biophysics::LoopSidednessPosterior>,
     MembraneNTermTopology,
 ) {
-    spine::evaluate_chain_tm_loop_sidedness_posteriors(&spine::ChainLoopSidednessInput {
-        cargo_slice: input.chain.as_polypeptide_slice(),
-        expressed_slice: input.expressed_chain.as_polypeptide_slice(),
-        topology_spans,
-        rescued_tm_spans,
-        resolved_sp,
-        expressed_sp_override: resolved_sp.effective_sp_override(raw_expressed_sp_override),
-        cargo_sp_end0: compute_cargo_local_sp_end0(frame, resolved_sp, input.chain.residues.len()),
-        spine: input.spine,
-    })
+    let cargo_sp_end0 = compute_cargo_local_sp_end0(frame, resolved_sp, input.chain.residues.len());
+    let (base_loops, base_n_term_topo) =
+        spine::evaluate_chain_tm_loop_sidedness_posteriors(&spine::ChainLoopSidednessInput {
+            cargo_slice: input.chain.as_polypeptide_slice(),
+            expressed_slice: input.expressed_chain.as_polypeptide_slice(),
+            topology_spans,
+            rescued_tm_spans,
+            resolved_sp,
+            expressed_sp_override: resolved_sp.effective_sp_override(raw_expressed_sp_override),
+            cargo_sp_end0,
+            spine: input.spine,
+        });
+    apply_secreted_type1_cterm_tm_orientation(
+        &Type1SecretedOrientationInput {
+            intent: input.query.intent,
+            resolved_sp,
+            cargo_residues: &input.chain.residues,
+            cargo_sp_end0,
+            topology_spans,
+            rescued_tm_spans,
+        },
+        base_loops,
+        base_n_term_topo,
+    )
 }
 
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
@@ -1597,14 +1757,19 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let cargo_mature_len = u32::try_from(args.input.chain.residues.len())
             .unwrap_or(u32::MAX)
             .saturating_sub(cargo_sp_len);
-        let (backup_orthologs, ortholog_ctx) = self.resolve_chain_backup_orthologs_and_ctx(
-            args.top_hit,
-            args.input.chain.as_polypeptide_slice(),
-            args.bio,
-            cargo_mature_len,
-            args.input,
-            ig_class,
-        );
+        let (backup_orthologs, ortholog_ctx) =
+            self.resolve_chain_backup_orthologs_and_ctx(&ChainOrthologResolveArgs {
+                top_hit: args.top_hit,
+                chain_slice: args.input.chain.as_polypeptide_slice(),
+                bio: args.bio,
+                q_mature_len: cargo_mature_len,
+                input: args.input,
+                annotations: args.annotations,
+                ig_class,
+                has_omp_beta_barrel_pdom: domains_and_linkers
+                    .pdom_summary
+                    .has_outer_membrane_beta_barrel(),
+            });
 
         // Phase B: total cargo-to-expressed coordinate rebasing + expressed SP injection.
         args.frame.rebase_cargo_crop_to_cloneable(
@@ -1691,14 +1856,17 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                         .unwrap_or(u32::MAX)
                         .saturating_sub(sp_len)
                 };
-                let (orths, octx) = self.resolve_chain_backup_orthologs_and_ctx(
-                    top_hit,
-                    args.input.chain.as_polypeptide_slice(),
-                    args.bio,
-                    q_mature_len,
-                    args.input,
-                    ig_class,
-                );
+                let (orths, octx) =
+                    self.resolve_chain_backup_orthologs_and_ctx(&ChainOrthologResolveArgs {
+                        top_hit,
+                        chain_slice: args.input.chain.as_polypeptide_slice(),
+                        bio: args.bio,
+                        q_mature_len,
+                        input: args.input,
+                        annotations: args.annotations,
+                        ig_class,
+                        has_omp_beta_barrel_pdom: dl.pdom_summary.has_outer_membrane_beta_barrel(),
+                    });
                 (dl, m, orths, octx, ig_class)
             }
         }
@@ -2084,10 +2252,7 @@ fn finalize_expressed_chain_output(
                 .expand_frame_mask(input.spine.quaternary_interface_mask.as_ref()),
             cofactor_pocket_mask: expanded_spine_cofactor_mask,
         },
-        diagnostics_view::ChainNglycMotifSlices {
-            nglyc_sites: &extras.motifs.nglyc_sites,
-            sterically_filtered_nglyc_sites: &extras.motifs.sterically_filtered_nglyc_sites,
-        },
+        &extras.motifs.nglyc_sites,
         assembly.raw_membrane_n_term_topology,
     );
     calibrate_posterior_sp_cys_diagnostics(
@@ -2831,6 +2996,37 @@ fn is_ig_pfam_domain_label(label: &str) -> bool {
         })
 }
 
+/// Returns `true` iff a `.pdom` domain label specifically represents Pfam `PF07686` (`V-set`).
+pub(crate) fn is_ig_v_set_domain_label(label: &str) -> bool {
+    label
+        .split(|c: char| c.is_ascii_whitespace() || matches!(c, '(' | ')' | ',' | ';'))
+        .any(|tok| {
+            let base = tok.split('.').next().unwrap_or(tok);
+            base.eq_ignore_ascii_case("PF07686") || tok.eq_ignore_ascii_case("V-set")
+        })
+}
+
+/// Returns `true` iff a `.pdom` domain label specifically represents Pfam `PF07654` (`C1-set`).
+pub(crate) fn is_ig_c1_set_domain_label(label: &str) -> bool {
+    label
+        .split(|c: char| c.is_ascii_whitespace() || matches!(c, '(' | ')' | ',' | ';'))
+        .any(|tok| {
+            let base = tok.split('.').next().unwrap_or(tok);
+            base.eq_ignore_ascii_case("PF07654") || tok.eq_ignore_ascii_case("C1-set")
+        })
+}
+
+struct ChainOrthologResolveArgs<'a> {
+    top_hit: Option<&'a TransitiveClusterHit>,
+    chain_slice: pvault_core::types::PolypeptideSlice<'a>,
+    bio: &'a BiophysicsSummaryDto,
+    q_mature_len: u32,
+    input: &'a SingleChainAuditInput<'a>,
+    annotations: &'a ChainVaultAnnotations,
+    ig_class: IgBiologyClass,
+    has_omp_beta_barrel_pdom: bool,
+}
+
 /// Returns `true` iff a `.pdom` domain label represents a canonical zinc-finger Pfam family
 /// (e.g. `PF00320` `GATA`, `PF00105` `zf-C4`, `PF00096` `zf-C2H2`, `PF00097` `zf-C3HC4`,
 /// `PF00642` `zf-CCCH`), explicitly excluding `PF14260`/`zf-C4pol` (`4Fe-4S`).
@@ -2926,6 +3122,24 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             })
             .map(|d| d.span)
             .collect();
+        let pdom_v_set_spans: Vec<pvault_core::types::ConstructSpan1> = domains_and_linkers
+            .domains
+            .iter()
+            .filter(|d| {
+                d.source == crate::dto::ConstructDomainSource::PfamPdom
+                    && is_ig_v_set_domain_label(&d.label)
+            })
+            .map(|d| d.span)
+            .collect();
+        let pdom_c1_set_spans: Vec<pvault_core::types::ConstructSpan1> = domains_and_linkers
+            .domains
+            .iter()
+            .filter(|d| {
+                d.source == crate::dto::ConstructDomainSource::PfamPdom
+                    && is_ig_c1_set_domain_label(&d.label)
+            })
+            .map(|d| d.span)
+            .collect();
         let pdom_znf_spans: Vec<pvault_core::types::ConstructSpan1> = domains_and_linkers
             .domains
             .iter()
@@ -2946,6 +3160,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 loop_sidedness_posteriors: args.loop_sidedness_posteriors,
                 pdom_sea_spans: &domains_and_linkers.pdom_sea_spans,
                 pdom_ig_spans: &pdom_ig_spans,
+                pdom_v_set_spans: &pdom_v_set_spans,
+                pdom_c1_set_spans: &pdom_c1_set_spans,
                 pdom_znf_spans: &pdom_znf_spans,
                 pdom_cofactors: &domains_and_linkers.pdom_cofactors,
                 has_cytochrome_c_pdom: domains_and_linkers.pdom_summary.has_cytochrome_c_domain(),
@@ -2957,36 +3173,60 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
 
     fn resolve_chain_backup_orthologs_and_ctx(
         self,
-        top_hit: Option<&TransitiveClusterHit>,
-        chain_slice: pvault_core::types::PolypeptideSlice<'_>,
-        bio: &BiophysicsSummaryDto,
-        q_mature_len: u32,
-        input: &SingleChainAuditInput<'_>,
-        ig_class: IgBiologyClass,
+        args: &ChainOrthologResolveArgs<'_>,
     ) -> (Vec<OrthologBackupDto>, OrthologComplexContext) {
-        if ig_class.is_antibody_ig_v() {
+        let query_is_omp_beta_barrel =
+            ChainTopologyClass::classify(&biology::ChainTopologyClassifyInput {
+                tm_helices: args.bio.tm_helices,
+                coiled_coils: args.bio.coiled_coils,
+                residues: args.chain_slice.residues(),
+                has_omp_beta_barrel_pdom: args.has_omp_beta_barrel_pdom,
+                compartment_hints: &args.annotations.compartment_hints,
+            })
+            .is_outer_membrane_beta_barrel();
+        if args.ig_class.is_antibody_ig_v() || query_is_omp_beta_barrel {
             return (Vec::new(), OrthologComplexContext::MonomerOrHomomer);
         }
+        // Strict `query_tax_id` provenance (`INV-6`): inherit query species TaxId ONLY from a
+        // verified same-protein anchor (`exact_member_anchor` or `>= 98%` ID + `>= 90%` coverage)
+        // so blind/remote queries never inherit a cross-species cluster centroid taxon.
+        let has_verified_same_protein_anchor = args.input.exact_member_anchor.is_some()
+            || args
+                .top_hit
+                .is_some_and(|h| h.pct_id_to_query >= 98 && h.cov_query >= 90);
+        let query_tax_id = has_verified_same_protein_anchor
+            .then_some(args.annotations.matched_seq_id)
+            .flatten()
+            .and_then(SeqId::new)
+            .and_then(|sid| {
+                let meta = self.reader().metadata();
+                meta.species_tax_id_for_seq(sid)
+                    .or_else(|| meta.seq_tax_id(sid))
+            });
         let BackupOrthologCollection {
             orthologs,
             top_in_paired_species,
-        } = top_hit.map_or_else(BackupOrthologCollection::default, |h| {
-            let paired_tax_ids = if input.stoichiometry.is_heteromer() {
-                input.paired_tax_ids
-            } else {
-                &[]
-            };
-            self.collect_cluster_backup_orthologs(
-                h,
-                chain_slice,
-                BackupOrthologQueryCtx {
-                    q_bio: bio,
-                    q_mature_len,
-                    paired_tax_ids,
-                },
-            )
-        });
-        let ortholog_ctx = if input.stoichiometry.is_heteromer() {
+        } = args
+            .top_hit
+            .map_or_else(BackupOrthologCollection::default, |h| {
+                let paired_tax_ids = if args.input.stoichiometry.is_heteromer() {
+                    args.input.paired_tax_ids
+                } else {
+                    &[]
+                };
+                self.collect_cluster_backup_orthologs(
+                    h,
+                    args.chain_slice,
+                    BackupOrthologQueryCtx {
+                        q_bio: args.bio,
+                        q_mature_len: args.q_mature_len,
+                        paired_tax_ids,
+                        query_tax_id,
+                        query_is_omp_beta_barrel,
+                    },
+                )
+            });
+        let ortholog_ctx = if args.input.stoichiometry.is_heteromer() {
             OrthologComplexContext::Heteromer {
                 top_in_paired_species,
             }

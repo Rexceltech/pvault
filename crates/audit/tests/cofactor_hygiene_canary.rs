@@ -8,9 +8,7 @@
 //!    validated spatial clusters in `cofactor_pocket_mask`.
 //! 3. Bare & 3D `HxxxH` retirement (zero duplicate alongside 3D `ZN`).
 //! 4. Clostridium `[4Fe-4S]` ferredoxin vs. `GATA`/`NHR` C4 gating & Pfam/3D corroboration.
-//! 5. `@furin_dibasic` folded Ig/Fab & buried scissile-bond (`HSE-up > 12`) demotion to `Info`,
-//!    unmodeled `P1'` fail-open to `Warning`, and actionable-first multi-site selection.
-//! 6. `LOW_COMPLEXITY_HOMOPOLYMER` across `C*50`, `K*80`, `E*80`, `W*60`, `His6-TEV-W*60`, and
+//! 5. `LOW_COMPLEXITY_HOMOPOLYMER` across `C*50`, `K*80`, `E*80`, `W*60`, `His6-TEV-W*60`, and
 //!    `His6-MBP-W*16` for all compartment intents (`Cytosolic`/`Secreted`/`Membrane`) while
 //!    sparing `His6`/`His8` tags and `(GGGGS)x3` linkers.
 //! 7. `DUPLICATE_CHAIN_HEADER` (`Warning`) for non-identical sequences sharing a FASTA header vs.
@@ -63,12 +61,6 @@ const CANONICAL_GFP: &str = concat!(
 const TRASTUZUMAB_LC_110: &str = concat!(
     "DIQMTQSPSSLSASVGDRVTITCRASQDVNTAVAWYQQKPGKAPKLLIYSASFLYSGVPSRFSGSRSGTDFTLTISSLQP",
     "EDFATYYCQQHYTTPPTFGQGTKVEIKRTV"
-);
-
-/// Human `IgG1` b12-like kappa light chain with CDR-L1 `RSRRV` inside canonical IMGT `C23..W41..YYC88`.
-const IGG1_B12_LC_FURIN: &str = concat!(
-    "EIVLTQSPGTLSLSPGERATLSCRASQRSRRVLAWYQQKPGQAPRLLIYGASSRATGIPDRFSGSGSGTDFTLTISRLEP",
-    "EDFAVYYCQQYGSSPLTFGGGTKVEIKRTV"
 );
 
 /// Compact 115-aa Fab heavy chain partner.
@@ -693,189 +685,6 @@ fn canary_req2_ferredoxin_suppresses_gata_and_bare_gata_nhr_require_corroboratio
         "Pfam PF00320 GATA must preserve ZnF cofactor: {:?}",
         pdom_rep.chains[0].cofactors
     );
-}
-
-// ============================================================================
-// Canary 5: Requirement 2 — @furin_dibasic Ig demotion, burial, fail-open & multi-site
-// ============================================================================
-
-fn build_buried_coil_furin_atoms(seq: &[Residue], p1_idx: usize) -> Vec<BackboneResidueAtoms> {
-    let pi = std::f32::consts::PI;
-    // Extended coil angles (outside alpha-helix / beta-sheet DSSP H-bond geometry).
-    let coil = (-75.0_f32.to_radians(), 145.0_f32.to_radians(), pi);
-    let mut atoms = synthesize_ideal_backbone(seq, &vec![coil; seq.len()]);
-    let p1 = atoms[p1_idx];
-    let p1_prime = atoms[p1_idx + 1];
-
-    let unit_frame = |a: BackboneResidueAtoms| -> ([f32; 3], [f32; 3], [f32; 3]) {
-        let u = [a.cb[0] - a.ca[0], a.cb[1] - a.ca[1], a.cb[2] - a.ca[2]];
-        let norm = (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt().max(1e-4);
-        let ux = [u[0] / norm, u[1] / norm, u[2] / norm];
-        let ref_v = if ux[0].abs() < 0.8 {
-            [1.0_f32, 0.0, 0.0]
-        } else {
-            [0.0, 1.0, 0.0]
-        };
-        let bx = [
-            ux[1] * ref_v[2] - ux[2] * ref_v[1],
-            ux[2] * ref_v[0] - ux[0] * ref_v[2],
-            ux[0] * ref_v[1] - ux[1] * ref_v[0],
-        ];
-        let bn = (bx[0] * bx[0] + bx[1] * bx[1] + bx[2] * bx[2])
-            .sqrt()
-            .max(1e-4);
-        let bx = [bx[0] / bn, bx[1] / bn, bx[2] / bn];
-        let by = [
-            ux[1] * bx[2] - ux[2] * bx[1],
-            ux[2] * bx[0] - ux[0] * bx[2],
-            ux[0] * bx[1] - ux[1] * bx[0],
-        ];
-        (ux, bx, by)
-    };
-    let (u1, b1x, b1y) = unit_frame(p1);
-    let (u2, b2x, b2y) = unit_frame(p1_prime);
-
-    // Place 18 neighbors in P1's upper hemisphere (`idx < p1_idx - 5`, preserved even in the
-    // truncated partial template `..=p1_idx`) and 18 neighbors in P1''s upper hemisphere
-    // (`idx > p1_idx + 5`), spaced >= 3.8 A apart so each residue stays anchored cleanly.
-    let mut placed_p1 = 0usize;
-    let mut placed_p1p = 0usize;
-    for (idx, atom) in atoms.iter_mut().enumerate() {
-        let (center, ux, bx, by, slot) = if idx + 5 < p1_idx && placed_p1 < 18 {
-            let s = placed_p1;
-            placed_p1 += 1;
-            (p1.ca, u1, b1x, b1y, s)
-        } else if idx > p1_idx + 5 && placed_p1p < 18 {
-            let s = placed_p1p;
-            placed_p1p += 1;
-            (p1_prime.ca, u2, b2x, b2y, s)
-        } else {
-            continue;
-        };
-        let ring = (slot / 6) as f32;
-        let angle = ((slot % 6) as f32) * (2.0 * pi / 6.0) + ring * 0.5;
-        let h = 4.2 + ring * 2.1;
-        let r = 3.8 + (slot % 2) as f32 * 1.4;
-        let target = [
-            center[0] + ux[0] * h + (bx[0] * angle.cos() + by[0] * angle.sin()) * r,
-            center[1] + ux[1] * h + (bx[1] * angle.cos() + by[1] * angle.sin()) * r,
-            center[2] + ux[2] * h + (bx[2] * angle.cos() + by[2] * angle.sin()) * r,
-        ];
-        let shift = [
-            target[0] - atom.ca[0],
-            target[1] - atom.ca[1],
-            target[2] - atom.ca[2],
-        ];
-        for pt in [
-            &mut atom.n,
-            &mut atom.ca,
-            &mut atom.c,
-            &mut atom.o,
-            &mut atom.cb,
-        ] {
-            pt[0] += shift[0];
-            pt[1] += shift[1];
-            pt[2] += shift[2];
-        }
-    }
-    atoms
-}
-
-#[test]
-fn canary_req2_furin_dibasic_ig_demotion_burial_fail_open_and_multi_site() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    // 1. Folded IgG1 b12 kappa LC CDR-L1 `RSRRV` (`R2_01`/`R2_02`).
-    let b12_sp = format!("{SIGNAL_PEPTIDE_20}{IGG1_B12_LC_FURIN}");
-    // 2. Multi-site Ig-linker fusion: folded IgG1 b12 CDR-L1 `RSRRV` + exposed linker `RAKR`.
-    let ig_linker = format!("{b12_sp}GGGGSGGGGSRAKRGGGGSGGGGS");
-    // 3. Non-Ig coil with buried scissile bond (`RAKR` at 1-based 31..=34, P1=R34 idx 33, P1'=S35 idx 34).
-    let non_ig_core = format!(
-        "{SIGNAL_PEPTIDE_20}AGSTNQLDEKRAKRSAGSTNQLDEKAGSTNQLDEKAGSTNQLDEKAGSTNQLDEKAGSTNQLDEK"
-    );
-    let non_ig_res = parse_res(&non_ig_core);
-    let buried_atoms = build_buried_coil_furin_atoms(&non_ig_res, 33);
-    // Partial template truncating right after P1 (idx 33, len 34) so P1' (idx 34) is UNMODELED!
-    let partial_seq = &non_ig_core[..34];
-    let partial_atoms = buried_atoms[..34].to_vec();
-
-    let sto = format!(
-        "{}{}",
-        build_deep_stockholm_cluster("B12_FAM", "Q9B120", &b12_sp, &[]),
-        build_deep_stockholm_cluster("FUR_COIL", "Q9FUR1", &non_ig_core, &[]),
-    );
-    let p3d_full = vec![make_experimental_chain(
-        "1FUR_A",
-        Some("Q9FUR1"),
-        &non_ig_core,
-        &buried_atoms,
-        1.8,
-        Vec::new(),
-        Vec::new(),
-    )];
-    let svc_full = build_service_with_pdom(dir.path(), &sto, p3d_full, &[]);
-
-    let run_sec = |svc: &VaultService<LocalMmapStorage>, seq: &str| {
-        let fasta = format!(">q\n{seq}\n");
-        let mut q = ConstructAuditQuery::new(&fasta);
-        q.intent = ConstructCompartmentIntent::Secreted;
-        svc.audit_construct(&q).expect("secreted audit")
-    };
-
-    // 1. IgG1 b12 CDR-L1 -> demoted to Info.
-    let b12_rep = run_sec(&svc_full, &b12_sp);
-    assert_coherent("IgG1 b12 CDR-L1", &b12_rep);
-    let b12_furin = b12_rep
-        .issues
-        .iter()
-        .find(|d| d.code == AuditDiagnosticCode::EndogenousProteaseCleavageSite)
-        .expect("IgG1 b12 should emit EndogenousProteaseCleavageSite at Info");
-    assert_eq!(b12_furin.severity, AuditIssueSeverity::Info);
-
-    // 2. Multi-site Ig + exposed linker `RAKR` -> Warning pointing at the linker site!
-    let fusion_rep = run_sec(&svc_full, &ig_linker);
-    assert_coherent("Ig-linker multi-site Furin", &fusion_rep);
-    let fusion_furin = fusion_rep
-        .issues
-        .iter()
-        .find(|d| d.code == AuditDiagnosticCode::EndogenousProteaseCleavageSite)
-        .expect("Ig-linker fusion should emit EndogenousProteaseCleavageSite");
-    assert_eq!(fusion_furin.severity, AuditIssueSeverity::Warning);
-    assert!(
-        fusion_furin.span.is_some_and(|s| s.start_1based() > 130),
-        "Multi-site Furin must select exposed linker RAKR over folded CDR-L1: {:?}",
-        fusion_furin.span
-    );
-
-    // 3. Buried 3D scissile bond (both P1 & P1' HSE-up > 12) -> Info.
-    let buried_rep = run_sec(&svc_full, &non_ig_core);
-    assert_coherent("Buried 3D scissile Furin", &buried_rep);
-    let buried_furin = buried_rep
-        .issues
-        .iter()
-        .find(|d| d.code == AuditDiagnosticCode::EndogenousProteaseCleavageSite)
-        .expect("Buried coil Furin should emit at Info");
-    assert_eq!(buried_furin.severity, AuditIssueSeverity::Info);
-
-    // 4. Partial 3D template (P1 buried, P1' unmodeled) -> fails open to Warning!
-    let dir2 = tempfile::tempdir().expect("tempdir2");
-    let p3d_part = vec![make_experimental_chain(
-        "2FUR_A",
-        Some("Q9FUR1"),
-        partial_seq,
-        &partial_atoms,
-        1.8,
-        Vec::new(),
-        Vec::new(),
-    )];
-    let svc_part = build_service_with_pdom(dir2.path(), &sto, p3d_part, &[]);
-    let part_rep = run_sec(&svc_part, &non_ig_core);
-    assert_coherent("Partial 3D unmodeled P1' fail-open", &part_rep);
-    let part_furin = part_rep
-        .issues
-        .iter()
-        .find(|d| d.code == AuditDiagnosticCode::EndogenousProteaseCleavageSite)
-        .expect("Unmodeled P1' must fail open to Warning");
-    assert_eq!(part_furin.severity, AuditIssueSeverity::Warning);
 }
 
 // ============================================================================

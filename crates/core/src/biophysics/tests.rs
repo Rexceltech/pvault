@@ -2406,21 +2406,11 @@ fn test_wave_a1_selenocysteine_biophysics_titration_bounds_and_prosite_pruning()
         }
     }
 
-    // 2. Hard-deleted @dibasic_proteolysis and hardened @furin_dibasic (R-x-[RK]-R-{P})
+    // 2. Hard-deleted @dibasic_proteolysis and retired @furin_dibasic
     assert!(resolve_named_motif("dibasic_proteolysis").is_err());
     assert!(CURATED_MOTIFS.iter().all(|m| m.id != "dibasic_proteolysis"));
-    let furin = resolve_named_motif("furin_dibasic").expect("furin_dibasic present");
-    let compiled_furin = PrositePattern::compile(furin.pattern).expect("compile furin");
-    assert!(compiled_furin.is_match(full(&parse_seq("AAAARAKRSAAA"))));
-    assert!(compiled_furin.is_match(full(&parse_seq("AAAARARRGAAA"))));
-    assert!(
-        !compiled_furin.is_match(full(&parse_seq("AAAARAKRPAAA"))),
-        "P1' = Pro must inhibit Furin cleavage (Duckert et al. 2004)"
-    );
-    assert!(
-        !compiled_furin.is_match(full(&parse_seq("AAAARAKR"))),
-        "C-terminal R-x-[RK]-R without P1' must not match internal Furin cleavage"
-    );
+    assert!(resolve_named_motif("furin_dibasic").is_err());
+    assert!(CURATED_MOTIFS.iter().all(|m| m.id != "furin_dibasic"));
 }
 
 #[test]

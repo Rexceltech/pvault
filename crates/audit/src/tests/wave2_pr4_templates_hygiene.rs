@@ -600,6 +600,10 @@ fn wave2_pr4_req2_lowres_disulfide_rebase_diagnostics_and_truncation_safety() {
             expressed_residues: &seq,
             putative_lowres_conserved_disulfides: &pairs,
             active_slice_span: None,
+            monomeric_exposed_cys_1based: &[],
+            low_plddt_exposed_cys_1based: &[],
+            ig_constant_spans: &[],
+            unmodeled_secreted_cys_guard: crate::chain_eval::UnmodeledSecretedCysGuard::None,
         },
     );
     let diags = build_secreted_surface_diags(&chain, &eval, 2);
@@ -675,6 +679,10 @@ fn wave2_pr4_req2_lowres_disulfide_dto_truncation_preserves_17th_exposed_cys() {
             expressed_residues: &seq,
             putative_lowres_conserved_disulfides: &putative_8_pairs,
             active_slice_span: None,
+            monomeric_exposed_cys_1based: &[],
+            low_plddt_exposed_cys_1based: &[],
+            ig_constant_spans: &[],
+            unmodeled_secreted_cys_guard: crate::chain_eval::UnmodeledSecretedCysGuard::None,
         },
     );
     let mut trunc_chain = make_chain_dto(1, "CYS_RICH_17", &seq);
@@ -749,6 +757,7 @@ fn synth_igg1_hc_panel(
         VariantProtectedCys {
             ig_class: IgBiologyClass::FullIgHeavy,
             putative_lowres_conserved_disulfides: &[],
+            monomeric_secreted_protected_cys: &[],
         },
     )
 }

@@ -6,22 +6,10 @@
 //!   monomer and multimer Stage-5 PDB novelty (`SYN-1`).
 //! - Req 3 (`INV-PR1-STRUCTURAL-MODEL-SSOT-3`): Unified `ChainStructuralModel` ownership, N-/C-term
 //!   bifurcated rebasing, and `PrimaryChainMpnnHandoff` handoff.
-//! - Req 4 (`INV-PR1-NGLYC-STERIC-RECONCILE-4`): 3D-sterically-filtered `@n_glycosylation`
-//!   reconciliation, bounded `SecretedNglycStericallyFiltered` (`Info`) diagnostic, 1D fallback, and
-//!   mutual exclusion with `SecretedNglycSkipped` / `EColi` / `Cytosolic` / `AmbiguousAbstain`.
 //! - Req 5 (`INV-PR1-COHERENCE-FIREWALL-5`): Stage-5 Coherence Rules 20, 27
 //!   (`SolvedPdbTemplateDrift`), and 28 (`NglycMotifStericContradiction`).
 
-use super::super::chain_eval::{
-    ChainAuditExecutionMode, ChainBiologyClass, ChainTopologyClass, ContextualMotifContext,
-    NglycStericFilterReason, ResolvedSignalPeptide, StericallyFilteredNglycSite,
-    partition_chain_motifs, partition_chain_motifs_with_posteriors,
-};
 use super::super::coherence::{CoherenceViolationKind, check_report_coherence};
-use super::super::diagnostics::{
-    AuditSuiteRequestFlags, ChainDiagnosticsInput, ChainSupplementalDiagInputs,
-    OneDDiagnosticsContext, OrthologComplexContext, build_single_chain_diagnostics_with_extras,
-};
 use super::super::multimer::passes_monomer_pdb_novelty_floor;
 use super::super::structural_model::ChainStructuralModel;
 use super::super::*;
@@ -29,15 +17,12 @@ use super::fixtures::{make_minimal_chain_dto, synthesize_compact_globular_backbo
 use pvault_3d::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms};
 use pvault_3d::state3di::extract_3di_sequence;
 use pvault_core::biophysics::{
-    BayesianDecisionTier, CleavageMatureProfileDto, ConstructCompartmentIntent,
-    ConstructDiagnosticCategory, ConstructDiagnosticSeverity, DetectedTerminalTagDto,
-    EvidenceTrail, ExpressionHost, LoopSidednessPosterior, MembraneNTermTopology,
-    Nglyc3dDisulfideProximity, Nglyc3dLocalFold, TagTerminus, TerminalTagKind, TopologySpanDto,
-    TopologySpanKind,
+    CleavageMatureProfileDto, ConstructCompartmentIntent, ConstructDiagnosticCategory,
+    DetectedTerminalTagDto, ExpressionHost, TagTerminus, TerminalTagKind,
 };
 use pvault_core::types::{
     CanonicalSpan0, Construct, ConstructPos1, ConstructSpan1, ExperimentalResolution, FrameMask,
-    FrameMaskRef, ModelAtomSpan1, PolypeptideSlice, Residue, StructureSource, TaxId, TopologyMode,
+    ModelAtomSpan1, Residue, StructureSource, TaxId, TopologyMode,
 };
 use pvault_ingest::stockholm::parse_stockholm_stream;
 use pvault_query::reader::VaultReader;
@@ -245,75 +230,6 @@ fn make_cys_pair_atoms(
         atoms[c2_idx0] = place_residue_at([35.0, 0.0, 0.0], true);
     }
     atoms
-}
-
-fn make_buried_nglyc_atoms(residues: &[Residue], asn_idx0: usize) -> Vec<BackboneResidueAtoms> {
-    let mut atoms = synthesize_compact_globular_backbone(residues);
-    atoms[asn_idx0] = place_residue_at([0.0, 0.0, 0.0], false);
-    let u = pvault_3d::hse::compute_outward_sidechain_unit_vector(&atoms, asn_idx0);
-    // Pack 16 neighbors into the upper hemisphere within <= 7 Å so HSE-up >= 16 (> 12).
-    let mut packed = 0usize;
-    for (idx, slot) in atoms.iter_mut().enumerate() {
-        if idx == asn_idx0 || packed >= 16 {
-            continue;
-        }
-        let step = (packed % 4) as f32;
-        let layer = (packed / 4) as f32;
-        let d = 3.5 + 0.6 * layer;
-        let lat = (step - 1.5) * 0.8;
-        let ca = [u[0] * d + lat, u[1] * d + 0.5 * layer, u[2] * d - lat * 0.5];
-        *slot = place_residue_at(ca, false);
-        packed += 1;
-    }
-    atoms
-}
-
-fn make_nglyc_motif_ctx<'a>(
-    residues: &'a [Residue],
-    atoms: Option<&'a [BackboneResidueAtoms]>,
-) -> ContextualMotifContext<'a> {
-    ContextualMotifContext {
-        construct_slice: PolypeptideSlice::full_length(residues),
-        intent: ConstructCompartmentIntent::Secreted,
-        has_signal_peptide: false,
-        sp_cleavage_pos: None,
-        tm_helices: 0,
-        raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
-        target_core_bounds: None,
-        mature_span: None,
-        topology_spans: &[],
-        atoms0: atoms,
-        gap_runs: &[],
-        projection: None,
-        states_3di: None,
-        refuted_3d_metal_spans: &[],
-        metal_coordinated_residues: &[],
-        disulfide_bonded_residues: &[],
-        redox_occupied_cys_1based: &[],
-        has_full_cov_exp_pdb: false,
-        verified_3d_cofactors: &[],
-        pdom_sea_spans: &[],
-        pdom_cofactors: &[],
-        has_cytochrome_c_pdom: false,
-    }
-}
-
-fn make_nglyc_seq_100() -> Vec<Residue> {
-    let mut seq = vec![Residue::A; 100];
-    for (i, slot) in seq.iter_mut().enumerate() {
-        *slot = match i % 5 {
-            0 => Residue::G,
-            1 => Residue::L,
-            2 => Residue::V,
-            3 => Residue::K,
-            _ => Residue::E,
-        };
-    }
-    seq[40] = Residue::N;
-    seq[41] = Residue::D;
-    seq[42] = Residue::S;
-    seq[43] = Residue::A;
-    seq
 }
 
 fn minimal_chain_with_len(chain_id: u32, header: &str, seq_len: usize) -> ChainViabilityDto {
@@ -746,177 +662,6 @@ fn pr1_req3_structural_model_cterm_and_nterm_rebase_and_primary_template() {
 }
 
 #[test]
-fn pr1_req4_nglyc_partition_strips_only_3d_buried_and_preserves_1d_and_abstain() {
-    let seq = make_nglyc_seq_100();
-    let buried_atoms = make_buried_nglyc_atoms(&seq, 40);
-
-    // 1. Deep 3D burial strips @n_glycosylation and records StericallyFilteredNglycSite.
-    let part_3d = partition_chain_motifs(&[], &make_nglyc_motif_ctx(&seq, Some(&buried_atoms)));
-    assert!(part_3d.nglyc_sites.is_empty());
-    assert!(
-        !part_3d
-            .liability_motifs
-            .iter()
-            .any(|m| m.display.contains("@n_glycosylation"))
-    );
-    assert_eq!(part_3d.sterically_filtered_nglyc_sites.len(), 1);
-    assert_eq!(
-        part_3d.sterically_filtered_nglyc_sites[0].span,
-        cspan(41, 44)
-    );
-    assert_eq!(
-        part_3d.sterically_filtered_nglyc_sites[0].reason,
-        NglycStericFilterReason::Deep3dBurial
-    );
-
-    // 2. Mixed multi-sequon (1 buried [41..=44], 1 exposed [86..=89]): only buried stripped.
-    let mut seq_mixed = seq.clone();
-    seq_mixed[85] = Residue::N;
-    seq_mixed[86] = Residue::A;
-    seq_mixed[87] = Residue::T;
-    seq_mixed[88] = Residue::A;
-    let mut mixed_atoms = make_buried_nglyc_atoms(&seq_mixed, 40);
-    mixed_atoms[85] = place_residue_at([40.0, 40.0, 40.0], false);
-    let part_mixed =
-        partition_chain_motifs(&[], &make_nglyc_motif_ctx(&seq_mixed, Some(&mixed_atoms)));
-    assert_eq!(part_mixed.nglyc_sites.len(), 1);
-    assert_eq!(part_mixed.nglyc_sites[0].span, cspan(86, 89));
-    assert_eq!(part_mixed.sterically_filtered_nglyc_sites.len(), 1);
-    let nglyc_liab: Vec<_> = part_mixed
-        .liability_motifs
-        .iter()
-        .filter(|m| m.display.contains("@n_glycosylation"))
-        .collect();
-    assert_eq!(nglyc_liab.len(), 1);
-    assert_eq!(nglyc_liab[0].span, Some(cspan(86, 89)));
-
-    // 3. 1D-only fallback retains @n_glycosylation.
-    let part_1d = partition_chain_motifs(&[], &make_nglyc_motif_ctx(&seq, None));
-    assert_eq!(part_1d.nglyc_sites.len(), 1);
-    assert!(part_1d.sterically_filtered_nglyc_sites.is_empty());
-    assert!(
-        part_1d
-            .liability_motifs
-            .iter()
-            .any(|m| m.display.contains("@n_glycosylation"))
-    );
-
-    // 4. AmbiguousAbstain loop sidedness must NEVER record StericallyFilteredNglycSite.
-    let ambig_loop = vec![LoopSidednessPosterior {
-        p_lumenal: 0.5,
-        log_odds: 0.0,
-        tier: BayesianDecisionTier::AmbiguousAbstain,
-        evidence_terms: EvidenceTrail::default(),
-    }];
-    let tm_topo = vec![TopologySpanDto {
-        kind: TopologySpanKind::TransmembraneHelix,
-        span: cspan(70, 90),
-        peak_score: 1.5,
-        provenance: None,
-        oligomer_state: None,
-        heptad_stutters: None,
-    }];
-    let mut tm_ctx = make_nglyc_motif_ctx(&seq, Some(&buried_atoms));
-    tm_ctx.intent = ConstructCompartmentIntent::Membrane;
-    tm_ctx.tm_helices = 1;
-    tm_ctx.topology_spans = &tm_topo;
-    let part_ambig = partition_chain_motifs_with_posteriors(&[], &tm_ctx, &ambig_loop);
-    assert!(part_ambig.sterically_filtered_nglyc_sites.is_empty());
-}
-
-#[test]
-fn pr1_req4_sterically_filtered_nglyc_info_diagnostic_bounds_and_host_gates() {
-    let chain = minimal_chain_with_len(1, "VHH_SEC", 100);
-    let biology = ChainBiologyClass {
-        topology: ChainTopologyClass::Globular,
-        signal_peptide: ResolvedSignalPeptide::None,
-        ig_class: crate::chain_eval::IgBiologyClass::Vhh,
-    };
-    let many_filtered: Vec<StericallyFilteredNglycSite> = (0u16..10)
-        .map(|k| StericallyFilteredNglycSite {
-            span: cspan(10 + k * 6, 13 + k * 6),
-            hse_up: 14,
-            local_fold: Nglyc3dLocalFold::SecondaryStructureCore,
-            disulfide_proximity: Nglyc3dDisulfideProximity::None,
-            reason: NglycStericFilterReason::Deep3dBurial,
-        })
-        .collect();
-
-    let run_diags = |intent: ConstructCompartmentIntent, host: ExpressionHost| {
-        let mut q = ConstructAuditQuery::new(">VHH_SEC\nMAAAA");
-        q.intent = intent;
-        q.host = host;
-        build_single_chain_diagnostics_with_extras(
-            &ChainDiagnosticsInput {
-                chain: &chain,
-                vault_name: None,
-                execution_mode: ChainAuditExecutionMode::FullProtein,
-                policy: q.policy(),
-                stoichiometry: super::super::chain_eval::ComplexStoichiometryKind::Monomer,
-                ortholog_ctx: OrthologComplexContext::MonomerOrHomomer,
-                biology,
-                liability_motifs: &[],
-                nglyc_sites: &[],
-                selenocysteine_positions: &[],
-                raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
-                quaternary_interface_mask: FrameMaskRef::empty(),
-                post_sp_cys_count: 0,
-                clade_outcome: &super::super::chain_eval::CladeEvalOutcome::default(),
-                fitness_outcome: &crate::chain_eval::FitnessEvalOutcome::NotApplicable,
-                pross_outcome: &super::super::chain_eval::RescueTrackOutcome::default(),
-                serp_outcome: &super::super::chain_eval::RescueTrackOutcome::default(),
-                surface_cys_eval: &super::super::chain_eval::SurfaceCysEval::Skipped,
-                domain_completeness: super::super::chain_eval::DomainCompleteness::NotApplicable,
-                linker_eval: &super::super::chain_eval::LinkerEvalOutcome::default(),
-                crop_decision: &super::super::chain_eval::CropDecision::NotNeeded,
-                one_d_ctx: OneDDiagnosticsContext::default(),
-                is_cropped_slice: false,
-                raw_has_native_leading_sp: false,
-                suite_flags: AuditSuiteRequestFlags::default(),
-            },
-            &ChainSupplementalDiagInputs {
-                pyrrolysine_positions: &[],
-                sterically_filtered_nglyc_sites: &many_filtered,
-                ..ChainSupplementalDiagInputs::default()
-            },
-        )
-    };
-
-    let euk_diags = run_diags(
-        ConstructCompartmentIntent::Secreted,
-        ExpressionHost::Mammalian,
-    );
-    let info_diag = euk_diags
-        .iter()
-        .find(|d| d.code == AuditDiagnosticCode::SecretedNglycStericallyFiltered)
-        .expect("must emit SecretedNglycStericallyFiltered under Mammalian Secreted");
-    assert_eq!(info_diag.severity, ConstructDiagnosticSeverity::Info);
-    assert_eq!(
-        info_diag.category,
-        ConstructDiagnosticCategory::ChemicalLiability
-    );
-    assert_eq!(info_diag.span, Some(cspan(10, 13)));
-    assert!(info_diag.message.contains("(+4 more)"));
-    assert!(info_diag.message.len() < 1024);
-
-    let ecoli_diags = run_diags(ConstructCompartmentIntent::Secreted, ExpressionHost::EColi);
-    assert!(
-        !ecoli_diags
-            .iter()
-            .any(|d| d.code == AuditDiagnosticCode::SecretedNglycStericallyFiltered)
-    );
-    let cyto_diags = run_diags(
-        ConstructCompartmentIntent::Cytosolic,
-        ExpressionHost::Mammalian,
-    );
-    assert!(
-        !cyto_diags
-            .iter()
-            .any(|d| d.code == AuditDiagnosticCode::SecretedNglycStericallyFiltered)
-    );
-}
-
-#[test]
 fn pr1_req5_coherence_rule27_drift_detection_across_sp_and_fusions() {
     // 1. Plain drift: AlreadySolved 5DK3 vs surface_audit 6K0Y_B -> FIRES Rule 27.
     let mut drift_ch = minimal_chain_with_len(1, "PEMBRO_LC", 214);
@@ -1053,8 +798,8 @@ fn pr1_req5_coherence_rule28_and_rule20_ecoli_nglyc() {
             AuditIssueSeverity::Info,
             ConstructDiagnosticCategory::ChemicalLiability,
             Some(cspan(71, 74)),
-            AuditDiagnosticCode::SecretedNglycStericallyFiltered,
-            "1 1D N-linked glycosylation sequon cleared".to_owned(),
+            AuditDiagnosticCode::SecretedNGlycosylation,
+            "1 N-linked glycosylation sequon".to_owned(),
         )],
         ..ConstructAuditReportDto::default()
     };

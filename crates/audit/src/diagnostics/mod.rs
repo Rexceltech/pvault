@@ -19,8 +19,8 @@ pub(super) use surface_and_evolution::{
 use super::chain_eval::{
     ChainAuditExecutionMode, ChainBiologyClass, CladeEvalOutcome, ClassifiedNglycSite,
     ComplexStoichiometryKind, CropDecision, DomainCompleteness, FitnessEvalOutcome,
-    LinkerEvalOutcome, OrganelleTargetingOutcome, RescueTrackOutcome, StericallyFilteredNglycSite,
-    StructuredLiabilityMotif, SurfaceCysEval,
+    LinkerEvalOutcome, OrganelleTargetingOutcome, RescueTrackOutcome, StructuredLiabilityMotif,
+    SurfaceCysEval,
 };
 use super::dto::{
     AuditPolicyContext, ChainViabilityDto, ConstructDiagnosticItemDto, DiagnosticActionKind,
@@ -125,6 +125,7 @@ pub(crate) struct OneDDiagnosticsContext {
 pub(super) struct AuditSuiteRequestFlags {
     pub(super) has_batch_construct_seqs: bool,
     pub(super) has_dms_span: bool,
+    pub(super) has_explicit_parent: bool,
 }
 
 pub(super) struct ChainDiagnosticsInput<'a> {
@@ -157,11 +158,10 @@ pub(super) struct ChainDiagnosticsInput<'a> {
 }
 
 /// Supplemental per-chain slices threaded alongside [`ChainDiagnosticsInput`] without altering
-/// its struct layout across unit-test fixtures (`INV-PR1-NGLYC-STERIC-RECONCILE-4`, `RM-128` Phase 2B).
+/// its struct layout across unit-test fixtures (`RM-128` Phase 2B).
 #[derive(Copy, Clone, Default)]
 pub(super) struct ChainSupplementalDiagInputs<'a> {
     pub(super) pyrrolysine_positions: &'a [ConstructPos1],
-    pub(super) sterically_filtered_nglyc_sites: &'a [StericallyFilteredNglycSite],
     pub(super) bayesian_evidence: crate::chain_eval::ChainBayesianEvidence,
     pub(super) organelle_outcome: OrganelleTargetingOutcome,
 }
@@ -182,7 +182,6 @@ pub(super) fn build_single_chain_diagnostics_with_pyrrolysine(
         input,
         &ChainSupplementalDiagInputs {
             pyrrolysine_positions,
-            sterically_filtered_nglyc_sites: &[],
             bayesian_evidence: crate::chain_eval::ChainBayesianEvidence::default(),
             organelle_outcome: OrganelleTargetingOutcome::NotApplicable,
         },
@@ -245,7 +244,6 @@ pub(super) fn build_single_chain_diagnostics_with_extras(
             biology: input.biology,
             post_sp_cys_count: input.post_sp_cys_count,
             one_d_ctx: input.one_d_ctx,
-            sterically_filtered_nglyc_sites: extras.sterically_filtered_nglyc_sites,
         },
         &mut out,
     );
@@ -266,6 +264,7 @@ pub(super) fn build_single_chain_diagnostics_with_extras(
             serp_outcome: input.serp_outcome,
             has_batch_construct_seqs: input.suite_flags.has_batch_construct_seqs,
             has_dms_span: input.suite_flags.has_dms_span,
+            has_explicit_parent: input.suite_flags.has_explicit_parent,
         },
         &mut out,
     );

@@ -5,7 +5,8 @@ use super::{AuditDiagnosticCode, make_chain_pass_diagnostic};
 use crate::chain_eval::{
     ChainAuditExecutionMode, ChainBiologyClass, CladeEvalOutcome, DeepCladeEvidence,
     DomainCompleteness, FitnessEvalOutcome, FitnessVerdict, InterchainDisulfideCoverage,
-    RescueTrackOutcome, ShallowCladeReason, StericallyFilteredNglycSite, SurfaceCysEval,
+    MonomericSecretedCysGuardReason, ProtectedMonomericSecretedCys, RescueTrackOutcome,
+    ShallowCladeReason, SurfaceCysEval, UnmodeledSecretedCysGuard,
 };
 use crate::dto::{
     AuditPolicyContext, ChainSurfaceAuditDto, ChainViabilityDto, ConstructColumnViolationDto,
@@ -51,77 +52,6 @@ fn append_truncated_globular_domain_diagnostic(
     }
 }
 
-/// Maximum number of 3D-sterically-filtered N-glycosylation sequons enumerated inline inside
-/// `SECRETED_NGLYC_STERICALLY_FILTERED` (`INV-PR1-NGLYC-STERIC-RECONCILE-4`, MCP `INV-5.1`).
-const MAX_NGLYC_STERIC_PREVIEW: usize = 6;
-
-fn format_sterically_filtered_nglyc_preview(sites: &[StericallyFilteredNglycSite]) -> String {
-    let shown = sites.len().min(MAX_NGLYC_STERIC_PREVIEW);
-    let preview = sites
-        .iter()
-        .take(shown)
-        .map(|s| {
-            format!(
-                "Asn{} ({}..={}, HSE-up={}, {})",
-                s.span.start_1based(),
-                s.span.start_1based(),
-                s.span.end_1based(),
-                s.hse_up,
-                s.reason.label()
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("; ");
-    if sites.len() > shown {
-        format!("{preview} (+{} more)", sites.len() - shown)
-    } else {
-        preview
-    }
-}
-
-/// Emits an explanatory `Info` diagnostic when confirmed ER-lumenal 1D `N-{P}-[ST]-{P}` sequons
-/// were cleared by 3D OST steric/kinetic gating (`INV-PR1-NGLYC-STERIC-RECONCILE-4`), strictly
-/// mutually exclusive with `SECRETED_NGLYC_SKIPPED`, `Cytosolic`, `EColi`, and OMP $\beta$-barrels.
-fn append_sterically_filtered_nglyc_diagnostic(
-    chain: &ChainViabilityDto,
-    policy: AuditPolicyContext,
-    biology: ChainBiologyClass,
-    sites: &[StericallyFilteredNglycSite],
-    out: &mut Vec<ConstructDiagnosticItemDto>,
-) {
-    if sites.is_empty()
-        || !policy.effective_host.has_eukaryotic_er_ost()
-        || biology.topology.is_outer_membrane_beta_barrel()
-    {
-        return;
-    }
-    let active_intent = match policy.intent {
-        ConstructCompartmentIntent::Secreted => true,
-        ConstructCompartmentIntent::Membrane => chain.tm_helices > 0,
-        ConstructCompartmentIntent::Cytosolic => false,
-    };
-    if !active_intent {
-        return;
-    }
-    if out.iter().any(|d| {
-        d.chain_id == Some(chain.chain_id) && d.code == AuditDiagnosticCode::SecretedNglycSkipped
-    }) {
-        return;
-    }
-    let preview = format_sterically_filtered_nglyc_preview(sites);
-    out.push(ConstructDiagnosticItemDto::for_chain(
-        chain,
-        ConstructDiagnosticSeverity::Info,
-        ConstructDiagnosticCategory::ChemicalLiability,
-        Some(sites[0].span),
-        AuditDiagnosticCode::SecretedNglycStericallyFiltered,
-        format!(
-            "{} 1D N-linked glycosylation sequon(s) cleared by 3D ER OST steric/kinetic gating (Petrescu et al. 2004 / Shrimal et al. 2013 / Shakin-Eshleman et al. 1996) and removed from active liabilities: {preview}.",
-            sites.len()
-        ),
-    ));
-}
-
 /// Cohesive borrowed context for 3D surface and 1D cysteine redox diagnostic formatting.
 pub(super) struct SurfaceAndCysDiagCtx<'a> {
     pub(super) surface_cys_eval: &'a SurfaceCysEval,
@@ -130,7 +60,6 @@ pub(super) struct SurfaceAndCysDiagCtx<'a> {
     pub(super) biology: ChainBiologyClass,
     pub(super) post_sp_cys_count: u16,
     pub(super) one_d_ctx: super::OneDDiagnosticsContext,
-    pub(super) sterically_filtered_nglyc_sites: &'a [StericallyFilteredNglycSite],
 }
 
 pub(super) fn append_chain_surface_and_cys_diagnostics(
@@ -138,13 +67,6 @@ pub(super) fn append_chain_surface_and_cys_diagnostics(
     ctx: &SurfaceAndCysDiagCtx<'_>,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
-    append_sterically_filtered_nglyc_diagnostic(
-        chain,
-        ctx.policy,
-        ctx.biology,
-        ctx.sterically_filtered_nglyc_sites,
-        out,
-    );
     append_truncated_globular_domain_diagnostic(chain, ctx.domain_completeness, out);
     match ctx.surface_cys_eval {
         SurfaceCysEval::Audited { .. } => {
@@ -544,6 +466,7 @@ fn append_unmodeled_odd_cys_secreted_diagnostic(
     counts: SurfaceCysCounts,
     intent: ConstructCompartmentIntent,
     post_sp_cys_count: u16,
+    unmodeled_guard: UnmodeledSecretedCysGuard,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) -> bool {
     if intent != ConstructCompartmentIntent::Secreted {
@@ -566,20 +489,32 @@ fn append_unmodeled_odd_cys_secreted_diagnostic(
     if unmodeled_cys == 0 || unmodeled_cys % 2 == 0 || unpaired_or_unmodeled_cys % 2 == 0 {
         return false;
     }
-    out.push(
-        ConstructDiagnosticItemDto::for_chain(
-            chain,
+    let (severity, message, remediation) = match unmodeled_guard {
+        UnmodeledSecretedCysGuard::MonomericIgOrUnmodeledLoop => (
+            ConstructDiagnosticSeverity::Info,
+            format!(
+                "Odd unmodeled cysteine parity ({post_sp_cys_count} mature Cys total; {accounted_3d_cys} accounted for in 3D, {unmodeled_cys} in unmodeled monomeric loop or Ig-constant/hinge region) under Secreted intent; quaternary partner pairing is not resolved on a monomeric template."
+            ),
+            "Verify interchain disulfide pairing or flexible-loop thiol status on a quaternary co-complex model (or non-reducing intact-mass LC-MS) before mutating any unmodeled cysteine.",
+        ),
+        UnmodeledSecretedCysGuard::None => (
             ConstructDiagnosticSeverity::Warning,
-            ConstructDiagnosticCategory::SurfaceAndDisulfide,
-            None,
-            AuditDiagnosticCode::OddCysteineCountSecreted,
             format!(
                 "Odd unmodeled cysteine parity ({post_sp_cys_count} mature Cys total; {accounted_3d_cys} accounted for in 3D, {unmodeled_cys} in unmodeled region(s)) under oxidizing Secreted intent leaves at least 1 unpaired thiol."
             ),
-        )
-        .with_remediation(
             "Identify and mutate the unpaired free cysteine to Ser/Ala to prevent intermolecular dimerization.",
         ),
+    };
+    out.push(
+        ConstructDiagnosticItemDto::for_chain(
+            chain,
+            severity,
+            ConstructDiagnosticCategory::SurfaceAndDisulfide,
+            None,
+            AuditDiagnosticCode::OddCysteineCountSecreted,
+            message,
+        )
+        .with_remediation(remediation),
     );
     true
 }
@@ -593,10 +528,154 @@ fn format_pos_list_preview(positions: &[ConstructPos1]) -> String {
         .join(", ")
 }
 
+fn describe_monomeric_cys_guard_reasons(
+    protected: &[ProtectedMonomericSecretedCys],
+) -> &'static str {
+    let has_ig = protected.iter().any(|p| {
+        matches!(
+            p.reason,
+            MonomericSecretedCysGuardReason::IgGCoreHingeSingleCopy
+                | MonomericSecretedCysGuardReason::IgConstantOrHingeMonomeric
+        )
+    });
+    let has_low_plddt = protected
+        .iter()
+        .any(|p| p.reason == MonomericSecretedCysGuardReason::LowPlddtLoopMonomeric);
+    match (has_ig, has_low_plddt) {
+        (true, true) => "Ig-constant/hinge and low-pLDDT (< 70) loop",
+        (true, false) => "Ig-constant/hinge",
+        (false, true) => "low-pLDDT (< 70) loop",
+        (false, false) => "monomeric-template",
+    }
+}
+
+fn format_protected_only_exposed_cys_copy(
+    protected: &[ProtectedMonomericSecretedCys],
+    protected_positions: &[ConstructPos1],
+    counts: SurfaceCysCounts,
+    metal_clause: &str,
+    intent: ConstructCompartmentIntent,
+) -> (ConstructDiagnosticSeverity, String, String) {
+    let protected_preview = format_pos_list_preview(protected_positions);
+    let truncated_overflow = counts
+        .exposed_free_total
+        .saturating_sub(protected_positions.len());
+    let overflow_note = if truncated_overflow > 0 {
+        format!(
+            " (+{truncated_overflow} additional exposed Cys truncated beyond the 16-entry preview on this monomeric template; inspect full quaternary coordinates before mutating)"
+        )
+    } else {
+        String::new()
+    };
+    let all_single_copy_hinge = protected
+        .iter()
+        .all(|p| p.reason == MonomericSecretedCysGuardReason::IgGCoreHingeSingleCopy);
+    if all_single_copy_hinge {
+        let sev = if intent == ConstructCompartmentIntent::Secreted {
+            ConstructDiagnosticSeverity::Warning
+        } else {
+            ConstructDiagnosticSeverity::Info
+        };
+        return (
+            sev,
+            format!(
+                "{} unpaired solvent-exposed IgG heavy-chain core-hinge C-x(2)-C cysteine(s) detected in single-copy stoichiometry [{protected_preview}]{overflow_note} (HSE-up <= 12; {} disulfide pair(s){metal_clause}, {} buried free Cys); these cysteines normally form HC-HC inter-chain disulfides in the physiological H2L2 tetramer.",
+                counts.exposed_free_total, counts.disulfide_pairs_total, counts.buried_free
+            ),
+            "Submit full native IgG H2L2 stoichiometry (2x heavy chain + 2x light chain) to audit physiological HC-HC hinge disulfide pairing rather than mutating native hinge cysteines to Ser/Ala.".to_owned(),
+        );
+    }
+    let reason_desc = describe_monomeric_cys_guard_reasons(protected);
+    (
+        ConstructDiagnosticSeverity::Info,
+        format!(
+            "{} solvent-exposed {reason_desc} cysteine(s) detected on a monomeric 3D template [{protected_preview}]{overflow_note} (HSE-up <= 12; {} disulfide pair(s){metal_clause}, {} buried free Cys); interchain disulfide partners or flexible loop conformations are unmodeled on a single-chain template.",
+            counts.exposed_free_total, counts.disulfide_pairs_total, counts.buried_free
+        ),
+        "Verify native interchain disulfide pairing (e.g., IgG hinge / CH1-CL quaternary complex) or flexible loop geometry via a multimeric structure model and non-reducing LC-MS; do not mutate protected monomeric Ig-constant, hinge, or low-pLDDT loop cysteines.".to_owned(),
+    )
+}
+
+fn format_mixed_exposed_cys_copy(
+    protected: &[ProtectedMonomericSecretedCys],
+    protected_positions: &[ConstructPos1],
+    non_protected_visible: &[&pvault_3d::ExposedFreeCysDto],
+    counts: SurfaceCysCounts,
+    preview_clause: &str,
+    metal_clause: &str,
+    intent: ConstructCompartmentIntent,
+) -> (ConstructDiagnosticSeverity, String, String) {
+    let protected_preview = format_pos_list_preview(protected_positions);
+    let non_protected_count = counts
+        .exposed_free_total
+        .saturating_sub(protected_positions.len());
+    let non_protected_preview = non_protected_visible
+        .iter()
+        .take(4)
+        .map(|c| format!("Cys{}", c.residue_1based))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sev = if intent == ConstructCompartmentIntent::Secreted {
+        ConstructDiagnosticSeverity::Warning
+    } else {
+        ConstructDiagnosticSeverity::Info
+    };
+    let all_single_copy_hinge = protected
+        .iter()
+        .all(|p| p.reason == MonomericSecretedCysGuardReason::IgGCoreHingeSingleCopy);
+    if all_single_copy_hinge {
+        let non_hinge_action = if intent == ConstructCompartmentIntent::Secreted {
+            format!(
+                "mutate only the {non_protected_count} non-hinge unpaired free Cys ({non_protected_preview}) to Ser/Ala to prevent intermolecular disulfide scrambling"
+            )
+        } else {
+            format!(
+                "maintain 1-5 mM TCEP/DTT reducing buffer hygiene for the {non_protected_count} non-hinge free Cys ({non_protected_preview})"
+            )
+        };
+        return (
+            sev,
+            format!(
+                "{} unpaired solvent-exposed free-thiol cysteine(s) detected in 3D structure{preview_clause} (HSE-up <= 12; {} native IgG core-hinge C-x(2)-C Cys [{protected_preview}] unpaired in single-copy stoichiometry plus {non_protected_count} non-hinge free Cys; {} disulfide pair(s){metal_clause}, {} buried free Cys).",
+                counts.exposed_free_total,
+                protected_positions.len(),
+                counts.disulfide_pairs_total,
+                counts.buried_free
+            ),
+            format!(
+                "Submit full native IgG H2L2 stoichiometry (2xHC + 2xLC) to pair native hinge cysteines [{protected_preview}] (do not mutate hinge Cys to Ser/Ala), and {non_hinge_action}."
+            ),
+        );
+    }
+    let reason_desc = describe_monomeric_cys_guard_reasons(protected);
+    let non_prot_action = if intent == ConstructCompartmentIntent::Secreted {
+        format!(
+            "mutate only the {non_protected_count} verified non-protected free Cys ({non_protected_preview}) to Ser/Ala to prevent intermolecular disulfide scrambling"
+        )
+    } else {
+        format!(
+            "maintain 1-5 mM TCEP/DTT reducing buffer hygiene for the {non_protected_count} verified non-protected free Cys ({non_protected_preview})"
+        )
+    };
+    (
+        sev,
+        format!(
+            "{} unpaired solvent-exposed free-thiol cysteine(s) detected in 3D structure{preview_clause} (HSE-up <= 12; {} protected monomeric {reason_desc} Cys [{protected_preview}] plus {non_protected_count} verified non-protected free Cys; {} disulfide pair(s){metal_clause}, {} buried free Cys).",
+            counts.exposed_free_total,
+            protected_positions.len(),
+            counts.disulfide_pairs_total,
+            counts.buried_free
+        ),
+        format!(
+            "Retain protected monomeric {reason_desc} cysteine(s) [{protected_preview}] (verify quaternary pairing rather than mutating), and {non_prot_action}."
+        ),
+    )
+}
+
 fn append_exposed_free_cys_diagnostic(
     chain: &ChainViabilityDto,
     exposed_free_cys: &[pvault_3d::ExposedFreeCysDto],
-    unpaired_igg_hinge_cys: &[ConstructPos1],
+    protected_monomeric_secreted_cys: &[ProtectedMonomericSecretedCys],
     counts: SurfaceCysCounts,
     intent: ConstructCompartmentIntent,
     out: &mut Vec<ConstructDiagnosticItemDto>,
@@ -613,55 +692,33 @@ fn append_exposed_free_cys_diagnostic(
     } else {
         String::new()
     };
-    let hinge_count = unpaired_igg_hinge_cys.len();
-    let non_hinge_count = counts.exposed_free_total.saturating_sub(hinge_count);
-    let (severity, message, remediation) = if hinge_count > 0 && non_hinge_count == 0 {
-        let hinge_preview = format_pos_list_preview(unpaired_igg_hinge_cys);
-        let sev = if intent == ConstructCompartmentIntent::Secreted {
-            ConstructDiagnosticSeverity::Warning
-        } else {
-            ConstructDiagnosticSeverity::Info
-        };
-        (
-            sev,
-            format!(
-                "{} unpaired solvent-exposed IgG heavy-chain core-hinge C-x(2)-C cysteine(s) detected in single-copy stoichiometry [{hinge_preview}] (HSE-up <= 12; {} disulfide pair(s){metal_clause}, {} buried free Cys); these cysteines normally form HC-HC inter-chain disulfides in the physiological H2L2 tetramer.",
-                counts.exposed_free_total, counts.disulfide_pairs_total, counts.buried_free
-            ),
-            "Submit full native IgG H2L2 stoichiometry (2x heavy chain + 2x light chain) to audit physiological HC-HC hinge disulfide pairing rather than mutating native hinge cysteines to Ser/Ala.".to_owned(),
+    let protected_positions: Vec<ConstructPos1> = protected_monomeric_secreted_cys
+        .iter()
+        .map(|p| p.pos)
+        .collect();
+    let non_protected_visible: Vec<&pvault_3d::ExposedFreeCysDto> = exposed_free_cys
+        .iter()
+        .filter(|c| !protected_positions.contains(&c.residue_1based))
+        .collect();
+    let (severity, message, remediation) = if !protected_monomeric_secreted_cys.is_empty()
+        && non_protected_visible.is_empty()
+    {
+        format_protected_only_exposed_cys_copy(
+            protected_monomeric_secreted_cys,
+            &protected_positions,
+            counts,
+            &metal_clause,
+            intent,
         )
-    } else if hinge_count > 0 {
-        let hinge_preview = format_pos_list_preview(unpaired_igg_hinge_cys);
-        let non_hinge_preview = exposed_free_cys
-            .iter()
-            .filter(|c| !unpaired_igg_hinge_cys.contains(&c.residue_1based))
-            .take(4)
-            .map(|c| format!("Cys{}", c.residue_1based))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let sev = if intent == ConstructCompartmentIntent::Secreted {
-            ConstructDiagnosticSeverity::Warning
-        } else {
-            ConstructDiagnosticSeverity::Info
-        };
-        let non_hinge_action = if intent == ConstructCompartmentIntent::Secreted {
-            format!(
-                "mutate only the {non_hinge_count} non-hinge unpaired free Cys ({non_hinge_preview}) to Ser/Ala to prevent intermolecular disulfide scrambling"
-            )
-        } else {
-            format!(
-                "maintain 1-5 mM TCEP/DTT reducing buffer hygiene for the {non_hinge_count} non-hinge free Cys ({non_hinge_preview})"
-            )
-        };
-        (
-            sev,
-            format!(
-                "{} unpaired solvent-exposed free-thiol cysteine(s) detected in 3D structure{preview_clause} (HSE-up <= 12; {hinge_count} native IgG core-hinge C-x(2)-C Cys [{hinge_preview}] unpaired in single-copy stoichiometry plus {non_hinge_count} non-hinge free Cys; {} disulfide pair(s){metal_clause}, {} buried free Cys).",
-                counts.exposed_free_total, counts.disulfide_pairs_total, counts.buried_free
-            ),
-            format!(
-                "Submit full native IgG H2L2 stoichiometry (2xHC + 2xLC) to pair native hinge cysteines [{hinge_preview}] (do not mutate hinge Cys to Ser/Ala), and {non_hinge_action}."
-            ),
+    } else if !protected_monomeric_secreted_cys.is_empty() {
+        format_mixed_exposed_cys_copy(
+            protected_monomeric_secreted_cys,
+            &protected_positions,
+            &non_protected_visible,
+            counts,
+            &preview_clause,
+            &metal_clause,
+            intent,
         )
     } else if intent == ConstructCompartmentIntent::Secreted {
         (
@@ -808,7 +865,8 @@ fn append_chain_3d_surface_diagnostics(
         suppressed_exposed_free_cys_count,
         putative_disulfide_suppressed_exposed_count,
         putative_lowres_conserved_disulfides,
-        unpaired_igg_hinge_cys,
+        protected_monomeric_secreted_cys,
+        unmodeled_secreted_cys_guard,
         disulfide_pairs_total_count,
         structural_disulfide_pairs_count,
         catalytic_cxxc_pairs_count,
@@ -840,7 +898,7 @@ fn append_chain_3d_surface_diagnostics(
     let cys_diag = append_exposed_free_cys_diagnostic(
         chain,
         actionable_exposed_free_cys,
-        unpaired_igg_hinge_cys,
+        protected_monomeric_secreted_cys,
         actionable_counts,
         intent,
         out,
@@ -871,6 +929,7 @@ fn append_chain_3d_surface_diagnostics(
         },
         intent,
         post_sp_cys_count,
+        *unmodeled_secreted_cys_guard,
         out,
     );
     append_multidomain_composite_projection_info(chain, chain.surface_audit.as_ref(), out);
@@ -958,6 +1017,7 @@ pub(crate) struct EvolutionaryDiagnosticsCtx<'a> {
     pub(crate) serp_outcome: &'a RescueTrackOutcome<pvault_3d::SerpPatchDto, SerpRescueAbstention>,
     pub(crate) has_batch_construct_seqs: bool,
     pub(crate) has_dms_span: bool,
+    pub(crate) has_explicit_parent: bool,
 }
 
 fn cmp_violation_priority(
@@ -1015,6 +1075,7 @@ fn format_clade_violation_subject(
 fn append_clade_violations_diagnostic(
     chain: &ChainViabilityDto,
     violations: &[ConstructColumnViolationDto],
+    explicit_parent_active: bool,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
     let Some(top_v) = violations
@@ -1041,7 +1102,11 @@ fn append_clade_violations_diagnostic(
         ViolationSeverityTier::UltraconservedError => (
             ConstructDiagnosticSeverity::Error,
             AuditDiagnosticCode::UltraconservedViolation,
-            "Restore wild-type clade consensus residue(s) at ultraconserved / active-site / cofactor-contact positions or repair internal conserved domain deletion (pass --parent for full parent-anchored ΔE scoring).",
+            if explicit_parent_active {
+                "Restore wild-type clade consensus residue(s) at ultraconserved / active-site / cofactor-contact positions or repair internal conserved domain deletion."
+            } else {
+                "Restore wild-type clade consensus residue(s) at ultraconserved / active-site / cofactor-contact positions or repair internal conserved domain deletion (pass --parent for full parent-anchored ΔE scoring)."
+            },
         ),
         ViolationSeverityTier::ConservativeWarning => {
             let warning_rem = if del_count > 0 && sub_count == 0 {
@@ -1206,7 +1271,9 @@ fn append_evaluated_clade_diagnostics(
             ),
         ));
     } else if !violations.is_empty() {
-        append_clade_violations_diagnostic(chain, violations, out);
+        let explicit_parent_active =
+            ctx.has_explicit_parent || ctx.fitness_outcome.is_explicit_parent_anchored();
+        append_clade_violations_diagnostic(chain, violations, explicit_parent_active, out);
     }
     for &seg in unaudited_segments {
         out.push(
@@ -1305,6 +1372,23 @@ pub(super) fn append_chain_evolutionary_diagnostics(
         }
         CladeEvalOutcome::NoCluster => {
             append_no_cluster_diagnostic(chain, ctx.execution_mode, out);
+            if ctx.execution_mode != ChainAuditExecutionMode::ShortPeptide1dOnly
+                && matches!(ctx.surface_cys_eval, SurfaceCysEval::Skipped)
+            {
+                out.push(
+                    ConstructDiagnosticItemDto::for_chain(
+                        chain,
+                        ConstructDiagnosticSeverity::Info,
+                        ConstructDiagnosticCategory::StructuralNovelty,
+                        None,
+                        AuditDiagnosticCode::OrphanUnverifiedNovelFold,
+                        "Orphan / de novo construct matched neither a 3D structural template nor a homologous evolutionary cluster in the active vault; 3D foldability, cysteine disulfide pairing, and clade conservation are unverified (1D biophysical checks only).".to_owned(),
+                    )
+                    .with_remediation(
+                        "Predict a 3D structure (e.g., AlphaFold/ESMFold) or re-audit against a deeper homologous vault (e.g., uniref30_2601 or colabfold_envdb_2023) before wet-lab synthesis.",
+                    ),
+                );
+            }
         }
     }
     if !matches!(ctx.clade_outcome, CladeEvalOutcome::EmptyWhereFilter) {
@@ -1908,25 +1992,29 @@ fn append_rescue_track_diagnostics(
     }
 }
 
-/// Single-source-of-truth defect gate for emitting `SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE`
-/// (`INV-S3A-ORTHOLOG-GATE-6`): suppresses unsolicited ortholog-swap noise on already-passing
-/// soluble constructs, healthy integral membrane proteins, and healthy `Membrane`-intent OMP
-/// $\beta$-barrels (`OmpF`), while preserving rescue recommendations whenever an active
-/// expression, solubility, TM, aggregation, redox, buffer, or high-liability defect is present.
+/// Single-source-of-truth policy gate for emitting `SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE` (`INV-6`):
+/// excludes antibody Ig-V chains and OMP β-barrels uniformly, and emits rescue candidates ONLY when
+/// `--include-rescue` is explicitly requested OR the construct fails solubility (`Protein-Sol < 0.35`
+/// or non-Membrane `GRAVY >= 0.10`) or carries non-Membrane α-helical TM segments.
 pub(crate) fn chain_warrants_ortholog_rescue(
     chain: &ChainViabilityDto,
     ctx: &EvolutionaryDiagnosticsCtx<'_>,
-    existing_diags: &[ConstructDiagnosticItemDto],
 ) -> bool {
+    if ctx.biology.ig_class.is_antibody_ig_v()
+        || ctx.biology.topology.is_outer_membrane_beta_barrel()
+    {
+        return false;
+    }
+    if ctx.policy.include_rescue {
+        return true;
+    }
     let intent = ctx.policy.intent;
-    let is_omp = ctx.biology.topology.is_outer_membrane_beta_barrel();
-    if intent != ConstructCompartmentIntent::Membrane && (chain.tm_helices > 0 || is_omp) {
+    if intent != ConstructCompartmentIntent::Membrane && chain.tm_helices > 0 {
         return true;
     }
     if chain
         .protein_sol_score
-        .is_some_and(|s| s.is_finite() && s < pvault_core::biophysics::PROTEIN_SOL_POP_AVG_SCALED)
-        || chain.longest_idr >= 50
+        .is_some_and(|s| s.is_finite() && s < pvault_core::biophysics::PROTEIN_SOL_LOW_THRESHOLD)
     {
         return true;
     }
@@ -1940,48 +2028,7 @@ pub(crate) fn chain_warrants_ortholog_rescue(
             return true;
         }
     }
-    if chain
-        .buffer_audit
-        .as_ref()
-        .is_some_and(|b| b.in_precipitation_zone)
-    {
-        return true;
-    }
-    let has_cys_defect = match ctx.surface_cys_eval {
-        SurfaceCysEval::Audited {
-            actionable_exposed_free_cys_total_count,
-            ..
-        } => *actionable_exposed_free_cys_total_count > 0,
-        SurfaceCysEval::Skipped => {
-            intent == ConstructCompartmentIntent::Cytosolic && chain.cys_count >= 8
-        }
-    };
-    if has_cys_defect {
-        return true;
-    }
-    // INV-PR3-SAP-DIPOLE-GATING-11: gate SAP-8Å ortholog rescue strictly to Secreted constructs
-    // or antibody Ig folds so cytosolic globular folds do not receive SAP-triggered rescue.
-    if (intent == ConstructCompartmentIntent::Secreted || ctx.biology.ig_class.is_antibody_ig_v())
-        && !is_omp
-        && chain.surface_audit.as_ref().is_some_and(|s| {
-            s.max_sap_8a.is_finite() && s.max_sap_8a >= pvault_3d::SAP_8A_PATCH_THRESHOLD
-        })
-    {
-        return true;
-    }
-    existing_diags.iter().any(|d| {
-        matches!(
-            d.severity,
-            ConstructDiagnosticSeverity::Warning | ConstructDiagnosticSeverity::Error
-        ) && matches!(
-            d.category,
-            ConstructDiagnosticCategory::TopologyAndIntent
-                | ConstructDiagnosticCategory::BufferAndIsoelectric
-                | ConstructDiagnosticCategory::SurfaceAndDisulfide
-                | ConstructDiagnosticCategory::ChemicalLiability
-                | ConstructDiagnosticCategory::EvolutionaryEpistasis
-        )
-    })
+    false
 }
 
 fn append_backup_ortholog_diagnostic(
@@ -1991,25 +2038,23 @@ fn append_backup_ortholog_diagnostic(
 ) {
     let biology = ctx.biology;
     let ortholog_ctx = ctx.ortholog_ctx;
-    if biology.ig_class.is_antibody_ig_v() {
+    if biology.ig_class.is_antibody_ig_v() || biology.topology.is_outer_membrane_beta_barrel() {
         return;
     }
     let Some(top_orth) = chain.backup_orthologs.first() else {
         return;
     };
-    if !chain_warrants_ortholog_rescue(chain, ctx, out) {
+    if !chain_warrants_ortholog_rescue(chain, ctx) {
         return;
     }
     let id_clause = top_orth
         .pct_id_to_query
         .map_or_else(String::new, |qid| format!(", {qid}% query id"));
     let count = chain.backup_orthologs.len();
-    // INV-D2-OUTER-MEMBRANE-BETA-BARREL-10: suppress misleading "soluble 0-TM" phrasing for
-    // outer-membrane beta-barrel proteins (e.g., E. coli OmpA) using single-authority topology.
-    let (message, remediation) = if biology.topology.is_outer_membrane_beta_barrel() {
-        (
+    let (message, remediation) = match ortholog_ctx {
+        OrthologComplexContext::MonomerOrHomomer => (
             format!(
-                "{count} 0-TM-helix backup ortholog(s) available in outer-membrane β-barrel cluster (top: {} [{}], {} aa{id_clause}, GRAVY {:+.2}, {} Cys); outer-membrane β-barrels require detergent/refolding rather than soluble cytosolic expression.",
+                "{count} soluble 0-TM backup ortholog(s) available in cluster (top: {} [{}], {} aa{id_clause}, GRAVY {:+.2}, {} Cys).",
                 top_orth.accession,
                 top_orth.taxon_label,
                 top_orth.seq_len,
@@ -2017,59 +2062,42 @@ fn append_backup_ortholog_diagnostic(
                 top_orth.cys_count,
             ),
             format!(
-                "Screen outer-membrane β-barrel ortholog {} in detergent/liposome refolding or native outer-membrane expression if wild-type yield is low.",
+                "Swap construct to soluble ortholog {} if wild-type expression fails.",
                 top_orth.accession
             ),
-        )
-    } else {
-        match ortholog_ctx {
-            OrthologComplexContext::MonomerOrHomomer => (
-                format!(
-                    "{count} soluble 0-TM backup ortholog(s) available in cluster (top: {} [{}], {} aa{id_clause}, GRAVY {:+.2}, {} Cys).",
-                    top_orth.accession,
-                    top_orth.taxon_label,
-                    top_orth.seq_len,
-                    top_orth.gravy,
-                    top_orth.cys_count,
-                ),
-                format!(
-                    "Swap construct to soluble ortholog {} if wild-type expression fails.",
-                    top_orth.accession
-                ),
+        ),
+        OrthologComplexContext::Heteromer {
+            top_in_paired_species: true,
+        } => (
+            format!(
+                "{count} soluble 0-TM backup ortholog(s) available in cluster (top: {} [{}], co-evolving paired-species taxon, {} aa{id_clause}, GRAVY {:+.2}, {} Cys); verify heteromer interface compatibility before single-subunit swap.",
+                top_orth.accession,
+                top_orth.taxon_label,
+                top_orth.seq_len,
+                top_orth.gravy,
+                top_orth.cys_count,
             ),
-            OrthologComplexContext::Heteromer {
-                top_in_paired_species: true,
-            } => (
-                format!(
-                    "{count} soluble 0-TM backup ortholog(s) available in cluster (top: {} [{}], co-evolving paired-species taxon, {} aa{id_clause}, GRAVY {:+.2}, {} Cys); verify heteromer interface compatibility before single-subunit swap.",
-                    top_orth.accession,
-                    top_orth.taxon_label,
-                    top_orth.seq_len,
-                    top_orth.gravy,
-                    top_orth.cys_count,
-                ),
-                format!(
-                    "Ortholog {} shares a co-evolving paired-species taxon with this complex, but swapping a single heteromer subunit can still disrupt binding interfaces unless partner subunits are co-swapped or conserved interface residues are verified.",
-                    top_orth.accession
-                ),
+            format!(
+                "Ortholog {} shares a co-evolving paired-species taxon with this complex, but swapping a single heteromer subunit can still disrupt binding interfaces unless partner subunits are co-swapped or conserved interface residues are verified.",
+                top_orth.accession
             ),
-            OrthologComplexContext::Heteromer {
-                top_in_paired_species: false,
-            } => (
-                format!(
-                    "{count} soluble 0-TM backup ortholog(s) available in cluster (top: {} [{}], {} aa{id_clause}, GRAVY {:+.2}, {} Cys); heteromer subunit swap carries interface-compatibility risk.",
-                    top_orth.accession,
-                    top_orth.taxon_label,
-                    top_orth.seq_len,
-                    top_orth.gravy,
-                    top_orth.cys_count,
-                ),
-                format!(
-                    "Exercise heteromer interface caution before swapping a single subunit to {}: cross-species substitution can disrupt heteromer binding interfaces unless partner subunits are co-swapped or conserved interface residues are verified.",
-                    top_orth.accession
-                ),
+        ),
+        OrthologComplexContext::Heteromer {
+            top_in_paired_species: false,
+        } => (
+            format!(
+                "{count} soluble 0-TM backup ortholog(s) available in cluster (top: {} [{}], {} aa{id_clause}, GRAVY {:+.2}, {} Cys); heteromer subunit swap carries interface-compatibility risk.",
+                top_orth.accession,
+                top_orth.taxon_label,
+                top_orth.seq_len,
+                top_orth.gravy,
+                top_orth.cys_count,
             ),
-        }
+            format!(
+                "Exercise heteromer interface caution before swapping a single subunit to {}: cross-species substitution can disrupt heteromer binding interfaces unless partner subunits are co-swapped or conserved interface residues are verified.",
+                top_orth.accession
+            ),
+        ),
     };
     out.push(
         ConstructDiagnosticItemDto::for_chain(
