@@ -630,6 +630,7 @@ pub(super) fn decode_structure_entry(
         }
         let full_chain_len = item.parsed.full_chain_len;
         let ref_segments = std::mem::take(&mut item.parsed.ref_segments);
+        let ligand_contacts = std::mem::take(&mut item.parsed.ligand_contacts);
         let (seqres_full_len, seqres_n_lead) = if item.parsed.source.is_experimental() {
             (item.parsed.seqres_full_len, item.parsed.seqres_n_lead)
         } else {
@@ -651,7 +652,8 @@ pub(super) fn decode_structure_entry(
             .with_full_chain_len(full_chain_len)
             .with_seqres_metrics(seqres_full_len, seqres_n_lead)
             .with_assembly_entry(asm_meta, asm_eid)
-            .with_ref_segments(ref_segments);
+            .with_ref_segments(ref_segments)
+            .with_ligand_contacts(ligand_contacts);
             out_chains.push((prepared, sifts_prov));
         }
     }

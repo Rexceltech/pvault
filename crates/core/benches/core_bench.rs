@@ -1208,12 +1208,135 @@ fn bench_epistasis_batch(c: &mut Criterion) {
     group.finish();
 }
 
+fn build_synthetic_pv3dcof2_arena(
+    num_contact_chains: usize,
+) -> Vec<pvault_core::types::RawSoaStructure3dHeader> {
+    use pvault_core::types::{
+        CofactorCode, LIGAND_FLAG_COORD_VALENCE_VERIFIED, PV3D_COFACTOR_MAGIC,
+        RawCofactorSubArenaHeader, RawLigandChemistryDesc, expected_cofactor_sub_arena_layout,
+    };
+
+    let codes = [
+        CofactorCode::from_ascii_trimmed("ATP").expect("ATP"),
+        CofactorCode::from_ascii_trimmed("B22").expect("B22"),
+        CofactorCode::from_ascii_trimmed("SF4").expect("SF4"),
+        CofactorCode::from_ascii_trimmed("ZN").expect("ZN"),
+    ];
+    let total_ligs = num_contact_chains * 2;
+    let total_pos = total_ligs * 4;
+    let mut hdr = RawCofactorSubArenaHeader {
+        magic: PV3D_COFACTOR_MAGIC,
+        num_cofactors: u32::try_from(codes.len()).expect("fits"),
+        num_contact_chains: u32::try_from(num_contact_chains).expect("fits"),
+        total_chain_cofactors: u32::try_from(total_ligs).expect("fits"),
+        total_contact_positions: u32::try_from(total_pos).expect("fits"),
+        bitmap_arena_byte_len: 0,
+        flags: 0,
+        padded_byte_len: 0,
+        reserved: [0; 3],
+    };
+    let layout = expected_cofactor_sub_arena_layout(&hdr).expect("layout");
+    hdr.padded_byte_len = layout.padded_byte_len as u64;
+
+    let mut aligned: Vec<pvault_core::types::RawSoaStructure3dHeader> =
+        vec![bytemuck::Zeroable::zeroed(); layout.padded_byte_len / 64];
+    let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut aligned);
+    bytes[..64].copy_from_slice(bytemuck::bytes_of(&hdr));
+    bytes[layout.codes.0..layout.codes.1].copy_from_slice(bytemuck::cast_slice(&codes));
+
+    let mut descs: Vec<RawLigandChemistryDesc> = Vec::with_capacity(total_ligs);
+    let mut contact_chain_ids: Vec<u32> = Vec::with_capacity(num_contact_chains);
+    let mut chain_cofactor_offsets: Vec<u32> = Vec::with_capacity(num_contact_chains + 1);
+    let mut ligand_pos_offsets: Vec<u32> = Vec::with_capacity(total_ligs + 1);
+    let mut chain_cofactor_ids: Vec<u16> = Vec::with_capacity(total_ligs);
+    let mut ligand_contact_positions: Vec<u16> = Vec::with_capacity(total_pos);
+    chain_cofactor_offsets.push(0u32);
+    ligand_pos_offsets.push(0u32);
+
+    for c in 0..num_contact_chains {
+        contact_chain_ids.push(u32::try_from(c * 2).expect("fits"));
+        for l in 0..2u16 {
+            let dict_id = if l == 0 { 1 } else { 3 };
+            chain_cofactor_ids.push(dict_id);
+            descs.push(RawLigandChemistryDesc {
+                donor_atom_count: if l == 1 { 3 } else { 5 },
+                cys_donors: 0,
+                his_asp_glu_donors: if l == 1 { 3 } else { 1 },
+                min_dist_tenth_a: if l == 1 { 21 } else { 29 },
+                flags: if l == 1 {
+                    LIGAND_FLAG_COORD_VALENCE_VERIFIED
+                } else {
+                    0
+                },
+                reserved: 0,
+            });
+            for p in 0..4u16 {
+                ligand_contact_positions.push(l * 50 + p * 5);
+            }
+            ligand_pos_offsets.push(u32::try_from(ligand_contact_positions.len()).expect("fits"));
+        }
+        chain_cofactor_offsets.push(u32::try_from(chain_cofactor_ids.len()).expect("fits"));
+    }
+
+    bytes[layout.chemistry_descs.0..layout.chemistry_descs.1]
+        .copy_from_slice(bytemuck::cast_slice(&descs));
+    bytes[layout.bitmap_offsets.0..layout.bitmap_offsets.1]
+        .copy_from_slice(bytemuck::cast_slice(&[0u32; 5]));
+    bytes[layout.contact_chain_ids.0..layout.contact_chain_ids.1]
+        .copy_from_slice(bytemuck::cast_slice(&contact_chain_ids));
+    bytes[layout.chain_cofactor_offsets.0..layout.chain_cofactor_offsets.1]
+        .copy_from_slice(bytemuck::cast_slice(&chain_cofactor_offsets));
+    bytes[layout.ligand_pos_offsets.0..layout.ligand_pos_offsets.1]
+        .copy_from_slice(bytemuck::cast_slice(&ligand_pos_offsets));
+    bytes[layout.chain_cofactor_ids.0..layout.chain_cofactor_ids.1]
+        .copy_from_slice(bytemuck::cast_slice(&chain_cofactor_ids));
+    bytes[layout.ligand_contact_positions.0..layout.ligand_contact_positions.1]
+        .copy_from_slice(bytemuck::cast_slice(&ligand_contact_positions));
+    aligned
+}
+
+fn bench_pv3dcof2(c: &mut Criterion) {
+    use pvault_core::types::CofactorSubArenaView;
+
+    let mut group = c.benchmark_group("core_pv3dcof2");
+    let arena = build_synthetic_pv3dcof2_arena(4_096);
+    let arena_bytes: &[u8] = bytemuck::cast_slice(&arena);
+    let expected_chains = 8_192usize;
+
+    group.bench_function("pv3dcof2_open_validated_o1_4096_chains", |b| {
+        b.iter(|| {
+            let view = CofactorSubArenaView::from_validated_sub_slice(
+                black_box(arena_bytes),
+                black_box(expected_chains),
+            )
+            .expect("valid PV3DCOF2");
+            black_box(view.num_contact_chains())
+        });
+    });
+
+    let view = CofactorSubArenaView::from_validated_sub_slice(arena_bytes, expected_chains)
+        .expect("valid PV3DCOF2");
+    group.bench_function("pv3dcof2_chain_ligand_entries_iter_lookup", |b| {
+        b.iter(|| {
+            let mut acc = 0usize;
+            for entry in view.chain_ligand_entries_iter(black_box(4_096)) {
+                acc +=
+                    usize::from(entry.chemistry.donor_atom_count) + entry.contact_positions.len();
+            }
+            black_box(acc)
+        });
+    });
+
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_packed_and_simd,
     bench_search_and_alignment,
     bench_biophysics,
     bench_epistasis_contacts,
-    bench_epistasis_batch
+    bench_epistasis_batch,
+    bench_pv3dcof2
 );
 criterion_main!(benches);

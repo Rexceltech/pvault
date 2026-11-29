@@ -71,36 +71,7 @@ impl<'a> P3dPinnedIndexView<'a> {
         let num_chains = usize::try_from(header.num_chains)?;
         let (state3di_checkpoints, state3di_data) =
             Self::split_state3di_arena(state3di_arena, num_chains)?;
-        let expected_soa_len = expected_soa_structure3d_byte_len(num_chains);
-        let expected_legacy_soa_len = expected_legacy_soa_structure3d_byte_len(num_chains);
-        let stats_size = core::mem::size_of::<RawP3dColumnStats>();
-        let soa_3d =
-            SoaStructure3dView::from_bytes(metadata_arena, num_chains).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Invalid P3D Section 4 (SoaStructure3dView) header, column offsets, or trailing stats length"
-                )
-            })?;
-        if !soa_3d.has_cofactor_sub_arena()
-            && !soa_3d.has_polymer_gap_sub_arena()
-            && !soa_3d.has_assembly_sub_arena()
-            && !soa_3d.has_ref_seq_sub_arena()
-        {
-            let base_soa_len = if soa_3d.has_explicit_license_column() {
-                expected_soa_len
-            } else {
-                expected_legacy_soa_len
-            };
-            let valid_tail = metadata_arena
-                .len()
-                .checked_sub(base_soa_len)
-                .is_some_and(is_valid_soa_section4_tail_len);
-            if !valid_tail {
-                anyhow::bail!(
-                    "P3D Section 4 (SoaStructure3dArena) byte length {} != expected {base_soa_len} (+{stats_size} or legacy 5184 stats) for {num_chains} chains",
-                    metadata_arena.len()
-                );
-            }
-        }
+        let soa_3d = Self::parse_soa_3d_section(metadata_arena, num_chains)?;
 
         let syncmer_3di_index = if usize::from(sidecar_header.section_count)
             >= P3dSectionKind::COUNT
@@ -146,6 +117,51 @@ impl<'a> P3dPinnedIndexView<'a> {
             soa_3d,
             syncmer_3di_index,
         })
+    }
+
+    fn parse_soa_3d_section(
+        metadata_arena: &'a [u8],
+        num_chains: usize,
+    ) -> anyhow::Result<SoaStructure3dView<'a>> {
+        let expected_soa_len = expected_soa_structure3d_byte_len(num_chains);
+        let expected_legacy_soa_len = expected_legacy_soa_structure3d_byte_len(num_chains);
+        let stats_size = core::mem::size_of::<RawP3dColumnStats>();
+        let soa_3d =
+            SoaStructure3dView::from_bytes(metadata_arena, num_chains).ok_or_else(|| {
+                if SoaStructure3dView::detect_legacy_cofactor_v1_magic(metadata_arena) {
+                    anyhow::anyhow!(
+                        "Unsupported legacy .p3d Section 4 cofactor sub-arena magic \"PV3DCOF1\" \
+                         (expected \"PV3DCOF2\" per-ligand chemistry format; rebuild .p3d via \
+                         `pvault ingest-3d` / `./scripts/run-reingest.sh --raw-p3d p3d`)"
+                    )
+                } else {
+                    anyhow::anyhow!(
+                        "Invalid P3D Section 4 (SoaStructure3dView) header, column offsets, or trailing stats length"
+                    )
+                }
+            })?;
+        if !soa_3d.has_cofactor_sub_arena()
+            && !soa_3d.has_polymer_gap_sub_arena()
+            && !soa_3d.has_assembly_sub_arena()
+            && !soa_3d.has_ref_seq_sub_arena()
+        {
+            let base_soa_len = if soa_3d.has_explicit_license_column() {
+                expected_soa_len
+            } else {
+                expected_legacy_soa_len
+            };
+            let valid_tail = metadata_arena
+                .len()
+                .checked_sub(base_soa_len)
+                .is_some_and(is_valid_soa_section4_tail_len);
+            if !valid_tail {
+                anyhow::bail!(
+                    "P3D Section 4 (SoaStructure3dArena) byte length {} != expected {base_soa_len} (+{stats_size} or legacy 5184 stats) for {num_chains} chains",
+                    metadata_arena.len()
+                );
+            }
+        }
+        Ok(soa_3d)
     }
 
     fn validate_p3d_headers(

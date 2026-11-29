@@ -222,8 +222,35 @@ pub const PV3D_SIDECAR_MAGIC: [u8; 8] = *b"PV3DSID2";
 /// 8-byte magic identifier for the Phase 3 `SoaStructure3dView` header (`"PV3DSOA2"`).
 pub const PV3D_SOA_MAGIC: [u8; 8] = *b"PV3DSOA2";
 
-/// 8-byte magic identifier for the Section 4 Cofactor & Ligand Contact Sub-Arena (`"PV3DCOF1"`, `INV-P3D-COFACTOR-CONTACT-INDEX-4`).
-pub const PV3D_COFACTOR_MAGIC: [u8; 8] = *b"PV3DCOF1";
+/// 8-byte magic identifier for the Section 4 Per-Ligand Contact & Donor Chemistry Sub-Arena (`"PV3DCOF2"`, `INV-COF2-ALIGN-1`).
+pub const PV3D_COFACTOR_MAGIC: [u8; 8] = *b"PV3DCOF2";
+
+/// Legacy v1 cofactor sub-arena magic (`"PV3DCOF1"`), retained solely for fail-closed legacy
+/// detection and actionable `--raw-p3d` rebuild diagnostics.
+pub const PV3D_COFACTOR_LEGACY_V1_MAGIC: [u8; 8] = *b"PV3DCOF1";
+
+/// `RawLigandChemistryDesc::flags` bit 0: winning ligand instance contacts (`<= 4.5 Å`) at least
+/// one other `MODEL 1` polymer chain in the same entry.
+pub const LIGAND_FLAG_INTERCHAIN_BRIDGE: u16 = 1 << 0;
+/// `RawLigandChemistryDesc::flags` bit 1: at least one modeled main-chain `N` or `O` donor atom
+/// on this chain lies within the ligand coordination/contact shell.
+pub const LIGAND_FLAG_HAS_BACKBONE_DONOR: u16 = 1 << 1;
+/// `RawLigandChemistryDesc::flags` bit 2: gated strictly to `code.is_non_porphyrin_metal_or_cluster()`
+/// (`<= 2.8 Å` first coordination shell, Harding 2004/2006) with `donor_atom_count >= 3` and
+/// `cys_donors + his_asp_glu_donors >= 2`.
+pub const LIGAND_FLAG_COORD_VALENCE_VERIFIED: u16 = 1 << 2;
+/// `RawLigandChemistryDesc::flags` bit 3: gated strictly to `!code.is_non_porphyrin_metal_or_cluster()`
+/// with minimum modeled protein heavy-atom to ligand heavy-atom distance `<= 2.0 Å` (e.g., covalent
+/// heme `HEC` thioether, covalent inhibitor, or covalent glycan).
+pub const LIGAND_FLAG_COVALENT_LINK: u16 = 1 << 3;
+/// Union of all defined `RawLigandChemistryDesc::flags` bits.
+pub const LIGAND_FLAGS_KNOWN_MASK: u16 = LIGAND_FLAG_INTERCHAIN_BRIDGE
+    | LIGAND_FLAG_HAS_BACKBONE_DONOR
+    | LIGAND_FLAG_COORD_VALENCE_VERIFIED
+    | LIGAND_FLAG_COVALENT_LINK;
+/// Sentinel stored in `RawLigandChemistryDesc::min_dist_tenth_a` when no 3D heavy-atom coordinates
+/// were available (e.g., synthetic legacy `P3dChainInput` test fixtures).
+pub const LIGAND_MIN_DIST_UNKNOWN: u8 = u8::MAX;
 
 /// 8-byte magic identifier for the Section 4 Polymer Gap Sub-Arena (`"PV3DGAP1"`, `INV-PDB-DBREF-SPAN-START-AND-GAP-DOMAIN-4`).
 pub const PV3D_GAP_MAGIC: [u8; 8] = *b"PV3DGAP1";
@@ -815,19 +842,240 @@ impl<'de> Deserialize<'de> for CofactorCode {
     }
 }
 
-/// 32-byte header at `cofactor_arena_offset` inside `.p3d` Section 4 (`ChainMetadataArena`, `INV-P3D-COFACTOR-CONTACT-INDEX-4`).
+/// 8-byte aligned per-`(chain, ccd_code)` heavy-atom donor chemistry descriptor stored 1-to-1
+/// alongside `chain_cofactor_ids` inside `.p3d` Section 4 `PV3DCOF2` (`INV-COF2-CHEM-SHELL-5`).
+#[repr(C, align(8))]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct RawLigandChemistryDesc {
+    /// Saturating count (`0..=255`) of distinct protein heavy donor atoms (`N`, `O`, `S`: modeled
+    /// backbone `N`, modeled-only backbone `O`, and coordinating sidechain `N/O/S`) on this chain
+    /// within the coordination/contact shell (`<= 2.8 Å` for non-porphyrin metals & Fe-S clusters;
+    /// `<= 4.0 Å` for porphyrins & organic ligands) of the winning ligand instance.
+    pub donor_atom_count: u8,
+    /// Saturating count (`0..=255`) of unique `CYS` residues contributing `>= 1` coordinating
+    /// sidechain donor atom (`SG`) within the shell.
+    pub cys_donors: u8,
+    /// Saturating count (`0..=255`) of unique `HIS`/`ASP`/`GLU` residues contributing `>= 1`
+    /// coordinating sidechain donor atom (`ND1`/`NE2`/`OD1`/`OD2`/`OE1`/`OE2`) within the shell.
+    pub his_asp_glu_donors: u8,
+    /// Minimum modeled protein heavy-atom to ligand heavy-atom distance quantized in tenths of an
+    /// Angstrom (`0..=254` = `0.0..=25.4 Å`; `LIGAND_MIN_DIST_UNKNOWN = 255` when unavailable).
+    pub min_dist_tenth_a: u8,
+    /// Bitmask of `LIGAND_FLAG_*` flags (`(flags & !LIGAND_FLAGS_KNOWN_MASK) == 0`).
+    pub flags: u16,
+    /// Reserved zero padding (`0`).
+    pub reserved: u16,
+}
+
+const _: () = assert!(core::mem::size_of::<RawLigandChemistryDesc>() == 8);
+const _: () = assert!(core::mem::align_of::<RawLigandChemistryDesc>() == 8);
+const _: () = assert!(core::mem::offset_of!(RawLigandChemistryDesc, donor_atom_count) == 0);
+const _: () = assert!(core::mem::offset_of!(RawLigandChemistryDesc, cys_donors) == 1);
+const _: () = assert!(core::mem::offset_of!(RawLigandChemistryDesc, his_asp_glu_donors) == 2);
+const _: () = assert!(core::mem::offset_of!(RawLigandChemistryDesc, min_dist_tenth_a) == 3);
+const _: () = assert!(core::mem::offset_of!(RawLigandChemistryDesc, flags) == 4);
+const _: () = assert!(core::mem::offset_of!(RawLigandChemistryDesc, reserved) == 6);
+
+impl Default for RawLigandChemistryDesc {
+    #[inline]
+    fn default() -> Self {
+        Self::UNKNOWN
+    }
+}
+
+impl RawLigandChemistryDesc {
+    /// Sentinel descriptor for synthetic legacy fixtures without 3D heavy-atom donor coordinates.
+    pub const UNKNOWN: Self = Self {
+        donor_atom_count: 0,
+        cys_donors: 0,
+        his_asp_glu_donors: 0,
+        min_dist_tenth_a: LIGAND_MIN_DIST_UNKNOWN,
+        flags: 0,
+        reserved: 0,
+    };
+
+    #[inline]
+    #[must_use]
+    pub const fn is_interchain_bridge(self) -> bool {
+        (self.flags & LIGAND_FLAG_INTERCHAIN_BRIDGE) != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn has_backbone_donor(self) -> bool {
+        (self.flags & LIGAND_FLAG_HAS_BACKBONE_DONOR) != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_coord_valence_verified(self) -> bool {
+        (self.flags & LIGAND_FLAG_COORD_VALENCE_VERIFIED) != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_covalent_link(self) -> bool {
+        (self.flags & LIGAND_FLAG_COVALENT_LINK) != 0
+    }
+
+    /// Closed qualifying biological-metal predicate `Q(i)` (`INV-COF2-PERMUTATION-INVARIANCE-4`):
+    /// `is_coord_valence_verified() || (donor_atom_count >= 2 && !is_interchain_bridge())`.
+    #[inline]
+    #[must_use]
+    pub const fn is_qualifying_biological_metal(self) -> bool {
+        self.is_coord_valence_verified()
+            || (self.donor_atom_count >= 2 && !self.is_interchain_bridge())
+    }
+
+    /// Decodes `min_dist_tenth_a` into Angstroms (`None` when `LIGAND_MIN_DIST_UNKNOWN = 255`).
+    #[inline]
+    #[must_use]
+    pub fn min_dist_angstroms(self) -> Option<f32> {
+        if self.min_dist_tenth_a == LIGAND_MIN_DIST_UNKNOWN {
+            None
+        } else {
+            Some(f32::from(self.min_dist_tenth_a) * 0.1)
+        }
+    }
+
+    /// Validates persisted on-disk invariants (`reserved == 0` and no unknown flag bits).
+    #[inline]
+    #[must_use]
+    pub const fn is_valid(self) -> bool {
+        self.reserved == 0 && (self.flags & !LIGAND_FLAGS_KNOWN_MASK) == 0
+    }
+
+    /// Returns a sanitized copy with `reserved = 0` and unknown flag bits cleared.
+    #[inline]
+    #[must_use]
+    pub const fn sanitized(self) -> Self {
+        Self {
+            flags: self.flags & LIGAND_FLAGS_KNOWN_MASK,
+            reserved: 0,
+            ..self
+        }
+    }
+}
+
+/// Zero-copy borrowed per-ligand contact & donor chemistry entry yielded from `.p3d` Section 4
+/// `PV3DCOF2` (`INV-COF2-ALIGN-1`, `INV-COF2-COORD-FRAME-3`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct LigandContactEntry<'a> {
+    pub code: CofactorCode,
+    pub chemistry: RawLigandChemistryDesc,
+    /// Strictly ascending, deduplicated 0-based `ModelAtomIdx0` residue positions (`<= 4.5 Å`).
+    pub contact_positions: &'a [u16],
+}
+
+/// Owned per-ligand contact & donor chemistry record shared across `pvault-3d`, `pvault-storage`,
+/// and `pvault-ingest` (`ParsedStructureChain`, `P3dChainCommon`, `ResolvedP3dChain`, `merge-3d`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct P3dLigandContactInput {
+    pub code: CofactorCode,
+    pub chemistry: RawLigandChemistryDesc,
+    /// 0-based `ModelAtomIdx0` residue positions (`<= 4.5 Å` of this ligand on this chain).
+    pub contact_positions: Vec<u16>,
+}
+
+impl P3dLigandContactInput {
+    /// Materializes an owned [`P3dLigandContactInput`] from a zero-copy [`LigandContactEntry`].
+    #[inline]
+    #[must_use]
+    pub fn from_entry(entry: LigandContactEntry<'_>) -> Self {
+        Self {
+            code: entry.code,
+            chemistry: entry.chemistry,
+            contact_positions: entry.contact_positions.to_vec(),
+        }
+    }
+
+    /// Deterministic chemical-class rank key (`INV-COF2-PERMUTATION-INVARIANCE-4`) used to
+    /// collapse duplicate `CofactorCode` entries deterministically.
+    #[inline]
+    #[must_use]
+    pub fn collapse_rank_key(&self) -> LigandSiteRankKey {
+        LigandSiteRankKey::for_entry(self.code, self.chemistry, self.contact_positions.len(), 0)
+    }
+}
+
+/// Closed chemical-class-dispatched total-order rank key for multi-instance ligand site election
+/// (`INV-COF2-PERMUTATION-INVARIANCE-4`). Higher key strictly wins.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LigandSiteRankKey {
+    /// Non-porphyrin metal & Fe-S cluster (`<= 2.8 Å` coordination shell): 3-tier partition
+    /// (`coord_valence_verified` -> qualifying `Q(i)` -> unverified surface/bridge).
+    MetalOrCluster {
+        coord_valence_verified: bool,
+        qualifying_metal: bool,
+        primary_sidechain_donors: u8,
+        donor_atom_count: u8,
+        intra_chain: bool,
+        contact_count: u16,
+        rev_min_dist: core::cmp::Reverse<u8>,
+        rev_instance_key: core::cmp::Reverse<u64>,
+    },
+    /// Porphyrins (`HEM`/`HEC`) & organic cofactors/ligands (`<= 4.0 Å` pocket shell): buried
+    /// intra-chain pockets strictly outrank peripheral inter-chain crystal contacts.
+    OrganicOrPorphyrin {
+        intra_chain: bool,
+        contact_count: u16,
+        donor_atom_count: u8,
+        rev_min_dist: core::cmp::Reverse<u8>,
+        rev_instance_key: core::cmp::Reverse<u64>,
+    },
+}
+
+impl LigandSiteRankKey {
+    /// Builds the canonical chemical-class election key for `(code, chemistry, contact_count, instance_key)`.
+    #[inline]
+    #[must_use]
+    pub fn for_entry(
+        code: CofactorCode,
+        chemistry: RawLigandChemistryDesc,
+        contact_count: usize,
+        instance_key: u64,
+    ) -> Self {
+        let count_u16 = u16::try_from(contact_count).unwrap_or(u16::MAX);
+        if code.is_non_porphyrin_metal_or_cluster() {
+            Self::MetalOrCluster {
+                coord_valence_verified: chemistry.is_coord_valence_verified(),
+                qualifying_metal: chemistry.is_qualifying_biological_metal(),
+                primary_sidechain_donors: chemistry
+                    .cys_donors
+                    .saturating_add(chemistry.his_asp_glu_donors),
+                donor_atom_count: chemistry.donor_atom_count,
+                intra_chain: !chemistry.is_interchain_bridge(),
+                contact_count: count_u16,
+                rev_min_dist: core::cmp::Reverse(chemistry.min_dist_tenth_a),
+                rev_instance_key: core::cmp::Reverse(instance_key),
+            }
+        } else {
+            Self::OrganicOrPorphyrin {
+                intra_chain: !chemistry.is_interchain_bridge(),
+                contact_count: count_u16,
+                donor_atom_count: chemistry.donor_atom_count,
+                rev_min_dist: core::cmp::Reverse(chemistry.min_dist_tenth_a),
+                rev_instance_key: core::cmp::Reverse(instance_key),
+            }
+        }
+    }
+}
+
+/// 64-byte cache-line-aligned header at `cofactor_arena_offset` inside `.p3d` Section 4
+/// (`ChainMetadataArena`, `PV3DCOF2`, `INV-COF2-ALIGN-1`).
 ///
-/// Followed immediately by arrays ordered strictly by descending alignment (`8B -> 4B -> 2B -> 1B`)
-/// so every slice is naturally aligned for zero-copy `bytemuck::try_cast_slice` without interior padding:
-/// 1. `cofactor_codes: [CofactorCode; num_cofactors]` (`8B` alignment)
-/// 2. `cofactor_bitmap_offsets: [u32; num_cofactors + 1]` (`4B` alignment)
-/// 3. `contact_chain_ids: [u32; num_contact_chains]` (`4B` alignment, sorted ascending `P3dChainId`s)
-/// 4. `chain_cofactor_offsets: [u32; num_contact_chains + 1]` (`4B` alignment)
-/// 5. `chain_pos_offsets: [u32; num_contact_chains + 1]` (`4B` alignment)
-/// 6. `chain_cofactor_ids: [u16; total_chain_cofactors]` (`2B` alignment, indices into `cofactor_codes`)
-/// 7. `chain_contact_positions: [u16; total_contact_positions]` (`2B` alignment, 0-based residue positions)
-/// 8. `cofactor_bitmap_arena: [u8; cofactor_bitmap_offsets[num_cofactors]]` (`1B` alignment, serialized `RoaringBitmap`s)
-#[repr(C, align(32))]
+/// Followed immediately by 9 strictly 64-byte-aligned contiguous arrays with zero-filled
+/// inter-array and tail alignment padding (`expected_cofactor_sub_arena_layout`):
+/// 1. `cofactor_codes: [CofactorCode; num_cofactors]` (`8 B/elem`, strictly ascending)
+/// 2. `ligand_chemistry_descs: [RawLigandChemistryDesc; total_chain_cofactors]` (`8 B/elem`)
+/// 3. `cofactor_bitmap_offsets: [u32; num_cofactors + 1]` (`4 B/elem`)
+/// 4. `contact_chain_ids: [u32; num_contact_chains]` (`4 B/elem`, strictly ascending `P3dChainId`s)
+/// 5. `chain_cofactor_offsets: [u32; num_contact_chains + 1]` (`4 B/elem`, strictly increasing)
+/// 6. `ligand_pos_offsets: [u32; total_chain_cofactors + 1]` (`4 B/elem`, monotonic)
+/// 7. `chain_cofactor_ids: [u16; total_chain_cofactors]` (`2 B/elem`, strictly ascending per chain)
+/// 8. `ligand_contact_positions: [u16; total_contact_positions]` (`2 B/elem`, 0-based `ModelAtomIdx0`, strictly ascending per ligand)
+/// 9. `cofactor_bitmap_arena: [u8; bitmap_arena_byte_len]` (`1 B/elem`, serialized `RoaringBitmap`s)
+#[repr(C, align(64))]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct RawCofactorSubArenaHeader {
     pub magic: [u8; 8],
@@ -836,13 +1084,160 @@ pub struct RawCofactorSubArenaHeader {
     pub total_chain_cofactors: u32,
     pub total_contact_positions: u32,
     pub bitmap_arena_byte_len: u32,
-    pub reserved: u32,
+    pub flags: u32,
+    pub padded_byte_len: u64,
+    pub reserved: [u64; 3],
 }
 
 const _: () = assert!(core::mem::size_of::<CofactorCode>() == 8);
 const _: () = assert!(core::mem::align_of::<CofactorCode>() == 8);
-const _: () = assert!(core::mem::size_of::<RawCofactorSubArenaHeader>() == 32);
-const _: () = assert!(core::mem::align_of::<RawCofactorSubArenaHeader>() == 32);
+const _: () = assert!(core::mem::size_of::<RawCofactorSubArenaHeader>() == 64);
+const _: () = assert!(core::mem::align_of::<RawCofactorSubArenaHeader>() == 64);
+const _: () = assert!(core::mem::offset_of!(RawCofactorSubArenaHeader, num_cofactors) == 8);
+const _: () = assert!(core::mem::offset_of!(RawCofactorSubArenaHeader, num_contact_chains) == 12);
+const _: () =
+    assert!(core::mem::offset_of!(RawCofactorSubArenaHeader, total_chain_cofactors) == 16);
+const _: () =
+    assert!(core::mem::offset_of!(RawCofactorSubArenaHeader, total_contact_positions) == 20);
+const _: () =
+    assert!(core::mem::offset_of!(RawCofactorSubArenaHeader, bitmap_arena_byte_len) == 24);
+const _: () = assert!(core::mem::offset_of!(RawCofactorSubArenaHeader, flags) == 28);
+const _: () = assert!(core::mem::offset_of!(RawCofactorSubArenaHeader, padded_byte_len) == 32);
+const _: () = assert!(core::mem::offset_of!(RawCofactorSubArenaHeader, reserved) == 40);
+
+/// Exact 64-byte-aligned `(start, end)` byte extents for all 9 contiguous arrays inside `PV3DCOF2`
+/// (`INV-COF2-ALIGN-1`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct CofactorSubArenaLayout {
+    pub codes: (usize, usize),
+    pub chemistry_descs: (usize, usize),
+    pub bitmap_offsets: (usize, usize),
+    pub contact_chain_ids: (usize, usize),
+    pub chain_cofactor_offsets: (usize, usize),
+    pub ligand_pos_offsets: (usize, usize),
+    pub chain_cofactor_ids: (usize, usize),
+    pub ligand_contact_positions: (usize, usize),
+    pub bitmap_arena: (usize, usize),
+    pub padded_byte_len: usize,
+}
+
+#[inline]
+const fn align_up_64_checked(val: usize) -> Option<usize> {
+    match val.checked_add(63) {
+        Some(v) => Some(v & !63),
+        None => None,
+    }
+}
+
+#[inline]
+const fn next_aligned64_extent(
+    prev_end: usize,
+    count: usize,
+    elem_size: usize,
+) -> Option<(usize, usize)> {
+    let Some(start) = align_up_64_checked(prev_end) else {
+        return None;
+    };
+    let Some(bytes) = count.checked_mul(elem_size) else {
+        return None;
+    };
+    let Some(end) = start.checked_add(bytes) else {
+        return None;
+    };
+    Some((start, end))
+}
+
+/// Computes exact 64-byte-aligned array extents for a `PV3DCOF2` sub-arena (`None` on overflow).
+#[inline]
+#[must_use]
+pub const fn expected_cofactor_sub_arena_layout(
+    hdr: &RawCofactorSubArenaHeader,
+) -> Option<CofactorSubArenaLayout> {
+    let num_cof = hdr.num_cofactors as usize;
+    let num_chains = hdr.num_contact_chains as usize;
+    let total_ligs = hdr.total_chain_cofactors as usize;
+    let total_pos = hdr.total_contact_positions as usize;
+    let bm_len = hdr.bitmap_arena_byte_len as usize;
+
+    let Some(num_cof_p1) = num_cof.checked_add(1) else {
+        return None;
+    };
+    let Some(num_chains_p1) = num_chains.checked_add(1) else {
+        return None;
+    };
+    let Some(total_ligs_p1) = total_ligs.checked_add(1) else {
+        return None;
+    };
+
+    let Some(codes) = next_aligned64_extent(
+        core::mem::size_of::<RawCofactorSubArenaHeader>(),
+        num_cof,
+        core::mem::size_of::<CofactorCode>(),
+    ) else {
+        return None;
+    };
+    let Some(chemistry_descs) = next_aligned64_extent(
+        codes.1,
+        total_ligs,
+        core::mem::size_of::<RawLigandChemistryDesc>(),
+    ) else {
+        return None;
+    };
+    let Some(bitmap_offsets) =
+        next_aligned64_extent(chemistry_descs.1, num_cof_p1, core::mem::size_of::<u32>())
+    else {
+        return None;
+    };
+    let Some(contact_chain_ids) =
+        next_aligned64_extent(bitmap_offsets.1, num_chains, core::mem::size_of::<u32>())
+    else {
+        return None;
+    };
+    let Some(chain_cofactor_offsets) = next_aligned64_extent(
+        contact_chain_ids.1,
+        num_chains_p1,
+        core::mem::size_of::<u32>(),
+    ) else {
+        return None;
+    };
+    let Some(ligand_pos_offsets) = next_aligned64_extent(
+        chain_cofactor_offsets.1,
+        total_ligs_p1,
+        core::mem::size_of::<u32>(),
+    ) else {
+        return None;
+    };
+    let Some(chain_cofactor_ids) = next_aligned64_extent(
+        ligand_pos_offsets.1,
+        total_ligs,
+        core::mem::size_of::<u16>(),
+    ) else {
+        return None;
+    };
+    let Some(ligand_contact_positions) =
+        next_aligned64_extent(chain_cofactor_ids.1, total_pos, core::mem::size_of::<u16>())
+    else {
+        return None;
+    };
+    let Some(bitmap_arena) = next_aligned64_extent(ligand_contact_positions.1, bm_len, 1) else {
+        return None;
+    };
+    let Some(padded_byte_len) = align_up_64_checked(bitmap_arena.1) else {
+        return None;
+    };
+    Some(CofactorSubArenaLayout {
+        codes,
+        chemistry_descs,
+        bitmap_offsets,
+        contact_chain_ids,
+        chain_cofactor_offsets,
+        ligand_pos_offsets,
+        chain_cofactor_ids,
+        ligand_contact_positions,
+        bitmap_arena,
+        padded_byte_len,
+    })
+}
 
 /// 32-byte header at `gap_arena_offset` inside `.p3d` Section 4 (`ChainMetadataArena`, `INV-PDB-DBREF-SPAN-START-AND-GAP-DOMAIN-4`).
 ///

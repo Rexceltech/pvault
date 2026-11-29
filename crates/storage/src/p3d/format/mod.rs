@@ -19,7 +19,6 @@ use pvault_3d::metrics::FoldSimilarityClass;
 use pvault_3d::nerf::AnchoredTorsionFrame;
 use pvault_3d::pdb_ingest::{quantize_chain_quality, recompute_quality_scalars_from_slice};
 use pvault_codec::tables::FrozenStaticCdfTables;
-pub use pvault_core::types::RawP3dColumnStats;
 use pvault_core::types::{
     Canonical, CanonicalPos1, CanonicalSpan0, CanonicalSpan1, CofactorCode, ConformationStateRole,
     ConstructSpan1, ExperimentalResolution, LicenseKind, ModelAtomSpan1, P3dChainId,
@@ -27,6 +26,10 @@ use pvault_core::types::{
     Residue, SeqHash64, SequenceTermini, SidecarHeader, State3Di, StructureSource, TaxId,
     UNANNOTATED_PLDDT_SENTINEL, canonicalize_polymer_gap_runs,
     dequantize_experimental_bfactor_half, elect_primary_ref_accession_flags, polymer_sep_slice,
+};
+pub use pvault_core::types::{
+    ChainLigandEntriesIter, LigandContactEntry, P3dLigandContactInput, RawLigandChemistryDesc,
+    RawP3dColumnStats,
 };
 use serde::{Deserialize, Serialize};
 
@@ -568,6 +571,9 @@ pub struct ResolvedP3dChain {
     pub ensemble: StoredEnsemble3D,
     pub bound_cofactors: Vec<CofactorCode>,
     pub cofactor_contact_positions: Vec<u16>,
+    /// Per-ligand contact & heavy-atom donor chemistry entries loaded from Section 4 `PV3DCOF2`
+    /// (empty on apo chains).
+    pub ligand_contacts: Vec<P3dLigandContactInput>,
     /// Optional piecewise-affine `PV3DREF1` canonical reference segments for chimeric chains
     /// (empty for the ~99.5% of single-monotonic-reference chains).
     pub ref_segments: Vec<RawRefSeqSegment>,
@@ -688,6 +694,15 @@ impl ResolvedP3dChain {
             .filter(|&pos| pos >= start_u16 && pos < end_u16)
             .map(|pos| pos - start_u16)
             .collect();
+        for lig in &mut self.ligand_contacts {
+            lig.contact_positions = lig
+                .contact_positions
+                .iter()
+                .copied()
+                .filter(|&pos| pos >= start_u16 && pos < end_u16)
+                .map(|pos| pos - start_u16)
+                .collect();
+        }
         self.ensemble.state0 = sliced_state0;
         self.recompute_sliced_quality();
         self.ensemble.variant_deltas.clear();

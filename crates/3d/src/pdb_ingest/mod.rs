@@ -46,8 +46,11 @@ pub use quality::{
 use crate::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms, PolymerGapRun};
 use crate::state3di::extract_3di_sequence_with_gaps;
 use pvault_core::types::{
-    CofactorCode, ExperimentalResolution, RawRefSeqSegment, Residue, State3Di, StructureSource,
-    TaxId, decode_modality_scalar_quality,
+    CofactorCode, ExperimentalResolution, P3dLigandContactInput, RawRefSeqSegment, Residue,
+    State3Di, StructureSource, TaxId, decode_modality_scalar_quality,
+};
+pub use pvault_core::types::{
+    LigandContactEntry, P3dLigandContactInput as ParsedLigandContact, RawLigandChemistryDesc,
 };
 
 /// Hard upper bound (`4 MiB`) on raw inline `.pdb` / `.cif` coordinate text accepted by
@@ -237,6 +240,9 @@ pub struct ParsedStructureChain {
     pub bound_cofactors: Vec<CofactorCode>,
     /// Sorted, deduplicated 0-based `MODEL 1` residue indices within `<= 4.5 Å` of any bound cofactor.
     pub cofactor_contact_positions: Vec<u16>,
+    /// Per-ligand contact & heavy-atom donor chemistry entries (`PV3DCOF2`, sorted strictly
+    /// ascending by `CofactorCode`, 0-based `ModelAtomIdx0` contact positions).
+    pub ligand_contacts: Vec<P3dLigandContactInput>,
     /// Canonical full polymer residue count from `_entity_poly.pdbx_seq_one_letter_code_can` / `SEQRES` (`0` when absent).
     pub full_chain_len: u32,
     /// Verified crystallized construct `SEQRES` full length paired atomically with `seqres_n_lead`

@@ -920,3 +920,162 @@ fn test_p3d_v5_ref_segments_roundtrip_slice_clipping_and_origin_rebase() {
     assert!(loaded.ref_segments.is_empty());
     assert_eq!(loaded.span.start().get(), 100);
 }
+
+fn build_pv3dcof2_test_holo_vault(dir: &std::path::Path) -> std::path::PathBuf {
+    use pvault_core::types::{
+        CofactorCode, LIGAND_FLAG_COORD_VALENCE_VERIFIED, LIGAND_FLAG_COVALENT_LINK,
+        LIGAND_FLAG_INTERCHAIN_BRIDGE, P3dLigandContactInput, RawLigandChemistryDesc,
+    };
+    let holo_path = dir.join("holo_cof2.p3d");
+    let mut writer = StructureVaultWriter::new().with_spool_dir(dir);
+    let zn = CofactorCode::from_ascii_trimmed("ZN").expect("ZN");
+    let b22 = CofactorCode::from_ascii_trimmed("B22").expect("B22");
+    let hec = CofactorCode::from_ascii_trimmed("HEC").expect("HEC");
+    let zn_chem = RawLigandChemistryDesc {
+        donor_atom_count: 3,
+        cys_donors: 0,
+        his_asp_glu_donors: 3,
+        min_dist_tenth_a: 21,
+        flags: LIGAND_FLAG_COORD_VALENCE_VERIFIED,
+        reserved: 0,
+    };
+    let b22_chem = RawLigandChemistryDesc {
+        donor_atom_count: 4,
+        cys_donors: 0,
+        his_asp_glu_donors: 1,
+        min_dist_tenth_a: 18,
+        flags: LIGAND_FLAG_COVALENT_LINK | LIGAND_FLAG_INTERCHAIN_BRIDGE,
+        reserved: 0,
+    };
+    let rich_seq: Vec<Residue> = (0..30).map(|i| Residue::ALL[(i * 3 + 1) % 20]).collect();
+    writer
+        .add_chain_with_ligand_contacts(
+            make_ideal_test_chain("1CAH_A", Some("P00918"), 0, rich_seq, 1.5),
+            vec![
+                P3dLigandContactInput {
+                    code: zn,
+                    chemistry: zn_chem,
+                    contact_positions: vec![4, 8, 12],
+                },
+                P3dLigandContactInput {
+                    code: b22,
+                    chemistry: b22_chem,
+                    contact_positions: vec![12, 20, 24],
+                },
+            ],
+        )
+        .expect("add rich chain");
+
+    let legacy_seq: Vec<Residue> = (0..20).map(|i| Residue::ALL[(i * 5 + 2) % 20]).collect();
+    let mut legacy_chain = make_ideal_test_chain("1CYC_A", None, 0, legacy_seq, 1.8);
+    legacy_chain.bound_cofactors = vec![hec];
+    legacy_chain.cofactor_contact_positions = vec![3, 7];
+    writer.add_chain(legacy_chain).expect("add legacy chain");
+    writer.finish(&holo_path).expect("finish holo");
+    holo_path
+}
+
+#[test]
+fn test_pv3dcof2_storage_roundtrip_slice_and_apo_omission() {
+    use pvault_core::types::{
+        CofactorCode, LIGAND_FLAG_COORD_VALENCE_VERIFIED, LIGAND_FLAG_COVALENT_LINK,
+        LIGAND_FLAG_INTERCHAIN_BRIDGE, RawLigandChemistryDesc,
+    };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // 1. Apo vault must omit PV3DCOF2 sub-arena completely (0 B overhead).
+    let apo_path = dir.path().join("apo.p3d");
+    let mut apo_writer = StructureVaultWriter::new().with_spool_dir(dir.path());
+    let apo_seq: Vec<Residue> = (0..24).map(|i| Residue::ALL[i % 20]).collect();
+    apo_writer
+        .add_chain(make_ideal_test_chain("AF-APO1", None, 0, apo_seq, 0.0))
+        .expect("add apo");
+    apo_writer.finish(&apo_path).expect("finish apo");
+    let apo_reader = StructureVaultReader::open_path(&apo_path).expect("open apo");
+    assert!(!apo_reader.index_view().soa_3d().has_cofactor_sub_arena());
+    assert!(
+        apo_reader
+            .chain_ligand_entries(P3dChainId::new(0).expect("id"))
+            .is_empty()
+    );
+
+    // 2. Holo vault combining rich PV3DCOF2 entries + legacy P3dChainInput fallback.
+    let holo_path = build_pv3dcof2_test_holo_vault(dir.path());
+    let reader = StructureVaultReader::open_path(&holo_path).expect("open holo");
+    assert!(reader.index_view().soa_3d().has_cofactor_sub_arena());
+
+    let zn = CofactorCode::from_ascii_trimmed("ZN").expect("ZN");
+    let b22 = CofactorCode::from_ascii_trimmed("B22").expect("B22");
+    let hec = CofactorCode::from_ascii_trimmed("HEC").expect("HEC");
+    let cah_cid = reader
+        .resolve_primary_chain_id_for_selector("1CAH_A")
+        .expect("1CAH_A present");
+    let entries = reader.chain_ligand_entries(cah_cid);
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].code, b22);
+    assert_eq!(
+        entries[0].chemistry.flags,
+        LIGAND_FLAG_COVALENT_LINK | LIGAND_FLAG_INTERCHAIN_BRIDGE
+    );
+    assert_eq!(entries[0].contact_positions, &[12, 20, 24]);
+    assert_eq!(entries[1].code, zn);
+    assert_eq!(
+        entries[1].chemistry.flags,
+        LIGAND_FLAG_COORD_VALENCE_VERIFIED
+    );
+    assert_eq!(entries[1].contact_positions, &[4, 8, 12]);
+    assert_eq!(reader.chain_cofactors(cah_cid), vec![b22, zn]);
+    assert_eq!(reader.chain_ligand_entries_iter(cah_cid).len(), 2);
+
+    let mut loaded = reader.load_chain(cah_cid).expect("load 1CAH_A");
+    assert_eq!(loaded.cofactor_contact_positions, vec![4, 8, 12, 20, 24]);
+    assert!(loaded.slice_to_range(6..22));
+    assert_eq!(loaded.cofactor_contact_positions, vec![2, 6, 14]);
+    assert_eq!(loaded.ligand_contacts[0].contact_positions, vec![6, 14]);
+    assert_eq!(loaded.ligand_contacts[1].contact_positions, vec![2, 6]);
+
+    let cyc_cid = reader
+        .resolve_primary_chain_id_for_selector("1CYC_A")
+        .expect("1CYC_A present");
+    let cyc_entries = reader.chain_ligand_entries(cyc_cid);
+    assert_eq!(cyc_entries.len(), 1);
+    assert_eq!(cyc_entries[0].code, hec);
+    assert_eq!(cyc_entries[0].chemistry, RawLigandChemistryDesc::UNKNOWN);
+    assert_eq!(cyc_entries[0].contact_positions, &[3, 7]);
+}
+
+#[test]
+fn test_pv3dcof2_legacy_v1_fail_closed_actionable_error() {
+    use pvault_core::types::{PV3D_COFACTOR_LEGACY_V1_MAGIC, PV3D_COFACTOR_MAGIC};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let holo_path = build_pv3dcof2_test_holo_vault(dir.path());
+    let mut raw_bytes = std::fs::read(&holo_path).expect("read holo.p3d");
+    let magic_pos = raw_bytes
+        .windows(8)
+        .position(|w| w == PV3D_COFACTOR_MAGIC)
+        .expect("PV3DCOF2 magic must exist in holo.p3d");
+    raw_bytes[magic_pos..magic_pos + 8].copy_from_slice(&PV3D_COFACTOR_LEGACY_V1_MAGIC);
+    let legacy_path = dir.path().join("legacy_v1.p3d");
+    std::fs::write(&legacy_path, &raw_bytes).expect("write legacy_v1.p3d");
+    std::fs::copy(
+        crate::format::p3d_p1d_companion_path(&holo_path),
+        crate::format::p3d_p1d_companion_path(&legacy_path),
+    )
+    .expect("copy p1d");
+    std::fs::copy(
+        crate::format::p3d_pack_companion_path(&holo_path),
+        crate::format::p3d_pack_companion_path(&legacy_path),
+    )
+    .expect("copy pack");
+
+    let Err(err) = StructureVaultReader::open_path(&legacy_path) else {
+        panic!("legacy PV3DCOF1 vault must fail closed on open");
+    };
+    let msg = err.to_string();
+    assert!(
+        msg.contains("PV3DCOF1") && msg.contains("PV3DCOF2") && msg.contains("--raw-p3d"),
+        "Expected actionable PV3DCOF2 / --raw-p3d error, got: {msg}"
+    );
+}

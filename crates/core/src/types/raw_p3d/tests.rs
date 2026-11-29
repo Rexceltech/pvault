@@ -2,48 +2,59 @@
 
 use super::*;
 
-#[test]
-fn test_soa_structure3d_and_cofactor_validated_view_parity() {
-    let num_chains = 4usize;
-    let cof_hdr = RawCofactorSubArenaHeader {
+struct TestCof2Fixture<'a> {
+    codes: &'a [CofactorCode],
+    descs: &'a [RawLigandChemistryDesc],
+    bitmap_offsets: &'a [u32],
+    contact_chain_ids: &'a [u32],
+    chain_cofactor_offsets: &'a [u32],
+    ligand_pos_offsets: &'a [u32],
+    chain_cofactor_ids: &'a [u16],
+    ligand_contact_positions: &'a [u16],
+    bitmap_arena: &'a [u8],
+}
+
+fn encode_test_pv3dcof2(fx: &TestCof2Fixture<'_>) -> Vec<RawSoaStructure3dHeader> {
+    let mut hdr = RawCofactorSubArenaHeader {
         magic: PV3D_COFACTOR_MAGIC,
-        num_cofactors: 2,
-        num_contact_chains: 2,
-        total_chain_cofactors: 2,
-        total_contact_positions: 2,
-        bitmap_arena_byte_len: 0,
-        reserved: 0,
+        num_cofactors: u32::try_from(fx.codes.len()).expect("fits"),
+        num_contact_chains: u32::try_from(fx.contact_chain_ids.len()).expect("fits"),
+        total_chain_cofactors: u32::try_from(fx.chain_cofactor_ids.len()).expect("fits"),
+        total_contact_positions: u32::try_from(fx.ligand_contact_positions.len()).expect("fits"),
+        bitmap_arena_byte_len: u32::try_from(fx.bitmap_arena.len()).expect("fits"),
+        flags: 0,
+        padded_byte_len: 0,
+        reserved: [0; 3],
     };
-    let mut cofactor_raw = Vec::new();
-    cofactor_raw.extend_from_slice(bytemuck::bytes_of(&cof_hdr));
-    let codes = [
-        CofactorCode::from_ascii_trimmed("HEM").expect("HEM"),
-        CofactorCode::from_ascii_trimmed("ZN").expect("ZN"),
-    ];
-    cofactor_raw.extend_from_slice(bytemuck::cast_slice(&codes));
-    cofactor_raw.extend_from_slice(bytemuck::cast_slice(&[0u32, 0, 0])); // cofactor_bitmap_offsets
-    cofactor_raw.extend_from_slice(bytemuck::cast_slice(&[0u32, 2])); // contact_chain_ids
-    cofactor_raw.extend_from_slice(bytemuck::cast_slice(&[0u32, 1, 2])); // chain_cofactor_offsets
-    cofactor_raw.extend_from_slice(bytemuck::cast_slice(&[0u32, 1, 2])); // chain_pos_offsets
-    cofactor_raw.extend_from_slice(bytemuck::cast_slice(&[1u16, 0])); // chain_cofactor_ids
-    cofactor_raw.extend_from_slice(bytemuck::cast_slice(&[10u16, 42])); // chain_contact_positions
-    let aligned_cof_len = (cofactor_raw.len() + 63) & !63;
-    let mut cof_aligned: Vec<RawSoaStructure3dHeader> =
-        vec![bytemuck::Zeroable::zeroed(); aligned_cof_len / 64];
-    let cofactor_bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut cof_aligned);
-    cofactor_bytes[..cofactor_raw.len()].copy_from_slice(&cofactor_raw);
+    let layout = expected_cofactor_sub_arena_layout(&hdr).expect("layout");
+    hdr.padded_byte_len = layout.padded_byte_len as u64;
+    let mut aligned: Vec<RawSoaStructure3dHeader> =
+        vec![bytemuck::Zeroable::zeroed(); layout.padded_byte_len / 64];
+    let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut aligned);
+    bytes[..64].copy_from_slice(bytemuck::bytes_of(&hdr));
+    bytes[layout.codes.0..layout.codes.1].copy_from_slice(bytemuck::cast_slice(fx.codes));
+    bytes[layout.chemistry_descs.0..layout.chemistry_descs.1]
+        .copy_from_slice(bytemuck::cast_slice(fx.descs));
+    bytes[layout.bitmap_offsets.0..layout.bitmap_offsets.1]
+        .copy_from_slice(bytemuck::cast_slice(fx.bitmap_offsets));
+    bytes[layout.contact_chain_ids.0..layout.contact_chain_ids.1]
+        .copy_from_slice(bytemuck::cast_slice(fx.contact_chain_ids));
+    bytes[layout.chain_cofactor_offsets.0..layout.chain_cofactor_offsets.1]
+        .copy_from_slice(bytemuck::cast_slice(fx.chain_cofactor_offsets));
+    bytes[layout.ligand_pos_offsets.0..layout.ligand_pos_offsets.1]
+        .copy_from_slice(bytemuck::cast_slice(fx.ligand_pos_offsets));
+    bytes[layout.chain_cofactor_ids.0..layout.chain_cofactor_ids.1]
+        .copy_from_slice(bytemuck::cast_slice(fx.chain_cofactor_ids));
+    bytes[layout.ligand_contact_positions.0..layout.ligand_contact_positions.1]
+        .copy_from_slice(bytemuck::cast_slice(fx.ligand_contact_positions));
+    bytes[layout.bitmap_arena.0..layout.bitmap_arena.1].copy_from_slice(fx.bitmap_arena);
+    aligned
+}
 
-    let full_cof = CofactorSubArenaView::from_sub_slice(cofactor_bytes, num_chains)
-        .expect("valid cofactor sub-arena");
-    let fast_cof = CofactorSubArenaView::from_validated_sub_slice(cofactor_bytes, num_chains)
-        .expect("valid fast cofactor sub-arena");
-    assert_eq!(full_cof.cofactor_codes, fast_cof.cofactor_codes);
-    assert_eq!(full_cof.contact_chain_ids, fast_cof.contact_chain_ids);
-    assert!(
-        CofactorSubArenaView::from_validated_sub_slice(cofactor_bytes, 2).is_none(),
-        "Out-of-range contact_chain_id >= expected_num_chains must be rejected"
-    );
-
+fn build_test_soa_buf_with_cofactor(
+    num_chains: usize,
+    cofactor_bytes: &[u8],
+) -> (Vec<RawSoaStructure3dHeader>, usize, usize) {
     let col_stride = aligned_p3d_u8_col_byte_len(num_chains);
     let hdr_len = core::mem::size_of::<RawSoaStructure3dHeader>();
     let u16_stride = aligned_p3d_u16_col_byte_len(num_chains);
@@ -73,6 +84,75 @@ fn test_soa_structure3d_and_cofactor_validated_view_parity() {
     };
     buf[..hdr_len].copy_from_slice(bytemuck::bytes_of(&hdr));
     buf[cof_off..cof_off + cofactor_bytes.len()].copy_from_slice(cofactor_bytes);
+    (buf_aligned, total_len, cof_off)
+}
+
+#[test]
+fn test_soa_structure3d_and_cofactor_validated_view_parity() {
+    let num_chains = 4usize;
+    let codes = [
+        CofactorCode::from_ascii_trimmed("HEM").expect("HEM"),
+        CofactorCode::from_ascii_trimmed("ZN").expect("ZN"),
+    ];
+    let zn_desc = RawLigandChemistryDesc {
+        donor_atom_count: 3,
+        cys_donors: 0,
+        his_asp_glu_donors: 3,
+        min_dist_tenth_a: 21,
+        flags: LIGAND_FLAG_COORD_VALENCE_VERIFIED,
+        reserved: 0,
+    };
+    let hem_desc = RawLigandChemistryDesc {
+        donor_atom_count: 4,
+        cys_donors: 1,
+        his_asp_glu_donors: 1,
+        min_dist_tenth_a: 18,
+        flags: LIGAND_FLAG_COVALENT_LINK,
+        reserved: 0,
+    };
+    let cof_aligned = encode_test_pv3dcof2(&TestCof2Fixture {
+        codes: &codes,
+        descs: &[zn_desc, hem_desc],
+        bitmap_offsets: &[0, 0, 0],
+        contact_chain_ids: &[0, 2],
+        chain_cofactor_offsets: &[0, 1, 2],
+        ligand_pos_offsets: &[0, 1, 2],
+        chain_cofactor_ids: &[1, 0],
+        ligand_contact_positions: &[10, 42],
+        bitmap_arena: &[],
+    });
+    let cofactor_bytes: &[u8] = bytemuck::cast_slice(&cof_aligned);
+
+    let full_cof = CofactorSubArenaView::from_sub_slice(cofactor_bytes, num_chains)
+        .expect("valid cofactor sub-arena");
+    let fast_cof = CofactorSubArenaView::from_validated_sub_slice(cofactor_bytes, num_chains)
+        .expect("valid fast cofactor sub-arena");
+    assert_eq!(full_cof.cofactor_codes, fast_cof.cofactor_codes);
+    assert_eq!(full_cof.contact_chain_ids, fast_cof.contact_chain_ids);
+    assert_eq!(
+        full_cof.chain_ligand_entries(0),
+        vec![LigandContactEntry {
+            code: codes[1],
+            chemistry: zn_desc,
+            contact_positions: &[10],
+        }]
+    );
+    assert_eq!(
+        fast_cof.chain_ligand_entries(2),
+        vec![LigandContactEntry {
+            code: codes[0],
+            chemistry: hem_desc,
+            contact_positions: &[42],
+        }]
+    );
+    assert!(
+        CofactorSubArenaView::from_validated_sub_slice(cofactor_bytes, 2).is_none(),
+        "Out-of-range contact_chain_id >= expected_num_chains must be rejected"
+    );
+
+    let (mut buf_aligned, total_len, cof_off) =
+        build_test_soa_buf_with_cofactor(num_chains, cofactor_bytes);
+    let buf: &mut [u8] = &mut bytemuck::cast_slice_mut(&mut buf_aligned)[..total_len];
 
     let v_full = SoaStructure3dView::from_bytes(buf, num_chains).expect("from_bytes");
     let v_fast =
@@ -82,11 +162,186 @@ fn test_soa_structure3d_and_cofactor_validated_view_parity() {
         v_full.cofactors.contact_chain_ids,
         v_fast.cofactors.contact_chain_ids
     );
+    assert!(!SoaStructure3dView::detect_legacy_cofactor_v1_magic(buf));
     assert_eq!(
         v_full.summarize_licenses(),
         vec![(LicenseKind::Cc0PublicDomain, 4)],
         "Unannotated license column bytes (0) must fall back to source default (WwPdb -> CC0-1.0)"
     );
+
+    // Patching magic to legacy PV3DCOF1 must fail closed and trigger explicit v1 detection.
+    buf[cof_off..cof_off + 8].copy_from_slice(&PV3D_COFACTOR_LEGACY_V1_MAGIC);
+    assert!(SoaStructure3dView::detect_legacy_cofactor_v1_magic(buf));
+    assert!(SoaStructure3dView::from_bytes(buf, num_chains).is_none());
+    assert!(SoaStructure3dView::from_validated_bytes(buf, num_chains).is_none());
+}
+
+#[test]
+fn test_pv3dcof2_odd_count_64b_alignment_matrix() {
+    let counts = [1usize, 2, 3, 5, 7];
+    for &num_cof in &counts {
+        let codes: Vec<CofactorCode> = (0..num_cof)
+            .map(|i| CofactorCode::from_ascii_trimmed(&format!("L{i:02}")).expect("code"))
+            .collect();
+        let bitmap_offsets = vec![0u32; num_cof + 1];
+        for &num_contact_chains in &counts {
+            let contact_chain_ids: Vec<u32> = (0..num_contact_chains)
+                .map(|c| u32::try_from(c * 2).expect("fits"))
+                .collect();
+            for &ligs_per_chain in &[1usize, 2, 3] {
+                let eff_ligs = ligs_per_chain.min(num_cof);
+                let total_ligs = num_contact_chains * eff_ligs;
+                let mut chain_cofactor_offsets = Vec::with_capacity(num_contact_chains + 1);
+                let mut chain_cofactor_ids = Vec::with_capacity(total_ligs);
+                let mut descs = Vec::with_capacity(total_ligs);
+                let mut ligand_pos_offsets = Vec::with_capacity(total_ligs + 1);
+                let mut ligand_contact_positions = Vec::new();
+                chain_cofactor_offsets.push(0);
+                ligand_pos_offsets.push(0);
+
+                for c in 0..num_contact_chains {
+                    for l in 0..eff_ligs {
+                        chain_cofactor_ids.push(u16::try_from(l).expect("fits"));
+                        descs.push(RawLigandChemistryDesc {
+                            donor_atom_count: u8::try_from((c + l) % 5).expect("fits"),
+                            cys_donors: 1,
+                            his_asp_glu_donors: 1,
+                            min_dist_tenth_a: 23,
+                            flags: LIGAND_FLAG_HAS_BACKBONE_DONOR,
+                            reserved: 0,
+                        });
+                        let n_pos = (c + l) % 4; // covers 0, 1, 2, 3 positions
+                        for p in 0..n_pos {
+                            ligand_contact_positions.push(u16::try_from(p * 3 + l).expect("fits"));
+                        }
+                        ligand_pos_offsets
+                            .push(u32::try_from(ligand_contact_positions.len()).expect("fits"));
+                    }
+                    chain_cofactor_offsets
+                        .push(u32::try_from(chain_cofactor_ids.len()).expect("fits"));
+                }
+
+                let aligned = encode_test_pv3dcof2(&TestCof2Fixture {
+                    codes: &codes,
+                    descs: &descs,
+                    bitmap_offsets: &bitmap_offsets,
+                    contact_chain_ids: &contact_chain_ids,
+                    chain_cofactor_offsets: &chain_cofactor_offsets,
+                    ligand_pos_offsets: &ligand_pos_offsets,
+                    chain_cofactor_ids: &chain_cofactor_ids,
+                    ligand_contact_positions: &ligand_contact_positions,
+                    bitmap_arena: &[0xAAu8; 5],
+                });
+                // Fix bitmap_offsets tail to match 5-byte dummy arena
+                let mut aligned_mut = aligned;
+                let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut aligned_mut);
+                let hdr: RawCofactorSubArenaHeader = *bytemuck::from_bytes(&bytes[..64]);
+                let layout = expected_cofactor_sub_arena_layout(&hdr).expect("layout");
+                let bm_offs: &mut [u32] = bytemuck::cast_slice_mut(
+                    &mut bytes[layout.bitmap_offsets.0..layout.bitmap_offsets.1],
+                );
+                *bm_offs.last_mut().expect("last") = 5;
+
+                let expected_chains = num_contact_chains * 2 + 1;
+                let full = CofactorSubArenaView::from_sub_slice(bytes, expected_chains)
+                    .expect("full odd-count PV3DCOF2 must validate");
+                let fast = CofactorSubArenaView::from_validated_sub_slice(bytes, expected_chains)
+                    .expect("fast odd-count PV3DCOF2 must validate");
+                assert_eq!(full.cofactor_codes.len(), num_cof);
+                assert_eq!(fast.contact_chain_ids.len(), num_contact_chains);
+                for (ci, &cid) in contact_chain_ids.iter().enumerate() {
+                    let entries = full.chain_ligand_entries(cid as usize);
+                    assert_eq!(entries.len(), eff_ligs);
+                    assert_eq!(entries, fast.chain_ligand_entries(cid as usize));
+                    assert_eq!(entries[0].code, codes[0]);
+                    assert_eq!(
+                        entries[0].chemistry.donor_atom_count,
+                        u8::try_from(ci % 5).expect("fits")
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn test_pv3dcof2_corruption_and_legacy_v1_rejection() {
+    let codes = [
+        CofactorCode::from_ascii_trimmed("ATP").expect("ATP"),
+        CofactorCode::from_ascii_trimmed("ZN").expect("ZN"),
+    ];
+    let base = encode_test_pv3dcof2(&TestCof2Fixture {
+        codes: &codes,
+        descs: &[
+            RawLigandChemistryDesc::UNKNOWN,
+            RawLigandChemistryDesc::UNKNOWN,
+        ],
+        bitmap_offsets: &[0, 0, 0],
+        contact_chain_ids: &[0],
+        chain_cofactor_offsets: &[0, 2],
+        ligand_pos_offsets: &[0, 2, 4],
+        chain_cofactor_ids: &[0, 1],
+        ligand_contact_positions: &[3, 7, 1, 7],
+        bitmap_arena: &[],
+    });
+    let base_bytes: &[u8] = bytemuck::cast_slice(&base);
+    let view = CofactorSubArenaView::from_sub_slice(base_bytes, 4).expect("valid base");
+    assert_eq!(view.chain_cofactor_contact_positions(0), &[3, 7, 1, 7]);
+    assert_eq!(
+        view.chain_cofactor_contact_positions_union(0),
+        vec![1, 3, 7],
+        "chain union must sort and deduplicate shared residues across ligands"
+    );
+
+    // 1. Legacy PV3DCOF1 magic rejected
+    let mut bad_magic = base.clone();
+    bytemuck::cast_slice_mut::<_, u8>(&mut bad_magic)[..8]
+        .copy_from_slice(&PV3D_COFACTOR_LEGACY_V1_MAGIC);
+    assert!(CofactorSubArenaView::from_sub_slice(bytemuck::cast_slice(&bad_magic), 4).is_none());
+
+    // 2. Non-zero inter-array padding rejected
+    let mut bad_pad = base.clone();
+    let hdr: RawCofactorSubArenaHeader =
+        *bytemuck::from_bytes(&bytemuck::cast_slice::<_, u8>(&bad_pad)[..64]);
+    let layout = expected_cofactor_sub_arena_layout(&hdr).expect("layout");
+    bytemuck::cast_slice_mut::<_, u8>(&mut bad_pad)[layout.codes.1] = 1;
+    assert!(CofactorSubArenaView::from_sub_slice(bytemuck::cast_slice(&bad_pad), 4).is_none());
+
+    // 3. Unknown flags bit in RawLigandChemistryDesc rejected
+    let mut bad_flags = base.clone();
+    let descs_mut: &mut [RawLigandChemistryDesc] = bytemuck::cast_slice_mut(
+        &mut bytemuck::cast_slice_mut::<_, u8>(&mut bad_flags)
+            [layout.chemistry_descs.0..layout.chemistry_descs.1],
+    );
+    descs_mut[0].flags = 1 << 12;
+    assert!(CofactorSubArenaView::from_sub_slice(bytemuck::cast_slice(&bad_flags), 4).is_none());
+
+    // 4. Non-zero reserved in RawLigandChemistryDesc rejected
+    let mut bad_res = base.clone();
+    let descs_mut: &mut [RawLigandChemistryDesc] = bytemuck::cast_slice_mut(
+        &mut bytemuck::cast_slice_mut::<_, u8>(&mut bad_res)
+            [layout.chemistry_descs.0..layout.chemistry_descs.1],
+    );
+    descs_mut[1].reserved = 1;
+    assert!(CofactorSubArenaView::from_sub_slice(bytemuck::cast_slice(&bad_res), 4).is_none());
+
+    // 5. Duplicate per-chain chain_cofactor_ids rejected
+    let mut dup_lig = base.clone();
+    let ids_mut: &mut [u16] = bytemuck::cast_slice_mut(
+        &mut bytemuck::cast_slice_mut::<_, u8>(&mut dup_lig)
+            [layout.chain_cofactor_ids.0..layout.chain_cofactor_ids.1],
+    );
+    ids_mut[1] = 0;
+    assert!(CofactorSubArenaView::from_sub_slice(bytemuck::cast_slice(&dup_lig), 4).is_none());
+
+    // 6. Unsorted per-ligand contact positions rejected
+    let mut bad_pos = base;
+    let pos_mut: &mut [u16] = bytemuck::cast_slice_mut(
+        &mut bytemuck::cast_slice_mut::<_, u8>(&mut bad_pos)
+            [layout.ligand_contact_positions.0..layout.ligand_contact_positions.1],
+    );
+    pos_mut[0] = 9;
+    assert!(CofactorSubArenaView::from_sub_slice(bytemuck::cast_slice(&bad_pos), 4).is_none());
 }
 
 fn build_modality_test_soa_fixture() -> (Vec<RawSoaStructure3dHeader>, usize, usize) {
