@@ -1332,7 +1332,7 @@ mod tests {
             &target,
             pssm_opts,
             ref_pssm_aln.score,
-            Some(&comp_bias),
+            Some(pssm.local_comp_bias()),
             &mut scratch,
         )
         .expect("pssm at exact score floor should pass");
@@ -1344,7 +1344,7 @@ mod tests {
                 &target,
                 pssm_opts,
                 ref_pssm_aln.score + 1,
-                Some(&comp_bias),
+                Some(pssm.local_comp_bias()),
                 &mut scratch,
             )
             .is_none()

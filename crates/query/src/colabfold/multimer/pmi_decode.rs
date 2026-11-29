@@ -11,9 +11,7 @@ use super::pairing::{
 use super::{MAX_ANCHOR_COLS_PER_CHAIN, MIN_PMI_SEED_ROWS, write_u32_decimal_into};
 use crate::reader::{CentroidProfile, MsaHeaderFormat, TransitiveQueryContext, VaultReader};
 use bytes::Bytes;
-use pvault_core::search::{
-    QueryPssmProfile, align_query_to_centroid, compute_local_composition_bias,
-};
+use pvault_core::search::{QueryPssmProfile, align_query_to_centroid};
 use pvault_core::types::{
     ClusterId, EmittedRowSpan, Percentage, RawClusterMeta, Residue, SequenceDelta, TaxId,
 };
@@ -91,7 +89,6 @@ struct RowProjectionContext<'a, S: VaultStorage> {
     view: &'a pvault_storage::format::PinnedIndexView<'a>,
     chains: &'a [ChainQuery<'a>],
     chain_pssms: &'a [Option<&'a QueryPssmProfile>],
-    chain_comp_biases: &'a [Vec<i8>],
     cluster_cache: &'a CachedClusterMap,
     header_format: MsaHeaderFormat,
 }
@@ -160,16 +157,11 @@ fn project_candidate_tuple_row_into<S: VaultStorage>(
         {
             let trans_profile =
                 compute_projected_indel_profile(q_res.len(), &slab.buf[chain_seq_start..]);
-            let comp_bias = proj_ctx
-                .chain_comp_biases
-                .get(chain_idx)
-                .map_or(&[][..], Vec::as_slice);
             let _ = realign_projected_member_if_beneficial(
                 &DirectPssmRealignSpec {
                     reader: proj_ctx.reader,
                     tctx: &tctx,
                     pssm,
-                    query_comp_bias: comp_bias,
                     domain_span_0based: None,
                     seq_id: cand.seq_id,
                     seq_len: seq_len_aa,
@@ -273,20 +265,11 @@ pub(super) fn decode_winning_paired_rows<S: VaultStorage>(
     let view = reader.index_view();
     let cluster_cache =
         build_paired_cluster_cache(reader, chains, spec.per_chain_tax_csr, winning, ambiguous)?;
-    let chain_comp_biases: Vec<Vec<i8>> = chains
-        .iter()
-        .map(|c| {
-            let mut bias = Vec::new();
-            compute_local_composition_bias(c.residues, &mut bias);
-            bias
-        })
-        .collect();
     let proj_ctx = RowProjectionContext {
         reader,
         view: &view,
         chains,
         chain_pssms: spec.chain_pssms,
-        chain_comp_biases: &chain_comp_biases,
         cluster_cache: &cluster_cache,
         header_format: spec.header_format,
     };

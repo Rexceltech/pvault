@@ -1784,7 +1784,7 @@ fn hhfilter_stage1_prune_identity(
     pool: &HhfilterMatchPool,
     max_seq_identity: u8,
     max_depth: usize,
-) -> (Vec<usize>, Vec<usize>) {
+) -> Vec<usize> {
     let pool_rows = pool.orig_indices.len();
     let stop_at_max_depth = max_depth >= HHFILTER_MAX_POOL_ROWS;
     if max_seq_identity >= 100 {
@@ -1793,11 +1793,10 @@ fn hhfilter_stage1_prune_identity(
         } else {
             pool_rows
         };
-        return ((0..keep).collect(), Vec::new());
+        return (0..keep).collect();
     }
 
     let mut nr_pool = Vec::with_capacity(pool_rows.min(max_depth));
-    let mut rejected = Vec::new();
     nr_pool.push(0);
 
     for pool_idx in 1..pool_rows {
@@ -1809,104 +1808,258 @@ fn hhfilter_stage1_prune_identity(
             pvault_core::simd::a3m_match_identity_pct(cand_cols, pool.row_cols(acc_idx))
                 > max_seq_identity
         });
-        if too_similar {
-            rejected.push(pool_idx);
-        } else {
+        if !too_similar {
             nr_pool.push(pool_idx);
         }
     }
-    (nr_pool, rejected)
+    nr_pool
 }
 
-fn hhfilter_stage2_farthest_point_diff(
-    pool: &HhfilterMatchPool,
-    nr_pool: &[usize],
-    max_depth: usize,
-) -> Vec<usize> {
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum HhfilterSelectionPhase {
+    CoverageDeficit,
+    FarthestPoint,
+}
+
+struct HhfilterStage2State<'a> {
+    pool: &'a HhfilterMatchPool,
+    tail: &'a [usize],
+    col_cov: Vec<u32>,
+    coverable_remaining: Vec<u32>,
+    max_sim_to_selected: Vec<u8>,
+    cov_hist: Vec<u32>,
+    active_deficit_cols: Vec<usize>,
+    cand_deficit_counts: Vec<u32>,
+    target_col_cov: u32,
+    min_domain_cols: usize,
+}
+
+impl<'a> HhfilterStage2State<'a> {
     const SELECTED_SENTINEL: u8 = u8::MAX;
-    let tail = &nr_pool[1..];
-    let q_cols = pool.row_cols(nr_pool[0]);
-    let mut max_sim_to_selected: Vec<u8> = tail
-        .iter()
-        .map(|&p_idx| pvault_core::simd::a3m_match_identity_pct(pool.row_cols(p_idx), q_cols))
-        .collect();
 
-    let mut selected = Vec::with_capacity(max_depth);
-    selected.push(nr_pool[0]);
+    fn new(pool: &'a HhfilterMatchPool, nr_pool: &'a [usize], max_depth: usize) -> Self {
+        let ref_cols_len = pool.ref_cols_len;
+        let tail = &nr_pool[1..];
+        let q_cols = pool.row_cols(nr_pool[0]);
 
-    for _ in 1..max_depth {
-        let mut best_pos: Option<usize> = None;
-        let mut best_key = (u8::MAX, std::cmp::Reverse(0u32), usize::MAX);
-        for (pos, &sim) in max_sim_to_selected.iter().enumerate() {
-            if sim == SELECTED_SENTINEL {
+        let mut col_cov = vec![0u32; ref_cols_len];
+        for (slot, &b) in col_cov.iter_mut().zip(q_cols.iter()) {
+            if b != b'-' {
+                *slot = 1;
+            }
+        }
+
+        let mut coverable_remaining = vec![0u32; ref_cols_len];
+        for &p_idx in tail {
+            for (rem, &b) in coverable_remaining
+                .iter_mut()
+                .zip(pool.row_cols(p_idx).iter())
+            {
+                if b != b'-' {
+                    *rem += 1;
+                }
+            }
+        }
+
+        let max_sim_to_selected: Vec<u8> = tail
+            .iter()
+            .map(|&p_idx| pvault_core::simd::a3m_match_identity_pct(pool.row_cols(p_idx), q_cols))
+            .collect();
+
+        let target_col_cov_usize = (max_depth / 2).max(2).min(max_depth);
+        let target_col_cov = u32::try_from(target_col_cov_usize).unwrap_or(u32::MAX);
+        let min_domain_cols = (ref_cols_len / 10).clamp(1, 15).min(ref_cols_len);
+
+        Self {
+            pool,
+            tail,
+            col_cov,
+            coverable_remaining,
+            max_sim_to_selected,
+            cov_hist: vec![0u32; target_col_cov_usize],
+            active_deficit_cols: Vec::with_capacity(ref_cols_len),
+            cand_deficit_counts: vec![0u32; tail.len()],
+            target_col_cov,
+            min_domain_cols,
+        }
+    }
+
+    fn resolve_selection_phase(&mut self) -> HhfilterSelectionPhase {
+        self.cov_hist.fill(0);
+        let mut total_under_target = 0usize;
+        for (&cov, &rem) in self.col_cov.iter().zip(self.coverable_remaining.iter()) {
+            if rem > 0 && cov < self.target_col_cov {
+                self.cov_hist[cov as usize] += 1;
+                total_under_target += 1;
+            }
+        }
+        if total_under_target < self.min_domain_cols {
+            return HhfilterSelectionPhase::FarthestPoint;
+        }
+
+        let mut cum = 0usize;
+        let mut level_tau = self.target_col_cov.saturating_sub(1);
+        for (tau, &cnt) in self.cov_hist.iter().enumerate() {
+            cum += cnt as usize;
+            if cum >= self.min_domain_cols {
+                level_tau = u32::try_from(tau).unwrap_or(level_tau);
+                break;
+            }
+        }
+
+        self.active_deficit_cols.clear();
+        for (col_idx, (&cov, &rem)) in self
+            .col_cov
+            .iter()
+            .zip(self.coverable_remaining.iter())
+            .enumerate()
+        {
+            if rem > 0 && cov <= level_tau {
+                self.active_deficit_cols.push(col_idx);
+            }
+        }
+        HhfilterSelectionPhase::CoverageDeficit
+    }
+
+    fn pick_coverage_deficit_candidate(&mut self) -> Option<usize> {
+        let mut max_cand_deficit = 0u32;
+        for (pos, &sim) in self.max_sim_to_selected.iter().enumerate() {
+            if sim == Self::SELECTED_SENTINEL {
+                self.cand_deficit_counts[pos] = 0;
                 continue;
             }
-            let p_idx = tail[pos];
+            let row = self.pool.row_cols(self.tail[pos]);
+            let mut covered = 0u32;
+            for &col_idx in &self.active_deficit_cols {
+                if row[col_idx] != b'-' {
+                    covered += 1;
+                }
+            }
+            self.cand_deficit_counts[pos] = covered;
+            if covered > max_cand_deficit {
+                max_cand_deficit = covered;
+            }
+        }
+
+        let min_domain_u32 = u32::try_from(self.min_domain_cols).unwrap_or(u32::MAX);
+        let elig_floor = max_cand_deficit
+            .div_ceil(2)
+            .max(min_domain_u32)
+            .min(max_cand_deficit);
+
+        let mut best_pos: Option<usize> = None;
+        let mut best_key = (
+            u8::MAX,
+            std::cmp::Reverse(0u32),
+            std::cmp::Reverse(0u32),
+            usize::MAX,
+        );
+        for (pos, (&sim, &deficit_cov)) in self
+            .max_sim_to_selected
+            .iter()
+            .zip(self.cand_deficit_counts.iter())
+            .enumerate()
+        {
+            if sim == Self::SELECTED_SENTINEL || deficit_cov < elig_floor {
+                continue;
+            }
+            let p_idx = self.tail[pos];
             let key = (
                 sim,
-                std::cmp::Reverse(pool.non_gap_counts[p_idx]),
-                pool.orig_indices[p_idx],
+                std::cmp::Reverse(deficit_cov),
+                std::cmp::Reverse(self.pool.non_gap_counts[p_idx]),
+                self.pool.orig_indices[p_idx],
             );
             if best_pos.is_none() || key < best_key {
                 best_key = key;
                 best_pos = Some(pos);
             }
         }
-        let Some(chosen_pos) = best_pos else {
-            break;
-        };
-        max_sim_to_selected[chosen_pos] = SELECTED_SENTINEL;
-        let chosen_pool_idx = tail[chosen_pos];
-        selected.push(chosen_pool_idx);
-        if selected.len() >= max_depth {
-            break;
-        }
-        let chosen_cols = pool.row_cols(chosen_pool_idx);
-        for (pos, sim_slot) in max_sim_to_selected.iter_mut().enumerate() {
-            if *sim_slot == SELECTED_SENTINEL {
+        best_pos
+    }
+
+    fn pick_farthest_point_candidate(&self) -> Option<usize> {
+        let mut best_pos: Option<usize> = None;
+        let mut best_key = (u8::MAX, std::cmp::Reverse(0u32), usize::MAX);
+        for (pos, &sim) in self.max_sim_to_selected.iter().enumerate() {
+            if sim == Self::SELECTED_SENTINEL {
                 continue;
             }
-            let sim =
-                pvault_core::simd::a3m_match_identity_pct(pool.row_cols(tail[pos]), chosen_cols);
-            if sim > *sim_slot {
-                *sim_slot = sim;
+            let p_idx = self.tail[pos];
+            let key = (
+                sim,
+                std::cmp::Reverse(self.pool.non_gap_counts[p_idx]),
+                self.pool.orig_indices[p_idx],
+            );
+            if best_pos.is_none() || key < best_key {
+                best_key = key;
+                best_pos = Some(pos);
             }
+        }
+        best_pos
+    }
+
+    fn commit_selection(&mut self, chosen_pos: usize, update_sims: bool) -> usize {
+        self.max_sim_to_selected[chosen_pos] = Self::SELECTED_SENTINEL;
+        let chosen_pool_idx = self.tail[chosen_pos];
+        let chosen_cols = self.pool.row_cols(chosen_pool_idx);
+        for ((cov, rem), &b) in self
+            .col_cov
+            .iter_mut()
+            .zip(self.coverable_remaining.iter_mut())
+            .zip(chosen_cols.iter())
+        {
+            if b != b'-' {
+                *cov += 1;
+                *rem = rem.saturating_sub(1);
+            }
+        }
+        if update_sims {
+            for (pos, sim_slot) in self.max_sim_to_selected.iter_mut().enumerate() {
+                if *sim_slot == Self::SELECTED_SENTINEL {
+                    continue;
+                }
+                let sim = pvault_core::simd::a3m_match_identity_pct(
+                    self.pool.row_cols(self.tail[pos]),
+                    chosen_cols,
+                );
+                if sim > *sim_slot {
+                    *sim_slot = sim;
+                }
+            }
+        }
+        chosen_pool_idx
+    }
+}
+
+/// Canonical Steinegger et al. (2019) `hhfilter -diff` Stage-2 selection over the Stage-1
+/// non-redundant pool using flat 1D per-column coverage water-filling with overhang immunity and
+/// diversity-first selection (`INV-HHFILTER-COLDIFF-2`).
+fn hhfilter_stage2_per_column_diff(
+    pool: &HhfilterMatchPool,
+    nr_pool: &[usize],
+    max_depth: usize,
+) -> Vec<usize> {
+    let mut state = HhfilterStage2State::new(pool, nr_pool, max_depth);
+    let mut selected = Vec::with_capacity(max_depth);
+    selected.push(nr_pool[0]);
+
+    for _ in 1..max_depth {
+        let chosen_pos = match state.resolve_selection_phase() {
+            HhfilterSelectionPhase::CoverageDeficit => state.pick_coverage_deficit_candidate(),
+            HhfilterSelectionPhase::FarthestPoint => state.pick_farthest_point_candidate(),
+        };
+        let Some(pos) = chosen_pos else {
+            break;
+        };
+        let need_more = selected.len() + 1 < max_depth;
+        let chosen_pool_idx = state.commit_selection(pos, need_more);
+        selected.push(chosen_pool_idx);
+        if !need_more {
+            break;
         }
     }
     selected
-}
-
-fn hhfilter_backfill_rejected(
-    pool: &HhfilterMatchPool,
-    accepted: &mut Vec<usize>,
-    rejected: Vec<usize>,
-    max_depth: usize,
-) {
-    let mut scored_rejected: Vec<(u8, usize, usize)> = rejected
-        .into_iter()
-        .map(|p_idx| {
-            let cand_cols = pool.row_cols(p_idx);
-            let mut exact_max_sim = 0u8;
-            for &acc_idx in accepted.iter() {
-                let sim =
-                    pvault_core::simd::a3m_match_identity_pct(cand_cols, pool.row_cols(acc_idx));
-                if sim > exact_max_sim {
-                    exact_max_sim = sim;
-                    if exact_max_sim == 100 {
-                        break;
-                    }
-                }
-            }
-            (exact_max_sim, pool.orig_indices[p_idx], p_idx)
-        })
-        .collect();
-    scored_rejected.sort_unstable_by_key(|&(sim, orig_idx, _)| (sim, orig_idx));
-    for (_, _, p_idx) in scored_rejected {
-        if accepted.len() >= max_depth {
-            break;
-        }
-        accepted.push(p_idx);
-    }
 }
 
 fn hhfilter_select_indices<'a, I>(
@@ -1932,14 +2085,10 @@ where
         return pool.orig_indices[..pool_rows.min(max_depth)].to_vec();
     }
 
-    let (mut nr_pool, rejected) =
-        hhfilter_stage1_prune_identity(&pool, max_seq_identity, max_depth);
+    let nr_pool = hhfilter_stage1_prune_identity(&pool, max_seq_identity, max_depth);
     let selected_pool_indices = if nr_pool.len() > max_depth {
-        hhfilter_stage2_farthest_point_diff(&pool, &nr_pool, max_depth)
+        hhfilter_stage2_per_column_diff(&pool, &nr_pool, max_depth)
     } else {
-        if nr_pool.len() < max_depth && !rejected.is_empty() {
-            hhfilter_backfill_rejected(&pool, &mut nr_pool, rejected, max_depth);
-        }
         nr_pool
     };
     selected_pool_indices
@@ -2703,14 +2852,13 @@ mod tests {
     }
 
     #[test]
-    fn test_hhfilter_backfill_ranks_by_true_max_similarity_across_accepted() {
+    fn test_hhfilter_strict_id_never_backfills_above_max_seq_identity() {
         // 100-col alignment, max_seq_identity = 80, max_depth = 3:
         // Row 0 (accepted): all 'A' (100 A's)
-        // Row 1 (accepted): 80 A's + 20 C's (80% id to Row 0 <= 80% -> accepted!)
-        // Row 2 (rejected): 81 A's + 19 C's (81% id to Row 0 > 80%, AND 99% id to Row 1!)
-        // Row 3 (rejected): 85 A's + 15 W's (85% id to Row 0 > 80%, AND 80% id to Row 1 -> true max = 85%!)
-        // Old early-break backfill scored Row 2 as 81% vs Row 3 as 85% and wrongly chose the 99% duplicate Row 2.
-        // True max-sim backfill must rank Row 3 (85%) ahead of Row 2 (99%).
+        // Row 1 (accepted): 80 A's + 20 C's (80% id to Row 0 <= 80% -> accepted)
+        // Row 2 (rejected): 81 A's + 19 C's (81% id to Row 0 > 80%, 99% id to Row 1)
+        // Row 3 (rejected): 85 A's + 15 W's (85% id to Row 0 > 80%, 80% id to Row 1)
+        // Strict HH-suite3 -id 80 must NEVER backfill rejected >80% sequences even when < max_depth.
         let row0 = vec![b'A'; 100];
         let mut row1 = vec![b'A'; 100];
         row1[80..].fill(b'C');
@@ -2723,9 +2871,178 @@ mod tests {
         let selected = hhfilter_select_indices(4, seqs.into_iter(), 80, 3);
         assert_eq!(
             selected,
-            vec![0, 1, 3],
-            "Backfill must select Row 3 (true max_sim=85%) over Row 2 (true max_sim=99%)"
+            vec![0, 1],
+            "Strict -id 80 must return only the 2 non-redundant rows without backfilling"
         );
+        for i in 0..selected.len() {
+            for j in (i + 1)..selected.len() {
+                assert!(
+                    pvault_core::simd::a3m_match_identity_pct(seqs[selected[i]], seqs[selected[j]])
+                        <= 80
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_hhfilter_per_column_diff_preserves_sparse_domain_b_alongside_deep_domain_a() {
+        // 2-domain protein (180 aa): Domain A = cols 0..140 (50 diverse homologs, ~35% id to query),
+        // Domain B = cols 140..180 (5 distinct homologs, ~65% id to query -> would be 100% starved by
+        // global farthest-point!). With max_depth = 12 and -id 90, all 5 Domain B homologs must be preserved.
+        let alphabet = *b"CDEFGHIKLMNPQRSTVWY";
+        let mut seqs: Vec<Vec<u8>> = Vec::with_capacity(56);
+        seqs.push(vec![b'A'; 180]);
+
+        for k in 0..50usize {
+            let mut row = vec![b'-'; 180];
+            for c in 0..140usize {
+                row[c] = if c < 48 {
+                    b'A'
+                } else {
+                    alphabet[(c + k * 5 + (k / 7)) % alphabet.len()]
+                };
+            }
+            seqs.push(row);
+        }
+        for k in 0..5usize {
+            let mut row = vec![b'-'; 180];
+            for c in 140..180usize {
+                row[c] = if c < 166 {
+                    b'A'
+                } else {
+                    alphabet[(k * 3 + (c % 3)) % alphabet.len()]
+                };
+            }
+            seqs.push(row);
+        }
+
+        let selected = hhfilter_select_indices(seqs.len(), seqs.iter().map(Vec::as_slice), 90, 12);
+        let selected_repeat =
+            hhfilter_select_indices(seqs.len(), seqs.iter().map(Vec::as_slice), 90, 12);
+        assert_eq!(selected, selected_repeat, "Selection must be deterministic");
+        assert_eq!(selected.len(), 12);
+        assert_eq!(selected[0], 0);
+
+        let domain_b_kept = selected
+            .iter()
+            .filter(|&&idx| (51..=55).contains(&idx))
+            .count();
+        let domain_a_kept = selected
+            .iter()
+            .filter(|&&idx| (1..=50).contains(&idx))
+            .count();
+        assert_eq!(
+            domain_b_kept, 5,
+            "All 5 sparse Domain B homologs must be preserved alongside deep Domain A, got {selected:?}"
+        );
+        assert_eq!(domain_a_kept, 6);
+
+        for i in 0..selected.len() {
+            for j in (i + 1)..selected.len() {
+                let id = pvault_core::simd::a3m_match_identity_pct(
+                    &seqs[selected[i]],
+                    &seqs[selected[j]],
+                );
+                assert!(
+                    id <= 90,
+                    "Pair ({}, {}) exceeded max_seq_identity=90: {id}%",
+                    selected[i],
+                    selected[j]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_hhfilter_per_column_diff_balances_three_unequal_domains_and_prefers_gapped_remote() {
+        // 1. 3-domain unequal-width MSA: A = 100 aa (20 seqs), B = 50 aa (10 seqs), C = 30 aa (5 seqs),
+        //    max_depth = 12 -> narrowest Domain C must not be starved.
+        let alphabet = *b"CDEFGHIKLMNPQRSTVWY";
+        let mut tri_seqs: Vec<Vec<u8>> = vec![vec![b'A'; 180]];
+        for k in 0..20usize {
+            let mut row = vec![b'-'; 180];
+            for c in 0..100usize {
+                row[c] = if c < 35 {
+                    b'A'
+                } else {
+                    alphabet[(c + k * 3) % alphabet.len()]
+                };
+            }
+            tri_seqs.push(row);
+        }
+        for k in 0..10usize {
+            let mut row = vec![b'-'; 180];
+            for c in 100..150usize {
+                row[c] = if c < 125 {
+                    b'A'
+                } else {
+                    alphabet[(c + k * 5) % alphabet.len()]
+                };
+            }
+            tri_seqs.push(row);
+        }
+        for k in 0..5usize {
+            let mut row = vec![b'-'; 180];
+            for c in 150..180usize {
+                row[c] = if c < 168 {
+                    b'A'
+                } else {
+                    alphabet[(c + k * 7) % alphabet.len()]
+                };
+            }
+            tri_seqs.push(row);
+        }
+        let tri_sel =
+            hhfilter_select_indices(tri_seqs.len(), tri_seqs.iter().map(Vec::as_slice), 90, 12);
+        assert_eq!(tri_sel.len(), 12);
+        let c_kept = tri_sel
+            .iter()
+            .filter(|&&idx| (31..=35).contains(&idx))
+            .count();
+        assert!(
+            c_kept >= 3,
+            "3-domain water-filling must keep >= 3 narrow Domain C homologs, got {c_kept} ({tri_sel:?})"
+        );
+
+        // 2. Single-domain MSA: 20 gapless close homologs (~80% id, 0 gaps) alongside 5 remote
+        //    homologs (~30% id) with 1-5 internal deletions + 2-aa terminal trims (max_depth = 6).
+        //    Diversity-first + overhang immunity must pick ALL 5 remote homologs over close homologs.
+        let aa_close = *b"CDEFGHIKLM";
+        let aa_remote = *b"PQRST";
+        let mut gapped_seqs: Vec<Vec<u8>> = vec![vec![b'A'; 100]];
+        for k in 0..20usize {
+            let mut row = vec![b'A'; 100];
+            let start = (k * 4) % 80;
+            row[start..start + 20].fill(aa_close[k % aa_close.len()]);
+            gapped_seqs.push(row);
+        }
+        for (r, &sub) in aa_remote.iter().enumerate() {
+            let mut row = vec![b'A'; 100];
+            row[30..].fill(sub);
+            // 2-aa N-terminal and C-terminal trims + 1..=5 internal deletions
+            row[0] = b'-';
+            row[1] = b'-';
+            row[98] = b'-';
+            row[99] = b'-';
+            for d in 0..=r {
+                row[40 + d] = b'-';
+            }
+            gapped_seqs.push(row);
+        }
+        let gapped_sel = hhfilter_select_indices(
+            gapped_seqs.len(),
+            gapped_seqs.iter().map(Vec::as_slice),
+            90,
+            6,
+        );
+        assert_eq!(gapped_sel.len(), 6);
+        assert_eq!(gapped_sel[0], 0);
+        for remote_idx in 21..=25 {
+            assert!(
+                gapped_sel.contains(&remote_idx),
+                "Gapped remote homolog row {remote_idx} must outrank gapless close homologs, got {gapped_sel:?}"
+            );
+        }
     }
 
     #[test]

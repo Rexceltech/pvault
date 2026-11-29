@@ -1367,12 +1367,7 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
                 centroid_entropy_bins: ent_bins.as_deref(),
             };
             let Some(aln) = align_pssm_to_scratch_target_with_score_floor(
-                self.query,
-                pssm,
-                opts,
-                min_score,
-                self.precomputed_comp_bias(),
-                scratch,
+                self.query, pssm, opts, min_score, None, scratch,
             ) else {
                 return;
             };
@@ -1432,13 +1427,12 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
         {
             let sub_q = &self.query[seg_s0..seg_e0];
             let sub_pssm = spec.pssm.slice_subwindow(sub_q, seg_s0, seg_e0);
-            let sub_bias = self.precomputed_comp_bias().map(|b| &b[seg_s0..seg_e0]);
             let Some(sub_aln) = align_pssm_to_scratch_target_with_score_floor(
                 sub_q,
                 &sub_pssm,
                 spec.opts,
                 spec.min_score,
-                sub_bias,
+                None,
                 scratch,
             ) else {
                 continue;

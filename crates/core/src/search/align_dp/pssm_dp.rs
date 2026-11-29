@@ -14,7 +14,7 @@ use super::{
 use crate::blosum::{
     BLOSUM62_BG_PROBS, BLOSUM62_CONDITIONAL_PROBS, BLOSUM62_SCORES, BLOSUM62_UNGAPPED_LAMBDA,
 };
-use crate::search::stats::{CompositionBiasMode, ScoringMode, compute_local_composition_bias};
+use crate::search::stats::{CompositionBiasMode, ScoringMode};
 use crate::simd::{
     MAX_I16_SCORE_ONLY_DP_LEN, NEG_INF_I16, PrecomputedSimdRowI16, StripedProfileI32,
     StripedPssmProfileI16, score_striped_i32_simd, score_striped_pssm_i16_simd,
@@ -717,32 +717,299 @@ fn solve_ungapped_karlin_lambda(rows: &[[i8; Residue::COUNT]]) -> f64 {
     f64::midpoint(lo, hi)
 }
 
+/// Exact integer permil (`* 1000`) representation of canonical Robinson & Robinson (1991)
+/// [`BLOSUM62_BG_PROBS`] (`0..20`), summing to exactly `1000`.
+const BLOSUM62_BG_PERMIL: [i32; 20] = [
+    74, 25, 54, 54, 47, 74, 26, 68, 58, 99, 25, 45, 39, 34, 52, 57, 51, 73, 13, 32,
+];
+
+const _: () = {
+    let mut sum = 0i32;
+    let mut i = 0usize;
+    while i < 20 {
+        sum += BLOSUM62_BG_PERMIL[i];
+        i += 1;
+    }
+    assert!(sum == 1000);
+};
+
+/// Published NCBI BLAST `blast_stat.c` (`blosum62_values`, `gap_ext = -1`; Altschul & Gish 1996;
+/// Altschul et al. 2001) gapped-$\lambda$ reference and softened constants.
+const BLOSUM62_GAPPED_LAMBDA_11_1: f64 = 0.267;
+const BLOSUM62_GAPPED_LAMBDA_10_1: f64 = 0.243;
+const BLOSUM62_GAPPED_LAMBDA_9_1: f64 = 0.206;
+
+/// Concave tangent continuation below NCBI's published `(-9, -1)` logarithmic-to-linear
+/// phase-transition limit using the exact boundary slope `Delta = 0.206 - 0.243 = -0.037/unit`
+/// (preserving strict monotonicity and global concavity `Delta_2 <= 0`).
+const BLOSUM62_GAPPED_LAMBDA_8_1_CONT: f64 = 0.169;
+const BLOSUM62_GAPPED_LAMBDA_7_1_CONT: f64 = 0.132;
+
+/// Sentinel consensus code for uninformative/masked PSSM columns (`max_{a<20} row[a] <= 0`).
+const UNINFORMATIVE_PROFILE_AA: u8 = u8::MAX;
+
+/// Sentinel consensus code for low-information / variable PSSM columns (`1 <= max_{a<20} row[a] <= 2`),
+/// which sit near background frequency and contribute `0` excess (`mu_bg(i)`) to flanking windows
+/// while preserving the full window denominator `valid_in_win - 1` (preventing variable loop
+/// columns from collapsing onto tie-broken `L`/`A`/`G` consensus spikes).
+const VARIABLE_BG_PROFILE_AA: u8 = 20;
+
+/// Minimum column maximum log-odds score (`+3`, `< min_diag(BLOSUM62) = +4`) required for a PSSM
+/// column to contribute a peaked consensus amino acid rather than background composition.
+const MIN_CONSENSUS_PROFILE_SCORE: i8 = 3;
+
+/// Stack fast-path threshold for profile consensus arrays (`1 KiB` total stack, covering typical
+/// globular domains and the `384 aa` construct benchmark with zero transient heap allocations).
+const PROFILE_BIAS_STACK_CAP: usize = 512;
+
+/// Packed tie-break keys `(bg_permil << 5) | (31 - aa)` for branchless column consensus selection:
+/// among amino acids with equal integer log-odds `row[a]`, higher Robinson & Robinson (1991)
+/// background frequency `p_a` wins (higher posterior probability `Q_a = p_a * exp(lambda_u * s)`),
+/// breaking exact frequency ties deterministically by lowest canonical index `a`.
+const BLOSUM62_BG_TIE_KEY: [i32; 20] = {
+    let mut out = [0i32; 20];
+    let mut a = 0usize;
+    while a < 20 {
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_possible_wrap,
+            reason = "a < 20 fits in i32 without truncation or wrap"
+        )]
+        let rev_a = 31i32 - (a as i32);
+        out[a] = (BLOSUM62_BG_PERMIL[a] << 5) | rev_a;
+        a += 1;
+    }
+    out
+};
+
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "best_score >> 16 came from an i8 score in [1..=127]; 31 - (best_key & 31) is a canonical index in 0..20"
+)]
+fn extract_profile_column_consensus(row: &[i8; Residue::COUNT]) -> (u8, i8) {
+    let mut best_key = i32::MIN;
+    let mut a = 0usize;
+    while a < 20 {
+        let key = (i32::from(row[a]) << 16) | BLOSUM62_BG_TIE_KEY[a];
+        if key > best_key {
+            best_key = key;
+        }
+        a += 1;
+    }
+    let best_score = (best_key >> 16) as i8;
+    if best_score <= 0 {
+        (UNINFORMATIVE_PROFILE_AA, 0)
+    } else if best_score < MIN_CONSENSUS_PROFILE_SCORE {
+        (VARIABLE_BG_PROFILE_AA, best_score)
+    } else {
+        let best_aa = (31 - (best_key & 31)) as u8;
+        (best_aa, best_score)
+    }
+}
+
+/// Computes profile-derived local composition bias penalties over pre-extracted column consensus
+/// codes using an $O(1)$-update sliding window (`radius = 10`, excluding center $j = i$).
+///
+/// - Peaked columns (`max_score >= 3`, covering 100% of canonical BLOSUM62 rows where `min_diag = 4`)
+///   contribute their consensus amino acid to `counts[0..20]`.
+/// - Variable/flat columns (`1 <= max_score <= 2`) contribute background expectation `mu_bg(i)`
+///   (`0` excess) while counting toward `valid_in_win`, preventing variable loops from collapsing
+///   into spurious `L`/`A`/`G` homopolymer spikes.
+/// - Masked/uninformative columns (`max_score <= 0`, e.g. `Residue::X`) are excluded cleanly.
+/// - Bit-exact agreement with single-sequence `compute_local_composition_bias` whenever
+///   `rows[j] == BLOSUM62_SCORES[query[j]]`.
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    reason = "win_score_sum (<= 2560) and bg_permil_sum (<= 128000) fit exactly in 24-bit f32 mantissa; clamped delta in [0.0, 6.0] fits in i8"
+)]
+fn compute_profile_bias_from_consensus(
+    rows: &[[i8; Residue::COUNT]],
+    consensus_aa: &[u8],
+    max_scores: &[i8],
+    out_delta: &mut Vec<i8>,
+) {
+    const RADIUS: usize = 10;
+    let q_len = rows.len();
+    out_delta.clear();
+    out_delta.resize(q_len, 0i8);
+    if q_len <= 1 {
+        return;
+    }
+
+    let mut counts = [0u16; 20];
+    let mut peaked_in_win = 0u16;
+    let mut valid_in_win = 0u16;
+    let mut win_start = 0usize;
+    let mut win_end = 0usize;
+
+    for (i, slot) in out_delta.iter_mut().enumerate() {
+        let target_start = i.saturating_sub(RADIUS);
+        let target_end = (i + RADIUS + 1).min(q_len);
+        while win_end < target_end {
+            let code = consensus_aa[win_end];
+            if code < 20 {
+                counts[usize::from(code)] += 1;
+                peaked_in_win += 1;
+                valid_in_win += 1;
+            } else if code == VARIABLE_BG_PROFILE_AA {
+                valid_in_win += 1;
+            }
+            win_end += 1;
+        }
+        while win_start < target_start {
+            let code = consensus_aa[win_start];
+            if code < 20 {
+                counts[usize::from(code)] -= 1;
+                peaked_in_win -= 1;
+                valid_in_win -= 1;
+            } else if code == VARIABLE_BG_PROFILE_AA {
+                valid_in_win -= 1;
+            }
+            win_start += 1;
+        }
+
+        let c_i = usize::from(consensus_aa[i]);
+        if c_i < 20 && valid_in_win > 1 && peaked_in_win > 1 {
+            let row = &rows[i];
+            let mut win_score_sum = -i32::from(row[c_i]);
+            let mut bg_permil_sum = 0i32;
+            let mut a = 0usize;
+            while a < 20 {
+                let s32 = i32::from(row[a]);
+                win_score_sum += i32::from(counts[a]) * s32;
+                bg_permil_sum += BLOSUM62_BG_PERMIL[a] * s32;
+                a += 1;
+            }
+            let bg_expected = (bg_permil_sum as f32) * 0.001f32;
+            let peaked_neighbors = f32::from(peaked_in_win - 1);
+            let raw_excess = ((win_score_sum as f32) - peaked_neighbors * bg_expected)
+                / f32::from(valid_in_win - 1);
+            if raw_excess > 0.0 {
+                let max_drop = f32::from((i16::from(max_scores[i]) - 1).clamp(0, 6));
+                *slot = -(raw_excess.round().clamp(0.0, max_drop) as i8);
+            }
+        }
+    }
+}
+
+/// Computes Hauser et al. (2016) / `MMseqs2` `--comp-bias-corr` profile-derived local sliding-window
+/// (`radius = 10`, `|W(i)| <= 21`, excluding center $j = i$) composition bias penalties in `[-6, 0]`
+/// directly from PSSM `rows` (`INV-PSSM-PROFILE-COMP-BIAS-1`).
+fn compute_profile_local_composition_bias(rows: &[[i8; Residue::COUNT]], out_delta: &mut Vec<i8>) {
+    let q_len = rows.len();
+    if q_len <= PROFILE_BIAS_STACK_CAP {
+        let mut consensus_buf = [UNINFORMATIVE_PROFILE_AA; PROFILE_BIAS_STACK_CAP];
+        let mut max_score_buf = [0i8; PROFILE_BIAS_STACK_CAP];
+        for (idx, row) in rows.iter().enumerate() {
+            let (aa, sc) = extract_profile_column_consensus(row);
+            consensus_buf[idx] = aa;
+            max_score_buf[idx] = sc;
+        }
+        compute_profile_bias_from_consensus(
+            rows,
+            &consensus_buf[..q_len],
+            &max_score_buf[..q_len],
+            out_delta,
+        );
+    } else {
+        let mut consensus_vec = Vec::with_capacity(q_len);
+        let mut max_score_vec = Vec::with_capacity(q_len);
+        for row in rows {
+            let (aa, sc) = extract_profile_column_consensus(row);
+            consensus_vec.push(aa);
+            max_score_vec.push(sc);
+        }
+        compute_profile_bias_from_consensus(rows, &consensus_vec, &max_score_vec, out_delta);
+    }
+}
+
+#[inline]
+const fn col_gap_lambda_ratio(gap: QueryColGapPenalty) -> f64 {
+    match gap.gap_open {
+        ..=-11 => 1.0,
+        -10 => BLOSUM62_GAPPED_LAMBDA_10_1 / BLOSUM62_GAPPED_LAMBDA_11_1,
+        -9 => BLOSUM62_GAPPED_LAMBDA_9_1 / BLOSUM62_GAPPED_LAMBDA_11_1,
+        -8 => BLOSUM62_GAPPED_LAMBDA_8_1_CONT / BLOSUM62_GAPPED_LAMBDA_11_1,
+        -7.. => BLOSUM62_GAPPED_LAMBDA_7_1_CONT / BLOSUM62_GAPPED_LAMBDA_11_1,
+    }
+}
+
+/// Computes the position-specific gap-softening $\lambda$-attenuation multiplier
+/// $\gamma_{\text{gap}} = 1 - f_{\text{soft}} \cdot \bar{d} \in [r(-7), 1.0]$, where
+/// $f_{\text{soft}} = N_{\text{soft}} / L$ is the fraction of softened columns (`gap_open > -11`)
+/// and $\bar{d} = \frac{1}{L}\sum_{i}(1 - r(g_{\text{open},i}))$ is the mean per-column gapped-$\lambda$
+/// ratio deficit (`INV-PSSM-GAP-LAMBDA-CALIB-1`).
+///
+/// Exact at both endpoints (`== 1.0` bit-identically when `N_soft == 0` including tightened core
+/// columns `-14/-2`; equals exact `r(g)` when all `L` columns share uniform softened `gap_open = g`)
+/// while reflecting that localized loop softening flanked by tightened core helices does not cause
+/// the uniform-softening global phase-transition collapse of $\lambda$.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "q_len and n_soft <= 65535 fit exactly in f64 mantissa"
+)]
+fn compute_gap_lambda_attenuation(q_len: usize, col_gaps: &[QueryColGapPenalty]) -> f64 {
+    if q_len == 0 {
+        return 1.0;
+    }
+    let mut deficit = 0.0f64;
+    let mut n_soft = 0usize;
+    for &gap in col_gaps.iter().take(q_len) {
+        if gap.gap_open > -11 {
+            deficit += 1.0 - col_gap_lambda_ratio(gap);
+            n_soft += 1;
+        }
+    }
+    if n_soft == 0 {
+        return 1.0;
+    }
+    let q_len_f = q_len as f64;
+    let f_soft = (n_soft as f64) / q_len_f;
+    let mean_deficit = deficit / q_len_f;
+    let floor = BLOSUM62_GAPPED_LAMBDA_7_1_CONT / BLOSUM62_GAPPED_LAMBDA_11_1;
+    (1.0 - f_soft * mean_deficit).clamp(floor, 1.0)
+}
+
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     reason = "Clamped to [0.25, 1.50] * 1024.0 ([256, 1536]) before casting to u16"
 )]
-fn compute_pssm_score_scale_q10(query: &[Residue], rows: &[[i8; Residue::COUNT]]) -> u16 {
+fn compute_pssm_score_scale_q10(
+    query: &[Residue],
+    rows: &[[i8; Residue::COUNT]],
+    col_gaps: &[QueryColGapPenalty],
+) -> u16 {
     if query.is_empty() || rows.len() != query.len() {
         return 1024;
     }
+    let gamma_gap = compute_gap_lambda_attenuation(rows.len(), col_gaps);
     let is_exact_b62 = query
         .iter()
         .zip(rows.iter())
         .all(|(&q, r)| *r == BLOSUM62_SCORES[q.as_usize()]);
-    if is_exact_b62 {
+    if is_exact_b62 && (gamma_gap - 1.0).abs() == 0.0 {
         return 1024;
     }
-    let b62_rows: Vec<[i8; Residue::COUNT]> = query
-        .iter()
-        .map(|&q| BLOSUM62_SCORES[q.as_usize()])
-        .collect();
-    let lambda_b62 = solve_ungapped_karlin_lambda(&b62_rows);
-    let lambda_pssm = solve_ungapped_karlin_lambda(rows);
-    if lambda_b62 <= 0.0 || lambda_pssm <= 0.0 {
-        return 1024;
-    }
-    let ratio = (lambda_pssm / lambda_b62).clamp(0.25, 1.50);
+    let ungapped_ratio = if is_exact_b62 {
+        1.0
+    } else {
+        let b62_rows: Vec<[i8; Residue::COUNT]> = query
+            .iter()
+            .map(|&q| BLOSUM62_SCORES[q.as_usize()])
+            .collect();
+        let lambda_b62 = solve_ungapped_karlin_lambda(&b62_rows);
+        let lambda_pssm = solve_ungapped_karlin_lambda(rows);
+        if lambda_b62 > 0.0 && lambda_pssm > 0.0 {
+            lambda_pssm / lambda_b62
+        } else {
+            1.0
+        }
+    };
+    let ratio = (ungapped_ratio * gamma_gap).clamp(0.25, 1.50);
     (ratio * 1024.0).round() as u16
 }
 
@@ -754,8 +1021,8 @@ impl QueryPssmProfile {
     ) -> Self {
         let q_len = rows.len();
         let mut local_comp_bias = Vec::with_capacity(q_len);
-        compute_local_composition_bias(query, &mut local_comp_bias);
-        let score_scale_q10 = compute_pssm_score_scale_q10(query, &rows);
+        compute_profile_local_composition_bias(&rows, &mut local_comp_bias);
+        let score_scale_q10 = compute_pssm_score_scale_q10(query, &rows, &col_gaps);
 
         let mut simd_rows_unbiased = Vec::with_capacity(q_len);
         let mut simd_rows_local_bias = Vec::with_capacity(q_len);
@@ -767,12 +1034,11 @@ impl QueryPssmProfile {
             let gap_open = i16::from(col_gap.gap_open);
             let gap_ext = i16::from(col_gap.gap_ext);
             let local_bias = local_comp_bias.get(q_idx).copied().unwrap_or(0);
-            if let Some(r_unbiased) =
-                PrecomputedSimdRowI16::try_from_row(scores_q, 0, gap_open, gap_ext)
-            {
-                simd_rows_unbiased.push(r_unbiased);
-            }
-            if let Some(r_biased) =
+            let r_unbiased = PrecomputedSimdRowI16::from_row(scores_q, 0, gap_open, gap_ext);
+            simd_rows_unbiased.push(r_unbiased);
+            if local_bias == 0 {
+                simd_rows_local_bias.push(r_unbiased);
+            } else if let Some(r_biased) =
                 PrecomputedSimdRowI16::try_from_row(scores_q, local_bias, gap_open, gap_ext)
             {
                 simd_rows_local_bias.push(r_biased);
@@ -829,8 +1095,9 @@ impl QueryPssmProfile {
         )
     }
 
-    /// Rescales a PSSM alignment score back to standard BLOSUM62 half-bit units using the
-    /// profile's ungapped Karlin-Altschul $\lambda_{\text{PSSM}} / \lambda_{\text{B62}}$ ratio (`1D-12`).
+    /// Rescales a PSSM alignment score back to standard BLOSUM62 `(-11, -1)` half-bit units using
+    /// the profile's ungapped Karlin-Altschul $\lambda_{\text{PSSM}} / \lambda_{\text{B62}}$ ratio
+    /// attenuated by per-column gap-open softening (`INV-PSSM-GAP-LAMBDA-CALIB-1`).
     #[inline]
     #[must_use]
     pub fn rescale_score_to_half_bits(&self, raw_score: i32) -> i32 {
@@ -2510,8 +2777,10 @@ mod tests {
         // Force i8 overflow in PrecomputedSimdRowI16::try_from_row so simd_rows_local_bias is incomplete
         // and Pass-1 falls back to lazy striped_local_bias() with per-column gap penalties.
         let extreme_query = [Residue::A; 8];
-        let mut extreme_rows = vec![[12i8; Residue::COUNT]; extreme_query.len()];
-        extreme_rows[0] = [-127i8; Residue::COUNT];
+        let mut poly_a_row = [-4i8; Residue::COUNT];
+        poly_a_row[Residue::A.as_usize()] = 12;
+        let mut extreme_rows = vec![poly_a_row; extreme_query.len()];
+        extreme_rows[0][Residue::C.as_usize()] = i8::MIN;
         let extreme_gaps: Vec<QueryColGapPenalty> = (0..extreme_query.len())
             .map(|i| QueryColGapPenalty {
                 gap_open: if i % 2 == 0 { -13 } else { -8 },
@@ -3425,6 +3694,231 @@ mod tests {
                 p1_custom, full_custom.score,
                 "custom-biased PSSM Pass-1 i32 SIMD drift at ({q_len}, {c_len})"
             );
+        }
+    }
+
+    #[test]
+    fn test_profile_local_comp_bias_matches_blosum62_prior_and_bounds() {
+        use super::{
+            BLOSUM62_BG_PERMIL, BLOSUM62_BG_PROBS, compute_profile_local_composition_bias,
+        };
+        use crate::search::stats::compute_local_composition_bias;
+
+        for a in 0..20 {
+            let permil_f = (BLOSUM62_BG_PERMIL[a] as f32) * 0.001;
+            assert!((permil_f - BLOSUM62_BG_PROBS[a]).abs() < 1e-6);
+        }
+
+        // When rows[j] == BLOSUM62_SCORES[query[j]], every canonical BLOSUM62 diagonal is >= 4
+        // (>= MIN_CONSENSUS_PROFILE_SCORE = 3), so profile bias agrees bit-for-bit with
+        // single-sequence compute_local_composition_bias across stack (<=512) and heap (>512) paths.
+        let mut mixed_short: Vec<Residue> =
+            (0..40).map(|i| Residue::ALL[(i * 7 + 3) % 20]).collect();
+        mixed_short.extend(std::iter::repeat_n(Residue::E, 24));
+        mixed_short.extend(std::iter::repeat_n(Residue::X, 6));
+        mixed_short.extend(std::iter::repeat_n(Residue::Q, 20));
+        let mut mixed_long = Vec::with_capacity(600);
+        for _ in 0..7 {
+            for &r in &mixed_short {
+                if mixed_long.len() < 600 {
+                    mixed_long.push(r);
+                }
+            }
+        }
+        for seq in [&mixed_short, &mixed_long] {
+            let pssm = QueryPssmProfile::from_query_blosum62_prior(seq);
+            let mut single_bias = Vec::new();
+            compute_local_composition_bias(seq, &mut single_bias);
+            assert_eq!(pssm.local_comp_bias(), single_bias.as_slice());
+        }
+
+        // Variable/flat loop columns (1 <= max_score <= 2) must contribute 0 excess rather than
+        // collapsing onto tie-broken L/A/G homopolymer spikes.
+        let mut flat_row = [-1i8; Residue::COUNT];
+        flat_row[Residue::L.as_usize()] = 2;
+        flat_row[Residue::A.as_usize()] = 2;
+        flat_row[Residue::G.as_usize()] = 2;
+        let flat_rows = vec![flat_row; 30];
+        let mut flat_bias = Vec::new();
+        compute_profile_local_composition_bias(&flat_rows, &mut flat_bias);
+        assert_eq!(flat_bias, vec![0i8; 30]);
+
+        // Extreme i8 boundary safety (i8::MIN / i8::MAX) + degenerate empty/singleton inputs.
+        let mut extreme = Vec::new();
+        compute_profile_local_composition_bias(&[], &mut extreme);
+        assert!(extreme.is_empty());
+        compute_profile_local_composition_bias(&[BLOSUM62_SCORES[0]], &mut extreme);
+        assert_eq!(extreme, vec![0]);
+        let mut extreme_rows = vec![[i8::MIN; Residue::COUNT]; 24];
+        for r in &mut extreme_rows {
+            r[Residue::W.as_usize()] = i8::MAX;
+        }
+        compute_profile_local_composition_bias(&extreme_rows, &mut extreme);
+        assert_eq!(extreme.len(), 24);
+        assert!(extreme.iter().all(|&b| (-6..=0).contains(&b)));
+        assert_eq!(extreme[12], -6);
+    }
+
+    #[test]
+    fn test_profile_local_comp_bias_diverged_family_and_low_complexity_profiles() {
+        use crate::search::stats::compute_local_composition_bias;
+
+        // Diverged conserved family profile on a poly-E query must NOT be mis-penalized.
+        let poly_e_query = vec![Residue::E; 40];
+        let diverse_rows: Vec<[i8; Residue::COUNT]> = (0..40)
+            .map(|i| BLOSUM62_SCORES[Residue::ALL[(i * 7 + 1) % 20].as_usize()])
+            .collect();
+        let diverse_pssm = QueryPssmProfile::from_rows_and_gaps(
+            &poly_e_query,
+            diverse_rows,
+            vec![QueryColGapPenalty::DEFAULT; 40],
+        );
+        let mut single_poly_e = Vec::new();
+        compute_local_composition_bias(&poly_e_query, &mut single_poly_e);
+        assert!(single_poly_e[20] <= -4);
+        assert_eq!(diverse_pssm.local_comp_bias()[20], 0);
+
+        // Conserved W column embedded in an E-rich flanking profile must NOT be mis-penalized.
+        let mut e_flank_w_core = vec![BLOSUM62_SCORES[Residue::E.as_usize()]; 40];
+        e_flank_w_core[20] = BLOSUM62_SCORES[Residue::W.as_usize()];
+        let w_core_pssm = QueryPssmProfile::from_rows_and_gaps(
+            &poly_e_query,
+            e_flank_w_core,
+            vec![QueryColGapPenalty::DEFAULT; 40],
+        );
+        assert_eq!(w_core_pssm.local_comp_bias()[20], 0);
+        assert!(w_core_pssm.local_comp_bias()[10] <= -2);
+
+        // Genuine poly-Q low-complexity profile on a globular query IS penalized cleanly in [-6, 0].
+        let globular_query: Vec<Residue> =
+            (0..32).map(|i| Residue::ALL[(i * 5 + 2) % 20]).collect();
+        let mut conserved_q_row = [-4i8; Residue::COUNT];
+        conserved_q_row[Residue::Q.as_usize()] = 8;
+        let poly_q_rows = vec![conserved_q_row; 32];
+        let poly_q_pssm = QueryPssmProfile::from_rows_and_gaps(
+            &globular_query,
+            poly_q_rows,
+            vec![QueryColGapPenalty::DEFAULT; 32],
+        );
+        assert!(
+            poly_q_pssm
+                .local_comp_bias()
+                .iter()
+                .all(|&b| (-6..=0).contains(&b))
+        );
+        assert!(poly_q_pssm.local_comp_bias()[16] <= -5);
+    }
+
+    #[test]
+    fn test_pssm_gap_lambda_ncbi_table_concavity_and_uniform_exactness() {
+        use super::{
+            BLOSUM62_GAPPED_LAMBDA_7_1_CONT, BLOSUM62_GAPPED_LAMBDA_8_1_CONT,
+            BLOSUM62_GAPPED_LAMBDA_9_1, BLOSUM62_GAPPED_LAMBDA_10_1, BLOSUM62_GAPPED_LAMBDA_11_1,
+            col_gap_lambda_ratio, compute_gap_lambda_attenuation, compute_pssm_score_scale_q10,
+        };
+
+        let lambdas = [
+            BLOSUM62_GAPPED_LAMBDA_11_1,
+            BLOSUM62_GAPPED_LAMBDA_10_1,
+            BLOSUM62_GAPPED_LAMBDA_9_1,
+            BLOSUM62_GAPPED_LAMBDA_8_1_CONT,
+            BLOSUM62_GAPPED_LAMBDA_7_1_CONT,
+        ];
+        for w in lambdas.windows(2) {
+            assert!(w[1] < w[0]);
+        }
+        for w in lambdas.windows(3) {
+            assert!((w[2] - w[1]) <= (w[1] - w[0]) + 1e-12);
+        }
+
+        let query: Vec<Residue> = (0..40).map(|i| Residue::ALL[(i * 7 + 3) % 20]).collect();
+        let b62_rows: Vec<[i8; Residue::COUNT]> = query
+            .iter()
+            .map(|&q| BLOSUM62_SCORES[q.as_usize()])
+            .collect();
+        let default_gaps = vec![QueryColGapPenalty::DEFAULT; 40];
+        let tight_gaps = vec![
+            QueryColGapPenalty {
+                gap_open: -14,
+                gap_ext: -2,
+            };
+            40
+        ];
+        assert_eq!(
+            compute_gap_lambda_attenuation(40, &default_gaps).to_bits(),
+            1.0f64.to_bits()
+        );
+        assert_eq!(
+            compute_gap_lambda_attenuation(40, &tight_gaps).to_bits(),
+            1.0f64.to_bits()
+        );
+        assert_eq!(
+            compute_pssm_score_scale_q10(&query, &b62_rows, &default_gaps),
+            1024
+        );
+        assert_eq!(
+            compute_pssm_score_scale_q10(&query, &b62_rows, &tight_gaps),
+            1024
+        );
+
+        for &(open, expected_lam, expected_q10) in &[
+            (-11i8, BLOSUM62_GAPPED_LAMBDA_11_1, 1024u16),
+            (-10, BLOSUM62_GAPPED_LAMBDA_10_1, 932),
+            (-9, BLOSUM62_GAPPED_LAMBDA_9_1, 790),
+            (-8, BLOSUM62_GAPPED_LAMBDA_8_1_CONT, 648),
+            (-7, BLOSUM62_GAPPED_LAMBDA_7_1_CONT, 506),
+            (-4, BLOSUM62_GAPPED_LAMBDA_7_1_CONT, 506),
+        ] {
+            let gaps = vec![
+                QueryColGapPenalty {
+                    gap_open: open,
+                    gap_ext: -1,
+                };
+                40
+            ];
+            let expected_ratio = expected_lam / BLOSUM62_GAPPED_LAMBDA_11_1;
+            assert!((compute_gap_lambda_attenuation(40, &gaps) - expected_ratio).abs() < 1e-12);
+            assert!((col_gap_lambda_ratio(gaps[0]) - expected_ratio).abs() < 1e-12);
+            assert_eq!(
+                compute_pssm_score_scale_q10(&query, &b62_rows, &gaps),
+                expected_q10
+            );
+        }
+    }
+
+    #[test]
+    fn test_pssm_gap_lambda_monotonicity_and_rescale_inverse() {
+        use super::{compute_gap_lambda_attenuation, compute_pssm_score_scale_q10};
+
+        let query: Vec<Residue> = (0..40).map(|i| Residue::ALL[(i * 7 + 3) % 20]).collect();
+        let b62_rows: Vec<[i8; Residue::COUNT]> = query
+            .iter()
+            .map(|&q| BLOSUM62_SCORES[q.as_usize()])
+            .collect();
+        let mut prev_gamma = 1.0f64;
+        let mut prev_q10 = 1024u16;
+        for n_soft in [0usize, 4, 10, 20, 30, 40] {
+            let mut gaps = vec![QueryColGapPenalty::DEFAULT; 40];
+            for g in &mut gaps[..n_soft] {
+                g.gap_open = -9;
+            }
+            let gamma = compute_gap_lambda_attenuation(40, &gaps);
+            let q10 = compute_pssm_score_scale_q10(&query, &b62_rows, &gaps);
+            assert!(gamma <= prev_gamma);
+            assert!(q10 <= prev_q10);
+            if n_soft > 0 {
+                assert!(gamma < 1.0);
+                assert!(q10 < 1024);
+            }
+            prev_gamma = gamma;
+            prev_q10 = q10;
+
+            let pssm = QueryPssmProfile::from_rows_and_gaps(&query, b62_rows.clone(), gaps);
+            for target_hb in [1, 10, 50, 120, 300] {
+                let raw = pssm.min_raw_score_for_half_bits(target_hb);
+                assert!(pssm.rescale_score_to_half_bits(raw) >= target_hb);
+                assert!(pssm.rescale_score_to_half_bits(raw - 1) < target_hb);
+            }
         }
     }
 }

@@ -1266,7 +1266,7 @@ fn align_centroid_for_projection(
                     centroid_entropy_bins: Some(&profile.entropy_bins),
                 },
                 i32::MIN,
-                Some(dctx.query_comp_bias),
+                None,
                 scratch,
             )
         {
@@ -1518,7 +1518,6 @@ pub(crate) struct DirectPssmRealignSpec<'a, S: VaultStorage> {
     pub reader: &'a VaultReader<S>,
     pub tctx: &'a TransitiveQueryContext<'a>,
     pub pssm: &'a QueryPssmProfile,
-    pub query_comp_bias: &'a [i8],
     pub domain_span_0based: Option<(u16, u16)>,
     pub seq_id: SeqId,
     pub seq_len: u16,
@@ -1559,7 +1558,7 @@ pub(crate) fn realign_projected_member_if_beneficial<S: VaultStorage>(
                 centroid_entropy_bins: None,
             },
             i32::MIN,
-            Some(spec.query_comp_bias),
+            None,
             scratch,
         ) else {
             return false;
@@ -1678,7 +1677,6 @@ fn decode_single_projected_member_into_slab<S: VaultStorage>(
                 reader: env.reader,
                 tctx: env.tctx,
                 pssm,
-                query_comp_bias: env.dctx.query_comp_bias,
                 domain_span_0based: env.domain_span,
                 seq_id,
                 seq_len,

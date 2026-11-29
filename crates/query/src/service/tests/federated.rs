@@ -715,9 +715,25 @@ fn test_coverage_aware_range_ids_two_pass_and_hhfilter_export_decile_waterfill()
     )?;
     let centroid_seq_id = SeqId::new(meta.first_seq_id).unwrap();
     let expected_hdr = reader.format_member_a3m_header(centroid_seq_id, MsaHeaderFormat::Accession);
-    assert_eq!(rows.len(), 8);
+    // Strict HH-suite3 -id 90 never backfills rejected >90% sequences when fewer than target_depth
+    // mutually non-redundant members exist in the 40-aa cluster.
+    assert!(
+        (2..=8).contains(&rows.len()),
+        "Expected 2..=8 strictly <=90%-id rows, got {}",
+        rows.len()
+    );
     assert_eq!(rows[0].seq_id, Some(centroid_seq_id));
     assert_eq!(rows[0].header, expected_hdr);
+    for i in 0..rows.len() {
+        for j in (i + 1)..rows.len() {
+            let id =
+                pvault_core::simd::a3m_match_identity_pct(&rows[i].a3m_ascii, &rows[j].a3m_ascii);
+            assert!(
+                id <= 90,
+                "Strict hhfilter -id 90 violated by pair ({i}, {j}): {id}%"
+            );
+        }
+    }
     Ok(())
 }
 
