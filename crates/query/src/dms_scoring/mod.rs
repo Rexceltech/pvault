@@ -47,7 +47,7 @@ use crate::reader::{
     VaultSearchExt,
 };
 use crate::service::MpnnModelSet;
-use crate::service::structure3d::compute_pv3dasm2_oligomer_interface_mask;
+use crate::service::structure3d::resolve_pv3dasm2_oligomer_context;
 use pvault_3d::mpnn::MAX_MPNN_RESIDUES;
 use pvault_3d::nerf::PolymerGapRun;
 use pvault_core::epistasis::{
@@ -753,6 +753,7 @@ pub fn slice_resolved_backbone_span(
         is_experimental: bb.is_experimental,
         quality_q,
         oligomer_interface_mask,
+        oligomer_partner_context: None,
     })
 }
 
@@ -787,6 +788,7 @@ pub fn resolve_p3d_backbone_with_excised_slicing(
             .then_with(|| b.cov_query.cmp(&a.cov_query))
             .then_with(|| b.alignment_score.cmp(&a.alignment_score))
     });
+    let mpnn_budget = max_residues.min(MAX_MPNN_RESIDUES);
     for hit in hits.into_iter().take(4) {
         let Some(cid) = P3dChainId::new(hit.cluster_id.get()) else {
             continue;
@@ -804,18 +806,24 @@ pub fn resolve_p3d_backbone_with_excised_slicing(
         if atoms0.len() != chain.residues.len() {
             continue;
         }
-        let oligomer_interface_mask = compute_pv3dasm2_oligomer_interface_mask(p3d, cid, &atoms0);
         let full_bb = ResolvedBackbone {
             residues: chain.residues,
             atoms0,
             gap_runs: chain.ensemble.state0.gap_runs,
             is_experimental: chain.source.is_experimental(),
             quality_q: chain.ensemble.state0.quality_q,
-            oligomer_interface_mask,
+            oligomer_interface_mask: None,
+            oligomer_partner_context: None,
         };
         let s0 = usize::from(hit.centroid_span.start_1based().saturating_sub(1));
         let e0 = usize::from(hit.centroid_span.end_1based()).min(full_bb.residues.len());
-        if let Some(sliced) = slice_resolved_backbone_span(&full_bb, s0, e0, max_residues) {
+        if let Some(mut sliced) = slice_resolved_backbone_span(&full_bb, s0, e0, max_residues) {
+            if let Some(ctx) =
+                resolve_pv3dasm2_oligomer_context(p3d, cid, &sliced.atoms0, mpnn_budget)
+            {
+                sliced.oligomer_interface_mask = ctx.interface_mask;
+                sliced.oligomer_partner_context = ctx.partner_context;
+            }
             return Some(sliced);
         }
     }
@@ -1632,6 +1640,7 @@ mod tests {
             is_experimental: true,
             quality_q: Vec::new(),
             oligomer_interface_mask: Some((0..n).map(|i| i % 2 == 0).collect()),
+            oligomer_partner_context: None,
         };
         let sliced = slice_resolved_backbone_span(&nmr_bb, 10, 30, 64).expect("NMR slice succeeds");
         assert_eq!(sliced.residues.len(), 20);
@@ -1663,6 +1672,7 @@ mod tests {
             is_experimental: false,
             quality_q: (0..n).map(|i| u8::try_from(50 + i).unwrap_or(99)).collect(),
             oligomer_interface_mask: None,
+            oligomer_partner_context: None,
         };
         let sliced_pred =
             slice_resolved_backbone_span(&pred_bb, 10, 30, 64).expect("predicted slice");
@@ -1678,6 +1688,7 @@ mod tests {
             is_experimental: true,
             quality_q: vec![80; 12],
             oligomer_interface_mask: None,
+            oligomer_partner_context: None,
         };
         assert!(slice_resolved_backbone_span(&malformed_bb, 10, 30, 64).is_none());
     }

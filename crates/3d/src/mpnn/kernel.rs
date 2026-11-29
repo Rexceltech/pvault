@@ -72,6 +72,11 @@ pub struct MpnnScratch {
     pub(crate) tied_l0_all_bw: Vec<f32>,
     pub(crate) tied_l0_all_fw: Vec<f32>,
     pub(crate) tied_l0_suf_mix: Vec<f32>,
+    pub(crate) h_v_partner_prev: Vec<f32>,
+    pub(crate) h_v_partner_cur: Vec<f32>,
+    pub(crate) w1_vi_partner: Vec<f32>,
+    pub(crate) w1_vj_partner: Vec<f32>,
+    pub(crate) partner_bw_sum: Vec<f32>,
 }
 
 impl MpnnScratch {

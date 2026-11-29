@@ -75,9 +75,10 @@ pub use filter::{
     select_sorted_p3d_chain_ids,
 };
 pub use mpnn::{
-    FitnessMpnnRoutingWeights, MEMBRANE_MPNN_WEIGHTS_FILENAME, MappedMpnnWeights, MpnnModelSet,
-    PROTEIN_MPNN_002_WEIGHTS_FILENAME, PROTEIN_MPNN_WEIGHTS_FILENAME, PVAULT_MPNN_DIR_ENV,
-    SOLUBLE_MPNN_WEIGHTS_FILENAME, score_fitness_tied_ddg_with_membrane_routing,
+    FitnessMpnnRoutingWeights, FitnessMpnnTargetInput, MEMBRANE_MPNN_WEIGHTS_FILENAME,
+    MappedMpnnWeights, MpnnModelSet, PROTEIN_MPNN_002_WEIGHTS_FILENAME,
+    PROTEIN_MPNN_WEIGHTS_FILENAME, PVAULT_MPNN_DIR_ENV, SOLUBLE_MPNN_WEIGHTS_FILENAME,
+    score_fitness_tied_ddg_with_membrane_routing,
 };
 pub use pvault_3d::{
     HseSapInput, compute_spatial_conservation_hse_and_sap,

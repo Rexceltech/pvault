@@ -1147,7 +1147,7 @@ mod tests {
             reliability: SiteFusionReliability {
                 hse_up,
                 confidence: conf,
-                membrane: SiteMembraneContext::Soluble,
+                membrane: SiteMembraneContext::SOLUBLE,
                 circular_variance: OptionalUnitQ8::NONE,
                 patch_conservation: OptionalUnitQ8::NONE,
             },

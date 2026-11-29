@@ -1791,3 +1791,71 @@ fn compute_pv3dasm2_oligomer_interface_mask_full_assembly_dedup_and_cropped_homo
         None
     );
 }
+
+#[test]
+fn resolve_pv3dasm2_oligomer_context_crops_partners_enforces_budget_and_monomer_fast_exit() {
+    use crate::service::structure3d::resolve_pv3dasm2_oligomer_context;
+    use pvault_core::types::P3dChainId;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (seq, reader) = build_rm162_asm2_test_vault(&tmp.path().join("rm164_asm2.p3d"));
+    let cid_for = |acc: &str| -> P3dChainId {
+        let sid = reader.metadata().lookup_accession(acc).expect("lookup acc");
+        P3dChainId::new(sid.get()).expect("cid")
+    };
+
+    let cid_big = cid_for("1BIG_B");
+    let atoms_big = reader
+        .load_chain(cid_big)
+        .expect("load big")
+        .ensemble
+        .state0
+        .reconstruct_full(&seq)
+        .expect("recon big");
+
+    // 1. Monomer fast-exits None with zero partner context.
+    let cid_mon = cid_for("1MON_C");
+    assert!(resolve_pv3dasm2_oligomer_context(&reader, cid_mon, &atoms_big, 2048).is_none());
+
+    // 2. Duplicate self-op must NOT produce self-collision partner context.
+    let cid_dup = cid_for("1DUP_A");
+    let atoms_dup = reader
+        .load_chain(cid_dup)
+        .expect("load dup")
+        .ensemble
+        .state0
+        .reconstruct_full(&seq)
+        .expect("recon dup");
+    assert!(resolve_pv3dasm2_oligomer_context(&reader, cid_dup, &atoms_dup, 2048).is_none());
+
+    // 3. Multi-chain complex produces both interface_mask (<= 8 A) and cropped partner_context (<= 15 A).
+    let ctx = resolve_pv3dasm2_oligomer_context(&reader, cid_big, &atoms_big, 2048)
+        .expect("complex context");
+    let mask = ctx.interface_mask.as_deref().expect("interface mask");
+    assert!(mask[2]);
+    let partner = ctx.partner_context.as_ref().expect("partner context");
+    assert!(!partner.is_empty());
+    assert!(
+        partner.len() < seq.len(),
+        "15 A crop should exclude distant partner residues"
+    );
+    assert!(partner.chain_ids.iter().all(|&cid| cid >= 1));
+    assert_eq!(partner.atoms.len(), partner.residues.len());
+    assert_eq!(partner.atoms.len(), partner.chain_ids.len());
+
+    // 4. Tight budget strictly caps partner_len <= max_total - target_len (closest residues first).
+    let tight =
+        resolve_pv3dasm2_oligomer_context(&reader, cid_big, &atoms_big, atoms_big.len() + 3)
+            .expect("tight budget context");
+    assert!(tight.interface_mask.is_some());
+    let tight_partner = tight.partner_context.as_ref().expect("tight partner");
+    assert_eq!(tight_partner.len(), 3);
+
+    // 5. Exhausted budget (target_len >= max_total) fails closed to partner_context = None while
+    //    preserving the 8 A interface_mask.
+    let zero_budget =
+        resolve_pv3dasm2_oligomer_context(&reader, cid_big, &atoms_big, atoms_big.len())
+            .expect("zero budget context");
+    assert!(zero_budget.interface_mask.is_some());
+    assert!(zero_budget.partner_context.is_none());
+}

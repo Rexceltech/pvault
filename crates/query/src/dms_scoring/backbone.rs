@@ -2,9 +2,10 @@
 //! tied-ddG, 12.0 Å `Cα` contact prior, and `Indel3dContext` construction.
 
 use crate::reader::VaultSearchExt;
-use crate::service::structure3d::compute_pv3dasm2_oligomer_interface_mask;
+use crate::service::structure3d::resolve_pv3dasm2_oligomer_context;
 use crate::service::{
-    FitnessMpnnRoutingWeights, MappedMpnnWeights, score_fitness_tied_ddg_with_membrane_routing,
+    FitnessMpnnRoutingWeights, FitnessMpnnTargetInput, MappedMpnnWeights,
+    score_fitness_tied_ddg_with_membrane_routing,
 };
 use flate2::read::MultiGzDecoder;
 use pvault_3d::hse::{
@@ -13,14 +14,14 @@ use pvault_3d::hse::{
 };
 use pvault_3d::indel_3d::{Indel3dProfileInput, build_indel_3d_atom_sites};
 use pvault_3d::mpnn::{
-    MAX_MPNN_RESIDUES, MpnnBackboneInput, MpnnScratch, build_atom_membrane_labels,
+    MAX_MPNN_RESIDUES, MpnnPartnerContext, MpnnScratch, build_atom_membrane_labels,
 };
 use pvault_3d::nerf::{BackboneResidueAtoms, PolymerGapRun};
 use pvault_3d::pdb_ingest::{CompressionWrapping, parse_structure_bytes};
 use pvault_core::epistasis::{
     BatchMpnnContext, HoistedClusterEpistasisTable, HoistedColumn3dContacts, Indel3dAtomSite,
-    Indel3dContext, MpnnEnsembleScale, MpnnMembranePriorMode, MpnnScaleInput, MsaFusionContext,
-    SiteFusionReliability, build_tm_helix_mask, project_seq_mask_to_atoms,
+    Indel3dContext, MpnnConditioningProvenance, MpnnEnsembleScale, MpnnScaleInput,
+    MsaFusionContext, SiteFusionReliability, build_tm_helix_mask, project_seq_mask_to_atoms,
     project_table_patch_conservation_to_atoms,
 };
 use pvault_core::types::{
@@ -49,8 +50,10 @@ pub enum PdbSourcePolicy {
 
 const _: () = assert!(core::mem::size_of::<PdbSourcePolicy>() == 1);
 
-/// Reconstructed 3D backbone coordinates, modality-pure per-residue quality track, and optional
-/// `PV3DASM2` Biological Assembly 1 inter-chain oligomeric interface mask (`INV-MPNN-SITE-GATE-MULTINOISE-1`).
+/// Reconstructed 3D backbone coordinates, modality-pure per-residue quality track, optional
+/// `PV3DASM2` Biological Assembly 1 inter-chain oligomeric interface mask, and optional
+/// interface-cropped (`<= 15.0 Å` $C_\alpha$) Biological Assembly 1 partner backbone context
+/// (`INV-MPNN-SITE-GATE-MULTINOISE-1`, `INV-MPNN-MULTICHAIN-ASM-1`).
 #[derive(Clone, Debug)]
 pub struct ResolvedBackbone {
     pub residues: Vec<Residue>,
@@ -59,6 +62,7 @@ pub struct ResolvedBackbone {
     pub is_experimental: bool,
     pub quality_q: Vec<u8>,
     pub oligomer_interface_mask: Option<Vec<bool>>,
+    pub oligomer_partner_context: Option<MpnnPartnerContext>,
 }
 
 /// Precomputed WT-overlaid `ProteinMPNN` single-mutant `ddg_log_odds` (nats) and per-atom
@@ -166,6 +170,7 @@ pub fn load_standalone_pdb_backbone(
         is_experimental: resolved_source.is_experimental(),
         quality_q: quantized.quality_q,
         oligomer_interface_mask: None,
+        oligomer_partner_context: None,
     })
 }
 
@@ -180,6 +185,7 @@ pub fn resolve_p3d_backbone_for_seq(
     if wt.is_empty() {
         return None;
     }
+    let mpnn_budget = max_residues.min(MAX_MPNN_RESIDUES);
     let target_len = u16::try_from(wt.len()).ok();
     let mut hash_cids = p3d.resolve_join(CrossTableJoinKey::BySeqHash(SeqHash64::compute(wt)));
     if !hash_cids.is_empty() {
@@ -190,8 +196,9 @@ pub fn resolve_p3d_backbone_for_seq(
                 && let Ok(atoms0) = chain.ensemble.state0.reconstruct_full(&chain.residues)
                 && atoms0.len() == chain.residues.len()
             {
-                let oligomer_interface_mask =
-                    compute_pv3dasm2_oligomer_interface_mask(p3d, cid, &atoms0);
+                let (oligomer_interface_mask, oligomer_partner_context) =
+                    resolve_pv3dasm2_oligomer_context(p3d, cid, &atoms0, mpnn_budget)
+                        .map_or((None, None), |c| (c.interface_mask, c.partner_context));
                 return Some(ResolvedBackbone {
                     residues: chain.residues,
                     atoms0,
@@ -199,6 +206,7 @@ pub fn resolve_p3d_backbone_for_seq(
                     is_experimental: chain.source.is_experimental(),
                     quality_q: chain.ensemble.state0.quality_q,
                     oligomer_interface_mask,
+                    oligomer_partner_context,
                 });
             }
         }
@@ -219,8 +227,9 @@ pub fn resolve_p3d_backbone_for_seq(
             && let Ok(atoms0) = chain.ensemble.state0.reconstruct_full(&chain.residues)
             && atoms0.len() == chain.residues.len()
         {
-            let oligomer_interface_mask =
-                compute_pv3dasm2_oligomer_interface_mask(p3d, cid, &atoms0);
+            let (oligomer_interface_mask, oligomer_partner_context) =
+                resolve_pv3dasm2_oligomer_context(p3d, cid, &atoms0, mpnn_budget)
+                    .map_or((None, None), |c| (c.interface_mask, c.partner_context));
             return Some(ResolvedBackbone {
                 residues: chain.residues,
                 atoms0,
@@ -228,6 +237,7 @@ pub fn resolve_p3d_backbone_for_seq(
                 is_experimental: chain.source.is_experimental(),
                 quality_q: chain.ensemble.state0.quality_q,
                 oligomer_interface_mask,
+                oligomer_partner_context,
             });
         }
     }
@@ -263,7 +273,7 @@ fn build_atom_reliability_for_backbone(
     wt: &[Residue],
     wt_to_atom: &[Option<usize>],
     msa_patch: Option<(&HoistedClusterEpistasisTable, &[Option<usize>])>,
-    membrane_prior: MpnnMembranePriorMode,
+    provenance: MpnnConditioningProvenance,
 ) -> Vec<SiteFusionReliability> {
     let quality_track = PerResidue3dQuality::from_quality_q(bb.is_experimental, &bb.quality_q);
     let wt_tm_mask = build_tm_helix_mask(wt);
@@ -283,10 +293,8 @@ fn build_atom_reliability_for_backbone(
     if let Some(iface_mask) = bb.oligomer_interface_mask.as_deref() {
         overlay_oligomeric_interface_onto_reliability(iface_mask, &mut atom_reliability);
     }
-    if membrane_prior == MpnnMembranePriorMode::MembraneConditioned {
-        for slot in &mut atom_reliability {
-            slot.membrane = slot.membrane.with_membrane_mpnn_prior();
-        }
+    for slot in &mut atom_reliability {
+        slot.membrane = slot.membrane.with_provenance(provenance);
     }
     atom_reliability
 }
@@ -330,23 +338,56 @@ pub fn compute_wt_mpnn_context_from_backbone(
         return None;
     }
     let atom_membrane_labels = build_atom_membrane_labels(wt, &wt_to_atom, bb.atoms0.len());
-    let bb_input = MpnnBackboneInput::single_chain(&bb.atoms0).with_gap_runs(&bb.gap_runs);
     let mut scratch = MpnnScratch::default();
-    let (out, membrane_prior) = score_fitness_tied_ddg_with_membrane_routing(
+    let (out, provenance) = score_fitness_tied_ddg_with_membrane_routing(
         FitnessMpnnRoutingWeights::from_protein_handle(weights),
-        &bb_input,
-        &overlaid,
-        atom_membrane_labels.as_deref(),
+        &FitnessMpnnTargetInput {
+            target_atoms: &bb.atoms0,
+            target_gap_runs: &bb.gap_runs,
+            target_residues: &overlaid,
+            target_membrane_labels: atom_membrane_labels.as_deref(),
+            partner_context: bb.oligomer_partner_context.as_ref(),
+        },
         &mut scratch,
     )?;
     let atom_reliability =
-        build_atom_reliability_for_backbone(bb, wt, &wt_to_atom, msa_patch, membrane_prior);
+        build_atom_reliability_for_backbone(bb, wt, &wt_to_atom, msa_patch, provenance);
     Some(WtMpnnDdgContext {
         wt_to_atom,
         ddg_log_odds: out.ddg_log_odds,
         is_experimental: bb.is_experimental,
         atom_reliability,
     })
+}
+
+fn eval_optional_indel_mpnn(
+    bb: &ResolvedBackbone,
+    overlaid: &[Residue],
+    atom_membrane_labels: Option<&[pvault_3d::mpnn::MembraneResidueLabel]>,
+    mpnn_weights: Option<&MappedMpnnWeights>,
+) -> (Option<Vec<[f32; 20]>>, MpnnConditioningProvenance) {
+    mpnn_weights
+        .and_then(|weights| {
+            if bb.residues.len() > MAX_MPNN_RESIDUES {
+                return None;
+            }
+            let mut scratch = MpnnScratch::default();
+            score_fitness_tied_ddg_with_membrane_routing(
+                FitnessMpnnRoutingWeights::from_protein_handle(weights),
+                &FitnessMpnnTargetInput {
+                    target_atoms: &bb.atoms0,
+                    target_gap_runs: &bb.gap_runs,
+                    target_residues: overlaid,
+                    target_membrane_labels: atom_membrane_labels,
+                    partner_context: bb.oligomer_partner_context.as_ref(),
+                },
+                &mut scratch,
+            )
+        })
+        .map_or(
+            (None, MpnnConditioningProvenance::MONOMERIC_AQUEOUS),
+            |(o, prov)| (Some(o.ddg_log_odds), prov),
+        )
 }
 
 /// Builds the full `Indel3dContext` + optional `ProteinMPNN` ensemble bundle from a
@@ -413,31 +454,14 @@ pub fn build_indel_3d_bundle_from_backbone(
     };
     let msa_context = MsaFusionContext::from_table(table, wt_id_frac);
     let atom_membrane_labels = build_atom_membrane_labels(wt, &wt_to_atom, bb.atoms0.len());
-    let (mpnn_ddg_opt, membrane_prior) = mpnn_weights
-        .and_then(|weights| {
-            if bb.residues.len() > MAX_MPNN_RESIDUES {
-                return None;
-            }
-            let bb_input = MpnnBackboneInput::single_chain(&bb.atoms0).with_gap_runs(&bb.gap_runs);
-            let mut scratch = MpnnScratch::default();
-            score_fitness_tied_ddg_with_membrane_routing(
-                FitnessMpnnRoutingWeights::from_protein_handle(weights),
-                &bb_input,
-                &overlaid,
-                atom_membrane_labels.as_deref(),
-                &mut scratch,
-            )
-        })
-        .map_or(
-            (None, MpnnMembranePriorMode::AqueousFallback),
-            |(o, mode)| (Some(o.ddg_log_odds), mode),
-        );
+    let (mpnn_ddg_opt, provenance) =
+        eval_optional_indel_mpnn(bb, &overlaid, atom_membrane_labels.as_deref(), mpnn_weights);
     let atom_reliability = build_atom_reliability_for_backbone(
         bb,
         wt,
         &wt_to_atom,
         Some((table, &wt_to_col)),
-        membrane_prior,
+        provenance,
     );
 
     let indel_sites = build_indel_3d_atom_sites(&Indel3dProfileInput {

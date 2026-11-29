@@ -31,12 +31,16 @@ pub use crate::mpnn::kernel::MpnnScratch;
 pub use crate::mpnn::scoring::{
     DEFAULT_MULTINOISE_COMPANION_WEIGHT, DEFAULT_MULTINOISE_PRIMARY_WEIGHT, MpnnCausalOutput,
     MpnnEncodedBackbone, MpnnTiedDdgOutput, MpnnUnconditionalOutput, MpnnWeightedCheckpoint,
-    canonical_tied_decoding_order, combine_per_site_membrane_and_soluble_tied_ddg,
-    combine_tied_ddg_outputs, encode_backbone, encode_backbone_from_prepared,
-    encode_backbone_with_scratch, forward_causal, forward_causal_from_encoded,
-    score_sequence_causal_multi_order, score_sequence_causal_multi_order_from_encoded,
-    score_single_mutants_tied_ddg, score_single_mutants_tied_ddg_ensemble,
-    score_single_mutants_tied_ddg_from_encoded, score_single_mutants_tied_ddg_from_prepared,
+    canonical_tied_decoding_order, canonical_tied_decoding_order_with_context,
+    combine_per_site_membrane_and_soluble_tied_ddg, combine_tied_ddg_outputs, encode_backbone,
+    encode_backbone_from_prepared, encode_backbone_with_scratch, forward_causal,
+    forward_causal_from_encoded, score_sequence_causal_multi_order,
+    score_sequence_causal_multi_order_from_encoded, score_single_mutants_tied_ddg,
+    score_single_mutants_tied_ddg_ensemble, score_single_mutants_tied_ddg_from_encoded,
+    score_single_mutants_tied_ddg_from_prepared, score_single_mutants_tied_ddg_target_only,
+    score_single_mutants_tied_ddg_target_only_from_encoded,
+    score_single_mutants_tied_ddg_target_only_from_prepared,
+    score_single_mutants_tied_ddg_target_only_weighted_ensemble,
     score_single_mutants_tied_ddg_weighted_ensemble, tied_tree_bits, unconditional_probs,
     unconditional_probs_from_encoded,
 };
@@ -235,6 +239,182 @@ impl<'a> MpnnSequenceInput<'a> {
     pub const fn new(backbone: MpnnBackboneInput<'a>, residues: &'a [Residue]) -> Self {
         Self { backbone, residues }
     }
+}
+
+/// Interface-cropped (`<= 15.0 Å` $C_\alpha$) partner backbone context for multi-chain complex
+/// `ProteinMPNN` / `MembraneMPNN` conditioning (`INV-MPNN-MULTICHAIN-ASM-1`).
+///
+/// All coordinates live in the target chain's coordinate frame (`self_atoms` unchanged), each
+/// partner symmetry copy/chain carries a distinct contiguous `chain_id >= 1`, and non-contiguous
+/// cropped partner segments carry explicit `partner_gap_runs` so relative sequence-offset features
+/// never treat cropped jumps as covalent peptide bonds.
+#[derive(Clone, Debug)]
+pub struct MpnnPartnerContext {
+    /// Cropped partner heavy backbone atoms (`len == partner_len >= 1`).
+    pub atoms: Vec<BackboneResidueAtoms>,
+    /// Wild-type partner residue identities (`len == partner_len`).
+    pub residues: Vec<Residue>,
+    /// Contiguous per-partner-atom chain IDs (`>= 1`, distinct per Biological Assembly 1 partner op).
+    pub chain_ids: Vec<u16>,
+    /// Partner-local missing-density and interface-crop gap runs (`1 <= atom_idx < partner_len`,
+    /// strictly interior to a partner chain so `chain_ids[atom_idx] == chain_ids[atom_idx - 1]`).
+    pub partner_gap_runs: Vec<PolymerGapRun>,
+    /// Optional per-partner-atom transmembrane environment labels for `MembraneMPNN`
+    /// (`len == partner_len` when present; `None` when zero partner chains carry Hessa TM helices).
+    pub membrane_labels: Option<Vec<MembraneResidueLabel>>,
+}
+
+impl MpnnPartnerContext {
+    /// Number of partner context residues.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.atoms.len()
+    }
+
+    /// Returns `true` iff this context carries zero partner residues.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.atoms.is_empty()
+    }
+}
+
+/// Owned combined `[target || partner]` multi-chain backbone ready for target-only complex
+/// `ProteinMPNN` / `MembraneMPNN` scoring (`INV-MPNN-MULTICHAIN-ASM-1`).
+#[derive(Clone, Debug)]
+pub struct AssembledComplexBackbone {
+    pub target_len: usize,
+    pub atoms: Vec<BackboneResidueAtoms>,
+    pub residues: Vec<Residue>,
+    pub chain_ids: Vec<u16>,
+    pub gap_runs: Vec<PolymerGapRun>,
+    pub membrane_labels: Option<Vec<MembraneResidueLabel>>,
+}
+
+impl AssembledComplexBackbone {
+    /// Returns a borrowed [`MpnnBackboneInput`] over the full `[target || partner]` complex
+    /// (without membrane labels; attach labels explicitly for `MembraneMPNN`).
+    #[inline]
+    #[must_use]
+    pub fn as_backbone_input(&self) -> MpnnBackboneInput<'_> {
+        MpnnBackboneInput::single_chain(&self.atoms)
+            .with_chain_ids(&self.chain_ids)
+            .with_gap_runs(&self.gap_runs)
+    }
+
+    /// Returns a borrowed [`MpnnBackboneInput`] including per-residue membrane labels if present.
+    #[inline]
+    #[must_use]
+    pub fn as_backbone_input_with_membrane(&self) -> MpnnBackboneInput<'_> {
+        let mut bb = self.as_backbone_input();
+        if let Some(labels) = self.membrane_labels.as_deref() {
+            bb = bb.with_membrane_labels(labels);
+        }
+        bb
+    }
+}
+
+/// Cohesive borrowed target inputs for [`assemble_complex_backbone`].
+#[derive(Copy, Clone, Debug)]
+pub struct ComplexTargetSlice<'a> {
+    pub atoms: &'a [BackboneResidueAtoms],
+    pub gap_runs: &'a [PolymerGapRun],
+    pub residues: &'a [Residue],
+    pub membrane_labels: Option<&'a [MembraneResidueLabel]>,
+}
+
+/// Concatenates a target chain (`chain_id = 0`) with a validated [`MpnnPartnerContext`]
+/// (`chain_ids >= 1`), shifting partner-local `PolymerGapRun` indices by `+target_len` and
+/// enforcing `target_len + partner_len <= max_total_residues` (`INV-MPNN-MULTICHAIN-ASM-1`).
+///
+/// Fails closed (`None`) on empty target/partner, slice length mismatch, `chain_id == 0` in
+/// partner, budget overflow, or out-of-range shifted gap indices.
+#[must_use]
+pub fn assemble_complex_backbone(
+    target: &ComplexTargetSlice<'_>,
+    partner: &MpnnPartnerContext,
+    max_total_residues: usize,
+) -> Option<AssembledComplexBackbone> {
+    let target_len = target.atoms.len();
+    let partner_len = partner.atoms.len();
+    if target_len == 0
+        || partner_len == 0
+        || target.residues.len() != target_len
+        || partner.residues.len() != partner_len
+        || partner.chain_ids.len() != partner_len
+        || target
+            .membrane_labels
+            .is_some_and(|labels| labels.len() != target_len)
+        || partner
+            .membrane_labels
+            .as_deref()
+            .is_some_and(|labels| labels.len() != partner_len)
+    {
+        return None;
+    }
+    let total_len = target_len.checked_add(partner_len)?;
+    if total_len > max_total_residues || total_len > usize::from(u16::MAX) {
+        return None;
+    }
+    if partner.chain_ids.contains(&0) {
+        return None;
+    }
+
+    let mut atoms = Vec::with_capacity(total_len);
+    atoms.extend_from_slice(target.atoms);
+    atoms.extend_from_slice(&partner.atoms);
+
+    let mut residues = Vec::with_capacity(total_len);
+    residues.extend_from_slice(target.residues);
+    residues.extend_from_slice(&partner.residues);
+
+    let mut chain_ids = Vec::with_capacity(total_len);
+    chain_ids.resize(target_len, 0);
+    chain_ids.extend_from_slice(&partner.chain_ids);
+
+    let mut gap_runs = Vec::with_capacity(target.gap_runs.len() + partner.partner_gap_runs.len());
+    for &g in target.gap_runs {
+        let idx = usize::from(g.atom_idx);
+        if idx == 0 || idx >= target_len {
+            return None;
+        }
+        gap_runs.push(g);
+    }
+    for &g in &partner.partner_gap_runs {
+        let p_idx = usize::from(g.atom_idx);
+        if p_idx == 0 || p_idx >= partner_len {
+            return None;
+        }
+        if partner.chain_ids[p_idx] != partner.chain_ids[p_idx - 1] {
+            return None;
+        }
+        let shifted = u16::try_from(target_len.checked_add(p_idx)?).ok()?;
+        gap_runs.push(PolymerGapRun {
+            atom_idx: shifted,
+            missing_residues: g.missing_residues,
+        });
+    }
+
+    let membrane_labels = target.membrane_labels.map(|t_labels| {
+        let mut combined = Vec::with_capacity(total_len);
+        combined.extend_from_slice(t_labels);
+        if let Some(p_labels) = partner.membrane_labels.as_deref() {
+            combined.extend_from_slice(p_labels);
+        } else {
+            combined.resize(total_len, MembraneResidueLabel::Soluble);
+        }
+        combined
+    });
+
+    Some(AssembledComplexBackbone {
+        target_len,
+        atoms,
+        residues,
+        chain_ids,
+        gap_runs,
+        membrane_labels,
+    })
 }
 
 /// Fail-closed input validation errors for `ProteinMPNN` / `SolubleMPNN` inference.

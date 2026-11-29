@@ -14,9 +14,10 @@ pub use pvault_storage::p3d::{
 };
 pub(crate) use resolve::filter_biological_cofactors;
 pub use resolve::{
-    AfdbDisorderRankKey, BidirectionalCompleteTier, StructuralAccuracyTier, TargetCompletenessTier,
-    TemplateCoverageTier, TemplateIdentityTier, TemplateRankKey,
-    compute_pv3dasm2_oligomer_interface_mask, optimistic_target_cov_pct,
-    order_service_refs_for_accession, order_services_for_accession,
+    AfdbDisorderRankKey, BidirectionalCompleteTier, MPNN_PARTNER_INTERFACE_CROP_CUTOFF_A,
+    Pv3dAsm2OligomerContext, StructuralAccuracyTier, TargetCompletenessTier, TemplateCoverageTier,
+    TemplateIdentityTier, TemplateRankKey, compute_pv3dasm2_oligomer_interface_mask,
+    optimistic_target_cov_pct, order_service_refs_for_accession, order_services_for_accession,
+    resolve_pv3dasm2_oligomer_context,
 };
 pub use search_3di::{Structural3DiQueryServices, execute_3di_search_with_services};

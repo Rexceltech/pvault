@@ -8,11 +8,15 @@
 
 use memmap2::Mmap;
 use pvault_3d::mpnn::{
-    MembraneResidueLabel, MpnnBackboneInput, MpnnConfig, MpnnFormatError, MpnnModelKind,
-    MpnnScratch, MpnnSequenceInput, MpnnTiedDdgOutput, MpnnWeightsProof, MpnnWeightsView,
-    score_single_mutants_tied_ddg, validate_mpnn_bytes,
+    ComplexTargetSlice, MAX_MPNN_RESIDUES, MembraneResidueLabel, MpnnBackboneInput, MpnnConfig,
+    MpnnFormatError, MpnnModelKind, MpnnPartnerContext, MpnnScratch, MpnnSequenceInput,
+    MpnnTiedDdgOutput, MpnnWeightsProof, MpnnWeightsView, assemble_complex_backbone,
+    score_single_mutants_tied_ddg_target_only, validate_mpnn_bytes,
 };
-use pvault_core::epistasis::MpnnMembranePriorMode;
+use pvault_3d::nerf::{BackboneResidueAtoms, PolymerGapRun};
+use pvault_core::epistasis::{
+    MpnnComplexConditioningMode, MpnnConditioningProvenance, MpnnMembranePriorMode,
+};
 use pvault_core::types::Residue;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -650,27 +654,41 @@ impl<'a> FitnessMpnnRoutingWeights<'a> {
     }
 }
 
+/// Cohesive borrowed target + optional `PV3DASM2` Biological Assembly 1 partner inputs for
+/// [`score_fitness_tied_ddg_with_membrane_routing`] (`INV-MPNN-MULTICHAIN-ASM-1`).
+#[derive(Copy, Clone, Debug)]
+pub struct FitnessMpnnTargetInput<'a> {
+    pub target_atoms: &'a [BackboneResidueAtoms],
+    pub target_gap_runs: &'a [PolymerGapRun],
+    pub target_residues: &'a [Residue],
+    pub target_membrane_labels: Option<&'a [MembraneResidueLabel]>,
+    pub partner_context: Option<&'a MpnnPartnerContext>,
+}
+
 fn score_protein_tied_ddg_from_prepared(
     prot_w: &MappedMpnnWeights,
     prepared: &pvault_3d::mpnn::PreparedBackboneFeatures,
     overlaid_residues: &[Residue],
+    target_len: usize,
     scratch: &mut MpnnScratch,
 ) -> Option<MpnnTiedDdgOutput> {
     let primary_view = prot_w.primary_view().ok()?;
-    let primary_out = pvault_3d::mpnn::score_single_mutants_tied_ddg_from_prepared(
+    let primary_out = pvault_3d::mpnn::score_single_mutants_tied_ddg_target_only_from_prepared(
         &primary_view,
         prepared,
         overlaid_residues,
+        target_len,
         scratch,
     )
     .ok()?;
     let Some(comp_view) = prot_w.companion().and_then(|c| c.primary_view().ok()) else {
         return Some(primary_out);
     };
-    let comp_out = pvault_3d::mpnn::score_single_mutants_tied_ddg_from_prepared(
+    let comp_out = pvault_3d::mpnn::score_single_mutants_tied_ddg_target_only_from_prepared(
         &comp_view,
         prepared,
         overlaid_residues,
+        target_len,
         scratch,
     )
     .ok()?;
@@ -687,32 +705,18 @@ fn score_protein_tied_ddg_from_prepared(
     .ok()
 }
 
-/// Canonical fail-closed fitness tied-ddG router shared across `dms_scoring::backbone` and
-/// external fitness-scoring callers (`INV-MPNN-MEMBRANE-1`).
-///
-/// - When `atom_membrane_labels` is `Some(labels)` and a validated [`MpnnModelKind::MembraneMpnn`]
-///   handle is resolved:
-///   - If a validated `ProteinMPNN` handle is also installed, extracts [`PreparedBackboneFeatures`]
-///     **once** and combines per biophysical residue environment (`Soluble -> 1.0 * ProteinMPNN`
-///     multi-noise ensemble; `Buried | Interface -> 0.5 * MembraneMPNN + 0.5 * ProteinMPNN`) via
-///     [`combine_per_site_membrane_and_soluble_tied_ddg`].
-///   - If only standalone `MembraneMPNN` is installed, evaluates `MembraneMPNN` in a single pass.
-///     Returns [`MpnnMembranePriorMode::MembraneConditioned`].
-/// - Otherwise evaluates strictly [`MpnnModelKind::ProteinMpnn`] (`v_48_020` + optional `v_48_002`),
-///   failing closed to `None` if absent or if a non-`ProteinMpnn` handle is passed for a soluble
-///   chain, and returns [`MpnnMembranePriorMode::AqueousFallback`].
-#[must_use]
-pub fn score_fitness_tied_ddg_with_membrane_routing(
+fn score_fitness_backbone_with_membrane_routing(
     weights: FitnessMpnnRoutingWeights<'_>,
     backbone: &MpnnBackboneInput<'_>,
-    overlaid_residues: &[Residue],
-    atom_membrane_labels: Option<&[MembraneResidueLabel]>,
+    full_residues: &[Residue],
+    target_len: usize,
+    full_membrane_labels: Option<&[MembraneResidueLabel]>,
     scratch: &mut MpnnScratch,
 ) -> Option<(MpnnTiedDdgOutput, MpnnMembranePriorMode)> {
     let effective_membrane = weights
         .membrane
         .or_else(|| weights.protein.and_then(|p| p.membrane().map(Arc::as_ref)));
-    if let (Some(labels), Some(mem_w)) = (atom_membrane_labels, effective_membrane)
+    if let (Some(labels), Some(mem_w)) = (full_membrane_labels, effective_membrane)
         && mem_w.model_kind() == MpnnModelKind::MembraneMpnn
     {
         let mem_view = mem_w.primary_view().ok()?;
@@ -733,38 +737,50 @@ pub fn score_fitness_tied_ddg_with_membrane_routing(
                     scratch,
                 )
                 .ok()?;
-                let mem_out = pvault_3d::mpnn::score_single_mutants_tied_ddg_from_prepared(
-                    &mem_view,
-                    &prepared,
-                    overlaid_residues,
-                    scratch,
-                )
-                .ok()?;
+                let mem_out =
+                    pvault_3d::mpnn::score_single_mutants_tied_ddg_target_only_from_prepared(
+                        &mem_view,
+                        &prepared,
+                        full_residues,
+                        target_len,
+                        scratch,
+                    )
+                    .ok()?;
                 let prot_out = score_protein_tied_ddg_from_prepared(
                     prot_w,
                     &prepared,
-                    overlaid_residues,
+                    full_residues,
+                    target_len,
                     scratch,
                 )?;
                 (mem_out, prot_out)
             } else {
-                let mem_seq = MpnnSequenceInput::new(mem_bb, overlaid_residues);
-                let mem_out = score_single_mutants_tied_ddg(&mem_view, &mem_seq, scratch).ok()?;
+                let mem_seq = MpnnSequenceInput::new(mem_bb, full_residues);
+                let mem_out = score_single_mutants_tied_ddg_target_only(
+                    &mem_view, &mem_seq, target_len, scratch,
+                )
+                .ok()?;
                 let prot_view = prot_w.view().ok()?;
-                let prot_seq = MpnnSequenceInput::new(*backbone, overlaid_residues);
-                let prot_out =
-                    score_single_mutants_tied_ddg(&prot_view, &prot_seq, scratch).ok()?;
+                let prot_seq = MpnnSequenceInput::new(*backbone, full_residues);
+                let prot_out = score_single_mutants_tied_ddg_target_only(
+                    &prot_view, &prot_seq, target_len, scratch,
+                )
+                .ok()?;
                 (mem_out, prot_out)
             };
             let combined = pvault_3d::mpnn::combine_per_site_membrane_and_soluble_tied_ddg(
-                &mem_out, &prot_out, labels,
+                &mem_out,
+                &prot_out,
+                &labels[..target_len],
             )
             .ok()?;
             return Some((combined, MpnnMembranePriorMode::MembraneConditioned));
         }
 
-        let seq_input = MpnnSequenceInput::new(mem_bb, overlaid_residues);
-        let out = score_single_mutants_tied_ddg(&mem_view, &seq_input, scratch).ok()?;
+        let seq_input = MpnnSequenceInput::new(mem_bb, full_residues);
+        let out =
+            score_single_mutants_tied_ddg_target_only(&mem_view, &seq_input, target_len, scratch)
+                .ok()?;
         return Some((out, MpnnMembranePriorMode::MembraneConditioned));
     }
 
@@ -773,9 +789,79 @@ pub fn score_fitness_tied_ddg_with_membrane_routing(
         return None;
     }
     let view = prot_w.view().ok()?;
-    let seq_input = MpnnSequenceInput::new(*backbone, overlaid_residues);
-    let out = score_single_mutants_tied_ddg(&view, &seq_input, scratch).ok()?;
+    let seq_input = MpnnSequenceInput::new(*backbone, full_residues);
+    let out =
+        score_single_mutants_tied_ddg_target_only(&view, &seq_input, target_len, scratch).ok()?;
     Some((out, MpnnMembranePriorMode::AqueousFallback))
+}
+
+/// Canonical fail-closed fitness tied-ddG router shared across `dms_scoring::backbone` and
+/// external fitness-scoring callers (`INV-MPNN-MEMBRANE-1`, `INV-MPNN-MULTICHAIN-ASM-1`).
+///
+/// - When `input.partner_context` is `Some(partner)` and `target_len + partner.len() <= MAX_MPNN_RESIDUES`,
+///   assembles the combined `[target || partner]` complex once (`chain_id = 0` target, distinct
+///   `chain_ids >= 1` partners, cropped partner `PolymerGapRun`s), encodes shared
+///   [`PreparedBackboneFeatures`] once across `MembraneMPNN` + `ProteinMPNN` (`v_48_020` + `v_48_002`),
+///   decodes strictly `0..target_len`, and stamps [`MpnnComplexConditioningMode::BioAssemblyComplex`].
+/// - Otherwise runs the exact zero-overhead monomeric path (`0.0 ULP` unchanged) and stamps
+///   [`MpnnComplexConditioningMode::MonomericFallback`].
+#[must_use]
+pub fn score_fitness_tied_ddg_with_membrane_routing(
+    weights: FitnessMpnnRoutingWeights<'_>,
+    input: &FitnessMpnnTargetInput<'_>,
+    scratch: &mut MpnnScratch,
+) -> Option<(MpnnTiedDdgOutput, MpnnConditioningProvenance)> {
+    let target_len = input.target_atoms.len();
+    if target_len == 0 || input.target_residues.len() != target_len {
+        return None;
+    }
+    if let Some(partner) = input.partner_context
+        && let Some(assembled) = assemble_complex_backbone(
+            &ComplexTargetSlice {
+                atoms: input.target_atoms,
+                gap_runs: input.target_gap_runs,
+                residues: input.target_residues,
+                membrane_labels: input.target_membrane_labels,
+            },
+            partner,
+            MAX_MPNN_RESIDUES,
+        )
+    {
+        let bb = assembled.as_backbone_input();
+        let (out, membrane_prior) = score_fitness_backbone_with_membrane_routing(
+            weights,
+            &bb,
+            &assembled.residues,
+            assembled.target_len,
+            assembled.membrane_labels.as_deref(),
+            scratch,
+        )?;
+        return Some((
+            out,
+            MpnnConditioningProvenance::new(
+                membrane_prior,
+                MpnnComplexConditioningMode::BioAssemblyComplex,
+            ),
+        ));
+    }
+
+    let bb =
+        MpnnBackboneInput::single_chain(input.target_atoms).with_gap_runs(input.target_gap_runs);
+    let (out, membrane_prior) = score_fitness_backbone_with_membrane_routing(
+        weights,
+        &bb,
+        input.target_residues,
+        target_len,
+        input.target_membrane_labels,
+        scratch,
+    )?;
+    Some((
+        out,
+        MpnnConditioningProvenance::new(
+            membrane_prior,
+            MpnnComplexConditioningMode::MonomericFallback,
+        ),
+    ))
 }
 
 #[cfg(test)]
@@ -1035,7 +1121,6 @@ mod tests {
         let seq = [Residue::A; 6];
         let angles = [(-1.05_f32, -0.78, core::f32::consts::PI); 6];
         let atoms = pvault_3d::nerf::synthesize_ideal_backbone(&seq, &angles);
-        let bb = MpnnBackboneInput::single_chain(&atoms);
         let mut scratch = MpnnScratch::new();
         assert!(
             score_fitness_tied_ddg_with_membrane_routing(
@@ -1043,12 +1128,78 @@ mod tests {
                     protein: Some(&mem),
                     membrane: Some(&mem),
                 },
-                &bb,
-                &seq,
-                None,
+                &FitnessMpnnTargetInput {
+                    target_atoms: &atoms,
+                    target_gap_runs: &[],
+                    target_residues: &seq,
+                    target_membrane_labels: None,
+                    partner_context: None,
+                },
                 &mut scratch,
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn test_fitness_routing_stamps_bioassembly_complex_vs_monomeric_provenance() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let prot_path = tmp.path().join(PROTEIN_MPNN_WEIGHTS_FILENAME);
+        write_tiny_pvmpnn_with_k(&prot_path, MpnnModelKind::ProteinMpnn, 4);
+        let prot = MappedMpnnWeights::open_path(&prot_path, Some(MpnnModelKind::ProteinMpnn))
+            .expect("open prot");
+        let seq = [Residue::L; 6];
+        let angles = [(-1.05_f32, -0.78, core::f32::consts::PI); 6];
+        let atoms = pvault_3d::nerf::synthesize_ideal_backbone(&seq, &angles);
+        let mut partner_atoms = atoms.clone();
+        for a in &mut partner_atoms {
+            for pt in [&mut a.n, &mut a.ca, &mut a.c, &mut a.o, &mut a.cb] {
+                pt[1] += 6.0;
+            }
+        }
+        let partner = MpnnPartnerContext {
+            atoms: partner_atoms,
+            residues: seq.to_vec(),
+            chain_ids: vec![1u16; 6],
+            partner_gap_runs: Vec::new(),
+            membrane_labels: None,
+        };
+        let mut scratch = MpnnScratch::new();
+
+        let (mono_out, mono_prov) = score_fitness_tied_ddg_with_membrane_routing(
+            FitnessMpnnRoutingWeights::from_protein_handle(&prot),
+            &FitnessMpnnTargetInput {
+                target_atoms: &atoms,
+                target_gap_runs: &[],
+                target_residues: &seq,
+                target_membrane_labels: None,
+                partner_context: None,
+            },
+            &mut scratch,
+        )
+        .expect("mono ok");
+        assert_eq!(mono_out.ddg_log_odds.len(), 6);
+        assert_eq!(
+            mono_prov.complex_conditioning,
+            MpnnComplexConditioningMode::MonomericFallback
+        );
+
+        let (cplx_out, cplx_prov) = score_fitness_tied_ddg_with_membrane_routing(
+            FitnessMpnnRoutingWeights::from_protein_handle(&prot),
+            &FitnessMpnnTargetInput {
+                target_atoms: &atoms,
+                target_gap_runs: &[],
+                target_residues: &seq,
+                target_membrane_labels: None,
+                partner_context: Some(&partner),
+            },
+            &mut scratch,
+        )
+        .expect("complex ok");
+        assert_eq!(cplx_out.ddg_log_odds.len(), 6);
+        assert_eq!(
+            cplx_prov.complex_conditioning,
+            MpnnComplexConditioningMode::BioAssemblyComplex
         );
     }
 }

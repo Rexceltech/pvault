@@ -4008,7 +4008,7 @@ fn rm153_adaptive_mpnn_weight_monotonicity_in_msa_and_burial() {
     let buried_ordered = SiteFusionReliability {
         hse_up: 18,
         confidence: SiteStructuralConfidence::ExperimentalOrdered,
-        membrane: SiteMembraneContext::Soluble,
+        membrane: SiteMembraneContext::SOLUBLE,
         ..SiteFusionReliability::NEUTRAL
     };
 
@@ -4054,7 +4054,7 @@ fn rm153_adaptive_mpnn_weight_monotonicity_in_msa_and_burial() {
             SiteFusionReliability {
                 hse_up: hse,
                 confidence: SiteStructuralConfidence::ExperimentalOrdered,
-                membrane: SiteMembraneContext::Soluble,
+                membrane: SiteMembraneContext::SOLUBLE,
                 ..SiteFusionReliability::NEUTRAL
             },
         );
@@ -4081,7 +4081,7 @@ fn rm153_adaptive_mpnn_weight_plddt_sentinels_tm_and_fail_closed() {
         let site = SiteFusionReliability {
             hse_up: 18,
             confidence: conf,
-            membrane: SiteMembraneContext::Soluble,
+            membrane: SiteMembraneContext::SOLUBLE,
             ..SiteFusionReliability::NEUTRAL
         };
         let w = adaptive_mpnn_weight(deep_msa, site);
@@ -4106,11 +4106,11 @@ fn rm153_adaptive_mpnn_weight_plddt_sentinels_tm_and_fail_closed() {
     let tm_site = SiteFusionReliability {
         hse_up: 16,
         confidence: SiteStructuralConfidence::ExperimentalOrdered,
-        membrane: SiteMembraneContext::TransmembraneHelix,
+        membrane: SiteMembraneContext::TRANSMEMBRANE_HELIX,
         ..SiteFusionReliability::NEUTRAL
     };
     let sol_site = SiteFusionReliability {
-        membrane: SiteMembraneContext::Soluble,
+        membrane: SiteMembraneContext::SOLUBLE,
         ..tm_site
     };
     assert!(
@@ -4122,7 +4122,7 @@ fn rm153_adaptive_mpnn_weight_plddt_sentinels_tm_and_fail_closed() {
     let zero_plddt = SiteFusionReliability {
         hse_up: 18,
         confidence: SiteStructuralConfidence::PredictedPlddt(0),
-        membrane: SiteMembraneContext::Soluble,
+        membrane: SiteMembraneContext::SOLUBLE,
         ..SiteFusionReliability::NEUTRAL
     };
     let sentinel_plddt = SiteFusionReliability {
@@ -4206,7 +4206,7 @@ fn rm153_weighted_welford_zero_guard_and_scale_invariance() {
         SiteFusionReliability {
             hse_up: 4,
             confidence: SiteStructuralConfidence::PredictedPlddt(0),
-            membrane: SiteMembraneContext::Soluble,
+            membrane: SiteMembraneContext::SOLUBLE,
             ..SiteFusionReliability::NEUTRAL
         };
         n
@@ -4215,7 +4215,7 @@ fn rm153_weighted_welford_zero_guard_and_scale_invariance() {
         *slot = SiteFusionReliability {
             hse_up: 18,
             confidence: SiteStructuralConfidence::PredictedPlddt(92),
-            membrane: SiteMembraneContext::Soluble,
+            membrane: SiteMembraneContext::SOLUBLE,
             ..SiteFusionReliability::NEUTRAL
         };
     }
@@ -4236,7 +4236,7 @@ fn rm153_weighted_welford_zero_guard_and_scale_invariance() {
         SiteFusionReliability {
             hse_up: 4,
             confidence: SiteStructuralConfidence::PredictedPlddt(0),
-            membrane: SiteMembraneContext::Soluble,
+            membrane: SiteMembraneContext::SOLUBLE,
             ..SiteFusionReliability::NEUTRAL
         };
         n
@@ -4277,7 +4277,7 @@ fn build_rm153_leading_zero_reliability(n: usize) -> Vec<SiteFusionReliability> 
         SiteFusionReliability {
             hse_up: 4,
             confidence: SiteStructuralConfidence::PredictedPlddt(0),
-            membrane: SiteMembraneContext::Soluble,
+            membrane: SiteMembraneContext::SOLUBLE,
             ..SiteFusionReliability::NEUTRAL
         };
         n
@@ -4286,7 +4286,7 @@ fn build_rm153_leading_zero_reliability(n: usize) -> Vec<SiteFusionReliability> 
         *slot = SiteFusionReliability {
             hse_up: 18,
             confidence: SiteStructuralConfidence::PredictedPlddt(92),
-            membrane: SiteMembraneContext::Soluble,
+            membrane: SiteMembraneContext::SOLUBLE,
             ..SiteFusionReliability::NEUTRAL
         };
     }
@@ -4436,7 +4436,7 @@ fn rm153_conservation_partition_protects_exposed_hotspots_and_fails_closed_shall
     let exposed = SiteFusionReliability {
         hse_up: 3,
         confidence: SiteStructuralConfidence::ExperimentalOrdered,
-        membrane: SiteMembraneContext::Soluble,
+        membrane: SiteMembraneContext::SOLUBLE,
         ..SiteFusionReliability::NEUTRAL
     };
 
@@ -4682,7 +4682,7 @@ fn rm156_optional_unit_q8_long_coil_and_escott_partition_monotonicity() {
     let base = SiteFusionReliability {
         hse_up: 4,
         confidence: SiteStructuralConfidence::ExperimentalOrdered,
-        membrane: SiteMembraneContext::Soluble,
+        membrane: SiteMembraneContext::SOLUBLE,
         circular_variance: OptionalUnitQ8::NONE,
         patch_conservation: OptionalUnitQ8::NONE,
     };
@@ -4836,14 +4836,14 @@ fn a3_negative_and_neutral_ddg_bit_identical_to_symmetric_blend() {
         Some(SiteFusionReliability {
             hse_up: 18,
             confidence: SiteStructuralConfidence::ExperimentalOrdered,
-            membrane: SiteMembraneContext::Soluble,
+            membrane: SiteMembraneContext::SOLUBLE,
             circular_variance: OptionalUnitQ8::from_unit_f32(0.90),
             patch_conservation: OptionalUnitQ8::from_unit_f32(0.95),
         }),
         Some(SiteFusionReliability {
             hse_up: 2,
             confidence: SiteStructuralConfidence::PredictedPlddt(88),
-            membrane: SiteMembraneContext::Soluble,
+            membrane: SiteMembraneContext::SOLUBLE,
             circular_variance: OptionalUnitQ8::from_unit_f32(0.30),
             patch_conservation: OptionalUnitQ8::NONE,
         }),
@@ -4878,7 +4878,7 @@ fn a3_c0_continuity_at_ddg_zero_msa_zero_and_pairwise_residual() {
     let cleft_site = SiteFusionReliability {
         hse_up: 16,
         confidence: SiteStructuralConfidence::ExperimentalOrdered,
-        membrane: SiteMembraneContext::Soluble,
+        membrane: SiteMembraneContext::SOLUBLE,
         circular_variance: OptionalUnitQ8::from_unit_f32(0.85),
         patch_conservation: OptionalUnitQ8::from_unit_f32(0.92),
     };
@@ -4982,14 +4982,14 @@ fn a3_monotonicity_wt_zero_point_and_conserved_cleft_suppression() {
     let cleft = SiteFusionReliability {
         hse_up: 18,
         confidence: SiteStructuralConfidence::ExperimentalOrdered,
-        membrane: SiteMembraneContext::Soluble,
+        membrane: SiteMembraneContext::SOLUBLE,
         circular_variance: OptionalUnitQ8::from_unit_f32(0.90),
         patch_conservation: OptionalUnitQ8::from_unit_f32(0.90),
     };
     let variable = SiteFusionReliability {
         hse_up: 18,
         confidence: SiteStructuralConfidence::ExperimentalOrdered,
-        membrane: SiteMembraneContext::Soluble,
+        membrane: SiteMembraneContext::SOLUBLE,
         circular_variance: OptionalUnitQ8::from_unit_f32(0.90),
         patch_conservation: OptionalUnitQ8::NONE,
     };
@@ -5411,7 +5411,7 @@ fn crit06_pred_indep_renormalization_conserves_weights_and_preserves_pred_total(
     let site = Some(SiteFusionReliability {
         hse_up: 14,
         confidence: SiteStructuralConfidence::ExperimentalOrdered,
-        membrane: SiteMembraneContext::Soluble,
+        membrane: SiteMembraneContext::SOLUBLE,
         circular_variance: OptionalUnitQ8::from_unit_f32(0.80),
         patch_conservation: OptionalUnitQ8::from_unit_f32(0.70),
     });

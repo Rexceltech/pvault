@@ -869,3 +869,132 @@ fn real_mit_membranempnn_biophysical_helix_label_sensitivity() {
         "expected strong Buried hydrophobic shift (>+0.2) & charged suppression (<-0.5), got d_hyd={d_hyd:+.4}, d_chg={d_chg:+.4}"
     );
 }
+
+fn build_packed_homodimer_helices(
+    seq: &[Residue],
+    sep_a: f32,
+) -> (
+    Vec<pvault_3d::nerf::BackboneResidueAtoms>,
+    Vec<pvault_3d::nerf::BackboneResidueAtoms>,
+) {
+    let angles = vec![(-1.05_f32, -0.78, core::f32::consts::PI); seq.len()];
+    let h0 = synthesize_ideal_backbone(seq, &angles);
+    let last = h0.len() - 1;
+    let axis_raw = [
+        h0[last].ca[0] - h0[0].ca[0],
+        h0[last].ca[1] - h0[0].ca[1],
+        h0[last].ca[2] - h0[0].ca[2],
+    ];
+    let axis_norm =
+        (axis_raw[0] * axis_raw[0] + axis_raw[1] * axis_raw[1] + axis_raw[2] * axis_raw[2]).sqrt();
+    let ax = [
+        axis_raw[0] / axis_norm,
+        axis_raw[1] / axis_norm,
+        axis_raw[2] / axis_norm,
+    ];
+    let up = if ax[2].abs() < 0.9 {
+        [0.0_f32, 0.0, 1.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let orth_raw = [
+        ax[1] * up[2] - ax[2] * up[1],
+        ax[2] * up[0] - ax[0] * up[2],
+        ax[0] * up[1] - ax[1] * up[0],
+    ];
+    let orth_norm =
+        (orth_raw[0] * orth_raw[0] + orth_raw[1] * orth_raw[1] + orth_raw[2] * orth_raw[2]).sqrt();
+    let shift = [
+        orth_raw[0] / orth_norm * sep_a,
+        orth_raw[1] / orth_norm * sep_a,
+        orth_raw[2] / orth_norm * sep_a,
+    ];
+    let h1 = h0
+        .iter()
+        .map(|a| {
+            let add = |p: [f32; 3]| [p[0] + shift[0], p[1] + shift[1], p[2] + shift[2]];
+            pvault_3d::nerf::BackboneResidueAtoms {
+                n: add(a.n),
+                ca: add(a.ca),
+                c: add(a.c),
+                o: add(a.o),
+                cb: add(a.cb),
+            }
+        })
+        .collect();
+    (h0, h1)
+}
+
+#[test]
+fn real_mit_proteinmpnn_homodimer_interface_burial_shift() {
+    let Some(path) = resolve_optional_mpnn_weight("proteinmpnn_v48_020.pvmpnn") else {
+        return;
+    };
+    let raw = std::fs::read(&path).expect("read proteinmpnn_v48_020.pvmpnn");
+    let aligned = AlignedWeightsBuf::from_slice(&raw);
+    let weights = aligned.as_view().expect("valid ProteinMpnn PVMPNN01");
+    let mut scratch = MpnnScratch::new();
+
+    let seq = [Residue::L; 24];
+    let (h0, h1) = build_packed_homodimer_helices(&seq, 7.5);
+
+    let mono_in = MpnnSequenceInput::new(MpnnBackboneInput::single_chain(&h0), &seq);
+    let mono_out = score_single_mutants_tied_ddg(&weights, &mono_in, &mut scratch).expect("mono");
+
+    let mut complex_atoms = h0.clone();
+    complex_atoms.extend_from_slice(&h1);
+    let mut complex_seq = seq.to_vec();
+    complex_seq.extend_from_slice(&seq);
+    let mut chain_ids = vec![0u16; 24];
+    chain_ids.resize(48, 1u16);
+    let complex_bb = MpnnBackboneInput::single_chain(&complex_atoms).with_chain_ids(&chain_ids);
+    let complex_in = MpnnSequenceInput::new(complex_bb, &complex_seq);
+    let complex_out = pvault_3d::mpnn::score_single_mutants_tied_ddg_target_only(
+        &weights,
+        &complex_in,
+        24,
+        &mut scratch,
+    )
+    .expect("complex");
+    assert_eq!(complex_out.ddg_log_odds.len(), 24);
+
+    let mut iface_positions = Vec::new();
+    for (i, a) in h0.iter().enumerate().take(20).skip(4) {
+        let cb = pvault_3d::mpnn::dauparas_virtual_cb(a);
+        let min_d2 = h1
+            .iter()
+            .map(|b| {
+                let dx = cb[0] - b.ca[0];
+                let dy = cb[1] - b.ca[1];
+                let dz = cb[2] - b.ca[2];
+                dx * dx + dy * dy + dz * dz
+            })
+            .fold(f32::INFINITY, f32::min);
+        if min_d2 < 6.5 * 6.5 {
+            iface_positions.push(i);
+        }
+    }
+    assert!(
+        !iface_positions.is_empty(),
+        "expected >= 1 buried homodimer interface residue facing partner helix"
+    );
+
+    let hyd = [4usize, 7, 9, 10, 17];
+    let chg = [2usize, 3, 8, 14];
+    let mut d_hyd_sum = 0.0_f32;
+    let mut d_chg_sum = 0.0_f32;
+    for &pos in &iface_positions {
+        for &a in &hyd {
+            d_hyd_sum += complex_out.log_probs[pos][a] - mono_out.log_probs[pos][a];
+        }
+        for &a in &chg {
+            d_chg_sum += complex_out.log_probs[pos][a] - mono_out.log_probs[pos][a];
+        }
+    }
+    let d_hyd = d_hyd_sum / (iface_positions.len() * hyd.len()) as f32;
+    let d_chg = d_chg_sum / (iface_positions.len() * chg.len()) as f32;
+    assert!(
+        d_hyd > 0.15 && d_chg < -0.25,
+        "expected buried homodimer interface hydrophobic shift (>+0.15) & charged suppression (<-0.25), got d_hyd={d_hyd:+.4}, d_chg={d_chg:+.4}"
+    );
+}

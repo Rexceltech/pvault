@@ -762,9 +762,9 @@ pub fn build_site_fusion_reliability_track(
                 }
             };
             let membrane = if is_mask_set(inp.tm_atom_mask, idx) {
-                SiteMembraneContext::TransmembraneHelix
+                SiteMembraneContext::TRANSMEMBRANE_HELIX
             } else {
-                SiteMembraneContext::Soluble
+                SiteMembraneContext::SOLUBLE
             };
             let patch_conservation = patch_scores
                 .as_deref()

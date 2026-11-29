@@ -1777,8 +1777,8 @@ fn rm153_compute_hse_up_counts_and_site_fusion_reliability_track_parity() {
         SiteStructuralConfidence::PredictedPlddt(255)
     );
     assert_eq!(track[1].confidence.confidence_factor(), 0.0);
-    assert_eq!(track[12].membrane, SiteMembraneContext::TransmembraneHelix);
-    assert_eq!(track[2].membrane, SiteMembraneContext::Soluble);
+    assert_eq!(track[12].membrane, SiteMembraneContext::TRANSMEMBRANE_HELIX);
+    assert_eq!(track[2].membrane, SiteMembraneContext::SOLUBLE);
     assert_eq!(track[12].hse_up, hse_fast[12]);
     assert!(track[12].circular_variance.is_some());
 
@@ -1797,7 +1797,7 @@ fn rm153_compute_hse_up_counts_and_site_fusion_reliability_track_parity() {
             slot.confidence,
             SiteStructuralConfidence::ExperimentalOrdered
         );
-        assert_eq!(slot.membrane, SiteMembraneContext::Soluble);
+        assert_eq!(slot.membrane, SiteMembraneContext::SOLUBLE);
     }
 }
 
@@ -2325,7 +2325,7 @@ fn test_mark_interchain_interface_contacts_dual_aabb_cb_and_overlay() {
 
     let mut rel = vec![
         SiteFusionReliability {
-            membrane: SiteMembraneContext::TransmembraneHelix,
+            membrane: SiteMembraneContext::TRANSMEMBRANE_HELIX,
             ..SiteFusionReliability::NEUTRAL
         },
         SiteFusionReliability::NEUTRAL,
@@ -2334,8 +2334,8 @@ fn test_mark_interchain_interface_contacts_dual_aabb_cb_and_overlay() {
     overlay_oligomeric_interface_onto_reliability(&mask, &mut rel);
     assert_eq!(
         rel[0].membrane,
-        SiteMembraneContext::TransmembraneOligomerInterface
+        SiteMembraneContext::TRANSMEMBRANE_OLIGOMER_INTERFACE
     );
-    assert_eq!(rel[1].membrane, SiteMembraneContext::Soluble);
-    assert_eq!(rel[2].membrane, SiteMembraneContext::Soluble);
+    assert_eq!(rel[1].membrane, SiteMembraneContext::SOLUBLE);
+    assert_eq!(rel[2].membrane, SiteMembraneContext::SOLUBLE);
 }

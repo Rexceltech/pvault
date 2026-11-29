@@ -3627,7 +3627,7 @@ fn try_evaluate_orphan_mpnn_3d_batch_and_dms(
         ref_residues,
         &ref_to_atom,
         None,
-        eval.membrane_prior,
+        eval.provenance,
     );
     let indel_3d_sites = handoff.mpnn_cache.finalize_indel_3d_sites(
         p3d,

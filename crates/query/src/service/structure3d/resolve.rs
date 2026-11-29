@@ -2069,3 +2069,450 @@ pub fn compute_pv3dasm2_oligomer_interface_mask(
 
     any_contact.then_some(mask)
 }
+
+/// Default $C_\alpha$ interface crop cutoff (`15.0 Å`) for `PV3DASM2` Biological Assembly 1
+/// multi-chain `ProteinMPNN` partner backbone assembly (`INV-MPNN-MULTICHAIN-ASM-1`).
+pub const MPNN_PARTNER_INTERFACE_CROP_CUTOFF_A: f32 = 15.0;
+
+/// Combined result of a single fused `PV3DASM2` Biological Assembly 1 partner scan
+/// (`INV-MPNN-MULTICHAIN-ASM-1`).
+#[derive(Clone, Debug)]
+pub struct Pv3dAsm2OligomerContext {
+    /// Per-target-atom `<= 8.0 Å` dual $C_\alpha$/$C_\beta$ inter-chain interface contact mask.
+    pub interface_mask: Option<Vec<bool>>,
+    /// Interface-cropped (`<= 15.0 Å` $C_\alpha$) multi-chain partner backbones in the target
+    /// chain's coordinate frame (`target_len + partner_len <= max_total_residues`).
+    pub partner_context: Option<pvault_3d::mpnn::MpnnPartnerContext>,
+}
+
+/// Computes exact proper-$SE(3)$ relative transform (`T_rel = T_self^{-1} o T_partner`,
+/// `R_rel = R_s^T * R_p`, `t_rel = R_s^T * (t_p - t_s)`),
+/// placing partner atoms directly into the target chain's local coordinate frame without altering
+/// target coordinates or virtual-$C_\beta$ chirality (`INV-MPNN-MULTICHAIN-ASM-1`).
+#[inline]
+fn compose_relative_se3_op(
+    self_op: &pvault_core::types::RawAssemblyOp,
+    partner_op: &pvault_core::types::RawAssemblyOp,
+) -> pvault_core::types::RawAssemblyOp {
+    if is_exact_identity_assembly_op(self_op) {
+        return *partner_op;
+    }
+    let rs = &self_op.rot_3x3;
+    let rp = &partner_op.rot_3x3;
+    let mut r_rel = [0.0_f32; 9];
+    for i in 0..3 {
+        for j in 0..3 {
+            r_rel[i * 3 + j] = rs[i] * rp[j] + rs[3 + i] * rp[3 + j] + rs[6 + i] * rp[6 + j];
+        }
+    }
+    let dt = [
+        partner_op.trans[0] - self_op.trans[0],
+        partner_op.trans[1] - self_op.trans[1],
+        partner_op.trans[2] - self_op.trans[2],
+    ];
+    let t_rel = [
+        rs[0] * dt[0] + rs[3] * dt[1] + rs[6] * dt[2],
+        rs[1] * dt[0] + rs[4] * dt[1] + rs[7] * dt[2],
+        rs[2] * dt[0] + rs[5] * dt[1] + rs[8] * dt[2],
+    ];
+    pvault_core::types::RawAssemblyOp {
+        rot_3x3: r_rel,
+        trans: t_rel,
+        ..*partner_op
+    }
+}
+
+fn build_canonical_poly_indices(
+    n_atoms: usize,
+    gap_runs: &[pvault_3d::nerf::PolymerGapRun],
+) -> Vec<i64> {
+    if n_atoms == 0 {
+        return Vec::new();
+    }
+    let canon = pvault_3d::nerf::canonicalize_polymer_gap_runs(gap_runs, n_atoms);
+    let mut out = Vec::with_capacity(n_atoms);
+    let mut cur = 0i64;
+    let mut cursor = 0usize;
+    out.push(0);
+    for r in 1..n_atoms {
+        let mut extra = 0i64;
+        while cursor < canon.len() && usize::from(canon[cursor].atom_idx) == r {
+            extra += i64::from(canon[cursor].missing_residues);
+            cursor += 1;
+        }
+        cur += 1 + extra;
+        out.push(cur);
+    }
+    out
+}
+
+fn build_partner_chain_membrane_labels(
+    residues: &[Residue],
+) -> Option<Vec<pvault_3d::mpnn::MembraneResidueLabel>> {
+    if residues.is_empty()
+        || pvault_core::biophysics::count_tm_helices_19(
+            pvault_core::types::PolypeptideSlice::full_length(residues),
+        ) == 0
+    {
+        return None;
+    }
+    let identity_map: Vec<Option<usize>> = (0..residues.len()).map(Some).collect();
+    pvault_3d::mpnn::build_atom_membrane_labels(residues, &identity_map, residues.len())
+}
+
+struct CachedPartnerComplexChain {
+    atoms: Vec<pvault_3d::nerf::BackboneResidueAtoms>,
+    residues: Vec<Residue>,
+    orig_poly_idx: Vec<i64>,
+    membrane_labels: Option<Vec<pvault_3d::mpnn::MembraneResidueLabel>>,
+    center: [f32; 3],
+    radius: f32,
+}
+
+fn load_cached_partner_complex_chain(
+    p3d_reader: &pvault_storage::p3d::StructureVaultReader<
+        pvault_storage::p3d::LocalP3dMmapStorage,
+    >,
+    partner_cid: P3dChainId,
+) -> Option<CachedPartnerComplexChain> {
+    let chain = p3d_reader.load_chain(partner_cid).ok()?;
+    let atoms = chain
+        .ensemble
+        .state0
+        .reconstruct_full(&chain.residues)
+        .ok()?;
+    if atoms.len() != chain.residues.len() || atoms.is_empty() {
+        return None;
+    }
+    let (center, radius) = compute_atoms_bounding_sphere(&atoms)?;
+    let orig_poly_idx = build_canonical_poly_indices(atoms.len(), &chain.ensemble.state0.gap_runs);
+    let membrane_labels = build_partner_chain_membrane_labels(&chain.residues);
+    Some(CachedPartnerComplexChain {
+        atoms,
+        residues: chain.residues,
+        orig_poly_idx,
+        membrane_labels,
+        center,
+        radius,
+    })
+}
+
+#[inline]
+fn is_finite_backbone_ncaco(a: &pvault_3d::nerf::BackboneResidueAtoms) -> bool {
+    is_finite_xyz3(a.n) && is_finite_xyz3(a.ca) && is_finite_xyz3(a.c) && is_finite_xyz3(a.o)
+}
+
+struct RetainedPartnerOpData {
+    rel_atoms: Vec<pvault_3d::nerf::BackboneResidueAtoms>,
+    partner_cid: P3dChainId,
+}
+
+#[derive(Copy, Clone)]
+struct PartnerCropCandidate {
+    op_slot: usize,
+    orig_idx: usize,
+    min_d2: f32,
+}
+
+fn scan_partner_within_ca_cutoff(
+    self_atoms: &[pvault_3d::nerf::BackboneResidueAtoms],
+    self_ca_blocks: Option<&[pvault_3d::state3di::CaBlockAabb]>,
+    partner_rel_atoms: &[pvault_3d::nerf::BackboneResidueAtoms],
+    op_slot: usize,
+    cutoff_a: f32,
+    out: &mut Vec<PartnerCropCandidate>,
+) -> bool {
+    let cutoff_sq = cutoff_a * cutoff_a;
+    let prune_sq = cutoff_sq.mul_add(1.0 + 1e-5, 1e-5);
+    let mut any_found = false;
+    for (j, p_atom) in partner_rel_atoms.iter().enumerate() {
+        if !is_finite_backbone_ncaco(p_atom) {
+            continue;
+        }
+        let p_ca = p_atom.ca;
+        let mut best_d2 = f32::INFINITY;
+        if let Some(blocks) = self_ca_blocks {
+            for (b_idx, blk) in blocks.iter().enumerate() {
+                if blk.min_dist_sq_to_point(p_ca) > prune_sq.min(best_d2.mul_add(1.0 + 1e-5, 1e-5))
+                {
+                    continue;
+                }
+                let s0 = b_idx * pvault_3d::state3di::CA_BLOCK_LEN;
+                let s1 = (s0 + pvault_3d::state3di::CA_BLOCK_LEN).min(self_atoms.len());
+                for s_atom in &self_atoms[s0..s1] {
+                    if is_finite_xyz3(s_atom.ca) {
+                        best_d2 = best_d2.min(xyz3_dist_sq(p_ca, s_atom.ca));
+                    }
+                }
+            }
+        } else {
+            for s_atom in self_atoms {
+                if is_finite_xyz3(s_atom.ca) {
+                    best_d2 = best_d2.min(xyz3_dist_sq(p_ca, s_atom.ca));
+                }
+            }
+        }
+        if best_d2.is_finite() && best_d2 <= cutoff_sq {
+            out.push(PartnerCropCandidate {
+                op_slot,
+                orig_idx: j,
+                min_d2: best_d2,
+            });
+            any_found = true;
+        }
+    }
+    any_found
+}
+
+fn finalize_partner_crop_context(
+    retained_ops: &[RetainedPartnerOpData],
+    partner_cache: &std::collections::HashMap<P3dChainId, Option<CachedPartnerComplexChain>>,
+    mut candidates: Vec<PartnerCropCandidate>,
+    budget: usize,
+) -> Option<pvault_3d::mpnn::MpnnPartnerContext> {
+    if candidates.is_empty() || budget == 0 {
+        return None;
+    }
+    if candidates.len() > budget {
+        candidates.sort_unstable_by(|a, b| {
+            a.min_d2
+                .total_cmp(&b.min_d2)
+                .then_with(|| a.op_slot.cmp(&b.op_slot))
+                .then_with(|| a.orig_idx.cmp(&b.orig_idx))
+        });
+        candidates.truncate(budget);
+    }
+    // Re-sort by (op_slot, orig_idx) so every partner copy occupies a contiguous ascending span.
+    candidates.sort_unstable_by(|a, b| {
+        a.op_slot
+            .cmp(&b.op_slot)
+            .then_with(|| a.orig_idx.cmp(&b.orig_idx))
+    });
+
+    let any_tm = candidates.iter().any(|c| {
+        partner_cache
+            .get(&retained_ops[c.op_slot].partner_cid)
+            .and_then(Option::as_ref)
+            .is_some_and(|ch| ch.membrane_labels.is_some())
+    });
+
+    let n = candidates.len();
+    let mut atoms = Vec::with_capacity(n);
+    let mut residues = Vec::with_capacity(n);
+    let mut chain_ids = Vec::with_capacity(n);
+    let mut partner_gap_runs = Vec::new();
+    let mut membrane_labels = any_tm.then(|| Vec::with_capacity(n));
+
+    let mut cur_op_slot: Option<usize> = None;
+    let mut cur_chain_id: u16 = 0;
+    let mut prev_poly_idx: i64 = 0;
+
+    for cand in candidates {
+        let op_data = &retained_ops[cand.op_slot];
+        let Some(cached) = partner_cache
+            .get(&op_data.partner_cid)
+            .and_then(Option::as_ref)
+        else {
+            continue;
+        };
+        let out_idx = atoms.len();
+        let poly_idx = cached.orig_poly_idx[cand.orig_idx];
+        if cur_op_slot == Some(cand.op_slot) {
+            let delta = poly_idx.saturating_sub(prev_poly_idx);
+            if delta > 1 {
+                let missing =
+                    u16::try_from((delta - 1).min(i64::from(u16::MAX))).unwrap_or(u16::MAX);
+                let atom_idx = u16::try_from(out_idx).ok()?;
+                partner_gap_runs.push(pvault_3d::nerf::PolymerGapRun {
+                    atom_idx,
+                    missing_residues: missing,
+                });
+            }
+        } else {
+            cur_op_slot = Some(cand.op_slot);
+            cur_chain_id = cur_chain_id.checked_add(1)?;
+        }
+        prev_poly_idx = poly_idx;
+        atoms.push(op_data.rel_atoms[cand.orig_idx]);
+        residues.push(cached.residues[cand.orig_idx]);
+        chain_ids.push(cur_chain_id);
+        if let Some(ref mut mem_out) = membrane_labels {
+            let lbl = cached
+                .membrane_labels
+                .as_deref()
+                .and_then(|ls| ls.get(cand.orig_idx).copied())
+                .unwrap_or(pvault_3d::mpnn::MembraneResidueLabel::Soluble);
+            mem_out.push(lbl);
+        }
+    }
+
+    (!atoms.is_empty()).then_some(pvault_3d::mpnn::MpnnPartnerContext {
+        atoms,
+        residues,
+        chain_ids,
+        partner_gap_runs,
+        membrane_labels,
+    })
+}
+
+struct Assembly1SelfFrame {
+    dedup_ops: Vec<pvault_core::types::RawAssemblyOp>,
+    self_idx: usize,
+    self_op: pvault_core::types::RawAssemblyOp,
+    self_center_local: [f32; 3],
+    self_center_world: [f32; 3],
+    self_radius: f32,
+}
+
+fn prepare_assembly1_self_frame(
+    p3d_reader: &pvault_storage::p3d::StructureVaultReader<
+        pvault_storage::p3d::LocalP3dMmapStorage,
+    >,
+    chain_id: P3dChainId,
+    self_atoms: &[pvault_3d::nerf::BackboneResidueAtoms],
+) -> Option<Assembly1SelfFrame> {
+    if self_atoms.is_empty() {
+        return None;
+    }
+    let meta = p3d_reader.chain_assembly_meta(chain_id)?;
+    if !meta.has_assembly1_meta() || !meta.in_assembly1() || meta.assembly1_total_chains <= 1 {
+        return None;
+    }
+    let entry_id = p3d_reader.assembly_entry_id(chain_id)?;
+    let mut dedup_ops = dedup_valid_assembly1_ops(p3d_reader.assembly_ops_for_entry(entry_id));
+    dedup_ops.sort_unstable_by_key(canonical_se3_pose_key);
+    let self_idx = dedup_ops
+        .iter()
+        .position(|op| op.source_chain_id == chain_id.get() && is_exact_identity_assembly_op(op))
+        .or_else(|| {
+            dedup_ops
+                .iter()
+                .position(|op| op.source_chain_id == chain_id.get())
+        })?;
+    let self_op = dedup_ops[self_idx];
+    let (self_center_local, self_radius) = compute_atoms_bounding_sphere(self_atoms)?;
+    let self_center_world = self_op.transform_point(self_center_local);
+    Some(Assembly1SelfFrame {
+        dedup_ops,
+        self_idx,
+        self_op,
+        self_center_local,
+        self_center_world,
+        self_radius,
+    })
+}
+
+/// Resolves both the `<= 8.0 Å` $C_\alpha$/$C_\beta$ `PV3DASM2` Biological Assembly 1 oligomeric
+/// interface contact mask AND the `<= 15.0 Å` $C_\alpha$ multi-chain `ProteinMPNN` partner
+/// backbone context in a **single fused pass** over Biological Assembly 1 partner ops
+/// (`INV-MPNN-MULTICHAIN-ASM-1`).
+///
+/// Guarantees:
+/// - $O(1)$ zero-allocation fast-exit (`None`) for monomers (`assembly1_total_chains <= 1`) or
+///   chains lacking `PV3DASM2` metadata.
+/// - Deterministic partner op ordering (`canonical_se3_pose_key`), proper-$SE(3)$ relative frame
+///   transformation ($T_{\text{rel}} = T_{\text{self}}^{-1} \circ T_{\text{partner}}$), contiguous
+///   distinct partner `chain_ids >= 1`, exact `PolymerGapRun` injection across cropped segments,
+///   and strict `target_len + partner_len <= max_total_residues` closest-residue budgeting.
+#[must_use]
+pub fn resolve_pv3dasm2_oligomer_context(
+    p3d_reader: &pvault_storage::p3d::StructureVaultReader<
+        pvault_storage::p3d::LocalP3dMmapStorage,
+    >,
+    chain_id: P3dChainId,
+    self_atoms: &[pvault_3d::nerf::BackboneResidueAtoms],
+    max_total_residues: usize,
+) -> Option<Pv3dAsm2OligomerContext> {
+    let frame = prepare_assembly1_self_frame(p3d_reader, chain_id, self_atoms)?;
+    let iface_cutoff = pvault_3d::hse::OLIGOMER_INTERFACE_CONTACT_CUTOFF_A;
+    let crop_cutoff = MPNN_PARTNER_INTERFACE_CROP_CUTOFF_A;
+    let partner_budget = max_total_residues.saturating_sub(self_atoms.len());
+    let self_ca_blocks = (partner_budget > 0
+        && self_atoms.len() >= pvault_3d::state3di::CA_BLOCK_MIN_CHAIN_LEN)
+        .then(|| pvault_3d::state3di::CaBlockAabb::from_points_with(self_atoms, |a| a.ca));
+
+    let mut partner_cache: std::collections::HashMap<
+        P3dChainId,
+        Option<CachedPartnerComplexChain>,
+    > = std::collections::HashMap::new();
+    let mut mask = vec![false; self_atoms.len()];
+    let mut any_contact = false;
+    let mut retained_ops: Vec<RetainedPartnerOpData> = Vec::new();
+    let mut candidates: Vec<PartnerCropCandidate> = Vec::new();
+
+    for (idx, &op) in frame.dedup_ops.iter().enumerate() {
+        if idx == frame.self_idx {
+            continue;
+        }
+        if op.source_chain_id == chain_id.get()
+            && is_near_duplicate_self_pose(
+                &frame.self_op,
+                &op,
+                frame.self_center_local,
+                frame.self_center_world,
+            )
+        {
+            continue;
+        }
+        let Some(partner_cid) = P3dChainId::new(op.source_chain_id) else {
+            continue;
+        };
+        let cached_entry = partner_cache
+            .entry(partner_cid)
+            .or_insert_with(|| load_cached_partner_complex_chain(p3d_reader, partner_cid));
+        let Some(cached) = cached_entry.as_ref() else {
+            continue;
+        };
+
+        let partner_center_world = op.transform_point(cached.center);
+        let max_sep = frame.self_radius + cached.radius + crop_cutoff.max(iface_cutoff) + 1e-2;
+        if xyz3_dist_sq(frame.self_center_world, partner_center_world) > max_sep * max_sep {
+            continue;
+        }
+
+        let rel_op = compose_relative_se3_op(&frame.self_op, &op);
+        let rel_atoms = if is_exact_identity_assembly_op(&rel_op) {
+            cached.atoms.clone()
+        } else {
+            transform_backbone_atoms_by_op(&cached.atoms, &rel_op)
+        };
+
+        let iface_max_sep = frame.self_radius + cached.radius + iface_cutoff + 1e-2;
+        if xyz3_dist_sq(frame.self_center_world, partner_center_world)
+            <= iface_max_sep * iface_max_sep
+            && pvault_3d::hse::mark_interchain_interface_contacts(
+                self_atoms,
+                &rel_atoms,
+                iface_cutoff,
+                &mut mask,
+            )
+        {
+            any_contact = true;
+        }
+
+        if partner_budget > 0 {
+            let op_slot = retained_ops.len();
+            if scan_partner_within_ca_cutoff(
+                self_atoms,
+                self_ca_blocks.as_deref(),
+                &rel_atoms,
+                op_slot,
+                crop_cutoff,
+                &mut candidates,
+            ) {
+                retained_ops.push(RetainedPartnerOpData {
+                    rel_atoms,
+                    partner_cid,
+                });
+            }
+        }
+    }
+
+    let interface_mask = any_contact.then_some(mask);
+    let partner_context =
+        finalize_partner_crop_context(&retained_ops, &partner_cache, candidates, partner_budget);
+    (interface_mask.is_some() || partner_context.is_some()).then_some(Pv3dAsm2OligomerContext {
+        interface_mask,
+        partner_context,
+    })
+}

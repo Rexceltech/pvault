@@ -20,7 +20,8 @@ use pvault_3d::mpnn::format::canonical_tensor_lengths;
 use pvault_3d::mpnn::{
     AlignedWeightsBuf, MPNN_VOCAB_SIZE, MpnnBackboneInput, MpnnConfig, MpnnModelKind, MpnnScratch,
     MpnnSequenceInput, forward_causal, score_single_mutants_tied_ddg,
-    score_single_mutants_tied_ddg_ensemble, serialize_mpnn_weights, unconditional_probs,
+    score_single_mutants_tied_ddg_ensemble, score_single_mutants_tied_ddg_target_only,
+    serialize_mpnn_weights, unconditional_probs,
 };
 use pvault_3d::nerf::{
     AnchoredTorsionFrame, BackboneResidueAtoms, QuantizedResidueTorsion, dist_sq,
@@ -558,6 +559,41 @@ fn bench_p3d(c: &mut Criterion) {
                 &mut scratch,
             )
             .expect("tied_ddg_ensemble");
+            black_box(out.ddg_log_odds[0][0])
+        });
+    });
+
+    mpnn_group.bench_function("mpnn_tied_ddg_multichain_200aa_plus_120aa_ctx", |b| {
+        let fx = fixture_200aa();
+        let wbuf = fixture_mpnn_128_48_weights();
+        let weights = wbuf.as_view().expect("mpnn view");
+        let target_len = fx.atoms.len();
+        let partner_len = 120usize;
+        let mut atoms = fx.atoms.clone();
+        for a in fx.atoms.iter().take(partner_len) {
+            atoms.push(pvault_3d::nerf::BackboneResidueAtoms {
+                n: [a.n[0], a.n[1] + 6.5, a.n[2]],
+                ca: [a.ca[0], a.ca[1] + 6.5, a.ca[2]],
+                c: [a.c[0], a.c[1] + 6.5, a.c[2]],
+                o: [a.o[0], a.o[1] + 6.5, a.o[2]],
+                cb: [a.cb[0], a.cb[1] + 6.5, a.cb[2]],
+            });
+        }
+        let mut seq = fx.seq.clone();
+        seq.extend_from_slice(&fx.seq[..partner_len]);
+        let mut chain_ids = vec![0u16; target_len];
+        chain_ids.resize(target_len + partner_len, 1u16);
+        let bb = MpnnBackboneInput::single_chain(&atoms).with_chain_ids(&chain_ids);
+        let seq_in = MpnnSequenceInput::new(bb, &seq);
+        let mut scratch = MpnnScratch::new();
+        b.iter(|| {
+            let out = score_single_mutants_tied_ddg_target_only(
+                black_box(&weights),
+                black_box(&seq_in),
+                target_len,
+                &mut scratch,
+            )
+            .expect("multichain tied_ddg");
             black_box(out.ddg_log_odds[0][0])
         });
     });
