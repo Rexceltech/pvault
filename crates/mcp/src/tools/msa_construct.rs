@@ -456,7 +456,7 @@ impl<S: VaultStorage> McpServer<S> {
         let parent_opt = params
             .parent
             .as_deref()
-            .map(str::trim)
+            .map(pvault_core::epistasis::trim_bom_and_whitespace)
             .filter(|s| !s.is_empty());
         let report = target.svc.audit_construct_with_cluster_pin(
             &ConstructAuditQuery {
@@ -737,7 +737,7 @@ impl<S: VaultStorage> McpServer<S> {
         let has_parent = params
             .parent
             .as_deref()
-            .is_some_and(|s| !s.trim().is_empty());
+            .is_some_and(|s| !pvault_core::epistasis::trim_bom_and_whitespace(s).is_empty());
         if has_parent && spec.has_suite_req {
             let (vault_name, svc) =
                 self.resolve_smart_primary_vault(params.vault.as_deref(), None, None)?;
@@ -828,6 +828,9 @@ fn extract_clean_first_batch_seq(batch: Option<&[String]>) -> anyhow::Result<Opt
         return Ok(None);
     };
     for (idx, raw) in entries.iter().enumerate() {
+        if pvault_audit::is_stage0_invalid_batch_entry(raw.as_str()) {
+            continue;
+        }
         let (_, residues) =
             pvault_core::epistasis::parse_labeled_construct_sequence_tolerant(raw.as_str(), idx)?;
         if !residues.is_empty() {
@@ -960,6 +963,53 @@ mod pass1_batch_tests {
         let all_empty = vec![">e1\n".to_owned(), String::new()];
         let none = extract_clean_first_batch_seq(Some(&all_empty)).expect("all empty ok");
         assert_eq!(none, None);
+    }
+
+    #[test]
+    fn w1b_mcp_batch_seed_skips_stage0_invalid_and_bom_params() {
+        use super::EvaluateConstructParams;
+
+        let batch = vec![
+            "empty_first:".to_owned(),
+            "prose:hello world protein".to_owned(),
+            "acc:P00918".to_owned(),
+            "three:Met-Ser-His-His-Trp-Gly".to_owned(),
+            "\u{feff}>valid_t4l\nMNIFEMLRIDEGLRLKIYKDTEGYYTIGIG\n".to_owned(),
+        ];
+        let got = extract_clean_first_batch_seq(Some(&batch)).expect("stage0 filtered batch seed");
+        assert_eq!(got.as_deref(), Some("MNIFEMLRIDEGLRLKIYKDTEGYYTIGIG"));
+
+        let bom_only_params = EvaluateConstructParams {
+            construct_seq: Some("\u{feff}  \u{feff}".to_owned()),
+            ..EvaluateConstructParams::default()
+        };
+        assert_eq!(
+            bom_only_params
+                .resolve_fasta_or_seq()
+                .expect("BOM-only treated as omitted"),
+            ""
+        );
+
+        let bom_batch_params = EvaluateConstructParams {
+            construct_seqs: Some(vec!["\u{feff}  ".to_owned()]),
+            ..EvaluateConstructParams::default()
+        };
+        assert!(
+            bom_batch_params.validate_construct_seqs().is_err(),
+            "BOM-only batch item must be rejected as empty"
+        );
+
+        let plain_seq = "MNIFEMLRIDEGLRLKIYKDTEGYYTIGIG";
+        let no_parent_params = EvaluateConstructParams::default();
+        let bom_parent_params = EvaluateConstructParams {
+            parent: Some("\u{feff}  \u{feff}".to_owned()),
+            ..EvaluateConstructParams::default()
+        };
+        assert_eq!(
+            bom_parent_params.resolve_include_epistasis(plain_seq),
+            no_parent_params.resolve_include_epistasis(plain_seq),
+            "BOM-only parent must not escalate include_epistasis via has_explicit_parent"
+        );
     }
 
     fn make_stage_test_issue(

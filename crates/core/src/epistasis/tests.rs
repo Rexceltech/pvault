@@ -5740,3 +5740,51 @@ fn canonical_gemme_all_column_epistasis_preserves_close_consensus_reversion_and_
         rebased[0][Residue::A.as_usize()]
     );
 }
+
+#[test]
+fn w1b_bom_stripping_and_batch_empty_record_preservation() -> anyhow::Result<()> {
+    // 1. SYN-1: Single, repeated, whitespace-interleaved, and concatenated UTF-8 BOMs strip cleanly.
+    let seq = "MSHHWGYGKHNGPEHWHKDF";
+    let plain = format!(">α-CAH2 🧪\n{seq}");
+    let with_bom = format!("\u{feff}>α-CAH2 🧪\n{seq}");
+    let multi_bom = format!("  \u{feff}\u{feff} >α-CAH2 🧪\n\u{feff}{seq}");
+
+    assert_eq!(
+        extract_construct_residues_clean(&with_bom),
+        extract_construct_residues_clean(&plain)
+    );
+    assert_eq!(
+        extract_construct_residues_clean(&multi_bom),
+        extract_construct_residues_clean(&plain)
+    );
+    assert_eq!(extract_construct_residues_clean(&with_bom).len(), 20);
+
+    let (lbl_plain, res_plain) = parse_labeled_construct_sequence(&plain, 0)?;
+    let (lbl_bom, res_bom) = parse_labeled_construct_sequence(&with_bom, 0)?;
+    assert_eq!(lbl_bom, lbl_plain);
+    assert_eq!(lbl_bom, "α-CAH2");
+    assert_eq!(res_bom, res_plain);
+
+    let (lbl_tol, res_tol) = parse_labeled_construct_sequence_tolerant(&multi_bom, 0)?;
+    assert_eq!(lbl_tol, "α-CAH2");
+    assert_eq!(res_tol, res_plain);
+
+    // 2. SYN-1 + SYN-3: Batch FASTA strips BOMs (including concatenated records), preserves empty
+    //    records as `"label:"`, preserves multi-line record breaks, and still rejects BOM-only input.
+    assert!(parse_batch_fasta_constructs("\u{feff}   \n\u{feff} ").is_err());
+    let batch_raw = "\u{feff}>empty_one\n\u{feff}>prose\nhello world protein\n\u{feff}>v1\nACDEF\nGHIKL\n>empty_tail\n";
+    let batch = parse_batch_fasta_constructs(batch_raw)?;
+    assert_eq!(
+        batch,
+        vec![
+            "empty_one:",
+            "prose:hello world protein",
+            "v1:ACDEF\nGHIKL",
+            "empty_tail:",
+        ]
+    );
+    let (v1_lbl, v1_res) = parse_labeled_construct_sequence_tolerant(&batch[2], 2)?;
+    assert_eq!(v1_lbl, "v1");
+    assert_eq!(v1_res.len(), 10);
+    Ok(())
+}

@@ -496,7 +496,7 @@ fn lane1a_3a_tag_only_and_ctag_dms_emit_window_unaligned_and_oob_errors() {
     assert!(dms_tag.top_single_mutants.is_empty());
     assert!(rep_tag.all_diagnostics().iter().any(|d| {
         d.code == AuditDiagnosticCode::DmsWindowUnaligned
-            && d.severity == ConstructDiagnosticSeverity::Skipped
+            && d.severity == ConstructDiagnosticSeverity::Warning
     }));
     assert!(check_report_coherence(&rep_tag).is_empty());
 

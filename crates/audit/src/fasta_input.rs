@@ -44,7 +44,7 @@ pub struct TolerantParsedChains {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum AuditInputSyntax {
+pub(crate) enum AuditInputSyntax {
     Fasta,
     RawColonDelimited,
 }
@@ -56,13 +56,15 @@ struct RawAuditChainRecord {
     raw_seq: String,
 }
 
-/// Closed 1-byte classifier for fail-closed rejection of pasted database accessions and
-/// non-sequence prose (`INV-PR3-SYN1-COMMENT-AND-ACCESSION-1`).
+/// Closed 1-byte classifier for fail-closed rejection of pasted database accessions,
+/// non-sequence prose, and 3-letter IUPAC amino-acid notation (`INV-PR3-SYN1-COMMENT-AND-ACCESSION-1`,
+/// `INV-W1B-2`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum RawInputRejectionKind {
+pub(crate) enum RawInputRejectionKind {
     PastedAccession = 1,
     NonSequenceProse = 2,
+    ThreeLetterAminoAcidCode = 3,
 }
 
 const _: () = assert!(core::mem::size_of::<RawInputRejectionKind>() == 1);
@@ -640,16 +642,78 @@ fn is_non_sequence_prose(trimmed: &str, syntax: Option<AuditInputSyntax>) -> boo
         && (has_titlecase || has_short_nonfinal_lower || has_non_canon_lower_word)
 }
 
-fn classify_invalid_sequence_input(
+const THREE_LETTER_AA_CODES: [[u8; 3]; 26] = [
+    *b"ALA", *b"ARG", *b"ASN", *b"ASP", *b"ASX", *b"CYS", *b"GLN", *b"GLU", *b"GLX", *b"GLY",
+    *b"HIS", *b"ILE", *b"LEU", *b"LYS", *b"MET", *b"PHE", *b"PRO", *b"PYL", *b"SEC", *b"SER",
+    *b"THR", *b"TRP", *b"TYR", *b"VAL", *b"XAA", *b"XLE",
+];
+
+#[inline]
+fn is_canonical_three_letter_aa_token(tok: &str) -> bool {
+    let b = tok.as_bytes();
+    if b.len() != 3 {
+        return false;
+    }
+    let key = [
+        b[0].to_ascii_uppercase(),
+        b[1].to_ascii_uppercase(),
+        b[2].to_ascii_uppercase(),
+    ];
+    THREE_LETTER_AA_CODES.binary_search(&key).is_ok()
+}
+
+#[inline]
+fn is_three_letter_terminal_cap_or_stop(tok: &str) -> bool {
+    tok == "*"
+        || tok.eq_ignore_ascii_case("H")
+        || tok.eq_ignore_ascii_case("OH")
+        || tok.eq_ignore_ascii_case("AC")
+        || tok.eq_ignore_ascii_case("NH2")
+        || tok.eq_ignore_ascii_case("TER")
+}
+
+/// Deterministic fail-closed recognizer for 3-letter IUPAC amino-acid notation (`SYN-2`,
+/// `INV-W1B-2`), e.g. `"Met-Ser-His-His-Trp-Gly"` or `"Ala, Arg, Asn, Asp"`.
+///
+/// Requires `>= 4` canonical 3-letter amino-acid tokens separated by `-`, `,`, or whitespace,
+/// with every non-empty token having byte length `<= 4` and at least `80%` of non-cap tokens
+/// matching canonical 3-letter codes, preventing false positives on gapped 1-letter alignments
+/// (`"ACDEF---GHIKL"`) or wrapped 1-letter FASTA blocks.
+fn is_three_letter_amino_acid_input(trimmed: &str) -> bool {
+    let mut three_letter_count = 0usize;
+    let mut non_cap_count = 0usize;
+    for raw_tok in trimmed.split(|c: char| c == '-' || c == ',' || c.is_whitespace()) {
+        let tok = raw_tok.trim_matches(|c: char| matches!(c, '*' | ';' | '.'));
+        if tok.is_empty() {
+            continue;
+        }
+        if tok.len() > 4 {
+            return false;
+        }
+        if is_canonical_three_letter_aa_token(tok) {
+            three_letter_count += 1;
+            non_cap_count += 1;
+        } else if !is_three_letter_terminal_cap_or_stop(tok) {
+            non_cap_count += 1;
+        }
+    }
+    three_letter_count >= 4
+        && three_letter_count.saturating_mul(5) >= non_cap_count.saturating_mul(4)
+}
+
+pub(crate) fn classify_invalid_sequence_input(
     raw_seq: &str,
     syntax: Option<AuditInputSyntax>,
 ) -> Option<RawInputRejectionKind> {
-    let trimmed = raw_seq.trim();
+    let trimmed = pvault_core::epistasis::trim_bom_and_whitespace(raw_seq);
     if trimmed.is_empty() {
         return None;
     }
     if is_pasted_accession_input(trimmed) {
         return Some(RawInputRejectionKind::PastedAccession);
+    }
+    if is_three_letter_amino_acid_input(trimmed) {
+        return Some(RawInputRejectionKind::ThreeLetterAminoAcidCode);
     }
     if is_non_sequence_prose(trimmed, syntax) {
         return Some(RawInputRejectionKind::NonSequenceProse);
@@ -660,7 +724,7 @@ fn classify_invalid_sequence_input(
 fn strip_leading_and_inline_comment_lines(normalized: &str) -> String {
     let mut out = String::with_capacity(normalized.len());
     for line in normalized.lines() {
-        let trimmed = line.trim();
+        let trimmed = pvault_core::epistasis::trim_bom_and_whitespace(line);
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
@@ -696,7 +760,7 @@ pub fn parse_audit_chains_tolerant_with_dna(
 ) -> TolerantParsedChains {
     let normalized = pvault_core::epistasis::unescape_literal_whitespace(raw_q);
     let cleaned = strip_leading_and_inline_comment_lines(&normalized);
-    let trimmed = cleaned.trim();
+    let trimmed = pvault_core::epistasis::trim_bom_and_whitespace(&cleaned);
     if trimmed.is_empty() {
         return TolerantParsedChains {
             chains: Vec::new(),
@@ -1195,11 +1259,12 @@ fn default_chain_header(idx0: usize) -> String {
 
 fn extract_raw_audit_records(trimmed: &str) -> Vec<RawAuditChainRecord> {
     let mut raw_records: Vec<RawAuditChainRecord> = Vec::new();
-    if trimmed.trim_start().starts_with('>') {
+    let trimmed = pvault_core::epistasis::trim_bom_and_whitespace(trimmed);
+    if trimmed.starts_with('>') {
         let mut cur_hdr: Option<(String, String)> = None;
         let mut cur_seq = String::new();
         for line in trimmed.lines() {
-            let line = line.trim();
+            let line = pvault_core::epistasis::trim_bom_and_whitespace(line);
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
@@ -1212,7 +1277,8 @@ fn extract_raw_audit_records(trimmed: &str) -> Vec<RawAuditChainRecord> {
                         raw_seq: std::mem::take(&mut cur_seq),
                     });
                 }
-                let raw_trimmed = sanitize_glued_sv_suffix(hdr.trim());
+                let raw_trimmed =
+                    sanitize_glued_sv_suffix(pvault_core::epistasis::trim_bom_and_whitespace(hdr));
                 let next_idx0 = raw_records.len();
                 let clean = raw_trimmed
                     .split_whitespace()
@@ -1705,29 +1771,40 @@ fn append_parsed_chain_formatting_anomalies(
     }
 }
 
+pub(crate) fn invalid_sequence_input_reason_and_remediation(
+    rejection: RawInputRejectionKind,
+) -> (&'static str, &'static str) {
+    match rejection {
+        RawInputRejectionKind::PastedAccession => (
+            "looks like a database accession identifier rather than an amino acid sequence",
+            "Resolve database accessions to their amino acid sequence first (e.g., via pvault_lookup_accession or UniProt/PDB fetch), then submit the FASTA or raw protein sequence.",
+        ),
+        RawInputRejectionKind::NonSequenceProse => (
+            "appears to be non-sequence prose or invalid markup rather than an amino acid sequence",
+            "Submit one or more valid protein sequences in FASTA (>header\\nSEQUENCE) or raw amino acid format (resolve accessions via pvault_lookup_accession first).",
+        ),
+        RawInputRejectionKind::ThreeLetterAminoAcidCode => (
+            "appears to use 3-letter IUPAC amino acid codes (e.g., Met-Ser-His-Gly) rather than 1-letter amino acid notation",
+            "Convert 3-letter amino acid codes to canonical 1-letter IUPAC amino acid codes (e.g., Met-Ser-His-Gly -> MSHG) before submitting for construct audit.",
+        ),
+    }
+}
+
 fn push_invalid_sequence_input_issue(
     raw_record_idx: usize,
     raw_seq: &str,
     rejection: RawInputRejectionKind,
     issues: &mut Vec<AuditIssueDto>,
 ) {
-    let preview: String = raw_seq.trim().chars().take(64).collect();
-    let (msg, remediation) = match rejection {
-        RawInputRejectionKind::PastedAccession => (
-            format!(
-                "Input segment #{} ('{preview}') looks like a database accession identifier rather than an amino acid sequence.",
-                raw_record_idx + 1
-            ),
-            "Resolve database accessions to their amino acid sequence first (e.g., via pvault_lookup_accession or UniProt/PDB fetch), then submit the FASTA or raw protein sequence.",
-        ),
-        RawInputRejectionKind::NonSequenceProse => (
-            format!(
-                "Input segment #{} ('{preview}') appears to be non-sequence prose or invalid markup rather than an amino acid sequence.",
-                raw_record_idx + 1
-            ),
-            "Submit one or more valid protein sequences in FASTA (>header\\nSEQUENCE) or raw amino acid format (resolve accessions via pvault_lookup_accession first).",
-        ),
-    };
+    let preview: String = pvault_core::epistasis::trim_bom_and_whitespace(raw_seq)
+        .chars()
+        .take(64)
+        .collect();
+    let (reason, remediation) = invalid_sequence_input_reason_and_remediation(rejection);
+    let msg = format!(
+        "Input segment #{} ('{preview}') {reason}.",
+        raw_record_idx + 1
+    );
     issues.push(
         AuditIssueDto::for_complex(
             AuditIssueSeverity::Error,
@@ -2236,7 +2313,7 @@ fn project_chain_for_detail(
 
 /// Applies fact-normalized finalization, exact count conservation, homomer duplicate stub
 /// compression (`INV-AUDIT-HOMOMER-STUB-3`), and `detail`/`include_curves` wire projection
-/// (`INV-AUDIT-WIRE-NORM-1`).
+/// (`INV-AUDIT-WIRE-NORM-1`, `INV-W1B-6`).
 pub(super) fn finalize_normalized_report(
     report: &mut ConstructAuditReportDto,
     detail: AuditDetailLevel,
@@ -2247,5 +2324,10 @@ pub(super) fn finalize_normalized_report(
     let effective_host = report.host.resolve_effective(report.intent);
     for chain in &mut report.chains {
         project_chain_for_detail(chain, detail, effective_include_curves, effective_host);
+    }
+    if detail == AuditDetailLevel::Summary
+        && let Some(ref mut dna_report) = report.dna
+    {
+        crate::dna::compact_dna_report_for_summary(dna_report);
     }
 }

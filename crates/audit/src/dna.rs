@@ -7,7 +7,7 @@ use crate::chain_eval::ChainAuditExecutionMode;
 use crate::chain_eval::frames::PreparedChain;
 use crate::diagnostics::AuditDiagnosticCode;
 use crate::dto::{
-    AuditIssueDto, AuditIssueSeverity, ChainViabilityDto, ConstructAuditQuery,
+    AuditDetailLevel, AuditIssueDto, AuditIssueSeverity, ChainViabilityDto, ConstructAuditQuery,
     ConstructAuditReportDto,
 };
 use crate::fasta_input::{ChainDnaTranslationRecord, recompute_normalized_report_counts_and_sort};
@@ -238,9 +238,28 @@ pub(crate) fn collect_dna_synthesis_hazard_issues(
     issues
 }
 
-/// Attaches the optional [`ConstructDnaReportDto`] onto `report` and surfaces any unresolved DNA
+/// Compacts a [`ConstructDnaReportDto`] in-place for [`AuditDetailLevel::Summary`] responses
+/// (`RW-14`, `INV-W1B-6`), clearing bulky raw coding DNA strings (`original_cds_dna`,
+/// `optimized_dna`) and verbose per-codon `edits[]` while setting `dna_spilled = true` and
+/// preserving QC metrics, `length_bp`, `edits_total_count`, `host`, `transl_table`, and primers.
+pub(crate) fn compact_dna_report_for_summary(dna: &mut ConstructDnaReportDto) {
+    for ch in &mut dna.chains {
+        if let Some(ref mut tr) = ch.translation {
+            tr.original_cds_dna = None;
+        }
+        if let Some(ref mut opt) = ch.optimization {
+            opt.optimized_dna = None;
+            opt.edits.clear();
+            opt.dna_spilled = true;
+        }
+    }
+}
+
+/// Attaches the optional [`ConstructDnaReportDto`] onto `report`, surfaces any unresolved DNA
 /// synthesis hazards (`DnaSynthesisHazardUnresolved`) into `report.issues` with atomic
-/// count/status recomputation (`INV-DNA-SYNTHESIS-ISSUE-SYNC`).
+/// count/status recomputation (`INV-DNA-SYNTHESIS-ISSUE-SYNC`), and compacts bulky raw DNA/edit
+/// payloads under [`AuditDetailLevel::Summary`] (`INV-W1B-6`) strictly *after* hazard-span
+/// extraction.
 pub(crate) fn attach_construct_dna_report_and_hazards(
     report: &mut ConstructAuditReportDto,
     query: &ConstructAuditQuery<'_>,
@@ -254,6 +273,11 @@ pub(crate) fn attach_construct_dna_report_and_hazards(
             report.issues.extend(dna_issues);
             recompute_normalized_report_counts_and_sort(report);
         }
+    }
+    if query.detail == AuditDetailLevel::Summary
+        && let Some(ref mut dna_report) = report.dna
+    {
+        compact_dna_report_for_summary(dna_report);
     }
     Ok(())
 }

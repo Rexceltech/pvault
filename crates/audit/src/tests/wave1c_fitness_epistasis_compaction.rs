@@ -393,7 +393,7 @@ fn wave1c_dms_abstention_notes_emit_on_tag_only_zero_cols_and_zero_epistatic_pai
     let svc = open_sto_service(&tmp, "indep_dms.pvault", &sto);
 
     let tagged = format!("MHHHHHHSSGENLYFQG{base}");
-    // 1. Tag-only DMS window [1, 15] -> window_cols == 0 -> emits DMS_WINDOW_UNALIGNED (Skipped).
+    // 1. Tag-only DMS window [1, 15] -> window_cols == 0 -> emits DMS_WINDOW_UNALIGNED (Warning per SYN-6).
     let mut q_tag = ConstructAuditQuery::new(&tagged);
     q_tag.cluster_selector = Some(ClusterSelector::ById(ClusterId::ZERO));
     q_tag.dms_span = Some(cspan(1, 15));
@@ -406,7 +406,7 @@ fn wave1c_dms_abstention_notes_emit_on_tag_only_zero_cols_and_zero_epistatic_pai
         .expect("Tag-only 0-col DMS window must emit DMS_WINDOW_UNALIGNED");
     assert_eq!(
         unaligned_diag.severity,
-        ConstructDiagnosticSeverity::Skipped
+        ConstructDiagnosticSeverity::Warning
     );
 
     // 2. Core DMS window [20, 35] with include_epistasis=true and 0 active pairs -> emits DMS_EPISTASIS_NO_ACTIVE_PAIRS (Info).

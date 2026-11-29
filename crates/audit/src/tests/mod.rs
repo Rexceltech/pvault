@@ -27,6 +27,7 @@ mod rm144_expression_host;
 mod rm145_mpnn_wave2;
 mod surface_and_rescue_tests;
 mod tag_frame_ssot;
+mod w1b_ingress_bom_3letter_batch;
 mod wave0_adts;
 mod wave1a_hygiene_and_batch;
 mod wave1b_pdom_novelty_and_hygiene;

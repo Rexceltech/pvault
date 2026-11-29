@@ -95,7 +95,9 @@ use diagnostics::{
 };
 use dto::{ConstructDiagnosticItemDto, ResolvedParentChain, ResolvedParentSource};
 use fasta_input::{
-    MIN_PROTEIN_AUDIT_PEPTIDE_LEN, finalize_normalized_report, partition_raw_diagnostics,
+    AuditInputSyntax, MIN_PROTEIN_AUDIT_PEPTIDE_LEN, RawInputRejectionKind,
+    classify_invalid_sequence_input, finalize_normalized_report,
+    invalid_sequence_input_reason_and_remediation, partition_raw_diagnostics,
 };
 use multimer::MultimerPairingContext;
 use pvault_core::biophysics::{
@@ -106,9 +108,11 @@ use pvault_core::biophysics::{
 use pvault_core::epistasis::{
     BatchDeletionPolicy, BatchRankingMode, ConstructBatchRankEntry, HMM_PRIOR_II, HMM_PRIOR_IM,
     HMM_PRIOR_MI, HMM_TRANS_DIRICHLET_BETA, MIN_BATCH_PARENT_CLADE_BRIDGE_PCT,
-    NON_GAP_BITMASK_SLOT, SAMPLED_ROW_BITMASK_WORDS, SampledRowBitmask,
+    MIN_BATCH_PARENT_IDENTITY_PCT, NON_GAP_BITMASK_SLOT, SAMPLED_ROW_BITMASK_WORDS,
+    SampledRowBitmask, compute_pairwise_indel_consistent_identity,
     parse_labeled_construct_sequence_tolerant, score_batch_deletion_run_with_policy,
-    strip_non_homologous_terminal_cassette_detailed,
+    strip_non_homologous_terminal_cassette_detailed, trim_bom_and_whitespace,
+    unescape_literal_whitespace,
 };
 use pvault_core::search::HomologSearchPassMode;
 #[cfg(test)]
@@ -466,13 +470,13 @@ fn parse_fasta_parent_chains(raw_fasta: &str) -> anyhow::Result<Vec<ResolvedPare
         Ok(())
     };
     for line in raw_fasta.lines() {
-        let trimmed = line.trim();
+        let trimmed = trim_bom_and_whitespace(line);
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
         if let Some(header_rest) = trimmed.strip_prefix('>') {
             flush(&mut cur_label, &mut cur_seq, &mut out)?;
-            let tok = header_rest
+            let tok = trim_bom_and_whitespace(header_rest)
                 .split_whitespace()
                 .next()
                 .unwrap_or("")
@@ -491,7 +495,7 @@ fn parse_fasta_parent_chains(raw_fasta: &str) -> anyhow::Result<Vec<ResolvedPare
 }
 
 fn try_parse_raw_aa_parent_chains(raw: &str) -> Option<anyhow::Result<Vec<ResolvedParentChain>>> {
-    let segments: Vec<&str> = raw.split(':').collect();
+    let segments: Vec<&str> = raw.split(':').map(trim_bom_and_whitespace).collect();
     if segments.len() > MAX_AUDIT_CHAINS {
         return Some(Err(anyhow::anyhow!(
             "Multi-chain parent exceeds maximum chain ceiling ({MAX_AUDIT_CHAINS} chains)"
@@ -578,16 +582,101 @@ fn bind_resolved_parents_to_prepared_chains(
     )
 }
 
+/// Returns `true` when a raw batch construct entry (`"label:SEQ"`, `">hdr\nSEQ"`, or raw string)
+/// fails Stage-0 invalid-input classification (pasted accession, 3-letter amino-acid notation, or
+/// non-sequence prose) (`SYN-3`, `INV-W1B-3`).
+///
+/// Exported as the single source of truth shared between `pvault-audit` batch validation and
+/// `pvault-mcp` cold multi-vault batch seeding (`extract_clean_first_batch_seq`).
+#[must_use]
+pub fn is_stage0_invalid_batch_entry(raw: &str) -> bool {
+    classify_batch_entry_stage0(raw, 0).is_some()
+}
+
+/// Applies fact-normalized detail projection and summary DNA compaction onto an existing
+/// [`ConstructAuditReportDto`] (`RW-14`, `INV-W1B-6`), enabling lossless artifact exporters
+/// (e.g., CLI `--emit-dna-gb` / `--emit-dna-csv` under `--detail summary`) to run at `Standard`,
+/// write files losslessly, and then deterministically project to `Summary`.
+pub fn project_report_for_detail(
+    report: &mut ConstructAuditReportDto,
+    detail: AuditDetailLevel,
+    include_curves: bool,
+) {
+    finalize_normalized_report(report, detail, include_curves);
+}
+
+#[inline]
+fn is_valid_batch_label_prefix(prefix: &str) -> bool {
+    let p = trim_bom_and_whitespace(prefix);
+    if p.is_empty() {
+        return true;
+    }
+    if p.eq_ignore_ascii_case("http") || p.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    !p.bytes()
+        .any(|b| b.is_ascii_whitespace() || matches!(b, b'{' | b'}' | b'"' | b'\'' | b'[' | b']'))
+}
+
+fn split_batch_entry_label_and_body(
+    raw: &str,
+    default_idx: usize,
+) -> (String, String, Option<AuditInputSyntax>) {
+    let normalized = unescape_literal_whitespace(raw);
+    let trimmed = trim_bom_and_whitespace(&normalized);
+    if trimmed.is_empty() {
+        return (format!("construct_{default_idx}"), String::new(), None);
+    }
+    if let Some(rest) = trimmed.strip_prefix('>') {
+        let (hdr, body) = rest.split_once('\n').unwrap_or((rest, ""));
+        let lbl = trim_bom_and_whitespace(hdr)
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim();
+        let label = if lbl.is_empty() {
+            format!("construct_{default_idx}")
+        } else {
+            lbl.to_owned()
+        };
+        return (label, body.to_owned(), Some(AuditInputSyntax::Fasta));
+    }
+    if let Some((prefix, body)) = trimmed.split_once(':')
+        && is_valid_batch_label_prefix(prefix)
+    {
+        let lbl = trim_bom_and_whitespace(prefix);
+        let label = if lbl.is_empty() {
+            format!("construct_{default_idx}")
+        } else {
+            lbl.to_owned()
+        };
+        return (label, body.to_owned(), Some(AuditInputSyntax::Fasta));
+    }
+    (format!("construct_{default_idx}"), trimmed.to_owned(), None)
+}
+
+fn classify_batch_entry_stage0(
+    raw: &str,
+    default_idx: usize,
+) -> Option<(String, RawInputRejectionKind)> {
+    let (label, body, syntax) = split_batch_entry_label_and_body(raw, default_idx);
+    classify_invalid_sequence_input(&body, syntax).map(|rejection| (label, rejection))
+}
+
 struct BatchValidationResult {
     sampled_candidates: Vec<ParsedBatchCandidate>,
-    empty_entry_issues: Vec<AuditIssueDto>,
+    entry_issues: Vec<AuditIssueDto>,
+    invalid_entry_indices: Vec<usize>,
+    sanitized_batch_seqs: Option<Vec<String>>,
 }
 
 fn validate_batch_and_dms_request(
     query: &ConstructAuditQuery<'_>,
 ) -> anyhow::Result<BatchValidationResult> {
     let mut sampled_candidates: Vec<ParsedBatchCandidate> = Vec::new();
-    let mut empty_entry_issues: Vec<AuditIssueDto> = Vec::new();
+    let mut entry_issues: Vec<AuditIssueDto> = Vec::new();
+    let mut invalid_entry_indices: Vec<usize> = Vec::new();
+    let mut sanitized_batch_seqs: Option<Vec<String>> = None;
     if let Some(seqs) = query.batch_construct_seqs {
         if seqs.is_empty() {
             anyhow::bail!("construct_seqs cannot be empty");
@@ -600,9 +689,35 @@ fn validate_batch_and_dms_request(
         }
         let mut non_empty_parsed: Vec<ParsedBatchCandidate> = Vec::new();
         for (idx, raw) in seqs.iter().enumerate() {
+            if let Some((label, rejection)) = classify_batch_entry_stage0(raw.as_ref(), idx) {
+                let (reason, remediation) =
+                    invalid_sequence_input_reason_and_remediation(rejection);
+                entry_issues.push(
+                    AuditIssueDto::for_complex(
+                        AuditIssueSeverity::Warning,
+                        ConstructDiagnosticCategory::InputValidation,
+                        AuditDiagnosticCode::InvalidSequenceInput,
+                        format!(
+                            "Batch entry '{label}' (index {idx}) {reason} and was ranked as an INVALID_SEQUENCE_INPUT outlier.",
+                        ),
+                    )
+                    .with_remediation(remediation),
+                );
+                invalid_entry_indices.push(idx);
+                let sanitized = sanitized_batch_seqs.get_or_insert_with(|| {
+                    let mut buf = Vec::with_capacity(seqs.len());
+                    buf.extend(seqs[..idx].iter().cloned());
+                    buf
+                });
+                sanitized.push(format!("{}:", label.replace(':', "_")));
+                continue;
+            }
+            if let Some(ref mut sanitized) = sanitized_batch_seqs {
+                sanitized.push(raw.clone());
+            }
             let (label, res) = parse_labeled_construct_sequence_tolerant(raw.as_ref(), idx)?;
             if res.is_empty() {
-                empty_entry_issues.push(
+                entry_issues.push(
                     AuditIssueDto::for_complex(
                         AuditIssueSeverity::Warning,
                         ConstructDiagnosticCategory::InputValidation,
@@ -645,7 +760,9 @@ fn validate_batch_and_dms_request(
     }
     Ok(BatchValidationResult {
         sampled_candidates,
-        empty_entry_issues,
+        entry_issues,
+        invalid_entry_indices,
+        sanitized_batch_seqs,
     })
 }
 
@@ -737,7 +854,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         self,
         query: &ConstructAuditQuery<'_>,
     ) -> anyhow::Result<Vec<ResolvedParentChain>> {
-        let Some(raw) = query.parent.map(str::trim).filter(|s| !s.is_empty()) else {
+        let Some(raw) = query
+            .parent
+            .map(trim_bom_and_whitespace)
+            .filter(|s| !s.is_empty())
+        else {
             return Ok(Vec::new());
         };
         // (a) FASTA record(s)
@@ -770,7 +891,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
 
     fn validate_dna_and_parse_chains(
         query: &ConstructAuditQuery<'_>,
-        empty_entry_issues: Vec<AuditIssueDto>,
     ) -> anyhow::Result<TolerantParsedChains> {
         if query.emit_dna.is_enabled() || query.avoid_enzymes.is_some() {
             pvault_core::dna::resolve_avoid_enzymes(query.avoid_enzymes)
@@ -778,13 +898,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         }
         let transl_table =
             pvault_core::dna::DnaTranslTable::from_effective_host(query.policy().effective_host);
-        let mut parsed = parse_audit_chains_tolerant_with_dna(
+        Ok(parse_audit_chains_tolerant_with_dna(
             query.fasta_or_seq,
             query.dna_input_mode,
             transl_table,
-        );
-        parsed.issues.extend(empty_entry_issues);
-        Ok(parsed)
+        ))
     }
 
     /// Executes the unified fast pre-flight Construct Audit (`INV-AUDIT-NO-A3M-1`) without
@@ -820,10 +938,14 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         sanitized_vault: Option<&'q str>,
         cluster_pin: ClusterPin,
         candidate_seqs: Option<&'q RoaringBitmap>,
+        sanitized_batch_seqs: Option<&'q [String]>,
     ) -> ConstructAuditQuery<'q> {
         let mut effective = query.clone();
         effective.vault_name = sanitized_vault;
         effective.candidate_seqs = candidate_seqs;
+        if let Some(sanitized) = sanitized_batch_seqs {
+            effective.batch_construct_seqs = Some(sanitized);
+        }
         if effective.cluster_selector.is_none()
             && let Some(cid) = cluster_pin.user_explicit_id()
         {
@@ -842,11 +964,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let sanitized_vault = query.vault_name.and_then(VaultLabel::sanitize);
         let BatchValidationResult {
             sampled_candidates: sampled_batch_candidates,
-            empty_entry_issues,
+            entry_issues: batch_entry_issues,
+            invalid_entry_indices,
+            sanitized_batch_seqs,
         } = validate_batch_and_dms_request(query)?;
         let raw_parents = self.resolve_explicit_parent_chains(query)?;
-        let raw_is_empty = query.fasta_or_seq.trim().is_empty();
-        let mut parsed = Self::validate_dna_and_parse_chains(query, empty_entry_issues)?;
+        let raw_is_empty = trim_bom_and_whitespace(query.fasta_or_seq).is_empty();
+        let mut parsed = Self::validate_dna_and_parse_chains(query)?;
         let mut cluster_pin =
             self.resolve_initial_cluster_pin(query.cluster_selector, initial_pin)?;
         let mut seeded_unique_member_sid: Option<SeqId> = None;
@@ -868,20 +992,18 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             assert_stage5_report_coherence(&empty_report, ClusterPin::None, "empty_report");
             return Ok(empty_report);
         }
-        if parsed.chains.len() >= 2
-            && (query.batch_construct_seqs.is_some() || query.dms_span.is_some())
-        {
-            anyhow::bail!(
-                "Batch construct ranking and windowed DMS scanning require a single-chain target (got {} chains)",
-                parsed.chains.len()
-            );
-        }
+        // INV-W1B-3: Attach batch ingress diagnostics strictly *after* `seed_or_bail_on_empty_chains`
+        // so cold batch-only seeding's `parsed.issues.clear()` never wipes `EMPTY_SEQUENCE` or
+        // `INVALID_SEQUENCE_INPUT` batch warnings.
+        parsed.issues.extend(batch_entry_issues);
+        ensure_single_chain_for_batch_or_dms(query, parsed.chains.len())?;
 
         let effective_query = Self::build_effective_audit_query(
             query,
             sanitized_vault.as_deref(),
             cluster_pin,
             seeded_unique_member_sid.map_or(query.candidate_seqs, |_| self.0.universe_mask()),
+            sanitized_batch_seqs.as_deref(),
         );
         let chain_modes = self.classify_audit_chain_modes(
             &parsed,
@@ -931,13 +1053,14 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             seeded_from_parent,
             extra_input_issues: &parsed.issues,
         })?;
-        dna::attach_construct_dna_report_and_hazards(
+        finalize_audit_report_post_core(
             &mut report,
             &effective_query,
             &prepared,
             &parsed.dna_translations,
+            &invalid_entry_indices,
+            cluster_pin,
         )?;
-        assert_stage5_report_coherence(&report, cluster_pin, "audit_construct_final");
         Ok(report)
     }
 
@@ -1995,7 +2118,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         primary_chain: Option<&ChainViabilityDto>,
         primary_mpnn_handoff: Option<&mut chain_eval::mpnn::PrimaryChainMpnnHandoff>,
     ) -> anyhow::Result<chain_eval::BatchAndDmsEvalOutcome> {
-        let has_explicit_primary = !input.query.fasta_or_seq.trim().is_empty()
+        let has_explicit_primary = !trim_bom_and_whitespace(input.query.fasta_or_seq).is_empty()
             || input.seeded_unique_member_sid.is_some()
             || input.seeded_from_parent;
         let primary_prepared = has_explicit_primary
@@ -2066,12 +2189,17 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                     entries,
                 );
             }
+            normalize_unanchored_self_anchored_divergent_top_defect(has_explicit_primary, entries);
             // INV-BATCH-OUTLIER-WARN-3: emit `BATCH_HETEROGENEOUS_FAMILIES_WARN` whenever >= 1
             // non-empty unaligned protein or nucleotide-like outlier is present (`EMPTY_SEQUENCE`
-            // already emits its dedicated `InputValidation` warning).
+            // and `INVALID_SEQUENCE_INPUT` already emit their dedicated `InputValidation` warnings).
             let outlier_count = entries
                 .iter()
-                .filter(|e| e.is_unaligned_outlier && e.top_defect != "EMPTY_SEQUENCE")
+                .filter(|e| {
+                    e.is_unaligned_outlier
+                        && e.top_defect != "EMPTY_SEQUENCE"
+                        && e.top_defect != "INVALID_SEQUENCE_INPUT"
+                })
                 .count();
             if outlier_count >= 1 {
                 outcome.skipped_diagnostics.push(
@@ -2354,7 +2482,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             let chain_eval::SingleChainAuditOutput {
                 dto: rep_dto,
                 biology: rep_biology,
-                diagnostics: rep_diags,
+                diagnostics: mut rep_diags,
                 hoisted: hoisted_opt,
                 expressed_cofactor_pocket_mask,
                 mpnn_cache,
@@ -2394,6 +2522,15 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 });
                 primary_cofactor_pocket_mask = expressed_cofactor_pocket_mask;
             }
+            if let Some(parent) = input.resolved_parents.get(rep_idx).and_then(Option::as_ref) {
+                escalate_explicit_parent_mismatch_on_rep_diags(
+                    &rep_dto,
+                    rep_prep,
+                    parent,
+                    &mut rep_diags.raw,
+                    &mut rep_diags.full_post_crop,
+                );
+            }
             let rep_was_cropped = !rep_diags.full_post_crop.is_empty();
             out.diag_out.diagnostics.extend(rep_diags.raw);
             out.diag_out
@@ -2403,25 +2540,18 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 out.diag_out.cropped_chain_ids.push(rep_dto.chain_id);
             }
 
-            let rep_summary = ChainEvaluatedSummary::from_evaluated(&rep_dto, rep_biology);
-            for &m in &class.member_indices {
-                if m == rep_idx {
-                    continue;
-                }
-                let copy = project_copy_chain_dto(
-                    &rep_dto,
-                    &rep_dto.header,
-                    m,
-                    &input.prepared[m].expressed_chain.header,
-                );
-                if rep_was_cropped {
-                    out.diag_out.cropped_chain_ids.push(copy.chain_id);
-                }
-                summary_slots[m] = Some(rep_summary.for_copy(copy.chain_id));
-                chain_slots[m] = Some(copy);
-            }
-            summary_slots[rep_idx] = Some(rep_summary);
-            chain_slots[rep_idx] = Some(rep_dto);
+            populate_evaluated_class_slots(
+                &mut EvaluatedClassSlotTargets {
+                    prepared: input.prepared,
+                    cropped_chain_ids: out.diag_out.cropped_chain_ids,
+                    chain_slots: &mut chain_slots,
+                    summary_slots: &mut summary_slots,
+                },
+                class,
+                rep_dto,
+                rep_biology,
+                rep_was_cropped,
+            );
         }
 
         drain_evaluated_chain_slots(
@@ -3236,11 +3366,266 @@ struct NormalizedReportAssembly {
     cropped_chain_ids: Vec<u32>,
 }
 
+const EXPLICIT_PARENT_MISMATCH_REMEDIATION: &str = "Verify that --parent matches the submitted construct's protein family (aligned indel-consistent identity must be >= 90.0% for engineered variant ΔE scoring), or omit --parent for unanchored auditing.";
+
+const EXPLICIT_DMS_UNALIGNED_REMEDIATION: &str = "Shift scan_mutagenesis_span onto the aligned mature domain core (see cleavage_profile.mature_span or domains[]).";
+
+fn ensure_single_chain_for_batch_or_dms(
+    query: &ConstructAuditQuery<'_>,
+    chain_count: usize,
+) -> anyhow::Result<()> {
+    if chain_count >= 2 && (query.batch_construct_seqs.is_some() || query.dms_span.is_some()) {
+        anyhow::bail!(
+            "Batch construct ranking and windowed DMS scanning require a single-chain target (got {chain_count} chains)"
+        );
+    }
+    Ok(())
+}
+
+fn finalize_audit_report_post_core(
+    report: &mut ConstructAuditReportDto,
+    query: &ConstructAuditQuery<'_>,
+    prepared: &[PreparedChain],
+    dna_translations: &[ChainDnaTranslationRecord],
+    invalid_entry_indices: &[usize],
+    cluster_pin: ClusterPin,
+) -> anyhow::Result<()> {
+    relabel_invalid_batch_leaderboard_entries(
+        report.batch_leaderboard.as_deref_mut(),
+        invalid_entry_indices,
+    );
+    dna::attach_construct_dna_report_and_hazards(report, query, prepared, dna_translations)?;
+    assert_stage5_report_coherence(report, cluster_pin, "audit_construct_final");
+    Ok(())
+}
+
+struct EvaluatedClassSlotTargets<'a> {
+    prepared: &'a [PreparedChain],
+    cropped_chain_ids: &'a mut Vec<u32>,
+    chain_slots: &'a mut [Option<ChainViabilityDto>],
+    summary_slots: &'a mut [Option<ChainEvaluatedSummary>],
+}
+
+fn populate_evaluated_class_slots(
+    targets: &mut EvaluatedClassSlotTargets<'_>,
+    class: &SubunitEquivalenceClass,
+    rep_dto: ChainViabilityDto,
+    rep_biology: chain_eval::ChainBiologyClass,
+    rep_was_cropped: bool,
+) {
+    let rep_idx = class.rep_idx;
+    let rep_summary = ChainEvaluatedSummary::from_evaluated(&rep_dto, rep_biology);
+    for &m in &class.member_indices {
+        if m == rep_idx {
+            continue;
+        }
+        let copy = project_copy_chain_dto(
+            &rep_dto,
+            &rep_dto.header,
+            m,
+            &targets.prepared[m].expressed_chain.header,
+        );
+        if rep_was_cropped {
+            targets.cropped_chain_ids.push(copy.chain_id);
+        }
+        targets.summary_slots[m] = Some(rep_summary.for_copy(copy.chain_id));
+        targets.chain_slots[m] = Some(copy);
+    }
+    targets.summary_slots[rep_idx] = Some(rep_summary);
+    targets.chain_slots[rep_idx] = Some(rep_dto);
+}
+
+fn relabel_invalid_batch_leaderboard_entries(
+    leaderboard: Option<&mut [ConstructBatchRankEntry]>,
+    invalid_entry_indices: &[usize],
+) {
+    if invalid_entry_indices.is_empty() {
+        return;
+    }
+    let Some(entries) = leaderboard else {
+        return;
+    };
+    for entry in entries {
+        if invalid_entry_indices
+            .binary_search(&usize::from(entry.construct_idx))
+            .is_ok()
+        {
+            "INVALID_SEQUENCE_INPUT".clone_into(&mut entry.top_defect);
+        }
+    }
+}
+
+fn normalize_unanchored_self_anchored_divergent_top_defect(
+    has_explicit_primary: bool,
+    entries: &mut [ConstructBatchRankEntry],
+) {
+    if has_explicit_primary {
+        return;
+    }
+    for entry in entries {
+        if entry.rank == 1
+            && !entry.is_unaligned_outlier
+            && entry.ranking_mode == BatchRankingMode::DivergentOrtholog
+            && entry.composite_score.abs() <= 1e-6
+            && entry.delta_log_odds.abs() <= 1e-6
+            && entry.epistatic_penalty.abs() <= 1e-6
+            && entry.top_defect != "WT"
+        {
+            "ANCHOR".clone_into(&mut entry.top_defect);
+        }
+    }
+}
+
+fn escalate_low_identity_parent_skip_slice(diags: &mut [ConstructDiagnosticItemDto]) -> bool {
+    let mut escalated = false;
+    for diag in diags {
+        if diag.code == AuditDiagnosticCode::EpistasisFitnessSkipped
+            && diag.severity == ConstructDiagnosticSeverity::Skipped
+            && diag.message.contains("aligned identity to ")
+        {
+            diag.severity = ConstructDiagnosticSeverity::Warning;
+            if diag.remediation.is_none() {
+                diag.remediation = Some(EXPLICIT_PARENT_MISMATCH_REMEDIATION.to_owned());
+            }
+            escalated = true;
+        }
+    }
+    escalated
+}
+
+fn upsert_fallback_explicit_parent_mismatch_warning(
+    rep_dto: &ChainViabilityDto,
+    diags: &mut Vec<ConstructDiagnosticItemDto>,
+    msg: &str,
+) {
+    if let Some(existing) = diags.iter_mut().find(|d| {
+        d.code == AuditDiagnosticCode::EpistasisFitnessSkipped
+            && d.chain_id == Some(rep_dto.chain_id)
+            && d.severity == ConstructDiagnosticSeverity::Skipped
+    }) {
+        existing.severity = ConstructDiagnosticSeverity::Warning;
+        msg.clone_into(&mut existing.message);
+        existing.remediation = Some(EXPLICIT_PARENT_MISMATCH_REMEDIATION.to_owned());
+    } else {
+        diags.push(
+            ConstructDiagnosticItemDto::for_chain(
+                rep_dto,
+                ConstructDiagnosticSeverity::Warning,
+                ConstructDiagnosticCategory::EvolutionaryEpistasis,
+                None,
+                AuditDiagnosticCode::EpistasisFitnessSkipped,
+                msg.to_owned(),
+            )
+            .with_remediation(EXPLICIT_PARENT_MISMATCH_REMEDIATION),
+        );
+    }
+}
+
+/// Escalates explicit `--parent` low-identity/unaligned abstentions to `Warning` strictly on
+/// canonical non-copy chain representatives (`rep_idx`) across both `raw` and `full_post_crop`
+/// diagnostics prior to Stage-4 `post_crop` deduplication (`SYN-6`, `INV-W1B-5`,
+/// `INV-AUDIT-HOMOMER-STUB-3`).
+fn escalate_explicit_parent_mismatch_on_rep_diags(
+    rep_dto: &ChainViabilityDto,
+    rep_prep: &PreparedChain,
+    parent: &ResolvedParentChain,
+    raw_diags: &mut Vec<ConstructDiagnosticItemDto>,
+    post_crop_diags: &mut Vec<ConstructDiagnosticItemDto>,
+) {
+    if rep_dto.construct_fitness.is_some() {
+        return;
+    }
+    let has_non_identity_abstention = raw_diags.iter().any(|d| {
+        d.code == AuditDiagnosticCode::ParentMutationsOutsideScoredDomain
+            || (d.code == AuditDiagnosticCode::EpistasisFitnessSkipped
+                && d.message.contains("aligned mature-cargo coverage to "))
+    });
+    if has_non_identity_abstention {
+        return;
+    }
+    let escalated_raw = escalate_low_identity_parent_skip_slice(raw_diags);
+    let _ = escalate_low_identity_parent_skip_slice(post_crop_diags);
+    if escalated_raw || !rep_prep.execution_mode.is_valid_protein() {
+        return;
+    }
+
+    let cargo = rep_prep.cargo_chain.residues.as_slice();
+    let pair_id = compute_pairwise_indel_consistent_identity(cargo, &parent.residues);
+    let min_len = cargo.len().min(parent.residues.len());
+    let min_aligned_cols = 25usize.min(min_len);
+    let aligned = usize::from(pair_id.aligned_positions);
+    let has_adequate_cov = aligned >= min_aligned_cols && aligned.saturating_mul(2) >= min_len;
+    let pct_id = pair_id.pct_id();
+    if has_adequate_cov && pct_id >= MIN_BATCH_PARENT_IDENTITY_PCT {
+        return;
+    }
+
+    let parent_label = parent.label.trim();
+    let ref_desc = if parent_label.is_empty() {
+        "explicit parent".to_owned()
+    } else {
+        format!("parent '{parent_label}'")
+    };
+    let msg = if has_adequate_cov {
+        format!(
+            "Mutational ΔE fitness scoring abstained: aligned identity to {ref_desc} is {pct_id:.1}% (< 90.0% parent-reference threshold; explicit --parent does not share sufficient homology with the submitted construct)."
+        )
+    } else {
+        let cov_pct = if min_len == 0 {
+            0.0
+        } else {
+            f32::from(u16::try_from(aligned).unwrap_or(u16::MAX)) * 100.0
+                / f32::from(u16::try_from(min_len).unwrap_or(u16::MAX))
+        };
+        format!(
+            "Mutational ΔE fitness scoring abstained: homologous alignment overlap to {ref_desc} covers only {aligned}/{min_len} aa ({cov_pct:.1}%, below the 50.0% / {min_aligned_cols}-aa parent-homology overlap floor; aligned identity {pct_id:.1}%)."
+        )
+    };
+    upsert_fallback_explicit_parent_mismatch_warning(rep_dto, raw_diags, &msg);
+    if !post_crop_diags.is_empty() {
+        upsert_fallback_explicit_parent_mismatch_warning(rep_dto, post_crop_diags, &msg);
+    }
+}
+
+/// Escalates explicit `--dms-window` 0-aligned-column (`DmsWindowUnaligned`, e.g. 100% inside a
+/// stripped terminal tag) abstentions from `Skipped` to `Warning` while keeping all-locked
+/// (`DmsSkipped`, `fitness_batch_canary`) and orphan (`dms_window == None`) skips as `Skipped`
+/// (`SYN-6`, `INV-W1B-5`).
+fn escalate_explicit_dms_window_abstentions(
+    query: &ConstructAuditQuery<'_>,
+    dms_window: Option<&pvault_core::epistasis::WindowedDmsReport>,
+    skipped_diagnostics: &mut [ConstructDiagnosticItemDto],
+) {
+    if query.dms_span.is_none() {
+        return;
+    }
+    let Some(dms) = dms_window else {
+        return;
+    };
+    if dms.window_cols == 0 {
+        for diag in skipped_diagnostics {
+            if diag.code == AuditDiagnosticCode::DmsWindowUnaligned
+                && diag.severity == ConstructDiagnosticSeverity::Skipped
+            {
+                diag.severity = ConstructDiagnosticSeverity::Warning;
+                if diag.remediation.is_none() {
+                    diag.remediation = Some(EXPLICIT_DMS_UNALIGNED_REMEDIATION.to_owned());
+                }
+            }
+        }
+    }
+}
+
 fn finalize_diagnostics_and_assemble_report(
     input: &AuditCoreRequest<'_>,
     batch_dms: &mut chain_eval::BatchAndDmsEvalOutcome,
     mut parts: NormalizedReportAssembly,
 ) -> ConstructAuditReportDto {
+    escalate_explicit_dms_window_abstentions(
+        input.query,
+        batch_dms.dms_window.as_ref(),
+        &mut batch_dms.skipped_diagnostics,
+    );
     parts
         .diagnostics
         .extend(std::mem::take(&mut batch_dms.skipped_diagnostics));
