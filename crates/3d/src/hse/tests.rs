@@ -2284,3 +2284,58 @@ fn test_pross_multi_site_same_sign_electrostatic_clash() {
         "Same-sign L2D within 3.5 A of L1E must be suppressed while distant E, opposite-sign K, and neutral Q survive in delta-SAP rank order: {res_clash:?}"
     );
 }
+
+#[test]
+fn test_mark_interchain_interface_contacts_dual_aabb_cb_and_overlay() {
+    use pvault_core::epistasis::{SiteFusionReliability, SiteMembraneContext};
+
+    let make_atom = |ca: [f32; 3], cb: [f32; 3]| BackboneResidueAtoms {
+        n: [ca[0] - 1.45, ca[1], ca[2]],
+        ca,
+        c: [ca[0] + 1.52, ca[1], ca[2]],
+        o: [ca[0] + 1.52, ca[1] + 1.23, ca[2]],
+        cb,
+    };
+
+    // Build >= 64 partner atoms (activating dual CaBlockAabb) far away except atom 55, whose
+    // Ca is 9.8 A away from self[0].ca (> 8.0 A) while its Cb faces self[0].cb at 6.8 A (<= 8.0 A).
+    let mut partner: Vec<BackboneResidueAtoms> = (0..64)
+        .map(|j| {
+            let x = 200.0 + (j as f32) * 4.0;
+            make_atom([x, 0.0, 0.0], [x, 1.5, 0.0])
+        })
+        .collect();
+    partner[55] = make_atom([9.8, 0.0, 0.0], [8.3, 0.0, 0.0]);
+    partner[10] = make_atom([f32::NAN, 0.0, 0.0], [f32::NAN, 0.0, 0.0]);
+
+    let self_atoms = vec![
+        make_atom([0.0, 0.0, 0.0], [1.5, 0.0, 0.0]), // Cb-Cb = 6.8 A <= 8.0, Ca-Ca = 9.8 A > 8.0 -> HIT
+        make_atom([0.0, 50.0, 0.0], [0.0, 51.5, 0.0]), // far -> MISS
+        make_atom([f32::NAN, 0.0, 0.0], [f32::NAN, 0.0, 0.0]), // non-finite -> MISS (fail-closed)
+    ];
+
+    let mut mask = vec![false; self_atoms.len()];
+    assert!(mark_interchain_interface_contacts(
+        &self_atoms,
+        &partner,
+        OLIGOMER_INTERFACE_CONTACT_CUTOFF_A,
+        &mut mask
+    ));
+    assert_eq!(mask, vec![true, false, false]);
+
+    let mut rel = vec![
+        SiteFusionReliability {
+            membrane: SiteMembraneContext::TransmembraneHelix,
+            ..SiteFusionReliability::NEUTRAL
+        },
+        SiteFusionReliability::NEUTRAL,
+        SiteFusionReliability::NEUTRAL,
+    ];
+    overlay_oligomeric_interface_onto_reliability(&mask, &mut rel);
+    assert_eq!(
+        rel[0].membrane,
+        SiteMembraneContext::TransmembraneOligomerInterface
+    );
+    assert_eq!(rel[1].membrane, SiteMembraneContext::Soluble);
+    assert_eq!(rel[2].membrane, SiteMembraneContext::Soluble);
+}

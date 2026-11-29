@@ -75,8 +75,8 @@ pub use filter::{
     select_sorted_p3d_chain_ids,
 };
 pub use mpnn::{
-    MappedMpnnWeights, MpnnModelSet, PROTEIN_MPNN_WEIGHTS_FILENAME, PVAULT_MPNN_DIR_ENV,
-    SOLUBLE_MPNN_WEIGHTS_FILENAME,
+    MappedMpnnWeights, MpnnModelSet, PROTEIN_MPNN_002_WEIGHTS_FILENAME,
+    PROTEIN_MPNN_WEIGHTS_FILENAME, PVAULT_MPNN_DIR_ENV, SOLUBLE_MPNN_WEIGHTS_FILENAME,
 };
 pub use pvault_3d::{
     HseSapInput, compute_spatial_conservation_hse_and_sap,

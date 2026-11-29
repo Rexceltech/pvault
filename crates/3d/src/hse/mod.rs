@@ -33,11 +33,13 @@ pub use self::cmm::{
 pub use self::contacts::{
     CIRCULAR_VARIANCE_CUTOFF_A, CONSERVED_PATCH_CUTOFF_A, CONSERVED_SURFACE_PATCH_MIN_NEIGHBORS,
     CONSERVED_SURFACE_PATCH_PROTECTION_THRESHOLD, CONSERVED_SURFACE_PATCH_RESCUE_MIN_NEFF,
-    SiteFusionTrackInput, SurfacePatchScore, build_site_fusion_reliability_track,
-    compute_circular_variance, compute_conserved_surface_patch_scores,
-    compute_hse_and_circular_variance, compute_hse_up_counts, compute_long_range_ca_contact_mask,
-    mark_conserved_surface_patch_protected_priors,
+    OLIGOMER_INTERFACE_CONTACT_CUTOFF_A, SiteFusionTrackInput, SurfacePatchScore,
+    build_site_fusion_reliability_track, compute_circular_variance,
+    compute_conserved_surface_patch_scores, compute_hse_and_circular_variance,
+    compute_hse_up_counts, compute_long_range_ca_contact_mask,
+    mark_conserved_surface_patch_protected_priors, mark_interchain_interface_contacts,
     overlay_conserved_surface_patch_onto_reliability,
+    overlay_oligomeric_interface_onto_reliability,
 };
 pub use self::coord_mode::HseCoordinateMode;
 pub use self::cys_metal::{

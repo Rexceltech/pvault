@@ -16,8 +16,8 @@ use super::indel_3d::{
 };
 use super::parsers::parse_labeled_construct_sequence_tolerant;
 use super::{
-    DEFAULT_DMS_TOP_K, FitnessSource, MAX_CONSTRUCT_BATCH_SIZE, MAX_DMS_WINDOW_COLS,
-    MIN_BATCH_PARENT_IDENTITY_PCT, canonical_aa_index,
+    DEFAULT_DMS_TOP_K, EpistaticFitnessModel, FitnessSource, MAX_CONSTRUCT_BATCH_SIZE,
+    MAX_DMS_WINDOW_COLS, MIN_BATCH_PARENT_IDENTITY_PCT, canonical_aa_index,
 };
 use crate::biophysics::{
     TopologySpanKind, compute_soluble_core_crop_with_anchors, count_tm_helices_19,
@@ -92,6 +92,25 @@ const RSALOR_RSA_ATTENUATION: f32 = 0.75;
 /// Lipid-bilayer mismatch attenuation (`0.55`) applied to single-chain aqueous `ProteinMPNN` inside
 /// Hessa et al. (2007) detected transmembrane $\alpha$-helices (`INV-DMS-ADAPTIVE-MSA-MPNN-1`).
 const ADAPTIVE_FUSION_TM_ATTENUATION: f32 = 0.55;
+
+/// Maximum isolated-monomer partner-omission floor (`0.35`) for single-chain `ProteinMPNN` at
+/// verified `PV3DASM2` Biological Assembly 1 inter-chain oligomeric interfaces (`<= 8.0 Å` $C_\alpha$/$C_\beta$
+/// partner contact; `INV-MPNN-SITE-GATE-MULTINOISE-1`).
+///
+/// Applied smoothly in proportion to exposed monomer surface fraction $(1 - \beta_{\text{eff}})$
+/// and MSA reliability $r_{\text{MSA}}$ via
+/// $m_{\text{iface}} = 1 - (1 - 0.35) \cdot r_{\text{MSA}} \cdot (1 - \beta_{\text{eff}}) \in [0.35, 1.0]$,
+/// preserving buried hydrophobic monomer cores ($\beta_{\text{eff}} \to 1$) and shallow/orphan
+/// folding stability ($r_{\text{MSA}} \to 0$) while strongly attenuating exposed missing-partner
+/// surface bias whenever deep evolutionary conservation resolves the oligomeric interface.
+pub const ADAPTIVE_FUSION_OLIGOMER_INTERFACE_ATTENUATION: f32 = 0.35;
+
+/// Sublinear coalescent-branch scale (`1.0`) mapping `sqrt(sampled_rows)` of
+/// `INV-GEMME-VIRAL-ACTIVATION-10` GEMME-active conserved/viral clades onto effective fusion depth
+/// $N_{\text{fusion}} = \max(\text{clean\_neff},\; c_{\text{viral}} \cdot \sqrt{\text{sampled\_rows}})$
+/// (`<= 32.0` at `sampled_rows = 1024`; `INV-MPNN-SITE-GATE-MULTINOISE-1`), rescuing collapsed viral
+/// clades (`eff_neff = 1..3`) while leaving medium/deep MSAs (`eff_neff >= 32`) `0.0 ULP` unchanged.
+pub const ADAPTIVE_FUSION_VIRAL_CLADE_SQRT_SCALE: f32 = 1.0;
 
 /// Strictly monotonic structural gap-open penalty (bits) for orphan `Mpnn3dOnly` indels.
 pub const MPNN_3D_GAP_OPEN_BITS: f32 = -1.0;
@@ -239,19 +258,74 @@ impl SiteStructuralConfidence {
     }
 }
 
-/// Closed 2-variant per-residue membrane bilayer context (`1 B`, `size_of::<Option<Self>>() == 1`).
+/// Closed 4-variant orthogonal 2×2 per-residue membrane & `PV3DASM2` Biological Assembly 1 oligomeric
+/// interface context (`1 B`, `size_of::<Option<Self>>() == 1`, `INV-MPNN-SITE-GATE-MULTINOISE-1`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum SiteMembraneContext {
-    /// Aqueous globular/soluble residue or absent TM topology mask.
+    /// Aqueous globular/soluble residue or absent TM/interface annotations.
     #[default]
     Soluble = 1,
-    /// Residue inside a Hessa et al. (2007) detected transmembrane $\alpha$-helix.
+    /// Residue inside a Hessa et al. (2007) detected transmembrane $\alpha$-helix (non-interface).
     TransmembraneHelix = 2,
+    /// Aqueous soluble residue at a verified `PV3DASM2` Biological Assembly 1 inter-chain oligomeric
+    /// interface (`<= 8.0 Å` $C_\alpha$/$C_\beta$ partner contact).
+    SolubleOligomerInterface = 3,
+    /// Transmembrane $\alpha$-helix residue at a verified `PV3DASM2` Biological Assembly 1 inter-chain
+    /// oligomeric interface (`<= 8.0 Å` $C_\alpha$/$C_\beta$ partner contact).
+    TransmembraneOligomerInterface = 4,
 }
 
 const _: () = assert!(core::mem::size_of::<SiteMembraneContext>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<SiteMembraneContext>>() == 1);
+
+impl SiteMembraneContext {
+    /// Returns `true` iff this residue lies inside a detected transmembrane $\alpha$-helix.
+    #[inline]
+    #[must_use]
+    pub const fn is_transmembrane(self) -> bool {
+        matches!(
+            self,
+            Self::TransmembraneHelix | Self::TransmembraneOligomerInterface
+        )
+    }
+
+    /// Returns `true` iff this residue sits at a verified `PV3DASM2` Biological Assembly 1 oligomeric interface.
+    #[inline]
+    #[must_use]
+    pub const fn is_oligomer_interface(self) -> bool {
+        matches!(
+            self,
+            Self::SolubleOligomerInterface | Self::TransmembraneOligomerInterface
+        )
+    }
+
+    /// Idempotent lattice join upgrading `self` with transmembrane $\alpha$-helix provenance
+    /// without clobbering any oligomeric interface flag.
+    #[inline]
+    #[must_use]
+    pub const fn with_transmembrane(self) -> Self {
+        match self {
+            Self::Soluble | Self::TransmembraneHelix => Self::TransmembraneHelix,
+            Self::SolubleOligomerInterface | Self::TransmembraneOligomerInterface => {
+                Self::TransmembraneOligomerInterface
+            }
+        }
+    }
+
+    /// Idempotent lattice join upgrading `self` with `PV3DASM2` Biological Assembly 1 oligomeric interface
+    /// provenance without clobbering any transmembrane $\alpha$-helix flag.
+    #[inline]
+    #[must_use]
+    pub const fn with_oligomer_interface(self) -> Self {
+        match self {
+            Self::Soluble | Self::SolubleOligomerInterface => Self::SolubleOligomerInterface,
+            Self::TransmembraneHelix | Self::TransmembraneOligomerInterface => {
+                Self::TransmembraneOligomerInterface
+            }
+        }
+    }
+}
 
 /// Compact per-atom 3D structural reliability descriptor (`6 B`, aligned 1:1 with `mpnn_ddg_nats`,
 /// `INV-DMS-ADAPTIVE-MSA-MPNN-1`, `INV-3D-ESCOTT-PATCH-CV-1`).
@@ -330,11 +404,31 @@ impl SiteFusionReliability {
         (msa.reliability() * (c_site * c_site)).clamp(0.0, 1.0)
     }
 
+    /// Returns `true` iff this residue sits at a verified `PV3DASM2` Biological Assembly 1 oligomeric interface.
+    #[inline]
+    #[must_use]
+    pub const fn is_oligomer_interface(self) -> bool {
+        self.membrane.is_oligomer_interface()
+    }
+
+    /// Returns a copy of `self` upgraded with `PV3DASM2` Biological Assembly 1 oligomeric interface provenance.
+    #[inline]
+    #[must_use]
+    pub const fn with_oligomer_interface(mut self) -> Self {
+        self.membrane = self.membrane.with_oligomer_interface();
+        self
+    }
+
     /// Evaluates the `RSALOR` (Tsishyn et al. 2025) + `ESCOTT` (Tekpinar et al. 2024)
     /// conservation-protected solvent-accessibility amplitude factor
     /// $\rho_{\text{RSALOR}} = 1 - \theta \cdot (1 - \beta_{\text{eff}}) \cdot (1 - C_{\text{eff}}) \in [1 - \theta, 1.0]$.
     ///
     /// Fails closed to `1.0` when `confidence` is an unannotated predicted sentinel (`raw_q > 100`).
+    /// When the residue sits at a verified `PV3DASM2` Biological Assembly 1 oligomeric interface
+    /// (`self.is_oligomer_interface()`), boosts conservation protection smoothly via
+    /// $C_{\text{eff}}^{\text{iface}} = \sqrt{C_{\text{eff}}}$ (`INV-MPNN-SITE-GATE-MULTINOISE-1`),
+    /// preventing `0.75×` exposed-surface MSA attenuation on conserved biological interfaces while
+    /// keeping unconserved variable interface/capsid contacts ($C_{\text{eff}} = 0$) unamplified.
     /// Exposed variable surfaces ($C_{\text{eff}} \to 0$) receive full `RSALOR` noise attenuation,
     /// while exposed evolutionarily conserved catalytic sites and 3D functional surface patches
     /// ($C_{\text{eff}} \to 1$) retain full evolutionary constraint signal
@@ -347,7 +441,12 @@ impl SiteFusionReliability {
         {
             return 1.0;
         }
-        let c_eff = self.effective_conservation_with_patch(msa, col_conservation);
+        let c_eff_raw = self.effective_conservation_with_patch(msa, col_conservation);
+        let c_eff = if self.is_oligomer_interface() {
+            c_eff_raw.sqrt()
+        } else {
+            c_eff_raw
+        };
         let psi_var = (1.0 - self.burial_fraction()) * (1.0 - c_eff);
         (1.0 - RSALOR_RSA_ATTENUATION * psi_var).clamp(0.0, 1.0)
     }
@@ -370,12 +469,29 @@ impl SiteFusionReliability {
         self.structural_reliability_with_conservation(MsaFusionContext::ZERO, 0.0)
     }
 
+    /// Evaluates the smooth Bayesian isolated-monomer partner-omission attenuation factor
+    /// $m_{\text{iface}}(i, r_{\text{MSA}}) \in [0.35, 1.0]$ (`INV-MPNN-SITE-GATE-MULTINOISE-1`),
+    /// returning `1.0` for monomers, buried hydrophobic monomer cores ($\beta_{\text{eff}} \to 1$),
+    /// and absent/orphan MSAs ($r_{\text{MSA}} \to 0$).
+    #[inline]
+    #[must_use]
+    pub fn oligomer_interface_mpnn_scale(self, msa: MsaFusionContext) -> f32 {
+        if !self.membrane.is_oligomer_interface() {
+            return 1.0;
+        }
+        let beta = self.burial_fraction();
+        let r_msa = msa.reliability();
+        1.0 - (1.0 - ADAPTIVE_FUSION_OLIGOMER_INTERFACE_ATTENUATION) * r_msa * (1.0 - beta)
+    }
+
     /// Evaluates the combined per-site 3D structural reliability $r_{\text{3D}}(i, C) \ge 0.0$
     /// under the exact 3-state physical partition of unity
     /// $\beta_{\text{eff}} + \psi_{\text{func}} + \psi_{\text{var}} = 1$, smoothly attenuating
     /// single-chain aqueous `ProteinMPNN` on exposed conserved functional hotspots & 3D surface
     /// patches ($\psi_{\text{func}} = (1 - \beta_{\text{eff}}) \cdot C_{\text{eff}}$,
-    /// `ESCOTT` Tekpinar et al. 2024).
+    /// `ESCOTT` Tekpinar et al. 2024), transmembrane $\alpha$-helices (`0.55×`), and exposed
+    /// verified `PV3DASM2` Biological Assembly 1 oligomeric interfaces
+    /// (`oligomer_interface_mpnn_scale`, `INV-MPNN-SITE-GATE-MULTINOISE-1`).
     #[inline]
     #[must_use]
     pub fn structural_reliability_with_conservation(
@@ -387,13 +503,16 @@ impl SiteFusionReliability {
         if c_3d <= 0.0 {
             return 0.0;
         }
+        let beta = self.burial_fraction();
         let c_eff = self.effective_conservation_with_patch(msa, col_conservation);
-        let psi_func = (1.0 - self.burial_fraction()) * c_eff;
-        let m_tm = match self.membrane {
-            SiteMembraneContext::Soluble => 1.0,
-            SiteMembraneContext::TransmembraneHelix => ADAPTIVE_FUSION_TM_ATTENUATION,
+        let psi_func = (1.0 - beta) * c_eff;
+        let m_tm = if self.membrane.is_transmembrane() {
+            ADAPTIVE_FUSION_TM_ATTENUATION
+        } else {
+            1.0
         };
-        c_3d * self.burial_prior() * (1.0 - psi_func) * m_tm
+        let m_iface = self.oligomer_interface_mpnn_scale(msa);
+        c_3d * self.burial_prior() * (1.0 - psi_func) * m_tm * m_iface
     }
 }
 
@@ -431,6 +550,32 @@ impl MsaFusionContext {
             eff_neff: neff,
             wt_id_frac: id,
         }
+    }
+
+    /// Constructs [`Self`] from a [`HoistedClusterEpistasisTable`], accounting for
+    /// `INV-GEMME-VIRAL-ACTIVATION-10` rescued conserved/viral clades where Ekeberg-80%
+    /// `effective_neff` collapses despite deep GEMME-active homolog support (`sampled_rows`),
+    /// while preserving `0.0 ULP` parity on `IndependentDirichlet`, `PottsDirectCoupling`, and
+    /// deep diverse MSAs (`INV-MPNN-SITE-GATE-MULTINOISE-1`).
+    #[inline]
+    #[must_use]
+    pub fn from_table(table: &HoistedClusterEpistasisTable, wt_id_frac: f32) -> Self {
+        let clean_neff = if table.effective_neff.is_finite() && table.effective_neff > 0.0 {
+            table.effective_neff
+        } else {
+            0.0
+        };
+        let fusion_neff = match table.fitness_model() {
+            EpistaticFitnessModel::IndependentDirichlet
+            | EpistaticFitnessModel::PottsDirectCoupling => clean_neff,
+            EpistaticFitnessModel::GemmeTraceAndMinDist
+            | EpistaticFitnessModel::GemmePlusPottsEnsemble => {
+                let clade_support =
+                    ADAPTIVE_FUSION_VIRAL_CLADE_SQRT_SCALE * f32::from(table.sampled_rows).sqrt();
+                clean_neff.max(clade_support)
+            }
+        };
+        Self::new_sanitized(fusion_neff, wt_id_frac)
     }
 
     /// Evaluates the smooth MSA evolutionary precision $r_{\text{MSA}} \in [0.0, 1.0]$
@@ -847,7 +992,7 @@ impl MpnnEnsembleScale {
             return None;
         }
         let wt_id_frac = (identical_aligned_positions as f32) / (total_aligned_positions as f32);
-        let msa_context = MsaFusionContext::new_sanitized(inp.table.effective_neff, wt_id_frac);
+        let msa_context = MsaFusionContext::from_table(inp.table, wt_id_frac);
 
         let mut mapped_positions = 0usize;
         let mut welford = WeightedWelfordPair::default();
@@ -2307,4 +2452,295 @@ pub fn scan_windowed_dms_mpnn_3d_only_with_extra_locks(
         top_double_mutants: Vec::new(),
         fitness_source: Some(FitnessSource::Mpnn3dOnly),
     })
+}
+
+#[cfg(test)]
+mod rm162_tests {
+    use super::*;
+    use crate::epistasis::evaluator::{
+        ApcMiInitMode, BatchDeletionPolicy, HoistedEpistasisBuildInput,
+    };
+    use crate::epistasis::indel_3d::{
+        DeletionScoreRequest, Indel3dAtomSite, Indel3dContext, IndelSsClass,
+        score_deletion_run_boltzmann_with_3d,
+    };
+    use crate::epistasis::indel_hmm::ColumnIndelProfile;
+    use crate::epistasis::{ColumnEpistasisReport, EpistasisCoordinateFrame};
+    use crate::types::ClusterId;
+
+    fn dummy_table_with_model(
+        effective_neff: f32,
+        sampled_rows: u16,
+        fitness_model: EpistaticFitnessModel,
+    ) -> HoistedClusterEpistasisTable {
+        let centroid = vec![Residue::A; 4];
+        let mut table = HoistedClusterEpistasisTable::from_input(HoistedEpistasisBuildInput {
+            centroid_residues: centroid.clone(),
+            sampled_rows,
+            effective_neff: effective_neff.max(0.0),
+            col_residue_masks: Vec::new(),
+            dms_delta_e: vec![[0.0; 20]; 4],
+            ultraconserved_flags: vec![false; 4],
+            dominant_residues: centroid,
+            epistasis_report: ColumnEpistasisReport {
+                cluster_id: ClusterId::new(1).expect("cluster id"),
+                evaluated_seqs: u32::from(sampled_rows),
+                active_columns: 4,
+                coordinate_frame: EpistasisCoordinateFrame::Centroid,
+                top_couplings: Vec::new(),
+            },
+            apc_init: ApcMiInitMode::ComputeIfDeep,
+        });
+        table.effective_neff = effective_neff;
+        table.sampled_rows = sampled_rows;
+        table.fitness_model = fitness_model;
+        table
+    }
+
+    #[test]
+    fn site_membrane_context_lattice_join_and_oligomer_fusion_math() {
+        assert_eq!(core::mem::size_of::<SiteMembraneContext>(), 1);
+        assert_eq!(core::mem::size_of::<Option<SiteMembraneContext>>(), 1);
+        assert_eq!(core::mem::size_of::<SiteFusionReliability>(), 6);
+
+        assert_eq!(
+            SiteMembraneContext::Soluble
+                .with_oligomer_interface()
+                .with_transmembrane(),
+            SiteMembraneContext::TransmembraneOligomerInterface
+        );
+        assert_eq!(
+            SiteMembraneContext::Soluble
+                .with_transmembrane()
+                .with_oligomer_interface(),
+            SiteMembraneContext::TransmembraneOligomerInterface
+        );
+        assert!(SiteMembraneContext::TransmembraneOligomerInterface.is_transmembrane());
+        assert!(SiteMembraneContext::TransmembraneOligomerInterface.is_oligomer_interface());
+        assert!(!SiteMembraneContext::SolubleOligomerInterface.is_transmembrane());
+        assert!(SiteMembraneContext::SolubleOligomerInterface.is_oligomer_interface());
+
+        let msa = MsaFusionContext::new_sanitized(400.0, 1.0);
+        let exposed_mono = SiteFusionReliability {
+            hse_up: 3,
+            confidence: SiteStructuralConfidence::ExperimentalOrdered,
+            membrane: SiteMembraneContext::Soluble,
+            circular_variance: OptionalUnitQ8::from_unit_f32(0.4),
+            patch_conservation: OptionalUnitQ8::NONE,
+        };
+        let exposed_olig = exposed_mono.with_oligomer_interface();
+
+        // On unconserved contacts (C_eff == 0), RSALOR stays identical (zero noise amplification);
+        // on conserved oligomeric interfaces (C_eff > 0), sqrt(C_eff) smoothly lifts MSA attenuation.
+        assert_eq!(
+            exposed_olig.rsalor_msa_scale(msa, 0.0).to_bits(),
+            exposed_mono.rsalor_msa_scale(msa, 0.0).to_bits()
+        );
+        let rsalor_mono_cons = exposed_mono.rsalor_msa_scale(msa, 0.5);
+        let rsalor_olig_cons = exposed_olig.rsalor_msa_scale(msa, 0.5);
+        assert!(
+            rsalor_olig_cons > rsalor_mono_cons && rsalor_olig_cons <= 1.0,
+            "conserved oligomer interface must lift RSALOR MSA scale: olig={rsalor_olig_cons}, mono={rsalor_mono_cons}"
+        );
+
+        // Single-chain MPNN structural reliability is smoothly attenuated by Bayesian exposed*r_msa m_iface.
+        let r_mono = exposed_mono.structural_reliability_with_conservation(msa, 0.2);
+        let r_olig = exposed_olig.structural_reliability_with_conservation(msa, 0.2);
+        let expected_m_iface = exposed_olig.oligomer_interface_mpnn_scale(msa);
+        assert!(
+            expected_m_iface > ADAPTIVE_FUSION_OLIGOMER_INTERFACE_ATTENUATION
+                && expected_m_iface < 1.0
+        );
+        assert!((r_olig - r_mono * expected_m_iface).abs() < 1e-6);
+
+        // Buried monomer core near an oligomer interface retains almost full MPNN stability (beta -> 1).
+        let buried_olig = SiteFusionReliability {
+            hse_up: 18,
+            circular_variance: OptionalUnitQ8::from_unit_f32(0.95),
+            ..exposed_olig
+        };
+        assert!(
+            buried_olig.oligomer_interface_mpnn_scale(msa) > expected_m_iface
+                && buried_olig.oligomer_interface_mpnn_scale(msa) > 0.90
+        );
+
+        // TM + oligomer interface applies both attenuations multiplicatively (0.55 * m_iface > 0).
+        let tm_olig = SiteFusionReliability {
+            membrane: SiteMembraneContext::TransmembraneOligomerInterface,
+            ..exposed_mono
+        };
+        let r_tm_olig = tm_olig.structural_reliability_with_conservation(msa, 0.2);
+        assert!(
+            (r_tm_olig - r_mono * ADAPTIVE_FUSION_TM_ATTENUATION * expected_m_iface).abs() < 1e-6
+        );
+        assert!(r_tm_olig > 0.0);
+
+        // Zero-MSA orphan smoothly retains m_iface == 1.0 and w_mpnn == 1.0.
+        assert_eq!(
+            exposed_olig
+                .oligomer_interface_mpnn_scale(MsaFusionContext::ZERO)
+                .to_bits(),
+            1.0_f32.to_bits()
+        );
+        assert_eq!(
+            adaptive_mpnn_weight(MsaFusionContext::ZERO, exposed_olig).to_bits(),
+            1.0_f32.to_bits()
+        );
+        assert_eq!(
+            adaptive_mpnn_weight(MsaFusionContext::ZERO, tm_olig).to_bits(),
+            1.0_f32.to_bits()
+        );
+
+        // Unannotated/zero pLDDT still fails closed to r_3D == 0.0 even on oligomer interfaces.
+        let zero_plddt_olig = SiteFusionReliability {
+            confidence: SiteStructuralConfidence::PredictedPlddt(0),
+            ..exposed_olig
+        };
+        assert_eq!(
+            zero_plddt_olig.structural_reliability_with_conservation(msa, 0.0),
+            0.0
+        );
+    }
+
+    #[test]
+    fn indel_3d_applies_oligomer_interface_mpnn_attenuation() {
+        let profiles = vec![
+            ColumnIndelProfile {
+                match_occupancy: 0.95,
+                del_open_bits: -2.0,
+                del_extend_bits: -0.5,
+                del_close_bits: 0.0,
+                match_info_bits: 2.0,
+                ins_open_bits: -2.0,
+                ins_extend_bits: -0.5,
+                ins_close_bits: 0.0,
+                junction_co_occ: 0.95,
+            };
+            4
+        ];
+        let make_sites = |membrane: SiteMembraneContext| -> Vec<Indel3dAtomSite> {
+            (0..4)
+                .map(|i| Indel3dAtomSite {
+                    ca_xyz: [i as f32 * 3.8, 0.0, 0.0],
+                    chain_seg_id: 0,
+                    ss_class: IndelSsClass::HelixInterior,
+                    reliability: SiteFusionReliability {
+                        hse_up: 4,
+                        confidence: SiteStructuralConfidence::ExperimentalOrdered,
+                        membrane,
+                        circular_variance: OptionalUnitQ8::NONE,
+                        patch_conservation: OptionalUnitQ8::NONE,
+                    },
+                    mpnn_info_unit: OptionalUnitQ8::from_unit_f32(0.9),
+                })
+                .collect()
+        };
+        let col_to_atom: Vec<Option<usize>> = (0..4).map(Some).collect();
+        let ref_res = [Residue::L; 4];
+        let construct_at_col = [Some(Residue::L), None, Some(Residue::L), Some(Residue::L)];
+        let sites_mono = make_sites(SiteMembraneContext::Soluble);
+        let sites_olig = make_sites(SiteMembraneContext::SolubleOligomerInterface);
+        let ctx_mono = Indel3dContext {
+            sites: &sites_mono,
+            col_to_atom: &col_to_atom,
+            msa_context: MsaFusionContext::new_sanitized(200.0, 1.0),
+        };
+        let ctx_olig = Indel3dContext {
+            sites: &sites_olig,
+            col_to_atom: &col_to_atom,
+            msa_context: MsaFusionContext::new_sanitized(200.0, 1.0),
+        };
+        let s_mono = score_deletion_run_boltzmann_with_3d(&DeletionScoreRequest {
+            profiles: &profiles,
+            centroid_residues: &ref_res,
+            parent_at_col: None,
+            construct_at_col: &construct_at_col,
+            insertions: &[],
+            run_start: 1,
+            run_end: 1,
+            scored_start: 1,
+            scored_end: 1,
+            env_bounds: (0, 3),
+            active_self_glocal: false,
+            policy: BatchDeletionPolicy::default(),
+            indel_3d: Some(ctx_mono),
+        });
+        let s_olig = score_deletion_run_boltzmann_with_3d(&DeletionScoreRequest {
+            profiles: &profiles,
+            centroid_residues: &ref_res,
+            parent_at_col: None,
+            construct_at_col: &construct_at_col,
+            insertions: &[],
+            run_start: 1,
+            run_end: 1,
+            scored_start: 1,
+            scored_end: 1,
+            env_bounds: (0, 3),
+            active_self_glocal: false,
+            policy: BatchDeletionPolicy::default(),
+            indel_3d: Some(ctx_olig),
+        });
+        // Attenuated monomeric MPNN term produces strictly less harsh isolated-monomer penalty.
+        assert!(s_olig > s_mono && s_olig < 0.0);
+    }
+
+    #[test]
+    fn msa_fusion_context_from_table_viral_rescue_and_parity() {
+        // 1. IndependentDirichlet and PottsDirectCoupling preserve 0.0 ULP parity.
+        for model in [
+            EpistaticFitnessModel::IndependentDirichlet,
+            EpistaticFitnessModel::PottsDirectCoupling,
+        ] {
+            let t = dummy_table_with_model(2.0, 1024, model);
+            let ctx = MsaFusionContext::from_table(&t, 1.0);
+            assert_eq!(ctx.eff_neff.to_bits(), 2.0_f32.to_bits());
+        }
+
+        // 2. Deep diverse GEMME MSA where eff_neff >= sqrt(sampled_rows) stays 0.0 ULP unchanged.
+        let t_gfp = dummy_table_with_model(30.9, 185, EpistaticFitnessModel::GemmeTraceAndMinDist);
+        assert_eq!(
+            MsaFusionContext::from_table(&t_gfp, 1.0).eff_neff.to_bits(),
+            30.9_f32.to_bits()
+        );
+        let t_deep =
+            dummy_table_with_model(380.0, 1024, EpistaticFitnessModel::GemmePlusPottsEnsemble);
+        assert_eq!(
+            MsaFusionContext::from_table(&t_deep, 1.0)
+                .eff_neff
+                .to_bits(),
+            380.0_f32.to_bits()
+        );
+
+        // 3. Viral/ultra-conserved GEMME clade (eff_neff=1.5, sampled_rows=1024) rescues to sqrt(1024)=32.0.
+        let t_viral =
+            dummy_table_with_model(1.5, 1024, EpistaticFitnessModel::GemmeTraceAndMinDist);
+        let ctx_viral = MsaFusionContext::from_table(&t_viral, 1.0);
+        assert!((ctx_viral.eff_neff - 32.0).abs() < 1e-6);
+        assert!(ctx_viral.reliability() > 0.33);
+
+        // 4. Strict monotonicity in both effective_neff and sampled_rows.
+        let mut prev_r = -1.0_f32;
+        for rows in [16u16, 64, 256, 512, 1024] {
+            let t = dummy_table_with_model(1.0, rows, EpistaticFitnessModel::GemmeTraceAndMinDist);
+            let r = MsaFusionContext::from_table(&t, 1.0).reliability();
+            assert!(
+                r >= prev_r,
+                "non-monotonic in sampled_rows={rows}: {r} < {prev_r}"
+            );
+            prev_r = r;
+        }
+
+        // 5. Pre-max sanitization: +Inf / NaN / negative effective_neff never breaks monotonicity.
+        for bad_neff in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN, -5.0] {
+            let t_gemme =
+                dummy_table_with_model(bad_neff, 256, EpistaticFitnessModel::GemmeTraceAndMinDist);
+            let ctx = MsaFusionContext::from_table(&t_gemme, 1.0);
+            assert!((ctx.eff_neff - 16.0).abs() < 1e-6);
+            assert!(ctx.reliability().is_finite() && ctx.reliability() >= 0.20);
+
+            let t_indep =
+                dummy_table_with_model(bad_neff, 256, EpistaticFitnessModel::IndependentDirichlet);
+            assert_eq!(MsaFusionContext::from_table(&t_indep, 1.0).eff_neff, 0.0);
+        }
+    }
 }

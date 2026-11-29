@@ -7,13 +7,16 @@ use pvault_3d::dssp::compute_dssp_secondary_structure_with_gaps;
 use pvault_3d::hse::{
     SiteFusionTrackInput, build_site_fusion_reliability_track,
     overlay_conserved_surface_patch_onto_reliability,
+    overlay_oligomeric_interface_onto_reliability,
 };
 use pvault_3d::indel_3d::{
     BaseIndel3dAtomGeom, build_base_indel_3d_geom, finalize_indel_3d_atom_sites,
 };
 use pvault_3d::mpnn::{
-    MAX_MPNN_RESIDUES, MpnnBackboneInput, MpnnEncodedBackbone, MpnnModelKind, MpnnScratch,
-    MpnnTiedDdgOutput, dauparas_virtual_cb, encode_backbone_with_scratch,
+    DEFAULT_MULTINOISE_COMPANION_WEIGHT, DEFAULT_MULTINOISE_PRIMARY_WEIGHT, MAX_MPNN_RESIDUES,
+    MpnnBackboneInput, MpnnEncodedBackbone, MpnnModelKind, MpnnScratch, MpnnTiedDdgOutput,
+    PreparedBackboneFeatures, combine_tied_ddg_outputs, dauparas_virtual_cb,
+    encode_backbone_from_prepared, encode_backbone_with_scratch, prepare_backbone_features,
     score_single_mutants_tied_ddg_from_encoded, tied_tree_bits,
 };
 use pvault_3d::nerf::BackboneResidueAtoms;
@@ -25,7 +28,7 @@ use pvault_3d::{
 use pvault_core::epistasis::{
     ConstructFitnessSummary, FitnessSource, HoistedClusterEpistasisTable, Indel3dAtomSite,
     Indel3dContext, Mpnn3dOnlyOptions, MpnnEnsembleScale, MpnnScaleInput, MsaFusionContext,
-    MsaMpnnConstructInput, MutationalEffectClass, SiteFusionReliability, SiteMembraneContext,
+    MsaMpnnConstructInput, MutationalEffectClass, SiteFusionReliability,
     apply_msa_plus_mpnn_to_construct_fitness, build_tm_helix_mask,
     evaluate_mpnn_3d_only_construct_with_options, project_seq_mask_to_atoms,
     project_table_patch_conservation_to_atoms,
@@ -35,7 +38,9 @@ use pvault_core::types::{
     canonicalize_polymer_gap_runs,
 };
 use pvault_query::service::discovery::PrecomputedCluster3d;
+use pvault_query::service::structure3d::compute_pv3dasm2_oligomer_interface_mask;
 use pvault_query::service::{MappedMpnnWeights, MpnnModelSet};
+use pvault_storage::p3d::{EnsembleResolutionSource, LocalP3dMmapStorage, StructureVaultReader};
 use std::sync::Arc;
 
 /// Minimum aligned identity (`90.0%`) required for single-construct `Mpnn3dOnly` scoring.
@@ -214,7 +219,9 @@ impl IndelGeomCacheKey {
 }
 
 /// Content-addressed key for `base_atom_reliability`, extending [`IndelGeomCacheKey`] with
-/// normalized `atoms0[..].cb` (used by `HSE-up`) and `quality_track()` modality + bytes.
+/// normalized `atoms0[..].cb` (used by `HSE-up`), `quality_track()` modality + bytes, and
+/// `p3d_chain_id_tag` (`0` when no `p3d_reader` is attached, else `chain_id.get() + 1` from
+/// `EnsembleResolutionSource::LinkedStructureVault`, preventing cross-chain `PV3DASM2` poisoning).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 struct AtomReliabilityCacheKey {
     indel: IndelGeomCacheKey,
@@ -222,12 +229,13 @@ struct AtomReliabilityCacheKey {
     cb_hash_hi: u64,
     qual_hash_lo: u64,
     qual_hash_hi: u64,
+    p3d_chain_id_tag: u64,
 }
 
-const _: () = assert!(core::mem::size_of::<AtomReliabilityCacheKey>() == 72);
+const _: () = assert!(core::mem::size_of::<AtomReliabilityCacheKey>() == 80);
 
 impl AtomReliabilityCacheKey {
-    fn from_p3d(p3d: &PrecomputedCluster3d) -> Self {
+    fn from_p3d(p3d: &PrecomputedCluster3d, has_p3d_reader: bool) -> Self {
         let indel = IndelGeomCacheKey::from_p3d(p3d);
         let mut cb_h = Digest128::new(0x4342_5859_5a00_0003);
         cb_h.write_u64(p3d.atoms0.len() as u64);
@@ -251,12 +259,20 @@ impl AtomReliabilityCacheKey {
             }
         }
         let (qual_hash_lo, qual_hash_hi) = q_h.finish();
+        let p3d_chain_id_tag = if has_p3d_reader {
+            let EnsembleResolutionSource::LinkedStructureVault { chain_id } =
+                p3d.resolved_3d.source;
+            u64::from(chain_id.get()) + 1
+        } else {
+            0
+        };
         Self {
             indel,
             cb_hash_lo,
             cb_hash_hi,
             qual_hash_lo,
             qual_hash_hi,
+            p3d_chain_id_tag,
         }
     }
 }
@@ -526,19 +542,51 @@ enum IsolatedCropReusePlan {
     },
 }
 
+/// Closed 3-slot cache selector partitioning `ChainMpnnCache` across `v_48_020`, `v_48_002`, and
+/// `SolubleMPNN` under the unified `<= 96.0 MiB` combined `h_e` budget (`INV-MPNN-WAVE2-BOUNDED-MEM-3`,
+/// `INV-MPNN-SITE-GATE-MULTINOISE-1`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum MpnnCacheSlot {
+    Protein020,
+    Protein002,
+    Soluble,
+}
+
+impl MpnnCacheSlot {
+    #[inline]
+    const fn from_model_kind(kind: MpnnModelKind) -> Self {
+        match kind {
+            MpnnModelKind::SolubleMpnn => Self::Soluble,
+            MpnnModelKind::ProteinMpnn | MpnnModelKind::ThermoDdgHead => Self::Protein020,
+        }
+    }
+
+    #[inline]
+    const fn siblings(self) -> [Self; 2] {
+        match self {
+            Self::Protein020 => [Self::Soluble, Self::Protein002],
+            Self::Protein002 => [Self::Soluble, Self::Protein020],
+            Self::Soluble => [Self::Protein002, Self::Protein020],
+        }
+    }
+}
+
 /// Per-chain, per-model MPNN inference cache (`INV-MPNN-WAVE2-BOUNDED-MEM-3`,
-/// `INV-MPNN-CACHE-IDENTITY-5`, `INV-MPNN-CROP-ISOLATION-6`).
+/// `INV-MPNN-CACHE-IDENTITY-5`, `INV-MPNN-CROP-ISOLATION-6`, `INV-MPNN-SITE-GATE-MULTINOISE-1`).
 ///
 /// Keys cached backbones by content-addressed [`BackboneIdentityKey`] (verified by exact
 /// normalized coordinate and canonical `gap_runs` equality), enforces a combined `<= 96.0 MiB`
-/// `h_e` pre-allocation budget across `protein + soluble`, caches Dutton (2024) single-mutant
-/// `tied_ddg` outputs per conditioning sequence, and supports referentially transparent
-/// `15.0 Å` dual-AABB (`C_alpha` + Dauparas virtual `C_beta`) + `k`-NN-guarded cropped-slice reuse.
+/// `h_e` pre-allocation budget across `protein + protein_002 + soluble`, caches Dutton (2024)
+/// single-mutant `tied_ddg` outputs per conditioning sequence, overlays `PV3DASM2` Biological Assembly 1
+/// oligomeric interfaces onto `base_atom_reliability` when `p3d_reader` is attached, and supports
+/// referentially transparent `15.0 Å` dual-AABB + `k`-NN-guarded cropped-slice reuse.
 #[derive(Default)]
 pub(crate) struct ChainMpnnCache {
     protein: ModelBackboneCache,
+    protein_002: ModelBackboneCache,
     soluble: ModelBackboneCache,
     scratch: MpnnScratch,
+    p3d_reader: Option<Arc<StructureVaultReader<LocalP3dMmapStorage>>>,
     base_rel_key: Option<AtomReliabilityCacheKey>,
     base_atom_reliability: Vec<SiteFusionReliability>,
     base_indel_geom_key: Option<IndelGeomCacheKey>,
@@ -546,6 +594,18 @@ pub(crate) struct ChainMpnnCache {
 }
 
 impl ChainMpnnCache {
+    /// Creates a fresh cache attached to an optional `.p3d` vault reader for `PV3DASM2`
+    /// Biological Assembly 1 oligomeric interface awareness (`INV-MPNN-SITE-GATE-MULTINOISE-1`).
+    #[must_use]
+    pub(crate) fn with_p3d_reader(
+        p3d_reader: Option<Arc<StructureVaultReader<LocalP3dMmapStorage>>>,
+    ) -> Self {
+        Self {
+            p3d_reader,
+            ..Self::default()
+        }
+    }
+
     /// Returns cached template-invariant [`BaseIndel3dAtomGeom`] (`ca_xyz`, `u32` `chain_seg_id`,
     /// break-aware Kabsch–Sander DSSP `IndelSsClass`) for `p3d`, keyed by [`IndelGeomCacheKey`].
     pub(crate) fn base_indel_3d_geom(
@@ -579,31 +639,41 @@ impl ChainMpnnCache {
         finalize_indel_3d_atom_sites(&base_geom, reliability, mpnn_ddg_nats)
     }
 
-    /// Returns cached `(hse_up, circular_variance, SiteStructuralConfidence)` per-atom base
-    /// reliability for `p3d` (`SiteMembraneContext::Soluble`), keyed by [`AtomReliabilityCacheKey`].
+    /// Returns cached `(hse_up, circular_variance, SiteStructuralConfidence, oligomer_interface)`
+    /// per-atom base reliability for `p3d`, keyed by [`AtomReliabilityCacheKey`].
     pub(crate) fn base_atom_reliability(
         &mut self,
         p3d: &PrecomputedCluster3d,
     ) -> &[SiteFusionReliability] {
-        let key = AtomReliabilityCacheKey::from_p3d(p3d);
+        let key = AtomReliabilityCacheKey::from_p3d(p3d, self.p3d_reader.is_some());
         if self.base_rel_key != Some(key) || self.base_atom_reliability.len() != p3d.atoms0.len() {
             self.base_rel_key = Some(key);
-            self.base_atom_reliability =
-                build_site_fusion_reliability_track(&SiteFusionTrackInput {
-                    atoms: &p3d.atoms0,
-                    residues: Some(p3d.active_3d_residues()),
-                    gap_runs: &p3d.resolved_3d.ensemble.state0.gap_runs,
-                    quality: p3d.quality_track(),
-                    tm_atom_mask: None,
-                    atom_conservation: None,
-                });
+            let mut track = build_site_fusion_reliability_track(&SiteFusionTrackInput {
+                atoms: &p3d.atoms0,
+                residues: Some(p3d.active_3d_residues()),
+                gap_runs: &p3d.resolved_3d.ensemble.state0.gap_runs,
+                quality: p3d.quality_track(),
+                tm_atom_mask: None,
+                atom_conservation: None,
+            });
+            if let Some(reader) = self.p3d_reader.as_deref() {
+                let EnsembleResolutionSource::LinkedStructureVault { chain_id } =
+                    p3d.resolved_3d.source;
+                if let Some(iface_mask) =
+                    compute_pv3dasm2_oligomer_interface_mask(reader, chain_id, &p3d.atoms0)
+                {
+                    overlay_oligomeric_interface_onto_reliability(&iface_mask, &mut track);
+                }
+            }
+            self.base_atom_reliability = track;
         }
         &self.base_atom_reliability
     }
 
     /// Builds a per-atom [`SiteFusionReliability`] track for `(p3d, ref_residues, ref_to_atom)`,
-    /// reusing cached `(hse_up, circular_variance, confidence)` and overlaying any Hessa et al.
-    /// (2007) TM helix mask plus $8.0\text{ \AA}$ `PC_i` conserved surface patch scores.
+    /// reusing cached `(hse_up, circular_variance, confidence, oligomer_interface)` and overlaying
+    /// any Hessa et al. (2007) TM helix mask (via idempotent `with_transmembrane()` lattice join)
+    /// plus $8.0\text{ \AA}$ `PC_i` conserved surface patch scores.
     pub(crate) fn build_atom_reliability_for_ref(
         &mut self,
         p3d: &PrecomputedCluster3d,
@@ -617,7 +687,7 @@ impl ChainMpnnCache {
         {
             for (slot, is_tm) in rel.iter_mut().zip(atom_tm) {
                 if is_tm {
-                    slot.membrane = SiteMembraneContext::TransmembraneHelix;
+                    slot.membrane = slot.membrane.with_transmembrane();
                 }
             }
         }
@@ -630,46 +700,49 @@ impl ChainMpnnCache {
         rel
     }
 
-    fn slot_mut(&mut self, kind: MpnnModelKind) -> &mut ModelBackboneCache {
-        match kind {
-            MpnnModelKind::SolubleMpnn => &mut self.soluble,
-            MpnnModelKind::ProteinMpnn | MpnnModelKind::ThermoDdgHead => &mut self.protein,
+    fn slot_ref(&self, slot: MpnnCacheSlot) -> &ModelBackboneCache {
+        match slot {
+            MpnnCacheSlot::Protein020 => &self.protein,
+            MpnnCacheSlot::Protein002 => &self.protein_002,
+            MpnnCacheSlot::Soluble => &self.soluble,
+        }
+    }
+
+    fn slot_mut(&mut self, slot: MpnnCacheSlot) -> &mut ModelBackboneCache {
+        match slot {
+            MpnnCacheSlot::Protein020 => &mut self.protein,
+            MpnnCacheSlot::Protein002 => &mut self.protein_002,
+            MpnnCacheSlot::Soluble => &mut self.soluble,
         }
     }
 
     fn combined_he_floats(&self) -> usize {
-        self.protein.total_he_floats() + self.soluble.total_he_floats()
+        self.protein.total_he_floats()
+            + self.protein_002.total_he_floats()
+            + self.soluble.total_he_floats()
     }
 
     /// Unified pre-allocation eviction enforcing `target.entries.len() < MAX_CACHED_BACKBONE_SLOTS`
     /// and `combined_he_floats + incoming_he_floats <= MAX_COMBINED_CACHED_HE_FLOATS` strictly
-    /// before allocating any new `MpnnEncodedBackbone` (`encode_backbone_with_scratch` OR
-    /// `slice_isolated`), preserving an optional `protected_idx` inside the target slot.
-    fn evict_before_backbone_alloc(
+    /// before allocating any new `MpnnEncodedBackbone` (`encode_backbone_with_scratch`,
+    /// `encode_backbone_from_prepared`, or `slice_isolated`), preserving an optional
+    /// `protected_idx` inside the target slot.
+    fn evict_before_backbone_alloc_slot(
         &mut self,
-        target_kind: MpnnModelKind,
+        target_slot: MpnnCacheSlot,
         incoming_he_floats: usize,
         mut protected_idx: Option<usize>,
     ) -> Option<usize> {
-        let is_soluble = matches!(target_kind, MpnnModelKind::SolubleMpnn);
         loop {
             let combined = self.combined_he_floats();
-            let target_len = if is_soluble {
-                self.soluble.entries.len()
-            } else {
-                self.protein.entries.len()
-            };
+            let target_len = self.slot_ref(target_slot).entries.len();
             let over_slots = target_len >= MAX_CACHED_BACKBONE_SLOTS;
             let over_budget =
                 combined.saturating_add(incoming_he_floats) > MAX_COMBINED_CACHED_HE_FLOATS;
             if !over_slots && !over_budget {
                 break;
             }
-            let target = if is_soluble {
-                &mut self.soluble
-            } else {
-                &mut self.protein
-            };
+            let target = self.slot_mut(target_slot);
             if let Some(evict_idx) = (0..target.entries.len()).find(|&i| Some(i) != protected_idx) {
                 target.entries.remove(evict_idx);
                 if let Some(pi) = &mut protected_idx
@@ -682,18 +755,168 @@ impl ChainMpnnCache {
             if !over_budget {
                 break;
             }
-            let sibling = if is_soluble {
-                &mut self.protein
-            } else {
-                &mut self.soluble
-            };
-            if !sibling.entries.is_empty() {
-                sibling.entries.remove(0);
-                continue;
+            let mut evicted_sibling = false;
+            for sib in target_slot.siblings() {
+                let sibling = self.slot_mut(sib);
+                if !sibling.entries.is_empty() {
+                    sibling.entries.remove(0);
+                    evicted_sibling = true;
+                    break;
+                }
             }
-            break;
+            if !evicted_sibling {
+                break;
+            }
         }
         protected_idx
+    }
+
+    #[cfg(test)]
+    fn evict_before_backbone_alloc(
+        &mut self,
+        target_kind: MpnnModelKind,
+        incoming_he_floats: usize,
+        protected_idx: Option<usize>,
+    ) -> Option<usize> {
+        self.evict_before_backbone_alloc_slot(
+            MpnnCacheSlot::from_model_kind(target_kind),
+            incoming_he_floats,
+            protected_idx,
+        )
+    }
+
+    fn eval_isolated_crop_plan(
+        &mut self,
+        slot: MpnnCacheSlot,
+        weights: &MappedMpnnWeights,
+        identity: BackboneIdentityKey,
+        atoms: &[BackboneResidueAtoms],
+        canon_gaps: &[PolymerGapRun],
+        conditioning_residues: &[Residue],
+    ) -> Option<Arc<MpnnTiedDdgOutput>> {
+        let plan = self.slot_ref(slot).find_isolated_crop_plan(
+            atoms,
+            canon_gaps,
+            conditioning_residues,
+        )?;
+        match plan {
+            IsolatedCropReusePlan::DirectTiedDdgSlice(sliced_ddg) => Some(sliced_ddg),
+            IsolatedCropReusePlan::SlicedEncodedBackbone {
+                source_idx,
+                start,
+                end,
+            } => {
+                let view = weights.primary_view().ok()?;
+                let incoming_he = {
+                    let src_enc = &self.slot_ref(slot).entries[source_idx].encoded;
+                    (end - start) * src_enc.k_eff() * src_enc.hidden_dim()
+                };
+                let updated_src =
+                    self.evict_before_backbone_alloc_slot(slot, incoming_he, Some(source_idx))?;
+                let sliced_enc = self.slot_ref(slot).entries[updated_src]
+                    .encoded
+                    .slice_isolated(start, end)?;
+                let out = Arc::new(
+                    score_single_mutants_tied_ddg_from_encoded(
+                        &view,
+                        &sliced_enc,
+                        conditioning_residues,
+                        &mut self.scratch,
+                    )
+                    .ok()?,
+                );
+                self.slot_mut(slot).entries.push(CachedBackboneEntry {
+                    identity,
+                    atoms: atoms.to_vec(),
+                    gap_runs: canon_gaps.to_vec(),
+                    encoded: Arc::new(sliced_enc),
+                    ddg_by_seq: vec![(conditioning_residues.to_vec(), Arc::clone(&out))],
+                });
+                Some(out)
+            }
+        }
+    }
+
+    fn get_or_eval_tied_ddg_in_slot(
+        &mut self,
+        slot: MpnnCacheSlot,
+        weights: &MappedMpnnWeights,
+        p3d: &PrecomputedCluster3d,
+        conditioning_residues: &[Residue],
+        prepared: Option<&PreparedBackboneFeatures>,
+    ) -> Option<Arc<MpnnTiedDdgOutput>> {
+        let atoms = &p3d.atoms0;
+        let raw_gaps = &p3d.resolved_3d.ensemble.state0.gap_runs;
+        if conditioning_residues.len() != atoms.len()
+            || !validate_backbone_atoms_and_gaps(atoms, raw_gaps)
+        {
+            return None;
+        }
+        let canon_gaps = canonicalize_polymer_gap_runs(raw_gaps, atoms.len());
+        let identity = BackboneIdentityKey::from_atoms_and_gaps(atoms, &canon_gaps);
+
+        if let Some(entry_idx) = self.slot_ref(slot).find_exact(identity, atoms, &canon_gaps) {
+            if let Some((_, cached)) = self.slot_ref(slot).entries[entry_idx]
+                .ddg_by_seq
+                .iter()
+                .find(|(seq, _)| seq.as_slice() == conditioning_residues)
+            {
+                return Some(Arc::clone(cached));
+            }
+            let view = weights.primary_view().ok()?;
+            let encoded = Arc::clone(&self.slot_ref(slot).entries[entry_idx].encoded);
+            let out = Arc::new(
+                score_single_mutants_tied_ddg_from_encoded(
+                    &view,
+                    &encoded,
+                    conditioning_residues,
+                    &mut self.scratch,
+                )
+                .ok()?,
+            );
+            self.slot_mut(slot).entries[entry_idx]
+                .push_ddg(conditioning_residues, Arc::clone(&out));
+            return Some(out);
+        }
+
+        if let Some(sliced) = self.eval_isolated_crop_plan(
+            slot,
+            weights,
+            identity,
+            atoms,
+            &canon_gaps,
+            conditioning_residues,
+        ) {
+            return Some(sliced);
+        }
+
+        let view = weights.primary_view().ok()?;
+        let cfg = view.config();
+        let incoming_he = atoms.len() * cfg.k_neighbors.min(atoms.len()) * cfg.hidden_dim;
+        self.evict_before_backbone_alloc_slot(slot, incoming_he, None);
+        let encoded = if let Some(prep) = prepared {
+            Arc::new(encode_backbone_from_prepared(&view, prep, &mut self.scratch).ok()?)
+        } else {
+            let bb = MpnnBackboneInput::single_chain(atoms).with_gap_runs(raw_gaps);
+            Arc::new(encode_backbone_with_scratch(&view, &bb, &mut self.scratch).ok()?)
+        };
+        let out = Arc::new(
+            score_single_mutants_tied_ddg_from_encoded(
+                &view,
+                &encoded,
+                conditioning_residues,
+                &mut self.scratch,
+            )
+            .ok()?,
+        );
+        self.slot_mut(slot).entries.push(CachedBackboneEntry {
+            identity,
+            atoms: atoms.clone(),
+            gap_runs: canon_gaps.into_owned(),
+            encoded,
+            ddg_by_seq: vec![(conditioning_residues.to_vec(), Arc::clone(&out))],
+        });
+        Some(out)
     }
 
     /// Evaluates or fetches cached Dutton (2024) `score_single_mutants_tied_ddg` conditioned on
@@ -708,6 +931,32 @@ impl ChainMpnnCache {
         p3d: &PrecomputedCluster3d,
         conditioning_residues: &[Residue],
     ) -> Option<Arc<MpnnTiedDdgOutput>> {
+        let slot = MpnnCacheSlot::from_model_kind(weights.model_kind());
+        self.get_or_eval_tied_ddg_in_slot(slot, weights, p3d, conditioning_residues, None)
+    }
+
+    /// Convenience wrapper running `ProteinMPNN` from `models` if installed, executing shared-
+    /// geometry 1T 2-checkpoint averaging (`v_48_020` + `v_48_002`) when both sidecars are loaded
+    /// and falling back cleanly to 1-checkpoint `v_48_020` (`0.0 ULP`) when `v_48_002` is absent
+    /// (`INV-MPNN-SITE-GATE-MULTINOISE-1`).
+    pub(crate) fn eval_protein_mpnn(
+        &mut self,
+        models: Option<&MpnnModelSet>,
+        p3d: &PrecomputedCluster3d,
+        conditioning_residues: &[Residue],
+    ) -> Option<Arc<MpnnTiedDdgOutput>> {
+        let set = models?;
+        let w020 = set.protein_mpnn()?;
+        let Some(w002) = set.protein_mpnn_002() else {
+            return self.get_or_eval_tied_ddg_in_slot(
+                MpnnCacheSlot::Protein020,
+                w020,
+                p3d,
+                conditioning_residues,
+                None,
+            );
+        };
+
         let atoms = &p3d.atoms0;
         let raw_gaps = &p3d.resolved_3d.ensemble.state0.gap_runs;
         if conditioning_residues.len() != atoms.len()
@@ -717,110 +966,54 @@ impl ChainMpnnCache {
         }
         let canon_gaps = canonicalize_polymer_gap_runs(raw_gaps, atoms.len());
         let identity = BackboneIdentityKey::from_atoms_and_gaps(atoms, &canon_gaps);
-        let kind = weights.model_kind();
-
-        if let Some(entry_idx) = self.slot_mut(kind).find_exact(identity, atoms, &canon_gaps) {
-            if let Some((_, cached)) = self.slot_mut(kind).entries[entry_idx]
-                .ddg_by_seq
-                .iter()
-                .find(|(seq, _)| seq.as_slice() == conditioning_residues)
-            {
-                return Some(Arc::clone(cached));
-            }
-            let view = weights.view().ok()?;
-            let encoded = Arc::clone(&self.slot_mut(kind).entries[entry_idx].encoded);
-            let out = Arc::new(
-                score_single_mutants_tied_ddg_from_encoded(
-                    &view,
-                    &encoded,
-                    conditioning_residues,
-                    &mut self.scratch,
-                )
-                .ok()?,
-            );
-            self.slot_mut(kind).entries[entry_idx]
-                .push_ddg(conditioning_residues, Arc::clone(&out));
-            return Some(out);
-        }
-
-        if let Some(plan) =
-            self.slot_mut(kind)
+        let needs_020 = self
+            .protein
+            .find_exact(identity, atoms, &canon_gaps)
+            .is_none()
+            && self
+                .protein
                 .find_isolated_crop_plan(atoms, &canon_gaps, conditioning_residues)
-        {
-            match plan {
-                IsolatedCropReusePlan::DirectTiedDdgSlice(sliced_ddg) => return Some(sliced_ddg),
-                IsolatedCropReusePlan::SlicedEncodedBackbone {
-                    source_idx,
-                    start,
-                    end,
-                } => {
-                    let view = weights.view().ok()?;
-                    let incoming_he = {
-                        let src_enc = &self.slot_mut(kind).entries[source_idx].encoded;
-                        (end - start) * src_enc.k_eff() * src_enc.hidden_dim()
-                    };
-                    let updated_src =
-                        self.evict_before_backbone_alloc(kind, incoming_he, Some(source_idx))?;
-                    let sliced_opt = self.slot_mut(kind).entries[updated_src]
-                        .encoded
-                        .slice_isolated(start, end);
-                    if let Some(sliced_enc) = sliced_opt {
-                        let out = Arc::new(
-                            score_single_mutants_tied_ddg_from_encoded(
-                                &view,
-                                &sliced_enc,
-                                conditioning_residues,
-                                &mut self.scratch,
-                            )
-                            .ok()?,
-                        );
-                        self.slot_mut(kind).entries.push(CachedBackboneEntry {
-                            identity,
-                            atoms: atoms.clone(),
-                            gap_runs: canon_gaps.into_owned(),
-                            encoded: Arc::new(sliced_enc),
-                            ddg_by_seq: vec![(conditioning_residues.to_vec(), Arc::clone(&out))],
-                        });
-                        return Some(out);
-                    }
-                }
-            }
-        }
+                .is_none();
+        let needs_002 = self
+            .protein_002
+            .find_exact(identity, atoms, &canon_gaps)
+            .is_none()
+            && self
+                .protein_002
+                .find_isolated_crop_plan(atoms, &canon_gaps, conditioning_residues)
+                .is_none();
 
-        let view = weights.view().ok()?;
-        let cfg = view.config();
-        let incoming_he = atoms.len() * cfg.k_neighbors.min(atoms.len()) * cfg.hidden_dim;
-        self.evict_before_backbone_alloc(kind, incoming_he, None);
-        let bb = MpnnBackboneInput::single_chain(atoms).with_gap_runs(raw_gaps);
-        let encoded = Arc::new(encode_backbone_with_scratch(&view, &bb, &mut self.scratch).ok()?);
-        let out = Arc::new(
-            score_single_mutants_tied_ddg_from_encoded(
-                &view,
-                &encoded,
-                conditioning_residues,
-                &mut self.scratch,
+        let prepared = if needs_020 && needs_002 {
+            let cfg = w020.config();
+            let bb = MpnnBackboneInput::single_chain(atoms).with_gap_runs(raw_gaps);
+            Some(
+                prepare_backbone_features(&bb, cfg.k_neighbors, cfg.max_rel_pos, &mut self.scratch)
+                    .ok()?,
             )
-            .ok()?,
-        );
-        self.slot_mut(kind).entries.push(CachedBackboneEntry {
-            identity,
-            atoms: atoms.clone(),
-            gap_runs: canon_gaps.into_owned(),
-            encoded,
-            ddg_by_seq: vec![(conditioning_residues.to_vec(), Arc::clone(&out))],
-        });
-        Some(out)
-    }
+        } else {
+            None
+        };
 
-    /// Convenience wrapper running `ProteinMPNN` from `models` if installed.
-    pub(crate) fn eval_protein_mpnn(
-        &mut self,
-        models: Option<&MpnnModelSet>,
-        p3d: &PrecomputedCluster3d,
-        conditioning_residues: &[Residue],
-    ) -> Option<Arc<MpnnTiedDdgOutput>> {
-        let weights = models?.protein_mpnn()?;
-        self.get_or_eval_tied_ddg(weights, p3d, conditioning_residues)
+        let out_020 = self.get_or_eval_tied_ddg_in_slot(
+            MpnnCacheSlot::Protein020,
+            w020,
+            p3d,
+            conditioning_residues,
+            prepared.as_ref(),
+        )?;
+        let out_002 = self.get_or_eval_tied_ddg_in_slot(
+            MpnnCacheSlot::Protein002,
+            w002,
+            p3d,
+            conditioning_residues,
+            prepared.as_ref(),
+        )?;
+        let combined = combine_tied_ddg_outputs(&[
+            (out_020.as_ref(), DEFAULT_MULTINOISE_PRIMARY_WEIGHT),
+            (out_002.as_ref(), DEFAULT_MULTINOISE_COMPANION_WEIGHT),
+        ])
+        .ok()?;
+        Some(Arc::new(combined))
     }
 
     /// Convenience wrapper running `SolubleMPNN` (falling back to `ProteinMPNN`) for `PROSS` rescue.
@@ -1576,7 +1769,7 @@ fn compute_msa_fusion_context(
     } else {
         (identical as f32) / (aligned as f32)
     };
-    MsaFusionContext::new_sanitized(table.effective_neff, wt_id_frac)
+    MsaFusionContext::from_table(table, wt_id_frac)
 }
 
 /// Prepares a per-reference [`PreparedIndel3dBundle`] for `(table, ref_residues, p3d)`.
@@ -2053,16 +2246,16 @@ mod tests {
             IndelGeomCacheKey::from_p3d(&p3d_pro)
         );
         assert_ne!(
-            AtomReliabilityCacheKey::from_p3d(&p3d_base),
-            AtomReliabilityCacheKey::from_p3d(&p3d_cb)
+            AtomReliabilityCacheKey::from_p3d(&p3d_base, false),
+            AtomReliabilityCacheKey::from_p3d(&p3d_cb, false)
         );
         assert_ne!(
-            AtomReliabilityCacheKey::from_p3d(&p3d_base),
-            AtomReliabilityCacheKey::from_p3d(&p3d_low_q)
+            AtomReliabilityCacheKey::from_p3d(&p3d_base, false),
+            AtomReliabilityCacheKey::from_p3d(&p3d_low_q, false)
         );
         assert_ne!(
-            AtomReliabilityCacheKey::from_p3d(&p3d_low_q),
-            AtomReliabilityCacheKey::from_p3d(&p3d_exp)
+            AtomReliabilityCacheKey::from_p3d(&p3d_low_q, false),
+            AtomReliabilityCacheKey::from_p3d(&p3d_exp, false)
         );
 
         let mut cache = ChainMpnnCache::default();
@@ -2342,5 +2535,119 @@ mod tests {
             &cache.protein.entries[updated_idx].encoded
         ));
         assert!(cache.combined_he_floats() + incoming_budget_test <= MAX_COMBINED_CACHED_HE_FLOATS);
+    }
+
+    #[test]
+    fn multinoise_two_checkpoint_cache_cold_vs_warm_and_three_slot_budget() {
+        use pvault_query::service::PROTEIN_MPNN_002_WEIGHTS_FILENAME;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        write_tiny_deterministic_pvmpnn(
+            &tmp.path().join(PROTEIN_MPNN_WEIGHTS_FILENAME),
+            MpnnModelKind::ProteinMpnn,
+            11,
+        );
+        write_tiny_deterministic_pvmpnn(
+            &tmp.path().join(PROTEIN_MPNN_002_WEIGHTS_FILENAME),
+            MpnnModelKind::ProteinMpnn,
+            73,
+        );
+        write_tiny_deterministic_pvmpnn(
+            &tmp.path().join(SOLUBLE_MPNN_WEIGHTS_FILENAME),
+            MpnnModelKind::SolubleMpnn,
+            29,
+        );
+        let models = MpnnModelSet::discover_from_dir_strict(tmp.path()).expect("2-ckpt set");
+        assert_eq!(models.protein_mpnn_checkpoint_count(), 2);
+
+        let seq_a = parse_seq("ACDEFGHIKLMNPQRSTVWY");
+        let mut seq_b = seq_a.clone();
+        seq_b[4] = Residue::W;
+        let p3d = make_p3d_from_atoms(
+            &seq_a,
+            make_helix_atoms(&seq_a),
+            Vec::new(),
+            StructureSource::AlphaFold3,
+            vec![92; seq_a.len()],
+        );
+
+        let mut warm = ChainMpnnCache::default();
+        let warm_a = warm
+            .eval_protein_mpnn(Some(&models), &p3d, &seq_a)
+            .expect("warm a");
+        assert_eq!(warm.protein.entries.len(), 1);
+        assert_eq!(warm.protein_002.entries.len(), 1);
+
+        // Second conditioning sequence reuses both encoded backbones without re-encoding.
+        let enc_020_ptr = Arc::clone(&warm.protein.entries[0].encoded);
+        let enc_002_ptr = Arc::clone(&warm.protein_002.entries[0].encoded);
+        let warm_b = warm
+            .eval_protein_mpnn(Some(&models), &p3d, &seq_b)
+            .expect("warm b");
+        assert!(Arc::ptr_eq(&enc_020_ptr, &warm.protein.entries[0].encoded));
+        assert!(Arc::ptr_eq(
+            &enc_002_ptr,
+            &warm.protein_002.entries[0].encoded
+        ));
+
+        // Exact 0.0 ULP parity against a brand-new cold cache on seq_b.
+        let mut cold = ChainMpnnCache::default();
+        let cold_b = cold
+            .eval_protein_mpnn(Some(&models), &p3d, &seq_b)
+            .expect("cold b");
+        for i in 0..seq_b.len() {
+            for a in 0..20 {
+                assert_eq!(
+                    warm_b.ddg_log_odds[i][a].to_bits(),
+                    cold_b.ddg_log_odds[i][a].to_bits()
+                );
+            }
+        }
+        // Verify 2-checkpoint output differs from 1-checkpoint v_48_020 alone.
+        let single_a = warm
+            .get_or_eval_tied_ddg(models.protein_mpnn().expect("w020"), &p3d, &seq_a)
+            .expect("single");
+        assert!(
+            warm_a
+                .ddg_log_odds
+                .iter()
+                .zip(&single_a.ddg_log_odds)
+                .any(|(r1, r2)| (r1[0] - r2[0]).abs() > 1e-6)
+        );
+    }
+
+    #[test]
+    fn atom_reliability_cache_key_distinguishes_p3d_chain_id() {
+        let seq = parse_seq("ACDEFGHIKLMNPQRSTVWY");
+        let atoms = make_helix_atoms(&seq);
+        let mut p3d_1 = make_p3d_from_atoms(
+            &seq,
+            atoms.clone(),
+            Vec::new(),
+            StructureSource::WwPdb,
+            vec![36; seq.len()],
+        );
+        let mut p3d_2 = make_p3d_from_atoms(
+            &seq,
+            atoms,
+            Vec::new(),
+            StructureSource::WwPdb,
+            vec![36; seq.len()],
+        );
+        p3d_1.resolved_3d.source = EnsembleResolutionSource::LinkedStructureVault {
+            chain_id: P3dChainId::new(10).expect("cid 10"),
+        };
+        p3d_2.resolved_3d.source = EnsembleResolutionSource::LinkedStructureVault {
+            chain_id: P3dChainId::new(11).expect("cid 11"),
+        };
+
+        assert_eq!(
+            AtomReliabilityCacheKey::from_p3d(&p3d_1, false),
+            AtomReliabilityCacheKey::from_p3d(&p3d_2, false)
+        );
+        assert_ne!(
+            AtomReliabilityCacheKey::from_p3d(&p3d_1, true),
+            AtomReliabilityCacheKey::from_p3d(&p3d_2, true)
+        );
     }
 }

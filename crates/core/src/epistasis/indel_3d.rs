@@ -25,7 +25,7 @@ use super::indel_hmm::{
 };
 use super::mpnn_ensemble::{
     MPNN_3D_COIL_EXTEND_BITS, MPNN_3D_GAP_OPEN_BITS, MsaFusionContext, OptionalUnitQ8,
-    SiteFusionReliability, SiteMembraneContext,
+    SiteFusionReliability,
 };
 use crate::types::Residue;
 
@@ -566,13 +566,17 @@ impl DeletionScoreRequest<'_> {
                     }
                     let beta = site.reliability.burial_fraction();
                     let vol = normalized_residue_volume(self.ref_res_at(col));
-                    let m_tm = match site.reliability.membrane {
-                        SiteMembraneContext::Soluble => 1.0,
-                        SiteMembraneContext::TransmembraneHelix => INDEL_3D_TM_MPNN_ATTENUATION,
+                    let m_tm = if site.reliability.membrane.is_transmembrane() {
+                        INDEL_3D_TM_MPNN_ATTENUATION
+                    } else {
+                        1.0
                     };
+                    let m_iface = site
+                        .reliability
+                        .oligomer_interface_mpnn_scale(ctx.msa_context);
                     let mpnn_bits = site.mpnn_info_bits().unwrap_or(0.0);
                     let e_cav_mpnn = -(INDEL_3D_DEL_CAVITY_BITS * (beta * beta) * vol
-                        + INDEL_3D_DEL_MPNN_INFO_WEIGHT * m_tm * mpnn_bits);
+                        + INDEL_3D_DEL_MPNN_INFO_WEIGHT * m_tm * m_iface * mpnn_bits);
                     col_body_sum += w_3d * e_cav_mpnn;
                 }
             }
@@ -1024,13 +1028,17 @@ pub(super) fn score_mpnn_3d_deletion_run(req: &Mpnn3dDeletionRequest<'_>) -> (f3
                 }
                 let beta = site.reliability.burial_fraction();
                 let vol = normalized_residue_volume(req.ref_residues[r]);
-                let m_tm = match site.reliability.membrane {
-                    SiteMembraneContext::Soluble => 1.0,
-                    SiteMembraneContext::TransmembraneHelix => INDEL_3D_TM_MPNN_ATTENUATION,
+                let m_tm = if site.reliability.membrane.is_transmembrane() {
+                    INDEL_3D_TM_MPNN_ATTENUATION
+                } else {
+                    1.0
                 };
+                let m_iface = site
+                    .reliability
+                    .oligomer_interface_mpnn_scale(MsaFusionContext::ZERO);
                 let mpnn_bits = site.mpnn_info_bits().unwrap_or(0.0);
                 let e_cav_mpnn = -(INDEL_3D_DEL_CAVITY_BITS * (beta * beta) * vol
-                    + INDEL_3D_DEL_MPNN_INFO_WEIGHT * m_tm * mpnn_bits);
+                    + INDEL_3D_DEL_MPNN_INFO_WEIGHT * m_tm * m_iface * mpnn_bits);
                 body_sum += w_3d * e_cav_mpnn;
             }
         }
@@ -1098,7 +1106,8 @@ mod tests {
         AlignmentFrameMode, BatchEvalOptions, BatchParentPolicy, HoistedClusterEpistasisTable,
     };
     use crate::epistasis::mpnn_ensemble::{
-        Mpnn3dOnlyOptions, SiteStructuralConfidence, evaluate_mpnn_3d_only_construct_with_options,
+        Mpnn3dOnlyOptions, SiteMembraneContext, SiteStructuralConfidence,
+        evaluate_mpnn_3d_only_construct_with_options,
     };
 
     fn parse_seq(s: &str) -> Vec<Residue> {

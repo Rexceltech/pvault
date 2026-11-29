@@ -3069,7 +3069,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             vetted_primary_atom_contacts: spine.vetted_primary_atom_contacts.as_ref(),
             cleavage_opts: args.cleavage_opts,
         };
-        let mut mpnn_cache = mpnn::ChainMpnnCache::default();
+        let mut mpnn_cache =
+            mpnn::ChainMpnnCache::with_p3d_reader(self.0.structure_vault().cloned());
         let (mut evo_3d, hoisted_tuple) =
             if domain_arch.domain_cover().len() > 1 && query.cluster_selector.is_none() {
                 self.resolve_multidomain_clade_and_epistasis(&evo_in, domain_arch, &mut mpnn_cache)
