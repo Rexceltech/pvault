@@ -60,15 +60,35 @@ fn resolve_cli_dna_export_detail_plan(
     }
 }
 
-pub(super) fn build_cli_audit_report_and_json(
-    args: &crate::AuditArgs,
-    explicit_p3d: Option<&std::path::Path>,
-    explicit_mpnn_dir: Option<&std::path::Path>,
-) -> anyhow::Result<(Option<u32>, ConstructAuditReportDto, serde_json::Value)> {
-    use pvault_query::reader::{
-        MAX_DMS_WINDOW_COLS, parse_batch_fasta_constructs, parse_dms_window_spec,
-    };
+fn resolve_cli_audit_mutations(args: &crate::AuditArgs) -> anyhow::Result<Option<Vec<String>>> {
+    let mut specs = Vec::new();
+    let has_inline = args.mutations.is_some();
+    let has_file = args.mutations_file.is_some();
+    if !has_inline && !has_file {
+        return Ok(None);
+    }
+    if let Some(ref inline) = args.mutations {
+        for raw in inline {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                specs.push(trimmed.to_owned());
+            }
+        }
+    }
+    if let Some(path) = args.mutations_file.as_deref() {
+        let content = std::fs::read_to_string(path)?;
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            specs.push(trimmed.to_owned());
+        }
+    }
+    Ok(Some(specs))
+}
 
+fn validate_cli_audit_bounds(args: &crate::AuditArgs) -> anyhow::Result<usize> {
     let max_active_cols = args
         .max_active_cols
         .unwrap_or(pvault_audit::ConstructAuditDefaults::MAX_ACTIVE_COLS);
@@ -81,6 +101,19 @@ pub(super) fn build_cli_audit_report_and_json(
         "--top-k must be in 1..=64 (got {})",
         args.top_k
     );
+    Ok(max_active_cols)
+}
+
+pub(super) fn build_cli_audit_report_and_json(
+    args: &crate::AuditArgs,
+    explicit_p3d: Option<&std::path::Path>,
+    explicit_mpnn_dir: Option<&std::path::Path>,
+) -> anyhow::Result<(Option<u32>, ConstructAuditReportDto, serde_json::Value)> {
+    use pvault_query::reader::{
+        MAX_DMS_WINDOW_COLS, parse_batch_fasta_constructs, parse_dms_window_spec,
+    };
+
+    let max_active_cols = validate_cli_audit_bounds(args)?;
 
     let service = open_vault_service_with_mpnn(&args.vault, explicit_p3d, explicit_mpnn_dir)?;
     let sanitized_vault = pvault_audit::VaultLabel::from_path(&args.vault);
@@ -92,6 +125,7 @@ pub(super) fn build_cli_audit_report_and_json(
         }
         None => None,
     };
+    let mutations = resolve_cli_audit_mutations(args)?;
     let dms_span = match args.dms_window.as_deref() {
         Some(win_spec) => Some(parse_dms_window_spec(win_spec)?),
         None => None,
@@ -104,8 +138,9 @@ pub(super) fn build_cli_audit_report_and_json(
         explicit_cid.is_some()
             || raw_fasta_or_seq.is_some()
             || batch_seqs.is_some()
+            || mutations.is_some()
             || dms_span.is_some(),
-        "Provide --cluster-id, --family, --construct-seq, --fasta, or --batch-fasta"
+        "Provide --cluster-id, --family, --construct-seq, --fasta, --batch-fasta, or --mutations"
     );
     let effective_fasta = raw_fasta_or_seq.as_deref().unwrap_or("");
 
@@ -118,7 +153,7 @@ pub(super) fn build_cli_audit_report_and_json(
         pvault_audit::ConstructAuditDefaults::resolve_include_curves(args.include_curves, detail);
     let target_kind = pvault_audit::AuditTargetKind::classify(
         !pvault_core::epistasis::trim_bom_and_whitespace(effective_fasta).is_empty(),
-        batch_seqs.is_some() || dms_span.is_some(),
+        batch_seqs.is_some() || mutations.is_some() || dms_span.is_some(),
         explicit_cid.is_some(),
     );
     let parent_opt = args
@@ -154,6 +189,7 @@ pub(super) fn build_cli_audit_report_and_json(
         detail: dna_detail_plan.engine_detail,
         include_curves: dna_detail_plan.engine_include_curves,
         batch_construct_seqs: batch_seqs.as_deref(),
+        mutations: mutations.as_deref(),
         dms_span,
         dna_input_mode: args.dna_input_mode.into(),
         emit_dna: pvault_audit::DnaEmitMode::from_bool(emit_dna),
@@ -1411,6 +1447,8 @@ mod tests {
             host: crate::CliExpressionHost::Auto,
             pairing: crate::CliPairingStrategy::Greedy,
             batch_fasta: None,
+            mutations: None,
+            mutations_file: None,
             dms_window: None,
             max_active_cols: None,
             top_k: 16,

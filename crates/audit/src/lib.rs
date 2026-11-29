@@ -953,6 +953,70 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         effective
     }
 
+    fn resolve_mutations_wt_template(
+        self,
+        raw_parents: &[ResolvedParentChain],
+        parsed: &TolerantParsedChains,
+        cluster_pin: ClusterPin,
+    ) -> anyhow::Result<Vec<Residue>> {
+        if !raw_parents.is_empty() {
+            anyhow::ensure!(
+                raw_parents.len() == 1,
+                "mutations requires a single-chain parent (got {} chains)",
+                raw_parents.len()
+            );
+            return Ok(raw_parents[0].residues.clone());
+        }
+        if !parsed.chains.is_empty() {
+            anyhow::ensure!(
+                parsed.chains.len() == 1,
+                "mutations requires a single-chain target (got {} chains)",
+                parsed.chains.len()
+            );
+            let has_short_circuit = parsed.issues.iter().any(|diag| {
+                matches!(
+                    diag.code,
+                    AuditDiagnosticCode::NucleotideLikeSequence
+                        | AuditDiagnosticCode::AmbiguousResidueSequence
+                        | AuditDiagnosticCode::TooShortPeptide
+                )
+            });
+            anyhow::ensure!(
+                !has_short_circuit && !parsed.chains[0].residues.is_empty(),
+                "mutations requires a valid single-chain protein template (got short-circuited or empty sequence; pass translate_dna=true / dna_input_mode='longest_orf' for coding DNA)"
+            );
+            return Ok(parsed.chains[0].residues.clone());
+        }
+        if let Some(cid) = cluster_pin.cluster_id()
+            && let Some(meta) = self.reader().cluster_meta(cid)
+            && let Some(centroid_sid) = SeqId::new(meta.first_seq_id)
+        {
+            return self.reader().decode_sequence(centroid_sid);
+        }
+        anyhow::bail!(
+            "mutations requires a single-chain parent (accession, FASTA, or AA sequence), valid single-chain protein sequence, or explicit cluster"
+        )
+    }
+
+    fn materialize_query_mutations(
+        self,
+        query: &ConstructAuditQuery<'_>,
+        raw_parents: &[ResolvedParentChain],
+        parsed: &TolerantParsedChains,
+        cluster_pin: ClusterPin,
+    ) -> anyhow::Result<Option<Vec<String>>> {
+        if query.mutations.is_some() && query.batch_construct_seqs.is_some() {
+            anyhow::bail!("Specify either mutations or construct_seqs, not both");
+        }
+        let Some(raw_muts) = query.mutations else {
+            return Ok(None);
+        };
+        let wt_template = self.resolve_mutations_wt_template(raw_parents, parsed, cluster_pin)?;
+        pvault_core::epistasis::materialize_mutation_specs(raw_muts, &wt_template)
+            .map(Some)
+            .map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
     /// Executes the unified fast pre-flight Construct Audit with explicit [`ClusterPin`]
     /// provenance (`INV-SEAM-PIN-2`, `INV-SEAM-COHERENCE-HOOK-1`).
     pub(crate) fn audit_construct_with_cluster_pin(
@@ -961,23 +1025,31 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         initial_pin: ClusterPin,
     ) -> anyhow::Result<ConstructAuditReportDto> {
         let sanitized_vault = query.vault_name.and_then(VaultLabel::sanitize);
-        let BatchValidationResult {
-            sampled_candidates: sampled_batch_candidates,
-            entry_issues: batch_entry_issues,
-            invalid_entry_indices,
-            sanitized_batch_seqs,
-        } = validate_batch_and_dms_request(query)?;
         let raw_parents = self.resolve_explicit_parent_chains(query)?;
         let raw_is_empty = trim_bom_and_whitespace(query.fasta_or_seq).is_empty();
         let mut parsed = Self::validate_dna_and_parse_chains(query)?;
         let mut cluster_pin =
             self.resolve_initial_cluster_pin(query.cluster_selector, initial_pin)?;
+
+        let materialized_mutations =
+            self.materialize_query_mutations(query, &raw_parents, &parsed, cluster_pin)?;
+        let mut pre_query = query.clone();
+        if let Some(ref mat) = materialized_mutations {
+            pre_query.batch_construct_seqs = Some(mat.as_slice());
+        }
+
+        let BatchValidationResult {
+            sampled_candidates: sampled_batch_candidates,
+            entry_issues: batch_entry_issues,
+            invalid_entry_indices,
+            sanitized_batch_seqs,
+        } = validate_batch_and_dms_request(&pre_query)?;
         let mut seeded_unique_member_sid: Option<SeqId> = None;
         let mut seeded_from_parent = false;
 
         if let Some(mut empty_report) = self.seed_or_bail_on_empty_chains(
             EmptyChainSeedSpec {
-                query,
+                query: &pre_query,
                 raw_is_empty,
                 sampled_batch_candidates: &sampled_batch_candidates,
                 raw_parents: &raw_parents,
@@ -995,13 +1067,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         // so cold batch-only seeding's `parsed.issues.clear()` never wipes `EMPTY_SEQUENCE` or
         // `INVALID_SEQUENCE_INPUT` batch warnings.
         parsed.issues.extend(batch_entry_issues);
-        ensure_single_chain_for_batch_or_dms(query, parsed.chains.len())?;
+        ensure_single_chain_for_batch_or_dms(&pre_query, parsed.chains.len())?;
 
         let effective_query = Self::build_effective_audit_query(
-            query,
+            &pre_query,
             sanitized_vault.as_deref(),
             cluster_pin,
-            seeded_unique_member_sid.map_or(query.candidate_seqs, |_| self.0.universe_mask()),
+            seeded_unique_member_sid.map_or(pre_query.candidate_seqs, |_| self.0.universe_mask()),
             sanitized_batch_seqs.as_deref(),
         );
         let chain_modes = self.classify_audit_chain_modes(

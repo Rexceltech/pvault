@@ -94,6 +94,8 @@ fn default_audit_args(vault: PathBuf) -> crate::AuditArgs {
         host: crate::CliExpressionHost::Auto,
         pairing: crate::CliPairingStrategy::Greedy,
         batch_fasta: None,
+        mutations: None,
+        mutations_file: None,
         dms_window: None,
         max_active_cols: None,
         top_k: 8,
@@ -603,4 +605,29 @@ fn wave2_pr6_cli_dna_input_emit_and_atomic_gb_csv_exports() {
     let csv_text = std::fs::read_to_string(&csv_path).expect("read .csv");
     assert!(gb_text.contains("LOCUS") && gb_text.contains("ORIGIN") && gb_text.contains("//"));
     assert!(csv_text.starts_with("Name,Sequence,Length_bp,Host,CAI,GC_pct,Synthesis_Ready\n"));
+}
+
+#[test]
+fn rm168_cli_audit_mutations_and_mutations_file() {
+    let (tmp, vault_path) = write_test_cli_vault();
+    let wt = "MKVLWALLVTFLAGACDEFGHIKL";
+
+    // 1. Inline --mutations with --parent
+    let mut args = default_audit_args(vault_path.clone());
+    args.parent = Some(wt.to_owned());
+    args.mutations = Some(vec!["V01:K2R".to_owned(), "V02:K2R:W5I".to_owned()]);
+    let (_cid, report, _json_val) =
+        build_cli_audit_report_and_json(&args, None, None).expect("cli inline mutations");
+    let lb = report.batch_leaderboard.as_ref().expect("leaderboard");
+    assert_eq!(lb.len(), 2);
+
+    // 2. --mutations-file with blank lines and # comments
+    let mut_file = tmp.path().join("variants.txt");
+    std::fs::write(&mut_file, "# variant list\n\nV01:K2R\nV02:K2R:W5I\n").expect("write mut file");
+    let mut file_args = default_audit_args(vault_path);
+    file_args.parent = Some(wt.to_owned());
+    file_args.mutations_file = Some(mut_file);
+    let (_cid2, report2, _) =
+        build_cli_audit_report_and_json(&file_args, None, None).expect("cli mutations-file");
+    assert_eq!(report2.batch_leaderboard.as_ref().map(Vec::len), Some(2));
 }

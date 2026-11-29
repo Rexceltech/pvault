@@ -6971,3 +6971,103 @@ fn commit11_p1_9_deep_same_clade_heteromer_preservation() {
     assert_eq!(rep_same.paired_species_count, 6);
     assert!(has_coevolving_phrase(&rep_same.issues));
 }
+
+#[test]
+fn rm168_mutations_shorthand_parity_template_precedence_and_fail_closed() {
+    let (_dir, svc, seqs) = super::fixtures::build_polymorphic_audit_test_service();
+    let seq0 = seqs[0].as_str();
+    let b0 = seq0.as_bytes();
+    let wt2 = b0[1] as char;
+    let wt5 = b0[4] as char;
+    let alt2 = if wt2 == 'R' { 'K' } else { 'R' };
+    let alt5 = if wt5 == 'I' { 'L' } else { 'I' };
+    let mut seq1_bytes = b0.to_vec();
+    seq1_bytes[1] = alt2 as u8;
+    let seq1 = String::from_utf8(seq1_bytes).expect("utf8");
+    let mut seq2_bytes = b0.to_vec();
+    seq2_bytes[1] = alt2 as u8;
+    seq2_bytes[4] = alt5 as u8;
+    let seq2 = String::from_utf8(seq2_bytes).expect("utf8");
+
+    // 1. `parent` + `mutations` (empty `fasta_or_seq`) vs equivalent `batch_construct_seqs` -> 0.0 ULP parity!
+    let muts = vec![
+        format!("V01:{wt2}2{alt2}"),
+        format!("V02:{wt2}2{alt2}:{wt5}5{alt5}"),
+    ];
+    let full_batch = vec![format!(">V01\n{seq1}"), format!(">V02\n{seq2}")];
+
+    let mut q_mut = ConstructAuditQuery::new("");
+    q_mut.parent = Some(seq0);
+    q_mut.mutations = Some(&muts);
+    let rep_mut = svc
+        .audit_construct(&q_mut)
+        .expect("parent + mutations pre-seeds and scores cleanly");
+
+    let mut q_full = ConstructAuditQuery::new("");
+    q_full.parent = Some(seq0);
+    q_full.batch_construct_seqs = Some(&full_batch);
+    let rep_full = svc
+        .audit_construct(&q_full)
+        .expect("parent + batch_construct_seqs");
+
+    let lb_mut = rep_mut.batch_leaderboard.as_ref().expect("mut leaderboard");
+    let lb_full = rep_full
+        .batch_leaderboard
+        .as_ref()
+        .expect("full leaderboard");
+    assert_eq!(lb_mut.len(), 2);
+    assert_eq!(lb_mut.len(), lb_full.len());
+    for (a, b) in lb_mut.iter().zip(lb_full.iter()) {
+        assert_eq!(a.construct_label, b.construct_label);
+        assert_eq!(a.composite_score.to_bits(), b.composite_score.to_bits());
+        assert_eq!(a.delta_log_odds.to_bits(), b.delta_log_odds.to_bits());
+    }
+
+    // 2. Single-chain `fasta_or_seq` template fallback
+    let mut q_seq = ConstructAuditQuery::new(seq0);
+    q_seq.mutations = Some(&muts);
+    let rep_seq = svc
+        .audit_construct(&q_seq)
+        .expect("single-chain sequence + mutations");
+    assert_eq!(rep_seq.batch_leaderboard.as_ref().map(Vec::len), Some(2));
+
+    // 3. Explicit `cluster_selector` centroid template fallback (pos 13='P', 14='Q' are invariant across all 16 rows)
+    let centroid_muts = vec!["C01:P13A".to_owned(), "C02:P13A:Q14E".to_owned()];
+    let mut q_cid = ConstructAuditQuery::new("");
+    q_cid.cluster_selector = Some(ClusterSelector::ById(ClusterId::ZERO));
+    q_cid.mutations = Some(&centroid_muts);
+    let rep_cid = svc
+        .audit_construct(&q_cid)
+        .expect("cluster centroid + mutations");
+    assert_eq!(rep_cid.batch_leaderboard.as_ref().map(Vec::len), Some(2));
+
+    // 4. Mutual exclusivity with `batch_construct_seqs`
+    let mut q_both = ConstructAuditQuery::new(seq0);
+    q_both.mutations = Some(&muts);
+    q_both.batch_construct_seqs = Some(&full_batch);
+    assert!(
+        svc.audit_construct(&q_both)
+            .expect_err("mutations + construct_seqs must fail closed")
+            .to_string()
+            .contains("not both")
+    );
+
+    // 5. Short-circuited DNA sequence (dna_input_mode=Off) rejected as WT template
+    let dna_seq = "ATGGCCACCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCCGCC";
+    let mut q_dna = ConstructAuditQuery::new(dna_seq);
+    let dna_muts = ["A1V".to_owned()];
+    q_dna.mutations = Some(&dna_muts);
+    assert!(
+        svc.audit_construct(&q_dna).is_err(),
+        "short-circuited DNA sequence must not be accepted as a mutations WT template"
+    );
+
+    // 6. Multi-chain sequence rejected
+    let multi = format!(">A\n{seq0}\n>B\n{seq0}");
+    let mut q_multi = ConstructAuditQuery::new(&multi);
+    q_multi.mutations = Some(&muts);
+    assert!(
+        svc.audit_construct(&q_multi).is_err(),
+        "multi-chain sequence must be rejected for mutations"
+    );
+}

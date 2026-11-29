@@ -187,6 +187,12 @@ pub fn list_resource_templates_payload() -> Value {
                 "description": "Read paginated synthesized variants (?chain_id, ?offset, ?limit) from cached audit {handle}."
             },
             {
+                "uriTemplate": "pvault://audit/{handle}/leaderboard",
+                "name": "Audit Batch/Mutations Leaderboard",
+                "mimeType": "application/json",
+                "description": "Read paginated full batch_leaderboard rows (?offset, ?limit; default 32, max 64) from cached audit {handle}."
+            },
+            {
                 "uriTemplate": "pvault://audit/{handle}/issues",
                 "name": "Audit Issues & Checks",
                 "mimeType": "application/json",
@@ -1010,6 +1016,44 @@ fn read_audit_dna_view(
 
 /// Resolves a session-scoped Construct Audit drill-down URI (`pvault://audit/{handle}/*`)
 /// against `store`, strictly enforcing `<= MAX_MCP_CONSTRUCT_AUDIT_BYTES` (`24,576 B`).
+fn read_audit_leaderboard_view(
+    stored: &StoredAuditReport,
+    uri: &str,
+    query: &str,
+) -> anyhow::Result<Value> {
+    let offset = parse_query_usize(query, "offset")?.unwrap_or(0);
+    let mut limit = parse_query_usize(query, "limit")?
+        .unwrap_or(32)
+        .clamp(1, 64);
+    let doc: Value = serde_json::from_str(&stored.raw_json)?;
+    let rows = doc
+        .get("batch_leaderboard")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let total_count = rows.len();
+    let start = offset.min(total_count);
+    loop {
+        let end = start.saturating_add(limit).min(total_count);
+        let slice = &rows[start..end];
+        let has_more = end < total_count;
+        let mut payload = json!({
+            "handle": stored.handle_id.to_string(),
+            "total_count": total_count,
+            "offset": start,
+            "returned_count": slice.len(),
+            "has_more": has_more,
+            "batch_leaderboard": slice,
+        });
+        if has_more {
+            payload["next_offset"] = json!(end);
+        }
+        if fits_audit_resource_budget(uri, &payload)? || limit <= 1 {
+            return wrap_audit_resource_contents(uri, &payload);
+        }
+        limit = (limit / 2).max(1);
+    }
+}
+
 pub fn read_audit_resource_payload(
     store: &mut AuditReportStore,
     raw_uri: &str,
@@ -1021,7 +1065,7 @@ pub fn read_audit_resource_payload(
     let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
     let Some((raw_handle, sub_path)) = path.split_once('/') else {
         anyhow::bail!(
-            "Incomplete audit resource URI '{uri}' (expected 'pvault://audit/@a_xxxx/<chain|variants|issues|post_crop|raw>')"
+            "Incomplete audit resource URI '{uri}' (expected 'pvault://audit/@a_xxxx/<chain|variants|leaderboard|issues|post_crop|dna|raw>')"
         );
     };
     let handle_id: AuditReportHandleId = raw_handle.parse().map_err(|_| {
@@ -1041,12 +1085,13 @@ pub fn read_audit_resource_payload(
     } else {
         match trimmed_sub {
             "variants" => read_audit_variants_view(&stored, uri, query),
+            "leaderboard" => read_audit_leaderboard_view(&stored, uri, query),
             "issues" | "diagnostics" => read_audit_issues_view(&stored, uri, query),
             "post_crop" => read_audit_post_crop_view(&stored, uri),
             "dna" => read_audit_dna_view(&stored, uri, query),
             "raw" => read_audit_raw_slice(&stored, uri, query),
             other => anyhow::bail!(
-                "Unknown audit resource sub-path '{other}'. Supported: chain/<chain_id>, variants, issues, diagnostics, post_crop, dna, raw"
+                "Unknown audit resource sub-path '{other}'. Supported: chain/<chain_id>, variants, leaderboard, issues, diagnostics, post_crop, dna, raw"
             ),
         }
     }
@@ -1562,7 +1607,7 @@ fn read_sort_and_projections_schema() -> Value {
         "sort_notes": {
             "pvault_query.pct_id": "Sorts by stored pct_id_to_centroid (identity to cluster centroid, NOT search-query identity when refining @h_xxxx handles).",
             "pvault_query.precision": "PRECISION QUANTIZED (default: O(1) SoA 8-bit grid + PVOVF1) or PRECISION EXACT (opt-in exact f32 refinement).",
-            "pvault_query.explain": "explain=true returns only the query execution plan (zero scans, no handle_id or file write)."
+            "pvault_search_homologs": "MCP locks canonical score ranking (score_desc 1D / structural_score_desc 3Di); CLI & REST support all sort_values."
         },
         "select_and_histograms": {
             "pvault_query": {
@@ -1571,14 +1616,13 @@ fn read_sort_and_projections_schema() -> Value {
                 "histograms": "histograms=true opts into length_bucket_histogram, top_tax_ids, and top_superkingdoms (default false)."
             },
             "pvault_lookup_accession": {
-                "default": "Always includes full untruncated sequence inline (with automatic exact -> UniProt stem fallback).",
-                "optional_include": ["biophysics", "cluster_delta", "motifs"]
+                "default": "Always returns full untruncated sequence inline plus O(1) biophysics and motifs (with exact -> UniProt stem fallback)."
             }
         },
         "wide_file_exports": {
-            "parameter": "output_path (*.tsv, *.jsonl, *.fasta, *.json, *.nwk)",
-            "supported_tools": ["pvault_lookup_accession", "pvault_query", "pvault_search_homologs", "pvault_inspect_cluster", "pvault_materialize_msa"],
-            "behavior": "In stdio mode writes up to 5000 rows directly to local output_path (honoring OFFSET/LIMIT/SELECT); over remote HTTP MCP omit output_path."
+            "parameter": "output_path (stdio-only: *.tsv, *.jsonl, *.fasta, *.json, *.nwk)",
+            "supported_tools": ["pvault_lookup_accession", "pvault_query", "pvault_search_homologs", "pvault_inspect_cluster", "pvault_materialize_msa", "pvault_evaluate_construct"],
+            "behavior": "In stdio mode writes up to 5000 rows directly to local output_path; remote HTTP /mcp omits and rejects output_path (use download_url or @a_xxxx resources)."
         }
     })
 }
@@ -1592,25 +1636,26 @@ fn read_workflows_guide() -> Value {
                 "steps": [
                     "Step 1: Call pvault_search_homologs(query='<target_seq>', mode='homolog_align', min_pct_id=30) -> returns session handle '@h_0001'.",
                     "Step 2: Call pvault_query(query=\"FROM default WHERE @h_0001 AND @preset:ecoli_soluble_workhorse AND motif != '@n_glycosylation' ORDER BY gravy ASC LIMIT 8 SELECT accession, len, gravy, pi\") -> ranks soluble, tag-ready homologs and returns '@h_0002'.",
-                    "Step 3: Call pvault_measure_3d_geometry(seq_id=<top_hit_seq_id>) to verify active-site 3D constellation and pLDDT."
+                    "Step 3: Call pvault_measure_3d_geometry(accession=<top_hit_seq_id_or_acc>) to verify active-site 3D constellation and pLDDT."
                 ]
             },
             {
                 "id": "zero_shot_construct_audit_and_dms",
-                "title": "2. Zero-Shot Construct Fitness Audit, Epistasis & Windowed DMS",
+                "title": "2. Zero-Shot Construct Fitness Audit, Mutations & Windowed DMS",
                 "steps": [
                     "Step 1: Call pvault_lookup_accession(query='<uniprot_id>') -> obtain cluster_id and full wild-type sequence.",
-                    "Step 2: Call pvault_inspect_cluster(cluster_id=<cid>) -> inspect conserved columns, Shannon entropy, and top MI_APC epistatic pairs.",
-                    "Step 3: Call pvault_evaluate_construct(cluster_id=<cid>, construct_seq='<engineered_seq>', scan_mutagenesis_span={'start': <start>, 'end': <end>}, include_epistasis=true) -> audit ΔE fitness penalties and rank compensatory rescue mutations."
+                    "Step 2: Call pvault_inspect_cluster(target=<cid>) -> inspect conserved columns, Shannon entropy, and top MI_APC epistatic pairs.",
+                    "Step 3 (Batch Mutations): Call pvault_evaluate_construct(parent='<uniprot_id_or_seq>', mutations=['V01:S100R','V02:A42V:K89E','V03:del54-56']) -> scores 1..=128 variants in 1 call via MSA+MPNN ΔE (drill down >24KiB via pvault://audit/@a_xxxx/leaderboard).",
+                    "Step 4 (Windowed DMS): Call pvault_evaluate_construct(cluster=<cid>, sequence='<engineered_seq>', scan_mutagenesis_span={'start': <start>, 'end': <end>}, include_epistasis=true) -> audit ΔE fitness penalties and rank rescue mutations."
                 ]
             },
             {
                 "id": "colabfold_multimer_and_filtered_msa",
                 "title": "3. Filtered Clade A3M & ColabFold Multimer MSA Synthesis",
                 "steps": [
-                    "Step 1: Narrow a family to high-confidence 3D or taxonomic members via pvault_query(query=\"FROM default WHERE family = 'PF00069' AND @preset:active_protein_kinases_hrd_dfg\") -> '@h_0003'.",
-                    "Step 2 (Monomer A3M): Call pvault_materialize_msa(handle_id_or_cluster_id='@h_0003', max_sequences=512, where='pct_id >= 40 AND cov >= 70', sdp_rules='189=D', output_path='/tmp/kinase_active.a3m').",
-                    "Step 3 (Hetero-Multimer): Call pvault_materialize_msa(fasta_query='>ChainA\\n...\\n>ChainB\\n...', mode='all', pairing_strategy='operon', output_path='/tmp/multimer.tar.gz')."
+                    "Step 1: Narrow a family via pvault_query(query=\"FROM default WHERE family = 'PF00069' AND @preset:active_protein_kinases_hrd_dfg\") -> '@h_0003'.",
+                    "Step 2 (Monomer A3M): Call pvault_materialize_msa(target='@h_0003', max_sequences=256, where='pct_id >= 40 AND cov >= 70').",
+                    "Step 3 (Hetero-Multimer): Call pvault_materialize_msa(target='>ChainA\\n...\\n>ChainB\\n...', mode='all')."
                 ]
             }
         ]
@@ -1677,7 +1722,7 @@ mod tests {
             .as_array()
             .expect("resourceTemplates array")
             .clone();
-        assert_eq!(templates.len(), 11);
+        assert_eq!(templates.len(), 12);
         for tmpl in &templates {
             let uri_tmpl = tmpl["uriTemplate"].as_str().expect("uriTemplate");
             assert!(

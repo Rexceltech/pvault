@@ -40,14 +40,18 @@ fn test_explain_schema_and_param_deserialization_parity() {
 
     let q_params: QueryParams = serde_json::from_value(json!({
         "query": "FROM default WHERE len >= 50",
-        "explain": true,
         "histograms": false
     }))
-    .expect("QueryParams deserializes with explain");
-    assert!(q_params.explain);
+    .expect("QueryParams deserializes without explain");
     assert!(!q_params.histograms);
 
-    // Legacy retired fields must fail closed via #[serde(deny_unknown_fields)]
+    // Legacy retired fields must fail closed via #[serde(deny_unknown_fields)] with contextual migration hints
+    let explain_err = deserialize_mcp_params::<QueryParams>(
+        "pvault_query",
+        &json!({ "query": "FROM default", "explain": true }),
+    )
+    .expect_err("explain must be rejected on MCP pvault_query");
+    assert!(explain_err.to_string().contains("trimmed from MCP"));
     assert!(
         serde_json::from_value::<QueryParams>(json!({
             "query": "FROM default",
@@ -62,61 +66,69 @@ fn test_explain_schema_and_param_deserialization_parity() {
         }))
         .is_err()
     );
+}
 
-    let payload = list_tools_payload();
-    let payload_bytes = serde_json::to_vec(&payload).expect("serialize tools/list");
+fn assert_read_only_tool_annotations(name: &str, tool: &Value) {
+    let annotations = tool["annotations"]
+        .as_object()
+        .expect("each MCP tool must declare read-only annotations");
+    for (k, expected) in [
+        ("readOnlyHint", true),
+        ("destructiveHint", false),
+        ("idempotentHint", true),
+        ("openWorldHint", false),
+    ] {
+        assert_eq!(
+            annotations.get(k).and_then(Value::as_bool),
+            Some(expected),
+            "{name} must declare {k}={expected}"
+        );
+    }
+}
+
+#[test]
+fn test_transport_scoped_tools_list_budgets_and_annotations() {
+    let stdio_payload = list_tools_payload_for_transport(McpTransportKind::LocalStdio);
+    let stdio_bytes = serde_json::to_vec(&stdio_payload).expect("serialize stdio tools/list");
     assert!(
-        payload_bytes.len() < 12_288,
-        "tools/list schema {} bytes must stay < 12,288 B",
-        payload_bytes.len()
+        stdio_bytes.len() < 7_500,
+        "stdio tools/list schema {} bytes must stay < 7,500 B",
+        stdio_bytes.len()
     );
-    let tools = payload["tools"].as_array().expect("tools array");
+    let http_payload = list_tools_payload_for_transport(McpTransportKind::RemoteHttp);
+    let http_bytes = serde_json::to_vec(&http_payload).expect("serialize http tools/list");
+    assert!(
+        http_bytes.len() < 7_000,
+        "http tools/list schema {} bytes must stay < 7,000 B",
+        http_bytes.len()
+    );
+
+    let mut stdio_param_count = 0usize;
+    let tools = stdio_payload["tools"].as_array().expect("tools array");
     for tool in tools {
         let name = tool["name"].as_str().expect("tool name");
-        let annotations = tool["annotations"]
-            .as_object()
-            .expect("each MCP tool must declare read-only annotations");
-        assert_eq!(
-            annotations.get("readOnlyHint").and_then(Value::as_bool),
-            Some(true),
-            "{name} must declare readOnlyHint=true"
-        );
-        assert_eq!(
-            annotations.get("destructiveHint").and_then(Value::as_bool),
-            Some(false),
-            "{name} must declare destructiveHint=false"
-        );
-        assert_eq!(
-            annotations.get("idempotentHint").and_then(Value::as_bool),
-            Some(true),
-            "{name} must declare idempotentHint=true"
-        );
-        assert_eq!(
-            annotations.get("openWorldHint").and_then(Value::as_bool),
-            Some(false),
-            "{name} must declare openWorldHint=false"
-        );
+        assert_read_only_tool_annotations(name, tool);
         let props = tool["inputSchema"]["properties"]
             .as_object()
             .expect("properties object");
-        let has_explain_prop = props.contains_key("explain");
-        assert_eq!(
-            has_explain_prop,
-            name == "pvault_query",
-            "only pvault_query exposes explain in tools/list (saw {name}: {has_explain_prop})"
+        stdio_param_count += props.len();
+        assert!(
+            !props.contains_key("explain"),
+            "{name} must not expose explain"
         );
-        if name == "pvault_query" {
-            assert_eq!(props.len(), 4);
-            for k in ["query", "explain", "histograms", "output_path"] {
-                assert!(props.contains_key(k), "pvault_query missing property {k}");
-            }
-        }
         assert!(!props.contains_key("prosite_scan_mode"));
         assert!(!props.contains_key("min_plddt"));
         assert!(!props.contains_key("max_b_factor"));
+        if name == "pvault_query" {
+            assert_eq!(props.len(), 3);
+            for k in ["query", "histograms", "output_path"] {
+                assert!(props.contains_key(k), "pvault_query missing property {k}");
+            }
+        }
         if name == "pvault_materialize_msa" {
             assert!(!props.contains_key("min_pct_id"));
             assert!(!props.contains_key("min_cov"));
+            assert!(props.contains_key("target"));
         }
         if name == "pvault_search_homologs" {
             assert_eq!(
@@ -127,8 +139,41 @@ fn test_explain_schema_and_param_deserialization_parity() {
         }
         if name == "pvault_measure_3d_geometry" {
             assert!(!props.contains_key("where"));
+            assert!(!props.contains_key("export_pdb"));
+            assert!(!props.contains_key("output_pdb_path"));
+            assert!(!props.contains_key("output_path"));
+        }
+        if name == "pvault_evaluate_construct" {
+            assert!(props.contains_key("sequence"));
+            assert!(props.contains_key("cluster"));
+            assert!(props.contains_key("mutations"));
+            assert!(props.contains_key("translate_dna"));
+            assert!(!props.contains_key("construct_seq"));
+            assert!(!props.contains_key("fasta_query"));
+            assert!(!props.contains_key("dna_input_mode"));
         }
     }
+    assert_eq!(
+        stdio_param_count, 48,
+        "stdio tools/list must advertise exactly 48 params"
+    );
+
+    let mut http_param_count = 0usize;
+    for tool in http_payload["tools"].as_array().expect("http tools array") {
+        let name = tool["name"].as_str().expect("tool name");
+        let props = tool["inputSchema"]["properties"]
+            .as_object()
+            .expect("properties object");
+        http_param_count += props.len();
+        assert!(
+            !props.contains_key("output_path"),
+            "RemoteHttp tools/list must omit output_path on {name} (INV-MCP-TRANSPORT-SCOPED-SCHEMA-2)"
+        );
+    }
+    assert_eq!(
+        http_param_count, 42,
+        "HTTP tools/list must advertise exactly 42 params"
+    );
 }
 
 #[cfg(feature = "schema")]
@@ -153,11 +198,53 @@ fn test_mcp_generated_tools_schema_has_zero_drift() {
 }
 
 #[test]
-fn test_evaluate_construct_params_accepts_parent() {
+fn test_evaluate_construct_params_accepts_parent_mutations_and_polymorphic_targets() {
     let eval_with_parent: EvaluateConstructParams = serde_json::from_value(json!({
-        "construct_seq": "MKVLWAALLV",
-        "parent": "P01116"
+        "sequence": "MKVLWAALLV",
+        "parent": "P01116",
+        "mutations": ["V01:K2R"],
+        "cluster": 42,
+        "translate_dna": true
     }))
-    .expect("EvaluateConstructParams deserializes with parent");
+    .expect("EvaluateConstructParams deserializes with lean RM-168 fields");
     assert_eq!(eval_with_parent.parent.as_deref(), Some("P01116"));
+    assert_eq!(
+        eval_with_parent.resolve_cluster().expect("cluster"),
+        (Some(42), None)
+    );
+    assert_eq!(
+        eval_with_parent.resolve_dna_input_mode(),
+        pvault_core::dna::DnaInputMode::LongestOrf
+    );
+
+    // Polymorphic McpTargetId works on all 4 target slots (integer or string)
+    let msa_int: MaterializeMsaParams =
+        serde_json::from_value(json!({ "target": 7 })).expect("int target on materialize_msa");
+    assert!(matches!(msa_int.target, McpTargetId::NumericId(7)));
+    let insp_str: InspectClusterParams = serde_json::from_value(json!({ "target": "PF00069" }))
+        .expect("str target on inspect_cluster");
+    assert_eq!(
+        insp_str.resolve_target().expect("target"),
+        (None, Some("PF00069"))
+    );
+    let geom_int: Measure3dGeometryParams =
+        serde_json::from_value(json!({ "accession": 9 })).expect("int seq_id on measure_3d");
+    assert!(matches!(
+        geom_int.resolve_target().expect("geom target"),
+        pvault_query::service::Measure3dTarget::BySeqId(_)
+    ));
+
+    // Legacy field migration hints
+    let legacy_err = deserialize_mcp_params::<EvaluateConstructParams>(
+        "pvault_evaluate_construct",
+        &json!({ "construct_seq": "MKVLWAALLV" }),
+    )
+    .expect_err("legacy construct_seq must fail closed");
+    assert!(legacy_err.to_string().contains("use 'sequence' instead"));
+    let dna_err = deserialize_mcp_params::<EvaluateConstructParams>(
+        "pvault_evaluate_construct",
+        &json!({ "sequence": "ATGGCC", "dna_input_mode": "longest_orf" }),
+    )
+    .expect_err("legacy dna_input_mode must fail closed");
+    assert!(dna_err.to_string().contains("translate_dna: true"));
 }

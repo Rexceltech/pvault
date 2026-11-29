@@ -1,7 +1,7 @@
 //! Cluster Inspection, Phylogenetic Subclade Slicing, and 3D Backbone Geometry MCP Tools (`pvault_mcp::tools::structure_3d`).
 
 use crate::McpServer;
-use crate::protocol::{InspectClusterParams, Measure3dGeometryParams};
+use crate::protocol::{InspectClusterParams, Measure3dGeometryParams, deserialize_mcp_params};
 use pvault_query::reader::{ClusterSelector, TreeBuildQuery, TreeNodeId, VaultTreeExt};
 use pvault_query::service::{Geometry3dQuery, ResidueContactQuery};
 use pvault_storage::backend::VaultStorage;
@@ -11,15 +11,16 @@ impl<S: VaultStorage> McpServer<S> {
     /// Tool 4: `pvault_inspect_cluster`
     /// Uses `VaultService::inspect_cluster_filtered` backed by $O(1)$ per-`DeltaOp::Match` difference-array
     /// column profiles, and optionally slices a phylogenetic subclade (`slice_subclade`, `node_id`,
-    /// `algorithm`, `asr_model`, `sdp_rules`, `max_leaves`) to mint a subclade `@h_xxxx` handle and
-    /// reconstruct the ancestral sequence.
+    /// `sdp_rules`) using locked opinionated defaults (`algorithm=nj`, `asr_model=lg`, `max_leaves=32`)
+    /// to mint a subclade `@h_xxxx` handle and reconstruct the ancestral sequence.
     pub(crate) fn tool_inspect_cluster(&mut self, args: &Value) -> anyhow::Result<Value> {
-        let params: InspectClusterParams = serde_json::from_value(args.clone())?;
+        let params: InspectClusterParams = deserialize_mcp_params("pvault_inspect_cluster", args)?;
+        let (cluster_id_opt, family_name_opt) = params.resolve_target()?;
         let phy_opt = params.resolve_phylogeny_spec()?;
         let (concrete_vname, svc, cluster_id) = self.resolve_construct_vault_and_cluster(
             params.vault.as_deref(),
-            params.cluster_id,
-            params.family_name.as_deref(),
+            cluster_id_opt,
+            family_name_opt,
             None,
             params.where_clause.as_deref(),
         )?;
@@ -180,12 +181,12 @@ impl<S: VaultStorage> McpServer<S> {
     }
 
     /// Tool 5: `pvault_measure_3d_geometry`
-    /// Uses local anchored `NeRF` segment reconstruction
-    /// via `VaultService::measure_3d_geometry` or `measure_3d_by_accession`, returning Kabsch TM-score
-    /// and superposition-free Cα lDDT, with optional single-structure 3D constellation measurement
-    /// (`constellation`) and optional PDB file export (`output_pdb_path`, `state_idx`).
+    /// Uses local anchored `NeRF` segment reconstruction via `VaultService::measure_3d_geometry`
+    /// or `measure_3d_by_accession`, returning Kabsch TM-score, superposition-free Cα lDDT,
+    /// residue contact distances, and optional single-structure 3D constellation verification.
     pub(crate) fn tool_measure_3d_geometry(&self, args: &Value) -> anyhow::Result<Value> {
-        let params: Measure3dGeometryParams = serde_json::from_value(args.clone())?;
+        let params: Measure3dGeometryParams =
+            deserialize_mcp_params("pvault_measure_3d_geometry", args)?;
         let target = params.resolve_target()?;
         let raw_constellation = params
             .constellation
@@ -198,7 +199,7 @@ impl<S: VaultStorage> McpServer<S> {
         let parsed_constellation = raw_constellation
             .map(pvault_query::service::ConstellationSpec::parse)
             .transpose()?;
-        let (svc, mut dto) = match target {
+        let mut dto = match target {
             pvault_query::service::Measure3dTarget::BySeqId(seq_id) => {
                 if resolved.targets.len() > 1 {
                     anyhow::bail!(
@@ -208,8 +209,7 @@ impl<S: VaultStorage> McpServer<S> {
                 let svc = self.service_for_vault(params.vault.as_deref())?;
                 let mut query = Geometry3dQuery::new(seq_id, contact_pairs);
                 query.constellation = parsed_constellation;
-                let dto = svc.measure_3d_geometry(&query)?;
-                (svc, dto)
+                svc.measure_3d_geometry(&query)?
             }
             pvault_query::service::Measure3dTarget::ByAccession(ref acc) => {
                 measure_3d_geometry_by_accession(
@@ -225,35 +225,7 @@ impl<S: VaultStorage> McpServer<S> {
             sc.exposed_free_cysteines.truncate(2);
         }
 
-        let mut val = serde_json::to_value(&dto)?;
-        let wants_pdb = params.export_pdb
-            || params
-                .output_pdb_path
-                .as_deref()
-                .is_some_and(|p| !p.trim().is_empty());
-        if wants_pdb {
-            let pdb_text = match target {
-                pvault_query::service::Measure3dTarget::BySeqId(seq_id) => {
-                    svc.export_sequence_pdb(seq_id, params.state_idx)?
-                }
-                pvault_query::service::Measure3dTarget::ByAccession(ref acc) => {
-                    export_sequence_pdb_by_accession(&resolved.targets, acc, params.state_idx)?
-                }
-            };
-            let pdb_len = pdb_text.len();
-            let (out_path, download_url) = self
-                .write_or_sink_artifact(params.output_pdb_path.as_deref(), pdb_text.into_bytes())?;
-            if let Some(ref p) = out_path {
-                val["exported_pdb_path"] = json!(p);
-                val["pdb_output_path"] = json!(p);
-            }
-            if let Some(ref url) = download_url {
-                val["pdb_download_url"] = json!(url);
-            }
-            val["exported_pdb_bytes"] = json!(pdb_len);
-            val["exported_state_idx"] = json!(params.state_idx);
-        }
-        Ok(val)
+        Ok(serde_json::to_value(&dto)?)
     }
 }
 
@@ -262,10 +234,7 @@ fn measure_3d_geometry_by_accession<S: VaultStorage>(
     acc: &str,
     contact_pairs: &[ResidueContactQuery],
     parsed_constellation: Option<&pvault_query::service::ConstellationSpec>,
-) -> anyhow::Result<(
-    pvault_query::service::VaultService<S>,
-    pvault_query::service::Geometry3dReportDto,
-)> {
+) -> anyhow::Result<pvault_query::service::Geometry3dReportDto> {
     let mut last_err = None;
     for cand_svc in pvault_query::service::order_services_for_accession(targets, acc) {
         match cand_svc.measure_3d_by_accession_with_constellation(
@@ -273,29 +242,7 @@ fn measure_3d_geometry_by_accession<S: VaultStorage>(
             contact_pairs.to_vec(),
             parsed_constellation.cloned(),
         ) {
-            Ok(dto) => return Ok((cand_svc.clone(), dto)),
-            Err(e) => {
-                if e.downcast_ref::<pvault_storage::p3d::GeometryCoordError>()
-                    .is_some()
-                {
-                    return Err(e);
-                }
-                last_err = Some(e);
-            }
-        }
-    }
-    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("3D structure not found for '{acc}'")))
-}
-
-fn export_sequence_pdb_by_accession<S: VaultStorage>(
-    targets: &[(String, pvault_query::service::VaultService<S>)],
-    acc: &str,
-    state_idx: u16,
-) -> anyhow::Result<String> {
-    let mut last_err = None;
-    for cand_svc in pvault_query::service::order_services_for_accession(targets, acc) {
-        match cand_svc.export_pdb_by_accession(acc, state_idx) {
-            Ok(pdb) => return Ok(pdb),
+            Ok(dto) => return Ok(dto),
             Err(e) => {
                 if e.downcast_ref::<pvault_storage::p3d::GeometryCoordError>()
                     .is_some()

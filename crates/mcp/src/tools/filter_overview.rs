@@ -12,19 +12,19 @@ use super::formatting::{
 };
 use crate::McpServer;
 use crate::handle_store::HandleUniverseScope;
-use crate::protocol::{MAX_MCP_EXPORT_ROWS, McpExportSpec, QueryParams, VaultOverviewParams};
+use crate::protocol::{
+    MAX_MCP_EXPORT_ROWS, McpExportSpec, QueryParams, VaultOverviewParams, deserialize_mcp_params,
+};
 use pvault_query::dsl::{
-    ClusterCountSource, ExplainExecutionMode, ExplainPassesDto, FilterBiophysicsMode,
-    FilterClusterSortOrder, FilterDescriptionPolicy, FilterExpr, FilterFloatPrecision,
-    FilterHistogramPolicy, FilterPageRequest, FilterRecordProjection, FilterSortChain,
-    QueryExplainPlanDto, QueryExplainTargetMode, QueryFromTarget, QuerySelectSpec, QueryStatement,
-    SelectColumn, build_p3d_chain_explain_plan, format_filter_expr,
+    ClusterCountSource, ExplainExecutionMode, FilterBiophysicsMode, FilterClusterSortOrder,
+    FilterDescriptionPolicy, FilterExpr, FilterFloatPrecision, FilterHistogramPolicy,
+    FilterPageRequest, FilterRecordProjection, FilterSortChain, QueryFromTarget, QuerySelectSpec,
+    QueryStatement, SelectColumn, format_filter_expr,
 };
 use pvault_query::service::{
     ClusterPageMaterializeOpts, FederatedClusterFilterPageRequest, MetadataFilterSpec,
     QueryStatementExecOptions, QueryStatementOutcome, ResolvedVaultTargets, VaultService,
-    VaultTargetQuery, execute_structures_query_statement,
-    federated_explain_filter_metadata_with_mode, federated_filter_clusters_with_summary,
+    VaultTargetQuery, execute_structures_query_statement, federated_filter_clusters_with_summary,
     federated_filter_metadata_with_summary, federated_materialize_filtered_cluster_page,
     federated_materialize_filtered_seq_page, project_cluster_records, project_structure_chains,
     project_vault_records, validate_cluster_sort_window,
@@ -103,7 +103,6 @@ struct McpQueryCtx<'a> {
     inline_limit: u16,
     export_limit: u16,
     float_precision: FilterFloatPrecision,
-    explain: bool,
     histograms: bool,
     export_spec: Option<&'a McpExportSpec>,
 }
@@ -129,7 +128,6 @@ impl<'a> McpQueryCtx<'a> {
             float_precision: stmt
                 .float_precision
                 .unwrap_or(FilterFloatPrecision::Quantized),
-            explain: params.explain,
             histograms: params.histograms,
             export_spec,
         }
@@ -142,37 +140,6 @@ impl<'a> McpQueryCtx<'a> {
         } else {
             FilterHistogramPolicy::SkipHistograms
         }
-    }
-
-    #[inline]
-    fn explain_target_mode(&self) -> QueryExplainTargetMode {
-        if self.stmt.is_grouped_by_cluster() {
-            QueryExplainTargetMode::ClustersGrouped(self.stmt.cluster_sort_order())
-        } else if self.export_spec.is_some() {
-            QueryExplainTargetMode::SequencesSummaryFreeExport
-        } else {
-            QueryExplainTargetMode::SequencesSummaryWithCounts
-        }
-    }
-
-    #[inline]
-    fn explain_page(&self) -> FilterPageRequest {
-        let sort_chain = self.stmt.sequence_sort_chain();
-        let limit = if self.export_spec.is_some() {
-            self.export_limit
-        } else {
-            self.inline_limit
-        };
-        let explain_mode = if self.export_spec.is_some() {
-            ExplainExecutionMode::SummaryFreeExport
-        } else {
-            ExplainExecutionMode::SummaryWithCounts
-        };
-        FilterPageRequest::new(self.offset, limit, sort_chain.primary())
-            .with_sort_chain(sort_chain)
-            .with_histograms(self.histogram_policy())
-            .with_float_precision(self.float_precision)
-            .with_explain_mode(explain_mode)
     }
 
     #[inline]
@@ -202,7 +169,7 @@ impl<'a> McpQueryCtx<'a> {
 impl<S: VaultStorage> McpServer<S> {
     /// Tool 0: `pvault_vault_overview`
     pub(crate) fn tool_vault_overview(&self, args: &Value) -> anyhow::Result<Value> {
-        let params: VaultOverviewParams = serde_json::from_value(args.clone())?;
+        let params: VaultOverviewParams = deserialize_mcp_params("pvault_vault_overview", args)?;
         let mask = params.projection_mask();
         let (concrete_vname, svc) = self.resolve_primary_vault(params.vault.as_deref())?;
         let mut val = compact_vault_overview_for_mcp(svc.vault_overview(), mask)?;
@@ -225,7 +192,7 @@ impl<S: VaultStorage> McpServer<S> {
 
     /// Tool 1: `pvault_query`
     pub(crate) fn tool_query(&mut self, args: &Value) -> anyhow::Result<Value> {
-        let params: QueryParams = serde_json::from_value(args.clone())?;
+        let params: QueryParams = deserialize_mcp_params("pvault_query", args)?;
         let stmt = QueryStatement::parse(&params.query)?;
         let export_spec = params.export_spec()?;
         let ctx = McpQueryCtx::from_parts(&params.query, &stmt, &params, export_spec.as_ref());
@@ -275,14 +242,6 @@ impl<S: VaultStorage> McpServer<S> {
                 "FROM structures requires an attached .p3d structure vault (pass --p3d or mount structures.p3d)"
             );
         };
-        let raw_where = format_filter_expr(&ctx.stmt.where_expr);
-        if ctx.explain {
-            let spec =
-                MetadataFilterSpec::new(ctx.stmt.where_expr.clone()).with_page(ctx.explain_page());
-            let plan = build_p3d_chain_explain_plan(&p3d, &spec, Some(&raw_where));
-            return Ok(format_explain_envelope("structures", ctx.raw_stmt, &plan));
-        }
-
         let all_svcs = self.catalog.all_query_resolution_services();
         let svc_refs: Vec<&VaultService<S>> = all_svcs.iter().collect();
         let max_exp = max_mcp_export_u16();
@@ -340,20 +299,18 @@ impl<S: VaultStorage> McpServer<S> {
         ctx: &McpQueryCtx<'_>,
     ) -> anyhow::Result<Value> {
         let group = self.resolve_mcp_query_vault_group(vault_names, &ctx.stmt.where_expr)?;
-        let raw_where = format_filter_expr(&ctx.stmt.where_expr);
 
         if group.targets.len() == 1 {
             let (concrete_vname, svc) = &group.targets[0];
-            return self.execute_mcp_single_vault_query(concrete_vname, svc, &raw_where, ctx);
+            return self.execute_mcp_single_vault_query(concrete_vname, svc, ctx);
         }
-        self.execute_mcp_federated_query(&group, &raw_where, ctx)
+        self.execute_mcp_federated_query(&group, ctx)
     }
 
     fn execute_mcp_single_vault_query(
         &mut self,
         concrete_vname: &str,
         svc: &VaultService<S>,
-        raw_where: &str,
         ctx: &McpQueryCtx<'_>,
     ) -> anyhow::Result<Value> {
         let bare_handle_id = match &ctx.stmt.where_expr {
@@ -370,17 +327,6 @@ impl<S: VaultStorage> McpServer<S> {
                 entry.seq_bitmap.clone(),
             ))
         })?;
-
-        if ctx.explain {
-            let spec = MetadataFilterSpec::new(resolved_expr).with_page(ctx.explain_page());
-            let plan = svc.explain_filter_metadata_with_mode(
-                &spec,
-                Some(concrete_vname),
-                Some(raw_where),
-                ctx.explain_target_mode(),
-            );
-            return Ok(format_explain_envelope(concrete_vname, ctx.raw_stmt, &plan));
-        }
 
         if let Some(exp) = ctx.export_spec {
             return self.export_single_vault_query(concrete_vname, svc, &resolved_expr, ctx, exp);
@@ -555,26 +501,8 @@ impl<S: VaultStorage> McpServer<S> {
     fn execute_mcp_federated_query(
         &self,
         group: &ResolvedVaultTargets<S>,
-        raw_where: &str,
         ctx: &McpQueryCtx<'_>,
     ) -> anyhow::Result<Value> {
-        if ctx.explain {
-            let spec =
-                MetadataFilterSpec::new(ctx.stmt.where_expr.clone()).with_page(ctx.explain_page());
-            let plan = federated_explain_filter_metadata_with_mode(
-                &group.targets,
-                Some(&group.target_label),
-                &spec,
-                Some(raw_where),
-                ctx.explain_target_mode(),
-            )?;
-            return Ok(format_explain_envelope(
-                &group.target_label,
-                ctx.raw_stmt,
-                &plan,
-            ));
-        }
-
         if let Some(exp) = ctx.export_spec {
             return self.export_federated_query(group, ctx, exp);
         }
@@ -710,16 +638,6 @@ impl<S: VaultStorage> McpServer<S> {
         let bitmap = svc.filter_metadata(spec)?;
         Ok(self.store_handle_for_service(svc, concrete_vault_opt, bitmap))
     }
-}
-
-fn format_explain_envelope(target: &str, raw_stmt: &str, plan: &QueryExplainPlanDto) -> Value {
-    json!({
-        "kind": "explain",
-        "target": target,
-        "query": raw_stmt,
-        "explain": true,
-        "plan": compact_explain_plan_to_budget(plan, 3_600),
-    })
 }
 
 fn format_export_envelope(
@@ -999,106 +917,5 @@ fn expr_contains_session_handle(expr: &FilterExpr) -> bool {
         | FilterExpr::Pred(_)
         | FilterExpr::Abs(_)
         | FilterExpr::Bitmap(_) => false,
-    }
-}
-
-fn compact_explain_plan_to_budget(plan: &QueryExplainPlanDto, max_bytes: usize) -> Value {
-    let mut compacted = plan.clone();
-    if let Ok(val) = serde_json::to_value(&compacted)
-        && serde_json::to_vec(&val).is_ok_and(|v| v.len() <= max_bytes)
-    {
-        return val;
-    }
-
-    compacted.truncated = true;
-    if !compacted.or_branches.is_empty() {
-        compacted.total_or_branches = Some(compacted.or_branches.len());
-        compacted.or_branches.truncate(4);
-    }
-    if !compacted.federated_vaults.is_empty() {
-        compacted.total_federated_vaults = Some(compacted.federated_vaults.len());
-        compacted.federated_vaults.truncate(2);
-    }
-    truncate_utf8_preview(&mut compacted.raw_where, 256);
-    truncate_utf8_preview(&mut compacted.optimized_where, 256);
-
-    if let Ok(val) = serde_json::to_value(&compacted)
-        && serde_json::to_vec(&val).is_ok_and(|v| v.len() <= max_bytes)
-    {
-        return val;
-    }
-
-    if let Some(ref mut fused) = compacted.fused_and {
-        compact_fused_passes(&mut fused.passes);
-    }
-    for sub in &mut compacted.federated_vaults {
-        truncate_utf8_preview(&mut sub.raw_where, 128);
-        truncate_utf8_preview(&mut sub.optimized_where, 128);
-        if let Some(ref mut fused) = sub.fused_and {
-            compact_fused_passes(&mut fused.passes);
-        }
-        sub.or_branches.truncate(2);
-    }
-    for branch in &mut compacted.or_branches {
-        truncate_utf8_preview(&mut branch.expr, 80);
-    }
-
-    if let Ok(val) = serde_json::to_value(&compacted)
-        && serde_json::to_vec(&val).is_ok_and(|v| v.len() <= max_bytes)
-    {
-        return val;
-    }
-
-    compacted.or_branches.clear();
-    compacted.federated_vaults.clear();
-    if let Some(ref mut fused) = compacted.fused_and {
-        fused.passes = ExplainPassesDto::default();
-    }
-    truncate_utf8_preview(&mut compacted.raw_where, 96);
-    truncate_utf8_preview(&mut compacted.optimized_where, 96);
-
-    serde_json::to_value(&compacted).unwrap_or_else(|_| {
-        json!({
-            "top_level_strategy": format!("{:?}", plan.top_level_strategy),
-            "short_circuited_empty": plan.short_circuited_empty,
-            "truncated": true
-        })
-    })
-}
-
-fn compact_fused_passes(passes: &mut ExplainPassesDto) {
-    truncate_string_list(&mut passes.pass1_cluster, 4);
-    truncate_string_list(&mut passes.pass2_seq_dir, 4);
-    truncate_string_list(&mut passes.pass3a_motifs_and_terminal, 4);
-    truncate_string_list(&mut passes.pass3b_p3d, 4);
-    truncate_string_list(&mut passes.deferred_post_1d, 4);
-    truncate_string_list(&mut passes.deferred_cold_desc, 4);
-    passes.pass0_tier0.truncate(4);
-    passes.pass2_3a_biophys_1d.truncate(4);
-    for item in &mut passes.pass0_tier0 {
-        truncate_utf8_preview(&mut item.expr, 80);
-    }
-}
-
-fn truncate_utf8_preview(s: &mut String, max_len: usize) {
-    if s.len() <= max_len {
-        return;
-    }
-    let mut end = max_len.saturating_sub(3);
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    s.truncate(end);
-    s.push_str("...");
-}
-
-fn truncate_string_list(list: &mut Vec<String>, cap: usize) {
-    if list.len() > cap {
-        let rem = list.len() - cap;
-        list.truncate(cap);
-        list.push(format!("... (+{rem} more)"));
-    }
-    for s in list.iter_mut() {
-        truncate_utf8_preview(s, 80);
     }
 }

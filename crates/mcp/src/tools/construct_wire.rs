@@ -27,6 +27,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAX_SUMMARY_HEADER_CHARS: usize = 64;
+const MAX_SUMMARY_LEADERBOARD_LABEL_CHARS: usize = 48;
+const MAX_SUMMARY_INLINE_LEADERBOARD_ROWS: usize = 64;
 const MAX_CHAIN_TOP_ISSUE_CODES: usize = 4;
 const MAX_REPORT_TOP_ISSUE_CODES: usize = 12;
 
@@ -102,6 +104,39 @@ pub(crate) struct McpAuditInlineResponse {
     pub(crate) report: ConstructAuditReportDto,
 }
 
+#[inline]
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if predicate requires &T signature"
+)]
+const fn is_zero_u16(v: &u16) -> bool {
+    *v == 0
+}
+
+/// Compact inline leaderboard row emitted inside [`McpAuditExecutiveSummaryResponse`] when a
+/// large batch audit spills past `24,576 B` (`INV-MCP-BATCH-LEADERBOARD-DELIVERY-4`).
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct CompactBatchRankRowDto {
+    pub(crate) rank: u16,
+    pub(crate) label: String,
+    pub(crate) score: f32,
+    pub(crate) delta_e: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) mpnn_3d_delta_e: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) effect: Option<pvault_core::epistasis::MutationalEffectClass>,
+    #[serde(skip_serializing_if = "is_zero_u16")]
+    pub(crate) violations: u16,
+}
+
+/// Optional drill-down resource availability flags for [`build_audit_drilldown_uris`].
+#[derive(Copy, Clone, Debug, Default)]
+pub(crate) struct AuditDrilldownSections {
+    pub(crate) has_post_crop: bool,
+    pub(crate) has_dna: bool,
+    pub(crate) has_leaderboard: bool,
+}
+
 /// Compact `< 8,192 B` Executive Summary emitted when a construct audit exceeds `24,576 B` or
 /// `detail == "summary"`, accompanied by lossless spill pointers and optional `@a_xxxx` drill-down.
 #[derive(Clone, Debug, Serialize)]
@@ -122,6 +157,10 @@ pub(crate) struct McpAuditExecutiveSummaryResponse {
     pub(crate) chains: Vec<AuditChainSummaryDto>,
     #[serde(skip_serializing_if = "is_zero_usize")]
     pub(crate) omitted_chains_count: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) batch_leaderboard: Vec<CompactBatchRankRowDto>,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub(crate) omitted_leaderboard_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) report_handle: Option<AuditReportHandleId>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -145,18 +184,20 @@ pub(crate) struct AuditSpillPointers {
 #[must_use]
 pub(crate) fn build_audit_drilldown_uris(
     handle: AuditReportHandleId,
-    has_post_crop: bool,
-    has_dna: bool,
+    sections: AuditDrilldownSections,
 ) -> Vec<String> {
     let mut uris = vec![
         format!("pvault://audit/@{handle}/chain/{{chain_id}}"),
         format!("pvault://audit/@{handle}/issues"),
         format!("pvault://audit/@{handle}/variants"),
     ];
-    if has_post_crop {
+    if sections.has_leaderboard {
+        uris.push(format!("pvault://audit/@{handle}/leaderboard"));
+    }
+    if sections.has_post_crop {
         uris.push(format!("pvault://audit/@{handle}/post_crop"));
     }
-    if has_dna {
+    if sections.has_dna {
         uris.push(format!("pvault://audit/@{handle}/dna"));
     }
     uris.push(format!("pvault://audit/@{handle}/raw"));
@@ -239,6 +280,33 @@ fn build_chain_summaries(report: &ConstructAuditReportDto) -> Vec<AuditChainSumm
         .collect()
 }
 
+fn build_compact_leaderboard_rows(
+    report: &ConstructAuditReportDto,
+) -> (Vec<CompactBatchRankRowDto>, usize) {
+    let Some(entries) = report.batch_leaderboard.as_deref() else {
+        return (Vec::new(), 0);
+    };
+    let take_n = entries.len().min(MAX_SUMMARY_INLINE_LEADERBOARD_ROWS);
+    let omitted = entries.len().saturating_sub(take_n);
+    let rows = entries
+        .iter()
+        .take(take_n)
+        .map(|entry| CompactBatchRankRowDto {
+            rank: entry.rank,
+            label: truncate_header_utf8(
+                &entry.construct_label,
+                MAX_SUMMARY_LEADERBOARD_LABEL_CHARS,
+            ),
+            score: entry.composite_score,
+            delta_e: entry.delta_log_odds,
+            mpnn_3d_delta_e: entry.mpnn_3d_delta_e,
+            effect: entry.effect_class,
+            violations: entry.ultraconserved_violations,
+        })
+        .collect();
+    (rows, omitted)
+}
+
 /// Constructs an [`McpAuditExecutiveSummaryResponse`] guaranteed to serialize strictly under
 /// `MAX_MCP_AUDIT_SUMMARY_BYTES` (`< 8,192 B`) inside its JSON-RPC tool envelope.
 pub(crate) fn build_executive_summary_under_budget(
@@ -248,9 +316,22 @@ pub(crate) fn build_executive_summary_under_budget(
     spill: AuditSpillPointers,
     req_id: &Value,
 ) -> anyhow::Result<Value> {
+    let (batch_leaderboard, omitted_leaderboard_count) = build_compact_leaderboard_rows(report);
     let drilldown_uris = spill
         .report_handle
-        .map(|h| build_audit_drilldown_uris(h, report.post_crop.is_some(), report.dna.is_some()))
+        .map(|h| {
+            build_audit_drilldown_uris(
+                h,
+                AuditDrilldownSections {
+                    has_post_crop: report.post_crop.is_some(),
+                    has_dna: report.dna.is_some(),
+                    has_leaderboard: report
+                        .batch_leaderboard
+                        .as_ref()
+                        .is_some_and(|v| !v.is_empty()),
+                },
+            )
+        })
         .unwrap_or_default();
     let mut summary = McpAuditExecutiveSummaryResponse {
         vault: report.vault.clone(),
@@ -271,6 +352,8 @@ pub(crate) fn build_executive_summary_under_budget(
         top_issue_codes: collect_top_issue_codes(report, None, MAX_REPORT_TOP_ISSUE_CODES),
         chains: build_chain_summaries(report),
         omitted_chains_count: 0,
+        batch_leaderboard,
+        omitted_leaderboard_count,
         report_handle: spill.report_handle,
         report_path: spill.report_path,
         download_url: spill.download_url,
@@ -289,6 +372,11 @@ pub(crate) fn build_executive_summary_under_budget(
         .is_some()
         {
             return Ok(val);
+        }
+        if !summary.batch_leaderboard.is_empty() {
+            summary.batch_leaderboard.pop();
+            summary.omitted_leaderboard_count = summary.omitted_leaderboard_count.saturating_add(1);
+            continue;
         }
         if !summary.chains.is_empty() {
             summary.chains.pop();

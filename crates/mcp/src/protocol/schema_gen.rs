@@ -5,7 +5,8 @@
 
 use super::{
     EvaluateConstructParams, InspectClusterParams, LookupAccessionParams, MaterializeMsaParams,
-    Measure3dGeometryParams, QueryParams, SearchHomologsParams, VaultOverviewParams,
+    McpTransportKind, Measure3dGeometryParams, QueryParams, SearchHomologsParams,
+    VaultOverviewParams, project_tools_payload_for_transport,
 };
 use schemars::{JsonSchema, SchemaGenerator};
 use serde_json::{Map, Value, json};
@@ -13,6 +14,14 @@ use serde_json::{Map, Value, json};
 /// Hard wire ceiling for minified `tools/list` JSON payload (`12 KiB`, strictly inside
 /// `INV-5.1`'s `16,384 B` ceiling; `INV-PR2-MCP-12K-5`).
 pub const MAX_MCP_TOOLS_LIST_BYTES: usize = 12_288;
+
+/// Lean opinionated MCP wire ceiling for minified `tools/list` over remote HTTP `/mcp`
+/// (`INV-MCP-LEAN-OPINIONATED-SURFACE-1`).
+pub const MAX_LEAN_HTTP_TOOLS_LIST_BYTES: usize = 7_000;
+
+/// Lean opinionated MCP wire ceiling for minified `tools/list` over local `stdio`
+/// (`INV-MCP-LEAN-OPINIONATED-SURFACE-1`).
+pub const MAX_LEAN_STDIO_TOOLS_LIST_BYTES: usize = 7_500;
 
 fn read_only_annotations() -> Value {
     json!({
@@ -189,47 +198,55 @@ fn compile_tool_schema<P: JsonSchema>(name: &str, description: &str) -> anyhow::
     }))
 }
 
-/// Compiles the canonical `tools/list` payload directly from the 8 typed `*Params` structs.
+/// Compiles the canonical lean `tools/list` payload directly from the 8 typed `*Params` structs.
 pub fn build_mcp_tools_payload() -> anyhow::Result<Value> {
     let tools = vec![
         compile_tool_schema::<VaultOverviewParams>(
             "pvault_vault_overview",
-            "Vault counts, entity_kind, default_vault, vaults, groups.",
+            "List active vaults, groups, counts, entity_kind, and provenance.",
         )?,
         compile_tool_schema::<LookupAccessionParams>(
             "pvault_lookup_accession",
-            "Lookup by accession, stem, prefix, seq_id, seq_hash, or domain_arch.",
+            "Lookup by accession, stem, prefix, seq_id, exact sequence, or domain architecture.",
         )?,
         compile_tool_schema::<QueryParams>(
             "pvault_query",
-            "Query .pvault/UNION/GROUP BY/.p3d; mints handle.",
+            "Run FROM/WHERE/GROUP BY/ORDER BY/SELECT over vaults or structures; mints @h_xxxx.",
         )?,
         compile_tool_schema::<SearchHomologsParams>(
             "pvault_search_homologs",
-            "1D/3Di homolog search returning handle & top hits.",
+            "1D sequence or 3Di structural homology search; mints @h_xxxx with ranked hits.",
         )?,
         compile_tool_schema::<InspectClusterParams>(
             "pvault_inspect_cluster",
-            "Cluster conservation, Neff, foldability, 3D, subclade & ASR.",
+            "Inspect cluster conservation, Neff, and 3D hotspots; optionally slice NJ+LG subclade.",
         )?,
         compile_tool_schema::<Measure3dGeometryParams>(
             "pvault_measure_3d_geometry",
-            "3D Ca/Cb dist, lDDT/TM, constellation, PDB.",
+            "Measure 3D Ca/Cb distances and catalytic constellations on one structure.",
         )?,
         compile_tool_schema::<MaterializeMsaParams>(
             "pvault_materialize_msa",
-            "Materialize .a3m MSA or ColabFold .tar.gz.",
+            "Materialize cluster/handle .a3m MSA or ColabFold multimer .tar.gz.",
         )?,
         compile_tool_schema::<EvaluateConstructParams>(
             "pvault_evaluate_construct",
-            "Audit constructs, ΔE, batch, DMS & epistasis.",
+            "Audit constructs, score 1..=128 mutations/variants (MSA+MPNN ΔE), scan DMS, or synthesize rescue/DNA.",
         )?,
     ];
     let payload = json!({ "tools": tools });
-    let wire_len = serde_json::to_vec(&payload)?.len();
+    let stdio_wire_len = serde_json::to_vec(&payload)?.len();
     anyhow::ensure!(
-        wire_len < MAX_MCP_TOOLS_LIST_BYTES,
-        "Compiled MCP tools/list minified JSON ({wire_len} B) exceeds < {MAX_MCP_TOOLS_LIST_BYTES} B budget (INV-5.1)"
+        stdio_wire_len < MAX_LEAN_STDIO_TOOLS_LIST_BYTES
+            && stdio_wire_len < MAX_MCP_TOOLS_LIST_BYTES,
+        "Compiled stdio MCP tools/list minified JSON ({stdio_wire_len} B) exceeds < {MAX_LEAN_STDIO_TOOLS_LIST_BYTES} B lean budget (INV-MCP-LEAN-OPINIONATED-SURFACE-1)"
+    );
+    let http_payload =
+        project_tools_payload_for_transport(payload.clone(), McpTransportKind::RemoteHttp);
+    let http_wire_len = serde_json::to_vec(&http_payload)?.len();
+    anyhow::ensure!(
+        http_wire_len < MAX_LEAN_HTTP_TOOLS_LIST_BYTES,
+        "Compiled HTTP MCP tools/list minified JSON ({http_wire_len} B) exceeds < {MAX_LEAN_HTTP_TOOLS_LIST_BYTES} B lean budget (INV-MCP-LEAN-OPINIONATED-SURFACE-1)"
     );
     Ok(payload)
 }

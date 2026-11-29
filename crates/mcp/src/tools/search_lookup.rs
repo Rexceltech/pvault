@@ -10,11 +10,9 @@ use crate::McpServer;
 use crate::protocol::{
     LookupAccessionParams, LookupProjectionMask, MAX_MCP_EXPORT_ROWS, McpExportFormat,
     McpExportSpec, McpLookupMode, SearchHomologsParams, SearchMode, SearchProjectionMask,
-    Structural3DiSortOrder,
+    Structural3DiSortOrder, deserialize_mcp_params,
 };
-use pvault_core::search::{
-    CompositionBiasMode, EValueThreshold, HomologSearchPassMode, ScoringMode,
-};
+use pvault_core::search::{CompositionBiasMode, HomologSearchPassMode, ScoringMode};
 use pvault_core::types::{P3dChainId, Residue, SeqId};
 use pvault_query::reader::{
     HomologSearchParams as QueryHomologSearchParams, LookupQuery, Structural3DiSearchParams,
@@ -39,49 +37,16 @@ struct SearchExecutionOutcome {
     hits: RankedSearchHits,
 }
 
-fn resolve_homolog_sort(raw: Option<&str>) -> anyhow::Result<HomologSortOrder> {
-    let Some(s) = raw else {
-        return Ok(HomologSortOrder::ScoreDesc);
-    };
-    HomologSortOrder::parse_str(s).ok_or_else(|| {
-        anyhow::anyhow!(
-            "Invalid sort order '{s}' for homolog_align search (expected 'score_desc', 'pct_id_desc', 'cov_desc', 'members_desc', 'len_asc', or 'len_desc')"
-        )
-    })
-}
-
-fn resolve_3di_sort(raw: Option<&str>) -> anyhow::Result<Structural3DiSortOrder> {
-    let Some(s) = raw else {
-        return Ok(Structural3DiSortOrder::StructuralScoreDesc);
-    };
-    Structural3DiSortOrder::parse_str(s).ok_or_else(|| {
-        anyhow::anyhow!(
-            "Invalid sort order '{s}' for structural_3di search (expected 'structural_score_desc', 'tm_score_desc', 'lddt_desc', 'bit_score_desc', 'evalue_asc', 'pct_id_3di_desc', 'pct_id_1d_desc', 'len_asc', or 'len_desc')"
-        )
-    })
-}
-
 fn build_homolog_search_params(params: &SearchHomologsParams) -> QueryHomologSearchParams<'static> {
     let min_pct_id = params.min_pct_id.unwrap_or(20).min(100);
     let min_cov = params.min_cov.min(100);
-    let max_e_value = params.max_e_value.and_then(EValueThreshold::new);
-    let comp_bias = match params.comp_bias.as_deref() {
-        Some("none" | "off" | "disabled") => CompositionBiasMode::Disabled,
-        _ => CompositionBiasMode::LocalSlidingWindow20,
-    };
-    let scoring_mode = ScoringMode::StandardBlosum62;
-    let pass_mode = HomologSearchPassMode::from_wire_param(
-        params.two_pass,
-        None,
-        HomologSearchPassMode::SinglePassFast,
-    );
     QueryHomologSearchParams {
         min_pct_id,
         min_cov,
-        max_e_value,
-        comp_bias,
-        scoring_mode,
-        pass_mode,
+        max_e_value: None,
+        comp_bias: CompositionBiasMode::LocalSlidingWindow20,
+        scoring_mode: ScoringMode::StandardBlosum62,
+        pass_mode: HomologSearchPassMode::TwoPassAdaptive,
         candidate_seqs: None,
         external_seed_centroids: &[],
         centroid_len_bounds_override: None,
@@ -94,10 +59,10 @@ fn build_3di_search_params(
 ) -> anyhow::Result<Structural3DiSearchParams> {
     let spec = Structural3DiSearchParams {
         min_pct_id: params.min_pct_id.unwrap_or(0),
-        min_pct_id_3di: params.min_pct_id_3di.unwrap_or(0),
+        min_pct_id_3di: 0,
         min_cov: params.min_cov,
-        max_e_value: params.max_e_value,
-        dedup_by_protein: params.dedup_by_protein,
+        max_e_value: None,
+        dedup_by_protein: true,
         limit,
     };
     spec.validate()?;
@@ -183,7 +148,7 @@ fn run_mcp_search_homolog<S: VaultStorage>(
     top_limit: NonZeroU32,
     need_sequences: bool,
 ) -> anyhow::Result<SearchExecutionOutcome> {
-    let sort_order = resolve_homolog_sort(params.sort.as_deref())?;
+    let sort_order = HomologSortOrder::ScoreDesc;
     let search_params = build_homolog_search_params(params);
     let mut res =
         svc.search_homologs_with_params(&params.query, &search_params, filter, top_limit)?;
@@ -216,7 +181,7 @@ fn run_mcp_search_3di_with_siblings<S: VaultStorage>(
     top_limit: NonZeroU32,
     need_sequences: bool,
 ) -> anyhow::Result<SearchExecutionOutcome> {
-    let sort_order = resolve_3di_sort(params.sort.as_deref())?;
+    let sort_order = Structural3DiSortOrder::StructuralScoreDesc;
     let params_3di = build_3di_search_params(params, top_limit)?;
     let p3d = svc
         .structure_vault()
@@ -276,7 +241,7 @@ fn run_federated_search_homolog<S: VaultStorage>(
     top_limit: NonZeroU32,
     need_sequences: bool,
 ) -> anyhow::Result<SearchExecutionOutcome> {
-    let sort_order = resolve_homolog_sort(params.sort.as_deref())?;
+    let sort_order = HomologSortOrder::ScoreDesc;
     let search_params = build_homolog_search_params(params);
     let mut dto = federated_search_homologs(
         targets,
@@ -318,7 +283,7 @@ fn run_federated_search_3di<S: VaultStorage>(
     top_limit: NonZeroU32,
     need_sequences: bool,
 ) -> anyhow::Result<SearchExecutionOutcome> {
-    let sort_order = resolve_3di_sort(params.sort.as_deref())?;
+    let sort_order = Structural3DiSortOrder::StructuralScoreDesc;
     let params_3di = build_3di_search_params(params, top_limit)?;
     let mut hits_dto = resolved.search_3di_with_params(&params.query, &params_3di, filter)?;
     sort_order.sort_hits(&mut hits_dto);
@@ -390,7 +355,7 @@ impl<S: VaultStorage> McpServer<S> {
 
     /// Tool 2: `pvault_search_homologs`
     pub(crate) fn tool_search_homologs(&mut self, args: &Value) -> anyhow::Result<Value> {
-        let params: SearchHomologsParams = serde_json::from_value(args.clone())?;
+        let params: SearchHomologsParams = deserialize_mcp_params("pvault_search_homologs", args)?;
         let mask = params.projection_mask();
         let export_spec = params.export_spec()?;
         let need_sequences = mask.has_sequence() || export_spec.is_some();
@@ -501,7 +466,8 @@ impl<S: VaultStorage> McpServer<S> {
 
     /// Tool 1: `pvault_lookup_accession`
     pub(crate) fn tool_lookup_accession(&mut self, args: &Value) -> anyhow::Result<Value> {
-        let params: LookupAccessionParams = serde_json::from_value(args.clone())?;
+        let params: LookupAccessionParams =
+            deserialize_mcp_params("pvault_lookup_accession", args)?;
         let mask = params.projection_mask();
         let export_spec = params.export_spec()?;
         let resolved = self.resolve_vault_targets(params.vault.as_deref())?;
@@ -822,7 +788,7 @@ fn is_pfam_family_token(raw: &str) -> bool {
 fn format_pfam_family_lookup_hint(query: &str, vault_name: &str) -> String {
     let q = query.trim();
     format!(
-        "Query '{q}' looks like a Pfam family accession on domain_slice vault '{vault_name}'; pvault_lookup_accession searches member sequence accessions. Use pvault_inspect_cluster(family_name='{q}', vault='{vault_name}') or pvault_query(query=\"FROM {vault_name} WHERE family = '{q}'\") instead."
+        "Query '{q}' looks like a Pfam family accession on domain_slice vault '{vault_name}'; pvault_lookup_accession searches member sequence accessions. Use pvault_inspect_cluster(target='{q}', vault='{vault_name}') or pvault_query(query=\"FROM {vault_name} WHERE family = '{q}'\") instead."
     )
 }
 

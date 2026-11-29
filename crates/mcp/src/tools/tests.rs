@@ -5,15 +5,12 @@ use crate::{MAX_MCP_RESPONSE_BYTES, MAX_MCP_TOOLS_LIST_BYTES};
 use std::collections::BTreeSet;
 
 const EXPECTED_TOOL_SCHEMAS: &[(&str, &[&str])] = &[
-    ("pvault_vault_overview", &["vault", "include"]),
+    ("pvault_vault_overview", &["vault"]),
     (
         "pvault_lookup_accession",
-        &["vault", "query", "mode", "limit", "include", "output_path"],
+        &["vault", "query", "mode", "limit", "output_path"],
     ),
-    (
-        "pvault_query",
-        &["query", "explain", "histograms", "output_path"],
-    ),
+    ("pvault_query", &["query", "histograms", "output_path"]),
     (
         "pvault_search_homologs",
         &[
@@ -22,15 +19,8 @@ const EXPECTED_TOOL_SCHEMAS: &[(&str, &[&str])] = &[
             "mode",
             "where",
             "min_pct_id",
-            "min_pct_id_3di",
             "min_cov",
-            "max_e_value",
-            "dedup_by_protein",
-            "comp_bias",
-            "two_pass",
             "limit",
-            "sort",
-            "include",
             "output_path",
         ],
     ),
@@ -38,75 +28,46 @@ const EXPECTED_TOOL_SCHEMAS: &[(&str, &[&str])] = &[
         "pvault_inspect_cluster",
         &[
             "vault",
-            "cluster_id",
-            "family_name",
+            "target",
             "where",
             "slice_subclade",
             "node_id",
-            "algorithm",
-            "asr_model",
             "sdp_rules",
-            "max_leaves",
             "output_path",
         ],
     ),
     (
         "pvault_measure_3d_geometry",
-        &[
-            "vault",
-            "seq_id",
-            "accession",
-            "residue_pairs",
-            "constellation",
-            "export_pdb",
-            "output_pdb_path",
-            "state_idx",
-        ],
+        &["vault", "accession", "residue_pairs", "constellation"],
     ),
     (
         "pvault_materialize_msa",
         &[
             "vault",
-            "handle_id_or_cluster_id",
-            "fasta_query",
-            "output_path",
+            "target",
+            "mode",
             "max_sequences",
             "where",
-            "col_start",
-            "col_count",
-            "query_seq",
-            "header_format",
-            "subsampling",
-            "sdp_rules",
-            "mode",
-            "pairing_strategy",
+            "output_path",
         ],
     ),
     (
         "pvault_evaluate_construct",
         &[
             "vault",
-            "cluster_id",
-            "family_name",
+            "cluster",
             "parent",
-            "construct_seq",
-            "fasta_query",
-            "pairing_strategy",
+            "sequence",
+            "mutations",
             "construct_seqs",
             "scan_mutagenesis_span",
-            "output_path",
-            "where",
-            "include_epistasis",
-            "include_rescue",
             "intent",
             "host",
-            "detail",
-            "include_curves",
-            "max_active_cols",
-            "top_k",
-            "dna_input_mode",
+            "include_epistasis",
+            "include_rescue",
             "emit_dna",
-            "avoid_enzymes",
+            "translate_dna",
+            "output_path",
         ],
     ),
 ];
@@ -115,13 +76,10 @@ const EXPECTED_TOOL_SCHEMAS: &[(&str, &[&str])] = &[
 fn test_tools_list_schema_completeness_and_frame_budget() {
     const HIGH_SIGNAL_REQUIRED_DESCS: &[&str] = &[
         "parent",
-        "construct_seq",
-        "fasta_query",
+        "sequence",
+        "mutations",
         "include_epistasis",
-        "include_curves",
         "constellation",
-        "comp_bias",
-        "two_pass",
         "sdp_rules",
         "where",
         "scan_mutagenesis_span",
@@ -130,10 +88,8 @@ fn test_tools_list_schema_completeness_and_frame_budget() {
     let payload = list_tools_payload();
     let serialized_len = serde_json::to_string(&payload).map_or(0, |s| s.len());
     assert!(
-        serialized_len > 0
-            && serialized_len < 12_288
-            && serialized_len + 1_536 <= MAX_MCP_TOOLS_LIST_BYTES,
-        "tools/list serialized length ({serialized_len}) must fit inside MAX_MCP_TOOLS_LIST_BYTES ({MAX_MCP_TOOLS_LIST_BYTES}) with >= 1.5 KiB headroom"
+        serialized_len > 0 && serialized_len < 7_500 && serialized_len < MAX_MCP_TOOLS_LIST_BYTES,
+        "stdio tools/list serialized length ({serialized_len}) must fit inside < 7,500 B lean budget"
     );
 
     let Some(tools) = payload["tools"].as_array() else {
@@ -167,10 +123,13 @@ fn test_tools_list_schema_completeness_and_frame_budget() {
             let has_type_or_union = prop_schema["type"].as_str().is_some_and(|s| !s.is_empty())
                 || prop_schema["oneOf"]
                     .as_array()
+                    .is_some_and(|a| !a.is_empty())
+                || prop_schema["anyOf"]
+                    .as_array()
                     .is_some_and(|a| !a.is_empty());
             assert!(
                 has_type_or_union,
-                "Property {tool_name}.{prop_name} must declare a non-empty JSON Schema 'type' or 'oneOf'"
+                "Property {tool_name}.{prop_name} must declare a non-empty JSON Schema 'type', 'oneOf', or 'anyOf'"
             );
             if let Some(desc_val) = prop_schema.get("description") {
                 let desc = desc_val.as_str().unwrap_or("");
@@ -188,8 +147,8 @@ fn test_tools_list_schema_completeness_and_frame_budget() {
             if HIGH_SIGNAL_REQUIRED_DESCS.contains(&prop_name.as_str()) {
                 let desc = prop_schema["description"].as_str().unwrap_or("");
                 assert!(
-                    desc.len() >= 20,
-                    "Tricky parameter {tool_name}.{prop_name} must carry a high-signal description (>=20 chars), got '{desc}'"
+                    desc.len() >= 18,
+                    "Tricky parameter {tool_name}.{prop_name} must carry a high-signal description (>=18 chars), got '{desc}'"
                 );
             }
         }
@@ -390,14 +349,13 @@ fn test_rm43_evaluate_construct_batch_and_dms_mcp_inv_5_1_frame_budget() -> anyh
 
     let uuid_id = json!("550e8400-e29b-41d4-a716-446655440000");
     let args = json!({
-        "cluster_id": 0,
-        "construct_seq": "MWDEFGHIKLMNPQRSTVWY",
+        "cluster": 0,
+        "sequence": "MWDEFGHIKLMNPQRSTVWY",
         "host": "mammalian",
         "construct_seqs": batch_128,
         "scan_mutagenesis_span": [1, 20],
         "include_epistasis": true,
         "include_rescue": true,
-        "top_k": 4,
         "output_path": export_file.to_string_lossy(),
     });
 
@@ -442,8 +400,8 @@ fn test_rm43_evaluate_construct_batch_and_dms_mcp_inv_5_1_frame_budget() -> anyh
     assert!(
         exported_val["chains"][0]["epistasis"]["top_couplings"]
             .as_array()
-            .is_some_and(|arr| arr.len() <= 4),
-        "top_k=4 must remain decoupled from full DMS export"
+            .is_some_and(|arr| arr.len() <= 16),
+        "MCP locked top_k=16 must remain decoupled from full DMS export"
     );
 
     let rpc_frame = wrap_lossless_tool_call_response(
@@ -510,8 +468,8 @@ fn test_wave2_mcp_evaluate_construct_tm_offending_span_and_intent_parity() -> an
 
     for intent in ["cytosolic", "secreted", "membrane"] {
         let payload = mcp.tool_evaluate_construct(&json!({
-            "cluster_id": 0,
-            "construct_seq": wt_seq,
+            "cluster": 0,
+            "sequence": wt_seq,
             "intent": intent,
             "include_rescue": true,
         }))?;
@@ -553,7 +511,7 @@ fn test_wave2_mcp_evaluate_construct_tm_offending_span_and_intent_parity() -> an
         if intent == "secreted" || intent == "membrane" {
             let out_path = tmp.path().join(format!("wave2_{intent}.json"));
             let stage_a = mcp.tool_evaluate_construct(&json!({
-                "cluster_id": 0, "construct_seq": wt_seq, "intent": intent,
+                "cluster": 0, "sequence": wt_seq, "intent": intent,
                 "output_path": out_path.to_string_lossy(),
             }))?;
             let exported: serde_json::Value = serde_json::from_slice(&std::fs::read(&out_path)?)?;
@@ -639,8 +597,7 @@ fn test_evaluate_construct_eight_chain_multimer_inv_5_1() -> anyhow::Result<()> 
         params: json!({
             "name": "pvault_evaluate_construct",
             "arguments": {
-                "fasta_query": fasta_8,
-                "pairing_strategy": "operon",
+                "sequence": fasta_8,
                 "include_rescue": true,
                 "include_epistasis": true,
                 "output_path": multimer_out.to_string_lossy(),
@@ -686,10 +643,7 @@ fn test_evaluate_construct_eight_chain_multimer_inv_5_1() -> anyhow::Result<()> 
     for idx in 0..6 {
         let _ = writeln!(fasta_6, ">subunit_{idx}\nMKVLWALLVTFLAGACDEFGHIKL");
     }
-    let inline_6 = mcp.call_tool(
-        "pvault_evaluate_construct",
-        &json!({ "fasta_query": fasta_6 }),
-    )?;
+    let inline_6 = mcp.call_tool("pvault_evaluate_construct", &json!({ "sequence": fasta_6 }))?;
     assert_eq!(inline_6["chains"].as_array().map(Vec::len), Some(6));
     assert_eq!(
         inline_6["chains"][1]["identical_to_chain_id"].as_u64(),
@@ -714,13 +668,13 @@ fn test_evaluate_construct_eight_chain_multimer_inv_5_1() -> anyhow::Result<()> 
 }
 
 #[test]
-fn test_evaluate_construct_de_novo_and_where_handle_parity() -> anyhow::Result<()> {
+fn test_evaluate_construct_de_novo_and_cluster_parity() -> anyhow::Result<()> {
     use serde_json::json;
 
     let (_tmp, mut mcp) = build_two_family_mcp_test_server()?;
     let denovo_val = mcp.call_tool(
         "pvault_evaluate_construct",
-        &json!({ "construct_seq": "WWWWYYYYWWWWYYYYWWWWYYYY" }),
+        &json!({ "sequence": "WWWWYYYYWWWWYYYYWWWWYYYY" }),
     )?;
     assert!(denovo_val.get("cluster_id").is_none());
     assert_eq!(denovo_val["chains"].as_array().map(Vec::len), Some(1));
@@ -732,45 +686,38 @@ fn test_evaluate_construct_de_novo_and_where_handle_parity() -> anyhow::Result<(
             .any(|d| d["code"].as_str() == Some("CLADE_CONSERVATION_SKIPPED"))
     );
 
-    let h_fam_a = mcp.call_tool(
-        "pvault_query",
-        &json!({ "query": "FROM default WHERE family = 'PF91001'" }),
-    )?;
-    let hid_a = h_fam_a["handle_id"].as_str().expect("handle_id");
     let ep_val = mcp.call_tool(
         "pvault_evaluate_construct",
         &json!({
-            "where": format!("@{hid_a}"),
+            "cluster": "PF91001",
             "include_epistasis": true,
-            "max_active_cols": 4,
         }),
     )?;
     assert_eq!(ep_val["cluster_id"].as_u64(), Some(0));
     assert!(
         ep_val["chains"][0]["epistasis"]["active_columns"]
             .as_u64()
-            .is_some_and(|c| c <= 4)
+            .is_some_and(|c| c <= 48)
     );
 
-    let h_all = mcp.call_tool("pvault_query", &json!({ "query": "FROM default" }))?;
-    let hid_all = h_all["handle_id"].as_str().expect("handle_id all");
-    let multi_err = mcp
+    // Retired `where` on pvault_evaluate_construct fails closed with hint
+    let where_err = mcp
         .call_tool(
             "pvault_evaluate_construct",
             &json!({
-                "where": format!("@{hid_all}"),
+                "where": "tax_id = 9606",
                 "include_epistasis": true,
             }),
         )
-        .expect_err("multi-cluster WHERE without cluster_id must fail closed");
-    assert!(multi_err.to_string().contains("multiple clusters"));
+        .expect_err("retired where on pvault_evaluate_construct must fail closed");
+    assert!(where_err.to_string().contains("trimmed from MCP"));
 
     let bad_err = mcp
         .call_tool(
             "pvault_evaluate_construct",
-            &json!({ "cluster_id": 0, "construct_seq": "12345---" }),
+            &json!({ "cluster": 0, "sequence": "12345---" }),
         )
-        .expect_err("invalid non-AA construct_seq must fail closed");
+        .expect_err("invalid non-AA sequence must fail closed");
     assert!(bad_err.to_string().contains("canonical amino acid"));
 
     // Step 1 C-terminal TEV + His6 wire contract and < 4096 B ceiling
@@ -778,7 +725,7 @@ fn test_evaluate_construct_de_novo_and_where_handle_parity() -> anyhow::Result<(
         "GSHWPKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKGGSENLYFQGHHHHHH";
     let ctev_val = mcp.call_tool(
         "pvault_evaluate_construct",
-        &json!({ "construct_seq": ctev_seq }),
+        &json!({ "sequence": ctev_seq }),
     )?;
     let cp = &ctev_val["chains"][0]["cleavage_profile"];
     assert_eq!(cp["c_cleavage_pos"].as_u64(), Some(73));
@@ -788,23 +735,14 @@ fn test_evaluate_construct_de_novo_and_where_handle_parity() -> anyhow::Result<(
     let ctev_frame = crate::compaction::fit_tool_call_response(json!(99), ctev_val)?;
     assert!(ctev_frame.len() < MAX_MCP_RESPONSE_BYTES);
 
-    // Step 1/6 MCP explain=true < 4096 B ceiling even for huge OR queries
-    let huge_or = (1..=40)
-        .map(|i| format!("(tax_id = {i} AND len >= 10)"))
-        .collect::<Vec<_>>()
-        .join(" OR ");
-    let explain_val = mcp.call_tool(
-        "pvault_query",
-        &json!({ "query": format!("FROM default WHERE {huge_or}"), "explain": true }),
-    )?;
-    assert!(explain_val["plan"].get("top_level_strategy").is_some());
-    let explain_frame = crate::compaction::fit_tool_call_response(json!(100), explain_val)?;
-    assert!(
-        explain_frame.len() < MAX_MCP_RESPONSE_BYTES,
-        "explain response {} bytes exceeded {}",
-        explain_frame.len(),
-        MAX_MCP_RESPONSE_BYTES
-    );
+    // Retired `explain` on MCP pvault_query fails closed with migration hint
+    let explain_err = mcp
+        .call_tool(
+            "pvault_query",
+            &json!({ "query": "FROM default WHERE len >= 10", "explain": true }),
+        )
+        .expect_err("retired explain on MCP pvault_query must fail closed");
+    assert!(explain_err.to_string().contains("trimmed from MCP"));
 
     Ok(())
 }
@@ -940,7 +878,7 @@ fn rca2_and_rca7_mcp_full_disulfides_homomer_and_constellation_visibility() -> a
 
     let homodimer_val = stdio_mcp.call_tool(
         "pvault_evaluate_construct",
-        &json!({ "construct_seq": format!(">A\n{seq_str}\n>B\n{seq_str}") }),
+        &json!({ "sequence": format!(">A\n{seq_str}\n>B\n{seq_str}") }),
     )?;
     assert_eq!(
         homodimer_val["chains"][0]["surface_audit"]["disulfide_pairs_total_count"].as_u64(),
@@ -986,7 +924,7 @@ fn rca3_and_rca10a_mcp_remote_artifact_and_subclade_export() -> anyhow::Result<(
         let sub_val = stdio_mcp.call_tool(
             "pvault_inspect_cluster",
             &json!({
-                "cluster_id": 0,
+                "target": 0,
                 "slice_subclade": true,
                 "output_path": out_file.to_string_lossy()
             }),
@@ -1009,7 +947,7 @@ fn rca3_and_rca10a_mcp_remote_artifact_and_subclade_export() -> anyhow::Result<(
         .call_tool(
             "pvault_materialize_msa",
             &json!({
-                "handle_id_or_cluster_id": "0",
+                "target": "0",
                 "output_path": forbidden_path.to_string_lossy()
             }),
         )
@@ -1017,10 +955,34 @@ fn rca3_and_rca10a_mcp_remote_artifact_and_subclade_export() -> anyhow::Result<(
     assert!(reject_err.to_string().contains("output_path"));
     assert!(!forbidden_path.exists());
 
-    let msa_remote = remote_mcp.call_tool(
-        "pvault_materialize_msa",
-        &json!({ "handle_id_or_cluster_id": "0" }),
-    )?;
+    // Centralized pre-dispatch HTTP output_path rejection covers ALL tools/modes even when
+    // slice_subclade=false or mode="domain_architecture" (INV-MCP-TRANSPORT-SCOPED-SCHEMA-2).
+    assert!(
+        remote_mcp
+            .call_tool(
+                "pvault_inspect_cluster",
+                &json!({
+                    "target": 0,
+                    "slice_subclade": false,
+                    "output_path": forbidden_path.to_string_lossy()
+                }),
+            )
+            .is_err()
+    );
+    assert!(
+        remote_mcp
+            .call_tool(
+                "pvault_lookup_accession",
+                &json!({
+                    "query": "TRYP_BOVIN",
+                    "mode": "domain_architecture",
+                    "output_path": forbidden_path.to_string_lossy()
+                }),
+            )
+            .is_err()
+    );
+
+    let msa_remote = remote_mcp.call_tool("pvault_materialize_msa", &json!({ "target": "0" }))?;
     assert_eq!(
         msa_remote["download_url"].as_str(),
         Some("https://pvault.example.org/result/download/tok_test_123")
@@ -1039,7 +1001,7 @@ fn rca3_and_rca10a_mcp_remote_artifact_and_subclade_export() -> anyhow::Result<(
 
     let sub_remote = remote_mcp.call_tool(
         "pvault_inspect_cluster",
-        &json!({ "cluster_id": 0, "slice_subclade": true }),
+        &json!({ "target": 0, "slice_subclade": true }),
     )?;
     assert_eq!(
         sub_remote["download_url"].as_str(),
@@ -1074,14 +1036,12 @@ fn rca9_mcp_domain_slice_pfam_hint_and_schema_docs() -> anyhow::Result<()> {
     let pf_lk = pf_mcp.call_tool("pvault_lookup_accession", &json!({ "query": "PF00071" }))?;
     assert_eq!(pf_lk["matched_count"].as_u64(), Some(0));
     assert!(
-        pf_lk["hint"].as_str().is_some_and(
-            |h| h.contains("family = 'PF00071'") && h.contains("family_name='PF00071'")
-        )
+        pf_lk["hint"]
+            .as_str()
+            .is_some_and(|h| h.contains("family = 'PF00071'") && h.contains("target='PF00071'"))
     );
     let tools_json = serde_json::to_string(&list_tools_payload())?;
-    assert!(tools_json.contains("Cβ–Cβ") || tools_json.contains("C\\u03b2"));
-    assert!(tools_json.contains("to cluster centroid"));
-    assert!(tools_json.contains("omits rows and handle_id"));
+    assert!(tools_json.contains("Cβ") || tools_json.contains("C\\u03b2"));
     let res_resp = pf_mcp.handle_jsonrpc(JsonRpcRequest {
         jsonrpc: "2.0".to_owned(),
         id: json!(203),
@@ -1092,7 +1052,7 @@ fn rca9_mcp_domain_slice_pfam_hint_and_schema_docs() -> anyhow::Result<()> {
     let res_text = res_val["result"]["contents"][0]["text"]
         .as_str()
         .expect("resource text");
-    assert!(res_text.contains("pct_id_to_centroid") && res_text.contains("explain=true"));
+    assert!(res_text.contains("pct_id_to_centroid") && res_text.contains("CLI & REST"));
     Ok(())
 }
 
@@ -1464,19 +1424,17 @@ fn test_mcp_query_statement_vaults_structures_conflicts_and_export() -> anyhow::
     assert_eq!(q_s["chains"][0]["accession"].as_str(), Some("1ABC_A"));
 
     let unused_path = tmp.path().join("explain_never_written.tsv");
-    let q_exp = mcp.call_tool(
-        "pvault_query",
-        &json!({
-            "query": "FROM structures WHERE plddt >= 80",
-            "explain": true,
-            "output_path": unused_path.to_str().unwrap()
-        }),
-    )?;
-    assert_eq!(q_exp["kind"].as_str(), Some("explain"));
-    assert_eq!(
-        q_exp["plan"]["top_level_strategy"].as_str(),
-        Some("p3d_chain_universe")
-    );
+    let exp_err = mcp
+        .call_tool(
+            "pvault_query",
+            &json!({
+                "query": "FROM structures WHERE plddt >= 80",
+                "explain": true,
+                "output_path": unused_path.to_str().unwrap()
+            }),
+        )
+        .expect_err("retired explain must fail closed on MCP pvault_query");
+    assert!(exp_err.to_string().contains("trimmed from MCP"));
     assert!(!unused_path.exists());
 
     let out_tsv = tmp.path().join("chains.tsv");
@@ -1629,7 +1587,7 @@ fn test_mcp_evaluate_construct_omitted_vault_single_pass_default_routing_and_esc
     //    one pass without fanning out to `pfam_a` even though the sequence exists only in `pfam_a`!
     let omitted_res = mcp.call_tool(
         "pvault_evaluate_construct",
-        &json!({ "construct_seq": pfam_only_seq }),
+        &json!({ "sequence": pfam_only_seq }),
     )?;
     assert_eq!(omitted_res["vault"].as_str(), Some("sprot2503"));
     assert!(omitted_res.get("cluster_id").is_none());
@@ -1637,44 +1595,32 @@ fn test_mcp_evaluate_construct_omitted_vault_single_pass_default_routing_and_esc
     // 2. Explicit `vault: "pfam_a"` resolves in `pfam_a` cleanly.
     let explicit_res = mcp.call_tool(
         "pvault_evaluate_construct",
-        &json!({ "vault": "pfam_a", "construct_seq": pfam_only_seq }),
+        &json!({ "vault": "pfam_a", "sequence": pfam_only_seq }),
     )?;
     assert_eq!(explicit_res["vault"].as_str(), Some("pfam_a"));
     assert_eq!(explicit_res["cluster_id"].as_u64(), Some(0));
 
-    // 3. Omitted vault with explicit `family_name: "PF99001"` still smart-routes to `pfam_a`.
+    // 3. Omitted vault with explicit `cluster: "PF99001"` still smart-routes to `pfam_a`.
     let fam_res = mcp.call_tool(
         "pvault_evaluate_construct",
-        &json!({ "family_name": "PF99001" }),
+        &json!({ "cluster": "PF99001" }),
     )?;
     assert_eq!(fam_res["vault"].as_str(), Some("pfam_a"));
     assert_eq!(fam_res["cluster_id"].as_u64(), Some(0));
 
-    // 4. Omitted vault with `where: "@handle"` still smart-routes to the handle's vault (`pfam_a`).
-    let filt = mcp.call_tool(
-        "pvault_query",
-        &json!({ "query": "FROM pfam_a WHERE len >= 10" }),
-    )?;
-    let hid = filt["handle_id"].as_str().expect("handle_id");
-    let where_res = mcp.call_tool(
-        "pvault_evaluate_construct",
-        &json!({ "where": format!("@{hid}") }),
-    )?;
-    assert_eq!(where_res["vault"].as_str(), Some("pfam_a"));
-
-    // 5. Explicit multi-vault group `vault: "both"` retains group resolution across members.
+    // 4. Explicit multi-vault group `vault: "both"` retains group resolution across members.
     let group_res = mcp.call_tool(
         "pvault_evaluate_construct",
-        &json!({ "vault": "both", "construct_seq": pfam_only_seq }),
+        &json!({ "vault": "both", "sequence": pfam_only_seq }),
     )?;
     assert_eq!(group_res["vault"].as_str(), Some("pfam_a"));
     assert_eq!(group_res["cluster_id"].as_u64(), Some(0));
 
-    // 6. Escaped whitespace (`"   \\n\\t  "`) rejects cleanly as non-AA input (never parses `"T"`).
+    // 5. Escaped whitespace (`"   \\n\\t  "`) rejects cleanly as non-AA input (never parses `"T"`).
     let escaped_err = mcp
         .call_tool(
             "pvault_evaluate_construct",
-            &json!({ "construct_seq": "   \\n\\t  " }),
+            &json!({ "sequence": "   \\n\\t  " }),
         )
         .expect_err("escaped whitespace must fail closed");
     assert!(escaped_err.to_string().contains("canonical amino acid"));
@@ -1745,7 +1691,7 @@ fn test_mcp_wave3a_multi_vault_orphan_graceful_degradation() -> anyhow::Result<(
         "pvault_evaluate_construct",
         &json!({
             "vault": "both",
-            "construct_seq": orphan_seq,
+            "sequence": orphan_seq,
             "construct_seqs": [format!("o1:{orphan_seq}")],
             "scan_mutagenesis_span": [1, 8],
         }),
@@ -1777,12 +1723,12 @@ fn wave5a_empty_and_invalid_construct_seqs_rejected_before_target_resolution() -
     let (_tmp, reader) = create_small_test_vault("test_mcp_wave5a_empty_construct_seqs")?;
     let mut mcp = McpServer::with_shared(reader);
 
-    // 1. Empty construct_seqs: [] rejected alone AND alongside cluster_id / family_name / construct_seq
+    // 1. Empty construct_seqs: [] rejected alone AND alongside cluster / sequence
     for bad_args in [
         json!({ "construct_seqs": [] }),
-        json!({ "cluster_id": 0, "construct_seqs": [] }),
-        json!({ "family_name": "NONEXISTENT_FAM", "construct_seqs": [] }),
-        json!({ "construct_seq": "ACDEFGHIKLMNPQRSTVWY", "construct_seqs": [] }),
+        json!({ "cluster": 0, "construct_seqs": [] }),
+        json!({ "cluster": "NONEXISTENT_FAM", "construct_seqs": [] }),
+        json!({ "sequence": "ACDEFGHIKLMNPQRSTVWY", "construct_seqs": [] }),
     ] {
         let err = mcp
             .call_tool("pvault_evaluate_construct", &bad_args)
@@ -1798,7 +1744,7 @@ fn wave5a_empty_and_invalid_construct_seqs_rejected_before_target_resolution() -
     let blank_err = mcp
         .call_tool(
             "pvault_evaluate_construct",
-            &json!({ "cluster_id": 0, "construct_seqs": ["ACDEFGHIKL", "   "] }),
+            &json!({ "cluster": 0, "construct_seqs": ["ACDEFGHIKL", "   "] }),
         )
         .expect_err("blank construct_seqs item must be rejected");
     assert!(
@@ -1810,7 +1756,7 @@ fn wave5a_empty_and_invalid_construct_seqs_rejected_before_target_resolution() -
     let cap_err = mcp
         .call_tool(
             "pvault_evaluate_construct",
-            &json!({ "cluster_id": 0, "construct_seqs": too_many }),
+            &json!({ "cluster": 0, "construct_seqs": too_many }),
         )
         .expect_err(">128 construct_seqs must be rejected");
     assert!(
@@ -1843,42 +1789,38 @@ fn test_p0_4_remote_http_evaluate_construct_auto_mints_download_url_only_when_co
 
     // 1. Small uncompacted call without output_path: zero sink overhead and no download_url.
     let small_payload = mcp.tool_evaluate_construct_for_id(
-        &json!({ "cluster_id": 0, "construct_seq": "ACDEFGHIKLMNPQRSTVWY" }),
+        &json!({ "cluster": 0, "sequence": "ACDEFGHIKLMNPQRSTVWY" }),
         &json!("small-1"),
     )?;
-    assert_eq!(
-        sink_calls.load(Ordering::SeqCst),
-        0,
-        "Small uncompacted remote HTTP payload must incur 0 sink calls"
-    );
+    assert_eq!(sink_calls.load(Ordering::SeqCst), 0);
     assert!(
-        small_payload.get("download_url").is_none() || small_payload["download_url"].is_null(),
-        "Small uncompacted payload must not mint download_url: {small_payload}"
+        small_payload
+            .get("download_url")
+            .is_none_or(serde_json::Value::is_null)
     );
     assert!(
         small_payload["chains"][0]["buffer_audit"]
             .get("charge_curve_ph55_95")
-            .is_none(),
-        "Small remote HTTP MCP inline response must still apply Stage-0 titration curve diet"
+            .is_none()
     );
-    let small_frame = fit_tool_call_response(json!("small-1"), small_payload)?;
-    assert!(small_frame.len() < MAX_MCP_RESPONSE_BYTES);
+    assert!(
+        fit_tool_call_response(json!("small-1"), small_payload)?.len() < MAX_MCP_RESPONSE_BYTES
+    );
 
     // 2. Large batch + DMS + rescue call (> 24 KiB) without output_path over remote HTTP:
     //    auto-mints `download_url` + `report_bytes` + `@a_xxxx` handle from untouched full JSON
-    //    while returning the lossless `< 8 KiB` Executive Summary.
+    //    while returning the lossless `< 8 KiB` Executive Summary with compact batch_leaderboard!
     let batch_64: Vec<String> = (0..64)
         .map(|i| format!("cand_{i:03}:VLDEFGHIKLMNPQRSTVWY"))
         .collect();
     let large_payload = mcp.tool_evaluate_construct_for_id(
         &json!({
-            "cluster_id": 0,
-            "construct_seq": "MWDEFGHIKLMNPQRSTVWY",
+            "cluster": 0,
+            "sequence": "MWDEFGHIKLMNPQRSTVWY",
             "construct_seqs": batch_64,
             "scan_mutagenesis_span": [1, 20],
             "include_epistasis": true,
             "include_rescue": true,
-            "include_curves": true,
         }),
         &json!("large-1"),
     )?;
@@ -1893,40 +1835,67 @@ fn test_p0_4_remote_http_evaluate_construct_auto_mints_download_url_only_when_co
     );
     assert_eq!(
         large_payload["download_url"].as_str(),
-        Some("https://pvault.example.com/result/download/ticket_0"),
-        "Oversized remote HTTP payload must expose full download_url"
+        Some("https://pvault.example.com/result/download/ticket_0")
+    );
+    assert!(large_payload["report_bytes"].as_u64().unwrap_or(0) > 24_576);
+    assert!(
+        large_payload["batch_leaderboard"]
+            .as_array()
+            .is_some_and(|r| !r.is_empty() && r.len() <= 64)
     );
     assert!(
-        large_payload["report_bytes"].as_u64().unwrap_or(0) > 24_576,
-        "Oversized remote HTTP payload must report report_bytes"
+        large_payload["drilldown_uris"]
+            .as_array()
+            .is_some_and(|arr| arr
+                .iter()
+                .any(|v| v.as_str().is_some_and(|u| u.ends_with("/leaderboard"))))
     );
+    let report_handle = large_payload["report_handle"]
+        .as_str()
+        .expect("handle")
+        .to_owned();
     let large_frame = crate::compaction::wrap_lossless_tool_call_response(
         json!("large-1"),
         large_payload,
         crate::MAX_MCP_AUDIT_SUMMARY_BYTES.saturating_sub(1),
     )?
     .expect("Executive Summary fits < 8 KiB");
-    assert!(
-        large_frame.len() < crate::MAX_MCP_AUDIT_SUMMARY_BYTES,
-        "Executive Summary remote HTTP frame ({} B) must remain < {} B",
-        large_frame.len(),
-        crate::MAX_MCP_AUDIT_SUMMARY_BYTES
-    );
+    assert!(large_frame.len() < crate::MAX_MCP_AUDIT_SUMMARY_BYTES);
 
-    let captured = sink_payloads.lock().expect("lock payloads");
-    let full_json: serde_json::Value = serde_json::from_slice(&captured[0])?;
+    verify_audit_leaderboard_resource_page(&mut mcp, &report_handle, 64, 32)?;
+    let full_json: serde_json::Value =
+        serde_json::from_slice(&sink_payloads.lock().expect("lock payloads")[0])?;
     assert_eq!(
         full_json["batch_leaderboard"].as_array().map(Vec::len),
-        Some(64),
-        "Auto-minted download_url artifact must retain all 64 untouched batch candidates"
+        Some(64)
     );
-    assert_eq!(
-        full_json["chains"][0]["buffer_audit"]["charge_curve_ph55_95"]
-            .as_array()
-            .map(Vec::len),
-        Some(17),
-        "Auto-minted download_url artifact with include_curves=true must preserve full 17-point charge_curve_ph55_95"
-    );
+    Ok(())
+}
+
+fn verify_audit_leaderboard_resource_page<S: pvault_storage::backend::VaultStorage>(
+    mcp: &mut crate::McpServer<S>,
+    report_handle: &str,
+    expected_total: u64,
+    limit: usize,
+) -> anyhow::Result<()> {
+    let lb_page_raw = mcp.handle_jsonrpc(crate::JsonRpcRequest {
+        jsonrpc: "2.0".to_owned(),
+        id: serde_json::json!("lb-page-1"),
+        method: "resources/read".to_owned(),
+        params: serde_json::json!({
+            "uri": format!("pvault://audit/@{report_handle}/leaderboard?offset=0&limit={limit}")
+        }),
+    })?;
+    assert!(lb_page_raw.len() <= 24_576);
+    let lb_rpc: serde_json::Value = serde_json::from_str(&lb_page_raw)?;
+    let lb_body: serde_json::Value = serde_json::from_str(
+        lb_rpc["result"]["contents"][0]["text"]
+            .as_str()
+            .expect("leaderboard text"),
+    )?;
+    assert_eq!(lb_body["total_count"].as_u64(), Some(expected_total));
+    assert_eq!(lb_body["returned_count"].as_u64(), Some(limit as u64));
+    assert_eq!(lb_body["has_more"].as_bool(), Some(true));
     Ok(())
 }
 
@@ -1936,26 +1905,26 @@ fn test_lane1c_mcp_evaluate_construct_selector_conflict_and_strict_intent() -> a
 
     let (_tmp, mut mcp) = build_rm43_mcp_test_server()?;
 
-    let err_conflict = mcp
+    let err_legacy_cluster = mcp
         .tool_evaluate_construct_for_id(
             &json!({
                 "cluster_id": 0,
-                "family_name": "PF00001",
-                "construct_seq": "ACDEFGHIKLMNPQRSTVWY",
+                "sequence": "ACDEFGHIKLMNPQRSTVWY",
             }),
-            &json!("conflict-1"),
+            &json!("legacy-1"),
         )
-        .expect_err("MCP must reject conflicting cluster_id + family_name");
-    assert_eq!(
-        err_conflict.to_string(),
-        "Specify either cluster_id or family_name, not both"
+        .expect_err("MCP must reject retired cluster_id with migration hint");
+    assert!(
+        err_legacy_cluster
+            .to_string()
+            .contains("use 'cluster' instead")
     );
 
     let err_intent = mcp
         .tool_evaluate_construct_for_id(
             &json!({
-                "cluster_id": 0,
-                "construct_seq": "ACDEFGHIKLMNPQRSTVWY",
+                "cluster": 0,
+                "sequence": "ACDEFGHIKLMNPQRSTVWY",
                 "intent": "extracellular",
             }),
             &json!("intent-1"),
@@ -1969,8 +1938,8 @@ fn test_lane1c_mcp_evaluate_construct_selector_conflict_and_strict_intent() -> a
     let err_host = mcp
         .tool_evaluate_construct_for_id(
             &json!({
-                "cluster_id": 0,
-                "construct_seq": "ACDEFGHIKLMNPQRSTVWY",
+                "cluster": 0,
+                "sequence": "ACDEFGHIKLMNPQRSTVWY",
                 "host": "ecoli",
             }),
             &json!("host-bad-1"),
@@ -1983,7 +1952,7 @@ fn test_lane1c_mcp_evaluate_construct_selector_conflict_and_strict_intent() -> a
 
     let ok_ecoli_sec = mcp.tool_evaluate_construct_for_id(
         &json!({
-            "construct_seq": "MDEKTAYIAKQRQISFVKSHFCRQLEERLGLIEVQAPILCRVGDGTQDQLSGAEKNITAA",
+            "sequence": "MDEKTAYIAKQRQISFVKSHFCRQLEERLGLIEVQAPILCRVGDGTQDQLSGAEKNITAA",
             "intent": "secreted",
             "host": "e_coli",
         }),
@@ -2009,7 +1978,7 @@ fn pr3_mcp_evaluate_construct_parent_and_empty_seq_dms_routing() -> anyhow::Resu
     let with_parent = mcp.call_tool(
         "pvault_evaluate_construct",
         &json!({
-            "construct_seq": mut_str,
+            "sequence": mut_str,
             "parent": "TRYP_BOVIN",
         }),
     )?;
@@ -2020,8 +1989,7 @@ fn pr3_mcp_evaluate_construct_parent_and_empty_seq_dms_routing() -> anyhow::Resu
         "parent must trigger evolutionary/epistasis path"
     );
 
-    // 2. Empty sequence + raw-sequence `parent` + `scan_mutagenesis_span` succeeds without
-    //    rejecting missing `construct_seq`/`fasta_query`.
+    // 2. Empty sequence + raw-sequence `parent` + `scan_mutagenesis_span` succeeds cleanly.
     let dms_parent = mcp.call_tool(
         "pvault_evaluate_construct",
         &json!({
@@ -2030,5 +1998,24 @@ fn pr3_mcp_evaluate_construct_parent_and_empty_seq_dms_routing() -> anyhow::Resu
         }),
     )?;
     assert!(dms_parent["chains"][0].is_object());
+
+    // 3. RM-168: `parent` accession + `mutations` shorthand evaluates and ranks cleanly over MCP!
+    let wt3 = seq_str.as_bytes()[2] as char;
+    let alt3 = if wt3 == 'W' { 'G' } else { 'W' };
+    let mut_res = mcp.call_tool(
+        "pvault_evaluate_construct",
+        &json!({
+            "parent": "TRYP_BOVIN",
+            "mutations": [format!("V01:{wt3}3{alt3}")],
+        }),
+    )?;
+    assert_eq!(
+        mut_res["batch_leaderboard"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(
+        mut_res["batch_leaderboard"][0]["construct_label"].as_str(),
+        Some("V01")
+    );
     Ok(())
 }

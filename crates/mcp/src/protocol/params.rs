@@ -1,18 +1,177 @@
-//! Typed MCP Tool Parameter ADTs, Niche-Optimized Projection Masks, and Wire Validations.
+//! Typed Lean MCP Tool Parameter ADTs, Polymorphic Target Selectors, and Wire Validations
+//! (`pvault_mcp::protocol::params`, `RM-168`, `INV-MCP-LEAN-OPINIONATED-SURFACE-1`).
 
-use pvault_core::types::Residue;
+use pvault_core::types::{Residue, SeqId};
 use pvault_query::colabfold::{ColabFoldSearchMode, ParalogPairingStrategy};
 use pvault_query::reader::{
     AsrSubstitutionModel, ColumnConstraint, TreeAlgorithm, TreeLeafLimit, TreeNodeId,
 };
-use pvault_query::service::P3dStructuralSearchHitDto;
+use pvault_query::service::{Measure3dTarget, P3dStructuralSearchHitDto};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::path::Path;
+
+/// Closed 1-byte transport discriminator governing transport-scoped MCP `tools/list` schema
+/// projection (`INV-MCP-TRANSPORT-SCOPED-SCHEMA-2`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum McpTransportKind {
+    /// Local `stdio` transport (`pvault serve-mcp`): advertises `output_path` on the 6 export tools.
+    #[default]
+    LocalStdio = 1,
+    /// Remote Streamable HTTP transport (`POST /mcp`): omits `output_path` from `tools/list` and
+    /// rejects client-supplied `output_path` prior to tool dispatch.
+    RemoteHttp = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<McpTransportKind>>() == 1);
+
+/// Polymorphic target identifier accepting either an integer ID (`42`) or string (`"42"`, `"PF00069"`,
+/// `"P04637"`, `"@h_0001"`, or FASTA) across MCP tool surfaces (`INV-MCP-LEAN-OPINIONATED-SURFACE-1`).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(untagged)]
+pub enum McpTargetId {
+    NumericId(u32),
+    Text(String),
+}
+
+impl McpTargetId {
+    /// Resolves into `(Option<u32>, Option<&str>)` matching `(cluster_id, family_name)` selectors.
+    pub fn resolve_cluster_or_family(&self) -> anyhow::Result<(Option<u32>, Option<&str>)> {
+        match self {
+            Self::NumericId(id) => Ok((Some(*id), None)),
+            Self::Text(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    anyhow::bail!("Cluster/family target must not be empty");
+                }
+                if let Ok(id) = trimmed.parse::<u32>() {
+                    Ok((Some(id), None))
+                } else {
+                    Ok((None, Some(trimmed)))
+                }
+            }
+        }
+    }
+
+    /// Resolves into a [`Measure3dTarget`] (`BySeqId` for integers/digit-only strings, else `ByAccession`).
+    pub fn resolve_measure_3d_target(&self) -> anyhow::Result<Measure3dTarget> {
+        match self {
+            Self::NumericId(raw_id) => {
+                let seq_id =
+                    SeqId::new(*raw_id).ok_or_else(|| anyhow::anyhow!("Invalid seq_id"))?;
+                Ok(Measure3dTarget::BySeqId(seq_id))
+            }
+            Self::Text(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    anyhow::bail!(
+                        "accession must not be empty (provide an accession like 'P04637', PDB chain like '1A2B_A', or numeric seq_id)"
+                    );
+                }
+                if trimmed.bytes().all(|b| b.is_ascii_digit())
+                    && let Ok(raw_id) = trimmed.parse::<u32>()
+                {
+                    let seq_id =
+                        SeqId::new(raw_id).ok_or_else(|| anyhow::anyhow!("Invalid seq_id"))?;
+                    return Ok(Measure3dTarget::BySeqId(seq_id));
+                }
+                Ok(Measure3dTarget::ByAccession(trimmed.to_owned()))
+            }
+        }
+    }
+}
+
+/// Returns a concise actionable migration hint when a caller passes a retired/legacy MCP key
+/// rejected by `#[serde(deny_unknown_fields)]` (`INV-MCP-LEAN-OPINIONATED-SURFACE-1`).
+#[must_use]
+pub fn retired_mcp_field_hint(tool_name: &str, field: &str) -> Option<&'static str> {
+    match (tool_name, field) {
+        ("pvault_evaluate_construct", "construct_seq" | "fasta_query" | "fasta" | "query") => {
+            Some("use 'sequence' instead")
+        }
+        ("pvault_evaluate_construct", "cluster_id" | "family_name") => {
+            Some("use 'cluster' instead (accepts integer cluster_id or family name)")
+        }
+        ("pvault_evaluate_construct", "dna_input_mode") => {
+            Some("use 'translate_dna: true' for longest_orf translation (or CLI/REST for frame1)")
+        }
+        (
+            "pvault_evaluate_construct",
+            "where" | "detail" | "include_curves" | "max_active_cols" | "top_k"
+            | "pairing_strategy" | "avoid_enzymes",
+        ) => Some(
+            "trimmed from MCP (uses tuned defaults); use CLI 'pvault audit' or REST POST /api/v1/construct/audit for full flags",
+        ),
+        ("pvault_materialize_msa", "handle_id_or_cluster_id" | "fasta_query") => Some(
+            "use 'target' instead (accepts @h_xxxx handle, cluster_id, family, or FASTA/':' chains)",
+        ),
+        (
+            "pvault_materialize_msa",
+            "col_start" | "col_count" | "query_seq" | "header_format" | "subsampling" | "sdp_rules"
+            | "pairing_strategy",
+        ) => Some(
+            "trimmed from MCP (uses tuned defaults); use CLI 'pvault msa' or REST for full flags",
+        ),
+        ("pvault_inspect_cluster", "cluster_id" | "family_name") => {
+            Some("use 'target' instead (accepts integer cluster_id or family name)")
+        }
+        ("pvault_inspect_cluster", "algorithm" | "asr_model" | "max_leaves" | "top_k") => Some(
+            "trimmed from MCP (locks algorithm='nj', asr_model='lg', max_leaves=32); use CLI or REST /api/v1/cluster/{id}/{inspect,tree,asr} for custom values",
+        ),
+        ("pvault_measure_3d_geometry", "seq_id") => {
+            Some("pass numeric seq_id or accession string via 'accession'")
+        }
+        ("pvault_measure_3d_geometry", "export_pdb" | "output_pdb_path" | "state_idx") => Some(
+            "retired from MCP (locks state_idx=0); use CLI 'pvault measure-3d' or REST /api/v1/seq/{id}/export.pdb for PDB export",
+        ),
+        (
+            "pvault_search_homologs",
+            "comp_bias" | "two_pass" | "dedup_by_protein" | "min_pct_id_3di" | "max_e_value"
+            | "sort" | "sort_by" | "include",
+        ) => Some(
+            "trimmed from MCP (uses tuned defaults); use CLI 'pvault search' or REST POST /api/v1/search for full flags",
+        ),
+        ("pvault_search_homologs", "pattern_or_query_seq") => Some("use 'query' instead"),
+        ("pvault_search_homologs", "min_identity_pct" | "min_id") => {
+            Some("use 'min_pct_id' instead")
+        }
+        ("pvault_lookup_accession", "include") => Some(
+            "trimmed from MCP (always includes biophysics and motifs); use REST GET /api/v1/lookup for custom enrichment",
+        ),
+        ("pvault_query", "explain") => Some(
+            "trimmed from MCP; use CLI 'pvault query --explain' or REST POST /api/v1/query with explain=true",
+        ),
+        ("pvault_vault_overview", "include") => Some(
+            "trimmed from MCP (always returns counts, entity_kind, vaults, groups, and concise provenance)",
+        ),
+        _ => None,
+    }
+}
+
+/// Deserializes strict `#[serde(deny_unknown_fields)]` MCP tool parameters, enriching unknown-field
+/// errors with contextual migration hints (`INV-MCP-LEAN-OPINIONATED-SURFACE-1`).
+pub fn deserialize_mcp_params<T: DeserializeOwned>(
+    tool_name: &str,
+    args: &Value,
+) -> anyhow::Result<T> {
+    serde_json::from_value::<T>(args.clone()).map_err(|err| {
+        let msg = err.to_string();
+        if let Some(after_prefix) = msg.strip_prefix("unknown field `")
+            && let Some((unknown_key, _)) = after_prefix.split_once('`')
+            && let Some(hint) = retired_mcp_field_hint(tool_name, unknown_key)
+        {
+            return anyhow::anyhow!("{msg} (hint: {hint})");
+        }
+        anyhow::anyhow!("{msg}")
+    })
+}
 
 /// Niche-optimized optional field projection for `pvault_vault_overview`.
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum OverviewIncludeField {
     Sections = 1,
@@ -63,29 +222,28 @@ define_projection_mask! {
     }
 }
 
-/// Typed parameters for `pvault_vault_overview`.
+/// Typed parameters for `pvault_vault_overview` (1 parameter).
 #[derive(Clone, Debug, Default, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
 pub struct VaultOverviewParams {
     #[serde(default)]
+    #[cfg_attr(feature = "schema", schemars(description = "Vault or group."))]
     pub vault: Option<String>,
-    #[serde(default)]
-    #[cfg_attr(feature = "schema", schemars(description = "'sections','provenance'."))]
-    pub include: Vec<OverviewIncludeField>,
 }
 
 impl VaultOverviewParams {
+    /// Locked opinionated MCP projection: always include concise provenance, omit byte-level sections.
     #[inline]
     #[must_use]
     pub fn projection_mask(&self) -> OverviewProjectionMask {
-        OverviewProjectionMask::from_slice(&self.include)
+        OverviewProjectionMask::from_slice(&[OverviewIncludeField::Provenance])
     }
 }
 
 /// Niche-optimized optional field projection for `pvault_lookup_accession`.
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum LookupIncludeField {
     ClusterDelta = 1,
@@ -107,7 +265,6 @@ define_projection_mask! {
 /// Niche-optimized optional field projection for `pvault_search_homologs`.
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum SearchIncludeField {
     Sequence = 1,
@@ -185,7 +342,7 @@ impl McpExportSpec {
     }
 }
 
-/// Typed parameters for `pvault_query` (strictly 4 fields; rejects legacy `pvault_filter_metadata` keys).
+/// Typed parameters for `pvault_query` (2 HTTP params; +`output_path` on `stdio`).
 #[derive(Clone, Debug, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -193,26 +350,20 @@ pub struct QueryParams {
     #[cfg_attr(
         feature = "schema",
         schemars(
-            description = "FROM <vault|v1 UNION v2|structures> [WHERE] [GROUP BY cluster] [ORDER BY] [LIMIT] [OFFSET] [PRECISION QUANTIZED|EXACT] [SELECT]."
+            description = "FROM <vault|structures> [WHERE ...] [GROUP BY cluster] [ORDER BY ...] [LIMIT n] [OFFSET n] [SELECT ...]."
         )
     )]
     pub query: String,
     #[serde(default)]
     #[cfg_attr(
         feature = "schema",
-        schemars(description = "Plan only (omits rows and handle_id).")
-    )]
-    pub explain: bool,
-    #[serde(default)]
-    #[cfg_attr(
-        feature = "schema",
-        schemars(description = "Include histograms (default false).")
+        schemars(description = "Include length & taxonomy histograms.")
     )]
     pub histograms: bool,
     #[serde(default)]
     #[cfg_attr(
         feature = "schema",
-        schemars(description = "Export .tsv/.jsonl/.fasta (<=5000).")
+        schemars(description = "Export .tsv/.jsonl/.fasta (<=5000 rows).")
     )]
     pub output_path: Option<String>,
 }
@@ -240,9 +391,10 @@ pub enum McpLookupMode {
 
 const _: () = assert!(core::mem::size_of::<Option<McpLookupMode>>() == 1);
 
-/// Typed parameters for `pvault_lookup_accession`.
+/// Typed parameters for `pvault_lookup_accession` (4 HTTP params; +`output_path` on `stdio`).
 #[derive(Clone, Debug, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
 pub struct LookupAccessionParams {
     #[serde(default)]
     #[cfg_attr(
@@ -252,21 +404,15 @@ pub struct LookupAccessionParams {
     pub vault: Option<String>,
     #[cfg_attr(
         feature = "schema",
-        schemars(description = "Accession, stem, prefix, seq_id, or seq.")
+        schemars(description = "Accession, stem, prefix, seq_id, or sequence.")
     )]
     pub query: String,
     #[serde(default)]
     #[cfg_attr(feature = "schema", schemars(description = "Mode (default 'exact')."))]
     pub mode: McpLookupMode,
     #[serde(default = "default_lookup_limit")]
-    #[cfg_attr(feature = "schema", schemars(description = "Max (default 5)."))]
+    #[cfg_attr(feature = "schema", schemars(description = "Max rows (default 5)."))]
     pub limit: std::num::NonZeroU32,
-    #[serde(default)]
-    #[cfg_attr(
-        feature = "schema",
-        schemars(description = "'cluster_delta','biophysics','motifs'.")
-    )]
-    pub include: Vec<LookupIncludeField>,
     #[serde(default)]
     #[cfg_attr(
         feature = "schema",
@@ -276,10 +422,14 @@ pub struct LookupAccessionParams {
 }
 
 impl LookupAccessionParams {
+    /// Locked opinionated MCP projection: always include `O(1)` Section 6 biophysics and motifs.
     #[inline]
     #[must_use]
     pub fn projection_mask(&self) -> LookupProjectionMask {
-        LookupProjectionMask::from_slice(&self.include)
+        LookupProjectionMask::from_slice(&[
+            LookupIncludeField::Biophysics,
+            LookupIncludeField::Motifs,
+        ])
     }
 
     pub fn export_spec(&self) -> anyhow::Result<Option<McpExportSpec>> {
@@ -416,75 +566,46 @@ impl Structural3DiSortOrder {
     }
 }
 
-/// Typed parameters for `pvault_search_homologs`.
+/// Typed parameters for `pvault_search_homologs` (7 HTTP params; +`output_path` on `stdio`).
 #[derive(Clone, Debug, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
 pub struct SearchHomologsParams {
     #[serde(default)]
-    #[cfg_attr(
-        feature = "schema",
-        schemars(description = "Vault, group, 'all', or 'v1,v2'.")
-    )]
+    #[cfg_attr(feature = "schema", schemars(description = "Vault, group, or 'all'."))]
     pub vault: Option<String>,
-    #[serde(alias = "pattern_or_query_seq")]
     #[cfg_attr(
         feature = "schema",
-        schemars(description = "1D seq, 3Di acc/seq, or .pdb/.cif.")
+        schemars(description = "AA sequence, 3Di accession/seq, or .pdb/.cif.")
     )]
     pub query: String,
     #[serde(default)]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(description = "'homolog_align' or 'structural_3di'.")
+    )]
     pub mode: SearchMode,
     #[serde(rename = "where", default)]
     #[cfg_attr(
         feature = "schema",
-        schemars(
-            description = "Optional SQL-like metadata filter expression or prior @h_xxxx result handle to restrict candidate sequences."
-        )
+        schemars(description = "WHERE filter or @h_xxxx handle.")
     )]
     pub where_clause: Option<String>,
-    #[serde(default, alias = "min_identity_pct", alias = "min_id")]
-    #[cfg_attr(feature = "schema", schemars(description = "Min 1D %id."))]
-    pub min_pct_id: Option<u8>,
-    #[serde(default, alias = "min_3di_id")]
-    #[cfg_attr(feature = "schema", schemars(description = "Min 3Di %id."))]
-    pub min_pct_id_3di: Option<u8>,
     #[serde(default)]
-    #[cfg_attr(feature = "schema", schemars(description = "Min %cov."))]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(description = "Min 1D % identity (default 20/0).")
+    )]
+    pub min_pct_id: Option<u8>,
+    #[serde(default)]
+    #[cfg_attr(feature = "schema", schemars(description = "Min % coverage."))]
     pub min_cov: u8,
     #[serde(default)]
-    #[cfg_attr(feature = "schema", schemars(description = "Max E-value."))]
-    pub max_e_value: Option<f64>,
-    #[serde(default)]
-    #[cfg_attr(feature = "schema", schemars(description = "Dedup chains (3Di)."))]
-    pub dedup_by_protein: bool,
-    #[serde(default)]
-    #[cfg_attr(feature = "schema", schemars(schema_with = "schema_comp_bias"))]
-    pub comp_bias: Option<String>,
-    #[serde(default)]
     #[cfg_attr(
         feature = "schema",
-        schemars(
-            description = "Enable two-pass adaptive alignment rescoring after fast Syncmer hit ranking (default true)."
-        )
+        schemars(description = "Max hits (1..=32, default 10).")
     )]
-    pub two_pass: Option<bool>,
-    #[serde(default)]
-    #[cfg_attr(feature = "schema", schemars(description = "Max (1..=32)."))]
     pub limit: Option<std::num::NonZeroU32>,
-    #[serde(default, alias = "sort_by")]
-    #[cfg_attr(
-        feature = "schema",
-        schemars(
-            description = "1D: score|pct_id|cov|members_desc; 3Di: structural_score|tm_score|lddt|bit_score_desc|evalue_asc"
-        )
-    )]
-    pub sort: Option<String>,
-    #[serde(default)]
-    #[cfg_attr(
-        feature = "schema",
-        schemars(description = "'sequence','description'.")
-    )]
-    pub include: Vec<SearchIncludeField>,
     #[serde(default)]
     #[cfg_attr(
         feature = "schema",
@@ -494,10 +615,11 @@ pub struct SearchHomologsParams {
 }
 
 impl SearchHomologsParams {
+    /// Locked opinionated MCP projection: include protein descriptions (`O(1)` hot read), omit full sequences.
     #[inline]
     #[must_use]
     pub fn projection_mask(&self) -> SearchProjectionMask {
-        SearchProjectionMask::from_slice(&self.include)
+        SearchProjectionMask::from_slice(&[SearchIncludeField::Description])
     }
 
     pub fn export_spec(&self) -> anyhow::Result<Option<McpExportSpec>> {
@@ -515,47 +637,41 @@ pub struct PhylogenySliceSpec {
     pub max_leaves: TreeLeafLimit,
 }
 
-/// Typed parameters for `pvault_inspect_cluster` (including optional phylogenetic subclade slicing).
+/// Typed parameters for `pvault_inspect_cluster` (6 HTTP params; +`output_path` on `stdio`).
 #[derive(Clone, Debug, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
 pub struct InspectClusterParams {
     #[serde(default)]
+    #[cfg_attr(feature = "schema", schemars(description = "Vault name."))]
     pub vault: Option<String>,
     #[serde(default)]
-    pub cluster_id: Option<u32>,
-    #[serde(default)]
-    pub family_name: Option<String>,
+    #[cfg_attr(
+        feature = "schema",
+        schemars(description = "Cluster ID or family name.")
+    )]
+    pub target: Option<McpTargetId>,
     #[serde(rename = "where", default)]
     #[cfg_attr(
         feature = "schema",
-        schemars(
-            description = "Optional SQL-like metadata filter expression or prior @h_xxxx result handle to restrict cluster members."
-        )
+        schemars(description = "WHERE filter or @h_xxxx handle.")
     )]
     pub where_clause: Option<String>,
     #[serde(default)]
-    #[cfg_attr(feature = "schema", schemars(description = "Tree+ASR+handle."))]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(description = "Slice NJ+LG subclade @h_xxxx.")
+    )]
     pub slice_subclade: bool,
     #[serde(default)]
-    #[cfg_attr(feature = "schema", schemars(description = "Tree node_id."))]
+    #[cfg_attr(feature = "schema", schemars(description = "Tree node_id to slice."))]
     pub node_id: Option<u16>,
-    #[serde(default)]
-    #[cfg_attr(feature = "schema", schemars(schema_with = "schema_tree_algorithm"))]
-    pub algorithm: Option<String>,
-    #[serde(default)]
-    #[cfg_attr(feature = "schema", schemars(schema_with = "schema_asr_model"))]
-    pub asr_model: Option<String>,
     #[serde(default)]
     #[cfg_attr(
         feature = "schema",
-        schemars(
-            description = "Specificity-determining position constraints (1-based centroid col=AA, comma-separated, e.g. '42=C,88=H')."
-        )
+        schemars(description = "SDP rules e.g. '42=C,88=H'.")
     )]
     pub sdp_rules: Option<String>,
-    #[serde(default)]
-    #[cfg_attr(feature = "schema", schemars(description = "Max leaves (64)."))]
-    pub max_leaves: Option<u16>,
     #[serde(default)]
     #[cfg_attr(
         feature = "schema",
@@ -565,21 +681,26 @@ pub struct InspectClusterParams {
 }
 
 impl InspectClusterParams {
-    /// Resolves optional phylogeny/subclade parameters into a strongly-typed [`PhylogenySliceSpec`].
+    /// Resolves `target` into `(Option<u32>, Option<&str>)`.
+    pub fn resolve_target(&self) -> anyhow::Result<(Option<u32>, Option<&str>)> {
+        match self.target {
+            Some(ref t) => t.resolve_cluster_or_family(),
+            None => Ok((None, None)),
+        }
+    }
+
+    /// Resolves optional phylogeny/subclade parameters into a strongly-typed [`PhylogenySliceSpec`]
+    /// with locked opinionated MCP defaults (`algorithm=nj`, `asr_model=lg`, `max_leaves=32`).
     pub fn resolve_phylogeny_spec(&self) -> anyhow::Result<Option<PhylogenySliceSpec>> {
         let has_tree_param = self.slice_subclade
             || self.node_id.is_some()
-            || self.algorithm.is_some()
-            || self.asr_model.is_some()
             || self
                 .sdp_rules
                 .as_deref()
-                .is_some_and(|s| !s.trim().is_empty())
-            || self.max_leaves.is_some();
+                .is_some_and(|s| !s.trim().is_empty());
         if !has_tree_param {
             return Ok(None);
         }
-        let asr_model = AsrSubstitutionModel::try_parse_opt(self.asr_model.as_deref())?;
         let sdp_constraints = match self
             .sdp_rules
             .as_deref()
@@ -589,8 +710,6 @@ impl InspectClusterParams {
             Some(rules_str) => ColumnConstraint::parse_rule_list(rules_str)?,
             None => Vec::new(),
         };
-        let algorithm = TreeAlgorithm::parse(self.algorithm.as_deref());
-        let max_leaves = TreeLeafLimit::new_clamped(self.max_leaves.unwrap_or(64));
         let node_id = match self.node_id {
             Some(raw) => Some(
                 TreeNodeId::new(raw)
@@ -600,84 +719,49 @@ impl InspectClusterParams {
         };
         Ok(Some(PhylogenySliceSpec {
             node_id,
-            algorithm,
-            asr_model,
+            algorithm: TreeAlgorithm::NeighborJoining,
+            asr_model: AsrSubstitutionModel::default(),
             sdp_constraints,
-            max_leaves,
+            max_leaves: TreeLeafLimit::new_clamped(32),
         }))
     }
 }
 
-/// Typed parameters for `pvault_evaluate_construct`.
+/// Typed parameters for `pvault_evaluate_construct` (13 HTTP params; +`output_path` on `stdio`).
 #[derive(Clone, Debug, Default, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
 pub struct EvaluateConstructParams {
     #[serde(default)]
+    #[cfg_attr(feature = "schema", schemars(description = "Vault name."))]
     pub vault: Option<String>,
-    #[serde(default)]
-    pub cluster_id: Option<u32>,
-    #[serde(default)]
-    pub family_name: Option<String>,
     #[serde(default)]
     #[cfg_attr(
         feature = "schema",
-        schemars(
-            description = "Optional wild-type parent (vault/.p3d accession, FASTA, or raw AA sequence; auto-enables include_epistasis unless false)."
-        )
+        schemars(description = "Cluster ID or family name.")
+    )]
+    pub cluster: Option<McpTargetId>,
+    #[serde(default)]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(description = "WT parent (accession, FASTA, or AA; template for mutations).")
     )]
     pub parent: Option<String>,
     #[serde(default)]
     #[cfg_attr(
         feature = "schema",
-        schemars(
-            description = "Single-chain raw amino acid sequence or inline FASTA to audit; omit if supplying fasta_query."
-        )
+        schemars(description = "Single-chain AA, multi-chain FASTA, or ':' chains.")
     )]
-    pub construct_seq: Option<String>,
-    #[serde(default, alias = "fasta", alias = "query")]
-    #[cfg_attr(
-        feature = "schema",
-        schemars(
-            description = "Single- or multi-chain FASTA (or ':'-delimited raw chains) for monomer/multimer audit; mutually exclusive with construct_seq."
-        )
-    )]
-    pub fasta_query: Option<String>,
+    pub sequence: Option<String>,
     #[serde(default)]
-    #[cfg_attr(feature = "schema", schemars(schema_with = "schema_pairing_strategy"))]
-    pub pairing_strategy: Option<String>,
+    #[cfg_attr(feature = "schema", schemars(schema_with = "schema_mutations"))]
+    pub mutations: Option<Vec<String>>,
     #[serde(default)]
     #[cfg_attr(feature = "schema", schemars(schema_with = "schema_construct_seqs"))]
     pub construct_seqs: Option<Vec<String>>,
     #[serde(default)]
-    #[cfg_attr(
-        feature = "schema",
-        schemars(
-            description = "1-based inclusive window {start,end} or [start,end] (<=64 cols) for in-silico saturation mutagenesis."
-        )
-    )]
+    #[cfg_attr(feature = "schema", schemars(schema_with = "schema_mutagenesis_span"))]
     pub scan_mutagenesis_span: Option<pvault_core::types::MutagenesisSpanInput>,
-    #[serde(default)]
-    #[cfg_attr(feature = "schema", schemars(description = "Report JSON path."))]
-    pub output_path: Option<String>,
-    #[serde(rename = "where", default)]
-    #[cfg_attr(
-        feature = "schema",
-        schemars(
-            description = "Optional SQL-like metadata filter expression or prior @h_xxxx result handle to scope homolog/cluster selection."
-        )
-    )]
-    pub where_clause: Option<String>,
-    #[serde(default)]
-    #[cfg_attr(
-        feature = "schema",
-        schemars(
-            description = "Opt-in MI_APC co-evolutionary couplings and 3D/MSA fitness scoring (default false for sequence audits; true for cluster-only lookups)."
-        )
-    )]
-    pub include_epistasis: Option<bool>,
-    #[serde(default)]
-    #[cfg_attr(feature = "schema", schemars(description = "PROSS/SERp rescue."))]
-    pub include_rescue: bool,
     #[serde(default)]
     #[cfg_attr(
         feature = "schema",
@@ -690,151 +774,106 @@ pub struct EvaluateConstructParams {
     #[serde(default)]
     #[cfg_attr(
         feature = "schema",
-        schemars(
-            description = "1D APC-MI active-col cap (2..=64, def 48); deep-MSA Potts expands up to 256 across apc_background_corrected & contact3d_gated (contact3d_gated filters pairs <=12A)."
-        )
+        schemars(description = "Compute MI_APC/Potts & ΔE.")
     )]
-    pub max_active_cols: Option<usize>,
-    #[serde(default)]
-    #[cfg_attr(feature = "schema", schemars(description = "Top-k (1..=64)."))]
-    pub top_k: Option<usize>,
-    #[serde(default)]
-    #[cfg_attr(feature = "schema", schemars(schema_with = "schema_audit_detail"))]
-    pub detail: Option<pvault_audit::AuditDetailLevel>,
+    pub include_epistasis: Option<bool>,
     #[serde(default)]
     #[cfg_attr(
         feature = "schema",
-        schemars(
-            description = "Include 17-point pH 5.5-9.5 titration curves (default false unless detail='full')."
-        )
+        schemars(description = "Synthesize rescue variants.")
     )]
-    pub include_curves: Option<bool>,
-    #[serde(default)]
-    #[cfg_attr(feature = "schema", schemars(schema_with = "schema_dna_input_mode"))]
-    pub dna_input_mode: Option<String>,
+    pub include_rescue: bool,
     #[serde(default)]
     #[cfg_attr(
         feature = "schema",
-        schemars(description = "Emit codon-optimized DNA, QC & primers.")
+        schemars(description = "Emit codon-optimized DNA & QC.")
     )]
     pub emit_dna: bool,
     #[serde(default)]
     #[cfg_attr(
         feature = "schema",
-        schemars(description = "Restriction enzymes or 4-12bp motifs to avoid.")
+        schemars(description = "Translate coding DNA via longest ORF.")
     )]
-    pub avoid_enzymes: Option<Vec<String>>,
+    pub translate_dna: bool,
+    #[serde(default)]
+    #[cfg_attr(feature = "schema", schemars(description = "Export JSON report path."))]
+    pub output_path: Option<String>,
 }
 
 impl EvaluateConstructParams {
-    /// Strictly resolves the requested compartment expression intent (defaulting to
-    /// [`pvault_core::biophysics::ConstructCompartmentIntent::Cytosolic`] when omitted/blank,
-    /// and rejecting unknown strings or legacy aliases).
+    /// Resolves `cluster` into `(Option<u32>, Option<&str>)`.
+    pub fn resolve_cluster(&self) -> anyhow::Result<(Option<u32>, Option<&str>)> {
+        match self.cluster {
+            Some(ref c) => c.resolve_cluster_or_family(),
+            None => Ok((None, None)),
+        }
+    }
+
+    /// Strictly resolves the requested compartment expression intent (defaulting to `Cytosolic`).
     pub fn resolve_intent(
         &self,
     ) -> anyhow::Result<pvault_core::biophysics::ConstructCompartmentIntent> {
         pvault_query::service::catalog::parse_strict_compartment_intent(self.intent.as_deref())
     }
 
-    /// Strictly resolves the requested expression host (defaulting to
-    /// [`pvault_core::biophysics::ExpressionHost::Auto`] when omitted/blank, and rejecting
-    /// unknown strings or aliases).
+    /// Strictly resolves the requested expression host (defaulting to `Auto`).
     pub fn resolve_host(&self) -> anyhow::Result<pvault_core::biophysics::ExpressionHost> {
         pvault_core::biophysics::ExpressionHost::parse_strict(self.host.as_deref())
             .map_err(|e| anyhow::anyhow!("{e}"))
     }
 
-    /// Strictly resolves the requested coding-DNA input mode (`off`, `longest_orf`, or `frame1`).
-    pub fn resolve_dna_input_mode(&self) -> anyhow::Result<pvault_core::dna::DnaInputMode> {
-        pvault_core::dna::DnaInputMode::parse_strict(self.dna_input_mode.as_deref())
-            .map_err(|e| anyhow::anyhow!("{e}"))
+    /// Maps `translate_dna` bool onto [`pvault_core::dna::DnaInputMode`].
+    #[inline]
+    #[must_use]
+    pub const fn resolve_dna_input_mode(&self) -> pvault_core::dna::DnaInputMode {
+        if self.translate_dna {
+            pvault_core::dna::DnaInputMode::LongestOrf
+        } else {
+            pvault_core::dna::DnaInputMode::Off
+        }
     }
 
-    /// Validates and returns the effective `fasta_or_seq` input (`""` when omitted), respecting
+    /// Validates and returns the effective `sequence` input (`""` when omitted), respecting
     /// `dna_input_mode` and `transl_table` in the pre-residue stage (`INV-DNA-PRE-RESIDUE-STAGE-3`).
-    pub fn resolve_fasta_or_seq_with_dna(
+    pub fn resolve_sequence_with_dna(
         &self,
         dna_mode: pvault_core::dna::DnaInputMode,
         transl_table: pvault_core::dna::DnaTranslTable,
     ) -> anyhow::Result<&str> {
-        let cs = self
-            .construct_seq
+        let Some(raw) = self
+            .sequence
             .as_deref()
             .map(pvault_core::epistasis::trim_bom_and_whitespace)
-            .filter(|s| !s.is_empty());
-        let fq = self
-            .fasta_query
-            .as_deref()
-            .map(pvault_core::epistasis::trim_bom_and_whitespace)
-            .filter(|s| !s.is_empty());
-        let raw = match (cs, fq) {
-            (Some(a), Some(b)) if a != b => {
-                anyhow::bail!("Specify either construct_seq or fasta_query, not both")
-            }
-            (Some(a), _) => a,
-            (None, Some(b)) => b,
-            (None, None) => return Ok(""),
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok("");
         };
         let parsed =
             pvault_audit::parse_audit_chains_tolerant_with_dna(raw, dna_mode, transl_table);
         if parsed.chains.is_empty() {
             anyhow::bail!(
-                "construct_seq / fasta_query must contain at least one canonical amino acid or valid coding DNA ORF"
+                "sequence must contain at least one canonical amino acid or valid coding DNA ORF"
             );
         }
         Ok(raw)
     }
 
-    /// Resolves the multi-chain paralog pairing strategy (defaulting to greedy best-identity).
-    #[must_use]
-    pub fn resolve_pairing_strategy(&self) -> ParalogPairingStrategy {
-        ParalogPairingStrategy::from_wire_strategy(self.pairing_strategy.as_deref(), 20)
-    }
-
-    /// Validates and returns the effective `fasta_or_seq` input (`""` when omitted), rejecting
-    /// conflicting `construct_seq` vs. `fasta_query` or explicit non-amino-acid strings.
-    pub fn resolve_fasta_or_seq(&self) -> anyhow::Result<&str> {
-        let cs = self
-            .construct_seq
-            .as_deref()
-            .map(pvault_core::epistasis::trim_bom_and_whitespace)
-            .filter(|s| !s.is_empty());
-        let fq = self
-            .fasta_query
-            .as_deref()
-            .map(pvault_core::epistasis::trim_bom_and_whitespace)
-            .filter(|s| !s.is_empty());
-        let raw = match (cs, fq) {
-            (Some(a), Some(b)) if a != b => {
-                anyhow::bail!("Specify either construct_seq or fasta_query, not both")
-            }
-            (Some(a), _) => a,
-            (None, Some(b)) => b,
-            (None, None) => return Ok(""),
-        };
-        let parsed = pvault_audit::parse_audit_chains_tolerant(raw);
-        if parsed.chains.is_empty() {
-            anyhow::bail!(
-                "construct_seq / fasta_query must contain at least one canonical amino acid"
-            );
-        }
-        Ok(raw)
-    }
-
-    /// Validates `construct_seqs` immediately before target resolution (`INV-W5A-MCP-INPUT-2`),
-    /// rejecting explicit empty arrays (`[]`), oversized batches (`> 128`), or blank entries.
+    /// Validates `construct_seqs` (`1..=128` non-empty entries, mutually exclusive with `mutations`).
     pub fn validate_construct_seqs(&self) -> anyhow::Result<Option<&[String]>> {
-        const MAX_BATCH_CONSTRUCT_SEQS: usize = 128;
+        const MAX_BATCH: usize = pvault_core::epistasis::MAX_CONSTRUCT_BATCH_SIZE;
         let Some(seqs) = self.construct_seqs.as_deref() else {
             return Ok(None);
         };
+        if self.mutations.is_some() {
+            anyhow::bail!("Specify either mutations or construct_seqs, not both");
+        }
         anyhow::ensure!(
             !seqs.is_empty(),
             "construct_seqs must contain at least 1 sequence (got 0)"
         );
         anyhow::ensure!(
-            seqs.len() <= MAX_BATCH_CONSTRUCT_SEQS,
-            "construct_seqs must contain 1..={MAX_BATCH_CONSTRUCT_SEQS} sequences (got {})",
+            seqs.len() <= MAX_BATCH,
+            "construct_seqs must contain 1..={MAX_BATCH} sequences (got {})",
             seqs.len()
         );
         for (idx, item) in seqs.iter().enumerate() {
@@ -846,50 +885,45 @@ impl EvaluateConstructParams {
         Ok(Some(seqs))
     }
 
-    /// Validates `max_active_cols` (`2..=64`, default `48`).
-    pub fn resolve_max_active_cols(&self) -> anyhow::Result<usize> {
-        match self.max_active_cols {
-            Some(cols) => {
-                anyhow::ensure!(
-                    (2..=64).contains(&cols),
-                    "max_active_cols must be in 2..=64 (got {cols})"
-                );
-                Ok(cols)
-            }
-            None => Ok(pvault_audit::ConstructAuditDefaults::MAX_ACTIVE_COLS),
+    /// Validates `mutations` (`1..=128` non-empty entries, mutually exclusive with `construct_seqs`).
+    pub fn validate_mutations(&self) -> anyhow::Result<Option<&[String]>> {
+        const MAX_BATCH: usize = pvault_core::epistasis::MAX_CONSTRUCT_BATCH_SIZE;
+        let Some(muts) = self.mutations.as_deref() else {
+            return Ok(None);
+        };
+        if self.construct_seqs.is_some() {
+            anyhow::bail!("Specify either mutations or construct_seqs, not both");
         }
+        anyhow::ensure!(
+            !muts.is_empty(),
+            "mutations must contain at least 1 variant spec (got 0)"
+        );
+        anyhow::ensure!(
+            muts.len() <= MAX_BATCH,
+            "mutations must contain 1..={MAX_BATCH} variant specs (got {})",
+            muts.len()
+        );
+        for (idx, item) in muts.iter().enumerate() {
+            anyhow::ensure!(
+                !pvault_core::epistasis::trim_bom_and_whitespace(item).is_empty(),
+                "mutations[{idx}] must not be empty"
+            );
+        }
+        Ok(Some(muts))
     }
 
-    /// Validates `top_k` (`1..=64`, default `8`).
-    pub fn resolve_top_k(&self) -> anyhow::Result<usize> {
-        match self.top_k {
-            Some(k) => {
-                anyhow::ensure!((1..=64).contains(&k), "top_k must be in 1..=64 (got {k})");
-                Ok(k)
-            }
-            None => Ok(pvault_audit::ConstructAuditDefaults::MCP_TOP_K),
-        }
-    }
-
-    /// Determines whether `ConstructAuditReportDto::epistasis` (`ColumnEpistasisReport`) should be populated
-    /// using the canonical Stage 0 [`pvault_audit::ConstructAuditDefaults`] SSOT (`INV-PR2-DEFAULTS-SSOT-1`).
+    /// Determines whether `ConstructAuditReportDto::epistasis` should be populated using the
+    /// canonical Stage 0 [`pvault_audit::ConstructAuditDefaults`] SSOT (`INV-PR2-DEFAULTS-SSOT-1`).
     #[must_use]
     pub fn resolve_include_epistasis(&self, fasta_or_seq: &str) -> bool {
         let has_batch_or_dms = self.construct_seqs.as_ref().is_some_and(|v| !v.is_empty())
+            || self.mutations.as_ref().is_some_and(|v| !v.is_empty())
             || self.scan_mutagenesis_span.is_some();
-        let has_cluster_or_where = self.cluster_id.is_some()
-            || self
-                .family_name
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty())
-            || self
-                .where_clause
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty());
+        let has_cluster = self.cluster.is_some();
         let target = pvault_audit::AuditTargetKind::classify(
             !pvault_core::epistasis::trim_bom_and_whitespace(fasta_or_seq).is_empty(),
             has_batch_or_dms,
-            has_cluster_or_where,
+            has_cluster,
         );
         let has_explicit_parent = self
             .parent
@@ -899,74 +933,51 @@ impl EvaluateConstructParams {
             pvault_audit::EpistasisResolutionInput {
                 explicit_include_epistasis: self.include_epistasis,
                 target,
-                has_explicit_max_active_cols: self.max_active_cols.is_some(),
+                has_explicit_max_active_cols: false,
                 has_explicit_parent,
             },
         )
     }
 }
 
-/// Typed parameters for `pvault_measure_3d_geometry` (single-structure target required).
+/// Typed parameters for `pvault_measure_3d_geometry` (4 parameters across both transports).
 #[derive(Clone, Debug, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
 pub struct Measure3dGeometryParams {
     #[serde(default)]
+    #[cfg_attr(feature = "schema", schemars(description = "Vault name."))]
     pub vault: Option<String>,
+    #[cfg_attr(feature = "schema", schemars(description = "Accession or seq_id."))]
+    pub accession: McpTargetId,
     #[serde(default)]
-    #[cfg_attr(feature = "schema", schemars(description = "seq_id (or accession)."))]
-    pub seq_id: Option<u32>,
-    #[serde(default)]
-    #[cfg_attr(feature = "schema", schemars(description = "Accession (or seq_id)."))]
-    pub accession: Option<String>,
-    #[serde(default)]
-    #[cfg_attr(feature = "schema", schemars(description = "<=16 [r1,r2] pairs."))]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(description = "<=16 1-based [r1,r2] pairs.")
+    )]
     pub residue_pairs: Vec<[usize; 2]>,
     #[serde(default)]
     #[cfg_attr(
         feature = "schema",
-        schemars(
-            description = "3D catalytic triad/site pattern in Cβ–Cβ Å (append ':ca' for Cα–Cα, e.g. 'H-D-S:4.5,6.0')."
-        )
+        schemars(description = "3D triad pattern in Cβ Å (':ca' for Cα), e.g. 'H-D-S:4.5,6.0'.")
     )]
     pub constellation: Option<String>,
-    #[serde(default)]
-    pub export_pdb: bool,
-    #[serde(default)]
-    #[cfg_attr(feature = "schema", schemars(description = "PDB path."))]
-    pub output_pdb_path: Option<String>,
-    #[serde(default)]
-    #[cfg_attr(feature = "schema", schemars(description = "0-based state."))]
-    pub state_idx: u16,
 }
 
 impl Measure3dGeometryParams {
-    /// Resolves `(seq_id, accession)` into a strongly-typed [`pvault_query::service::Measure3dTarget`].
-    pub fn resolve_target(&self) -> anyhow::Result<pvault_query::service::Measure3dTarget> {
-        use pvault_core::types::SeqId;
-        use pvault_query::service::Measure3dTarget;
-        if let Some(raw_id) = self.seq_id {
-            let seq_id = SeqId::new(raw_id).ok_or_else(|| anyhow::anyhow!("Invalid seq_id"))?;
-            Ok(Measure3dTarget::BySeqId(seq_id))
-        } else if let Some(ref acc) = self.accession
-            && !acc.trim().is_empty()
-        {
-            Ok(Measure3dTarget::ByAccession(acc.trim().to_owned()))
-        } else {
-            anyhow::bail!(
-                "Either seq_id or accession must be provided (for vault-wide 3D constellation screening, use pvault_query with WHERE triad = '...')"
-            )
-        }
+    /// Resolves `accession` into a strongly-typed [`Measure3dTarget`].
+    pub fn resolve_target(&self) -> anyhow::Result<Measure3dTarget> {
+        self.accession.resolve_measure_3d_target()
     }
 }
 
 /// Header format mode for `pvault_materialize_msa` (`Option<McpHeaderFormat>` is 1 byte).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum McpHeaderFormat {
-    #[default]
     SeqId = 1,
+    #[default]
     Accession = 2,
 }
 
@@ -990,140 +1001,95 @@ pub enum MsaSynthesisRequest {
     },
 }
 
-/// Typed parameters for `pvault_materialize_msa` (monomer `.a3m` and `ColabFold` multimer `.tar.gz`).
+/// Typed parameters for `pvault_materialize_msa` (5 HTTP params; +`output_path` on `stdio`).
 #[derive(Clone, Debug, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
 pub struct MaterializeMsaParams {
     #[serde(default)]
     #[cfg_attr(feature = "schema", schemars(description = "Vault/group."))]
     pub vault: Option<String>,
-    #[serde(default)]
     #[cfg_attr(
         feature = "schema",
-        schemars(description = "Handle, cluster_id, or family.")
+        schemars(description = "@h_xxxx, cluster/family (.a3m), or FASTA/':' (ColabFold).")
     )]
-    pub handle_id_or_cluster_id: Option<String>,
-    #[serde(default)]
-    #[cfg_attr(
-        feature = "schema",
-        schemars(
-            description = "Multi-chain FASTA or ':'-separated sequences for ColabFold multimer MSA bundle synthesis."
-        )
-    )]
-    pub fasta_query: Option<String>,
-    #[serde(default)]
-    #[cfg_attr(feature = "schema", schemars(description = "Path (.a3m/.tar.gz)."))]
-    pub output_path: Option<String>,
-    #[serde(default)]
-    #[cfg_attr(feature = "schema", schemars(description = "Max seqs."))]
-    pub max_sequences: Option<usize>,
-    #[serde(rename = "where", default)]
-    #[cfg_attr(
-        feature = "schema",
-        schemars(
-            description = "Optional SQL-like metadata filter expression or prior @h_xxxx result handle (pct_id/cov to cluster centroid)."
-        )
-    )]
-    pub where_clause: Option<String>,
-    #[serde(default)]
-    #[cfg_attr(feature = "schema", schemars(description = "0-based col."))]
-    pub col_start: Option<u16>,
-    #[serde(default)]
-    #[cfg_attr(
-        feature = "schema",
-        schemars(description = "Number of aligned columns to slice from col_start.")
-    )]
-    pub col_count: Option<u16>,
-    #[serde(default)]
-    #[cfg_attr(feature = "schema", schemars(description = "Projected query."))]
-    pub query_seq: Option<String>,
-    #[serde(default)]
-    pub header_format: McpHeaderFormat,
-    #[serde(default)]
-    #[cfg_attr(
-        feature = "schema",
-        schemars(description = "'top_identity'|'hhfilter'|'afcluster'.")
-    )]
-    pub subsampling: Option<String>,
-    #[serde(default)]
-    #[cfg_attr(
-        feature = "schema",
-        schemars(
-            description = "Specificity-determining position constraints (1-based centroid col=AA, comma-separated, e.g. '42=C,88=H')."
-        )
-    )]
-    pub sdp_rules: Option<String>,
+    pub target: McpTargetId,
     #[serde(default)]
     #[cfg_attr(feature = "schema", schemars(schema_with = "schema_msa_mode"))]
     pub mode: Option<String>,
     #[serde(default)]
-    #[cfg_attr(feature = "schema", schemars(schema_with = "schema_pairing_strategy"))]
-    pub pairing_strategy: Option<String>,
+    #[cfg_attr(
+        feature = "schema",
+        schemars(description = "Max sequences (default 128).")
+    )]
+    pub max_sequences: Option<usize>,
+    #[serde(rename = "where", default)]
+    #[cfg_attr(feature = "schema", schemars(description = "WHERE filter or @h_xxxx."))]
+    pub where_clause: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(feature = "schema", schemars(description = "Export .a3m or .tar.gz."))]
+    pub output_path: Option<String>,
+}
+
+/// Returns `true` when `raw` looks like a FASTA record, multi-chain `:` sequence, or pure
+/// uppercase amino-acid sequence (`>= 15` canonical residues) rather than a handle/cluster/family.
+#[must_use]
+pub fn target_text_is_fasta_or_sequence(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with('>') || trimmed.contains('\n') || trimmed.contains(':') {
+        return true;
+    }
+    // Pure canonical uppercase amino-acid string >= 15 chars with no digits/underscores/punctuation
+    trimmed.len() >= 15
+        && trimmed.bytes().all(|b| {
+            b.is_ascii_uppercase() && Residue::from_ascii(b).is_some_and(Residue::is_canonical)
+        })
 }
 
 impl MaterializeMsaParams {
-    /// Resolves wire parameters into a mutually exclusive [`MsaSynthesisRequest`].
+    /// Resolves wire parameters into a mutually exclusive [`MsaSynthesisRequest`] with locked
+    /// opinionated defaults (`header_format=accession`, `subsampling=hhfilter`, `pairing_strategy=best`,
+    /// full alignment).
     pub fn resolve_request(&self) -> anyhow::Result<MsaSynthesisRequest> {
-        let target_opt = self
-            .handle_id_or_cluster_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let fasta_opt = self
-            .fasta_query
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-
-        match (target_opt, fasta_opt) {
-            (Some(_), Some(_)) => anyhow::bail!(
-                "Specify either handle_id_or_cluster_id (for cluster/handle .a3m) or fasta_query (for ColabFold multimer synthesis), not both"
-            ),
-            (None, None) => {
-                anyhow::bail!("Either handle_id_or_cluster_id or fasta_query must be provided")
-            }
-            (None, Some(fasta)) => {
-                let parsed_chains = pvault_query::colabfold::parse_colabfold_fasta(fasta)?;
-                let num_chains = parsed_chains.len().max(1);
-                let mode = ColabFoldSearchMode::from_wire_mode(
-                    self.mode.as_deref().unwrap_or("unpaired+paired"),
-                    num_chains,
-                );
-                let pairing_strategy = ParalogPairingStrategy::from_wire_strategy(
-                    self.pairing_strategy.as_deref(),
-                    20,
-                );
-                Ok(MsaSynthesisRequest::ColabFoldMultimer {
-                    fasta_query: fasta.to_owned(),
-                    mode,
-                    pairing_strategy,
-                })
-            }
-            (Some(target), None) => {
-                if matches!(self.col_count, Some(0)) {
-                    anyhow::bail!("col_count must be > 0");
+        match self.target {
+            McpTargetId::NumericId(cid) => Ok(MsaSynthesisRequest::ClusterOrHandle {
+                target: cid.to_string(),
+                col_start: None,
+                col_count: None,
+                query_residues: Vec::new(),
+                header_format: McpHeaderFormat::Accession,
+                sdp_constraints: Vec::new(),
+            }),
+            McpTargetId::Text(ref raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    anyhow::bail!(
+                        "target must not be empty (provide @h_xxxx handle, cluster_id, family, or FASTA/':' sequences)"
+                    );
                 }
-                let query_residues = self
-                    .query_seq
-                    .as_deref()
-                    .map(|q| q.bytes().filter_map(Residue::from_ascii).collect())
-                    .unwrap_or_default();
-                let sdp_constraints = match self
-                    .sdp_rules
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    Some(rules_str) => ColumnConstraint::parse_rule_list(rules_str)?,
-                    None => Vec::new(),
-                };
+                if target_text_is_fasta_or_sequence(trimmed) {
+                    let parsed_chains = pvault_query::colabfold::parse_colabfold_fasta(trimmed)?;
+                    let num_chains = parsed_chains.len().max(1);
+                    let mode = ColabFoldSearchMode::from_wire_mode(
+                        self.mode.as_deref().unwrap_or("all"),
+                        num_chains,
+                    );
+                    return Ok(MsaSynthesisRequest::ColabFoldMultimer {
+                        fasta_query: trimmed.to_owned(),
+                        mode,
+                        pairing_strategy: ParalogPairingStrategy::BestIdentity,
+                    });
+                }
                 Ok(MsaSynthesisRequest::ClusterOrHandle {
-                    target: target.to_owned(),
-                    col_start: self.col_start,
-                    col_count: self.col_count,
-                    query_residues,
-                    header_format: self.header_format,
-                    sdp_constraints,
+                    target: trimmed.to_owned(),
+                    col_start: None,
+                    col_count: None,
+                    query_residues: Vec::new(),
+                    header_format: McpHeaderFormat::Accession,
+                    sdp_constraints: Vec::new(),
                 })
             }
         }
@@ -1131,43 +1097,11 @@ impl MaterializeMsaParams {
 }
 
 #[cfg(feature = "schema")]
-fn schema_comp_bias(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
-    schemars::json_schema!({
-        "type": "string",
-        "enum": ["local_sliding_window", "none"],
-        "description": "Composition-bias correction for 1D homolog alignment ('local_sliding_window' default, or 'none')."
-    })
-}
-
-#[cfg(feature = "schema")]
-fn schema_tree_algorithm(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
-    schemars::json_schema!({
-        "type": "string",
-        "enum": ["nj", "upgma"]
-    })
-}
-
-#[cfg(feature = "schema")]
-fn schema_asr_model(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
-    schemars::json_schema!({
-        "type": "string",
-        "enum": ["lg", "wag", "jukes-cantor"]
-    })
-}
-
-#[cfg(feature = "schema")]
 fn schema_msa_mode(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
     schemars::json_schema!({
         "type": "string",
-        "enum": ["all", "unpaired", "paired"]
-    })
-}
-
-#[cfg(feature = "schema")]
-fn schema_pairing_strategy(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
-    schemars::json_schema!({
-        "type": "string",
-        "enum": ["greedy", "best", "operon"]
+        "enum": ["all", "unpaired", "paired"],
+        "description": "ColabFold mode."
     })
 }
 
@@ -1175,7 +1109,8 @@ fn schema_pairing_strategy(_gen: &mut schemars::SchemaGenerator) -> schemars::Sc
 fn schema_compartment_intent(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
     schemars::json_schema!({
         "type": "string",
-        "enum": ["cytosolic", "secreted", "membrane"]
+        "enum": ["cytosolic", "secreted", "membrane"],
+        "description": "Compartment intent."
     })
 }
 
@@ -1183,23 +1118,19 @@ fn schema_compartment_intent(_gen: &mut schemars::SchemaGenerator) -> schemars::
 fn schema_expression_host(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
     schemars::json_schema!({
         "type": "string",
-        "enum": ["auto", "e_coli", "mammalian", "insect", "yeast"]
+        "enum": ["auto", "e_coli", "mammalian", "insect", "yeast"],
+        "description": "Expression host."
     })
 }
 
 #[cfg(feature = "schema")]
-fn schema_audit_detail(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
+fn schema_mutagenesis_span(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
     schemars::json_schema!({
-        "type": "string",
-        "enum": ["summary", "standard", "full"]
-    })
-}
-
-#[cfg(feature = "schema")]
-fn schema_dna_input_mode(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
-    schemars::json_schema!({
-        "type": "string",
-        "enum": ["off", "longest_orf", "frame1"]
+        "anyOf": [
+            { "type": "object", "properties": { "start": { "type": "integer" }, "end": { "type": "integer" } }, "required": ["start", "end"] },
+            { "type": "array", "items": { "type": "integer" }, "minItems": 2, "maxItems": 2 }
+        ],
+        "description": "1-based DMS window <=64 cols."
     })
 }
 
@@ -1210,6 +1141,17 @@ fn schema_construct_seqs(_gen: &mut schemars::SchemaGenerator) -> schemars::Sche
         "items": { "type": "string" },
         "minItems": 1,
         "maxItems": 128,
-        "description": "1..=128 batch seqs."
+        "description": "1..=128 full-sequence variants."
+    })
+}
+
+#[cfg(feature = "schema")]
+fn schema_mutations(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "type": "array",
+        "items": { "type": "string" },
+        "minItems": 1,
+        "maxItems": 128,
+        "description": "1..=128 mutation specs e.g. 'V01:S100R', 'A42V:K89E', 'del54-56'."
     })
 }

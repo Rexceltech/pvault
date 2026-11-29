@@ -28,12 +28,12 @@ pub use handle_store::{
 };
 pub use protocol::{
     JsonRpcError, JsonRpcRequest, JsonRpcResponse, McpDispatchOutcome, McpProtocolVersion,
+    McpTransportKind, list_tools_payload, list_tools_payload_for_transport,
 };
 pub use pvault_query::service::StoredEnsemble3D;
 
 use crate::protocol::{
-    list_resource_templates_payload, list_resources_payload, list_tools_payload,
-    read_resource_payload,
+    list_resource_templates_payload, list_resources_payload, read_resource_payload,
 };
 use pvault_core::types::{ByteBudget, ItemCountCeiling};
 use pvault_query::dsl::{FieldPredicate, FilterExpr};
@@ -641,6 +641,34 @@ impl<S: VaultStorage> McpServer<S> {
         )
     }
 
+    /// Returns the active [`McpTransportKind`] (`LocalStdio` vs `RemoteHttp`) governing
+    /// transport-scoped `tools/list` schemas and remote filesystem isolation
+    /// (`INV-MCP-TRANSPORT-SCOPED-SCHEMA-2`).
+    #[inline]
+    #[must_use]
+    pub const fn transport_kind(&self) -> McpTransportKind {
+        match self.artifact_transport {
+            ArtifactTransport::LocalFilesystem => McpTransportKind::LocalStdio,
+            ArtifactTransport::RemoteHttpSink { .. } => McpTransportKind::RemoteHttp,
+        }
+    }
+
+    /// Centralized $O(1)$ pre-dispatch guard rejecting any non-null `output_path` over remote HTTP
+    /// MCP strictly before tool parameter deserialization or compute (`INV-MCP-TRANSPORT-SCOPED-SCHEMA-2`).
+    fn reject_remote_http_output_path(&self, args: &Value) -> anyhow::Result<()> {
+        if self.transport_kind() != McpTransportKind::RemoteHttp {
+            return Ok(());
+        }
+        if let Some(raw_val) = args.as_object().and_then(|obj| obj.get("output_path"))
+            && !raw_val.is_null()
+        {
+            anyhow::bail!(
+                "output_path is not permitted on remote HTTP MCP because the server cannot write to your local filesystem; omit output_path to receive a download_url or session drill-down handle"
+            );
+        }
+        Ok(())
+    }
+
     fn handle_tools_call(&mut self, id: Value, params: &Value) -> anyhow::Result<String> {
         let tool_name = params
             .get("name")
@@ -650,6 +678,10 @@ impl<S: VaultStorage> McpServer<S> {
             .get("arguments")
             .cloned()
             .unwrap_or_else(|| json!({}));
+
+        if let Err(e) = self.reject_remote_http_output_path(&args) {
+            return Self::jsonrpc_err(id, -32000, e.to_string());
+        }
 
         if tool_name == "pvault_evaluate_construct" {
             return match self.tool_evaluate_construct_wire_for_id(&args, &id) {
@@ -738,9 +770,11 @@ impl<S: VaultStorage> McpServer<S> {
                 )
             }
             "ping" => Self::jsonrpc_ok(req.id, json!({}), MAX_MCP_RESPONSE_BYTES),
-            "tools/list" => {
-                Self::jsonrpc_ok(req.id, list_tools_payload(), MAX_MCP_TOOLS_LIST_BYTES)
-            }
+            "tools/list" => Self::jsonrpc_ok(
+                req.id,
+                list_tools_payload_for_transport(self.transport_kind()),
+                MAX_MCP_TOOLS_LIST_BYTES,
+            ),
             "tools/call" => self.handle_tools_call(req.id, &req.params),
             "resources/list" => {
                 Self::jsonrpc_ok(req.id, list_resources_payload(), MAX_MCP_RESPONSE_BYTES)
@@ -766,6 +800,7 @@ impl<S: VaultStorage> McpServer<S> {
         args: &Value,
         req_id: &Value,
     ) -> anyhow::Result<Value> {
+        self.reject_remote_http_output_path(args)?;
         let mut val = match name {
             "pvault_vault_overview" => self.tool_vault_overview(args),
             "pvault_lookup_accession" => self.tool_lookup_accession(args),

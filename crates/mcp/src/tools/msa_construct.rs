@@ -7,11 +7,11 @@ use super::construct_wire::{
     report_has_evidence_terms, serialize_normalized_audit_json,
     strip_evidence_terms_for_inline_budget, write_atomic_audit_report_file,
 };
-use super::parse_subsampling_mode;
 use crate::McpServer;
 use crate::compaction::{MAX_MCP_CONSTRUCT_AUDIT_BYTES, wrap_lossless_tool_call_response};
 use crate::protocol::{
     EvaluateConstructParams, MaterializeMsaParams, McpHeaderFormat, MsaSynthesisRequest,
+    deserialize_mcp_params,
 };
 use pvault_audit::{
     ConstructAuditQuery, ConstructAuditReportDto, VaultAuditExt,
@@ -19,22 +19,30 @@ use pvault_audit::{
 };
 use pvault_core::search::HomologSearchPassMode;
 use pvault_core::types::{
-    CentroidColSpan0, ClusterId, Percentage, PercentageRange, QueryColSpan0, Residue, SeqId,
+    CentroidColSpan0, ClusterId, Percentage, PercentageRange, QueryColSpan0, Residue,
 };
 use pvault_query::colabfold::{
-    ColabFoldSearchMode, DEFAULT_MAX_TOTAL_SEQS, MultiClusterMsaQuery, ParalogPairingStrategy,
-    VaultColabFoldExt,
+    ColabFoldSearchMode, MultiClusterMsaQuery, ParalogPairingStrategy, VaultColabFoldExt,
 };
 use pvault_query::reader::{
-    ClusterFacetFilter, ClusterSelector, ColumnConstraint, MAX_DMS_WINDOW_COLS, MsaExportQuery,
-    MsaHeaderFormat, MsaProjectionMode, MsaSubsamplingMode, VaultExportExt,
+    ClusterFacetFilter, ClusterSelector, ColumnConstraint, LookupQuery, MAX_DMS_WINDOW_COLS,
+    MsaExportQuery, MsaHeaderFormat, MsaProjectionMode, MsaSubsamplingMode, VaultExportExt,
 };
-use pvault_query::service::{AuditRequestSelector, VaultService, parse_audit_request_selector};
+use pvault_query::service::{
+    AuditRequestSelector, LookupEnrichment, VaultService, parse_audit_request_selector,
+};
 use pvault_storage::backend::VaultStorage;
 use roaring::RoaringBitmap;
 use serde_json::{Value, json};
 use std::num::{NonZeroU16, NonZeroU32};
 use std::time::Instant;
+
+const DEFAULT_MCP_MSA_MAX_SEQUENCES: usize = 128;
+
+fn default_mcp_hhfilter_subsampling(max_sequences: usize) -> MsaSubsamplingMode {
+    let target = u16::try_from(max_sequences.clamp(1, usize::from(u16::MAX))).unwrap_or(128);
+    MsaSubsamplingMode::parse_spec("hhfilter", target).unwrap_or(MsaSubsamplingMode::TopIdentity)
+}
 
 struct MsaMaterializeContext<'a, S: VaultStorage> {
     svc: &'a VaultService<S>,
@@ -64,7 +72,6 @@ struct ResolvedEvaluateTarget<S: VaultStorage> {
     vault_name: String,
     svc: VaultService<S>,
     cluster_pin: pvault_audit::ClusterPin,
-    where_bm: Option<RoaringBitmap>,
 }
 
 const MAX_INLINE_A3M_PREVIEW_BYTES: usize = 4_096;
@@ -107,9 +114,12 @@ impl<S: VaultStorage> McpServer<S> {
         cluster_ids: &[ClusterId],
     ) -> anyhow::Result<Value> {
         let reader = ctx.svc.reader();
-        let raw_max = ctx.params.max_sequences.unwrap_or(1_000);
+        let raw_max = ctx
+            .params
+            .max_sequences
+            .unwrap_or(DEFAULT_MCP_MSA_MAX_SEQUENCES);
         let max_rows =
-            NonZeroU32::new(u32::try_from(raw_max).unwrap_or(1_000)).unwrap_or(NonZeroU32::MIN);
+            NonZeroU32::new(u32::try_from(raw_max).unwrap_or(128)).unwrap_or(NonZeroU32::MIN);
         let mut mc_query = MultiClusterMsaQuery::new("query", ctx.query_residues);
         mc_query.min_centroid_pct_id = Percentage::ZERO;
         mc_query.max_clusters =
@@ -156,12 +166,12 @@ impl<S: VaultStorage> McpServer<S> {
         start: Instant,
     ) -> anyhow::Result<Value> {
         let svc = self.service_for_vault(params.vault.as_deref())?;
-        let subsampling = parse_subsampling_mode(params.subsampling.as_deref());
-        let max_seqs = params
+        let raw_max = params
             .max_sequences
-            .and_then(|n| u32::try_from(n).ok())
-            .and_then(NonZeroU32::new)
-            .unwrap_or(DEFAULT_MAX_TOTAL_SEQS);
+            .unwrap_or(DEFAULT_MCP_MSA_MAX_SEQUENCES);
+        let subsampling = default_mcp_hhfilter_subsampling(raw_max);
+        let max_seqs =
+            NonZeroU32::new(u32::try_from(raw_max).unwrap_or(128)).unwrap_or(NonZeroU32::MIN);
 
         let bundle = svc.synthesize_colabfold_with_subsampling(
             fasta_query,
@@ -195,12 +205,13 @@ impl<S: VaultStorage> McpServer<S> {
     }
 
     /// Tool 6: `pvault_materialize_msa`
-    /// Supports single-cluster/multi-cluster `.a3m` export (`handle_id_or_cluster_id`), `ColabFold`/`AlphaFold2`
-    /// paired+unpaired `.a3m.tar.gz` synthesis (`fasta_query`), `hhfilter`/`afcluster` subsampling,
-    /// SDP column constraints (`sdp_rules`), and optional remote `download_url` when `output_path` is omitted.
+    /// Supports polymorphic `target` across single-cluster/multi-cluster `.a3m` export
+    /// (`@h_xxxx` handle, `cluster_id`, or family) and `ColabFold`/`AlphaFold2` paired+unpaired
+    /// `.a3m.tar.gz` synthesis (FASTA / `:` chains / AA sequence) with locked opinionated defaults
+    /// (`header_format=accession`, `subsampling=hhfilter`, `pairing_strategy=best`, `max_sequences=128`).
     pub(crate) fn tool_materialize_msa(&self, args: &Value) -> anyhow::Result<Value> {
         let start = Instant::now();
-        let params: MaterializeMsaParams = serde_json::from_value(args.clone())?;
+        let params: MaterializeMsaParams = deserialize_mcp_params("pvault_materialize_msa", args)?;
         match params.resolve_request()? {
             MsaSynthesisRequest::ColabFoldMultimer {
                 fasta_query,
@@ -242,7 +253,10 @@ impl<S: VaultStorage> McpServer<S> {
                     Some(concrete_vname.as_str()),
                     target_trimmed,
                 )?;
-                let subsampling = parse_subsampling_mode(params.subsampling.as_deref());
+                let raw_max = params
+                    .max_sequences
+                    .unwrap_or(DEFAULT_MCP_MSA_MAX_SEQUENCES);
+                let subsampling = default_mcp_hhfilter_subsampling(raw_max);
                 let where_bm = self.resolve_optional_where_bitmap(
                     params.where_clause.as_deref(),
                     &svc,
@@ -328,9 +342,13 @@ impl<S: VaultStorage> McpServer<S> {
                 cols,
             }
         };
-        let max_rows = u32::try_from(ctx.params.max_sequences.unwrap_or(1_000))
-            .ok()
-            .and_then(NonZeroU32::new);
+        let max_rows = u32::try_from(
+            ctx.params
+                .max_sequences
+                .unwrap_or(DEFAULT_MCP_MSA_MAX_SEQUENCES),
+        )
+        .ok()
+        .and_then(NonZeroU32::new);
         let header_format = match ctx.header_format {
             McpHeaderFormat::SeqId => MsaHeaderFormat::OrdinalSeqIdWithSpan {
                 centroid_len: meta.centroid_len,
@@ -396,36 +414,28 @@ impl<S: VaultStorage> McpServer<S> {
         args: &Value,
         req_id: &Value,
     ) -> anyhow::Result<ConstructAuditWirePayload> {
-        let params: EvaluateConstructParams = serde_json::from_value(args.clone())?;
+        let params: EvaluateConstructParams =
+            deserialize_mcp_params("pvault_evaluate_construct", args)?;
         let explicit_output_path = params
             .output_path
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
-        // INV-MCP-REMOTE-ARTIFACT-ISOLATION-1: fail-closed reject client-supplied `output_path`
-        // unconditionally on remote HTTP MCP *before* executing the audit.
-        if self.is_remote_http_transport() && explicit_output_path.is_some() {
-            anyhow::bail!(
-                "output_path is not permitted on remote HTTP MCP; omit output_path to receive a download_url and session drill-down handle"
-            );
-        }
-
-        let selector =
-            parse_audit_request_selector(params.cluster_id, params.family_name.as_deref())?;
+        let (cid_opt, fam_opt) = params.resolve_cluster()?;
+        let selector = parse_audit_request_selector(cid_opt, fam_opt)?;
         let intent = params.resolve_intent()?;
         let host = params.resolve_host()?;
-        let dna_input_mode = params.resolve_dna_input_mode()?;
+        let dna_input_mode = params.resolve_dna_input_mode();
         let effective_host = host.resolve_effective(intent);
         let transl_table = pvault_core::dna::DnaTranslTable::from_effective_host(effective_host);
         let validated_batch_seqs = params.validate_construct_seqs()?;
-        let fasta_or_seq = params.resolve_fasta_or_seq_with_dna(dna_input_mode, transl_table)?;
-        let max_active_cols = params.resolve_max_active_cols()?;
-        let inline_top_k = params.resolve_top_k()?;
+        let validated_mutations = params.validate_mutations()?;
+        let fasta_or_seq = params.resolve_sequence_with_dna(dna_input_mode, transl_table)?;
         let include_epistasis = params.resolve_include_epistasis(fasta_or_seq);
         let (chain_count, translated_seq_hint) =
             parse_chain_count_and_dna_hint(fasta_or_seq, dna_input_mode, transl_table);
-        let has_batch = validated_batch_seqs.is_some();
+        let has_batch = validated_batch_seqs.is_some() || validated_mutations.is_some();
         let has_dms = params.scan_mutagenesis_span.is_some();
 
         let target = self.resolve_evaluate_construct_target(&EvaluateTargetSpec {
@@ -437,27 +447,14 @@ impl<S: VaultStorage> McpServer<S> {
             has_suite_req: has_batch || has_dms,
         })?;
 
-        let requested_detail = params
-            .detail
-            .unwrap_or(pvault_audit::ConstructAuditDefaults::DETAIL);
-        // When `detail == "summary"`, run the engine at `Standard` so the spilled report and
-        // `@a_xxxx` drill-down handle preserve the full actionable audit losslessly.
-        let engine_detail = match requested_detail {
-            pvault_audit::AuditDetailLevel::Summary => pvault_audit::AuditDetailLevel::Standard,
-            other => other,
-        };
-        let include_curves = pvault_audit::ConstructAuditDefaults::resolve_include_curves(
-            params.include_curves,
-            engine_detail,
-        );
         let dms_top_k = (explicit_output_path.is_some() && has_dms)
             .then_some(usize::from(MAX_DMS_WINDOW_COLS) * 19);
-
         let parent_opt = params
             .parent
             .as_deref()
             .map(pvault_core::epistasis::trim_bom_and_whitespace)
             .filter(|s| !s.is_empty());
+
         let report = target.svc.audit_construct_with_cluster_pin(
             &ConstructAuditQuery {
                 fasta_or_seq,
@@ -467,25 +464,26 @@ impl<S: VaultStorage> McpServer<S> {
                     .user_explicit_id()
                     .map(ClusterSelector::ById),
                 parent: parent_opt,
-                candidate_seqs: target.where_bm.as_ref(),
+                candidate_seqs: None,
                 intent,
                 host,
-                pairing_strategy: params.resolve_pairing_strategy(),
+                pairing_strategy: ParalogPairingStrategy::BestIdentity,
                 pass_mode: HomologSearchPassMode::TwoPassAdaptive,
-                max_active_cols,
-                top_k: inline_top_k,
+                max_active_cols: pvault_audit::ConstructAuditDefaults::MAX_ACTIVE_COLS,
+                top_k: pvault_core::epistasis::DEFAULT_DMS_TOP_K,
                 dms_top_k,
                 include_epistasis,
                 include_rescue: params.include_rescue,
-                detail: engine_detail,
-                include_curves,
+                detail: pvault_audit::AuditDetailLevel::Standard,
+                include_curves: false,
                 batch_construct_seqs: validated_batch_seqs,
+                mutations: validated_mutations,
                 dms_span: params
                     .scan_mutagenesis_span
                     .map(pvault_core::types::MutagenesisSpanInput::span),
                 dna_input_mode,
                 emit_dna: pvault_audit::DnaEmitMode::from_bool(params.emit_dna),
-                avoid_enzymes: params.avoid_enzymes.as_deref(),
+                avoid_enzymes: None,
             },
             target.cluster_pin,
         )?;
@@ -495,7 +493,7 @@ impl<S: VaultStorage> McpServer<S> {
             report,
             resolved_cid,
             explicit_output_path,
-            requested_detail,
+            pvault_audit::AuditDetailLevel::Standard,
             req_id,
         )
     }
@@ -602,18 +600,12 @@ impl<S: VaultStorage> McpServer<S> {
             cluster_id,
             family_name,
             seq_hint,
-            params.where_clause.as_deref(),
-        )?;
-        let where_bm = self.resolve_optional_where_bitmap(
-            params.where_clause.as_deref(),
-            &svc,
-            Some(vault_name.as_str()),
+            None,
         )?;
         Ok(ResolvedEvaluateTarget {
             vault_name,
             svc,
             cluster_pin: pvault_audit::ClusterPin::UserExplicit(resolved_cid),
-            where_bm,
         })
     }
 
@@ -645,7 +637,6 @@ impl<S: VaultStorage> McpServer<S> {
                         } else {
                             pvault_audit::ClusterPin::None
                         },
-                        where_bm: None,
                     });
                 }
                 Err(err) if spec.has_suite_req && spec.fasta_or_seq.is_empty() => {
@@ -663,7 +654,65 @@ impl<S: VaultStorage> McpServer<S> {
             vault_name,
             svc,
             cluster_pin: pvault_audit::ClusterPin::None,
-            where_bm: None,
+        })
+    }
+
+    fn resolve_parent_evaluate_target(
+        &self,
+        spec: &EvaluateTargetSpec<'_>,
+        raw_parent: &str,
+    ) -> anyhow::Result<ResolvedEvaluateTarget<S>> {
+        let trimmed = pvault_core::epistasis::trim_bom_and_whitespace(raw_parent);
+        let is_single_token = !trimmed.starts_with('>')
+            && !trimmed.contains(':')
+            && !trimmed.bytes().any(|b| b.is_ascii_whitespace());
+        if is_single_token
+            && let Ok(group) = self.resolve_vault_targets(spec.params.vault.as_deref())
+            && group.len() > 1
+        {
+            for (vname, svc) in &group.targets {
+                let exact = svc
+                    .lookup(
+                        LookupQuery::ExactAccession(trimmed),
+                        LookupEnrichment::FastSoa,
+                    )
+                    .is_ok_and(|v| !v.is_empty());
+                if exact {
+                    return Ok(ResolvedEvaluateTarget {
+                        vault_name: vname.clone(),
+                        svc: svc.clone(),
+                        cluster_pin: pvault_audit::ClusterPin::None,
+                    });
+                }
+            }
+            for (vname, svc) in &group.targets {
+                let stem = svc
+                    .lookup(
+                        LookupQuery::AccessionStem {
+                            stem: trimmed,
+                            limit: NonZeroU32::MIN,
+                        },
+                        LookupEnrichment::FastSoa,
+                    )
+                    .is_ok_and(|v| !v.is_empty());
+                if stem {
+                    return Ok(ResolvedEvaluateTarget {
+                        vault_name: vname.clone(),
+                        svc: svc.clone(),
+                        cluster_pin: pvault_audit::ClusterPin::None,
+                    });
+                }
+            }
+        }
+        if let Some(parent_seq_hint) = extract_parent_seq_hint(trimmed) {
+            return self.resolve_seq_hint_evaluate_target(spec, &parent_seq_hint);
+        }
+        let (vault_name, svc) =
+            self.resolve_smart_primary_vault(spec.params.vault.as_deref(), None, None)?;
+        Ok(ResolvedEvaluateTarget {
+            vault_name,
+            svc,
+            cluster_pin: pvault_audit::ClusterPin::None,
         })
     }
 
@@ -672,10 +721,6 @@ impl<S: VaultStorage> McpServer<S> {
         spec: &EvaluateTargetSpec<'_>,
     ) -> anyhow::Result<ResolvedEvaluateTarget<S>> {
         let params = spec.params;
-        let has_where = params
-            .where_clause
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty());
         let clean_batch_seed = extract_clean_first_batch_seq(params.construct_seqs.as_deref())?;
         let seq_hint = spec
             .translated_seq_hint
@@ -703,30 +748,13 @@ impl<S: VaultStorage> McpServer<S> {
             AuditRequestSelector::Auto => {}
         }
 
-        if spec.chain_count >= 2 || has_where {
-            let (vault_name, svc) = self.resolve_smart_primary_vault(
-                params.vault.as_deref(),
-                None,
-                params.where_clause.as_deref(),
-            )?;
-            let where_bm = self.resolve_optional_where_bitmap(
-                params.where_clause.as_deref(),
-                &svc,
-                Some(vault_name.as_str()),
-            )?;
-            let cluster_pin = if spec.chain_count < 2 && seq_hint.is_none() {
-                infer_where_explicit_cid(svc.reader(), where_bm.as_ref())?.map_or(
-                    pvault_audit::ClusterPin::None,
-                    pvault_audit::ClusterPin::AutoSeededForSuite,
-                )
-            } else {
-                pvault_audit::ClusterPin::None
-            };
+        if spec.chain_count >= 2 {
+            let (vault_name, svc) =
+                self.resolve_smart_primary_vault(params.vault.as_deref(), None, None)?;
             return Ok(ResolvedEvaluateTarget {
                 vault_name,
                 svc,
-                cluster_pin,
-                where_bm,
+                cluster_pin: pvault_audit::ClusterPin::None,
             });
         }
 
@@ -734,23 +762,18 @@ impl<S: VaultStorage> McpServer<S> {
             return self.resolve_seq_hint_evaluate_target(spec, hint);
         }
 
-        let has_parent = params
+        if let Some(raw_parent) = params
             .parent
             .as_deref()
-            .is_some_and(|s| !pvault_core::epistasis::trim_bom_and_whitespace(s).is_empty());
-        if has_parent && spec.has_suite_req {
-            let (vault_name, svc) =
-                self.resolve_smart_primary_vault(params.vault.as_deref(), None, None)?;
-            return Ok(ResolvedEvaluateTarget {
-                vault_name,
-                svc,
-                cluster_pin: pvault_audit::ClusterPin::None,
-                where_bm: None,
-            });
+            .map(pvault_core::epistasis::trim_bom_and_whitespace)
+            .filter(|s| !s.is_empty())
+            && spec.has_suite_req
+        {
+            return self.resolve_parent_evaluate_target(spec, raw_parent);
         }
 
         anyhow::bail!(
-            "Must provide cluster_id, family_name, construct_seq, fasta_query, construct_seqs, or a single-cluster WHERE filter"
+            "Must provide sequence, cluster, construct_seqs, or parent with mutations/scan_mutagenesis_span"
         )
     }
 }
@@ -864,68 +887,36 @@ fn parse_chain_count_and_dna_hint(
     (parsed.chains.len(), hint)
 }
 
-fn infer_where_explicit_cid<S: VaultStorage>(
-    reader: &pvault_storage::reader::VaultReader<S>,
-    where_bm: Option<&RoaringBitmap>,
-) -> anyhow::Result<Option<ClusterId>> {
-    let bm_ref = where_bm.ok_or_else(|| anyhow::anyhow!("WHERE filter matched no sequences"))?;
-    if bm_ref.is_empty() {
-        anyhow::bail!("WHERE filter matched no sequences");
-    }
-    if bm_ref.len() == 1 {
-        let raw_sid = bm_ref.min().unwrap_or(0);
-        if SeqId::new(raw_sid)
-            .and_then(|sid| reader.index_view().seq_entry(sid))
-            .is_none()
-        {
-            anyhow::bail!("WHERE filter matched out-of-range SeqId {raw_sid}");
-        }
-        Ok(None)
-    } else {
-        Ok(Some(infer_unique_cluster_from_bitmap(reader, bm_ref)?))
-    }
-}
-
-fn infer_unique_cluster_from_bitmap<S: VaultStorage>(
-    reader: &pvault_storage::reader::VaultReader<S>,
-    bm: &RoaringBitmap,
-) -> anyhow::Result<ClusterId> {
-    if bm.is_empty() {
-        anyhow::bail!("WHERE filter matched 0 sequences; cannot infer target cluster");
-    }
-    let mut unique_cid: Option<ClusterId> = None;
-    let mut extra_cids: Vec<u32> = Vec::new();
-    for raw_sid in bm {
-        let Some(sid) = SeqId::new(raw_sid) else {
-            continue;
-        };
-        let Some(cid) = reader.index_view().cluster_id_for_seq(sid) else {
-            continue;
-        };
-        match unique_cid {
-            None => unique_cid = Some(cid),
-            Some(first) if first == cid => {}
-            Some(_) => {
-                if !extra_cids.contains(&cid.get()) {
-                    extra_cids.push(cid.get());
-                    if extra_cids.len() >= 3 {
-                        break;
-                    }
+fn extract_parent_seq_hint(raw_parent: &str) -> Option<String> {
+    if raw_parent.starts_with('>') {
+        let mut seq = String::new();
+        let mut seen_header = false;
+        for line in raw_parent.lines() {
+            let t = line.trim();
+            if t.starts_with('>') {
+                if seen_header {
+                    break;
+                }
+                seen_header = true;
+                continue;
+            }
+            for b in t.bytes() {
+                if let Some(res) = Residue::from_ascii(b) {
+                    seq.push(char::from(res.to_ascii_upper()));
                 }
             }
         }
+        return (seq.len() >= 10).then_some(seq);
     }
-    let Some(first_cid) = unique_cid else {
-        anyhow::bail!("WHERE filter matched 0 clustered sequences");
-    };
-    if !extra_cids.is_empty() {
-        let mut all = vec![first_cid.get()];
-        all.extend(extra_cids);
-        anyhow::bail!(
-            "WHERE filter spans multiple clusters ({all:?}); pass explicit cluster_id or family_name"
-        );
+    let first = raw_parent.split(':').next()?.trim();
+    if first.len() >= 10
+        && first
+            .bytes()
+            .all(|b| b.is_ascii_alphabetic() && Residue::from_ascii(b).is_some())
+    {
+        return Some(first.to_ascii_uppercase());
     }
-    Ok(first_cid)
+    None
 }
 
 fn infer_mcp_cluster_id(
@@ -980,12 +971,15 @@ mod pass1_batch_tests {
         assert_eq!(got.as_deref(), Some("MNIFEMLRIDEGLRLKIYKDTEGYYTIGIG"));
 
         let bom_only_params = EvaluateConstructParams {
-            construct_seq: Some("\u{feff}  \u{feff}".to_owned()),
+            sequence: Some("\u{feff}  \u{feff}".to_owned()),
             ..EvaluateConstructParams::default()
         };
         assert_eq!(
             bom_only_params
-                .resolve_fasta_or_seq()
+                .resolve_sequence_with_dna(
+                    pvault_core::dna::DnaInputMode::Off,
+                    pvault_core::dna::DnaTranslTable::Standard1,
+                )
                 .expect("BOM-only treated as omitted"),
             ""
         );

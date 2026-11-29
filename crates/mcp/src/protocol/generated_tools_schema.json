@@ -7,14 +7,11 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Vault counts, entity_kind, default_vault, vaults, groups.",
+      "description": "List active vaults, groups, counts, entity_kind, and provenance.",
       "inputSchema": {
         "properties": {
-          "include": {
-            "description": "'sections','provenance'.",
-            "type": "array"
-          },
           "vault": {
+            "description": "Vault or group.",
             "type": "string"
           }
         },
@@ -29,15 +26,11 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Lookup by accession, stem, prefix, seq_id, seq_hash, or domain_arch.",
+      "description": "Lookup by accession, stem, prefix, seq_id, exact sequence, or domain architecture.",
       "inputSchema": {
         "properties": {
-          "include": {
-            "description": "'cluster_delta','biophysics','motifs'.",
-            "type": "array"
-          },
           "limit": {
-            "description": "Max (default 5).",
+            "description": "Max rows (default 5).",
             "type": "integer"
           },
           "mode": {
@@ -57,7 +50,7 @@
             "type": "string"
           },
           "query": {
-            "description": "Accession, stem, prefix, seq_id, or seq.",
+            "description": "Accession, stem, prefix, seq_id, or sequence.",
             "type": "string"
           },
           "vault": {
@@ -79,23 +72,19 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Query .pvault/UNION/GROUP BY/.p3d; mints handle.",
+      "description": "Run FROM/WHERE/GROUP BY/ORDER BY/SELECT over vaults or structures; mints @h_xxxx.",
       "inputSchema": {
         "properties": {
-          "explain": {
-            "description": "Plan only (omits rows and handle_id).",
-            "type": "boolean"
-          },
           "histograms": {
-            "description": "Include histograms (default false).",
+            "description": "Include length & taxonomy histograms.",
             "type": "boolean"
           },
           "output_path": {
-            "description": "Export .tsv/.jsonl/.fasta (<=5000).",
+            "description": "Export .tsv/.jsonl/.fasta (<=5000 rows).",
             "type": "string"
           },
           "query": {
-            "description": "FROM <vault|v1 UNION v2|structures> [WHERE] [GROUP BY cluster] [ORDER BY] [LIMIT] [OFFSET] [PRECISION QUANTIZED|EXACT] [SELECT].",
+            "description": "FROM <vault|structures> [WHERE ...] [GROUP BY cluster] [ORDER BY ...] [LIMIT n] [OFFSET n] [SELECT ...].",
             "type": "string"
           }
         },
@@ -113,46 +102,23 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "1D/3Di homolog search returning handle & top hits.",
+      "description": "1D sequence or 3Di structural homology search; mints @h_xxxx with ranked hits.",
       "inputSchema": {
         "properties": {
-          "comp_bias": {
-            "description": "Composition-bias correction for 1D homolog alignment ('local_sliding_window' default, or 'none').",
-            "enum": [
-              "local_sliding_window",
-              "none"
-            ],
-            "type": "string"
-          },
-          "dedup_by_protein": {
-            "description": "Dedup chains (3Di).",
-            "type": "boolean"
-          },
-          "include": {
-            "description": "'sequence','description'.",
-            "type": "array"
-          },
           "limit": {
-            "description": "Max (1..=32).",
+            "description": "Max hits (1..=32, default 10).",
             "type": "integer"
           },
-          "max_e_value": {
-            "description": "Max E-value.",
-            "type": "number"
-          },
           "min_cov": {
-            "description": "Min %cov.",
+            "description": "Min % coverage.",
             "type": "integer"
           },
           "min_pct_id": {
-            "description": "Min 1D %id.",
-            "type": "integer"
-          },
-          "min_pct_id_3di": {
-            "description": "Min 3Di %id.",
+            "description": "Min 1D % identity (default 20/0).",
             "type": "integer"
           },
           "mode": {
+            "description": "'homolog_align' or 'structural_3di'.",
             "enum": [
               "homolog_align",
               "structural_3di"
@@ -164,23 +130,15 @@
             "type": "string"
           },
           "query": {
-            "description": "1D seq, 3Di acc/seq, or .pdb/.cif.",
+            "description": "AA sequence, 3Di accession/seq, or .pdb/.cif.",
             "type": "string"
-          },
-          "sort": {
-            "description": "1D: score|pct_id|cov|members_desc; 3Di: structural_score|tm_score|lddt|bit_score_desc|evalue_asc",
-            "type": "string"
-          },
-          "two_pass": {
-            "description": "Enable two-pass adaptive alignment rescoring after fast Syncmer hit ranking (default true).",
-            "type": "boolean"
           },
           "vault": {
-            "description": "Vault, group, 'all', or 'v1,v2'.",
+            "description": "Vault, group, or 'all'.",
             "type": "string"
           },
           "where": {
-            "description": "Optional SQL-like metadata filter expression or prior @h_xxxx result handle to restrict candidate sequences.",
+            "description": "WHERE filter or @h_xxxx handle.",
             "type": "string"
           }
         },
@@ -198,36 +156,11 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Cluster conservation, Neff, foldability, 3D, subclade & ASR.",
+      "description": "Inspect cluster conservation, Neff, and 3D hotspots; optionally slice NJ+LG subclade.",
       "inputSchema": {
         "properties": {
-          "algorithm": {
-            "enum": [
-              "nj",
-              "upgma"
-            ],
-            "type": "string"
-          },
-          "asr_model": {
-            "enum": [
-              "lg",
-              "wag",
-              "jukes-cantor"
-            ],
-            "type": "string"
-          },
-          "cluster_id": {
-            "type": "integer"
-          },
-          "family_name": {
-            "type": "string"
-          },
-          "max_leaves": {
-            "description": "Max leaves (64).",
-            "type": "integer"
-          },
           "node_id": {
-            "description": "Tree node_id.",
+            "description": "Tree node_id to slice.",
             "type": "integer"
           },
           "output_path": {
@@ -235,18 +168,30 @@
             "type": "string"
           },
           "sdp_rules": {
-            "description": "Specificity-determining position constraints (1-based centroid col=AA, comma-separated, e.g. '42=C,88=H').",
+            "description": "SDP rules e.g. '42=C,88=H'.",
             "type": "string"
           },
           "slice_subclade": {
-            "description": "Tree+ASR+handle.",
+            "description": "Slice NJ+LG subclade @h_xxxx.",
             "type": "boolean"
           },
+          "target": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "description": "Cluster ID or family name."
+          },
           "vault": {
+            "description": "Vault name.",
             "type": "string"
           },
           "where": {
-            "description": "Optional SQL-like metadata filter expression or prior @h_xxxx result handle to restrict cluster members.",
+            "description": "WHERE filter or @h_xxxx handle.",
             "type": "string"
           }
         },
@@ -261,40 +206,36 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "3D Ca/Cb dist, lDDT/TM, constellation, PDB.",
+      "description": "Measure 3D Ca/Cb distances and catalytic constellations on one structure.",
       "inputSchema": {
         "properties": {
           "accession": {
-            "description": "Accession (or seq_id).",
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "description": "Accession or seq_id."
           },
           "constellation": {
-            "description": "3D catalytic triad/site pattern in Cβ–Cβ Å (append ':ca' for Cα–Cα, e.g. 'H-D-S:4.5,6.0').",
-            "type": "string"
-          },
-          "export_pdb": {
-            "type": "boolean"
-          },
-          "output_pdb_path": {
-            "description": "PDB path.",
+            "description": "3D triad pattern in Cβ Å (':ca' for Cα), e.g. 'H-D-S:4.5,6.0'.",
             "type": "string"
           },
           "residue_pairs": {
-            "description": "<=16 [r1,r2] pairs.",
+            "description": "<=16 1-based [r1,r2] pairs.",
             "type": "array"
           },
-          "seq_id": {
-            "description": "seq_id (or accession).",
-            "type": "integer"
-          },
-          "state_idx": {
-            "description": "0-based state.",
-            "type": "integer"
-          },
           "vault": {
+            "description": "Vault name.",
             "type": "string"
           }
         },
+        "required": [
+          "accession"
+        ],
         "type": "object"
       },
       "name": "pvault_measure_3d_geometry"
@@ -306,37 +247,15 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Materialize .a3m MSA or ColabFold .tar.gz.",
+      "description": "Materialize cluster/handle .a3m MSA or ColabFold multimer .tar.gz.",
       "inputSchema": {
         "properties": {
-          "col_count": {
-            "description": "Number of aligned columns to slice from col_start.",
-            "type": "integer"
-          },
-          "col_start": {
-            "description": "0-based col.",
-            "type": "integer"
-          },
-          "fasta_query": {
-            "description": "Multi-chain FASTA or ':'-separated sequences for ColabFold multimer MSA bundle synthesis.",
-            "type": "string"
-          },
-          "handle_id_or_cluster_id": {
-            "description": "Handle, cluster_id, or family.",
-            "type": "string"
-          },
-          "header_format": {
-            "enum": [
-              "seq_id",
-              "accession"
-            ],
-            "type": "string"
-          },
           "max_sequences": {
-            "description": "Max seqs.",
+            "description": "Max sequences (default 128).",
             "type": "integer"
           },
           "mode": {
+            "description": "ColabFold mode.",
             "enum": [
               "all",
               "unpaired",
@@ -345,38 +264,32 @@
             "type": "string"
           },
           "output_path": {
-            "description": "Path (.a3m/.tar.gz).",
+            "description": "Export .a3m or .tar.gz.",
             "type": "string"
           },
-          "pairing_strategy": {
-            "enum": [
-              "greedy",
-              "best",
-              "operon"
+          "target": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
             ],
-            "type": "string"
-          },
-          "query_seq": {
-            "description": "Projected query.",
-            "type": "string"
-          },
-          "sdp_rules": {
-            "description": "Specificity-determining position constraints (1-based centroid col=AA, comma-separated, e.g. '42=C,88=H').",
-            "type": "string"
-          },
-          "subsampling": {
-            "description": "'top_identity'|'hhfilter'|'afcluster'.",
-            "type": "string"
+            "description": "@h_xxxx, cluster/family (.a3m), or FASTA/':' (ColabFold)."
           },
           "vault": {
             "description": "Vault/group.",
             "type": "string"
           },
           "where": {
-            "description": "Optional SQL-like metadata filter expression or prior @h_xxxx result handle (pct_id/cov to cluster centroid).",
+            "description": "WHERE filter or @h_xxxx.",
             "type": "string"
           }
         },
+        "required": [
+          "target"
+        ],
         "type": "object"
       },
       "name": "pvault_materialize_msa"
@@ -388,25 +301,22 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Audit constructs, ΔE, batch, DMS & epistasis.",
+      "description": "Audit constructs, score 1..=128 mutations/variants (MSA+MPNN ΔE), scan DMS, or synthesize rescue/DNA.",
       "inputSchema": {
         "properties": {
-          "avoid_enzymes": {
-            "description": "Restriction enzymes or 4-12bp motifs to avoid.",
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
-          "cluster_id": {
-            "type": "integer"
-          },
-          "construct_seq": {
-            "description": "Single-chain raw amino acid sequence or inline FASTA to audit; omit if supplying fasta_query.",
-            "type": "string"
+          "cluster": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "description": "Cluster ID or family name."
           },
           "construct_seqs": {
-            "description": "1..=128 batch seqs.",
+            "description": "1..=128 full-sequence variants.",
             "items": {
               "type": "string"
             },
@@ -414,34 +324,12 @@
             "minItems": 1,
             "type": "array"
           },
-          "detail": {
-            "enum": [
-              "summary",
-              "standard",
-              "full"
-            ],
-            "type": "string"
-          },
-          "dna_input_mode": {
-            "enum": [
-              "off",
-              "longest_orf",
-              "frame1"
-            ],
-            "type": "string"
-          },
           "emit_dna": {
-            "description": "Emit codon-optimized DNA, QC & primers.",
+            "description": "Emit codon-optimized DNA & QC.",
             "type": "boolean"
           },
-          "family_name": {
-            "type": "string"
-          },
-          "fasta_query": {
-            "description": "Single- or multi-chain FASTA (or ':'-delimited raw chains) for monomer/multimer audit; mutually exclusive with construct_seq.",
-            "type": "string"
-          },
           "host": {
+            "description": "Expression host.",
             "enum": [
               "auto",
               "e_coli",
@@ -451,19 +339,16 @@
             ],
             "type": "string"
           },
-          "include_curves": {
-            "description": "Include 17-point pH 5.5-9.5 titration curves (default false unless detail='full').",
-            "type": "boolean"
-          },
           "include_epistasis": {
-            "description": "Opt-in MI_APC co-evolutionary couplings and 3D/MSA fitness scoring (default false for sequence audits; true for cluster-only lookups).",
+            "description": "Compute MI_APC/Potts & ΔE.",
             "type": "boolean"
           },
           "include_rescue": {
-            "description": "PROSS/SERp rescue.",
+            "description": "Synthesize rescue variants.",
             "type": "boolean"
           },
           "intent": {
+            "description": "Compartment intent.",
             "enum": [
               "cytosolic",
               "secreted",
@@ -471,29 +356,25 @@
             ],
             "type": "string"
           },
-          "max_active_cols": {
-            "description": "1D APC-MI active-col cap (2..=64, def 48); deep-MSA Potts expands up to 256 across apc_background_corrected & contact3d_gated (contact3d_gated filters pairs <=12A).",
-            "type": "integer"
+          "mutations": {
+            "description": "1..=128 mutation specs e.g. 'V01:S100R', 'A42V:K89E', 'del54-56'.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 128,
+            "minItems": 1,
+            "type": "array"
           },
           "output_path": {
-            "description": "Report JSON path.",
-            "type": "string"
-          },
-          "pairing_strategy": {
-            "enum": [
-              "greedy",
-              "best",
-              "operon"
-            ],
+            "description": "Export JSON report path.",
             "type": "string"
           },
           "parent": {
-            "description": "Optional wild-type parent (vault/.p3d accession, FASTA, or raw AA sequence; auto-enables include_epistasis unless false).",
+            "description": "WT parent (accession, FASTA, or AA; template for mutations).",
             "type": "string"
           },
           "scan_mutagenesis_span": {
-            "description": "1-based inclusive window {start,end} or [start,end] (<=64 cols) for in-silico saturation mutagenesis.",
-            "oneOf": [
+            "anyOf": [
               {
                 "properties": {
                   "end": {
@@ -517,17 +398,19 @@
                 "minItems": 2,
                 "type": "array"
               }
-            ]
+            ],
+            "description": "1-based DMS window <=64 cols."
           },
-          "top_k": {
-            "description": "Top-k (1..=64).",
-            "type": "integer"
-          },
-          "vault": {
+          "sequence": {
+            "description": "Single-chain AA, multi-chain FASTA, or ':' chains.",
             "type": "string"
           },
-          "where": {
-            "description": "Optional SQL-like metadata filter expression or prior @h_xxxx result handle to scope homolog/cluster selection.",
+          "translate_dna": {
+            "description": "Translate coding DNA via longest ORF.",
+            "type": "boolean"
+          },
+          "vault": {
+            "description": "Vault name.",
             "type": "string"
           }
         },

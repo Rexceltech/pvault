@@ -19,7 +19,7 @@ use crate::McpServer;
 use crate::protocol::MAX_INLINE_SEQ_CHARS;
 use pvault_core::types::{ClusterId, SeqId};
 use pvault_query::dsl::FilterExpr;
-use pvault_query::reader::{ClusterSelector, MsaSubsamplingMode};
+use pvault_query::reader::ClusterSelector;
 use pvault_query::service::{MetadataFilterSpec, VaultService};
 use pvault_storage::backend::VaultStorage;
 use roaring::RoaringBitmap;
@@ -39,13 +39,6 @@ pub(super) fn is_pvault_lookup_record<S: VaultStorage>(
                     .get_accession(sid)
                     .is_ok_and(|a| a == rec.accession)
         })
-}
-
-pub(super) fn parse_subsampling_mode(raw: Option<&str>) -> MsaSubsamplingMode {
-    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return MsaSubsamplingMode::TopIdentity;
-    };
-    MsaSubsamplingMode::parse_spec(s, 128).unwrap_or(MsaSubsamplingMode::TopIdentity)
 }
 
 #[inline]

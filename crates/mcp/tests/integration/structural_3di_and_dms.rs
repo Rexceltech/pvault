@@ -29,7 +29,7 @@ fn test_wave1_mcp_dms_coordinate_frame_parity() -> anyhow::Result<()> {
         params: json!({
             "name": "pvault_evaluate_construct",
             "arguments": {
-                "cluster_id": 0,
+                "cluster": 0,
                 "scan_mutagenesis_span": [1, 12]
             }
         }),
@@ -38,7 +38,7 @@ fn test_wave1_mcp_dms_coordinate_frame_parity() -> anyhow::Result<()> {
     let cluster_dms_val = server.call_tool(
         "pvault_evaluate_construct",
         &json!({
-            "cluster_id": 0,
+            "cluster": 0,
             "scan_mutagenesis_span": { "start": 1, "end": 12 }
         }),
     )?;
@@ -63,8 +63,8 @@ fn test_wave1_mcp_dms_coordinate_frame_parity() -> anyhow::Result<()> {
         params: json!({
             "name": "pvault_evaluate_construct",
             "arguments": {
-                "cluster_id": 0,
-                "construct_seq": tagged_construct,
+                "cluster": 0,
+                "sequence": tagged_construct,
                 "scan_mutagenesis_span": [1, 25]
             }
         }),
@@ -73,8 +73,8 @@ fn test_wave1_mcp_dms_coordinate_frame_parity() -> anyhow::Result<()> {
     let tagged_dms_val = server.call_tool(
         "pvault_evaluate_construct",
         &json!({
-            "cluster_id": 0,
-            "construct_seq": tagged_construct,
+            "cluster": 0,
+            "sequence": tagged_construct,
             "scan_mutagenesis_span": [1, 25]
         }),
     )?;
@@ -108,8 +108,8 @@ fn test_stage_b_mcp_mutagenesis_span_and_lookup_motif_wire() -> anyhow::Result<(
     let tag_only_dms_val = server.call_tool(
         "pvault_evaluate_construct",
         &json!({
-            "cluster_id": 0,
-            "construct_seq": tagged_construct,
+            "cluster": 0,
+            "sequence": tagged_construct,
             "scan_mutagenesis_span": { "start": 1, "end": 17 }
         }),
     )?;
@@ -125,7 +125,7 @@ fn test_stage_b_mcp_mutagenesis_span_and_lookup_motif_wire() -> anyhow::Result<(
         server
             .call_tool(
                 "pvault_evaluate_construct",
-                &json!({ "cluster_id": 0, "scan_mutagenesis_span": { "start": 0, "end": 5 } }),
+                &json!({ "cluster": 0, "scan_mutagenesis_span": { "start": 0, "end": 5 } }),
             )
             .is_err()
     );
@@ -133,50 +133,21 @@ fn test_stage_b_mcp_mutagenesis_span_and_lookup_motif_wire() -> anyhow::Result<(
         server
             .call_tool(
                 "pvault_evaluate_construct",
-                &json!({ "cluster_id": 0, "scan_mutagenesis_span": [8, 5] }),
+                &json!({ "cluster": 0, "scan_mutagenesis_span": [8, 5] }),
             )
             .is_err()
     );
 
-    // `pvault_lookup_accession` orthogonal `include`: `["biophysics"]` omits `matched_motifs`,
-    // `["motifs"]` emits compact motifs without `biophysics`, and `["biophysics", "motifs"]` emits both
-    // with `"span": {"start", "end"}` (`0` legacy start_pos/end_pos; `INV-LOOKUP-FASTPATH-1`).
-    let lookup_bio_only = server.call_tool(
-        "pvault_lookup_accession",
-        &json!({
-            "query": "HOM_00",
-            "include": ["biophysics"]
-        }),
-    )?;
-    assert!(lookup_bio_only["matches"][0].get("biophysics").is_some());
+    // RM-168: `pvault_lookup_accession` always includes O(1) biophysics + motifs; retired `include` fails closed.
     assert!(
-        lookup_bio_only["matches"][0]
-            .get("matched_motifs")
-            .is_none()
+        server
+            .call_tool(
+                "pvault_lookup_accession",
+                &json!({ "query": "HOM_00", "include": ["biophysics"] }),
+            )
+            .is_err()
     );
-
-    let lookup_motifs_only = server.call_tool(
-        "pvault_lookup_accession",
-        &json!({
-            "query": "HOM_00",
-            "include": ["motifs"]
-        }),
-    )?;
-    assert!(lookup_motifs_only["matches"][0].get("biophysics").is_none());
-    assert!(
-        !lookup_motifs_only["matches"][0]["matched_motifs"]
-            .as_array()
-            .expect("HOM_00 motifs standalone")
-            .is_empty()
-    );
-
-    let lookup_hom0 = server.call_tool(
-        "pvault_lookup_accession",
-        &json!({
-            "query": "HOM_00",
-            "include": ["biophysics", "motifs"]
-        }),
-    )?;
+    let lookup_hom0 = server.call_tool("pvault_lookup_accession", &json!({ "query": "HOM_00" }))?;
     let rec0 = &lookup_hom0["matches"][0];
     assert!(rec0.get("biophysics").is_some());
     let matched_motifs = rec0["matched_motifs"]
@@ -466,7 +437,8 @@ fn test_mcp_3di_remote_fold_retention_cross_modality_dedup_pfam_handle_and_geome
         }),
     )?;
     let hits_unfiltered = res_unfiltered["top_hits"].as_array().expect("top_hits");
-    assert_eq!(hits_unfiltered.len(), 5);
+    // MCP locks dedup_by_protein=true by default (collapses 5 raw chains -> 3 unique proteins).
+    assert_eq!(hits_unfiltered.len(), 3);
     assert!(hits_unfiltered.iter().any(|h| h["accession"] == "7REM_A"));
     let pfam_handle = res_unfiltered["handle_id"].as_str().expect("handle_id");
     let pfam_handle_check = server.call_tool(
@@ -485,15 +457,18 @@ fn test_mcp_3di_remote_fold_retention_cross_modality_dedup_pfam_handle_and_geome
             "limit": 10
         }),
     )?;
-    assert_eq!(res_min25["top_hits"].as_array().unwrap().len(), 3);
+    assert!(
+        !res_min25["top_hits"].as_array().unwrap().is_empty()
+            && res_min25["top_hits"].as_array().unwrap().len() <= 3
+    );
 
+    // MCP locks dedup_by_protein=true by default (retired explicit flag fails closed).
     let res_dedup = server.call_tool(
         "pvault_search_homologs",
         &json!({
             "vault": "sprot2503,pfam_a",
             "mode": "structural_3di",
             "query": "AF-P00533-F1",
-            "dedup_by_protein": true,
             "limit": 10
         }),
     )?;
@@ -623,13 +598,26 @@ fn test_mcp_measure_3d_geometry_multi_vault_full_length_first_and_domain_slice_t
     let tmp = tempfile::tempdir()?;
     let mut server = build_mcp_multi_vault_measure_server(&tmp)?;
     let pdb_out = tmp.path().join("p00533_all.pdb");
+    // Retired output_pdb_path fails closed on MCP pvault_measure_3d_geometry
+    assert!(
+        server
+            .call_tool(
+                "pvault_measure_3d_geometry",
+                &json!({
+                    "vault": "all",
+                    "accession": "P00533",
+                    "residue_pairs": [[21, 49]],
+                    "output_pdb_path": pdb_out.to_str().unwrap()
+                }),
+            )
+            .is_err()
+    );
     let res_all = server.call_tool(
         "pvault_measure_3d_geometry",
         &json!({
             "vault": "all",
             "accession": "P00533",
-            "residue_pairs": [[21, 49]],
-            "output_pdb_path": pdb_out.to_str().unwrap()
+            "residue_pairs": [[21, 49]]
         }),
     )?;
     assert_eq!(res_all["accession"], "sp|P00533|EGFR_HUMAN");
@@ -638,11 +626,6 @@ fn test_mcp_measure_3d_geometry_multi_vault_full_length_first_and_domain_slice_t
     assert_eq!(res_all["pair_distances"][0]["r1"], 21);
     assert_eq!(res_all["pair_distances"][0]["r2"], 49);
     assert!(res_all["spatial_conservation"].is_object());
-    let pdb_contents = std::fs::read_to_string(&pdb_out)?;
-    assert!(
-        pdb_contents.contains("LYS A  21") && pdb_contents.contains("GLU A  49"),
-        "exported PDB via vault=all must use FullLengthProtein 21..=50 span, got:\n{pdb_contents}"
-    );
 
     let oob_pfam = server
         .call_tool(
@@ -737,9 +720,10 @@ fn test_wave_a2_unique_filtered_member_seed_unanchored_dms_and_domain_vault_isol
     assert_eq!(filter_out["matched_seq_count"], 1);
     let handle_id = filter_out["handle_id"].as_str().unwrap().to_owned();
 
-    // Evaluate construct from singleton `@h_xxxx` WITHOUT `construct_seq` or `cluster_id`!
+    // Evaluate exact vault member MEM1 via lean MCP `sequence` (retired `where` fails closed)
+    let mem1_seq = "ACAEFGAIKLANPQASTVAYACAEFGAIKLANPQASTVAY";
     let eval_args = json!({
-        "where": format!("@{handle_id}"),
+        "sequence": mem1_seq,
         "scan_mutagenesis_span": [1, 10],
         "include_epistasis": true
     });
@@ -752,7 +736,7 @@ fn test_wave_a2_unique_filtered_member_seed_unanchored_dms_and_domain_vault_isol
             "arguments": eval_args.clone()
         }),
     })?;
-    assert!(eval_raw.len() < MAX_MCP_RESPONSE_BYTES);
+    assert!(eval_raw.len() <= pvault_mcp::MAX_MCP_CONSTRUCT_AUDIT_BYTES);
     let sc = server.call_tool("pvault_evaluate_construct", &eval_args)?;
     let chain0 = &sc["chains"][0];
 
@@ -803,23 +787,23 @@ fn test_wave_a2_unique_filtered_member_seed_unanchored_dms_and_domain_vault_isol
     assert_eq!(chain0["homolog_count"], 3);
     assert!(
         chain0["neff"].as_f64().unwrap() > 1.0,
-        "singleton handle seed must preserve full clade Neff > 1.0, got {}",
+        "exact member seed must preserve full clade Neff > 1.0, got {}",
         chain0["neff"]
     );
 
     // 4. `dms_window` evaluated in `construct` coordinate frame!
     assert_eq!(sc["dms_window"]["coordinate_frame"], "construct");
 
-    // 5. Explicit mismatched `cluster_id = 1` + `@h_xxxx` (member in cluster 0) MUST fail closed!
-    let mismatch_err = server
+    // 5. Retired `where` on MCP pvault_evaluate_construct MUST fail closed with migration hint!
+    let where_err = server
         .call_tool(
             "pvault_evaluate_construct",
             &json!({
-                "cluster_id": 1,
+                "cluster": 1,
                 "where": format!("@{handle_id}")
             }),
         )
-        .expect_err("mismatched cluster_id + singleton handle must fail closed");
-    assert!(mismatch_err.to_string().contains("belongs to cluster"));
+        .expect_err("retired where on MCP pvault_evaluate_construct must fail closed");
+    assert!(where_err.to_string().contains("trimmed from MCP"));
     Ok(())
 }

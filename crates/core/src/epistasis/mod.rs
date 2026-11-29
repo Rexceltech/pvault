@@ -221,6 +221,7 @@ pub mod indel_3d;
 mod indel_hmm;
 pub mod mpnn_ensemble;
 mod msa_mi;
+pub mod mutation_spec;
 mod parsers;
 mod potts;
 mod pvep_wire;
@@ -260,6 +261,10 @@ pub use self::mpnn_ensemble::{
     scan_windowed_dms_mpnn_3d_only_with_extra_locks,
 };
 pub use self::msa_mi::*;
+pub use self::mutation_spec::{
+    MAX_MUTATION_LABEL_BYTES, MutationEditOp, MutationSpecError, ParsedMutationSpec,
+    apply_mutation_edits, materialize_mutation_specs, parse_mutation_spec,
+};
 pub use self::parsers::*;
 pub use self::potts::*;
 pub use self::pvep_wire::*;

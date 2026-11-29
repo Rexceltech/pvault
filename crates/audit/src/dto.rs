@@ -1585,6 +1585,10 @@ pub struct ConstructAuditQuery<'a> {
     pub detail: AuditDetailLevel,
     pub include_curves: bool,
     pub batch_construct_seqs: Option<&'a [String]>,
+    /// Optional parent-relative mutation shorthand specs (`1..=128`, e.g. `"V01:S100R"`,
+    /// `"V02:A42V:K89E"`, `"V03:del54-56"`), mutually exclusive with `batch_construct_seqs`
+    /// (`INV-MUTATION-SPEC-SSOT-3`).
+    pub mutations: Option<&'a [String]>,
     pub dms_span: Option<ConstructSpan1>,
     /// Optional coding-DNA input translation mode (defaults to `Off` across CLI/MCP/REST/SDK).
     pub dna_input_mode: pvault_core::dna::DnaInputMode,
@@ -1857,6 +1861,7 @@ impl<'a> ConstructAuditQuery<'a> {
                 ConstructAuditDefaults::DETAIL,
             ),
             batch_construct_seqs: None,
+            mutations: None,
             dms_span: None,
             dna_input_mode: ConstructAuditDefaults::DNA_INPUT_MODE,
             emit_dna: DnaEmitMode::from_bool(ConstructAuditDefaults::EMIT_DNA),

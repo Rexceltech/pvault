@@ -145,21 +145,21 @@ fn test_wave3_mcp_evaluate_construct_domain_envelope_longest_idr_and_cys_scrub_p
         method: "tools/call".to_owned(),
         params: json!({
             "name": "pvault_evaluate_construct",
-            "arguments": { "cluster_id": 0, "construct_seq": kinb3 }
+            "arguments": { "cluster": 0, "sequence": kinb3 }
         }),
     })?;
     assert!(raw_kinb3.len() < MAX_MCP_RESPONSE_BYTES);
     assert!(!raw_kinb3.contains("metal_coordinated_residues"));
     let kinb3_val = server.call_tool(
         "pvault_evaluate_construct",
-        &json!({ "cluster_id": 0, "construct_seq": kinb3 }),
+        &json!({ "cluster": 0, "sequence": kinb3 }),
     )?;
     assert!(kinb3_val["chains"][0].get("violations").is_none());
 
     let kinb2_del = format!("{}{}", &kinb2[..139], &kinb2[155..]);
     let del_val = server.call_tool(
         "pvault_evaluate_construct",
-        &json!({ "cluster_id": 0, "construct_seq": kinb2_del }),
+        &json!({ "cluster": 0, "sequence": kinb2_del }),
     )?;
     let viols = del_val["chains"][0]["violations"]
         .as_array()
@@ -174,7 +174,7 @@ fn test_wave3_mcp_evaluate_construct_domain_envelope_longest_idr_and_cys_scrub_p
 
     let gcn4_val = server.call_tool(
         "pvault_evaluate_construct",
-        &json!({ "cluster_id": 0, "construct_seq": gcn4 }),
+        &json!({ "cluster": 0, "sequence": gcn4 }),
     )?;
     assert_eq!(
         gcn4_val["chains"][0]["longest_idr"].as_u64().unwrap_or(0),
@@ -183,7 +183,7 @@ fn test_wave3_mcp_evaluate_construct_domain_envelope_longest_idr_and_cys_scrub_p
     let idr_1d = format!("PEDSQEPKSEDSQEPKSEDSQEPKSEDSQEPKSEDSQEPKSEDSQEPKSEDSQEP{flz1}");
     let flz1_val = server.call_tool(
         "pvault_evaluate_construct",
-        &json!({ "cluster_id": 0, "construct_seq": idr_1d }),
+        &json!({ "cluster": 0, "sequence": idr_1d }),
     )?;
     assert!(flz1_val["chains"][0]["longest_idr"].as_u64().unwrap_or(0) >= 45);
     assert!(
@@ -219,13 +219,13 @@ fn test_wave4_mcp_evaluate_construct_severity_tier_and_znf_anchor_parity() -> an
         method: "tools/call".to_owned(),
         params: json!({
             "name": "pvault_evaluate_construct",
-            "arguments": { "cluster_id": 0, "construct_seq": seq_cons_str }
+            "arguments": { "cluster": 0, "sequence": seq_cons_str }
         }),
     })?;
     assert!(raw_warn.len() < MAX_MCP_RESPONSE_BYTES);
     let warn_val = server.call_tool(
         "pvault_evaluate_construct",
-        &json!({ "cluster_id": 0, "construct_seq": seq_cons_str }),
+        &json!({ "cluster": 0, "sequence": seq_cons_str }),
     )?;
     assert_eq!(warn_val["status"].as_str(), Some("warning"));
     assert_eq!(warn_val["error_count"].as_u64(), Some(0));
@@ -252,13 +252,13 @@ fn test_wave4_mcp_evaluate_construct_severity_tier_and_znf_anchor_parity() -> an
         method: "tools/call".to_owned(),
         params: json!({
             "name": "pvault_evaluate_construct",
-            "arguments": { "cluster_id": 0, "construct_seq": seq_dfg_str }
+            "arguments": { "cluster": 0, "sequence": seq_dfg_str }
         }),
     })?;
     assert!(raw_err.len() < MAX_MCP_RESPONSE_BYTES);
     let err_val = server.call_tool(
         "pvault_evaluate_construct",
-        &json!({ "cluster_id": 0, "construct_seq": seq_dfg_str }),
+        &json!({ "cluster": 0, "sequence": seq_dfg_str }),
     )?;
     assert_eq!(err_val["status"].as_str(), Some("error"));
     assert!(err_val["error_count"].as_u64().unwrap_or(0) >= 1);
@@ -275,13 +275,13 @@ fn test_wave4_mcp_evaluate_construct_severity_tier_and_znf_anchor_parity() -> an
         method: "tools/call".to_owned(),
         params: json!({
             "name": "pvault_evaluate_construct",
-            "arguments": { "cluster_id": 1, "construct_seq": flz1 }
+            "arguments": { "cluster": 1, "sequence": flz1 }
         }),
     })?;
     assert!(raw_flz1.len() < MAX_MCP_RESPONSE_BYTES);
     let flz1_mcp = server.call_tool(
         "pvault_evaluate_construct",
-        &json!({ "cluster_id": 1, "construct_seq": flz1 }),
+        &json!({ "cluster": 1, "sequence": flz1 }),
     )?;
     assert!(
         !flz1_mcp["chains"][0]["soluble_core_crop"]["crop_applied"]
@@ -413,8 +413,8 @@ fn test_wave6_mcp_evaluate_construct_3d_crop_and_cropped_buffer_audit() -> anyho
     let flz1_3d_mcp = server_3d.call_tool(
         "pvault_evaluate_construct",
         &json!({
-            "cluster_id": 1,
-            "construct_seq": flz1,
+            "cluster": 1,
+            "sequence": flz1,
             "output_path": flz1_3d_out.to_string_lossy(),
         }),
     )?;
@@ -490,9 +490,8 @@ fn test_service_vs_mcp_evaluate_construct_pdom_linker_parity() -> anyhow::Result
     let mcp_val = mcp.call_tool(
         "pvault_evaluate_construct",
         &json!({
-            "fasta_query": fasta,
+            "sequence": fasta,
             "include_epistasis": true,
-            "max_active_cols": 8,
         }),
     )?;
     let svc_linkers = serde_json::to_value(&svc_report.chains[0].inter_domain_linkers)?;
@@ -524,13 +523,13 @@ fn test_wave5_mcp_unanchored_info_tier_opt_in_rescue_and_16_chain_budget() -> an
         method: "tools/call".to_owned(),
         params: json!({
             "name": "pvault_evaluate_construct",
-            "arguments": { "fasta_query": unanchored_fasta }
+            "arguments": { "sequence": unanchored_fasta }
         }),
     })?;
     assert!(raw_unanchored.len() < MAX_MCP_RESPONSE_BYTES);
     let unanchored_val = server.call_tool(
         "pvault_evaluate_construct",
-        &json!({ "fasta_query": unanchored_fasta }),
+        &json!({ "sequence": unanchored_fasta }),
     )?;
     assert_eq!(unanchored_val["error_count"].as_u64(), Some(1));
     assert_eq!(unanchored_val["cluster_id"].as_u64(), Some(0));
@@ -550,7 +549,7 @@ fn test_wave5_mcp_unanchored_info_tier_opt_in_rescue_and_16_chain_budget() -> an
     let diverged_fasta = format!(">unanchored_homolog [COFACTOR=Mg(2+)]\n{diverged_seq}");
     let diverged_val = server.call_tool(
         "pvault_evaluate_construct",
-        &json!({ "fasta_query": diverged_fasta }),
+        &json!({ "sequence": diverged_fasta }),
     )?;
     assert_eq!(diverged_val["error_count"].as_u64(), Some(0));
     assert!(diverged_val["info_count"].as_u64().unwrap_or(0) >= 2);
@@ -568,7 +567,7 @@ fn test_wave5_mcp_unanchored_info_tier_opt_in_rescue_and_16_chain_budget() -> an
         method: "tools/call".to_owned(),
         params: json!({
             "name": "pvault_evaluate_construct",
-            "arguments": { "fasta_query": fasta_16 }
+            "arguments": { "sequence": fasta_16 }
         }),
     })?;
     assert!(
@@ -595,6 +594,72 @@ fn read_mcp_resource_json(
     Ok((raw.len(), parsed))
 }
 
+fn unwrap_rpc_payload(raw_rpc: &str) -> anyhow::Result<Value> {
+    let rpc: Value = serde_json::from_str(raw_rpc)?;
+    Ok(rpc["result"]
+        .get("structuredContent")
+        .cloned()
+        .unwrap_or_else(|| {
+            serde_json::from_str(
+                rpc["result"]["content"][0]["text"]
+                    .as_str()
+                    .expect("content text"),
+            )
+            .expect("parse text summary")
+        }))
+}
+
+fn assert_audit_drilldown_resources(
+    server: &mut McpServer<LocalMmapStorage>,
+    handle: &str,
+    spilled_bytes: &[u8],
+) -> anyhow::Result<()> {
+    for uri in [
+        format!("pvault://audit/@{handle}/chain/1"),
+        format!("pvault://audit/@{handle}/issues"),
+        format!("pvault://audit/@{handle}/diagnostics"),
+        format!("pvault://audit/@{handle}/variants"),
+        format!("pvault://audit/@{handle}/leaderboard?offset=0&limit=32"),
+        format!("pvault://audit/@{handle}/post_crop"),
+        format!("pvault://audit/@{handle}/raw"),
+        format!("pvault://audit/@{handle}/raw?offset=0&limit=512"),
+    ] {
+        let (n_bytes, parsed) = read_mcp_resource_json(server, 602, &uri)?;
+        assert!(n_bytes <= pvault_mcp::MAX_MCP_CONSTRUCT_AUDIT_BYTES);
+        assert!(
+            parsed.get("error").is_none(),
+            "resource {uri} failed: {parsed}"
+        );
+    }
+
+    let (_, raw_full_rpc) =
+        read_mcp_resource_json(server, 6025, &format!("pvault://audit/@{handle}/raw"))?;
+    let raw_slice: Value = serde_json::from_str(
+        raw_full_rpc["result"]["contents"][0]["text"]
+            .as_str()
+            .expect("raw text"),
+    )?;
+    assert_eq!(
+        raw_slice["total_bytes"].as_u64(),
+        Some(spilled_bytes.len() as u64)
+    );
+    let raw_chunk = raw_slice["chunk"].as_str().expect("chunk").as_bytes();
+    assert!(!raw_chunk.is_empty());
+    assert_eq!(
+        raw_slice["returned_bytes"].as_u64(),
+        Some(raw_chunk.len() as u64)
+    );
+    assert_eq!(
+        raw_slice["has_more"].as_bool(),
+        Some(raw_chunk.len() < spilled_bytes.len())
+    );
+    assert_eq!(raw_chunk, &spilled_bytes[..raw_chunk.len()]);
+
+    let (_, missing_rpc) = read_mcp_resource_json(server, 603, "pvault://audit/@a_9999/issues")?;
+    assert_eq!(missing_rpc["error"]["code"].as_i64(), Some(-32602));
+    Ok(())
+}
+
 #[test]
 fn test_pass2_mcp_summary_spill_and_all_drilldown_resources() -> anyhow::Result<()> {
     let flz1 = concat!(
@@ -605,6 +670,9 @@ fn test_pass2_mcp_summary_spill_and_all_drilldown_resources() -> anyhow::Result<
     let tmp = tempfile::tempdir()?;
     let (mut server, seq0) = build_wave4_mcp_server(tmp.path(), flz1)?;
     let out_file = tmp.path().join("explicit_summary_spill.json");
+    let wt1 = seq0.as_bytes()[0] as char;
+    let alt1 = if wt1 == 'A' { 'V' } else { 'A' };
+    let muts_128: Vec<String> = (0..128).map(|i| format!("V{i:03}:{wt1}1{alt1}")).collect();
 
     let raw_sum = server.handle_jsonrpc(JsonRpcRequest {
         jsonrpc: "2.0".to_owned(),
@@ -613,17 +681,22 @@ fn test_pass2_mcp_summary_spill_and_all_drilldown_resources() -> anyhow::Result<
         params: json!({
             "name": "pvault_evaluate_construct",
             "arguments": {
-                "cluster_id": 0,
-                "construct_seq": seq0,
-                "detail": "summary",
+                "cluster": 0,
+                "sequence": seq0,
+                "mutations": muts_128,
+                "scan_mutagenesis_span": [1, 20],
+                "include_epistasis": true,
+                "include_rescue": true,
                 "output_path": out_file.to_string_lossy()
             }
         }),
     })?;
     assert!(raw_sum.len() < pvault_mcp::MAX_MCP_AUDIT_SUMMARY_BYTES);
-    let sum_rpc: Value = serde_json::from_str(&raw_sum)?;
-    let sc = &sum_rpc["result"]["structuredContent"];
-    assert_eq!(sc["summary_reason"].as_str(), Some("requested_summary"));
+    let sc = unwrap_rpc_payload(&raw_sum)?;
+    assert_eq!(
+        sc["summary_reason"].as_str(),
+        Some("payload_exceeded_budget")
+    );
     assert_eq!(
         sc["report_path"].as_str(),
         Some(out_file.to_string_lossy().as_ref())
@@ -653,43 +726,7 @@ fn test_pass2_mcp_summary_spill_and_all_drilldown_resources() -> anyhow::Result<
         .expect("report_handle")
         .to_owned();
     assert!(handle.starts_with("a_"));
-    for uri in [
-        format!("pvault://audit/@{handle}/chain/1"),
-        format!("pvault://audit/@{handle}/issues"),
-        format!("pvault://audit/@{handle}/diagnostics"),
-        format!("pvault://audit/@{handle}/variants"),
-        format!("pvault://audit/@{handle}/post_crop"),
-        format!("pvault://audit/@{handle}/raw"),
-        format!("pvault://audit/@{handle}/raw?offset=0&limit=512"),
-    ] {
-        let (n_bytes, parsed) = read_mcp_resource_json(&mut server, 602, &uri)?;
-        assert!(n_bytes <= pvault_mcp::MAX_MCP_CONSTRUCT_AUDIT_BYTES);
-        assert!(
-            parsed.get("error").is_none(),
-            "resource {uri} failed: {parsed}"
-        );
-    }
-
-    let (_, raw_full_rpc) =
-        read_mcp_resource_json(&mut server, 6025, &format!("pvault://audit/@{handle}/raw"))?;
-    let raw_slice: Value = serde_json::from_str(
-        raw_full_rpc["result"]["contents"][0]["text"]
-            .as_str()
-            .expect("raw text"),
-    )?;
-    assert_eq!(
-        raw_slice["total_bytes"].as_u64(),
-        Some(spilled_bytes.len() as u64)
-    );
-    assert_eq!(
-        raw_slice["chunk"].as_str().expect("chunk").as_bytes(),
-        spilled_bytes.as_slice()
-    );
-
-    let (_, missing_rpc) =
-        read_mcp_resource_json(&mut server, 603, "pvault://audit/@a_9999/issues")?;
-    assert_eq!(missing_rpc["error"]["code"].as_i64(), Some(-32602));
-    Ok(())
+    assert_audit_drilldown_resources(&mut server, &handle, &spilled_bytes)
 }
 
 #[test]
@@ -701,13 +738,18 @@ fn test_pass2_mcp_audit_handle_lru_eviction_and_remote_sink_isolation() -> anyho
     );
     let tmp = tempfile::tempdir()?;
     let (mut server, seq0) = build_wave4_mcp_server(tmp.path(), flz1)?;
+    let wt1 = seq0.as_bytes()[0] as char;
+    let alt1 = if wt1 == 'A' { 'V' } else { 'A' };
+    let muts_64: Vec<String> = (0..64).map(|i| format!("V{i:02}:{wt1}1{alt1}")).collect();
 
     let first = server.call_tool(
         "pvault_evaluate_construct",
         &json!({
-            "cluster_id": 0,
-            "construct_seq": seq0,
-            "detail": "summary",
+            "cluster": 0,
+            "sequence": seq0,
+            "mutations": muts_64,
+            "scan_mutagenesis_span": [1, 20],
+            "include_epistasis": true,
             "output_path": tmp.path().join("lru_first.json").to_string_lossy()
         }),
     )?;
@@ -717,9 +759,11 @@ fn test_pass2_mcp_audit_handle_lru_eviction_and_remote_sink_isolation() -> anyho
         let val = server.call_tool(
             "pvault_evaluate_construct",
             &json!({
-                "cluster_id": 0,
-                "construct_seq": seq0,
-                "detail": "summary",
+                "cluster": 0,
+                "sequence": seq0,
+                "mutations": muts_64,
+                "scan_mutagenesis_span": [1, 20],
+                "include_epistasis": true,
                 "output_path": tmp.path().join(format!("lru_{step}.json")).to_string_lossy()
             }),
         )?;
@@ -758,8 +802,8 @@ fn test_pass2_mcp_audit_handle_lru_eviction_and_remote_sink_isolation() -> anyho
         params: json!({
             "name": "pvault_evaluate_construct",
             "arguments": {
-                "cluster_id": 0,
-                "construct_seq": seq0,
+                "cluster": 0,
+                "sequence": seq0,
                 "output_path": forbidden_path.to_string_lossy()
             }
         }),
@@ -775,7 +819,13 @@ fn test_pass2_mcp_audit_handle_lru_eviction_and_remote_sink_isolation() -> anyho
 
     let remote_val = remote.call_tool(
         "pvault_evaluate_construct",
-        &json!({ "cluster_id": 0, "construct_seq": seq0, "detail": "summary" }),
+        &json!({
+            "cluster": 0,
+            "sequence": seq0,
+            "mutations": muts_64,
+            "scan_mutagenesis_span": [1, 20],
+            "include_epistasis": true
+        }),
     )?;
     assert_eq!(
         remote_val["download_url"].as_str(),
@@ -822,7 +872,7 @@ fn test_pass2_mcp_16_chain_oversized_summary_strictly_under_8k_wire_envelope() -
         method: "tools/call".to_owned(),
         params: json!({
             "name": "pvault_evaluate_construct",
-            "arguments": { "fasta_query": fasta_16 }
+            "arguments": { "sequence": fasta_16 }
         }),
     })?;
     assert!(
@@ -877,10 +927,7 @@ fn test_wave2_pr6_mcp_dna_schema_budget_and_default_zero_overhead() -> anyhow::R
         pvault_mcp::MAX_MCP_TOOLS_LIST_BYTES
     );
 
-    let default_val = server.call_tool(
-        "pvault_evaluate_construct",
-        &json!({ "construct_seq": ubq }),
-    )?;
+    let default_val = server.call_tool("pvault_evaluate_construct", &json!({ "sequence": ubq }))?;
     assert!(
         default_val.get("dna").is_none(),
         "default emit_dna=false must omit dna field"
@@ -924,11 +971,10 @@ fn test_wave2_pr6_mcp_dna_io_strict_16k_spill_and_resource_drilldown() -> anyhow
         params: json!({
             "name": "pvault_evaluate_construct",
             "arguments": {
-                "construct_seq": long_dna,
+                "sequence": long_dna,
                 "host": "e_coli",
-                "dna_input_mode": "longest_orf",
-                "emit_dna": true,
-                "avoid_enzymes": ["BsaI", "EcoRI"]
+                "translate_dna": true,
+                "emit_dna": true
             }
         }),
     })?;
@@ -1018,7 +1064,7 @@ fn test_wave2_pr6_mcp_dna_remote_disabled_handle_spill_under_16k() -> anyhow::Re
         params: json!({
             "name": "pvault_evaluate_construct",
             "arguments": {
-                "construct_seq": long_protein,
+                "sequence": long_protein,
                 "host": "e_coli",
                 "emit_dna": true
             }
@@ -1102,9 +1148,9 @@ fn test_wave2_pr6_mcp_dna_summary_drilldown_uses_actual_chain_id_for_mixed_multi
         params: json!({
             "name": "pvault_evaluate_construct",
             "arguments": {
-                "construct_seq": mixed_fasta,
+                "sequence": mixed_fasta,
                 "host": "e_coli",
-                "dna_input_mode": "longest_orf",
+                "translate_dna": true,
                 "emit_dna": false
             }
         }),

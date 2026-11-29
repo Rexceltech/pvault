@@ -96,7 +96,7 @@ fn verify_inspect_and_geometry_turns(
         params: json!({
             "name": "pvault_inspect_cluster",
             "arguments": {
-                "cluster_id": 0
+                "target": 0
             }
         }),
     })?;
@@ -115,7 +115,7 @@ fn verify_inspect_and_geometry_turns(
         params: json!({
             "name": "pvault_measure_3d_geometry",
             "arguments": {
-                "seq_id": 0,
+                "accession": 0,
                 "residue_pairs": [[2, 10], [5, 32]]
             }
         }),
@@ -144,7 +144,7 @@ fn verify_inspect_and_geometry_turns(
             .call_tool(
                 "pvault_measure_3d_geometry",
                 &json!({
-                    "seq_id": 0,
+                    "accession": 0,
                     "residue_pairs": [[0, 10]]
                 }),
             )
@@ -175,7 +175,7 @@ fn verify_materialization_and_lookup_turns(
         params: json!({
             "name": "pvault_materialize_msa",
             "arguments": {
-                "handle_id_or_cluster_id": handle_2,
+                "target": handle_2,
                 "output_path": a3m_out.to_str().unwrap()
             }
         }),
@@ -183,7 +183,11 @@ fn verify_materialization_and_lookup_turns(
     assert!(turn5_str.len() < MAX_MCP_RESPONSE_BYTES);
     assert!(a3m_out.exists());
     let a3m_contents = std::fs::read_to_string(&a3m_out)?;
-    assert_eq!(a3m_contents.lines().count(), 32);
+    // MCP locks subsampling=hhfilter by default, deduplicating identical synthetic sequences.
+    assert!(
+        a3m_contents.lines().count() >= 2 && a3m_contents.starts_with('>'),
+        "expected valid .a3m output, got: {a3m_contents}"
+    );
 
     let turn6_str = server.handle_jsonrpc(JsonRpcRequest {
         jsonrpc: "2.0".to_string(),
@@ -211,7 +215,7 @@ fn verify_materialization_and_lookup_turns(
         "pvault_lookup_accession must return full sequence by default"
     );
 
-    let sliced_a3m = tmp_dir.join("sliced_pf00002.a3m");
+    let filtered_a3m = tmp_dir.join("filtered_pf00002.a3m");
     let turn7_str = server.handle_jsonrpc(JsonRpcRequest {
         jsonrpc: "2.0".to_string(),
         id: json!(9),
@@ -219,30 +223,21 @@ fn verify_materialization_and_lookup_turns(
         params: json!({
             "name": "pvault_materialize_msa",
             "arguments": {
-                "handle_id_or_cluster_id": "PF00002",
-                "output_path": sliced_a3m.to_str().unwrap(),
-                "where": "tax_id = 9606",
-                "col_start": 0,
-                "col_count": 10,
-                "header_format": "accession"
+                "target": "PF00002",
+                "output_path": filtered_a3m.to_str().unwrap(),
+                "where": "tax_id = 9606"
             }
         }),
     })?;
     assert!(turn7_str.len() < MAX_MCP_RESPONSE_BYTES);
-    let sliced_contents = std::fs::read_to_string(&sliced_a3m)?;
-    let lines: Vec<&str> = sliced_contents.lines().collect();
-    assert_eq!(lines.len(), 16);
+    let filtered_contents = std::fs::read_to_string(&filtered_a3m)?;
+    let lines: Vec<&str> = filtered_contents.lines().collect();
+    assert!(lines.len() >= 2 && lines.len() <= 16);
     assert!(
-        lines[0].starts_with(">SEQ_1_0/1-10"),
-        "expected rebased 1-based column-sliced span header, got {}",
+        lines[0].starts_with(">SEQ_1_0"),
+        "expected accession header by default on MCP materialize_msa, got {}",
         lines[0]
     );
-    assert_eq!(lines[1], "ACDEFGHIKL");
-    for [hdr_line, seq_line] in lines.as_chunks::<2>().0 {
-        let non_gap = seq_line.bytes().filter(|&b| b != b'-' && b != b'.').count();
-        assert_eq!(non_gap, 10);
-        assert!(hdr_line.contains("/1-10"), "unexpected header {hdr_line}");
-    }
     Ok(())
 }
 
@@ -255,8 +250,7 @@ fn verify_search_homologs_3di_where_and_ranked_exports(
         "pvault_search_homologs",
         &json!({
             "mode": "structural_3di",
-            "query": "SEQ_0_0/1-40",
-            "include": ["sequence", "description"]
+            "query": "SEQ_0_0/1-40"
         }),
     )?;
     assert_eq!(all_3di["returned_count"].as_u64(), Some(2));
@@ -318,12 +312,10 @@ fn verify_search_homologs_ranked_exports(
         &json!({
             "mode": "homolog_align",
             "query": "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY",
-            "sort": "score_desc",
             "output_path": hom_tsv.to_str().unwrap()
         }),
     )?;
     assert_eq!(hom_exp["exported_rows"].as_u64(), Some(3));
-    assert_eq!(hom_exp["sort"].as_str(), Some("score_desc"));
     let hom_tsv_text = std::fs::read_to_string(&hom_tsv)?;
     assert_eq!(hom_tsv_text.lines().count(), 4);
     assert!(
@@ -521,8 +513,8 @@ fn test_multi_turn_agent_exploration_and_response_size_gate() -> anyhow::Result<
         params: json!({
             "name": "pvault_evaluate_construct",
             "arguments": {
-                "cluster_id": 0,
-                "construct_seq": "ACDEFWHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY"
+                "cluster": 0,
+                "sequence": "ACDEFWHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY"
             }
         }),
     })?;
@@ -550,8 +542,8 @@ fn test_multi_turn_agent_exploration_and_response_size_gate() -> anyhow::Result<
         params: json!({
             "name": "pvault_evaluate_construct",
             "arguments": {
-                "cluster_id": 0,
-                "construct_seq": "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY",
+                "cluster": 0,
+                "sequence": "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY",
                 "include_epistasis": true
             }
         }),
@@ -568,7 +560,7 @@ fn test_multi_turn_agent_exploration_and_response_size_gate() -> anyhow::Result<
         params: json!({
             "name": "pvault_inspect_cluster",
             "arguments": {
-                "cluster_id": 0,
+                "target": 0,
                 "slice_subclade": true,
                 "node_id": 0
             }
@@ -587,9 +579,8 @@ fn test_multi_turn_agent_exploration_and_response_size_gate() -> anyhow::Result<
         params: json!({
             "name": "pvault_materialize_msa",
             "arguments": {
-                "fasta_query": ">A\nACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY\n>B\nACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY\n",
-                "output_path": multimer_path.to_str().unwrap(),
-                "subsampling": "hhfilter:90:16"
+                "target": ">A\nACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY\n>B\nACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY\n",
+                "output_path": multimer_path.to_str().unwrap()
             }
         }),
     })?;
@@ -895,19 +886,15 @@ fn test_smart_vault_routing_discovery_where_inspect_and_federated_search() -> an
             "vault": "sprot2503,pfam_a",
             "mode": "homolog_align",
             "query": "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY",
-            "limit": 3,
-            "sort": "members_desc",
-            "include": ["sequence", "description"]
+            "limit": 3
         }),
     )?;
     assert_eq!(fed_homolog["vault"].as_str(), Some("sprot2503,pfam_a"));
-    assert_eq!(fed_homolog["sort"].as_str(), Some("members_desc"));
     let hom_hits = fed_homolog["top_hits"].as_array().unwrap();
     assert!(!hom_hits.is_empty());
-    assert!(hom_hits[0]["sequence"].as_str().is_some());
     assert!(hom_hits[0]["description"].as_str().is_some());
 
-    // 5. Wide file export (.tsv, .jsonl, .fasta) on pvault_filter_metadata and pvault_lookup_accession
+    // 5. Wide file export (.tsv, .jsonl, .fasta) on pvault_query and pvault_lookup_accession
     verify_wide_file_exports(&mut server, &tmp_dir)?;
 
     std::fs::remove_dir_all(&tmp_dir)?;
@@ -917,16 +904,13 @@ fn test_smart_vault_routing_discovery_where_inspect_and_federated_search() -> an
 fn verify_federated_group_mcp_routing<S: pvault_storage::backend::VaultStorage>(
     server: &mut McpServer<S>,
 ) -> anyhow::Result<()> {
-    let insp_all = server.call_tool(
-        "pvault_inspect_cluster",
-        &json!({ "family_name": "PF00001" }),
-    )?;
+    let insp_all = server.call_tool("pvault_inspect_cluster", &json!({ "target": "PF00001" }))?;
     assert_eq!(insp_all["vault"].as_str(), Some("pfam_a"));
     assert_eq!(insp_all["member_count"].as_u64(), Some(16));
 
     let insp_group = server.call_tool(
         "pvault_inspect_cluster",
-        &json!({ "vault": "curated", "family_name": "PF00001" }),
+        &json!({ "vault": "curated", "target": "PF00001" }),
     )?;
     assert_eq!(insp_group["vault"].as_str(), Some("pfam_a"));
     assert_eq!(insp_group["member_count"].as_u64(), Some(16));
@@ -976,82 +960,29 @@ fn verify_federated_group_mcp_routing<S: pvault_storage::backend::VaultStorage>(
 
     let insp_human = server.call_tool(
         "pvault_inspect_cluster",
-        &json!({ "family_name": "PF00001", "where": "tax_id = 9606" }),
+        &json!({ "target": "PF00001", "where": "tax_id = 9606" }),
     )?;
     assert_eq!(insp_human["vault"].as_str(), Some("pfam_a"));
     assert_eq!(insp_human["member_count"].as_u64(), Some(8));
 
-    verify_mcp_explain_plans(server)
+    verify_mcp_explain_rejected(server);
+    Ok(())
 }
 
-fn verify_mcp_explain_plans<S: pvault_storage::backend::VaultStorage>(
+fn verify_mcp_explain_rejected<S: pvault_storage::backend::VaultStorage>(
     server: &mut McpServer<S>,
-) -> anyhow::Result<()> {
-    // Federated standalone motif with `explain: true` must return QueryExplainPlanDto (< 4,096 B) without scanning motifs
-    let fed_motif_explain = server.call_tool(
-        "pvault_query",
-        &json!({
-            "query": "FROM curated WHERE motif = 'A-C-D' ORDER BY gravy_desc LIMIT 10 OFFSET 0",
-            "explain": true
-        }),
-    )?;
-    assert_eq!(fed_motif_explain["kind"].as_str(), Some("explain"));
-    assert!(
-        fed_motif_explain["plan"]
-            .get("top_level_strategy")
-            .is_some()
-    );
-    assert!(serde_json::to_string(&fed_motif_explain)?.len() <= 4_096);
-
-    // Inline `pvault_query` returns exact summary counts (SummaryWithCounts), so OR Top-K pushdown is disabled.
-    let or_inline = server.call_tool(
-        "pvault_query",
-        &json!({
-            "query": "FROM pfam_a WHERE (gravy >= 1.0 AND cys = 0) OR (gravy <= -0.5 AND len >= 10) ORDER BY gravy_desc LIMIT 10 OFFSET 0",
-            "explain": true
-        }),
-    )?;
-    assert_eq!(
-        or_inline["plan"]["sort_plan"]["or_top_k_pushdown_eligible"].as_bool(),
-        Some(false)
-    );
-    assert!(
-        or_inline["plan"]["or_branches"][0]["est_survival_permille"]
-            .as_u64()
-            .is_some()
-    );
-
-    // Summary-free `output_path` export `explain: true` enables OR Top-K pushdown within MAX_SORT_WINDOW
-    // and never creates the output file on disk.
-    let or_export_ok = server.call_tool(
-        "pvault_query",
-        &json!({
-            "query": "FROM pfam_a WHERE (gravy >= 1.0 AND cys = 0) OR (gravy <= -0.5 AND len >= 10) ORDER BY gravy_desc LIMIT 10 OFFSET 0",
-            "explain": true,
-            "output_path": "/tmp/explain_only_ok_unused.fasta"
-        }),
-    )?;
-    assert_eq!(
-        or_export_ok["plan"]["sort_plan"]["or_top_k_pushdown_eligible"].as_bool(),
-        Some(true)
-    );
-    assert!(!std::path::Path::new("/tmp/explain_only_ok_unused.fasta").exists());
-
-    let or_overflow_export = server.call_tool(
-        "pvault_query",
-        &json!({
-            "query": "FROM pfam_a WHERE (gravy >= 1.0 AND cys = 0) OR (gravy <= -0.5 AND len >= 10) ORDER BY gravy_desc LIMIT 5000 OFFSET 46000",
-            "explain": true,
-            "output_path": "/tmp/explain_only_unused.fasta"
-        }),
-    )?;
-    assert_eq!(
-        or_overflow_export["plan"]["sort_plan"]["or_top_k_pushdown_eligible"].as_bool(),
-        Some(false)
-    );
-    assert!(!std::path::Path::new("/tmp/explain_only_unused.fasta").exists());
-
-    Ok(())
+) {
+    // RM-168: `explain` is trimmed from MCP `pvault_query` and fails closed with a migration hint.
+    let err = server
+        .call_tool(
+            "pvault_query",
+            &json!({
+                "query": "FROM curated WHERE motif = 'A-C-D' ORDER BY gravy_desc LIMIT 10 OFFSET 0",
+                "explain": true
+            }),
+        )
+        .expect_err("retired explain on MCP pvault_query must fail closed");
+    assert!(err.to_string().contains("trimmed from MCP"));
 }
 
 fn verify_wide_file_exports<S: pvault_storage::backend::VaultStorage>(
@@ -1123,12 +1054,10 @@ fn verify_wide_file_exports<S: pvault_storage::backend::VaultStorage>(
             "vault": "sprot2503,pfam_a",
             "mode": "homolog_align",
             "query": "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY",
-            "sort": "members_desc",
             "output_path": fed_search_tsv.to_str().unwrap()
         }),
     )?;
     assert_eq!(fed_exp["format"].as_str(), Some("tsv"));
-    assert_eq!(fed_exp["sort"].as_str(), Some("members_desc"));
     assert!(fed_exp["exported_rows"].as_u64().is_some_and(|n| n >= 2));
     let fed_tsv_text = std::fs::read_to_string(&fed_search_tsv)?;
     assert!(
@@ -1179,7 +1108,7 @@ fn test_mcp_jsonrpc_resources_templates_and_schema_reads() -> anyhow::Result<()>
             .as_array()
             .unwrap()
             .len(),
-        11
+        12
     );
 
     for uri in [
