@@ -6,6 +6,14 @@ use super::{MAX_CONSTRUCT_BATCH_SIZE, MAX_CONSTRUCT_SEQ_LEN, MAX_DMS_WINDOW_COLS
 use crate::types::Residue;
 use std::borrow::Cow;
 
+/// Strips arbitrary leading/trailing UTF-8 BOM (`\u{feff}`, Unicode category `Cf`) and
+/// whitespace without allocation (`SYN-1`, `INV-W1B-1`).
+#[inline]
+#[must_use]
+pub fn trim_bom_and_whitespace(s: &str) -> &str {
+    s.trim_matches(|c: char| c == '\u{feff}' || c.is_whitespace())
+}
+
 /// Normalizes literal escape sequences (`\r\n`, `\n`, `\r` -> `'\n'`; `\t` -> `'\t'`) before
 /// trimming or splitting FASTA/raw construct inputs (`INV-AUDIT-INPUT-UNESCAPE-4`).
 /// Returns `Cow::Borrowed` with zero allocation when no literal escape sequence is present.
@@ -29,7 +37,7 @@ pub fn unescape_literal_whitespace(raw: &str) -> Cow<'_, str> {
 pub fn extract_construct_residues_clean_into(raw: &str, out_residues: &mut Vec<Residue>) {
     out_residues.clear();
     let normalized = unescape_literal_whitespace(raw);
-    let trimmed = normalized.trim();
+    let trimmed = trim_bom_and_whitespace(&normalized);
     if trimmed.is_empty() {
         return;
     }
@@ -42,10 +50,11 @@ pub fn extract_construct_residues_clean_into(raw: &str, out_residues: &mut Vec<R
     };
     out_residues.reserve(seq_body.len());
     for line in seq_body.lines() {
-        if line.trim_start().starts_with('>') {
+        let cleaned_line = trim_bom_and_whitespace(line);
+        if cleaned_line.starts_with('>') {
             continue;
         }
-        for b in line.bytes() {
+        for b in cleaned_line.bytes() {
             if !b.is_ascii_whitespace()
                 && b != b'-'
                 && b != b'.'
@@ -74,20 +83,24 @@ pub fn parse_labeled_construct_sequence_tolerant_into(
 ) -> anyhow::Result<String> {
     out_residues.clear();
     let normalized = unescape_literal_whitespace(raw);
-    let trimmed = normalized.trim();
+    let trimmed = trim_bom_and_whitespace(&normalized);
     if trimmed.is_empty() {
         return Ok(format!("construct_{default_idx}"));
     }
     let label = if let Some(rest) = trimmed.strip_prefix('>') {
         let hdr = rest.split_once('\n').map_or(rest, |(h, _)| h);
-        let lbl = hdr.split_whitespace().next().unwrap_or("").trim();
+        let lbl = trim_bom_and_whitespace(hdr)
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim();
         if lbl.is_empty() {
             format!("construct_{default_idx}")
         } else {
             lbl.to_string()
         }
     } else if let Some((prefix, _)) = trimmed.split_once(':') {
-        let lbl = prefix.trim();
+        let lbl = trim_bom_and_whitespace(prefix);
         if lbl.is_empty() {
             format!("construct_{default_idx}")
         } else {
@@ -127,14 +140,18 @@ pub fn parse_labeled_construct_sequence(
     default_idx: usize,
 ) -> anyhow::Result<(String, Vec<Residue>)> {
     let normalized = unescape_literal_whitespace(raw);
-    let trimmed = normalized.trim();
+    let trimmed = trim_bom_and_whitespace(&normalized);
     if trimmed.is_empty() {
         anyhow::bail!("Candidate construct sequence at index {default_idx} is empty");
     }
 
     let label = if let Some(rest) = trimmed.strip_prefix('>') {
         if let Some((hdr, _)) = rest.split_once('\n') {
-            let lbl = hdr.split_whitespace().next().unwrap_or("").trim();
+            let lbl = trim_bom_and_whitespace(hdr)
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim();
             if lbl.is_empty() {
                 format!("construct_{default_idx}")
             } else {
@@ -146,7 +163,7 @@ pub fn parse_labeled_construct_sequence(
             );
         }
     } else if let Some((prefix, _)) = trimmed.split_once(':') {
-        let lbl = prefix.trim();
+        let lbl = trim_bom_and_whitespace(prefix);
         if lbl.is_empty() {
             format!("construct_{default_idx}")
         } else {
@@ -173,7 +190,8 @@ pub fn parse_labeled_construct_sequence(
     Ok((label, residues))
 }
 
-/// Parses a multi-record FASTA text stream into `"label:SEQUENCE"` strings bounded by [`MAX_CONSTRUCT_BATCH_SIZE`].
+/// Parses a multi-record FASTA text stream into `"label:SEQUENCE"` strings bounded by [`MAX_CONSTRUCT_BATCH_SIZE`],
+/// stripping leading UTF-8 BOMs (`SYN-1`) and preserving empty FASTA records as `"label:"` (`SYN-3`).
 pub fn parse_batch_fasta_constructs(fasta_text: &str) -> anyhow::Result<Vec<String>> {
     let normalized = unescape_literal_whitespace(fasta_text);
     let mut out = Vec::new();
@@ -181,27 +199,28 @@ pub fn parse_batch_fasta_constructs(fasta_text: &str) -> anyhow::Result<Vec<Stri
     let mut cur_seq = String::new();
 
     for raw_line in normalized.lines() {
-        let line = raw_line.trim();
+        let line = trim_bom_and_whitespace(raw_line);
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
         if let Some(hdr) = line.strip_prefix('>') {
             if let Some(lbl) = cur_label.take() {
-                if !cur_seq.is_empty() {
-                    out.push(format!("{lbl}:{cur_seq}"));
-                    cur_seq.clear();
-                }
+                out.push(format!("{lbl}:{cur_seq}"));
+                cur_seq.clear();
             } else if !cur_seq.is_empty() {
                 out.push(cur_seq.clone());
                 cur_seq.clear();
             }
-            let id = hdr
+            let id = trim_bom_and_whitespace(hdr)
                 .split_whitespace()
                 .next()
                 .unwrap_or("construct")
                 .replace(':', "_");
             cur_label = Some(id);
         } else if cur_label.is_some() {
+            if !cur_seq.is_empty() {
+                cur_seq.push('\n');
+            }
             cur_seq.push_str(line);
         } else {
             out.push(line.to_string());
@@ -209,9 +228,7 @@ pub fn parse_batch_fasta_constructs(fasta_text: &str) -> anyhow::Result<Vec<Stri
     }
 
     if let Some(lbl) = cur_label.take() {
-        if !cur_seq.is_empty() {
-            out.push(format!("{lbl}:{cur_seq}"));
-        }
+        out.push(format!("{lbl}:{cur_seq}"));
     } else if !cur_seq.is_empty() {
         out.push(cur_seq);
     }

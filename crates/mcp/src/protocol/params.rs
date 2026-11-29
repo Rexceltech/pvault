@@ -760,12 +760,12 @@ impl EvaluateConstructParams {
         let cs = self
             .construct_seq
             .as_deref()
-            .map(str::trim)
+            .map(pvault_core::epistasis::trim_bom_and_whitespace)
             .filter(|s| !s.is_empty());
         let fq = self
             .fasta_query
             .as_deref()
-            .map(str::trim)
+            .map(pvault_core::epistasis::trim_bom_and_whitespace)
             .filter(|s| !s.is_empty());
         let raw = match (cs, fq) {
             (Some(a), Some(b)) if a != b => {
@@ -797,12 +797,12 @@ impl EvaluateConstructParams {
         let cs = self
             .construct_seq
             .as_deref()
-            .map(str::trim)
+            .map(pvault_core::epistasis::trim_bom_and_whitespace)
             .filter(|s| !s.is_empty());
         let fq = self
             .fasta_query
             .as_deref()
-            .map(str::trim)
+            .map(pvault_core::epistasis::trim_bom_and_whitespace)
             .filter(|s| !s.is_empty());
         let raw = match (cs, fq) {
             (Some(a), Some(b)) if a != b => {
@@ -839,7 +839,7 @@ impl EvaluateConstructParams {
         );
         for (idx, item) in seqs.iter().enumerate() {
             anyhow::ensure!(
-                !item.trim().is_empty(),
+                !pvault_core::epistasis::trim_bom_and_whitespace(item).is_empty(),
                 "construct_seqs[{idx}] must not be empty"
             );
         }

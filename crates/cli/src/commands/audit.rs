@@ -23,6 +23,43 @@ pub(crate) fn cmd_audit(
     Ok(())
 }
 
+struct CliDnaExportDetailPlan {
+    needs_lossless_export: bool,
+    engine_detail: pvault_audit::AuditDetailLevel,
+    engine_include_curves: bool,
+}
+
+fn resolve_cli_dna_export_detail_plan(
+    args: &crate::AuditArgs,
+    detail: pvault_audit::AuditDetailLevel,
+    include_curves: bool,
+) -> CliDnaExportDetailPlan {
+    // INV-W1B-6 (`RW-14`): When `--detail summary` is combined with `--emit-dna-gb` or
+    // `--emit-dna-csv`, run the engine at `Standard` so full DNA strings, edits, domains, and
+    // cleavage profiles are exported losslessly to disk before projecting the returned report
+    // to `Summary` (`dna_spilled = true`).
+    let needs_lossless_export = detail == pvault_audit::AuditDetailLevel::Summary
+        && (args.emit_dna_gb.is_some() || args.emit_dna_csv.is_some());
+    if needs_lossless_export {
+        let engine_detail = pvault_audit::AuditDetailLevel::Standard;
+        let engine_include_curves = pvault_audit::ConstructAuditDefaults::resolve_include_curves(
+            args.include_curves,
+            engine_detail,
+        );
+        CliDnaExportDetailPlan {
+            needs_lossless_export: true,
+            engine_detail,
+            engine_include_curves,
+        }
+    } else {
+        CliDnaExportDetailPlan {
+            needs_lossless_export: false,
+            engine_detail: detail,
+            engine_include_curves: include_curves,
+        }
+    }
+}
+
 pub(super) fn build_cli_audit_report_and_json(
     args: &crate::AuditArgs,
     explicit_p3d: Option<&std::path::Path>,
@@ -80,14 +117,14 @@ pub(super) fn build_cli_audit_report_and_json(
     let include_curves =
         pvault_audit::ConstructAuditDefaults::resolve_include_curves(args.include_curves, detail);
     let target_kind = pvault_audit::AuditTargetKind::classify(
-        !effective_fasta.trim().is_empty(),
+        !pvault_core::epistasis::trim_bom_and_whitespace(effective_fasta).is_empty(),
         batch_seqs.is_some() || dms_span.is_some(),
         explicit_cid.is_some(),
     );
     let parent_opt = args
         .parent
         .as_deref()
-        .map(str::trim)
+        .map(pvault_core::epistasis::trim_bom_and_whitespace)
         .filter(|s| !s.is_empty());
     let include_epistasis = pvault_audit::ConstructAuditDefaults::resolve_include_epistasis(
         pvault_audit::EpistasisResolutionInput {
@@ -98,7 +135,8 @@ pub(super) fn build_cli_audit_report_and_json(
         },
     );
     let emit_dna = args.emit_dna || args.emit_dna_gb.is_some() || args.emit_dna_csv.is_some();
-    let audit_report = service.audit_construct(&ConstructAuditQuery {
+    let dna_detail_plan = resolve_cli_dna_export_detail_plan(args, detail, include_curves);
+    let mut audit_report = service.audit_construct(&ConstructAuditQuery {
         fasta_or_seq: effective_fasta,
         vault_name: sanitized_vault.as_deref(),
         cluster_selector: explicit_cid.map(ClusterSelector::ById),
@@ -113,8 +151,8 @@ pub(super) fn build_cli_audit_report_and_json(
         dms_top_k,
         include_epistasis,
         include_rescue: args.include_rescue,
-        detail,
-        include_curves,
+        detail: dna_detail_plan.engine_detail,
+        include_curves: dna_detail_plan.engine_include_curves,
         batch_construct_seqs: batch_seqs.as_deref(),
         dms_span,
         dna_input_mode: args.dna_input_mode.into(),
@@ -123,6 +161,9 @@ pub(super) fn build_cli_audit_report_and_json(
     })?;
 
     write_optional_cli_dna_exports(args, &audit_report)?;
+    if dna_detail_plan.needs_lossless_export {
+        pvault_audit::project_report_for_detail(&mut audit_report, detail, include_curves);
+    }
 
     let resolved_cid = infer_cli_audit_cluster_id(explicit_cid, &audit_report);
     let val = finalize_cli_audit_json(
@@ -1709,5 +1750,57 @@ mod tests {
                 "unexpected --top-k error: {err_topk}"
             );
         }
+    }
+
+    #[test]
+    fn w1b_cli_summary_detail_preserves_lossless_dna_gb_and_csv_exports() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let vault_path = tmp.path().join("cli_dna_summary.pvault");
+        let seq = "MSHHWGYGKHNGPEHWHKDFPIAKGERQSPVDIDTHTAKYDPSLKPLSVSYDQATSLRIL";
+        let sto = format!(
+            "# STOCKHOLM 1.0\n#=GF ID SummaryDnaFam\n#=GF AC PF99888.1\nP99888.1/1-60 {seq}\n//\n"
+        );
+        let mut writer =
+            pvault_storage::writer::VaultWriter::new(pvault_core::types::TopologyMode::Monolithic);
+        pvault_ingest::stockholm::parse_stockholm_stream(
+            std::io::Cursor::new(sto.as_bytes()),
+            |c| writer.add_cluster(c),
+        )
+        .expect("parse sto");
+        writer.finish(&vault_path).expect("finish vault");
+
+        let gb_path = tmp.path().join("out.gb");
+        let csv_path = tmp.path().join("out.csv");
+        let mut args = make_minimal_audit_args();
+        args.vault = vault_path;
+        args.construct_seq = Some(format!("\u{feff}>CAH2_frag\n{seq}"));
+        args.detail = crate::CliAuditDetail::Summary;
+        args.emit_dna = true;
+        args.emit_dna_gb = Some(gb_path.clone());
+        args.emit_dna_csv = Some(csv_path.clone());
+
+        let (_, report, val) = build_cli_audit_report_and_json(&args, None, None)
+            .expect("summary + --emit-dna-gb + --emit-dna-csv must succeed");
+        let gb_text = std::fs::read_to_string(&gb_path).expect("read gb");
+        let csv_text = std::fs::read_to_string(&csv_path).expect("read csv");
+        assert!(gb_text.contains("LOCUS") && gb_text.contains("ORIGIN"));
+        assert!(csv_text.contains("CAH2_frag"));
+
+        let dna = report.dna.as_ref().expect("report.dna preserved");
+        let opt = dna.chains[0]
+            .optimization
+            .as_ref()
+            .expect("optimization preserved");
+        assert!(opt.dna_spilled, "Summary CLI report must mark dna_spilled");
+        assert!(
+            opt.optimized_dna.is_none(),
+            "Summary must omit optimized_dna"
+        );
+        assert!(opt.edits.is_empty(), "Summary must clear edits[]");
+        assert_eq!(opt.length_bp, (seq.len() + 1) * 3);
+        assert_eq!(
+            val["dna"]["chains"][0]["optimization"]["dna_spilled"],
+            serde_json::json!(true)
+        );
     }
 }
