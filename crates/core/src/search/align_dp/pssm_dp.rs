@@ -2310,6 +2310,12 @@ fn fill_pssm_local_sw_trace_scalar(
     peak
 }
 
+#[inline]
+fn matches_pssm_local_bias(comp_bias: &[i8], pssm: &QueryPssmProfile) -> bool {
+    let cached = pssm.local_comp_bias();
+    core::ptr::eq(comp_bias, cached) || comp_bias == cached
+}
+
 fn fill_pssm_local_sw_trace(
     pssm: &QueryPssmProfile,
     target: &[Residue],
@@ -2318,11 +2324,10 @@ fn fill_pssm_local_sw_trace(
 ) -> LocalSwPeak {
     let query_len = pssm.len().min(usize::from(u16::MAX));
     let target_len = target.len().min(usize::from(u16::MAX));
-    let simd_rows = if comp_bias.is_empty() && pssm.simd_rows_unbiased().len() >= query_len {
+    let simd_rows = if comp_bias.is_empty() && pssm.simd_rows_unbiased().len() == pssm.len() {
         Some(&pssm.simd_rows_unbiased()[..query_len])
-    } else if (core::ptr::eq(comp_bias.as_ptr(), pssm.local_comp_bias().as_ptr())
-        || comp_bias == pssm.local_comp_bias())
-        && pssm.simd_rows_local_bias().len() >= query_len
+    } else if matches_pssm_local_bias(comp_bias, pssm)
+        && pssm.simd_rows_local_bias().len() == pssm.len()
     {
         Some(&pssm.simd_rows_local_bias()[..query_len])
     } else {
@@ -2357,9 +2362,7 @@ fn score_pass1_pssm_local_sw_cached(
     let target_len = target.len().min(usize::from(u16::MAX));
     let target_slice = &target[..target_len];
     let is_unbiased = resolved_bias.is_empty();
-    let is_local_bias = !is_unbiased
-        && (core::ptr::eq(resolved_bias.as_ptr(), pssm.local_comp_bias().as_ptr())
-            || resolved_bias == pssm.local_comp_bias());
+    let is_local_bias = !is_unbiased && matches_pssm_local_bias(resolved_bias, pssm);
 
     if is_unbiased {
         if let Some(s) = pssm.striped_local_sw_unbiased()
@@ -4379,5 +4382,45 @@ mod tests {
 
         assert_eq!(pssm_ext.col_gaps, pssm_core.col_gaps);
         assert_eq!(pssm_ext.score_scale_q10, pssm_core.score_scale_q10);
+    }
+
+    #[test]
+    fn local_sw_pssm_prefix_subslice_comp_bias_bypasses_full_cache() {
+        use super::{
+            PssmLocalCentroidSpec, align_pssm_local_sw_centroid, score_pass1_pssm_local_sw,
+        };
+        let query = vec![Residue::E; 40];
+        let pssm = QueryPssmProfile::from_query_blosum62_prior(&query);
+        let full_bias = pssm.local_comp_bias();
+        assert!(
+            full_bias[20..].iter().any(|&b| b < 0),
+            "poly-E suffix must have strictly negative local_comp_bias"
+        );
+        let prefix_bias = &full_bias[..10];
+        let mut scratch = AlignerScratch::new();
+        let expected = score_pass1_pssm_local_sw(&pssm, &query, prefix_bias, &mut scratch);
+        let full_expected = score_pass1_pssm_local_sw(&pssm, &query, full_bias, &mut scratch);
+        assert!(
+            expected > full_expected,
+            "zero-padded prefix subslice must score strictly higher than full poly-E bias"
+        );
+        let aln = align_pssm_local_sw_centroid(
+            &query,
+            &pssm,
+            &query,
+            PssmLocalCentroidSpec {
+                opts: PssmAlignmentOptions {
+                    min_pct_id: 0,
+                    comp_bias: CompositionBiasMode::LocalSlidingWindow20,
+                    scoring_mode: ScoringMode::StandardBlosum62,
+                    centroid_entropy_bins: None,
+                },
+                min_score: 1,
+                precomputed_comp_bias: Some(prefix_bias),
+            },
+            &mut scratch,
+        )
+        .expect("prefix subslice Local SW alignment");
+        assert_eq!(aln.score, expected);
     }
 }
