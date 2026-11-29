@@ -589,6 +589,113 @@ pub fn mark_conserved_surface_patch_protected_priors(
     newly_protected
 }
 
+/// Canonical `PV3DASM2` Biological Assembly 1 inter-chain oligomeric interface cutoff (`8.0 Å`
+/// $C_\alpha - C_\alpha$ or $C_\beta - C_\beta$; `INV-MPNN-SITE-GATE-MULTINOISE-1`).
+pub const OLIGOMER_INTERFACE_CONTACT_CUTOFF_A: f32 = 8.0;
+
+#[inline]
+fn resolve_interface_cb(atom: &BackboneResidueAtoms) -> [f32; 3] {
+    if is_finite_xyz(atom.cb) {
+        atom.cb
+    } else {
+        crate::mpnn::dauparas_virtual_cb(atom)
+    }
+}
+
+/// Marks every residue `i` in `self_atoms` that forms at least one inter-chain contact
+/// (`d(Ca_i, Ca_j) <= cutoff_a` OR `d(Cb_i, Cb_j) <= cutoff_a`) with `partner_atoms` into
+/// `mask_out`, returning `true` iff any contact is detected (`INV-MPNN-SITE-GATE-MULTINOISE-1`).
+///
+/// Uses **dual `CaBlockAabb`s** (one over partner `Ca`, one over partner resolved `Cb`, each
+/// pruned with a `1e-5` FMA safety margin) so valid $d(C_\beta, C_\beta) \le 8.0\text{ \AA}$
+/// contacts with $d(C_\alpha, C_\alpha) \in (8.0, 12.0]\text{ \AA}$ are never falsely pruned
+/// while retaining $O(L)$ expected-time complexity. Non-finite coordinates fail closed.
+pub fn mark_interchain_interface_contacts(
+    self_atoms: &[BackboneResidueAtoms],
+    partner_atoms: &[BackboneResidueAtoms],
+    cutoff_a: f32,
+    mask_out: &mut [bool],
+) -> bool {
+    let n_self = self_atoms.len().min(mask_out.len());
+    let n_partner = partner_atoms.len();
+    if n_self == 0 || n_partner == 0 || !cutoff_a.is_finite() || cutoff_a <= 0.0 {
+        return false;
+    }
+    let cutoff_sq = cutoff_a * cutoff_a;
+    let prune_sq = cutoff_sq.mul_add(1.0 + 1e-5, 1e-5);
+
+    let partner_cb: Vec<[f32; 3]> = partner_atoms.iter().map(resolve_interface_cb).collect();
+    let use_aabb = n_partner >= CA_BLOCK_MIN_CHAIN_LEN;
+    let ca_blocks = use_aabb.then(|| CaBlockAabb::from_points_with(partner_atoms, |a| a.ca));
+    let cb_blocks = use_aabb.then(|| CaBlockAabb::from_points_with(&partner_cb, |&p| p));
+
+    let mut any_marked = false;
+    for (i, self_atom) in self_atoms.iter().enumerate().take(n_self) {
+        if mask_out[i] {
+            any_marked = true;
+            continue;
+        }
+        let s_ca = self_atom.ca;
+        let s_cb = resolve_interface_cb(self_atom);
+        let s_ca_ok = is_finite_xyz(s_ca);
+        let s_cb_ok = is_finite_xyz(s_cb);
+        if !s_ca_ok && !s_cb_ok {
+            continue;
+        }
+        let mut hit = false;
+        if let (Some(p_ca_blks), Some(p_cb_blks)) = (ca_blocks.as_deref(), cb_blocks.as_deref()) {
+            for (b_idx, (ca_blk, cb_blk)) in p_ca_blks.iter().zip(p_cb_blks).enumerate() {
+                let ca_may_hit = s_ca_ok && ca_blk.min_dist_sq_to_point(s_ca) <= prune_sq;
+                let cb_may_hit = s_cb_ok && cb_blk.min_dist_sq_to_point(s_cb) <= prune_sq;
+                if !ca_may_hit && !cb_may_hit {
+                    continue;
+                }
+                let j_lo = b_idx * CA_BLOCK_LEN;
+                let j_hi = (j_lo + CA_BLOCK_LEN).min(n_partner);
+                for j in j_lo..j_hi {
+                    if (ca_may_hit && dist_sq(s_ca, partner_atoms[j].ca) <= cutoff_sq)
+                        || (cb_may_hit && dist_sq(s_cb, partner_cb[j]) <= cutoff_sq)
+                    {
+                        hit = true;
+                        break;
+                    }
+                }
+                if hit {
+                    break;
+                }
+            }
+        } else {
+            for j in 0..n_partner {
+                if (s_ca_ok && dist_sq(s_ca, partner_atoms[j].ca) <= cutoff_sq)
+                    || (s_cb_ok && dist_sq(s_cb, partner_cb[j]) <= cutoff_sq)
+                {
+                    hit = true;
+                    break;
+                }
+            }
+        }
+        if hit {
+            mask_out[i] = true;
+            any_marked = true;
+        }
+    }
+    any_marked
+}
+
+/// Overlays a per-atom `PV3DASM2` Biological Assembly 1 oligomeric interface boolean mask onto an existing
+/// [`SiteFusionReliability`] slice via idempotent lattice join (`with_oligomer_interface`),
+/// preserving any transmembrane $\alpha$-helix provenance (`INV-MPNN-SITE-GATE-MULTINOISE-1`).
+pub fn overlay_oligomeric_interface_onto_reliability(
+    interface_mask: &[bool],
+    reliability: &mut [SiteFusionReliability],
+) {
+    for (slot, &is_iface) in reliability.iter_mut().zip(interface_mask) {
+        if is_iface {
+            slot.membrane = slot.membrane.with_oligomer_interface();
+        }
+    }
+}
+
 /// Builds the canonical per-atom [`SiteFusionReliability`] track (`6 B/atom`, aligned 1:1 with
 /// `inp.atoms`) from fused `10.0 Å` `HSE-up` + `12.0 Å` Circular Variance (`CV_i`), optional
 /// `8.0 Å` surface-only conserved patch (`PC_i`), modality-pure [`PerResidue3dQuality`] +

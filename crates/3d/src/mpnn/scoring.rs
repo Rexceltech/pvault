@@ -12,7 +12,9 @@
 //!    across all `L * 20` canonical substitutions with literal `0.0` multi-hop self-leakage.
 
 use crate::mpnn::features::{
-    compute_knn_edges, extract_initial_edge_embeddings, validate_and_build_indices,
+    PreparedBackboneFeatures, compute_knn_edges, extract_initial_edge_embeddings,
+    extract_initial_edge_embeddings_from_prepared, prepare_backbone_features,
+    validate_and_build_indices,
 };
 use crate::mpnn::format::{DecLayerWeights, MpnnWeightsView};
 use crate::mpnn::kernel::{
@@ -171,6 +173,70 @@ pub struct MpnnTiedDdgOutput {
     pub ddg_log_odds: Vec<[f32; MPNN_CANONICAL_AA_COUNT]>,
     /// Wild-type Dauparas token index (`0..=20`) at each position.
     pub wt_tokens: Vec<u8>,
+}
+
+/// Cohesive checkpoint-weight entry for shared-geometry 1T multi-checkpoint `ProteinMPNN`
+/// ensemble scoring (`INV-MPNN-SITE-GATE-MULTINOISE-1`).
+#[derive(Copy, Clone, Debug)]
+pub struct MpnnWeightedCheckpoint<'a> {
+    pub weights: &'a MpnnWeightsView<'a>,
+    pub weight: f32,
+}
+
+/// Encodes a backbone structure from pre-extracted [`PreparedBackboneFeatures`], sharing $k$-NN,
+/// virtual $C_\beta$, positional buckets, and 25-pair distances with zero redundant geometry work
+/// and `0.0 ULP` parity against [`encode_backbone_with_scratch`] (`INV-MPNN-SITE-GATE-MULTINOISE-1`).
+pub fn encode_backbone_from_prepared(
+    weights: &MpnnWeightsView<'_>,
+    prepared: &PreparedBackboneFeatures,
+    scratch: &mut MpnnScratch,
+) -> Result<MpnnEncodedBackbone, MpnnInputError> {
+    if prepared.len == 0 {
+        return Err(MpnnInputError::EmptyBackbone);
+    }
+    let cfg = weights.config();
+    if prepared.k_neighbors != cfg.k_neighbors {
+        return Err(MpnnInputError::LengthMismatch {
+            field: "k_neighbors",
+            expected: cfg.k_neighbors,
+            actual: prepared.k_neighbors,
+        });
+    }
+    if prepared.max_rel_pos != cfg.max_rel_pos {
+        return Err(MpnnInputError::LengthMismatch {
+            field: "max_rel_pos",
+            expected: cfg.max_rel_pos,
+            actual: prepared.max_rel_pos,
+        });
+    }
+    let len = prepared.len;
+    let k_eff = prepared.k_eff;
+    let d = cfg.hidden_dim;
+
+    let mut h_e = Vec::new();
+    extract_initial_edge_embeddings_from_prepared(weights, prepared, scratch, &mut h_e);
+
+    let mut h_v_enc = vec![0.0_f32; len * d];
+    for layer in &weights.enc_layers {
+        run_encoder_layer(
+            layer,
+            &prepared.edge_idx,
+            len,
+            k_eff,
+            &mut h_v_enc,
+            &mut h_e,
+            scratch,
+        );
+    }
+
+    Ok(MpnnEncodedBackbone {
+        len,
+        k_eff,
+        hidden_dim: d,
+        edge_idx: prepared.edge_idx.clone(),
+        h_v_enc,
+        h_e,
+    })
 }
 
 /// Encodes a backbone structure through `ProteinFeatures`, `W_e`, and all `EncLayer`s.
@@ -1401,8 +1467,21 @@ fn run_tied_decoder_higher_layer(
     core::mem::swap(&mut scratch.h_v_levels_prev, &mut scratch.h_v_levels_cur);
 }
 
+/// Default multi-noise weight (`0.70`) for the primary `0.20 Å`-noise `ProteinMPNN` (`v_48_020`)
+/// checkpoint when paired with `v_48_002` (`INV-MPNN-SITE-GATE-MULTINOISE-1`).
+pub const DEFAULT_MULTINOISE_PRIMARY_WEIGHT: f32 = 0.70;
+
+/// Default multi-noise weight (`0.30`) for the companion `0.02 Å`-noise `ProteinMPNN` (`v_48_002`)
+/// checkpoint when paired alongside `v_48_020` (`INV-MPNN-SITE-GATE-MULTINOISE-1`).
+pub const DEFAULT_MULTINOISE_COMPANION_WEIGHT: f32 = 0.30;
+
 /// Mode 3: Exact zero-leakage Dutton et al. (2024) *ProteinMPNN-ddG* binary-tree tied decoding
 /// (`work_efficient_decode_last`).
+///
+/// Executes the exact 1-checkpoint fast path when `weights.companion()` is `None` (`0.0 ULP`
+/// unchanged), or shared-geometry 1T multi-noise averaging (`DEFAULT_MULTINOISE_PRIMARY_WEIGHT`
+/// and `DEFAULT_MULTINOISE_COMPANION_WEIGHT`) when a validated companion checkpoint is attached
+/// (`INV-MPNN-SITE-GATE-MULTINOISE-1`).
 pub fn score_single_mutants_tied_ddg(
     weights: &MpnnWeightsView<'_>,
     input: &MpnnSequenceInput<'_>,
@@ -1415,8 +1494,233 @@ pub fn score_single_mutants_tied_ddg(
             actual: input.residues.len(),
         });
     }
+    if let Some(companion) = weights.companion() {
+        let primary = weights.without_companion();
+        let ckpts = [
+            MpnnWeightedCheckpoint {
+                weights: &primary,
+                weight: DEFAULT_MULTINOISE_PRIMARY_WEIGHT,
+            },
+            MpnnWeightedCheckpoint {
+                weights: companion,
+                weight: DEFAULT_MULTINOISE_COMPANION_WEIGHT,
+            },
+        ];
+        return score_single_mutants_tied_ddg_weighted_ensemble(&ckpts, input, scratch);
+    }
     let encoded = encode_backbone_with_scratch(weights, &input.backbone, scratch)?;
     score_single_mutants_tied_ddg_from_encoded(weights, &encoded, input.residues, scratch)
+}
+
+/// Evaluates `score_single_mutants_tied_ddg` starting from pre-extracted [`PreparedBackboneFeatures`],
+/// sharing backbone geometry across checkpoints with zero redundant $k$-NN or 25-pair `sqrt` work.
+pub fn score_single_mutants_tied_ddg_from_prepared(
+    weights: &MpnnWeightsView<'_>,
+    prepared: &PreparedBackboneFeatures,
+    residues: &[Residue],
+    scratch: &mut MpnnScratch,
+) -> Result<MpnnTiedDdgOutput, MpnnInputError> {
+    if residues.len() != prepared.len {
+        return Err(MpnnInputError::LengthMismatch {
+            field: "residues",
+            expected: prepared.len,
+            actual: residues.len(),
+        });
+    }
+    let encoded = encode_backbone_from_prepared(weights, prepared, scratch)?;
+    score_single_mutants_tied_ddg_from_encoded(weights, &encoded, residues, scratch)
+}
+
+/// Combines one or more [`MpnnTiedDdgOutput`]s via exact `f64`-accumulated product-of-experts
+/// log-space averaging (`INV-MPNN-SITE-GATE-MULTINOISE-1`), guaranteeing normalized probabilities
+/// (`sum_a exp(lp[i][a]) == 1.0`), exact WT zero-point (`ddg[i][wt_i] == 0.0`), exact weighted
+/// `ddg_log_odds` linearity, and permutation invariance.
+pub fn combine_tied_ddg_outputs(
+    outputs: &[(&MpnnTiedDdgOutput, f32)],
+) -> Result<MpnnTiedDdgOutput, MpnnInputError> {
+    if outputs.is_empty() {
+        return Err(MpnnInputError::InvalidEnsembleWeights);
+    }
+    let mut weight_sum = 0.0_f64;
+    for &(_, w) in outputs {
+        if !w.is_finite() || w <= 0.0 {
+            return Err(MpnnInputError::InvalidEnsembleWeights);
+        }
+        weight_sum += f64::from(w);
+    }
+    if !weight_sum.is_finite() || weight_sum <= 0.0 {
+        return Err(MpnnInputError::InvalidEnsembleWeights);
+    }
+
+    let first = outputs[0].0;
+    let len = first.log_probs.len();
+    if len == 0 || first.ddg_log_odds.len() != len || first.wt_tokens.len() != len {
+        return Err(MpnnInputError::IncompatibleEnsembleOutputs);
+    }
+    for &(out, _) in outputs {
+        if out.log_probs.len() != len
+            || out.ddg_log_odds.len() != len
+            || out.wt_tokens.len() != len
+            || out.wt_tokens != first.wt_tokens
+        {
+            return Err(MpnnInputError::IncompatibleEnsembleOutputs);
+        }
+        for row in &out.log_probs {
+            if row.iter().any(|v| !v.is_finite()) {
+                return Err(MpnnInputError::IncompatibleEnsembleOutputs);
+            }
+        }
+        for row in &out.ddg_log_odds {
+            if row.iter().any(|v| !v.is_finite()) {
+                return Err(MpnnInputError::IncompatibleEnsembleOutputs);
+            }
+        }
+    }
+
+    if outputs.len() == 1 {
+        return Ok(first.clone());
+    }
+
+    let inv_w = weight_sum.recip();
+    let mut log_probs = Vec::with_capacity(len);
+    let mut ddg_log_odds = Vec::with_capacity(len);
+    for pos in 0..len {
+        let mut lp_acc = [0.0_f64; MPNN_VOCAB_SIZE];
+        let mut ddg_acc = [0.0_f64; MPNN_CANONICAL_AA_COUNT];
+        for &(out, w) in outputs {
+            let nw = f64::from(w) * inv_w;
+            let src_lp = &out.log_probs[pos];
+            for a in 0..MPNN_VOCAB_SIZE {
+                lp_acc[a] += nw * f64::from(src_lp[a]);
+            }
+            let src_ddg = &out.ddg_log_odds[pos];
+            for a in 0..MPNN_CANONICAL_AA_COUNT {
+                ddg_acc[a] += nw * f64::from(src_ddg[a]);
+            }
+        }
+        let mut lp_f32 = [0.0_f32; MPNN_VOCAB_SIZE];
+        for a in 0..MPNN_VOCAB_SIZE {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "Weighted average of finite log-probabilities narrows safely from f64 to f32"
+            )]
+            let v = lp_acc[a] as f32;
+            lp_f32[a] = v;
+        }
+        log_probs.push(log_softmax_21(&lp_f32));
+
+        let mut ddg_f32 = [0.0_f32; MPNN_CANONICAL_AA_COUNT];
+        for a in 0..MPNN_CANONICAL_AA_COUNT {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "Weighted average of finite ddg log-odds narrows safely from f64 to f32"
+            )]
+            let v = ddg_acc[a] as f32;
+            ddg_f32[a] = v;
+        }
+        let wt_tok = usize::from(first.wt_tokens[pos]);
+        if wt_tok < MPNN_CANONICAL_AA_COUNT {
+            ddg_f32[wt_tok] = 0.0;
+        }
+        ddg_log_odds.push(ddg_f32);
+    }
+
+    Ok(MpnnTiedDdgOutput {
+        log_probs,
+        ddg_log_odds,
+        wt_tokens: first.wt_tokens.clone(),
+    })
+}
+
+/// Evaluates a weighted 1T multi-checkpoint `ProteinMPNN` tied-ddG ensemble sharing a single
+/// [`PreparedBackboneFeatures`] geometry extraction across all checkpoints and dropping each
+/// checkpoint's encoded backbone immediately after decoding to stay strictly within the `180 MiB`
+/// transient heap budget (`INV-MPNN-SITE-GATE-MULTINOISE-1`, `INV-MPNN-WAVE2-BOUNDED-MEM-3`).
+pub fn score_single_mutants_tied_ddg_weighted_ensemble(
+    checkpoints: &[MpnnWeightedCheckpoint<'_>],
+    input: &MpnnSequenceInput<'_>,
+    scratch: &mut MpnnScratch,
+) -> Result<MpnnTiedDdgOutput, MpnnInputError> {
+    if checkpoints.is_empty() {
+        return Err(MpnnInputError::InvalidEnsembleWeights);
+    }
+    let mut weight_sum = 0.0_f64;
+    let first_cfg = checkpoints[0].weights.config();
+    for ckpt in checkpoints {
+        if !ckpt.weight.is_finite() || ckpt.weight <= 0.0 {
+            return Err(MpnnInputError::InvalidEnsembleWeights);
+        }
+        weight_sum += f64::from(ckpt.weight);
+        let cfg = ckpt.weights.config();
+        if cfg.k_neighbors != first_cfg.k_neighbors {
+            return Err(MpnnInputError::LengthMismatch {
+                field: "k_neighbors",
+                expected: first_cfg.k_neighbors,
+                actual: cfg.k_neighbors,
+            });
+        }
+        if cfg.max_rel_pos != first_cfg.max_rel_pos {
+            return Err(MpnnInputError::LengthMismatch {
+                field: "max_rel_pos",
+                expected: first_cfg.max_rel_pos,
+                actual: cfg.max_rel_pos,
+            });
+        }
+    }
+    if !weight_sum.is_finite() || weight_sum <= 0.0 {
+        return Err(MpnnInputError::InvalidEnsembleWeights);
+    }
+    if input.residues.len() != input.backbone.atoms.len() {
+        return Err(MpnnInputError::LengthMismatch {
+            field: "residues",
+            expected: input.backbone.atoms.len(),
+            actual: input.residues.len(),
+        });
+    }
+    if checkpoints.len() == 1 {
+        let single = checkpoints[0].weights.without_companion();
+        return score_single_mutants_tied_ddg(&single, input, scratch);
+    }
+
+    let prepared = prepare_backbone_features(
+        &input.backbone,
+        first_cfg.k_neighbors,
+        first_cfg.max_rel_pos,
+        scratch,
+    )?;
+    let mut outputs = Vec::with_capacity(checkpoints.len());
+    for ckpt in checkpoints {
+        let single = ckpt.weights.without_companion();
+        let out = score_single_mutants_tied_ddg_from_prepared(
+            &single,
+            &prepared,
+            input.residues,
+            scratch,
+        )?;
+        outputs.push((out, ckpt.weight));
+    }
+    let refs: Vec<(&MpnnTiedDdgOutput, f32)> = outputs.iter().map(|(o, w)| (o, *w)).collect();
+    combine_tied_ddg_outputs(&refs)
+}
+
+/// Evaluates a uniformly weighted (`1/M`) 1T multi-checkpoint `ProteinMPNN` tied-ddG ensemble
+/// sharing a single [`PreparedBackboneFeatures`] extraction (`INV-MPNN-SITE-GATE-MULTINOISE-1`).
+pub fn score_single_mutants_tied_ddg_ensemble(
+    views: &[&MpnnWeightsView<'_>],
+    input: &MpnnSequenceInput<'_>,
+    scratch: &mut MpnnScratch,
+) -> Result<MpnnTiedDdgOutput, MpnnInputError> {
+    if views.is_empty() {
+        return Err(MpnnInputError::InvalidEnsembleWeights);
+    }
+    let ckpts: Vec<MpnnWeightedCheckpoint<'_>> = views
+        .iter()
+        .map(|&weights| MpnnWeightedCheckpoint {
+            weights,
+            weight: 1.0,
+        })
+        .collect();
+    score_single_mutants_tied_ddg_weighted_ensemble(&ckpts, input, scratch)
 }
 
 /// Evaluates `score_single_mutants_tied_ddg` starting from a pre-encoded backbone.
@@ -1627,5 +1931,204 @@ mod tests {
             assert_eq!(a.to_bits(), b.to_bits());
         }
         assert!(full_enc.slice_isolated(4, 16).is_none());
+    }
+
+    fn build_tiny_mpnn_weights_seeded(
+        num_dec_layers: usize,
+        k_neighbors: usize,
+        max_rel_pos: usize,
+        seed_offset: usize,
+    ) -> crate::mpnn::AlignedWeightsBuf {
+        let cfg = crate::mpnn::MpnnConfig {
+            hidden_dim: 16,
+            pos_emb_dim: 8,
+            num_enc_layers: 2,
+            num_dec_layers,
+            k_neighbors,
+            num_rbf: 4,
+            max_rel_pos,
+            vocab_size: MPNN_VOCAB_SIZE,
+        };
+        let lens = crate::mpnn::format::canonical_tensor_lengths(cfg);
+        let owned: Vec<Vec<f32>> = lens
+            .iter()
+            .enumerate()
+            .map(|(t, &n)| {
+                (0..n)
+                    .map(|k| (((t * 17 + k * 31 + seed_offset * 13) % 29) as f32 - 14.0) * 0.015)
+                    .collect()
+            })
+            .collect();
+        let refs: Vec<&[f32]> = owned.iter().map(Vec::as_slice).collect();
+        crate::mpnn::serialize_mpnn_weights(
+            cfg,
+            crate::mpnn::MpnnModelKind::ProteinMpnn,
+            &refs,
+            "MIT License (ensemble test)",
+        )
+        .expect("serialize")
+    }
+
+    #[test]
+    fn prepared_backbone_features_match_cold_encode_bitwise_across_gaps_and_chains() {
+        let wbuf = build_tiny_mpnn_weights_seeded(2, 6, 8, 1);
+        let weights = wbuf.as_view().expect("view");
+        let deg = core::f32::consts::PI / 180.0;
+        let seq: Vec<Residue> = (0..20).map(|i| Residue::ALL[i % 20]).collect();
+        let angles = vec![(-57.0 * deg, -47.0 * deg, core::f32::consts::PI); seq.len()];
+        let atoms = crate::nerf::synthesize_ideal_backbone(&seq, &angles);
+        let gaps = [crate::nerf::PolymerGapRun {
+            atom_idx: 4,
+            missing_residues: 3,
+        }];
+        let chain_ids: Vec<u16> = (0..20).map(|i| u16::from(i >= 10)).collect();
+        let bb = MpnnBackboneInput::single_chain(&atoms)
+            .with_gap_runs(&gaps)
+            .with_chain_ids(&chain_ids);
+
+        let mut scratch = MpnnScratch::new();
+        let cold = encode_backbone_with_scratch(&weights, &bb, &mut scratch).expect("cold");
+        let prepared =
+            prepare_backbone_features(&bb, 6, 8, &mut scratch).expect("prepare features");
+        let shared = encode_backbone_from_prepared(&weights, &prepared, &mut scratch).expect("enc");
+
+        assert_eq!(prepared.len(), 20);
+        assert_eq!(prepared.k_eff(), 6);
+        assert_eq!(prepared.chain_ids(), chain_ids.as_slice());
+        assert_eq!(shared.edge_idx(), cold.edge_idx());
+        for (a, b) in shared.h_v_enc().iter().zip(cold.h_v_enc()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        for (a, b) in shared.h_e().iter().zip(cold.h_e()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+
+        // Fail-closed parameter bounds on prepare_backbone_features.
+        assert!(matches!(
+            prepare_backbone_features(&bb, 0, 8, &mut scratch),
+            Err(MpnnInputError::InvalidGeometryParam {
+                field: "k_neighbors",
+                ..
+            })
+        ));
+        assert!(matches!(
+            prepare_backbone_features(&bb, 6, 0, &mut scratch),
+            Err(MpnnInputError::InvalidGeometryParam {
+                field: "max_rel_pos",
+                ..
+            })
+        ));
+        assert!(matches!(
+            prepare_backbone_features(
+                &bb,
+                usize::from(crate::mpnn::MAX_MPNN_K_NEIGHBORS) + 1,
+                8,
+                &mut scratch
+            ),
+            Err(MpnnInputError::InvalidGeometryParam {
+                field: "k_neighbors",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn multi_checkpoint_ensemble_linearity_normalization_permutation_and_companion_guard() {
+        let wbuf_a = build_tiny_mpnn_weights_seeded(2, 6, 8, 3);
+        let wbuf_b = build_tiny_mpnn_weights_seeded(2, 6, 8, 11);
+        let wbuf_bad_k = build_tiny_mpnn_weights_seeded(2, 8, 8, 5);
+        let va = wbuf_a.as_view().expect("va");
+        let vb = wbuf_b.as_view().expect("vb");
+        let v_bad = wbuf_bad_k.as_view().expect("v_bad");
+
+        // Companion mismatch and recursive nesting both fail closed.
+        assert_eq!(
+            va.clone().with_companion(v_bad).unwrap_err(),
+            MpnnInputError::IncompatibleCompanion
+        );
+        let paired = va.clone().with_companion(vb.clone()).expect("paired ok");
+        assert_eq!(
+            paired.clone().with_companion(vb.clone()).unwrap_err(),
+            MpnnInputError::IncompatibleCompanion
+        );
+        assert_eq!(
+            va.clone().with_companion(paired.clone()).unwrap_err(),
+            MpnnInputError::IncompatibleCompanion
+        );
+
+        let deg = core::f32::consts::PI / 180.0;
+        let seq: Vec<Residue> = (0..14).map(|i| Residue::ALL[i % 20]).collect();
+        let atoms = crate::nerf::synthesize_ideal_backbone(
+            &seq,
+            &vec![(-57.0 * deg, -47.0 * deg, core::f32::consts::PI); seq.len()],
+        );
+        let inp = MpnnSequenceInput::new(MpnnBackboneInput::single_chain(&atoms), &seq);
+        let mut scratch = MpnnScratch::new();
+
+        let out_a = score_single_mutants_tied_ddg(&va, &inp, &mut scratch).expect("a");
+        let out_b = score_single_mutants_tied_ddg(&vb, &inp, &mut scratch).expect("b");
+        let ens_ab = score_single_mutants_tied_ddg_ensemble(&[&va, &vb], &inp, &mut scratch)
+            .expect("ens ab");
+        let ens_ba = score_single_mutants_tied_ddg_ensemble(&[&vb, &va], &inp, &mut scratch)
+            .expect("ens ba");
+        let via_companion =
+            score_single_mutants_tied_ddg(&paired, &inp, &mut scratch).expect("companion");
+
+        for i in 0..seq.len() {
+            // Exact WT zero-point and probability normalization.
+            let wt = usize::from(ens_ab.wt_tokens[i]);
+            assert_eq!(ens_ab.ddg_log_odds[i][wt].to_bits(), 0.0_f32.to_bits());
+            let prob_sum: f64 = ens_ab.log_probs[i]
+                .iter()
+                .map(|&lp| f64::from(lp).exp())
+                .sum();
+            assert!((prob_sum - 1.0).abs() < 1e-5, "prob_sum={prob_sum}");
+
+            for a in 0..MPNN_CANONICAL_AA_COUNT {
+                let expected = f32::midpoint(out_a.ddg_log_odds[i][a], out_b.ddg_log_odds[i][a]);
+                assert!(
+                    (ens_ab.ddg_log_odds[i][a] - expected).abs() < 1e-6,
+                    "linearity mismatch at ({i}, {a})"
+                );
+                assert!(
+                    (ens_ab.ddg_log_odds[i][a] - ens_ba.ddg_log_odds[i][a]).abs() < 1e-6,
+                    "permutation mismatch at ({i}, {a})"
+                );
+                let expected_companion = f64::from(DEFAULT_MULTINOISE_PRIMARY_WEIGHT)
+                    * f64::from(out_a.ddg_log_odds[i][a])
+                    + f64::from(DEFAULT_MULTINOISE_COMPANION_WEIGHT)
+                        * f64::from(out_b.ddg_log_odds[i][a]);
+                assert!(
+                    (f64::from(via_companion.ddg_log_odds[i][a]) - expected_companion).abs() < 1e-6,
+                    "companion 70/30 mismatch at ({i}, {a})"
+                );
+            }
+        }
+
+        // Fail-closed combine_tied_ddg_outputs checks.
+        assert_eq!(
+            combine_tied_ddg_outputs(&[]).unwrap_err(),
+            MpnnInputError::InvalidEnsembleWeights
+        );
+        assert_eq!(
+            combine_tied_ddg_outputs(&[(&out_a, 0.0)]).unwrap_err(),
+            MpnnInputError::InvalidEnsembleWeights
+        );
+        assert_eq!(
+            combine_tied_ddg_outputs(&[(&out_a, f32::NAN)]).unwrap_err(),
+            MpnnInputError::InvalidEnsembleWeights
+        );
+        let mut bad_wt = out_b.clone();
+        bad_wt.wt_tokens[0] = (bad_wt.wt_tokens[0] + 1) % 20;
+        assert_eq!(
+            combine_tied_ddg_outputs(&[(&out_a, 0.5), (&bad_wt, 0.5)]).unwrap_err(),
+            MpnnInputError::IncompatibleEnsembleOutputs
+        );
+        let mut bad_nan = out_b;
+        bad_nan.ddg_log_odds[0][0] = f32::NAN;
+        assert_eq!(
+            combine_tied_ddg_outputs(&[(&out_a, 0.5), (&bad_nan, 0.5)]).unwrap_err(),
+            MpnnInputError::IncompatibleEnsembleOutputs
+        );
     }
 }

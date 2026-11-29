@@ -6,7 +6,7 @@
 //! Castagnoli CRC-32C checksums (`header_crc32c` + payload `crc32c`), UTF-8 MIT attribution, and
 //! weight finiteness in a single fail-closed pass.
 
-use crate::mpnn::MPNN_VOCAB_SIZE;
+use crate::mpnn::{MPNN_VOCAB_SIZE, MpnnInputError};
 use core::fmt;
 
 /// 8-byte `PVMPNN01` sidecar magic.
@@ -414,6 +414,7 @@ pub struct MpnnWeightsView<'a> {
     pub(crate) enc_layers: Vec<EncLayerWeights<'a>>,
     pub(crate) dec_layers: Vec<DecLayerWeights<'a>>,
     pub(crate) w_out: LinearWeights<'a>,
+    companion: Option<Box<Self>>,
 }
 
 #[inline]
@@ -770,6 +771,7 @@ impl<'a> MpnnWeightsView<'a> {
             enc_layers,
             dec_layers,
             w_out,
+            companion: None,
         })
     }
 
@@ -810,6 +812,48 @@ impl<'a> MpnnWeightsView<'a> {
             });
         }
         Self::slice_tensors(bytes, header, model_kind, config, false)
+    }
+
+    /// Attaches an optional single-level multi-noise companion checkpoint (e.g., `v_48_002`
+    /// paired alongside `v_48_020`) after verifying non-recursive attachment and identical shared
+    /// backbone geometry `(k_neighbors, max_rel_pos)` (`INV-MPNN-SITE-GATE-MULTINOISE-1`).
+    pub fn with_companion(mut self, companion: Self) -> Result<Self, MpnnInputError> {
+        if self.companion.is_some()
+            || companion.companion.is_some()
+            || self.config.k_neighbors != companion.config.k_neighbors
+            || self.config.max_rel_pos != companion.config.max_rel_pos
+        {
+            return Err(MpnnInputError::IncompatibleCompanion);
+        }
+        self.companion = Some(Box::new(companion));
+        Ok(self)
+    }
+
+    /// Borrows the attached companion checkpoint view, if any.
+    #[inline]
+    #[must_use]
+    pub fn companion(&self) -> Option<&Self> {
+        self.companion.as_deref()
+    }
+
+    /// Returns a lightweight clone of `self` with `companion` cleared (zero weight copying).
+    #[must_use]
+    pub fn without_companion(&self) -> Self {
+        Self {
+            header: self.header,
+            model_kind: self.model_kind,
+            config: self.config,
+            attribution: self.attribution,
+            pos_linear: self.pos_linear,
+            edge_embedding: self.edge_embedding,
+            norm_edges: self.norm_edges,
+            w_e: self.w_e,
+            w_s: self.w_s,
+            enc_layers: self.enc_layers.clone(),
+            dec_layers: self.dec_layers.clone(),
+            w_out: self.w_out,
+            companion: None,
+        }
     }
 
     /// Returns the raw 64-byte header.

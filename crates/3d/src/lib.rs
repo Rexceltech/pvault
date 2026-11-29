@@ -88,12 +88,15 @@ pub use crate::mpnn::{
     AlignedWeightsBuf, MAX_MPNN_RESIDUES, MPNN_ALPHABET, MPNN_CANONICAL_AA_COUNT, MPNN_VOCAB_SIZE,
     MpnnBackboneInput, MpnnCausalOutput, MpnnConfig, MpnnDtype, MpnnEncodedBackbone,
     MpnnFormatError, MpnnInputError, MpnnModelKind, MpnnScratch, MpnnSequenceInput,
-    MpnnTiedDdgOutput, MpnnToken, MpnnUnconditionalOutput, MpnnWeightsProof, MpnnWeightsView,
-    PVMPNN_ALIGN, PVMPNN_HEADER_BYTES, PVMPNN_MAGIC, PVMPNN_VERSION, RawMpnnHeader,
-    encode_backbone, encode_backbone_with_scratch, forward_causal, forward_causal_from_encoded,
-    score_sequence_causal_multi_order, score_sequence_causal_multi_order_from_encoded,
-    score_single_mutants_tied_ddg, score_single_mutants_tied_ddg_from_encoded, unconditional_probs,
-    unconditional_probs_from_encoded, validate_mpnn_bytes,
+    MpnnTiedDdgOutput, MpnnToken, MpnnUnconditionalOutput, MpnnWeightedCheckpoint,
+    MpnnWeightsProof, MpnnWeightsView, PVMPNN_ALIGN, PVMPNN_HEADER_BYTES, PVMPNN_MAGIC,
+    PVMPNN_VERSION, PreparedBackboneFeatures, RawMpnnHeader, combine_tied_ddg_outputs,
+    encode_backbone, encode_backbone_from_prepared, encode_backbone_with_scratch, forward_causal,
+    forward_causal_from_encoded, prepare_backbone_features, score_sequence_causal_multi_order,
+    score_sequence_causal_multi_order_from_encoded, score_single_mutants_tied_ddg,
+    score_single_mutants_tied_ddg_ensemble, score_single_mutants_tied_ddg_from_encoded,
+    score_single_mutants_tied_ddg_from_prepared, score_single_mutants_tied_ddg_weighted_ensemble,
+    unconditional_probs, unconditional_probs_from_encoded, validate_mpnn_bytes,
 };
 use crate::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms, dist};
 pub use crate::nerf::{ChiModelState, PolymerGapRun};

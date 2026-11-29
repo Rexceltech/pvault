@@ -1774,3 +1774,298 @@ pub(super) fn resolve_join_entry_span_and_slice_gaps<'a>(
     );
     (span_start_0based, sliced)
 }
+
+#[inline]
+fn is_finite_xyz3(p: [f32; 3]) -> bool {
+    p[0].is_finite() && p[1].is_finite() && p[2].is_finite()
+}
+
+#[inline]
+fn xyz3_dist_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    let dz = a[2] - b[2];
+    dx * dx + dy * dy + dz * dz
+}
+
+#[inline]
+fn is_exact_identity_assembly_op(op: &pvault_core::types::RawAssemblyOp) -> bool {
+    const ID_ROT: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+    op.rot_3x3
+        .iter()
+        .zip(ID_ROT)
+        .all(|(&a, b)| (a - b).abs() <= 1e-6)
+        && op.trans.iter().all(|&t| t.abs() <= 1e-6)
+}
+
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Quantized SE(3) matrix/translation components are clamped strictly within i32 range"
+)]
+fn quantize_se3_component(v: f32) -> i32 {
+    if !v.is_finite() {
+        return i32::MAX;
+    }
+    (v * 1_000.0_f32).round().clamp(-2.0e9_f32, 2.0e9_f32) as i32
+}
+
+#[inline]
+fn canonical_se3_pose_key(op: &pvault_core::types::RawAssemblyOp) -> (u32, [i32; 9], [i32; 3]) {
+    let mut r = [0i32; 9];
+    for (dst, &src) in r.iter_mut().zip(&op.rot_3x3) {
+        *dst = quantize_se3_component(src);
+    }
+    let t = [
+        quantize_se3_component(op.trans[0]),
+        quantize_se3_component(op.trans[1]),
+        quantize_se3_component(op.trans[2]),
+    ];
+    (op.source_chain_id, r, t)
+}
+
+/// Translation-invariant duplicate-pose check matching `Se3Transform::is_near_duplicate`:
+/// `||R_self - R_op||_F < 1e-2 && ||T_self(c_local) - T_op(c_local)||_2 < 0.5 A`.
+#[inline]
+fn is_near_duplicate_self_pose(
+    self_op: &pvault_core::types::RawAssemblyOp,
+    op: &pvault_core::types::RawAssemblyOp,
+    self_center_local: [f32; 3],
+    self_center_world: [f32; 3],
+) -> bool {
+    let mut frob_sq = 0.0_f32;
+    for (&a, &b) in self_op.rot_3x3.iter().zip(&op.rot_3x3) {
+        let d = a - b;
+        frob_sq += d * d;
+    }
+    if !frob_sq.is_finite() || frob_sq >= 1e-4 {
+        return false;
+    }
+    let op_center_world = op.transform_point(self_center_local);
+    let d2 = xyz3_dist_sq(self_center_world, op_center_world);
+    d2.is_finite() && d2 < 0.25
+}
+
+fn compute_atoms_bounding_sphere(
+    atoms: &[pvault_3d::nerf::BackboneResidueAtoms],
+) -> Option<([f32; 3], f32)> {
+    let mut sx = 0.0_f64;
+    let mut sy = 0.0_f64;
+    let mut sz = 0.0_f64;
+    let mut count = 0usize;
+    for atom in atoms {
+        if is_finite_xyz3(atom.ca) {
+            sx += f64::from(atom.ca[0]);
+            sy += f64::from(atom.ca[1]);
+            sz += f64::from(atom.ca[2]);
+            count += 1;
+        }
+        let cb = if is_finite_xyz3(atom.cb) {
+            atom.cb
+        } else {
+            pvault_3d::mpnn::dauparas_virtual_cb(atom)
+        };
+        if is_finite_xyz3(cb) {
+            sx += f64::from(cb[0]);
+            sy += f64::from(cb[1]);
+            sz += f64::from(cb[2]);
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        reason = "Atom counts <= 65536 fit losslessly in f64 and bounded centroid narrows cleanly to f32"
+    )]
+    let center = [
+        (sx / (count as f64)) as f32,
+        (sy / (count as f64)) as f32,
+        (sz / (count as f64)) as f32,
+    ];
+    let mut max_r2 = 0.0_f32;
+    for atom in atoms {
+        if is_finite_xyz3(atom.ca) {
+            max_r2 = max_r2.max(xyz3_dist_sq(center, atom.ca));
+        }
+        let cb = if is_finite_xyz3(atom.cb) {
+            atom.cb
+        } else {
+            pvault_3d::mpnn::dauparas_virtual_cb(atom)
+        };
+        if is_finite_xyz3(cb) {
+            max_r2 = max_r2.max(xyz3_dist_sq(center, cb));
+        }
+    }
+    let radius = max_r2.sqrt();
+    radius.is_finite().then_some((center, radius))
+}
+
+fn transform_backbone_atoms_by_op(
+    atoms: &[pvault_3d::nerf::BackboneResidueAtoms],
+    op: &pvault_core::types::RawAssemblyOp,
+) -> Vec<pvault_3d::nerf::BackboneResidueAtoms> {
+    atoms
+        .iter()
+        .map(|a| pvault_3d::nerf::BackboneResidueAtoms {
+            n: op.transform_point(a.n),
+            ca: op.transform_point(a.ca),
+            c: op.transform_point(a.c),
+            o: op.transform_point(a.o),
+            cb: op.transform_point(a.cb),
+        })
+        .collect()
+}
+
+struct CachedPartnerChain {
+    atoms: Vec<pvault_3d::nerf::BackboneResidueAtoms>,
+    center: [f32; 3],
+    radius: f32,
+}
+
+fn dedup_valid_assembly1_ops(
+    raw_ops: &[pvault_core::types::RawAssemblyOp],
+) -> Vec<pvault_core::types::RawAssemblyOp> {
+    let mut dedup_ops = Vec::with_capacity(raw_ops.len());
+    let mut seen_keys = std::collections::HashSet::with_capacity(raw_ops.len());
+    for &op in raw_ops {
+        if (op.flags & pvault_core::types::ASM_OP_BIOMT_ASSEMBLY1) == 0 || !op.is_valid_proper_se3()
+        {
+            continue;
+        }
+        if seen_keys.insert(canonical_se3_pose_key(&op)) {
+            dedup_ops.push(op);
+        }
+    }
+    dedup_ops
+}
+
+fn load_cached_partner_chain(
+    p3d_reader: &pvault_storage::p3d::StructureVaultReader<
+        pvault_storage::p3d::LocalP3dMmapStorage,
+    >,
+    partner_cid: P3dChainId,
+) -> Option<CachedPartnerChain> {
+    let chain = p3d_reader.load_chain(partner_cid).ok()?;
+    let atoms = chain
+        .ensemble
+        .state0
+        .reconstruct_full(&chain.residues)
+        .ok()?;
+    let (center, radius) = compute_atoms_bounding_sphere(&atoms)?;
+    Some(CachedPartnerChain {
+        atoms,
+        center,
+        radius,
+    })
+}
+
+/// Computes the per-atom `PV3DASM2` Biological Assembly 1 oligomeric inter-chain interface contact
+/// mask (`<= 8.0 Å` $C_\alpha$/$C_\beta$) for `chain_id` (`INV-MPNN-SITE-GATE-MULTINOISE-1`).
+///
+/// Guarantees:
+/// - $O(1)$ zero-allocation fast-exit (`None`) for monomers (`assembly1_total_chains <= 1`) or
+///   chains lacking `PV3DASM2` metadata.
+/// - Fail-closed `None` if zero valid proper-$SE(3)$ `ASM_OP_BIOMT_ASSEMBLY1` self ops exist.
+/// - Permutation-invariant evaluation across **all** deduplicated Biological Assembly 1 partner ops up to
+///   `MAX_ASSEMBLY1_OPS_PER_ENTRY = 128` (zero prefix truncation), accelerated via 1-point
+///   whole-chain bounding-sphere rejection and dual `Ca`/`Cb` `CaBlockAabb` pruning.
+/// - Translation-invariant duplicate self-pose exclusion (`Se3Transform::is_near_duplicate`) and
+///   full-chain partner decode for cropped homomer sub-slices.
+#[must_use]
+pub fn compute_pv3dasm2_oligomer_interface_mask(
+    p3d_reader: &pvault_storage::p3d::StructureVaultReader<
+        pvault_storage::p3d::LocalP3dMmapStorage,
+    >,
+    chain_id: P3dChainId,
+    self_atoms: &[pvault_3d::nerf::BackboneResidueAtoms],
+) -> Option<Vec<bool>> {
+    if self_atoms.is_empty() {
+        return None;
+    }
+    let meta = p3d_reader.chain_assembly_meta(chain_id)?;
+    if !meta.has_assembly1_meta() || !meta.in_assembly1() || meta.assembly1_total_chains <= 1 {
+        return None;
+    }
+    let entry_id = p3d_reader.assembly_entry_id(chain_id)?;
+    let dedup_ops = dedup_valid_assembly1_ops(p3d_reader.assembly_ops_for_entry(entry_id));
+    let self_idx = dedup_ops
+        .iter()
+        .position(|op| op.source_chain_id == chain_id.get() && is_exact_identity_assembly_op(op))
+        .or_else(|| {
+            dedup_ops
+                .iter()
+                .position(|op| op.source_chain_id == chain_id.get())
+        })?;
+    let self_op = dedup_ops[self_idx];
+    let (self_center_local, self_radius) = compute_atoms_bounding_sphere(self_atoms)?;
+    let self_center_world = self_op.transform_point(self_center_local);
+    let self_is_identity = is_exact_identity_assembly_op(&self_op);
+    let self_is_full_chain = p3d_reader
+        .index_view()
+        .chain_entry(chain_id)
+        .is_some_and(|e| usize::from(e.span_len) == self_atoms.len());
+
+    let mut partner_cache: std::collections::HashMap<P3dChainId, Option<CachedPartnerChain>> =
+        std::collections::HashMap::new();
+    let mut self_world_owned: Option<Vec<pvault_3d::nerf::BackboneResidueAtoms>> = None;
+    let mut mask = vec![false; self_atoms.len()];
+    let mut any_contact = false;
+    let cutoff = pvault_3d::hse::OLIGOMER_INTERFACE_CONTACT_CUTOFF_A;
+
+    for (idx, &op) in dedup_ops.iter().enumerate() {
+        if idx == self_idx {
+            continue;
+        }
+        if op.source_chain_id == chain_id.get()
+            && is_near_duplicate_self_pose(&self_op, &op, self_center_local, self_center_world)
+        {
+            continue;
+        }
+        let Some(partner_cid) = P3dChainId::new(op.source_chain_id) else {
+            continue;
+        };
+        let (partner_atoms_ref, partner_center, partner_radius) =
+            if partner_cid == chain_id && self_is_full_chain {
+                (self_atoms, self_center_local, self_radius)
+            } else {
+                let entry = partner_cache
+                    .entry(partner_cid)
+                    .or_insert_with(|| load_cached_partner_chain(p3d_reader, partner_cid));
+                let Some(cached) = entry.as_ref() else {
+                    continue;
+                };
+                (cached.atoms.as_slice(), cached.center, cached.radius)
+            };
+
+        let partner_center_world = op.transform_point(partner_center);
+        let max_sep = self_radius + partner_radius + cutoff + 1e-2;
+        if xyz3_dist_sq(self_center_world, partner_center_world) > max_sep * max_sep {
+            continue;
+        }
+
+        let self_world: &[pvault_3d::nerf::BackboneResidueAtoms] = if self_is_identity {
+            self_atoms
+        } else {
+            self_world_owned
+                .get_or_insert_with(|| transform_backbone_atoms_by_op(self_atoms, &self_op))
+                .as_slice()
+        };
+        let partner_world_owned = (!is_exact_identity_assembly_op(&op))
+            .then(|| transform_backbone_atoms_by_op(partner_atoms_ref, &op));
+        let partner_world = partner_world_owned.as_deref().unwrap_or(partner_atoms_ref);
+
+        if pvault_3d::hse::mark_interchain_interface_contacts(
+            self_world,
+            partner_world,
+            cutoff,
+            &mut mask,
+        ) {
+            any_contact = true;
+        }
+    }
+
+    any_contact.then_some(mask)
+}

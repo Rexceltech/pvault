@@ -3,9 +3,11 @@
 
 use crate::reader::VaultSearchExt;
 use crate::service::MappedMpnnWeights;
+use crate::service::structure3d::compute_pv3dasm2_oligomer_interface_mask;
 use flate2::read::MultiGzDecoder;
 use pvault_3d::hse::{
     PerResidue3dQuality, SiteFusionTrackInput, build_site_fusion_reliability_track,
+    overlay_oligomeric_interface_onto_reliability,
 };
 use pvault_3d::indel_3d::{Indel3dProfileInput, build_indel_3d_atom_sites};
 use pvault_3d::mpnn::{
@@ -45,7 +47,8 @@ pub enum PdbSourcePolicy {
 
 const _: () = assert!(core::mem::size_of::<PdbSourcePolicy>() == 1);
 
-/// Reconstructed 3D backbone coordinates and modality-pure per-residue quality track.
+/// Reconstructed 3D backbone coordinates, modality-pure per-residue quality track, and optional
+/// `PV3DASM2` Biological Assembly 1 inter-chain oligomeric interface mask (`INV-MPNN-SITE-GATE-MULTINOISE-1`).
 #[derive(Clone, Debug)]
 pub struct ResolvedBackbone {
     pub residues: Vec<Residue>,
@@ -53,6 +56,7 @@ pub struct ResolvedBackbone {
     pub gap_runs: Vec<PolymerGapRun>,
     pub is_experimental: bool,
     pub quality_q: Vec<u8>,
+    pub oligomer_interface_mask: Option<Vec<bool>>,
 }
 
 /// Precomputed WT-overlaid `ProteinMPNN` single-mutant `ddg_log_odds` (nats) and per-atom
@@ -159,6 +163,7 @@ pub fn load_standalone_pdb_backbone(
         gap_runs: model.gap_runs,
         is_experimental: resolved_source.is_experimental(),
         quality_q: quantized.quality_q,
+        oligomer_interface_mask: None,
     })
 }
 
@@ -183,12 +188,15 @@ pub fn resolve_p3d_backbone_for_seq(
                 && let Ok(atoms0) = chain.ensemble.state0.reconstruct_full(&chain.residues)
                 && atoms0.len() == chain.residues.len()
             {
+                let oligomer_interface_mask =
+                    compute_pv3dasm2_oligomer_interface_mask(p3d, cid, &atoms0);
                 return Some(ResolvedBackbone {
                     residues: chain.residues,
                     atoms0,
                     gap_runs: chain.ensemble.state0.gap_runs,
                     is_experimental: chain.source.is_experimental(),
                     quality_q: chain.ensemble.state0.quality_q,
+                    oligomer_interface_mask,
                 });
             }
         }
@@ -209,12 +217,15 @@ pub fn resolve_p3d_backbone_for_seq(
             && let Ok(atoms0) = chain.ensemble.state0.reconstruct_full(&chain.residues)
             && atoms0.len() == chain.residues.len()
         {
+            let oligomer_interface_mask =
+                compute_pv3dasm2_oligomer_interface_mask(p3d, cid, &atoms0);
             return Some(ResolvedBackbone {
                 residues: chain.residues,
                 atoms0,
                 gap_runs: chain.ensemble.state0.gap_runs,
                 is_experimental: chain.source.is_experimental(),
                 quality_q: chain.ensemble.state0.quality_q,
+                oligomer_interface_mask,
             });
         }
     }
@@ -243,6 +254,33 @@ pub fn build_3d_contacts_from_backbone(
         }
     }
     (mapped >= 10).then(|| HoistedColumn3dContacts::from_ca_coords(&coords, 12.0))
+}
+
+fn build_atom_reliability_for_backbone(
+    bb: &ResolvedBackbone,
+    wt: &[Residue],
+    wt_to_atom: &[Option<usize>],
+    msa_patch: Option<(&HoistedClusterEpistasisTable, &[Option<usize>])>,
+) -> Vec<SiteFusionReliability> {
+    let quality_track = PerResidue3dQuality::from_quality_q(bb.is_experimental, &bb.quality_q);
+    let wt_tm_mask = build_tm_helix_mask(wt);
+    let atom_tm_mask =
+        project_seq_mask_to_atoms(wt_tm_mask.as_deref(), wt_to_atom, bb.atoms0.len());
+    let atom_conservation = msa_patch.and_then(|(table, wt_to_col)| {
+        project_table_patch_conservation_to_atoms(table, wt_to_col, wt_to_atom, bb.atoms0.len())
+    });
+    let mut atom_reliability = build_site_fusion_reliability_track(&SiteFusionTrackInput {
+        atoms: &bb.atoms0,
+        residues: Some(&bb.residues),
+        gap_runs: &bb.gap_runs,
+        quality: quality_track,
+        tm_atom_mask: atom_tm_mask.as_deref(),
+        atom_conservation: atom_conservation.as_deref(),
+    });
+    if let Some(iface_mask) = bb.oligomer_interface_mask.as_deref() {
+        overlay_oligomeric_interface_onto_reliability(iface_mask, &mut atom_reliability);
+    }
+    atom_reliability
 }
 
 /// Computes WT-conditioned `ProteinMPNN` tied-ddG (`ddg_log_odds` in nats) and per-atom
@@ -283,21 +321,7 @@ pub fn compute_wt_mpnn_context_from_backbone(
     if mapped * 2 < min_denom || mapped < 10 {
         return None;
     }
-    let quality_track = PerResidue3dQuality::from_quality_q(bb.is_experimental, &bb.quality_q);
-    let wt_tm_mask = build_tm_helix_mask(wt);
-    let atom_tm_mask =
-        project_seq_mask_to_atoms(wt_tm_mask.as_deref(), &wt_to_atom, bb.atoms0.len());
-    let atom_conservation = msa_patch.and_then(|(table, wt_to_col)| {
-        project_table_patch_conservation_to_atoms(table, wt_to_col, &wt_to_atom, bb.atoms0.len())
-    });
-    let atom_reliability = build_site_fusion_reliability_track(&SiteFusionTrackInput {
-        atoms: &bb.atoms0,
-        residues: Some(&bb.residues),
-        gap_runs: &bb.gap_runs,
-        quality: quality_track,
-        tm_atom_mask: atom_tm_mask.as_deref(),
-        atom_conservation: atom_conservation.as_deref(),
-    });
+    let atom_reliability = build_atom_reliability_for_backbone(bb, wt, &wt_to_atom, msa_patch);
     let view = weights.view().ok()?;
     let bb_input = MpnnBackboneInput::single_chain(&bb.atoms0).with_gap_runs(&bb.gap_runs);
     let seq_input = MpnnSequenceInput::new(bb_input, &overlaid);
@@ -373,22 +397,9 @@ pub fn build_indel_3d_bundle_from_backbone(
     } else {
         (identical_cols as f32) / (aligned_cols as f32)
     };
-    let msa_context = MsaFusionContext::new_sanitized(table.effective_neff, wt_id_frac);
-
-    let quality_track = PerResidue3dQuality::from_quality_q(bb.is_experimental, &bb.quality_q);
-    let wt_tm_mask = build_tm_helix_mask(wt);
-    let atom_tm_mask =
-        project_seq_mask_to_atoms(wt_tm_mask.as_deref(), &wt_to_atom, bb.atoms0.len());
-    let atom_conservation =
-        project_table_patch_conservation_to_atoms(table, &wt_to_col, &wt_to_atom, bb.atoms0.len());
-    let atom_reliability = build_site_fusion_reliability_track(&SiteFusionTrackInput {
-        atoms: &bb.atoms0,
-        residues: Some(&bb.residues),
-        gap_runs: &bb.gap_runs,
-        quality: quality_track,
-        tm_atom_mask: atom_tm_mask.as_deref(),
-        atom_conservation: atom_conservation.as_deref(),
-    });
+    let msa_context = MsaFusionContext::from_table(table, wt_id_frac);
+    let atom_reliability =
+        build_atom_reliability_for_backbone(bb, wt, &wt_to_atom, Some((table, &wt_to_col)));
 
     let mpnn_ddg_opt = mpnn_weights.and_then(|weights| {
         if bb.residues.len() > MAX_MPNN_RESIDUES {

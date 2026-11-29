@@ -15,21 +15,27 @@ use crate::nerf::{BackboneResidueAtoms, PolymerGapRun};
 use core::fmt;
 use pvault_core::types::Residue;
 
-pub use crate::mpnn::features::dauparas_virtual_cb;
+pub use crate::mpnn::features::{
+    PreparedBackboneFeatures, dauparas_virtual_cb, prepare_backbone_features,
+};
 pub use crate::mpnn::format::{
     AlignedWeightsBuf, DecLayerWeights, EncLayerWeights, LayerNormWeights, LinearWeights,
-    MpnnConfig, MpnnDtype, MpnnFormatError, MpnnModelKind, MpnnWeightsProof, MpnnWeightsView,
-    PVMPNN_ALIGN, PVMPNN_HEADER_BYTES, PVMPNN_MAGIC, PVMPNN_VERSION, RawMpnnHeader,
-    crc32c_castagnoli, serialize_mpnn_weights, validate_mpnn_bytes,
+    MAX_MPNN_K_NEIGHBORS, MAX_MPNN_MAX_REL_POS, MpnnConfig, MpnnDtype, MpnnFormatError,
+    MpnnModelKind, MpnnWeightsProof, MpnnWeightsView, PVMPNN_ALIGN, PVMPNN_HEADER_BYTES,
+    PVMPNN_MAGIC, PVMPNN_VERSION, RawMpnnHeader, crc32c_castagnoli, serialize_mpnn_weights,
+    validate_mpnn_bytes,
 };
 pub use crate::mpnn::kernel::MpnnScratch;
 pub use crate::mpnn::scoring::{
-    MpnnCausalOutput, MpnnEncodedBackbone, MpnnTiedDdgOutput, MpnnUnconditionalOutput,
-    canonical_tied_decoding_order, encode_backbone, encode_backbone_with_scratch, forward_causal,
+    DEFAULT_MULTINOISE_COMPANION_WEIGHT, DEFAULT_MULTINOISE_PRIMARY_WEIGHT, MpnnCausalOutput,
+    MpnnEncodedBackbone, MpnnTiedDdgOutput, MpnnUnconditionalOutput, MpnnWeightedCheckpoint,
+    canonical_tied_decoding_order, combine_tied_ddg_outputs, encode_backbone,
+    encode_backbone_from_prepared, encode_backbone_with_scratch, forward_causal,
     forward_causal_from_encoded, score_sequence_causal_multi_order,
     score_sequence_causal_multi_order_from_encoded, score_single_mutants_tied_ddg,
-    score_single_mutants_tied_ddg_from_encoded, tied_tree_bits, unconditional_probs,
-    unconditional_probs_from_encoded,
+    score_single_mutants_tied_ddg_ensemble, score_single_mutants_tied_ddg_from_encoded,
+    score_single_mutants_tied_ddg_from_prepared, score_single_mutants_tied_ddg_weighted_ensemble,
+    tied_tree_bits, unconditional_probs, unconditional_probs_from_encoded,
 };
 
 /// Hard per-chain residue ceiling for `ProteinMPNN` / `SolubleMPNN` audit & rescue execution
@@ -190,6 +196,18 @@ pub enum MpnnInputError {
         expected_dim: usize,
         actual_dim: usize,
     },
+    /// Shared-geometry parameter (`k_neighbors` or `max_rel_pos`) is zero or exceeds `PVMPNN01` bounds.
+    InvalidGeometryParam {
+        field: &'static str,
+        value: usize,
+        max: usize,
+    },
+    /// Multi-checkpoint companion attachment rejected (nested companion or mismatched `(k_neighbors, max_rel_pos)`).
+    IncompatibleCompanion,
+    /// Multi-checkpoint ensemble weights are empty, non-finite, or non-positive.
+    InvalidEnsembleWeights,
+    /// Multi-checkpoint `tied_ddg` outputs disagree on length or `wt_tokens`, or contain non-finite values.
+    IncompatibleEnsembleOutputs,
 }
 
 impl fmt::Display for MpnnInputError {
@@ -236,6 +254,22 @@ impl fmt::Display for MpnnInputError {
             } => write!(
                 f,
                 "MPNN encoded backbone hidden_dim ({actual_dim}) does not match weights ({expected_dim})"
+            ),
+            Self::InvalidGeometryParam { field, value, max } => write!(
+                f,
+                "MPNN geometry parameter {field}={value} out of valid bounds 1..={max}"
+            ),
+            Self::IncompatibleCompanion => write!(
+                f,
+                "MPNN companion weights must be single-level and match primary (k_neighbors, max_rel_pos)"
+            ),
+            Self::InvalidEnsembleWeights => write!(
+                f,
+                "MPNN ensemble requires >= 1 checkpoint with strictly positive finite weights"
+            ),
+            Self::IncompatibleEnsembleOutputs => write!(
+                f,
+                "MPNN ensemble outputs must be non-empty, finite, and share identical length and wt_tokens"
             ),
         }
     }

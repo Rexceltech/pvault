@@ -1592,3 +1592,202 @@ fn pass1_template_rank_key_branch_and_bound_lb_soundness() {
         assert!(lb_key <= exact_key);
     }
 }
+
+fn mk_test_asm1_op(
+    src_ord: u32,
+    rot_3x3: [f32; 9],
+    trans: [f32; 3],
+    label: &str,
+) -> pvault_core::types::RawAssemblyOp {
+    use pvault_core::types::{ASM_OP_BIOMT_ASSEMBLY1, ASM_OP_CONFORMER_RMSD_OK, RawAssemblyOp};
+    RawAssemblyOp {
+        rot_3x3,
+        trans,
+        source_chain_id: src_ord,
+        mate_chain_label: RawAssemblyOp::encode_mate_chain_label(label),
+        flags: ASM_OP_BIOMT_ASSEMBLY1 | ASM_OP_CONFORMER_RMSD_OK,
+        assembly_id: 1,
+        reserved: [0; 6],
+    }
+}
+
+fn build_rm162_asm2_test_vault(
+    p3d_path: &std::path::Path,
+) -> (
+    Vec<pvault_core::types::Residue>,
+    pvault_storage::p3d::reader::StructureVaultReader<
+        pvault_storage::p3d::backend::LocalP3dMmapStorage,
+    >,
+) {
+    use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
+    use pvault_core::types::{
+        CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META, CHAIN_ASM_FLAG_IN_ASSEMBLY1, CanonicalSpan0,
+        ExperimentalResolution, RawChainAssemblyMeta, Residue, StructureSource, TaxId,
+    };
+    use pvault_storage::p3d::P3dChainInput;
+    use pvault_storage::p3d::backend::LocalP3dMmapStorage;
+    use pvault_storage::p3d::reader::StructureVaultReader;
+    use pvault_storage::p3d::writer::StructureVaultWriter;
+
+    let deg = core::f32::consts::PI / 180.0;
+    let seq: Vec<Residue> = (0..24).map(|i| Residue::ALL[i % 20]).collect();
+    let angles = vec![(-57.0 * deg, -47.0 * deg, core::f32::consts::PI); seq.len()];
+    let mut base_atoms = synthesize_ideal_backbone(&seq, &angles);
+    for a in &mut base_atoms {
+        for pt in [&mut a.n, &mut a.ca, &mut a.c, &mut a.o, &mut a.cb] {
+            pt[0] += 120.0;
+            pt[1] += 40.0;
+        }
+    }
+    let state0 = AnchoredTorsionFrame::from_cartesian(&seq, &base_atoms, None).expect("encode");
+    let states_3di = pvault_3d::extract_3di_sequence_with_gaps(&base_atoms, &[]);
+
+    let id_rot = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+    let c_x = base_atoms.iter().map(|a| a.ca[0]).sum::<f32>() / (base_atoms.len() as f32);
+    let c_y = base_atoms.iter().map(|a| a.ca[1]).sum::<f32>() / (base_atoms.len() as f32);
+    let (s, co) = 0.001_f32.sin_cos();
+    let near_rot = [co, -s, 0.0, s, co, 0.0, 0.0, 0.0, 1.0];
+    let near_trans = [c_x - (co * c_x - s * c_y), c_y - (s * c_x + co * c_y), 0.0];
+    let dup_self_ops = [
+        mk_test_asm1_op(0, id_rot, [0.0, 0.0, 0.0], "A"),
+        mk_test_asm1_op(0, near_rot, near_trans, "A#2"),
+    ];
+
+    let mut ops_30 = vec![mk_test_asm1_op(1, id_rot, [0.0, 0.0, 0.0], "B")];
+    for idx in 1..28usize {
+        ops_30.push(mk_test_asm1_op(
+            1,
+            id_rot,
+            [0.0, (idx as f32) * 150.0, 0.0],
+            &format!("B#{idx}"),
+        ));
+    }
+    let shift_tail_to_head = [
+        base_atoms[2].ca[0] - base_atoms[20].ca[0] + 5.5,
+        base_atoms[2].ca[1] - base_atoms[20].ca[1],
+        base_atoms[2].ca[2] - base_atoms[20].ca[2],
+    ];
+    ops_30.push(mk_test_asm1_op(1, id_rot, shift_tail_to_head, "B#28"));
+    ops_30.push(mk_test_asm1_op(1, id_rot, [0.0, 5000.0, 0.0], "B#29"));
+    let trunc_ops = [mk_test_asm1_op(0, id_rot, [0.0, 0.0, 0.0], "A")];
+
+    let mut pw = StructureVaultWriter::new();
+    let eid_dup = pw.register_assembly_entry(&dup_self_ops).expect("eid dup");
+    let eid_30 = pw.register_assembly_entry(&ops_30).expect("eid 30");
+    let eid_trunc = pw.register_assembly_entry(&trunc_ops).expect("eid trunc");
+    let asm_flags = CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META | CHAIN_ASM_FLAG_IN_ASSEMBLY1;
+    let specs = [
+        ("1DUP_A", 2u16, Some(eid_dup)),
+        ("1BIG_B", 30u16, Some(eid_30)),
+        ("1MON_C", 1u16, None),
+        ("1TRN_D", 2u16, Some(eid_trunc)),
+    ];
+    for (acc, copies, eid_opt) in specs {
+        let mut prep = StructureVaultWriter::prepare_chain_input_with_license(
+            P3dChainInput {
+                accession: acc.to_owned(),
+                secondary_accession: None,
+                description: acc.to_owned(),
+                tax_id: TaxId::new(9606),
+                residues: seq.clone(),
+                span: CanonicalSpan0::from_raw(0, u16::try_from(seq.len()).expect("len"))
+                    .expect("span"),
+                resolution: ExperimentalResolution::from_hundredths(180),
+                source: StructureSource::WwPdb,
+                col0_quality_q: 36,
+                col1_worst_quality_q: 44,
+                states_3di: states_3di.clone(),
+                state0_frame: state0.clone(),
+                variants: Vec::new(),
+                bound_cofactors: Vec::new(),
+                cofactor_contact_positions: Vec::new(),
+            },
+            None,
+        )
+        .expect("prep");
+        prep.common.assembly_meta = RawChainAssemblyMeta {
+            assembly1_homomer_copies: copies,
+            assembly1_total_chains: copies,
+            flags: asm_flags,
+            reserved: [0; 3],
+        };
+        if let Some(eid) = eid_opt {
+            prep.common.assembly_entry_id = eid;
+        }
+        pw.add_prepared_chain(prep).expect("add");
+    }
+    pw.finish(p3d_path).expect("finish");
+    let reader = StructureVaultReader::open(LocalP3dMmapStorage::open(p3d_path).expect("open"))
+        .expect("reader");
+    (seq, reader)
+}
+
+#[test]
+fn compute_pv3dasm2_oligomer_interface_mask_full_assembly_dedup_and_cropped_homomer() {
+    use crate::service::structure3d::compute_pv3dasm2_oligomer_interface_mask;
+    use pvault_core::types::P3dChainId;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (seq, reader) = build_rm162_asm2_test_vault(&tmp.path().join("rm162_asm2.p3d"));
+    let cid_for = |acc: &str| -> P3dChainId {
+        let sid = reader.metadata().lookup_accession(acc).expect("lookup acc");
+        P3dChainId::new(sid.get()).expect("cid")
+    };
+
+    // 1. Far-from-origin duplicate self-op must NOT self-collide (returns None).
+    let cid_dup = cid_for("1DUP_A");
+    let atoms_dup = reader
+        .load_chain(cid_dup)
+        .expect("load dup")
+        .ensemble
+        .state0
+        .reconstruct_full(&seq)
+        .expect("recon dup");
+    assert_eq!(
+        compute_pv3dasm2_oligomer_interface_mask(&reader, cid_dup, &atoms_dup),
+        None
+    );
+
+    // 2. Non-anchor partner at op index 28 (past 24) MUST be detected!
+    let cid_big = cid_for("1BIG_B");
+    let atoms_big = reader
+        .load_chain(cid_big)
+        .expect("load big")
+        .ensemble
+        .state0
+        .reconstruct_full(&seq)
+        .expect("recon big");
+    let mask_full = compute_pv3dasm2_oligomer_interface_mask(&reader, cid_big, &atoms_big)
+        .expect("partner at op index 28 must be detected");
+    assert!(
+        mask_full[2],
+        "atom 2 must contact translated partner atom 20"
+    );
+    assert!(
+        !mask_full.iter().all(|&b| b),
+        "non-interface residues must remain false"
+    );
+
+    // 3. Cropped homomer sub-slice [0..10] MUST still detect partner's un-sliced tail atom 20!
+    let mask_cropped = compute_pv3dasm2_oligomer_interface_mask(&reader, cid_big, &atoms_big[..10])
+        .expect("cropped homomer must decode full partner chain");
+    assert_eq!(mask_cropped.len(), 10);
+    assert!(
+        mask_cropped[2],
+        "cropped atom 2 must detect contact with full partner atom 20"
+    );
+
+    // 4. Monomer returns None (0.0 ULP unchanged).
+    let cid_mon = cid_for("1MON_C");
+    assert_eq!(
+        compute_pv3dasm2_oligomer_interface_mask(&reader, cid_mon, &atoms_big),
+        None
+    );
+
+    // 5. Truncated assembly missing self-op fails closed to None.
+    let cid_trn = cid_for("1TRN_D");
+    assert_eq!(
+        compute_pv3dasm2_oligomer_interface_mask(&reader, cid_trn, &atoms_big),
+        None
+    );
+}

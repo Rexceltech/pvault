@@ -9,7 +9,7 @@
 //! * Fail-closed `PolymerGapRun` additive canonical indexing and contiguous multimer `+100` jumps.
 
 use crate::math::{cross, dist_sq, sub};
-use crate::mpnn::format::MpnnWeightsView;
+use crate::mpnn::format::{MAX_MPNN_K_NEIGHBORS, MAX_MPNN_MAX_REL_POS, MpnnWeightsView};
 use crate::mpnn::kernel::{
     MpnnScratch, PackedWeights, add_and_layer_norm_in_place, exp_neg_f32, matmul_nt_packed,
 };
@@ -330,6 +330,235 @@ fn pair_25_distances(
     d
 }
 
+/// Reusable, weight-independent backbone geometry extracted once in 1T for multi-checkpoint
+/// `PVMPNN01` scoring (`v_48_002` + `v_48_020`, `SolubleMPNN`, Wave 2 `MembraneMPNN` node labels,
+/// and Wave 3 multimer `chain_ids`; `INV-MPNN-SITE-GATE-MULTINOISE-1`).
+///
+/// Stores compact 25-pair distances (`<= 9.83 MiB` at `L = 2,048, K = 48`) instead of materialized
+/// RBF expansions (`157.3 MiB`), remaining compatible with any `num_rbf`, `hidden_dim`, and layer
+/// count sharing `(k_neighbors, max_rel_pos)`.
+#[derive(Clone, Debug)]
+pub struct PreparedBackboneFeatures {
+    pub(crate) len: usize,
+    pub(crate) k_neighbors: usize,
+    pub(crate) k_eff: usize,
+    pub(crate) max_rel_pos: usize,
+    pub(crate) residue_idx: Vec<i64>,
+    pub(crate) chain_ids: Vec<u16>,
+    pub(crate) edge_idx: Vec<u32>,
+    pub(crate) pos_buckets: Vec<u16>,
+    pub(crate) pair_25_dist: Vec<f32>,
+}
+
+impl PreparedBackboneFeatures {
+    /// Number of backbone residues (`L >= 1`).
+    #[inline]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Returns `true` iff `self.len() == 0`.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Requested $k$-NN degree (`1..=MAX_MPNN_K_NEIGHBORS`).
+    #[inline]
+    #[must_use]
+    pub const fn k_neighbors(&self) -> usize {
+        self.k_neighbors
+    }
+
+    /// Effective neighbor count per residue (`min(k_neighbors, L)`).
+    #[inline]
+    #[must_use]
+    pub const fn k_eff(&self) -> usize {
+        self.k_eff
+    }
+
+    /// Clipped relative-position radius (`1..=MAX_MPNN_MAX_REL_POS`).
+    #[inline]
+    #[must_use]
+    pub const fn max_rel_pos(&self) -> usize {
+        self.max_rel_pos
+    }
+
+    /// Canonical gap- and chain-jump-aware polymer residue indices (`len == L`).
+    #[inline]
+    #[must_use]
+    pub fn residue_idx(&self) -> &[i64] {
+        &self.residue_idx
+    }
+
+    /// Contiguous per-residue chain IDs (`len == L`).
+    #[inline]
+    #[must_use]
+    pub fn chain_ids(&self) -> &[u16] {
+        &self.chain_ids
+    }
+
+    /// Flat `[L * k_eff]` deterministic $k$-NN neighbor indices.
+    #[inline]
+    #[must_use]
+    pub fn edge_idx(&self) -> &[u32] {
+        &self.edge_idx
+    }
+
+    /// Flat `[L * k_eff]` precomputed positional buckets in `0..=2 * max_rel_pos + 1`.
+    #[inline]
+    #[must_use]
+    pub fn pos_buckets(&self) -> &[u16] {
+        &self.pos_buckets
+    }
+
+    /// Flat `[L * k_eff * 25]` exact Dauparas 25 atom-pair distances ($\sqrt{d^2 + 10^{-6}}$).
+    #[inline]
+    #[must_use]
+    pub fn pair_25_dist(&self) -> &[f32] {
+        &self.pair_25_dist
+    }
+}
+
+#[inline]
+fn compute_pos_bucket(
+    res_q: i64,
+    chain_q: u16,
+    res_j: i64,
+    chain_j: u16,
+    max_rel: i64,
+    inter_chain_bucket: usize,
+) -> usize {
+    if chain_q == chain_j {
+        let clamped = (res_q - res_j).clamp(-max_rel, max_rel);
+        #[expect(
+            clippy::cast_sign_loss,
+            clippy::cast_possible_truncation,
+            reason = "clamped + max_rel is strictly in [0, 2 * max_rel_pos] <= 2048"
+        )]
+        let b = (clamped + max_rel) as usize;
+        b
+    } else {
+        inter_chain_bucket
+    }
+}
+
+/// Validates `input` and `(k_neighbors, max_rel_pos)` bounds, then extracts weight-independent
+/// $k$-NN edges, positional buckets, and 25 atom-pair distances once in 1T for shared reuse
+/// across multiple `PVMPNN01` checkpoints (`INV-MPNN-SITE-GATE-MULTINOISE-1`).
+pub fn prepare_backbone_features(
+    input: &MpnnBackboneInput<'_>,
+    k_neighbors: usize,
+    max_rel_pos: usize,
+    scratch: &mut MpnnScratch,
+) -> Result<PreparedBackboneFeatures, MpnnInputError> {
+    let max_k = usize::from(MAX_MPNN_K_NEIGHBORS);
+    if k_neighbors == 0 || k_neighbors > max_k {
+        return Err(MpnnInputError::InvalidGeometryParam {
+            field: "k_neighbors",
+            value: k_neighbors,
+            max: max_k,
+        });
+    }
+    let max_rel_cap = usize::from(MAX_MPNN_MAX_REL_POS);
+    if max_rel_pos == 0 || max_rel_pos > max_rel_cap {
+        return Err(MpnnInputError::InvalidGeometryParam {
+            field: "max_rel_pos",
+            value: max_rel_pos,
+            max: max_rel_cap,
+        });
+    }
+
+    let mut residue_idx = Vec::new();
+    let mut chain_ids = Vec::new();
+    validate_and_build_indices(input, &mut residue_idx, &mut chain_ids)?;
+    let len = input.atoms.len();
+
+    let mut edge_idx = Vec::new();
+    let k_eff = compute_knn_edges(input.atoms, k_neighbors, &mut edge_idx);
+
+    scratch.cb.clear();
+    scratch
+        .cb
+        .extend(input.atoms.iter().map(dauparas_virtual_cb));
+
+    #[expect(
+        clippy::cast_possible_wrap,
+        reason = "max_rel_pos <= MAX_MPNN_MAX_REL_POS (1024) fits losslessly in i64"
+    )]
+    let max_rel_i64 = max_rel_pos as i64;
+    let inter_chain_bucket = 2 * max_rel_pos + 1;
+
+    let total_edges = len * k_eff;
+    let mut pos_buckets = Vec::with_capacity(total_edges);
+    let mut pair_25_dist = Vec::with_capacity(total_edges * 25);
+
+    for (q, a_q) in input.atoms.iter().enumerate() {
+        let cb_q = scratch.cb[q];
+        let res_q = residue_idx[q];
+        let chain_q = chain_ids[q];
+        for &nbr_u32 in &edge_idx[q * k_eff..(q + 1) * k_eff] {
+            let j = nbr_u32 as usize;
+            let bucket = compute_pos_bucket(
+                res_q,
+                chain_q,
+                residue_idx[j],
+                chain_ids[j],
+                max_rel_i64,
+                inter_chain_bucket,
+            );
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "bucket <= 2 * MAX_MPNN_MAX_REL_POS + 1 = 2049 fits losslessly in u16"
+            )]
+            pos_buckets.push(bucket as u16);
+            let dists = pair_25_distances(a_q, cb_q, &input.atoms[j], scratch.cb[j]);
+            pair_25_dist.extend_from_slice(&dists);
+        }
+    }
+
+    Ok(PreparedBackboneFeatures {
+        len,
+        k_neighbors,
+        k_eff,
+        max_rel_pos,
+        residue_idx,
+        chain_ids,
+        edge_idx,
+        pos_buckets,
+        pair_25_dist,
+    })
+}
+
+#[inline]
+fn expand_pair_25_rbf(
+    dists: &[f32; 25],
+    inv_sigma: f32,
+    rbf_neg_mu_inv_sigma: &[f32],
+    dst: &mut [f32],
+) {
+    let num_rbf = rbf_neg_mu_inv_sigma.len();
+    let (nm_chunks, nm_rem) = rbf_neg_mu_inv_sigma.as_chunks::<8>();
+    for (pair_idx, &dist_val) in dists.iter().enumerate() {
+        let scaled_d = dist_val * inv_sigma;
+        let pair_dst = &mut dst[pair_idx * num_rbf..(pair_idx + 1) * num_rbf];
+        let (out_chunks, out_rem) = pair_dst.as_chunks_mut::<8>();
+        let n8 = out_chunks.len().min(nm_chunks.len());
+        for (oc, nmc) in out_chunks[..n8].iter_mut().zip(&nm_chunks[..n8]) {
+            for m in 0..8 {
+                let z = scaled_d + nmc[m];
+                oc[m] = exp_neg_f32(-(z * z));
+            }
+        }
+        for (out_v, &nm) in out_rem.iter_mut().zip(nm_rem) {
+            let z = scaled_d + nm;
+            *out_v = exp_neg_f32(-(z * z));
+        }
+    }
+}
+
 fn fill_rbf_tile(
     atoms: &[BackboneResidueAtoms],
     edge_idx: &[u32],
@@ -341,7 +570,6 @@ fn fill_rbf_tile(
     let num_rbf = scratch.rbf_neg_mu_inv_sigma.len();
     let rbf_dim = 25 * num_rbf;
     let q0 = q_range.start;
-    let (nm_chunks, nm_rem) = scratch.rbf_neg_mu_inv_sigma.as_chunks::<8>();
     for q in q_range {
         let a_q = &atoms[q];
         let cb_q = scratch.cb[q];
@@ -350,24 +578,115 @@ fn fill_rbf_tile(
             let j = nbr_u32 as usize;
             let dists = pair_25_distances(a_q, cb_q, &atoms[j], scratch.cb[j]);
             let base = ((q - q0) * k_eff + k) * rbf_dim;
-            let dst = &mut scratch.rbf_tile[base..base + rbf_dim];
-            for (pair_idx, &dist_val) in dists.iter().enumerate() {
-                let scaled_d = dist_val * inv_sigma;
-                let pair_dst = &mut dst[pair_idx * num_rbf..(pair_idx + 1) * num_rbf];
-                let (out_chunks, out_rem) = pair_dst.as_chunks_mut::<8>();
-                let n8 = out_chunks.len().min(nm_chunks.len());
-                for (oc, nmc) in out_chunks[..n8].iter_mut().zip(&nm_chunks[..n8]) {
-                    for m in 0..8 {
-                        let z = scaled_d + nmc[m];
-                        oc[m] = exp_neg_f32(-(z * z));
-                    }
-                }
-                for (out_v, &nm) in out_rem.iter_mut().zip(nm_rem) {
-                    let z = scaled_d + nm;
-                    *out_v = exp_neg_f32(-(z * z));
-                }
-            }
+            expand_pair_25_rbf(
+                &dists,
+                inv_sigma,
+                &scratch.rbf_neg_mu_inv_sigma,
+                &mut scratch.rbf_tile[base..base + rbf_dim],
+            );
         }
+    }
+}
+
+fn fill_rbf_tile_from_prepared(
+    pair_25_dist: &[f32],
+    k_eff: usize,
+    q_range: core::ops::Range<usize>,
+    inv_sigma: f32,
+    scratch: &mut MpnnScratch,
+) {
+    let num_rbf = scratch.rbf_neg_mu_inv_sigma.len();
+    let rbf_dim = 25 * num_rbf;
+    let edge_start = q_range.start * k_eff;
+    let edge_count = (q_range.end - q_range.start) * k_eff;
+    let dist_chunks = pair_25_dist[edge_start * 25..(edge_start + edge_count) * 25]
+        .as_chunks::<25>()
+        .0;
+    for (local_e, dists) in dist_chunks.iter().enumerate() {
+        let base = local_e * rbf_dim;
+        expand_pair_25_rbf(
+            dists,
+            inv_sigma,
+            &scratch.rbf_neg_mu_inv_sigma,
+            &mut scratch.rbf_tile[base..base + rbf_dim],
+        );
+    }
+}
+
+fn prepare_rbf_grid(num_rbf: usize, scratch: &mut MpnnScratch) -> f32 {
+    scratch.rbf_mu.clear();
+    scratch.rbf_neg_mu_inv_sigma.clear();
+    let denom = (num_rbf - 1) as f32;
+    let inv_sigma = (num_rbf as f32) / 20.0_f32;
+    for m in 0..num_rbf {
+        let mu = 2.0_f32 + (m as f32) * (20.0_f32 / denom);
+        scratch.rbf_mu.push(mu);
+        scratch.rbf_neg_mu_inv_sigma.push(-mu * inv_sigma);
+    }
+    inv_sigma
+}
+
+/// Evaluates `ProteinFeatures.forward` + `W_e` from pre-extracted [`PreparedBackboneFeatures`]
+/// in L2-friendly residue tiles of width `<= 16` (`0.0 ULP` identical to
+/// [`extract_initial_edge_embeddings`], zero redundant $k$-NN / $C_\beta$ / 25-pair `sqrt`).
+pub(crate) fn extract_initial_edge_embeddings_from_prepared(
+    weights: &MpnnWeightsView<'_>,
+    prepared: &PreparedBackboneFeatures,
+    scratch: &mut MpnnScratch,
+    h_e_out: &mut Vec<f32>,
+) {
+    let cfg = weights.config();
+    let len = prepared.len;
+    let k_eff = prepared.k_eff;
+    let d = cfg.hidden_dim;
+    let p = cfg.pos_emb_dim;
+    let rbf_dim = 25 * cfg.num_rbf;
+
+    precompute_pos_emb_lut(weights, &mut scratch.pos_lut);
+    let inv_sigma = prepare_rbf_grid(cfg.num_rbf, scratch);
+
+    h_e_out.clear();
+    h_e_out.resize(len * k_eff * d, 0.0);
+
+    let max_tile_edges = EDGE_FEATURE_TILE_RESIDUES.min(len) * k_eff;
+    scratch.rbf_tile.resize(max_tile_edges * rbf_dim, 0.0);
+    scratch.tile_a.resize(max_tile_edges * d, 0.0);
+
+    let mut q0 = 0;
+    while q0 < len {
+        let q1 = (q0 + EDGE_FEATURE_TILE_RESIDUES).min(len);
+        let tile_edges = (q1 - q0) * k_eff;
+        fill_rbf_tile_from_prepared(&prepared.pair_25_dist, k_eff, q0..q1, inv_sigma, scratch);
+
+        let rbf_slice = &scratch.rbf_tile[..tile_edges * rbf_dim];
+        let e_slice = &mut scratch.tile_a[..tile_edges * d];
+        matmul_nt_packed(
+            rbf_slice,
+            PackedWeights::col_block(&weights.edge_embedding, p, rbf_dim),
+            None,
+            e_slice,
+            tile_edges,
+            false,
+        );
+
+        let tile_buckets = &prepared.pos_buckets[q0 * k_eff..q1 * k_eff];
+        for (local_e, &bucket_u16) in tile_buckets.iter().enumerate() {
+            let bucket = usize::from(bucket_u16);
+            let pos_vec = &scratch.pos_lut[bucket * d..(bucket + 1) * d];
+            let e_vec = &mut e_slice[local_e * d..(local_e + 1) * d];
+            add_and_layer_norm_in_place(e_vec, pos_vec, &weights.norm_edges);
+        }
+
+        let h_e_tile = &mut h_e_out[q0 * k_eff * d..q1 * k_eff * d];
+        matmul_nt_packed(
+            e_slice,
+            PackedWeights::full(&weights.w_e),
+            weights.w_e.bias,
+            h_e_tile,
+            tile_edges,
+            false,
+        );
+        q0 = q1;
     }
 }
 
@@ -385,24 +704,14 @@ pub(crate) fn extract_initial_edge_embeddings(
     let len = atoms.len();
     let d = cfg.hidden_dim;
     let p = cfg.pos_emb_dim;
-    let num_rbf = cfg.num_rbf;
-    let rbf_dim = 25 * num_rbf;
+    let rbf_dim = 25 * cfg.num_rbf;
     let max_rel = i64::from(weights.header().max_rel_pos);
     let inter_chain_bucket = 2 * cfg.max_rel_pos + 1;
 
     scratch.cb.clear();
     scratch.cb.extend(atoms.iter().map(dauparas_virtual_cb));
     precompute_pos_emb_lut(weights, &mut scratch.pos_lut);
-
-    scratch.rbf_mu.clear();
-    scratch.rbf_neg_mu_inv_sigma.clear();
-    let denom = (num_rbf - 1) as f32;
-    let inv_sigma = (num_rbf as f32) / 20.0_f32;
-    for m in 0..num_rbf {
-        let mu = 2.0_f32 + (m as f32) * (20.0_f32 / denom);
-        scratch.rbf_mu.push(mu);
-        scratch.rbf_neg_mu_inv_sigma.push(-mu * inv_sigma);
-    }
+    let inv_sigma = prepare_rbf_grid(cfg.num_rbf, scratch);
 
     h_e_out.clear();
     h_e_out.resize(len * k_eff * d, 0.0);
@@ -434,18 +743,14 @@ pub(crate) fn extract_initial_edge_embeddings(
             let row_edges = &edge_idx[q * k_eff..(q + 1) * k_eff];
             for (k, &nbr_u32) in row_edges.iter().enumerate() {
                 let j = nbr_u32 as usize;
-                let bucket = if chain_q == scratch.chain_ids[j] {
-                    let clamped = (res_q - scratch.residue_idx[j]).clamp(-max_rel, max_rel);
-                    #[expect(
-                        clippy::cast_sign_loss,
-                        clippy::cast_possible_truncation,
-                        reason = "clamped + max_rel is strictly in [0, 2 * max_rel_pos] <= 2048"
-                    )]
-                    let b = (clamped + max_rel) as usize;
-                    b
-                } else {
-                    inter_chain_bucket
-                };
+                let bucket = compute_pos_bucket(
+                    res_q,
+                    chain_q,
+                    scratch.residue_idx[j],
+                    scratch.chain_ids[j],
+                    max_rel,
+                    inter_chain_bucket,
+                );
                 let pos_vec = &scratch.pos_lut[bucket * d..(bucket + 1) * d];
                 let e_vec =
                     &mut e_slice[((q - q0) * k_eff + k) * d..((q - q0) * k_eff + k + 1) * d];

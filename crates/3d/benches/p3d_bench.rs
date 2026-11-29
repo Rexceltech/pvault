@@ -19,8 +19,8 @@ use pvault_3d::metrics::{LddtInclusionRadius, compute_ca_lddt_normalized};
 use pvault_3d::mpnn::format::canonical_tensor_lengths;
 use pvault_3d::mpnn::{
     AlignedWeightsBuf, MPNN_VOCAB_SIZE, MpnnBackboneInput, MpnnConfig, MpnnModelKind, MpnnScratch,
-    MpnnSequenceInput, forward_causal, score_single_mutants_tied_ddg, serialize_mpnn_weights,
-    unconditional_probs,
+    MpnnSequenceInput, forward_causal, score_single_mutants_tied_ddg,
+    score_single_mutants_tied_ddg_ensemble, serialize_mpnn_weights, unconditional_probs,
 };
 use pvault_3d::nerf::{
     AnchoredTorsionFrame, BackboneResidueAtoms, QuantizedResidueTorsion, dist_sq,
@@ -539,6 +539,25 @@ fn bench_p3d(c: &mut Criterion) {
                 &mut scratch,
             )
             .expect("tied_ddg");
+            black_box(out.ddg_log_odds[0][0])
+        });
+    });
+
+    mpnn_group.bench_function("mpnn_tied_ddg_ensemble_2ckpt_200aa", |b| {
+        let fx = fixture_200aa();
+        let wbuf = fixture_mpnn_128_48_weights();
+        let w1 = wbuf.as_view().expect("mpnn view 1");
+        let w2 = wbuf.as_view().expect("mpnn view 2");
+        let bb = MpnnBackboneInput::single_chain(&fx.atoms);
+        let seq_in = MpnnSequenceInput::new(bb, &fx.seq);
+        let mut scratch = MpnnScratch::new();
+        b.iter(|| {
+            let out = score_single_mutants_tied_ddg_ensemble(
+                black_box(&[&w1, &w2]),
+                black_box(&seq_in),
+                &mut scratch,
+            )
+            .expect("tied_ddg_ensemble");
             black_box(out.ddg_log_odds[0][0])
         });
     });
