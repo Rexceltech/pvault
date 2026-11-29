@@ -5,19 +5,25 @@
 //! colloidal pH 7.40 charge guards, VHH FR2 hallmark protection, depth-gated `PROSS` +
 //! `SolubleMPNN` orchestration, and standalone orphan 3D rescue into a cohesive module.
 
-use crate::projection::{
-    AtomConstructProjection, AtomEvolutionaryPriorInput, build_atom_evolutionary_priors_with_input,
+use crate::chain_eval::{
+    ChainTopologyClass, DeepCladeEvidence, ProssDeepCladeEvidence, RescueReportMeta,
+    RescueTrackOutcome,
 };
-use crate::surface_and_rescue::{
-    CLADE_MIN_NEFF, Chain3dSurfaceAndContacts, Cluster3dConstructEvalRequest,
-    PrecomputedChainSpineCore,
-};
+use crate::crop_3d::GlobularFoldAuthority;
+use crate::projection::{AtomEvolutionaryPriorInput, build_atom_evolutionary_priors_with_input};
+use crate::structural_model::{DomainEvoView, ProjectedDomain3d};
+#[cfg(test)]
+use crate::surface_and_rescue::Chain3dSurfaceAndContacts;
+use crate::surface_and_rescue::Cluster3dConstructEvalRequest;
 use pvault_core::biophysics::{ConstructCompartmentIntent, SolubleCoreCropDto};
 use pvault_core::types::{
-    CentroidCol0, ClusterId, Construct, FrameMaskRef, ModelAtom, PolypeptideSlice, Residue,
+    CentroidCol0, ClusterId, Construct, ConstructPos1, FrameMaskRef, Residue,
 };
+#[cfg(test)]
+use pvault_core::types::{ModelAtom, PolypeptideSlice};
 use pvault_query::reader::{CladeConservationProfile, HoistedClusterEpistasisTable};
 use pvault_query::service::ConstructRescueReportDto;
+#[cfg(test)]
 use pvault_query::service::discovery::PrecomputedCluster3d;
 use pvault_storage::backend::VaultStorage;
 
@@ -86,26 +92,6 @@ impl GlobularRescueEligibility {
             Self::Eligible
         }
     }
-
-    #[inline]
-    #[must_use]
-    pub(crate) const fn to_pross_abstention(self) -> Option<ProssRescueAbstention> {
-        match self {
-            Self::Eligible => None,
-            Self::MembraneIntent => Some(ProssRescueAbstention::MembraneIntent),
-            Self::NonGlobularFold => Some(ProssRescueAbstention::NonGlobularFold),
-        }
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) const fn to_serp_abstention(self) -> Option<SerpRescueAbstention> {
-        match self {
-            Self::Eligible => None,
-            Self::MembraneIntent => Some(SerpRescueAbstention::MembraneIntent),
-            Self::NonGlobularFold => Some(SerpRescueAbstention::NonGlobularFold),
-        }
-    }
 }
 
 /// Single-source-of-truth abstention state recorded by the 3D `SERp` crystallization patch evaluator
@@ -120,34 +106,23 @@ pub(crate) enum SerpRescueAbstention {
     OrphanNoCluster,
 }
 
+#[cfg(test)]
 pub(crate) struct RescueEval3dContext<'a> {
     pub(crate) precomputed_3d: Option<&'a PrecomputedCluster3d>,
     pub(crate) cached_active_hse: Option<&'a [pvault_3d::ResidueSpatialHotspot]>,
-    pub(crate) projection: Option<&'a AtomConstructProjection>,
+    pub(crate) projection: Option<&'a crate::projection::AtomConstructProjection>,
     pub(crate) quaternary_interface_mask: Option<FrameMaskRef<'a, Construct>>,
     pub(crate) cofactor_pocket_mask: Option<FrameMaskRef<'a, Construct>>,
     pub(crate) construct_topology_exclude_mask: Option<FrameMaskRef<'a, Construct>>,
     pub(crate) atom_topology_exclude_mask: Option<FrameMaskRef<'a, ModelAtom>>,
-    pub(crate) metal_coordinated_construct_positions:
-        Option<&'a [pvault_core::types::ConstructPos1]>,
+    pub(crate) metal_coordinated_construct_positions: Option<&'a [ConstructPos1]>,
     pub(crate) intent: ConstructCompartmentIntent,
-    pub(crate) fold_authority: Option<crate::crop_3d::GlobularFoldAuthority>,
+    pub(crate) fold_authority: Option<GlobularFoldAuthority>,
     pub(crate) raw_non_titratable_cys_masked: u16,
     pub(crate) antibody_ig_v: bool,
-    pub(crate) topology_class: crate::chain_eval::ChainTopologyClass,
+    pub(crate) topology_class: ChainTopologyClass,
     pub(crate) active_vault_name: Option<&'a str>,
     pub(crate) mpnn_models: Option<&'a pvault_query::service::MpnnModelSet>,
-}
-
-pub(crate) struct Cluster3dRescueArgs<'a> {
-    pub(crate) req: &'a Cluster3dConstructEvalRequest<'a>,
-    pub(crate) construct_slice: PolypeptideSlice<'a>,
-    pub(crate) p3d_ctx: &'a PrecomputedCluster3d,
-    pub(crate) spine_core: &'a PrecomputedChainSpineCore,
-    pub(crate) surf_ctx: &'a Chain3dSurfaceAndContacts,
-    pub(crate) soluble_core_crop: &'a SolubleCoreCropDto,
-    pub(crate) cc_mask: &'a [bool],
-    pub(crate) cofactor_pocket_mask: &'a [bool],
 }
 
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
@@ -197,62 +172,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         .unwrap_or_else(no_3d_rescue_report)
     }
 
-    pub(crate) fn evaluate_cluster_3d_rescue_if_requested(
-        self,
-        args: &Cluster3dRescueArgs<'_>,
-    ) -> Option<ConstructRescueReportDto> {
-        let disorder_override = args
-            .spine_core
-            .afdb_disorder_track
-            .as_ref()
-            .map(|t| t.p3d.as_ref());
-        args.req
-            .rescue_spec
-            .map(|(clade_profile, hoisted, max_mutations, max_patches)| {
-                let effective_3d = args
-                    .surf_ctx
-                    .surface_audit
-                    .is_some()
-                    .then_some(args.p3d_ctx);
-                Self::evaluate_construct_rescue_report_with_3d(
-                    args.construct_slice,
-                    clade_profile,
-                    hoisted,
-                    &RescueEval3dContext {
-                        precomputed_3d: effective_3d,
-                        cached_active_hse: args.surf_ctx.cached_active_hse.as_deref(),
-                        projection: args.surf_ctx.projection.as_ref(),
-                        quaternary_interface_mask: Some(FrameMaskRef::new(args.cc_mask)),
-                        cofactor_pocket_mask: Some(FrameMaskRef::new(args.cofactor_pocket_mask)),
-                        construct_topology_exclude_mask: Some(
-                            args.surf_ctx.construct_topo_mask.as_ref(),
-                        ),
-                        atom_topology_exclude_mask: Some(args.surf_ctx.atom_topo_mask.as_ref()),
-                        metal_coordinated_construct_positions: args
-                            .surf_ctx
-                            .surface_audit
-                            .as_ref()
-                            .map(|s| s.metal_coordinated_residues.as_slice()),
-                        intent: args.req.intent,
-                        fold_authority: effective_3d.map(|p| {
-                            crate::crop_3d::classify_effective_3d_fold_authority(
-                                p,
-                                disorder_override,
-                            )
-                        }),
-                        raw_non_titratable_cys_masked: args.surf_ctx.raw_non_titratable_cys_masked,
-                        antibody_ig_v: crate::linkers_orthologs::has_imgt_v_domain_framework_triad(
-                            args.req.construct_residues,
-                        ),
-                        topology_class: classify_crop_tm_topology(args.soluble_core_crop),
-                        active_vault_name: None,
-                        mpnn_models: self.mpnn_models(),
-                    },
-                    (max_mutations, max_patches),
-                )
-            })
-    }
-
+    #[cfg(test)]
     pub(crate) fn evaluate_construct_rescue_report_with_3d(
         construct_slice: PolypeptideSlice<'_>,
         clade_profile: &CladeConservationProfile,
@@ -270,6 +190,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         .0
     }
 
+    #[cfg(test)]
     pub(crate) fn evaluate_construct_rescue_report_with_3d_and_abstention(
         construct_slice: PolypeptideSlice<'_>,
         clade_profile: &CladeConservationProfile,
@@ -282,169 +203,46 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         Option<SerpRescueAbstention>,
     ) {
         let mut mpnn_cache = crate::chain_eval::mpnn::ChainMpnnCache::default();
-        Self::evaluate_construct_rescue_report_with_3d_and_cache(
+        evaluate_single_domain_rescue_for_test(
             construct_slice,
-            clade_profile,
-            hoisted,
+            Some((clade_profile, hoisted)),
             ctx_3d,
             caps,
             &mut mpnn_cache,
         )
     }
-
-    pub(crate) fn evaluate_construct_rescue_report_with_3d_and_cache(
-        construct_slice: PolypeptideSlice<'_>,
-        clade_profile: &CladeConservationProfile,
-        hoisted: &HoistedClusterEpistasisTable,
-        ctx_3d: &RescueEval3dContext<'_>,
-        caps: (usize, usize),
-        mpnn_cache: &mut crate::chain_eval::mpnn::ChainMpnnCache,
-    ) -> (
-        ConstructRescueReportDto,
-        Option<ProssRescueAbstention>,
-        Option<SerpRescueAbstention>,
-    ) {
-        let construct_residues = construct_slice.residues();
-        let (max_mutations, max_patches) = caps;
-        let Some(p3d_ctx) = ctx_3d.precomputed_3d else {
-            return (
-                no_3d_rescue_report(),
-                Some(ProssRescueAbstention::NoLinked3d),
-                Some(SerpRescueAbstention::NoLinked3d),
-            );
-        };
-        let fallback_surf = (ctx_3d.cached_active_hse.is_none()
-            || ctx_3d.projection.is_none()
-            || ctx_3d.construct_topology_exclude_mask.is_none()
-            || ctx_3d.atom_topology_exclude_mask.is_none())
-        .then(|| {
-            Self::compute_chain_3d_surface_and_contacts(
-                Some(p3d_ctx),
-                construct_slice,
-                ctx_3d.intent,
-                ctx_3d
-                    .quaternary_interface_mask
-                    .map_or(&[], FrameMaskRef::as_bool_slice),
-            )
-        });
-        let (hse_sap_slice, priors, masked_cys) = build_rescue_priors_with_fallback(
-            p3d_ctx,
-            construct_residues,
-            clade_profile,
-            hoisted,
-            ctx_3d,
-            fallback_surf.as_ref(),
-        );
-
-        let (serp_patches, serp_abstention) =
-            evaluate_serp_with_applicability_guard(&SerpGuardEvalInput {
-                atoms0: &p3d_ctx.atoms0,
-                hse_sap_slice,
-                priors: &priors,
-                quality_track: p3d_ctx.quality_track(),
-                gap_runs: &p3d_ctx.resolved_3d.ensemble.state0.gap_runs,
-                construct_residues,
-                raw_non_titratable_cys_masked: masked_cys,
-                clade_neff: clade_profile.neff,
-                sampled_rows: hoisted.sampled_rows,
-                intent: ctx_3d.intent,
-                fold_authority: ctx_3d.fold_authority,
-                max_patches,
-            });
-        let (pross_rescue_mutations, pross_rescue_source, pross_abstention, rescue_note) =
-            evaluate_pross_with_depth_gate(
-                &ProssDepthGateInput {
-                    p3d_ctx,
-                    hse_sap_slice,
-                    priors: &priors,
-                    clade_neff: clade_profile.neff,
-                    sampled_rows: hoisted.sampled_rows,
-                    construct_residues,
-                    raw_non_titratable_cys_masked: masked_cys,
-                    intent: ctx_3d.intent,
-                    fold_authority: ctx_3d.fold_authority,
-                    antibody_ig_v: ctx_3d.antibody_ig_v,
-                    topology_class: ctx_3d.topology_class,
-                    serp_abstention,
-                    max_mutations,
-                    active_vault_name: ctx_3d.active_vault_name.unwrap_or(""),
-                    mpnn_models: ctx_3d.mpnn_models,
-                },
-                mpnn_cache,
-            );
-
-        (
-            ConstructRescueReportDto {
-                pross_rescue_mutations,
-                pross_rescue_source,
-                serp_patches,
-                rescue_note,
-            },
-            pross_abstention,
-            serp_abstention,
-        )
-    }
 }
 
-fn build_rescue_priors_with_fallback<'a>(
-    p3d_ctx: &'a PrecomputedCluster3d,
-    construct_residues: &[Residue],
-    clade_profile: &CladeConservationProfile,
-    hoisted: &HoistedClusterEpistasisTable,
-    ctx_3d: &'a RescueEval3dContext<'a>,
-    fallback_surf: Option<&'a Chain3dSurfaceAndContacts>,
-) -> (
-    &'a [pvault_3d::ResidueSpatialHotspot],
-    Vec<pvault_3d::ResidueEvolutionaryPrior>,
-    u16,
-) {
-    let active_3d_residues = p3d_ctx.active_3d_residues();
-    let atoms0 = &p3d_ctx.atoms0;
-    let (hse_sap_slice, proj_opt, construct_topo_opt, atom_topo_opt, metal_pos_opt, masked_cys) =
-        if let Some(fb) = fallback_surf {
-            (
-                fb.cached_active_hse.as_deref().unwrap_or(&[]),
-                fb.projection.as_ref(),
-                Some(fb.construct_topo_mask.as_ref()),
-                Some(fb.atom_topo_mask.as_ref()),
-                fb.surface_audit
-                    .as_ref()
-                    .map(|s| s.metal_coordinated_residues.as_slice()),
-                fb.raw_non_titratable_cys_masked,
-            )
-        } else {
-            (
-                ctx_3d.cached_active_hse.unwrap_or(&[]),
-                ctx_3d.projection,
-                ctx_3d.construct_topology_exclude_mask,
-                ctx_3d.atom_topology_exclude_mask,
-                ctx_3d.metal_coordinated_construct_positions,
-                ctx_3d.raw_non_titratable_cys_masked,
-            )
-        };
-    let mut priors = build_atom_evolutionary_priors_with_input(&AtomEvolutionaryPriorInput {
-        active_3d_residues: &active_3d_residues[..atoms0.len().min(active_3d_residues.len())],
-        construct_residues,
-        residue_map: None,
-        clade_profile,
-        hoisted,
-        resolved_3d: &p3d_ctx.resolved_3d,
-        projection: proj_opt,
-        quaternary_interface_mask: ctx_3d.quaternary_interface_mask,
-        cofactor_pocket_mask: ctx_3d.cofactor_pocket_mask,
-        construct_topology_exclude_mask: construct_topo_opt,
-        atom_topology_exclude_mask: atom_topo_opt,
-        metal_coordinated_construct_positions: metal_pos_opt,
-    });
-    protect_camelid_vhh_fr2_hallmark_priors(construct_residues, &mut priors);
-    pvault_3d::mark_conserved_surface_patch_protected_priors(
-        atoms0,
-        hse_sap_slice,
-        &mut priors,
-        clade_profile.neff,
-        hoisted.sampled_rows,
-    );
-    (hse_sap_slice, priors, masked_cys)
+/// Converts unified [`RescueTrackOutcome`] pairs + [`RescueReportMeta`] into a wire
+/// [`ConstructRescueReportDto`] (shared by cluster-scoped rescue and tests).
+#[must_use]
+pub(crate) fn rescue_outcomes_to_report_dto(
+    pross_outcome: RescueTrackOutcome<pvault_3d::ProssRescueMutationDto, ProssRescueAbstention>,
+    serp_outcome: RescueTrackOutcome<pvault_3d::SerpPatchDto, SerpRescueAbstention>,
+    rescue_meta: Option<RescueReportMeta>,
+) -> ConstructRescueReportDto {
+    let pross_rescue_mutations = match pross_outcome {
+        RescueTrackOutcome::Proposed(v) => v,
+        RescueTrackOutcome::NotRequested
+        | RescueTrackOutcome::NoneNeeded
+        | RescueTrackOutcome::Skipped(_) => Vec::new(),
+    };
+    let serp_patches = match serp_outcome {
+        RescueTrackOutcome::Proposed(v) => v,
+        RescueTrackOutcome::NotRequested
+        | RescueTrackOutcome::NoneNeeded
+        | RescueTrackOutcome::Skipped(_) => Vec::new(),
+    };
+    let (pross_rescue_source, rescue_note) = match rescue_meta {
+        Some(m) => (m.pross_rescue_source, m.rescue_note),
+        None => (None, None),
+    };
+    ConstructRescueReportDto {
+        pross_rescue_mutations,
+        pross_rescue_source,
+        serp_patches,
+        rescue_note,
+    }
 }
 
 /// Marks every Muyldermans (2013) camelid VHH FR2 hydrophilic hallmark tetrad
@@ -724,7 +522,7 @@ impl ColloidalChargeGuard {
 }
 
 #[inline]
-fn classify_crop_tm_topology(crop: &SolubleCoreCropDto) -> crate::chain_eval::ChainTopologyClass {
+pub(crate) fn classify_crop_tm_topology(crop: &SolubleCoreCropDto) -> ChainTopologyClass {
     let tm_count = u8::try_from(
         crop.topology_spans
             .iter()
@@ -928,229 +726,100 @@ pub(crate) fn filter_serp_patches_colloidal_safe(
     )
 }
 
-struct SerpGuardEvalInput<'a> {
-    atoms0: &'a [pvault_3d::nerf::BackboneResidueAtoms],
-    hse_sap_slice: &'a [pvault_3d::ResidueSpatialHotspot],
-    priors: &'a [pvault_3d::ResidueEvolutionaryPrior],
-    quality_track: pvault_3d::PerResidue3dQuality<'a>,
-    gap_runs: &'a [pvault_3d::PolymerGapRun],
-    construct_residues: &'a [Residue],
-    raw_non_titratable_cys_masked: u16,
-    clade_neff: f32,
-    sampled_rows: u16,
-    intent: ConstructCompartmentIntent,
-    fold_authority: Option<crate::crop_3d::GlobularFoldAuthority>,
-    max_patches: usize,
-}
-
-fn evaluate_serp_with_applicability_guard(
-    inp: &SerpGuardEvalInput<'_>,
-) -> (Vec<pvault_3d::SerpPatchDto>, Option<SerpRescueAbstention>) {
-    if let Some(abstain) =
-        GlobularRescueEligibility::evaluate(inp.intent, inp.fold_authority).to_serp_abstention()
-    {
-        return (Vec::new(), Some(abstain));
-    }
-    if crate::chain_eval::DeepCladeEvidence::try_new(inp.clade_neff, usize::from(inp.sampled_rows))
-        .is_none()
-    {
-        return (
-            Vec::new(),
-            Some(SerpRescueAbstention::ShallowClade {
-                clade_neff: inp.clade_neff,
-                sampled_rows: inp.sampled_rows,
-            }),
-        );
-    }
-    let raw_patches: Vec<pvault_3d::SerpPatchDto> =
-        pvault_3d::detect_serp_crystallization_patches_scored(
-            inp.atoms0,
-            inp.hse_sap_slice,
-            inp.priors,
-            inp.quality_track,
-            inp.gap_runs,
-        )
-        .into_iter()
-        .map(|(_, patch)| patch)
-        .collect();
-    let (mut filtered, all_blocked) = filter_serp_patches_colloidal_safe(
-        inp.construct_residues,
-        inp.raw_non_titratable_cys_masked,
-        &raw_patches,
-        inp.max_patches,
-    );
-    filtered.sort_by_key(|p| p.span.start_1based());
-    if all_blocked {
-        (
-            Vec::new(),
-            Some(SerpRescueAbstention::ColloidalChargeBlocked),
-        )
-    } else {
-        (filtered, None)
-    }
-}
-
-struct ProssDepthGateInput<'a> {
-    p3d_ctx: &'a PrecomputedCluster3d,
-    hse_sap_slice: &'a [pvault_3d::ResidueSpatialHotspot],
-    priors: &'a [pvault_3d::ResidueEvolutionaryPrior],
-    clade_neff: f32,
-    sampled_rows: u16,
-    construct_residues: &'a [Residue],
-    raw_non_titratable_cys_masked: u16,
-    intent: ConstructCompartmentIntent,
-    fold_authority: Option<crate::crop_3d::GlobularFoldAuthority>,
-    antibody_ig_v: bool,
-    topology_class: crate::chain_eval::ChainTopologyClass,
-    serp_abstention: Option<SerpRescueAbstention>,
-    max_mutations: usize,
-    active_vault_name: &'a str,
-    mpnn_models: Option<&'a pvault_query::service::MpnnModelSet>,
-}
-
-fn eval_rescue_mpnn_ddg_for_priors(
-    p3d_ctx: &PrecomputedCluster3d,
-    priors: &[pvault_3d::ResidueEvolutionaryPrior],
-    mpnn_models: Option<&pvault_query::service::MpnnModelSet>,
-    mpnn_cache: &mut crate::chain_eval::mpnn::ChainMpnnCache,
-) -> Option<std::sync::Arc<pvault_3d::mpnn::MpnnTiedDdgOutput>> {
-    let models = mpnn_models?;
-    if p3d_ctx.atoms0.len() > pvault_3d::mpnn::MAX_MPNN_RESIDUES {
-        return None;
-    }
-    let overlaid_q = crate::chain_eval::mpnn::overlay_priors_onto_p3d_template(p3d_ctx, priors)?;
-    mpnn_cache
-        .eval_rescue_mpnn(Some(models), p3d_ctx, &overlaid_q)
-        .map(|(out, _)| out)
-}
-
-fn finalize_pross_colloidal_candidates(
-    ranked: &[pvault_3d::ProssRescueMutationDto],
+#[derive(Copy, Clone)]
+struct TaggedProssCandidate {
+    dto: pvault_3d::ProssRescueMutationDto,
     source: pvault_3d::ProssRescueSource,
-    inp: &ProssDepthGateInput<'_>,
-    serp_note: &str,
-) -> (
-    Vec<pvault_3d::ProssRescueMutationDto>,
-    Option<pvault_3d::ProssRescueSource>,
-    Option<ProssRescueAbstention>,
-    Option<String>,
-) {
-    if ranked.is_empty() {
-        let note = format!(
-            "3D PROSS surface solubilization completed with 0 qualifying hydrophobic surface mutations (solvent-exposed surface is already hydrophilic, evolutionarily conserved, or protected by interface/cofactor masks){serp_note}."
-        );
-        return (Vec::new(), None, None, Some(note));
-    }
-    let filtered = filter_pross_proposals_colloidal_safe(
-        inp.construct_residues,
-        inp.raw_non_titratable_cys_masked,
-        ranked,
-        inp.max_mutations,
-    );
-    if filtered.is_empty() {
-        let note = format!(
-            "All {} ranked PROSS candidate mutation(s) moved the construct deeper into the Bjellqvist pH 7.40 isoelectric precipitation zone; PROSS rescue skipped to preserve colloidal stability{serp_note}.",
-            ranked.len()
-        );
-        (
-            Vec::new(),
-            None,
-            Some(ProssRescueAbstention::ColloidalChargeBlocked),
-            Some(note),
-        )
-    } else {
-        let note = (inp.serp_abstention == Some(SerpRescueAbstention::ColloidalChargeBlocked))
-            .then(|| {
-                "All candidate 3D SERp crystallization patches moved the construct into the Bjellqvist pH 7.40 isoelectric precipitation zone; SERp skipped to preserve colloidal stability."
-                    .to_owned()
-            });
-        (filtered, Some(source), None, note)
+}
+
+#[derive(Copy, Clone, Default)]
+struct UnifiedSerpDepthSummary {
+    any_globular_domain: bool,
+    any_globular_deep_clade: bool,
+    any_real_clade: bool,
+    max_shallow_neff: f32,
+    max_shallow_rows: u16,
+}
+
+#[derive(Default)]
+struct UnifiedDomainRescueAccumulator {
+    all_scored_serp: Vec<(f32, pvault_3d::SerpPatchDto)>,
+    all_ranked_pross: Vec<TaggedProssCandidate>,
+    serp_depth: UnifiedSerpDepthSummary,
+    any_pross_qualified: bool,
+    max_shallow_pross_neff: f32,
+    max_shallow_pross_rows: u16,
+    max_atoms_len: usize,
+}
+
+fn update_max_shallow_depth(max_neff: &mut f32, max_rows: &mut u16, neff: f32, sampled_rows: u16) {
+    let is_deeper = match neff.total_cmp(max_neff) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Equal => sampled_rows > *max_rows,
+        std::cmp::Ordering::Less => false,
+    };
+    if is_deeper {
+        *max_neff = neff;
+        *max_rows = sampled_rows;
     }
 }
 
-fn format_serp_companion_clause(serp_abstention: Option<SerpRescueAbstention>) -> &'static str {
-    match serp_abstention {
-        None => "; 3D SERp patch screening preserved",
-        Some(SerpRescueAbstention::ColloidalChargeBlocked) => {
-            "; 3D SERp patches also skipped to preserve pH 7.40 colloidal stability"
-        }
-        Some(
-            SerpRescueAbstention::NonGlobularFold
-            | SerpRescueAbstention::MembraneIntent
-            | SerpRescueAbstention::NoLinked3d
-            | SerpRescueAbstention::ShallowClade { .. }
-            | SerpRescueAbstention::OrphanNoCluster,
-        ) => "",
-    }
+/// Unified `1..=N` rescue context shared across `audit_construct` (`N = 1` & `N >= 2`),
+/// `evaluate_cluster_3d_surface_and_rescue`, and unit tests (`INV-W3-UNIFIED-N1-NGE2-5`).
+pub(crate) struct UnifiedRescueCtx<'a> {
+    pub(crate) include_rescue: bool,
+    pub(crate) intent: ConstructCompartmentIntent,
+    pub(crate) vault_name: Option<&'a str>,
+    pub(crate) rescue_caps: (usize, usize),
+    pub(crate) antibody_ig_v: bool,
+    pub(crate) topology_class: ChainTopologyClass,
+    pub(crate) construct_residues: &'a [Residue],
+    pub(crate) evaluated_domains: &'a [(ProjectedDomain3d, Option<DomainEvoView<'a>>)],
+    pub(crate) quaternary_interface_mask: FrameMaskRef<'a, Construct>,
+    pub(crate) merged_cofactor_pocket_mask: FrameMaskRef<'a, Construct>,
+    pub(crate) full_topo_mask: FrameMaskRef<'a, Construct>,
+    pub(crate) merged_metal_positions: &'a [ConstructPos1],
+    pub(crate) raw_non_titratable_cys_masked: u16,
+    pub(crate) mpnn_models: Option<&'a pvault_query::service::MpnnModelSet>,
 }
 
-fn check_pross_applicability_abstention(
-    inp: &ProssDepthGateInput<'_>,
-    serp_note: &str,
-) -> Option<(ProssRescueAbstention, String)> {
-    if inp.topology_class.is_outer_membrane_beta_barrel() {
-        return Some((
-            ProssRescueAbstention::OuterMembraneBetaBarrel,
-            format!(
-                "Outer-membrane β-barrel detected (Goldenzweig et al., 2016): lipid-facing transmembrane β-strands require hydrophobic membrane-contact surfaces unsuitable for soluble cytosolic PROSS surface solubilization{serp_note}."
-            ),
-        ));
-    }
-    if let Some(abstain) =
-        GlobularRescueEligibility::evaluate(inp.intent, inp.fold_authority).to_pross_abstention()
-    {
-        let note = match abstain {
-            ProssRescueAbstention::MembraneIntent => {
-                "Membrane compartment intent active: 3D PROSS soluble-surface solubilization and SERp crystallization patch screening skipped to preserve lipid-facing transmembrane helices."
-                    .to_owned()
-            }
-            ProssRescueAbstention::NonGlobularFold => {
-                "Non-globular / extended fold authority detected: 3D PROSS surface solubilization and SERp crystallization patch screening skipped."
-                    .to_owned()
-            }
-            _ => String::new(),
-        };
-        return Some((abstain, note));
-    }
-    if inp.antibody_ig_v {
-        return Some((
-            ProssRescueAbstention::AntibodyIgV,
-            format!(
-                "Immunoglobulin variable domain detected (Goldenzweig et al., 2016): somatic hypermutation inflates CDR entropy, so unconstrained MSA-entropy PROSS mutagenesis is skipped to protect antigen-binding loops{serp_note}."
-            ),
-        ));
-    }
-    None
-}
-
-fn evaluate_pross_with_depth_gate(
-    inp: &ProssDepthGateInput<'_>,
+fn accumulate_domain_pross_candidates(
+    dom: &ProjectedDomain3d,
+    ctx: &UnifiedRescueCtx<'_>,
+    mut effective_priors: Vec<pvault_3d::ResidueEvolutionaryPrior>,
+    (has_real_clade, deep_pross, clade_neff, sampled_rows): (bool, bool, f32, u16),
+    acc: &mut UnifiedDomainRescueAccumulator,
     mpnn_cache: &mut crate::chain_eval::mpnn::ChainMpnnCache,
-) -> (
-    Vec<pvault_3d::ProssRescueMutationDto>,
-    Option<pvault_3d::ProssRescueSource>,
-    Option<ProssRescueAbstention>,
-    Option<String>,
 ) {
-    let serp_note = format_serp_companion_clause(inp.serp_abstention);
-    if let Some((abstain, note)) = check_pross_applicability_abstention(inp, serp_note) {
-        return (Vec::new(), None, Some(abstain), Some(note));
+    let p3d = dom.template.as_ref();
+    let atoms0 = &p3d.atoms0;
+    acc.max_atoms_len = acc.max_atoms_len.max(atoms0.len());
+    if !has_real_clade {
+        for p in &mut effective_priors {
+            p.has_msa_coverage = false;
+        }
     }
     let backbone_filter = pvault_3d::ProssBackboneFilter::BackboneAtoms {
-        atoms: &inp.p3d_ctx.atoms0,
-        gap_runs: &inp.p3d_ctx.resolved_3d.ensemble.state0.gap_runs,
+        atoms: atoms0,
+        gap_runs: &p3d.resolved_3d.ensemble.state0.gap_runs,
     };
-    let quality_track = inp.p3d_ctx.quality_track();
-    let mpnn_ddg =
-        eval_rescue_mpnn_ddg_for_priors(inp.p3d_ctx, inp.priors, inp.mpnn_models, mpnn_cache);
-
-    if crate::chain_eval::ProssDeepCladeEvidence::try_new(
-        inp.clade_neff,
-        usize::from(inp.sampled_rows),
-    )
-    .is_some()
+    let quality_track = p3d.quality_track();
+    let mpnn_out = if atoms0.len() <= pvault_3d::mpnn::MAX_MPNN_RESIDUES
+        && let Some(models) = ctx.mpnn_models
+        && models.rescue_weights().is_some()
+        && let Some(overlaid_q) =
+            crate::chain_eval::mpnn::overlay_priors_onto_p3d_template(p3d, &effective_priors)
     {
-        let (guidance, source) = match mpnn_ddg.as_deref() {
+        mpnn_cache
+            .eval_rescue_mpnn(Some(models), p3d, &overlaid_q)
+            .map(|(out, _)| out)
+    } else {
+        None
+    };
+
+    if deep_pross {
+        acc.any_pross_qualified = true;
+        let (guidance, source) = match mpnn_out.as_deref() {
             Some(out) => (
                 Some(pvault_3d::ProssMpnnGuidance::MsaPlusMpnn {
                     ddg_log_odds: &out.ddg_log_odds,
@@ -1159,85 +828,596 @@ fn evaluate_pross_with_depth_gate(
             ),
             None => (None, pvault_3d::ProssRescueSource::MsaOnly),
         };
-        let ranked = pvault_3d::propose_pross_surface_rescue_ranked_with_options(
-            inp.hse_sap_slice,
-            inp.priors,
-            pvault_3d::ProssRescueOptions {
-                backbone_filter,
-                quality_track,
-                mpnn_guidance: guidance,
-            },
+        acc.all_ranked_pross.extend(
+            pvault_3d::propose_pross_surface_rescue_ranked_with_options(
+                &dom.per_res_hse,
+                &effective_priors,
+                pvault_3d::ProssRescueOptions {
+                    backbone_filter,
+                    quality_track,
+                    mpnn_guidance: guidance,
+                },
+            )
+            .into_iter()
+            .map(|dto| TaggedProssCandidate { dto, source }),
         );
-        return finalize_pross_colloidal_candidates(&ranked, source, inp, serp_note);
+    } else if let Some(out) = mpnn_out.as_deref() {
+        acc.any_pross_qualified = true;
+        let eff_neff = if has_real_clade { clade_neff } else { 1.0 };
+        acc.all_ranked_pross.extend(
+            pvault_3d::propose_pross_surface_rescue_ranked_with_options(
+                &dom.per_res_hse,
+                &effective_priors,
+                pvault_3d::ProssRescueOptions {
+                    backbone_filter,
+                    quality_track,
+                    mpnn_guidance: Some(pvault_3d::ProssMpnnGuidance::Mpnn3dOnly {
+                        ddg_log_odds: &out.ddg_log_odds,
+                        clade_neff: eff_neff,
+                    }),
+                },
+            )
+            .into_iter()
+            .map(|dto| TaggedProssCandidate {
+                dto,
+                source: pvault_3d::ProssRescueSource::SolubleMpnn3dOnly,
+            }),
+        );
+    } else if has_real_clade {
+        update_max_shallow_depth(
+            &mut acc.max_shallow_pross_neff,
+            &mut acc.max_shallow_pross_rows,
+            clade_neff,
+            sampled_rows,
+        );
+    }
+}
+
+fn accumulate_domain_rescue_tracks(
+    dom: &ProjectedDomain3d,
+    evo_opt: Option<DomainEvoView<'_>>,
+    ctx: &UnifiedRescueCtx<'_>,
+    acc: &mut UnifiedDomainRescueAccumulator,
+    mpnn_cache: &mut crate::chain_eval::mpnn::ChainMpnnCache,
+) {
+    let win_residues = dom.residue_map.extract_residues(ctx.construct_residues);
+    let win_slice: &[Residue] = &win_residues;
+    let p3d = dom.template.as_ref();
+    let active_3d = p3d.active_3d_residues();
+    let atoms0 = &p3d.atoms0;
+
+    let fallback_evo;
+    let (clade_profile, hoisted, has_real_clade) = if let Some(evo) = evo_opt {
+        acc.serp_depth.any_real_clade = true;
+        (evo.clade_profile, evo.hoisted, true)
+    } else {
+        fallback_evo = build_single_sequence_clade_and_hoisted(win_slice);
+        (&fallback_evo.0, &fallback_evo.1, false)
+    };
+    let deep_clade = has_real_clade
+        && DeepCladeEvidence::try_new(clade_profile.neff, usize::from(hoisted.sampled_rows))
+            .is_some();
+    let deep_pross = has_real_clade
+        && ProssDeepCladeEvidence::try_new(clade_profile.neff, usize::from(hoisted.sampled_rows))
+            .is_some();
+
+    let mut priors = build_atom_evolutionary_priors_with_input(&AtomEvolutionaryPriorInput {
+        active_3d_residues: &active_3d[..atoms0.len().min(active_3d.len())],
+        construct_residues: win_slice,
+        residue_map: Some(&dom.residue_map),
+        clade_profile,
+        hoisted,
+        resolved_3d: &p3d.resolved_3d,
+        projection: Some(&dom.projection),
+        quaternary_interface_mask: Some(ctx.quaternary_interface_mask),
+        cofactor_pocket_mask: Some(ctx.merged_cofactor_pocket_mask),
+        construct_topology_exclude_mask: Some(ctx.full_topo_mask),
+        atom_topology_exclude_mask: Some(dom.atom_topo_mask.as_ref()),
+        metal_coordinated_construct_positions: Some(ctx.merged_metal_positions),
+    });
+    // INV-S3A-VHH-FR2-2: unconditionally protect camelid VHH FR2 hydrophilic hallmark tetrad
+    // across both `N = 1` nanobodies and `N >= 2` tandem/bispecific VHH fusions.
+    protect_camelid_vhh_fr2_hallmark_priors(ctx.construct_residues, &mut priors);
+    if has_real_clade {
+        pvault_3d::mark_conserved_surface_patch_protected_priors(
+            atoms0,
+            &dom.per_res_hse,
+            &mut priors,
+            clade_profile.neff,
+            hoisted.sampled_rows,
+        );
     }
 
-    if let Some(out) = mpnn_ddg.as_deref() {
-        let ranked = pvault_3d::propose_pross_surface_rescue_ranked_with_options(
-            inp.hse_sap_slice,
-            inp.priors,
-            pvault_3d::ProssRescueOptions {
-                backbone_filter,
-                quality_track,
-                mpnn_guidance: Some(pvault_3d::ProssMpnnGuidance::Mpnn3dOnly {
-                    ddg_log_odds: &out.ddg_log_odds,
-                    clade_neff: inp.clade_neff,
-                }),
-            },
-        );
-        return finalize_pross_colloidal_candidates(
-            &ranked,
-            pvault_3d::ProssRescueSource::SolubleMpnn3dOnly,
-            inp,
-            serp_note,
+    if dom.fold_authority != GlobularFoldAuthority::NonGlobularExtended {
+        acc.serp_depth.any_globular_domain = true;
+        if deep_clade {
+            acc.serp_depth.any_globular_deep_clade = true;
+            if ctx.intent != ConstructCompartmentIntent::Membrane {
+                acc.all_scored_serp
+                    .extend(pvault_3d::detect_serp_crystallization_patches_scored(
+                        atoms0,
+                        &dom.per_res_hse,
+                        &priors,
+                        p3d.quality_track(),
+                        &p3d.resolved_3d.ensemble.state0.gap_runs,
+                    ));
+            }
+        }
+    }
+    if !deep_clade && has_real_clade {
+        update_max_shallow_depth(
+            &mut acc.serp_depth.max_shallow_neff,
+            &mut acc.serp_depth.max_shallow_rows,
+            clade_profile.neff,
+            hoisted.sampled_rows,
         );
     }
 
-    let vault_hint = if inp
-        .active_vault_name
-        .to_ascii_lowercase()
-        .contains("uniref30")
+    if !ctx.topology_class.is_outer_membrane_beta_barrel()
+        && !ctx.antibody_ig_v
+        && GlobularRescueEligibility::evaluate(ctx.intent, Some(dom.fold_authority))
+            == GlobularRescueEligibility::Eligible
     {
-        "try a broader environmental/metagenomic alignment such as 'colabfold_envdb_2023'"
-    } else {
-        "retry with a deeper vault such as 'uniref30_2601'"
-    };
-    let size_clause = if inp.mpnn_models.and_then(|m| m.rescue_weights()).is_some()
-        && inp.p3d_ctx.atoms0.len() > pvault_3d::mpnn::MAX_MPNN_RESIDUES
-    {
-        format!(
-            "; 3D SolubleMPNN skipped because chain length ({} aa) exceeds the {}-residue ceiling",
-            inp.p3d_ctx.atoms0.len(),
-            pvault_3d::mpnn::MAX_MPNN_RESIDUES
-        )
-    } else {
-        String::new()
-    };
-    let note = format!(
-        "Clade evolutionary depth is too shallow for PROSS PSSM rescue (Neff = {:.1} < {MIN_PROSS_MSA_NEFF:.1}, {} sampled row(s)); PROSS mutations skipped (Goldenzweig et al., 2016 requires real evolutionary conservation; {vault_hint}{size_clause}{serp_note}).",
-        inp.clade_neff, inp.sampled_rows
+        accumulate_domain_pross_candidates(
+            dom,
+            ctx,
+            priors,
+            (
+                has_real_clade,
+                deep_pross,
+                clade_profile.neff,
+                hoisted.sampled_rows,
+            ),
+            acc,
+            mpnn_cache,
+        );
+    }
+}
+
+fn resolve_unified_pross_source(
+    filtered: &[pvault_3d::ProssRescueMutationDto],
+    tagged: &[TaggedProssCandidate],
+) -> Option<pvault_3d::ProssRescueSource> {
+    if filtered.is_empty() {
+        return None;
+    }
+    let mut has_mode_a_msa = false;
+    let mut has_mode_a_mpnn = false;
+    let mut has_mode_b = false;
+    for m in filtered {
+        if let Some(t) = tagged
+            .iter()
+            .find(|t| t.dto.position_1based == m.position_1based)
+        {
+            match t.source {
+                pvault_3d::ProssRescueSource::MsaOnly => has_mode_a_msa = true,
+                pvault_3d::ProssRescueSource::MsaPlusSolubleMpnn => has_mode_a_mpnn = true,
+                pvault_3d::ProssRescueSource::SolubleMpnn3dOnly => has_mode_b = true,
+                pvault_3d::ProssRescueSource::MixedMsaAndSolubleMpnn3d => {
+                    has_mode_a_mpnn = true;
+                    has_mode_b = true;
+                }
+            }
+        }
+    }
+    match (has_mode_a_msa || has_mode_a_mpnn, has_mode_b) {
+        (true, true) => Some(pvault_3d::ProssRescueSource::MixedMsaAndSolubleMpnn3d),
+        (false, true) => Some(pvault_3d::ProssRescueSource::SolubleMpnn3dOnly),
+        (true, false) if has_mode_a_mpnn => Some(pvault_3d::ProssRescueSource::MsaPlusSolubleMpnn),
+        (true, false) => Some(pvault_3d::ProssRescueSource::MsaOnly),
+        (false, false) => None,
+    }
+}
+
+fn merge_unified_serp_patches(
+    mut all_scored_serp: Vec<(f32, pvault_3d::SerpPatchDto)>,
+    depth: UnifiedSerpDepthSummary,
+    intent: ConstructCompartmentIntent,
+    construct_residues: &[Residue],
+    raw_non_titratable_cys_masked: u16,
+    max_patches: usize,
+) -> (Vec<pvault_3d::SerpPatchDto>, Option<SerpRescueAbstention>) {
+    if intent == ConstructCompartmentIntent::Membrane {
+        return (Vec::new(), Some(SerpRescueAbstention::MembraneIntent));
+    }
+    if !depth.any_globular_domain {
+        return (Vec::new(), Some(SerpRescueAbstention::NonGlobularFold));
+    }
+    if !depth.any_globular_deep_clade {
+        let abstention = if depth.any_real_clade {
+            SerpRescueAbstention::ShallowClade {
+                clade_neff: depth.max_shallow_neff.max(1.0),
+                sampled_rows: depth.max_shallow_rows,
+            }
+        } else {
+            SerpRescueAbstention::OrphanNoCluster
+        };
+        return (Vec::new(), Some(abstention));
+    }
+    all_scored_serp.sort_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then_with(|| a.1.span.start_1based().cmp(&b.1.span.start_1based()))
+    });
+    let mut non_overlapping: Vec<pvault_3d::SerpPatchDto> =
+        Vec::with_capacity(all_scored_serp.len());
+    for (_, patch) in all_scored_serp {
+        if non_overlapping.iter().all(|c| !c.span.overlaps(patch.span)) {
+            non_overlapping.push(patch);
+        }
+    }
+    let (mut chosen, all_blocked) = filter_serp_patches_colloidal_safe(
+        construct_residues,
+        raw_non_titratable_cys_masked,
+        &non_overlapping,
+        max_patches,
     );
+    if all_blocked {
+        return (
+            Vec::new(),
+            Some(SerpRescueAbstention::ColloidalChargeBlocked),
+        );
+    }
+    chosen.sort_by_key(|p| p.span.start_1based());
+    (chosen, None)
+}
+
+fn check_unified_pross_abstention(
+    acc: &UnifiedDomainRescueAccumulator,
+    serp_abstention: Option<SerpRescueAbstention>,
+    ctx: &UnifiedRescueCtx<'_>,
+) -> Option<(ProssRescueAbstention, String)> {
+    if ctx.topology_class.is_outer_membrane_beta_barrel() {
+        return Some((
+            ProssRescueAbstention::OuterMembraneBetaBarrel,
+            "Outer-membrane β-barrel detected (Goldenzweig et al., 2016): lipid-facing transmembrane β-strands require hydrophobic membrane-contact surfaces unsuitable for soluble cytosolic PROSS surface solubilization."
+                .to_owned(),
+        ));
+    }
+    if ctx.intent == ConstructCompartmentIntent::Membrane {
+        return Some((
+            ProssRescueAbstention::MembraneIntent,
+            "Membrane compartment intent active: 3D PROSS soluble-surface solubilization and SERp crystallization patch screening skipped to preserve lipid-facing transmembrane helices."
+                .to_owned(),
+        ));
+    }
+    if serp_abstention == Some(SerpRescueAbstention::NonGlobularFold) {
+        return Some((
+            ProssRescueAbstention::NonGlobularFold,
+            "Non-globular / extended fold authority detected across projected domains: 3D PROSS surface solubilization and SERp crystallization patch screening skipped."
+                .to_owned(),
+        ));
+    }
+    if ctx.antibody_ig_v {
+        return Some((
+            ProssRescueAbstention::AntibodyIgV,
+            "Immunoglobulin variable domain detected (Goldenzweig et al., 2016): somatic hypermutation inflates CDR entropy, so unconstrained MSA-entropy PROSS mutagenesis is skipped to protect antigen-binding loops."
+                .to_owned(),
+        ));
+    }
+    if !acc.any_pross_qualified {
+        if !acc.serp_depth.any_real_clade {
+            return Some((
+                ProssRescueAbstention::OrphanNoCluster,
+                "No homologous sequence clade resolved for PROSS PSSM rescue and standalone 3D SolubleMPNN rescue unavailable; PROSS mutations skipped."
+                    .to_owned(),
+            ));
+        }
+        let vault_hint = if ctx
+            .vault_name
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .contains("uniref30")
+        {
+            "try a broader environmental/metagenomic alignment such as 'colabfold_envdb_2023'"
+        } else {
+            "retry with a deeper vault such as 'uniref30_2601'"
+        };
+        let size_clause = if ctx.mpnn_models.and_then(|m| m.rescue_weights()).is_some()
+            && acc.max_atoms_len > pvault_3d::mpnn::MAX_MPNN_RESIDUES
+        {
+            format!(
+                "; 3D SolubleMPNN skipped because chain length ({} aa) exceeds the {}-residue ceiling",
+                acc.max_atoms_len,
+                pvault_3d::mpnn::MAX_MPNN_RESIDUES
+            )
+        } else {
+            String::new()
+        };
+        let neff = acc.max_shallow_pross_neff.max(1.0);
+        return Some((
+            ProssRescueAbstention::ShallowClade {
+                clade_neff: neff,
+                sampled_rows: acc.max_shallow_pross_rows,
+            },
+            format!(
+                "Clade evolutionary depth is too shallow for PROSS PSSM rescue (Neff = {neff:.1} < {MIN_PROSS_MSA_NEFF:.1}, {} sampled row(s)); PROSS mutations skipped (Goldenzweig et al., 2016 requires real evolutionary conservation; {vault_hint}{size_clause}).",
+                acc.max_shallow_pross_rows
+            ),
+        ));
+    }
+    None
+}
+
+/// Canonical single-source-of-truth `1..=N` 3D `PROSS`/`SolubleMPNN` and `SERp` rescue evaluator
+/// (`INV-W3-UNIFIED-N1-NGE2-5`, `INV-S3A-VHH-FR2-2`, `INV-D2-PROSS-COLLOIDAL-GUARD-6`).
+pub(crate) fn evaluate_unified_domains_rescue_tracks(
+    ctx: &UnifiedRescueCtx<'_>,
+    mpnn_cache: &mut crate::chain_eval::mpnn::ChainMpnnCache,
+) -> (
+    RescueTrackOutcome<pvault_3d::ProssRescueMutationDto, ProssRescueAbstention>,
+    RescueTrackOutcome<pvault_3d::SerpPatchDto, SerpRescueAbstention>,
+    Option<RescueReportMeta>,
+) {
+    if !ctx.include_rescue {
+        return (
+            RescueTrackOutcome::NotRequested,
+            RescueTrackOutcome::NotRequested,
+            None,
+        );
+    }
+    let mut acc = UnifiedDomainRescueAccumulator::default();
+    for (dom, evo) in ctx.evaluated_domains {
+        accumulate_domain_rescue_tracks(dom, *evo, ctx, &mut acc, mpnn_cache);
+    }
+    let (serp_patches, serp_abstention) = merge_unified_serp_patches(
+        std::mem::take(&mut acc.all_scored_serp),
+        acc.serp_depth,
+        ctx.intent,
+        ctx.construct_residues,
+        ctx.raw_non_titratable_cys_masked,
+        ctx.rescue_caps.1,
+    );
+    let (pross_mutations, pross_source, pross_abstention, rescue_note) = if let Some((abs, note)) =
+        check_unified_pross_abstention(&acc, serp_abstention, ctx)
+    {
+        (Vec::new(), None, Some(abs), Some(note))
+    } else {
+        acc.all_ranked_pross.sort_by(|a, b| {
+            a.dto
+                .predicted_delta_sap_8a
+                .total_cmp(&b.dto.predicted_delta_sap_8a)
+                .then_with(|| {
+                    b.dto
+                        .combined_favorability_bits()
+                        .total_cmp(&a.dto.combined_favorability_bits())
+                })
+                .then_with(|| a.dto.position_1based.cmp(&b.dto.position_1based))
+        });
+        let mut deduped_tagged: Vec<TaggedProssCandidate> =
+            Vec::with_capacity(acc.all_ranked_pross.len());
+        for cand in acc.all_ranked_pross {
+            if !deduped_tagged
+                .iter()
+                .any(|d| d.dto.position_1based == cand.dto.position_1based)
+            {
+                deduped_tagged.push(cand);
+            }
+        }
+        let deduped: Vec<pvault_3d::ProssRescueMutationDto> =
+            deduped_tagged.iter().map(|t| t.dto).collect();
+        if deduped.is_empty() {
+            (
+                    Vec::new(),
+                    None,
+                    None,
+                    Some(
+                        "3D PROSS surface solubilization completed with 0 qualifying hydrophobic surface mutations (solvent-exposed surface is already hydrophilic, evolutionarily conserved, or protected by interface/cofactor masks)."
+                            .to_owned(),
+                    ),
+                )
+        } else {
+            let filtered = filter_pross_proposals_colloidal_safe(
+                ctx.construct_residues,
+                ctx.raw_non_titratable_cys_masked,
+                &deduped,
+                ctx.rescue_caps.0,
+            );
+            if filtered.is_empty() {
+                (
+                    Vec::new(),
+                    None,
+                    Some(ProssRescueAbstention::ColloidalChargeBlocked),
+                    Some(format!(
+                        "All {} ranked PROSS candidate mutation(s) moved the construct deeper into the Bjellqvist pH 7.40 isoelectric precipitation zone; PROSS rescue skipped to preserve colloidal stability.",
+                        deduped.len()
+                    )),
+                )
+            } else {
+                let source = resolve_unified_pross_source(&filtered, &deduped_tagged);
+                let note =
+                        (serp_abstention == Some(SerpRescueAbstention::ColloidalChargeBlocked))
+                            .then(|| {
+                                "All candidate 3D SERp crystallization patches moved the construct into the Bjellqvist pH 7.40 isoelectric precipitation zone; SERp skipped to preserve colloidal stability."
+                                    .to_owned()
+                            });
+                (filtered, source, None, note)
+            }
+        }
+    };
     (
-        Vec::new(),
-        None,
-        Some(ProssRescueAbstention::ShallowClade {
-            clade_neff: inp.clade_neff,
-            sampled_rows: inp.sampled_rows,
+        RescueTrackOutcome::from_optional_abstention(pross_mutations, pross_abstention),
+        RescueTrackOutcome::from_optional_abstention(serp_patches, serp_abstention),
+        Some(RescueReportMeta {
+            rescue_note,
+            pross_rescue_source: pross_source,
         }),
-        Some(note),
     )
 }
 
+#[cfg(test)]
 pub(crate) struct StandaloneRescueInput<'a> {
     pub(crate) construct_residues: &'a [Residue],
     pub(crate) intent: ConstructCompartmentIntent,
-    pub(crate) fold_authority: Option<crate::crop_3d::GlobularFoldAuthority>,
+    pub(crate) fold_authority: Option<GlobularFoldAuthority>,
     pub(crate) antibody_ig_v: bool,
-    pub(crate) topology_class: crate::chain_eval::ChainTopologyClass,
+    pub(crate) topology_class: ChainTopologyClass,
     pub(crate) precomputed_3d: Option<&'a PrecomputedCluster3d>,
     pub(crate) surf_ctx: &'a Chain3dSurfaceAndContacts,
     pub(crate) quaternary_interface_mask: &'a [bool],
     pub(crate) cofactor_pocket_mask: &'a [bool],
     pub(crate) mpnn_models: Option<&'a pvault_query::service::MpnnModelSet>,
+}
+
+#[cfg(test)]
+struct TestRescueSurfaceInputs<'a> {
+    per_res_hse: Vec<pvault_3d::ResidueSpatialHotspot>,
+    proj: crate::projection::AtomConstructProjection,
+    construct_topo: FrameMaskRef<'a, Construct>,
+    atom_topo: pvault_core::types::FrameMask<ModelAtom>,
+    metal_pos: &'a [ConstructPos1],
+    masked_cys: u16,
+}
+
+#[cfg(test)]
+fn resolve_test_rescue_surface_inputs<'a>(
+    p3d_ctx: &PrecomputedCluster3d,
+    construct_residues: &[Residue],
+    ctx_3d: &'a RescueEval3dContext<'a>,
+    fallback_surf: Option<&'a Chain3dSurfaceAndContacts>,
+) -> TestRescueSurfaceInputs<'a> {
+    if let Some(fb) = fallback_surf {
+        TestRescueSurfaceInputs {
+            per_res_hse: fb.cached_active_hse.clone().unwrap_or_default(),
+            proj: fb.projection.clone().unwrap_or_else(|| {
+                crate::projection::AtomConstructProjection::build(p3d_ctx, construct_residues)
+            }),
+            construct_topo: fb.construct_topo_mask.as_ref(),
+            atom_topo: fb.atom_topo_mask.clone(),
+            metal_pos: fb
+                .surface_audit
+                .as_ref()
+                .map_or(&[][..], |s| s.metal_coordinated_residues.as_slice()),
+            masked_cys: fb.raw_non_titratable_cys_masked,
+        }
+    } else {
+        TestRescueSurfaceInputs {
+            per_res_hse: ctx_3d.cached_active_hse.unwrap_or(&[]).to_vec(),
+            proj: ctx_3d.projection.cloned().unwrap_or_else(|| {
+                crate::projection::AtomConstructProjection::build(p3d_ctx, construct_residues)
+            }),
+            construct_topo: ctx_3d
+                .construct_topology_exclude_mask
+                .unwrap_or(FrameMaskRef::new(&[])),
+            atom_topo: pvault_core::types::FrameMask::from_vec(
+                ctx_3d
+                    .atom_topology_exclude_mask
+                    .map_or(&[][..], FrameMaskRef::as_bool_slice)
+                    .to_vec(),
+            ),
+            metal_pos: ctx_3d.metal_coordinated_construct_positions.unwrap_or(&[]),
+            masked_cys: ctx_3d.raw_non_titratable_cys_masked,
+        }
+    }
+}
+
+#[cfg(test)]
+fn evaluate_single_domain_rescue_for_test(
+    construct_slice: PolypeptideSlice<'_>,
+    evo: Option<(&CladeConservationProfile, &HoistedClusterEpistasisTable)>,
+    ctx_3d: &RescueEval3dContext<'_>,
+    caps: (usize, usize),
+    mpnn_cache: &mut crate::chain_eval::mpnn::ChainMpnnCache,
+) -> (
+    ConstructRescueReportDto,
+    Option<ProssRescueAbstention>,
+    Option<SerpRescueAbstention>,
+) {
+    let Some(p3d_ctx) = ctx_3d.precomputed_3d else {
+        return (
+            no_3d_rescue_report(),
+            Some(ProssRescueAbstention::NoLinked3d),
+            Some(SerpRescueAbstention::NoLinked3d),
+        );
+    };
+    let construct_residues = construct_slice.residues();
+    let fallback_surf = (ctx_3d.cached_active_hse.is_none()
+        || ctx_3d.projection.is_none()
+        || ctx_3d.construct_topology_exclude_mask.is_none()
+        || ctx_3d.atom_topology_exclude_mask.is_none())
+    .then(|| {
+        crate::AuditSvc::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
+            Some(p3d_ctx),
+            construct_slice,
+            ctx_3d.intent,
+            ctx_3d
+                .quaternary_interface_mask
+                .map_or(&[], FrameMaskRef::as_bool_slice),
+        )
+    });
+    let surf = resolve_test_rescue_surface_inputs(
+        p3d_ctx,
+        construct_residues,
+        ctx_3d,
+        fallback_surf.as_ref(),
+    );
+    let topology = crate::structural_model::DomainTopologySpan::from_segments_0based(
+        &[(0, construct_residues.len())],
+        construct_residues.len(),
+    )
+    .unwrap_or_else(|| {
+        crate::structural_model::DomainTopologySpan::Contiguous(
+            pvault_core::types::ConstructSpan1::from_raw_1based(1, 1)
+                .unwrap_or_else(|| unreachable!()),
+        )
+    });
+    let domain = ProjectedDomain3d {
+        topology,
+        residue_map: crate::structural_model::DomainResidueMap::identity(construct_residues.len()),
+        template: crate::surface_and_rescue::clone_p3d_for_test(p3d_ctx),
+        projection: surf.proj,
+        vetted_cofactor_contacts:
+            crate::chain_eval::holo_propagate::VettedCofactorContactsBuf::empty(),
+        verified_cofactor_spans: Vec::new(),
+        propagated_metal_cys_construct_indices: Vec::new(),
+        provenance_segments: Vec::new(),
+        per_res_hse: surf.per_res_hse,
+        atom_topo_mask: surf.atom_topo,
+        fold_authority: ctx_3d
+            .fold_authority
+            .unwrap_or(GlobularFoldAuthority::GlobularCompact),
+    };
+    let evo_view = evo.map(|(clade_profile, hoisted)| DomainEvoView {
+        clade_profile,
+        hoisted,
+        aligned_cols: None,
+    });
+    let evaluated = [(domain, evo_view)];
+    let (pross_out, serp_out, meta) = evaluate_unified_domains_rescue_tracks(
+        &UnifiedRescueCtx {
+            include_rescue: true,
+            intent: ctx_3d.intent,
+            vault_name: ctx_3d.active_vault_name,
+            rescue_caps: caps,
+            antibody_ig_v: ctx_3d.antibody_ig_v,
+            topology_class: ctx_3d.topology_class,
+            construct_residues,
+            evaluated_domains: &evaluated,
+            quaternary_interface_mask: ctx_3d
+                .quaternary_interface_mask
+                .unwrap_or(FrameMaskRef::new(&[])),
+            merged_cofactor_pocket_mask: ctx_3d
+                .cofactor_pocket_mask
+                .unwrap_or(FrameMaskRef::new(&[])),
+            full_topo_mask: surf.construct_topo,
+            merged_metal_positions: surf.metal_pos,
+            raw_non_titratable_cys_masked: surf.masked_cys,
+            mpnn_models: ctx_3d.mpnn_models,
+        },
+        mpnn_cache,
+    );
+    let pross_abs = match &pross_out {
+        RescueTrackOutcome::Skipped(a) => Some(*a),
+        _ => None,
+    };
+    let serp_abs = match &serp_out {
+        RescueTrackOutcome::Skipped(a) => Some(*a),
+        _ => None,
+    };
+    (
+        rescue_outcomes_to_report_dto(pross_out, serp_out, meta),
+        pross_abs,
+        serp_abs,
+    )
 }
 
 #[cfg(test)]
@@ -1256,7 +1436,7 @@ pub(crate) fn evaluate_standalone_3d_rescue_without_cluster(
             intent,
             fold_authority: None,
             antibody_ig_v: false,
-            topology_class: crate::chain_eval::ChainTopologyClass::Globular,
+            topology_class: ChainTopologyClass::Globular,
             precomputed_3d,
             surf_ctx,
             quaternary_interface_mask,
@@ -1268,102 +1448,7 @@ pub(crate) fn evaluate_standalone_3d_rescue_without_cluster(
     .0
 }
 
-fn build_orphan_3d_priors(
-    p3d_ctx: &PrecomputedCluster3d,
-    inp: &StandaloneRescueInput<'_>,
-) -> Vec<pvault_3d::ResidueEvolutionaryPrior> {
-    let active_3d = p3d_ctx.active_3d_residues();
-    let n = p3d_ctx.atoms0.len().min(active_3d.len());
-    let (single_clade, single_hoisted) =
-        build_single_sequence_clade_and_hoisted(inp.construct_residues);
-    let mut priors = build_atom_evolutionary_priors_with_input(&AtomEvolutionaryPriorInput {
-        active_3d_residues: &active_3d[..n],
-        construct_residues: inp.construct_residues,
-        residue_map: None,
-        clade_profile: &single_clade,
-        hoisted: &single_hoisted,
-        resolved_3d: &p3d_ctx.resolved_3d,
-        projection: inp.surf_ctx.projection.as_ref(),
-        quaternary_interface_mask: Some(FrameMaskRef::new(inp.quaternary_interface_mask)),
-        cofactor_pocket_mask: Some(FrameMaskRef::new(inp.cofactor_pocket_mask)),
-        construct_topology_exclude_mask: Some(inp.surf_ctx.construct_topo_mask.as_ref()),
-        atom_topology_exclude_mask: Some(inp.surf_ctx.atom_topo_mask.as_ref()),
-        metal_coordinated_construct_positions: inp
-            .surf_ctx
-            .surface_audit
-            .as_ref()
-            .map(|s| s.metal_coordinated_residues.as_slice()),
-    });
-    for p in &mut priors {
-        p.has_msa_coverage = false;
-    }
-    priors
-}
-
-type ProssDepthGateOutcome = (
-    Vec<pvault_3d::ProssRescueMutationDto>,
-    Option<pvault_3d::ProssRescueSource>,
-    Option<ProssRescueAbstention>,
-    Option<String>,
-);
-
-fn try_evaluate_orphan_mpnn_pross(
-    p3d_ctx: &PrecomputedCluster3d,
-    hse_sap_slice: &[pvault_3d::ResidueSpatialHotspot],
-    inp: &StandaloneRescueInput<'_>,
-    serp_abstention: Option<SerpRescueAbstention>,
-    serp_clause: &str,
-    mpnn_cache: &mut crate::chain_eval::mpnn::ChainMpnnCache,
-) -> Option<ProssDepthGateOutcome> {
-    if inp.topology_class.is_outer_membrane_beta_barrel()
-        || inp.antibody_ig_v
-        || inp.mpnn_models.and_then(|m| m.rescue_weights()).is_none()
-        || p3d_ctx.atoms0.len() > pvault_3d::mpnn::MAX_MPNN_RESIDUES
-    {
-        return None;
-    }
-    let priors = build_orphan_3d_priors(p3d_ctx, inp);
-    let mpnn_out = eval_rescue_mpnn_ddg_for_priors(p3d_ctx, &priors, inp.mpnn_models, mpnn_cache)?;
-    let ranked = pvault_3d::propose_pross_surface_rescue_ranked_with_options(
-        hse_sap_slice,
-        &priors,
-        pvault_3d::ProssRescueOptions {
-            backbone_filter: pvault_3d::ProssBackboneFilter::BackboneAtoms {
-                atoms: &p3d_ctx.atoms0,
-                gap_runs: &p3d_ctx.resolved_3d.ensemble.state0.gap_runs,
-            },
-            quality_track: p3d_ctx.quality_track(),
-            mpnn_guidance: Some(pvault_3d::ProssMpnnGuidance::Mpnn3dOnly {
-                ddg_log_odds: &mpnn_out.ddg_log_odds,
-                clade_neff: 1.0,
-            }),
-        },
-    );
-    let depth_inp = ProssDepthGateInput {
-        p3d_ctx,
-        hse_sap_slice,
-        priors: &priors,
-        clade_neff: 1.0,
-        sampled_rows: 1,
-        construct_residues: inp.construct_residues,
-        raw_non_titratable_cys_masked: inp.surf_ctx.raw_non_titratable_cys_masked,
-        intent: inp.intent,
-        fold_authority: inp.fold_authority,
-        antibody_ig_v: inp.antibody_ig_v,
-        topology_class: inp.topology_class,
-        serp_abstention,
-        max_mutations: 8,
-        active_vault_name: "",
-        mpnn_models: inp.mpnn_models,
-    };
-    Some(finalize_pross_colloidal_candidates(
-        &ranked,
-        pvault_3d::ProssRescueSource::SolubleMpnn3dOnly,
-        &depth_inp,
-        serp_clause,
-    ))
-}
-
+#[cfg(test)]
 pub(crate) fn evaluate_standalone_3d_rescue_without_cluster_with_abstention(
     inp: &StandaloneRescueInput<'_>,
     mpnn_cache: &mut crate::chain_eval::mpnn::ChainMpnnCache,
@@ -1372,91 +1457,42 @@ pub(crate) fn evaluate_standalone_3d_rescue_without_cluster_with_abstention(
     Option<ProssRescueAbstention>,
     Option<SerpRescueAbstention>,
 ) {
-    let (Some(p3d_ctx), Some(hse_sap_slice)) = (
+    let (Some(p3d_ctx), Some(hse_slice)) = (
         inp.precomputed_3d,
         inp.surf_ctx.cached_active_hse.as_deref(),
     ) else {
         return (
-            ConstructRescueReportDto {
-                pross_rescue_mutations: Vec::new(),
-                pross_rescue_source: None,
-                serp_patches: Vec::new(),
-                rescue_note: Some(
-                    "No matched homologous cluster or linked .p3d structure in active vault; 3D PROSS/SERp rescue omitted."
-                        .to_owned(),
-                ),
-            },
+            no_3d_rescue_report(),
             Some(ProssRescueAbstention::NoLinked3d),
             Some(SerpRescueAbstention::NoLinked3d),
         );
     };
-    let eligibility = GlobularRescueEligibility::evaluate(inp.intent, inp.fold_authority);
-    let (serp_patches, serp_abstention) = match eligibility.to_serp_abstention() {
-        Some(abstain) => (Vec::new(), Some(abstain)),
-        None => (Vec::new(), Some(SerpRescueAbstention::OrphanNoCluster)),
-    };
-    let serp_clause = format_serp_companion_clause(serp_abstention);
-
-    if eligibility == GlobularRescueEligibility::Eligible
-        && let Some((pross_rescue_mutations, pross_rescue_source, pross_abstention, rescue_note)) =
-            try_evaluate_orphan_mpnn_pross(
-                p3d_ctx,
-                hse_sap_slice,
-                inp,
-                serp_abstention,
-                serp_clause,
-                mpnn_cache,
-            )
-    {
-        return (
-            ConstructRescueReportDto {
-                pross_rescue_mutations,
-                pross_rescue_source,
-                serp_patches,
-                rescue_note,
-            },
-            pross_abstention,
-            serp_abstention,
-        );
-    }
-
-    let pross_abstention = if inp.topology_class.is_outer_membrane_beta_barrel() {
-        ProssRescueAbstention::OuterMembraneBetaBarrel
-    } else if let Some(abstain) = eligibility.to_pross_abstention() {
-        abstain
-    } else if inp.antibody_ig_v {
-        ProssRescueAbstention::AntibodyIgV
-    } else {
-        ProssRescueAbstention::OrphanNoCluster
-    };
-    let rescue_note = if inp.topology_class.is_outer_membrane_beta_barrel() {
-        format!(
-            "Outer-membrane β-barrel detected (Goldenzweig et al., 2016): lipid-facing transmembrane β-strands require hydrophobic membrane-contact surfaces unsuitable for soluble cytosolic PROSS surface solubilization{serp_clause}."
-        )
-    } else if inp.antibody_ig_v {
-        format!(
-            "Immunoglobulin variable domain detected (Goldenzweig et al., 2016): unconstrained PROSS mutagenesis skipped to protect CDR antigen-binding loops{serp_clause}."
-        )
-    } else if inp.intent == ConstructCompartmentIntent::Membrane {
-        "De novo / orphan membrane target (Neff = 1.0): 3D PROSS and SERp rescue suppressed under Membrane intent.".to_owned()
-    } else if serp_abstention == Some(SerpRescueAbstention::NonGlobularFold) {
-        format!(
-            "De novo / orphan non-globular target (Neff = 1.0 < {MIN_PROSS_MSA_NEFF:.1} PROSS / {CLADE_MIN_NEFF:.1} SERp): 3D PROSS and SERp rescue skipped (non-globular fold authority)."
-        )
-    } else {
-        format!(
-            "De novo / orphan target (Neff = 1.0 < {MIN_PROSS_MSA_NEFF:.1} PROSS / {CLADE_MIN_NEFF:.1} SERp): 3D PROSS surface solubilization and SERp patch screening skipped (requires homologous MSA depth; retry against 'uniref30_2601')."
-        )
-    };
-    (
-        ConstructRescueReportDto {
-            pross_rescue_mutations: Vec::new(),
-            pross_rescue_source: None,
-            serp_patches,
-            rescue_note: Some(rescue_note),
+    evaluate_single_domain_rescue_for_test(
+        PolypeptideSlice::full_length(inp.construct_residues),
+        None,
+        &RescueEval3dContext {
+            precomputed_3d: Some(p3d_ctx),
+            cached_active_hse: Some(hse_slice),
+            projection: inp.surf_ctx.projection.as_ref(),
+            quaternary_interface_mask: Some(FrameMaskRef::new(inp.quaternary_interface_mask)),
+            cofactor_pocket_mask: Some(FrameMaskRef::new(inp.cofactor_pocket_mask)),
+            construct_topology_exclude_mask: Some(inp.surf_ctx.construct_topo_mask.as_ref()),
+            atom_topology_exclude_mask: Some(inp.surf_ctx.atom_topo_mask.as_ref()),
+            metal_coordinated_construct_positions: inp
+                .surf_ctx
+                .surface_audit
+                .as_ref()
+                .map(|s| s.metal_coordinated_residues.as_slice()),
+            intent: inp.intent,
+            fold_authority: inp.fold_authority,
+            raw_non_titratable_cys_masked: inp.surf_ctx.raw_non_titratable_cys_masked,
+            antibody_ig_v: inp.antibody_ig_v,
+            topology_class: inp.topology_class,
+            active_vault_name: None,
+            mpnn_models: inp.mpnn_models,
         },
-        Some(pross_abstention),
-        serp_abstention,
+        (8, 4),
+        mpnn_cache,
     )
 }
 
@@ -1545,20 +1581,20 @@ mod serp_colloidal_order_tests {
             "5th ranked patch must be the neutral QQ patch: {scored:?}"
         );
 
-        let (filtered, abstention) = evaluate_serp_with_applicability_guard(&SerpGuardEvalInput {
-            atoms0: &atoms0,
-            hse_sap_slice: &hse_sap_slice,
-            priors: &priors,
-            quality_track: pvault_3d::PerResidue3dQuality::Unannotated,
-            gap_runs: &[],
-            construct_residues: &construct_residues,
-            raw_non_titratable_cys_masked: 0,
-            clade_neff: 50.0,
-            sampled_rows: 100,
-            intent: ConstructCompartmentIntent::Cytosolic,
-            fold_authority: None,
-            max_patches: pvault_3d::MAX_REPORTED_SERP_PATCHES,
-        });
+        let (filtered, abstention) = merge_unified_serp_patches(
+            scored,
+            UnifiedSerpDepthSummary {
+                any_globular_domain: true,
+                any_globular_deep_clade: true,
+                any_real_clade: true,
+                max_shallow_neff: 0.0,
+                max_shallow_rows: 0,
+            },
+            ConstructCompartmentIntent::Cytosolic,
+            &construct_residues,
+            0,
+            pvault_3d::MAX_REPORTED_SERP_PATCHES,
+        );
         assert!(
             abstention.is_none(),
             "5th-ranked colloidal-safe QQ patch must survive instead of abstaining as ColloidalChargeBlocked"

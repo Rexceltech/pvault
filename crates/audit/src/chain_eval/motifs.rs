@@ -4,7 +4,9 @@ use super::holo_propagate::{
     VerifiedHoloCofactor, annotation_from_cofactor_hint, annotation_from_verified_3d_code,
     annotation_from_verified_3d_entry, upsert_cofactor_annotation_canonical,
 };
-use super::{ChainEvolutionaryAnd3dExtras, PrecomputedChainSpine, SingleChainAuditInput};
+use super::{
+    ChainHomologyStage2, ChainStructureStage3, PrecomputedChainSpine, SingleChainAuditInput,
+};
 use crate::dto::{ChainSurfaceAuditDto, CofactorAnnotationDto, CofactorProvenance};
 use crate::projection::AtomConstructProjection;
 use crate::structural_model::ChainStructuralModel;
@@ -545,11 +547,11 @@ pub(super) fn partition_and_merge_chain_motifs(
     bio: &BiophysicsSummaryDto,
     (soluble_core_crop, cleavage_profile): (&SolubleCoreCropDto, &CleavageMatureProfileDto),
     raw_cofactor_hints: Vec<String>,
-    evo_3d: &ChainEvolutionaryAnd3dExtras,
+    (stage2, stage3): (&ChainHomologyStage2, &ChainStructureStage3),
     pdom: &MotifMergePdomInputs<'_>,
 ) -> PartitionedChainMotifs {
     let sp_cleavage_pos = soluble_core_crop.signal_peptide_cleavage_pos;
-    let model = &evo_3d.structural_model;
+    let model = &stage3.structural_model;
     let active_surface = model.surface_audit.as_ref();
     let metal_coordinated_residues =
         active_surface.map_or(&[][..], |s| s.metal_coordinated_residues.as_slice());
@@ -591,7 +593,7 @@ pub(super) fn partition_and_merge_chain_motifs(
         &ExtraCofactorMergeCtx {
             surface_audit: active_surface,
             has_signal_peptide: bio.has_signal_peptide,
-            clade_neff: evo_3d.clade_neff,
+            clade_neff: stage2.clade_outcome.neff(),
             has_full_cov_resolved_exp_pdb: model.has_full_cov_resolved_exp_pdb,
         },
     );

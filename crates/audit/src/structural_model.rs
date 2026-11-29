@@ -12,17 +12,27 @@
 //!   per-residue `HSE/SAP` tracks, untruncated disulfide/redox Cys sets, and experimental coverage
 //!   predicates (`INV-STAGE23-DOMAIN-MAP-TOTALITY`).
 
-use crate::chain_eval::DomainCompleteness;
-use crate::chain_eval::holo_propagate::{VerifiedHoloCofactor, VettedCofactorContactsBuf};
+use crate::chain_eval::holo_propagate::{
+    SecretoryRedoxContext, VerifiedHoloCofactor, VettedCofactorContactsBuf,
+    VettedPrimaryAtomContactsBuf, upsert_verified_holo_cofactor_span,
+};
+use crate::chain_eval::{
+    CachedDomainEvoEntry, ChainBiologyStage1, ChainHomologyStage2, DomainCompleteness,
+    DomainCoverSegment, PrecomputedChainSpine,
+};
 use crate::crop_3d::GlobularFoldAuthority;
-use crate::dto::{ChainSurfaceAuditDto, ProjectedDomainTemplateDto};
+use crate::dto::{ChainSurfaceAuditDto, ConstructAuditQuery, ProjectedDomainTemplateDto};
 use crate::projection::AtomConstructProjection;
+use crate::surface_and_rescue::{AfdbDisorderTrack, DualTrackTemplateResolveSpec};
+use pvault_core::biophysics::SignalPeptideOverride;
 use pvault_core::types::{
-    CofactorCode, Construct, ConstructPos1, ConstructSpan1, FrameMask, ModelAtom, Residue,
-    StructureSource,
+    CentroidCol0, ClusterId, CofactorCode, Construct, ConstructPos1, ConstructSpan1, FrameMask,
+    ModelAtom, PolypeptideSlice, Residue, StructureSource,
 };
 use pvault_query::reader::search::spans1_overlap;
+use pvault_query::reader::{CladeConservationProfile, HoistedClusterEpistasisTable};
 use pvault_query::service::discovery::PrecomputedCluster3d;
+use pvault_storage::backend::VaultStorage;
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -606,16 +616,110 @@ impl ProjectedDomain3d {
     }
 }
 
+/// Coordinate-invariant borrowed evolutionary view attached to an [`AdmittedDomainTemplate`]
+/// (`INV-W3-UNIFIED-N1-NGE2-5`).
+///
+/// - On `from_primary_spine == true` (`N = 1` or Stage-A/B fallback): borrows directly from
+///   `(&stage2.clade_profile, &stage2.hoisted_tuple, stage2.aligned_query_cols.as_deref())` in
+///   full-construct (`0..construct_len`) coordinates with zero cloning.
+/// - On `from_primary_spine == false` (`N >= 2` composite): borrows directly from the matching
+///   `stage2.domain_evo_cache` entry in domain-local (`0..residue_map.domain_len()`) coordinates.
+#[derive(Copy, Clone)]
+pub(crate) struct DomainEvoView<'evo> {
+    pub(crate) clade_profile: &'evo CladeConservationProfile,
+    pub(crate) hoisted: &'evo HoistedClusterEpistasisTable,
+    pub(crate) aligned_cols: Option<&'evo [Option<CentroidCol0>]>,
+}
+
+impl<'evo> DomainEvoView<'evo> {
+    #[inline]
+    #[must_use]
+    pub(crate) fn from_cached(entry: &'evo CachedDomainEvoEntry) -> Self {
+        Self {
+            clade_profile: &entry.clade_profile,
+            hoisted: &entry.hoisted,
+            aligned_cols: entry.aligned_win_cols.as_deref(),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn from_primary_stage2(stage2: &'evo ChainHomologyStage2) -> Option<Self> {
+        let clade_profile = stage2.clade_profile.as_ref()?;
+        let (_, _, hoisted) = stage2.hoisted_tuple.as_ref()?;
+        Some(Self {
+            clade_profile,
+            hoisted,
+            aligned_cols: stage2.aligned_query_cols.as_deref(),
+        })
+    }
+}
+
+/// Per-domain holo-cofactor propagation bundle resolved once in Stage 3.1 for composite
+/// (`N >= 2`) domains and reused with zero recomputation in Stage 3.2 `crop_3d` and Stage 3.3
+/// unified surface/rescue (`INV-W3-RW6-STAGE3-ORDER-4`, `INV-COF-SSOT-1`).
+pub(crate) struct WindowHoloVetting {
+    pub(crate) verified_cofactors: Vec<CofactorCode>,
+    pub(crate) local_cofactor_pocket_mask: Vec<bool>,
+    pub(crate) local_propagated_metal_cys: Vec<usize>,
+    pub(crate) construct_propagated_metal_cys: Vec<usize>,
+    pub(crate) construct_vetted_contacts: VettedCofactorContactsBuf,
+    pub(crate) vetted_primary_atom_contacts: VettedPrimaryAtomContactsBuf,
+    pub(crate) direct_primary_verified_cofactors: Vec<CofactorCode>,
+    pub(crate) construct_verified_cofactor_spans: Vec<VerifiedHoloCofactor>,
+}
+
+/// One admitted `1..=N` 3D structural domain template produced in Stage 3.1 strictly BEFORE
+/// `.pdom` backfill, Stage 3.2 `resolve_4layer_3d_soluble_core_crop`, and Stage 3.3 unified
+/// surface/rescue (`INV-W3-RW6-STAGE3-ORDER-4`, `INV-W3-UNIFIED-N1-NGE2-5`).
+pub(crate) struct AdmittedDomainTemplate<'evo> {
+    pub(crate) topology: DomainTopologySpan,
+    pub(crate) residue_map: DomainResidueMap,
+    pub(crate) p3d: Arc<PrecomputedCluster3d>,
+    pub(crate) afdb_disorder_track: Option<AfdbDisorderTrack>,
+    pub(crate) proj: AtomConstructProjection,
+    pub(crate) provenance_segments: Vec<ProjectedDomainTemplateDto>,
+    pub(crate) evo: Option<DomainEvoView<'evo>>,
+    pub(crate) holo: Option<WindowHoloVetting>,
+    pub(crate) from_primary_spine: bool,
+    pub(crate) surface_eligible: bool,
+}
+
+impl AdmittedDomainTemplate<'_> {
+    #[must_use]
+    pub(crate) fn total_mapped_residues(&self) -> usize {
+        self.provenance_segments
+            .iter()
+            .map(|s| usize::from(s.mapped_residues))
+            .sum()
+    }
+
+    /// Returns `true` iff `admitted` represents a multi-domain composite admission (`N >= 2`
+    /// independent per-domain templates superseding any single-template spine).
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_composite_admitted(admitted: &[Self]) -> bool {
+        admitted.len() >= 2 && !admitted[0].from_primary_spine
+    }
+}
+
 /// Unified Stage 3 structural model owning `0..=N` [`ProjectedDomain3d`] entries and all derived
-/// chain-level 3D surface, cofactor, redox-occupancy, and coverage products.
+/// chain-level 3D surface, cofactor, redox-occupancy, canonical `resolved_3d_mask`, and coverage
+/// products.
 ///
 /// Consumed uniformly by surface/cysteine auditing, `chain_eval/motifs.rs` (eliminating superseded
-/// primary-spine leaks on composite chains), PROSS/SERp rescue, Phase 3A `.pdom` backfill, and
-/// bifurcated `CargoToExpressedFrame` rebasing.
+/// primary-spine leaks on composite chains), PROSS/SERp rescue, Stage 3.1 `.pdom` backfill,
+/// Stage 3.2 `crop_3d`, posterior SP-Cys calibration, and bifurcated `CargoToExpressedFrame`
+/// rebasing.
 #[derive(Default)]
 pub(crate) struct ChainStructuralModel {
     pub(crate) primary_template: Option<Arc<PrecomputedCluster3d>>,
     pub(crate) domains: Vec<ProjectedDomain3d>,
+    /// Canonical `construct_len`-element bitmask where bit `q0` is `true` iff `q0` maps to a
+    /// modeled 3D atom in any **surface-eligible primary admitted template** (`RW-6`,
+    /// `INV-W3-RW6-STAGE3-ORDER-4`). Explicitly excludes `afdb_disorder_track` to preserve
+    /// mature-experimental-PDB vs full-length-AFDB signal-peptide Cys calibration.
+    pub(crate) resolved_3d_mask: FrameMask<Construct>,
     pub(crate) surface_audit: Option<ChainSurfaceAuditDto>,
     pub(crate) cofactor_pocket_mask: FrameMask<Construct>,
     pub(crate) verified_3d_cofactors: Vec<CofactorCode>,
@@ -726,13 +830,45 @@ impl ChainStructuralModel {
         (full_cov, all_resolved)
     }
 
+    /// Computes the canonical `construct_len`-element primary-template `resolved_3d_mask` directly
+    /// from Stage 3.1 admitted domains (`RW-6`, `INV-W3-RW6-STAGE3-ORDER-4`).
+    ///
+    /// Bit `q0` is `true` iff ANY **surface-eligible** admitted domain maps its local coordinate
+    /// onto a modeled 3D atom in its primary template (`dom.proj.construct_to_atom_usize(local_q0)`).
+    /// Explicitly excludes `dom.afdb_disorder_track` so mature-experimental-PDB + full-length-AFDB
+    /// secreted precursors preserve exact unmodeled signal-peptide Cys calibration.
+    #[must_use]
+    pub(crate) fn compute_resolved_3d_mask(
+        admitted: &[AdmittedDomainTemplate<'_>],
+        construct_len: usize,
+    ) -> FrameMask<Construct> {
+        let mut mask = vec![false; construct_len];
+        for dom in admitted {
+            if !dom.surface_eligible {
+                continue;
+            }
+            for seg in dom.residue_map.segments() {
+                for rel in 0..seg.len {
+                    let local_q0 = seg.local_start0 + rel;
+                    if dom.proj.construct_to_atom_usize(local_q0).is_some()
+                        && let Some(slot) = mask.get_mut(seg.construct_start0 + rel)
+                    {
+                        *slot = true;
+                    }
+                }
+            }
+        }
+        FrameMask::from_vec(mask)
+    }
+
     /// Shifts all construct-frame coordinates inside `self` forward by `offset0` clamped to
     /// `max_len` during bifurcated `CargoToExpressedFrame` rebasing, and resizes/pads
-    /// `cofactor_pocket_mask` to `max_len` even when `offset0 == 0` (C-terminal built-in fusions,
-    /// `INV-PR1-STRUCTURAL-MODEL-SSOT-3`).
+    /// `cofactor_pocket_mask` and `resolved_3d_mask` to `max_len` even when `offset0 == 0`
+    /// (C-terminal built-in fusions, `INV-PR1-STRUCTURAL-MODEL-SSOT-3`, `INV-W3-RW6-STAGE3-ORDER-4`).
     pub(crate) fn rebase_construct_positions(&mut self, offset0: usize, max_len: usize) {
         if offset0 == 0 {
-            self.rebase_cofactor_pocket_mask(0, max_len);
+            rebase_construct_frame_mask(&mut self.cofactor_pocket_mask, 0, max_len);
+            rebase_construct_frame_mask(&mut self.resolved_3d_mask, 0, max_len);
             return;
         }
         for dom in &mut self.domains {
@@ -803,26 +939,27 @@ impl ChainStructuralModel {
                     false
                 }
             });
-        self.rebase_cofactor_pocket_mask(offset0, max_len);
+        rebase_construct_frame_mask(&mut self.cofactor_pocket_mask, offset0, max_len);
+        rebase_construct_frame_mask(&mut self.resolved_3d_mask, offset0, max_len);
     }
+}
 
-    fn rebase_cofactor_pocket_mask(&mut self, offset0: usize, max_len: usize) {
-        let old_mask = self.cofactor_pocket_mask.as_bool_slice();
-        if old_mask.is_empty() || (offset0 == 0 && old_mask.len() == max_len) {
-            return;
-        }
-        let mut shifted_mask = vec![false; max_len];
-        for (idx, &flag) in old_mask.iter().enumerate() {
-            if flag
-                && let Some(dst) = idx
-                    .checked_add(offset0)
-                    .and_then(|q| shifted_mask.get_mut(q))
-            {
-                *dst = true;
-            }
-        }
-        self.cofactor_pocket_mask = FrameMask::from_vec(shifted_mask);
+fn rebase_construct_frame_mask(mask: &mut FrameMask<Construct>, offset0: usize, max_len: usize) {
+    let old_mask = mask.as_bool_slice();
+    if old_mask.is_empty() || (offset0 == 0 && old_mask.len() == max_len) {
+        return;
     }
+    let mut shifted_mask = vec![false; max_len];
+    for (idx, &flag) in old_mask.iter().enumerate() {
+        if flag
+            && let Some(dst) = idx
+                .checked_add(offset0)
+                .and_then(|q| shifted_mask.get_mut(q))
+        {
+            *dst = true;
+        }
+    }
+    *mask = FrameMask::from_vec(shifted_mask);
 }
 
 fn shift_pos1(p: ConstructPos1, offset0: usize, max_len: usize) -> Option<ConstructPos1> {
@@ -894,4 +1031,691 @@ fn rebase_surface_audit_positions(surf: &mut ChainSurfaceAuditDto, offset0: usiz
             false
         }
     });
+}
+
+// ============================================================================
+// Stage 3.1: Unified `0..=N` 3D Domain Admission & Per-Domain Holo Vetting
+// ============================================================================
+
+const MIN_COMPOSITE_DOMAIN_LEN: usize = 30;
+const MIN_COMPOSITE_DOMAIN_IDENTITY_PCT: u8 = 40;
+/// Stage A fast-skip per-domain identity floor (`>= 85%`): intact multi-domain templates covering
+/// every `>= 30 aa` domain at `>= 50%` coverage AND `>= 85%` 1D identity skip composite 3D with
+/// zero overhead.
+const STAGE_A_PRIMARY_SKIP_MIN_ID_PCT: usize = 85;
+/// Minimum experimental identity percentage below which multi-domain composite 3D runs a bounded
+/// `.p3d.p1d` sequence search fallback alongside the cluster-linked `.p3djoin` template
+/// (`INV-S1B-COMPOSITE-HOLO-TIER-6`).
+const COMPOSITE_P1D_FALLBACK_IDENTITY_FLOOR_PCT: u8 = 85;
+
+pub(crate) type AdmittedWindowMatch = (
+    Arc<PrecomputedCluster3d>,
+    Option<AfdbDisorderTrack>,
+    AtomConstructProjection,
+    Vec<ProjectedDomainTemplateDto>,
+);
+
+#[inline]
+fn is_poly_unknown_template(p3d: &PrecomputedCluster3d) -> bool {
+    let active = p3d.active_3d_residues();
+    let n = active.len().min(p3d.atoms0.len());
+    if n == 0 {
+        return true;
+    }
+    let x_count = active[..n].iter().filter(|&&r| r == Residue::X).count();
+    x_count.saturating_mul(5) > n
+}
+
+#[inline]
+fn is_same_p3d_template(a: &Arc<PrecomputedCluster3d>, b: &Arc<PrecomputedCluster3d>) -> bool {
+    Arc::ptr_eq(a, b)
+        || (a.resolved_3d.primary_accession.is_some()
+            && a.resolved_3d.primary_accession == b.resolved_3d.primary_accession
+            && a.resolved_3d.structure_source == b.resolved_3d.structure_source
+            && a.atoms0.len() == b.atoms0.len())
+}
+
+fn validate_window_fallback_afdb_disorder(
+    track: &AfdbDisorderTrack,
+    win_slice: &[Residue],
+) -> Option<AfdbDisorderTrack> {
+    let afdb = track.p3d.as_ref();
+    if is_poly_unknown_template(afdb)
+        || afdb
+            .resolved_3d
+            .structure_source
+            .is_some_and(StructureSource::is_experimental)
+        || !matches!(
+            afdb.quality_track(),
+            pvault_3d::PerResidue3dQuality::PredictedPlddt(_)
+        )
+    {
+        return None;
+    }
+    let proj = AtomConstructProjection::<Construct>::build(afdb, win_slice);
+    let cov = proj.projected_identity_and_coverage(afdb.active_3d_residues(), win_slice, 0);
+    cov.meets_afdb_disorder_gate(win_slice.len())
+        .then(|| AfdbDisorderTrack {
+            p3d: Arc::clone(&track.p3d),
+            projection: proj,
+        })
+}
+
+#[derive(Copy, Clone)]
+struct PrimaryDomainCoverage {
+    mapped: usize,
+    exact: usize,
+    dom_len: usize,
+}
+
+impl PrimaryDomainCoverage {
+    fn compute(
+        primary: &PrecomputedCluster3d,
+        proj: &AtomConstructProjection,
+        construct_residues: &[Residue],
+        residue_map: &DomainResidueMap,
+    ) -> Self {
+        let template_res = primary.active_3d_residues();
+        let mut mapped = 0usize;
+        let mut exact = 0usize;
+        for seg in residue_map.segments() {
+            for rel in 0..seg.len {
+                let q0 = seg.construct_start0 + rel;
+                if let Some(a_idx) = proj.construct_to_atom_usize(q0)
+                    && let Some(&t_res) = template_res.get(a_idx)
+                    && let Some(&q_res) = construct_residues.get(q0)
+                {
+                    mapped += 1;
+                    if t_res == q_res {
+                        exact += 1;
+                    }
+                }
+            }
+        }
+        Self {
+            mapped,
+            exact,
+            dom_len: residue_map.domain_len(),
+        }
+    }
+
+    #[inline]
+    fn meets_coverage_and_identity(self, min_id_pct: usize) -> bool {
+        self.mapped >= MIN_COMPOSITE_DOMAIN_LEN
+            && self.mapped.saturating_mul(2) >= self.dom_len
+            && self.exact.saturating_mul(100) >= self.mapped.saturating_mul(min_id_pct)
+    }
+
+    #[inline]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "percentages are bounded in 0..=100 fitting losslessly in u8"
+    )]
+    fn pct_id_1d(self) -> u8 {
+        self.exact
+            .saturating_mul(100)
+            .checked_div(self.mapped)
+            .map_or(0, |v| v.min(100) as u8)
+    }
+
+    #[inline]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "percentages are bounded in 0..=100 fitting losslessly in u8"
+    )]
+    fn effective_cov_pct(self) -> u8 {
+        self.mapped
+            .saturating_mul(100)
+            .checked_div(self.dom_len)
+            .map_or(0, |v| v.min(100) as u8)
+    }
+}
+
+/// Stage A fast-skip predicate: returns `true` iff `spine.pre_resolved_3d` validly covers EVERY
+/// eligible (`>= 30 aa`) domain at `>= 50%` mapped coverage (`>= 30 aa`) AND `>= min_id_pct%`
+/// per-domain 1D identity.
+fn primary_template_covers_all_domains_with_min_id(
+    spine: &PrecomputedChainSpine,
+    construct_residues: &[Residue],
+    segments: &[DomainCoverSegment<'_>],
+    min_id_pct: usize,
+) -> bool {
+    let (Some(primary), Some(proj)) = (
+        spine.pre_resolved_3d.as_deref(),
+        spine.core.projection.as_ref(),
+    ) else {
+        return false;
+    };
+    let mut eligible = 0usize;
+    for seg in segments {
+        if seg.residue_map.domain_len() < MIN_COMPOSITE_DOMAIN_LEN {
+            continue;
+        }
+        eligible += 1;
+        let cov =
+            PrimaryDomainCoverage::compute(primary, proj, construct_residues, &seg.residue_map);
+        if !cov.meets_coverage_and_identity(min_id_pct) {
+            return false;
+        }
+    }
+    eligible > 0
+}
+
+fn template_rank_key_for_domain(
+    p3d: &PrecomputedCluster3d,
+    proj: &AtomConstructProjection,
+    win_slice: &[Residue],
+) -> pvault_query::service::structure3d::TemplateRankKey {
+    let cov = proj.projected_identity_and_coverage(p3d.active_3d_residues(), win_slice, 0);
+    let is_exp = p3d
+        .resolved_3d
+        .structure_source
+        .is_some_and(StructureSource::is_experimental);
+    let cov_target_pct = if p3d.atoms0.is_empty() {
+        0
+    } else {
+        u8::try_from((cov.aligned_pairs.saturating_mul(100) / p3d.atoms0.len()).min(100))
+            .unwrap_or(100)
+    };
+    pvault_query::service::structure3d::TemplateRankKey::from_precomputed_3d(
+        p3d,
+        cov.pct_id_1d,
+        cov.effective_cov_pct(is_exp),
+        cov_target_pct,
+    )
+}
+
+/// Stage B non-circular dominance check (reflexive + dimensionally homogeneous): when
+/// `spine.pre_resolved_3d` already covers all eligible domains at `>= 40%` id and `>= 50%`
+/// coverage, admit composite 3D iff it strictly improves `TemplateRankKey` on at least one domain
+/// with zero `TemplateRankKey` regression on any other domain.
+fn composite_dominates_primary_40_to_84(
+    spine: &PrecomputedChainSpine,
+    construct_residues: &[Residue],
+    admitted: &[AdmittedDomainTemplate<'_>],
+) -> bool {
+    let (Some(primary_arc), Some(primary_proj)) = (
+        spine.pre_resolved_3d.as_ref(),
+        spine.core.projection.as_ref(),
+    ) else {
+        return true;
+    };
+    let primary = primary_arc.as_ref();
+    let primary_total_mapped = (0..construct_residues.len())
+        .filter(|&q0| primary_proj.construct_to_atom_usize(q0).is_some())
+        .count();
+    let primary_cov_target_pct = if primary.atoms0.is_empty() {
+        0
+    } else {
+        u8::try_from((primary_total_mapped.saturating_mul(100) / primary.atoms0.len()).min(100))
+            .unwrap_or(100)
+    };
+
+    let mut strictly_better = false;
+    for dom in admitted {
+        if is_same_p3d_template(&dom.p3d, primary_arc) {
+            continue;
+        }
+        let win_res = dom.residue_map.extract_residues(construct_residues);
+        let cand_key = template_rank_key_for_domain(&dom.p3d, &dom.proj, &win_res);
+        let prim_cov = PrimaryDomainCoverage::compute(
+            primary,
+            primary_proj,
+            construct_residues,
+            &dom.residue_map,
+        );
+        let prim_key = pvault_query::service::structure3d::TemplateRankKey::from_precomputed_3d(
+            primary,
+            prim_cov.pct_id_1d(),
+            prim_cov.effective_cov_pct(),
+            primary_cov_target_pct,
+        );
+        match cand_key.cmp(&prim_key) {
+            std::cmp::Ordering::Greater => return false,
+            std::cmp::Ordering::Less => strictly_better = true,
+            std::cmp::Ordering::Equal => {}
+        }
+    }
+    strictly_better
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "identity_pct is bounded to 0..=100 and mapped_residues <= MAX_AUDIT_RESIDUES (16,384 <= u16::MAX)"
+)]
+fn evaluate_window_template_admission(
+    p3d: &PrecomputedCluster3d,
+    win_slice: &[Residue],
+    residue_map: &DomainResidueMap,
+) -> Option<(AtomConstructProjection, Vec<ProjectedDomainTemplateDto>)> {
+    let win_len = win_slice.len();
+    if win_len < MIN_COMPOSITE_DOMAIN_LEN || residue_map.domain_len() != win_len {
+        return None;
+    }
+    let proj = AtomConstructProjection::build(p3d, win_slice);
+    let template_res = p3d.active_3d_residues();
+    let mut total_mapped = 0usize;
+    let mut total_exact = 0usize;
+    for (q_idx, &q_res) in win_slice.iter().enumerate() {
+        if let Some(a_idx) = proj.construct_to_atom_usize(q_idx)
+            && let Some(&t_res) = template_res.get(a_idx)
+        {
+            total_mapped += 1;
+            if t_res == q_res {
+                total_exact += 1;
+            }
+        }
+    }
+    if total_mapped < MIN_COMPOSITE_DOMAIN_LEN || total_mapped * 2 < win_len {
+        return None;
+    }
+    let overall_identity_pct = ((total_exact * 100) / total_mapped).min(100) as u8;
+    if overall_identity_pct < MIN_COMPOSITE_DOMAIN_IDENTITY_PCT {
+        return None;
+    }
+
+    let template_accession = p3d
+        .resolved_3d
+        .primary_accession
+        .clone()
+        .unwrap_or_else(|| "unknown".to_owned());
+    let template_source = p3d.resolved_3d.structure_source;
+    let mut provenance_segments = Vec::with_capacity(residue_map.segments().len());
+
+    // Tight 3D-mapped construct bounds per constituent segment (`INV-W4A-9`, `RW-4`): excludes
+    // `±4 aa` window flank slack AND keeps discontinuous domain segments strictly non-overlapping.
+    for seg in residue_map.segments() {
+        let mut seg_mapped = 0usize;
+        let mut seg_exact = 0usize;
+        let mut first_rel: Option<usize> = None;
+        let mut last_rel: usize = 0;
+        for rel in 0..seg.len {
+            let local_q = seg.local_start0 + rel;
+            if let Some(a_idx) = proj.construct_to_atom_usize(local_q)
+                && let Some(&t_res) = template_res.get(a_idx)
+                && let Some(&q_res) = win_slice.get(local_q)
+            {
+                seg_mapped += 1;
+                if t_res == q_res {
+                    seg_exact += 1;
+                }
+                first_rel.get_or_insert(rel);
+                last_rel = rel;
+            }
+        }
+        let Some(f_rel) = first_rel else {
+            continue;
+        };
+        let span_s1 =
+            u16::try_from(seg.construct_start0.saturating_add(f_rel).saturating_add(1)).ok()?;
+        let span_e1 = u16::try_from(
+            seg.construct_start0
+                .saturating_add(last_rel)
+                .saturating_add(1),
+        )
+        .ok()?;
+        let Some(query_span) = ConstructSpan1::from_raw_1based(span_s1, span_e1) else {
+            continue;
+        };
+        let seg_identity_pct = ((seg_exact * 100) / seg_mapped).min(100) as u8;
+        provenance_segments.push(ProjectedDomainTemplateDto {
+            query_span,
+            template_accession: template_accession.clone(),
+            template_source,
+            identity_pct: seg_identity_pct,
+            mapped_residues: seg_mapped.min(usize::from(u16::MAX)) as u16,
+        });
+    }
+    if provenance_segments.is_empty() {
+        return None;
+    }
+    Some((proj, provenance_segments))
+}
+
+#[inline]
+fn needs_composite_p1d_fallback(admitted: Option<&AdmittedWindowMatch>) -> bool {
+    match admitted {
+        None => true,
+        Some((_, _, _, segs)) => {
+            let Some(first) = segs.first() else {
+                return true;
+            };
+            let is_exp = first
+                .template_source
+                .is_some_and(StructureSource::is_experimental);
+            let total_mapped: usize = segs.iter().map(|s| usize::from(s.mapped_residues)).sum();
+            let weighted_sum: usize = segs
+                .iter()
+                .map(|s| usize::from(s.identity_pct) * usize::from(s.mapped_residues))
+                .sum();
+            let weighted_id = weighted_sum.checked_div(total_mapped).unwrap_or(0);
+            !is_exp || weighted_id < usize::from(COMPOSITE_P1D_FALLBACK_IDENTITY_FLOOR_PCT)
+        }
+    }
+}
+
+fn promote_cluster_afdb_disorder_track(
+    cluster: AdmittedWindowMatch,
+    win_slice: &[Residue],
+) -> Option<AfdbDisorderTrack> {
+    if let Some(afdb) = cluster.1 {
+        return Some(afdb);
+    }
+    let p3d = cluster.0.as_ref();
+    if crate::chain_eval::frames::is_unmodeled_or_low_complexity_p3d_template(p3d)
+        || p3d
+            .resolved_3d
+            .structure_source
+            .is_some_and(StructureSource::is_experimental)
+        || !matches!(
+            p3d.quality_track(),
+            pvault_3d::PerResidue3dQuality::PredictedPlddt(_)
+        )
+    {
+        return None;
+    }
+    let cov = cluster
+        .2
+        .projected_identity_and_coverage(p3d.active_3d_residues(), win_slice, 0);
+    cov.meets_afdb_disorder_gate(win_slice.len())
+        .then_some(AfdbDisorderTrack {
+            p3d: cluster.0,
+            projection: cluster.2,
+        })
+}
+
+fn select_better_window_match(
+    cluster: Option<AdmittedWindowMatch>,
+    p1d: Option<AdmittedWindowMatch>,
+    win_slice: &[Residue],
+) -> Option<AdmittedWindowMatch> {
+    match (cluster, p1d) {
+        (None, rhs) => rhs,
+        (lhs, None) => lhs,
+        (Some(c), Some(mut p)) => {
+            if template_rank_key_for_domain(&p.0, &p.2, win_slice)
+                < template_rank_key_for_domain(&c.0, &c.2, win_slice)
+            {
+                if p.1.is_none()
+                    && p.0
+                        .resolved_3d
+                        .structure_source
+                        .is_some_and(StructureSource::is_experimental)
+                {
+                    p.1 = promote_cluster_afdb_disorder_track(c, win_slice);
+                }
+                Some(p)
+            } else {
+                Some(c)
+            }
+        }
+    }
+}
+
+impl<S: VaultStorage> crate::AuditSvc<'_, S> {
+    fn resolve_window_dual_track_match(
+        self,
+        win_slice: &[Residue],
+        residue_map: &DomainResidueMap,
+        target_cid: Option<ClusterId>,
+        structural_hits: &[pvault_storage::p3d::P3dStructuralSearchHitDto],
+    ) -> Option<AdmittedWindowMatch> {
+        let resolved =
+            self.resolve_primary_and_disorder_3d_templates(&DualTrackTemplateResolveSpec {
+                header: "",
+                construct_slice: PolypeptideSlice::cropped(win_slice),
+                sp_override: SignalPeptideOverride::curated_flag(false),
+                target_cid,
+                exact_member_anchor: None,
+                structural_hits,
+            });
+        let arc_p3d = resolved.primary_3d?;
+        let (proj, provenance_segments) =
+            evaluate_window_template_admission(&arc_p3d, win_slice, residue_map)?;
+        Some((
+            arc_p3d,
+            resolved.afdb_disorder_track,
+            proj,
+            provenance_segments,
+        ))
+    }
+
+    pub(crate) fn resolve_window_best_match(
+        self,
+        win_slice: &[Residue],
+        residue_map: &DomainResidueMap,
+        cluster_id: ClusterId,
+        spine: &PrecomputedChainSpine,
+    ) -> Option<AdmittedWindowMatch> {
+        let mut admitted_match =
+            self.resolve_window_dual_track_match(win_slice, residue_map, Some(cluster_id), &[]);
+        if needs_composite_p1d_fallback(admitted_match.as_ref())
+            && self.structure_vault().is_some()
+            && let Ok(p1d_hits) = self.search_3di_homologs(
+                pvault_storage::p3d::P3dStructuralQueryInput::BySequenceOnly {
+                    residues: win_slice,
+                },
+                0,
+                std::num::NonZeroU32::MIN.saturating_add(7),
+            )
+            && !p1d_hits.is_empty()
+        {
+            let p1d_match =
+                self.resolve_window_dual_track_match(win_slice, residue_map, None, &p1d_hits);
+            admitted_match = select_better_window_match(admitted_match, p1d_match, win_slice);
+        }
+        if admitted_match.is_none()
+            && let Some(primary) = spine.pre_resolved_3d.as_ref()
+            && !is_poly_unknown_template(primary)
+            && let Some((proj, provenance_segments)) =
+                evaluate_window_template_admission(primary, win_slice, residue_map)
+        {
+            let afdb_disorder_track = spine
+                .core
+                .afdb_disorder_track
+                .as_ref()
+                .and_then(|t| validate_window_fallback_afdb_disorder(t, win_slice));
+            admitted_match = Some((
+                Arc::clone(primary),
+                afdb_disorder_track,
+                proj,
+                provenance_segments,
+            ));
+        }
+        admitted_match
+    }
+
+    /// Resolves per-domain holo-cofactor vetting once in Stage 3.1 for a composite domain
+    /// (`N >= 2`), translating contacts and spans into full-construct coordinates (`full_len`) so
+    /// Stage 3.2 `crop_3d` and Stage 3.3 surface/rescue reuse them with zero recomputation.
+    pub(crate) fn resolve_window_holo_vetting(
+        self,
+        p3d: &PrecomputedCluster3d,
+        afdb_disorder_3d: Option<&PrecomputedCluster3d>,
+        win_slice: &[Residue],
+        residue_map: &DomainResidueMap,
+        full_len: usize,
+        parent_redox_ctx: SecretoryRedoxContext,
+    ) -> WindowHoloVetting {
+        let holo = self.resolve_validated_chain_holo_cofactors(
+            win_slice,
+            Some(p3d),
+            afdb_disorder_3d,
+            &[],
+            parent_redox_ctx,
+        );
+        let mut construct_verified_cofactor_spans =
+            Vec::with_capacity(holo.verified_cofactor_spans.len());
+        for entry in holo.verified_cofactor_spans {
+            for projected in entry.project_with_map(residue_map, full_len) {
+                upsert_verified_holo_cofactor_span(
+                    &mut construct_verified_cofactor_spans,
+                    projected,
+                );
+            }
+        }
+        let construct_vetted_contacts = holo
+            .vetted_construct_contacts
+            .project_with_map(residue_map, full_len);
+        let mut construct_propagated_metal_cys =
+            Vec::with_capacity(holo.propagated_metal_cys_construct_indices.len());
+        for &local_q in &holo.propagated_metal_cys_construct_indices {
+            if let Some(q0) = residue_map.local_to_construct0(local_q) {
+                construct_propagated_metal_cys.push(q0);
+            }
+        }
+        construct_propagated_metal_cys.sort_unstable();
+        construct_propagated_metal_cys.dedup();
+        WindowHoloVetting {
+            verified_cofactors: holo.verified_cofactors,
+            local_cofactor_pocket_mask: holo.cofactor_pocket_mask,
+            local_propagated_metal_cys: holo.propagated_metal_cys_construct_indices,
+            construct_propagated_metal_cys,
+            construct_vetted_contacts,
+            vetted_primary_atom_contacts: holo.vetted_primary_atom_contacts,
+            direct_primary_verified_cofactors: holo.direct_primary_verified_cofactors,
+            construct_verified_cofactor_spans,
+        }
+    }
+
+    pub(crate) fn try_admit_composite_3d_domains<'evo>(
+        self,
+        construct_residues: &[Residue],
+        segments: &[DomainCoverSegment<'_>],
+        spine: &PrecomputedChainSpine,
+        stage2: &'evo ChainHomologyStage2,
+        parent_redox_ctx: SecretoryRedoxContext,
+    ) -> Option<Vec<AdmittedDomainTemplate<'evo>>> {
+        let construct_len = construct_residues.len();
+        if primary_template_covers_all_domains_with_min_id(
+            spine,
+            construct_residues,
+            segments,
+            STAGE_A_PRIMARY_SKIP_MIN_ID_PCT,
+        ) {
+            return None;
+        }
+        let mut admitted = Vec::with_capacity(segments.len());
+        for seg in segments {
+            if seg.residue_map.domain_len() < MIN_COMPOSITE_DOMAIN_LEN {
+                continue;
+            }
+            let win_res = seg.residue_map.extract_residues(construct_residues);
+            let Some((p3d, afdb_disorder_track, proj, provenance_segments)) = self
+                .resolve_window_best_match(&win_res, &seg.residue_map, seg.hit.cluster_id, spine)
+            else {
+                continue;
+            };
+            let evo = stage2
+                .domain_evo_cache
+                .iter()
+                .find(|e| e.residue_map == seg.residue_map && e.cluster_id == seg.hit.cluster_id)
+                .map(DomainEvoView::from_cached);
+            admitted.push(AdmittedDomainTemplate {
+                topology: seg.topology.clone(),
+                residue_map: seg.residue_map.clone(),
+                p3d,
+                afdb_disorder_track,
+                proj,
+                provenance_segments,
+                evo,
+                holo: None,
+                from_primary_spine: false,
+                surface_eligible: true,
+            });
+        }
+        if admitted.len() < 2 {
+            return None;
+        }
+        let total_mapped: usize = admitted
+            .iter()
+            .map(AdmittedDomainTemplate::total_mapped_residues)
+            .sum();
+        if total_mapped < MIN_COMPOSITE_DOMAIN_LEN || total_mapped * 2 < construct_len {
+            return None;
+        }
+        let primary_validly_covers_40 = primary_template_covers_all_domains_with_min_id(
+            spine,
+            construct_residues,
+            segments,
+            usize::from(MIN_COMPOSITE_DOMAIN_IDENTITY_PCT),
+        );
+        if primary_validly_covers_40
+            && !composite_dominates_primary_40_to_84(spine, construct_residues, &admitted)
+        {
+            return None;
+        }
+        // Resolve per-domain holo cofactors ONCE in Stage 3.1 after admission succeeds so rejected
+        // candidates pay zero holo propagation cost and Stage 3.2/3.3 reuse the result directly.
+        for dom in &mut admitted {
+            let win_res = dom.residue_map.extract_residues(construct_residues);
+            let afdb_disorder = dom.afdb_disorder_track.as_ref().map(|t| t.p3d.as_ref());
+            dom.holo = Some(self.resolve_window_holo_vetting(
+                dom.p3d.as_ref(),
+                afdb_disorder,
+                &win_res,
+                &dom.residue_map,
+                construct_len,
+                parent_redox_ctx,
+            ));
+        }
+        Some(admitted)
+    }
+
+    /// **Stage 3.1**: Unified `0..=N` 3D domain admission strictly BEFORE `.pdom` backfill,
+    /// Stage 3.2 `resolve_4layer_3d_soluble_core_crop`, and Stage 3.3 surface/rescue
+    /// (`INV-W3-RW6-STAGE3-ORDER-4`, `INV-W3-UNIFIED-N1-NGE2-5`).
+    pub(crate) fn admit_chain_3d_domains<'evo>(
+        self,
+        construct_slice: PolypeptideSlice<'_>,
+        query: &ConstructAuditQuery<'_>,
+        spine: &PrecomputedChainSpine,
+        stage1: &ChainBiologyStage1<'_>,
+        stage2: &'evo ChainHomologyStage2,
+    ) -> Vec<AdmittedDomainTemplate<'evo>> {
+        let construct_residues = construct_slice.residues();
+        let construct_len = construct_residues.len();
+        if construct_len == 0 {
+            return Vec::new();
+        }
+        let segments = stage1.domain_arch.segments();
+        if segments.len() >= 2 && query.cluster_selector.is_none() {
+            let parent_redox_ctx =
+                SecretoryRedoxContext::from_has_signal_peptide(stage1.resolved_sp.is_active());
+            if let Some(composite) = self.try_admit_composite_3d_domains(
+                construct_residues,
+                segments,
+                spine,
+                stage2,
+                parent_redox_ctx,
+            ) {
+                return composite;
+            }
+        }
+        let Some(p3d_arc) = spine.pre_resolved_3d.as_ref() else {
+            return Vec::new();
+        };
+        let proj = spine
+            .core
+            .projection
+            .clone()
+            .unwrap_or_else(|| AtomConstructProjection::build(p3d_arc, construct_residues));
+        let surface_eligible = proj.has_sufficient_surface_3d_coverage(p3d_arc, construct_residues);
+        let residue_map = DomainResidueMap::identity(construct_len);
+        let Some(topology) = residue_map.to_topology_span(construct_len) else {
+            return Vec::new();
+        };
+        vec![AdmittedDomainTemplate {
+            topology,
+            residue_map,
+            p3d: Arc::clone(p3d_arc),
+            afdb_disorder_track: spine.core.afdb_disorder_track.clone(),
+            proj,
+            provenance_segments: Vec::new(),
+            evo: DomainEvoView::from_primary_stage2(stage2),
+            holo: None,
+            from_primary_spine: true,
+            surface_eligible,
+        }]
+    }
 }

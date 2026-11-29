@@ -401,6 +401,11 @@ fn wave4b_1_secreted_sp_plus_uncroppable_c_tail_emits_crop_skipped() {
             0.9,
         ));
     }
+    let cargo_cleavage = pvault_core::biophysics::evaluate_cleavage_and_mature_profile_with_options(
+        poly,
+        ConstructCompartmentIntent::Secreted,
+        CleavageEvalOptions::default(),
+    );
     let outcome = resolve_4layer_3d_soluble_core_crop(&FourLayerCropInput {
         construct_slice: poly,
         intent: ConstructCompartmentIntent::Secreted,
@@ -410,9 +415,10 @@ fn wave4b_1_secreted_sp_plus_uncroppable_c_tail_emits_crop_skipped() {
         base_crop,
         pre_abstention_reason: None,
         spine: &spine,
+        admitted_domains: &[],
         clade_profile: None,
         aligned_query_cols: None,
-        cleavage_opts: CleavageEvalOptions::default(),
+        cargo_cleavage_profile: &cargo_cleavage,
     });
     assert!(
         !outcome.crop.crop_applied,
@@ -464,6 +470,11 @@ fn wave4b_1_internal_linker_idr_never_triggers_terminal_overhang_abstention() {
         None,
     ));
     let int_spine = make_spine(int_poly, Some(p3d_partial));
+    let int_cleavage = pvault_core::biophysics::evaluate_cleavage_and_mature_profile_with_options(
+        int_poly,
+        ConstructCompartmentIntent::Cytosolic,
+        CleavageEvalOptions::default(),
+    );
     let int_outcome = resolve_4layer_3d_soluble_core_crop(&FourLayerCropInput {
         construct_slice: int_poly,
         intent: ConstructCompartmentIntent::Cytosolic,
@@ -473,9 +484,10 @@ fn wave4b_1_internal_linker_idr_never_triggers_terminal_overhang_abstention() {
         base_crop: int_crop.clone(),
         pre_abstention_reason: None,
         spine: &int_spine,
+        admitted_domains: &[],
         clade_profile: None,
         aligned_query_cols: None,
-        cleavage_opts: CleavageEvalOptions::default(),
+        cargo_cleavage_profile: &int_cleavage,
     });
     assert!(
         int_outcome.abstention_reason.is_none(),

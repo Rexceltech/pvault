@@ -6,13 +6,10 @@ use super::motifs::{
     ClassifiedNglycSite, StructuredLiabilityMotif, is_position_lumenal_extracellular,
 };
 use super::outcomes::{
-    CladeEvalOutcome, DomainCompleteness, LinkerEvalOutcome, RescueReportMeta, RescueTrackOutcome,
-    SurfaceCysEval, UnmodeledSecretedCysGuard, materialize_construct_rescue_dto,
+    CladeEvalOutcome, DomainCompleteness, LinkerEvalOutcome, RescueTrackOutcome, SurfaceCysEval,
+    UnmodeledSecretedCysGuard, materialize_construct_rescue_dto,
 };
-use super::{
-    ChainAuditExecutionMode, ChainEvolutionaryAnd3dExtras, ChainViabilityBuildParts,
-    ComplexStoichiometryKind, PrecomputedChainSpine,
-};
+use super::{ChainAuditExecutionMode, ChainViabilityBuildParts, ComplexStoichiometryKind};
 use crate::diagnostics::{
     ChainDiagnosticsInput, ChainSupplementalDiagInputs, ChainTwoSliceDiagnostics,
     OneDDiagnosticsContext, OrthologComplexContext, build_single_chain_diagnostics_with_extras,
@@ -21,11 +18,8 @@ use crate::diagnostics::{
 use crate::dto::{
     ChainSurfaceAuditDto, ChainViabilityDto, ConstructAuditQuery, ConstructDiagnosticItemDto,
 };
-use crate::rescue::{
-    ProssRescueAbstention, RescueEval3dContext, SerpRescueAbstention, StandaloneRescueInput,
-    evaluate_standalone_3d_rescue_without_cluster_with_abstention,
-};
-use crate::surface_and_rescue::Chain3dSurfaceAndContacts;
+use crate::rescue::{ProssRescueAbstention, SerpRescueAbstention};
+use crate::structural_model::ChainStructuralModel;
 use crate::variants::{
     VariantProtectedCys, VariantSynthesisContext, synthesize_variant_panel_with_protected_cys,
 };
@@ -45,7 +39,6 @@ use pvault_core::biophysics::{
     evaluate_protein_sol_with_seg_gate,
     evaluate_target_core_boundary_caps_with_reference_and_sp_clamp, find_longest_poly_gln_tract,
 };
-use pvault_core::epistasis::HoistedClusterEpistasisTable;
 use pvault_core::types::{
     CentroidCol0, Construct, ConstructPos1, ConstructSpan1, FrameMaskRef, PolymerGapRun,
     PolypeptideSlice, Residue, SecondaryStructure, canonicalize_polymer_gap_runs,
@@ -53,7 +46,6 @@ use pvault_core::types::{
 };
 use pvault_query::reader::CladeConservationProfile;
 use pvault_query::service::discovery::PrecomputedCluster3d;
-use pvault_storage::backend::VaultStorage;
 use std::borrow::Cow;
 
 #[inline]
@@ -1141,7 +1133,7 @@ fn build_initial_chain_viability_dto(
         buffer_audit: Some(std::mem::take(&mut parts.buffer_audit)),
         cropped_buffer_audit: parts.cropped_buffer_audit.take(),
         boundary_cap_audit: Some(boundary_cap_audit),
-        soluble_core_crop: Some(parts.soluble_core_crop.clone()),
+        soluble_core_crop: Some(parts.stage3.soluble_core_crop.clone()),
         domains: std::mem::take(&mut parts.domains),
         template_mutations: std::mem::take(&mut parts.template_mutations),
         putative_nglyc_positions: nglyc_sites.iter().map(|s| s.span.start()).collect(),
@@ -1150,13 +1142,13 @@ fn build_initial_chain_viability_dto(
             _ => Vec::new(),
         },
         recommended_variants: Vec::new(),
-        violations: parts.evo_3d.clade_outcome.violations().to_vec(),
-        construct_fitness: parts.evo_3d.resolved_fitness_outcome().scored().cloned(),
-        surface_audit: parts.evo_3d.structural_model.surface_audit.take(),
+        violations: parts.stage2.clade_outcome.violations().to_vec(),
+        construct_fitness: parts.stage2.fitness_outcome.scored().cloned(),
+        surface_audit: parts.stage3.structural_model.surface_audit.take(),
         construct_rescue: materialize_construct_rescue_dto(
-            &parts.evo_3d.pross_outcome,
-            &parts.evo_3d.serp_outcome,
-            parts.evo_3d.rescue_meta.as_ref(),
+            &parts.stage3.pross_outcome,
+            &parts.stage3.serp_outcome,
+            parts.stage3.rescue_meta.as_ref(),
         ),
         epistasis_gating_mode: parts.epistasis_gating_mode,
         epistasis: parts.epistasis.take(),
@@ -1196,8 +1188,9 @@ pub(super) fn assemble_and_finalize_chain_viability(
         liability_motif_strings,
         nglyc_sites,
     );
-    let evo_3d = &parts.evo_3d;
-    let model = &evo_3d.structural_model;
+    let stage2 = &parts.stage2;
+    let stage3 = &parts.stage3;
+    let model = &stage3.structural_model;
     let model_pocket_slice = model.cofactor_pocket_mask.as_bool_slice();
     let cofactor_pocket_mask = if model_pocket_slice.is_empty() {
         parts.cofactor_pocket_mask.as_ref()
@@ -1212,14 +1205,14 @@ pub(super) fn assemble_and_finalize_chain_viability(
         stoichiometry: input.stoichiometry,
         has_shared_3d_co_complex: input.spine.has_shared_3d_co_complex,
         ortholog_ctx: parts.ortholog_ctx,
-        crop_abstention_reason: parts.crop_abstention_reason.as_deref(),
+        crop_abstention_reason: stage3.crop_abstention_reason.as_deref(),
         centroid_residues: parts.centroid_residues,
-        clade_profile: evo_3d.clade_profile.as_ref(),
-        aligned_query_cols: evo_3d.aligned_query_cols.as_deref(),
-        clade_outcome: &evo_3d.clade_outcome,
-        fitness_outcome: &evo_3d.fitness_outcome,
-        pross_outcome: &evo_3d.pross_outcome,
-        serp_outcome: &evo_3d.serp_outcome,
+        clade_profile: stage2.clade_profile.as_ref(),
+        aligned_query_cols: stage2.aligned_query_cols.as_deref(),
+        clade_outcome: &stage2.clade_outcome,
+        fitness_outcome: &stage2.fitness_outcome,
+        pross_outcome: &stage3.pross_outcome,
+        serp_outcome: &stage3.serp_outcome,
         domain_completeness: model.domain_completeness,
         linker_eval: &parts.linker_eval,
         raw_non_titratable_cys_masked: model.raw_non_titratable_cys_masked,
@@ -1387,7 +1380,7 @@ pub(super) fn evaluate_chain_mature_and_cropped_buffers(
     intent: ConstructCompartmentIntent,
     cleavage_opts: CleavageEvalOptions,
     builtin_fusion: Option<BuiltInFusionTagHit>,
-    evo_3d: &ChainEvolutionaryAnd3dExtras,
+    structural_model: &ChainStructuralModel,
     soluble_core_crop: &SolubleCoreCropDto,
     centroid_residues: Option<&[Residue]>,
 ) -> (
@@ -1397,7 +1390,7 @@ pub(super) fn evaluate_chain_mature_and_cropped_buffers(
     Option<IsoelectricBufferAuditDto>,
 ) {
     let raw_opts = CleavageEvalOptions {
-        non_titratable_cys_masked: evo_3d.structural_model.raw_non_titratable_cys_masked,
+        non_titratable_cys_masked: structural_model.raw_non_titratable_cys_masked,
         ..cleavage_opts
     };
     let (cleavage_profile, buffer_audit, boundary_cap_audit) =
@@ -1414,7 +1407,7 @@ pub(super) fn evaluate_chain_mature_and_cropped_buffers(
         cleavage_opts,
         builtin_fusion,
         soluble_core_crop,
-        evo_3d.structural_model.cropped_non_titratable_cys_masked,
+        structural_model.cropped_non_titratable_cys_masked,
     );
     (
         cleavage_profile,
@@ -1485,240 +1478,6 @@ fn evaluate_cropped_core_buffer_audit(
         cropped_c_fusion,
     );
     Some(buf)
-}
-
-pub(super) struct SingleTemplateRescueInput<'a> {
-    pub(super) surf_ctx: Chain3dSurfaceAndContacts,
-    pub(super) fold_authority: Option<crate::crop_3d::GlobularFoldAuthority>,
-    pub(super) antibody_ig_v: bool,
-    pub(super) topology_class: super::ChainTopologyClass,
-    pub(super) hoisted_opt: Option<&'a HoistedClusterEpistasisTable>,
-    pub(super) construct_slice: PolypeptideSlice<'a>,
-    pub(super) query: &'a ConstructAuditQuery<'a>,
-    pub(super) spine: &'a PrecomputedChainSpine,
-    pub(super) mpnn_models: Option<&'a pvault_query::service::MpnnModelSet>,
-}
-
-pub(super) fn finalize_chain_evo_3d_surface_and_rescue<S: VaultStorage>(
-    evo_3d: &mut ChainEvolutionaryAnd3dExtras,
-    inp: SingleTemplateRescueInput<'_>,
-    mpnn_cache: &mut super::mpnn::ChainMpnnCache,
-) {
-    let SingleTemplateRescueInput {
-        surf_ctx,
-        fold_authority,
-        antibody_ig_v,
-        topology_class,
-        hoisted_opt,
-        construct_slice,
-        query,
-        spine,
-        mpnn_models,
-    } = inp;
-    let effective_3d = surf_ctx
-        .surface_audit
-        .is_some()
-        .then_some(spine.pre_resolved_3d.as_deref())
-        .flatten();
-    let quaternary_interface_mask = spine.quaternary_interface_mask.as_ref();
-    let cofactor_pocket_mask = spine.cofactor_pocket_mask.as_ref();
-    let (pross_outcome, serp_outcome, rescue_meta) = if query.include_rescue {
-        let (rep, pross_abs, serp_abs) = if let (Some(clade_profile), Some(hoisted)) =
-            (evo_3d.clade_profile.as_ref(), hoisted_opt)
-        {
-            crate::AuditSvc::<S>::evaluate_construct_rescue_report_with_3d_and_cache(
-                construct_slice,
-                clade_profile,
-                hoisted,
-                &RescueEval3dContext {
-                    precomputed_3d: effective_3d,
-                    cached_active_hse: surf_ctx.cached_active_hse.as_deref(),
-                    projection: surf_ctx.projection.as_ref(),
-                    quaternary_interface_mask: Some(quaternary_interface_mask),
-                    cofactor_pocket_mask: Some(cofactor_pocket_mask),
-                    construct_topology_exclude_mask: Some(surf_ctx.construct_topo_mask.as_ref()),
-                    atom_topology_exclude_mask: Some(surf_ctx.atom_topo_mask.as_ref()),
-                    metal_coordinated_construct_positions: surf_ctx
-                        .surface_audit
-                        .as_ref()
-                        .map(|s| s.metal_coordinated_residues.as_slice()),
-                    intent: query.intent,
-                    fold_authority,
-                    raw_non_titratable_cys_masked: surf_ctx.raw_non_titratable_cys_masked,
-                    antibody_ig_v,
-                    topology_class,
-                    active_vault_name: query.vault_name,
-                    mpnn_models,
-                },
-                (8, 4),
-                mpnn_cache,
-            )
-        } else {
-            evaluate_standalone_3d_rescue_without_cluster_with_abstention(
-                &StandaloneRescueInput {
-                    construct_residues: construct_slice.residues(),
-                    intent: query.intent,
-                    fold_authority,
-                    antibody_ig_v,
-                    topology_class,
-                    precomputed_3d: effective_3d,
-                    surf_ctx: &surf_ctx,
-                    quaternary_interface_mask: quaternary_interface_mask.as_bool_slice(),
-                    cofactor_pocket_mask: cofactor_pocket_mask.as_bool_slice(),
-                    mpnn_models,
-                },
-                mpnn_cache,
-            )
-        };
-        (
-            RescueTrackOutcome::from_optional_abstention(rep.pross_rescue_mutations, pross_abs),
-            RescueTrackOutcome::from_optional_abstention(rep.serp_patches, serp_abs),
-            Some(RescueReportMeta {
-                pross_rescue_source: rep.pross_rescue_source,
-                rescue_note: rep.rescue_note,
-            }),
-        )
-    } else {
-        (
-            RescueTrackOutcome::NotRequested,
-            RescueTrackOutcome::NotRequested,
-            None,
-        )
-    };
-    evo_3d.pross_outcome = pross_outcome;
-    evo_3d.serp_outcome = serp_outcome;
-    evo_3d.rescue_meta = rescue_meta;
-
-    evo_3d.structural_model = build_single_template_structural_model(
-        construct_slice.len(),
-        surf_ctx,
-        fold_authority,
-        spine,
-    );
-}
-
-fn collect_single_template_disulfide_cys_1based(
-    surf_ctx: &crate::surface_and_rescue::Chain3dSurfaceAndContacts,
-    spine: &PrecomputedChainSpine,
-) -> Vec<ConstructPos1> {
-    let mut out = surf_ctx.disulfide_bonded_cys_1based.clone();
-    for anchor in &spine.core.anchors {
-        if anchor.kind == pvault_core::biophysics::CoreAnchorKind::DisulfideBridge {
-            if let Some(p1) = ConstructPos1::new(anchor.core_start_pos()) {
-                out.push(p1);
-            }
-            if let Some(p2) = ConstructPos1::new(anchor.core_end_pos()) {
-                out.push(p2);
-            }
-        }
-    }
-    for (idx, &is_ss) in spine
-        .interchain_disulfide_mask
-        .as_bool_slice()
-        .iter()
-        .enumerate()
-    {
-        if is_ss && let Some(pos1) = idx.checked_add(1).and_then(ConstructPos1::try_from_usize) {
-            out.push(pos1);
-        }
-    }
-    if let Some(s) = surf_ctx.surface_audit.as_ref() {
-        for p in &s.disulfide_pairs {
-            out.push(p.res_i_1based);
-            out.push(p.res_j_1based);
-        }
-    }
-    out.sort_unstable();
-    out.dedup();
-    out
-}
-
-fn build_single_template_structural_model(
-    seq_len: usize,
-    surf_ctx: crate::surface_and_rescue::Chain3dSurfaceAndContacts,
-    fold_authority: Option<crate::crop_3d::GlobularFoldAuthority>,
-    spine: &PrecomputedChainSpine,
-) -> crate::structural_model::ChainStructuralModel {
-    let disulfide_bonded_cys_1based =
-        collect_single_template_disulfide_cys_1based(&surf_ctx, spine);
-
-    let redox_occupied_cys_1based = super::collect_chain_redox_occupied_cys_1based(
-        &surf_ctx.redox_occupied_cys_1based,
-        spine,
-        surf_ctx.surface_audit.as_ref(),
-    );
-
-    let mut domains = Vec::new();
-    if let Some(p3d_arc) = spine.pre_resolved_3d.as_ref()
-        && let Some(proj) = surf_ctx.projection
-    {
-        let residue_map = crate::structural_model::DomainResidueMap::identity(seq_len);
-        if let Some(topology) = residue_map.to_topology_span(seq_len) {
-            domains.push(crate::structural_model::ProjectedDomain3d {
-                topology,
-                residue_map,
-                template: std::sync::Arc::clone(p3d_arc),
-                projection: proj,
-                vetted_cofactor_contacts: spine.vetted_cofactor_contacts.clone(),
-                verified_cofactor_spans: spine.verified_3d_cofactor_spans.clone(),
-                propagated_metal_cys_construct_indices: spine
-                    .propagated_metal_cys_construct_indices
-                    .clone(),
-                provenance_segments: Vec::new(),
-                per_res_hse: surf_ctx.cached_active_hse.unwrap_or_default(),
-                atom_topo_mask: surf_ctx.atom_topo_mask,
-                fold_authority: fold_authority
-                    .unwrap_or(crate::crop_3d::GlobularFoldAuthority::NonGlobularExtended),
-            });
-        }
-    }
-    let (has_full_cov_exp_pdb, has_full_cov_resolved_exp_pdb) = if !domains.is_empty() {
-        crate::structural_model::ChainStructuralModel::compute_experimental_coverage_flags(
-            &domains, seq_len,
-        )
-    } else if let Some(p3d) = spine.pre_resolved_3d.as_deref()
-        && p3d
-            .resolved_3d
-            .structure_source
-            .is_some_and(pvault_core::types::StructureSource::is_experimental)
-        && seq_len > 0
-    {
-        let mapped = if let Some(p) = spine.core.projection.as_ref() {
-            p.construct_to_atom
-                .iter()
-                .filter(|slot| slot.is_some())
-                .count()
-        } else {
-            p3d.atoms0.len().min(seq_len)
-        };
-        let full_cov = mapped.saturating_mul(10) >= seq_len.saturating_mul(7);
-        (
-            full_cov,
-            full_cov && p3d.resolved_3d.resolution_angstroms.is_some(),
-        )
-    } else {
-        (false, false)
-    };
-
-    crate::structural_model::ChainStructuralModel {
-        primary_template: spine.pre_resolved_3d.clone(),
-        domains,
-        surface_audit: surf_ctx.surface_audit,
-        cofactor_pocket_mask: spine.cofactor_pocket_mask.clone(),
-        verified_3d_cofactors: spine.verified_3d_cofactors.clone(),
-        verified_3d_cofactor_spans: spine.verified_3d_cofactor_spans.clone(),
-        vetted_cofactor_contacts: spine.vetted_cofactor_contacts.clone(),
-        disulfide_bonded_cys_1based,
-        redox_occupied_cys_1based,
-        putative_lowres_conserved_disulfides: surf_ctx.putative_lowres_conserved_disulfides,
-        has_full_cov_exp_pdb,
-        has_full_cov_resolved_exp_pdb,
-        domain_completeness: surf_ctx.domain_completeness,
-        raw_non_titratable_cys_masked: surf_ctx.raw_non_titratable_cys_masked,
-        cropped_non_titratable_cys_masked: surf_ctx.cropped_non_titratable_cys_masked,
-        raw_tail_exposed_free_cysteines: surf_ctx.raw_tail_exposed_free_cysteines,
-        raw_tail_buried_free_cysteines_count: surf_ctx.raw_tail_buried_free_cysteines_count,
-    }
 }
 
 /// Permanently merges raw-tail free cysteines onto `surface_audit` so `ChainViabilityDto::surface_audit`

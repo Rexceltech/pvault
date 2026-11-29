@@ -998,10 +998,10 @@ fn pr3_req4_deletion_mixed_substitution_prose_and_2rh1_interior_micro_island_str
     };
 
     // 1. Deletion-only -> "conserved clade column deletion(s)" (NEVER "substitution(s)").
-    let clade_del = CladeEvalOutcome::Evaluated {
+    let clade_del = CladeEvalOutcome::Audited {
         cluster_homologs: 30,
         aligned_homologs: 30,
-        aligned_neff: 18.0,
+        neff: 18.0,
         aligned_pct_id: 96.0,
         aligned_span: None,
         unaudited_segments: Vec::new(),
@@ -1020,10 +1020,10 @@ fn pr3_req4_deletion_mixed_substitution_prose_and_2rh1_interior_micro_island_str
     );
 
     // 2. Mixed -> "conserved clade column violation(s) (1 substitution(s), 1 deletion(s))".
-    let clade_mix = CladeEvalOutcome::Evaluated {
+    let clade_mix = CladeEvalOutcome::Audited {
         cluster_homologs: 30,
         aligned_homologs: 30,
-        aligned_neff: 18.0,
+        neff: 18.0,
         aligned_pct_id: 96.0,
         aligned_span: None,
         unaudited_segments: Vec::new(),
@@ -1044,10 +1044,10 @@ fn pr3_req4_deletion_mixed_substitution_prose_and_2rh1_interior_micro_island_str
     );
 
     // 3. Substitution-only -> "conserved clade column substitution(s)".
-    let clade_sub = CladeEvalOutcome::Evaluated {
+    let clade_sub = CladeEvalOutcome::Audited {
         cluster_homologs: 30,
         aligned_homologs: 30,
-        aligned_neff: 18.0,
+        neff: 18.0,
         aligned_pct_id: 96.0,
         aligned_span: None,
         unaudited_segments: Vec::new(),

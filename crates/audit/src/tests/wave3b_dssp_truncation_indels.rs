@@ -98,7 +98,7 @@ fn wave3b_vault_aware_retry_hints_omit_uniref30_when_active_vault_is_uniref30() 
     let shallow_status = CladeEvalOutcome::ShallowClade {
         cluster_homologs: 1,
         aligned_homologs: 1,
-        aligned_neff: 1.0,
+        neff: 1.0,
         aligned_pct_id: 95.0,
         reason: crate::chain_eval::ShallowCladeReason::SingletonOrLowNeff,
     };

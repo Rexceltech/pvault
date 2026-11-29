@@ -29,6 +29,7 @@ mod surface_and_rescue_tests;
 mod tag_frame_ssot;
 mod w1b_ingress_bom_3letter_batch;
 mod w2b_retirements_and_policy_hygiene;
+mod w3_producer_spine_and_n1_merge;
 mod wave0_adts;
 mod wave1a_hygiene_and_batch;
 mod wave1b_pdom_novelty_and_hygiene;

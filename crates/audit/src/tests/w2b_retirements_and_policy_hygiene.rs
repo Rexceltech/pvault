@@ -790,7 +790,7 @@ fn w2b_inv2_rw4_type1_cterm_tm_secreted_monotone_and_membrane_nonregression() {
 fn w2b_inv3_rw8_ultraconserved_violation_parent_hint_suppression() {
     let seq = parse_res("MDEKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK");
     let chain = make_minimal_chain_dto(&seq);
-    let clade = CladeEvalOutcome::Evaluated {
+    let clade = CladeEvalOutcome::Audited {
         violations: vec![ConstructColumnViolationDto {
             query_pos_1based: Some(cpos(12)),
             centroid_col_1based: CentroidCol1::new(12).expect("col1"),
@@ -807,7 +807,7 @@ fn w2b_inv3_rw8_ultraconserved_violation_parent_hint_suppression() {
         unaudited_segments: Vec::new(),
         cluster_homologs: 50,
         aligned_homologs: 50,
-        aligned_neff: 30.0,
+        neff: 30.0,
         aligned_pct_id: 92.0,
     };
 

@@ -4,8 +4,8 @@
 //! (`INV-W2A-COMPOSITE-3D-DUALTRACK-3`).
 
 use super::super::chain_eval::PrecomputedChainSpine;
-use super::super::composite_3d::{CompositeDomain3dAdmitInput, CompositeDomain3dEvalInput};
 use super::super::surface_and_rescue::PrecomputedChainSpineCore;
+use super::super::surface_and_rescue::{UnifiedDomain3dEvalInput, UnifiedDomain3dOutcome};
 use super::super::*;
 use super::fixtures::{cspan, place_atom_with_cb, synthesize_compact_globular_backbone};
 use pvault_3d::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms, synthesize_ideal_backbone};
@@ -638,7 +638,7 @@ fn eval_composite_with_poisoned_spine(
     cover: &[&TransitiveClusterHit],
     superseded_p3d: &Arc<pvault_query::service::discovery::PrecomputedCluster3d>,
     stu: CofactorCode,
-) -> super::super::composite_3d::CompositeDomain3dOutcome {
+) -> UnifiedDomain3dOutcome {
     let mut poisoned_mask = vec![false; seq.len()];
     poisoned_mask[5] = true;
     poisoned_mask[6] = true;
@@ -661,10 +661,14 @@ fn eval_composite_with_poisoned_spine(
         verified_3d_cofactor_spans: Vec::new(),
         has_shared_3d_co_complex: false,
     };
-    let mut q = ConstructAuditQuery::new("");
-    q.include_rescue = true;
-    q.intent = ConstructCompartmentIntent::Cytosolic;
-    let crop = compute_soluble_core_crop(PolypeptideSlice::full_length(seq));
+    let construct_slice = PolypeptideSlice::full_length(seq);
+    let crop = compute_soluble_core_crop(construct_slice);
+    let cargo_cleavage_profile =
+        pvault_core::biophysics::evaluate_cleavage_and_mature_profile_with_options(
+            construct_slice,
+            ConstructCompartmentIntent::Cytosolic,
+            CleavageEvalOptions::default(),
+        );
     let topos = crate::chain_eval::compute_domain_cover_topologies(cover, seq.len());
     let segments: Vec<crate::chain_eval::DomainCoverSegment<'_>> = cover
         .iter()
@@ -681,27 +685,43 @@ fn eval_composite_with_poisoned_spine(
         )
         .collect();
     let audit_svc = crate::AuditSvc(svc);
+    let stage2 = crate::chain_eval::ChainHomologyStage2::default();
     let admitted = audit_svc
-        .admit_multidomain_composite_domains(&CompositeDomain3dAdmitInput {
-            construct_slice: PolypeptideSlice::full_length(seq),
-            segments: &segments,
-            domain_evo_cache: &[],
-            query: &q,
-            spine: &spine,
-        })
+        .try_admit_composite_3d_domains(
+            seq,
+            &segments,
+            &spine,
+            &stage2,
+            crate::chain_eval::holo_propagate::SecretoryRedoxContext::from_has_signal_peptide(
+                false,
+            ),
+        )
         .expect("admitted composite 3D domains");
-    audit_svc.evaluate_admitted_composite_domains(
+    let resolved_3d_mask = crate::structural_model::ChainStructuralModel::compute_resolved_3d_mask(
+        &admitted,
+        seq.len(),
+    );
+    let mut mpnn_cache = crate::chain_eval::mpnn::ChainMpnnCache::default();
+    audit_svc.evaluate_chain_domains_surface_and_rescue(
         admitted,
-        &CompositeDomain3dEvalInput {
-            construct_slice: PolypeptideSlice::full_length(seq),
-            query: &q,
+        &UnifiedDomain3dEvalInput {
+            construct_slice,
+            intent: ConstructCompartmentIntent::Cytosolic,
+            include_rescue: true,
+            vault_name: None,
+            rescue_caps: (8, 4),
             spine: &spine,
-            active_crop: &crop,
+            cargo_cleavage_profile: &cargo_cleavage_profile,
             cleavage_opts: CleavageEvalOptions::default(),
+            active_crop: &crop,
+            has_signal_peptide: false,
             antibody_ig_v: false,
             topology_class: crate::chain_eval::ChainTopologyClass::Globular,
             labeled_domains: &[],
+            resolved_3d_mask,
+            single_track_fold_authority: None,
         },
+        &mut mpnn_cache,
     )
 }
 

@@ -10,7 +10,6 @@
 
 mod chain_eval;
 mod coherence;
-mod composite_3d;
 mod crop_3d;
 mod diagnostics;
 mod dna;

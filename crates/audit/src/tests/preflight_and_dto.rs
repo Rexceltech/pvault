@@ -1272,7 +1272,7 @@ fn audit_polish_6_clade_conservation_fail_closed() {
             CladeEvalOutcome::ShallowClade {
                 cluster_homologs: 1,
                 aligned_homologs: 1,
-                aligned_neff: 1.0,
+                neff: 1.0,
                 aligned_pct_id: 95.0,
                 reason: crate::chain_eval::ShallowCladeReason::SingletonOrLowNeff,
             },
@@ -1352,10 +1352,10 @@ fn audit_polish_6_pross_single_source_abstention() {
     let pross_skip_diags = run_audit_polish_chain_diags(
         &ch_rounded,
         true,
-        &CladeEvalOutcome::Evaluated {
+        &CladeEvalOutcome::Audited {
             cluster_homologs: 16,
             aligned_homologs: 16,
-            aligned_neff: 4.96,
+            neff: 4.96,
             aligned_pct_id: 95.0,
             violations: Vec::new(),
             aligned_span: None,
